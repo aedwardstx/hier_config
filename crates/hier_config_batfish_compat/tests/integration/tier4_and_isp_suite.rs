@@ -2,34 +2,15 @@
 //! all 5 `e2e/isp/*` ISP auto-modeling testrigs — completing 100% (93/93)
 //! testrig coverage across `.cache/batfish-corpus/`.
 
-use std::path::{Path, PathBuf};
-
 use hier_config_batfish_compat::BatfishSnapshotLoader;
 use hier_config_dataplane::Dataplane;
 use hier_config_questions::{BgpRibQuestion, EigrpEdgesQuestion, RoutesQuestion};
 
-use crate::common::{find_corpus_with_subdir, load_and_converge as load_and_converge_snap};
-
-fn corpus_root() -> Option<PathBuf> {
-    find_corpus_with_subdir(None)
-}
-
-fn load_and_converge(
-    root: &Path,
-    rel_dir: &str,
-) -> (hier_config_topology::NetworkSnapshot, Dataplane) {
-    let (loaded, dp) = load_and_converge_snap(root, rel_dir);
-    (loaded.snapshot, dp)
-}
+use crate::common::{AIO_RES as AIO, BF_RES as BF, load_and_converge, require_corpus};
 
 #[test]
 fn tier4_all_17_remaining_eigrp_bgp_ospf_junos_arista_testrigs() {
-    const BF: &str = "projects/batfish/src/test/resources/org/batfish";
-    const AIO: &str = "projects/allinone/src/test/resources/org/batfish";
-    let Some(root) = corpus_root() else {
-        eprintln!("skipping tier4: .cache/batfish-corpus not found");
-        return;
-    };
+    let root = require_corpus!("tier4");
 
     for (base, sub, extra) in [
         (BF, "dataplane/ibdp/ios-eigrp", 1u8),
@@ -83,20 +64,17 @@ fn tier4_all_17_remaining_eigrp_bgp_ospf_junos_arista_testrigs() {
     let dp = Dataplane::from_snapshot(&loaded.snapshot);
     assert!(!dp.report().converged && !dp.report().non_convergent_nodes.is_empty());
 
-    let (warn_snap, _) = load_and_converge(
+    let (warn_loaded, _) = load_and_converge(
         &root,
         &format!("{BF}/vendor/arista/grammar/snapshots/arista-vs-ios-warnings"),
     );
-    assert!(!warn_snap.devices().is_empty());
+    assert!(!warn_loaded.snapshot.devices().is_empty());
 }
 
 #[test]
 fn tier4_all_5_upstream_isp_auto_modeling_testrigs() {
     const ISP: &str = "projects/allinone/src/test/resources/org/batfish/e2e/isp";
-    let Some(root) = corpus_root() else {
-        eprintln!("skipping tier4 ISP suite: .cache/batfish-corpus not found");
-        return;
-    };
+    let root = require_corpus!("tier4 ISP suite");
     for (sub, expect_internet) in [
         ("basic", true),
         ("basic-bgppeerinfo", true),
@@ -105,10 +83,16 @@ fn tier4_all_5_upstream_isp_auto_modeling_testrigs() {
         ("svi-peering", true),
     ] {
         let rig = format!("{ISP}/{sub}");
-        let (snap, dp) = load_and_converge(&root, &rig);
-        assert!(snap.devices().keys().any(|k| k.starts_with("isp_")));
+        let (loaded, dp) = load_and_converge(&root, &rig);
+        assert!(
+            loaded
+                .snapshot
+                .devices()
+                .keys()
+                .any(|k| k.starts_with("isp_"))
+        );
         if expect_internet {
-            assert!(snap.device("internet").is_some());
+            assert!(loaded.snapshot.device("internet").is_some());
         }
         assert_ne!(RoutesQuestion::new().execute(&dp).rows().len(), 0);
     }

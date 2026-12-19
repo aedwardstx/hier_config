@@ -6,13 +6,12 @@
 //! - VXLAN L2 / L3 VNI overlay edges (`VxlanEdge`)
 
 use crate::common::{
-    access_iface, assert_l2_same, assert_l3_edge, bundle_member_iface, ip4, l1_bidir,
-    model_with_interfaces, ni, routed_iface1 as routed_iface, snap_models,
-    trunk_iface as common_trunk_iface,
+    access_iface, assert_l2_pairs, assert_l3_edge, assert_l3_edges, bundle_member_iface,
+    fhrp_iface, ifaces_model, ip4, l1_bidir, model_with_interfaces, ni,
+    routed_iface1 as routed_iface, snap_models, trunk_iface as common_trunk_iface, tunnel_iface,
 };
 use hier_config_ir::{
-    DEFAULT_VRF, FhrpProtocol, FirstHopRedundancyGroup, MlagDomain, NeutralInterface, SecretValue,
-    TunnelConfig, VlanRewrite, VxlanVniConfig,
+    DEFAULT_VRF, FhrpProtocol, MlagDomain, NeutralInterface, VlanRewrite, VxlanVniConfig,
 };
 use hier_config_topology::{synthesize_tunnel_edges, synthesize_vxlan_edges};
 use std::collections::{BTreeMap, BTreeSet};
@@ -20,51 +19,6 @@ use std::net::{IpAddr, Ipv4Addr};
 
 fn trunk_iface(name: &str, allowed: &[u16]) -> NeutralInterface {
     common_trunk_iface(name, None, allowed)
-}
-
-fn make_tunnel_iface(
-    name: &str,
-    cidr: &str,
-    src: Option<IpAddr>,
-    dst: Option<IpAddr>,
-    key: Option<u32>,
-    ipsec: Option<(&str, &str)>,
-) -> NeutralInterface {
-    let mut t = routed_iface(name, cidr);
-    t.tunnel = Some(Box::new(TunnelConfig {
-        source_ip: src,
-        destination_ip: dst,
-        mode: None,
-        tunnel_key: key,
-        ipsec_profile: ipsec.map(|(p, _)| p.to_string()),
-        pre_shared_key: ipsec.map(|(_, k)| SecretValue::new(k)),
-    }));
-    t
-}
-
-fn fhrp_iface(
-    name: &str,
-    cidr: &str,
-    protocol: FhrpProtocol,
-    group_id: u16,
-    virtual_ip: IpAddr,
-    priority: u16,
-    preempt: bool,
-) -> NeutralInterface {
-    let mut iface = routed_iface(name, cidr);
-    iface
-        .protocols_mut()
-        .fhrp_groups
-        .push(FirstHopRedundancyGroup {
-            protocol,
-            group_id,
-            virtual_ip,
-            priority,
-            preempt,
-            virtual_mac: None,
-            auth: None,
-        });
-    iface
 }
 
 #[test]
@@ -105,20 +59,15 @@ fn vlan_rewrite_swap_push_and_pop_connect_l2_and_l3_domains() {
         ]))
         .synthesize();
 
-    assert_l2_same(&topo.layer2, ("sw-a", "Vlan100"), ("sw-b", "Vlan200"), true);
+    assert_l2_pairs(
+        &topo.layer2,
+        &[
+            (("sw-a", "Vlan100"), ("sw-b", "Vlan200"), true),
+            (("sw-a", "Ethernet2"), ("sw-b", "Ethernet2"), true),
+            (("sw-a", "Ethernet3"), ("sw-b", "Ethernet3"), true),
+        ],
+    );
     assert_l3_edge(&topo.layer3, ("sw-a", "Vlan100"), ("sw-b", "Vlan200"), true);
-    assert_l2_same(
-        &topo.layer2,
-        ("sw-a", "Ethernet2"),
-        ("sw-b", "Ethernet2"),
-        true,
-    );
-    assert_l2_same(
-        &topo.layer2,
-        ("sw-a", "Ethernet3"),
-        ("sw-b", "Ethernet3"),
-        true,
-    );
 }
 
 #[test]
@@ -172,54 +121,49 @@ fn mlag_peer_link_merges_member_lag_broadcast_domains() {
 
 #[test]
 fn fhrp_vrrp_and_hsrp_active_owner_resolution_with_priority_and_ip_tiebreak() {
-    let r1 = model_with_interfaces(
-        None,
-        &[],
-        [
-            fhrp_iface(
-                "Vlan10",
-                "192.0.2.2/24",
-                FhrpProtocol::Vrrp,
-                10,
-                ip4(192, 0, 2, 1),
-                120,
-                true,
-            ),
-            fhrp_iface(
-                "Vlan20",
-                "198.51.100.2/24",
-                FhrpProtocol::Hsrp,
-                20,
-                ip4(198, 51, 100, 1),
-                110,
-                true,
-            ),
-        ],
-    );
-    let r2 = model_with_interfaces(
-        None,
-        &[],
-        [
-            fhrp_iface(
-                "Vlan10",
-                "192.0.2.3/24",
-                FhrpProtocol::Vrrp,
-                10,
-                ip4(192, 0, 2, 1),
-                100,
-                false,
-            ),
-            fhrp_iface(
-                "Vlan20",
-                "198.51.100.3/24",
-                FhrpProtocol::Hsrp,
-                20,
-                ip4(198, 51, 100, 1),
-                110,
-                true,
-            ),
-        ],
-    );
+    let v4_fhrp = |n, ip, proto, gid, vip, prio, preempt| {
+        fhrp_iface(n, Some(ip), None, proto, gid, vip, prio, preempt)
+    };
+    let r1 = ifaces_model([
+        v4_fhrp(
+            "Vlan10",
+            "192.0.2.2/24",
+            FhrpProtocol::Vrrp,
+            10,
+            ip4(192, 0, 2, 1),
+            120,
+            true,
+        ),
+        v4_fhrp(
+            "Vlan20",
+            "198.51.100.2/24",
+            FhrpProtocol::Hsrp,
+            20,
+            ip4(198, 51, 100, 1),
+            110,
+            true,
+        ),
+    ]);
+    let r2 = ifaces_model([
+        v4_fhrp(
+            "Vlan10",
+            "192.0.2.3/24",
+            FhrpProtocol::Vrrp,
+            10,
+            ip4(192, 0, 2, 1),
+            100,
+            false,
+        ),
+        v4_fhrp(
+            "Vlan20",
+            "198.51.100.3/24",
+            FhrpProtocol::Hsrp,
+            20,
+            ip4(198, 51, 100, 1),
+            110,
+            true,
+        ),
+    ]);
 
     let topo = snap_models([("r1", r1), ("r2", r2)]).synthesize();
     assert_eq!(
@@ -235,29 +179,25 @@ fn fhrp_vrrp_and_hsrp_active_owner_resolution_with_priority_and_ip_tiebreak() {
 #[test]
 fn gre_and_ipsec_tunnel_overlay_edges_and_mismatch_rejection() {
     let make = |lo_cidr, src, dst, t0_cidr, t1_cidr, bad_key| {
-        model_with_interfaces(
-            None,
-            &[],
-            [
-                routed_iface("Loopback0", lo_cidr),
-                make_tunnel_iface(
-                    "Tunnel0",
-                    t0_cidr,
-                    Some(src),
-                    Some(dst),
-                    Some(42),
-                    Some(("IPSEC-PROF", "shared-secret-key")),
-                ),
-                make_tunnel_iface(
-                    "Tunnel1",
-                    t1_cidr,
-                    Some(src),
-                    Some(dst),
-                    Some(99),
-                    Some(("IPSEC-PROF", bad_key)),
-                ),
-            ],
-        )
+        ifaces_model([
+            routed_iface("Loopback0", lo_cidr),
+            tunnel_iface(
+                "Tunnel0",
+                Some(t0_cidr),
+                Some(src),
+                Some(dst),
+                Some(42),
+                Some(("IPSEC-PROF", "shared-secret-key")),
+            ),
+            tunnel_iface(
+                "Tunnel1",
+                Some(t1_cidr),
+                Some(src),
+                Some(dst),
+                Some(99),
+                Some(("IPSEC-PROF", bad_key)),
+            ),
+        ])
     };
     let snapshot = snap_models([
         (
@@ -293,14 +233,19 @@ fn gre_and_ipsec_tunnel_overlay_edges_and_mismatch_rejection() {
     );
 
     let topo = snapshot.synthesize();
-    assert_l3_edge(&topo.layer3, ("r1", "Tunnel0"), ("r2", "Tunnel0"), true);
-    assert_l3_edge(&topo.layer3, ("r1", "Tunnel1"), ("r2", "Tunnel1"), false);
+    assert_l3_edges(
+        &topo.layer3,
+        &[
+            (("r1", "Tunnel0"), ("r2", "Tunnel0"), true),
+            (("r1", "Tunnel1"), ("r2", "Tunnel1"), false),
+        ],
+    );
 }
 
 #[test]
 fn vxlan_l2_and_l3_vni_overlay_edges_respect_rts_and_flood_lists() {
     let make_vtep = |lo_cidr, peer_vtep| {
-        let mut leaf = model_with_interfaces(None, &[], [routed_iface("Loopback1", lo_cidr)]);
+        let mut leaf = ifaces_model([routed_iface("Loopback1", lo_cidr)]);
         let mut vni_l2 = VxlanVniConfig::l2(10010, 10);
         vni_l2.source_interface = Some("Loopback1".to_string());
         vni_l2.flood_vteps.insert(peer_vtep);
@@ -339,21 +284,17 @@ fn vxlan_l2_and_l3_vni_overlay_edges_respect_rts_and_flood_lists() {
 #[test]
 fn multipoint_gre_dmvpn_tunnels_synthesize_edges_without_explicit_destination() {
     let make_dmvpn = |lo_cidr, tun_cidr, src, dst, psk| {
-        model_with_interfaces(
-            None,
-            &[],
-            [
-                routed_iface("Loopback0", lo_cidr),
-                make_tunnel_iface(
-                    "Tunnel0",
-                    tun_cidr,
-                    Some(src),
-                    dst,
-                    Some(100),
-                    Some(("DMVPN-PROF", psk)),
-                ),
-            ],
-        )
+        ifaces_model([
+            routed_iface("Loopback0", lo_cidr),
+            tunnel_iface(
+                "Tunnel0",
+                Some(tun_cidr),
+                Some(src),
+                dst,
+                Some(100),
+                Some(("DMVPN-PROF", psk)),
+            ),
+        ])
     };
     let snapshot = snap_models([
         (
@@ -409,23 +350,13 @@ fn multipoint_gre_dmvpn_tunnels_synthesize_edges_without_explicit_destination() 
     }));
 
     let topo = snapshot.synthesize();
-    assert_l3_edge(
+    assert_l3_edges(
         &topo.layer3,
-        ("hub", "Tunnel0"),
-        ("spoke1", "Tunnel0"),
-        true,
-    );
-    assert_l3_edge(
-        &topo.layer3,
-        ("hub", "Tunnel0"),
-        ("spoke2", "Tunnel0"),
-        true,
-    );
-    assert_l3_edge(
-        &topo.layer3,
-        ("hub", "Tunnel0"),
-        ("spoke-bad", "Tunnel0"),
-        false,
+        &[
+            (("hub", "Tunnel0"), ("spoke1", "Tunnel0"), true),
+            (("hub", "Tunnel0"), ("spoke2", "Tunnel0"), true),
+            (("hub", "Tunnel0"), ("spoke-bad", "Tunnel0"), false),
+        ],
     );
 }
 
@@ -433,51 +364,39 @@ fn multipoint_gre_dmvpn_tunnels_synthesize_edges_without_explicit_destination() 
 fn wildcard_zero_ikev2_keyring_and_incomplete_tunnels_handled_gracefully() {
     let unspec = IpAddr::V4(Ipv4Addr::UNSPECIFIED);
     let ike = Some(("IKEV2-WILD", "wild-psk"));
-    let hub = model_with_interfaces(
-        None,
-        &[],
-        [
-            routed_iface("Loopback0", "198.51.100.1/32"),
-            make_tunnel_iface(
-                "Tunnel0",
-                "10.200.0.1/24",
-                Some(ip4(198, 51, 100, 1)),
-                Some(unspec),
-                None,
-                ike,
-            ),
-        ],
-    );
-    let spoke = model_with_interfaces(
-        None,
-        &[],
-        [
-            routed_iface("Loopback0", "198.51.100.2/32"),
-            make_tunnel_iface(
-                "Tunnel0",
-                "10.200.0.2/24",
-                Some(ip4(198, 51, 100, 2)),
-                Some(ip4(198, 51, 100, 1)),
-                None,
-                ike,
-            ),
-        ],
-    );
-    let incomplete = model_with_interfaces(
-        None,
-        &[],
-        [
-            make_tunnel_iface(
-                "Tunnel0",
-                "10.200.0.3/24",
-                Some(unspec),
-                Some(unspec),
-                None,
-                ike,
-            ),
-            make_tunnel_iface("Tunnel1", "10.200.0.4/24", None, None, None, None),
-        ],
-    );
+    let hub = ifaces_model([
+        routed_iface("Loopback0", "198.51.100.1/32"),
+        tunnel_iface(
+            "Tunnel0",
+            Some("10.200.0.1/24"),
+            Some(ip4(198, 51, 100, 1)),
+            Some(unspec),
+            None,
+            ike,
+        ),
+    ]);
+    let spoke = ifaces_model([
+        routed_iface("Loopback0", "198.51.100.2/32"),
+        tunnel_iface(
+            "Tunnel0",
+            Some("10.200.0.2/24"),
+            Some(ip4(198, 51, 100, 2)),
+            Some(ip4(198, 51, 100, 1)),
+            None,
+            ike,
+        ),
+    ]);
+    let incomplete = ifaces_model([
+        tunnel_iface(
+            "Tunnel0",
+            Some("10.200.0.3/24"),
+            Some(unspec),
+            Some(unspec),
+            None,
+            ike,
+        ),
+        tunnel_iface("Tunnel1", Some("10.200.0.4/24"), None, None, None, None),
+    ]);
 
     let snapshot = snap_models([("hub", hub), ("spoke", spoke), ("incomplete", incomplete)]);
     let tunnel_edges = synthesize_tunnel_edges(&snapshot);
@@ -490,11 +409,11 @@ fn wildcard_zero_ikev2_keyring_and_incomplete_tunnels_handled_gracefully() {
     }));
 
     let topo = snapshot.synthesize();
-    assert_l3_edge(&topo.layer3, ("hub", "Tunnel0"), ("spoke", "Tunnel0"), true);
-    assert_l3_edge(
+    assert_l3_edges(
         &topo.layer3,
-        ("hub", "Tunnel0"),
-        ("incomplete", "Tunnel0"),
-        false,
+        &[
+            (("hub", "Tunnel0"), ("spoke", "Tunnel0"), true),
+            (("hub", "Tunnel0"), ("incomplete", "Tunnel0"), false),
+        ],
     );
 }

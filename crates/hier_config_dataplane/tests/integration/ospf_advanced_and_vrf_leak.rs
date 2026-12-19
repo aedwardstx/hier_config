@@ -193,83 +193,76 @@ fn ospf_e1_preferred_over_e2_and_e2_forwarder_cost_tie_breaker() {
 
 #[test]
 fn ospf_default_originate_max_metric_and_loopback_network_types() {
-    let eos_node = |idx, e1, c1, e2, c2, n1, n2, extra_if, extra_ospf| {
+    let eos_node = |idx, e1, c1, e2, c2, n1, n2, ex_if, ex_o| {
         format!(
-            "\
-hostname r{idx}
-{extra_if}interface Ethernet1
- no switchport
- ip address {e1}/30
- ip ospf cost {c1}
-interface Ethernet2
- no switchport
- ip address {e2}/30
- ip ospf cost {c2}
-router ospf 1
- router-id 192.0.2.{idx}
-{extra_ospf} network {n1}/30 area 0
- network {n2}/30 area 0
-"
+            "hostname r{idx}\n{ex_if}interface Ethernet1\n no switchport\n ip address {e1}/30\n ip ospf cost {c1}\n\
+             interface Ethernet2\n no switchport\n ip address {e2}/30\n ip ospf cost {c2}\n\
+             router ospf 1\n router-id 192.0.2.{idx}\n{ex_o} network {n1}/30 area 0\n network {n2}/30 area 0\n"
         )
     };
-    let nodes = [
+    let r4_if = "interface Loopback0\n ip address 192.0.2.4/24\ninterface Loopback1\n ip address 203.0.113.1/24\n ip ospf network point-to-point\n";
+    let r4_o = " default-information originate always metric 15 metric-type 1\n network 192.0.2.0/24 area 0\n network 203.0.113.0/24 area 0\n";
+    let cfgs = [
         (
-            1,
-            "198.51.100.1",
-            5,
-            "198.51.100.5",
-            20,
-            "198.51.100.0",
-            "198.51.100.4",
-            "",
-            "",
+            "r1",
+            eos_node(
+                1,
+                "198.51.100.1",
+                5,
+                "198.51.100.5",
+                20,
+                "198.51.100.0",
+                "198.51.100.4",
+                "",
+                "",
+            ),
         ),
         (
-            2,
-            "198.51.100.2",
-            5,
-            "198.51.100.9",
-            5,
-            "198.51.100.0",
-            "198.51.100.8",
-            "",
-            " max-metric router-lsa\n",
+            "r2",
+            eos_node(
+                2,
+                "198.51.100.2",
+                5,
+                "198.51.100.9",
+                5,
+                "198.51.100.0",
+                "198.51.100.8",
+                "",
+                " max-metric router-lsa\n",
+            ),
         ),
         (
-            3,
-            "198.51.100.6",
-            20,
-            "198.51.100.13",
-            20,
-            "198.51.100.4",
-            "198.51.100.12",
-            "",
-            "",
+            "r3",
+            eos_node(
+                3,
+                "198.51.100.6",
+                20,
+                "198.51.100.13",
+                20,
+                "198.51.100.4",
+                "198.51.100.12",
+                "",
+                "",
+            ),
         ),
         (
-            4,
-            "198.51.100.10",
-            5,
-            "198.51.100.14",
-            20,
-            "198.51.100.8",
-            "198.51.100.12",
-            "interface Loopback0\n ip address 192.0.2.4/24\ninterface Loopback1\n ip address 203.0.113.1/24\n ip ospf network point-to-point\n",
-            " default-information originate always metric 15 metric-type 1\n network 192.0.2.0/24 area 0\n network 203.0.113.0/24 area 0\n",
+            "r4",
+            eos_node(
+                4,
+                "198.51.100.10",
+                5,
+                "198.51.100.14",
+                20,
+                "198.51.100.8",
+                "198.51.100.12",
+                r4_if,
+                r4_o,
+            ),
         ),
     ];
-    let cfgs: Vec<_> = nodes
-        .into_iter()
-        .map(|(i, e1, c1, e2, c2, n1, n2, ex_if, ex_o)| {
-            (
-                format!("r{i}"),
-                eos_node(i, e1, c1, e2, c2, n1, n2, ex_if, ex_o),
-            )
-        })
-        .collect();
     let dp = dataplane_from_configs(
         Platform::AristaEos,
-        cfgs.iter().map(|(n, c)| (n.as_str(), c.as_str())),
+        cfgs.iter().map(|(n, c)| (*n, c.as_str())),
     );
     assert!(dp.report().converged);
 
@@ -289,43 +282,16 @@ router ospf 1
 
 #[test]
 fn bgp_rt_vrf_leaking_with_route_map_and_cross_vrf_traceroute() {
-    let pe1 = "\
-hostname pe1
-vrf definition VRF_A
- rd 65001:1
- route-target export 65001:100
- route-target import 65001:200
- import map ALLOW_B
-vrf definition VRF_B
- rd 65001:2
- route-target export 65001:200
- route-target import 65001:100
-ip prefix-list PL_B seq 10 permit 198.51.100.0/24 le 30
-route-map ALLOW_B permit 10
- match ip address prefix-list PL_B
-interface GigabitEthernet0/0
- vrf forwarding VRF_A
- ip address 192.0.2.1 255.255.255.252
- no shutdown
-interface GigabitEthernet0/1
- vrf forwarding VRF_B
- ip address 198.51.100.1 255.255.255.252
- no shutdown
-interface Loopback20
- vrf forwarding VRF_B
- ip address 203.0.113.1 255.255.255.0
-";
+    let pe1 = "hostname pe1\nvrf definition VRF_A\n rd 65001:1\n route-target export 65001:100\n route-target import 65001:200\n import map ALLOW_B\n\
+        vrf definition VRF_B\n rd 65001:2\n route-target export 65001:200\n route-target import 65001:100\n\
+        ip prefix-list PL_B seq 10 permit 198.51.100.0/24 le 30\nroute-map ALLOW_B permit 10\n match ip address prefix-list PL_B\n\
+        interface GigabitEthernet0/0\n vrf forwarding VRF_A\n ip address 192.0.2.1 255.255.255.252\n no shutdown\n\
+        interface GigabitEthernet0/1\n vrf forwarding VRF_B\n ip address 198.51.100.1 255.255.255.252\n no shutdown\n\
+        interface Loopback20\n vrf forwarding VRF_B\n ip address 203.0.113.1 255.255.255.0\n";
     let ce = |name, vrf, ip, gw| {
         format!(
-            "\
-hostname {name}
-vrf definition {vrf}
-interface GigabitEthernet0/0
- vrf forwarding {vrf}
- ip address {ip} 255.255.255.252
- no shutdown
-ip route vrf {vrf} 0.0.0.0 0.0.0.0 {gw}
-"
+            "hostname {name}\nvrf definition {vrf}\ninterface GigabitEthernet0/0\n vrf forwarding {vrf}\n\
+             \x20ip address {ip} 255.255.255.252\n no shutdown\nip route vrf {vrf} 0.0.0.0 0.0.0.0 {gw}\n"
         )
     };
 
@@ -440,25 +406,11 @@ fn junos_rib_groups_cross_vrf_leaking_and_traceroute() {
 
 #[test]
 fn ospf_and_vrf_codecs_roundtrip_ios_eos_junos_xr() {
-    let ios_raw = "\
-hostname r_ios
-vrf definition CUST_A
- rd 65001:1
- route-target import 65001:100
- route-target export 65001:100
- import map IMP_A
- export map EXP_A
-interface Loopback0
- ip address 192.0.2.1 255.255.255.0
- ip ospf network point-to-point
-router ospf 1
- router-id 192.0.2.1
- network 192.0.2.0 0.0.0.255 area 1
- area 1 stub no-summary
- default-information originate always metric 10 metric-type 1
- max-metric router-lsa
- redistribute bgp 65001 subnets metric 25 metric-type 1 route-map BGP_TO_OSPF
-";
+    let ios_raw = "hostname r_ios\nvrf definition CUST_A\n rd 65001:1\n route-target import 65001:100\n route-target export 65001:100\n import map IMP_A\n export map EXP_A\n\
+        interface Loopback0\n ip address 192.0.2.1 255.255.255.0\n ip ospf network point-to-point\n\
+        router ospf 1\n router-id 192.0.2.1\n network 192.0.2.0 0.0.0.255 area 1\n area 1 stub no-summary\n\
+        \x20default-information originate always metric 10 metric-type 1\n max-metric router-lsa\n\
+        \x20redistribute bgp 65001 subnets metric 25 metric-type 1 route-map BGP_TO_OSPF\n";
     let ios_dev = parse_device(Platform::CiscoIos, ios_raw);
     let adv = ios_dev
         .neutral
@@ -480,34 +432,19 @@ router ospf 1
         ios_re.neutral.routing.ospf_processes
     );
 
-    let xr_raw = "\
-hostname r_xr
-vrf CUST_X
- description Customer X
- address-family ipv4 unicast
-  import route-target
-   65001:10
-  export route-target
-   65001:20
-  import route-policy RP_IN
-  export route-policy RP_OUT
-";
+    let xr_raw = "hostname r_xr\nvrf CUST_X\n description Customer X\n address-family ipv4 unicast\n  import route-target\n   65001:10\n  export route-target\n   65001:20\n  import route-policy RP_IN\n  export route-policy RP_OUT\n";
     let xr_dev = parse_device(Platform::CiscoXr, xr_raw);
-    let xr_vrf = xr_dev.neutral.vrfs.get("CUST_X").expect("CUST_X");
-    assert!(xr_vrf.import_route_targets.contains("65001:10"));
-    assert!(xr_vrf.export_route_targets.contains("65001:20"));
+    let xr_vrf = &xr_dev.neutral.vrfs["CUST_X"];
+    assert!(
+        xr_vrf.import_route_targets.contains("65001:10")
+            && xr_vrf.export_route_targets.contains("65001:20")
+    );
     assert_neutral_roundtrip(&xr_dev, Platform::CiscoXr);
 
-    let junos_raw = "\
-set system host-name r_junos
-set routing-options rib-groups RG1 export-rib inet.0
-set routing-options rib-groups RG1 import-rib inet.0
-set routing-options rib-groups RG1 import-rib VRF_A.inet.0
-set routing-options rib-groups RG1 import-policy POL1
-set protocols ospf area 0.0.0.1 stub no-summaries
-set protocols ospf area 0.0.0.1 interface ge-0/0/0.0 interface-type p2p
-set protocols ospf overload
-";
+    let junos_raw = "set system host-name r_junos\nset routing-options rib-groups RG1 export-rib inet.0\n\
+        set routing-options rib-groups RG1 import-rib inet.0\nset routing-options rib-groups RG1 import-rib VRF_A.inet.0\n\
+        set routing-options rib-groups RG1 import-policy POL1\nset protocols ospf area 0.0.0.1 stub no-summaries\n\
+        set protocols ospf area 0.0.0.1 interface ge-0/0/0.0 interface-type p2p\nset protocols ospf overload\n";
     let junos_dev = parse_device(Platform::JuniperJunos, junos_raw);
     assert!(
         junos_dev
@@ -592,28 +529,13 @@ fn junos_rib_group_helpers_coverage() {
 
 #[test]
 fn ospf_vrf_codec_variants_ios_eos_xr_junos() {
-    let ios_raw = "\
-hostname r_ios_var
-vrf definition V1
- address-family ipv4
-  route-target import 65001:1
-  route-target export 65001:2
-  route-target both 65001:3
-interface GigabitEthernet0/0
- ip address 198.51.100.1 255.255.255.252
- ip ospf network broadcast
-interface Loopback0
- ip address 192.0.2.1 255.255.255.255
- ip ospf network loopback
-router ospf 1
- router-id 192.0.2.1
- passive-interface default
- no passive-interface default
- network 198.51.100.0 0.0.0.3 area 2
- area 2 nssa no-redistribution no-summary default-information-originate
- default-information originate metric 5 metric-type 2 route-map RM_DEF
- redistribute connected subnets metric 10 metric-type 1 route-map RM_CONN
-";
+    let ios_raw = "hostname r_ios_var\nvrf definition V1\n address-family ipv4\n  route-target import 65001:1\n  route-target export 65001:2\n  route-target both 65001:3\n\
+        interface GigabitEthernet0/0\n ip address 198.51.100.1 255.255.255.252\n ip ospf network broadcast\n\
+        interface Loopback0\n ip address 192.0.2.1 255.255.255.255\n ip ospf network loopback\n\
+        router ospf 1\n router-id 192.0.2.1\n passive-interface default\n no passive-interface default\n\
+        \x20network 198.51.100.0 0.0.0.3 area 2\n area 2 nssa no-redistribution no-summary default-information-originate\n\
+        \x20default-information originate metric 5 metric-type 2 route-map RM_DEF\n\
+        \x20redistribute connected subnets metric 10 metric-type 1 route-map RM_CONN\n";
     let ios_dev = parse_device(Platform::CiscoIos, ios_raw);
     let adv = ios_dev
         .neutral
@@ -626,53 +548,38 @@ router ospf 1
     );
     assert_ne!(render_platform(&ios_dev, Platform::CiscoIos), "");
 
-    let eos_raw = "\
-hostname r_eos_var
-vrf instance CUST_E
-router bgp 65001
- vrf CUST_E
-  route-target import ipv4 65001:10
-  route-target export evpn 65001:20
-  route-target both 65001:30
-router ospf 1
- area 1 stub
- area 2 nssa default-information-originate
-";
+    let eos_raw = "hostname r_eos_var\nvrf instance CUST_E\nrouter bgp 65001\n vrf CUST_E\n  route-target import ipv4 65001:10\n  route-target export evpn 65001:20\n  route-target both 65001:30\nrouter ospf 1\n area 1 stub\n area 2 nssa default-information-originate\n";
     let eos_dev = parse_device(Platform::AristaEos, eos_raw);
-    let cust_e = eos_dev.neutral.vrfs.get("CUST_E").expect("CUST_E");
-    assert!(cust_e.import_route_targets.contains("65001:10"));
-    assert!(cust_e.export_route_targets.contains("65001:20"));
-    assert!(cust_e.import_route_targets.contains("65001:30"));
-    assert!(cust_e.export_route_targets.contains("65001:30"));
+    let cust_e = &eos_dev.neutral.vrfs["CUST_E"];
+    assert!(
+        cust_e.import_route_targets.contains("65001:10")
+            && cust_e.import_route_targets.contains("65001:30")
+    );
+    assert!(
+        cust_e.export_route_targets.contains("65001:20")
+            && cust_e.export_route_targets.contains("65001:30")
+    );
     assert_ne!(render_platform(&eos_dev, Platform::AristaEos), "");
 
-    let xr_raw = "\
-hostname r_xr_var
-vrf CUST_XR
- address-family ipv4 unicast
-  import route-target 65001:41
-  export route-target 65001:42
-";
+    let xr_raw = "hostname r_xr_var\nvrf CUST_XR\n address-family ipv4 unicast\n  import route-target 65001:41\n  export route-target 65001:42\n";
     let xr_dev = parse_device(Platform::CiscoXr, xr_raw);
-    let cust_xr = xr_dev.neutral.vrfs.get("CUST_XR").expect("CUST_XR");
-    assert!(cust_xr.import_route_targets.contains("65001:41"));
-    assert!(cust_xr.export_route_targets.contains("65001:42"));
+    let cust_xr = &xr_dev.neutral.vrfs["CUST_XR"];
+    assert!(
+        cust_xr.import_route_targets.contains("65001:41")
+            && cust_xr.export_route_targets.contains("65001:42")
+    );
 
-    let junos_raw = "\
-set system host-name r_junos_var
-set routing-instances VRF_J instance-type vrf
-set routing-instances VRF_J vrf-target target:65001:9
-set routing-instances VRF_J vrf-target import target:65001:10
-set routing-instances VRF_J vrf-target export target:65001:11
-set routing-options interface-routes rib-group inet RG_J
-set protocols ospf area 0.0.0.2 nssa no-summaries
-set protocols ospf area 0.0.0.2 nssa default-lsa default-metric 1
-set protocols ospf area 0.0.0.2 interface ge-0/0/1.0 interface-type broadcast
-";
+    let junos_raw = "set system host-name r_junos_var\nset routing-instances VRF_J instance-type vrf\n\
+        set routing-instances VRF_J vrf-target target:65001:9\nset routing-instances VRF_J vrf-target import target:65001:10\n\
+        set routing-instances VRF_J vrf-target export target:65001:11\nset routing-options interface-routes rib-group inet RG_J\n\
+        set protocols ospf area 0.0.0.2 nssa no-summaries\nset protocols ospf area 0.0.0.2 nssa default-lsa default-metric 1\n\
+        set protocols ospf area 0.0.0.2 interface ge-0/0/1.0 interface-type broadcast\n";
     let junos_dev = parse_device(Platform::JuniperJunos, junos_raw);
-    let vrf_j = junos_dev.neutral.vrfs.get("VRF_J").expect("VRF_J");
-    assert!(vrf_j.import_route_targets.contains("65001:9"));
-    assert!(vrf_j.import_route_targets.contains("65001:10"));
+    let vrf_j = &junos_dev.neutral.vrfs["VRF_J"];
+    assert!(
+        vrf_j.import_route_targets.contains("65001:9")
+            && vrf_j.import_route_targets.contains("65001:10")
+    );
     assert!(vrf_j.export_route_targets.contains("65001:11"));
     assert_ne!(render_platform(&junos_dev, Platform::JuniperJunos), "");
 }

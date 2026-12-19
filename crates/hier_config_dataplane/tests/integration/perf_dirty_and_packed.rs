@@ -221,48 +221,20 @@ fn add_50_clean_bgp_devices(mut snap: NetworkSnapshot) -> NetworkSnapshot {
 
 #[test]
 fn dirty_set_convergence_isolates_oscillating_gadget_from_50_clean_nodes() {
-    let osc0 = "\
-hostname osc0
-interface Loopback0
- ip address 192.0.2.100/32
-interface Ethernet1
- no switchport
- ip address 10.10.1.1/30
-interface Ethernet2
- no switchport
- ip address 10.10.2.1/30
-interface Ethernet3
- no switchport
- ip address 10.10.3.1/30
-router bgp 65000
- router-id 10.10.0.0
- network 192.0.2.100/32
- neighbor 10.10.1.2 remote-as 65001
- neighbor 10.10.2.2 remote-as 65002
- neighbor 10.10.3.2 remote-as 65003
-";
+    let osc0 = "hostname osc0\ninterface Loopback0\n ip address 192.0.2.100/32\n\
+        interface Ethernet1\n no switchport\n ip address 10.10.1.1/30\n\
+        interface Ethernet2\n no switchport\n ip address 10.10.2.1/30\n\
+        interface Ethernet3\n no switchport\n ip address 10.10.3.1/30\n\
+        router bgp 65000\n router-id 10.10.0.0\n network 192.0.2.100/32\n\
+        \x20neighbor 10.10.1.2 remote-as 65001\n neighbor 10.10.2.2 remote-as 65002\n neighbor 10.10.3.2 remote-as 65003\n";
     let osc = |idx, e2, e3, hi_p, hi_as, lo_p, lo_as| {
         format!(
-            "\
-hostname osc{idx}
-interface Ethernet1
- no switchport
- ip address 10.10.{idx}.2/30
-interface Ethernet2
- no switchport
- ip address {e2}
-interface Ethernet3
- no switchport
- ip address {e3}
-route-map PREF_HIGH permit 10
- set local-preference 200
-router bgp {}
- router-id 10.10.0.{idx}
- neighbor 10.10.{idx}.1 remote-as 65000
- neighbor {hi_p} remote-as {hi_as}
- neighbor {hi_p} route-map PREF_HIGH in
- neighbor {lo_p} remote-as {lo_as}
-",
+            "hostname osc{idx}\ninterface Ethernet1\n no switchport\n ip address 10.10.{idx}.2/30\n\
+             interface Ethernet2\n no switchport\n ip address {e2}\n\
+             interface Ethernet3\n no switchport\n ip address {e3}\n\
+             route-map PREF_HIGH permit 10\n set local-preference 200\n\
+             router bgp {}\n router-id 10.10.0.{idx}\n neighbor 10.10.{idx}.1 remote-as 65000\n\
+             \x20neighbor {hi_p} remote-as {hi_as}\n neighbor {hi_p} route-map PREF_HIGH in\n neighbor {lo_p} remote-as {lo_as}\n",
             65000 + idx
         )
     };

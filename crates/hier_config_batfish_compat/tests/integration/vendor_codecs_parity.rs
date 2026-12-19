@@ -22,19 +22,16 @@ use hier_config_topology::NetworkSnapshot;
 
 use crate::common::{p4, tcp_flow};
 
-#[allow(clippy::needless_pass_by_value)]
-fn assert_tcp_trace(
+fn assert_tcp_cases(
     engine: &TracerouteEngine<'_>,
-    loc: StartLocation,
-    src: &str,
-    dst: &str,
-    port: u16,
-    expected: FlowDisposition,
+    cases: &[(StartLocation, &str, &str, u16, FlowDisposition)],
 ) {
-    assert_eq!(
-        engine.trace(&loc, tcp_flow(p4(src), p4(dst), port))[0].disposition,
-        expected
-    );
+    for (loc, src, dst, port, expected) in cases {
+        assert_eq!(
+            engine.trace(loc, tcp_flow(p4(src), p4(dst), *port))[0].disposition,
+            *expected
+        );
+    }
 }
 
 #[test]
@@ -98,21 +95,25 @@ fn hp_procurve_end_to_end_svi_routing_acl_and_fixture_parity() {
 
     let dp = Dataplane::from_snapshot(&snap);
     let engine = TracerouteEngine::new(&dp);
-    assert_tcp_trace(
+    let sw1 = StartLocation::node_vrf("sw1", "default");
+    assert_tcp_cases(
         &engine,
-        StartLocation::node_vrf("sw1", "default"),
-        "192.0.2.1",
-        "203.0.113.1",
-        443,
-        FlowDisposition::Accepted,
-    );
-    assert_tcp_trace(
-        &engine,
-        StartLocation::node_vrf("sw1", "default"),
-        "192.0.2.1",
-        "203.0.113.1",
-        23,
-        FlowDisposition::DeniedOut,
+        &[
+            (
+                sw1.clone(),
+                "192.0.2.1",
+                "203.0.113.1",
+                443,
+                FlowDisposition::Accepted,
+            ),
+            (
+                sw1,
+                "192.0.2.1",
+                "203.0.113.1",
+                23,
+                FlowDisposition::DeniedOut,
+            ),
+        ],
     );
 }
 
@@ -136,21 +137,25 @@ fn palo_alto_and_cisco_asa_end_to_end_dataplane_and_corpus_fixtures() {
         .with_device("fw-panos", NeutralDeviceConfig::from_model(panos_model));
     let dp = Dataplane::from_snapshot(&snap);
     let engine = TracerouteEngine::new(&dp);
-    assert_tcp_trace(
+    let panos_in = StartLocation::interface("fw-panos", "ethernet1/1");
+    assert_tcp_cases(
         &engine,
-        StartLocation::interface("fw-panos", "ethernet1/1"),
-        "192.0.2.10",
-        "198.51.100.10",
-        443,
-        FlowDisposition::DeliveredToSubnet,
-    );
-    assert_tcp_trace(
-        &engine,
-        StartLocation::interface("fw-panos", "ethernet1/1"),
-        "192.0.2.10",
-        "198.51.100.10",
-        22,
-        FlowDisposition::DeniedOut,
+        &[
+            (
+                panos_in.clone(),
+                "192.0.2.10",
+                "198.51.100.10",
+                443,
+                FlowDisposition::DeliveredToSubnet,
+            ),
+            (
+                panos_in,
+                "192.0.2.10",
+                "198.51.100.10",
+                22,
+                FlowDisposition::DeniedOut,
+            ),
+        ],
     );
 
     // 2. Live Cisco ASA security-level zone verification.
@@ -172,21 +177,24 @@ fn palo_alto_and_cisco_asa_end_to_end_dataplane_and_corpus_fixtures() {
     );
     let asa_dp = Dataplane::from_snapshot(&asa_snap);
     let asa_engine = TracerouteEngine::new(&asa_dp);
-    assert_tcp_trace(
+    assert_tcp_cases(
         &asa_engine,
-        StartLocation::interface("fw-asa", "GigabitEthernet0/0"),
-        "192.0.2.10",
-        "203.0.113.10",
-        443,
-        FlowDisposition::DeliveredToSubnet,
-    );
-    assert_tcp_trace(
-        &asa_engine,
-        StartLocation::interface("fw-asa", "GigabitEthernet0/1"),
-        "203.0.113.10",
-        "192.0.2.10",
-        443,
-        FlowDisposition::DeniedOut,
+        &[
+            (
+                StartLocation::interface("fw-asa", "GigabitEthernet0/0"),
+                "192.0.2.10",
+                "203.0.113.10",
+                443,
+                FlowDisposition::DeliveredToSubnet,
+            ),
+            (
+                StartLocation::interface("fw-asa", "GigabitEthernet0/1"),
+                "203.0.113.10",
+                "192.0.2.10",
+                443,
+                FlowDisposition::DeniedOut,
+            ),
+        ],
     );
 
     // 3. Upstream Batfish corpus fixtures (when .cache/batfish-corpus is present).

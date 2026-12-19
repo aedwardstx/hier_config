@@ -46,37 +46,14 @@ fn srv6_xr_node(
         String::new()
     };
     let raw = format!(
-        "\
-hostname {name}
-{vrf_hdr}interface Loopback0
- ipv6 address fc00:0:{idx}::1/128
-{vrf_lo}interface GigabitEthernet0/0/0/0
- ipv6 address {g0}
-interface GigabitEthernet0/0/0/1
- ipv6 address {g1}
-segment-routing
- srv6
-  encapsulation
-   source-address fc00:0:{idx}::1
-{fmt}  locators
-   locator MAIN
-    micro-segment behavior unode psp-usd
-    prefix fc00:0:{idx}::/48
-router isis CORE
- net 49.0001.0010.0000.000{idx}.00
- address-family ipv6 unicast
-  metric-style wide
-  segment-routing srv6
-   locator MAIN
- interface GigabitEthernet0/0/0/0
-  point-to-point
-  address-family ipv4 unicast
-   metric {m0}
-{frr} interface GigabitEthernet0/0/0/1
-  point-to-point
-  address-family ipv4 unicast
-   metric {m1}
-{bgp}"
+        "hostname {name}\n{vrf_hdr}interface Loopback0\n ipv6 address fc00:0:{idx}::1/128\n\
+         {vrf_lo}interface GigabitEthernet0/0/0/0\n ipv6 address {g0}\n\
+         interface GigabitEthernet0/0/0/1\n ipv6 address {g1}\n\
+         segment-routing\n srv6\n  encapsulation\n   source-address fc00:0:{idx}::1\n\
+         {fmt}  locators\n   locator MAIN\n    micro-segment behavior unode psp-usd\n    prefix fc00:0:{idx}::/48\n\
+         router isis CORE\n net 49.0001.0010.0000.000{idx}.00\n address-family ipv6 unicast\n  metric-style wide\n  segment-routing srv6\n   locator MAIN\n\
+         \x20interface GigabitEthernet0/0/0/0\n  point-to-point\n  address-family ipv4 unicast\n   metric {m0}\n\
+         {frr} interface GigabitEthernet0/0/0/1\n  point-to-point\n  address-family ipv4 unicast\n   metric {m1}\n{bgp}"
     );
     parse_device(Platform::CiscoXr, &raw)
 }

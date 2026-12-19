@@ -18,9 +18,10 @@ use hier_config_ir::{
 use hier_config_topology::NetworkSnapshot;
 
 use crate::common::{
-    add_zones, assert_empty_residual, assert_neutral_roundtrip, assert_trace_disp, bdd_dst_v4,
-    bdd_src_v4, flow_with, from_model, host_v4, icmp_flow_v4 as icmp_echo, ip_pfx, make_iface,
-    model_with_ifaces, parse_device, render_platform, tcp_flow_v4 as tcp_flow, v4a, v6_addr,
+    add_zones, assert_empty_residual, assert_neutral_roundtrip, assert_trace_disp,
+    assert_witnesses_reproduce, bdd_dst_v4, bdd_src_v4, flow_with, from_model, fw_two_hosts,
+    host_v4, icmp_flow_v4 as icmp_echo, ip_pfx, make_iface, model_with_ifaces, parse_device,
+    render_platform, tcp_flow_v4 as tcp_flow, v4a, v6_addr,
 };
 
 fn build_firewall_snapshot(fw_model: NeutralConfig) -> NetworkSnapshot {
@@ -28,6 +29,17 @@ fn build_firewall_snapshot(fw_model: NeutralConfig) -> NetworkSnapshot {
         .with_device("fw", from_model(fw_model))
         .with_host(host_v4("client", "192.0.2.10/24", v4a(192, 0, 2, 1)))
         .with_host(host_v4("server", "198.51.100.10/24", v4a(198, 51, 100, 1)))
+}
+
+fn fw_dp(fw_model: NeutralConfig) -> Dataplane {
+    fw_two_hosts(
+        "fw",
+        fw_model,
+        "192.0.2.10/24",
+        "192.0.2.1",
+        "198.51.100.10/24",
+        "198.51.100.1",
+    )
 }
 
 fn base_two_zone_fw_model() -> NeutralConfig {
@@ -86,7 +98,7 @@ fn roundtrip_fw(platform: Platform, raw: &str) -> NeutralDeviceConfig {
 
 #[test]
 fn stateful_zone_permit_allows_return_flow_and_blocks_unsolicited_reverse() {
-    let dp = Dataplane::from_snapshot(&build_firewall_snapshot(base_two_zone_fw_model()));
+    let dp = fw_dp(base_two_zone_fw_model());
     let engine = TracerouteEngine::new(&dp);
 
     let https_flow = tcp_flow(CLIENT_IP, SERVER_IP, 51500, 443);
@@ -159,7 +171,7 @@ fn stateless_rule_and_disabled_session_config_block_return_flows() {
     };
 
     for (fw_model, expected_sessions) in [(fw_stateless, 0usize), (fw_no_ret, 1)] {
-        let dp = Dataplane::from_snapshot(&build_firewall_snapshot(fw_model));
+        let dp = fw_dp(fw_model);
         let bidir = TracerouteEngine::new(&dp)
             .trace_bidirectional(&StartLocation::node_vrf("client", "default"), flow);
         assert_eq!(
@@ -221,80 +233,32 @@ fn intra_zone_action_and_symbolic_zone_policy_bdd_parity() {
     assert_eq!(accepted_witness.ip_protocol, 6);
     assert_eq!(accepted_witness.dst_port, 443);
 
-    for (disp, witness) in reach.witnesses(&arena) {
-        let concrete = trace_engine.trace(&client, witness);
-        assert!(
-            concrete.iter().any(|t| t.disposition == disp),
-            "symbolic disposition {disp:?} not reproduced for witness {witness:?}"
-        );
-    }
+    assert_witnesses_reproduce(&dp, &client, &arena, &reach);
 }
 
 #[test]
 fn fortios_multi_zone_firewall_roundtrip_and_stateful_trace() {
-    let raw = "\
-config system global
-    set hostname \"fgt-edge\"
-end
-config system interface
-    edit \"port1\"
-        set ip 192.0.2.1 255.255.255.0
-    next
-    edit \"port2\"
-        set ip 198.51.100.1 255.255.255.0
-    next
-end
-config system zone
-    edit \"trust\"
-        set interface \"port1\"
-    next
-    edit \"untrust\"
-        set interface \"port2\"
-    next
-end
-config firewall policy
-    edit 1
-        set name \"allow-https\"
-        set srcintf \"trust\"
-        set dstintf \"untrust\"
-        set srcaddr \"192.0.2.0/24\"
-        set dstaddr \"198.51.100.0/24\"
-        set service \"HTTPS\"
-        set action accept
-        set logtraffic all
-    next
-end
-";
+    let raw = "config system global\n    set hostname \"fgt-edge\"\nend\n\
+        config system interface\n    edit \"port1\"\n        set ip 192.0.2.1 255.255.255.0\n    next\n    edit \"port2\"\n        set ip 198.51.100.1 255.255.255.0\n    next\nend\n\
+        config system zone\n    edit \"trust\"\n        set interface \"port1\"\n    next\n    edit \"untrust\"\n        set interface \"port2\"\n    next\nend\n\
+        config firewall policy\n    edit 1\n        set name \"allow-https\"\n        set srcintf \"trust\"\n        set dstintf \"untrust\"\n        set srcaddr \"192.0.2.0/24\"\n        set dstaddr \"198.51.100.0/24\"\n        set service \"HTTPS\"\n        set action accept\n        set logtraffic all\n    next\nend\n";
     let ir = roundtrip_fw(Platform::FortinetFortios, raw);
     assert_eq!(zone_count(&ir), 2);
     assert_eq!(ir.neutral.zone_policies().len(), 1);
     assert_eq!(ir.neutral.zone_policies()[0].name, "allow-https");
     assert!(ir.neutral.zone_policies()[0].applications.contains("HTTPS"));
 
-    let dp = Dataplane::from_snapshot(&build_firewall_snapshot(ir.neutral));
+    let dp = fw_dp(ir.neutral);
     assert_bidir_accepted(&dp, tcp_flow(CLIENT_IP, SERVER_IP, 52000, 443));
 }
 
 #[test]
 fn cisco_ios_zbfw_roundtrip_and_stateful_trace() {
-    let raw = "\
-hostname ios-fw
-interface GigabitEthernet0/0
- ip address 192.0.2.1 255.255.255.0
- zone-member security trust
-interface GigabitEthernet0/1
- ip address 198.51.100.1 255.255.255.0
- zone-member security untrust
-zone security trust
-zone security untrust
-class-map type inspect match-any allow-web-class
- match protocol https
-policy-map type inspect allow-web-pmap
- class type inspect allow-web-class
-  inspect
-zone-pair security allow-web source trust destination untrust
- service-policy type inspect allow-web-pmap
-";
+    let raw = "hostname ios-fw\ninterface GigabitEthernet0/0\n ip address 192.0.2.1 255.255.255.0\n zone-member security trust\n\
+        interface GigabitEthernet0/1\n ip address 198.51.100.1 255.255.255.0\n zone-member security untrust\n\
+        zone security trust\nzone security untrust\nclass-map type inspect match-any allow-web-class\n match protocol https\n\
+        policy-map type inspect allow-web-pmap\n class type inspect allow-web-class\n  inspect\n\
+        zone-pair security allow-web source trust destination untrust\n service-policy type inspect allow-web-pmap\n";
     let ir = roundtrip_fw(Platform::CiscoIos, raw);
     assert_eq!(zone_count(&ir), 2);
     assert!(
@@ -306,7 +270,7 @@ zone-pair security allow-web source trust destination untrust
     assert_eq!(ir.neutral.zone_policies()[0].name, "allow-web");
     assert!(ir.neutral.zone_policies()[0].stateful);
 
-    let dp = Dataplane::from_snapshot(&build_firewall_snapshot(ir.neutral));
+    let dp = fw_dp(ir.neutral);
     let flow = tcp_flow(CLIENT_IP, SERVER_IP, 53000, 443);
     let mut sessions = FirewallSessionTable::new();
     let engine = TracerouteEngine::new(&dp);
@@ -328,30 +292,25 @@ zone-pair security allow-web source trust destination untrust
 
 #[test]
 fn junos_srx_zones_and_policies_roundtrip_and_stateful_trace() {
-    let raw = "\
-set system host-name srx-fw
-set interfaces ge-0/0/0 unit 0 family inet address 192.0.2.1/24
-set interfaces ge-0/0/1 unit 0 family inet address 198.51.100.1/24
-set security zones security-zone trust interfaces ge-0/0/0.0
-set security zones security-zone untrust interfaces ge-0/0/1.0
-set security policies from-zone trust to-zone untrust policy allow-ssh match source-address 192.0.2.0/24
-set security policies from-zone trust to-zone untrust policy allow-ssh match destination-address 198.51.100.0/24
-set security policies from-zone trust to-zone untrust policy allow-ssh match application junos-ssh
-set security policies from-zone trust to-zone untrust policy allow-ssh then permit
-set security policies from-zone trust to-zone untrust policy allow-ssh then log session-init
-";
-    let ir = roundtrip_fw(Platform::JuniperJunos, raw);
-    assert_eq!(zone_count(&ir), 2);
-    assert_eq!(ir.neutral.zone_policies().len(), 1);
-    assert_eq!(ir.neutral.zone_policies()[0].name, "allow-ssh");
-    assert!(
-        ir.neutral.zone_policies()[0]
-            .applications
-            .contains("junos-ssh")
+    let raw = concat!(
+        "set system host-name srx-fw\n",
+        "set interfaces ge-0/0/0 unit 0 family inet address 192.0.2.1/24\n",
+        "set interfaces ge-0/0/1 unit 0 family inet address 198.51.100.1/24\n",
+        "set security zones security-zone trust interfaces ge-0/0/0.0\n",
+        "set security zones security-zone untrust interfaces ge-0/0/1.0\n",
+        "set security policies from-zone trust to-zone untrust policy allow-ssh match source-address 192.0.2.0/24\n",
+        "set security policies from-zone trust to-zone untrust policy allow-ssh match destination-address 198.51.100.0/24\n",
+        "set security policies from-zone trust to-zone untrust policy allow-ssh match application junos-ssh\n",
+        "set security policies from-zone trust to-zone untrust policy allow-ssh then permit\n",
+        "set security policies from-zone trust to-zone untrust policy allow-ssh then log session-init\n",
     );
-    assert!(ir.neutral.zone_policies()[0].log);
+    let ir = roundtrip_fw(Platform::JuniperJunos, raw);
+    assert_eq!((zone_count(&ir), ir.neutral.zone_policies().len()), (2, 1));
+    let p = &ir.neutral.zone_policies()[0];
+    assert_eq!(p.name, "allow-ssh");
+    assert!(p.applications.contains("junos-ssh") && p.log);
 
-    let dp = Dataplane::from_snapshot(&build_firewall_snapshot(ir.neutral));
+    let dp = fw_dp(ir.neutral);
     assert_bidir_accepted(&dp, tcp_flow(CLIENT_IP, SERVER_IP, 54000, 22));
     assert_trace_disp(
         &dp,
@@ -363,44 +322,10 @@ set security policies from-zone trust to-zone untrust policy allow-ssh then log 
 
 #[test]
 fn fortios_codec_covers_addresses_deny_and_service_emission() {
-    let fgt_raw = "\
-config system zone
-    edit \"dmz\"
-        set interface \"port3\" \"port4\"
-        set intrazone deny
-    next
-end
-config firewall address
-    edit \"NET_TRUST\"
-        set subnet 192.0.2.0 255.255.255.0
-    next
-    edit \"NET_DMZ\"
-        set subnet 203.0.113.0/24
-    next
-end
-config firewall policy
-    edit 1
-        set name \"trust-to-dmz\"
-        set srcintf \"port1\"
-        set dstintf \"dmz\"
-        set srcaddr \"NET_TRUST\"
-        set dstaddr \"NET_DMZ\"
-        set service \"ALL\"
-        set action accept
-        set logtraffic disable
-    next
-    edit 2
-        set name \"block-any\"
-        set srcintf \"any\"
-        set dstintf \"any\"
-        set srcaddr \"all\"
-        set dstaddr \"all\"
-        set service \"HTTP\"
-        set action deny
-        set logtraffic utm
-    next
-end
-";
+    let fgt_raw = "config system zone\n    edit \"dmz\"\n        set interface \"port3\" \"port4\"\n        set intrazone deny\n    next\nend\n\
+        config firewall address\n    edit \"NET_TRUST\"\n        set subnet 192.0.2.0 255.255.255.0\n    next\n    edit \"NET_DMZ\"\n        set subnet 203.0.113.0/24\n    next\nend\n\
+        config firewall policy\n    edit 1\n        set name \"trust-to-dmz\"\n        set srcintf \"port1\"\n        set dstintf \"dmz\"\n        set srcaddr \"NET_TRUST\"\n        set dstaddr \"NET_DMZ\"\n        set service \"ALL\"\n        set action accept\n        set logtraffic disable\n    next\n\
+        \x20   edit 2\n        set name \"block-any\"\n        set srcintf \"any\"\n        set dstintf \"any\"\n        set srcaddr \"all\"\n        set dstaddr \"all\"\n        set service \"HTTP\"\n        set action deny\n        set logtraffic utm\n    next\nend\n";
     let mut fgt_ir = parse_device(Platform::FortinetFortios, fgt_raw);
     assert_eq!(
         fgt_ir.neutral.security_zones().expect("zones")["dmz"].intra_zone_action,
@@ -443,22 +368,11 @@ end
 
 #[test]
 fn ios_zbfw_and_srx_cover_pass_drop_and_address_books() {
-    let ios_raw = "\
-zone security trust
-zone security dmz
-zone security untrust
-class-map type inspect match-all web-cls
- match protocol http
- match protocol https
-policy-map type inspect multi-pmap
- class type inspect web-cls
-  pass
- class class-default
-  drop log
-zone-pair security trust-dmz source trust destination dmz
- service-policy type inspect multi-pmap
-zone-pair security dmz-untrust source dmz destination untrust
-";
+    let ios_raw = "zone security trust\nzone security dmz\nzone security untrust\n\
+        class-map type inspect match-all web-cls\n match protocol http\n match protocol https\n\
+        policy-map type inspect multi-pmap\n class type inspect web-cls\n  pass\n class class-default\n  drop log\n\
+        zone-pair security trust-dmz source trust destination dmz\n service-policy type inspect multi-pmap\n\
+        zone-pair security dmz-untrust source dmz destination untrust\n";
     let ios_ir = parse_device(Platform::CiscoIos, ios_raw);
     assert_eq!(ios_ir.neutral.zone_policies().len(), 3);
     assert!(!ios_ir.neutral.zone_policies()[0].stateful);
@@ -470,20 +384,20 @@ zone-pair security dmz-untrust source dmz destination untrust
     );
     assert_eq!(ios_relowered.neutral.zone_policies().len(), 3);
 
-    let srx_raw = "\
-set security zones security-zone trust interfaces ge-0/0/0.0
-set security zones security-zone trust address-book address SUBNET_A 192.0.2.0/24
-set security zones security-zone untrust interfaces ge-0/0/1.0
-set security zones security-zone untrust address-book address SUBNET_B 198.51.100.0/24
-set security policies from-zone trust to-zone untrust policy allow-ab match source-address SUBNET_A
-set security policies from-zone trust to-zone untrust policy allow-ab match destination-address SUBNET_B
-set security policies from-zone trust to-zone untrust policy allow-ab match application any
-set security policies from-zone trust to-zone untrust policy allow-ab then permit
-set security policies from-zone any to-zone any policy deny-rest match source-address any
-set security policies from-zone any to-zone any policy deny-rest match destination-address any
-set security policies from-zone any to-zone any policy deny-rest match application junos-http
-set security policies from-zone any to-zone any policy deny-rest then deny
-";
+    let srx_raw = concat!(
+        "set security zones security-zone trust interfaces ge-0/0/0.0\n",
+        "set security zones security-zone trust address-book address SUBNET_A 192.0.2.0/24\n",
+        "set security zones security-zone untrust interfaces ge-0/0/1.0\n",
+        "set security zones security-zone untrust address-book address SUBNET_B 198.51.100.0/24\n",
+        "set security policies from-zone trust to-zone untrust policy allow-ab match source-address SUBNET_A\n",
+        "set security policies from-zone trust to-zone untrust policy allow-ab match destination-address SUBNET_B\n",
+        "set security policies from-zone trust to-zone untrust policy allow-ab match application any\n",
+        "set security policies from-zone trust to-zone untrust policy allow-ab then permit\n",
+        "set security policies from-zone any to-zone any policy deny-rest match source-address any\n",
+        "set security policies from-zone any to-zone any policy deny-rest match destination-address any\n",
+        "set security policies from-zone any to-zone any policy deny-rest match application junos-http\n",
+        "set security policies from-zone any to-zone any policy deny-rest then deny\n",
+    );
     let srx_ir = parse_device(Platform::JuniperJunos, srx_raw);
     assert_eq!(srx_ir.neutral.zone_policies().len(), 2);
     assert_eq!(srx_ir.neutral.zone_policies()[0].src_prefixes.len(), 1);
@@ -538,7 +452,7 @@ fn dataplane_firewall_icmp_sessions_and_symbolic_app_rules() {
     assert!(!compiled.permit_bdd.is_false());
     assert!(!compiled.deny_bdd.is_false());
 
-    let dp = Dataplane::from_snapshot(&build_firewall_snapshot(fw));
+    let dp = fw_dp(fw);
     let bidir = assert_bidir_accepted(&dp, icmp_echo(CLIENT_IP, SERVER_IP));
     assert_eq!(bidir[0].reverse_flow.expect("rev").icmp_type, 0);
 

@@ -93,54 +93,19 @@ fn issue_1703_l2_to_l1_down_bit_prevents_readvertising_into_l2() {
 
 #[test]
 fn issue_1703_external_redistribution_bgp_ospf_and_static() {
-    let ext_bgp = "\
-hostname ext_bgp
-interface Loopback0
- ip address 203.0.113.1 255.255.255.0
-interface GigabitEthernet0/0
- ip address 10.1.0.1 255.255.255.252
-router bgp 65002
- bgp router-id 2.2.2.2
- network 203.0.113.0 mask 255.255.255.0
- neighbor 10.1.0.2 remote-as 65001
-";
-    let ext_ospf = "\
-hostname ext_ospf
-interface Loopback0
- ip address 198.51.100.129 255.255.255.128
- ip ospf network point-to-point
-interface GigabitEthernet0/0
- ip address 10.2.0.1 255.255.255.252
-router ospf 1
- router-id 3.3.3.3
- network 10.2.0.0 0.0.0.3 area 0
- network 198.51.100.128 0.0.0.127 area 0
-";
-    let r2 = "\
-hostname r2
-interface GigabitEthernet0/0
- ip address 10.1.0.2 255.255.255.252
-interface GigabitEthernet0/1
- ip address 10.2.0.2 255.255.255.252
-interface GigabitEthernet0/2
- ip address 10.3.0.1 255.255.255.252
- ip router isis CORE
- isis network point-to-point
- isis metric 10
-ip route 10.88.0.0 255.255.255.0 Null0
-router bgp 65001
- bgp router-id 1.1.1.2
- neighbor 10.1.0.1 remote-as 65002
-router ospf 1
- router-id 1.1.1.2
- network 10.2.0.0 0.0.0.3 area 0
-router isis CORE
- net 49.0001.0000.0000.0002.00
- is-type level-2-only
- redistribute bgp 65001 level-2 metric 40
- redistribute ospf 1 level-2 metric 25
- redistribute static level-2 metric 15
-";
+    let ext_bgp = "hostname ext_bgp\ninterface Loopback0\n ip address 203.0.113.1 255.255.255.0\n\
+        interface GigabitEthernet0/0\n ip address 10.1.0.1 255.255.255.252\n\
+        router bgp 65002\n bgp router-id 2.2.2.2\n network 203.0.113.0 mask 255.255.255.0\n neighbor 10.1.0.2 remote-as 65001\n";
+    let ext_ospf = "hostname ext_ospf\ninterface Loopback0\n ip address 198.51.100.129 255.255.255.128\n ip ospf network point-to-point\n\
+        interface GigabitEthernet0/0\n ip address 10.2.0.1 255.255.255.252\n\
+        router ospf 1\n router-id 3.3.3.3\n network 10.2.0.0 0.0.0.3 area 0\n network 198.51.100.128 0.0.0.127 area 0\n";
+    let r2 = "hostname r2\ninterface GigabitEthernet0/0\n ip address 10.1.0.2 255.255.255.252\n\
+        interface GigabitEthernet0/1\n ip address 10.2.0.2 255.255.255.252\n\
+        interface GigabitEthernet0/2\n ip address 10.3.0.1 255.255.255.252\n ip router isis CORE\n isis network point-to-point\n isis metric 10\n\
+        ip route 10.88.0.0 255.255.255.0 Null0\nrouter bgp 65001\n bgp router-id 1.1.1.2\n neighbor 10.1.0.1 remote-as 65002\n\
+        router ospf 1\n router-id 1.1.1.2\n network 10.2.0.0 0.0.0.3 area 0\n\
+        router isis CORE\n net 49.0001.0000.0000.0002.00\n is-type level-2-only\n\
+        \x20redistribute bgp 65001 level-2 metric 40\n redistribute ospf 1 level-2 metric 25\n redistribute static level-2 metric 15\n";
     let r1 = ios_isis(
         "r1",
         "CORE",
@@ -218,36 +183,11 @@ fn issue_1703_summary_address_aggregates_suppresses_specifics_and_installs_disca
 fn issue_8759_ios_multi_process_vrf_inline_and_ipv6_address_family() {
     let make_r = |idx, extra_if, extra_blue| {
         format!(
-            "\
-hostname r{idx}
-vrf definition BLUE
- rd 65001:10
-vrf definition GREEN
- rd 65001:20
-{extra_if}interface GigabitEthernet0/0
- vrf forwarding BLUE
- ipv6 address 2001:db8:1::{idx}/64
- ipv6 router isis BLUE_P
- isis network point-to-point
- isis metric 10
-interface GigabitEthernet0/1
- vrf forwarding GREEN
- ipv6 address 2001:db8:2::{idx}/64
- ipv6 router isis GREEN_P
- isis network point-to-point
- isis metric 10
-router isis BLUE_P vrf BLUE
- net 49.0001.0000.0000.000{idx}.00
- is-type level-2-only
- address-family ipv6
-  multi-topology
-{extra_blue} exit-address-family
-router isis GREEN_P vrf GREEN
- net 49.0002.0000.0000.000{idx}.00
- is-type level-2-only
- address-family ipv6
- exit-address-family
-"
+            "hostname r{idx}\nvrf definition BLUE\n rd 65001:10\nvrf definition GREEN\n rd 65001:20\n\
+             {extra_if}interface GigabitEthernet0/0\n vrf forwarding BLUE\n ipv6 address 2001:db8:1::{idx}/64\n ipv6 router isis BLUE_P\n isis network point-to-point\n isis metric 10\n\
+             interface GigabitEthernet0/1\n vrf forwarding GREEN\n ipv6 address 2001:db8:2::{idx}/64\n ipv6 router isis GREEN_P\n isis network point-to-point\n isis metric 10\n\
+             router isis BLUE_P vrf BLUE\n net 49.0001.0000.0000.000{idx}.00\n is-type level-2-only\n address-family ipv6\n  multi-topology\n{extra_blue} exit-address-family\n\
+             router isis GREEN_P vrf GREEN\n net 49.0002.0000.0000.000{idx}.00\n is-type level-2-only\n address-family ipv6\n exit-address-family\n"
         )
     };
     let r1 = parse_ios(&make_r(
@@ -304,26 +244,10 @@ fn issue_8759_same_vrf_multi_process_isolation_and_inter_process_redistribution(
     );
     let build_r2 = |redist_line: &str| {
         format!(
-            "\
-hostname r2
-interface GigabitEthernet0/0
- ip address 10.0.12.2 255.255.255.252
- ip router isis PROC_A
- isis network point-to-point
- isis metric 10
-interface GigabitEthernet0/1
- ip address 10.0.23.1 255.255.255.252
- ip router isis PROC_B
- isis network point-to-point
- isis metric 10
-router isis PROC_A
- net 49.0001.0000.0000.0002.00
- is-type level-2-only
-router isis PROC_B
- net 49.0002.0000.0000.0002.00
- is-type level-2-only
- {redist_line}
-"
+            "hostname r2\ninterface GigabitEthernet0/0\n ip address 10.0.12.2 255.255.255.252\n ip router isis PROC_A\n isis network point-to-point\n isis metric 10\n\
+             interface GigabitEthernet0/1\n ip address 10.0.23.1 255.255.255.252\n ip router isis PROC_B\n isis network point-to-point\n isis metric 10\n\
+             router isis PROC_A\n net 49.0001.0000.0000.0002.00\n is-type level-2-only\n\
+             router isis PROC_B\n net 49.0002.0000.0000.0002.00\n is-type level-2-only\n {redist_line}\n"
         )
     };
     let r2_iso = build_r2("");

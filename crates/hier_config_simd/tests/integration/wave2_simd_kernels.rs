@@ -59,42 +59,44 @@ fn mask_prefix_lengths_and_extract_bit_match_fallback() {
         0x00FF_0000,
     ];
     for shift in [0u32, 1, 16, 31] {
-        let n_bits = extract_bit_u32x8_simd(ips, shift);
-        let f_bits = extract_bit_u32x8_simd_at(Level::fallback(), ips, shift);
-        assert_eq!(n_bits, f_bits);
-        for i in 0..8 {
-            assert_eq!(n_bits[i], (ips[i] >> shift) & 1);
-        }
+        let expected = ips.map(|v| (v >> shift) & 1);
+        assert_simd2!(
+            expected,
+            extract_bit_u32x8_simd_at,
+            extract_bit_u32x8_simd,
+            (ips, shift)
+        );
     }
 }
 
 #[test]
 fn parse_and_format_ipv4_match_std_and_fallback() {
-    let valid = [
+    for s in [
         "0.0.0.0",
         "10.0.0.1",
         "127.0.0.1",
         "172.16.254.9",
         "192.168.100.255",
         "255.255.255.255",
-    ];
-    for s in valid {
+    ] {
         let std_bits = s.parse::<Ipv4Addr>().unwrap().to_bits();
-        assert_eq!(parse_ipv4_simd(s.as_bytes()), Some(std_bits));
-        assert_eq!(
-            parse_ipv4_with_level(Level::fallback(), s.as_bytes()),
-            Some(std_bits)
+        assert_simd2!(
+            Some(std_bits),
+            parse_ipv4_with_level,
+            parse_ipv4_simd,
+            (s.as_bytes())
         );
 
-        let mut buf_n = [0u8; 15];
-        let mut buf_f = [0u8; 15];
+        let (mut buf_n, mut buf_f) = ([0u8; 15], [0u8; 15]);
         let len_n = format_ipv4_u32_simd(std_bits, &mut buf_n);
         let len_f = format_ipv4_u32_with_level(Level::fallback(), std_bits, &mut buf_f);
-        assert_eq!(&buf_n[..len_n], s.as_bytes());
-        assert_eq!(&buf_f[..len_f], s.as_bytes());
+        assert_eq!(
+            (&buf_n[..len_n], &buf_f[..len_f]),
+            (s.as_bytes(), s.as_bytes())
+        );
     }
 
-    let invalid = [
+    for s in [
         "",
         "1.2.3",
         "1.2.3.4.5",
@@ -103,52 +105,60 @@ fn parse_and_format_ipv4_match_std_and_fallback() {
         "10.0.0.1 ",
         "10.0.0.a",
         "10..0.1",
-    ];
-    for s in invalid {
+    ] {
         assert_eq!(parse_ipv4_simd(s.as_bytes()), None, "should reject {s:?}");
     }
 }
 
 #[test]
 fn tokenize_ascii_words_matches_split_ascii_whitespace() {
-    let cases = [
+    for s in [
         "",
         "   \t  ",
         "single",
         "  set srcaddr \"NET_10_0_0_0_24\" \"NET_10_1_0_0_24\"   # trailing comment  ",
         "a b c d e f g h i j k l m n o p q r s t u v w x y z 0 1 2 3 4 5 6 7 8 9",
-    ];
-    for s in cases {
-        let mut native = Vec::new();
-        let mut fb = Vec::new();
+    ] {
+        let (mut native, mut fb) = (Vec::new(), Vec::new());
         tokenize_ascii_words_simd(s.as_bytes(), &mut native);
         tokenize_ascii_words_with_level(Level::fallback(), s.as_bytes(), &mut fb);
         assert_eq!(native, fb);
         let words: Vec<&str> = native.iter().map(|&(a, b)| &s[a..b]).collect();
-        let expected: Vec<&str> = s.split_ascii_whitespace().collect();
-        assert_eq!(words, expected);
+        assert_eq!(words, s.split_ascii_whitespace().collect::<Vec<_>>());
     }
 }
 
 #[test]
 fn argmin_rle_constant_and_radix_sort_match_scalar() {
     let keys = [50u64, 40, 10, 30, 10, 5, 99, 5, 7, 100];
-    assert_eq!(argmin_u64_simd(&keys), Some(5));
-    assert_eq!(argmin_u64_with_level(Level::fallback(), &keys), Some(5));
+    assert_simd2!(Some(5), argmin_u64_with_level, argmin_u64_simd, (&keys));
     assert_eq!(argmin_u64_simd(&[]), None);
 
     let all_eq = vec![42u32; 37];
-    assert!(is_all_equal_u32_simd(&all_eq));
-    assert!(is_all_equal_u32_with_level(Level::fallback(), &all_eq));
+    assert_simd2!(
+        true,
+        is_all_equal_u32_with_level,
+        is_all_equal_u32_simd,
+        (&all_eq)
+    );
 
     let mut runs = vec![7u32; 19];
     runs.extend_from_slice(&[9u32; 11]);
     runs.push(12);
     assert!(!is_all_equal_u32_simd(&runs));
-    assert_eq!(rle_run_end_u32_simd(&runs, 0), 19);
-    assert_eq!(rle_run_end_u32_with_level(Level::fallback(), &runs, 0), 19);
-    assert_eq!(rle_run_end_u32_simd(&runs, 19), 30);
-    assert_eq!(rle_run_end_u32_simd(&runs, 30), 31);
+    assert_simd2!(
+        19,
+        rle_run_end_u32_with_level,
+        rle_run_end_u32_simd,
+        (&runs, 0)
+    );
+    assert_eq!(
+        (
+            rle_run_end_u32_simd(&runs, 19),
+            rle_run_end_u32_simd(&runs, 30)
+        ),
+        (30, 31)
+    );
 
     let mut pairs: Vec<(u64, u32)> = (0..1024u32)
         .map(|i| {

@@ -140,11 +140,14 @@ fn build_spine(spine_idx: u8) -> NeutralDeviceConfig {
         );
         add_if(&mut cfg, &n, &c4, Some(&c6), Some((10, false)), None);
     }
-    let (e20_4, e20_6) = (
-        format!("10.3.{spine_idx}.1/30"),
-        format!("2001:db8:30:{spine_idx}::1/64"),
+    add_if(
+        &mut cfg,
+        "Ethernet20",
+        &format!("10.3.{spine_idx}.1/30"),
+        Some(&format!("2001:db8:30:{spine_idx}::1/64")),
+        None,
+        None,
     );
-    add_if(&mut cfg, "Ethernet20", &e20_4, Some(&e20_6), None, None);
 
     if spine_idx == 1 {
         for (ifn, cidr) in [
@@ -248,34 +251,28 @@ fn build_leaf(leaf_idx: u8) -> NeutralDeviceConfig {
         None,
     );
     for s in 1u8..=2 {
-        let (n, c4, c6) = (
-            format!("Ethernet{s}"),
-            format!("10.{s}.{leaf_idx}.1/30"),
-            format!("2001:db8:{s}0:{leaf_idx}::1/64"),
+        add_if(
+            &mut cfg,
+            &format!("Ethernet{s}"),
+            &format!("10.{s}.{leaf_idx}.1/30"),
+            Some(&format!("2001:db8:{s}0:{leaf_idx}::1/64")),
+            Some((10, false)),
+            None,
         );
-        add_if(&mut cfg, &n, &c4, Some(&c6), Some((10, false)), None);
     }
-    let (e3_4, e3_6) = (
-        format!("10.10.{leaf_idx}.1/24"),
-        format!("2001:db8:100:{leaf_idx}::1/64"),
-    );
-    let (e4_4, e4_6) = (
-        format!("10.20.{leaf_idx}.1/24"),
-        format!("2001:db8:200:{leaf_idx}::1/64"),
-    );
     add_if(
         &mut cfg,
         "Ethernet3",
-        &e3_4,
-        Some(&e3_6),
+        &format!("10.10.{leaf_idx}.1/24"),
+        Some(&format!("2001:db8:100:{leaf_idx}::1/64")),
         Some((5, true)),
         None,
     );
     add_if(
         &mut cfg,
         "Ethernet4",
-        &e4_4,
-        Some(&e4_6),
+        &format!("10.20.{leaf_idx}.1/24"),
+        Some(&format!("2001:db8:200:{leaf_idx}::1/64")),
         None,
         Some(TENANT_VRF),
     );
@@ -411,7 +408,48 @@ fn fabric_rib_precedence_bgp_attributes_static_and_vrf_leak() {
         dp.report()
     );
 
-    let chk = |n, p, pr, ad, one: bool, tag: Option<u32>| {
+    for (n, p, pr, ad, one, tag) in [
+        (
+            "leaf1",
+            "10.10.1.0/24",
+            RouteProtocol::Connected,
+            CONNECTED_ADMIN_DISTANCE,
+            true,
+            None,
+        ),
+        (
+            "leaf1",
+            "192.0.2.128/25",
+            RouteProtocol::Static,
+            DEFAULT_STATIC_ADMIN_DISTANCE,
+            true,
+            Some(101),
+        ),
+        (
+            "leaf1",
+            "192.0.2.1/32",
+            RouteProtocol::Ebgp,
+            EBGP_ADMIN_DISTANCE,
+            false,
+            None,
+        ),
+        (
+            "spine2",
+            "198.51.100.129/32",
+            RouteProtocol::Ospf,
+            OSPF_ADMIN_DISTANCE,
+            false,
+            None,
+        ),
+        (
+            "spine2",
+            "203.0.113.0/24",
+            RouteProtocol::Ibgp,
+            IBGP_ADMIN_DISTANCE,
+            false,
+            None,
+        ),
+    ] {
         let r = rib_routes(&dp, n, p);
         if one {
             assert_eq!(r.len(), 1);
@@ -420,47 +458,7 @@ fn fabric_rib_precedence_bgp_attributes_static_and_vrf_leak() {
         if tag.is_some() {
             assert_eq!(r[0].tag, tag);
         }
-    };
-    chk(
-        "leaf1",
-        "10.10.1.0/24",
-        RouteProtocol::Connected,
-        CONNECTED_ADMIN_DISTANCE,
-        true,
-        None,
-    );
-    chk(
-        "leaf1",
-        "192.0.2.128/25",
-        RouteProtocol::Static,
-        DEFAULT_STATIC_ADMIN_DISTANCE,
-        true,
-        Some(101),
-    );
-    chk(
-        "leaf1",
-        "192.0.2.1/32",
-        RouteProtocol::Ebgp,
-        EBGP_ADMIN_DISTANCE,
-        false,
-        None,
-    );
-    chk(
-        "spine2",
-        "198.51.100.129/32",
-        RouteProtocol::Ospf,
-        OSPF_ADMIN_DISTANCE,
-        false,
-        None,
-    );
-    chk(
-        "spine2",
-        "203.0.113.0/24",
-        RouteProtocol::Ibgp,
-        IBGP_ADMIN_DISTANCE,
-        false,
-        None,
-    );
+    }
 
     // ECMP multipath: every leaf has 2 equal-cost eBGP paths (IPv4) and 2 OSPFv3 paths (IPv6)
     // to every other leaf's host subnet across both pods.

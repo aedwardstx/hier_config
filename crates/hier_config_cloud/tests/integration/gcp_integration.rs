@@ -1,10 +1,10 @@
 //! End-to-end integration tests for GCP VPC lowering in `hier_config_cloud`.
 
 use crate::common::{
-    assert_tcp_cases, gcp_dataplane, ip4, onprem_bgp_host_snapshot, sym_tcp_reachability,
+    assert_tcp_cases, gcp_dataplane, ip4, onprem_cloud_dataplane, sym_tcp_reachability,
 };
 use hier_config_cloud::{load_gcp_json_into_snapshot, parse_gcp_snapshot_json};
-use hier_config_dataplane::{BddArena, Dataplane, FlowDisposition, HeaderSpace, TracerouteEngine};
+use hier_config_dataplane::{BddArena, FlowDisposition, HeaderSpace, TracerouteEngine};
 use hier_config_ir::primitives::{IpPrefix, Ipv4Prefix};
 
 #[test]
@@ -30,37 +30,18 @@ fn gcp_firewalls_priority_tags_egress_and_implied_deny() {
 
     let (_snap, dp) = gcp_dataplane(gcp_json);
     let engine = TracerouteEngine::new(&dp);
+    let (acc, din, dout) = (
+        FlowDisposition::Accepted,
+        FlowDisposition::DeniedIn,
+        FlowDisposition::DeniedOut,
+    );
     assert_tcp_cases(
         &engine,
         &[
-            (
-                "vm-web",
-                "10.10.0.10",
-                "10.20.0.10",
-                5432,
-                FlowDisposition::Accepted,
-            ),
-            (
-                "vm-bastion",
-                "10.10.0.20",
-                "10.20.0.10",
-                5432,
-                FlowDisposition::DeniedOut,
-            ),
-            (
-                "vm-web",
-                "10.10.0.10",
-                "10.20.0.10",
-                22,
-                FlowDisposition::DeniedOut,
-            ),
-            (
-                "vm-web",
-                "10.10.0.10",
-                "10.20.0.10",
-                23,
-                FlowDisposition::DeniedIn,
-            ),
+            ("vm-web", "10.10.0.10", "10.20.0.10", 5432, acc),
+            ("vm-bastion", "10.10.0.20", "10.20.0.10", 5432, dout),
+            ("vm-web", "10.10.0.10", "10.20.0.10", 22, dout),
+            ("vm-web", "10.10.0.10", "10.20.0.10", 23, din),
         ],
     );
 }
@@ -88,19 +69,13 @@ fn gcp_vpc_peering_exchanges_subnets_custom_routes_and_is_non_transitive() {
 
     let (snap, dp) = gcp_dataplane(gcp_json);
     let engine = TracerouteEngine::new(&dp);
-    let acc = FlowDisposition::Accepted;
+    let (acc, nr) = (FlowDisposition::Accepted, FlowDisposition::NoRoute);
     assert_tcp_cases(
         &engine,
         &[
             ("vm-a", "10.1.0.10", "10.2.0.10", 443, acc),
             ("vm-b", "10.2.0.10", "10.3.0.10", 443, acc),
-            (
-                "vm-a",
-                "10.1.0.10",
-                "10.3.0.10",
-                443,
-                FlowDisposition::NoRoute,
-            ),
+            ("vm-a", "10.1.0.10", "10.3.0.10", 443, nr),
         ],
     );
 
@@ -132,14 +107,15 @@ fn gcp_cloud_router_bgp_hybrid_onprem_nat_vpn_and_forwarding_rule() {
         "instances": [{ "name": "vm-gke-node", "subnetwork": "sub-gke", "networkIp": "10.50.0.10" }]
     }"#;
 
-    let mut snap = onprem_bgp_host_snapshot(
+    let (snap, dp) = onprem_cloud_dataplane(
         ("onprem-edge", 65_001),
         "169.254.10.2/30",
         ("169.254.10.1", 64_512),
         "172.16.10.1/24",
         ("onprem-app", "172.16.10.50/24"),
+        load_gcp_json_into_snapshot,
+        gcp_json,
     );
-    load_gcp_json_into_snapshot(&mut snap, gcp_json).expect("load gcp");
 
     let vpc = snap.devices().get("vpc-hybrid").expect("vpc-hybrid");
     assert_eq!(vpc.neutral.nat_rules().len(), 1);
@@ -156,7 +132,6 @@ fn gcp_cloud_router_bgp_hybrid_onprem_nat_vpn_and_forwarding_rule() {
     );
     assert!(snap.devices().contains_key("gcp-vpn-vpn-branch"));
 
-    let dp = Dataplane::from_snapshot(&snap);
     let engine = TracerouteEngine::new(&dp);
     let acc = FlowDisposition::Accepted;
     assert_tcp_cases(

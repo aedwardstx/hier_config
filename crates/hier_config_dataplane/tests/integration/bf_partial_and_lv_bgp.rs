@@ -323,22 +323,10 @@ fn bf_6338_signed_set_metric_delta_ios_eos_nxos_and_minesweeper() {
             "route-map RM_OUT permit 10\n match ip address prefix-list PL_100\n set metric +50\n",
         ),
     );
-    let nxos_r2 = "\
-hostname r2
-interface Ethernet1/1
- no switchport
- ip address 10.0.12.2/30
-ip prefix-list PL_100 seq 10 permit 198.51.100.0/24
-route-map RM_IN permit 10
- match ip address prefix-list PL_100
- set metric -15
-router bgp 65002
- router-id 192.0.2.2
- neighbor 10.0.12.1
-  remote-as 65001
-  address-family ipv4 unicast
-   route-map RM_IN in
-";
+    let nxos_r2 = "hostname r2\ninterface Ethernet1/1\n no switchport\n ip address 10.0.12.2/30\n\
+        ip prefix-list PL_100 seq 10 permit 198.51.100.0/24\n\
+        route-map RM_IN permit 10\n match ip address prefix-list PL_100\n set metric -15\n\
+        router bgp 65002\n router-id 192.0.2.2\n neighbor 10.0.12.1\n  remote-as 65001\n  address-family ipv4 unicast\n   route-map RM_IN in\n";
     let eos_sample = "hostname eos-check\nroute-map RM_EOS permit 10\n set metric +100\nroute-map RM_EOS permit 20\n set metric -40\n";
     let r2 = lower_and_roundtrip(Platform::CiscoNxos, nxos_r2);
     let _eos = lower_and_roundtrip(Platform::AristaEos, eos_sample);
@@ -426,72 +414,20 @@ fn bf_6765_junos_condition_if_route_exists_and_from_condition() {
 
 #[test]
 fn bf_2926_rfc8950_extended_nexthop_all_vendors_and_ipv4_over_ipv6_traceroute() {
-    let nxos_r1 = "\
-hostname r1
-interface Ethernet1/1
- no switchport
- ip forward
- ipv6 address 2001:db8:12::1/64
-interface loopback0
- ip address 192.0.2.1/32
-router bgp 65001
- router-id 192.0.2.1
- address-family ipv4 unicast
-  network 192.0.2.1/32
- neighbor 2001:db8:12::2
-  remote-as 65002
-  capability extended-nexthop
-  address-family ipv4 unicast
-";
-    let eos_r2 = "\
-hostname r2
-interface Ethernet1
- no switchport
- ipv6 address 2001:db8:12::2/64
-interface Loopback0
- ip address 198.51.100.1/24
-router bgp 65002
- router-id 198.51.100.1
- neighbor 2001:db8:12::1 remote-as 65001
- neighbor 2001:db8:12::1 capability extended-nexthop
- address-family ipv4
-  neighbor 2001:db8:12::1 activate
-  network 198.51.100.0/24
-";
-    let ios_enh = "\
-hostname ios-enh
-router bgp 65010
- neighbor 2001:db8::2 remote-as 65020
- neighbor 2001:db8::2 capability extended-nexthop
-";
-    let xr_enh = "\
-hostname xr-enh
-router bgp 65010
- neighbor-group NG_V6
-  remote-as 65020
-  address-family ipv4 unicast
-   extended-nexthop-encoding
-  !
- !
- neighbor 2001:db8::2
-  use neighbor-group NG_V6
- !
-!
-";
-    let junos_enh = "\
-set system host-name junos-enh
-set routing-options autonomous-system 65010
-set protocols bgp group V6 family inet unicast extended-nexthop
-set protocols bgp group V6 neighbor 2001:db8::2 peer-as 65020
-";
-    let frr_enh = "\
-hostname frr-enh
-router bgp 65010
- neighbor PG_V6 peer-group
- neighbor PG_V6 remote-as 65020
- neighbor PG_V6 capability extended-nexthop
- neighbor 2001:db8::2 peer-group PG_V6
-";
+    let nxos_r1 = "hostname r1\ninterface Ethernet1/1\n no switchport\n ip forward\n ipv6 address 2001:db8:12::1/64\n\
+        interface loopback0\n ip address 192.0.2.1/32\n\
+        router bgp 65001\n router-id 192.0.2.1\n address-family ipv4 unicast\n  network 192.0.2.1/32\n\
+        \x20neighbor 2001:db8:12::2\n  remote-as 65002\n  capability extended-nexthop\n  address-family ipv4 unicast\n";
+    let eos_r2 = "hostname r2\ninterface Ethernet1\n no switchport\n ipv6 address 2001:db8:12::2/64\n\
+        interface Loopback0\n ip address 198.51.100.1/24\n\
+        router bgp 65002\n router-id 198.51.100.1\n neighbor 2001:db8:12::1 remote-as 65001\n\
+        \x20neighbor 2001:db8:12::1 capability extended-nexthop\n address-family ipv4\n  neighbor 2001:db8:12::1 activate\n  network 198.51.100.0/24\n";
+    let ios_enh = "hostname ios-enh\nrouter bgp 65010\n neighbor 2001:db8::2 remote-as 65020\n neighbor 2001:db8::2 capability extended-nexthop\n";
+    let xr_enh = "hostname xr-enh\nrouter bgp 65010\n neighbor-group NG_V6\n  remote-as 65020\n  address-family ipv4 unicast\n   extended-nexthop-encoding\n  !\n !\n neighbor 2001:db8::2\n  use neighbor-group NG_V6\n !\n!\n";
+    let junos_enh = "set system host-name junos-enh\nset routing-options autonomous-system 65010\n\
+        set protocols bgp group V6 family inet unicast extended-nexthop\nset protocols bgp group V6 neighbor 2001:db8::2 peer-as 65020\n";
+    let frr_enh = "hostname frr-enh\nrouter bgp 65010\n neighbor PG_V6 peer-group\n neighbor PG_V6 remote-as 65020\n\
+        \x20neighbor PG_V6 capability extended-nexthop\n neighbor 2001:db8::2 peer-group PG_V6\n";
 
     let r1 = lower_and_roundtrip(Platform::CiscoNxos, nxos_r1);
     assert!(
@@ -863,30 +799,15 @@ fn lv_129_116_junos_from_protocol_local_and_evpn_type5_export() {
 
 #[test]
 fn lv_152_7_6_141_eos_local_weight_zero_set_weight_network_route_map_and_aggregate_origin() {
-    let eos_r1 = "\
-hostname r1
-interface Ethernet1
- no switchport
- ip address 10.0.12.1/30
-interface Ethernet2
- no switchport
- ip address 10.0.99.1/30
-interface Loopback1
- ip address 10.60.1.1/24
-ip route 10.50.0.0/24 10.0.99.2 250
-route-map RM_IN permit 10
- set local-preference 200
-route-map RM_NET permit 10
- set weight 500
- set community 65001:60
-router bgp 65001
- router-id 192.0.2.1
- aggregate-address 10.60.0.0/16
- network 10.50.0.0/24
- network 10.60.1.0/24 route-map RM_NET
- neighbor 10.0.12.2 remote-as 65002
- neighbor 10.0.12.2 route-map RM_IN in
-";
+    let eos_r1 = "hostname r1\ninterface Ethernet1\n no switchport\n ip address 10.0.12.1/30\n\
+        interface Ethernet2\n no switchport\n ip address 10.0.99.1/30\n\
+        interface Loopback1\n ip address 10.60.1.1/24\n\
+        ip route 10.50.0.0/24 10.0.99.2 250\n\
+        route-map RM_IN permit 10\n set local-preference 200\n\
+        route-map RM_NET permit 10\n set weight 500\n set community 65001:60\n\
+        router bgp 65001\n router-id 192.0.2.1\n aggregate-address 10.60.0.0/16\n\
+        \x20network 10.50.0.0/24\n network 10.60.1.0/24 route-map RM_NET\n\
+        \x20neighbor 10.0.12.2 remote-as 65002\n neighbor 10.0.12.2 route-map RM_IN in\n";
     let r2 = ios_bgp_rt(
         "r2 65002 192.0.2.2 10.0.12.2->10.0.12.1@65001",
         " aggregate-address 10.50.0.0 255.255.0.0\n network 10.50.0.0 mask 255.255.255.0\n\
@@ -993,45 +914,18 @@ fn lv_21_ios_nxos_eos_extcommunity_list_match_and_set_additive() {
             " set extcommunity rt 65001:100\n set extcommunity soo 65001:200 additive\n",
         ),
     );
-    let nxos_r2 = "\
-hostname r2
-interface Ethernet1/1
- no switchport
- ip address 10.0.12.2/30
-interface Ethernet1/2
- no switchport
- ip address 10.0.23.1/30
-ip extcommunity-list standard EXT_RT permit rt 65001:100
-route-map RM_IN permit 10
- match extcommunity EXT_RT
- set extcommunity rt 65002:300 additive
-router bgp 65002
- router-id 192.0.2.2
- neighbor 10.0.12.1
-  remote-as 65001
-  address-family ipv4 unicast
-   send-community extended
-   route-map RM_IN in
- neighbor 10.0.23.2
-  remote-as 65003
-  address-family ipv4 unicast
-   send-community both
-";
-    let eos_r3 = "\
-hostname r3
-interface Ethernet1
- no switchport
- ip address 10.0.23.2/30
-ip extcommunity-list expanded EXT_REGEX permit _65002:300_
-route-map RM_EOS_IN permit 10
- match extcommunity EXT_REGEX
- set local-preference 333
-route-map RM_EOS_IN deny 20
-router bgp 65003
- router-id 192.0.2.3
- neighbor 10.0.23.1 remote-as 65002
- neighbor 10.0.23.1 route-map RM_EOS_IN in
-";
+    let nxos_r2 = "hostname r2\ninterface Ethernet1/1\n no switchport\n ip address 10.0.12.2/30\n\
+        interface Ethernet1/2\n no switchport\n ip address 10.0.23.1/30\n\
+        ip extcommunity-list standard EXT_RT permit rt 65001:100\n\
+        route-map RM_IN permit 10\n match extcommunity EXT_RT\n set extcommunity rt 65002:300 additive\n\
+        router bgp 65002\n router-id 192.0.2.2\n\
+        \x20neighbor 10.0.12.1\n  remote-as 65001\n  address-family ipv4 unicast\n   send-community extended\n   route-map RM_IN in\n\
+        \x20neighbor 10.0.23.2\n  remote-as 65003\n  address-family ipv4 unicast\n   send-community both\n";
+    let eos_r3 = "hostname r3\ninterface Ethernet1\n no switchport\n ip address 10.0.23.2/30\n\
+        ip extcommunity-list expanded EXT_REGEX permit _65002:300_\n\
+        route-map RM_EOS_IN permit 10\n match extcommunity EXT_REGEX\n set local-preference 333\n\
+        route-map RM_EOS_IN deny 20\n\
+        router bgp 65003\n router-id 192.0.2.3\n neighbor 10.0.23.1 remote-as 65002\n neighbor 10.0.23.1 route-map RM_EOS_IN in\n";
     let dp = dataplane_from_devices([
         ("r1", r1),
         ("r2", lower_and_roundtrip(Platform::CiscoNxos, nxos_r2)),

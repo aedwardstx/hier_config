@@ -9,9 +9,9 @@ use hier_config_codecs::{lower_tree, render_tree};
 use hier_config_core::{Platform, Tree};
 use hier_config_dataplane::{
     BddArena, BddId, BgpRoute, BgpRouteConstraints, Dataplane, Flow, FlowDisposition, HeaderSpace,
-    Ipv4Prefix as HsIpv4Prefix, Ipv6Prefix as HsIpv6Prefix, PortRange as HsPortRange, RibRoute,
-    RoutePolicyWitness, RouteProtocol, StartLocation, SymbolicReachabilityEngine, TcpFlags, Trace,
-    TracerouteEngine, search_route_policy,
+    Ipv4Prefix as HsIpv4Prefix, Ipv6Prefix as HsIpv6Prefix, PortRange as HsPortRange,
+    ReachabilityResult, RibRoute, RoutePolicyWitness, RouteProtocol, StartLocation,
+    SymbolicReachabilityEngine, TcpFlags, Trace, TracerouteEngine, search_route_policy,
 };
 use hier_config_ir::{
     AclAction, AclLine, AsPathAccessList, AsPathAccessListEntry, BgpNeighbor, BgpProcess,
@@ -960,4 +960,109 @@ pub(crate) fn deny_rp(
     inp: &BgpRouteConstraints,
 ) -> Option<RoutePolicyWitness> {
     search_route_policy(cfg, pol, inp, RoutePolicyAction::Deny, None)
+}
+
+pub(crate) fn insert_permit_policy(
+    cfg: &mut NeutralConfig,
+    name: &str,
+    f: impl FnOnce(&mut RoutePolicyStatement),
+) {
+    insert_policy(cfg, name, vec![rp_stmt(RoutePolicyAction::Permit, f)]);
+}
+
+pub(crate) fn set_export_policy(
+    dev: &mut NeutralDeviceConfig,
+    peer: IpAddr,
+    name: &str,
+    f: impl FnOnce(&mut RoutePolicyStatement),
+) {
+    insert_permit_policy(&mut dev.neutral, name, f);
+    bgp_nbr_mut(dev, peer).export_policy = Some(name.to_string());
+}
+
+pub(crate) fn set_import_policy(
+    dev: &mut NeutralDeviceConfig,
+    peer: IpAddr,
+    name: &str,
+    f: impl FnOnce(&mut RoutePolicyStatement),
+) {
+    insert_permit_policy(&mut dev.neutral, name, f);
+    bgp_nbr_mut(dev, peer).import_policy = Some(name.to_string());
+}
+
+pub(crate) fn bgp_route_opt<'a>(
+    dp: &'a Dataplane,
+    node: &str,
+    prefix: &str,
+) -> Option<&'a BgpRoute> {
+    dp.bgp_routes(node, DEFAULT_VRF)
+        .and_then(|m| m.get(&ip_pfx(prefix)))
+}
+
+pub(crate) fn set_confed(dev: &mut NeutralDeviceConfig, id: u32, peers: &[u32]) {
+    let b = &mut dev.neutral.routing.bgp_processes[0];
+    b.confederation_id = Some(id);
+    b.confederation_peers = peers.to_vec();
+}
+
+pub(crate) fn static_discard(vrf: &str, prefix: &str) -> StaticRoute {
+    static_route(vrf, prefix, StaticRouteNextHop::Discard)
+}
+
+pub(crate) fn static_iface(vrf: &str, prefix: &str, iface: &str) -> StaticRoute {
+    static_route(
+        vrf,
+        prefix,
+        StaticRouteNextHop::Interface {
+            interface: iface.to_string(),
+        },
+    )
+}
+
+pub(crate) fn attach_acl(
+    cfg: &mut NeutralConfig,
+    iface: &str,
+    name: &str,
+    ingress: bool,
+    lines: Vec<AclLine>,
+) {
+    let sec = cfg.interfaces.get_mut(iface).expect(iface).security_mut();
+    if ingress {
+        sec.ingress_ipv4_acl = Some(name.to_string());
+    } else {
+        sec.egress_ipv4_acl = Some(name.to_string());
+    }
+    insert_acl(cfg, name, lines);
+}
+
+pub(crate) fn assert_witnesses_reproduce(
+    dp: &Dataplane,
+    start: &StartLocation,
+    arena: &BddArena,
+    reach: &ReachabilityResult,
+) {
+    let tr = TracerouteEngine::new(dp);
+    for (disp, witness) in reach.witnesses(arena) {
+        let traces = tr.trace(start, witness);
+        assert!(
+            traces.iter().any(|t| t.disposition == disp),
+            "witness {witness:?} did not reproduce {disp:?}; traces={traces:?}"
+        );
+    }
+}
+
+pub(crate) fn fw_two_hosts(
+    dev: &str,
+    cfg: NeutralConfig,
+    c_cidr: &str,
+    c_gw: &str,
+    s_cidr: &str,
+    s_gw: &str,
+) -> Dataplane {
+    Dataplane::from_snapshot(
+        &NetworkSnapshot::new()
+            .with_device(dev, from_model(cfg))
+            .with_host(host_v4("client", c_cidr, v4_addr(c_gw)))
+            .with_host(host_v4("server", s_cidr, v4_addr(s_gw))),
+    )
 }

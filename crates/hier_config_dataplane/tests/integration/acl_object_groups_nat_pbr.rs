@@ -18,9 +18,9 @@ use hier_config_ir::{
 };
 
 use crate::common::{
-    bdd_and, bdd_dst_port, bdd_dst_v4, bdd_or, bdd_proto, bdd_src_v4, dataplane_from_models,
-    empty_acl_line, insert_acl, insert_vrf, ip4, make_nat_rule, model_with_ifaces, router_v4,
-    static_ip, static_route, tcp_flow_v4, v4_pfx, v4a,
+    assert_witnesses_reproduce, attach_acl, bdd_and, bdd_dst_port, bdd_dst_v4, bdd_or, bdd_proto,
+    bdd_src_v4, dataplane_from_models, empty_acl_line, insert_acl, insert_vrf, ip4, make_nat_rule,
+    model_with_ifaces, router_v4, static_ip, static_route, tcp_flow_v4, v4_pfx, v4a,
 };
 
 fn pbr_entry(seq: u32, acl: &str, nh: Option<IpAddr>, vrf: Option<&str>, drop: bool) -> PbrEntry {
@@ -209,12 +209,6 @@ fn build_nat_dataplane() -> Dataplane {
     ]);
 
     let mut r_dst = router_v4("r_dst", "Gi0/0=198.51.100.2/30; Lo0=203.0.113.100/32", &[]);
-    r_dst
-        .interfaces
-        .get_mut("Gi0/0")
-        .expect("Gi0/0")
-        .security_mut()
-        .ingress_ipv4_acl = Some("ALLOW_NATTED".into());
     let allow_lines = ["198.51.100.50/32", "198.51.100.142/32", "198.51.100.10/32"]
         .into_iter()
         .map(|s| {
@@ -223,7 +217,7 @@ fn build_nat_dataplane() -> Dataplane {
             l
         })
         .collect();
-    insert_acl(&mut r_dst, "ALLOW_NATTED", allow_lines);
+    attach_acl(&mut r_dst, "Gi0/0", "ALLOW_NATTED", true, allow_lines);
     dataplane_from_models([("r_nat", r_nat), ("r_dst", r_dst)])
 }
 
@@ -362,15 +356,11 @@ fn build_pbr_dataplane() -> Dataplane {
     );
 
     let mut r_fib = model_with_ifaces("r_fib", &[("Gi0/0", "198.51.100.2/30")]);
-    r_fib
-        .interfaces
-        .get_mut("Gi0/0")
-        .expect("Gi0/0")
-        .security_mut()
-        .ingress_ipv4_acl = Some("DENY_ALL".into());
-    insert_acl(
+    attach_acl(
         &mut r_fib,
+        "Gi0/0",
         "DENY_ALL",
+        true,
         vec![empty_acl_line(AclAction::Deny)],
     );
 
@@ -441,11 +431,5 @@ fn pbr_next_hop_vrf_drop_and_fallback_concrete_symbolic_equivalence() {
         bdd_and(&mut arena, query, p23)
     );
 
-    for (disp, witness) in res.witnesses(&arena) {
-        let traces = engine.trace(&start, witness);
-        assert!(
-            traces.iter().any(|t| t.disposition == disp),
-            "symbolic witness {witness:?} expected {disp:?}, got {traces:?}"
-        );
-    }
+    assert_witnesses_reproduce(&dp, &start, &arena, &res);
 }

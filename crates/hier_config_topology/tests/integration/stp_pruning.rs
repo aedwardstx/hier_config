@@ -39,35 +39,24 @@ fn ring_l1() -> hier_config_topology::Layer1Topology {
 }
 
 fn build_three_switch_ring() -> NetworkSnapshot {
-    snap_devs([
-        (
-            "sw1",
-            build_switch(
-                "sw1",
-                StpConfig::new(StpMode::RapidPvst).with_vlan_priority(10, 4096),
-                "192.0.2.1/24",
-                &[10],
-            ),
-        ),
-        (
-            "sw2",
-            build_switch(
-                "sw2",
-                StpConfig::new(StpMode::RapidPvst).with_vlan_priority(10, 32_768),
-                "192.0.2.2/24",
-                &[10],
-            ),
-        ),
-        (
-            "sw3",
-            build_switch(
-                "sw3",
-                StpConfig::new(StpMode::RapidPvst).with_vlan_priority(10, 32_768),
-                "192.0.2.3/24",
-                &[10],
-            ),
-        ),
-    ])
+    snap_devs(
+        [
+            ("sw1", 4096, "192.0.2.1/24"),
+            ("sw2", 32_768, "192.0.2.2/24"),
+            ("sw3", 32_768, "192.0.2.3/24"),
+        ]
+        .map(|(n, prio, ip)| {
+            (
+                n,
+                build_switch(
+                    n,
+                    StpConfig::new(StpMode::RapidPvst).with_vlan_priority(10, prio),
+                    ip,
+                    &[10],
+                ),
+            )
+        }),
+    )
     .with_layer1(ring_l1())
 }
 
@@ -178,32 +167,25 @@ fn three_switch_ring_fails_over_cleanly_on_primary_link_shutdown() {
 
 #[test]
 fn per_vlan_root_election_and_tie_breakers() {
-    let mut sw1 = build_switch(
-        "sw1",
-        StpConfig::new(StpMode::RapidPvst)
-            .with_vlan_priority(10, 4096)
-            .with_vlan_priority(20, 32_768)
-            .with_bridge_mac("00:00:00:00:00:aa"),
-        "198.51.100.1/24",
-        &[10, 20],
-    );
-    let sw2 = build_switch(
-        "sw2",
-        StpConfig::new(StpMode::RapidPvst)
-            .with_vlan_priority(10, 32_768)
-            .with_vlan_priority(20, 4096)
-            .with_bridge_mac("00:00:00:00:00:bb"),
-        "198.51.100.2/24",
-        &[10, 20],
-    );
-    let sw3 = build_switch(
+    let mk = |n, p10, p20, mac, ip| {
+        build_switch(
+            n,
+            StpConfig::new(StpMode::RapidPvst)
+                .with_vlan_priority(10, p10)
+                .with_vlan_priority(20, p20)
+                .with_bridge_mac(mac),
+            ip,
+            &[10, 20],
+        )
+    };
+    let mut sw1 = mk("sw1", 4096, 32_768, "00:00:00:00:00:aa", "198.51.100.1/24");
+    let sw2 = mk("sw2", 32_768, 4096, "00:00:00:00:00:bb", "198.51.100.2/24");
+    let sw3 = mk(
         "sw3",
-        StpConfig::new(StpMode::RapidPvst)
-            .with_vlan_priority(10, 32_768)
-            .with_vlan_priority(20, 32_768)
-            .with_bridge_mac("00:00:00:00:00:cc"),
+        32_768,
+        32_768,
+        "00:00:00:00:00:cc",
         "198.51.100.3/24",
-        &[10, 20],
     );
 
     // Give sw1[Ethernet1] a higher port cost so VLAN 20 prefers sw1->sw3->sw2? No, cost 4 vs 4+4=8;

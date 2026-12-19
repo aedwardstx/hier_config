@@ -9,11 +9,9 @@ use hier_config_dataplane::minesweeper::{
     Uint32Op, compare_peer_group_policies, compare_route_policies_with_options,
     search_route_policy_with_options,
 };
-use hier_config_ir::{
-    BgpPeerGroup, BgpProcess, NeutralConfig, RoutePolicyAction, RoutePolicyStatement,
-};
+use hier_config_ir::{BgpPeerGroup, BgpProcess, NeutralConfig, RoutePolicyAction};
 
-use crate::common::insert_policy;
+use crate::common::{insert_permit_policy, insert_policy, rp_stmt};
 
 fn search_permit(
     cfg: &NeutralConfig,
@@ -59,9 +57,7 @@ fn cmp_opts(
 
 fn prepend_cfg(policy: &str, asns: Vec<u32>) -> NeutralConfig {
     let mut cfg = NeutralConfig::default();
-    let mut stmt = RoutePolicyStatement::new(RoutePolicyAction::Permit);
-    stmt.set_as_path_prepend = asns;
-    insert_policy(&mut cfg, policy, vec![stmt]);
+    insert_permit_policy(&mut cfg, policy, |s| s.set_as_path_prepend = asns);
     cfg
 }
 
@@ -135,20 +131,24 @@ fn issue_10108_auto_as_without_bgp_process_falls_back_cleanly() {
 #[test]
 fn issue_8853_junos_read_intermediate_vs_cisco_ios_read_original_matches() {
     let mut cfg = NeutralConfig::default();
-    let mut t10 = RoutePolicyStatement::new(RoutePolicyAction::Permit);
-    t10.sequence = Some(10);
-    t10.add_communities = vec!["65000:100".to_string()];
-    t10.set_local_preference = Some(150);
-    t10.continue_seq = Some(20);
-
-    let mut t20 = RoutePolicyStatement::new(RoutePolicyAction::Permit);
-    t20.sequence = Some(20);
-    t20.match_communities = vec!["65000:100".to_string()];
-    t20.set_local_preference = Some(250);
-
-    let mut t30 = RoutePolicyStatement::new(RoutePolicyAction::Permit);
-    t30.sequence = Some(30);
-    insert_policy(&mut cfg, "RMW_CONTINUE", vec![t10, t20, t30]);
+    insert_policy(
+        &mut cfg,
+        "RMW_CONTINUE",
+        vec![
+            rp_stmt(RoutePolicyAction::Permit, |s| {
+                s.sequence = Some(10);
+                s.add_communities = vec!["65000:100".into()];
+                s.set_local_preference = Some(150);
+                s.continue_seq = Some(20);
+            }),
+            rp_stmt(RoutePolicyAction::Permit, |s| {
+                s.sequence = Some(20);
+                s.match_communities = vec!["65000:100".into()];
+                s.set_local_preference = Some(250);
+            }),
+            rp_stmt(RoutePolicyAction::Permit, |s| s.sequence = Some(30)),
+        ],
+    );
 
     let junos_opts = PolicyEvalOptions::new().with_vendor_semantics(PolicyVendorSemantics::junos());
     let cisco_opts =
@@ -202,14 +202,21 @@ fn issue_8853_junos_read_intermediate_vs_cisco_ios_read_original_matches() {
 #[test]
 fn issue_8853_read_original_all_vs_read_intermediate_additive_communities_and_med() {
     let mut cfg = NeutralConfig::default();
-    let mut t10 = RoutePolicyStatement::new(RoutePolicyAction::Permit);
-    t10.sequence = Some(10);
-    t10.add_communities = vec!["65000:100".to_string()];
-    t10.continue_seq = Some(20);
-    let mut t20 = RoutePolicyStatement::new(RoutePolicyAction::Permit);
-    t20.sequence = Some(20);
-    t20.add_communities = vec!["65000:200".to_string()];
-    insert_policy(&mut cfg, "ADD_CHAIN", vec![t10, t20]);
+    insert_policy(
+        &mut cfg,
+        "ADD_CHAIN",
+        vec![
+            rp_stmt(RoutePolicyAction::Permit, |s| {
+                s.sequence = Some(10);
+                s.add_communities = vec!["65000:100".into()];
+                s.continue_seq = Some(20);
+            }),
+            rp_stmt(RoutePolicyAction::Permit, |s| {
+                s.sequence = Some(20);
+                s.add_communities = vec!["65000:200".into()];
+            }),
+        ],
+    );
 
     let base_opts = PolicyEvalOptions::new()
         .with_statement_extension(
@@ -281,14 +288,10 @@ fn issue_8173_as_path_prepend_long_regex_prefix_and_upper_bound_violation() {
 #[test]
 fn issue_8173_as_path_prepend_last_as_vs_literal_and_replace_all() {
     let mut cfg = NeutralConfig::default();
-    insert_policy(
-        &mut cfg,
-        "POL_LAST_AS",
-        vec![RoutePolicyStatement::new(RoutePolicyAction::Permit)],
-    );
-    let mut lit = RoutePolicyStatement::new(RoutePolicyAction::Permit);
-    lit.set_as_path_prepend = vec![65_001, 65_001];
-    insert_policy(&mut cfg, "POL_LIT", vec![lit]);
+    insert_permit_policy(&mut cfg, "POL_LAST_AS", |_| {});
+    insert_permit_policy(&mut cfg, "POL_LIT", |s| {
+        s.set_as_path_prepend = vec![65_001, 65_001];
+    });
 
     let opts_last = PolicyEvalOptions::new().with_statement_extension(
         "POL_LAST_AS",
@@ -324,11 +327,7 @@ fn issue_8173_as_path_prepend_last_as_vs_literal_and_replace_all() {
 #[test]
 fn issue_8172_relative_local_pref_and_med_preimage_and_unsat() {
     let mut cfg = NeutralConfig::default();
-    insert_policy(
-        &mut cfg,
-        "REL_ARITH",
-        vec![RoutePolicyStatement::new(RoutePolicyAction::Permit)],
-    );
+    insert_permit_policy(&mut cfg, "REL_ARITH", |_| {});
 
     let opts = PolicyEvalOptions::new().with_statement_extension(
         "REL_ARITH",
@@ -366,18 +365,14 @@ fn issue_8172_relative_local_pref_and_med_preimage_and_unsat() {
 #[test]
 fn issue_8172_relative_arithmetic_composition_and_saturation_boundary() {
     let mut cfg = NeutralConfig::default();
-    let mut s1 = RoutePolicyStatement::new(RoutePolicyAction::Permit);
-    s1.sequence = Some(10);
-    s1.continue_seq = Some(20);
-    let mut s2 = RoutePolicyStatement::new(RoutePolicyAction::Permit);
-    s2.sequence = Some(20);
+    let s1 = rp_stmt(RoutePolicyAction::Permit, |s| {
+        s.sequence = Some(10);
+        s.continue_seq = Some(20);
+    });
+    let s2 = rp_stmt(RoutePolicyAction::Permit, |s| s.sequence = Some(20));
 
     insert_policy(&mut cfg, "TWO_STEP", vec![s1.clone(), s2.clone()]);
-    insert_policy(
-        &mut cfg,
-        "ONE_STEP",
-        vec![RoutePolicyStatement::new(RoutePolicyAction::Permit)],
-    );
+    insert_permit_policy(&mut cfg, "ONE_STEP", |_| {});
     insert_policy(&mut cfg, "ADD_SUB", vec![s1, s2]);
 
     let med_op = |op| StatementExtension::new().with_med_op(op);

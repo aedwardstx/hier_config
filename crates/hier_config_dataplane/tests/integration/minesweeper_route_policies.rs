@@ -15,7 +15,8 @@ use hier_config_ir::{
 
 use crate::common::{
     add_as_path_list, add_pl, deny_rp, empty_acl_line, insert_acl, insert_community_list,
-    insert_policy, ip_pfx as p4, ip_pfx as p6, permit_rp, rp_stmt, v4_pfx as v4,
+    insert_permit_policy, insert_policy, ip_pfx as p4, ip_pfx as p6, permit_rp, rp_stmt,
+    v4_pfx as v4,
 };
 
 fn violated_out(
@@ -142,28 +143,30 @@ fn output_constraint_checking_finds_violation_and_proves_fix() {
 #[test]
 fn continue_seq_and_call_policy_chaining() {
     let mut cfg = NeutralConfig::default();
-
-    let mut sub_stmt = RoutePolicyStatement::new(RoutePolicyAction::Permit);
-    sub_stmt.match_communities = vec!["65100:10".to_string()];
-    sub_stmt.set_tag = Some(777);
-    sub_stmt.set_origin = Some(BgpOrigin::Igp);
-    insert_policy(&mut cfg, "SUB_TAGGER", vec![sub_stmt]);
-
-    let mut main_10 = RoutePolicyStatement::new(RoutePolicyAction::Permit);
-    main_10.sequence = Some(10);
-    main_10.add_communities = vec!["65100:10".to_string()];
-    main_10.set_as_path_prepend = vec![65100];
-    main_10.continue_seq = Some(30);
-
-    let mut main_20 = RoutePolicyStatement::new(RoutePolicyAction::Deny);
-    main_20.sequence = Some(20);
-
-    let mut main_30 = RoutePolicyStatement::new(RoutePolicyAction::Permit);
-    main_30.sequence = Some(30);
-    main_30.match_as_path_length_ge = Some(3);
-    main_30.call_policy = Some("SUB_TAGGER".to_string());
-    main_30.set_metric = Some(40);
-    insert_policy(&mut cfg, "MAIN_CHAIN", vec![main_10, main_20, main_30]);
+    insert_permit_policy(&mut cfg, "SUB_TAGGER", |s| {
+        s.match_communities = vec!["65100:10".into()];
+        s.set_tag = Some(777);
+        s.set_origin = Some(BgpOrigin::Igp);
+    });
+    insert_policy(
+        &mut cfg,
+        "MAIN_CHAIN",
+        vec![
+            rp_stmt(RoutePolicyAction::Permit, |s| {
+                s.sequence = Some(10);
+                s.add_communities = vec!["65100:10".into()];
+                s.set_as_path_prepend = vec![65100];
+                s.continue_seq = Some(30);
+            }),
+            rp_stmt(RoutePolicyAction::Deny, |s| s.sequence = Some(20)),
+            rp_stmt(RoutePolicyAction::Permit, |s| {
+                s.sequence = Some(30);
+                s.match_as_path_length_ge = Some(3);
+                s.call_policy = Some("SUB_TAGGER".into());
+                s.set_metric = Some(40);
+            }),
+        ],
+    );
 
     let out_c = BgpRouteConstraints::new()
         .with_tag(777..=777)
@@ -207,17 +210,23 @@ fn compare_route_policies_proves_equivalence_of_differently_structured_policies(
         .collect();
     insert_policy(&mut cfg, "POL_SPLIT", split_stmts);
 
-    let mut b1 = RoutePolicyStatement::new(RoutePolicyAction::Permit);
-    b1.sequence = Some(10);
-    b1.match_prefix_lists = vec!["PL_COMBINED".to_string()];
-    b1.set_local_preference = Some(250);
-    b1.continue_seq = Some(0);
-
-    let mut b2 = RoutePolicyStatement::new(RoutePolicyAction::Permit);
-    b2.sequence = Some(20);
-    b2.match_prefix_lists = vec!["PL_COMBINED".to_string()];
-    b2.set_metric = Some(10);
-    insert_policy(&mut cfg, "POL_MERGED", vec![b1, b2]);
+    insert_policy(
+        &mut cfg,
+        "POL_MERGED",
+        vec![
+            rp_stmt(RoutePolicyAction::Permit, |s| {
+                s.sequence = Some(10);
+                s.match_prefix_lists = vec!["PL_COMBINED".into()];
+                s.set_local_preference = Some(250);
+                s.continue_seq = Some(0);
+            }),
+            rp_stmt(RoutePolicyAction::Permit, |s| {
+                s.sequence = Some(20);
+                s.match_prefix_lists = vec!["PL_COMBINED".into()];
+                s.set_metric = Some(10);
+            }),
+        ],
+    );
 
     assert!(
         compare_route_policies(&cfg, "POL_SPLIT", "POL_MERGED", &BgpRouteConstraints::new())
@@ -229,9 +238,7 @@ fn compare_route_policies_proves_equivalence_of_differently_structured_policies(
 fn compare_route_policies_catches_subtle_metric_and_community_delete_divergences() {
     let mut cfg = NeutralConfig::default();
     for (name, med) in [("MED_10", 10), ("MED_20", 20)] {
-        let mut s = RoutePolicyStatement::new(RoutePolicyAction::Permit);
-        s.set_metric = Some(med);
-        insert_policy(&mut cfg, name, vec![s]);
+        insert_permit_policy(&mut cfg, name, |s| s.set_metric = Some(med));
     }
 
     let med_diff = compare_route_policies(&cfg, "MED_10", "MED_20", &BgpRouteConstraints::new())
@@ -245,14 +252,10 @@ fn compare_route_policies_catches_subtle_metric_and_community_delete_divergences
     assert!(med_diff.differences.iter().any(|d| d.contains("med")));
 
     insert_community_list(&mut cfg, "NO_EXPORT_LIST", &["65000:999"]);
-    let mut c_del = RoutePolicyStatement::new(RoutePolicyAction::Permit);
-    c_del.delete_communities = vec!["NO_EXPORT_LIST".to_string()];
-    insert_policy(&mut cfg, "COMM_DEL", vec![c_del]);
-    insert_policy(
-        &mut cfg,
-        "COMM_KEEP",
-        vec![RoutePolicyStatement::new(RoutePolicyAction::Permit)],
-    );
+    insert_permit_policy(&mut cfg, "COMM_DEL", |s| {
+        s.delete_communities = vec!["NO_EXPORT_LIST".into()];
+    });
+    insert_permit_policy(&mut cfg, "COMM_KEEP", |_| {});
 
     let comm_diff =
         compare_route_policies(&cfg, "COMM_DEL", "COMM_KEEP", &BgpRouteConstraints::new())
@@ -261,7 +264,6 @@ fn compare_route_policies_catches_subtle_metric_and_community_delete_divergences
     assert!(
         !comm_diff
             .output_a
-            .as_ref()
             .expect("a")
             .communities
             .contains("65000:999")
@@ -269,7 +271,6 @@ fn compare_route_policies_catches_subtle_metric_and_community_delete_divergences
     assert!(
         comm_diff
             .output_b
-            .as_ref()
             .expect("b")
             .communities
             .contains("65000:999")
@@ -279,12 +280,12 @@ fn compare_route_policies_catches_subtle_metric_and_community_delete_divergences
 #[test]
 fn compare_route_policies_catches_set_vs_add_community_via_sentinel() {
     let mut cfg = NeutralConfig::default();
-    let mut set_c = RoutePolicyStatement::new(RoutePolicyAction::Permit);
-    set_c.set_communities = vec!["65001:100".to_string()];
-    let mut add_c = RoutePolicyStatement::new(RoutePolicyAction::Permit);
-    add_c.add_communities = vec!["65001:100".to_string()];
-    insert_policy(&mut cfg, "SET_COMM", vec![set_c]);
-    insert_policy(&mut cfg, "ADD_COMM", vec![add_c]);
+    insert_permit_policy(&mut cfg, "SET_COMM", |s| {
+        s.set_communities = vec!["65001:100".into()];
+    });
+    insert_permit_policy(&mut cfg, "ADD_COMM", |s| {
+        s.add_communities = vec!["65001:100".into()];
+    });
 
     let diff = compare_route_policies(&cfg, "SET_COMM", "ADD_COMM", &BgpRouteConstraints::new())
         .expect("set_communities vs add_communities diverges");
@@ -315,15 +316,15 @@ fn supports_acls_as_path_lists_negated_predicates_and_ipv6() {
         },
     );
 
-    let mut stmt = RoutePolicyStatement::new(RoutePolicyAction::Permit);
-    stmt.match_acls = vec!["ACL_203".to_string()];
-    stmt.match_as_path_lists = vec!["AP_TRANSIT".to_string()];
-    stmt.match_not_as_path_regex = Some("_65009_".to_string());
-    stmt.match_as_path_length_le = Some(3);
-    stmt.match_communities = vec!["EXP_COMM".to_string()];
-    stmt.match_not_communities = vec!["65001:999".to_string()];
-    stmt.set_next_hop = Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)));
-    insert_policy(&mut cfg, "COMPLEX_V4", vec![stmt]);
+    insert_permit_policy(&mut cfg, "COMPLEX_V4", |stmt| {
+        stmt.match_acls = vec!["ACL_203".into()];
+        stmt.match_as_path_lists = vec!["AP_TRANSIT".into()];
+        stmt.match_not_as_path_regex = Some("_65009_".into());
+        stmt.match_as_path_length_le = Some(3);
+        stmt.match_communities = vec!["EXP_COMM".into()];
+        stmt.match_not_communities = vec!["65001:999".into()];
+        stmt.set_next_hop = Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)));
+    });
 
     let w = permit_rp(&cfg, "COMPLEX_V4", &BgpRouteConstraints::new(), None)
         .expect("complex policy should be satisfiable");
@@ -340,10 +341,9 @@ fn supports_acls_as_path_lists_negated_predicates_and_ipv6() {
 fn supports_ipv6_prefix_space_and_match_not_prefix_lists() {
     let mut cfg = NeutralConfig::default();
     add_pl(&mut cfg, "V6_DENY", "2001:db8:1::/48", Some((48, 64)));
-    let v6_stmt = rp_stmt(RoutePolicyAction::Permit, |s| {
+    insert_permit_policy(&mut cfg, "V6_POL", |s| {
         s.match_not_prefix_lists = vec!["V6_DENY".into()];
     });
-    insert_policy(&mut cfg, "V6_POL", vec![v6_stmt]);
 
     let psc = PrefixSpaceConstraint::with_range(p6("2001:db8::/32"), 48..=48);
     let v6_input = BgpRouteConstraints::new().with_prefix(psc);
@@ -355,14 +355,10 @@ fn supports_ipv6_prefix_space_and_match_not_prefix_lists() {
 fn compare_peer_group_policies_checks_inbound_and_outbound() {
     let mut cfg = NeutralConfig::default();
     for name in ["IN_A", "IN_B"] {
-        let mut s = RoutePolicyStatement::new(RoutePolicyAction::Permit);
-        s.set_local_preference = Some(200);
-        insert_policy(&mut cfg, name, vec![s]);
+        insert_permit_policy(&mut cfg, name, |s| s.set_local_preference = Some(200));
     }
     for (name, prep) in [("OUT_A", vec![65001]), ("OUT_B", vec![65001, 65001])] {
-        let mut s = RoutePolicyStatement::new(RoutePolicyAction::Permit);
-        s.set_as_path_prepend = prep;
-        insert_policy(&mut cfg, name, vec![s]);
+        insert_permit_policy(&mut cfg, name, |s| s.set_as_path_prepend = prep);
     }
 
     let mut pg_a = BgpPeerGroup::new("TRANSIT_PRIMARY");

@@ -86,9 +86,8 @@ fn issue_2719_cloud_snapshot_json_files_recorded_in_parse_status() {
 
     let statuses = snap.file_parse_statuses();
     assert_eq!(statuses.len(), 4, "all 4 cloud JSON files must be recorded");
-    for (idx, file, status, fmt, nodes, has_err) in [
+    for (idx, (file, status, fmt, nodes, has_err)) in [
         (
-            0,
             "aws_configs/us-east-1.json",
             "PASSED",
             "AWS",
@@ -96,7 +95,6 @@ fn issue_2719_cloud_snapshot_json_files_recorded_in_parse_status() {
             false,
         ),
         (
-            1,
             "azure_configs/prod.json",
             "PASSED",
             "AZURE",
@@ -104,15 +102,17 @@ fn issue_2719_cloud_snapshot_json_files_recorded_in_parse_status() {
             false,
         ),
         (
-            2,
             "gcp_configs/prod.json",
             "PASSED",
             "GCP",
             &["gcp-vpc-1", "gcp-vm-1"],
             false,
         ),
-        (3, "aws_configs/broken.json", "FAILED", "AWS", &[], true),
-    ] {
+        ("aws_configs/broken.json", "FAILED", "AWS", &[], true),
+    ]
+    .into_iter()
+    .enumerate()
+    {
         let s = &statuses[idx];
         assert_eq!(
             (
@@ -149,35 +149,24 @@ fn issue_725_aws_tgw_and_vgw_bgp_ecmp_path_matching_modes() {
               }}]
             }}"#
         );
-        let mut snap = NetworkSnapshot::new()
-            .with_device(
-                "onprem-a",
+        let mut snap = NetworkSnapshot::new();
+        for (name, asn, oct, lan_last) in [("onprem-a", 65_001, 10, 1), ("onprem-b", asn_b, 20, 2)]
+        {
+            snap = snap.with_device(
+                name,
                 make_onprem_bgp_router(
-                    "onprem-a",
-                    65_001,
+                    name,
+                    asn,
                     "eth0",
-                    ip4(169, 254, 10, 2),
+                    ip4(169, 254, oct, 2),
                     30,
-                    ip4(169, 254, 10, 1),
+                    ip4(169, 254, oct, 1),
                     64_512,
-                    ip4(192, 168, 100, 1),
-                    24,
-                ),
-            )
-            .with_device(
-                "onprem-b",
-                make_onprem_bgp_router(
-                    "onprem-b",
-                    asn_b,
-                    "eth0",
-                    ip4(169, 254, 20, 2),
-                    30,
-                    ip4(169, 254, 20, 1),
-                    64_512,
-                    ip4(192, 168, 100, 2),
+                    ip4(192, 168, 100, lan_last),
                     24,
                 ),
             );
+        }
         load_aws_json_into_snapshot(&mut snap, &json).expect("gateway json");
         Dataplane::from_snapshot(&snap)
             .bgp_multipath_routes(gw_id, DEFAULT_VRF)
@@ -278,23 +267,12 @@ fn issue_10593_aws_direct_connect_sitelink_inter_site_routing_and_isolation() {
         FlowDisposition::Accepted,
         &["dxgw-1", "site-b"],
     );
+    let (acc, nr) = (FlowDisposition::Accepted, FlowDisposition::NoRoute);
     assert_tcp_cases(
         &engine,
         &[
-            (
-                "site-a",
-                "172.16.1.1",
-                "172.16.3.1",
-                443,
-                FlowDisposition::NoRoute,
-            ),
-            (
-                "site-c",
-                "172.16.3.1",
-                "10.10.1.10",
-                80,
-                FlowDisposition::Accepted,
-            ),
+            ("site-a", "172.16.1.1", "172.16.3.1", 443, nr),
+            ("site-c", "172.16.3.1", "10.10.1.10", 80, acc),
         ],
     );
 }
@@ -376,16 +354,23 @@ fn issue_761_aws_multi_eni_ec2_primary_default_route_and_source_based_routing() 
     }
 
     // 3. Inbound reachability to both ENIs from remote subnet.
-    for dst_ip in [Ipv4Addr::new(10, 0, 1, 10), Ipv4Addr::new(10, 0, 2, 10)] {
-        let inbound = engine.trace(
-            &StartLocation::node_vrf("i-remote", DEFAULT_VRF),
-            tcp(Ipv4Addr::new(10, 0, 3, 10), dst_ip, 51_002, 22),
-        );
-        assert!(
-            inbound
-                .iter()
-                .any(|t| t.disposition == FlowDisposition::Accepted),
-            "inbound traffic to {dst_ip} must be Accepted: {inbound:?}"
-        );
-    }
+    assert_tcp_cases(
+        &engine,
+        &[
+            (
+                "i-remote",
+                "10.0.3.10",
+                "10.0.1.10",
+                22,
+                FlowDisposition::Accepted,
+            ),
+            (
+                "i-remote",
+                "10.0.3.10",
+                "10.0.2.10",
+                22,
+                FlowDisposition::Accepted,
+            ),
+        ],
+    );
 }

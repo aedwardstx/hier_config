@@ -83,100 +83,35 @@ fn load_scenario_pair(
 }
 
 fn two_site_configs() -> BTreeMap<String, String> {
-    let mut cfgs = BTreeMap::new();
-
-    // Site A: r1-a <-> r2-a (10.10.0.0/30) and fw-a with shadowed ACL + unused ACL
-    cfgs.insert(
-        "r1-a".to_string(),
-        "\
-hostname r1-a
-interface Loopback0
- ip address 10.10.1.1 255.255.255.255
-interface GigabitEthernet0/0
- ip address 10.10.0.1 255.255.255.252
- no shutdown
-router bgp 65001
- neighbor 10.10.0.2 remote-as 65002
- network 10.10.1.0 mask 255.255.255.0
-"
-        .to_string(),
-    );
-    cfgs.insert(
-        "r2-a".to_string(),
-        "\
-hostname r2-a
-interface Loopback0
- ip address 10.10.2.1 255.255.255.255
-interface GigabitEthernet0/0
- ip address 10.10.0.2 255.255.255.252
- no shutdown
-interface GigabitEthernet0/1
- ip address 10.10.2.1 255.255.255.0
- no shutdown
-router bgp 65002
- neighbor 10.10.0.1 remote-as 65001
- network 10.10.2.0 mask 255.255.255.0
-"
-        .to_string(),
-    );
-    cfgs.insert(
-        "fw-a".to_string(),
-        "\
-hostname fw-a
-ip access-list extended EDGE_IN
- permit ip any any
- deny tcp any any eq 23
-ip access-list extended UNUSED_ACL
- permit ip 10.99.0.0 0.0.0.255 any
-interface GigabitEthernet0/0
- ip address 10.10.2.2 255.255.255.0
- ip access-group EDGE_IN in
- no shutdown
-"
-        .to_string(),
-    );
-
-    // Site B (completely isolated IP space 10.20.x.x): must stay unread during Site A queries!
-    cfgs.insert(
-        "r1-b".to_string(),
-        "\
-hostname r1-b
-interface GigabitEthernet0/0
- ip address 10.20.0.1 255.255.255.252
- no shutdown
-router bgp 65101
- neighbor 10.20.0.2 remote-as 65102
-"
-        .to_string(),
-    );
-    cfgs.insert(
-        "r2-b".to_string(),
-        "\
-hostname r2-b
-interface GigabitEthernet0/0
- ip address 10.20.0.2 255.255.255.252
- no shutdown
-router bgp 65102
- neighbor 10.20.0.1 remote-as 65101
-"
-        .to_string(),
-    );
-    cfgs.insert(
-        "fw-b".to_string(),
-        "\
-hostname fw-b
-ip access-list extended SITE_B_IN
- permit ip any any
- deny tcp any any eq 22
-interface GigabitEthernet0/0
- ip address 10.20.2.2 255.255.255.0
- ip access-group SITE_B_IN in
- no shutdown
-"
-        .to_string(),
-    );
-
-    cfgs
+    [
+        (
+            "r1-a",
+            "hostname r1-a\ninterface Loopback0\n ip address 10.10.1.1 255.255.255.255\ninterface GigabitEthernet0/0\n ip address 10.10.0.1 255.255.255.252\n no shutdown\nrouter bgp 65001\n neighbor 10.10.0.2 remote-as 65002\n network 10.10.1.0 mask 255.255.255.0\n",
+        ),
+        (
+            "r2-a",
+            "hostname r2-a\ninterface Loopback0\n ip address 10.10.2.1 255.255.255.255\ninterface GigabitEthernet0/0\n ip address 10.10.0.2 255.255.255.252\n no shutdown\ninterface GigabitEthernet0/1\n ip address 10.10.2.1 255.255.255.0\n no shutdown\nrouter bgp 65002\n neighbor 10.10.0.1 remote-as 65001\n network 10.10.2.0 mask 255.255.255.0\n",
+        ),
+        (
+            "fw-a",
+            "hostname fw-a\nip access-list extended EDGE_IN\n permit ip any any\n deny tcp any any eq 23\nip access-list extended UNUSED_ACL\n permit ip 10.99.0.0 0.0.0.255 any\ninterface GigabitEthernet0/0\n ip address 10.10.2.2 255.255.255.0\n ip access-group EDGE_IN in\n no shutdown\n",
+        ),
+        (
+            "r1-b",
+            "hostname r1-b\ninterface GigabitEthernet0/0\n ip address 10.20.0.1 255.255.255.252\n no shutdown\nrouter bgp 65101\n neighbor 10.20.0.2 remote-as 65102\n",
+        ),
+        (
+            "r2-b",
+            "hostname r2-b\ninterface GigabitEthernet0/0\n ip address 10.20.0.2 255.255.255.252\n no shutdown\nrouter bgp 65102\n neighbor 10.20.0.1 remote-as 65101\n",
+        ),
+        (
+            "fw-b",
+            "hostname fw-b\nip access-list extended SITE_B_IN\n permit ip any any\n deny tcp any any eq 22\ninterface GigabitEthernet0/0\n ip address 10.20.2.2 255.255.255.0\n ip access-group SITE_B_IN in\n no shutdown\n",
+        ),
+    ]
+    .into_iter()
+    .map(|(k, v)| (k.to_string(), v.to_string()))
+    .collect()
 }
 
 fn build_eager_snapshot(cfgs: &BTreeMap<String, String>) -> NetworkSnapshot {
@@ -331,21 +266,16 @@ fn collect_scenario_files(dir: &std::path::Path, out: &mut Vec<PathBuf>) {
 
 fn parse_builtin_platform(raw: &str) -> Option<Platform> {
     match raw.to_ascii_uppercase().as_str() {
-        "ARISTA_EOS" | "EOS" => Some(Platform::AristaEos),
-        "ARUBA_AOSCX" | "AOSCX" => Some(Platform::ArubaAoscx),
-        "CISCO_IOS" | "IOS" | "IOSXE" | "CISCO_IOSXE" => Some(Platform::CiscoIos),
-        "CISCO_NXOS" | "NXOS" => Some(Platform::CiscoNxos),
-        "CISCO_XR" | "IOSXR" | "CISCO_IOSXR" => Some(Platform::CiscoXr),
-        "FORTINET_FORTIOS" | "FORTIOS" => Some(Platform::FortinetFortios),
-        "GENERIC" => Some(Platform::Generic),
-        "HP_COMWARE5" | "COMWARE5" => Some(Platform::HpComware5),
-        "HP_PROCURVE" | "PROCURVE" => Some(Platform::HpProcurve),
-        "HUAWEI_VRP" | "VRP" => Some(Platform::HuaweiVrp),
-        "JUNIPER_JUNOS" | "JUNOS" => Some(Platform::JuniperJunos),
-        "NOKIA_SRL" | "SRL" => Some(Platform::NokiaSrl),
-        "RUCKUS_FASTIRON" | "FASTIRON" => Some(Platform::RuckusFastiron),
-        "VYOS" => Some(Platform::Vyos),
-        _ => None,
+        "IOSXE" | "CISCO_IOSXE" => Some(Platform::CiscoIos),
+        "CISCO_IOSXR" => Some(Platform::CiscoXr),
+        "AOSCX" => Some(Platform::ArubaAoscx),
+        "FORTIOS" => Some(Platform::FortinetFortios),
+        "COMWARE5" => Some(Platform::HpComware5),
+        "PROCURVE" => Some(Platform::HpProcurve),
+        "VRP" => Some(Platform::HuaweiVrp),
+        "SRL" => Some(Platform::NokiaSrl),
+        "FASTIRON" => Some(Platform::RuckusFastiron),
+        _ => raw.parse().ok(),
     }
 }
 
@@ -661,64 +591,27 @@ fn query_order_permutations_and_lowering_modes_match_eager() {
 
 #[test]
 fn adversarial_ipv6_only_and_dnat_vip_tier2_match_eager_without_touching_canary() {
-    let mut cfgs = BTreeMap::new();
-
-    // IPv6-only transit pair (no layer1_topology.json, zero IPv4 addresses!)
-    cfgs.insert(
-        "v6-r1".to_string(),
-        "\
-hostname v6-r1
-ipv6 unicast-routing
-interface GigabitEthernet0/0
- ipv6 address 2001:db8:12::1/64
- no shutdown
-ipv6 route 2001:db8:2::/64 2001:db8:12::2
-"
-        .to_string(),
-    );
-    cfgs.insert(
-        "v6-r2".to_string(),
-        "\
-hostname v6-r2
-ipv6 unicast-routing
-interface GigabitEthernet0/0
- ipv6 address 2001:db8:12::2/64
- no shutdown
-interface GigabitEthernet0/1
- ipv6 address 2001:db8:2::1/64
- no shutdown
-"
-        .to_string(),
-    );
-
-    // DNAT VIP chain (public VIP 198.51.100.10 -> internal 10.50.2.10)
-    cfgs.insert(
-        "nat-edge".to_string(),
-        "\
-hostname nat-edge
-interface GigabitEthernet0/0
- ip address 10.50.1.1 255.255.255.252
- no shutdown
-ip route 198.51.100.0 255.255.255.0 10.50.1.2
-"
-        .to_string(),
-    );
-    cfgs.insert(
-        "nat-fw".to_string(),
-        "\
-hostname nat-fw
-interface GigabitEthernet0/0
- ip address 10.50.1.2 255.255.255.252
- ip nat outside
- no shutdown
-interface GigabitEthernet0/1
- ip address 10.50.2.1 255.255.255.0
- ip nat inside
- no shutdown
-ip nat inside source static 10.50.2.10 198.51.100.10
-"
-        .to_string(),
-    );
+    let cfgs: BTreeMap<String, String> = [
+        (
+            "v6-r1",
+            "hostname v6-r1\nipv6 unicast-routing\ninterface GigabitEthernet0/0\n ipv6 address 2001:db8:12::1/64\n no shutdown\nipv6 route 2001:db8:2::/64 2001:db8:12::2\n",
+        ),
+        (
+            "v6-r2",
+            "hostname v6-r2\nipv6 unicast-routing\ninterface GigabitEthernet0/0\n ipv6 address 2001:db8:12::2/64\n no shutdown\ninterface GigabitEthernet0/1\n ipv6 address 2001:db8:2::1/64\n no shutdown\n",
+        ),
+        (
+            "nat-edge",
+            "hostname nat-edge\ninterface GigabitEthernet0/0\n ip address 10.50.1.1 255.255.255.252\n no shutdown\nip route 198.51.100.0 255.255.255.0 10.50.1.2\n",
+        ),
+        (
+            "nat-fw",
+            "hostname nat-fw\ninterface GigabitEthernet0/0\n ip address 10.50.1.2 255.255.255.252\n ip nat outside\n no shutdown\ninterface GigabitEthernet0/1\n ip address 10.50.2.1 255.255.255.0\n ip nat inside\n no shutdown\nip nat inside source static 10.50.2.10 198.51.100.10\n",
+        ),
+    ]
+    .into_iter()
+    .map(|(k, v)| (k.to_string(), v.to_string()))
+    .collect();
 
     let eager = build_eager_snapshot(&cfgs);
     let eager_dp = Dataplane::from_snapshot(&eager);
@@ -813,74 +706,59 @@ fn replay_scenario_checks_eager_vs_lazy(scenario_path: &std::path::Path) -> usiz
             .unwrap_or_else(|| serde_json::json!({}));
         let nodes = extract_str_list(&params, "nodes");
 
-        macro_rules! parity {
-            ($q:expr, $lazy_tbl:expr, $exec:expr) => {{
-                let mut eq = $q;
+        macro_rules! parity_ok {
+            ($q_ty:ident, $method:ident, $target:expr) => {{
+                let mut eq = $q_ty::new();
                 if !nodes.is_empty() {
                     eq = eq.with_nodes(nodes.clone());
                 }
-                Some(($lazy_tbl.expect(q_name), ($exec)(eq)))
+                Some((lazy.$method(&nodes).expect(q_name), eq.execute($target)))
             }};
         }
         let pair: Option<(
             hier_config_questions::AnswerTable,
             hier_config_questions::AnswerTable,
         )> = match q_name {
-            "filter_line_reachability" => parity!(
-                FilterLineReachabilityQuestion::new(),
-                lazy.filter_line_reachability(&nodes),
-                |q: FilterLineReachabilityQuestion| q.execute(&eager_snap).expect("eager flr")
+            "filter_line_reachability" => {
+                let mut eq = FilterLineReachabilityQuestion::new();
+                if !nodes.is_empty() {
+                    eq = eq.with_nodes(nodes.clone());
+                }
+                Some((
+                    lazy.filter_line_reachability(&nodes).expect(q_name),
+                    eq.execute(&eager_snap).expect("eager flr"),
+                ))
+            }
+            "defined_structures" => {
+                parity_ok!(DefinedStructuresQuestion, defined_structures, &eager_snap)
+            }
+            "unused_structures" => {
+                parity_ok!(UnusedStructuresQuestion, unused_structures, &eager_snap)
+            }
+            "undefined_references" => parity_ok!(
+                UndefinedReferencesQuestion,
+                undefined_references,
+                &eager_snap
             ),
-            "defined_structures" => parity!(
-                DefinedStructuresQuestion::new(),
-                lazy.defined_structures(&nodes),
-                |q: DefinedStructuresQuestion| q.execute(&eager_snap)
+            "nat_rules" => parity_ok!(NatRulesQuestion, nat_rules, &eager_snap),
+            "interface_properties" => parity_ok!(
+                InterfacePropertiesQuestion,
+                interface_properties,
+                &eager_snap
             ),
-            "unused_structures" => parity!(
-                UnusedStructuresQuestion::new(),
-                lazy.unused_structures(&nodes),
-                |q: UnusedStructuresQuestion| q.execute(&eager_snap)
+            "layer3_edges" => parity_ok!(Layer3EdgesQuestion, layer3_edges, &eager_snap),
+            "stp_topology" => parity_ok!(StpTopologyQuestion, stp_topology, &eager_snap),
+            "bgp_session_compatibility" => parity_ok!(
+                BgpSessionCompatibilityQuestion,
+                bgp_session_compatibility,
+                &eager_dp
             ),
-            "undefined_references" => parity!(
-                UndefinedReferencesQuestion::new(),
-                lazy.undefined_references(&nodes),
-                |q: UndefinedReferencesQuestion| q.execute(&eager_snap)
+            "ospf_session_compatibility" => parity_ok!(
+                OspfSessionCompatibilityQuestion,
+                ospf_session_compatibility,
+                &eager_dp
             ),
-            "nat_rules" => parity!(
-                NatRulesQuestion::new(),
-                lazy.nat_rules(&nodes),
-                |q: NatRulesQuestion| q.execute(&eager_snap)
-            ),
-            "interface_properties" => parity!(
-                InterfacePropertiesQuestion::new(),
-                lazy.interface_properties(&nodes),
-                |q: InterfacePropertiesQuestion| q.execute(&eager_snap)
-            ),
-            "layer3_edges" => parity!(
-                Layer3EdgesQuestion::new(),
-                lazy.layer3_edges(&nodes),
-                |q: Layer3EdgesQuestion| q.execute(&eager_snap)
-            ),
-            "stp_topology" => parity!(
-                StpTopologyQuestion::new(),
-                lazy.stp_topology(&nodes),
-                |q: StpTopologyQuestion| q.execute(&eager_snap)
-            ),
-            "bgp_session_compatibility" => parity!(
-                BgpSessionCompatibilityQuestion::new(),
-                lazy.bgp_session_compatibility(&nodes),
-                |q: BgpSessionCompatibilityQuestion| q.execute(&eager_dp)
-            ),
-            "ospf_session_compatibility" => parity!(
-                OspfSessionCompatibilityQuestion::new(),
-                lazy.ospf_session_compatibility(&nodes),
-                |q: OspfSessionCompatibilityQuestion| q.execute(&eager_dp)
-            ),
-            "routes" => parity!(
-                RoutesQuestion::new(),
-                lazy.routes(&nodes),
-                |q: RoutesQuestion| q.execute(&eager_dp)
-            ),
+            "routes" => parity_ok!(RoutesQuestion, routes, &eager_dp),
             "detect_loops" => Some((
                 lazy.detect_loops().expect("lazy loops"),
                 DetectLoopsQuestion::new()

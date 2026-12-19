@@ -106,30 +106,30 @@ fn json_map(val: Value) -> Map<String, Value> {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn make_spec(
+fn ref_spec(
     spec_id: &str,
-    source_kind: &str,
     source_path: &str,
     testrig: Option<&str>,
     question_kind: &str,
     raw_question_class: &str,
     description: &str,
-    differential: bool,
-    parameters: Map<String, Value>,
-    expected_rows: Vec<Map<String, Value>>,
 ) -> CanonicalSpec {
     CanonicalSpec {
-        spec_id: spec_id.to_string(),
-        source_kind: source_kind.to_string(),
-        source_path: source_path.to_string(),
+        spec_id: spec_id.into(),
+        source_kind: if testrig.is_some() {
+            "declarative_ref"
+        } else {
+            "junit"
+        }
+        .into(),
+        source_path: source_path.into(),
         testrig: testrig.map(str::to_string),
-        question_kind: question_kind.to_string(),
-        raw_question_class: raw_question_class.to_string(),
-        description: description.to_string(),
-        differential,
-        parameters,
-        expected_rows,
+        question_kind: question_kind.into(),
+        raw_question_class: raw_question_class.into(),
+        description: description.into(),
+        differential: false,
+        parameters: Map::new(),
+        expected_rows: Vec::new(),
         assertions: Vec::new(),
     }
 }
@@ -152,71 +152,62 @@ fn sample_spec_bundle() -> CanonicalSpecBundle {
     bad_route.insert("Network".to_string(), json!("198.51.100.0/24"));
 
     let rc = "org.batfish.question.routes.RoutesQuestion";
+    let mut pass = ref_spec(
+        "vlan_lag_vrf/routes_pass",
+        "vlan_lag_vrf/questions/routes_vrf_blue.json",
+        Some("vlan_lag_vrf"),
+        "routes",
+        rc,
+        "Passing routes spec",
+    );
+    pass.parameters.clone_from(&routes_params);
+    pass.expected_rows = vec![expected_route, expected_static];
+
+    let mut fail = ref_spec(
+        "vlan_lag_vrf/routes_fail",
+        "vlan_lag_vrf/questions/routes_vrf_blue.json",
+        Some("vlan_lag_vrf"),
+        "routes",
+        rc,
+        "Intentionally failing routes spec",
+    );
+    fail.parameters = routes_params;
+    fail.expected_rows = vec![bad_route];
+
+    let mut diff = ref_spec(
+        "vlan_lag_vrf/diff_unmodeled",
+        "vlan_lag_vrf/questions/diff.json",
+        Some("vlan_lag_vrf"),
+        "reachability",
+        "org.batfish.question.reachability.ReachabilityQuestion",
+        "Differential reachability skipped",
+    );
+    diff.differential = true;
+
     CanonicalSpecBundle {
         schema_version: 1,
         spec_count: 5,
         supported_count: 4,
         unsupported_count: 1,
         specs: vec![
-            make_spec(
-                "vlan_lag_vrf/routes_pass",
-                "declarative_ref",
-                "vlan_lag_vrf/questions/routes_vrf_blue.json",
-                Some("vlan_lag_vrf"),
-                "routes",
-                rc,
-                "Passing routes spec",
-                false,
-                routes_params.clone(),
-                vec![expected_route, expected_static],
-            ),
-            make_spec(
-                "vlan_lag_vrf/routes_fail",
-                "declarative_ref",
-                "vlan_lag_vrf/questions/routes_vrf_blue.json",
-                Some("vlan_lag_vrf"),
-                "routes",
-                rc,
-                "Intentionally failing routes spec",
-                false,
-                routes_params,
-                vec![bad_route],
-            ),
-            make_spec(
+            pass,
+            fail,
+            ref_spec(
                 "vlan_lag_vrf/bgp_unmodeled",
-                "declarative_ref",
                 "vlan_lag_vrf/questions/bgp.json",
                 Some("vlan_lag_vrf"),
                 "bgp_session_compatibility",
                 "org.batfish.question.bgpsessioncompatibility.BgpSessionCompatibilityQuestion",
                 "Unmodeled BGP question",
-                false,
-                Map::new(),
-                Vec::new(),
             ),
-            make_spec(
-                "vlan_lag_vrf/diff_unmodeled",
-                "declarative_ref",
-                "vlan_lag_vrf/questions/diff.json",
-                Some("vlan_lag_vrf"),
-                "reachability",
-                "org.batfish.question.reachability.ReachabilityQuestion",
-                "Differential reachability skipped",
-                true,
-                Map::new(),
-                Vec::new(),
-            ),
-            make_spec(
+            diff,
+            ref_spec(
                 "junit/no_testrig",
-                "junit",
                 "SomeTest.java",
                 None,
                 "routes",
                 "RoutesQuestion",
                 "Spec without testrig",
-                false,
-                Map::new(),
-                Vec::new(),
             ),
         ],
     }
@@ -335,49 +326,34 @@ fn security_enforces_file_count_and_byte_budgets() {
 
 #[test]
 fn detect_platform_covers_rancid_headers_and_heuristics() {
+    use Platform as P;
     for (text, filename, expected) in [
         (
             "! RANCID-CONTENT-TYPE: cisco\nhostname r1\n",
             None,
-            Platform::CiscoIos,
+            P::CiscoIos,
         ),
         (
             "! RANCID-CONTENT-TYPE: arista\nhostname r2\n",
             None,
-            Platform::AristaEos,
+            P::AristaEos,
         ),
         (
             "# RANCID-CONTENT-TYPE: juniper\nset system host-name r3\n",
             None,
-            Platform::JuniperJunos,
+            P::JuniperJunos,
         ),
-        (
-            "! RANCID-CONTENT-TYPE: cisco-nx\n",
-            None,
-            Platform::CiscoNxos,
-        ),
-        ("! RANCID-CONTENT-TYPE: ios-xr\n", None, Platform::CiscoXr),
-        (
-            "! RANCID-CONTENT-TYPE: fortios\n",
-            None,
-            Platform::FortinetFortios,
-        ),
-        ("! RANCID-CONTENT-TYPE: vyos\n", None, Platform::Vyos),
-        ("set system host-name edge1\n", None, Platform::JuniperJunos),
-        ("vrf instance BLUE\n", None, Platform::AristaEos),
-        (
-            "hostname r4\n",
-            Some("core-junos.cfg"),
-            Platform::JuniperJunos,
-        ),
-        ("hostname r5\n", Some("leaf-eos.cfg"), Platform::AristaEos),
-        (
-            "hostname r6\n",
-            Some("border-nxos.cfg"),
-            Platform::CiscoNxos,
-        ),
-        ("hostname r7\n", Some("pe-iosxr.cfg"), Platform::CiscoXr),
-        ("hostname default\n", None, Platform::CiscoIos),
+        ("! RANCID-CONTENT-TYPE: cisco-nx\n", None, P::CiscoNxos),
+        ("! RANCID-CONTENT-TYPE: ios-xr\n", None, P::CiscoXr),
+        ("! RANCID-CONTENT-TYPE: fortios\n", None, P::FortinetFortios),
+        ("! RANCID-CONTENT-TYPE: vyos\n", None, P::Vyos),
+        ("set system host-name edge1\n", None, P::JuniperJunos),
+        ("vrf instance BLUE\n", None, P::AristaEos),
+        ("hostname r4\n", Some("core-junos.cfg"), P::JuniperJunos),
+        ("hostname r5\n", Some("leaf-eos.cfg"), P::AristaEos),
+        ("hostname r6\n", Some("border-nxos.cfg"), P::CiscoNxos),
+        ("hostname r7\n", Some("pe-iosxr.cfg"), P::CiscoXr),
+        ("hostname default\n", None, P::CiscoIos),
     ] {
         assert_eq!(detect_platform(text, filename), expected);
     }
@@ -431,23 +407,21 @@ fn loader_rejects_invalid_root_and_malformed_host_json() {
     // Verify undefined_references and unused_structures execution path via spec bundle.
     let runner = BatfishRefTestRunner::with_load_config(SnapshotLoadConfig::new());
     let _ = runner.loader();
+    let mut undef = ref_spec(
+        "acl_shadowing_ios/undefined_refs",
+        "acl_shadowing_ios/questions/undef.json",
+        Some("acl_shadowing_ios"),
+        "undefined_references",
+        "org.batfish.question.undefinedreferences.UndefinedReferencesQuestion",
+        "Zero undefined references",
+    );
+    undef.parameters = json_map(json!({"nodes": ".*"}));
     let bundle = CanonicalSpecBundle {
         schema_version: 1,
         spec_count: 1,
         supported_count: 1,
         unsupported_count: 0,
-        specs: vec![make_spec(
-            "acl_shadowing_ios/undefined_refs",
-            "declarative_ref",
-            "acl_shadowing_ios/questions/undef.json",
-            Some("acl_shadowing_ios"),
-            "undefined_references",
-            "org.batfish.question.undefinedreferences.UndefinedReferencesQuestion",
-            "Zero undefined references",
-            false,
-            json_map(json!({"nodes": ".*"})),
-            Vec::new(),
-        )],
+        specs: vec![undef],
     };
     let report = runner
         .run_spec_bundle_parsed(&bundle, &testdata_batfish_root())
@@ -548,12 +522,7 @@ fn host_iptables_and_commands_file_runner_end_to_end() {
 #[test]
 #[ignore = "requires upstream Batfish corpus in .cache/batfish-corpus/"]
 fn upstream_batfish_basic_example_parity() {
-    let Some(corpus_root) = crate::common::find_corpus_with_subdir(None) else {
-        eprintln!(
-            "skipping upstream_batfish_basic_example_parity: .cache/batfish-corpus not found"
-        );
-        return;
-    };
+    let corpus_root = crate::common::require_corpus!("upstream_batfish_basic_example_parity");
 
     let commands_path = corpus_root.join("tests/basic/commands");
     assert!(

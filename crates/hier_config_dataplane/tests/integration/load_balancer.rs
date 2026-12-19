@@ -19,8 +19,9 @@ use hier_config_ir::{
 use hier_config_topology::{HostEndpoint, NetworkSnapshot};
 
 use crate::common::{
-    bdd_and_all, bdd_dst_port, bdd_dst_v4, bdd_proto, bdd_src_v4, empty_acl_line, flow_with,
-    from_model, host_v4, hs_v6, insert_acl, ip4 as v4, model_with_ifaces, v4_pfx, v6_addr, v6_pfx,
+    assert_witnesses_reproduce, bdd_and_all, bdd_dst_port, bdd_dst_v4, bdd_proto, bdd_src_v4,
+    empty_acl_line, flow_with, from_model, host_v4, hs_v6, insert_acl, ip4 as v4,
+    model_with_ifaces, v4_pfx, v6_addr, v6_pfx,
 };
 
 const fn vip_flow(src_last: u8) -> Flow {
@@ -287,13 +288,7 @@ fn symbolic_bdd_equivalence_and_differential_failover() {
     assert!(!sym_res.bdd_for(FlowDisposition::Accepted).is_false());
     assert!(!sym_res.bdd_for(FlowDisposition::DeniedIn).is_false());
 
-    for (disp, witness) in sym_res.witnesses(&arena) {
-        let traces = TracerouteEngine::new(&dp_healthy).trace(&start, witness);
-        assert!(
-            traces.iter().any(|t| t.disposition == disp),
-            "witness {witness:?} did not reproduce disposition {disp:?}; traces={traces:?}"
-        );
-    }
+    assert_witnesses_reproduce(&dp_healthy, &start, &arena, &sym_res);
 
     // Differential reachability: fail both backend tracks and verify decreased_reachability.
     let dp_down = Dataplane::from_snapshot_with_tracks(
@@ -369,54 +364,13 @@ fn assert_vendor_lb_end_to_end(vendor: LbVendor, text: &str) {
 
 #[test]
 fn f5_a10_haproxy_codecs_end_to_end_dataplane() {
-    let f5_text = "\
-ltm pool web-pool {
-    load-balancing-mode round-robin
-    monitor http
-    members {
-        198.51.100.11:8080 {
-            address 198.51.100.11
-        }
-        198.51.100.12:8080 {
-            address 198.51.100.12
-        }
-    }
-}
-ltm virtual web-vip {
-    destination 203.0.113.10:443
-    ip-protocol tcp
-    pool web-pool
-    source-address-translation {
-        type automap
-    }
-}
-";
-    let a10_text = "\
-slb server srv1 198.51.100.11
-slb server srv2 198.51.100.12
-slb service-group web-pool tcp
-    method round-robin
-    health-check http
-    member srv1 8080
-    member srv2 8080
-slb virtual-server web-vip 203.0.113.10
-    port 443 tcp
-        service-group web-pool
-        source-nat auto
-";
-    let haproxy_text = "\
-frontend web-vip
-    bind 203.0.113.10:443
-    mode tcp
-    source automap
-    default_backend web-pool
-
-backend web-pool
-    balance roundrobin
-    option httpchk
-    server srv1 198.51.100.11:8080 check
-    server srv2 198.51.100.12:8080 check
-";
+    let f5_text = "ltm pool web-pool {\n    load-balancing-mode round-robin\n    monitor http\n    members {\n        198.51.100.11:8080 {\n            address 198.51.100.11\n        }\n        198.51.100.12:8080 {\n            address 198.51.100.12\n        }\n    }\n}\n\
+        ltm virtual web-vip {\n    destination 203.0.113.10:443\n    ip-protocol tcp\n    pool web-pool\n    source-address-translation {\n        type automap\n    }\n}\n";
+    let a10_text = "slb server srv1 198.51.100.11\nslb server srv2 198.51.100.12\n\
+        slb service-group web-pool tcp\n    method round-robin\n    health-check http\n    member srv1 8080\n    member srv2 8080\n\
+        slb virtual-server web-vip 203.0.113.10\n    port 443 tcp\n        service-group web-pool\n        source-nat auto\n";
+    let haproxy_text = "frontend web-vip\n    bind 203.0.113.10:443\n    mode tcp\n    source automap\n    default_backend web-pool\n\n\
+        backend web-pool\n    balance roundrobin\n    option httpchk\n    server srv1 198.51.100.11:8080 check\n    server srv2 198.51.100.12:8080 check\n";
 
     for (vendor, text) in [
         (LbVendor::F5Bigip, f5_text),

@@ -1,6 +1,7 @@
 use crate::common::{
-    access_iface, assert_l2_same, assert_l3_edge, device_with_interfaces, dot1q_subiface, l1_bidir,
-    ni, routed_iface1 as routed_iface, snap_devs, svi_iface, trunk_iface, v6,
+    access_iface, assert_l2_pairs, assert_l2_same, assert_l3_edge, assert_l3_edges,
+    device_with_interfaces, dot1q_subiface, l1_bidir, ni, routed_iface1 as routed_iface, snap_devs,
+    svi_iface, trunk_iface, v6,
 };
 use hier_config_ir::{NeutralInterface, SwitchportMode, TunnelConfig};
 use hier_config_topology::{
@@ -328,23 +329,35 @@ fn routed_dot1q_subinterface_terminates_trunk_vlan_without_bridging_across_paren
     let snapshot = build_dot1q_subinterface_snapshot();
     let topo = snapshot.synthesize();
 
-    let sub10_a = NodeInterface::new("edge-01", "Gi0/0.10");
-    let sub20_a = NodeInterface::new("edge-01", "Gi0/0.20");
-    let sub10_b = NodeInterface::new("edge-01", "Gi0/1.10");
-    let sw1_svi10 = NodeInterface::new("site-001-sw1", "Vlan10");
-    let sw1_svi20 = NodeInterface::new("site-001-sw1", "Vlan20");
-    let sw2_svi10 = NodeInterface::new("site-002-sw1", "Vlan10");
-
-    assert!(topo.layer2.in_same_broadcast_domain(&sub10_a, &sw1_svi10));
-    assert!(topo.layer2.in_same_broadcast_domain(&sub10_b, &sw2_svi10));
-    assert!(!topo.layer2.in_same_broadcast_domain(&sub10_a, &sub10_b));
-    assert!(!topo.layer2.in_same_broadcast_domain(&sw1_svi10, &sw2_svi10));
-
-    assert!(topo.layer3.contains_endpoints(&sub10_a, &sw1_svi10));
-    assert!(topo.layer3.contains_endpoints(&sub20_a, &sw1_svi20));
-    assert!(topo.layer3.contains_endpoints(&sub10_b, &sw2_svi10));
-    assert!(!topo.layer3.contains_endpoints(&sub10_a, &sw2_svi10));
-    assert!(!topo.layer3.contains_endpoints(&sub10_a, &sw1_svi20));
+    let (sub10_a, sub20_a, sub10_b) = (
+        ("edge-01", "Gi0/0.10"),
+        ("edge-01", "Gi0/0.20"),
+        ("edge-01", "Gi0/1.10"),
+    );
+    let (sw1_svi10, sw1_svi20, sw2_svi10) = (
+        ("site-001-sw1", "Vlan10"),
+        ("site-001-sw1", "Vlan20"),
+        ("site-002-sw1", "Vlan10"),
+    );
+    assert_l2_pairs(
+        &topo.layer2,
+        &[
+            (sub10_a, sw1_svi10, true),
+            (sub10_b, sw2_svi10, true),
+            (sub10_a, sub10_b, false),
+            (sw1_svi10, sw2_svi10, false),
+        ],
+    );
+    assert_l3_edges(
+        &topo.layer3,
+        &[
+            (sub10_a, sw1_svi10, true),
+            (sub20_a, sw1_svi20, true),
+            (sub10_b, sw2_svi10, true),
+            (sub10_a, sw2_svi10, false),
+            (sub10_a, sw1_svi20, false),
+        ],
+    );
 
     let boundaries = topo.layer2.broadcast_domain_boundaries(&snapshot);
     let vlan_boundaries: Vec<&BroadcastDomainBoundary> =
@@ -353,7 +366,7 @@ fn routed_dot1q_subinterface_terminates_trunk_vlan_without_bridging_across_paren
 
     let site1_v10 = vlan_boundaries
         .iter()
-        .find(|b| b.endpoints.contains(&sw1_svi10))
+        .find(|b| b.endpoints.contains(&ni("site-001-sw1", "Vlan10")))
         .expect("site-001 VLAN 10 boundary");
     assert_dot1q_site1_vlan10_boundary(site1_v10);
 }

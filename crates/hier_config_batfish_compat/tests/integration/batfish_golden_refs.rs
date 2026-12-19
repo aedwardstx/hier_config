@@ -55,23 +55,36 @@ use serde_json::Value;
 
 // ── Corpus discovery & JSON helpers ──────────────────────────────────────────
 
-use crate::common::{find_corpus_with_subdir, icmp_flow, load_and_converge, tcp_flow};
-
-macro_rules! require_corpus {
-    ($name:expr) => {{
-        let Some(corpus) = find_corpus_with_subdir(None) else {
-            eprintln!("skipping {}: corpus not found", $name);
-            return;
-        };
-        corpus
-    }};
-}
+use crate::common::{icmp_flow, load_and_converge, require_corpus, tcp_flow};
 
 fn load_json(path: &Path) -> Value {
     let raw = fs::read_to_string(path)
         .unwrap_or_else(|err| panic!("failed to read {}: {err}", path.display()));
     serde_json::from_str(&raw)
         .unwrap_or_else(|err| panic!("failed to parse JSON {}: {err}", path.display()))
+}
+
+fn load_ref(corpus: &Path, rel: &str) -> Value {
+    load_json(&corpus.join(rel))
+}
+
+fn row_str_list(row: &AnswerRow, col: &str) -> Vec<String> {
+    match row.get(col) {
+        Some(AnswerValue::List(list)) => list
+            .iter()
+            .filter_map(|v| match v {
+                AnswerValue::String(s) => Some(s.clone()),
+                _ => None,
+            })
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+fn json_col_set(rows: &[Value], field: &str) -> BTreeSet<String> {
+    rows.iter()
+        .filter_map(|r| r[field].as_str().map(str::to_string))
+        .collect()
 }
 
 fn list_ref_files(dir: &Path) -> Vec<String> {
@@ -281,6 +294,14 @@ fn golden_stable_questions_live_execution_parity() {
         );
     }
 
+    let topo_ref = load_ref(&corpus, "tests/basic/topology.ref");
+    let golden_l3_edge_count = topo_ref["links"].as_array().map_or(0, Vec::len);
+    let l3_edges = EdgesQuestion::new(EdgeType::Layer3).execute_dataplane(&dp);
+    assert!(golden_l3_edge_count > 0 && !l3_edges.is_empty());
+    let _ = (
+        EdgesQuestion::new(EdgeType::Layer1).execute_dataplane(&dp),
+        UserProvidedLayer1EdgesQuestion::new().execute(snap),
+    );
     assert!(
         !BgpSessionCompatibilityQuestion::new()
             .execute(&dp)
@@ -291,22 +312,12 @@ fn golden_stable_questions_live_execution_parity() {
             .execute(&dp)
             .is_empty()
     );
-    let topo_ref = load_json(&corpus.join("tests/basic/topology.ref"));
-    let golden_l3_edge_count = topo_ref["links"].as_array().map_or(0, Vec::len);
-    let l3_edges = EdgesQuestion::new(EdgeType::Layer3).execute_dataplane(&dp);
-    assert!(golden_l3_edge_count > 0 && !l3_edges.is_empty());
-    let _l1 = EdgesQuestion::new(EdgeType::Layer1).execute_dataplane(&dp);
-    let _user_l1 = UserProvidedLayer1EdgesQuestion::new().execute(snap);
-    for is_empty in [
-        EvpnRibQuestion::new().execute(&dp).is_empty(),
-        EigrpEdgesQuestion::new().execute(&dp).is_empty(),
-        IsisEdgesQuestion::new().execute(&dp).is_empty(),
-        VxlanEdgesQuestion::new().execute(&dp).is_empty(),
-        IpsecEdgesQuestion::new().execute(&dp).is_empty(),
-        IpsecSessionStatusQuestion::new().execute(&dp).is_empty(),
-    ] {
-        assert!(is_empty);
-    }
+    assert!(EvpnRibQuestion::new().execute(&dp).is_empty());
+    assert!(EigrpEdgesQuestion::new().execute(&dp).is_empty());
+    assert!(IsisEdgesQuestion::new().execute(&dp).is_empty());
+    assert!(VxlanEdgesQuestion::new().execute(&dp).is_empty());
+    assert!(IpsecEdgesQuestion::new().execute(&dp).is_empty());
+    assert!(IpsecSessionStatusQuestion::new().execute(&dp).is_empty());
 
     let dup_owners: BTreeSet<String> = IpOwnersQuestion::new()
         .execute(&dp)
@@ -427,38 +438,32 @@ fn golden_experimental_dataplane_and_filter_questions() {
             .is_empty()
     );
 
+    let snap = &live.snapshot;
     let headers_to_as1 = HeaderConstraint::default()
         .with_dst_ipv4(HsIpv4Prefix::new(Ipv4Addr::new(1, 0, 1, 1), 32).expect("dst prefix"));
-    assert!(
-        !ReachabilityQuestion::new()
-            .with_start_location(h2.clone())
-            .with_headers(headers_to_as1.clone())
-            .with_actions(vec![FlowDisposition::Accepted])
-            .execute(&live_dp)
-            .expect("reach")
-            .is_empty()
-    );
-    assert!(
-        !BidirectionalReachabilityQuestion::new()
-            .with_start_location(h2)
-            .with_headers(headers_to_as1)
-            .execute(&live_dp)
-            .expect("bre")
-            .is_empty()
-    );
-
-    assert!(
-        !DifferentialReachabilityQuestion::new()
-            .with_start_location(c1.clone())
-            .with_headers(
-                HeaderConstraint::default()
-                    .with_dst_ipv4(HsIpv4Prefix::new(Ipv4Addr::new(4, 0, 0, 1), 32).expect("pfx"))
-            )
-            .with_target_dispositions(vec![FlowDisposition::NoRoute])
-            .execute(&ba_dp, &cand_dp)
-            .expect("diff")
-            .is_empty()
-    );
+    let reach = ReachabilityQuestion::new()
+        .with_start_location(h2.clone())
+        .with_headers(headers_to_as1.clone())
+        .with_actions(vec![FlowDisposition::Accepted])
+        .execute(&live_dp)
+        .expect("reach");
+    assert!(!reach.is_empty());
+    let bre = BidirectionalReachabilityQuestion::new()
+        .with_start_location(h2)
+        .with_headers(headers_to_as1)
+        .execute(&live_dp)
+        .expect("bre");
+    assert!(!bre.is_empty());
+    let diff = DifferentialReachabilityQuestion::new()
+        .with_start_location(c1.clone())
+        .with_headers(
+            HeaderConstraint::default()
+                .with_dst_ipv4(HsIpv4Prefix::new(Ipv4Addr::new(4, 0, 0, 1), 32).expect("pfx")),
+        )
+        .with_target_dispositions(vec![FlowDisposition::NoRoute])
+        .execute(&ba_dp, &cand_dp)
+        .expect("diff");
+    assert!(!diff.is_empty());
 
     assert!(
         DetectLoopsQuestion::new()
@@ -481,32 +486,31 @@ fn golden_experimental_dataplane_and_filter_questions() {
         .with_target_nodes(vec!["as2dist1".into()])
         .execute(&live_dp)
         .expect("smp");
-
     assert!(
         CompareFiltersQuestion::new()
             .with_nodes(b1.clone())
-            .execute_differential(&live.snapshot, &cand.snapshot)
+            .execute_differential(snap, &cand.snapshot)
             .expect("cmp")
             .is_empty()
     );
 
     let flr = FilterLineReachabilityQuestion::new()
-        .execute(&live.snapshot)
+        .execute(snap)
         .expect("flr");
-    let flr_json = load_json(&corpus.join("tests/basic/filterLineReachability.ref"));
+    let flr_json = load_ref(&corpus, "tests/basic/filterLineReachability.ref");
     assert!(!extract_table_rows(&flr_json).is_empty() && !flr.is_empty());
     assert!(
         !FindMatchingFilterLinesQuestion::new()
             .with_nodes(b1.clone())
             .with_headers(HeaderConstraint::default())
-            .execute(&live.snapshot)
+            .execute(snap)
             .expect("fmfl")
             .is_empty()
     );
     assert!(
         !SearchFiltersQuestion::new(AclAction::Permit)
             .with_nodes(b1.clone())
-            .execute(&live.snapshot)
+            .execute(snap)
             .expect("sf")
             .is_empty()
     );
@@ -516,7 +520,7 @@ fn golden_experimental_dataplane_and_filter_questions() {
         !TestRoutePoliciesQuestion::new(trp_ctx)
             .with_nodes(b1.clone())
             .with_direction(RoutePolicyDirection::Out)
-            .execute(&live.snapshot)
+            .execute(snap)
             .is_empty()
     );
     assert!(
@@ -525,7 +529,7 @@ fn golden_experimental_dataplane_and_filter_questions() {
             RoutePolicyAction::Permit
         )
         .with_nodes(b1.clone())
-        .execute(&live.snapshot)
+        .execute(snap)
         .is_empty()
     );
     assert!(
@@ -559,50 +563,34 @@ fn golden_experimental_protocol_property_and_specifier_questions() {
     let vi_nodes = vi_model[0]["nodes"].as_object().expect("viModel nodes");
 
     // 1-2. BGP & OSPF process/peer/area/interface/session questions
-    let bgp_proc = BgpProcessConfigurationQuestion::new().execute(snap);
-    assert!(bgp_proc.len() >= 9, "got {}", bgp_proc.len());
-    for (label, ok) in [
-        (
-            "BGP peer",
-            !BgpPeerConfigurationQuestion::new().execute(snap).is_empty(),
-        ),
-        (
-            "BGP compat",
-            !BgpSessionCompatibilityQuestion::new()
-                .execute(&dp)
-                .is_empty(),
-        ),
-        (
-            "BGP status",
-            !BgpSessionStatusQuestion::new().execute(&dp).is_empty(),
-        ),
-        (
-            "OSPF proc",
-            !OspfProcessConfigurationQuestion::new()
-                .execute(snap)
-                .is_empty(),
-        ),
-        (
-            "OSPF area",
-            !OspfAreaConfigurationQuestion::new()
-                .execute(snap)
-                .is_empty(),
-        ),
-        (
-            "OSPF iface",
-            !OspfInterfaceConfigurationQuestion::new()
-                .execute(snap)
-                .is_empty(),
-        ),
-        (
-            "OSPF compat",
-            !OspfSessionCompatibilityQuestion::new()
-                .execute(&dp)
-                .is_empty(),
-        ),
-    ] {
-        assert!(ok, "expected {label}");
-    }
+    assert!(BgpProcessConfigurationQuestion::new().execute(snap).len() >= 9);
+    assert!(!BgpPeerConfigurationQuestion::new().execute(snap).is_empty());
+    assert!(
+        !BgpSessionCompatibilityQuestion::new()
+            .execute(&dp)
+            .is_empty()
+    );
+    assert!(!BgpSessionStatusQuestion::new().execute(&dp).is_empty());
+    assert!(
+        !OspfProcessConfigurationQuestion::new()
+            .execute(snap)
+            .is_empty()
+    );
+    assert!(
+        !OspfAreaConfigurationQuestion::new()
+            .execute(snap)
+            .is_empty()
+    );
+    assert!(
+        !OspfInterfaceConfigurationQuestion::new()
+            .execute(snap)
+            .is_empty()
+    );
+    assert!(
+        !OspfSessionCompatibilityQuestion::new()
+            .execute(&dp)
+            .is_empty()
+    );
 
     // 3. nodeProperties — compare exact router node set against viModel.ref
     let actual_nodes = col_set(NodePropertiesQuestion::new().execute(snap).rows(), "node");
@@ -672,24 +660,22 @@ fn golden_experimental_protocol_property_and_specifier_questions() {
             .len(),
         1
     );
-    assert!(
-        !ResolveIpSpecifierQuestion::new("1.1.1.0/24")
+    for empty in [
+        ResolveIpSpecifierQuestion::new("1.1.1.0/24")
             .execute(snap)
             .expect("rip")
-            .is_empty()
-    );
-    assert!(
-        !ResolveLocationSpecifierQuestion::new("as1border1")
+            .is_empty(),
+        ResolveLocationSpecifierQuestion::new("as1border1")
             .execute(snap)
             .expect("rloc")
-            .is_empty()
-    );
-    assert!(
-        !ResolveIpsOfLocationSpecifierQuestion::new("as1border1")
+            .is_empty(),
+        ResolveIpsOfLocationSpecifierQuestion::new("as1border1")
             .execute(snap)
             .expect("rip_loc")
-            .is_empty()
-    );
+            .is_empty(),
+    ] {
+        assert!(!empty);
+    }
 }
 
 // ── Group 3: tests/basic/*.ref (all 24 files) ────────────────────────────────
@@ -819,13 +805,7 @@ fn golden_basic_init_parse_status_gendp_vimodel_and_iptables_refs() {
     let actual_fps_nodes: BTreeSet<String> = actual_fps
         .rows()
         .iter()
-        .filter_map(|r| match r.get("Nodes") {
-            Some(AnswerValue::List(list)) => match list.first() {
-                Some(AnswerValue::String(s)) => Some(s.clone()),
-                _ => None,
-            },
-            _ => None,
-        })
+        .filter_map(|r| row_str_list(r, "Nodes").into_iter().next())
         .collect();
     assert_eq!(actual_fps_nodes, golden_ios_nodes);
     assert!(
@@ -963,16 +943,7 @@ fn golden_basic_compare_same_name_and_outliers_refs() {
                 && row_str(r, "structure_name") == Some("101")
         })
         .expect("ACL 101 row");
-    let actual_101_nodes: BTreeSet<String> = match row_101.get("nodes") {
-        Some(AnswerValue::List(list)) => list
-            .iter()
-            .filter_map(|v| match v {
-                AnswerValue::String(s) => Some(s.clone()),
-                _ => None,
-            })
-            .collect(),
-        other => panic!("expected List, got {other:?}"),
-    };
+    let actual_101_nodes: BTreeSet<String> = row_str_list(row_101, "nodes").into_iter().collect();
     assert_eq!(actual_101_nodes, golden_101_nodes);
 
     // 2. outliers.ref, outliers2.ref, outliers3.ref, outliers-verbose.ref
@@ -1004,55 +975,42 @@ fn golden_basic_compare_same_name_and_outliers_refs() {
 fn golden_parsing_tests_example_juniper_and_srx_testbed_refs() {
     let corpus = require_corpus!("golden_parsing_tests_example_juniper_and_srx_testbed_refs");
 
-    // 1. example-juniper.ref
-    let ej_ref = load_json(&corpus.join("tests/parsing-tests/example-juniper.ref"));
-    let ej_formats = ej_ref["answerElements"][0]["fileFormats"]
-        .as_object()
-        .expect("example-juniper fileFormats");
-    assert_eq!(ej_formats.len(), 14);
-
-    let (ej_loaded, ej_dp) =
-        load_and_converge(&corpus, "tests/parsing-tests/networks/example-juniper");
-    assert_eq!(ej_loaded.snapshot.devices().len(), 14);
-    assert!(ej_dp.report().converged);
-
-    for (file_rel, fmt_val) in ej_formats {
-        let node = Path::new(file_rel)
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .expect("node stem");
-        assert!(
-            ej_loaded.snapshot.device(node).is_some(),
-            "example-juniper missing node '{node}'"
-        );
-        let expected_plat = map_batfish_format_to_platform(fmt_val.as_str().expect("fmt"));
-        assert_eq!(
-            ej_loaded.device_platforms.get(node).copied(),
-            expected_plat,
-            "example-juniper platform mismatch on '{node}' (golden={fmt_val})"
-        );
-    }
-
-    // 2. srx-testbed.ref
-    let srx_ref = load_json(&corpus.join("tests/parsing-tests/srx-testbed.ref"));
-    let srx_formats = srx_ref["answerElements"][0]["fileFormats"]
-        .as_object()
-        .expect("srx-testbed fileFormats");
-    assert_eq!(srx_formats.len(), 3);
-
-    let (srx_loaded, srx_dp) =
-        load_and_converge(&corpus, "tests/parsing-tests/networks/srx-testbed");
-    assert_eq!(srx_loaded.snapshot.devices().len(), 3);
-    assert!(srx_dp.report().converged);
-    for name in ["junos-srx-1", "junos-srx-2", "junos-srx-3"] {
-        assert!(
-            srx_loaded.snapshot.device(name).is_some(),
-            "srx-testbed missing '{name}'"
-        );
-        assert_eq!(
-            srx_loaded.device_platforms.get(name),
-            Some(&Platform::JuniperJunos)
-        );
+    // 1. example-juniper.ref & 2. srx-testbed.ref
+    for (ref_rel, net_rel, expected_count) in [
+        (
+            "tests/parsing-tests/example-juniper.ref",
+            "tests/parsing-tests/networks/example-juniper",
+            14,
+        ),
+        (
+            "tests/parsing-tests/srx-testbed.ref",
+            "tests/parsing-tests/networks/srx-testbed",
+            3,
+        ),
+    ] {
+        let ref_json = load_ref(&corpus, ref_rel);
+        let formats = ref_json["answerElements"][0]["fileFormats"]
+            .as_object()
+            .expect(ref_rel);
+        assert_eq!(formats.len(), expected_count);
+        let (loaded, dp) = load_and_converge(&corpus, net_rel);
+        assert_eq!(loaded.snapshot.devices().len(), expected_count);
+        assert!(dp.report().converged);
+        for (file_rel, fmt_val) in formats {
+            let node = Path::new(file_rel)
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .expect("stem");
+            assert!(
+                loaded.snapshot.device(node).is_some(),
+                "{net_rel} missing '{node}'"
+            );
+            assert_eq!(
+                loaded.device_platforms.get(node).copied(),
+                map_batfish_format_to_platform(fmt_val.as_str().expect("fmt")),
+                "{net_rel} platform mismatch on '{node}' (golden={fmt_val})"
+            );
+        }
     }
 }
 
@@ -1131,21 +1089,14 @@ fn golden_parsing_tests_unit_tests_refs() {
     let actual_unused = UnusedStructuresQuestion::new().execute(&snap);
     let actual_warn = ParseWarningQuestion::new().execute(&snap);
 
-    // Compute exact overlap on undefined references and unused structures by (node/file, ref/struct name)
-    let golden_undef_names: BTreeSet<String> = golden_undef_rows
-        .iter()
-        .filter_map(|r| r["Ref_Name"].as_str().map(str::to_string))
-        .collect();
-    let actual_undef_names = col_set(actual_undef.rows(), "structure_name");
-    let undef_overlap = golden_undef_names.intersection(&actual_undef_names).count();
+    let golden_undef_names = json_col_set(golden_undef_rows, "Ref_Name");
+    let undef_overlap = golden_undef_names
+        .intersection(&col_set(actual_undef.rows(), "structure_name"))
+        .count();
 
-    let golden_unused_names: BTreeSet<String> = golden_unused_rows
-        .iter()
-        .filter_map(|r| r["Structure_Name"].as_str().map(str::to_string))
-        .collect();
-    let actual_unused_names = col_set(actual_unused.rows(), "structure_name");
+    let golden_unused_names = json_col_set(golden_unused_rows, "Structure_Name");
     let unused_overlap = golden_unused_names
-        .intersection(&actual_unused_names)
+        .intersection(&col_set(actual_unused.rows(), "structure_name"))
         .count();
 
     eprintln!(

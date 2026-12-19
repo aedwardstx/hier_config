@@ -54,34 +54,13 @@ fn build_reachability_snapshot(acl_block_z: bool, leak_to_x: bool) -> NetworkSna
     };
 
     let r1 = format!(
-        "\
-hostname r1
-interface Ethernet1
- no switchport
- ip address 192.0.2.1/25
- ip access-group EDGE_IN in
-interface Ethernet2
- no switchport
- ip address 192.0.2.129/30
-ip access-list EDGE_IN
-{acl_lines}ip route 198.51.100.0/24 192.0.2.130
-ip route 203.0.113.0/24 192.0.2.130
-"
+        "hostname r1\ninterface Ethernet1\n no switchport\n ip address 192.0.2.1/25\n ip access-group EDGE_IN in\n\
+         interface Ethernet2\n no switchport\n ip address 192.0.2.129/30\nip access-list EDGE_IN\n{acl_lines}\
+         ip route 198.51.100.0/24 192.0.2.130\nip route 203.0.113.0/24 192.0.2.130\n"
     );
-
-    let r2 = "\
-hostname r2
-interface Ethernet1
- no switchport
- ip address 192.0.2.130/30
-interface Ethernet2
- no switchport
- ip address 198.51.100.1/24
-interface Ethernet3
- no switchport
- ip address 203.0.113.1/24
-ip route 192.0.2.0/25 192.0.2.129
-";
+    let r2 = "hostname r2\ninterface Ethernet1\n no switchport\n ip address 192.0.2.130/30\n\
+              interface Ethernet2\n no switchport\n ip address 198.51.100.1/24\n\
+              interface Ethernet3\n no switchport\n ip address 203.0.113.1/24\nip route 192.0.2.0/25 192.0.2.129\n";
 
     eos_snap([("r1", r1.as_str()), ("r2", r2)])
         .with_host(host_v4("host-a", "eth0", "192.0.2.10/25", "192.0.2.1"))
@@ -152,19 +131,9 @@ fn network_can_reach_fails_with_concrete_blocked_diagnostics() {
 
 #[test]
 fn network_can_reach_require_all_headers_catches_partial_block() {
-    let r1 = "\
-hostname r1
-interface Ethernet1
- no switchport
- ip address 192.0.2.1/24
- ip access-group PARTIAL in
-interface Ethernet2
- no switchport
- ip address 198.51.100.1/24
-ip access-list PARTIAL
- deny tcp 192.0.2.0/24 198.51.100.0/24 eq 22
- permit ip 192.0.2.0/24 198.51.100.0/24
-";
+    let r1 = "hostname r1\ninterface Ethernet1\n no switchport\n ip address 192.0.2.1/24\n ip access-group PARTIAL in\n\
+              interface Ethernet2\n no switchport\n ip address 198.51.100.1/24\n\
+              ip access-list PARTIAL\n deny tcp 192.0.2.0/24 198.51.100.0/24 eq 22\n permit ip 192.0.2.0/24 198.51.100.0/24\n";
     let snap = eos_snap([("r1", r1)]);
     let dp = Dataplane::from_snapshot(&snap);
 
@@ -213,19 +182,9 @@ fn network_cannot_reach_passes_when_isolated_and_fails_with_counterexample_on_le
     assert!(rep_isolated.all_passed(), "{rep_isolated}");
 
     // VRF isolation also passes
-    let vrf_router = "\
-hostname vrf-rtr
-vrf instance TENANT_A
-vrf instance TENANT_X
-interface Ethernet1
- no switchport
- vrf TENANT_A
- ip address 192.0.2.1/24
-interface Ethernet2
- no switchport
- vrf TENANT_X
- ip address 203.0.113.1/24
-";
+    let vrf_router = "hostname vrf-rtr\nvrf instance TENANT_A\nvrf instance TENANT_X\n\
+                      interface Ethernet1\n no switchport\n vrf TENANT_A\n ip address 192.0.2.1/24\n\
+                      interface Ethernet2\n no switchport\n vrf TENANT_X\n ip address 203.0.113.1/24\n";
     let snap_vrf = eos_snap([("vrf-rtr", vrf_router)]);
     let dp_vrf = Dataplane::from_snapshot(&snap_vrf);
     let rep_vrf = suite.evaluate(&snap_vrf, &dp_vrf);
@@ -354,46 +313,20 @@ fn multipath_consistency_detects_asymmetric_ecmp_acl() {
     // r1 has ECMP paths to 198.51.100.0/24 via r2a and r2b.
     // When `block_on_r2b` is true, r2b drops TCP/80 while r2a permits it -> inconsistent!
     let build_ecmp = |block_on_r2b: bool| -> (NetworkSnapshot, Dataplane) {
-        let r1 = "\
-hostname r1
-interface Ethernet1
- no switchport
- ip address 192.0.2.1/30
-interface Ethernet2
- no switchport
- ip address 192.0.2.5/30
-ip route 198.51.100.0/24 192.0.2.2
-ip route 198.51.100.0/24 192.0.2.6
-";
-        let r2a = "\
-hostname r2a
-interface Ethernet1
- no switchport
- ip address 192.0.2.2/30
-interface Ethernet2
- no switchport
- ip address 198.51.100.1/24
-";
+        let r1 = "hostname r1\ninterface Ethernet1\n no switchport\n ip address 192.0.2.1/30\n\
+                  interface Ethernet2\n no switchport\n ip address 192.0.2.5/30\n\
+                  ip route 198.51.100.0/24 192.0.2.2\nip route 198.51.100.0/24 192.0.2.6\n";
+        let r2a = "hostname r2a\ninterface Ethernet1\n no switchport\n ip address 192.0.2.2/30\n\
+                   interface Ethernet2\n no switchport\n ip address 198.51.100.1/24\n";
         let r2b_acl = if block_on_r2b {
             " ip access-group DROP_HTTP in\nip access-list DROP_HTTP\n deny tcp any 198.51.100.0/24 eq 80\n permit ip any any\n"
         } else {
             ""
         };
         let r2b = format!(
-            "\
-hostname r2b
-interface Ethernet1
- no switchport
- ip address 192.0.2.6/30
-{r2b_acl}interface Ethernet2
- no switchport
- ip address 198.51.100.2/24
-"
+            "hostname r2b\ninterface Ethernet1\n no switchport\n ip address 192.0.2.6/30\n{r2b_acl}interface Ethernet2\n no switchport\n ip address 198.51.100.2/24\n"
         );
-        let snap = NetworkSnapshot::new()
-            .with_device("r1", parse_device(Platform::AristaEos, r1))
-            .with_device("r2a", parse_device(Platform::AristaEos, r2a))
-            .with_device("r2b", parse_device(Platform::AristaEos, &r2b));
+        let snap = eos_snap([("r1", r1), ("r2a", r2a), ("r2b", &r2b)]);
         let dp = Dataplane::from_snapshot(&snap);
         (snap, dp)
     };
@@ -439,27 +372,10 @@ fn no_forwarding_loops_shadowed_acls_and_undefined_references() {
     //  1) r1 <-> r2 static route forwarding loop for 203.0.113.0/24
     //  2) Shadowed ACL line on r1 (`permit ip any any` followed by `deny tcp ...`)
     //  3) Undefined ACL reference (`MISSING_ACL`) on r2
-    let r1 = "\
-hostname r1
-interface Ethernet1
- no switchport
- ip address 192.0.2.1/30
-ip access-list SHADOWED_ACL
- permit ip any any
- deny tcp any any eq 23
-ip route 203.0.113.0/24 192.0.2.2
-";
-    let r2 = "\
-hostname r2
-interface Ethernet1
- no switchport
- ip address 192.0.2.2/30
- ip access-group MISSING_ACL in
-ip route 203.0.113.0/24 192.0.2.1
-";
-    let broken_snap = NetworkSnapshot::new()
-        .with_device("r1", parse_device(Platform::AristaEos, r1))
-        .with_device("r2", parse_device(Platform::AristaEos, r2));
+    let r1 = "hostname r1\ninterface Ethernet1\n no switchport\n ip address 192.0.2.1/30\n\
+              ip access-list SHADOWED_ACL\n permit ip any any\n deny tcp any any eq 23\nip route 203.0.113.0/24 192.0.2.2\n";
+    let r2 = "hostname r2\ninterface Ethernet1\n no switchport\n ip address 192.0.2.2/30\n ip access-group MISSING_ACL in\nip route 203.0.113.0/24 192.0.2.1\n";
+    let broken_snap = eos_snap([("r1", r1), ("r2", r2)]);
     let broken_dp = Dataplane::from_snapshot(&broken_snap);
 
     let broken_report = hygiene_suite.evaluate(&broken_snap, &broken_dp);
@@ -597,9 +513,11 @@ fn build_isis_audit_snapshot() -> NetworkSnapshot {
         (5, "198.51.100.17/30", " isis circuit-type level-1\n"),
         (6, "198.51.100.21/30", " isis passive\n"),
     ] {
-        r1.push_str(&format!(
+        use std::fmt::Write as _;
+        let _ = write!(
+            r1,
             "interface Ethernet{idx}\n no switchport\n ip address {ip}\n isis enable CORE\n{extra}"
-        ));
+        );
     }
     r1.push_str("router isis CORE\n net 49.0001.0000.0000.0001.00\n is-type level-1-2\n");
 

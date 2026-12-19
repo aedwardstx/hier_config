@@ -24,15 +24,16 @@ use hier_config_ir::firewall::{ApplicationGroup, FilterInterfaceMatch, Interface
 use hier_config_ir::{
     AclAction, AclLine, DEFAULT_VRF, IpAccessList, IpProtocol, NatDirection, NatKind,
     NeutralConfig, NeutralDeviceConfig, NeutralInterface, PbrEntry, PbrPolicy, PortRange,
-    SecurityZone, ServiceObjectEntry, ServiceObjectGroup, StaticRouteNextHop,
-    TcpFlags as IrTcpFlags, TransparentBridgeChain, ZonePolicyRule,
+    SecurityZone, ServiceObjectEntry, ServiceObjectGroup, TcpFlags as IrTcpFlags,
+    TransparentBridgeChain, ZonePolicyRule,
 };
 use hier_config_topology::{Layer1Topology, NetworkSnapshot, NodeInterface};
 
 use crate::common::{
-    add_zones, assert_trace_disp, bdd_dst_port, bdd_dst_v4, dataplane_from_models, empty_acl_line,
-    host_v4 as host_ep, insert_acl, ip4 as v4, make_iface, make_nat_rule, model_with_ifaces,
-    router_v4, static_route, tcp_flow_ip as tcp_syn, udp_flow_ip, v4a,
+    add_zones, assert_trace_disp, attach_acl, bdd_dst_port, bdd_dst_v4, dataplane_from_models,
+    empty_acl_line, fw_two_hosts, host_v4 as host_ep, insert_acl, ip4 as v4, make_iface,
+    make_nat_rule, model_with_ifaces, router_v4, static_discard, static_iface,
+    tcp_flow_ip as tcp_syn, udp_flow_ip, v4a,
 };
 
 fn acl_line(
@@ -50,38 +51,12 @@ fn acl_line(
     line
 }
 
-fn fw_two_hosts(
-    dev: &str,
-    cfg: NeutralConfig,
-    c_cidr: &str,
-    c_gw: &str,
-    s_cidr: &str,
-    s_gw: &str,
-) -> Dataplane {
-    Dataplane::from_snapshot(
-        &NetworkSnapshot::new()
-            .with_device(dev, NeutralDeviceConfig::from_model(cfg))
-            .with_host(host_ep("client", c_cidr, c_gw.parse().expect("c_gw")))
-            .with_host(host_ep("server", s_cidr, s_gw.parse().expect("s_gw"))),
-    )
-}
-
 fn eval_bdd(
     arena: &BddArena,
     bdd: hier_config_dataplane::bdd::BddId,
     flow: hier_config_dataplane::Flow,
 ) -> bool {
     HeaderSpace::eval_flow(arena, bdd, flow)
-}
-
-fn static_iface(prefix: &str, iface: &str) -> hier_config_ir::StaticRoute {
-    static_route(
-        DEFAULT_VRF,
-        prefix,
-        StaticRouteNextHop::Interface {
-            interface: iface.to_string(),
-        },
-    )
 }
 
 // #8859: Bidirectional reachability with post-NAT dst IP & reverse NAT
@@ -206,8 +181,8 @@ fn issue_8078_strict_and_loose_urpf_concrete_and_symbolic() {
         ],
     );
     r1.routing.static_routes.extend([
-        static_iface("172.16.1.0/24", "eth1"),
-        static_route(DEFAULT_VRF, "203.0.113.0/24", StaticRouteNextHop::Discard),
+        static_iface(DEFAULT_VRF, "172.16.1.0/24", "eth1"),
+        static_discard(DEFAULT_VRF, "203.0.113.0/24"),
     ]);
 
     let dp = dataplane_from_models([("r1", r1)]);
@@ -446,14 +421,11 @@ fn issue_8904_bidirectional_tcp_syn_to_syn_ack_and_established_acl() {
         "fw",
         &[("eth0", "192.0.2.1/24"), ("eth1", "198.51.100.1/24")],
     );
-    fw.interfaces
-        .get_mut("eth1")
-        .expect("eth1")
-        .security_mut()
-        .ingress_ipv4_acl = Some("ESTABLISHED_ONLY".to_string());
-    insert_acl(
+    attach_acl(
         &mut fw,
+        "eth1",
         "ESTABLISHED_ONLY",
+        true,
         vec![acl_line(
             "ALLOW_ESTABLISHED",
             AclAction::Permit,
@@ -652,29 +624,17 @@ fn issue_7511_early_short_circuit_ordered_preferences() {
 #[test]
 fn issue_7884_ignore_filters_reports_filter_skipped_distinctly() {
     let mut fw = model_with_ifaces("fw", &[("eth0", "10.0.1.1/24"), ("eth1", "10.0.2.1/24")]);
-    fw.interfaces
-        .get_mut("eth0")
-        .expect("eth0")
-        .security_mut()
-        .ingress_ipv4_acl = Some("DENY_IN".to_string());
-    fw.interfaces
-        .get_mut("eth1")
-        .expect("eth1")
-        .security_mut()
-        .egress_ipv4_acl = Some("DENY_OUT".to_string());
-    for name in ["DENY_IN", "DENY_OUT"] {
-        insert_acl(
-            &mut fw,
-            name,
-            vec![acl_line(
-                "DENY",
-                AclAction::Deny,
-                IpProtocol::Any,
-                None,
-                None,
-            )],
-        );
-    }
+    let deny = || {
+        vec![acl_line(
+            "DENY",
+            AclAction::Deny,
+            IpProtocol::Any,
+            None,
+            None,
+        )]
+    };
+    attach_acl(&mut fw, "eth0", "DENY_IN", true, deny());
+    attach_acl(&mut fw, "eth1", "DENY_OUT", false, deny());
     add_zones(&mut fw, &[("trust", "eth0"), ("untrust", "eth1")]);
 
     let dp = fw_two_hosts(
@@ -739,8 +699,8 @@ fn issue_2292_omitted_src_ip_selects_egress_interface_or_loopback() {
         NeutralInterface::new("GigabitEthernet0/2"),
     );
     r1.routing.static_routes.extend([
-        static_iface("198.51.100.0/24", "GigabitEthernet0/1"),
-        static_iface("203.0.113.0/24", "GigabitEthernet0/2"),
+        static_iface(DEFAULT_VRF, "198.51.100.0/24", "GigabitEthernet0/1"),
+        static_iface(DEFAULT_VRF, "203.0.113.0/24", "GigabitEthernet0/2"),
     ]);
 
     let dp = dataplane_from_models([("r1", r1)]);

@@ -22,13 +22,26 @@ use hier_config_ir::{NeutralConfig, NeutralDeviceConfig, RenderMode};
 use hier_config_questions::{EpistemicVerdict, ResidualImpact, UnknownsLedger};
 use hier_config_topology::NetworkSnapshot;
 
-use crate::common::find_corpus_with_subdir;
+use crate::common::require_corpus;
 
 const SENTINEL_VENDOR_DIR: &str =
     "projects/batfish/src/test/resources/org/batfish/grammar/cisco/testconfigs";
 
-fn find_upstream_batfish_corpus() -> Option<PathBuf> {
-    find_corpus_with_subdir(Some(SENTINEL_VENDOR_DIR))
+fn par_map<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync) -> Vec<R> {
+    std::thread::scope(|s| {
+        #[allow(clippy::needless_collect)]
+        let handles: Vec<_> = items
+            .iter()
+            .map(|item| {
+                let f_ref = &f;
+                s.spawn(move || f_ref(item))
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| h.join().expect("parallel worker"))
+            .collect()
+    })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -263,16 +276,12 @@ fn sweep_single_vendor(
 
 #[test]
 fn vendor_corpus_zero_panic_parse_and_lower_sweep() {
-    let Some(corpus) = find_upstream_batfish_corpus() else {
-        eprintln!(
-            "skipping vendor_corpus_zero_panic_parse_and_lower_sweep: BATFISH_CORPUS_DIR not found"
-        );
-        return;
-    };
+    let corpus = require_corpus!(
+        "vendor_corpus_zero_panic_parse_and_lower_sweep",
+        Some(SENTINEL_VENDOR_DIR)
+    );
 
-    let mut grand_total = 0usize;
-    let mut grand_loaded = 0usize;
-    let mut grand_panics = 0usize;
+    let (mut grand_total, mut grand_loaded, mut grand_panics) = (0usize, 0usize, 0usize);
     let mut panic_files: Vec<String> = Vec::new();
 
     eprintln!(
@@ -281,27 +290,14 @@ fn vendor_corpus_zero_panic_parse_and_lower_sweep() {
     );
     eprintln!("{}", "-".repeat(92));
 
-    let vendor_results: Vec<_> = std::thread::scope(|s| {
-        #[allow(clippy::needless_collect)]
-        let handles: Vec<_> = VENDOR_CORPUS_SPECS
-            .iter()
-            .map(|&spec| {
-                let corpus_ref = &corpus;
-                s.spawn(move || {
-                    let dir = corpus_ref.join(spec.rel_dir);
-                    if !dir.is_dir() {
-                        return (spec, None);
-                    }
-                    let mut local_panics = Vec::new();
-                    let stats = sweep_single_vendor(spec, &dir, &mut local_panics);
-                    (spec, Some((stats, local_panics)))
-                })
-            })
-            .collect();
-        handles
-            .into_iter()
-            .map(|h| h.join().expect("vendor sweep worker"))
-            .collect()
+    let vendor_results = par_map(VENDOR_CORPUS_SPECS, |&spec| {
+        let dir = corpus.join(spec.rel_dir);
+        if !dir.is_dir() {
+            return (spec, None);
+        }
+        let mut local_panics = Vec::new();
+        let stats = sweep_single_vendor(spec, &dir, &mut local_panics);
+        (spec, Some((stats, local_panics)))
     });
 
     for (spec, result) in vendor_results {
@@ -406,20 +402,8 @@ fn par_chunks<T: Sync, R: Send>(items: &[T], f: impl Fn(&[T]) -> R + Sync) -> Ve
     let workers = std::thread::available_parallelism()
         .map_or(4, std::num::NonZeroUsize::get)
         .min(items.len());
-    let chunk_size = items.len().div_ceil(workers);
-    std::thread::scope(|s| {
-        let handles: Vec<_> = items
-            .chunks(chunk_size)
-            .map(|c| {
-                let f_ref = &f;
-                s.spawn(move || f_ref(c))
-            })
-            .collect();
-        handles
-            .into_iter()
-            .map(|h| h.join().expect("worker"))
-            .collect()
-    })
+    let chunks: Vec<&[T]> = items.chunks(items.len().div_ceil(workers)).collect();
+    par_map(&chunks, |&c| f(c))
 }
 
 fn shared_core_corpus(corpus: &Path) -> &'static [SharedCoreCorpusVendor] {
@@ -473,12 +457,10 @@ fn shared_core_corpus(corpus: &Path) -> &'static [SharedCoreCorpusVendor] {
 #[test]
 #[allow(clippy::too_many_lines)]
 fn vendor_corpus_bidirectional_reversibility_sweep() {
-    let Some(corpus) = find_upstream_batfish_corpus() else {
-        eprintln!(
-            "skipping vendor_corpus_bidirectional_reversibility_sweep: BATFISH_CORPUS_DIR not found"
-        );
-        return;
-    };
+    let corpus = require_corpus!(
+        "vendor_corpus_bidirectional_reversibility_sweep",
+        Some(SENTINEL_VENDOR_DIR)
+    );
 
     let shared = shared_core_corpus(&corpus);
     let mut total_panics = 0usize;
@@ -598,60 +580,48 @@ struct UnknownsAgg {
 
 #[test]
 fn vendor_corpus_unknowns_ledger_summary() {
-    let Some(corpus) = find_upstream_batfish_corpus() else {
-        eprintln!("skipping vendor_corpus_unknowns_ledger_summary: BATFISH_CORPUS_DIR not found");
-        return;
-    };
+    let corpus = require_corpus!(
+        "vendor_corpus_unknowns_ledger_summary",
+        Some(SENTINEL_VENDOR_DIR)
+    );
 
-    let shared = shared_core_corpus(&corpus);
-    let per_vendor: Vec<(&'static str, UnknownsAgg)> = std::thread::scope(|s| {
-        #[allow(clippy::needless_collect)]
-        let handles: Vec<_> = shared
-            .iter()
-            .filter(|v| !v.devices.is_empty())
-            .map(|vendor| {
-                s.spawn(move || {
-                    let mut agg = UnknownsAgg {
-                        devices: vendor.devices.len(),
-                        ..UnknownsAgg::default()
-                    };
-                    for (idx, (_, dev)) in vendor.devices.iter().enumerate() {
-                        let snap = NetworkSnapshot::new().with_device(
-                            format!("{}_{idx}", vendor.platform.as_str()),
-                            dev.clone(),
-                        );
-                        let ledger = UnknownsLedger::for_snapshot(&snap);
-                        agg.benign += ledger.benign_count;
-                        agg.affecting += ledger.affecting_count;
-                        agg.critical += ledger.critical_count;
-                        match ledger.verdict {
-                            EpistemicVerdict::Proven => agg.proven += 1,
-                            EpistemicVerdict::Conditional => agg.conditional += 1,
-                            EpistemicVerdict::Unverifiable => agg.unverifiable += 1,
-                        }
-                        for entry in ledger.entries {
-                            if matches!(
-                                entry.impact,
-                                ResidualImpact::Affecting | ResidualImpact::Critical
-                            ) {
-                                let head = entry.lineage.first().map_or_default(|line| {
-                                    line.split_whitespace()
-                                        .take(2)
-                                        .collect::<Vec<_>>()
-                                        .join(" ")
-                                });
-                                *agg.lineages.entry((entry.platform, head)).or_insert(0) += 1;
-                            }
-                        }
-                    }
-                    (vendor.name, agg)
-                })
-            })
-            .collect();
-        handles
-            .into_iter()
-            .map(|h| h.join().expect("unknowns worker"))
-            .collect()
+    let shared: Vec<&SharedCoreCorpusVendor> = shared_core_corpus(&corpus)
+        .iter()
+        .filter(|v| !v.devices.is_empty())
+        .collect();
+    let per_vendor = par_map(&shared, |&vendor| {
+        let mut agg = UnknownsAgg {
+            devices: vendor.devices.len(),
+            ..UnknownsAgg::default()
+        };
+        for (idx, (_, dev)) in vendor.devices.iter().enumerate() {
+            let snap = NetworkSnapshot::new()
+                .with_device(format!("{}_{idx}", vendor.platform.as_str()), dev.clone());
+            let ledger = UnknownsLedger::for_snapshot(&snap);
+            agg.benign += ledger.benign_count;
+            agg.affecting += ledger.affecting_count;
+            agg.critical += ledger.critical_count;
+            match ledger.verdict {
+                EpistemicVerdict::Proven => agg.proven += 1,
+                EpistemicVerdict::Conditional => agg.conditional += 1,
+                EpistemicVerdict::Unverifiable => agg.unverifiable += 1,
+            }
+            for entry in ledger.entries {
+                if matches!(
+                    entry.impact,
+                    ResidualImpact::Affecting | ResidualImpact::Critical
+                ) {
+                    let head = entry.lineage.first().map_or_default(|line| {
+                        line.split_whitespace()
+                            .take(2)
+                            .collect::<Vec<_>>()
+                            .join(" ")
+                    });
+                    *agg.lineages.entry((entry.platform, head)).or_insert(0) += 1;
+                }
+            }
+        }
+        (vendor.name, agg)
     });
 
     let mut tot = UnknownsAgg::default();

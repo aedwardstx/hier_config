@@ -19,11 +19,9 @@ use hier_config_questions::{
 };
 
 use crate::common::{
-    find_corpus_with_subdir, has_rib_route, has_rib_route_with_protocol, load_and_converge,
+    AIO_RES as ALLINONE_RES, BF_RES, has_rib_route, has_rib_route_with_protocol, load_and_converge,
+    require_corpus,
 };
-
-const BF_RES: &str = "projects/batfish/src/test/resources/org/batfish";
-const ALLINONE_RES: &str = "projects/allinone/src/test/resources/org/batfish";
 
 enum RigCheck {
     Converged,
@@ -94,10 +92,7 @@ fn verify_rigs(corpus: &Path, rigs: &[(&str, &str, &str, RigCheck)]) -> usize {
 #[test]
 #[ignore = "requires upstream Batfish corpus in .cache/batfish-corpus/"]
 fn test_1_basic_commands_end_to_end() {
-    let Some(corpus) = find_corpus_with_subdir(None) else {
-        eprintln!("skipping test_1_basic_commands_end_to_end: .cache/batfish-corpus not found");
-        return;
-    };
+    let corpus = require_corpus!("test_1_basic_commands_end_to_end");
 
     let commands_path = corpus.join("tests/basic/commands");
     let runner = BatfishRefTestRunner::new();
@@ -149,10 +144,7 @@ fn test_2_all_tier1_upstream_testrigs() {
     use EdgeType as E;
     use RigCheck as R;
     const OSPF2: &[RouteProtocol] = &[RouteProtocol::Ospf, RouteProtocol::OspfInterArea];
-    let Some(corpus) = find_corpus_with_subdir(None) else {
-        eprintln!("skipping test_2_all_tier1_upstream_testrigs: .cache/batfish-corpus not found");
-        return;
-    };
+    let corpus = require_corpus!("test_2_all_tier1_upstream_testrigs");
     let rigs =
         [
             bf!("ospf-edge", "dataplane/ibdp/ospf-edge", R::OspfSessions),
@@ -269,10 +261,7 @@ fn test_3_all_tier2_upstream_testrigs() {
         RouteProtocol::OspfE1,
         RouteProtocol::OspfE2,
     ];
-    let Some(corpus) = find_corpus_with_subdir(None) else {
-        eprintln!("skipping test_3_all_tier2_upstream_testrigs: .cache/batfish-corpus not found");
-        return;
-    };
+    let corpus = require_corpus!("test_3_all_tier2_upstream_testrigs");
     let mut verified = verify_rigs(
         &corpus,
         &[

@@ -72,16 +72,25 @@ pub(crate) fn bundle_member_iface(name: &str, bundle_id: &str) -> NeutralInterfa
     iface
 }
 
-pub(crate) fn fhrp_v6_iface(
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn fhrp_iface(
     name: &str,
-    ipv6: &str,
+    ipv4: Option<&str>,
+    ipv6: Option<&str>,
     protocol: FhrpProtocol,
     group_id: u16,
     virtual_ip: IpAddr,
     priority: u16,
+    preempt: bool,
 ) -> NeutralInterface {
     let mut iface = NeutralInterface::new(name);
-    iface.l3_mut().ipv6_addresses.push(v6(ipv6));
+    if let Some(ip) = ipv4 {
+        iface.l2_mut().mode = Some(SwitchportMode::Routed);
+        iface.l3_mut().ipv4_addresses.push(v4(ip));
+    }
+    if let Some(ip) = ipv6 {
+        iface.l3_mut().ipv6_addresses.push(v6(ip));
+    }
     iface
         .protocols_mut()
         .fhrp_groups
@@ -90,7 +99,7 @@ pub(crate) fn fhrp_v6_iface(
             group_id,
             virtual_ip,
             priority,
-            preempt: true,
+            preempt,
             virtual_mac: None,
             auth: None,
         });
@@ -100,23 +109,31 @@ pub(crate) fn fhrp_v6_iface(
 pub(crate) fn tunnel_iface(
     name: &str,
     ipv4: Option<&str>,
-    source_ip: IpAddr,
-    destination_ip: IpAddr,
+    source_ip: Option<IpAddr>,
+    destination_ip: Option<IpAddr>,
+    tunnel_key: Option<u32>,
     ipsec: Option<(&str, &str)>,
 ) -> NeutralInterface {
     let mut iface = NeutralInterface::new(name);
     if let Some(ip) = ipv4 {
+        iface.l2_mut().mode = Some(SwitchportMode::Routed);
         iface.l3_mut().ipv4_addresses.push(v4(ip));
     }
     iface.tunnel = Some(Box::new(TunnelConfig {
-        source_ip: Some(source_ip),
-        destination_ip: Some(destination_ip),
+        source_ip,
+        destination_ip,
         mode: None,
-        tunnel_key: None,
+        tunnel_key,
         ipsec_profile: ipsec.map(|(p, _)| p.to_string()),
         pre_shared_key: ipsec.map(|(_, k)| SecretValue::new(k)),
     }));
     iface
+}
+
+pub(crate) fn ifaces_model(
+    interfaces: impl IntoIterator<Item = NeutralInterface>,
+) -> NeutralConfig {
+    model_with_interfaces(None, &[], interfaces)
 }
 
 pub(crate) fn model_with_interfaces(
@@ -191,4 +208,18 @@ pub(crate) fn assert_l2_same(l2: &Layer2Topology, a: (&str, &str), b: (&str, &st
 
 pub(crate) fn assert_l3_edge(l3: &Layer3Topology, a: (&str, &str), b: (&str, &str), present: bool) {
     assert_eq!(l3.contains_endpoints(&ni(a.0, a.1), &ni(b.0, b.1)), present);
+}
+
+pub(crate) type Ep<'a> = (&'a str, &'a str);
+
+pub(crate) fn assert_l2_pairs(l2: &Layer2Topology, pairs: &[(Ep<'_>, Ep<'_>, bool)]) {
+    for &(a, b, same) in pairs {
+        assert_l2_same(l2, a, b, same);
+    }
+}
+
+pub(crate) fn assert_l3_edges(l3: &Layer3Topology, pairs: &[(Ep<'_>, Ep<'_>, bool)]) {
+    for &(a, b, present) in pairs {
+        assert_l3_edge(l3, a, b, present);
+    }
 }

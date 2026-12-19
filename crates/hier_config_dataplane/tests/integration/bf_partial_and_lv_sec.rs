@@ -105,29 +105,11 @@ fn issue_8232_eos_acl_dscp_ttl_tracked_concrete_and_bdd() {
     assert!(size_of::<PackedIpv4AclLine>() <= 32);
     assert!(size_of::<PackedIpv6AclLine>() <= 56);
 
-    let eos_cfg = "\
-hostname eos-edge
-interface Ethernet1
-   no switchport
-   ip address 10.0.1.1/24
-   ip access-group EDGE_IN in
-   ipv6 address 2001:db8:1::1/64
-   ipv6 access-group EDGE_V6_IN in
-interface Ethernet2
-   no switchport
-   ip address 10.0.2.1/24
-   ipv6 address 2001:db8:2::1/64
-ip access-list EDGE_IN
-   10 permit tcp any any eq 443 tracked
-   20 permit udp any any eq 53 dscp ef ttl gt 60
-   30 deny tcp any any ttl lt 32
-   40 permit tcp any any eq 8080 ttl range 40 50
-   50 deny ip any any
-ipv6 access-list EDGE_V6_IN
-   10 permit tcp any any eq 443 tracked
-   20 permit udp any any eq 53 dscp cs6 hop-limit eq 64
-   30 deny ipv6 any any
-";
+    let eos_cfg = "hostname eos-edge\n\
+        interface Ethernet1\n   no switchport\n   ip address 10.0.1.1/24\n   ip access-group EDGE_IN in\n   ipv6 address 2001:db8:1::1/64\n   ipv6 access-group EDGE_V6_IN in\n\
+        interface Ethernet2\n   no switchport\n   ip address 10.0.2.1/24\n   ipv6 address 2001:db8:2::1/64\n\
+        ip access-list EDGE_IN\n   10 permit tcp any any eq 443 tracked\n   20 permit udp any any eq 53 dscp ef ttl gt 60\n   30 deny tcp any any ttl lt 32\n   40 permit tcp any any eq 8080 ttl range 40 50\n   50 deny ip any any\n\
+        ipv6 access-list EDGE_V6_IN\n   10 permit tcp any any eq 443 tracked\n   20 permit udp any any eq 53 dscp cs6 hop-limit eq 64\n   30 deny ipv6 any any\n";
 
     let dev = lower_platform(Platform::AristaEos, eos_cfg);
     assert!(
@@ -290,23 +272,13 @@ fn issue_7137_ios_nat_route_map_pool_reversible_concrete_and_symbolic() {
     let make_router = |reversible: bool| -> NeutralDeviceConfig {
         let rev_kw = if reversible { " reversible" } else { "" };
         let cfg = format!(
-            "\
-hostname nat-rtr
-interface GigabitEthernet0/0
- ip address 10.1.1.1 255.255.255.0
- ip nat inside
-interface GigabitEthernet0/1
- ip address 198.51.100.1 255.255.255.0
- ip nat outside
-ip nat pool NAT_POOL 198.51.100.50 198.51.100.50 netmask 255.255.255.0
-ip access-list extended ACL_PARTNER
- permit tcp host 10.1.1.10 host 203.0.113.20
-route-map RM_PARTNER permit 10
- match ip address ACL_PARTNER
- match interface GigabitEthernet0/1
-ip nat inside source route-map RM_PARTNER pool NAT_POOL{rev_kw}
-ip route 203.0.113.0 255.255.255.0 198.51.100.254
-"
+            "hostname nat-rtr\ninterface GigabitEthernet0/0\n ip address 10.1.1.1 255.255.255.0\n ip nat inside\n\
+             interface GigabitEthernet0/1\n ip address 198.51.100.1 255.255.255.0\n ip nat outside\n\
+             ip nat pool NAT_POOL 198.51.100.50 198.51.100.50 netmask 255.255.255.0\n\
+             ip access-list extended ACL_PARTNER\n permit tcp host 10.1.1.10 host 203.0.113.20\n\
+             route-map RM_PARTNER permit 10\n match ip address ACL_PARTNER\n match interface GigabitEthernet0/1\n\
+             ip nat inside source route-map RM_PARTNER pool NAT_POOL{rev_kw}\n\
+             ip route 203.0.113.0 255.255.255.0 198.51.100.254\n"
         );
         let dev = lower_platform(Platform::CiscoIos, &cfg);
         assert_eq!(dev.neutral.nat_rules().len(), 1);
@@ -422,18 +394,9 @@ ip route 198.51.100.50 255.255.255.255 198.51.100.1
 fn issue_8078_urpf_cli_lowering_and_auto_enforcement_across_vendors() {
     let ios = lower_platform(
         Platform::CiscoIos,
-        "\
-hostname r-ios
-interface GigabitEthernet0/0
- ip address 10.0.1.1 255.255.255.0
- ip verify unicast source reachable-via rx
-interface GigabitEthernet0/1
- ip address 10.0.2.1 255.255.255.0
- ip verify unicast source reachable-via any allow-default
-interface GigabitEthernet0/2
- ip address 198.51.100.1 255.255.255.0
-ip route 0.0.0.0 0.0.0.0 198.51.100.254
-",
+        "hostname r-ios\ninterface GigabitEthernet0/0\n ip address 10.0.1.1 255.255.255.0\n ip verify unicast source reachable-via rx\n\
+         interface GigabitEthernet0/1\n ip address 10.0.2.1 255.255.255.0\n ip verify unicast source reachable-via any allow-default\n\
+         interface GigabitEthernet0/2\n ip address 198.51.100.1 255.255.255.0\nip route 0.0.0.0 0.0.0.0 198.51.100.254\n",
     );
     assert_eq!(
         ios.neutral.interfaces["GigabitEthernet0/0"].urpf_mode(),
@@ -573,27 +536,13 @@ fn issue_6186_junos_filter_group_and_from_interface_auto_enforced() {
 
 #[test]
 fn issue_1260_ios_zbfw_class_map_deny_ace_honored_in_concrete_and_bdd() {
-    let ios_cfg = "\
-hostname zbfw-rtr
-zone security INSIDE
-zone security OUTSIDE
-ip access-list extended CORP_FILTER
- 10 deny tcp host 10.1.1.99 any eq 443
- 20 permit tcp 10.1.1.0 0.0.0.255 any eq 443
-class-map type inspect match-all CM_HTTPS
- match access-group name CORP_FILTER
-policy-map type inspect PM_IN_OUT
- class type inspect CM_HTTPS
-  inspect
-zone-pair security ZP_IN_OUT source INSIDE destination OUTSIDE
- service-policy type inspect PM_IN_OUT
-interface GigabitEthernet0/0
- ip address 10.1.1.1 255.255.255.0
- zone-member security INSIDE
-interface GigabitEthernet0/1
- ip address 203.0.113.1 255.255.255.0
- zone-member security OUTSIDE
-";
+    let ios_cfg = "hostname zbfw-rtr\nzone security INSIDE\nzone security OUTSIDE\n\
+        ip access-list extended CORP_FILTER\n 10 deny tcp host 10.1.1.99 any eq 443\n 20 permit tcp 10.1.1.0 0.0.0.255 any eq 443\n\
+        class-map type inspect match-all CM_HTTPS\n match access-group name CORP_FILTER\n\
+        policy-map type inspect PM_IN_OUT\n class type inspect CM_HTTPS\n  inspect\n\
+        zone-pair security ZP_IN_OUT source INSIDE destination OUTSIDE\n service-policy type inspect PM_IN_OUT\n\
+        interface GigabitEthernet0/0\n ip address 10.1.1.1 255.255.255.0\n zone-member security INSIDE\n\
+        interface GigabitEthernet0/1\n ip address 203.0.113.1 255.255.255.0\n zone-member security OUTSIDE\n";
 
     let dev = lower_platform(Platform::CiscoIos, ios_cfg);
     let dp = host1_dp(
@@ -614,18 +563,9 @@ interface GigabitEthernet0/1
 
 #[test]
 fn issue_1296_ios_cbac_stateful_return_traffic_bypasses_wan_acl() {
-    let ios_cfg = "\
-hostname cbac-rtr
-ip inspect name CBAC_WAN tcp
-ip access-list extended WAN_IN_BLOCK
- deny ip any any
-interface GigabitEthernet0/0
- ip address 10.1.1.1 255.255.255.0
-interface GigabitEthernet0/1
- ip address 203.0.113.1 255.255.255.0
- ip access-group WAN_IN_BLOCK in
- ip inspect CBAC_WAN out
-";
+    let ios_cfg = "hostname cbac-rtr\nip inspect name CBAC_WAN tcp\nip access-list extended WAN_IN_BLOCK\n deny ip any any\n\
+        interface GigabitEthernet0/0\n ip address 10.1.1.1 255.255.255.0\n\
+        interface GigabitEthernet0/1\n ip address 203.0.113.1 255.255.255.0\n ip access-group WAN_IN_BLOCK in\n ip inspect CBAC_WAN out\n";
 
     let dev = lower_platform(Platform::CiscoIos, ios_cfg);
     assert!(

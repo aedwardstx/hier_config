@@ -5,11 +5,11 @@
 //! - Azure `VNet` Peering (direct reachability, reciprocal deduplication, non-transitivity)
 //! - Azure Firewall hub-and-spoke UDR inspection, Application Gateway VIP/pool lowering, & `ExpressRoute` eBGP
 
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::IpAddr;
 
 use crate::common::{
     assert_tcp_cases, assert_tcp_hop_cases, aws_dataplane, azure_dataplane, has_rib_route, ip4,
-    onprem_bgp_host_snapshot, tcp,
+    onprem_cloud_dataplane, tcp,
 };
 use hier_config_cloud::{load_aws_json_into_snapshot, load_azure_json_into_snapshot};
 use hier_config_dataplane::{Dataplane, FlowDisposition, StartLocation, TracerouteEngine};
@@ -38,26 +38,18 @@ fn aws_tgw_isolated_route_tables_and_blackhole() {
 
     let (_snap, dp) = aws_dataplane(aws_json);
     let engine = TracerouteEngine::new(&dp);
-    let acc = FlowDisposition::Accepted;
+    let (acc, null, nr) = (
+        FlowDisposition::Accepted,
+        FlowDisposition::NullRouted,
+        FlowDisposition::NoRoute,
+    );
     assert_tcp_cases(
         &engine,
         &[
             ("i-a", "10.1.1.10", "10.2.1.10", 443, acc),
             ("i-b", "10.2.1.10", "10.1.1.10", 443, acc),
-            (
-                "i-a",
-                "10.1.1.10",
-                "10.3.1.10",
-                443,
-                FlowDisposition::NullRouted,
-            ),
-            (
-                "i-b",
-                "10.2.1.10",
-                "10.3.1.10",
-                443,
-                FlowDisposition::NoRoute,
-            ),
+            ("i-a", "10.1.1.10", "10.3.1.10", 443, null),
+            ("i-b", "10.2.1.10", "10.3.1.10", 443, nr),
         ],
     );
 }
@@ -122,39 +114,26 @@ fn aws_vpc_endpoints_privatelink_and_direct_connect_gateway_bgp() {
         "Instances": [{ "InstanceId": "i-app", "SubnetId": "sub-app", "PrivateIp": "10.20.1.10" }]
     }"#;
 
-    let mut snap = onprem_bgp_host_snapshot(
+    let (_snap, dp) = onprem_cloud_dataplane(
         ("onprem-edge", 65_001),
         "169.254.20.2/30",
         ("169.254.20.1", 64_512),
         "172.20.0.1/24",
         ("onprem-db", "172.20.0.10/24"),
+        load_aws_json_into_snapshot,
+        aws_json,
     );
-    load_aws_json_into_snapshot(&mut snap, aws_json).expect("load aws");
-    let dp = Dataplane::from_snapshot(&snap);
     let engine = TracerouteEngine::new(&dp);
 
     let acc = FlowDisposition::Accepted;
+    let dxgw = &["dxgw-prod"];
     assert_tcp_hop_cases(
         &engine,
         &[
             ("i-app", "10.20.1.10", "10.20.1.50", 443, acc, &[]),
             ("i-app", "10.20.1.10", "52.216.0.1", 443, acc, &["vpce-s3"]),
-            (
-                "i-app",
-                "10.20.1.10",
-                "172.20.0.10",
-                5432,
-                acc,
-                &["dxgw-prod"],
-            ),
-            (
-                "onprem-db",
-                "172.20.0.10",
-                "10.20.1.10",
-                443,
-                acc,
-                &["dxgw-prod"],
-            ),
+            ("i-app", "10.20.1.10", "172.20.0.10", 5432, acc, dxgw),
+            ("onprem-db", "172.20.0.10", "10.20.1.10", 443, acc, dxgw),
         ],
     );
 }
@@ -194,19 +173,13 @@ fn azure_vnet_peering_direct_and_non_transitive() {
     assert_eq!(peer_ifaces, vec!["peer-vnet-b"]);
 
     let engine = TracerouteEngine::new(&dp);
-    let acc = FlowDisposition::Accepted;
+    let (acc, nr) = (FlowDisposition::Accepted, FlowDisposition::NoRoute);
     assert_tcp_cases(
         &engine,
         &[
             ("vm-a", "10.1.0.10", "10.2.0.10", 443, acc),
             ("vm-b", "10.2.0.10", "10.3.0.10", 443, acc),
-            (
-                "vm-a",
-                "10.1.0.10",
-                "10.3.0.10",
-                443,
-                FlowDisposition::NoRoute,
-            ),
+            ("vm-a", "10.1.0.10", "10.3.0.10", 443, nr),
         ],
     );
 }
@@ -253,38 +226,26 @@ fn azure_firewall_hub_and_spoke_udr_and_application_gateway() {
         .virtual_servers()
         .and_then(|m| m.get("appgw-web"))
         .expect("appgw-web virtual server");
-    assert_eq!(vs.vip, IpAddr::V4(Ipv4Addr::new(10, 2, 0, 100)));
-    assert_eq!(vs.vip_port, Some(443));
-    assert_eq!(vs.protocol, Some(6));
+    assert_eq!(vs.vip, IpAddr::V4(ip4(10, 2, 0, 100)));
+    assert_eq!((vs.vip_port, vs.protocol), (Some(443), Some(6)));
     let pool = spoke_b
         .neutral
         .lb_pools()
         .and_then(|m| m.get(&vs.pool_name))
         .expect("appgw-web pool");
     assert_eq!(pool.members.len(), 1);
-    assert_eq!(pool.members[0].address, IpAddr::V4(ip4(10, 2, 0, 10)));
-    assert_eq!(pool.members[0].port, 8443);
+    assert_eq!(
+        (pool.members[0].address, pool.members[0].port),
+        (IpAddr::V4(ip4(10, 2, 0, 10)), 8443)
+    );
 
     let engine = TracerouteEngine::new(&dp);
+    let (acc, din) = (FlowDisposition::Accepted, FlowDisposition::DeniedIn);
     assert_tcp_hop_cases(
         &engine,
         &[
-            (
-                "vm-a",
-                "10.1.0.10",
-                "10.2.0.10",
-                443,
-                FlowDisposition::Accepted,
-                &["azfw-hub"],
-            ),
-            (
-                "vm-a",
-                "10.1.0.10",
-                "10.2.0.10",
-                22,
-                FlowDisposition::DeniedIn,
-                &[],
-            ),
+            ("vm-a", "10.1.0.10", "10.2.0.10", 443, acc, &["azfw-hub"]),
+            ("vm-a", "10.1.0.10", "10.2.0.10", 22, din, &[]),
         ],
     );
 }
@@ -362,19 +323,19 @@ fn azure_express_route_circuit_ebgp_hybrid_reachability() {
         "vms": [{ "name": "vm-app", "vnetName": "vnet-er", "subnetName": "sub-app", "privateIp": "10.40.1.10" }]
     }"#;
 
-    let mut snap = onprem_bgp_host_snapshot(
+    let (snap, dp) = onprem_cloud_dataplane(
         ("onprem-er-edge", 65_010),
         "169.254.40.2/30",
         ("169.254.40.1", 65_515),
         "172.30.0.1/24",
         ("onprem-erp", "172.30.0.10/24"),
+        load_azure_json_into_snapshot,
+        az_json,
     );
-    load_azure_json_into_snapshot(&mut snap, az_json).expect("load azure");
 
     let er_gw = snap.devices().get("er-gw-prod-er").expect("er-gw-prod-er");
     assert_eq!(er_gw.neutral.routing.bgp_processes[0].local_as, 65_515);
 
-    let dp = Dataplane::from_snapshot(&snap);
     let engine = TracerouteEngine::new(&dp);
     let acc = FlowDisposition::Accepted;
     let hops = &["er-gw-prod-er"];
@@ -416,18 +377,18 @@ fn aws_dxgw_tgw_association_allowed_prefixes_unidirectional() {
         ]
     }"#;
 
-    let mut snap = onprem_bgp_host_snapshot(
+    let (_snap, dp) = onprem_cloud_dataplane(
         ("onprem-edge", 65_001),
         "169.254.30.2/30",
         ("169.254.30.1", 64_512),
         "172.25.0.1/24",
         ("onprem-srv", "172.25.0.10/24"),
+        load_aws_json_into_snapshot,
+        aws_json,
     );
-    load_aws_json_into_snapshot(&mut snap, aws_json).expect("load aws");
-    let dp = Dataplane::from_snapshot(&snap);
     let engine = TracerouteEngine::new(&dp);
 
-    let acc = FlowDisposition::Accepted;
+    let (acc, nr) = (FlowDisposition::Accepted, FlowDisposition::NoRoute);
     assert!(has_rib_route(&dp, "tgw-hub", "default", "172.25.0.0/24"));
     assert!(has_rib_route(&dp, "onprem-edge", "default", "10.10.0.0/16"));
     assert!(!has_rib_route(
@@ -436,29 +397,17 @@ fn aws_dxgw_tgw_association_allowed_prefixes_unidirectional() {
         "default",
         "10.20.0.0/16"
     ));
+    let hops = &["tgw-hub", "dxgw-corp"];
     assert_tcp_hop_cases(
         &engine,
-        &[(
-            "i-allowed",
-            "10.10.1.10",
-            "172.25.0.10",
-            5432,
-            acc,
-            &["tgw-hub", "dxgw-corp"],
-        )],
+        &[("i-allowed", "10.10.1.10", "172.25.0.10", 5432, acc, hops)],
     );
     assert_tcp_cases(
         &engine,
         &[
             ("i-restricted", "10.20.1.10", "172.25.0.10", 5432, acc),
             ("onprem-srv", "172.25.0.10", "10.10.1.10", 443, acc),
-            (
-                "onprem-srv",
-                "172.25.0.10",
-                "10.20.1.10",
-                443,
-                FlowDisposition::NoRoute,
-            ),
+            ("onprem-srv", "172.25.0.10", "10.20.1.10", 443, nr),
         ],
     );
 }

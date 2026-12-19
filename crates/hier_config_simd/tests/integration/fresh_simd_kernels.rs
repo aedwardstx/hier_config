@@ -149,63 +149,32 @@ fn u16_key_scans_match_fallback_and_scalar() {
             .filter_map(|(i, &v)| pred(v).then_some(i))
             .collect()
     };
-    let (mut ne_native, mut ne_fb, mut eq_native, mut eq_fb) =
-        (Vec::new(), Vec::new(), Vec::new(), Vec::new());
-    for_each_ne_u16_key_simd(&entries, 0, |&v| v, |idx| ne_native.push(idx));
-    for_each_ne_u16_key_with_level(
-        Level::fallback(),
-        &entries,
-        0,
-        |&v| v,
-        |idx| {
-            ne_fb.push(idx);
-        },
-    );
-    assert_eq!(
-        (&ne_native, &ne_native),
-        (&ne_fb, &collect_scalar(|v| v != 0))
-    );
+    let (mut ne_n, mut ne_f, mut eq_n, mut eq_f) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    for_each_ne_u16_key_simd(&entries, 0, |&v| v, |idx| ne_n.push(idx));
+    for_each_ne_u16_key_with_level(Level::fallback(), &entries, 0, |&v| v, |idx| ne_f.push(idx));
+    assert_eq!((&ne_n, &ne_n), (&ne_f, &collect_scalar(|v| v != 0)));
 
-    for_each_eq_u16_key_simd(&entries, 2, |&v| v, |idx| eq_native.push(idx));
-    for_each_eq_u16_key_with_level(
-        Level::fallback(),
-        &entries,
-        2,
-        |&v| v,
-        |idx| {
-            eq_fb.push(idx);
-        },
-    );
-    assert_eq!(
-        (&eq_native, &eq_native),
-        (&eq_fb, &collect_scalar(|v| v == 2))
-    );
+    for_each_eq_u16_key_simd(&entries, 2, |&v| v, |idx| eq_n.push(idx));
+    for_each_eq_u16_key_with_level(Level::fallback(), &entries, 2, |&v| v, |idx| eq_f.push(idx));
+    assert_eq!((&eq_n, &eq_n), (&eq_f, &collect_scalar(|v| v == 2)));
 }
 
 #[test]
 fn ipv6_rule_simd_matches_fallback_and_scalar() {
     let n = 13usize;
-    let mut src_nets = Vec::with_capacity(n);
-    let mut src_masks = Vec::with_capacity(n);
-    let mut dst_nets = Vec::with_capacity(n);
-    let mut dst_masks = Vec::with_capacity(n);
-    let mut protos = Vec::with_capacity(n);
-    let mut sp_lo = Vec::with_capacity(n);
-    let mut sp_hi = Vec::with_capacity(n);
-    let mut dp_lo = Vec::with_capacity(n);
-    let mut dp_hi = Vec::with_capacity(n);
-    for i in 0..n {
-        let base = 0x2001_0DB8_0000_0000_0000_0000_0000_0000u128 | ((i as u128) << 64);
-        src_nets.push(base);
-        src_masks.push(u128::MAX << 64);
-        dst_nets.push(0x2001_0DB8_FFFF_0000_0000_0000_0000_0000u128);
-        dst_masks.push(u128::MAX << 80);
-        protos.push(if i % 3 == 0 { 0 } else { 6 });
-        sp_lo.push(0);
-        sp_hi.push(u16::MAX);
-        dp_lo.push(443);
-        dp_hi.push(443);
-    }
+    let src_nets: Vec<u128> = (0..n)
+        .map(|i| 0x2001_0DB8_0000_0000_0000_0000_0000_0000u128 | ((i as u128) << 64))
+        .collect();
+    let src_masks = vec![u128::MAX << 64; n];
+    let dst_nets = vec![0x2001_0DB8_FFFF_0000_0000_0000_0000_0000u128; n];
+    let dst_masks = vec![u128::MAX << 80; n];
+    let protos: Vec<u8> = (0..n).map(|i| if i % 3 == 0 { 0 } else { 6 }).collect();
+    let (sp_lo, sp_hi, dp_lo, dp_hi) = (
+        vec![0u16; n],
+        vec![u16::MAX; n],
+        vec![443u16; n],
+        vec![443u16; n],
+    );
     for hit in [0u128, 5, 12, 99] {
         let src_ip = 0x2001_0DB8_0000_0000_0000_0000_0000_0001u128 | (hit << 64);
         let dst_ip = 0x2001_0DB8_FFFF_0000_0000_0000_0000_0002u128;

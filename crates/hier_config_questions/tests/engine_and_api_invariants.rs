@@ -121,6 +121,37 @@ fn ip6(s: &str) -> Ipv6Addr {
     s.parse().expect("valid IPv6")
 }
 
+fn pfx(s: &str) -> IpPrefix {
+    s.parse().expect("valid IpPrefix")
+}
+
+const fn v4_ip(a: u8, b: u8, c: u8, d: u8) -> IpAddr {
+    IpAddr::V4(Ipv4Addr::new(a, b, c, d))
+}
+
+fn default_bgp_mut(dev: &mut NeutralDeviceConfig) -> &mut hier_config_ir::BgpProcess {
+    dev.neutral
+        .routing
+        .bgp_processes
+        .iter_mut()
+        .find(|p| p.vrf == "default")
+        .expect("default bgp process")
+}
+
+fn assert_non_empty_display<T: std::fmt::Display>(vals: impl IntoIterator<Item = T>) {
+    for v in vals {
+        assert!(!v.to_string().is_empty());
+    }
+}
+
+macro_rules! assert_display_eq_as_str {
+    ($vals:expr) => {
+        for v in $vals {
+            assert_eq!(format!("{v}"), v.as_str());
+        }
+    };
+}
+
 fn minimal_snapshot_and_dataplane() -> (NetworkSnapshot, Dataplane) {
     let ios_cfg = "hostname r1\ninterface GigabitEthernet0/0\n  ip address 10.0.12.1 255.255.255.252\ninterface Loopback0\n  ip address 10.1.1.1 255.255.255.255\n";
     let tree = config_from_text(Platform::CiscoIos, ios_cfg).expect("parse ios");
@@ -431,59 +462,27 @@ fn run_questions_deep_surface_invariants_check(
     //    collect_suspect_ipv6_prefixes, PackedRoutesSegmentProvider::fmt,
     //    cmp_tie, decode_nh, and Columnar-backed AnswerRow mutations/Ord.
     // ------------------------------------------------------------------
-    let mut r1_cfg = String::from(concat!(
-        "hostname bulk-r1\n",
-        "vrf definition cust-a\n",
-        " address-family ipv4\n",
-        " exit-address-family\n",
-        "!\n",
-        "interface Loopback0\n",
-        " ip address 10.99.255.1 255.255.255.255\n",
-        " ipv6 address 2001:db8:ff::1/128\n",
-        "!\n",
-        "interface GigabitEthernet0/0\n",
-        " ip address 10.99.0.1 255.255.255.252\n",
-        " ipv6 address 2001:db8:99::1/64\n",
-        " no shutdown\n",
-        "!\n",
-        "interface GigabitEthernet0/1\n",
-        " vrf forwarding cust-a\n",
-        " ip address 10.98.0.1 255.255.255.0\n",
-        " no shutdown\n",
-        "!\n",
-        "ip route 0.0.0.0 0.0.0.0 10.99.0.2\n",
-        "ip route 198.51.100.0 255.255.255.0 10.99.0.2\n",
-        "ip route 10.0.0.0 255.255.255.0 10.99.0.2 10\n",
-        "ip route 10.0.0.0 255.255.255.0 10.99.0.2 20\n",
-        "ip route 10.0.0.0 255.255.255.0 GigabitEthernet0/0 10.99.0.2\n",
-        "ip route 10.0.0.0 255.255.255.0 GigabitEthernet0/0\n",
-        "ip route 10.0.0.0 255.255.255.0 Null0\n",
-        "ipv6 route 2001:db8:dead::/48 2001:db8:99::2\n",
-        "ipv6 route 2001:db8:beef::/48 Null0\n",
-    ));
+    let mut r1_cfg = String::from(
+        "hostname bulk-r1\nvrf definition cust-a\n address-family ipv4\n exit-address-family\n!\n\
+         interface Loopback0\n ip address 10.99.255.1 255.255.255.255\n ipv6 address 2001:db8:ff::1/128\n!\n\
+         interface GigabitEthernet0/0\n ip address 10.99.0.1 255.255.255.252\n ipv6 address 2001:db8:99::1/64\n no shutdown\n!\n\
+         interface GigabitEthernet0/1\n vrf forwarding cust-a\n ip address 10.98.0.1 255.255.255.0\n no shutdown\n!\n\
+         ip route 0.0.0.0 0.0.0.0 10.99.0.2\nip route 198.51.100.0 255.255.255.0 10.99.0.2\n\
+         ip route 10.0.0.0 255.255.255.0 10.99.0.2 10\nip route 10.0.0.0 255.255.255.0 10.99.0.2 20\n\
+         ip route 10.0.0.0 255.255.255.0 GigabitEthernet0/0 10.99.0.2\nip route 10.0.0.0 255.255.255.0 GigabitEthernet0/0\n\
+         ip route 10.0.0.0 255.255.255.0 Null0\nipv6 route 2001:db8:dead::/48 2001:db8:99::2\nipv6 route 2001:db8:beef::/48 Null0\n",
+    );
     for i in 0..4_200usize {
-        let a = (i / 256) % 256;
-        let b = i % 256;
         let _ = writeln!(
             r1_cfg,
-            "ip route 172.{}.{b}.0 255.255.255.0 10.99.0.2",
-            16 + a
+            "ip route 172.{}.{}.0 255.255.255.0 10.99.0.2",
+            16 + (i / 256) % 256,
+            i % 256
         );
     }
-    let r2_cfg = concat!(
-        "hostname bulk-r2\n",
-        "interface Loopback0\n",
-        " ip address 10.99.255.2 255.255.255.255\n",
-        " ipv6 address 2001:db8:ff::2/128\n",
-        "!\n",
-        "interface GigabitEthernet0/0\n",
-        " ip address 10.99.0.2 255.255.255.252\n",
-        " ipv6 address 2001:db8:99::2/64\n",
-        " no shutdown\n",
-        "!\n",
-        "ip route 198.51.100.0 255.255.255.0 10.99.0.1\n",
-        "ipv6 route 2001:db8:dead::/48 2001:db8:99::1\n",
-    );
+    let r2_cfg = "hostname bulk-r2\ninterface Loopback0\n ip address 10.99.255.2 255.255.255.255\n ipv6 address 2001:db8:ff::2/128\n!\n\
+                  interface GigabitEthernet0/0\n ip address 10.99.0.2 255.255.255.252\n ipv6 address 2001:db8:99::2/64\n no shutdown\n!\n\
+                  ip route 198.51.100.0 255.255.255.0 10.99.0.1\nipv6 route 2001:db8:dead::/48 2001:db8:99::1\n";
     let (bulk_snap, bulk_dp) = dp_from_ios(&[("bulk-r1", &r1_cfg), ("bulk-r2", r2_cfg)]);
     let _ = &bulk_snap;
 
@@ -494,7 +493,7 @@ fn run_questions_deep_surface_invariants_check(
         !loops_tbl.is_empty(),
         "scenario '{scenario_name}': expected forwarding loop on 198.51.100.0/24"
     );
-    let _loops_scoped = DetectLoopsQuestion::new()
+    let _ = DetectLoopsQuestion::new()
         .with_start_location(StartLocation::node_vrf("bulk-r1", "default"))
         .with_headers(HeaderConstraint::ipv4())
         .with_max_hops(8)
@@ -506,12 +505,10 @@ fn run_questions_deep_surface_invariants_check(
     // cache hits, truncate edge cases, cross-storage PartialEq, and Columnar AnswerRow ops.
     let lazy_routes = RoutesQuestion::new().execute(&bulk_dp);
     assert!(lazy_routes.len() > 4_096);
-    assert_ne!(format!("{lazy_routes:?}"), "");
+    assert!(!format!("{lazy_routes:?}").is_empty());
     let first_col_row = lazy_routes.row_at(0).expect("row 0");
-    let second_col_row = lazy_routes.row_at(1).expect("row 1");
-    let far_col_row = lazy_routes.row_at(2_500).expect("row 2500");
-    let _ = first_col_row.cmp(&second_col_row);
-    let _ = first_col_row.cmp(&far_col_row);
+    let _ = first_col_row.cmp(&lazy_routes.row_at(1).expect("row 1"));
+    let _ = first_col_row.cmp(&lazy_routes.row_at(2_500).expect("row 2500"));
     let mut mutated_col_row = first_col_row.clone();
     mutated_col_row.insert("node", AnswerValue::from("mutated-node"));
     mutated_col_row.insert("extra_col", AnswerValue::from(42_u64));
@@ -519,8 +516,10 @@ fn run_questions_deep_surface_invariants_check(
         mutated_col_row.get("extra_col"),
         Some(&AnswerValue::UInt(42))
     );
-    let _ = first_col_row.cmp(&mutated_col_row);
-    let _ = mutated_col_row.cmp(&first_col_row);
+    let _ = (
+        first_col_row.cmp(&mutated_col_row),
+        mutated_col_row.cmp(&first_col_row),
+    );
     // Multi-chunk LazySegmentedColumnar sort, serialize, iter, and cross-chunk truncate
     let mut lazy_multi_sort = lazy_routes.clone();
     lazy_multi_sort.sort_rows();
@@ -529,9 +528,8 @@ fn run_questions_deep_surface_invariants_check(
     lazy_multi_trunc.truncate_rows(2_100);
     assert_eq!(lazy_multi_trunc.len(), 2_100);
     let _ = lazy_multi_trunc.to_json().expect("lazy multi json");
-    // Materialize all chunks (hits cmp_tie, decode_nh, fmt_pfx_stack, lazy_get_chunk)
+    // Materialize all chunks + second call hits cached materialized rows
     assert_eq!(lazy_routes.rows().len(), lazy_routes.len());
-    // Second call hits cached materialized rows
     assert_eq!(lazy_routes.rows().len(), lazy_routes.len());
     // Protocol-filtered lazy table exercises fallback select_nth_unstable_by + cmp_tie + decode_nh
     let static_lazy = RoutesQuestion::new()
@@ -542,150 +540,88 @@ fn run_questions_deep_surface_invariants_check(
         assert!(static_lazy.row_at(idx).is_some());
     }
     assert!(static_lazy.row_at(static_lazy.len() + 5).is_none());
-    // PrefixTracerQuestion on static routes with ip, interface, interface+ip, and discard
-    let _pt_static =
-        PrefixTracerQuestion::new("10.0.0.0/24".parse().expect("v4 pfx")).execute(&bulk_dp);
-    let _pt_loop =
-        PrefixTracerQuestion::new("198.51.100.0/24".parse().expect("v4 pfx")).execute(&bulk_dp);
+    for target in ["10.0.0.0/24", "198.51.100.0/24"] {
+        let _ = PrefixTracerQuestion::new(pfx(target)).execute(&bulk_dp);
+    }
     let mut trunc_zero = lazy_routes.clone();
     trunc_zero.truncate_rows(0);
     assert!(trunc_zero.is_empty());
     let mut trunc_noop = lazy_routes.clone();
     trunc_noop.truncate_rows(lazy_routes.len() + 100);
     assert_eq!(trunc_noop.len(), lazy_routes.len());
-    let diff_name_tbl = AnswerTable::new("other_question", lazy_routes.columns().to_vec());
-    assert_ne!(lazy_routes, diff_name_tbl);
+    assert_ne!(
+        lazy_routes,
+        AnswerTable::new("other_question", lazy_routes.columns().to_vec())
+    );
     assert_ne!(lazy_routes, trunc_zero);
 
     // ------------------------------------------------------------------
     // B. 4-router diamond ECMP topology (symmetric + asymmetric + IPv6)
-    //    to exercise is_symmetric_ecmp_entry, run_multipath_consistency,
-    //    LoopbackMultipathConsistencyQuestion, SubnetMultipathConsistencyQuestion,
-    //    BidirectionalReachabilityQuestion, BidirectionalTracerouteQuestion.
     // ------------------------------------------------------------------
-    let d_r1 = concat!(
-        "hostname ecmp-r1\n",
-        "interface Loopback0\n",
-        " ip address 10.1.1.1 255.255.255.255\n",
-        " ipv6 address 2001:db8:1::1/128\n",
-        "!\n",
-        "interface GigabitEthernet0/0\n",
-        " ip address 10.12.0.1 255.255.255.252\n",
-        " ipv6 address 2001:db8:12::1/64\n",
-        " no shutdown\n",
-        "!\n",
-        "interface GigabitEthernet0/1\n",
-        " ip address 10.13.0.1 255.255.255.252\n",
-        " ipv6 address 2001:db8:13::1/64\n",
-        " no shutdown\n",
-        "!\n",
-        "ip route 10.4.4.4 255.255.255.255 10.12.0.2\n",
-        "ip route 10.4.4.4 255.255.255.255 10.13.0.2\n",
-        "ip route 10.40.0.0 255.255.255.0 10.12.0.2\n",
-        "ip route 10.40.0.0 255.255.255.0 10.13.0.2\n",
-        "ip route 10.41.0.0 255.255.255.0 10.12.0.2\n",
-        "ip route 10.41.0.0 255.255.255.0 10.13.0.2\n",
-        "ipv6 route 2001:db8:4::/64 2001:db8:12::2\n",
-        "ipv6 route 2001:db8:4::/64 2001:db8:13::2\n",
-    );
-    let d_r2 = concat!(
-        "hostname ecmp-r2\n",
-        "interface GigabitEthernet0/0\n",
-        " ip address 10.12.0.2 255.255.255.252\n",
-        " ipv6 address 2001:db8:12::2/64\n",
-        " no shutdown\n",
-        "!\n",
-        "interface GigabitEthernet0/1\n",
-        " ip address 10.24.0.1 255.255.255.252\n",
-        " ipv6 address 2001:db8:24::1/64\n",
-        " no shutdown\n",
-        "!\n",
-        "ip route 10.1.1.1 255.255.255.255 10.12.0.1\n",
-        "ip route 10.4.4.4 255.255.255.255 10.24.0.2\n",
-        "ip route 10.40.0.0 255.255.255.0 10.24.0.2\n",
-        "ip route 10.41.0.0 255.255.255.0 10.24.0.2\n",
-        "ipv6 route 2001:db8:4::/64 2001:db8:24::2\n",
-    );
-    let d_r3 = concat!(
-        "hostname ecmp-r3\n",
-        "ip access-list extended BLOCK-41\n",
-        " deny ip any 10.41.0.0 0.0.0.255\n",
-        " permit ip any any\n",
-        "!\n",
-        "interface GigabitEthernet0/0\n",
-        " ip address 10.13.0.2 255.255.255.252\n",
+    let mk_mid = |idx: u8, in_oct: u8, out_oct: u8, acl: &str, in_acl: &str| {
+        format!(
+            "hostname ecmp-r{idx}\n{acl}interface GigabitEthernet0/0\n ip address 10.{in_oct}.0.2 255.255.255.252\n{in_acl} ipv6 address 2001:db8:{in_oct}::2/64\n no shutdown\n!\n\
+             interface GigabitEthernet0/1\n ip address 10.{out_oct}.0.1 255.255.255.252\n ipv6 address 2001:db8:{out_oct}::1/64\n no shutdown\n!\n\
+             ip route 10.1.1.1 255.255.255.255 10.{in_oct}.0.1\nip route 10.4.4.4 255.255.255.255 10.{out_oct}.0.2\n\
+             ip route 10.40.0.0 255.255.255.0 10.{out_oct}.0.2\nip route 10.41.0.0 255.255.255.0 10.{out_oct}.0.2\n\
+             ipv6 route 2001:db8:4::/64 2001:db8:{out_oct}::2\n"
+        )
+    };
+    let d_r1 = "hostname ecmp-r1\ninterface Loopback0\n ip address 10.1.1.1 255.255.255.255\n ipv6 address 2001:db8:1::1/128\n!\n\
+                interface GigabitEthernet0/0\n ip address 10.12.0.1 255.255.255.252\n ipv6 address 2001:db8:12::1/64\n no shutdown\n!\n\
+                interface GigabitEthernet0/1\n ip address 10.13.0.1 255.255.255.252\n ipv6 address 2001:db8:13::1/64\n no shutdown\n!\n\
+                ip route 10.4.4.4 255.255.255.255 10.12.0.2\nip route 10.4.4.4 255.255.255.255 10.13.0.2\n\
+                ip route 10.40.0.0 255.255.255.0 10.12.0.2\nip route 10.40.0.0 255.255.255.0 10.13.0.2\n\
+                ip route 10.41.0.0 255.255.255.0 10.12.0.2\nip route 10.41.0.0 255.255.255.0 10.13.0.2\n\
+                ipv6 route 2001:db8:4::/64 2001:db8:12::2\nipv6 route 2001:db8:4::/64 2001:db8:13::2\n";
+    let d_r2 = mk_mid(2, 12, 24, "", "");
+    let d_r3 = mk_mid(
+        3,
+        13,
+        34,
+        "ip access-list extended BLOCK-41\n deny ip any 10.41.0.0 0.0.0.255\n permit ip any any\n!\n",
         " ip access-group BLOCK-41 in\n",
-        " ipv6 address 2001:db8:13::2/64\n",
-        " no shutdown\n",
-        "!\n",
-        "interface GigabitEthernet0/1\n",
-        " ip address 10.34.0.1 255.255.255.252\n",
-        " ipv6 address 2001:db8:34::1/64\n",
-        " no shutdown\n",
-        "!\n",
-        "ip route 10.1.1.1 255.255.255.255 10.13.0.1\n",
-        "ip route 10.4.4.4 255.255.255.255 10.34.0.2\n",
-        "ip route 10.40.0.0 255.255.255.0 10.34.0.2\n",
-        "ip route 10.41.0.0 255.255.255.0 10.34.0.2\n",
-        "ipv6 route 2001:db8:4::/64 2001:db8:34::2\n",
     );
-    let d_r4 = concat!(
-        "hostname ecmp-r4\n",
-        "interface Loopback0\n",
-        " ip address 10.4.4.4 255.255.255.255\n",
-        " ipv6 address 2001:db8:4::1/64\n",
-        "!\n",
-        "interface Loopback1\n",
-        " ip address 10.40.0.1 255.255.255.0\n",
-        "!\n",
-        "interface Loopback2\n",
-        " ip address 10.41.0.1 255.255.255.0\n",
-        "!\n",
-        "interface GigabitEthernet0/0\n",
-        " ip address 10.24.0.2 255.255.255.252\n",
-        " ipv6 address 2001:db8:24::2/64\n",
-        " no shutdown\n",
-        "!\n",
-        "interface GigabitEthernet0/1\n",
-        " ip address 10.34.0.2 255.255.255.252\n",
-        " ipv6 address 2001:db8:34::2/64\n",
-        " no shutdown\n",
-        "!\n",
-        "ip route 10.1.1.1 255.255.255.255 10.24.0.1\n",
-        "ip route 10.12.0.0 255.255.255.252 10.24.0.1\n",
-    );
+    let d_r4 = "hostname ecmp-r4\ninterface Loopback0\n ip address 10.4.4.4 255.255.255.255\n ipv6 address 2001:db8:4::1/64\n!\n\
+                interface Loopback1\n ip address 10.40.0.1 255.255.255.0\n!\ninterface Loopback2\n ip address 10.41.0.1 255.255.255.0\n!\n\
+                interface GigabitEthernet0/0\n ip address 10.24.0.2 255.255.255.252\n ipv6 address 2001:db8:24::2/64\n no shutdown\n!\n\
+                interface GigabitEthernet0/1\n ip address 10.34.0.2 255.255.255.252\n ipv6 address 2001:db8:34::2/64\n no shutdown\n!\n\
+                ip route 10.1.1.1 255.255.255.255 10.24.0.1\nip route 10.12.0.0 255.255.255.252 10.24.0.1\n";
     let (ecmp_snap, ecmp_dp) = dp_from_ios(&[
         ("ecmp-r1", d_r1),
-        ("ecmp-r2", d_r2),
-        ("ecmp-r3", d_r3),
+        ("ecmp-r2", &d_r2),
+        ("ecmp-r3", &d_r3),
         ("ecmp-r4", d_r4),
     ]);
 
-    let mp_all = MultipathConsistencyQuestion::new()
-        .execute(&ecmp_dp)
-        .expect("multipath consistency");
-    assert!(!mp_all.is_empty());
-    let _mp_scoped = MultipathConsistencyQuestion::new()
+    assert!(
+        !MultipathConsistencyQuestion::new()
+            .execute(&ecmp_dp)
+            .expect("multipath consistency")
+            .is_empty()
+    );
+    let _ = MultipathConsistencyQuestion::new()
         .with_start_location(StartLocation::node_vrf("ecmp-r1", "default"))
         .with_headers(HeaderConstraint::ipv4())
         .with_max_hops(16)
         .with_max_bdd_nodes(200_000)
         .execute(&ecmp_dp)
         .expect("scoped multipath");
-    let _mp_lo = LoopbackMultipathConsistencyQuestion::new()
+    let _ = LoopbackMultipathConsistencyQuestion::new()
         .execute(&ecmp_dp)
         .expect("loopback multipath");
-    let _mp_sub = SubnetMultipathConsistencyQuestion::new()
+    let _ = SubnetMultipathConsistencyQuestion::new()
         .execute(&ecmp_dp)
         .expect("subnet multipath");
 
-    // BidirectionalReachabilityQuestion builders + execute
-    let _bi_req = BidirectionalReachabilityQuestion::new()
-        .with_start_location(StartLocation::node_vrf("ecmp-r1", "default"))
+    // BidirectionalReachabilityQuestion + BidirectionalTracerouteQuestion
+    let ecmp_r1_loc = StartLocation::node_vrf("ecmp-r1", "default");
+    let _ = BidirectionalReachabilityQuestion::new()
+        .with_start_location(ecmp_r1_loc.clone())
         .with_headers(
             HeaderConstraint::ipv4()
-                .with_src_ipv4(HsIpv4Prefix::new(Ipv4Addr::new(10, 1, 1, 1), 32).expect("v4"))
-                .with_dst_ipv4(HsIpv4Prefix::new(Ipv4Addr::new(10, 4, 4, 4), 32).expect("v4")),
+                .with_src_ipv4(hs_v4(10, 1, 1, 1, 32))
+                .with_dst_ipv4(hs_v4(10, 4, 4, 4, 32)),
         )
         .with_require_return_success(true)
         .with_max_hops(12)
@@ -693,24 +629,18 @@ fn run_questions_deep_surface_invariants_check(
         .execute(&ecmp_dp)
         .expect("bidirectional reachability");
 
-    // BidirectionalTracerouteQuestion success + forward-fail + reverse-fail
-    let fwd_ok = tcp_syn_flow(
-        Ipv4Addr::new(10, 1, 1, 1),
-        Ipv4Addr::new(10, 4, 4, 4),
-        50000,
-        443,
+    let fwd_ok = tcp_syn_flow(ip4("10.1.1.1"), ip4("10.4.4.4"), 50000, 443);
+    assert!(
+        !BidirectionalTracerouteQuestion::new(ecmp_r1_loc.clone(), fwd_ok)
+            .execute(&ecmp_dp)
+            .is_empty()
     );
-    let bi_ok =
-        BidirectionalTracerouteQuestion::new(StartLocation::node_vrf("ecmp-r1", "default"), fwd_ok)
-            .execute(&ecmp_dp);
-    assert!(!bi_ok.is_empty());
-    let fwd_fail = Flow {
-        dst_ip: IpAddr::V4(Ipv4Addr::new(198, 51, 100, 99)),
-        ..fwd_ok
-    };
-    let _bi_fail = BidirectionalTracerouteQuestion::new(
-        StartLocation::node_vrf("ecmp-r1", "default"),
-        fwd_fail,
+    let _ = BidirectionalTracerouteQuestion::new(
+        ecmp_r1_loc,
+        Flow {
+            dst_ip: v4_ip(198, 51, 100, 99),
+            ..fwd_ok
+        },
     )
     .execute(&ecmp_dp);
 
@@ -860,25 +790,10 @@ fn run_questions_deep_surface_invariants_check(
     //    len/is_empty, CanReach/CannotReach/Multipath/OSPF/ISIS/All/Any fail paths.
     // ------------------------------------------------------------------
     let mut cand_snap = ecmp_snap.clone();
-    let blocked_r4 = concat!(
-        "hostname ecmp-r4\n",
-        "ip access-list extended DENY-ALL\n",
-        " deny ip any any\n",
-        "!\n",
-        "interface Loopback0\n",
-        " ip address 10.4.4.4 255.255.255.255\n",
-        "!\n",
-        "interface GigabitEthernet0/0\n",
-        " ip address 10.24.0.2 255.255.255.252\n",
-        " ip access-group DENY-ALL in\n",
-        " no shutdown\n",
-        "!\n",
-        "interface GigabitEthernet0/1\n",
-        " ip address 10.34.0.2 255.255.255.252\n",
-        " ip access-group DENY-ALL in\n",
-        " no shutdown\n",
-        "!\n",
-    );
+    let blocked_r4 = "hostname ecmp-r4\nip access-list extended DENY-ALL\n deny ip any any\n!\n\
+                      interface Loopback0\n ip address 10.4.4.4 255.255.255.255\n!\n\
+                      interface GigabitEthernet0/0\n ip address 10.24.0.2 255.255.255.252\n ip access-group DENY-ALL in\n no shutdown\n!\n\
+                      interface GigabitEthernet0/1\n ip address 10.34.0.2 255.255.255.252\n ip access-group DENY-ALL in\n no shutdown\n!\n";
     cand_snap.insert_devices([("ecmp-r4".to_string(), parse_ios(blocked_r4))]);
     let cand_dp = Dataplane::from_snapshot(&cand_snap);
 
@@ -1065,95 +980,43 @@ fn run_questions_deep_surface_invariants_check(
     //    epistemic_verdict_for_devices, EpistemicVerdict/ResidualCategory Display,
     //    FleetUnknownsSummaryQuestion, PrefixTracerQuestion.
     // ------------------------------------------------------------------
-    let res_cfg_1 = concat!(
-        "hostname cohort-1\n",
-        "ip access-list extended SHARED-ACL\n",
-        " permit ip any 10.0.0.0 0.0.0.255\n",
-        "!\n",
-        "ip prefix-list SHARED-PL seq 10 permit 10.50.0.0/24\n",
-        "!\n",
-        "interface GigabitEthernet0/0\n",
-        " ip address 10.50.0.1 255.255.255.0\n",
-        " ip access-group UNDEF-ACL in\n",
-        " mtu 1400\n",
-        " no shutdown\n",
-        "!\n",
-        "interface GigabitEthernet0/1\n",
-        " vrf forwarding UNDEF-VRF\n",
-        " ip address 10.51.0.1 255.255.255.0\n",
-        " no shutdown\n",
-        "!\n",
-        "router bgp 65050\n",
-        " neighbor 10.50.0.99 description orphan-peer\n",
-        "!\n",
-        "mpls ip\n",
-        "mystery-vendor-knob foo bar\n",
+    let mk_cohort = |idx: u8, acl: &str, pl: &str, mtu: u16, extra: &str| {
+        format!(
+            "hostname cohort-{idx}\nip access-list extended SHARED-ACL\n {acl}\n!\n\
+             ip prefix-list SHARED-PL seq 10 permit {pl}\n!\n\
+             interface GigabitEthernet0/0\n ip address 10.50.0.{idx} 255.255.255.0\n mtu {mtu}\n{extra} no shutdown\n!\n"
+        )
+    };
+    let res_cfg_1 = format!(
+        "{}interface GigabitEthernet0/1\n vrf forwarding UNDEF-VRF\n ip address 10.51.0.1 255.255.255.0\n no shutdown\n!\n\
+         router bgp 65050\n neighbor 10.50.0.99 description orphan-peer\n!\nmpls ip\nmystery-vendor-knob foo bar\n",
+        mk_cohort(
+            1,
+            "permit ip any 10.0.0.0 0.0.0.255",
+            "10.50.0.0/24",
+            1400,
+            " ip access-group UNDEF-ACL in\n"
+        )
     );
-    let res_cfg_2 = concat!(
-        "hostname cohort-2\n",
-        "ip access-list extended SHARED-ACL\n",
-        " permit ip any 10.0.0.0 0.0.0.255\n",
-        "!\n",
-        "ip prefix-list SHARED-PL seq 10 permit 10.50.0.0/24\n",
-        "!\n",
-        "interface GigabitEthernet0/0\n",
-        " ip address 10.50.0.2 255.255.255.0\n",
-        " mtu 1500\n",
-        " no shutdown\n",
-        "!\n",
+    let res_cfg_2 = mk_cohort(
+        2,
+        "permit ip any 10.0.0.0 0.0.0.255",
+        "10.50.0.0/24",
+        1500,
+        "",
     );
-    let res_cfg_3 = concat!(
-        "hostname cohort-3\n",
-        "ip access-list extended SHARED-ACL\n",
-        " deny ip any any\n",
-        "!\n",
-        "ip prefix-list SHARED-PL seq 10 permit 10.99.0.0/24\n",
-        "!\n",
-        "interface GigabitEthernet0/0\n",
-        " ip address 10.50.0.3 255.255.255.0\n",
-        " mtu 9000\n",
-        " no shutdown\n",
-        "!\n",
-    );
-    let fgt_runtime_unk = concat!(
-        "config system global\n",
-        " set hostname fgt-unk\n",
-        "end\n",
-        "config firewall address\n",
-        " edit \"FQDN-HOST\"\n",
-        "  set type fqdn\n",
-        "  set fqdn \"api.example.invalid\"\n",
-        " next\n",
-        "end\n",
-        "config firewall addrgrp\n",
-        " edit \"FQDN-GRP\"\n",
-        "  set member \"FQDN-HOST\"\n",
-        " next\n",
-        "end\n",
-        "config firewall policy\n",
-        " edit 1\n",
-        "  set name \"ALLOW-CLOUD\"\n",
-        "  set srcintf \"port1\"\n",
-        "  set dstintf \"port2\"\n",
-        "  set srcaddr \"all\"\n",
-        "  set dstaddr \"FQDN-GRP\"\n",
-        "  set internet-service enable\n",
-        "  set internet-service-id 65536\n",
-        "  set action accept\n",
-        "  set webfilter-profile \"strict-web\"\n",
-        " next\n",
-        "end\n",
-    );
-    let f5_undef_pool = concat!(
-        "ltm virtual /Common/vs-orphan {\n",
-        "    destination /Common/10.50.0.50:443\n",
-        "    pool /Common/MISSING-POOL\n",
-        "}\n",
-    );
+    let res_cfg_3 = mk_cohort(3, "deny ip any any", "10.99.0.0/24", 9000, "");
+    let fgt_runtime_unk = "config system global\n set hostname fgt-unk\nend\n\
+        config firewall address\n edit \"FQDN-HOST\"\n  set type fqdn\n  set fqdn \"api.example.invalid\"\n next\nend\n\
+        config firewall addrgrp\n edit \"FQDN-GRP\"\n  set member \"FQDN-HOST\"\n next\nend\n\
+        config firewall policy\n edit 1\n  set name \"ALLOW-CLOUD\"\n  set srcintf \"port1\"\n  set dstintf \"port2\"\n  \
+        set srcaddr \"all\"\n  set dstaddr \"FQDN-GRP\"\n  set internet-service enable\n  set internet-service-id 65536\n  \
+        set action accept\n  set webfilter-profile \"strict-web\"\n next\nend\n";
+    let f5_undef_pool = "ltm virtual /Common/vs-orphan {\n    destination /Common/10.50.0.50:443\n    pool /Common/MISSING-POOL\n}\n";
     let mut intro_snap = snapshot_from_ios(&[
-        ("cohort-1", res_cfg_1),
-        ("cohort-2", res_cfg_2),
-        ("cohort-3", res_cfg_3),
+        ("cohort-1", &res_cfg_1),
+        ("cohort-2", &res_cfg_2),
+        ("cohort-3", &res_cfg_3),
     ]);
     let fgt_ndc = parse_device(Platform::FortinetFortios, fgt_runtime_unk);
     let mut f5_ndc = parse_device(Platform::Generic, "hostname f5-orphan\n");
@@ -1225,14 +1088,12 @@ fn run_questions_deep_surface_invariants_check(
     let (verdict, _reasons) =
         epistemic_verdict_for_devices(&intro_snap, &BTreeSet::from(["cohort-1".to_string()]));
     assert_ne!(verdict.to_string(), "");
-    for v in [
+    assert_non_empty_display([
         EpistemicVerdict::Proven,
         EpistemicVerdict::Conditional,
         EpistemicVerdict::Unverifiable,
-    ] {
-        assert_ne!(v.to_string(), "");
-    }
-    for cat in [
+    ]);
+    assert_non_empty_display([
         ResidualCategory::RoutingProtocol,
         ResidualCategory::AclOrFirewall,
         ResidualCategory::NatOrPbr,
@@ -1240,9 +1101,7 @@ fn run_questions_deep_surface_invariants_check(
         ResidualCategory::QosOrTrafficControl,
         ResidualCategory::SystemOrManagement,
         ResidualCategory::Other,
-    ] {
-        assert_ne!(cat.to_string(), "");
-    }
+    ]);
     let ulq_all = UnknownsLedgerQuestion::new()
         .with_include_dormant(true)
         .execute(&intro_snap);
@@ -2191,199 +2050,6 @@ fn run_bgp_ir_and_nat_acl_deep_invariants_check(scenario_name: &str) {
     //    - converge_bgp_with_seed (multi-seed determinism)
     // =========================================================================
 
-    // 1a. export_active_rib_routes + conditional_injections + auto_summary + NextVrf
-    let mut r_junos = lower_ios(concat!(
-        "hostname r-junos\n",
-        "vrf definition BLUE\n",
-        " address-family ipv4\n",
-        " exit-address-family\n",
-        "ip prefix-list PL-ACTIVE-OUT seq 10 permit 198.51.100.0/24\n",
-        "ip prefix-list PL-ACTIVE-OUT seq 20 permit 10.10.1.0/24\n",
-        "ip prefix-list PL-ACTIVE-OUT seq 30 permit 172.16.0.0/16 le 24\n",
-        "ip prefix-list PL-ACTIVE-OUT seq 40 permit 10.0.0.0/8\n",
-        "ip prefix-list PL-ACTIVE-OUT seq 50 permit 192.168.55.0/24\n",
-        "ip prefix-list PL-AGG-EXIST seq 10 permit 172.16.0.0/16\n",
-        "ip prefix-list PL-INJ-COPY seq 10 permit 172.16.1.0/24\n",
-        "ip prefix-list PL-INJ-NOCOPY seq 10 permit 172.16.2.0/24\n",
-        "ip prefix-list PL-INJ-NONSPEC seq 10 permit 192.168.99.0/24\n",
-        "ip access-list standard DL-OUT\n",
-        " permit 198.51.100.0 0.0.0.255\n",
-        " permit 10.10.1.0 0.0.0.255\n",
-        " permit 172.16.0.0 0.0.255.255\n",
-        " permit 10.0.0.0 0.255.255.255\n",
-        " permit 192.168.55.0 0.0.0.255\n",
-        "ip as-path access-list 10 permit .*\n",
-        "route-map RM-ACTIVE-OUT permit 10\n",
-        " match ip address prefix-list PL-ACTIVE-OUT\n",
-        " set metric 33\n",
-        "route-map RM-AGG-EXIST permit 10\n",
-        " match ip address prefix-list PL-AGG-EXIST\n",
-        "route-map RM-INJ-COPY permit 10\n",
-        " match ip address prefix-list PL-INJ-COPY\n",
-        " set community 65100:42 additive\n",
-        "route-map RM-INJ-NOCOPY permit 10\n",
-        " match ip address prefix-list PL-INJ-NOCOPY\n",
-        "route-map RM-INJ-NONSPEC permit 10\n",
-        " match ip address prefix-list PL-INJ-NONSPEC\n",
-        "interface GigabitEthernet0/0\n",
-        " ip address 10.10.12.1 255.255.255.252\n",
-        " no shutdown\n",
-        "interface GigabitEthernet0/1\n",
-        " ip address 10.10.1.1 255.255.255.0\n",
-        " no shutdown\n",
-        "interface GigabitEthernet0/2\n",
-        " vrf forwarding BLUE\n",
-        " ip address 10.99.0.1 255.255.255.0\n",
-        " no shutdown\n",
-        "interface Loopback0\n",
-        " ip address 10.10.0.1 255.255.255.255\n",
-        " no shutdown\n",
-        "ip route 198.51.100.0 255.255.255.0 10.10.1.2 10 tag 77\n",
-        "ip route 203.0.113.0 255.255.255.0 10.10.1.2\n",
-        "ip route 172.16.0.0 255.255.0.0 Null0\n",
-        "ip route 10.88.1.0 255.255.255.0 Null0\n",
-        "ip route 192.168.55.0 255.255.255.128 Null0\n",
-        "router bgp 65100\n",
-        " bgp router-id 10.10.0.1\n",
-        " network 172.16.0.0 mask 255.255.0.0\n",
-        " network 10.0.0.0 mask 255.0.0.0\n",
-        " network 192.168.55.0 mask 255.255.255.0\n",
-        " neighbor 10.10.12.2 remote-as 65200\n",
-        " neighbor 10.10.12.2 route-map RM-ACTIVE-OUT out\n",
-        " neighbor 10.10.12.2 distribute-list DL-OUT out\n",
-        " neighbor 10.10.12.2 filter-list 10 out\n",
-        " neighbor 10.10.12.2 send-community\n",
-    ));
-    // Mutate IR-only Wave 2 fields on r-junos:
-    if let Some(bgp) = r_junos
-        .neutral
-        .routing
-        .bgp_processes
-        .iter_mut()
-        .find(|p| p.vrf == "default")
-    {
-        bgp.export_active_rib_routes = true;
-        bgp.auto_summary = true;
-        bgp.conditional_injections = [
-            ("RM-INJ-COPY", "RM-AGG-EXIST", true),
-            ("RM-INJ-NOCOPY", "RM-AGG-EXIST", false),
-            ("RM-INJ-NONSPEC", "RM-AGG-EXIST", false),
-            ("RM-INJ-COPY", "MISSING-EXIST-MAP", true),
-        ]
-        .into_iter()
-        .map(
-            |(inject_map, exist_map, copy_attributes)| BgpConditionalInjection {
-                inject_map: inject_map.to_string(),
-                exist_map: exist_map.to_string(),
-                copy_attributes,
-            },
-        )
-        .collect();
-    }
-    // Add StaticRouteNextHop::NextVrf from default -> BLUE:
-    r_junos
-        .neutral
-        .routing
-        .static_routes
-        .push(static_route_next_vrf("default", "10.99.0.0/24", "BLUE"));
-    let last_sr = r_junos.neutral.routing.static_routes.last_mut().unwrap();
-    last_sr.admin_distance = Some(5);
-    last_sr.tag = Some(99);
-
-    let r_peer = lower_ios(concat!(
-        "hostname r-peer\n",
-        "ip access-list standard DL-IN\n",
-        " permit 198.51.100.0 0.0.0.255\n",
-        " permit 10.10.1.0 0.0.0.255\n",
-        " permit 172.16.0.0 0.0.255.255\n",
-        " permit 10.0.0.0 0.255.255.255\n",
-        " permit 192.168.55.0 0.0.0.255\n",
-        "ip as-path access-list 20 permit .*\n",
-        "route-map RM-IN permit 10\n",
-        " set local-preference 150\n",
-        "interface GigabitEthernet0/0\n",
-        " ip address 10.10.12.2 255.255.255.252\n",
-        " no shutdown\n",
-        "interface Loopback0\n",
-        " ip address 10.20.0.2 255.255.255.255\n",
-        " no shutdown\n",
-        "router bgp 65200\n",
-        " bgp router-id 10.20.0.2\n",
-        " neighbor 10.10.12.1 remote-as 65100\n",
-        " neighbor 10.10.12.1 route-map RM-IN in\n",
-        " neighbor 10.10.12.1 distribute-list DL-IN in\n",
-        " neighbor 10.10.12.1 filter-list 20 in\n",
-    ));
-
-    // 1b. conditional_advertisements (exist-map & non-exist-map)
-    let mut r_cond = lower_ios(concat!(
-        "hostname r-cond\n",
-        "ip prefix-list PL-COND-TRIGGER seq 10 permit 10.50.0.0/24\n",
-        "ip prefix-list PL-COND-ABSENT seq 10 permit 10.50.99.0/24\n",
-        "ip prefix-list PL-ADV-1 seq 10 permit 10.50.1.0/24\n",
-        "ip prefix-list PL-ADV-2 seq 10 permit 10.50.2.0/24\n",
-        "ip prefix-list PL-ADV-3 seq 10 permit 10.50.3.0/24\n",
-        "ip prefix-list PL-ADV-4 seq 10 permit 10.50.4.0/24\n",
-        "route-map RM-COND-TRIGGER permit 10\n",
-        " match ip address prefix-list PL-COND-TRIGGER\n",
-        "route-map RM-COND-ABSENT permit 10\n",
-        " match ip address prefix-list PL-COND-ABSENT\n",
-        "route-map RM-ADV-1 permit 10\n",
-        " match ip address prefix-list PL-ADV-1\n",
-        "route-map RM-ADV-2 permit 10\n",
-        " match ip address prefix-list PL-ADV-2\n",
-        "route-map RM-ADV-3 permit 10\n",
-        " match ip address prefix-list PL-ADV-3\n",
-        "route-map RM-ADV-4 permit 10\n",
-        " match ip address prefix-list PL-ADV-4\n",
-        "interface GigabitEthernet0/0\n",
-        " ip address 10.50.12.1 255.255.255.252\n",
-        " no shutdown\n",
-        "interface Loopback0\n",
-        " ip address 10.50.255.1 255.255.255.255\n",
-        " no shutdown\n",
-        "ip route 10.50.0.0 255.255.255.0 Null0\n",
-        "ip route 10.50.1.0 255.255.255.0 Null0\n",
-        "ip route 10.50.2.0 255.255.255.0 Null0\n",
-        "ip route 10.50.3.0 255.255.255.0 Null0\n",
-        "ip route 10.50.4.0 255.255.255.0 Null0\n",
-        "router bgp 65150\n",
-        " bgp router-id 10.50.255.1\n",
-        " network 10.50.0.0 mask 255.255.255.0\n",
-        " network 10.50.1.0 mask 255.255.255.0\n",
-        " network 10.50.2.0 mask 255.255.255.0\n",
-        " network 10.50.3.0 mask 255.255.255.0\n",
-        " network 10.50.4.0 mask 255.255.255.0\n",
-        " neighbor 10.50.12.2 remote-as 65250\n",
-    ));
-    if let Some(bgp) = r_cond
-        .neutral
-        .routing
-        .bgp_processes
-        .iter_mut()
-        .find(|p| p.vrf == "default")
-        && let Some(nbr) = bgp
-            .neighbors
-            .get_mut(&IpAddr::V4(Ipv4Addr::new(10, 50, 12, 2)))
-    {
-        nbr.conditional_advertisements = [
-            ("RM-ADV-1", "RM-COND-TRIGGER", true),
-            ("RM-ADV-2", "RM-COND-TRIGGER", false),
-            ("RM-ADV-3", "RM-COND-ABSENT", false),
-            ("RM-ADV-4", "RM-COND-ABSENT", true),
-            ("MISSING-ADV-MAP", "RM-COND-TRIGGER", true),
-        ]
-        .into_iter()
-        .map(
-            |(advertise_map, condition_map, advertise_when_exists)| BgpConditionalAdvertisement {
-                advertise_map: advertise_map.to_string(),
-                condition_map: condition_map.to_string(),
-                advertise_when_exists,
-            },
-        )
-        .collect();
-    }
-
     let ios_bgp = |name: &str,
                    extra: &str,
                    ifaces: &[(&str, &str, &str)],
@@ -2411,6 +2077,134 @@ fn run_bgp_ir_and_nat_acl_deep_invariants_check(scenario_name: &str) {
         }
         lower_ios(&s)
     };
+
+    // 1a. export_active_rib_routes + conditional_injections + auto_summary + NextVrf
+    let dl_lines = " permit 198.51.100.0 0.0.0.255\n permit 10.10.1.0 0.0.0.255\n permit 172.16.0.0 0.0.255.255\n permit 10.0.0.0 0.255.255.255\n permit 192.168.55.0 0.0.0.255\n";
+    let mut r_junos = lower_ios(&format!(
+        "hostname r-junos\nvrf definition BLUE\n address-family ipv4\n exit-address-family\n\
+         ip prefix-list PL-ACTIVE-OUT seq 10 permit 198.51.100.0/24\nip prefix-list PL-ACTIVE-OUT seq 20 permit 10.10.1.0/24\n\
+         ip prefix-list PL-ACTIVE-OUT seq 30 permit 172.16.0.0/16 le 24\nip prefix-list PL-ACTIVE-OUT seq 40 permit 10.0.0.0/8\n\
+         ip prefix-list PL-ACTIVE-OUT seq 50 permit 192.168.55.0/24\nip prefix-list PL-AGG-EXIST seq 10 permit 172.16.0.0/16\n\
+         ip prefix-list PL-INJ-COPY seq 10 permit 172.16.1.0/24\nip prefix-list PL-INJ-NOCOPY seq 10 permit 172.16.2.0/24\n\
+         ip prefix-list PL-INJ-NONSPEC seq 10 permit 192.168.99.0/24\nip access-list standard DL-OUT\n{dl_lines}\
+         ip as-path access-list 10 permit .*\nroute-map RM-ACTIVE-OUT permit 10\n match ip address prefix-list PL-ACTIVE-OUT\n set metric 33\n\
+         route-map RM-AGG-EXIST permit 10\n match ip address prefix-list PL-AGG-EXIST\n\
+         route-map RM-INJ-COPY permit 10\n match ip address prefix-list PL-INJ-COPY\n set community 65100:42 additive\n\
+         route-map RM-INJ-NOCOPY permit 10\n match ip address prefix-list PL-INJ-NOCOPY\n\
+         route-map RM-INJ-NONSPEC permit 10\n match ip address prefix-list PL-INJ-NONSPEC\n\
+         interface GigabitEthernet0/0\n ip address 10.10.12.1 255.255.255.252\n no shutdown\n\
+         interface GigabitEthernet0/1\n ip address 10.10.1.1 255.255.255.0\n no shutdown\n\
+         interface GigabitEthernet0/2\n vrf forwarding BLUE\n ip address 10.99.0.1 255.255.255.0\n no shutdown\n\
+         interface Loopback0\n ip address 10.10.0.1 255.255.255.255\n no shutdown\n\
+         ip route 198.51.100.0 255.255.255.0 10.10.1.2 10 tag 77\nip route 203.0.113.0 255.255.255.0 10.10.1.2\n\
+         ip route 172.16.0.0 255.255.0.0 Null0\nip route 10.88.1.0 255.255.255.0 Null0\nip route 192.168.55.0 255.255.255.128 Null0\n\
+         router bgp 65100\n bgp router-id 10.10.0.1\n network 172.16.0.0 mask 255.255.0.0\n network 10.0.0.0 mask 255.0.0.0\n \
+         network 192.168.55.0 mask 255.255.255.0\n neighbor 10.10.12.2 remote-as 65200\n \
+         neighbor 10.10.12.2 route-map RM-ACTIVE-OUT out\n neighbor 10.10.12.2 distribute-list DL-OUT out\n \
+         neighbor 10.10.12.2 filter-list 10 out\n neighbor 10.10.12.2 send-community\n"
+    ));
+    let bgp = default_bgp_mut(&mut r_junos);
+    bgp.export_active_rib_routes = true;
+    bgp.auto_summary = true;
+    bgp.conditional_injections = [
+        ("RM-INJ-COPY", "RM-AGG-EXIST", true),
+        ("RM-INJ-NOCOPY", "RM-AGG-EXIST", false),
+        ("RM-INJ-NONSPEC", "RM-AGG-EXIST", false),
+        ("RM-INJ-COPY", "MISSING-EXIST-MAP", true),
+    ]
+    .into_iter()
+    .map(
+        |(inject_map, exist_map, copy_attributes)| BgpConditionalInjection {
+            inject_map: inject_map.to_string(),
+            exist_map: exist_map.to_string(),
+            copy_attributes,
+        },
+    )
+    .collect();
+    r_junos
+        .neutral
+        .routing
+        .static_routes
+        .push(static_route_next_vrf("default", "10.99.0.0/24", "BLUE"));
+    let last_sr = r_junos.neutral.routing.static_routes.last_mut().unwrap();
+    last_sr.admin_distance = Some(5);
+    last_sr.tag = Some(99);
+
+    let r_peer = ios_bgp(
+        "r-peer",
+        &format!(
+            "ip access-list standard DL-IN\n{dl_lines}ip as-path access-list 20 permit .*\nroute-map RM-IN permit 10\n set local-preference 150\n"
+        ),
+        &[
+            ("GigabitEthernet0/0", "10.10.12.2", "255.255.255.252"),
+            ("Loopback0", "10.20.0.2", "255.255.255.255"),
+        ],
+        &[],
+        65200,
+        "10.20.0.2",
+        &[
+            "10.10.12.1 remote-as 65100",
+            "10.10.12.1 route-map RM-IN in",
+            "10.10.12.1 distribute-list DL-IN in",
+            "10.10.12.1 filter-list 20 in",
+        ],
+    );
+
+    // 1b. conditional_advertisements (exist-map & non-exist-map)
+    let mut cond_extra = String::new();
+    for (name, net) in [
+        ("COND-TRIGGER", "10.50.0.0/24"),
+        ("COND-ABSENT", "10.50.99.0/24"),
+        ("ADV-1", "10.50.1.0/24"),
+        ("ADV-2", "10.50.2.0/24"),
+        ("ADV-3", "10.50.3.0/24"),
+        ("ADV-4", "10.50.4.0/24"),
+    ] {
+        use std::fmt::Write as _;
+        let _ = write!(
+            cond_extra,
+            "ip prefix-list PL-{name} seq 10 permit {net}\nroute-map RM-{name} permit 10\n match ip address prefix-list PL-{name}\n"
+        );
+    }
+    let mut r_cond = ios_bgp(
+        "r-cond",
+        &cond_extra,
+        &[
+            ("GigabitEthernet0/0", "10.50.12.1", "255.255.255.252"),
+            ("Loopback0", "10.50.255.1", "255.255.255.255"),
+        ],
+        &[
+            "10.50.0.0",
+            "10.50.1.0",
+            "10.50.2.0",
+            "10.50.3.0",
+            "10.50.4.0",
+        ],
+        65150,
+        "10.50.255.1",
+        &["10.50.12.2 remote-as 65250"],
+    );
+    if let Some(nbr) = default_bgp_mut(&mut r_cond)
+        .neighbors
+        .get_mut(&v4_ip(10, 50, 12, 2))
+    {
+        nbr.conditional_advertisements = [
+            ("RM-ADV-1", "RM-COND-TRIGGER", true),
+            ("RM-ADV-2", "RM-COND-TRIGGER", false),
+            ("RM-ADV-3", "RM-COND-ABSENT", false),
+            ("RM-ADV-4", "RM-COND-ABSENT", true),
+            ("MISSING-ADV-MAP", "RM-COND-TRIGGER", true),
+        ]
+        .into_iter()
+        .map(
+            |(advertise_map, condition_map, advertise_when_exists)| BgpConditionalAdvertisement {
+                advertise_map: advertise_map.to_string(),
+                condition_map: condition_map.to_string(),
+                advertise_when_exists,
+            },
+        )
+        .collect();
+    }
     let r_cond_peer = ios_bgp(
         "r-cond-peer",
         "",
@@ -2458,13 +2252,9 @@ fn run_bgp_ir_and_nat_acl_deep_invariants_check(scenario_name: &str) {
             "10.60.13.2 next-hop-self",
         ],
     );
-    if let Some(bgp) = r_bdr1
-        .neutral
-        .routing
-        .bgp_processes
-        .iter_mut()
-        .find(|p| p.vrf == "default")
-        && let Some(nbr) = bgp.neighbors.get_mut(&ip("10.60.13.2"))
+    if let Some(nbr) = default_bgp_mut(&mut r_bdr1)
+        .neighbors
+        .get_mut(&ip("10.60.13.2"))
     {
         nbr.advertise_external = true;
     }
@@ -2513,15 +2303,7 @@ fn run_bgp_ir_and_nat_acl_deep_invariants_check(scenario_name: &str) {
         "10.77.255.1",
         &["10.77.1.2 remote-as 65701", "10.77.2.2 remote-as 65702"],
     );
-    if let Some(bgp) = r_res
-        .neutral
-        .routing
-        .bgp_processes
-        .iter_mut()
-        .find(|p| p.vrf == "default")
-    {
-        bgp.resolution_import_policy = Some("RM-ALLOW-NH".to_string());
-    }
+    default_bgp_mut(&mut r_res).resolution_import_policy = Some("RM-ALLOW-NH".to_string());
     let r_res_p1 = ios_bgp(
         "r-res-p1",
         "",
@@ -2604,44 +2386,33 @@ fn run_bgp_ir_and_nat_acl_deep_invariants_check(scenario_name: &str) {
     }
 
     // Also verify missing resolution_import_policy rejects routes:
-    let mut r_res_missing = lower_ios(concat!(
-        "hostname r-res-miss\n",
-        "interface GigabitEthernet0/0\n",
-        " ip address 10.77.1.1 255.255.255.0\n",
-        " no shutdown\n",
-        "router bgp 65700\n",
-        " bgp router-id 10.77.255.9\n",
-        " neighbor 10.77.1.2 remote-as 65701\n",
-    ));
-    if let Some(bgp) = r_res_missing
-        .neutral
-        .routing
-        .bgp_processes
-        .iter_mut()
-        .find(|p| p.vrf == "default")
-    {
-        bgp.resolution_import_policy = Some("NONEXISTENT-RES-POL".to_string());
-    }
+    let mut r_res_missing = ios_bgp(
+        "r-res-miss",
+        "",
+        &[("GigabitEthernet0/0", "10.77.1.1", "255.255.255.0")],
+        &[],
+        65700,
+        "10.77.255.9",
+        &["10.77.1.2 remote-as 65701"],
+    );
+    default_bgp_mut(&mut r_res_missing).resolution_import_policy =
+        Some("NONEXISTENT-RES-POL".to_string());
     let snap_miss = NetworkSnapshot::new()
         .with_device("r-res-miss", r_res_missing)
         .with_device("r-res-p1", r_res_p1);
-    let topo_miss = snap_miss.synthesize();
-    let res_miss = converge_bgp_with_seed(&snap_miss, &topo_miss, 16, 7);
+    let res_miss = converge_bgp_with_seed(&snap_miss, &snap_miss.synthesize(), 16, 7);
     assert!(
         !res_miss
             .bgp_ribs
             .get(&("r-res-miss".to_string(), "default".to_string()))
-            .is_some_and(|m| m.contains_key(&"10.77.10.0/24".parse().expect("miss pfx")))
+            .is_some_and(|m| m.contains_key(&pfx("10.77.10.0/24")))
     );
 
     // Assert StaticRouteNextHop::NextVrf installs in RIB/FIB and traceroute crosses VRF:
     let dp_wave2 = Dataplane::from_snapshot(&snap);
     let tr_vrf = TracerouteEngine::new(&dp_wave2).trace(
         &StartLocation::node_vrf("r-junos", "default"),
-        mk_flow(
-            IpAddr::V4(Ipv4Addr::new(10, 10, 0, 1)),
-            IpAddr::V4(Ipv4Addr::new(10, 99, 0, 1)),
-        ),
+        mk_flow(v4_ip(10, 10, 0, 1), v4_ip(10, 99, 0, 1)),
     );
     assert!(
         tr_vrf
@@ -2651,40 +2422,18 @@ fn run_bgp_ir_and_nat_acl_deep_invariants_check(scenario_name: &str) {
     );
 
     // =========================================================================
-    // 2. nat_pbr.rs deep invariants:
-    //    - apply_concrete_nat: IPv4 static (/24, /32, /0), DynamicPool, interface
-    //      overload, L4 port-forwarding (SNAT & DNAT), NAT66 (/64, /128, /0, pool,
-    //      interface IPv6, IPv6 ACL), NAT64 (RFC 6052 prefix + host), NAT46 (/96,
-    //      /0, /128), scope/mismatch guards
-    //    - partition_symbolic_nat + symbolic_rewrite_ipv4/preimage_ipv4 +
-    //      symbolic_rewrite_ipv6/preimage_ipv6
-    //    - eval_concrete_pbr + partition_symbolic_pbr
+    // 2. nat_pbr.rs deep invariants
     // =========================================================================
-    let mut nat_ndc = lower_ios(concat!(
-        "hostname nat-r1\n",
-        "object-group network OG-INSIDE\n",
-        " 10.1.0.0 255.255.255.0\n",
-        "ip access-list extended ACL-SNAT-V4\n",
-        " permit ip object-group OG-INSIDE any\n",
-        "ipv6 access-list ACL-NAT66\n",
-        " permit ipv6 2001:db8:1::/64 any\n",
-        "ip access-list extended ACL-PBR\n",
-        " permit tcp 10.5.0.0 0.0.0.255 any eq 80\n",
-        "route-map RM-PBR permit 10\n",
-        " match ip address ACL-PBR\n",
-        " set ip next-hop 10.9.9.2\n",
-        "interface GigabitEthernet0/0\n",
-        " ip address 198.51.100.1 255.255.255.0\n",
-        " ipv6 address 2001:db8:ffff::1/64\n",
-        " ip policy route-map RM-PBR\n",
-        " no shutdown\n",
-        "interface GigabitEthernet0/1\n",
-        " ipv6 address 2001:db8:eeee::1/64\n",
-        " no shutdown\n",
-        "interface GigabitEthernet0/2\n",
-        " ip address 10.9.9.1 255.255.255.0\n",
-        " no shutdown\n",
-    ));
+    let mut nat_ndc = lower_ios(
+        "hostname nat-r1\nobject-group network OG-INSIDE\n 10.1.0.0 255.255.255.0\n\
+         ip access-list extended ACL-SNAT-V4\n permit ip object-group OG-INSIDE any\n\
+         ipv6 access-list ACL-NAT66\n permit ipv6 2001:db8:1::/64 any\n\
+         ip access-list extended ACL-PBR\n permit tcp 10.5.0.0 0.0.0.255 any eq 80\n\
+         route-map RM-PBR permit 10\n match ip address ACL-PBR\n set ip next-hop 10.9.9.2\n\
+         interface GigabitEthernet0/0\n ip address 198.51.100.1 255.255.255.0\n ipv6 address 2001:db8:ffff::1/64\n ip policy route-map RM-PBR\n no shutdown\n\
+         interface GigabitEthernet0/1\n ipv6 address 2001:db8:eeee::1/64\n no shutdown\n\
+         interface GigabitEthernet0/2\n ip address 10.9.9.1 255.255.255.0\n no shutdown\n",
+    );
     let nat_cfg = &mut nat_ndc.neutral;
     nat_cfg.security_mut().nat_pools.insert(
         "POOL-V4".to_string(),
@@ -2968,19 +2717,12 @@ fn run_bgp_ir_and_nat_acl_deep_invariants_check(scenario_name: &str) {
         iface.security_mut().pbr_policy = Some("RM-PBR".to_string());
     }
 
-    // Concrete & symbolic PBR:
-    let mut f_pbr = mk_flow(
-        IpAddr::V4(Ipv4Addr::new(10, 5, 0, 10)),
-        IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8)),
-    );
+    let mut f_pbr = mk_flow(v4_ip(10, 5, 0, 10), v4_ip(8, 8, 8, 8));
     f_pbr.ip_protocol = 6;
     f_pbr.dst_port = 80;
-    let nat_pbr_nh = lower_ios(concat!(
-        "hostname nat-pbr-nh\n",
-        "interface GigabitEthernet0/0\n",
-        " ip address 10.9.9.2 255.255.255.0\n",
-        " no shutdown\n",
-    ));
+    let nat_pbr_nh = lower_ios(
+        "hostname nat-pbr-nh\ninterface GigabitEthernet0/0\n ip address 10.9.9.2 255.255.255.0\n no shutdown\n",
+    );
     let nat_snap = NetworkSnapshot::new()
         .with_device("nat-r1", nat_ndc.clone())
         .with_device("nat-pbr-nh", nat_pbr_nh);
@@ -2997,23 +2739,13 @@ fn run_bgp_ir_and_nat_acl_deep_invariants_check(scenario_name: &str) {
     .expect("sym pbr");
     assert_eq!(pbr_parts.len(), 2);
 
-    // =========================================================================
-    // 3. acl.rs deep invariants:
-    //    - test_ipv6_filter_on_interface & compile_ipv6_acl_to_bdds_for_interface
-    //    - test_filter_on_interface & compile_acl_to_bdds_for_interface
-    // =========================================================================
-    let acl_ndc = lower_ios(concat!(
-        "hostname acl-r1\n",
-        "ipv6 access-list FILTER-V6-IFACE\n",
-        " permit tcp 2001:db8:1::/64 any eq 443\n",
-        " deny ipv6 2001:db8:1::/64 any\n",
-        " permit ipv6 2001:db8:2::/64 any\n",
-        " permit ipv6 2001:db8:3::/64 any\n",
-        "ip access-list extended FILTER-V4-IFACE\n",
-        " permit tcp 10.1.0.0 0.0.0.255 any eq 443\n",
-        " deny ip 10.1.0.0 0.0.0.255 any\n",
-        " permit ip 10.2.0.0 0.0.0.255 any\n",
-    ));
+    // 3. acl.rs deep invariants
+    let acl_ndc = lower_ios(
+        "hostname acl-r1\nipv6 access-list FILTER-V6-IFACE\n permit tcp 2001:db8:1::/64 any eq 443\n \
+         deny ipv6 2001:db8:1::/64 any\n permit ipv6 2001:db8:2::/64 any\n permit ipv6 2001:db8:3::/64 any\n\
+         ip access-list extended FILTER-V4-IFACE\n permit tcp 10.1.0.0 0.0.0.255 any eq 443\n \
+         deny ip 10.1.0.0 0.0.0.255 any\n permit ip 10.2.0.0 0.0.0.255 any\n",
+    );
     let acl6 = acl_ndc
         .neutral
         .ipv6_acls_or_empty()
@@ -3205,19 +2937,50 @@ fn run_minesweeper_wave3_suite_check(_scenario_name: &str) {
     };
     use hier_config_ir::{BgpPeerGroup, BgpProcess, RoutePolicy, RoutePolicyStatement};
 
-    let make_pol = |name: &str, stmts: Vec<RoutePolicyStatement>| RoutePolicy {
-        name: name.to_string(),
-        statements: stmts,
+    let insert_pol = |cfg: &mut NeutralConfig, name: &str, stmts: Vec<RoutePolicyStatement>| {
+        cfg.policy_mut().route_policies.insert(
+            name.into(),
+            RoutePolicy {
+                name: name.to_string(),
+                statements: stmts,
+            },
+        );
     };
+    let search_pol = |cfg: &NeutralConfig,
+                      name: &str,
+                      out_c: Option<&BgpRouteConstraints>,
+                      opts: &PolicyEvalOptions| {
+        search_route_policy_with_options(
+            cfg,
+            name,
+            &BgpRouteConstraints::new(),
+            RoutePolicyAction::Permit,
+            out_c,
+            opts,
+        )
+    };
+    let violated_query = |cfg: &NeutralConfig,
+                          name: &str,
+                          c: BgpRouteConstraints,
+                          opts: Option<PolicyEvalOptions>| {
+        let mut q = SearchRoutePolicyQuery::new(
+            name,
+            BgpRouteConstraints::new(),
+            RoutePolicyAction::Permit,
+        )
+        .with_violated_output(c);
+        if let Some(o) = opts {
+            q = q.with_eval_options(o);
+        }
+        q.execute(cfg)
+    };
+    let no_opts = PolicyEvalOptions::new();
 
     // #10108: AutoAs outbound, inbound peer-group remote_as, and fallback without BGP process
     let mut cfg = NeutralConfig::default();
     let mut s_auto = RoutePolicyStatement::new(RoutePolicyAction::Permit);
     s_auto.set_as_path_prepend = vec![AUTO_AS_PLACEHOLDER];
-    cfg.policy_mut().route_policies.insert(
-        "AUTO_PREPEND".into(),
-        make_pol("AUTO_PREPEND", vec![s_auto]),
-    );
+    insert_pol(&mut cfg, "AUTO_PREPEND", vec![s_auto]);
 
     let out_opts = PolicyEvalOptions::new().with_session_context(
         BgpSessionContext::new(MsDir::Out)
@@ -3225,52 +2988,23 @@ fn run_minesweeper_wave3_suite_check(_scenario_name: &str) {
             .with_remote_as(65_200),
     );
     let out_c = BgpRouteConstraints::new().with_as_path_prefix(vec![65_010]);
-    let w_out = search_route_policy_with_options(
-        &cfg,
-        "AUTO_PREPEND",
-        &BgpRouteConstraints::new(),
-        RoutePolicyAction::Permit,
-        Some(&out_c),
-        &out_opts,
-    )
-    .expect("outbound AutoAs witness");
+    let w_out =
+        search_pol(&cfg, "AUTO_PREPEND", Some(&out_c), &out_opts).expect("outbound AutoAs witness");
     assert_eq!(
         w_out.output_route.expect("out").as_path.first().copied(),
         Some(65_010)
     );
-    assert!(
-        SearchRoutePolicyQuery::new(
-            "AUTO_PREPEND",
-            BgpRouteConstraints::new(),
-            RoutePolicyAction::Permit,
-        )
-        .with_violated_output(out_c)
-        .with_eval_options(out_opts)
-        .execute(&cfg)
-        .is_none()
-    );
-    // Fallback without BGP process
-    let w_fallback = search_route_policy_with_options(
-        &cfg,
-        "AUTO_PREPEND",
-        &BgpRouteConstraints::new(),
-        RoutePolicyAction::Permit,
-        None,
-        &PolicyEvalOptions::new(),
-    );
-    assert!(w_fallback.is_some());
+    assert!(violated_query(&cfg, "AUTO_PREPEND", out_c, Some(out_opts)).is_none());
+    assert!(search_pol(&cfg, "AUTO_PREPEND", None, &no_opts).is_some());
 
-    let mut pg_a = BgpPeerGroup::new("PG_A");
-    pg_a.remote_as = Some(65_100);
-    pg_a.import_policy = Some("AUTO_PREPEND".into());
-    pg_a.export_policy = Some("AUTO_PREPEND".into());
-    let mut pg_b = BgpPeerGroup::new("PG_B");
-    pg_b.remote_as = Some(65_200);
-    pg_b.import_policy = Some("AUTO_PREPEND".into());
-    pg_b.export_policy = Some("AUTO_PREPEND".into());
     let mut bgp = BgpProcess::new(65_001);
-    bgp.peer_groups.insert("PG_A".into(), pg_a);
-    bgp.peer_groups.insert("PG_B".into(), pg_b);
+    for (name, ras) in [("PG_A", 65_100), ("PG_B", 65_200)] {
+        let mut pg = BgpPeerGroup::new(name);
+        pg.remote_as = Some(ras);
+        pg.import_policy = Some("AUTO_PREPEND".into());
+        pg.export_policy = Some("AUTO_PREPEND".into());
+        bgp.peer_groups.insert(name.into(), pg);
+    }
     cfg.routing.bgp_processes.push(bgp);
 
     let in_diff =
@@ -3311,34 +3045,15 @@ fn run_minesweeper_wave3_suite_check(_scenario_name: &str) {
     t20.set_local_preference = Some(250);
     let mut t30 = RoutePolicyStatement::new(RoutePolicyAction::Permit);
     t30.sequence = Some(30);
-    cfg.policy_mut()
-        .route_policies
-        .insert("RMW_POL".into(), make_pol("RMW_POL", vec![t10, t20, t30]));
+    insert_pol(&mut cfg, "RMW_POL", vec![t10, t20, t30]);
 
     let junos_opts = PolicyEvalOptions::new().with_vendor_semantics(PolicyVendorSemantics::junos());
     let cisco_opts =
         PolicyEvalOptions::new().with_vendor_semantics(PolicyVendorSemantics::cisco_ios());
     let lp250 = BgpRouteConstraints::new().with_local_preference(250..=250);
-    assert!(
-        SearchRoutePolicyQuery::new(
-            "RMW_POL",
-            BgpRouteConstraints::new(),
-            RoutePolicyAction::Permit,
-        )
-        .with_violated_output(lp250.clone())
-        .with_eval_options(junos_opts.clone())
-        .execute(&cfg)
-        .is_none()
-    );
-    let cisco_cex = SearchRoutePolicyQuery::new(
-        "RMW_POL",
-        BgpRouteConstraints::new(),
-        RoutePolicyAction::Permit,
-    )
-    .with_violated_output(lp250)
-    .with_eval_options(cisco_opts.clone())
-    .execute(&cfg)
-    .expect("cisco_ios counterexample");
+    assert!(violated_query(&cfg, "RMW_POL", lp250.clone(), Some(junos_opts.clone())).is_none());
+    let cisco_cex = violated_query(&cfg, "RMW_POL", lp250, Some(cisco_opts.clone()))
+        .expect("cisco_ios counterexample");
     assert_eq!(cisco_cex.output_route.expect("out").local_preference, 150);
     assert!(
         compare_route_policies_with_options(
@@ -3359,9 +3074,7 @@ fn run_minesweeper_wave3_suite_check(_scenario_name: &str) {
     let mut a20 = RoutePolicyStatement::new(RoutePolicyAction::Permit);
     a20.sequence = Some(20);
     a20.add_communities = vec!["65000:200".into()];
-    cfg.policy_mut()
-        .route_policies
-        .insert("ADD_CHAIN".into(), make_pol("ADD_CHAIN", vec![a10, a20]));
+    insert_pol(&mut cfg, "ADD_CHAIN", vec![a10, a20]);
     let chain_base = PolicyEvalOptions::new()
         .with_statement_extension(
             "ADD_CHAIN",
@@ -3373,53 +3086,42 @@ fn run_minesweeper_wave3_suite_check(_scenario_name: &str) {
             1,
             StatementExtension::new().with_med_op(Uint32Op::Add(30)),
         );
-    let chain_diff = compare_route_policies_with_options(
-        &cfg,
-        "ADD_CHAIN",
-        "ADD_CHAIN",
-        &BgpRouteConstraints::new(),
-        &chain_base
-            .clone()
-            .with_vendor_semantics(PolicyVendorSemantics::ReadIntermediate),
-        &chain_base.with_vendor_semantics(PolicyVendorSemantics::ReadOriginalAll),
+    assert!(
+        compare_route_policies_with_options(
+            &cfg,
+            "ADD_CHAIN",
+            "ADD_CHAIN",
+            &BgpRouteConstraints::new(),
+            &chain_base
+                .clone()
+                .with_vendor_semantics(PolicyVendorSemantics::ReadIntermediate),
+            &chain_base.with_vendor_semantics(PolicyVendorSemantics::ReadOriginalAll),
+        )
+        .is_some()
     );
-    assert!(chain_diff.is_some());
 
     // #8173: as-path-prepend literal, AsExpr::LastAs, long regex prefix-stripping, upper-bound violation
     let mut lit_s = RoutePolicyStatement::new(RoutePolicyAction::Permit);
     lit_s.set_as_path_prepend = vec![65_001, 65_001];
-    cfg.policy_mut()
-        .route_policies
-        .insert("PREPEND_2X".into(), make_pol("PREPEND_2X", vec![lit_s]));
-    cfg.policy_mut().route_policies.insert(
-        "POL_LAST_AS".into(),
-        make_pol(
-            "POL_LAST_AS",
-            vec![RoutePolicyStatement::new(RoutePolicyAction::Permit)],
-        ),
+    insert_pol(&mut cfg, "PREPEND_2X", vec![lit_s]);
+    insert_pol(
+        &mut cfg,
+        "POL_LAST_AS",
+        vec![RoutePolicyStatement::new(RoutePolicyAction::Permit)],
     );
     let long_re =
         BgpRouteConstraints::new().with_as_path_regex("^65001 65001 65002 65003 65004 65005$");
-    let w_re = search_route_policy_with_options(
-        &cfg,
-        "PREPEND_2X",
-        &BgpRouteConstraints::new(),
-        RoutePolicyAction::Permit,
-        Some(&long_re),
-        &PolicyEvalOptions::new(),
-    )
-    .expect("long regex witness");
+    let w_re = search_pol(&cfg, "PREPEND_2X", Some(&long_re), &no_opts).expect("long regex");
     assert_eq!(
         w_re.input_route.as_path,
         vec![65_002, 65_003, 65_004, 65_005]
     );
-    let len_cex = SearchRoutePolicyQuery::new(
+    let len_cex = violated_query(
+        &cfg,
         "PREPEND_2X",
-        BgpRouteConstraints::new(),
-        RoutePolicyAction::Permit,
+        BgpRouteConstraints::new().with_as_path_length(0..=5),
+        None,
     )
-    .with_violated_output(BgpRouteConstraints::new().with_as_path_length(0..=5))
-    .execute(&cfg)
     .expect("length upper-bound violation");
     assert!(len_cex.output_route.expect("out").as_path.len() >= 6);
 
@@ -3435,7 +3137,7 @@ fn run_minesweeper_wave3_suite_check(_scenario_name: &str) {
             "PREPEND_2X",
             &BgpRouteConstraints::new(),
             &opts_last,
-            &PolicyEvalOptions::new(),
+            &no_opts,
         )
         .is_some()
     );
@@ -3446,18 +3148,16 @@ fn run_minesweeper_wave3_suite_check(_scenario_name: &str) {
             "PREPEND_2X",
             &BgpRouteConstraints::new().with_as_path_regex("^65001$"),
             &opts_last,
-            &PolicyEvalOptions::new(),
+            &no_opts,
         )
         .is_none()
     );
 
     // #8172: Relative Uint32Op Add/Subtract/Set on LP and MED
-    cfg.policy_mut().route_policies.insert(
-        "REL_ARITH".into(),
-        make_pol(
-            "REL_ARITH",
-            vec![RoutePolicyStatement::new(RoutePolicyAction::Permit)],
-        ),
+    insert_pol(
+        &mut cfg,
+        "REL_ARITH",
+        vec![RoutePolicyStatement::new(RoutePolicyAction::Permit)],
     );
     let rel_opts = PolicyEvalOptions::new().with_statement_extension(
         "REL_ARITH",
@@ -3469,15 +3169,7 @@ fn run_minesweeper_wave3_suite_check(_scenario_name: &str) {
     let target = BgpRouteConstraints::new()
         .with_local_preference(200..=210)
         .with_med(30..=40);
-    let w_rel = search_route_policy_with_options(
-        &cfg,
-        "REL_ARITH",
-        &BgpRouteConstraints::new(),
-        RoutePolicyAction::Permit,
-        Some(&target),
-        &rel_opts,
-    )
-    .expect("relative arithmetic witness");
+    let w_rel = search_pol(&cfg, "REL_ARITH", Some(&target), &rel_opts).expect("rel arithmetic");
     let out_rel = w_rel.output_route.expect("out");
     assert_eq!(
         out_rel.local_preference,
@@ -3485,11 +3177,9 @@ fn run_minesweeper_wave3_suite_check(_scenario_name: &str) {
     );
     assert_eq!(out_rel.med, w_rel.input_route.med - 20);
     assert!(
-        search_route_policy_with_options(
+        search_pol(
             &cfg,
             "REL_ARITH",
-            &BgpRouteConstraints::new(),
-            RoutePolicyAction::Permit,
             Some(&BgpRouteConstraints::new().with_local_preference(0..=49)),
             &rel_opts,
         )
@@ -4528,91 +4218,61 @@ fn run_dataplane_fib_arena_bdd_invariants_check(_scenario_name: &str) {
     assert!(!empty_fib.has_ecmp());
     assert!(!empty_fib.has_ipv6_entries());
 
-    let rich_ios_cfg = concat!(
-        "hostname fib-r1\n",
-        "vrf definition TENANT_B\n",
-        " address-family ipv4\n",
-        " exit-address-family\n",
-        "interface GigabitEthernet0/0\n",
-        " ip address 10.0.0.1 255.255.255.0\n",
-        " ipv6 address 2001:db8:1::1/64\n",
-        " no shutdown\n",
-        "interface GigabitEthernet0/1\n",
-        " ip address 10.0.1.1 255.255.255.0\n",
-        " ipv6 address 2001:db8:2::1/64\n",
-        " no shutdown\n",
-        "ip route 10.10.0.0 255.255.0.0 10.0.0.2\n",
-        "ip route 198.51.100.0 255.255.255.0 10.10.0.5\n",
-        "ip route 203.0.113.0 255.255.255.0 192.168.250.1\n",
-        "ip route 172.16.0.0 255.255.0.0 GigabitEthernet0/0 10.0.0.2\n",
-        "ip route 172.16.0.0 255.255.0.0 GigabitEthernet0/1 10.0.1.2\n",
-        "ip route 192.0.2.0 255.255.255.0 Null0\n",
-        "ipv6 route 2001:db8:10::/48 2001:db8:1::2\n",
-        "ipv6 route 2001:db8:20::/48 2001:db8:10::5\n",
-        "ipv6 route 2001:db8:30::/48 2001:db8:1::2\n",
-        "ipv6 route 2001:db8:30::/48 2001:db8:2::2\n",
-        "ipv6 route 2001:db8:dead::/48 Null0\n",
-    );
-    let rich_tree = Tree::from_str(Platform::CiscoIos, rich_ios_cfg).expect("rich tree");
-    let rich_ndc = lower_tree(&rich_tree).expect("rich ndc");
+    let rich_ios_cfg = "hostname fib-r1\nvrf definition TENANT_B\n address-family ipv4\n exit-address-family\n\
+         interface GigabitEthernet0/0\n ip address 10.0.0.1 255.255.255.0\n ipv6 address 2001:db8:1::1/64\n no shutdown\n\
+         interface GigabitEthernet0/1\n ip address 10.0.1.1 255.255.255.0\n ipv6 address 2001:db8:2::1/64\n no shutdown\n\
+         ip route 10.10.0.0 255.255.0.0 10.0.0.2\nip route 198.51.100.0 255.255.255.0 10.10.0.5\n\
+         ip route 203.0.113.0 255.255.255.0 192.168.250.1\nip route 172.16.0.0 255.255.0.0 GigabitEthernet0/0 10.0.0.2\n\
+         ip route 172.16.0.0 255.255.0.0 GigabitEthernet0/1 10.0.1.2\nip route 192.0.2.0 255.255.255.0 Null0\n\
+         ipv6 route 2001:db8:10::/48 2001:db8:1::2\nipv6 route 2001:db8:20::/48 2001:db8:10::5\n\
+         ipv6 route 2001:db8:30::/48 2001:db8:1::2\nipv6 route 2001:db8:30::/48 2001:db8:2::2\nipv6 route 2001:db8:dead::/48 Null0\n";
+    let rich_ndc = parse_ios(rich_ios_cfg);
     let dev_ribs = compute_device_ribs(&rich_ndc.neutral);
     let rib = dev_ribs.get("default").expect("default vrf rib");
     assert!(!rib.is_empty());
     assert_ne!(*rib, empty_rib);
 
-    let conn_v4: IpPrefix = "10.0.0.0/24".parse().expect("conn v4");
-    let conn_v6: IpPrefix = "2001:db8:1::/64".parse().expect("conn v6");
-    let direct_v4: IpPrefix = "10.10.0.0/16".parse().expect("direct v4");
-    let ecmp_v4: IpPrefix = "172.16.0.0/16".parse().expect("ecmp v4");
+    let (conn_v4, conn_v6, direct_v4, ecmp_v4) = (
+        pfx("10.0.0.0/24"),
+        pfx("2001:db8:1::/64"),
+        pfx("10.10.0.0/16"),
+        pfx("172.16.0.0/16"),
+    );
 
-    assert!(
-        rib.longest_prefix_match(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1)))
-            .is_some()
+    assert!(rib.longest_prefix_match(v4_ip(198, 51, 100, 1)).is_some());
+    assert!(rib.longest_prefix_match(ip("2001:db8:20::1")).is_some());
+    let mk_rib_route =
+        |prefix: &str, proto: RouteProtocol, ad: u8, metric: u32, nh: &str| RibRoute {
+            prefix: pfx(prefix),
+            protocol: proto,
+            admin_distance: ad,
+            metric,
+            next_hop: RibNextHop::Ip { address: ip(nh) },
+            tag: None,
+        };
+    let rec_route_v4 = mk_rib_route("198.51.100.0/24", RouteProtocol::Ebgp, 20, 10, "10.10.0.5");
+    let unres_route_v4 = mk_rib_route(
+        "203.0.113.0/24",
+        RouteProtocol::Static,
+        1,
+        0,
+        "192.168.250.1",
+    );
+    let rec_route_v6 = mk_rib_route(
+        "2001:db8:20::/48",
+        RouteProtocol::Ebgp,
+        20,
+        10,
+        "2001:db8:10::5",
     );
     assert!(
-        rib.longest_prefix_match(IpAddr::V6("2001:db8:20::1".parse().expect("v6 lpm")))
-            .is_some()
-    );
-    let rec_route_v4 = RibRoute {
-        prefix: "198.51.100.0/24".parse().expect("rec v4"),
-        protocol: RouteProtocol::Ebgp,
-        admin_distance: 20,
-        metric: 10,
-        next_hop: RibNextHop::Ip {
-            address: IpAddr::V4(Ipv4Addr::new(10, 10, 0, 5)),
-        },
-        tag: None,
-    };
-    let unres_route_v4 = RibRoute {
-        prefix: "203.0.113.0/24".parse().expect("unres v4"),
-        protocol: RouteProtocol::Static,
-        admin_distance: 1,
-        metric: 0,
-        next_hop: RibNextHop::Ip {
-            address: IpAddr::V4(Ipv4Addr::new(192, 168, 250, 1)),
-        },
-        tag: None,
-    };
-    let rec_route_v6 = RibRoute {
-        prefix: "2001:db8:20::/48".parse().expect("rec v6"),
-        protocol: RouteProtocol::Ebgp,
-        admin_distance: 20,
-        metric: 10,
-        next_hop: RibNextHop::Ip {
-            address: IpAddr::V6("2001:db8:10::5".parse().expect("v6 rec nh")),
-        },
-        tag: None,
-    };
-    let res_v4 = rib.resolve_route(&rec_route_v4);
-    assert!(
-        res_v4
+        rib.resolve_route(&rec_route_v4)
             .iter()
             .any(|h| matches!(h, ResolvedNextHop::Forward { .. }))
     );
     assert!(rib.resolve_route(&unres_route_v4).is_empty());
-    let res_v6 = rib.resolve_route(&rec_route_v6);
     assert!(
-        res_v6
+        rib.resolve_route(&rec_route_v6)
             .iter()
             .any(|h| matches!(h, ResolvedNextHop::Forward { .. }))
     );
@@ -5082,6 +4742,11 @@ fn run_dataplane_fib_arena_bdd_invariants_check(_scenario_name: &str) {
     let zpi = ZonePolicyIndex::from_config(&fw_cfg);
     let mut sessions = FirewallSessionTable::new();
     assert!(sessions.is_empty());
+    let sni_ctx = |sni: &str| L7FlowContext {
+        tls_sni: Some(sni.to_string()),
+        http_host: None,
+        http_url: None,
+    };
     let fwd_dec = zpi
         .evaluate_transition(
             "fw1",
@@ -5091,11 +4756,7 @@ fn run_dataplane_fib_arena_bdd_invariants_check(_scenario_name: &str) {
             v4_flow,
             Some(&mut sessions),
             None,
-            Some(&L7FlowContext {
-                tls_sni: Some("allowed.example.com".to_string()),
-                http_host: None,
-                http_url: None,
-            }),
+            Some(&sni_ctx("allowed.example.com")),
         )
         .expect("fwd dec");
     assert_eq!(fwd_dec.action, AclAction::Permit);
@@ -5103,8 +4764,8 @@ fn run_dataplane_fib_arena_bdd_invariants_check(_scenario_name: &str) {
     assert_eq!(sessions.entries().len(), 1);
 
     // L7 webfilter block
-    let blocked_dec = zpi
-        .evaluate_transition(
+    assert_eq!(
+        zpi.evaluate_transition(
             "fw1",
             &fw_cfg,
             Some("eth1"),
@@ -5112,14 +4773,12 @@ fn run_dataplane_fib_arena_bdd_invariants_check(_scenario_name: &str) {
             v4_flow,
             None,
             None,
-            Some(&L7FlowContext {
-                tls_sni: Some("blocked.example.com".to_string()),
-                http_host: None,
-                http_url: None,
-            }),
+            Some(&sni_ctx("blocked.example.com")),
         )
-        .expect("l7 blocked dec");
-    assert_eq!(blocked_dec.action, AclAction::Deny);
+        .expect("l7 blocked dec")
+        .action,
+        AclAction::Deny
+    );
 
     // Return flow hits session table
     let ret_flow = hier_config_dataplane::firewall::build_return_flow(v4_flow);
@@ -5430,27 +5089,11 @@ fn run_core_ir_deep_invariants_check(
     //    children_eq, from_str_with_callbacks, apply_callback, get_mut,
     //    try_is_object_referenced, cisco_style_text, descendants_sorted
     // ------------------------------------------------------------------
-    let cfg_a = concat!(
-        "hostname core-r1\n",
-        "ip access-list extended ACL_REF\n",
-        " permit ip any any\n",
-        "interface GigabitEthernet0/0\n",
-        " description primary\n",
-        " ip access-group ACL_REF in\n",
-        " ip address 10.0.0.1 255.255.255.0\n",
-    );
-    let cfg_b = concat!(
-        "hostname core-r1\n",
-        "ip access-list extended ACL_REF\n",
-        " permit ip any any\n",
-        "interface GigabitEthernet0/0\n",
-        " description secondary\n",
-        " ip access-group ACL_REF in\n",
-        " ip address 10.0.0.1 255.255.255.0\n",
-    );
+    let cfg_a = "hostname core-r1\nip access-list extended ACL_REF\n permit ip any any\ninterface GigabitEthernet0/0\n description primary\n ip access-group ACL_REF in\n ip address 10.0.0.1 255.255.255.0\n";
+    let cfg_b = cfg_a.replace("primary", "secondary");
     let mut tree_a = Tree::from_str(Platform::CiscoIos, cfg_a).expect("tree_a");
     let tree_a2 = Tree::from_str(Platform::CiscoIos, cfg_a).expect("tree_a2");
-    let tree_b = Tree::from_str(Platform::CiscoIos, cfg_b).expect("tree_b");
+    let tree_b = Tree::from_str(Platform::CiscoIos, &cfg_b).expect("tree_b");
 
     let root_a = tree_a.root;
     let root_a2 = tree_a2.root;
@@ -5840,46 +5483,16 @@ fn run_core_ir_deep_invariants_check(
     // ------------------------------------------------------------------
     let pan_active_json = serde_json::json!({
         "ha_role": "active",
-        "device_groups": {
-            "Shared": {
-                "addresses": [{ "name": "corp-v4", "ip_netmask": "10.0.0.0/8" }],
-                "pre_rules": [{
-                    "name": "allow-https",
-                    "from_zones": ["trust"],
-                    "to_zones": ["untrust"],
-                    "source_addresses": ["corp-v4"],
-                    "destination_addresses": ["any"],
-                    "services": ["tcp/443"],
-                    "action": "allow"
-                }]
-            }
-        },
-        "devices": {
-            "pa-ha-1": {
-                "device_group": "Shared",
-                "zones": ["trust", "untrust"],
-                "vsys": {
-                    "vsys1": {
-                        "device_group": "Shared",
-                        "zones": ["trust", "untrust"]
-                    }
-                }
-            }
-        }
+        "device_groups": { "Shared": {
+            "addresses": [{ "name": "corp-v4", "ip_netmask": "10.0.0.0/8" }],
+            "pre_rules": [{ "name": "allow-https", "from_zones": ["trust"], "to_zones": ["untrust"], "source_addresses": ["corp-v4"], "destination_addresses": ["any"], "services": ["tcp/443"], "action": "allow" }]
+        }},
+        "devices": { "pa-ha-1": { "device_group": "Shared", "zones": ["trust", "untrust"], "vsys": { "vsys1": { "device_group": "Shared", "zones": ["trust", "untrust"] } } } }
     });
     let pan_passive_json = serde_json::json!({
         "ha_role": "passive",
-        "device_groups": {
-            "Shared": {
-                "addresses": [{ "name": "backup-v4", "ip_netmask": "10.20.0.0/16" }]
-            }
-        },
-        "devices": {
-            "pa-ha-1": {
-                "device_group": "Shared",
-                "zones": ["trust", "untrust"]
-            }
-        }
+        "device_groups": { "Shared": { "addresses": [{ "name": "backup-v4", "ip_netmask": "10.20.0.0/16" }] } },
+        "devices": { "pa-ha-1": { "device_group": "Shared", "zones": ["trust", "untrust"] } }
     });
     let pan_active =
         parse_panorama_export_json(&pan_active_json.to_string()).expect("parse active panorama");
@@ -5906,19 +5519,9 @@ fn run_core_ir_deep_invariants_check(
             .expect("flatten ha pair");
     assert!(ha_devices.contains_key("pa-ha-1"));
 
-    let v4_ipt = concat!(
-        "*filter\n",
-        ":INPUT DROP [0:0]\n",
-        "-A INPUT -s 10.0.0.0/8 -p tcp --dport 443 -j ACCEPT\n",
-        "COMMIT\n",
-    );
-    let v6_ipt = concat!(
-        "*filter\n",
-        ":INPUT DROP [0:0]\n",
-        "-A INPUT -s 2001:db8::/32 -p tcp --dport 443 -j ACCEPT\n",
-        "-A INPUT -p icmpv6 --icmpv6-type 128 -j ACCEPT\n",
-        "COMMIT\n",
-    );
+    let v4_ipt =
+        "*filter\n:INPUT DROP [0:0]\n-A INPUT -s 10.0.0.0/8 -p tcp --dport 443 -j ACCEPT\nCOMMIT\n";
+    let v6_ipt = "*filter\n:INPUT DROP [0:0]\n-A INPUT -s 2001:db8::/32 -p tcp --dport 443 -j ACCEPT\n-A INPUT -p icmpv6 --icmpv6-type 128 -j ACCEPT\nCOMMIT\n";
     let dual_cfg =
         hier_config_codecs::linux_codecs::parse_linux_dual_stack_iptables(v4_ipt, v6_ipt)
             .expect("dual stack");
@@ -6729,28 +6332,20 @@ fn test_policy_path_resiliency_symmetry_api_invariants() {
     assert_eq!(udp_tuple.format_src(), "10.1.0.10:50000");
     assert_eq!(icmp_tuple.format_src(), "10.1.0.10");
     assert_eq!(icmp_tuple.format_dst(), "172.16.10.50");
-    for tuple in [tcp_tuple, udp_tuple, icmp_tuple, other_tuple] {
-        assert!(!format!("{tuple}").is_empty());
-    }
-    for action in [
+    assert_non_empty_display([tcp_tuple, udp_tuple, icmp_tuple, other_tuple]);
+    assert_display_eq_as_str!([
         PolicyHopAction::Permit,
         PolicyHopAction::SessionPermit,
         PolicyHopAction::Deny,
         PolicyHopAction::Skipped,
-    ] {
-        assert_eq!(format!("{action}"), action.as_str());
-    }
-
-    // Resiliency & Control-Plane Security Display/as_str invariants.
-    for sev in [
+    ]);
+    assert_display_eq_as_str!([
         FindingSeverity::Critical,
         FindingSeverity::High,
         FindingSeverity::Medium,
         FindingSeverity::Low,
-    ] {
-        assert_eq!(format!("{sev}"), sev.as_str());
-    }
-    for kind in [
+    ]);
+    assert_display_eq_as_str!([
         ResiliencyIssueKind::SinglePointOfFailure,
         ResiliencyIssueKind::MlagOrphanPort,
         ResiliencyIssueKind::UntrackedStaticRoute,
@@ -6758,19 +6353,15 @@ fn test_policy_path_resiliency_symmetry_api_invariants() {
         ResiliencyIssueKind::AsymmetricStatefulFailover,
         ResiliencyIssueKind::RecoveryTimerViolation,
         ResiliencyIssueKind::PostFailoverCapacityViolation,
-    ] {
-        assert_eq!(format!("{kind}"), kind.as_str());
-    }
-    for kind in [
+    ]);
+    assert_display_eq_as_str!([
         ControlPlaneSecurityKind::MissingBgpMaxPrefix,
         ControlPlaneSecurityKind::MissingBgpAuth,
         ControlPlaneSecurityKind::MismatchedBgpAuth,
         ControlPlaneSecurityKind::MissingEbgpImportPolicy,
         ControlPlaneSecurityKind::MissingEbgpExportPolicy,
         ControlPlaneSecurityKind::MissingControlPlanePolicy,
-    ] {
-        assert_eq!(format!("{kind}"), kind.as_str());
-    }
+    ]);
     for sc in [
         RouteLeakScenario::DefaultRouteLeak,
         RouteLeakScenario::rfc1918_default(),

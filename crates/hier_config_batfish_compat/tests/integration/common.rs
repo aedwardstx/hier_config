@@ -6,7 +6,24 @@ use std::path::{Path, PathBuf};
 
 use hier_config_batfish_compat::{BatfishSnapshotLoader, LoadedSnapshot};
 use hier_config_dataplane::{Dataplane, Flow, RouteProtocol, TcpFlags};
-use hier_config_ir::IpPrefix;
+use hier_config_ir::{DEFAULT_VRF, IpPrefix};
+
+pub(crate) const BF_RES: &str = "projects/batfish/src/test/resources/org/batfish";
+pub(crate) const AIO_RES: &str = "projects/allinone/src/test/resources/org/batfish";
+
+macro_rules! require_corpus {
+    ($name:expr) => {
+        crate::common::require_corpus!($name, None)
+    };
+    ($name:expr, $sub:expr) => {{
+        let Some(corpus) = crate::common::find_corpus_with_subdir($sub) else {
+            eprintln!("skipping {}: corpus not found", $name);
+            return;
+        };
+        corpus
+    }};
+}
+pub(crate) use require_corpus;
 
 pub(crate) fn is_readable_dir(path: &Path) -> bool {
     path.is_dir() && fs::read_dir(path).is_ok()
@@ -110,6 +127,14 @@ pub(crate) fn assert_no_rib(dp: &Dataplane, node: &str, vrf: &str, prefix_str: &
         !has_rib_route(dp, node, vrf, prefix_str),
         "{node} ({vrf}) unexpectedly has route {prefix_str}"
     );
+}
+
+pub(crate) fn rib_p(dp: &Dataplane, node: &str, pfx: &str, proto: RouteProtocol) {
+    assert_rib_proto(dp, node, DEFAULT_VRF, pfx, proto);
+}
+
+pub(crate) fn no_rib(dp: &Dataplane, node: &str, pfx: &str) {
+    assert_no_rib(dp, node, DEFAULT_VRF, pfx);
 }
 
 pub(crate) fn p4(s: &str) -> Ipv4Addr {

@@ -13,10 +13,9 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::net::Ipv4Addr;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
-use crate::common::{aws_dataplane, icmp_echo as icmp_flow};
+use crate::common::{aws_dataplane, icmp_echo as icmp_flow, ip4};
 use hier_config_dataplane::{
     Dataplane, FlowDisposition, RouteProtocol, StartLocation, TracerouteEngine,
 };
@@ -63,41 +62,25 @@ const EXAMPLE_AWS_FIXTURE_JSON: &str = r#"{
   ]
 }"#;
 
-fn is_readable_aws_corpus(root: &Path) -> bool {
-    fs::read_dir(root.join("tests/aws")).is_ok()
-}
-
 fn find_upstream_batfish_corpus() -> Option<PathBuf> {
+    let ok = |p: PathBuf| fs::read_dir(p.join("tests/aws")).is_ok().then_some(p);
     if let Ok(env_path) = std::env::var("BATFISH_CORPUS_DIR") {
-        let p = PathBuf::from(env_path);
-        return is_readable_aws_corpus(&p).then_some(p);
+        return ok(PathBuf::from(env_path));
     }
-    let workspace_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../..")
         .canonicalize()
         .ok()?;
-    let direct = workspace_root.join(".cache/batfish-corpus");
-    if is_readable_aws_corpus(&direct) {
-        return Some(direct);
-    }
-    let dot_git = workspace_root.join(".git");
-    if dot_git.is_file()
-        && let Ok(content) = fs::read_to_string(&dot_git)
-        && let Some(gitdir) = content.trim().strip_prefix("gitdir:").map(str::trim)
-    {
-        let gitdir_path = PathBuf::from(gitdir);
-        if let Some(main_repo) = gitdir_path
-            .parent()
-            .and_then(Path::parent)
-            .and_then(Path::parent)
-        {
-            let candidate = main_repo.join(".cache/batfish-corpus");
-            if is_readable_aws_corpus(&candidate) {
-                return Some(candidate);
-            }
-        }
-    }
-    None
+    ok(root.join(".cache/batfish-corpus")).or_else(|| {
+        let content = fs::read_to_string(root.join(".git")).ok()?;
+        let gitdir = content.trim().strip_prefix("gitdir:")?.trim();
+        let main = PathBuf::from(gitdir)
+            .parent()?
+            .parent()?
+            .parent()?
+            .to_path_buf();
+        ok(main.join(".cache/batfish-corpus"))
+    })
 }
 
 fn build_example_aws_snapshot() -> (NetworkSnapshot, Dataplane) {
@@ -131,84 +114,62 @@ struct GoldenAwsTopology {
 }
 
 fn extract_golden_topology(golden: &Value) -> GoldenAwsTopology {
-    let aggregates = golden
-        .get("aggregates")
-        .and_then(Value::as_array)
-        .expect("aggregates array");
     let mut vpc_subnets: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     let mut subnet_hosts: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
 
-    for agg in aggregates {
-        let agg_type = agg.get("type").and_then(Value::as_str).unwrap_or("");
-        let name = agg.get("name").and_then(Value::as_str).unwrap_or("");
-        let contents = agg
-            .get("contents")
-            .and_then(Value::as_array)
-            .map_or(&[][..], Vec::as_slice);
-
+    for agg in golden["aggregates"].as_array().expect("aggregates array") {
+        let (agg_type, name) = (
+            agg["type"].as_str().unwrap_or(""),
+            agg["name"].as_str().unwrap_or(""),
+        );
+        let contents = agg["contents"].as_array().map_or(&[][..], Vec::as_slice);
         if agg_type == "VNET" {
-            let entry = vpc_subnets.entry(name.to_string()).or_default();
-            for item in contents {
-                if let Some(sub) = item
-                    .as_str()
-                    .and_then(|s| s.strip_prefix("aggregate-subnet-"))
-                {
-                    entry.insert(format!("subnet-{sub}"));
-                }
-            }
+            vpc_subnets.entry(name.into()).or_default().extend(
+                contents
+                    .iter()
+                    .filter_map(|v| v.as_str()?.strip_prefix("aggregate-subnet-"))
+                    .map(|s| format!("subnet-{s}")),
+            );
         } else if agg_type == "SUBNET" {
-            let entry = subnet_hosts.entry(name.to_string()).or_default();
             let self_node = format!("node-{name}");
-            for item in contents {
-                if let Some(s) = item.as_str()
-                    && s != self_node
-                    && let Some(host) = s.strip_prefix("node-")
-                {
-                    entry.insert(host.to_string());
-                }
-            }
+            subnet_hosts.entry(name.into()).or_default().extend(
+                contents
+                    .iter()
+                    .filter_map(|v| v.as_str())
+                    .filter(|&s| s != self_node)
+                    .filter_map(|s| s.strip_prefix("node-"))
+                    .map(str::to_string),
+            );
         }
     }
 
-    let nodes = golden
-        .get("nodes")
-        .and_then(Value::as_array)
-        .expect("nodes array");
+    let nodes = golden["nodes"].as_array().expect("nodes array");
     let igws = nodes
         .iter()
-        .filter_map(|n| n.get("name").and_then(Value::as_str))
-        .filter(|name| name.starts_with("igw-"))
-        .map(ToOwned::to_owned)
+        .filter_map(|n| n["name"].as_str())
+        .filter(|s| s.starts_with("igw-"))
+        .map(str::to_string)
         .collect();
     let hosts = nodes
         .iter()
-        .filter(|n| n.get("type").and_then(Value::as_str) == Some("HOST"))
-        .filter_map(|n| n.get("name").and_then(Value::as_str))
-        .map(ToOwned::to_owned)
+        .filter(|n| n["type"].as_str() == Some("HOST"))
+        .filter_map(|n| n["name"].as_str())
+        .map(str::to_string)
         .collect();
-
-    let links = golden
-        .get("links")
-        .and_then(Value::as_array)
-        .expect("links array");
-    let mut vpc_igw_pairs: BTreeSet<(String, String)> = BTreeSet::new();
-    for link in links {
-        if let (Some(src), Some(dst)) = (
-            link.get("srcId").and_then(Value::as_str),
-            link.get("dstId").and_then(Value::as_str),
-        ) && let Some(rest) = src.strip_prefix("interface-node-")
-            && rest.starts_with("vpc-")
-            && dst.starts_with("interface-node-igw-")
-        {
-            let parts: Vec<&str> = rest.split('-').collect();
-            if parts.len() >= 4 {
-                vpc_igw_pairs.insert((
-                    format!("{}-{}", parts[0], parts[1]),
-                    format!("{}-{}", parts[2], parts[3]),
-                ));
-            }
-        }
-    }
+    let vpc_igw_pairs = golden["links"]
+        .as_array()
+        .expect("links array")
+        .iter()
+        .filter_map(|l| {
+            let rest = l["srcId"].as_str()?.strip_prefix("interface-node-")?;
+            (rest.starts_with("vpc-") && l["dstId"].as_str()?.starts_with("interface-node-igw-"))
+                .then(|| {
+                    let p: Vec<&str> = rest.split('-').collect();
+                    (p.len() >= 4)
+                        .then(|| (format!("{}-{}", p[0], p[1]), format!("{}-{}", p[2], p[3])))
+                })?
+        })
+        .collect();
 
     GoldenAwsTopology {
         vpc_subnets,
@@ -356,10 +317,7 @@ fn test_aws_example_dataplane_forwarding_and_reachability() {
     let engine = TracerouteEngine::new(&dp);
     let rds = StartLocation::node_vrf("test-rds", DEFAULT_VRF);
 
-    let inter_subnet = engine.trace(
-        &rds,
-        icmp_flow(Ipv4Addr::new(192, 168, 1, 3), Ipv4Addr::new(192, 168, 2, 2)),
-    );
+    let inter_subnet = engine.trace(&rds, icmp_flow(ip4(192, 168, 1, 3), ip4(192, 168, 2, 2)));
     assert!(
         inter_subnet
             .iter()
@@ -371,10 +329,7 @@ fn test_aws_example_dataplane_forwarding_and_reachability() {
             .any(|t| t.hops.iter().any(|h| h.node == "vpc-b390fad5"))
     );
 
-    let egress = engine.trace(
-        &rds,
-        icmp_flow(Ipv4Addr::new(192, 168, 1, 3), Ipv4Addr::new(8, 8, 8, 8)),
-    );
+    let egress = engine.trace(&rds, icmp_flow(ip4(192, 168, 1, 3), ip4(8, 8, 8, 8)));
     assert!(
         egress
             .iter()

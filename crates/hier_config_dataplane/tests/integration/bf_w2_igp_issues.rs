@@ -547,25 +547,9 @@ fn bf_1946_eigrp_k1_to_k6_composite_metric_and_neighbor_mismatch() {
 
 #[test]
 fn bf_936_8315_8312_6336_6337_6070_6071_cli_to_dataplane_e2e_fixes() {
-    let rip_r1 = "\
-hostname r1
-interface GigabitEthernet0/0
- ip address 10.1.12.1 255.255.255.252
-ip route 198.51.100.0 255.255.255.0 Null0
-router rip
- version 2
- network 10.0.0.0
- redistribute static
- default-metric 5
-";
-    let rip_r2 = "\
-hostname r2
-interface GigabitEthernet0/0
- ip address 10.1.12.2 255.255.255.252
-router rip
- version 2
- network 10.0.0.0
-";
+    let rip_r1 = "hostname r1\ninterface GigabitEthernet0/0\n ip address 10.1.12.1 255.255.255.252\n\
+        ip route 198.51.100.0 255.255.255.0 Null0\nrouter rip\n version 2\n network 10.0.0.0\n redistribute static\n default-metric 5\n";
+    let rip_r2 = "hostname r2\ninterface GigabitEthernet0/0\n ip address 10.1.12.2 255.255.255.252\nrouter rip\n version 2\n network 10.0.0.0\n";
     let r1_dev = parse_device(Platform::CiscoIos, rip_r1);
     assert_eq!(
         r1_dev.neutral.routing.rip_processes[0].default_metric,
@@ -585,70 +569,47 @@ router rip
     ]);
     assert_rib_proto_metric(&rip_dp, "r2", "198.51.100.0/24", RouteProtocol::Rip, 5);
 
-    let eigrp_r1 = "\
-hostname e1
-interface Loopback0
- ip address 10.50.1.1 255.255.255.0
-interface GigabitEthernet0/0
- ip address 192.0.2.1 255.255.255.252
-router eigrp 100
- network 10.50.1.0 0.0.0.255
- network 192.0.2.0 0.0.0.3
- auto-summary
- metric weights 0 1 0 1 0 0 2
- metric rib-scale 128
-";
-    let eigrp_r2 = "\
-hostname e2
-interface GigabitEthernet0/0
- ip address 192.0.2.2 255.255.255.252
-router eigrp 100
- network 192.0.2.0 0.0.0.3
- metric weights 0 1 0 1 0 0 2
- metric rib-scale 128
-";
-    let e1_dev = parse_device(Platform::CiscoIos, eigrp_r1);
-    let e2_dev = parse_device(Platform::CiscoIos, eigrp_r2);
-    assert_eq!(
-        e1_dev.neutral.routing.eigrp_processes[0].rib_scale,
-        Some(128)
+    let eigrp_r1 = "hostname e1\ninterface Loopback0\n ip address 10.50.1.1 255.255.255.0\n\
+        interface GigabitEthernet0/0\n ip address 192.0.2.1 255.255.255.252\n\
+        router eigrp 100\n network 10.50.1.0 0.0.0.255\n network 192.0.2.0 0.0.0.3\n auto-summary\n metric weights 0 1 0 1 0 0 2\n metric rib-scale 128\n";
+    let eigrp_r2 = "hostname e2\ninterface GigabitEthernet0/0\n ip address 192.0.2.2 255.255.255.252\n\
+        router eigrp 100\n network 192.0.2.0 0.0.0.3\n metric weights 0 1 0 1 0 0 2\n metric rib-scale 128\n";
+    let (e1_dev, e2_dev) = (
+        parse_device(Platform::CiscoIos, eigrp_r1),
+        parse_device(Platform::CiscoIos, eigrp_r2),
     );
-    assert!(e1_dev.neutral.routing.eigrp_processes[0].auto_summary);
-    assert_eq!(e1_dev.neutral.routing.eigrp_processes[0].k_values.k6, 2);
+    let ep = &e1_dev.neutral.routing.eigrp_processes[0];
+    assert_eq!(
+        (ep.rib_scale, ep.auto_summary, ep.k_values.k6),
+        (Some(128), true, 2)
+    );
     let eigrp_dp = dataplane_from_devices([("e1", e1_dev), ("e2", e2_dev)]);
     assert_eq!(
         rib_routes(&eigrp_dp, "e2", "10.0.0.0/8")[0].metric,
         eigrp_composite_metric(1_000_000, 20, EigrpKValues::default()) / 128
     );
 
-    let ospf_cfg = "\
-hostname o1
-interface GigabitEthernet0/0
- ip address 10.0.12.1 255.255.255.252
- ip ospf network non-broadcast
- ip ospf priority 0
-interface GigabitEthernet0/1
- ip address 192.0.2.1 255.255.255.0
-router ospf 1
- network 10.0.12.0 0.0.0.3 area 0
- default-metric 55
- redistribute connected
- max-metric router-lsa include-stub summary-lsa 16711680
-";
+    let ospf_cfg = "hostname o1\ninterface GigabitEthernet0/0\n ip address 10.0.12.1 255.255.255.252\n ip ospf network non-broadcast\n ip ospf priority 0\n\
+        interface GigabitEthernet0/1\n ip address 192.0.2.1 255.255.255.0\n\
+        router ospf 1\n network 10.0.12.0 0.0.0.3 area 0\n default-metric 55\n redistribute connected\n max-metric router-lsa include-stub summary-lsa 16711680\n";
     let o1_dev = parse_device(Platform::CiscoIos, ospf_cfg);
     let adv = o1_dev
         .neutral
         .ospf_advanced_for(DEFAULT_VRF, "1")
         .expect("ospf advanced");
-    assert_eq!(adv.default_metric, Some(55));
-    assert_eq!(adv.ospf_priority.get("GigabitEthernet0/0"), Some(&0));
+    assert_eq!(
+        (
+            adv.default_metric,
+            adv.ospf_priority.get("GigabitEthernet0/0"),
+            adv.max_metric_summary_lsa
+        ),
+        (Some(55), Some(&0), Some(16_711_680))
+    );
     assert!(
         adv.ospf_non_broadcast_interfaces
             .contains("GigabitEthernet0/0")
     );
-    assert!(adv.max_metric_router_lsa);
-    assert!(adv.max_metric_include_stub);
-    assert_eq!(adv.max_metric_summary_lsa, Some(16_711_680));
+    assert!(adv.max_metric_router_lsa && adv.max_metric_include_stub);
     let o1_re = parse_device(
         Platform::CiscoIos,
         &render_platform(&o1_dev, Platform::CiscoIos),

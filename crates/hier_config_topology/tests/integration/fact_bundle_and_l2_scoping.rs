@@ -314,29 +314,28 @@ fn operational_fact_bundle_arp_mac_correlation_prefers_edge_ports() {
     );
 
     let expected: BTreeSet<EndpointLocation> = [
-        EndpointLocation {
-            ip: IpAddr::V4(Ipv4Addr::new(203, 0, 113, 50)),
-            mac: "aa:bb:cc:dd:ee:ff".to_string(),
-            vlan: Some(10),
-            device: "sw1".to_string(),
-            interface: "GigabitEthernet1/0/12".to_string(),
-        },
-        EndpointLocation {
-            ip: IpAddr::V6("2001:db8:10::50".parse::<Ipv6Addr>().expect("valid v6")),
-            mac: "aa:bb:cc:dd:ee:ff".to_string(),
-            vlan: Some(10),
-            device: "sw1".to_string(),
-            interface: "GigabitEthernet1/0/12".to_string(),
-        },
-        EndpointLocation {
-            ip: IpAddr::V4(Ipv4Addr::new(203, 0, 113, 99)),
-            mac: "00:53:00:aa:bb:cc".to_string(),
-            vlan: Some(10),
-            device: "sw2".to_string(),
-            interface: "Vlan10".to_string(),
-        },
+        (
+            IpAddr::V4(Ipv4Addr::new(203, 0, 113, 50)),
+            "aa:bb:cc:dd:ee:ff",
+            "sw1",
+            "GigabitEthernet1/0/12",
+        ),
+        (v6_50, "aa:bb:cc:dd:ee:ff", "sw1", "GigabitEthernet1/0/12"),
+        (
+            IpAddr::V4(Ipv4Addr::new(203, 0, 113, 99)),
+            "00:53:00:aa:bb:cc",
+            "sw2",
+            "Vlan10",
+        ),
     ]
     .into_iter()
+    .map(|(ip, mac, device, interface)| EndpointLocation {
+        ip,
+        mac: mac.into(),
+        vlan: Some(10),
+        device: device.into(),
+        interface: interface.into(),
+    })
     .collect();
     let actual: BTreeSet<EndpointLocation> =
         snapshot.endpoint_locations().iter().cloned().collect();
@@ -346,24 +345,18 @@ fn operational_fact_bundle_arp_mac_correlation_prefers_edge_ports() {
 
 #[test]
 fn apply_fact_bundle_respects_apply_oper_status_false_and_preserves_none_layer1() {
-    let sw1 = device_with_interfaces(
-        "sw1",
-        [
-            trunk_iface("GigabitEthernet1/0/1", Some(10), &[10]),
-            svi_iface("Vlan10", "192.0.2.1/24"),
-        ],
-    );
-    let sw2 = device_with_interfaces(
-        "sw2",
-        [
-            trunk_iface("GigabitEthernet1/0/1", Some(10), &[10]),
-            svi_iface("Vlan10", "192.0.2.2/24"),
-        ],
-    );
-
+    let mk_sw = |name, ip| {
+        device_with_interfaces(
+            name,
+            [
+                trunk_iface("GigabitEthernet1/0/1", Some(10), &[10]),
+                svi_iface("Vlan10", ip),
+            ],
+        )
+    };
     let mut sw1_facts = DeviceFactBundle::default();
     sw1_facts.interface_status.push(InterfaceOperStatus {
-        interface: "Gi1/0/1".to_string(),
+        interface: "Gi1/0/1".into(),
         oper_up: false,
         admin_up: true,
         speed_mbps: None,
@@ -373,28 +366,23 @@ fn apply_fact_bundle_respects_apply_oper_status_false_and_preserves_none_layer1(
         .with_apply_oper_status(false)
         .with_device("sw1", sw1_facts);
 
-    let mut snapshot = NetworkSnapshot::new()
-        .with_device("sw1", sw1)
-        .with_device("sw2", sw2);
-
+    let mut snapshot = snap_devs([
+        ("sw1", mk_sw("sw1", "192.0.2.1/24")),
+        ("sw2", mk_sw("sw2", "192.0.2.2/24")),
+    ]);
     let report = snapshot.apply_fact_bundle(&bundle);
     assert_eq!(report.interfaces_marked_down, 0);
     assert!(
         snapshot
-            .interface(&NodeInterface::new("sw1", "GigabitEthernet1/0/1"))
-            .expect("iface exists")
+            .interface(&ni("sw1", "GigabitEthernet1/0/1"))
+            .expect("iface")
             .is_enabled()
     );
 
-    // Without L1 links, layer1 remains None, layer2 has no inter-device edges,
-    // and layer3 preserves global shared-subnet inference.
     let topo = snapshot.synthesize();
     assert!(topo.layer1.is_none());
     assert!(topo.layer2.is_empty());
-    assert!(topo.layer3.contains_endpoints(
-        &NodeInterface::new("sw1", "Vlan10"),
-        &NodeInterface::new("sw2", "Vlan10"),
-    ));
+    assert_l3_edge(&topo.layer3, ("sw1", "Vlan10"), ("sw2", "Vlan10"), true);
 }
 
 #[test]

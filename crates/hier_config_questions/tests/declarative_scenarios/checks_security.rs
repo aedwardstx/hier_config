@@ -516,43 +516,34 @@ pub(crate) fn run_audit_suite_check(
             let default_name = format!("{kind}_{idx}");
             let name = param_str(item, "name").unwrap_or(&default_name);
             let headers = item.get("headers").map(parse_header_constraint);
+            let req_src_dst = || {
+                (
+                    parse_endpoint_selector(item.get("src").expect("assertion requires 'src'")),
+                    parse_endpoint_selector(item.get("dst").expect("assertion requires 'dst'")),
+                )
+            };
+            let req_devs = || {
+                (
+                    param_str(item, "device_a").expect("assertion requires device_a"),
+                    param_str(item, "device_b").expect("assertion requires device_b"),
+                )
+            };
             match kind.trim().to_ascii_lowercase().as_str() {
                 "network_can_reach" | "require_reachability" => {
-                    let src = parse_endpoint_selector(
-                        item.get("src")
-                            .expect("require_reachability assertion requires 'src'"),
-                    );
-                    let dst = parse_endpoint_selector(
-                        item.get("dst")
-                            .expect("require_reachability assertion requires 'dst'"),
-                    );
+                    let (src, dst) = req_src_dst();
                     let require_all = param_bool(item, "require_all_headers").unwrap_or(false);
                     suite = suite.assert_network_can_reach(name, src, dst, headers, require_all);
                 }
                 "network_cannot_reach" | "forbid_reachability" => {
-                    let src = parse_endpoint_selector(
-                        item.get("src")
-                            .expect("forbid_reachability assertion requires 'src'"),
-                    );
-                    let dst = parse_endpoint_selector(
-                        item.get("dst")
-                            .expect("forbid_reachability assertion requires 'dst'"),
-                    );
+                    let (src, dst) = req_src_dst();
                     suite = suite.assert_network_cannot_reach(name, src, dst, headers);
                 }
                 "require_vrf_isolation" => {
-                    let node_a = item
-                        .get("node_a")
-                        .or_else(|| item.get("device_a"))
-                        .and_then(|v| v.as_str())
+                    let node_a = param_str_or(item, "node_a", "device_a")
                         .expect("require_vrf_isolation requires node_a/device_a");
                     let vrf_a =
                         param_str(item, "vrf_a").expect("require_vrf_isolation requires vrf_a");
-                    let node_b = item
-                        .get("node_b")
-                        .or_else(|| item.get("device_b"))
-                        .and_then(|v| v.as_str())
-                        .unwrap_or(node_a);
+                    let node_b = param_str_or(item, "node_b", "device_b").unwrap_or(node_a);
                     let vrf_b =
                         param_str(item, "vrf_b").expect("require_vrf_isolation requires vrf_b");
                     suite = suite.assert_network_cannot_reach(
@@ -563,31 +554,28 @@ pub(crate) fn run_audit_suite_check(
                     );
                 }
                 "bgp_adjacency" => {
-                    let a = param_str(item, "device_a").expect("bgp_adjacency requires device_a");
-                    let b = param_str(item, "device_b").expect("bgp_adjacency requires device_b");
+                    let (a, b) = req_devs();
                     let as_pair = item.get("expected_as_pair").and_then(|v| {
                         let arr = v.as_array()?;
-                        let a_as = u32::try_from(arr.first()?.as_u64()?).ok()?;
-                        let b_as = u32::try_from(arr.get(1)?.as_u64()?).ok()?;
-                        Some((a_as, b_as))
+                        Some((
+                            u32::try_from(arr.first()?.as_u64()?).ok()?,
+                            u32::try_from(arr.get(1)?.as_u64()?).ok()?,
+                        ))
                     });
                     suite = suite.assert_bgp_adjacency(name, a, b, as_pair);
                 }
                 "ospf_adjacency" => {
-                    let a = param_str(item, "device_a").expect("ospf_adjacency requires device_a");
-                    let b = param_str(item, "device_b").expect("ospf_adjacency requires device_b");
-                    let area = param_u32(item, "expected_area");
-                    suite = suite.assert_ospf_adjacency(name, a, b, area);
+                    let (a, b) = req_devs();
+                    suite =
+                        suite.assert_ospf_adjacency(name, a, b, param_u32(item, "expected_area"));
                 }
                 "isis_adjacency" => {
-                    let a = param_str(item, "device_a").expect("isis_adjacency requires device_a");
-                    let b = param_str(item, "device_b").expect("isis_adjacency requires device_b");
+                    let (a, b) = req_devs();
                     let level = param_str(item, "expected_level").map(parse_isis_level);
                     suite = suite.assert_isis_adjacency(name, a, b, level);
                 }
                 "l3_adjacency" => {
-                    let a = param_str(item, "device_a").expect("l3_adjacency requires device_a");
-                    let b = param_str(item, "device_b").expect("l3_adjacency requires device_b");
+                    let (a, b) = req_devs();
                     suite = suite.assert_l3_adjacency(name, a, b);
                 }
                 "no_protocol_adjacency" => {
@@ -595,21 +583,11 @@ pub(crate) fn run_audit_suite_check(
                         param_str(item, "protocol")
                             .expect("no_protocol_adjacency requires protocol"),
                     );
-                    let a = param_str(item, "device_a")
-                        .expect("no_protocol_adjacency requires device_a");
-                    let b = param_str(item, "device_b")
-                        .expect("no_protocol_adjacency requires device_b");
+                    let (a, b) = req_devs();
                     suite = suite.assert_no_protocol_adjacency(name, proto, a, b);
                 }
                 "multipath_consistency" => {
-                    let src = parse_endpoint_selector(
-                        item.get("src")
-                            .expect("multipath_consistency assertion requires 'src'"),
-                    );
-                    let dst = parse_endpoint_selector(
-                        item.get("dst")
-                            .expect("multipath_consistency assertion requires 'dst'"),
-                    );
+                    let (src, dst) = req_src_dst();
                     suite = suite.assert_multipath_consistency(name, src, dst, headers);
                 }
                 "no_loops" | "no_forwarding_loops" => {
@@ -984,35 +962,23 @@ pub(crate) fn run_assertion_check(
                 param_str(p, "nfv_node").expect("traffic_traverses_nfv requires nfv_node");
             assert_traffic_traverses_nfv(dataplane, &start, flow, nfv_node)
         }
-        "stp_root_bridge" => {
-            let vlan = p
-                .get("vlan")
-                .and_then(serde_json::Value::as_u64)
+        "stp_root_bridge" | "stp_port_state" => {
+            let vlan = param_u32(p, "vlan")
                 .and_then(|n| u16::try_from(n).ok())
-                .expect("stp_root_bridge requires vlan");
-            let expected_root = p
-                .get("expected_root")
-                .or_else(|| p.get("root_bridge"))
-                .and_then(|v| v.as_str())
-                .expect("stp_root_bridge requires expected_root");
+                .expect("stp assertion requires vlan");
             let table = StpTopologyQuestion::new().execute_on_dataplane(dataplane);
-            assert_stp_root_bridge(&table, vlan, expected_root)
-        }
-        "stp_port_state" => {
-            let vlan = p
-                .get("vlan")
-                .and_then(serde_json::Value::as_u64)
-                .and_then(|n| u16::try_from(n).ok())
-                .expect("stp_port_state requires vlan");
-            let node = param_str(p, "node").expect("stp_port_state requires node");
-            let interface = param_str(p, "interface").expect("stp_port_state requires interface");
-            let role_raw = p
-                .get("expected_role")
-                .or_else(|| p.get("role"))
-                .and_then(|v| v.as_str())
-                .expect("stp_port_state requires expected_role");
-            let table = StpTopologyQuestion::new().execute_on_dataplane(dataplane);
-            assert_stp_port_state(&table, vlan, node, interface, parse_stp_port_role(role_raw))
+            if kind.eq_ignore_ascii_case("stp_root_bridge") {
+                let expected_root = param_str_or(p, "expected_root", "root_bridge")
+                    .expect("stp_root_bridge requires expected_root");
+                assert_stp_root_bridge(&table, vlan, expected_root)
+            } else {
+                let node = param_str(p, "node").expect("stp_port_state requires node");
+                let interface =
+                    param_str(p, "interface").expect("stp_port_state requires interface");
+                let role_raw = param_str_or(p, "expected_role", "role")
+                    .expect("stp_port_state requires expected_role");
+                assert_stp_port_state(&table, vlan, node, interface, parse_stp_port_role(role_raw))
+            }
         }
         "stateful_bidirectional_reachability" => {
             let start = parse_start_location(p);
@@ -1120,53 +1086,35 @@ pub(crate) fn run_vxlan_underlay_reachability_check(
     // 2. Full 5-case EVPN VXLAN underlay matrix (clean IPv4, UDP 4789 ACL block,
     //    50B IPv4 MTU violation + 1450 pass, 70B IPv6 MTU violation + 1490 pass, NoRoute).
     if param_bool(p, "run_full_matrix").unwrap_or(false) {
-        let mk_static = |pfx: &str, nh: &str| StaticRoute {
-            vrf: DEFAULT_VRF.into(),
-            prefix: pfx.parse().expect("pfx"),
-            next_hop: StaticRouteNextHop::Ip {
-                address: nh.parse().expect("nh"),
-            },
-            admin_distance: None,
-            tag: None,
-            track_id: None,
-            as_path: Vec::new(),
-            color: None,
-            color2: None,
-            no_resolve: false,
+        let mk_static = |pfx: &str, nh: &str| {
+            StaticRoute::new(
+                pfx.parse().expect("pfx"),
+                StaticRouteNextHop::Ip {
+                    address: nh.parse().expect("nh"),
+                },
+            )
         };
-        let mk_if = |name: &str, v4_c: Option<&str>, v6_c: Option<&str>, mtu: Option<u32>| {
+        let mk_if = |name: &str, cidr: &str, is_v6: bool, mtu: Option<u32>| {
             let mut i = NeutralInterface::new(name);
-            if let Some(c) = v4_c {
-                i.l3_mut().ipv4_addresses.push(c.parse().expect("v4"));
-            }
-            if let Some(c) = v6_c {
-                i.l3_mut().ipv6_addresses.push(c.parse().expect("v6"));
+            if is_v6 {
+                i.l3_mut().ipv6_addresses.push(cidr.parse().expect("v6"));
+            } else {
+                i.l3_mut().ipv4_addresses.push(cidr.parse().expect("v4"));
             }
             i.mtu = mtu;
             i
         };
-        let mk_leaf = |lo: (&str, bool),
-                       e1: (&str, bool),
+        let mk_leaf = |lo: &str,
+                       e1: &str,
+                       is_v6: bool,
                        mtu: u32,
                        route: Option<(&str, &str)>,
                        vni: (u32, u16)| {
             let mut l = NeutralConfig::new();
-            let (lo_v4, lo_v6) = if lo.1 {
-                (None, Some(lo.0))
-            } else {
-                (Some(lo.0), None)
-            };
-            let (e1_v4, e1_v6) = if e1.1 {
-                (None, Some(e1.0))
-            } else {
-                (Some(e1.0), None)
-            };
             l.interfaces
-                .insert("Loopback0".into(), mk_if("Loopback0", lo_v4, lo_v6, None));
-            l.interfaces.insert(
-                "Ethernet1".into(),
-                mk_if("Ethernet1", e1_v4, e1_v6, Some(mtu)),
-            );
+                .insert("Loopback0".into(), mk_if("Loopback0", lo, is_v6, None));
+            l.interfaces
+                .insert("Ethernet1".into(), mk_if("Ethernet1", e1, is_v6, Some(mtu)));
             if let Some((pfx, nh)) = route {
                 l.routing.static_routes.push(mk_static(pfx, nh));
             }
@@ -1178,7 +1126,7 @@ pub(crate) fn run_vxlan_underlay_reachability_check(
         let build_v4_snap =
             |spine_acl: Option<IpAccessList>, spine_mtu: Option<u32>, include_routes: bool| {
                 let mut spine = NeutralConfig::new();
-                let mut sp_e1 = mk_if("Ethernet1", Some("10.0.1.2/30"), None, spine_mtu);
+                let mut sp_e1 = mk_if("Ethernet1", "10.0.1.2/30", false, spine_mtu);
                 if let Some(acl) = spine_acl {
                     sp_e1.security_mut().ingress_ipv4_acl = Some(acl.name.clone());
                     spine.security_mut().ipv4_acls.insert(acl.name.clone(), acl);
@@ -1186,7 +1134,7 @@ pub(crate) fn run_vxlan_underlay_reachability_check(
                 spine.interfaces.insert("Ethernet1".into(), sp_e1);
                 spine.interfaces.insert(
                     "Ethernet2".into(),
-                    mk_if("Ethernet2", Some("10.0.2.1/30"), None, spine_mtu),
+                    mk_if("Ethernet2", "10.0.2.1/30", false, spine_mtu),
                 );
                 spine.routing.static_routes.extend([
                     mk_static("10.255.0.1/32", "10.0.1.1"),
@@ -1196,8 +1144,9 @@ pub(crate) fn run_vxlan_underlay_reachability_check(
                     .with_device(
                         "leaf1",
                         mk_leaf(
-                            ("10.255.0.1/32", false),
-                            ("10.0.1.1/30", false),
+                            "10.255.0.1/32",
+                            "10.0.1.1/30",
+                            false,
                             9000,
                             include_routes.then_some(("10.255.0.2/32", "10.0.1.2")),
                             (10_010, 10),
@@ -1207,8 +1156,9 @@ pub(crate) fn run_vxlan_underlay_reachability_check(
                     .with_device(
                         "leaf2",
                         mk_leaf(
-                            ("10.255.0.2/32", false),
-                            ("10.0.2.2/30", false),
+                            "10.255.0.2/32",
+                            "10.0.2.2/30",
+                            false,
                             9000,
                             include_routes.then_some(("10.255.0.1/32", "10.0.2.1")),
                             (10_010, 10),
@@ -1228,25 +1178,10 @@ pub(crate) fn run_vxlan_underlay_reachability_check(
 
         // Case B: UDP 4789 ACL block
         let base_line = |seq, action, protocol, dst_ports| AclLine {
-            name: None,
             sequence: Some(seq),
-            action,
             protocol,
-            src_prefix: None,
-            dst_prefix: None,
-            src_ports: Vec::new(),
             dst_ports,
-            tcp_flags: None,
-            icmp_type: None,
-            icmp_code: None,
-            log: false,
-            src_object_group: None,
-            dst_object_group: None,
-            service_object_group: None,
-            dscps: Vec::new(),
-            ttl: None,
-            tracked: false,
-            interface_match: None,
+            ..AclLine::new(action)
         };
         let block_acl = IpAccessList {
             name: "BLOCK_VXLAN".into(),
@@ -1289,8 +1224,9 @@ pub(crate) fn run_vxlan_underlay_reachability_check(
             .with_device(
                 "leaf1",
                 mk_leaf(
-                    ("2001:db8:ffff::1/128", true),
-                    ("2001:db8:1::1/64", true),
+                    "2001:db8:ffff::1/128",
+                    "2001:db8:1::1/64",
+                    true,
                     1560,
                     Some(("2001:db8:ffff::2/128", "2001:db8:1::2")),
                     (20_020, 20),
@@ -1299,8 +1235,9 @@ pub(crate) fn run_vxlan_underlay_reachability_check(
             .with_device(
                 "leaf2",
                 mk_leaf(
-                    ("2001:db8:ffff::2/128", true),
-                    ("2001:db8:1::2/64", true),
+                    "2001:db8:ffff::2/128",
+                    "2001:db8:1::2/64",
+                    true,
                     1560,
                     Some(("2001:db8:ffff::1/128", "2001:db8:1::1")),
                     (20_020, 20),

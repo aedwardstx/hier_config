@@ -12,15 +12,15 @@ use hier_config_ir::{
     CommunityListEntry, DEFAULT_VRF, EigrpProcess, EigrpRedistributeEntry, EigrpSeedMetric,
     NeutralDeviceConfig, OspfAdvancedConfig, OspfExternalMetricType, OspfRedistributePolicy,
     OspfRedistributeSource, RoutePolicy, RoutePolicyAction, RoutePolicyContext,
-    RoutePolicyStatement, StaticRouteNextHop, evaluate_route_policy,
+    RoutePolicyStatement, evaluate_route_policy,
 };
 use hier_config_topology::{ExternalBgpAnnouncement, NetworkSnapshot};
 
 use crate::common::{
-    add_as_path_list, add_iface, add_vrf, add_vrf_iface, bgp_has, bgp_has_vrf, bgp_nbr_mut,
-    bgp_node, bgp_route, dataplane_from_devices, insert_policy, insert_prefix_list, ip_pfx, ip4,
+    add_as_path_list, add_iface, add_pl, add_vrf, add_vrf_iface, bgp_has, bgp_has_vrf, bgp_nbr_mut,
+    bgp_node, bgp_route, dataplane_from_devices, insert_permit_policy, insert_policy, ip_pfx, ip4,
     make_bgp_device, make_bgp_neighbor_comm, make_device, make_eigrp, make_ospf, make_policy,
-    pl_entry, rib_has, rib_routes, static_ip, static_route, v4a,
+    rib_has, rib_routes, rp_stmt, set_confed, set_export_policy, static_discard, static_ip, v4a,
 };
 
 fn bgp_dev(
@@ -44,12 +44,6 @@ fn src(n: &str, a: u32, r: u8, l: &str, lo: &str) -> NeutralDeviceConfig {
 
 fn hub(n: &str, a: u32, r: u8, links: &str) -> NeutralDeviceConfig {
     bgp_node(n, a, r, links, None, true)
-}
-
-fn set_confed(dev: &mut NeutralDeviceConfig, id: u32, peers: &[u32]) {
-    let b = &mut dev.neutral.routing.bgp_processes[0];
-    b.confederation_id = Some(id);
-    b.confederation_peers = peers.to_vec();
 }
 
 fn ext_bgp_ann(
@@ -121,15 +115,9 @@ fn bgp_rejects_routes_whose_next_hop_is_local_active_interface_ip() {
         "10.0.12.1/30:10.0.12.2@65002",
         "192.0.2.1/32",
     );
-    bgp_nbr_mut(&mut r1, ip4(10, 0, 12, 2)).export_policy = Some("SET_NH_TO_R2".to_string());
-    insert_policy(
-        &mut r1.neutral,
-        "SET_NH_TO_R2",
-        vec![RoutePolicyStatement {
-            set_next_hop: Some(ip4(2, 2, 2, 2)),
-            ..RoutePolicyStatement::new(RoutePolicyAction::Permit)
-        }],
-    );
+    set_export_policy(&mut r1, ip4(10, 0, 12, 2), "SET_NH_TO_R2", |s| {
+        s.set_next_hop = Some(ip4(2, 2, 2, 2));
+    });
     let mut r2 = leaf("r2", 65_002, 2, "10.0.12.2/30:10.0.12.1@65001");
     add_iface(&mut r2, "Loopback0", "2.2.2.2/32");
     let snap = NetworkSnapshot::new()
@@ -162,20 +150,15 @@ fn bgp_next_hop_local_ip_rejection_is_strictly_vrf_scoped() {
     add_vrf_iface(&mut r1, "GigabitEthernet0/0", "VRF_A", "10.10.0.1/30");
     add_vrf_iface(&mut r1, "Loopback1", "VRF_A", "198.51.100.1/24");
     add_vrf_iface(&mut r1, "Loopback2", "VRF_A", "198.51.101.1/24");
-    insert_prefix_list(
-        &mut r1.neutral,
-        "PL_SAME_VRF_NH",
-        vec![pl_entry(10, "198.51.101.0/24", None)],
-    );
+    add_pl(&mut r1.neutral, "PL_SAME_VRF_NH", "198.51.101.0/24", None);
     insert_policy(
         &mut r1.neutral,
         "EXPORT_VRF_A",
         vec![
-            RoutePolicyStatement {
-                match_prefix_lists: vec!["PL_SAME_VRF_NH".to_string()],
-                set_next_hop: Some(ip4(10, 99, 99, 1)),
-                ..RoutePolicyStatement::new(RoutePolicyAction::Permit)
-            },
+            rp_stmt(RoutePolicyAction::Permit, |s| {
+                s.match_prefix_lists = vec!["PL_SAME_VRF_NH".into()];
+                s.set_next_hop = Some(ip4(10, 99, 99, 1));
+            }),
             RoutePolicyStatement::new(RoutePolicyAction::Permit),
         ],
     );
@@ -232,26 +215,10 @@ fn bgp_next_hop_local_ip_rejection_is_strictly_vrf_scoped() {
 
     let dp = Dataplane::from_snapshot(&snap);
     for (pfx, want, msg) in [
-        (
-            "198.51.101.0/24",
-            false,
-            "peer route with same-VRF Loopback10 IP must be rejected",
-        ),
-        (
-            "198.51.103.0/24",
-            false,
-            "external announcement with same-VRF Loopback10 IP must be rejected",
-        ),
-        (
-            "198.51.100.0/24",
-            true,
-            "peer route overlapping only VRF_B Loopback20 IP must be accepted",
-        ),
-        (
-            "198.51.102.0/24",
-            true,
-            "external announcement overlapping only VRF_B Loopback21 IP must be accepted",
-        ),
+        ("198.51.101.0/24", false, "peer route same-VRF Loopback10"),
+        ("198.51.103.0/24", false, "ext ann same-VRF Loopback10"),
+        ("198.51.100.0/24", true, "peer route VRF_B Loopback20"),
+        ("198.51.102.0/24", true, "ext ann VRF_B Loopback21"),
     ] {
         assert_eq!(bgp_has_vrf(&dp, "r2", "VRF_A", pfx), want, "{msg}");
     }
@@ -392,44 +359,14 @@ fn bgp_ebgp_and_ibgp_multipath_limits_are_independent() {
         bgp.multipath_relax = true;
 
         let mut devs = vec![("r_dst", r_dst)];
-        for (name, link, peer, asn, rid, lo) in [
-            (
-                "e1",
-                "10.0.1.2/30",
-                "10.0.1.1",
-                65_002,
-                2u8,
-                "198.51.100.1/24",
-            ),
-            (
-                "e2",
-                "10.0.2.2/30",
-                "10.0.2.1",
-                65_003,
-                3,
-                "198.51.100.2/24",
-            ),
-            (
-                "i1",
-                "10.0.3.2/30",
-                "10.0.3.1",
-                65_001,
-                4,
-                "198.51.101.1/24",
-            ),
-            (
-                "i2",
-                "10.0.4.2/30",
-                "10.0.4.1",
-                65_001,
-                5,
-                "198.51.101.2/24",
-            ),
+        for (name, oct, asn, rid, lo) in [
+            ("e1", 1, 65_002, 2u8, "198.51.100.1/24"),
+            ("e2", 2, 65_003, 3, "198.51.100.2/24"),
+            ("i1", 3, 65_001, 4, "198.51.101.1/24"),
+            ("i2", 4, 65_001, 5, "198.51.101.2/24"),
         ] {
-            devs.push((
-                name,
-                src(name, asn, rid, &format!("{link}:{peer}@65001"), lo),
-            ));
+            let link = format!("10.0.{oct}.2/30:10.0.{oct}.1@65001");
+            devs.push((name, src(name, asn, rid, &link, lo)));
         }
         dataplane_from_devices(devs)
     };
@@ -554,15 +491,9 @@ fn bgp_bestpath_med_missing_as_worst_prefers_explicit_med_over_missing() {
             "10.0.2.2/30:10.0.2.1@65001",
             "198.51.100.2/24",
         );
-        insert_policy(
-            &mut p2.neutral,
-            "SET_MED_50",
-            vec![RoutePolicyStatement {
-                set_metric: Some(50),
-                ..RoutePolicyStatement::new(RoutePolicyAction::Permit)
-            }],
-        );
-        bgp_nbr_mut(&mut p2, ip4(10, 0, 2, 1)).export_policy = Some("SET_MED_50".to_string());
+        set_export_policy(&mut p2, ip4(10, 0, 2, 1), "SET_MED_50", |s| {
+            s.set_metric = Some(50);
+        });
         let dp = dataplane_from_devices([("r_dst", r_dst), ("p1", p1), ("p2", p2)]);
         bgp_route(&dp, "r_dst", "198.51.100.0/24").next_hop
     };
@@ -645,14 +576,9 @@ fn bgp_redistribute_internal_gates_ibgp_to_eigrp_and_eigrp_to_bgp_advertises_to_
             &[],
             &[(ip4(10, 0, 1, 2), 65_002), (ip4(10, 0, 2, 2), 65_001)],
         );
-        insert_policy(
-            &mut r_mid.neutral,
-            "EIGRP_TO_BGP",
-            vec![RoutePolicyStatement {
-                set_metric: Some(77),
-                ..RoutePolicyStatement::new(RoutePolicyAction::Permit)
-            }],
-        );
+        insert_permit_policy(&mut r_mid.neutral, "EIGRP_TO_BGP", |s| {
+            s.set_metric = Some(77);
+        });
         let b_mid = &mut r_mid.neutral.routing.bgp_processes[0];
         b_mid.redistribute_internal = redistribute_internal;
         b_mid.redistribute_eigrp = true;
@@ -706,11 +632,11 @@ fn bgp_redistributes_all_ospf_route_types_and_connected_static_with_as_path_prep
     add_iface(&mut r_asbr, "GigabitEthernet0/0", "10.0.1.1/30");
     add_iface(&mut r_asbr, "Loopback1", "172.20.1.1/32"); // Area 1 intra -> InterArea on r_bgp
     add_iface(&mut r_asbr, "Loopback2", "172.20.2.1/24"); // Redistributed as E2
-    r_asbr.neutral.routing.static_routes.push(static_route(
-        DEFAULT_VRF,
-        "172.20.3.0/24",
-        StaticRouteNextHop::Discard,
-    ));
+    r_asbr
+        .neutral
+        .routing
+        .static_routes
+        .push(static_discard(DEFAULT_VRF, "172.20.3.0/24"));
     let mut o_asbr = make_ospf(
         Ipv4Addr::new(1, 1, 1, 1),
         &[1],
@@ -767,24 +693,19 @@ fn bgp_redistributes_all_ospf_route_types_and_connected_static_with_as_path_prep
         &[],
         &[(ip4(10, 0, 3, 2), 65_002)],
     );
-    r_bgp.neutral.routing.static_routes.push(static_route(
-        DEFAULT_VRF,
-        "198.51.201.0/24",
-        StaticRouteNextHop::Discard,
-    ));
+    r_bgp
+        .neutral
+        .routing
+        .static_routes
+        .push(static_discard(DEFAULT_VRF, "198.51.201.0/24"));
     r_bgp.neutral.routing.ospf_processes.push(make_ospf(
-        Ipv4Addr::new(3, 3, 3, 3),
+        v4a(3, 3, 3, 3),
         &[0],
         &[("10.0.2.0/30", 0)],
     ));
-    insert_policy(
-        &mut r_bgp.neutral,
-        "PREPEND_65001",
-        vec![RoutePolicyStatement {
-            set_as_path_prepend: vec![65_001, 65_001],
-            ..RoutePolicyStatement::new(RoutePolicyAction::Permit)
-        }],
-    );
+    insert_permit_policy(&mut r_bgp.neutral, "PREPEND_65001", |s| {
+        s.set_as_path_prepend = vec![65_001, 65_001];
+    });
     let b_bgp = &mut r_bgp.neutral.routing.bgp_processes[0];
     b_bgp.redistribute_ospf = true;
     b_bgp.redistribute_connected = true;
@@ -880,15 +801,9 @@ fn bgp_remove_private_as_all_and_replace_as() {
         "10.0.1.1/30:10.0.1.2@100",
         "198.51.100.1/24",
     );
-    insert_policy(
-        &mut r_orig.neutral,
-        "PREPEND_PUB",
-        vec![RoutePolicyStatement {
-            set_as_path_prepend: vec![400],
-            ..RoutePolicyStatement::new(RoutePolicyAction::Permit)
-        }],
-    );
-    bgp_nbr_mut(&mut r_orig, ip4(10, 0, 1, 2)).export_policy = Some("PREPEND_PUB".to_string());
+    set_export_policy(&mut r_orig, ip4(10, 0, 1, 2), "PREPEND_PUB", |s| {
+        s.set_as_path_prepend = vec![400];
+    });
 
     let mut r_mid = hub(
         "r_mid",
@@ -941,14 +856,9 @@ fn bgp_filter_list_default_lp_replace_all_and_match_interfaces() {
         &[],
         &[(ip4(10, 0, 12, 2), 65_002)],
     );
-    insert_policy(
-        &mut r1.neutral,
-        "ONLY_LO1",
-        vec![RoutePolicyStatement {
-            match_interfaces: vec!["Loopback1".to_string()],
-            ..RoutePolicyStatement::new(RoutePolicyAction::Permit)
-        }],
-    );
+    insert_permit_policy(&mut r1.neutral, "ONLY_LO1", |s| {
+        s.match_interfaces = vec!["Loopback1".into()];
+    });
     add_as_path_list(&mut r1.neutral, "LOCAL_ONLY", "^$");
     let b1 = &mut r1.neutral.routing.bgp_processes[0];
     b1.redistribute_connected = true;

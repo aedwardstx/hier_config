@@ -385,46 +385,26 @@ fn assert_v6_bgp_nbr<'a>(
 
 #[test]
 fn lossless_roundtrip_cisco_ios_ipv6_routing() {
-    let raw = "\
-hostname ios-v6-r1
-interface GigabitEthernet0/0
- ipv6 address 2001:db8:12::1/64
- ipv6 ospf 1 area 0
- ipv6 ospf cost 10
-interface Loopback0
- ipv6 address 2001:db8:1::1/64
- ipv6 ospf 1 area 0
-ipv6 router ospf 1
- router-id 1.1.1.1
- passive-interface Loopback0
- redistribute static
-router bgp 65001
- bgp router-id 1.1.1.1
- neighbor 2001:db8:12::2 remote-as 65002
- address-family ipv6 unicast
-  network 2001:db8:1::/64
-  neighbor 2001:db8:12::2 activate
-  neighbor 2001:db8:12::2 next-hop-self
-  neighbor 2001:db8:12::2 route-map RM_IN in
-  neighbor 2001:db8:12::2 route-map RM_OUT out
-  redistribute connected
-  redistribute static
-  exit-address-family
-";
+    let raw = "hostname ios-v6-r1\ninterface GigabitEthernet0/0\n ipv6 address 2001:db8:12::1/64\n ipv6 ospf 1 area 0\n ipv6 ospf cost 10\n\
+        interface Loopback0\n ipv6 address 2001:db8:1::1/64\n ipv6 ospf 1 area 0\n\
+        ipv6 router ospf 1\n router-id 1.1.1.1\n passive-interface Loopback0\n redistribute static\n\
+        router bgp 65001\n bgp router-id 1.1.1.1\n neighbor 2001:db8:12::2 remote-as 65002\n\
+        \x20address-family ipv6 unicast\n  network 2001:db8:1::/64\n  neighbor 2001:db8:12::2 activate\n\
+        \x20 neighbor 2001:db8:12::2 next-hop-self\n  neighbor 2001:db8:12::2 route-map RM_IN in\n\
+        \x20 neighbor 2001:db8:12::2 route-map RM_OUT out\n  redistribute connected\n  redistribute static\n  exit-address-family\n";
     let lowered = assert_lossless_v6_roundtrip(Platform::CiscoIos, raw);
-    assert_eq!(lowered.neutral.routing.ospfv3_processes.len(), 1);
+    let op = &lowered.neutral.routing.ospfv3_processes;
     assert_eq!(
-        lowered.neutral.routing.ospfv3_processes[0].router_id,
-        Some(Ipv4Addr::new(1, 1, 1, 1))
+        (op.len(), op[0].router_id, op[0].redistribute_static),
+        (1, Some(v4a(1, 1, 1, 1)), true)
     );
-    assert!(lowered.neutral.routing.ospfv3_processes[0].redistribute_static);
-    let iface_cfg = lowered.neutral.interfaces["GigabitEthernet0/0"]
+    let ic = lowered.neutral.interfaces["GigabitEthernet0/0"]
         .ospfv3()
-        .expect("Gi0/0 OSPFv3 config");
-    assert_eq!(iface_cfg.process_id, "1");
-    assert_eq!(iface_cfg.area, 0);
-    assert_eq!(iface_cfg.cost, Some(10));
-
+        .expect("Gi0/0");
+    assert_eq!(
+        (ic.process_id.as_str(), ic.area, ic.cost),
+        ("1", 0, Some(10))
+    );
     let v6_bgp = assert_v6_bgp_nbr(
         &lowered,
         Some("2001:db8:1::/64"),
@@ -432,29 +412,15 @@ router bgp 65001
         Some("RM_IN"),
         Some("RM_OUT"),
     );
-    assert!(v6_bgp.redistribute_connected);
-    assert!(v6_bgp.redistribute_static);
+    assert!(v6_bgp.redistribute_connected && v6_bgp.redistribute_static);
 }
 
 #[test]
 fn lossless_roundtrip_arista_eos_ipv6_routing() {
-    let raw = "\
-hostname eos-v6-r1
-interface Ethernet1
- ipv6 address 2001:db8:12::1/64
- ipv6 ospf 1 area 0
- ipv6 ospf cost 20
-ipv6 router ospf 1
- router-id 2.2.2.2
- redistribute connected
-router bgp 65002
- router-id 2.2.2.2
- neighbor 2001:db8:12::2 remote-as 65001
- address-family ipv6 unicast
-  network 2001:db8:2::/64
-  neighbor 2001:db8:12::2 activate
-  neighbor 2001:db8:12::2 route-map EOS_IN in
-";
+    let raw = "hostname eos-v6-r1\ninterface Ethernet1\n ipv6 address 2001:db8:12::1/64\n ipv6 ospf 1 area 0\n ipv6 ospf cost 20\n\
+        ipv6 router ospf 1\n router-id 2.2.2.2\n redistribute connected\n\
+        router bgp 65002\n router-id 2.2.2.2\n neighbor 2001:db8:12::2 remote-as 65001\n\
+        \x20address-family ipv6 unicast\n  network 2001:db8:2::/64\n  neighbor 2001:db8:12::2 activate\n  neighbor 2001:db8:12::2 route-map EOS_IN in\n";
     let lowered = assert_lossless_v6_roundtrip(Platform::AristaEos, raw);
     assert_eq!(lowered.neutral.routing.ospfv3_processes.len(), 1);
     assert!(lowered.neutral.routing.ospfv3_processes[0].redistribute_connected);
@@ -475,34 +441,17 @@ router bgp 65002
 
 #[test]
 fn lossless_roundtrip_cisco_nxos_ipv6_routing() {
-    let raw = "\
-hostname nxos-v6-r1
-interface Ethernet1/1
- ipv6 address 2001:db8:12::1/64
- ipv6 router ospfv3 1 area 0
- ospfv3 cost 15
-router ospfv3 1
- router-id 3.3.3.3
- redistribute direct
-router bgp 65003
- router-id 3.3.3.3
- address-family ipv6 unicast
-  network 2001:db8:3::/64
-  redistribute static
- neighbor 2001:db8:12::2
-  remote-as 65001
-  address-family ipv6 unicast
-   route-map NX_IN in
-   route-map NX_OUT out
-   next-hop-self
-";
+    let raw = "hostname nxos-v6-r1\ninterface Ethernet1/1\n ipv6 address 2001:db8:12::1/64\n ipv6 router ospfv3 1 area 0\n ospfv3 cost 15\n\
+        router ospfv3 1\n router-id 3.3.3.3\n redistribute direct\n\
+        router bgp 65003\n router-id 3.3.3.3\n address-family ipv6 unicast\n  network 2001:db8:3::/64\n  redistribute static\n\
+        \x20neighbor 2001:db8:12::2\n  remote-as 65001\n  address-family ipv6 unicast\n   route-map NX_IN in\n   route-map NX_OUT out\n   next-hop-self\n";
     let lowered = assert_lossless_v6_roundtrip(Platform::CiscoNxos, raw);
     assert_eq!(lowered.neutral.routing.ospfv3_processes.len(), 1);
     assert!(lowered.neutral.routing.ospfv3_processes[0].redistribute_connected);
     assert_eq!(
         lowered.neutral.interfaces["Ethernet1/1"]
             .ospfv3()
-            .expect("NX-OS OSPFv3 iface")
+            .expect("NX")
             .cost,
         Some(15)
     );
@@ -518,25 +467,16 @@ router bgp 65003
 
 #[test]
 fn lossless_roundtrip_juniper_junos_ipv6_routing() {
-    let raw = "\
-set system host-name junos-v6-r1
-set routing-options autonomous-system 65004
-set interfaces ge-0/0/0 unit 0 family inet6 address 2001:db8:12::1/64
-set interfaces lo0 unit 0 family inet6 address 2001:db8:4::1/128
-set protocols ospf3 router-id 4.4.4.4
-set protocols ospf3 area 0.0.0.0 interface ge-0/0/0.0 metric 25
-set protocols ospf3 area 0.0.0.0 interface lo0.0 passive
-set protocols bgp group EBGP_V6 type external
-set protocols bgp group EBGP_V6 family inet6 unicast
-set protocols bgp group EBGP_V6 neighbor 2001:db8:12::2 peer-as 65001
-set protocols bgp group EBGP_V6 neighbor 2001:db8:12::2 import POL_IN
-set protocols bgp group EBGP_V6 neighbor 2001:db8:12::2 export POL_OUT
-";
+    let raw = "set system host-name junos-v6-r1\nset routing-options autonomous-system 65004\n\
+        set interfaces ge-0/0/0 unit 0 family inet6 address 2001:db8:12::1/64\nset interfaces lo0 unit 0 family inet6 address 2001:db8:4::1/128\n\
+        set protocols ospf3 router-id 4.4.4.4\nset protocols ospf3 area 0.0.0.0 interface ge-0/0/0.0 metric 25\nset protocols ospf3 area 0.0.0.0 interface lo0.0 passive\n\
+        set protocols bgp group EBGP_V6 type external\nset protocols bgp group EBGP_V6 family inet6 unicast\n\
+        set protocols bgp group EBGP_V6 neighbor 2001:db8:12::2 peer-as 65001\nset protocols bgp group EBGP_V6 neighbor 2001:db8:12::2 import POL_IN\nset protocols bgp group EBGP_V6 neighbor 2001:db8:12::2 export POL_OUT\n";
     let lowered = assert_lossless_v6_roundtrip(Platform::JuniperJunos, raw);
     assert_eq!(lowered.neutral.routing.ospfv3_processes.len(), 1);
     assert_eq!(
         lowered.neutral.routing.ospfv3_processes[0].router_id,
-        Some(Ipv4Addr::new(4, 4, 4, 4))
+        Some(v4a(4, 4, 4, 4))
     );
     assert_eq!(
         lowered.neutral.interfaces["ge-0/0/0.0"]
@@ -558,30 +498,20 @@ set protocols bgp group EBGP_V6 neighbor 2001:db8:12::2 export POL_OUT
 
 #[test]
 fn end_to_end_ios_configs_converge_ospfv3_and_forward_ipv6_traffic() {
-    let make_ios_v6 = |host, lo, eth, rid| {
+    let mk = |h, lo, eth, rid| {
         format!(
-            "\
-hostname {host}
-interface Loopback0
- ipv6 address {lo}
- ipv6 ospf 1 area 0
-interface GigabitEthernet0/0
- ipv6 address {eth}
- ipv6 ospf 1 area 0
- ipv6 ospf cost 10
-ipv6 router ospf 1
- router-id {rid}
- passive-interface Loopback0
-"
+            "hostname {h}\ninterface Loopback0\n ipv6 address {lo}\n ipv6 ospf 1 area 0\n\
+             interface GigabitEthernet0/0\n ipv6 address {eth}\n ipv6 ospf 1 area 0\n ipv6 ospf cost 10\n\
+             ipv6 router ospf 1\n router-id {rid}\n passive-interface Loopback0\n"
         )
     };
-    let r1 = make_ios_v6(
+    let r1 = mk(
         "ios-r1",
         "2001:db8:a::1/64",
         "2001:db8:ab::1/64",
         "10.0.0.1",
     );
-    let r2 = make_ios_v6(
+    let r2 = mk(
         "ios-r2",
         "2001:db8:b::1/64",
         "2001:db8:ab::2/64",

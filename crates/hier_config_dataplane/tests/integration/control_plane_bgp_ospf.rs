@@ -94,15 +94,13 @@ fn multi_as_ios_eos_junos_ospf_and_bgp_converges_and_forwards_end_to_end() {
             " neighbor 10.0.34.2 remote-as 65002\n network 10.1.0.1 255.255.255.255\n",
         ),
     );
-    let r4_junos = "\
-set system host-name r4
-set interfaces ge-0/0/0 unit 0 family inet address 10.0.34.2/30
-set interfaces lo0 unit 0 family inet address 198.51.100.1/24
-set routing-options router-id 198.51.100.1
-set routing-options autonomous-system 65002
-set protocols bgp group EBGP type external
-set protocols bgp group EBGP neighbor 10.0.34.1 peer-as 65001
-";
+    let r4_junos = "set system host-name r4\n\
+        set interfaces ge-0/0/0 unit 0 family inet address 10.0.34.2/30\n\
+        set interfaces lo0 unit 0 family inet address 198.51.100.1/24\n\
+        set routing-options router-id 198.51.100.1\n\
+        set routing-options autonomous-system 65002\n\
+        set protocols bgp group EBGP type external\n\
+        set protocols bgp group EBGP neighbor 10.0.34.1 peer-as 65001\n";
     let mut r4_dev = parse_device(Platform::JuniperJunos, r4_junos);
     r4_dev.neutral.routing.bgp_processes[0].redistribute_connected = true;
 
@@ -112,11 +110,7 @@ set protocols bgp group EBGP neighbor 10.0.34.1 peer-as 65001
         ("r3", parse_device(Platform::CiscoIos, &r3_ios)),
         ("r4", r4_dev),
     ]);
-    assert!(
-        dp.report().converged,
-        "expected convergence: {:?}",
-        dp.report()
-    );
+    assert!(dp.report().converged, "{:?}", dp.report());
     assert_eq!(dp.report().non_convergent_nodes, Vec::<String>::new());
 
     for (node, pfx, proto, ad) in [
@@ -142,63 +136,53 @@ set protocols bgp group EBGP neighbor 10.0.34.1 peer-as 65001
 
 #[test]
 fn bgp_route_policy_local_pref_med_as_path_and_community_steering() {
-    let cust_ios = "\
-hostname r_cust
-interface GigabitEthernet0/0
- ip address 10.0.1.1 255.255.255.252
- no shutdown
-interface GigabitEthernet0/1
- ip address 10.0.2.1 255.255.255.252
- no shutdown
-ip prefix-list P_203 seq 10 permit 203.0.113.0/24
-ip prefix-list P_198 seq 10 permit 198.18.0.0/24
-ip community-list standard C_PREF permit 65001:100
-route-map FROM_ISP1 permit 10
- match ip address prefix-list P_203
- match community C_PREF
- set local-preference 250
-route-map FROM_ISP1 permit 20
- match ip address prefix-list P_198
-route-map FROM_ISP2 permit 10
- match ip address prefix-list P_203
- set local-preference 150
-route-map FROM_ISP2 permit 20
- match ip address prefix-list P_198
-router bgp 65000
- bgp router-id 10.0.0.1
- neighbor 10.0.1.2 remote-as 65001
- neighbor 10.0.1.2 route-map FROM_ISP1 in
- neighbor 10.0.2.2 remote-as 65002
- neighbor 10.0.2.2 route-map FROM_ISP2 in
-";
-    let make_isp = |host, octet, asn, rm_extra| {
-        format!(
-            "\
-hostname {host}
-interface Ethernet1
- no switchport
- ip address 10.0.{octet}.2/30
-interface Loopback0
- ip address 203.0.113.{octet}/24
-interface Loopback1
- ip address 198.18.0.{octet}/24
-route-map TO_CUST permit 10
-{rm_extra}router bgp {asn}
- router-id 10.0.{octet}.2
- neighbor 10.0.{octet}.1 remote-as 65000
- neighbor 10.0.{octet}.1 route-map TO_CUST out
- network 203.0.113.0/24
- network 198.18.0.0/24
-"
+    let cust_ios = ios_cfg(
+        "r_cust",
+        &[
+            (
+                "GigabitEthernet0/0",
+                "10.0.1.1 255.255.255.252",
+                " no shutdown\n",
+            ),
+            (
+                "GigabitEthernet0/1",
+                "10.0.2.1 255.255.255.252",
+                " no shutdown\n",
+            ),
+        ],
+        "ip prefix-list P_203 seq 10 permit 203.0.113.0/24\n\
+         ip prefix-list P_198 seq 10 permit 198.18.0.0/24\n\
+         ip community-list standard C_PREF permit 65001:100\n\
+         route-map FROM_ISP1 permit 10\n match ip address prefix-list P_203\n match community C_PREF\n set local-preference 250\n\
+         route-map FROM_ISP1 permit 20\n match ip address prefix-list P_198\n\
+         route-map FROM_ISP2 permit 10\n match ip address prefix-list P_203\n set local-preference 150\n\
+         route-map FROM_ISP2 permit 20\n match ip address prefix-list P_198\n\
+         router bgp 65000\n bgp router-id 10.0.0.1\n\
+         \x20neighbor 10.0.1.2 remote-as 65001\n neighbor 10.0.1.2 route-map FROM_ISP1 in\n\
+         \x20neighbor 10.0.2.2 remote-as 65002\n neighbor 10.0.2.2 route-map FROM_ISP2 in\n",
+    );
+    let make_isp = |host, oct, asn, rm_extra| {
+        eos_cfg(
+            host,
+            &[
+                ("Ethernet1", &format!("10.0.{oct}.2/30"), ""),
+                ("Loopback0", &format!("203.0.113.{oct}/24"), ""),
+                ("Loopback1", &format!("198.18.0.{oct}/24"), ""),
+            ],
+            &format!(
+                "route-map TO_CUST permit 10\n{rm_extra}router bgp {asn}\n router-id 10.0.{oct}.2\n\
+                 \x20neighbor 10.0.{oct}.1 remote-as 65000\n neighbor 10.0.{oct}.1 route-map TO_CUST out\n\
+                 \x20network 203.0.113.0/24\n network 198.18.0.0/24\n"
+            ),
         )
     };
-    let isp1_eos = make_isp(
+    let isp1 = make_isp(
         "r_isp1",
         1,
         65001,
         " set metric 10\n set community 65001:100 additive\n",
     );
-    let isp2_eos = make_isp(
+    let isp2 = make_isp(
         "r_isp2",
         2,
         65002,
@@ -206,21 +190,22 @@ route-map TO_CUST permit 10
     );
 
     let dp = dataplane_from_devices([
-        ("r_cust", parse_device(Platform::CiscoIos, cust_ios)),
-        ("r_isp1", parse_device(Platform::AristaEos, &isp1_eos)),
-        ("r_isp2", parse_device(Platform::AristaEos, &isp2_eos)),
+        ("r_cust", parse_device(Platform::CiscoIos, &cust_ios)),
+        ("r_isp1", parse_device(Platform::AristaEos, &isp1)),
+        ("r_isp2", parse_device(Platform::AristaEos, &isp2)),
     ]);
     assert!(dp.report().converged);
 
     let r203 = bgp_route(&dp, "r_cust", "203.0.113.0/24");
-    assert_eq!(r203.next_hop, ip4(10, 0, 1, 2));
-    assert_eq!(r203.local_preference, 250);
+    assert_eq!(
+        (r203.next_hop, r203.local_preference),
+        (ip4(10, 0, 1, 2), 250)
+    );
     assert!(r203.communities.contains("65001:100"));
 
     let r198 = bgp_route(&dp, "r_cust", "198.18.0.0/24");
-    assert_eq!(r198.next_hop, ip4(10, 0, 1, 2));
+    assert_eq!((r198.next_hop, r198.med), (ip4(10, 0, 1, 2), 10));
     assert_eq!(r198.as_path, vec![65001]);
-    assert_eq!(r198.med, 10);
 }
 
 #[test]
@@ -456,47 +441,24 @@ fn bgp_ios_peer_group_route_reflector_acl_and_expanded_community_convergence() {
 
 #[test]
 fn bgp_confederation_preserves_intra_attrs_and_strips_on_external_export() {
-    let r1 = "\
-hostname r1
-interface Loopback0
- ip address 203.0.113.1/24
-interface Ethernet1
- no switchport
- ip address 198.51.100.1/30
-route-map SET_LP permit 10
- set local-preference 250
- set metric 42
-router bgp 65001
- router-id 192.0.2.1
- bgp confederation identifier 64510
- bgp confederation peers 65002
- neighbor 198.51.100.2 remote-as 65002
- neighbor 198.51.100.2 route-map SET_LP out
- network 203.0.113.0/24
-";
-    let r2 = "\
-hostname r2
-interface Ethernet1/1
- no switchport
- ip address 198.51.100.2/30
- no shutdown
-interface Ethernet1/2
- no switchport
- ip address 198.51.100.5/30
- no shutdown
-router bgp 65002
- router-id 192.0.2.2
- confederation identifier 64510
- confederation peers 65001
- neighbor 198.51.100.1
-  remote-as 65001
-  address-family ipv4 unicast
- neighbor 198.51.100.6
-  remote-as 64496
-  address-family ipv4 unicast
-";
+    let r1 = eos_cfg(
+        "r1",
+        &[
+            ("Loopback0", "203.0.113.1/24", ""),
+            ("Ethernet1", "198.51.100.1/30", ""),
+        ],
+        "route-map SET_LP permit 10\n set local-preference 250\n set metric 42\n\
+         router bgp 65001\n router-id 192.0.2.1\n bgp confederation identifier 64510\n\
+         \x20bgp confederation peers 65002\n neighbor 198.51.100.2 remote-as 65002\n\
+         \x20neighbor 198.51.100.2 route-map SET_LP out\n network 203.0.113.0/24\n",
+    );
+    let r2 = "hostname r2\ninterface Ethernet1/1\n no switchport\n ip address 198.51.100.2/30\n no shutdown\n\
+        interface Ethernet1/2\n no switchport\n ip address 198.51.100.5/30\n no shutdown\n\
+        router bgp 65002\n router-id 192.0.2.2\n confederation identifier 64510\n confederation peers 65001\n\
+        \x20neighbor 198.51.100.1\n  remote-as 65001\n  address-family ipv4 unicast\n\
+        \x20neighbor 198.51.100.6\n  remote-as 64496\n  address-family ipv4 unicast\n";
     let dp = dataplane_from_devices([
-        ("r1", parse_device(Platform::AristaEos, r1)),
+        ("r1", parse_device(Platform::AristaEos, &r1)),
         ("r2", parse_device(Platform::CiscoNxos, r2)),
         (
             "r3",
@@ -505,22 +467,22 @@ router bgp 65002
     ]);
     assert!(dp.report().converged);
 
-    let r2_route = bgp_route(&dp, "r2", "203.0.113.0/24");
-    assert_eq!((r2_route.local_preference, r2_route.med), (250, 42));
+    let r2_r = bgp_route(&dp, "r2", "203.0.113.0/24");
     assert_eq!(
         (
-            r2_route.as_path.as_slice(),
-            r2_route.confed_as_path.as_slice()
+            r2_r.local_preference,
+            r2_r.med,
+            r2_r.as_path.as_slice(),
+            r2_r.confed_as_path.as_slice()
         ),
-        (&[][..], &[65001][..])
+        (250, 42, &[][..], &[65001][..])
     );
-
-    let r3_route = bgp_route(&dp, "r3", "203.0.113.0/24");
+    let r3_r = bgp_route(&dp, "r3", "203.0.113.0/24");
     assert_eq!(
         (
-            r3_route.local_preference,
-            r3_route.as_path.as_slice(),
-            r3_route.confed_as_path.as_slice()
+            r3_r.local_preference,
+            r3_r.as_path.as_slice(),
+            r3_r.confed_as_path.as_slice()
         ),
         (100, &[64510][..], &[][..])
     );
@@ -532,36 +494,31 @@ fn bgp_dynamic_listen_range_default_originate_local_as_allowas_in_and_remove_pri
         "r1 65530 192.0.2.1 198.51.100.1->198.51.100.2@65002",
         " network 203.0.113.0 mask 255.255.255.0\ninterface Loopback0\n ip address 203.0.113.1 255.255.255.0\n",
     );
-    let r2 = "\
-hostname r2
-interface GigabitEthernet0/0
- ip address 198.51.100.2 255.255.255.252
-interface GigabitEthernet0/1
- ip address 198.51.100.5 255.255.255.252
-route-map DENY_ALL deny 10
-route-map PERMIT_ALL permit 10
-router bgp 65002
- bgp router-id 192.0.2.2
- bgp listen range 198.51.100.0/30 peer-group DYN_PEERS
- neighbor DYN_PEERS peer-group
- neighbor DYN_PEERS remote-as 65530
- neighbor 198.51.100.6 remote-as 65003
- neighbor 198.51.100.6 local-as 64500 no-prepend replace-as
- neighbor 198.51.100.6 remove-private-as
- neighbor 198.51.100.6 default-originate
- neighbor 198.51.100.6 route-map PERMIT_ALL out
-";
-    let r3_ex = " neighbor 198.51.100.5 allowas-in 1\n";
+    let r2 = ios_cfg(
+        "r2",
+        &[
+            ("GigabitEthernet0/0", "198.51.100.2 255.255.255.252", ""),
+            ("GigabitEthernet0/1", "198.51.100.5 255.255.255.252", ""),
+        ],
+        "route-map DENY_ALL deny 10\nroute-map PERMIT_ALL permit 10\n\
+         router bgp 65002\n bgp router-id 192.0.2.2\n bgp listen range 198.51.100.0/30 peer-group DYN_PEERS\n\
+         \x20neighbor DYN_PEERS peer-group\n neighbor DYN_PEERS remote-as 65530\n\
+         \x20neighbor 198.51.100.6 remote-as 65003\n neighbor 198.51.100.6 local-as 64500 no-prepend replace-as\n\
+         \x20neighbor 198.51.100.6 remove-private-as\n neighbor 198.51.100.6 default-originate\n\
+         \x20neighbor 198.51.100.6 route-map PERMIT_ALL out\n",
+    );
     let dp = dataplane_from_devices([
         ("r1", r1),
-        ("r2", parse_device(Platform::CiscoIos, r2)),
+        ("r2", parse_device(Platform::CiscoIos, &r2)),
         (
             "r3",
-            ios_bgp("r3 65003 192.0.2.3 198.51.100.6->198.51.100.5@64500", r3_ex),
+            ios_bgp(
+                "r3 65003 192.0.2.3 198.51.100.6->198.51.100.5@64500",
+                " neighbor 198.51.100.5 allowas-in 1\n",
+            ),
         ),
     ]);
     assert!(dp.report().converged);
-
     assert_eq!(bgp_route(&dp, "r3", "203.0.113.0/24").as_path, vec![64500]);
     assert_eq!(bgp_route(&dp, "r3", "0.0.0.0/0").as_path, vec![64500]);
 }
@@ -656,21 +613,25 @@ fn bgp_weight_multipath_relax_backup_routes_and_add_path() {
 
 #[test]
 fn bgp_distribute_list_routemap_continue_and_track_evaluator_failover() {
-    let r_track = "\
-hostname r-track
-interface GigabitEthernet0/0
- ip address 198.51.100.1 255.255.255.252
- no shutdown
-interface GigabitEthernet0/1
- ip address 198.51.100.5 255.255.255.252
- no shutdown
-track 1 ip sla 10 reachability
-track 2 interface GigabitEthernet0/0 line-protocol
-ip route 203.0.113.0 255.255.255.0 198.51.100.2 10 track 1
-ip route 203.0.113.0 255.255.255.0 198.51.100.6 200
-";
-    let snap = NetworkSnapshot::new().with_device("r1", parse_device(Platform::CiscoIos, r_track));
-
+    let r_track = ios_cfg(
+        "r-track",
+        &[
+            (
+                "GigabitEthernet0/0",
+                "198.51.100.1 255.255.255.252",
+                " no shutdown\n",
+            ),
+            (
+                "GigabitEthernet0/1",
+                "198.51.100.5 255.255.255.252",
+                " no shutdown\n",
+            ),
+        ],
+        "track 1 ip sla 10 reachability\ntrack 2 interface GigabitEthernet0/0 line-protocol\n\
+         ip route 203.0.113.0 255.255.255.0 198.51.100.2 10 track 1\n\
+         ip route 203.0.113.0 255.255.255.0 198.51.100.6 200\n",
+    );
+    let snap = NetworkSnapshot::new().with_device("r1", parse_device(Platform::CiscoIos, &r_track));
     for (up, expected_ad) in [(true, 10u8), (false, 200)] {
         let dp = Dataplane::from_snapshot_with_tracks(
             &snap,
@@ -682,35 +643,20 @@ ip route 203.0.113.0 255.255.255.0 198.51.100.6 200
         );
     }
 
-    let exp = "\
-hostname exp
-interface Loopback0
- ip address 203.0.113.1 255.255.255.255
-interface Loopback1
- ip address 192.0.2.1 255.255.255.255
-interface GigabitEthernet0/0
- ip address 198.51.100.1 255.255.255.252
- no shutdown
-ip prefix-list ONLY_203 seq 10 permit 203.0.113.1/32
-ip community-list standard DROP_C permit 65001:999
-route-map CONT_OUT permit 10
- match ip address prefix-list ONLY_203
- set community 65001:100 65001:999 additive
- continue 30
-route-map CONT_OUT deny 20
-route-map CONT_OUT permit 30
- set comm-list DROP_C delete
- set origin igp
- set tag 4242
-router bgp 65001
- bgp router-id 192.0.2.1
- neighbor 198.51.100.2 remote-as 65002
- neighbor 198.51.100.2 route-map CONT_OUT out
- neighbor 198.51.100.2 distribute-list ONLY_203 out
- redistribute connected
-";
+    let exp = ios_bgp(
+        "exp 65001 192.0.2.1 198.51.100.1->198.51.100.2@65002",
+        " neighbor 198.51.100.2 route-map CONT_OUT out\n neighbor 198.51.100.2 distribute-list ONLY_203 out\n\
+         \x20redistribute connected\n\
+         interface Loopback0\n ip address 203.0.113.1 255.255.255.255\n\
+         interface Loopback1\n ip address 192.0.2.1 255.255.255.255\n\
+         ip prefix-list ONLY_203 seq 10 permit 203.0.113.1/32\n\
+         ip community-list standard DROP_C permit 65001:999\n\
+         route-map CONT_OUT permit 10\n match ip address prefix-list ONLY_203\n set community 65001:100 65001:999 additive\n continue 30\n\
+         route-map CONT_OUT deny 20\n\
+         route-map CONT_OUT permit 30\n set comm-list DROP_C delete\n set origin igp\n set tag 4242\n",
+    );
     let dp2 = dataplane_from_devices([
-        ("exp", parse_device(Platform::CiscoIos, exp)),
+        ("exp", exp),
         (
             "imp",
             ios_bgp("imp 65002 192.0.2.2 198.51.100.2->198.51.100.1@65001", ""),
@@ -760,53 +706,45 @@ fn recursive_multihop_bgp_nexthop_resolution_and_cycle_guard() {
 
 #[test]
 fn conditional_default_originate_junos_policy_chain_and_all_track_kinds() {
-    let orig = "\
-hostname orig
-interface Loopback0
- ip address 192.0.2.1 255.255.255.255
-interface GigabitEthernet0/0
- ip address 198.51.100.1 255.255.255.252
- no shutdown
-interface GigabitEthernet0/1
- ip address 198.51.100.5 255.255.255.252
- no shutdown
-interface GigabitEthernet0/2
- ip address 198.51.100.9 255.255.255.252
- no shutdown
-ip route 203.0.113.10 255.255.255.255 Null0
-ip prefix-list P_PRESENT seq 10 permit 203.0.113.10/32
-ip prefix-list P_MISSING seq 10 permit 203.0.113.99/32
-route-map RM_COND_OK permit 10
- match ip address prefix-list P_PRESENT
-route-map RM_COND_MISS permit 10
- match ip address prefix-list P_MISSING
-route-map RM_SET_DEF permit 10
- set community 65001:777 additive
- set as-path prepend 65099
-router bgp 65001
- bgp router-id 192.0.2.1
- neighbor 198.51.100.2 remote-as 65002
- neighbor 198.51.100.2 default-originate route-map RM_COND_OK
- neighbor 198.51.100.6 remote-as 65003
- neighbor 198.51.100.6 default-originate route-map RM_COND_MISS
- neighbor 198.51.100.10 remote-as 65004
- neighbor 198.51.100.10 default-originate route-map RM_SET_DEF
- neighbor 198.51.100.10 send-community
-";
-    let l1 = "\
-hostname l1
-interface GigabitEthernet0/0
- ip address 198.51.100.2 255.255.255.252
- no shutdown
-ip prefix-list ALLOW_DEF seq 10 permit 0.0.0.0/0
-router bgp 65002
- bgp router-id 192.0.2.2
- neighbor 198.51.100.1 remote-as 65001
- neighbor 198.51.100.1 distribute-list ALLOW_DEF in
-";
+    let orig = ios_cfg(
+        "orig",
+        &[
+            ("Loopback0", "192.0.2.1 255.255.255.255", ""),
+            (
+                "GigabitEthernet0/0",
+                "198.51.100.1 255.255.255.252",
+                " no shutdown\n",
+            ),
+            (
+                "GigabitEthernet0/1",
+                "198.51.100.5 255.255.255.252",
+                " no shutdown\n",
+            ),
+            (
+                "GigabitEthernet0/2",
+                "198.51.100.9 255.255.255.252",
+                " no shutdown\n",
+            ),
+        ],
+        "ip route 203.0.113.10 255.255.255.255 Null0\n\
+         ip prefix-list P_PRESENT seq 10 permit 203.0.113.10/32\n\
+         ip prefix-list P_MISSING seq 10 permit 203.0.113.99/32\n\
+         route-map RM_COND_OK permit 10\n match ip address prefix-list P_PRESENT\n\
+         route-map RM_COND_MISS permit 10\n match ip address prefix-list P_MISSING\n\
+         route-map RM_SET_DEF permit 10\n set community 65001:777 additive\n set as-path prepend 65099\n\
+         router bgp 65001\n bgp router-id 192.0.2.1\n\
+         \x20neighbor 198.51.100.2 remote-as 65002\n neighbor 198.51.100.2 default-originate route-map RM_COND_OK\n\
+         \x20neighbor 198.51.100.6 remote-as 65003\n neighbor 198.51.100.6 default-originate route-map RM_COND_MISS\n\
+         \x20neighbor 198.51.100.10 remote-as 65004\n neighbor 198.51.100.10 default-originate route-map RM_SET_DEF\n\
+         \x20neighbor 198.51.100.10 send-community\n",
+    );
+    let l1 = ios_bgp(
+        "l1 65002 192.0.2.2 198.51.100.2->198.51.100.1@65001",
+        " neighbor 198.51.100.1 distribute-list ALLOW_DEF in\nip prefix-list ALLOW_DEF seq 10 permit 0.0.0.0/0\n",
+    );
     let dp = dataplane_from_devices([
-        ("orig", parse_device(Platform::CiscoIos, orig)),
-        ("l1", parse_device(Platform::CiscoIos, l1)),
+        ("orig", parse_device(Platform::CiscoIos, &orig)),
+        ("l1", l1),
         (
             "l2",
             ios_bgp("l2 65003 192.0.2.3 198.51.100.6->198.51.100.5@65001", ""),
@@ -817,32 +755,32 @@ router bgp 65002
         ),
     ]);
     assert!(dp.report().converged);
-    assert!(bgp_has(&dp, "l1", "0.0.0.0/0"));
-    assert!(!bgp_has(&dp, "l2", "0.0.0.0/0"));
+    assert!(bgp_has(&dp, "l1", "0.0.0.0/0") && !bgp_has(&dp, "l2", "0.0.0.0/0"));
     let l3_def = bgp_route(&dp, "l3", "0.0.0.0/0");
-    assert!(l3_def.communities.contains("65001:777"));
-    assert_eq!(l3_def.as_path, vec![65001, 65099]);
+    assert!(l3_def.communities.contains("65001:777") && l3_def.as_path == vec![65001, 65099]);
 
-    let track_cfg = "\
-hostname r-tracks
-interface GigabitEthernet0/0
- ip address 198.51.100.1 255.255.255.252
- no shutdown
-interface GigabitEthernet0/1
- ip address 198.51.100.5 255.255.255.252
- shutdown
-track 1 interface GigabitEthernet0/0 line-protocol
-track 2 interface GigabitEthernet0/1 line-protocol
-track 3 ip route 198.51.100.0 255.255.255.252 reachability
-track 4 ip route 203.0.113.0 255.255.255.0 reachability
-track 5 ip sla 100 reachability
-ip route 192.0.2.10 255.255.255.255 198.51.100.2 track 1
-ip route 192.0.2.20 255.255.255.255 198.51.100.2 track 2
-ip route 192.0.2.30 255.255.255.255 198.51.100.2 track 3
-ip route 192.0.2.40 255.255.255.255 198.51.100.2 track 4
-ip route 192.0.2.50 255.255.255.255 198.51.100.2 track 5
-";
-    let t_dev = parse_device(Platform::CiscoIos, track_cfg);
+    let track_cfg = ios_cfg(
+        "r-tracks",
+        &[
+            (
+                "GigabitEthernet0/0",
+                "198.51.100.1 255.255.255.252",
+                " no shutdown\n",
+            ),
+            (
+                "GigabitEthernet0/1",
+                "198.51.100.5 255.255.255.252",
+                " shutdown\n",
+            ),
+        ],
+        "track 1 interface GigabitEthernet0/0 line-protocol\ntrack 2 interface GigabitEthernet0/1 line-protocol\n\
+         track 3 ip route 198.51.100.0 255.255.255.252 reachability\ntrack 4 ip route 203.0.113.0 255.255.255.0 reachability\n\
+         track 5 ip sla 100 reachability\n\
+         ip route 192.0.2.10 255.255.255.255 198.51.100.2 track 1\nip route 192.0.2.20 255.255.255.255 198.51.100.2 track 2\n\
+         ip route 192.0.2.30 255.255.255.255 198.51.100.2 track 3\nip route 192.0.2.40 255.255.255.255 198.51.100.2 track 4\n\
+         ip route 192.0.2.50 255.255.255.255 198.51.100.2 track 5\n",
+    );
+    let t_dev = parse_device(Platform::CiscoIos, &track_cfg);
     let ribs = hier_config_dataplane::compute_device_ribs_with_tracks(
         &t_dev.neutral,
         &TrackEvaluator::new(),

@@ -117,30 +117,53 @@ fn build_vrrp_snapshot() -> NetworkSnapshot {
         .with_device("r2", device_with_platform(r2, Platform::AristaEos))
 }
 
-#[allow(clippy::too_many_lines)]
 fn build_multi_protocol_snapshot() -> NetworkSnapshot {
-    let mut r1 = NeutralConfig::new();
-    r1.system.hostname = Some("r1".to_string());
-    r1.vrfs.insert(
-        "CORP".to_string(),
-        NeutralVrf {
-            name: "CORP".to_string(),
-            ..NeutralVrf::default()
-        },
-    );
-    r1.interfaces.insert(
-        "Loopback0".to_string(),
-        routed_iface("Loopback0", "192.0.2.1/32", None),
-    );
-    r1.interfaces.insert(
-        "Ethernet1".to_string(),
-        routed_iface("Ethernet1", "10.0.12.1/30", None),
-    );
-    r1.interfaces.insert(
-        "Ethernet2".to_string(),
-        routed_iface("Ethernet2", "10.0.13.1/30", None),
-    );
+    let mk_node = |name: &str,
+                   ifaces: &[(&str, &str)],
+                   ospf_nets: &[(&str, u32)],
+                   asn: u32,
+                   nbrs: &[(&str, u32, Option<&str>, bool)]| {
+        let mut cfg = NeutralConfig::new();
+        cfg.system.hostname = Some(name.to_string());
+        for &(ifn, cidr) in ifaces {
+            cfg.interfaces
+                .insert(ifn.to_string(), routed_iface(ifn, cidr, None));
+        }
+        let mut ospf = OspfProcess::new("1");
+        for &(net, area) in ospf_nets {
+            ospf.networks.push(OspfNetwork {
+                prefix: net.parse::<Ipv4Prefix>().expect("prefix"),
+                area,
+            });
+        }
+        cfg.routing.ospf_processes.push(ospf);
+        let mut bgp = BgpProcess::new(asn);
+        for &(peer, ras, imp, enabled) in nbrs {
+            let mut n = BgpNeighbor::new(peer.parse().expect("peer"));
+            n.remote_as = Some(ras);
+            n.import_policy = imp.map(str::to_string);
+            n.enabled = enabled;
+            bgp.neighbors.insert(n.peer_ip, n);
+        }
+        cfg.routing.bgp_processes.push(bgp);
+        cfg
+    };
 
+    let mut r1 = mk_node(
+        "r1",
+        &[
+            ("Loopback0", "192.0.2.1/32"),
+            ("Ethernet1", "10.0.12.1/30"),
+            ("Ethernet2", "10.0.13.1/30"),
+        ],
+        &[("10.0.12.0/30", 0), ("10.0.13.0/30", 1)],
+        65001,
+        &[
+            ("10.0.12.2", 65002, Some("CUSTOMER_IN"), true),
+            ("10.0.13.2", 65003, None, false),
+        ],
+    );
+    r1.vrfs.insert("CORP".to_string(), NeutralVrf::new("CORP"));
     r1.security_mut().ipv4_acls.insert(
         "EDGE_IN".to_string(),
         IpAccessList {
@@ -148,7 +171,6 @@ fn build_multi_protocol_snapshot() -> NetworkSnapshot {
             lines: Vec::new(),
         },
     );
-
     r1.policy_mut().prefix_lists.insert(
         "CUSTOMER_NETS".to_string(),
         PrefixList {
@@ -162,7 +184,6 @@ fn build_multi_protocol_snapshot() -> NetworkSnapshot {
             }],
         },
     );
-
     let mut stmt10 = RoutePolicyStatement::new(RoutePolicyAction::Permit);
     stmt10.sequence = Some(10);
     stmt10.match_prefix_lists.push("CUSTOMER_NETS".to_string());
@@ -177,75 +198,25 @@ fn build_multi_protocol_snapshot() -> NetworkSnapshot {
             statements: vec![stmt10, stmt20],
         },
     );
-
-    let mut r1_ospf = OspfProcess::new("1");
-    r1_ospf.networks.push(OspfNetwork {
-        prefix: "10.0.12.0/30".parse::<Ipv4Prefix>().expect("prefix"),
-        area: 0,
-    });
-    r1_ospf.networks.push(OspfNetwork {
-        prefix: "10.0.13.0/30".parse::<Ipv4Prefix>().expect("prefix"),
-        area: 1,
-    });
-    r1.routing.ospf_processes.push(r1_ospf);
-
-    let mut r1_bgp = BgpProcess::new(65001);
-    let mut nbr12 = BgpNeighbor::new(IpAddr::V4(Ipv4Addr::new(10, 0, 12, 2)));
-    nbr12.remote_as = Some(65002);
-    nbr12.import_policy = Some("CUSTOMER_IN".to_string());
-    r1_bgp.neighbors.insert(nbr12.peer_ip, nbr12);
-
-    // Administratively shutdown neighbor (must NOT appear in BgpEdgesQuestion).
-    let mut nbr_shut = BgpNeighbor::new(IpAddr::V4(Ipv4Addr::new(10, 0, 13, 2)));
-    nbr_shut.remote_as = Some(65003);
-    nbr_shut.enabled = false;
-    r1_bgp.neighbors.insert(nbr_shut.peer_ip, nbr_shut);
-    r1.routing.bgp_processes.push(r1_bgp);
-
     r1.routing
         .static_routes
         .push(static_route_ip(DEFAULT_VRF, "198.51.100.0/24", "10.0.12.2"));
 
-    let mut r2 = NeutralConfig::new();
-    r2.system.hostname = Some("r2".to_string());
-    r2.interfaces.insert(
-        "Loopback0".to_string(),
-        routed_iface("Loopback0", "192.0.2.2/32", None),
+    let r2 = mk_node(
+        "r2",
+        &[("Loopback0", "192.0.2.2/32"), ("Ethernet1", "10.0.12.2/30")],
+        &[("10.0.12.0/30", 0)],
+        65002,
+        &[("10.0.12.1", 65001, None, true)],
     );
-    r2.interfaces.insert(
-        "Ethernet1".to_string(),
-        routed_iface("Ethernet1", "10.0.12.2/30", None),
-    );
-    let mut r2_ospf = OspfProcess::new("1");
-    r2_ospf.networks.push(OspfNetwork {
-        prefix: "10.0.12.0/30".parse::<Ipv4Prefix>().expect("prefix"),
-        area: 0,
-    });
-    r2.routing.ospf_processes.push(r2_ospf);
-    let mut r2_bgp = BgpProcess::new(65002);
-    let mut nbr21 = BgpNeighbor::new(IpAddr::V4(Ipv4Addr::new(10, 0, 12, 1)));
-    nbr21.remote_as = Some(65001);
-    r2_bgp.neighbors.insert(nbr21.peer_ip, nbr21);
-    r2.routing.bgp_processes.push(r2_bgp);
-
     // r3 has an OSPF area mismatch with r1 (area 2 vs area 1) so OspfEdgesQuestion excludes it.
-    let mut r3 = NeutralConfig::new();
-    r3.system.hostname = Some("r3".to_string());
-    r3.interfaces.insert(
-        "Ethernet1".to_string(),
-        routed_iface("Ethernet1", "10.0.13.2/30", None),
+    let r3 = mk_node(
+        "r3",
+        &[("Ethernet1", "10.0.13.2/30")],
+        &[("10.0.13.0/30", 2)],
+        65003,
+        &[("10.0.13.1", 65001, None, true)],
     );
-    let mut r3_ospf = OspfProcess::new("1");
-    r3_ospf.networks.push(OspfNetwork {
-        prefix: "10.0.13.0/30".parse::<Ipv4Prefix>().expect("prefix"),
-        area: 2,
-    });
-    r3.routing.ospf_processes.push(r3_ospf);
-    let mut r3_bgp = BgpProcess::new(65003);
-    let mut nbr31 = BgpNeighbor::new(IpAddr::V4(Ipv4Addr::new(10, 0, 13, 1)));
-    nbr31.remote_as = Some(65001);
-    r3_bgp.neighbors.insert(nbr31.peer_ip, nbr31);
-    r3.routing.bgp_processes.push(r3_bgp);
 
     NetworkSnapshot::new()
         .with_device("r1", device_with_platform(r1, Platform::CiscoIos))

@@ -9,9 +9,9 @@
 //! - `#3543`: Fast coarse-grained reachability check for control-plane/tunnel convergence
 
 use crate::common::{
-    access_iface, assert_l2_same, assert_l3_edge, bundle_member_iface, device_with_platform,
-    dot1q_subiface, fhrp_v6_iface, ip4, l1_edges, model_with_interfaces, ni, routed_iface,
-    routed_iface1, snap_models, svi_iface, trunk_iface, tunnel_iface, v4,
+    access_iface, assert_l2_pairs, assert_l3_edges, bundle_member_iface, device_with_platform,
+    dot1q_subiface, fhrp_iface, ifaces_model, ip4, l1_edges, model_with_interfaces, ni,
+    routed_iface, routed_iface1, snap_models, svi_iface, trunk_iface, tunnel_iface, v4,
 };
 use hier_config_core::Platform;
 use hier_config_ir::{
@@ -29,23 +29,15 @@ use std::net::{IpAddr, Ipv6Addr};
 #[test]
 fn bf_8606_fhrp_group_id_reused_on_separate_l2_domains_does_not_collide() {
     let vip6 = IpAddr::V6("fe80::1".parse::<Ipv6Addr>().expect("valid v6"));
-    let vrrp = |i, ip, prio| fhrp_v6_iface(i, ip, FhrpProtocol::Vrrp, 1, vip6, prio);
-    let r1 = model_with_interfaces(
-        None,
-        &[],
-        [
-            vrrp("Ethernet1", "2001:db8:1::1/64", 120),
-            vrrp("Ethernet2", "2001:db8:2::1/64", 110),
-        ],
-    );
-    let r2 = model_with_interfaces(
-        None,
-        &[],
-        [
-            vrrp("Ethernet1", "2001:db8:1::2/64", 100),
-            vrrp("Ethernet2", "2001:db8:2::2/64", 150),
-        ],
-    );
+    let vrrp = |i, ip, prio| fhrp_iface(i, None, Some(ip), FhrpProtocol::Vrrp, 1, vip6, prio, true);
+    let r1 = ifaces_model([
+        vrrp("Ethernet1", "2001:db8:1::1/64", 120),
+        vrrp("Ethernet2", "2001:db8:2::1/64", 110),
+    ]);
+    let r2 = ifaces_model([
+        vrrp("Ethernet1", "2001:db8:1::2/64", 100),
+        vrrp("Ethernet2", "2001:db8:2::2/64", 150),
+    ]);
 
     let snap = snap_models([("r1", r1), ("r2", r2)]).with_layer1(l1_edges(&[
         ("r1", "Ethernet1", "r2", "Ethernet1"),
@@ -74,17 +66,14 @@ fn bf_8606_fhrp_group_id_reused_on_separate_l2_domains_does_not_collide() {
 #[test]
 fn bf_8606_fhrp_group_id_reused_on_separate_subnets_without_l1_does_not_collide() {
     let vip6 = IpAddr::V6("fe80::1".parse::<Ipv6Addr>().expect("valid v6"));
-    let hsrp = |i, ip, prio| fhrp_v6_iface(i, ip, FhrpProtocol::Hsrp, 10, vip6, prio);
-    let r1 = model_with_interfaces(
-        None,
-        &[],
-        [
-            hsrp("Ethernet1", "2001:db8:10::1/64", 120),
-            hsrp("Ethernet2", "2001:db8:20::1/64", 100),
-        ],
-    );
+    let hsrp =
+        |i, ip, prio| fhrp_iface(i, None, Some(ip), FhrpProtocol::Hsrp, 10, vip6, prio, true);
+    let r1 = ifaces_model([
+        hsrp("Ethernet1", "2001:db8:10::1/64", 120),
+        hsrp("Ethernet2", "2001:db8:20::1/64", 100),
+    ]);
 
-    let snap = NetworkSnapshot::new().with_device("r1", NeutralDeviceConfig::from_model(r1));
+    let snap = snap_models([("r1", r1)]);
     let topo = snap.synthesize();
     let active = resolve_fhrp_active_owners(&snap, &topo.layer2);
     assert_eq!(
@@ -97,17 +86,13 @@ fn bf_8606_fhrp_group_id_reused_on_separate_subnets_without_l1_does_not_collide(
 
 #[test]
 fn bf_9045_port_channel_members_inherit_trunk_and_access_switchport_settings() {
-    let sw = model_with_interfaces(
-        None,
-        &[],
-        [
-            trunk_iface("Port-Channel1", Some(10), &[10, 20, 30]),
-            bundle_member_iface("Ethernet1", "Port-Channel1"),
-            access_iface("Port-Channel2", 40),
-            bundle_member_iface("Ethernet2", "Port-Channel2"),
-        ],
-    );
-    let snap = NetworkSnapshot::new().with_device("sw1", NeutralDeviceConfig::from_model(sw));
+    let sw = ifaces_model([
+        trunk_iface("Port-Channel1", Some(10), &[10, 20, 30]),
+        bundle_member_iface("Ethernet1", "Port-Channel1"),
+        access_iface("Port-Channel2", 40),
+        bundle_member_iface("Ethernet2", "Port-Channel2"),
+    ]);
+    let snap = snap_models([("sw1", sw)]);
 
     let eff1 = snap
         .effective_switchport_settings(&ni("sw1", "Ethernet1"))
@@ -221,57 +206,47 @@ fn bf_5867_junos_and_cisco_vtp_transparent_only_forward_defined_vlans() {
     }
 
     let topo = snap.synthesize();
-    assert_l2_same(
+    assert_l2_pairs(
         &topo.layer2,
-        ("junos1", "irb.10"),
-        ("cisco1", "Vlan10"),
-        true,
-    );
-    assert_l2_same(
-        &topo.layer2,
-        ("junos1", "irb.20"),
-        ("cisco1", "Vlan20"),
-        false,
+        &[
+            (("junos1", "irb.10"), ("cisco1", "Vlan10"), true),
+            (("junos1", "irb.20"), ("cisco1", "Vlan20"), false),
+        ],
     );
 }
 
 #[test]
 fn bf_2954_ipsec_tunnel_marked_down_when_session_fails_to_establish() {
-    let r1 = model_with_interfaces(
-        None,
-        &[],
-        [
-            svi_iface("Loopback0", "192.0.2.1/32"),
-            tunnel_iface(
-                "Tunnel0",
-                Some("10.255.0.1/30"),
-                ip4(192, 0, 2, 1),
-                ip4(192, 0, 2, 2),
-                Some(("PROF-OK", "shared-key")),
-            ),
-            tunnel_iface(
-                "Tunnel1",
-                Some("10.255.1.1/30"),
-                ip4(192, 0, 2, 1),
-                ip4(192, 0, 2, 99),
-                Some(("PROF-BAD", "wrong-key")),
-            ),
-        ],
-    );
-    let r2 = model_with_interfaces(
-        None,
-        &[],
-        [
-            svi_iface("Loopback0", "192.0.2.2/32"),
-            tunnel_iface(
-                "Tunnel0",
-                Some("10.255.0.2/30"),
-                ip4(192, 0, 2, 2),
-                ip4(192, 0, 2, 1),
-                Some(("PROF-OK", "shared-key")),
-            ),
-        ],
-    );
+    let r1 = ifaces_model([
+        svi_iface("Loopback0", "192.0.2.1/32"),
+        tunnel_iface(
+            "Tunnel0",
+            Some("10.255.0.1/30"),
+            Some(ip4(192, 0, 2, 1)),
+            Some(ip4(192, 0, 2, 2)),
+            None,
+            Some(("PROF-OK", "shared-key")),
+        ),
+        tunnel_iface(
+            "Tunnel1",
+            Some("10.255.1.1/30"),
+            Some(ip4(192, 0, 2, 1)),
+            Some(ip4(192, 0, 2, 99)),
+            None,
+            Some(("PROF-BAD", "wrong-key")),
+        ),
+    ]);
+    let r2 = ifaces_model([
+        svi_iface("Loopback0", "192.0.2.2/32"),
+        tunnel_iface(
+            "Tunnel0",
+            Some("10.255.0.2/30"),
+            Some(ip4(192, 0, 2, 2)),
+            Some(ip4(192, 0, 2, 1)),
+            None,
+            Some(("PROF-OK", "shared-key")),
+        ),
+    ]);
 
     let snap = snap_models([("r1", r1), ("r2", r2)]);
     let topo = snap.synthesize();
@@ -307,22 +282,14 @@ fn bf_2954_ipsec_tunnel_marked_down_when_session_fails_to_establish() {
 
 #[test]
 fn bf_4128_omitted_parent_interface_dependencies_and_l2_binding() {
-    let r1 = model_with_interfaces(
-        None,
-        &[],
-        [
-            dot1q_subiface("Port-Channel1.1", 10, "10.10.0.1/24"),
-            bundle_member_iface("Ethernet1", "Port-Channel1"),
-        ],
-    );
-    let r2 = model_with_interfaces(
-        None,
-        &[],
-        [
-            NeutralInterface::new("Port-Channel1"),
-            dot1q_subiface("Port-Channel1.1", 10, "10.10.0.2/24"),
-        ],
-    );
+    let r1 = ifaces_model([
+        dot1q_subiface("Port-Channel1.1", 10, "10.10.0.1/24"),
+        bundle_member_iface("Ethernet1", "Port-Channel1"),
+    ]);
+    let r2 = ifaces_model([
+        NeutralInterface::new("Port-Channel1"),
+        dot1q_subiface("Port-Channel1.1", 10, "10.10.0.2/24"),
+    ]);
 
     let snap = snap_models([("r1", r1), ("r2", r2)]).with_layer1(l1_edges(&[(
         "r1",
@@ -403,75 +370,57 @@ fn bf_1610_preserve_configured_order_of_dns_ntp_aaa_servers() {
     let decoded: NeutralConfig =
         serde_json::from_str(&cfg.to_json(false).expect("serialize")).expect("deserialize");
     let dmgmt = decoded.management.as_deref().expect("management");
+    let dns: Vec<&str> = dmgmt
+        .time_and_naming
+        .dns_servers
+        .iter()
+        .map(|s| s.address.as_str())
+        .collect();
+    let ntp: Vec<&str> = dmgmt
+        .time_and_naming
+        .ntp_servers
+        .iter()
+        .map(|s| s.address.as_str())
+        .collect();
+    let aaa: Vec<&str> = dmgmt.aaa.server_groups["CORP"]
+        .servers
+        .iter()
+        .map(|s| s.host.as_str())
+        .collect();
+    assert_eq!(dns, ["9.9.9.9", "1.1.1.1", "8.8.8.8"]);
     assert_eq!(
-        dmgmt
-            .time_and_naming
-            .dns_servers
-            .iter()
-            .map(|s| s.address.as_str())
-            .collect::<Vec<_>>(),
-        ["9.9.9.9", "1.1.1.1", "8.8.8.8"]
-    );
-    assert_eq!(
-        dmgmt
-            .time_and_naming
-            .ntp_servers
-            .iter()
-            .map(|s| s.address.as_str())
-            .collect::<Vec<_>>(),
+        ntp,
         [
             "time3.example.net",
             "time1.example.net",
             "time2.example.net"
         ]
     );
-    assert_eq!(
-        dmgmt.aaa.server_groups["CORP"]
-            .servers
-            .iter()
-            .map(|s| s.host.as_str())
-            .collect::<Vec<_>>(),
-        ["10.0.0.30", "10.0.0.10", "10.0.0.20"]
-    );
+    assert_eq!(aaa, ["10.0.0.30", "10.0.0.10", "10.0.0.20"]);
 }
 
 #[test]
 fn bf_3543_fast_coarse_grained_reachability_filters_tunnel_convergence() {
-    let r1 = model_with_interfaces(
-        None,
-        &[],
-        [
-            svi_iface("Loopback0", "192.0.2.1/32"),
-            svi_iface("Ethernet0", "10.0.12.1/30"),
-            tunnel_iface("Tunnel0", None, ip4(192, 0, 2, 1), ip4(192, 0, 2, 3), None),
-            tunnel_iface("Tunnel1", None, ip4(192, 0, 2, 1), ip4(192, 0, 2, 4), None),
-        ],
-    );
-    let r2 = model_with_interfaces(
-        None,
-        &[],
-        [
-            svi_iface("Ethernet0", "10.0.12.2/30"),
-            svi_iface("Ethernet1", "10.0.23.1/30"),
-        ],
-    );
-    let r3 = model_with_interfaces(
-        None,
-        &[],
-        [
-            svi_iface("Loopback0", "192.0.2.3/32"),
-            svi_iface("Ethernet1", "10.0.23.2/30"),
-            tunnel_iface("Tunnel0", None, ip4(192, 0, 2, 3), ip4(192, 0, 2, 1), None),
-        ],
-    );
-    let r4 = model_with_interfaces(
-        None,
-        &[],
-        [
-            svi_iface("Loopback0", "192.0.2.4/32"),
-            tunnel_iface("Tunnel1", None, ip4(192, 0, 2, 4), ip4(192, 0, 2, 1), None),
-        ],
-    );
+    let tun = |name, src, dst| tunnel_iface(name, None, Some(src), Some(dst), None, None);
+    let r1 = ifaces_model([
+        svi_iface("Loopback0", "192.0.2.1/32"),
+        svi_iface("Ethernet0", "10.0.12.1/30"),
+        tun("Tunnel0", ip4(192, 0, 2, 1), ip4(192, 0, 2, 3)),
+        tun("Tunnel1", ip4(192, 0, 2, 1), ip4(192, 0, 2, 4)),
+    ]);
+    let r2 = ifaces_model([
+        svi_iface("Ethernet0", "10.0.12.2/30"),
+        svi_iface("Ethernet1", "10.0.23.1/30"),
+    ]);
+    let r3 = ifaces_model([
+        svi_iface("Loopback0", "192.0.2.3/32"),
+        svi_iface("Ethernet1", "10.0.23.2/30"),
+        tun("Tunnel0", ip4(192, 0, 2, 3), ip4(192, 0, 2, 1)),
+    ]);
+    let r4 = ifaces_model([
+        svi_iface("Loopback0", "192.0.2.4/32"),
+        tun("Tunnel1", ip4(192, 0, 2, 4), ip4(192, 0, 2, 1)),
+    ]);
 
     let snap = snap_models([("r1", r1), ("r2", r2), ("r3", r3), ("r4", r4)]);
     let topo = snap.synthesize();
@@ -481,14 +430,14 @@ fn bf_3543_fast_coarse_grained_reachability_filters_tunnel_convergence() {
         &topo.ip_owners,
         "r1",
         DEFAULT_VRF,
-        ip4(192, 0, 2, 3),
+        ip4(192, 0, 2, 3)
     ));
     assert!(!is_underlay_ip_reachable_fast(
         &topo.layer3,
         &topo.ip_owners,
         "r1",
         DEFAULT_VRF,
-        ip4(192, 0, 2, 4),
+        ip4(192, 0, 2, 4)
     ));
 
     let reachable_tunnels =
@@ -507,33 +456,30 @@ fn bf_3543_fast_coarse_grained_reachability_filters_tunnel_convergence() {
 
 #[test]
 fn bf_4850_logical_tunnel_peer_interface_synthesizes_cross_vrf_l3_edges() {
-    let mut lt0 = NeutralInterface::new("lt-0/0/0.0");
-    lt0.l3_mut().vrf = Some("VRF_A".to_string());
-    lt0.l3_mut().ipv4_addresses.push(v4("10.0.0.1/30"));
-    let mut lt1 = NeutralInterface::new("lt-0/0/0.1");
-    lt1.l3_mut().vrf = Some("VRF_B".to_string());
-    lt1.l3_mut().ipv4_addresses.push(v4("10.0.0.2/30"));
-
-    let mut r1_dev = NeutralDeviceConfig::from_model(model_with_interfaces(None, &[], [lt0, lt1]));
+    let lt = |name, vrf: &str, cidr| {
+        let mut iface = NeutralInterface::new(name);
+        iface.l3_mut().vrf = Some(vrf.to_string());
+        iface.l3_mut().ipv4_addresses.push(v4(cidr));
+        iface
+    };
+    let mut r1_dev = NeutralDeviceConfig::from_model(ifaces_model([
+        lt("lt-0/0/0.0", "VRF_A", "10.0.0.1/30"),
+        lt("lt-0/0/0.1", "VRF_B", "10.0.0.2/30"),
+    ]));
     let ext = r1_dev.vendor_ext_mut(Platform::JuniperJunos).data_mut();
     ext.interface_peers
-        .insert("lt-0/0/0.0".to_string(), "lt-0/0/0.1".to_string());
+        .insert("lt-0/0/0.0".into(), "lt-0/0/0.1".into());
     ext.interface_peers
-        .insert("lt-0/0/0.1".to_string(), "lt-0/0/0.0".to_string());
+        .insert("lt-0/0/0.1".into(), "lt-0/0/0.0".into());
     let topo = NetworkSnapshot::new()
         .with_device("r1", r1_dev)
         .synthesize();
 
-    assert_l3_edge(
+    assert_l3_edges(
         &topo.layer3,
-        ("r1", "lt-0/0/0.0"),
-        ("r1", "lt-0/0/0.1"),
-        true,
-    );
-    assert_l3_edge(
-        &topo.layer3,
-        ("r1", "lt-0/0/0.1"),
-        ("r1", "lt-0/0/0.0"),
-        true,
+        &[
+            (("r1", "lt-0/0/0.0"), ("r1", "lt-0/0/0.1"), true),
+            (("r1", "lt-0/0/0.1"), ("r1", "lt-0/0/0.0"), true),
+        ],
     );
 }

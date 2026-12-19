@@ -8,15 +8,16 @@ use hier_config_dataplane::rib::RibNextHop;
 use hier_config_ir::routing::{BgpConditionalAdvertisement, BgpConditionalInjection};
 use hier_config_ir::{
     AclAction, BgpAggregate, CommunityList, CommunityListEntry, DEFAULT_VRF, NeutralDeviceConfig,
-    RoutePolicyAction, RoutePolicyContext, RoutePolicyStatement, StaticRouteNextHop,
-    evaluate_policy_chain, evaluate_route_policy_full,
+    RoutePolicyAction, RoutePolicyContext, RoutePolicyStatement, evaluate_policy_chain,
+    evaluate_route_policy_full,
 };
 use hier_config_topology::NetworkSnapshot;
 
 use crate::common::{
-    bgp_has, bgp_nbr_mut, bgp_node, bgp_route, dataplane_from_devices, insert_policy,
-    insert_prefix_list, ip_pfx as pfx, ip4, make_bgp_device, make_policy,
-    make_prefix_list as make_pl, pl_entry, static_route,
+    add_pl, bgp_has, bgp_nbr_mut, bgp_node, bgp_route, bgp_route_opt, dataplane_from_devices,
+    insert_permit_policy, insert_policy, ip_pfx as pfx, ip4, make_bgp_device, make_policy,
+    make_prefix_list as make_pl, rp_stmt, set_confed, set_export_policy, set_import_policy,
+    static_discard,
 };
 
 fn bgp_dev(
@@ -55,15 +56,10 @@ fn r2_default_peer() -> NeutralDeviceConfig {
 }
 
 fn pl_match_policy(dev: &mut NeutralDeviceConfig, pl_name: &str, cidr: &str, policy_name: &str) {
-    insert_prefix_list(&mut dev.neutral, pl_name, vec![pl_entry(10, cidr, None)]);
-    insert_policy(
-        &mut dev.neutral,
-        policy_name,
-        vec![RoutePolicyStatement {
-            match_prefix_lists: vec![pl_name.to_string()],
-            ..RoutePolicyStatement::new(RoutePolicyAction::Permit)
-        }],
-    );
+    add_pl(&mut dev.neutral, pl_name, cidr, None);
+    insert_permit_policy(&mut dev.neutral, policy_name, |s| {
+        s.match_prefix_lists = vec![pl_name.to_string()];
+    });
 }
 
 #[test]
@@ -130,16 +126,9 @@ fn bf_10535_10544_deterministic_med_and_always_compare_med() {
                 &format!("{cidr}:{dst_ip}@65000"),
                 "198.51.100.1/24",
             );
-            insert_policy(
-                &mut d.neutral,
-                "SET_MED",
-                vec![RoutePolicyStatement {
-                    set_metric: Some(med),
-                    ..RoutePolicyStatement::new(RoutePolicyAction::Permit)
-                }],
-            );
-            bgp_nbr_mut(&mut d, dst_ip.parse().expect("ip")).export_policy =
-                Some("SET_MED".to_string());
+            set_export_policy(&mut d, dst_ip.parse().expect("ip"), "SET_MED", |s| {
+                s.set_metric = Some(med);
+            });
             devs.push((name, d));
         }
         let dp = dataplane_from_devices(devs);
@@ -216,10 +205,8 @@ fn bf_10482_peer_as_suppression_evaluated_post_remove_private() {
 
         let mut r3 = leaf("r3", 65003, 3, "10.0.23.2/30:10.0.23.1@100");
         bgp_nbr_mut(&mut r3, ip4(10, 0, 23, 1)).allowas_in = Some(1);
-        dataplane_from_devices([("r1", r1), ("r2", r2), ("r3", r3)])
-            .bgp_routes("r3", DEFAULT_VRF)
-            .and_then(|m| m.get(&pfx("198.51.100.0/24")))
-            .map(|r| r.as_path.clone())
+        let dp = dataplane_from_devices([("r1", r1), ("r2", r2), ("r3", r3)]);
+        bgp_route_opt(&dp, "r3", "198.51.100.0/24").map(|r| r.as_path.clone())
     };
     assert_eq!(run(false, false), None);
     assert_eq!(run(true, false), Some(vec![100]));
@@ -235,10 +222,7 @@ fn bf_10421_10420_confed_strip_on_local_as_exit_and_confed_id_loop_check() {
         "10.0.12.1/30:10.0.12.2@65102",
         "198.51.100.1/24",
     );
-    r1.neutral.routing.bgp_processes[0].confederation_id = Some(65000);
-    r1.neutral.routing.bgp_processes[0]
-        .confederation_peers
-        .push(65102);
+    set_confed(&mut r1, 65000, &[65102]);
 
     let mut r2 = hub(
         "r2",
@@ -246,13 +230,8 @@ fn bf_10421_10420_confed_strip_on_local_as_exit_and_confed_id_loop_check() {
         2,
         "10.0.12.2/30:10.0.12.1@65101;10.0.23.1/30:10.0.23.2@65003",
     );
-    let b2 = &mut r2.neutral.routing.bgp_processes[0];
-    b2.confederation_id = Some(65000);
-    b2.confederation_peers.push(65101);
-    b2.neighbors
-        .get_mut(&ip4(10, 0, 23, 2))
-        .expect("n23")
-        .local_as = Some(65000);
+    set_confed(&mut r2, 65000, &[65101]);
+    bgp_nbr_mut(&mut r2, ip4(10, 0, 23, 2)).local_as = Some(65000);
 
     let r3 = leaf("r3", 65003, 3, "10.0.23.2/30:10.0.23.1@65000");
     let dp = dataplane_from_devices([("r1", r1), ("r2", r2), ("r3", r3)]);
@@ -270,15 +249,9 @@ fn bf_10421_10420_confed_strip_on_local_as_exit_and_confed_id_loop_check() {
         "10.0.1.1/30:10.0.1.2@65999",
         "203.0.113.1/24",
     );
-    insert_policy(
-        &mut tx.neutral,
-        "PREPEND_CONFED",
-        vec![RoutePolicyStatement {
-            set_as_path_prepend: vec![65000],
-            ..RoutePolicyStatement::new(RoutePolicyAction::Permit)
-        }],
-    );
-    bgp_nbr_mut(&mut tx, ip4(10, 0, 1, 2)).export_policy = Some("PREPEND_CONFED".to_string());
+    set_export_policy(&mut tx, ip4(10, 0, 1, 2), "PREPEND_CONFED", |s| {
+        s.set_as_path_prepend = vec![65000];
+    });
 
     let mut rx = leaf("rx", 65102, 2, "10.0.1.2/30:10.0.1.1@65003");
     rx.neutral.routing.bgp_processes[0].confederation_id = Some(65000);
@@ -304,22 +277,12 @@ fn bf_7611_junos_export_active_main_rib_routes() {
         &[],
         &[(ip4(10, 0, 12, 2), 65002)],
     );
-    insert_prefix_list(
-        &mut r1.neutral,
-        "ALLOW_198",
-        vec![pl_entry(10, "198.51.100.0/24", None)],
-    );
-    insert_policy(
-        &mut r1.neutral,
-        "JUNOS_EXP",
-        vec![RoutePolicyStatement {
-            match_prefix_lists: vec!["ALLOW_198".to_string()],
-            set_metric: Some(42),
-            ..RoutePolicyStatement::new(RoutePolicyAction::Permit)
-        }],
-    );
+    add_pl(&mut r1.neutral, "ALLOW_198", "198.51.100.0/24", None);
     r1.neutral.routing.bgp_processes[0].export_active_rib_routes = true;
-    bgp_nbr_mut(&mut r1, ip4(10, 0, 12, 2)).export_policy = Some("JUNOS_EXP".to_string());
+    set_export_policy(&mut r1, ip4(10, 0, 12, 2), "JUNOS_EXP", |s| {
+        s.match_prefix_lists = vec!["ALLOW_198".into()];
+        s.set_metric = Some(42);
+    });
 
     let dp = dataplane_from_devices([("r1", r1), ("r2", r2_default_peer())]);
     assert!(dp.report().converged);
@@ -404,30 +367,19 @@ fn bf_5375_unified_default_originate_gating_and_mutations() {
             vec![("GigabitEthernet0/0", "10.0.12.1/30")]
         };
         let mut r1 = bgp_dev("r1", 65001, 1, &ifaces, &[], &[(ip4(10, 0, 12, 2), 65002)]);
-        insert_prefix_list(
-            &mut r1.neutral,
-            "TRIG",
-            vec![pl_entry(10, "198.51.100.0/24", None)],
-        );
-        insert_policy(
-            &mut r1.neutral,
-            "DEF_GATE",
-            vec![RoutePolicyStatement {
-                match_prefix_lists: vec!["TRIG".to_string()],
-                set_metric: Some(77),
-                add_communities: vec!["65001:999".to_string()],
-                ..RoutePolicyStatement::new(RoutePolicyAction::Permit)
-            }],
-        );
+        add_pl(&mut r1.neutral, "TRIG", "198.51.100.0/24", None);
+        insert_permit_policy(&mut r1.neutral, "DEF_GATE", |s| {
+            s.match_prefix_lists = vec!["TRIG".into()];
+            s.set_metric = Some(77);
+            s.add_communities = vec!["65001:999".into()];
+        });
         let n12 = bgp_nbr_mut(&mut r1, ip4(10, 0, 12, 2));
         n12.default_originate = true;
         n12.default_originate_route_map = Some("DEF_GATE".to_string());
         n12.send_community = true;
 
         let dp = dataplane_from_devices([("r1", r1), ("r2", r2_default_peer())]);
-        dp.bgp_routes("r2", DEFAULT_VRF)
-            .and_then(|m| m.get(&pfx("0.0.0.0/0")))
-            .cloned()
+        bgp_route_opt(&dp, "r2", "0.0.0.0/0").cloned()
     };
 
     assert!(run(false).is_none());
@@ -453,10 +405,8 @@ fn bf_2926_rfc5549_ipv4_nlri_with_ipv6_next_hop() {
         bgp_nbr_mut(&mut r1, ip6_2).extended_nexthop = extended_nexthop;
         let mut r2 = leaf("r2", 65002, 2, "2001:db8:0:1::2/64:2001:db8:0:1::1@65001");
         bgp_nbr_mut(&mut r2, ip6_1).extended_nexthop = extended_nexthop;
-        dataplane_from_devices([("r1", r1), ("r2", r2)])
-            .bgp_routes("r2", DEFAULT_VRF)
-            .and_then(|m| m.get(&pfx("198.51.100.0/24")))
-            .map(|r| r.next_hop)
+        let dp = dataplane_from_devices([("r1", r1), ("r2", r2)]);
+        bgp_route_opt(&dp, "r2", "198.51.100.0/24").map(|r| r.next_hop)
     };
     assert_eq!(run(false), None);
     assert_eq!(run(true), Some(ip6_1));
@@ -509,38 +459,30 @@ fn bf_6333_redistribution_bgp_only_match_clauses_fail_on_static() {
         &[],
         &[],
     );
-    r1.neutral.routing.static_routes.push(static_route(
-        DEFAULT_VRF,
-        "198.51.100.0/24",
-        StaticRouteNextHop::Discard,
-    ));
-    insert_prefix_list(
-        &mut r1.neutral,
-        "PL_STATIC",
-        vec![pl_entry(10, "198.51.100.0/24", None)],
-    );
+    r1.neutral
+        .routing
+        .static_routes
+        .push(static_discard(DEFAULT_VRF, "198.51.100.0/24"));
+    add_pl(&mut r1.neutral, "PL_STATIC", "198.51.100.0/24", None);
     insert_policy(
         &mut r1.neutral,
         "REDIST_MAP",
         vec![
-            RoutePolicyStatement {
-                sequence: Some(10),
-                match_as_path_regex: Some(".*".to_string()),
-                set_metric: Some(10),
-                ..RoutePolicyStatement::new(RoutePolicyAction::Permit)
-            },
-            RoutePolicyStatement {
-                sequence: Some(20),
-                match_communities: vec!["65001:100".to_string()],
-                set_metric: Some(20),
-                ..RoutePolicyStatement::new(RoutePolicyAction::Permit)
-            },
-            RoutePolicyStatement {
-                sequence: Some(30),
-                match_prefix_lists: vec!["PL_STATIC".to_string()],
-                set_metric: Some(30),
-                ..RoutePolicyStatement::new(RoutePolicyAction::Permit)
-            },
+            rp_stmt(RoutePolicyAction::Permit, |s| {
+                s.sequence = Some(10);
+                s.match_as_path_regex = Some(".*".into());
+                s.set_metric = Some(10);
+            }),
+            rp_stmt(RoutePolicyAction::Permit, |s| {
+                s.sequence = Some(20);
+                s.match_communities = vec!["65001:100".into()];
+                s.set_metric = Some(20);
+            }),
+            rp_stmt(RoutePolicyAction::Permit, |s| {
+                s.sequence = Some(30);
+                s.match_prefix_lists = vec!["PL_STATIC".into()];
+                s.set_metric = Some(30);
+            }),
         ],
     );
     r1.neutral.routing.bgp_processes[0].redistribute_static = true;
@@ -568,9 +510,7 @@ fn bf_6072_ios_auto_summary_classful_network_origination() {
             &[],
         );
         r1.neutral.routing.bgp_processes[0].auto_summary = auto_summary;
-        dataplane_from_devices([("r1", r1)])
-            .bgp_routes("r1", DEFAULT_VRF)
-            .is_some_and(|m| m.contains_key(&pfx("10.0.0.0/8")))
+        bgp_has(&dataplane_from_devices([("r1", r1)]), "r1", "10.0.0.0/8")
     };
 
     assert!(!run(false));
@@ -592,18 +532,11 @@ fn bf_6301_ios_conditional_route_injection_copy_attributes() {
         };
         let nets: &[&str] = if has_aggregate { &["10.0.0.0/16"] } else { &[] };
         let mut r1 = bgp_dev("r1", 65001, 1, &ifaces, nets, &[(ip4(10, 0, 12, 2), 65002)]);
-        insert_policy(
-            &mut r1.neutral,
-            "TAG_AGG",
-            vec![RoutePolicyStatement {
-                set_metric: Some(55),
-                add_communities: vec!["65001:42".to_string()],
-                ..RoutePolicyStatement::new(RoutePolicyAction::Permit)
-            }],
-        );
-        let n12 = bgp_nbr_mut(&mut r1, ip4(10, 0, 12, 2));
-        n12.export_policy = Some("TAG_AGG".to_string());
-        n12.send_community = true;
+        set_export_policy(&mut r1, ip4(10, 0, 12, 2), "TAG_AGG", |s| {
+            s.set_metric = Some(55);
+            s.add_communities = vec!["65001:42".into()];
+        });
+        bgp_nbr_mut(&mut r1, ip4(10, 0, 12, 2)).send_community = true;
 
         let mut r2 = r2_default_peer();
         pl_match_policy(&mut r2, "EXIST_PL", "10.0.0.0/16", "EXIST_MAP");
@@ -616,10 +549,8 @@ fn bf_6301_ios_conditional_route_injection_copy_attributes() {
                 copy_attributes,
             });
 
-        dataplane_from_devices([("r1", r1), ("r2", r2)])
-            .bgp_routes("r2", DEFAULT_VRF)
-            .and_then(|m| m.get(&pfx("10.0.1.0/24")))
-            .cloned()
+        let dp = dataplane_from_devices([("r1", r1), ("r2", r2)]);
+        bgp_route_opt(&dp, "r2", "10.0.1.0/24").cloned()
     };
 
     assert!(run(false, true).is_none());
@@ -645,22 +576,18 @@ fn bf_4297_junos_resolution_import_policy_constrains_nexthop() {
             "198.51.100.1/24",
         );
         let mut r2 = r2_default_peer();
-        insert_prefix_list(
-            &mut r2.neutral,
-            "RES_PL",
-            vec![pl_entry(10, "10.0.12.0/30", None)],
-        );
+        add_pl(&mut r2.neutral, "RES_PL", "10.0.12.0/30", None);
+        let action = if permit_resolution {
+            RoutePolicyAction::Permit
+        } else {
+            RoutePolicyAction::Deny
+        };
         insert_policy(
             &mut r2.neutral,
             "RES_POL",
-            vec![RoutePolicyStatement {
-                match_prefix_lists: vec!["RES_PL".to_string()],
-                ..RoutePolicyStatement::new(if permit_resolution {
-                    RoutePolicyAction::Permit
-                } else {
-                    RoutePolicyAction::Deny
-                })
-            }],
+            vec![rp_stmt(action, |s| {
+                s.match_prefix_lists = vec!["RES_PL".into()];
+            })],
         );
         r2.neutral.routing.bgp_processes[0].resolution_import_policy = Some("RES_POL".to_string());
         bgp_has(
@@ -773,17 +700,10 @@ fn bf_10557_rfc8326_graceful_shutdown_lowers_ebgp_local_pref_post_import() {
         "10.0.13.1/30:10.0.13.2@65003",
         "198.51.100.1/24",
     );
-    insert_policy(
-        &mut r_gshut.neutral,
-        "TAG_GSHUT",
-        vec![RoutePolicyStatement {
-            add_communities: vec!["65535:0".to_string()],
-            ..RoutePolicyStatement::new(RoutePolicyAction::Permit)
-        }],
-    );
-    let ng = bgp_nbr_mut(&mut r_gshut, ip4(10, 0, 13, 2));
-    ng.send_community = true;
-    ng.export_policy = Some("TAG_GSHUT".to_string());
+    set_export_policy(&mut r_gshut, ip4(10, 0, 13, 2), "TAG_GSHUT", |s| {
+        s.add_communities = vec!["65535:0".into()];
+    });
+    bgp_nbr_mut(&mut r_gshut, ip4(10, 0, 13, 2)).send_community = true;
 
     let mut r_norm = src(
         "r_norm",
@@ -800,15 +720,9 @@ fn bf_10557_rfc8326_graceful_shutdown_lowers_ebgp_local_pref_post_import() {
         3,
         "10.0.13.2/30:10.0.13.1@65001;10.0.23.2/30:10.0.23.1@65002",
     );
-    insert_policy(
-        &mut r_rx.neutral,
-        "BOOST_LP",
-        vec![RoutePolicyStatement {
-            set_local_preference: Some(250),
-            ..RoutePolicyStatement::new(RoutePolicyAction::Permit)
-        }],
-    );
-    bgp_nbr_mut(&mut r_rx, ip4(10, 0, 13, 1)).import_policy = Some("BOOST_LP".to_string());
+    set_import_policy(&mut r_rx, ip4(10, 0, 13, 1), "BOOST_LP", |s| {
+        s.set_local_preference = Some(250);
+    });
 
     let single_dp = dataplane_from_devices([("r_gshut", r_gshut.clone()), ("r_rx", r_rx.clone())]);
     assert_eq!(

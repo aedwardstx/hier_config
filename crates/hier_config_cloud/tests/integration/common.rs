@@ -317,3 +317,33 @@ pub(crate) fn assert_bidir_accepted(
     );
     bidir
 }
+
+pub(crate) fn assert_all_disp(
+    engine: &TracerouteEngine<'_>,
+    loc: &StartLocation,
+    flows: &[Flow],
+    expected: FlowDisposition,
+) {
+    for &flow in flows {
+        let traces = engine.trace(loc, flow);
+        assert!(
+            traces.iter().all(|t| t.disposition == expected),
+            "expected {expected:?} at {loc:?} for {flow:?}, got {traces:?}"
+        );
+    }
+}
+
+pub(crate) fn onprem_cloud_dataplane(
+    router: (&str, u32),
+    p2p_cidr: &str,
+    peer: (&str, u32),
+    lan_gw_cidr: &str,
+    host: (&str, &str),
+    load: fn(&mut NetworkSnapshot, &str) -> Result<(), serde_json::Error>,
+    json: &str,
+) -> (NetworkSnapshot, Dataplane) {
+    let mut snap = onprem_bgp_host_snapshot(router, p2p_cidr, peer, lan_gw_cidr, host);
+    load(&mut snap, json).expect("load cloud json");
+    let dp = Dataplane::from_snapshot(&snap);
+    (snap, dp)
+}

@@ -18,8 +18,8 @@ use hier_config_questions::{
 };
 
 use crate::common::{
-    assert_no_rib, assert_rib_proto, find_corpus_with_subdir, has_rib_route, icmp_flow,
-    load_and_converge as load_and_converge_rel, p4,
+    assert_no_rib, assert_rib_proto, has_rib_route, icmp_flow,
+    load_and_converge as load_and_converge_rel, no_rib, p4, require_corpus, rib_p,
 };
 
 const TESTRIGS_REL_PREFIX: &str =
@@ -27,12 +27,26 @@ const TESTRIGS_REL_PREFIX: &str =
 
 macro_rules! load_rig_or_skip {
     ($rig:expr) => {{
-        let Some(corpus) = find_corpus_with_subdir(Some(TESTRIGS_REL_PREFIX)) else {
-            eprintln!("skipping {}: corpus not found", $rig);
-            return;
-        };
+        let corpus = require_corpus!($rig, Some(TESTRIGS_REL_PREFIX));
         load_and_converge_rel(&corpus, &format!("{TESTRIGS_REL_PREFIX}/{}", $rig))
     }};
+    ($rig:expr, $devs:expr) => {{
+        let (loaded, dp) = load_rig_or_skip!($rig);
+        assert_eq!(loaded.snapshot.devices().len(), $devs);
+        (loaded, dp)
+    }};
+}
+
+fn has_bgp_established(dp: &Dataplane, node: &str, remote: Option<&str>) -> bool {
+    BgpSessionStatusQuestion::new()
+        .execute(dp)
+        .rows()
+        .iter()
+        .any(|row| {
+            row.get("node").and_then(|v| v.as_str()) == Some(node)
+                && remote.is_none_or(|r| row.get("remote_node").and_then(|v| v.as_str()) == Some(r))
+                && row.get("established_status").and_then(|v| v.as_str()) == Some("ESTABLISHED")
+        })
 }
 
 fn assert_icmp_disp(dp: &Dataplane, node: &str, src: &str, dst: &str, expected: FlowDisposition) {
@@ -60,7 +74,7 @@ fn test_dataplane_rig_01_bgp_resolution() {
         ("r1", "4.0.0.0/8", RouteProtocol::Ibgp),
         ("r2", "4.0.0.0/8", RouteProtocol::Ebgp),
     ] {
-        assert_rib_proto(&dp, node, DEFAULT_VRF, pfx, proto);
+        rib_p(&dp, node, pfx, proto);
     }
     assert_icmp_disp(&dp, "r1", "1.1.1.1", "5.5.5.5", FlowDisposition::NullRouted);
     assert_icmp_disp(&dp, "r1", "1.1.1.1", "4.0.0.1", FlowDisposition::Loop);
@@ -81,13 +95,13 @@ fn test_dataplane_rig_02_bgp_resolution_loop() {
             .is_empty()
     );
     assert!(!BgpRibQuestion::new().execute(&dp).is_empty());
-    assert_rib_proto(&dp, "r2", DEFAULT_VRF, "0.0.0.0/0", RouteProtocol::Ebgp);
+    rib_p(&dp, "r2", "0.0.0.0/0", RouteProtocol::Ebgp);
 }
 
 #[test]
 fn test_gap_02_bgp_resolution_loop_nxos_set_ip_next_hop() {
     let (_loaded, dp) = load_rig_or_skip!("bgp-resolution-loop");
-    assert_rib_proto(&dp, "r2", DEFAULT_VRF, "0.0.0.0/0", RouteProtocol::Ebgp);
+    rib_p(&dp, "r2", "0.0.0.0/0", RouteProtocol::Ebgp);
 }
 
 // ---------------------------------------------------------------------------
@@ -96,29 +110,16 @@ fn test_gap_02_bgp_resolution_loop_nxos_set_ip_next_hop() {
 
 #[test]
 fn test_dataplane_rig_03_bgp_dynamic_session() {
-    let (loaded, dp) = load_rig_or_skip!("bgp-dynamic-session");
-    assert_eq!(loaded.snapshot.devices().len(), 4);
-
-    let compat = BgpSessionCompatibilityQuestion::new().execute(&dp);
-    assert_eq!(compat.len(), 4, "expected 4 BGP session compatibility rows");
-
-    // Static eBGP session between r1 and r2 must be ESTABLISHED.
-    let status = BgpSessionStatusQuestion::new().execute(&dp);
-    let r1_r2_established = status.rows().iter().any(|row| {
-        row.get("node").and_then(|v| v.as_str()) == Some("r1")
-            && row.get("remote_node").and_then(|v| v.as_str()) == Some("r2")
-            && row.get("established_status").and_then(|v| v.as_str()) == Some("ESTABLISHED")
-    });
-    assert!(
-        r1_r2_established,
-        "static eBGP session r1 <-> r2 must be ESTABLISHED"
-    );
-
-    // r3 and r4 originate their Loopback1 prefixes into local BGP RIB.
-    let r3_bgp = dp.bgp_routes("r3", DEFAULT_VRF).expect("r3 bgp rib");
-    let r4_bgp = dp.bgp_routes("r4", DEFAULT_VRF).expect("r4 bgp rib");
-    assert!(r3_bgp.contains_key(&"9.9.9.33/32".parse().expect("valid prefix")));
-    assert!(r4_bgp.contains_key(&"9.9.9.44/32".parse().expect("valid prefix")));
+    let (_loaded, dp) = load_rig_or_skip!("bgp-dynamic-session", 4);
+    assert_eq!(BgpSessionCompatibilityQuestion::new().execute(&dp).len(), 4);
+    assert!(has_bgp_established(&dp, "r1", Some("r2")));
+    for (node, pfx) in [("r3", "9.9.9.33/32"), ("r4", "9.9.9.44/32")] {
+        assert!(
+            dp.bgp_routes(node, DEFAULT_VRF)
+                .expect(node)
+                .contains_key(&pfx.parse().expect("pfx"))
+        );
+    }
 }
 
 #[test]
@@ -130,7 +131,7 @@ fn test_gap_03_bgp_dynamic_session_listen_range() {
         ("r1", "9.9.9.33/32"),
         ("r1", "9.9.9.44/32"),
     ] {
-        assert_rib_proto(&dp, node, DEFAULT_VRF, pfx, RouteProtocol::Ebgp);
+        rib_p(&dp, node, pfx, RouteProtocol::Ebgp);
     }
 }
 
@@ -138,42 +139,31 @@ fn test_gap_03_bgp_dynamic_session_listen_range() {
 fn test_dataplane_rig_04_bgp_dynamic_session_misconfigured() {
     let (loaded, dp) = load_rig_or_skip!("bgp-dynamic-session-misconfigured");
     assert_eq!(loaded.snapshot.devices().len(), 4);
-    assert_rib_proto(
-        &dp,
-        "r4",
-        DEFAULT_VRF,
-        "9.9.99.4/32",
-        RouteProtocol::Connected,
-    );
-    assert_no_rib(&dp, "r2", DEFAULT_VRF, "9.9.9.44/32");
+    rib_p(&dp, "r4", "9.9.99.4/32", RouteProtocol::Connected);
+    no_rib(&dp, "r2", "9.9.9.44/32");
 }
 
 #[test]
 fn test_gap_04_bgp_dynamic_session_misconfigured_valid_peer_r3() {
     let (_loaded, dp) = load_rig_or_skip!("bgp-dynamic-session-misconfigured");
-    assert_rib_proto(&dp, "r2", DEFAULT_VRF, "9.9.9.33/32", RouteProtocol::Ebgp);
-    assert_no_rib(&dp, "r2", DEFAULT_VRF, "9.9.9.44/32");
+    rib_p(&dp, "r2", "9.9.9.33/32", RouteProtocol::Ebgp);
+    no_rib(&dp, "r2", "9.9.9.44/32");
 }
 
 #[test]
 fn test_dataplane_rig_05_bgp_dynamic_session_no_update_source() {
-    let (loaded, dp) = load_rig_or_skip!("bgp-dynamic-session-no-update-source");
-    assert_eq!(loaded.snapshot.devices().len(), 4);
+    let (_loaded, dp) = load_rig_or_skip!("bgp-dynamic-session-no-update-source", 4);
     for pfx in ["2.0.0.0/30", "2.0.0.8/30"] {
-        assert_rib_proto(&dp, "r2", DEFAULT_VRF, pfx, RouteProtocol::Connected);
+        rib_p(&dp, "r2", pfx, RouteProtocol::Connected);
     }
-    let status = BgpSessionStatusQuestion::new().execute(&dp);
-    assert!(status.rows().iter().any(|row| {
-        row.get("node").and_then(|v| v.as_str()) == Some("r1")
-            && row.get("established_status").and_then(|v| v.as_str()) == Some("ESTABLISHED")
-    }));
+    assert!(has_bgp_established(&dp, "r1", None));
 }
 
 #[test]
 fn test_gap_05_bgp_dynamic_session_no_update_source_listen_range() {
     let (_loaded, dp) = load_rig_or_skip!("bgp-dynamic-session-no-update-source");
     for pfx in ["3.3.3.3/32", "4.4.4.4/32"] {
-        assert_rib_proto(&dp, "r2", DEFAULT_VRF, pfx, RouteProtocol::Ebgp);
+        rib_p(&dp, "r2", pfx, RouteProtocol::Ebgp);
     }
 }
 
@@ -359,13 +349,7 @@ fn test_dataplane_rig_12_hmm() {
     assert_eq!(loaded.snapshot.devices().len(), 2);
     assert!(dp.topology().layer1.is_some());
     for node in ["r1", "r2"] {
-        assert_rib_proto(
-            &dp,
-            node,
-            DEFAULT_VRF,
-            "192.0.2.0/24",
-            RouteProtocol::Connected,
-        );
+        rib_p(&dp, node, "192.0.2.0/24", RouteProtocol::Connected);
     }
 }
 
@@ -374,7 +358,7 @@ fn test_dataplane_rig_13_rip() {
     let (loaded, dp) = load_rig_or_skip!("rip");
     assert_eq!(loaded.snapshot.devices().len(), 3);
     for (node, pfx) in [("r2", "1.0.0.0/8"), ("r1", "3.0.0.0/8")] {
-        assert_rib_proto(&dp, node, DEFAULT_VRF, pfx, RouteProtocol::Rip);
+        rib_p(&dp, node, pfx, RouteProtocol::Rip);
     }
     let r2_rip = dp
         .vrf_rib("r2", DEFAULT_VRF)
@@ -392,7 +376,7 @@ fn test_dataplane_rig_13_rip() {
 #[test]
 fn test_gap_13_rip_bgp_redistribution() {
     let (_loaded, dp) = load_rig_or_skip!("rip");
-    assert_rib_proto(&dp, "r3", DEFAULT_VRF, "1.0.0.0/8", RouteProtocol::Ebgp);
+    rib_p(&dp, "r3", "1.0.0.0/8", RouteProtocol::Ebgp);
     assert_icmp_disp(&dp, "r3", "3.0.0.2", "1.0.0.1", FlowDisposition::Accepted);
 }
 
@@ -409,6 +393,6 @@ fn test_dataplane_rig_14_a10_kernel_routes() {
 fn test_gap_14_a10_kernel_routes_lowering() {
     let (_loaded, dp) = load_rig_or_skip!("a10-kernel-routes");
     for (node, pfx) in [("r1", "10.0.1.0/24"), ("r2", "10.0.2.0/24")] {
-        assert_rib_proto(&dp, node, DEFAULT_VRF, pfx, RouteProtocol::Connected);
+        rib_p(&dp, node, pfx, RouteProtocol::Connected);
     }
 }

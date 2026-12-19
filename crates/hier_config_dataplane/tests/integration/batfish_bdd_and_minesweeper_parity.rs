@@ -17,35 +17,19 @@ use hier_config_dataplane::{
 };
 use hier_config_ir::{
     AclAction, AclLine, BgpOrigin, BgpPeerGroup, BgpProcess, DEFAULT_VRF, IpProtocol, NatDirection,
-    NatKind, NeutralConfig, NeutralDeviceConfig, PbrEntry, PbrPolicy, PortRange as IrPortRange,
-    RoutePolicyAction, RoutePolicyStatement, StaticRouteNextHop, ZonePolicyRule,
-    evaluate_route_policy_full, matches_as_path_regex,
+    NatKind, NeutralConfig, PbrEntry, PbrPolicy, PortRange as IrPortRange, RoutePolicyAction,
+    RoutePolicyStatement, StaticRouteNextHop, ZonePolicyRule, evaluate_route_policy_full,
+    matches_as_path_regex,
 };
-use hier_config_topology::NetworkSnapshot;
 
 use crate::common::{
-    add_as_path_list, add_pl, add_zones, bdd_and, bdd_and_all, bdd_dst_port, bdd_dst_v4, bdd_or,
-    bdd_proto, bdd_src_v4, dataplane_from_models, deny_rp, empty_acl_line, host_v4, insert_acl,
-    insert_community_list, insert_policy, insert_prefix_list, insert_vrf, ip_pfx, make_nat_rule,
-    model_with_ifaces, permit_rp, pl_entry, router_v4, rp_stmt, static_ip, static_route,
-    tcp_flow_v4, v4_pfx, v4a,
+    add_as_path_list, add_pl, add_zones, attach_acl, bdd_and, bdd_and_all, bdd_dst_port,
+    bdd_dst_v4, bdd_or, bdd_proto, bdd_src_v4, dataplane_from_models, deny_rp, empty_acl_line,
+    fw_two_hosts, insert_acl, insert_community_list, insert_permit_policy, insert_policy,
+    insert_prefix_list, insert_vrf, ip_pfx, make_nat_rule, model_with_ifaces, permit_rp, pl_entry,
+    router_v4, rp_stmt, static_discard, static_iface, static_ip, static_route, tcp_flow_v4, v4_pfx,
+    v4a,
 };
-
-fn attach_acl(
-    cfg: &mut NeutralConfig,
-    iface: &str,
-    name: &str,
-    ingress: bool,
-    lines: Vec<AclLine>,
-) {
-    let sec = cfg.interfaces.get_mut(iface).expect(iface).security_mut();
-    if ingress {
-        sec.ingress_ipv4_acl = Some(name.to_string());
-    } else {
-        sec.egress_ipv4_acl = Some(name.to_string());
-    }
-    insert_acl(cfg, name, lines);
-}
 
 fn check_witness(
     dp: &Dataplane,
@@ -118,7 +102,7 @@ fn build_multi_hop_ecmp_dp() -> Dataplane {
                 vrf: DEFAULT_VRF.to_string(),
             },
         ),
-        static_route("tenant", "203.0.113.0/24", StaticRouteNextHop::Discard),
+        static_discard("tenant", "203.0.113.0/24"),
     ]);
 
     let deny_telnet = || {
@@ -209,9 +193,6 @@ fn bdd_reachability_arp_failure_dispositions_disjoint_and_exact() {
         FlowDisposition::ExitsNetwork,
         FlowDisposition::NeighborUnreachable,
     ];
-    let iface_nh = StaticRouteNextHop::Interface {
-        interface: "iface1".into(),
-    };
     let iface_ip_nh = StaticRouteNextHop::InterfaceAndIp {
         interface: "iface1".into(),
         address: IpAddr::V4(v4a(192, 0, 2, 2)),
@@ -219,7 +200,7 @@ fn bdd_reachability_arp_failure_dispositions_disjoint_and_exact() {
     let cases = [
         (None, "192.0.2.2/32", FlowDisposition::DeliveredToSubnet),
         (
-            Some(static_route(DEFAULT_VRF, "198.51.100.3/32", iface_nh)),
+            Some(static_iface(DEFAULT_VRF, "198.51.100.3/32", "iface1")),
             "198.51.100.3/32",
             FlowDisposition::ExitsNetwork,
         ),
@@ -274,11 +255,14 @@ fn bdd_reachability_stateful_firewall_session_return_traffic() {
             .with_stateful(true),
     ));
 
-    let snapshot = NetworkSnapshot::new()
-        .with_device("fw", NeutralDeviceConfig::from_model(fw))
-        .with_host(host_v4("client", "192.0.2.10/24", v4a(192, 0, 2, 1)))
-        .with_host(host_v4("server", "198.51.100.10/24", v4a(198, 51, 100, 1)));
-    let dp = Dataplane::from_snapshot(&snapshot);
+    let dp = fw_two_hosts(
+        "fw",
+        fw,
+        "192.0.2.10/24",
+        "192.0.2.1",
+        "198.51.100.10/24",
+        "198.51.100.1",
+    );
 
     let sym = SymbolicReachabilityEngine::new(&dp);
     let start_client = StartLocation::node_vrf("client", DEFAULT_VRF);
@@ -942,9 +926,9 @@ fn minesweeper_search_as_path_regex_patterns() {
     ] {
         let acl_name = format!("AS_{policy_name}");
         add_as_path_list(&mut cfg, &acl_name, regex);
-        let mut stmt = RoutePolicyStatement::new(RoutePolicyAction::Permit);
-        stmt.match_as_path_lists = vec![acl_name];
-        insert_policy(&mut cfg, policy_name, vec![stmt]);
+        insert_permit_policy(&mut cfg, policy_name, |s| {
+            s.match_as_path_lists = vec![acl_name];
+        });
 
         let w = permit_rp(&cfg, policy_name, &BgpRouteConstraints::new(), None)
             .unwrap_or_else(|| panic!("expected witness for {policy_name} ({regex})"));
@@ -969,9 +953,9 @@ fn minesweeper_search_as_path_regex_patterns() {
 #[test]
 fn minesweeper_search_as_path_prepend_and_length_bounds() {
     let mut cfg = NeutralConfig::default();
-    let mut stmt = RoutePolicyStatement::new(RoutePolicyAction::Permit);
-    stmt.set_as_path_prepend = vec![65000, 65000];
-    insert_policy(&mut cfg, "PREPEND_TWICE", vec![stmt]);
+    insert_permit_policy(&mut cfg, "PREPEND_TWICE", |s| {
+        s.set_as_path_prepend = vec![65000, 65000];
+    });
 
     // Input length 1..=2 -> output length is always 3..=4, so output length >= 5 is UNSAT
     let input = BgpRouteConstraints::new().with_as_path_length(1..=2);
@@ -995,10 +979,10 @@ fn minesweeper_community_add_delete_overwrite_and_match() {
     insert_community_list(&mut cfg, "INTERNAL", &["65000:100"]);
 
     // Policy 1: add 65000:200, delete INTERNAL (65000:100)
-    let mut s1 = RoutePolicyStatement::new(RoutePolicyAction::Permit);
-    s1.add_communities = vec!["65000:200".to_string()];
-    s1.delete_communities = vec!["INTERNAL".to_string()];
-    insert_policy(&mut cfg, "ADD_AND_STRIP", vec![s1]);
+    insert_permit_policy(&mut cfg, "ADD_AND_STRIP", |s| {
+        s.add_communities = vec!["65000:200".into()];
+        s.delete_communities = vec!["INTERNAL".into()];
+    });
 
     // Even when input requires 65000:100, output NEVER contains 65000:100
     let in_with_internal = BgpRouteConstraints::new().with_required_community("65000:100");
@@ -1015,9 +999,9 @@ fn minesweeper_community_add_delete_overwrite_and_match() {
     assert!(!out1.communities.contains("65000:100"));
 
     // Policy 2: overwrite (set_communities) replaces existing community 65000:999 with 65000:1
-    let mut s2 = RoutePolicyStatement::new(RoutePolicyAction::Permit);
-    s2.set_communities = vec!["65000:1".to_string()];
-    insert_policy(&mut cfg, "OVERWRITE_COMM", vec![s2]);
+    insert_permit_policy(&mut cfg, "OVERWRITE_COMM", |s| {
+        s.set_communities = vec!["65000:1".into()];
+    });
 
     let in_999 = BgpRouteConstraints::new().with_required_community("65000:999");
     let out_999 = BgpRouteConstraints::new().with_required_community("65000:999");
@@ -1043,24 +1027,14 @@ fn minesweeper_compare_equivalent_policies_and_action_diff() {
             pl_entry(20, "192.0.2.1/32", None),
         ],
     );
-    insert_prefix_list(
-        &mut cfg,
-        "SLASH31_HOSTS",
-        vec![pl_entry(10, "192.0.2.0/31", Some((32, 32)))],
-    );
-
-    let mut p_a = RoutePolicyStatement::new(RoutePolicyAction::Permit);
-    p_a.match_prefix_lists = vec!["TWO_HOSTS".to_string()];
-    let mut p_b = RoutePolicyStatement::new(RoutePolicyAction::Permit);
-    p_b.match_prefix_lists = vec!["SLASH31_HOSTS".to_string()];
-
-    insert_policy(&mut cfg, "REF_EQUIV_A", vec![p_a]);
-    insert_policy(&mut cfg, "REF_EQUIV_B", vec![p_b]);
-    insert_policy(
-        &mut cfg,
-        "ALWAYS_PERMIT",
-        vec![RoutePolicyStatement::new(RoutePolicyAction::Permit)],
-    );
+    add_pl(&mut cfg, "SLASH31_HOSTS", "192.0.2.0/31", Some((32, 32)));
+    insert_permit_policy(&mut cfg, "REF_EQUIV_A", |s| {
+        s.match_prefix_lists = vec!["TWO_HOSTS".into()];
+    });
+    insert_permit_policy(&mut cfg, "REF_EQUIV_B", |s| {
+        s.match_prefix_lists = vec!["SLASH31_HOSTS".into()];
+    });
+    insert_permit_policy(&mut cfg, "ALWAYS_PERMIT", |_| {});
     // Dead code after unconditional deny (matches Batfish `testPermitDenyDeadCode`)
     insert_policy(
         &mut cfg,
@@ -1092,9 +1066,7 @@ fn minesweeper_compare_attribute_mutation_differences() {
     let mut cfg = NeutralConfig::default();
 
     for (name, lp) in [("LP_200", 200), ("LP_100", 100)] {
-        let mut s = RoutePolicyStatement::new(RoutePolicyAction::Permit);
-        s.set_local_preference = Some(lp);
-        insert_policy(&mut cfg, name, vec![s]);
+        insert_permit_policy(&mut cfg, name, |s| s.set_local_preference = Some(lp));
     }
     let any = BgpRouteConstraints::new();
     let lp_diff =
@@ -1115,9 +1087,7 @@ fn minesweeper_compare_attribute_mutation_differences() {
     );
 
     for (name, tag) in [("TAG_0", 0), ("TAG_1", 1)] {
-        let mut s = RoutePolicyStatement::new(RoutePolicyAction::Permit);
-        s.set_tag = Some(tag);
-        insert_policy(&mut cfg, name, vec![s]);
+        insert_permit_policy(&mut cfg, name, |s| s.set_tag = Some(tag));
     }
     let tag_diff = compare_route_policies(&cfg, "TAG_0", "TAG_1", &any).expect("tag diff witness");
     assert_eq!(
@@ -1142,33 +1112,37 @@ fn minesweeper_transfer_bdd_chained_call_and_continue_semantics() {
     insert_community_list(&mut cfg, "BLACKHOLE", &["65000:666"]);
 
     // Sub-policy called from seq 20
-    let mut sub_stmt = RoutePolicyStatement::new(RoutePolicyAction::Permit);
-    sub_stmt.sequence = Some(10);
-    sub_stmt.set_tag = Some(999);
-    sub_stmt.set_metric = Some(25);
-    sub_stmt.set_origin = Some(BgpOrigin::Incomplete);
-    insert_policy(&mut cfg, "SUB_ENRICH", vec![sub_stmt]);
+    insert_permit_policy(&mut cfg, "SUB_ENRICH", |s| {
+        s.sequence = Some(10);
+        s.set_tag = Some(999);
+        s.set_metric = Some(25);
+        s.set_origin = Some(BgpOrigin::Incomplete);
+    });
 
     // Main policy: seq 10 (LP=200, add 65000:10, continue 20) -> seq 20 (call SUB_ENRICH, continue 30)
     // -> seq 30 (deny BLACKHOLE) -> seq 40 (permit rest)
-    let mut s10 = RoutePolicyStatement::new(RoutePolicyAction::Permit);
-    s10.sequence = Some(10);
-    s10.set_local_preference = Some(200);
-    s10.add_communities = vec!["65000:10".to_string()];
-    s10.continue_seq = Some(20);
-
-    let mut s20 = RoutePolicyStatement::new(RoutePolicyAction::Permit);
-    s20.sequence = Some(20);
-    s20.call_policy = Some("SUB_ENRICH".to_string());
-    s20.continue_seq = Some(30);
-
-    let mut s30 = RoutePolicyStatement::new(RoutePolicyAction::Deny);
-    s30.sequence = Some(30);
-    s30.match_communities = vec!["BLACKHOLE".to_string()];
-
-    let mut s40 = RoutePolicyStatement::new(RoutePolicyAction::Permit);
-    s40.sequence = Some(40);
-    insert_policy(&mut cfg, "CHAINED_IN", vec![s10, s20, s30, s40]);
+    insert_policy(
+        &mut cfg,
+        "CHAINED_IN",
+        vec![
+            rp_stmt(RoutePolicyAction::Permit, |s| {
+                s.sequence = Some(10);
+                s.set_local_preference = Some(200);
+                s.add_communities = vec!["65000:10".into()];
+                s.continue_seq = Some(20);
+            }),
+            rp_stmt(RoutePolicyAction::Permit, |s| {
+                s.sequence = Some(20);
+                s.call_policy = Some("SUB_ENRICH".into());
+                s.continue_seq = Some(30);
+            }),
+            rp_stmt(RoutePolicyAction::Deny, |s| {
+                s.sequence = Some(30);
+                s.match_communities = vec!["BLACKHOLE".into()];
+            }),
+            rp_stmt(RoutePolicyAction::Permit, |s| s.sequence = Some(40)),
+        ],
+    );
 
     // 1. Permitted witness carries ALL cumulative mutations from seq 10 + SUB_ENRICH
     let w = permit_rp(&cfg, "CHAINED_IN", &BgpRouteConstraints::new(), None).expect("chained");
@@ -1227,15 +1201,9 @@ fn minesweeper_transfer_bdd_default_deny_and_negated_match() {
 #[test]
 fn minesweeper_compare_peer_group_policies_in_and_out() {
     let mut cfg = NeutralConfig::default();
-    insert_policy(
-        &mut cfg,
-        "IN_COMMON",
-        vec![RoutePolicyStatement::new(RoutePolicyAction::Permit)],
-    );
+    insert_permit_policy(&mut cfg, "IN_COMMON", |_| {});
     for (name, med) in [("OUT_PRIMARY", 10), ("OUT_BACKUP", 20)] {
-        let mut s = RoutePolicyStatement::new(RoutePolicyAction::Permit);
-        s.set_metric = Some(med);
-        insert_policy(&mut cfg, name, vec![s]);
+        insert_permit_policy(&mut cfg, name, |s| s.set_metric = Some(med));
     }
 
     let mut bgp = BgpProcess::new(65000);

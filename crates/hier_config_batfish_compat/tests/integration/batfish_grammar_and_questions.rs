@@ -10,7 +10,7 @@
 //!   `tests/parsing-tests/` (291 configs) and `tests/parsing-errors-tests/`
 //!   (23 files), and 24 Tier-3 upstream grammar/control-plane testrigs.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use hier_config_batfish_compat::{
     BATFISH_QUESTION_CATALOG, FileExerciseStatus, GrammarHarness, OFFLINE_GRAMMAR_FIXTURES,
@@ -18,11 +18,7 @@ use hier_config_batfish_compat::{
     validate_template_schema, verify_offline_linux_and_lb_grammars,
 };
 
-use crate::common::{find_corpus_with_subdir, load_and_converge};
-
-fn find_upstream_batfish_corpus() -> Option<PathBuf> {
-    find_corpus_with_subdir(None)
-}
+use crate::common::{load_and_converge, require_corpus};
 
 // ── Non-ignored Offline Tests (always run in `cargo test`) ───────────────────
 
@@ -103,68 +99,32 @@ fn offline_multi_vendor_and_feature_grammar_suite() {
 #[test]
 #[ignore = "requires upstream Batfish corpus in .cache/batfish-corpus/"]
 fn corpus_all_batfish_question_templates_and_commands() {
-    let Some(corpus) = find_upstream_batfish_corpus() else {
-        eprintln!("skipping corpus_all_batfish_question_templates_and_commands: corpus not found");
-        return;
-    };
+    let corpus = require_corpus!("corpus_all_batfish_question_templates_and_commands");
 
     let registry =
         TemplateRegistry::load_from_corpus(&corpus).expect("load Batfish question templates");
     let mut report = registry.validate_all();
-
-    registry
-        .validate_commands_file(
-            &corpus.join("tests/questions/stable/commands"),
-            &corpus,
-            &mut report,
-        )
-        .expect("validate stable commands");
-    registry
-        .validate_commands_file(
-            &corpus.join("tests/questions/experimental/commands"),
-            &corpus,
-            &mut report,
-        )
-        .expect("validate experimental commands");
-
-    eprintln!(
-        "Batfish Question Templates => total={} (stable={}, experimental={}) valid={} invalid={} | commands checked={} passed={} failed={}",
-        report.total_templates,
-        report.stable_templates,
-        report.experimental_templates,
-        report.valid_templates,
-        report.invalid_templates,
-        report.commands_checked,
-        report.commands_passed,
-        report.commands_failed
-    );
-
-    for res in &report.template_results {
-        if !res.is_valid() {
-            eprintln!("  [INVALID] {}: {:?}", res.name, res.issues);
-        }
-    }
-    for fail in &report.command_failures {
-        eprintln!("  [CMD FAIL] {fail}");
+    for tier in ["stable", "experimental"] {
+        registry
+            .validate_commands_file(
+                &corpus.join(format!("tests/questions/{tier}/commands")),
+                &corpus,
+                &mut report,
+            )
+            .unwrap_or_else(|e| panic!("validate {tier} commands: {e}"));
     }
 
-    assert_eq!(report.stable_templates, 27, "expected 27 stable templates");
     assert_eq!(
-        report.experimental_templates, 48,
-        "expected 48 experimental templates"
-    );
-    assert_eq!(report.total_templates, 75, "expected 75 total templates");
-    assert_eq!(
-        report.invalid_templates, 0,
-        "expected 0 invalid templates across all 75 upstream Batfish question templates"
-    );
-    assert_eq!(
-        report.commands_checked, 72,
-        "expected 72 validate-template commands (27 stable + 45 experimental)"
-    );
-    assert_eq!(
-        report.commands_failed, 0,
-        "expected 0 command validation failures: {:?}",
+        (
+            report.stable_templates,
+            report.experimental_templates,
+            report.total_templates,
+            report.invalid_templates,
+            report.commands_checked,
+            report.commands_failed
+        ),
+        (27, 48, 75, 0, 72, 0),
+        "template validation mismatch: failures={:?}",
         report.command_failures
     );
 }
@@ -172,69 +132,16 @@ fn corpus_all_batfish_question_templates_and_commands() {
 #[test]
 #[ignore = "requires upstream Batfish corpus in .cache/batfish-corpus/"]
 fn corpus_parsing_tests_291_configs_and_23_error_files() {
-    let Some(corpus) = find_upstream_batfish_corpus() else {
-        eprintln!("skipping corpus_parsing_tests_291_configs_and_23_error_files: corpus not found");
-        return;
-    };
-
+    let corpus = require_corpus!("corpus_parsing_tests_291_configs_and_23_error_files");
     let harness = GrammarHarness::new();
-
-    // 1. Exercise all 291 files under tests/parsing-tests/networks/
-    let parsing_report = harness
-        .exercise_directory(&corpus.join("tests/parsing-tests/networks"))
-        .expect("exercise tests/parsing-tests/networks");
-
-    eprintln!(
-        "tests/parsing-tests/networks => total={} device_configs={} auxiliary={} nondeterministic={}",
-        parsing_report.total_files,
-        parsing_report.device_config_files,
-        parsing_report.auxiliary_files,
-        parsing_report.nondeterministic_files
-    );
-    for (vendor, metrics) in &parsing_report.by_vendor {
-        eprintln!(
-            "  [{vendor}] files={} parsed_ok={} parse_err={} lowered_ok={} lower_err={} strict_rt_ok={} strict_rt_diff={} residual_ratio={:.2}%",
-            metrics.files_total,
-            metrics.parsed_ok,
-            metrics.parse_errors,
-            metrics.lowered_ok,
-            metrics.lower_errors,
-            metrics.strict_roundtrip_ok,
-            metrics.strict_roundtrip_diff,
-            metrics.residual_ratio() * 100.0
-        );
+    for (rel, expected_files) in [
+        ("tests/parsing-tests/networks", 291),
+        ("tests/parsing-errors-tests", 23),
+    ] {
+        let rep = harness.exercise_directory(&corpus.join(rel)).expect(rel);
+        assert_eq!(rep.total_files, expected_files, "{rel}");
+        assert_eq!(rep.nondeterministic_files, 0, "{rel}");
     }
-
-    assert_eq!(
-        parsing_report.total_files, 291,
-        "expected 291 files in tests/parsing-tests/networks"
-    );
-    assert_eq!(
-        parsing_report.nondeterministic_files, 0,
-        "expected 0 nondeterministic lowerings in tests/parsing-tests/networks"
-    );
-
-    // 2. Exercise all 23 files under tests/parsing-errors-tests/
-    let errors_report = harness
-        .exercise_directory(&corpus.join("tests/parsing-errors-tests"))
-        .expect("exercise tests/parsing-errors-tests");
-
-    eprintln!(
-        "tests/parsing-errors-tests => total={} device_configs={} auxiliary={} nondeterministic={}",
-        errors_report.total_files,
-        errors_report.device_config_files,
-        errors_report.auxiliary_files,
-        errors_report.nondeterministic_files
-    );
-
-    assert_eq!(
-        errors_report.total_files, 23,
-        "expected 23 files in tests/parsing-errors-tests"
-    );
-    assert_eq!(
-        errors_report.nondeterministic_files, 0,
-        "expected 0 nondeterministic lowerings in tests/parsing-errors-tests"
-    );
 }
 
 #[test]
@@ -267,12 +174,7 @@ fn corpus_tier3_upstream_grammar_and_control_plane_testrigs() {
         "projects/allinone/src/test/resources/org/batfish/e2e/bgp/withdrawals",
     ];
 
-    let Some(corpus) = find_upstream_batfish_corpus() else {
-        eprintln!(
-            "skipping corpus_tier3_upstream_grammar_and_control_plane_testrigs: corpus not found"
-        );
-        return;
-    };
+    let corpus = require_corpus!("corpus_tier3_upstream_grammar_and_control_plane_testrigs");
 
     for rel_dir in TIER3_TESTRIGS {
         let _ = load_and_converge(&corpus, rel_dir);

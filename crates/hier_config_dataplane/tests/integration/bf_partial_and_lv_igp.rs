@@ -112,34 +112,13 @@ set protocols isis interface ge-0/0/0.0 point-to-point
         []
     );
 
-    let ios_a = "\
-hostname ios-a
-bfd-template single-hop FAST_BFD
- interval min-tx 50 min-rx 50 multiplier 3
-interface GigabitEthernet0/0
- ip address 10.10.0.1 255.255.255.252
- bfd template FAST_BFD
- ip ospf bfd
-interface Loopback0
- ip address 192.0.2.1 255.255.255.255
- ip ospf bfd disable
-router ospf 1
- bfd all-interfaces
- network 10.10.0.0 0.0.0.3 area 0
- network 192.0.2.1 0.0.0.0 area 0
-";
-    let ios_b = "\
-hostname ios-b
-interface GigabitEthernet0/0
- ip address 10.10.0.2 255.255.255.252
- bfd interval 100 min_rx 100 multiplier 3
- ip ospf bfd
-interface Loopback0
- ip address 192.0.2.2 255.255.255.255
-router ospf 1
- network 10.10.0.0 0.0.0.3 area 0
- network 192.0.2.2 0.0.0.0 area 0
-";
+    let ios_a = "hostname ios-a\nbfd-template single-hop FAST_BFD\n interval min-tx 50 min-rx 50 multiplier 3\n\
+        interface GigabitEthernet0/0\n ip address 10.10.0.1 255.255.255.252\n bfd template FAST_BFD\n ip ospf bfd\n\
+        interface Loopback0\n ip address 192.0.2.1 255.255.255.255\n ip ospf bfd disable\n\
+        router ospf 1\n bfd all-interfaces\n network 10.10.0.0 0.0.0.3 area 0\n network 192.0.2.1 0.0.0.0 area 0\n";
+    let ios_b = "hostname ios-b\ninterface GigabitEthernet0/0\n ip address 10.10.0.2 255.255.255.252\n bfd interval 100 min_rx 100 multiplier 3\n ip ospf bfd\n\
+        interface Loopback0\n ip address 192.0.2.2 255.255.255.255\n\
+        router ospf 1\n network 10.10.0.0 0.0.0.3 area 0\n network 192.0.2.2 0.0.0.0 area 0\n";
     let da = parse_dev(Platform::CiscoIos, ios_a);
     let db = parse_dev(Platform::CiscoIos, ios_b);
     assert_empty_residual(&da, "ios-a");
@@ -199,48 +178,19 @@ set protocols isis interface ge-0/0/0.0 level 2 priority {prio}
 
 #[test]
 fn bf_2070_eigrp_route_map_match_metric_deviation_and_source_protocol() {
-    let r1_cfg = "\
-hostname r1
-interface GigabitEthernet0/0
- ip address 10.0.12.1 255.255.255.252
-interface Loopback0
- ip address 10.1.1.1 255.255.255.0
-ip route 10.99.1.0 255.255.255.0 Null0
-router eigrp 10
- network 10.0.12.0 0.0.0.3
- network 10.1.1.0 0.0.0.255
- default-metric 10000 100 255 1 1500
- redistribute static
-";
-    let r2_cfg = "\
-hostname r2
-interface GigabitEthernet0/0
- ip address 10.0.12.2 255.255.255.252
-interface GigabitEthernet0/1
- ip address 10.0.23.1 255.255.255.252
-interface Loopback20
- ip address 10.2.20.1 255.255.255.0
-ip route 10.88.1.0 255.255.255.0 Null0
-route-map ONLY_EXT permit 10
- match metric external 280000 +- 10000
-route-map ONLY_STATIC permit 10
- match source-protocol static
-router eigrp 10
- network 10.0.12.0 0.0.0.3
-router eigrp 20
- network 10.0.23.0 0.0.0.3
- default-metric 10000 100 255 1 1500
- redistribute eigrp 10 metric 10000 100 255 1 1500 route-map ONLY_EXT
- redistribute connected route-map ONLY_STATIC
- redistribute static route-map ONLY_STATIC
-";
-    let r3_cfg = "\
-hostname r3
-interface GigabitEthernet0/0
- ip address 10.0.23.2 255.255.255.252
-router eigrp 20
- network 10.0.23.0 0.0.0.3
-";
+    let r1_cfg = "hostname r1\ninterface GigabitEthernet0/0\n ip address 10.0.12.1 255.255.255.252\n\
+        interface Loopback0\n ip address 10.1.1.1 255.255.255.0\nip route 10.99.1.0 255.255.255.0 Null0\n\
+        router eigrp 10\n network 10.0.12.0 0.0.0.3\n network 10.1.1.0 0.0.0.255\n default-metric 10000 100 255 1 1500\n redistribute static\n";
+    let r2_cfg = "hostname r2\ninterface GigabitEthernet0/0\n ip address 10.0.12.2 255.255.255.252\n\
+        interface GigabitEthernet0/1\n ip address 10.0.23.1 255.255.255.252\n\
+        interface Loopback20\n ip address 10.2.20.1 255.255.255.0\nip route 10.88.1.0 255.255.255.0 Null0\n\
+        route-map ONLY_EXT permit 10\n match metric external 280000 +- 10000\n\
+        route-map ONLY_STATIC permit 10\n match source-protocol static\n\
+        router eigrp 10\n network 10.0.12.0 0.0.0.3\n\
+        router eigrp 20\n network 10.0.23.0 0.0.0.3\n default-metric 10000 100 255 1 1500\n\
+        \x20redistribute eigrp 10 metric 10000 100 255 1 1500 route-map ONLY_EXT\n\
+        \x20redistribute connected route-map ONLY_STATIC\n redistribute static route-map ONLY_STATIC\n";
+    let r3_cfg = "hostname r3\ninterface GigabitEthernet0/0\n ip address 10.0.23.2 255.255.255.252\nrouter eigrp 20\n network 10.0.23.0 0.0.0.3\n";
     let d1 = parse_dev(Platform::CiscoIos, r1_cfg);
     let d2 = parse_dev(Platform::CiscoIos, r2_cfg);
     let d3 = parse_dev(Platform::CiscoIos, r3_cfg);
@@ -379,40 +329,14 @@ fn bf_6070_and_6071_ospf_max_metric_include_stub_and_summary_lsa() {
 
 #[test]
 fn bf_10136_ios_xr_isis_sr_mpls_flex_algo_tilfa_zero_residual_roundtrip() {
-    let xr_isis = "\
-hostname xr-sr
-router isis CORE
- is-type level-2-only
- net 49.0001.0000.0000.0001.00
- distribute link-state
- nsf ietf
- log adjacency changes
- affinity-map
-  name RED bit-position 1
- flex-algo 128
-  metric-type delay
-  priority 128
-  advertise-definition
-  affinity exclude-any RED
- address-family ipv4 unicast
-  metric-style wide
-  microloop avoidance segment-routing
-  segment-routing mpls
-  segment-routing mpls sr-prefer
- interface Loopback0
-  passive
-  address-family ipv4 unicast
-   prefix-sid index 1
-   prefix-sid algorithm 128 index 101
- interface TenGigE0/0/0/0
-  point-to-point
-  hello-padding disable
-  address-family ipv4 unicast
-   fast-reroute per-prefix
-   fast-reroute per-prefix ti-lfa
-   fast-reroute per-prefix tiebreaker node-protecting index 100
-   metric 10
-";
+    let xr_isis = "hostname xr-sr\nrouter isis CORE\n is-type level-2-only\n net 49.0001.0000.0000.0001.00\n\
+        \x20distribute link-state\n nsf ietf\n log adjacency changes\n affinity-map\n  name RED bit-position 1\n\
+        \x20flex-algo 128\n  metric-type delay\n  priority 128\n  advertise-definition\n  affinity exclude-any RED\n\
+        \x20address-family ipv4 unicast\n  metric-style wide\n  microloop avoidance segment-routing\n\
+        \x20 segment-routing mpls\n  segment-routing mpls sr-prefer\n\
+        \x20interface Loopback0\n  passive\n  address-family ipv4 unicast\n   prefix-sid index 1\n   prefix-sid algorithm 128 index 101\n\
+        \x20interface TenGigE0/0/0/0\n  point-to-point\n  hello-padding disable\n  address-family ipv4 unicast\n\
+        \x20  fast-reroute per-prefix\n   fast-reroute per-prefix ti-lfa\n   fast-reroute per-prefix tiebreaker node-protecting index 100\n   metric 10\n";
     let dev = parse_dev(Platform::CiscoXr, xr_isis);
     assert_empty_residual(&dev, "xr-sr");
     let isis = &dev.neutral.routing.isis_processes[0];
@@ -475,34 +399,12 @@ fn lv_39_ospf_mtu_mismatch_and_asymmetric_mtu_ignore() {
 
 #[test]
 fn lv_27_26_24_15_nxos_ospf_vrf_mutual_eigrp_redistribution_and_wide_metrics() {
-    let nx1 = "\
-hostname nx1
-vrf context TENANT
-interface Ethernet1/1
- no switchport
- vrf member TENANT
- ip address 10.50.12.1/30
- ip router ospf 1 area 0.0.0.0
-interface loopback10
- vrf member TENANT
- ip address 10.50.99.1/32
-route-map PERMIT_ALL permit 10
-router ospf 1
- vrf TENANT
-  address-family ipv4 unicast
-   redistribute direct route-map PERMIT_ALL
-";
-    let nx2 = "\
-hostname nx2
-vrf context TENANT
-interface Ethernet1/1
- no switchport
- vrf member TENANT
- ip address 10.50.12.2/30
- ip router ospf 1 area 0.0.0.0
-router ospf 1
- vrf TENANT
-";
+    let nx1 = "hostname nx1\nvrf context TENANT\ninterface Ethernet1/1\n no switchport\n vrf member TENANT\n\
+        \x20ip address 10.50.12.1/30\n ip router ospf 1 area 0.0.0.0\ninterface loopback10\n vrf member TENANT\n\
+        \x20ip address 10.50.99.1/32\nroute-map PERMIT_ALL permit 10\nrouter ospf 1\n vrf TENANT\n\
+        \x20 address-family ipv4 unicast\n   redistribute direct route-map PERMIT_ALL\n";
+    let nx2 = "hostname nx2\nvrf context TENANT\ninterface Ethernet1/1\n no switchport\n vrf member TENANT\n\
+        \x20ip address 10.50.12.2/30\n ip router ospf 1 area 0.0.0.0\nrouter ospf 1\n vrf TENANT\n";
     let dn1 = parse_dev(Platform::CiscoNxos, nx1);
     let dn2 = parse_dev(Platform::CiscoNxos, nx2);
     assert!(
@@ -515,31 +417,12 @@ router ospf 1
     let dp_nx = dataplane_from_devices([("nx1", dn1), ("nx2", dn2)]);
     assert!(rib_has_vrf(&dp_nx, "nx2", "TENANT", "10.50.99.1/32"));
 
-    let r_eigrp = "\
-hostname r-eigrp
-interface GigabitEthernet0/0
- ip address 10.10.12.1 255.255.255.252
-interface Loopback0
- ip address 10.10.1.1 255.255.255.0
-router eigrp 100
- network 10.10.0.0 0.0.255.255
-";
-    let r_border = "\
-hostname r-border
-interface GigabitEthernet0/0
- ip address 10.10.12.2 255.255.255.252
-interface GigabitEthernet0/1
- ip address 10.20.23.1 255.255.255.252
-interface Loopback100
- ip address 10.10.200.1 255.255.255.0
-router eigrp 100
- network 10.10.12.0 0.0.0.3
- network 10.10.200.0 0.0.0.255
- redistribute ospf 1 metric 10000 100 255 1 1500
-router ospf 1
- network 10.20.23.0 0.0.0.3 area 0
- redistribute eigrp 100 subnets
-";
+    let r_eigrp = "hostname r-eigrp\ninterface GigabitEthernet0/0\n ip address 10.10.12.1 255.255.255.252\n\
+        interface Loopback0\n ip address 10.10.1.1 255.255.255.0\nrouter eigrp 100\n network 10.10.0.0 0.0.255.255\n";
+    let r_border = "hostname r-border\ninterface GigabitEthernet0/0\n ip address 10.10.12.2 255.255.255.252\n\
+        interface GigabitEthernet0/1\n ip address 10.20.23.1 255.255.255.252\ninterface Loopback100\n ip address 10.10.200.1 255.255.255.0\n\
+        router eigrp 100\n network 10.10.12.0 0.0.0.3\n network 10.10.200.0 0.0.0.255\n redistribute ospf 1 metric 10000 100 255 1 1500\n\
+        router ospf 1\n network 10.20.23.0 0.0.0.3 area 0\n redistribute eigrp 100 subnets\n";
     let r_ospf = ios_ospf(
         "r-ospf",
         "10.20.3.1",
@@ -554,28 +437,16 @@ router ospf 1
             ("r-ospf", r_ospf.as_str()),
         ],
     );
-    assert!(rib_has(&dp_mut, "r-ospf", "10.10.1.0/24"));
-    assert!(rib_has(&dp_mut, "r-ospf", "10.10.200.0/24"));
+    assert!(
+        rib_has(&dp_mut, "r-ospf", "10.10.1.0/24") && rib_has(&dp_mut, "r-ospf", "10.10.200.0/24")
+    );
     assert!(rib_has(&dp_mut, "r-eigrp", "10.20.3.1/32"));
 
     let wide_node = |idx, extra_if, extra_net| {
         format!(
-            "\
-hostname w{idx}
-interface HundredGigE0/0
- bandwidth 100000000
- ip address 10.90.1.{idx} 255.255.255.252
-!
-interface TenGigabitEthernet0/1
- bandwidth 10000000
- ip address 10.90.2.{idx} 255.255.255.252
-!
-{extra_if}router eigrp FABRIC
- address-family ipv4 unicast autonomous-system 500
-  network 10.90.0.0 0.0.255.255
-{extra_net} exit-address-family
-!
-"
+            "hostname w{idx}\ninterface HundredGigE0/0\n bandwidth 100000000\n ip address 10.90.1.{idx} 255.255.255.252\n!\n\
+             interface TenGigabitEthernet0/1\n bandwidth 10000000\n ip address 10.90.2.{idx} 255.255.255.252\n!\n\
+             {extra_if}router eigrp FABRIC\n address-family ipv4 unicast autonomous-system 500\n  network 10.90.0.0 0.0.255.255\n{extra_net} exit-address-family\n!\n"
         )
     };
     let dw1 = parse_dev(Platform::CiscoIos, &wide_node(1, "", ""));
@@ -736,95 +607,31 @@ router bgp {}
 
 #[test]
 fn lv_69_mpls_vpnv4_synthesizes_l3vpn_overlay_without_vxlan_vnis() {
-    let pe1 = "\
-hostname pe1
-ip vrf CUST
- rd 65000:100
- route-target export 65000:100
- route-target import 65000:100
-interface Loopback0
- ip address 10.255.0.1 255.255.255.255
-interface GigabitEthernet0/0
- ip address 10.0.12.1 255.255.255.252
-interface GigabitEthernet0/1
- ip vrf forwarding CUST
- ip address 192.168.1.1 255.255.255.0
-router ospf 1
- network 10.0.12.0 0.0.0.3 area 0
- network 10.255.0.1 0.0.0.0 area 0
-router bgp 65000
- neighbor 10.255.0.2 remote-as 65000
- neighbor 10.255.0.2 update-source Loopback0
- address-family vpnv4
-  neighbor 10.255.0.2 activate
- exit-address-family
- address-family ipv4 vrf CUST
-  redistribute connected
- exit-address-family
-";
-    let pe2 = "\
-hostname pe2
-vrf CUST
- address-family ipv4 unicast
-  import route-target
-   65000:100
-  !
-  export route-target
-   65000:100
-  !
- !
-!
-interface Loopback0
- ipv4 address 10.255.0.2 255.255.255.255
-!
-interface GigabitEthernet0/0/0/0
- ipv4 address 10.0.12.2 255.255.255.252
-!
-interface GigabitEthernet0/0/0/1
- vrf CUST
- ipv4 address 192.168.2.1 255.255.255.0
-!
-router ospf 1
- area 0
-  interface Loopback0
-   passive enable
-  !
-  interface GigabitEthernet0/0/0/0
-  !
- !
-!
-router bgp 65000
- bgp router-id 10.255.0.2
- address-family vpnv4 unicast
- !
- neighbor 10.255.0.1
-  remote-as 65000
-  update-source Loopback0
-  address-family vpnv4 unicast
-  !
- !
- vrf CUST
-  rd 65000:100
-  address-family ipv4 unicast
-   redistribute connected
-  !
- !
-!
-";
+    let pe1 = "hostname pe1\nip vrf CUST\n rd 65000:100\n route-target export 65000:100\n route-target import 65000:100\n\
+        interface Loopback0\n ip address 10.255.0.1 255.255.255.255\n\
+        interface GigabitEthernet0/0\n ip address 10.0.12.1 255.255.255.252\n\
+        interface GigabitEthernet0/1\n ip vrf forwarding CUST\n ip address 192.168.1.1 255.255.255.0\n\
+        router ospf 1\n network 10.0.12.0 0.0.0.3 area 0\n network 10.255.0.1 0.0.0.0 area 0\n\
+        router bgp 65000\n neighbor 10.255.0.2 remote-as 65000\n neighbor 10.255.0.2 update-source Loopback0\n\
+        \x20address-family vpnv4\n  neighbor 10.255.0.2 activate\n exit-address-family\n\
+        \x20address-family ipv4 vrf CUST\n  redistribute connected\n exit-address-family\n";
+    let pe2 = "hostname pe2\nvrf CUST\n address-family ipv4 unicast\n  import route-target\n   65000:100\n  !\n  export route-target\n   65000:100\n  !\n !\n!\n\
+        interface Loopback0\n ipv4 address 10.255.0.2 255.255.255.255\n!\n\
+        interface GigabitEthernet0/0/0/0\n ipv4 address 10.0.12.2 255.255.255.252\n!\n\
+        interface GigabitEthernet0/0/0/1\n vrf CUST\n ipv4 address 192.168.2.1 255.255.255.0\n!\n\
+        router ospf 1\n area 0\n  interface Loopback0\n   passive enable\n  !\n  interface GigabitEthernet0/0/0/0\n  !\n !\n!\n\
+        router bgp 65000\n bgp router-id 10.255.0.2\n address-family vpnv4 unicast\n !\n\
+        \x20neighbor 10.255.0.1\n  remote-as 65000\n  update-source Loopback0\n  address-family vpnv4 unicast\n  !\n !\n\
+        \x20vrf CUST\n  rd 65000:100\n  address-family ipv4 unicast\n   redistribute connected\n  !\n !\n!\n";
     let d_pe1 = parse_dev(Platform::CiscoIos, pe1);
     let d_pe2 = parse_dev(Platform::CiscoXr, pe2);
-    assert!(
-        d_pe1
-            .neutral
-            .vxlan_vnis()
-            .is_none_or(std::collections::BTreeMap::is_empty)
-    );
-    assert!(
-        d_pe2
-            .neutral
-            .vxlan_vnis()
-            .is_none_or(std::collections::BTreeMap::is_empty)
-    );
+    for d in [&d_pe1, &d_pe2] {
+        assert!(
+            d.neutral
+                .vxlan_vnis()
+                .is_none_or(std::collections::BTreeMap::is_empty)
+        );
+    }
 
     let dp = dataplane_from_devices([("pe1", d_pe1), ("pe2", d_pe2)]);
     assert!(rib_has_vrf(&dp, "pe1", "CUST", "192.168.2.0/24"));
@@ -889,46 +696,14 @@ fn lv_203_200_194_nokia_sros_vprn_colliding_ifaces_ecmp_limit_and_bgp_export_pol
 /configure service vprn \"CUST_B\" route-distinguisher 65001:20
 /configure service vprn \"CUST_B\" interface \"to-ce\" ipv4 primary address 172.16.2.1 prefix-length 24
 ";
-    let sros2 = "\
-configure
-    system
-        name \"sros2\"
-    exit
-    router
-        ecmp 2
-        interface \"system\"
-            address 10.255.0.2/32
-        exit
-        interface \"p1\"
-            address 10.0.1.2/30
-        exit
-        interface \"p2\"
-            address 10.0.2.2/30
-        exit
-        ospf 0
-            area 0.0.0.0
-                interface \"system\"
-                    passive
-                exit
-                interface \"p1\"
-                    metric 10
-                exit
-                interface \"p2\"
-                    metric 10
-                exit
-            exit
-        exit
-        bgp
-            autonomous-system 65002
-            group \"EBGP\"
-                peer-as 65001
-                neighbor 10.0.1.1
-                exit
-            exit
-        exit
-    exit
-exit
-";
+    let sros2 = "configure\n    system\n        name \"sros2\"\n    exit\n    router\n        ecmp 2\n\
+        \x20       interface \"system\"\n            address 10.255.0.2/32\n        exit\n\
+        \x20       interface \"p1\"\n            address 10.0.1.2/30\n        exit\n\
+        \x20       interface \"p2\"\n            address 10.0.2.2/30\n        exit\n\
+        \x20       ospf 0\n            area 0.0.0.0\n                interface \"system\"\n                    passive\n                exit\n\
+        \x20               interface \"p1\"\n                    metric 10\n                exit\n\
+        \x20               interface \"p2\"\n                    metric 10\n                exit\n            exit\n        exit\n\
+        \x20       bgp\n            autonomous-system 65002\n            group \"EBGP\"\n                peer-as 65001\n                neighbor 10.0.1.1\n                exit\n            exit\n        exit\n    exit\nexit\n";
     let d1 = parse_nokia_sros_config(sros1);
     let d2 = parse_nokia_sros_config(sros2);
 

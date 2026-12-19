@@ -25,39 +25,15 @@ fn multi_vendor_ios_eos_junos_l2_backbone_transit_and_l1_to_l2_leaking() {
         "Lo0 192.0.2.1/32!; Gi0/0 198.51.100.1/30@10",
         "",
     );
-    let r2 = "\
-hostname r2
-interface Loopback0
- ip address 192.0.2.2/32
- isis enable CORE
- isis passive
-interface Ethernet1
- no switchport
- ip address 198.51.100.2/30
- isis enable CORE
- isis network point-to-point
- isis metric 10
-interface Ethernet2
- no switchport
- ip address 198.51.100.5/30
- isis enable CORE
- isis network point-to-point
- isis metric 15
-router isis CORE
- net 49.0001.0000.0000.0002.00
- is-type level-1-2
-";
-    let r3 = "\
-set system host-name r3
-set interfaces lo0 unit 0 family inet address 192.0.2.3/32
-set interfaces lo0 unit 0 family iso address 49.0002.0000.0000.0003.00
-set interfaces ge-0/0/0 unit 0 family inet address 198.51.100.6/30
-set interfaces ge-0/0/0 unit 0 family iso
-set protocols isis level 1 disable
-set protocols isis interface lo0.0 passive
-set protocols isis interface ge-0/0/0.0 point-to-point
-set protocols isis interface ge-0/0/0.0 level 2 metric 20
-";
+    let r2 = "hostname r2\ninterface Loopback0\n ip address 192.0.2.2/32\n isis enable CORE\n isis passive\n\
+        interface Ethernet1\n no switchport\n ip address 198.51.100.2/30\n isis enable CORE\n isis network point-to-point\n isis metric 10\n\
+        interface Ethernet2\n no switchport\n ip address 198.51.100.5/30\n isis enable CORE\n isis network point-to-point\n isis metric 15\n\
+        router isis CORE\n net 49.0001.0000.0000.0002.00\n is-type level-1-2\n";
+    let r3 = "set system host-name r3\nset interfaces lo0 unit 0 family inet address 192.0.2.3/32\n\
+        set interfaces lo0 unit 0 family iso address 49.0002.0000.0000.0003.00\n\
+        set interfaces ge-0/0/0 unit 0 family inet address 198.51.100.6/30\nset interfaces ge-0/0/0 unit 0 family iso\n\
+        set protocols isis level 1 disable\nset protocols isis interface lo0.0 passive\n\
+        set protocols isis interface ge-0/0/0.0 point-to-point\nset protocols isis interface ge-0/0/0.0 level 2 metric 20\n";
 
     let dp = dataplane_from_devices([
         ("r1", parse_device(Platform::CiscoIos, &r1)),
@@ -120,22 +96,9 @@ fn isis_l1_area_isolation_blocks_different_areas() {
 fn isis_l1_preferred_over_l2_even_with_higher_metric() {
     let l12_node = |idx, lo, ip0, ip1| {
         format!(
-            "\
-hostname r{idx}
-{lo}interface GigabitEthernet0/0
- ip address {ip0} 255.255.255.252
- ip router isis
- isis circuit-type level-1
- isis metric 50 level-1
-interface GigabitEthernet0/1
- ip address {ip1} 255.255.255.252
- ip router isis
- isis circuit-type level-2-only
- isis metric 5 level-2
-router isis
- net 49.0001.0000.0000.000{idx}.00
- is-type level-1-2
-"
+            "hostname r{idx}\n{lo}interface GigabitEthernet0/0\n ip address {ip0} 255.255.255.252\n ip router isis\n isis circuit-type level-1\n isis metric 50 level-1\n\
+             interface GigabitEthernet0/1\n ip address {ip1} 255.255.255.252\n ip router isis\n isis circuit-type level-2-only\n isis metric 5 level-2\n\
+             router isis\n net 49.0001.0000.0000.000{idx}.00\n is-type level-1-2\n"
         )
     };
     let lo2 = "interface Loopback0\n ip address 192.0.2.2 255.255.255.255\n ip router isis\n isis passive\n";
@@ -155,22 +118,9 @@ router isis
 fn isis_ecmp_and_static_redistribution() {
     let eos_isis = |idx, e1, e2, extra| {
         format!(
-            "\
-hostname r{idx}
-interface Ethernet1
- no switchport
- ip address {e1}/30
- isis enable CORE
- isis metric 10
-interface Ethernet2
- no switchport
- ip address {e2}/30
- isis enable CORE
- isis metric 10
-router isis CORE
- net 49.0001.0000.0000.000{idx}.00
- is-type level-2
-{extra}"
+            "hostname r{idx}\ninterface Ethernet1\n no switchport\n ip address {e1}/30\n isis enable CORE\n isis metric 10\n\
+             interface Ethernet2\n no switchport\n ip address {e2}/30\n isis enable CORE\n isis metric 10\n\
+             router isis CORE\n net 49.0001.0000.0000.000{idx}.00\n is-type level-2\n{extra}"
         )
     };
     let r1 = eos_isis(1, "198.51.100.1", "198.51.100.5", "");

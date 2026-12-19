@@ -16,14 +16,15 @@
 use std::net::IpAddr;
 
 use crate::common::{
-    assert_bidir_accepted, assert_flow_cases, aws_dataplane, icmp_echo, ip_proto_flow, ip4,
-    sym_tcp_reachability, tcp_syn, tcp_with_flags, udp_flow,
+    assert_all_disp, assert_bidir_accepted, assert_flow_cases, aws_dataplane, icmp_echo,
+    ip_proto_flow, ip4, onprem_cloud_dataplane, sym_tcp_reachability, tcp_syn, tcp_with_flags,
+    udp_flow,
 };
 use hier_config_cloud::{
     load_aws_json_into_snapshot, lower_aws_into_snapshot, parse_aws_snapshot_json,
 };
 use hier_config_dataplane::{
-    BddArena, Dataplane, FibAction, Flow, FlowDisposition, StartLocation, TcpFlags, TraceHopStep,
+    BddArena, Dataplane, FibAction, FlowDisposition, StartLocation, TcpFlags, TraceHopStep,
     TracerouteEngine,
 };
 use hier_config_ir::{DEFAULT_VRF, NatDirection, SnatMode};
@@ -53,23 +54,11 @@ fn lv30_aws_nat_gateway_stateful_outbound_snat_and_return_reachability() {
     }"#;
 
     let (snap, dp) = aws_dataplane(aws_json);
-    let nat_dev = snap
-        .device("nat-prod")
-        .expect("nat-prod must be lowered as a dedicated NeutralDeviceConfig");
+    let nat_dev = snap.device("nat-prod").expect("nat-prod device");
     assert!(nat_dev.neutral.firewall_sessions().enabled);
     assert!(nat_dev.neutral.firewall_sessions().match_return_flows);
-    assert!(
-        nat_dev
-            .neutral
-            .security_zones()
-            .is_some_and(|m| m.contains_key("inside"))
-    );
-    assert!(
-        nat_dev
-            .neutral
-            .security_zones()
-            .is_some_and(|m| m.contains_key("outside"))
-    );
+    let zones = nat_dev.neutral.security_zones().expect("nat zones");
+    assert!(zones.contains_key("inside") && zones.contains_key("outside"));
 
     let engine = TracerouteEngine::new(&dp);
 
@@ -92,22 +81,16 @@ fn lv30_aws_nat_gateway_stateful_outbound_snat_and_return_reachability() {
         fwd_nodes,
         vec!["i-priv-1", "vpc-prod", "nat-prod", "igw-prod"]
     );
-    assert!(
-        bidir_1[0].forward_trace.hops.iter().any(|h| {
-            h.node == "nat-prod"
-                && h.steps.iter().any(|s| {
-                    matches!(
-                        s,
-                        TraceHopStep::Transformed {
-                            direction: NatDirection::Source,
-                            translated_ip,
-                            ..
-                        } if *translated_ip == IpAddr::V4(ip4(198, 51, 100, 10))
-                    )
-                })
-        }),
-        "nat-prod must SNAT outbound private traffic to Elastic IP 198.51.100.10: {bidir_1:?}"
-    );
+    assert!(bidir_1[0].forward_trace.hops.iter().any(|h| {
+        h.node == "nat-prod"
+            && h.steps.iter().any(|s| {
+                matches!(
+                    s,
+                    TraceHopStep::Transformed { direction: NatDirection::Source, translated_ip, .. }
+                        if *translated_ip == IpAddr::V4(ip4(198, 51, 100, 10))
+                )
+            })
+    }));
 
     // 2. Outbound bidirectional reachability from SECONDARY-CIDR private subnet (`100.64.1.10`).
     assert_bidir_accepted(
@@ -174,12 +157,13 @@ fn lv36_aws_nat_gateway_blocks_unsolicited_inbound_and_asymmetric_return_tcp() {
     let (_snap, dp) = aws_dataplane(aws_json);
     let engine = TracerouteEngine::new(&dp);
 
+    let igw_bb = StartLocation::interface("igw-1", "backbone");
     for unsolicited in [
         tcp_syn(ip4(8, 8, 8, 8), ip4(203, 0, 113, 55), 53_000, 443),
         udp_flow(ip4(8, 8, 8, 8), ip4(203, 0, 113, 55), 53_000, 53),
         icmp_echo(ip4(8, 8, 8, 8), ip4(203, 0, 113, 55)),
     ] {
-        let traces = engine.trace(&StartLocation::interface("igw-1", "backbone"), unsolicited);
+        let traces = engine.trace(&igw_bb, unsolicited);
         assert!(
             traces
                 .iter()
@@ -193,32 +177,30 @@ fn lv36_aws_nat_gateway_blocks_unsolicited_inbound_and_asymmetric_return_tcp() {
         }));
     }
 
-    for asym_outside in [
-        tcp_with_flags(
-            ip4(8, 8, 8, 8),
-            ip4(203, 0, 113, 55),
-            443,
-            53_001,
-            TcpFlags::SYN | TcpFlags::ACK,
-        ),
-        tcp_with_flags(
-            ip4(8, 8, 8, 8),
-            ip4(10, 0, 2, 10),
-            443,
-            53_001,
-            TcpFlags::ACK,
-        ),
-    ] {
-        let traces = engine.trace(&StartLocation::interface("nat-1", "igw-1"), asym_outside);
-        assert!(
-            traces
-                .iter()
-                .all(|t| t.disposition == FlowDisposition::DeniedOut)
-        );
-    }
+    assert_all_disp(
+        &engine,
+        &StartLocation::interface("nat-1", "igw-1"),
+        &[
+            tcp_with_flags(
+                ip4(8, 8, 8, 8),
+                ip4(203, 0, 113, 55),
+                443,
+                53_001,
+                TcpFlags::SYN | TcpFlags::ACK,
+            ),
+            tcp_with_flags(
+                ip4(8, 8, 8, 8),
+                ip4(10, 0, 2, 10),
+                443,
+                53_001,
+                TcpFlags::ACK,
+            ),
+        ],
+        FlowDisposition::DeniedOut,
+    );
 
     let asym_bidir = engine.trace_bidirectional(
-        &StartLocation::interface("igw-1", "backbone"),
+        &igw_bb,
         tcp_syn(ip4(8, 8, 8, 8), ip4(10, 0, 2, 10), 53_010, 443),
     );
     assert_eq!(
@@ -238,17 +220,27 @@ fn lv36_aws_nat_gateway_blocks_unsolicited_inbound_and_asymmetric_return_tcp() {
             .any(|h| h.node == "nat-1")
     );
 
-    for flags in [TcpFlags::ACK, TcpFlags::RST] {
-        let midstream = engine.trace(
-            &StartLocation::node_vrf("i-priv", DEFAULT_VRF),
-            tcp_with_flags(ip4(10, 0, 2, 10), ip4(8, 8, 8, 8), 53_020, 443, flags),
-        );
-        assert!(
-            midstream
-                .iter()
-                .all(|t| t.disposition == FlowDisposition::DeniedIn)
-        );
-    }
+    assert_all_disp(
+        &engine,
+        &StartLocation::node_vrf("i-priv", DEFAULT_VRF),
+        &[
+            tcp_with_flags(
+                ip4(10, 0, 2, 10),
+                ip4(8, 8, 8, 8),
+                53_020,
+                443,
+                TcpFlags::ACK,
+            ),
+            tcp_with_flags(
+                ip4(10, 0, 2, 10),
+                ip4(8, 8, 8, 8),
+                53_020,
+                443,
+                TcpFlags::RST,
+            ),
+        ],
+        FlowDisposition::DeniedIn,
+    );
 }
 
 #[test]
@@ -315,29 +307,14 @@ fn lv35_aws_nlb_client_ip_preservation_and_self_hairpin_blocking() {
         ip4(10, 10, 2, 102),
         ip4(10, 10, 2, 103),
     );
+    let (acc, din) = (FlowDisposition::Accepted, FlowDisposition::DeniedIn);
     assert_flow_cases(
         &engine,
         &[
-            (
-                "i-client-blocked",
-                tcp_syn(c_blk, vip0, 54_001, 80),
-                FlowDisposition::DeniedIn,
-            ),
-            (
-                "i-client-blocked",
-                tcp_syn(c_blk, vip2, 54_001, 80),
-                FlowDisposition::Accepted,
-            ),
-            (
-                "i-target-1",
-                tcp_syn(t1, vip0, 54_002, 80),
-                FlowDisposition::DeniedIn,
-            ),
-            (
-                "i-target-1",
-                tcp_syn(t1, vip3, 54_004, 80),
-                FlowDisposition::Accepted,
-            ),
+            ("i-client-blocked", tcp_syn(c_blk, vip0, 54_001, 80), din),
+            ("i-client-blocked", tcp_syn(c_blk, vip2, 54_001, 80), acc),
+            ("i-target-1", tcp_syn(t1, vip0, 54_002, 80), din),
+            ("i-target-1", tcp_syn(t1, vip3, 54_004, 80), acc),
         ],
     );
 
@@ -375,21 +352,6 @@ fn lv35_aws_nlb_client_ip_preservation_and_self_hairpin_blocking() {
     );
 }
 
-fn assert_tcp_flow_cases_on(
-    engine: &TracerouteEngine<'_>,
-    node: &str,
-    flows: &[Flow],
-    expected: FlowDisposition,
-) {
-    for &flow in flows {
-        let traces = engine.trace(&StartLocation::node_vrf(node, DEFAULT_VRF), flow);
-        assert!(
-            traces.iter().all(|t| t.disposition == expected),
-            "expected {expected:?} from {node} for {flow:?}, got {traces:?}"
-        );
-    }
-}
-
 #[test]
 fn lv33_aws_s3_endpoint_allows_only_http_https_and_icmp() {
     let aws_json = r#"{
@@ -405,27 +367,29 @@ fn lv33_aws_s3_endpoint_allows_only_http_https_and_icmp() {
 
     let (_snap, dp) = aws_dataplane(aws_json);
     let engine = TracerouteEngine::new(&dp);
+    let app = ip4(10, 20, 1, 10);
+    let loc = StartLocation::node_vrf("i-app", DEFAULT_VRF);
 
     for s3_dst in [ip4(52, 216, 0, 1), ip4(10, 20, 1, 60)] {
-        assert_tcp_flow_cases_on(
+        assert_all_disp(
             &engine,
-            "i-app",
+            &loc,
             &[
-                tcp_syn(ip4(10, 20, 1, 10), s3_dst, 55_000, 80),
-                tcp_syn(ip4(10, 20, 1, 10), s3_dst, 55_001, 443),
-                icmp_echo(ip4(10, 20, 1, 10), s3_dst),
+                tcp_syn(app, s3_dst, 55_000, 80),
+                tcp_syn(app, s3_dst, 55_001, 443),
+                icmp_echo(app, s3_dst),
             ],
             FlowDisposition::Accepted,
         );
-        assert_tcp_flow_cases_on(
+        assert_all_disp(
             &engine,
-            "i-app",
+            &loc,
             &[
-                tcp_syn(ip4(10, 20, 1, 10), s3_dst, 55_010, 22),
-                tcp_syn(ip4(10, 20, 1, 10), s3_dst, 55_011, 8080),
-                tcp_syn(ip4(10, 20, 1, 10), s3_dst, 443, 22),
-                udp_flow(ip4(10, 20, 1, 10), s3_dst, 55_012, 53),
-                udp_flow(ip4(10, 20, 1, 10), s3_dst, 55_013, 443),
+                tcp_syn(app, s3_dst, 55_010, 22),
+                tcp_syn(app, s3_dst, 55_011, 8080),
+                tcp_syn(app, s3_dst, 443, 22),
+                udp_flow(app, s3_dst, 55_012, 53),
+                udp_flow(app, s3_dst, 55_013, 443),
             ],
             FlowDisposition::DeniedIn,
         );
@@ -435,7 +399,7 @@ fn lv33_aws_s3_endpoint_allows_only_http_https_and_icmp() {
         &engine,
         &[(
             "i-app",
-            tcp_syn(ip4(10, 20, 1, 10), ip4(10, 20, 1, 61), 55_020, 8080),
+            tcp_syn(app, ip4(10, 20, 1, 61), 55_020, 8080),
             FlowDisposition::Accepted,
         )],
     );
@@ -452,16 +416,15 @@ fn lv32_aws_vpn_gateway_endpoint_ip_tcp_filtering_and_transit() {
         "Instances": [{ "InstanceId": "i-app", "SubnetId": "sub-app", "PrivateIp": "10.30.1.10" }]
     }"#;
 
-    let mut snap = crate::common::onprem_bgp_host_snapshot(
+    let (_snap, dp) = onprem_cloud_dataplane(
         ("cgw-1", 65_001),
         "169.254.44.2/30",
         ("169.254.44.1", 64_512),
         "172.16.10.1/24",
         ("onprem-host", "172.16.10.10/24"),
+        load_aws_json_into_snapshot,
+        aws_json,
     );
-    load_aws_json_into_snapshot(&mut snap, aws_json).expect("load aws");
-
-    let dp = Dataplane::from_snapshot(&snap);
     let engine = TracerouteEngine::new(&dp);
     let (vgw, cgw, app, onprem) = (
         ip4(169, 254, 44, 1),
@@ -520,39 +483,6 @@ fn lv31_aws_multi_eni_instance_per_interface_security_group_enforcement() {
     let (_snap, dp) = aws_dataplane(aws_json);
     let engine = TracerouteEngine::new(&dp);
 
-    assert_bidir_accepted(
-        &engine,
-        "i-dual",
-        tcp_syn(ip4(10, 40, 1, 10), ip4(10, 40, 3, 10), 57_000, 443),
-        FlowDisposition::Accepted,
-        "eth0 outbound HTTPS",
-    );
-    let eth1_pg = assert_bidir_accepted(
-        &engine,
-        "i-dual",
-        tcp_syn(ip4(10, 40, 2, 10), ip4(10, 40, 3, 10), 57_002, 5432),
-        FlowDisposition::Accepted,
-        "eth1 outbound Postgres",
-    );
-    assert!(eth1_pg[0].forward_trace.hops[0].steps.iter().any(|s| matches!(
-        s,
-        TraceHopStep::Routed { action: FibAction::Forward { egress_iface, .. }, .. } if egress_iface == "eth1"
-    )));
-    assert_bidir_accepted(
-        &engine,
-        "i-admin",
-        tcp_syn(ip4(10, 40, 99, 10), ip4(10, 40, 1, 10), 57_010, 22),
-        FlowDisposition::Accepted,
-        "SSH to eth0",
-    );
-    assert_bidir_accepted(
-        &engine,
-        "i-db",
-        tcp_syn(ip4(10, 40, 3, 10), ip4(10, 40, 2, 10), 57_012, 8443),
-        FlowDisposition::Accepted,
-        "8443 to eth1",
-    );
-
     let (e0, e1, db, adm, lck) = (
         ip4(10, 40, 1, 10),
         ip4(10, 40, 2, 10),
@@ -560,34 +490,41 @@ fn lv31_aws_multi_eni_instance_per_interface_security_group_enforcement() {
         ip4(10, 40, 99, 10),
         ip4(10, 40, 3, 20),
     );
+    let (acc, din, dout) = (
+        FlowDisposition::Accepted,
+        FlowDisposition::DeniedIn,
+        FlowDisposition::DeniedOut,
+    );
+    for (node, flow, msg) in [
+        (
+            "i-dual",
+            tcp_syn(e0, db, 57_000, 443),
+            "eth0 outbound HTTPS",
+        ),
+        ("i-admin", tcp_syn(adm, e0, 57_010, 22), "SSH to eth0"),
+        ("i-db", tcp_syn(db, e1, 57_012, 8443), "8443 to eth1"),
+    ] {
+        assert_bidir_accepted(&engine, node, flow, acc, msg);
+    }
+    let eth1_pg = assert_bidir_accepted(
+        &engine,
+        "i-dual",
+        tcp_syn(e1, db, 57_002, 5432),
+        acc,
+        "eth1 outbound Postgres",
+    );
+    assert!(eth1_pg[0].forward_trace.hops[0].steps.iter().any(|s| matches!(
+        s,
+        TraceHopStep::Routed { action: FibAction::Forward { egress_iface, .. }, .. } if egress_iface == "eth1"
+    )));
     assert_flow_cases(
         &engine,
         &[
-            (
-                "i-dual",
-                tcp_syn(e0, db, 57_001, 5432),
-                FlowDisposition::DeniedOut,
-            ),
-            (
-                "i-dual",
-                tcp_syn(e1, db, 57_003, 443),
-                FlowDisposition::DeniedOut,
-            ),
-            (
-                "i-admin",
-                tcp_syn(adm, e1, 57_011, 22),
-                FlowDisposition::DeniedIn,
-            ),
-            (
-                "i-db",
-                tcp_syn(db, e0, 57_013, 8443),
-                FlowDisposition::DeniedIn,
-            ),
-            (
-                "i-locked",
-                tcp_syn(lck, e0, 57_020, 80),
-                FlowDisposition::DeniedOut,
-            ),
+            ("i-dual", tcp_syn(e0, db, 57_001, 5432), dout),
+            ("i-dual", tcp_syn(e1, db, 57_003, 443), dout),
+            ("i-admin", tcp_syn(adm, e1, 57_011, 22), din),
+            ("i-db", tcp_syn(db, e0, 57_013, 8443), din),
+            ("i-locked", tcp_syn(lck, e0, 57_020, 80), dout),
         ],
     );
 }

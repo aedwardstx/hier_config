@@ -1,6 +1,7 @@
 use crate::common::{
-    access_iface, assert_l2_same, assert_l3_edge, bundle_member_iface, device_with_interfaces,
-    dot1q_subiface, l1_bidir, ni, routed_iface, snap_devs, svi_iface, trunk_iface, v4, v6,
+    access_iface, assert_l2_pairs, assert_l3_edge, assert_l3_edges, bundle_member_iface,
+    device_with_interfaces, dot1q_subiface, l1_bidir, ni, routed_iface, snap_devs, svi_iface,
+    trunk_iface, v4, v6,
 };
 use hier_config_ir::{DEFAULT_VRF, IpPrefix, NeutralInterface, NeutralVlan};
 use hier_config_topology::layer2::parse_svi_vlan;
@@ -89,31 +90,32 @@ fn enabled_l1_links_symmetrize_and_form_l2_and_l3_edges() {
     );
 }
 
+fn two_sw_e1(
+    sw1: impl IntoIterator<Item = NeutralInterface>,
+    sw2: impl IntoIterator<Item = NeutralInterface>,
+) -> hier_config_topology::SynthesizedTopology {
+    snap_devs([
+        ("sw1", device_with_interfaces("sw1", sw1)),
+        ("sw2", device_with_interfaces("sw2", sw2)),
+    ])
+    .with_layer1(l1_bidir(&[("sw1", "Ethernet1", "sw2", "Ethernet1")]))
+    .synthesize()
+}
+
 #[test]
 fn mismatched_native_and_tagged_vlans_block_l3_adjacency() {
-    // sw1 trunk: native=10, allowed={10, 20} (10 untagged, 20 tagged)
-    // sw2 trunk: native=20, allowed={10, 20} (20 untagged, 10 tagged)
-    // Both have SVI Vlan10 (10.0.10.1/24 & 10.0.10.2/24) and Vlan20 (10.0.20.1/24 & 10.0.20.2/24).
-    let sw1 = device_with_interfaces(
-        "sw1",
+    let synth = two_sw_e1(
         [
             trunk_iface("Ethernet1", Some(10), &[10, 20]),
             svi_iface("Vlan10", "10.0.10.1/24"),
             svi_iface("Vlan20", "10.0.20.1/24"),
         ],
-    );
-    let sw2 = device_with_interfaces(
-        "sw2",
         [
             trunk_iface("Ethernet1", Some(20), &[10, 20]),
             svi_iface("Vlan10", "10.0.10.2/24"),
             svi_iface("Vlan20", "10.0.20.2/24"),
         ],
     );
-
-    let synth = snap_devs([("sw1", sw1), ("sw2", sw2)])
-        .with_layer1(l1_bidir(&[("sw1", "Ethernet1", "sw2", "Ethernet1")]))
-        .synthesize();
     assert!(synth.layer2.is_empty());
     assert!(synth.layer3.is_empty());
     assert_l3_edge(&synth.layer3, ("sw1", "Vlan10"), ("sw2", "Vlan10"), false);
@@ -122,20 +124,13 @@ fn mismatched_native_and_tagged_vlans_block_l3_adjacency() {
 
 #[test]
 fn trunk_allowed_vlan_intersection_scopes_svi_adjacencies() {
-    // sw1 trunk: native=10, allowed={10, 20, 30}
-    // sw2 trunk: native=10, allowed={10, 20, 40}
-    // Native VLAN 10 matches, tagged VLAN 20 intersects, VLAN 30/40 do not.
-    let sw1 = device_with_interfaces(
-        "sw1",
+    let synth = two_sw_e1(
         [
             trunk_iface("Ethernet1", Some(10), &[10, 20, 30]),
             svi_iface("Vlan10", "10.0.10.1/24"),
             svi_iface("Vlan20", "10.0.20.1/24"),
             svi_iface("Vlan30", "10.0.30.1/24"),
         ],
-    );
-    let sw2 = device_with_interfaces(
-        "sw2",
         [
             trunk_iface("Ethernet1", Some(10), &[10, 20, 40]),
             svi_iface("Vlan10", "10.0.10.2/24"),
@@ -143,11 +138,6 @@ fn trunk_allowed_vlan_intersection_scopes_svi_adjacencies() {
             svi_iface("Vlan30", "10.0.30.2/24"),
         ],
     );
-
-    let synth = snap_devs([("sw1", sw1), ("sw2", sw2)])
-        .with_layer1(l1_bidir(&[("sw1", "Ethernet1", "sw2", "Ethernet1")]))
-        .synthesize();
-    // VLAN 10 (native) and VLAN 20 (tagged) bridge across the trunk; VLAN 30 does not.
     for (vlan, present) in [("Vlan10", true), ("Vlan20", true), ("Vlan30", false)] {
         assert_l3_edge(&synth.layer3, ("sw1", vlan), ("sw2", vlan), present);
     }
@@ -155,25 +145,16 @@ fn trunk_allowed_vlan_intersection_scopes_svi_adjacencies() {
 
 #[test]
 fn access_to_trunk_mismatch_blocks_svi_l3_adjacency() {
-    // sw1 sends VLAN 10 untagged (access 10); sw2 expects VLAN 10 tagged (native=20, allowed={10,20}).
-    let sw1 = device_with_interfaces(
-        "sw1",
+    let synth = two_sw_e1(
         [
             access_iface("Ethernet1", 10),
             svi_iface("Vlan10", "10.0.10.1/24"),
         ],
-    );
-    let sw2 = device_with_interfaces(
-        "sw2",
         [
             trunk_iface("Ethernet1", Some(20), &[10, 20]),
             svi_iface("Vlan10", "10.0.10.2/24"),
         ],
     );
-
-    let synth = snap_devs([("sw1", sw1), ("sw2", sw2)])
-        .with_layer1(l1_bidir(&[("sw1", "Ethernet1", "sw2", "Ethernet1")]))
-        .synthesize();
     assert_l3_edge(&synth.layer3, ("sw1", "Vlan10"), ("sw2", "Vlan10"), false);
 }
 
@@ -338,9 +319,14 @@ fn rfc3021_slash31_p2p_vs_slash24_broadcast_and_ipv6_peering() {
 
     // /24 valid hosts peer (r1 <-> r2 and r2 <-> r4), but duplicate IP (r1 <-> r4)
     // and mismatched mask (r3 /25) and network/broadcast (10.3.0.0/24 & .255/24) do not.
-    assert_l3_edge(&l3, ("r1", "Ethernet2"), ("r2", "Ethernet2"), true);
-    assert_l3_edge(&l3, ("r1", "Ethernet2"), ("r4", "Ethernet2"), false);
-    assert_l3_edge(&l3, ("r1", "Ethernet2"), ("r3", "Ethernet2"), false);
+    assert_l3_edges(
+        &l3,
+        &[
+            (("r1", "Ethernet2"), ("r2", "Ethernet2"), true),
+            (("r1", "Ethernet2"), ("r4", "Ethernet2"), false),
+            (("r1", "Ethernet2"), ("r3", "Ethernet2"), false),
+        ],
+    );
     assert!(
         !l3.edges()
             .iter()
@@ -457,15 +443,24 @@ fn host_endpoint_attachment_over_access_port_and_svi() {
         ("sw1", "Vlan10"),
     );
 
-    assert_l2_same(&synth.layer2, web1, svi10, true);
-    assert_l2_same(&synth.layer2, web1, web2, true);
-    assert_l2_same(&synth.layer2, web1, web_down, false);
+    assert_l2_pairs(
+        &synth.layer2,
+        &[
+            (web1, svi10, true),
+            (web1, web2, true),
+            (web1, web_down, false),
+        ],
+    );
     assert_ne!(synth.layer2.broadcast_domains(), []);
-
-    assert_l3_edge(&synth.layer3, web1, svi10, true);
-    assert_l3_edge(&synth.layer3, web2, svi10, true);
-    assert_l3_edge(&synth.layer3, web1, web2, true);
-    assert_l3_edge(&synth.layer3, web_down, svi10, false);
+    assert_l3_edges(
+        &synth.layer3,
+        &[
+            (web1, svi10, true),
+            (web2, svi10, true),
+            (web1, web2, true),
+            (web_down, svi10, false),
+        ],
+    );
 
     // Verify JSON round-trip of the synthesized topology.
     let json = serde_json::to_string(&synth).expect("serialize topology");
@@ -573,22 +568,12 @@ fn routed_dot1q_subinterfaces_on_lag_peer_with_switch_svis() {
             "Ethernet1",
         )]))
         .synthesize();
-    assert_l3_edge(
+    assert_l3_edges(
         &synth.layer3,
-        ("r1", "Port-channel1.10"),
-        ("sw1", "Vlan10"),
-        true,
-    );
-    assert_l3_edge(
-        &synth.layer3,
-        ("r1", "Port-channel1.20"),
-        ("sw1", "Vlan20"),
-        true,
-    );
-    assert_l3_edge(
-        &synth.layer3,
-        ("r1", "Port-channel1.10"),
-        ("sw1", "Vlan20"),
-        false,
+        &[
+            (("r1", "Port-channel1.10"), ("sw1", "Vlan10"), true),
+            (("r1", "Port-channel1.20"), ("sw1", "Vlan20"), true),
+            (("r1", "Port-channel1.10"), ("sw1", "Vlan20"), false),
+        ],
     );
 }
