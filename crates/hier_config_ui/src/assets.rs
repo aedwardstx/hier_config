@@ -245,6 +245,15 @@ tr.drill-row:hover { background: rgba(56, 189, 248, 0.08); }
 .drill-crumb { background: none; border: none; padding: 1px 4px; color: var(--accent); cursor: pointer; font-size: 11px; border-radius: 4px; }
 .drill-crumb:hover { background: rgba(56, 189, 248, 0.12); text-decoration: underline; }
 .bgp-nbr-table th:first-child, .bgp-nbr-table td:first-child { white-space: nowrap; min-width: 118px; }
+.stp-prio-groups { display: flex; flex-direction: column; gap: 6px; }
+.stp-prio-row { display: flex; flex-wrap: wrap; align-items: flex-start; gap: 6px 10px; padding: 6px 8px; border-radius: var(--radius-sm); background: rgba(148, 163, 184, 0.05); border: 1px solid var(--border); }
+.stp-ranges-wrap { display: flex; flex-direction: column; gap: 4px; flex: 1; min-width: 0; }
+.stp-ranges-details { margin-top: 2px; }
+.vlan-role-group { padding: 8px 10px; border-radius: var(--radius-sm); background: rgba(148, 163, 184, 0.05); border: 1px solid var(--border); margin-bottom: 8px; }
+.vlan-role-group:last-child { margin-bottom: 0; }
+.vlan-role-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 6px; font-size: 11.5px; font-weight: 600; color: var(--text-2); }
+.vlan-svi-row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; padding: 5px 8px; border-radius: var(--radius-sm); background: var(--surface); border: 1px solid var(--border); margin-bottom: 4px; }
+.vlan-svi-row:last-child { margin-bottom: 0; }
 @media (max-width: 900px) { .grid-2 { grid-template-columns: 1fr; } .canvas-stage { height: 50vh; min-height: 360px; } }
 "#;
 
@@ -353,6 +362,7 @@ pub const STUDIO_JS: &str = r##"
     ingress_ipv6_acl: 'ipv6_acl', egress_ipv6_acl: 'ipv6_acl', ipv6_inbound_acl: 'ipv6_acl', ipv6_outbound_acl: 'ipv6_acl',
     pbr_policy: 'pbr_policy', policy_route_map: 'pbr_policy',
     service_policy_in: 'qos_policy', service_policy_out: 'qos_policy',
+    access_vlan: 'vlan', native_vlan: 'vlan', voice_vlan: 'vlan', vlan: 'vlan', vlan_id: 'vlan',
     device: 'device', node: 'device', hostname: 'device',
   };
 
@@ -371,17 +381,232 @@ pub const STUDIO_JS: &str = r##"
 
   const isPrimitive = (v) => v === null || v === undefined || typeof v !== 'object';
 
+  const VLAN_CHIP_THRESHOLD = 12;
+  const INLINE_VLAN_RANGE_LIMIT = 8;
+
+  const compressVlanRanges = (vlans) => {
+    const sorted = [...new Set(vlans.map(Number).filter((n) => Number.isInteger(n) && n >= 0 && n <= 4095))].sort((a, b) => a - b);
+    if (!sorted.length) return [];
+    const ranges = [];
+    let start = sorted[0], end = sorted[0];
+    for (let i = 1; i < sorted.length; i++) {
+      if (sorted[i] === end + 1) end = sorted[i];
+      else { ranges.push([start, end]); start = sorted[i]; end = sorted[i]; }
+    }
+    ranges.push([start, end]);
+    return ranges;
+  };
+
+  const formatVlanRange = ([s, e]) => (s === e ? String(s) : `${s}\u2013${e}`);
+
+  const renderVlanSetHtml = (vlans, dev = '') => {
+    const sorted = [...new Set(vlans.map(Number).filter((n) => Number.isInteger(n) && n >= 0 && n <= 4095))].sort((a, b) => a - b);
+    if (!sorted.length) return '<span class="muted">—</span>';
+    if (sorted.length <= VLAN_CHIP_THRESHOLD) {
+      return `<div class="sv-chips">${sorted.map((v) => drillChip('vlan', String(v), String(v), '', dev)).join('')}</div>`;
+    }
+    const ranges = compressVlanRanges(sorted);
+    const pills = ranges.slice(0, INLINE_VLAN_RANGE_LIMIT).map((r) => `<span class="pill mono">${escapeHtml(formatVlanRange(r))}</span>`).join('');
+    const cntLabel = `(${sorted.length.toLocaleString()} VLAN${sorted.length === 1 ? '' : 's'})`;
+    const details = ranges.length > INLINE_VLAN_RANGE_LIMIT
+      ? `<details class="stp-ranges-details"><summary class="muted" style="cursor:pointer;font-size:11px;">Show all ${ranges.length} ranges ${cntLabel}</summary><div class="mono" style="font-size:11px;margin-top:4px;word-break:break-word;">${escapeHtml(ranges.map(formatVlanRange).join(', '))}</div></details>`
+      : '';
+    return `<div class="stp-ranges-wrap"><div class="sv-chips">${pills}<span class="muted mono" style="font-size:11px;">${escapeHtml(cntLabel)}</span></div>${details}</div>`;
+  };
+
+  const renderStpVlanPriorities = (prioMap, dev = '') => {
+    if (!prioMap || typeof prioMap !== 'object' || Array.isArray(prioMap)) return '<span class="muted">—</span>';
+    const byPrio = new Map();
+    for (const [k, v] of Object.entries(prioMap)) {
+      const vid = Number(k);
+      const prio = Number(v);
+      if (!Number.isInteger(vid) || !Number.isInteger(prio)) continue;
+      if (!byPrio.has(prio)) byPrio.set(prio, []);
+      byPrio.get(prio).push(vid);
+    }
+    if (!byPrio.size) return '<span class="muted">—</span>';
+    const sortedPrios = [...byPrio.keys()].sort((a, b) => a - b);
+    return `<div class="stp-prio-groups" data-testid="stp-vlan-priorities">` + sortedPrios.map((prio) => {
+      const vlans = byPrio.get(prio) || [];
+      const [cls, tag] = prio <= 4096 ? ['pill-ok', ' · Root']
+        : prio === 8192 ? ['pill-accent', ' · Secondary']
+        : prio === 32768 ? ['', ' · Default']
+        : ['pill-warn', ''];
+      return `<div class="stp-prio-row"><span class="pill${cls ? ' ' + cls : ''} mono">Priority ${escapeHtml(prio)}${tag}</span>${renderVlanSetHtml(vlans, dev)}</div>`;
+    }).join('') + `</div>`;
+  };
+
+  const vlanSetContains = (allowed, vlanId) => {
+    const vid = Number(vlanId);
+    if (!Number.isInteger(vid) || allowed === null || allowed === undefined) return false;
+    if (typeof allowed === 'number') return allowed === vid;
+    if (typeof allowed === 'string') {
+      const s = allowed.trim().toLowerCase();
+      if (!s || s === 'none') return false;
+      if (s === 'all' || s === 'any') return vid >= 1 && vid <= 4094;
+      for (const tok of s.split(/[\s,]+/)) {
+        if (!tok) continue;
+        const m = tok.match(/^(\d+)\s*[-–]\s*(\d+)$/);
+        if (m) {
+          const lo = Number(m[1]), hi = Number(m[2]);
+          if (vid >= lo && vid <= hi) return true;
+        } else if (Number(tok) === vid) {
+          return true;
+        }
+      }
+      return false;
+    }
+    if (Array.isArray(allowed)) {
+      return allowed.some((item) => {
+        if (typeof item === 'number') return item === vid;
+        if (typeof item === 'string') return vlanSetContains(item, vid);
+        if (Array.isArray(item) && item.length === 2) return vid >= Number(item[0]) && vid <= Number(item[1]);
+        if (item && typeof item === 'object') {
+          const lo = Number(item.start ?? item.min ?? item.from ?? NaN);
+          const hi = Number(item.end ?? item.max ?? item.to ?? NaN);
+          if (Number.isInteger(lo) && Number.isInteger(hi)) return vid >= lo && vid <= hi;
+        }
+        return false;
+      });
+    }
+    if (typeof allowed === 'object') {
+      if (allowed.all === true) return vid >= 1 && vid <= 4094;
+      for (const key of ['ranges', 'vlans', 'items', 'ids']) {
+        if (allowed[key] !== undefined && vlanSetContains(allowed[key], vid)) return true;
+      }
+    }
+    return false;
+  };
+
+  const isSviForVlan = (ifaceName, iface, vid) => {
+    const m = String(ifaceName || '').trim().match(/^(?:vlan|vl|vlanif|irb|bvi|bdi|ve|rvi|svi)[.\s/-]?0*(\d+)$/i);
+    if (m && Number(m[1]) === vid) return true;
+    return Number(iface?.l2?.vlan_id) === vid && Boolean(iface?.l3);
+  };
+
+  const collectVlanInterfaces = (neutral, vlanId) => {
+    const vid = Number(vlanId);
+    const out = { svi: [], access: [], voice: [], trunkNative: [], trunkAllowed: [], other: [], totalUnique: 0 };
+    if (!Number.isInteger(vid)) return out;
+    const seen = new Set();
+    const entries = Object.entries(neutral?.interfaces || {}).sort(([a], [b]) => a.localeCompare(b));
+    for (const [name, iface] of entries) {
+      if (!iface || typeof iface !== 'object') continue;
+      const l2 = iface.l2 || {};
+      const svc = iface.services || {};
+      const mode = String(l2.mode || iface.switchport_mode || '').toLowerCase();
+      const isTunnel = mode === 'dot1q_tunnel' || mode === 'dot1q-tunnel' || mode === 'qinq';
+      const accVlan = l2.access_vlan ?? iface.access_vlan;
+      const voiceVlan = svc.voice_vlan ?? l2.voice_vlan ?? iface.voice_vlan;
+      const natVlan = l2.native_vlan ?? iface.native_vlan;
+      const allowed = l2.allowed_vlans ?? iface.allowed_vlans;
+      const rewrite = l2.vlan_rewrite;
+      const rewriteHit = rewrite && typeof rewrite === 'object' &&
+        [rewrite.vlan, rewrite.outer_vlan, rewrite.inner_vlan, rewrite.tag].some((x) => Number(x) === vid);
+
+      let matched = false;
+      if (isSviForVlan(name, iface, vid)) { out.svi.push({ name, iface }); matched = true; }
+      if (isTunnel && (Number(accVlan) === vid || Number(natVlan) === vid || vlanSetContains(allowed, vid))) {
+        out.other.push({ name, iface, role: 'dot1q-tunnel' }); matched = true;
+      } else {
+        if (Number(accVlan) === vid) { out.access.push({ name, iface }); matched = true; }
+        if (Number(natVlan) === vid) { out.trunkNative.push({ name, iface }); matched = true; }
+        if (vlanSetContains(allowed, vid)) { out.trunkAllowed.push({ name, iface }); matched = true; }
+      }
+      if (Number(voiceVlan) === vid) { out.voice.push({ name, iface }); matched = true; }
+      if (rewriteHit && !isTunnel) { out.other.push({ name, iface, role: 'vlan-rewrite' }); matched = true; }
+      if (matched) seen.add(name);
+    }
+    out.totalUnique = seen.size;
+    return out;
+  };
+
+  const formatVlanUsageBadges = (assoc) => {
+    const parts = [];
+    if (assoc.svi.length) parts.push(`<span class="pill pill-ok mono" style="padding:1px 6px;font-size:10.5px;">SVI${assoc.svi.length > 1 ? ` (${assoc.svi.length})` : ''}</span>`);
+    if (assoc.access.length) parts.push(`<span class="pill pill-accent mono" style="padding:1px 6px;font-size:10.5px;">${assoc.access.length} access</span>`);
+    if (assoc.voice.length) parts.push(`<span class="pill pill-purple mono" style="padding:1px 6px;font-size:10.5px;">${assoc.voice.length} voice</span>`);
+    if (assoc.trunkNative.length) parts.push(`<span class="pill pill-warn mono" style="padding:1px 6px;font-size:10.5px;">${assoc.trunkNative.length} native</span>`);
+    if (assoc.trunkAllowed.length) parts.push(`<span class="pill mono" style="padding:1px 6px;font-size:10.5px;">${assoc.trunkAllowed.length} trunk</span>`);
+    if (assoc.other.length) parts.push(`<span class="pill mono" style="padding:1px 6px;font-size:10.5px;">${assoc.other.length} tunnel/other</span>`);
+    return parts.length ? `<div class="sv-chips">${parts.join('')}</div>` : '<span class="muted">—</span>';
+  };
+
+  const renderVlanAssociatedInterfacesHtml = (neutral, vlanId, dev) => {
+    const assoc = collectVlanInterfaces(neutral, vlanId);
+    if (!assoc.totalUnique) {
+      return `<div class="nm-empty" data-testid="vlan-associated-interfaces">No interfaces on <span class="mono">${escapeHtml(dev || 'this device')}</span> are associated with VLAN <span class="mono">${escapeHtml(vlanId)}</span>.</div>`;
+    }
+    const summaryPills = [
+      assoc.svi.length ? pill(`SVI (${assoc.svi.length})`, 'pill-ok mono') : '',
+      assoc.access.length ? pill(`Access (${assoc.access.length})`, 'pill-accent mono') : '',
+      assoc.voice.length ? pill(`Voice (${assoc.voice.length})`, 'pill-purple mono') : '',
+      assoc.trunkNative.length ? pill(`Trunk Native (${assoc.trunkNative.length})`, 'pill-warn mono') : '',
+      assoc.trunkAllowed.length ? pill(`Trunk Allowed (${assoc.trunkAllowed.length})`, 'mono') : '',
+      assoc.other.length ? pill(`Other / Tunnel / QinQ (${assoc.other.length})`, 'mono') : '',
+    ].filter(Boolean).join('');
+
+    const ifaceChip = ({ name, iface, role }) => {
+      const down = iface?.enabled === false;
+      const lbl = `${name}${role ? ` (${role})` : ''}${down ? ' [down]' : ''}`;
+      return drillChip('interface', name, lbl, down ? 'policy-undef' : '', dev);
+    };
+
+    let groupsHtml = '';
+    if (assoc.svi.length) {
+      groupsHtml += `<div class="vlan-role-group" data-vlan-role="svi"><div class="vlan-role-head"><span>SVI / L3 Interface</span><span class="pill pill-ok mono">${assoc.svi.length}</span></div>` +
+        assoc.svi.map(({ name, iface }) => {
+          const up = iface?.enabled !== false;
+          const ips = [...(iface?.l3?.ipv4_addresses || []), ...(iface?.l3?.ipv6_addresses || [])].join(', ');
+          const vrf = iface?.l3?.vrf;
+          return `<div class="vlan-svi-row">${drillChip('interface', name, name, 'policy-chip-in', dev)}` +
+            `${up ? pill('up', 'pill-ok') : pill('down', 'pill-err')}` +
+            `${vrf && vrf !== 'default' ? drillChip('vrf', vrf, `VRF ${vrf}`, '', dev) : pill('VRF default', 'mono')}` +
+            `${ips ? `<span class="mono" style="font-size:11.5px;">${escapeHtml(ips)}</span>` : '<span class="muted mono" style="font-size:11px;">no IP</span>'}` +
+            `${iface?.description ? `<span class="muted" style="font-size:11px;">— ${escapeHtml(iface.description)}</span>` : ''}</div>`;
+        }).join('') + `</div>`;
+    }
+
+    for (const [roleKey, title, items, badgeCls] of [
+      ['access', 'Access Ports', assoc.access, 'pill-accent'],
+      ['voice', 'Voice VLAN Ports', assoc.voice, 'pill-purple'],
+      ['trunk_native', 'Trunk Native VLAN Ports', assoc.trunkNative, 'pill-warn'],
+      ['trunk_allowed', 'Trunk Allowed VLAN Ports', assoc.trunkAllowed, ''],
+      ['other', 'Other / Tunnel / QinQ Ports', assoc.other, ''],
+    ]) {
+      if (!items.length) continue;
+      groupsHtml += `<div class="vlan-role-group" data-vlan-role="${roleKey}"><div class="vlan-role-head"><span>${escapeHtml(title)}</span><span class="pill${badgeCls ? ' ' + badgeCls : ''} mono">${items.length}</span></div>` +
+        `<div class="sv-chips">${items.map(ifaceChip).join('')}</div></div>`;
+    }
+
+    return `<div class="nm-card" data-testid="vlan-associated-interfaces">` +
+      `<div class="nm-card-title"><span>Associated Interfaces by Role</span><span class="pill pill-accent mono">${assoc.totalUnique} interface${assoc.totalUnique === 1 ? '' : 's'}</span></div>` +
+      `<div class="sv-chips" style="margin-bottom:8px;">${summaryPills}</div>${groupsHtml}</div>`;
+  };
+
   const renderStructuredValue = (val, ctx = {}, depth = 0) => {
     const dev = ctx.device || '';
     const keySlug = String(ctx.key || '').toLowerCase().replace(/\s+/g, '_');
     if (val === null || val === undefined || val === '') return '<span class="muted">—</span>';
+    if (keySlug === 'vlan_priorities' && typeof val === 'object' && !Array.isArray(val)) {
+      return renderStpVlanPriorities(val, dev);
+    }
+    if (keySlug === 'allowed_vlans' && Array.isArray(val) && val.length && val.every((x) => Number.isInteger(Number(x)))) {
+      return renderVlanSetHtml(val, dev);
+    }
     if (depth >= 6) {
       if (Array.isArray(val)) return pill(`${val.length} item(s)`, 'mono');
       if (typeof val === 'object') return pill(`${Object.keys(val).length} field(s)`, 'mono');
       return formatRedacted(val);
     }
     if (typeof val === 'boolean') return val ? '<span class="pill pill-ok">true</span>' : '<span class="pill">false</span>';
-    if (typeof val === 'number') return `<span class="mono">${escapeHtml(val)}</span>`;
+    if (typeof val === 'number') {
+      const refKind = REF_KEY_KINDS[keySlug];
+      if (refKind === 'vlan' && Number.isInteger(val) && val >= 1 && val <= 4094) {
+        return drillChip('vlan', String(val), `VLAN ${val}`, '', dev);
+      }
+      return `<span class="mono">${escapeHtml(val)}</span>`;
+    }
     if (typeof val === 'string') {
       if (val.includes('<REDACTED>')) return formatRedacted(val);
       const refKind = REF_KEY_KINDS[keySlug];
@@ -604,10 +829,21 @@ pub const STUDIO_JS: &str = r##"
         const stPill = iface?.enabled !== false ? '<span class="pill pill-ok">up</span>' : '<span class="pill pill-err">down</span>';
         const ips = [...(iface?.l3?.ipv4_addresses || []), ...(iface?.l3?.ipv6_addresses || [])].join(', ') || '—';
         const l2 = iface?.l2 || {};
-        const vlan = [l2.mode, l2.access_vlan && `vlan ${l2.access_vlan}`, l2.native_vlan && `native ${l2.native_vlan}`].filter(Boolean).join(' · ') || '—';
+        const voiceVlan = iface?.services?.voice_vlan ?? l2.voice_vlan;
+        const vlanParts = [];
+        if (l2.mode) vlanParts.push(`<span class="pill mono">${escapeHtml(l2.mode)}</span>`);
+        if (l2.access_vlan) vlanParts.push(drillChip('vlan', String(l2.access_vlan), `vlan ${l2.access_vlan}`, '', dev));
+        if (voiceVlan) vlanParts.push(drillChip('vlan', String(voiceVlan), `voice ${voiceVlan}`, '', dev));
+        if (l2.native_vlan) vlanParts.push(drillChip('vlan', String(l2.native_vlan), `native ${l2.native_vlan}`, '', dev));
+        if (Array.isArray(l2.allowed_vlans) && l2.allowed_vlans.length) {
+          const ranges = compressVlanRanges(l2.allowed_vlans);
+          const preview = ranges.slice(0, 2).map(formatVlanRange).join(', ') + (ranges.length > 2 ? ', …' : '');
+          vlanParts.push(`<span class="pill mono" title="${escapeHtml(ranges.map(formatVlanRange).join(', '))}">allowed: ${escapeHtml(preview)} (${l2.allowed_vlans.length})</span>`);
+        }
+        const vlanCell = vlanParts.length ? `<div class="sv-chips">${vlanParts.join('')}</div>` : '<span class="muted">—</span>';
         const polChips = collectInterfacePolicies(iface, dev);
         const polCell = polChips.length ? `<div class="sv-chips">${polChips.join('')}</div>` : '<span class="muted">—</span>';
-        return drillRow('interface', name, dev, `<td class="mono"><strong>${escapeHtml(name)}</strong></td><td>${stPill}</td><td>${vrfCell(iface?.l3?.vrf, dev)}</td><td class="mono">${escapeHtml(ips)}</td><td class="mono">${escapeHtml(vlan)}</td><td class="mono">${escapeHtml(iface?.mtu ?? '—')}</td><td>${polCell}</td><td class="muted">${escapeHtml(iface?.description || '—')}</td>`);
+        return drillRow('interface', name, dev, `<td class="mono"><strong>${escapeHtml(name)}</strong></td><td>${stPill}</td><td>${vrfCell(iface?.l3?.vrf, dev)}</td><td class="mono">${escapeHtml(ips)}</td><td>${vlanCell}</td><td class="mono">${escapeHtml(iface?.mtu ?? '—')}</td><td>${polCell}</td><td class="muted">${escapeHtml(iface?.description || '—')}</td>`);
       }).join(''), 400);
     }
 
@@ -666,12 +902,13 @@ pub const STUDIO_JS: &str = r##"
 
     if (domain === 'switching') {
       let html = '';
-      const vlans = data.vlans ? Object.entries(data.vlans) : [];
+      const vlans = data.vlans ? Object.entries(data.vlans).sort(([a], [b]) => Number(a) - Number(b)) : [];
       if (vlans.length) {
         html += `<div class="nm-card"><div class="nm-card-title"><span>VLANs</span><span class="pill pill-accent mono">${vlans.length}</span></div>` +
-          renderTable(['VLAN ID', 'Name', 'State'], vlans.map(([id, v]) =>
-            drillRow('vlan', id, dev, `<td class="mono"><strong>${escapeHtml(id)}</strong></td><td class="mono">${escapeHtml(v?.name || '—')}</td><td><span class="pill pill-ok">${escapeHtml(v?.state || 'active')}</span></td>`)
-          ).join(''), 200) + `</div>`;
+          renderTable(['VLAN ID', 'Name', 'State', 'Associated Interfaces'], vlans.map(([id, v]) => {
+            const assocBadges = formatVlanUsageBadges(collectVlanInterfaces(neutral, id));
+            return drillRow('vlan', id, dev, `<td class="mono"><strong>${escapeHtml(id)}</strong></td><td class="mono">${escapeHtml(v?.name || '—')}</td><td><span class="pill pill-ok">${escapeHtml(v?.state || 'active')}</span></td><td>${assocBadges}</td>`);
+          }).join(''), 260) + `</div>`;
       }
       if (data.stp) html += renderKvCard('Spanning Tree (STP)', kvEntriesFrom(data.stp), '<span class="pill pill-warn">STP</span>', dev);
       if (data.mlag) html += renderKvCard('MLAG / vPC', kvEntriesFrom(data.mlag), '<span class="pill pill-accent">MLAG</span>', dev);
@@ -990,16 +1227,32 @@ pub const STUDIO_JS: &str = r##"
       return;
     }
 
-    if (kind === 'vrf' || kind === 'vlan') {
-      const isVrf = kind === 'vrf';
-      const def = isVrf ? neutral?.vrfs?.[name] : neutral?.switching?.vlans?.[name];
+    if (kind === 'vrf') {
+      const def = neutral?.vrfs?.[name];
       const memberIfaces = Object.entries(neutral?.interfaces || {})
-        .filter(([, i]) => isVrf ? i?.l3?.vrf === name : (String(i?.l2?.access_vlan) === String(name) || String(i?.l2?.native_vlan) === String(name)))
+        .filter(([, i]) => i?.l3?.vrf === name)
         .map(([n]) => drillChip('interface', n, n, '', activeDev));
-      drillTitle.textContent = `${isVrf ? 'VRF' : 'VLAN'} ${name}`;
+      drillTitle.textContent = `VRF ${name}`;
       drillBody.innerHTML =
-        (def ? renderKvCard(`${isVrf ? 'VRF' : 'VLAN'} Definition`, kvEntriesFrom(def), '', activeDev) : (isVrf ? `<div class="nm-empty">VRF <span class="mono">${escapeHtml(name)}</span> has no explicit VRF stanza.</div>` : '')) +
-        (chipsCard('Member Interfaces', memberIfaces) || (isVrf ? '' : '<div class="nm-empty">No member interfaces found.</div>'));
+        (def ? renderKvCard('VRF Definition', kvEntriesFrom(def), '', activeDev) : `<div class="nm-empty">VRF <span class="mono">${escapeHtml(name)}</span> has no explicit VRF stanza.</div>`) +
+        chipsCard('Member Interfaces', memberIfaces);
+      return;
+    }
+
+    if (kind === 'vlan') {
+      const def = neutral?.switching?.vlans?.[name];
+      const stpPrio = neutral?.switching?.stp?.vlan_priorities?.[name];
+      const assoc = collectVlanInterfaces(neutral, name);
+      drillTitle.textContent = def?.name ? `VLAN ${name} — ${def.name}` : `VLAN ${name}`;
+      drillSub.innerHTML = [
+        pill(def?.state || 'active', 'pill-ok'),
+        pill(`${assoc.totalUnique} interface${assoc.totalUnique === 1 ? '' : 's'}`, 'pill-accent mono'),
+        stpPrio !== undefined ? pill(`STP Priority ${stpPrio}`, Number(stpPrio) <= 4096 ? 'pill-ok mono' : 'pill-warn mono') : '',
+        activeDev ? drillChip('device', activeDev, activeDev, '', activeDev) : '',
+      ].filter(Boolean).join(' ');
+      drillBody.innerHTML =
+        (def ? renderKvCard('VLAN Definition', kvEntriesFrom(def), '', activeDev) : '') +
+        renderVlanAssociatedInterfacesHtml(neutral, name, activeDev);
       return;
     }
 

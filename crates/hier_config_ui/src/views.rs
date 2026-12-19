@@ -289,6 +289,168 @@ fn raw_json_details_html(label: &str, raw_json: &str) -> String {
     )
 }
 
+const VLAN_CHIP_THRESHOLD: usize = 12;
+const INLINE_VLAN_RANGE_LIMIT: usize = 8;
+
+/// Compresses a slice of VLAN IDs into sorted, deduplicated contiguous `(start, end)` ranges.
+fn compress_vlan_ranges(vlans: &[u16]) -> Vec<(u16, u16)> {
+    if vlans.is_empty() {
+        return Vec::new();
+    }
+    let mut sorted = vlans.to_vec();
+    sorted.sort_unstable();
+    sorted.dedup();
+    let mut ranges = Vec::new();
+    let mut start = sorted[0];
+    let mut end = sorted[0];
+    for &v in &sorted[1..] {
+        if v != end.saturating_add(1) {
+            ranges.push((start, end));
+            start = v;
+        }
+        end = v;
+    }
+    ranges.push((start, end));
+    ranges
+}
+
+fn format_vlan_range(start: u16, end: u16) -> String {
+    if start == end {
+        start.to_string()
+    } else {
+        format!("{start}\u{2013}{end}")
+    }
+}
+
+/// Renders a set of VLAN IDs as clickable VLAN chips when small (`<= 12`), or compact
+/// range pills + total count (with collapsible `<details>` when many disjoint ranges).
+fn render_vlan_set_html(vlans: &[u16]) -> String {
+    use std::fmt::Write as _;
+    if vlans.is_empty() {
+        return "<span class=\"muted\">—</span>".to_string();
+    }
+    let mut sorted = vlans.to_vec();
+    sorted.sort_unstable();
+    sorted.dedup();
+    let total = sorted.len();
+    if total <= VLAN_CHIP_THRESHOLD {
+        let mut out = String::from("<div class=\"sv-chips\">");
+        for v in sorted {
+            let _ = write!(
+                out,
+                "<button type=\"button\" class=\"drill-chip mono\" data-drill-kind=\"vlan\" data-drill-name=\"{v}\">{v}</button>"
+            );
+        }
+        out.push_str("</div>");
+        return out;
+    }
+    let ranges = compress_vlan_ranges(&sorted);
+    let mut out = String::from("<div class=\"stp-ranges-wrap\"><div class=\"sv-chips\">");
+    for &(s, e) in ranges.iter().take(INLINE_VLAN_RANGE_LIMIT) {
+        let _ = write!(
+            out,
+            "<span class=\"pill mono\">{}</span>",
+            format_vlan_range(s, e)
+        );
+    }
+    let _ = write!(
+        out,
+        "<span class=\"muted mono\" style=\"font-size:11px;\">({} VLAN{})</span></div>",
+        format_count(total),
+        if total == 1 { "" } else { "s" }
+    );
+    if ranges.len() > INLINE_VLAN_RANGE_LIMIT {
+        let all_csv = ranges
+            .iter()
+            .map(|&(s, e)| format_vlan_range(s, e))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let _ = write!(
+            out,
+            "<details class=\"stp-ranges-details\"><summary class=\"muted\" style=\"cursor:pointer;font-size:11px;\">Show all {} ranges ({} VLANs)</summary><div class=\"mono\" style=\"font-size:11px;margin-top:4px;word-break:break-word;\">{all_csv}</div></details>",
+            ranges.len(),
+            format_count(total)
+        );
+    }
+    out.push_str("</div>");
+    out
+}
+
+/// Renders `stp.vlan_priorities` grouped by priority value (ascending) with root-bridge
+/// highlighting and contiguous VLAN range compression.
+fn render_stp_vlan_priorities_html(
+    prio_map: &serde_json::Map<String, serde_json::Value>,
+) -> String {
+    use std::collections::BTreeMap;
+    use std::fmt::Write as _;
+
+    let mut by_prio: BTreeMap<u16, Vec<u16>> = BTreeMap::new();
+    for (k, v) in prio_map {
+        let Ok(vid) = k.parse::<u16>() else {
+            continue;
+        };
+        let Some(prio) = v
+            .as_u64()
+            .and_then(|n| u16::try_from(n).ok())
+            .or_else(|| v.as_str().and_then(|s| s.parse::<u16>().ok()))
+        else {
+            continue;
+        };
+        by_prio.entry(prio).or_default().push(vid);
+    }
+    if by_prio.is_empty() {
+        return "<span class=\"muted\">—</span>".to_string();
+    }
+
+    let mut out =
+        String::from("<div class=\"stp-prio-groups\" data-testid=\"stp-vlan-priorities\">");
+    for (prio, vlans) in by_prio {
+        let (cls, tag) = match prio {
+            0..=4096 => ("pill-ok", " · Root"),
+            8192 => ("pill-accent", " · Secondary"),
+            32768 => ("", " · Default"),
+            _ => ("pill-warn", ""),
+        };
+        let pill_cls = if cls.is_empty() {
+            "pill mono".to_string()
+        } else {
+            format!("pill {cls} mono")
+        };
+        let _ = write!(
+            out,
+            "<div class=\"stp-prio-row\"><span class=\"{pill_cls}\">Priority {prio}{tag}</span>{}</div>",
+            render_vlan_set_html(&vlans)
+        );
+    }
+    out.push_str("</div>");
+    out
+}
+
+fn render_named_structured_value(key: &str, val: &serde_json::Value, depth: usize) -> String {
+    if key == "vlan_priorities"
+        && let serde_json::Value::Object(prio_map) = val
+    {
+        return render_stp_vlan_priorities_html(prio_map);
+    }
+    if key == "allowed_vlans"
+        && let serde_json::Value::Array(arr) = val
+        && !arr.is_empty()
+    {
+        let parsed: Option<Vec<u16>> = arr
+            .iter()
+            .map(|item| {
+                item.as_u64()
+                    .and_then(|n| u16::try_from(n).ok())
+                    .or_else(|| item.as_str().and_then(|s| s.parse::<u16>().ok()))
+            })
+            .collect();
+        if let Some(vlans) = parsed {
+            return render_vlan_set_html(&vlans);
+        }
+    }
+    render_structured_value(val, depth)
+}
+
 fn render_object_item_html(
     map: &serde_json::Map<String, serde_json::Value>,
     depth: usize,
@@ -344,7 +506,11 @@ fn render_object_item_html(
                 );
             }
         } else {
-            push_kv_row(&mut nested, k, &render_structured_value(v, depth + 1));
+            push_kv_row(
+                &mut nested,
+                k,
+                &render_named_structured_value(k, v, depth + 1),
+            );
         }
     }
     if let Some((_, ref pval)) = primary {
@@ -450,7 +616,11 @@ pub(crate) fn render_structured_value(val: &serde_json::Value, depth: usize) -> 
             if map.values().all(serde_json::Value::is_object) {
                 let mut out = String::from("<div class=\"sv-list\">");
                 for (k, v) in map {
-                    let body = if let serde_json::Value::Object(inner) = v {
+                    let body = if k == "vlan_priorities"
+                        && let serde_json::Value::Object(prio_map) = v
+                    {
+                        render_stp_vlan_priorities_html(prio_map)
+                    } else if let serde_json::Value::Object(inner) = v {
                         let mut filtered = inner.clone();
                         if filtered
                             .get("name")
@@ -481,7 +651,7 @@ pub(crate) fn render_structured_value(val: &serde_json::Value, depth: usize) -> 
                     _ => false,
                 };
                 if !is_empty_col {
-                    push_kv_row(&mut out, k, &render_structured_value(v, depth + 1));
+                    push_kv_row(&mut out, k, &render_named_structured_value(k, v, depth + 1));
                 }
             }
             out.push_str("</div>");
@@ -1975,4 +2145,97 @@ fn render_assertions_section(data: &StudioPageData) -> impl IntoView {
         </div>
     }
     .into_any()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compress_vlan_ranges_handles_empty_single_contiguous_and_unsorted() {
+        assert_eq!(compress_vlan_ranges(&[]), Vec::<(u16, u16)>::new());
+        assert_eq!(compress_vlan_ranges(&[100]), vec![(100, 100)]);
+        assert_eq!(
+            compress_vlan_ranges(&[10, 12, 11, 10, 1, 2, 3, 200, 201]),
+            vec![(1, 3), (10, 12), (200, 201)]
+        );
+        let all: Vec<u16> = (1..=4094).collect();
+        assert_eq!(compress_vlan_ranges(&all), vec![(1, 4094)]);
+    }
+
+    #[test]
+    fn stp_vlan_priorities_groups_by_priority_and_compresses_4094_vlans() {
+        let mut prio_map = serde_json::Map::new();
+        for v in 1u16..=4094 {
+            let p = if (1..=50).contains(&v) || (100..=200).contains(&v) {
+                4096
+            } else {
+                32768
+            };
+            prio_map.insert(v.to_string(), serde_json::json!(p));
+        }
+        let html = render_stp_vlan_priorities_html(&prio_map);
+        assert!(html.contains("data-testid=\"stp-vlan-priorities\""));
+        assert!(html.contains("Priority 4096 · Root"));
+        assert!(html.contains("pill-ok"));
+        assert!(html.contains("1\u{2013}50"));
+        assert!(html.contains("100\u{2013}200"));
+        assert!(html.contains("(151 VLANs)"));
+        assert!(html.contains("Priority 32768 · Default"));
+        assert!(html.contains("51\u{2013}99"));
+        assert!(html.contains("201\u{2013}4094"));
+        assert!(html.contains("(3,943 VLANs)"));
+        // Sorted ascending by priority: 4096 appears before 32768
+        let pos_4096 = html.find("Priority 4096").expect("4096 present");
+        let pos_32768 = html.find("Priority 32768").expect("32768 present");
+        assert!(pos_4096 < pos_32768);
+        // Must be compact, nowhere near dumping 4,094 individual entries
+        assert!(
+            html.len() < 4096,
+            "expected compact HTML, got {} bytes",
+            html.len()
+        );
+    }
+
+    #[test]
+    fn stp_vlan_priorities_renders_clickable_chips_for_small_sets_and_details_for_many_ranges() {
+        let mut prio_map = serde_json::Map::new();
+        for v in [10u16, 20, 30] {
+            prio_map.insert(v.to_string(), serde_json::json!(8192));
+        }
+        // 15 disjoint non-contiguous VLANs (15 > 12 chip threshold AND 15 > 8 inline range limit)
+        for idx in 0u16..15 {
+            prio_map.insert((100 + idx * 10).to_string(), serde_json::json!(16384));
+        }
+        let html = render_stp_vlan_priorities_html(&prio_map);
+        assert!(html.contains("Priority 8192 · Secondary"));
+        assert!(html.contains("data-drill-kind=\"vlan\" data-drill-name=\"10\""));
+        assert!(html.contains("data-drill-kind=\"vlan\" data-drill-name=\"20\""));
+        assert!(html.contains("data-drill-kind=\"vlan\" data-drill-name=\"30\""));
+        assert!(html.contains("Priority 16384"));
+        assert!(html.contains("<details class=\"stp-ranges-details\">"));
+        assert!(html.contains("Show all 15 ranges (15 VLANs)"));
+    }
+
+    #[test]
+    fn render_structured_value_summarizes_stp_vlan_priorities_in_switching_domain() {
+        let mut prio_map = serde_json::Map::new();
+        for v in 1u16..=200 {
+            prio_map.insert(v.to_string(), serde_json::json!(4096));
+        }
+        let switching = serde_json::json!({
+            "stp": {
+                "mode": "rapid_pvst",
+                "vlan_priorities": prio_map,
+            }
+        });
+        let html = render_structured_value(&switching, 0);
+        assert!(html.contains("data-testid=\"stp-vlan-priorities\""));
+        assert!(html.contains("1\u{2013}200"));
+        assert!(html.contains("(200 VLANs)"));
+        assert!(
+            !html.contains("<span class=\"kv-key\">150</span>"),
+            "must never dump individual VLAN keys for vlan_priorities"
+        );
+    }
 }
