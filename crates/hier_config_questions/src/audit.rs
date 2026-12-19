@@ -865,6 +865,21 @@ impl NetworkAuditSuite {
         Ok((starts, arena, query_bdd))
     }
 
+    fn eval_err(name: &str, err: impl fmt::Display) -> AuditFinding {
+        AuditFinding::fail(name, format!("evaluation error: {err}"))
+    }
+
+    fn engines<'a>(
+        &self,
+        dataplane: &'a Dataplane,
+    ) -> (SymbolicReachabilityEngine<'a>, TracerouteEngine<'a>) {
+        let max_hops = self.effective_max_hops();
+        (
+            SymbolicReachabilityEngine::new(dataplane).with_max_hops(max_hops),
+            TracerouteEngine::new(dataplane).with_max_hops(max_hops),
+        )
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn eval_can_reach(
         &self,
@@ -887,12 +902,8 @@ impl NetworkAuditSuite {
                 format!("header constraints for '{src}' -> '{dst}' are unsatisfiable"),
             );
         }
-
-        let max_hops = self.effective_max_hops();
-        let sym_engine = SymbolicReachabilityEngine::new(dataplane).with_max_hops(max_hops);
-        let trace_engine = TracerouteEngine::new(dataplane).with_max_hops(max_hops);
-
-        let finding = if require_all_headers {
+        let (sym_engine, trace_engine) = self.engines(dataplane);
+        let result = if require_all_headers {
             eval_can_reach_all_headers(
                 name,
                 src,
@@ -915,7 +926,62 @@ impl NetworkAuditSuite {
                 trace_engine,
             )
         };
+        let finding = result.unwrap_or_else(|err| Self::eval_err(name, err));
         attach_trace_or_starts_verdict(snapshot, finding, &starts)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn eval_forbid_bdd(
+        &self,
+        name: &str,
+        src: &EndpointSelector,
+        dst: &EndpointSelector,
+        headers: Option<&HeaderConstraint>,
+        snapshot: &NetworkSnapshot,
+        dataplane: &Dataplane,
+        empty_msg: String,
+        pass_msg: impl FnOnce(usize) -> String,
+        bad_bdd: impl Fn(
+            &mut BddArena,
+            &hier_config_dataplane::ReachabilityResult,
+        ) -> Result<BddId, BddLimitError>,
+        on_violation: impl Fn(
+            &StartLocation,
+            Option<Flow>,
+            Vec<Trace>,
+            &[StartLocation],
+        ) -> AuditFinding,
+    ) -> AuditFinding {
+        let (starts, mut arena, query_bdd) =
+            match self.prepare_reachability_query(name, src, dst, headers, snapshot) {
+                Ok(q) => q,
+                Err(finding) => return *finding,
+            };
+        if query_bdd.is_false() {
+            return AuditFinding::pass(name, empty_msg);
+        }
+        let (sym_engine, trace_engine) = self.engines(dataplane);
+        let mut sample_traces = Vec::new();
+        for start in &starts {
+            let res = match sym_engine.reachability(&mut arena, start, query_bdd) {
+                Ok(r) => r,
+                Err(err) => return Self::eval_err(name, err),
+            };
+            let forbidden = match bad_bdd(&mut arena, &res) {
+                Ok(b) => b,
+                Err(err) => return Self::eval_err(name, err),
+            };
+            if !forbidden.is_false() {
+                let witness = HeaderSpace::sat_flow(&arena, forbidden);
+                let traces = witness.map_or_default(|flow| trace_engine.trace(start, flow));
+                return on_violation(start, witness, traces, &starts);
+            }
+            if let Some(sample_flow) = HeaderSpace::sat_flow(&arena, query_bdd) {
+                sample_traces.extend(trace_engine.trace(start, sample_flow));
+            }
+        }
+        let verdict = verdict_for_traces_or_starts(snapshot, &sample_traces, &starts);
+        AuditFinding::pass(name, pass_msg(starts.len())).with_epistemic_verdict(verdict)
     }
 
     fn eval_cannot_reach(
@@ -927,40 +993,18 @@ impl NetworkAuditSuite {
         snapshot: &NetworkSnapshot,
         dataplane: &Dataplane,
     ) -> AuditFinding {
-        let (starts, mut arena, query_bdd) =
-            match self.prepare_reachability_query(name, src, dst, headers, snapshot) {
-                Ok(q) => q,
-                Err(finding) => return *finding,
-            };
-        if query_bdd.is_false() {
-            return AuditFinding::pass(
-                name,
-                format!("header space from '{src}' to '{dst}' is empty (0 reachable packets)"),
-            );
-        }
-
-        let max_hops = self.effective_max_hops();
-        let sym_engine = SymbolicReachabilityEngine::new(dataplane).with_max_hops(max_hops);
-        let trace_engine = TracerouteEngine::new(dataplane).with_max_hops(max_hops);
-
-        let mut sample_traces = Vec::new();
-        for start in &starts {
-            let res = match sym_engine.reachability(&mut arena, start, query_bdd) {
-                Ok(r) => r,
-                Err(err) => return AuditFinding::fail(name, format!("evaluation error: {err}")),
-            };
-            let leaked_bdd = match res.union_for(&mut arena, &SUCCESS_DISPOSITIONS) {
-                Ok(b) => b,
-                Err(err) => return AuditFinding::fail(name, format!("evaluation error: {err}")),
-            };
-            if !leaked_bdd.is_false() {
-                let witness = HeaderSpace::sat_flow(&arena, leaked_bdd);
-                let trace = witness.and_then(|flow| {
-                    trace_engine
-                        .trace(start, flow)
-                        .into_iter()
-                        .find(|t| t.disposition.is_successful())
-                });
+        self.eval_forbid_bdd(
+            name,
+            src,
+            dst,
+            headers,
+            snapshot,
+            dataplane,
+            format!("header space from '{src}' to '{dst}' is empty (0 reachable packets)"),
+            |n| format!("no packets from '{src}' can reach '{dst}' across {n} start location(s)"),
+            |arena, res| res.union_for(arena, &SUCCESS_DISPOSITIONS),
+            |start, witness, traces, starts| {
+                let trace = traces.into_iter().find(|t| t.disposition.is_successful());
                 let disp = trace
                     .as_ref()
                     .map_or("reachable", |t| disposition_name(t.disposition));
@@ -973,22 +1017,9 @@ impl NetworkAuditSuite {
                     witness,
                     trace,
                 );
-                return attach_trace_or_starts_verdict(snapshot, finding, &starts);
-            }
-            if let Some(sample_flow) = HeaderSpace::sat_flow(&arena, query_bdd) {
-                sample_traces.extend(trace_engine.trace(start, sample_flow));
-            }
-        }
-
-        let verdict = verdict_for_traces_or_starts(snapshot, &sample_traces, &starts);
-        AuditFinding::pass(
-            name,
-            format!(
-                "no packets from '{src}' can reach '{dst}' across {} start location(s)",
-                starts.len()
-            ),
+                attach_trace_or_starts_verdict(snapshot, finding, starts)
+            },
         )
-        .with_epistemic_verdict(verdict)
     }
 
     fn eval_no_forwarding_loops(
@@ -999,14 +1030,12 @@ impl NetworkAuditSuite {
     ) -> AuditFinding {
         let starts = all_vrf_start_locations(snapshot, dataplane);
         let mut arena = BddArena::with_max_nodes(self.effective_max_bdd_nodes());
-        let max_hops = self.effective_max_hops();
-        let sym_engine = SymbolicReachabilityEngine::new(dataplane).with_max_hops(max_hops);
-        let trace_engine = TracerouteEngine::new(dataplane).with_max_hops(max_hops);
+        let (sym_engine, trace_engine) = self.engines(dataplane);
 
         for start in &starts {
             let res = match sym_engine.reachability(&mut arena, start, BddId::TRUE) {
                 Ok(r) => r,
-                Err(err) => return AuditFinding::fail(name, format!("evaluation error: {err}")),
+                Err(err) => return Self::eval_err(name, err),
             };
             let loop_bdd = res.bdd_for(FlowDisposition::Loop);
             if !loop_bdd.is_false() {
@@ -1047,42 +1076,28 @@ impl NetworkAuditSuite {
         snapshot: &NetworkSnapshot,
         dataplane: &Dataplane,
     ) -> AuditFinding {
-        let (starts, mut arena, query_bdd) =
-            match self.prepare_reachability_query(name, src, dst, headers, snapshot) {
-                Ok(q) => q,
-                Err(finding) => return *finding,
-            };
-        if query_bdd.is_false() {
-            return AuditFinding::pass(
-                name,
-                format!("header space from '{src}' to '{dst}' is empty"),
-            );
-        }
-
-        let max_hops = self.effective_max_hops();
-        let sym_engine = SymbolicReachabilityEngine::new(dataplane).with_max_hops(max_hops);
-        let trace_engine = TracerouteEngine::new(dataplane).with_max_hops(max_hops);
-
-        let mut sample_traces = Vec::new();
-        for start in &starts {
-            let res = match sym_engine.reachability(&mut arena, start, query_bdd) {
-                Ok(r) => r,
-                Err(err) => return AuditFinding::fail(name, format!("evaluation error: {err}")),
-            };
-            let inconsistent_bdd = match compute_multipath_inconsistency(&mut arena, &res) {
-                Ok(b) => b,
-                Err(err) => return AuditFinding::fail(name, format!("evaluation error: {err}")),
-            };
-            if !inconsistent_bdd.is_false() {
-                let witness = HeaderSpace::sat_flow(&arena, inconsistent_bdd);
-                let traces = witness.map_or_default(|flow| trace_engine.trace(start, flow));
+        self.eval_forbid_bdd(
+            name,
+            src,
+            dst,
+            headers,
+            snapshot,
+            dataplane,
+            format!("header space from '{src}' to '{dst}' is empty"),
+            |n| {
+                format!(
+                    "all ECMP paths from '{src}' to '{dst}' agree on disposition across {n} start location(s)"
+                )
+            },
+            compute_multipath_inconsistency,
+            |start, witness, traces, starts| {
                 let disps: Vec<&str> = traces
                     .iter()
                     .map(|t| disposition_name(t.disposition))
                     .collect();
-                let verdict = verdict_for_traces_or_starts(snapshot, &traces, &starts);
+                let verdict = verdict_for_traces_or_starts(snapshot, &traces, starts);
                 let failing_trace = traces.into_iter().find(|t| !t.disposition.is_successful());
-                return AuditFinding::fail_with_witness(
+                AuditFinding::fail_with_witness(
                     name,
                     format!(
                         "ECMP multipath inconsistency from '{}' ({src}) to '{dst}': branches produced [{}]",
@@ -1092,22 +1107,9 @@ impl NetworkAuditSuite {
                     witness,
                     failing_trace,
                 )
-                .with_epistemic_verdict(verdict);
-            }
-            if let Some(sample_flow) = HeaderSpace::sat_flow(&arena, query_bdd) {
-                sample_traces.extend(trace_engine.trace(start, sample_flow));
-            }
-        }
-
-        let verdict = verdict_for_traces_or_starts(snapshot, &sample_traces, &starts);
-        AuditFinding::pass(
-            name,
-            format!(
-                "all ECMP paths from '{src}' to '{dst}' agree on disposition across {} start location(s)",
-                starts.len()
-            ),
+                .with_epistemic_verdict(verdict)
+            },
         )
-        .with_epistemic_verdict(verdict)
     }
 
     fn eval_no_shadowed_acls(&self, name: &str, snapshot: &NetworkSnapshot) -> AuditFinding {
@@ -1303,18 +1305,11 @@ fn eval_can_reach_any_header(
     arena: &mut BddArena,
     sym_engine: SymbolicReachabilityEngine<'_>,
     trace_engine: TracerouteEngine<'_>,
-) -> AuditFinding {
+) -> Result<AuditFinding, BddLimitError> {
     let mut sample_failure: Option<(StartLocation, Flow, Option<Trace>)> = None;
-
     for start in starts {
-        let res = match sym_engine.reachability(arena, start, query_bdd) {
-            Ok(r) => r,
-            Err(err) => return AuditFinding::fail(name, format!("evaluation error: {err}")),
-        };
-        let success_bdd = match res.union_for(arena, &SUCCESS_DISPOSITIONS) {
-            Ok(b) => b,
-            Err(err) => return AuditFinding::fail(name, format!("evaluation error: {err}")),
-        };
+        let res = sym_engine.reachability(arena, start, query_bdd)?;
+        let success_bdd = res.union_for(arena, &SUCCESS_DISPOSITIONS)?;
         if !success_bdd.is_false() {
             let witness = HeaderSpace::sat_flow(arena, success_bdd);
             let trace = witness.and_then(|flow| {
@@ -1326,7 +1321,7 @@ fn eval_can_reach_any_header(
             let disp = trace
                 .as_ref()
                 .map_or("reachable", |t| disposition_name(t.disposition));
-            return AuditFinding::pass_with_witness(
+            return Ok(AuditFinding::pass_with_witness(
                 name,
                 format!(
                     "'{src}' can reach '{dst}' from '{}' ({disp})",
@@ -1334,9 +1329,8 @@ fn eval_can_reach_any_header(
                 ),
                 witness,
                 trace,
-            );
+            ));
         }
-
         if sample_failure.is_none()
             && let Some(flow) = HeaderSpace::sat_flow(arena, query_bdd)
         {
@@ -1344,8 +1338,7 @@ fn eval_can_reach_any_header(
             sample_failure = Some((start.clone(), flow, trace));
         }
     }
-
-    if let Some((start, flow, trace)) = sample_failure {
+    Ok(if let Some((start, flow, trace)) = sample_failure {
         let disp = trace
             .as_ref()
             .map_or("unreachable", |t| disposition_name(t.disposition));
@@ -1360,7 +1353,7 @@ fn eval_can_reach_any_header(
         )
     } else {
         AuditFinding::fail(name, format!("'{src}' cannot reach '{dst}'"))
-    }
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1373,31 +1366,14 @@ fn eval_can_reach_all_headers(
     arena: &mut BddArena,
     sym_engine: SymbolicReachabilityEngine<'_>,
     trace_engine: TracerouteEngine<'_>,
-) -> AuditFinding {
+) -> Result<AuditFinding, BddLimitError> {
     let mut proof: Option<(Flow, Option<Trace>)> = None;
-
     for start in starts {
-        let res = match sym_engine.reachability(arena, start, query_bdd) {
-            Ok(r) => r,
-            Err(err) => return AuditFinding::fail(name, format!("evaluation error: {err}")),
-        };
-        let success_bdd = match res.union_for(arena, &SUCCESS_DISPOSITIONS) {
-            Ok(b) => b,
-            Err(err) => return AuditFinding::fail(name, format!("evaluation error: {err}")),
-        };
-        let non_success_bdd = match res.union_for(arena, &FAILURE_DISPOSITIONS) {
-            Ok(b) => b,
-            Err(err) => return AuditFinding::fail(name, format!("evaluation error: {err}")),
-        };
-        let uncovered_bdd = match arena.diff(query_bdd, success_bdd) {
-            Ok(b) => b,
-            Err(err) => return AuditFinding::fail(name, format!("evaluation error: {err}")),
-        };
-        let failed_bdd = match arena.or(non_success_bdd, uncovered_bdd) {
-            Ok(b) => b,
-            Err(err) => return AuditFinding::fail(name, format!("evaluation error: {err}")),
-        };
-
+        let res = sym_engine.reachability(arena, start, query_bdd)?;
+        let success_bdd = res.union_for(arena, &SUCCESS_DISPOSITIONS)?;
+        let non_success_bdd = res.union_for(arena, &FAILURE_DISPOSITIONS)?;
+        let uncovered_bdd = arena.diff(query_bdd, success_bdd)?;
+        let failed_bdd = arena.or(non_success_bdd, uncovered_bdd)?;
         if !failed_bdd.is_false() {
             let witness = HeaderSpace::sat_flow(arena, failed_bdd);
             let trace = witness.and_then(|flow| {
@@ -1411,7 +1387,7 @@ fn eval_can_reach_all_headers(
             let disp = trace
                 .as_ref()
                 .map_or("unreachable", |t| disposition_name(t.disposition));
-            return AuditFinding::fail_with_witness(
+            return Ok(AuditFinding::fail_with_witness(
                 name,
                 format!(
                     "not all headers from '{}' ({src}) reach '{dst}' (counterexample disposition: '{disp}')",
@@ -1419,9 +1395,8 @@ fn eval_can_reach_all_headers(
                 ),
                 witness,
                 trace,
-            );
+            ));
         }
-
         if proof.is_none()
             && let Some(flow) = HeaderSpace::sat_flow(arena, success_bdd)
         {
@@ -1432,9 +1407,8 @@ fn eval_can_reach_all_headers(
             proof = Some((flow, trace));
         }
     }
-
     let (flow, trace) = proof.map_or((None, None), |(f, t)| (Some(f), t));
-    AuditFinding::pass_with_witness(
+    Ok(AuditFinding::pass_with_witness(
         name,
         format!(
             "all matching headers from '{src}' reach '{dst}' across {} start location(s)",
@@ -1442,7 +1416,53 @@ fn eval_can_reach_all_headers(
         ),
         flow,
         trace,
-    )
+    ))
+}
+
+fn row_pair_direction(
+    row: &crate::answer::AnswerRow,
+    device_a: &str,
+    device_b: &str,
+) -> Option<bool> {
+    let node = row.get("node").and_then(AnswerValue::as_str);
+    let remote = row.get("remote_node").and_then(AnswerValue::as_str);
+    if node == Some(device_a) && remote == Some(device_b) {
+        Some(true)
+    } else if node == Some(device_b) && remote == Some(device_a) {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+fn row_u32(row: &crate::answer::AnswerRow, col: &str) -> Option<u32> {
+    row.get(col)
+        .and_then(AnswerValue::as_u64)
+        .and_then(|v| u32::try_from(v).ok())
+}
+
+fn adjacency_fail(
+    name: &str,
+    device_a: &str,
+    device_b: &str,
+    none_msg: &str,
+    incompat_prefix: &str,
+    diagnostics: &[String],
+) -> AuditFinding {
+    if diagnostics.is_empty() {
+        AuditFinding::fail(
+            name,
+            format!("{none_msg} between '{device_a}' and '{device_b}'"),
+        )
+    } else {
+        AuditFinding::fail(
+            name,
+            format!(
+                "{incompat_prefix} between '{device_a}' and '{device_b}' is not compatible: {}",
+                diagnostics.join("; ")
+            ),
+        )
+    }
 }
 
 fn eval_bgp_adjacency(
@@ -1458,53 +1478,38 @@ fn eval_bgp_adjacency(
 
     let mut matched_as_pairs = Vec::new();
     let mut diagnostics = Vec::new();
-
     for row in table.rows() {
-        let node = row.get("node").and_then(AnswerValue::as_str);
-        let remote = row.get("remote_node").and_then(AnswerValue::as_str);
-        let forward = node == Some(device_a) && remote == Some(device_b);
-        let reverse = node == Some(device_b) && remote == Some(device_a);
-        if !forward && !reverse {
+        let Some(forward) = row_pair_direction(row, device_a, device_b) else {
             continue;
-        }
-
+        };
         let status = row_str(row, "status");
-        let reason = row_str(row, "reason");
-        let local_as = row
-            .get("local_as")
-            .and_then(AnswerValue::as_u64)
-            .and_then(|v| u32::try_from(v).ok());
-        let remote_as = row
-            .get("remote_as")
-            .and_then(AnswerValue::as_u64)
-            .and_then(|v| u32::try_from(v).ok());
-
         if status == BgpSessionStatus::UniqueMatch.as_str() {
-            if let (Some(l_as), Some(r_as)) = (local_as, remote_as) {
-                let pair = if forward { (l_as, r_as) } else { (r_as, l_as) };
-                matched_as_pairs.push(pair);
+            if let (Some(l_as), Some(r_as)) = (row_u32(row, "local_as"), row_u32(row, "remote_as"))
+            {
+                matched_as_pairs.push(if forward { (l_as, r_as) } else { (r_as, l_as) });
             }
         } else {
-            diagnostics.push(format!("{status} ({reason})"));
+            diagnostics.push(format!("{status} ({})", row_str(row, "reason")));
         }
     }
 
     if let Some(&(as_a, as_b)) = matched_as_pairs.first() {
         if let Some((exp_a, exp_b)) = expected_as_pair {
-            if matched_as_pairs.contains(&(exp_a, exp_b)) {
-                return AuditFinding::pass(
+            return if matched_as_pairs.contains(&(exp_a, exp_b)) {
+                AuditFinding::pass(
                     name,
                     format!(
                         "compatible BGP adjacency between '{device_a}' (AS {exp_a}) and '{device_b}' (AS {exp_b})"
                     ),
-                );
-            }
-            return AuditFinding::fail(
-                name,
-                format!(
-                    "BGP adjacency between '{device_a}' and '{device_b}' has AS pair ({as_a}, {as_b}), expected ({exp_a}, {exp_b})"
-                ),
-            );
+                )
+            } else {
+                AuditFinding::fail(
+                    name,
+                    format!(
+                        "BGP adjacency between '{device_a}' and '{device_b}' has AS pair ({as_a}, {as_b}), expected ({exp_a}, {exp_b})"
+                    ),
+                )
+            };
         }
         return AuditFinding::pass(
             name,
@@ -1514,20 +1519,14 @@ fn eval_bgp_adjacency(
         );
     }
 
-    if diagnostics.is_empty() {
-        AuditFinding::fail(
-            name,
-            format!("no BGP session configured between '{device_a}' and '{device_b}'"),
-        )
-    } else {
-        AuditFinding::fail(
-            name,
-            format!(
-                "BGP session between '{device_a}' and '{device_b}' is not compatible: {}",
-                diagnostics.join("; ")
-            ),
-        )
-    }
+    adjacency_fail(
+        name,
+        device_a,
+        device_b,
+        "no BGP session configured",
+        "BGP session",
+        &diagnostics,
+    )
 }
 
 fn eval_ospf_adjacency(
@@ -1543,48 +1542,37 @@ fn eval_ospf_adjacency(
 
     let mut matched_areas = Vec::new();
     let mut diagnostics = Vec::new();
-
     for row in table.rows() {
-        let node = row.get("node").and_then(AnswerValue::as_str);
-        let remote = row.get("remote_node").and_then(AnswerValue::as_str);
-        let is_pair = (node == Some(device_a) && remote == Some(device_b))
-            || (node == Some(device_b) && remote == Some(device_a));
-        if !is_pair {
+        if row_pair_direction(row, device_a, device_b).is_none() {
             continue;
         }
-
         let status = row_str(row, "status");
-        let reason = row_str(row, "reason");
-        let area = row
-            .get("area")
-            .and_then(AnswerValue::as_u64)
-            .and_then(|v| u32::try_from(v).ok());
-
         if status == OspfSessionStatus::UniqueMatch.as_str() {
-            if let Some(a) = area {
+            if let Some(a) = row_u32(row, "area") {
                 matched_areas.push(a);
             }
         } else {
-            diagnostics.push(format!("{status} ({reason})"));
+            diagnostics.push(format!("{status} ({})", row_str(row, "reason")));
         }
     }
 
     if let Some(&actual_area) = matched_areas.first() {
         if let Some(exp_area) = expected_area {
-            if matched_areas.contains(&exp_area) {
-                return AuditFinding::pass(
+            return if matched_areas.contains(&exp_area) {
+                AuditFinding::pass(
                     name,
                     format!(
                         "compatible OSPF adjacency between '{device_a}' and '{device_b}' in area {exp_area}"
                     ),
-                );
-            }
-            return AuditFinding::fail(
-                name,
-                format!(
-                    "OSPF adjacency between '{device_a}' and '{device_b}' is in area {actual_area}, expected area {exp_area}"
-                ),
-            );
+                )
+            } else {
+                AuditFinding::fail(
+                    name,
+                    format!(
+                        "OSPF adjacency between '{device_a}' and '{device_b}' is in area {actual_area}, expected area {exp_area}"
+                    ),
+                )
+            };
         }
         return AuditFinding::pass(
             name,
@@ -1594,20 +1582,14 @@ fn eval_ospf_adjacency(
         );
     }
 
-    if diagnostics.is_empty() {
-        AuditFinding::fail(
-            name,
-            format!("no OSPF adjacency found between '{device_a}' and '{device_b}'"),
-        )
-    } else {
-        AuditFinding::fail(
-            name,
-            format!(
-                "OSPF adjacency between '{device_a}' and '{device_b}' is not compatible: {}",
-                diagnostics.join("; ")
-            ),
-        )
-    }
+    adjacency_fail(
+        name,
+        device_a,
+        device_b,
+        "no OSPF adjacency found",
+        "OSPF adjacency",
+        &diagnostics,
+    )
 }
 
 fn eval_isis_adjacency(
@@ -1621,38 +1603,31 @@ fn eval_isis_adjacency(
     let edges_table = IsisEdgesQuestion::new()
         .with_nodes(nodes.clone())
         .execute(dataplane);
-
-    let mut matched_levels = Vec::new();
-    for row in edges_table.rows() {
-        let node = row.get("node").and_then(AnswerValue::as_str);
-        let remote = row.get("remote_node").and_then(AnswerValue::as_str);
-        let is_pair = (node == Some(device_a) && remote == Some(device_b))
-            || (node == Some(device_b) && remote == Some(device_a));
-        if !is_pair {
-            continue;
-        }
-        if let Some(level) = row.get("level").and_then(AnswerValue::as_str) {
-            matched_levels.push(level);
-        }
-    }
+    let matched_levels: Vec<&str> = edges_table
+        .rows()
+        .iter()
+        .filter(|row| row_pair_direction(row, device_a, device_b).is_some())
+        .filter_map(|row| row.get("level").and_then(AnswerValue::as_str))
+        .collect();
 
     if let Some(&actual_level) = matched_levels.first() {
         if let Some(exp_level) = expected_level {
             let exp_str = exp_level.as_str();
-            if matched_levels.contains(&exp_str) {
-                return AuditFinding::pass(
+            return if matched_levels.contains(&exp_str) {
+                AuditFinding::pass(
                     name,
                     format!(
                         "compatible IS-IS adjacency between '{device_a}' and '{device_b}' at level '{exp_str}'"
                     ),
-                );
-            }
-            return AuditFinding::fail(
-                name,
-                format!(
-                    "IS-IS adjacency between '{device_a}' and '{device_b}' is at level '{actual_level}', expected level '{exp_str}'"
-                ),
-            );
+                )
+            } else {
+                AuditFinding::fail(
+                    name,
+                    format!(
+                        "IS-IS adjacency between '{device_a}' and '{device_b}' is at level '{actual_level}', expected level '{exp_str}'"
+                    ),
+                )
+            };
         }
         return AuditFinding::pass(
             name,
@@ -1665,42 +1640,25 @@ fn eval_isis_adjacency(
     let compat_table = IsisSessionCompatibilityQuestion::new()
         .with_nodes(nodes)
         .execute(dataplane);
-    let mut diagnostics = Vec::new();
-    for row in compat_table.rows() {
-        let node = row.get("node").and_then(AnswerValue::as_str);
-        let remote = row.get("remote_node").and_then(AnswerValue::as_str);
-        let is_pair = (node == Some(device_a) && remote == Some(device_b))
-            || (node == Some(device_b) && remote == Some(device_a));
-        if !is_pair {
-            continue;
-        }
-        let status = row
-            .get("status")
-            .and_then(AnswerValue::as_str)
-            .unwrap_or("");
-        let reason = row
-            .get("reason")
-            .and_then(AnswerValue::as_str)
-            .unwrap_or("");
-        if status != IsisSessionStatus::UniqueMatch.as_str() {
-            diagnostics.push(format!("{status} ({reason})"));
-        }
-    }
+    let diagnostics: Vec<String> = compat_table
+        .rows()
+        .iter()
+        .filter(|row| row_pair_direction(row, device_a, device_b).is_some())
+        .filter_map(|row| {
+            let status = row_str(row, "status");
+            (status != IsisSessionStatus::UniqueMatch.as_str())
+                .then(|| format!("{status} ({})", row_str(row, "reason")))
+        })
+        .collect();
 
-    if diagnostics.is_empty() {
-        AuditFinding::fail(
-            name,
-            format!("no IS-IS adjacency found between '{device_a}' and '{device_b}'"),
-        )
-    } else {
-        AuditFinding::fail(
-            name,
-            format!(
-                "IS-IS adjacency between '{device_a}' and '{device_b}' is not compatible: {}",
-                diagnostics.join("; ")
-            ),
-        )
-    }
+    adjacency_fail(
+        name,
+        device_a,
+        device_b,
+        "no IS-IS adjacency found",
+        "IS-IS adjacency",
+        &diagnostics,
+    )
 }
 
 fn eval_l3_adjacency(
@@ -1936,31 +1894,30 @@ fn collect_device_or_host_ips(
             if vrf_filter.is_some_and(|v| v != iface_vrf) {
                 continue;
             }
-            for p in iface.ipv4_addresses() {
-                if let Ok(host) = HsIpv4Prefix::new(p.addr(), 32) {
-                    out.insert(HsIpPrefix::V4(host));
-                }
-            }
-            for p in iface.ipv6_addresses() {
-                if let Ok(host) = HsIpv6Prefix::new(p.addr(), 128) {
-                    out.insert(HsIpPrefix::V6(host));
-                }
-            }
+            push_host_prefixes(iface.ipv4_addresses(), iface.ipv6_addresses(), out);
         }
     }
     if let Some(host) = snapshot.host(name)
         && host.enabled
         && vrf_filter.is_none_or(|v| v == host.effective_vrf())
     {
-        for p in &host.ipv4_addresses {
-            if let Ok(hp) = HsIpv4Prefix::new(p.addr(), 32) {
-                out.insert(HsIpPrefix::V4(hp));
-            }
+        push_host_prefixes(&host.ipv4_addresses, &host.ipv6_addresses, out);
+    }
+}
+
+fn push_host_prefixes(
+    v4s: &[hier_config_ir::Ipv4Prefix],
+    v6s: &[hier_config_ir::Ipv6Prefix],
+    out: &mut BTreeSet<HsIpPrefix>,
+) {
+    for p in v4s {
+        if let Ok(hp) = HsIpv4Prefix::new(p.addr(), 32) {
+            out.insert(HsIpPrefix::V4(hp));
         }
-        for p in &host.ipv6_addresses {
-            if let Ok(hp) = HsIpv6Prefix::new(p.addr(), 128) {
-                out.insert(HsIpPrefix::V6(hp));
-            }
+    }
+    for p in v6s {
+        if let Ok(hp) = HsIpv6Prefix::new(p.addr(), 128) {
+            out.insert(HsIpPrefix::V6(hp));
         }
     }
 }
@@ -1975,31 +1932,13 @@ fn collect_interface_ips(
         && let Some(iface) = dev.neutral.interfaces.get(iface_name)
         && iface.enabled
     {
-        for p in iface.ipv4_addresses() {
-            if let Ok(hp) = HsIpv4Prefix::new(p.addr(), 32) {
-                out.insert(HsIpPrefix::V4(hp));
-            }
-        }
-        for p in iface.ipv6_addresses() {
-            if let Ok(hp) = HsIpv6Prefix::new(p.addr(), 128) {
-                out.insert(HsIpPrefix::V6(hp));
-            }
-        }
+        push_host_prefixes(iface.ipv4_addresses(), iface.ipv6_addresses(), out);
     }
     if let Some(host) = snapshot.host(node)
         && host.enabled
         && host.interface == iface_name
     {
-        for p in &host.ipv4_addresses {
-            if let Ok(hp) = HsIpv4Prefix::new(p.addr(), 32) {
-                out.insert(HsIpPrefix::V4(hp));
-            }
-        }
-        for p in &host.ipv6_addresses {
-            if let Ok(hp) = HsIpv6Prefix::new(p.addr(), 128) {
-                out.insert(HsIpPrefix::V6(hp));
-            }
-        }
+        push_host_prefixes(&host.ipv4_addresses, &host.ipv6_addresses, out);
     }
 }
 

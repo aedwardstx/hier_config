@@ -19,18 +19,11 @@ use crate::questions::disposition_name;
 // NfvChainsQuestion
 // ---------------------------------------------------------------------------
 
-/// Question reporting all synthesized transparent L2/SFC bump-in-the-wire inline
-/// NFV chains attached to Layer 3 adjacencies.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct NfvChainsQuestion {
-    /// Optional NFV device name filter (empty inspects all NFV devices).
-    pub nodes: Vec<String>,
+define_question! {
+    /// Question reporting all synthesized transparent L2/SFC bump-in-the-wire inline
+    /// NFV chains attached to Layer 3 adjacencies.
+    pub struct NfvChainsQuestion(nodes);
 }
-
-impl_question_builders!(NfvChainsQuestion {
-    new_default,
-    set nodes: Vec<String> => with_nodes,
-});
 
 impl NfvChainsQuestion {
     /// Executes the inline NFV chains query over `dataplane`.
@@ -74,27 +67,20 @@ impl NfvChainsQuestion {
 // SdWanPathsQuestion
 // ---------------------------------------------------------------------------
 
-/// Question reporting active SD-WAN overlay path selections across site pairs
-/// under a given [`SlaEvaluator`].
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct SdWanPathsQuestion {
-    /// Optional source SD-WAN edge filter (empty inspects all sources).
-    pub src_nodes: Vec<String>,
-    /// Optional destination SD-WAN edge filter (empty inspects all destinations).
-    pub dst_nodes: Vec<String>,
-    /// Optional destination IP address used for [`hier_config_ir::SdWanPathPolicy`] matching.
-    pub dst_ip: Option<IpAddr>,
-    /// Optional DSCP codepoint used for [`hier_config_ir::SdWanPathPolicy`] matching.
-    pub dscp: Option<u8>,
+define_question! {
+    /// Question reporting active SD-WAN overlay path selections across site pairs
+    /// under a given [`SlaEvaluator`].
+    pub struct SdWanPathsQuestion {
+        /// Optional source SD-WAN edge filter (empty inspects all sources).
+        src_nodes: Vec<String> => set with_src_nodes,
+        /// Optional destination SD-WAN edge filter (empty inspects all destinations).
+        dst_nodes: Vec<String> => set with_dst_nodes,
+        /// Optional destination IP address used for [`hier_config_ir::SdWanPathPolicy`] matching.
+        dst_ip: Option<IpAddr> => const_some(IpAddr) with_dst_ip,
+        /// Optional DSCP codepoint used for [`hier_config_ir::SdWanPathPolicy`] matching.
+        dscp: Option<u8> => const_some(u8) with_dscp,
+    }
 }
-
-impl_question_builders!(SdWanPathsQuestion {
-    new_default,
-    set src_nodes: Vec<String> => with_src_nodes,
-    set dst_nodes: Vec<String> => with_dst_nodes,
-    const_some dst_ip: IpAddr => with_dst_ip,
-    const_some dscp: u8 => with_dscp,
-});
 
 impl SdWanPathsQuestion {
     /// Executes the SD-WAN path selection query over `dataplane` using `evaluator`.
@@ -218,64 +204,34 @@ pub fn assert_traffic_traverses_nfv(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::{add_v4_iface, push_static_ip, tcp_flow, v4_ip};
     use hier_config_dataplane::TcpFlags;
     use hier_config_ir::{
-        AclAction, AclLine, IpAccessList, IpPrefix, IpProtocol, Ipv4Prefix, LinkSlaMetrics,
-        NeutralConfig, NeutralDeviceConfig, NeutralInterface, PortRange, SdWanOverlayConfig,
-        SdWanPathPolicy, SdWanSlaClass, StaticRoute, StaticRouteNextHop, TransparentBridgeChain,
+        AclAction, AclLine, IpAccessList, IpProtocol, LinkSlaMetrics, NeutralConfig,
+        NeutralDeviceConfig, NeutralInterface, PortRange, SdWanOverlayConfig, SdWanPathPolicy,
+        SdWanSlaClass, TransparentBridgeChain,
     };
     use hier_config_topology::{Layer1Topology, NetworkSnapshot, NodeInterface};
-    use std::net::Ipv4Addr;
 
     fn build_nfv_snapshot(with_vfw: bool) -> Dataplane {
         let mut r_a = NeutralConfig::new();
-        let mut a_lan = NeutralInterface::new("Loopback0");
-        a_lan
-            .l3_mut()
-            .ipv4_addresses
-            .push(Ipv4Prefix::new(Ipv4Addr::new(198, 51, 100, 1), 32).expect("v4"));
-        r_a.interfaces.insert("Loopback0".to_string(), a_lan);
-        let mut a_eth = NeutralInterface::new("Eth1");
-        a_eth
-            .l3_mut()
-            .ipv4_addresses
-            .push(Ipv4Prefix::new(Ipv4Addr::new(192, 0, 2, 1), 30).expect("v4"));
-        r_a.interfaces.insert("Eth1".to_string(), a_eth);
-        r_a.routing.static_routes.push(StaticRoute {
-            vrf: "default".to_string(),
-            prefix: IpPrefix::V4(Ipv4Prefix::new(Ipv4Addr::new(203, 0, 113, 0), 24).expect("v4")),
-            next_hop: StaticRouteNextHop::Ip {
-                address: IpAddr::V4(Ipv4Addr::new(192, 0, 2, 2)),
-            },
-            admin_distance: None,
-            tag: None,
-            track_id: None,
-            as_path: Vec::new(),
-            color: None,
-            color2: None,
-            no_resolve: false,
-        });
+        add_v4_iface(&mut r_a, "Loopback0", "198.51.100.1/32");
+        add_v4_iface(&mut r_a, "Eth1", "192.0.2.1/30");
+        push_static_ip(&mut r_a, "203.0.113.0/24", "192.0.2.2");
 
         let mut r_z = NeutralConfig::new();
-        let mut z_eth = NeutralInterface::new("Eth1");
-        z_eth
-            .l3_mut()
-            .ipv4_addresses
-            .push(Ipv4Prefix::new(Ipv4Addr::new(192, 0, 2, 2), 30).expect("v4"));
-        r_z.interfaces.insert("Eth1".to_string(), z_eth);
-        let mut z_lan = NeutralInterface::new("Loopback0");
-        z_lan
-            .l3_mut()
-            .ipv4_addresses
-            .push(Ipv4Prefix::new(Ipv4Addr::new(203, 0, 113, 10), 32).expect("v4"));
-        r_z.interfaces.insert("Loopback0".to_string(), z_lan);
+        add_v4_iface(&mut r_z, "Eth1", "192.0.2.2/30");
+        add_v4_iface(&mut r_z, "Loopback0", "203.0.113.10/32");
 
+        let mut snap = NetworkSnapshot::new()
+            .with_device("r_a", NeutralDeviceConfig::from_model(r_a))
+            .with_device("r_z", NeutralDeviceConfig::from_model(r_z));
         if with_vfw {
             let mut vfw = NeutralConfig::new();
-            vfw.interfaces
-                .insert("Eth1".to_string(), NeutralInterface::new("Eth1"));
-            vfw.interfaces
-                .insert("Eth2".to_string(), NeutralInterface::new("Eth2"));
+            for name in ["Eth1", "Eth2"] {
+                vfw.interfaces
+                    .insert(name.to_string(), NeutralInterface::new(name));
+            }
             vfw.security_mut().ipv4_acls.insert(
                 "VFW_INLINE".to_string(),
                 IpAccessList {
@@ -317,23 +273,16 @@ mod tests {
                     NodeInterface::new("vfw1", "Eth2"),
                     NodeInterface::new("r_z", "Eth1"),
                 );
-            let snap = NetworkSnapshot::new()
-                .with_device("r_a", NeutralDeviceConfig::from_model(r_a))
+            snap = snap
                 .with_device("vfw1", NeutralDeviceConfig::from_model(vfw))
-                .with_device("r_z", NeutralDeviceConfig::from_model(r_z))
                 .with_layer1(l1);
-            Dataplane::from_snapshot(&snap)
         } else {
-            let l1 = Layer1Topology::new().with_bidirectional_edge(
+            snap = snap.with_layer1(Layer1Topology::new().with_bidirectional_edge(
                 NodeInterface::new("r_a", "Eth1"),
                 NodeInterface::new("r_z", "Eth1"),
-            );
-            let snap = NetworkSnapshot::new()
-                .with_device("r_a", NeutralDeviceConfig::from_model(r_a))
-                .with_device("r_z", NeutralDeviceConfig::from_model(r_z))
-                .with_layer1(l1);
-            Dataplane::from_snapshot(&snap)
+            ));
         }
+        Dataplane::from_snapshot(&snap)
     }
 
     #[test]
@@ -343,40 +292,19 @@ mod tests {
             .with_nodes(vec!["vfw1".to_string()])
             .execute(&dp);
         assert_eq!(table.question(), "nfv_chains");
-        assert_eq!(table.len(), 2); // forward + reverse directed L3 edges
+        assert_eq!(table.len(), 2);
 
         let start = StartLocation::node_vrf("r_a", "default");
-        let https_flow = Flow {
-            src_ip: IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1)),
-            dst_ip: IpAddr::V4(Ipv4Addr::new(203, 0, 113, 10)),
-            ip_protocol: 6,
-            src_port: 50000,
-            dst_port: 443,
-            icmp_type: 0,
-            icmp_code: 0,
-            tcp_flags: TcpFlags::NONE,
-        };
+        let https_flow = tcp_flow("198.51.100.1", "203.0.113.10", 50000, 443, TcpFlags::NONE);
         let pass = assert_traffic_traverses_nfv(&dp, &start, https_flow, "vfw1");
         assert!(pass.is_passed(), "{pass}");
 
-        // Telnet (port 23) is denied by vfw1 inline ACL -> does not pass through vfw1!
-        let telnet_flow = Flow {
-            src_ip: IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1)),
-            dst_ip: IpAddr::V4(Ipv4Addr::new(203, 0, 113, 10)),
-            ip_protocol: 6,
-            src_port: 50000,
-            dst_port: 23,
-            icmp_type: 0,
-            icmp_code: 0,
-            tcp_flags: TcpFlags::NONE,
-        };
-        let denied = assert_traffic_traverses_nfv(&dp, &start, telnet_flow, "vfw1");
-        assert!(denied.is_failed());
-
-        // Direct link without NFV also fails assertion.
-        let dp_direct = build_nfv_snapshot(false);
-        let bypass = assert_traffic_traverses_nfv(&dp_direct, &start, https_flow, "vfw1");
-        assert!(bypass.is_failed());
+        let telnet_flow = tcp_flow("198.51.100.1", "203.0.113.10", 50000, 23, TcpFlags::NONE);
+        assert!(assert_traffic_traverses_nfv(&dp, &start, telnet_flow, "vfw1").is_failed());
+        assert!(
+            assert_traffic_traverses_nfv(&build_nfv_snapshot(false), &start, https_flow, "vfw1")
+                .is_failed()
+        );
     }
 
     #[test]
@@ -387,28 +315,24 @@ mod tests {
             .with_preferred_colors(["mpls"])
             .with_backup_colors(["biz-internet"]);
 
-        let mut site1 = NeutralConfig::new();
-        site1.overlays_mut().sdwan_overlay = Some(
-            SdWanOverlayConfig::new(100, IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)))
+        let make_site = |id: u32, ip: &str, policy: Option<SdWanPathPolicy>| {
+            let mut m = NeutralConfig::new();
+            let mut ov = SdWanOverlayConfig::new(id, v4_ip(ip))
                 .with_tunnel_color("Gig0/0", "mpls")
                 .with_tunnel_color("Gig0/1", "biz-internet")
-                .with_sla_class(voice_sla.clone())
-                .with_path_policy(voice_policy),
+                .with_sla_class(voice_sla.clone());
+            if let Some(p) = policy {
+                ov = ov.with_path_policy(p);
+            }
+            m.overlays_mut().sdwan_overlay = Some(ov);
+            NeutralDeviceConfig::from_model(m)
+        };
+
+        let dp = Dataplane::from_snapshot(
+            &NetworkSnapshot::new()
+                .with_device("site1", make_site(100, "192.0.2.1", Some(voice_policy)))
+                .with_device("site2", make_site(200, "192.0.2.2", None)),
         );
-
-        let mut site2 = NeutralConfig::new();
-        site2.overlays_mut().sdwan_overlay = Some(
-            SdWanOverlayConfig::new(200, IpAddr::V4(Ipv4Addr::new(192, 0, 2, 2)))
-                .with_tunnel_color("Gig0/0", "mpls")
-                .with_tunnel_color("Gig0/1", "biz-internet")
-                .with_sla_class(voice_sla),
-        );
-
-        let snap = NetworkSnapshot::new()
-            .with_device("site1", NeutralDeviceConfig::from_model(site1))
-            .with_device("site2", NeutralDeviceConfig::from_model(site2));
-        let dp = Dataplane::from_snapshot(&snap);
-
         let degraded = SlaEvaluator::new()
             .with_edge_metrics("site1", "site2", "mpls", LinkSlaMetrics::new(120, 300, 30))
             .with_edge_metrics(
@@ -421,10 +345,9 @@ mod tests {
         let table = SdWanPathsQuestion::new()
             .with_src_nodes(vec!["site1".to_string()])
             .with_dst_nodes(vec!["site2".to_string()])
-            .with_dst_ip(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 5)))
+            .with_dst_ip(v4_ip("198.51.100.5"))
             .with_dscp(46)
             .execute(&dp, &degraded);
-
         assert_eq!(table.len(), 1);
         let row = &table.rows()[0];
         assert_eq!(

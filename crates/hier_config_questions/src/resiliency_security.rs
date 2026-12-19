@@ -22,7 +22,6 @@
 //!    computes the exact blast radius and quarantine containment verdict.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fmt;
 use std::net::{IpAddr, Ipv4Addr};
 
 use hier_config_dataplane::{
@@ -79,24 +78,9 @@ pub enum FindingSeverity {
     Low,
 }
 
-impl FindingSeverity {
-    /// Returns the canonical lowercase severity string.
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Critical => "critical",
-            Self::High => "high",
-            Self::Medium => "medium",
-            Self::Low => "low",
-        }
-    }
-}
-
-impl fmt::Display for FindingSeverity {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
+impl_str_enum!(FindingSeverity {
+    Critical => "critical", High => "high", Medium => "medium", Low => "low",
+});
 
 /// Classification of structural resiliency anti-patterns detected by
 /// [`ResiliencyScannerQuestion`].
@@ -119,27 +103,15 @@ pub enum ResiliencyIssueKind {
     PostFailoverCapacityViolation,
 }
 
-impl ResiliencyIssueKind {
-    /// Returns the canonical `snake_case` identifier for this issue kind.
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::SinglePointOfFailure => "single_point_of_failure",
-            Self::MlagOrphanPort => "mlag_orphan_port",
-            Self::UntrackedStaticRoute => "untracked_static_route",
-            Self::FhrpStpTrombone => "fhrp_stp_trombone",
-            Self::AsymmetricStatefulFailover => "asymmetric_stateful_failover",
-            Self::RecoveryTimerViolation => "recovery_timer_violation",
-            Self::PostFailoverCapacityViolation => "post_failover_capacity_violation",
-        }
-    }
-}
-
-impl fmt::Display for ResiliencyIssueKind {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
+impl_str_enum!(ResiliencyIssueKind {
+    SinglePointOfFailure => "single_point_of_failure",
+    MlagOrphanPort => "mlag_orphan_port",
+    UntrackedStaticRoute => "untracked_static_route",
+    FhrpStpTrombone => "fhrp_stp_trombone",
+    AsymmetricStatefulFailover => "asymmetric_stateful_failover",
+    RecoveryTimerViolation => "recovery_timer_violation",
+    PostFailoverCapacityViolation => "post_failover_capacity_violation",
+});
 
 /// Declarative failure-detection and recovery-time SLO budget evaluated by
 /// [`ResiliencyScannerQuestion`].
@@ -577,6 +549,26 @@ impl ResiliencyScannerQuestion {
         }
     }
 
+    fn for_each_failed_link(
+        &self,
+        dataplane: &Dataplane,
+        mut f: impl FnMut(&str, &str, &NetworkSnapshot, &TracerouteEngine<'_>),
+    ) {
+        let snapshot = dataplane.snapshot();
+        for (n1, if1, n2, if2) in collect_unique_device_links(dataplane) {
+            if !self.matches_node(&n1) && !self.matches_node(&n2) {
+                continue;
+            }
+            let Some(failed_snap) = snapshot_with_link_down(snapshot, &n1, &if1, &n2, &if2) else {
+                continue;
+            };
+            let failed_dp = dataplane.fork_with_snapshot(&failed_snap);
+            let failed_engine = TracerouteEngine::new(&failed_dp);
+            let link_label = format!("{n1}[{if1}] <-> {n2}[{if2}]");
+            f(&n1, &link_label, &failed_snap, &failed_engine);
+        }
+    }
+
     /// Simulates single-link failures when stateful firewalls exist and flags
     /// flows whose post-failure return path bypasses or fails on an asymmetric
     /// stateful firewall.
@@ -595,17 +587,11 @@ impl ResiliencyScannerQuestion {
         if firewalls.is_empty() {
             return;
         }
-
         let probes = if self.probe_flows.is_empty() {
             discover_default_probes(snapshot, &firewalls)
         } else {
             self.probe_flows.clone()
         };
-        if probes.is_empty() {
-            return;
-        }
-
-        // Only test probes that succeed bidirectionally in the healthy dataplane.
         let healthy_engine = TracerouteEngine::new(dataplane);
         let healthy_probes: Vec<&ResiliencyProbeFlow> = probes
             .iter()
@@ -626,20 +612,9 @@ impl ResiliencyScannerQuestion {
             return;
         }
 
-        let candidate_links = collect_unique_device_links(dataplane);
-        for (n1, if1, n2, if2) in candidate_links {
-            if !self.matches_node(&n1) && !self.matches_node(&n2) {
-                continue;
-            }
-            let Some(failed_snap) = snapshot_with_link_down(snapshot, &n1, &if1, &n2, &if2) else {
-                continue;
-            };
-            let failed_dp = dataplane.fork_with_snapshot(&failed_snap);
-            let failed_engine = TracerouteEngine::new(&failed_dp);
-
+        self.for_each_failed_link(dataplane, |n1, link_label, _, failed_engine| {
             for probe in &healthy_probes {
-                let results = failed_engine.trace_bidirectional(&probe.start, probe.flow);
-                for bt in &results {
+                for bt in failed_engine.trace_bidirectional(&probe.start, probe.flow) {
                     if !bt.forward_trace.disposition.is_successful() {
                         continue;
                     }
@@ -649,17 +624,13 @@ impl ResiliencyScannerQuestion {
                     }
                     for rev in &bt.reverse_traces {
                         let rev_fws = firewalls_on_trace(rev, &firewalls);
-                        let asymmetric_bypass = fwd_fws != rev_fws;
-                        let stateful_drop = !rev.disposition.is_successful();
-                        if asymmetric_bypass || stateful_drop {
-                            let link_label = format!("{n1}[{if1}] <-> {n2}[{if2}]");
-                            let primary_fw =
-                                fwd_fws.iter().next().cloned().unwrap_or_else(|| n1.clone());
+                        if fwd_fws != rev_fws || !rev.disposition.is_successful() {
+                            let primary_fw = fwd_fws.iter().next().map_or(n1, String::as_str);
                             issues.push(ResiliencyIssue {
                                 kind: ResiliencyIssueKind::AsymmetricStatefulFailover,
                                 severity: FindingSeverity::Critical,
-                                node: primary_fw,
-                                resource: Some(link_label.clone()),
+                                node: primary_fw.to_string(),
+                                resource: Some(link_label.to_string()),
                                 blast_radius: 2,
                                 summary: format!(
                                     "Post-failure asymmetric stateful firewall path when link \
@@ -677,7 +648,7 @@ impl ResiliencyScannerQuestion {
                     }
                 }
             }
-        }
+        });
     }
 
     /// Evaluates configured and platform-default failure-detection timers across
@@ -776,43 +747,28 @@ impl ResiliencyScannerQuestion {
         min_bps: u64,
         issues: &mut Vec<ResiliencyIssue>,
     ) {
-        let snapshot = dataplane.snapshot();
         let probes = if self.probe_flows.is_empty() {
-            discover_default_probes(snapshot, &BTreeSet::new())
+            discover_default_probes(dataplane.snapshot(), &BTreeSet::new())
         } else {
             self.probe_flows.clone()
         };
         if probes.is_empty() {
             return;
         }
-
-        let candidate_links = collect_unique_device_links(dataplane);
-        for (n1, if1, n2, if2) in candidate_links {
-            if !self.matches_node(&n1) && !self.matches_node(&n2) {
-                continue;
-            }
-            let Some(failed_snap) = snapshot_with_link_down(snapshot, &n1, &if1, &n2, &if2) else {
-                continue;
-            };
-            let failed_dp = dataplane.fork_with_snapshot(&failed_snap);
-            let failed_engine = TracerouteEngine::new(&failed_dp);
-
+        self.for_each_failed_link(dataplane, |n1, link_label, failed_snap, failed_engine| {
             for probe in &probes {
                 for trace in failed_engine.trace(&probe.start, probe.flow) {
                     if !trace.disposition.is_successful() {
                         continue;
                     }
-                    let Some(bottleneck) = trace_bottleneck_bandwidth_bps(&failed_snap, &trace)
-                    else {
-                        continue;
-                    };
-                    if bottleneck < min_bps {
-                        let link_label = format!("{n1}[{if1}] <-> {n2}[{if2}]");
+                    if let Some(bottleneck) = trace_bottleneck_bandwidth_bps(failed_snap, &trace)
+                        && bottleneck < min_bps
+                    {
                         issues.push(ResiliencyIssue {
                             kind: ResiliencyIssueKind::PostFailoverCapacityViolation,
                             severity: FindingSeverity::High,
-                            node: n1.clone(),
-                            resource: Some(link_label.clone()),
+                            node: n1.to_string(),
+                            resource: Some(link_label.to_string()),
                             blast_radius: 1,
                             summary: format!(
                                 "Post-failover capacity violation when link {link_label} fails \
@@ -825,7 +781,7 @@ impl ResiliencyScannerQuestion {
                     }
                 }
             }
-        }
+        });
     }
 }
 
@@ -859,26 +815,14 @@ pub enum ControlPlaneSecurityKind {
     MissingControlPlanePolicy,
 }
 
-impl ControlPlaneSecurityKind {
-    /// Returns the canonical `snake_case` identifier for this security finding kind.
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::MissingBgpMaxPrefix => "missing_bgp_max_prefix",
-            Self::MissingBgpAuth => "missing_bgp_auth",
-            Self::MismatchedBgpAuth => "mismatched_bgp_auth",
-            Self::MissingEbgpImportPolicy => "missing_ebgp_import_policy",
-            Self::MissingEbgpExportPolicy => "missing_ebgp_export_policy",
-            Self::MissingControlPlanePolicy => "missing_control_plane_policy",
-        }
-    }
-}
-
-impl fmt::Display for ControlPlaneSecurityKind {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
+impl_str_enum!(ControlPlaneSecurityKind {
+    MissingBgpMaxPrefix => "missing_bgp_max_prefix",
+    MissingBgpAuth => "missing_bgp_auth",
+    MismatchedBgpAuth => "mismatched_bgp_auth",
+    MissingEbgpImportPolicy => "missing_ebgp_import_policy",
+    MissingEbgpExportPolicy => "missing_ebgp_export_policy",
+    MissingControlPlanePolicy => "missing_control_plane_policy",
+});
 
 /// Single control-plane security finding emitted by [`ControlPlaneSecurityQuestion`].
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -1007,50 +951,47 @@ impl ControlPlaneSecurityQuestion {
     ) {
         let is_ebgp = nbr.remote_as.is_some_and(|ras| ras != bgp.local_as);
         let peer_str = nbr.peer_ip.to_string();
-
-        if (is_ebgp || self.require_max_prefix_on_ibgp) && !has_bgp_max_prefix(residual_lines, nbr)
-        {
+        let peer_sev = if is_ebgp {
+            FindingSeverity::High
+        } else {
+            FindingSeverity::Medium
+        };
+        let mut push_finding = |kind, severity, summary| {
             findings.push(ControlPlaneSecurityFinding {
-                kind: ControlPlaneSecurityKind::MissingBgpMaxPrefix,
-                severity: if is_ebgp {
-                    FindingSeverity::High
-                } else {
-                    FindingSeverity::Medium
-                },
+                kind,
+                severity,
                 node: node_name.to_string(),
                 vrf: bgp.vrf.clone(),
                 peer: Some(peer_str.clone()),
-                summary: format!(
+                summary,
+            });
+        };
+
+        if (is_ebgp || self.require_max_prefix_on_ibgp) && !has_bgp_max_prefix(residual_lines, nbr)
+        {
+            push_finding(
+                ControlPlaneSecurityKind::MissingBgpMaxPrefix,
+                peer_sev,
+                format!(
                     "BGP neighbor {peer_str} (VRF '{}') on {node_name} has no \
                      maximum-prefix / prefix-limit configured",
                     bgp.vrf
                 ),
-            });
+            );
         }
 
         let local_pw = effective_bgp_password(bgp, nbr);
         if (is_ebgp || self.require_auth_on_ibgp) && local_pw.is_none() {
-            findings.push(ControlPlaneSecurityFinding {
-                kind: ControlPlaneSecurityKind::MissingBgpAuth,
-                severity: if is_ebgp {
-                    FindingSeverity::High
-                } else {
-                    FindingSeverity::Medium
-                },
-                node: node_name.to_string(),
-                vrf: bgp.vrf.clone(),
-                peer: Some(peer_str.clone()),
-                summary: format!(
+            push_finding(
+                ControlPlaneSecurityKind::MissingBgpAuth,
+                peer_sev,
+                format!(
                     "BGP neighbor {peer_str} (VRF '{}') on {node_name} has no \
                      session authentication password configured",
                     bgp.vrf
                 ),
-            });
+            );
         }
-
-        check_reciprocal_bgp_auth(
-            snapshot, ip_owners, node_name, model, bgp, nbr, local_pw, findings,
-        );
 
         if is_ebgp {
             let has_import = nbr.import_policy.is_some()
@@ -1058,20 +999,17 @@ impl ControlPlaneSecurityQuestion {
                 || nbr.distribute_list_in.is_some()
                 || nbr.filter_list_in.is_some();
             if !has_import {
-                findings.push(ControlPlaneSecurityFinding {
-                    kind: ControlPlaneSecurityKind::MissingEbgpImportPolicy,
-                    severity: FindingSeverity::Critical,
-                    node: node_name.to_string(),
-                    vrf: bgp.vrf.clone(),
-                    peer: Some(peer_str.clone()),
-                    summary: format!(
+                push_finding(
+                    ControlPlaneSecurityKind::MissingEbgpImportPolicy,
+                    FindingSeverity::Critical,
+                    format!(
                         "eBGP neighbor {peer_str} (AS {}, VRF '{}') on {node_name} \
                          lacks an inbound import policy / prefix-list / filter-list \
                          (exposed to bogon/default/hijack leaks)",
                         nbr.remote_as.unwrap_or(0),
                         bgp.vrf
                     ),
-                });
+                );
             }
 
             let has_export = nbr.export_policy.is_some()
@@ -1079,22 +1017,23 @@ impl ControlPlaneSecurityQuestion {
                 || nbr.distribute_list_out.is_some()
                 || nbr.filter_list_out.is_some();
             if !has_export {
-                findings.push(ControlPlaneSecurityFinding {
-                    kind: ControlPlaneSecurityKind::MissingEbgpExportPolicy,
-                    severity: FindingSeverity::High,
-                    node: node_name.to_string(),
-                    vrf: bgp.vrf.clone(),
-                    peer: Some(peer_str.clone()),
-                    summary: format!(
+                push_finding(
+                    ControlPlaneSecurityKind::MissingEbgpExportPolicy,
+                    FindingSeverity::High,
+                    format!(
                         "eBGP neighbor {peer_str} (AS {}, VRF '{}') on {node_name} \
                          lacks an outbound export policy / prefix-list / filter-list \
                          (risk of accidental transit or internal prefix leak)",
                         nbr.remote_as.unwrap_or(0),
                         bgp.vrf
                     ),
-                });
+                );
             }
         }
+
+        check_reciprocal_bgp_auth(
+            snapshot, ip_owners, node_name, model, bgp, nbr, local_pw, findings,
+        );
     }
 
     /// Executes control-plane security checks and returns a deterministic [`AnswerTable`].
@@ -1680,6 +1619,46 @@ fn discover_default_probes(
     probes
 }
 
+fn has_ti_lfa_repair(iface: &NeutralInterface) -> bool {
+    iface
+        .isis()
+        .is_some_and(|ic| ic.frr_ti_lfa || ic.ti_lfa.as_ref().is_some_and(|t| t.enabled))
+        || iface
+            .mpls()
+            .and_then(|m| m.ti_lfa.as_ref())
+            .is_some_and(|t| t.enabled)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_timer_slo_violations(
+    policies: &[&RecoverySloPolicy],
+    issues: &mut Vec<ResiliencyIssue>,
+    node_name: &str,
+    resource: &str,
+    subject: &str,
+    detection_ms: u64,
+    recovery_ms: u64,
+    has_bfd: bool,
+) {
+    for policy in policies {
+        if detection_ms > policy.max_detection_ms || recovery_ms > policy.max_recovery_ms {
+            issues.push(ResiliencyIssue {
+                kind: ResiliencyIssueKind::RecoveryTimerViolation,
+                severity: FindingSeverity::High,
+                node: node_name.to_string(),
+                resource: Some(resource.to_string()),
+                blast_radius: 1,
+                summary: format!(
+                    "{subject} violates RecoverySloPolicy '{}' \
+                     (detection={detection_ms}ms > max {}ms, est_recovery={recovery_ms}ms \
+                     > max {}ms; bfd={has_bfd})",
+                    policy.name, policy.max_detection_ms, policy.max_recovery_ms
+                ),
+            });
+        }
+    }
+}
+
 fn check_ospf_timers(
     node_name: &str,
     dev: &NeutralDeviceConfig,
@@ -1729,39 +1708,22 @@ fn check_ospf_timers(
                 );
                 dead_secs * 1_000
             };
-            let has_ti_lfa = iface
-                .isis()
-                .is_some_and(|ic| ic.frr_ti_lfa || ic.ti_lfa.as_ref().is_some_and(|t| t.enabled))
-                || iface
-                    .mpls()
-                    .and_then(|m| m.ti_lfa.as_ref())
-                    .is_some_and(|t| t.enabled);
-            let repair_overhead_ms = if has_ti_lfa {
+            let repair_overhead_ms = if has_ti_lfa_repair(iface) {
                 20
             } else {
                 DEFAULT_PROPAGATION_OVERHEAD_MS
             };
             let recovery_ms = detection_ms + repair_overhead_ms;
-            for policy in policies {
-                if detection_ms > policy.max_detection_ms || recovery_ms > policy.max_recovery_ms {
-                    issues.push(ResiliencyIssue {
-                        kind: ResiliencyIssueKind::RecoveryTimerViolation,
-                        severity: FindingSeverity::High,
-                        node: node_name.to_string(),
-                        resource: Some(format!("ospf:{}", iface.name)),
-                        blast_radius: 1,
-                        summary: format!(
-                            "OSPF interface {node_name}[{}] violates RecoverySloPolicy '{}' \
-                             (detection={detection_ms}ms > max {}ms, est_recovery={recovery_ms}ms \
-                             > max {}ms; bfd={has_bfd})",
-                            iface.name,
-                            policy.name,
-                            policy.max_detection_ms,
-                            policy.max_recovery_ms
-                        ),
-                    });
-                }
-            }
+            emit_timer_slo_violations(
+                policies,
+                issues,
+                node_name,
+                &format!("ospf:{}", iface.name),
+                &format!("OSPF interface {node_name}[{}]", iface.name),
+                detection_ms,
+                recovery_ms,
+                has_bfd,
+            );
         }
     }
 }
@@ -1803,23 +1765,16 @@ fn check_bgp_timers(
                     .unwrap_or(DEFAULT_BGP_HOLD_MS)
             };
             let recovery_ms = detection_ms + DEFAULT_PROPAGATION_OVERHEAD_MS;
-            for policy in policies {
-                if detection_ms > policy.max_detection_ms || recovery_ms > policy.max_recovery_ms {
-                    issues.push(ResiliencyIssue {
-                        kind: ResiliencyIssueKind::RecoveryTimerViolation,
-                        severity: FindingSeverity::High,
-                        node: node_name.to_string(),
-                        resource: Some(format!("bgp:{peer_str}")),
-                        blast_radius: 1,
-                        summary: format!(
-                            "BGP peer {peer_str} (VRF '{}') on {node_name} violates \
-                             RecoverySloPolicy '{}' (detection={detection_ms}ms > max {}ms, \
-                             est_recovery={recovery_ms}ms > max {}ms; bfd={has_bfd})",
-                            bgp.vrf, policy.name, policy.max_detection_ms, policy.max_recovery_ms
-                        ),
-                    });
-                }
-            }
+            emit_timer_slo_violations(
+                policies,
+                issues,
+                node_name,
+                &format!("bgp:{peer_str}"),
+                &format!("BGP peer {peer_str} (VRF '{}') on {node_name}", bgp.vrf),
+                detection_ms,
+                recovery_ms,
+                has_bfd,
+            );
         }
     }
 }
@@ -1857,36 +1812,22 @@ fn check_isis_timers(
         } else {
             DEFAULT_ISIS_HOLD_MS
         };
-        let has_ti_lfa = iface
-            .isis()
-            .is_some_and(|ic| ic.frr_ti_lfa || ic.ti_lfa.as_ref().is_some_and(|t| t.enabled))
-            || iface
-                .mpls()
-                .and_then(|m| m.ti_lfa.as_ref())
-                .is_some_and(|t| t.enabled);
-        let repair_overhead_ms = if has_ti_lfa {
+        let repair_overhead_ms = if has_ti_lfa_repair(iface) {
             20
         } else {
             DEFAULT_PROPAGATION_OVERHEAD_MS
         };
         let recovery_ms = detection_ms + repair_overhead_ms;
-        for policy in policies {
-            if detection_ms > policy.max_detection_ms || recovery_ms > policy.max_recovery_ms {
-                issues.push(ResiliencyIssue {
-                    kind: ResiliencyIssueKind::RecoveryTimerViolation,
-                    severity: FindingSeverity::High,
-                    node: node_name.to_string(),
-                    resource: Some(format!("isis:{}", iface.name)),
-                    blast_radius: 1,
-                    summary: format!(
-                        "IS-IS interface {node_name}[{}] violates RecoverySloPolicy '{}' \
-                         (detection={detection_ms}ms > max {}ms, est_recovery={recovery_ms}ms \
-                         > max {}ms; bfd={has_bfd})",
-                        iface.name, policy.name, policy.max_detection_ms, policy.max_recovery_ms
-                    ),
-                });
-            }
-        }
+        emit_timer_slo_violations(
+            policies,
+            issues,
+            node_name,
+            &format!("isis:{}", iface.name),
+            &format!("IS-IS interface {node_name}[{}]", iface.name),
+            detection_ms,
+            recovery_ms,
+            has_bfd,
+        );
     }
 }
 
@@ -2109,17 +2050,7 @@ fn build_snapshot_ip_owners(snapshot: &NetworkSnapshot) -> BTreeMap<(String, IpA
     owners
 }
 
-fn effective_bgp_password<'a>(
-    bgp: &'a BgpProcess,
-    nbr: &'a BgpNeighbor,
-) -> Option<&'a SecretValue> {
-    nbr.password.as_ref().or_else(|| {
-        nbr.peer_group
-            .as_deref()
-            .and_then(|pg| bgp.peer_groups.get(pg))
-            .and_then(|g| g.password.as_ref())
-    })
-}
+use crate::dsl::effective_bgp_password;
 
 #[allow(clippy::too_many_arguments)]
 fn check_reciprocal_bgp_auth(
@@ -2262,74 +2193,54 @@ fn has_control_plane_policy(model: &NeutralConfig, lineages: &[Vec<String>]) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::{
+        add_v4_iface, dev, push_static_discard, push_static_ip, static_route, v4_ip,
+    };
     use hier_config_ir::{
         AclAction, BgpProcess, EigrpInterfaceConfig, FhrpProtocol, FirstHopRedundancyGroup,
-        MlagDomain, NeutralDeviceConfig, OspfProcess, PrefixList, PrefixListEntry, RoutePolicy,
-        RoutePolicyAction, RoutePolicyStatement, StaticRoute, StpConfig, ZonePolicyRule,
+        MlagDomain, OspfProcess, PrefixList, PrefixListEntry, RoutePolicy, RoutePolicyAction,
+        RoutePolicyStatement, StpConfig, ZonePolicyRule,
     };
     use hier_config_topology::{Layer1Topology, NodeInterface};
     use std::sync::Arc;
 
-    fn ipv4(a: u8, b: u8, c: u8, d: u8, len: u8) -> Ipv4Prefix {
-        Ipv4Prefix::new(Ipv4Addr::new(a, b, c, d), len).expect("valid ipv4 prefix")
-    }
-
-    fn make_dev(hostname: &str) -> NeutralDeviceConfig {
-        let mut dev = NeutralDeviceConfig::from_model(NeutralConfig::new());
-        dev.neutral.system.hostname = Some(hostname.to_string());
-        dev
+    fn issues_of_kind(
+        issues: &[ResiliencyIssue],
+        kind: ResiliencyIssueKind,
+    ) -> Vec<&ResiliencyIssue> {
+        issues.iter().filter(|i| i.kind == kind).collect()
     }
 
     #[test]
     fn spof_detects_bridge_link_and_clears_on_redundant_ring() {
-        // Linear 3-node chain: r1 -- r2 -- r3 (2 bridges)
-        let mut r1 = make_dev("r1");
-        let mut r1_e1 = NeutralInterface::new("Ethernet1");
-        r1_e1.l3_mut().ipv4_addresses.push(ipv4(10, 0, 12, 1, 30));
-        r1.neutral.interfaces.insert("Ethernet1".to_string(), r1_e1);
+        let mut r1 = dev("r1");
+        add_v4_iface(&mut r1.neutral, "Ethernet1", "10.0.12.1/30");
+        let mut r2 = dev("r2");
+        add_v4_iface(&mut r2.neutral, "Ethernet1", "10.0.12.2/30");
+        add_v4_iface(&mut r2.neutral, "Ethernet2", "10.0.23.1/30");
+        let mut r3 = dev("r3");
+        add_v4_iface(&mut r3.neutral, "Ethernet1", "10.0.23.2/30");
 
-        let mut r2 = make_dev("r2");
-        let mut r2_e1 = NeutralInterface::new("Ethernet1");
-        r2_e1.l3_mut().ipv4_addresses.push(ipv4(10, 0, 12, 2, 30));
-        let mut r2_e2 = NeutralInterface::new("Ethernet2");
-        r2_e2.l3_mut().ipv4_addresses.push(ipv4(10, 0, 23, 1, 30));
-        r2.neutral.interfaces.insert("Ethernet1".to_string(), r2_e1);
-        r2.neutral.interfaces.insert("Ethernet2".to_string(), r2_e2);
-
-        let mut r3 = make_dev("r3");
-        let mut r3_e1 = NeutralInterface::new("Ethernet1");
-        r3_e1.l3_mut().ipv4_addresses.push(ipv4(10, 0, 23, 2, 30));
-        r3.neutral.interfaces.insert("Ethernet1".to_string(), r3_e1);
-
-        let snap_chain = NetworkSnapshot::new()
-            .with_device("r1", r1.clone())
-            .with_device("r2", r2.clone())
-            .with_device("r3", r3.clone());
-        let dp_chain = Dataplane::from_snapshot(&snap_chain);
+        let dp_chain = Dataplane::from_snapshot(
+            &NetworkSnapshot::new()
+                .with_device("r1", r1.clone())
+                .with_device("r2", r2.clone())
+                .with_device("r3", r3.clone()),
+        );
         let issues = find_resiliency_issues(&dp_chain);
-        let spofs: Vec<_> = issues
-            .iter()
-            .filter(|i| i.kind == ResiliencyIssueKind::SinglePointOfFailure)
-            .collect();
+        let spofs = issues_of_kind(&issues, ResiliencyIssueKind::SinglePointOfFailure);
         assert_eq!(spofs.len(), 2, "expected 2 bridges in chain: {spofs:?}");
 
-        // Close the ring: add r1 -- r3 link -> 0 bridges!
-        let mut r1_e2 = NeutralInterface::new("Ethernet2");
-        r1_e2.l3_mut().ipv4_addresses.push(ipv4(10, 0, 13, 1, 30));
-        r1.neutral.interfaces.insert("Ethernet2".to_string(), r1_e2);
-        let mut r3_e2 = NeutralInterface::new("Ethernet2");
-        r3_e2.l3_mut().ipv4_addresses.push(ipv4(10, 0, 13, 2, 30));
-        r3.neutral.interfaces.insert("Ethernet2".to_string(), r3_e2);
-
-        let snap_ring = NetworkSnapshot::new()
-            .with_device("r1", r1)
-            .with_device("r2", r2)
-            .with_device("r3", r3);
-        let dp_ring = Dataplane::from_snapshot(&snap_ring);
-        let ring_spofs: Vec<_> = find_resiliency_issues(&dp_ring)
-            .into_iter()
-            .filter(|i| i.kind == ResiliencyIssueKind::SinglePointOfFailure)
-            .collect();
+        add_v4_iface(&mut r1.neutral, "Ethernet2", "10.0.13.1/30");
+        add_v4_iface(&mut r3.neutral, "Ethernet2", "10.0.13.2/30");
+        let dp_ring = Dataplane::from_snapshot(
+            &NetworkSnapshot::new()
+                .with_device("r1", r1)
+                .with_device("r2", r2)
+                .with_device("r3", r3),
+        );
+        let ring_issues = find_resiliency_issues(&dp_ring);
+        let ring_spofs = issues_of_kind(&ring_issues, ResiliencyIssueKind::SinglePointOfFailure);
         assert!(
             ring_spofs.is_empty(),
             "ring should have zero SPOFs: {ring_spofs:?}"
@@ -2338,17 +2249,16 @@ mod tests {
 
     #[test]
     fn mlag_orphan_port_detected_and_cleared_when_bound_to_mlag() {
-        let mut leaf = make_dev("leaf1");
+        let mut leaf = dev("leaf1");
         let mut mlag = MlagDomain {
             domain_id: "MLAG-1".to_string(),
             local_interface: Some("Vlan4094".to_string()),
-            peer_address: Some(IpAddr::V4(Ipv4Addr::new(10, 255, 0, 2))),
+            peer_address: Some(v4_ip("10.255.0.2")),
             peer_link: Some("Port-Channel1000".to_string()),
-            member_lags: BTreeMap::new(),
+            member_lags: BTreeMap::from([(10, "Port-Channel10".to_string())]),
             ..MlagDomain::default()
         };
-        mlag.member_lags.insert(10, "Port-Channel10".to_string());
-        leaf.neutral.switching_mut().mlag = Some(mlag);
+        leaf.neutral.switching_mut().mlag = Some(std::mem::take(&mut mlag));
 
         let mut orphan = NeutralInterface::new("Ethernet5");
         orphan.l2_mut().mode = Some(SwitchportMode::Access);
@@ -2364,135 +2274,69 @@ mod tests {
             .interfaces
             .insert("Ethernet1".to_string(), mlag_member);
 
-        let snap = NetworkSnapshot::new().with_device("leaf1", leaf);
-        let dp = Dataplane::from_snapshot(&snap);
-        let orphans: Vec<_> = find_resiliency_issues(&dp)
-            .into_iter()
-            .filter(|i| i.kind == ResiliencyIssueKind::MlagOrphanPort)
-            .collect();
+        let dp = Dataplane::from_snapshot(&NetworkSnapshot::new().with_device("leaf1", leaf));
+        let issues = find_resiliency_issues(&dp);
+        let orphans = issues_of_kind(&issues, ResiliencyIssueKind::MlagOrphanPort);
         assert_eq!(orphans.len(), 1);
         assert_eq!(orphans[0].resource.as_deref(), Some("Ethernet5"));
     }
 
     #[test]
     fn untracked_static_route_detected_while_tracked_and_discard_pass() {
-        let mut r1 = make_dev("r1");
-        r1.neutral.routing.static_routes.push(StaticRoute {
-            vrf: DEFAULT_VRF.to_string(),
-            prefix: IpPrefix::V4(ipv4(198, 51, 100, 0, 24)),
-            next_hop: StaticRouteNextHop::Ip {
-                address: IpAddr::V4(Ipv4Addr::new(192, 0, 2, 2)),
+        let mut r1 = dev("r1");
+        push_static_ip(&mut r1.neutral, "198.51.100.0/24", "192.0.2.2");
+        let mut tracked = static_route(
+            "203.0.113.0/24",
+            StaticRouteNextHop::Ip {
+                address: v4_ip("192.0.2.2"),
             },
-            admin_distance: None,
-            tag: None,
-            track_id: None,
-            as_path: Vec::new(),
-            color: None,
-            color2: None,
-            no_resolve: false,
-        });
-        r1.neutral.routing.static_routes.push(StaticRoute {
-            vrf: DEFAULT_VRF.to_string(),
-            prefix: IpPrefix::V4(ipv4(203, 0, 113, 0, 24)),
-            next_hop: StaticRouteNextHop::Ip {
-                address: IpAddr::V4(Ipv4Addr::new(192, 0, 2, 2)),
-            },
-            admin_distance: None,
-            tag: None,
-            track_id: Some(10),
-            as_path: Vec::new(),
-            color: None,
-            color2: None,
-            no_resolve: false,
-        });
-        r1.neutral.routing.static_routes.push(StaticRoute {
-            vrf: DEFAULT_VRF.to_string(),
-            prefix: IpPrefix::V4(ipv4(192, 0, 2, 0, 24)),
-            next_hop: StaticRouteNextHop::Discard,
-            admin_distance: None,
-            tag: None,
-            track_id: None,
-            as_path: Vec::new(),
-            color: None,
-            color2: None,
-            no_resolve: false,
-        });
+        );
+        tracked.track_id = Some(10);
+        r1.neutral.routing.static_routes.push(tracked);
+        push_static_discard(&mut r1.neutral, "192.0.2.0/24");
 
-        let snap = NetworkSnapshot::new().with_device("r1", r1);
-        let dp = Dataplane::from_snapshot(&snap);
-        let untracked: Vec<_> = find_resiliency_issues(&dp)
-            .into_iter()
-            .filter(|i| i.kind == ResiliencyIssueKind::UntrackedStaticRoute)
-            .collect();
+        let dp = Dataplane::from_snapshot(&NetworkSnapshot::new().with_device("r1", r1));
+        let issues = find_resiliency_issues(&dp);
+        let untracked = issues_of_kind(&issues, ResiliencyIssueKind::UntrackedStaticRoute);
         assert_eq!(untracked.len(), 1);
         assert!(untracked[0].summary.contains("198.51.100.0/24"));
     }
 
     #[test]
     fn fhrp_stp_trombone_detected_when_root_and_active_gateway_differ() {
-        let mut sw1 = make_dev("sw1");
-        sw1.neutral.switching_mut().stp = Some(StpConfig {
-            bridge_priority: Some(4096), // STP root
-            ..StpConfig::default()
-        });
-        let mut sw1_trunk = NeutralInterface::new("Ethernet1");
-        sw1_trunk.l2_mut().mode = Some(SwitchportMode::Trunk);
-        sw1_trunk.l2_mut().allowed_vlans.insert(10);
-        sw1.neutral
-            .interfaces
-            .insert("Ethernet1".to_string(), sw1_trunk);
-        let mut sw1_svi = NeutralInterface::new("Vlan10");
-        sw1_svi.l3_mut().ipv4_addresses.push(ipv4(10, 10, 0, 2, 24));
-        sw1_svi
-            .protocols_mut()
-            .fhrp_groups
-            .push(FirstHopRedundancyGroup {
-                protocol: FhrpProtocol::Hsrp,
-                group_id: 10,
-                virtual_ip: IpAddr::V4(Ipv4Addr::new(10, 10, 0, 1)),
-                priority: 100, // Standby
-                preempt: true,
+        let make_sw = |name: &str, stp_prio: u16, svi_ip: &str, hsrp_prio: u16| {
+            let mut sw = dev(name);
+            sw.neutral.switching_mut().stp = Some(StpConfig {
+                bridge_priority: Some(stp_prio),
+                ..StpConfig::default()
             });
-        sw1.neutral.interfaces.insert("Vlan10".to_string(), sw1_svi);
-
-        let mut sw2 = make_dev("sw2");
-        sw2.neutral.switching_mut().stp = Some(StpConfig {
-            bridge_priority: Some(32_768), // Non-root
-            ..StpConfig::default()
-        });
-        let mut sw2_trunk = NeutralInterface::new("Ethernet1");
-        sw2_trunk.l2_mut().mode = Some(SwitchportMode::Trunk);
-        sw2_trunk.l2_mut().allowed_vlans.insert(10);
-        sw2.neutral
-            .interfaces
-            .insert("Ethernet1".to_string(), sw2_trunk);
-        let mut sw2_svi = NeutralInterface::new("Vlan10");
-        sw2_svi.l3_mut().ipv4_addresses.push(ipv4(10, 10, 0, 3, 24));
-        sw2_svi
-            .protocols_mut()
-            .fhrp_groups
-            .push(FirstHopRedundancyGroup {
-                protocol: FhrpProtocol::Hsrp,
-                group_id: 10,
-                virtual_ip: IpAddr::V4(Ipv4Addr::new(10, 10, 0, 1)),
-                priority: 150, // Active on non-root!
-                preempt: true,
-            });
-        sw2.neutral.interfaces.insert("Vlan10".to_string(), sw2_svi);
+            let mut trunk = NeutralInterface::new("Ethernet1");
+            trunk.l2_mut().mode = Some(SwitchportMode::Trunk);
+            trunk.l2_mut().allowed_vlans.insert(10);
+            sw.neutral.interfaces.insert("Ethernet1".to_string(), trunk);
+            let svi = add_v4_iface(&mut sw.neutral, "Vlan10", svi_ip);
+            svi.protocols_mut()
+                .fhrp_groups
+                .push(FirstHopRedundancyGroup {
+                    protocol: FhrpProtocol::Hsrp,
+                    group_id: 10,
+                    virtual_ip: v4_ip("10.10.0.1"),
+                    priority: hsrp_prio,
+                    preempt: true,
+                });
+            sw
+        };
 
         let l1 = Layer1Topology::new().with_bidirectional_edge(
             NodeInterface::new("sw1", "Ethernet1"),
             NodeInterface::new("sw2", "Ethernet1"),
         );
         let snap = NetworkSnapshot::new()
-            .with_device("sw1", sw1)
-            .with_device("sw2", sw2)
+            .with_device("sw1", make_sw("sw1", 4096, "10.10.0.2/24", 100))
+            .with_device("sw2", make_sw("sw2", 32_768, "10.10.0.3/24", 150))
             .with_layer1(l1);
-        let dp = Dataplane::from_snapshot(&snap);
-        let trombones: Vec<_> = find_resiliency_issues(&dp)
-            .into_iter()
-            .filter(|i| i.kind == ResiliencyIssueKind::FhrpStpTrombone)
-            .collect();
+        let issues = find_resiliency_issues(&Dataplane::from_snapshot(&snap));
+        let trombones = issues_of_kind(&issues, ResiliencyIssueKind::FhrpStpTrombone);
         assert_eq!(
             trombones.len(),
             1,
@@ -2503,30 +2347,23 @@ mod tests {
 
     #[test]
     fn recovery_timer_violation_flags_default_ospf_and_bgp_timers() {
-        let mut r1 = make_dev("r1");
-        let mut e1 = NeutralInterface::new("Ethernet1");
-        e1.l3_mut().ipv4_addresses.push(ipv4(10, 0, 0, 1, 30));
-        r1.neutral.interfaces.insert("Ethernet1".to_string(), e1);
-
+        let mut r1 = dev("r1");
+        add_v4_iface(&mut r1.neutral, "Ethernet1", "10.0.0.1/30");
         let mut ospf = OspfProcess::new("1");
         ospf.interface_areas.insert("Ethernet1".to_string(), 0);
         r1.neutral.routing.ospf_processes.push(ospf);
 
         let mut bgp = BgpProcess::new(65_001);
-        let mut nbr = BgpNeighbor::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)));
+        let mut nbr = BgpNeighbor::new(v4_ip("10.0.0.2"));
         nbr.remote_as = Some(65_002);
         bgp.neighbors.insert(nbr.peer_ip, nbr);
         r1.neutral.routing.bgp_processes.push(bgp);
 
-        let snap = NetworkSnapshot::new().with_device("r1", r1);
-        let dp = Dataplane::from_snapshot(&snap);
+        let dp = Dataplane::from_snapshot(&NetworkSnapshot::new().with_device("r1", r1));
         let issues = ResiliencyScannerQuestion::new()
             .with_recovery_policy(RecoverySloPolicy::new("sub-second-slo", 1_000, 2_000))
             .execute(&dp);
-        let timer_issues: Vec<_> = issues
-            .iter()
-            .filter(|i| i.kind == ResiliencyIssueKind::RecoveryTimerViolation)
-            .collect();
+        let timer_issues = issues_of_kind(&issues, ResiliencyIssueKind::RecoveryTimerViolation);
         assert_eq!(
             timer_issues.len(),
             2,
@@ -2536,95 +2373,96 @@ mod tests {
 
     #[test]
     fn post_failover_capacity_violation_detects_lag_degradation() {
-        let mut r1 = make_dev("r1");
+        let mut r1 = dev("r1");
         for i in 1..=2 {
             let mut m = NeutralInterface::new(format!("TenGigabitEthernet0/{i}"));
             m.bundle_id = Some("Port-Channel1".into());
             m.protocols_mut().eigrp = Some(EigrpInterfaceConfig {
-                bandwidth_kbps: Some(10_000_000), // 10 Gbps
+                bandwidth_kbps: Some(10_000_000),
                 ..EigrpInterfaceConfig::default()
             });
             r1.neutral.interfaces.insert(m.name.clone(), m);
         }
-        let snap = NetworkSnapshot::new().with_device("r1", r1);
-        let dp = Dataplane::from_snapshot(&snap);
-
-        // 2x10G LAG degrades to 10G on 1 member loss -> violates 15 Gbps requirement.
+        let dp = Dataplane::from_snapshot(&NetworkSnapshot::new().with_device("r1", r1));
         let issues = ResiliencyScannerQuestion::new()
             .with_min_bandwidth_bps(15_000_000_000)
             .execute(&dp);
-        let cap_issues: Vec<_> = issues
-            .iter()
-            .filter(|i| i.kind == ResiliencyIssueKind::PostFailoverCapacityViolation)
-            .collect();
+        let cap_issues =
+            issues_of_kind(&issues, ResiliencyIssueKind::PostFailoverCapacityViolation);
         assert_eq!(cap_issues.len(), 1);
         assert_eq!(cap_issues[0].resource.as_deref(), Some("Port-Channel1"));
     }
 
     #[test]
     fn control_plane_security_flags_missing_guards_and_mismatched_auth() {
-        let mut r1 = make_dev("r1");
-        let mut r1_e1 = NeutralInterface::new("Ethernet1");
-        r1_e1.l3_mut().ipv4_addresses.push(ipv4(192, 0, 2, 1, 30));
-        r1.neutral.interfaces.insert("Ethernet1".to_string(), r1_e1);
-        let mut bgp1 = BgpProcess::new(65_001);
-        let mut n1 = BgpNeighbor::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 2)));
-        n1.remote_as = Some(65_002);
-        n1.password = Some(SecretValue::new("$HC_HMAC$aaaa1111bbbb2222"));
-        bgp1.neighbors.insert(n1.peer_ip, n1);
-        r1.neutral.routing.bgp_processes.push(bgp1);
-
-        let mut r2 = make_dev("r2");
-        let mut r2_e1 = NeutralInterface::new("Ethernet1");
-        r2_e1.l3_mut().ipv4_addresses.push(ipv4(192, 0, 2, 2, 30));
-        r2.neutral.interfaces.insert("Ethernet1".to_string(), r2_e1);
-        let mut bgp2 = BgpProcess::new(65_002);
-        let mut n2 = BgpNeighbor::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)));
-        n2.remote_as = Some(65_001);
-        n2.password = Some(SecretValue::new("$HC_HMAC$cccc3333dddd4444"));
-        bgp2.neighbors.insert(n2.peer_ip, n2);
-        r2.neutral.routing.bgp_processes.push(bgp2);
-
+        let make_bgp_dev = |name: &str, ip: &str, asn: u32, peer: &str, remote: u32, pw: &str| {
+            let mut d = dev(name);
+            add_v4_iface(&mut d.neutral, "Ethernet1", ip);
+            let mut bgp = BgpProcess::new(asn);
+            let mut n = BgpNeighbor::new(v4_ip(peer));
+            n.remote_as = Some(remote);
+            n.password = Some(SecretValue::new(pw));
+            bgp.neighbors.insert(n.peer_ip, n);
+            d.neutral.routing.bgp_processes.push(bgp);
+            d
+        };
         let snap = NetworkSnapshot::new()
-            .with_device("r1", r1)
-            .with_device("r2", r2);
-        let findings = ControlPlaneSecurityQuestion::new().execute(&snap);
-        let kinds: BTreeSet<ControlPlaneSecurityKind> = findings.iter().map(|f| f.kind).collect();
-        assert!(kinds.contains(&ControlPlaneSecurityKind::MissingBgpMaxPrefix));
-        assert!(kinds.contains(&ControlPlaneSecurityKind::MismatchedBgpAuth));
-        assert!(kinds.contains(&ControlPlaneSecurityKind::MissingEbgpImportPolicy));
-        assert!(kinds.contains(&ControlPlaneSecurityKind::MissingEbgpExportPolicy));
-        assert!(kinds.contains(&ControlPlaneSecurityKind::MissingControlPlanePolicy));
+            .with_device(
+                "r1",
+                make_bgp_dev(
+                    "r1",
+                    "192.0.2.1/30",
+                    65_001,
+                    "192.0.2.2",
+                    65_002,
+                    "$HC_HMAC$aaaa1111bbbb2222",
+                ),
+            )
+            .with_device(
+                "r2",
+                make_bgp_dev(
+                    "r2",
+                    "192.0.2.2/30",
+                    65_002,
+                    "192.0.2.1",
+                    65_001,
+                    "$HC_HMAC$cccc3333dddd4444",
+                ),
+            );
+        let kinds: BTreeSet<_> = ControlPlaneSecurityQuestion::new()
+            .execute(&snap)
+            .iter()
+            .map(|f| f.kind)
+            .collect();
+        for expected in [
+            ControlPlaneSecurityKind::MissingBgpMaxPrefix,
+            ControlPlaneSecurityKind::MismatchedBgpAuth,
+            ControlPlaneSecurityKind::MissingEbgpImportPolicy,
+            ControlPlaneSecurityKind::MissingEbgpExportPolicy,
+            ControlPlaneSecurityKind::MissingControlPlanePolicy,
+        ] {
+            assert!(kinds.contains(&expected));
+        }
     }
 
     #[test]
     fn route_leak_simulation_measures_contained_vs_uncontained_blast_radius() {
-        let mut edge = make_dev("edge");
-        let mut edge_wan = NeutralInterface::new("Ethernet1");
-        edge_wan
-            .l3_mut()
-            .ipv4_addresses
-            .push(ipv4(198, 51, 100, 1, 30));
-        edge.neutral
-            .interfaces
-            .insert("Ethernet1".to_string(), edge_wan);
-
+        let mut edge = dev("edge");
+        add_v4_iface(&mut edge.neutral, "Ethernet1", "198.51.100.1/30");
         let mut bgp = BgpProcess::new(65_001);
-        let mut nbr = BgpNeighbor::new(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 2)));
+        let mut nbr = BgpNeighbor::new(v4_ip("198.51.100.2"));
         nbr.remote_as = Some(65_500);
         bgp.neighbors.insert(nbr.peer_ip, nbr);
         edge.neutral.routing.bgp_processes.push(bgp);
 
-        // Unfiltered edge -> uncontained leak.
-        let snap_open = NetworkSnapshot::new().with_device("edge", edge.clone());
-        let dp_open = Dataplane::from_snapshot(&snap_open);
+        let dp_open =
+            Dataplane::from_snapshot(&NetworkSnapshot::new().with_device("edge", edge.clone()));
         let sim = RouteLeakSimulationQuestion::new("edge", RouteLeakScenario::DefaultRouteLeak)
-            .with_peer_ip(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 2)));
+            .with_peer_ip(v4_ip("198.51.100.2"));
         let radius_open = sim.execute(&dp_open);
         assert!(!radius_open.contained);
         assert_eq!(radius_open.affected_devices, vec!["edge".to_string()]);
 
-        // Add inbound prefix-list blocking 0.0.0.0/0 -> contained leak.
         edge.neutral.policy_mut().prefix_lists.insert(
             "DENY_DEFAULT".to_string(),
             PrefixList {
@@ -2650,12 +2488,12 @@ mod tests {
         );
         edge.neutral.routing.bgp_processes[0]
             .neighbors
-            .get_mut(&IpAddr::V4(Ipv4Addr::new(198, 51, 100, 2)))
+            .get_mut(&v4_ip("198.51.100.2"))
             .expect("nbr")
             .import_policy = Some("EBGP_IN".to_string());
 
-        let snap_filtered = NetworkSnapshot::new().with_device("edge", edge);
-        let dp_filtered = Dataplane::from_snapshot(&snap_filtered);
+        let dp_filtered =
+            Dataplane::from_snapshot(&NetworkSnapshot::new().with_device("edge", edge));
         let radius_filtered = sim.execute(&dp_filtered);
         assert!(radius_filtered.contained);
         assert!(radius_filtered.affected_devices.is_empty());
@@ -2664,7 +2502,7 @@ mod tests {
 
     #[test]
     fn zone_policy_helper_recognizes_stateful_firewall() {
-        let mut fw = make_dev("fw1");
+        let mut fw = dev("fw1");
         fw.neutral.security_mut().zone_policies.push(Arc::new(
             ZonePolicyRule::new("allow-web", AclAction::Permit)
                 .with_src_zone("trust")

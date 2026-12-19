@@ -204,6 +204,34 @@ impl_question_builders!(CompareRoutePoliciesQuestion {
     set input_constraints: BgpRouteConstraints => with_input_constraints,
 });
 
+fn compare_policy_diff_table(
+    table_name: &str,
+    snapshot: &NetworkSnapshot,
+    nodes: &[String],
+    compare: impl Fn(
+        &hier_config_ir::NeutralConfig,
+    ) -> Option<hier_config_dataplane::minesweeper::RoutePolicyDiffWitness>,
+) -> AnswerTable {
+    let columns = answer_columns! {
+        "Node": Str, "Policy_A": Str, "Policy_B": Str, "Input_Route": Obj,
+        "Action_A": Str, "Action_B": Str, "Output_A": Obj, "Output_B": Obj,
+    };
+    let mut rows = Vec::new();
+    for (node, device) in crate::dsl::filtered_devices(snapshot, nodes) {
+        if let Some(diff) = compare(&device.neutral) {
+            rows.push(answer_row! {
+                "Node" => node.as_str(), "Policy_A" => diff.policy_a, "Policy_B" => diff.policy_b,
+                "Input_Route" => route_to_answer_value(&diff.input_route),
+                "Action_A" => policy_action_name(diff.action_a),
+                "Action_B" => policy_action_name(diff.action_b),
+                "Output_A" => diff.output_a.as_ref().map_or(AnswerValue::Null, route_to_answer_value),
+                "Output_B" => diff.output_b.as_ref().map_or(AnswerValue::Null, route_to_answer_value),
+            });
+        }
+    }
+    AnswerTable::new(table_name, columns).with_rows(rows)
+}
+
 impl CompareRoutePoliciesQuestion {
     /// over unconstrained input routes.
     pub fn new(policy_a: impl Into<String>, policy_b: impl Into<String>) -> Self {
@@ -246,38 +274,16 @@ impl CompareRoutePoliciesQuestion {
     ///
     /// An empty [`AnswerTable`] proves semantic equivalence on every matching device.
     pub fn execute(&self, snapshot: &NetworkSnapshot) -> AnswerTable {
-        let columns = answer_columns! {
-            "Node": Str, "Policy_A": Str, "Policy_B": Str, "Input_Route": Obj,
-            "Action_A": Str, "Action_B": Str, "Output_A": Obj, "Output_B": Obj,
-        };
-
-        let mut rows = Vec::new();
-        for (node, device) in crate::dsl::filtered_devices(snapshot, &self.nodes) {
-            let opts_a = self.options_a.clone();
-            let opts_b = self.options_b.clone();
-            if let Some(diff) = compare_route_policies_with_options(
-                &device.neutral,
+        compare_policy_diff_table("compare_route_policies", snapshot, &self.nodes, |model| {
+            compare_route_policies_with_options(
+                model,
                 &self.policy_a,
                 &self.policy_b,
                 &self.input_constraints,
-                &opts_a,
-                &opts_b,
-            ) {
-                rows.push(
-                    answer_row! {
-                        "Node" => node.as_str(), "Policy_A" => diff.policy_a,
-                        "Policy_B" => diff.policy_b,
-                        "Input_Route" => route_to_answer_value(&diff.input_route),
-                        "Action_A" => policy_action_name(diff.action_a),
-                        "Action_B" => policy_action_name(diff.action_b),
-                        "Output_A" => diff.output_a .as_ref() .map_or(AnswerValue::Null, route_to_answer_value),
-                        "Output_B" => diff.output_b .as_ref() .map_or(AnswerValue::Null, route_to_answer_value),
-                    },
-                );
-            }
-        }
-
-        AnswerTable::new("compare_route_policies", columns).with_rows(rows)
+                &self.options_a,
+                &self.options_b,
+            )
+        })
     }
 }
 
@@ -343,37 +349,22 @@ impl ComparePeerGroupPoliciesQuestion {
     ///
     /// An empty [`AnswerTable`] proves semantic equivalence on every matching device.
     pub fn execute(&self, snapshot: &NetworkSnapshot) -> AnswerTable {
-        let columns = answer_columns! {
-            "Node": Str, "Policy_A": Str, "Policy_B": Str, "Input_Route": Obj,
-            "Action_A": Str, "Action_B": Str, "Output_A": Obj, "Output_B": Obj,
-        };
-
         let dir = to_dataplane_direction(self.direction);
-        let mut rows = Vec::new();
-        for (node, device) in crate::dsl::filtered_devices(snapshot, &self.nodes) {
-            if let Some(diff) = compare_peer_group_policies_with_options(
-                &device.neutral,
-                &self.peer_group_a,
-                &self.peer_group_b,
-                dir,
-                &self.input_constraints,
-                &self.eval_options,
-            ) {
-                rows.push(
-                    answer_row! {
-                        "Node" => node.as_str(), "Policy_A" => diff.policy_a,
-                        "Policy_B" => diff.policy_b,
-                        "Input_Route" => route_to_answer_value(&diff.input_route),
-                        "Action_A" => policy_action_name(diff.action_a),
-                        "Action_B" => policy_action_name(diff.action_b),
-                        "Output_A" => diff.output_a .as_ref() .map_or(AnswerValue::Null, route_to_answer_value),
-                        "Output_B" => diff.output_b .as_ref() .map_or(AnswerValue::Null, route_to_answer_value),
-                    },
-                );
-            }
-        }
-
-        AnswerTable::new("compare_peer_group_policies", columns).with_rows(rows)
+        compare_policy_diff_table(
+            "compare_peer_group_policies",
+            snapshot,
+            &self.nodes,
+            |model| {
+                compare_peer_group_policies_with_options(
+                    model,
+                    &self.peer_group_a,
+                    &self.peer_group_b,
+                    dir,
+                    &self.input_constraints,
+                    &self.eval_options,
+                )
+            },
+        )
     }
 }
 

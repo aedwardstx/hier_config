@@ -12,6 +12,7 @@
 //! - [`DifferentialRoutesQuestion`]: compares main RIB routes between a candidate
 //!   snapshot [`Dataplane`] and a reference [`Dataplane`] (`routes differential=true`).
 
+use std::borrow::Borrow;
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
@@ -25,26 +26,7 @@ use hier_config_topology::{NetworkSnapshot, NodeInterface, SynthesizedTopology};
 use serde::{Deserialize, Serialize};
 
 use crate::answer::{AnswerRow, AnswerTable, AnswerValue};
-use crate::dsl::{bgp_origin_name, sort_rows_by_str_cols};
-
-const fn route_protocol_name(protocol: RouteProtocol) -> &'static str {
-    match protocol {
-        RouteProtocol::Connected => "connected",
-        RouteProtocol::Static => "static",
-        RouteProtocol::Ospf => "ospf",
-        RouteProtocol::OspfInterArea => "ospf_inter_area",
-        RouteProtocol::OspfE1 => "ospf_e1",
-        RouteProtocol::OspfE2 => "ospf_e2",
-        RouteProtocol::IsisL1 => "isis_l1",
-        RouteProtocol::IsisL2 => "isis_l2",
-        RouteProtocol::EigrpInternal => "eigrp_internal",
-        RouteProtocol::EigrpExternal => "eigrp_external",
-        RouteProtocol::Rip => "rip",
-        RouteProtocol::Ebgp => "ebgp",
-        RouteProtocol::Ibgp => "ibgp",
-        RouteProtocol::EvpnType5 => "evpn_type5",
-    }
-}
+use crate::dsl::{bgp_origin_name, route_protocol_name, sort_rows_by_str_cols};
 
 const fn fhrp_protocol_name(protocol: FhrpProtocol) -> &'static str {
     match protocol {
@@ -68,63 +50,48 @@ fn next_hop_parts(nh: &RibNextHop) -> (&'static str, Option<String>, Option<Stri
     }
 }
 
-fn lookup_interface_mask(snapshot: &NetworkSnapshot, ep: &NodeInterface, ip: IpAddr) -> u8 {
-    if let Some(iface) = snapshot.interface(ep) {
-        match ip {
-            IpAddr::V4(v4) => {
-                if let Some(p) = iface.ipv4_addresses().iter().find(|p| p.addr() == v4) {
-                    return p.prefix_len();
-                }
-            }
-            IpAddr::V6(v6) => {
-                if let Some(p) = iface.ipv6_addresses().iter().find(|p| p.addr() == v6) {
-                    return p.prefix_len();
-                }
-            }
-        }
-    }
-    if let Some(host) = snapshot.host(&ep.node) {
-        match ip {
-            IpAddr::V4(v4) => {
-                if let Some(p) = host.ipv4_addresses.iter().find(|p| p.addr() == v4) {
-                    return p.prefix_len();
-                }
-            }
-            IpAddr::V6(v6) => {
-                if let Some(p) = host.ipv6_addresses.iter().find(|p| p.addr() == v6) {
-                    return p.prefix_len();
-                }
-            }
-        }
-    }
+fn find_ip_mask(
+    v4s: &[hier_config_ir::Ipv4Prefix],
+    v6s: &[hier_config_ir::Ipv6Prefix],
+    ip: IpAddr,
+) -> Option<u8> {
     match ip {
-        IpAddr::V4(_) => 32,
-        IpAddr::V6(_) => 128,
+        IpAddr::V4(v4) => v4s.iter().find(|p| p.addr() == v4).map(|p| p.prefix_len()),
+        IpAddr::V6(v6) => v6s.iter().find(|p| p.addr() == v6).map(|p| p.prefix_len()),
     }
+}
+
+fn lookup_interface_mask(snapshot: &NetworkSnapshot, ep: &NodeInterface, ip: IpAddr) -> u8 {
+    snapshot
+        .interface(ep)
+        .and_then(|iface| find_ip_mask(iface.ipv4_addresses(), iface.ipv6_addresses(), ip))
+        .or_else(|| {
+            snapshot
+                .host(&ep.node)
+                .and_then(|h| find_ip_mask(&h.ipv4_addresses, &h.ipv6_addresses, ip))
+        })
+        .unwrap_or(match ip {
+            IpAddr::V4(_) => 32,
+            IpAddr::V6(_) => 128,
+        })
 }
 
 // ---------------------------------------------------------------------------
 // IpOwnersQuestion
 // ---------------------------------------------------------------------------
 
-/// Batfish-analogous `ipOwners` question reporting active IP ownership across
-/// device interfaces, end-hosts, and elected VRRP/HSRP virtual IP owners.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct IpOwnersQuestion {
-    /// Optional device/host name filter (empty inspects all nodes).
-    pub nodes: Vec<String>,
-    /// Optional VRF name filter (empty inspects all VRFs).
-    pub vrfs: Vec<String>,
-    /// When `true`, only returns IP addresses owned by more than one active endpoint.
-    pub duplicates_only: bool,
+define_question! {
+    /// Batfish-analogous `ipOwners` question reporting active IP ownership across
+    /// device interfaces, end-hosts, and elected VRRP/HSRP virtual IP owners.
+    pub struct IpOwnersQuestion {
+        /// Optional device/host name filter (empty inspects all nodes).
+        nodes: Vec<String> => set with_nodes,
+        /// Optional VRF name filter (empty inspects all VRFs).
+        vrfs: Vec<String> => set with_vrfs,
+        /// When `true`, only returns IP addresses owned by more than one active endpoint.
+        duplicates_only: bool => const_set with_duplicates_only,
+    }
 }
-
-impl_question_builders!(IpOwnersQuestion {
-    new_default,
-    set nodes: Vec<String> => with_nodes,
-    set vrfs: Vec<String> => with_vrfs,
-    const_set duplicates_only: bool => with_duplicates_only,
-});
 
 impl IpOwnersQuestion {
     /// Executes the `ipOwners` query over `dataplane`.
@@ -196,21 +163,16 @@ impl IpOwnersQuestion {
 // UniqueIpAssignmentsQuestion
 // ---------------------------------------------------------------------------
 
-/// Batfish-analogous `uniqueIpAssignments` question identifying IP addresses
-/// assigned to more than one active `(node, interface)` endpoint.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct UniqueIpAssignmentsQuestion {
-    /// Optional VRF filter (empty inspects all VRFs).
-    pub vrfs: Vec<String>,
-    /// Optional IP address filter (empty inspects all IPs).
-    pub ips: Vec<IpAddr>,
+define_question! {
+    /// Batfish-analogous `uniqueIpAssignments` question identifying IP addresses
+    /// assigned to more than one active `(node, interface)` endpoint.
+    pub struct UniqueIpAssignmentsQuestion {
+        /// Optional VRF filter (empty inspects all VRFs).
+        vrfs: Vec<String> => set with_vrfs,
+        /// Optional IP address filter (empty inspects all IPs).
+        ips: Vec<IpAddr> => set with_ips,
+    }
 }
-
-impl_question_builders!(UniqueIpAssignmentsQuestion {
-    new_default,
-    set vrfs: Vec<String> => with_vrfs,
-    set ips: Vec<IpAddr> => with_ips,
-});
 
 impl UniqueIpAssignmentsQuestion {
     /// Executes the `uniqueIpAssignments` query over `dataplane`.
@@ -741,27 +703,20 @@ impl TestRoutePoliciesQuestion {
 // DifferentialRoutesQuestion
 // ---------------------------------------------------------------------------
 
-/// Batfish-analogous `routes differential=true` question comparing main RIB
-/// routes between a candidate snapshot [`Dataplane`] and a reference [`Dataplane`].
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct DifferentialRoutesQuestion {
-    /// Optional device/host name filter (empty inspects all nodes).
-    pub nodes: Vec<String>,
-    /// Optional VRF name filter (empty inspects all VRFs).
-    pub vrfs: Vec<String>,
-    /// Optional protocol filter (empty inspects all protocols).
-    pub protocols: Vec<RouteProtocol>,
-    /// Optional prefix filter.
-    pub prefix: Option<IpPrefix>,
+define_question! {
+    /// Batfish-analogous `routes differential=true` question comparing main RIB
+    /// routes between a candidate snapshot [`Dataplane`] and a reference [`Dataplane`].
+    pub struct DifferentialRoutesQuestion {
+        /// Optional device/host name filter (empty inspects all nodes).
+        nodes: Vec<String> => set with_nodes,
+        /// Optional VRF name filter (empty inspects all VRFs).
+        vrfs: Vec<String> => set with_vrfs,
+        /// Optional protocol filter (empty inspects all protocols).
+        protocols: Vec<RouteProtocol> => set with_protocols,
+        /// Optional prefix filter.
+        prefix: Option<IpPrefix> => const_some(IpPrefix) with_prefix,
+    }
 }
-
-impl_question_builders!(DifferentialRoutesQuestion {
-    new_default,
-    set nodes: Vec<String> => with_nodes,
-    set vrfs: Vec<String> => with_vrfs,
-    set protocols: Vec<RouteProtocol> => with_protocols,
-    const_some prefix: IpPrefix => with_prefix,
-});
 
 impl DifferentialRoutesQuestion {
     /// and returns a deterministic [`AnswerTable`] containing only added, removed,
@@ -989,6 +944,20 @@ impl DifferentialRoutesQuestion {
     }
 }
 
+fn packed_entry_eq(
+    snap: &PackedVrfRib,
+    snap_arena: &RouteArena,
+    reference: &PackedVrfRib,
+    ref_arena: &RouteArena,
+    se: hier_config_dataplane::PackedRibEntry,
+    re: hier_config_dataplane::PackedRibEntry,
+) -> bool {
+    se.proto_ad == re.proto_ad
+        && snap.decode_metric_tag(se) == reference.decode_metric_tag(re)
+        && snap_arena.prefixes.get(se.prefix) == ref_arena.prefixes.get(re.prefix)
+        && snap_arena.next_hop_groups.get(se.nh_group) == ref_arena.next_hop_groups.get(re.nh_group)
+}
+
 fn packed_entries_semantically_equal(
     snap: &PackedVrfRib,
     snap_arena: &RouteArena,
@@ -1001,16 +970,11 @@ fn packed_entries_semantically_equal(
         return (false, false);
     }
     let mut had_overflow = false;
-    for (se, re) in snap_entries.iter().zip(ref_entries.iter()) {
+    for (&se, &re) in snap_entries.iter().zip(ref_entries.iter()) {
         if ((se.metric_slot | re.metric_slot) & 0x8000) != 0 {
             had_overflow = true;
         }
-        if se.proto_ad != re.proto_ad
-            || snap.decode_metric_tag(*se) != reference.decode_metric_tag(*re)
-            || snap_arena.prefixes.get(se.prefix) != ref_arena.prefixes.get(re.prefix)
-            || snap_arena.next_hop_groups.get(se.nh_group)
-                != ref_arena.next_hop_groups.get(re.nh_group)
-        {
+        if !packed_entry_eq(snap, snap_arena, reference, ref_arena, se, re) {
             return (false, had_overflow);
         }
     }
@@ -1039,9 +1003,7 @@ fn packed_ribs_semantically_equal(
             std::sync::Arc::as_ptr(snap.shared_remote()).cast::<()>() as usize,
             std::sync::Arc::as_ptr(reference.shared_remote()).cast::<()>() as usize,
         );
-        let remote_ok = if equal_shared_pairs.contains(&pair) {
-            true
-        } else {
+        let remote_ok = equal_shared_pairs.contains(&pair) || {
             let (eq, had_overflow) = packed_entries_semantically_equal(
                 snap,
                 snap_arena,
@@ -1066,17 +1028,9 @@ fn packed_ribs_semantically_equal(
             )
             .0;
     }
-    for (se, re) in snap.iter().zip(reference.iter()) {
-        if se.proto_ad != re.proto_ad
-            || snap.decode_metric_tag(*se) != reference.decode_metric_tag(*re)
-            || snap_arena.prefixes.get(se.prefix) != ref_arena.prefixes.get(re.prefix)
-            || snap_arena.next_hop_groups.get(se.nh_group)
-                != ref_arena.next_hop_groups.get(re.nh_group)
-        {
-            return false;
-        }
-    }
-    true
+    snap.iter()
+        .zip(reference.iter())
+        .all(|(&se, &re)| packed_entry_eq(snap, snap_arena, reference, ref_arena, se, re))
 }
 
 fn unpack_packed_prefix_routes(
@@ -1179,15 +1133,15 @@ fn emit_diff_prefix_routes(
     if snap_filtered == ref_filtered {
         return;
     }
-    emit_diff_ref_slices(node, vrf, prefix, &snap_filtered, &ref_filtered, rows);
+    emit_diff_slices(node, vrf, prefix, &snap_filtered, &ref_filtered, rows);
 }
 
-fn emit_diff_slices(
+fn emit_diff_slices<T: Borrow<RibRoute>>(
     node: &str,
     vrf: &str,
     prefix: IpPrefix,
-    snap_routes: &[RibRoute],
-    ref_routes: &[RibRoute],
+    snap_routes: &[T],
+    ref_routes: &[T],
     rows: &mut Vec<AnswerRow>,
 ) {
     match (snap_routes.is_empty(), ref_routes.is_empty()) {
@@ -1198,7 +1152,7 @@ fn emit_diff_slices(
                     vrf,
                     prefix,
                     "Only in Snapshot",
-                    Some(sr),
+                    Some(sr.borrow()),
                     None,
                 ));
             }
@@ -1211,69 +1165,15 @@ fn emit_diff_slices(
                     prefix,
                     "Only in Reference",
                     None,
-                    Some(rr),
+                    Some(rr.borrow()),
                 ));
             }
         }
         (false, false) => {
             let max_len = snap_routes.len().max(ref_routes.len());
             for idx in 0..max_len {
-                let sr = snap_routes.get(idx);
-                let rr = ref_routes.get(idx);
-                if sr == rr {
-                    continue;
-                }
-                let presence = match (sr, rr) {
-                    (Some(_), Some(_)) => "Changed",
-                    (Some(_), None) => "Only in Snapshot",
-                    (None, Some(_)) => "Only in Reference",
-                    (None, None) => continue,
-                };
-                rows.push(diff_route_row(node, vrf, prefix, presence, sr, rr));
-            }
-        }
-        (true, true) => {}
-    }
-}
-
-fn emit_diff_ref_slices(
-    node: &str,
-    vrf: &str,
-    prefix: IpPrefix,
-    snap_routes: &[&RibRoute],
-    ref_routes: &[&RibRoute],
-    rows: &mut Vec<AnswerRow>,
-) {
-    match (snap_routes.is_empty(), ref_routes.is_empty()) {
-        (false, true) => {
-            for &sr in snap_routes {
-                rows.push(diff_route_row(
-                    node,
-                    vrf,
-                    prefix,
-                    "Only in Snapshot",
-                    Some(sr),
-                    None,
-                ));
-            }
-        }
-        (true, false) => {
-            for &rr in ref_routes {
-                rows.push(diff_route_row(
-                    node,
-                    vrf,
-                    prefix,
-                    "Only in Reference",
-                    None,
-                    Some(rr),
-                ));
-            }
-        }
-        (false, false) => {
-            let max_len = snap_routes.len().max(ref_routes.len());
-            for idx in 0..max_len {
-                let sr = snap_routes.get(idx).copied();
-                let rr = ref_routes.get(idx).copied();
+                let sr = snap_routes.get(idx).map(Borrow::borrow);
+                let rr = ref_routes.get(idx).map(Borrow::borrow);
                 if sr == rr {
                     continue;
                 }
@@ -1328,95 +1228,54 @@ fn diff_route_row(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::net::Ipv4Addr;
-
+    use crate::test_support::{
+        add_v4_iface, cfg, ip_pfx, push_static_ip, static_route, v4_ip, v4_pfx,
+    };
     use hier_config_ir::{
-        AclAction, BgpNeighbor, BgpProcess, DEFAULT_VRF, FirstHopRedundancyGroup, Ipv4Prefix,
-        NeutralConfig, NeutralDeviceConfig, NeutralInterface, PrefixList, PrefixListEntry,
-        ResidualConfig, RoutePolicy, RoutePolicyAction, RoutePolicyStatement, StaticRoute,
-        StaticRouteNextHop,
+        AclAction, BgpNeighbor, BgpProcess, DEFAULT_VRF, FirstHopRedundancyGroup,
+        NeutralDeviceConfig, PrefixList, PrefixListEntry, RoutePolicy, RoutePolicyAction,
+        RoutePolicyStatement, StaticRouteNextHop,
     };
     use hier_config_topology::HostEndpoint;
-
-    fn make_model(hostname: &str) -> NeutralConfig {
-        let mut cfg = NeutralConfig::new();
-        cfg.system.hostname = Some(hostname.to_string());
-        cfg
-    }
-
-    fn make_device(model: NeutralConfig) -> NeutralDeviceConfig {
-        NeutralDeviceConfig::new(model, ResidualConfig::empty())
-    }
-
-    fn make_interface(name: &str, ip: &str) -> NeutralInterface {
-        let mut iface = NeutralInterface::new(name);
-        iface
-            .l3_mut()
-            .ipv4_addresses
-            .push(ip.parse().expect("ipv4 prefix"));
-        iface
-    }
+    use std::net::Ipv4Addr;
 
     #[test]
     fn ip_owners_and_unique_ip_assignments_include_vrrp_and_detect_duplicates() {
-        let mut r1 = make_model("r1");
-        let mut r1_eth0 = make_interface("Ethernet1", "192.0.2.2/24");
-        r1_eth0
-            .protocols_mut()
-            .fhrp_groups
-            .push(FirstHopRedundancyGroup {
-                protocol: FhrpProtocol::Vrrp,
-                group_id: 10,
-                virtual_ip: IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)),
-                priority: 120,
-                preempt: true,
-            });
-        r1.interfaces.insert("Ethernet1".to_string(), r1_eth0);
-        r1.interfaces.insert(
-            "Loopback0".to_string(),
-            make_interface("Loopback0", "198.51.100.1/32"),
-        );
-
-        let mut r2 = make_model("r2");
-        let mut r2_eth0 = make_interface("Ethernet1", "192.0.2.3/24");
-        r2_eth0
-            .protocols_mut()
-            .fhrp_groups
-            .push(FirstHopRedundancyGroup {
-                protocol: FhrpProtocol::Vrrp,
-                group_id: 10,
-                virtual_ip: IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)),
-                priority: 100,
-                preempt: true,
-            });
-        r2.interfaces.insert("Ethernet1".to_string(), r2_eth0);
-        // Intentional duplicate loopback IP on r2
-        r2.interfaces.insert(
-            "Loopback0".to_string(),
-            make_interface("Loopback0", "198.51.100.1/32"),
-        );
-
+        let make_vrrp_router = |name: &str, eth_ip: &str, prio: u16| {
+            let mut m = cfg(name);
+            add_v4_iface(&mut m, "Ethernet1", eth_ip)
+                .protocols_mut()
+                .fhrp_groups
+                .push(FirstHopRedundancyGroup {
+                    protocol: FhrpProtocol::Vrrp,
+                    group_id: 10,
+                    virtual_ip: v4_ip("192.0.2.1"),
+                    priority: prio,
+                    preempt: true,
+                });
+            add_v4_iface(&mut m, "Loopback0", "198.51.100.1/32");
+            NeutralDeviceConfig::from_model(m)
+        };
         let host = HostEndpoint::new("h1", "eth0")
-            .with_ipv4("192.0.2.10/24".parse().expect("host ip"))
+            .with_ipv4(v4_pfx("192.0.2.10/24"))
             .with_gateway_ipv4(Ipv4Addr::new(192, 0, 2, 1));
 
-        let snap = NetworkSnapshot::new()
-            .with_device("r1", make_device(r1))
-            .with_device("r2", make_device(r2))
-            .with_host(host);
-        let dp = Dataplane::from_snapshot(&snap);
+        let dp = Dataplane::from_snapshot(
+            &NetworkSnapshot::new()
+                .with_device("r1", make_vrrp_router("r1", "192.0.2.2/24", 120))
+                .with_device("r2", make_vrrp_router("r2", "192.0.2.3/24", 100))
+                .with_host(host),
+        );
 
         let owners = IpOwnersQuestion::new().execute(&dp);
-        // r1 elected active for VRRP VIP 192.0.2.1
         assert!(owners.rows().iter().any(|r| {
-            r.get("node") == Some(&AnswerValue::String("r1".to_string()))
-                && r.get("ip") == Some(&AnswerValue::String("192.0.2.1".to_string()))
-                && r.get("fhrp_protocol") == Some(&AnswerValue::String("vrrp".to_string()))
+            r.get("node") == Some(&AnswerValue::from("r1"))
+                && r.get("ip") == Some(&AnswerValue::from("192.0.2.1"))
+                && r.get("fhrp_protocol") == Some(&AnswerValue::from("vrrp"))
         }));
-        // r2 must NOT be listed as active VRRP owner
         assert!(!owners.rows().iter().any(|r| {
-            r.get("node") == Some(&AnswerValue::String("r2".to_string()))
-                && r.get("ip") == Some(&AnswerValue::String("192.0.2.1".to_string()))
+            r.get("node") == Some(&AnswerValue::from("r2"))
+                && r.get("ip") == Some(&AnswerValue::from("192.0.2.1"))
         }));
 
         let dup_owners = IpOwnersQuestion::new()
@@ -1431,7 +1290,7 @@ mod tests {
         assert_eq!(unique.len(), 1);
         assert_eq!(
             unique.rows()[0].get("ip"),
-            Some(&AnswerValue::String("198.51.100.1".to_string()))
+            Some(&AnswerValue::from("198.51.100.1"))
         );
         assert_eq!(
             unique.rows()[0].get("owner_count"),
@@ -1441,176 +1300,144 @@ mod tests {
 
     #[test]
     fn lpm_routes_and_differential_routes_work_end_to_end() {
-        let mut r1_base = make_model("r1");
-        r1_base.interfaces.insert(
-            "Ethernet1".to_string(),
-            make_interface("Ethernet1", "192.0.2.1/30"),
-        );
-        r1_base.routing.static_routes.push(StaticRoute {
-            vrf: DEFAULT_VRF.to_string(),
-            prefix: "203.0.113.0/24".parse().expect("p"),
-            next_hop: StaticRouteNextHop::Ip {
-                address: IpAddr::V4(Ipv4Addr::new(192, 0, 2, 2)),
-            },
-            admin_distance: None,
-            tag: None,
-            track_id: None,
-            as_path: Vec::new(),
-            color: None,
-            color2: None,
-            no_resolve: false,
-        });
+        let mut r1_base = cfg("r1");
+        add_v4_iface(&mut r1_base, "Ethernet1", "192.0.2.1/30");
+        push_static_ip(&mut r1_base, "203.0.113.0/24", "192.0.2.2");
 
         let mut r1_cand = r1_base.clone();
-        r1_cand.routing.static_routes.push(StaticRoute {
-            vrf: DEFAULT_VRF.to_string(),
-            prefix: "203.0.113.128/25".parse().expect("p25"),
-            next_hop: StaticRouteNextHop::Discard,
-            admin_distance: None,
-            tag: Some(42),
-            track_id: None,
-            as_path: Vec::new(),
-            color: None,
-            color2: None,
-            no_resolve: false,
-        });
+        let mut sr = static_route("203.0.113.128/25", StaticRouteNextHop::Discard);
+        sr.tag = Some(42);
+        r1_cand.routing.static_routes.push(sr);
 
-        let base_snap = NetworkSnapshot::new().with_device("r1", make_device(r1_base));
-        let cand_snap = NetworkSnapshot::new().with_device("r1", make_device(r1_cand));
-        let base_dp = Dataplane::from_snapshot(&base_snap);
-        let cand_dp = Dataplane::from_snapshot(&cand_snap);
+        let base_dp = Dataplane::from_snapshot(
+            &NetworkSnapshot::new().with_device("r1", NeutralDeviceConfig::from_model(r1_base)),
+        );
+        let cand_dp = Dataplane::from_snapshot(
+            &NetworkSnapshot::new().with_device("r1", NeutralDeviceConfig::from_model(r1_cand)),
+        );
 
-        // LPM lookup on cand_dp matches more-specific /25 discard route.
-        let lpm = LpmRoutesQuestion::new(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 200)))
+        let lpm = LpmRoutesQuestion::new(v4_ip("203.0.113.200"))
             .with_nodes(vec!["r1".to_string()])
             .with_vrfs(vec![DEFAULT_VRF.to_string()])
             .execute(&cand_dp);
         assert_eq!(lpm.len(), 1);
         assert_eq!(
             lpm.rows()[0].get("network"),
-            Some(&AnswerValue::String("203.0.113.128/25".to_string()))
+            Some(&AnswerValue::from("203.0.113.128/25"))
         );
         assert_eq!(
             lpm.rows()[0].get("next_hop_type"),
-            Some(&AnswerValue::String("discard".to_string()))
+            Some(&AnswerValue::from("discard"))
         );
 
-        // Differential routes detects the added /25 route.
         let diff = DifferentialRoutesQuestion::new()
             .with_nodes(vec!["r1".to_string()])
             .execute(&cand_dp, &base_dp);
         assert_eq!(diff.len(), 1);
         assert_eq!(
             diff.rows()[0].get("entry_presence"),
-            Some(&AnswerValue::String("Only in Snapshot".to_string()))
+            Some(&AnswerValue::from("Only in Snapshot"))
         );
         assert_eq!(
             diff.rows()[0].get("network"),
-            Some(&AnswerValue::String("203.0.113.128/25".to_string()))
+            Some(&AnswerValue::from("203.0.113.128/25"))
         );
         assert_eq!(
             diff.rows()[0].get("snapshot_tag"),
             Some(&AnswerValue::Int(42))
         );
 
-        // Reverse direction reports Only in Reference.
         let rev = DifferentialRoutesQuestion::new()
             .with_protocols(vec![RouteProtocol::Static])
             .execute(&base_dp, &cand_dp);
         assert_eq!(rev.len(), 1);
         assert_eq!(
             rev.rows()[0].get("entry_presence"),
-            Some(&AnswerValue::String("Only in Reference".to_string()))
+            Some(&AnswerValue::from("Only in Reference"))
         );
     }
 
     #[test]
     fn bgp_rib_includes_best_and_backup_routes() {
-        // r1 peers with r2 (LP 200) and r3 (LP 100), both advertising 203.0.113.0/24.
-        let mut r1 = make_model("r1");
-        r1.interfaces.insert(
-            "Ethernet1".to_string(),
-            make_interface("Ethernet1", "192.0.2.1/30"),
-        );
-        r1.interfaces.insert(
-            "Ethernet2".to_string(),
-            make_interface("Ethernet2", "192.0.2.5/30"),
-        );
+        let mut r1 = cfg("r1");
+        add_v4_iface(&mut r1, "Ethernet1", "192.0.2.1/30");
+        add_v4_iface(&mut r1, "Ethernet2", "192.0.2.5/30");
         let mut stmt_lp = RoutePolicyStatement::new(RoutePolicyAction::Permit);
         stmt_lp.sequence = Some(10);
         stmt_lp.set_local_preference = Some(200);
-        let lp_high = RoutePolicy {
-            name: "LP_HIGH".to_string(),
-            statements: vec![stmt_lp],
-        };
-        r1.policy_mut()
-            .route_policies
-            .insert("LP_HIGH".to_string(), lp_high);
+        r1.policy_mut().route_policies.insert(
+            "LP_HIGH".to_string(),
+            RoutePolicy {
+                name: "LP_HIGH".to_string(),
+                statements: vec![stmt_lp],
+            },
+        );
         let mut bgp1 = BgpProcess::new(65001);
         bgp1.router_id = Some(Ipv4Addr::new(198, 51, 100, 1));
-        let mut n2 = BgpNeighbor::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 2)));
-        n2.remote_as = Some(65002);
-        n2.import_policy = Some("LP_HIGH".to_string());
-        let mut n3 = BgpNeighbor::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 6)));
-        n3.remote_as = Some(65003);
-        bgp1.neighbors.insert(n2.peer_ip, n2);
-        bgp1.neighbors.insert(n3.peer_ip, n3);
+        for (peer, ras, imp) in [
+            ("192.0.2.2", 65002, Some("LP_HIGH")),
+            ("192.0.2.6", 65003, None),
+        ] {
+            let mut n = BgpNeighbor::new(v4_ip(peer));
+            n.remote_as = Some(ras);
+            n.import_policy = imp.map(str::to_string);
+            bgp1.neighbors.insert(n.peer_ip, n);
+        }
         r1.routing.bgp_processes.push(bgp1);
 
-        let mut r2 = make_model("r2");
-        r2.interfaces.insert(
-            "Ethernet1".to_string(),
-            make_interface("Ethernet1", "192.0.2.2/30"),
-        );
-        r2.interfaces.insert(
-            "Loopback0".to_string(),
-            make_interface("Loopback0", "203.0.113.1/24"),
-        );
-        let mut bgp2 = BgpProcess::new(65002);
-        bgp2.router_id = Some(Ipv4Addr::new(198, 51, 100, 2));
-        bgp2.networks.push("203.0.113.0/24".parse().expect("net"));
-        let mut n1_from_2 = BgpNeighbor::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)));
-        n1_from_2.remote_as = Some(65001);
-        bgp2.neighbors.insert(n1_from_2.peer_ip, n1_from_2);
-        r2.routing.bgp_processes.push(bgp2);
+        let make_adv = |name: &str, eth: &str, lo: &str, asn: u32, rid: u8, peer: &str| {
+            let mut m = cfg(name);
+            add_v4_iface(&mut m, "Ethernet1", eth);
+            add_v4_iface(&mut m, "Loopback0", lo);
+            let mut bgp = BgpProcess::new(asn);
+            bgp.router_id = Some(Ipv4Addr::new(198, 51, 100, rid));
+            bgp.networks.push(ip_pfx("203.0.113.0/24"));
+            let mut n = BgpNeighbor::new(v4_ip(peer));
+            n.remote_as = Some(65001);
+            bgp.neighbors.insert(n.peer_ip, n);
+            m.routing.bgp_processes.push(bgp);
+            NeutralDeviceConfig::from_model(m)
+        };
 
-        let mut r3 = make_model("r3");
-        r3.interfaces.insert(
-            "Ethernet1".to_string(),
-            make_interface("Ethernet1", "192.0.2.6/30"),
+        let dp = Dataplane::from_snapshot(
+            &NetworkSnapshot::new()
+                .with_device("r1", NeutralDeviceConfig::from_model(r1))
+                .with_device(
+                    "r2",
+                    make_adv(
+                        "r2",
+                        "192.0.2.2/30",
+                        "203.0.113.1/24",
+                        65002,
+                        2,
+                        "192.0.2.1",
+                    ),
+                )
+                .with_device(
+                    "r3",
+                    make_adv(
+                        "r3",
+                        "192.0.2.6/30",
+                        "203.0.113.2/24",
+                        65003,
+                        3,
+                        "192.0.2.5",
+                    ),
+                ),
         );
-        r3.interfaces.insert(
-            "Loopback0".to_string(),
-            make_interface("Loopback0", "203.0.113.2/24"),
-        );
-        let mut bgp3 = BgpProcess::new(65003);
-        bgp3.router_id = Some(Ipv4Addr::new(198, 51, 100, 3));
-        bgp3.networks.push("203.0.113.0/24".parse().expect("net"));
-        let mut n1_from_3 = BgpNeighbor::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 5)));
-        n1_from_3.remote_as = Some(65001);
-        bgp3.neighbors.insert(n1_from_3.peer_ip, n1_from_3);
-        r3.routing.bgp_processes.push(bgp3);
 
-        let snap = NetworkSnapshot::new()
-            .with_device("r1", make_device(r1))
-            .with_device("r2", make_device(r2))
-            .with_device("r3", make_device(r3));
-        let dp = Dataplane::from_snapshot(&snap);
-
-        let target: IpPrefix = "203.0.113.0/24".parse().expect("p");
+        let target = ip_pfx("203.0.113.0/24");
         let full_rib = BgpRibQuestion::new()
             .with_nodes(vec!["r1".to_string()])
             .with_prefix(target)
             .execute(&dp);
         assert_eq!(full_rib.len(), 2, "expected 1 BEST + 1 BACKUP route");
-        assert!(full_rib.rows().iter().any(|r| {
-            r.get("status") == Some(&AnswerValue::String("BEST".to_string()))
-                && r.get("local_preference") == Some(&AnswerValue::Int(200))
-        }));
-        assert!(full_rib.rows().iter().any(|r| {
-            r.get("status") == Some(&AnswerValue::String("BACKUP".to_string()))
-                && r.get("local_preference") == Some(&AnswerValue::Int(100))
-        }));
+        for (status, lp) in [("BEST", 200), ("BACKUP", 100)] {
+            assert!(full_rib.rows().iter().any(|r| {
+                r.get("status") == Some(&AnswerValue::from(status))
+                    && r.get("local_preference") == Some(&AnswerValue::Int(lp))
+            }));
+        }
 
         let best_only = BgpRibQuestion::new()
             .with_nodes(vec!["r1".to_string()])
@@ -1622,49 +1449,45 @@ mod tests {
 
     #[test]
     fn test_route_policies_evaluates_permit_mutations_and_deny() {
-        let mut r1 = make_model("r1");
-        let pl = PrefixList {
-            name: "ALLOWED".to_string(),
-            entries: vec![PrefixListEntry {
-                sequence: Some(10),
-                action: AclAction::Permit,
-                prefix: IpPrefix::V4(
-                    Ipv4Prefix::new(Ipv4Addr::new(198, 51, 100, 0), 24).expect("p"),
-                ),
-                min_prefix_len: None,
-                max_prefix_len: Some(28),
-            }],
-        };
-        r1.policy_mut()
-            .prefix_lists
-            .insert("ALLOWED".to_string(), pl);
-
+        let mut r1 = cfg("r1");
+        r1.policy_mut().prefix_lists.insert(
+            "ALLOWED".to_string(),
+            PrefixList {
+                name: "ALLOWED".to_string(),
+                entries: vec![PrefixListEntry {
+                    sequence: Some(10),
+                    action: AclAction::Permit,
+                    prefix: ip_pfx("198.51.100.0/24"),
+                    min_prefix_len: None,
+                    max_prefix_len: Some(28),
+                }],
+            },
+        );
         let mut stmt = RoutePolicyStatement::new(RoutePolicyAction::Permit);
         stmt.sequence = Some(10);
         stmt.match_prefix_lists = vec!["ALLOWED".to_string()];
         stmt.set_local_preference = Some(250);
         stmt.set_communities = vec!["65001:100".to_string()];
         stmt.set_tag = Some(77);
-        let pol = RoutePolicy {
-            name: "INBOUND".to_string(),
-            statements: vec![stmt],
-        };
-        r1.policy_mut()
-            .route_policies
-            .insert("INBOUND".to_string(), pol);
+        r1.policy_mut().route_policies.insert(
+            "INBOUND".to_string(),
+            RoutePolicy {
+                name: "INBOUND".to_string(),
+                statements: vec![stmt],
+            },
+        );
+        let snap = NetworkSnapshot::new().with_device("r1", NeutralDeviceConfig::from_model(r1));
 
-        let snap = NetworkSnapshot::new().with_device("r1", make_device(r1));
-
-        let permitted_ctx = RoutePolicyContext::new("198.51.100.0/25".parse().expect("p"));
-        let res_permit = TestRoutePoliciesQuestion::new(permitted_ctx)
-            .with_nodes(vec!["r1".to_string()])
-            .with_policies(vec!["INBOUND".to_string()])
-            .with_direction(RoutePolicyDirection::In)
-            .execute(&snap);
+        let res_permit =
+            TestRoutePoliciesQuestion::new(RoutePolicyContext::new(ip_pfx("198.51.100.0/25")))
+                .with_nodes(vec!["r1".to_string()])
+                .with_policies(vec!["INBOUND".to_string()])
+                .with_direction(RoutePolicyDirection::In)
+                .execute(&snap);
         assert_eq!(res_permit.len(), 1);
         assert_eq!(
             res_permit.rows()[0].get("action"),
-            Some(&AnswerValue::String("PERMIT".to_string()))
+            Some(&AnswerValue::from("PERMIT"))
         );
         assert_eq!(
             res_permit.rows()[0].get("output_local_preference"),
@@ -1675,14 +1498,14 @@ mod tests {
             Some(&AnswerValue::Int(77))
         );
 
-        let denied_ctx = RoutePolicyContext::new("203.0.113.0/24".parse().expect("p"));
-        let res_deny = TestRoutePoliciesQuestion::new(denied_ctx)
-            .with_direction(RoutePolicyDirection::Out)
-            .execute(&snap);
+        let res_deny =
+            TestRoutePoliciesQuestion::new(RoutePolicyContext::new(ip_pfx("203.0.113.0/24")))
+                .with_direction(RoutePolicyDirection::Out)
+                .execute(&snap);
         assert_eq!(res_deny.len(), 1);
         assert_eq!(
             res_deny.rows()[0].get("action"),
-            Some(&AnswerValue::String("DENY".to_string()))
+            Some(&AnswerValue::from("DENY"))
         );
         assert_eq!(
             res_deny.rows()[0].get("output_local_preference"),

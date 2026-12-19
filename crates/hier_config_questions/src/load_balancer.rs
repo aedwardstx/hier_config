@@ -10,99 +10,53 @@ use hier_config_dataplane::{
     healthy_pool_members,
 };
 
-use crate::answer::{AnswerTable, AnswerValue};
+use crate::answer::AnswerValue;
 use crate::assertions::AssertionResult;
 use crate::dsl::{filtered_devices, format_snat_mode};
 use crate::questions::disposition_name;
 
-/// Batfish-analogous question reporting configured virtual servers (VIPs),
-/// their target pools, SNAT mode, and live healthy backend members.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct VirtualServersQuestion {
-    /// Optional device name filter (empty inspects all devices).
-    pub nodes: Vec<String>,
-    /// Optional VIP address filter (empty inspects all VIPs).
-    pub vips: Vec<IpAddr>,
-}
-
-impl_question_builders!(VirtualServersQuestion {
-    new_default,
-    set nodes: Vec<String> => with_nodes,
-    set vips: Vec<IpAddr> => with_vips,
-});
-
-impl VirtualServersQuestion {
-    /// Executes the virtual-servers configuration query over `dataplane` and
-    /// returns a deterministic [`AnswerTable`].
-    #[must_use]
-    pub fn execute(&self, dataplane: &Dataplane) -> AnswerTable {
-        let columns = answer_columns! {
-            "node": Str, "vrf": Str, "virtual_server": Str, "vip": Str,
-            "vip_port": Int, "protocol": Int, "pool": Str, "algorithm": Str,
-            "snat": Str, "enabled": Bool, "total_members": Int,
-            "healthy_members": Int, "active_backends": List, "health_monitor": Str,
-            "source_filter_acl": Str,
-        };
-
+define_table_question! {
+    /// Batfish-analogous question reporting configured virtual servers (VIPs),
+    /// their target pools, SNAT mode, and live healthy backend members.
+    pub struct VirtualServersQuestion {
+        /// Optional device name filter (empty inspects all devices).
+        nodes: Vec<String> => set with_nodes,
+        /// Optional VIP address filter (empty inspects all VIPs).
+        vips: Vec<IpAddr> => set with_vips,
+    }
+    table = "virtual_servers",
+    input(self, dataplane: &Dataplane),
+    columns = {
+        "node": Str, "vrf": Str, "virtual_server": Str, "vip": Str,
+        "vip_port": Int, "protocol": Int, "pool": Str, "algorithm": Str,
+        "snat": Str, "enabled": Bool, "total_members": Int,
+        "healthy_members": Int, "active_backends": List, "health_monitor": Str,
+        "source_filter_acl": Str,
+    },
+    rows(rows) {
         let empty_ribs = BTreeMap::new();
-        let mut rows = Vec::new();
-
         for (device_name, device) in filtered_devices(dataplane.snapshot(), &self.nodes) {
             let device_ribs = dataplane.device_ribs(device_name).unwrap_or(&empty_ribs);
-
-            for vs in device
-                .neutral
-                .virtual_servers()
-                .into_iter()
-                .flat_map(BTreeMap::values)
-            {
-                if !self.vips.is_empty() && !self.vips.contains(&vs.vip) {
-                    continue;
-                }
+            for vs in device.neutral.virtual_servers().into_iter().flat_map(BTreeMap::values) {
+                if !self.vips.is_empty() && !self.vips.contains(&vs.vip) { continue; }
                 let pool = device.neutral.lb_pools().and_then(|m| m.get(&vs.pool_name));
-                let total_members = pool.map_or(0u64, |p| p.members.len() as u64);
-                let healthy = healthy_pool_members(
-                    &device.neutral,
-                    device_ribs,
-                    dataplane.tracks(),
-                    &vs.pool_name,
-                );
-                let healthy_count = healthy.len() as u64;
-                let active_backends = AnswerValue::List(
-                    healthy
-                        .iter()
-                        .map(|m| AnswerValue::String(format!("{}:{}", m.address, m.port)))
-                        .collect(),
-                );
-                let algorithm = pool.map_or(AnswerValue::Null, |p| {
-                    AnswerValue::String(p.algorithm.as_str().to_string())
-                });
-                let health_monitor = pool
-                    .and_then(|p| p.health_monitor.as_ref())
-                    .map_or(AnswerValue::Null, |m| AnswerValue::String(m.clone()));
-                let vip_port = vs
-                    .vip_port
-                    .map_or(AnswerValue::Null, |p| AnswerValue::UInt(u64::from(p)));
-                let protocol = vs
-                    .protocol
-                    .map_or(AnswerValue::Null, |p| AnswerValue::UInt(u64::from(p)));
-
+                let healthy = healthy_pool_members(&device.neutral, device_ribs, dataplane.tracks(), &vs.pool_name);
                 rows.push(answer_row! {
                     "node" => device_name.as_str(), "vrf" => vs.vrf.as_str(),
-                    "virtual_server" => vs.name.as_str(),
-                    "vip" => vs.vip.to_string(), "vip_port" => vip_port,
-                    "protocol" => protocol, "pool" => vs.pool_name.as_str(),
-                    "algorithm" => algorithm, "snat" => format_snat_mode(vs.snat),
-                    "enabled" => vs.enabled, "total_members" => total_members,
-                    "healthy_members" => healthy_count,
-                    "active_backends" => active_backends,
-                    "health_monitor" => health_monitor,
+                    "virtual_server" => vs.name.as_str(), "vip" => vs.vip.to_string(),
+                    "vip_port" => vs.vip_port.map_or(AnswerValue::Null, |p| AnswerValue::UInt(u64::from(p))),
+                    "protocol" => vs.protocol.map_or(AnswerValue::Null, |p| AnswerValue::UInt(u64::from(p))),
+                    "pool" => vs.pool_name.as_str(),
+                    "algorithm" => pool.map_or(AnswerValue::Null, |p| AnswerValue::String(p.algorithm.as_str().to_string())),
+                    "snat" => format_snat_mode(vs.snat), "enabled" => vs.enabled,
+                    "total_members" => pool.map_or(0u64, |p| p.members.len() as u64),
+                    "healthy_members" => healthy.len() as u64,
+                    "active_backends" => crate::dsl::str_list(healthy.iter().map(|m| format!("{}:{}", m.address, m.port))),
+                    "health_monitor" => pool.and_then(|p| p.health_monitor.as_ref()).map_or(AnswerValue::Null, |m| AnswerValue::String(m.clone())),
                     "source_filter_acl" => vs.source_filter_acl.clone(),
                 });
             }
         }
-
-        AnswerTable::new("virtual_servers", columns).with_rows(rows)
     }
 }
 
@@ -189,70 +143,41 @@ pub fn assert_vip_reaches_backends(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::{add_v4_iface, cfg, tcp_flow, v4_ip, v4_pfx};
     use hier_config_dataplane::{TcpFlags, TrackEvaluator};
-    use hier_config_ir::SnatMode;
     use hier_config_ir::{
-        Ipv4Prefix, LbAlgorithm, LoadBalancerPool, NeutralConfig, NeutralDeviceConfig,
-        NeutralInterface, PoolMember, TrackKind, TrackObject, VirtualServer,
+        LbAlgorithm, LoadBalancerPool, NeutralDeviceConfig, PoolMember, SnatMode, TrackKind,
+        TrackObject, VirtualServer,
     };
     use hier_config_topology::{HostEndpoint, NetworkSnapshot};
     use std::net::Ipv4Addr;
 
     fn sample_lb_snapshot() -> NetworkSnapshot {
-        let mut lb = NeutralConfig::new();
-        lb.system.hostname = Some("lb1".to_string());
-
-        let mut ext = NeutralInterface::new("Ethernet1");
-        ext.l3_mut()
-            .ipv4_addresses
-            .push(Ipv4Prefix::new(Ipv4Addr::new(203, 0, 113, 1), 24).expect("prefix"));
-        lb.interfaces.insert(ext.name.clone(), ext);
-
-        let mut int = NeutralInterface::new("Ethernet2");
-        int.l3_mut()
-            .ipv4_addresses
-            .push(Ipv4Prefix::new(Ipv4Addr::new(198, 51, 100, 1), 24).expect("prefix"));
-        lb.interfaces.insert(int.name.clone(), int);
-
-        lb.routing.track_objects.insert(
-            1,
-            TrackObject {
-                id: 1,
-                kind: TrackKind::IpSlaReachability {
-                    sla_id: 1,
-                    target: Some(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 11))),
-                },
-                default_up: true,
-            },
-        );
-        lb.routing.track_objects.insert(
-            2,
-            TrackObject {
-                id: 2,
-                kind: TrackKind::IpSlaReachability {
-                    sla_id: 2,
-                    target: Some(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 12))),
-                },
-                default_up: true,
-            },
-        );
+        let mut lb = cfg("lb1");
+        add_v4_iface(&mut lb, "Ethernet1", "203.0.113.1/24");
+        add_v4_iface(&mut lb, "Ethernet2", "198.51.100.1/24");
 
         let mut pool = LoadBalancerPool::new("web-pool");
         pool.algorithm = LbAlgorithm::LeastConnections;
         pool.health_monitor = Some("http".to_string());
-        pool.members.push(
-            PoolMember::new(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 11)), 8080).with_track_id(1),
-        );
-        pool.members.push(
-            PoolMember::new(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 12)), 8080).with_track_id(2),
-        );
+        for (id, ip) in [(1_u32, "198.51.100.11"), (2, "198.51.100.12")] {
+            lb.routing.track_objects.insert(
+                id,
+                TrackObject {
+                    id,
+                    kind: TrackKind::IpSlaReachability {
+                        sla_id: id,
+                        target: Some(v4_ip(ip)),
+                    },
+                    default_up: true,
+                },
+            );
+            pool.members
+                .push(PoolMember::new(v4_ip(ip), 8080).with_track_id(id));
+        }
         lb.services_mut().lb_pools.insert(pool.name.clone(), pool);
 
-        let mut vs = VirtualServer::new(
-            "web-vip",
-            IpAddr::V4(Ipv4Addr::new(203, 0, 113, 10)),
-            "web-pool",
-        );
+        let mut vs = VirtualServer::new("web-vip", v4_ip("203.0.113.10"), "web-pool");
         vs.vip_port = Some(443);
         vs.protocol = Some(6);
         vs.snat = SnatMode::Automap;
@@ -260,20 +185,18 @@ mod tests {
             .virtual_servers
             .insert(vs.name.clone(), vs);
 
-        let mut srv1 = HostEndpoint::new("srv1", "eth0");
-        srv1.ipv4_addresses
-            .push(Ipv4Prefix::new(Ipv4Addr::new(198, 51, 100, 11), 24).expect("prefix"));
-        srv1.gateway_ipv4 = Some(Ipv4Addr::new(198, 51, 100, 1));
-
-        let mut srv2 = HostEndpoint::new("srv2", "eth0");
-        srv2.ipv4_addresses
-            .push(Ipv4Prefix::new(Ipv4Addr::new(198, 51, 100, 12), 24).expect("prefix"));
-        srv2.gateway_ipv4 = Some(Ipv4Addr::new(198, 51, 100, 1));
-
         NetworkSnapshot::new()
             .with_device("lb1", NeutralDeviceConfig::from_model(lb))
-            .with_host(srv1)
-            .with_host(srv2)
+            .with_host(
+                HostEndpoint::new("srv1", "eth0")
+                    .with_ipv4(v4_pfx("198.51.100.11/24"))
+                    .with_gateway_ipv4(Ipv4Addr::new(198, 51, 100, 1)),
+            )
+            .with_host(
+                HostEndpoint::new("srv2", "eth0")
+                    .with_ipv4(v4_pfx("198.51.100.12/24"))
+                    .with_gateway_ipv4(Ipv4Addr::new(198, 51, 100, 1)),
+            )
     }
 
     #[test]
@@ -283,7 +206,7 @@ mod tests {
 
         let table = VirtualServersQuestion::new()
             .with_nodes(vec!["lb1".to_string()])
-            .with_vips(vec![IpAddr::V4(Ipv4Addr::new(203, 0, 113, 10))])
+            .with_vips(vec![v4_ip("203.0.113.10")])
             .execute(&dp);
         assert_eq!(table.len(), 1);
         let row = &table.rows()[0];
@@ -298,47 +221,21 @@ mod tests {
         assert_eq!(row.get("total_members"), Some(&AnswerValue::UInt(2)));
         assert_eq!(row.get("healthy_members"), Some(&AnswerValue::UInt(2)));
 
-        let flow = Flow {
-            src_ip: IpAddr::V4(Ipv4Addr::new(192, 0, 2, 50)),
-            dst_ip: IpAddr::V4(Ipv4Addr::new(203, 0, 113, 10)),
-            ip_protocol: 6,
-            src_port: 50000,
-            dst_port: 443,
-            icmp_type: 0,
-            icmp_code: 0,
-            tcp_flags: TcpFlags::NONE,
-        };
-        let b1 = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 11));
-        let b2 = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 12));
-        let pass = assert_vip_reaches_backends(
-            &dp,
-            &StartLocation::interface("lb1", "Ethernet1"),
-            flow,
-            &[b1, b2],
-        );
+        let flow = tcp_flow("192.0.2.50", "203.0.113.10", 50000, 443, TcpFlags::NONE);
+        let (b1, b2) = (v4_ip("198.51.100.11"), v4_ip("198.51.100.12"));
+        let start = StartLocation::interface("lb1", "Ethernet1");
+        let pass = assert_vip_reaches_backends(&dp, &start, flow, &[b1, b2]);
         assert!(pass.is_passed(), "{pass}");
 
-        // Mark backend 2 unhealthy via TrackEvaluator override.
         let tracks = TrackEvaluator::new().with_override(2, false);
         let dp_degraded = Dataplane::from_snapshot_with_tracks(&snapshot, &tracks);
-        let degraded_table = VirtualServersQuestion::new().execute(&dp_degraded);
         assert_eq!(
-            degraded_table.rows()[0].get("healthy_members"),
+            VirtualServersQuestion::new().execute(&dp_degraded).rows()[0].get("healthy_members"),
             Some(&AnswerValue::UInt(1))
         );
-        let fail = assert_vip_reaches_backends(
-            &dp_degraded,
-            &StartLocation::interface("lb1", "Ethernet1"),
-            flow,
-            &[b1, b2],
-        );
+        let fail = assert_vip_reaches_backends(&dp_degraded, &start, flow, &[b1, b2]);
         assert!(fail.is_failed(), "{fail}");
-        let pass_b1 = assert_vip_reaches_backends(
-            &dp_degraded,
-            &StartLocation::interface("lb1", "Ethernet1"),
-            flow,
-            &[b1],
-        );
+        let pass_b1 = assert_vip_reaches_backends(&dp_degraded, &start, flow, &[b1]);
         assert!(pass_b1.is_passed(), "{pass_b1}");
     }
 }

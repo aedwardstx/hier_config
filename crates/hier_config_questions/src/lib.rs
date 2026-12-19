@@ -6,6 +6,8 @@
 
 #[macro_use]
 mod dsl;
+#[cfg(test)]
+mod test_support;
 
 pub mod analysis_questions;
 pub mod answer;

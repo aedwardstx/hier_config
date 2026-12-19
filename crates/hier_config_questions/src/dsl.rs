@@ -5,10 +5,10 @@ use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 
 use hier_config_core::Platform;
-use hier_config_dataplane::{Flow, StartLocation, SymbolicBgpRoute, Trace};
+use hier_config_dataplane::{Flow, RouteProtocol, StartLocation, SymbolicBgpRoute, Trace};
 use hier_config_ir::{
-    AclAction, BgpOrigin, DEFAULT_VRF, InterfaceConfig, NeutralDeviceConfig, RoutePolicyAction,
-    SnatMode,
+    AclAction, BgpNeighbor, BgpOrigin, BgpProcess, DEFAULT_VRF, InterfaceConfig,
+    NeutralDeviceConfig, RoutePolicyAction, SecretValue, SnatMode, StructureKind,
 };
 use hier_config_topology::NetworkSnapshot;
 
@@ -145,6 +145,170 @@ macro_rules! impl_question_builders {
     };
 }
 
+/// Defines a `Default`-constructible `*Question` struct together with `new()` and `with_*()` builders.
+macro_rules! define_question {
+    (
+        $(#[$meta:meta])*
+        pub struct $name:ident (nodes);
+    ) => {
+        define_question! {
+            $(#[$meta])*
+            pub struct $name {
+                /// Optional device name filter.
+                nodes: Vec<String> => set with_nodes,
+            }
+        }
+    };
+    (
+        $(#[$meta:meta])*
+        pub struct $name:ident {
+            $(
+                $(#[$fmeta:meta])*
+                $field:ident : $ty:ty => $kind:ident $(($inner:ty))? $method:ident
+            ),* $(,)?
+        }
+    ) => {
+        $(#[$meta])*
+        #[derive(Debug, Clone, Default, PartialEq, Eq)]
+        pub struct $name {
+            $(
+                $(#[$fmeta])*
+                pub $field: $ty,
+            )*
+        }
+
+        impl $name {
+            /// Creates a new instance with default parameters.
+            #[must_use]
+            pub fn new() -> Self {
+                Self::default()
+            }
+            $(
+                define_question!(@method $kind $(($inner))? $field : $ty => $method);
+            )*
+        }
+    };
+    (@method set $field:ident : $ty:ty => $method:ident) => {
+        /// Sets the corresponding question parameter.
+        #[must_use]
+        pub fn $method(mut self, value: $ty) -> Self {
+            self.$field = value;
+            self
+        }
+    };
+    (@method const_set $field:ident : $ty:ty => $method:ident) => {
+        /// Sets the corresponding question parameter.
+        #[must_use]
+        pub const fn $method(mut self, value: $ty) -> Self {
+            self.$field = value;
+            self
+        }
+    };
+    (@method const_some ($inner:ty) $field:ident : $ty:ty => $method:ident) => {
+        /// Sets the corresponding optional question parameter.
+        #[must_use]
+        pub const fn $method(mut self, value: $inner) -> Self {
+            self.$field = Some(value);
+            self
+        }
+    };
+    (@method some_into $field:ident : $ty:ty => $method:ident) => {
+        /// Sets the corresponding optional question parameter.
+        #[must_use]
+        pub fn $method(mut self, value: impl Into<String>) -> Self {
+            self.$field = Some(value.into());
+            self
+        }
+    };
+    (@method push ($inner:ty) $field:ident : $ty:ty => $method:ident) => {
+        /// Appends a value to the corresponding question parameter list.
+        #[must_use]
+        pub fn $method(mut self, value: $inner) -> Self {
+            self.$field.push(value);
+            self
+        }
+    };
+}
+
+/// Defines a `Default`-constructible `*Question` struct together with its
+/// `execute(&self, input) -> AnswerTable` method, table name, and column schema.
+macro_rules! define_table_question {
+    (
+        $(#[$meta:meta])*
+        pub struct $name:ident (nodes);
+        table = $table:literal,
+        input($self:ident, $inp:ident : $inp_ty:ty),
+        columns = { $( $col:literal : $cty:ident ),* $(,)? },
+        rows($rows:ident) $body:block
+    ) => {
+        define_question! {
+            $(#[$meta])*
+            pub struct $name(nodes);
+        }
+        impl $name {
+            /// Executes this question and returns a deterministically sorted [`AnswerTable`].
+            #[must_use]
+            pub fn execute(&$self, $inp: $inp_ty) -> $crate::answer::AnswerTable {
+                let mut $rows = Vec::new();
+                $body
+                $crate::answer::AnswerTable::new($table, answer_columns! { $( $col: $cty ),* })
+                    .with_rows($rows)
+            }
+        }
+    };
+    (
+        $(#[$meta:meta])*
+        pub struct $name:ident {
+            $(
+                $(#[$fmeta:meta])*
+                $field:ident : $ty:ty => $kind:ident $(($inner:ty))? $method:ident
+            ),* $(,)?
+        }
+        table = $table:literal,
+        input($self:ident, $inp:ident : $inp_ty:ty),
+        columns = { $( $col:literal : $cty:ident ),* $(,)? },
+        rows($rows:ident) $body:block
+    ) => {
+        define_question! {
+            $(#[$meta])*
+            pub struct $name {
+                $( $(#[$fmeta])* $field: $ty => $kind $(($inner))? $method, )*
+            }
+        }
+        impl $name {
+            /// Executes this question and returns a deterministically sorted [`AnswerTable`].
+            #[must_use]
+            pub fn execute(&$self, $inp: $inp_ty) -> $crate::answer::AnswerTable {
+                let mut $rows = Vec::new();
+                $body
+                $crate::answer::AnswerTable::new($table, answer_columns! { $( $col: $cty ),* })
+                    .with_rows($rows)
+            }
+        }
+    };
+}
+
+/// Implements `pub const fn as_str(self) -> &'static str` and `std::fmt::Display`
+/// for a `Copy` enum whose variants map to static string labels.
+macro_rules! impl_str_enum {
+    ( $ty:ident { $( $variant:ident => $label:literal ),* $(,)? } ) => {
+        impl $ty {
+            /// Returns the canonical string identifier for this variant.
+            #[must_use]
+            pub const fn as_str(self) -> &'static str {
+                match self {
+                    $( Self::$variant => $label, )*
+                }
+            }
+        }
+        impl std::fmt::Display for $ty {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str(self.as_str())
+            }
+        }
+    };
+}
+
 /// Returns `true` if `filter` is empty or contains `candidate`.
 #[inline]
 pub(crate) fn matches_filter(filter: &[String], candidate: &str) -> bool {
@@ -203,6 +367,19 @@ pub(crate) fn sort_rows_by_str_cols(rows: &mut [AnswerRow], cols: &[&str]) {
         }
         Ordering::Equal
     });
+}
+
+/// Collects an iterator of string-like items into an [`AnswerValue::List`].
+pub(crate) fn str_list<I, S>(iter: I) -> AnswerValue
+where
+    I: IntoIterator<Item = S>,
+    S: Into<String>,
+{
+    AnswerValue::List(
+        iter.into_iter()
+            .map(|s| AnswerValue::String(s.into()))
+            .collect(),
+    )
 }
 
 /// Formats an optional [`Platform`] as its canonical lowercase serde name (or `"neutral"`).
@@ -373,6 +550,97 @@ pub(crate) fn all_snapshot_start_locations(snapshot: &NetworkSnapshot) -> Vec<St
         ));
     }
     locs.into_iter().collect()
+}
+
+/// Canonical string name for a [`RouteProtocol`].
+pub(crate) const fn route_protocol_name(protocol: RouteProtocol) -> &'static str {
+    match protocol {
+        RouteProtocol::Connected => "connected",
+        RouteProtocol::Static => "static",
+        RouteProtocol::Ospf => "ospf",
+        RouteProtocol::OspfInterArea => "ospf_inter_area",
+        RouteProtocol::OspfE1 => "ospf_e1",
+        RouteProtocol::OspfE2 => "ospf_e2",
+        RouteProtocol::IsisL1 => "isis_l1",
+        RouteProtocol::IsisL2 => "isis_l2",
+        RouteProtocol::EigrpInternal => "eigrp_internal",
+        RouteProtocol::EigrpExternal => "eigrp_external",
+        RouteProtocol::Rip => "rip",
+        RouteProtocol::Ebgp => "ebgp",
+        RouteProtocol::Ibgp => "ibgp",
+        RouteProtocol::EvpnType5 => "evpn_type5",
+    }
+}
+
+/// Canonical string name for a [`StructureKind`].
+pub(crate) const fn structure_kind_name(kind: StructureKind) -> &'static str {
+    match kind {
+        StructureKind::Ipv4Acl => "ipv4_acl",
+        StructureKind::Ipv6Acl => "ipv6_acl",
+        StructureKind::PrefixList => "prefix_list",
+        StructureKind::RoutePolicy => "route_policy",
+        StructureKind::Vrf => "vrf",
+        StructureKind::Vlan => "vlan",
+        StructureKind::Interface => "interface",
+        StructureKind::NetworkObjectGroup => "network_object_group",
+        StructureKind::ServiceObjectGroup => "service_object_group",
+        StructureKind::CommunityList => "community_list",
+        StructureKind::AsPathAccessList => "as_path_access_list",
+        StructureKind::NatPool => "nat_pool",
+        StructureKind::PbrPolicy => "pbr_policy",
+        StructureKind::SecurityZone => "security_zone",
+        StructureKind::FirewallPolicy => "firewall_policy",
+        StructureKind::LbPool => "lb_pool",
+        StructureKind::VirtualServer => "virtual_server",
+        StructureKind::NacUserRole => "nac_user_role",
+        StructureKind::RouteCondition => "route_condition",
+        StructureKind::QosClassMap => "qos_class_map",
+        StructureKind::BfdProfile => "bfd_profile",
+    }
+}
+
+/// Resolves the effective BGP MD5/auth password for `nbr`, falling back to its peer-group.
+pub(crate) fn effective_bgp_password<'a>(
+    bgp: &'a BgpProcess,
+    nbr: &'a BgpNeighbor,
+) -> Option<&'a SecretValue> {
+    nbr.password.as_ref().or_else(|| {
+        nbr.peer_group
+            .as_deref()
+            .and_then(|pg| bgp.peer_groups.get(pg))
+            .and_then(|pg| pg.password.as_ref())
+    })
+}
+
+/// Evaluates `items` in parallel chunks across [`parallel_worker_count`] scoped threads,
+/// concatenating each chunk's returned `Vec<R>`.
+pub(crate) fn parallel_eval_chunks<T, R, E, F>(items: &[T], eval_chunk: F) -> Result<Vec<R>, E>
+where
+    T: Sync,
+    R: Send,
+    E: Send,
+    F: Fn(&[T]) -> Result<Vec<R>, E> + Sync,
+{
+    let workers = parallel_worker_count(items.len());
+    if workers <= 1 {
+        return eval_chunk(items);
+    }
+    let chunk_len = items.len().div_ceil(workers);
+    let eval_ref = &eval_chunk;
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = items
+            .chunks(chunk_len)
+            .map(|chunk| scope.spawn(move || eval_ref(chunk)))
+            .collect();
+        let mut all = Vec::new();
+        for handle in handles {
+            let part = handle
+                .join()
+                .unwrap_or_else(|e| std::panic::resume_unwind(e))?;
+            all.extend(part);
+        }
+        Ok(all)
+    })
 }
 
 /// Computes the worker thread count for batched parallel reachability/loop scans.

@@ -8,17 +8,10 @@ use hier_config_dataplane::{Dataplane, EigrpAdjacency};
 
 use crate::answer::AnswerTable;
 
-/// Batfish-analogous EIGRP edges question returning established directed EIGRP adjacencies.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct EigrpEdgesQuestion {
-    /// Optional device name filter (empty inspects all devices; matches either endpoint).
-    pub nodes: Vec<String>,
+define_question! {
+    /// Batfish-analogous EIGRP edges question returning established directed EIGRP adjacencies.
+    pub struct EigrpEdgesQuestion(nodes);
 }
-
-impl_question_builders!(EigrpEdgesQuestion {
-    new_default,
-    set nodes: Vec<String> => with_nodes,
-});
 
 impl EigrpEdgesQuestion {
     /// Executes the EIGRP edges query over `dataplane` and returns a sorted [`AnswerTable`].

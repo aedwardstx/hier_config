@@ -98,26 +98,27 @@ impl ManagementPostureQuestion {
 
             for vty in &mgmt.access.vty_lines {
                 let has_acl = vty.acl_in_v4.is_some() || vty.acl_in_v6.is_some();
+                let detail = if has_acl {
+                    format!("line {} protected by ACL", vty.name)
+                } else {
+                    format!("line {} has no inbound access-class ACL", vty.name)
+                };
                 push_row(
                     node,
                     "access",
                     "vty_acl",
                     has_acl,
                     if has_acl { "info" } else { "medium" },
-                    if has_acl {
-                        format!("line {} protected by ACL", vty.name)
-                    } else {
-                        format!("line {} has no inbound access-class ACL", vty.name)
-                    },
+                    detail,
                 );
             }
 
-            let http_enabled = mgmt
+            if mgmt
                 .access
                 .apis
                 .iter()
-                .any(|a| a.enabled && a.kind == ManagementApiKind::Http);
-            if http_enabled {
+                .any(|a| a.enabled && a.kind == ManagementApiKind::Http)
+            {
                 push_row(
                     node,
                     "access",
@@ -147,11 +148,11 @@ impl ManagementPostureQuestion {
                 );
             }
             if !snmp.v3_groups.is_empty() {
-                let weak_group = snmp
+                if let Some(g) = snmp
                     .v3_groups
                     .iter()
-                    .find(|g| g.security_level != SnmpV3SecurityLevel::AuthPriv);
-                if let Some(g) = weak_group {
+                    .find(|g| g.security_level != SnmpV3SecurityLevel::AuthPriv)
+                {
                     push_row(
                         node,
                         "observability",
@@ -179,50 +180,50 @@ impl ManagementPostureQuestion {
                 }
             }
 
-            let has_ntp = !mgmt.time_and_naming.ntp_servers.is_empty();
-            push_row(
-                node,
-                "time_and_naming",
-                "ntp_configured",
-                has_ntp,
-                if has_ntp { "info" } else { "medium" },
-                format!(
-                    "{} NTP server(s) configured",
-                    mgmt.time_and_naming.ntp_servers.len()
+            for (domain, check, ok, detail) in [
+                (
+                    "time_and_naming",
+                    "ntp_configured",
+                    !mgmt.time_and_naming.ntp_servers.is_empty(),
+                    format!(
+                        "{} NTP server(s) configured",
+                        mgmt.time_and_naming.ntp_servers.len()
+                    ),
                 ),
-            );
-
-            let has_syslog = !mgmt.observability.syslog_hosts.is_empty();
-            push_row(
-                node,
-                "observability",
-                "syslog_configured",
-                has_syslog,
-                if has_syslog { "info" } else { "medium" },
-                format!(
-                    "{} remote syslog host(s) configured",
-                    mgmt.observability.syslog_hosts.len()
+                (
+                    "observability",
+                    "syslog_configured",
+                    !mgmt.observability.syslog_hosts.is_empty(),
+                    format!(
+                        "{} remote syslog host(s) configured",
+                        mgmt.observability.syslog_hosts.len()
+                    ),
                 ),
-            );
-
-            let has_aaa = !mgmt.aaa.server_groups.is_empty() || !mgmt.aaa.login_lists.is_empty();
-            push_row(
-                node,
-                "aaa",
-                "aaa_configured",
-                has_aaa,
-                if has_aaa { "info" } else { "medium" },
-                format!(
-                    "{} AAA server group(s), {} login list(s)",
-                    mgmt.aaa.server_groups.len(),
-                    mgmt.aaa.login_lists.len()
+                (
+                    "aaa",
+                    "aaa_configured",
+                    !mgmt.aaa.server_groups.is_empty() || !mgmt.aaa.login_lists.is_empty(),
+                    format!(
+                        "{} AAA server group(s), {} login list(s)",
+                        mgmt.aaa.server_groups.len(),
+                        mgmt.aaa.login_lists.len()
+                    ),
                 ),
-            );
+            ] {
+                push_row(
+                    node,
+                    domain,
+                    check,
+                    ok,
+                    if ok { "info" } else { "medium" },
+                    detail,
+                );
+            }
 
-            let has_copp = mgmt.copp.service_policy_in.is_some()
+            if mgmt.copp.service_policy_in.is_some()
                 || mgmt.copp.host_protect_acl_v4.is_some()
-                || mgmt.copp.host_protect_acl_v6.is_some();
-            if has_copp {
+                || mgmt.copp.host_protect_acl_v6.is_some()
+            {
                 push_row(
                     node,
                     "copp",

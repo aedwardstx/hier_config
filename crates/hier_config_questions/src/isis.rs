@@ -58,155 +58,82 @@ impl IsisSessionStatus {
     }
 }
 
-/// Batfish-analogous IS-IS edges question returning established L1/L2 IS-IS adjacencies.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct IsisEdgesQuestion {
-    /// Optional device name filter (empty inspects all devices).
-    pub nodes: Vec<String>,
-}
-
-impl_question_builders!(IsisEdgesQuestion {
-    new_default,
-    set nodes: Vec<String> => with_nodes,
-});
-
-impl IsisEdgesQuestion {
-    /// Executes the IS-IS edges query over `dataplane` and returns a sorted [`AnswerTable`].
-    #[must_use]
-    pub fn execute(&self, dataplane: &Dataplane) -> AnswerTable {
-        let columns = answer_columns! {
-            "node": Str, "vrf": Str, "interface": Str, "ip": Str, "area_id": Str,
-            "system_id": Str, "remote_node": Str, "remote_interface": Str,
-            "remote_ip": Str, "remote_area_id": Str, "remote_system_id": Str,
-            "level": Str, "network_type": Str,
-        };
-
-        let mut rows = Vec::new();
+define_table_question! {
+    /// Batfish-analogous IS-IS edges question returning established L1/L2 IS-IS adjacencies.
+    pub struct IsisEdgesQuestion(nodes);
+    table = "isis_edges",
+    input(self, dataplane: &Dataplane),
+    columns = {
+        "node": Str, "vrf": Str, "interface": Str, "ip": Str, "area_id": Str,
+        "system_id": Str, "remote_node": Str, "remote_interface": Str,
+        "remote_ip": Str, "remote_area_id": Str, "remote_system_id": Str,
+        "level": Str, "network_type": Str,
+    },
+    rows(rows) {
         for adj in dataplane.isis_adjacencies() {
-            if !self.nodes.is_empty() && !self.nodes.iter().any(|n| n == &adj.node) {
-                continue;
-            }
+            if !crate::dsl::matches_filter(&self.nodes, &adj.node) { continue; }
             rows.push(answer_row! {
                 "node" => adj.node.as_str(), "vrf" => adj.vrf.as_str(),
-                "interface" => adj.interface.as_str(),
-                "ip" => adj.ip.map(|ip| ip.to_string()),
-                "area_id" => adj.area_id.as_str(),
-                "system_id" => adj.system_id.as_str(),
+                "interface" => adj.interface.as_str(), "ip" => adj.ip.map(|ip| ip.to_string()),
+                "area_id" => adj.area_id.as_str(), "system_id" => adj.system_id.as_str(),
                 "remote_node" => adj.remote_node.as_str(),
                 "remote_interface" => adj.remote_interface.as_str(),
                 "remote_ip" => adj.remote_ip.map(|ip| ip.to_string()),
                 "remote_area_id" => adj.remote_area_id.as_str(),
                 "remote_system_id" => adj.remote_system_id.as_str(),
-                "level" => adj.level.as_str(),
-                "network_type" => adj.network_type.as_str(),
+                "level" => adj.level.as_str(), "network_type" => adj.network_type.as_str(),
             });
         }
-
-        AnswerTable::new("isis_edges", columns).with_rows(rows)
     }
 }
 
-/// Batfish-analogous IS-IS session compatibility question.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct IsisSessionCompatibilityQuestion {
-    /// Optional device name filter (empty inspects all devices).
-    pub nodes: Vec<String>,
-}
-
-impl_question_builders!(IsisSessionCompatibilityQuestion {
-    new_default,
-    set nodes: Vec<String> => with_nodes,
-});
-
-impl IsisSessionCompatibilityQuestion {
-    /// a deterministic [`AnswerTable`].
-    #[must_use]
-    pub fn execute(&self, dataplane: &Dataplane) -> AnswerTable {
-        let columns = answer_columns! {
-            "node": Str, "vrf": Str, "interface": Str, "area_id": Str, "level": Str,
-            "network_type": Str, "remote_node": Str, "remote_interface": Str,
-            "remote_area_id": Str, "remote_level": Str, "remote_network_type": Str,
-            "status": Str, "reason": Str, "hold_time": Int, "priority": Int,
-            "is_dis": Bool, "bfd_enabled": Bool, "bfd_compatible": Bool,
-        };
-
+define_table_question! {
+    /// Batfish-analogous IS-IS session compatibility question.
+    pub struct IsisSessionCompatibilityQuestion(nodes);
+    table = "isis_session_compatibility",
+    input(self, dataplane: &Dataplane),
+    columns = {
+        "node": Str, "vrf": Str, "interface": Str, "area_id": Str, "level": Str,
+        "network_type": Str, "remote_node": Str, "remote_interface": Str,
+        "remote_area_id": Str, "remote_level": Str, "remote_network_type": Str,
+        "status": Str, "reason": Str, "hold_time": Int, "priority": Int,
+        "is_dis": Bool, "bfd_enabled": Bool, "bfd_compatible": Bool,
+    },
+    rows(rows) {
         let snapshot = dataplane.snapshot();
         let established = dataplane.isis_adjacencies();
-        let mut rows = Vec::new();
-
         for (device_name, device) in crate::dsl::filtered_devices(snapshot, &self.nodes) {
             for iface in device.neutral.interfaces.values() {
-                let Some(local) = resolve_isis_interface_binding(&device.neutral, &iface.name)
-                else {
-                    continue;
-                };
-                let peers =
-                    collect_neighbor_endpoints(dataplane, device_name, &iface.name, local.vrf);
-
+                let Some(local) = resolve_isis_interface_binding(&device.neutral, &iface.name) else { continue };
+                let peers = collect_neighbor_endpoints(dataplane, device_name, &iface.name, local.vrf);
                 if peers.is_empty() {
                     let (status, reason) = if local.passive {
                         (IsisSessionStatus::Passive, "interface is passive")
                     } else {
-                        (
-                            IsisSessionStatus::Incompatible,
-                            "no Layer 3 or Layer 1 adjacency on interface",
-                        )
+                        (IsisSessionStatus::Incompatible, "no Layer 3 or Layer 1 adjacency on interface")
                     };
                     let bfd_en = resolve_isis_bfd_endpoint(&device.neutral, &local).is_some();
-                    rows.push(make_session_row(
-                        device_name,
-                        &local,
-                        None,
-                        None,
-                        None,
-                        status,
-                        reason,
-                        None,
-                        bfd_en,
-                        !bfd_en,
-                    ));
+                    rows.push(make_session_row(device_name, &local, None, None, None, status, reason, None, bfd_en, !bfd_en));
                     continue;
                 }
-
                 for (remote_node, remote_iface) in peers {
                     let remote_dev = snapshot.devices().get(&remote_node);
-                    let remote_binding = remote_dev
-                        .and_then(|d| resolve_isis_interface_binding(&d.neutral, &remote_iface));
+                    let remote_binding = remote_dev.and_then(|d| resolve_isis_interface_binding(&d.neutral, &remote_iface));
                     let (bfd_enabled, bfd_compatible) = evaluate_isis_bfd_compatibility(
-                        &device.neutral,
-                        &local,
-                        remote_dev.map(|d| &d.neutral),
-                        remote_binding.as_ref(),
+                        &device.neutral, &local, remote_dev.map(|d| &d.neutral), remote_binding.as_ref(),
                     );
-                    let (status, reason) = evaluate_isis_pair(
-                        &local,
-                        remote_binding.as_ref(),
-                        bfd_enabled,
-                        bfd_compatible,
-                    );
+                    let (status, reason) = evaluate_isis_pair(&local, remote_binding.as_ref(), bfd_enabled, bfd_compatible);
                     let adj_match = established.iter().find(|a| {
-                        a.node == *device_name
-                            && a.interface == iface.name
-                            && a.remote_node == remote_node
-                            && a.remote_interface == remote_iface
+                        a.node == *device_name && a.interface == iface.name
+                            && a.remote_node == remote_node && a.remote_interface == remote_iface
                     });
                     rows.push(make_session_row(
-                        device_name,
-                        &local,
-                        Some(&remote_node),
-                        Some(&remote_iface),
-                        remote_binding.as_ref(),
-                        status,
-                        reason,
-                        adj_match,
-                        bfd_enabled,
-                        bfd_compatible,
+                        device_name, &local, Some(&remote_node), Some(&remote_iface),
+                        remote_binding.as_ref(), status, reason, adj_match, bfd_enabled, bfd_compatible,
                     ));
                 }
             }
         }
-
-        AnswerTable::new("isis_session_compatibility", columns).with_rows(rows)
     }
 }
 
@@ -368,18 +295,11 @@ fn make_session_row(
     }
 }
 
-/// Returns IS-IS process-level configuration properties including SR-MPLS, SRGB, Flex-Algos,
-/// microloop avoidance, and TI-LFA defaults (`#10136`).
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct IsisProcessConfigQuestion {
-    /// Optional device hostname filter (empty inspects all devices).
-    pub nodes: Vec<String>,
+define_question! {
+    /// Returns IS-IS process-level configuration properties including SR-MPLS, SRGB, Flex-Algos,
+    /// microloop avoidance, and TI-LFA defaults (`#10136`).
+    pub struct IsisProcessConfigQuestion(nodes);
 }
-
-impl_question_builders!(IsisProcessConfigQuestion {
-    new_default,
-    set nodes: Vec<String> => with_nodes,
-});
 
 impl IsisProcessConfigQuestion {
     /// Executes the IS-IS process configuration query over `dataplane`.
