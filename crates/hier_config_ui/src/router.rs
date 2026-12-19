@@ -240,26 +240,34 @@ fn build_page_data(
                 }
             }
             "workbench" => {
-                let qname = query
-                    .question
-                    .clone()
-                    .unwrap_or_else(|| "routes".to_string());
-                let nodes = query
-                    .node_filter
-                    .clone()
-                    .filter(|s| !s.trim().is_empty())
-                    .map_or_else(Vec::new, |s| vec![s]);
-                match svc.run_question(
-                    principal,
-                    &snap.id,
-                    &QuestionRequest {
-                        question: qname,
-                        nodes,
-                        params: serde_json::Value::Null,
-                    },
-                ) {
-                    Ok(res) => question_result = Some(res),
-                    Err(err) => banner = Some(err.to_string()),
+                let is_large_fleet = snap.devices.len() > 200;
+                let has_explicit_query = query.question.as_deref().is_some_and(|s| !s.is_empty())
+                    || query
+                        .node_filter
+                        .as_deref()
+                        .is_some_and(|s| !s.trim().is_empty());
+                if !is_large_fleet || has_explicit_query {
+                    let qname = query
+                        .question
+                        .clone()
+                        .unwrap_or_else(|| "routes".to_string());
+                    let nodes = query
+                        .node_filter
+                        .clone()
+                        .filter(|s| !s.trim().is_empty())
+                        .map_or_else(Vec::new, |s| vec![s]);
+                    match svc.run_question(
+                        principal,
+                        &snap.id,
+                        &QuestionRequest {
+                            question: qname,
+                            nodes,
+                            params: serde_json::Value::Null,
+                        },
+                    ) {
+                        Ok(res) => question_result = Some(res),
+                        Err(err) => banner = Some(err.to_string()),
+                    }
                 }
             }
             "assertions" => {
@@ -315,6 +323,15 @@ fn build_page_data(
             }
         }
     }
+
+    let active_snapshot = if let Some(mut snap) = active_snapshot {
+        if let Ok(fresh_stats) = svc.lazy_stats(principal, &snap.id) {
+            snap.stats = fresh_stats;
+        }
+        Some(snap)
+    } else {
+        None
+    };
 
     Ok(StudioPageData {
         principal: principal.clone(),

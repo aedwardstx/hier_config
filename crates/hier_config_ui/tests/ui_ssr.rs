@@ -7,7 +7,9 @@ use std::sync::Arc;
 
 use axum::body::Body;
 use axum::http::{Method, Request, StatusCode, header};
-use hier_config_server::{AppState, AuthConfig, SnapshotRegistry, load_scenario_file};
+use hier_config_server::{
+    AppState, AuthConfig, SnapshotRegistry, load_config_dir, load_scenario_file,
+};
 use hier_config_ui::{StudioQuery, build_app_router};
 use http_body_util::BodyExt as _;
 use tower::ServiceExt as _;
@@ -426,4 +428,84 @@ async fn ssr_epistemic_trust_mac_gestures_hover_overlay_and_directory_loader() {
     let ro_html = body_text(ro_resp).await;
     assert!(ro_html.contains("Load Local Config Directory is disabled in --read-only mode."));
     assert!(!ro_html.contains("id=\"studio-load-dir-form\""));
+}
+
+#[tokio::test]
+async fn ssr_large_1000_device_repo_renders_auto_folded_banner_hydration_pill_and_paginated_dom() {
+    let repo_dir = std::env::temp_dir().join(format!(
+        "hc_ui_scale_1000_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos())
+    ));
+    std::fs::create_dir_all(&repo_dir).expect("mkdir temp repo");
+    for i in 0..1_000_usize {
+        let site = format!("site{:02}", i % 40);
+        let name = format!("{site}-rtr-{i:04}");
+        let ddir = repo_dir.join(&name);
+        std::fs::create_dir_all(&ddir).expect("mkdir dev");
+        std::fs::write(
+            ddir.join("running-config"),
+            format!(
+                "hostname {name}\n!\ninterface Loopback0\n ip address 10.0.{}.{}/32\n!\n",
+                (i / 250) + 1,
+                i % 250
+            ),
+        )
+        .expect("write cfg");
+    }
+
+    let ds = load_config_dir(
+        "repo:ui_scale_1000",
+        &repo_dir,
+        Some("ui_scale_1000".to_string()),
+    )
+    .expect("load 1000-device repo");
+    let registry = Arc::new(SnapshotRegistry::new(None, None));
+    registry.insert(ds);
+    let app = build_app_router(Arc::new(AppState::new(
+        registry,
+        AuthConfig::default(),
+        false,
+    )));
+
+    let started = std::time::Instant::now();
+    let resp = app
+        .oneshot(
+            Request::builder()
+                .uri("/?snapshot=repo:ui_scale_1000&tab=topology")
+                .body(Body::empty())
+                .expect("req"),
+        )
+        .await
+        .expect("resp");
+    let elapsed = started.elapsed();
+    let _ = std::fs::remove_dir_all(&repo_dir);
+
+    assert_eq!(resp.status(), StatusCode::OK);
+    let html = body_text(resp).await;
+    assert!(html.contains("<svg "));
+    assert!(
+        html.contains("data-testid=\"large-fleet-banner\""),
+        "expected large-fleet auto-fold banner"
+    );
+    assert!(html.contains("Showing folded fleet cohorts"));
+    assert!(
+        html.contains("Hydrated: 0 / 1,000 devices"),
+        "expected zero-hydration pill for 1,000-device repo"
+    );
+    assert!(
+        html.contains("data-testid=\"topology-pagination\""),
+        "expected pagination controls for 1,000-device repo"
+    );
+    assert!(
+        html.len() < 512 * 1024,
+        "SSR HTML must stay bounded instead of dumping 1,000+ DOM nodes: {} bytes",
+        html.len()
+    );
+    assert!(
+        elapsed < std::time::Duration::from_secs(2),
+        "SSR rendering of 1,000-device repo took too long: {elapsed:?}"
+    );
 }

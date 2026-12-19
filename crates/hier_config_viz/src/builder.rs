@@ -13,9 +13,15 @@ use hier_config_questions::{
 use hier_config_topology::{NetworkSnapshot, SynthesizedTopology};
 
 use crate::model::{
-    EdgeStatus, GraphOptions, Lens, NodeKind, VisualEdge, VisualGraph, VisualGraphStats,
+    EdgeStatus, GraphOptions, LARGE_FLEET_FOLD_THRESHOLD, LazyDeviceSummary, Lens,
+    MAX_AUTO_FOLD_EDGES, MAX_AUTO_FOLD_NODES, NodeKind, VisualEdge, VisualGraph, VisualGraphStats,
     VisualGroup, VisualNode, VizError,
 };
+
+const BARYCENTER_TIER_LIMIT: usize = 60;
+const MAX_COHORT_SAMPLE_MEMBERS: usize = 40;
+
+type CohortKey = (String, String, String);
 
 /// Projects a [`Network`] into a deterministic [`VisualGraph`].
 ///
@@ -36,16 +42,28 @@ pub fn build_visual_graph_from_snapshot(
 ) -> VisualGraph {
     let topology = snapshot.synthesize();
     let total_devices = snapshot.devices().len();
-    let symmetry = SiteSymmetryQuestion::new().execute(snapshot);
+    let auto_folded = total_devices > LARGE_FLEET_FOLD_THRESHOLD
+        && opts.coi_nodes.is_empty()
+        && opts.expand_cohort.is_none();
 
-    let mut nodes = build_base_nodes(snapshot, &symmetry);
+    let symmetry = if auto_folded {
+        None
+    } else {
+        Some(SiteSymmetryQuestion::new().execute(snapshot))
+    };
+
+    let mut nodes = build_base_nodes(snapshot, symmetry.as_ref());
     let (mut edges, mut groups) =
         build_lens_edges_and_groups(snapshot, &topology, opts.lens, &mut nodes);
 
     let mut folded_cohorts = 0_usize;
-    if opts.fold_symmetry {
+    if auto_folded {
+        folded_cohorts = apply_large_fleet_auto_folding(&mut nodes, &mut edges, &mut groups);
+    } else if opts.fold_symmetry
+        && let Some(sym) = symmetry.as_ref()
+    {
         folded_cohorts = apply_symmetry_folding(
-            &symmetry,
+            sym,
             opts.expand_cohort.as_deref(),
             &mut nodes,
             &mut edges,
@@ -72,7 +90,16 @@ pub fn build_visual_graph_from_snapshot(
     });
     groups.sort_by(|a, b| a.id.cmp(&b.id));
 
-    let truncated = apply_element_cap(opts.max_elements, &mut nodes, &mut edges);
+    let effective_max = if auto_folded {
+        MAX_AUTO_FOLD_NODES + MAX_AUTO_FOLD_EDGES
+    } else {
+        opts.max_elements
+    };
+    let truncated = if auto_folded {
+        apply_auto_fold_caps(&mut nodes, &mut edges)
+    } else {
+        apply_element_cap(effective_max, &mut nodes, &mut edges)
+    };
     assign_deterministic_layout(&mut nodes, &edges);
 
     let snowflake_count = nodes.iter().filter(|n| n.is_snowflake).count();
@@ -87,11 +114,148 @@ pub fn build_visual_graph_from_snapshot(
 
     VisualGraph {
         lens: opts.lens,
-        folded: opts.fold_symmetry,
+        folded: opts.fold_symmetry || auto_folded,
+        auto_folded,
         coi_roots: opts.coi_nodes.clone(),
         nodes,
         edges,
         groups,
+        stats,
+    }
+}
+
+/// Builds a bounded, zero-hydration cohort overview [`VisualGraph`] directly from
+/// lightweight [`LazyDeviceSummary`] metadata discovered without parsing configs.
+///
+/// Groups devices into compact `(site, role, platform)` cohort super-nodes (`×N`)
+/// capped at `<= MAX_AUTO_FOLD_NODES` (`100`) so even a 4,600+ device snapshot renders
+/// in `< 10 ms` with `0` devices hydrated.
+#[must_use]
+#[allow(clippy::too_many_lines)]
+pub fn build_lazy_overview_graph(
+    devices: &[LazyDeviceSummary],
+    opts: &GraphOptions,
+) -> VisualGraph {
+    let total_devices = devices.len();
+    let mut cohorts: BTreeMap<CohortKey, Vec<&LazyDeviceSummary>> = BTreeMap::new();
+    for dev in devices {
+        let plat_key = dev
+            .platform
+            .as_deref()
+            .unwrap_or("generic")
+            .to_ascii_lowercase();
+        cohorts
+            .entry((dev.site.clone(), dev.role.clone(), plat_key))
+            .or_default()
+            .push(dev);
+    }
+
+    let mut ranked: Vec<(CohortKey, Vec<&LazyDeviceSummary>)> = cohorts.into_iter().collect();
+    ranked.sort_by(|a, b| b.1.len().cmp(&a.1.len()).then_with(|| a.0.cmp(&b.0)));
+
+    let mut nodes: Vec<VisualNode> = Vec::with_capacity(ranked.len().min(MAX_AUTO_FOLD_NODES));
+    let mut truncated = false;
+    let limit = if ranked.len() > MAX_AUTO_FOLD_NODES {
+        truncated = true;
+        MAX_AUTO_FOLD_NODES - 1
+    } else {
+        ranked.len()
+    };
+
+    for ((site, role, plat_key), members) in ranked.iter().take(limit) {
+        let count = members.len();
+        let cohort_id = format!("{site}:{role}:{plat_key}");
+        let tier = infer_device_tier(site, role, NodeKind::Device);
+        let sample_members: Vec<String> = members
+            .iter()
+            .take(MAX_COHORT_SAMPLE_MEMBERS)
+            .map(|m| m.id.clone())
+            .collect();
+        let mut metadata = BTreeMap::new();
+        metadata.insert("cohort_id".to_string(), cohort_id.clone());
+        metadata.insert("site".to_string(), site.clone());
+        metadata.insert("role".to_string(), role.clone());
+        metadata.insert("platform".to_string(), plat_key.clone());
+        metadata.insert("member_count".to_string(), count.to_string());
+        metadata.insert("hydration".to_string(), "lazy".to_string());
+
+        nodes.push(VisualNode {
+            id: format!("cohort:{cohort_id}"),
+            label: format!("{site} {role} (×{count})"),
+            kind: NodeKind::FoldedCohort,
+            platform: members.first().and_then(|m| m.platform.clone()),
+            role: role.clone(),
+            tier,
+            tier_label: tier_label_for(tier).to_string(),
+            x: 0.0,
+            y: 0.0,
+            epistemic_verdict: "conditional".to_string(),
+            unknown_count: 0,
+            folded_count: count,
+            folded_members: sample_members,
+            is_snowflake: false,
+            snowflake_diffs: Vec::new(),
+            metadata,
+        });
+    }
+
+    if truncated {
+        let mut tail_count = 0_usize;
+        let mut tail_samples = Vec::new();
+        for (_, members) in ranked.iter().skip(limit) {
+            tail_count += members.len();
+            for m in members {
+                if tail_samples.len() < MAX_COHORT_SAMPLE_MEMBERS {
+                    tail_samples.push(m.id.clone());
+                }
+            }
+        }
+        let mut metadata = BTreeMap::new();
+        metadata.insert("cohort_id".to_string(), "other_fleet".to_string());
+        metadata.insert("member_count".to_string(), tail_count.to_string());
+        metadata.insert("hydration".to_string(), "lazy".to_string());
+        nodes.push(VisualNode {
+            id: "cohort:other_fleet".to_string(),
+            label: format!("Other Sites (×{tail_count})"),
+            kind: NodeKind::FoldedCohort,
+            platform: None,
+            role: "cohort".to_string(),
+            tier: 3,
+            tier_label: tier_label_for(3).to_string(),
+            x: 0.0,
+            y: 0.0,
+            epistemic_verdict: "conditional".to_string(),
+            unknown_count: 0,
+            folded_count: tail_count,
+            folded_members: tail_samples,
+            is_snowflake: false,
+            snowflake_diffs: Vec::new(),
+            metadata,
+        });
+    }
+
+    nodes.sort_by(|a, b| a.id.cmp(&b.id));
+    let edges: Vec<VisualEdge> = Vec::new();
+    assign_deterministic_layout(&mut nodes, &edges);
+
+    let folded_cohorts = nodes.len();
+    let stats = VisualGraphStats {
+        total_devices,
+        visible_nodes: nodes.len(),
+        visible_edges: 0,
+        folded_cohorts,
+        snowflake_count: 0,
+        truncated,
+    };
+
+    VisualGraph {
+        lens: opts.lens,
+        folded: true,
+        auto_folded: true,
+        coi_roots: opts.coi_nodes.clone(),
+        nodes,
+        edges,
+        groups: Vec::new(),
         stats,
     }
 }
@@ -339,17 +503,22 @@ fn build_device_metadata(
     metadata
 }
 
-fn build_base_nodes(snapshot: &NetworkSnapshot, symmetry: &SiteSymmetryReport) -> Vec<VisualNode> {
+fn build_base_nodes(
+    snapshot: &NetworkSnapshot,
+    symmetry: Option<&SiteSymmetryReport>,
+) -> Vec<VisualNode> {
     let mut snowflake_by_site: BTreeMap<&str, Vec<String>> = BTreeMap::new();
-    for sf in &symmetry.snowflakes {
-        let mut diffs = Vec::new();
-        for missing in &sf.missing_features {
-            diffs.push(format!("- {missing}"));
+    if let Some(sym) = symmetry {
+        for sf in &sym.snowflakes {
+            let mut diffs = Vec::new();
+            for missing in &sf.missing_features {
+                diffs.push(format!("- {missing}"));
+            }
+            for extra in &sf.extra_features {
+                diffs.push(format!("+ {extra}"));
+            }
+            snowflake_by_site.insert(sf.site.as_str(), diffs);
         }
-        for extra in &sf.extra_features {
-            diffs.push(format!("+ {extra}"));
-        }
-        snowflake_by_site.insert(sf.site.as_str(), diffs);
     }
 
     let mut nodes = Vec::new();
@@ -858,6 +1027,11 @@ fn build_security_nat_lens(
     let (mut edges, _) = build_l1_lens(snapshot, topology);
     let mut groups = Vec::new();
     let mut extra_nodes = Vec::new();
+    let node_index: BTreeMap<String, usize> = nodes
+        .iter()
+        .enumerate()
+        .map(|(i, n)| (n.id.clone(), i))
+        .collect();
 
     for (name, dev) in snapshot.devices() {
         let (acl_count, nat_count, zone_count, zp_count) =
@@ -870,7 +1044,8 @@ fn build_security_nat_lens(
                 )
             });
 
-        if let Some(vnode) = nodes.iter_mut().find(|n| n.id == *name) {
+        if let Some(&idx) = node_index.get(name.as_str()) {
+            let vnode = &mut nodes[idx];
             vnode
                 .metadata
                 .insert("acls".to_string(), acl_count.to_string());
@@ -1178,6 +1353,169 @@ fn apply_coi_pruning(
     groups.retain(|g| !g.member_ids.is_empty());
 }
 
+fn infer_site_prefix(id: &str) -> String {
+    if let Some((dir, _)) = id.split_once('/') {
+        return dir.to_string();
+    }
+    if let Some((prefix, _)) = id.split_once('-') {
+        return prefix.to_string();
+    }
+    if let Some((prefix, _)) = id.split_once('_') {
+        return prefix.to_string();
+    }
+    "fleet".to_string()
+}
+
+#[allow(clippy::too_many_lines)]
+fn apply_large_fleet_auto_folding(
+    nodes: &mut Vec<VisualNode>,
+    edges: &mut Vec<VisualEdge>,
+    groups: &mut [VisualGroup],
+) -> usize {
+    let mut buckets: BTreeMap<CohortKey, Vec<usize>> = BTreeMap::new();
+    for (idx, node) in nodes.iter().enumerate() {
+        if node.kind != NodeKind::Device {
+            continue;
+        }
+        let site = infer_site_prefix(&node.id);
+        let plat = node
+            .platform
+            .as_deref()
+            .unwrap_or("generic")
+            .to_ascii_lowercase();
+        buckets
+            .entry((site, node.role.clone(), plat))
+            .or_default()
+            .push(idx);
+    }
+
+    let mut ranked: Vec<(CohortKey, Vec<usize>)> = buckets.into_iter().collect();
+    ranked.sort_by(|a, b| b.1.len().cmp(&a.1.len()).then_with(|| a.0.cmp(&b.0)));
+
+    let max_cohorts = MAX_AUTO_FOLD_NODES.saturating_sub(1);
+    let mut remap: BTreeMap<String, String> = BTreeMap::new();
+    let mut folded_nodes: Vec<VisualNode> = Vec::new();
+    let mut folded_count = 0_usize;
+
+    for ((site, role, plat), member_indices) in ranked.iter().take(max_cohorts) {
+        let count = member_indices.len();
+        let cohort_id = format!("{site}:{role}:{plat}");
+        let cohort_node_id = format!("cohort:{cohort_id}");
+        let mut total_unknowns = 0_usize;
+        let mut sample_members = Vec::with_capacity(count.min(MAX_COHORT_SAMPLE_MEMBERS));
+        let mut tier = 3_u8;
+        let mut platform = None;
+
+        for (i, &idx) in member_indices.iter().enumerate() {
+            let n = &nodes[idx];
+            if i == 0 {
+                tier = n.tier;
+                platform.clone_from(&n.platform);
+            }
+            total_unknowns += n.unknown_count;
+            if sample_members.len() < MAX_COHORT_SAMPLE_MEMBERS {
+                sample_members.push(n.id.clone());
+            }
+            remap.insert(n.id.clone(), cohort_node_id.clone());
+        }
+
+        let mut metadata = BTreeMap::new();
+        metadata.insert("cohort_id".to_string(), cohort_id);
+        metadata.insert("site".to_string(), site.clone());
+        metadata.insert("role".to_string(), role.clone());
+        metadata.insert("platform".to_string(), plat.clone());
+        metadata.insert("member_count".to_string(), count.to_string());
+
+        folded_nodes.push(VisualNode {
+            id: cohort_node_id,
+            label: format!("{site} {role} (×{count})"),
+            kind: NodeKind::FoldedCohort,
+            platform,
+            role: role.clone(),
+            tier,
+            tier_label: tier_label_for(tier).to_string(),
+            x: 0.0,
+            y: 0.0,
+            epistemic_verdict: if total_unknowns == 0 {
+                "proven".to_string()
+            } else {
+                "conditional".to_string()
+            },
+            unknown_count: total_unknowns,
+            folded_count: count,
+            folded_members: sample_members,
+            is_snowflake: false,
+            snowflake_diffs: Vec::new(),
+            metadata,
+        });
+        folded_count += 1;
+    }
+
+    if ranked.len() > max_cohorts {
+        let other_id = "cohort:other_fleet".to_string();
+        let mut tail_count = 0_usize;
+        let mut tail_unknowns = 0_usize;
+        let mut tail_samples = Vec::new();
+        for (_, member_indices) in ranked.iter().skip(max_cohorts) {
+            for &idx in member_indices {
+                let n = &nodes[idx];
+                tail_count += 1;
+                tail_unknowns += n.unknown_count;
+                if tail_samples.len() < MAX_COHORT_SAMPLE_MEMBERS {
+                    tail_samples.push(n.id.clone());
+                }
+                remap.insert(n.id.clone(), other_id.clone());
+            }
+        }
+        let mut metadata = BTreeMap::new();
+        metadata.insert("cohort_id".to_string(), "other_fleet".to_string());
+        metadata.insert("member_count".to_string(), tail_count.to_string());
+        folded_nodes.push(VisualNode {
+            id: other_id,
+            label: format!("Other Sites (×{tail_count})"),
+            kind: NodeKind::FoldedCohort,
+            platform: None,
+            role: "cohort".to_string(),
+            tier: 3,
+            tier_label: tier_label_for(3).to_string(),
+            x: 0.0,
+            y: 0.0,
+            epistemic_verdict: if tail_unknowns == 0 {
+                "proven".to_string()
+            } else {
+                "conditional".to_string()
+            },
+            unknown_count: tail_unknowns,
+            folded_count: tail_count,
+            folded_members: tail_samples,
+            is_snowflake: false,
+            snowflake_diffs: Vec::new(),
+            metadata,
+        });
+        folded_count += 1;
+    }
+
+    nodes.retain(|n| !remap.contains_key(&n.id));
+    nodes.extend(folded_nodes);
+    remap_folded_edges_and_groups(&remap, edges, groups);
+    folded_count
+}
+
+fn apply_auto_fold_caps(nodes: &mut Vec<VisualNode>, edges: &mut Vec<VisualEdge>) -> bool {
+    let mut truncated = false;
+    if nodes.len() > MAX_AUTO_FOLD_NODES {
+        nodes.truncate(MAX_AUTO_FOLD_NODES);
+        truncated = true;
+    }
+    let kept: BTreeSet<&str> = nodes.iter().map(|n| n.id.as_str()).collect();
+    edges.retain(|e| kept.contains(e.source.as_str()) && kept.contains(e.target.as_str()));
+    if edges.len() > MAX_AUTO_FOLD_EDGES {
+        edges.truncate(MAX_AUTO_FOLD_EDGES);
+        truncated = true;
+    }
+    truncated
+}
+
 fn apply_element_cap(
     max_elements: usize,
     nodes: &mut Vec<VisualNode>,
@@ -1333,6 +1671,55 @@ fn enrich_interface_edge_metadata(
     EdgeStatus::Up
 }
 
+fn run_barycenter_sweeps(nodes: &[VisualNode], adj: &[Vec<usize>], tier_order: &mut [Vec<usize>]) {
+    let mut x_est = vec![0.0_f64; nodes.len()];
+    for row in tier_order.iter_mut() {
+        if row.len() > BARYCENTER_TIER_LIMIT {
+            row.sort_by(|&a, &b| {
+                nodes[a]
+                    .role
+                    .cmp(&nodes[b].role)
+                    .then_with(|| nodes[a].id.cmp(&nodes[b].id))
+            });
+        }
+        for (pos, &idx) in row.iter().enumerate() {
+            #[allow(clippy::cast_precision_loss)]
+            {
+                x_est[idx] = pos as f64;
+            }
+        }
+    }
+    let mut in_prev = vec![false; nodes.len()];
+    let mut bary_scores = vec![0.0_f64; nodes.len()];
+    for _pass in 0..2 {
+        for r in 1..tier_order.len() {
+            if tier_order[r].len() > BARYCENTER_TIER_LIMIT {
+                continue;
+            }
+            for &idx in &tier_order[r - 1] {
+                in_prev[idx] = true;
+            }
+            for &idx in &tier_order[r] {
+                bary_scores[idx] = barycenter(idx, &adj[idx], &in_prev, &x_est);
+            }
+            for &idx in &tier_order[r - 1] {
+                in_prev[idx] = false;
+            }
+            tier_order[r].sort_by(|&a, &b| {
+                bary_scores[a]
+                    .total_cmp(&bary_scores[b])
+                    .then_with(|| nodes[a].id.cmp(&nodes[b].id))
+            });
+            for (pos, &idx) in tier_order[r].iter().enumerate() {
+                #[allow(clippy::cast_precision_loss)]
+                {
+                    x_est[idx] = pos as f64;
+                }
+            }
+        }
+    }
+}
+
 fn assign_deterministic_layout(nodes: &mut [VisualNode], edges: &[VisualEdge]) {
     if nodes.is_empty() {
         return;
@@ -1368,7 +1755,6 @@ fn assign_deterministic_layout(nodes: &mut [VisualNode], edges: &[VisualEdge]) {
     let left_margin = 180.0_f64;
     let top_margin = 104.0_f64;
 
-    // Initial X estimate by index within each tier.
     let mut tier_order: Vec<Vec<usize>> = by_tier.into_values().collect();
     let widest_row = tier_order
         .iter()
@@ -1378,33 +1764,7 @@ fn assign_deterministic_layout(nodes: &mut [VisualNode], edges: &[VisualEdge]) {
     #[allow(clippy::cast_precision_loss)]
     let canvas_center_x = left_margin + ((widest_row.saturating_sub(1) as f64) * col_spacing) / 2.0;
 
-    // Two deterministic barycenter sweeps (top-down, then bottom-up) to reduce edge crossings.
-    let mut x_est = vec![0.0_f64; nodes.len()];
-    for row in &tier_order {
-        for (pos, &idx) in row.iter().enumerate() {
-            #[allow(clippy::cast_precision_loss)]
-            {
-                x_est[idx] = pos as f64;
-            }
-        }
-    }
-    for _pass in 0..2 {
-        for r in 1..tier_order.len() {
-            let prev: BTreeSet<usize> = tier_order[r - 1].iter().copied().collect();
-            tier_order[r].sort_by(|&a, &b| {
-                let ba = barycenter(a, &adj[a], &prev, &x_est);
-                let bb = barycenter(b, &adj[b], &prev, &x_est);
-                ba.total_cmp(&bb)
-                    .then_with(|| nodes[a].id.cmp(&nodes[b].id))
-            });
-            for (pos, &idx) in tier_order[r].iter().enumerate() {
-                #[allow(clippy::cast_precision_loss)]
-                {
-                    x_est[idx] = pos as f64;
-                }
-            }
-        }
-    }
+    run_barycenter_sweeps(nodes, &adj, &mut tier_order);
 
     // Assign final deterministic (x, y) coordinates centered horizontally per tier/sub-row.
     let mut cur_y = top_margin;
@@ -1426,16 +1786,11 @@ fn assign_deterministic_layout(nodes: &mut [VisualNode], edges: &[VisualEdge]) {
     }
 }
 
-fn barycenter(
-    node: usize,
-    neighbors: &[usize],
-    target_set: &BTreeSet<usize>,
-    x_est: &[f64],
-) -> f64 {
+fn barycenter(node: usize, neighbors: &[usize], target_mask: &[bool], x_est: &[f64]) -> f64 {
     let mut sum = 0.0_f64;
     let mut count = 0_usize;
     for &nbr in neighbors {
-        if target_set.contains(&nbr) {
+        if target_mask.get(nbr).copied().unwrap_or(false) {
             sum += x_est[nbr];
             count += 1;
         }

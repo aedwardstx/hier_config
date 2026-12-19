@@ -4,31 +4,34 @@
 //! 3. `testdata/scenarios/native/*.json` declarative JSON scenarios (`scenario:<stem>`)
 //! 4. Generic local config directories and multi-snapshot repository trees (`config_dir` / `repo:<subpath>`)
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs;
 use std::io::Read;
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, OnceLock, RwLock};
+use std::time::Instant;
 
 use hier_config_cloud::{
     load_aws_json_into_snapshot, load_azure_json_into_snapshot, load_gcp_json_into_snapshot,
 };
 use hier_config_codecs::{
-    detect_platform_override, flatten_fortimanager_all, flatten_panorama_all, parse_a10_slb,
-    parse_checkpoint_config, parse_cisco_asa_config, parse_f5_bigip_lb, parse_f5_tmsh_config,
-    parse_fastpath_config, parse_fortimanager_adom_json, parse_frr_cumulus_sonic_config,
-    parse_haproxy_lb, parse_linux_network_config, parse_mrv_config, parse_nokia_sros_config,
-    parse_openconfig_json, parse_palo_alto_config, parse_panorama_export_json,
+    detect_platform_override, flatten_fortimanager_all, flatten_panorama_all, lower_tree_with_opts,
+    parse_a10_slb, parse_checkpoint_config, parse_cisco_asa_config, parse_f5_bigip_lb,
+    parse_f5_tmsh_config, parse_fastpath_config, parse_fortimanager_adom_json,
+    parse_frr_cumulus_sonic_config, parse_haproxy_lb, parse_linux_network_config, parse_mrv_config,
+    parse_nokia_sros_config, parse_openconfig_json, parse_palo_alto_config,
+    parse_panorama_export_json,
 };
 use hier_config_core::{Platform, Tree};
 use hier_config_dataplane::Dataplane;
-use hier_config_ir::{DeviceConfig, NeutralConfig, NeutralDeviceConfig};
-use hier_config_questions::{Network, StagedNetwork, detect_platform_from_text};
+use hier_config_ir::{DeviceConfig, LoweringOptions, NeutralConfig, NeutralDeviceConfig};
+use hier_config_questions::{LazySnapshotStats, Network, StagedNetwork, detect_platform_from_text};
 use hier_config_topology::{
     HostEndpoint, Layer1Edge, Layer1Topology, NetworkSnapshot, NodeInterface, OperationalFactBundle,
 };
+use hier_config_viz::LazyDeviceSummary;
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
@@ -118,6 +121,19 @@ impl Deref for NetworkHolder {
     }
 }
 
+/// Metadata for a lazy file-backed device discovered without reading or parsing its full config.
+#[derive(Debug, Clone)]
+pub struct LazyFileEntry {
+    /// Canonical path to the configuration file on disk.
+    pub path: PathBuf,
+    /// Detected core platform from the 4 KB sniff sample + filename hints.
+    pub platform: Platform,
+    /// Inferred site/group key (from parent directory or hostname prefix).
+    pub site: String,
+    /// Inferred device role hint (`"router"`, `"switch"`, `"firewall"`, `"load_balancer"`, `"device"`).
+    pub role: &'static str,
+}
+
 /// A live loaded snapshot stored in [`crate::registry::SnapshotRegistry`].
 #[derive(Debug, Clone)]
 pub struct LoadedDataset {
@@ -139,8 +155,18 @@ pub struct LoadedDataset {
     pub hosts: Vec<HostEndpoint>,
     /// Optional raw CLI texts keyed by device name (for provenance explorer).
     pub raw_sources: BTreeMap<String, (Option<Platform>, String)>,
+    /// Lazy file-backed device catalog discovered via zero-parse parallel 4 KB sniffing.
+    pub lazy_files: BTreeMap<String, LazyFileEntry>,
+    /// Optional explicit Layer 1 topology loaded from sidecar JSON.
+    pub layer1_topology: Option<Layer1Topology>,
+    /// Optional operational facts loaded from sidecar JSON.
+    pub operational_facts: Option<OperationalFactBundle>,
+    /// Wall-clock milliseconds taken to discover/load this dataset.
+    pub load_duration_ms: u64,
     /// Canonical source path on disk, if loaded from disk.
     pub source_path: Option<PathBuf>,
+    /// On-demand hydrated device cache for lazy file-backed devices.
+    hydrated_lazy: Arc<RwLock<BTreeMap<String, NeutralDeviceConfig>>>,
     /// Lazily materialized full [`NetworkSnapshot`] cache for repeated queries.
     snapshot_cache: Arc<OnceLock<Arc<NetworkSnapshot>>>,
     /// Lazily converged [`Dataplane`] cache for repeated queries.
@@ -148,7 +174,272 @@ pub struct LoadedDataset {
 }
 
 impl LoadedDataset {
-    /// Returns the cached materialized [`NetworkSnapshot`], hydrating once on first call.
+    /// Returns the total number of registered devices in this dataset (`O(1)` for lazy repos).
+    #[must_use]
+    pub fn device_count(&self) -> usize {
+        if self.lazy_files.is_empty() {
+            self.network.stats().total_devices
+        } else {
+            let net_count = self.network.stats().total_devices;
+            if net_count == 0 {
+                self.lazy_files.len()
+            } else {
+                self.device_names().len()
+            }
+        }
+    }
+
+    /// Returns all registered device names in deterministic sorted order.
+    #[must_use]
+    pub fn device_names(&self) -> Vec<String> {
+        if self.lazy_files.is_empty() {
+            return self.network.device_names();
+        }
+        let net_names = self.network.device_names();
+        if net_names.is_empty() {
+            return self.lazy_files.keys().cloned().collect();
+        }
+        let mut merged: BTreeSet<String> = self.lazy_files.keys().cloned().collect();
+        merged.extend(net_names);
+        merged.into_iter().collect()
+    }
+
+    /// Returns live [`LazySnapshotStats`] combining `Network` and lazy file-backed hydration counts.
+    #[must_use]
+    pub fn lazy_stats(&self) -> LazySnapshotStats {
+        let mut stats = self.network.stats();
+        if !self.lazy_files.is_empty() {
+            let lazy_hydrated = self.hydrated_lazy.read().map_or(0, |g| g.len());
+            stats.total_devices = self.device_count();
+            stats.hydrated_devices =
+                (stats.hydrated_devices + lazy_hydrated).min(stats.total_devices);
+        }
+        stats
+    }
+
+    /// Returns lightweight [`LazyDeviceSummary`] records for all devices without hydrating configs.
+    #[must_use]
+    pub fn lazy_device_summaries(&self) -> Vec<LazyDeviceSummary> {
+        if !self.lazy_files.is_empty() {
+            let mut out: Vec<LazyDeviceSummary> = self
+                .lazy_files
+                .iter()
+                .map(|(id, entry)| LazyDeviceSummary {
+                    id: id.clone(),
+                    platform: Some(format!("{:?}", entry.platform)),
+                    site: entry.site.clone(),
+                    role: entry.role.to_string(),
+                })
+                .collect();
+            for name in self.network.device_names() {
+                if !self.lazy_files.contains_key(&name) {
+                    out.push(LazyDeviceSummary {
+                        site: infer_site_hint(&name, None),
+                        role: infer_role_hint(&name).to_string(),
+                        platform: None,
+                        id: name,
+                    });
+                }
+            }
+            return out;
+        }
+        self.network
+            .device_names()
+            .into_iter()
+            .map(|id| LazyDeviceSummary {
+                site: infer_site_hint(&id, None),
+                role: infer_role_hint(&id).to_string(),
+                platform: None,
+                id,
+            })
+            .collect()
+    }
+
+    /// Reads raw CLI source text for a single device without hydrating the rest of the fleet.
+    #[must_use]
+    pub fn read_raw_source(&self, device_name: &str) -> Option<String> {
+        if let Some((_, raw)) = self.raw_sources.get(device_name) {
+            return Some(raw.clone());
+        }
+        if let Some(entry) = self.lazy_files.get(device_name) {
+            return fs::read_to_string(&entry.path).ok();
+        }
+        self.network
+            .device(device_name)
+            .hconfig()
+            .ok()
+            .map(|tree| tree.dump_simple(false).join("\n"))
+    }
+
+    /// Hydrates ONLY a single device on demand, caching the lowered [`NeutralDeviceConfig`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ServerError::NotFound`] if the device does not exist, or
+    /// [`ServerError::BadRequest`] if the device config fails to parse.
+    pub fn hydrate_single_device(
+        &self,
+        device_name: &str,
+    ) -> Result<NeutralDeviceConfig, ServerError> {
+        if let Some(snap) = self.snapshot_cache.get()
+            && let Some(dev) = snap.device(device_name)
+        {
+            return Ok(dev.clone());
+        }
+        if let Ok(guard) = self.hydrated_lazy.read()
+            && let Some(dev) = guard.get(device_name)
+        {
+            return Ok(dev.clone());
+        }
+        if let Some(entry) = self.lazy_files.get(device_name) {
+            let dev = hydrate_lazy_file_entry(device_name, entry)?;
+            if let Ok(mut guard) = self.hydrated_lazy.write() {
+                guard.insert(device_name.to_string(), dev.clone());
+            }
+            return Ok(dev);
+        }
+        let snap = self.snapshot()?;
+        snap.device(device_name).cloned().ok_or_else(|| {
+            ServerError::NotFound(format!(
+                "device '{device_name}' not found in snapshot '{}'",
+                self.id
+            ))
+        })
+    }
+
+    /// Computes a bounded Cone-of-Influence device list around `seeds` without hydrating
+    /// the full 4,600-device fleet.
+    #[must_use]
+    pub fn expand_lazy_coi(
+        &self,
+        seeds: &[String],
+        max_hops: usize,
+        max_devices: usize,
+    ) -> Vec<String> {
+        let valid: BTreeSet<String> = self.device_names().into_iter().collect();
+        let mut selected: BTreeSet<String> = BTreeSet::new();
+        let mut queue: VecDeque<(String, usize)> = VecDeque::new();
+
+        for seed in seeds {
+            if valid.contains(seed) && selected.insert(seed.clone()) {
+                queue.push_back((seed.clone(), 0));
+            }
+        }
+        if selected.is_empty() {
+            return Vec::new();
+        }
+
+        // 1. Expand along explicit Layer1Topology edges up to `max_hops`.
+        if let Some(l1) = &self.layer1_topology {
+            expand_l1_coi_bfs(l1, &valid, max_hops, max_devices, &mut selected, &mut queue);
+        }
+
+        // 2. If no L1 sidecar expanded the seed, include immediate same-site peers (bounded).
+        if selected.len() <= seeds.len() && !self.lazy_files.is_empty() {
+            let seed_sites: BTreeSet<String> = selected
+                .iter()
+                .filter_map(|s| self.lazy_files.get(s).map(|e| e.site.clone()))
+                .collect();
+            for (name, entry) in &self.lazy_files {
+                if selected.len() >= max_devices {
+                    break;
+                }
+                if seed_sites.contains(&entry.site) {
+                    selected.insert(name.clone());
+                }
+            }
+        }
+
+        selected.into_iter().collect()
+    }
+
+    /// Returns up to `max_devices` member device names matching a folded `cohort_id`
+    /// (`"<site>:<role>:<platform>"` or `"other_fleet"`).
+    #[must_use]
+    pub fn cohort_members(&self, cohort_id: &str, max_devices: usize) -> Vec<String> {
+        let mut out = Vec::new();
+        for summary in self.lazy_device_summaries() {
+            let plat = summary
+                .platform
+                .as_deref()
+                .unwrap_or("generic")
+                .to_ascii_lowercase();
+            let cid = format!("{}:{}:{}", summary.site, summary.role, plat);
+            if cid == cohort_id || cohort_id == "other_fleet" {
+                out.push(summary.id);
+                if out.len() >= max_devices {
+                    break;
+                }
+            }
+        }
+        out
+    }
+
+    /// Hydrates ONLY `device_names` (in parallel for lazy file-backed devices) and returns
+    /// a scoped [`NetworkSnapshot`] without touching the rest of the fleet.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ServerError::Internal`] if hydrating non-lazy devices fails.
+    pub fn build_scoped_snapshot(
+        &self,
+        device_names: &[String],
+    ) -> Result<NetworkSnapshot, ServerError> {
+        let mut snap = NetworkSnapshot::new();
+        let mut to_parse: Vec<(String, LazyFileEntry)> = Vec::new();
+        let mut need_network = false;
+
+        {
+            let guard = self.hydrated_lazy.read().ok();
+            for name in device_names {
+                if let Some(dev) = guard.as_ref().and_then(|g| g.get(name)) {
+                    snap = snap.with_device(name.clone(), dev.clone());
+                } else if let Some(entry) = self.lazy_files.get(name) {
+                    to_parse.push((name.clone(), entry.clone()));
+                } else {
+                    need_network = true;
+                }
+            }
+        }
+
+        if !to_parse.is_empty() {
+            let parsed = hydrate_lazy_batch_parallel(&to_parse);
+            if let Ok(mut guard) = self.hydrated_lazy.write() {
+                for (name, dev) in &parsed {
+                    guard.insert(name.clone(), dev.clone());
+                }
+            }
+            for (name, dev) in parsed {
+                snap = snap.with_device(name, dev);
+            }
+        }
+
+        if need_network && self.network.stats().total_devices > 0 {
+            let net_snap = self
+                .network
+                .preload()
+                .map_err(|err| ServerError::Internal(err.to_string()))?;
+            for name in device_names {
+                if let Some(dev) = net_snap.device(name) {
+                    snap = snap.with_device(name.clone(), dev.clone());
+                }
+            }
+        }
+
+        if let Some(l1) = &self.layer1_topology {
+            snap = snap.with_layer1(l1.clone());
+        }
+        if let Some(facts) = &self.operational_facts {
+            let _ = snap.apply_fact_bundle(facts);
+        }
+        for host in &self.hosts {
+            snap = snap.with_host(host.clone());
+        }
+        Ok(snap)
+    }
+
+    /// Returns the cached materialized [`NetworkSnapshot`], hydrating once on first call
+    /// (in parallel and resiliently skipping any stray unparseable files for lazy repos).
     ///
     /// # Errors
     ///
@@ -157,12 +448,18 @@ impl LoadedDataset {
         if let Some(snap) = self.snapshot_cache.get() {
             return Ok(Arc::clone(snap));
         }
-        let mut snap = self
-            .network
-            .preload()
-            .map_err(|err| ServerError::Internal(err.to_string()))?;
-        for host in &self.hosts {
-            snap = snap.with_host(host.clone());
+        let mut snap = if self.lazy_files.is_empty() {
+            self.network
+                .preload()
+                .map_err(|err| ServerError::Internal(err.to_string()))?
+        } else {
+            let all_names: Vec<String> = self.device_names();
+            self.build_scoped_snapshot(&all_names)?
+        };
+        if self.lazy_files.is_empty() {
+            for host in &self.hosts {
+                snap = snap.with_host(host.clone());
+            }
         }
         let arc = Arc::new(snap);
         let _ = self.snapshot_cache.set(Arc::clone(&arc));
@@ -185,6 +482,99 @@ impl LoadedDataset {
     }
 }
 
+fn expand_l1_coi_bfs(
+    l1: &Layer1Topology,
+    valid: &BTreeSet<String>,
+    max_hops: usize,
+    max_devices: usize,
+    selected: &mut BTreeSet<String>,
+    queue: &mut VecDeque<(String, usize)>,
+) {
+    let mut adj: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    for edge in l1.edges() {
+        adj.entry(edge.node1.node.as_str())
+            .or_default()
+            .push(edge.node2.node.as_str());
+        adj.entry(edge.node2.node.as_str())
+            .or_default()
+            .push(edge.node1.node.as_str());
+    }
+    while let Some((curr, depth)) = queue.pop_front() {
+        if depth >= max_hops || selected.len() >= max_devices {
+            break;
+        }
+        let Some(nbrs) = adj.get(curr.as_str()) else {
+            continue;
+        };
+        for &nbr in nbrs {
+            if selected.len() >= max_devices {
+                break;
+            }
+            if valid.contains(nbr) && selected.insert(nbr.to_string()) {
+                queue.push_back((nbr.to_string(), depth + 1));
+            }
+        }
+    }
+}
+
+fn hydrate_lazy_file_entry(
+    dev_name: &str,
+    entry: &LazyFileEntry,
+) -> Result<NeutralDeviceConfig, ServerError> {
+    let text = fs::read_to_string(&entry.path).map_err(|err| {
+        ServerError::BadRequest(format!(
+            "failed to read '{}' for device '{dev_name}': {err}",
+            entry.path.display()
+        ))
+    })?;
+    let tree = Tree::from_str(entry.platform, &text).map_err(|err| {
+        ServerError::BadRequest(format!("failed to parse device '{dev_name}': {err}"))
+    })?;
+    lower_tree_with_opts(&tree, LoweringOptions::default()).map_err(|err| {
+        ServerError::BadRequest(format!("failed to lower device '{dev_name}': {err}"))
+    })
+}
+
+fn hydrate_lazy_batch_parallel(
+    items: &[(String, LazyFileEntry)],
+) -> Vec<(String, NeutralDeviceConfig)> {
+    if items.is_empty() {
+        return Vec::new();
+    }
+    let worker_count = std::thread::available_parallelism()
+        .map_or(4, std::num::NonZeroUsize::get)
+        .clamp(1, 16)
+        .min(items.len());
+    let chunk_size = items.len().div_ceil(worker_count);
+    let mut results = Vec::with_capacity(items.len());
+
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = items
+            .chunks(chunk_size)
+            .map(|chunk| {
+                scope.spawn(move || {
+                    let mut local = Vec::with_capacity(chunk.len());
+                    for (name, entry) in chunk {
+                        match hydrate_lazy_file_entry(name, entry) {
+                            Ok(dev) => local.push((name.clone(), dev)),
+                            Err(err) => {
+                                log_skipped_file(&entry.path, name, &err.to_string());
+                            }
+                        }
+                    }
+                    local
+                })
+            })
+            .collect();
+        for handle in handles {
+            if let Ok(local) = handle.join() {
+                results.extend(local);
+            }
+        }
+    });
+    results
+}
+
 /// Loads a standard snapshot directory (`configs/` or root + optional `layer1_topology.json`).
 ///
 /// # Errors
@@ -198,12 +588,14 @@ pub fn load_snapshot_dir(id: impl Into<String>, dir: &Path) -> Result<LoadedData
             dir.display()
         ))
     })?;
+    let started = Instant::now();
     let network = Network::open(&canon).map_err(|err| ServerError::BadRequest(err.to_string()))?;
     let name = canon
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or(&id)
         .to_string();
+    let load_duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
 
     Ok(LoadedDataset {
         id,
@@ -215,7 +607,12 @@ pub fn load_snapshot_dir(id: impl Into<String>, dir: &Path) -> Result<LoadedData
         scenario_checks: Vec::new(),
         hosts: Vec::new(),
         raw_sources: BTreeMap::new(),
+        lazy_files: BTreeMap::new(),
+        layer1_topology: None,
+        operational_facts: None,
+        load_duration_ms,
         source_path: Some(canon),
+        hydrated_lazy: Arc::new(RwLock::new(BTreeMap::new())),
         snapshot_cache: Arc::new(OnceLock::new()),
         dataplane_cache: Arc::new(OnceLock::new()),
     })
@@ -416,7 +813,12 @@ pub fn load_example_dir(
         scenario_checks: Vec::new(),
         hosts: Vec::new(),
         raw_sources,
+        lazy_files: BTreeMap::new(),
+        layer1_topology: None,
+        operational_facts: None,
+        load_duration_ms: 0,
         source_path: Some(dir),
+        hydrated_lazy: Arc::new(RwLock::new(BTreeMap::new())),
         snapshot_cache: Arc::new(OnceLock::new()),
         dataplane_cache: Arc::new(OnceLock::new()),
     })
@@ -885,7 +1287,12 @@ pub fn load_scenario_file(path: &Path) -> Result<LoadedDataset, ServerError> {
         scenario_checks,
         hosts,
         raw_sources,
+        lazy_files: BTreeMap::new(),
+        layer1_topology: None,
+        operational_facts: None,
+        load_duration_ms: 0,
         source_path: Some(canon),
+        hydrated_lazy: Arc::new(RwLock::new(BTreeMap::new())),
         snapshot_cache: Arc::new(OnceLock::new()),
         dataplane_cache: Arc::new(OnceLock::new()),
     })
@@ -1585,68 +1992,252 @@ fn log_skipped_file(path: &Path, dev_name: &str, reason: &str) {
     );
 }
 
-fn ingest_config_file(
-    path: &Path,
-    dev_name: String,
-    typed_cli: &mut BTreeMap<String, (Platform, String)>,
-    neutral_overrides: &mut BTreeMap<String, NeutralDeviceConfig>,
-    raw_sources: &mut BTreeMap<String, (Option<Platform>, String)>,
-) -> bool {
-    let Ok(text) = fs::read_to_string(path) else {
-        log_skipped_file(path, &dev_name, "unreadable UTF-8 file");
-        return false;
-    };
-    if text.trim().is_empty()
-        || text.contains("!!python/")
-        || text.contains("__dict__:")
-        || looks_like_non_config_sample(&text)
-    {
-        log_skipped_file(path, &dev_name, "non-config content detected");
-        return false;
-    }
+const SMALL_DIR_EAGER_VALIDATE_LIMIT: usize = 64;
 
-    match detect_config_kind(path, &text) {
+fn infer_role_hint(name: &str) -> &'static str {
+    let lower = name.to_ascii_lowercase();
+    if lower.contains("fw")
+        || lower.contains("asa")
+        || lower.contains("pan")
+        || lower.contains("fgt")
+        || lower.contains("forti")
+        || lower.contains("srx")
+    {
+        "firewall"
+    } else if lower.contains("lb") || lower.contains("f5") || lower.contains("haproxy") {
+        "load_balancer"
+    } else if lower.contains("sw")
+        || lower.contains("access")
+        || lower.contains("leaf")
+        || lower.contains("tor")
+    {
+        "switch"
+    } else if lower.contains("rtr")
+        || lower.contains("router")
+        || lower.contains("spine")
+        || lower.contains("core")
+        || lower.contains("edge")
+        || lower.contains("border")
+        || lower.contains("pe")
+        || lower.contains("cr")
+    {
+        "router"
+    } else {
+        "device"
+    }
+}
+
+fn infer_site_hint(dev_name: &str, rel_parent: Option<&str>) -> String {
+    if let Some(parent) = rel_parent
+        && !parent.is_empty()
+        && !parent.eq_ignore_ascii_case("configs")
+        && parent != dev_name
+    {
+        if let Some((first, _)) = parent.split_once('/') {
+            return first.to_string();
+        }
+        return parent.to_string();
+    }
+    if let Some((dir, _)) = dev_name.split_once('/') {
+        return dir.to_string();
+    }
+    if let Some((prefix, _)) = dev_name.split_once('-') {
+        return prefix.to_string();
+    }
+    if let Some((prefix, _)) = dev_name.split_once('_') {
+        return prefix.to_string();
+    }
+    "fleet".to_string()
+}
+
+fn read_sniff_sample(path: &Path) -> Option<String> {
+    let meta = fs::metadata(path).ok()?;
+    if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_CONFIG_FILE_BYTES {
+        return None;
+    }
+    let mut file = fs::File::open(path).ok()?;
+    let mut buf = [0u8; SNIFF_BYTES];
+    let n = file.read(&mut buf).ok()?;
+    if n == 0 {
+        return None;
+    }
+    let sample = &buf[..n];
+    if sample
+        .iter()
+        .any(|&b| b == 0 || (b < 0x20 && !matches!(b, b'\t' | b'\n' | b'\r' | 0x0c)))
+    {
+        return None;
+    }
+    let text = match std::str::from_utf8(sample) {
+        Ok(s) => s,
+        Err(err) if err.error_len().is_none() => {
+            std::str::from_utf8(&sample[..err.valid_up_to()]).unwrap_or("")
+        }
+        Err(_) => return None,
+    };
+    if looks_like_non_config_sample(text) {
+        return None;
+    }
+    Some(text.to_string())
+}
+
+enum SniffedFileResult {
+    CoreLazy {
+        path: PathBuf,
+        platform: Platform,
+    },
+    PreLowered {
+        path: PathBuf,
+        neutral: Box<NeutralDeviceConfig>,
+        raw_text: String,
+    },
+    Skipped,
+}
+
+fn sample_might_be_neutral_or_openconfig_json(sample: &str) -> bool {
+    const HINTS: &[&str] = &[
+        "\"neutral\"",
+        "\"vendor_ext\"",
+        "\"residual\"",
+        "\"system\"",
+        "\"vrfs\"",
+        "\"interfaces\"",
+        "\"routing\"",
+        "\"policy\"",
+        "\"switching\"",
+        "\"security\"",
+        "\"overlays\"",
+        "\"services\"",
+        "\"management\"",
+        "\"openconfig-",
+        "\"network-instances\"",
+    ];
+    HINTS.iter().any(|k| sample.contains(k))
+}
+
+fn sniff_single_candidate(path: &Path, eager_validate_core: bool) -> SniffedFileResult {
+    let Some(sample) = read_sniff_sample(path) else {
+        return SniffedFileResult::Skipped;
+    };
+    match detect_config_kind(path, &sample) {
         DetectedConfigKind::Json => {
-            let Some(dev_cfg) = parse_config_json_checked(&dev_name, &text) else {
-                log_skipped_file(path, &dev_name, "not a valid NeutralConfig/OpenConfig JSON");
-                return false;
+            if !sample_might_be_neutral_or_openconfig_json(&sample) {
+                return SniffedFileResult::Skipped;
+            }
+            let Ok(text) = fs::read_to_string(path) else {
+                return SniffedFileResult::Skipped;
             };
-            raw_sources.insert(dev_name.clone(), (None, text));
-            neutral_overrides.insert(dev_name, dev_cfg);
-            true
+            let stem = path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("device");
+            let Some(dev_cfg) = parse_config_json_checked(stem, &text) else {
+                return SniffedFileResult::Skipped;
+            };
+            SniffedFileResult::PreLowered {
+                path: path.to_path_buf(),
+                neutral: Box::new(dev_cfg),
+                raw_text: text,
+            }
         }
         DetectedConfigKind::Standalone(plat_key) => {
-            match parse_standalone_codec(&dev_name, plat_key, &text) {
-                Ok(neutral) => {
-                    raw_sources.insert(dev_name.clone(), (None, text));
-                    neutral_overrides.insert(dev_name, neutral);
-                    true
-                }
+            let Ok(text) = fs::read_to_string(path) else {
+                return SniffedFileResult::Skipped;
+            };
+            let stem = path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("device");
+            match parse_standalone_codec(stem, plat_key, &text) {
+                Ok(neutral) => SniffedFileResult::PreLowered {
+                    path: path.to_path_buf(),
+                    neutral: Box::new(neutral),
+                    raw_text: text,
+                },
                 Err(err) => {
-                    log_skipped_file(path, &dev_name, &err.to_string());
-                    false
+                    log_skipped_file(path, stem, &err.to_string());
+                    SniffedFileResult::Skipped
                 }
             }
         }
         DetectedConfigKind::Core(plat) => {
-            if let Err(err) = Tree::from_str(plat, &text) {
-                log_skipped_file(path, &dev_name, &err.to_string());
-                return false;
+            if eager_validate_core {
+                let Ok(text) = fs::read_to_string(path) else {
+                    return SniffedFileResult::Skipped;
+                };
+                if text.trim().is_empty()
+                    || text.contains("!!python/")
+                    || text.contains("__dict__:")
+                {
+                    return SniffedFileResult::Skipped;
+                }
+                if let Err(err) = Tree::from_str(plat, &text) {
+                    let stem = path
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("device");
+                    log_skipped_file(path, stem, &err.to_string());
+                    return SniffedFileResult::Skipped;
+                }
             }
-            raw_sources.insert(dev_name.clone(), (Some(plat), text.clone()));
-            typed_cli.insert(dev_name, (plat, text));
-            true
+            SniffedFileResult::CoreLazy {
+                path: path.to_path_buf(),
+                platform: plat,
+            }
         }
     }
 }
 
-fn attach_dir_sidecars(mut net: Network, canon: &Path) -> Network {
+fn sniff_candidates_parallel(
+    candidates: &[PathBuf],
+    eager_validate_core: bool,
+) -> (Vec<SniffedFileResult>, usize) {
+    if candidates.is_empty() {
+        return (Vec::new(), 0);
+    }
+    let worker_count = std::thread::available_parallelism()
+        .map_or(4, std::num::NonZeroUsize::get)
+        .clamp(1, 16)
+        .min(candidates.len());
+    let chunk_size = candidates.len().div_ceil(worker_count);
+    let mut accepted = Vec::with_capacity(candidates.len());
+    let mut skipped = 0_usize;
+
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = candidates
+            .chunks(chunk_size)
+            .map(|chunk| {
+                scope.spawn(move || {
+                    let mut local_ok = Vec::with_capacity(chunk.len());
+                    let mut local_skip = 0_usize;
+                    for path in chunk {
+                        match sniff_single_candidate(path, eager_validate_core) {
+                            SniffedFileResult::Skipped => local_skip += 1,
+                            other => local_ok.push(other),
+                        }
+                    }
+                    (local_ok, local_skip)
+                })
+            })
+            .collect();
+        for handle in handles {
+            if let Ok((local_ok, local_skip)) = handle.join() {
+                accepted.extend(local_ok);
+                skipped += local_skip;
+            }
+        }
+    });
+    (accepted, skipped)
+}
+
+fn read_dir_sidecars(canon: &Path) -> (Option<Layer1Topology>, Option<OperationalFactBundle>) {
+    let mut l1_opt = None;
     for l1_name in ["layer1_topology.json", "topology.json"] {
         let candidate = canon.join(l1_name);
         if candidate.is_file() {
             match parse_layer1_file(&candidate) {
                 Ok(l1) => {
-                    net = net.with_layer1(l1);
+                    l1_opt = Some(l1);
                     break;
                 }
                 Err(err) => log_skipped_file(&candidate, l1_name, &err.to_string()),
@@ -1654,34 +2245,38 @@ fn attach_dir_sidecars(mut net: Network, canon: &Path) -> Network {
         }
     }
     let facts_path = canon.join("facts.json");
-    if facts_path.is_file()
+    let facts_opt = if facts_path.is_file()
         && let Ok(facts_text) = fs::read_to_string(&facts_path)
         && let Ok(facts) = serde_json::from_str::<OperationalFactBundle>(&facts_text)
     {
-        net = net.with_facts(facts);
-    }
-    net
+        Some(facts)
+    } else {
+        None
+    };
+    (l1_opt, facts_opt)
 }
 
 /// Loads any local directory of network configuration files (`*.cfg`, `*.conf`, `*.txt`,
 /// `*.set`, or UTF-8 config files) recursively as **ONE single snapshot** backed by
-/// lazy hydration (`LazySnapshot`).
+/// zero-parse parallel 4 KB discovery and on-demand lazy hydration (`0` devices hydrated
+/// at load time).
 ///
 /// Supports flat `<dir>/<device>.cfg` layouts, nested `<dir>/<device>/running-config`
-/// layouts, and multi-subdirectory repositories. Automatically skips non-config files
-/// (YAML/Python dumps, operational facts, docs, binaries) and logs a warning while
-/// skipping any individual file that fails to parse so one corrupt file never aborts
-/// the snapshot.
+/// layouts, and multi-subdirectory repositories with 4,600+ devices in sub-second time.
+/// Automatically skips non-config files (YAML/Python dumps, operational facts, docs,
+/// binaries) and logs a warning while skipping any individual file that fails to parse.
 ///
 /// # Errors
 ///
 /// Returns [`ServerError`] if `dir` does not exist, is not a directory, or contains no
 /// loadable configuration files.
+#[allow(clippy::too_many_lines)]
 pub fn load_config_dir(
     id: impl Into<String>,
     dir: &Path,
     name_override: Option<String>,
 ) -> Result<LoadedDataset, ServerError> {
+    let started = Instant::now();
     let id = id.into();
     let canon = fs::canonicalize(dir).map_err(|err| {
         ServerError::NotFound(format!(
@@ -1696,50 +2291,94 @@ pub fn load_config_dir(
         )));
     }
 
-    let mut files = Vec::new();
-    collect_config_files_recursive(&canon, 0, true, &mut files);
-    if files.is_empty() {
+    // Step 1: Fast metadata-only recursive walk (zero file opens).
+    let mut candidate_paths = Vec::new();
+    collect_config_files_recursive(&canon, 0, false, &mut candidate_paths);
+    if candidate_paths.is_empty() {
         return Err(ServerError::BadRequest(format!(
             "directory '{}' contains no loadable config files",
             canon.display()
         )));
     }
 
-    let dev_names = compute_device_names(&canon, &files);
-    let mut typed_cli: BTreeMap<String, (Platform, String)> = BTreeMap::new();
-    let mut neutral_overrides: BTreeMap<String, NeutralDeviceConfig> = BTreeMap::new();
-    let mut raw_sources: BTreeMap<String, (Option<Platform>, String)> = BTreeMap::new();
-    let mut skipped_count: usize = 0;
-
-    for (path, dev_name) in files.into_iter().zip(dev_names) {
-        if !ingest_config_file(
-            &path,
-            dev_name,
-            &mut typed_cli,
-            &mut neutral_overrides,
-            &mut raw_sources,
-        ) {
-            skipped_count += 1;
-        }
-    }
-
-    if skipped_count > 0 {
-        tracing::info!(
-            dir = %canon.display(),
-            loaded_devices = typed_cli.len() + neutral_overrides.len(),
-            skipped_files = skipped_count,
-            "completed directory load with skipped non-config or unparseable files"
-        );
-    }
-
-    if typed_cli.is_empty() && neutral_overrides.is_empty() {
+    // Step 2: Parallel 4 KB sniffing via `std::thread::scope` (zero `Tree::from_str` on large repos).
+    let eager_validate_core = candidate_paths.len() <= SMALL_DIR_EAGER_VALIDATE_LIMIT;
+    let (sniffed, skipped_count) = sniff_candidates_parallel(&candidate_paths, eager_validate_core);
+    if sniffed.is_empty() {
         return Err(ServerError::BadRequest(format!(
             "directory '{}' contained no parseable configuration files",
             canon.display()
         )));
     }
 
-    let net = attach_dir_sidecars(Network::from_typed_configs(typed_cli), &canon);
+    let accepted_paths: Vec<PathBuf> = sniffed
+        .iter()
+        .filter_map(|item| match item {
+            SniffedFileResult::CoreLazy { path, .. }
+            | SniffedFileResult::PreLowered { path, .. } => Some(path.clone()),
+            SniffedFileResult::Skipped => None,
+        })
+        .collect();
+    let dev_names = compute_device_names(&canon, &accepted_paths);
+
+    let mut lazy_files: BTreeMap<String, LazyFileEntry> = BTreeMap::new();
+    let mut neutral_overrides: BTreeMap<String, NeutralDeviceConfig> = BTreeMap::new();
+    let mut raw_sources: BTreeMap<String, (Option<Platform>, String)> = BTreeMap::new();
+
+    for (item, dev_name) in sniffed.into_iter().zip(dev_names) {
+        match item {
+            SniffedFileResult::CoreLazy { path, platform } => {
+                let rel_parent = path
+                    .strip_prefix(&canon)
+                    .ok()
+                    .and_then(Path::parent)
+                    .map(normalize_rel_path);
+                let site = infer_site_hint(&dev_name, rel_parent.as_deref());
+                let role = infer_role_hint(&dev_name);
+                lazy_files.insert(
+                    dev_name,
+                    LazyFileEntry {
+                        path,
+                        platform,
+                        site,
+                        role,
+                    },
+                );
+            }
+            SniffedFileResult::PreLowered {
+                neutral, raw_text, ..
+            } => {
+                raw_sources.insert(dev_name.clone(), (None, raw_text));
+                neutral_overrides.insert(dev_name, *neutral);
+            }
+            SniffedFileResult::Skipped => {}
+        }
+    }
+
+    if skipped_count > 0 {
+        tracing::info!(
+            dir = %canon.display(),
+            loaded_devices = lazy_files.len() + neutral_overrides.len(),
+            skipped_files = skipped_count,
+            "completed parallel directory discovery with skipped non-config or unparseable files"
+        );
+    }
+
+    if lazy_files.is_empty() && neutral_overrides.is_empty() {
+        return Err(ServerError::BadRequest(format!(
+            "directory '{}' contained no parseable configuration files",
+            canon.display()
+        )));
+    }
+
+    let (layer1_topology, operational_facts) = read_dir_sidecars(&canon);
+    let mut net = Network::from_typed_configs(BTreeMap::<String, (Platform, String)>::new());
+    if let Some(l1) = &layer1_topology {
+        net = net.with_layer1(l1.clone());
+    }
+    if let Some(facts) = &operational_facts {
+        net = net.with_facts(facts.clone());
+    }
     let holder = if neutral_overrides.is_empty() {
         NetworkHolder::Direct(Arc::new(net))
     } else {
@@ -1756,6 +2395,7 @@ pub fn load_config_dir(
             .unwrap_or(&id)
             .to_string()
     });
+    let load_duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
 
     Ok(LoadedDataset {
         id,
@@ -1767,7 +2407,12 @@ pub fn load_config_dir(
         scenario_checks: Vec::new(),
         hosts: Vec::new(),
         raw_sources,
+        lazy_files,
+        layer1_topology,
+        operational_facts,
+        load_duration_ms,
         source_path: Some(canon),
+        hydrated_lazy: Arc::new(RwLock::new(BTreeMap::new())),
         snapshot_cache: Arc::new(OnceLock::new()),
         dataplane_cache: Arc::new(OnceLock::new()),
     })

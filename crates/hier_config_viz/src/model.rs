@@ -269,6 +269,31 @@ pub struct VisualGraphStats {
     pub truncated: bool,
 }
 
+/// Device-count threshold above which [`crate::build_visual_graph_from_snapshot`]
+/// automatically engages cohort folding to keep initial SVG & layout rendering sub-100ms.
+pub const LARGE_FLEET_FOLD_THRESHOLD: usize = 120;
+
+/// Maximum visible cohort/device nodes emitted when large-fleet auto-folding is active.
+pub const MAX_AUTO_FOLD_NODES: usize = 100;
+
+/// Maximum visible edges emitted when large-fleet auto-folding is active.
+pub const MAX_AUTO_FOLD_EDGES: usize = 300;
+
+/// Lightweight metadata for an unhydrated device used to build a zero-hydration
+/// large-fleet cohort overview [`VisualGraph`] without parsing config files.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LazyDeviceSummary {
+    /// Canonical device hostname / identifier.
+    pub id: String,
+    /// Detected platform name (e.g., `"CISCO_IOS"`, `"ARISTA_EOS"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub platform: Option<String>,
+    /// Inferred site or directory grouping key.
+    pub site: String,
+    /// Inferred device role (`"router"`, `"switch"`, `"firewall"`, `"load_balancer"`, `"device"`).
+    pub role: String,
+}
+
 /// Deterministic, transport-agnostic topology scene intermediate representation.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct VisualGraph {
@@ -276,6 +301,10 @@ pub struct VisualGraph {
     pub lens: Lens,
     /// Whether symmetry folding was enabled.
     pub folded: bool,
+    /// `true` when large-fleet auto-folding (`total_devices > LARGE_FLEET_FOLD_THRESHOLD`)
+    /// was automatically applied to keep the canvas bounded and responsive.
+    #[serde(default)]
+    pub auto_folded: bool,
     /// Optional Cone-of-Influence root node(s) applied.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub coi_roots: Vec<String>,

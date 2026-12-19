@@ -1475,9 +1475,14 @@ pub const STUDIO_JS: &str = r##"
     if (node.kind === 'folded_cohort' && node.folded_members?.length) {
       const cohortId = m.cohort_id || node.id.replace(/^cohort:/, '');
       const expandHref = `/?snapshot=${snapEnc}&tab=topology&lens=${lensEnc}&fold=true&expand_cohort=${encodeURIComponent(cohortId)}`;
-      html += `<div class="drawer-section"><div class="drawer-section-title">Symmetry Cohort (×${node.folded_count})</div>` +
+      const extraCount = Math.max(0, (node.folded_count || 0) - node.folded_members.length);
+      html += `<div class="drawer-section"><div class="drawer-section-title">Fleet Cohort (×${node.folded_count})</div>` +
         `<div style="display:flex;flex-wrap:wrap;gap:6px;margin-bottom:10px;">` +
-        node.folded_members.map((mem) => `<span class="pill mono">${escapeHtml(mem)}</span>`).join('') +
+        node.folded_members.map((mem) => {
+          const coiHref = `/?snapshot=${snapEnc}&tab=topology&lens=${lensEnc}&coi=${encodeURIComponent(mem)}&coi_hops=2`;
+          return `<a class="pill mono" href="${coiHref}" title="Focus Cone-of-Influence on ${escapeHtml(mem)}">${escapeHtml(mem)}</a>`;
+        }).join('') +
+        (extraCount > 0 ? `<span class="pill muted">+${extraCount} more · press ⌘K to search</span>` : '') +
         `</div><a class="btn btn-sm" href="${expandHref}">Expand Cohort on Canvas</a></div>`;
     }
 
@@ -2042,29 +2047,67 @@ pub const STUDIO_JS: &str = r##"
     return out;
   };
 
-  const renderCmdList = (q) => {
+  let cmdSearchTimer = null;
+  let cmdRemoteItems = [];
+  let cmdLastRemoteQuery = '';
+
+  const renderCmdItemsNow = (needle) => {
     if (!cmdList) return;
-    const needle = (q || '').trim().toLowerCase();
-    const filtered = cmdItems.filter((it) =>
+    const localFiltered = cmdItems.filter((it) =>
       !needle || `${it.type} ${it.title} ${it.sub}`.toLowerCase().includes(needle)
-    ).slice(0, 40);
-    cmdIndex = Math.min(cmdIndex, Math.max(0, filtered.length - 1));
-    if (!filtered.length) {
+    );
+    const combined = [...cmdRemoteItems, ...localFiltered].slice(0, 40);
+    cmdIndex = Math.min(cmdIndex, Math.max(0, combined.length - 1));
+    if (!combined.length) {
       cmdList.innerHTML = `<div class="muted" style="padding:18px;text-align:center;">No matching devices, links, datasets, or questions.</div>`;
+      cmdList._filtered = [];
       return;
     }
-    cmdList.innerHTML = filtered.map((it, idx) =>
+    cmdList.innerHTML = combined.map((it, idx) =>
       `<div class="cmd-item${idx === cmdIndex ? ' is-active' : ''}" data-cmd-idx="${idx}">` +
       `<div><strong>${escapeHtml(it.title)}</strong><div class="muted" style="font-size:11.5px;">${escapeHtml(it.sub)}</div></div>` +
       `<span class="pill">${escapeHtml(it.type)}</span></div>`
     ).join('');
     cmdList.querySelectorAll('.cmd-item').forEach((el) => {
       el.addEventListener('click', () => {
-        const it = filtered[Number(el.getAttribute('data-cmd-idx'))];
+        const it = combined[Number(el.getAttribute('data-cmd-idx'))];
         if (it) it.action();
       });
     });
-    cmdList._filtered = filtered;
+    cmdList._filtered = combined;
+  };
+
+  const renderCmdList = (q) => {
+    if (!cmdList) return;
+    const needle = (q || '').trim().toLowerCase();
+    if (!needle) {
+      cmdRemoteItems = [];
+      cmdLastRemoteQuery = '';
+    }
+    renderCmdItemsNow(needle);
+    if (meta.largeFleet && meta.snapshot && needle.length >= 1 && needle !== cmdLastRemoteQuery) {
+      clearTimeout(cmdSearchTimer);
+      cmdSearchTimer = setTimeout(async () => {
+        cmdLastRemoteQuery = needle;
+        const snapEnc = encodeURIComponent(meta.snapshot);
+        const lensEnc = encodeURIComponent(meta.lens || 'l3_routing');
+        try {
+          const res = await fetch(`/api/v1/snapshots/${snapEnc}/devices?q=${encodeURIComponent(needle)}&limit=25`);
+          if (!res.ok) return;
+          const devs = await res.json();
+          if (cmdLastRemoteQuery !== needle) return;
+          cmdRemoteItems = (Array.isArray(devs) ? devs : []).map((dev) => ({
+            type: 'Focus CoI',
+            title: dev,
+            sub: 'Hydrate device + 2-hop Cone of Influence on canvas',
+            action: () => {
+              window.location.href = `/?snapshot=${snapEnc}&tab=topology&lens=${lensEnc}&coi=${encodeURIComponent(dev)}&coi_hops=2`;
+            }
+          }));
+          renderCmdItemsNow(needle);
+        } catch (_) {}
+      }, 120);
+    }
   };
 
   const openCmd = () => {
