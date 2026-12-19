@@ -15,10 +15,7 @@ use hier_config_dataplane::{
     BgpRouteConstraints, Dataplane, SearchRoutePolicyQuery, SymbolicBgpRoute,
     compare_route_policies,
 };
-use hier_config_ir::{
-    DEFAULT_VRF, FhrpProtocol, RoutePolicyAction, evaluate_route_policy_full,
-    format_ospf_area_dotted,
-};
+use hier_config_ir::{DEFAULT_VRF, FhrpProtocol, RoutePolicyAction, format_ospf_area_dotted};
 use hier_config_topology::NetworkSnapshot;
 
 use crate::answer::{AnswerRow, AnswerTable, AnswerValue};
@@ -191,15 +188,7 @@ fn validate_policy_action(
     let witness = query.execute(model)?;
 
     let mut ctx = witness.input_route.to_policy_context();
-    let permitted = evaluate_route_policy_full(
-        policy,
-        &mut ctx,
-        &model.policy.prefix_lists,
-        &model.policy.community_lists,
-        &model.policy.as_path_lists,
-        model.ipv4_acls_or_empty(),
-        &model.policy.route_policies,
-    );
+    let permitted = crate::dsl::eval_route_policy_for_model(policy, &mut ctx, model);
     let concrete_action = if permitted {
         RoutePolicyAction::Permit
     } else {

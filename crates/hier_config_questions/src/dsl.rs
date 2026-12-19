@@ -2,18 +2,38 @@
 //! row construction, specifier filtering, and canonical sorting.
 
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 use hier_config_core::Platform;
-use hier_config_dataplane::{Flow, RouteProtocol, StartLocation, SymbolicBgpRoute, Trace};
+use hier_config_dataplane::{
+    CompactNextHop, Flow, FlowDisposition, RouteProtocol, StartLocation, SymbolicBgpRoute, Trace,
+};
 use hier_config_ir::{
-    AclAction, BgpNeighbor, BgpOrigin, BgpProcess, DEFAULT_VRF, InterfaceConfig,
-    NeutralDeviceConfig, RoutePolicyAction, SecretValue, SnatMode, StructureKind,
+    AclAction, BgpNeighbor, BgpOrigin, BgpProcess, DEFAULT_VRF, InterfaceConfig, NeutralConfig,
+    NeutralDeviceConfig, OspfProcess, RoutePolicy, RoutePolicyAction, RoutePolicyContext,
+    SecretValue, SnatMode, StructureKind, evaluate_route_policy_full,
 };
 use hier_config_topology::NetworkSnapshot;
 
 use crate::answer::{AnswerRow, AnswerValue};
 use crate::questions::disposition_name;
+
+/// Successful packet delivery dispositions shared across reachability and audit checks.
+pub(crate) const SUCCESS_DISPOSITIONS: [FlowDisposition; 3] = [
+    FlowDisposition::Accepted,
+    FlowDisposition::DeliveredToSubnet,
+    FlowDisposition::ExitsNetwork,
+];
+
+/// Non-delivery / error dispositions shared across reachability and audit checks.
+pub(crate) const FAILURE_DISPOSITIONS: [FlowDisposition; 6] = [
+    FlowDisposition::DeniedIn,
+    FlowDisposition::DeniedOut,
+    FlowDisposition::NoRoute,
+    FlowDisposition::NullRouted,
+    FlowDisposition::NeighborUnreachable,
+    FlowDisposition::Loop,
+];
 
 /// Maps short type tags to [`AnswerColumnType`].
 macro_rules! answer_col_type {
@@ -51,6 +71,15 @@ macro_rules! answer_row {
         $crate::answer::AnswerRow::new()
             $( .with_value($key, $val) )*
     };
+}
+
+/// Builds an [`AnswerValue::Map`] from concise `"key" => value` pairs.
+macro_rules! answer_map {
+    ( $( $key:literal => $val:expr ),* $(,)? ) => {{
+        let mut map = std::collections::BTreeMap::new();
+        $( map.insert($key.to_string(), $crate::answer::AnswerValue::from($val)); )*
+        $crate::answer::AnswerValue::Map(map)
+    }};
 }
 
 /// Generates standard `new()` and `with_*()` builder methods for a `*Question` struct.
@@ -241,19 +270,16 @@ macro_rules! define_table_question {
         columns = { $( $col:literal : $cty:ident ),* $(,)? },
         rows($rows:ident) $body:block
     ) => {
-        define_question! {
+        define_table_question! {
             $(#[$meta])*
-            pub struct $name(nodes);
-        }
-        impl $name {
-            /// Executes this question and returns a deterministically sorted [`AnswerTable`].
-            #[must_use]
-            pub fn execute(&$self, $inp: $inp_ty) -> $crate::answer::AnswerTable {
-                let mut $rows = Vec::new();
-                $body
-                $crate::answer::AnswerTable::new($table, answer_columns! { $( $col: $cty ),* })
-                    .with_rows($rows)
+            pub struct $name {
+                /// Optional device name filter.
+                nodes: Vec<String> => set with_nodes,
             }
+            table = $table,
+            input($self, $inp: $inp_ty),
+            columns = { $( $col: $cty ),* },
+            rows($rows) $body
         }
     };
     (
@@ -429,49 +455,22 @@ pub(crate) const fn policy_action_name(action: RoutePolicyAction) -> &'static st
 
 /// Serializes a [`SymbolicBgpRoute`] into an [`AnswerValue::Map`].
 pub(crate) fn symbolic_route_to_answer_value(route: &SymbolicBgpRoute) -> AnswerValue {
-    let mut map = BTreeMap::new();
-    map.insert(
-        "prefix".to_string(),
-        AnswerValue::String(route.prefix.to_string()),
-    );
-    map.insert(
-        "local_preference".to_string(),
-        AnswerValue::Int(i64::from(route.local_preference)),
-    );
-    map.insert("med".to_string(), AnswerValue::Int(i64::from(route.med)));
-    map.insert("tag".to_string(), AnswerValue::Int(i64::from(route.tag)));
-    map.insert(
-        "origin".to_string(),
-        AnswerValue::String(bgp_origin_name(route.origin).to_string()),
-    );
-    map.insert(
-        "communities".to_string(),
-        AnswerValue::List(
-            route
-                .communities
-                .iter()
-                .cloned()
-                .map(AnswerValue::String)
-                .collect(),
-        ),
-    );
-    map.insert(
-        "as_path".to_string(),
-        AnswerValue::List(
+    answer_map! {
+        "prefix" => route.prefix.to_string(),
+        "local_preference" => i64::from(route.local_preference),
+        "med" => i64::from(route.med),
+        "tag" => i64::from(route.tag),
+        "origin" => bgp_origin_name(route.origin),
+        "communities" => str_list(route.communities.iter().cloned()),
+        "as_path" => AnswerValue::List(
             route
                 .as_path
                 .iter()
                 .map(|&asn| AnswerValue::Int(i64::from(asn)))
                 .collect(),
         ),
-    );
-    map.insert(
-        "next_hop".to_string(),
-        route
-            .next_hop
-            .map_or(AnswerValue::Null, |ip| AnswerValue::String(ip.to_string())),
-    );
-    AnswerValue::Map(map)
+        "next_hop" => route.next_hop.map(|ip| ip.to_string()),
+    }
 }
 
 /// Canonical string representation of a [`StartLocation`].
@@ -484,44 +483,101 @@ pub(crate) fn format_start_location(start: &StartLocation) -> String {
 
 /// Serializes a concrete [`Flow`] into an [`AnswerValue::Map`].
 pub(crate) fn flow_to_value(flow: Flow) -> AnswerValue {
-    let mut map = BTreeMap::new();
-    map.insert(
-        "src_ip".to_string(),
-        AnswerValue::from(flow.src_ip.to_string()),
-    );
-    map.insert(
-        "dst_ip".to_string(),
-        AnswerValue::from(flow.dst_ip.to_string()),
-    );
-    map.insert(
-        "ip_protocol".to_string(),
-        AnswerValue::from(flow.ip_protocol),
-    );
-    map.insert("src_port".to_string(), AnswerValue::from(flow.src_port));
-    map.insert("dst_port".to_string(), AnswerValue::from(flow.dst_port));
-    map.insert("icmp_type".to_string(), AnswerValue::from(flow.icmp_type));
-    map.insert("icmp_code".to_string(), AnswerValue::from(flow.icmp_code));
-    map.insert(
-        "tcp_flags".to_string(),
-        AnswerValue::from(flow.tcp_flags.bits()),
-    );
-    AnswerValue::Map(map)
+    answer_map! {
+        "src_ip" => flow.src_ip.to_string(),
+        "dst_ip" => flow.dst_ip.to_string(),
+        "ip_protocol" => flow.ip_protocol,
+        "src_port" => flow.src_port,
+        "dst_port" => flow.dst_port,
+        "icmp_type" => flow.icmp_type,
+        "icmp_code" => flow.icmp_code,
+        "tcp_flags" => flow.tcp_flags.bits(),
+    }
+}
+
+/// Serializes a [`Trace`]'s hops into an [`AnswerValue::List`] of `"node(vrf)"` strings.
+pub(crate) fn trace_hops_to_value(trace: &Trace) -> AnswerValue {
+    str_list(trace.hops.iter().map(|h| format!("{}({})", h.node, h.vrf)))
 }
 
 /// Serializes a [`Trace`] into an [`AnswerValue::Map`].
 pub(crate) fn trace_to_value(trace: &Trace) -> AnswerValue {
-    let hops = trace
-        .hops
-        .iter()
-        .map(|h| AnswerValue::from(format!("{}({})", h.node, h.vrf)))
-        .collect();
-    let mut map = BTreeMap::new();
-    map.insert(
-        "disposition".to_string(),
-        AnswerValue::from(disposition_name(trace.disposition)),
-    );
-    map.insert("hops".to_string(), AnswerValue::List(hops));
-    AnswerValue::Map(map)
+    answer_map! {
+        "disposition" => disposition_name(trace.disposition),
+        "hops" => trace_hops_to_value(trace),
+    }
+}
+
+/// Collects all OSPF area IDs referenced by `ospf` (explicit areas, networks, and interface areas).
+pub(crate) fn ospf_area_ids(ospf: &OspfProcess) -> BTreeSet<u32> {
+    ospf.areas
+        .keys()
+        .copied()
+        .chain(ospf.networks.iter().map(|n| n.area))
+        .chain(ospf.interface_areas.values().copied())
+        .collect()
+}
+
+/// Evaluates `policy` against `ctx` using all policy tables from `model`.
+pub(crate) fn eval_route_policy_for_model(
+    policy: &RoutePolicy,
+    ctx: &mut RoutePolicyContext,
+    model: &NeutralConfig,
+) -> bool {
+    evaluate_route_policy_full(
+        policy,
+        ctx,
+        &model.policy.prefix_lists,
+        &model.policy.community_lists,
+        &model.policy.as_path_lists,
+        model.ipv4_acls_or_empty(),
+        &model.policy.route_policies,
+    )
+}
+
+/// Decodes a [`CompactNextHop`] into `(nh_type, nh_ip, nh_iface, next_vrf)` using packed RIB tables.
+pub(crate) fn decode_compact_next_hop<'a>(
+    nh: CompactNextHop,
+    ifaces: &'a [String],
+    neighbors: &[std::net::IpAddr],
+    next_vrfs: &'a [String],
+) -> (
+    &'static str,
+    Option<std::net::IpAddr>,
+    Option<&'a str>,
+    Option<&'a str>,
+) {
+    match nh {
+        CompactNextHop::Connected { iface } => (
+            "connected",
+            None,
+            Some(ifaces.get(usize::from(iface.0)).map_or("", String::as_str)),
+            None,
+        ),
+        CompactNextHop::Forward { iface, neighbor } => {
+            let if_s = ifaces.get(usize::from(iface.0)).map_or("", String::as_str);
+            if !neighbor.is_none()
+                && let Some(&addr) = neighbors.get(usize::from(neighbor.0))
+            {
+                ("interface_and_ip", Some(addr), Some(if_s), None)
+            } else {
+                ("interface", None, Some(if_s), None)
+            }
+        }
+        CompactNextHop::Ip { neighbor } => (
+            "ip",
+            neighbors.get(usize::from(neighbor.0)).copied(),
+            None,
+            None,
+        ),
+        CompactNextHop::Discard => ("discard", None, None, None),
+        CompactNextHop::NextVrf { vrf } => (
+            "next_vrf",
+            None,
+            None,
+            Some(next_vrfs.get(usize::from(vrf.0)).map_or("", String::as_str)),
+        ),
+    }
 }
 
 /// Serializes a slice of [`Trace`]s into an [`AnswerValue::List`].

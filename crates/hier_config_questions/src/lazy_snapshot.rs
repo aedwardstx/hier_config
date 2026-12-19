@@ -854,10 +854,7 @@ impl LazySnapshot {
         let scoped =
             self.prepare_flow_cone(Some(start_node), Some(flow.src_ip), Some(flow.dst_ip))?;
         let dp = self.build_dataplane(&scoped);
-        let start = StartLocation::NodeVrf {
-            node: start_node.to_string(),
-            vrf: DEFAULT_VRF.to_string(),
-        };
+        let start = StartLocation::node_vrf(start_node, DEFAULT_VRF);
         Ok(TracerouteQuestion::new(start, flow).execute(&dp))
     }
 
@@ -872,11 +869,7 @@ impl LazySnapshot {
         start_node: &str,
         flow: Flow,
     ) -> Result<TraceReport, QuestionError> {
-        let start = StartLocation::NodeVrf {
-            node: start_node.to_string(),
-            vrf: DEFAULT_VRF.to_string(),
-        };
-        self.traceroute_detailed_at(start, flow)
+        self.traceroute_detailed_at(StartLocation::node_vrf(start_node, DEFAULT_VRF), flow)
     }
 
     /// Executes concrete `traceroute` from an explicit [`StartLocation`] (node,
@@ -1060,11 +1053,7 @@ impl LazySnapshot {
         start_node: &str,
         flow: Flow,
     ) -> Result<PolicyPathReport, QuestionError> {
-        let start = StartLocation::NodeVrf {
-            node: start_node.to_string(),
-            vrf: DEFAULT_VRF.to_string(),
-        };
-        self.policy_path_at(start, flow)
+        self.policy_path_at(StartLocation::node_vrf(start_node, DEFAULT_VRF), flow)
     }
 
     /// Executes `policy_path` from an explicit [`StartLocation`] (node, VRF, or ingress interface).
@@ -1138,9 +1127,7 @@ impl LazySnapshot {
         prefix: Option<&str>,
         protocols: &[String],
     ) -> Result<AnswerTable, QuestionError> {
-        self.stats.tier3_queries += 1;
-        let full = self.materialize()?;
-        let dp = self.build_dataplane(&full);
+        let dp = self.prepare_tier3_dataplane()?;
         let mut q = RoutesQuestion::new();
         if !nodes.is_empty() {
             q = q.with_nodes(nodes.to_vec());
@@ -1212,9 +1199,7 @@ impl LazySnapshot {
         node: Option<&str>,
         vrf: Option<&str>,
     ) -> Result<AnswerTable, QuestionError> {
-        self.stats.tier3_queries += 1;
-        let full = self.materialize()?;
-        let dp = self.build_dataplane(&full);
+        let dp = self.prepare_tier3_dataplane()?;
         let mut q = LpmRoutesQuestion::new(ip);
         if let Some(n) = node {
             q = q.with_nodes(vec![n.to_string()]);

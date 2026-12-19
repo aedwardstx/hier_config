@@ -134,6 +134,47 @@ pub(crate) fn deny_all_acl(name: &str) -> IpAccessList {
     }
 }
 
+pub(crate) fn zone_firewall_base(allow_https_log: bool) -> NeutralConfig {
+    let mut fw = NeutralConfig::new();
+    add_v4_iface(&mut fw, "port1", "192.0.2.1/24");
+    add_v4_iface(&mut fw, "port2", "198.51.100.1/24");
+    for (z, iface) in [("trust", "port1"), ("untrust", "port2")] {
+        fw.security_mut().security_zones.insert(
+            z.to_string(),
+            hier_config_ir::SecurityZone::new(z).with_interface(iface),
+        );
+    }
+    let mut rule = hier_config_ir::ZonePolicyRule::new("allow-https", AclAction::Permit)
+        .with_src_zone("trust")
+        .with_dst_zone("untrust")
+        .with_src_prefix(ip_pfx("192.0.2.0/24"))
+        .with_dst_prefix(ip_pfx("198.51.100.0/24"))
+        .with_ip_protocol(IpProtocol::Tcp)
+        .with_dst_port(hier_config_ir::PortRange::single(443));
+    if allow_https_log {
+        rule = rule.with_application("HTTPS").with_log(true);
+    }
+    fw.security_mut()
+        .zone_policies
+        .push(std::sync::Arc::new(rule));
+    fw
+}
+
+pub(crate) fn wrap_fw_client_server(fw: NeutralConfig) -> hier_config_topology::NetworkSnapshot {
+    hier_config_topology::NetworkSnapshot::new()
+        .with_device("fw1", NeutralDeviceConfig::from_model(fw))
+        .with_host(
+            hier_config_topology::HostEndpoint::new("client", "eth0")
+                .with_ipv4(v4_pfx("192.0.2.10/24"))
+                .with_gateway_ipv4(Ipv4Addr::new(192, 0, 2, 1)),
+        )
+        .with_host(
+            hier_config_topology::HostEndpoint::new("server", "eth0")
+                .with_ipv4(v4_pfx("198.51.100.10/24"))
+                .with_gateway_ipv4(Ipv4Addr::new(198, 51, 100, 1)),
+        )
+}
+
 pub(crate) fn assert_table_parity(actual: &AnswerTable, expected: &AnswerTable) {
     assert_eq!(actual.len(), expected.len());
     assert_eq!(actual, expected);

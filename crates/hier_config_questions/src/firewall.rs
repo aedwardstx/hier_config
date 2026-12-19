@@ -175,54 +175,18 @@ pub fn assert_stateful_bidirectional_reachability(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_support::{add_v4_iface, ip_pfx, tcp_flow, v4_pfx};
+    use crate::test_support::{tcp_flow, wrap_fw_client_server, zone_firewall_base};
     use hier_config_dataplane::TcpFlags;
-    use hier_config_ir::{
-        IpProtocol, NeutralConfig, NeutralDeviceConfig, PortRange, SecurityZone, ZonePolicyRule,
-    };
-    use hier_config_topology::HostEndpoint;
-    use std::net::Ipv4Addr;
+    use hier_config_ir::ZonePolicyRule;
 
     fn build_snapshot() -> NetworkSnapshot {
-        let mut fw = NeutralConfig::new();
-        add_v4_iface(&mut fw, "port1", "192.0.2.1/24");
-        add_v4_iface(&mut fw, "port2", "198.51.100.1/24");
-        for (z, iface) in [("trust", "port1"), ("untrust", "port2")] {
-            fw.security_mut()
-                .security_zones
-                .insert(z.to_string(), SecurityZone::new(z).with_interface(iface));
-        }
-        fw.security_mut().zone_policies.extend([
-            std::sync::Arc::new(
-                ZonePolicyRule::new("allow-https", AclAction::Permit)
-                    .with_src_zone("trust")
-                    .with_dst_zone("untrust")
-                    .with_src_prefix(ip_pfx("192.0.2.0/24"))
-                    .with_dst_prefix(ip_pfx("198.51.100.0/24"))
-                    .with_ip_protocol(IpProtocol::Tcp)
-                    .with_dst_port(PortRange::single(443))
-                    .with_application("HTTPS")
-                    .with_log(true),
-            ),
-            std::sync::Arc::new(
-                ZonePolicyRule::new("deny-all", AclAction::Deny)
-                    .with_src_zone("untrust")
-                    .with_dst_zone("trust"),
-            ),
-        ]);
-
-        NetworkSnapshot::new()
-            .with_device("fw1", NeutralDeviceConfig::from_model(fw))
-            .with_host(
-                HostEndpoint::new("client", "eth0")
-                    .with_ipv4(v4_pfx("192.0.2.10/24"))
-                    .with_gateway_ipv4(Ipv4Addr::new(192, 0, 2, 1)),
-            )
-            .with_host(
-                HostEndpoint::new("server", "eth0")
-                    .with_ipv4(v4_pfx("198.51.100.10/24"))
-                    .with_gateway_ipv4(Ipv4Addr::new(198, 51, 100, 1)),
-            )
+        let mut fw = zone_firewall_base(true);
+        fw.security_mut().zone_policies.push(std::sync::Arc::new(
+            ZonePolicyRule::new("deny-all", AclAction::Deny)
+                .with_src_zone("untrust")
+                .with_dst_zone("trust"),
+        ));
+        wrap_fw_client_server(fw)
     }
 
     #[test]

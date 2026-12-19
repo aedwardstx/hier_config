@@ -998,15 +998,9 @@ fn greedy_hitting_set(sets: &[Vec<usize>], universe: &[String]) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_support::{add_v4_iface, ip_pfx, tcp_flow, v4_ip, v4_pfx};
+    use crate::test_support::{ip_pfx, tcp_flow, v4_ip};
     use hier_config_dataplane::TcpFlags;
-    use hier_config_ir::{
-        AclAction, IpProtocol, NatKind, NatRule, NeutralConfig, NeutralDeviceConfig, PortRange,
-        SecurityZone, ZonePolicyRule,
-    };
-    use hier_config_topology::HostEndpoint;
-    use std::net::Ipv4Addr;
-    use std::sync::Arc;
+    use hier_config_ir::{NatKind, NatRule};
 
     #[test]
     fn minimal_cut_set_finds_single_choke_point_and_multi_fw_cut() {
@@ -1057,23 +1051,7 @@ mod tests {
 
     #[test]
     fn zone_firewall_with_snat_records_zones_and_pre_post_nat_tuples() {
-        let mut fw = NeutralConfig::new();
-        add_v4_iface(&mut fw, "port1", "192.0.2.1/24");
-        add_v4_iface(&mut fw, "port2", "198.51.100.1/24");
-        for (z, iface) in [("trust", "port1"), ("untrust", "port2")] {
-            fw.security_mut()
-                .security_zones
-                .insert(z.to_string(), SecurityZone::new(z).with_interface(iface));
-        }
-        fw.security_mut().zone_policies.push(Arc::new(
-            ZonePolicyRule::new("allow-https", AclAction::Permit)
-                .with_src_zone("trust")
-                .with_dst_zone("untrust")
-                .with_src_prefix(ip_pfx("192.0.2.0/24"))
-                .with_dst_prefix(ip_pfx("198.51.100.0/24"))
-                .with_ip_protocol(IpProtocol::Tcp)
-                .with_dst_port(PortRange::single(443)),
-        ));
+        let mut fw = crate::test_support::zone_firewall_base(false);
         fw.security_mut().nat_rules.push(NatRule {
             name: "snat-egress".to_string(),
             direction: NatDirection::Source,
@@ -1092,20 +1070,7 @@ mod tests {
             reversible: false,
         });
 
-        let dp = Dataplane::from_snapshot(
-            &NetworkSnapshot::new()
-                .with_device("fw1", NeutralDeviceConfig::from_model(fw))
-                .with_host(
-                    HostEndpoint::new("client", "eth0")
-                        .with_ipv4(v4_pfx("192.0.2.10/24"))
-                        .with_gateway_ipv4(Ipv4Addr::new(192, 0, 2, 1)),
-                )
-                .with_host(
-                    HostEndpoint::new("server", "eth0")
-                        .with_ipv4(v4_pfx("198.51.100.10/24"))
-                        .with_gateway_ipv4(Ipv4Addr::new(198, 51, 100, 1)),
-                ),
-        );
+        let dp = Dataplane::from_snapshot(&crate::test_support::wrap_fw_client_server(fw));
 
         let flow = tcp_flow(
             "192.0.2.10",

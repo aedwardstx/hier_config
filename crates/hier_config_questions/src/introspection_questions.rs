@@ -48,7 +48,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::answer::{AnswerRow, AnswerTable, AnswerValue};
 use crate::dsl::{
-    format_platform, format_snat_mode, matches_filter, str_list,
+    format_platform, format_snat_mode, matches_filter, ospf_area_ids, str_list,
     structure_kind_name as structure_kind_str,
 };
 use crate::questions::QuestionError;
@@ -57,15 +57,6 @@ use crate::routing_sessions::BgpSessionCompatibilityQuestion;
 // ---------------------------------------------------------------------------
 // Shared internal helpers
 // ---------------------------------------------------------------------------
-
-fn ospf_area_ids(ospf: &hier_config_ir::OspfProcess) -> BTreeSet<u32> {
-    ospf.areas
-        .keys()
-        .copied()
-        .chain(ospf.networks.iter().map(|n| n.area))
-        .chain(ospf.interface_areas.values().copied())
-        .collect()
-}
 
 fn redacted_line_and_context(lineage: &[String]) -> (String, String) {
     let redacted = redact_lineage(lineage);
@@ -927,28 +918,26 @@ fn build_bgp_peer_row(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string);
-    let mut import_policies = Vec::new();
-    if let Some(pol) = &nbr.import_policy {
-        import_policies.push(AnswerValue::String(pol.clone()));
-    }
-    for pol in &nbr.import_policy_chain {
-        import_policies.push(AnswerValue::String(pol.clone()));
-    }
-    let mut export_policies = Vec::new();
-    if let Some(pol) = &nbr.export_policy {
-        export_policies.push(AnswerValue::String(pol.clone()));
-    }
-    for pol in &nbr.export_policy_chain {
-        export_policies.push(AnswerValue::String(pol.clone()));
-    }
+    let import_policies = str_list(
+        nbr.import_policy
+            .iter()
+            .chain(&nbr.import_policy_chain)
+            .cloned(),
+    );
+    let export_policies = str_list(
+        nbr.export_policy
+            .iter()
+            .chain(&nbr.export_policy_chain)
+            .cloned(),
+    );
     let address_families = bgp_peer_address_families(model, bgp, nbr);
     answer_row! {
         "node" => node, "vrf" => bgp.vrf.as_str(), "local_as" => local_as,
         "local_ip" => local_ip, "local_interface" => local_interface,
         "remote_as" => nbr.remote_as, "remote_ip" => nbr.peer_ip.to_string(),
         "peer_group" => nbr.peer_group.clone(),
-        "import_policy" => AnswerValue::List(import_policies),
-        "export_policy" => AnswerValue::List(export_policies),
+        "import_policy" => import_policies,
+        "export_policy" => export_policies,
         "route_reflector_client" => nbr.route_reflector_client,
         "next_hop_self" => nbr.next_hop_self, "send_community" => nbr.send_community,
         "ebgp_multihop" => nbr.ebgp_multihop, "enabled" => nbr.is_enabled(),

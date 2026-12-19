@@ -35,26 +35,12 @@ use hier_config_topology::NetworkSnapshot;
 
 use crate::answer::{AnswerColumn, AnswerRow, AnswerTable, AnswerValue};
 use crate::dsl::{
-    acl_action_name, all_snapshot_start_locations, flow_to_value, format_start_location,
-    matches_filter as matches_filter_list, trace_to_value, traces_to_value,
+    FAILURE_DISPOSITIONS, SUCCESS_DISPOSITIONS, acl_action_name, all_snapshot_start_locations,
+    flow_to_value, format_start_location, matches_filter as matches_filter_list, trace_to_value,
+    traces_to_value,
 };
 use crate::questions::{HeaderConstraint, QuestionError, disposition_name};
 use crate::unknowns::UnknownsLedger;
-
-const SUCCESS_DISPOSITIONS: [FlowDisposition; 3] = [
-    FlowDisposition::Accepted,
-    FlowDisposition::DeliveredToSubnet,
-    FlowDisposition::ExitsNetwork,
-];
-
-const FAILURE_DISPOSITIONS: [FlowDisposition; 6] = [
-    FlowDisposition::DeniedIn,
-    FlowDisposition::DeniedOut,
-    FlowDisposition::NoRoute,
-    FlowDisposition::NullRouted,
-    FlowDisposition::NeighborUnreachable,
-    FlowDisposition::Loop,
-];
 
 // ============================================================================
 // Shared formatting and collection helpers
@@ -2545,26 +2531,23 @@ fn emit_changed_reference_matches(
     implicit_deny_b: BddId,
     rows: &mut Vec<AnswerRow>,
 ) -> Result<(), BddLimitError> {
+    let mut push_row = |ref_idx: Option<usize>, ref_content: String| {
+        rows.push(answer_row! {
+            "Node" => node_name, "Filter_Name" => filter_name,
+            "Line_Index" => line_index, "Line_Content" => line_content,
+            "Reference_Line_Index" => ref_idx, "Reference_Line_Content" => ref_content,
+        });
+    };
     for (idx_b, line_b) in acl_b.lines.iter().enumerate() {
         let overlap = arena.and(changed, eff_b_lines[idx_b])?;
         if !overlap.is_false() {
-            rows.push(answer_row! {
-                "Node" => node_name, "Filter_Name" => filter_name,
-                "Line_Index" => line_index, "Line_Content" => line_content,
-                "Reference_Line_Index" => Some(idx_b),
-                "Reference_Line_Content" => format_ipv4_acl_line(line_b),
-            });
+            push_row(Some(idx_b), format_ipv4_acl_line(line_b));
         }
     }
 
     let implicit_overlap = arena.and(changed, implicit_deny_b)?;
     if !implicit_overlap.is_false() {
-        rows.push(answer_row! {
-            "Node" => node_name, "Filter_Name" => filter_name,
-            "Line_Index" => line_index, "Line_Content" => line_content,
-            "Reference_Line_Index" => AnswerValue::Null,
-            "Reference_Line_Content" => "implicit deny",
-        });
+        push_row(None, "implicit deny".to_string());
     }
 
     Ok(())
@@ -2954,29 +2937,14 @@ fn format_compact_next_hop(
     neighbors: &[IpAddr],
     next_vrfs: &[String],
 ) -> Option<String> {
-    match nh {
-        CompactNextHop::Connected { iface } => {
-            let name = ifaces.get(usize::from(iface.0)).map_or("", String::as_str);
-            Some(format!("connected:{name}"))
-        }
-        CompactNextHop::Forward { iface, neighbor } => {
-            let name = ifaces.get(usize::from(iface.0)).map_or("", String::as_str);
-            if neighbor.is_none() {
-                Some(name.to_owned())
-            } else if let Some(&addr) = neighbors.get(usize::from(neighbor.0)) {
-                Some(format!("{addr}@{name}"))
-            } else {
-                Some(name.to_owned())
-            }
-        }
-        CompactNextHop::Ip { neighbor } => neighbors
-            .get(usize::from(neighbor.0))
-            .map(ToString::to_string),
-        CompactNextHop::Discard => Some("discard".to_string()),
-        CompactNextHop::NextVrf { vrf } => {
-            let name = next_vrfs.get(usize::from(vrf.0)).map_or("", String::as_str);
-            Some(format!("vrf:{name}"))
-        }
+    match crate::dsl::decode_compact_next_hop(nh, ifaces, neighbors, next_vrfs) {
+        ("connected", _, Some(name), _) => Some(format!("connected:{name}")),
+        ("interface_and_ip", Some(addr), Some(name), _) => Some(format!("{addr}@{name}")),
+        ("interface", _, Some(name), _) => Some(name.to_owned()),
+        ("ip", Some(addr), _, _) => Some(addr.to_string()),
+        ("discard", _, _, _) => Some("discard".to_string()),
+        ("next_vrf", _, _, Some(name)) => Some(format!("vrf:{name}")),
+        _ => None,
     }
 }
 
@@ -3223,25 +3191,33 @@ fn trace_bgp_policies_for_node(
             if !neighbor.is_enabled() {
                 continue;
             }
-            if let Some(route) = local_route {
-                let (exp_policies, exp_dl) = resolve_neighbor_policies(bgp, neighbor, true);
+            let mut eval_dir = |route: &BgpRoute,
+                                policies: &[String],
+                                dl: Option<&str>,
+                                dir: &str,
+                                proto: &str| {
                 let mut ctx = bgp_route_to_policy_context(route);
-                let (decision, reason) = evaluate_neighbor_policy(
-                    model,
-                    &exp_policies,
-                    exp_dl.as_deref(),
-                    &mut ctx,
-                    "export",
-                );
+                let (decision, reason) =
+                    evaluate_neighbor_policy(model, policies, dl, &mut ctx, dir);
                 push_prefix_tracer_row(
                     rows,
                     node_name,
                     bgp.vrf.as_str(),
                     target_str,
-                    "bgp_export",
+                    proto,
                     neighbor.peer_ip.to_string(),
                     decision,
                     &reason,
+                );
+            };
+            if let Some(route) = local_route {
+                let (exp_policies, exp_dl) = resolve_neighbor_policies(bgp, neighbor, true);
+                eval_dir(
+                    route,
+                    &exp_policies,
+                    exp_dl.as_deref(),
+                    "export",
+                    "bgp_export",
                 );
             }
 
@@ -3250,23 +3226,12 @@ fn trace_bgp_policies_for_node(
                 && let Some(peer_route) =
                     find_peer_bgp_route(dataplane, &bgp.vrf, neighbor.peer_ip, target)
             {
-                let mut ctx = bgp_route_to_policy_context(peer_route);
-                let (decision, reason) = evaluate_neighbor_policy(
-                    model,
+                eval_dir(
+                    peer_route,
                     &imp_policies,
                     imp_dl.as_deref(),
-                    &mut ctx,
                     "import",
-                );
-                push_prefix_tracer_row(
-                    rows,
-                    node_name,
-                    bgp.vrf.as_str(),
-                    target_str,
                     "bgp_import",
-                    neighbor.peer_ip.to_string(),
-                    decision,
-                    &reason,
                 );
             }
         }

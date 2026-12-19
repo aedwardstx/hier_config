@@ -404,31 +404,29 @@ impl ResiliencyScannerQuestion {
                 continue;
             };
 
-            if mlag.peer_link.is_none() {
-                issues.push(ResiliencyIssue::new(
-                    ResiliencyIssueKind::MlagOrphanPort,
+            let mlag_resource = format!("mlag:{}", mlag.domain_id);
+            for (missing, severity, desc) in [
+                (
+                    mlag.peer_link.is_none(),
                     FindingSeverity::Critical,
-                    node_name,
-                    Some(format!("mlag:{}", mlag.domain_id)),
-                    1,
-                    format!(
-                        "MLAG domain '{}' on {node_name} has no configured peer-link",
-                        mlag.domain_id
-                    ),
-                ));
-            }
-            if mlag.peer_address.is_none() {
-                issues.push(ResiliencyIssue::new(
-                    ResiliencyIssueKind::MlagOrphanPort,
+                    "has no configured peer-link",
+                ),
+                (
+                    mlag.peer_address.is_none(),
                     FindingSeverity::High,
-                    node_name,
-                    Some(format!("mlag:{}", mlag.domain_id)),
-                    1,
-                    format!(
-                        "MLAG domain '{}' on {node_name} has no configured peer keepalive address",
-                        mlag.domain_id
-                    ),
-                ));
+                    "has no configured peer keepalive address",
+                ),
+            ] {
+                if missing {
+                    issues.push(ResiliencyIssue::new(
+                        ResiliencyIssueKind::MlagOrphanPort,
+                        severity,
+                        node_name,
+                        Some(mlag_resource.clone()),
+                        1,
+                        format!("MLAG domain '{}' on {node_name} {desc}", mlag.domain_id),
+                    ));
+                }
             }
 
             let protected_lags: BTreeSet<String> = mlag
@@ -1661,6 +1659,29 @@ fn emit_timer_slo_violations(
     }
 }
 
+fn igp_interface_detection_and_recovery_ms(
+    iface: &NeutralInterface,
+    structured_bfd_timers: Option<hier_config_ir::bfd::BfdTimers>,
+    has_bfd: bool,
+    residual_lines: &[Vec<String>],
+    fallback_detection_ms: u64,
+) -> (u64, u64) {
+    let detection_ms = if let Some(timers) = structured_bfd_timers {
+        u64::from(timers.required_min_rx_ms) * u64::from(timers.detect_multiplier)
+    } else if has_bfd {
+        extract_bfd_detection_ms(residual_lines, Some(&iface.name))
+            .unwrap_or(DEFAULT_BFD_DETECTION_MS)
+    } else {
+        fallback_detection_ms
+    };
+    let repair_overhead_ms = if has_ti_lfa_repair(iface) {
+        20
+    } else {
+        DEFAULT_PROPAGATION_OVERHEAD_MS
+    };
+    (detection_ms, detection_ms + repair_overhead_ms)
+}
+
 fn check_ospf_timers(
     node_name: &str,
     dev: &NeutralDeviceConfig,
@@ -1675,16 +1696,10 @@ fn check_ospf_timers(
             if !iface.is_enabled()
                 || iface.bundle_id().is_some()
                 || is_loopback_interface_name(&iface.name)
-            {
-                continue;
-            }
-            let iface_vrf = iface.vrf().unwrap_or(DEFAULT_VRF);
-            if iface_vrf != ospf.vrf {
-                continue;
-            }
-            if ospf
-                .area_for_interface(&iface.name, iface.ipv4_addresses())
-                .is_none()
+                || iface.vrf().unwrap_or(DEFAULT_VRF) != ospf.vrf
+                || ospf
+                    .area_for_interface(&iface.name, iface.ipv4_addresses())
+                    .is_none()
                 || ospf.is_interface_passive(&iface.name)
             {
                 continue;
@@ -1698,24 +1713,17 @@ fn check_ospf_timers(
             let has_bfd = structured_ospf_bfd.is_some()
                 || global_ospf_bfd
                 || residual_has_ospf_bfd(residual_lines, Some(&iface.name));
-            let detection_ms = if let Some((timers, _)) = structured_ospf_bfd {
-                u64::from(timers.required_min_rx_ms) * u64::from(timers.detect_multiplier)
-            } else if has_bfd {
-                extract_bfd_detection_ms(residual_lines, Some(&iface.name))
-                    .unwrap_or(DEFAULT_BFD_DETECTION_MS)
-            } else {
-                let dead_secs = adv.map_or_else(
-                    || u64::from(DEFAULT_OSPF_HELLO_INTERVAL_SECS) * 4,
-                    |a: &OspfAdvancedConfig| u64::from(a.effective_dead_interval(&iface.name)),
-                );
-                dead_secs * 1_000
-            };
-            let repair_overhead_ms = if has_ti_lfa_repair(iface) {
-                20
-            } else {
-                DEFAULT_PROPAGATION_OVERHEAD_MS
-            };
-            let recovery_ms = detection_ms + repair_overhead_ms;
+            let dead_secs = adv.map_or_else(
+                || u64::from(DEFAULT_OSPF_HELLO_INTERVAL_SECS) * 4,
+                |a: &OspfAdvancedConfig| u64::from(a.effective_dead_interval(&iface.name)),
+            );
+            let (detection_ms, recovery_ms) = igp_interface_detection_and_recovery_ms(
+                iface,
+                structured_ospf_bfd.map(|(t, _)| t),
+                has_bfd,
+                residual_lines,
+                dead_secs * 1_000,
+            );
             emit_timer_slo_violations(
                 policies,
                 issues,
@@ -1806,20 +1814,13 @@ fn check_isis_timers(
                 .and_then(|b| hier_config_dataplane::resolve_isis_bfd_endpoint(&dev.neutral, &b));
         let has_bfd = structured_isis_bfd.is_some()
             || residual_has_interface_bfd(residual_lines, &iface.name);
-        let detection_ms = if let Some((timers, _)) = structured_isis_bfd {
-            u64::from(timers.required_min_rx_ms) * u64::from(timers.detect_multiplier)
-        } else if has_bfd {
-            extract_bfd_detection_ms(residual_lines, Some(&iface.name))
-                .unwrap_or(DEFAULT_BFD_DETECTION_MS)
-        } else {
-            DEFAULT_ISIS_HOLD_MS
-        };
-        let repair_overhead_ms = if has_ti_lfa_repair(iface) {
-            20
-        } else {
-            DEFAULT_PROPAGATION_OVERHEAD_MS
-        };
-        let recovery_ms = detection_ms + repair_overhead_ms;
+        let (detection_ms, recovery_ms) = igp_interface_detection_and_recovery_ms(
+            iface,
+            structured_isis_bfd.map(|(t, _)| t),
+            has_bfd,
+            residual_lines,
+            DEFAULT_ISIS_HOLD_MS,
+        );
         emit_timer_slo_violations(
             policies,
             issues,

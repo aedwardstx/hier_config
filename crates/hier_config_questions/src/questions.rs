@@ -43,8 +43,9 @@ use crate::answer::{
     LazyTableSegmentProvider, RowSchema,
 };
 use crate::dsl::{
-    acl_action_name, flow_to_value, format_start_location, matches_filter as matches_filter_list,
-    route_protocol_name, structure_kind_name,
+    SUCCESS_DISPOSITIONS, acl_action_name, decode_compact_next_hop, flow_to_value,
+    format_start_location, matches_filter as matches_filter_list, route_protocol_name, str_list,
+    structure_kind_name, trace_hops_to_value,
 };
 use crate::unknowns::{EpistemicVerdict, UnknownsLedger, epistemic_verdict_for_traces};
 
@@ -610,15 +611,6 @@ const fn switchport_mode_name(mode: SwitchportMode) -> &'static str {
     }
 }
 
-fn trace_hops_to_value(trace: &Trace) -> AnswerValue {
-    let hops = trace
-        .hops
-        .iter()
-        .map(|h| AnswerValue::from(format!("{}({})", h.node, h.vrf)))
-        .collect();
-    AnswerValue::List(hops)
-}
-
 fn default_start_locations(snapshot: &NetworkSnapshot) -> Vec<StartLocation> {
     let mut locs = Vec::new();
     for node in snapshot.devices().keys() {
@@ -869,31 +861,25 @@ impl BidirectionalTracerouteQuestion {
 
         let mut rows = Vec::new();
         for bt in &traces {
-            if bt.reverse_traces.is_empty() {
+            let mut push_row = |rev: Option<&Trace>| {
+                let ok = bt.forward_trace.disposition == FlowDisposition::Accepted
+                    && rev.is_some_and(|r| r.disposition == FlowDisposition::Accepted);
                 rows.push(answer_row! {
                     "start_location" => start_label.clone(),
                     "forward_disposition" => disposition_name(bt.forward_trace.disposition),
-                    "reverse_disposition" => AnswerValue::Null,
-                    "bidirectional_success" => false,
+                    "reverse_disposition" => rev.map(|r| disposition_name(r.disposition)),
+                    "bidirectional_success" => ok,
                     "forward_hops" => trace_hops_to_value(&bt.forward_trace),
-                    "reverse_hops" => AnswerValue::Null,
+                    "reverse_hops" => rev.map_or(AnswerValue::Null, trace_hops_to_value),
                     "forward_flow" => flow_to_value(bt.forward_flow),
                     "reverse_flow" => bt.reverse_flow.map(flow_to_value),
                 });
+            };
+            if bt.reverse_traces.is_empty() {
+                push_row(None);
             } else {
                 for rev in &bt.reverse_traces {
-                    let ok = bt.forward_trace.disposition == FlowDisposition::Accepted
-                        && rev.disposition == FlowDisposition::Accepted;
-                    rows.push(answer_row! {
-                        "start_location" => start_label.clone(),
-                        "forward_disposition" => disposition_name(bt.forward_trace.disposition),
-                        "reverse_disposition" => disposition_name(rev.disposition),
-                        "bidirectional_success" => ok,
-                        "forward_hops" => trace_hops_to_value(&bt.forward_trace),
-                        "reverse_hops" => trace_hops_to_value(rev),
-                        "forward_flow" => flow_to_value(bt.forward_flow),
-                        "reverse_flow" => bt.reverse_flow.map(flow_to_value),
-                    });
+                    push_row(Some(rev));
                 }
             }
         }
@@ -1203,11 +1189,7 @@ impl Default for DifferentialReachabilityQuestion {
         Self {
             start_locations: Vec::new(),
             headers: HeaderConstraint::default(),
-            target_dispositions: vec![
-                FlowDisposition::Accepted,
-                FlowDisposition::DeliveredToSubnet,
-                FlowDisposition::ExitsNetwork,
-            ],
+            target_dispositions: SUCCESS_DISPOSITIONS.to_vec(),
             max_hops: None,
             max_bdd_nodes: None,
         }
@@ -2781,39 +2763,8 @@ impl LazyTableSegmentProvider for PackedRoutesSegmentProvider {
         }
         let decode_nh =
             |nh: CompactNextHop| -> (&'static str, Option<String>, Option<&str>, Option<&str>) {
-                match nh {
-                    CompactNextHop::Connected { iface } => (
-                        "connected",
-                        None,
-                        Some(ifaces.get(usize::from(iface.0)).map_or("", String::as_str)),
-                        None,
-                    ),
-                    CompactNextHop::Forward { iface, neighbor } => {
-                        let if_s = ifaces.get(usize::from(iface.0)).map_or("", String::as_str);
-                        if neighbor.is_none() {
-                            ("interface", None, Some(if_s), None)
-                        } else if let Some(&addr) = neighbors.get(usize::from(neighbor.0)) {
-                            ("interface_and_ip", Some(addr.to_string()), Some(if_s), None)
-                        } else {
-                            ("interface", None, Some(if_s), None)
-                        }
-                    }
-                    CompactNextHop::Ip { neighbor } => (
-                        "ip",
-                        neighbors
-                            .get(usize::from(neighbor.0))
-                            .map(ToString::to_string),
-                        None,
-                        None,
-                    ),
-                    CompactNextHop::Discard => ("discard", None, None, None),
-                    CompactNextHop::NextVrf { vrf } => (
-                        "next_vrf",
-                        None,
-                        None,
-                        Some(next_vrfs.get(usize::from(vrf.0)).map_or("", String::as_str)),
-                    ),
-                }
+                let (ty, ip, iface, nv) = decode_compact_next_hop(nh, ifaces, neighbors, next_vrfs);
+                (ty, ip.map(|a| a.to_string()), iface, nv)
             };
         let cmp_tie = |&(ea, nha): &(PackedRibEntry, CompactNextHop),
                        &(eb, nhb): &(PackedRibEntry, CompactNextHop)|
@@ -3762,16 +3713,8 @@ impl InterfacePropertiesQuestion {
                 if self.only_active && !iface.is_enabled() {
                     continue;
                 }
-                let ipv4s: Vec<AnswerValue> = iface
-                    .ipv4_addresses()
-                    .iter()
-                    .map(|p| AnswerValue::from(p.to_string()))
-                    .collect();
-                let ipv6s: Vec<AnswerValue> = iface
-                    .ipv6_addresses()
-                    .iter()
-                    .map(|p| AnswerValue::from(p.to_string()))
-                    .collect();
+                let ipv4s = str_list(iface.ipv4_addresses().iter().map(ToString::to_string));
+                let ipv6s = str_list(iface.ipv6_addresses().iter().map(ToString::to_string));
                 let allowed_vlans: Vec<AnswerValue> = iface
                     .allowed_vlans()
                     .into_iter()
@@ -3789,8 +3732,8 @@ impl InterfacePropertiesQuestion {
                         "mtu" => iface.mtu,
                         "bandwidth" => hier_config_ir::effective_interface_bandwidth_kbps_with_ext( &device.neutral, device.vendor_ext.as_deref(), iface_name, ) .and_then(|bw| i64::try_from(bw).ok()),
                         "snmp_trap_link_status" => iface.snmp_trap_link_status().unwrap_or(true),
-                        "ipv4_addresses" => AnswerValue::List(ipv4s),
-                        "ipv6_addresses" => AnswerValue::List(ipv6s),
+                        "ipv4_addresses" => ipv4s,
+                        "ipv6_addresses" => ipv6s,
                         "switchport_mode" => iface.switchport_mode().map(switchport_mode_name),
                         "access_vlan" => iface.access_vlan(),
                         "native_vlan" => iface.native_vlan(),
@@ -4338,6 +4281,15 @@ fn is_defined_in_model_tables(model: &hier_config_ir::NeutralConfig, target: &St
     }
 }
 
+fn set_contains_structure(set: &BTreeSet<StructureId>, target: &StructureId) -> bool {
+    set.contains(target)
+        || (target.kind == StructureKind::Interface
+            && set.contains(&StructureId::new(
+                StructureKind::Interface,
+                strip_f5_partition(&target.name),
+            )))
+}
+
 /// Returns `true` when `target` resolves to an explicitly defined, dormant,
 /// F5 BIG-IP trunk, model-table, or system-predefined structure (#8653, #8926, #3367).
 pub(crate) fn is_effective_structure_defined(
@@ -4345,38 +4297,18 @@ pub(crate) fn is_effective_structure_defined(
     f5_trunks: &BTreeSet<StructureId>,
     target: &StructureId,
 ) -> bool {
-    if is_system_predefined_structure(target) {
-        return true;
-    }
-    if device
-        .neutral
-        .dormant_structures
-        .as_deref()
-        .is_some_and(|s| s.contains(target))
-        || f5_trunks.contains(target)
-    {
-        return true;
-    }
-    if target.kind == StructureKind::Interface {
-        let norm = StructureId::new(StructureKind::Interface, strip_f5_partition(&target.name));
-        if f5_trunks.contains(&norm) {
-            return true;
-        }
-    }
-    is_defined_in_model_tables(&device.neutral, target)
+    is_system_predefined_structure(target)
+        || device
+            .neutral
+            .dormant_structures
+            .as_deref()
+            .is_some_and(|s| s.contains(target))
+        || set_contains_structure(f5_trunks, target)
+        || is_defined_in_model_tables(&device.neutral, target)
 }
 
 fn is_structure_referenced(referenced: &BTreeSet<StructureId>, defined: &StructureId) -> bool {
-    if referenced.contains(defined) {
-        return true;
-    }
-    if defined.kind == StructureKind::Interface {
-        let norm = StructureId::new(StructureKind::Interface, strip_f5_partition(&defined.name));
-        if referenced.contains(&norm) {
-            return true;
-        }
-    }
-    false
+    set_contains_structure(referenced, defined)
 }
 
 #[cfg(test)]

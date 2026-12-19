@@ -128,7 +128,7 @@ impl SearchRoutePoliciesQuestion {
         for (node, device) in crate::dsl::filtered_devices(snapshot, &self.nodes) {
             let model = &device.neutral;
             for policy_name in model.policy.route_policies.keys() {
-                if !self.policies.is_empty() && !self.policies.iter().any(|p| p == policy_name) {
+                if !crate::dsl::matches_filter(&self.policies, policy_name) {
                     continue;
                 }
                 let eff_opts = self.eval_options.clone();
@@ -150,13 +150,7 @@ impl SearchRoutePoliciesQuestion {
                         .output_route
                         .as_ref()
                         .map_or(AnswerValue::Null, route_to_answer_value);
-                    let diff_val = AnswerValue::List(
-                        witness
-                            .differences
-                            .into_iter()
-                            .map(AnswerValue::String)
-                            .collect(),
-                    );
+                    let diff_val = crate::dsl::str_list(witness.differences);
                     rows.push(answer_row! {
                         "Node" => node.as_str(),
                         "Policy_Name" => policy_name.as_str(),
@@ -372,6 +366,19 @@ impl ComparePeerGroupPoliciesQuestion {
 // Assertion Helpers
 // ---------------------------------------------------------------------------
 
+fn assert_empty_policy_table(
+    name: &str,
+    table: &AnswerTable,
+    pass_msg: String,
+    fail_msg: impl FnOnce(usize) -> String,
+) -> AssertionResult {
+    if table.is_empty() {
+        AssertionResult::pass(name, pass_msg)
+    } else {
+        AssertionResult::fail(name, fail_msg(table.len()), table.rows().to_vec())
+    }
+}
+
 /// Asserts that `policy_name` on `node` (or all nodes if `node` is `None`) NEVER
 /// permits any BGP route satisfying `forbidden_input`.
 pub fn assert_route_policy_never_permits(
@@ -386,21 +393,12 @@ pub fn assert_route_policy_never_permits(
         q = q.with_nodes(vec![n.to_string()]);
     }
     let table = q.execute(snapshot);
-    if table.is_empty() {
-        AssertionResult::pass(
-            "assert_route_policy_never_permits",
-            format!("route policy '{policy_name}' never permits any matching route"),
-        )
-    } else {
-        AssertionResult::fail(
-            "assert_route_policy_never_permits",
-            format!(
-                "route policy '{policy_name}' permitted {} counterexample route(s)",
-                table.len()
-            ),
-            table.rows().to_vec(),
-        )
-    }
+    assert_empty_policy_table(
+        "assert_route_policy_never_permits",
+        &table,
+        format!("route policy '{policy_name}' never permits any matching route"),
+        |n| format!("route policy '{policy_name}' permitted {n} counterexample route(s)"),
+    )
 }
 
 /// Asserts that `policy_a` and `policy_b` on `node` (or all nodes if `node` is `None`)
@@ -418,19 +416,10 @@ pub fn assert_route_policies_equivalent(
         q = q.with_nodes(vec![n.to_string()]);
     }
     let table = q.execute(snapshot);
-    if table.is_empty() {
-        AssertionResult::pass(
-            "assert_route_policies_equivalent",
-            format!("route policies '{policy_a}' and '{policy_b}' are semantically equivalent"),
-        )
-    } else {
-        AssertionResult::fail(
-            "assert_route_policies_equivalent",
-            format!(
-                "route policies '{policy_a}' and '{policy_b}' diverged on {} device(s)",
-                table.len()
-            ),
-            table.rows().to_vec(),
-        )
-    }
+    assert_empty_policy_table(
+        "assert_route_policies_equivalent",
+        &table,
+        format!("route policies '{policy_a}' and '{policy_b}' are semantically equivalent"),
+        |n| format!("route policies '{policy_a}' and '{policy_b}' diverged on {n} device(s)"),
+    )
 }

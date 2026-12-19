@@ -21,7 +21,7 @@ use hier_config_topology::NetworkSnapshot;
 use serde::{Deserialize, Serialize, Serializer};
 
 use crate::answer::AnswerValue;
-use crate::dsl::{format_start_location as format_start, row_str, row_u64};
+use crate::dsl::{SUCCESS_DISPOSITIONS, format_start_location as format_start, row_str, row_u64};
 use crate::isis::{IsisEdgesQuestion, IsisSessionCompatibilityQuestion, IsisSessionStatus};
 use crate::questions::{
     FilterLineReachabilityQuestion, HeaderConstraint, QuestionError, UndefinedReferencesQuestion,
@@ -32,12 +32,6 @@ use crate::routing_sessions::{
     OspfSessionStatus,
 };
 use crate::unknowns::{EpistemicVerdict, UnknownsLedger};
-
-const SUCCESS_DISPOSITIONS: [FlowDisposition; 3] = [
-    FlowDisposition::Accepted,
-    FlowDisposition::DeliveredToSubnet,
-    FlowDisposition::ExitsNetwork,
-];
 
 const FAILURE_DISPOSITIONS: [FlowDisposition; 7] = [
     FlowDisposition::DeniedIn,

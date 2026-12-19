@@ -18,16 +18,16 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
 
 use hier_config_dataplane::{
-    BgpRoute, CompactNextHop, Dataplane, PackedVrfRib, RibNextHop, RibRoute, RouteArena,
-    RouteProtocol,
+    BgpRoute, Dataplane, PackedVrfRib, RibNextHop, RibRoute, RouteArena, RouteProtocol,
 };
-use hier_config_ir::{FhrpProtocol, IpPrefix, RoutePolicyContext, evaluate_route_policy_full};
+use hier_config_ir::{FhrpProtocol, IpPrefix, RoutePolicyContext};
 use hier_config_topology::{NetworkSnapshot, NodeInterface, SynthesizedTopology};
 use serde::{Deserialize, Serialize};
 
 use crate::answer::{AnswerRow, AnswerTable, AnswerValue};
 use crate::dsl::{
-    bgp_origin_name, matches_filter, route_protocol_name, sort_rows_by_str_cols, str_list,
+    bgp_origin_name, eval_route_policy_for_model, matches_filter, route_protocol_name,
+    sort_rows_by_str_cols, str_list,
 };
 
 fn merge_sorted_maps<'a, K: Ord, V>(
@@ -661,15 +661,7 @@ impl TestRoutePoliciesQuestion {
                     continue;
                 }
                 let mut ctx = self.input_route.clone();
-                let permitted = evaluate_route_policy_full(
-                    policy,
-                    &mut ctx,
-                    &model.policy.prefix_lists,
-                    &model.policy.community_lists,
-                    &model.policy.as_path_lists,
-                    model.ipv4_acls_or_empty(),
-                    &model.policy.route_policies,
-                );
+                let permitted = eval_route_policy_for_model(policy, &mut ctx, model);
                 let action = if permitted { "PERMIT" } else { "DENY" };
                 let as_path_vals: Vec<AnswerValue> = ctx
                     .as_path
@@ -687,10 +679,10 @@ impl TestRoutePoliciesQuestion {
                         "output_local_preference" => permitted.then_some(i64::from(ctx.local_preference)),
                         "output_metric" => permitted.then_some(i64::from(ctx.metric)),
                         "output_as_path" => if permitted { AnswerValue::List(as_path_vals) } else { AnswerValue::Null },
-                        "output_communities" => if permitted { AnswerValue::List( ctx.communities .iter() .cloned() .map(AnswerValue::String) .collect(), ) } else { AnswerValue::Null },
-                        "output_next_hop" => permitted .then(|| ctx.next_hop.map(|ip| ip.to_string())) .flatten(),
-                        "output_origin" => permitted .then(|| ctx.origin.map(|o| bgp_origin_name(o).to_string())) .flatten(),
-                        "output_tag" => permitted.then(|| ctx.tag.map(i64::from)).flatten(),
+                        "output_communities" => if permitted { str_list(ctx.communities.iter().cloned()) } else { AnswerValue::Null },
+                        "output_next_hop" => permitted.then_some(ctx.next_hop).flatten().map(|ip| ip.to_string()),
+                        "output_origin" => permitted.then_some(ctx.origin).flatten().map(bgp_origin_name),
+                        "output_tag" => permitted.then_some(ctx.tag).flatten().map(i64::from),
                     },
                 );
             }
@@ -976,40 +968,27 @@ fn unpack_packed_prefix_routes(
         let neighbors = packed.neighbors();
         let next_vrfs = packed.next_vrfs();
         for &nh in nhs {
-            let next_hop = match nh {
-                CompactNextHop::Connected { iface } => RibNextHop::Connected {
-                    interface: ifaces
-                        .get(usize::from(iface.0))
-                        .cloned()
-                        .unwrap_or_default(),
-                },
-                CompactNextHop::Forward { iface, neighbor } => {
-                    let interface = ifaces
-                        .get(usize::from(iface.0))
-                        .cloned()
-                        .unwrap_or_default();
-                    if neighbor.is_none() {
-                        RibNextHop::Interface { interface }
-                    } else if let Some(&address) = neighbors.get(usize::from(neighbor.0)) {
-                        RibNextHop::InterfaceAndIp { interface, address }
-                    } else {
-                        RibNextHop::Interface { interface }
+            let next_hop =
+                match crate::dsl::decode_compact_next_hop(nh, ifaces, neighbors, next_vrfs) {
+                    ("connected", _, Some(iface), _) => RibNextHop::Connected {
+                        interface: iface.to_owned(),
+                    },
+                    ("interface_and_ip", Some(address), Some(iface), _) => {
+                        RibNextHop::InterfaceAndIp {
+                            interface: iface.to_owned(),
+                            address,
+                        }
                     }
-                }
-                CompactNextHop::Ip { neighbor } => {
-                    let Some(&address) = neighbors.get(usize::from(neighbor.0)) else {
-                        continue;
-                    };
-                    RibNextHop::Ip { address }
-                }
-                CompactNextHop::Discard => RibNextHop::Discard,
-                CompactNextHop::NextVrf { vrf } => RibNextHop::NextVrf {
-                    vrf: next_vrfs
-                        .get(usize::from(vrf.0))
-                        .cloned()
-                        .unwrap_or_default(),
-                },
-            };
+                    ("interface", _, Some(iface), _) => RibNextHop::Interface {
+                        interface: iface.to_owned(),
+                    },
+                    ("ip", Some(address), _, _) => RibNextHop::Ip { address },
+                    ("discard", _, _, _) => RibNextHop::Discard,
+                    ("next_vrf", _, _, Some(vrf)) => RibNextHop::NextVrf {
+                        vrf: vrf.to_owned(),
+                    },
+                    _ => continue,
+                };
             out.push(RibRoute {
                 prefix,
                 protocol: proto,

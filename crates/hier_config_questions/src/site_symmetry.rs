@@ -13,7 +13,7 @@
 //! and exact `missing_features` / `extra_features` structural deltas against
 //! their nearest canonical cohort.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use hier_config_ir::{
     AclAction, DEFAULT_VRF, NeutralConfig, NeutralDeviceConfig, NeutralInterface,
@@ -765,9 +765,7 @@ fn extract_ospf_features(model: &NeutralConfig, features: &mut BTreeMap<String, 
         let vrf = &ospf.vrf;
         inc(features, format!("ospf.process:{vrf}"));
 
-        let mut area_ids: BTreeSet<u32> = ospf.areas.keys().copied().collect();
-        area_ids.extend(ospf.networks.iter().map(|n| n.area));
-        area_ids.extend(ospf.interface_areas.values().copied());
+        let area_ids = crate::dsl::ospf_area_ids(ospf);
 
         for area_id in area_ids {
             let dotted = format_ospf_area_dotted(area_id);
