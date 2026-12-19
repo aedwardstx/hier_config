@@ -14,19 +14,10 @@ use hier_config_topology::{IsdbServiceEndpoint, RuntimeResolutions};
 use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 
-use crate::acl::{
-    ShadowedLine, compile_acl_to_bdds_with_config, compile_ipv6_acl_to_bdds,
-    test_filter_with_config, test_ipv6_filter_with_config,
-};
+use crate::acl::ShadowedLine;
 use crate::bdd::{BddArena, BddId, BddLimitError};
-use crate::header_space::{
-    Flow, HeaderSpace, Ipv4Prefix as HsIpv4Prefix, Ipv6Prefix as HsIpv6Prefix,
-    PortRange as HsPortRange, TcpFlags,
-};
-use crate::nat_pbr::{
-    expand_ipv6_object_groups_cow, resolve_network_object_group_with_resolutions,
-    resolve_service_object_group,
-};
+use crate::header_space::{Flow, HeaderSpace, PortRange as HsPortRange, TcpFlags};
+use crate::nat_pbr::{resolve_network_object_group_with_resolutions, resolve_service_object_group};
 
 /// Optional Layer 7 flow metadata (TLS SNI, HTTP `Host`, HTTP URL) used to
 /// evaluate L7 webfilter / URL-filter profiles during concrete firewall checks.
@@ -137,14 +128,18 @@ impl FirewallSessionEntry {
         self.node == node
             && self.ingress_zone == return_egress_zone
             && self.egress_zone == return_ingress_zone
-            && matches_reversed_five_tuple(
-                self.src_ip,
-                self.dst_ip,
-                self.ip_protocol,
-                self.src_port,
-                self.dst_port,
-                return_flow,
-            )
+            && self.matches_reversed_five_tuple(return_flow)
+    }
+
+    fn matches_reversed_five_tuple(&self, return_flow: Flow) -> bool {
+        matches_reversed_five_tuple(
+            self.src_ip,
+            self.dst_ip,
+            self.ip_protocol,
+            self.src_port,
+            self.dst_port,
+            return_flow,
+        )
     }
 }
 
@@ -294,17 +289,10 @@ impl FirewallSessionTable {
         self.cbac_entries
             .iter()
             .any(|e| e.node == node && e.matches_reversed_five_tuple(flow))
-            || self.entries.iter().any(|e| {
-                e.node == node
-                    && matches_reversed_five_tuple(
-                        e.src_ip,
-                        e.dst_ip,
-                        e.ip_protocol,
-                        e.src_port,
-                        e.dst_port,
-                        flow,
-                    )
-            })
+            || self
+                .entries
+                .iter()
+                .any(|e| e.node == node && e.matches_reversed_five_tuple(flow))
     }
 
     /// Returns the number of active session entries.
@@ -334,24 +322,16 @@ impl FirewallSessionTable {
         flow: Flow,
     ) -> Option<&NatSessionEntry> {
         let is_l4 = matches!(flow.ip_protocol, 6 | 17);
+        let (expected_fwd, ip, port) = match reverse_direction {
+            NatDirection::Destination => (NatDirection::Source, flow.dst_ip, flow.dst_port),
+            NatDirection::Source => (NatDirection::Destination, flow.src_ip, flow.src_port),
+        };
         self.nat_entries.iter().rev().find(|entry| {
-            if entry.node != node || entry.ip_protocol != flow.ip_protocol {
-                return false;
-            }
-            match reverse_direction {
-                // Return ingress: undo forward Source NAT (dst_ip == translated_src_ip).
-                NatDirection::Destination => {
-                    entry.forward_direction == NatDirection::Source
-                        && entry.translated_ip == flow.dst_ip
-                        && (!is_l4 || entry.translated_port == flow.dst_port)
-                }
-                // Return egress: undo forward Destination NAT (src_ip == translated_dst_ip).
-                NatDirection::Source => {
-                    entry.forward_direction == NatDirection::Destination
-                        && entry.translated_ip == flow.src_ip
-                        && (!is_l4 || entry.translated_port == flow.src_port)
-                }
-            }
+            entry.node == node
+                && entry.ip_protocol == flow.ip_protocol
+                && entry.forward_direction == expected_fwd
+                && entry.translated_ip == ip
+                && (!is_l4 || entry.translated_port == port)
         })
     }
 
@@ -543,29 +523,25 @@ impl ZonePolicyIndex {
         let mut by_dst_zone: FxHashMap<String, Vec<usize>> = FxHashMap::default();
         let mut wildcard_dst = Vec::new();
 
+        let index_zones = |zones: &hier_config_ir::SharedStrSet,
+                           by_zone: &mut FxHashMap<String, Vec<usize>>,
+                           wildcard: &mut Vec<usize>,
+                           idx: usize| {
+            if zones.is_empty() || zones.iter().any(|z| z.eq_ignore_ascii_case("any")) {
+                wildcard.push(idx);
+            } else {
+                for z in zones {
+                    by_zone.entry(z.to_string()).or_default().push(idx);
+                }
+            }
+        };
+
         for (idx, rule) in config.zone_policies().iter().enumerate() {
             if !rule.enabled {
                 continue;
             }
-            let src_wild = rule.src_zones.is_empty()
-                || rule.src_zones.iter().any(|z| z.eq_ignore_ascii_case("any"));
-            if src_wild {
-                wildcard_src.push(idx);
-            } else {
-                for z in &rule.src_zones {
-                    by_src_zone.entry(z.to_string()).or_default().push(idx);
-                }
-            }
-
-            let dst_wild = rule.dst_zones.is_empty()
-                || rule.dst_zones.iter().any(|z| z.eq_ignore_ascii_case("any"));
-            if dst_wild {
-                wildcard_dst.push(idx);
-            } else {
-                for z in &rule.dst_zones {
-                    by_dst_zone.entry(z.to_string()).or_default().push(idx);
-                }
-            }
+            index_zones(&rule.src_zones, &mut by_src_zone, &mut wildcard_src, idx);
+            index_zones(&rule.dst_zones, &mut by_dst_zone, &mut wildcard_dst, idx);
         }
 
         Self {
@@ -1070,6 +1046,14 @@ fn find_first_matching_zone_rule<'a>(
         let mut batch: [Option<&'a ZonePolicyRule>; 8] = [None; 8];
         let mut batch_len = 0usize;
 
+        let flush_batch = |buf: &[Option<&'a ZonePolicyRule>; 8], len: usize| {
+            buf.iter()
+                .take(len)
+                .flatten()
+                .copied()
+                .find(|r| zone_rule_matches_flow_with_context(r, flow, config, resolutions))
+        };
+
         for rule_arc in *policies {
             let rule = rule_arc.as_ref();
             if !rule.enabled || !rule.matches_zones(src_zone, dst_zone) {
@@ -1086,10 +1070,8 @@ fn find_first_matching_zone_rule<'a>(
                     batch_len = 0;
                 }
             } else {
-                for pending in batch.iter().take(batch_len).flatten() {
-                    if zone_rule_matches_flow_with_context(pending, flow, config, resolutions) {
-                        return Some(pending);
-                    }
+                if let Some(hit) = flush_batch(&batch, batch_len) {
+                    return Some(hit);
                 }
                 batch_len = 0;
                 if zone_rule_matches_flow_with_context(rule, flow, config, resolutions) {
@@ -1097,12 +1079,7 @@ fn find_first_matching_zone_rule<'a>(
                 }
             }
         }
-        for pending in batch.iter().take(batch_len).flatten() {
-            if zone_rule_matches_flow_with_context(pending, flow, config, resolutions) {
-                return Some(pending);
-            }
-        }
-        return None;
+        return flush_batch(&batch, batch_len);
     }
 
     policies.iter().map(std::sync::Arc::as_ref).find(|rule| {
@@ -1177,18 +1154,17 @@ pub fn zone_rule_matches_flow_with_context(
         || !rule.dst_ports.is_empty()
         || !rule.applications.is_empty();
 
+    let groups = config.security.as_deref().map(|s| &s.application_groups);
+    let app_matches = |app: &str| {
+        let mut visited = BTreeSet::new();
+        application_or_group_matches_inner(app, flow, groups, Some(config), &mut visited)
+    };
     let app_ok = if rule.applications.is_empty() {
         true
     } else if rule.match_all_selectors {
-        rule.applications.iter().all(|app| {
-            let mut visited = BTreeSet::new();
-            application_or_group_matches_flow_with_config(app, flow, config, &mut visited)
-        })
+        rule.applications.iter().all(app_matches)
     } else {
-        rule.applications.iter().any(|app| {
-            let mut visited = BTreeSet::new();
-            application_or_group_matches_flow_with_config(app, flow, config, &mut visited)
-        })
+        rule.applications.iter().any(app_matches)
     };
     let svc_ok = zone_rule_proto_ports_match(rule, flow) && app_ok;
 
@@ -1212,35 +1188,16 @@ pub fn zone_rule_matches_flow_with_context(
 }
 
 fn zone_rule_acls_match_flow(rule: &ZonePolicyRule, flow: Flow, config: &NeutralConfig) -> bool {
-    let eval_v4 = |acl_name: &str| -> bool {
-        config
-            .ipv4_acls()
-            .and_then(|m| m.get(acl_name))
-            .is_some_and(|acl| {
-                test_filter_with_config(config, acl, flow).action == AclAction::Permit
-            })
-    };
-    let eval_v6 = |acl_name: &str| -> bool {
-        config
-            .ipv6_acls()
-            .and_then(|m| m.get(acl_name))
-            .is_some_and(|acl6| {
-                test_ipv6_filter_with_config(config, acl6, flow).action == AclAction::Permit
-            })
+    let eval = |acl_name: &String| crate::nat_pbr::acl_permits_flow(config, acl_name, flow);
+    let (active, other) = if flow.dst_ip.is_ipv6() {
+        (&rule.match_ipv6_acls, &rule.match_ipv4_acls)
+    } else {
+        (&rule.match_ipv4_acls, &rule.match_ipv6_acls)
     };
     if rule.match_all_selectors {
-        if !rule.match_ipv4_acls.is_empty() && !rule.match_ipv6_acls.is_empty() {
-            return false;
-        }
-        if flow.dst_ip.is_ipv6() {
-            rule.match_ipv4_acls.is_empty() && rule.match_ipv6_acls.iter().all(|name| eval_v6(name))
-        } else {
-            rule.match_ipv6_acls.is_empty() && rule.match_ipv4_acls.iter().all(|name| eval_v4(name))
-        }
-    } else if flow.dst_ip.is_ipv6() {
-        rule.match_ipv6_acls.iter().any(|name| eval_v6(name))
+        other.is_empty() && active.iter().all(eval)
     } else {
-        rule.match_ipv4_acls.iter().any(|name| eval_v4(name))
+        active.iter().any(eval)
     }
 }
 
@@ -1305,7 +1262,13 @@ pub fn zone_rule_matches_flow_with_groups(
     let app_ok = rule.applications.is_empty()
         || rule.applications.iter().any(|app| {
             let mut visited = BTreeSet::new();
-            application_or_group_matches_flow(app, flow, application_groups, &mut visited)
+            application_or_group_matches_inner(
+                app,
+                flow,
+                Some(application_groups),
+                None,
+                &mut visited,
+            )
         });
     let service_matched = zone_rule_proto_ports_match(rule, flow) && app_ok;
     if rule.negate_services {
@@ -1346,34 +1309,31 @@ fn collect_expanded_applications<'a>(
     }
 }
 
-fn application_or_group_matches_flow_with_config<'a>(
+fn application_or_group_matches_inner<'a>(
     app: &'a str,
     flow: Flow,
-    config: &'a NeutralConfig,
+    application_groups: Option<&'a BTreeMap<String, ApplicationGroup>>,
+    config: Option<&'a NeutralConfig>,
     visited: &mut BTreeSet<&'a str>,
 ) -> bool {
-    if let Some(group) = config
-        .security
-        .as_deref()
-        .and_then(|s| s.application_groups.get(app))
-    {
+    if let Some(group) = application_groups.and_then(|g| g.get(app)) {
         if !visited.insert(group.name.as_str()) {
             return false;
         }
-        return group
-            .members
-            .iter()
-            .any(|m| application_or_group_matches_flow_with_config(m, flow, config, visited));
+        return group.members.iter().any(|m| {
+            application_or_group_matches_inner(m, flow, application_groups, config, visited)
+        });
     }
     if application_matches_flow(app, flow) {
         return true;
     }
-    if config
-        .security
-        .as_deref()
-        .is_some_and(|s| s.service_object_groups.contains_key(app))
+    if let Some(cfg) = config
+        && cfg
+            .security
+            .as_deref()
+            .is_some_and(|s| s.service_object_groups.contains_key(app))
     {
-        return resolve_service_object_group(config, app)
+        return resolve_service_object_group(cfg, app)
             .into_iter()
             .any(|entry| service_object_entry_matches_flow(&entry, flow));
     }
@@ -1381,44 +1341,20 @@ fn application_or_group_matches_flow_with_config<'a>(
 }
 
 fn service_object_entry_matches_flow(entry: &ServiceObjectEntry, flow: Flow) -> bool {
-    if !protocol_matches(entry.protocol, flow.ip_protocol) {
+    if (!entry.src_ports.is_empty() || !entry.dst_ports.is_empty())
+        && !matches!(flow.ip_protocol, 6 | 17)
+    {
         return false;
     }
-    if !entry.src_ports.is_empty() {
-        if !matches!(flow.ip_protocol, 6 | 17) {
-            return false;
-        }
-        if !entry.src_ports.iter().any(|r| r.contains(flow.src_port)) {
-            return false;
-        }
-    }
-    if !entry.dst_ports.is_empty() {
-        if !matches!(flow.ip_protocol, 6 | 17) {
-            return false;
-        }
-        if !entry.dst_ports.iter().any(|r| r.contains(flow.dst_port)) {
-            return false;
-        }
-    }
-    true
-}
-
-fn application_or_group_matches_flow<'a>(
-    app: &'a str,
-    flow: Flow,
-    application_groups: &'a BTreeMap<String, ApplicationGroup>,
-    visited: &mut BTreeSet<&'a str>,
-) -> bool {
-    if let Some(group) = application_groups.get(app) {
-        if !visited.insert(group.name.as_str()) {
-            return false;
-        }
-        return group
-            .members
-            .iter()
-            .any(|m| application_or_group_matches_flow(m, flow, application_groups, visited));
-    }
-    application_matches_flow(app, flow)
+    crate::acl::common_l4_matches(
+        entry.protocol,
+        &entry.src_ports,
+        &entry.dst_ports,
+        None,
+        entry.icmp_type,
+        entry.icmp_code,
+        flow,
+    )
 }
 
 pub(crate) const fn ip_prefix_contains(prefix: IpPrefix, ip: IpAddr) -> bool {
@@ -1636,31 +1572,28 @@ fn encode_zone_rule_bdd(
     config: &NeutralConfig,
     resolutions: Option<&RuntimeResolutions>,
 ) -> Result<BddId, BddLimitError> {
-    let src_bdd = encode_zone_addr_bdd(
-        arena,
-        &rule.src_prefixes,
-        &rule.src_object_groups,
-        rule.negate_src_addresses,
-        config,
-        resolutions,
-        true,
-    )?;
-    if src_bdd.is_false() {
-        return Ok(BddId::FALSE);
+    let mut acc = BddId::TRUE;
+    for (prefixes, ogs, negate, is_src) in [
+        (
+            &rule.src_prefixes,
+            &rule.src_object_groups,
+            rule.negate_src_addresses,
+            true,
+        ),
+        (
+            &rule.dst_prefixes,
+            &rule.dst_object_groups,
+            rule.negate_dst_addresses,
+            false,
+        ),
+    ] {
+        let addr_bdd =
+            encode_zone_addr_bdd(arena, prefixes, ogs, negate, config, resolutions, is_src)?;
+        if addr_bdd.is_false() {
+            return Ok(BddId::FALSE);
+        }
+        acc = arena.and(acc, addr_bdd)?;
     }
-    let dst_bdd = encode_zone_addr_bdd(
-        arena,
-        &rule.dst_prefixes,
-        &rule.dst_object_groups,
-        rule.negate_dst_addresses,
-        config,
-        resolutions,
-        false,
-    )?;
-    if dst_bdd.is_false() {
-        return Ok(BddId::FALSE);
-    }
-    let mut acc = arena.and(src_bdd, dst_bdd)?;
 
     if !rule.internet_services.is_empty() {
         let disj = encode_zone_isdb_services(arena, &rule.internet_services, resolutions)?;
@@ -1759,34 +1692,25 @@ fn encode_zone_rule_acls_bdd(
         return Ok(BddId::FALSE);
     }
     let mut acc = if all { BddId::TRUE } else { BddId::FALSE };
-    for acl_name in &rule.match_ipv4_acls {
-        let Some(acl) = config.ipv4_acls().and_then(|m| m.get(acl_name)) else {
-            if all {
-                return Ok(BddId::FALSE);
-            }
-            continue;
-        };
-        let bdd = compile_acl_to_bdds_with_config(arena, config, acl)?.permit_bdd;
-        acc = if all {
-            arena.and(acc, bdd)?
-        } else {
-            arena.or(acc, bdd)?
-        };
-    }
-    for acl_name in &rule.match_ipv6_acls {
-        let Some(acl6) = config.ipv6_acls().and_then(|m| m.get(acl_name)) else {
-            if all {
-                return Ok(BddId::FALSE);
-            }
-            continue;
-        };
-        let expanded = expand_ipv6_object_groups_cow(config, acl6);
-        let bdd = compile_ipv6_acl_to_bdds(arena, &expanded)?.permit_bdd;
-        acc = if all {
-            arena.and(acc, bdd)?
-        } else {
-            arena.or(acc, bdd)?
-        };
+    for (acls, is_v6) in [
+        (&rule.match_ipv4_acls, false),
+        (&rule.match_ipv6_acls, true),
+    ] {
+        for acl_name in acls {
+            let Some(bdd) =
+                crate::nat_pbr::compile_named_acl_permit_bdd(arena, config, acl_name, is_v6)?
+            else {
+                if all {
+                    return Ok(BddId::FALSE);
+                }
+                continue;
+            };
+            acc = if all {
+                arena.and(acc, bdd)?
+            } else {
+                arena.or(acc, bdd)?
+            };
+        }
     }
     Ok(acc)
 }
@@ -1863,38 +1787,21 @@ fn encode_service_object_entry(
     arena: &mut BddArena,
     entry: &ServiceObjectEntry,
 ) -> Result<BddId, BddLimitError> {
-    let mut acc = encode_ip_protocol(arena, entry.protocol)?;
-    if !entry.src_ports.is_empty() || !entry.dst_ports.is_empty() {
-        let l4 = encode_tcp_or_udp(arena)?;
-        acc = arena.and(acc, l4)?;
-    }
-    for (ports, is_src) in [(&entry.src_ports, true), (&entry.dst_ports, false)] {
-        if ports.is_empty() {
-            continue;
-        }
-        let mut disj = BddId::FALSE;
-        for &range in ports {
-            let Ok(hs) = HsPortRange::new(range.start(), range.end()) else {
-                continue;
-            };
-            let bdd = if is_src {
-                HeaderSpace::encode_src_port_range(arena, hs)?
-            } else {
-                HeaderSpace::encode_dst_port_range(arena, hs)?
-            };
-            disj = arena.or(disj, bdd)?;
-        }
-        acc = arena.and(acc, disj)?;
-    }
-    if let Some(icmp_type) = entry.icmp_type {
-        let t = HeaderSpace::encode_icmp_type(arena, icmp_type)?;
-        acc = arena.and(acc, t)?;
-    }
-    if let Some(icmp_code) = entry.icmp_code {
-        let c = HeaderSpace::encode_icmp_code(arena, icmp_code)?;
-        acc = arena.and(acc, c)?;
-    }
-    Ok(acc)
+    let acc = if !entry.src_ports.is_empty() || !entry.dst_ports.is_empty() {
+        encode_tcp_or_udp(arena)?
+    } else {
+        BddId::TRUE
+    };
+    crate::acl::encode_common_l4(
+        arena,
+        acc,
+        entry.protocol,
+        &entry.src_ports,
+        &entry.dst_ports,
+        None,
+        entry.icmp_type,
+        entry.icmp_code,
+    )
 }
 
 pub(crate) fn encode_ir_prefix(
@@ -1902,27 +1809,23 @@ pub(crate) fn encode_ir_prefix(
     prefix: IpPrefix,
     is_src: bool,
 ) -> Result<BddId, BddLimitError> {
+    fn encode_family<F: crate::ip_family::IpFamily>(
+        arena: &mut BddArena,
+        p: F::IrPrefix,
+        is_src: bool,
+    ) -> Result<BddId, BddLimitError> {
+        let Ok(hs) = F::ir_prefix_to_dp(p) else {
+            return Ok(BddId::FALSE);
+        };
+        if is_src {
+            F::encode_src_prefix_bdd(arena, hs)
+        } else {
+            F::encode_dst_prefix_bdd(arena, hs)
+        }
+    }
     match prefix {
-        IpPrefix::V4(v4) => {
-            let Ok(hs) = HsIpv4Prefix::new(v4.addr(), v4.prefix_len()) else {
-                return Ok(BddId::FALSE);
-            };
-            if is_src {
-                HeaderSpace::encode_src_ipv4_prefix(arena, hs)
-            } else {
-                HeaderSpace::encode_dst_ipv4_prefix(arena, hs)
-            }
-        }
-        IpPrefix::V6(v6) => {
-            let Ok(hs) = HsIpv6Prefix::new(v6.addr(), v6.prefix_len()) else {
-                return Ok(BddId::FALSE);
-            };
-            if is_src {
-                HeaderSpace::encode_src_ipv6_prefix(arena, hs)
-            } else {
-                HeaderSpace::encode_dst_ipv6_prefix(arena, hs)
-            }
-        }
+        IpPrefix::V4(v4) => encode_family::<crate::ip_family::Ipv4>(arena, v4, is_src),
+        IpPrefix::V6(v6) => encode_family::<crate::ip_family::Ipv6>(arena, v6, is_src),
     }
 }
 

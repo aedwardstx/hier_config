@@ -354,49 +354,42 @@ impl HeaderSpace {
 
     /// Returns the 8 BDD variables for `ip_protocol` (MSB-first).
     pub const fn ip_protocol_vars() -> [BddVar; 8] {
-        var_range_8(VAR_IP_PROTOCOL_BASE)
+        var_range(VAR_IP_PROTOCOL_BASE)
     }
 
     /// Returns the 16 BDD variables for `src_port` (MSB-first).
     pub const fn src_port_vars() -> [BddVar; 16] {
-        var_range_16(VAR_SRC_PORT_BASE)
+        var_range(VAR_SRC_PORT_BASE)
     }
 
     /// Returns the 16 BDD variables for `dst_port` (MSB-first).
     pub const fn dst_port_vars() -> [BddVar; 16] {
-        var_range_16(VAR_DST_PORT_BASE)
+        var_range(VAR_DST_PORT_BASE)
     }
 
     /// Returns the 8 BDD variables for `icmp_type` (MSB-first).
     pub const fn icmp_type_vars() -> [BddVar; 8] {
-        var_range_8(VAR_ICMP_TYPE_BASE)
+        var_range(VAR_ICMP_TYPE_BASE)
     }
 
     /// Returns the 8 BDD variables for `icmp_code` (MSB-first).
     pub const fn icmp_code_vars() -> [BddVar; 8] {
-        var_range_8(VAR_ICMP_CODE_BASE)
+        var_range(VAR_ICMP_CODE_BASE)
     }
 
     /// Returns the 8 BDD variables for `tcp_flags` (MSB-first).
     pub const fn tcp_flags_vars() -> [BddVar; 8] {
-        var_range_8(VAR_TCP_FLAGS_BASE)
+        var_range(VAR_TCP_FLAGS_BASE)
     }
 
     /// Returns the 6 BDD variables for `dscp` (MSB-first).
     pub const fn dscp_vars() -> [BddVar; 6] {
-        [
-            VAR_DSCP_BASE,
-            VAR_DSCP_BASE + 1,
-            VAR_DSCP_BASE + 2,
-            VAR_DSCP_BASE + 3,
-            VAR_DSCP_BASE + 4,
-            VAR_DSCP_BASE + 5,
-        ]
+        var_range(VAR_DSCP_BASE)
     }
 
     /// Returns the 8 BDD variables for `ttl` / `hop-limit` (MSB-first).
     pub const fn ttl_vars() -> [BddVar; 8] {
-        var_range_8(VAR_TTL_BASE)
+        var_range(VAR_TTL_BASE)
     }
 
     /// Returns the BDD variable for `tracked` stateful session matching.
@@ -722,24 +715,14 @@ const fn ipv6_mask(prefix_len: u8) -> u128 {
     }
 }
 
-const fn var_range_8(base: BddVar) -> [BddVar; 8] {
-    [
-        base,
-        base + 1,
-        base + 2,
-        base + 3,
-        base + 4,
-        base + 5,
-        base + 6,
-        base + 7,
-    ]
-}
-
-const fn var_range_16(base: BddVar) -> [BddVar; 16] {
-    let mut vars = [0; 16];
-    let mut i = 0u16;
-    while i < 16 {
-        vars[i as usize] = base + i;
+const fn var_range<const N: usize>(base: BddVar) -> [BddVar; N] {
+    let mut vars = [0; N];
+    let mut i = 0;
+    while i < N {
+        #[allow(clippy::cast_possible_truncation)]
+        {
+            vars[i] = base + i as u16;
+        }
         i += 1;
     }
     vars
@@ -943,24 +926,14 @@ fn decode_assignment_with_meta(assignment: &[(BddVar, bool)]) -> (Flow, PacketMe
     }
 
     let is_v6 = ip_version.unwrap_or(bits.has_high_ip_bit);
-    let src_ip_bits = bits.src_ip_bits;
-    let dst_ip_bits = bits.dst_ip_bits;
-    let ip_protocol = bits.ip_protocol;
-    let src_port = bits.src_port;
-    let dst_port = bits.dst_port;
-    let icmp_type = bits.icmp_type;
-    let icmp_code = bits.icmp_code;
-    let tcp_flags = bits.tcp_flags;
-    let dscp = bits.dscp;
-    let tracked = bits.tracked;
     let (src_ip, dst_ip) = if is_v6 {
         (
-            IpAddr::V6(Ipv6Addr::from_bits(src_ip_bits)),
-            IpAddr::V6(Ipv6Addr::from_bits(dst_ip_bits)),
+            IpAddr::V6(Ipv6Addr::from_bits(bits.src_ip_bits)),
+            IpAddr::V6(Ipv6Addr::from_bits(bits.dst_ip_bits)),
         )
     } else {
-        let src_v4 = u32::try_from(src_ip_bits >> 96).unwrap_or(0);
-        let dst_v4 = u32::try_from(dst_ip_bits >> 96).unwrap_or(0);
+        let src_v4 = u32::try_from(bits.src_ip_bits >> 96).unwrap_or(0);
+        let dst_v4 = u32::try_from(bits.dst_ip_bits >> 96).unwrap_or(0);
         (
             IpAddr::V4(Ipv4Addr::from_bits(src_v4)),
             IpAddr::V4(Ipv4Addr::from_bits(dst_v4)),
@@ -971,18 +944,18 @@ fn decode_assignment_with_meta(assignment: &[(BddVar, bool)]) -> (Flow, PacketMe
         Flow {
             src_ip,
             dst_ip,
-            ip_protocol,
-            src_port,
-            dst_port,
-            icmp_type,
-            icmp_code,
-            tcp_flags: TcpFlags::from_bits(tcp_flags),
+            ip_protocol: bits.ip_protocol,
+            src_port: bits.src_port,
+            dst_port: bits.dst_port,
+            icmp_type: bits.icmp_type,
+            icmp_code: bits.icmp_code,
+            tcp_flags: TcpFlags::from_bits(bits.tcp_flags),
         },
         PacketMeta {
             fwmark: 0,
-            dscp,
+            dscp: bits.dscp,
             ttl: ttl_constrained.then_some(ttl_bits),
-            tracked,
+            tracked: bits.tracked,
             pre_dnat_flow: None,
         },
     )
