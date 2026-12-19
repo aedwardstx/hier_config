@@ -101,6 +101,73 @@ fn count_incompatible(table: &AnswerTable, col: &str, ok_values: &[&str]) -> (us
     (bad.len(), bad)
 }
 
+fn session_compat_assertion(
+    name: &str,
+    category: &str,
+    proto: &str,
+    table: &AnswerTable,
+    col: &str,
+    ok_values: &[&str],
+    ok_detail: &str,
+) -> AssertionItem {
+    let total = table.rows().len();
+    let (bad, samples) = count_incompatible(table, col, ok_values);
+    AssertionItem {
+        name: name.to_string(),
+        category: category.to_string(),
+        passed: bad == 0,
+        severity: "high".to_string(),
+        summary: if total == 0 {
+            format!("No {proto} sessions configured")
+        } else if bad == 0 {
+            format!("All {total} {proto} session(s) are compatible")
+        } else {
+            format!("{bad}/{total} {proto} session(s) incompatible")
+        },
+        details: if bad == 0 {
+            format!("Evaluated {total} {ok_detail}")
+        } else {
+            samples.into_iter().take(5).collect::<Vec<_>>().join("; ")
+        },
+        expected: format!("0 incompatible {proto} sessions"),
+        actual: format!("{bad} incompatible of {total}"),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn zero_count_assertion(
+    name: &str,
+    category: &str,
+    severity: &str,
+    count: usize,
+    ok_summary: &str,
+    fail_summary: String,
+    ok_details: &str,
+    fail_details: String,
+    expected: &str,
+    actual: String,
+) -> AssertionItem {
+    let passed = count == 0;
+    AssertionItem {
+        name: name.to_string(),
+        category: category.to_string(),
+        passed,
+        severity: severity.to_string(),
+        summary: if passed {
+            ok_summary.to_string()
+        } else {
+            fail_summary
+        },
+        details: if passed {
+            ok_details.to_string()
+        } else {
+            fail_details
+        },
+        expected: expected.to_string(),
+        actual,
+    }
+}
+
 /// Evaluates built-in fleet health & hygiene assertions, any scenario-defined `checks`,
 /// and an optional custom `NetworkAuditSuite` JSON payload against `dataset`.
 ///
@@ -120,230 +187,136 @@ pub fn evaluate_assertions(
     let mut items: Vec<AssertionItem> = Vec::new();
 
     // 1. Built-in: Zero forwarding loops
-    let loops_tbl = DetectLoopsQuestion::new()
+    let loop_count = DetectLoopsQuestion::new()
         .execute(&dataplane)
-        .unwrap_or_else(|_| AnswerTable::new("detect_loops", Vec::new()));
-    let loop_count = loops_tbl.rows().len();
-    items.push(AssertionItem {
-        name: "zero_forwarding_loops".to_string(),
-        category: "routing".to_string(),
-        passed: loop_count == 0,
-        severity: "critical".to_string(),
-        summary: if loop_count == 0 {
-            "No forwarding loops detected".to_string()
-        } else {
-            format!("{loop_count} forwarding loop(s) detected")
-        },
-        details: if loop_count == 0 {
-            "Symbolic dataplane loop detection found zero cycles.".to_string()
-        } else {
-            format!(
-                "Detected {loop_count} routing/forwarding loop flow class(es) in converged FIBs."
-            )
-        },
-        expected: "0 forwarding loops".to_string(),
-        actual: format!("{loop_count} forwarding loop(s)"),
-    });
+        .map_or(0, |t| t.rows().len());
+    items.push(zero_count_assertion(
+        "zero_forwarding_loops",
+        "routing",
+        "critical",
+        loop_count,
+        "No forwarding loops detected",
+        format!("{loop_count} forwarding loop(s) detected"),
+        "Symbolic dataplane loop detection found zero cycles.",
+        format!("Detected {loop_count} routing/forwarding loop flow class(es) in converged FIBs."),
+        "0 forwarding loops",
+        format!("{loop_count} forwarding loop(s)"),
+    ));
 
-    // 2. Built-in: BGP session compatibility
-    let bgp_tbl = BgpSessionCompatibilityQuestion::new().execute(&dataplane);
-    let bgp_total = bgp_tbl.rows().len();
-    let (bgp_bad, bgp_samples) =
-        count_incompatible(&bgp_tbl, "configured_status", &["UNIQUE_MATCH"]);
-    items.push(AssertionItem {
-        name: "bgp_session_compatibility".to_string(),
-        category: "bgp".to_string(),
-        passed: bgp_bad == 0,
-        severity: "high".to_string(),
-        summary: if bgp_total == 0 {
-            "No BGP sessions configured".to_string()
-        } else if bgp_bad == 0 {
-            format!("All {bgp_total} BGP session(s) are compatible")
-        } else {
-            format!("{bgp_bad}/{bgp_total} BGP session(s) incompatible or misconfigured")
-        },
-        details: if bgp_bad == 0 {
-            format!("Evaluated {bgp_total} BGP peerings; all matched UNIQUE_MATCH.")
-        } else {
-            bgp_samples
-                .into_iter()
-                .take(5)
-                .collect::<Vec<_>>()
-                .join("; ")
-        },
-        expected: "0 incompatible BGP sessions".to_string(),
-        actual: format!("{bgp_bad} incompatible of {bgp_total}"),
-    });
-
-    // 3. Built-in: OSPF session compatibility
-    let ospf_tbl = OspfSessionCompatibilityQuestion::new().execute(&dataplane);
-    let ospf_total = ospf_tbl.rows().len();
-    let (ospf_bad, ospf_samples) =
-        count_incompatible(&ospf_tbl, "session_status", &["UNIQUE_MATCH", "COMPATIBLE"]);
-    items.push(AssertionItem {
-        name: "ospf_session_compatibility".to_string(),
-        category: "ospf".to_string(),
-        passed: ospf_bad == 0,
-        severity: "high".to_string(),
-        summary: if ospf_total == 0 {
-            "No OSPF sessions configured".to_string()
-        } else if ospf_bad == 0 {
-            format!("All {ospf_total} OSPF session(s) are compatible")
-        } else {
-            format!("{ospf_bad}/{ospf_total} OSPF session(s) incompatible")
-        },
-        details: if ospf_bad == 0 {
-            format!("Evaluated {ospf_total} OSPF adjacencies; zero mismatches.")
-        } else {
-            ospf_samples
-                .into_iter()
-                .take(5)
-                .collect::<Vec<_>>()
-                .join("; ")
-        },
-        expected: "0 incompatible OSPF sessions".to_string(),
-        actual: format!("{ospf_bad} incompatible of {ospf_total}"),
-    });
-
-    // 4. Built-in: IS-IS session compatibility
-    let isis_tbl = IsisSessionCompatibilityQuestion::new().execute(&dataplane);
-    let isis_total = isis_tbl.rows().len();
-    let (isis_bad, isis_samples) =
-        count_incompatible(&isis_tbl, "status", &["COMPATIBLE", "UNIQUE_MATCH", "UP"]);
-    items.push(AssertionItem {
-        name: "isis_session_compatibility".to_string(),
-        category: "isis".to_string(),
-        passed: isis_bad == 0,
-        severity: "high".to_string(),
-        summary: if isis_total == 0 {
-            "No IS-IS sessions configured".to_string()
-        } else if isis_bad == 0 {
-            format!("All {isis_total} IS-IS session(s) are compatible")
-        } else {
-            format!("{isis_bad}/{isis_total} IS-IS session(s) incompatible")
-        },
-        details: if isis_bad == 0 {
-            format!("Evaluated {isis_total} IS-IS adjacencies; zero mismatches.")
-        } else {
-            isis_samples
-                .into_iter()
-                .take(5)
-                .collect::<Vec<_>>()
-                .join("; ")
-        },
-        expected: "0 incompatible IS-IS sessions".to_string(),
-        actual: format!("{isis_bad} incompatible of {isis_total}"),
-    });
+    // 2-4. Built-in: BGP, OSPF, IS-IS session compatibility
+    items.push(session_compat_assertion(
+        "bgp_session_compatibility",
+        "bgp",
+        "BGP",
+        &BgpSessionCompatibilityQuestion::new().execute(&dataplane),
+        "configured_status",
+        &["UNIQUE_MATCH"],
+        "BGP peerings; all matched UNIQUE_MATCH.",
+    ));
+    items.push(session_compat_assertion(
+        "ospf_session_compatibility",
+        "ospf",
+        "OSPF",
+        &OspfSessionCompatibilityQuestion::new().execute(&dataplane),
+        "session_status",
+        &["UNIQUE_MATCH", "COMPATIBLE"],
+        "OSPF adjacencies; zero mismatches.",
+    ));
+    items.push(session_compat_assertion(
+        "isis_session_compatibility",
+        "isis",
+        "IS-IS",
+        &IsisSessionCompatibilityQuestion::new().execute(&dataplane),
+        "status",
+        &["COMPATIBLE", "UNIQUE_MATCH", "UP"],
+        "IS-IS adjacencies; zero mismatches.",
+    ));
 
     // 5. Built-in: Zero undefined references
     let undef_tbl = UndefinedReferencesQuestion::new().execute(&snapshot);
     let undef_count = undef_tbl.rows().len();
-    items.push(AssertionItem {
-        name: "zero_undefined_references".to_string(),
-        category: "hygiene".to_string(),
-        passed: undef_count == 0,
-        severity: "high".to_string(),
-        summary: if undef_count == 0 {
-            "No undefined structure references".to_string()
-        } else {
-            format!("{undef_count} undefined structure reference(s) found")
-        },
-        details: if undef_count == 0 {
-            "All referenced ACLs, prefix-lists, route-policies, and VRFs are defined.".to_string()
-        } else {
-            undef_tbl
-                .rows()
-                .iter()
-                .take(5)
-                .map(|r| {
-                    let node = r.get("node").and_then(AnswerValue::as_str).unwrap_or("?");
-                    let name = r
-                        .get("structure_name")
-                        .or_else(|| r.get("name"))
-                        .and_then(AnswerValue::as_str)
-                        .unwrap_or("?");
-                    format!("{node}: {name}")
-                })
-                .collect::<Vec<_>>()
-                .join("; ")
-        },
-        expected: "0 undefined references".to_string(),
-        actual: format!("{undef_count} undefined reference(s)"),
-    });
+    let undef_details = undef_tbl
+        .rows()
+        .iter()
+        .take(5)
+        .map(|r| {
+            let node = r.get("node").and_then(AnswerValue::as_str).unwrap_or("?");
+            let name = r
+                .get("structure_name")
+                .or_else(|| r.get("name"))
+                .and_then(AnswerValue::as_str)
+                .unwrap_or("?");
+            format!("{node}: {name}")
+        })
+        .collect::<Vec<_>>()
+        .join("; ");
+    items.push(zero_count_assertion(
+        "zero_undefined_references",
+        "hygiene",
+        "high",
+        undef_count,
+        "No undefined structure references",
+        format!("{undef_count} undefined structure reference(s) found"),
+        "All referenced ACLs, prefix-lists, route-policies, and VRFs are defined.",
+        undef_details,
+        "0 undefined references",
+        format!("{undef_count} undefined reference(s)"),
+    ));
 
     // 6. Built-in: Zero shadowed ACL lines
-    let shadow_tbl = FilterLineReachabilityQuestion::new()
+    let shadow_count = FilterLineReachabilityQuestion::new()
         .execute(&snapshot)
-        .unwrap_or_else(|_| AnswerTable::new("filter_line_reachability", Vec::new()));
-    let shadow_count = shadow_tbl.rows().len();
-    items.push(AssertionItem {
-        name: "zero_shadowed_acl_lines".to_string(),
-        category: "security".to_string(),
-        passed: shadow_count == 0,
-        severity: "medium".to_string(),
-        summary: if shadow_count == 0 {
-            "No shadowed or unreachable ACL lines".to_string()
-        } else {
-            format!("{shadow_count} shadowed/unreachable ACL line(s) found")
-        },
-        details: if shadow_count == 0 {
-            "BDD filter-line reachability confirmed every ACL entry is reachable.".to_string()
-        } else {
-            format!("{shadow_count} ACL entries are completely shadowed by earlier rules.")
-        },
-        expected: "0 shadowed ACL lines".to_string(),
-        actual: format!("{shadow_count} shadowed line(s)"),
-    });
+        .map_or(0, |t| t.rows().len());
+    items.push(zero_count_assertion(
+        "zero_shadowed_acl_lines",
+        "security",
+        "medium",
+        shadow_count,
+        "No shadowed or unreachable ACL lines",
+        format!("{shadow_count} shadowed/unreachable ACL line(s) found"),
+        "BDD filter-line reachability confirmed every ACL entry is reachable.",
+        format!("{shadow_count} ACL entries are completely shadowed by earlier rules."),
+        "0 shadowed ACL lines",
+        format!("{shadow_count} shadowed line(s)"),
+    ));
 
     // 7. Built-in: Multipath consistency
-    let mp_tbl = MultipathConsistencyQuestion::new()
+    let mp_count = MultipathConsistencyQuestion::new()
         .execute(&dataplane)
-        .unwrap_or_else(|_| AnswerTable::new("multipath_consistency", Vec::new()));
-    let mp_count = mp_tbl.rows().len();
-    items.push(AssertionItem {
-        name: "multipath_consistency".to_string(),
-        category: "routing".to_string(),
-        passed: mp_count == 0,
-        severity: "medium".to_string(),
-        summary: if mp_count == 0 {
-            "All ECMP paths have consistent forwarding dispositions".to_string()
-        } else {
-            format!("{mp_count} ECMP multipath inconsistency(ies) detected")
-        },
-        details: if mp_count == 0 {
-            "No flow equivalence classes diverge across equal-cost paths.".to_string()
-        } else {
-            format!("Found {mp_count} flow class(es) with inconsistent ECMP dispositions.")
-        },
-        expected: "0 multipath inconsistencies".to_string(),
-        actual: format!("{mp_count} inconsistency(ies)"),
-    });
+        .map_or(0, |t| t.rows().len());
+    items.push(zero_count_assertion(
+        "multipath_consistency",
+        "routing",
+        "medium",
+        mp_count,
+        "All ECMP paths have consistent forwarding dispositions",
+        format!("{mp_count} ECMP multipath inconsistency(ies) detected"),
+        "No flow equivalence classes diverge across equal-cost paths.",
+        format!("Found {mp_count} flow class(es) with inconsistent ECMP dispositions."),
+        "0 multipath inconsistencies",
+        format!("{mp_count} inconsistency(ies)"),
+    ));
 
     // 8. Built-in: Management posture
-    let mgmt_tbl = ManagementPostureQuestion {
+    let mgmt_failures = ManagementPostureQuestion {
         nodes: Vec::new(),
         failures_only: true,
     }
-    .evaluate(&snapshot);
-    let mgmt_failures = mgmt_tbl.rows().len();
-    items.push(AssertionItem {
-        name: "management_posture".to_string(),
-        category: "security".to_string(),
-        passed: mgmt_failures == 0,
-        severity: "low".to_string(),
-        summary: if mgmt_failures == 0 {
-            "Management plane posture checks passed".to_string()
-        } else {
-            format!("{mgmt_failures} management posture finding(s)")
-        },
-        details: if mgmt_failures == 0 {
-            "No insecure management-plane findings reported.".to_string()
-        } else {
-            format!("{mgmt_failures} device management posture check(s) flagged issues.")
-        },
-        expected: "0 management posture failures".to_string(),
-        actual: format!("{mgmt_failures} finding(s)"),
-    });
+    .evaluate(&snapshot)
+    .rows()
+    .len();
+    items.push(zero_count_assertion(
+        "management_posture",
+        "security",
+        "low",
+        mgmt_failures,
+        "Management plane posture checks passed",
+        format!("{mgmt_failures} management posture finding(s)"),
+        "No insecure management-plane findings reported.",
+        format!("{mgmt_failures} device management posture check(s) flagged issues."),
+        "0 management posture failures",
+        format!("{mgmt_failures} finding(s)"),
+    ));
 
     // 9. Scenario-defined checks (when loaded from a declarative JSON scenario)
     for (idx, check) in dataset.scenario_checks.iter().enumerate() {
@@ -439,46 +412,33 @@ pub fn evaluate_assertions(
     })
 }
 
+fn expect_usize(expect: &Value, key: &str) -> Option<usize> {
+    expect
+        .get(key)
+        .and_then(Value::as_u64)
+        .and_then(|v| usize::try_from(v).ok())
+}
+
 fn evaluate_scenario_expect(expect: &Value, table: &AnswerTable) -> (bool, String) {
     let rows = table.rows().len();
     let mut checks_desc = Vec::new();
     let mut ok = true;
 
-    if let Some(exact) = expect
-        .get("row_count")
-        .and_then(Value::as_u64)
-        .and_then(|v| usize::try_from(v).ok())
-    {
+    if let Some(exact) = expect_usize(expect, "row_count") {
         checks_desc.push(format!("row_count == {exact}"));
-        if rows != exact {
-            ok = false;
-        }
+        ok &= rows == exact;
     }
-    if let Some(min) = expect
-        .get("min_rows")
-        .and_then(Value::as_u64)
-        .and_then(|v| usize::try_from(v).ok())
-    {
+    if let Some(min) = expect_usize(expect, "min_rows") {
         checks_desc.push(format!("rows >= {min}"));
-        if rows < min {
-            ok = false;
-        }
+        ok &= rows >= min;
     }
-    if let Some(max) = expect
-        .get("max_rows")
-        .and_then(Value::as_u64)
-        .and_then(|v| usize::try_from(v).ok())
-    {
+    if let Some(max) = expect_usize(expect, "max_rows") {
         checks_desc.push(format!("rows <= {max}"));
-        if rows > max {
-            ok = false;
-        }
+        ok &= rows <= max;
     }
     if let Some(empty) = expect.get("empty").and_then(Value::as_bool) {
         checks_desc.push(format!("empty == {empty}"));
-        if table.rows().is_empty() != empty {
-            ok = false;
-        }
+        ok &= table.rows().is_empty() == empty;
     }
     if checks_desc.is_empty() {
         checks_desc.push("check executed".to_string());

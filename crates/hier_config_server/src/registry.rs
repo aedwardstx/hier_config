@@ -143,15 +143,19 @@ impl SnapshotRegistry {
         }
     }
 
+    fn push_unique_roots(&mut self, dirs: impl IntoIterator<Item = PathBuf>) {
+        for dir in dirs {
+            if !self.allowed_roots.contains(&dir) {
+                self.allowed_roots.push(dir);
+            }
+        }
+    }
+
     /// Configures repository roots (`--repos-dir`) for lazy single-snapshot `repo:<dir_name>`
     /// catalog discovery and adds them to the directory sandbox allowlist.
     #[must_use]
     pub fn with_repos_dirs(mut self, repos_dirs: Vec<PathBuf>) -> Self {
-        for dir in &repos_dirs {
-            if !self.allowed_roots.contains(dir) {
-                self.allowed_roots.push(dir.clone());
-            }
-        }
+        self.push_unique_roots(repos_dirs.iter().cloned());
         self.repos_dirs = repos_dirs;
         self
     }
@@ -160,11 +164,7 @@ impl SnapshotRegistry {
     /// `POST /api/v1/datasets/load-directory`.
     #[must_use]
     pub fn with_allowed_roots(mut self, roots: Vec<PathBuf>) -> Self {
-        for dir in roots {
-            if !self.allowed_roots.contains(&dir) {
-                self.allowed_roots.push(dir);
-            }
-        }
+        self.push_unique_roots(roots);
         self
     }
 
@@ -233,6 +233,30 @@ impl SnapshotRegistry {
         }
     }
 
+    fn get_rev_cache<T>(
+        cache: &RwLock<BTreeMap<(String, u64), Arc<T>>>,
+        snapshot_id: &str,
+        revision: u64,
+    ) -> Option<Arc<T>> {
+        cache
+            .read()
+            .ok()?
+            .get(&(snapshot_id.to_string(), revision))
+            .cloned()
+    }
+
+    fn put_rev_cache<T>(
+        cache: &RwLock<BTreeMap<(String, u64), Arc<T>>>,
+        snapshot_id: String,
+        revision: u64,
+        val: Arc<T>,
+    ) {
+        if let Ok(mut guard) = cache.write() {
+            guard.retain(|(id, _), _| id != &snapshot_id);
+            guard.insert((snapshot_id, revision), val);
+        }
+    }
+
     /// Looks up a cached [`RelationshipsResponse`] for `(snapshot_id, revision)`.
     #[must_use]
     pub fn get_cached_relationships(
@@ -240,11 +264,7 @@ impl SnapshotRegistry {
         snapshot_id: &str,
         revision: u64,
     ) -> Option<Arc<RelationshipsResponse>> {
-        self.relationships_cache
-            .read()
-            .ok()?
-            .get(&(snapshot_id.to_string(), revision))
-            .cloned()
+        Self::get_rev_cache(&self.relationships_cache, snapshot_id, revision)
     }
 
     /// Stores a [`RelationshipsResponse`] in the in-memory cache.
@@ -254,10 +274,7 @@ impl SnapshotRegistry {
         revision: u64,
         resp: Arc<RelationshipsResponse>,
     ) {
-        if let Ok(mut guard) = self.relationships_cache.write() {
-            guard.retain(|(id, _), _| id != &snapshot_id);
-            guard.insert((snapshot_id, revision), resp);
-        }
+        Self::put_rev_cache(&self.relationships_cache, snapshot_id, revision, resp);
     }
 
     /// Looks up a cached [`AssertionsResponse`] for `(snapshot_id, revision)`.
@@ -267,11 +284,7 @@ impl SnapshotRegistry {
         snapshot_id: &str,
         revision: u64,
     ) -> Option<Arc<AssertionsResponse>> {
-        self.assertions_cache
-            .read()
-            .ok()?
-            .get(&(snapshot_id.to_string(), revision))
-            .cloned()
+        Self::get_rev_cache(&self.assertions_cache, snapshot_id, revision)
     }
 
     /// Stores an [`AssertionsResponse`] in the in-memory cache.
@@ -281,10 +294,7 @@ impl SnapshotRegistry {
         revision: u64,
         resp: Arc<AssertionsResponse>,
     ) {
-        if let Ok(mut guard) = self.assertions_cache.write() {
-            guard.retain(|(id, _), _| id != &snapshot_id);
-            guard.insert((snapshot_id, revision), resp);
-        }
+        Self::put_rev_cache(&self.assertions_cache, snapshot_id, revision, resp);
     }
 
     /// Looks up a loaded snapshot by ID.
