@@ -6302,6 +6302,9 @@ impl BgpSessionEval<'_> {
                 reflected = true;
             }
         }
+        if self.peer_nbr.as_override && route_origin_router_id == self.local_router_id {
+            return None;
+        }
         if let Some(dl) = &self.peer_nbr.distribute_list_out
             && !distribute_list_permits(self.peer_model, dl, prefix)
         {

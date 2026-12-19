@@ -1639,12 +1639,14 @@ impl PyManagementView {
             return false;
         };
         match key {
-            "identity" => d.identity != Default::default(),
-            "time_and_naming" => d.time_and_naming != Default::default(),
-            "aaa" => d.aaa != Default::default(),
-            "access" => d.access != Default::default(),
-            "observability" => d.observability != Default::default(),
-            "copp" => d.copp != Default::default(),
+            "identity" => d.identity != hier_config_ir::SystemIdentityConfig::default(),
+            "time_and_naming" => {
+                d.time_and_naming != hier_config_ir::TimeAndNamingConfig::default()
+            }
+            "aaa" => d.aaa != hier_config_ir::AaaManagementConfig::default(),
+            "access" => d.access != hier_config_ir::AccessServicesConfig::default(),
+            "observability" => d.observability != hier_config_ir::ObservabilityConfig::default(),
+            "copp" => d.copp != hier_config_ir::ControlPlanePolicingConfig::default(),
             _ => false,
         }
     }

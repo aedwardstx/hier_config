@@ -227,8 +227,16 @@ reingested = DeviceConfig.from_text(Platform.ARISTA_EOS, eos_text)
 diff = composed.semantic_diff(reingested.neutral)
 ```
 
-### Derived `StructureGraph`, Open `CodecRegistry`, & JSON Schema v1
+### Derived `StructureGraph`, Open `CodecRegistry`, & Auto-Generated JSON Schema v1
 
 - **Structure hygiene without dual maintenance:** `composed.undefined_references()` and `composed.unused_structures()` derive definitions and references directly from `NeutralConfig` via `StructureGraph`.
 - **Open `CodecRegistry`:** `DeviceConfig.from_text(platform, text)` and `NeutralConfig.registered_codecs()` dispatch uniformly across all 14 built-in `Platform`s, 12 extended codecs (`palo_alto`, `cisco_asa`, `linux`, `frr`, `sonic`, `cumulus`, `checkpoint`, `nokia_sros`, `fastpath`, `mrv`, `f5_tmsh`, `openconfig`), and custom registered codecs.
-- **Draft 2020-12 JSON Schema:** `NeutralConfig.json_schema()` exports the canonical v1 schema checked in at `schemas/neutral_config.v1.schema.json`.
+- **Zero-Drift AST Schema & `TypedDict` Codegen:** `scripts/generate_neutral_schema.py` parses `crates/hier_config_ir/src/*.rs` directly (stdlib-only, zero new dependencies) to generate both `schemas/neutral_config.v1.schema.json` (embedded via `include_str!` in `NeutralConfig.json_schema()`, enforcing `"additionalProperties": false` on every Ring 1 `$def` while keeping `NeutralConfig.custom` open) and `hier_config/experimental/_neutral_typed_dicts.py`. Drift is enforced in CI via `./scripts/build.py check-neutral-schema`.
+
+## v3 Stabilization: Strict Deserialization, Semantic Validation, Deep Merge, & 10/10 Lazy Views
+
+- **Strict `#[serde(deny_unknown_fields)]`:** Every Ring 1 `NeutralConfig` struct rejects unknown keys during JSON/dict authoring (`NeutralConfig.from_dict`, `NeutralConfig.from_json`, `NeutralConfig.with_patch`), catching typos such as `"mtuu"` immediately while keeping `"custom"` open for user extensions.
+- **Cross-Field Semantic Validator (`cfg.validate()`):** Runs a single deterministic pass over all 10 Ring 1 domains (VLAN IDs `1..=4094`, DSCP `0..=63`, L2/L3 switchport conflicts, self/missing `bundle_id`, circular `unnumbered_donor` chains, overlapping interface subnets per VRF, BGP neighbors missing `remote_as`, OSPF `stub`+`nssa` conflicts, and `StructureGraph` undefined references), returning structured `IrDiagnostic` dicts (`severity`, `code`, `path`, `message`).
+- **Second-Order Deep `merge()`, Tombstones & Overrides:** `NeutralConfig::merge_with_opts` deep-merges nested sub-entities (`BgpNeighbor`, `BgpPeerGroup`, `BgpInterfaceNeighbor`, `BgpIpv6UnicastConfig`, `OspfArea`), supports subtractive tombstones (`remove_interfaces`, `remove_vrfs`, `remove_vlans`, `remove_bgp_neighbors`) and explicit path-keyed `bool_overrides` (`true -> false`) without breaking identity or associativity.
+- **MP-BGP Per-AF Symmetry (`BgpAfPeerSettings`):** Unifies IPv4 and IPv6 unicast per-AF peer settings (`allowas-in`, `as-override`, `maximum-prefix`, policies, communities, add-path) via `.af_settings()` across Cisco IOS, Arista EOS, Cisco NX-OS, Cisco IOS-XR, and Juniper Junos codecs plus eBGP dataplane `as-override` rewriting.
+- **10/10 O(1) Lazy Frozen PyO3 Domain Views & Ergonomic Patching:** All 10 domains (`system`, `vrfs`, `interfaces`, `routing`, `policy`, `switching`, `security`, `overlays`, `services`, `management`) return `Arc<NeutralConfig>`-backed `#[pyclass(frozen)]` views with zero `serde_json` serialization on property access. Use `cfg.with_patch(overlay_dict)` for strict dict-based deep patching and `device.with_neutral(updated_neutral)` to swap Ring 1 intent while preserving Ring 2 `vendor_ext` and Ring 3 `residual_config`.
