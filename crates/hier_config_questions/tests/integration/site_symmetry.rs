@@ -6,14 +6,15 @@ use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv4Addr};
 use std::sync::Arc;
 
-use crate::common::{ipv4_line, nat_rule, row_bool, row_list, row_str, static_route_ip, v4_str};
+use crate::common::{
+    add_v4, ipv4_line, nat_rule, row_bool, row_list, row_str, static_route_ip, v4_str,
+};
 use hier_config_ir::{
     AclAction, AclLine, BgpNeighbor, BgpPeerGroup, BgpProcess, DEFAULT_VRF, FhrpProtocol,
-    FirstHopRedundancyGroup, IpAccessList, IpPrefix, IpProtocol, Ipv4Prefix, NatDirection, NatKind,
-    NatRule, NeutralConfig, NeutralDeviceConfig, NeutralInterface, NeutralVrf, OspfArea,
-    OspfNetwork, OspfProcess, RoutePolicy, RoutePolicyAction, RoutePolicyStatement, SecurityZone,
-    StaticRoute, StaticRouteNextHop, StpConfig, StpMode, SwitchportMode, VxlanVniConfig,
-    ZonePolicyRule,
+    FirstHopRedundancyGroup, IpAccessList, IpPrefix, IpProtocol, NatDirection, NatKind, NatRule,
+    NeutralConfig, NeutralDeviceConfig, NeutralInterface, NeutralVrf, OspfArea, OspfNetwork,
+    OspfProcess, RoutePolicy, RoutePolicyAction, RoutePolicyStatement, SecurityZone, StaticRoute,
+    StaticRouteNextHop, StpConfig, StpMode, SwitchportMode, VxlanVniConfig, ZonePolicyRule,
 };
 use hier_config_questions::{AnswerValue, SiteSymmetryQuestion, jaccard_similarity};
 use hier_config_topology::NetworkSnapshot;
@@ -22,56 +23,38 @@ fn build_standard_branch_router(site_idx: u8, asn: u32) -> NeutralDeviceConfig {
     let mut model = NeutralConfig::new();
     model.system.hostname = Some(format!("site{site_idx:02}-rtr1"));
 
-    model.vrfs.insert(
-        "CORP".to_string(),
-        NeutralVrf {
-            name: "CORP".to_string(),
-            description: Some(format!("Branch {site_idx} Corporate")),
-            route_distinguisher: Some(format!("{asn}:100")),
-            ..NeutralVrf::default()
-        },
-    );
-    model.vrfs.insert(
-        "GUEST".to_string(),
-        NeutralVrf {
-            name: "GUEST".to_string(),
-            description: Some(format!("Branch {site_idx} Guest")),
-            route_distinguisher: Some(format!("{asn}:200")),
-            ..NeutralVrf::default()
-        },
-    );
+    for (vrf, desc, rd_s) in [
+        ("CORP", format!("Branch {site_idx} Corporate"), 100),
+        ("GUEST", format!("Branch {site_idx} Guest"), 200),
+    ] {
+        model.vrfs.insert(
+            vrf.to_string(),
+            NeutralVrf {
+                name: vrf.to_string(),
+                description: Some(desc),
+                route_distinguisher: Some(format!("{asn}:{rd_s}")),
+                ..NeutralVrf::default()
+            },
+        );
+    }
 
-    let mut lo0 = NeutralInterface::new("Loopback0");
-    lo0.l3_mut().ipv4_addresses.push(
-        format!("10.255.{site_idx}.1/32")
-            .parse::<Ipv4Prefix>()
-            .expect("valid loopback ip"),
+    add_v4(&mut model, "Loopback0", &format!("10.255.{site_idx}.1/32"));
+    add_v4(
+        &mut model,
+        "GigabitEthernet0/0",
+        &format!("198.51.100.{}/30", u16::from(site_idx) * 4 + 1),
     );
-    model.interfaces.insert("Loopback0".to_string(), lo0);
-
-    let mut wan = NeutralInterface::new("GigabitEthernet0/0");
+    let wan = model.interfaces.get_mut("GigabitEthernet0/0").unwrap();
     wan.l2_mut().mode = Some(SwitchportMode::Routed);
-    wan.l3_mut().ipv4_addresses.push(
-        format!("198.51.100.{}/30", u16::from(site_idx) * 4 + 1)
-            .parse::<Ipv4Prefix>()
-            .expect("valid wan ip"),
-    );
     wan.security_mut().ingress_ipv4_acl = Some("WAN-INGRESS".to_string());
-    model
-        .interfaces
-        .insert("GigabitEthernet0/0".to_string(), wan);
 
     let mut po1 = NeutralInterface::new("Port-Channel1");
     po1.l2_mut().mode = Some(SwitchportMode::Trunk);
     model.interfaces.insert("Port-Channel1".to_string(), po1);
 
-    let mut svi10 = NeutralInterface::new("Vlan10");
+    add_v4(&mut model, "Vlan10", &format!("10.{site_idx}.10.1/24"));
+    let svi10 = model.interfaces.get_mut("Vlan10").unwrap();
     svi10.l3_mut().vrf = Some("CORP".to_string());
-    svi10.l3_mut().ipv4_addresses.push(
-        format!("10.{site_idx}.10.1/24")
-            .parse::<Ipv4Prefix>()
-            .expect("valid svi10 ip"),
-    );
     svi10
         .protocols_mut()
         .fhrp_groups
@@ -82,7 +65,6 @@ fn build_standard_branch_router(site_idx: u8, asn: u32) -> NeutralDeviceConfig {
             priority: 120,
             preempt: true,
         });
-    model.interfaces.insert("Vlan10".to_string(), svi10);
 
     let mut ospf = OspfProcess::new("1");
     ospf.router_id = Some(Ipv4Addr::new(10, 255, site_idx, 1));
@@ -95,9 +77,7 @@ fn build_standard_branch_router(site_idx: u8, asn: u32) -> NeutralDeviceConfig {
         },
     );
     ospf.networks.push(OspfNetwork {
-        prefix: format!("10.{site_idx}.0.0/16")
-            .parse::<Ipv4Prefix>()
-            .expect("ospf net"),
+        prefix: v4_str(&format!("10.{site_idx}.0.0/16")),
         area: 0,
     });
     model.routing.ospf_processes.push(ospf);
@@ -345,30 +325,31 @@ fn explicit_site_map_vs_automatic_prefix_and_deterministic_answer_table() {
         .with_device("chi_acc_d", build_standard_branch_switch(4));
 
     // 1. Explicit site_map grouping
-    let site_map = BTreeMap::from([
-        ("nyc_core_a".to_string(), "campus-nyc".to_string()),
-        ("nyc_acc_a".to_string(), "campus-nyc".to_string()),
-        ("sfo_core_b".to_string(), "campus-sfo".to_string()),
-        ("sfo_acc_b".to_string(), "campus-sfo".to_string()),
-        ("lon_core_c".to_string(), "campus-lon".to_string()),
-        ("lon_acc_c".to_string(), "campus-lon".to_string()),
-        ("chi_core_d".to_string(), "campus-chi".to_string()),
-        ("chi_acc_d".to_string(), "campus-chi".to_string()),
-    ]);
-    let explicit_q = SiteSymmetryQuestion::new().with_site_map(site_map);
-    let explicit_report = explicit_q.execute(&snapshot);
-    assert_eq!(explicit_report.total_sites, 4);
-    assert_eq!(explicit_report.cohorts.len(), 2);
-    assert_eq!(explicit_report.snowflakes.len(), 1);
-    assert_eq!(explicit_report.snowflakes[0].site, "campus-chi");
-
-    // 2. Automatic underscore delimiter grouping yields the same symmetry structure
+    let site_map: BTreeMap<String, String> = [
+        ("nyc_core_a", "campus-nyc"),
+        ("nyc_acc_a", "campus-nyc"),
+        ("sfo_core_b", "campus-sfo"),
+        ("sfo_acc_b", "campus-sfo"),
+        ("lon_core_c", "campus-lon"),
+        ("lon_acc_c", "campus-lon"),
+        ("chi_core_d", "campus-chi"),
+        ("chi_acc_d", "campus-chi"),
+    ]
+    .into_iter()
+    .map(|(k, v)| (k.to_string(), v.to_string()))
+    .collect();
+    let explicit_report = SiteSymmetryQuestion::new()
+        .with_site_map(site_map)
+        .execute(&snapshot);
     let auto_q = SiteSymmetryQuestion::new().with_site_delimiter("_");
     let auto_report = auto_q.execute(&snapshot);
-    assert_eq!(auto_report.total_sites, 4);
-    assert_eq!(auto_report.cohorts.len(), 2);
-    assert_eq!(auto_report.snowflakes.len(), 1);
-    assert_eq!(auto_report.snowflakes[0].site, "chi");
+    for (rep, exp_site) in [(&explicit_report, "campus-chi"), (&auto_report, "chi")] {
+        assert_eq!(
+            (rep.total_sites, rep.cohorts.len(), rep.snowflakes.len()),
+            (4, 2, 1)
+        );
+        assert_eq!(rep.snowflakes[0].site, exp_site);
+    }
     assert_eq!(
         explicit_report.cohorts[0].fingerprint,
         auto_report.cohorts[0].fingerprint

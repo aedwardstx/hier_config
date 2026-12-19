@@ -5,7 +5,8 @@ use std::net::{IpAddr, Ipv4Addr};
 use std::sync::Arc;
 
 use crate::common::{
-    iface_v4_octets as iface_v4, nat_rule, row_str, static_route_v4_ad, tcp_syn_flow as tcp_syn, v4,
+    add_v4, host_v4, nat_rule, row_str, snap_from_models, static_route_v4_ad,
+    tcp_syn_flow as tcp_syn, v4,
 };
 use hier_config_core::{Platform, Tree};
 use hier_config_dataplane::{Dataplane, FlowDisposition, StartLocation};
@@ -15,10 +16,28 @@ use hier_config_ir::{
     StaticRouteNextHop, ZonePolicyRule,
 };
 use hier_config_questions::{EpistemicVerdict, PolicyHopAction, PolicyPathQuestion};
-use hier_config_topology::{HostEndpoint, NetworkSnapshot};
+use hier_config_topology::NetworkSnapshot;
 
 fn static_route_v4(prefix: Ipv4Prefix, next_hop: Ipv4Addr) -> StaticRoute {
     static_route_v4_ad(prefix, next_hop, Some(1))
+}
+
+fn add_zone(cfg: &mut NeutralConfig, name: &str, ifaces: &[&str]) {
+    let mut z = SecurityZone::new(name);
+    for &i in ifaces {
+        z = z.with_interface(i);
+    }
+    cfg.security_mut().security_zones.insert(name.into(), z);
+}
+
+fn with_client_server(snap: NetworkSnapshot) -> NetworkSnapshot {
+    snap.with_host(host_v4("client", "eth0", "192.0.2.10/24", "192.0.2.1"))
+        .with_host(host_v4(
+            "server",
+            "eth0",
+            "198.51.100.10/24",
+            "198.51.100.1",
+        ))
 }
 
 /// Multi-hop topology:
@@ -28,54 +47,39 @@ fn static_route_v4(prefix: Ipv4Prefix, next_hop: Ipv4Addr) -> StaticRoute {
 #[test]
 fn multihop_zone_firewall_and_nat_boundary_tracks_pre_and_post_nat_tuples() {
     let mut fw_edge = NeutralConfig::new();
-    fw_edge
-        .interfaces
-        .insert("eth0".into(), iface_v4("eth0", 192, 0, 2, 1, 24));
-    fw_edge
-        .interfaces
-        .insert("eth1".into(), iface_v4("eth1", 10, 10, 0, 1, 24));
-    fw_edge.security_mut().security_zones.insert(
-        "untrust".into(),
-        SecurityZone::new("untrust").with_interface("eth0"),
-    );
-    fw_edge.security_mut().security_zones.insert(
-        "dmz".into(),
-        SecurityZone::new("dmz").with_interface("eth1"),
-    );
+    add_v4(&mut fw_edge, "eth0", "192.0.2.1/24");
+    add_v4(&mut fw_edge, "eth1", "10.10.0.1/24");
+    add_zone(&mut fw_edge, "untrust", &["eth0"]);
+    add_zone(&mut fw_edge, "dmz", &["eth1"]);
     fw_edge.routing.static_routes.push(static_route_v4(
         v4(198, 51, 100, 0, 24),
         Ipv4Addr::new(10, 10, 0, 2),
     ));
-    fw_edge.security_mut().nat_rules.push(NatRule {
-        ip_protocol: Some(6),
-        match_port: Some(443),
-        translated_port: Some(8443),
-        interface: Some("eth0".into()),
-        ..nat_rule(
-            "dnat-vip-https",
-            NatDirection::Destination,
-            NatKind::Static,
-            Some("203.0.113.44/32"),
-            Some("198.51.100.10/32"),
-        )
-    });
-    fw_edge.security_mut().nat_rules.push(NatRule {
-        name: "snat-dmz-egress".into(),
-        direction: NatDirection::Source,
-        kind: NatKind::Static,
-        match_acl: None,
-        match_prefix: Some(IpPrefix::V4(v4(192, 0, 2, 0, 24))),
-        translated_prefix: Some(IpPrefix::V4(v4(10, 99, 0, 250, 32))),
-        ip_protocol: None,
-        match_port: None,
-        translated_port: None,
-        pool_name: None,
-        interface: Some("eth1".into()),
-        vrf: None,
-        overload: false,
-        match_route_map: None,
-        reversible: false,
-    });
+    fw_edge.security_mut().nat_rules.extend([
+        NatRule {
+            ip_protocol: Some(6),
+            match_port: Some(443),
+            translated_port: Some(8443),
+            interface: Some("eth0".into()),
+            ..nat_rule(
+                "dnat-vip-https",
+                NatDirection::Destination,
+                NatKind::Static,
+                Some("203.0.113.44/32"),
+                Some("198.51.100.10/32"),
+            )
+        },
+        NatRule {
+            interface: Some("eth1".into()),
+            ..nat_rule(
+                "snat-dmz-egress",
+                NatDirection::Source,
+                NatKind::Static,
+                Some("192.0.2.0/24"),
+                Some("10.99.0.250/32"),
+            )
+        },
+    ]);
     fw_edge.security_mut().zone_policies.push(Arc::new(
         ZonePolicyRule::new("edge-allow-https-vip", AclAction::Permit)
             .with_src_zone("untrust")
@@ -87,20 +91,10 @@ fn multihop_zone_firewall_and_nat_boundary_tracks_pre_and_post_nat_tuples() {
     ));
 
     let mut fw_app = NeutralConfig::new();
-    fw_app
-        .interfaces
-        .insert("eth0".into(), iface_v4("eth0", 10, 10, 0, 2, 24));
-    fw_app
-        .interfaces
-        .insert("eth1".into(), iface_v4("eth1", 198, 51, 100, 1, 24));
-    fw_app.security_mut().security_zones.insert(
-        "dmz".into(),
-        SecurityZone::new("dmz").with_interface("eth0"),
-    );
-    fw_app.security_mut().security_zones.insert(
-        "app".into(),
-        SecurityZone::new("app").with_interface("eth1"),
-    );
+    add_v4(&mut fw_app, "eth0", "10.10.0.2/24");
+    add_v4(&mut fw_app, "eth1", "198.51.100.1/24");
+    add_zone(&mut fw_app, "dmz", &["eth0"]);
+    add_zone(&mut fw_app, "app", &["eth1"]);
     fw_app.routing.static_routes.push(static_route_v4(
         v4(10, 99, 0, 0, 24),
         Ipv4Addr::new(10, 10, 0, 1),
@@ -115,19 +109,7 @@ fn multihop_zone_firewall_and_nat_boundary_tracks_pre_and_post_nat_tuples() {
             .with_dst_port(PortRange::single(8443)),
     ));
 
-    let snap = NetworkSnapshot::new()
-        .with_device("fw-edge", NeutralDeviceConfig::from_model(fw_edge))
-        .with_device("fw-app", NeutralDeviceConfig::from_model(fw_app))
-        .with_host(
-            HostEndpoint::new("client", "eth0")
-                .with_ipv4(v4(192, 0, 2, 10, 24))
-                .with_gateway_ipv4(Ipv4Addr::new(192, 0, 2, 1)),
-        )
-        .with_host(
-            HostEndpoint::new("server", "eth0")
-                .with_ipv4(v4(198, 51, 100, 10, 24))
-                .with_gateway_ipv4(Ipv4Addr::new(198, 51, 100, 1)),
-        );
+    let snap = with_client_server(snap_from_models([("fw-edge", fw_edge), ("fw-app", fw_app)]));
     let dp = Dataplane::from_snapshot(&snap);
 
     let flow = tcp_syn(
@@ -210,35 +192,20 @@ fn multihop_zone_firewall_and_nat_boundary_tracks_pre_and_post_nat_tuples() {
 /// single-device minimal enforcement cut set.
 fn build_ecmp_diamond(edge_is_firewall: bool, asymmetric_return: bool) -> NetworkSnapshot {
     let mut r_edge = NeutralConfig::new();
-    r_edge
-        .interfaces
-        .insert("eth0".into(), iface_v4("eth0", 192, 0, 2, 1, 24));
-    r_edge
-        .interfaces
-        .insert("eth1".into(), iface_v4("eth1", 10, 1, 0, 1, 24));
-    r_edge
-        .interfaces
-        .insert("eth2".into(), iface_v4("eth2", 10, 2, 0, 1, 24));
-    // Equal-cost routes to 198.51.100.0/24 via fw1 and fw2.
-    r_edge.routing.static_routes.push(static_route_v4(
-        v4(198, 51, 100, 0, 24),
-        Ipv4Addr::new(10, 1, 0, 2),
-    ));
-    r_edge.routing.static_routes.push(static_route_v4(
-        v4(198, 51, 100, 0, 24),
-        Ipv4Addr::new(10, 2, 0, 2),
-    ));
+    for (n, c) in [
+        ("eth0", "192.0.2.1/24"),
+        ("eth1", "10.1.0.1/24"),
+        ("eth2", "10.2.0.1/24"),
+    ] {
+        add_v4(&mut r_edge, n, c);
+    }
+    r_edge.routing.static_routes.extend([
+        static_route_v4(v4(198, 51, 100, 0, 24), Ipv4Addr::new(10, 1, 0, 2)),
+        static_route_v4(v4(198, 51, 100, 0, 24), Ipv4Addr::new(10, 2, 0, 2)),
+    ]);
     if edge_is_firewall {
-        r_edge.security_mut().security_zones.insert(
-            "lan".into(),
-            SecurityZone::new("lan").with_interface("eth0"),
-        );
-        r_edge.security_mut().security_zones.insert(
-            "transit".into(),
-            SecurityZone::new("transit")
-                .with_interface("eth1")
-                .with_interface("eth2"),
-        );
+        add_zone(&mut r_edge, "lan", &["eth0"]);
+        add_zone(&mut r_edge, "transit", &["eth1", "eth2"]);
         r_edge.security_mut().zone_policies.push(Arc::new(
             ZonePolicyRule::new("edge-permit-https", AclAction::Permit)
                 .with_src_zone("lan")
@@ -248,28 +215,16 @@ fn build_ecmp_diamond(edge_is_firewall: bool, asymmetric_return: bool) -> Networ
         ));
     }
 
-    let make_fw = |left_net: u8, right_net: u8, rule_name: &str| {
+    let make_fw = |left: u8, right: u8, rule_name: &str| {
         let mut fw = NeutralConfig::new();
-        fw.interfaces
-            .insert("eth0".into(), iface_v4("eth0", 10, left_net, 0, 2, 24));
-        fw.interfaces
-            .insert("eth1".into(), iface_v4("eth1", 10, right_net, 0, 1, 24));
-        fw.security_mut().security_zones.insert(
-            "trust".into(),
-            SecurityZone::new("trust").with_interface("eth0"),
-        );
-        fw.security_mut().security_zones.insert(
-            "untrust".into(),
-            SecurityZone::new("untrust").with_interface("eth1"),
-        );
-        fw.routing.static_routes.push(static_route_v4(
-            v4(198, 51, 100, 0, 24),
-            Ipv4Addr::new(10, right_net, 0, 2),
-        ));
-        fw.routing.static_routes.push(static_route_v4(
-            v4(192, 0, 2, 0, 24),
-            Ipv4Addr::new(10, left_net, 0, 1),
-        ));
+        add_v4(&mut fw, "eth0", &format!("10.{left}.0.2/24"));
+        add_v4(&mut fw, "eth1", &format!("10.{right}.0.1/24"));
+        add_zone(&mut fw, "trust", &["eth0"]);
+        add_zone(&mut fw, "untrust", &["eth1"]);
+        fw.routing.static_routes.extend([
+            static_route_v4(v4(198, 51, 100, 0, 24), Ipv4Addr::new(10, right, 0, 2)),
+            static_route_v4(v4(192, 0, 2, 0, 24), Ipv4Addr::new(10, left, 0, 1)),
+        ]);
         fw.security_mut().zone_policies.push(Arc::new(
             ZonePolicyRule::new(rule_name, AclAction::Permit)
                 .with_src_zone("trust")
@@ -280,28 +235,24 @@ fn build_ecmp_diamond(edge_is_firewall: bool, asymmetric_return: bool) -> Networ
         fw
     };
 
-    let fw1 = make_fw(1, 11, "fw1-allow-https");
-    let fw2 = make_fw(2, 12, "fw2-allow-https");
-
+    let (fw1, fw2) = (
+        make_fw(1, 11, "fw1-allow-https"),
+        make_fw(2, 12, "fw2-allow-https"),
+    );
     let mut r_core = NeutralConfig::new();
-    r_core
-        .interfaces
-        .insert("eth0".into(), iface_v4("eth0", 10, 11, 0, 2, 24));
-    r_core
-        .interfaces
-        .insert("eth1".into(), iface_v4("eth1", 10, 12, 0, 2, 24));
-    r_core
-        .interfaces
-        .insert("eth2".into(), iface_v4("eth2", 198, 51, 100, 1, 24));
-
+    for (n, c) in [
+        ("eth0", "10.11.0.2/24"),
+        ("eth1", "10.12.0.2/24"),
+        ("eth2", "198.51.100.1/24"),
+    ] {
+        add_v4(&mut r_core, n, c);
+    }
     if asymmetric_return {
-        // Return traffic ONLY goes via fw2 -> forward path through fw1 is asymmetric!
         r_core.routing.static_routes.push(static_route_v4(
             v4(192, 0, 2, 0, 24),
             Ipv4Addr::new(10, 12, 0, 1),
         ));
     } else {
-        // Symmetric: forward goes only via fw1, return goes only via fw1 (no cross-asymmetry).
         r_edge.routing.static_routes.retain(|r| {
             r.next_hop
                 != StaticRouteNextHop::Ip {
@@ -314,21 +265,12 @@ fn build_ecmp_diamond(edge_is_firewall: bool, asymmetric_return: bool) -> Networ
         ));
     }
 
-    NetworkSnapshot::new()
-        .with_device("r-edge", NeutralDeviceConfig::from_model(r_edge))
-        .with_device("fw1", NeutralDeviceConfig::from_model(fw1))
-        .with_device("fw2", NeutralDeviceConfig::from_model(fw2))
-        .with_device("r-core", NeutralDeviceConfig::from_model(r_core))
-        .with_host(
-            HostEndpoint::new("client", "eth0")
-                .with_ipv4(v4(192, 0, 2, 10, 24))
-                .with_gateway_ipv4(Ipv4Addr::new(192, 0, 2, 1)),
-        )
-        .with_host(
-            HostEndpoint::new("server", "eth0")
-                .with_ipv4(v4(198, 51, 100, 10, 24))
-                .with_gateway_ipv4(Ipv4Addr::new(198, 51, 100, 1)),
-        )
+    with_client_server(snap_from_models([
+        ("r-edge", r_edge),
+        ("fw1", fw1),
+        ("fw2", fw2),
+        ("r-core", r_core),
+    ]))
 }
 
 #[test]
@@ -414,18 +356,10 @@ fn stateful_asymmetric_return_path_detection() {
 #[test]
 fn denied_and_blackholed_paths_render_answer_table_and_epistemic_verdict() {
     let mut fw = NeutralConfig::new();
-    fw.interfaces
-        .insert("eth0".into(), iface_v4("eth0", 192, 0, 2, 1, 24));
-    fw.interfaces
-        .insert("eth1".into(), iface_v4("eth1", 198, 51, 100, 1, 24));
-    fw.security_mut().security_zones.insert(
-        "trust".into(),
-        SecurityZone::new("trust").with_interface("eth0"),
-    );
-    fw.security_mut().security_zones.insert(
-        "untrust".into(),
-        SecurityZone::new("untrust").with_interface("eth1"),
-    );
+    add_v4(&mut fw, "eth0", "192.0.2.1/24");
+    add_v4(&mut fw, "eth1", "198.51.100.1/24");
+    add_zone(&mut fw, "trust", &["eth0"]);
+    add_zone(&mut fw, "untrust", &["eth1"]);
     fw.security_mut().zone_policies.push(Arc::new(
         ZonePolicyRule::new("deny-ssh", AclAction::Deny)
             .with_src_zone("trust")
@@ -434,7 +368,6 @@ fn denied_and_blackholed_paths_render_answer_table_and_epistemic_verdict() {
             .with_dst_port(PortRange::single(22)),
     ));
 
-    // Attach an affecting residual command on fw1 to verify EpistemicVerdict::Conditional.
     let residual_tree = Tree::from_str(
         Platform::CiscoIos,
         "policy-map type inspect global-policy\n",
@@ -442,20 +375,9 @@ fn denied_and_blackholed_paths_render_answer_table_and_epistemic_verdict() {
     .expect("parse residual tree");
     let residual = ResidualConfig::from_unconsumed(&residual_tree, &ConsumedNodes::default())
         .expect("build residual");
-    let fw_dev = NeutralDeviceConfig::new(fw, residual);
-
-    let snap = NetworkSnapshot::new()
-        .with_device("fw1", fw_dev)
-        .with_host(
-            HostEndpoint::new("client", "eth0")
-                .with_ipv4(v4(192, 0, 2, 10, 24))
-                .with_gateway_ipv4(Ipv4Addr::new(192, 0, 2, 1)),
-        )
-        .with_host(
-            HostEndpoint::new("server", "eth0")
-                .with_ipv4(v4(198, 51, 100, 10, 24))
-                .with_gateway_ipv4(Ipv4Addr::new(198, 51, 100, 1)),
-        );
+    let snap = with_client_server(
+        NetworkSnapshot::new().with_device("fw1", NeutralDeviceConfig::new(fw, residual)),
+    );
     let dp = Dataplane::from_snapshot(&snap);
 
     // 1. Denied by zone policy.

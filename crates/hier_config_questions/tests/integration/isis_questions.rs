@@ -1,7 +1,7 @@
 //! Integration tests for [`IsisEdgesQuestion`],
 //! [`IsisSessionCompatibilityQuestion`], and IS-IS [`RoutesQuestion`] filtering.
 
-use crate::common::{row_bool, row_str, row_u64};
+use crate::common::{parse_device, row_bool, row_str, row_u64, svec};
 use hier_config_core::Platform;
 use hier_config_dataplane::{Dataplane, RouteProtocol};
 use hier_config_questions::{
@@ -10,72 +10,38 @@ use hier_config_questions::{
 };
 use hier_config_topology::NetworkSnapshot;
 
-use crate::common::parse_device;
-
 #[test]
 #[allow(clippy::too_many_lines)]
 fn isis_session_compatibility_diagnoses_all_statuses() {
     // r1 has interfaces covering every IsisSessionStatus:
-    //   - Eth1 (198.51.100.1/30) -> r2 (Eth1): matching L1/L2, same area, p2p, same auth -> UNIQUE_MATCH
-    //   - Eth2 (198.51.100.5/30) -> r3 (Eth1): L1-only, area 49.0001 vs 49.0002 -> AREA_MISMATCH
-    //   - Eth3 (198.51.100.9/30) -> r4 (Eth1): L1-only vs L2-only -> LEVEL_MISMATCH
-    //   - Eth4 (198.51.100.13/30) -> r5 (Eth1): point-to-point vs broadcast -> NETWORK_TYPE_MISMATCH
-    //   - Eth5 (198.51.100.17/30) -> r6 (Eth1): auth key mismatch -> AUTH_MISMATCH
-    //   - Eth6 (198.51.100.21/30) -> r7 (Eth1): r7 does not run IS-IS -> INCOMPATIBLE
-    //   - Eth7 (198.51.100.25/30) -> r8 (Eth1): r8 interface is passive -> PASSIVE
-    //   - Loopback0 (192.0.2.1/32): local passive -> PASSIVE
-    //   - Eth8 (198.51.100.29/30): no L3/L1 neighbor -> INCOMPATIBLE
-    let r1 = "\
-hostname r1
-interface Loopback0
- ip address 192.0.2.1/32
- isis enable CORE
- isis passive
-interface Ethernet1
- no switchport
- ip address 198.51.100.1/30
- isis enable CORE
- isis network point-to-point
- isis authentication key SharedSecret
-interface Ethernet2
- no switchport
- ip address 198.51.100.5/30
- isis enable CORE
- isis circuit-type level-1
-interface Ethernet3
- no switchport
- ip address 198.51.100.9/30
- isis enable CORE
- isis circuit-type level-1
-interface Ethernet4
- no switchport
- ip address 198.51.100.13/30
- isis enable CORE
- isis network point-to-point
-interface Ethernet5
- no switchport
- ip address 198.51.100.17/30
- isis enable CORE
- isis authentication key KeyA
-interface Ethernet6
- no switchport
- ip address 198.51.100.21/30
- isis enable CORE
-interface Ethernet7
- no switchport
- ip address 198.51.100.25/30
- isis enable CORE
-interface Ethernet8
- no switchport
- ip address 198.51.100.29/30
- isis enable CORE
-router isis CORE
- net 49.0001.0000.0000.0001.00
- is-type level-1-2
-";
+    //   Eth1->r2 UNIQUE_MATCH, Eth2->r3 AREA_MISMATCH, Eth3->r4 LEVEL_MISMATCH,
+    //   Eth4->r5 NETWORK_TYPE_MISMATCH, Eth5->r6 AUTH_MISMATCH, Eth6->r7 INCOMPATIBLE,
+    //   Eth7->r8 PASSIVE, Lo0 local PASSIVE, Eth8 no neighbor INCOMPATIBLE.
+    let mut r1 = String::from(
+        "hostname r1\ninterface Loopback0\n ip address 192.0.2.1/32\n isis enable CORE\n isis passive\n",
+    );
+    for (idx, ip, extra) in [
+        (
+            1,
+            "198.51.100.1/30",
+            " isis network point-to-point\n isis authentication key SharedSecret\n",
+        ),
+        (2, "198.51.100.5/30", " isis circuit-type level-1\n"),
+        (3, "198.51.100.9/30", " isis circuit-type level-1\n"),
+        (4, "198.51.100.13/30", " isis network point-to-point\n"),
+        (5, "198.51.100.17/30", " isis authentication key KeyA\n"),
+        (6, "198.51.100.21/30", ""),
+        (7, "198.51.100.25/30", ""),
+        (8, "198.51.100.29/30", ""),
+    ] {
+        r1.push_str(&format!(
+            "interface Ethernet{idx}\n no switchport\n ip address {ip}\n isis enable CORE\n{extra}"
+        ));
+    }
+    r1.push_str("router isis CORE\n net 49.0001.0000.0000.0001.00\n is-type level-1-2\n");
 
     let mut snapshot =
-        NetworkSnapshot::new().with_device("r1", parse_device(Platform::AristaEos, r1));
+        NetworkSnapshot::new().with_device("r1", parse_device(Platform::AristaEos, &r1));
     for (idx, ip, extra, isis) in [
         (
             2u8,
@@ -130,69 +96,36 @@ router isis CORE
     let dp = Dataplane::from_snapshot(&snapshot);
 
     // Only r1 <-> r2 forms an established IS-IS edge!
-    let edges = IsisEdgesQuestion::new().execute(&dp);
-    assert_eq!(edges.rows().len(), 2);
+    assert_eq!(IsisEdgesQuestion::new().execute(&dp).rows().len(), 2);
     let r1_edges = IsisEdgesQuestion::new()
-        .with_nodes(vec!["r1".to_string()])
+        .with_nodes(svec(&["r1"]))
         .execute(&dp);
     assert_eq!(r1_edges.rows().len(), 1);
-    assert_eq!(
-        r1_edges.rows()[0]
-            .get("remote_node")
-            .and_then(|v| v.as_str()),
-        Some("r2")
-    );
-    assert_eq!(
-        r1_edges.rows()[0].get("level").and_then(|v| v.as_str()),
-        Some("level_1_2")
-    );
+    assert_eq!(row_str(&r1_edges.rows()[0], "remote_node"), Some("r2"));
+    assert_eq!(row_str(&r1_edges.rows()[0], "level"), Some("level_1_2"));
 
     // Inspect all r1 session compatibility rows
     let table = IsisSessionCompatibilityQuestion::new()
-        .with_nodes(vec!["r1".to_string()])
+        .with_nodes(svec(&["r1"]))
         .execute(&dp);
-
-    let status_for = |iface: &str| -> String {
-        table
+    for (iface, expected) in [
+        ("Ethernet1", IsisSessionStatus::UniqueMatch),
+        ("Ethernet2", IsisSessionStatus::AreaMismatch),
+        ("Ethernet3", IsisSessionStatus::LevelMismatch),
+        ("Ethernet4", IsisSessionStatus::NetworkTypeMismatch),
+        ("Ethernet5", IsisSessionStatus::AuthMismatch),
+        ("Ethernet6", IsisSessionStatus::Incompatible),
+        ("Ethernet7", IsisSessionStatus::Passive),
+        ("Loopback0", IsisSessionStatus::Passive),
+        ("Ethernet8", IsisSessionStatus::Incompatible),
+    ] {
+        let actual = table
             .rows()
             .iter()
-            .find(|r| r.get("interface").and_then(|v| v.as_str()) == Some(iface))
-            .and_then(|r| r.get("status"))
-            .and_then(|v| v.as_str())
-            .expect("row found")
-            .to_string()
-    };
-
-    assert_eq!(
-        status_for("Ethernet1"),
-        IsisSessionStatus::UniqueMatch.as_str()
-    );
-    assert_eq!(
-        status_for("Ethernet2"),
-        IsisSessionStatus::AreaMismatch.as_str()
-    );
-    assert_eq!(
-        status_for("Ethernet3"),
-        IsisSessionStatus::LevelMismatch.as_str()
-    );
-    assert_eq!(
-        status_for("Ethernet4"),
-        IsisSessionStatus::NetworkTypeMismatch.as_str()
-    );
-    assert_eq!(
-        status_for("Ethernet5"),
-        IsisSessionStatus::AuthMismatch.as_str()
-    );
-    assert_eq!(
-        status_for("Ethernet6"),
-        IsisSessionStatus::Incompatible.as_str()
-    );
-    assert_eq!(status_for("Ethernet7"), IsisSessionStatus::Passive.as_str());
-    assert_eq!(status_for("Loopback0"), IsisSessionStatus::Passive.as_str());
-    assert_eq!(
-        status_for("Ethernet8"),
-        IsisSessionStatus::Incompatible.as_str()
-    );
+            .find(|r| row_str(r, "interface") == Some(iface))
+            .and_then(|r| row_str(r, "status"));
+        assert_eq!(actual, Some(expected.as_str()), "{iface}");
+    }
 }
 
 #[test]
@@ -248,49 +181,36 @@ set protocols isis interface ge-0/0/0.0 level 2 metric 10
 
     let dp = Dataplane::from_snapshot(&snapshot);
 
-    let l1_routes = RoutesQuestion::new()
-        .with_nodes(vec!["r2".to_string()])
-        .with_protocols(vec![RouteProtocol::IsisL1])
-        .execute(&dp);
-    assert!(l1_routes.rows().iter().any(|r| {
-        r.get("network").and_then(|v| v.as_str()) == Some("192.0.2.1/32")
-            && r.get("protocol").and_then(|v| v.as_str()) == Some("isis_l1")
-    }));
-
-    let l2_routes = RoutesQuestion::new()
-        .with_nodes(vec!["r3".to_string()])
-        .with_protocols(vec![RouteProtocol::IsisL2])
-        .execute(&dp);
-    assert!(l2_routes.rows().iter().any(|r| {
-        r.get("network").and_then(|v| v.as_str()) == Some("192.0.2.1/32")
-            && r.get("protocol").and_then(|v| v.as_str()) == Some("isis_l2")
-    }));
+    for (node, proto, p_str) in [
+        ("r2", RouteProtocol::IsisL1, "isis_l1"),
+        ("r3", RouteProtocol::IsisL2, "isis_l2"),
+    ] {
+        let routes = RoutesQuestion::new()
+            .with_nodes(svec(&[node]))
+            .with_protocols(vec![proto])
+            .execute(&dp);
+        assert!(routes.rows().iter().any(|r| {
+            row_str(r, "network") == Some("192.0.2.1/32") && row_str(r, "protocol") == Some(p_str)
+        }));
+    }
 }
 
 #[test]
 #[allow(clippy::too_many_lines)]
 fn isis_and_ospf_session_compatibility_expose_bfd_hold_time_dis_mtu_and_xr_router_id() {
     // #1607, #9736, #1606: Junos IS-IS BFD + DIS election & 9s/27s hold-times in IsisSessionCompatibilityQuestion.
-    let j1 = "\
-set system host-name j1
-set interfaces ge-0/0/0 unit 0 family inet address 10.0.0.1/24
-set interfaces ge-0/0/0 unit 0 family iso
-set interfaces lo0 unit 0 family iso address 49.0001.0000.0000.0001.00
-set protocols isis interface ge-0/0/0.0 level 2 priority 100
-set protocols isis interface ge-0/0/0.0 bfd-liveness-detection minimum-interval 100
-";
-    let j2 = "\
-set system host-name j2
-set interfaces ge-0/0/0 unit 0 family inet address 10.0.0.2/24
-set interfaces ge-0/0/0 unit 0 family iso
-set interfaces lo0 unit 0 family iso address 49.0001.0000.0000.0002.00
-set protocols isis interface ge-0/0/0.0 level 2 priority 64
-set protocols isis interface ge-0/0/0.0 bfd-liveness-detection minimum-interval 100
-";
+    let mk_j = |idx: u8, prio: u8| {
+        parse_device(
+            Platform::JuniperJunos,
+            &format!(
+                "set system host-name j{idx}\nset interfaces ge-0/0/0 unit 0 family inet address 10.0.0.{idx}/24\nset interfaces ge-0/0/0 unit 0 family iso\nset interfaces lo0 unit 0 family iso address 49.0001.0000.0000.000{idx}.00\nset protocols isis interface ge-0/0/0.0 level 2 priority {prio}\nset protocols isis interface ge-0/0/0.0 bfd-liveness-detection minimum-interval 100\n"
+            ),
+        )
+    };
     let dp_isis = Dataplane::from_snapshot(
         &NetworkSnapshot::new()
-            .with_device("j1", parse_device(Platform::JuniperJunos, j1))
-            .with_device("j2", parse_device(Platform::JuniperJunos, j2)),
+            .with_device("j1", mk_j(1, 100))
+            .with_device("j2", mk_j(2, 64)),
     );
     let table = IsisSessionCompatibilityQuestion::new().execute(&dp_isis);
     let row_j1 = table

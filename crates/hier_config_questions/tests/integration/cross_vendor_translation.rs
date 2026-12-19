@@ -6,13 +6,12 @@
 //! - Closed-loop dataplane equivalence (`DifferentialReachabilityQuestion` == 0 drift)
 //!   and `ManagementPostureQuestion` + `SiteSymmetryQuestion` verification.
 
-use std::net::Ipv4Addr;
-
+use crate::common::{hs_v4, parse_device, parse_ios};
 use hier_config_codecs::{
     InterfaceNamingPolicy, MigrationSpec, TranslationError, lower_tree, translate_device,
 };
-use hier_config_core::{Platform, Tree};
-use hier_config_dataplane::{Dataplane, Ipv4Prefix};
+use hier_config_core::Platform;
+use hier_config_dataplane::Dataplane;
 use hier_config_ir::RenderMode;
 use hier_config_questions::{
     DifferentialReachabilityQuestion, HeaderConstraint, ManagementPostureQuestion,
@@ -66,8 +65,7 @@ snmp-server user mon_user NOC_V3 v3 auth sha SYNTHETIC_AUTH_1 priv aes128 SYNTHE
 
 #[test]
 fn ios_to_eos_closed_loop_dataplane_and_management_equivalence() {
-    let ios_tree = Tree::from_str(Platform::CiscoIos, IOS_SOURCE).expect("parse ios");
-    let ios_device = lower_tree(&ios_tree).expect("lower ios");
+    let ios_device = parse_ios(IOS_SOURCE);
     assert!(ios_device.residual.is_empty());
 
     let mut spec = MigrationSpec::new(Platform::AristaEos);
@@ -88,12 +86,7 @@ fn ios_to_eos_closed_loop_dataplane_and_management_equivalence() {
     // 1. Zero undefined references on translated EOS device.
     let snap_eos = NetworkSnapshot::new().with_device("edge-01", eos_relowered);
     let undef = UndefinedReferencesQuestion::new().execute(&snap_eos);
-    assert_eq!(
-        undef.rows().len(),
-        0,
-        "expected zero undefined references after IOS -> EOS translation, got: {:?}",
-        undef.rows()
-    );
+    assert_eq!(undef.rows().len(), 0, "{:?}", undef.rows());
 
     // 2. Closed-loop BDD DifferentialReachabilityQuestion: zero packet disposition drift!
     let snap_ios = NetworkSnapshot::new().with_device("edge-01", ios_device);
@@ -102,16 +95,12 @@ fn ios_to_eos_closed_loop_dataplane_and_management_equivalence() {
     let diff = DifferentialReachabilityQuestion::new()
         .with_headers(
             HeaderConstraint::ipv4()
-                .with_src_ipv4(Ipv4Prefix::new(Ipv4Addr::new(192, 0, 2, 10), 32).unwrap())
-                .with_dst_ipv4(Ipv4Prefix::new(Ipv4Addr::new(198, 51, 100, 10), 32).unwrap()),
+                .with_src_ipv4(hs_v4(192, 0, 2, 10, 32))
+                .with_dst_ipv4(hs_v4(198, 51, 100, 10, 32)),
         )
         .execute(&dp_ios, &dp_eos)
         .expect("differential reachability");
-    assert_eq!(
-        diff.rows().len(),
-        0,
-        "expected zero packet-disposition drift between IOS and translated EOS"
-    );
+    assert_eq!(diff.rows().len(), 0);
 
     // 3. Management posture parity: zero failures on both source and translated device!
     let mp_q = ManagementPostureQuestion {
@@ -124,66 +113,54 @@ fn ios_to_eos_closed_loop_dataplane_and_management_equivalence() {
 
 #[test]
 fn strict_mode_fails_closed_on_unmapped_mgmt_acl_manual_ring2_and_residuals() {
-    // Case A: Unmapped management ACL referenced by VTY access-class -> Strict fails closed.
-    let unmapped_acl_ios = "\
-hostname bad-acl-1
-interface GigabitEthernet0/1
- ip address 192.0.2.1 255.255.255.252
-line vty 0 4
- transport input ssh
- access-class MISSING_ACL in
-";
-    let dev = lower_tree(&Tree::from_str(Platform::CiscoIos, unmapped_acl_ios).unwrap()).unwrap();
     let spec = MigrationSpec::new(Platform::AristaEos);
+    // Case A: Unmapped management ACL referenced by VTY access-class -> Strict fails closed.
+    let dev = parse_ios(
+        "hostname bad-acl-1\ninterface GigabitEthernet0/1\n ip address 192.0.2.1 255.255.255.252\nline vty 0 4\n transport input ssh\n access-class MISSING_ACL in\n",
+    );
     let err = translate_device(&dev, &spec, RenderMode::Strict).unwrap_err();
     assert!(
         matches!(err, TranslationError::UnmappedManagementReference { ref name, .. } if name == "MISSING_ACL"),
-        "expected UnmappedManagementReference, got: {err:?}"
+        "{err:?}"
     );
-    // In AuditDropResidual mode, it records a High-severity manual_review item.
     let audited = translate_device(&dev, &spec, RenderMode::AuditDropResidual).unwrap();
     assert!(!audited.report.manual_reviews.is_empty());
 
     // Case B: Ring 2 ManualHardwareReview (TCAM profile) -> Strict fails closed, Audit reports.
-    let tcam_ios = "\
-hostname tcam-1
-interface GigabitEthernet0/1
- ip address 192.0.2.1 255.255.255.252
-sdm prefer routing
-system mtu jumbo 9216
-service timestamps log datetime msec
-";
-    let dev_tcam = lower_tree(&Tree::from_str(Platform::CiscoIos, tcam_ios).unwrap()).unwrap();
+    let dev_tcam = parse_ios(
+        "hostname tcam-1\ninterface GigabitEthernet0/1\n ip address 192.0.2.1 255.255.255.252\nsdm prefer routing\nsystem mtu jumbo 9216\nservice timestamps log datetime msec\n",
+    );
     let err_tcam = translate_device(&dev_tcam, &spec, RenderMode::Strict).unwrap_err();
     assert!(
         matches!(
             err_tcam,
             TranslationError::ManualHardwareReviewRequired { count: 1, .. }
         ),
-        "expected ManualHardwareReviewRequired, got: {err_tcam:?}"
+        "{err_tcam:?}"
     );
     let audited_tcam = translate_device(&dev_tcam, &spec, RenderMode::AuditDropResidual).unwrap();
-    assert_eq!(audited_tcam.report.manual_reviews.len(), 1);
-    assert_eq!(audited_tcam.report.mapped_equivalents.len(), 1);
-    assert_eq!(audited_tcam.report.safe_drops.len(), 1);
+    assert_eq!(
+        (
+            audited_tcam.report.manual_reviews.len(),
+            audited_tcam.report.mapped_equivalents.len(),
+            audited_tcam.report.safe_drops.len()
+        ),
+        (1, 1, 1)
+    );
 
     // Case C: Non-empty Ring 3 residual -> Strict fails closed, Audit records dropped lines.
-    let residual_ios = "\
-hostname res-1
-interface GigabitEthernet0/1
- ip address 192.0.2.1 255.255.255.252
-lldp timer 30
-";
-    let dev_res = lower_tree(&Tree::from_str(Platform::CiscoIos, residual_ios).unwrap()).unwrap();
+    let dev_res = parse_ios(
+        "hostname res-1\ninterface GigabitEthernet0/1\n ip address 192.0.2.1 255.255.255.252\nlldp timer 30\n",
+    );
     let err_res = translate_device(&dev_res, &spec, RenderMode::Strict).unwrap_err();
     assert!(
         matches!(err_res, TranslationError::Render(_)),
-        "expected Render(UnmodeledVendorResiduals), got: {err_res:?}"
+        "{err_res:?}"
     );
     let audited_res = translate_device(&dev_res, &spec, RenderMode::AuditDropResidual).unwrap();
     assert_eq!(
         audited_res.report.dropped_residual_lines,
-        vec!["lldp timer 30".to_string()]
+        vec!["lldp timer 30"]
     );
 }
 
@@ -247,16 +224,13 @@ config system ntp
     ];
 
     for &(src, dst, raw) in pairs {
-        let src_dev = lower_tree(&Tree::from_str(src, raw).expect("parse src")).expect("lower src");
+        let src_dev = parse_device(src, raw);
         let mut spec = MigrationSpec::new(dst);
         spec.naming_policy = InterfaceNamingPolicy::CanonicalSequential;
         let out = translate_device(&src_dev, &spec, RenderMode::Strict)
             .unwrap_or_else(|e| panic!("translation {src:?} -> {dst:?} failed: {e}"));
         let re = lower_tree(&out.rendered).expect("re-lower translated");
-        assert!(
-            !re.neutral.interfaces.is_empty(),
-            "expected translated interfaces on {dst:?}"
-        );
+        assert!(!re.neutral.interfaces.is_empty(), "{dst:?}");
         let snap = NetworkSnapshot::new().with_device("dev", re);
         assert_eq!(
             UndefinedReferencesQuestion::new()
@@ -264,38 +238,26 @@ config system ntp
                 .rows()
                 .len(),
             0,
-            "undefined references after {src:?} -> {dst:?}"
+            "{src:?} -> {dst:?}"
         );
     }
 
     // Verify SiteSymmetryQuestion flags a site missing NTP/SNMPv3 as a snowflake.
-    let canonical_site = "\
-hostname site-r1
-interface GigabitEthernet0/1
- ip address 192.0.2.1 255.255.255.252
-ntp server 192.0.2.10
-snmp-server group NOC_V3 v3 priv read ISO_VIEW
-";
-    let drifted_site = "\
-hostname site-r1
-interface GigabitEthernet0/1
- ip address 192.0.2.1 255.255.255.252
-";
-    let mut snap = NetworkSnapshot::new();
+    let base_site =
+        "hostname site-r1\ninterface GigabitEthernet0/1\n ip address 192.0.2.1 255.255.255.252\n";
+    let canonical_site = format!(
+        "{base_site}ntp server 192.0.2.10\nsnmp-server group NOC_V3 v3 priv read ISO_VIEW\n"
+    );
+    let mut snap = NetworkSnapshot::new().with_device("sitec-r1", parse_ios(base_site));
     for site in ["sitea-r1", "siteb-r1"] {
-        let dev = lower_tree(&Tree::from_str(Platform::CiscoIos, canonical_site).unwrap()).unwrap();
-        snap = snap.with_device(site, dev);
+        snap = snap.with_device(site, parse_ios(&canonical_site));
     }
-    let drift_dev = lower_tree(&Tree::from_str(Platform::CiscoIos, drifted_site).unwrap()).unwrap();
-    snap = snap.with_device("sitec-r1", drift_dev);
     let report = SiteSymmetryQuestion::new().execute(&snap);
     assert_eq!(report.snowflakes.len(), 1);
     assert!(
         report.snowflakes[0]
             .missing_features
             .iter()
-            .any(|f| f.contains("mgmt.ntp.configured")),
-        "expected mgmt.ntp.configured in missing_features, got: {:?}",
-        report.snowflakes[0].missing_features
+            .any(|f| f.contains("mgmt.ntp.configured"))
     );
 }

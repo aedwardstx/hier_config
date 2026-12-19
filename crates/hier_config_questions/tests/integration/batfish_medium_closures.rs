@@ -293,15 +293,6 @@ router ospfv3 1
 #[test]
 fn route_policy_relative_lp_auto_as_and_vendor_semantics_8172_10108_8853() {
     // #8172 & #10108 on NX-OS: `set local-preference +50`, `set as-path prepend auto`
-    let nxos_cfg = "\
-hostname nxos-evpn
-route-map RM_EVPN_OUT permit 10
-  set local-preference +50
-  set as-path prepend auto
-route-map RM_CONT_A permit 10
-  add_or_set_check
-";
-    let _ = nxos_cfg;
     let nxos_clean = "\
 hostname nxos-evpn
 ip community-list standard CL_ORIG permit 65001:100
@@ -413,37 +404,20 @@ set policy-options policy-statement POL_CONT term t2 then accept
         "RM_CONT".to_string(),
         nxos_ir.neutral.policy.route_policies["RM_CONT"].clone(),
     );
-    let mut ctx_nxos = hier_config_ir::RoutePolicyContext::new("10.0.0.0/24".parse().expect("pfx"));
-    ctx_nxos.local_preference = 100;
-    assert!(hier_config_ir::evaluate_route_policy_full(
-        &mixed.policy.route_policies["RM_CONT"],
-        &mut ctx_nxos,
-        &mixed.policy.prefix_lists,
-        &mixed.policy.community_lists,
-        &mixed.policy.as_path_lists,
-        mixed.ipv4_acls_or_empty(),
-        &mixed.policy.route_policies,
-    ));
-    assert_eq!(
-        ctx_nxos.local_preference, 100,
-        "concrete evaluate_route_policy must honor match_original=true on RM_CONT"
-    );
-    let mut ctx_junos =
-        hier_config_ir::RoutePolicyContext::new("10.0.0.0/24".parse().expect("pfx"));
-    ctx_junos.local_preference = 100;
-    assert!(hier_config_ir::evaluate_route_policy_full(
-        &mixed.policy.route_policies["POL_CONT"],
-        &mut ctx_junos,
-        &mixed.policy.prefix_lists,
-        &mixed.policy.community_lists,
-        &mixed.policy.as_path_lists,
-        mixed.ipv4_acls_or_empty(),
-        &mixed.policy.route_policies,
-    ));
-    assert_eq!(
-        ctx_junos.local_preference, 125,
-        "concrete evaluate_route_policy must honor match_original=false on POL_CONT"
-    );
+    for (pol_name, expected_lp) in [("RM_CONT", 100), ("POL_CONT", 125)] {
+        let mut ctx = hier_config_ir::RoutePolicyContext::new("10.0.0.0/24".parse().expect("pfx"));
+        ctx.local_preference = 100;
+        assert!(hier_config_ir::evaluate_route_policy_full(
+            &mixed.policy.route_policies[pol_name],
+            &mut ctx,
+            &mixed.policy.prefix_lists,
+            &mixed.policy.community_lists,
+            &mixed.policy.as_path_lists,
+            mixed.ipv4_acls_or_empty(),
+            &mixed.policy.route_policies,
+        ));
+        assert_eq!(ctx.local_preference, expected_lp, "{pol_name}");
+    }
     assert!(
         search_route_policy(
             &mixed,
@@ -479,46 +453,15 @@ set policy-options policy-statement POL_CONT term t2 then accept
 #[test]
 fn ios_vrf_keyring_tunnel_psk_and_nxos_eigrp_bgp_redistribute_8104_8313() {
     // #8104: VRF-scoped `crypto keyring` -> `crypto isakmp profile` -> `crypto ipsec profile` -> Tunnel0
-    let ios_r1 = "\
-hostname r1
-vrf definition WAN
- rd 65000:1
-crypto keyring KR_WAN vrf WAN
- pre-shared-key address 198.51.100.2 key SharedIpsecKey99
-crypto isakmp profile ISAKMP_WAN
- vrf WAN
- keyring KR_WAN
-crypto ipsec profile IPSEC_WAN
- set isakmp-profile ISAKMP_WAN
-interface GigabitEthernet0/0
- ip address 198.51.100.1 255.255.255.252
-interface Tunnel0
- ip address 10.255.0.1 255.255.255.252
- tunnel source 198.51.100.1
- tunnel destination 198.51.100.2
- tunnel protection ipsec profile IPSEC_WAN
-";
-    let ios_r2 = "\
-hostname r2
-vrf definition WAN
- rd 65000:1
-crypto keyring KR_WAN vrf WAN
- pre-shared-key address 198.51.100.1 key SharedIpsecKey99
-crypto isakmp profile ISAKMP_WAN
- vrf WAN
- keyring KR_WAN
-crypto ipsec profile IPSEC_WAN
- set isakmp-profile ISAKMP_WAN
-interface GigabitEthernet0/0
- ip address 198.51.100.2 255.255.255.252
-interface Tunnel0
- ip address 10.255.0.2 255.255.255.252
- tunnel source 198.51.100.2
- tunnel destination 198.51.100.1
- tunnel protection ipsec profile IPSEC_WAN
-";
-    let d1 = lower_cli(Platform::CiscoIos, ios_r1);
-    let d2 = lower_cli(Platform::CiscoIos, ios_r2);
+    let mk_ipsec = |idx: u8, peer: u8| {
+        lower_cli(
+            Platform::CiscoIos,
+            &format!(
+                "hostname r{idx}\nvrf definition WAN\n rd 65000:1\ncrypto keyring KR_WAN vrf WAN\n pre-shared-key address 198.51.100.{peer} key SharedIpsecKey99\ncrypto isakmp profile ISAKMP_WAN\n vrf WAN\n keyring KR_WAN\ncrypto ipsec profile IPSEC_WAN\n set isakmp-profile ISAKMP_WAN\ninterface GigabitEthernet0/0\n ip address 198.51.100.{idx} 255.255.255.252\ninterface Tunnel0\n ip address 10.255.0.{idx} 255.255.255.252\n tunnel source 198.51.100.{idx}\n tunnel destination 198.51.100.{peer}\n tunnel protection ipsec profile IPSEC_WAN\n"
+            ),
+        )
+    };
+    let (d1, d2) = (mk_ipsec(1, 2), mk_ipsec(2, 1));
     assert_eq!(
         d1.neutral.interfaces["Tunnel0"]
             .tunnel
@@ -877,36 +820,19 @@ router eigrp 10
 #[allow(clippy::too_many_lines)]
 fn seeded_dataplane_verified_tunnels_multi_ip_snat_bdd_and_evpn_esi_df_5586_3543_3243_6303() {
     // #3543: `from_snapshot_with_verified_tunnels` prunes GRE tunnel when underlay FIB has no route!
-    let t_r1 = "\
-hostname t-r1
-interface GigabitEthernet0/0
- ip address 10.0.1.1 255.255.255.252
-interface Loopback0
- ip address 192.0.2.1 255.255.255.255
-interface Tunnel0
- ip address 172.31.0.1 255.255.255.252
- tunnel source 192.0.2.1
- tunnel destination 192.0.2.2
-";
-    let t_r2_unreachable = "\
-hostname t-r2
-interface GigabitEthernet0/0
- ip address 10.0.2.1 255.255.255.252
-interface Loopback0
- ip address 192.0.2.2 255.255.255.255
-interface Tunnel0
- ip address 172.31.0.2 255.255.255.252
- tunnel source 192.0.2.2
- tunnel destination 192.0.2.1
-";
+    let mk_tun = |idx: u8, peer: u8| {
+        lower_cli(
+            Platform::CiscoIos,
+            &format!(
+                "hostname t-r{idx}\ninterface GigabitEthernet0/0\n ip address 10.0.{idx}.1 255.255.255.252\ninterface Loopback0\n ip address 192.0.2.{idx} 255.255.255.255\ninterface Tunnel0\n ip address 172.31.0.{idx} 255.255.255.252\n tunnel source 192.0.2.{idx}\n tunnel destination 192.0.2.{peer}\n"
+            ),
+        )
+    };
     let partitioned_snap = NetworkSnapshot::new()
-        .with_device("t-r1", lower_cli(Platform::CiscoIos, t_r1))
-        .with_device("t-r2", lower_cli(Platform::CiscoIos, t_r2_unreachable));
+        .with_device("t-r1", mk_tun(1, 2))
+        .with_device("t-r2", mk_tun(2, 1));
     let dp_verified = Dataplane::from_snapshot_with_verified_tunnels(&partitioned_snap);
-    assert!(
-        dp_verified.topology().tunnel_edges.is_empty(),
-        "unreachable underlay tunnel endpoints must be pruned by from_snapshot_with_verified_tunnels"
-    );
+    assert!(dp_verified.topology().tunnel_edges.is_empty());
     assert!(!dp_verified.is_tunnel_endpoint_reachable_fib(
         "t-r1",
         DEFAULT_VRF,
@@ -914,60 +840,22 @@ interface Tunnel0
     ));
 
     // #5586: `Dataplane::from_snapshot_with_seed` on a 3-node BGP Dispute Wheel gadget
-    // (Griffin-Shepherd-Wilf): each node prefers routing clockwise through its neighbor (LP 200)
-    // over its direct path to AS 65000 (LP 100), creating an order-dependent stable/oscillating system.
-    let hub = "\
-hostname hub
-interface Ethernet1
-   no switchport
-   ip address 10.0.1.1/30
-interface Ethernet2
-   no switchport
-   ip address 10.0.2.1/30
-interface Loopback0
-   ip address 198.51.100.1/24
-router bgp 65000
-   router-id 198.51.100.1
-   network 198.51.100.0/24
-   neighbor 10.0.1.2 remote-as 65001
-   neighbor 10.0.2.2 remote-as 65002
-";
-    let spoke1 = "\
-hostname spoke1
-interface Ethernet1
-   no switchport
-   ip address 10.0.1.2/30
-interface Ethernet2
-   no switchport
-   ip address 10.12.0.1/30
-route-map PREFER_PEER permit 10
-   set local-preference 200
-router bgp 65001
-   router-id 192.0.2.11
-   neighbor 10.0.1.1 remote-as 65000
-   neighbor 10.12.0.2 remote-as 65002
-   neighbor 10.12.0.2 route-map PREFER_PEER in
-";
-    let spoke2 = "\
-hostname spoke2
-interface Ethernet1
-   no switchport
-   ip address 10.0.2.2/30
-interface Ethernet2
-   no switchport
-   ip address 10.12.0.2/30
-route-map PREFER_PEER permit 10
-   set local-preference 200
-router bgp 65002
-   router-id 192.0.2.12
-   neighbor 10.0.2.1 remote-as 65000
-   neighbor 10.12.0.1 remote-as 65001
-   neighbor 10.12.0.1 route-map PREFER_PEER in
-";
+    let hub = "hostname hub\ninterface Ethernet1\n no switchport\n ip address 10.0.1.1/30\ninterface Ethernet2\n no switchport\n ip address 10.0.2.1/30\ninterface Loopback0\n ip address 198.51.100.1/24\nrouter bgp 65000\n router-id 198.51.100.1\n network 198.51.100.0/24\n neighbor 10.0.1.2 remote-as 65001\n neighbor 10.0.2.2 remote-as 65002\n";
+    let mk_spoke = |idx: u8, peer: u8| {
+        lower_cli(
+            Platform::AristaEos,
+            &format!(
+                "hostname spoke{idx}\ninterface Ethernet1\n no switchport\n ip address 10.0.{idx}.2/30\ninterface Ethernet2\n no switchport\n ip address 10.12.0.{idx}/30\nroute-map PREFER_PEER permit 10\n set local-preference 200\nrouter bgp {}\n router-id 192.0.2.{}\n neighbor 10.0.{idx}.1 remote-as 65000\n neighbor 10.12.0.{peer} remote-as {}\n neighbor 10.12.0.{peer} route-map PREFER_PEER in\n",
+                65000 + u32::from(idx),
+                10 + idx,
+                65000 + u32::from(peer),
+            ),
+        )
+    };
     let gadget_snap = NetworkSnapshot::new()
         .with_device("hub", lower_cli(Platform::AristaEos, hub))
-        .with_device("spoke1", lower_cli(Platform::AristaEos, spoke1))
-        .with_device("spoke2", lower_cli(Platform::AristaEos, spoke2));
+        .with_device("spoke1", mk_spoke(1, 2))
+        .with_device("spoke2", mk_spoke(2, 1));
     let dp_s1 = Dataplane::from_snapshot_with_seed(&gadget_snap, 1);
     let dp_s2 = Dataplane::from_snapshot_with_seed(&gadget_snap, 999_999);
     // Both seeded runs build valid Dataplanes cleanly (either converging to one of the two asymmetric
@@ -1062,35 +950,17 @@ ip route 0.0.0.0/0 10.10.0.1
     );
 
     // #6303: Junos EVPN Type-4 ESI Designated Forwarder election across multihomed leaves!
-    let leaf_a = "\
-set system host-name leaf-a
-set interfaces lo0 unit 0 family inet address 192.0.2.11/32
-set interfaces ae0 esi 00:11:22:33:44:55:66:77:88:99
-set interfaces ae0 esi all-active
-set interfaces ae0 unit 0 family ethernet-switching interface-mode trunk
-set interfaces ae0 unit 0 family ethernet-switching vlan members [ v10 v11 ]
-set vlans v10 vlan-id 10
-set vlans v10 vxlan vni 10010
-set vlans v11 vlan-id 11
-set vlans v11 vxlan vni 10011
-set switch-options vtep-source-interface lo0.0
-";
-    let leaf_b = "\
-set system host-name leaf-b
-set interfaces lo0 unit 0 family inet address 192.0.2.12/32
-set interfaces ae0 esi 00:11:22:33:44:55:66:77:88:99
-set interfaces ae0 esi all-active
-set interfaces ae0 unit 0 family ethernet-switching interface-mode trunk
-set interfaces ae0 unit 0 family ethernet-switching vlan members [ v10 v11 ]
-set vlans v10 vlan-id 10
-set vlans v10 vxlan vni 10010
-set vlans v11 vlan-id 11
-set vlans v11 vxlan vni 10011
-set switch-options vtep-source-interface lo0.0
-";
+    let mk_leaf = |name: &str, oct: u8| {
+        lower_cli(
+            Platform::JuniperJunos,
+            &format!(
+                "set system host-name {name}\nset interfaces lo0 unit 0 family inet address 192.0.2.{oct}/32\nset interfaces ae0 esi 00:11:22:33:44:55:66:77:88:99\nset interfaces ae0 esi all-active\nset interfaces ae0 unit 0 family ethernet-switching interface-mode trunk\nset interfaces ae0 unit 0 family ethernet-switching vlan members [ v10 v11 ]\nset vlans v10 vlan-id 10\nset vlans v10 vxlan vni 10010\nset vlans v11 vlan-id 11\nset vlans v11 vxlan vni 10011\nset switch-options vtep-source-interface lo0.0\n"
+            ),
+        )
+    };
     let esi_snap = NetworkSnapshot::new()
-        .with_device("leaf-a", lower_cli(Platform::JuniperJunos, leaf_a))
-        .with_device("leaf-b", lower_cli(Platform::JuniperJunos, leaf_b));
+        .with_device("leaf-a", mk_leaf("leaf-a", 11))
+        .with_device("leaf-b", mk_leaf("leaf-b", 12));
     let dfs = elect_evpn_esi_designated_forwarders(&esi_snap);
     let df_10010 = dfs
         .iter()

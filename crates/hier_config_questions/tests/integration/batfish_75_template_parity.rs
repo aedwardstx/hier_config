@@ -13,14 +13,16 @@ use std::fs;
 use std::net::{IpAddr, Ipv4Addr};
 use std::path::Path;
 
-use crate::common::{row_bool, row_list, row_str, row_u64};
+use crate::common::{
+    device_with_platform as common_dev_with_platform, routed_iface, row_bool, row_list, row_str,
+    row_u64, static_route_ip,
+};
 use hier_config_core::Platform;
 use hier_config_dataplane::Dataplane;
 use hier_config_ir::{
     AclAction, BgpNeighbor, BgpProcess, DEFAULT_VRF, FhrpProtocol, FirstHopRedundancyGroup,
     IpAccessList, Ipv4Prefix, NeutralConfig, NeutralDeviceConfig, NeutralVrf, OspfNetwork,
     OspfProcess, PrefixList, PrefixListEntry, RoutePolicy, RoutePolicyAction, RoutePolicyStatement,
-    StaticRoute, StaticRouteNextHop,
 };
 use hier_config_questions::{
     A10VirtualServerConfigurationQuestion, AaaAuthenticationLoginQuestion, AnswerValue,
@@ -51,66 +53,62 @@ use hier_config_questions::{
 };
 use hier_config_topology::NetworkSnapshot;
 
-use crate::common::{device_with_platform as common_dev_with_platform, routed_iface};
-
 fn device_with_platform(model: NeutralConfig, platform: Platform) -> NeutralDeviceConfig {
     common_dev_with_platform(platform, model)
 }
 
+fn add_fhrp(
+    cfg: &mut NeutralConfig,
+    name: &str,
+    cidr: &str,
+    enabled: bool,
+    groups: &[(FhrpProtocol, u16, &str, u16, bool)],
+) {
+    let mut iface = routed_iface(name, cidr, None);
+    iface.enabled = enabled;
+    for &(protocol, group_id, vip, priority, preempt) in groups {
+        iface
+            .protocols_mut()
+            .fhrp_groups
+            .push(FirstHopRedundancyGroup {
+                protocol,
+                group_id,
+                virtual_ip: vip.parse().expect("vip"),
+                priority,
+                preempt,
+            });
+    }
+    cfg.interfaces.insert(name.into(), iface);
+}
+
 fn build_vrrp_snapshot() -> NetworkSnapshot {
     let mut r1 = NeutralConfig::new();
-    let mut r1_vlan10 = routed_iface("Vlan10", "10.10.0.2/24", None);
-    r1_vlan10
-        .protocols_mut()
-        .fhrp_groups
-        .push(FirstHopRedundancyGroup {
-            protocol: FhrpProtocol::Vrrp,
-            group_id: 10,
-            virtual_ip: IpAddr::V4(Ipv4Addr::new(10, 10, 0, 1)),
-            priority: 150,
-            preempt: true,
-        });
-    // Add an HSRP group on the same interface to prove VrrpPropertiesQuestion filters it out.
-    r1_vlan10
-        .protocols_mut()
-        .fhrp_groups
-        .push(FirstHopRedundancyGroup {
-            protocol: FhrpProtocol::Hsrp,
-            group_id: 99,
-            virtual_ip: IpAddr::V4(Ipv4Addr::new(10, 10, 0, 254)),
-            priority: 200,
-            preempt: true,
-        });
-    r1.interfaces.insert("Vlan10".to_string(), r1_vlan10);
-
-    // Shutdown VRRP interface to verify `active == false` and `exclude_shut_interfaces`.
-    let mut r1_vlan20 = routed_iface("Vlan20", "10.20.0.2/24", None);
-    r1_vlan20.enabled = false;
-    r1_vlan20
-        .protocols_mut()
-        .fhrp_groups
-        .push(FirstHopRedundancyGroup {
-            protocol: FhrpProtocol::Vrrp,
-            group_id: 20,
-            virtual_ip: IpAddr::V4(Ipv4Addr::new(10, 20, 0, 1)),
-            priority: 120,
-            preempt: false,
-        });
-    r1.interfaces.insert("Vlan20".to_string(), r1_vlan20);
+    add_fhrp(
+        &mut r1,
+        "Vlan10",
+        "10.10.0.2/24",
+        true,
+        &[
+            (FhrpProtocol::Vrrp, 10, "10.10.0.1", 150, true),
+            (FhrpProtocol::Hsrp, 99, "10.10.0.254", 200, true),
+        ],
+    );
+    add_fhrp(
+        &mut r1,
+        "Vlan20",
+        "10.20.0.2/24",
+        false,
+        &[(FhrpProtocol::Vrrp, 20, "10.20.0.1", 120, false)],
+    );
 
     let mut r2 = NeutralConfig::new();
-    let mut r2_vlan10 = routed_iface("Vlan10", "10.10.0.3/24", None);
-    r2_vlan10
-        .protocols_mut()
-        .fhrp_groups
-        .push(FirstHopRedundancyGroup {
-            protocol: FhrpProtocol::Vrrp,
-            group_id: 10,
-            virtual_ip: IpAddr::V4(Ipv4Addr::new(10, 10, 0, 1)),
-            priority: 100,
-            preempt: false,
-        });
-    r2.interfaces.insert("Vlan10".to_string(), r2_vlan10);
+    add_fhrp(
+        &mut r2,
+        "Vlan10",
+        "10.10.0.3/24",
+        true,
+        &[(FhrpProtocol::Vrrp, 10, "10.10.0.1", 100, false)],
+    );
 
     NetworkSnapshot::new()
         .with_device("r1", device_with_platform(r1, Platform::AristaEos))
@@ -202,20 +200,9 @@ fn build_multi_protocol_snapshot() -> NetworkSnapshot {
     r1_bgp.neighbors.insert(nbr_shut.peer_ip, nbr_shut);
     r1.routing.bgp_processes.push(r1_bgp);
 
-    r1.routing.static_routes.push(StaticRoute {
-        vrf: DEFAULT_VRF.to_string(),
-        prefix: "198.51.100.0/24".parse().expect("prefix"),
-        next_hop: StaticRouteNextHop::Ip {
-            address: IpAddr::V4(Ipv4Addr::new(10, 0, 12, 2)),
-        },
-        admin_distance: None,
-        tag: None,
-        track_id: None,
-        as_path: Vec::new(),
-        color: None,
-        color2: None,
-        no_resolve: false,
-    });
+    r1.routing
+        .static_routes
+        .push(static_route_ip(DEFAULT_VRF, "198.51.100.0/24", "10.0.12.2"));
 
     let mut r2 = NeutralConfig::new();
     r2.system.hostname = Some("r2".to_string());
@@ -453,210 +440,91 @@ fn layer3_edges_question_delegates_and_filters() {
     assert_eq!(l3_limited.len(), 2);
 }
 
-#[allow(clippy::too_many_lines)]
 fn batfish_75_template_registry() -> BTreeMap<&'static str, &'static str> {
-    BTreeMap::from([
+    macro_rules! reg {
+        ($($name:literal => $ty:ty),* $(,)?) => {
+            BTreeMap::from([$(($name, type_name::<$ty>())),*])
+        };
+    }
+    reg!(
         // Experimental (48)
-        (
-            "a10VirtualServerConfiguration",
-            type_name::<A10VirtualServerConfigurationQuestion>(),
-        ),
-        (
-            "bgpPeerConfiguration",
-            type_name::<BgpPeerConfigurationQuestion>(),
-        ),
-        (
-            "bgpProcessConfiguration",
-            type_name::<BgpProcessConfigurationQuestion>(),
-        ),
-        (
-            "bgpSessionCompatibility",
-            type_name::<BgpSessionCompatibilityQuestion>(),
-        ),
-        ("bgpSessionStatus", type_name::<BgpSessionStatusQuestion>()),
-        (
-            "bidirectionalReachability",
-            type_name::<BidirectionalReachabilityQuestion>(),
-        ),
-        (
-            "bidirectionalTraceroute",
-            type_name::<BidirectionalTracerouteQuestion>(),
-        ),
-        ("compareFilters", type_name::<CompareFiltersQuestion>()),
-        (
-            "comparePeerGroupPolicies",
-            type_name::<ComparePeerGroupPoliciesQuestion>(),
-        ),
-        (
-            "compareRoutePolicies",
-            type_name::<CompareRoutePoliciesQuestion>(),
-        ),
-        ("detectLoops", type_name::<DetectLoopsQuestion>()),
-        (
-            "differentialReachability",
-            type_name::<DifferentialReachabilityQuestion>(),
-        ),
-        (
-            "evpnL3VniProperties",
-            type_name::<EvpnL3VniPropertiesQuestion>(),
-        ),
-        (
-            "f5BigipVipConfiguration",
-            type_name::<F5BigipVipConfigurationQuestion>(),
-        ),
-        (
-            "filterLineReachability",
-            type_name::<FilterLineReachabilityQuestion>(),
-        ),
-        ("filterTable", type_name::<FilterTableQuestion>()),
-        (
-            "findMatchingFilterLines",
-            type_name::<FindMatchingFilterLinesQuestion>(),
-        ),
-        ("hsrpProperties", type_name::<VrrpHsrpPropertiesQuestion>()),
-        ("interfaceMtu", type_name::<InterfaceMtuQuestion>()),
-        (
-            "interfaceProperties",
-            type_name::<InterfacePropertiesQuestion>(),
-        ),
-        (
-            "loopbackMultipathConsistency",
-            type_name::<LoopbackMultipathConsistencyQuestion>(),
-        ),
-        ("mlagProperties", type_name::<MlagPropertiesQuestion>()),
-        (
-            "multipathConsistency",
-            type_name::<MultipathConsistencyQuestion>(),
-        ),
-        ("namedStructures", type_name::<NamedStructuresQuestion>()),
-        ("nodeProperties", type_name::<NodePropertiesQuestion>()),
-        (
-            "ospfAreaConfiguration",
-            type_name::<OspfAreaConfigurationQuestion>(),
-        ),
-        (
-            "ospfInterfaceConfiguration",
-            type_name::<OspfInterfaceConfigurationQuestion>(),
-        ),
-        (
-            "ospfProcessConfiguration",
-            type_name::<OspfProcessConfigurationQuestion>(),
-        ),
-        (
-            "ospfSessionCompatibility",
-            type_name::<OspfSessionCompatibilityQuestion>(),
-        ),
-        ("prefixTracer", type_name::<PrefixTracerQuestion>()),
-        ("reachability", type_name::<ReachabilityQuestion>()),
-        (
-            "resolveFilterSpecifier",
-            type_name::<ResolveFilterSpecifierQuestion>(),
-        ),
-        (
-            "resolveInterfaceSpecifier",
-            type_name::<ResolveInterfaceSpecifierQuestion>(),
-        ),
-        (
-            "resolveIpSpecifier",
-            type_name::<ResolveIpSpecifierQuestion>(),
-        ),
-        (
-            "resolveIpsOfLocationSpecifier",
-            type_name::<ResolveIpsOfLocationSpecifierQuestion>(),
-        ),
-        (
-            "resolveLocationSpecifier",
-            type_name::<ResolveLocationSpecifierQuestion>(),
-        ),
-        (
-            "resolveNodeSpecifier",
-            type_name::<ResolveNodeSpecifierQuestion>(),
-        ),
-        ("searchFilters", type_name::<SearchFiltersQuestion>()),
-        (
-            "searchRoutePolicies",
-            type_name::<SearchRoutePoliciesQuestion>(),
-        ),
-        (
-            "snmpCommunityClients",
-            type_name::<SnmpCommunityClientsQuestion>(),
-        ),
-        (
-            "subnetMultipathConsistency",
-            type_name::<SubnetMultipathConsistencyQuestion>(),
-        ),
-        (
-            "switchedVlanProperties",
-            type_name::<SwitchedVlanPropertiesQuestion>(),
-        ),
-        (
-            "testRoutePolicies",
-            type_name::<TestRoutePoliciesQuestion>(),
-        ),
-        ("traceroute", type_name::<TracerouteQuestion>()),
-        (
-            "transferBDDValidation",
-            type_name::<TransferBddValidationQuestion>(),
-        ),
-        ("viModel", type_name::<ViModelQuestion>()),
-        ("vrrpProperties", type_name::<VrrpPropertiesQuestion>()),
-        (
-            "vxlanVniProperties",
-            type_name::<VxlanVniPropertiesQuestion>(),
-        ),
+        "a10VirtualServerConfiguration" => A10VirtualServerConfigurationQuestion,
+        "bgpPeerConfiguration" => BgpPeerConfigurationQuestion,
+        "bgpProcessConfiguration" => BgpProcessConfigurationQuestion,
+        "bgpSessionCompatibility" => BgpSessionCompatibilityQuestion,
+        "bgpSessionStatus" => BgpSessionStatusQuestion,
+        "bidirectionalReachability" => BidirectionalReachabilityQuestion,
+        "bidirectionalTraceroute" => BidirectionalTracerouteQuestion,
+        "compareFilters" => CompareFiltersQuestion,
+        "comparePeerGroupPolicies" => ComparePeerGroupPoliciesQuestion,
+        "compareRoutePolicies" => CompareRoutePoliciesQuestion,
+        "detectLoops" => DetectLoopsQuestion,
+        "differentialReachability" => DifferentialReachabilityQuestion,
+        "evpnL3VniProperties" => EvpnL3VniPropertiesQuestion,
+        "f5BigipVipConfiguration" => F5BigipVipConfigurationQuestion,
+        "filterLineReachability" => FilterLineReachabilityQuestion,
+        "filterTable" => FilterTableQuestion,
+        "findMatchingFilterLines" => FindMatchingFilterLinesQuestion,
+        "hsrpProperties" => VrrpHsrpPropertiesQuestion,
+        "interfaceMtu" => InterfaceMtuQuestion,
+        "interfaceProperties" => InterfacePropertiesQuestion,
+        "loopbackMultipathConsistency" => LoopbackMultipathConsistencyQuestion,
+        "mlagProperties" => MlagPropertiesQuestion,
+        "multipathConsistency" => MultipathConsistencyQuestion,
+        "namedStructures" => NamedStructuresQuestion,
+        "nodeProperties" => NodePropertiesQuestion,
+        "ospfAreaConfiguration" => OspfAreaConfigurationQuestion,
+        "ospfInterfaceConfiguration" => OspfInterfaceConfigurationQuestion,
+        "ospfProcessConfiguration" => OspfProcessConfigurationQuestion,
+        "ospfSessionCompatibility" => OspfSessionCompatibilityQuestion,
+        "prefixTracer" => PrefixTracerQuestion,
+        "reachability" => ReachabilityQuestion,
+        "resolveFilterSpecifier" => ResolveFilterSpecifierQuestion,
+        "resolveInterfaceSpecifier" => ResolveInterfaceSpecifierQuestion,
+        "resolveIpSpecifier" => ResolveIpSpecifierQuestion,
+        "resolveIpsOfLocationSpecifier" => ResolveIpsOfLocationSpecifierQuestion,
+        "resolveLocationSpecifier" => ResolveLocationSpecifierQuestion,
+        "resolveNodeSpecifier" => ResolveNodeSpecifierQuestion,
+        "searchFilters" => SearchFiltersQuestion,
+        "searchRoutePolicies" => SearchRoutePoliciesQuestion,
+        "snmpCommunityClients" => SnmpCommunityClientsQuestion,
+        "subnetMultipathConsistency" => SubnetMultipathConsistencyQuestion,
+        "switchedVlanProperties" => SwitchedVlanPropertiesQuestion,
+        "testRoutePolicies" => TestRoutePoliciesQuestion,
+        "traceroute" => TracerouteQuestion,
+        "transferBDDValidation" => TransferBddValidationQuestion,
+        "viModel" => ViModelQuestion,
+        "vrrpProperties" => VrrpPropertiesQuestion,
+        "vxlanVniProperties" => VxlanVniPropertiesQuestion,
         // Stable (27)
-        (
-            "aaaAuthenticationLogin",
-            type_name::<AaaAuthenticationLoginQuestion>(),
-        ),
-        ("bgpEdges", type_name::<BgpEdgesQuestion>()),
-        ("bgpRib", type_name::<BgpRibQuestion>()),
-        (
-            "definedStructures",
-            type_name::<DefinedStructuresQuestion>(),
-        ),
-        ("edges", type_name::<EdgesQuestion>()),
-        ("eigrpEdges", type_name::<EigrpEdgesQuestion>()),
-        ("evpnRib", type_name::<EvpnRibQuestion>()),
-        ("fileParseStatus", type_name::<FileParseStatusQuestion>()),
-        ("initIssues", type_name::<InitIssuesQuestion>()),
-        ("ipOwners", type_name::<IpOwnersQuestion>()),
-        ("ipsecEdges", type_name::<IpsecEdgesQuestion>()),
-        (
-            "ipsecSessionStatus",
-            type_name::<IpsecSessionStatusQuestion>(),
-        ),
-        ("isisEdges", type_name::<IsisEdgesQuestion>()),
-        ("layer1Edges", type_name::<EdgesQuestion>()),
-        ("layer3Edges", type_name::<Layer3EdgesQuestion>()),
-        ("lpmRoutes", type_name::<LpmRoutesQuestion>()),
-        ("ospfEdges", type_name::<OspfEdgesQuestion>()),
-        ("parseWarning", type_name::<ParseWarningQuestion>()),
-        (
-            "referencedStructures",
-            type_name::<ReferencedStructuresQuestion>(),
-        ),
-        ("routes", type_name::<RoutesQuestion>()),
-        ("testFilters", type_name::<TestFiltersQuestion>()),
-        (
-            "undefinedReferences",
-            type_name::<UndefinedReferencesQuestion>(),
-        ),
-        ("unusedStructures", type_name::<UnusedStructuresQuestion>()),
-        (
-            "userProvidedLayer1Edges",
-            type_name::<UserProvidedLayer1EdgesQuestion>(),
-        ),
-        (
-            "viConversionStatus",
-            type_name::<ViConversionStatusQuestion>(),
-        ),
-        (
-            "viConversionWarning",
-            type_name::<ViConversionWarningQuestion>(),
-        ),
-        ("vxlanEdges", type_name::<VxlanEdgesQuestion>()),
-    ])
+        "aaaAuthenticationLogin" => AaaAuthenticationLoginQuestion,
+        "bgpEdges" => BgpEdgesQuestion,
+        "bgpRib" => BgpRibQuestion,
+        "definedStructures" => DefinedStructuresQuestion,
+        "edges" => EdgesQuestion,
+        "eigrpEdges" => EigrpEdgesQuestion,
+        "evpnRib" => EvpnRibQuestion,
+        "fileParseStatus" => FileParseStatusQuestion,
+        "initIssues" => InitIssuesQuestion,
+        "ipOwners" => IpOwnersQuestion,
+        "ipsecEdges" => IpsecEdgesQuestion,
+        "ipsecSessionStatus" => IpsecSessionStatusQuestion,
+        "isisEdges" => IsisEdgesQuestion,
+        "layer1Edges" => EdgesQuestion,
+        "layer3Edges" => Layer3EdgesQuestion,
+        "lpmRoutes" => LpmRoutesQuestion,
+        "ospfEdges" => OspfEdgesQuestion,
+        "parseWarning" => ParseWarningQuestion,
+        "referencedStructures" => ReferencedStructuresQuestion,
+        "routes" => RoutesQuestion,
+        "testFilters" => TestFiltersQuestion,
+        "undefinedReferences" => UndefinedReferencesQuestion,
+        "unusedStructures" => UnusedStructuresQuestion,
+        "userProvidedLayer1Edges" => UserProvidedLayer1EdgesQuestion,
+        "viConversionStatus" => ViConversionStatusQuestion,
+        "viConversionWarning" => ViConversionWarningQuestion,
+        "vxlanEdges" => VxlanEdgesQuestion,
+    )
 }
 
 fn collect_json_template_names(dir: &Path, out: &mut BTreeSet<String>) -> std::io::Result<()> {

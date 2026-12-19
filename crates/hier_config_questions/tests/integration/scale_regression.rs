@@ -9,14 +9,14 @@
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
 use std::fs;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::net::Ipv6Addr;
 use std::path::{Path, PathBuf};
 
 use hier_config_codecs::lower_tree;
 use hier_config_core::{Platform, Tree};
 use hier_config_dataplane::{
-    BgpRouteConstraints, Dataplane, Flow, FlowDisposition, Ipv4Prefix as HsIpv4Prefix,
-    Ipv6Prefix as HsIpv6Prefix, PortRange, PrefixSpaceConstraint, StartLocation, TcpFlags,
+    BgpRouteConstraints, Dataplane, FlowDisposition, Ipv6Prefix as HsIpv6Prefix, PortRange,
+    PrefixSpaceConstraint, StartLocation,
 };
 use hier_config_ir::{DEFAULT_VRF, IpPrefix, RoutePolicyAction};
 use hier_config_questions::{
@@ -25,7 +25,7 @@ use hier_config_questions::{
     SearchRoutePoliciesQuestion, TestFiltersQuestion,
 };
 
-use crate::common::TempDirGuard as TempSnapshotDir;
+use crate::common::{TempDirGuard as TempSnapshotDir, hs_v4, svec, tcp_flow_str};
 
 fn detect_platform_from_text(text: &str) -> Platform {
     for line in text.lines().take(5) {
@@ -114,398 +114,255 @@ const fn p2p_octets(base_octet: usize, idx: usize) -> (usize, usize) {
     (base_octet + (idx / 64), (idx % 64) * 4)
 }
 
-fn write_clos_spines(configs_dir: &Path, n_spines: usize, n_leaves: usize) {
-    for spine_idx in 1..=n_spines {
+fn write_clos_spines(configs_dir: &Path, n_spines: usize, n_leaves: usize, dual_stack: bool) {
+    for s in 1..=n_spines {
         let mut cfg = String::with_capacity(4096);
-        let _ = writeln!(cfg, "!RANCID-CONTENT-TYPE: arista");
-        let _ = writeln!(cfg, "hostname spine-{spine_idx:02}");
-        let _ = writeln!(cfg, "ip routing");
-        let _ = writeln!(cfg, "interface Loopback0");
-        let _ = writeln!(cfg, "  ip address 10.255.0.{spine_idx}/32");
+        let v6_hdr = if dual_stack {
+            "ipv6 unicast-routing\n"
+        } else {
+            ""
+        };
+        let v6_lo = if dual_stack {
+            format!("  ipv6 address 2001:db8:ff::{s:x}/128\n  ipv6 ospf 1 area 0.0.0.0\n")
+        } else {
+            String::new()
+        };
+        let _ = write!(
+            cfg,
+            "!RANCID-CONTENT-TYPE: arista\nhostname spine-{s:02}\nip routing\n{v6_hdr}\
+             interface Loopback0\n  ip address 10.255.0.{s}/32\n{v6_lo}"
+        );
 
-        let mut ospf_nets = vec![format!("10.255.0.{spine_idx}/32")];
+        let mut ospf_nets = vec![format!("10.255.0.{s}/32")];
         let mut bgp_nbrs: Vec<(String, usize)> = Vec::new();
-        let mut eth_idx = 1usize;
+        let mut eth = 1usize;
 
-        for leaf_idx in (spine_idx..=n_leaves).step_by(n_spines) {
-            let (oct_b, oct_c) = p2p_octets(100, leaf_idx);
-            let _ = writeln!(cfg, "interface Ethernet{eth_idx}");
-            let _ = writeln!(cfg, "  no switchport");
-            let _ = writeln!(cfg, "  ip address 10.{oct_b}.{oct_c}.1/30");
+        for leaf in (s..=n_leaves).step_by(n_spines) {
+            let (b, c) = p2p_octets(100, leaf);
+            let _ = write!(
+                cfg,
+                "interface Ethernet{eth}\n  no switchport\n  ip address 10.{b}.{c}.1/30\n"
+            );
+            if dual_stack {
+                let _ = writeln!(cfg, "  ipv6 address 2001:db8:{b:x}:{c:x}::1/64");
+                if leaf == n_leaves {
+                    let _ = writeln!(cfg, "  ipv6 ospf 1 area 0.0.0.0");
+                }
+            }
             let _ = writeln!(cfg, "  no shutdown");
-            ospf_nets.push(format!("10.{oct_b}.{oct_c}.0/30"));
-            bgp_nbrs.push((format!("10.{oct_b}.{oct_c}.2"), 65_100 + leaf_idx));
-            eth_idx += 1;
+            ospf_nets.push(format!("10.{b}.{c}.0/30"));
+            bgp_nbrs.push((format!("10.{b}.{c}.2"), 65_100 + leaf));
+            eth += 1;
         }
 
-        let prev_spine = if spine_idx == 1 {
-            n_spines
-        } else {
-            spine_idx - 1
-        };
-        let _ = writeln!(cfg, "interface Ethernet{eth_idx}");
-        let _ = writeln!(cfg, "  no switchport");
-        let _ = writeln!(cfg, "  ip address 10.250.{spine_idx}.1/30");
-        let _ = writeln!(cfg, "  no shutdown");
-        let _ = writeln!(cfg, "interface Ethernet{}", eth_idx + 1);
-        let _ = writeln!(cfg, "  no switchport");
-        let _ = writeln!(cfg, "  ip address 10.250.{prev_spine}.2/30");
-        let _ = writeln!(cfg, "  no shutdown");
-        ospf_nets.push(format!("10.250.{spine_idx}.0/30"));
-        ospf_nets.push(format!("10.250.{prev_spine}.0/30"));
+        let prev = if s == 1 { n_spines } else { s - 1 };
+        for (idx, oct, host, v6_host) in [(eth, s, 1, 1), (eth + 1, prev, 2, 2)] {
+            let _ = write!(
+                cfg,
+                "interface Ethernet{idx}\n  no switchport\n  ip address 10.250.{oct}.{host}/30\n"
+            );
+            if dual_stack {
+                let _ = write!(
+                    cfg,
+                    "  ipv6 address 2001:db8:fa:{oct:x}::{v6_host}/64\n  ipv6 ospf 1 area 0.0.0.0\n"
+                );
+            }
+            let _ = writeln!(cfg, "  no shutdown");
+            ospf_nets.push(format!("10.250.{oct}.0/30"));
+        }
 
-        let _ = writeln!(cfg, "router ospf 1");
-        let _ = writeln!(cfg, "  router-id 10.255.0.{spine_idx}");
+        let _ = write!(cfg, "router ospf 1\n  router-id 10.255.0.{s}\n");
         for net in &ospf_nets {
             let _ = writeln!(cfg, "  network {net} area 0.0.0.0");
         }
-
-        let _ = writeln!(cfg, "router bgp 65000");
-        let _ = writeln!(cfg, "  router-id 10.255.0.{spine_idx}");
-        let _ = writeln!(cfg, "  maximum-paths 4");
-        let _ = writeln!(cfg, "  network 10.255.0.{spine_idx}/32");
+        if dual_stack {
+            let _ = write!(cfg, "ipv6 router ospf 1\n  router-id 10.255.0.{s}\n");
+        }
+        let _ = write!(
+            cfg,
+            "router bgp 65000\n  router-id 10.255.0.{s}\n  maximum-paths 4\n  network 10.255.0.{s}/32\n"
+        );
         for (peer_ip, remote_as) in &bgp_nbrs {
             let _ = writeln!(cfg, "  neighbor {peer_ip} remote-as {remote_as}");
         }
         let _ = writeln!(cfg, "end");
-
-        write_cfg(configs_dir, &format!("spine-{spine_idx:02}.cfg"), &cfg);
+        write_cfg(configs_dir, &format!("spine-{s:02}.cfg"), &cfg);
     }
 }
 
 fn write_clos_leaves(configs_dir: &Path, n_leaves: usize, n_nxos_leaves: usize) {
-    for leaf_idx in 1..=n_leaves {
-        let (oct_b, oct_c) = p2p_octets(100, leaf_idx);
-        let mut cfg = String::with_capacity(2048);
-
-        if leaf_idx <= n_nxos_leaves {
-            let _ = writeln!(cfg, "!Command: show running-config");
-            let _ = writeln!(cfg, "hostname nx-leaf-{leaf_idx:03}");
-            let _ = writeln!(cfg, "feature ospf");
-            let _ = writeln!(cfg, "feature bgp");
-            let _ = writeln!(cfg, "ip access-list LEAF_IN");
-            let _ = writeln!(cfg, "  10 permit tcp 10.0.0.0/8 any eq 443");
-            let _ = writeln!(cfg, "  20 permit tcp 10.0.0.0/8 any eq 80");
-            let _ = writeln!(cfg, "  30 permit ip 10.0.0.0/8 any");
-            let _ = writeln!(cfg, "  40 permit ip 172.16.0.0/12 any");
-            let _ = writeln!(cfg, "  50 deny ip any any");
-            let _ = writeln!(cfg, "interface loopback0");
-            let _ = writeln!(cfg, "  ip address 10.254.0.{leaf_idx}/32");
-            let _ = writeln!(cfg, "  ip router ospf 1 area 0.0.0.0");
-            let _ = writeln!(cfg, "interface Ethernet1/1");
-            let _ = writeln!(cfg, "  no switchport");
-            let _ = writeln!(cfg, "  ip address 10.{oct_b}.{oct_c}.2/30");
-            let _ = writeln!(cfg, "  ip access-group LEAF_IN in");
-            let _ = writeln!(cfg, "  ip router ospf 1 area 0.0.0.0");
-            let _ = writeln!(cfg, "  no shutdown");
-            let _ = writeln!(cfg, "interface Ethernet1/2");
-            let _ = writeln!(cfg, "  no switchport");
-            let _ = writeln!(cfg, "  ip address 172.16.{leaf_idx}.1/24");
-            let _ = writeln!(cfg, "  ip router ospf 1 area 0.0.0.0");
-            let _ = writeln!(cfg, "  no shutdown");
-            let _ = writeln!(cfg, "interface Ethernet1/3");
-            let _ = writeln!(cfg, "  no switchport");
-            let _ = writeln!(cfg, "  ip address 172.17.{leaf_idx}.1/24");
-            let _ = writeln!(cfg, "  ip router ospf 1 area 0.0.0.0");
-            let _ = writeln!(cfg, "  no shutdown");
-            let _ = writeln!(cfg, "ip route 172.20.{leaf_idx}.0/28 172.16.{leaf_idx}.254");
-            let _ = writeln!(
-                cfg,
-                "ip route 172.20.{leaf_idx}.16/28 172.16.{leaf_idx}.254"
+    for l in 1..=n_leaves {
+        let (b, c) = p2p_octets(100, l);
+        let asn = 65_100 + l;
+        if l <= n_nxos_leaves {
+            let cfg = format!(
+                "!Command: show running-config\nhostname nx-leaf-{l:03}\nfeature ospf\nfeature bgp\n\
+                 ip access-list LEAF_IN\n  10 permit tcp 10.0.0.0/8 any eq 443\n  20 permit tcp 10.0.0.0/8 any eq 80\n  30 permit ip 10.0.0.0/8 any\n  40 permit ip 172.16.0.0/12 any\n  50 deny ip any any\n\
+                 interface loopback0\n  ip address 10.254.0.{l}/32\n  ip router ospf 1 area 0.0.0.0\n\
+                 interface Ethernet1/1\n  no switchport\n  ip address 10.{b}.{c}.2/30\n  ip access-group LEAF_IN in\n  ip router ospf 1 area 0.0.0.0\n  no shutdown\n\
+                 interface Ethernet1/2\n  no switchport\n  ip address 172.16.{l}.1/24\n  ip router ospf 1 area 0.0.0.0\n  no shutdown\n\
+                 interface Ethernet1/3\n  no switchport\n  ip address 172.17.{l}.1/24\n  ip router ospf 1 area 0.0.0.0\n  no shutdown\n\
+                 ip route 172.20.{l}.0/28 172.16.{l}.254\nip route 172.20.{l}.16/28 172.16.{l}.254\n\
+                 router ospf 1\n  router-id 10.254.0.{l}\nrouter bgp {asn}\n  router-id 10.254.0.{l}\n  address-family ipv4 unicast\n    network 172.16.{l}.0/24\n  neighbor 10.{b}.{c}.1\n    remote-as 65000\n    address-family ipv4 unicast\n"
             );
-            let _ = writeln!(cfg, "router ospf 1");
-            let _ = writeln!(cfg, "  router-id 10.254.0.{leaf_idx}");
-            let _ = writeln!(cfg, "router bgp {}", 65_100 + leaf_idx);
-            let _ = writeln!(cfg, "  router-id 10.254.0.{leaf_idx}");
-            let _ = writeln!(cfg, "  address-family ipv4 unicast");
-            let _ = writeln!(cfg, "    network 172.16.{leaf_idx}.0/24");
-            let _ = writeln!(cfg, "  neighbor 10.{oct_b}.{oct_c}.1");
-            let _ = writeln!(cfg, "    remote-as 65000");
-            let _ = writeln!(cfg, "    address-family ipv4 unicast");
-            write_cfg(configs_dir, &format!("nx-leaf-{leaf_idx:03}.cfg"), &cfg);
+            write_cfg(configs_dir, &format!("nx-leaf-{l:03}.cfg"), &cfg);
         } else {
-            let _ = writeln!(cfg, "hostname ios-leaf-{leaf_idx:03}");
-            let _ = writeln!(cfg, "ip access-list extended LEAF_IN");
-            let _ = writeln!(cfg, " permit tcp 10.0.0.0 0.255.255.255 any eq 443");
-            let _ = writeln!(cfg, " permit tcp 10.0.0.0 0.255.255.255 any eq 80");
-            let _ = writeln!(cfg, " permit ip 10.0.0.0 0.255.255.255 any");
-            let _ = writeln!(cfg, " permit ip 172.16.0.0 0.15.255.255 any");
-            let _ = writeln!(cfg, " deny ip any any");
-            let _ = writeln!(cfg, "interface Loopback0");
-            let _ = writeln!(cfg, " ip address 10.254.0.{leaf_idx} 255.255.255.255");
-            let _ = writeln!(cfg, "interface GigabitEthernet0/0");
-            let _ = writeln!(cfg, " ip address 10.{oct_b}.{oct_c}.2 255.255.255.252");
-            let _ = writeln!(cfg, " ip access-group LEAF_IN in");
-            let _ = writeln!(cfg, " no shutdown");
-            let _ = writeln!(cfg, "interface GigabitEthernet0/1");
-            let _ = writeln!(cfg, " ip address 172.16.{leaf_idx}.1 255.255.255.0");
-            let _ = writeln!(cfg, " no shutdown");
-            let _ = writeln!(cfg, "interface GigabitEthernet0/2");
-            let _ = writeln!(cfg, " ip address 172.17.{leaf_idx}.1 255.255.255.0");
-            let _ = writeln!(cfg, " no shutdown");
-            let _ = writeln!(
-                cfg,
-                "ip route 172.20.{leaf_idx}.0 255.255.255.240 172.16.{leaf_idx}.254"
+            let cfg = format!(
+                "hostname ios-leaf-{l:03}\nip access-list extended LEAF_IN\n permit tcp 10.0.0.0 0.255.255.255 any eq 443\n permit tcp 10.0.0.0 0.255.255.255 any eq 80\n permit ip 10.0.0.0 0.255.255.255 any\n permit ip 172.16.0.0 0.15.255.255 any\n deny ip any any\n\
+                 interface Loopback0\n ip address 10.254.0.{l} 255.255.255.255\n\
+                 interface GigabitEthernet0/0\n ip address 10.{b}.{c}.2 255.255.255.252\n ip access-group LEAF_IN in\n no shutdown\n\
+                 interface GigabitEthernet0/1\n ip address 172.16.{l}.1 255.255.255.0\n no shutdown\n\
+                 interface GigabitEthernet0/2\n ip address 172.17.{l}.1 255.255.255.0\n no shutdown\n\
+                 ip route 172.20.{l}.0 255.255.255.240 172.16.{l}.254\nip route 172.20.{l}.16 255.255.255.240 172.16.{l}.254\n\
+                 router ospf 1\n router-id 10.254.0.{l}\n network 10.254.0.{l} 0.0.0.0 area 0\n network 10.{b}.{c}.0 0.0.0.3 area 0\n network 172.16.{l}.0 0.0.0.255 area 0\n network 172.17.{l}.0 0.0.0.255 area 0\n\
+                 router bgp {asn}\n bgp router-id 10.254.0.{l}\n network 172.16.{l}.0 mask 255.255.255.0\n neighbor 10.{b}.{c}.1 remote-as 65000\nend\n"
             );
-            let _ = writeln!(
-                cfg,
-                "ip route 172.20.{leaf_idx}.16 255.255.255.240 172.16.{leaf_idx}.254"
-            );
-            let _ = writeln!(cfg, "router ospf 1");
-            let _ = writeln!(cfg, " router-id 10.254.0.{leaf_idx}");
-            let _ = writeln!(cfg, " network 10.254.0.{leaf_idx} 0.0.0.0 area 0");
-            let _ = writeln!(cfg, " network 10.{oct_b}.{oct_c}.0 0.0.0.3 area 0");
-            let _ = writeln!(cfg, " network 172.16.{leaf_idx}.0 0.0.0.255 area 0");
-            let _ = writeln!(cfg, " network 172.17.{leaf_idx}.0 0.0.0.255 area 0");
-            let _ = writeln!(cfg, "router bgp {}", 65_100 + leaf_idx);
-            let _ = writeln!(cfg, " bgp router-id 10.254.0.{leaf_idx}");
-            let _ = writeln!(cfg, " network 172.16.{leaf_idx}.0 mask 255.255.255.0");
-            let _ = writeln!(cfg, " neighbor 10.{oct_b}.{oct_c}.1 remote-as 65000");
-            let _ = writeln!(cfg, "end");
-            write_cfg(configs_dir, &format!("ios-leaf-{leaf_idx:03}.cfg"), &cfg);
+            write_cfg(configs_dir, &format!("ios-leaf-{l:03}.cfg"), &cfg);
         }
     }
 }
 
 fn build_clos_100_snapshot(configs_dir: &Path) {
-    write_clos_spines(configs_dir, 4, 96);
+    write_clos_spines(configs_dir, 4, 96, false);
     write_clos_leaves(configs_dir, 96, 48);
 }
 
 fn write_ent_cores(configs_dir: &Path, n_cores: usize, n_fws: usize, n_branches: usize) {
     for core_idx in 1..=n_cores {
-        let mut cfg = String::with_capacity(4096);
-        let _ = writeln!(cfg, "!RANCID-CONTENT-TYPE: arista");
-        let _ = writeln!(cfg, "hostname ent-core-{core_idx:02}");
-        let _ = writeln!(cfg, "ip routing");
-        let _ = writeln!(
-            cfg,
-            "ip prefix-list PL_ENT_CORP seq 10 permit 10.0.0.0/8 le 24"
+        let mut cfg = format!(
+            "!RANCID-CONTENT-TYPE: arista\nhostname ent-core-{core_idx:02}\nip routing\n\
+             ip prefix-list PL_ENT_CORP seq 10 permit 10.0.0.0/8 le 24\n\
+             ip prefix-list PL_ENT_CORP seq 20 permit 172.16.0.0/12 le 24\n\
+             ip prefix-list PL_ENT_DENY seq 10 permit 192.0.2.0/24\n\
+             route-map RM_ENT deny 10\n  match ip address prefix-list PL_ENT_DENY\n\
+             route-map RM_ENT permit 20\n  match ip address prefix-list PL_ENT_CORP\n  set local-preference 200\n  set community 65000:100\n\
+             route-map RM_ENT permit 30\n  set local-preference 150\n\
+             interface Loopback0\n  ip address 10.255.0.{core_idx}/32\n"
         );
-        let _ = writeln!(
-            cfg,
-            "ip prefix-list PL_ENT_CORP seq 20 permit 172.16.0.0/12 le 24"
-        );
-        let _ = writeln!(cfg, "ip prefix-list PL_ENT_DENY seq 10 permit 192.0.2.0/24");
-        let _ = writeln!(cfg, "route-map RM_ENT deny 10");
-        let _ = writeln!(cfg, "  match ip address prefix-list PL_ENT_DENY");
-        let _ = writeln!(cfg, "route-map RM_ENT permit 20");
-        let _ = writeln!(cfg, "  match ip address prefix-list PL_ENT_CORP");
-        let _ = writeln!(cfg, "  set local-preference 200");
-        let _ = writeln!(cfg, "  set community 65000:100");
-        let _ = writeln!(cfg, "route-map RM_ENT permit 30");
-        let _ = writeln!(cfg, "  set local-preference 150");
-        let _ = writeln!(cfg, "interface Loopback0");
-        let _ = writeln!(cfg, "  ip address 10.255.0.{core_idx}/32");
-
         let mut ospf_nets = vec![format!("10.255.0.{core_idx}/32")];
         let mut bgp_nbrs: Vec<(String, usize)> = Vec::new();
-        let mut eth_idx = 1usize;
+        let mut eth = 1usize;
 
-        for fw_idx in (core_idx..=n_fws).step_by(n_cores) {
-            let (oct_b, oct_c) = p2p_octets(100, fw_idx);
-            let _ = writeln!(cfg, "interface Ethernet{eth_idx}");
-            let _ = writeln!(cfg, "  no switchport");
-            let _ = writeln!(cfg, "  ip address 10.{oct_b}.{oct_c}.1/30");
-            let _ = writeln!(cfg, "  no shutdown");
-            bgp_nbrs.push((format!("10.{oct_b}.{oct_c}.2"), 65_200 + fw_idx));
-            eth_idx += 1;
+        for (base, count, as_base, add_ospf) in
+            [(100, n_fws, 65_200, false), (140, n_branches, 65_600, true)]
+        {
+            for idx in (core_idx..=count).step_by(n_cores) {
+                let (b, c) = p2p_octets(base, idx);
+                let _ = write!(
+                    cfg,
+                    "interface Ethernet{eth}\n  no switchport\n  ip address 10.{b}.{c}.1/30\n  no shutdown\n"
+                );
+                if add_ospf {
+                    ospf_nets.push(format!("10.{b}.{c}.0/30"));
+                }
+                bgp_nbrs.push((format!("10.{b}.{c}.2"), as_base + idx));
+                eth += 1;
+            }
         }
 
-        for br_idx in (core_idx..=n_branches).step_by(n_cores) {
-            let (oct_b, oct_c) = p2p_octets(140, br_idx);
-            let _ = writeln!(cfg, "interface Ethernet{eth_idx}");
-            let _ = writeln!(cfg, "  no switchport");
-            let _ = writeln!(cfg, "  ip address 10.{oct_b}.{oct_c}.1/30");
-            let _ = writeln!(cfg, "  no shutdown");
-            ospf_nets.push(format!("10.{oct_b}.{oct_c}.0/30"));
-            bgp_nbrs.push((format!("10.{oct_b}.{oct_c}.2"), 65_600 + br_idx));
-            eth_idx += 1;
-        }
-
-        let prev_core = if core_idx == 1 { n_cores } else { core_idx - 1 };
-        let next_core = (core_idx % n_cores) + 1;
-        let _ = writeln!(cfg, "interface Ethernet{eth_idx}");
-        let _ = writeln!(cfg, "  no switchport");
-        let _ = writeln!(cfg, "  ip address 10.250.{core_idx}.1/30");
-        let _ = writeln!(cfg, "  no shutdown");
-        let _ = writeln!(cfg, "interface Ethernet{}", eth_idx + 1);
-        let _ = writeln!(cfg, "  no switchport");
-        let _ = writeln!(cfg, "  ip address 10.250.{prev_core}.2/30");
-        let _ = writeln!(cfg, "  no shutdown");
+        let prev = if core_idx == 1 { n_cores } else { core_idx - 1 };
+        let next = (core_idx % n_cores) + 1;
+        let _ = write!(
+            cfg,
+            "interface Ethernet{eth}\n  no switchport\n  ip address 10.250.{core_idx}.1/30\n  no shutdown\n\
+             interface Ethernet{}\n  no switchport\n  ip address 10.250.{prev}.2/30\n  no shutdown\n\
+             router ospf 1\n  router-id 10.255.0.{core_idx}\n",
+            eth + 1
+        );
         ospf_nets.push(format!("10.250.{core_idx}.0/30"));
-        ospf_nets.push(format!("10.250.{prev_core}.0/30"));
-
-        let _ = writeln!(cfg, "router ospf 1");
-        let _ = writeln!(cfg, "  router-id 10.255.0.{core_idx}");
+        ospf_nets.push(format!("10.250.{prev}.0/30"));
         for net in &ospf_nets {
             let _ = writeln!(cfg, "  network {net} area 0.0.0.0");
         }
-
-        let _ = writeln!(cfg, "router bgp {}", 65_000 + core_idx);
-        let _ = writeln!(cfg, "  router-id 10.255.0.{core_idx}");
-        let _ = writeln!(cfg, "  network 10.255.0.{core_idx}/32");
-        let _ = writeln!(
+        let _ = write!(
             cfg,
-            "  neighbor 10.250.{core_idx}.2 remote-as {}",
-            65_000 + next_core
-        );
-        let _ = writeln!(
-            cfg,
-            "  neighbor 10.250.{prev_core}.1 remote-as {}",
-            65_000 + prev_core
+            "router bgp {}\n  router-id 10.255.0.{core_idx}\n  network 10.255.0.{core_idx}/32\n  \
+             neighbor 10.250.{core_idx}.2 remote-as {}\n  neighbor 10.250.{prev}.1 remote-as {}\n",
+            65_000 + core_idx,
+            65_000 + next,
+            65_000 + prev
         );
         for (peer_ip, remote_as) in &bgp_nbrs {
-            let _ = writeln!(cfg, "  neighbor {peer_ip} remote-as {remote_as}");
-            let _ = writeln!(cfg, "  neighbor {peer_ip} route-map RM_ENT out");
+            let _ = write!(
+                cfg,
+                "  neighbor {peer_ip} remote-as {remote_as}\n  neighbor {peer_ip} route-map RM_ENT out\n"
+            );
         }
         let _ = writeln!(cfg, "end");
-
         write_cfg(configs_dir, &format!("ent-core-{core_idx:02}.cfg"), &cfg);
     }
 }
 
 fn write_ent_firewalls(configs_dir: &Path, n_cores: usize, n_fws: usize, fw_rules: usize) {
-    for fw_idx in 1..=n_fws {
-        let core_idx = ((fw_idx - 1) % n_cores) + 1;
-        let (oct_b, oct_c) = p2p_octets(100, fw_idx);
-        let mut cfg = String::with_capacity(6144);
-
-        let _ = writeln!(cfg, "#RANCID-CONTENT-TYPE: fortios");
-        let _ = writeln!(cfg, "#config-version=FGT60F-7.2.5");
-        let _ = writeln!(cfg, "config system global");
-        let _ = writeln!(cfg, "    set hostname \"ent-fw-{fw_idx:03}\"");
-        let _ = writeln!(cfg, "end");
-        let _ = writeln!(cfg, "config system interface");
-        let _ = writeln!(cfg, "    edit \"port1\"");
-        let _ = writeln!(cfg, "        set ip 10.{oct_b}.{oct_c}.2 255.255.255.252");
-        let _ = writeln!(cfg, "    next");
-        let _ = writeln!(cfg, "    edit \"port2\"");
-        let _ = writeln!(cfg, "        set ip 172.16.{fw_idx}.1 255.255.255.0");
-        let _ = writeln!(cfg, "    next");
-        let _ = writeln!(cfg, "end");
-        let _ = writeln!(cfg, "config system zone");
-        let _ = writeln!(cfg, "    edit \"WAN_ZONE\"");
-        let _ = writeln!(cfg, "        set interface \"port1\"");
-        let _ = writeln!(cfg, "    next");
-        let _ = writeln!(cfg, "    edit \"LAN_ZONE\"");
-        let _ = writeln!(cfg, "        set interface \"port2\"");
-        let _ = writeln!(cfg, "    next");
-        let _ = writeln!(cfg, "end");
-        let _ = writeln!(cfg, "config firewall address");
-        let _ = writeln!(cfg, "    edit \"NET_CORP\"");
-        let _ = writeln!(cfg, "        set subnet 10.0.0.0 255.0.0.0");
-        let _ = writeln!(cfg, "    next");
-        let _ = writeln!(cfg, "    edit \"NET_BRANCHES\"");
-        let _ = writeln!(cfg, "        set subnet 172.16.0.0 255.240.0.0");
-        let _ = writeln!(cfg, "    next");
-        let _ = writeln!(cfg, "    edit \"NET_SITE_LAN\"");
-        let _ = writeln!(cfg, "        set subnet 172.16.{fw_idx}.0 255.255.255.0");
-        let _ = writeln!(cfg, "    next");
-        let _ = writeln!(cfg, "end");
-        let _ = writeln!(cfg, "config firewall addrgrp");
-        let _ = writeln!(cfg, "    edit \"GRP_TRUSTED\"");
-        let _ = writeln!(cfg, "        set member \"NET_CORP\" \"NET_BRANCHES\"");
-        let _ = writeln!(cfg, "    next");
-        let _ = writeln!(cfg, "end");
-        let _ = writeln!(cfg, "config firewall policy");
-        for r_idx in 1..=fw_rules {
-            let src_addr = if r_idx % 2 == 0 {
+    for fw in 1..=n_fws {
+        let core_idx = ((fw - 1) % n_cores) + 1;
+        let (b, c) = p2p_octets(100, fw);
+        let mut cfg = format!(
+            "#RANCID-CONTENT-TYPE: fortios\n#config-version=FGT60F-7.2.5\n\
+             config system global\n    set hostname \"ent-fw-{fw:03}\"\nend\n\
+             config system interface\n    edit \"port1\"\n        set ip 10.{b}.{c}.2 255.255.255.252\n    next\n    edit \"port2\"\n        set ip 172.16.{fw}.1 255.255.255.0\n    next\nend\n\
+             config system zone\n    edit \"WAN_ZONE\"\n        set interface \"port1\"\n    next\n    edit \"LAN_ZONE\"\n        set interface \"port2\"\n    next\nend\n\
+             config firewall address\n    edit \"NET_CORP\"\n        set subnet 10.0.0.0 255.0.0.0\n    next\n    edit \"NET_BRANCHES\"\n        set subnet 172.16.0.0 255.240.0.0\n    next\n    edit \"NET_SITE_LAN\"\n        set subnet 172.16.{fw}.0 255.255.255.0\n    next\nend\n\
+             config firewall addrgrp\n    edit \"GRP_TRUSTED\"\n        set member \"NET_CORP\" \"NET_BRANCHES\"\n    next\nend\n\
+             config firewall policy\n"
+        );
+        for r in 1..=fw_rules {
+            let src = if r % 2 == 0 {
                 "GRP_TRUSTED"
             } else {
                 "NET_CORP"
             };
-            let dst_addr = if r_idx == fw_rules {
+            let dst = if r == fw_rules {
                 "NET_SITE_LAN"
             } else {
                 "NET_BRANCHES"
             };
-            let action = if r_idx % 5 == 0 { "deny" } else { "accept" };
-            let _ = writeln!(cfg, "    edit {r_idx}");
-            let _ = writeln!(cfg, "        set srcintf \"WAN_ZONE\"");
-            let _ = writeln!(cfg, "        set dstintf \"LAN_ZONE\"");
-            let _ = writeln!(cfg, "        set srcaddr \"{src_addr}\"");
-            let _ = writeln!(cfg, "        set dstaddr \"{dst_addr}\"");
-            let _ = writeln!(cfg, "        set action {action}");
-            let _ = writeln!(cfg, "        set service \"HTTPS\"");
-            let _ = writeln!(cfg, "    next");
+            let act = if r % 5 == 0 { "deny" } else { "accept" };
+            let _ = write!(
+                cfg,
+                "    edit {r}\n        set srcintf \"WAN_ZONE\"\n        set dstintf \"LAN_ZONE\"\n        set srcaddr \"{src}\"\n        set dstaddr \"{dst}\"\n        set action {act}\n        set service \"HTTPS\"\n    next\n"
+            );
         }
-        let _ = writeln!(cfg, "end");
-        let _ = writeln!(cfg, "config router bgp");
-        let _ = writeln!(cfg, "    set as {}", 65_200 + fw_idx);
-        let _ = writeln!(cfg, "    set router-id 172.16.{fw_idx}.1");
-        let _ = writeln!(cfg, "    config neighbor");
-        let _ = writeln!(cfg, "        edit \"10.{oct_b}.{oct_c}.1\"");
-        let _ = writeln!(cfg, "            set remote-as {}", 65_000 + core_idx);
-        let _ = writeln!(cfg, "        next");
-        let _ = writeln!(cfg, "    end");
-        let _ = writeln!(cfg, "    config network");
-        let _ = writeln!(cfg, "        edit 1");
-        let _ = writeln!(
+        let _ = write!(
             cfg,
-            "            set prefix 172.16.{fw_idx}.0 255.255.255.0"
+            "end\nconfig router bgp\n    set as {}\n    set router-id 172.16.{fw}.1\n    \
+             config neighbor\n        edit \"10.{b}.{c}.1\"\n            set remote-as {}\n        next\n    end\n    \
+             config network\n        edit 1\n            set prefix 172.16.{fw}.0 255.255.255.0\n        next\n    end\nend\n",
+            65_200 + fw,
+            65_000 + core_idx
         );
-        let _ = writeln!(cfg, "        next");
-        let _ = writeln!(cfg, "    end");
-        let _ = writeln!(cfg, "end");
-
-        write_cfg(configs_dir, &format!("ent-fw-{fw_idx:03}.cfg"), &cfg);
+        write_cfg(configs_dir, &format!("ent-fw-{fw:03}.cfg"), &cfg);
     }
 }
 
 fn write_ent_branches(configs_dir: &Path, n_cores: usize, n_branches: usize, acl_lines: usize) {
-    for br_idx in 1..=n_branches {
-        let core_idx = ((br_idx - 1) % n_cores) + 1;
-        let (oct_b, oct_c) = p2p_octets(140, br_idx);
-        let mut cfg = String::with_capacity(8192);
-
-        let _ = writeln!(cfg, "hostname ent-br-{br_idx:03}");
-        let _ = writeln!(cfg, "ip access-list extended ACL_BRANCH_IN");
+    for br in 1..=n_branches {
+        let core_idx = ((br - 1) % n_cores) + 1;
+        let (b, c) = p2p_octets(140, br);
+        let mut cfg = format!("hostname ent-br-{br:03}\nip access-list extended ACL_BRANCH_IN\n");
         for rule_i in 0..(acl_lines - 4) {
             let port = 1000 + (rule_i % 500);
-            let src_oct = 1 + ((rule_i + br_idx) % 200);
+            let src_oct = 1 + ((rule_i + br) % 200);
             let action = if rule_i % 7 == 0 { "deny" } else { "permit" };
             let _ = writeln!(
                 cfg,
                 " {action} tcp 10.{src_oct}.0.0 0.0.255.255 172.16.0.0 0.15.255.255 eq {port}"
             );
         }
-        // Tail rules: line 98 is intentionally shadowed by line 97.
-        let _ = writeln!(
+        let _ = write!(
             cfg,
-            " permit tcp 10.0.0.0 0.255.255.255 172.16.0.0 0.15.255.255 eq 443"
-        );
-        let _ = writeln!(
-            cfg,
-            " permit tcp 10.1.0.0 0.0.255.255 172.16.0.0 0.15.255.255 eq 443"
-        );
-        let _ = writeln!(cfg, " permit ip 10.0.0.0 0.255.255.255 any");
-        let _ = writeln!(cfg, " deny ip any any");
-
-        let _ = writeln!(cfg, "interface Loopback0");
-        let _ = writeln!(cfg, " ip address 10.253.0.{br_idx} 255.255.255.255");
-        let _ = writeln!(cfg, "interface GigabitEthernet0/0");
-        let _ = writeln!(cfg, " ip address 10.{oct_b}.{oct_c}.2 255.255.255.252");
-        let _ = writeln!(cfg, " ip access-group ACL_BRANCH_IN in");
-        let _ = writeln!(cfg, " no shutdown");
-        let _ = writeln!(cfg, "interface GigabitEthernet0/1");
-        let _ = writeln!(cfg, " ip address 172.24.{br_idx}.1 255.255.255.0");
-        let _ = writeln!(cfg, " no shutdown");
-        let _ = writeln!(cfg, "router ospf 1");
-        let _ = writeln!(cfg, " router-id 10.253.0.{br_idx}");
-        let _ = writeln!(cfg, " network 10.{oct_b}.{oct_c}.0 0.0.0.3 area 0");
-        let _ = writeln!(cfg, " network 172.24.{br_idx}.0 0.0.0.255 area 0");
-        let _ = writeln!(cfg, "router bgp {}", 65_600 + br_idx);
-        let _ = writeln!(cfg, " bgp router-id 10.253.0.{br_idx}");
-        let _ = writeln!(cfg, " network 172.24.{br_idx}.0 mask 255.255.255.0");
-        let _ = writeln!(
-            cfg,
-            " neighbor 10.{oct_b}.{oct_c}.1 remote-as {}",
+            " permit tcp 10.0.0.0 0.255.255.255 172.16.0.0 0.15.255.255 eq 443\n\
+             permit tcp 10.1.0.0 0.0.255.255 172.16.0.0 0.15.255.255 eq 443\n\
+             permit ip 10.0.0.0 0.255.255.255 any\n deny ip any any\n\
+             interface Loopback0\n ip address 10.253.0.{br} 255.255.255.255\n\
+             interface GigabitEthernet0/0\n ip address 10.{b}.{c}.2 255.255.255.252\n ip access-group ACL_BRANCH_IN in\n no shutdown\n\
+             interface GigabitEthernet0/1\n ip address 172.24.{br}.1 255.255.255.0\n no shutdown\n\
+             router ospf 1\n router-id 10.253.0.{br}\n network 10.{b}.{c}.0 0.0.0.3 area 0\n network 172.24.{br}.0 0.0.0.255 area 0\n\
+             router bgp {}\n bgp router-id 10.253.0.{br}\n network 172.24.{br}.0 mask 255.255.255.0\n neighbor 10.{b}.{c}.1 remote-as {}\nend\n",
+            65_600 + br,
             65_000 + core_idx
         );
-        let _ = writeln!(cfg, "end");
-
-        write_cfg(configs_dir, &format!("ent-br-{br_idx:03}.cfg"), &cfg);
+        write_cfg(configs_dir, &format!("ent-br-{br:03}.cfg"), &cfg);
     }
 }
 
@@ -611,25 +468,14 @@ fn assert_enterprise_questions(snapshot: &hier_config_topology::NetworkSnapshot,
     );
 
     // TestFiltersQuestion evaluates HTTPS flow across snapshot filters.
-    let flow = Flow {
-        src_ip: IpAddr::V4(Ipv4Addr::new(172, 24, 1, 10)),
-        dst_ip: IpAddr::V4(Ipv4Addr::new(172, 16, 1, 10)),
-        ip_protocol: 6,
-        src_port: 50_000,
-        dst_port: 443,
-        icmp_type: 0,
-        icmp_code: 0,
-        tcp_flags: TcpFlags::NONE,
-    };
-    let tf = TestFiltersQuestion::new(flow).execute(snapshot);
+    let tf = TestFiltersQuestion::new(tcp_flow_str("172.24.1.10", "172.16.1.10", 50_000, 443))
+        .execute(snapshot);
     assert!(!tf.is_empty(), "expected non-empty testFilters output");
 
     // ReachabilityQuestion through a FortiOS stateful zone firewall (WAN_ZONE -> LAN_ZONE).
-    let src_pfx = HsIpv4Prefix::new(Ipv4Addr::new(172, 24, 1, 0), 24).expect("valid src prefix");
-    let dst_pfx = HsIpv4Prefix::new(Ipv4Addr::new(172, 16, 1, 0), 24).expect("valid dst prefix");
     let headers = HeaderConstraint::any()
-        .with_src_ipv4(src_pfx)
-        .with_dst_ipv4(dst_pfx)
+        .with_src_ipv4(hs_v4(172, 24, 1, 0, 24))
+        .with_dst_ipv4(hs_v4(172, 16, 1, 0, 24))
         .with_ip_protocol(6)
         .with_dst_port(PortRange::single(443));
     let reach = ReachabilityQuestion::new()
@@ -652,8 +498,8 @@ fn assert_enterprise_questions(snapshot: &hier_config_topology::NetworkSnapshot,
         BgpRouteConstraints::new().with_prefix(PrefixSpaceConstraint::subtree(pfx)),
         RoutePolicyAction::Permit,
     )
-    .with_nodes(vec!["ent-core-01".to_owned()])
-    .with_policies(vec!["RM_ENT".to_owned()])
+    .with_nodes(svec(&["ent-core-01"]))
+    .with_policies(svec(&["RM_ENT"]))
     .execute(snapshot);
     assert!(
         !srp.is_empty(),
@@ -729,150 +575,41 @@ fn enterprise_bgp_stateful_firewalls_scale_invariants() {
 }
 
 fn build_dual_stack_clos_100_snapshot(configs_dir: &Path) {
-    let n_spines = 4usize;
     let n_leaves = 96usize;
+    write_clos_spines(configs_dir, 4, n_leaves, true);
 
-    for spine_idx in 1..=n_spines {
-        let mut cfg = String::with_capacity(4096);
-        let _ = writeln!(cfg, "!RANCID-CONTENT-TYPE: arista");
-        let _ = writeln!(cfg, "hostname spine-{spine_idx:02}");
-        let _ = writeln!(cfg, "ip routing");
-        let _ = writeln!(cfg, "ipv6 unicast-routing");
-        let _ = writeln!(cfg, "interface Loopback0");
-        let _ = writeln!(cfg, "  ip address 10.255.0.{spine_idx}/32");
-        let _ = writeln!(cfg, "  ipv6 address 2001:db8:ff::{spine_idx:x}/128");
-        let _ = writeln!(cfg, "  ipv6 ospf 1 area 0.0.0.0");
-
-        let mut ospf_nets = vec![format!("10.255.0.{spine_idx}/32")];
-        let mut bgp_nbrs: Vec<(String, usize)> = Vec::new();
-        let mut eth_idx = 1usize;
-
-        for leaf_idx in (spine_idx..=n_leaves).step_by(n_spines) {
-            let (oct_b, oct_c) = p2p_octets(100, leaf_idx);
-            let _ = writeln!(cfg, "interface Ethernet{eth_idx}");
-            let _ = writeln!(cfg, "  no switchport");
-            let _ = writeln!(cfg, "  ip address 10.{oct_b}.{oct_c}.1/30");
-            let _ = writeln!(cfg, "  ipv6 address 2001:db8:{oct_b:x}:{oct_c:x}::1/64");
-            if leaf_idx == n_leaves {
-                let _ = writeln!(cfg, "  ipv6 ospf 1 area 0.0.0.0");
-            }
-            let _ = writeln!(cfg, "  no shutdown");
-            ospf_nets.push(format!("10.{oct_b}.{oct_c}.0/30"));
-            bgp_nbrs.push((format!("10.{oct_b}.{oct_c}.2"), 65_100 + leaf_idx));
-            eth_idx += 1;
-        }
-
-        let prev_spine = if spine_idx == 1 {
-            n_spines
+    for l in 1..=n_leaves {
+        let (b, c) = p2p_octets(100, l);
+        let ospf_if = if l == n_leaves {
+            " ipv6 ospf 1 area 0\n"
         } else {
-            spine_idx - 1
+            ""
         };
-        let _ = writeln!(cfg, "interface Ethernet{eth_idx}");
-        let _ = writeln!(cfg, "  no switchport");
-        let _ = writeln!(cfg, "  ip address 10.250.{spine_idx}.1/30");
-        let _ = writeln!(cfg, "  ipv6 address 2001:db8:fa:{spine_idx:x}::1/64");
-        let _ = writeln!(cfg, "  ipv6 ospf 1 area 0.0.0.0");
-        let _ = writeln!(cfg, "  no shutdown");
-        let _ = writeln!(cfg, "interface Ethernet{}", eth_idx + 1);
-        let _ = writeln!(cfg, "  no switchport");
-        let _ = writeln!(cfg, "  ip address 10.250.{prev_spine}.2/30");
-        let _ = writeln!(cfg, "  ipv6 address 2001:db8:fa:{prev_spine:x}::2/64");
-        let _ = writeln!(cfg, "  ipv6 ospf 1 area 0.0.0.0");
-        let _ = writeln!(cfg, "  no shutdown");
-        ospf_nets.push(format!("10.250.{spine_idx}.0/30"));
-        ospf_nets.push(format!("10.250.{prev_spine}.0/30"));
-
-        let _ = writeln!(cfg, "router ospf 1");
-        let _ = writeln!(cfg, "  router-id 10.255.0.{spine_idx}");
-        for net in &ospf_nets {
-            let _ = writeln!(cfg, "  network {net} area 0.0.0.0");
-        }
-        let _ = writeln!(cfg, "ipv6 router ospf 1");
-        let _ = writeln!(cfg, "  router-id 10.255.0.{spine_idx}");
-        let _ = writeln!(cfg, "router bgp 65000");
-        let _ = writeln!(cfg, "  router-id 10.255.0.{spine_idx}");
-        let _ = writeln!(cfg, "  maximum-paths 4");
-        let _ = writeln!(cfg, "  network 10.255.0.{spine_idx}/32");
-        for (peer_ip, remote_as) in &bgp_nbrs {
-            let _ = writeln!(cfg, "  neighbor {peer_ip} remote-as {remote_as}");
-        }
-        let _ = writeln!(cfg, "end");
-        write_cfg(configs_dir, &format!("spine-{spine_idx:02}.cfg"), &cfg);
-    }
-
-    for leaf_idx in 1..=n_leaves {
-        let (oct_b, oct_c) = p2p_octets(100, leaf_idx);
-        let mut cfg = String::with_capacity(2048);
-        let _ = writeln!(cfg, "hostname ds-leaf-{leaf_idx:03}");
-        let _ = writeln!(cfg, "ipv6 unicast-routing");
-        let _ = writeln!(cfg, "interface Loopback0");
-        let _ = writeln!(cfg, " ip address 10.254.0.{leaf_idx} 255.255.255.255");
-        let _ = writeln!(cfg, " ipv6 address 2001:db8:fe:{leaf_idx:x}::1/128");
-        let _ = writeln!(cfg, "interface GigabitEthernet0/0");
-        let _ = writeln!(cfg, " ip address 10.{oct_b}.{oct_c}.2 255.255.255.252");
-        let _ = writeln!(cfg, " ipv6 address 2001:db8:{oct_b:x}:{oct_c:x}::2/64");
-        if leaf_idx == n_leaves {
-            let _ = writeln!(cfg, " ipv6 ospf 1 area 0");
-        }
-        let _ = writeln!(cfg, " no shutdown");
-        let _ = writeln!(cfg, "interface GigabitEthernet0/1");
-        let _ = writeln!(cfg, " ip address 172.16.{leaf_idx}.1 255.255.255.0");
-        let _ = writeln!(cfg, " ipv6 address 2001:db8:b:{leaf_idx:x}::1/64");
-        if leaf_idx == n_leaves {
-            let _ = writeln!(cfg, " ipv6 ospf 1 area 0");
-        }
-        let _ = writeln!(cfg, " no shutdown");
-        if leaf_idx == 1 {
-            let _ = writeln!(cfg, "ipv6 route ::/0 2001:db8:{oct_b:x}:{oct_c:x}::1");
-        }
-        let _ = writeln!(
-            cfg,
-            "ip route 172.20.{leaf_idx}.0 255.255.255.0 172.16.{leaf_idx}.254"
+        let v6_def = if l == 1 {
+            format!("ipv6 route ::/0 2001:db8:{b:x}:{c:x}::1\n")
+        } else {
+            String::new()
+        };
+        let v6_rtr = if l == n_leaves {
+            format!("ipv6 router ospf 1\n router-id 10.254.0.{l}\n")
+        } else {
+            String::new()
+        };
+        let cfg = format!(
+            "hostname ds-leaf-{l:03}\nipv6 unicast-routing\n\
+             interface Loopback0\n ip address 10.254.0.{l} 255.255.255.255\n ipv6 address 2001:db8:fe:{l:x}::1/128\n\
+             interface GigabitEthernet0/0\n ip address 10.{b}.{c}.2 255.255.255.252\n ipv6 address 2001:db8:{b:x}:{c:x}::2/64\n{ospf_if} no shutdown\n\
+             interface GigabitEthernet0/1\n ip address 172.16.{l}.1 255.255.255.0\n ipv6 address 2001:db8:b:{l:x}::1/64\n{ospf_if} no shutdown\n\
+             {v6_def}ip route 172.20.{l}.0 255.255.255.0 172.16.{l}.254\nip route 172.20.{l}.0 255.255.255.192 172.16.{l}.254\n\
+             ip route 172.20.{l}.128 255.255.255.240 172.16.{l}.254\nip route 172.20.{l}.200 255.255.255.255 172.16.{l}.254\n\
+             ipv6 route 2001:db8:{:x}::/48 2001:db8:b:{l:x}::fe\nipv6 route 2001:db8:201:{l:x}::/56 2001:db8:b:{l:x}::fe\n\
+             ipv6 route 2001:db8:200:{l:x}::/64 2001:db8:b:{l:x}::fe\nipv6 route 2001:db8:200:{l:x}::100/128 2001:db8:b:{l:x}::fe\n\
+             {v6_rtr}router ospf 1\n router-id 10.254.0.{l}\n network 10.254.0.{l} 0.0.0.0 area 0\n network 10.{b}.{c}.0 0.0.0.3 area 0\n network 172.16.{l}.0 0.0.0.255 area 0\n\
+             router bgp {}\n bgp router-id 10.254.0.{l}\n network 172.16.{l}.0 mask 255.255.255.0\n neighbor 10.{b}.{c}.1 remote-as 65000\nend\n",
+            0x2100 + l,
+            65_100 + l
         );
-        let _ = writeln!(
-            cfg,
-            "ip route 172.20.{leaf_idx}.0 255.255.255.192 172.16.{leaf_idx}.254"
-        );
-        let _ = writeln!(
-            cfg,
-            "ip route 172.20.{leaf_idx}.128 255.255.255.240 172.16.{leaf_idx}.254"
-        );
-        let _ = writeln!(
-            cfg,
-            "ip route 172.20.{leaf_idx}.200 255.255.255.255 172.16.{leaf_idx}.254"
-        );
-        let _ = writeln!(
-            cfg,
-            "ipv6 route 2001:db8:{:x}::/48 2001:db8:b:{leaf_idx:x}::fe",
-            0x2100 + leaf_idx
-        );
-        let _ = writeln!(
-            cfg,
-            "ipv6 route 2001:db8:201:{leaf_idx:x}::/56 2001:db8:b:{leaf_idx:x}::fe"
-        );
-        let _ = writeln!(
-            cfg,
-            "ipv6 route 2001:db8:200:{leaf_idx:x}::/64 2001:db8:b:{leaf_idx:x}::fe"
-        );
-        let _ = writeln!(
-            cfg,
-            "ipv6 route 2001:db8:200:{leaf_idx:x}::100/128 2001:db8:b:{leaf_idx:x}::fe"
-        );
-        if leaf_idx == n_leaves {
-            let _ = writeln!(cfg, "ipv6 router ospf 1");
-            let _ = writeln!(cfg, " router-id 10.254.0.{leaf_idx}");
-        }
-        let _ = writeln!(cfg, "router ospf 1");
-        let _ = writeln!(cfg, " router-id 10.254.0.{leaf_idx}");
-        let _ = writeln!(cfg, " network 10.254.0.{leaf_idx} 0.0.0.0 area 0");
-        let _ = writeln!(cfg, " network 10.{oct_b}.{oct_c}.0 0.0.0.3 area 0");
-        let _ = writeln!(cfg, " network 172.16.{leaf_idx}.0 0.0.0.255 area 0");
-        let _ = writeln!(cfg, "router bgp {}", 65_100 + leaf_idx);
-        let _ = writeln!(cfg, " bgp router-id 10.254.0.{leaf_idx}");
-        let _ = writeln!(cfg, " network 172.16.{leaf_idx}.0 mask 255.255.255.0");
-        let _ = writeln!(cfg, " neighbor 10.{oct_b}.{oct_c}.1 remote-as 65000");
-        let _ = writeln!(cfg, "end");
-        write_cfg(configs_dir, &format!("ds-leaf-{leaf_idx:03}.cfg"), &cfg);
+        write_cfg(configs_dir, &format!("ds-leaf-{l:03}.cfg"), &cfg);
     }
 }
 
@@ -933,16 +670,7 @@ fn dual_stack_clos_100_fib_sharing_loop_pruning_and_v6_reachability_invariants()
     // Guard 5: End-to-end IPv6 traceroute + egress-subnet-scoped symbolic reachability_v6
     // stays well under 50k BDD nodes (would exceed budget if all fleet /128 IPs were encoded).
     let start = StartLocation::node_vrf("ds-leaf-001", DEFAULT_VRF);
-    let flow_v6 = Flow {
-        src_ip: IpAddr::V6("2001:db8:b:1::1".parse::<Ipv6Addr>().expect("src v6")),
-        dst_ip: IpAddr::V6("2001:db8:b:60::10".parse::<Ipv6Addr>().expect("dst v6")),
-        ip_protocol: 6,
-        src_port: 50_000,
-        dst_port: 443,
-        icmp_type: 0,
-        icmp_code: 0,
-        tcp_flags: TcpFlags::NONE,
-    };
+    let flow_v6 = tcp_flow_str("2001:db8:b:1::1", "2001:db8:b:60::10", 50_000, 443);
     let traces_v6 = dp.traceroute(&start, flow_v6);
     assert!(
         traces_v6
@@ -979,39 +707,37 @@ fn dual_stack_clos_100_fib_sharing_loop_pruning_and_v6_reachability_invariants()
 
 #[test]
 fn compact_ir_and_dataplane_struct_size_budgets() {
-    let vlan_set_bytes = size_of::<hier_config_ir::VlanSet>();
-    assert!(
-        vlan_set_bytes <= 16,
-        "VlanSet regressed to {vlan_set_bytes} B (budget <= 16 B)"
-    );
-
-    let iface_bytes = size_of::<hier_config_ir::InterfaceConfig>();
-    assert!(
-        iface_bytes <= 128,
-        "InterfaceConfig regressed to {iface_bytes} B (budget <= 128 B)"
-    );
-
-    let neutral_bytes = size_of::<hier_config_ir::NeutralConfig>();
-    assert!(
-        neutral_bytes <= 256,
-        "NeutralConfig regressed to {neutral_bytes} B (budget <= 256 B)"
-    );
-
-    let device_bytes = size_of::<hier_config_ir::DeviceConfig>();
-    assert!(
-        device_bytes <= 336,
-        "DeviceConfig regressed to {device_bytes} B (budget <= 336 B)"
-    );
-
-    let rib_entry_bytes = size_of::<hier_config_dataplane::PackedRibEntry>();
-    assert!(
-        rib_entry_bytes <= 16,
-        "PackedRibEntry regressed to {rib_entry_bytes} B (budget <= 16 B)"
-    );
-
-    let bgp_entry_bytes = size_of::<hier_config_dataplane::PackedBgpEntry>();
-    assert!(
-        bgp_entry_bytes <= 24,
-        "PackedBgpEntry regressed to {bgp_entry_bytes} B (budget <= 24 B)"
-    );
+    for (name, actual, budget) in [
+        ("VlanSet", size_of::<hier_config_ir::VlanSet>(), 16),
+        (
+            "InterfaceConfig",
+            size_of::<hier_config_ir::InterfaceConfig>(),
+            128,
+        ),
+        (
+            "NeutralConfig",
+            size_of::<hier_config_ir::NeutralConfig>(),
+            256,
+        ),
+        (
+            "DeviceConfig",
+            size_of::<hier_config_ir::DeviceConfig>(),
+            336,
+        ),
+        (
+            "PackedRibEntry",
+            size_of::<hier_config_dataplane::PackedRibEntry>(),
+            16,
+        ),
+        (
+            "PackedBgpEntry",
+            size_of::<hier_config_dataplane::PackedBgpEntry>(),
+            24,
+        ),
+    ] {
+        assert!(
+            actual <= budget,
+            "{name} regressed to {actual} B (budget <= {budget} B)"
+        );
+    }
 }

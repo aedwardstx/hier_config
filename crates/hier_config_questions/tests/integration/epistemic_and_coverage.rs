@@ -5,42 +5,54 @@
 use std::collections::BTreeSet;
 use std::net::Ipv4Addr;
 
-use crate::common::{icmp_flow, row_str, snapshot_from_ios};
+use crate::common::{hs_v4, icmp_flow, row_str, snapshot_from_ios};
 use hier_config_core::Platform;
-use hier_config_dataplane::{
-    Dataplane, FlowDisposition, Ipv4Prefix as HsIpv4Prefix, StartLocation,
-};
+use hier_config_dataplane::{Dataplane, FlowDisposition, StartLocation};
 use hier_config_questions::{
     EndpointSelector, EpistemicVerdict, HeaderConstraint, NetworkAuditSuite, ReachabilityQuestion,
     TracerouteQuestion, UnknownsLedger, epistemic_verdict_for_devices,
 };
 use hier_config_topology::DeviceSource;
 
+const R1_CLEAN: &str = "hostname r1\ninterface GigabitEthernet0/0\n ip address 192.0.2.1 255.255.255.252\n no shutdown\nip route 203.0.113.0 255.255.255.0 192.0.2.2\n";
+const R2_CLEAN: &str = "hostname r2\ninterface GigabitEthernet0/0\n ip address 192.0.2.2 255.255.255.252\n no shutdown\ninterface Loopback0\n ip address 203.0.113.1 255.255.255.255\n";
+
+fn assert_path_tr_and_reach_epistemic(
+    dp: &Dataplane,
+    expected: EpistemicVerdict,
+    expected_str: &str,
+) -> Vec<String> {
+    let flow = icmp_flow(Ipv4Addr::new(192, 0, 2, 1), Ipv4Addr::new(203, 0, 113, 1));
+    let start = StartLocation::node_vrf("r1", "default");
+
+    let tr_q = TracerouteQuestion::new(start.clone(), flow);
+    let (tr_table, tr_ledger) = tr_q.execute_with_epistemic(dp);
+    assert_eq!(tr_table.len(), 1);
+    assert_eq!(tr_ledger.verdict, expected);
+    assert_eq!(
+        row_str(&tr_table.rows()[0], "epistemic_verdict"),
+        Some(expected_str)
+    );
+    let (tr_verdict, tr_reasons) = tr_q.epistemic_verdict_for_trace(dp);
+    assert_eq!(tr_verdict, expected);
+
+    let reach_q = ReachabilityQuestion::new()
+        .with_start_location(start)
+        .with_headers(HeaderConstraint::ipv4().with_dst_ipv4(hs_v4(203, 0, 113, 1, 32)))
+        .with_actions(vec![FlowDisposition::Accepted]);
+    let (reach_table, reach_ledger) = reach_q.execute_with_epistemic(dp).expect("reachability");
+    assert_eq!(reach_table.len(), 1);
+    assert_eq!(reach_ledger.verdict, expected);
+    assert_eq!(
+        row_str(&reach_table.rows()[0], "epistemic_verdict"),
+        Some(expected_str)
+    );
+    tr_reasons
+}
+
 #[test]
 fn modeling_coverage_clean_configs_report_100_percent() {
-    let snap = snapshot_from_ios(&[
-        (
-            "r1",
-            concat!(
-                "hostname r1\n",
-                "interface GigabitEthernet0/0\n",
-                " ip address 192.0.2.1 255.255.255.252\n",
-                " no shutdown\n",
-                "ip route 203.0.113.0 255.255.255.0 192.0.2.2\n",
-            ),
-        ),
-        (
-            "r2",
-            concat!(
-                "hostname r2\n",
-                "interface GigabitEthernet0/0\n",
-                " ip address 192.0.2.2 255.255.255.252\n",
-                " no shutdown\n",
-                "interface Loopback0\n",
-                " ip address 203.0.113.1 255.255.255.255\n",
-            ),
-        ),
-    ]);
+    let snap = snapshot_from_ios(&[("r1", R1_CLEAN), ("r2", R2_CLEAN)]);
 
     let summary = snap.modeling_coverage();
     assert_eq!(summary.device_count, 2);
@@ -240,39 +252,11 @@ fn path_scoped_epistemic_verdict_proven_when_only_untraversed_sibling_has_unknow
     // Path r1 -> r2 is completely modeled (only benign logging on r1).
     // Untraversed sibling r3 has unmodeled routing/security/multicast residuals.
     let snap = snapshot_from_ios(&[
-        (
-            "r1",
-            concat!(
-                "hostname r1\n",
-                "logging host 192.0.2.99\n",
-                "interface GigabitEthernet0/0\n",
-                " ip address 192.0.2.1 255.255.255.252\n",
-                " no shutdown\n",
-                "ip route 203.0.113.0 255.255.255.0 192.0.2.2\n",
-            ),
-        ),
-        (
-            "r2",
-            concat!(
-                "hostname r2\n",
-                "interface GigabitEthernet0/0\n",
-                " ip address 192.0.2.2 255.255.255.252\n",
-                " no shutdown\n",
-                "interface Loopback0\n",
-                " ip address 203.0.113.1 255.255.255.255\n",
-            ),
-        ),
+        ("r1", &format!("logging host 192.0.2.99\n{R1_CLEAN}")),
+        ("r2", R2_CLEAN),
         (
             "r3",
-            concat!(
-                "hostname r3\n",
-                "ip wccp 61\n",
-                "zone-pair security IN-OUT source INSIDE destination OUTSIDE\n",
-                " service-policy type inspect INSPECT_POLICY\n",
-                "interface GigabitEthernet0/0\n",
-                " ip address 198.51.100.1 255.255.255.252\n",
-                " no shutdown\n",
-            ),
+            "hostname r3\nip wccp 61\nzone-pair security IN-OUT source INSIDE destination OUTSIDE\n service-policy type inspect INSPECT_POLICY\ninterface GigabitEthernet0/0\n ip address 198.51.100.1 255.255.255.252\n no shutdown\n",
         ),
     ]);
 
@@ -283,39 +267,10 @@ fn path_scoped_epistemic_verdict_proven_when_only_untraversed_sibling_has_unknow
     );
 
     let dp = Dataplane::from_snapshot(&snap);
-    let flow = icmp_flow(Ipv4Addr::new(192, 0, 2, 1), Ipv4Addr::new(203, 0, 113, 1));
-    let start = StartLocation::node_vrf("r1", "default");
-
-    // 1. TracerouteQuestion: path r1 -> r2 is Proven.
-    let tr_q = TracerouteQuestion::new(start.clone(), flow);
-    let (tr_table, tr_ledger) = tr_q.execute_with_epistemic(&dp);
-    assert_eq!(tr_table.len(), 1);
-    assert_eq!(tr_ledger.verdict, EpistemicVerdict::Proven);
-    assert_eq!(
-        row_str(&tr_table.rows()[0], "epistemic_verdict"),
-        Some("proven")
-    );
-    let (tr_verdict, tr_reasons) = tr_q.epistemic_verdict_for_trace(&dp);
-    assert_eq!(tr_verdict, EpistemicVerdict::Proven);
+    let tr_reasons = assert_path_tr_and_reach_epistemic(&dp, EpistemicVerdict::Proven, "proven");
     assert!(tr_reasons.is_empty());
 
-    // 2. ReachabilityQuestion: path r1 -> 203.0.113.1/32 is Proven.
-    let reach_q = ReachabilityQuestion::new()
-        .with_start_location(start)
-        .with_headers(
-            HeaderConstraint::ipv4()
-                .with_dst_ipv4(HsIpv4Prefix::new(Ipv4Addr::new(203, 0, 113, 1), 32).expect("v4")),
-        )
-        .with_actions(vec![FlowDisposition::Accepted]);
-    let (reach_table, reach_ledger) = reach_q.execute_with_epistemic(&dp).expect("reachability");
-    assert_eq!(reach_table.len(), 1);
-    assert_eq!(reach_ledger.verdict, EpistemicVerdict::Proven);
-    assert_eq!(
-        row_str(&reach_table.rows()[0], "epistemic_verdict"),
-        Some("proven")
-    );
-
-    // 3. NetworkAuditSuite: path-scoped assertions on r1 -> r2 are Proven.
+    // NetworkAuditSuite: path-scoped assertions on r1 -> r2 are Proven.
     let report = NetworkAuditSuite::new()
         .assert_network_can_reach(
             "r1_reaches_r2_loopback",
@@ -338,79 +293,27 @@ fn path_scoped_epistemic_verdict_proven_when_only_untraversed_sibling_has_unknow
 fn path_scoped_epistemic_verdict_downgrades_to_conditional_when_traversed_device_has_unknowns() {
     // Traversed device r2 has an unmodeled security zone-pair / routing residual.
     let snap = snapshot_from_ios(&[
-        (
-            "r1",
-            concat!(
-                "hostname r1\n",
-                "interface GigabitEthernet0/0\n",
-                " ip address 192.0.2.1 255.255.255.252\n",
-                " no shutdown\n",
-                "ip route 203.0.113.0 255.255.255.0 192.0.2.2\n",
-            ),
-        ),
+        ("r1", R1_CLEAN),
         (
             "r2",
-            concat!(
-                "hostname r2\n",
-                "router bgp 65002\n",
-                " bgp bestpath as-path multipath-relax\n",
-                "interface GigabitEthernet0/0\n",
-                " ip address 192.0.2.2 255.255.255.252\n",
-                " shape average 100000000\n",
-                " no shutdown\n",
-                "interface Loopback0\n",
-                " ip address 203.0.113.1 255.255.255.255\n",
-            ),
+            "hostname r2\nrouter bgp 65002\n bgp bestpath as-path multipath-relax\ninterface GigabitEthernet0/0\n ip address 192.0.2.2 255.255.255.252\n shape average 100000000\n no shutdown\ninterface Loopback0\n ip address 203.0.113.1 255.255.255.255\n",
         ),
         (
             "r3",
-            concat!(
-                "hostname r3\n",
-                "interface GigabitEthernet0/0\n",
-                " ip address 198.51.100.1 255.255.255.252\n",
-                " no shutdown\n",
-            ),
+            "hostname r3\ninterface GigabitEthernet0/0\n ip address 198.51.100.1 255.255.255.252\n no shutdown\n",
         ),
     ]);
 
     let dp = Dataplane::from_snapshot(&snap);
-    let flow = icmp_flow(Ipv4Addr::new(192, 0, 2, 1), Ipv4Addr::new(203, 0, 113, 1));
-    let start = StartLocation::node_vrf("r1", "default");
-
-    // 1. TracerouteQuestion downgrades to Conditional because r2 is traversed.
-    let tr_q = TracerouteQuestion::new(start.clone(), flow);
-    let (tr_table, tr_ledger) = tr_q.execute_with_epistemic(&dp);
-    assert_eq!(tr_table.len(), 1);
-    assert_eq!(tr_ledger.verdict, EpistemicVerdict::Conditional);
-    assert_eq!(
-        row_str(&tr_table.rows()[0], "epistemic_verdict"),
-        Some("conditional")
-    );
-    let (tr_verdict, tr_reasons) = tr_q.epistemic_verdict_for_trace(&dp);
-    assert_eq!(tr_verdict, EpistemicVerdict::Conditional);
+    let tr_reasons =
+        assert_path_tr_and_reach_epistemic(&dp, EpistemicVerdict::Conditional, "conditional");
     assert!(
         tr_reasons.iter().any(|r| r.contains("r2")),
-        "expected reason mentioning r2, got {tr_reasons:?}"
+        "{tr_reasons:?}"
     );
 
-    // 2. ReachabilityQuestion downgrades to Conditional on the traversed path.
-    let reach_q = ReachabilityQuestion::new()
-        .with_start_location(start)
-        .with_headers(
-            HeaderConstraint::ipv4()
-                .with_dst_ipv4(HsIpv4Prefix::new(Ipv4Addr::new(203, 0, 113, 1), 32).expect("v4")),
-        )
-        .with_actions(vec![FlowDisposition::Accepted]);
-    let (reach_table, reach_ledger) = reach_q.execute_with_epistemic(&dp).expect("reachability");
-    assert_eq!(reach_table.len(), 1);
-    assert_eq!(reach_ledger.verdict, EpistemicVerdict::Conditional);
-    assert_eq!(
-        row_str(&reach_table.rows()[0], "epistemic_verdict"),
-        Some("conditional")
-    );
-
-    // 3. NetworkAuditSuite downgrades finding and report to Conditional, while
-    //    an unrelated assertion scoped only to clean devices remains Proven.
+    // NetworkAuditSuite downgrades finding and report to Conditional, while
+    // an unrelated assertion scoped only to clean devices remains Proven.
     let report = NetworkAuditSuite::new()
         .assert_network_can_reach(
             "r1_reaches_r2_loopback",
@@ -431,19 +334,22 @@ fn path_scoped_epistemic_verdict_downgrades_to_conditional_when_traversed_device
     assert_eq!(
         report
             .finding("r1_reaches_r2_loopback")
-            .expect("finding")
+            .expect("f")
             .epistemic_verdict,
         EpistemicVerdict::Conditional
     );
     assert_eq!(
         report
             .finding("r3_isolated_from_r1")
-            .expect("finding")
+            .expect("f")
             .epistemic_verdict,
         EpistemicVerdict::Proven
     );
     assert_eq!(report.epistemic_verdict, EpistemicVerdict::Conditional);
-
-    let json = report.to_json().expect("report json");
-    assert!(json.contains("\"epistemic_verdict\": \"conditional\""));
+    assert!(
+        report
+            .to_json()
+            .expect("report json")
+            .contains("\"epistemic_verdict\": \"conditional\"")
+    );
 }
