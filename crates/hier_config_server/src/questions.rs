@@ -3,6 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
+use std::sync::Arc;
 
 use hier_config_dataplane::evpn::{
     verify_vxlan_underlay_reachability, verify_vxlan_underlay_reachability_with_inner_mtu,
@@ -755,8 +756,58 @@ fn execute_reachability_with_globbing(
     Ok(merge_answer_tables("reachability", tables))
 }
 
+const MAX_SCOPED_QUESTION_DEVICES: usize = 60;
+
+fn lazy_inventory_answer_table(dataset: &LoadedDataset, q: &str) -> Option<AnswerTable> {
+    let summaries = dataset.lazy_device_summaries();
+    match q {
+        "node_properties" | "file_parse_status" | "vi_conversion_status" => {
+            let cols = vec![
+                AnswerColumn::new("node", AnswerColumnType::String),
+                AnswerColumn::new("platform", AnswerColumnType::String),
+                AnswerColumn::new("site", AnswerColumnType::String),
+                AnswerColumn::new("role", AnswerColumnType::String),
+                AnswerColumn::new("status", AnswerColumnType::String),
+            ];
+            let rows = summaries
+                .into_iter()
+                .map(|s| {
+                    AnswerRow::new()
+                        .with_value("node", s.id)
+                        .with_value(
+                            "platform",
+                            s.platform.unwrap_or_else(|| "Generic".to_string()),
+                        )
+                        .with_value("site", s.site)
+                        .with_value("role", s.role)
+                        .with_value("status", "LAZY_DISCOVERED")
+                })
+                .collect();
+            Some(AnswerTable::new(q, cols).with_rows(rows))
+        }
+        "fleet_unknowns_summary" => {
+            let stats = dataset.lazy_stats();
+            let cols = vec![
+                AnswerColumn::new("total_devices", AnswerColumnType::Integer),
+                AnswerColumn::new("hydrated_devices", AnswerColumnType::Integer),
+                AnswerColumn::new("mode", AnswerColumnType::String),
+            ];
+            let row = AnswerRow::new()
+                .with_value("total_devices", stats.total_devices as u64)
+                .with_value("hydrated_devices", stats.hydrated_devices as u64)
+                .with_value("mode", "lazy_overview");
+            Some(AnswerTable::new(q, cols).with_rows(vec![row]))
+        }
+        _ => None,
+    }
+}
+
 /// Dispatches ANY supported verification question against `dataset` with full
 /// `NodeSpecifier` glob expansion and cached snapshot/dataplane reuse.
+///
+/// For large lazy file-backed fleets (`> 120` devices), node-filtered queries hydrate
+/// **only** the matched devices (capped at 60), inventory questions return zero-hydration
+/// metadata tables, and unscoped dataplane queries return fast actionable guidance.
 ///
 /// # Errors
 ///
@@ -769,14 +820,49 @@ pub fn dispatch_question(
     params: &Value,
 ) -> Result<AnswerTable, ServerError> {
     let q = question.trim().to_ascii_lowercase();
-    let snapshot = dataset.snapshot()?;
 
-    // Combine top-level `req.nodes` and `params.nodes`, expanding globs / NodeSpecifiers.
+    // Combine top-level `req.nodes` and `params.nodes` before touching full-fleet hydration.
     let raw_nodes = if req_nodes.is_empty() {
         param_str_list(params, "nodes")
     } else {
         req_nodes.to_vec()
     };
+
+    let mut scope_candidates = raw_nodes.clone();
+    if scope_candidates.is_empty() {
+        for key in ["node", "start_node", "start"] {
+            if let Some(n) = param_str(params, key).filter(|s| !s.trim().is_empty()) {
+                scope_candidates.push(n.to_string());
+            }
+        }
+        scope_candidates.extend(param_str_list(params, "src_nodes"));
+    }
+
+    let mut is_scoped_lazy = false;
+    let snapshot: Arc<NetworkSnapshot> = if dataset.is_large_lazy_fleet() {
+        if scope_candidates.is_empty() {
+            if let Some(tbl) = lazy_inventory_answer_table(dataset, &q) {
+                return Ok(tbl);
+            }
+            return Err(ServerError::BadRequest(format!(
+                "snapshot '{}' has {} lazy devices; provide a node filter (e.g. 'site01-*' or a hostname, max {} devices) to run '{}' without hydrating the full fleet",
+                dataset.id,
+                dataset.device_count(),
+                MAX_SCOPED_QUESTION_DEVICES,
+                q
+            )));
+        }
+        let mut matched = dataset.match_device_names(&scope_candidates);
+        if matched.is_empty() {
+            return Ok(AnswerTable::new(&q, Vec::new()));
+        }
+        matched.truncate(MAX_SCOPED_QUESTION_DEVICES);
+        is_scoped_lazy = true;
+        Arc::new(dataset.build_scoped_snapshot(&matched)?)
+    } else {
+        dataset.snapshot()?
+    };
+
     let nodes = expand_node_patterns(&snapshot, &raw_nodes);
     let vrfs = param_str_list(params, "vrfs");
     let vnis: Vec<u32> = param_int_list(params, "vnis");
@@ -1145,7 +1231,11 @@ pub fn dispatch_question(
     }
 
     // Dataplane-backed questions
-    let dataplane = dataset.dataplane()?;
+    let dataplane: Arc<Dataplane> = if is_scoped_lazy {
+        Arc::new(Dataplane::from_snapshot(&snapshot))
+    } else {
+        dataset.dataplane()?
+    };
     macro_rules! dp_with_vips {
         ($ty:ident) => {{
             let mut rq = $ty::new();

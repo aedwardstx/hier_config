@@ -15,6 +15,11 @@ use crate::state::{AssertionItem, NEUTRAL_DOMAINS, StudioQuery};
 
 const UI_PAGE_SIZE: usize = 100;
 const LARGE_FLEET_UI_THRESHOLD: usize = 200;
+const MAX_SSR_CLI_LINES: usize = 2_000;
+const MAX_SSR_HEALTH_COHORTS: usize = 50;
+const MAX_SSR_HEALTH_MEMBERS_PER_COHORT: usize = 20;
+const MAX_SSR_HEALTH_SNOWFLAKES: usize = 50;
+const MAX_SSR_JSON_PREVIEW_BYTES: usize = 16 * 1024;
 
 fn format_count(n: usize) -> String {
     let raw = n.to_string();
@@ -94,6 +99,14 @@ pub struct StudioPageData {
 }
 
 pub(crate) fn extract_table_cells(table: &serde_json::Value) -> (Vec<String>, Vec<Vec<String>>) {
+    let (cols, rows, _) = extract_table_cells_limited(table, None);
+    (cols, rows)
+}
+
+fn extract_table_cells_limited(
+    table: &serde_json::Value,
+    limit: Option<usize>,
+) -> (Vec<String>, Vec<Vec<String>>, usize) {
     let cols: Vec<String> = table
         .get("columns")
         .and_then(serde_json::Value::as_array)
@@ -103,25 +116,28 @@ pub(crate) fn extract_table_cells(table: &serde_json::Value) -> (Vec<String>, Ve
                 .map(ToString::to_string)
                 .collect()
         });
-    let rows = table
+    let raw_rows = table
         .get("rows")
         .and_then(serde_json::Value::as_array)
-        .map_or_default(|arr| {
-            arr.iter()
-                .map(|row| {
-                    let obj = row.get("values").unwrap_or(row);
-                    cols.iter()
-                        .map(|c| {
-                            obj.get(c).map_or_else(String::new, |v| {
-                                v.as_str()
-                                    .map_or_else(|| v.to_string(), ToString::to_string)
-                            })
-                        })
-                        .collect()
+        .map_or_default(Vec::as_slice);
+    let total_rows = raw_rows.len();
+    let take_n = limit.map_or(total_rows, |l| l.min(total_rows));
+    let rows = raw_rows
+        .iter()
+        .take(take_n)
+        .map(|row| {
+            let obj = row.get("values").unwrap_or(row);
+            cols.iter()
+                .map(|c| {
+                    obj.get(c).map_or_else(String::new, |v| {
+                        v.as_str()
+                            .map_or_else(|| v.to_string(), ToString::to_string)
+                    })
                 })
                 .collect()
-        });
-    (cols, rows)
+        })
+        .collect();
+    (cols, rows, total_rows)
 }
 
 fn json_str<'a>(obj: &'a serde_json::Value, key: &str, default: &'a str) -> &'a str {
@@ -132,6 +148,22 @@ fn json_str<'a>(obj: &'a serde_json::Value, key: &str, default: &'a str) -> &'a 
 
 fn json_pretty(val: &impl serde::Serialize, fallback: &str) -> String {
     serde_json::to_string_pretty(val).unwrap_or_else(|_| fallback.to_string())
+}
+
+fn json_pretty_bounded(val: &impl serde::Serialize, fallback: &str, max_bytes: usize) -> String {
+    let raw = json_pretty(val, fallback);
+    if raw.len() <= max_bytes {
+        return raw;
+    }
+    let mut cut = max_bytes;
+    while cut > 0 && !raw.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    format!(
+        "{}\n… (truncated {} bytes; query REST API for full JSON)",
+        &raw[..cut],
+        raw.len().saturating_sub(cut)
+    )
 }
 
 fn json_str_vec(obj: &serde_json::Value, key: &str) -> Vec<String> {
@@ -1112,7 +1144,22 @@ fn render_explorer_section(data: &StudioPageData) -> impl IntoView {
                     </div>
                 </div>
                 <pre class="cli-viewer" id="cli-raw-block">
-                    {cli_lines.into_iter().enumerate().map(|(i, l)| render_cli_line_view(i, &l)).collect_view()}
+                    {
+                        let total_cli = cli_lines.len();
+                        let clipped = total_cli > MAX_SSR_CLI_LINES;
+                        view! {
+                            {cli_lines.into_iter().take(MAX_SSR_CLI_LINES).enumerate().map(|(i, l)| render_cli_line_view(i, &l)).collect_view()}
+                            {if clipped {
+                                Some(view! {
+                                    <div class="cli-line muted">
+                                        {format!("… {} additional CLI line(s) truncated in SSR view", total_cli - MAX_SSR_CLI_LINES)}
+                                    </div>
+                                })
+                            } else {
+                                None
+                            }}
+                        }
+                    }
                 </pre>
             </div>
 
@@ -1170,14 +1217,15 @@ fn render_workbench_section(data: &StudioPageData) -> impl IntoView {
     let csv_href =
         format!("/ui/export.csv?snapshot={snap_id}&question={active_q}&node_filter={node_filter}");
 
-    let (columns, rows, verdict_str) = extract_answer_table(data.question_result.as_ref());
+    let (columns, rows, total_rows, verdict_str) =
+        extract_answer_table(data.question_result.as_ref());
     let verdict_cls = verdict_pill_class(&verdict_str);
 
     view! {
         <div class="card">
             <div class="card-header">
                 <h2>"Schema-Driven Question Workbench"</h2>
-                <span class=verdict_cls>{format!("Verdict: {verdict_str} · {} rows", rows.len())}</span>
+                <span class=verdict_cls>{format!("Verdict: {verdict_str} · {total_rows} rows")}</span>
             </div>
             <form method="get" action="/" style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
                 <input type="hidden" name="snapshot" value=snap_id.clone()/>
@@ -1261,12 +1309,12 @@ fn render_workbench_section(data: &StudioPageData) -> impl IntoView {
 
 fn extract_answer_table(
     resp: Option<&QuestionResponse>,
-) -> (Vec<String>, Vec<Vec<String>>, String) {
+) -> (Vec<String>, Vec<Vec<String>>, usize, String) {
     let Some(r) = resp else {
-        return (Vec::new(), Vec::new(), "proven".to_string());
+        return (Vec::new(), Vec::new(), 0, "proven".to_string());
     };
-    let (cols, rows) = extract_table_cells(&r.table);
-    (cols, rows, r.epistemic_verdict.clone())
+    let (cols, rows, total_rows) = extract_table_cells_limited(&r.table, Some(250));
+    (cols, rows, total_rows, r.epistemic_verdict.clone())
 }
 
 #[allow(clippy::too_many_lines)]
@@ -1297,12 +1345,37 @@ fn render_health_section(data: &StudioPageData) -> impl IntoView {
         .active_snapshot
         .as_ref()
         .map_or_else(String::new, |s| s.id.clone());
-    let cohorts_json = json_pretty(&health.symmetry, "{}");
-    let resiliency_json = json_pretty(&health.resiliency_issues, "[]");
-    let cp_json = json_pretty(&health.control_plane_findings, "[]");
+    let is_lazy_overview = health
+        .symmetry
+        .get("mode")
+        .and_then(serde_json::Value::as_str)
+        == Some("lazy_overview");
+    let cohorts_json = json_pretty_bounded(&health.symmetry, "{}", MAX_SSR_JSON_PREVIEW_BYTES);
+    let resiliency_json =
+        json_pretty_bounded(&health.resiliency_issues, "[]", MAX_SSR_JSON_PREVIEW_BYTES);
+    let cp_json = json_pretty_bounded(
+        &health.control_plane_findings,
+        "[]",
+        MAX_SSR_JSON_PREVIEW_BYTES,
+    );
     let folded_canvas_href = format!("/?snapshot={snap_id}&tab=topology&fold=true");
 
     view! {
+        {if is_lazy_overview {
+            Some(view! {
+                <div class="epistemic-banner" data-testid="health-lazy-banner" style="margin-bottom:12px;">
+                    <strong style="font-size:13px;">"Large-Fleet Lazy Health Overview"</strong>
+                    <div class="muted" style="font-size:12px;margin-top:2px;">
+                        {format!(
+                            "Showing zero-hydration site/role cohorts across {} devices without running full-fleet control-plane convergence. Expand a cohort on the Topology Canvas or run a node-scoped query to inspect per-device findings.",
+                            format_count(total_devices)
+                        )}
+                    </div>
+                </div>
+            })
+        } else {
+            None
+        }}
         <div class="grid-kpi" data-testid="fleet-kpi-grid">
             {kpi_card("Fleet Devices", total_devices.to_string(), "Active snapshot inventory", None, "")}
             {kpi_card("Symmetry Cohorts", cohort_count.to_string(), "Isomorphic site groups", None, "color:var(--accent);")}
@@ -1320,11 +1393,17 @@ fn render_health_section(data: &StudioPageData) -> impl IntoView {
                         <a class="btn btn-ghost btn-sm" href=folded_canvas_href>"Open Folded Canvas"</a>
                     </div>
                 </div>
-                {cohorts_raw.iter().map(|c| {
+                {cohorts_raw.iter().take(MAX_SSR_HEALTH_COHORTS).map(|c| {
                     let cid = json_str(c, "cohort_id", "cohort").to_string();
                     let canon = json_str(c, "canonical_site", &cid).to_string();
                     let members = json_str_vec(c, "members");
-                    let count = members.len();
+                    let count = c
+                        .get("member_count")
+                        .and_then(serde_json::Value::as_u64)
+                        .and_then(|v| usize::try_from(v).ok())
+                        .unwrap_or(members.len());
+                    let shown = members.len().min(MAX_SSR_HEALTH_MEMBERS_PER_COHORT);
+                    let remaining = count.saturating_sub(shown);
                     view! {
                         <div class="cohort-card">
                             <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;">
@@ -1332,12 +1411,17 @@ fn render_health_section(data: &StudioPageData) -> impl IntoView {
                                 <span class="pill pill-accent mono">{format!("×{count}")}</span>
                             </div>
                             <div style="display:flex;flex-wrap:wrap;gap:5px;">
-                                {members.into_iter().map(|m| view! { <span class="pill mono">{m}</span> }).collect_view()}
+                                {members.into_iter().take(MAX_SSR_HEALTH_MEMBERS_PER_COHORT).map(|m| view! { <span class="pill mono">{m}</span> }).collect_view()}
+                                {if remaining > 0 {
+                                    Some(view! { <span class="pill muted mono">{format!("+{remaining} more")}</span> })
+                                } else {
+                                    None
+                                }}
                             </div>
                         </div>
                     }
                 }).collect_view()}
-                {snowflakes_raw.iter().map(|sf| {
+                {snowflakes_raw.iter().take(MAX_SSR_HEALTH_SNOWFLAKES).map(|sf| {
                     let site = json_str(sf, "site", "unknown").to_string();
                     let missing = json_str_vec(sf, "missing_features");
                     let extra = json_str_vec(sf, "extra_features");

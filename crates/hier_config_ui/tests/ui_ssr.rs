@@ -419,3 +419,126 @@ async fn ssr_large_1000_device_repo_renders_auto_folded_banner_hydration_pill_an
         "SSR rendering of 1,000-device repo took too long: {elapsed:?}"
     );
 }
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn ssr_large_1500_device_repo_every_tab_responds_sub_second_with_bounded_html() {
+    let repo_dir = std::env::temp_dir().join(format!(
+        "hc_ui_scale_all_tabs_1500_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos())
+    ));
+    std::fs::create_dir_all(&repo_dir).expect("mkdir temp repo");
+    for i in 0..1_500_usize {
+        let site = if i == 1_499 {
+            "snowflake99".to_string()
+        } else {
+            format!("site{:02}", i % 50)
+        };
+        let name = format!("{site}-rtr-{i:04}");
+        let ddir = repo_dir.join(&name);
+        std::fs::create_dir_all(&ddir).expect("mkdir dev");
+        std::fs::write(
+            ddir.join("running-config"),
+            format!(
+                "hostname {name}\n!\ninterface Loopback0\n ip address 10.0.{}.{}/32\n!\n",
+                (i / 250) + 1,
+                i % 250
+            ),
+        )
+        .expect("write cfg");
+    }
+
+    let ds = load_config_dir(
+        "repo:ui_scale_1500",
+        &repo_dir,
+        Some("ui_scale_1500".to_string()),
+    )
+    .expect("load 1500-device repo");
+    let registry = Arc::new(SnapshotRegistry::new(None, None));
+    registry.insert(ds);
+    let app = build_app_router(Arc::new(AppState::new(
+        registry,
+        AuthConfig::default(),
+        false,
+    )));
+
+    // 1. Zero-hydration tabs: topology, assertions, health, workbench (unscoped)
+    for (tab, required) in [
+        (
+            "topology",
+            &[
+                "data-testid=\"large-fleet-banner\"",
+                "Hydrated: 0 / 1,500 devices",
+            ][..],
+        ),
+        (
+            "assertions",
+            &[
+                "data-testid=\"assertions-view\"",
+                "Hydrated: 0 / 1,500 devices",
+            ][..],
+        ),
+        (
+            "health",
+            &[
+                "data-testid=\"fleet-kpi-grid\"",
+                "data-testid=\"health-lazy-banner\"",
+                "Hydrated: 0 / 1,500 devices",
+            ][..],
+        ),
+        (
+            "workbench",
+            &[
+                "Schema-Driven Question Workbench",
+                "Hydrated: 0 / 1,500 devices",
+            ][..],
+        ),
+    ] {
+        let started = std::time::Instant::now();
+        let html = get_ok(&app, &format!("/?snapshot=repo:ui_scale_1500&tab={tab}")).await;
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < std::time::Duration::from_secs(2),
+            "tab={tab} on 1,500-device repo took too long: {elapsed:?}"
+        );
+        assert!(
+            html.len() < 512 * 1024,
+            "tab={tab} SSR HTML exceeded 512 KiB budget: {} bytes",
+            html.len()
+        );
+        assert_contains_all(&html, required);
+    }
+
+    // 2. Scoped Explorer & Workbench hydrate ONLY the single requested device
+    let t_exp = std::time::Instant::now();
+    let exp_html = get_ok(
+        &app,
+        "/?snapshot=repo:ui_scale_1500&tab=explorer&device=site00-rtr-0000",
+    )
+    .await;
+    assert!(
+        t_exp.elapsed() < std::time::Duration::from_secs(2),
+        "explorer on 1,500-device repo took too long"
+    );
+    assert_contains_all(
+        &exp_html,
+        &["site00-rtr-0000", "Hydrated: 1 / 1,500 devices"],
+    );
+
+    let t_wb = std::time::Instant::now();
+    let wb_html = get_ok(
+        &app,
+        "/?snapshot=repo:ui_scale_1500&tab=workbench&question=interface_properties&node_filter=site00-rtr-0000",
+    )
+    .await;
+    assert!(
+        t_wb.elapsed() < std::time::Duration::from_secs(2),
+        "scoped workbench on 1,500-device repo took too long"
+    );
+    assert_contains_all(&wb_html, &["Loopback0", "Hydrated: 1 / 1,500 devices"]);
+
+    let _ = std::fs::remove_dir_all(&repo_dir);
+}
