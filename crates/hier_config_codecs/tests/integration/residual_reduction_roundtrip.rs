@@ -1332,3 +1332,247 @@ set security ike gateway gw1 pre-shared-key ascii-text TopSecretKey123
         "secret-bearing Junos line must stay in Ring 3 residual, never Ring 2"
     );
 }
+
+#[test]
+fn ios_c85_tunnel_static_vrf_bgp_community_and_ip_sla_roundtrip() {
+    let raw = "\
+hostname ios-edge-c85-syn
+ip bgp-community new-format
+vrf definition EDGE1
+ rd 65001:100
+vrf definition MGMT
+ rd 65001:999
+interface Tunnel1
+ description Uplink_Edge_1
+ vrf forwarding EDGE1
+ ip flow monitor NetFlowMon input
+ ip flow monitor NetFlowMon output
+ ip address 10.255.1.2 255.255.255.252
+ ip mtu 1476
+ ip tcp adjust-mss 1436
+ shutdown
+ ntp disable
+ keepalive 5 3
+ tunnel source TenGigabitEthernet0/0/2
+ tunnel destination 198.51.100.10
+ tunnel path-mtu-discovery
+ tunnel vrf EDGE1
+ip route vrf MGMT 0.0.0.0 0.0.0.0 192.0.2.1 name oob_gw
+ip route vrf EDGE1 203.0.113.0 255.255.255.0 Null0 name blackhole_blk
+ip route vrf EDGE1 198.51.100.10 255.255.255.255 TenGigabitEthernet0/0/2 198.51.100.1 name tun_underlay
+ipv6 route vrf EDGE1 2001:db8:cafe::/48 2001:db8:1::1 name v6_edge_rt
+ip sla 1
+ icmp-echo 198.51.100.10 source-interface TenGigabitEthernet0/0/2
+  vrf EDGE1
+  tag EDGE-SLA-1
+  threshold 300
+  timeout 500
+  frequency 1
+ip sla schedule 1 life forever start-time now
+ip sla 100
+ip sla responder
+";
+    let lowered = assert_zero_residual_and_lossless(Platform::CiscoIos, raw);
+    let tun1 = &lowered.neutral.interfaces["Tunnel1"];
+    assert_eq!(
+        tun1.tunnel.as_ref().and_then(|t| t.destination_ip),
+        Some("198.51.100.10".parse().expect("ip"))
+    );
+    let ext_data = lowered.vendor_ext.as_ref().expect("vendor_ext").data();
+    let tun_kv = &ext_data.interface_extra_kv["Tunnel1"];
+    assert_eq!(
+        tun_kv.get("tunnel source").map(String::as_str),
+        Some("TenGigabitEthernet0/0/2")
+    );
+    assert_eq!(tun_kv.get("tunnel vrf").map(String::as_str), Some("EDGE1"));
+    assert_eq!(tun_kv.get("ip mtu").map(String::as_str), Some("1476"));
+    assert_eq!(
+        tun_kv.get("ip tcp adjust-mss").map(String::as_str),
+        Some("1436")
+    );
+    assert_eq!(tun_kv.get("keepalive").map(String::as_str), Some("5 3"));
+    let tun_flags = &ext_data.interface_extra_flags["Tunnel1"];
+    assert!(tun_flags.contains("tunnel path-mtu-discovery"));
+    assert!(tun_flags.contains("ntp disable"));
+    assert!(tun_flags.contains("ip flow monitor NetFlowMon input"));
+    assert!(tun_flags.contains("ip flow monitor NetFlowMon output"));
+
+    assert_eq!(lowered.neutral.routing.static_routes.len(), 4);
+    assert!(
+        ext_data
+            .features
+            .contains("cmd:ip bgp-community new-format")
+    );
+    assert!(ext_data.stanzas.contains_key("ip sla 1"));
+    assert!(
+        ext_data
+            .features
+            .contains("cmd:ip sla schedule 1 life forever start-time now")
+    );
+    assert!(ext_data.features.contains("cmd:ip sla 100"));
+    assert!(ext_data.features.contains("cmd:ip sla responder"));
+
+    let rendered = hier_config_codecs::render_tree(
+        &lowered,
+        Platform::CiscoIos,
+        hier_config_ir::RenderMode::Strict,
+    )
+    .expect("render strict");
+    let lines = rendered.tree.lines(rendered.tree.root, false);
+    assert!(
+        lines
+            .iter()
+            .any(|l| l == "ip route vrf MGMT 0.0.0.0 0.0.0.0 192.0.2.1 name oob_gw")
+    );
+    assert!(
+        lines
+            .iter()
+            .any(|l| l == "ipv6 route vrf EDGE1 2001:db8:cafe::/48 2001:db8:1::1 name v6_edge_rt")
+    );
+}
+
+#[test]
+fn ios_c85_extended_acl_remarks_preserve_exact_ordering() {
+    let raw = "\
+hostname ios-acl-remark-syn
+ip access-list extended EDGE_IN
+ 10 remark block snmp discovery
+ 10 permit udp host 192.0.2.10 198.51.100.0 0.0.0.255 eq 161
+ 20 remark mid-acl comment A
+ 25 remark mid-acl comment B
+ 30 deny udp any any eq 161
+ 40 permit ip any any
+ 50 remark trailing remark after last rule
+";
+    let lowered = assert_zero_residual_and_lossless(Platform::CiscoIos, raw);
+    let rendered = hier_config_codecs::render_tree(
+        &lowered,
+        Platform::CiscoIos,
+        hier_config_ir::RenderMode::Strict,
+    )
+    .expect("render strict");
+    let acl_id = rendered
+        .tree
+        .get_child_by_text(rendered.tree.root, "ip access-list extended EDGE_IN")
+        .expect("EDGE_IN ACL header");
+    let acl_children: Vec<&str> = rendered.tree.arena[acl_id]
+        .children
+        .iter()
+        .map(|cid| rendered.tree.arena[cid].text.as_ref())
+        .collect();
+    assert_eq!(
+        acl_children,
+        vec![
+            "10 remark block snmp discovery",
+            "10 permit udp host 192.0.2.10 198.51.100.0 0.0.0.255 eq 161",
+            "20 remark mid-acl comment A",
+            "25 remark mid-acl comment B",
+            "30 deny udp any any eq 161",
+            "40 permit ip any any",
+            "50 remark trailing remark after last rule",
+        ]
+    );
+
+    let mut tree = hier_config_core::Tree::for_platform(Platform::CiscoIos);
+    let unnum_acl = tree
+        .add_child(
+            tree.root,
+            "ip access-list extended UNNUM_REMARK",
+            false,
+            false,
+        )
+        .expect("acl");
+    tree.add_child(unnum_acl, "remark header comment", false, false)
+        .expect("r0");
+    tree.add_child(unnum_acl, "10 permit ip any any", false, false)
+        .expect("p1");
+    tree.add_child(unnum_acl, "remark footer comment", false, false)
+        .expect("r1");
+    let unnum_lowered = hier_config_codecs::lower_tree(&tree).expect("lower unnum");
+    assert!(unnum_lowered.residual.is_empty());
+    let unnum_rendered = hier_config_codecs::render_tree(
+        &unnum_lowered,
+        Platform::CiscoIos,
+        hier_config_ir::RenderMode::Strict,
+    )
+    .expect("render unnum");
+    let unnum_id = unnum_rendered
+        .tree
+        .get_child_by_text(
+            unnum_rendered.tree.root,
+            "ip access-list extended UNNUM_REMARK",
+        )
+        .expect("unnum acl");
+    let unnum_children: Vec<&str> = unnum_rendered.tree.arena[unnum_id]
+        .children
+        .iter()
+        .map(|cid| unnum_rendered.tree.arena[cid].text.as_ref())
+        .collect();
+    assert_eq!(
+        unnum_children,
+        vec![
+            "remark header comment",
+            "10 permit ip any any",
+            "remark footer comment",
+        ]
+    );
+}
+
+#[test]
+fn ios_c85_tacacs_server_and_source_interface_secret_redaction() {
+    let raw = "\
+hostname ios-tacacs-syn
+ip tacacs source-interface GigabitEthernet0 vrf MGMT
+tacacs server TAC_PRIMARY
+ address ipv4 192.0.2.50
+ port 49
+ key 7 SYNTH_TACACS_SECRET_7
+ timeout 60
+tacacs server TAC_V6
+ address ipv6 2001:db8::50
+ key SYNTH_PLAIN_KEY
+";
+    let lowered = assert_zero_residual_and_lossless(Platform::CiscoIos, raw);
+    let ext_data = lowered.vendor_ext.as_ref().expect("vendor_ext").data();
+    assert!(
+        ext_data
+            .features
+            .contains("cmd:ip tacacs source-interface GigabitEthernet0 vrf MGMT")
+    );
+
+    let mgmt = lowered.neutral.management.as_deref().expect("management");
+    let tac_primary = &mgmt.aaa.server_groups["tacacs-server:TAC_PRIMARY"];
+    assert_eq!(tac_primary.servers[0].host, "192.0.2.50");
+    assert_eq!(tac_primary.servers[0].port, Some(49));
+    assert_eq!(tac_primary.servers[0].timeout_secs, Some(60));
+    assert_eq!(tac_primary.servers[0].key_type.as_deref(), Some("7"));
+    assert_eq!(
+        tac_primary.servers[0]
+            .key
+            .as_ref()
+            .map(hier_config_ir::SecretValue::reveal),
+        Some("SYNTH_TACACS_SECRET_7")
+    );
+    let tac_v6 = &mgmt.aaa.server_groups["tacacs-server:TAC_V6"];
+    assert_eq!(tac_v6.servers[0].host, "2001:db8::50");
+    assert_eq!(
+        tac_v6.servers[0]
+            .key
+            .as_ref()
+            .map(hier_config_ir::SecretValue::reveal),
+        Some("SYNTH_PLAIN_KEY")
+    );
+
+    let full_json = serde_json::to_string(&lowered).expect("serialize full ndc");
+    assert!(
+        !full_json.contains("SYNTH_TACACS_SECRET_7") && !full_json.contains("SYNTH_PLAIN_KEY"),
+        "TACACS keys must be redacted by SecretValue in serialized IR JSON"
+    );
+    let ext_json = serde_json::to_string(&lowered.vendor_ext).expect("serialize vendor_ext");
+    assert!(
+        !ext_json.contains("SYNTH_TACACS_SECRET_7")
+            && !ext_json.contains("SYNTH_PLAIN_KEY")
+            && !ext_json.contains("tacacs server"),
+        "TACACS server secrets must NEVER enter Ring 2 VendorExtension"
+    );
+}

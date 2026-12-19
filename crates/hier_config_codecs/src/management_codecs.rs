@@ -1355,6 +1355,52 @@ fn lower_cisco_branch_stanza(
         });
     }
 
+    // 2b. `tacacs server <name>` (IOS / IOS-XE named TACACS+ server stanza)
+    if tokens.len() == 3 && ci(tokens, &["tacacs", "server"]) {
+        let srv_name = tokens[2];
+        let gkey = format!("tacacs-server:{srv_name}");
+        let mut member = AaaGroupMember::default();
+        let ok = ctx.walk(tree, top_id, |_, _, _, ctoks| {
+            if ctoks.len() >= 3
+                && ieq(ctoks[0], "address")
+                && (ieq(ctoks[1], "ipv4") || ieq(ctoks[1], "ipv6"))
+            {
+                member.host = ctoks[2].to_string();
+            } else if ctoks.len() >= 2 && ieq(ctoks[0], "key") {
+                if ctoks.len() >= 3 && (is_secret_type_tok(ctoks[1], false) || ctoks[1] == "6") {
+                    member.key_type = Some(ctoks[1].to_string());
+                    member.key = Some(SecretValue::new(strip_quotes(&ctoks[2..].join(" "))));
+                } else {
+                    member.key = Some(SecretValue::new(strip_quotes(&ctoks[1..].join(" "))));
+                }
+            } else if ctoks.len() == 2 && ieq(ctoks[0], "timeout") {
+                let Ok(t) = ctoks[1].parse::<u32>() else {
+                    return false;
+                };
+                member.timeout_secs = Some(t);
+            } else if ctoks.len() == 2 && ieq(ctoks[0], "port") {
+                let Ok(p) = ctoks[1].parse::<u16>() else {
+                    return false;
+                };
+                member.port = Some(p);
+            } else {
+                return false;
+            }
+            true
+        });
+        if ok
+            || !member.host.is_empty()
+            || member.key.is_some()
+            || member.timeout_secs.is_some()
+            || member.port.is_some()
+        {
+            let grp = ctx.aaa_group(&gkey, AaaGroupProtocol::TacacsPlus);
+            grp.servers.clear();
+            grp.servers.push(member);
+        }
+        return ok;
+    }
+
     // 3. `control-plane` (CoPP)
     if ieq(line, "control-plane") {
         return ctx.walk(tree, top_id, |ctx, _, ctext, ctoks| {
@@ -1802,7 +1848,27 @@ fn emit_cisco_style_management(
             AaaGroupProtocol::Radius => "radius",
             AaaGroupProtocol::Ldap => "ldap",
         };
-        if grp.name == "tacacs+" || grp.name == "radius" {
+        if let Some(srv_name) = grp.name.strip_prefix("tacacs-server:") {
+            let sid = rf!(em, "tacacs server {srv_name}");
+            for srv in &grp.servers {
+                if !srv.host.is_empty() {
+                    let af = if srv.host.parse::<std::net::Ipv6Addr>().is_ok() {
+                        "ipv6"
+                    } else {
+                        "ipv4"
+                    };
+                    cf!(em, sid, "address {af} {}", srv.host);
+                }
+                em.co(sid, "port", srv.port)?;
+                if let Some(ref k) = srv.key {
+                    match srv.key_type.as_deref() {
+                        Some(kt) => cf!(em, sid, "key {kt} {}", k.reveal()),
+                        None => cf!(em, sid, "key {}", k.reveal()),
+                    };
+                }
+                em.co(sid, "timeout", srv.timeout_secs)?;
+            }
+        } else if grp.name == "tacacs+" || grp.name == "radius" {
             let pfx = if grp.protocol == AaaGroupProtocol::TacacsPlus {
                 "tacacs-server host"
             } else {

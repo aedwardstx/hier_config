@@ -459,6 +459,9 @@ const IOS_PREFIXES: &[&str] = &[
     "crypto ipsec transform-set ",
     "arp ",
     "ip local policy route-map ",
+    "ip tacacs source-interface ",
+    "ip tacacs vrf ",
+    "ip sla ",
 ];
 const IOS_EXACT: &[&str] = &[
     "aaa new-model",
@@ -477,6 +480,9 @@ const IOS_EXACT: &[&str] = &[
     "ipv6 unicast-routing",
     "ipv6 neighbor tracking auto-source override",
     "aaa authentication dot1x default group radius",
+    "ip bgp-community new-format",
+    "ip bgp community new-format",
+    "ip sla responder",
 ];
 
 fn is_safe_os_cmd(platform: Platform, line: &str) -> bool {
@@ -774,7 +780,8 @@ pub fn lower_platform_vendor_ext(
                             || line.starts_with("crypto isakmp policy ")
                             || line.starts_with("crypto ipsec profile ")
                             || line.starts_with("crypto isakmp profile ")
-                            || line.starts_with("ip explicit-path name "))
+                            || line.starts_with("ip explicit-path name ")
+                            || line.starts_with("ip sla "))
                             && !subtree_has_secret_token(tree, top_id)
                             && !subtree_has_malformed_token(tree, top_id)))
                 {
@@ -991,27 +998,68 @@ pub fn lower_platform_vendor_ext(
                     continue;
                 }
                 let text = child.text.trim();
-                if platform == Platform::CiscoIos
-                    && matches!(
-                        text,
-                        "switchport"
-                            | "nmsp attachment suppress"
-                            | "negotiation auto"
-                            | "trust device cisco-phone"
-                            | "auto qos voip cisco-phone"
-                            | "ip nat inside"
-                            | "ip nat outside"
-                            | "switchport trunk encapsulation dot1q"
-                            | "no ip address"
-                            | "no ip unreachables"
-                    )
-                {
-                    ext_data(vendor_ext, platform)
-                        .interface_extra_flags
-                        .entry(iface_name.clone())
-                        .or_default()
-                        .insert(text.to_string());
-                    consumed.mark(cid);
+                if platform == Platform::CiscoIos {
+                    let is_flow_monitor = {
+                        let toks: Vec<&str> = text.split_whitespace().collect();
+                        toks.len() == 5
+                            && toks[0] == "ip"
+                            && toks[1] == "flow"
+                            && toks[2] == "monitor"
+                            && matches!(toks[4], "input" | "output")
+                            && !line_has_secret_token(text)
+                            && !line_has_malformed_token(text)
+                    };
+                    if is_flow_monitor
+                        || matches!(
+                            text,
+                            "switchport"
+                                | "nmsp attachment suppress"
+                                | "negotiation auto"
+                                | "trust device cisco-phone"
+                                | "auto qos voip cisco-phone"
+                                | "ip nat inside"
+                                | "ip nat outside"
+                                | "switchport trunk encapsulation dot1q"
+                                | "no ip address"
+                                | "no ip unreachables"
+                                | "tunnel path-mtu-discovery"
+                                | "ntp disable"
+                                | "keepalive"
+                                | "no keepalive"
+                        )
+                    {
+                        ext_data(vendor_ext, platform)
+                            .interface_extra_flags
+                            .entry(iface_name.clone())
+                            .or_default()
+                            .insert(text.to_string());
+                        consumed.mark(cid);
+                    } else if !line_has_secret_token(text) && !line_has_malformed_token(text) {
+                        for key in [
+                            "tunnel source",
+                            "tunnel vrf",
+                            "tunnel path-mtu-discovery",
+                            "tunnel tos",
+                            "tunnel ttl",
+                            "tunnel bandwidth",
+                            "ip mtu",
+                            "ip tcp adjust-mss",
+                            "keepalive",
+                        ] {
+                            if let Some(rest) =
+                                text.strip_prefix(key).and_then(|r| r.strip_prefix(' '))
+                                && !rest.trim().is_empty()
+                            {
+                                ext_data(vendor_ext, platform)
+                                    .interface_extra_kv
+                                    .entry(iface_name.clone())
+                                    .or_default()
+                                    .insert(key.to_string(), rest.trim().to_string());
+                                consumed.mark(cid);
+                                break;
+                            }
+                        }
+                    }
                 } else if platform == Platform::CiscoNxos {
                     if matches!(
                         text,
