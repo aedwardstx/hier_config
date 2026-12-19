@@ -82,18 +82,20 @@ pub struct IsisAdjacency {
 /// Default ISO 10589 DIS priority on broadcast IS-IS interfaces.
 pub const DEFAULT_ISIS_PRIORITY: u8 = 64;
 
+const fn select_level_opt<T: Copy>(level: IsisLevel, l1: Option<T>, l2: Option<T>) -> Option<T> {
+    if level.supports_l2() {
+        if l2.is_some() { l2 } else { l1 }
+    } else if l1.is_some() {
+        l1
+    } else {
+        l2
+    }
+}
+
 /// Returns the effective DIS election priority (`0..=127`, default `64`) for `cfg` at `level`.
 #[must_use]
 pub fn effective_isis_priority(cfg: &IsisInterfaceConfig, level: IsisLevel) -> u8 {
-    if level.supports_l2() {
-        cfg.priority_l2
-            .or(cfg.priority_l1)
-            .unwrap_or(DEFAULT_ISIS_PRIORITY)
-    } else {
-        cfg.priority_l1
-            .or(cfg.priority_l2)
-            .unwrap_or(DEFAULT_ISIS_PRIORITY)
-    }
+    select_level_opt(level, cfg.priority_l1, cfg.priority_l2).unwrap_or(DEFAULT_ISIS_PRIORITY)
 }
 
 /// Computes the effective IS-IS hold-time in seconds (`#1606`):
@@ -105,20 +107,14 @@ pub fn compute_isis_hold_time_secs(
     network_type: IsisNetworkType,
     is_dis: bool,
 ) -> u32 {
-    let explicit_hold = if level.supports_l2() {
-        cfg.hold_time_l2_secs.or(cfg.hold_time_l1_secs)
-    } else {
-        cfg.hold_time_l1_secs.or(cfg.hold_time_l2_secs)
-    };
-    if let Some(hold) = explicit_hold {
+    if let Some(hold) = select_level_opt(level, cfg.hold_time_l1_secs, cfg.hold_time_l2_secs) {
         return hold;
     }
-    let explicit_hello = if level.supports_l2() {
-        cfg.hello_interval_l2_secs.or(cfg.hello_interval_l1_secs)
-    } else {
-        cfg.hello_interval_l1_secs.or(cfg.hello_interval_l2_secs)
-    };
-    if let Some(hello) = explicit_hello {
+    if let Some(hello) = select_level_opt(
+        level,
+        cfg.hello_interval_l1_secs,
+        cfg.hello_interval_l2_secs,
+    ) {
         return hello.saturating_mul(3);
     }
     if is_dis && network_type == IsisNetworkType::Broadcast {
@@ -128,6 +124,29 @@ pub fn compute_isis_hold_time_secs(
     }
 }
 
+pub(crate) fn resolve_protocol_bfd_endpoint<'a>(
+    config: &'a NeutralConfig,
+    iface: &'a NeutralInterface,
+    proto_bfd: Option<&'a hier_config_ir::bfd::InterfaceBfdConfig>,
+) -> (BfdTimers, Option<&'a str>) {
+    let iface_bfd = iface.bfd().filter(|b| b.enabled);
+    let proto_prof = proto_bfd
+        .and_then(|pb| pb.profile.as_deref())
+        .and_then(|p| config.routing.bfd_profiles.get(p));
+    let iface_prof = iface_bfd
+        .and_then(|ib| ib.profile.as_deref())
+        .and_then(|p| config.routing.bfd_profiles.get(p));
+    let explicit_timers = proto_bfd
+        .and_then(|pb| pb.timers)
+        .or_else(|| proto_prof.map(|p| p.timers))
+        .or_else(|| iface_bfd.and_then(|ib| ib.timers));
+    let timers = resolve_bfd_timers(explicit_timers, iface_prof);
+    let auth_key = proto_prof
+        .and_then(|pr| pr.authentication_key.as_deref())
+        .or_else(|| iface_prof.and_then(|pr| pr.authentication_key.as_deref()));
+    (timers, auth_key)
+}
+
 /// Resolves the active IS-IS BFD timers and optional profile authentication key for `binding`
 /// when IS-IS BFD is enabled (`#1607`, `#9736`).
 #[must_use]
@@ -135,27 +154,12 @@ pub fn resolve_isis_bfd_endpoint<'a>(
     config: &'a NeutralConfig,
     binding: &IsisInterfaceBinding<'a>,
 ) -> Option<(BfdTimers, Option<&'a str>)> {
-    let isis_bfd = binding.config.bfd.as_ref()?;
-    if !isis_bfd.enabled {
-        return None;
-    }
-    let iface_bfd = binding.interface.bfd().filter(|b| b.enabled);
-    let isis_prof = isis_bfd
-        .profile
-        .as_deref()
-        .and_then(|p| config.routing.bfd_profiles.get(p));
-    let iface_prof = iface_bfd
-        .and_then(|ib| ib.profile.as_deref())
-        .and_then(|p| config.routing.bfd_profiles.get(p));
-    let explicit_timers = isis_bfd
-        .timers
-        .or_else(|| isis_prof.map(|p| p.timers))
-        .or_else(|| iface_bfd.and_then(|ib| ib.timers));
-    let timers = resolve_bfd_timers(explicit_timers, iface_prof);
-    let auth_key = isis_prof
-        .and_then(|pr| pr.authentication_key.as_deref())
-        .or_else(|| iface_prof.and_then(|pr| pr.authentication_key.as_deref()));
-    Some((timers, auth_key))
+    let isis_bfd = binding.config.bfd.as_ref().filter(|b| b.enabled)?;
+    Some(resolve_protocol_bfd_endpoint(
+        config,
+        binding.interface,
+        Some(isis_bfd),
+    ))
 }
 
 /// Returns `(bfd_enabled, bfd_compatible)` for an IS-IS interface pair (`#1607`, `#9736`).
@@ -284,28 +288,30 @@ pub fn compute_isis_adjacencies(
 ) -> Vec<IsisAdjacency> {
     let mut adjacencies = Vec::new();
     let mut seen_pairs: BTreeSet<(String, String, String, String)> = BTreeSet::new();
+    let mut try_add_link =
+        |n1: &str, i1: &str, ip1: Option<IpAddr>, n2: &str, i2: &str, ip2: Option<IpAddr>| {
+            let pair_key = (
+                n1.to_string(),
+                i1.to_string(),
+                n2.to_string(),
+                i2.to_string(),
+            );
+            if seen_pairs.insert(pair_key)
+                && let Some(adj) = evaluate_isis_link(snapshot, n1, i1, ip1, n2, i2, ip2)
+            {
+                adjacencies.push(adj);
+            }
+        };
 
     for edge in topology.layer3.edges() {
-        let pair_key = (
-            edge.node1.node.clone(),
-            edge.node1.interface.clone(),
-            edge.node2.node.clone(),
-            edge.node2.interface.clone(),
-        );
-        if !seen_pairs.insert(pair_key) {
-            continue;
-        }
-        if let Some(adj) = evaluate_isis_link(
-            snapshot,
+        try_add_link(
             &edge.node1.node,
             &edge.node1.interface,
             Some(edge.ip1),
             &edge.node2.node,
             &edge.node2.interface,
             Some(edge.ip2),
-        ) {
-            adjacencies.push(adj);
-        }
+        );
     }
 
     if let Some(layer1) = &topology.layer1 {
@@ -314,28 +320,9 @@ pub fn compute_isis_adjacencies(
                 (&l1_edge.node1, &l1_edge.node2),
                 (&l1_edge.node2, &l1_edge.node1),
             ] {
-                let pair_key = (
-                    a.node.clone(),
-                    a.interface.clone(),
-                    b.node.clone(),
-                    b.interface.clone(),
-                );
-                if !seen_pairs.insert(pair_key) {
-                    continue;
-                }
                 let ip1 = primary_interface_ip(snapshot, &a.node, &a.interface);
                 let ip2 = primary_interface_ip(snapshot, &b.node, &b.interface);
-                if let Some(adj) = evaluate_isis_link(
-                    snapshot,
-                    &a.node,
-                    &a.interface,
-                    ip1,
-                    &b.node,
-                    &b.interface,
-                    ip2,
-                ) {
-                    adjacencies.push(adj);
-                }
+                try_add_link(&a.node, &a.interface, ip1, &b.node, &b.interface, ip2);
             }
         }
     }
@@ -448,18 +435,17 @@ fn evaluate_isis_link(
     let b1 = resolve_isis_interface_binding(&dev1.neutral, iface1)?;
     let b2 = resolve_isis_interface_binding(&dev2.neutral, iface2)?;
 
-    if b1.vrf != b2.vrf || b1.passive || b2.passive {
+    if b1.vrf != b2.vrf
+        || b1.passive
+        || b2.passive
+        || b1.network_type != b2.network_type
+        || b1.config.authentication_key != b2.config.authentication_key
+    {
         return None;
     }
     let net1 = b1.process.net_address.as_ref()?;
     let net2 = b2.process.net_address.as_ref()?;
     if net1.system_id == net2.system_id {
-        return None;
-    }
-    if b1.network_type != b2.network_type {
-        return None;
-    }
-    if b1.config.authentication_key != b2.config.authentication_key {
         return None;
     }
 
@@ -524,6 +510,34 @@ pub(crate) struct IsisRoute {
 
 pub(crate) type IsisTables = BTreeMap<NodeVrfKey, BTreeMap<IsisRouteKey, Vec<IsisRoute>>>;
 
+fn compute_next_isis_tables_filtered(
+    snapshot: &NetworkSnapshot,
+    adjacencies: &[IsisAdjacency],
+    packed_ribs: &BTreeMap<String, BTreeMap<String, PackedVrfRib>>,
+    route_arena: &RouteArena,
+    prev_isis: &IsisTables,
+    dirty_filter: Option<&FxHashSet<NodeVrfKey>>,
+) -> IsisTables {
+    let mut candidates: BTreeMap<NodeVrfKey, Vec<IsisRoute>> = BTreeMap::new();
+    seed_local_isis_routes(
+        snapshot,
+        packed_ribs,
+        route_arena,
+        dirty_filter,
+        &mut candidates,
+    );
+    propagate_isis_across_adjacencies(
+        snapshot,
+        adjacencies,
+        prev_isis,
+        dirty_filter,
+        &mut candidates,
+    );
+    let mut ranked = rank_isis_candidates(candidates);
+    apply_isis_summaries(snapshot, &mut ranked);
+    ranked
+}
+
 /// Computes one Bellman-Ford / SPF relaxation step of per-`(node, vrf)` IS-IS L1/L2 tables.
 pub(crate) fn compute_next_isis_tables(
     snapshot: &NetworkSnapshot,
@@ -532,12 +546,14 @@ pub(crate) fn compute_next_isis_tables(
     route_arena: &RouteArena,
     prev_isis: &IsisTables,
 ) -> IsisTables {
-    let mut candidates: BTreeMap<NodeVrfKey, Vec<IsisRoute>> = BTreeMap::new();
-    seed_local_isis_routes(snapshot, packed_ribs, route_arena, None, &mut candidates);
-    propagate_isis_across_adjacencies(snapshot, adjacencies, prev_isis, None, &mut candidates);
-    let mut ranked = rank_isis_candidates(candidates);
-    apply_isis_summaries(snapshot, &mut ranked);
-    ranked
+    compute_next_isis_tables_filtered(
+        snapshot,
+        adjacencies,
+        packed_ribs,
+        route_arena,
+        prev_isis,
+        None,
+    )
 }
 
 /// Incrementally advances `isis_tables` in place for dirty `(node, vrf)` pairs only,
@@ -556,76 +572,42 @@ pub(crate) fn step_isis_tables_dirty(
     if iter == 1 {
         let next =
             compute_next_isis_tables(snapshot, adjacencies, packed_ribs, route_arena, isis_tables);
-        let mut changed = FxHashSet::default();
-        for (key, val) in &next {
-            if isis_tables.get(key) != Some(val) {
-                changed.insert(key.clone());
-            }
-        }
-        for key in isis_tables.keys() {
-            if !next.contains_key(key) {
-                changed.insert(key.clone());
-            }
-        }
-        *isis_tables = next;
-        return changed;
+        return crate::eigrp_rip::diff_replace_full(isis_tables, next);
     }
 
-    let mut dirty_keys: FxHashSet<NodeVrfKey> = FxHashSet::default();
-    for key in prev_dirty_rib_vrfs {
-        if let Some(dev) = snapshot.devices().get(&key.0)
-            && dev
-                .neutral
+    let dirty_keys = crate::eigrp_rip::collect_dirty_vrf_keys(
+        snapshot,
+        prev_dirty_rib_vrfs,
+        prev_dirty_isis_vrfs,
+        adjacencies,
+        |neutral, vrf| {
+            neutral
                 .routing
                 .isis_processes
                 .iter()
-                .any(|p| p.vrf == key.1 && p.net_address.is_some() && p.has_redistribution())
-        {
-            dirty_keys.insert(key.clone());
-        }
-    }
-    if !prev_dirty_isis_vrfs.is_empty() {
-        for adj in adjacencies {
-            if prev_dirty_isis_vrfs.contains(&(adj.remote_node.clone(), adj.vrf.clone())) {
-                dirty_keys.insert((adj.node.clone(), adj.vrf.clone()));
-            }
-        }
-    }
+                .any(|p| p.vrf == vrf && p.net_address.is_some() && p.has_redistribution())
+        },
+        |adj| {
+            (
+                adj.node.as_str(),
+                adj.remote_node.as_str(),
+                adj.vrf.as_str(),
+            )
+        },
+    );
     if dirty_keys.is_empty() {
         return FxHashSet::default();
     }
 
-    let mut candidates: BTreeMap<NodeVrfKey, Vec<IsisRoute>> = BTreeMap::new();
-    seed_local_isis_routes(
-        snapshot,
-        packed_ribs,
-        route_arena,
-        Some(&dirty_keys),
-        &mut candidates,
-    );
-    propagate_isis_across_adjacencies(
+    let ranked = compute_next_isis_tables_filtered(
         snapshot,
         adjacencies,
+        packed_ribs,
+        route_arena,
         isis_tables,
         Some(&dirty_keys),
-        &mut candidates,
     );
-    let mut ranked = rank_isis_candidates(candidates);
-    apply_isis_summaries(snapshot, &mut ranked);
-
-    let mut changed = FxHashSet::default();
-    for key in dirty_keys {
-        let next_entry = ranked.remove(&key);
-        if isis_tables.get(&key) != next_entry.as_ref() {
-            changed.insert(key.clone());
-            if let Some(val) = next_entry {
-                isis_tables.insert(key, val);
-            } else {
-                isis_tables.remove(&key);
-            }
-        }
-    }
-    changed
+    crate::eigrp_rip::diff_replace_dirty(isis_tables, dirty_keys, ranked)
 }
 
 fn seed_local_isis_routes(
@@ -669,24 +651,27 @@ fn seed_local_isis_routes(
                     .metric_l2
                     .map_or(0, |m| proc.metric_style.clamp_interface_metric(m));
 
-                for addr in iface.ipv4_addresses() {
-                    push_local_isis_prefix(
+                let connected_nh = RibNextHop::Connected {
+                    interface: iface.name.clone(),
+                };
+                for prefix in iface
+                    .ipv4_addresses()
+                    .iter()
+                    .map(|a| IpPrefix::V4(a.canonical()))
+                    .chain(
+                        iface
+                            .ipv6_addresses()
+                            .iter()
+                            .map(|a| IpPrefix::V6(a.canonical())),
+                    )
+                {
+                    push_local_isis_for_levels(
                         bucket,
-                        IpPrefix::V4(addr.canonical()),
+                        prefix,
                         eff_level,
                         seed_metric_l1,
                         seed_metric_l2,
-                        &iface.name,
-                    );
-                }
-                for addr in iface.ipv6_addresses() {
-                    push_local_isis_prefix(
-                        bucket,
-                        IpPrefix::V6(addr.canonical()),
-                        eff_level,
-                        seed_metric_l1,
-                        seed_metric_l2,
-                        &iface.name,
+                        &connected_nh,
                     );
                 }
             }
@@ -762,30 +747,27 @@ fn eval_isis_route_map(
     permitted.then_some(ctx.metric)
 }
 
-fn push_redist_route_for_level(
+fn push_local_isis_for_levels(
     bucket: &mut Vec<IsisRoute>,
     prefix: IpPrefix,
     target_level: IsisLevel,
-    metric: u32,
+    metric_l1: u32,
+    metric_l2: u32,
     next_hop: &RibNextHop,
 ) {
-    if target_level.supports_l1() {
-        bucket.push(IsisRoute {
-            prefix,
-            level: IsisLevel::Level1,
-            metric,
-            next_hop: next_hop.clone(),
-            locally_originated: true,
-        });
-    }
-    if target_level.supports_l2() {
-        bucket.push(IsisRoute {
-            prefix,
-            level: IsisLevel::Level2,
-            metric,
-            next_hop: next_hop.clone(),
-            locally_originated: true,
-        });
+    for (lvl, active, metric) in [
+        (IsisLevel::Level1, target_level.supports_l1(), metric_l1),
+        (IsisLevel::Level2, target_level.supports_l2(), metric_l2),
+    ] {
+        if active {
+            bucket.push(IsisRoute {
+                prefix,
+                level: lvl,
+                metric,
+                next_hop: next_hop.clone(),
+                locally_originated: true,
+            });
+        }
     }
 }
 
@@ -814,6 +796,14 @@ fn seed_redistributed_isis_routes(
             })
             .collect();
 
+        let mut push_nhs = |level: IsisLevel, metric: u32| {
+            for &nh in nhs {
+                if let Some(next_hop) = decode_packed_rib_next_hop(packed_rib, nh) {
+                    push_local_isis_for_levels(bucket, prefix, level, metric, metric, &next_hop);
+                }
+            }
+        };
+
         if !matching_rules.is_empty() {
             for rule in matching_rules {
                 let Some(eff_level) = proc.level.intersect(rule.level) else {
@@ -829,87 +819,32 @@ fn seed_redistributed_isis_routes(
                     }
                     None => proc.metric_style.clamp_interface_metric(seed),
                 };
-                for &nh in nhs {
-                    if let Some(next_hop) = decode_packed_rib_next_hop(packed_rib, nh) {
-                        push_redist_route_for_level(
-                            bucket,
-                            prefix,
-                            eff_level,
-                            final_metric,
-                            &next_hop,
-                        );
-                    }
-                }
+                push_nhs(eff_level, final_metric);
             }
             continue;
         }
 
-        if !legacy_redist_matches(proc, proto) {
-            continue;
+        if legacy_redist_matches(proc, proto) {
+            push_nhs(proc.level, 0);
         }
-        for &nh in nhs {
-            if let Some(next_hop) = decode_packed_rib_next_hop(packed_rib, nh) {
-                push_redist_route_for_level(bucket, prefix, proc.level, 0, &next_hop);
-            }
-        }
-    }
-}
-
-fn push_local_isis_prefix(
-    bucket: &mut Vec<IsisRoute>,
-    prefix: IpPrefix,
-    eff_level: IsisLevel,
-    seed_metric_l1: u32,
-    seed_metric_l2: u32,
-    iface_name: &str,
-) {
-    if eff_level.supports_l1() {
-        bucket.push(IsisRoute {
-            prefix,
-            level: IsisLevel::Level1,
-            metric: seed_metric_l1,
-            next_hop: RibNextHop::Connected {
-                interface: iface_name.to_string(),
-            },
-            locally_originated: true,
-        });
-    }
-    if eff_level.supports_l2() {
-        bucket.push(IsisRoute {
-            prefix,
-            level: IsisLevel::Level2,
-            metric: seed_metric_l2,
-            next_hop: RibNextHop::Connected {
-                interface: iface_name.to_string(),
-            },
-            locally_originated: true,
-        });
     }
 }
 
 fn ip_prefix_contains(supernet: IpPrefix, subnet: IpPrefix) -> bool {
     match (supernet, subnet) {
         (IpPrefix::V4(sup), IpPrefix::V4(sub)) => {
-            let sup_len = sup.prefix_len();
-            if sup_len > sub.prefix_len() {
-                return false;
-            }
-            if sup_len == 0 {
-                return true;
-            }
-            let mask = !0u32 << (32 - sup_len);
-            (u32::from(sup.addr()) & mask) == (u32::from(sub.addr()) & mask)
+            let len = sup.prefix_len();
+            len <= sub.prefix_len()
+                && (len == 0
+                    || (u32::from(sup.addr()) & (!0u32 << (32 - len)))
+                        == (u32::from(sub.addr()) & (!0u32 << (32 - len))))
         }
         (IpPrefix::V6(sup), IpPrefix::V6(sub)) => {
-            let sup_len = sup.prefix_len();
-            if sup_len > sub.prefix_len() {
-                return false;
-            }
-            if sup_len == 0 {
-                return true;
-            }
-            let mask = !0u128 << (128 - sup_len);
-            (u128::from(sup.addr()) & mask) == (u128::from(sub.addr()) & mask)
+            let len = sup.prefix_len();
+            len <= sub.prefix_len()
+                && (len == 0
+                    || (u128::from(sup.addr()) & (!0u128 << (128 - len)))
+                        == (u128::from(sub.addr()) & (!0u128 << (128 - len))))
         }
         _ => false,
     }
@@ -1174,6 +1109,16 @@ fn propagate_single_isis_route(
     r: &IsisRoute,
     next_hop: &RibNextHop,
 ) {
+    let mut push_prop = |level: IsisLevel, metric: u32| {
+        local_bucket.push(IsisRoute {
+            prefix: r.prefix,
+            level,
+            metric,
+            next_hop: next_hop.clone(),
+            locally_originated: false,
+        });
+    };
+
     // Multi-process IS-IS isolation & explicit inter-process redistribution (#8759).
     if multi_proc_in_vrf
         && let (Some(rmodel), Some(rproc)) = (remote_model, remote_proc)
@@ -1183,16 +1128,24 @@ fn propagate_single_isis_route(
         if let Some((target_lvl, base_m)) =
             match_inter_process_isis_redist(rproc, rmodel, owner_tag, r)
         {
-            propagate_inter_process_route(
-                local_bucket,
-                adj,
-                rproc,
-                local_style,
-                r.prefix,
-                target_lvl,
-                base_m,
-                next_hop,
-            );
+            for (lvl, adj_ok, tgt_ok, link_metric) in [
+                (
+                    IsisLevel::Level1,
+                    adj.level.supports_l1(),
+                    target_lvl.supports_l1(),
+                    adj.metric_l1,
+                ),
+                (
+                    IsisLevel::Level2,
+                    adj.level.supports_l2(),
+                    target_lvl.supports_l2(),
+                    adj.metric_l2,
+                ),
+            ] {
+                if adj_ok && tgt_ok && !is_suppressed_by_summary(rproc, r.prefix, lvl) {
+                    push_prop(lvl, local_style.add_path_metric(base_m, link_metric));
+                }
+            }
         }
         return;
     }
@@ -1202,13 +1155,10 @@ fn propagate_single_isis_route(
         && r.level == IsisLevel::Level1
         && !remote_proc.is_some_and(|p| is_suppressed_by_summary(p, r.prefix, IsisLevel::Level1))
     {
-        local_bucket.push(IsisRoute {
-            prefix: r.prefix,
-            level: IsisLevel::Level1,
-            metric: local_style.add_path_metric(r.metric, adj.metric_l1),
-            next_hop: next_hop.clone(),
-            locally_originated: false,
-        });
+        push_prop(
+            IsisLevel::Level1,
+            local_style.add_path_metric(r.metric, adj.metric_l1),
+        );
     }
 
     // L2-to-L1 route leaking on L1/L2 border routers (#1703, RFC 5302).
@@ -1227,13 +1177,10 @@ fn propagate_single_isis_route(
                 .iter()
                 .find_map(|l| eval_l2_to_l1_leak_policy(rmodel, l, r.prefix, r.metric))
         {
-            local_bucket.push(IsisRoute {
-                prefix: r.prefix,
-                level: IsisLevel::Level1,
-                metric: local_style.add_path_metric(leaked_metric, adj.metric_l1),
-                next_hop: next_hop.clone(),
-                locally_originated: false,
-            });
+            push_prop(
+                IsisLevel::Level1,
+                local_style.add_path_metric(leaked_metric, adj.metric_l1),
+            );
         }
     }
 
@@ -1246,50 +1193,10 @@ fn propagate_single_isis_route(
         && (r.level == IsisLevel::Level2 || l1_allowed_into_l2)
         && !remote_proc.is_some_and(|p| is_suppressed_by_summary(p, r.prefix, IsisLevel::Level2))
     {
-        local_bucket.push(IsisRoute {
-            prefix: r.prefix,
-            level: IsisLevel::Level2,
-            metric: local_style.add_path_metric(r.metric, adj.metric_l2),
-            next_hop: next_hop.clone(),
-            locally_originated: false,
-        });
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn propagate_inter_process_route(
-    local_bucket: &mut Vec<IsisRoute>,
-    adj: &IsisAdjacency,
-    remote_proc: &IsisProcess,
-    local_style: IsisMetricStyle,
-    prefix: IpPrefix,
-    target_lvl: IsisLevel,
-    base_metric: u32,
-    next_hop: &RibNextHop,
-) {
-    if adj.level.supports_l1()
-        && target_lvl.supports_l1()
-        && !is_suppressed_by_summary(remote_proc, prefix, IsisLevel::Level1)
-    {
-        local_bucket.push(IsisRoute {
-            prefix,
-            level: IsisLevel::Level1,
-            metric: local_style.add_path_metric(base_metric, adj.metric_l1),
-            next_hop: next_hop.clone(),
-            locally_originated: false,
-        });
-    }
-    if adj.level.supports_l2()
-        && target_lvl.supports_l2()
-        && !is_suppressed_by_summary(remote_proc, prefix, IsisLevel::Level2)
-    {
-        local_bucket.push(IsisRoute {
-            prefix,
-            level: IsisLevel::Level2,
-            metric: local_style.add_path_metric(base_metric, adj.metric_l2),
-            next_hop: next_hop.clone(),
-            locally_originated: false,
-        });
+        push_prop(
+            IsisLevel::Level2,
+            local_style.add_path_metric(r.metric, adj.metric_l2),
+        );
     }
 }
 
@@ -1324,31 +1231,21 @@ pub(crate) fn append_isis_rib_routes(
     isis_tables: &IsisTables,
     dynamic_by_vrf: &mut BTreeMap<String, Vec<RibRoute>>,
 ) {
-    let lower = (device_name.to_string(), String::new());
-    for ((node, vrf), routes) in isis_tables
-        .range(lower..)
-        .take_while(|((n, _), _)| n == device_name)
-    {
-        debug_assert_eq!(node, device_name);
-        let bucket = dynamic_by_vrf.entry(vrf.clone()).or_default();
-        for group in routes.values() {
-            for r in group {
-                if r.locally_originated {
-                    continue;
-                }
-                let protocol = match r.level {
-                    IsisLevel::Level1 => RouteProtocol::IsisL1,
-                    IsisLevel::Level2 | IsisLevel::Level1_2 => RouteProtocol::IsisL2,
-                };
-                bucket.push(RibRoute {
-                    prefix: r.prefix,
-                    protocol,
-                    admin_distance: ISIS_ADMIN_DISTANCE,
-                    metric: r.metric,
-                    next_hop: r.next_hop.clone(),
-                    tag: None,
-                });
-            }
+    crate::eigrp_rip::append_vrf_rib_routes(device_name, isis_tables, dynamic_by_vrf, |r| {
+        if r.locally_originated {
+            return None;
         }
-    }
+        let protocol = match r.level {
+            IsisLevel::Level1 => RouteProtocol::IsisL1,
+            IsisLevel::Level2 | IsisLevel::Level1_2 => RouteProtocol::IsisL2,
+        };
+        Some(RibRoute {
+            prefix: r.prefix,
+            protocol,
+            admin_distance: ISIS_ADMIN_DISTANCE,
+            metric: r.metric,
+            next_hop: r.next_hop.clone(),
+            tag: None,
+        })
+    });
 }

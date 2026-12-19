@@ -3,8 +3,7 @@
 //! locator IPv6 routing, RFC 9252 BGP L3VPN headend `H.Encaps.Red`, SRv6 SR-TE/ODN CSPF,
 //! and RFC 9855 SRv6 TI-LFA with frozen pre-convergence loop-freedom verification.
 
-use std::cmp::Ordering;
-use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, Ipv6Addr};
 
 use hier_config_ir::{
@@ -28,6 +27,43 @@ use super::usid::{build_locator_function_sid, locator_usid, pack_usid_carriers, 
 const ADJ_FUNC_BASE: u16 = 0xd001;
 /// Base 16-bit function ID for deterministic `uDT4` / `uDT6` / `uDT46` VRF service SIDs.
 const VRF_FUNC_BASE: u16 = 0xe001;
+
+fn locator_sid_entry(
+    sid_prefix: Ipv6Prefix,
+    behavior: Srv6Behavior,
+    loc: &Srv6Locator,
+) -> Srv6LocalSidEntry {
+    Srv6LocalSidEntry {
+        sid_prefix,
+        behavior,
+        locator: Some(loc.name.clone()),
+        format: loc.format,
+        algorithm: loc.algorithm,
+        vrf: None,
+        egress_iface: None,
+        next_hop_node: None,
+        next_hop_ip: None,
+    }
+}
+
+fn outer_src_for(
+    srv6: Option<&hier_config_ir::Srv6Config>,
+    node_locators: &BTreeMap<(String, u8), Srv6Locator>,
+    node: &str,
+) -> Option<Ipv6Addr> {
+    srv6.and_then(|s| s.encap_source_address).or_else(|| {
+        node_locators
+            .get(&(node.to_string(), 0))
+            .map(|l| l.prefix.addr())
+    })
+}
+
+fn locator_func_sid_prefix(loc: &Srv6Locator, func_id: u16) -> Option<(Ipv6Addr, Ipv6Prefix)> {
+    let sid_ip = build_locator_function_sid(loc.prefix, func_id, loc.format);
+    let (b, n, f) = loc.format.bit_lengths();
+    let plen = b.saturating_add(n).saturating_add(f).min(128);
+    Ipv6Prefix::new(sid_ip, plen).ok().map(|pfx| (sid_ip, pfx))
+}
 
 /// Synthesizes the complete converged [`Srv6Dataplane`] over `snapshot`, `ted`, and `flex_algo`.
 #[must_use]
@@ -82,17 +118,7 @@ pub fn synthesize_srv6_dataplane(
             } else {
                 Srv6Behavior::End
             };
-            table.upsert(Srv6LocalSidEntry {
-                sid_prefix: loc.prefix,
-                behavior,
-                locator: Some(loc.name.clone()),
-                format: loc.format,
-                algorithm: loc.algorithm,
-                vrf: None,
-                egress_iface: None,
-                next_hop_node: None,
-                next_hop_ip: None,
-            });
+            table.upsert(locator_sid_entry(loc.prefix, behavior, loc));
         }
 
         // Adjacency SIDs (`uA` / `End.X`) allocated from Algo-0 primary locator
@@ -101,30 +127,21 @@ pub fn synthesize_srv6_dataplane(
         {
             let mut next_func = ADJ_FUNC_BASE;
             for link in links {
-                let sid_ip =
-                    build_locator_function_sid(primary_loc.prefix, next_func, primary_loc.format);
-                let (b, n, f) = primary_loc.format.bit_lengths();
-                let plen = b.saturating_add(n).saturating_add(f).min(128);
-                if let Ok(sid_pfx) = Ipv6Prefix::new(sid_ip, plen) {
+                if let Some((sid_ip, sid_pfx)) = locator_func_sid_prefix(&primary_loc, next_func) {
                     let behavior = if primary_loc.format.is_usid() {
                         Srv6Behavior::UA
                     } else {
                         Srv6Behavior::EndX
                     };
-                    table.upsert(Srv6LocalSidEntry {
-                        sid_prefix: sid_pfx,
-                        behavior,
-                        locator: Some(primary_loc.name.clone()),
-                        format: primary_loc.format,
-                        algorithm: 0,
-                        vrf: None,
-                        egress_iface: Some(link.from_iface.clone()),
-                        next_hop_node: Some(link.to.clone()),
-                        next_hop_ip: match link.to_ip {
-                            Some(IpAddr::V6(v6)) => Some(v6),
-                            _ => None,
-                        },
-                    });
+                    let mut entry = locator_sid_entry(sid_pfx, behavior, &primary_loc);
+                    entry.algorithm = 0;
+                    entry.egress_iface = Some(link.from_iface.clone());
+                    entry.next_hop_node = Some(link.to.clone());
+                    entry.next_hop_ip = match link.to_ip {
+                        Some(IpAddr::V6(v6)) => Some(v6),
+                        _ => None,
+                    };
+                    table.upsert(entry);
                     adj_sids.insert(
                         (hostname.clone(), link.from_iface.clone(), link.to.clone()),
                         (sid_ip, next_func),
@@ -137,32 +154,18 @@ pub fn synthesize_srv6_dataplane(
         // RFC 9252 BGP VRF `uDT46` / `End.DT46` service SIDs (`alloc-mode per-vrf`)
         let mut next_vrf_func = VRF_FUNC_BASE;
         for bgp in &dev.routing.bgp_processes {
-            let Some(ref loc_name) = bgp.srv6_locator else {
+            let Some(loc) = bgp.srv6_locator.as_ref().and_then(|n| srv6.locators.get(n)) else {
                 continue;
             };
-            let Some(loc) = srv6.locators.get(loc_name) else {
-                continue;
-            };
-            let sid_ip = build_locator_function_sid(loc.prefix, next_vrf_func, loc.format);
-            let (b, n, f) = loc.format.bit_lengths();
-            let plen = b.saturating_add(n).saturating_add(f).min(128);
-            if let Ok(sid_pfx) = Ipv6Prefix::new(sid_ip, plen) {
+            if let Some((sid_ip, sid_pfx)) = locator_func_sid_prefix(loc, next_vrf_func) {
                 let behavior = if loc.format.is_usid() {
                     Srv6Behavior::UDt46
                 } else {
                     Srv6Behavior::EndDt46
                 };
-                table.upsert(Srv6LocalSidEntry {
-                    sid_prefix: sid_pfx,
-                    behavior,
-                    locator: Some(loc.name.clone()),
-                    format: loc.format,
-                    algorithm: loc.algorithm,
-                    vrf: Some(bgp.vrf.clone()),
-                    egress_iface: None,
-                    next_hop_node: None,
-                    next_hop_ip: None,
-                });
+                let mut entry = locator_sid_entry(sid_pfx, behavior, loc);
+                entry.vrf = Some(bgp.vrf.clone());
+                table.upsert(entry);
                 vrf_sids.insert(
                     (hostname.clone(), bgp.vrf.clone()),
                     (sid_ip, next_vrf_func, loc.clone()),
@@ -196,12 +199,7 @@ pub fn synthesize_srv6_dataplane(
     // 3. Synthesize RFC 9252 L3VPN Headend `H.Encaps.Red` entries for matching remote BGP VRFs.
     for (src, dev_cfg) in snapshot.devices() {
         let dev = &dev_cfg.neutral;
-        let outer_src = dev.srv6().and_then(|s| s.encap_source_address).or_else(|| {
-            node_locators
-                .get(&(src.clone(), 0))
-                .map(|l| l.prefix.addr())
-        });
-        let Some(outer_src) = outer_src else {
+        let Some(outer_src) = outer_src_for(dev.srv6(), &node_locators, src) else {
             continue;
         };
 
@@ -296,14 +294,8 @@ fn resolve_srv6_policies(
         let Some(srv6) = dev_cfg.neutral.srv6() else {
             continue;
         };
-        let outer_src = srv6
-            .encap_source_address
-            .or_else(|| {
-                node_locators
-                    .get(&(headend.clone(), 0))
-                    .map(|l| l.prefix.addr())
-            })
-            .unwrap_or(Ipv6Addr::UNSPECIFIED);
+        let outer_src =
+            outer_src_for(Some(srv6), node_locators, headend).unwrap_or(Ipv6Addr::UNSPECIFIED);
 
         for pol in &srv6.te_policies {
             let dest_node = ted.resolve_node(pol.endpoint).map(str::to_string);
@@ -340,11 +332,13 @@ fn resolve_srv6_policies(
                         let Some(ref target) = dest_node else {
                             continue;
                         };
-                        let mut req = CspfRequest::simple(headend, target, *metric_type);
+                        let mut req = CspfRequest::simple(headend, target, *metric_type)
+                            .with_affinities(
+                                affinity_exclude_any,
+                                affinity_include_any,
+                                affinity_include_all,
+                            );
                         req.max_metric = *max_metric;
-                        req.affinity_exclude_any.clone_from(affinity_exclude_any);
-                        req.affinity_include_any.clone_from(affinity_include_any);
-                        req.affinity_include_all.clone_from(affinity_include_all);
                         if let Ok(path) = solve_cspf(ted, &req) {
                             let (sids, carriers) = compress_srv6_path(
                                 &path.nodes,
@@ -364,61 +358,65 @@ fn resolve_srv6_policies(
                 }
             }
 
-            if let Some((path_nodes, sids, carriers, total_cost, first_hop)) = resolved {
-                if let (Some((fh_if, fh_node)), Some(target)) = (first_hop, dest_node.as_ref()) {
-                    let pfx = match pol.endpoint {
-                        IpAddr::V4(v4) => hier_config_ir::Ipv4Prefix::new(v4, 32)
-                            .ok()
-                            .map(IpPrefix::V4),
-                        IpAddr::V6(v6) => Ipv6Prefix::new(v6, 128).ok().map(IpPrefix::V6),
-                    };
-                    if let Some(prefix) = pfx {
-                        headends
-                            .entry(headend.clone())
-                            .or_default()
-                            .push(Srv6HeadendEntry {
-                                vrf: "default".to_string(),
-                                prefix,
-                                color: Some(pol.color),
-                                outer_src,
-                                carriers: carriers.clone(),
-                                egress_node: target.clone(),
-                                egress_vrf: "default".to_string(),
-                                first_hop_iface: fh_if,
-                                first_hop_node: fh_node,
-                            });
+            let (path_nodes, sids, usid_carriers, total_cost, status, failure_reason) =
+                if let Some((path_nodes, sids, carriers, total_cost, first_hop)) = resolved {
+                    if let (Some((fh_if, fh_node)), Some(target)) = (first_hop, dest_node.as_ref())
+                    {
+                        let pfx = match pol.endpoint {
+                            IpAddr::V4(v4) => hier_config_ir::Ipv4Prefix::new(v4, 32)
+                                .ok()
+                                .map(IpPrefix::V4),
+                            IpAddr::V6(v6) => Ipv6Prefix::new(v6, 128).ok().map(IpPrefix::V6),
+                        };
+                        if let Some(prefix) = pfx {
+                            headends
+                                .entry(headend.clone())
+                                .or_default()
+                                .push(Srv6HeadendEntry {
+                                    vrf: "default".to_string(),
+                                    prefix,
+                                    color: Some(pol.color),
+                                    outer_src,
+                                    carriers: carriers.clone(),
+                                    egress_node: target.clone(),
+                                    egress_vrf: "default".to_string(),
+                                    first_hop_iface: fh_if,
+                                    first_hop_node: fh_node,
+                                });
+                        }
                     }
-                }
-                out.push(Srv6ResolvedPolicy {
-                    headend: headend.clone(),
-                    name: pol.name.clone(),
-                    color: pol.color,
-                    destination: pol.endpoint,
-                    destination_node: dest_node,
-                    binding_sid: pol.binding_sid,
-                    path_nodes,
-                    sids,
-                    usid_carriers: carriers,
-                    total_cost,
-                    status: TeTunnelStatus::Up,
-                    failure_reason: None,
-                });
-            } else {
-                out.push(Srv6ResolvedPolicy {
-                    headend: headend.clone(),
-                    name: pol.name.clone(),
-                    color: pol.color,
-                    destination: pol.endpoint,
-                    destination_node: dest_node,
-                    binding_sid: pol.binding_sid,
-                    path_nodes: Vec::new(),
-                    sids: Vec::new(),
-                    usid_carriers: Vec::new(),
-                    total_cost: 0,
-                    status: TeTunnelStatus::Down,
-                    failure_reason: Some("no_feasible_candidate_path".to_string()),
-                });
-            }
+                    (
+                        path_nodes,
+                        sids,
+                        carriers,
+                        total_cost,
+                        TeTunnelStatus::Up,
+                        None,
+                    )
+                } else {
+                    (
+                        Vec::new(),
+                        Vec::new(),
+                        Vec::new(),
+                        0,
+                        TeTunnelStatus::Down,
+                        Some("no_feasible_candidate_path".to_string()),
+                    )
+                };
+            out.push(Srv6ResolvedPolicy {
+                headend: headend.clone(),
+                name: pol.name.clone(),
+                color: pol.color,
+                destination: pol.endpoint,
+                destination_node: dest_node,
+                binding_sid: pol.binding_sid,
+                path_nodes,
+                sids,
+                usid_carriers,
+                total_cost,
+                status,
+                failure_reason,
+            });
         }
     }
     out
@@ -481,231 +479,119 @@ fn compute_srv6_tilfa_backups(
     locator_routes: &BTreeMap<String, Vec<Srv6LocatorRoute>>,
 ) -> Vec<Srv6TiLfaBackup> {
     let mut backups = Vec::new();
+    let ti_lfa_map = crate::mpls::ti_lfa::collect_ti_lfa_configs(snapshot);
 
-    for (plr, dev_cfg) in snapshot.devices() {
-        let dev = &dev_cfg.neutral;
-        let msd = dev.srv6().and_then(|s| s.max_srh_sids);
-        let proc_tl = dev
-            .routing
-            .isis_processes
-            .iter()
-            .find_map(|p| p.ti_lfa.clone());
+    for ((plr, ifname), tl_cfg) in &ti_lfa_map {
+        let msd = snapshot
+            .device(plr)
+            .and_then(|d| d.neutral.srv6())
+            .and_then(|s| s.max_srh_sids);
+        let Some(primary_link) = ted
+            .links_by_node
+            .get(plr)
+            .and_then(|ls| ls.iter().find(|l| l.from_iface == *ifname))
+        else {
+            continue;
+        };
+        let protected_neighbor = primary_link.to.clone();
 
-        for (ifname, iface) in &dev.interfaces {
-            let tl_cfg = iface
-                .isis()
-                .and_then(|ic| {
-                    ic.ti_lfa.clone().or_else(|| {
-                        if ic.frr_ti_lfa {
-                            Some(hier_config_ir::TiLfaConfig {
-                                enabled: true,
-                                node_protection: ic.frr_tiebreaker_node_protecting.is_some(),
-                                srlg_protection: false,
-                                max_sr_labels: None,
-                                tiebreakers: Vec::new(),
-                            })
-                        } else {
-                            None
-                        }
-                    })
-                })
-                .or_else(|| proc_tl.clone());
-            let Some(tl_cfg) = tl_cfg.filter(|t| t.enabled) else {
+        for ((dest, algo), dest_loc) in node_locators {
+            if dest == plr {
+                continue;
+            }
+            let Some(spf) = flex_algo.lookup(*algo, plr, dest) else {
                 continue;
             };
-            let Some(primary_link) = ted
-                .links_by_node
-                .get(plr)
-                .and_then(|ls| ls.iter().find(|l| l.from_iface == *ifname))
-            else {
+            if !spf.next_hops.iter().any(|nh| nh.egress_iface == *ifname) {
                 continue;
-            };
-            let protected_neighbor = primary_link.to.clone();
+            }
 
-            for ((dest, algo), dest_loc) in node_locators {
-                if dest == plr {
-                    continue;
+            let mut modes = Vec::new();
+            if tl_cfg.node_protection && protected_neighbor != *dest {
+                modes.push(TiLfaProtectionType::NodeProtecting);
+            }
+            modes.push(TiLfaProtectionType::LinkProtecting);
+
+            let metric_type = flex_algo
+                .elected_fads
+                .get(algo)
+                .map_or(TeMetricType::Igp, |f| f.metric_type);
+
+            for protection in modes {
+                let mut req = CspfRequest::simple(plr, dest, metric_type);
+                req.exclude_links.insert((plr.clone(), ifname.clone()));
+                if protection == TiLfaProtectionType::NodeProtecting {
+                    req.exclude_nodes.insert(protected_neighbor.clone());
                 }
-                let Some(spf) = flex_algo.lookup(*algo, plr, dest) else {
+                let Ok(pc_path) = solve_cspf(ted, &req) else {
                     continue;
                 };
-                if !spf.next_hops.iter().any(|nh| nh.egress_iface == *ifname) {
+                let Some(first_hop) = pc_path.hops.first() else {
                     continue;
-                }
+                };
 
-                let mut modes = Vec::new();
-                if tl_cfg.node_protection && protected_neighbor != *dest {
-                    modes.push(TiLfaProtectionType::NodeProtecting);
-                }
-                modes.push(TiLfaProtectionType::LinkProtecting);
+                // Compute repair SIDs (`uN` + `uA`) along `pc_path` avoiding the failed link/node.
+                let (repair_sids, usid_carriers) = materialize_srv6_repair_list(
+                    &pc_path.nodes,
+                    &pc_path.hops,
+                    dest,
+                    *algo,
+                    plr,
+                    &protected_neighbor,
+                    protection,
+                    metric_type,
+                    ted,
+                    node_locators,
+                    adj_sids,
+                    dest_loc,
+                );
+                let exceeds_msd = msd.is_some_and(|lim| usid_carriers.len() > usize::from(lim));
+                let verified = verify_srv6_tilfa_loop_free(
+                    &first_hop.to,
+                    &usid_carriers,
+                    dest,
+                    plr,
+                    &protected_neighbor,
+                    protection,
+                    sid_tables,
+                    locator_routes,
+                );
 
-                let metric_type = flex_algo
-                    .elected_fads
-                    .get(algo)
-                    .map_or(TeMetricType::Igp, |f| f.metric_type);
-
-                for protection in modes {
-                    let mut req = CspfRequest::simple(plr, dest, metric_type);
-                    req.exclude_links.insert((plr.clone(), ifname.clone()));
-                    if protection == TiLfaProtectionType::NodeProtecting {
-                        req.exclude_nodes.insert(protected_neighbor.clone());
-                    }
-                    let Ok(pc_path) = solve_cspf(ted, &req) else {
-                        continue;
-                    };
-                    let Some(first_hop) = pc_path.hops.first() else {
-                        continue;
-                    };
-
-                    // Compute repair SIDs (`uN` + `uA`) along `pc_path` avoiding the failed link/node.
-                    let (repair_sids, usid_carriers) = materialize_srv6_repair_list(
-                        &pc_path.nodes,
-                        &pc_path.hops,
-                        dest,
-                        *algo,
-                        plr,
-                        &protected_neighbor,
-                        protection,
-                        metric_type,
-                        ted,
-                        node_locators,
-                        adj_sids,
-                        dest_loc,
-                    );
-                    let exceeds_msd = msd.is_some_and(|lim| usid_carriers.len() > usize::from(lim));
-                    let verified = verify_srv6_tilfa_loop_free(
-                        &first_hop.to,
-                        &usid_carriers,
-                        dest,
-                        plr,
-                        &protected_neighbor,
-                        protection,
-                        sid_tables,
-                        locator_routes,
-                    );
-
-                    backups.push(Srv6TiLfaBackup {
-                        plr: plr.clone(),
-                        protected_iface: ifname.clone(),
-                        protected_neighbor: protected_neighbor.clone(),
-                        locator_prefix: dest_loc.prefix,
-                        dest_node: dest.clone(),
-                        algorithm: *algo,
-                        backup_iface: first_hop.from_iface.clone(),
-                        backup_neighbor: first_hop.to.clone(),
-                        protection,
-                        repair_sids,
-                        usid_carriers,
-                        verified_loop_free: verified,
-                        exceeds_msd,
-                    });
-                    break;
-                }
+                backups.push(Srv6TiLfaBackup {
+                    plr: plr.clone(),
+                    protected_iface: ifname.clone(),
+                    protected_neighbor: protected_neighbor.clone(),
+                    locator_prefix: dest_loc.prefix,
+                    dest_node: dest.clone(),
+                    algorithm: *algo,
+                    backup_iface: first_hop.from_iface.clone(),
+                    backup_neighbor: first_hop.to.clone(),
+                    protection,
+                    repair_sids,
+                    usid_carriers,
+                    verified_loop_free: verified,
+                    exceeds_msd,
+                });
+                break;
             }
         }
     }
     backups
 }
 
-#[derive(Eq, PartialEq)]
-struct Srv6DagState {
-    cost: u64,
-    node: String,
-}
-
-impl Ord for Srv6DagState {
-    fn cmp(&self, other: &Self) -> Ordering {
-        other
-            .cost
-            .cmp(&self.cost)
-            .then_with(|| other.node.cmp(&self.node))
-    }
-}
-
-impl PartialOrd for Srv6DagState {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-fn srv6_all_shortest_paths_avoid(
-    origin: &str,
-    target: &str,
-    plr: &str,
-    protected_neighbor: &str,
-    protection: TiLfaProtectionType,
-    metric_type: TeMetricType,
-    ted: &TrafficEngineeringDb,
-) -> bool {
-    let hit_node =
-        |n: &str| protection == TiLfaProtectionType::NodeProtecting && n == protected_neighbor;
-    let hit_edge = |u: &str, v: &str| {
-        (u == plr && v == protected_neighbor)
-            || (u == protected_neighbor && v == plr)
-            || hit_node(u)
-            || hit_node(v)
-    };
-    if origin == target {
-        return !hit_node(origin);
-    }
-    if hit_node(origin) || hit_node(target) {
-        return false;
-    }
-
-    let mut dist: BTreeMap<String, (u64, bool)> = BTreeMap::new();
-    let mut heap = BinaryHeap::new();
-    dist.insert(origin.to_string(), (0, false));
-    heap.push(Srv6DagState {
-        cost: 0,
-        node: origin.to_string(),
-    });
-
-    while let Some(Srv6DagState { cost, node }) = heap.pop() {
-        let Some(&(best, tainted)) = dist.get(&node) else {
-            continue;
-        };
-        if cost > best {
-            continue;
-        }
-        let Some(links) = ted.links_by_node.get(&node) else {
-            continue;
-        };
-        for link in links {
-            let Some(w) = link.metric_cost(metric_type) else {
-                continue;
-            };
-            let nc = cost.saturating_add(w);
-            let nt = tainted || hit_edge(&link.from, &link.to);
-            match dist.get(&link.to).copied() {
-                None => {
-                    dist.insert(link.to.clone(), (nc, nt));
-                    heap.push(Srv6DagState {
-                        cost: nc,
-                        node: link.to.clone(),
-                    });
-                }
-                Some((pc, _)) if nc < pc => {
-                    dist.insert(link.to.clone(), (nc, nt));
-                    heap.push(Srv6DagState {
-                        cost: nc,
-                        node: link.to.clone(),
-                    });
-                }
-                Some((pc, pt)) if nc == pc => {
-                    let merged = pt || nt;
-                    if merged != pt {
-                        dist.insert(link.to.clone(), (pc, merged));
-                        heap.push(Srv6DagState {
-                            cost: pc,
-                            node: link.to.clone(),
-                        });
-                    }
-                }
-                Some(_) => {}
-            }
+fn push_srv6_node_loc(
+    node_locators: &BTreeMap<(String, u8), Srv6Locator>,
+    node_name: &str,
+    algo: u8,
+    repair_sids: &mut Vec<Ipv6Addr>,
+    usids: &mut Vec<u32>,
+) {
+    if let Some(loc) = node_locators.get(&(node_name.to_string(), algo)) {
+        repair_sids.push(loc.prefix.addr());
+        if loc.format.is_usid() {
+            usids.push(locator_usid(loc.prefix, loc.format));
         }
     }
-    dist.get(target).is_some_and(|&(_, tainted)| !tainted)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -727,20 +613,23 @@ fn materialize_srv6_repair_list(
     if k <= 1 {
         return (vec![dest_loc.prefix.addr()], vec![dest_loc.prefix.addr()]);
     }
+    let empty = BTreeSet::new();
+    let fail =
+        crate::mpls::ti_lfa::build_failure_set(plr, "", protected_neighbor, &empty, protection);
+    let avoids = |origin: &str, target: &str| {
+        crate::mpls::ti_lfa::all_shortest_paths_avoid_failure(
+            origin,
+            target,
+            metric_type,
+            &empty,
+            &empty,
+            &empty,
+            &fail,
+            ted,
+        )
+    };
 
-    let q = (1..=k)
-        .find(|&idx| {
-            srv6_all_shortest_paths_avoid(
-                &nodes[idx],
-                dest,
-                plr,
-                protected_neighbor,
-                protection,
-                metric_type,
-                ted,
-            )
-        })
-        .unwrap_or(k);
+    let q = (1..=k).find(|&idx| avoids(&nodes[idx], dest)).unwrap_or(k);
 
     let mut repair_sids = Vec::new();
     let mut usids = Vec::new();
@@ -750,34 +639,16 @@ fn materialize_srv6_repair_list(
             .rev()
             .find(|&idx| {
                 (idx == cur || node_locators.contains_key(&(nodes[idx].clone(), algo)))
-                    && srv6_all_shortest_paths_avoid(
-                        &nodes[cur],
-                        &nodes[idx],
-                        plr,
-                        protected_neighbor,
-                        protection,
-                        metric_type,
-                        ted,
-                    )
+                    && avoids(&nodes[cur], &nodes[idx])
             })
             .unwrap_or(cur);
 
         if p == q {
-            if let Some(loc) = node_locators.get(&(nodes[q].clone(), algo)) {
-                repair_sids.push(loc.prefix.addr());
-                if loc.format.is_usid() {
-                    usids.push(locator_usid(loc.prefix, loc.format));
-                }
-            }
+            push_srv6_node_loc(node_locators, &nodes[q], algo, &mut repair_sids, &mut usids);
             cur = q;
         } else {
-            if p > cur
-                && let Some(loc) = node_locators.get(&(nodes[p].clone(), algo))
-            {
-                repair_sids.push(loc.prefix.addr());
-                if loc.format.is_usid() {
-                    usids.push(locator_usid(loc.prefix, loc.format));
-                }
+            if p > cur {
+                push_srv6_node_loc(node_locators, &nodes[p], algo, &mut repair_sids, &mut usids);
             }
             if let Some((adj_ip, func_id)) = adj_sids.get(&(
                 nodes[p].clone(),
@@ -786,7 +657,6 @@ fn materialize_srv6_repair_list(
             )) {
                 repair_sids.push(*adj_ip);
                 if dest_loc.format.is_usid() {
-                    // For uSID: node uSID of `v[p]` (if not already pushed) followed by `func_id`.
                     if p == cur
                         && let Some(loc) = node_locators.get(&(nodes[p].clone(), algo))
                     {
@@ -836,6 +706,22 @@ fn verify_srv6_tilfa_loop_free(
     let mut carrier_idx = 0usize;
     let mut visited: BTreeSet<(String, Ipv6Addr, usize)> = BTreeSet::new();
 
+    let hits_protected_edge = |u: &str, v: &str| {
+        (u == plr && v == protected_neighbor) || (u == protected_neighbor && v == plr)
+    };
+    let advance_da = |addr: &mut Ipv6Addr, idx: &mut usize, fmt: Srv6SidFormat| -> bool {
+        if let Some(shifted) = shift_usid_da(*addr, fmt) {
+            *addr = shifted;
+            true
+        } else if *idx + 1 < carriers.len() {
+            *idx += 1;
+            *addr = carriers[*idx];
+            true
+        } else {
+            false
+        }
+    };
+
     for _ in 0..32 {
         if cur == dest {
             return true;
@@ -851,13 +737,7 @@ fn verify_srv6_tilfa_loop_free(
         if let Some(sid_entry) = sid_tables.get(&cur).and_then(|t| t.lookup(da)) {
             match sid_entry.behavior {
                 Srv6Behavior::UN | Srv6Behavior::End => {
-                    if let Some(shifted) = shift_usid_da(da, sid_entry.format) {
-                        da = shifted;
-                        continue;
-                    }
-                    if carrier_idx + 1 < carriers.len() {
-                        carrier_idx += 1;
-                        da = carriers[carrier_idx];
+                    if advance_da(&mut da, &mut carrier_idx, sid_entry.format) {
                         continue;
                     }
                     return cur == dest;
@@ -866,18 +746,10 @@ fn verify_srv6_tilfa_loop_free(
                     let Some(ref next) = sid_entry.next_hop_node else {
                         return false;
                     };
-                    if (cur == plr && next == protected_neighbor)
-                        || (cur == protected_neighbor && next == plr)
-                    {
+                    if hits_protected_edge(&cur, next) {
                         return false;
                     }
-                    if let Some(shifted) = shift_usid_da(da, sid_entry.format) {
-                        // Pop both node and func uSIDs by shifting twice when uA was packed after uN.
-                        da = shifted;
-                    } else if carrier_idx + 1 < carriers.len() {
-                        carrier_idx += 1;
-                        da = carriers[carrier_idx];
-                    }
+                    let _ = advance_da(&mut da, &mut carrier_idx, sid_entry.format);
                     cur.clone_from(next);
                     continue;
                 }
@@ -893,9 +765,7 @@ fn verify_srv6_tilfa_loop_free(
         }) else {
             return false;
         };
-        if (cur == plr && route.next_hop_node == protected_neighbor)
-            || (cur == protected_neighbor && route.next_hop_node == plr)
-        {
+        if hits_protected_edge(&cur, &route.next_hop_node) {
             return false;
         }
         cur.clone_from(&route.next_hop_node);

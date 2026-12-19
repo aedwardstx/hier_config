@@ -33,20 +33,31 @@ use crate::rib::{
 };
 use crate::route_arena::{PackedVrfRib, RouteArena};
 
+const fn prefix_matches_ospfv3_af(prefix: IpPrefix, af: Ospfv3AddressFamily) -> bool {
+    match (af, prefix) {
+        (Ospfv3AddressFamily::Ipv6Unicast, IpPrefix::V6(v6)) => !is_ipv6_link_local(v6.addr()),
+        (Ospfv3AddressFamily::Ipv4Unicast, IpPrefix::V4(_)) => true,
+        _ => false,
+    }
+}
+
+const fn is_redistributable_proto(
+    proto: RouteProtocol,
+    redist_connected: bool,
+    redist_static: bool,
+) -> bool {
+    (redist_connected && matches!(proto, RouteProtocol::Connected))
+        || (redist_static && matches!(proto, RouteProtocol::Static))
+}
+
 trait V6RibSource {
     fn has_prefix(&self, node: &str, vrf: &str, prefix: IpPrefix) -> bool;
     fn has_lpm(&self, node: &str, vrf: &str, ip: IpAddr) -> bool;
-    fn redistributable_v6_prefixes(
+    fn redistributable_prefixes(
         &self,
         node: &str,
         vrf: &str,
-        redist_connected: bool,
-        redist_static: bool,
-    ) -> BTreeSet<IpPrefix>;
-    fn redistributable_v4_prefixes(
-        &self,
-        node: &str,
-        vrf: &str,
+        af: Ospfv3AddressFamily,
         redist_connected: bool,
         redist_static: bool,
     ) -> BTreeSet<IpPrefix>;
@@ -65,10 +76,11 @@ impl V6RibSource for BTreeMap<String, BTreeMap<String, VrfRib>> {
             .is_some_and(|r| r.longest_prefix_match(ip).is_some())
     }
 
-    fn redistributable_v6_prefixes(
+    fn redistributable_prefixes(
         &self,
         node: &str,
         vrf: &str,
+        af: Ospfv3AddressFamily,
         redist_connected: bool,
         redist_static: bool,
     ) -> BTreeSet<IpPrefix> {
@@ -77,43 +89,11 @@ impl V6RibSource for BTreeMap<String, BTreeMap<String, VrfRib>> {
             return out;
         };
         for (&prefix, routes) in vrf_rib.routes() {
-            let IpPrefix::V6(v6) = prefix else {
-                continue;
-            };
-            if is_ipv6_link_local(v6.addr()) {
-                continue;
-            }
-            let should_redist = routes.iter().any(|r| {
-                (redist_connected && r.protocol == RouteProtocol::Connected)
-                    || (redist_static && r.protocol == RouteProtocol::Static)
-            });
-            if should_redist {
-                out.insert(prefix);
-            }
-        }
-        out
-    }
-
-    fn redistributable_v4_prefixes(
-        &self,
-        node: &str,
-        vrf: &str,
-        redist_connected: bool,
-        redist_static: bool,
-    ) -> BTreeSet<IpPrefix> {
-        let mut out = BTreeSet::new();
-        let Some(vrf_rib) = self.get(node).and_then(|m| m.get(vrf)) else {
-            return out;
-        };
-        for (&prefix, routes) in vrf_rib.routes() {
-            if !matches!(prefix, IpPrefix::V4(_)) {
-                continue;
-            }
-            let should_redist = routes.iter().any(|r| {
-                (redist_connected && r.protocol == RouteProtocol::Connected)
-                    || (redist_static && r.protocol == RouteProtocol::Static)
-            });
-            if should_redist {
+            if prefix_matches_ospfv3_af(prefix, af)
+                && routes
+                    .iter()
+                    .any(|r| is_redistributable_proto(r.protocol, redist_connected, redist_static))
+            {
                 out.insert(prefix);
             }
         }
@@ -143,10 +123,11 @@ impl V6RibSource
             .is_some_and(|r| longest_prefix_match_packed(r, route_arena, ip).is_some())
     }
 
-    fn redistributable_v6_prefixes(
+    fn redistributable_prefixes(
         &self,
         node: &str,
         vrf: &str,
+        af: Ospfv3AddressFamily,
         redist_connected: bool,
         redist_static: bool,
     ) -> BTreeSet<IpPrefix> {
@@ -156,42 +137,10 @@ impl V6RibSource
             return out;
         };
         for entry in packed_rib.iter() {
-            let proto = entry.protocol();
-            let should_redist = (redist_connected && proto == RouteProtocol::Connected)
-                || (redist_static && proto == RouteProtocol::Static);
-            if !should_redist {
-                continue;
-            }
-            let Some(prefix @ IpPrefix::V6(v6)) = route_arena.prefixes.get(entry.prefix) else {
-                continue;
-            };
-            if !is_ipv6_link_local(v6.addr()) {
-                out.insert(prefix);
-            }
-        }
-        out
-    }
-
-    fn redistributable_v4_prefixes(
-        &self,
-        node: &str,
-        vrf: &str,
-        redist_connected: bool,
-        redist_static: bool,
-    ) -> BTreeSet<IpPrefix> {
-        let mut out = BTreeSet::new();
-        let (packed_ribs, route_arena) = *self;
-        let Some(packed_rib) = packed_ribs.get(node).and_then(|m| m.get(vrf)) else {
-            return out;
-        };
-        for entry in packed_rib.iter() {
-            let proto = entry.protocol();
-            let should_redist = (redist_connected && proto == RouteProtocol::Connected)
-                || (redist_static && proto == RouteProtocol::Static);
-            if !should_redist {
-                continue;
-            }
-            if let Some(prefix @ IpPrefix::V4(_)) = route_arena.prefixes.get(entry.prefix) {
+            if is_redistributable_proto(entry.protocol(), redist_connected, redist_static)
+                && let Some(prefix) = route_arena.prefixes.get(entry.prefix)
+                && prefix_matches_ospfv3_af(prefix, af)
+            {
                 out.insert(prefix);
             }
         }
@@ -344,6 +293,26 @@ fn find_ospfv3_af_iface_cfg<'a>(
     None
 }
 
+fn match_ospfv3_af_pair(
+    model1: &NeutralConfig,
+    vrf1: &str,
+    iface1: &hier_config_ir::NeutralInterface,
+    model2: &NeutralConfig,
+    vrf2: &str,
+    iface2: &hier_config_ir::NeutralInterface,
+    af: Ospfv3AddressFamily,
+) -> Option<(u32, u32)> {
+    let iface1_cfg = (af == Ospfv3AddressFamily::Ipv6Unicast)
+        .then(|| iface1.ospfv3())
+        .flatten();
+    let iface2_cfg = (af == Ospfv3AddressFamily::Ipv6Unicast)
+        .then(|| iface2.ospfv3())
+        .flatten();
+    let (cfg1, p1) = find_ospfv3_af_iface_cfg(model1, vrf1, af, &iface1.name, iface1_cfg)?;
+    let (cfg2, p2) = find_ospfv3_af_iface_cfg(model2, vrf2, af, &iface2.name, iface2_cfg)?;
+    (!p1 && !p2 && cfg1.area == cfg2.area).then(|| (cfg1.area, cfg1.cost.unwrap_or(1).max(1)))
+}
+
 /// Computes all directed `OSPFv3` adjacencies from `snapshot` and `topology`.
 #[must_use]
 pub fn compute_ospfv3_adjacencies(
@@ -353,16 +322,16 @@ pub fn compute_ospfv3_adjacencies(
     let mut best_by_link: BTreeMap<Ospfv3AdjKey, Ospfv3Adjacency> = BTreeMap::new();
 
     for edge in topology.layer3.edges() {
-        let Some(dev1) = snapshot.devices().get(&edge.node1.node) else {
+        let (Some(dev1), Some(dev2)) = (
+            snapshot.devices().get(&edge.node1.node),
+            snapshot.devices().get(&edge.node2.node),
+        ) else {
             continue;
         };
-        let Some(dev2) = snapshot.devices().get(&edge.node2.node) else {
-            continue;
-        };
-        let Some(iface1) = dev1.neutral.interfaces.get(&edge.node1.interface) else {
-            continue;
-        };
-        let Some(iface2) = dev2.neutral.interfaces.get(&edge.node2.interface) else {
+        let (Some(iface1), Some(iface2)) = (
+            dev1.neutral.interfaces.get(&edge.node1.interface),
+            dev2.neutral.interfaces.get(&edge.node2.interface),
+        ) else {
             continue;
         };
         if !iface1.enabled || !iface2.enabled {
@@ -375,76 +344,74 @@ pub fn compute_ospfv3_adjacencies(
         }
 
         // 1. IPv6 Unicast OSPFv3 adjacencies over IPv6 L3 edges.
-        if let (IpAddr::V6(_ip1), IpAddr::V6(ip2)) = (edge.ip1, edge.ip2)
-            && let (Some((cfg1, p1)), Some((cfg2, p2))) = (
-                find_ospfv3_af_iface_cfg(
-                    &dev1.neutral,
-                    vrf1,
-                    Ospfv3AddressFamily::Ipv6Unicast,
-                    &iface1.name,
-                    iface1.ospfv3(),
-                ),
-                find_ospfv3_af_iface_cfg(
-                    &dev2.neutral,
-                    vrf2,
-                    Ospfv3AddressFamily::Ipv6Unicast,
-                    &iface2.name,
-                    iface2.ospfv3(),
-                ),
-            )
-            && !p1
-            && !p2
-            && cfg1.area == cfg2.area
-        {
-            let cost = cfg1.cost.unwrap_or(1).max(1);
-            let key = (
+        if let (IpAddr::V6(_), IpAddr::V6(ip2)) = (edge.ip1, edge.ip2)
+            && let Some((area, cost)) = match_ospfv3_af_pair(
+                &dev1.neutral,
+                vrf1,
+                iface1,
+                &dev2.neutral,
+                vrf2,
+                iface2,
                 Ospfv3AddressFamily::Ipv6Unicast,
-                edge.node1.node.clone(),
-                edge.vrf.clone(),
-                edge.node1.interface.clone(),
-                edge.node2.node.clone(),
-                edge.node2.interface.clone(),
-                cfg1.area,
-            );
-            let candidate = Ospfv3Adjacency {
-                node: edge.node1.node.clone(),
-                vrf: edge.vrf.clone(),
-                iface: edge.node1.interface.clone(),
-                peer_node: edge.node2.node.clone(),
-                peer_iface: edge.node2.interface.clone(),
-                peer_ip: ip2,
-                next_hop_ip: IpAddr::V6(ip2),
-                address_family: Ospfv3AddressFamily::Ipv6Unicast,
-                area: cfg1.area,
+            )
+        {
+            upsert_ospfv3_adjacency(
+                &mut best_by_link,
+                edge,
+                Ospfv3AddressFamily::Ipv6Unicast,
+                area,
                 cost,
-            };
-            match best_by_link.get(&key) {
-                None => {
-                    best_by_link.insert(key, candidate);
-                }
-                Some(existing) => {
-                    let replace = (is_ipv6_link_local(ip2)
-                        && !is_ipv6_link_local(existing.peer_ip))
+                ip2,
+                IpAddr::V6(ip2),
+                |existing| {
+                    (is_ipv6_link_local(ip2) && !is_ipv6_link_local(existing.peer_ip))
                         || (is_ipv6_link_local(ip2) == is_ipv6_link_local(existing.peer_ip)
-                            && ip2 < existing.peer_ip);
-                    if replace {
-                        best_by_link.insert(key, candidate);
-                    }
-                }
-            }
+                            && ip2 < existing.peer_ip)
+                },
+            );
         }
 
         // 2. IPv4 Unicast (`realm ipv4-unicast`, #8321) OSPFv3 adjacencies over shared L3 links.
-        insert_ospfv3_ipv4_adjacency(
-            edge,
+        if let Some((area, cost)) = match_ospfv3_af_pair(
             &dev1.neutral,
             vrf1,
             iface1,
             &dev2.neutral,
             vrf2,
             iface2,
-            &mut best_by_link,
-        );
+            Ospfv3AddressFamily::Ipv4Unicast,
+        ) {
+            let nh_ip = match edge.ip2 {
+                IpAddr::V4(v4) => IpAddr::V4(v4),
+                IpAddr::V6(v6) => iface2
+                    .ipv4_addresses()
+                    .first()
+                    .map_or(IpAddr::V6(v6), |p| IpAddr::V4(p.addr())),
+            };
+            let peer_v6 = match edge.ip2 {
+                IpAddr::V6(v6) => v6,
+                IpAddr::V4(_) => iface2
+                    .ipv6_addresses()
+                    .iter()
+                    .find(|p| is_ipv6_link_local(p.addr()))
+                    .or_else(|| iface2.ipv6_addresses().first())
+                    .map_or(Ipv6Addr::UNSPECIFIED, |p| p.addr()),
+            };
+            upsert_ospfv3_adjacency(
+                &mut best_by_link,
+                edge,
+                Ospfv3AddressFamily::Ipv4Unicast,
+                area,
+                cost,
+                peer_v6,
+                nh_ip,
+                |existing| {
+                    (nh_ip.is_ipv4() && existing.next_hop_ip.is_ipv6())
+                        || (nh_ip.is_ipv4() == existing.next_hop_ip.is_ipv4()
+                            && nh_ip < existing.next_hop_ip)
+                },
+            );
+        }
     }
 
     best_by_link.into_values().collect()
@@ -461,87 +428,41 @@ type Ospfv3AdjKey = (
 );
 
 #[allow(clippy::too_many_arguments)]
-fn insert_ospfv3_ipv4_adjacency(
-    edge: &hier_config_topology::Layer3Edge,
-    model1: &NeutralConfig,
-    vrf1: &str,
-    iface1: &hier_config_ir::NeutralInterface,
-    model2: &NeutralConfig,
-    vrf2: &str,
-    iface2: &hier_config_ir::NeutralInterface,
+fn upsert_ospfv3_adjacency(
     best_by_link: &mut BTreeMap<Ospfv3AdjKey, Ospfv3Adjacency>,
+    edge: &hier_config_topology::Layer3Edge,
+    address_family: Ospfv3AddressFamily,
+    area: u32,
+    cost: u32,
+    peer_ip: Ipv6Addr,
+    next_hop_ip: IpAddr,
+    should_replace: impl FnOnce(&Ospfv3Adjacency) -> bool,
 ) {
-    let (Some((cfg1, p1)), Some((cfg2, p2))) = (
-        find_ospfv3_af_iface_cfg(
-            model1,
-            vrf1,
-            Ospfv3AddressFamily::Ipv4Unicast,
-            &iface1.name,
-            None,
-        ),
-        find_ospfv3_af_iface_cfg(
-            model2,
-            vrf2,
-            Ospfv3AddressFamily::Ipv4Unicast,
-            &iface2.name,
-            None,
-        ),
-    ) else {
-        return;
-    };
-    if p1 || p2 || cfg1.area != cfg2.area {
-        return;
-    }
-    let nh_ip = match edge.ip2 {
-        IpAddr::V4(v4) => IpAddr::V4(v4),
-        IpAddr::V6(v6) => iface2
-            .ipv4_addresses()
-            .first()
-            .map_or(IpAddr::V6(v6), |p| IpAddr::V4(p.addr())),
-    };
-    let peer_v6 = match edge.ip2 {
-        IpAddr::V6(v6) => v6,
-        IpAddr::V4(_) => iface2
-            .ipv6_addresses()
-            .iter()
-            .find(|p| is_ipv6_link_local(p.addr()))
-            .or_else(|| iface2.ipv6_addresses().first())
-            .map_or(Ipv6Addr::UNSPECIFIED, |p| p.addr()),
-    };
-    let cost = cfg1.cost.unwrap_or(1).max(1);
     let key = (
-        Ospfv3AddressFamily::Ipv4Unicast,
+        address_family,
         edge.node1.node.clone(),
         edge.vrf.clone(),
         edge.node1.interface.clone(),
         edge.node2.node.clone(),
         edge.node2.interface.clone(),
-        cfg1.area,
+        area,
     );
-    let candidate = Ospfv3Adjacency {
-        node: edge.node1.node.clone(),
-        vrf: edge.vrf.clone(),
-        iface: edge.node1.interface.clone(),
-        peer_node: edge.node2.node.clone(),
-        peer_iface: edge.node2.interface.clone(),
-        peer_ip: peer_v6,
-        next_hop_ip: nh_ip,
-        address_family: Ospfv3AddressFamily::Ipv4Unicast,
-        area: cfg1.area,
-        cost,
-    };
-    match best_by_link.get(&key) {
-        None => {
-            best_by_link.insert(key, candidate);
-        }
-        Some(existing) => {
-            let replace = (nh_ip.is_ipv4() && existing.next_hop_ip.is_ipv6())
-                || (nh_ip.is_ipv4() == existing.next_hop_ip.is_ipv4()
-                    && nh_ip < existing.next_hop_ip);
-            if replace {
-                best_by_link.insert(key, candidate);
-            }
-        }
+    if best_by_link.get(&key).is_none_or(should_replace) {
+        best_by_link.insert(
+            key,
+            Ospfv3Adjacency {
+                node: edge.node1.node.clone(),
+                vrf: edge.vrf.clone(),
+                iface: edge.node1.interface.clone(),
+                peer_node: edge.node2.node.clone(),
+                peer_iface: edge.node2.interface.clone(),
+                peer_ip,
+                next_hop_ip,
+                address_family,
+                area,
+                cost,
+            },
+        );
     }
 }
 
@@ -605,51 +526,40 @@ fn compute_next_ospfv3_tables_with_source<S: V6RibSource>(
                 continue;
             }
             let vrf = iface.vrf().unwrap_or(DEFAULT_VRF).to_string();
-            if let Some((cfg, _passive)) = find_ospfv3_af_iface_cfg(
-                &dev.neutral,
-                &vrf,
+            for af in [
                 Ospfv3AddressFamily::Ipv6Unicast,
-                &iface.name,
-                iface.ospfv3(),
-            ) {
-                af_vrfs_seen.insert((Ospfv3AddressFamily::Ipv6Unicast, vrf.clone()));
-                let key = (Ospfv3AddressFamily::Ipv6Unicast, node.clone(), vrf.clone());
-                node_areas.entry(key.clone()).or_default().insert(cfg.area);
-                let stub_cost = cfg.cost.unwrap_or(1).max(1);
-                for &v6_prefix in iface.ipv6_addresses() {
-                    if is_ipv6_link_local(v6_prefix.addr()) {
-                        continue;
-                    }
-                    intra_originated
-                        .entry(key.clone())
-                        .or_default()
-                        .push(OriginatedV6Prefix {
-                            prefix: IpPrefix::V6(v6_prefix.canonical()),
-                            area: cfg.area,
-                            stub_cost,
-                        });
-                }
-            }
-            if let Some((cfg, _passive)) = find_ospfv3_af_iface_cfg(
-                &dev.neutral,
-                &vrf,
                 Ospfv3AddressFamily::Ipv4Unicast,
-                &iface.name,
-                None,
-            ) {
-                af_vrfs_seen.insert((Ospfv3AddressFamily::Ipv4Unicast, vrf.clone()));
-                let key = (Ospfv3AddressFamily::Ipv4Unicast, node.clone(), vrf);
+            ] {
+                let iface_cfg = (af == Ospfv3AddressFamily::Ipv6Unicast)
+                    .then(|| iface.ospfv3())
+                    .flatten();
+                let Some((cfg, _passive)) =
+                    find_ospfv3_af_iface_cfg(&dev.neutral, &vrf, af, &iface.name, iface_cfg)
+                else {
+                    continue;
+                };
+                af_vrfs_seen.insert((af, vrf.clone()));
+                let key = (af, node.clone(), vrf.clone());
                 node_areas.entry(key.clone()).or_default().insert(cfg.area);
                 let stub_cost = cfg.cost.unwrap_or(1).max(1);
-                for &v4_prefix in iface.ipv4_addresses() {
-                    intra_originated
-                        .entry(key.clone())
-                        .or_default()
-                        .push(OriginatedV6Prefix {
-                            prefix: IpPrefix::V4(v4_prefix.canonical()),
-                            area: cfg.area,
-                            stub_cost,
-                        });
+                let origs = intra_originated.entry(key).or_default();
+                let mut push_orig = |prefix| {
+                    origs.push(OriginatedV6Prefix {
+                        prefix,
+                        area: cfg.area,
+                        stub_cost,
+                    });
+                };
+                if af == Ospfv3AddressFamily::Ipv6Unicast {
+                    for &p in iface.ipv6_addresses() {
+                        if !is_ipv6_link_local(p.addr()) {
+                            push_orig(IpPrefix::V6(p.canonical()));
+                        }
+                    }
+                } else {
+                    for &p in iface.ipv4_addresses() {
+                        push_orig(IpPrefix::V4(p.canonical()));
+                    }
                 }
             }
         }
@@ -662,22 +572,13 @@ fn compute_next_ospfv3_tables_with_source<S: V6RibSource>(
             af_vrfs_seen.insert((af, proc.vrf.clone()));
             let key = (af, node.clone(), proc.vrf.clone());
             if proc.redistribute_connected || proc.redistribute_static {
-                let prefixes = match af {
-                    Ospfv3AddressFamily::Ipv6Unicast => ribs.redistributable_v6_prefixes(
-                        node,
-                        &proc.vrf,
-                        proc.redistribute_connected,
-                        proc.redistribute_static,
-                    ),
-                    Ospfv3AddressFamily::Ipv4Unicast => ribs.redistributable_v4_prefixes(
-                        node,
-                        &proc.vrf,
-                        proc.redistribute_connected,
-                        proc.redistribute_static,
-                    ),
-                    Ospfv3AddressFamily::Ipv6Multicast => BTreeSet::new(),
-                };
-                for prefix in prefixes {
+                for prefix in ribs.redistributable_prefixes(
+                    node,
+                    &proc.vrf,
+                    af,
+                    proc.redistribute_connected,
+                    proc.redistribute_static,
+                ) {
                     external_originated.entry(key.clone()).or_default().push(
                         OriginatedExternalV6 {
                             prefix,
@@ -731,50 +632,35 @@ fn compute_next_ospfv3_tables_with_source<S: V6RibSource>(
     }
 
     for ((af, vrf, area), graph) in &area_graph {
-        let area_nodes: Vec<String> = graph.keys().cloned().collect();
-        for src in &area_nodes {
-            let spf = run_ospfv3_dijkstra(src, graph);
-            let src_nv_key = (src.clone(), vrf.clone());
-            let src_af_key = (*af, src.clone(), vrf.clone());
-            for (dst, (path_cost, first_hops)) in &spf {
-                if dst == src {
+        for_each_ospfv3_spf_pair(graph, |src, dst, path_cost, first_hops| {
+            let src_nv_key = (src.to_string(), vrf.clone());
+            let src_af_key = (*af, src.to_string(), vrf.clone());
+            let dst_af_key = (*af, dst.to_string(), vrf.clone());
+            let Some(origs) = intra_originated.get(&dst_af_key) else {
+                return;
+            };
+            for orig in origs {
+                if orig.area != *area {
                     continue;
                 }
-                let dst_af_key = (*af, dst.clone(), vrf.clone());
-                let Some(origs) = intra_originated.get(&dst_af_key) else {
-                    continue;
-                };
-                for orig in origs {
-                    if orig.area != *area {
-                        continue;
-                    }
-                    let total_cost = path_cost.saturating_add(orig.stub_cost);
-                    best_intra_by_area
-                        .entry((src_af_key.clone(), *area))
-                        .or_default()
-                        .entry(orig.prefix)
-                        .and_modify(|c| *c = (*c).min(total_cost))
-                        .or_insert(total_cost);
-                    for (iface, peer_nh) in first_hops {
-                        candidates
-                            .entry(src_nv_key.clone())
-                            .or_default()
-                            .entry(orig.prefix)
-                            .or_default()
-                            .push(Ospfv3RouteEntry {
-                                prefix: orig.prefix,
-                                protocol: RouteProtocol::Ospf,
-                                cost: total_cost,
-                                forwarder_cost: 0,
-                                next_hop: RibNextHop::InterfaceAndIp {
-                                    interface: iface.clone(),
-                                    address: *peer_nh,
-                                },
-                            });
-                    }
-                }
+                let total_cost = path_cost.saturating_add(orig.stub_cost);
+                best_intra_by_area
+                    .entry((src_af_key.clone(), *area))
+                    .or_default()
+                    .entry(orig.prefix)
+                    .and_modify(|c| *c = (*c).min(total_cost))
+                    .or_insert(total_cost);
+                push_ospfv3_candidates(
+                    &mut candidates,
+                    &src_nv_key,
+                    orig.prefix,
+                    RouteProtocol::Ospf,
+                    total_cost,
+                    0,
+                    first_hops,
+                );
             }
-        }
+        });
     }
 
     // 4. ABR inter-area summary propagation (area X <-> area 0).
@@ -804,40 +690,24 @@ fn compute_next_ospfv3_tables_with_source<S: V6RibSource>(
     }
 
     for ((af, vrf, area), graph) in &area_graph {
-        let area_nodes: Vec<String> = graph.keys().cloned().collect();
-        for src in &area_nodes {
-            let spf = run_ospfv3_dijkstra(src, graph);
-            let src_nv_key = (src.clone(), vrf.clone());
-            for (dst, (path_cost, first_hops)) in &spf {
-                if dst == src {
-                    continue;
-                }
-                let dst_af_key = (*af, dst.clone(), vrf.clone());
-                let Some(summaries) = abr_summaries.get(&(dst_af_key, *area)) else {
-                    continue;
-                };
-                for (&prefix, &summary_cost) in summaries {
-                    let total_cost = path_cost.saturating_add(summary_cost);
-                    for (iface, peer_nh) in first_hops {
-                        candidates
-                            .entry(src_nv_key.clone())
-                            .or_default()
-                            .entry(prefix)
-                            .or_default()
-                            .push(Ospfv3RouteEntry {
-                                prefix,
-                                protocol: RouteProtocol::OspfInterArea,
-                                cost: total_cost,
-                                forwarder_cost: 0,
-                                next_hop: RibNextHop::InterfaceAndIp {
-                                    interface: iface.clone(),
-                                    address: *peer_nh,
-                                },
-                            });
-                    }
-                }
+        for_each_ospfv3_spf_pair(graph, |src, dst, path_cost, first_hops| {
+            let src_nv_key = (src.to_string(), vrf.clone());
+            let dst_af_key = (*af, dst.to_string(), vrf.clone());
+            let Some(summaries) = abr_summaries.get(&(dst_af_key, *area)) else {
+                return;
+            };
+            for (&prefix, &summary_cost) in summaries {
+                push_ospfv3_candidates(
+                    &mut candidates,
+                    &src_nv_key,
+                    prefix,
+                    RouteProtocol::OspfInterArea,
+                    path_cost.saturating_add(summary_cost),
+                    0,
+                    first_hops,
+                );
             }
-        }
+        });
     }
 
     // 5. Type-2 external routes (propagated across the AF+VRF OSPFv3 graph).
@@ -846,72 +716,74 @@ fn compute_next_ospfv3_tables_with_source<S: V6RibSource>(
             let Some(graph) = vrf_graph.get(&(*af, vrf.clone())) else {
                 continue;
             };
-            let vrf_nodes: Vec<String> = graph.keys().cloned().collect();
-            for src in &vrf_nodes {
-                let spf = run_ospfv3_dijkstra(src, graph);
-                let src_nv_key = (src.clone(), vrf.clone());
-                for (dst, (path_cost, first_hops)) in &spf {
-                    if dst == src {
-                        continue;
-                    }
-                    let dst_af_key = (*af, dst.clone(), vrf.clone());
-                    let Some(exts) = external_originated.get(&dst_af_key) else {
-                        continue;
-                    };
-                    for ext in exts {
-                        for (iface, peer_nh) in first_hops {
-                            candidates
-                                .entry(src_nv_key.clone())
-                                .or_default()
-                                .entry(ext.prefix)
-                                .or_default()
-                                .push(Ospfv3RouteEntry {
-                                    prefix: ext.prefix,
-                                    protocol: RouteProtocol::OspfE2,
-                                    cost: ext.metric,
-                                    forwarder_cost: *path_cost,
-                                    next_hop: RibNextHop::InterfaceAndIp {
-                                        interface: iface.clone(),
-                                        address: *peer_nh,
-                                    },
-                                });
-                        }
-                    }
+            for_each_ospfv3_spf_pair(graph, |src, dst, path_cost, first_hops| {
+                let src_nv_key = (src.to_string(), vrf.clone());
+                let dst_af_key = (*af, dst.to_string(), vrf.clone());
+                let Some(exts) = external_originated.get(&dst_af_key) else {
+                    return;
+                };
+                for ext in exts {
+                    push_ospfv3_candidates(
+                        &mut candidates,
+                        &src_nv_key,
+                        ext.prefix,
+                        RouteProtocol::OspfE2,
+                        ext.metric,
+                        path_cost,
+                        first_hops,
+                    );
                 }
-            }
+            });
         }
     }
 
     // 6. Select best OSPFv3 routes per (node, vrf, prefix) preserving ECMP ties.
-    let mut tables: Ospfv3Tables = BTreeMap::new();
-    for (nv_key, by_prefix) in candidates {
-        let mut selected_map: BTreeMap<IpPrefix, Vec<Ospfv3RouteEntry>> = BTreeMap::new();
-        for (prefix, mut routes) in by_prefix {
-            routes.sort_by_key(|r| (ospfv3_protocol_rank(r.protocol), r.cost, r.forwarder_cost));
-            let Some(best) = routes.first() else {
-                continue;
-            };
-            let best_key = (
-                ospfv3_protocol_rank(best.protocol),
-                best.cost,
-                best.forwarder_cost,
-            );
-            let mut winners: Vec<Ospfv3RouteEntry> = routes
-                .into_iter()
-                .filter(|r| {
-                    (ospfv3_protocol_rank(r.protocol), r.cost, r.forwarder_cost) == best_key
-                })
-                .collect();
-            winners.sort();
-            winners.dedup();
-            selected_map.insert(prefix, winners);
-        }
-        if !selected_map.is_empty() {
-            tables.insert(nv_key, selected_map);
+    crate::eigrp_rip::select_best_routes(
+        candidates,
+        |r| (ospfv3_protocol_rank(r.protocol), r.cost, r.forwarder_cost),
+        PartialEq::eq,
+    )
+}
+
+fn for_each_ospfv3_spf_pair(
+    graph: &BTreeMap<String, Vec<&Ospfv3Adjacency>>,
+    mut f: impl FnMut(&str, &str, u32, &[(String, IpAddr)]),
+) {
+    for src in graph.keys() {
+        let spf = run_ospfv3_dijkstra(src, graph);
+        for (dst, (path_cost, first_hops)) in &spf {
+            if dst != src {
+                f(src, dst, *path_cost, first_hops);
+            }
         }
     }
-
-    tables
+}
+fn push_ospfv3_candidates(
+    candidates: &mut BTreeMap<NodeVrfKey, BTreeMap<IpPrefix, Vec<Ospfv3RouteEntry>>>,
+    src_nv_key: &NodeVrfKey,
+    prefix: IpPrefix,
+    protocol: RouteProtocol,
+    cost: u32,
+    forwarder_cost: u32,
+    first_hops: &[(String, IpAddr)],
+) {
+    let bucket = candidates
+        .entry(src_nv_key.clone())
+        .or_default()
+        .entry(prefix)
+        .or_default();
+    for (iface, peer_nh) in first_hops {
+        bucket.push(Ospfv3RouteEntry {
+            prefix,
+            protocol,
+            cost,
+            forwarder_cost,
+            next_hop: RibNextHop::InterfaceAndIp {
+                interface: iface.clone(),
+                address: *peer_nh,
+            },
+        });
+    }
 }
 
 const fn ospfv3_protocol_rank(proto: RouteProtocol) -> u8 {
@@ -952,31 +824,18 @@ fn run_ospfv3_dijkstra(src: &str, graph: &BTreeMap<String, Vec<&Ospfv3Adjacency>
             } else {
                 u_hops.clone()
             };
-            match dist.get(&adj.peer_node).copied() {
-                None => {
-                    dist.insert(adj.peer_node.clone(), next_cost);
-                    let entry = first_hops.entry(adj.peer_node.clone()).or_default();
-                    for h in hop_set {
-                        entry.insert(h);
-                    }
-                    heap.push(Reverse((next_cost, adj.peer_node.clone())));
-                }
-                Some(prev) if next_cost < prev => {
-                    dist.insert(adj.peer_node.clone(), next_cost);
-                    let entry = first_hops.entry(adj.peer_node.clone()).or_default();
-                    entry.clear();
-                    for h in hop_set {
-                        entry.insert(h);
-                    }
-                    heap.push(Reverse((next_cost, adj.peer_node.clone())));
-                }
-                Some(prev) if next_cost == prev => {
-                    let entry = first_hops.entry(adj.peer_node.clone()).or_default();
-                    for h in hop_set {
-                        entry.insert(h);
-                    }
-                }
-                Some(_) => {}
+            let prev = dist.get(&adj.peer_node).copied();
+            if prev.is_none_or(|p| next_cost < p) {
+                dist.insert(adj.peer_node.clone(), next_cost);
+                let entry = first_hops.entry(adj.peer_node.clone()).or_default();
+                entry.clear();
+                entry.extend(hop_set);
+                heap.push(Reverse((next_cost, adj.peer_node.clone())));
+            } else if prev == Some(next_cost) {
+                first_hops
+                    .entry(adj.peer_node.clone())
+                    .or_default()
+                    .extend(hop_set);
             }
         }
     }
@@ -997,26 +856,16 @@ pub fn append_ospfv3_rib_routes(
     ospfv3_tables: &Ospfv3Tables,
     dynamic_by_vrf: &mut BTreeMap<String, Vec<RibRoute>>,
 ) {
-    let lower = (device_name.to_string(), String::new());
-    for ((node, vrf), by_prefix) in ospfv3_tables
-        .range(lower..)
-        .take_while(|((n, _), _)| n == device_name)
-    {
-        debug_assert_eq!(node, device_name);
-        let target = dynamic_by_vrf.entry(vrf.clone()).or_default();
-        for routes in by_prefix.values() {
-            for r in routes {
-                target.push(RibRoute {
-                    prefix: r.prefix,
-                    protocol: r.protocol,
-                    admin_distance: OSPF_ADMIN_DISTANCE,
-                    metric: r.cost,
-                    next_hop: r.next_hop.clone(),
-                    tag: None,
-                });
-            }
-        }
-    }
+    crate::eigrp_rip::append_vrf_rib_routes(device_name, ospfv3_tables, dynamic_by_vrf, |r| {
+        Some(RibRoute {
+            prefix: r.prefix,
+            protocol: r.protocol,
+            admin_distance: OSPF_ADMIN_DISTANCE,
+            metric: r.cost,
+            next_hop: r.next_hop.clone(),
+            tag: None,
+        })
+    });
 }
 
 /// Incrementally advances `ospfv3_tables` in place, skipping full Dijkstra SPF on
@@ -1047,19 +896,7 @@ pub(crate) fn step_ospfv3_tables_dirty(
 
     let rib_source = (packed_ribs, route_arena);
     let next = compute_next_ospfv3_tables_with_source(snapshot, adjacencies, &rib_source);
-    let mut changed = FxHashSet::default();
-    for (key, val) in &next {
-        if ospfv3_tables.get(key) != Some(val) {
-            changed.insert(key.clone());
-        }
-    }
-    for key in ospfv3_tables.keys() {
-        if !next.contains_key(key) {
-            changed.insert(key.clone());
-        }
-    }
-    *ospfv3_tables = next;
-    changed
+    crate::eigrp_rip::diff_replace_full(ospfv3_tables, next)
 }
 
 /// Incrementally advances `bgp_v6_tables` in place, skipping recomputation on
@@ -1092,19 +929,7 @@ pub(crate) fn step_bgp_v6_tables_dirty(
     let rib_source = (packed_ribs, route_arena);
     let next =
         compute_next_bgp_v6_tables_with_source(snapshot, topology, &rib_source, bgp_v6_tables);
-    let mut changed = FxHashSet::default();
-    for (key, val) in &next {
-        if bgp_v6_tables.get(key) != Some(val) {
-            changed.insert(key.clone());
-        }
-    }
-    for key in bgp_v6_tables.keys() {
-        if !next.contains_key(key) {
-            changed.insert(key.clone());
-        }
-    }
-    *bgp_v6_tables = next;
-    changed
+    crate::eigrp_rip::diff_replace_full(bgp_v6_tables, next)
 }
 
 // ===========================================================================
@@ -1172,12 +997,8 @@ fn compute_next_bgp_v6_tables_with_source<S: V6RibSource>(
             let router_id = effective_bgp_router_id(&dev.neutral, proc);
             let nv_key = (node.clone(), proc.vrf.clone());
 
-            // Explicitly configured `network <v6>` statements.
-            for &net in &v6_cfg.networks {
-                let prefix = IpPrefix::V6(net.canonical());
-                if !ribs.has_prefix(node, &proc.vrf, prefix) {
-                    continue;
-                }
+            let weight = proc.default_local_weight.unwrap_or(LOCAL_BGP_WEIGHT);
+            let mut push_local = |prefix: IpPrefix, origin: BgpOrigin| {
                 candidates
                     .entry(nv_key.clone())
                     .or_default()
@@ -1188,10 +1009,10 @@ fn compute_next_bgp_v6_tables_with_source<S: V6RibSource>(
                         next_hop: Ipv6Addr::UNSPECIFIED,
                         egress_iface: None,
                         is_ebgp: false,
-                        weight: proc.default_local_weight.unwrap_or(LOCAL_BGP_WEIGHT),
+                        weight,
                         local_preference: DEFAULT_BGP_LOCAL_PREFERENCE,
                         as_path: Vec::new(),
-                        origin: BgpOrigin::Igp,
+                        origin,
                         med: 0,
                         communities: BTreeSet::new(),
                         tag: None,
@@ -1199,37 +1020,26 @@ fn compute_next_bgp_v6_tables_with_source<S: V6RibSource>(
                         peer_ip: Ipv6Addr::UNSPECIFIED,
                         locally_originated: true,
                     });
+            };
+
+            // Explicitly configured `network <v6>` statements.
+            for &net in &v6_cfg.networks {
+                let prefix = IpPrefix::V6(net.canonical());
+                if ribs.has_prefix(node, &proc.vrf, prefix) {
+                    push_local(prefix, BgpOrigin::Igp);
+                }
             }
 
             // Redistribution of connected / static IPv6 routes.
             if v6_cfg.redistribute_connected || v6_cfg.redistribute_static {
-                for prefix in ribs.redistributable_v6_prefixes(
+                for prefix in ribs.redistributable_prefixes(
                     node,
                     &proc.vrf,
+                    Ospfv3AddressFamily::Ipv6Unicast,
                     v6_cfg.redistribute_connected,
                     v6_cfg.redistribute_static,
                 ) {
-                    candidates
-                        .entry(nv_key.clone())
-                        .or_default()
-                        .entry(prefix)
-                        .or_default()
-                        .push(BgpV6Route {
-                            prefix,
-                            next_hop: Ipv6Addr::UNSPECIFIED,
-                            egress_iface: None,
-                            is_ebgp: false,
-                            weight: proc.default_local_weight.unwrap_or(LOCAL_BGP_WEIGHT),
-                            local_preference: DEFAULT_BGP_LOCAL_PREFERENCE,
-                            as_path: Vec::new(),
-                            origin: BgpOrigin::Incomplete,
-                            med: 0,
-                            communities: BTreeSet::new(),
-                            tag: None,
-                            origin_router_id: router_id,
-                            peer_ip: Ipv6Addr::UNSPECIFIED,
-                            locally_originated: true,
-                        });
+                    push_local(prefix, BgpOrigin::Incomplete);
                 }
             }
         }
@@ -1308,42 +1118,21 @@ fn compute_next_bgp_v6_tables_with_source<S: V6RibSource>(
                     }
 
                     // Build export RoutePolicyContext.
-                    let mut ctx = RoutePolicyContext {
-                        prefix: route.prefix,
-                        local_preference: if session.is_ebgp {
-                            DEFAULT_BGP_LOCAL_PREFERENCE
-                        } else {
-                            route.local_preference
-                        },
-                        metric: route.med,
-                        as_path: route.as_path.clone(),
-                        communities: route.communities.clone(),
-                        next_hop: None,
-                        origin: Some(route.origin),
-                        tag: route.tag,
-                        color: None,
-                        color2: None,
-                        satisfied_conditions: hier_config_ir::empty_satisfied_conditions(),
-                        source_vrf: None,
-                        next_hop_self: false,
-                        protocol: None,
-                        weight: None,
-                        source_protocol: Some(RouteSourceProtocol::Bgp),
-                        is_external_route: route.is_ebgp,
+                    let mut ctx = RoutePolicyContext::new(route.prefix);
+                    ctx.local_preference = if session.is_ebgp {
+                        DEFAULT_BGP_LOCAL_PREFERENCE
+                    } else {
+                        route.local_preference
                     };
+                    ctx.metric = route.med;
+                    ctx.as_path.clone_from(&route.as_path);
+                    ctx.communities.clone_from(&route.communities);
+                    ctx.origin = Some(route.origin);
+                    ctx.tag = route.tag;
+                    ctx.source_protocol = Some(RouteSourceProtocol::Bgp);
+                    ctx.is_external_route = route.is_ebgp;
 
-                    if let Some(pol_name) = export_pol_name
-                        && let Some(policy) = peer_dev.neutral.policy.route_policies.get(pol_name)
-                        && !evaluate_route_policy_full(
-                            policy,
-                            &mut ctx,
-                            &peer_dev.neutral.policy.prefix_lists,
-                            &peer_dev.neutral.policy.community_lists,
-                            &peer_dev.neutral.policy.as_path_lists,
-                            peer_dev.neutral.ipv4_acls_or_empty(),
-                            &peer_dev.neutral.policy.route_policies,
-                        )
-                    {
+                    if !eval_bgp_v6_policy(&peer_dev.neutral, export_pol_name, &mut ctx) {
                         continue;
                     }
 
@@ -1364,36 +1153,15 @@ fn compute_next_bgp_v6_tables_with_source<S: V6RibSource>(
                         } else {
                             (route.next_hop, None)
                         };
-
-                    if let Some(IpAddr::V6(override_nh)) = ctx.next_hop {
-                        next_hop = override_nh;
-                        if !is_ipv6_link_local(override_nh) {
-                            egress_iface = None;
-                        }
-                    }
+                    apply_v6_nh_override(ctx.next_hop, &mut next_hop, &mut egress_iface);
 
                     // Evaluate import policy on receiving router.
-                    if let Some(pol_name) = import_pol_name
-                        && let Some(policy) = dev.neutral.policy.route_policies.get(pol_name)
-                    {
+                    if import_pol_name.is_some() {
                         ctx.next_hop = None;
-                        if !evaluate_route_policy_full(
-                            policy,
-                            &mut ctx,
-                            &dev.neutral.policy.prefix_lists,
-                            &dev.neutral.policy.community_lists,
-                            &dev.neutral.policy.as_path_lists,
-                            dev.neutral.ipv4_acls_or_empty(),
-                            &dev.neutral.policy.route_policies,
-                        ) {
+                        if !eval_bgp_v6_policy(&dev.neutral, import_pol_name, &mut ctx) {
                             continue;
                         }
-                        if let Some(IpAddr::V6(override_nh)) = ctx.next_hop {
-                            next_hop = override_nh;
-                            if !is_ipv6_link_local(override_nh) {
-                                egress_iface = None;
-                            }
-                        }
+                        apply_v6_nh_override(ctx.next_hop, &mut next_hop, &mut egress_iface);
                     }
 
                     // Verify next-hop reachability:
@@ -1457,6 +1225,41 @@ fn compute_next_bgp_v6_tables_with_source<S: V6RibSource>(
     next_tables
 }
 
+fn eval_bgp_v6_policy(
+    model: &NeutralConfig,
+    pol_name: Option<&str>,
+    ctx: &mut RoutePolicyContext,
+) -> bool {
+    let Some(name) = pol_name else {
+        return true;
+    };
+    let Some(policy) = model.policy.route_policies.get(name) else {
+        return true;
+    };
+    evaluate_route_policy_full(
+        policy,
+        ctx,
+        &model.policy.prefix_lists,
+        &model.policy.community_lists,
+        &model.policy.as_path_lists,
+        model.ipv4_acls_or_empty(),
+        &model.policy.route_policies,
+    )
+}
+
+fn apply_v6_nh_override(
+    override_ip: Option<IpAddr>,
+    next_hop: &mut Ipv6Addr,
+    egress_iface: &mut Option<String>,
+) {
+    if let Some(IpAddr::V6(override_nh)) = override_ip {
+        *next_hop = override_nh;
+        if !is_ipv6_link_local(override_nh) {
+            *egress_iface = None;
+        }
+    }
+}
+
 fn resolve_bgp_v6_session<S: V6RibSource>(
     topology: &SynthesizedTopology,
     v6_owner: &BTreeMap<(String, Ipv6Addr), String>,
@@ -1473,12 +1276,24 @@ fn resolve_bgp_v6_session<S: V6RibSource>(
     let peer_as = nbr.remote_as?;
     let is_ebgp = peer_as != local_proc.local_as;
 
+    let make_session = |local_ip, peer_node, egress_iface| BgpV6Session {
+        local_node: local_node.to_string(),
+        vrf: local_proc.vrf.clone(),
+        local_ip,
+        peer_node,
+        peer_ip,
+        egress_iface,
+        is_ebgp,
+        local_as: local_proc.local_as,
+        peer_as,
+    };
+
     // 1. Check direct L3 edges first (mandatory for fe80:: link-local peers and 1-hop eBGP).
     for edge in topology.layer3.edges() {
-        if edge.node1.node != local_node || edge.vrf != local_proc.vrf {
-            continue;
-        }
-        if edge.ip2 != IpAddr::V6(peer_ip) {
+        if edge.node1.node != local_node
+            || edge.vrf != local_proc.vrf
+            || edge.ip2 != IpAddr::V6(peer_ip)
+        {
             continue;
         }
         let IpAddr::V6(local_ip) = edge.ip1 else {
@@ -1489,26 +1304,15 @@ fn resolve_bgp_v6_session<S: V6RibSource>(
         {
             continue;
         }
-        return Some(BgpV6Session {
-            local_node: local_node.to_string(),
-            vrf: local_proc.vrf.clone(),
+        return Some(make_session(
             local_ip,
-            peer_node: edge.node2.node.clone(),
-            peer_ip,
-            egress_iface: Some(edge.node1.interface.clone()),
-            is_ebgp,
-            local_as: local_proc.local_as,
-            peer_as,
-        });
+            edge.node2.node.clone(),
+            Some(edge.node1.interface.clone()),
+        ));
     }
 
-    // Link-local peers must be directly connected.
-    if is_ipv6_link_local(peer_ip) {
-        return None;
-    }
-
-    // 1-hop eBGP without multihop requires a direct L3 edge.
-    if is_ebgp && nbr.ebgp_multihop.is_none() {
+    // Link-local peers must be directly connected; 1-hop eBGP without multihop requires a direct L3 edge.
+    if is_ipv6_link_local(peer_ip) || (is_ebgp && nbr.ebgp_multihop.is_none()) {
         return None;
     }
 
@@ -1519,17 +1323,15 @@ fn resolve_bgp_v6_session<S: V6RibSource>(
     }
 
     let local_ip = resolve_local_bgp_v6_ip(local_model, &local_proc.vrf, nbr)?;
-    Some(BgpV6Session {
-        local_node: local_node.to_string(),
-        vrf: local_proc.vrf.clone(),
-        local_ip,
-        peer_node,
-        peer_ip,
-        egress_iface: None,
-        is_ebgp,
-        local_as: local_proc.local_as,
-        peer_as,
-    })
+    Some(make_session(local_ip, peer_node, None))
+}
+
+fn first_global_v6(iface: &hier_config_ir::NeutralInterface) -> Option<Ipv6Addr> {
+    iface
+        .ipv6_addresses()
+        .iter()
+        .find(|p| !is_ipv6_link_local(p.addr()))
+        .map(|p| p.addr())
 }
 
 fn resolve_local_bgp_v6_ip(
@@ -1541,31 +1343,16 @@ fn resolve_local_bgp_v6_ip(
         return Some(ip);
     }
     if let Some(src_iface) = &nbr.update_source
-        && let Some(iface) = model.interfaces.get(src_iface)
-        && iface.enabled
-        && let Some(p) = iface
-            .ipv6_addresses()
-            .iter()
-            .find(|p| !is_ipv6_link_local(p.addr()))
+        && let Some(iface) = model.interfaces.get(src_iface).filter(|i| i.enabled)
+        && let Some(ip) = first_global_v6(iface)
     {
-        return Some(p.addr());
+        return Some(ip);
     }
-    for iface in model.interfaces.values() {
-        if !iface.enabled {
-            continue;
-        }
-        if iface.vrf().unwrap_or(DEFAULT_VRF) != vrf {
-            continue;
-        }
-        if let Some(p) = iface
-            .ipv6_addresses()
-            .iter()
-            .find(|p| !is_ipv6_link_local(p.addr()))
-        {
-            return Some(p.addr());
-        }
-    }
-    None
+    model
+        .interfaces
+        .values()
+        .filter(|i| i.enabled && i.vrf().unwrap_or(DEFAULT_VRF) == vrf)
+        .find_map(first_global_v6)
 }
 
 fn compare_bgp_v6_routes(a: &BgpV6Route, b: &BgpV6Route) -> std::cmp::Ordering {
