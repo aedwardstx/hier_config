@@ -1911,7 +1911,7 @@ pub fn acl_matches_route_prefix(acl: &IpAccessList, prefix: IpPrefix) -> bool {
     };
     let net = v4.canonical().addr();
     let mask = v4.mask();
-    if acl.lines.len() >= 8 {
+    let tail = if acl.lines.len() >= 8 {
         let route_net = net.to_bits();
         let route_mask = mask.to_bits();
         let (chunks, remainder) = acl.lines.as_chunks::<8>();
@@ -1936,20 +1936,11 @@ pub fn acl_matches_route_prefix(acl: &IpAccessList, prefix: IpPrefix) -> bool {
                 return chunk[hit].action == AclAction::Permit;
             }
         }
-        for line in remainder {
-            let src_ok = line
-                .src_prefix
-                .is_none_or(|sp| sp.canonical().contains(net));
-            let dst_ok = line
-                .dst_prefix
-                .is_none_or(|dp| dp.canonical().contains(mask));
-            if src_ok && dst_ok {
-                return line.action == AclAction::Permit;
-            }
-        }
-        return false;
-    }
-    for line in &acl.lines {
+        remainder
+    } else {
+        &acl.lines
+    };
+    for line in tail {
         let src_ok = line
             .src_prefix
             .is_none_or(|sp| sp.canonical().contains(net));

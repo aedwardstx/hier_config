@@ -428,11 +428,11 @@ impl BgpRibQuestion {
         let mut ip_cache: Vec<(IpAddr, String)> = Vec::new();
         let mut rid_cache: Vec<(std::net::Ipv4Addr, String)> = Vec::new();
 
-        if let Some(filter_prefix) = self.prefix {
+        let mut emit = |prefix: IpPrefix| {
             emit_bgp_prefix_rows(
                 node,
                 vrf,
-                filter_prefix,
+                prefix,
                 loc_map,
                 best_map,
                 backup_map,
@@ -440,6 +440,10 @@ impl BgpRibQuestion {
                 &mut rid_cache,
                 rows,
             );
+        };
+
+        if let Some(filter_prefix) = self.prefix {
+            emit(filter_prefix);
             return;
         }
 
@@ -447,17 +451,7 @@ impl BgpRibQuestion {
             && backup_map.is_none_or(|m| m.len() == loc_map.len());
         if same_keys {
             for &prefix in loc_map.keys() {
-                emit_bgp_prefix_rows(
-                    node,
-                    vrf,
-                    prefix,
-                    loc_map,
-                    best_map,
-                    backup_map,
-                    &mut ip_cache,
-                    &mut rid_cache,
-                    rows,
-                );
+                emit(prefix);
             }
             return;
         }
@@ -470,17 +464,7 @@ impl BgpRibQuestion {
             prefixes.extend(m.keys().copied());
         }
         for prefix in prefixes {
-            emit_bgp_prefix_rows(
-                node,
-                vrf,
-                prefix,
-                loc_map,
-                best_map,
-                backup_map,
-                &mut ip_cache,
-                &mut rid_cache,
-                rows,
-            );
+            emit(prefix);
         }
     }
 }
