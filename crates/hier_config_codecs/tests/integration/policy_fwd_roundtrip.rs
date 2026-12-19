@@ -1,15 +1,11 @@
 //! Lossless round-trip tests for ACL object-groups, NAT rules/pools, and PBR
 //! bindings across Cisco IOS, Arista EOS, Cisco NX-OS, and Cisco IOS-XR codecs.
 
+use crate::common::{ip4, lower_raw as parse_and_lower, render_and_relower};
 use hier_config_codecs::{lower_tree, render_tree};
-use hier_config_core::{Platform, Tree};
+use hier_config_core::Platform;
 use hier_config_ir::{NatDirection, NatKind, RenderMode};
-use std::net::{IpAddr, Ipv4Addr};
-
-fn parse_and_lower(platform: Platform, text: &str) -> hier_config_ir::NeutralDeviceConfig {
-    let tree = Tree::from_str(platform, text).expect("parse tree");
-    lower_tree(&tree).expect("lower tree")
-}
+use std::net::Ipv4Addr;
 
 fn assert_ios_object_groups(m: &hier_config_ir::NeutralConfig) {
     assert_eq!(
@@ -81,10 +77,7 @@ fn assert_ios_pbr(m: &hier_config_ir::NeutralConfig) {
     );
     let pbr = &m.pbr_policies().unwrap()["PBR_STEER"];
     assert_eq!(pbr.entries.len(), 3);
-    assert_eq!(
-        pbr.entries[0].set_next_hop,
-        Some(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 2)))
-    );
+    assert_eq!(pbr.entries[0].set_next_hop, Some(ip4(198, 51, 100, 2)));
     assert_eq!(pbr.entries[1].set_next_vrf.as_deref(), Some("ALT_VRF"));
     assert!(pbr.entries[2].drop);
 }
@@ -157,8 +150,7 @@ interface GigabitEthernet0/1
     assert_ios_policy_fwd_fields(&lowered.neutral);
 
     // Lossless round-trip: emit -> lower -> compare model.
-    let rendered = render_tree(&lowered, Platform::CiscoIos, RenderMode::Strict).expect("render");
-    let roundtripped = lower_tree(&rendered.tree).expect("re-lower");
+    let (_, roundtripped) = render_and_relower(&lowered, Platform::CiscoIos);
     assert!(
         roundtripped.residual.is_empty(),
         "unexpected residual after roundtrip:\n{:?}",

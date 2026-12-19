@@ -5,10 +5,13 @@
 //! - GRE / `IPsec` tunnel overlay edges and L3 synthesis
 //! - VXLAN L2 / L3 VNI overlay edges (`VxlanEdge`)
 
+use crate::common::{
+    access_iface, routed_iface1 as routed_iface, trunk_iface as common_trunk_iface,
+};
 use hier_config_ir::{
     DEFAULT_VRF, FhrpProtocol, FirstHopRedundancyGroup, MlagDomain, NeutralConfig,
-    NeutralDeviceConfig, NeutralInterface, NeutralVlan, SecretValue, SwitchportMode, TunnelConfig,
-    VlanRewrite, VxlanVniConfig,
+    NeutralDeviceConfig, NeutralInterface, NeutralVlan, SecretValue, TunnelConfig, VlanRewrite,
+    VxlanVniConfig,
 };
 use hier_config_topology::{
     Layer1Edge, Layer1Topology, NetworkSnapshot, NodeInterface, synthesize_tunnel_edges,
@@ -17,28 +20,8 @@ use hier_config_topology::{
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, Ipv4Addr};
 
-fn routed_iface(name: &str, ipv4: &str) -> NeutralInterface {
-    let mut iface = NeutralInterface::new(name);
-    iface.l2_mut().mode = Some(SwitchportMode::Routed);
-    iface
-        .l3_mut()
-        .ipv4_addresses
-        .push(ipv4.parse().expect("valid ipv4"));
-    iface
-}
-
 fn trunk_iface(name: &str, allowed: &[u16]) -> NeutralInterface {
-    let mut iface = NeutralInterface::new(name);
-    iface.l2_mut().mode = Some(SwitchportMode::Trunk);
-    iface.l2_mut().allowed_vlans = allowed.iter().copied().collect();
-    iface
-}
-
-fn access_iface(name: &str, vlan: u16) -> NeutralInterface {
-    let mut iface = NeutralInterface::new(name);
-    iface.l2_mut().mode = Some(SwitchportMode::Access);
-    iface.l2_mut().access_vlan = Some(vlan);
-    iface
+    common_trunk_iface(name, None, allowed)
 }
 
 #[test]

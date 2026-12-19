@@ -17,10 +17,9 @@ use hier_config_dataplane::{
     OSPF_ADMIN_DISTANCE, RouteProtocol, StartLocation,
 };
 use hier_config_ir::{
-    AclAction, AclLine, BgpNeighbor, BgpOrigin, BgpProcess, DEFAULT_VRF, IpAccessList, IpPrefix,
-    IpProtocol, Ipv4Prefix, NeutralConfig, NeutralDeviceConfig, NeutralInterface, NeutralVrf,
-    OspfNetwork, OspfProcess, PrefixList, PrefixListEntry, RoutePolicy, RoutePolicyAction,
-    RoutePolicyStatement, StaticRoute, StaticRouteNextHop,
+    AclAction, AclLine, BgpNeighbor, BgpOrigin, BgpProcess, DEFAULT_VRF, IpAccessList, IpProtocol,
+    NeutralConfig, NeutralDeviceConfig, NeutralVrf, OspfNetwork, OspfProcess, PrefixList,
+    RoutePolicy, RoutePolicyAction, RoutePolicyStatement, StaticRoute, StaticRouteNextHop,
 };
 use hier_config_questions::{
     AnswerTable, AnswerValue, BgpRibQuestion, BgpSessionCompatibilityQuestion, BgpSessionStatus,
@@ -45,18 +44,27 @@ const EXPECTED_ROUTE_COLUMNS: &[&str] = &[
     "tag",
 ];
 
-fn v4(s: &str) -> Ipv4Prefix {
-    s.parse().expect("valid IPv4 prefix")
+use crate::common::{
+    add_v4, iface_v4 as make_iface, ip_pfx, ipv4_line, named_config, permit_pl as common_permit_pl,
+    row_list, row_str, row_u64, v4_str as v4,
+};
+
+fn ospf_proc(rid: Ipv4Addr, nets: &[&str]) -> OspfProcess {
+    let mut ospf = OspfProcess::new("1");
+    ospf.router_id = Some(rid);
+    ospf.networks.extend(nets.iter().map(|p| OspfNetwork {
+        prefix: v4(p),
+        area: 0,
+    }));
+    ospf
 }
 
-fn ip_pfx(s: &str) -> IpPrefix {
-    s.parse().expect("valid IP prefix")
-}
-
-fn make_iface(name: &str, addr: &str) -> NeutralInterface {
-    let mut iface = NeutralInterface::new(name);
-    iface.l3_mut().ipv4_addresses.push(v4(addr));
-    iface
+fn add_bgp_peer(bgp: &mut BgpProcess, ip: &str, remote_as: u32, export_policy: Option<&str>) {
+    let mut n = BgpNeighbor::new(ip.parse().expect("peer ip"));
+    n.remote_as = Some(remote_as);
+    n.send_community = true;
+    n.export_policy = export_policy.map(str::to_string);
+    bgp.neighbors.insert(n.peer_ip, n);
 }
 
 fn make_static(
@@ -80,16 +88,7 @@ fn make_static(
 }
 
 fn permit_pl(name: &str, prefix: &str) -> PrefixList {
-    PrefixList {
-        name: name.to_string(),
-        entries: vec![PrefixListEntry {
-            sequence: Some(10),
-            action: AclAction::Permit,
-            prefix: ip_pfx(prefix),
-            min_prefix_len: None,
-            max_prefix_len: None,
-        }],
-    }
+    common_permit_pl(name, &[prefix])
 }
 
 /// Builds a 4-router diamond topology:
@@ -149,213 +148,106 @@ fn build_route_questions_snapshot(block_on_r3: bool) -> NetworkSnapshot {
         Some(42),
     ));
 
-    let mut ospf1 = OspfProcess::new("1");
-    ospf1.router_id = Some(Ipv4Addr::new(192, 0, 2, 1));
-    ospf1.networks.push(OspfNetwork {
-        prefix: v4("10.0.12.0/30"),
-        area: 0,
-    });
-    ospf1.networks.push(OspfNetwork {
-        prefix: v4("10.0.13.0/30"),
-        area: 0,
-    });
-    r1.routing.ospf_processes.push(ospf1);
+    r1.routing.ospf_processes.push(ospf_proc(
+        Ipv4Addr::new(192, 0, 2, 1),
+        &["10.0.12.0/30", "10.0.13.0/30"],
+    ));
 
-    r1.policy_mut().prefix_lists.insert(
-        "PL_R1_LO".to_string(),
-        permit_pl("PL_R1_LO", "192.0.2.1/32"),
-    );
-    r1.policy_mut().route_policies.insert(
-        "EXP_TO_R2".to_string(),
-        RoutePolicy {
-            name: "EXP_TO_R2".to_string(),
-            statements: vec![RoutePolicyStatement {
-                sequence: Some(10),
-                match_prefix_lists: vec!["PL_R1_LO".to_string()],
-                ..RoutePolicyStatement::new(RoutePolicyAction::Permit)
-            }],
-        },
-    );
-    r1.policy_mut().route_policies.insert(
-        "EXP_TO_R3".to_string(),
-        RoutePolicy {
-            name: "EXP_TO_R3".to_string(),
-            statements: vec![RoutePolicyStatement {
-                sequence: Some(10),
-                match_prefix_lists: vec!["PL_R1_LO".to_string()],
-                ..RoutePolicyStatement::new(RoutePolicyAction::Deny)
-            }],
-        },
-    );
+    r1.policy_mut()
+        .prefix_lists
+        .insert("PL_R1_LO".into(), permit_pl("PL_R1_LO", "192.0.2.1/32"));
+    for (name, action) in [
+        ("EXP_TO_R2", RoutePolicyAction::Permit),
+        ("EXP_TO_R3", RoutePolicyAction::Deny),
+    ] {
+        r1.policy_mut().route_policies.insert(
+            name.into(),
+            RoutePolicy {
+                name: name.into(),
+                statements: vec![RoutePolicyStatement {
+                    sequence: Some(10),
+                    match_prefix_lists: vec!["PL_R1_LO".into()],
+                    ..RoutePolicyStatement::new(action)
+                }],
+            },
+        );
+    }
 
     let mut bgp1 = BgpProcess::new(65_001);
     bgp1.router_id = Some(Ipv4Addr::new(192, 0, 2, 1));
     bgp1.maximum_paths = Some(2);
     bgp1.networks.push(ip_pfx("192.0.2.1/32"));
-
-    let mut n12 = BgpNeighbor::new(IpAddr::V4(Ipv4Addr::new(10, 0, 12, 2)));
-    n12.remote_as = Some(65_002);
-    n12.send_community = true;
-    n12.export_policy = Some("EXP_TO_R2".to_string());
-    bgp1.neighbors.insert(n12.peer_ip, n12);
-
-    let mut n13 = BgpNeighbor::new(IpAddr::V4(Ipv4Addr::new(10, 0, 13, 2)));
-    n13.remote_as = Some(65_002);
-    n13.send_community = true;
-    n13.export_policy = Some("EXP_TO_R3".to_string());
-    bgp1.neighbors.insert(n13.peer_ip, n13);
+    add_bgp_peer(&mut bgp1, "10.0.12.2", 65_002, Some("EXP_TO_R2"));
+    add_bgp_peer(&mut bgp1, "10.0.13.2", 65_002, Some("EXP_TO_R3"));
     r1.routing.bgp_processes.push(bgp1);
 
     // --- r2 (AS 65002) ---
-    let mut r2 = NeutralConfig::new();
-    r2.system.hostname = Some("r2".to_string());
-    r2.interfaces.insert(
-        "Loopback0".to_string(),
-        make_iface("Loopback0", "192.0.2.2/32"),
-    );
-    r2.interfaces.insert(
-        "Ethernet1".to_string(),
-        make_iface("Ethernet1", "10.0.12.2/30"),
-    );
-    r2.interfaces.insert(
-        "Ethernet2".to_string(),
-        make_iface("Ethernet2", "10.0.24.1/30"),
-    );
-
-    let mut ospf2 = OspfProcess::new("1");
-    ospf2.router_id = Some(Ipv4Addr::new(192, 0, 2, 2));
-    ospf2.networks.push(OspfNetwork {
-        prefix: v4("192.0.2.2/32"),
-        area: 0,
-    });
-    ospf2.networks.push(OspfNetwork {
-        prefix: v4("10.0.12.0/30"),
-        area: 0,
-    });
-    r2.routing.ospf_processes.push(ospf2);
-
+    let mut r2 = named_config("r2");
+    for (n, cidr) in [
+        ("Loopback0", "192.0.2.2/32"),
+        ("Ethernet1", "10.0.12.2/30"),
+        ("Ethernet2", "10.0.24.1/30"),
+    ] {
+        add_v4(&mut r2, n, cidr);
+    }
+    r2.routing.ospf_processes.push(ospf_proc(
+        Ipv4Addr::new(192, 0, 2, 2),
+        &["192.0.2.2/32", "10.0.12.0/30"],
+    ));
     let mut bgp2 = BgpProcess::new(65_002);
     bgp2.router_id = Some(Ipv4Addr::new(192, 0, 2, 2));
-    let mut n21 = BgpNeighbor::new(IpAddr::V4(Ipv4Addr::new(10, 0, 12, 1)));
-    n21.remote_as = Some(65_001);
-    n21.send_community = true;
-    bgp2.neighbors.insert(n21.peer_ip, n21);
-    let mut n24 = BgpNeighbor::new(IpAddr::V4(Ipv4Addr::new(10, 0, 24, 2)));
-    n24.remote_as = Some(65_004);
-    n24.send_community = true;
-    bgp2.neighbors.insert(n24.peer_ip, n24);
+    add_bgp_peer(&mut bgp2, "10.0.12.1", 65_001, None);
+    add_bgp_peer(&mut bgp2, "10.0.24.2", 65_004, None);
     r2.routing.bgp_processes.push(bgp2);
 
     // --- r3 (AS 65002) ---
-    let mut r3 = NeutralConfig::new();
-    r3.system.hostname = Some("r3".to_string());
-    r3.interfaces.insert(
-        "Loopback0".to_string(),
-        make_iface("Loopback0", "192.0.2.3/32"),
-    );
+    let mut r3 = named_config("r3");
+    add_v4(&mut r3, "Loopback0", "192.0.2.3/32");
     let mut r3_e1 = make_iface("Ethernet1", "10.0.13.2/30");
     if block_on_r3 {
-        r3_e1.security_mut().ingress_ipv4_acl = Some("BLOCK_203".to_string());
+        r3_e1.security_mut().ingress_ipv4_acl = Some("BLOCK_203".into());
         r3.security_mut().ipv4_acls.insert(
-            "BLOCK_203".to_string(),
+            "BLOCK_203".into(),
             IpAccessList {
-                name: "BLOCK_203".to_string(),
+                name: "BLOCK_203".into(),
                 lines: vec![
                     AclLine {
-                        name: Some("deny-203".to_string()),
+                        name: Some("deny-203".into()),
                         sequence: Some(10),
-                        action: AclAction::Deny,
-                        protocol: IpProtocol::Any,
-                        src_prefix: None,
                         dst_prefix: Some(v4("203.0.113.0/24")),
-                        src_ports: Vec::new(),
-                        dst_ports: Vec::new(),
-                        tcp_flags: None,
-                        icmp_type: None,
-                        icmp_code: None,
-                        log: false,
-                        src_object_group: None,
-                        dst_object_group: None,
-                        service_object_group: None,
-                        dscps: Vec::new(),
-                        ttl: None,
-                        tracked: false,
-                        interface_match: None,
+                        ..ipv4_line(AclAction::Deny, IpProtocol::Any)
                     },
                     AclLine {
-                        name: Some("permit-any".to_string()),
+                        name: Some("permit-any".into()),
                         sequence: Some(20),
-                        action: AclAction::Permit,
-                        protocol: IpProtocol::Any,
-                        src_prefix: None,
-                        dst_prefix: None,
-                        src_ports: Vec::new(),
-                        dst_ports: Vec::new(),
-                        tcp_flags: None,
-                        icmp_type: None,
-                        icmp_code: None,
-                        log: false,
-                        src_object_group: None,
-                        dst_object_group: None,
-                        service_object_group: None,
-                        dscps: Vec::new(),
-                        ttl: None,
-                        tracked: false,
-                        interface_match: None,
+                        ..ipv4_line(AclAction::Permit, IpProtocol::Any)
                     },
                 ],
             },
         );
     }
-    r3.interfaces.insert("Ethernet1".to_string(), r3_e1);
-    r3.interfaces.insert(
-        "Ethernet2".to_string(),
-        make_iface("Ethernet2", "10.0.34.1/30"),
-    );
-
-    let mut ospf3 = OspfProcess::new("1");
-    ospf3.router_id = Some(Ipv4Addr::new(192, 0, 2, 3));
-    ospf3.networks.push(OspfNetwork {
-        prefix: v4("192.0.2.3/32"),
-        area: 0,
-    });
-    ospf3.networks.push(OspfNetwork {
-        prefix: v4("10.0.13.0/30"),
-        area: 0,
-    });
-    r3.routing.ospf_processes.push(ospf3);
-
+    r3.interfaces.insert("Ethernet1".into(), r3_e1);
+    add_v4(&mut r3, "Ethernet2", "10.0.34.1/30");
+    r3.routing.ospf_processes.push(ospf_proc(
+        Ipv4Addr::new(192, 0, 2, 3),
+        &["192.0.2.3/32", "10.0.13.0/30"],
+    ));
     let mut bgp3 = BgpProcess::new(65_002);
     bgp3.router_id = Some(Ipv4Addr::new(192, 0, 2, 3));
-    let mut n31 = BgpNeighbor::new(IpAddr::V4(Ipv4Addr::new(10, 0, 13, 1)));
-    n31.remote_as = Some(65_001);
-    n31.send_community = true;
-    bgp3.neighbors.insert(n31.peer_ip, n31);
-    let mut n34 = BgpNeighbor::new(IpAddr::V4(Ipv4Addr::new(10, 0, 34, 2)));
-    n34.remote_as = Some(65_004);
-    n34.send_community = true;
-    bgp3.neighbors.insert(n34.peer_ip, n34);
+    add_bgp_peer(&mut bgp3, "10.0.13.1", 65_001, None);
+    add_bgp_peer(&mut bgp3, "10.0.34.2", 65_004, None);
     r3.routing.bgp_processes.push(bgp3);
 
     // --- r4 (AS 65004) ---
-    let mut r4 = NeutralConfig::new();
-    r4.system.hostname = Some("r4".to_string());
-    r4.interfaces.insert(
-        "Ethernet1".to_string(),
-        make_iface("Ethernet1", "10.0.24.2/30"),
-    );
-    r4.interfaces.insert(
-        "Ethernet2".to_string(),
-        make_iface("Ethernet2", "10.0.34.2/30"),
-    );
-    r4.interfaces.insert(
-        "Loopback0".to_string(),
-        make_iface("Loopback0", "203.0.113.4/24"),
-    );
-    r4.interfaces.insert(
-        "Loopback1".to_string(),
-        make_iface("Loopback1", "198.51.100.129/25"),
-    );
+    let mut r4 = named_config("r4");
+    for (n, cidr) in [
+        ("Ethernet1", "10.0.24.2/30"),
+        ("Ethernet2", "10.0.34.2/30"),
+        ("Loopback0", "203.0.113.4/24"),
+        ("Loopback1", "198.51.100.129/25"),
+    ] {
+        add_v4(&mut r4, n, cidr);
+    }
 
     r4.policy_mut().prefix_lists.insert(
         "PL_BACKUP".to_string(),
@@ -408,17 +300,8 @@ fn build_route_questions_snapshot(block_on_r3: bool) -> NetworkSnapshot {
     bgp4.networks.push(ip_pfx("203.0.113.0/24"));
     bgp4.networks.push(ip_pfx("198.51.100.128/25"));
 
-    let mut n42 = BgpNeighbor::new(IpAddr::V4(Ipv4Addr::new(10, 0, 24, 1)));
-    n42.remote_as = Some(65_002);
-    n42.send_community = true;
-    n42.export_policy = Some("TO_R2".to_string());
-    bgp4.neighbors.insert(n42.peer_ip, n42);
-
-    let mut n43 = BgpNeighbor::new(IpAddr::V4(Ipv4Addr::new(10, 0, 34, 1)));
-    n43.remote_as = Some(65_002);
-    n43.send_community = true;
-    n43.export_policy = Some("TO_R3".to_string());
-    bgp4.neighbors.insert(n43.peer_ip, n43);
+    add_bgp_peer(&mut bgp4, "10.0.24.1", 65_002, Some("TO_R2"));
+    add_bgp_peer(&mut bgp4, "10.0.34.1", 65_002, Some("TO_R3"));
     r4.routing.bgp_processes.push(bgp4);
 
     NetworkSnapshot::new()
@@ -506,10 +389,10 @@ fn routes_question_filters_sorting_all_11_columns_and_answer_table_accessors() {
     );
     assert_eq!(row0.get("protocol"), Some(&AnswerValue::from("connected")));
     assert_eq!(
-        row0.get("admin_distance").and_then(AnswerValue::as_u64),
+        row_u64(row0, "admin_distance"),
         Some(u64::from(CONNECTED_ADMIN_DISTANCE))
     );
-    assert_eq!(row0.get("metric").and_then(AnswerValue::as_u64), Some(0));
+    assert_eq!(row_u64(row0, "metric"), Some(0));
     assert_eq!(
         row0.get("next_hop_type"),
         Some(&AnswerValue::from("connected"))
@@ -532,10 +415,10 @@ fn routes_question_filters_sorting_all_11_columns_and_answer_table_accessors() {
     );
     assert_eq!(row1.get("protocol"), Some(&AnswerValue::from("static")));
     assert_eq!(
-        row1.get("admin_distance").and_then(AnswerValue::as_u64),
+        row_u64(row1, "admin_distance"),
         Some(u64::from(DEFAULT_STATIC_ADMIN_DISTANCE))
     );
-    assert_eq!(row1.get("metric").and_then(AnswerValue::as_u64), Some(0));
+    assert_eq!(row_u64(row1, "metric"), Some(0));
     assert_eq!(
         row1.get("next_hop_type"),
         Some(&AnswerValue::from("next_vrf"))
@@ -543,7 +426,7 @@ fn routes_question_filters_sorting_all_11_columns_and_answer_table_accessors() {
     assert_eq!(row1.get("next_hop_ip"), Some(&AnswerValue::Null));
     assert_eq!(row1.get("next_hop_interface"), Some(&AnswerValue::Null));
     assert_eq!(row1.get("next_vrf"), Some(&AnswerValue::from(DEFAULT_VRF)));
-    assert_eq!(row1.get("tag").and_then(AnswerValue::as_u64), Some(42));
+    assert_eq!(row_u64(row1, "tag"), Some(42));
 
     // 1c. Filter by `.with_prefix` + `.with_protocols`:
     // Null0 static route on r1 default VRF (198.51.100.0/25, tag 666).
@@ -559,7 +442,7 @@ fn routes_question_filters_sorting_all_11_columns_and_answer_table_accessors() {
     assert_eq!(nr.get("next_hop_ip"), Some(&AnswerValue::Null));
     assert_eq!(nr.get("next_hop_interface"), Some(&AnswerValue::Null));
     assert_eq!(nr.get("next_vrf"), Some(&AnswerValue::Null));
-    assert_eq!(nr.get("tag").and_then(AnswerValue::as_u64), Some(666));
+    assert_eq!(row_u64(nr, "tag"), Some(666));
 
     // eBGP ECMP routes on r1 default VRF for 203.0.113.0/24 -> exactly 2 rows (via r2 and r3).
     let ebgp_ecmp = RoutesQuestion::new()
@@ -571,21 +454,15 @@ fn routes_question_filters_sorting_all_11_columns_and_answer_table_accessors() {
     assert_eq!(ebgp_ecmp.len(), 2);
     assert_canonically_sorted(&ebgp_ecmp);
     assert_eq!(
-        ebgp_ecmp.rows()[0]
-            .get("admin_distance")
-            .and_then(AnswerValue::as_u64),
+        row_u64(&ebgp_ecmp.rows()[0], "admin_distance"),
         Some(u64::from(EBGP_ADMIN_DISTANCE))
     );
     assert_eq!(
-        ebgp_ecmp.rows()[0]
-            .get("next_hop_ip")
-            .and_then(AnswerValue::as_str),
+        row_str(&ebgp_ecmp.rows()[0], "next_hop_ip"),
         Some("10.0.12.2")
     );
     assert_eq!(
-        ebgp_ecmp.rows()[1]
-            .get("next_hop_ip")
-            .and_then(AnswerValue::as_str),
+        row_str(&ebgp_ecmp.rows()[1], "next_hop_ip"),
         Some("10.0.13.2")
     );
 
@@ -598,7 +475,7 @@ fn routes_question_filters_sorting_all_11_columns_and_answer_table_accessors() {
     for row in ospf_r1.rows() {
         assert_eq!(row.get("protocol"), Some(&AnswerValue::from("ospf")));
         assert_eq!(
-            row.get("admin_distance").and_then(AnswerValue::as_u64),
+            row_u64(row, "admin_distance"),
             Some(u64::from(OSPF_ADMIN_DISTANCE))
         );
     }
@@ -641,15 +518,13 @@ fn lpm_bgp_rib_multipath_consistency_and_prefix_tracer_questions() {
     );
     assert_canonically_sorted(&lpm);
     assert!(lpm.rows().iter().any(|r| {
-        r.get("vrf").and_then(AnswerValue::as_str) == Some(BLUE_VRF)
-            && r.get("next_hop_type").and_then(AnswerValue::as_str) == Some("next_vrf")
+        row_str(r, "vrf") == Some(BLUE_VRF) && row_str(r, "next_hop_type") == Some("next_vrf")
     }));
     let default_lpm_count = lpm
         .rows()
         .iter()
         .filter(|r| {
-            r.get("vrf").and_then(AnswerValue::as_str) == Some(DEFAULT_VRF)
-                && r.get("protocol").and_then(AnswerValue::as_str) == Some("ebgp")
+            row_str(r, "vrf") == Some(DEFAULT_VRF) && row_str(r, "protocol") == Some("ebgp")
         })
         .count();
     assert_eq!(default_lpm_count, 2);
@@ -672,38 +547,23 @@ fn lpm_bgp_rib_multipath_consistency_and_prefix_tracer_questions() {
     let best_row = bgp_with_backup
         .rows()
         .iter()
-        .find(|r| r.get("status").and_then(AnswerValue::as_str) == Some("BEST"))
+        .find(|r| row_str(r, "status") == Some("BEST"))
         .expect("BEST row");
+    assert_eq!(row_str(best_row, "next_hop_ip"), Some("10.0.12.2"));
+    assert_eq!(row_str(best_row, "origin_type"), Some("igp"));
     assert_eq!(
-        best_row.get("next_hop_ip").and_then(AnswerValue::as_str),
-        Some("10.0.12.2")
-    );
-    assert_eq!(
-        best_row.get("origin_type").and_then(AnswerValue::as_str),
-        Some("igp")
-    );
-    assert_eq!(
-        best_row.get("communities").and_then(AnswerValue::as_list),
+        row_list(best_row, "communities"),
         Some(&[AnswerValue::from("65004:100")][..])
     );
 
     let backup_row = bgp_with_backup
         .rows()
         .iter()
-        .find(|r| r.get("status").and_then(AnswerValue::as_str) == Some("BACKUP"))
+        .find(|r| row_str(r, "status") == Some("BACKUP"))
         .expect("BACKUP row");
-    assert_eq!(
-        backup_row.get("next_hop_ip").and_then(AnswerValue::as_str),
-        Some("10.0.13.2")
-    );
-    assert_eq!(
-        backup_row.get("origin_type").and_then(AnswerValue::as_str),
-        Some("incomplete")
-    );
-    let backup_as_path = backup_row
-        .get("as_path")
-        .and_then(AnswerValue::as_list)
-        .expect("as_path list");
+    assert_eq!(row_str(backup_row, "next_hop_ip"), Some("10.0.13.2"));
+    assert_eq!(row_str(backup_row, "origin_type"), Some("incomplete"));
+    let backup_as_path = row_list(backup_row, "as_path").expect("as_path list");
     assert_eq!(
         backup_as_path.len(),
         4,
@@ -717,12 +577,7 @@ fn lpm_bgp_rib_multipath_consistency_and_prefix_tracer_questions() {
         .with_include_backup(false)
         .execute(&dp);
     assert_eq!(bgp_best_only.len(), 1);
-    assert_eq!(
-        bgp_best_only.rows()[0]
-            .get("status")
-            .and_then(AnswerValue::as_str),
-        Some("BEST")
-    );
+    assert_eq!(row_str(&bgp_best_only.rows()[0], "status"), Some("BEST"));
 
     // 2c. MultipathConsistencyQuestion: consistent on baseline (0 rows), inconsistent when r3 blocks 203.0.113.0/24.
     let mp_clean = MultipathConsistencyQuestion::new()
@@ -744,12 +599,7 @@ fn lpm_bgp_rib_multipath_consistency_and_prefix_tracer_questions() {
         .execute(&dp_broken)
         .expect("multipathConsistency broken");
     assert_eq!(mp_broken.len(), 1);
-    assert_eq!(
-        mp_broken.rows()[0]
-            .get("TraceCount")
-            .and_then(AnswerValue::as_u64),
-        Some(2)
-    );
+    assert_eq!(row_u64(&mp_broken.rows()[0], "TraceCount"), Some(2));
 
     // 2d. PrefixTracerQuestion: trace 192.0.2.1/32 (connected on r1, permitted to r2, denied to r3).
     let pt = PrefixTracerQuestion::new(ip_pfx("192.0.2.1/32"))
@@ -759,21 +609,21 @@ fn lpm_bgp_rib_multipath_consistency_and_prefix_tracer_questions() {
     assert!(!pt.is_empty());
     assert_canonically_sorted(&pt);
     assert!(pt.rows().iter().any(|r| {
-        r.get("Node").and_then(AnswerValue::as_str) == Some("r1")
-            && r.get("Protocol").and_then(AnswerValue::as_str) == Some("connected")
-            && r.get("Decision").and_then(AnswerValue::as_str) == Some("installed")
+        row_str(r, "Node") == Some("r1")
+            && row_str(r, "Protocol") == Some("connected")
+            && row_str(r, "Decision") == Some("installed")
     }));
     assert!(pt.rows().iter().any(|r| {
-        r.get("Node").and_then(AnswerValue::as_str) == Some("r1")
-            && r.get("Protocol").and_then(AnswerValue::as_str) == Some("bgp_export")
-            && r.get("Next_Hop").and_then(AnswerValue::as_str) == Some("10.0.12.2")
-            && r.get("Decision").and_then(AnswerValue::as_str) == Some("permitted")
+        row_str(r, "Node") == Some("r1")
+            && row_str(r, "Protocol") == Some("bgp_export")
+            && row_str(r, "Next_Hop") == Some("10.0.12.2")
+            && row_str(r, "Decision") == Some("permitted")
     }));
     assert!(pt.rows().iter().any(|r| {
-        r.get("Node").and_then(AnswerValue::as_str) == Some("r1")
-            && r.get("Protocol").and_then(AnswerValue::as_str) == Some("bgp_export")
-            && r.get("Next_Hop").and_then(AnswerValue::as_str) == Some("10.0.13.2")
-            && r.get("Decision").and_then(AnswerValue::as_str) == Some("denied")
+        row_str(r, "Node") == Some("r1")
+            && row_str(r, "Protocol") == Some("bgp_export")
+            && row_str(r, "Next_Hop") == Some("10.0.13.2")
+            && row_str(r, "Decision") == Some("denied")
     }));
 
     // Verify zero-unpack across all secondary route questions as well.
@@ -916,8 +766,7 @@ fn bgp_session_compatibility_does_not_unpack_vrf_ribs() {
             .rows()
             .iter()
             .find(|r| {
-                r.get("node").and_then(AnswerValue::as_str) == Some(node)
-                    && r.get("remote_ip").and_then(AnswerValue::as_str) == Some(remote_ip)
+                row_str(r, "node") == Some(node) && row_str(r, "remote_ip") == Some(remote_ip)
             })
             .and_then(|r| r.get("status"))
             .and_then(AnswerValue::as_str)

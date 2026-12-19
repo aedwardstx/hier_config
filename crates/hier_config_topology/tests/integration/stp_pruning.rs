@@ -1,9 +1,10 @@
 //! Integration tests for IEEE 802.1D / 802.1w per-VLAN STP root-bridge election,
 //! alternate-port blocking, SVI L3 reachability preservation, and link failover.
 
+use crate::common::{l1_bidir, svi_iface, trunk_iface as common_trunk_iface};
 use hier_config_ir::{
     DeviceRole, NeutralConfig, NeutralDeviceConfig, NeutralInterface, NeutralVlan, StpConfig,
-    StpInterfaceConfig, StpMode, SwitchportMode,
+    StpInterfaceConfig, StpMode,
 };
 use hier_config_topology::{
     Layer1Edge, Layer1Topology, NetworkSnapshot, NodeInterface, StpPortRole,
@@ -11,10 +12,7 @@ use hier_config_topology::{
 use std::collections::BTreeSet;
 
 fn trunk_iface(name: &str, allowed: &[u16]) -> NeutralInterface {
-    let mut iface = NeutralInterface::new(name);
-    iface.l2_mut().mode = Some(SwitchportMode::Trunk);
-    iface.l2_mut().allowed_vlans = allowed.iter().copied().collect();
-    iface
+    common_trunk_iface(name, None, allowed)
 }
 
 fn has_l3_edge(
@@ -26,15 +24,6 @@ fn has_l3_edge(
         .edges()
         .iter()
         .any(|e| &e.node1 == a && &e.node2 == b)
-}
-
-fn svi_iface(name: &str, ipv4: &str) -> NeutralInterface {
-    let mut iface = NeutralInterface::new(name);
-    iface
-        .l3_mut()
-        .ipv4_addresses
-        .push(ipv4.parse().expect("valid ipv4"));
-    iface
 }
 
 fn build_switch(
@@ -90,19 +79,11 @@ fn build_three_switch_ring() -> NetworkSnapshot {
     //   sw1[Ethernet1] <-> sw2[Ethernet1]
     //   sw1[Ethernet2] <-> sw3[Ethernet1]
     //   sw2[Ethernet2] <-> sw3[Ethernet2]
-    let l1 = Layer1Topology::new()
-        .with_bidirectional_edge(
-            NodeInterface::new("sw1", "Ethernet1"),
-            NodeInterface::new("sw2", "Ethernet1"),
-        )
-        .with_bidirectional_edge(
-            NodeInterface::new("sw1", "Ethernet2"),
-            NodeInterface::new("sw3", "Ethernet1"),
-        )
-        .with_bidirectional_edge(
-            NodeInterface::new("sw2", "Ethernet2"),
-            NodeInterface::new("sw3", "Ethernet2"),
-        );
+    let l1 = l1_bidir(&[
+        ("sw1", "Ethernet1", "sw2", "Ethernet1"),
+        ("sw1", "Ethernet2", "sw3", "Ethernet1"),
+        ("sw2", "Ethernet2", "sw3", "Ethernet2"),
+    ]);
 
     NetworkSnapshot::new()
         .with_device("sw1", sw1)

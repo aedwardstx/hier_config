@@ -3,6 +3,7 @@
 //!
 //! All test addresses use RFC 5737 / RFC 3849 documentation prefixes.
 
+use crate::common::assert_contains_all;
 use hier_config_codecs::{
     emit_linux_network_config, format_tc_rate, parse_dscp_value, parse_linux_network_config,
     parse_tc_rate_bps,
@@ -55,13 +56,18 @@ tc qdisc add dev eth1 ingress
     assert_eq!(tc.qdiscs[3].loss_pct_x100, Some(500));
 
     let emitted = emit_linux_network_config(&model);
-    assert!(emitted.contains("2001:db8::1/64"));
-    assert!(emitted.contains("ip route add blackhole 203.0.113.128/25"));
-    assert!(emitted.contains("tc qdisc add dev eth1 ingress"));
-    assert!(emitted.contains("loss 5%"));
-    assert!(emitted.contains("tbf"));
-    assert!(emitted.contains("sfq"));
-    assert!(emitted.contains("prio"));
+    assert_contains_all(
+        &emitted,
+        &[
+            "2001:db8::1/64",
+            "ip route add blackhole 203.0.113.128/25",
+            "tc qdisc add dev eth1 ingress",
+            "loss 5%",
+            "tbf",
+            "sfq",
+            "prio",
+        ],
+    );
 }
 
 #[test]
@@ -110,10 +116,15 @@ table inet mangle_tbl {
     );
 
     let emitted = emit_linux_network_config(&model);
-    assert!(emitted.contains("-j DSCP --set-dscp 46"));
-    assert!(emitted.contains("--sport 1000-2000"));
-    assert!(emitted.contains("-j DNAT --to-destination 203.0.113.50"));
-    assert!(emitted.contains("-j SNAT --to-source 203.0.113.1"));
+    assert_contains_all(
+        &emitted,
+        &[
+            "-j DSCP --set-dscp 46",
+            "--sport 1000-2000",
+            "-j DNAT --to-destination 203.0.113.50",
+            "-j SNAT --to-source 203.0.113.1",
+        ],
+    );
 }
 
 #[test]
@@ -139,11 +150,16 @@ tc filter add dev eth0 ingress protocol ip pref 20 flower ip_proto igmp action g
     assert_eq!(tc.filters[3].matcher.protocol, Some(IpProtocol::Igmp));
 
     let emitted = emit_linux_network_config(&model);
-    assert!(emitted.contains("action set_dscp 34"));
-    assert!(emitted.contains("action nat egress 0.0.0.0/0 203.0.113.5"));
-    assert!(emitted.contains("conform-exceed continue"));
-    assert!(emitted.contains("ip_proto igmp"));
-    assert!(emitted.contains("ip_tos 0xb8/0xfc"));
+    assert_contains_all(
+        &emitted,
+        &[
+            "action set_dscp 34",
+            "action nat egress 0.0.0.0/0 203.0.113.5",
+            "conform-exceed continue",
+            "ip_proto igmp",
+            "ip_tos 0xb8/0xfc",
+        ],
+    );
 }
 
 #[test]

@@ -1,9 +1,10 @@
 //! Integration tests for first-class NAC (`SwitchportNacPolicy`, `NacUserRole`,
 //! `NacPortControl`) IR modeling and bidirectional HP `ProCurve` + Cisco IOS codecs.
 
-use hier_config_codecs::{expand_procurve_port_list, lower_tree, render_tree};
+use crate::common::render_and_relower;
+use hier_config_codecs::{expand_procurve_port_list, lower_tree};
 use hier_config_core::{Platform, Tree};
-use hier_config_ir::{NacPortControl, NeutralConfig, RenderMode, SwitchportNacPolicy};
+use hier_config_ir::{NacPortControl, NeutralConfig, SwitchportNacPolicy};
 
 #[test]
 fn procurve_port_list_expansion_handles_stack_slot_and_alpha_ranges() {
@@ -130,9 +131,7 @@ fn procurve_nac_lowers_out_of_residual_and_round_trips() {
     assert_procurve_alpha_ports(&lowered.neutral);
 
     // Strict same-vendor round-trip must preserve the entire NAC model losslessly.
-    let rendered =
-        render_tree(&lowered, Platform::HpProcurve, RenderMode::Strict).expect("render procurve");
-    let reparsed = lower_tree(&rendered.tree).expect("re-lower procurve");
+    let (_, reparsed) = render_and_relower(&lowered, Platform::HpProcurve);
     assert!(reparsed.residual.is_empty());
     assert_eq!(
         reparsed
@@ -250,9 +249,7 @@ fn cisco_ios_ibns_dot1x_mab_lowers_and_round_trips_losslessly() {
     );
 
     // Strict same-vendor round-trip must produce identical NeutralConfig and empty residual.
-    let rendered =
-        render_tree(&lowered, Platform::CiscoIos, RenderMode::Strict).expect("render ios");
-    let reparsed = lower_tree(&rendered.tree).expect("re-lower ios");
+    let (_, reparsed) = render_and_relower(&lowered, Platform::CiscoIos);
     assert!(reparsed.residual.is_empty());
     assert_eq!(reparsed.neutral, lowered.neutral);
 }
@@ -282,9 +279,7 @@ fn nac_cross_vendor_translation_and_serde_round_trip() {
     assert_eq!(decoded, lowered.neutral);
 
     // Translate ProCurve NAC model to Cisco IOS and verify lowered semantics.
-    let ios_rendered =
-        render_tree(&lowered, Platform::CiscoIos, RenderMode::Strict).expect("render to ios");
-    let ios_relowered = lower_tree(&ios_rendered.tree).expect("re-lower ios");
+    let (_, ios_relowered) = render_and_relower(&lowered, Platform::CiscoIos);
     assert!(ios_relowered.residual.is_empty());
     assert!(
         ios_relowered

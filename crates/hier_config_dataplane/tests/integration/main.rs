@@ -1,6 +1,9 @@
 //! Consolidated integration test harness for `hier_config_dataplane`.
 
 #![forbid(unsafe_code)]
+#![allow(clippy::too_many_lines, clippy::cognitive_complexity)]
+
+mod common;
 
 mod acl_object_groups_nat_pbr;
 mod acl_scale_and_object_groups;

@@ -11,7 +11,6 @@ use std::fmt::Write as _;
 use std::fs;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use hier_config_codecs::lower_tree;
 use hier_config_core::{Platform, Tree};
@@ -26,38 +25,7 @@ use hier_config_questions::{
     SearchRoutePoliciesQuestion, TestFiltersQuestion,
 };
 
-static NEXT_TMP_ID: AtomicU64 = AtomicU64::new(0);
-
-struct TempSnapshotDir {
-    root: PathBuf,
-}
-
-impl TempSnapshotDir {
-    fn new(prefix: &str) -> Self {
-        let id = NEXT_TMP_ID.fetch_add(1, Ordering::Relaxed);
-        let root =
-            std::env::temp_dir().join(format!("hier_config_{prefix}_{}_{id}", std::process::id()));
-        if root.exists() {
-            let _ = fs::remove_dir_all(&root);
-        }
-        fs::create_dir_all(root.join("configs")).expect("create temp snapshot configs dir");
-        Self { root }
-    }
-
-    fn configs_dir(&self) -> PathBuf {
-        self.root.join("configs")
-    }
-
-    fn path(&self) -> &Path {
-        &self.root
-    }
-}
-
-impl Drop for TempSnapshotDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.root);
-    }
-}
+use crate::common::TempDirGuard as TempSnapshotDir;
 
 fn detect_platform_from_text(text: &str) -> Platform {
     for line in text.lines().take(5) {

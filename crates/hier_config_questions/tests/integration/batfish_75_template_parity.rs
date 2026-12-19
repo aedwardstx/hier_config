@@ -13,13 +13,14 @@ use std::fs;
 use std::net::{IpAddr, Ipv4Addr};
 use std::path::Path;
 
+use crate::common::{row_bool, row_list, row_str, row_u64};
 use hier_config_core::Platform;
 use hier_config_dataplane::Dataplane;
 use hier_config_ir::{
     AclAction, BgpNeighbor, BgpProcess, DEFAULT_VRF, FhrpProtocol, FirstHopRedundancyGroup,
-    IpAccessList, Ipv4Prefix, NeutralConfig, NeutralDeviceConfig, NeutralInterface, NeutralVrf,
-    OspfNetwork, OspfProcess, PrefixList, PrefixListEntry, RoutePolicy, RoutePolicyAction,
-    RoutePolicyStatement, StaticRoute, StaticRouteNextHop, SwitchportMode,
+    IpAccessList, Ipv4Prefix, NeutralConfig, NeutralDeviceConfig, NeutralVrf, OspfNetwork,
+    OspfProcess, PrefixList, PrefixListEntry, RoutePolicy, RoutePolicyAction, RoutePolicyStatement,
+    StaticRoute, StaticRouteNextHop,
 };
 use hier_config_questions::{
     A10VirtualServerConfigurationQuestion, AaaAuthenticationLoginQuestion, AnswerValue,
@@ -50,21 +51,10 @@ use hier_config_questions::{
 };
 use hier_config_topology::NetworkSnapshot;
 
-fn routed_iface(name: &str, ipv4: &str, vrf: Option<&str>) -> NeutralInterface {
-    let mut iface = NeutralInterface::new(name);
-    iface.l2_mut().mode = Some(SwitchportMode::Routed);
-    iface.l3_mut().vrf = vrf.map(str::to_string);
-    iface
-        .l3_mut()
-        .ipv4_addresses
-        .push(ipv4.parse().expect("valid ipv4"));
-    iface
-}
+use crate::common::{device_with_platform as common_dev_with_platform, routed_iface};
 
 fn device_with_platform(model: NeutralConfig, platform: Platform) -> NeutralDeviceConfig {
-    let mut dev = NeutralDeviceConfig::from_model(model);
-    dev.residual.source_platform = Some(platform);
-    dev
+    common_dev_with_platform(platform, model)
 }
 
 fn build_vrrp_snapshot() -> NetworkSnapshot {
@@ -285,10 +275,7 @@ fn vrrp_properties_reports_vrrp_only_and_supports_filters() {
     let r1_v10 = all
         .rows()
         .iter()
-        .find(|r| {
-            r.get("node").and_then(AnswerValue::as_str) == Some("r1")
-                && r.get("interface").and_then(AnswerValue::as_str) == Some("Vlan10")
-        })
+        .find(|r| row_str(r, "node") == Some("r1") && row_str(r, "interface") == Some("Vlan10"))
         .expect("r1 Vlan10 row");
     assert_eq!(
         r1_v10.get("group_id").and_then(AnswerValue::as_i64),
@@ -298,44 +285,30 @@ fn vrrp_properties_reports_vrrp_only_and_supports_filters() {
         r1_v10.get("priority").and_then(AnswerValue::as_i64),
         Some(150)
     );
+    assert_eq!(row_bool(r1_v10, "preempt"), Some(true));
+    assert_eq!(row_bool(r1_v10, "active"), Some(true));
     assert_eq!(
-        r1_v10.get("preempt").and_then(AnswerValue::as_bool),
-        Some(true)
-    );
-    assert_eq!(
-        r1_v10.get("active").and_then(AnswerValue::as_bool),
-        Some(true)
-    );
-    assert_eq!(
-        r1_v10
-            .get("virtual_addresses")
-            .and_then(AnswerValue::as_list),
+        row_list(r1_v10, "virtual_addresses"),
         Some(&[AnswerValue::String("10.10.0.1".to_string())][..])
     );
 
     let r2_v10 = all
         .rows()
         .iter()
-        .find(|r| r.get("node").and_then(AnswerValue::as_str) == Some("r2"))
+        .find(|r| row_str(r, "node") == Some("r2"))
         .expect("r2 Vlan10 row");
     assert_eq!(
         r2_v10.get("priority").and_then(AnswerValue::as_i64),
         Some(100)
     );
-    assert_eq!(
-        r2_v10.get("active").and_then(AnswerValue::as_bool),
-        Some(false)
-    );
+    assert_eq!(row_bool(r2_v10, "active"), Some(false));
 
     let r1_v20 = all
         .rows()
         .iter()
-        .find(|r| r.get("interface").and_then(AnswerValue::as_str) == Some("Vlan20"))
+        .find(|r| row_str(r, "interface") == Some("Vlan20"))
         .expect("r1 Vlan20 shutdown row");
-    assert_eq!(
-        r1_v20.get("active").and_then(AnswerValue::as_bool),
-        Some(false)
-    );
+    assert_eq!(row_bool(r1_v20, "active"), Some(false));
 
     // Exclude shutdown interfaces and filter by node/interface/virtual_address.
     let no_shut = VrrpPropertiesQuestion::new()
@@ -349,10 +322,7 @@ fn vrrp_properties_reports_vrrp_only_and_supports_filters() {
         .with_virtual_addresses(vec![IpAddr::V4(Ipv4Addr::new(10, 10, 0, 1))])
         .execute(&snapshot);
     assert_eq!(filtered.len(), 1);
-    assert_eq!(
-        filtered.rows()[0].get("node").and_then(AnswerValue::as_str),
-        Some("r1")
-    );
+    assert_eq!(row_str(&filtered.rows()[0], "node"), Some("r1"));
 }
 
 #[test]
@@ -366,22 +336,13 @@ fn vi_model_summarizes_nodes_and_serializes_valid_model_json() {
     assert_eq!(table.len(), 1);
 
     let row = &table.rows()[0];
-    assert_eq!(row.get("node").and_then(AnswerValue::as_str), Some("r1"));
+    assert_eq!(row_str(row, "node"), Some("r1"));
+    assert_eq!(row_str(row, "platform"), Some("cisco_ios"));
+    assert_eq!(row_u64(row, "interface_count"), Some(3));
+    assert_eq!(row_u64(row, "acl_count"), Some(1));
+    assert_eq!(row_u64(row, "static_route_count"), Some(1));
     assert_eq!(
-        row.get("platform").and_then(AnswerValue::as_str),
-        Some("cisco_ios")
-    );
-    assert_eq!(
-        row.get("interface_count").and_then(AnswerValue::as_u64),
-        Some(3)
-    );
-    assert_eq!(row.get("acl_count").and_then(AnswerValue::as_u64), Some(1));
-    assert_eq!(
-        row.get("static_route_count").and_then(AnswerValue::as_u64),
-        Some(1)
-    );
-    assert_eq!(
-        row.get("vrfs").and_then(AnswerValue::as_list),
+        row_list(row, "vrfs"),
         Some(
             &[
                 AnswerValue::String("CORP".to_string()),
@@ -390,11 +351,11 @@ fn vi_model_summarizes_nodes_and_serializes_valid_model_json() {
         )
     );
     assert_eq!(
-        row.get("bgp_asns").and_then(AnswerValue::as_list),
+        row_list(row, "bgp_asns"),
         Some(&[AnswerValue::Int(65001)][..])
     );
     assert_eq!(
-        row.get("ospf_areas").and_then(AnswerValue::as_list),
+        row_list(row, "ospf_areas"),
         Some(
             &[
                 AnswerValue::String("0.0.0.0".to_string()),
@@ -403,10 +364,7 @@ fn vi_model_summarizes_nodes_and_serializes_valid_model_json() {
         )
     );
 
-    let json = row
-        .get("model_json")
-        .and_then(AnswerValue::as_str)
-        .expect("model_json string");
+    let json = row_str(row, "model_json").expect("model_json string");
     let decoded: NeutralConfig = serde_json::from_str(json).expect("valid NeutralConfig JSON");
     assert_eq!(decoded.system.hostname.as_deref(), Some("r1"));
     assert_eq!(decoded.interfaces.len(), 3);
@@ -450,18 +408,8 @@ fn bgp_edges_question_returns_established_adjacencies() {
         .with_remote_nodes(vec!["r2".to_string()])
         .execute_snapshot(&snapshot);
     assert_eq!(bgp_from_snap.len(), 1);
-    assert_eq!(
-        bgp_from_snap.rows()[0]
-            .get("local_as")
-            .and_then(AnswerValue::as_u64),
-        Some(65001)
-    );
-    assert_eq!(
-        bgp_from_snap.rows()[0]
-            .get("remote_as")
-            .and_then(AnswerValue::as_u64),
-        Some(65002)
-    );
+    assert_eq!(row_u64(&bgp_from_snap.rows()[0], "local_as"), Some(65001));
+    assert_eq!(row_u64(&bgp_from_snap.rows()[0], "remote_as"), Some(65002));
 }
 
 #[test]
@@ -479,12 +427,7 @@ fn ospf_edges_question_returns_established_adjacencies() {
         .with_remote_nodes(vec!["r1".to_string()])
         .execute_snapshot(&snapshot);
     assert_eq!(ospf_filtered.len(), 1);
-    assert_eq!(
-        ospf_filtered.rows()[0]
-            .get("area")
-            .and_then(AnswerValue::as_u64),
-        Some(0)
-    );
+    assert_eq!(row_u64(&ospf_filtered.rows()[0], "area"), Some(0));
 }
 
 #[test]
@@ -503,18 +446,8 @@ fn layer3_edges_question_delegates_and_filters() {
         .with_remote_nodes(vec!["r3".to_string()])
         .execute_dataplane(&dataplane);
     assert_eq!(l3_filtered.len(), 1);
-    assert_eq!(
-        l3_filtered.rows()[0]
-            .get("node1")
-            .and_then(AnswerValue::as_str),
-        Some("r1")
-    );
-    assert_eq!(
-        l3_filtered.rows()[0]
-            .get("node2")
-            .and_then(AnswerValue::as_str),
-        Some("r3")
-    );
+    assert_eq!(row_str(&l3_filtered.rows()[0], "node1"), Some("r1"));
+    assert_eq!(row_str(&l3_filtered.rows()[0], "node2"), Some("r3"));
 
     let l3_limited = Layer3EdgesQuestion::new().with_limit(2).execute(&snapshot);
     assert_eq!(l3_limited.len(), 2);

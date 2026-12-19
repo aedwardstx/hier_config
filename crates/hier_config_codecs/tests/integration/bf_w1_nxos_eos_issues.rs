@@ -2,27 +2,16 @@
 //! - P1: #7863, #9510, #8832, #3582
 //! - P2 High: #8654, #10089, #5632, #8315, #8314, #8312, #8156, #504, #7047
 
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::Ipv4Addr;
 
-use hier_config_codecs::{lower_tree, render_tree};
-use hier_config_core::{Platform, Tree};
-use hier_config_ir::{
-    EigrpKValues, Ipv4Prefix, Ipv6Prefix, NatDirection, NatKind, RenderMode, StructureId,
-    StructureKind,
+use crate::common::{
+    assert_contains_all, assert_zero_residual, has_def, ip4, lower_raw, render_and_relower,
+    render_dump_text, v4_pfx,
 };
+use hier_config_core::Platform;
+use hier_config_ir::{EigrpKValues, Ipv6Prefix, NatDirection, NatKind, StructureId, StructureKind};
 
-fn lower_raw(platform: Platform, raw: &str) -> hier_config_ir::NeutralDeviceConfig {
-    let tree = Tree::from_str(platform, raw).expect("parse vendor config");
-    lower_tree(&tree).expect("lower vendor config")
-}
-
-fn tree_text(tree: &Tree) -> String {
-    tree.dump_simple(false).join("\n")
-}
-
-// ---------------------------------------------------------------------------
 // P1 #7863: Arista EOS VARP (ip virtual-router mac-address + ip address virtual)
-// ---------------------------------------------------------------------------
 
 #[test]
 fn eos_7863_varp_virtual_router_mac_and_virtual_addresses() {
@@ -41,36 +30,25 @@ interface Vlan20
 ";
     let ir = lower_raw(Platform::AristaEos, cfg);
     let v10 = &ir.neutral.interfaces["Vlan10"];
-    assert!(
-        v10.ipv4_addresses()
-            .contains(&"10.10.10.1/24".parse::<Ipv4Prefix>().expect("v4")),
-        "Vlan10 must contain primary VARP anycast IPv4 address"
-    );
-    assert!(
-        v10.ipv4_addresses()
-            .contains(&"10.10.20.1/24".parse::<Ipv4Prefix>().expect("v4")),
-        "Vlan10 must contain secondary VARP anycast IPv4 address"
-    );
+    assert!(v10.ipv4_addresses().contains(&v4_pfx("10.10.10.1/24")));
+    assert!(v10.ipv4_addresses().contains(&v4_pfx("10.10.20.1/24")));
     assert!(
         v10.ipv6_addresses()
-            .contains(&"2001:db8:10::1/64".parse::<Ipv6Prefix>().expect("v6")),
-        "Vlan10 must contain VARP anycast IPv6 address"
+            .contains(&"2001:db8:10::1/64".parse::<Ipv6Prefix>().expect("v6"))
+    );
+    assert!(
+        ir.neutral.interfaces["Vlan20"]
+            .ipv4_addresses()
+            .contains(&v4_pfx("10.20.20.1/24"))
     );
 
-    let v20 = &ir.neutral.interfaces["Vlan20"];
+    let (rendered_tree, ir2) = render_and_relower(&ir, Platform::AristaEos);
     assert!(
-        v20.ipv4_addresses()
-            .contains(&"10.20.20.1/24".parse::<Ipv4Prefix>().expect("v4")),
-        "Vlan20 must inherit /24 prefix length for bare ip virtual-router address"
+        rendered_tree
+            .dump_simple(false)
+            .join("\n")
+            .contains("ip virtual-router mac-address 00:1c:73:00:dc:01")
     );
-
-    let rendered = render_tree(&ir, Platform::AristaEos, RenderMode::Strict).expect("render");
-    let rendered_text = tree_text(&rendered.tree);
-    assert!(
-        rendered_text.contains("ip virtual-router mac-address 00:1c:73:00:dc:01"),
-        "VARP virtual-router MAC must round-trip losslessly"
-    );
-    let ir2 = lower_tree(&rendered.tree).expect("re-lower");
     assert_eq!(
         ir.neutral.interfaces["Vlan10"],
         ir2.neutral.interfaces["Vlan10"]
@@ -81,9 +59,7 @@ interface Vlan20
     );
 }
 
-// ---------------------------------------------------------------------------
 // P1 #9510: Arista EOS AVD-style eBGP sessions inside EVPN-enabled VRFs
-// ---------------------------------------------------------------------------
 
 #[allow(clippy::cognitive_complexity)]
 #[test]
@@ -137,16 +113,8 @@ router bgp 65101
         "VRF address-family ipv6 redistribute connected must be lowered"
     );
 
-    let peer_ip = IpAddr::V4(Ipv4Addr::new(10, 255, 255, 2));
-    let nbr = vrf_bgp
-        .neighbors
-        .get(&peer_ip)
-        .expect("VRF eBGP neighbor must exist");
-    assert_eq!(
-        nbr.remote_as,
-        Some(65102),
-        "VRF neighbor must inherit remote-as from top-level AVD peer-group"
-    );
+    let nbr = &vrf_bgp.neighbors[&ip4(10, 255, 255, 2)];
+    assert_eq!(nbr.remote_as, Some(65102));
     assert_eq!(nbr.import_policy.as_deref(), Some("RM_MLAG_IN"));
     assert!(nbr.next_hop_self);
     assert!(nbr.send_community);
@@ -164,9 +132,7 @@ router bgp 65101
     assert!(l3_vni.export_rts.contains("50001:50001"));
 }
 
-// ---------------------------------------------------------------------------
 // P1 #8832: Arista EOS EVPN RIB / Type-5 routes from external non-EVPN peers
-// ---------------------------------------------------------------------------
 
 #[test]
 fn eos_8832_evpn_l3_vni_external_ebgp_peer_lowering_and_roundtrip() {
@@ -226,19 +192,18 @@ router bgp 65200
         .bgp_processes
         .iter()
         .find(|p| p.vrf == "PROD")
-        .expect("PROD BGP process");
-    let ext_peer = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 2));
-    assert_eq!(prod_bgp.neighbors[&ext_peer].remote_as, Some(65999));
+        .expect("PROD BGP");
+    assert_eq!(
+        prod_bgp.neighbors[&ip4(198, 51, 100, 2)].remote_as,
+        Some(65999)
+    );
     assert!(prod_bgp.redistribute_connected);
 
-    let rendered = render_tree(&ir, Platform::AristaEos, RenderMode::Strict).expect("render");
-    let ir2 = lower_tree(&rendered.tree).expect("re-lower");
+    let (_, ir2) = render_and_relower(&ir, Platform::AristaEos);
     assert_eq!(ir.neutral.vxlan_vnis(), ir2.neutral.vxlan_vnis());
 }
 
-// ---------------------------------------------------------------------------
 // P1 #3582: NX-OS standalone EVPN/VXLAN fabric configs
-// ---------------------------------------------------------------------------
 
 #[allow(clippy::cognitive_complexity)]
 #[test]
@@ -302,18 +267,14 @@ router bgp 65001
         .bgp_processes
         .iter()
         .find(|p| p.vrf == "TENANT1")
-        .expect("TENANT1 BGP process");
-    let peer = IpAddr::V4(Ipv4Addr::new(10, 1, 1, 2));
-    assert_eq!(vrf_bgp.neighbors[&peer].remote_as, Some(65002));
+        .expect("TENANT1 BGP");
+    assert_eq!(vrf_bgp.neighbors[&ip4(10, 1, 1, 2)].remote_as, Some(65002));
 
-    let rendered = render_tree(&ir, Platform::CiscoNxos, RenderMode::Strict).expect("render");
-    let ir2 = lower_tree(&rendered.tree).expect("re-lower");
+    let (_, ir2) = render_and_relower(&ir, Platform::CiscoNxos);
     assert_eq!(ir.neutral.vxlan_vnis(), ir2.neutral.vxlan_vnis());
 }
 
-// ---------------------------------------------------------------------------
 // P2 High #8654: NX-OS `no route-map <name>` negation directives
-// ---------------------------------------------------------------------------
 
 #[test]
 fn nxos_8654_no_route_map_removes_deleted_policy_and_sequence() {
@@ -329,33 +290,26 @@ route-map RM_PARTIAL permit 20
 no route-map RM_PARTIAL permit 10
 ";
     let ir = lower_raw(Platform::CiscoNxos, cfg);
-    assert!(
-        !ir.neutral.policy.route_policies.contains_key("RM_DELETED"),
-        "no route-map RM_DELETED must remove RM_DELETED from IR"
-    );
-    assert!(
-        !ir.neutral.defined_structures.as_deref().is_some_and(
-            |s| s.contains(&StructureId::new(StructureKind::RoutePolicy, "RM_DELETED"))
-        ),
-        "deleted route-map must also be removed from defined_structures"
-    );
+    assert!(!ir.neutral.policy.route_policies.contains_key("RM_DELETED"));
+    assert!(!has_def(
+        &ir.neutral,
+        StructureKind::RoutePolicy,
+        "RM_DELETED"
+    ));
 
     let partial = &ir.neutral.policy.route_policies["RM_PARTIAL"];
     assert_eq!(partial.statements.len(), 1);
     assert_eq!(partial.statements[0].sequence, Some(20));
     assert_eq!(partial.statements[0].set_local_preference, Some(220));
 
-    let rendered = render_tree(&ir, Platform::CiscoNxos, RenderMode::Strict).expect("render");
-    let ir2 = lower_tree(&rendered.tree).expect("re-lower");
+    let (_, ir2) = render_and_relower(&ir, Platform::CiscoNxos);
     assert_eq!(
         ir.neutral.policy.route_policies,
         ir2.neutral.policy.route_policies
     );
 }
 
-// ---------------------------------------------------------------------------
 // P2 High #10089: EOS MLAG reload-delay mode lacp standby + NX-OS OSPFv3 summary-address
-// ---------------------------------------------------------------------------
 
 #[test]
 fn eos_and_nxos_10089_mlag_reload_delay_and_ospfv3_summary_address() {
@@ -373,11 +327,8 @@ mlag configuration
     assert_eq!(mlag.domain_id, "MLAG1");
     assert_eq!(mlag.local_interface.as_deref(), Some("Vlan4094"));
     assert_eq!(mlag.peer_link.as_deref(), Some("Port-Channel1000"));
-    let eos_rendered =
-        render_tree(&eos_ir, Platform::AristaEos, RenderMode::Strict).expect("render eos");
     assert!(
-        tree_text(&eos_rendered.tree).contains("reload-delay mode lacp standby"),
-        "EOS MLAG reload-delay mode lacp standby must round-trip losslessly"
+        render_dump_text(&eos_ir, Platform::AristaEos).contains("reload-delay mode lacp standby")
     );
 
     let nxos_cfg = "\
@@ -393,17 +344,13 @@ router ospfv3 1
     let ospfv3 = &nxos_ir.neutral.routing.ospfv3_processes[0];
     assert_eq!(ospfv3.router_id, Some(Ipv4Addr::new(10, 0, 0, 1)));
     assert!(ospfv3.redistribute_static);
-    let nxos_rendered =
-        render_tree(&nxos_ir, Platform::CiscoNxos, RenderMode::Strict).expect("render nxos");
     assert!(
-        tree_text(&nxos_rendered.tree).contains("summary-address 2001:db8::/32 not-advertise"),
-        "NX-OS OSPFv3 summary-address must round-trip losslessly"
+        render_dump_text(&nxos_ir, Platform::CiscoNxos)
+            .contains("summary-address 2001:db8::/32 not-advertise")
     );
 }
 
-// ---------------------------------------------------------------------------
 // P2 High #5632: NX-OS STP port types + BPDU guard/filter & loopguard
-// ---------------------------------------------------------------------------
 
 #[test]
 fn nxos_5632_stp_port_types_bpdu_guard_filter_and_loopguard() {
@@ -454,16 +401,17 @@ interface Ethernet1/4
     assert!(e4.network_port, "port type network must set network_port");
     assert!(e4.loop_guard, "guard loop must set loop_guard");
 
-    let rendered = render_tree(&ir, Platform::CiscoNxos, RenderMode::Strict).expect("render");
-    let rendered_text = tree_text(&rendered.tree);
-    assert!(rendered_text.contains("spanning-tree bpdufilter enable"));
-    assert!(rendered_text.contains("spanning-tree guard loop"));
-    assert!(rendered_text.contains("spanning-tree port type network"));
+    assert_contains_all(
+        &render_dump_text(&ir, Platform::CiscoNxos),
+        &[
+            "spanning-tree bpdufilter enable",
+            "spanning-tree guard loop",
+            "spanning-tree port type network",
+        ],
+    );
 }
 
-// ---------------------------------------------------------------------------
 // P2 High #8314, #8315, #8312: NX-OS EIGRP metric weights k1..k6, rib-scale, auto-summary
-// ---------------------------------------------------------------------------
 
 #[test]
 fn nxos_8314_8315_8312_eigrp_wide_metric_weights_rib_scale_and_auto_summary() {
@@ -506,16 +454,17 @@ router eigrp CORE
     assert_eq!(p200.router_id, Some(Ipv4Addr::new(10, 0, 0, 2)));
     assert_eq!(p200.k_values, EigrpKValues::new(1, 1, 1, 0, 0));
 
-    let rendered = render_tree(&ir, Platform::CiscoNxos, RenderMode::Strict).expect("render");
-    let rendered_text = tree_text(&rendered.tree);
-    assert!(rendered_text.contains("metric weights 0 1 0 2 0 0 3"));
-    assert!(rendered_text.contains("metric rib-scale 128"));
-    assert!(rendered_text.contains("auto-summary"));
+    assert_contains_all(
+        &render_dump_text(&ir, Platform::CiscoNxos),
+        &[
+            "metric weights 0 1 0 2 0 0 3",
+            "metric rib-scale 128",
+            "auto-summary",
+        ],
+    );
 }
 
-// ---------------------------------------------------------------------------
 // P2 High #8156: EOS `aaa group server tacacs+` and `server <ip> vrf <vrf>`
-// ---------------------------------------------------------------------------
 
 #[test]
 fn eos_8156_aaa_group_server_tacacs_vrf_reference_and_roundtrip() {
@@ -541,15 +490,16 @@ tacacs-server host 10.0.0.10 vrf MGMT key 7 01100F175804
         "All three TACACS+ VRF references must be tracked"
     );
 
-    let rendered = render_tree(&ir, Platform::AristaEos, RenderMode::Strict).expect("render");
-    let rendered_text = tree_text(&rendered.tree);
-    assert!(rendered_text.contains("aaa group server tacacs+ TACACS_CORP"));
-    assert!(rendered_text.contains("server 10.0.0.10 vrf MGMT"));
+    assert_contains_all(
+        &render_dump_text(&ir, Platform::AristaEos),
+        &[
+            "aaa group server tacacs+ TACACS_CORP",
+            "server 10.0.0.10 vrf MGMT",
+        ],
+    );
 }
 
-// ---------------------------------------------------------------------------
 // P2 High #504: EOS `neighbor <x> import-localpref <y>`
-// ---------------------------------------------------------------------------
 
 #[test]
 fn eos_504_bgp_neighbor_import_localpref_policy_and_roundtrip() {
@@ -564,31 +514,33 @@ router bgp 65001
 ";
     let ir = lower_raw(Platform::AristaEos, cfg);
     let bgp = &ir.neutral.routing.bgp_processes[0];
-    let peer = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2));
-    let nbr_pol_name = bgp.neighbors[&peer]
+    let nbr_pol_name = bgp.neighbors[&ip4(10, 0, 0, 2)]
         .import_policy
         .as_deref()
-        .expect("neighbor import-localpref must materialize import_policy");
-    let nbr_pol = &ir.neutral.policy.route_policies[nbr_pol_name];
-    assert_eq!(nbr_pol.statements[0].set_local_preference, Some(250));
-
+        .expect("neighbor import_policy");
+    assert_eq!(
+        ir.neutral.policy.route_policies[nbr_pol_name].statements[0].set_local_preference,
+        Some(250)
+    );
     let pg_pol_name = bgp.peer_groups["UPSTREAM"]
         .import_policy
         .as_deref()
-        .expect("peer-group import-localpref must materialize import_policy");
-    let pg_pol = &ir.neutral.policy.route_policies[pg_pol_name];
-    assert_eq!(pg_pol.statements[0].set_local_preference, Some(150));
-
-    let rendered = render_tree(&ir, Platform::AristaEos, RenderMode::Strict).expect("render");
-    let rendered_text = tree_text(&rendered.tree);
-    assert!(rendered_text.contains("neighbor 10.0.0.2 import-localpref 250"));
-    assert!(rendered_text.contains("neighbor UPSTREAM import-localpref 150"));
-    assert!(
-        !rendered_text.contains("route-map __eos_import_localpref_"),
-        "synthetic localpref route-map must not leak into rendered EOS config"
+        .expect("pg import_policy");
+    assert_eq!(
+        ir.neutral.policy.route_policies[pg_pol_name].statements[0].set_local_preference,
+        Some(150)
     );
 
-    let ir2 = lower_tree(&rendered.tree).expect("re-lower");
+    let (rendered_tree, ir2) = render_and_relower(&ir, Platform::AristaEos);
+    let rendered_text = rendered_tree.dump_simple(false).join("\n");
+    assert_contains_all(
+        &rendered_text,
+        &[
+            "neighbor 10.0.0.2 import-localpref 250",
+            "neighbor UPSTREAM import-localpref 150",
+        ],
+    );
+    assert!(!rendered_text.contains("route-map __eos_import_localpref_"));
     assert_eq!(
         ir.neutral.routing.bgp_processes,
         ir2.neutral.routing.bgp_processes
@@ -599,9 +551,7 @@ router bgp 65001
     );
 }
 
-// ---------------------------------------------------------------------------
 // P2 High #7047: EOS source NAT ACL constraints validation
-// ---------------------------------------------------------------------------
 
 #[test]
 fn eos_7047_source_nat_acl_constraints_validation() {
@@ -650,15 +600,11 @@ router bgp 65001
     redistribute ospf 1 route-map OSPF_TO_BGP
 ";
     let ir = lower_raw(Platform::CiscoNxos, cfg);
-    assert!(ir.residual.is_empty(), "expected zero residual");
+    assert_zero_residual(&ir, "nxos_6397");
     let bgp = &ir.neutral.routing.bgp_processes[0];
-    assert!(bgp.deterministic_med);
-    assert!(bgp.always_compare_med);
-    assert!(bgp.redistribute_ospf);
+    assert!(bgp.deterministic_med && bgp.always_compare_med && bgp.redistribute_ospf);
     assert_eq!(bgp.redistribute_ospf_policy.as_deref(), Some("OSPF_TO_BGP"));
-
-    let rendered = render_tree(&ir, Platform::CiscoNxos, RenderMode::Strict).expect("render");
-    let ir2 = lower_tree(&rendered.tree).expect("re-lower");
+    let (_, ir2) = render_and_relower(&ir, Platform::CiscoNxos);
     assert_eq!(
         ir.neutral.routing.bgp_processes,
         ir2.neutral.routing.bgp_processes
@@ -675,13 +621,10 @@ router bgp 65001
    bgp always-compare-med
 ";
     let ir = lower_raw(Platform::AristaEos, cfg);
-    assert!(ir.residual.is_empty(), "expected zero residual");
+    assert_zero_residual(&ir, "eos_10535");
     let bgp = &ir.neutral.routing.bgp_processes[0];
-    assert!(bgp.deterministic_med);
-    assert!(bgp.always_compare_med);
-
-    let rendered = render_tree(&ir, Platform::AristaEos, RenderMode::Strict).expect("render");
-    let ir2 = lower_tree(&rendered.tree).expect("re-lower");
+    assert!(bgp.deterministic_med && bgp.always_compare_med);
+    let (_, ir2) = render_and_relower(&ir, Platform::AristaEos);
     assert_eq!(
         ir.neutral.routing.bgp_processes,
         ir2.neutral.routing.bgp_processes

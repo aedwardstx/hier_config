@@ -28,6 +28,8 @@ use hier_config_questions::{
 };
 use hier_config_topology::NetworkSnapshot;
 
+use crate::common::ipv6_line;
+
 fn v6_line(
     action: AclAction,
     protocol: IpProtocol,
@@ -36,25 +38,10 @@ fn v6_line(
     dst_port: Option<u16>,
 ) -> Ipv6AclLine {
     Ipv6AclLine {
-        name: None,
-        sequence: None,
-        action,
-        protocol,
         src_prefix: src_prefix.map(|s| s.parse().expect("valid v6 prefix")),
         dst_prefix: dst_prefix.map(|s| s.parse().expect("valid v6 prefix")),
-        src_ports: Vec::new(),
         dst_ports: dst_port.into_iter().map(PortRange::single).collect(),
-        tcp_flags: None,
-        icmp_type: None,
-        icmp_code: None,
-        log: false,
-        src_object_group: None,
-        dst_object_group: None,
-        service_object_group: None,
-        dscps: Vec::new(),
-        ttl: None,
-        tracked: false,
-        interface_match: None,
+        ..ipv6_line(action, protocol)
     }
 }
 

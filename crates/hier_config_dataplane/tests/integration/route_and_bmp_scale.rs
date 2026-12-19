@@ -18,20 +18,35 @@ use hier_config_dataplane::{
     pack_community, unpack_community,
 };
 use hier_config_ir::{
-    BgpOrigin, DEFAULT_VRF, IpPrefix, Ipv4Prefix, Ipv6Prefix, NeutralConfig, NeutralDeviceConfig,
-    NeutralInterface, StaticRoute, StaticRouteNextHop,
+    BgpOrigin, DEFAULT_VRF, IpPrefix, NeutralConfig, StaticRoute, StaticRouteNextHop,
 };
 use hier_config_topology::NetworkSnapshot;
+
+use crate::common::{
+    from_model, ip4, make_iface_dual, model_with_ifaces, static_route, v4_cidr as v4_prefix,
+    v6_addr, v6_cidr as v6_prefix,
+};
 
 const _: () = assert!(size_of::<PackedRibEntry>() <= 12);
 const _: () = assert!(size_of::<PackedBgpEntry>() <= 12);
 
-fn v4_prefix(a: u8, b: u8, c: u8, d: u8, len: u8) -> IpPrefix {
-    IpPrefix::V4(Ipv4Prefix::new(Ipv4Addr::new(a, b, c, d), len).expect("valid v4 prefix"))
+fn static_if_ip(prefix: IpPrefix, iface: &str, address: IpAddr) -> StaticRoute {
+    let mut r = static_route(
+        DEFAULT_VRF,
+        "0.0.0.0/0",
+        StaticRouteNextHop::InterfaceAndIp {
+            interface: iface.to_string(),
+            address,
+        },
+    );
+    r.prefix = prefix;
+    r
 }
 
-fn v6_prefix(addr: Ipv6Addr, len: u8) -> IpPrefix {
-    IpPrefix::V6(Ipv6Prefix::new(addr, len).expect("valid v6 prefix"))
+fn static_discard(prefix: IpPrefix) -> StaticRoute {
+    let mut r = static_route(DEFAULT_VRF, "0.0.0.0/0", StaticRouteNextHop::Discard);
+    r.prefix = prefix;
+    r
 }
 
 fn sample_attrs(local_pref: u32, med: u32, as_path: &[u32]) -> BgpPathAttrs {
@@ -68,16 +83,16 @@ fn packed_entry_sizes_and_community_packing() {
         let packed = pack_community(comm).expect("should pack into u64");
         assert_eq!(unpack_community(packed), comm);
     }
-    assert!(pack_community("rt:65000:100").is_none());
-    assert!(pack_community("65000:1:2").is_none());
-    assert!(pack_community("065000:100").is_none());
+    for bad in ["rt:65000:100", "65000:1:2", "065000:100"] {
+        assert!(pack_community(bad).is_none());
+    }
 }
 
 #[test]
 fn route_arena_fork_preserves_parent_ids() {
     let mut parent = RouteArena::new();
     let p0 = parent.prefixes.intern(v4_prefix(192, 0, 2, 0, 24));
-    let v6_p = v6_prefix("2001:db8:1::".parse().expect("v6"), 48);
+    let v6_p = v6_prefix(v6_addr("2001:db8:1::"), 48);
     let p1 = parent.prefixes.intern(v6_p);
     let ext0 = parent.path_attrs.intern_ext_community("rt:65000:100");
     let mut attrs0 = sample_attrs(150, 10, &[65001, 65002]);
@@ -130,57 +145,27 @@ fn route_arena_fork_preserves_parent_ids() {
 fn packed_vrf_rib_and_bgp_table_round_trip_losslessly() {
     let mut cfg = NeutralConfig::new();
     cfg.system.hostname = Some("r1".to_string());
-    let mut eth0 = NeutralInterface::new("Ethernet0");
-    eth0.l3_mut()
-        .ipv4_addresses
-        .push(Ipv4Prefix::new(Ipv4Addr::new(192, 0, 2, 1), 24).expect("v4"));
-    eth0.l3_mut()
-        .ipv6_addresses
-        .push(Ipv6Prefix::new("2001:db8:1::1".parse().expect("v6"), 64).expect("v6"));
-    cfg.interfaces.insert(eth0.name.clone(), eth0);
+    cfg.interfaces.insert(
+        "Ethernet0".to_string(),
+        make_iface_dual("Ethernet0", &["192.0.2.1/24"], &["2001:db8:1::1/64"]),
+    );
 
-    cfg.routing.static_routes.push(StaticRoute {
-        prefix: v4_prefix(203, 0, 113, 0, 24),
-        next_hop: StaticRouteNextHop::InterfaceAndIp {
-            interface: "Ethernet0".to_string(),
-            address: IpAddr::V4(Ipv4Addr::new(192, 0, 2, 2)),
-        },
-        vrf: DEFAULT_VRF.to_string(),
-        admin_distance: Some(5),
-        tag: Some(42),
-        track_id: None,
-        as_path: Vec::new(),
-        color: None,
-        color2: None,
-        no_resolve: false,
-    });
-    cfg.routing.static_routes.push(StaticRoute {
-        prefix: v4_prefix(198, 51, 100, 0, 24),
-        next_hop: StaticRouteNextHop::Discard,
-        vrf: DEFAULT_VRF.to_string(),
-        admin_distance: None,
-        tag: None,
-        track_id: None,
-        as_path: Vec::new(),
-        color: None,
-        color2: None,
-        no_resolve: false,
-    });
-    cfg.routing.static_routes.push(StaticRoute {
-        prefix: v6_prefix("2001:db8:2::".parse().expect("v6"), 48),
-        next_hop: StaticRouteNextHop::InterfaceAndIp {
-            interface: "Ethernet0".to_string(),
-            address: IpAddr::V6("2001:db8:1::2".parse().expect("v6")),
-        },
-        vrf: DEFAULT_VRF.to_string(),
-        admin_distance: None,
-        tag: None,
-        track_id: None,
-        as_path: Vec::new(),
-        color: None,
-        color2: None,
-        no_resolve: false,
-    });
+    let mut sr1 = static_if_ip(
+        v4_prefix(203, 0, 113, 0, 24),
+        "Ethernet0",
+        ip4(192, 0, 2, 2),
+    );
+    sr1.admin_distance = Some(5);
+    sr1.tag = Some(42);
+    cfg.routing.static_routes.extend([
+        sr1,
+        static_discard(v4_prefix(198, 51, 100, 0, 24)),
+        static_if_ip(
+            v6_prefix(v6_addr("2001:db8:2::"), 48),
+            "Ethernet0",
+            IpAddr::V6(v6_addr("2001:db8:1::2")),
+        ),
+    ]);
 
     let ribs = compute_device_ribs(&cfg);
     let rib = ribs.get(DEFAULT_VRF).expect("default vrf");
@@ -194,34 +179,18 @@ fn packed_vrf_rib_and_bgp_table_round_trip_losslessly() {
 
     let mut loc_rib = BTreeMap::new();
     let p = v4_prefix(203, 0, 113, 0, 24);
-    let comms = BTreeSet::from([
+    let mut route = make_bgp_route(p, 2, 200, vec![65001, 65002]);
+    route.weight = 100;
+    route.confed_as_path = vec![65100];
+    route.med = 25;
+    route.tag = Some(7);
+    route.communities = BTreeSet::from([
         "65000:100".to_string(),
         "4200000001:200".to_string(),
         "no-export".to_string(),
         "rt:65000:100".to_string(),
     ]);
-    loc_rib.insert(
-        p,
-        BgpRoute {
-            prefix: p,
-            next_hop: IpAddr::V4(Ipv4Addr::new(192, 0, 2, 2)),
-            is_ebgp: true,
-            weight: 100,
-            local_preference: 200,
-            as_path: vec![65001, 65002],
-            confed_as_path: vec![65100],
-            origin: BgpOrigin::Igp,
-            med: 25,
-            communities: comms,
-            tag: Some(7),
-            origin_router_id: Ipv4Addr::new(192, 0, 2, 2),
-            peer_ip: IpAddr::V4(Ipv4Addr::new(192, 0, 2, 2)),
-            locally_originated: false,
-            aggregator: None,
-            color: None,
-            color2: None,
-        },
-    );
+    loc_rib.insert(p, route);
     let packed_bgp = PackedBgpTable::from_bgp_loc_rib(&loc_rib, &mut arena);
     assert_eq!(packed_bgp.len(), 1);
     assert_eq!(packed_bgp.to_bgp_loc_rib(&arena), loc_rib);
@@ -233,71 +202,33 @@ fn build_fifty_leaf_snapshot() -> NetworkSnapshot {
     let mut snapshot = NetworkSnapshot::new();
     for i in 0u8..50 {
         let name = format!("leaf-{i:02}");
-        let mut cfg = NeutralConfig::new();
-        cfg.system.hostname = Some(name.clone());
-
         let base_octet = i * 4;
-        let spine_ip = Ipv4Addr::new(198, 51, 100, base_octet + 1);
-        let leaf_ip = Ipv4Addr::new(198, 51, 100, base_octet + 2);
-        let mut eth1 = NeutralInterface::new("Ethernet1");
-        eth1.l3_mut()
-            .ipv4_addresses
-            .push(Ipv4Prefix::new(leaf_ip, 30).expect("valid /30"));
-        cfg.interfaces.insert(eth1.name.clone(), eth1);
+        let spine_ip = ip4(198, 51, 100, base_octet + 1);
+        let mut cfg = model_with_ifaces(
+            &name,
+            &[
+                ("Ethernet1", &format!("198.51.100.{}/30", base_octet + 2)),
+                ("Loopback0", &format!("192.0.2.{}/32", i + 1)),
+            ],
+        );
 
-        let lo_ip = Ipv4Addr::new(192, 0, 2, i + 1);
-        let mut lo0 = NeutralInterface::new("Loopback0");
-        lo0.l3_mut()
-            .ipv4_addresses
-            .push(Ipv4Prefix::new(lo_ip, 32).expect("valid /32"));
-        cfg.interfaces.insert(lo0.name.clone(), lo0);
-
-        cfg.routing.static_routes.push(StaticRoute {
-            prefix: v4_prefix(0, 0, 0, 0, 0),
-            next_hop: StaticRouteNextHop::InterfaceAndIp {
-                interface: "Ethernet1".to_string(),
-                address: IpAddr::V4(spine_ip),
-            },
-            vrf: DEFAULT_VRF.to_string(),
-            admin_distance: None,
-            tag: None,
-            track_id: None,
-            as_path: Vec::new(),
-            color: None,
-            color2: None,
-            no_resolve: false,
-        });
+        cfg.routing.static_routes.push(static_if_ip(
+            v4_prefix(0, 0, 0, 0, 0),
+            "Ethernet1",
+            spine_ip,
+        ));
         for j in 0u8..16 {
-            cfg.routing.static_routes.push(StaticRoute {
-                prefix: v4_prefix(203, 0, 113, j * 16, 28),
-                next_hop: StaticRouteNextHop::InterfaceAndIp {
-                    interface: "Ethernet1".to_string(),
-                    address: IpAddr::V4(spine_ip),
-                },
-                vrf: DEFAULT_VRF.to_string(),
-                admin_distance: None,
-                tag: None,
-                track_id: None,
-                as_path: Vec::new(),
-                color: None,
-                color2: None,
-                no_resolve: false,
-            });
+            cfg.routing.static_routes.push(static_if_ip(
+                v4_prefix(203, 0, 113, j * 16, 28),
+                "Ethernet1",
+                spine_ip,
+            ));
         }
-        cfg.routing.static_routes.push(StaticRoute {
-            prefix: v4_prefix(203, 0, 113, 240, 28),
-            next_hop: StaticRouteNextHop::Discard,
-            vrf: DEFAULT_VRF.to_string(),
-            admin_distance: None,
-            tag: None,
-            track_id: None,
-            as_path: Vec::new(),
-            color: None,
-            color2: None,
-            no_resolve: false,
-        });
+        cfg.routing
+            .static_routes
+            .push(static_discard(v4_prefix(203, 0, 113, 240, 28)));
 
-        snapshot = snapshot.with_device(name, NeutralDeviceConfig::from_model(cfg));
+        snapshot = snapshot.with_device(name, from_model(cfg));
     }
     snapshot
 }
@@ -308,28 +239,27 @@ fn verify_leaf_lookups(dp: &Dataplane, leaf0: &VrfFib, i: u8) {
     assert!(Arc::ptr_eq(leaf0.relative_fib(), fib.relative_fib()));
 
     let base_octet = i * 4;
-    let spine_ip = IpAddr::V4(Ipv4Addr::new(198, 51, 100, base_octet + 1));
-    let leaf_ip = IpAddr::V4(Ipv4Addr::new(198, 51, 100, base_octet + 2));
-    let lo_ip = IpAddr::V4(Ipv4Addr::new(192, 0, 2, i + 1));
+    let spine_ip = ip4(198, 51, 100, base_octet + 1);
+    let leaf_ip = ip4(198, 51, 100, base_octet + 2);
+    let lo_ip = ip4(192, 0, 2, i + 1);
 
     let rib = dp.vrf_rib(&name, DEFAULT_VRF).expect("leaf rib");
-    let local_ips = BTreeSet::from([leaf_ip, lo_ip]);
-    let unshared = VrfFib::from_rib(rib, &local_ips);
+    let unshared = VrfFib::from_rib(rib, &BTreeSet::from([leaf_ip, lo_ip]));
 
     for dst in [
         lo_ip,
         leaf_ip,
         spine_ip,
-        IpAddr::V4(Ipv4Addr::new(203, 0, 113, 5)),
-        IpAddr::V4(Ipv4Addr::new(203, 0, 113, 245)),
-        IpAddr::V4(Ipv4Addr::new(192, 0, 2, 250)),
+        ip4(203, 0, 113, 5),
+        ip4(203, 0, 113, 245),
+        ip4(192, 0, 2, 250),
     ] {
         assert_eq!(fib.lookup(dst), unshared.lookup(dst));
     }
 
     assert_eq!(fib.lookup(lo_ip), Some([FibAction::Accept].as_slice()));
     assert_eq!(
-        fib.lookup(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 5))),
+        fib.lookup(ip4(203, 0, 113, 5)),
         Some(
             [FibAction::Forward {
                 egress_iface: "Ethernet1".to_string(),
@@ -377,7 +307,7 @@ fn lazy_fib_compilation_skips_unqueried_vrfs() {
     let eager_leaf0 = eager_dp
         .vrf_fib("leaf-00", DEFAULT_VRF)
         .expect("eager leaf-00");
-    let probe = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 5));
+    let probe = ip4(203, 0, 113, 5);
     assert_eq!(lazy_leaf0.lookup(probe), eager_leaf0.lookup(probe));
 }
 
@@ -423,60 +353,24 @@ fn mixed_bmp_prefix(p_idx: u32) -> IpPrefix {
 
 fn ingest_synthetic_bmp_feed(ingestor: &mut BmpFeedIngestor, peers: u32, prefixes: u32) {
     for peer_idx in 0..peers {
-        let peer_ip = IpAddr::V4(Ipv4Addr::new(
-            192,
-            0,
-            2,
-            u8::try_from(peer_idx + 1).expect("u8"),
-        ));
+        let peer_ip = ip4(192, 0, 2, u8::try_from(peer_idx + 1).expect("u8"));
         let attrs = sample_attrs(200 - peer_idx, peer_idx * 5, &[65000 + peer_idx, 65500]);
         for p_idx in 0..prefixes {
-            let prefix = mixed_bmp_prefix(p_idx);
             ingestor
-                .ingest(peer_ip, prefix, attrs.clone())
+                .ingest(peer_ip, mixed_bmp_prefix(p_idx), attrs.clone())
                 .expect("ingest route");
         }
     }
     ingestor.flush();
 }
 
-fn verify_in_memory_bmp_lookups(ingestor: &BmpFeedIngestor) {
-    let probe_prefix = mixed_bmp_prefix(42);
-    let attr0 = ingestor
-        .lookup_peer_adj_rib_in(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)), probe_prefix)
-        .expect("peer0 entry");
-    let attr19 = ingestor
-        .lookup_peer_adj_rib_in(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 20)), probe_prefix)
-        .expect("peer19 entry");
-    assert_eq!(
-        ingestor.arena().path_attrs.get(attr0).map(|a| a.local_pref),
-        Some(200)
-    );
-    assert_eq!(
-        ingestor
-            .arena()
-            .path_attrs
-            .get(attr19)
-            .map(|a| a.local_pref),
-        Some(181)
-    );
-    let stats = ingestor.memory_stats();
-    assert_eq!(stats.unique_prefixes, 10_000);
-    assert_eq!(stats.unique_path_attrs, 20);
-    assert_eq!(stats.total_bmp_routes, 200_000);
-    assert_eq!(stats.packed_route_bytes, 10_000 * 12);
-    assert_eq!(stats.adj_rib_in_bytes, 200_000 * 12);
-}
-
 #[test]
 fn streaming_bmp_200k_mixed_prefix_in_memory_lookup_and_budget() {
-    let config = BmpStoreConfig {
+    let mut ingestor = BmpFeedIngestor::new(BmpStoreConfig {
         max_bmp_routes: 200_000,
         page_capacity: 25_000,
         allow_multipath: false,
-    };
-
-    let mut ingestor = BmpFeedIngestor::new(config);
+    });
     ingest_synthetic_bmp_feed(&mut ingestor, 20, 10_000);
 
     assert_eq!(ingestor.total_ingested_routes(), 200_000);
@@ -485,11 +379,26 @@ fn streaming_bmp_200k_mixed_prefix_in_memory_lookup_and_budget() {
     assert_eq!(ingestor.adj_rib_in_bytes(), 200_000 * 12);
     assert_eq!(ingestor.hot_loc_rib().len(), 10_000);
 
-    verify_in_memory_bmp_lookups(&ingestor);
+    let probe_prefix = mixed_bmp_prefix(42);
+    for (octet, expected_lp) in [(1u8, 200u32), (20, 181)] {
+        let attr = ingestor
+            .lookup_peer_adj_rib_in(ip4(192, 0, 2, octet), probe_prefix)
+            .expect("peer entry");
+        assert_eq!(
+            ingestor.arena().path_attrs.get(attr).map(|a| a.local_pref),
+            Some(expected_lp)
+        );
+    }
+    let stats = ingestor.memory_stats();
+    assert_eq!(stats.unique_prefixes, 10_000);
+    assert_eq!(stats.unique_path_attrs, 20);
+    assert_eq!(stats.total_bmp_routes, 200_000);
+    assert_eq!(stats.packed_route_bytes, 10_000 * 12);
+    assert_eq!(stats.adj_rib_in_bytes, 200_000 * 12);
 
     // Budget enforcement rejects routes past `max_bmp_routes`.
     let over = ingestor.ingest(
-        IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)),
+        ip4(192, 0, 2, 1),
         v4_prefix(203, 0, 113, 0, 24),
         sample_attrs(100, 0, &[65001]),
     );
@@ -502,7 +411,7 @@ fn streaming_bmp_200k_mixed_prefix_in_memory_lookup_and_budget() {
 fn make_bgp_route(prefix: IpPrefix, peer_octet: u8, lp: u32, as_path: Vec<u32>) -> BgpRoute {
     BgpRoute {
         prefix,
-        next_hop: IpAddr::V4(Ipv4Addr::new(192, 0, 2, peer_octet)),
+        next_hop: ip4(192, 0, 2, peer_octet),
         is_ebgp: true,
         weight: 0,
         local_preference: lp,
@@ -513,7 +422,7 @@ fn make_bgp_route(prefix: IpPrefix, peer_octet: u8, lp: u32, as_path: Vec<u32>) 
         communities: BTreeSet::from(["65000:100".to_string()]),
         tag: None,
         origin_router_id: Ipv4Addr::new(192, 0, 2, peer_octet),
-        peer_ip: IpAddr::V4(Ipv4Addr::new(192, 0, 2, peer_octet)),
+        peer_ip: ip4(192, 0, 2, peer_octet),
         locally_originated: false,
         aggregator: None,
         color: None,
@@ -582,27 +491,11 @@ fn bmp_oracle_diff_classifies_three_discrepancy_buckets() {
 
 #[test]
 fn simd_packed_rib_lookup_and_bgp_attr_membership() {
-    let mut cfg = NeutralConfig::new();
-    cfg.system.hostname = Some("r-simd".to_string());
-    let mut eth0 = NeutralInterface::new("Ethernet0");
-    eth0.l3_mut()
-        .ipv4_addresses
-        .push(Ipv4Prefix::new(Ipv4Addr::new(10, 0, 0, 1), 24).expect("v4"));
-    cfg.interfaces.insert(eth0.name.clone(), eth0);
-
+    let mut cfg = model_with_ifaces("r-simd", &[("Ethernet0", "10.0.0.1/24")]);
     for i in 0u8..32 {
-        cfg.routing.static_routes.push(StaticRoute {
-            prefix: v4_prefix(198, 51, i, 0, 24),
-            next_hop: StaticRouteNextHop::Discard,
-            vrf: DEFAULT_VRF.to_string(),
-            admin_distance: None,
-            tag: None,
-            track_id: None,
-            as_path: Vec::new(),
-            color: None,
-            color2: None,
-            no_resolve: false,
-        });
+        cfg.routing
+            .static_routes
+            .push(static_discard(v4_prefix(198, 51, i, 0, 24)));
     }
 
     let ribs = compute_device_ribs(&cfg);
@@ -612,8 +505,11 @@ fn simd_packed_rib_lookup_and_bgp_attr_membership() {
 
     for i in 0u8..32 {
         let p = v4_prefix(198, 51, i, 0, 24);
-        let hits = packed.lookup_prefix(p, &arena);
-        assert_eq!(hits.len(), 1, "expected 1 entry for {p:?}");
+        assert_eq!(
+            packed.lookup_prefix(p, &arena).len(),
+            1,
+            "expected 1 entry for {p:?}"
+        );
     }
     assert_eq!(
         packed.lookup_prefix(v4_prefix(203, 0, 113, 0, 24), &arena),
@@ -627,12 +523,18 @@ fn simd_packed_rib_lookup_and_bgp_attr_membership() {
             65001, 65002, 65003, 65004, 65005, 65006, 65007, 65008, 65009,
         ],
     );
-    let c1 = pack_community("65000:100").expect("c1");
-    let c2 = pack_community("65000:200").expect("c2");
-    let c3 = pack_community("no-export").expect("c3");
-    let c4 = pack_community("blackhole").expect("c4");
-    let c5 = pack_community("4200000001:500").expect("c5");
-    attrs.communities = vec![c1, c2, c3, c4, c5].into_boxed_slice();
+    let comms: Vec<u64> = [
+        "65000:100",
+        "65000:200",
+        "no-export",
+        "blackhole",
+        "4200000001:500",
+    ]
+    .into_iter()
+    .map(|c| pack_community(c).expect("comm"))
+    .collect();
+    let (c1, c5) = (comms[0], comms[4]);
+    attrs.communities = comms.into_boxed_slice();
 
     assert!(attrs.contains_asn(65001));
     assert!(attrs.contains_asn(65009));

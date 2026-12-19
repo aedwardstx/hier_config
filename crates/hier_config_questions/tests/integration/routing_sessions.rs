@@ -1,20 +1,15 @@
 //! Integration tests for [`BgpSessionCompatibilityQuestion`],
 //! [`OspfSessionCompatibilityQuestion`], and dynamic [`RoutesQuestion`] output.
 
-use hier_config_codecs::lower_tree;
-use hier_config_core::{Platform, Tree};
+use hier_config_core::Platform;
 use hier_config_dataplane::{Dataplane, RouteProtocol};
-use hier_config_ir::NeutralDeviceConfig;
 use hier_config_questions::{
     BgpSessionCompatibilityQuestion, BgpSessionStatus, OspfSessionCompatibilityQuestion,
     OspfSessionStatus, RoutesQuestion,
 };
 use hier_config_topology::NetworkSnapshot;
 
-fn parse_device(platform: Platform, raw: &str) -> NeutralDeviceConfig {
-    let tree = Tree::from_str(platform, raw).expect("parse config");
-    lower_tree(&tree).expect("lower config")
-}
+use crate::common::parse_device;
 
 #[test]
 #[allow(clippy::too_many_lines)]
@@ -56,42 +51,23 @@ router bgp 65001
  neighbor 192.0.2.99 remote-as 65099
 ";
 
-    let r2 = "\
-hostname r2
-interface Ethernet1
- no switchport
- ip address 10.0.12.2/30
-router bgp 65002
- router-id 10.0.0.2
- neighbor 10.0.12.1 remote-as 65001
- neighbor 10.0.12.1 password 0 SharedKey
-";
-
-    let r3 = "\
-hostname r3
-interface Ethernet1
- no switchport
- ip address 10.0.13.2/30
-router bgp 65003
- router-id 10.0.0.3
- neighbor 10.0.13.1 remote-as 65001
-";
-
-    let r4 = "\
-hostname r4
-interface Ethernet1
- no switchport
- ip address 10.0.14.2/30
-router bgp 65004
- router-id 10.0.0.4
- neighbor 10.0.14.1 remote-as 65001
-";
-
-    let snap = NetworkSnapshot::new()
-        .with_device("r1", parse_device(Platform::AristaEos, r1))
-        .with_device("r2", parse_device(Platform::AristaEos, r2))
-        .with_device("r3", parse_device(Platform::AristaEos, r3))
-        .with_device("r4", parse_device(Platform::AristaEos, r4));
+    let mut snap = NetworkSnapshot::new().with_device("r1", parse_device(Platform::AristaEos, r1));
+    for (idx, oct, asn, pw) in [
+        (
+            2u8,
+            12u8,
+            65002u32,
+            " neighbor 10.0.12.1 password 0 SharedKey\n",
+        ),
+        (3, 13, 65003, ""),
+        (4, 14, 65004, ""),
+    ] {
+        let name = format!("r{idx}");
+        let cfg = format!(
+            "hostname {name}\ninterface Ethernet1\n no switchport\n ip address 10.0.{oct}.2/30\nrouter bgp {asn}\n router-id 10.0.0.{idx}\n neighbor 10.0.{oct}.1 remote-as 65001\n{pw}"
+        );
+        snap = snap.with_device(name, parse_device(Platform::AristaEos, &cfg));
+    }
 
     let dp = Dataplane::from_snapshot(&snap);
     let table = BgpSessionCompatibilityQuestion::new()
@@ -101,40 +77,21 @@ router bgp 65004
     assert_eq!(table.question(), "bgp_session_compatibility");
     assert_eq!(table.len(), 6);
 
-    let status_for = |peer: &str| -> String {
-        table
+    for (peer, expected) in [
+        ("10.0.12.2", BgpSessionStatus::UniqueMatch),
+        ("10.0.13.2", BgpSessionStatus::Incompatible),
+        ("10.0.14.2", BgpSessionStatus::Incompatible),
+        ("10.0.15.2", BgpSessionStatus::NoRemoteAs),
+        ("10.0.16.2", BgpSessionStatus::Incompatible),
+        ("192.0.2.99", BgpSessionStatus::Incompatible),
+    ] {
+        let status = table
             .rows()
             .iter()
             .find(|r| r.get("remote_ip").and_then(|v| v.as_str()) == Some(peer))
-            .and_then(|r| r.get("status").and_then(|v| v.as_str()))
-            .expect("peer row present")
-            .to_string()
-    };
-
-    assert_eq!(
-        status_for("10.0.12.2"),
-        BgpSessionStatus::UniqueMatch.as_str()
-    );
-    assert_eq!(
-        status_for("10.0.13.2"),
-        BgpSessionStatus::Incompatible.as_str()
-    );
-    assert_eq!(
-        status_for("10.0.14.2"),
-        BgpSessionStatus::Incompatible.as_str()
-    );
-    assert_eq!(
-        status_for("10.0.15.2"),
-        BgpSessionStatus::NoRemoteAs.as_str()
-    );
-    assert_eq!(
-        status_for("10.0.16.2"),
-        BgpSessionStatus::Incompatible.as_str()
-    );
-    assert_eq!(
-        status_for("192.0.2.99"),
-        BgpSessionStatus::Incompatible.as_str()
-    );
+            .and_then(|r| r.get("status").and_then(|v| v.as_str()));
+        assert_eq!(status, Some(expected.as_str()), "peer {peer}");
+    }
 }
 
 #[test]

@@ -6,57 +6,13 @@
 //! 2. `render_tree(Strict)` round-trips both `model` and `residual`
 //! 3. `emit(lower(emit(model))) == emit(model)` (idempotent second emit)
 
-use hier_config_codecs::{codec_for_platform, lower_tree, lower_tree_model_only_ref, render_tree};
+use crate::common::{
+    assert_full_reversibility as assert_all_reversibility_invariants, assert_lines_contain_all,
+    ip4, tree_lines,
+};
+use hier_config_codecs::lower_tree;
 use hier_config_core::{Platform, Tree};
-use hier_config_ir::{AclAction, IpPrefix, IpProtocol, RenderMode, StpMode};
-use std::net::{IpAddr, Ipv4Addr};
-
-fn tree_lines(tree: &Tree) -> Vec<String> {
-    tree.lines(tree.root, false)
-}
-
-fn assert_all_reversibility_invariants(platform: Platform, raw_cfg: &str) {
-    let codec = codec_for_platform(platform).expect("codec for platform");
-    let tree = Tree::from_str(platform, raw_cfg).expect("parse vendor config");
-    let lowered = lower_tree(&tree).expect("lower vendor config");
-
-    // 1. Model-only reversibility: lower(emit(model)) == model.
-    let emitted = codec
-        .emit(&lowered.neutral, lowered.vendor_ext.as_deref())
-        .expect("emit model");
-    let re_lowered_model = lower_tree_model_only_ref(&emitted).expect("re-lower emitted model");
-    assert_eq!(
-        re_lowered_model.neutral, lowered.neutral,
-        "{platform:?}: lower(emit(model)) != model"
-    );
-
-    // 2. Full lossless Strict round-trip (model + residual).
-    let rendered =
-        render_tree(&lowered, platform, RenderMode::Strict).expect("render strict same-vendor");
-    let round_tripped = lower_tree(&rendered.tree).expect("re-lower strict render");
-    assert_eq!(
-        round_tripped.neutral, lowered.neutral,
-        "{platform:?}: strict round-trip mutated model"
-    );
-    assert_eq!(
-        tree_lines(&round_tripped.residual.tree),
-        tree_lines(&lowered.residual.tree),
-        "{platform:?}: strict round-trip mutated residual"
-    );
-
-    // 3. Idempotent second emit: emit(lower(emit(model))) == emit(model).
-    let second_emit = codec
-        .emit(
-            &re_lowered_model.neutral,
-            re_lowered_model.vendor_ext.as_deref(),
-        )
-        .expect("second emit");
-    assert_eq!(
-        tree_lines(&second_emit),
-        tree_lines(&emitted),
-        "{platform:?}: emit is not idempotent"
-    );
-}
+use hier_config_ir::{AclAction, IpPrefix, IpProtocol, StpMode};
 
 #[allow(clippy::cognitive_complexity)]
 #[test]
@@ -173,12 +129,12 @@ router bgp 65001
     assert!(pg.send_community);
     assert!(pg.next_hop_self);
 
-    let nbr2 = &bgp.neighbors[&IpAddr::V4(Ipv4Addr::new(10, 0, 12, 2))];
+    let nbr2 = &bgp.neighbors[&ip4(10, 0, 12, 2)];
     assert_eq!(nbr2.update_source.as_deref(), Some("Loopback0"));
     assert!(nbr2.send_community);
     assert!(nbr2.next_hop_self);
 
-    let nbr3 = &bgp.neighbors[&IpAddr::V4(Ipv4Addr::new(10, 0, 12, 3))];
+    let nbr3 = &bgp.neighbors[&ip4(10, 0, 12, 3)];
     assert_eq!(nbr3.update_source.as_deref(), Some("Loopback0"));
     assert!(nbr3.send_community);
     assert!(nbr3.next_hop_self);
@@ -186,20 +142,13 @@ router bgp 65001
     // Unmodeled BGP knobs (`update wait-install`, `bfd`, `maximum-routes`) are
     // preserved losslessly in residual rather than silently dropped.
     let residual_lines = tree_lines(&lowered.residual.tree);
-    assert!(
-        residual_lines
-            .iter()
-            .any(|l| l.contains("update wait-install"))
-    );
-    assert!(
-        residual_lines
-            .iter()
-            .any(|l| l.contains("neighbor SPINE bfd"))
-    );
-    assert!(
-        residual_lines
-            .iter()
-            .any(|l| l.contains("neighbor SPINE maximum-routes 12000"))
+    assert_lines_contain_all(
+        &residual_lines,
+        &[
+            "update wait-install",
+            "neighbor SPINE bfd",
+            "neighbor SPINE maximum-routes 12000",
+        ],
     );
 
     assert_all_reversibility_invariants(Platform::AristaEos, cfg);

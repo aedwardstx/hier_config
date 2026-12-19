@@ -7,88 +7,55 @@ use hier_config_codecs::lower_tree_model_only_ref;
 use hier_config_core::{Platform, Tree};
 use hier_config_dataplane::{Flow, TcpFlags, apply_concrete_nat};
 use hier_config_ir::{
-    DEFAULT_VRF, IpPrefix, Ipv4Prefix, Ipv6Prefix, LoadBalancerPool, NatDirection, NatKind,
-    NatRule, NeutralConfig, NeutralDeviceConfig, PoolMember, ResidualConfig, VirtualServer,
+    DEFAULT_VRF, LoadBalancerPool, NatDirection, NatKind, NatRule, NeutralConfig,
+    NeutralDeviceConfig, PoolMember, ResidualConfig, VirtualServer,
 };
 use hier_config_questions::NatRulesQuestion;
 use hier_config_topology::NetworkSnapshot;
 
-fn v4(s: &str) -> IpPrefix {
-    IpPrefix::V4(s.parse::<Ipv4Prefix>().expect("valid ipv4 prefix"))
-}
-
-fn v6(s: &str) -> IpPrefix {
-    IpPrefix::V6(s.parse::<Ipv6Prefix>().expect("valid ipv6 prefix"))
-}
+use crate::common::{nat_rule, tcp_flow};
 
 #[test]
 fn concrete_nat_supports_port_forwarding_nat66_and_nat64() {
     let mut cfg = NeutralConfig::new();
     cfg.security_mut().nat_rules.extend([
         NatRule {
-            name: "dnat-https-portfwd".into(),
-            direction: NatDirection::Destination,
-            kind: NatKind::Static,
-            match_acl: None,
-            match_prefix: Some(v4("203.0.113.44/32")),
-            translated_prefix: Some(v4("10.20.0.10/32")),
             ip_protocol: Some(6),
             match_port: Some(443),
             translated_port: Some(8443),
-            pool_name: None,
             interface: Some("wan1".into()),
-            vrf: None,
             overload: true,
-            match_route_map: None,
-            reversible: false,
+            ..nat_rule(
+                "dnat-https-portfwd",
+                NatDirection::Destination,
+                NatKind::Static,
+                Some("203.0.113.44/32"),
+                Some("10.20.0.10/32"),
+            )
         },
-        NatRule {
-            name: "dnat-nat66".into(),
-            direction: NatDirection::Destination,
-            kind: NatKind::Static,
-            match_acl: None,
-            match_prefix: Some(v6("2001:db8:e000::/64")),
-            translated_prefix: Some(v6("fd00:10::/64")),
-            ip_protocol: None,
-            match_port: None,
-            translated_port: None,
-            pool_name: None,
-            interface: None,
-            vrf: None,
-            overload: false,
-            match_route_map: None,
-            reversible: false,
-        },
-        NatRule {
-            name: "dnat-nat64".into(),
-            direction: NatDirection::Destination,
-            kind: NatKind::Static,
-            match_acl: None,
-            match_prefix: Some(v6("64:ff9b::/96")),
-            translated_prefix: Some(v4("0.0.0.0/0")),
-            ip_protocol: None,
-            match_port: None,
-            translated_port: None,
-            pool_name: None,
-            interface: None,
-            vrf: None,
-            overload: false,
-            match_route_map: None,
-            reversible: false,
-        },
+        nat_rule(
+            "dnat-nat66",
+            NatDirection::Destination,
+            NatKind::Static,
+            Some("2001:db8:e000::/64"),
+            Some("fd00:10::/64"),
+        ),
+        nat_rule(
+            "dnat-nat64",
+            NatDirection::Destination,
+            NatKind::Static,
+            Some("64:ff9b::/96"),
+            Some("0.0.0.0/0"),
+        ),
     ]);
 
     // 1. L4 port-forwarding matches TCP/443 and rewrites IP + dst_port to 8443.
-    let tcp_443 = Flow {
-        src_ip: IpAddr::V4(Ipv4Addr::new(198, 51, 100, 5)),
-        dst_ip: IpAddr::V4(Ipv4Addr::new(203, 0, 113, 44)),
-        ip_protocol: 6,
-        src_port: 55000,
-        dst_port: 443,
-        icmp_type: 0,
-        icmp_code: 0,
-        tcp_flags: TcpFlags::NONE,
-    };
+    let tcp_443 = tcp_flow(
+        Ipv4Addr::new(198, 51, 100, 5),
+        Ipv4Addr::new(203, 0, 113, 44),
+        55000,
+        443,
+    );
     let res = apply_concrete_nat(
         &cfg,
         DEFAULT_VRF,
@@ -211,23 +178,13 @@ fn nat_rules_question_queries_all_dnats_and_deduplicates_virtual_servers() {
         .services_mut()
         .virtual_servers
         .insert("APP_VIP".into(), vs);
-    lb_model.security_mut().nat_rules.push(NatRule {
-        name: "nat64-gw".into(),
-        direction: NatDirection::Destination,
-        kind: NatKind::Static,
-        match_acl: None,
-        match_prefix: Some(v6("64:ff9b::/96")),
-        translated_prefix: Some(v4("192.0.2.0/24")),
-        ip_protocol: None,
-        match_port: None,
-        translated_port: None,
-        pool_name: None,
-        interface: None,
-        vrf: None,
-        overload: false,
-        match_route_map: None,
-        reversible: false,
-    });
+    lb_model.security_mut().nat_rules.push(nat_rule(
+        "nat64-gw",
+        NatDirection::Destination,
+        NatKind::Static,
+        Some("64:ff9b::/96"),
+        Some("192.0.2.0/24"),
+    ));
 
     let snap = NetworkSnapshot::new()
         .with_device("fgt-01", fgt_model)

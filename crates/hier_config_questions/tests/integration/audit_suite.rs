@@ -3,19 +3,15 @@
 
 use std::net::Ipv4Addr;
 
-use hier_config_codecs::lower_tree;
-use hier_config_core::{Platform, Tree};
+use hier_config_core::Platform;
 use hier_config_dataplane::{Dataplane, FlowDisposition, PortRange};
-use hier_config_ir::{IpPrefix, Ipv4Prefix, IsisLevel, NeutralDeviceConfig};
+use hier_config_ir::{IpPrefix, Ipv4Prefix, IsisLevel};
 use hier_config_questions::{
     AdjacencyProtocol, EndpointSelector, HeaderConstraint, NetworkAuditSuite,
 };
 use hier_config_topology::{HostEndpoint, NetworkSnapshot};
 
-fn parse_device(platform: Platform, raw: &str) -> NeutralDeviceConfig {
-    let tree = Tree::from_str(platform, raw).expect("parse config");
-    lower_tree(&tree).expect("lower config")
-}
+use crate::common::parse_device;
 
 /// Builds a two-router topology with Network A (`192.0.2.0/25`), Network Z (`198.51.100.0/24`),
 /// and isolated Network X (`203.0.113.0/24`) using RFC 5737 documentation prefixes.
@@ -712,84 +708,46 @@ router isis CORE
  is-type level-1-2
 ";
 
-    let r2 = "\
-hostname r2
-interface Ethernet1
- no switchport
- ip address 198.51.100.2/30
- isis enable CORE
-router isis CORE
- net 49.0001.0000.0000.0002.00
- is-type level-1-2
-";
-
-    let r3 = "\
-hostname r3
-interface Ethernet1
- no switchport
- ip address 198.51.100.6/30
- isis enable CORE
- isis circuit-type level-1
-router isis CORE
- net 49.0001.0000.0000.0003.00
- is-type level-1
-";
-
-    let r4 = "\
-hostname r4
-interface Ethernet1
- no switchport
- ip address 198.51.100.10/30
- isis enable CORE
- isis circuit-type level-2
-router isis CORE
- net 49.0002.0000.0000.0004.00
- is-type level-2
-";
-
-    let r5 = "\
-hostname r5
-interface Ethernet1
- no switchport
- ip address 198.51.100.14/30
- isis enable CORE
- isis circuit-type level-1
-router isis CORE
- net 49.0002.0000.0000.0005.00
- is-type level-1
-";
-
-    let r6 = "\
-hostname r6
-interface Ethernet1
- no switchport
- ip address 198.51.100.18/30
- isis enable CORE
- isis circuit-type level-2
-router isis CORE
- net 49.0001.0000.0000.0006.00
- is-type level-2
-";
-
-    let r7 = "\
-hostname r7
-interface Ethernet1
- no switchport
- ip address 198.51.100.22/30
- isis enable CORE
-router isis CORE
- net 49.0001.0000.0000.0007.00
- is-type level-1-2
-";
-
-    NetworkSnapshot::new()
-        .with_device("r1", parse_device(Platform::AristaEos, r1))
-        .with_device("r2", parse_device(Platform::AristaEos, r2))
-        .with_device("r3", parse_device(Platform::AristaEos, r3))
-        .with_device("r4", parse_device(Platform::AristaEos, r4))
-        .with_device("r5", parse_device(Platform::AristaEos, r5))
-        .with_device("r6", parse_device(Platform::AristaEos, r6))
-        .with_device("r7", parse_device(Platform::AristaEos, r7))
+    let mut snap = NetworkSnapshot::new().with_device("r1", parse_device(Platform::AristaEos, r1));
+    for (idx, ip, circuit, area, is_type) in [
+        (2u8, "198.51.100.2/30", "", "0001", "level-1-2"),
+        (
+            3,
+            "198.51.100.6/30",
+            " isis circuit-type level-1\n",
+            "0001",
+            "level-1",
+        ),
+        (
+            4,
+            "198.51.100.10/30",
+            " isis circuit-type level-2\n",
+            "0002",
+            "level-2",
+        ),
+        (
+            5,
+            "198.51.100.14/30",
+            " isis circuit-type level-1\n",
+            "0002",
+            "level-1",
+        ),
+        (
+            6,
+            "198.51.100.18/30",
+            " isis circuit-type level-2\n",
+            "0001",
+            "level-2",
+        ),
+        (7, "198.51.100.22/30", "", "0001", "level-1-2"),
+    ] {
+        let name = format!("r{idx}");
+        let cfg = format!(
+            "hostname {name}\ninterface Ethernet1\n no switchport\n ip address {ip}\n isis enable CORE\n{circuit}router isis CORE\n net 49.{area}.0000.0000.000{idx}.00\n is-type {is_type}\n"
+        );
+        snap = snap.with_device(name, parse_device(Platform::AristaEos, &cfg));
+    }
+    snap
 }
 
 #[test]

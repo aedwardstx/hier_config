@@ -8,34 +8,17 @@ use hier_config_batfish_compat::BatfishSnapshotLoader;
 use hier_config_dataplane::Dataplane;
 use hier_config_questions::{BgpRibQuestion, EigrpEdgesQuestion, RoutesQuestion};
 
+use crate::common::{find_corpus_with_subdir, load_and_converge as load_and_converge_snap};
+
 fn corpus_root() -> Option<PathBuf> {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.cache/batfish-corpus");
-    root.is_dir().then_some(root)
+    find_corpus_with_subdir(None)
 }
 
 fn load_and_converge(
     root: &Path,
     rel_dir: &str,
 ) -> (hier_config_topology::NetworkSnapshot, Dataplane) {
-    let dir = root.join(rel_dir);
-    assert!(
-        dir.is_dir(),
-        "expected upstream testrig at {}",
-        dir.display()
-    );
-    let loaded = BatfishSnapshotLoader::new()
-        .load(&dir)
-        .unwrap_or_else(|err| panic!("failed to load testrig '{rel_dir}': {err}"));
-    assert!(
-        !loaded.snapshot.devices().is_empty(),
-        "testrig '{rel_dir}' loaded 0 devices"
-    );
-    let dp = Dataplane::from_snapshot(&loaded.snapshot);
-    assert!(
-        dp.report().converged,
-        "testrig '{rel_dir}' did not converge: {:?}",
-        dp.report()
-    );
+    let (loaded, dp) = load_and_converge_snap(root, rel_dir);
     (loaded.snapshot, dp)
 }
 
