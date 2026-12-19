@@ -8,6 +8,8 @@ use hier_config_dataplane::{
 };
 use proptest::prelude::*;
 
+use crate::common::{bdd_and_all, flow_v4 as make_v4_flow, flow_with};
+
 /// Small boolean expression AST over variables `0..4` for property-testing ROBDD laws.
 #[derive(Debug, Clone)]
 enum Expr {
@@ -41,20 +43,17 @@ impl Expr {
                 arena.not(id).expect("test arena should not hit limit")
             }
             Self::And(a, b) => {
-                let lhs = a.to_bdd(arena);
-                let rhs = b.to_bdd(arena);
+                let (lhs, rhs) = (a.to_bdd(arena), b.to_bdd(arena));
                 arena
                     .and(lhs, rhs)
                     .expect("test arena should not hit limit")
             }
             Self::Or(a, b) => {
-                let lhs = a.to_bdd(arena);
-                let rhs = b.to_bdd(arena);
+                let (lhs, rhs) = (a.to_bdd(arena), b.to_bdd(arena));
                 arena.or(lhs, rhs).expect("test arena should not hit limit")
             }
             Self::Xor(a, b) => {
-                let lhs = a.to_bdd(arena);
-                let rhs = b.to_bdd(arena);
+                let (lhs, rhs) = (a.to_bdd(arena), b.to_bdd(arena));
                 arena
                     .xor(lhs, rhs)
                     .expect("test arena should not hit limit")
@@ -95,19 +94,6 @@ fn arb_port_range() -> impl Strategy<Value = PortRange> {
     })
 }
 
-const fn make_v4_flow(src_ip: Ipv4Addr, dst_ip: Ipv4Addr, ip_protocol: u8) -> Flow {
-    Flow {
-        src_ip: IpAddr::V4(src_ip),
-        dst_ip: IpAddr::V4(dst_ip),
-        ip_protocol,
-        src_port: 0,
-        dst_port: 0,
-        icmp_type: 0,
-        icmp_code: 0,
-        tcp_flags: TcpFlags::NONE,
-    }
-}
-
 #[test]
 fn terminals_and_basic_node_inspection() {
     let mut arena = BddArena::default();
@@ -124,7 +110,6 @@ fn terminals_and_basic_node_inspection() {
     let x0 = arena.var(0).unwrap();
     assert_eq!(arena.node(x0), Some((0, BddId::FALSE, BddId::TRUE)));
     assert_eq!(arena.node_count(), 1);
-    // Hash-consing reuses the identical node.
     assert_eq!(arena.var(0).unwrap(), x0);
     assert_eq!(arena.node_count(), 1);
 }
@@ -133,7 +118,6 @@ fn terminals_and_basic_node_inspection() {
 fn max_bdd_nodes_budget_is_enforced() {
     let mut zero_arena = BddArena::with_max_nodes(0);
     assert_eq!(zero_arena.max_nodes(), 0);
-    // Terminal-only ops never allocate nodes.
     assert_eq!(zero_arena.and(BddId::TRUE, BddId::FALSE), Ok(BddId::FALSE));
     assert_eq!(zero_arena.not(BddId::FALSE), Ok(BddId::TRUE));
 
@@ -142,29 +126,26 @@ fn max_bdd_nodes_budget_is_enforced() {
         err,
         BddLimitError {
             limit: 0,
-            attempted: 1,
+            attempted: 1
         }
     );
     assert!(err.to_string().contains("limit 0"));
     assert_eq!(zero_arena.node_count(), 0);
 
-    // Budget of 3 allows 3 decision nodes and fails cleanly on the 4th.
     let mut tiny = BddArena::with_max_nodes(3);
-    let _v0 = tiny.var(0).unwrap();
-    let _v1 = tiny.var(1).unwrap();
-    let _v2 = tiny.var(2).unwrap();
+    for v in 0..3 {
+        let _ = tiny.var(v).unwrap();
+    }
     assert_eq!(tiny.node_count(), 3);
-    let tiny_err = tiny.var(3).unwrap_err();
     assert_eq!(
-        tiny_err,
+        tiny.var(3).unwrap_err(),
         BddLimitError {
             limit: 3,
-            attempted: 4,
+            attempted: 4
         }
     );
     assert_eq!(tiny.node_count(), 3);
 
-    // Raising the budget allows subsequent allocations to succeed.
     tiny.set_max_nodes(16);
     assert_eq!(tiny.max_nodes(), 16);
     assert!(tiny.var(3).is_ok());
@@ -177,7 +158,7 @@ fn header_validation_errors_and_display() {
         v4_err,
         HeaderError::InvalidPrefixLength {
             prefix_len: 33,
-            max: 32,
+            max: 32
         }
     );
     assert!(v4_err.to_string().contains("/33"));
@@ -187,7 +168,7 @@ fn header_validation_errors_and_display() {
         v6_err,
         HeaderError::InvalidPrefixLength {
             prefix_len: 129,
-            max: 128,
+            max: 128
         }
     );
     assert!(v6_err.to_string().contains("/129"));
@@ -197,7 +178,7 @@ fn header_validation_errors_and_display() {
         port_err,
         HeaderError::InvalidPortRange {
             start: 443,
-            end: 80,
+            end: 80
         }
     );
     assert!(port_err.to_string().contains("443..=80"));
@@ -223,17 +204,14 @@ fn ipv4_and_ipv6_are_disjoint() {
     assert_eq!(arena.and(v4_only, v6_only).unwrap(), BddId::FALSE);
     assert_eq!(arena.or(v4_only, v6_only).unwrap(), BddId::TRUE);
 
-    // Mismatched-family Flow never matches and encodes to FALSE.
-    let mixed_flow = Flow {
-        src_ip: IpAddr::V4(Ipv4Addr::new(10, 1, 2, 3)),
-        dst_ip: IpAddr::V6(Ipv6Addr::LOCALHOST),
-        ip_protocol: 6,
-        src_port: 12345,
-        dst_port: 443,
-        icmp_type: 0,
-        icmp_code: 0,
-        tcp_flags: TcpFlags::NONE,
-    };
+    let mixed_flow = flow_with(
+        IpAddr::V4(Ipv4Addr::new(10, 1, 2, 3)),
+        IpAddr::V6(Ipv6Addr::LOCALHOST),
+        6,
+        12345,
+        443,
+        TcpFlags::NONE,
+    );
     assert_eq!(
         HeaderSpace::encode_flow(&mut arena, mixed_flow).unwrap(),
         BddId::FALSE
@@ -250,11 +228,12 @@ fn existential_quantification_projects_out_header_field() {
     let dport =
         HeaderSpace::encode_dst_port_range(&mut arena, PortRange::new(80, 443).unwrap()).unwrap();
     let combined = arena.and(sport, dport).unwrap();
-
-    let projected = arena
-        .exists(combined, &HeaderSpace::src_port_vars())
-        .unwrap();
-    assert_eq!(projected, dport);
+    assert_eq!(
+        arena
+            .exists(combined, &HeaderSpace::src_port_vars())
+            .unwrap(),
+        dport
+    );
 }
 
 #[test]
@@ -266,17 +245,15 @@ fn acl_composite_predicate_witness_round_trip() {
     let dport = PortRange::new(8000, 8080).unwrap();
     let flags = TcpFlagsMatch::new(TcpFlags::SYN | TcpFlags::ACK, TcpFlags::SYN);
 
-    let mut bdd = HeaderSpace::encode_src_ipv4_prefix(&mut arena, src).unwrap();
-    let dst_bdd = HeaderSpace::encode_dst_ipv4_prefix(&mut arena, dst).unwrap();
-    bdd = arena.and(bdd, dst_bdd).unwrap();
-    let proto_bdd = HeaderSpace::encode_ip_protocol(&mut arena, 6).unwrap();
-    bdd = arena.and(bdd, proto_bdd).unwrap();
-    let sport_bdd = HeaderSpace::encode_src_port_range(&mut arena, sport).unwrap();
-    bdd = arena.and(bdd, sport_bdd).unwrap();
-    let dport_bdd = HeaderSpace::encode_dst_port_range(&mut arena, dport).unwrap();
-    bdd = arena.and(bdd, dport_bdd).unwrap();
-    let flags_bdd = HeaderSpace::encode_tcp_flags(&mut arena, flags).unwrap();
-    bdd = arena.and(bdd, flags_bdd).unwrap();
+    let parts = [
+        HeaderSpace::encode_src_ipv4_prefix(&mut arena, src).unwrap(),
+        HeaderSpace::encode_dst_ipv4_prefix(&mut arena, dst).unwrap(),
+        HeaderSpace::encode_ip_protocol(&mut arena, 6).unwrap(),
+        HeaderSpace::encode_src_port_range(&mut arena, sport).unwrap(),
+        HeaderSpace::encode_dst_port_range(&mut arena, dport).unwrap(),
+        HeaderSpace::encode_tcp_flags(&mut arena, flags).unwrap(),
+    ];
+    let bdd = bdd_and_all(&mut arena, &parts);
 
     let witness = HeaderSpace::sat_flow(&arena, bdd).expect("predicate must be satisfiable");
     assert!(HeaderSpace::eval_flow(&arena, bdd, witness));
@@ -287,7 +264,6 @@ fn acl_composite_predicate_witness_round_trip() {
     assert!(dport.contains(witness.dst_port));
     assert!(flags.matches(witness.tcp_flags));
 
-    // Singleton encode_flow round-trips back to the exact same Flow.
     let singleton = HeaderSpace::encode_flow(&mut arena, witness).unwrap();
     assert_eq!(HeaderSpace::sat_flow(&arena, singleton), Some(witness));
     assert_eq!(arena.diff(singleton, bdd).unwrap(), BddId::FALSE);
@@ -297,11 +273,8 @@ proptest! {
     #[test]
     fn prop_boolean_algebra_laws(a_expr in arb_expr(), b_expr in arb_expr(), c_expr in arb_expr()) {
         let mut arena = BddArena::new();
-        let a = a_expr.to_bdd(&mut arena);
-        let b = b_expr.to_bdd(&mut arena);
-        let c = c_expr.to_bdd(&mut arena);
+        let (a, b, c) = (a_expr.to_bdd(&mut arena), b_expr.to_bdd(&mut arena), c_expr.to_bdd(&mut arena));
 
-        // Truth-table agreement for all 16 assignments of vars 0..4.
         for mask in 0u8..16 {
             let eval_fn = |v: BddVar| ((mask >> v) & 1) != 0;
             prop_assert_eq!(arena.eval(a, eval_fn), a_expr.eval(mask));
@@ -316,8 +289,7 @@ proptest! {
         prop_assert_eq!(arena.xor(a, BddId::FALSE).unwrap(), a);
 
         // Idempotence & complement
-        let not_a = arena.not(a).unwrap();
-        let not_b = arena.not(b).unwrap();
+        let (not_a, not_b) = (arena.not(a).unwrap(), arena.not(b).unwrap());
         prop_assert_eq!(arena.not(not_a).unwrap(), a);
         prop_assert_eq!(arena.and(a, a).unwrap(), a);
         prop_assert_eq!(arena.or(a, a).unwrap(), a);
@@ -332,14 +304,11 @@ proptest! {
         prop_assert_eq!(arena.xor(a, b).unwrap(), arena.xor(b, a).unwrap());
 
         // Associativity
-        let ab = arena.and(a, b).unwrap();
-        let bc = arena.and(b, c).unwrap();
+        let (ab, bc) = (arena.and(a, b).unwrap(), arena.and(b, c).unwrap());
         prop_assert_eq!(arena.and(ab, c).unwrap(), arena.and(a, bc).unwrap());
-        let a_or_b = arena.or(a, b).unwrap();
-        let b_or_c = arena.or(b, c).unwrap();
+        let (a_or_b, b_or_c) = (arena.or(a, b).unwrap(), arena.or(b, c).unwrap());
         prop_assert_eq!(arena.or(a_or_b, c).unwrap(), arena.or(a, b_or_c).unwrap());
-        let a_xor_b = arena.xor(a, b).unwrap();
-        let b_xor_c = arena.xor(b, c).unwrap();
+        let (a_xor_b, b_xor_c) = (arena.xor(a, b).unwrap(), arena.xor(b, c).unwrap());
         prop_assert_eq!(arena.xor(a_xor_b, c).unwrap(), arena.xor(a, b_xor_c).unwrap());
 
         // De Morgan & absorption
@@ -349,15 +318,12 @@ proptest! {
         prop_assert_eq!(arena.or(a, ab).unwrap(), a);
 
         // Distributivity
-        let lhs_dist = arena.and(a, b_or_c).unwrap();
         let ac = arena.and(a, c).unwrap();
-        let rhs_dist = arena.or(ab, ac).unwrap();
-        prop_assert_eq!(lhs_dist, rhs_dist);
+        prop_assert_eq!(arena.and(a, b_or_c).unwrap(), arena.or(ab, ac).unwrap());
 
         // ITE, implies, diff definitions
-        let ite_res = arena.ite(a, b, c).unwrap();
         let not_a_and_c = arena.and(not_a, c).unwrap();
-        prop_assert_eq!(ite_res, arena.or(ab, not_a_and_c).unwrap());
+        prop_assert_eq!(arena.ite(a, b, c).unwrap(), arena.or(ab, not_a_and_c).unwrap());
         prop_assert_eq!(arena.implies(a, b).unwrap(), arena.or(not_a, b).unwrap());
         prop_assert_eq!(arena.diff(a, b).unwrap(), arena.and(a, not_b).unwrap());
     }
@@ -372,24 +338,19 @@ proptest! {
         let mut arena = BddArena::new();
         let bdd = expr.to_bdd(&mut arena);
 
-        // Restrict matches concrete evaluation.
         let restricted = arena.restrict(bdd, var, val).unwrap();
         for mask in 0u8..16 {
             let fixed_mask = if val { mask | (1 << var) } else { mask & !(1 << var) };
-            let eval_fn = |v: BddVar| ((mask >> v) & 1) != 0;
-            prop_assert_eq!(arena.eval(restricted, eval_fn), expr.eval(fixed_mask));
+            prop_assert_eq!(arena.eval(restricted, |v| ((mask >> v) & 1) != 0), expr.eval(fixed_mask));
         }
 
-        // Existential and universal quantification match brute-force truth table.
         let q_vars: Vec<BddVar> = (0u16..4).filter(|v| ((q_mask >> v) & 1) != 0).collect();
         let ex = arena.exists(bdd, &q_vars).unwrap();
         let all = arena.forall(bdd, &q_vars).unwrap();
         for base in 0u8..16 {
-            let mut any_true = false;
-            let mut all_true = true;
+            let (mut any_true, mut all_true) = (false, true);
             for sub in 0u8..16 {
-                let combined = (base & !q_mask) | (sub & q_mask);
-                let v = expr.eval(combined);
+                let v = expr.eval((base & !q_mask) | (sub & q_mask));
                 any_true |= v;
                 all_true &= v;
             }
@@ -398,22 +359,14 @@ proptest! {
             prop_assert_eq!(arena.eval(all, eval_fn), all_true);
         }
 
-        // Single-variable exists_var matches exists(&[var]).
-        prop_assert_eq!(
-            arena.exists_var(bdd, var).unwrap(),
-            arena.exists(bdd, &[var]).unwrap()
-        );
+        prop_assert_eq!(arena.exists_var(bdd, var).unwrap(), arena.exists(bdd, &[var]).unwrap());
 
-        // sat_one soundness: witness must evaluate to true under any completion of don't-cares.
         match arena.sat_one(bdd) {
             None => prop_assert_eq!(bdd, BddId::FALSE),
             Some(witness) => {
                 for default_val in [false, true] {
                     let satisfied = arena.eval(bdd, |v| {
-                        witness
-                            .iter()
-                            .find(|&&(wv, _)| wv == v)
-                            .map_or(default_val, |&(_, b)| b)
+                        witness.iter().find(|&&(wv, _)| wv == v).map_or(default_val, |&(_, b)| b)
                     });
                     prop_assert!(satisfied);
                 }
@@ -433,13 +386,8 @@ proptest! {
         let dst_bdd = HeaderSpace::encode_dst_ipv4_prefix(&mut arena, dst_prefix).unwrap();
         let both = arena.and(src_bdd, dst_bdd).unwrap();
 
-        let src_ip = Ipv4Addr::from_bits(src_bits);
-        let dst_ip = Ipv4Addr::from_bits(dst_bits);
-        let flow = Flow {
-            src_port: 1234,
-            dst_port: 80,
-            ..make_v4_flow(src_ip, dst_ip, 6)
-        };
+        let (src_ip, dst_ip) = (Ipv4Addr::from_bits(src_bits), Ipv4Addr::from_bits(dst_bits));
+        let flow = Flow { src_port: 1234, dst_port: 80, ..make_v4_flow(src_ip, dst_ip, 6) };
 
         prop_assert_eq!(HeaderSpace::eval_flow(&arena, src_bdd, flow), src_prefix.contains(src_ip));
         prop_assert_eq!(HeaderSpace::eval_flow(&arena, dst_bdd, flow), dst_prefix.contains(dst_ip));
@@ -466,17 +414,10 @@ proptest! {
         let dst_bdd = HeaderSpace::encode_dst_ipv6_prefix(&mut arena, dst_prefix).unwrap();
         let both = arena.and(src_bdd, dst_bdd).unwrap();
 
-        let src_ip = Ipv6Addr::from_bits(src_bits);
-        let dst_ip = Ipv6Addr::from_bits(dst_bits);
+        let (src_ip, dst_ip) = (Ipv6Addr::from_bits(src_bits), Ipv6Addr::from_bits(dst_bits));
         let flow = Flow {
-            src_ip: IpAddr::V6(src_ip),
-            dst_ip: IpAddr::V6(dst_ip),
-            ip_protocol: 58,
-            src_port: 0,
-            dst_port: 0,
             icmp_type: 128,
-            icmp_code: 0,
-            tcp_flags: TcpFlags::NONE,
+            ..flow_with(IpAddr::V6(src_ip), IpAddr::V6(dst_ip), 58, 0, 0, TcpFlags::NONE)
         };
 
         prop_assert_eq!(HeaderSpace::eval_flow(&arena, src_bdd, flow), src_prefix.contains(src_ip));
@@ -536,13 +477,7 @@ proptest! {
             tf_match.matches(TcpFlags::from_bits(pkt_flags))
         );
 
-        // Intersect all field predicates and verify sat_flow witness.
-        let mut all = arena.and(sr_bdd, dr_bdd).unwrap();
-        all = arena.and(all, p_bdd).unwrap();
-        all = arena.and(all, it_bdd).unwrap();
-        all = arena.and(all, ic_bdd).unwrap();
-        all = arena.and(all, tf_bdd).unwrap();
-
+        let all = bdd_and_all(&mut arena, &[sr_bdd, dr_bdd, p_bdd, it_bdd, ic_bdd, tf_bdd]);
         let witness = HeaderSpace::sat_flow(&arena, all).unwrap();
         prop_assert!(HeaderSpace::eval_flow(&arena, all, witness));
         prop_assert!(src_range.contains(witness.src_port));

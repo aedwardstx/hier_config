@@ -5,20 +5,23 @@
 //! (`192.0.2.0/24`, `198.51.100.0/24`, `203.0.113.0/24`).
 
 use std::collections::BTreeSet;
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::Ipv4Addr;
 
 use hier_config_dataplane::{
-    BddArena, Dataplane, Flow, FlowDisposition, HeaderSpace, Ipv4Prefix as HsIpv4Prefix,
-    SlaEvaluator, StartLocation, SymbolicReachabilityEngine, TcpFlags, TraceHopStep,
-    TracerouteEngine,
+    BddArena, Dataplane, Flow, FlowDisposition, SlaEvaluator, StartLocation,
+    SymbolicReachabilityEngine, TcpFlags, TraceHopStep, TracerouteEngine,
 };
 use hier_config_ir::{
-    AclAction, AclLine, IpAccessList, IpPrefix, IpProtocol, Ipv4Prefix, LinkSlaMetrics,
-    NeutralConfig, NeutralDeviceConfig, NeutralInterface, PortRange, SdWanOverlayConfig,
-    SdWanPathPolicy, SdWanSlaClass, SdWanTopologyMode, StaticRoute, StaticRouteNextHop,
-    TransparentBridgeChain,
+    AclAction, AclLine, IpProtocol, LinkSlaMetrics, NeutralConfig, NeutralDeviceConfig,
+    NeutralInterface, PortRange, SdWanOverlayConfig, SdWanPathPolicy, SdWanSlaClass,
+    SdWanTopologyMode, TransparentBridgeChain,
 };
 use hier_config_topology::{Layer1Topology, NetworkSnapshot, NodeInterface};
+
+use crate::common::{
+    bdd_dst_v4, bdd_proto, dataplane_from_models, empty_acl_line, flow_with, from_model,
+    insert_acl, ip_pfx, ip4, model_with_ifaces, static_ip,
+};
 
 fn make_acl_line(
     seq: u32,
@@ -27,148 +30,101 @@ fn make_acl_line(
     dst_port: Option<u16>,
 ) -> AclLine {
     AclLine {
-        name: None,
         sequence: Some(seq),
-        action,
         protocol,
-        src_prefix: None,
-        dst_prefix: None,
-        src_ports: Vec::new(),
         dst_ports: dst_port.map(PortRange::single).into_iter().collect(),
-        tcp_flags: None,
-        icmp_type: None,
-        icmp_code: None,
-        log: false,
-        src_object_group: None,
-        dst_object_group: None,
-        service_object_group: None,
-        dscps: Vec::new(),
-        ttl: None,
-        tracked: false,
-        interface_match: None,
+        ..empty_acl_line(action)
     }
 }
 
 fn build_r_a_and_r_z() -> (NeutralDeviceConfig, NeutralDeviceConfig) {
-    let mut r_a = NeutralConfig::new();
-    let mut a_lo = NeutralInterface::new("Loopback0");
-    a_lo.l3_mut()
-        .ipv4_addresses
-        .push(Ipv4Prefix::new(Ipv4Addr::new(198, 51, 100, 1), 32).expect("v4"));
-    r_a.interfaces.insert("Loopback0".to_string(), a_lo);
+    let mut r_a = model_with_ifaces(
+        "r_a",
+        &[("Loopback0", "198.51.100.1/32"), ("Eth1", "192.0.2.1/30")],
+    );
+    r_a.routing.static_routes.push(static_ip(
+        "default",
+        "203.0.113.0/24",
+        Ipv4Addr::new(192, 0, 2, 2),
+    ));
 
-    let mut a_eth = NeutralInterface::new("Eth1");
-    a_eth
-        .l3_mut()
-        .ipv4_addresses
-        .push(Ipv4Prefix::new(Ipv4Addr::new(192, 0, 2, 1), 30).expect("v4"));
-    r_a.interfaces.insert("Eth1".to_string(), a_eth);
+    let mut r_z = model_with_ifaces(
+        "r_z",
+        &[("Eth1", "192.0.2.2/30"), ("Loopback0", "203.0.113.10/32")],
+    );
+    r_z.routing.static_routes.push(static_ip(
+        "default",
+        "198.51.100.0/24",
+        Ipv4Addr::new(192, 0, 2, 1),
+    ));
+    (from_model(r_a), from_model(r_z))
+}
 
-    r_a.routing.static_routes.push(StaticRoute {
-        vrf: "default".to_string(),
-        prefix: IpPrefix::V4(Ipv4Prefix::new(Ipv4Addr::new(203, 0, 113, 0), 24).expect("v4")),
-        next_hop: StaticRouteNextHop::Ip {
-            address: IpAddr::V4(Ipv4Addr::new(192, 0, 2, 2)),
-        },
-        admin_distance: None,
-        tag: None,
-        track_id: None,
-        as_path: Vec::new(),
-        color: None,
-        color2: None,
-        no_resolve: false,
-    });
-
-    let mut r_z = NeutralConfig::new();
-    let mut z_eth = NeutralInterface::new("Eth1");
-    z_eth
-        .l3_mut()
-        .ipv4_addresses
-        .push(Ipv4Prefix::new(Ipv4Addr::new(192, 0, 2, 2), 30).expect("v4"));
-    r_z.interfaces.insert("Eth1".to_string(), z_eth);
-
-    let mut z_lo = NeutralInterface::new("Loopback0");
-    z_lo.l3_mut()
-        .ipv4_addresses
-        .push(Ipv4Prefix::new(Ipv4Addr::new(203, 0, 113, 10), 32).expect("v4"));
-    r_z.interfaces.insert("Loopback0".to_string(), z_lo);
-
-    r_z.routing.static_routes.push(StaticRoute {
-        vrf: "default".to_string(),
-        prefix: IpPrefix::V4(Ipv4Prefix::new(Ipv4Addr::new(198, 51, 100, 0), 24).expect("v4")),
-        next_hop: StaticRouteNextHop::Ip {
-            address: IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)),
-        },
-        admin_distance: None,
-        tag: None,
-        track_id: None,
-        as_path: Vec::new(),
-        color: None,
-        color2: None,
-        no_resolve: false,
-    });
-
-    (
-        NeutralDeviceConfig::from_model(r_a),
-        NeutralDeviceConfig::from_model(r_z),
-    )
+fn make_transparent_nfv(
+    acl_name: &str,
+    chain_name: &str,
+    rewrite_dscp: Option<u8>,
+    lines: Vec<AclLine>,
+) -> NeutralDeviceConfig {
+    let mut cfg = NeutralConfig::new();
+    for if_name in ["Eth1", "Eth2"] {
+        cfg.interfaces
+            .insert(if_name.to_string(), NeutralInterface::new(if_name));
+    }
+    insert_acl(&mut cfg, acl_name, lines);
+    let mut chain =
+        TransparentBridgeChain::new(chain_name, "Eth1", "Eth2").with_inline_acl(acl_name);
+    if let Some(dscp) = rewrite_dscp {
+        chain = chain.with_rewrite_dscp(dscp);
+    }
+    cfg.switching_mut().transparent_bridges.push(chain);
+    from_model(cfg)
 }
 
 const fn tcp_flow(src_port: u16, dst_port: u16) -> Flow {
-    Flow {
-        src_ip: IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1)),
-        dst_ip: IpAddr::V4(Ipv4Addr::new(203, 0, 113, 10)),
-        ip_protocol: 6,
+    flow_with(
+        ip4(198, 51, 100, 1),
+        ip4(203, 0, 113, 10),
+        6,
         src_port,
         dst_port,
-        icmp_type: 0,
-        icmp_code: 0,
-        tcp_flags: TcpFlags::NONE,
-    }
+        TcpFlags::NONE,
+    )
+}
+
+fn build_l1_bi(edges: &[(&str, &str, &str, &str)]) -> Layer1Topology {
+    edges
+        .iter()
+        .fold(Layer1Topology::new(), |l1, &(a, ai, b, bi)| {
+            l1.with_bidirectional_edge(NodeInterface::new(a, ai), NodeInterface::new(b, bi))
+        })
 }
 
 fn build_inline_vfw_dataplane() -> Dataplane {
     let (r_a, r_z) = build_r_a_and_r_z();
-
-    // Transparent vFW with NO L3 IP addresses on Eth1 or Eth2.
-    let mut vfw = NeutralConfig::new();
-    vfw.interfaces
-        .insert("Eth1".to_string(), NeutralInterface::new("Eth1"));
-    vfw.interfaces
-        .insert("Eth2".to_string(), NeutralInterface::new("Eth2"));
-    vfw.security_mut().ipv4_acls.insert(
-        "INLINE_VFW".to_string(),
-        IpAccessList {
-            name: "INLINE_VFW".to_string(),
-            lines: vec![
-                make_acl_line(10, AclAction::Permit, IpProtocol::Tcp, Some(443)),
-                make_acl_line(20, AclAction::Deny, IpProtocol::Tcp, Some(22)),
-            ],
-        },
+    let vfw = make_transparent_nfv(
+        "INLINE_VFW",
+        "vfw-vwire-1",
+        Some(46),
+        vec![
+            make_acl_line(10, AclAction::Permit, IpProtocol::Tcp, Some(443)),
+            make_acl_line(20, AclAction::Deny, IpProtocol::Tcp, Some(22)),
+        ],
     );
-    vfw.switching_mut().transparent_bridges.push(
-        TransparentBridgeChain::new("vfw-vwire-1", "Eth1", "Eth2")
-            .with_inline_acl("INLINE_VFW")
-            .with_rewrite_dscp(46),
-    );
-
-    let l1 = Layer1Topology::new()
-        .with_bidirectional_edge(
-            NodeInterface::new("r_a", "Eth1"),
-            NodeInterface::new("vfw", "Eth1"),
-        )
-        .with_bidirectional_edge(
-            NodeInterface::new("vfw", "Eth2"),
-            NodeInterface::new("r_z", "Eth1"),
-        );
-
+    let l1 = build_l1_bi(&[
+        ("r_a", "Eth1", "vfw", "Eth1"),
+        ("vfw", "Eth2", "r_z", "Eth1"),
+    ]);
     let snapshot = NetworkSnapshot::new()
         .with_device("r_a", r_a)
-        .with_device("vfw", NeutralDeviceConfig::from_model(vfw))
+        .with_device("vfw", vfw)
         .with_device("r_z", r_z)
         .with_layer1(l1);
-
     Dataplane::from_snapshot(&snapshot)
+}
+
+fn hop_nodes(trace: &hier_config_dataplane::Trace) -> Vec<&str> {
+    trace.hops.iter().map(|h| h.node.as_str()).collect()
 }
 
 #[test]
@@ -192,12 +148,7 @@ fn transparent_inline_vfw_permits_https_and_drops_ssh_without_l3_ips() {
     let https_traces = tracer.trace(&start, tcp_flow(51000, 443));
     assert_eq!(https_traces.len(), 1);
     assert_eq!(https_traces[0].disposition, FlowDisposition::Accepted);
-    let hop_nodes: Vec<&str> = https_traces[0]
-        .hops
-        .iter()
-        .map(|h| h.node.as_str())
-        .collect();
-    assert_eq!(hop_nodes, vec!["r_a", "vfw", "r_z"]);
+    assert_eq!(hop_nodes(&https_traces[0]), vec!["r_a", "vfw", "r_z"]);
     assert!(https_traces[0].hops[1].steps.iter().any(|s| matches!(
         s,
         TraceHopStep::TransparentNfvBridge {
@@ -211,8 +162,7 @@ fn transparent_inline_vfw_permits_https_and_drops_ssh_without_l3_ips() {
     let ssh_traces = tracer.trace(&start, tcp_flow(51001, 22));
     assert_eq!(ssh_traces.len(), 1);
     assert_eq!(ssh_traces[0].disposition, FlowDisposition::DeniedIn);
-    let ssh_hop_nodes: Vec<&str> = ssh_traces[0].hops.iter().map(|h| h.node.as_str()).collect();
-    assert_eq!(ssh_hop_nodes, vec!["r_a", "vfw"]);
+    assert_eq!(hop_nodes(&ssh_traces[0]), vec!["r_a", "vfw"]);
 }
 
 #[test]
@@ -222,12 +172,8 @@ fn transparent_inline_vfw_symbolic_reachability_matches_concrete_traceroute() {
     let tracer = TracerouteEngine::new(&dp);
 
     let mut arena = BddArena::new();
-    let dst_host = HeaderSpace::encode_dst_ipv4_prefix(
-        &mut arena,
-        HsIpv4Prefix::new(Ipv4Addr::new(203, 0, 113, 10), 32).expect("v4"),
-    )
-    .expect("dst");
-    let tcp_proto = HeaderSpace::encode_ip_protocol(&mut arena, 6).expect("tcp");
+    let dst_host = bdd_dst_v4(&mut arena, "203.0.113.10/32");
+    let tcp_proto = bdd_proto(&mut arena, 6);
     let constraint = arena.and(dst_host, tcp_proto).expect("and");
 
     let sym = SymbolicReachabilityEngine::new(&dp)
@@ -257,66 +203,36 @@ fn transparent_inline_vfw_symbolic_reachability_matches_concrete_traceroute() {
 fn multi_hop_sfc_vfw_plus_ips_chaining_and_fail_open_behavior() {
     let (r_a, r_z) = build_r_a_and_r_z();
 
-    // Hop 1: vFW permits TCP/443 and TCP/80.
-    let mut vfw = NeutralConfig::new();
-    vfw.interfaces
-        .insert("Eth1".to_string(), NeutralInterface::new("Eth1"));
-    vfw.interfaces
-        .insert("Eth2".to_string(), NeutralInterface::new("Eth2"));
-    vfw.security_mut().ipv4_acls.insert(
-        "VFW_ACL".to_string(),
-        IpAccessList {
-            name: "VFW_ACL".to_string(),
-            lines: vec![
-                make_acl_line(10, AclAction::Permit, IpProtocol::Tcp, Some(443)),
-                make_acl_line(20, AclAction::Permit, IpProtocol::Tcp, Some(80)),
-            ],
-        },
+    let vfw = make_transparent_nfv(
+        "VFW_ACL",
+        "vfw-chain",
+        None,
+        vec![
+            make_acl_line(10, AclAction::Permit, IpProtocol::Tcp, Some(443)),
+            make_acl_line(20, AclAction::Permit, IpProtocol::Tcp, Some(80)),
+        ],
     );
-    vfw.switching_mut()
-        .transparent_bridges
-        .push(TransparentBridgeChain::new("vfw-chain", "Eth1", "Eth2").with_inline_acl("VFW_ACL"));
-
-    // Hop 2: IPS drops TCP/80, permits TCP/443.
-    let mut ips = NeutralConfig::new();
-    ips.interfaces
-        .insert("Eth1".to_string(), NeutralInterface::new("Eth1"));
-    ips.interfaces
-        .insert("Eth2".to_string(), NeutralInterface::new("Eth2"));
-    ips.security_mut().ipv4_acls.insert(
-        "IPS_ACL".to_string(),
-        IpAccessList {
-            name: "IPS_ACL".to_string(),
-            lines: vec![make_acl_line(
-                10,
-                AclAction::Permit,
-                IpProtocol::Tcp,
-                Some(443),
-            )],
-        },
+    let ips = make_transparent_nfv(
+        "IPS_ACL",
+        "ips-chain",
+        None,
+        vec![make_acl_line(
+            10,
+            AclAction::Permit,
+            IpProtocol::Tcp,
+            Some(443),
+        )],
     );
-    ips.switching_mut()
-        .transparent_bridges
-        .push(TransparentBridgeChain::new("ips-chain", "Eth1", "Eth2").with_inline_acl("IPS_ACL"));
 
-    let l1 = Layer1Topology::new()
-        .with_bidirectional_edge(
-            NodeInterface::new("r_a", "Eth1"),
-            NodeInterface::new("vfw", "Eth1"),
-        )
-        .with_bidirectional_edge(
-            NodeInterface::new("vfw", "Eth2"),
-            NodeInterface::new("ips", "Eth1"),
-        )
-        .with_bidirectional_edge(
-            NodeInterface::new("ips", "Eth2"),
-            NodeInterface::new("r_z", "Eth1"),
-        );
-
+    let l1 = build_l1_bi(&[
+        ("r_a", "Eth1", "vfw", "Eth1"),
+        ("vfw", "Eth2", "ips", "Eth1"),
+        ("ips", "Eth2", "r_z", "Eth1"),
+    ]);
     let snapshot = NetworkSnapshot::new()
         .with_device("r_a", r_a)
-        .with_device("vfw", NeutralDeviceConfig::from_model(vfw))
-        .with_device("ips", NeutralDeviceConfig::from_model(ips))
+        .with_device("vfw", vfw)
+        .with_device("ips", ips)
         .with_device("r_z", r_z)
         .with_layer1(l1);
 
@@ -327,22 +243,15 @@ fn multi_hop_sfc_vfw_plus_ips_chaining_and_fail_open_behavior() {
     // HTTPS passes both vfw and ips -> Accepted at r_z.
     let permitted_traces = tracer.trace(&start, tcp_flow(40000, 443));
     assert_eq!(permitted_traces[0].disposition, FlowDisposition::Accepted);
-    let nodes: Vec<&str> = permitted_traces[0]
-        .hops
-        .iter()
-        .map(|h| h.node.as_str())
-        .collect();
-    assert_eq!(nodes, vec!["r_a", "vfw", "ips", "r_z"]);
+    assert_eq!(
+        hop_nodes(&permitted_traces[0]),
+        vec!["r_a", "vfw", "ips", "r_z"]
+    );
 
     // HTTP passes vfw, then is dropped at ips -> DeniedIn.
     let dropped_traces = tracer.trace(&start, tcp_flow(40001, 80));
     assert_eq!(dropped_traces[0].disposition, FlowDisposition::DeniedIn);
-    let dropped_nodes: Vec<&str> = dropped_traces[0]
-        .hops
-        .iter()
-        .map(|h| h.node.as_str())
-        .collect();
-    assert_eq!(dropped_nodes, vec!["r_a", "vfw", "ips"]);
+    assert_eq!(hop_nodes(&dropped_traces[0]), vec!["r_a", "vfw", "ips"]);
 }
 
 #[test]
@@ -350,16 +259,15 @@ fn sdwan_sla_degradation_triggers_failover_across_overlay_tunnels() {
     let voice_sla = SdWanSlaClass::new("voice", 50, 100, 15);
     let bulk_sla = SdWanSlaClass::new("bulk", 200, 500, 50);
 
-    let dc_prefix = IpPrefix::V4(Ipv4Prefix::new(Ipv4Addr::new(203, 0, 113, 0), 24).expect("v4"));
     let voice_policy = SdWanPathPolicy::new("voice-ef", "voice")
         .with_match_dscp(46)
-        .with_match_dst_prefix(dc_prefix)
+        .with_match_dst_prefix(ip_pfx("203.0.113.0/24"))
         .with_preferred_colors(["mpls"])
         .with_backup_colors(["biz-internet", "lte"]);
 
     let mut branch = NeutralConfig::new();
     branch.overlays_mut().sdwan_overlay = Some(
-        SdWanOverlayConfig::new(10, IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10)))
+        SdWanOverlayConfig::new(10, ip4(192, 0, 2, 10))
             .with_topology_mode(SdWanTopologyMode::HubAndSpoke {
                 hubs: BTreeSet::from(["hub_dc".to_string()]),
             })
@@ -373,7 +281,7 @@ fn sdwan_sla_degradation_triggers_failover_across_overlay_tunnels() {
 
     let mut hub = NeutralConfig::new();
     hub.overlays_mut().sdwan_overlay = Some(
-        SdWanOverlayConfig::new(1, IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)))
+        SdWanOverlayConfig::new(1, ip4(192, 0, 2, 1))
             .with_topology_mode(SdWanTopologyMode::HubAndSpoke {
                 hubs: BTreeSet::from(["hub_dc".to_string()]),
             })
@@ -383,14 +291,10 @@ fn sdwan_sla_degradation_triggers_failover_across_overlay_tunnels() {
             .with_sla_class(voice_sla),
     );
 
-    let snap = NetworkSnapshot::new()
-        .with_device("branch1", NeutralDeviceConfig::from_model(branch))
-        .with_device("hub_dc", NeutralDeviceConfig::from_model(hub));
-    let dp = Dataplane::from_snapshot(&snap);
-
+    let dp = dataplane_from_models([("branch1", branch), ("hub_dc", hub)]);
     assert_eq!(dp.topology().sdwan_overlay_edges.len(), 6);
 
-    let dst_ip = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 42));
+    let dst_ip = ip4(203, 0, 113, 42);
 
     // 1. Healthy MPLS -> preferred color "mpls" selected.
     let healthy = SlaEvaluator::new()

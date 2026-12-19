@@ -3,133 +3,68 @@
 //! and linear non-expanding 3D object-group FDD & BDD compilation.
 
 use std::mem::size_of;
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::Ipv4Addr;
 use std::sync::Arc;
 use std::time::Instant;
 
 use hier_config_dataplane::{
-    BddArena, FddArena, Flow, HeaderSpace, TcpFlags as HsTcpFlags, compile_acl_to_bdds_with_config,
-    test_filter_with_config,
+    BddArena, FddArena, HeaderSpace, compile_acl_to_bdds_with_config, test_filter_with_config,
 };
 use hier_config_ir::{
-    AclAction, AclLine, AclStore, CanonicalIpv4Acl, CanonicalIpv6Acl, IpAccessList, IpProtocol,
-    Ipv4Prefix, Ipv6AccessList, Ipv6AclLine, Ipv6Prefix, NetworkObjectGroup, NeutralConfig,
-    NeutralDeviceConfig, PackedIpv4AclLine, PackedIpv6AclLine, PortRange, ServiceObjectEntry,
-    ServiceObjectGroup, TcpFlags,
+    AclAction, AclStore, CanonicalIpv4Acl, CanonicalIpv6Acl, IpAccessList, IpProtocol, Ipv4Prefix,
+    Ipv6AccessList, NetworkObjectGroup, NeutralConfig, NeutralDeviceConfig, PackedIpv4AclLine,
+    PackedIpv6AclLine, PortRange, ServiceObjectEntry, ServiceObjectGroup, TcpFlags,
 };
 use hier_config_topology::NetworkSnapshot;
+
+use crate::common::{
+    empty_acl_line, empty_ipv6_acl_line, tcp_flow_v4 as tcp_flow, udp_flow_v4, v4_pfx as v4,
+    v6_pfx as v6,
+};
 
 const _: () = assert!(size_of::<PackedIpv4AclLine>() <= 32);
 const _: () = assert!(size_of::<PackedIpv6AclLine>() <= 56);
 
-fn v4(s: &str) -> Ipv4Prefix {
-    s.parse().expect("valid IPv4 prefix")
-}
-
-fn v6(s: &str) -> Ipv6Prefix {
-    s.parse().expect("valid IPv6 prefix")
-}
-
-const fn tcp_flow(src: Ipv4Addr, dst: Ipv4Addr, src_port: u16, dst_port: u16) -> Flow {
-    Flow {
-        src_ip: IpAddr::V4(src),
-        dst_ip: IpAddr::V4(dst),
-        ip_protocol: 6,
-        src_port,
-        dst_port,
-        icmp_type: 0,
-        icmp_code: 0,
-        tcp_flags: HsTcpFlags::from_bits(TcpFlags::SYN),
-    }
-}
-
-fn udp_flow(src: Ipv4Addr, dst: Ipv4Addr, dst_port: u16) -> Flow {
-    Flow {
-        src_ip: IpAddr::V4(src),
-        dst_ip: IpAddr::V4(dst),
-        ip_protocol: 17,
-        src_port: 50000,
-        dst_port,
-        icmp_type: 0,
-        icmp_code: 0,
-        tcp_flags: HsTcpFlags::default(),
-    }
+const fn udp_flow(src: Ipv4Addr, dst: Ipv4Addr, dst_port: u16) -> hier_config_dataplane::Flow {
+    udp_flow_v4(src, dst, 50000, dst_port)
 }
 
 fn sample_ipv4_acl() -> IpAccessList {
+    let mut l0 = empty_acl_line(AclAction::Permit);
+    l0.name = Some("allow-corp-https".to_string());
+    l0.sequence = Some(10);
+    l0.protocol = IpProtocol::Tcp;
+    l0.src_prefix = Some(v4("192.0.2.1/24"));
+    l0.dst_prefix = Some(v4("198.51.100.10/32"));
+    l0.src_ports = vec![
+        PortRange::new(1024, 65535).expect("range"),
+        PortRange::single(443),
+    ];
+    l0.dst_ports = vec![
+        PortRange::single(443),
+        PortRange::new(8443, 8444).expect("range"),
+    ];
+    l0.tcp_flags = Some(TcpFlags::new(TcpFlags::SYN | TcpFlags::ACK, TcpFlags::SYN));
+    l0.log = true;
+    l0.src_object_group = Some("CORP_NETS".to_string());
+    l0.dst_object_group = Some("WEB_VIP_NETS".to_string());
+    l0.service_object_group = Some("WEB_SERVICES".to_string());
+
+    let mut l1 = empty_acl_line(AclAction::Permit);
+    l1.name = Some("allow-ping".to_string());
+    l1.sequence = Some(20);
+    l1.protocol = IpProtocol::Icmp;
+    l1.dst_prefix = Some(v4("203.0.113.0/24"));
+    l1.icmp_type = Some(8);
+    l1.icmp_code = Some(0);
+
+    let mut l2 = empty_acl_line(AclAction::Deny);
+    l2.sequence = Some(30);
+    l2.log = true;
+
     IpAccessList {
         name: "EDGE_INBOUND_V4".to_string(),
-        lines: vec![
-            AclLine {
-                name: Some("allow-corp-https".to_string()),
-                sequence: Some(10),
-                action: AclAction::Permit,
-                protocol: IpProtocol::Tcp,
-                src_prefix: Some(v4("192.0.2.1/24")),
-                dst_prefix: Some(v4("198.51.100.10/32")),
-                src_ports: vec![
-                    PortRange::new(1024, 65535).expect("valid range"),
-                    PortRange::single(443),
-                ],
-                dst_ports: vec![
-                    PortRange::single(443),
-                    PortRange::new(8443, 8444).expect("valid range"),
-                ],
-                tcp_flags: Some(TcpFlags::new(TcpFlags::SYN | TcpFlags::ACK, TcpFlags::SYN)),
-                icmp_type: None,
-                icmp_code: None,
-                log: true,
-                src_object_group: Some("CORP_NETS".to_string()),
-                dst_object_group: Some("WEB_VIP_NETS".to_string()),
-                service_object_group: Some("WEB_SERVICES".to_string()),
-                dscps: Vec::new(),
-                ttl: None,
-                tracked: false,
-                interface_match: None,
-            },
-            AclLine {
-                name: Some("allow-ping".to_string()),
-                sequence: Some(20),
-                action: AclAction::Permit,
-                protocol: IpProtocol::Icmp,
-                src_prefix: None,
-                dst_prefix: Some(v4("203.0.113.0/24")),
-                src_ports: Vec::new(),
-                dst_ports: Vec::new(),
-                tcp_flags: None,
-                icmp_type: Some(8),
-                icmp_code: Some(0),
-                log: false,
-                src_object_group: None,
-                dst_object_group: None,
-                service_object_group: None,
-                dscps: Vec::new(),
-                ttl: None,
-                tracked: false,
-                interface_match: None,
-            },
-            AclLine {
-                name: None,
-                sequence: Some(30),
-                action: AclAction::Deny,
-                protocol: IpProtocol::Any,
-                src_prefix: None,
-                dst_prefix: None,
-                src_ports: Vec::new(),
-                dst_ports: Vec::new(),
-                tcp_flags: None,
-                icmp_type: None,
-                icmp_code: None,
-                log: true,
-                src_object_group: None,
-                dst_object_group: None,
-                service_object_group: None,
-                dscps: Vec::new(),
-                ttl: None,
-                tracked: false,
-                interface_match: None,
-            },
-        ],
+        lines: vec![l0, l1, l2],
     }
 }
 
@@ -143,54 +78,28 @@ fn packed_acl_line_sizes_and_lossless_round_trip() {
     assert_eq!(canonical_v4.len(), 3);
     assert_eq!(canonical_v4.to_ip_access_list(), ipv4_acl);
 
+    let mut v6_0 = empty_ipv6_acl_line(AclAction::Permit);
+    v6_0.name = Some("junos-term-v6-https".to_string());
+    v6_0.sequence = Some(100);
+    v6_0.protocol = IpProtocol::Tcp;
+    v6_0.src_prefix = Some(v6("2001:db8:1::1/48"));
+    v6_0.dst_prefix = Some(v6("2001:db8:2::10/128"));
+    v6_0.src_ports = vec![PortRange::new(1024, 65535).expect("range")];
+    v6_0.dst_ports = vec![PortRange::single(443), PortRange::single(8443)];
+    v6_0.tcp_flags = Some(TcpFlags::require_all(TcpFlags::ACK));
+    v6_0.log = true;
+
+    let mut v6_1 = empty_ipv6_acl_line(AclAction::Permit);
+    v6_1.name = Some("junos-term-v6-nd".to_string());
+    v6_1.sequence = Some(200);
+    v6_1.protocol = IpProtocol::Icmpv6;
+    v6_1.icmp_type = Some(135);
+    v6_1.icmp_code = Some(0);
+
     let ipv6_acl = Ipv6AccessList {
         name: "EDGE_INBOUND_V6".to_string(),
-        lines: vec![
-            Ipv6AclLine {
-                name: Some("junos-term-v6-https".to_string()),
-                sequence: Some(100),
-                action: AclAction::Permit,
-                protocol: IpProtocol::Tcp,
-                src_prefix: Some(v6("2001:db8:1::1/48")),
-                dst_prefix: Some(v6("2001:db8:2::10/128")),
-                src_ports: vec![PortRange::new(1024, 65535).expect("valid range")],
-                dst_ports: vec![PortRange::single(443), PortRange::single(8443)],
-                tcp_flags: Some(TcpFlags::require_all(TcpFlags::ACK)),
-                icmp_type: None,
-                icmp_code: None,
-                log: true,
-                src_object_group: None,
-                dst_object_group: None,
-                service_object_group: None,
-                dscps: Vec::new(),
-                ttl: None,
-                tracked: false,
-                interface_match: None,
-            },
-            Ipv6AclLine {
-                name: Some("junos-term-v6-nd".to_string()),
-                sequence: Some(200),
-                action: AclAction::Permit,
-                protocol: IpProtocol::Icmpv6,
-                src_prefix: None,
-                dst_prefix: None,
-                src_ports: Vec::new(),
-                dst_ports: Vec::new(),
-                tcp_flags: None,
-                icmp_type: Some(135),
-                icmp_code: Some(0),
-                log: false,
-                src_object_group: None,
-                dst_object_group: None,
-                service_object_group: None,
-                dscps: Vec::new(),
-                ttl: None,
-                tracked: false,
-                interface_match: None,
-            },
-        ],
+        lines: vec![v6_0, v6_1],
     };
-
     let canonical_v6 = CanonicalIpv6Acl::from_ipv6_access_list(&ipv6_acl);
     assert_eq!(canonical_v6.len(), 2);
     assert_eq!(canonical_v6.to_ipv6_access_list(), ipv6_acl);
@@ -207,6 +116,7 @@ fn fleet_scale_250m_deployed_lines_dedup_under_50_mib() {
     let templates: Vec<IpAccessList> = std::thread::scope(|s| {
         let chunks = 8usize;
         let per = NUM_TEMPLATES.div_ceil(chunks);
+        #[allow(clippy::needless_collect)]
         let handles: Vec<_> = (0..chunks)
             .map(|c| {
                 let start = c * per;
@@ -221,34 +131,20 @@ fn fleet_scale_250m_deployed_lines_dedup_under_50_mib() {
                                 let hi = u8::try_from((i >> 8) & 0xFF).expect("fits u8");
                                 let lo = u8::try_from(i & 0xFF).expect("fits u8");
                                 let port = u16::try_from(1024 + (i % 1000)).expect("fits u16");
-                                lines.push(AclLine {
-                                    name: None,
-                                    sequence: Some(seq),
-                                    action: if i % 10 == 9 {
-                                        AclAction::Deny
-                                    } else {
-                                        AclAction::Permit
-                                    },
-                                    protocol: IpProtocol::Tcp,
-                                    src_prefix: Some(
-                                        Ipv4Prefix::new(Ipv4Addr::new(10, t_octet, hi, lo), 32)
-                                            .expect("valid prefix"),
-                                    ),
-                                    dst_prefix: Some(dst_pfx),
-                                    src_ports: Vec::new(),
-                                    dst_ports: vec![PortRange::single(port)],
-                                    tcp_flags: None,
-                                    icmp_type: None,
-                                    icmp_code: None,
-                                    log: false,
-                                    src_object_group: None,
-                                    dst_object_group: None,
-                                    service_object_group: None,
-                                    dscps: Vec::new(),
-                                    ttl: None,
-                                    tracked: false,
-                                    interface_match: None,
+                                let mut line = empty_acl_line(if i % 10 == 9 {
+                                    AclAction::Deny
+                                } else {
+                                    AclAction::Permit
                                 });
+                                line.sequence = Some(seq);
+                                line.protocol = IpProtocol::Tcp;
+                                line.src_prefix = Some(
+                                    Ipv4Prefix::new(Ipv4Addr::new(10, t_octet, hi, lo), 32)
+                                        .expect("v4"),
+                                );
+                                line.dst_prefix = Some(dst_pfx);
+                                line.dst_ports = vec![PortRange::single(port)];
+                                lines.push(line);
                             }
                             IpAccessList {
                                 name: format!("CORP_TEMPLATE_{t:03}"),
@@ -261,7 +157,7 @@ fn fleet_scale_250m_deployed_lines_dedup_under_50_mib() {
             .collect();
         handles
             .into_iter()
-            .flat_map(|h| h.join().expect("template worker"))
+            .flat_map(|h| h.join().expect("worker"))
             .collect()
     });
 
@@ -270,16 +166,9 @@ fn fleet_scale_250m_deployed_lines_dedup_under_50_mib() {
         templates.iter().map(|tpl| store.intern_ipv4(tpl)).collect();
 
     assert_eq!(store.unique_count(), NUM_TEMPLATES);
-    assert!(
-        store.total_interned_bytes() < MAX_INTERNED_BYTES,
-        "expected < 50 MiB interned bytes, got {} bytes",
-        store.total_interned_bytes()
-    );
+    assert!(store.total_interned_bytes() < MAX_INTERNED_BYTES);
 
     let mut snapshot = NetworkSnapshot::new();
-    // First 200 bindings intern raw `IpAccessList`s (verifying full content-addressed dedup
-    // across 2x copies of all 100 templates), then remaining bindings attach canonical handles
-    // to reach 50,000 bindings x 5,000 lines = 250M deployed lines cleanly in debug builds.
     for binding_idx in 0..TOTAL_BINDINGS {
         let tpl_idx = binding_idx % NUM_TEMPLATES;
         let device_name = format!("edge-{binding_idx:05}");
@@ -300,136 +189,82 @@ fn fleet_scale_250m_deployed_lines_dedup_under_50_mib() {
         TOTAL_BINDINGS * LINES_PER_TEMPLATE
     );
     assert_eq!(stats.unique_lines, NUM_TEMPLATES * LINES_PER_TEMPLATE);
-    assert!(
-        stats.interned_bytes < MAX_INTERNED_BYTES,
-        "expected snapshot interned bytes < 50 MiB, got {} bytes",
-        stats.interned_bytes
-    );
+    assert!(stats.interned_bytes < MAX_INTERNED_BYTES);
 
-    // Also verify `intern_device_acls()` deduplicates devices stored in the snapshot.
-    let mut dev_a = NeutralConfig::new();
-    dev_a
-        .security_mut()
-        .ipv4_acls
-        .insert(templates[0].name.clone(), templates[0].clone());
-    let mut dev_b = NeutralConfig::new();
-    dev_b
-        .security_mut()
-        .ipv4_acls
-        .insert(templates[0].name.clone(), templates[0].clone());
-
+    let mk_dev = || {
+        let mut d = NeutralConfig::new();
+        d.security_mut()
+            .ipv4_acls
+            .insert(templates[0].name.clone(), templates[0].clone());
+        NeutralDeviceConfig::from_model(d)
+    };
     let mut dev_snap = NetworkSnapshot::new()
-        .with_device("r1", NeutralDeviceConfig::from_model(dev_a))
-        .with_device("r2", NeutralDeviceConfig::from_model(dev_b));
+        .with_device("r1", mk_dev())
+        .with_device("r2", mk_dev());
     let dev_stats = dev_snap.intern_device_acls();
-    assert_eq!(dev_stats.unique_acls, 1);
-    assert_eq!(dev_stats.total_bindings, 2);
-    let r1_acl = dev_snap
-        .interned_ipv4_acl("r1", &templates[0].name)
-        .expect("r1 acl");
-    let r2_acl = dev_snap
-        .interned_ipv4_acl("r2", &templates[0].name)
-        .expect("r2 acl");
-    assert!(Arc::ptr_eq(r1_acl, r2_acl));
+    assert_eq!((dev_stats.unique_acls, dev_stats.total_bindings), (1, 2));
+    assert!(Arc::ptr_eq(
+        dev_snap
+            .interned_ipv4_acl("r1", &templates[0].name)
+            .expect("r1 acl"),
+        dev_snap
+            .interned_ipv4_acl("r2", &templates[0].name)
+            .expect("r2 acl"),
+    ));
 }
 
 fn build_3d_object_group_config() -> (NeutralConfig, IpAccessList) {
     let mut cfg = NeutralConfig::new();
-
-    // 1,000 source /32 hosts
-    let mut src_group = NetworkObjectGroup::new("SRC_1000");
-    for i in 0u32..1_000 {
-        let third = u8::try_from((i >> 8) & 0xFF).expect("fits u8");
-        let fourth = u8::try_from(i & 0xFF).expect("fits u8");
-        src_group
-            .prefixes
-            .push(Ipv4Prefix::new(Ipv4Addr::new(10, 10, third, fourth), 32).expect("valid prefix"));
+    for (name, second_octet) in [("SRC_1000", 10u8), ("DST_1000", 20u8)] {
+        let mut group = NetworkObjectGroup::new(name);
+        for i in 0u32..1_000 {
+            let third = u8::try_from((i >> 8) & 0xFF).expect("u8");
+            let fourth = u8::try_from(i & 0xFF).expect("u8");
+            group.prefixes.push(
+                Ipv4Prefix::new(Ipv4Addr::new(10, second_octet, third, fourth), 32).expect("v4"),
+            );
+        }
+        cfg.security_mut()
+            .network_object_groups
+            .insert(name.to_string(), Arc::new(group));
     }
-    cfg.security_mut()
-        .network_object_groups
-        .insert("SRC_1000".to_string(), Arc::new(src_group));
 
-    // 1,000 destination /32 hosts
-    let mut dst_group = NetworkObjectGroup::new("DST_1000");
-    for i in 0u32..1_000 {
-        let third = u8::try_from((i >> 8) & 0xFF).expect("fits u8");
-        let fourth = u8::try_from(i & 0xFF).expect("fits u8");
-        dst_group
-            .prefixes
-            .push(Ipv4Prefix::new(Ipv4Addr::new(10, 20, third, fourth), 32).expect("valid prefix"));
-    }
-    cfg.security_mut()
-        .network_object_groups
-        .insert("DST_1000".to_string(), Arc::new(dst_group));
-
-    // 100 service entries (50 TCP ports + 50 UDP ports) -> 1,000 x 1,000 x 100 = 100M combinations
     let mut service_group = ServiceObjectGroup::new("SVC_100");
-    for p in 0u16..50 {
-        service_group.entries.push(ServiceObjectEntry {
-            protocol: IpProtocol::Tcp,
-            dst_ports: vec![PortRange::single(8000 + p)],
-            ..ServiceObjectEntry::default()
-        });
-    }
-    for p in 0u16..50 {
-        service_group.entries.push(ServiceObjectEntry {
-            protocol: IpProtocol::Udp,
-            dst_ports: vec![PortRange::single(9000 + p)],
-            ..ServiceObjectEntry::default()
-        });
+    for (protocol, base) in [(IpProtocol::Tcp, 8000u16), (IpProtocol::Udp, 9000u16)] {
+        for p in 0u16..50 {
+            service_group.entries.push(ServiceObjectEntry {
+                protocol,
+                dst_ports: vec![PortRange::single(base + p)],
+                ..ServiceObjectEntry::default()
+            });
+        }
     }
     cfg.security_mut()
         .service_object_groups
         .insert("SVC_100".to_string(), Arc::new(service_group));
 
-    let acl = IpAccessList {
-        name: "HUGE_3D_OG".to_string(),
-        lines: vec![
-            AclLine {
-                name: Some("deny-canary".to_string()),
-                sequence: Some(10),
-                action: AclAction::Deny,
-                protocol: IpProtocol::Tcp,
-                src_prefix: Some(v4("10.10.0.5/32")),
-                dst_prefix: Some(v4("10.20.0.5/32")),
-                src_ports: Vec::new(),
-                dst_ports: vec![PortRange::single(8005)],
-                tcp_flags: None,
-                icmp_type: None,
-                icmp_code: None,
-                log: false,
-                src_object_group: None,
-                dst_object_group: None,
-                service_object_group: None,
-                dscps: Vec::new(),
-                ttl: None,
-                tracked: false,
-                interface_match: None,
-            },
-            AclLine {
-                name: Some("permit-3d-matrix".to_string()),
-                sequence: Some(20),
-                action: AclAction::Permit,
-                protocol: IpProtocol::Any,
-                src_prefix: None,
-                dst_prefix: None,
-                src_ports: Vec::new(),
-                dst_ports: Vec::new(),
-                tcp_flags: None,
-                icmp_type: None,
-                icmp_code: None,
-                log: false,
-                src_object_group: Some("SRC_1000".to_string()),
-                dst_object_group: Some("DST_1000".to_string()),
-                service_object_group: Some("SVC_100".to_string()),
-                dscps: Vec::new(),
-                ttl: None,
-                tracked: false,
-                interface_match: None,
-            },
-        ],
-    };
-    (cfg, acl)
+    let mut deny_canary = empty_acl_line(AclAction::Deny);
+    deny_canary.name = Some("deny-canary".to_string());
+    deny_canary.sequence = Some(10);
+    deny_canary.protocol = IpProtocol::Tcp;
+    deny_canary.src_prefix = Some(v4("10.10.0.5/32"));
+    deny_canary.dst_prefix = Some(v4("10.20.0.5/32"));
+    deny_canary.dst_ports = vec![PortRange::single(8005)];
+
+    let mut permit_3d = empty_acl_line(AclAction::Permit);
+    permit_3d.name = Some("permit-3d-matrix".to_string());
+    permit_3d.sequence = Some(20);
+    permit_3d.src_object_group = Some("SRC_1000".to_string());
+    permit_3d.dst_object_group = Some("DST_1000".to_string());
+    permit_3d.service_object_group = Some("SVC_100".to_string());
+
+    (
+        cfg,
+        IpAccessList {
+            name: "HUGE_3D_OG".to_string(),
+            lines: vec![deny_canary, permit_3d],
+        },
+    )
 }
 
 #[test]
@@ -440,55 +275,47 @@ fn non_expanding_3d_object_group_100m_combinations_fdd_and_concrete_agreement() 
     let mut fdd_arena = FddArena::new();
     let compiled = fdd_arena.compile_ipv4_acl_with_config(&cfg, &acl);
     let elapsed = start.elapsed();
-
     assert!(
         elapsed.as_millis() < 100,
-        "100M virtual combination 3D object-group compilation took {elapsed:?}, expected < 100ms"
+        "3D object-group compilation took {elapsed:?}"
     );
 
     let probe_flows = [
-        // Permitted TCP in middle of all 3 groups
         tcp_flow(
             Ipv4Addr::new(10, 10, 1, 200),
             Ipv4Addr::new(10, 20, 2, 100),
             54321,
             8025,
         ),
-        // Permitted UDP at boundary of all 3 groups (index 999 = 3*256 + 231)
         udp_flow(
             Ipv4Addr::new(10, 10, 3, 231),
             Ipv4Addr::new(10, 20, 3, 231),
             9049,
         ),
-        // Denied by earlier canary rule
         tcp_flow(
             Ipv4Addr::new(10, 10, 0, 5),
             Ipv4Addr::new(10, 20, 0, 5),
             40000,
             8005,
         ),
-        // Src outside SRC_1000 (index 1000 = 3*256 + 232)
         tcp_flow(
             Ipv4Addr::new(10, 10, 3, 232),
             Ipv4Addr::new(10, 20, 0, 1),
             40000,
             8000,
         ),
-        // Dst outside DST_1000
         tcp_flow(
             Ipv4Addr::new(10, 10, 0, 1),
             Ipv4Addr::new(10, 20, 3, 232),
             40000,
             8000,
         ),
-        // Port outside SVC_100
         tcp_flow(
             Ipv4Addr::new(10, 10, 0, 1),
             Ipv4Addr::new(10, 20, 0, 1),
             40000,
             8050,
         ),
-        // Wrong protocol for port
         udp_flow(
             Ipv4Addr::new(10, 10, 0, 1),
             Ipv4Addr::new(10, 20, 0, 1),
@@ -499,139 +326,67 @@ fn non_expanding_3d_object_group_100m_combinations_fdd_and_concrete_agreement() 
     for flow in probe_flows {
         let concrete = test_filter_with_config(&cfg, &acl, flow);
         let fdd_permit = fdd_arena.eval(compiled.permit, flow);
-        let fdd_deny = fdd_arena.eval(compiled.deny, flow);
-        assert_ne!(
-            fdd_permit, fdd_deny,
-            "permit and deny must partition IPv4 for {flow:?}"
-        );
-        assert_eq!(
-            fdd_permit,
-            concrete.action == AclAction::Permit,
-            "FDD vs concrete mismatch for {flow:?}"
-        );
+        assert_ne!(fdd_permit, fdd_arena.eval(compiled.deny, flow));
+        assert_eq!(fdd_permit, concrete.action == AclAction::Permit);
     }
 }
 
 fn build_cyclic_object_group_config() -> (NeutralConfig, IpAccessList) {
     let mut cfg = NeutralConfig::new();
+    for (name, pfx, nested) in [
+        ("NET_A", Some("192.0.2.0/24"), "NET_B"),
+        ("NET_B", Some("198.51.100.0/24"), "NET_A"),
+        ("EMPTY_A", None, "EMPTY_B"),
+        ("EMPTY_B", None, "EMPTY_A"),
+    ] {
+        cfg.security_mut().network_object_groups.insert(
+            name.to_string(),
+            Arc::new(NetworkObjectGroup {
+                name: name.to_string(),
+                prefixes: pfx.map(v4).into_iter().collect(),
+                ipv6_prefixes: Vec::new(),
+                fqdns: Vec::new(),
+                nested_groups: vec![nested.to_string()],
+            }),
+        );
+    }
+    for (name, protocol, port, nested) in [
+        ("SVC_A", IpProtocol::Tcp, 443, "SVC_B"),
+        ("SVC_B", IpProtocol::Udp, 53, "SVC_A"),
+    ] {
+        cfg.security_mut().service_object_groups.insert(
+            name.to_string(),
+            Arc::new(ServiceObjectGroup {
+                name: name.to_string(),
+                entries: vec![ServiceObjectEntry {
+                    protocol,
+                    dst_ports: vec![PortRange::single(port)],
+                    ..ServiceObjectEntry::default()
+                }],
+                nested_groups: vec![nested.to_string()],
+            }),
+        );
+    }
 
-    // Mutual cycle: NET_A -> NET_B -> NET_A
-    cfg.security_mut().network_object_groups.insert(
-        "NET_A".to_string(),
-        Arc::new(NetworkObjectGroup {
-            name: "NET_A".to_string(),
-            prefixes: vec![v4("192.0.2.0/24")],
-            ipv6_prefixes: Vec::new(),
-            fqdns: Vec::new(),
-            nested_groups: vec!["NET_B".to_string()],
-        }),
-    );
-    cfg.security_mut().network_object_groups.insert(
-        "NET_B".to_string(),
-        Arc::new(NetworkObjectGroup {
-            name: "NET_B".to_string(),
-            prefixes: vec![v4("198.51.100.0/24")],
-            ipv6_prefixes: Vec::new(),
-            fqdns: Vec::new(),
-            nested_groups: vec!["NET_A".to_string()],
-        }),
-    );
-    // Pure empty cycle: EMPTY_A -> EMPTY_B -> EMPTY_A
-    cfg.security_mut().network_object_groups.insert(
-        "EMPTY_A".to_string(),
-        Arc::new(NetworkObjectGroup {
-            name: "EMPTY_A".to_string(),
-            prefixes: Vec::new(),
-            ipv6_prefixes: Vec::new(),
-            fqdns: Vec::new(),
-            nested_groups: vec!["EMPTY_B".to_string()],
-        }),
-    );
-    cfg.security_mut().network_object_groups.insert(
-        "EMPTY_B".to_string(),
-        Arc::new(NetworkObjectGroup {
-            name: "EMPTY_B".to_string(),
-            prefixes: Vec::new(),
-            ipv6_prefixes: Vec::new(),
-            fqdns: Vec::new(),
-            nested_groups: vec!["EMPTY_A".to_string()],
-        }),
-    );
+    let mut l0 = empty_acl_line(AclAction::Deny);
+    l0.name = Some("empty-cycle-never-matches".to_string());
+    l0.sequence = Some(10);
+    l0.src_object_group = Some("EMPTY_A".to_string());
 
-    // Cyclic service group: SVC_A -> SVC_B -> SVC_A
-    cfg.security_mut().service_object_groups.insert(
-        "SVC_A".to_string(),
-        Arc::new(ServiceObjectGroup {
-            name: "SVC_A".to_string(),
-            entries: vec![ServiceObjectEntry {
-                protocol: IpProtocol::Tcp,
-                dst_ports: vec![PortRange::single(443)],
-                ..ServiceObjectEntry::default()
-            }],
-            nested_groups: vec!["SVC_B".to_string()],
-        }),
-    );
-    cfg.security_mut().service_object_groups.insert(
-        "SVC_B".to_string(),
-        Arc::new(ServiceObjectGroup {
-            name: "SVC_B".to_string(),
-            entries: vec![ServiceObjectEntry {
-                protocol: IpProtocol::Udp,
-                dst_ports: vec![PortRange::single(53)],
-                ..ServiceObjectEntry::default()
-            }],
-            nested_groups: vec!["SVC_A".to_string()],
-        }),
-    );
+    let mut l1 = empty_acl_line(AclAction::Permit);
+    l1.name = Some("cyclic-permit".to_string());
+    l1.sequence = Some(20);
+    l1.dst_prefix = Some(v4("203.0.113.0/24"));
+    l1.src_object_group = Some("NET_A".to_string());
+    l1.service_object_group = Some("SVC_A".to_string());
 
-    let acl = IpAccessList {
-        name: "CYCLIC_OG_ACL".to_string(),
-        lines: vec![
-            AclLine {
-                name: Some("empty-cycle-never-matches".to_string()),
-                sequence: Some(10),
-                action: AclAction::Deny,
-                protocol: IpProtocol::Any,
-                src_prefix: None,
-                dst_prefix: None,
-                src_ports: Vec::new(),
-                dst_ports: Vec::new(),
-                tcp_flags: None,
-                icmp_type: None,
-                icmp_code: None,
-                log: false,
-                src_object_group: Some("EMPTY_A".to_string()),
-                dst_object_group: None,
-                service_object_group: None,
-                dscps: Vec::new(),
-                ttl: None,
-                tracked: false,
-                interface_match: None,
-            },
-            AclLine {
-                name: Some("cyclic-permit".to_string()),
-                sequence: Some(20),
-                action: AclAction::Permit,
-                protocol: IpProtocol::Any,
-                src_prefix: None,
-                dst_prefix: Some(v4("203.0.113.0/24")),
-                src_ports: Vec::new(),
-                dst_ports: Vec::new(),
-                tcp_flags: None,
-                icmp_type: None,
-                icmp_code: None,
-                log: false,
-                src_object_group: Some("NET_A".to_string()),
-                dst_object_group: None,
-                service_object_group: Some("SVC_A".to_string()),
-                dscps: Vec::new(),
-                ttl: None,
-                tracked: false,
-                interface_match: None,
-            },
-        ],
-    };
-    (cfg, acl)
+    (
+        cfg,
+        IpAccessList {
+            name: "CYCLIC_OG_ACL".to_string(),
+            lines: vec![l0, l1],
+        },
+    )
 }
 
 #[test]
@@ -668,8 +423,7 @@ fn cyclic_object_group_guard_fdd_bdd_and_concrete_agree() {
     ];
 
     for flow in flows {
-        let concrete = test_filter_with_config(&cfg, &acl, flow);
-        let expected_permit = concrete.action == AclAction::Permit;
+        let expected_permit = test_filter_with_config(&cfg, &acl, flow).action == AclAction::Permit;
         assert_eq!(fdd_arena.eval(fdd_compiled.permit, flow), expected_permit);
         assert_eq!(
             HeaderSpace::eval_flow(&bdd_arena, bdd_compiled.permit_bdd, flow),
@@ -680,40 +434,28 @@ fn cyclic_object_group_guard_fdd_bdd_and_concrete_agree() {
 
 #[test]
 fn soa_ipv4_acl_matcher_agrees_with_test_filter_across_chunks() {
-    let mut lines = Vec::new();
-    for i in 0u8..19 {
-        lines.push(AclLine {
-            name: Some(format!("term-{i}")),
-            sequence: Some(u32::from(i) * 10 + 10),
-            action: if i % 2 == 0 {
+    let lines = (0u8..19)
+        .map(|i| {
+            let mut l = empty_acl_line(if i % 2 == 0 {
                 AclAction::Permit
             } else {
                 AclAction::Deny
-            },
-            protocol: IpProtocol::Tcp,
-            src_prefix: Some(Ipv4Prefix::new(Ipv4Addr::new(10, 1, i, 0), 24).expect("v4")),
-            dst_prefix: Some(Ipv4Prefix::new(Ipv4Addr::new(10, 2, i, 0), 24).expect("v4")),
-            src_ports: vec![PortRange::new(1024, 65535).expect("range")],
-            dst_ports: vec![PortRange::single(8000 + u16::from(i))],
-            tcp_flags: None,
-            icmp_type: None,
-            icmp_code: None,
-            log: false,
-            src_object_group: None,
-            dst_object_group: None,
-            service_object_group: None,
-            dscps: Vec::new(),
-            ttl: None,
-            tracked: false,
-            interface_match: None,
-        });
-    }
+            });
+            l.name = Some(format!("term-{i}"));
+            l.sequence = Some(u32::from(i) * 10 + 10);
+            l.protocol = IpProtocol::Tcp;
+            l.src_prefix = Some(Ipv4Prefix::new(Ipv4Addr::new(10, 1, i, 0), 24).expect("v4"));
+            l.dst_prefix = Some(Ipv4Prefix::new(Ipv4Addr::new(10, 2, i, 0), 24).expect("v4"));
+            l.src_ports = vec![PortRange::new(1024, 65535).expect("range")];
+            l.dst_ports = vec![PortRange::single(8000 + u16::from(i))];
+            l
+        })
+        .collect();
     let acl = IpAccessList {
         name: "SOA_TEST".to_string(),
         lines,
     };
-    let canonical = CanonicalIpv4Acl::from_ip_access_list(&acl);
-    let matcher = canonical.to_soa_matcher();
+    let matcher = CanonicalIpv4Acl::from_ip_access_list(&acl).to_soa_matcher();
     assert!(matcher.is_pure_five_tuple());
     assert_eq!(matcher.len(), 19);
 
@@ -724,8 +466,10 @@ fn soa_ipv4_acl_matcher_agrees_with_test_filter_across_chunks() {
             50000,
             8000 + u16::from(i),
         );
-        let direct = hier_config_dataplane::test_filter(&acl, flow);
-        let soa = hier_config_dataplane::test_soa_filter(&matcher, flow);
-        assert_eq!(soa, direct, "mismatch for probe {i}");
+        assert_eq!(
+            hier_config_dataplane::test_soa_filter(&matcher, flow),
+            hier_config_dataplane::test_filter(&acl, flow),
+            "mismatch for probe {i}"
+        );
     }
 }
