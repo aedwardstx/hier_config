@@ -15,12 +15,15 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, Ipv4Addr};
 
 use hier_config_ir::{
-    AclAction, DEFAULT_VRF, IpPrefix, MvpnSignalingMode, PmsiTunnelSpec, SPmsiPolicySpec,
-    UmhSelection, is_multicast_ip,
+    DEFAULT_VRF, MvpnSignalingMode, PmsiTunnelSpec, SPmsiPolicySpec, UmhSelection,
 };
 use hier_config_topology::NetworkSnapshot;
 use serde::{Deserialize, Serialize};
 
+use super::{
+    acl_eval_sg, bsr_slice, collect_ip_to_node, find_iface_for_ip_in_vrf, fnv1a_ips,
+    iface_owns_subnet, ip_in_prefix, parse_svi_vlan_id, prefix_len,
+};
 use crate::multicast::mfib::{IncomingSource, MfibEntry, MulticastPhase, OutgoingTarget};
 use crate::multicast::rp_msdp::resolve_rp_for_group;
 use crate::rib::VrfRib;
@@ -212,24 +215,23 @@ impl MvpnDataplane {
 }
 
 fn device_loopback_ip(dev_cfg: &hier_config_ir::NeutralDeviceConfig) -> IpAddr {
-    if let Some(bgp) = dev_cfg.neutral.routing.bgp_processes.first() {
-        if let Some(rid) = bgp.router_id {
-            return IpAddr::V4(rid);
-        }
+    if let Some(rid) = dev_cfg
+        .neutral
+        .routing
+        .bgp_processes
+        .first()
+        .and_then(|b| b.router_id)
+    {
+        return IpAddr::V4(rid);
     }
-    for (name, iface) in &dev_cfg.neutral.interfaces {
-        if name.to_ascii_lowercase().starts_with("lo") {
-            if let Some(p4) = iface.ipv4_addresses().first() {
-                return IpAddr::V4(p4.addr());
-            }
-        }
-    }
-    for iface in dev_cfg.neutral.interfaces.values() {
-        if let Some(p4) = iface.ipv4_addresses().first() {
-            return IpAddr::V4(p4.addr());
-        }
-    }
-    IpAddr::V4(Ipv4Addr::LOCALHOST)
+    dev_cfg
+        .neutral
+        .interfaces
+        .iter()
+        .filter(|(name, _)| name.to_ascii_lowercase().starts_with("lo"))
+        .chain(dev_cfg.neutral.interfaces.iter())
+        .find_map(|(_, iface)| iface.ipv4_addresses().first().map(|p| IpAddr::V4(p.addr())))
+        .unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST))
 }
 
 fn format_pmsi_stack(spec: &PmsiTunnelSpec, label: u32) -> String {
@@ -248,93 +250,6 @@ fn format_pmsi_stack(spec: &PmsiTunnelSpec, label: u32) -> String {
     }
 }
 
-fn ip_in_prefix(ip: IpAddr, prefix: IpPrefix) -> bool {
-    match (ip, prefix) {
-        (IpAddr::V4(v4), IpPrefix::V4(p4)) => {
-            let plen = p4.prefix_len();
-            if plen == 0 {
-                true
-            } else {
-                let mask = u32::MAX << (32 - u32::from(plen));
-                (u32::from(v4) & mask) == (u32::from(p4.addr()) & mask)
-            }
-        }
-        (IpAddr::V6(v6), IpPrefix::V6(p6)) => {
-            let plen = p6.prefix_len();
-            if plen == 0 {
-                true
-            } else {
-                let mask = u128::MAX << (128 - u32::from(plen));
-                (u128::from(v6) & mask) == (u128::from(p6.addr()) & mask)
-            }
-        }
-        _ => false,
-    }
-}
-
-fn acl_matches_sg(
-    model: &hier_config_ir::NeutralConfig,
-    acl_name: &str,
-    source: IpAddr,
-    group: IpAddr,
-) -> bool {
-    match (source, group) {
-        (IpAddr::V4(s4), IpAddr::V4(g4)) => {
-            let Some(acl) = model.ipv4_acls_or_empty().get(acl_name) else {
-                return true;
-            };
-            for line in &acl.lines {
-                let matches = if let Some(dp) = line.dst_prefix {
-                    let s_ok = line
-                        .src_prefix
-                        .is_none_or(|sp| ip_in_prefix(IpAddr::V4(s4), IpPrefix::V4(sp)));
-                    s_ok && ip_in_prefix(IpAddr::V4(g4), IpPrefix::V4(dp))
-                } else if let Some(sp) = line.src_prefix {
-                    let target = if is_multicast_ip(IpAddr::V4(sp.addr())) {
-                        IpAddr::V4(g4)
-                    } else {
-                        IpAddr::V4(s4)
-                    };
-                    ip_in_prefix(target, IpPrefix::V4(sp))
-                } else {
-                    true
-                };
-                if matches {
-                    return line.action == AclAction::Permit;
-                }
-            }
-            false
-        }
-        (IpAddr::V6(s6), IpAddr::V6(g6)) => {
-            let Some(acl) = model.ipv6_acls_or_empty().get(acl_name) else {
-                return true;
-            };
-            for line in &acl.lines {
-                let matches = if let Some(dp) = line.dst_prefix {
-                    let s_ok = line
-                        .src_prefix
-                        .is_none_or(|sp| ip_in_prefix(IpAddr::V6(s6), IpPrefix::V6(sp)));
-                    s_ok && ip_in_prefix(IpAddr::V6(g6), IpPrefix::V6(dp))
-                } else if let Some(sp) = line.src_prefix {
-                    let target = if is_multicast_ip(IpAddr::V6(sp.addr())) {
-                        IpAddr::V6(g6)
-                    } else {
-                        IpAddr::V6(s6)
-                    };
-                    ip_in_prefix(target, IpPrefix::V6(sp))
-                } else {
-                    true
-                };
-                if matches {
-                    return line.action == AclAction::Permit;
-                }
-            }
-            false
-        }
-        _ => true,
-    }
-}
-
 fn spmsi_policy_matches(
     model: &hier_config_ir::NeutralConfig,
     policy: &SPmsiPolicySpec,
@@ -342,27 +257,19 @@ fn spmsi_policy_matches(
     group: IpAddr,
     rate_kbps: Option<u64>,
 ) -> bool {
-    if let Some(sp) = policy.c_source_prefix {
-        if !ip_in_prefix(source, sp) {
-            return false;
-        }
-    }
-    if let Some(gp) = policy.c_group_prefix {
-        if !ip_in_prefix(group, gp) {
-            return false;
-        }
-    }
-    if let Some(acl) = &policy.acl_match {
-        if !acl_matches_sg(model, acl, source, group) {
-            return false;
-        }
-    }
-    if let Some(thresh) = policy.threshold_kbps {
-        if rate_kbps.unwrap_or(u64::MAX) < thresh {
-            return false;
-        }
-    }
-    true
+    policy
+        .c_source_prefix
+        .is_none_or(|sp| ip_in_prefix(source, sp))
+        && policy
+            .c_group_prefix
+            .is_none_or(|gp| ip_in_prefix(group, gp))
+        && policy
+            .acl_match
+            .as_deref()
+            .is_none_or(|acl| acl_eval_sg(model, acl, source, group))
+        && policy
+            .threshold_kbps
+            .is_none_or(|thresh| rate_kbps.unwrap_or(u64::MAX) >= thresh)
 }
 
 /// Candidate UMH entry carrying `(pe_name, pe_ip, best_path_rank)`.
@@ -380,32 +287,12 @@ fn select_umh(
             .iter()
             .max_by_key(|(_, ip, _)| *ip)
             .map(|(n, ip, _)| (n.clone(), *ip)),
-        UmhSelection::BgpSingleForwarder => {
-            // RFC 6513 §5.1.2: BGP best-path attributes (AD, metric), tie-broken by lowest router-ID.
-            candidates
-                .iter()
-                .min_by_key(|(_, ip, rank)| (*rank, *ip))
-                .map(|(n, ip, _)| (n.clone(), *ip))
-        }
+        UmhSelection::BgpSingleForwarder => candidates
+            .iter()
+            .min_by_key(|(_, ip, rank)| (*rank, *ip))
+            .map(|(n, ip, _)| (n.clone(), *ip)),
         UmhSelection::HashSourceGroup => {
-            let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-            for ip in [source, group] {
-                match ip {
-                    IpAddr::V4(v4) => {
-                        for b in v4.octets() {
-                            h ^= u64::from(b);
-                            h = h.wrapping_mul(0x0100_0000_01b3);
-                        }
-                    }
-                    IpAddr::V6(v6) => {
-                        for b in v6.octets() {
-                            h ^= u64::from(b);
-                            h = h.wrapping_mul(0x0100_0000_01b3);
-                        }
-                    }
-                }
-            }
-            let idx = (h as usize) % candidates.len();
+            let idx = (fnv1a_ips(&[source, group]) as usize) % candidates.len();
             candidates.get(idx).map(|(n, ip, _)| (n.clone(), *ip))
         }
     }
@@ -420,43 +307,17 @@ fn pe_originates_vrf_subnet(
     target_ip: IpAddr,
 ) -> Option<(u8, u32)> {
     let dev_cfg = snapshot.devices().get(pe)?;
-    for iface in dev_cfg.neutral.interfaces.values() {
-        if !iface.enabled || iface.vrf().unwrap_or(DEFAULT_VRF) != vrf {
-            continue;
-        }
-        match target_ip {
-            IpAddr::V4(v4) => {
-                if iface
-                    .ipv4_addresses()
-                    .iter()
-                    .any(|p| ip_in_prefix(IpAddr::V4(v4), IpPrefix::V4(*p)))
-                {
-                    return Some((0, 0));
-                }
-            }
-            IpAddr::V6(v6) => {
-                if iface
-                    .ipv6_addresses()
-                    .iter()
-                    .any(|p| ip_in_prefix(IpAddr::V6(v6), IpPrefix::V6(*p)))
-                {
-                    return Some((0, 0));
-                }
-            }
-        }
+    if find_iface_for_ip_in_vrf(dev_cfg, vrf, target_ip).is_some() {
+        return Some((0, 0));
     }
-    let packed = packed_ribs.get(pe)?.get(vrf)?;
-    let rib: VrfRib = packed.to_vrf_rib(route_arena);
+    let rib: VrfRib = packed_ribs.get(pe)?.get(vrf)?.to_vrf_rib(route_arena);
     let best = rib
         .routes()
         .iter()
         .filter(|(pfx, routes)| {
             ip_in_prefix(target_ip, **pfx) && routes.iter().any(|r| r.admin_distance < 200)
         })
-        .max_by_key(|(pfx, _)| match pfx {
-            IpPrefix::V4(v4) => v4.prefix_len(),
-            IpPrefix::V6(v6) => v6.prefix_len(),
-        })?;
+        .max_by_key(|(pfx, _)| prefix_len(**pfx))?;
     let r = best.1.first()?;
     Some((r.admin_distance, r.metric))
 }
@@ -546,18 +407,7 @@ pub fn converge_mvpn_and_evpn_smet_with_ribs(
 ) -> MvpnDataplane {
     let mut out = MvpnDataplane::default();
     let mut next_label: u32 = 24_100;
-
-    let mut ip_to_node: BTreeMap<IpAddr, String> = BTreeMap::new();
-    for (dev_name, dev_cfg) in snapshot.devices() {
-        for iface in dev_cfg.neutral.interfaces.values() {
-            for p4 in iface.ipv4_addresses() {
-                ip_to_node.insert(IpAddr::V4(p4.addr()), dev_name.clone());
-            }
-            for p6 in iface.ipv6_addresses() {
-                ip_to_node.insert(IpAddr::V6(p6.addr()), dev_name.clone());
-            }
-        }
-    }
+    let ip_to_node = collect_ip_to_node(snapshot);
 
     struct PeVrfInfo {
         pe: String,
@@ -572,6 +422,63 @@ pub fn converge_mvpn_and_evpn_smet_with_ribs(
         active_sources: Vec<hier_config_ir::MulticastActiveSource>,
         receiver_joins: Vec<(String, hier_config_ir::MulticastGroupJoin)>,
     }
+
+    impl PeVrfInfo {
+        fn own_route(
+            &self,
+            route_type: MvpnRouteType,
+            source: Option<IpAddr>,
+            group: Option<IpAddr>,
+            pmsi: Option<PmsiTunnelAttribute>,
+        ) -> MvpnRoute {
+            self.make_route(
+                route_type,
+                source,
+                group,
+                None,
+                self.export_rts.clone(),
+                self.vrf_route_import.clone(),
+                self.local_as,
+                pmsi,
+            )
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        fn make_route(
+            &self,
+            route_type: MvpnRouteType,
+            source: Option<IpAddr>,
+            group: Option<IpAddr>,
+            rp_addr: Option<IpAddr>,
+            route_targets: BTreeSet<String>,
+            vrf_route_import: String,
+            source_as: u32,
+            pmsi: Option<PmsiTunnelAttribute>,
+        ) -> MvpnRoute {
+            MvpnRoute {
+                route_type,
+                rd: self.rd.clone(),
+                originating_pe: self.pe.clone(),
+                originating_pe_ip: self.pe_ip,
+                vrf: self.vrf.clone(),
+                source,
+                group,
+                rp_addr,
+                route_targets,
+                vrf_route_import: Some(vrf_route_import),
+                source_as: Some(source_as),
+                pmsi,
+            }
+        }
+    }
+
+    let rts_match = |a: &BTreeSet<String>, b: &BTreeSet<String>, va: &str, vb: &str| -> bool {
+        if a.is_empty() && b.is_empty() {
+            va == vb
+        } else {
+            !a.is_disjoint(b)
+        }
+    };
 
     let mut pe_vrfs: Vec<PeVrfInfo> = Vec::new();
     let mut distinct_asns: BTreeSet<u32> = BTreeSet::new();
@@ -654,52 +561,26 @@ pub fn converge_mvpn_and_evpn_smet_with_ribs(
             pta
         });
         if info.mvpn.mode != MvpnSignalingMode::DraftRosenGre {
-            out.routes.push(MvpnRoute {
-                route_type: MvpnRouteType::Type1IntraAsIpmsi,
-                rd: info.rd.clone(),
-                originating_pe: info.pe.clone(),
-                originating_pe_ip: info.pe_ip,
-                vrf: info.vrf.clone(),
-                source: None,
-                group: None,
-                rp_addr: None,
-                route_targets: info.export_rts.clone(),
-                vrf_route_import: Some(info.vrf_route_import.clone()),
-                source_as: Some(info.local_as),
-                pmsi: pmsi.clone(),
-            });
-            if is_inter_as {
-                out.routes.push(MvpnRoute {
-                    route_type: MvpnRouteType::Type2InterAsIpmsi,
-                    rd: info.rd.clone(),
-                    originating_pe: info.pe.clone(),
-                    originating_pe_ip: info.pe_ip,
-                    vrf: info.vrf.clone(),
-                    source: None,
-                    group: None,
-                    rp_addr: None,
-                    route_targets: info.export_rts.clone(),
-                    vrf_route_import: Some(info.vrf_route_import.clone()),
-                    source_as: Some(info.local_as),
-                    pmsi,
-                });
+            let ipmsi_types: &[MvpnRouteType] = if is_inter_as {
+                &[
+                    MvpnRouteType::Type1IntraAsIpmsi,
+                    MvpnRouteType::Type2InterAsIpmsi,
+                ]
+            } else {
+                &[MvpnRouteType::Type1IntraAsIpmsi]
+            };
+            for &rt in ipmsi_types {
+                out.routes
+                    .push(info.own_route(rt, None, None, pmsi.clone()));
             }
             if !info.mvpn.auto_discovery_only {
                 for src in &info.active_sources {
-                    out.routes.push(MvpnRoute {
-                        route_type: MvpnRouteType::Type5SourceActive,
-                        rd: info.rd.clone(),
-                        originating_pe: info.pe.clone(),
-                        originating_pe_ip: info.pe_ip,
-                        vrf: info.vrf.clone(),
-                        source: Some(src.source),
-                        group: Some(src.group),
-                        rp_addr: None,
-                        route_targets: info.export_rts.clone(),
-                        vrf_route_import: Some(info.vrf_route_import.clone()),
-                        source_as: Some(info.local_as),
-                        pmsi: None,
-                    });
+                    out.routes.push(info.own_route(
+                        MvpnRouteType::Type5SourceActive,
+                        Some(src.source),
+                        Some(src.group),
+                        None,
+                    ));
                 }
             }
         }
@@ -710,9 +591,7 @@ pub fn converge_mvpn_and_evpn_smet_with_ribs(
         BTreeMap::new();
 
     for rx in &pe_vrfs {
-        let (bsr_cands, bsr_mask) = bsr_by_vrf
-            .get(&rx.vrf)
-            .map_or((&[][..], 30u8), |(c, m)| (c.as_slice(), *m));
+        let (bsr_cands, bsr_mask) = bsr_slice(bsr_by_vrf, &rx.vrf);
 
         for (_rx_if, join) in &rx.receiver_joins {
             let c_rp = if join.source.is_none() {
@@ -725,15 +604,9 @@ pub fn converge_mvpn_and_evpn_smet_with_ribs(
 
             let mut candidates: Vec<(&PeVrfInfo, (u8, u32))> = Vec::new();
             for cand in &pe_vrfs {
-                if cand.pe == rx.pe {
-                    continue;
-                }
-                let rt_match = if rx.import_rts.is_empty() && cand.export_rts.is_empty() {
-                    cand.vrf == rx.vrf
-                } else {
-                    !rx.import_rts.is_disjoint(&cand.export_rts)
-                };
-                if !rt_match {
+                if cand.pe == rx.pe
+                    || !rts_match(&rx.import_rts, &cand.export_rts, &rx.vrf, &cand.vrf)
+                {
                     continue;
                 }
                 let has_source = cand
@@ -782,7 +655,6 @@ pub fn converge_mvpn_and_evpn_smet_with_ribs(
             });
 
             if let Some(umh) = selected_info {
-                // Validate SAFI 5 RR retain-route-target-all along signaling path if configured.
                 if let Some(rr_drop) = detect_mvpn_rr_rt_drop(
                     snapshot,
                     &ip_to_node,
@@ -790,15 +662,14 @@ pub fn converge_mvpn_and_evpn_smet_with_ribs(
                     &umh.pe,
                     &umh.vrf_route_import,
                 ) {
-                    let detail = format!(
-                        "MVPN RR {rr_drop} lacks 'retain route-target all' for C-multicast RT {}",
-                        umh.vrf_route_import
-                    );
                     let rec = (
-                        rr_drop,
+                        rr_drop.clone(),
                         rx.vrf.clone(),
                         "mvpn_rr_missing_retain_rt_all".to_string(),
-                        detail,
+                        format!(
+                            "MVPN RR {rr_drop} lacks 'retain route-target all' for C-multicast RT {}",
+                            umh.vrf_route_import
+                        ),
                     );
                     if !out.anomalies.contains(&rec) {
                         out.anomalies.push(rec);
@@ -808,85 +679,85 @@ pub fn converge_mvpn_and_evpn_smet_with_ribs(
 
                 let mut target_rts = BTreeSet::new();
                 target_rts.insert(umh.vrf_route_import.clone());
+                let emit_bgp_joins = rx.mvpn.mode != MvpnSignalingMode::DraftRosenGre
+                    && !rx.mvpn.auto_discovery_only;
 
-                if rx.mvpn.mode != MvpnSignalingMode::DraftRosenGre && !rx.mvpn.auto_discovery_only
+                if emit_bgp_joins
+                    && rx.mvpn.rpt_spt_mode
+                    && rx.mvpn.mode == MvpnSignalingMode::BgpNgMvpnRfc6514
+                    && join.source.is_none()
                 {
-                    // Type-6 Shared Tree Join (in RPT-SPT mode when source is None).
-                    if rx.mvpn.rpt_spt_mode
-                        && rx.mvpn.mode == MvpnSignalingMode::BgpNgMvpnRfc6514
-                        && join.source.is_none()
-                    {
-                        out.routes.push(MvpnRoute {
-                            route_type: MvpnRouteType::Type6SharedTreeJoin,
-                            rd: rx.rd.clone(),
-                            originating_pe: rx.pe.clone(),
-                            originating_pe_ip: rx.pe_ip,
-                            vrf: rx.vrf.clone(),
-                            source: None,
-                            group: Some(join.group),
-                            rp_addr: c_rp,
-                            route_targets: target_rts.clone(),
-                            vrf_route_import: Some(umh.vrf_route_import.clone()),
-                            source_as: Some(umh.local_as),
-                            pmsi: None,
-                        });
-                        joined_leaves
-                            .entry((umh.pe.clone(), umh.vrf.clone(), None, join.group))
-                            .or_default()
-                            .insert(rx.pe.clone());
-                    }
+                    out.routes.push(rx.make_route(
+                        MvpnRouteType::Type6SharedTreeJoin,
+                        None,
+                        Some(join.group),
+                        c_rp,
+                        target_rts.clone(),
+                        umh.vrf_route_import.clone(),
+                        umh.local_as,
+                        None,
+                    ));
+                    joined_leaves
+                        .entry((umh.pe.clone(), umh.vrf.clone(), None, join.group))
+                        .or_default()
+                        .insert(rx.pe.clone());
+                }
 
-                    // Type-7 Source Tree Join for explicit SSM source or Type-5 active sources on UMH.
-                    let mut src_ips: BTreeSet<IpAddr> = BTreeSet::new();
-                    if let Some(s) = join.source {
-                        src_ips.insert(s);
+                let mut src_ips: BTreeSet<IpAddr> = join.source.into_iter().collect();
+                src_ips.extend(
+                    umh.active_sources
+                        .iter()
+                        .filter(|s| s.group == join.group)
+                        .map(|s| s.source),
+                );
+                for src_ip in src_ips {
+                    if emit_bgp_joins {
+                        out.routes.push(rx.make_route(
+                            MvpnRouteType::Type7SourceTreeJoin,
+                            Some(src_ip),
+                            Some(join.group),
+                            None,
+                            target_rts.clone(),
+                            umh.vrf_route_import.clone(),
+                            umh.local_as,
+                            None,
+                        ));
                     }
-                    for s in &umh.active_sources {
-                        if s.group == join.group {
-                            src_ips.insert(s.source);
-                        }
-                    }
-                    for src_ip in src_ips {
-                        out.routes.push(MvpnRoute {
-                            route_type: MvpnRouteType::Type7SourceTreeJoin,
-                            rd: rx.rd.clone(),
-                            originating_pe: rx.pe.clone(),
-                            originating_pe_ip: rx.pe_ip,
-                            vrf: rx.vrf.clone(),
-                            source: Some(src_ip),
-                            group: Some(join.group),
-                            rp_addr: None,
-                            route_targets: target_rts.clone(),
-                            vrf_route_import: Some(umh.vrf_route_import.clone()),
-                            source_as: Some(umh.local_as),
-                            pmsi: None,
-                        });
-                        joined_leaves
-                            .entry((umh.pe.clone(), umh.vrf.clone(), Some(src_ip), join.group))
-                            .or_default()
-                            .insert(rx.pe.clone());
-                    }
-                } else {
-                    // Draft-Rosen GRE MDT or BGP A-D-only mode: bind egress PE to ingress PE's tunnel.
-                    let mut src_ips: BTreeSet<IpAddr> = BTreeSet::new();
-                    if let Some(s) = join.source {
-                        src_ips.insert(s);
-                    }
-                    for s in &umh.active_sources {
-                        if s.group == join.group {
-                            src_ips.insert(s.source);
-                        }
-                    }
-                    for src_ip in src_ips {
-                        joined_leaves
-                            .entry((umh.pe.clone(), umh.vrf.clone(), Some(src_ip), join.group))
-                            .or_default()
-                            .insert(rx.pe.clone());
-                    }
+                    joined_leaves
+                        .entry((umh.pe.clone(), umh.vrf.clone(), Some(src_ip), join.group))
+                        .or_default()
+                        .insert(rx.pe.clone());
                 }
             }
         }
     }
+
+    let emit_leaf_ads = |routes: &mut Vec<MvpnRoute>,
+                         info: &PeVrfInfo,
+                         leaves: &[String],
+                         source: Option<IpAddr>,
+                         group: Option<IpAddr>,
+                         pta: Option<PmsiTunnelAttribute>| {
+        for leaf_pe in leaves {
+            if let Some(leaf_info) = pe_vrfs
+                .iter()
+                .find(|p| &p.pe == leaf_pe && p.vrf == info.vrf)
+            {
+                let mut leaf_rts = BTreeSet::new();
+                leaf_rts.insert(info.vrf_route_import.clone());
+                routes.push(leaf_info.make_route(
+                    MvpnRouteType::Type4LeafAd,
+                    source,
+                    group,
+                    None,
+                    leaf_rts,
+                    info.vrf_route_import.clone(),
+                    leaf_info.local_as,
+                    pta.clone(),
+                ));
+            }
+        }
+    };
 
     // 3. Build I-PMSI and S-PMSI bindings (with Type-3 S-PMSI A-D and Type-4 Leaf A-D handshakes)
     //    and stitch OutgoingTarget::MvpnPmsi / IncomingSource::MvpnPmsi into ingress & egress PE MFIBs!
@@ -912,16 +783,7 @@ pub fn converge_mvpn_and_evpn_smet_with_ribs(
                     .iter()
                     .find(|(_, iface)| {
                         iface.vrf().unwrap_or(DEFAULT_VRF) == info.vrf
-                            && match j_src {
-                                IpAddr::V4(v4) => iface
-                                    .ipv4_addresses()
-                                    .iter()
-                                    .any(|p| ip_in_prefix(IpAddr::V4(v4), IpPrefix::V4(*p))),
-                                IpAddr::V6(v6) => iface
-                                    .ipv6_addresses()
-                                    .iter()
-                                    .any(|p| ip_in_prefix(IpAddr::V6(v6), IpPrefix::V6(*p))),
-                            }
+                            && iface_owns_subnet(iface, j_src)
                     })
                     .map(|(if_name, _)| if_name.clone());
                 effective_sources.push(hier_config_ir::MulticastActiveSource {
@@ -937,11 +799,7 @@ pub fn converge_mvpn_and_evpn_smet_with_ribs(
                 .iter()
                 .filter(|other| {
                     other.pe != info.pe
-                        && if info.export_rts.is_empty() && other.import_rts.is_empty() {
-                            other.vrf == info.vrf
-                        } else {
-                            !info.export_rts.is_disjoint(&other.import_rts)
-                        }
+                        && rts_match(&info.export_rts, &other.import_rts, &info.vrf, &other.vrf)
                 })
                 .map(|o| o.pe.clone())
                 .collect();
@@ -961,33 +819,10 @@ pub fn converge_mvpn_and_evpn_smet_with_ribs(
                     });
                 let stack = format_pmsi_stack(ipmsi_spec, lbl);
 
-                // Emit Type-4 Leaf A-D for I-PMSI when LIR is required (IR / RSVP-P2MP / BIER).
                 if info.mvpn.mode != MvpnSignalingMode::DraftRosenGre
                     && ipmsi_spec.requires_leaf_info()
                 {
-                    for leaf_pe in &ipmsi_leaves {
-                        if let Some(leaf_info) = pe_vrfs
-                            .iter()
-                            .find(|p| &p.pe == leaf_pe && p.vrf == info.vrf)
-                        {
-                            let mut leaf_rts = BTreeSet::new();
-                            leaf_rts.insert(info.vrf_route_import.clone());
-                            out.routes.push(MvpnRoute {
-                                route_type: MvpnRouteType::Type4LeafAd,
-                                rd: leaf_info.rd.clone(),
-                                originating_pe: leaf_info.pe.clone(),
-                                originating_pe_ip: leaf_info.pe_ip,
-                                vrf: leaf_info.vrf.clone(),
-                                source: None,
-                                group: None,
-                                rp_addr: None,
-                                route_targets: leaf_rts,
-                                vrf_route_import: Some(info.vrf_route_import.clone()),
-                                source_as: Some(leaf_info.local_as),
-                                pmsi: pta_opt.clone(),
-                            });
-                        }
-                    }
+                    emit_leaf_ads(&mut out.routes, info, &ipmsi_leaves, None, None, pta_opt);
                 }
 
                 out.pmsi_bindings.push(PmsiBinding {
@@ -1002,44 +837,21 @@ pub fn converge_mvpn_and_evpn_smet_with_ribs(
                 });
 
                 for src in &effective_sources {
-                    let entry_list = mfibs
-                        .entry((info.pe.clone(), info.vrf.clone()))
-                        .or_default();
                     let target = OutgoingTarget::MvpnPmsi {
                         tunnel_kind: ipmsi_spec.kind_name().to_string(),
                         egress_pes: ipmsi_leaves.clone(),
                         encap_stack: stack.clone(),
                     };
-                    if let Some(existing) = entry_list.iter_mut().find(|e| {
-                        e.group == src.group
-                            && e.source == Some(src.source)
-                            && e.phase == MulticastPhase::SharedTree
-                    }) {
-                        if !existing.oifs.contains(&target) {
-                            existing.oifs.push(target);
-                        }
-                    } else {
-                        entry_list.push(MfibEntry {
-                            node: info.pe.clone(),
-                            vrf: info.vrf.clone(),
-                            source: Some(src.source),
-                            group: src.group,
-                            phase: MulticastPhase::SharedTree,
-                            iif: IncomingSource::LocalSource {
-                                iface: src
-                                    .ingress_iface
-                                    .clone()
-                                    .unwrap_or_else(|| "local_source".to_string()),
-                            },
-                            oifs: vec![target],
-                            rp_addr: None,
-                            is_ssm: false,
-                            rpf_ok: true,
-                        });
-                    }
+                    upsert_ingress_pmsi_mfib(
+                        mfibs,
+                        &info.pe,
+                        &info.vrf,
+                        src,
+                        MulticastPhase::SharedTree,
+                        target,
+                    );
                 }
 
-                // Mark egress PEs' SharedTree MFIB entries as resolved via MvpnPmsi!
                 for leaf_pe in &ipmsi_leaves {
                     mark_egress_pe_mfib_pmsi(
                         mfibs,
@@ -1072,17 +884,15 @@ pub fn converge_mvpn_and_evpn_smet_with_ribs(
                     .iter()
                     .enumerate()
                     .find(|(idx, pol)| {
-                        let under_cap = pol.max_tunnels.is_none_or(|cap| {
+                        pol.max_tunnels.is_none_or(|cap| {
                             policy_tunnel_counts.get(idx).copied().unwrap_or(0) < cap
-                        });
-                        under_cap
-                            && spmsi_policy_matches(
-                                &ingress_dev_cfg.neutral,
-                                pol,
-                                src.source,
-                                src.group,
-                                src.rate_kbps,
-                            )
+                        }) && spmsi_policy_matches(
+                            &ingress_dev_cfg.neutral,
+                            pol,
+                            src.source,
+                            src.group,
+                            src.rate_kbps,
+                        )
                     });
 
             let (chosen_spec, is_selective) = if let Some((idx, pol)) = matched_spmsi {
@@ -1110,44 +920,21 @@ pub fn converge_mvpn_and_evpn_smet_with_ribs(
                         ),
                         spec: chosen_spec.clone(),
                     };
-                    out.routes.push(MvpnRoute {
-                        route_type: MvpnRouteType::Type3SpmsiAd,
-                        rd: info.rd.clone(),
-                        originating_pe: info.pe.clone(),
-                        originating_pe_ip: info.pe_ip,
-                        vrf: info.vrf.clone(),
-                        source: Some(src.source),
-                        group: Some(src.group),
-                        rp_addr: None,
-                        route_targets: info.export_rts.clone(),
-                        vrf_route_import: Some(info.vrf_route_import.clone()),
-                        source_as: Some(info.local_as),
-                        pmsi: Some(pta.clone()),
-                    });
+                    out.routes.push(info.own_route(
+                        MvpnRouteType::Type3SpmsiAd,
+                        Some(src.source),
+                        Some(src.group),
+                        Some(pta.clone()),
+                    ));
                     if chosen_spec.requires_leaf_info() {
-                        for leaf_pe in &leaves {
-                            if let Some(leaf_info) = pe_vrfs
-                                .iter()
-                                .find(|p| &p.pe == leaf_pe && p.vrf == info.vrf)
-                            {
-                                let mut leaf_rts = BTreeSet::new();
-                                leaf_rts.insert(info.vrf_route_import.clone());
-                                out.routes.push(MvpnRoute {
-                                    route_type: MvpnRouteType::Type4LeafAd,
-                                    rd: leaf_info.rd.clone(),
-                                    originating_pe: leaf_info.pe.clone(),
-                                    originating_pe_ip: leaf_info.pe_ip,
-                                    vrf: leaf_info.vrf.clone(),
-                                    source: Some(src.source),
-                                    group: Some(src.group),
-                                    rp_addr: None,
-                                    route_targets: leaf_rts,
-                                    vrf_route_import: Some(info.vrf_route_import.clone()),
-                                    source_as: Some(leaf_info.local_as),
-                                    pmsi: Some(pta.clone()),
-                                });
-                            }
-                        }
+                        emit_leaf_ads(
+                            &mut out.routes,
+                            info,
+                            &leaves,
+                            Some(src.source),
+                            Some(src.group),
+                            Some(pta),
+                        );
                     }
                 }
                 out.pmsi_bindings.push(PmsiBinding {
@@ -1162,7 +949,6 @@ pub fn converge_mvpn_and_evpn_smet_with_ribs(
                 });
             }
 
-            // Update egress PEs' SPT MFIB entries so IIF = MvpnPmsi (`rpf_ok = true`)!
             for leaf_pe in &leaves {
                 mark_egress_pe_mfib_pmsi(
                     mfibs,
@@ -1175,42 +961,19 @@ pub fn converge_mvpn_and_evpn_smet_with_ribs(
                 );
             }
 
-            // Stitch SPT MFIB entry on ingress PE toward joined leaf PEs.
             let target = OutgoingTarget::MvpnPmsi {
                 tunnel_kind: chosen_spec.kind_name().to_string(),
                 egress_pes: leaves,
                 encap_stack: stack,
             };
-            let entry_list = mfibs
-                .entry((info.pe.clone(), info.vrf.clone()))
-                .or_default();
-            if let Some(existing) = entry_list.iter_mut().find(|e| {
-                e.group == src.group
-                    && e.source == Some(src.source)
-                    && e.phase == MulticastPhase::ShortestPathTree
-            }) {
-                if !existing.oifs.contains(&target) {
-                    existing.oifs.push(target);
-                }
-            } else {
-                entry_list.push(MfibEntry {
-                    node: info.pe.clone(),
-                    vrf: info.vrf.clone(),
-                    source: Some(src.source),
-                    group: src.group,
-                    phase: MulticastPhase::ShortestPathTree,
-                    iif: IncomingSource::LocalSource {
-                        iface: src
-                            .ingress_iface
-                            .clone()
-                            .unwrap_or_else(|| "local_source".to_string()),
-                    },
-                    oifs: vec![target],
-                    rp_addr: None,
-                    is_ssm: false,
-                    rpf_ok: true,
-                });
-            }
+            upsert_ingress_pmsi_mfib(
+                mfibs,
+                &info.pe,
+                &info.vrf,
+                src,
+                MulticastPhase::ShortestPathTree,
+                target,
+            );
         }
     }
 
@@ -1218,6 +981,70 @@ pub fn converge_mvpn_and_evpn_smet_with_ribs(
     converge_evpn_smet(snapshot, mfibs, &mut out.evpn_smet);
 
     out
+}
+
+fn peers_except(set: &BTreeSet<String>, exclude: &str) -> Vec<String> {
+    set.iter()
+        .filter(|v| v.as_str() != exclude)
+        .cloned()
+        .collect()
+}
+
+fn upsert_mfib_oif(
+    mfibs: &mut BTreeMap<(String, String), Vec<MfibEntry>>,
+    entry: MfibEntry,
+    match_any: impl Fn(&MfibEntry) -> bool,
+    overwrite_failed_iif: bool,
+) {
+    let target = entry.oifs.first().cloned();
+    let list = mfibs
+        .entry((entry.node.clone(), entry.vrf.clone()))
+        .or_default();
+    if let Some(existing) = list.iter_mut().find(|e| match_any(e)) {
+        if overwrite_failed_iif && !existing.rpf_ok {
+            existing.iif = entry.iif;
+            existing.rpf_ok = true;
+        }
+        if let Some(t) = target {
+            if !existing.oifs.contains(&t) {
+                existing.oifs.push(t);
+            }
+        }
+    } else {
+        list.push(entry);
+    }
+}
+
+fn upsert_ingress_pmsi_mfib(
+    mfibs: &mut BTreeMap<(String, String), Vec<MfibEntry>>,
+    pe: &str,
+    vrf: &str,
+    src: &hier_config_ir::MulticastActiveSource,
+    phase: MulticastPhase,
+    target: OutgoingTarget,
+) {
+    upsert_mfib_oif(
+        mfibs,
+        MfibEntry {
+            node: pe.to_string(),
+            vrf: vrf.to_string(),
+            source: Some(src.source),
+            group: src.group,
+            phase,
+            iif: IncomingSource::LocalSource {
+                iface: src
+                    .ingress_iface
+                    .clone()
+                    .unwrap_or_else(|| "local_source".to_string()),
+            },
+            oifs: vec![target],
+            rp_addr: None,
+            is_ssm: false,
+            rpf_ok: true,
+        },
+        |e| e.group == src.group && e.source == Some(src.source) && e.phase == phase,
+        false,
+    );
 }
 
 fn mark_egress_pe_mfib_pmsi(
@@ -1233,14 +1060,9 @@ fn mark_egress_pe_mfib_pmsi(
         return;
     };
     for e in entries.iter_mut() {
-        if e.phase != phase {
-            continue;
-        }
-        let matches_sg = match sg_filter {
-            Some((s, g)) => e.group == g && (e.source == Some(s) || e.source.is_none()),
-            None => true,
-        };
-        if matches_sg && !e.rpf_ok {
+        let matches_sg = sg_filter
+            .is_none_or(|(s, g)| e.group == g && (e.source == Some(s) || e.source.is_none()));
+        if e.phase == phase && matches_sg && !e.rpf_ok {
             e.iif = IncomingSource::MvpnPmsi {
                 tunnel_kind: tunnel_kind.to_string(),
                 ingress_pe: ingress_pe.to_string(),
@@ -1251,20 +1073,14 @@ fn mark_egress_pe_mfib_pmsi(
 }
 
 fn iface_vlan_id(dev_cfg: &hier_config_ir::NeutralDeviceConfig, if_name: &str) -> Option<u16> {
-    if let Some(vid) = if_name
-        .strip_prefix("Vlan")
-        .or_else(|| if_name.strip_prefix("vlan"))
-        .or_else(|| if_name.strip_prefix("irb."))
-        .and_then(|s| s.parse::<u16>().ok())
-    {
-        return Some(vid);
-    }
-    dev_cfg
-        .neutral
-        .interfaces
-        .get(if_name)
-        .and_then(|i| i.l2.as_ref())
-        .and_then(|l2| l2.access_vlan)
+    parse_svi_vlan_id(if_name).or_else(|| {
+        dev_cfg
+            .neutral
+            .interfaces
+            .get(if_name)
+            .and_then(|i| i.l2.as_ref())
+            .and_then(|l2| l2.access_vlan)
+    })
 }
 
 fn matching_vnis_for_iface(
@@ -1287,18 +1103,40 @@ fn matching_vnis_for_iface(
     vnis.keys().copied().collect()
 }
 
+#[allow(clippy::too_many_arguments)]
+fn push_smet_comparison(
+    out_smet: &mut Vec<EvpnSmetComparison>,
+    node: &str,
+    vni: u32,
+    group: IpAddr,
+    source: Option<IpAddr>,
+    imet_flood_vteps: Vec<String>,
+    smet_pruned_vteps: Vec<String>,
+    oism_sbd_vni: Option<u32>,
+) {
+    let pruned_count = imet_flood_vteps
+        .len()
+        .saturating_sub(smet_pruned_vteps.len());
+    out_smet.push(EvpnSmetComparison {
+        node: node.to_string(),
+        vni,
+        group,
+        source,
+        imet_flood_vteps,
+        smet_pruned_vteps,
+        oism_sbd_vni,
+        pruned_count,
+    });
+}
+
 fn converge_evpn_smet(
     snapshot: &NetworkSnapshot,
     mfibs: &mut BTreeMap<(String, String), Vec<MfibEntry>>,
     out_smet: &mut Vec<EvpnSmetComparison>,
 ) {
-    // Map VNI -> all VTEPs participating in that VNI (Type-3 IMET flood set).
     let mut vni_vteps: BTreeMap<u32, BTreeSet<String>> = BTreeMap::new();
-    // Map SBD VNI -> all OISM-enabled VTEPs sharing that Supplemental Bridge Domain.
     let mut sbd_vteps: BTreeMap<u32, BTreeSet<String>> = BTreeMap::new();
-    // Map (VNI, group, source) -> VTEPs with local IGMP/MLD joins (Type-6 SMET set).
     let mut smet_joins: BTreeMap<(u32, IpAddr, Option<IpAddr>), BTreeSet<String>> = BTreeMap::new();
-    // Map (SBD_VNI, group, source) -> `(rx_vtep, rx_iface, rx_vrf)` for OISM inter-subnet routing.
     let mut oism_joins: BTreeMap<(u32, IpAddr, Option<IpAddr>), Vec<(String, String, String)>> =
         BTreeMap::new();
 
@@ -1307,7 +1145,7 @@ fn converge_evpn_smet(
             .neutral
             .vxlan_vnis()
             .into_iter()
-            .flat_map(|m| m.keys())
+            .flat_map(BTreeMap::keys)
         {
             vni_vteps
                 .entry(vni_id)
@@ -1325,51 +1163,36 @@ fn converge_evpn_smet(
                 sbd_vteps.entry(sbd).or_default().insert(dev_name.clone());
             }
         }
-        if !evpn.smet_enabled && !evpn.igmp_snooping_proxy && !evpn.mld_snooping_proxy {
-            continue;
-        }
-        for (if_name, icfg) in &mcast.interfaces {
-            let target_vnis = matching_vnis_for_iface(dev_cfg, if_name);
-            let rx_vrf = dev_cfg
-                .neutral
-                .interfaces
-                .get(if_name)
-                .and_then(|i| i.vrf())
-                .unwrap_or(DEFAULT_VRF)
-                .to_string();
-            for join in icfg.static_joins.iter().chain(icfg.igmp_join_groups.iter()) {
-                for &vni_id in &target_vnis {
-                    smet_joins
-                        .entry((vni_id, join.group, join.source))
-                        .or_default()
-                        .insert(dev_name.clone());
-                }
-                if evpn.oism_enabled {
-                    if let Some(sbd) = evpn.sbd_vni {
-                        oism_joins
-                            .entry((sbd, join.group, join.source))
+        if evpn.smet_enabled || evpn.igmp_snooping_proxy || evpn.mld_snooping_proxy {
+            for (if_name, icfg) in &mcast.interfaces {
+                let target_vnis = matching_vnis_for_iface(dev_cfg, if_name);
+                let rx_vrf = dev_cfg
+                    .neutral
+                    .interfaces
+                    .get(if_name)
+                    .and_then(|i| i.vrf())
+                    .unwrap_or(DEFAULT_VRF)
+                    .to_string();
+                for join in icfg.static_joins.iter().chain(icfg.igmp_join_groups.iter()) {
+                    for &vni_id in &target_vnis {
+                        smet_joins
+                            .entry((vni_id, join.group, join.source))
                             .or_default()
-                            .push((dev_name.clone(), if_name.clone(), rx_vrf.clone()));
+                            .insert(dev_name.clone());
+                    }
+                    if evpn.oism_enabled {
+                        if let Some(sbd) = evpn.sbd_vni {
+                            oism_joins
+                                .entry((sbd, join.group, join.source))
+                                .or_default()
+                                .push((dev_name.clone(), if_name.clone(), rx_vrf.clone()));
+                        }
                     }
                 }
             }
         }
-    }
-
-    // Also include active sources on VTEPs with zero remote receivers so 100% BUM suppression is visible!
-    for (dev_name, dev_cfg) in snapshot.devices() {
-        let Some(mcast) = dev_cfg.neutral.multicast() else {
-            continue;
-        };
-        if mcast
-            .evpn
-            .as_ref()
-            .is_none_or(|e| !e.smet_enabled && !e.igmp_snooping_proxy)
-        {
-            continue;
-        }
-        for vcfg in mcast.vrfs.values() {
-            for src in &vcfg.active_sources {
+        if evpn.smet_enabled || evpn.igmp_snooping_proxy {
+            for src in mcast.vrfs.values().flat_map(|v| &v.active_sources) {
                 let vnis = src.ingress_iface.as_deref().map_or_else(
                     || {
                         dev_cfg
@@ -1384,91 +1207,67 @@ fn converge_evpn_smet(
                 for vni_id in vnis {
                     smet_joins.entry((vni_id, src.group, None)).or_default();
                 }
-                let _ = dev_name;
             }
         }
     }
 
     // 4a. Intra-VNI Type-6 SMET pruning vs Type-3 IMET BUM flood list.
-    for ((vni, group, source), joined_vteps) in &smet_joins {
-        let Some(all_vteps) = vni_vteps.get(vni) else {
+    for (&(vni, group, source), joined_vteps) in &smet_joins {
+        let Some(all_vteps) = vni_vteps.get(&vni) else {
             continue;
         };
         for src_vtep in all_vteps {
-            let imet_peers: Vec<String> = all_vteps
-                .iter()
-                .filter(|v| *v != src_vtep)
-                .cloned()
-                .collect();
+            let imet_peers = peers_except(all_vteps, src_vtep);
             if imet_peers.is_empty() {
                 continue;
             }
-            let src_evpn = snapshot
+            let src_mcast = snapshot
                 .devices()
                 .get(src_vtep)
-                .and_then(|d| d.neutral.multicast())
-                .and_then(|m| m.evpn.as_ref());
+                .and_then(|d| d.neutral.multicast());
+            let src_evpn = src_mcast.and_then(|m| m.evpn.as_ref());
             let smet_active = src_evpn
                 .is_some_and(|e| e.smet_enabled || e.igmp_snooping_proxy || e.mld_snooping_proxy);
-            let smet_peers: Vec<String> = if smet_active {
-                joined_vteps
-                    .iter()
-                    .filter(|v| *v != src_vtep)
-                    .cloned()
-                    .collect()
+            let smet_peers = if smet_active {
+                peers_except(joined_vteps, src_vtep)
             } else {
                 imet_peers.clone()
             };
-            let has_local_active_src = snapshot
-                .devices()
-                .get(src_vtep)
-                .and_then(|d| d.neutral.multicast())
-                .is_some_and(|m| {
-                    m.vrfs
-                        .values()
-                        .flat_map(|v| &v.active_sources)
-                        .any(|s| s.group == *group)
-                });
+            let has_local_active_src = src_mcast.is_some_and(|m| {
+                m.vrfs
+                    .values()
+                    .flat_map(|v| &v.active_sources)
+                    .any(|s| s.group == group)
+            });
             if smet_peers.is_empty() && !has_local_active_src {
                 continue;
             }
             let oism_sbd_vni = src_evpn.filter(|e| e.oism_enabled).and_then(|e| e.sbd_vni);
-            let pruned_count = imet_peers.len().saturating_sub(smet_peers.len());
-            out_smet.push(EvpnSmetComparison {
-                node: src_vtep.clone(),
-                vni: *vni,
-                group: *group,
-                source: *source,
-                imet_flood_vteps: imet_peers,
-                smet_pruned_vteps: smet_peers.clone(),
+            push_smet_comparison(
+                out_smet,
+                src_vtep,
+                vni,
+                group,
+                source,
+                imet_peers,
+                smet_peers.clone(),
                 oism_sbd_vni,
-                pruned_count,
-            });
-
+            );
             if !smet_peers.is_empty() {
-                stitch_evpn_vtep_mfib(
-                    snapshot,
-                    mfibs,
-                    src_vtep,
-                    *vni,
-                    *source,
-                    *group,
-                    &smet_peers,
-                );
+                stitch_evpn_vtep_mfib(snapshot, mfibs, src_vtep, vni, source, group, &smet_peers);
             }
         }
     }
 
     // 4b. RFC 9572 / RFC 9625 OISM Supplemental Bridge Domain (SBD) inter-subnet multicast routing!
-    for ((sbd_vni, group, source), rx_records) in &oism_joins {
-        let Some(all_sbd_vteps) = sbd_vteps.get(sbd_vni) else {
+    for (&(sbd_vni, group, source), rx_records) in &oism_joins {
+        let Some(all_sbd_vteps) = sbd_vteps.get(&sbd_vni) else {
             continue;
         };
         for src_vtep in all_sbd_vteps {
-            let remote_sbd_rxs: Vec<(String, String, String)> = rx_records
+            let remote_sbd_rxs: Vec<_> = rx_records
                 .iter()
                 .filter(|(vtep, _, _)| vtep != src_vtep)
-                .cloned()
                 .collect();
             if remote_sbd_rxs.is_empty() {
                 continue;
@@ -1478,77 +1277,55 @@ fn converge_evpn_smet(
             smet_peers.sort();
             smet_peers.dedup();
 
-            // Only emit a dedicated SBD comparison/stitch when `src_vtep` does NOT already share
-            // the same L2 VNI for this group (true inter-subnet OISM!).
-            let already_same_l2 = out_smet
+            if !out_smet
                 .iter()
-                .any(|c| &c.node == src_vtep && c.group == *group && c.source == *source);
-            if !already_same_l2 {
-                let imet_peers: Vec<String> = all_sbd_vteps
-                    .iter()
-                    .filter(|v| *v != src_vtep)
-                    .cloned()
-                    .collect();
-                let pruned_count = imet_peers.len().saturating_sub(smet_peers.len());
-                out_smet.push(EvpnSmetComparison {
-                    node: src_vtep.clone(),
-                    vni: *sbd_vni,
-                    group: *group,
-                    source: *source,
-                    imet_flood_vteps: imet_peers,
-                    smet_pruned_vteps: smet_peers.clone(),
-                    oism_sbd_vni: Some(*sbd_vni),
-                    pruned_count,
-                });
+                .any(|c| &c.node == src_vtep && c.group == group && c.source == source)
+            {
+                push_smet_comparison(
+                    out_smet,
+                    src_vtep,
+                    sbd_vni,
+                    group,
+                    source,
+                    peers_except(all_sbd_vteps, src_vtep),
+                    smet_peers.clone(),
+                    Some(sbd_vni),
+                );
             }
 
             stitch_evpn_vtep_mfib(
                 snapshot,
                 mfibs,
                 src_vtep,
-                *sbd_vni,
-                *source,
-                *group,
+                sbd_vni,
+                source,
+                group,
                 &smet_peers,
             );
 
-            // Ensure each remote OISM receiver VTEP has a valid EvpnVxlan MFIB entry delivering locally!
-            for (rx_vtep, rx_iface, rx_vrf) in &remote_sbd_rxs {
-                let rx_list = mfibs.entry((rx_vtep.clone(), rx_vrf.clone())).or_default();
-                let local_oif = OutgoingTarget::LocalReceiver {
-                    iface: rx_iface.clone(),
-                };
-                if let Some(existing) = rx_list
-                    .iter_mut()
-                    .find(|e| e.group == *group && e.source == *source)
-                {
-                    if !existing.rpf_ok {
-                        existing.iif = IncomingSource::EvpnVxlan {
-                            vni: *sbd_vni,
-                            ingress_vtep: src_vtep.clone(),
-                        };
-                        existing.rpf_ok = true;
-                    }
-                    if !existing.oifs.contains(&local_oif) {
-                        existing.oifs.push(local_oif);
-                    }
-                } else {
-                    rx_list.push(MfibEntry {
+            for (rx_vtep, rx_iface, rx_vrf) in remote_sbd_rxs {
+                upsert_mfib_oif(
+                    mfibs,
+                    MfibEntry {
                         node: rx_vtep.clone(),
                         vrf: rx_vrf.clone(),
-                        source: *source,
-                        group: *group,
+                        source,
+                        group,
                         phase: MulticastPhase::ShortestPathTree,
                         iif: IncomingSource::EvpnVxlan {
-                            vni: *sbd_vni,
+                            vni: sbd_vni,
                             ingress_vtep: src_vtep.clone(),
                         },
-                        oifs: vec![local_oif],
+                        oifs: vec![OutgoingTarget::LocalReceiver {
+                            iface: rx_iface.clone(),
+                        }],
                         rp_addr: None,
                         is_ssm: source.is_some(),
                         rpf_ok: true,
-                    });
-                }
+                    },
+                    |e| e.group == group && e.source == source,
+                    true,
+                );
             }
         }
     }
@@ -1558,20 +1335,18 @@ fn resolve_vni_vrf(snapshot: &NetworkSnapshot, vtep_name: &str, vni: u32) -> Str
     let Some(dev_cfg) = snapshot.devices().get(vtep_name) else {
         return DEFAULT_VRF.to_string();
     };
-    if let Some(vnis) = dev_cfg.neutral.vxlan_vnis() {
-        if let Some(vni_cfg) = vnis.get(&vni) {
-            if let Some(vrf) = &vni_cfg.vrf {
-                return vrf.clone();
-            }
-            if let Some(vid) = vni_cfg.vlan {
-                for cand in [
-                    format!("Vlan{vid}"),
-                    format!("vlan{vid}"),
-                    format!("irb.{vid}"),
-                ] {
-                    if let Some(vrf) = dev_cfg.neutral.interfaces.get(&cand).and_then(|i| i.vrf()) {
-                        return vrf.to_string();
-                    }
+    if let Some(vni_cfg) = dev_cfg.neutral.vxlan_vnis().and_then(|v| v.get(&vni)) {
+        if let Some(vrf) = &vni_cfg.vrf {
+            return vrf.clone();
+        }
+        if let Some(vid) = vni_cfg.vlan {
+            for cand in [
+                format!("Vlan{vid}"),
+                format!("vlan{vid}"),
+                format!("irb.{vid}"),
+            ] {
+                if let Some(vrf) = dev_cfg.neutral.interfaces.get(&cand).and_then(|i| i.vrf()) {
+                    return vrf.to_string();
                 }
             }
         }
@@ -1589,38 +1364,26 @@ fn stitch_evpn_vtep_mfib(
     smet_peers: &[String],
 ) {
     let src_vrf = resolve_vni_vrf(snapshot, src_vtep, vni);
-    let underlay_opt = snapshot
+    let target = snapshot
         .devices()
         .get(src_vtep)
         .and_then(|d| d.neutral.multicast())
         .and_then(|m| m.evpn.as_ref())
-        .and_then(|e| e.underlay_tunnel.as_ref());
-
-    let target = if let Some(spec) = underlay_opt {
-        OutgoingTarget::MvpnPmsi {
-            tunnel_kind: spec.kind_name().to_string(),
-            egress_pes: smet_peers.to_vec(),
-            encap_stack: format_pmsi_stack(spec, vni),
-        }
-    } else {
-        OutgoingTarget::EvpnSmetVteps {
-            vni,
-            vteps: smet_peers.to_vec(),
-        }
-    };
-
-    let list = mfibs
-        .entry((src_vtep.to_string(), src_vrf.clone()))
-        .or_default();
-    if let Some(existing) = list
-        .iter_mut()
-        .find(|e| e.group == group && (e.source == source || source.is_none()))
-    {
-        if !existing.oifs.contains(&target) {
-            existing.oifs.push(target);
-        }
-    } else {
-        list.push(MfibEntry {
+        .and_then(|e| e.underlay_tunnel.as_ref())
+        .map_or_else(
+            || OutgoingTarget::EvpnSmetVteps {
+                vni,
+                vteps: smet_peers.to_vec(),
+            },
+            |spec| OutgoingTarget::MvpnPmsi {
+                tunnel_kind: spec.kind_name().to_string(),
+                egress_pes: smet_peers.to_vec(),
+                encap_stack: format_pmsi_stack(spec, vni),
+            },
+        );
+    upsert_mfib_oif(
+        mfibs,
+        MfibEntry {
             node: src_vtep.to_string(),
             vrf: src_vrf,
             source,
@@ -1633,10 +1396,11 @@ fn stitch_evpn_vtep_mfib(
             rp_addr: None,
             is_ssm: source.is_some(),
             rpf_ok: true,
-        });
-    }
+        },
+        |e| e.group == group && (e.source == source || source.is_none()),
+        false,
+    );
 
-    // Mark remote intra-VNI VTEPs' MFIB entries as resolved via EvpnVxlan!
     for rx_vtep in smet_peers {
         let rx_vrf = resolve_vni_vrf(snapshot, rx_vtep, vni);
         if let Some(rx_entries) = mfibs.get_mut(&(rx_vtep.clone(), rx_vrf)) {
@@ -1657,88 +1421,66 @@ fn stitch_evpn_vtep_mfib(
 mod tests {
     use super::*;
     use crate::Dataplane;
+    use crate::multicast::test_helpers::{
+        acl_v4, active_src, join, node, p4, snap, v4, vrf, vrf_iface,
+    };
     use hier_config_ir::{
-        AclLine, BgpProcess, EvpnMulticastConfig, IpAccessList, Ipv4Prefix, IrLabelMode,
-        MulticastActiveSource, MulticastGroupJoin, MvpnBgpConfig, MvpnBgpNeighbor, MvpnVrfConfig,
-        NeutralConfig, NeutralDeviceConfig, NeutralInterface, NeutralVrf, VxlanVniConfig,
+        AclAction, BgpProcess, EvpnMulticastConfig, IrLabelMode, MvpnBgpConfig, MvpnBgpNeighbor,
+        MvpnVrfConfig, VxlanVniConfig,
     };
 
-    fn v4(a: u8, b: u8, c: u8, d: u8) -> IpAddr {
-        IpAddr::V4(Ipv4Addr::new(a, b, c, d))
+    fn oism_cfg() -> EvpnMulticastConfig {
+        EvpnMulticastConfig {
+            igmp_snooping_proxy: true,
+            mld_snooping_proxy: false,
+            smet_enabled: true,
+            oism_enabled: true,
+            sbd_vni: Some(50000),
+            underlay_tunnel: None,
+        }
     }
 
-    fn p4(a: u8, b: u8, c: u8, d: u8, plen: u8) -> Ipv4Prefix {
-        Ipv4Prefix::new(Ipv4Addr::new(a, b, c, d), plen).expect("valid")
-    }
-
-    fn iface(name: &str, ip: Ipv4Prefix) -> NeutralInterface {
-        let mut i = NeutralInterface::new(name);
-        i.l3_mut().ipv4_addresses.push(ip);
-        i
+    fn mvpn_nbr(peer_ip: IpAddr, rr_client: bool) -> MvpnBgpNeighbor {
+        MvpnBgpNeighbor {
+            peer_ip,
+            activate_v4: true,
+            activate_v6: false,
+            route_reflector_client: rr_client,
+            route_policy_in: None,
+            route_policy_out: None,
+        }
     }
 
     #[test]
     fn evpn_oism_sbd_inter_subnet_routing_and_per_vlan_smet_isolation() {
-        // vtep1 has source on VLAN 10 (VNI 10010, no VLAN 20 locally).
-        // vtep2 has receiver on VLAN 20 (VNI 10020, no VLAN 10 locally!).
-        // vtep3 has VLAN 10 & VLAN 20 with NO receivers.
-        // All 3 share OISM SBD VNI 50000 -> vtep1 routes inter-subnet multicast via SBD 50000 ONLY to vtep2!
-        let mut vtep1 = NeutralConfig::new();
-        vtep1.system.hostname = Some("vtep1".into());
+        let mut vtep1 = node("vtep1", &[("Vlan10", p4(10, 10, 0, 1, 24))]);
         vtep1
             .overlays_mut()
             .vxlan_vnis
             .insert(10010, VxlanVniConfig::l2(10010, 10));
-        vtep1
-            .interfaces
-            .insert("Vlan10".into(), iface("Vlan10", p4(10, 10, 0, 1, 24)));
         let m1 = vtep1.multicast_mut();
         m1.default_vrf_mut().enabled = true;
-        m1.default_vrf_mut()
-            .active_sources
-            .push(MulticastActiveSource {
-                source: v4(10, 10, 0, 50),
-                group: v4(239, 77, 1, 1),
-                ingress_iface: Some("Vlan10".into()),
-                rate_kbps: Some(200),
-            });
-        m1.evpn = Some(EvpnMulticastConfig {
-            igmp_snooping_proxy: true,
-            mld_snooping_proxy: false,
-            smet_enabled: true,
-            oism_enabled: true,
-            sbd_vni: Some(50000),
-            underlay_tunnel: None,
-        });
+        m1.default_vrf_mut().active_sources.push(active_src(
+            v4(10, 10, 0, 50),
+            v4(239, 77, 1, 1),
+            Some("Vlan10"),
+            Some(200),
+        ));
+        m1.evpn = Some(oism_cfg());
 
-        let mut vtep2 = NeutralConfig::new();
-        vtep2.system.hostname = Some("vtep2".into());
+        let mut vtep2 = node("vtep2", &[("Vlan20", p4(10, 20, 0, 1, 24))]);
         vtep2
             .overlays_mut()
             .vxlan_vnis
             .insert(10020, VxlanVniConfig::l2(10020, 20));
-        vtep2
-            .interfaces
-            .insert("Vlan20".into(), iface("Vlan20", p4(10, 20, 0, 1, 24)));
         let m2 = vtep2.multicast_mut();
         m2.default_vrf_mut().enabled = true;
         m2.interface_mut("Vlan20")
             .static_joins
-            .push(MulticastGroupJoin {
-                group: v4(239, 77, 1, 1),
-                source: None,
-            });
-        m2.evpn = Some(EvpnMulticastConfig {
-            igmp_snooping_proxy: true,
-            mld_snooping_proxy: false,
-            smet_enabled: true,
-            oism_enabled: true,
-            sbd_vni: Some(50000),
-            underlay_tunnel: None,
-        });
+            .push(join(v4(239, 77, 1, 1)));
+        m2.evpn = Some(oism_cfg());
 
-        let mut vtep3 = NeutralConfig::new();
-        vtep3.system.hostname = Some("vtep3".into());
+        let mut vtep3 = node("vtep3", &[]);
         vtep3
             .overlays_mut()
             .vxlan_vnis
@@ -1747,24 +1489,13 @@ mod tests {
             .overlays_mut()
             .vxlan_vnis
             .insert(10020, VxlanVniConfig::l2(10020, 20));
-        vtep3.multicast_mut().evpn = Some(EvpnMulticastConfig {
-            igmp_snooping_proxy: true,
-            mld_snooping_proxy: false,
-            smet_enabled: true,
-            oism_enabled: true,
-            sbd_vni: Some(50000),
-            underlay_tunnel: None,
-        });
+        vtep3.multicast_mut().evpn = Some(oism_cfg());
 
-        let mut snap = NetworkSnapshot::new();
-        snap.insert_devices([
-            ("vtep1".into(), NeutralDeviceConfig::from_model(vtep1)),
-            ("vtep2".into(), NeutralDeviceConfig::from_model(vtep2)),
-            ("vtep3".into(), NeutralDeviceConfig::from_model(vtep3)),
-        ]);
-        let dp = Dataplane::from_snapshot(&snap);
-
-        // On VNI 10010, vtep1 sees 0 SMET receivers (100% BUM suppression against vtep3!).
+        let dp = Dataplane::from_snapshot(&snap([
+            ("vtep1", vtep1),
+            ("vtep2", vtep2),
+            ("vtep3", vtep3),
+        ]));
         let l2_smet = dp
             .multicast()
             .mvpn
@@ -1775,7 +1506,6 @@ mod tests {
         assert!(l2_smet.smet_pruned_vteps.is_empty());
         assert_eq!(l2_smet.pruned_count, 1);
 
-        // Trace from vtep1 reaches vtep2:Vlan20 across OISM SBD VNI 50000!
         let dag = dp.trace_multicast(
             "vtep1",
             DEFAULT_VRF,
@@ -1792,49 +1522,30 @@ mod tests {
     #[test]
     fn spmsi_acl_max_tunnels_egress_pmsi_iif_and_rr_retain_rt_audit() {
         let make_pe = |name: &str, lo: u8, rr_ip: IpAddr| {
-            let mut pe = NeutralConfig::new();
-            pe.system.hostname = Some(name.into());
+            let mut pe = node(name, &[("Loopback0", p4(10, 0, 0, lo, 32))]);
             pe.routing.bgp_processes.push(BgpProcess::new(65001));
-            pe.interfaces
-                .insert("Loopback0".into(), iface("Loopback0", p4(10, 0, 0, lo, 32)));
             pe.vrfs.insert(
                 "V1".into(),
-                NeutralVrf {
-                    name: "V1".into(),
-                    description: None,
-                    route_distinguisher: Some(format!("65001:{lo}")),
-                    import_route_targets: ["65001:100".into()].into_iter().collect(),
-                    export_route_targets: ["65001:100".into()].into_iter().collect(),
-                    max_ecmp_paths: None,
-                    leak_policy: None,
-                },
+                vrf("V1", Some(&format!("65001:{lo}")), Some("65001:100")),
             );
-            let mut cust = iface("Ethernet0", p4(10, 10, lo, 1, 24));
-            cust.l3_mut().vrf = Some("V1".into());
-            pe.interfaces.insert("Ethernet0".into(), cust);
+            pe.interfaces.insert(
+                "Ethernet0".into(),
+                vrf_iface("Ethernet0", p4(10, 10, lo, 1, 24), "V1"),
+            );
             pe.multicast_mut().mvpn_bgp = Some(MvpnBgpConfig {
-                neighbors: vec![MvpnBgpNeighbor {
-                    peer_ip: rr_ip,
-                    activate_v4: true,
-                    activate_v6: false,
-                    route_reflector_client: false,
-                    route_policy_in: None,
-                    route_policy_out: None,
-                }],
+                neighbors: vec![mvpn_nbr(rr_ip, false)],
                 retain_route_target_all: false,
             });
             pe
         };
 
         let mut pe1 = make_pe("pe1", 1, v4(10, 0, 0, 99));
-        let mut permit_g1 = AclLine::new(AclAction::Permit);
-        permit_g1.src_prefix = Some(p4(239, 1, 1, 1, 32));
         pe1.security_mut().ipv4_acls.insert(
             "SPMSI_G1".into(),
-            IpAccessList {
-                name: "SPMSI_G1".into(),
-                lines: vec![permit_g1],
-            },
+            acl_v4(
+                "SPMSI_G1",
+                &[(AclAction::Permit, Some(p4(239, 1, 1, 1, 32)))],
+            ),
         );
         let mv1 = pe1.multicast_mut().vrf_mut("V1");
         mv1.enabled = true;
@@ -1859,63 +1570,42 @@ mod tests {
                 max_tunnels: Some(1),
             }],
         });
-        mv1.active_sources.push(MulticastActiveSource {
-            source: v4(10, 10, 1, 10),
-            group: v4(239, 1, 1, 1),
-            ingress_iface: Some("Ethernet0".into()),
-            rate_kbps: Some(500),
-        });
-        mv1.active_sources.push(MulticastActiveSource {
-            source: v4(10, 10, 1, 11),
-            group: v4(239, 1, 1, 1),
-            ingress_iface: Some("Ethernet0".into()),
-            rate_kbps: Some(500),
-        });
+        mv1.active_sources.extend([
+            active_src(
+                v4(10, 10, 1, 10),
+                v4(239, 1, 1, 1),
+                Some("Ethernet0"),
+                Some(500),
+            ),
+            active_src(
+                v4(10, 10, 1, 11),
+                v4(239, 1, 1, 1),
+                Some("Ethernet0"),
+                Some(500),
+            ),
+        ]);
 
         let mut pe2 = make_pe("pe2", 2, v4(10, 0, 0, 99));
         pe2.multicast_mut().vrf_mut("V1").mvpn = Some(MvpnVrfConfig::default());
         pe2.multicast_mut()
             .interface_mut("Ethernet0")
             .static_joins
-            .push(MulticastGroupJoin {
-                group: v4(239, 1, 1, 1),
-                source: None,
-            });
+            .push(join(v4(239, 1, 1, 1)));
 
-        // Route Reflector WITHOUT retain_route_target_all first:
-        let mut rr = NeutralConfig::new();
-        rr.system.hostname = Some("rr".into());
-        rr.interfaces
-            .insert("Loopback0".into(), iface("Loopback0", p4(10, 0, 0, 99, 32)));
+        let mut rr = node("rr", &[("Loopback0", p4(10, 0, 0, 99, 32))]);
         rr.multicast_mut().mvpn_bgp = Some(MvpnBgpConfig {
             neighbors: vec![
-                MvpnBgpNeighbor {
-                    peer_ip: v4(10, 0, 0, 1),
-                    activate_v4: true,
-                    activate_v6: false,
-                    route_reflector_client: true,
-                    route_policy_in: None,
-                    route_policy_out: None,
-                },
-                MvpnBgpNeighbor {
-                    peer_ip: v4(10, 0, 0, 2),
-                    activate_v4: true,
-                    activate_v6: false,
-                    route_reflector_client: true,
-                    route_policy_in: None,
-                    route_policy_out: None,
-                },
+                mvpn_nbr(v4(10, 0, 0, 1), true),
+                mvpn_nbr(v4(10, 0, 0, 2), true),
             ],
             retain_route_target_all: false,
         });
 
-        let mut snap_bad = NetworkSnapshot::new();
-        snap_bad.insert_devices([
-            ("pe1".into(), NeutralDeviceConfig::from_model(pe1.clone())),
-            ("pe2".into(), NeutralDeviceConfig::from_model(pe2.clone())),
-            ("rr".into(), NeutralDeviceConfig::from_model(rr.clone())),
-        ]);
-        let dp_bad = Dataplane::from_snapshot(&snap_bad);
+        let dp_bad = Dataplane::from_snapshot(&snap([
+            ("pe1", pe1.clone()),
+            ("pe2", pe2.clone()),
+            ("rr", rr.clone()),
+        ]));
         assert!(
             dp_bad
                 .multicast()
@@ -1925,16 +1615,8 @@ mod tests {
                 .any(|(_, _, k, _)| k == "mvpn_rr_missing_retain_rt_all")
         );
 
-        // Enable retain_route_target_all on RR -> Type-6/7 joins succeed, max_tunnels=1 caps S-PMSI to 1,
-        // and pe2 MFIB has rpf_ok == true via IncomingSource::MvpnPmsi!
         rr.multicast_mut().mvpn_bgp_mut().retain_route_target_all = true;
-        let mut snap_ok = NetworkSnapshot::new();
-        snap_ok.insert_devices([
-            ("pe1".into(), NeutralDeviceConfig::from_model(pe1)),
-            ("pe2".into(), NeutralDeviceConfig::from_model(pe2)),
-            ("rr".into(), NeutralDeviceConfig::from_model(rr)),
-        ]);
-        let dp_ok = Dataplane::from_snapshot(&snap_ok);
+        let dp_ok = Dataplane::from_snapshot(&snap([("pe1", pe1), ("pe2", pe2), ("rr", rr)]));
         assert!(dp_ok.multicast().mvpn.anomalies.is_empty());
         let spmsi_count = dp_ok
             .multicast()

@@ -616,56 +616,41 @@ fn materialize_srv6_repair_list(
     let empty = BTreeSet::new();
     let fail =
         crate::mpls::ti_lfa::build_failure_set(plr, "", protected_neighbor, &empty, protection);
-    let avoids = |origin: &str, target: &str| {
-        crate::mpls::ti_lfa::all_shortest_paths_avoid_failure(
-            origin,
-            target,
-            metric_type,
-            &empty,
-            &empty,
-            &empty,
-            &fail,
-            ted,
-        )
-    };
-
-    let q = (1..=k).find(|&idx| avoids(&nodes[idx], dest)).unwrap_or(k);
+    let (abstract_sids, q) = crate::mpls::ti_lfa::compute_repair_list_with(
+        nodes,
+        hops,
+        dest,
+        algo,
+        metric_type,
+        &empty,
+        &empty,
+        &empty,
+        &fail,
+        ted,
+        |node| node_locators.contains_key(&(node.to_string(), algo)),
+    );
 
     let mut repair_sids = Vec::new();
     let mut usids = Vec::new();
-    let mut cur = 1usize;
-    while cur < q {
-        let p = (cur..=q)
-            .rev()
-            .find(|&idx| {
-                (idx == cur || node_locators.contains_key(&(nodes[idx].clone(), algo)))
-                    && avoids(&nodes[cur], &nodes[idx])
-            })
-            .unwrap_or(cur);
-
-        if p == q {
-            push_srv6_node_loc(node_locators, &nodes[q], algo, &mut repair_sids, &mut usids);
-            cur = q;
-        } else {
-            if p > cur {
-                push_srv6_node_loc(node_locators, &nodes[p], algo, &mut repair_sids, &mut usids);
+    let mut prev_was_node = false;
+    for sid in abstract_sids {
+        match sid {
+            crate::mpls::ti_lfa::TiLfaSid::Node { router, algo: a } => {
+                push_srv6_node_loc(node_locators, &router, a, &mut repair_sids, &mut usids);
+                prev_was_node = true;
             }
-            if let Some((adj_ip, func_id)) = adj_sids.get(&(
-                nodes[p].clone(),
-                hops[p].from_iface.clone(),
-                nodes[p + 1].clone(),
-            )) {
-                repair_sids.push(*adj_ip);
-                if dest_loc.format.is_usid() {
-                    if p == cur
-                        && let Some(loc) = node_locators.get(&(nodes[p].clone(), algo))
-                    {
-                        usids.push(locator_usid(loc.prefix, loc.format));
+            crate::mpls::ti_lfa::TiLfaSid::Adj { from, iface, to } => {
+                if let Some((adj_ip, func_id)) = adj_sids.get(&(from.clone(), iface, to)) {
+                    repair_sids.push(*adj_ip);
+                    if dest_loc.format.is_usid() {
+                        if !prev_was_node && let Some(loc) = node_locators.get(&(from, algo)) {
+                            usids.push(locator_usid(loc.prefix, loc.format));
+                        }
+                        usids.push(u32::from(*func_id));
                     }
-                    usids.push(u32::from(*func_id));
                 }
+                prev_was_node = false;
             }
-            cur = p + 1;
         }
     }
 

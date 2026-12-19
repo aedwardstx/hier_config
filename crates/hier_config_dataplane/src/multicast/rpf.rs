@@ -13,12 +13,15 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use hier_config_ir::{
-    DEFAULT_VRF, IpPrefix, Ipv4Prefix, Ipv6Prefix, MulticastEcmpMode, PimMode, RoutePolicyContext,
-    RouteSourceProtocol, RpfLookupMode, evaluate_route_policy_full,
+    DEFAULT_VRF, IpPrefix, MulticastEcmpMode, PimMode, RoutePolicyContext, RouteSourceProtocol,
+    RpfLookupMode, evaluate_route_policy_full,
 };
 use hier_config_topology::{NetworkSnapshot, SynthesizedTopology};
 use serde::{Deserialize, Serialize};
 
+use super::{
+    find_iface_for_ip_in_vrf, fnv1a_ips, iface_primary_ip_by_af, ip_in_prefix, prefix_len,
+};
 use crate::rib::{RibNextHop, VrfRib};
 use crate::route_arena::{PackedVrfRib, RouteArena};
 
@@ -238,12 +241,11 @@ fn resolve_first_hop_toward_node(
     }
     let mut adj: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
     for edge in topology.layer3.edges() {
-        adj.entry(edge.node1.node.clone())
-            .or_default()
-            .push((edge.node1.interface.clone(), edge.node2.node.clone()));
-        adj.entry(edge.node2.node.clone())
-            .or_default()
-            .push((edge.node2.interface.clone(), edge.node1.node.clone()));
+        for (a, b) in [(&edge.node1, &edge.node2), (&edge.node2, &edge.node1)] {
+            adj.entry(a.node.clone())
+                .or_default()
+                .push((a.interface.clone(), b.node.clone()));
+        }
     }
     for nbrs in adj.values_mut() {
         nbrs.sort();
@@ -295,13 +297,12 @@ pub fn converge_mbgp_safi2(
             if !iface.enabled {
                 continue;
             }
-            for p4 in iface.ipv4_addresses() {
-                let ip = IpAddr::V4(p4.addr());
-                ip_to_owner.insert(ip, (dev_name.clone(), if_name.clone()));
-                node_ips.entry(dev_name.clone()).or_default().insert(ip);
-            }
-            for p6 in iface.ipv6_addresses() {
-                let ip = IpAddr::V6(p6.addr());
+            for ip in iface
+                .ipv4_addresses()
+                .iter()
+                .map(|p| IpAddr::V4(p.addr()))
+                .chain(iface.ipv6_addresses().iter().map(|p| IpAddr::V6(p.addr())))
+            {
                 ip_to_owner.insert(ip, (dev_name.clone(), if_name.clone()));
                 node_ips.entry(dev_name.clone()).or_default().insert(ip);
             }
@@ -314,28 +315,20 @@ pub fn converge_mbgp_safi2(
             continue;
         };
         let entry = ribs.entry(dev_name.clone()).or_default();
-        for p4 in &mbgp.networks_v4 {
-            let pfx = IpPrefix::V4(*p4);
+        let v4s = mbgp
+            .networks_v4
+            .iter()
+            .map(|p| (IpPrefix::V4(*p), IpAddr::V4(Ipv4Addr::UNSPECIFIED)));
+        let v6s = mbgp
+            .networks_v6
+            .iter()
+            .map(|p| (IpPrefix::V6(*p), IpAddr::V6(Ipv6Addr::UNSPECIFIED)));
+        for (pfx, next_hop_ip) in v4s.chain(v6s) {
             entry.insert(
                 pfx,
                 MbgpRoute {
                     prefix: pfx,
-                    next_hop_ip: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
-                    peer_node: dev_name.clone(),
-                    rpf_iface: None,
-                    admin_distance: 0,
-                    local_pref: 100,
-                    as_path_len: 0,
-                },
-            );
-        }
-        for p6 in &mbgp.networks_v6 {
-            let pfx = IpPrefix::V6(*p6);
-            entry.insert(
-                pfx,
-                MbgpRoute {
-                    prefix: pfx,
-                    next_hop_ip: IpAddr::V6(Ipv6Addr::UNSPECIFIED),
+                    next_hop_ip,
                     peer_node: dev_name.clone(),
                     rpf_iface: None,
                     admin_distance: 0,
@@ -424,10 +417,7 @@ pub fn converge_mbgp_safi2(
                         &mut lp,
                         &mut as_len,
                         is_ebgp,
-                    ) {
-                        continue;
-                    }
-                    if !eval_mbgp_policy(
+                    ) || !eval_mbgp_policy(
                         dev_cfg,
                         nbr.route_policy_in.as_deref(),
                         *pfx,
@@ -518,146 +508,375 @@ pub fn find_l3_peer_on_iface(
     peers
 }
 
-fn peer_primary_ip_on_iface(
-    snapshot: &NetworkSnapshot,
-    peer_node: &str,
-    peer_iface: &str,
-    want_v6: bool,
-) -> Option<IpAddr> {
-    let iface = snapshot
-        .devices()
-        .get(peer_node)?
-        .neutral
-        .interfaces
-        .get(peer_iface)?;
-    if want_v6 {
-        iface.ipv6_addresses().first().map(|p| IpAddr::V6(p.addr()))
-    } else {
-        iface.ipv4_addresses().first().map(|p| IpAddr::V4(p.addr()))
-    }
-}
-
-fn ip_matches_prefix(ip: IpAddr, prefix: IpPrefix) -> bool {
-    match (ip, prefix) {
-        (IpAddr::V4(v4), IpPrefix::V4(p4)) => {
-            let plen = p4.prefix_len();
-            if plen == 0 {
-                true
-            } else {
-                let mask = u32::MAX << (32 - u32::from(plen));
-                (u32::from(v4) & mask) == (u32::from(p4.addr()) & mask)
-            }
-        }
-        (IpAddr::V6(v6), IpPrefix::V6(p6)) => {
-            let plen = p6.prefix_len();
-            if plen == 0 {
-                true
-            } else {
-                let mask = u128::MAX << (128 - u32::from(plen));
-                (u128::from(v6) & mask) == (u128::from(p6.addr()) & mask)
-            }
-        }
-        _ => false,
-    }
-}
-
-const fn prefix_len(p: IpPrefix) -> u8 {
-    match p {
-        IpPrefix::V4(v4) => v4.prefix_len(),
-        IpPrefix::V6(v6) => v6.prefix_len(),
-    }
-}
-
 /// Deterministic FNV-1a hash for `MulticastEcmpMode::{SourceHash, SourceGroupHash}`.
 fn multicast_ecmp_hash(source: IpAddr, group: Option<IpAddr>, mode: MulticastEcmpMode) -> u64 {
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    let feed = |acc: &mut u64, bytes: &[u8]| {
-        for &b in bytes {
-            *acc ^= u64::from(b);
-            *acc = acc.wrapping_mul(0x0100_0000_01b3);
-        }
-    };
-    match source {
-        IpAddr::V4(v4) => feed(&mut h, &v4.octets()),
-        IpAddr::V6(v6) => feed(&mut h, &v6.octets()),
+    match (mode, group) {
+        (MulticastEcmpMode::SourceGroupHash, Some(g)) => fnv1a_ips(&[source, g]),
+        _ => fnv1a_ips(&[source]),
     }
-    if mode == MulticastEcmpMode::SourceGroupHash {
-        if let Some(g) = group {
-            match g {
-                IpAddr::V4(v4) => feed(&mut h, &v4.octets()),
-                IpAddr::V6(v6) => feed(&mut h, &v6.octets()),
-            }
-        }
-    }
-    h
 }
 
-/// Recursively resolves an indirect next-hop IP (e.g. iBGP loopback or static route next-hop)
-/// to `(egress_iface, immediate_nh_ip, resolved_vrf)` across connected subnets and `packed_ribs`.
-fn resolve_nh_recursive(
-    dev_cfg: &hier_config_ir::NeutralDeviceConfig,
-    packed_ribs: Option<&BTreeMap<String, PackedVrfRib>>,
-    route_arena: &RouteArena,
-    vrf_key: &str,
-    nh_ip: IpAddr,
-    depth: usize,
-    visited_ips: &mut BTreeSet<(String, IpAddr)>,
-) -> Option<(String, Option<IpAddr>, String)> {
-    if depth >= MAX_RPF_RECURSION || !visited_ips.insert((vrf_key.to_string(), nh_ip)) {
-        return None;
-    }
-    if let Some(iface) = find_iface_for_ip_in_vrf(dev_cfg, vrf_key, nh_ip) {
-        return Some((iface, Some(nh_ip), vrf_key.to_string()));
-    }
-    let packed_vrf = packed_ribs?.get(vrf_key)?;
-    let rib: VrfRib = packed_vrf.to_vrf_rib(route_arena);
+struct RpfCtx<'a> {
+    snapshot: &'a NetworkSnapshot,
+    topology: &'a SynthesizedTopology,
+    packed_ribs: &'a BTreeMap<String, BTreeMap<String, PackedVrfRib>>,
+    route_arena: &'a RouteArena,
+    mbgp_ribs: &'a BTreeMap<String, BTreeMap<IpPrefix, MbgpRoute>>,
+}
 
-    // Find longest-prefix match for `nh_ip` in `rib` (excluding /32 self-loops to same nh_ip).
-    let best_pfx = rib
-        .routes()
-        .keys()
-        .copied()
-        .filter(|pfx| ip_matches_prefix(nh_ip, *pfx))
-        .max_by_key(|pfx| prefix_len(*pfx))?;
-    let routes = rib.routes().get(&best_pfx)?;
-    for r in routes {
-        match &r.next_hop {
-            RibNextHop::Connected { interface } | RibNextHop::Interface { interface } => {
-                return Some((interface.clone(), Some(nh_ip), vrf_key.to_string()));
-            }
-            RibNextHop::InterfaceAndIp { interface, address } => {
-                return Some((interface.clone(), Some(*address), vrf_key.to_string()));
-            }
-            RibNextHop::Ip { address } if *address != nh_ip => {
-                if let Some(res) = resolve_nh_recursive(
-                    dev_cfg,
-                    packed_ribs,
-                    route_arena,
-                    vrf_key,
-                    *address,
-                    depth + 1,
-                    visited_ips,
-                ) {
-                    return Some(res);
+impl RpfCtx<'_> {
+    fn resolve_nh(
+        &self,
+        dev_cfg: &hier_config_ir::NeutralDeviceConfig,
+        node_ribs: Option<&BTreeMap<String, PackedVrfRib>>,
+        vrf_key: &str,
+        nh_ip: IpAddr,
+    ) -> Option<(String, Option<IpAddr>, String)> {
+        self.resolve_nh_recursive(dev_cfg, node_ribs, vrf_key, nh_ip, 0, &mut BTreeSet::new())
+    }
+
+    fn resolve_nh_recursive(
+        &self,
+        dev_cfg: &hier_config_ir::NeutralDeviceConfig,
+        node_ribs: Option<&BTreeMap<String, PackedVrfRib>>,
+        vrf_key: &str,
+        nh_ip: IpAddr,
+        depth: usize,
+        visited_ips: &mut BTreeSet<(String, IpAddr)>,
+    ) -> Option<(String, Option<IpAddr>, String)> {
+        if depth >= MAX_RPF_RECURSION || !visited_ips.insert((vrf_key.to_string(), nh_ip)) {
+            return None;
+        }
+        if let Some(iface) = find_iface_for_ip_in_vrf(dev_cfg, vrf_key, nh_ip) {
+            return Some((iface, Some(nh_ip), vrf_key.to_string()));
+        }
+        let rib: VrfRib = node_ribs?.get(vrf_key)?.to_vrf_rib(self.route_arena);
+        let best_pfx = rib
+            .routes()
+            .keys()
+            .copied()
+            .filter(|pfx| ip_in_prefix(nh_ip, *pfx))
+            .max_by_key(|pfx| prefix_len(*pfx))?;
+        for r in rib.routes().get(&best_pfx)? {
+            match &r.next_hop {
+                RibNextHop::Connected { interface } | RibNextHop::Interface { interface } => {
+                    return Some((interface.clone(), Some(nh_ip), vrf_key.to_string()));
                 }
-            }
-            RibNextHop::NextVrf { vrf: next_vrf } if next_vrf != vrf_key => {
-                if let Some(res) = resolve_nh_recursive(
-                    dev_cfg,
-                    packed_ribs,
-                    route_arena,
-                    next_vrf,
-                    nh_ip,
-                    depth + 1,
-                    visited_ips,
-                ) {
-                    return Some(res);
+                RibNextHop::InterfaceAndIp { interface, address } => {
+                    return Some((interface.clone(), Some(*address), vrf_key.to_string()));
                 }
+                RibNextHop::Ip { address } if *address != nh_ip => {
+                    if let Some(res) = self.resolve_nh_recursive(
+                        dev_cfg,
+                        node_ribs,
+                        vrf_key,
+                        *address,
+                        depth + 1,
+                        visited_ips,
+                    ) {
+                        return Some(res);
+                    }
+                }
+                RibNextHop::NextVrf { vrf: next_vrf } if next_vrf != vrf_key => {
+                    if let Some(res) = self.resolve_nh_recursive(
+                        dev_cfg,
+                        node_ribs,
+                        next_vrf,
+                        nh_ip,
+                        depth + 1,
+                        visited_ips,
+                    ) {
+                        return Some(res);
+                    }
+                }
+                _ => {}
             }
-            _ => {}
+        }
+        None
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn make_peer_candidate(
+        &self,
+        node: &str,
+        incoming_iface: String,
+        resolved_ip: Option<IpAddr>,
+        target_ip: IpAddr,
+        source: RpfSource,
+        pfx: IpPrefix,
+        admin_distance: u8,
+        metric: u32,
+    ) -> RpfCandidate {
+        let peer_info = find_l3_peer_on_iface(node, &incoming_iface, self.topology)
+            .into_iter()
+            .next();
+        let upstream_ip = resolved_ip.or_else(|| {
+            peer_info.as_ref().and_then(|(pn, pif)| {
+                self.snapshot
+                    .devices()
+                    .get(pn)
+                    .and_then(|d| iface_primary_ip_by_af(d, pif, target_ip.is_ipv6()))
+            })
+        });
+        RpfCandidate {
+            incoming_iface,
+            upstream_node: peer_info.map(|(n, _)| n),
+            upstream_ip,
+            source,
+            prefix_len: prefix_len(pfx),
+            admin_distance,
+            metric,
         }
     }
-    None
+
+    fn resolve_inner(
+        &self,
+        node: &str,
+        vrf: &str,
+        target_ip: IpAddr,
+        group_ip: Option<IpAddr>,
+        visited_vrfs: &mut BTreeSet<String>,
+    ) -> RpfOutcome {
+        let Some(dev_cfg) = self.snapshot.devices().get(node) else {
+            return RpfOutcome::NoRoute;
+        };
+        let vrf_key = if vrf.is_empty() { DEFAULT_VRF } else { vrf };
+        if !visited_vrfs.insert(vrf_key.to_string()) {
+            return RpfOutcome::NoRoute;
+        }
+
+        // 1. Check directly connected interfaces in this VRF.
+        if let Some(incoming_iface) = find_iface_for_ip_in_vrf(dev_cfg, vrf_key, target_ip) {
+            return RpfOutcome::DirectlyConnected { incoming_iface };
+        }
+
+        let mcast_vrf = dev_cfg
+            .neutral
+            .multicast()
+            .and_then(|m| m.vrfs.get(vrf_key));
+        let lookup_mode =
+            mcast_vrf.map_or(RpfLookupMode::LongestPrefixAcrossAll, |v| v.rpf_lookup_mode);
+        let ecmp_mode = mcast_vrf.map_or(MulticastEcmpMode::Disabled, |v| v.multipath_mode);
+        let node_ribs = self.packed_ribs.get(node);
+
+        let mut candidates: Vec<RpfCandidate> = Vec::new();
+        let mut extranet_vrfs: Vec<(u8, String)> = Vec::new();
+
+        // 2. Static mroutes (`ip mroute` / `ipv6 mroute`).
+        if lookup_mode != RpfLookupMode::UnicastOnly {
+            if let Some(vcfg) = mcast_vrf {
+                for mr in &vcfg.static_mroutes {
+                    if !ip_in_prefix(target_ip, mr.source_prefix) {
+                        continue;
+                    }
+                    let resolved = if let Some(ref exp_if) = mr.rpf_iface {
+                        Some((exp_if.clone(), mr.rpf_neighbor))
+                    } else if let Some(nh) = mr.rpf_neighbor {
+                        self.resolve_nh(dev_cfg, node_ribs, vrf_key, nh)
+                            .map(|(i, ip, _)| (i, ip))
+                    } else {
+                        None
+                    };
+                    if let Some((incoming_iface, resolved_ip)) = resolved {
+                        candidates.push(self.make_peer_candidate(
+                            node,
+                            incoming_iface,
+                            resolved_ip,
+                            target_ip,
+                            RpfSource::StaticMroute,
+                            mr.source_prefix,
+                            mr.admin_distance,
+                            0,
+                        ));
+                    }
+                }
+            }
+        }
+
+        // 3. MBGP SAFI 2 routes (default VRF).
+        if lookup_mode != RpfLookupMode::UnicastOnly && vrf_key == DEFAULT_VRF {
+            if let Some(mbgp_rib) = self.mbgp_ribs.get(node) {
+                for (&pfx, r) in mbgp_rib {
+                    if !ip_in_prefix(target_ip, pfx) {
+                        continue;
+                    }
+                    let resolved_iface = r.rpf_iface.clone().or_else(|| {
+                        self.resolve_nh(dev_cfg, node_ribs, vrf_key, r.next_hop_ip)
+                            .map(|(i, _, _)| i)
+                    });
+                    if let Some(incoming_iface) = resolved_iface {
+                        candidates.push(RpfCandidate {
+                            incoming_iface,
+                            upstream_node: Some(r.peer_node.clone()),
+                            upstream_ip: Some(r.next_hop_ip),
+                            source: RpfSource::MbgpSafi2,
+                            prefix_len: prefix_len(pfx),
+                            admin_distance: r.admin_distance,
+                            metric: r.as_path_len as u32,
+                        });
+                    }
+                }
+            }
+        }
+
+        // 4. Unicast RIB routes (via unpacked VrfRib, including recursive BGP & NextVrf extranet).
+        if let Some(packed_vrf) = node_ribs.and_then(|m| m.get(vrf_key)) {
+            let rib: VrfRib = packed_vrf.to_vrf_rib(self.route_arena);
+            for (&pfx, routes) in rib.routes() {
+                if !ip_in_prefix(target_ip, pfx) {
+                    continue;
+                }
+                for r in routes {
+                    let (iface_opt, nh_ip) = match &r.next_hop {
+                        RibNextHop::Connected { interface }
+                        | RibNextHop::Interface { interface } => (Some(interface.clone()), None),
+                        RibNextHop::InterfaceAndIp { interface, address } => {
+                            (Some(interface.clone()), Some(*address))
+                        }
+                        RibNextHop::Ip { address } => self
+                            .resolve_nh(dev_cfg, node_ribs, vrf_key, *address)
+                            .map_or((None, None), |(iface, imm_ip, _)| {
+                                (Some(iface), imm_ip.or(Some(*address)))
+                            }),
+                        RibNextHop::NextVrf { vrf: target_vrf } => {
+                            extranet_vrfs.push((prefix_len(pfx), target_vrf.clone()));
+                            (None, None)
+                        }
+                        RibNextHop::Discard => (None, None),
+                    };
+                    if let Some(iface) = iface_opt {
+                        candidates.push(self.make_peer_candidate(
+                            node,
+                            iface,
+                            nh_ip,
+                            target_ip,
+                            RpfSource::UnicastRib,
+                            pfx,
+                            r.admin_distance,
+                            r.metric,
+                        ));
+                    }
+                }
+            }
+        }
+
+        if candidates.is_empty() {
+            // Extranet fallback: follow longest-prefix `NextVrf` leak if present.
+            extranet_vrfs.sort_by_key(|(plen, _)| std::cmp::Reverse(*plen));
+            for (_, next_vrf) in extranet_vrfs {
+                let outcome =
+                    self.resolve_inner(node, &next_vrf, target_ip, group_ip, visited_vrfs);
+                if outcome != RpfOutcome::NoRoute {
+                    return outcome;
+                }
+            }
+            return RpfOutcome::NoRoute;
+        }
+
+        // Rank candidates according to RpfLookupMode.
+        let source_priority = |s: RpfSource| -> u8 {
+            match (lookup_mode, s) {
+                (RpfLookupMode::MbgpFirst, RpfSource::MbgpSafi2)
+                | (
+                    RpfLookupMode::StaticMrouteFirst
+                    | RpfLookupMode::LongestPrefixAcrossAll
+                    | RpfLookupMode::UnicastOnly,
+                    RpfSource::StaticMroute,
+                ) => 0,
+                (RpfLookupMode::MbgpFirst, RpfSource::StaticMroute)
+                | (
+                    RpfLookupMode::StaticMrouteFirst
+                    | RpfLookupMode::LongestPrefixAcrossAll
+                    | RpfLookupMode::UnicastOnly,
+                    RpfSource::MbgpSafi2,
+                ) => 1,
+                (_, RpfSource::UnicastRib) => 2,
+                _ => 3,
+            }
+        };
+
+        let best_key = |c: &RpfCandidate| match lookup_mode {
+            RpfLookupMode::StaticMrouteFirst | RpfLookupMode::MbgpFirst => (
+                source_priority(c.source),
+                std::cmp::Reverse(c.prefix_len),
+                c.admin_distance,
+                c.metric,
+            ),
+            RpfLookupMode::LongestPrefixAcrossAll | RpfLookupMode::UnicastOnly => (
+                u8::from(c.admin_distance == u8::MAX),
+                std::cmp::Reverse(c.prefix_len),
+                c.admin_distance,
+                (u32::from(source_priority(c.source)) << 24) | (c.metric & 0x00ff_ffff),
+            ),
+        };
+
+        let min_key = candidates.iter().map(best_key).min().expect("non-empty");
+        let mut best: Vec<RpfCandidate> = candidates
+            .into_iter()
+            .filter(|c| best_key(c) == min_key)
+            .collect();
+        best.sort_by(|a, b| {
+            a.incoming_iface
+                .cmp(&b.incoming_iface)
+                .then_with(|| a.upstream_ip.cmp(&b.upstream_ip))
+        });
+        best.dedup_by(|a, b| {
+            a.incoming_iface == b.incoming_iface && a.upstream_ip == b.upstream_ip
+        });
+
+        let ecmp_count = best.len();
+        let chosen = if ecmp_count == 1 {
+            best.remove(0)
+        } else {
+            match ecmp_mode {
+                MulticastEcmpMode::Disabled => best
+                    .into_iter()
+                    .max_by(|a, b| {
+                        a.upstream_ip
+                            .cmp(&b.upstream_ip)
+                            .then_with(|| a.incoming_iface.cmp(&b.incoming_iface))
+                    })
+                    .expect("non-empty"),
+                MulticastEcmpMode::SourceHash | MulticastEcmpMode::SourceGroupHash => {
+                    let idx =
+                        (multicast_ecmp_hash(target_ip, group_ip, ecmp_mode) as usize) % ecmp_count;
+                    best.swap_remove(idx)
+                }
+            }
+        };
+
+        // Verify PIM neighbor adjacency capability on the chosen incoming interface.
+        let pim_enabled = dev_cfg
+            .neutral
+            .multicast()
+            .and_then(|m| m.interfaces.get(&chosen.incoming_iface))
+            .is_some_and(|icfg| {
+                let mode = if target_ip.is_ipv6() {
+                    icfg.pim_v6_mode
+                } else {
+                    icfg.pim_mode
+                };
+                mode.is_some_and(PimMode::forms_adjacency)
+            });
+
+        if !pim_enabled {
+            return RpfOutcome::InterfaceNoPim {
+                incoming_iface: chosen.incoming_iface,
+                upstream_node: chosen.upstream_node,
+                source: chosen.source,
+            };
+        }
+
+        RpfOutcome::Resolved {
+            incoming_iface: chosen.incoming_iface,
+            upstream_node: chosen.upstream_node,
+            upstream_ip: chosen.upstream_ip,
+            source: chosen.source,
+            prefix_len: chosen.prefix_len,
+            admin_distance: chosen.admin_distance,
+            ecmp_count,
+        }
+    }
 }
 
 /// Resolves RPF for `(node, vrf, target_ip)` across connected interfaces, static mroutes,
@@ -676,511 +895,80 @@ pub fn resolve_rpf(
     target_ip: IpAddr,
     group_ip: Option<IpAddr>,
 ) -> RpfOutcome {
-    let mut visited_vrfs = BTreeSet::new();
-    resolve_rpf_inner(
+    let ctx = RpfCtx {
         snapshot,
         topology,
         packed_ribs,
         route_arena,
         mbgp_ribs,
-        node,
-        vrf,
-        target_ip,
-        group_ip,
-        &mut visited_vrfs,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-fn resolve_rpf_inner(
-    snapshot: &NetworkSnapshot,
-    topology: &SynthesizedTopology,
-    packed_ribs: &BTreeMap<String, BTreeMap<String, PackedVrfRib>>,
-    route_arena: &RouteArena,
-    mbgp_ribs: &BTreeMap<String, BTreeMap<IpPrefix, MbgpRoute>>,
-    node: &str,
-    vrf: &str,
-    target_ip: IpAddr,
-    group_ip: Option<IpAddr>,
-    visited_vrfs: &mut BTreeSet<String>,
-) -> RpfOutcome {
-    let Some(dev_cfg) = snapshot.devices().get(node) else {
-        return RpfOutcome::NoRoute;
     };
-    let vrf_key = if vrf.is_empty() { DEFAULT_VRF } else { vrf };
-    if !visited_vrfs.insert(vrf_key.to_string()) {
-        return RpfOutcome::NoRoute;
-    }
-
-    // 1. Check directly connected interfaces in this VRF.
-    for (if_name, iface) in &dev_cfg.neutral.interfaces {
-        if !iface.enabled {
-            continue;
-        }
-        let if_vrf = iface.vrf().unwrap_or(DEFAULT_VRF);
-        if if_vrf != vrf_key {
-            continue;
-        }
-        match target_ip {
-            IpAddr::V4(v4) => {
-                if iface
-                    .ipv4_addresses()
-                    .iter()
-                    .any(|p| ip_matches_prefix(IpAddr::V4(v4), IpPrefix::V4(*p)))
-                {
-                    return RpfOutcome::DirectlyConnected {
-                        incoming_iface: if_name.clone(),
-                    };
-                }
-            }
-            IpAddr::V6(v6) => {
-                if iface
-                    .ipv6_addresses()
-                    .iter()
-                    .any(|p| ip_matches_prefix(IpAddr::V6(v6), IpPrefix::V6(*p)))
-                {
-                    return RpfOutcome::DirectlyConnected {
-                        incoming_iface: if_name.clone(),
-                    };
-                }
-            }
-        }
-    }
-
-    let mcast_vrf = dev_cfg
-        .neutral
-        .multicast()
-        .and_then(|m| m.vrfs.get(vrf_key));
-    let lookup_mode =
-        mcast_vrf.map_or(RpfLookupMode::LongestPrefixAcrossAll, |v| v.rpf_lookup_mode);
-    let ecmp_mode = mcast_vrf.map_or(MulticastEcmpMode::Disabled, |v| v.multipath_mode);
-    let node_packed_ribs = packed_ribs.get(node);
-
-    let mut candidates: Vec<RpfCandidate> = Vec::new();
-    let mut extranet_vrfs: Vec<(u8, String)> = Vec::new();
-
-    // 2. Static mroutes (`ip mroute` / `ipv6 mroute`).
-    if lookup_mode != RpfLookupMode::UnicastOnly {
-        if let Some(vcfg) = mcast_vrf {
-            for mr in &vcfg.static_mroutes {
-                if ip_matches_prefix(target_ip, mr.source_prefix) {
-                    let resolved = if let Some(ref exp_if) = mr.rpf_iface {
-                        Some((exp_if.clone(), mr.rpf_neighbor))
-                    } else if let Some(nh) = mr.rpf_neighbor {
-                        let mut vis = BTreeSet::new();
-                        resolve_nh_recursive(
-                            dev_cfg,
-                            node_packed_ribs,
-                            route_arena,
-                            vrf_key,
-                            nh,
-                            0,
-                            &mut vis,
-                        )
-                        .map(|(i, ip, _)| (i, ip))
-                    } else {
-                        None
-                    };
-                    if let Some((incoming_iface, resolved_ip)) = resolved {
-                        let peer_info = find_l3_peer_on_iface(node, &incoming_iface, topology)
-                            .into_iter()
-                            .next();
-                        let upstream_ip = resolved_ip.or_else(|| {
-                            peer_info.as_ref().and_then(|(pn, pif)| {
-                                peer_primary_ip_on_iface(snapshot, pn, pif, target_ip.is_ipv6())
-                            })
-                        });
-                        candidates.push(RpfCandidate {
-                            incoming_iface,
-                            upstream_node: peer_info.map(|(n, _)| n),
-                            upstream_ip,
-                            source: RpfSource::StaticMroute,
-                            prefix_len: prefix_len(mr.source_prefix),
-                            admin_distance: mr.admin_distance,
-                            metric: 0,
-                        });
-                    }
-                }
-            }
-        }
-    }
-
-    // 3. MBGP SAFI 2 routes (default VRF).
-    if lookup_mode != RpfLookupMode::UnicastOnly && vrf_key == DEFAULT_VRF {
-        if let Some(mbgp_rib) = mbgp_ribs.get(node) {
-            for (pfx, r) in mbgp_rib {
-                if ip_matches_prefix(target_ip, *pfx) {
-                    let resolved_iface = r.rpf_iface.clone().or_else(|| {
-                        let mut vis = BTreeSet::new();
-                        resolve_nh_recursive(
-                            dev_cfg,
-                            node_packed_ribs,
-                            route_arena,
-                            vrf_key,
-                            r.next_hop_ip,
-                            0,
-                            &mut vis,
-                        )
-                        .map(|(i, _, _)| i)
-                    });
-                    if let Some(iface) = resolved_iface {
-                        candidates.push(RpfCandidate {
-                            incoming_iface: iface,
-                            upstream_node: Some(r.peer_node.clone()),
-                            upstream_ip: Some(r.next_hop_ip),
-                            source: RpfSource::MbgpSafi2,
-                            prefix_len: prefix_len(*pfx),
-                            admin_distance: r.admin_distance,
-                            metric: r.as_path_len as u32,
-                        });
-                    }
-                }
-            }
-        }
-    }
-
-    // 4. Unicast RIB routes (via unpacked VrfRib, including recursive BGP & NextVrf extranet).
-    if let Some(packed_vrf) = node_packed_ribs.and_then(|m| m.get(vrf_key)) {
-        let rib: VrfRib = packed_vrf.to_vrf_rib(route_arena);
-        for (pfx, routes) in rib.routes() {
-            if ip_matches_prefix(target_ip, *pfx) {
-                for r in routes {
-                    let (iface_opt, nh_ip) = match &r.next_hop {
-                        RibNextHop::Connected { interface }
-                        | RibNextHop::Interface { interface } => (Some(interface.clone()), None),
-                        RibNextHop::InterfaceAndIp { interface, address } => {
-                            (Some(interface.clone()), Some(*address))
-                        }
-                        RibNextHop::Ip { address } => {
-                            let mut vis = BTreeSet::new();
-                            if let Some((iface, imm_ip, _)) = resolve_nh_recursive(
-                                dev_cfg,
-                                node_packed_ribs,
-                                route_arena,
-                                vrf_key,
-                                *address,
-                                0,
-                                &mut vis,
-                            ) {
-                                (Some(iface), imm_ip.or(Some(*address)))
-                            } else {
-                                (None, None)
-                            }
-                        }
-                        RibNextHop::NextVrf { vrf: target_vrf } => {
-                            extranet_vrfs.push((prefix_len(*pfx), target_vrf.clone()));
-                            (None, None)
-                        }
-                        RibNextHop::Discard => (None, None),
-                    };
-                    if let Some(iface) = iface_opt {
-                        let peer_info = find_l3_peer_on_iface(node, &iface, topology)
-                            .into_iter()
-                            .next();
-                        let upstream_ip = nh_ip.or_else(|| {
-                            peer_info.as_ref().and_then(|(pn, pif)| {
-                                peer_primary_ip_on_iface(snapshot, pn, pif, target_ip.is_ipv6())
-                            })
-                        });
-                        candidates.push(RpfCandidate {
-                            incoming_iface: iface,
-                            upstream_node: peer_info.map(|(n, _)| n),
-                            upstream_ip,
-                            source: RpfSource::UnicastRib,
-                            prefix_len: prefix_len(*pfx),
-                            admin_distance: r.admin_distance,
-                            metric: r.metric,
-                        });
-                    }
-                }
-            }
-        }
-    }
-
-    if candidates.is_empty() {
-        // Extranet fallback: follow longest-prefix `NextVrf` leak if present.
-        extranet_vrfs.sort_by_key(|(plen, _)| std::cmp::Reverse(*plen));
-        for (_, next_vrf) in extranet_vrfs {
-            let outcome = resolve_rpf_inner(
-                snapshot,
-                topology,
-                packed_ribs,
-                route_arena,
-                mbgp_ribs,
-                node,
-                &next_vrf,
-                target_ip,
-                group_ip,
-                visited_vrfs,
-            );
-            if outcome != RpfOutcome::NoRoute {
-                return outcome;
-            }
-        }
-        return RpfOutcome::NoRoute;
-    }
-
-    // Rank candidates according to RpfLookupMode.
-    let source_priority = |s: RpfSource| -> u8 {
-        match lookup_mode {
-            RpfLookupMode::MbgpFirst => match s {
-                RpfSource::MbgpSafi2 => 0,
-                RpfSource::StaticMroute => 1,
-                RpfSource::UnicastRib => 2,
-                _ => 3,
-            },
-            RpfLookupMode::StaticMrouteFirst
-            | RpfLookupMode::LongestPrefixAcrossAll
-            | RpfLookupMode::UnicastOnly => match s {
-                RpfSource::StaticMroute => 0,
-                RpfSource::MbgpSafi2 => 1,
-                RpfSource::UnicastRib => 2,
-                _ => 3,
-            },
-        }
-    };
-
-    let best_key = |c: &RpfCandidate| match lookup_mode {
-        RpfLookupMode::StaticMrouteFirst | RpfLookupMode::MbgpFirst => (
-            source_priority(c.source),
-            std::cmp::Reverse(c.prefix_len),
-            c.admin_distance,
-            c.metric,
-        ),
-        RpfLookupMode::LongestPrefixAcrossAll | RpfLookupMode::UnicastOnly => (
-            u8::from(c.admin_distance == u8::MAX),
-            std::cmp::Reverse(c.prefix_len),
-            c.admin_distance,
-            (u32::from(source_priority(c.source)) << 24) | (c.metric & 0x00ff_ffff),
-        ),
-    };
-
-    let min_key = candidates.iter().map(best_key).min().expect("non-empty");
-    let mut best: Vec<RpfCandidate> = candidates
-        .into_iter()
-        .filter(|c| best_key(c) == min_key)
-        .collect();
-    best.sort_by(|a, b| {
-        a.incoming_iface
-            .cmp(&b.incoming_iface)
-            .then_with(|| a.upstream_ip.cmp(&b.upstream_ip))
-    });
-    best.dedup_by(|a, b| a.incoming_iface == b.incoming_iface && a.upstream_ip == b.upstream_ip);
-
-    let ecmp_count = best.len();
-    let chosen = if ecmp_count == 1 {
-        best.remove(0)
-    } else {
-        match ecmp_mode {
-            MulticastEcmpMode::Disabled => {
-                // RFC 7761 §4.1.6: highest PIM neighbor IP wins ties.
-                best.into_iter()
-                    .max_by(|a, b| {
-                        a.upstream_ip
-                            .cmp(&b.upstream_ip)
-                            .then_with(|| a.incoming_iface.cmp(&b.incoming_iface))
-                    })
-                    .expect("non-empty")
-            }
-            MulticastEcmpMode::SourceHash | MulticastEcmpMode::SourceGroupHash => {
-                let idx =
-                    (multicast_ecmp_hash(target_ip, group_ip, ecmp_mode) as usize) % ecmp_count;
-                best.swap_remove(idx)
-            }
-        }
-    };
-
-    // Verify PIM neighbor adjacency capability on the chosen incoming interface
-    // (detects both missing PIM and PimMode::Passive upstream RPF blackholes!).
-    let pim_enabled = dev_cfg
-        .neutral
-        .multicast()
-        .and_then(|m| m.interfaces.get(&chosen.incoming_iface))
-        .is_some_and(|icfg| {
-            if target_ip.is_ipv6() {
-                icfg.pim_v6_mode.is_some_and(PimMode::forms_adjacency)
-            } else {
-                icfg.pim_mode.is_some_and(PimMode::forms_adjacency)
-            }
-        });
-
-    if !pim_enabled {
-        return RpfOutcome::InterfaceNoPim {
-            incoming_iface: chosen.incoming_iface,
-            upstream_node: chosen.upstream_node,
-            source: chosen.source,
-        };
-    }
-
-    RpfOutcome::Resolved {
-        incoming_iface: chosen.incoming_iface,
-        upstream_node: chosen.upstream_node,
-        upstream_ip: chosen.upstream_ip,
-        source: chosen.source,
-        prefix_len: chosen.prefix_len,
-        admin_distance: chosen.admin_distance,
-        ecmp_count,
-    }
-}
-
-fn find_iface_for_ip_in_vrf(
-    dev_cfg: &hier_config_ir::NeutralDeviceConfig,
-    vrf_key: &str,
-    nh: IpAddr,
-) -> Option<String> {
-    for (if_name, iface) in &dev_cfg.neutral.interfaces {
-        if !iface.enabled {
-            continue;
-        }
-        if iface.vrf().unwrap_or(DEFAULT_VRF) != vrf_key {
-            continue;
-        }
-        match nh {
-            IpAddr::V4(v4) => {
-                if iface
-                    .ipv4_addresses()
-                    .iter()
-                    .any(|p| ip_matches_prefix(IpAddr::V4(v4), IpPrefix::V4(*p)))
-                {
-                    return Some(if_name.clone());
-                }
-            }
-            IpAddr::V6(v6) => {
-                if iface
-                    .ipv6_addresses()
-                    .iter()
-                    .any(|p| ip_matches_prefix(IpAddr::V6(v6), IpPrefix::V6(*p)))
-                {
-                    return Some(if_name.clone());
-                }
-            }
-        }
-    }
-    None
-}
-
-/// Ensures `Ipv4Prefix` / `Ipv6Prefix` remain cleanly usable.
-#[allow(dead_code)]
-const fn _keep_prefix_imports() -> (usize, usize) {
-    (size_of::<Ipv4Prefix>(), size_of::<Ipv6Prefix>())
+    ctx.resolve_inner(node, vrf, target_ip, group_ip, &mut BTreeSet::new())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::Dataplane;
+    use crate::multicast::test_helpers::{node, p4, snap, static_route, v4, vrf, vrf_iface};
     use hier_config_ir::{
-        AclAction, BgpProcess, MbgpNeighbor, NeutralConfig, NeutralDeviceConfig, NeutralInterface,
-        NeutralVrf, PrefixList, PrefixListEntry, RoutePolicy, RoutePolicyAction,
-        RoutePolicyStatement, StaticRoute, StaticRouteNextHop,
+        AclAction, BgpProcess, MbgpNeighbor, PrefixList, PrefixListEntry, RoutePolicy,
+        RoutePolicyAction, RoutePolicyStatement, StaticRouteNextHop,
     };
 
-    fn v4(a: u8, b: u8, c: u8, d: u8) -> IpAddr {
-        IpAddr::V4(Ipv4Addr::new(a, b, c, d))
-    }
-
-    fn p4(a: u8, b: u8, c: u8, d: u8, plen: u8) -> Ipv4Prefix {
-        Ipv4Prefix::new(Ipv4Addr::new(a, b, c, d), plen).expect("valid")
-    }
-
-    fn iface(name: &str, ip: Ipv4Prefix) -> NeutralInterface {
-        let mut i = NeutralInterface::new(name);
-        i.l3_mut().ipv4_addresses.push(ip);
-        i
-    }
-
-    #[test]
-    fn recursive_loopback_nexthop_and_passive_pim_rpf_resolution() {
-        let mut r1 = NeutralConfig::new();
-        r1.system.hostname = Some("r1".into());
-        r1.interfaces
-            .insert("Ethernet1".into(), iface("Ethernet1", p4(10, 0, 12, 1, 30)));
-        // Route to source 192.168.50.0/24 points to indirect loopback 10.255.0.2,
-        // which recursively resolves via connected next-hop 10.0.12.2 on Ethernet1.
-        r1.routing.static_routes.push(StaticRoute {
-            vrf: DEFAULT_VRF.into(),
-            prefix: IpPrefix::V4(p4(10, 255, 0, 2, 32)),
-            next_hop: StaticRouteNextHop::Ip {
-                address: v4(10, 0, 12, 2),
-            },
-            admin_distance: Some(1),
-            tag: None,
-            track_id: None,
-            as_path: Vec::new(),
-            color: None,
-            color2: None,
-            no_resolve: false,
-        });
-        r1.routing.static_routes.push(StaticRoute {
-            vrf: DEFAULT_VRF.into(),
-            prefix: IpPrefix::V4(p4(192, 168, 50, 0, 24)),
-            next_hop: StaticRouteNextHop::Ip {
-                address: v4(10, 255, 0, 2),
-            },
-            admin_distance: Some(200),
-            tag: None,
-            track_id: None,
-            as_path: Vec::new(),
-            color: None,
-            color2: None,
-            no_resolve: false,
-        });
-        r1.multicast_mut().default_vrf_mut().enabled = true;
-        r1.multicast_mut().interface_mut("Ethernet1").pim_mode = Some(PimMode::Passive);
-
-        let mut r2 = NeutralConfig::new();
-        r2.system.hostname = Some("r2".into());
-        r2.interfaces
-            .insert("Ethernet1".into(), iface("Ethernet1", p4(10, 0, 12, 2, 30)));
-        r2.interfaces.insert(
-            "Loopback0".into(),
-            iface("Loopback0", p4(10, 255, 0, 2, 32)),
-        );
-
-        let mut snap = NetworkSnapshot::new();
-        snap.insert_devices([
-            ("r1".into(), NeutralDeviceConfig::from_model(r1.clone())),
-            ("r2".into(), NeutralDeviceConfig::from_model(r2.clone())),
-        ]);
-        let dp = Dataplane::from_snapshot(&snap);
-
-        // Passive PIM must fail upstream RPF neighbor check (`InterfaceNoPim`).
-        let passive_out = resolve_rpf(
+    fn rpf_of(dp: &Dataplane, dev: &str, vrf_name: &str, target: IpAddr) -> RpfOutcome {
+        resolve_rpf(
             dp.snapshot(),
             dp.topology(),
             dp.packed_ribs(),
             dp.route_arena(),
             &dp.multicast().mbgp_ribs,
-            "r1",
-            DEFAULT_VRF,
-            v4(192, 168, 50, 10),
+            dev,
+            vrf_name,
+            target,
             None,
-        );
-        assert!(
-            matches!(passive_out, RpfOutcome::InterfaceNoPim { ref incoming_iface, .. } if incoming_iface == "Ethernet1")
+        )
+    }
+
+    #[test]
+    fn recursive_loopback_nexthop_and_passive_pim_rpf_resolution() {
+        let mut r1 = node("r1", &[("Ethernet1", p4(10, 0, 12, 1, 30))]);
+        r1.routing.static_routes.push(static_route(
+            DEFAULT_VRF,
+            p4(10, 255, 0, 2, 32),
+            StaticRouteNextHop::Ip {
+                address: v4(10, 0, 12, 2),
+            },
+            1,
+        ));
+        r1.routing.static_routes.push(static_route(
+            DEFAULT_VRF,
+            p4(192, 168, 50, 0, 24),
+            StaticRouteNextHop::Ip {
+                address: v4(10, 255, 0, 2),
+            },
+            200,
+        ));
+        r1.multicast_mut().default_vrf_mut().enabled = true;
+        r1.multicast_mut().interface_mut("Ethernet1").pim_mode = Some(PimMode::Passive);
+
+        let r2 = node(
+            "r2",
+            &[
+                ("Ethernet1", p4(10, 0, 12, 2, 30)),
+                ("Loopback0", p4(10, 255, 0, 2, 32)),
+            ],
         );
 
-        // Switching Ethernet1 to Sparse resolves the recursive next-hop cleanly!
-        r1.multicast_mut().interface_mut("Ethernet1").pim_mode = Some(PimMode::Sparse);
-        let mut snap2 = NetworkSnapshot::new();
-        snap2.insert_devices([
-            ("r1".into(), NeutralDeviceConfig::from_model(r1)),
-            ("r2".into(), NeutralDeviceConfig::from_model(r2)),
-        ]);
-        let dp2 = Dataplane::from_snapshot(&snap2);
-        let ok_out = resolve_rpf(
-            dp2.snapshot(),
-            dp2.topology(),
-            dp2.packed_ribs(),
-            dp2.route_arena(),
-            &dp2.multicast().mbgp_ribs,
-            "r1",
-            DEFAULT_VRF,
-            v4(192, 168, 50, 10),
-            None,
-        );
+        let dp = Dataplane::from_snapshot(&snap([("r1", r1.clone()), ("r2", r2.clone())]));
         assert!(matches!(
-            ok_out,
+            rpf_of(&dp, "r1", DEFAULT_VRF, v4(192, 168, 50, 10)),
+            RpfOutcome::InterfaceNoPim { ref incoming_iface, .. } if incoming_iface == "Ethernet1"
+        ));
+
+        r1.multicast_mut().interface_mut("Ethernet1").pim_mode = Some(PimMode::Sparse);
+        let dp2 = Dataplane::from_snapshot(&snap([("r1", r1), ("r2", r2)]));
+        assert!(matches!(
+            rpf_of(&dp2, "r1", DEFAULT_VRF, v4(192, 168, 50, 10)),
             RpfOutcome::Resolved {
                 ref incoming_iface,
                 upstream_node: Some(ref up),
@@ -1191,54 +979,23 @@ mod tests {
 
     #[test]
     fn extranet_next_vrf_leaked_route_and_mbgp_policy_work() {
-        let mut r1 = NeutralConfig::new();
-        r1.system.hostname = Some("r1".into());
+        let mut r1 = node("r1", &[("Ethernet1", p4(10, 0, 12, 1, 30))]);
         r1.routing.bgp_processes.push(BgpProcess::new(65001));
-        r1.vrfs.insert(
-            "RX_VRF".into(),
-            NeutralVrf {
-                name: "RX_VRF".into(),
-                description: None,
-                route_distinguisher: None,
-                import_route_targets: BTreeSet::new(),
-                export_route_targets: BTreeSet::new(),
-                max_ecmp_paths: None,
-                leak_policy: None,
-            },
+        for vn in ["RX_VRF", "SRC_VRF"] {
+            r1.vrfs.insert(vn.into(), vrf(vn, None, None));
+        }
+        r1.interfaces.insert(
+            "Ethernet0".into(),
+            vrf_iface("Ethernet0", p4(172, 16, 1, 1, 24), "SRC_VRF"),
         );
-        r1.vrfs.insert(
-            "SRC_VRF".into(),
-            NeutralVrf {
-                name: "SRC_VRF".into(),
-                description: None,
-                route_distinguisher: None,
-                import_route_targets: BTreeSet::new(),
-                export_route_targets: BTreeSet::new(),
-                max_ecmp_paths: None,
-                leak_policy: None,
-            },
-        );
-        let mut src_if = iface("Ethernet0", p4(172, 16, 1, 1, 24));
-        src_if.l3_mut().vrf = Some("SRC_VRF".into());
-        r1.interfaces.insert("Ethernet0".into(), src_if);
-        r1.interfaces
-            .insert("Ethernet1".into(), iface("Ethernet1", p4(10, 0, 12, 1, 30)));
-        // Leak 172.16.1.0/24 from RX_VRF -> SRC_VRF via NextVrf static route.
-        r1.routing.static_routes.push(StaticRoute {
-            vrf: "RX_VRF".into(),
-            prefix: IpPrefix::V4(p4(172, 16, 1, 0, 24)),
-            next_hop: StaticRouteNextHop::NextVrf {
+        r1.routing.static_routes.push(static_route(
+            "RX_VRF",
+            p4(172, 16, 1, 0, 24),
+            StaticRouteNextHop::NextVrf {
                 vrf: "SRC_VRF".into(),
             },
-            admin_distance: Some(1),
-            tag: None,
-            track_id: None,
-            as_path: Vec::new(),
-            color: None,
-            color2: None,
-            no_resolve: false,
-        });
-        // Add route-policy DENY_BAD denying 198.51.100.0/24 on MBGP inbound.
+            1,
+        ));
         r1.policy_mut().prefix_lists.insert(
             "BAD_PFX".into(),
             PrefixList {
@@ -1278,42 +1035,20 @@ mod tests {
             password: None,
         });
 
-        let mut r2 = NeutralConfig::new();
-        r2.system.hostname = Some("r2".into());
+        let mut r2 = node("r2", &[("Ethernet1", p4(10, 0, 12, 2, 30))]);
         r2.routing.bgp_processes.push(BgpProcess::new(65002));
-        r2.interfaces
-            .insert("Ethernet1".into(), iface("Ethernet1", p4(10, 0, 12, 2, 30)));
-        let m2 = r2.multicast_mut();
-        m2.mbgp_mut().networks_v4.push(p4(198, 51, 100, 0, 24));
-        m2.mbgp_mut().networks_v4.push(p4(203, 0, 113, 0, 24));
+        r2.multicast_mut()
+            .mbgp_mut()
+            .networks_v4
+            .extend([p4(198, 51, 100, 0, 24), p4(203, 0, 113, 0, 24)]);
 
-        let mut snap = NetworkSnapshot::new();
-        snap.insert_devices([
-            ("r1".into(), NeutralDeviceConfig::from_model(r1)),
-            ("r2".into(), NeutralDeviceConfig::from_model(r2)),
-        ]);
-        let dp = Dataplane::from_snapshot(&snap);
-
-        // Extranet RPF in RX_VRF resolves to Ethernet0 in SRC_VRF!
-        let extra = resolve_rpf(
-            dp.snapshot(),
-            dp.topology(),
-            dp.packed_ribs(),
-            dp.route_arena(),
-            &dp.multicast().mbgp_ribs,
-            "r1",
-            "RX_VRF",
-            v4(172, 16, 1, 55),
-            None,
-        );
+        let dp = Dataplane::from_snapshot(&snap([("r1", r1), ("r2", r2)]));
         assert_eq!(
-            extra,
+            rpf_of(&dp, "r1", "RX_VRF", v4(172, 16, 1, 55)),
             RpfOutcome::DirectlyConnected {
                 incoming_iface: "Ethernet0".into()
             }
         );
-
-        // MBGP route-policy denied 198.51.100.0/24 and permitted 203.0.113.0/24!
         let r1_mbgp = dp.multicast().mbgp_ribs.get("r1").expect("r1 mbgp rib");
         assert!(!r1_mbgp.contains_key(&IpPrefix::V4(p4(198, 51, 100, 0, 24))));
         assert!(r1_mbgp.contains_key(&IpPrefix::V4(p4(203, 0, 113, 0, 24))));

@@ -23,8 +23,7 @@ use crate::evpn::resolve_remote_vtep_vrf;
 use crate::fib::FibAction;
 use crate::firewall::{
     CbacSessionEntry, FirewallSessionTable, L7FlowContext, NatSessionEntry, build_return_flow,
-    evaluate_zone_pair_with_context, evaluate_zone_transition_with_context,
-    interface_security_zone, resolve_local_accept_zone,
+    evaluate_zone_pair_with_context, interface_security_zone, resolve_local_accept_zone,
 };
 use crate::header_space::{Flow, TcpFlags};
 use crate::linux_tc::{
@@ -239,43 +238,37 @@ fn append_static_arp_neighbor_peers(
     target_ip: IpAddr,
     peers: &mut Vec<NodeInterface>,
 ) {
-    if let Some(host) = snapshot.host(&nbr.node) {
-        let owns = match target_ip {
-            IpAddr::V4(v4) => host.ipv4_addresses.iter().any(|p| p.addr() == v4),
-            IpAddr::V6(v6) => host.ipv6_addresses.iter().any(|p| p.addr() == v6),
+    let mut push_unique = |iface: &str| {
+        let ep = NodeInterface::new(nbr.node.clone(), iface.to_string());
+        if !peers.contains(&ep) {
+            peers.push(ep);
+        }
+    };
+    let owns_in =
+        |v4s: &[hier_config_ir::Ipv4Prefix], v6s: &[hier_config_ir::Ipv6Prefix]| match target_ip {
+            IpAddr::V4(v4) => v4s.iter().any(|p| p.addr() == v4),
+            IpAddr::V6(v6) => v6s.iter().any(|p| p.addr() == v6),
         };
-        if host.enabled && host.interface == nbr.interface && owns {
-            let peer_endpoint = NodeInterface::new(nbr.node.clone(), nbr.interface.clone());
-            if !peers.contains(&peer_endpoint) {
-                peers.push(peer_endpoint);
-            }
+    if let Some(host) = snapshot.host(&nbr.node) {
+        if host.enabled
+            && host.interface == nbr.interface
+            && owns_in(&host.ipv4_addresses, &host.ipv6_addresses)
+        {
+            push_unique(&nbr.interface);
         }
         return;
     }
     let Some(rem_dev) = snapshot.device(&nbr.node) else {
         return;
     };
-    for rem_if in rem_dev.neutral.interfaces.values() {
-        if !rem_if.enabled {
-            continue;
-        }
+    for rem_if in rem_dev.neutral.interfaces.values().filter(|i| i.enabled) {
         let same_port = rem_if.name == nbr.interface
             || rem_if
                 .name
                 .strip_prefix(&nbr.interface)
                 .is_some_and(|rest| rest.starts_with('.'));
-        if !same_port {
-            continue;
-        }
-        let owns = match target_ip {
-            IpAddr::V4(v4) => rem_if.ipv4_addresses().iter().any(|p| p.addr() == v4),
-            IpAddr::V6(v6) => rem_if.ipv6_addresses().iter().any(|p| p.addr() == v6),
-        };
-        if owns {
-            let peer_endpoint = NodeInterface::new(nbr.node.clone(), rem_if.name.clone());
-            if !peers.contains(&peer_endpoint) {
-                peers.push(peer_endpoint);
-            }
+        if same_port && owns_in(rem_if.ipv4_addresses(), rem_if.ipv6_addresses()) {
+            push_unique(&rem_if.name);
         }
     }
 }
@@ -299,39 +292,24 @@ pub(crate) fn resolve_static_arp_target(
         .iter()
         .find(|e| e.ip == target_ip)?;
 
-    let mut candidate_ports: Vec<&str> = Vec::new();
-    let out_iface = if let Some(ref l2_if) = entry.l2_interface {
-        if device
-            .neutral
-            .interfaces
-            .get(l2_if)
-            .is_some_and(|i| !i.enabled)
-        {
-            return None;
-        }
-        if let Some((base, _)) = l2_if.split_once('.') {
-            if device
+    let out_name = entry.l2_interface.as_deref().unwrap_or(iface_name);
+    let mut candidate_ports = vec![out_name];
+    if let Some((base, _)) = out_name.split_once('.') {
+        candidate_ports.push(base);
+    }
+    if entry.l2_interface.is_some()
+        && candidate_ports.iter().any(|p| {
+            device
                 .neutral
                 .interfaces
-                .get(base)
+                .get(*p)
                 .is_some_and(|i| !i.enabled)
-            {
-                return None;
-            }
-            candidate_ports.push(l2_if.as_str());
-            candidate_ports.push(base);
-        } else {
-            candidate_ports.push(l2_if.as_str());
-        }
-        l2_if.clone()
-    } else {
-        candidate_ports.push(iface_name);
-        if let Some((base, _)) = iface_name.split_once('.') {
-            candidate_ports.push(base);
-        }
-        iface_name.to_string()
-    };
+        })
+    {
+        return None;
+    }
 
+    let out_iface = out_name.to_string();
     let peers = collect_static_arp_l1_peers(dataplane, node, &candidate_ports, target_ip);
     if peers.is_empty() {
         Some(StaticArpResolution::Deliver {
@@ -790,7 +768,7 @@ impl<'a> TracerouteEngine<'a> {
     #[must_use]
     pub fn infer_source_ip(&self, start: &StartLocation, dst_ip: IpAddr) -> Option<IpAddr> {
         let is_v6 = dst_ip.is_ipv6();
-        let (node, vrf, start_iface) = self.resolve_start(start)?;
+        let (node, vrf, start_iface) = resolve_start_location(self.dataplane, start)?;
 
         if let Some(host) = self.dataplane.snapshot().host(&node) {
             return if is_v6 {
@@ -863,12 +841,11 @@ impl<'a> TracerouteEngine<'a> {
             let mut next_vrf_candidate: Option<String> = None;
             for action in actions {
                 match action {
-                    FibAction::Forward { egress_iface, .. } => {
-                        if let Some(ip) = iface_primary_ip(egress_iface) {
-                            return Some(ip);
-                        }
+                    FibAction::Forward {
+                        egress_iface: iface,
+                        ..
                     }
-                    FibAction::DeliverToSubnet { iface } => {
+                    | FibAction::DeliverToSubnet { iface } => {
                         if let Some(ip) = iface_primary_ip(iface) {
                             return Some(ip);
                         }
@@ -1100,16 +1077,14 @@ impl<'a> TracerouteEngine<'a> {
             srh_sids: carriers.get(1..).unwrap_or(&[]).to_vec(),
             behavior: "H.Encaps.Red".to_string(),
         });
-        start_steps.push(TraceHopStep::Transmitted {
+        push_transmitted_hop(
+            &mut hops,
+            start_node.to_string(),
+            start_vrf,
+            start_steps,
             egress_iface,
-            next_hop_node: next_node.clone(),
-            next_hop_iface: String::new(),
-        });
-        hops.push(TraceHop {
-            node: start_node.to_string(),
-            vrf: start_vrf.to_string(),
-            steps: start_steps,
-        });
+            next_node.clone(),
+        );
 
         let mut cur_node = next_node;
         let mut visited = BTreeSet::new();
@@ -1147,18 +1122,45 @@ impl<'a> TracerouteEngine<'a> {
                             hops, cur_node, target_vrf, steps, flow, true,
                         );
                     }
-                    hier_config_ir::Srv6Behavior::UN | hier_config_ir::Srv6Behavior::End => {
-                        let next_da =
+                    hier_config_ir::Srv6Behavior::UN
+                    | hier_config_ir::Srv6Behavior::End
+                    | hier_config_ir::Srv6Behavior::UA
+                    | hier_config_ir::Srv6Behavior::EndX => {
+                        let is_adj = matches!(
+                            sid_entry.behavior,
+                            hier_config_ir::Srv6Behavior::UA | hier_config_ir::Srv6Behavior::EndX
+                        );
+                        let advanced =
                             advance_srv6_da(cur_da, sid_entry.format, &carriers, &mut carrier_idx);
                         let sl = u8::try_from(carriers.len().saturating_sub(carrier_idx + 1))
                             .unwrap_or(0);
                         steps.push(TraceHopStep::Srv6SidExecuted {
                             sid: cur_da,
                             behavior: sid_entry.behavior,
-                            next_dst: next_da,
+                            next_dst: if is_adj {
+                                Some(advanced.unwrap_or(cur_da))
+                            } else {
+                                advanced
+                            },
                             segments_left: sl,
                         });
-                        if let Some(nda) = next_da {
+                        if is_adj {
+                            let Some(ref next) = sid_entry.next_hop_node else {
+                                return single_trace(FlowDisposition::InsufficientInfo, hops);
+                            };
+                            push_transmitted_hop(
+                                &mut hops,
+                                cur_node,
+                                "default",
+                                steps,
+                                sid_entry.egress_iface.clone().unwrap_or_default(),
+                                next.clone(),
+                            );
+                            cur_da = advanced.unwrap_or(cur_da);
+                            cur_node = next.clone();
+                            continue;
+                        }
+                        if let Some(nda) = advanced {
                             cur_da = nda;
                             hops.push(TraceHop {
                                 node: cur_node.clone(),
@@ -1178,35 +1180,6 @@ impl<'a> TracerouteEngine<'a> {
                             FlowDisposition::Accepted,
                         );
                     }
-                    hier_config_ir::Srv6Behavior::UA | hier_config_ir::Srv6Behavior::EndX => {
-                        let next_da =
-                            advance_srv6_da(cur_da, sid_entry.format, &carriers, &mut carrier_idx)
-                                .unwrap_or(cur_da);
-                        let sl = u8::try_from(carriers.len().saturating_sub(carrier_idx + 1))
-                            .unwrap_or(0);
-                        steps.push(TraceHopStep::Srv6SidExecuted {
-                            sid: cur_da,
-                            behavior: sid_entry.behavior,
-                            next_dst: Some(next_da),
-                            segments_left: sl,
-                        });
-                        let Some(ref next) = sid_entry.next_hop_node else {
-                            return single_trace(FlowDisposition::InsufficientInfo, hops);
-                        };
-                        steps.push(TraceHopStep::Transmitted {
-                            egress_iface: sid_entry.egress_iface.clone().unwrap_or_default(),
-                            next_hop_node: next.clone(),
-                            next_hop_iface: String::new(),
-                        });
-                        hops.push(TraceHop {
-                            node: cur_node,
-                            vrf: "default".to_string(),
-                            steps,
-                        });
-                        cur_da = next_da;
-                        cur_node = next.clone();
-                        continue;
-                    }
                     _ => {}
                 }
             }
@@ -1221,16 +1194,14 @@ impl<'a> TracerouteEngine<'a> {
                     FlowDisposition::NoRoute,
                 );
             };
-            steps.push(TraceHopStep::Transmitted {
-                egress_iface: route.egress_iface.clone(),
-                next_hop_node: route.next_hop_node.clone(),
-                next_hop_iface: String::new(),
-            });
-            hops.push(TraceHop {
-                node: cur_node,
-                vrf: "default".to_string(),
+            push_transmitted_hop(
+                &mut hops,
+                cur_node,
+                "default",
                 steps,
-            });
+                route.egress_iface.clone(),
+                route.next_hop_node.clone(),
+            );
             cur_node = route.next_hop_node.clone();
         }
 
@@ -1286,7 +1257,7 @@ impl<'a> TracerouteEngine<'a> {
         };
         let cur_next = chosen_action.next_hop_node().map(str::to_string);
 
-        match chosen_action {
+        let start_egress = match chosen_action {
             crate::mpls::NhlfeAction::Push {
                 labels,
                 egress_iface,
@@ -1297,27 +1268,28 @@ impl<'a> TracerouteEngine<'a> {
                     protocol: ftn.protocol,
                     fec: format!("{}", ftn.prefix),
                 });
-                start_steps.push(TraceHopStep::Transmitted {
-                    egress_iface: egress_iface.clone(),
-                    next_hop_node: cur_next.clone().unwrap_or_default(),
-                    next_hop_iface: String::new(),
-                });
                 stack.extend(labels.iter().rev().copied());
+                Some(egress_iface.clone())
             }
-            crate::mpls::NhlfeAction::PopForward { egress_iface, .. } => {
-                start_steps.push(TraceHopStep::Transmitted {
-                    egress_iface: egress_iface.clone(),
-                    next_hop_node: cur_next.clone().unwrap_or_default(),
-                    next_hop_iface: String::new(),
-                });
-            }
-            _ => {}
+            crate::mpls::NhlfeAction::PopForward { egress_iface, .. } => Some(egress_iface.clone()),
+            _ => None,
+        };
+        if let Some(eg) = start_egress {
+            push_transmitted_hop(
+                &mut hops,
+                start_node.to_string(),
+                start_vrf,
+                start_steps,
+                eg,
+                cur_next.clone().unwrap_or_default(),
+            );
+        } else {
+            hops.push(TraceHop {
+                node: start_node.to_string(),
+                vrf: start_vrf.to_string(),
+                steps: start_steps,
+            });
         }
-        hops.push(TraceHop {
-            node: start_node.to_string(),
-            vrf: start_vrf.to_string(),
-            steps: start_steps,
-        });
 
         let Some(mut cur_node) = cur_next else {
             return single_trace(FlowDisposition::InsufficientInfo, hops);
@@ -1409,6 +1381,12 @@ impl<'a> TracerouteEngine<'a> {
                     egress_iface,
                     next_hop_node,
                     ..
+                }
+                | crate::mpls::NhlfeAction::SwapAndPush {
+                    swap_label: out_label,
+                    egress_iface,
+                    next_hop_node,
+                    ..
                 } => {
                     steps.push(TraceHopStep::MplsLabelSwapped {
                         in_label: top_label,
@@ -1416,27 +1394,14 @@ impl<'a> TracerouteEngine<'a> {
                         protocol: lfib_entry.protocol,
                     });
                     stack.push(*out_label);
-                    (egress_iface.as_str(), next_hop_node)
-                }
-                crate::mpls::NhlfeAction::SwapAndPush {
-                    swap_label,
-                    push_labels,
-                    egress_iface,
-                    next_hop_node,
-                    ..
-                } => {
-                    steps.push(TraceHopStep::MplsLabelSwapped {
-                        in_label: top_label,
-                        out_label: *swap_label,
-                        protocol: lfib_entry.protocol,
-                    });
-                    steps.push(TraceHopStep::MplsLabelPushed {
-                        labels: push_labels.clone(),
-                        protocol: lfib_entry.protocol,
-                        fec: lfib_entry.fec.clone(),
-                    });
-                    stack.push(*swap_label);
-                    stack.extend(push_labels.iter().rev().copied());
+                    if let crate::mpls::NhlfeAction::SwapAndPush { push_labels, .. } = act {
+                        steps.push(TraceHopStep::MplsLabelPushed {
+                            labels: push_labels.clone(),
+                            protocol: lfib_entry.protocol,
+                            fec: lfib_entry.fec.clone(),
+                        });
+                        stack.extend(push_labels.iter().rev().copied());
+                    }
                     (egress_iface.as_str(), next_hop_node)
                 }
                 crate::mpls::NhlfeAction::Push {
@@ -1455,16 +1420,14 @@ impl<'a> TracerouteEngine<'a> {
                 }
             };
 
-            steps.push(TraceHopStep::Transmitted {
-                egress_iface: egress_iface.to_string(),
-                next_hop_node: next_hop_node.clone().unwrap_or_default(),
-                next_hop_iface: String::new(),
-            });
-            hops.push(TraceHop {
-                node: cur_node,
-                vrf: "default".to_string(),
+            push_transmitted_hop(
+                &mut hops,
+                cur_node,
+                "default",
                 steps,
-            });
+                egress_iface.to_string(),
+                next_hop_node.clone().unwrap_or_default(),
+            );
             let Some(next) = next_hop_node else {
                 return single_trace(FlowDisposition::InsufficientInfo, hops);
             };
@@ -1549,7 +1512,7 @@ impl<'a> TracerouteEngine<'a> {
         if flow.src_ip.is_ipv6() != flow.dst_ip.is_ipv6() {
             return single_trace(FlowDisposition::InsufficientInfo, Vec::new());
         }
-        let Some((node, vrf, ingress_iface)) = self.resolve_start(start) else {
+        let Some((node, vrf, ingress_iface)) = resolve_start_location(self.dataplane, start) else {
             return single_trace(FlowDisposition::InsufficientInfo, Vec::new());
         };
         let mut ctx = TraceCtx {
@@ -1558,316 +1521,198 @@ impl<'a> TracerouteEngine<'a> {
             results: Vec::new(),
             sessions,
         };
-        self.visit_hop(
-            &node,
-            &vrf,
-            ingress_iface.as_deref(),
+        let hop = HopState {
+            node: &node,
+            vrf: &vrf,
+            ingress_iface: ingress_iface.as_deref(),
             flow,
             meta,
-            0,
-            &mut ctx,
-        );
+            depth: 0,
+        };
+        self.visit_hop(hop, &mut ctx);
         ctx.results
     }
 
-    fn resolve_start(&self, start: &StartLocation) -> Option<(String, String, Option<String>)> {
-        resolve_start_location(self.dataplane, start)
-    }
-
-    fn interface_vrf(&self, node: &str, interface: &str) -> Option<String> {
-        lookup_interface_vrf(self.dataplane, node, interface)
-    }
-
-    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
-    fn visit_hop(
-        &self,
-        node: &str,
-        vrf: &str,
-        ingress_iface: Option<&str>,
-        mut flow: Flow,
-        mut meta: PacketMeta,
-        depth: usize,
-        ctx: &mut TraceCtx<'_>,
-    ) {
+    #[allow(clippy::too_many_lines)]
+    fn visit_hop(&self, mut hop: HopState<'_>, ctx: &mut TraceCtx<'_>) {
         let key: VisitKey = (
-            node.to_string(),
-            vrf.to_string(),
-            ingress_iface.map(ToString::to_string),
+            hop.node.to_string(),
+            hop.vrf.to_string(),
+            hop.ingress_iface.map(ToString::to_string),
         );
-        if depth >= self.max_hops || ctx.visited.contains(&key) {
-            ctx.push_terminal(
-                node,
-                vrf,
-                vec![TraceHopStep::LoopDetected],
-                FlowDisposition::Loop,
-            );
+        if hop.depth >= self.max_hops || ctx.visited.contains(&key) {
+            ctx.push_hop(hop, vec![TraceHopStep::LoopDetected], FlowDisposition::Loop);
             return;
         }
 
         let mut steps = Vec::new();
-        if let Some(iface) = ingress_iface {
+        if let Some(iface) = hop.ingress_iface {
             steps.push(TraceHopStep::EnteredInterface {
                 interface: iface.to_string(),
             });
 
             // Linux `tc` ingress filters run before netfilter/ACL/routing.
-            if let Some(device) = self.dataplane.snapshot().device(node)
-                && device
-                    .vendor_ext
-                    .as_deref()
-                    .is_some_and(|ve| !ve.data().linux_tc.filters.is_empty())
-            {
-                let tc_res = eval_tc_filters(device, iface, TcDirection::Ingress, flow, meta);
-                record_tc_nat_steps(&tc_res.nat_transforms, "ingress", iface, &mut steps);
-                flow = tc_res.flow;
-                meta = tc_res.meta;
-                if tc_res.dropped {
-                    steps.push(TraceHopStep::TcDropped {
-                        interface: iface.to_string(),
-                        direction: TcDirection::Ingress,
-                        priority: tc_res.drop_priority.unwrap_or(0),
-                    });
-                    ctx.push_terminal(node, vrf, steps, FlowDisposition::DeniedIn);
+            match self.apply_tc(&mut hop, iface, TcDirection::Ingress, &mut steps) {
+                TcOutcome::Dropped => {
+                    ctx.push_hop(hop, steps, FlowDisposition::DeniedIn);
                     return;
                 }
-                if let Some(target_iface) = tc_res.redirect_iface {
-                    steps.push(TraceHopStep::TcRedirected {
-                        from_iface: iface.to_string(),
-                        target_iface: target_iface.clone(),
-                    });
+                TcOutcome::Continue(Some(target_iface)) => {
                     ctx.visited.insert(key.clone());
-                    self.handle_forward(
-                        node,
-                        vrf,
-                        ingress_iface,
-                        &target_iface,
-                        None,
-                        flow,
-                        meta,
-                        depth,
-                        steps,
-                        ctx,
-                    );
+                    self.handle_forward(hop, &target_iface, None, steps, ctx);
                     ctx.visited.remove(&key);
                     return;
                 }
+                TcOutcome::Continue(None) => {}
             }
 
-            meta = self.apply_linux_mangle(node, Some(iface), flow, meta);
+            hop.meta = self.apply_linux_mangle(hop);
 
-            if !self.check_urpf(node, vrf, iface, flow, &mut steps) {
-                ctx.push_terminal(node, vrf, steps, FlowDisposition::DeniedIn);
+            if !self.check_urpf(hop.node, hop.vrf, iface, hop.flow, &mut steps)
+                || !self.check_interface_acl(
+                    &mut hop,
+                    iface,
+                    true,
+                    ctx.sessions.as_deref(),
+                    &mut steps,
+                )
+            {
+                ctx.push_hop(hop, steps, FlowDisposition::DeniedIn);
                 return;
             }
 
-            if !self.check_interface_acl(
-                node,
+            self.record_cbac_session(
+                hop.node,
                 iface,
-                true,
-                flow,
-                &mut meta,
-                ctx.sessions.as_deref(),
-                &mut steps,
-            ) {
-                ctx.push_terminal(node, vrf, steps, FlowDisposition::DeniedIn);
-                return;
-            }
-
-            self.record_cbac_session(node, iface, false, flow, ctx.sessions.as_deref_mut());
+                false,
+                hop.flow,
+                ctx.sessions.as_deref_mut(),
+            );
         } else {
-            meta = self.apply_linux_mangle(node, None, flow, meta);
+            hop.meta = self.apply_linux_mangle(hop);
         }
 
-        let pre_dnat_flow = flow;
-        let flow = self.apply_nat_step(
-            node,
-            vrf,
-            ingress_iface,
+        let pre_dnat_flow = hop.flow;
+        hop.flow = self.apply_nat_step(
+            hop,
+            hop.ingress_iface,
             NatDirection::Destination,
-            flow,
             ctx.sessions.as_deref_mut(),
             &mut steps,
         );
-        meta.pre_dnat_flow = (flow != pre_dnat_flow).then_some(pre_dnat_flow);
-        if let Some(iface) = ingress_iface
-            && flow != pre_dnat_flow
+        hop.meta.pre_dnat_flow = (hop.flow != pre_dnat_flow).then_some(pre_dnat_flow);
+        if let Some(iface) = hop.ingress_iface
+            && hop.flow != pre_dnat_flow
         {
-            self.record_cbac_session(node, iface, false, flow, ctx.sessions.as_deref_mut());
+            self.record_cbac_session(
+                hop.node,
+                iface,
+                false,
+                hop.flow,
+                ctx.sessions.as_deref_mut(),
+            );
         }
 
         ctx.visited.insert(key.clone());
+        self.route_after_dnat(hop, steps, ctx);
+        ctx.visited.remove(&key);
+    }
 
-        if let Some(iface) = ingress_iface
-            && let Some(pbr_action) = eval_concrete_pbr(self.dataplane, node, vrf, iface, flow)
+    fn route_after_dnat(
+        &self,
+        hop: HopState<'_>,
+        mut steps: Vec<TraceHopStep>,
+        ctx: &mut TraceCtx<'_>,
+    ) {
+        if let Some(iface) = hop.ingress_iface
+            && let Some(pbr_action) =
+                eval_concrete_pbr(self.dataplane, hop.node, hop.vrf, iface, hop.flow)
         {
-            self.execute_pbr_action(
-                node,
-                vrf,
-                ingress_iface,
-                &pbr_action,
-                flow,
-                meta,
-                depth,
-                &steps,
-                ctx,
-            );
-            ctx.visited.remove(&key);
+            self.execute_pbr_action(hop, &pbr_action, &steps, ctx);
             return;
         }
 
-        if let Some(lb_decision) = eval_concrete_lb(self.dataplane, node, vrf, flow) {
-            self.execute_lb_decision(
-                node,
-                vrf,
-                ingress_iface,
-                lb_decision,
-                meta,
-                depth,
-                &steps,
-                ctx,
-            );
-            ctx.visited.remove(&key);
+        if let Some(lb_decision) = eval_concrete_lb(self.dataplane, hop.node, hop.vrf, hop.flow) {
+            self.execute_lb_decision(hop, lb_decision, &steps, ctx);
             return;
         }
 
         // Linux policy routing (`ip rule`) table selection / blackhole / unreachable.
-        if let Some((priority, decision)) =
-            eval_linux_policy_rules(self.dataplane, node, ingress_iface, flow, meta)
-        {
+        if let Some((priority, decision)) = eval_linux_policy_rules(
+            self.dataplane,
+            hop.node,
+            hop.ingress_iface,
+            hop.flow,
+            hop.meta,
+        ) {
+            let table = match &decision {
+                LinuxPolicyDecision::LookupTable(t) => Some(t.clone()),
+                LinuxPolicyDecision::Blackhole | LinuxPolicyDecision::Unreachable => None,
+            };
+            steps.push(TraceHopStep::LinuxPolicyRuleMatched { priority, table });
             match decision {
                 LinuxPolicyDecision::Blackhole => {
-                    steps.push(TraceHopStep::LinuxPolicyRuleMatched {
-                        priority,
-                        table: None,
-                    });
-                    self.execute_fib_action(
-                        node,
-                        vrf,
-                        ingress_iface,
-                        &FibAction::DropNullRoute,
-                        flow,
-                        meta,
-                        depth,
-                        &steps,
-                        ctx,
-                    );
-                    ctx.visited.remove(&key);
+                    self.execute_fib_action(hop, &FibAction::DropNullRoute, &steps, ctx);
                     return;
                 }
                 LinuxPolicyDecision::Unreachable => {
-                    steps.push(TraceHopStep::LinuxPolicyRuleMatched {
-                        priority,
-                        table: None,
-                    });
-                    steps.push(TraceHopStep::NoRoute {
-                        vrf: vrf.to_string(),
-                    });
-                    ctx.push_terminal(node, vrf, steps, FlowDisposition::NoRoute);
-                    ctx.visited.remove(&key);
+                    ctx.push_no_route(hop, steps);
                     return;
                 }
                 LinuxPolicyDecision::LookupTable(target_vrf) => {
-                    steps.push(TraceHopStep::LinuxPolicyRuleMatched {
-                        priority,
-                        table: Some(target_vrf.clone()),
-                    });
                     if let Some(actions) = self
                         .dataplane
-                        .vrf_fib(node, &target_vrf)
-                        .and_then(|fib| fib.lookup(flow.dst_ip))
+                        .vrf_fib(hop.node, &target_vrf)
+                        .and_then(|fib| fib.lookup(hop.flow.dst_ip))
                     {
+                        let target_hop = HopState {
+                            vrf: &target_vrf,
+                            ..hop
+                        };
                         for action in actions {
-                            self.execute_fib_action(
-                                node,
-                                &target_vrf,
-                                ingress_iface,
-                                action,
-                                flow,
-                                meta,
-                                depth,
-                                &steps,
-                                ctx,
-                            );
+                            self.execute_fib_action(target_hop, action, &steps, ctx);
                         }
-                        ctx.visited.remove(&key);
                         return;
                     }
                 }
             }
         }
 
-        self.route_via_fib(node, vrf, ingress_iface, flow, meta, depth, &steps, ctx);
-        ctx.visited.remove(&key);
+        self.route_via_fib(hop, &steps, ctx);
     }
 
-    fn apply_linux_mangle(
-        &self,
-        node: &str,
-        ingress_iface: Option<&str>,
-        flow: Flow,
-        meta: PacketMeta,
-    ) -> PacketMeta {
-        if let Some(device) = self.dataplane.snapshot().device(node)
+    fn apply_linux_mangle(&self, hop: HopState<'_>) -> PacketMeta {
+        if let Some(device) = self.dataplane.snapshot().device(hop.node)
             && device
                 .vendor_ext
                 .as_deref()
                 .is_some_and(|ve| !ve.data().linux_mangle_rules.is_empty())
         {
-            eval_linux_mangle(device, ingress_iface, flow, meta)
+            eval_linux_mangle(device, hop.ingress_iface, hop.flow, hop.meta)
         } else {
-            meta
+            hop.meta
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn route_via_fib(
-        &self,
-        node: &str,
-        vrf: &str,
-        ingress_iface: Option<&str>,
-        flow: Flow,
-        meta: PacketMeta,
-        depth: usize,
-        steps: &[TraceHopStep],
-        ctx: &mut TraceCtx<'_>,
-    ) {
+    fn route_via_fib(&self, hop: HopState<'_>, steps: &[TraceHopStep], ctx: &mut TraceCtx<'_>) {
         let Some(actions) = self
             .dataplane
-            .vrf_fib(node, vrf)
-            .and_then(|fib| fib.lookup(flow.dst_ip))
+            .vrf_fib(hop.node, hop.vrf)
+            .and_then(|fib| fib.lookup(hop.flow.dst_ip))
         else {
-            let mut branch_steps = steps.to_vec();
-            branch_steps.push(TraceHopStep::NoRoute {
-                vrf: vrf.to_string(),
-            });
-            ctx.push_terminal(node, vrf, branch_steps, FlowDisposition::NoRoute);
+            ctx.push_no_route(hop, steps.to_vec());
             return;
         };
 
         for action in actions {
-            self.execute_fib_action(
-                node,
-                vrf,
-                ingress_iface,
-                action,
-                flow,
-                meta,
-                depth,
-                steps,
-                ctx,
-            );
+            self.execute_fib_action(hop, action, steps, ctx);
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn execute_lb_decision(
         &self,
-        node: &str,
-        vrf: &str,
-        ingress_iface: Option<&str>,
+        hop: HopState<'_>,
         decision: ConcreteLbDecision,
-        meta: PacketMeta,
-        depth: usize,
         base_steps: &[TraceHopStep],
         ctx: &mut TraceCtx<'_>,
     ) {
@@ -1881,14 +1726,10 @@ impl<'a> TracerouteEngine<'a> {
                     acl_name,
                     matched_line,
                 });
-                ctx.push_terminal(node, vrf, steps, FlowDisposition::DeniedIn);
+                ctx.push_hop(hop, steps, FlowDisposition::DeniedIn);
             }
             ConcreteLbDecision::NoHealthyMembers => {
-                let mut steps = base_steps.to_vec();
-                steps.push(TraceHopStep::NoRoute {
-                    vrf: vrf.to_string(),
-                });
-                ctx.push_terminal(node, vrf, steps, FlowDisposition::NoRoute);
+                ctx.push_no_route(hop, base_steps.to_vec());
             }
             ConcreteLbDecision::FanOut(branches) => {
                 for branch in branches {
@@ -1902,38 +1743,23 @@ impl<'a> TracerouteEngine<'a> {
                         snat_ip: branch.snat_ip,
                     });
                     if let Some(action) = &branch.fib_action {
-                        self.execute_fib_action(
-                            node,
-                            vrf,
-                            ingress_iface,
-                            action,
-                            branch.rewritten_flow,
-                            meta,
-                            depth,
-                            &steps,
-                            ctx,
-                        );
+                        let branch_hop = HopState {
+                            flow: branch.rewritten_flow,
+                            ..hop
+                        };
+                        self.execute_fib_action(branch_hop, action, &steps, ctx);
                     } else {
-                        steps.push(TraceHopStep::NoRoute {
-                            vrf: vrf.to_string(),
-                        });
-                        ctx.push_terminal(node, vrf, steps, FlowDisposition::NoRoute);
+                        ctx.push_no_route(hop, steps);
                     }
                 }
             }
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn execute_pbr_action(
         &self,
-        node: &str,
-        vrf: &str,
-        ingress_iface: Option<&str>,
+        hop: HopState<'_>,
         pbr_action: &ResolvedPbrAction,
-        flow: Flow,
-        meta: PacketMeta,
-        depth: usize,
         steps: &[TraceHopStep],
         ctx: &mut TraceCtx<'_>,
     ) {
@@ -1950,74 +1776,43 @@ impl<'a> TracerouteEngine<'a> {
             ResolvedPbrAction::Forward(pbr_actions) => pbr_actions,
         };
         for action in actions {
-            self.execute_fib_action(
-                node,
-                vrf,
-                ingress_iface,
-                action,
-                flow,
-                meta,
-                depth,
-                steps,
-                ctx,
-            );
+            self.execute_fib_action(hop, action, steps, ctx);
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn execute_fib_action(
         &self,
-        node: &str,
-        vrf: &str,
-        ingress_iface: Option<&str>,
+        hop: HopState<'_>,
         action: &FibAction,
-        flow: Flow,
-        meta: PacketMeta,
-        depth: usize,
         base_steps: &[TraceHopStep],
         ctx: &mut TraceCtx<'_>,
     ) {
         let mut steps = base_steps.to_vec();
         steps.push(TraceHopStep::Routed {
-            vrf: vrf.to_string(),
+            vrf: hop.vrf.to_string(),
             action: action.clone(),
         });
 
         match action {
             FibAction::Accept => {
-                if !self.check_accept_zone_policy(
-                    node,
-                    vrf,
-                    ingress_iface,
-                    flow,
-                    meta,
-                    ctx.sessions.as_deref_mut(),
-                    &mut steps,
-                ) {
-                    ctx.push_terminal(node, vrf, steps, FlowDisposition::DeniedIn);
+                if !self.check_accept_zone_policy(hop, ctx.sessions.as_deref_mut(), &mut steps) {
+                    ctx.push_hop(hop, steps, FlowDisposition::DeniedIn);
                     return;
                 }
                 if self.ignore_filters {
-                    if let Some(acl_name) = self.junos_protect_re_acl_name(
-                        node,
-                        vrf,
-                        ingress_iface,
-                        flow.dst_ip.is_ipv6(),
-                    ) {
+                    if let Some(acl_name) = self.junos_protect_re_acl_name(hop) {
                         steps.push(TraceHopStep::FilterSkipped {
                             filter_name: acl_name,
                             direction: "protect_re".to_string(),
                         });
                     }
-                } else if let Some((acl_name, res)) =
-                    self.eval_junos_protect_re_filter(node, vrf, ingress_iface, flow, meta)
-                {
+                } else if let Some((acl_name, res)) = self.eval_junos_protect_re_filter(hop) {
                     if res.action == AclAction::Deny {
                         steps.push(TraceHopStep::DeniedByIngressAcl {
                             acl_name,
                             matched_line: res.matched_line,
                         });
-                        ctx.push_terminal(node, vrf, steps, FlowDisposition::DeniedIn);
+                        ctx.push_hop(hop, steps, FlowDisposition::DeniedIn);
                         return;
                     }
                     steps.push(TraceHopStep::PermittedByIngressAcl {
@@ -2026,136 +1821,110 @@ impl<'a> TracerouteEngine<'a> {
                     });
                 }
                 steps.push(TraceHopStep::Accepted {
-                    vrf: vrf.to_string(),
+                    vrf: hop.vrf.to_string(),
                 });
-                ctx.push_terminal(node, vrf, steps, FlowDisposition::Accepted);
+                ctx.push_hop(hop, steps, FlowDisposition::Accepted);
             }
             FibAction::DropNullRoute => {
                 steps.push(TraceHopStep::NullRouted {
-                    vrf: vrf.to_string(),
+                    vrf: hop.vrf.to_string(),
                 });
-                ctx.push_terminal(node, vrf, steps, FlowDisposition::NullRouted);
+                ctx.push_hop(hop, steps, FlowDisposition::NullRouted);
             }
             FibAction::NextVrf(next_vrf) => {
                 ctx.hops.push(TraceHop {
-                    node: node.to_string(),
-                    vrf: vrf.to_string(),
+                    node: hop.node.to_string(),
+                    vrf: hop.vrf.to_string(),
                     steps,
                 });
-                self.visit_hop(node, next_vrf, None, flow, meta, depth + 1, ctx);
+                self.visit_hop(
+                    HopState {
+                        vrf: next_vrf,
+                        ingress_iface: None,
+                        depth: hop.depth + 1,
+                        ..hop
+                    },
+                    ctx,
+                );
                 ctx.hops.pop();
             }
             FibAction::DeliverToSubnet { iface } => {
-                self.handle_deliver_to_subnet(
-                    node,
-                    vrf,
-                    ingress_iface,
-                    iface,
-                    flow,
-                    meta,
-                    depth,
-                    steps,
-                    ctx,
-                );
+                self.handle_deliver_to_subnet(hop, iface, steps, ctx);
             }
             FibAction::Forward {
                 egress_iface,
                 arp_ip,
             } => {
-                self.handle_forward(
-                    node,
-                    vrf,
-                    ingress_iface,
-                    egress_iface,
-                    *arp_ip,
-                    flow,
-                    meta,
-                    depth,
-                    steps,
-                    ctx,
-                );
+                self.handle_forward(hop, egress_iface, *arp_ip, steps, ctx);
             }
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn apply_egress_pipeline(
+    fn apply_egress_pipeline<'b>(
         &self,
-        node: &str,
-        vrf: &str,
-        ingress_iface: Option<&str>,
+        mut hop: HopState<'b>,
         egress_iface: &str,
-        flow: Flow,
-        mut meta: PacketMeta,
         steps: &mut Vec<TraceHopStep>,
         ctx: &mut TraceCtx<'_>,
-    ) -> Option<(Flow, PacketMeta, String)> {
-        if !self.check_zone_policy(
-            node,
-            ingress_iface,
-            egress_iface,
-            flow,
-            meta,
-            ctx.sessions.as_deref_mut(),
-            steps,
-        ) {
-            ctx.push_terminal(node, vrf, std::mem::take(steps), FlowDisposition::DeniedOut);
+    ) -> Option<(HopState<'b>, String)> {
+        if !self.check_zone_policy(hop, egress_iface, ctx.sessions.as_deref_mut(), steps) {
+            ctx.push_hop(hop, std::mem::take(steps), FlowDisposition::DeniedOut);
             return None;
         }
-        let pre_snat_flow = flow;
-        let flow = self.apply_nat_step(
-            node,
-            vrf,
+        let pre_snat_flow = hop.flow;
+        hop.flow = self.apply_nat_step(
+            hop,
             Some(egress_iface),
             NatDirection::Source,
-            flow,
             ctx.sessions.as_deref_mut(),
             steps,
         );
         if !self.check_interface_acl(
-            node,
+            &mut hop,
             egress_iface,
             false,
-            flow,
-            &mut meta,
             ctx.sessions.as_deref(),
             steps,
         ) {
-            ctx.push_terminal(node, vrf, std::mem::take(steps), FlowDisposition::DeniedOut);
+            ctx.push_hop(hop, std::mem::take(steps), FlowDisposition::DeniedOut);
             return None;
         }
-        self.record_cbac_session(node, egress_iface, true, flow, ctx.sessions.as_deref_mut());
-        if flow != pre_snat_flow {
+        self.record_cbac_session(
+            hop.node,
+            egress_iface,
+            true,
+            hop.flow,
+            ctx.sessions.as_deref_mut(),
+        );
+        if hop.flow != pre_snat_flow {
             self.record_cbac_session(
-                node,
+                hop.node,
                 egress_iface,
                 true,
                 pre_snat_flow,
                 ctx.sessions.as_deref_mut(),
             );
         }
-        let Some(res) = self.apply_egress_tc(node, egress_iface, flow, meta, steps) else {
-            ctx.push_terminal(node, vrf, std::mem::take(steps), FlowDisposition::DeniedOut);
+        let TcOutcome::Continue(redirect_iface) =
+            self.apply_tc(&mut hop, egress_iface, TcDirection::Egress, steps)
+        else {
+            ctx.push_hop(hop, std::mem::take(steps), FlowDisposition::DeniedOut);
             return None;
         };
-        Some(res)
+        let effective_iface = redirect_iface.unwrap_or_else(|| egress_iface.to_string());
+        Some((hop, effective_iface))
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn try_resolve_static_arp(
         &self,
-        node: &str,
-        vrf: &str,
+        hop: HopState<'_>,
         effective_iface: &str,
         target_ip: IpAddr,
-        flow: Flow,
-        meta: PacketMeta,
-        depth: usize,
         steps: &mut Vec<TraceHopStep>,
         ctx: &mut TraceCtx<'_>,
     ) -> bool {
         let Some(arp_res) =
-            resolve_static_arp_target(self.dataplane, node, effective_iface, target_ip)
+            resolve_static_arp_target(self.dataplane, hop.node, effective_iface, target_ip)
         else {
             return false;
         };
@@ -2165,13 +1934,9 @@ impl<'a> TracerouteEngine<'a> {
                 peers,
             } => {
                 self.transmit_iter(
-                    node,
-                    vrf,
+                    hop,
                     &resolved_iface,
-                    peers.iter().map(|p| (p, vrf, &[][..])),
-                    flow,
-                    meta,
-                    depth,
+                    peers.iter().map(|p| (p, hop.vrf, &[][..])),
                     steps,
                     ctx,
                 );
@@ -2182,9 +1947,8 @@ impl<'a> TracerouteEngine<'a> {
                 steps.push(TraceHopStep::DeliveredToSubnet {
                     egress_iface: resolved_iface,
                 });
-                ctx.push_terminal(
-                    node,
-                    vrf,
+                ctx.push_hop(
+                    hop,
                     std::mem::take(steps),
                     FlowDisposition::DeliveredToSubnet,
                 );
@@ -2193,171 +1957,98 @@ impl<'a> TracerouteEngine<'a> {
         true
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn handle_deliver_to_subnet(
         &self,
-        node: &str,
-        vrf: &str,
-        ingress_iface: Option<&str>,
+        hop: HopState<'_>,
         iface: &str,
-        flow: Flow,
-        meta: PacketMeta,
-        depth: usize,
         mut steps: Vec<TraceHopStep>,
         ctx: &mut TraceCtx<'_>,
     ) {
-        let Some((flow, meta, effective_iface)) = self.apply_egress_pipeline(
-            node,
-            vrf,
-            ingress_iface,
-            iface,
-            flow,
-            meta,
-            &mut steps,
-            ctx,
-        ) else {
+        let Some((hop, effective_iface)) = self.apply_egress_pipeline(hop, iface, &mut steps, ctx)
+        else {
             return;
         };
 
-        let endpoint = NodeInterface::new(node.to_string(), effective_iface.clone());
+        let endpoint = NodeInterface::new(hop.node.to_string(), effective_iface.clone());
         let matching_peers: Vec<&Layer3Edge> = self
             .dataplane
             .topology()
             .layer3
             .neighbors(&endpoint)
             .into_iter()
-            .filter(|edge| edge.ip2 == flow.dst_ip)
+            .filter(|edge| edge.ip2 == hop.flow.dst_ip)
             .collect();
 
         if matching_peers.is_empty() {
-            self.finish_deliver_without_direct_peer(
-                node,
-                vrf,
-                ingress_iface,
-                &effective_iface,
-                flow,
-                meta,
-                depth,
-                steps,
-                ctx,
-            );
+            self.finish_deliver_without_direct_peer(hop, &effective_iface, steps, ctx);
             return;
         }
 
-        self.transmit_to_peers(
-            node,
-            vrf,
-            &effective_iface,
-            &matching_peers,
-            flow,
-            meta,
-            depth,
-            &steps,
-            ctx,
-        );
+        self.transmit_to_peers(hop, &effective_iface, &matching_peers, &steps, ctx);
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn finish_deliver_without_direct_peer(
         &self,
-        node: &str,
-        vrf: &str,
-        ingress_iface: Option<&str>,
+        hop: HopState<'_>,
         effective_iface: &str,
-        flow: Flow,
-        meta: PacketMeta,
-        depth: usize,
         mut steps: Vec<TraceHopStep>,
         ctx: &mut TraceCtx<'_>,
     ) {
-        if self.try_resolve_static_arp(
-            node,
-            vrf,
-            effective_iface,
-            flow.dst_ip,
-            flow,
-            meta,
-            depth,
-            &mut steps,
-            ctx,
-        ) {
+        if self.try_resolve_static_arp(hop, effective_iface, hop.flow.dst_ip, &mut steps, ctx) {
             return;
         }
 
         let proxy_peers: Vec<&Layer3Edge> = local_proxy_arp_edges(
             self.dataplane,
-            node,
+            hop.node,
             effective_iface,
-            ingress_iface,
-            flow.dst_ip.is_ipv6(),
+            hop.ingress_iface,
+            hop.flow.dst_ip.is_ipv6(),
         )
         .into_iter()
         .filter_map(|(edge, peer_if)| {
-            let in_peer_subnet = match flow.dst_ip {
+            let in_peer_subnet = match hop.flow.dst_ip {
                 IpAddr::V4(v4) => peer_if.ipv4_addresses().iter().any(|p| p.contains(v4)),
                 IpAddr::V6(v6) => peer_if.ipv6_addresses().iter().any(|p| p.contains(v6)),
             };
-            (in_peer_subnet && flow.dst_ip != edge.ip1).then_some(edge)
+            (in_peer_subnet && hop.flow.dst_ip != edge.ip1).then_some(edge)
         })
         .collect();
         if !proxy_peers.is_empty() {
-            self.transmit_to_peers(
-                node,
-                vrf,
-                effective_iface,
-                &proxy_peers,
-                flow,
-                meta,
-                depth,
-                &steps,
-                ctx,
-            );
+            self.transmit_to_peers(hop, effective_iface, &proxy_peers, &steps, ctx);
             return;
         }
 
-        if self.is_ip_owned_in_snapshot(flow.dst_ip) {
+        if self.dataplane.is_ip_owned(hop.flow.dst_ip) {
             steps.push(TraceHopStep::NeighborUnreachable {
                 egress_iface: effective_iface.to_string(),
-                arp_ip: flow.dst_ip,
+                arp_ip: hop.flow.dst_ip,
             });
-            ctx.push_terminal(node, vrf, steps, FlowDisposition::NeighborUnreachable);
+            ctx.push_hop(hop, steps, FlowDisposition::NeighborUnreachable);
         } else {
             steps.push(TraceHopStep::DeliveredToSubnet {
                 egress_iface: effective_iface.to_string(),
             });
-            ctx.push_terminal(node, vrf, steps, FlowDisposition::DeliveredToSubnet);
+            ctx.push_hop(hop, steps, FlowDisposition::DeliveredToSubnet);
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn handle_forward(
         &self,
-        node: &str,
-        vrf: &str,
-        ingress_iface: Option<&str>,
+        hop: HopState<'_>,
         egress_iface: &str,
         arp_ip: Option<IpAddr>,
-        flow: Flow,
-        meta: PacketMeta,
-        depth: usize,
         mut steps: Vec<TraceHopStep>,
         ctx: &mut TraceCtx<'_>,
     ) {
-        let Some((flow, meta, effective_iface)) = self.apply_egress_pipeline(
-            node,
-            vrf,
-            ingress_iface,
-            egress_iface,
-            flow,
-            meta,
-            &mut steps,
-            ctx,
-        ) else {
+        let Some((hop, effective_iface)) =
+            self.apply_egress_pipeline(hop, egress_iface, &mut steps, ctx)
+        else {
             return;
         };
 
-        let endpoint = NodeInterface::new(node.to_string(), effective_iface.clone());
-        let peer_is_v6 = arp_ip.map_or_else(|| flow.dst_ip.is_ipv6(), |ip| ip.is_ipv6());
+        let endpoint = NodeInterface::new(hop.node.to_string(), effective_iface.clone());
+        let peer_is_v6 = arp_ip.map_or_else(|| hop.flow.dst_ip.is_ipv6(), |ip| ip.is_ipv6());
         let all_peers: Vec<&Layer3Edge> = self
             .dataplane
             .topology()
@@ -2368,9 +2059,7 @@ impl<'a> TracerouteEngine<'a> {
             .collect();
 
         if let Some(target_ip) = arp_ip {
-            if self
-                .try_handle_evpn_vtep_forward(node, vrf, target_ip, flow, meta, depth, &steps, ctx)
-            {
+            if self.try_handle_evpn_vtep_forward(hop, target_ip, &steps, ctx) {
                 return;
             }
             let matching: Vec<&Layer3Edge> = all_peers
@@ -2378,37 +2067,17 @@ impl<'a> TracerouteEngine<'a> {
                 .filter(|edge| edge.ip2 == target_ip)
                 .collect();
             if matching.is_empty() {
-                if self.try_resolve_static_arp(
-                    node,
-                    vrf,
-                    &effective_iface,
-                    target_ip,
-                    flow,
-                    meta,
-                    depth,
-                    &mut steps,
-                    ctx,
-                ) {
+                if self.try_resolve_static_arp(hop, &effective_iface, target_ip, &mut steps, ctx) {
                     return;
                 }
                 steps.push(TraceHopStep::NeighborUnreachable {
                     egress_iface: effective_iface,
                     arp_ip: target_ip,
                 });
-                ctx.push_terminal(node, vrf, steps, FlowDisposition::NeighborUnreachable);
+                ctx.push_hop(hop, steps, FlowDisposition::NeighborUnreachable);
                 return;
             }
-            self.transmit_to_peers(
-                node,
-                vrf,
-                &effective_iface,
-                &matching,
-                flow,
-                meta,
-                depth,
-                &steps,
-                ctx,
-            );
+            self.transmit_to_peers(hop, &effective_iface, &matching, &steps, ctx);
             return;
         }
 
@@ -2416,56 +2085,37 @@ impl<'a> TracerouteEngine<'a> {
         let exact: Vec<&Layer3Edge> = all_peers
             .iter()
             .copied()
-            .filter(|edge| edge.ip2 == flow.dst_ip)
+            .filter(|edge| edge.ip2 == hop.flow.dst_ip)
             .collect();
         let chosen = if exact.is_empty() { all_peers } else { exact };
         if chosen.is_empty() {
             steps.push(TraceHopStep::ExitsNetwork {
                 egress_iface: effective_iface,
             });
-            ctx.push_terminal(node, vrf, steps, FlowDisposition::ExitsNetwork);
+            ctx.push_hop(hop, steps, FlowDisposition::ExitsNetwork);
             return;
         }
 
-        self.transmit_to_peers(
-            node,
-            vrf,
-            &effective_iface,
-            &chosen,
-            flow,
-            meta,
-            depth,
-            &steps,
-            ctx,
-        );
+        self.transmit_to_peers(hop, &effective_iface, &chosen, &steps, ctx);
     }
 
-    fn is_ip_owned_in_snapshot(&self, ip: IpAddr) -> bool {
-        self.dataplane.is_ip_owned(ip)
-    }
-
-    #[allow(clippy::too_many_arguments)]
     fn try_handle_evpn_vtep_forward(
         &self,
-        node: &str,
-        vrf: &str,
+        hop: HopState<'_>,
         vtep_ip: IpAddr,
-        flow: Flow,
-        meta: PacketMeta,
-        depth: usize,
         steps: &[TraceHopStep],
         ctx: &mut TraceCtx<'_>,
     ) -> bool {
-        let Some(evpn_rib) = self.dataplane.evpn_rib(node) else {
+        let Some(evpn_rib) = self.dataplane.evpn_rib(hop.node) else {
             return false;
         };
         let matching_r5 = evpn_rib
             .type5_routes
             .iter()
             .filter(|r| {
-                r.vrf == vrf
+                r.vrf == hop.vrf
                     && r.vtep_ip == vtep_ip
-                    && crate::firewall::ip_prefix_contains(r.prefix, flow.dst_ip)
+                    && crate::firewall::ip_prefix_contains(r.prefix, hop.flow.dst_ip)
             })
             .max_by_key(|r| r.prefix.prefix_len());
         let Some(r5) = matching_r5 else {
@@ -2475,17 +2125,17 @@ impl<'a> TracerouteEngine<'a> {
         let local_vtep_ip = self
             .dataplane
             .snapshot()
-            .device(node)
+            .device(hop.node)
             .and_then(|dev| {
                 dev.neutral
                     .vxlan_vnis()
                     .and_then(|m| {
                         m.values()
-                            .find(|cfg| cfg.is_l3 && cfg.vrf.as_deref() == Some(vrf))
+                            .find(|cfg| cfg.is_l3 && cfg.vrf.as_deref() == Some(hop.vrf))
                     })
                     .and_then(|cfg| resolve_vtep_ip(&dev.neutral, cfg))
             })
-            .unwrap_or(flow.src_ip);
+            .unwrap_or(hop.flow.src_ip);
 
         let outer_flow = Flow {
             src_ip: local_vtep_ip,
@@ -2499,15 +2149,15 @@ impl<'a> TracerouteEngine<'a> {
         };
         let underlay_traces = self.trace(
             &StartLocation::NodeVrf {
-                node: node.to_string(),
+                node: hop.node.to_string(),
                 vrf: DEFAULT_VRF.to_string(),
             },
             outer_flow,
         );
 
         ctx.hops.push(TraceHop {
-            node: node.to_string(),
-            vrf: vrf.to_string(),
+            node: hop.node.to_string(),
+            vrf: hop.vrf.to_string(),
             steps: steps.to_vec(),
         });
 
@@ -2533,7 +2183,16 @@ impl<'a> TracerouteEngine<'a> {
                     .device(&remote)
                     .and_then(|dev| resolve_remote_vtep_vrf(&dev.neutral, r5))
             {
-                self.visit_hop(&remote, &target_vrf, None, flow, meta, depth + 1, ctx);
+                self.visit_hop(
+                    HopState {
+                        node: &remote,
+                        vrf: &target_vrf,
+                        ingress_iface: None,
+                        depth: hop.depth + 1,
+                        ..hop
+                    },
+                    ctx,
+                );
             } else {
                 let disp = if utrace.disposition == FlowDisposition::Accepted {
                     FlowDisposition::NoRoute
@@ -2552,35 +2211,42 @@ impl<'a> TracerouteEngine<'a> {
         true
     }
 
-    fn apply_egress_tc(
+    fn apply_tc(
         &self,
-        node: &str,
+        hop: &mut HopState<'_>,
         iface: &str,
-        flow: Flow,
-        meta: PacketMeta,
+        dir: TcDirection,
         steps: &mut Vec<TraceHopStep>,
-    ) -> Option<(Flow, PacketMeta, String)> {
-        let Some(device) = self.dataplane.snapshot().device(node) else {
-            return Some((flow, meta, iface.to_string()));
+    ) -> TcOutcome {
+        let Some(device) = self.dataplane.snapshot().device(hop.node) else {
+            return TcOutcome::Continue(None);
         };
         if device
             .vendor_ext
             .as_deref()
             .is_none_or(|ve| ve.data().linux_tc.filters.is_empty())
         {
-            return Some((flow, meta, iface.to_string()));
+            return TcOutcome::Continue(None);
         }
-        let tc_res = eval_tc_filters(device, iface, TcDirection::Egress, flow, meta);
-        record_tc_nat_steps(&tc_res.nat_transforms, "egress", iface, steps);
+        let tc_res = eval_tc_filters(device, iface, dir, hop.flow, hop.meta);
+        let dir_label = match dir {
+            TcDirection::Ingress => "ingress",
+            TcDirection::Egress => "egress",
+        };
+        record_tc_nat_steps(&tc_res.nat_transforms, dir_label, iface, steps);
+        hop.flow = tc_res.flow;
+        hop.meta = tc_res.meta;
         if tc_res.dropped {
             steps.push(TraceHopStep::TcDropped {
                 interface: iface.to_string(),
-                direction: TcDirection::Egress,
+                direction: dir,
                 priority: tc_res.drop_priority.unwrap_or(0),
             });
-            return None;
+            return TcOutcome::Dropped;
         }
-        if let Some(cid) = tc_res.class_handle {
+        if dir == TcDirection::Egress
+            && let Some(cid) = tc_res.class_handle
+        {
             steps.push(TraceHopStep::TcClassified {
                 interface: iface.to_string(),
                 class_handle: cid,
@@ -2591,44 +2257,33 @@ impl<'a> TracerouteEngine<'a> {
                 from_iface: iface.to_string(),
                 target_iface: target_iface.clone(),
             });
-            return Some((tc_res.flow, tc_res.meta, target_iface));
+            return TcOutcome::Continue(Some(target_iface));
         }
-        Some((tc_res.flow, tc_res.meta, iface.to_string()))
+        TcOutcome::Continue(None)
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn transmit_to_peers(
         &self,
-        node: &str,
-        vrf: &str,
+        hop: HopState<'_>,
         egress_iface: &str,
         peers: &[&Layer3Edge],
-        flow: Flow,
-        meta: PacketMeta,
-        depth: usize,
         base_steps: &[TraceHopStep],
         ctx: &mut TraceCtx<'_>,
     ) {
         self.transmit_iter(
-            node,
-            vrf,
+            hop,
             egress_iface,
             peers
                 .iter()
                 .map(|p| (&p.node2, p.vrf.as_str(), p.inline_nfv_chain.as_slice())),
-            flow,
-            meta,
-            depth,
             base_steps,
             ctx,
         );
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn transmit_iter<'b>(
         &self,
-        node: &str,
-        vrf: &str,
+        hop: HopState<'_>,
         egress_iface: &str,
         peers: impl IntoIterator<
             Item = (
@@ -2637,14 +2292,11 @@ impl<'a> TracerouteEngine<'a> {
                 &'b [hier_config_topology::InlineNfvHop],
             ),
         >,
-        flow: Flow,
-        meta: PacketMeta,
-        depth: usize,
         base_steps: &[TraceHopStep],
         ctx: &mut TraceCtx<'_>,
     ) {
-        let next_meta =
-            PacketMeta::with_dscp(meta.dscp).with_ttl(meta.effective_ttl().saturating_sub(1));
+        let next_meta = PacketMeta::with_dscp(hop.meta.dscp)
+            .with_ttl(hop.meta.effective_ttl().saturating_sub(1));
         for (peer, fallback_vrf, inline_nfv_chain) in peers {
             let mut steps = base_steps.to_vec();
             steps.push(TraceHopStep::Transmitted {
@@ -2653,14 +2305,14 @@ impl<'a> TracerouteEngine<'a> {
                 next_hop_iface: peer.interface.clone(),
             });
             ctx.hops.push(TraceHop {
-                node: node.to_string(),
-                vrf: vrf.to_string(),
+                node: hop.node.to_string(),
+                vrf: hop.vrf.to_string(),
                 steps,
             });
             let mut pushed_nfv_hops = 0usize;
             if !inline_nfv_chain.is_empty() {
                 let nfv_eval =
-                    eval_concrete_inline_nfv_chain(self.dataplane, inline_nfv_chain, flow);
+                    eval_concrete_inline_nfv_chain(self.dataplane, inline_nfv_chain, hop.flow);
                 pushed_nfv_hops = nfv_eval.hops.len();
                 ctx.hops.extend(nfv_eval.hops);
                 if !nfv_eval.permitted {
@@ -2673,16 +2325,17 @@ impl<'a> TracerouteEngine<'a> {
                     continue;
                 }
             }
-            let next_vrf = self
-                .interface_vrf(&peer.node, &peer.interface)
+            let next_vrf = lookup_interface_vrf(self.dataplane, &peer.node, &peer.interface)
                 .unwrap_or_else(|| fallback_vrf.to_string());
             self.visit_hop(
-                &peer.node,
-                &next_vrf,
-                Some(&peer.interface),
-                flow,
-                next_meta,
-                depth + 1,
+                HopState {
+                    node: &peer.node,
+                    vrf: &next_vrf,
+                    ingress_iface: Some(&peer.interface),
+                    flow: hop.flow,
+                    meta: next_meta,
+                    depth: hop.depth + 1,
+                },
                 ctx,
             );
             if pushed_nfv_hops > 0 {
@@ -2779,48 +2432,27 @@ impl<'a> TracerouteEngine<'a> {
         true
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn check_accept_zone_policy(
+    fn check_zone_pair(
         &self,
-        node: &str,
-        vrf: &str,
-        ingress_iface: Option<&str>,
-        flow: Flow,
-        meta: PacketMeta,
+        hop: HopState<'_>,
+        config: &hier_config_ir::NeutralConfig,
+        src_zone: &str,
+        dst_zone: &str,
         mut sessions: Option<&mut FirewallSessionTable>,
         steps: &mut Vec<TraceHopStep>,
     ) -> bool {
-        let Some(ingress) = ingress_iface else {
-            return true;
-        };
-        let Some(device) = self.dataplane.snapshot().device(node) else {
-            return true;
-        };
-        let Some(src_zone) = interface_security_zone(&device.neutral, ingress) else {
-            return true;
-        };
-        let Some(dst_zone) = resolve_local_accept_zone(&device.neutral, vrf, flow.dst_ip) else {
-            return true;
-        };
-        if dst_zone == src_zone.name {
-            return true;
-        }
         if self.ignore_filters {
             steps.push(TraceHopStep::FilterSkipped {
-                filter_name: format!("zone_policy:{}->{dst_zone}", src_zone.name),
+                filter_name: format!("zone_policy:{src_zone}->{dst_zone}"),
                 direction: "zone_policy".to_string(),
             });
             return true;
         }
-        let policy_flow = if device.neutral.firewall_sessions().pre_nat_zone_policy {
-            meta.pre_dnat_flow.unwrap_or(flow)
-        } else {
-            flow
-        };
+        let policy_flow = effective_zone_policy_flow(config, hop.flow, hop.meta);
         let decision = evaluate_zone_pair_with_context(
-            node,
-            &device.neutral,
-            &src_zone.name,
+            hop.node,
+            config,
+            src_zone,
             dst_zone,
             policy_flow,
             sessions.as_deref_mut(),
@@ -2828,9 +2460,9 @@ impl<'a> TracerouteEngine<'a> {
             self.l7_context,
         );
         record_zone_decision(
-            node,
-            &device.neutral,
-            flow,
+            hop.node,
+            config,
+            hop.flow,
             policy_flow,
             decision,
             sessions,
@@ -2838,81 +2470,74 @@ impl<'a> TracerouteEngine<'a> {
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn check_zone_policy(
+    fn check_accept_zone_policy(
         &self,
-        node: &str,
-        ingress_iface: Option<&str>,
-        egress_iface: &str,
-        flow: Flow,
-        meta: PacketMeta,
-        mut sessions: Option<&mut FirewallSessionTable>,
+        hop: HopState<'_>,
+        sessions: Option<&mut FirewallSessionTable>,
         steps: &mut Vec<TraceHopStep>,
     ) -> bool {
-        let Some(device) = self.dataplane.snapshot().device(node) else {
+        let Some(ingress) = hop.ingress_iface else {
             return true;
         };
-        if self.ignore_filters {
-            if let Some(ingress) = ingress_iface
-                && (!device
-                    .neutral
-                    .security_zones()
-                    .is_none_or(BTreeMap::is_empty)
-                    || !device.neutral.zone_policies().is_empty())
-                && let (Some(src_zone), Some(dst_zone)) = (
-                    interface_security_zone(&device.neutral, ingress),
-                    interface_security_zone(&device.neutral, egress_iface),
-                )
-            {
-                steps.push(TraceHopStep::FilterSkipped {
-                    filter_name: format!("zone_policy:{}->{}", src_zone.name, dst_zone.name),
-                    direction: "zone_policy".to_string(),
-                });
-            }
+        let Some(device) = self.dataplane.snapshot().device(hop.node) else {
+            return true;
+        };
+        let Some(src_zone) = interface_security_zone(&device.neutral, ingress) else {
+            return true;
+        };
+        let Some(dst_zone) = resolve_local_accept_zone(&device.neutral, hop.vrf, hop.flow.dst_ip)
+        else {
+            return true;
+        };
+        if dst_zone == src_zone.name {
             return true;
         }
-        let policy_flow = if device.neutral.firewall_sessions().pre_nat_zone_policy {
-            meta.pre_dnat_flow.unwrap_or(flow)
-        } else {
-            flow
-        };
-        let Some(decision) = evaluate_zone_transition_with_context(
-            node,
+        self.check_zone_pair(
+            hop,
             &device.neutral,
-            ingress_iface,
-            egress_iface,
-            policy_flow,
-            sessions.as_deref_mut(),
-            Some(self.dataplane.snapshot().resolutions()),
-            self.l7_context,
-        ) else {
-            return true;
-        };
-        record_zone_decision(
-            node,
-            &device.neutral,
-            flow,
-            policy_flow,
-            decision,
+            &src_zone.name,
+            dst_zone,
             sessions,
             steps,
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
+    fn check_zone_policy(
+        &self,
+        hop: HopState<'_>,
+        egress_iface: &str,
+        sessions: Option<&mut FirewallSessionTable>,
+        steps: &mut Vec<TraceHopStep>,
+    ) -> bool {
+        let Some(device) = self.dataplane.snapshot().device(hop.node) else {
+            return true;
+        };
+        let cfg = &device.neutral;
+        if cfg.security_zones().is_none_or(BTreeMap::is_empty) && cfg.zone_policies().is_empty() {
+            return true;
+        }
+        let Some((src_zone, dst_zone)) = hop.ingress_iface.and_then(|ing| {
+            Some((
+                interface_security_zone(cfg, ing)?,
+                interface_security_zone(cfg, egress_iface)?,
+            ))
+        }) else {
+            return true;
+        };
+        self.check_zone_pair(hop, cfg, &src_zone.name, &dst_zone.name, sessions, steps)
+    }
+
     fn check_interface_acl(
         &self,
-        node: &str,
+        hop: &mut HopState<'_>,
         iface: &str,
         ingress: bool,
-        flow: Flow,
-        meta: &mut PacketMeta,
         sessions: Option<&FirewallSessionTable>,
         steps: &mut Vec<TraceHopStep>,
     ) -> bool {
         if self.ignore_filters {
             if let Some(acl_name) =
-                self.lookup_acl_name(node, iface, ingress, flow.dst_ip.is_ipv6())
+                self.lookup_acl_name(hop.node, iface, ingress, hop.flow.dst_ip.is_ipv6())
             {
                 steps.push(TraceHopStep::FilterSkipped {
                     filter_name: acl_name,
@@ -2921,87 +2546,66 @@ impl<'a> TracerouteEngine<'a> {
             }
             return true;
         }
-        if sessions.is_some_and(|s| s.has_tracked_session(node, flow)) {
-            meta.tracked = true;
+        if sessions.is_some_and(|s| s.has_tracked_session(hop.node, hop.flow)) {
+            hop.meta.tracked = true;
         }
-        let permitted_step = |acl_name, matched_line| {
-            if ingress {
-                TraceHopStep::PermittedByIngressAcl {
-                    acl_name,
-                    matched_line,
-                }
-            } else {
-                TraceHopStep::PermittedByEgressAcl {
-                    acl_name,
-                    matched_line,
-                }
-            }
+        let acl_step = |permitted: bool, acl_name: String, matched_line: Option<usize>| match (
+            ingress, permitted,
+        ) {
+            (true, true) => TraceHopStep::PermittedByIngressAcl {
+                acl_name,
+                matched_line,
+            },
+            (false, true) => TraceHopStep::PermittedByEgressAcl {
+                acl_name,
+                matched_line,
+            },
+            (true, false) => TraceHopStep::DeniedByIngressAcl {
+                acl_name,
+                matched_line,
+            },
+            (false, false) => TraceHopStep::DeniedByEgressAcl {
+                acl_name,
+                matched_line,
+            },
         };
         if sessions
-            .and_then(|s| s.find_cbac_return_session(node, iface, ingress, flow))
+            .and_then(|s| s.find_cbac_return_session(hop.node, iface, ingress, hop.flow))
             .is_some()
         {
             if let Some(acl_name) =
-                self.lookup_acl_name(node, iface, ingress, flow.dst_ip.is_ipv6())
+                self.lookup_acl_name(hop.node, iface, ingress, hop.flow.dst_ip.is_ipv6())
             {
-                steps.push(permitted_step(acl_name, None));
+                steps.push(acl_step(true, acl_name, None));
             }
             return true;
         }
         if let Some((acl_name, res)) =
-            self.eval_interface_acl(node, iface, ingress, flow, *meta, None)
+            self.eval_interface_acl(hop.node, iface, ingress, hop.flow, hop.meta, None)
         {
-            if res.action == AclAction::Deny {
-                steps.push(if ingress {
-                    TraceHopStep::DeniedByIngressAcl {
-                        acl_name,
-                        matched_line: res.matched_line,
-                    }
-                } else {
-                    TraceHopStep::DeniedByEgressAcl {
-                        acl_name,
-                        matched_line: res.matched_line,
-                    }
-                });
-                return false;
-            }
-            steps.push(permitted_step(acl_name, res.matched_line));
+            let permitted = res.action != AclAction::Deny;
+            steps.push(acl_step(permitted, acl_name, res.matched_line));
+            return permitted;
         }
         true
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn apply_nat_step(
         &self,
-        node: &str,
-        vrf: &str,
+        hop: HopState<'_>,
         iface: Option<&str>,
         direction: NatDirection,
-        flow: Flow,
         sessions: Option<&mut FirewallSessionTable>,
         steps: &mut Vec<TraceHopStep>,
     ) -> Flow {
-        let Some(device) = self.dataplane.snapshot().device(node) else {
-            return flow;
+        let Some(device) = self.dataplane.snapshot().device(hop.node) else {
+            return hop.flow;
         };
         if let Some(table) = sessions.as_deref()
-            && let Some(entry) = table.find_reverse_nat(node, direction, flow)
+            && let Some(entry) = table.find_reverse_nat(hop.node, direction, hop.flow)
         {
-            let mut rewritten = flow;
-            match direction {
-                NatDirection::Destination => {
-                    rewritten.dst_ip = entry.original_ip;
-                    if matches!(flow.ip_protocol, 6 | 17) {
-                        rewritten.dst_port = entry.original_port;
-                    }
-                }
-                NatDirection::Source => {
-                    rewritten.src_ip = entry.original_ip;
-                    if matches!(flow.ip_protocol, 6 | 17) {
-                        rewritten.src_port = entry.original_port;
-                    }
-                }
-            }
+            let port = matches!(hop.flow.ip_protocol, 6 | 17).then_some(entry.original_port);
+            let rewritten = rewrite_flow_nat_dir(hop.flow, direction, entry.original_ip, port);
             steps.push(TraceHopStep::Transformed {
                 rule_name: format!("reverse_nat:{}", entry.rule_name),
                 direction,
@@ -3010,20 +2614,20 @@ impl<'a> TracerouteEngine<'a> {
             });
             return rewritten;
         }
-        if let Some(tr) = apply_concrete_nat(&device.neutral, vrf, iface, direction, flow) {
+        if let Some(tr) = apply_concrete_nat(&device.neutral, hop.vrf, iface, direction, hop.flow) {
             if let Some(table) = sessions {
                 let (orig_port, trans_port) = match direction {
-                    NatDirection::Source => (flow.src_port, tr.flow.src_port),
-                    NatDirection::Destination => (flow.dst_port, tr.flow.dst_port),
+                    NatDirection::Source => (hop.flow.src_port, tr.flow.src_port),
+                    NatDirection::Destination => (hop.flow.dst_port, tr.flow.dst_port),
                 };
                 table.insert_nat_session(NatSessionEntry {
-                    node: node.to_string(),
+                    node: hop.node.to_string(),
                     forward_direction: direction,
                     original_ip: tr.original_ip,
                     translated_ip: tr.translated_ip,
                     original_port: orig_port,
                     translated_port: trans_port,
-                    ip_protocol: flow.ip_protocol,
+                    ip_protocol: hop.flow.ip_protocol,
                     rule_name: tr.rule_name.clone(),
                 });
             }
@@ -3035,7 +2639,7 @@ impl<'a> TracerouteEngine<'a> {
             });
             return tr.flow;
         }
-        flow
+        hop.flow
     }
 
     fn lookup_acl_name(
@@ -3046,43 +2650,42 @@ impl<'a> TracerouteEngine<'a> {
         is_v6: bool,
     ) -> Option<String> {
         if is_v6 {
-            self.lookup_ipv6_acl(node, iface, ingress)
-                .map(|acl| acl.name.clone())
+            lookup_ipv6_acl(self.dataplane, node, iface, ingress).map(|acl| acl.name.clone())
         } else {
-            self.lookup_ipv4_acl(node, iface, ingress)
-                .map(|acl| acl.name.clone())
+            lookup_ipv4_acl(self.dataplane, node, iface, ingress).map(|acl| acl.name.clone())
         }
     }
 
-    fn junos_protect_re_acl_name(
-        &self,
-        node: &str,
-        vrf: &str,
-        ingress_iface: Option<&str>,
-        is_v6: bool,
-    ) -> Option<String> {
-        let lo_name = find_junos_protect_re_iface(self.dataplane, node, vrf, ingress_iface, is_v6)?;
-        self.lookup_acl_name(node, lo_name, true, is_v6)
+    fn junos_protect_re_acl_name(&self, hop: HopState<'_>) -> Option<String> {
+        let is_v6 = hop.flow.dst_ip.is_ipv6();
+        let lo_name = find_junos_protect_re_iface(
+            self.dataplane,
+            hop.node,
+            hop.vrf,
+            hop.ingress_iface,
+            is_v6,
+        )?;
+        self.lookup_acl_name(hop.node, lo_name, true, is_v6)
     }
 
     /// Evaluates Junos `lo0` / `lo0.<unit>` input firewall filter (protect-RE) for
     /// control-plane / device-destined traffic (`FibAction::Accept`) (#2764).
-    fn eval_junos_protect_re_filter(
-        &self,
-        node: &str,
-        vrf: &str,
-        ingress_iface: Option<&str>,
-        flow: Flow,
-        meta: PacketMeta,
-    ) -> Option<(String, FilterResult)> {
+    fn eval_junos_protect_re_filter(&self, hop: HopState<'_>) -> Option<(String, FilterResult)> {
         let lo_name = find_junos_protect_re_iface(
             self.dataplane,
-            node,
-            vrf,
-            ingress_iface,
-            flow.dst_ip.is_ipv6(),
+            hop.node,
+            hop.vrf,
+            hop.ingress_iface,
+            hop.flow.dst_ip.is_ipv6(),
         )?;
-        self.eval_interface_acl(node, lo_name, true, flow, meta, ingress_iface)
+        self.eval_interface_acl(
+            hop.node,
+            lo_name,
+            true,
+            hop.flow,
+            hop.meta,
+            hop.ingress_iface,
+        )
     }
 
     fn eval_interface_acl(
@@ -3097,7 +2700,7 @@ impl<'a> TracerouteEngine<'a> {
         let effective_iface = match_iface.unwrap_or(iface);
         let device_cfg = self.dataplane.snapshot().device(node).map(|d| &d.neutral);
         if flow.dst_ip.is_ipv4() {
-            let acl = self.lookup_ipv4_acl(node, iface, ingress)?;
+            let acl = lookup_ipv4_acl(self.dataplane, node, iface, ingress)?;
             let res = test_filter_full(
                 device_cfg,
                 acl,
@@ -3108,7 +2711,7 @@ impl<'a> TracerouteEngine<'a> {
             );
             Some((acl.name.clone(), res))
         } else {
-            let acl = self.lookup_ipv6_acl(node, iface, ingress)?;
+            let acl = lookup_ipv6_acl(self.dataplane, node, iface, ingress)?;
             let res = test_ipv6_filter_full(
                 device_cfg,
                 acl,
@@ -3119,14 +2722,6 @@ impl<'a> TracerouteEngine<'a> {
             );
             Some((acl.name.clone(), res))
         }
-    }
-
-    fn lookup_ipv4_acl(&self, node: &str, iface: &str, ingress: bool) -> Option<&IpAccessList> {
-        lookup_ipv4_acl(self.dataplane, node, iface, ingress)
-    }
-
-    fn lookup_ipv6_acl(&self, node: &str, iface: &str, ingress: bool) -> Option<&Ipv6AccessList> {
-        lookup_ipv6_acl(self.dataplane, node, iface, ingress)
     }
 }
 
@@ -3196,58 +2791,57 @@ pub(crate) fn find_junos_protect_re_iface<'a>(
         .map(|iface| iface.name.as_str())
 }
 
-pub(crate) fn lookup_ipv4_acl<'a>(
-    dataplane: &'a Dataplane,
-    node: &str,
-    iface: &str,
-    ingress: bool,
-) -> Option<&'a IpAccessList> {
-    if let Some(device) = dataplane.snapshot().device(node) {
-        let iface_cfg = device.neutral.interfaces.get(iface)?;
-        let name = if ingress {
-            iface_cfg.ingress_ipv4_acl()?
-        } else {
-            iface_cfg.egress_ipv4_acl()?
-        };
-        return device.neutral.ipv4_acls().and_then(|m| m.get(name));
-    }
-    if let Some(host) = dataplane.snapshot().host(node)
-        && host.interface == iface
-    {
-        return if ingress {
-            host.ingress_ipv4_acl.as_ref()
-        } else {
-            host.egress_ipv4_acl.as_ref()
-        };
-    }
-    None
+macro_rules! impl_lookup_acl {
+    ($fn_name:ident, $acl_ty:ty, $ing:ident, $eg:ident, $map:ident) => {
+        pub(crate) fn $fn_name<'a>(
+            dataplane: &'a Dataplane,
+            node: &str,
+            iface: &str,
+            ingress: bool,
+        ) -> Option<&'a $acl_ty> {
+            if let Some(device) = dataplane.snapshot().device(node) {
+                let ic = device.neutral.interfaces.get(iface)?;
+                let name = if ingress { ic.$ing() } else { ic.$eg() }?;
+                return device.neutral.$map().and_then(|m| m.get(name));
+            }
+            let host = dataplane
+                .snapshot()
+                .host(node)
+                .filter(|h| h.interface == iface)?;
+            if ingress {
+                host.$ing.as_ref()
+            } else {
+                host.$eg.as_ref()
+            }
+        }
+    };
 }
 
-pub(crate) fn lookup_ipv6_acl<'a>(
-    dataplane: &'a Dataplane,
-    node: &str,
-    iface: &str,
-    ingress: bool,
-) -> Option<&'a Ipv6AccessList> {
-    if let Some(device) = dataplane.snapshot().device(node) {
-        let iface_cfg = device.neutral.interfaces.get(iface)?;
-        let name = if ingress {
-            iface_cfg.ingress_ipv6_acl()?
-        } else {
-            iface_cfg.egress_ipv6_acl()?
-        };
-        return device.neutral.ipv6_acls().and_then(|m| m.get(name));
+impl_lookup_acl!(
+    lookup_ipv4_acl,
+    IpAccessList,
+    ingress_ipv4_acl,
+    egress_ipv4_acl,
+    ipv4_acls
+);
+impl_lookup_acl!(
+    lookup_ipv6_acl,
+    Ipv6AccessList,
+    ingress_ipv6_acl,
+    egress_ipv6_acl,
+    ipv6_acls
+);
+
+fn effective_zone_policy_flow(
+    config: &hier_config_ir::NeutralConfig,
+    flow: Flow,
+    meta: PacketMeta,
+) -> Flow {
+    if config.firewall_sessions().pre_nat_zone_policy {
+        meta.pre_dnat_flow.unwrap_or(flow)
+    } else {
+        flow
     }
-    if let Some(host) = dataplane.snapshot().host(node)
-        && host.interface == iface
-    {
-        return if ingress {
-            host.ingress_ipv6_acl.as_ref()
-        } else {
-            host.egress_ipv6_acl.as_ref()
-        };
-    }
-    None
 }
 
 fn record_zone_decision(
@@ -3329,20 +2923,12 @@ fn effective_final_flow_for_trace(
                             && e.original_ip == *original_ip
                             && e.translated_ip == *translated_ip
                     });
-                    match direction {
-                        NatDirection::Source => {
-                            flow.src_ip = *translated_ip;
-                            if let Some(entry) = nat_port {
-                                flow.src_port = entry.translated_port;
-                            }
-                        }
-                        NatDirection::Destination => {
-                            flow.dst_ip = *translated_ip;
-                            if let Some(entry) = nat_port {
-                                flow.dst_port = entry.translated_port;
-                            }
-                        }
-                    }
+                    flow = rewrite_flow_nat_dir(
+                        flow,
+                        *direction,
+                        *translated_ip,
+                        nat_port.map(|e| e.translated_port),
+                    );
                 }
                 TraceHopStep::LoadBalanced {
                     member_ip,
@@ -3384,6 +2970,21 @@ fn reverse_start_for_trace(trace: &Trace) -> Option<StartLocation> {
     }
 }
 
+enum TcOutcome {
+    Dropped,
+    Continue(Option<String>),
+}
+
+#[derive(Clone, Copy)]
+struct HopState<'a> {
+    node: &'a str,
+    vrf: &'a str,
+    ingress_iface: Option<&'a str>,
+    flow: Flow,
+    meta: PacketMeta,
+    depth: usize,
+}
+
 struct TraceCtx<'s> {
     visited: BTreeSet<VisitKey>,
     hops: Vec<TraceHop>,
@@ -3410,6 +3011,65 @@ impl TraceCtx<'_> {
             hops: branch_hops,
         });
     }
+
+    fn push_hop(
+        &mut self,
+        hop: HopState<'_>,
+        steps: Vec<TraceHopStep>,
+        disposition: FlowDisposition,
+    ) {
+        self.push_terminal(hop.node, hop.vrf, steps, disposition);
+    }
+
+    fn push_no_route(&mut self, hop: HopState<'_>, mut steps: Vec<TraceHopStep>) {
+        steps.push(TraceHopStep::NoRoute {
+            vrf: hop.vrf.to_string(),
+        });
+        self.push_hop(hop, steps, FlowDisposition::NoRoute);
+    }
+}
+
+fn push_transmitted_hop(
+    hops: &mut Vec<TraceHop>,
+    node: String,
+    vrf: &str,
+    mut steps: Vec<TraceHopStep>,
+    egress_iface: String,
+    next_hop_node: String,
+) {
+    steps.push(TraceHopStep::Transmitted {
+        egress_iface,
+        next_hop_node,
+        next_hop_iface: String::new(),
+    });
+    hops.push(TraceHop {
+        node,
+        vrf: vrf.to_string(),
+        steps,
+    });
+}
+
+pub(crate) const fn rewrite_flow_nat_dir(
+    mut flow: Flow,
+    direction: NatDirection,
+    ip: IpAddr,
+    port: Option<u16>,
+) -> Flow {
+    match direction {
+        NatDirection::Source => {
+            flow.src_ip = ip;
+            if let Some(p) = port {
+                flow.src_port = p;
+            }
+        }
+        NatDirection::Destination => {
+            flow.dst_ip = ip;
+            if let Some(p) = port {
+                flow.dst_port = p;
+            }
+        }
+    }
+    flow
 }
 
 fn single_trace(disposition: FlowDisposition, hops: Vec<TraceHop>) -> Vec<Trace> {
@@ -3537,18 +3197,22 @@ mod junos_protect_re_tests {
         let dp = Dataplane::from_snapshot(&snapshot);
         let engine = TracerouteEngine::new(&dp);
 
-        // Telnet to device's ge-0/0/0.0 IP must be blocked by lo0.0 PROTECT_RE filter.
-        let telnet_flow = Flow {
+        let tcp_flow = |dst: Ipv4Addr, src_port: u16, dst_port: u16| Flow {
             src_ip: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)),
-            dst_ip: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),
+            dst_ip: IpAddr::V4(dst),
             ip_protocol: 6,
-            src_port: 45000,
-            dst_port: 23,
+            src_port,
+            dst_port,
             icmp_type: 0,
             icmp_code: 0,
             tcp_flags: TcpFlags::default(),
         };
-        let denied = engine.trace(&StartLocation::interface("r1", "ge-0/0/0.0"), telnet_flow);
+
+        // Telnet to device's ge-0/0/0.0 IP must be blocked by lo0.0 PROTECT_RE filter.
+        let denied = engine.trace(
+            &StartLocation::interface("r1", "ge-0/0/0.0"),
+            tcp_flow(Ipv4Addr::new(10, 0, 0, 1), 45000, 23),
+        );
         assert_eq!(denied.len(), 1);
         assert_eq!(denied[0].disposition, FlowDisposition::DeniedIn);
         assert!(denied[0].hops[0].steps.iter().any(|s| matches!(
@@ -3557,17 +3221,10 @@ mod junos_protect_re_tests {
         )));
 
         // SSH to device's lo0.0 IP must be permitted by PROTECT_RE and Accepted.
-        let ssh_flow = Flow {
-            src_ip: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)),
-            dst_ip: IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)),
-            ip_protocol: 6,
-            src_port: 45001,
-            dst_port: 22,
-            icmp_type: 0,
-            icmp_code: 0,
-            tcp_flags: TcpFlags::default(),
-        };
-        let allowed = engine.trace(&StartLocation::interface("r1", "ge-0/0/0.0"), ssh_flow);
+        let allowed = engine.trace(
+            &StartLocation::interface("r1", "ge-0/0/0.0"),
+            tcp_flow(Ipv4Addr::new(192, 0, 2, 1), 45001, 22),
+        );
         assert_eq!(allowed.len(), 1);
         assert_eq!(allowed[0].disposition, FlowDisposition::Accepted);
         assert!(allowed[0].hops[0].steps.iter().any(|s| matches!(

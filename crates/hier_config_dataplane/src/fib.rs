@@ -24,7 +24,10 @@ use serde::{Deserialize, Serialize};
 use crate::bdd::{BddArena, BddId, BddLimitError};
 use crate::header_space::{HeaderSpace, VAR_IP_VERSION};
 use crate::ip_family::{IpFamily, Ipv4, Ipv6};
-use crate::rib::{MAX_RECURSION_DEPTH, ResolvedNextHop, RibNextHop, VrfRib};
+use crate::rib::{
+    MAX_RECURSION_DEPTH, ResolvedNextHop, RibNextHop, VrfRib, lpm_by_len_masks,
+    record_prefix_len_mask,
+};
 use crate::route_arena::{
     CompactNextHop, IfaceOrdinal, NeighborSlot, NextHopGroupId, PackedRibEntry, PackedVrfRib,
     RouteArena, VrfId,
@@ -404,6 +407,27 @@ impl PrefixTrie {
         self.nodes[idx].value == expected_val
     }
 
+    #[inline]
+    fn push_children<F: IpFamily>(
+        node: &TrieNode,
+        bits: F::Bits,
+        depth: u8,
+        stack: &mut Vec<(usize, F::Bits, u8)>,
+    ) {
+        if depth < F::BITS {
+            if node.children[1] != NO_CHILD {
+                stack.push((
+                    node.children[1] as usize,
+                    F::set_bit(bits, depth),
+                    depth + 1,
+                ));
+            }
+            if node.children[0] != NO_CHILD {
+                stack.push((node.children[0] as usize, bits, depth + 1));
+            }
+        }
+    }
+
     /// Visits every `(F::IrPrefix, value)` stored in this trie that is strictly more specific
     /// than `(q_net_bits, q_len)`, returning the deepest fallback `(len, value)` at `depth <= q_len`.
     /// Stops early and returns `Err(())` if `f` returns `false`.
@@ -438,17 +462,7 @@ impl PrefixTrie {
         if reached && q_len < F::BITS {
             let mut stack: Vec<(usize, F::Bits, u8)> =
                 Vec::with_capacity(usize::from(F::BITS - q_len) + 1);
-            let node = &self.nodes[idx];
-            if node.children[1] != NO_CHILD {
-                stack.push((
-                    node.children[1] as usize,
-                    F::set_bit(q_net_bits, q_len),
-                    q_len + 1,
-                ));
-            }
-            if node.children[0] != NO_CHILD {
-                stack.push((node.children[0] as usize, q_net_bits, q_len + 1));
-            }
+            Self::push_children::<F>(&self.nodes[idx], q_net_bits, q_len, &mut stack);
             while let Some((cur, bits, depth)) = stack.pop() {
                 let n = &self.nodes[cur];
                 if n.value != NO_VALUE {
@@ -458,14 +472,7 @@ impl PrefixTrie {
                         return Err(());
                     }
                 }
-                if depth < F::BITS {
-                    if n.children[1] != NO_CHILD {
-                        stack.push((n.children[1] as usize, F::set_bit(bits, depth), depth + 1));
-                    }
-                    if n.children[0] != NO_CHILD {
-                        stack.push((n.children[0] as usize, bits, depth + 1));
-                    }
-                }
+                Self::push_children::<F>(n, bits, depth, &mut stack);
             }
         }
         Ok((best_len, best_val))
@@ -486,16 +493,7 @@ impl PrefixTrie {
                 let prefix = F::ir_prefix_from_bits(bits, depth).unwrap_or_else(|| unreachable!());
                 f(prefix, node.value);
             }
-            if depth < F::BITS {
-                let c1 = node.children[1];
-                if c1 != NO_CHILD {
-                    stack.push((c1 as usize, F::set_bit(bits, depth), depth + 1));
-                }
-                let c0 = node.children[0];
-                if c0 != NO_CHILD {
-                    stack.push((c0 as usize, bits, depth + 1));
-                }
-            }
+            Self::push_children::<F>(node, bits, depth, &mut stack);
         }
     }
 
@@ -560,16 +558,7 @@ impl PrefixTrie {
                 }
             }
         }
-        [
-            (best_len[0], best_val[0]),
-            (best_len[1], best_val[1]),
-            (best_len[2], best_val[2]),
-            (best_len[3], best_val[3]),
-            (best_len[4], best_val[4]),
-            (best_len[5], best_val[5]),
-            (best_len[6], best_val[6]),
-            (best_len[7], best_val[7]),
-        ]
+        std::array::from_fn(|lane| (best_len[lane], best_val[lane]))
     }
 }
 
@@ -595,34 +584,42 @@ fn is_overridden_by_local(prefix: IpPrefix, local_ips: &BTreeSet<IpAddr>) -> boo
     }
 }
 
+fn intern_small_vec<K: Eq + std::hash::Hash + Clone, Id: Copy>(
+    vec: &mut Vec<K>,
+    map: &mut FxHashMap<K, Id>,
+    key: K,
+    make_id: impl Fn(usize) -> Id,
+) -> Id {
+    if map.is_empty() {
+        if let Some(pos) = vec.iter().position(|existing| existing == &key) {
+            return make_id(pos);
+        }
+        let id = make_id(vec.len());
+        vec.push(key);
+        if vec.len() > 16 {
+            for (i, item) in vec.iter().enumerate() {
+                map.insert(item.clone(), make_id(i));
+            }
+        }
+        return id;
+    }
+    if let Some(&id) = map.get(&key) {
+        return id;
+    }
+    let id = make_id(vec.len());
+    vec.push(key.clone());
+    map.insert(key, id);
+    id
+}
+
 fn intern_action_set<T: Eq + std::hash::Hash + Clone>(
     action_sets: &mut Vec<Vec<T>>,
     intern: &mut FxHashMap<Vec<T>, u32>,
     actions: Vec<T>,
 ) -> u32 {
-    if intern.is_empty() {
-        if let Some(pos) = action_sets.iter().position(|existing| existing == &actions) {
-            return u32::try_from(pos).unwrap_or_else(|_| unreachable!());
-        }
-        let id = u32::try_from(action_sets.len()).unwrap_or_else(|_| unreachable!());
-        action_sets.push(actions);
-        if action_sets.len() > 16 {
-            for (i, existing) in action_sets.iter().enumerate() {
-                intern.insert(
-                    existing.clone(),
-                    u32::try_from(i).unwrap_or_else(|_| unreachable!()),
-                );
-            }
-        }
-        return id;
-    }
-    if let Some(&id) = intern.get(&actions) {
-        return id;
-    }
-    let id = u32::try_from(action_sets.len()).unwrap_or_else(|_| unreachable!());
-    intern.insert(actions.clone(), id);
-    action_sets.push(actions);
-    id
+    intern_small_vec(action_sets, intern, actions, |i| {
+        u32::try_from(i).unwrap_or_else(|_| unreachable!())
+    })
 }
 
 /// Deterministic 128-bit FNV-1a-based structural hash (two independent 64-bit lanes).
@@ -718,29 +715,9 @@ fn intern_small_table<K: Eq + std::hash::Hash + Clone, Id: Copy>(
     key: K,
     make_id: fn(u16) -> Id,
 ) -> Id {
-    if map.is_empty() {
-        if let Some(pos) = vec.iter().position(|existing| existing == &key) {
-            return make_id(u16::try_from(pos).unwrap_or_else(|_| unreachable!()));
-        }
-        let id = make_id(u16::try_from(vec.len()).unwrap_or_else(|_| unreachable!()));
-        vec.push(key);
-        if vec.len() > 16 {
-            for (i, item) in vec.iter().enumerate() {
-                map.insert(
-                    item.clone(),
-                    make_id(u16::try_from(i).unwrap_or_else(|_| unreachable!())),
-                );
-            }
-        }
-        return id;
-    }
-    if let Some(&id) = map.get(&key) {
-        return id;
-    }
-    let id = make_id(u16::try_from(vec.len()).unwrap_or_else(|_| unreachable!()));
-    vec.push(key.clone());
-    map.insert(key, id);
-    id
+    intern_small_vec(vec, map, key, |i| {
+        make_id(u16::try_from(i).unwrap_or_else(|_| unreachable!()))
+    })
 }
 
 impl BindingBuilder {
@@ -984,15 +961,7 @@ impl<'a> PackedRibIndex<'a> {
                     continue;
                 }
                 if let Some(prefix) = arena.prefixes.get(pid) {
-                    match prefix {
-                        IpPrefix::V4(v4) => {
-                            v4_len_mask |= 1u64 << v4.prefix_len();
-                        }
-                        IpPrefix::V6(v6) => {
-                            let len = usize::from(v6.prefix_len());
-                            v6_len_mask[len / 64] |= 1u64 << (len % 64);
-                        }
-                    }
+                    record_prefix_len_mask(prefix, &mut v4_len_mask, &mut v6_len_mask);
                     grouped.push((prefix, &slice[start..i]));
                 }
             }
@@ -1035,55 +1004,12 @@ impl<'a> PackedRibIndex<'a> {
         if self.grouped.is_empty() {
             return None;
         }
-        match ip {
-            IpAddr::V4(v4) if self.v4_len_mask != 0 => {
-                let ip_bits = v4.to_bits();
-                let mut mask = self.v4_len_mask;
-                while mask != 0 {
-                    let len = u8::try_from(mask.ilog2()).unwrap_or_else(|_| unreachable!());
-                    mask &= !(1u64 << len);
-                    let net_bits = if len == 0 {
-                        0
-                    } else {
-                        ip_bits & (!0u32 << (32 - len))
-                    };
-                    let prefix = IpPrefix::V4(
-                        Ipv4Prefix::new(Ipv4Addr::from_bits(net_bits), len)
-                            .unwrap_or_else(|_| unreachable!()),
-                    );
-                    if let Ok(idx) = self.grouped.binary_search_by_key(&prefix, |&(p, _)| p) {
-                        return Some(self.grouped[idx]);
-                    }
-                }
-                None
-            }
-            IpAddr::V6(v6) if self.v6_len_mask != [0; 3] => {
-                let ip_bits = v6.to_bits();
-                for word_idx in (0..3).rev() {
-                    let mut mask = self.v6_len_mask[word_idx];
-                    while mask != 0 {
-                        let bit = mask.ilog2();
-                        mask &= !(1u64 << bit);
-                        let len = u8::try_from(word_idx * 64 + bit as usize)
-                            .unwrap_or_else(|_| unreachable!());
-                        let net_bits = if len == 0 {
-                            0
-                        } else {
-                            ip_bits & (!0u128 << (128 - len))
-                        };
-                        let prefix = IpPrefix::V6(
-                            Ipv6Prefix::new(Ipv6Addr::from_bits(net_bits), len)
-                                .unwrap_or_else(|_| unreachable!()),
-                        );
-                        if let Ok(idx) = self.grouped.binary_search_by_key(&prefix, |&(p, _)| p) {
-                            return Some(self.grouped[idx]);
-                        }
-                    }
-                }
-                None
-            }
-            _ => None,
-        }
+        lpm_by_len_masks(ip, self.v4_len_mask, self.v6_len_mask, |prefix| {
+            self.grouped
+                .binary_search_by_key(&prefix, |&(p, _)| p)
+                .ok()
+                .map(|idx| self.grouped[idx].1)
+        })
     }
 }
 
@@ -1522,34 +1448,20 @@ fn try_resolve_single_route_action_id<'a>(
     ip_cache: &mut FxHashMap<IpAddr, Option<(IpPrefix, u32)>>,
 ) -> Option<u32> {
     match &route.next_hop {
-        RibNextHop::InterfaceAndIp { interface, address } => Some(
-            *direct_fwd_cache
-                .entry((interface.as_str(), Some(*address)))
-                .or_insert_with(|| {
-                    intern_action_set(
-                        action_sets,
-                        action_intern,
-                        vec![FibAction::Forward {
-                            egress_iface: interface.clone(),
-                            arp_ip: Some(*address),
-                        }],
-                    )
-                }),
-        ),
-        RibNextHop::Interface { interface } => Some(
-            *direct_fwd_cache
-                .entry((interface.as_str(), None))
-                .or_insert_with(|| {
-                    intern_action_set(
-                        action_sets,
-                        action_intern,
-                        vec![FibAction::Forward {
-                            egress_iface: interface.clone(),
-                            arp_ip: None,
-                        }],
-                    )
-                }),
-        ),
+        RibNextHop::InterfaceAndIp { interface, address } => Some(intern_direct_fwd(
+            interface,
+            Some(*address),
+            action_sets,
+            action_intern,
+            direct_fwd_cache,
+        )),
+        RibNextHop::Interface { interface } => Some(intern_direct_fwd(
+            interface,
+            None,
+            action_sets,
+            action_intern,
+            direct_fwd_cache,
+        )),
         RibNextHop::Ip { address } => {
             let cached = cached_ip_action_id(
                 ip_cache,
@@ -1566,6 +1478,69 @@ fn try_resolve_single_route_action_id<'a>(
         }
         _ => None,
     }
+}
+
+fn intern_direct_fwd<'a>(
+    interface: &'a str,
+    arp_ip: Option<IpAddr>,
+    action_sets: &mut Vec<Vec<FibAction>>,
+    action_intern: &mut FxHashMap<Vec<FibAction>, u32>,
+    direct_fwd_cache: &mut FxHashMap<(&'a str, Option<IpAddr>), u32>,
+) -> u32 {
+    *direct_fwd_cache
+        .entry((interface, arp_ip))
+        .or_insert_with(|| {
+            intern_action_set(
+                action_sets,
+                action_intern,
+                vec![FibAction::Forward {
+                    egress_iface: interface.to_owned(),
+                    arp_ip,
+                }],
+            )
+        })
+}
+
+#[inline]
+fn best_local_connected<F: IpFamily>(
+    addr: F::Addr,
+    local_connected: &[(F::IrPrefix, u32)],
+) -> (i16, u32) {
+    let mut best_len: i16 = -1;
+    let mut best_id = NO_VALUE;
+    for &(prefix, id) in local_connected {
+        if F::ir_prefix_contains(prefix, addr) {
+            let plen = i16::from(F::ir_prefix_len(prefix));
+            if plen > best_len {
+                best_len = plen;
+                best_id = id;
+            }
+        }
+    }
+    (best_len, best_id)
+}
+
+#[inline]
+fn is_shadowed_by_overlay<F: IpFamily>(
+    prefix: F::IrPrefix,
+    local_ips: &[F::Addr],
+    local_connected: &[(F::IrPrefix, u32)],
+) -> bool {
+    (F::ir_prefix_len(prefix) == F::BITS
+        && local_ips
+            .binary_search(&F::ir_prefix_network(prefix))
+            .is_ok())
+        || local_connected
+            .binary_search_by_key(&prefix, |&(p, _)| p)
+            .is_ok()
+}
+
+fn sort_most_specific_first<F: IpFamily, V>(entries: &mut [(F::IrPrefix, V)]) {
+    entries.sort_by(|(a, _), (b, _)| {
+        F::ir_prefix_len(*b)
+            .cmp(&F::ir_prefix_len(*a))
+            .then_with(|| F::ir_prefix_addr(*a).cmp(&F::ir_prefix_addr(*b)))
+    });
 }
 
 impl VrfFib {
@@ -1798,17 +1773,8 @@ impl VrfFib {
                 continue;
             }
             let (shared_len, shared_id) = shared[lane];
-            let mut local_best_len: i16 = -1;
-            let mut local_best_id = NO_VALUE;
-            for &(prefix, id) in &self.local_connected_v4 {
-                if prefix.contains(v4) {
-                    let plen = i16::from(prefix.prefix_len());
-                    if plen > local_best_len {
-                        local_best_len = plen;
-                        local_best_id = id;
-                    }
-                }
-            }
+            let (local_best_len, local_best_id) =
+                best_local_connected::<Ipv4>(v4, &self.local_connected_v4);
             if local_best_len >= shared_len && local_best_id != NO_VALUE {
                 out[lane] = 1 + shared_count + local_best_id;
             } else if shared_id != NO_VALUE {
@@ -1877,17 +1843,7 @@ impl VrfFib {
             return Some((F::BITS, &ACCEPT_ACTIONS));
         }
         let (shared_len, shared_id) = trie.lookup_with_len::<F>(F::addr_to_bits(addr));
-        let mut local_best_len: i16 = -1;
-        let mut local_best_id = NO_VALUE;
-        for &(prefix, id) in local_connected {
-            if F::ir_prefix_contains(prefix, addr) {
-                let plen = i16::from(F::ir_prefix_len(prefix));
-                if plen > local_best_len {
-                    local_best_len = plen;
-                    local_best_id = id;
-                }
-            }
-        }
+        let (local_best_len, local_best_id) = best_local_connected::<F>(addr, local_connected);
         if local_best_len >= shared_len && local_best_id != NO_VALUE {
             Some((
                 u8::try_from(local_best_len).unwrap_or(0),
@@ -1980,15 +1936,7 @@ impl VrfFib {
         let mut out: Vec<(F::IrPrefix, &[FibAction])> =
             Vec::with_capacity(trie.len + local_connected.len() + local_ips.len());
         trie.for_each::<F>(|prefix, id| {
-            let shadowed_by_accept = F::ir_prefix_len(prefix) == F::BITS
-                && local_ips
-                    .binary_search(&F::ir_prefix_network(prefix))
-                    .is_ok();
-            let shadowed_by_local = !shadowed_by_accept
-                && local_connected
-                    .binary_search_by_key(&prefix, |&(p, _)| p)
-                    .is_ok();
-            if !shadowed_by_accept && !shadowed_by_local {
+            if !is_shadowed_by_overlay::<F>(prefix, local_ips, local_connected) {
                 out.push((prefix, self.resolved_action_sets[id as usize].as_slice()));
             }
         });
@@ -2000,11 +1948,7 @@ impl VrfFib {
                 .unwrap_or_else(|| unreachable!());
             out.push((prefix, &ACCEPT_ACTIONS));
         }
-        out.sort_by(|(a, _), (b, _)| {
-            F::ir_prefix_len(*b)
-                .cmp(&F::ir_prefix_len(*a))
-                .then_with(|| F::ir_prefix_addr(*a).cmp(&F::ir_prefix_addr(*b)))
-        });
+        sort_most_specific_first::<F, _>(&mut out);
         out
     }
 
@@ -2045,17 +1989,7 @@ impl VrfFib {
 
         let (mut best_len, shared_best_id) = trie
             .query_constrained::<F>(q_net_bits, q_len, |prefix, id| {
-                let shadowed_by_accept = F::ir_prefix_len(prefix) == F::BITS
-                    && local_ips
-                        .binary_search(&F::ir_prefix_network(prefix))
-                        .is_ok();
-                if shadowed_by_accept {
-                    return true;
-                }
-                let shadowed_by_local = local_connected
-                    .binary_search_by_key(&prefix, |&(p, _)| p)
-                    .is_ok();
-                if shadowed_by_local {
+                if is_shadowed_by_overlay::<F>(prefix, local_ips, local_connected) {
                     return true;
                 }
                 more_specific.push((prefix, self.resolved_action_sets[id as usize].as_slice()));
@@ -2105,11 +2039,7 @@ impl VrfFib {
             }
         }
 
-        more_specific.sort_by(|(a, _), (b, _)| {
-            F::ir_prefix_len(*b)
-                .cmp(&F::ir_prefix_len(*a))
-                .then_with(|| F::ir_prefix_addr(*a).cmp(&F::ir_prefix_addr(*b)))
-        });
+        sort_most_specific_first::<F, _>(&mut more_specific);
         Some((more_specific, fallback))
     }
 
@@ -2158,20 +2088,9 @@ impl VrfFib {
         if self.resolved_action_sets.iter().any(|s| s.len() > 1) {
             trie.for_each::<F>(|prefix, id| {
                 let actions = self.resolved_action_sets[id as usize].as_slice();
-                if actions.len() <= 1 {
-                    return;
-                }
-                let shadowed_by_accept = F::ir_prefix_len(prefix) == F::BITS
-                    && local_ips
-                        .binary_search(&F::ir_prefix_network(prefix))
-                        .is_ok();
-                if shadowed_by_accept {
-                    return;
-                }
-                let shadowed_by_local = local_connected
-                    .binary_search_by_key(&prefix, |&(p, _)| p)
-                    .is_ok();
-                if !shadowed_by_local {
+                if actions.len() > 1
+                    && !is_shadowed_by_overlay::<F>(prefix, local_ips, local_connected)
+                {
                     f(prefix, actions);
                 }
             });
@@ -2575,15 +2494,7 @@ fn try_build_vrf_fib_from_remote_base(
         let is_shadowed = shadowed.binary_search(&pid).is_ok();
 
         if is_overridden_by_local(prefix, local_ips) {
-            let is_connected_host = group.iter().all(|e| {
-                e.protocol() == crate::rib::RouteProtocol::Connected
-                    || arena.next_hop_groups.get(e.nh_group).is_some_and(|g| {
-                        !g.is_empty()
-                            && g.iter()
-                                .all(|nh| matches!(nh, CompactNextHop::Connected { .. }))
-                    })
-            });
-            if is_connected_host {
+            if is_packed_connected_host(group, arena) {
                 if is_shadowed {
                     if !in_base_trie(prefix) {
                         return None;
@@ -2652,6 +2563,16 @@ fn try_build_vrf_fib_from_remote_base(
             continue;
         }
         sort_and_dedup_packed_actions(&mut acts, packed);
+        let mut push_local = |pfx: IpPrefix, local_acts: &[PackedFibAction]| {
+            let concrete: Vec<FibAction> =
+                local_acts.iter().map(|&a| a.to_concrete(packed)).collect();
+            let local_id =
+                intern_action_set(&mut local_action_sets, &mut local_action_intern, concrete);
+            match pfx {
+                IpPrefix::V4(v4) => local_connected_v4.push((v4.canonical(), local_id)),
+                IpPrefix::V6(v6) => local_connected_v6.push((v6.canonical(), local_id)),
+            }
+        };
         if all_connected {
             let needs_base_entry = match prefix {
                 IpPrefix::V4(_) => base.v4_rel_id.is_some(),
@@ -2663,13 +2584,7 @@ fn try_build_vrf_fib_from_remote_base(
             if is_shadowed {
                 covered_shadowed += 1;
             }
-            let concrete: Vec<FibAction> = acts.iter().map(|&a| a.to_concrete(packed)).collect();
-            let local_id =
-                intern_action_set(&mut local_action_sets, &mut local_action_intern, concrete);
-            match prefix {
-                IpPrefix::V4(v4) => local_connected_v4.push((v4.canonical(), local_id)),
-                IpPrefix::V6(v6) => local_connected_v6.push((v6.canonical(), local_id)),
-            }
+            push_local(prefix, &acts);
         } else {
             let matches_dom = match prefix {
                 IpPrefix::V4(_) => dom_v4_acts.as_ref() == Some(&acts),
@@ -2691,26 +2606,15 @@ fn try_build_vrf_fib_from_remote_base(
                 if !is_static || is_shadowed {
                     return None;
                 }
-                let concrete: Vec<FibAction> =
-                    acts.iter().map(|&a| a.to_concrete(packed)).collect();
-                let local_id =
-                    intern_action_set(&mut local_action_sets, &mut local_action_intern, concrete);
-                match prefix {
-                    IpPrefix::V4(v4) => {
-                        non_dom_static_v4 += 1;
-                        if non_dom_static_v4 > MAX_LOCAL_STATIC_OVERLAY {
-                            return None;
-                        }
-                        local_connected_v4.push((v4.canonical(), local_id));
-                    }
-                    IpPrefix::V6(v6) => {
-                        non_dom_static_v6 += 1;
-                        if non_dom_static_v6 > MAX_LOCAL_STATIC_OVERLAY {
-                            return None;
-                        }
-                        local_connected_v6.push((v6.canonical(), local_id));
-                    }
+                let counter = match prefix {
+                    IpPrefix::V4(_) => &mut non_dom_static_v4,
+                    IpPrefix::V6(_) => &mut non_dom_static_v6,
+                };
+                *counter += 1;
+                if *counter > MAX_LOCAL_STATIC_OVERLAY {
+                    return None;
                 }
+                push_local(prefix, &acts);
             }
         }
     }
@@ -2774,6 +2678,19 @@ pub fn compile_host_fibs_from_packed_shared(
     })
 }
 
+fn is_packed_connected_host(entries: &[PackedRibEntry], arena: &RouteArena) -> bool {
+    !entries.is_empty()
+        && entries.iter().all(|e| {
+            e.protocol() == crate::rib::RouteProtocol::Connected
+                || arena.next_hop_groups.get(e.nh_group).is_some_and(|nhs| {
+                    !nhs.is_empty()
+                        && nhs
+                            .iter()
+                            .all(|nh| matches!(nh, CompactNextHop::Connected { .. }))
+                })
+        })
+}
+
 fn build_relative_fib_components_from_packed(
     packed: &PackedVrfRib,
     arena: &RouteArena,
@@ -2791,17 +2708,7 @@ fn build_relative_fib_components_from_packed(
 
     for &(prefix, entries) in &index.grouped {
         if is_overridden_by_local(prefix, local_ips) {
-            let is_connected_host = !entries.is_empty()
-                && entries.iter().all(|e| {
-                    e.protocol() == crate::rib::RouteProtocol::Connected
-                        || arena.next_hop_groups.get(e.nh_group).is_some_and(|nhs| {
-                            !nhs.is_empty()
-                                && nhs
-                                    .iter()
-                                    .all(|nh| matches!(nh, CompactNextHop::Connected { .. }))
-                        })
-                });
-            if is_connected_host {
+            if is_packed_connected_host(entries, arena) {
                 classified.push_connected_host(prefix);
             }
             continue;
@@ -3242,6 +3149,21 @@ enum TrieEvalResult {
     Multi(Vec<(Option<u32>, BddId)>),
 }
 
+impl TrieEvalResult {
+    const fn as_slice<'a>(
+        &'a self,
+        scratch: &'a mut [(Option<u32>, BddId); 1],
+    ) -> &'a [(Option<u32>, BddId)] {
+        match self {
+            Self::Single(k, b) => {
+                scratch[0] = (*k, *b);
+                scratch
+            }
+            Self::Multi(v) => v.as_slice(),
+        }
+    }
+}
+
 impl PrefixTrie {
     pub(crate) fn compile_bdd_partition_raw(
         &self,
@@ -3250,29 +3172,17 @@ impl PrefixTrie {
     ) -> Result<(Vec<(u32, BddId)>, BddId), BddLimitError> {
         let root_eval = self.eval_bdd(arena, 0, 0, None)?;
         let mut no_route = BddId::FALSE;
-        let by_action_set = match root_eval {
-            TrieEvalResult::Single(opt_id, raw_bdd) => {
-                let wrapped = arena.conj_var_above(VAR_IP_VERSION, is_v6, raw_bdd)?;
-                if let Some(set_id) = opt_id {
-                    vec![(set_id, wrapped)]
-                } else {
-                    no_route = wrapped;
-                    Vec::new()
-                }
+        let mut scratch = [(None, BddId::FALSE); 1];
+        let entries = root_eval.as_slice(&mut scratch);
+        let mut by_action_set = Vec::with_capacity(entries.len());
+        for &(opt_id, raw_bdd) in entries {
+            let wrapped = arena.conj_var_above(VAR_IP_VERSION, is_v6, raw_bdd)?;
+            if let Some(set_id) = opt_id {
+                by_action_set.push((set_id, wrapped));
+            } else {
+                no_route = wrapped;
             }
-            TrieEvalResult::Multi(entries) => {
-                let mut out = Vec::with_capacity(entries.len());
-                for (opt_id, raw_bdd) in entries {
-                    let wrapped = arena.conj_var_above(VAR_IP_VERSION, is_v6, raw_bdd)?;
-                    if let Some(set_id) = opt_id {
-                        out.push((set_id, wrapped));
-                    } else {
-                        no_route = wrapped;
-                    }
-                }
-                out
-            }
-        };
+        }
         Ok((by_action_set, no_route))
     }
 
@@ -3294,16 +3204,15 @@ impl PrefixTrie {
             return Ok(TrieEvalResult::Single(effective, BddId::TRUE));
         }
 
-        let left = if c0 == NO_CHILD {
-            TrieEvalResult::Single(effective, BddId::TRUE)
-        } else {
-            self.eval_bdd(arena, c0 as usize, bit_pos + 1, effective)?
+        let mut eval_child = |child| {
+            if child == NO_CHILD {
+                Ok(TrieEvalResult::Single(effective, BddId::TRUE))
+            } else {
+                self.eval_bdd(arena, child as usize, bit_pos + 1, effective)
+            }
         };
-        let right = if c1 == NO_CHILD {
-            TrieEvalResult::Single(effective, BddId::TRUE)
-        } else {
-            self.eval_bdd(arena, c1 as usize, bit_pos + 1, effective)?
-        };
+        let left = eval_child(c0)?;
+        let right = eval_child(c1)?;
 
         let var = HeaderSpace::dst_ip_var(u16::from(bit_pos));
         if let (TrieEvalResult::Single(kl, bl), TrieEvalResult::Single(kr, br)) = (&left, &right) {
@@ -3312,37 +3221,24 @@ impl PrefixTrie {
             }
             let bdd_l = arena.mk_above(var, *bl, BddId::FALSE)?;
             let bdd_r = arena.mk_above(var, BddId::FALSE, *br)?;
-            let mut merged = Vec::with_capacity(2);
             let ordered = if kl < kr {
                 [(*kl, bdd_l), (*kr, bdd_r)]
             } else {
                 [(*kr, bdd_r), (*kl, bdd_l)]
             };
-            for (k, b) in ordered {
-                if !b.is_false() {
-                    merged.push((k, b));
-                }
-            }
+            let merged = ordered.into_iter().filter(|(_, b)| !b.is_false()).collect();
             return Ok(TrieEvalResult::Multi(merged));
         }
 
         let mut single_l = [(None, BddId::FALSE); 1];
         let mut single_r = [(None, BddId::FALSE); 1];
-        let left_slice: &[(Option<u32>, BddId)] = match &left {
-            TrieEvalResult::Single(k, b) => {
-                single_l[0] = (*k, *b);
-                &single_l
-            }
-            TrieEvalResult::Multi(v) => v.as_slice(),
-        };
-        let right_slice: &[(Option<u32>, BddId)] = match &right {
-            TrieEvalResult::Single(k, b) => {
-                single_r[0] = (*k, *b);
-                &single_r
-            }
-            TrieEvalResult::Multi(v) => v.as_slice(),
-        };
-        merge_eval_slices(arena, var, left_slice, right_slice).map(TrieEvalResult::Multi)
+        merge_eval_slices(
+            arena,
+            var,
+            left.as_slice(&mut single_l),
+            right.as_slice(&mut single_r),
+        )
+        .map(TrieEvalResult::Multi)
     }
 }
 
@@ -3692,83 +3588,39 @@ mod tests {
         );
 
         // Recursive IPv4/IPv6 (1-hop, multi-hop, ECMP, cycles, unresolvable)
-        for (pfx, proto, ad, addr) in [
-            (
-                v4_pfx(10, 20, 0, 0, 24),
-                RouteProtocol::Ibgp,
-                200,
-                v4_ip(192, 0, 2, 2),
-            ),
-            (
-                v4_pfx(10, 21, 0, 0, 24),
-                RouteProtocol::Static,
-                1,
-                v4_ip(10, 1, 0, 5),
-            ),
-            (
-                v4_pfx(10, 22, 0, 0, 24),
-                RouteProtocol::Static,
-                1,
-                v4_ip(10, 99, 1, 1),
-            ),
-            (
-                v4_pfx(10, 23, 0, 0, 24),
-                RouteProtocol::Static,
-                1,
-                v4_ip(172, 16, 5, 5),
-            ),
-            (
-                v4_pfx(10, 30, 0, 0, 24),
-                RouteProtocol::Ibgp,
-                200,
-                v4_ip(10, 20, 0, 1),
-            ),
-            (
-                v4_pfx(10, 31, 0, 0, 24),
-                RouteProtocol::Ibgp,
-                200,
-                v4_ip(10, 10, 5, 5),
-            ),
-            (
-                v6_pfx("2001:db8:20::", 48),
-                RouteProtocol::Ibgp,
-                200,
-                "2001:db8:1::2".parse().expect("valid v6"),
-            ),
-            (
-                v4_pfx(10, 40, 0, 0, 24),
-                RouteProtocol::Static,
-                1,
-                v4_ip(10, 41, 0, 1),
-            ),
-            (
-                v4_pfx(10, 41, 0, 0, 24),
-                RouteProtocol::Static,
-                1,
-                v4_ip(10, 40, 0, 1),
-            ),
-            (
-                v4_pfx(10, 42, 0, 0, 24),
-                RouteProtocol::Static,
-                1,
-                v4_ip(10, 42, 0, 1),
-            ),
-            (
-                v4_pfx(10, 50, 0, 0, 24),
-                RouteProtocol::Static,
-                1,
-                v4_ip(203, 0, 113, 99),
-            ),
+        let (ibgp, stat) = (RouteProtocol::Ibgp, RouteProtocol::Static);
+        for (o2, proto, ad, nh) in [
+            (20, ibgp, 200, (192, 0, 2, 2)),
+            (21, stat, 1, (10, 1, 0, 5)),
+            (22, stat, 1, (10, 99, 1, 1)),
+            (23, stat, 1, (172, 16, 5, 5)),
+            (30, ibgp, 200, (10, 20, 0, 1)),
+            (31, ibgp, 200, (10, 10, 5, 5)),
+            (40, stat, 1, (10, 41, 0, 1)),
+            (41, stat, 1, (10, 40, 0, 1)),
+            (42, stat, 1, (10, 42, 0, 1)),
+            (50, stat, 1, (203, 0, 113, 99)),
         ] {
+            let nh_ip = v4_ip(nh.0, nh.1, nh.2, nh.3);
             add_route(
                 &mut routes,
-                pfx,
+                v4_pfx(10, o2, 0, 0, 24),
                 proto,
                 ad,
                 0,
-                RibNextHop::Ip { address: addr },
+                RibNextHop::Ip { address: nh_ip },
             );
         }
+        add_route(
+            &mut routes,
+            v6_pfx("2001:db8:20::", 48),
+            ibgp,
+            200,
+            0,
+            RibNextHop::Ip {
+                address: "2001:db8:1::2".parse().expect("valid v6"),
+            },
+        );
 
         // Depth-limit guard chain exceeding MAX_RECURSION_DEPTH (18 hops)
         for hop in 0u8..18 {

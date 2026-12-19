@@ -464,6 +464,76 @@ pub(crate) fn all_shortest_paths_avoid_failure(
 }
 
 #[allow(clippy::too_many_arguments)]
+pub(crate) fn compute_repair_list_with(
+    nodes: &[String],
+    hops: &[CspfHop],
+    dest: &str,
+    algo: u8,
+    metric_type: TeMetricType,
+    exclude_aff: &BTreeSet<String>,
+    include_any_aff: &BTreeSet<String>,
+    include_all_aff: &BTreeSet<String>,
+    fail: &FailureSet,
+    ted: &TrafficEngineeringDb,
+    has_node_sid: impl Fn(&str) -> bool,
+) -> (Vec<TiLfaSid>, usize) {
+    let k = nodes.len().saturating_sub(1);
+    if k <= 1 {
+        return (Vec::new(), k);
+    }
+    let avoids = |origin: &str, target: &str| {
+        all_shortest_paths_avoid_failure(
+            origin,
+            target,
+            metric_type,
+            exclude_aff,
+            include_any_aff,
+            include_all_aff,
+            fail,
+            ted,
+        )
+    };
+
+    // 1. Earliest node `nodes[q]` (`1..=k`) in Q-space(dest, X).
+    let q = (1..=k).find(|&idx| avoids(&nodes[idx], dest)).unwrap_or(k);
+
+    // 2. Recursively bridge `cur = 1` (backup neighbor v_1) to `q` using P-space + Adj-SIDs.
+    let mut sids = Vec::new();
+    let mut cur = 1usize;
+    while cur < q {
+        let p = (cur..=q)
+            .rev()
+            .find(|&idx| {
+                (idx == cur || has_node_sid(&nodes[idx])) && avoids(&nodes[cur], &nodes[idx])
+            })
+            .unwrap_or(cur);
+
+        if p == q {
+            sids.push(TiLfaSid::Node {
+                router: nodes[q].clone(),
+                algo,
+            });
+            cur = q;
+        } else {
+            if p > cur {
+                sids.push(TiLfaSid::Node {
+                    router: nodes[p].clone(),
+                    algo,
+                });
+            }
+            sids.push(TiLfaSid::Adj {
+                from: nodes[p].clone(),
+                iface: hops[p].from_iface.clone(),
+                to: nodes[p + 1].clone(),
+            });
+            cur = p + 1;
+        }
+    }
+
+    (sids, q)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn compute_repair_list(
     pc_path: &CspfPath,
     dest: &str,
@@ -476,72 +546,19 @@ fn compute_repair_list(
     ted: &TrafficEngineeringDb,
     sr_idx: &SrDomainIndex,
 ) -> (Vec<TiLfaSid>, usize) {
-    let v = &pc_path.nodes;
-    let k = v.len().saturating_sub(1);
-    if k <= 1 {
-        return (Vec::new(), k);
-    }
-
-    // 1. Earliest node `v[q]` (`1..=k`) in Q-space(dest, X).
-    let q = (1..=k)
-        .find(|&idx| {
-            all_shortest_paths_avoid_failure(
-                &v[idx],
-                dest,
-                metric_type,
-                exclude_aff,
-                include_any_aff,
-                include_all_aff,
-                fail,
-                ted,
-            )
-        })
-        .unwrap_or(k);
-
-    // 2. Recursively bridge `cur = 1` (backup neighbor v_1) to `q` using P-space + Adj-SIDs.
-    let mut sids = Vec::new();
-    let mut cur = 1usize;
-    while cur < q {
-        let p = (cur..=q)
-            .rev()
-            .find(|&idx| {
-                (idx == cur || sr_idx.node_sid(&v[idx], algo).is_some())
-                    && all_shortest_paths_avoid_failure(
-                        &v[cur],
-                        &v[idx],
-                        metric_type,
-                        exclude_aff,
-                        include_any_aff,
-                        include_all_aff,
-                        fail,
-                        ted,
-                    )
-            })
-            .unwrap_or(cur);
-
-        if p == q {
-            sids.push(TiLfaSid::Node {
-                router: v[q].clone(),
-                algo,
-            });
-            cur = q;
-        } else {
-            if p > cur {
-                sids.push(TiLfaSid::Node {
-                    router: v[p].clone(),
-                    algo,
-                });
-            }
-            sids.push(TiLfaSid::Adj {
-                from: v[p].clone(),
-                iface: pc_path.hops[p].from_iface.clone(),
-                to: v[p + 1].clone(),
-            });
-            cur = p + 1;
-        }
-    }
-
-    (sids, q)
+    compute_repair_list_with(
+        &pc_path.nodes,
+        &pc_path.hops,
+        dest,
+        algo,
+        metric_type,
+        exclude_aff,
+        include_any_aff,
+        include_all_aff,
+        fail,
+        ted,
+        |node| sr_idx.node_sid(node, algo).is_some(),
+    )
 }
 
 fn materialize_repair_action(
