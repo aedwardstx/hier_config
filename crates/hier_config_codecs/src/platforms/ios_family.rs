@@ -831,7 +831,10 @@ pub(crate) fn append_acl_tail_tokens(
 
 /// Lowers an `ip prefix-list <name> [seq <n>] permit|deny <prefix> [ge <n>] [le <n>]` line.
 pub(crate) fn lower_prefix_list_line(text: &str, model: &mut NeutralConfig) -> bool {
-    let Some(rest) = text.strip_prefix("ip prefix-list ") else {
+    let Some(rest) = text
+        .strip_prefix("ip prefix-list ")
+        .or_else(|| text.strip_prefix("ipv6 prefix-list "))
+    else {
         return false;
     };
     let Some((name, tail)) = rest.split_once(char::is_whitespace) else {
@@ -921,11 +924,7 @@ pub(crate) fn emit_prefix_lists(
     let dedup = dialect == IosDialect::CiscoIos;
     for pl in prefix_lists.values() {
         for (idx, entry) in pl.entries.iter().enumerate() {
-            let family = if dialect == IosDialect::AristaEos && entry.prefix.is_ipv6() {
-                "ipv6"
-            } else {
-                "ip"
-            };
+            let family = if entry.prefix.is_ipv6() { "ipv6" } else { "ip" };
             let mut line = format!("{family} prefix-list {}", pl.name);
             let seq = if dialect == IosDialect::ArubaAoscx {
                 Some(synth_acl_seq(entry.sequence, idx))
@@ -1248,11 +1247,15 @@ pub(crate) fn lower_route_map_stanza(
 /// Parses a BGP origin keyword (`igp`, `egp`, `incomplete`).
 #[inline]
 pub(crate) fn parse_bgp_origin(tok: &str) -> Option<BgpOrigin> {
-    match tok.trim() {
+    let t = tok.trim();
+    match t {
         "igp" => Some(BgpOrigin::Igp),
         "egp" => Some(BgpOrigin::Egp),
         "incomplete" => Some(BgpOrigin::Incomplete),
-        _ => None,
+        _ => t
+            .strip_prefix("egp ")
+            .and_then(|asn| asn.trim().parse::<u32>().ok())
+            .map(|_| BgpOrigin::Egp),
     }
 }
 
@@ -1334,12 +1337,16 @@ pub(crate) fn lower_route_map_child(
             }
             return true;
         }
-    } else if dialect == IosDialect::CiscoNxos
-        && let Some(ifaces_s) = child.strip_prefix("match interface ")
-    {
+    } else if let Some(ifaces_s) = child.strip_prefix("match interface ") {
         let ifaces: Vec<String> = ifaces_s
             .split_whitespace()
-            .map(canonicalize_nxos_interface_name)
+            .map(|s| {
+                if dialect == IosDialect::CiscoNxos {
+                    canonicalize_nxos_interface_name(s)
+                } else {
+                    s.to_string()
+                }
+            })
             .filter(|s| !s.is_empty())
             .collect();
         if !ifaces.is_empty() {
@@ -1412,7 +1419,9 @@ pub(crate) fn lower_route_map_child(
             stmt.set_metric = val;
         }
         return true;
-    } else if let Some(nh) = strip_parse::<IpAddr>(child, "set ip next-hop ") {
+    } else if let Some(nh) = strip_parse::<IpAddr>(child, "set ip next-hop ")
+        .or_else(|| strip_parse::<IpAddr>(child, "set ipv6 next-hop "))
+    {
         stmt.set_next_hop = Some(nh);
         return true;
     } else if dialect == IosDialect::AristaEos
@@ -1567,7 +1576,7 @@ pub(crate) fn emit_route_policies(
                     e.line(rm_id, &format!("match ip address {acl}"))?;
                 }
             }
-            if dialect == IosDialect::CiscoNxos && !stmt.match_interfaces.is_empty() {
+            if !stmt.match_interfaces.is_empty() {
                 e.line(
                     rm_id,
                     &format!("match interface {}", stmt.match_interfaces.join(" ")),
@@ -1683,7 +1692,12 @@ fn emit_route_map_as_path_and_nh(
     };
     let emit_nh = |t: &mut Tree| -> Result<(), RenderError> {
         if let Some(nh) = stmt.set_next_hop {
-            t.add_child(rm_id, &format!("set ip next-hop {nh}"), dedup, dedup)?;
+            let kw = if nh.is_ipv6() {
+                "set ipv6 next-hop"
+            } else {
+                "set ip next-hop"
+            };
+            t.add_child(rm_id, &format!("{kw} {nh}"), dedup, dedup)?;
         }
         Ok(())
     };
@@ -3279,9 +3293,7 @@ pub(crate) fn lower_ospf_child(child: &str, proc: &mut OspfProcess, dialect: Ios
     if let Some(rest) = child.strip_prefix("network ") {
         let tokens: Vec<&str> = rest.split_whitespace().collect();
         let parsed = match tokens.as_slice() {
-            [cidr, "area", area_s] if dialect == IosDialect::AristaEos => {
-                cidr.parse::<Ipv4Prefix>().ok().zip(parse_ospf_area(area_s))
-            }
+            [cidr, "area", area_s] => cidr.parse::<Ipv4Prefix>().ok().zip(parse_ospf_area(area_s)),
             [ip_s, wc_s, "area", area_s] => (|| {
                 let (ip, wc, area) = (
                     ip_s.parse::<Ipv4Addr>().ok()?,
@@ -3643,7 +3655,7 @@ pub(crate) fn lower_interface_l3_leaf(
             && !donor.is_empty()
         {
             iface.l3_mut().unnumbered_donor = Some(canonicalize_eos_interface_name(donor));
-            return false;
+            return true;
         }
         let effective = if dialect == IosDialect::AristaEos {
             rest.strip_prefix("virtual ").unwrap_or(rest).trim()
@@ -3675,11 +3687,11 @@ pub(crate) fn lower_interface_l3_leaf(
             && !donor.is_empty()
         {
             iface.l3_mut().unnumbered_donor = Some(canonicalize_eos_interface_name(donor));
-            return false;
+            return true;
         }
         if text == "ipv6 enable" {
             iface.l3_mut().ipv4_forwarding_enabled = true;
-            return false;
+            return true;
         }
         if let Some(tok) = text
             .strip_prefix("ip virtual-router address ")

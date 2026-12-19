@@ -401,6 +401,7 @@ where
             proc.auto_summary = true;
             true
         }
+        ["exit-address-family"] => true,
         ["network", rest @ ..] => parse_network_prefix(rest)
             .map(|prefix| {
                 let net = EigrpNetwork::new(prefix);
@@ -497,6 +498,7 @@ where
             .filter(|hops| (1..=16).contains(hops))
             .map(|hops| proc.default_metric = Some(hops))
             .is_some(),
+        ["exit-address-family"] => true,
         _ => false,
     }
 }

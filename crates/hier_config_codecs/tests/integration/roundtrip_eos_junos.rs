@@ -40,7 +40,7 @@ fn eos_r2_fixture_lossless_roundtrip() {
         m.routing.static_routes.len() => 7;
         m.interfaces["Ethernet1"].switchport_mode() => Some(SwitchportMode::Routed);
         m.interfaces["Ethernet1"].ipv4_addresses() => vec![v4_pfx("198.51.100.2/30")];
-        lowered.residual.leaf_lineages().len() => 2;
+        lowered.residual.leaf_lineages().len() => 0;
     );
 }
 
@@ -388,7 +388,7 @@ fn cross_vendor_strict_errors_and_audit_drop_reports_residuals() {
     let eos_raw = "\
 hostname eos-with-res
 enable secret 5 $1$secret$hashvalue
-ip routing
+vendor-custom-residual 1
 interface Ethernet1
    ip address 192.0.2.1/30
 ";

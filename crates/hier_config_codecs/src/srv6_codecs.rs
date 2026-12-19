@@ -451,6 +451,23 @@ fn lower_xr_srv6_candidate_paths(
                         pref_ok = false;
                     }
                 }
+                ["dynamic"] => {
+                    if let Some(metric_type) = lower_xr_srv6_dynamic_block(tree, scid, consumed) {
+                        out.push(Srv6CandidatePath {
+                            preference,
+                            kind: Srv6CandidatePathKind::Dynamic {
+                                metric_type,
+                                max_metric: None,
+                                affinity_exclude_any: BTreeSet::new(),
+                                affinity_include_any: BTreeSet::new(),
+                                affinity_include_all: BTreeSet::new(),
+                            },
+                        });
+                        consumed.mark(scid);
+                    } else {
+                        pref_ok = false;
+                    }
+                }
                 _ => pref_ok = false,
             }
         }
@@ -464,6 +481,61 @@ fn lower_xr_srv6_candidate_paths(
         consumed.mark(cp_id);
     }
     all_ok
+}
+
+fn lower_xr_srv6_dynamic_block(
+    tree: &Tree,
+    dyn_id: NodeId,
+    consumed: &mut ConsumedNodes,
+) -> Option<TeMetricType> {
+    let mut metric_type = TeMetricType::Igp;
+    let mut dyn_ok = true;
+    for dcid in tree.arena[dyn_id].children.iter() {
+        let Some(dc) = tree.get(dcid) else {
+            continue;
+        };
+        let dtoks: Vec<&str> = dc.text.split_whitespace().collect();
+        match dtoks.as_slice() {
+            ["metric", "type", tok] => {
+                if let Some(mt) = TeMetricType::parse_token(tok) {
+                    metric_type = mt;
+                    consumed.mark(dcid);
+                } else {
+                    dyn_ok = false;
+                }
+            }
+            ["metric"] => {
+                let mut metric_ok = true;
+                for mcid in tree.arena[dcid].children.iter() {
+                    let Some(mc) = tree.get(mcid) else {
+                        continue;
+                    };
+                    let mtoks: Vec<&str> = mc.text.split_whitespace().collect();
+                    match mtoks.as_slice() {
+                        ["type", tok] => {
+                            if let Some(mt) = TeMetricType::parse_token(tok) {
+                                metric_type = mt;
+                                consumed.mark(mcid);
+                            } else {
+                                metric_ok = false;
+                            }
+                        }
+                        ["margin", ..] => {
+                            consumed.mark(mcid);
+                        }
+                        _ => metric_ok = false,
+                    }
+                }
+                if metric_ok {
+                    consumed.mark(dcid);
+                } else {
+                    dyn_ok = false;
+                }
+            }
+            _ => dyn_ok = false,
+        }
+    }
+    dyn_ok.then_some(metric_type)
 }
 
 /// Emits IOS-XR `segment-routing -> srv6` stanza losslessly.

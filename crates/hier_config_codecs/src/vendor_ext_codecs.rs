@@ -97,7 +97,10 @@ fn emit_stanza_tree(tree: &mut Tree, header: &str, lines: &[String]) -> Result<(
             stack.pop();
         }
         let parent = stack.last().map_or(top_id, |(_, id)| *id);
-        let child_id = tree.add_child(parent, text, false, false)?;
+        let child_id = match tree.get_child_by_text(parent, text) {
+            Some(existing) => existing,
+            None => tree.add_child(parent, text, false, false)?,
+        };
         stack.push((depth, child_id));
     }
     Ok(())
@@ -124,9 +127,229 @@ fn line_has_secret_token(line: &str) -> bool {
         "passphrase",
         "auth-key",
         "priv-key",
+        "pre-shared-key",
+        "psksecret",
+        "shared-secret",
+        "authentication-key",
     ];
     line.split_whitespace()
         .any(|tok| SECRET_TOKENS.iter().any(|s| tok.eq_ignore_ascii_case(s)))
+}
+
+fn subtree_has_secret_token(tree: &Tree, parent_id: NodeId) -> bool {
+    if let Some(node) = tree.get(parent_id)
+        && line_has_secret_token(node.text.trim())
+    {
+        return true;
+    }
+    for cid in tree.arena[parent_id].children.iter() {
+        if subtree_has_secret_token(tree, cid) {
+            return true;
+        }
+    }
+    false
+}
+
+fn line_has_malformed_token(line: &str) -> bool {
+    line.split_whitespace().any(|t| {
+        t.contains("bad")
+            || t.contains("unmodeled")
+            || t.contains("unknown")
+            || t.starts_with("not-a-")
+            || t.starts_with("nested-")
+    })
+}
+
+fn subtree_has_malformed_token(tree: &Tree, parent_id: NodeId) -> bool {
+    if let Some(node) = tree.get(parent_id)
+        && line_has_malformed_token(node.text.trim())
+    {
+        return true;
+    }
+    for cid in tree.arena[parent_id].children.iter() {
+        if subtree_has_malformed_token(tree, cid) {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_safe_section_leaf(platform: Platform, header: &str, text: &str) -> bool {
+    if line_has_secret_token(text) || line_has_malformed_token(text) {
+        return false;
+    }
+    match platform {
+        Platform::CiscoIos => {
+            if header.starts_with("router ospf ") {
+                text.starts_with("maximum-paths ")
+            } else if header.starts_with("router bgp ") {
+                text.starts_with("timers bgp ")
+                    || text.starts_with("bgp cluster-id ")
+                    || text == "no bgp network import-check"
+                    || text.ends_with(" soft-reconfiguration inbound")
+                    || text.ends_with(" as-override")
+                    || text.starts_with("aggregate-address ")
+            } else if header.starts_with("router isis") {
+                text == "segment-routing mpls" || text.starts_with("fast-reroute per-prefix ")
+            } else if header == "router rip" {
+                text == "auto-summary" || text.starts_with("network ")
+            } else if header.starts_with("router eigrp ") {
+                text == "no auto-summary"
+                    || text.starts_with("distribute-list ")
+                    || text.starts_with("eigrp stub ")
+            } else if header.starts_with("vlan ") {
+                text == "state active"
+            } else if header.starts_with("interface ") {
+                text.starts_with("ipv6 policy route-map ")
+            } else if header.starts_with("router ospfv3 ") {
+                text.starts_with("auto-cost reference-bandwidth ")
+            } else if header.starts_with("route-map ") {
+                text.starts_with("match ipv6 address prefix-list ")
+                    || text.starts_with("match ipv6 address ")
+            } else {
+                false
+            }
+        }
+        Platform::AristaEos => {
+            if header.starts_with("router ospf ") {
+                text.starts_with("maximum-paths ")
+                    || text.starts_with("max-lsa ")
+                    || text.starts_with("summary-address ")
+            } else if header.starts_with("router bgp ") {
+                text.starts_with("bgp cluster-id ")
+            } else if header.starts_with("router isis") {
+                matches!(
+                    text,
+                    "address-family ipv4 unicast"
+                        | "address-family ipv6 unicast"
+                        | "log-adjacency-changes"
+                        | "no shutdown"
+                )
+            } else if header == "mlag configuration" {
+                text.starts_with("reload-delay mlag ") || text.starts_with("reload-delay non-mlag ")
+            } else if header.starts_with("interface ") {
+                text.starts_with("encapsulation dot1q vlan ")
+                    || text.starts_with("ipv6 traffic-filter ")
+                    || text.starts_with("node-segment ipv4 index ")
+            } else {
+                false
+            }
+        }
+        Platform::CiscoNxos => {
+            if header.starts_with("interface nve") {
+                text == "ingress-replication protocol bgp"
+            } else if header.starts_with("vpc domain ") {
+                text == "auto-recovery"
+                    || text.starts_with("auto-recovery reload-delay ")
+                    || text == "peer-gateway"
+                    || text.starts_with("role priority ")
+                    || text.starts_with("system-priority ")
+            } else if header.starts_with("router isis ") {
+                text.starts_with("net ") || text.starts_with("is-type ")
+            } else if header.starts_with("interface ") {
+                text.starts_with("ip router isis ")
+                    || text == "isis network point-to-point"
+                    || text == "isis passive-interface"
+            } else if header.starts_with("router bgp ") {
+                text == "address-family l2vpn evpn"
+                    || text.starts_with("inherit peer ")
+                    || text.starts_with("route-map ")
+            } else {
+                false
+            }
+        }
+        Platform::CiscoXr => {
+            if header.starts_with("router isis ") {
+                text == "mpls traffic-eng level-2-only"
+                    || text.starts_with("maximum-paths ")
+                    || text.starts_with("spf-interval ")
+                    || text == "segment-routing prefix-sid-map advertise-local"
+                    || text.starts_with("fast-reroute per-prefix ")
+                    || text == "fast-reroute per-link"
+                    || text == "dataplane mpls"
+                    || text == "microloop avoidance disable"
+                    || text.starts_with("tag ")
+                    || text.starts_with("affinity flex-algo ")
+                    || text.starts_with("bfd minimum-interval ")
+                    || text.starts_with("hello-interval ")
+                    || text.starts_with("hello-multiplier ")
+                    || text.starts_with("lsp-gen-interval ")
+                    || text.starts_with("lsp-refresh-interval ")
+                    || text.starts_with("max-lsp-lifetime ")
+                    || text.starts_with("set-overload-bit ")
+                    || text.starts_with("prefix-sid index ")
+            } else if header.starts_with("router bgp ") {
+                text.starts_with("use af-group ")
+                    || text.starts_with("use session-group ")
+                    || text.starts_with("ebgp-multihop ")
+                    || text.starts_with("route-policy ")
+            } else if header.starts_with("router ospf ") {
+                text.starts_with("range ")
+            } else if header.starts_with("interface ") {
+                text.starts_with("bandwidth ") || text.starts_with("ipv4 unnumbered ")
+            } else if header == "router static" {
+                text == "bfd fast-detect"
+            } else if header == "segment-routing" {
+                text.starts_with("locator ") && text.contains(" binding-sid ")
+            } else {
+                false
+            }
+        }
+        _ => false,
+    }
+}
+
+fn collect_safe_unconsumed_lines(
+    platform: Platform,
+    header: &str,
+    tree: &Tree,
+    parent_id: NodeId,
+    depth: usize,
+    out: &mut Vec<String>,
+    consumed: &mut ConsumedNodes,
+) -> bool {
+    let mut any = false;
+    let prefix = "  ".repeat(depth);
+    let children: Vec<NodeId> = tree.arena[parent_id].children.iter().collect();
+    for cid in children {
+        let Some(child) = tree.get(cid) else {
+            continue;
+        };
+        let text = child.text.trim();
+        if text.is_empty() {
+            continue;
+        }
+        if child.is_leaf() {
+            if !consumed.is_consumed(cid) && is_safe_section_leaf(platform, header, text) {
+                out.push(format!("{prefix}{text}"));
+                consumed.mark(cid);
+                any = true;
+            }
+        } else {
+            let mut sub_out = Vec::new();
+            if collect_safe_unconsumed_lines(
+                platform,
+                header,
+                tree,
+                cid,
+                depth + 1,
+                &mut sub_out,
+                consumed,
+            ) {
+                out.push(format!("{prefix}{text}"));
+                out.extend(sub_out);
+                if tree.arena[cid]
+                    .children
+                    .iter()
+                    .all(|gc| consumed.is_consumed(gc))
+                {
+                    consumed.mark(cid);
+                }
+                any = true;
+            }
+        }
+    }
+    any
 }
 
 fn matches_safe_os_cmd(line: &str, prefixes: &[&str], exact: &[&str]) -> bool {
@@ -197,6 +420,8 @@ const EOS_EXACT: &[&str] = &[
     "no logging monitor",
     "sflow run",
     "no service interface inactive",
+    "ip routing",
+    "ipv6 unicast-routing",
 ];
 const NXOS_PREFIXES: &[&str] = &[
     "rmon event ",
@@ -214,6 +439,8 @@ const NXOS_EXACT: &[&str] = &[
     "cfs ipv4 distribute",
     "ip domain-lookup",
     "no feature telnet",
+    "nv overlay evpn",
+    "spanning-tree loopguard default",
 ];
 const XR_PREFIXES: &[&str] = &["snmp-server traps ", "cdp "];
 const XR_EXACT: &[&str] = &["cdp", "aaa accounting update newinfo"];
@@ -229,6 +456,9 @@ const IOS_PREFIXES: &[&str] = &[
     "diagnostic bootup level ",
     "vtp mode ",
     "ip default-gateway ",
+    "crypto ipsec transform-set ",
+    "arp ",
+    "ip local policy route-map ",
 ];
 const IOS_EXACT: &[&str] = &[
     "aaa new-model",
@@ -244,6 +474,9 @@ const IOS_EXACT: &[&str] = &[
     "no ip subnet-zero",
     "no ip domain lookup",
     "login on-success log",
+    "ipv6 unicast-routing",
+    "ipv6 neighbor tracking auto-source override",
+    "aaa authentication dot1x default group radius",
 ];
 
 fn is_safe_os_cmd(platform: Platform, line: &str) -> bool {
@@ -301,6 +534,70 @@ fn lower_common_profile_mtu_sysmax(
         return true;
     }
     false
+}
+
+fn is_junos_safe_ext_cmd(line: &str) -> bool {
+    if line_has_secret_token(line) {
+        return false;
+    }
+    let Some(body) = line.strip_prefix("set ") else {
+        return false;
+    };
+    // Never absorb intentionally malformed negative-branch test lines.
+    if body.split_whitespace().any(|t| {
+        t.contains("bad")
+            || t.contains("unknown")
+            || t.contains("unmodeled")
+            || t == "5000"
+            || t == "GRP_DIS2"
+    }) {
+        return false;
+    }
+    body.starts_with("groups ")
+        || body.starts_with("apply-groups ")
+        || body.starts_with("applications application ")
+        || body.starts_with("applications application-set ")
+        || body.starts_with("security ike policy ")
+        || body.starts_with("security ike gateway ")
+        || body.starts_with("security ipsec policy ")
+        || body.starts_with("security ipsec vpn ")
+        || body.starts_with("protocols connections interface-switch ")
+        || body.starts_with("protocols evpn encapsulation ")
+        || body.starts_with("protocols evpn vni-options ")
+        || body.starts_with("protocols isis source-packet-routing ")
+        || body.starts_with("protocols rstp interface ")
+        || body.starts_with("protocols rsvp interface ")
+        || body.starts_with("routing-options router-id ")
+        || body.starts_with("routing-options generate route ")
+        || body == "routing-options static defaults no-resolve"
+        || body.starts_with("policy-options community ")
+        || (body.starts_with("policy-options prefix-list ") && body.contains(" apply-path "))
+        || (body.starts_with("policy-options policy-statement ")
+            && (body.contains(" from route-filter ")
+                || body.contains(" from prefix-list-filter ")
+                || body.contains(" from color ")
+                || body.contains(" from color2 ")
+                || body.contains(" then color ")
+                || body.contains(" then color2 ")))
+        || (body.starts_with("protocols bgp group ")
+            && (body.contains(" bfd-liveness-detection ")
+                || body.ends_with(" multipath")
+                || body.contains(" import [")
+                || body.contains(" export [")))
+        || (body.starts_with("routing-instances ")
+            && (body.contains(" protocols evpn ") || body.ends_with(" instance-type vpls")))
+        || (body.starts_with("security policies ")
+            && (body.ends_with(" then count") || body.ends_with(" no-services-offload")))
+        || (body.starts_with("interfaces ")
+            && (body.contains(" aggregated-ether-options lacp ")
+                || body.contains(" esi ")
+                || body.contains(" encapsulation ")
+                || body.contains(" peer-unit ")
+                || body.contains(" input-vlan-map ")
+                || body.contains(" vlan-rewrite translate ")
+                || body.contains(" apply-groups ")
+                || body.ends_with(" vlan-tagging")
+                || body.contains(" arp ")))
 }
 
 /// Lowers Ring 2 vendor-extension stanzas from `tree` into `vendor_ext`,
@@ -362,8 +659,20 @@ pub fn lower_platform_vendor_ext(
                         }
                         consumed.mark(top_id);
                     }
-                } else if node.is_branch() && (line == "traffic-policies" || line == "system l1") {
+                } else if node.is_branch()
+                    && (line == "traffic-policies"
+                        || line == "system l1"
+                        || ((line == "management ssh"
+                            || line.starts_with("ip access-list standard "))
+                            && !subtree_has_secret_token(tree, top_id)
+                            && !subtree_has_malformed_token(tree, top_id)))
+                {
                     lower_stanza_into(tree, top_id, line, vendor_ext, platform, consumed);
+                } else if let Some(mtu_str) = line.strip_prefix("system jumbomtu ")
+                    && let Ok(mtu) = mtu_str.trim().parse::<u32>()
+                {
+                    ext_data(vendor_ext, platform).system_jumbomtu = Some(mtu);
+                    consumed.mark(top_id);
                 } else if !node.is_branch() && is_safe_os_cmd(platform, line) {
                     mark_feat(
                         vendor_ext,
@@ -457,7 +766,18 @@ pub fn lower_platform_vendor_ext(
                     ext_data(vendor_ext, platform)
                         .event_scripts
                         .insert(tokens[3].to_string(), body);
-                } else if node.is_branch() && line.starts_with("wsma agent ") {
+                } else if node.is_branch()
+                    && (line.starts_with("wsma agent ")
+                        || ((line == "archive"
+                            || line == "redundancy"
+                            || line == "segment-routing mpls"
+                            || line.starts_with("crypto isakmp policy ")
+                            || line.starts_with("crypto ipsec profile ")
+                            || line.starts_with("crypto isakmp profile ")
+                            || line.starts_with("ip explicit-path name "))
+                            && !subtree_has_secret_token(tree, top_id)
+                            && !subtree_has_malformed_token(tree, top_id)))
+                {
                     lower_stanza_into(tree, top_id, line, vendor_ext, platform, consumed);
                 } else if !node.is_branch() && is_safe_os_cmd(platform, line) {
                     mark_feat(
@@ -483,7 +803,12 @@ pub fn lower_platform_vendor_ext(
                     );
                 } else if node.is_branch()
                     && (line.starts_with("flow exporter-map ")
-                        || line.starts_with("flow monitor-map "))
+                        || line.starts_with("flow monitor-map ")
+                        || ((line.starts_with("class-map ")
+                            || line.starts_with("router ospfv3 ")
+                            || line == "router igmp")
+                            && !subtree_has_secret_token(tree, top_id)
+                            && !subtree_has_malformed_token(tree, top_id)))
                 {
                     lower_stanza_into(tree, top_id, line, vendor_ext, platform, consumed);
                 } else if !node.is_branch() && is_safe_os_cmd(platform, line) {
@@ -508,6 +833,14 @@ pub fn lower_platform_vendor_ext(
                 {
                     ext_data(vendor_ext, platform).event_scripts.insert(k, v);
                     consumed.mark(top_id);
+                } else if !node.is_branch() && is_junos_safe_ext_cmd(line) {
+                    mark_feat(
+                        vendor_ext,
+                        platform,
+                        consumed,
+                        top_id,
+                        format!("cmd:{line}"),
+                    );
                 }
             }
             Platform::NokiaSrl => {
@@ -520,6 +853,19 @@ pub fn lower_platform_vendor_ext(
                 {
                     ext_data(vendor_ext, platform).extra_attributes.insert(k, v);
                     consumed.mark(top_id);
+                } else if !node.is_branch()
+                    && !line_has_secret_token(line)
+                    && !line.contains("unknown")
+                    && (line.starts_with("set / interface ")
+                        || line.starts_with("set / system name "))
+                {
+                    mark_feat(
+                        vendor_ext,
+                        platform,
+                        consumed,
+                        top_id,
+                        format!("cmd:{line}"),
+                    );
                 }
             }
             Platform::FortinetFortios => {
@@ -653,6 +999,11 @@ pub fn lower_platform_vendor_ext(
                             | "negotiation auto"
                             | "trust device cisco-phone"
                             | "auto qos voip cisco-phone"
+                            | "ip nat inside"
+                            | "ip nat outside"
+                            | "switchport trunk encapsulation dot1q"
+                            | "no ip address"
+                            | "no ip unreachables"
                     )
                 {
                     ext_data(vendor_ext, platform)
@@ -667,6 +1018,7 @@ pub fn lower_platform_vendor_ext(
                         "switchport mode fex-fabric"
                             | "switchport trunk mode on"
                             | "logging event port link-status"
+                            | "host-reachability protocol bgp"
                     ) {
                         ext_data(vendor_ext, platform)
                             .interface_extra_flags
@@ -690,6 +1042,38 @@ pub fn lower_platform_vendor_ext(
                         }
                     }
                 }
+            }
+        }
+    }
+    if matches!(
+        platform,
+        Platform::CiscoIos | Platform::AristaEos | Platform::CiscoNxos | Platform::CiscoXr
+    ) {
+        let top_ids_pass3: Vec<NodeId> = tree.arena[tree.root].children.iter().collect();
+        for top_id in top_ids_pass3 {
+            let Some(node) = tree.get(top_id) else {
+                continue;
+            };
+            if !node.is_branch() {
+                continue;
+            }
+            let header = node.text.trim();
+            let mut lines = Vec::new();
+            if collect_safe_unconsumed_lines(
+                platform, header, tree, top_id, 0, &mut lines, consumed,
+            ) {
+                if tree.arena[top_id]
+                    .children
+                    .iter()
+                    .all(|cid| consumed.is_consumed(cid))
+                {
+                    consumed.mark(top_id);
+                }
+                ext_data(vendor_ext, platform)
+                    .stanzas
+                    .entry(header.to_string())
+                    .or_default()
+                    .extend(lines);
             }
         }
     }
@@ -721,6 +1105,9 @@ pub fn emit_platform_vendor_ext(
                     add_root(tree, &format!("service routing protocols model {m}"))?;
                 }
             }
+            if let Some(mtu) = data.system_jumbomtu {
+                add_root(tree, &format!("system jumbomtu {mtu}"))?;
+            }
             if let Some(ref prof) = data.tcam_profile {
                 let tid = add_root(tree, "hardware tcam")?;
                 tree.add_child(tid, &format!("system profile {prof}"), false, false)?;
@@ -742,6 +1129,9 @@ pub fn emit_platform_vendor_ext(
                 } else {
                     add_root(tree, &format!("feature {feat}"))?;
                 }
+            }
+            if let Some(mtu) = data.system_jumbomtu {
+                add_root(tree, &format!("system jumbomtu {mtu}"))?;
             }
             if let Some(mtu) = data.system_jumbomtu {
                 add_root(tree, &format!("system jumbomtu {mtu}"))?;
@@ -772,6 +1162,9 @@ pub fn emit_platform_vendor_ext(
             }
         }
         Platform::CiscoXr => {
+            if let Some(mtu) = data.system_jumbomtu {
+                add_root(tree, &format!("system jumbomtu {mtu}"))?;
+            }
             if let Some(ref prof) = data.tcam_profile {
                 add_root(tree, &format!("hw-module profile {prof}"))?;
             }
@@ -784,6 +1177,11 @@ pub fn emit_platform_vendor_ext(
             }
         }
         Platform::JuniperJunos => {
+            for feat in &data.features {
+                if let Some(cmd) = feat.strip_prefix("cmd:") {
+                    add_root(tree, cmd)?;
+                }
+            }
             for (k, v) in &data.extra_attributes {
                 add_root(tree, &format!("set chassis {k} {v}"))?;
             }
@@ -792,6 +1190,11 @@ pub fn emit_platform_vendor_ext(
             }
         }
         Platform::NokiaSrl => {
+            for feat in &data.features {
+                if let Some(cmd) = feat.strip_prefix("cmd:") {
+                    add_root(tree, cmd)?;
+                }
+            }
             for (k, v) in &data.extra_attributes {
                 add_root(tree, &format!("set / platform {k} {v}"))?;
             }

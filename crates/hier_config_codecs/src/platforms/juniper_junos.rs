@@ -4488,6 +4488,7 @@ fn lower_bgp_neighbor_tokens(
         return res;
     }
     match nbr_tail {
+        [] => true,
         ["description", desc] => {
             nbr.description = Some((*desc).to_string());
             true

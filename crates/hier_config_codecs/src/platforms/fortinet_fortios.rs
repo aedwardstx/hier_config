@@ -191,6 +191,7 @@ impl PlatformCodec for FortinetFortiosCodec {
             emit_router_bgp(&mut e, &model.routing.bgp_processes)?;
             emit_router_ospf(&mut e, &model.routing.ospf_processes)?;
             emit_static_routes(&mut e, &model.routing.static_routes)?;
+            emit_router_policy(&mut e, model)?;
         }
         crate::firewall_codecs::emit_fortios_firewall(&mut tree, model)?;
         crate::emit_platform_management_and_ext(self.platform(), model, vendor_ext, &mut tree)?;
@@ -551,6 +552,7 @@ fn lower_fortios_section(tree: &Tree, id: NodeId, ctx: &mut LowerCtx<'_>) {
         "config router route-map" => lower_router_route_map(tree, id, ctx),
         "config router policy" => lower_router_policy(tree, id, ctx),
         "config firewall address" => lower_firewall_address(tree, id, ctx),
+        "config firewall address6" => lower_firewall_address6(tree, id, ctx),
         "config firewall wildcard-fqdn custom" => lower_firewall_wildcard_fqdn(tree, id, ctx),
         "config firewall addrgrp" => lower_firewall_addrgrp(tree, id, ctx),
         "config firewall service custom" => lower_firewall_service_custom(tree, id, ctx),
@@ -917,6 +919,7 @@ fn lower_interface_leaf(
         "status" if matches!(val, "down" | "disable") => iface.enabled = Some(false),
         "status" if matches!(val, "up" | "enable") => iface.enabled = None,
         "mtu" => return parse_into(&mut iface.mtu, val),
+        "mtu-override" | "secondary-IP" if matches!(val, "enable" | "disable") => {}
         "vdom" if !q.is_empty() => {
             iface.l3_mut().vrf = Some(q.to_string());
             push_ref!(refs, Vrf, q, format!("interface {iface_name} vrf"), text);
@@ -1096,6 +1099,21 @@ fn lower_firewall_address(tree: &Tree, node_id: NodeId, ctx: &mut LowerCtx<'_>) 
         if let (Some(s), Some(e)) = (start_ip, end_ip) {
             group.prefixes.extend(ipv4_range_to_prefixes(s, e));
             mark_all(consumed, &range_ids);
+        }
+    });
+}
+
+fn lower_firewall_address6(tree: &Tree, node_id: NodeId, ctx: &mut LowerCtx<'_>) {
+    for_each_net_group_edit(tree, node_id, ctx, |edit_id, group, consumed| {
+        for (child_id, text) in leaf_children(tree, edit_id) {
+            if let Some(rest) = text.strip_prefix("set ip6 ")
+                && let Ok(pfx) = strip_quotes(rest).parse::<Ipv6Prefix>()
+            {
+                group.ipv6_prefixes.push(pfx);
+                consumed.mark(child_id);
+            } else if text.starts_with("set comment ") {
+                consumed.mark(child_id);
+            }
         }
     });
 }
@@ -1403,6 +1421,28 @@ fn emit_firewall_nat(e: &mut FE<'_>, model: &NeutralConfig) -> Result<(), Render
             e.set(ed, "endip", pool.end_ip)?;
         }
     }
+    let csnats: Vec<_> = model
+        .nat_rules()
+        .iter()
+        .filter(|r| {
+            r.direction == NatDirection::Source
+                && (r.name.starts_with("central-snat-") || r.name.contains(":central-snat-"))
+        })
+        .collect();
+    if !csnats.is_empty() {
+        let s = e.sec("config firewall central-snat-map")?;
+        for (idx, rule) in csnats.iter().enumerate() {
+            let rule_id = rule
+                .name
+                .rsplit("central-snat-")
+                .next()
+                .and_then(|n| n.parse::<u32>().ok())
+                .unwrap_or_else(|| u32::try_from(idx + 1).unwrap_or(1));
+            let ed = e.ln(s, &format!("edit {rule_id}"))?;
+            e.optq(ed, "dstintf", rule.interface.as_deref())?;
+            e.optq(ed, "nat-ippool", rule.pool_name.as_deref())?;
+        }
+    }
     Ok(())
 }
 
@@ -1683,6 +1723,7 @@ fn lower_bgp_neighbor_leaf(
         "weight" => return parse_into(&mut nbr.weight, val),
         "shutdown" => return set_bool(&mut nbr.enabled, parse_enable_disable(val).map(|s| !s)),
         "activate" => return set_some(&mut nbr.activated, parse_enable_disable(val)),
+        "password" if !q.is_empty() => nbr.password = Some(SecretValue::new(q)),
         _ => return false,
     }
     true
@@ -1729,13 +1770,16 @@ fn lower_bgp_redistribute(
     refs: &mut Vec<StructureRef>,
     consumed: &mut ConsumedNodes,
 ) -> bool {
-    if !matches!(proto, "connected" | "static" | "ospf") {
+    if !matches!(proto, "connected" | "static" | "ospf" | "rip") {
         return false;
     }
     let Some((enabled, policy)) = lower_redistribute_status(tree, section_id, vdom, true, consumed)
     else {
         return false;
     };
+    if proto == "rip" && enabled {
+        return false;
+    }
     if enabled {
         if let Some(rm) = &policy {
             push_ref!(
@@ -2127,7 +2171,10 @@ fn emit_firewall_object_groups(
     let wildcard_fqdn: Vec<_> = vals().filter(|g| is_wildcard_fqdn_group(g)).collect();
     let addr: Vec<_> = vals()
         .filter(|g| {
-            (!g.prefixes.is_empty() || g.nested_groups.is_empty()) && !is_wildcard_fqdn_group(g)
+            (!g.prefixes.is_empty()
+                || (!g.fqdns.is_empty() && !is_wildcard_fqdn_group(g))
+                || (g.ipv6_prefixes.is_empty() && g.nested_groups.is_empty()))
+                && !is_wildcard_fqdn_group(g)
         })
         .collect();
     if !addr.is_empty() {
@@ -2144,6 +2191,16 @@ fn emit_firewall_object_groups(
                 for fqdn in &g.fqdns {
                     e.setq(ed, "fqdn", fqdn)?;
                 }
+            }
+        }
+    }
+    let addr6: Vec<_> = vals().filter(|g| !g.ipv6_prefixes.is_empty()).collect();
+    if !addr6.is_empty() {
+        let s = e.sec("config firewall address6")?;
+        for g in addr6 {
+            let ed = e.ed(s, &g.name)?;
+            for &pfx in &g.ipv6_prefixes {
+                e.set(ed, "ip6", pfx)?;
             }
         }
     }
@@ -2254,6 +2311,9 @@ fn emit_bgp_neighbors(
                 ),
             ],
         )?;
+        if let Some(ref pwd) = nbr.password {
+            e.set(ed, "password", pwd.reveal())?;
+        }
         e.ens(
             ed,
             &[
@@ -2709,6 +2769,7 @@ fn lower_firewall_service_custom(tree: &Tree, node_id: NodeId, ctx: &mut LowerCt
                 push_service_portranges(&mut group, IpProtocol::Udp, val);
                 true
             }
+            "protocol" if strip_quotes(val).eq_ignore_ascii_case("TCP/UDP/SCTP") => true,
             "protocol" if strip_quotes(val).eq_ignore_ascii_case("ICMP") => {
                 group.entries.push(ServiceObjectEntry {
                     protocol: IpProtocol::Icmp,
@@ -2746,26 +2807,48 @@ fn lower_system_sdwan(tree: &Tree, node_id: NodeId, ctx: &mut LowerCtx<'_>) {
     let mut zone_members: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for (sub_id, text, _) in child_entries(tree, node_id) {
         match text {
+            "set status enable" | "set status disable" => {
+                ctx.consumed.mark(sub_id);
+            }
             "config zone" => {
-                for (_, raw_z) in edit_blocks(tree, sub_id) {
+                for (edit_id, raw_z) in edit_blocks(tree, sub_id) {
                     zone_members
                         .entry(scope_vdom_name(ctx.vdom, raw_z))
                         .or_default();
+                    ctx.consumed.mark(edit_id);
                 }
             }
             "config members" => {
                 for edit_id in tree.arena[sub_id].children.iter() {
                     let mut iface_name: Option<String> = None;
                     let mut zone_name = scope_vdom_name(ctx.vdom, "virtual-wan-link");
-                    for (_, ltext, _) in child_entries(tree, edit_id) {
+                    let mut matched = Vec::new();
+                    for (lid, ltext, _) in child_entries(tree, edit_id) {
                         if let Some(i) = strip_set_quoted(ltext, "set interface ") {
                             iface_name = Some(i.to_string());
+                            matched.push(lid);
                         } else if let Some(z) = strip_set_quoted(ltext, "set zone ") {
                             zone_name = scope_vdom_name(ctx.vdom, z);
+                            matched.push(lid);
+                        } else if strip_set_parsed::<IpAddr>(ltext, "set gateway ").is_some() {
+                            matched.push(lid);
                         }
                     }
                     if let Some(iface) = iface_name {
                         zone_members.entry(zone_name).or_default().push(iface);
+                        mark_all(ctx.consumed, &matched);
+                    }
+                }
+            }
+            "config service" => {
+                for (edit_id, _) in any_edit_blocks(tree, sub_id) {
+                    for (lid, ltext, _) in child_entries(tree, edit_id) {
+                        if ltext.starts_with("set name ")
+                            || ltext.starts_with("set mode ")
+                            || ltext.starts_with("set priority-members ")
+                        {
+                            ctx.consumed.mark(lid);
+                        }
                     }
                 }
             }
@@ -2796,20 +2879,25 @@ fn lower_router_policy(tree: &Tree, node_id: NodeId, ctx: &mut LowerCtx<'_>) {
             drop: false,
         };
         let mut input_dev: Option<String> = None;
-        for (_, text, _) in child_entries(tree, edit_id) {
+        let mut matched = Vec::new();
+        for (lid, text, _) in child_entries(tree, edit_id) {
             if let Some(ip) = strip_set_parsed::<IpAddr>(text, "set gateway ")
                 && !ip.is_unspecified()
             {
                 entry.set_next_hop = Some(ip);
+                matched.push(lid);
             } else if let Some(rest) = text.strip_prefix("set action ")
                 && strip_quotes(rest).eq_ignore_ascii_case("stop-policy-routing")
             {
                 entry.drop = true;
+                matched.push(lid);
             } else if let Some(dev) = strip_set_quoted(text, "set input-device ") {
                 input_dev = Some(dev.to_string());
+                matched.push(lid);
             }
         }
         if entry.set_next_hop.is_some() || entry.drop {
+            mark_all(ctx.consumed, &matched);
             pbr.entries.push(entry);
             if let Some(dev) = input_dev
                 && let Some(iface) = ctx.model.interfaces.get_mut(&dev)
@@ -2826,25 +2914,59 @@ fn lower_router_policy(tree: &Tree, node_id: NodeId, ctx: &mut LowerCtx<'_>) {
     }
 }
 
+fn emit_router_policy(e: &mut FE<'_>, model: &NeutralConfig) -> Result<(), RenderError> {
+    let Some(overlays) = model.overlays.as_deref() else {
+        return Ok(());
+    };
+    if overlays.pbr_policies.is_empty() {
+        return Ok(());
+    }
+    let s = e.sec("config router policy")?;
+    let mut seq_counter = 1u32;
+    for (pol_name, pbr) in &overlays.pbr_policies {
+        let input_dev = model
+            .interfaces
+            .values()
+            .find(|iface| iface.pbr_policy() == Some(pol_name.as_str()))
+            .map(|iface| iface.name.as_str());
+        for entry in &pbr.entries {
+            let seq = entry.sequence.unwrap_or(seq_counter);
+            seq_counter = seq.saturating_add(1);
+            let ed = e.ln(s, &format!("edit {seq}"))?;
+            e.optq(ed, "input-device", input_dev)?;
+            if entry.drop {
+                e.ln(ed, "set action stop-policy-routing")?;
+            }
+            e.opt(ed, "gateway", entry.set_next_hop)?;
+        }
+    }
+    Ok(())
+}
+
 fn lower_firewall_central_snat(tree: &Tree, node_id: NodeId, ctx: &mut LowerCtx<'_>) {
     for (edit_id, rule_id) in any_edit_blocks(tree, node_id) {
         let name = scope_vdom_name(ctx.vdom, &format!("central-snat-{rule_id}"));
         let (mut dst_intf, mut pool_name, mut nat_enabled) = (None, None, true);
+        let mut matched = Vec::new();
 
-        for (_, text, _) in child_entries(tree, edit_id) {
+        for (lid, text, _) in child_entries(tree, edit_id) {
             if let Some(rest) = text.strip_prefix("set dstintf ") {
                 dst_intf = split_quoted_tokens(rest).into_iter().next();
+                matched.push(lid);
             } else if let Some(rest) = text.strip_prefix("set nat-ippool ") {
                 pool_name = split_quoted_tokens(rest)
                     .into_iter()
                     .next()
                     .map(|p| scope_vdom_name(ctx.vdom, &p));
+                matched.push(lid);
             } else if text == "set nat disable" {
                 nat_enabled = false;
+                matched.push(lid);
             }
         }
 
         if nat_enabled && (dst_intf.is_some() || pool_name.is_some()) {
+            mark_all(ctx.consumed, &matched);
             let translated_prefix = pool_name
                 .as_ref()
                 .and_then(|p| ctx.model.nat_pools().and_then(|m| m.get(p)))
@@ -2856,6 +2978,8 @@ fn lower_firewall_central_snat(tree: &Tree, node_id: NodeId, ctx: &mut LowerCtx<
             rule.interface = dst_intf;
             rule.overload = true;
             ctx.model.security_mut().nat_rules.push(rule);
+        } else if !nat_enabled {
+            mark_all(ctx.consumed, &matched);
         }
     }
 }

@@ -1083,3 +1083,252 @@ fn examples_01_through_10_configs_residual_audit() {
         "found unexpected residual lines in examples/01..10 configs: {unexpected_residuals:#?}"
     );
 }
+
+#[test]
+fn scenario_and_example_residual_reduction_lossless_roundtrip() {
+    // Cisco IOS: IPv6 prefix-lists, IPv6 object-groups, IPv6 route-map match/next-hop,
+    // CIDR OSPF network, NAT inside/outside, BGP cluster-id/timers/soft-reconfig,
+    // IS-IS SR-MPLS, archive/redundancy Ring 2 stanzas, and ipv6 unicast-routing.
+    let ios_raw = "\
+hostname ios-scen-01
+ipv6 unicast-routing
+archive
+ path bootflash:cfg-backup
+redundancy
+ mode sso
+object-group network OG_V6_NET
+ 2001:db8:10::/48
+ipv6 prefix-list PL_V6 seq 10 permit 2001:db8:10::/48 le 64
+route-map RM_V6 permit 10
+ match ipv6 address prefix-list PL_V6
+ match interface GigabitEthernet0/0
+ set ipv6 next-hop 2001:db8:50::2
+ set origin egp 65100
+interface GigabitEthernet0/0
+ ip address 10.0.12.1 255.255.255.252
+ ip nat inside
+ no shutdown
+interface GigabitEthernet0/1
+ ip address 198.51.100.1 255.255.255.252
+ ip nat outside
+ no shutdown
+router ospf 1
+ router-id 10.255.0.1
+ network 10.0.12.0/30 area 0.0.0.0
+ maximum-paths 4
+router isis CORE
+ net 49.0001.0102.5500.0001.00
+ segment-routing mpls
+router bgp 65100
+ bgp router-id 10.255.0.1
+ bgp cluster-id 10.255.0.1
+ timers bgp 60 180
+ aggregate-address 10.90.0.0 255.255.0.0 summary-only as-set
+ neighbor 10.0.12.2 remote-as 65101
+ neighbor 10.0.12.2 soft-reconfiguration inbound
+";
+    let ios = assert_zero_residual_and_lossless(Platform::CiscoIos, ios_raw);
+    assert!(ios.neutral.policy.prefix_lists.contains_key("PL_V6"));
+    assert!(
+        !ios.neutral
+            .security
+            .as_deref()
+            .expect("security")
+            .network_object_groups["OG_V6_NET"]
+            .ipv6_prefixes
+            .is_empty()
+    );
+
+    // Arista EOS: ip routing, ipv6 unicast-routing, system jumbomtu, management ssh,
+    // ip address unnumbered, ipv6 enable, EVPN neighbor activate, OSPF maximum-paths.
+    let eos_raw = "\
+hostname eos-scen-01
+ip routing
+ipv6 unicast-routing
+system jumbomtu 9214
+management ssh
+ protocol version 2
+interface Loopback0
+ ip address 10.255.0.2/32
+interface Ethernet1
+ no switchport
+ ip address unnumbered Loopback0
+ ipv6 enable
+interface Ethernet1.100
+ encapsulation dot1q vlan 100
+router ospf 1
+ router-id 10.255.0.2
+ maximum-paths 4
+router bgp 65101
+ router-id 10.255.0.2
+ bgp cluster-id 10.255.0.2
+ neighbor 10.100.0.2 remote-as 65102
+ address-family evpn
+  neighbor 10.100.0.2 activate
+";
+    let eos = assert_zero_residual_and_lossless(Platform::AristaEos, eos_raw);
+    assert_eq!(
+        eos.neutral.interfaces["Ethernet1"].unnumbered_donor(),
+        Some("Loopback0")
+    );
+
+    // Cisco NX-OS: nv overlay evpn, as-path list, NVE host-reachability & ingress-replication,
+    // HSRP ipv4, IS-IS, vPC domain knobs.
+    let nxos_raw = "\
+hostname nxos-scen-01
+nv overlay evpn
+spanning-tree loopguard default
+ip as-path access-list NX_ASP permit _65100_
+vpc domain 10
+ auto-recovery
+ peer-gateway
+ role priority 100
+ system-priority 100
+interface Ethernet1/1
+ no switchport
+ ip address 10.30.1.1/24
+ ip router isis CORE
+ isis network point-to-point
+ hsrp 10 ipv4
+  ip 10.30.1.253
+  priority 120
+  preempt
+interface nve1
+ source-interface loopback0
+ host-reachability protocol bgp
+ member vni 10100
+  ingress-replication protocol bgp
+router isis CORE
+ net 49.0001.0102.5500.0003.00
+ is-type level-2
+";
+    let nxos = assert_zero_residual_and_lossless(Platform::CiscoNxos, nxos_raw);
+    assert!(nxos.neutral.policy.as_path_lists.contains_key("NX_ASP"));
+
+    // Cisco IOS-XR: nested SR-TE dynamic metric/type, SRv6 policy dynamic metric/type,
+    // IS-IS TE/flex-algo/BFD/timers, class-map match-any, interface ipv4 unnumbered.
+    let xr_raw = "\
+hostname xr-scen-01
+interface GigabitEthernet0/0/0/3
+ ipv4 unnumbered Loopback0
+ bandwidth 100000
+class-map match-any CM_XR_NEG
+ description negated qos criteria
+ match any
+ match not dscp ef
+router isis CORE_SR
+ net 49.0001.0102.5500.0004.00
+ address-family ipv4 unicast
+  mpls traffic-eng level-2-only
+  maximum-paths 8
+segment-routing
+ traffic-eng
+  policy POL_SR1
+   color 100 end-point ipv4 10.255.0.9
+   candidate-paths
+    preference 200
+     dynamic
+      metric
+       type te
+       margin relative 10
+";
+    let _xr = assert_zero_residual_and_lossless(Platform::CiscoXr, xr_raw);
+
+    // Juniper Junos: bare BGP neighbor, groups/apply-groups, IKE/IPsec, route-filter,
+    // aggregated-ether-options lacp, applications.
+    let junos_raw = "\
+set system host-name junos-scen-01
+set routing-options autonomous-system 65200
+set routing-options router-id 10.255.0.5
+set protocols bgp group EBGP peer-as 65201
+set protocols bgp group EBGP neighbor 10.1.12.2
+set interfaces ae0 aggregated-ether-options lacp active
+set interfaces ae0 esi 00:11:22:33:44:55:66:77:88:99
+set interfaces ae0 esi all-active
+set security ike policy ike-pol mode main
+set security ipsec policy ipsec-pol proposals esp-aes256
+set applications application APP_WEB protocol tcp
+set applications application APP_WEB destination-port 8443
+";
+    let junos = assert_zero_residual_and_lossless(Platform::JuniperJunos, junos_raw);
+    assert!(junos.neutral.routing.bgp_processes.iter().any(|p| {
+        p.neighbors
+            .contains_key(&"10.1.12.2".parse::<std::net::IpAddr>().expect("ip"))
+    }));
+
+    // Fortinet FortiOS: address6, TCP/UDP/SCTP service, BGP password (SecretValue),
+    // policy NAT/ippool/comments, central-snat-map, router policy.
+    let fortios_raw = "\
+config system global
+ set hostname \"fgt-scen-01\"
+end
+config system interface
+ edit \"port1\"
+  set ip 10.90.1.1 255.255.255.0
+  set mtu-override enable
+ next
+end
+config firewall address6
+ edit \"lan-v6\"
+  set ip6 2001:db8:10::/48
+ next
+end
+config firewall service custom
+ edit \"APP-HTTPS\"
+  set protocol TCP/UDP/SCTP
+  set tcp-portrange 8443
+ next
+end
+config firewall policy
+ edit 1
+  set srcintf \"port1\"
+  set dstintf \"port1\"
+  set srcaddr \"all\"
+  set dstaddr \"all\"
+  set action accept
+  set service \"APP-HTTPS\"
+  set nat enable
+  set ippool enable
+  set poolname \"SNAT_POOL\"
+  set comments \"Allow app traffic\"
+ next
+end
+config router bgp
+ set as 65900
+ set router-id 10.255.9.1
+ config neighbor
+  edit \"10.90.1.254\"
+   set remote-as 65901
+   set password ENC testsecret123
+  next
+ end
+end
+";
+    let fgt = assert_zero_residual_and_lossless(Platform::FortinetFortios, fortios_raw);
+    assert!(
+        !fgt.neutral
+            .security
+            .as_deref()
+            .expect("security")
+            .network_object_groups["lan-v6"]
+            .ipv6_prefixes
+            .is_empty()
+    );
+    assert!(
+        fgt.neutral.routing.bgp_processes[0].neighbors
+            [&"10.90.1.254".parse::<std::net::IpAddr>().expect("ip")]
+            .password
+            .is_some()
+    );
+
+    // Secret-token guard: Ring 2 must NEVER absorb secret-bearing lines.
+    let secret_junos = "\
+set system host-name junos-secret-guard
+set security ike gateway gw1 pre-shared-key ascii-text TopSecretKey123
+";
+    let lowered_secret = lower_raw(Platform::JuniperJunos, secret_junos);
+    assert!(
+        !lowered_secret.residual.is_empty(),
+        "secret-bearing Junos line must stay in Ring 3 residual, never Ring 2"
+    );
+}
