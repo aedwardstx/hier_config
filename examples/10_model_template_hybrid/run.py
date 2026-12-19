@@ -70,33 +70,22 @@ def validate_against_schema(
             errors.append(f"Unexpected top-level properties: {unknown}")
 
     defs = cast("dict[str, dict[str, object]]", schema.get("$defs", {}))
-    interfaces = document.get("interfaces")
-    if isinstance(interfaces, dict):
-        iface_schema = defs["InterfaceConfig"]
-        iface_allowed = set(cast("dict[str, object]", iface_schema["properties"]))
-        for name, cfg in interfaces.items():
+    for section_key, def_name, label in (
+        ("interfaces", "InterfaceConfig", "Interface"),
+        ("vrfs", "NeutralVrf", "VRF"),
+    ):
+        section = document.get(section_key)
+        if not isinstance(section, dict):
+            continue
+        allowed = set(cast("dict[str, object]", defs[def_name]["properties"]))
+        for name, cfg in section.items():
             if not isinstance(cfg, dict):
-                errors.append(f"Interface {name!r} must be an object")
+                errors.append(f"{label} {name!r} must be an object")
                 continue
             if "name" not in cfg:
-                errors.append(f"Interface {name!r} missing required 'name'")
-            extra = sorted(set(cfg) - iface_allowed)
-            if extra:
-                errors.append(f"Interface {name!r} has unknown fields: {extra}")
-
-    vrfs = document.get("vrfs")
-    if isinstance(vrfs, dict):
-        vrf_schema = defs["NeutralVrf"]
-        vrf_allowed = set(cast("dict[str, object]", vrf_schema["properties"]))
-        for name, cfg in vrfs.items():
-            if not isinstance(cfg, dict):
-                errors.append(f"VRF {name!r} must be an object")
-                continue
-            if "name" not in cfg:
-                errors.append(f"VRF {name!r} missing required 'name'")
-            extra = sorted(set(cfg) - vrf_allowed)
-            if extra:
-                errors.append(f"VRF {name!r} has unknown fields: {extra}")
+                errors.append(f"{label} {name!r} missing required 'name'")
+            if extra := sorted(set(cfg) - allowed):
+                errors.append(f"{label} {name!r} has unknown fields: {extra}")
     return errors
 
 

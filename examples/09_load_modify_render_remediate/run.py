@@ -117,19 +117,11 @@ def main() -> None:
     updated_device = DeviceConfig.from_json(json.dumps(envelope))
 
     sdiff = device.neutral.semantic_diff(updated_device.neutral)
-
-    def _short(val: object) -> str:
-        s = "-" if val is None else str(val)
-        return s if len(s) <= 44 else f"{s[:41]}..."
-
-    diff_rows = [
-        [e.path, e.change_kind, ui.dim(_short(e.before)), ui.green(_short(e.after))]
-        for e in sdiff.entries
-    ]
-    ui.table(
+    ui.semantic_diff_table(
+        sdiff,
         ["IR Path", "Op", "Before", "After"],
-        diff_rows,
         title=f"Structured IR Semantic Diff ({len(sdiff)} change(s))",
+        after_style=ui.green,
     )
     ui.ok(
         f"Applied overlay merge + dict mutation ({len(sdiff)} semantic deltas, 0 undefined refs)",

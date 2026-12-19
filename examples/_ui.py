@@ -1,19 +1,16 @@
-"""Zero-dependency ANSI-colored terminal presenter for ``hier_config`` examples.
-
-Renders crisp Unicode box-drawing banners, ASCII topology maps, aligned tables,
-lazy hydration gauges, syntax-highlighted CLI remediation blocks, and timing
-pills while honoring the ``NO_COLOR`` environment variable.
-"""
+"""Zero-dependency ANSI-colored terminal presenter & shared helpers for examples."""
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import time
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
+    from pathlib import Path
 
 os.environ.setdefault("HIER_CONFIG_SILENCE_EXPERIMENTAL", "1")
 _USE_COLOR = "NO_COLOR" not in os.environ
@@ -21,48 +18,38 @@ _ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
 
 
 def _c(code: str, text: str) -> str:
-    if not _USE_COLOR:
-        return text
-    return f"\x1b[{code}m{text}\x1b[0m"
+    return f"\x1b[{code}m{text}\x1b[0m" if _USE_COLOR else text
 
 
 def bold(text: str) -> str:
-    """Style ``text`` as bold."""
     return _c("1", text)
 
 
 def dim(text: str) -> str:
-    """Style ``text`` as dimmed."""
     return _c("2", text)
 
 
 def cyan(text: str) -> str:
-    """Style ``text`` in bright cyan."""
     return _c("96", text)
 
 
 def blue(text: str) -> str:
-    """Style ``text`` in bright blue."""
     return _c("94", text)
 
 
 def green(text: str) -> str:
-    """Style ``text`` in bright green."""
     return _c("92", text)
 
 
 def yellow(text: str) -> str:
-    """Style ``text`` in bright yellow."""
     return _c("93", text)
 
 
 def red(text: str) -> str:
-    """Style ``text`` in bright red."""
     return _c("91", text)
 
 
 def magenta(text: str) -> str:
-    """Style ``text`` in bright magenta."""
     return _c("95", text)
 
 
@@ -71,18 +58,21 @@ def _vis_len(text: str) -> int:
 
 
 def ms_since(start_ns: int) -> float:
-    """Return elapsed milliseconds since ``start_ns``."""
     return (time.perf_counter_ns() - start_ns) / 1_000_000.0
 
 
-def _timing_pill(elapsed_ms: float | None) -> str:
-    if elapsed_ms is None:
-        return ""
-    return f"  {dim(f'({elapsed_ms:.2f} ms)')}"
+def _pill(elapsed_ms: float | None) -> str:
+    return "" if elapsed_ms is None else f"  {dim(f'({elapsed_ms:.2f} ms)')}"
+
+
+def _box_line(border_fn: object, inner: int, text: str, styled: str) -> None:
+    fn = cast("object", border_fn)
+    pad = " " * max(0, inner - _vis_len(text) - 2)
+    bar = fn("│")  # type: ignore[operator]
+    print(f"{bar}  {styled}{pad}{bar}")
 
 
 def banner(title: str, subtitle: str, topology_lines: Sequence[str] = ()) -> None:
-    """Print a prominent colored scenario banner with optional ASCII topology."""
     width = max(
         76,
         _vis_len(title) + 6,
@@ -92,66 +82,56 @@ def banner(title: str, subtitle: str, topology_lines: Sequence[str] = ()) -> Non
     inner = width - 2
     print()
     print(cyan(f"╭{'─' * inner}╮"))
-    pad_t = inner - _vis_len(title) - 2
-    print(f"{cyan('│')}  {bold(cyan(title))}{' ' * max(0, pad_t)}{cyan('│')}")
-    pad_s = inner - _vis_len(subtitle) - 2
-    print(f"{cyan('│')}  {dim(subtitle)}{' ' * max(0, pad_s)}{cyan('│')}")
+    _box_line(cyan, inner, title, bold(cyan(title)))
+    _box_line(cyan, inner, subtitle, dim(subtitle))
     if topology_lines:
         print(cyan(f"├{'─' * inner}┤"))
         for line in topology_lines:
-            pad_l = inner - len(line) - 2
-            print(f"{cyan('│')}  {blue(line)}{' ' * max(0, pad_l)}{cyan('│')}")
+            _box_line(cyan, inner, line, blue(line))
     print(cyan(f"╰{'─' * inner}╯"))
 
 
 def step(num: int, title: str) -> None:
-    """Print a numbered narrative step header."""
     label = f" {num:02d} · {title} "
     rule_len = max(4, 76 - len(label) - 3)
     print(f"\n{cyan('━━━')}{bold(cyan(label))}{cyan('━' * rule_len)}")
 
 
+def _status(tag: str, detail: str, ms: float | None) -> None:
+    print(f"  {tag} {detail}{_pill(ms)}")
+
+
 def ok(detail: str, *, ms: float | None = None) -> None:
-    """Print a green ``[PASS]`` line."""
-    print(f"  {bold(green('[PASS]'))} {detail}{_timing_pill(ms)}")
+    _status(bold(green("[PASS]")), detail, ms)
 
 
 def warn(detail: str, *, ms: float | None = None) -> None:
-    """Print a yellow ``[WARN]`` line."""
-    print(f"  {bold(yellow('[WARN]'))} {detail}{_timing_pill(ms)}")
+    _status(bold(yellow("[WARN]")), detail, ms)
 
 
 def fail(detail: str, *, ms: float | None = None) -> None:
-    """Print a red ``[FAIL]`` line."""
-    print(f"  {bold(red('[FAIL]'))} {detail}{_timing_pill(ms)}")
+    _status(bold(red("[FAIL]")), detail, ms)
 
 
 def info(detail: str, *, ms: float | None = None) -> None:
-    """Print a blue ``[INFO]`` line."""
-    print(f"  {bold(blue('[INFO]'))} {detail}{_timing_pill(ms)}")
+    _status(bold(blue("[INFO]")), detail, ms)
 
 
 def verdict_line(label: str, verdict: str) -> None:
-    """Print a color-coded epistemic verdict badge."""
-    lower = verdict.lower()
-    if lower == "proven":
-        badge = bold(green("[PROVEN]"))
-    elif lower == "conditional":
-        badge = bold(yellow("[CONDITIONAL]"))
-    else:
-        badge = bold(red("[UNVERIFIABLE]"))
-    print(f"  {badge} {label}")
+    badges = {
+        "proven": bold(green("[PROVEN]")),
+        "conditional": bold(yellow("[CONDITIONAL]")),
+    }
+    print(f"  {badges.get(verdict.lower(), bold(red('[UNVERIFIABLE]')))} {label}")
 
 
 def hydration_gauge(hydrated: int, total: int, note: str) -> None:
-    """Render a visual lazy-hydration bar showing unread devices saved."""
     bar_width = 16
     filled = round((hydrated / total) * bar_width) if total > 0 else 0
     bar = green("█" * filled) + dim("░" * (bar_width - filled))
     unread = max(0, total - hydrated)
     print(
-        f"  {bold(magenta('[LAZY]'))} [{bar}] "
-        f"{bold(f'{hydrated}/{total}')} devices hydrated "
+        f"  {bold(magenta('[LAZY]'))} [{bar}] {bold(f'{hydrated}/{total}')} devices hydrated "
         f"({green(f'{unread} unread on disk')}) — {dim(note)}",
     )
 
@@ -162,58 +142,88 @@ def table(
     *,
     title: str | None = None,
 ) -> None:
-    """Render a clean Unicode box-drawn table."""
     str_rows = [[str(cell) for cell in row] for row in rows]
     widths = [len(h) for h in headers]
     for row in str_rows:
         for i, cell in enumerate(row):
             widths[i] = max(widths[i], _vis_len(cell))
-
     if title:
         print(f"  {bold(title)}")
-    top = "┌" + "┬".join("─" * (w + 2) for w in widths) + "┐"
-    mid = "├" + "┼".join("─" * (w + 2) for w in widths) + "┤"
-    bot = "└" + "┴".join("─" * (w + 2) for w in widths) + "┘"
-    print(f"  {dim(top)}")
+    bar = dim("│")
+    for border in ("┌" + "┬".join("─" * (w + 2) for w in widths) + "┐",):
+        print(f"  {dim(border)}")
     hdr_cells = [
         f" {bold(cyan(h))}{' ' * (widths[i] - len(h) + 1)}"
         for i, h in enumerate(headers)
     ]
-    print(f"  {dim('│')}{dim('│').join(hdr_cells)}{dim('│')}")
-    print(f"  {dim(mid)}")
+    print(f"  {bar}{bar.join(hdr_cells)}{bar}")
+    print(f"  {dim('├' + '┼'.join('─' * (w + 2) for w in widths) + '┤')}")
     if not str_rows:
         empty_w = sum(w + 2 for w in widths) + max(0, len(widths) - 1)
-        msg = "(no rows)"
-        print(f"  {dim('│')} {dim(msg)}{' ' * max(0, empty_w - len(msg) - 1)}{dim('│')}")
+        print(f"  {bar} {dim('(no rows)')}{' ' * max(0, empty_w - 10)}{bar}")
     else:
         for row in str_rows:
             cells = [
                 f" {cell}{' ' * max(0, widths[i] - _vis_len(cell) + 1)}"
                 for i, cell in enumerate(row)
             ]
-            print(f"  {dim('│')}{dim('│').join(cells)}{dim('│')}")
-    print(f"  {dim(bot)}")
+            print(f"  {bar}{bar.join(cells)}{bar}")
+    print(f"  {dim('└' + '┴'.join('─' * (w + 2) for w in widths) + '┘')}")
 
 
 def cli_block(title: str, cli_text: str) -> None:
-    """Render syntax-colored vendor remediation / rollback CLI."""
     print(f"  {bold(title)}")
     for line in cli_text.strip().splitlines():
         stripped = line.lstrip()
-        if stripped.startswith("no ") or stripped.startswith("delete "):
-            print(f"    {red('- ' + line)}")
-        else:
-            print(f"    {green('+ ' + line)}")
+        styled = (
+            red(f"- {line}")
+            if stripped.startswith(("no ", "delete "))
+            else green(f"+ {line}")
+        )
+        print(f"    {styled}")
 
 
 def footer(scenario_name: str, total_ms: float) -> None:
-    """Print a crisp completion summary banner."""
     msg = f"[PASS] {scenario_name} completed cleanly in {total_ms:.2f} ms"
-    width = max(76, len(msg) + 6)
-    inner = width - 2
-    pad = inner - len(msg) - 2
+    inner = max(76, len(msg) + 6) - 2
     print()
     print(green(f"╭{'─' * inner}╮"))
-    print(f"{green('│')}  {bold(green(msg))}{' ' * max(0, pad)}{green('│')}")
-    print(green(f"╰{'─' * inner}╯"))
-    print()
+    _box_line(green, inner, msg, bold(green(msg)))
+    print(green(f"╰{'─' * inner}╯\n"))
+
+
+def load_layer1(snap: object, scenario_dir: Path) -> None:
+    """Load ``layer1_topology.json`` edges into ``snap``."""
+    doc = cast(
+        "dict[str, list[dict[str, dict[str, str]]]]",
+        json.loads((scenario_dir / "layer1_topology.json").read_text(encoding="utf-8")),
+    )
+    for edge in doc["edges"]:
+        n1, n2 = edge["node1"], edge["node2"]
+        snap.add_layer1_edge(n1["node"], n1["interface"], n2["node"], n2["interface"])  # type: ignore[attr-defined]
+
+
+def short_val(val: object, max_len: int = 44) -> str:
+    s = "-" if val is None else str(val)
+    return s if len(s) <= max_len else f"{s[: max_len - 3]}..."
+
+
+def semantic_diff_table(
+    diff: object,
+    headers: Sequence[str],
+    *,
+    title: str,
+    after_style: object = cyan,
+    limit: int | None = None,
+) -> None:
+    entries = diff.entries[:limit] if limit is not None else diff.entries  # type: ignore[attr-defined]
+    rows = [
+        [
+            e.path,
+            e.change_kind,
+            dim(short_val(e.before)),
+            after_style(short_val(e.after)),
+        ]  # type: ignore[operator]
+        for e in entries
+    ]
+    table(headers, rows, title=title)

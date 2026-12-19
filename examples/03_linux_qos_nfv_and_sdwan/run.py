@@ -55,14 +55,13 @@ def _load_snapshot(
         "linux-a",
         NeutralConfig.from_linux_text(linux_path.read_text(encoding="utf-8")),
     )
-    snap.add_device(
-        "sdwan1",
-        NeutralConfig.from_json((configs / "sdwan1.json").read_text(encoding="utf-8")),
-    )
-    snap.add_device(
-        "sdwan2",
-        NeutralConfig.from_json((configs / "sdwan2.json").read_text(encoding="utf-8")),
-    )
+    for name in ("sdwan1", "sdwan2"):
+        snap.add_device(
+            name,
+            NeutralConfig.from_json(
+                (configs / f"{name}.json").read_text(encoding="utf-8")
+            ),
+        )
 
     nfv_model = cast(
         "dict[str, object]",
@@ -96,14 +95,7 @@ def _load_snapshot(
         bridges[0]["inline_acl"] = "IPS_BLOCK_C2"
     snap.add_device("nfv-ips1", NeutralConfig.from_json(json.dumps(nfv_model)))
 
-    l1_doc = cast(
-        "dict[str, list[dict[str, dict[str, str]]]]",
-        json.loads((SCENARIO_DIR / "layer1_topology.json").read_text(encoding="utf-8")),
-    )
-    for edge in l1_doc["edges"]:
-        n1, n2 = edge["node1"], edge["node2"]
-        snap.add_layer1_edge(n1["node"], n1["interface"], n2["node"], n2["interface"])
-
+    ui.load_layer1(snap, SCENARIO_DIR)
     snap.add_host(
         "host-z",
         interface="eth0",
@@ -126,37 +118,38 @@ def main() -> None:
     ui.step(1, "Parse Linux Host, SD-WAN Overlay & Transparent NFV IPS from Disk")
     t0 = time.perf_counter_ns()
     baseline = _load_snapshot()
-    linux_lines = (SCENARIO_DIR / "configs" / "linux-a.conf").read_text(
-        encoding="utf-8",
-    ).strip().splitlines()
+    linux_lines = (
+        (SCENARIO_DIR / "configs" / "linux-a.conf")
+        .read_text(
+            encoding="utf-8",
+        )
+        .strip()
+        .splitlines()
+    )
     ui.ok(
         f"Parsed {len(linux_lines)} Linux ip/tc lines + 3 structured appliances "
         f"({', '.join(baseline.device_names())}) from {ui.cyan(SCENARIO_DIR.name + '/configs/')}",
         ms=ui.ms_since(t0),
     )
-    ui.verdict_line("Baseline service-chain epistemic verdict", baseline.unknowns_verdict())
+    ui.verdict_line(
+        "Baseline service-chain epistemic verdict", baseline.unknowns_verdict()
+    )
 
     # ── Step 2: Linux tc QoS, SD-WAN SLA & NFV chain tables ──────────────────
     ui.step(2, "Inspect Linux tc HTB QoS, SD-WAN SLA Steering & NFV Wire")
     t1 = time.perf_counter_ns()
-    qos_ef = baseline.linux_tc_qos(
-        "linux-a",
-        "eth0",
-        "192.0.2.10",
-        "198.51.100.50",
-        protocol="tcp",
-        dst_port=443,
-        dscp=46,
-    ).rows()[0]
-    qos_be = baseline.linux_tc_qos(
-        "linux-a",
-        "eth0",
-        "192.0.2.10",
-        "198.51.100.50",
-        protocol="tcp",
-        dst_port=443,
-        dscp=0,
-    ).rows()[0]
+    qos_ef, qos_be = (
+        baseline.linux_tc_qos(
+            "linux-a",
+            "eth0",
+            "192.0.2.10",
+            "198.51.100.50",
+            protocol="tcp",
+            dst_port=443,
+            dscp=dscp,
+        ).rows()[0]
+        for dscp in (46, 0)
+    )
     ef_rate = qos_ef["rate_bps"]
     be_rate = qos_be["rate_bps"]
     assert qos_ef["class_handle"] == "1:10"
@@ -218,8 +211,12 @@ def main() -> None:
     # ── Step 3: Baseline End-to-End Trace ────────────────────────────────────
     ui.step(3, "Baseline End-to-End Trace Through Transparent NFV Wire")
     t2 = time.perf_counter_ns()
-    https_flow = Packet.tcp("192.0.2.10", "198.51.100.50", dport=443, sport=53000).to_flow()
-    c2_flow = Packet.tcp("192.0.2.10", "198.51.100.50", dport=4444, sport=53001).to_flow()
+    https_flow = Packet.tcp(
+        "192.0.2.10", "198.51.100.50", dport=443, sport=53000
+    ).to_flow()
+    c2_flow = Packet.tcp(
+        "192.0.2.10", "198.51.100.50", dport=4444, sport=53001
+    ).to_flow()
     base_https = baseline.traceroute("linux-a", https_flow)[0]
     base_c2 = baseline.traceroute("linux-a", c2_flow)[0]
     assert base_https.disposition == "accepted"
@@ -229,8 +226,16 @@ def main() -> None:
     ui.table(
         ["Flow", "Traversed Hops", "Disposition"],
         [
-            ["HTTPS (TCP/443)", " -> ".join(base_https.hops), ui.green(base_https.disposition.upper())],
-            ["C2    (TCP/4444)", " -> ".join(base_c2.hops), ui.yellow(base_c2.disposition.upper())],
+            [
+                "HTTPS (TCP/443)",
+                " -> ".join(base_https.hops),
+                ui.green(base_https.disposition.upper()),
+            ],
+            [
+                "C2    (TCP/4444)",
+                " -> ".join(base_c2.hops),
+                ui.yellow(base_c2.disposition.upper()),
+            ],
         ],
         title="Baseline Data-Plane Traces",
     )
@@ -252,8 +257,16 @@ def main() -> None:
     ui.table(
         ["Flow", "Traversed Hops", "Disposition"],
         [
-            ["C2    (TCP/4444)", " -> ".join(ips_c2.hops), ui.red(ips_c2.disposition.upper())],
-            ["HTTPS (TCP/443)", " -> ".join(ips_https.hops), ui.green(ips_https.disposition.upper())],
+            [
+                "C2    (TCP/4444)",
+                " -> ".join(ips_c2.hops),
+                ui.red(ips_c2.disposition.upper()),
+            ],
+            [
+                "HTTPS (TCP/443)",
+                " -> ".join(ips_https.hops),
+                ui.green(ips_https.disposition.upper()),
+            ],
         ],
         title="Post-IPS Inline ACL Verification (IPS_BLOCK_C2 on nfv-ips1)",
     )

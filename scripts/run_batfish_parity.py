@@ -1,28 +1,19 @@
 #!/usr/bin/env python3
-"""CLI runner for offline Batfish parity suites and pinned corpus checks.
-
-This stdlib-only script runs ``hier_config_batfish_compat`` parity suites against
-either the committed offline smoke testrigs in ``testdata/batfish/`` or a pinned
-local ``.cache/batfish-corpus/`` checkout, emits a deterministic JSON summary,
-and optionally enforces baseline pass/fail gates.
-"""
+"""CLI runner for offline Batfish parity suites and pinned corpus checks."""
 
 from __future__ import annotations
 
 import argparse
-import json
 import subprocess  # ruff:ignore[suspicious-subprocess-import]
 import sys
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, TypeAlias, cast
+from typing import TYPE_CHECKING
+
+from scripts._common import JsonObject, emit_json, ensure_within_root, load_json_object
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
-
-JsonScalar: TypeAlias = str | int | float | bool | None
-JsonValue: TypeAlias = JsonScalar | list["JsonValue"] | dict[str, "JsonValue"]
-JsonObject: TypeAlias = dict[str, JsonValue]
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_TESTRIGS_ROOT = REPO_ROOT / "testdata" / "batfish"
@@ -45,13 +36,7 @@ class TestrigInventory:
 
     def to_json_object(self) -> JsonObject:
         """Convert this inventory record into a JSON-serializable dict."""
-        return {
-            "config_count": self.config_count,
-            "has_layer1": self.has_layer1,
-            "host_count": self.host_count,
-            "name": self.name,
-            "question_count": self.question_count,
-        }
+        return dict(asdict(self))
 
 
 @dataclass(frozen=True)
@@ -60,15 +45,6 @@ class BaselineGate:
 
     min_passed: int
     max_failed: int
-
-
-def _ensure_within_root(path: Path, root: Path) -> Path:
-    resolved_root = root.resolve()
-    resolved_path = path.resolve()
-    if not resolved_path.is_relative_to(resolved_root):
-        msg = f"Path {path} escapes root directory {root}"
-        raise ValueError(msg)
-    return resolved_path
 
 
 def discover_testrigs(testrigs_root: Path) -> list[TestrigInventory]:
@@ -86,33 +62,26 @@ def discover_testrigs(testrigs_root: Path) -> list[TestrigInventory]:
     for questions_dir in sorted(resolved_root.rglob("questions")):
         if not questions_dir.is_dir():
             continue
-        testrig_dir = _ensure_within_root(questions_dir.parent, resolved_root)
+        testrig_dir = ensure_within_root(questions_dir.parent, resolved_root)
         configs_dir = testrig_dir / "configs"
         if not configs_dir.is_dir():
             continue
         hosts_dir = testrig_dir / "hosts"
-        l1_file = testrig_dir / "batfish" / "layer1_topology.json"
-        rel_name = testrig_dir.relative_to(resolved_root).as_posix()
-        config_count = sum(
-            1
-            for item in configs_dir.iterdir()
-            if item.is_file() and not item.name.startswith(".")
-        )
-        host_count = (
-            sum(1 for item in hosts_dir.glob("*.json") if item.is_file())
-            if hosts_dir.is_dir()
-            else 0
-        )
-        question_count = sum(
-            1 for item in questions_dir.glob("*.json") if item.is_file()
-        )
         inventories.append(
             TestrigInventory(
-                name=rel_name,
-                config_count=config_count,
-                host_count=host_count,
-                has_layer1=l1_file.is_file(),
-                question_count=question_count,
+                name=testrig_dir.relative_to(resolved_root).as_posix(),
+                config_count=sum(
+                    1
+                    for item in configs_dir.iterdir()
+                    if item.is_file() and not item.name.startswith(".")
+                ),
+                host_count=sum(1 for item in hosts_dir.glob("*.json") if item.is_file())
+                if hosts_dir.is_dir()
+                else 0,
+                has_layer1=(testrig_dir / "batfish" / "layer1_topology.json").is_file(),
+                question_count=sum(
+                    1 for item in questions_dir.glob("*.json") if item.is_file()
+                ),
             ),
         )
     return inventories
@@ -120,43 +89,33 @@ def discover_testrigs(testrigs_root: Path) -> list[TestrigInventory]:
 
 def load_baseline_gate(baseline_path: Path) -> BaselineGate:
     """Load minimum-pass and maximum-fail thresholds from a JSON baseline file."""
-    raw_obj: object = json.loads(baseline_path.read_text(encoding="utf-8"))
-    if not isinstance(raw_obj, dict):
-        msg = f"Expected JSON object in baseline file {baseline_path}"
-        raise TypeError(msg)
-    payload = cast("JsonObject", raw_obj)
-    min_passed = payload.get("min_passed", 0)
-    max_failed = payload.get("max_failed", 0)
-    if not isinstance(min_passed, int) or isinstance(min_passed, bool):
-        msg = f"Expected integer 'min_passed' in {baseline_path}"
-        raise TypeError(msg)
-    if not isinstance(max_failed, int) or isinstance(max_failed, bool):
-        msg = f"Expected integer 'max_failed' in {baseline_path}"
-        raise TypeError(msg)
-    return BaselineGate(min_passed=min_passed, max_failed=max_failed)
+    payload = load_json_object(baseline_path, "baseline file")
+    vals: list[int] = []
+    for key in ("min_passed", "max_failed"):
+        val = payload.get(key, 0)
+        if not isinstance(val, int) or isinstance(val, bool):
+            msg = f"Expected integer {key!r} in {baseline_path}"
+            raise TypeError(msg)
+        vals.append(val)
+    return BaselineGate(min_passed=vals[0], max_failed=vals[1])
 
 
 def extract_specs(testrigs_root: Path, output_path: Path) -> JsonObject:
     """Invoke ``scripts/extract_batfish_specs.py`` and return its parsed bundle."""
-    cmd = [
-        sys.executable,
-        str(DEFAULT_EXTRACTOR_SCRIPT),
-        "--testrigs-root",
-        str(testrigs_root),
-        "--output",
-        str(output_path),
-    ]
     subprocess.run(  # ruff:ignore[subprocess-without-shell-equals-true]
-        cmd,
+        [
+            sys.executable,
+            str(DEFAULT_EXTRACTOR_SCRIPT),
+            "--testrigs-root",
+            str(testrigs_root),
+            "--output",
+            str(output_path),
+        ],
         check=True,
         capture_output=True,
         text=True,
     )
-    raw_obj: object = json.loads(output_path.read_text(encoding="utf-8"))
-    if not isinstance(raw_obj, dict):
-        msg = f"Expected JSON object from extractor output {output_path}"
-        raise TypeError(msg)
-    return cast("JsonObject", raw_obj)
+    return load_json_object(output_path, "extractor output")
 
 
 def run_cargo_parity_tests(
@@ -165,9 +124,13 @@ def run_cargo_parity_tests(
     offline: bool,
 ) -> tuple[int, str, str]:
     """Execute ``cargo test`` for ``hier_config_batfish_compat``."""
-    cmd = ["cargo", "test", "--manifest-path", str(manifest_path)]
-    if offline:
-        cmd.append("--offline")
+    cmd = [
+        "cargo",
+        "test",
+        "--manifest-path",
+        str(manifest_path),
+        *(["--offline"] if offline else []),
+    ]
     completed = subprocess.run(  # ruff:ignore[subprocess-without-shell-equals-true]
         cmd,
         check=False,
@@ -185,27 +148,22 @@ def build_report(
     extracted_bundle: JsonObject | None,
 ) -> JsonObject:
     """Assemble a deterministic JSON parity execution report."""
-    total_questions = sum(item.question_count for item in inventories)
-    cargo_passed = cargo_exit_code == 0 if cargo_exit_code is not None else None
     report: JsonObject = {
         "cargo_exit_code": cargo_exit_code,
-        "cargo_passed": cargo_passed,
+        "cargo_passed": cargo_exit_code == 0 if cargo_exit_code is not None else None,
         "schema_version": SCHEMA_VERSION,
         "testrig_count": len(inventories),
         "testrigs": [item.to_json_object() for item in inventories],
         "testrigs_root": testrigs_root.resolve().as_posix(),
-        "total_questions": total_questions,
+        "total_questions": sum(item.question_count for item in inventories),
     }
     if extracted_bundle is not None:
-        report["extracted_spec_count"] = extracted_bundle.get("spec_count", 0)
-        report["extracted_supported_count"] = extracted_bundle.get(
-            "supported_count",
-            0,
-        )
-        report["extracted_unsupported_count"] = extracted_bundle.get(
-            "unsupported_count",
-            0,
-        )
+        for src, dst in (
+            ("spec_count", "extracted_spec_count"),
+            ("supported_count", "extracted_supported_count"),
+            ("unsupported_count", "extracted_unsupported_count"),
+        ):
+            report[dst] = extracted_bundle.get(src, 0)
     return report
 
 
@@ -286,9 +244,7 @@ def _build_parser() -> argparse.ArgumentParser:
 
 def main(argv: Sequence[str] | None = None) -> int:
     """CLI entrypoint for Batfish parity verification."""
-    parser = _build_parser()
-    args = parser.parse_args(argv)
-
+    args = _build_parser().parse_args(argv)
     inventories = discover_testrigs(args.testrigs_root)
     extracted_bundle = (
         extract_specs(args.testrigs_root, args.extract_specs_output)
@@ -319,13 +275,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     if gate_errors:
         report["gate_errors"] = list(gate_errors)
 
-    rendered = f"{json.dumps(report, indent=2, sort_keys=True)}\n"
-    if args.output is not None:
-        args.output.parent.mkdir(parents=True, exist_ok=True)
-        args.output.write_text(rendered, encoding="utf-8")
-    else:
-        sys.stdout.write(rendered)
-
+    emit_json(report, args.output)
     if gate_errors:
         if cargo_stderr:
             sys.stderr.write(cargo_stderr)

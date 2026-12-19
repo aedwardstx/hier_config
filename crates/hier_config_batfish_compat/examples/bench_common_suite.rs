@@ -276,190 +276,171 @@ fn run_standard_questions_on_dataplane(dp: &Dataplane) -> (usize, usize) {
     black_box((queries, rows))
 }
 
-fn is_tier1_bgp_rib_case(rel: &str) -> bool {
-    rel.ends_with("/bgp-local-pref-ebgp")
-        || rel.ends_with("/ebgp-accept-routerid-match")
-        || rel.ends_with("/bgp-local-preference")
-        || rel.ends_with("/bgpv4-routes")
+fn assert_nonempty(len: usize) -> (usize, usize) {
+    assert!(len > 0);
+    (1, len)
 }
 
 fn verify_tier1_single(rel: &str, loaded: &LoadedSnapshot, dp: &Dataplane) -> (usize, usize) {
-    if rel.ends_with("/ospf-edge") {
-        let tbl = OspfSessionCompatibilityQuestion::new().execute(dp);
-        assert!(!tbl.is_empty());
-        return (1, tbl.len());
+    match rel.rsplit('/').next().unwrap_or(rel) {
+        "ospf-edge" => assert_nonempty(OspfSessionCompatibilityQuestion::new().execute(dp).len()),
+        "ospf-loopback-routes" => assert_nonempty(
+            RoutesQuestion::new()
+                .with_protocols(vec![RouteProtocol::Ospf, RouteProtocol::OspfInterArea])
+                .execute(dp)
+                .len(),
+        ),
+        "bgp-local-pref-ebgp"
+        | "ebgp-accept-routerid-match"
+        | "bgp-local-preference"
+        | "bgpv4-routes" => assert_nonempty(BgpRibQuestion::new().execute(dp).len()),
+        "ibgp-reject-own-as" | "ibgp-no-update-source" => {
+            assert_nonempty(BgpSessionCompatibilityQuestion::new().execute(dp).len())
+        }
+        "access-group-acl" => {
+            assert!(
+                loaded
+                    .snapshot
+                    .devices()
+                    .values()
+                    .any(|d| !d.neutral.ipv4_acls_or_empty().is_empty())
+            );
+            (0, 0)
+        }
+        "ios-ospf-passive" => {
+            assert!(loaded.snapshot.devices().values().any(|d| {
+                d.neutral
+                    .routing
+                    .ospf_processes
+                    .iter()
+                    .any(|p| !p.passive_interfaces.is_empty() || p.passive_interface_default)
+            }));
+            (0, 0)
+        }
+        "nxos-bgp-route-map-undefined" => {
+            assert!(!has_bgp_rib_prefix_len(
+                dp,
+                "nxos-bgp-receiver-1",
+                DEFAULT_VRF,
+                32
+            ));
+            assert!(has_bgp_rib_prefix_len(
+                dp,
+                "nxos-bgp-receiver-2",
+                DEFAULT_VRF,
+                32
+            ));
+            (0, 0)
+        }
+        "l2-topology" | "layer2ntc" => assert_nonempty(
+            EdgesQuestion::new(EdgeType::Layer2)
+                .execute_dataplane(dp)
+                .len(),
+        ),
+        "asymmetric" => {
+            assert!(dp.topology().layer1.is_some());
+            (0, 0)
+        }
+        _ => (0, 0),
     }
-    if rel.ends_with("/ospf-loopback-routes") {
-        let tbl = RoutesQuestion::new()
-            .with_protocols(vec![RouteProtocol::Ospf, RouteProtocol::OspfInterArea])
-            .execute(dp);
-        assert!(!tbl.is_empty());
-        return (1, tbl.len());
-    }
-    if is_tier1_bgp_rib_case(rel) {
-        let tbl = BgpRibQuestion::new().execute(dp);
-        assert!(!tbl.is_empty());
-        return (1, tbl.len());
-    }
-    if rel.ends_with("/ibgp-reject-own-as") || rel.ends_with("/ibgp-no-update-source") {
-        let tbl = BgpSessionCompatibilityQuestion::new().execute(dp);
-        assert!(!tbl.is_empty());
-        return (1, tbl.len());
-    }
-    verify_tier1_misc(rel, loaded, dp)
 }
 
-fn verify_tier1_misc(rel: &str, loaded: &LoadedSnapshot, dp: &Dataplane) -> (usize, usize) {
-    if rel.ends_with("/access-group-acl") {
-        assert!(
-            loaded
-                .snapshot
-                .devices()
-                .values()
-                .any(|d| !d.neutral.ipv4_acls_or_empty().is_empty())
-        );
-    } else if rel.ends_with("/ios-ospf-passive") {
-        assert!(loaded.snapshot.devices().values().any(|d| {
-            d.neutral
-                .routing
-                .ospf_processes
-                .iter()
-                .any(|p| !p.passive_interfaces.is_empty() || p.passive_interface_default)
-        }));
-    } else if rel.ends_with("/nxos-bgp-route-map-undefined") {
-        assert!(!has_bgp_rib_prefix_len(
-            dp,
-            "nxos-bgp-receiver-1",
-            DEFAULT_VRF,
-            32
-        ));
-        assert!(has_bgp_rib_prefix_len(
-            dp,
-            "nxos-bgp-receiver-2",
-            DEFAULT_VRF,
-            32
-        ));
-    } else if rel.ends_with("/juniper/testrigs/l2-topology") || rel.ends_with("/layer2ntc") {
-        let tbl = EdgesQuestion::new(EdgeType::Layer2).execute_dataplane(dp);
-        assert!(!tbl.is_empty());
-        return (1, tbl.len());
-    } else if rel.ends_with("/l1/asymmetric") {
-        assert!(dp.topology().layer1.is_some());
-    }
-    (0, 0)
-}
-
-fn verify_tier1_questions(
+fn verify_tier_questions(
+    tier_label: &str,
     snapshots: &[(String, LoadedSnapshot)],
     dataplanes: &[Dataplane],
+    expected_scenarios: usize,
+    verify_single: fn(&str, &LoadedSnapshot, &Dataplane) -> (usize, usize),
 ) -> (usize, usize, usize) {
-    let mut scenarios = 0usize;
     let mut queries = 0usize;
     let mut rows = 0usize;
-
     for ((rel, loaded), dp) in snapshots.iter().zip(dataplanes.iter()) {
-        assert!(dp.report().converged, "Tier 1 '{rel}' failed to converge");
+        assert!(
+            dp.report().converged,
+            "{tier_label} '{rel}' failed to converge"
+        );
         let (q, r) = run_standard_questions_on_dataplane(dp);
-        let (eq, er) = verify_tier1_single(rel, loaded, dp);
+        let (eq, er) = verify_single(rel, loaded, dp);
         queries += q + eq;
         rows += r + er;
-        scenarios += 1;
     }
-
-    assert_eq!(scenarios, 17);
-    (scenarios, queries, rows)
-}
-
-fn is_tier2_bgp_rib_case(rel: &str) -> bool {
-    rel.ends_with("/rrrc")
-        || rel.ends_with("/bgp-confederation-external-member-as")
-        || rel.contains("/add-path/")
-        || rel.ends_with("/bgp-agg-learned-contributors")
-        || rel.ends_with("/ios-default-originate")
+    (expected_scenarios, queries, rows)
 }
 
 fn verify_tier2_single(rel: &str, loaded: &LoadedSnapshot, dp: &Dataplane) -> (usize, usize) {
-    if is_tier2_bgp_rib_case(rel) {
-        let tbl = BgpRibQuestion::new().execute(dp);
-        assert!(!tbl.is_empty());
-        return (1, tbl.len());
+    if rel.contains("/add-path/") {
+        return assert_nonempty(BgpRibQuestion::new().execute(dp).len());
     }
-    if rel.ends_with("/bgp-confederation-arista-nxos") {
-        let a1 = loaded.snapshot.device("a1").expect("a1");
-        assert_eq!(
-            a1.neutral.routing.bgp_processes[0].confederation_id,
-            Some(64510)
-        );
-        let tbl = BgpSessionCompatibilityQuestion::new().execute(dp);
-        assert!(!tbl.is_empty());
-        return (1, tbl.len());
+    match rel.rsplit('/').next().unwrap_or(rel) {
+        "rrrc"
+        | "bgp-confederation-external-member-as"
+        | "bgp-agg-learned-contributors"
+        | "ios-default-originate" => assert_nonempty(BgpRibQuestion::new().execute(dp).len()),
+        "bgp-confederation-arista-nxos" => {
+            let a1 = loaded.snapshot.device("a1").expect("a1");
+            assert_eq!(
+                a1.neutral.routing.bgp_processes[0].confederation_id,
+                Some(64510)
+            );
+            assert_nonempty(BgpSessionCompatibilityQuestion::new().execute(dp).len())
+        }
+        "bgp-routemap-with-continue" => {
+            let imp_bgp = dp.bgp_routes("importer", DEFAULT_VRF).expect("importer");
+            assert!(imp_bgp.keys().any(|p| p.prefix_len() == 32));
+            assert!(!imp_bgp.keys().any(|p| p.prefix_len() == 31));
+            (0, 0)
+        }
+        "ospf-default-originate" => assert_nonempty(
+            RoutesQuestion::new()
+                .with_protocols(vec![
+                    RouteProtocol::Ospf,
+                    RouteProtocol::OspfInterArea,
+                    RouteProtocol::OspfE1,
+                    RouteProtocol::OspfE2,
+                ])
+                .execute(dp)
+                .len(),
+        ),
+        "arista-bgp-default-originate" => {
+            assert!(has_rib_prefix_len_proto(
+                dp,
+                "ios-listener",
+                "VRF1",
+                0,
+                None
+            ));
+            (0, 0)
+        }
+        "arista-bgp-local-as" => {
+            assert_nonempty(BgpSessionCompatibilityQuestion::new().execute(dp).len())
+        }
+        "arista-bgp-remove-private-as" => {
+            assert!(has_bgp_rib_prefix_len(dp, "r3", DEFAULT_VRF, 32));
+            (0, 0)
+        }
+        "isis-redist" => {
+            let res = assert_nonempty(IsisEdgesQuestion::new().execute(dp).len());
+            assert!(
+                has_rib_prefix_len_proto(dp, "r1", DEFAULT_VRF, 32, Some(RouteProtocol::IsisL1))
+                    || has_rib_prefix_len_proto(
+                        dp,
+                        "r1",
+                        DEFAULT_VRF,
+                        32,
+                        Some(RouteProtocol::IsisL2)
+                    )
+            );
+            res
+        }
+        _ => (0, 0),
     }
-    if rel.ends_with("/bgp-routemap-with-continue") {
-        let imp_bgp = dp.bgp_routes("importer", DEFAULT_VRF).expect("importer");
-        assert!(imp_bgp.keys().any(|p| p.prefix_len() == 32));
-        assert!(!imp_bgp.keys().any(|p| p.prefix_len() == 31));
-        return (0, 0);
-    }
-    verify_tier2_routing(rel, dp)
 }
 
-fn verify_tier2_routing(rel: &str, dp: &Dataplane) -> (usize, usize) {
-    if rel.ends_with("/ospf-default-originate") {
-        let tbl = RoutesQuestion::new()
-            .with_protocols(vec![
-                RouteProtocol::Ospf,
-                RouteProtocol::OspfInterArea,
-                RouteProtocol::OspfE1,
-                RouteProtocol::OspfE2,
-            ])
-            .execute(dp);
-        assert!(!tbl.is_empty());
-        return (1, tbl.len());
-    }
-    if rel.ends_with("/arista-bgp-default-originate") {
-        assert!(has_rib_prefix_len_proto(
-            dp,
-            "ios-listener",
-            "VRF1",
-            0,
-            None
-        ));
-    } else if rel.ends_with("/arista-bgp-local-as") {
-        let tbl = BgpSessionCompatibilityQuestion::new().execute(dp);
-        assert!(!tbl.is_empty());
-        return (1, tbl.len());
-    } else if rel.ends_with("/arista-bgp-remove-private-as") {
-        assert!(has_bgp_rib_prefix_len(dp, "r3", DEFAULT_VRF, 32));
-    } else if rel.ends_with("/isis-redist") {
-        let tbl = IsisEdgesQuestion::new().execute(dp);
-        assert!(!tbl.is_empty());
-        assert!(
-            has_rib_prefix_len_proto(dp, "r1", DEFAULT_VRF, 32, Some(RouteProtocol::IsisL1))
-                || has_rib_prefix_len_proto(dp, "r1", DEFAULT_VRF, 32, Some(RouteProtocol::IsisL2))
-        );
-        return (1, tbl.len());
-    }
-    (0, 0)
-}
-
-fn verify_tier2_questions(
-    snapshots: &[(String, LoadedSnapshot)],
-    dataplanes: &[Dataplane],
-) -> (usize, usize, usize) {
-    let mut queries = 0usize;
-    let mut rows = 0usize;
-
-    for ((rel, loaded), dp) in snapshots.iter().zip(dataplanes.iter()) {
-        assert!(dp.report().converged, "Tier 2 '{rel}' failed to converge");
-        let (q, r) = run_standard_questions_on_dataplane(dp);
-        let (eq, er) = verify_tier2_single(rel, loaded, dp);
-        queries += q + eq;
-        rows += r + er;
-    }
-
-    // 20 directories represent 17 logical Tier 2 capability groups (add-path has 3, bgp-agg has 2).
-    assert_eq!(snapshots.len(), 20);
-    (17, queries, rows)
+fn build_dataplanes(snapshots: &[(String, LoadedSnapshot)]) -> Vec<Dataplane> {
+    snapshots
+        .iter()
+        .map(|(_, s)| Dataplane::from_snapshot(&s.snapshot))
+        .collect()
 }
 
 fn load_snapshot_group(
@@ -512,46 +493,30 @@ fn run_cold_pass(corpus: &Path) -> (Duration, WorkloadCounts) {
 
     // 2. All 17 Tier 1 upstream testrigs.
     let tier1_loaded = load_snapshot_group(&loader, corpus, TIER1_SNAPSHOT_DIRS);
-    let tier1_dps: Vec<Dataplane> = tier1_loaded
-        .iter()
-        .map(|(_, s)| Dataplane::from_snapshot(&s.snapshot))
-        .collect();
+    let tier1_dps = build_dataplanes(&tier1_loaded);
+    assert_eq!(tier1_loaded.len(), 17);
     let (tier1_scenarios, tier1_queries, tier1_rows) =
-        verify_tier1_questions(&tier1_loaded, &tier1_dps);
+        verify_tier_questions("Tier 1", &tier1_loaded, &tier1_dps, 17, verify_tier1_single);
 
     // 3. All 17 Tier 2 upstream testrigs (20 directories).
     let tier2_loaded = load_snapshot_group(&loader, corpus, TIER2_SNAPSHOT_DIRS);
-    let tier2_dps: Vec<Dataplane> = tier2_loaded
-        .iter()
-        .map(|(_, s)| Dataplane::from_snapshot(&s.snapshot))
-        .collect();
+    let tier2_dps = build_dataplanes(&tier2_loaded);
+    assert_eq!(tier2_loaded.len(), 20);
     let (tier2_scenarios, tier2_queries, tier2_rows) =
-        verify_tier2_questions(&tier2_loaded, &tier2_dps);
+        verify_tier_questions("Tier 2", &tier2_loaded, &tier2_dps, 17, verify_tier2_single);
 
     let elapsed = t_start.elapsed();
 
     let all_groups = [&basic_loaded[..], &tier1_loaded[..], &tier2_loaded[..]];
     let unique_snapshots = all_groups.iter().map(|g| g.len()).sum();
-    let devices_loaded: usize = all_groups
-        .iter()
-        .flat_map(|g| g.iter())
-        .map(|(_, s)| s.snapshot.devices().len())
-        .sum();
-    let hosts_loaded: usize = all_groups
-        .iter()
-        .flat_map(|g| g.iter())
-        .map(|(_, s)| s.snapshot.hosts().len())
-        .sum();
-    let files_loaded: usize = all_groups
-        .iter()
-        .flat_map(|g| g.iter())
-        .map(|(_, s)| s.files_loaded)
-        .sum();
-    let bytes_loaded: u64 = all_groups
-        .iter()
-        .flat_map(|g| g.iter())
-        .map(|(_, s)| s.bytes_loaded)
-        .sum();
+    let (mut devices_loaded, mut hosts_loaded, mut files_loaded, mut bytes_loaded) =
+        (0, 0, 0, 0u64);
+    for (_, s) in all_groups.iter().flat_map(|g| g.iter()) {
+        devices_loaded += s.snapshot.devices().len();
+        hosts_loaded += s.snapshot.hosts().len();
+        files_loaded += s.files_loaded;
+        bytes_loaded += s.bytes_loaded;
+    }
 
     // Uncached config loads: in uncached mode, each of the 9 commands on `networks/example/live`
     // reloads its 12 devices (+ 8 extra loads across candidate/dc-as-reuse/live-with-ba).
@@ -597,18 +562,9 @@ fn run_staged_iteration(corpus: &Path) -> StageSample {
 
     // Stage 3: Dataplane Synthesis (Topology + Control-Plane RIB Convergence + FIB Compilation).
     let t2 = Instant::now();
-    let basic_dps: Vec<Dataplane> = basic_loaded
-        .iter()
-        .map(|(_, s)| Dataplane::from_snapshot(&s.snapshot))
-        .collect();
-    let tier1_dps: Vec<Dataplane> = tier1_loaded
-        .iter()
-        .map(|(_, s)| Dataplane::from_snapshot(&s.snapshot))
-        .collect();
-    let tier2_dps: Vec<Dataplane> = tier2_loaded
-        .iter()
-        .map(|(_, s)| Dataplane::from_snapshot(&s.snapshot))
-        .collect();
+    let basic_dps = build_dataplanes(&basic_loaded);
+    let tier1_dps = build_dataplanes(&tier1_loaded);
+    let tier2_dps = build_dataplanes(&tier2_loaded);
     let dataplane_total = t2.elapsed();
     let dataplane_control_plane_rib_fib = dataplane_total.saturating_sub(topology_synthesis);
 
@@ -619,8 +575,20 @@ fn run_staged_iteration(corpus: &Path) -> StageSample {
     for dp in &basic_dps {
         black_box(run_standard_questions_on_dataplane(dp));
     }
-    black_box(verify_tier1_questions(&tier1_loaded, &tier1_dps));
-    black_box(verify_tier2_questions(&tier2_loaded, &tier2_dps));
+    black_box(verify_tier_questions(
+        "Tier 1",
+        &tier1_loaded,
+        &tier1_dps,
+        17,
+        verify_tier1_single,
+    ));
+    black_box(verify_tier_questions(
+        "Tier 2",
+        &tier2_loaded,
+        &tier2_dps,
+        17,
+        verify_tier2_single,
+    ));
     let questions_on_prebuilt = t3.elapsed();
 
     // Measure full end-to-end cached suite (including `run_commands_file` 11 ref tests).
@@ -658,22 +626,16 @@ fn duration_ms(d: Duration) -> f64 {
 }
 
 #[allow(clippy::cast_precision_loss)]
-fn summarize_durations(samples: &[Duration]) -> StageStatsMs {
-    let mut sorted: Vec<Duration> = samples.to_vec();
+fn summarize_field(samples: &[StageSample], get: fn(&StageSample) -> Duration) -> StageStatsMs {
+    let mut sorted: Vec<Duration> = samples.iter().map(get).collect();
     sorted.sort_unstable();
     let n = sorted.len();
-    let min = duration_ms(sorted[0]);
-    let p50 = duration_ms(sorted[n / 2]);
-    let p95_idx = ((n * 95).saturating_sub(1)) / 100;
-    let p95 = duration_ms(sorted[p95_idx.min(n - 1)]);
-    let sum_dur: Duration = sorted.iter().copied().sum();
-    let total = duration_ms(sum_dur);
-    let mean = total / (n as f64);
+    let total = duration_ms(sorted.iter().copied().sum());
     StageStatsMs {
-        min,
-        p50,
-        p95,
-        mean,
+        min: duration_ms(sorted[0]),
+        p50: duration_ms(sorted[n / 2]),
+        p95: duration_ms(sorted[(((n * 95).saturating_sub(1)) / 100).min(n - 1)]),
+        mean: total / (n as f64),
         total,
     }
 }
@@ -685,48 +647,13 @@ fn build_report(
     cold_cached: Duration,
     samples: &[StageSample],
 ) -> BenchmarkReportJson {
-    let parse_stats = summarize_durations(
-        &samples
-            .iter()
-            .map(|s| s.parse_and_lower)
-            .collect::<Vec<_>>(),
-    );
-    let topo_stats = summarize_durations(
-        &samples
-            .iter()
-            .map(|s| s.topology_synthesis)
-            .collect::<Vec<_>>(),
-    );
-    let cp_stats = summarize_durations(
-        &samples
-            .iter()
-            .map(|s| s.dataplane_control_plane_rib_fib)
-            .collect::<Vec<_>>(),
-    );
-    let dp_stats = summarize_durations(
-        &samples
-            .iter()
-            .map(|s| s.dataplane_total)
-            .collect::<Vec<_>>(),
-    );
-    let q_stats = summarize_durations(
-        &samples
-            .iter()
-            .map(|s| s.questions_traceroute_symbolic_bdd)
-            .collect::<Vec<_>>(),
-    );
-    let e2e_cached = summarize_durations(
-        &samples
-            .iter()
-            .map(|s| s.end_to_end_cached)
-            .collect::<Vec<_>>(),
-    );
-    let e2e_uncached = summarize_durations(
-        &samples
-            .iter()
-            .map(|s| s.end_to_end_uncached)
-            .collect::<Vec<_>>(),
-    );
+    let parse_stats = summarize_field(samples, |s| s.parse_and_lower);
+    let topo_stats = summarize_field(samples, |s| s.topology_synthesis);
+    let cp_stats = summarize_field(samples, |s| s.dataplane_control_plane_rib_fib);
+    let dp_stats = summarize_field(samples, |s| s.dataplane_total);
+    let q_stats = summarize_field(samples, |s| s.questions_traceroute_symbolic_bdd);
+    let e2e_cached = summarize_field(samples, |s| s.end_to_end_cached);
+    let e2e_uncached = summarize_field(samples, |s| s.end_to_end_uncached);
 
     let cold_cached_ms = duration_ms(cold_cached);
     let uncached_delta_ms = (e2e_uncached.p50 - e2e_cached.p50).max(0.0);

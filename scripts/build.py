@@ -16,6 +16,51 @@ if TYPE_CHECKING:
 
 app = Typer()
 
+DEFAULT_MCDC_PACKAGES: tuple[str, ...] = (
+    "hier_config_dataplane",
+    "hier_config_questions",
+    "hier_config_topology",
+)
+
+_STUB_GEN_CMD = (
+    "cargo run --quiet --locked --package hier_config "
+    "--no-default-features --bin gen-stubs"
+)
+
+
+def _py_script(name: str, args: str = "") -> str:
+    return f"{sys.executable} scripts/{name}{f' {args}' if args else ''}"
+
+
+def _lint_commands(
+    *, fix: bool = False, include_pytest: bool = False
+) -> tuple[str, ...]:
+    cmds: list[str] = [
+        f"ruff format {'' if fix else '--check '}{_python_base_paths_str()}",
+        _ruff_check_command(fix=fix, unsafe_fixes=False, statistics=False),
+        f"mypy {_python_base_paths_str()}",
+        f"pyright {_python_base_paths_str()}",
+        _pylint_command(),
+    ]
+    if include_pytest:
+        cmds.append(_pytest_command())
+    cmds.extend(
+        (
+            f"yamllint {_repo_path().relative_to(Path.cwd())}",
+            f"flynt {'-tc' if fix else '-d -tc -f'} {_python_base_paths_str()}",
+            _py_script("check_displacement_markers.py"),
+            f"{_STUB_GEN_CMD} -- --check",
+            _py_script("check_native_surface.py"),
+            _stubtest_command(),
+            _py_script("check_stub_types.py", "--check"),
+            _py_script("gen_formats_corpus.py", "--check"),
+            _py_script("check_pyo3_advisories.py"),
+            _py_script("check_decision_hygiene.py"),
+            _py_script("generate_neutral_schema.py", "--check"),
+        ),
+    )
+    return tuple(cmds)
+
 
 @app.callback()
 def callback() -> None:
@@ -25,72 +70,25 @@ def callback() -> None:
 @app.command()
 def lint(*, fix: bool = False) -> None:
     """Run all linters and type checkers in order of importance - returns the first non-zero exit code or zero."""
-    _run_commands_threaded(
-        (
-            _ruff_format_command(fix=fix),
-            _ruff_check_command(fix=fix, unsafe_fixes=False, statistics=False),
-            _mypy_command(),
-            _pyright_command(),
-            _pylint_command(),
-            _yamllint_command(),
-            _flynt_command(fix=fix),
-            _check_displacement_markers_command(),
-            _check_stubs_command(),
-            _native_surface_command(),
-            _stubtest_command(),
-            _check_stub_types_command(),
-            _check_formats_corpus_command(),
-            _check_pyo3_advisories_command(),
-            _check_decision_hygiene_command(),
-            _check_neutral_schema_command(),
-        ),
-    )
+    _run_commands_threaded(_lint_commands(fix=fix, include_pytest=False))
 
 
 @app.command()
 def lint_and_test(*, fix: bool = False) -> None:
     """Run all code fixs in order of importance - returns the first non-zero exit code or zero."""
-    _run_commands_threaded(
-        (
-            _ruff_format_command(fix=fix),
-            _ruff_check_command(fix=fix, unsafe_fixes=False, statistics=False),
-            _mypy_command(),
-            _pyright_command(),
-            _pylint_command(),
-            _pytest_command(),
-            _yamllint_command(),
-            _flynt_command(fix=fix),
-            _check_displacement_markers_command(),
-            _check_stubs_command(),
-            _native_surface_command(),
-            _stubtest_command(),
-            _check_stub_types_command(),
-            _check_formats_corpus_command(),
-            _check_pyo3_advisories_command(),
-            _check_decision_hygiene_command(),
-            _check_neutral_schema_command(),
-        ),
-    )
+    _run_commands_threaded(_lint_commands(fix=fix, include_pytest=True))
 
 
 @app.command()
 def check_neutral_schema() -> None:
     """Verify NeutralConfig JSON Schema and TypedDicts match Rust IR sources."""
-    _run(_check_neutral_schema_command())
-
-
-def _check_neutral_schema_command() -> str:
-    return f"{sys.executable} scripts/generate_neutral_schema.py --check"
+    _run(_py_script("generate_neutral_schema.py", "--check"))
 
 
 @app.command()
 def ruff_format(*, fix: bool = False) -> None:
     """Run Ruff linter."""
-    _run(_ruff_format_command(fix=fix))
-
-
-def _ruff_format_command(*, fix: bool) -> str:
-    return f"ruff format {'' if fix else '--check '}{_python_base_paths_str()}"
+    _run(f"ruff format {'' if fix else '--check '}{_python_base_paths_str()}")
 
 
 @app.command()
@@ -105,7 +103,12 @@ def ruff_check(
 
 
 def _ruff_check_command(*, fix: bool, unsafe_fixes: bool, statistics: bool) -> str:
-    return f"ruff check --output-format=concise {'--fix ' if fix else ''}{'--unsafe-fixes ' if unsafe_fixes else ''}{'--statistics ' if statistics else ''}{_python_base_paths_str()}"
+    flags = (
+        f"{'--fix ' if fix else ''}"
+        f"{'--unsafe-fixes ' if unsafe_fixes else ''}"
+        f"{'--statistics ' if statistics else ''}"
+    )
+    return f"ruff check --output-format=concise {flags}{_python_base_paths_str()}"
 
 
 @app.command()
@@ -117,11 +120,7 @@ def pytest(
 ) -> None:
     """Run pytest unittests."""
     _run(
-        _pytest_command(
-            profile=profile,
-            coverage=coverage,
-            threaded=threaded,
-        ),
+        _pytest_command(profile=profile, coverage=coverage, threaded=threaded),
         environment={"COVERAGE_CORE": "sysmon"},
     )
 
@@ -132,55 +131,32 @@ def _pytest_command(
     coverage: bool = True,
     threaded: bool = False,
 ) -> str:
-    command = "pytest"
+    parts = ["pytest"]
     if profile:
-        command += " --profile --profile-svg"
+        parts.append("--profile --profile-svg")
     if coverage:
-        command += " --cov=hier_config --cov-fail-under=95 --cov-report=term-missing"
+        parts.append("--cov=hier_config --cov-fail-under=95 --cov-report=term-missing")
     if threaded:
-        command += " -n auto"
-    return command
+        parts.append("-n auto")
+    return " ".join(parts)
 
 
 @app.command()
 def check_displacement_markers() -> None:
     """Validate @pytest.mark.displaced_by targets."""
-    _run(_check_displacement_markers_command())
-
-
-def _check_displacement_markers_command() -> str:
-    return f"{sys.executable} scripts/check_displacement_markers.py"
-
-
-def _check_pyo3_advisories_command() -> str:
-    return f"{sys.executable} scripts/check_pyo3_advisories.py"
-
-
-def _check_decision_hygiene_command() -> str:
-    return f"{sys.executable} scripts/check_decision_hygiene.py"
+    _run(_py_script("check_displacement_markers.py"))
 
 
 @app.command()
 def generate_stubs() -> None:
     """Generate the canonical native stub from current PyO3 binding metadata."""
-    _run(_stub_generator_command())
-
-
-def _stub_generator_command() -> str:
-    return (
-        "cargo run --quiet --locked --package hier_config "
-        "--no-default-features --bin gen-stubs"
-    )
+    _run(_STUB_GEN_CMD)
 
 
 @app.command()
 def check_stubs() -> None:
     """Fail on generated-stub drift without rewriting the committed artifact."""
-    _run(_check_stubs_command())
-
-
-def _check_stubs_command() -> str:
-    return f"{_stub_generator_command()} -- --check"
+    _run(f"{_STUB_GEN_CMD} -- --check")
 
 
 @app.command()
@@ -190,16 +166,6 @@ def stubtest() -> None:
 
 
 def _stubtest_command() -> str:
-    # `check_native_surface.py` guards *names*; this guards *signatures*, and
-    # `check_stub_types.py` guards *return types* by observing live objects.
-    # Runtime introspection cannot see annotations, and nothing observes an
-    # argument that was never passed, so parameter *types* remain the type
-    # checkers' responsibility alone.
-    #
-    # `--ignore-disjoint-bases` is upstream's documented setting for
-    # pyo3-stub-gen: every PyO3 class is a disjoint base at runtime, but the
-    # generator does not emit `@typing.disjoint_base`. The flag suppresses that
-    # one generator gap without exempting any individual binding.
     return (
         f"{sys.executable} -m mypy.stubtest"
         " --mypy-config-file pyproject.toml"
@@ -212,36 +178,20 @@ def _stubtest_command() -> str:
 @app.command()
 def check_stub_types() -> None:
     """Fail when a declared return type contradicts what the extension returns."""
-    _run(_check_stub_types_command())
-
-
-def _check_stub_types_command() -> str:
-    # Return annotations are not recoverable from a compiled .so, so for an
-    # extension module the stub is the type checkers' only source of truth: a
-    # wrong return type is the premise they reason from, not an error they can
-    # find. This observes real objects instead, element types included.
-    return f"{sys.executable} scripts/check_stub_types.py --check"
-
-
-def _native_surface_command() -> str:
-    return f"{sys.executable} scripts/check_native_surface.py"
+    _run(_py_script("check_stub_types.py", "--check"))
 
 
 @app.command()
 def check_formats_corpus() -> None:
     """Compare formats with frozen reference and native regression snapshots."""
-    _run(_check_formats_corpus_command())
-
-
-def _check_formats_corpus_command() -> str:
-    return f"{sys.executable} scripts/gen_formats_corpus.py --check"
+    _run(_py_script("gen_formats_corpus.py", "--check"))
 
 
 @app.command()
 def rust_coverage(*, fail_under: int = 90) -> None:
     """Run cargo-llvm-cov on hier_config_core with a line coverage floor."""
     _run(
-        f"cargo llvm-cov --locked --package hier_config_core --fail-under-lines={fail_under}"
+        f"cargo llvm-cov --locked --package hier_config_core --fail-under-lines={fail_under}",
     )
 
 
@@ -283,9 +233,8 @@ def _check_scenario_report(
         "scripts/check_scenario_coverage.py",
         "--mode",
         mode,
+        *(["--aggregate-floor", str(fail_under)] if fail_under is not None else []),
     ]
-    if fail_under is not None:
-        checker_cmd.extend(["--aggregate-floor", str(fail_under)])
     check_res = subprocess.run(  # ruff:ignore[subprocess-without-shell-equals-true]
         checker_cmd,
         input=report.stdout,
@@ -304,57 +253,47 @@ def scenario_coverage(
 ) -> None:
     """Run pure declarative JSON (6 modeling crates) + combined (all 8 crates) coverage."""
     _run_checked(["cargo", "llvm-cov", "clean", "--workspace"])
-    _run_checked(
-        [
-            "cargo",
-            "llvm-cov",
-            "--no-report",
-            "--locked",
-            "--package",
-            "hier_config_questions",
-            "--test",
-            "declarative_scenarios",
-        ]
-    )
-    pure_ignore = (
+    base_ignore = (
         "(/tests/|/benches/|crates/hier_config_py/|crates/hier_config_batfish_compat/"
-        "|crates/hier_config_core/|crates/hier_config_simd/)"
     )
-    _check_scenario_report(
-        mode="pure",
-        ignore_regex=pure_ignore,
-        fail_under=pure_fail_under,
-    )
-    _run_checked(
-        [
-            "cargo",
-            "llvm-cov",
-            "--no-report",
-            "--locked",
-            "--package",
-            "hier_config_questions",
-            "--test",
+    runs = (
+        (
+            "declarative_scenarios",
+            "pure",
+            f"{base_ignore}|crates/hier_config_core/|crates/hier_config_simd/)",
+            pure_fail_under,
+        ),
+        (
             "engine_and_api_invariants",
-        ]
+            "combined",
+            f"{base_ignore})",
+            combined_fail_under,
+        ),
     )
-    combined_ignore = (
-        "(/tests/|/benches/|crates/hier_config_py/|crates/hier_config_batfish_compat/)"
-    )
-    _check_scenario_report(
-        mode="combined",
-        ignore_regex=combined_ignore,
-        fail_under=combined_fail_under,
-    )
+    for test_target, mode, ignore_regex, fail_under in runs:
+        _run_checked(
+            [
+                "cargo",
+                "llvm-cov",
+                "--no-report",
+                "--locked",
+                "--package",
+                "hier_config_questions",
+                "--test",
+                test_target,
+            ],
+        )
+        _check_scenario_report(
+            mode=mode,
+            ignore_regex=ignore_regex,
+            fail_under=fail_under,
+        )
 
 
 @app.command()
 def yamllint() -> None:
     """Run yamllint to check YAML syntax."""
-    _run(_yamllint_command())
-
-
-def _yamllint_command() -> str:
-    return f"yamllint {_repo_path().relative_to(Path.cwd())}"
+    _run(f"yamllint {_repo_path().relative_to(Path.cwd())}")
 
 
 @app.command()
@@ -364,8 +303,6 @@ def pylint() -> None:
 
 
 def _pylint_command() -> str:
-    # Pylint treats .pyi bodies as executable code; Ruff and both type checkers
-    # validate those declarations. Keep every runtime Python source in Pylint.
     sources = (
         source
         for path in _python_base_paths()
@@ -377,33 +314,19 @@ def _pylint_command() -> str:
 @app.command()
 def mypy() -> None:
     """Run mypy type checker."""
-    _run(_mypy_command())
-
-
-def _mypy_command() -> str:
-    return f"mypy {_python_base_paths_str()}"
+    _run(f"mypy {_python_base_paths_str()}")
 
 
 @app.command()
 def pyright() -> None:
     """Run pyright type checker."""
-    _run(_pyright_command())
-
-
-def _pyright_command() -> str:
-    return f"pyright {_python_base_paths_str()}"
+    _run(f"pyright {_python_base_paths_str()}")
 
 
 @app.command()
 def flynt(*, fix: bool = False) -> None:
     """Run flynt to enforce the use of f-strings."""
-    _run(_flynt_command(fix=fix))
-
-
-def _flynt_command(*, fix: bool) -> str:
-    if fix:
-        return f"flynt -tc {_python_base_paths_str()}"
-    return f"flynt -d -tc -f {_python_base_paths_str()}"
+    _run(f"flynt {'-tc' if fix else '-d -tc -f'} {_python_base_paths_str()}")
 
 
 @cache
@@ -416,46 +339,31 @@ def _python_base_paths() -> Iterable[Path]:
 
 
 def _project_base_paths(glob: str) -> Iterable[Path]:
-    yield from _project_paths(glob)
-    yield from _project_base_files(glob)
-
-
-def _project_base_files(glob: str) -> Iterable[Path]:
-    yield from _repo_path().glob(glob)
-
-
-def _project_paths(glob: str) -> Iterable[Path]:
     for base_dir in ("hier_config", "_hier_config_rust", "tests", "scripts"):
         base_path = _repo_path().joinpath(base_dir)
         if not base_path.exists():
             message = f"{base_path=} does not exist"
             raise FileNotFoundError(message)
-
         if next(base_path.glob(glob), None):
             yield base_path
+    yield from _repo_path().glob(glob)
 
 
 def _run_commands_threaded(commands: tuple[str, ...]) -> NoReturn:
     return_codes: dict[str, int] = {}
     with ThreadPoolExecutor(max_workers=len(commands)) as executor:
         for future in as_completed(
-            executor.submit(
-                _run_for_thread,
-                command,
-            )
-            for command in commands
+            executor.submit(_run_for_thread, command) for command in commands
         ):
             command, return_code, output = future.result()
             if return_code:
                 print(output)  # ruff:ignore[print]
             return_codes[command] = return_code
 
-    error_found = False
-    for command, return_code in return_codes.items():
-        if return_code != 0:
-            print(f"{command.split()[0]} -> {return_code}")  # ruff:ignore[print]
-            error_found = True
-    if error_found:
+    failed = [(cmd, rc) for cmd, rc in return_codes.items() if rc != 0]
+    for cmd, rc in failed:
+        print(f"{cmd.split()[0]} -> {rc}")  # ruff:ignore[print]
+    if failed:
         sys.exit(1)
     print("No issues found")  # ruff:ignore[print]
     sys.exit()
@@ -484,15 +392,11 @@ def _run_for_thread(command: str) -> tuple[str, int, str]:
         check=False,
         capture_output=True,
     )
-    output = f"\n======== {command} ========\n{result.stdout.decode()}\n{result.stderr.decode()}"
+    output = (
+        f"\n======== {command} ========\n"
+        f"{result.stdout.decode()}\n{result.stderr.decode()}"
+    )
     return command, result.returncode, output
-
-
-DEFAULT_MCDC_PACKAGES: tuple[str, ...] = (
-    "hier_config_dataplane",
-    "hier_config_questions",
-    "hier_config_topology",
-)
 
 
 @app.command()
@@ -505,27 +409,13 @@ def mcdc(
 ) -> None:
     """Run optional local nightly Rust MC/DC coverage diagnostics (not required in CI)."""
     selected = tuple(package) if package else DEFAULT_MCDC_PACKAGES
-    _run(
-        _mcdc_command(
-            packages=selected, html=html, json_output=json_output, toolchain=toolchain
-        )
-    )
-
-
-def _mcdc_command(
-    *,
-    packages: tuple[str, ...] = DEFAULT_MCDC_PACKAGES,
-    html: bool = False,
-    json_output: str | None = None,
-    toolchain: str = "nightly",
-) -> str:
-    pkg_flags = " ".join(f"--package {pkg}" for pkg in packages)
-    command = f"cargo +{toolchain} llvm-cov --branch --locked {pkg_flags}"
+    pkg_flags = " ".join(f"--package {pkg}" for pkg in selected)
+    parts = [f"cargo +{toolchain} llvm-cov --branch --locked {pkg_flags}"]
     if html:
-        command += " --html"
+        parts.append("--html")
     if json_output is not None:
-        command += f" --json --output-path {json_output}"
-    return command
+        parts.append(f"--json --output-path {json_output}")
+    _run(" ".join(parts))
 
 
 @cache

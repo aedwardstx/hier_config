@@ -15,66 +15,68 @@ from __future__ import annotations
 
 import argparse
 import ast
-import json
 import re
-import sys
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, TypeAlias, cast
+from typing import TYPE_CHECKING
+
+from scripts._common import (
+    JsonObject,
+    JsonValue,
+    emit_json,
+    ensure_within_root,
+    load_json_object,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
 SCHEMA_VERSION = 1
 
-JsonScalar: TypeAlias = str | int | float | bool | None
-JsonValue: TypeAlias = JsonScalar | list["JsonValue"] | dict[str, "JsonValue"]
-JsonObject: TypeAlias = dict[str, JsonValue]
+_QUESTION_SPECS: tuple[tuple[str, str, str, str], ...] = (
+    (
+        "bgpsessioncompatibility",
+        "BgpSessionCompatibilityQuestion",
+        "bgpSessionCompatibility",
+        "bgp_session_compatibility",
+    ),
+    (
+        "differentialreachability",
+        "DifferentialReachabilityQuestion",
+        "differentialReachability",
+        "differential_reachability",
+    ),
+    ("edges", "EdgesQuestion", "edges", "edges"),
+    (
+        "filterlinereachability",
+        "FilterLineReachabilityQuestion",
+        "filterLineReachability",
+        "filter_line_reachability",
+    ),
+    ("reachability", "ReachabilityQuestion", "reachability", "reachability"),
+    ("routes", "RoutesQuestion", "routes", "routes"),
+    ("testfilters", "TestFiltersQuestion", "testFilters", "test_filters"),
+    ("traceroute", "TracerouteQuestion", "traceroute", "traceroute"),
+    (
+        "undefinedreferences",
+        "UndefinedReferencesQuestion",
+        "undefinedReferences",
+        "undefined_references",
+    ),
+    (
+        "unusedstructures",
+        "UnusedStructuresQuestion",
+        "unusedStructures",
+        "unused_structures",
+    ),
+)
 
 QUESTION_CLASS_MAP: dict[str, str] = {
-    "org.batfish.question.bgpsessioncompatibility.BgpSessionCompatibilityQuestion": (
-        "bgp_session_compatibility"
-    ),
-    "org.batfish.question.differentialreachability.DifferentialReachabilityQuestion": (
-        "differential_reachability"
-    ),
-    "org.batfish.question.edges.EdgesQuestion": "edges",
-    "org.batfish.question.filterlinereachability.FilterLineReachabilityQuestion": (
-        "filter_line_reachability"
-    ),
-    "org.batfish.question.reachability.ReachabilityQuestion": "reachability",
-    "org.batfish.question.routes.RoutesQuestion": "routes",
-    "org.batfish.question.testfilters.TestFiltersQuestion": "test_filters",
-    "org.batfish.question.traceroute.TracerouteQuestion": "traceroute",
-    "org.batfish.question.undefinedreferences.UndefinedReferencesQuestion": (
-        "undefined_references"
-    ),
-    "org.batfish.question.unusedstructures.UnusedStructuresQuestion": (
-        "unused_structures"
-    ),
+    f"org.batfish.question.{pkg}.{cls}": kind for pkg, cls, _, kind in _QUESTION_SPECS
 }
-
 SHORT_QUESTION_MAP: dict[str, str] = {
-    "BgpSessionCompatibilityQuestion": "bgp_session_compatibility",
-    "DifferentialReachabilityQuestion": "differential_reachability",
-    "EdgesQuestion": "edges",
-    "FilterLineReachabilityQuestion": "filter_line_reachability",
-    "ReachabilityQuestion": "reachability",
-    "RoutesQuestion": "routes",
-    "TestFiltersQuestion": "test_filters",
-    "TracerouteQuestion": "traceroute",
-    "UndefinedReferencesQuestion": "undefined_references",
-    "UnusedStructuresQuestion": "unused_structures",
-    "bgpSessionCompatibility": "bgp_session_compatibility",
-    "differentialReachability": "differential_reachability",
-    "edges": "edges",
-    "filterLineReachability": "filter_line_reachability",
-    "reachability": "reachability",
-    "routes": "routes",
-    "testFilters": "test_filters",
-    "traceroute": "traceroute",
-    "undefinedReferences": "undefined_references",
-    "unusedStructures": "unused_structures",
+    **{cls: kind for _, cls, _, kind in _QUESTION_SPECS},
+    **{camel: kind for _, _, camel, kind in _QUESTION_SPECS},
 }
 
 QUESTION_METADATA_KEYS: frozenset[str] = frozenset(
@@ -143,27 +145,10 @@ class CanonicalSpec:
         }
 
 
-def _ensure_within_root(path: Path, root: Path) -> Path:
-    resolved_root = root.resolve()
-    resolved_path = path.resolve()
-    if not resolved_path.is_relative_to(resolved_root):
-        msg = f"Path {path} escapes root directory {root}"
-        raise ValueError(msg)
-    return resolved_path
-
-
-def _load_json_object(path: Path) -> JsonObject:
-    raw_obj: object = json.loads(path.read_text(encoding="utf-8"))
-    if not isinstance(raw_obj, dict):
-        msg = f"Expected JSON object in {path}"
-        raise TypeError(msg)
-    return cast("JsonObject", raw_obj)
-
-
 def _extract_expected_rows(ref_path: Path) -> list[JsonObject]:
     if not ref_path.is_file():
         return []
-    payload = _load_json_object(ref_path)
+    payload = load_json_object(ref_path)
     elements = payload.get("answerElements")
     if not isinstance(elements, list):
         return []
@@ -192,8 +177,8 @@ def _parse_declarative_question(
     testrig_dir: Path,
     root: Path,
 ) -> CanonicalSpec:
-    resolved_question = _ensure_within_root(question_path, root)
-    payload = _load_json_object(resolved_question)
+    resolved_question = ensure_within_root(question_path, root)
+    payload = load_json_object(resolved_question)
     raw_class = payload.get("class")
     raw_class_str = raw_class if isinstance(raw_class, str) else "unknown"
     question_kind = QUESTION_CLASS_MAP.get(raw_class_str, "unsupported")
@@ -205,7 +190,7 @@ def _parse_declarative_question(
     }
     ref_path = resolved_question.with_suffix(".ref")
     expected_rows = (
-        _extract_expected_rows(_ensure_within_root(ref_path, root))
+        _extract_expected_rows(ensure_within_root(ref_path, root))
         if ref_path.exists()
         else []
     )
@@ -287,7 +272,7 @@ def extract_junit_specs(junit_root: Path) -> list[CanonicalSpec]:
     for java_file in sorted(resolved_root.rglob("*.java")):
         if not java_file.is_file():
             continue
-        resolved_file = _ensure_within_root(java_file, resolved_root)
+        resolved_file = ensure_within_root(java_file, resolved_root)
         content = resolved_file.read_text(encoding="utf-8")
         rel_path = resolved_file.relative_to(resolved_root).as_posix()
         for match in JUNIT_TEST_METHOD_RE.finditer(content):
@@ -387,7 +372,7 @@ def _extract_pybatfish_specs_from_file(
     py_file: Path,
     resolved_root: Path,
 ) -> list[CanonicalSpec]:
-    resolved_file = _ensure_within_root(py_file, resolved_root)
+    resolved_file = ensure_within_root(py_file, resolved_root)
     tree = ast.parse(resolved_file.read_text(encoding="utf-8"), filename=str(py_file))
     rel_path = resolved_file.relative_to(resolved_root).as_posix()
     specs: list[CanonicalSpec] = []
@@ -518,12 +503,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         junit_root=args.junit_root,
         pybatfish_root=args.pybatfish_root,
     )
-    rendered = f"{json.dumps(bundle, indent=2, sort_keys=True)}\n"
-    if args.output is not None:
-        args.output.parent.mkdir(parents=True, exist_ok=True)
-        args.output.write_text(rendered, encoding="utf-8")
-    else:
-        sys.stdout.write(rendered)
+    emit_json(bundle, args.output)
     return 0
 
 

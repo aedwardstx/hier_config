@@ -18,8 +18,28 @@ import json
 import shutil
 from typing import TYPE_CHECKING
 
+from scripts.bench_heavy_policy_gen import p2p_octets, write_cfg
+
 if TYPE_CHECKING:
     import pathlib
+
+
+def _eos_routed_eth(eth: int, ip: str, *extra: str) -> tuple[str, ...]:
+    return (
+        f"interface Ethernet{eth}",
+        "  no switchport",
+        f"  ip address {ip}",
+        *extra,
+        "  no shutdown",
+    )
+
+
+def _reset_configs_dir(out_dir: pathlib.Path) -> pathlib.Path:
+    if out_dir.exists():
+        shutil.rmtree(out_dir)
+    configs_dir = out_dir / "configs"
+    configs_dir.mkdir(parents=True)
+    return configs_dir
 
 
 def _write_ent_cores(
@@ -60,47 +80,21 @@ def _write_ent_cores(
         eth = 1
 
         for fw_idx in range(core_idx, n_fws + 1, n_cores):
-            oct_b = 100 + (fw_idx // 64)
-            oct_c = (fw_idx % 64) * 4
-            lines.extend(
-                [
-                    f"interface Ethernet{eth}",
-                    "  no switchport",
-                    f"  ip address 10.{oct_b}.{oct_c}.1/30",
-                    "  no shutdown",
-                ],
-            )
+            oct_b, oct_c = p2p_octets(100, fw_idx)
+            lines.extend(_eos_routed_eth(eth, f"10.{oct_b}.{oct_c}.1/30"))
             bgp_nbrs.append((f"10.{oct_b}.{oct_c}.2", 65200 + (fw_idx % 300)))
             eth += 1
 
         for br_idx in range(core_idx, n_branches + 1, n_cores):
-            oct_b = 140 + (br_idx // 64)
-            oct_c = (br_idx % 64) * 4
-            lines.extend(
-                [
-                    f"interface Ethernet{eth}",
-                    "  no switchport",
-                    f"  ip address 10.{oct_b}.{oct_c}.1/30",
-                    "  no shutdown",
-                ],
-            )
+            oct_b, oct_c = p2p_octets(140, br_idx)
+            lines.extend(_eos_routed_eth(eth, f"10.{oct_b}.{oct_c}.1/30"))
             ospf_nets.append(f"10.{oct_b}.{oct_c}.0/30")
             bgp_nbrs.append((f"10.{oct_b}.{oct_c}.2", 65600 + (br_idx % 300)))
             eth += 1
 
         prev_core = n_cores if core_idx == 1 else core_idx - 1
-        lines.extend(
-            [
-                f"interface Ethernet{eth}",
-                "  no switchport",
-                f"  ip address 10.250.{core_idx}.1/30",
-                "  no shutdown",
-                f"interface Ethernet{eth + 1}",
-                "  no switchport",
-                f"  ip address 10.250.{prev_core}.2/30",
-                "  no shutdown",
-            ],
-        )
+        lines.extend(_eos_routed_eth(eth, f"10.250.{core_idx}.1/30"))
+        lines.extend(_eos_routed_eth(eth + 1, f"10.250.{prev_core}.2/30"))
         ospf_nets.extend([f"10.250.{core_idx}.0/30", f"10.250.{prev_core}.0/30"])
         lines.extend(["router ospf 1", f"  router-id 10.255.0.{core_idx}"])
         lines.extend(f"  network {net} area 0.0.0.0" for net in ospf_nets)
@@ -115,17 +109,13 @@ def _write_ent_cores(
         )
         for peer_ip, peer_as in bgp_nbrs:
             lines.extend(
-                [
+                (
                     f"  neighbor {peer_ip} remote-as {peer_as}",
                     f"  neighbor {peer_ip} route-map RM_ENT_CORE out",
-                ],
+                ),
             )
         lines.append("end")
-        total_lines += len(lines)
-        (configs_dir / f"ent-core-{core_idx:02d}.cfg").write_text(
-            "\n".join((*lines, "")),
-            encoding="utf-8",
-        )
+        total_lines += write_cfg(configs_dir, f"ent-core-{core_idx:02d}.cfg", lines)
     return total_lines
 
 
@@ -237,11 +227,7 @@ def _write_ent_firewalls(
                 "end",
             ],
         )
-        total_lines += len(lines)
-        (configs_dir / f"ent-fw-{fw_idx:03d}.cfg").write_text(
-            "\n".join((*lines, "")),
-            encoding="utf-8",
-        )
+        total_lines += write_cfg(configs_dir, f"ent-fw-{fw_idx:03d}.cfg", lines)
     return total_lines, total_rules
 
 
@@ -319,11 +305,7 @@ def _write_ent_branches(
                 "end",
             ],
         )
-        total_lines += len(lines)
-        (configs_dir / f"ent-br-{br_idx:03d}.cfg").write_text(
-            "\n".join((*lines, "")),
-            encoding="utf-8",
-        )
+        total_lines += write_cfg(configs_dir, f"ent-br-{br_idx:03d}.cfg", lines)
     return total_lines, total_acl_lines
 
 
@@ -333,10 +315,7 @@ def generate_enterprise_snapshot(
     devices: int = 500,
 ) -> dict[str, object]:
     """Generate a 500-device Enterprise WAN + Firewall + Heavy ACL snapshot."""
-    configs_dir = out_dir / "configs"
-    if out_dir.exists():
-        shutil.rmtree(out_dir)
-    configs_dir.mkdir(parents=True)
+    configs_dir = _reset_configs_dir(out_dir)
 
     n_cores = 8
     rem = max(2, devices - n_cores)
@@ -418,28 +397,18 @@ def _write_sp_rrs(
         eth = 1
         for p_idx in range(rr_idx, n_p + 1, n_rr):
             lines.extend(
-                [
-                    f"interface Ethernet{eth}",
-                    "  no switchport",
-                    f"  ip address 10.200.{p_idx}.1/30",
-                    "  isis enable CORE",
-                    "  no shutdown",
-                ],
+                _eos_routed_eth(eth, f"10.200.{p_idx}.1/30", "  isis enable CORE"),
             )
             eth += 1
         prev_rr = n_rr if rr_idx == 1 else rr_idx - 1
         lines.extend(
+            _eos_routed_eth(eth, f"10.201.{rr_idx}.1/30", "  isis enable CORE"),
+        )
+        lines.extend(
+            _eos_routed_eth(eth + 1, f"10.201.{prev_rr}.2/30", "  isis enable CORE"),
+        )
+        lines.extend(
             [
-                f"interface Ethernet{eth}",
-                "  no switchport",
-                f"  ip address 10.201.{rr_idx}.1/30",
-                "  isis enable CORE",
-                "  no shutdown",
-                f"interface Ethernet{eth + 1}",
-                "  no switchport",
-                f"  ip address 10.201.{prev_rr}.2/30",
-                "  isis enable CORE",
-                "  no shutdown",
                 "router isis CORE",
                 f"  net 49.0001.0000.0000.{rr_idx:04d}.00",
                 "  is-type level-2",
@@ -467,11 +436,7 @@ def _write_sp_rrs(
                 ],
             )
         lines.append("end")
-        total_lines += len(lines)
-        (configs_dir / f"sp-rr-{rr_idx:02d}.cfg").write_text(
-            "\n".join((*lines, "")),
-            encoding="utf-8",
-        )
+        total_lines += write_cfg(configs_dir, f"sp-rr-{rr_idx:02d}.cfg", lines)
     return total_lines
 
 
@@ -514,11 +479,7 @@ def _write_sp_ps(configs_dir: pathlib.Path, n_p: int, n_pe: int) -> int:
                 [f" interface {ifname}", "  address-family ipv4 unicast", " !"]
             )
         lines.append("end")
-        total_lines += len(lines)
-        (configs_dir / f"sp-p-{p_idx:02d}.cfg").write_text(
-            "\n".join((*lines, "")),
-            encoding="utf-8",
-        )
+        total_lines += write_cfg(configs_dir, f"sp-p-{p_idx:02d}.cfg", lines)
     return total_lines
 
 
@@ -593,11 +554,7 @@ def _write_sp_pes(
                 ],
             )
         lines.append("end")
-        total_lines += len(lines)
-        (configs_dir / f"sp-pe-{pe_idx:03d}.cfg").write_text(
-            "\n".join((*lines, "")),
-            encoding="utf-8",
-        )
+        total_lines += write_cfg(configs_dir, f"sp-pe-{pe_idx:03d}.cfg", lines)
     return total_lines
 
 
@@ -607,10 +564,7 @@ def generate_sp_snapshot(
     devices: int = 500,
 ) -> dict[str, object]:
     """Generate a 500-device Service Provider IS-IS + iBGP RR + EVPN/VRF snapshot."""
-    configs_dir = out_dir / "configs"
-    if out_dir.exists():
-        shutil.rmtree(out_dir)
-    configs_dir.mkdir(parents=True)
+    configs_dir = _reset_configs_dir(out_dir)
 
     n_rr = 8
     n_p = 32

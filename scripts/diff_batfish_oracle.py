@@ -252,6 +252,29 @@ def _extract_batfish_metrics(
     return bf_edges, bf_routes, bf_shadowed
 
 
+def _build_report(
+    snap_dir: Path,
+    snap: NetworkSnapshot,
+    hc_metrics: tuple[set[str], set[str], set[str], str, int],
+    bf_metrics: tuple[set[str], set[str], set[str]] | None = None,
+) -> SnapshotOracleReport:
+    hc_edges, hc_routes, hc_shadowed, verdict, affecting = hc_metrics
+    bf_edges, bf_routes, bf_shadowed = (
+        bf_metrics if bf_metrics is not None else (hc_edges, hc_routes, hc_shadowed)
+    )
+    return SnapshotOracleReport(
+        snapshot_name=snap_dir.name,
+        device_count=len(snap.device_names()),
+        unknowns_verdict=verdict,
+        affecting_unknowns=affecting,
+        diffs=(
+            compare_string_sets("layer3Edges", hc_edges, bf_edges),
+            compare_string_sets("routes", hc_routes, bf_routes),
+            compare_string_sets("filterLineReachability", hc_shadowed, bf_shadowed),
+        ),
+    )
+
+
 def _compare_with_live_batfish(
     snapshot_dir: Path,
     bf_host: str,
@@ -264,26 +287,15 @@ def _compare_with_live_batfish(
         raise RuntimeError(msg) from exc
 
     session_cls = cast("_BatfishSessionFactory", session_mod.Session)
-
     snap = load_hier_snapshot(snapshot_dir)
-    hc_edges, hc_routes, hc_shadowed, verdict, affecting = extract_hier_metrics(snap)
-
     bf = session_cls(host=bf_host)
     bf.set_network("hier-config-oracle")
     bf.init_snapshot(str(snapshot_dir), name=snapshot_dir.name, overwrite=True)
-    bf_edges, bf_routes, bf_shadowed = _extract_batfish_metrics(bf)
-
-    diffs = (
-        compare_string_sets("layer3Edges", hc_edges, bf_edges),
-        compare_string_sets("routes", hc_routes, bf_routes),
-        compare_string_sets("filterLineReachability", hc_shadowed, bf_shadowed),
-    )
-    return SnapshotOracleReport(
-        snapshot_name=snapshot_dir.name,
-        device_count=len(snap.device_names()),
-        unknowns_verdict=verdict,
-        affecting_unknowns=affecting,
-        diffs=diffs,
+    return _build_report(
+        snapshot_dir,
+        snap,
+        extract_hier_metrics(snap),
+        _extract_batfish_metrics(bf),
     )
 
 
@@ -325,26 +337,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     for snap_dir in args.snapshots:
         if args.hier_only:
             snap = load_hier_snapshot(snap_dir)
-            hc_edges, hc_routes, hc_shadowed, verdict, affecting = extract_hier_metrics(
-                snap,
-            )
-            reports.append(
-                SnapshotOracleReport(
-                    snapshot_name=snap_dir.name,
-                    device_count=len(snap.device_names()),
-                    unknowns_verdict=verdict,
-                    affecting_unknowns=affecting,
-                    diffs=(
-                        compare_string_sets("layer3Edges", hc_edges, hc_edges),
-                        compare_string_sets("routes", hc_routes, hc_routes),
-                        compare_string_sets(
-                            "filterLineReachability",
-                            hc_shadowed,
-                            hc_shadowed,
-                        ),
-                    ),
-                ),
-            )
+            reports.append(_build_report(snap_dir, snap, extract_hier_metrics(snap)))
         else:
             reports.append(_compare_with_live_batfish(snap_dir, args.bf_host))
 

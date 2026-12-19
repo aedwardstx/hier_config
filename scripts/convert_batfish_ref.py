@@ -16,14 +16,12 @@ import os
 import sys
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TypeAlias
+
+from scripts._common import JsonObject, JsonValue
+
+__all__ = ["JsonObject", "JsonValue"]
 
 SCHEMA_VERSION = 1
-
-JsonValue: TypeAlias = (
-    bool | int | float | str | list["JsonValue"] | dict[str, "JsonValue"] | None
-)
-JsonObject: TypeAlias = dict[str, JsonValue]
 
 RANCID_PLATFORM_HINTS: tuple[tuple[tuple[str, ...], str], ...] = (
     (("arista",), "ARISTA_EOS"),
@@ -412,18 +410,13 @@ def _apply_object_op(
     op: str,
     value: JsonValue,
 ) -> None:
-    if op == "add":
-        parent[key] = _clone_json(value)
-    elif op == "replace":
-        if key not in parent:
-            msg = f"JSON Patch replace target does not exist: {key!r}"
-            raise ValueError(msg)
-        parent[key] = _clone_json(value)
-    elif op == "remove":
-        if key not in parent:
-            msg = f"JSON Patch remove target does not exist: {key!r}"
-            raise ValueError(msg)
+    if op in {"replace", "remove"} and key not in parent:
+        msg = f"JSON Patch {op} target does not exist: {key!r}"
+        raise ValueError(msg)
+    if op == "remove":
         del parent[key]
+    else:
+        parent[key] = _clone_json(value)
 
 
 def _apply_list_op(
@@ -432,14 +425,12 @@ def _apply_list_op(
     op: str,
     value: JsonValue,
 ) -> None:
+    idx = _parse_array_index(token, len(parent), allow_end=op == "add")
     if op == "add":
-        idx = _parse_array_index(token, len(parent), allow_end=True)
         parent.insert(idx, _clone_json(value))
     elif op == "replace":
-        idx = _parse_array_index(token, len(parent), allow_end=False)
         parent[idx] = _clone_json(value)
-    elif op == "remove":
-        idx = _parse_array_index(token, len(parent), allow_end=False)
+    else:
         parent.pop(idx)
 
 
@@ -680,71 +671,18 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
             "native hier_config JSON scenario."
         ),
     )
-    parser.add_argument(
-        "--testrig",
-        type=Path,
-        required=True,
-        help="Path to the Batfish testrig directory containing configs/.",
-    )
-    parser.add_argument(
-        "--ref",
-        type=Path,
-        required=True,
-        help="Path to the Batfish .ref JSON file.",
-    )
-    parser.add_argument(
-        "--name",
-        required=True,
-        help="Canonical scenario name (e.g. ebgp_basic_routes).",
-    )
-    parser.add_argument(
-        "--output",
-        type=Path,
-        required=True,
-        help="Destination JSON path (e.g. testdata/scenarios/<name>.json).",
-    )
-    parser.add_argument(
-        "--question",
-        default=None,
-        help="Optional Batfish or native question name override.",
-    )
-    parser.add_argument(
-        "--description",
-        default=None,
-        help="Optional human-readable scenario description.",
-    )
-    parser.add_argument(
-        "--upstream-ref",
-        default=None,
-        help="Relative POSIX path of the upstream Batfish ref for provenance.",
-    )
-    parser.add_argument(
-        "--overrides-dir",
-        type=Path,
-        default=None,
-        help="Optional directory containing <name>.override.json sidecar overlays.",
-    )
-    parser.add_argument(
-        "--batfish-commit",
-        default=None,
-        help="Optional upstream Batfish Git commit SHA to pin in manifest.json.",
-    )
-    parser.add_argument(
-        "--manifest",
-        type=Path,
-        default=None,
-        help="Optional path to manifest.json to write or update.",
-    )
-    parser.add_argument(
-        "--write-manifest",
-        action="store_true",
-        help="Write or update manifest.json in the output directory.",
-    )
-    parser.add_argument(
-        "--check",
-        action="store_true",
-        help="Exit non-zero if --output differs from the regenerated canonical JSON.",
-    )
+    parser.add_argument("--testrig", type=Path, required=True)
+    parser.add_argument("--ref", type=Path, required=True)
+    parser.add_argument("--name", required=True)
+    parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--question", default=None)
+    parser.add_argument("--description", default=None)
+    parser.add_argument("--upstream-ref", default=None)
+    parser.add_argument("--overrides-dir", type=Path, default=None)
+    parser.add_argument("--batfish-commit", default=None)
+    parser.add_argument("--manifest", type=Path, default=None)
+    parser.add_argument("--write-manifest", action="store_true")
+    parser.add_argument("--check", action="store_true")
     return parser.parse_args(argv)
 
 

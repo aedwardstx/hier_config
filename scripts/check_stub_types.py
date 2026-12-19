@@ -509,37 +509,42 @@ def _populate_analysis_probes(probes: dict[str, list[object]]) -> None:
         [
             table,
             snap.bidirectional_traceroute("r1", flow),
-            snap.ip_owners(),
             snap.lpm_routes("10.255.0.2", node="r1", vrf="default"),
             snap.bgp_rib(node="r1", vrf="default"),
-            snap.vxlan_edges(),
             snap.evpn_rib(node="r1"),
-            snap.vxlan_vni_properties(),
-            snap.mlag_properties(),
-            snap.vrrp_hsrp_properties(),
-            snap.ipsec_edges(),
-            snap.stp_topology(),
-            snap.zone_policies(),
-            snap.virtual_servers(),
-            snap.nfv_chains(),
-            snap.sdwan_paths(),
             snap.linux_tc_qos("r1", "eth0", "192.0.2.1", "198.51.100.1"),
-            snap.eigrp_edges(),
-            snap.detect_loops(),
-            snap.multipath_consistency(),
             snap.compare_filters("r1", "ACL_A", "ACL_B"),
             snap.find_matching_filter_lines(node="r1"),
             snap.prefix_tracer("198.51.100.0/24"),
             snap.search_route_policies("POL_IN"),
             snap.compare_route_policies("r1", "POL_A", "POL_B"),
-            snap.file_parse_status(),
-            snap.node_properties(),
-            snap.defined_structures(),
-            snap.referenced_structures(),
-            snap.outliers(),
-            snap.compare_same_name(),
             snap.resolve_node_specifier("/r.*/"),
             snap.resolve_interface_specifier("r1[/Gi.*/]"),
+            *(
+                getattr(snap, m)()
+                for m in (
+                    "ip_owners",
+                    "vxlan_edges",
+                    "vxlan_vni_properties",
+                    "mlag_properties",
+                    "vrrp_hsrp_properties",
+                    "ipsec_edges",
+                    "stp_topology",
+                    "zone_policies",
+                    "virtual_servers",
+                    "nfv_chains",
+                    "sdwan_paths",
+                    "eigrp_edges",
+                    "detect_loops",
+                    "multipath_consistency",
+                    "file_parse_status",
+                    "node_properties",
+                    "defined_structures",
+                    "referenced_structures",
+                    "outliers",
+                    "compare_same_name",
+                )
+            ),
         ],
     )
     probes["AssertionResult"].append(assertion_res)
@@ -727,25 +732,30 @@ def _populate_analysis_probes(probes: dict[str, list[object]]) -> None:
     )
     rich_target = NeutralConfig(hostname="probe-r2")
     sdiff = rich_base.semantic_diff(rich_target)
-    probes.setdefault("NeutralConfig", []).append(rich_base)
-    probes.setdefault("SystemView", []).append(rich_base.system)
-    probes.setdefault("VrfsView", []).append(rich_base.vrfs)
-    probes.setdefault("VrfView", []).append(rich_base.vrfs["CORP"])
-    probes.setdefault("InterfacesView", []).append(rich_base.interfaces)
-    probes.setdefault("InterfaceView", []).append(rich_base.interfaces["Ethernet1"])
-    probes.setdefault("RoutingView", []).append(rich_base.routing)
-    probes.setdefault("BgpProcessView", []).extend(rich_base.routing.bgp_processes)
-    probes.setdefault("OspfProcessView", []).extend(rich_base.routing.ospf_processes)
-    probes.setdefault("PolicyView", []).append(rich_base.policy)
-    _append_optional_view_probes(probes, rich_base)
-    probes.setdefault("SemanticDiff", []).append(sdiff)
-    probes.setdefault("SemanticDiffEntry", []).extend(sdiff.entries)
-    probes.setdefault("DeviceConfig", []).append(
-        DeviceConfig.from_text(
-            Platform.CISCO_IOS,
-            "hostname probe-ios\nvtp mode transparent\nservice timestamps log datetime\n",
+    single_probes: tuple[tuple[str, object], ...] = (
+        ("NeutralConfig", rich_base),
+        ("SystemView", rich_base.system),
+        ("VrfsView", rich_base.vrfs),
+        ("VrfView", rich_base.vrfs["CORP"]),
+        ("InterfacesView", rich_base.interfaces),
+        ("InterfaceView", rich_base.interfaces["Ethernet1"]),
+        ("RoutingView", rich_base.routing),
+        ("PolicyView", rich_base.policy),
+        ("SemanticDiff", sdiff),
+        (
+            "DeviceConfig",
+            DeviceConfig.from_text(
+                Platform.CISCO_IOS,
+                "hostname probe-ios\nvtp mode transparent\nservice timestamps log datetime\n",
+            ),
         ),
     )
+    for cls_name, obj in single_probes:
+        probes.setdefault(cls_name, []).append(obj)
+    probes.setdefault("BgpProcessView", []).extend(rich_base.routing.bgp_processes)
+    probes.setdefault("OspfProcessView", []).extend(rich_base.routing.ospf_processes)
+    probes.setdefault("SemanticDiffEntry", []).extend(sdiff.entries)
+    _append_optional_view_probes(probes, rich_base)
 
 
 def _append_optional_view_probes(

@@ -10,7 +10,7 @@ core stage fails validation immediately and refuses to overwrite
 
 from __future__ import annotations
 
-from typing import Annotated
+from typing import Annotated, Generic, TypeVar
 
 from pydantic import Field
 
@@ -21,6 +21,34 @@ KIB_MIB = 1024.0
 
 PositiveSeconds = Annotated[float, Field(gt=0.0)]
 NonNegativeSeconds = Annotated[float, Field(ge=0.0)]
+
+_StagesT = TypeVar("_StagesT", bound=BaseModel)
+
+_SHARED_IPV4_CORE_FIELDS = (
+    "load_and_lower",
+    "layer3_edges",
+    "dataplane_converge",
+    "routes_spine01",
+    "routes_all",
+    "bgp_session_compatibility",
+    "ospf_session_compatibility",
+    "filter_line_reachability",
+    "test_filters",
+    "search_filters",
+    "unused_structures",
+    "undefined_references",
+    "traceroute",
+    "bidirectional_traceroute",
+    "reachability_single_src",
+    "reachability_all_sources",
+    "reachability_any_dst",
+    "multipath_consistency",
+    "search_route_policies",
+    "compare_route_policies",
+    "detect_loops",
+    "differential_reachability_fork",
+    "compare_filters_fork",
+)
 
 
 class ResourceMetrics(BaseModel):
@@ -105,31 +133,7 @@ class ScaleStages(BaseModel):
 
     def shared_ipv4_core_total_s(self) -> float:
         """Sum of the 23 shared IPv4/core stages executed identically by all engines."""
-        return (
-            self.load_and_lower
-            + self.layer3_edges
-            + self.dataplane_converge
-            + self.routes_spine01
-            + self.routes_all
-            + self.bgp_session_compatibility
-            + self.ospf_session_compatibility
-            + self.filter_line_reachability
-            + self.test_filters
-            + self.search_filters
-            + self.unused_structures
-            + self.undefined_references
-            + self.traceroute
-            + self.bidirectional_traceroute
-            + self.reachability_single_src
-            + self.reachability_all_sources
-            + self.reachability_any_dst
-            + self.multipath_consistency
-            + self.search_route_policies
-            + self.compare_route_policies
-            + self.detect_loops
-            + self.differential_reachability_fork
-            + self.compare_filters_fork
-        )
+        return float(sum(getattr(self, field) for field in _SHARED_IPV4_CORE_FIELDS))
 
 
 class ArchetypeStages(BaseModel):
@@ -187,109 +191,59 @@ class AclScaleStages(BaseModel):
     og_100m_fdd_compile: PositiveSeconds
 
 
-class HeavyBenchRun(BaseModel):
+class _BaseBenchRun(BaseModel, Generic[_StagesT]):
+    """Shared base for validated benchmark runs."""
+
+    cold_total_s: PositiveSeconds
+    cold_stages_s: _StagesT
+    counts: tuple[tuple[str, int], ...]
+    resources: ResourceMetrics
+
+    def count(self, key: str) -> int:
+        """Return required integer count for ``key`` or raise ``KeyError``."""
+        for k, v in self.counts:
+            if k == key:
+                return v
+        msg = f"Missing required count key: {key!r}"
+        raise KeyError(msg)
+
+
+# pylint: disable=too-few-public-methods
+class _WarmBenchRun(_BaseBenchRun[_StagesT], Generic[_StagesT]):
+    """Shared base for multi-iteration benchmark runs with optional warm p50 stats."""
+
+    warm_p50_total_s: PositiveSeconds | None = None
+    warm_stages_s: _StagesT | None = None
+
+    def require_warm(self) -> tuple[float, _StagesT]:
+        """Return ``(warm_p50_total_s, warm_stages_s)`` or raise ``ValueError``."""
+        if self.warm_p50_total_s is None or self.warm_stages_s is None:
+            msg = f"Expected multi-iteration {type(self).__name__} with warm_p50 stats"
+            raise ValueError(msg)
+        return self.warm_p50_total_s, self.warm_stages_s
+
+
+class HeavyBenchRun(_WarmBenchRun[HeavyPolicyStages]):
     """Validated Heavy Enterprise Policy run."""
 
-    cold_total_s: PositiveSeconds
-    warm_p50_total_s: PositiveSeconds | None = None
-    cold_stages_s: HeavyPolicyStages
-    warm_stages_s: HeavyPolicyStages | None = None
-    counts: tuple[tuple[str, int], ...]
-    resources: ResourceMetrics
 
-    def count(self, key: str) -> int:
-        """Return required integer count for ``key`` or raise ``KeyError``."""
-        for k, v in self.counts:
-            if k == key:
-                return v
-        msg = f"Missing required count key: {key!r}"
-        raise KeyError(msg)
-
-    def require_warm(self) -> tuple[float, HeavyPolicyStages]:
-        """Return ``(warm_p50_total_s, warm_stages_s)`` or raise ``ValueError``."""
-        if self.warm_p50_total_s is None or self.warm_stages_s is None:
-            msg = "Expected multi-iteration HeavyBenchRun with warm_p50 stats"
-            raise ValueError(msg)
-        return self.warm_p50_total_s, self.warm_stages_s
-
-
-class ScaleBenchRun(BaseModel):
+class ScaleBenchRun(_WarmBenchRun[ScaleStages]):
     """Validated multi-scale Clos run."""
 
-    cold_total_s: PositiveSeconds
-    warm_p50_total_s: PositiveSeconds | None = None
-    cold_stages_s: ScaleStages
-    warm_stages_s: ScaleStages | None = None
-    counts: tuple[tuple[str, int], ...]
-    resources: ResourceMetrics
 
-    def count(self, key: str) -> int:
-        """Return required integer count for ``key`` or raise ``KeyError``."""
-        for k, v in self.counts:
-            if k == key:
-                return v
-        msg = f"Missing required count key: {key!r}"
-        raise KeyError(msg)
-
-    def require_warm(self) -> tuple[float, ScaleStages]:
-        """Return ``(warm_p50_total_s, warm_stages_s)`` or raise ``ValueError``."""
-        if self.warm_p50_total_s is None or self.warm_stages_s is None:
-            msg = "Expected multi-iteration ScaleBenchRun with warm_p50 stats"
-            raise ValueError(msg)
-        return self.warm_p50_total_s, self.warm_stages_s
-
-
-class ArchetypeBenchRun(BaseModel):
+class ArchetypeBenchRun(_WarmBenchRun[ArchetypeStages]):
     """Validated Enterprise or Service Provider archetype run."""
 
-    cold_total_s: PositiveSeconds
-    warm_p50_total_s: PositiveSeconds | None = None
-    cold_stages_s: ArchetypeStages
-    warm_stages_s: ArchetypeStages | None = None
-    counts: tuple[tuple[str, int], ...]
-    resources: ResourceMetrics
 
-    def count(self, key: str) -> int:
-        """Return required integer count for ``key`` or raise ``KeyError``."""
-        for k, v in self.counts:
-            if k == key:
-                return v
-        msg = f"Missing required count key: {key!r}"
-        raise KeyError(msg)
-
-
-class BmpBenchRun(BaseModel):
+class BmpBenchRun(_BaseBenchRun[BmpScaleStages]):
     """Validated ``--bmp-scale`` run."""
 
-    cold_total_s: PositiveSeconds
-    cold_stages_s: BmpScaleStages
-    counts: tuple[tuple[str, int], ...]
-    resources: ResourceMetrics
 
-    def count(self, key: str) -> int:
-        """Return required integer count for ``key`` or raise ``KeyError``."""
-        for k, v in self.counts:
-            if k == key:
-                return v
-        msg = f"Missing required count key: {key!r}"
-        raise KeyError(msg)
-
-
-class AclBenchRun(BaseModel):
+class AclBenchRun(_BaseBenchRun[AclScaleStages]):
     """Validated ``--acl-scale`` run."""
 
-    cold_total_s: PositiveSeconds
-    cold_stages_s: AclScaleStages
-    counts: tuple[tuple[str, int], ...]
-    resources: ResourceMetrics
 
-    def count(self, key: str) -> int:
-        """Return required integer count for ``key`` or raise ``KeyError``."""
-        for k, v in self.counts:
-            if k == key:
-                return v
-        msg = f"Missing required count key: {key!r}"
-        raise KeyError(msg)
+# pylint: enable=too-few-public-methods
 
 
 class BatfishBaselines(BaseModel):
@@ -308,10 +262,8 @@ def format_duration(seconds: float) -> str:
     """Format a validated duration with adaptive precision (never ``0.0000 s``)."""
     if seconds >= 1.0:
         return f"{seconds:.3f} s"
-    ms = seconds * 1000.0
-    if ms >= 1.0:
-        return f"{ms:.2f} ms"
-    us = seconds * 1_000_000.0
-    if us >= 1.0:
-        return f"{us:.1f} us"
+    for scale, unit, fmt in ((1e3, "ms", ".2f"), (1e6, "us", ".1f")):
+        val = seconds * scale
+        if val >= 1.0:
+            return f"{val:{fmt}} {unit}"
     return f"{seconds * 1e9:.0f} ns"

@@ -42,10 +42,13 @@ use hier_config_questions::{
     UndefinedReferencesQuestion, UnusedStructuresQuestion, VrrpHsrpPropertiesQuestion,
     ZonePoliciesQuestion,
 };
+use hier_config_topology::NetworkSnapshot;
 use serde::{Deserialize, Serialize};
 
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
+const BDD_LIMIT: usize = 8_000_000;
 
 #[derive(Debug, Deserialize)]
 struct SnapshotMeta {
@@ -93,6 +96,71 @@ type RunOutcome = (
     BTreeMap<String, serde_json::Value>,
 );
 
+struct Recorder {
+    t0: Instant,
+    stages: BTreeMap<String, f64>,
+    counts: BTreeMap<String, serde_json::Value>,
+}
+
+impl Recorder {
+    fn new() -> Self {
+        Self {
+            t0: Instant::now(),
+            stages: BTreeMap::new(),
+            counts: BTreeMap::new(),
+        }
+    }
+
+    fn count(&mut self, key: &str, val: impl Into<serde_json::Value>) {
+        self.counts.insert(key.to_owned(), val.into());
+    }
+
+    fn time<T>(&mut self, stage: &str, f: impl FnOnce() -> T) -> T {
+        let start = Instant::now();
+        let out = f();
+        self.stages
+            .insert(stage.to_owned(), round6(start.elapsed().as_secs_f64()));
+        out
+    }
+
+    fn try_time<T>(
+        &mut self,
+        stage: &str,
+        f: impl FnOnce() -> Result<T, String>,
+    ) -> Result<T, String> {
+        let start = Instant::now();
+        let out = f()?;
+        self.stages
+            .insert(stage.to_owned(), round6(start.elapsed().as_secs_f64()));
+        Ok(out)
+    }
+
+    fn time_count(&mut self, stage: &str, count_key: &str, f: impl FnOnce() -> usize) -> usize {
+        let n = self.time(stage, f);
+        self.count(count_key, n);
+        n
+    }
+
+    fn try_time_count(
+        &mut self,
+        stage: &str,
+        count_key: &str,
+        f: impl FnOnce() -> Result<usize, String>,
+    ) -> Result<usize, String> {
+        let n = self.try_time(stage, f)?;
+        self.count(count_key, n);
+        Ok(n)
+    }
+
+    fn finish(self) -> RunOutcome {
+        (
+            round6(self.t0.elapsed().as_secs_f64()),
+            self.stages,
+            self.counts,
+        )
+    }
+}
+
 fn round6(secs: f64) -> f64 {
     (secs * 1_000_000.0).round() / 1_000_000.0
 }
@@ -114,6 +182,26 @@ fn parse_hs_v4_prefix(raw: &str) -> Result<HsIpv4Prefix, String> {
     let addr: Ipv4Addr = addr_s.parse().map_err(|e| format!("{raw}: {e}"))?;
     let len: u8 = len_s.parse().map_err(|e| format!("{raw}: {e}"))?;
     HsIpv4Prefix::new(addr, len).map_err(|e| e.to_string())
+}
+
+const fn tcp_443_flow(src_ip: IpAddr, dst_ip: IpAddr) -> Flow {
+    Flow {
+        src_ip,
+        dst_ip,
+        ip_protocol: 6,
+        src_port: 50_000,
+        dst_port: 443,
+        icmp_type: 0,
+        icmp_code: 0,
+        tcp_flags: TcpFlags::NONE,
+    }
+}
+
+fn success_dispositions() -> Vec<FlowDisposition> {
+    vec![
+        FlowDisposition::DeliveredToSubnet,
+        FlowDisposition::Accepted,
+    ]
 }
 
 fn load_meta(dir: &Path) -> SnapshotMeta {
@@ -156,138 +244,193 @@ const fn make_loader() -> BatfishSnapshotLoader {
     )
 }
 
-#[allow(clippy::too_many_lines)]
+fn load_snapshot(
+    rec: &mut Recorder,
+    loader: &BatfishSnapshotLoader,
+    dir: &Path,
+) -> Result<Arc<NetworkSnapshot>, String> {
+    let snap = rec.try_time("load_and_lower", || {
+        loader.load(dir).map_err(|e| e.to_string())
+    })?;
+    let snapshot = Arc::new(snap.snapshot);
+    rec.count("devices", snapshot.devices().len());
+    Ok(snapshot)
+}
+
+fn record_filter_and_structure_stages(
+    rec: &mut Recorder,
+    snapshot: &NetworkSnapshot,
+    flow: Flow,
+    src_prefix: &str,
+    label: &str,
+) -> Result<(), String> {
+    rec.try_time_count("filterLineReachability", "shadowed_acl_lines", || {
+        FilterLineReachabilityQuestion::new()
+            .with_max_bdd_nodes(BDD_LIMIT)
+            .execute(snapshot)
+            .map(|t| t.len())
+            .map_err(|e| format!("{label} filterLineReachability: {e}"))
+    })?;
+    rec.time_count("testFilters", "test_filters_rows", || {
+        TestFiltersQuestion::new(flow).execute(snapshot).len()
+    });
+    rec.try_time_count("searchFilters", "search_filters_rows", || {
+        SearchFiltersQuestion::new(AclAction::Permit)
+            .with_headers(
+                HeaderConstraint::any()
+                    .with_src_ipv4(parse_hs_v4_prefix(src_prefix)?)
+                    .with_ip_protocol(6)
+                    .with_dst_port(PortRange::single(443)),
+            )
+            .with_max_bdd_nodes(BDD_LIMIT)
+            .execute(snapshot)
+            .map(|t| t.len())
+            .map_err(|e| format!("{label} searchFilters: {e}"))
+    })?;
+    rec.time_count("unusedStructures", "unused_structures_rows", || {
+        UnusedStructuresQuestion::new().execute(snapshot).len()
+    });
+    rec.time_count("undefinedReferences", "undefined_references_rows", || {
+        UndefinedReferencesQuestion::new().execute(snapshot).len()
+    });
+    Ok(())
+}
+
+fn record_route_policy_stages(
+    rec: &mut Recorder,
+    snapshot: &NetworkSnapshot,
+    nodes: Vec<String>,
+    policy_name: &str,
+    policy_alt: &str,
+    prefix_str: &str,
+) -> Result<(), String> {
+    rec.try_time_count("searchRoutePolicies", "search_rp_rows", || {
+        let pfx: IpPrefix = prefix_str.parse().map_err(|e| format!("{e}"))?;
+        Ok(SearchRoutePoliciesQuestion::new(
+            BgpRouteConstraints::new().with_prefix(PrefixSpaceConstraint::subtree(pfx)),
+            RoutePolicyAction::Permit,
+        )
+        .with_nodes(nodes.clone())
+        .with_policies(vec![policy_name.to_owned()])
+        .execute(snapshot)
+        .len())
+    })?;
+    rec.time_count("compareRoutePolicies", "compare_rp_rows", || {
+        CompareRoutePoliciesQuestion::new(policy_name, policy_alt)
+            .with_nodes(nodes)
+            .execute(snapshot)
+            .len()
+    });
+    Ok(())
+}
+
+fn record_traceroute(
+    rec: &mut Recorder,
+    dp: &Dataplane,
+    start: &StartLocation,
+    flow: Flow,
+    stage: &str,
+    disp_key: &str,
+    hops_key: &str,
+) {
+    let traces = rec.time(stage, || {
+        let traces = dp.traceroute(start, flow);
+        let _ = TracerouteQuestion::new(start.clone(), flow)
+            .execute(dp)
+            .len();
+        traces
+    });
+    rec.count(
+        disp_key,
+        traces
+            .first()
+            .map_or_else(|| "none".to_owned(), |t| format!("{:?}", t.disposition)),
+    );
+    rec.count(hops_key, traces.first().map_or(0, |t| t.hops.len()));
+}
+
+#[allow(clippy::too_many_arguments)]
+fn record_reachability_v4(
+    rec: &mut Recorder,
+    dp: &Dataplane,
+    stage: &str,
+    count_key: &str,
+    start_loc: Option<StartLocation>,
+    src_pfx: HsIpv4Prefix,
+    dst_pfx: Option<HsIpv4Prefix>,
+    err_label: &str,
+) -> Result<(), String> {
+    rec.try_time_count(stage, count_key, || {
+        let mut hdr = HeaderConstraint::any()
+            .with_src_ipv4(src_pfx)
+            .with_ip_protocol(6)
+            .with_dst_port(PortRange::single(443));
+        if let Some(dst) = dst_pfx {
+            hdr = hdr.with_dst_ipv4(dst);
+        }
+        let mut q = ReachabilityQuestion::new()
+            .with_headers(hdr)
+            .with_actions(success_dispositions());
+        if let Some(loc) = start_loc {
+            q = q.with_start_location(loc);
+        }
+        q.execute(dp)
+            .map(|t| t.len())
+            .map_err(|e| format!("{err_label}: {e}"))
+    })?;
+    Ok(())
+}
+
+fn load_and_converge(
+    rec: &mut Recorder,
+    loader: &BatfishSnapshotLoader,
+    dir: &Path,
+) -> Result<(Arc<NetworkSnapshot>, Dataplane), String> {
+    let snapshot = load_snapshot(rec, loader, dir)?;
+    let dp = rec.time("dataplane_converge", || {
+        let topology = Arc::new(snapshot.synthesize());
+        Dataplane::from_snapshot_arc_with_topology(Arc::clone(&snapshot), topology, false)
+    });
+    Ok((snapshot, dp))
+}
+
 fn run_archetype_once(dir: &Path) -> Result<RunOutcome, String> {
-    let mut stages = BTreeMap::new();
-    let mut counts = BTreeMap::new();
+    let mut rec = Recorder::new();
     let meta = load_meta(dir);
-    let snap_loader = make_loader();
-
-    let t0 = Instant::now();
-    let loaded = snap_loader.load(dir).map_err(|e| e.to_string())?;
-    let snapshot = Arc::new(loaded.snapshot);
-    stages.insert(
-        "load_and_lower".to_owned(),
-        round6(t0.elapsed().as_secs_f64()),
-    );
-    counts.insert("devices".to_owned(), snapshot.devices().len().into());
-
-    let dp_start = Instant::now();
-    let topology = Arc::new(snapshot.synthesize());
-    let dp = Dataplane::from_snapshot_arc_with_topology(Arc::clone(&snapshot), topology, false);
-    stages.insert(
-        "dataplane_converge".to_owned(),
-        round6(dp_start.elapsed().as_secs_f64()),
-    );
+    let (snapshot, dp) = load_and_converge(&mut rec, &make_loader(), dir)?;
     let mem = dp.memory_stats();
-    counts.insert(
-        "steady_route_bytes".to_owned(),
-        (mem.packed_route_bytes + mem.arena_bytes).into(),
+    rec.count(
+        "steady_route_bytes",
+        mem.packed_route_bytes + mem.arena_bytes,
     );
-
-    let routes_start = Instant::now();
-    let routes_n = RoutesQuestion::new().execute(&dp).len();
-    stages.insert(
-        "routes".to_owned(),
-        round6(routes_start.elapsed().as_secs_f64()),
-    );
-    counts.insert("routes".to_owned(), routes_n.into());
-
-    let bgp_start = Instant::now();
-    let bgp_compat = BgpSessionCompatibilityQuestion::new().execute(&dp).len();
-    stages.insert(
-        "bgpSessionCompatibility".to_owned(),
-        round6(bgp_start.elapsed().as_secs_f64()),
-    );
-    counts.insert("bgp_compat".to_owned(), bgp_compat.into());
-
-    let flr_start = Instant::now();
-    let shadowed = FilterLineReachabilityQuestion::new()
-        .with_max_bdd_nodes(8_000_000)
-        .execute(&snapshot)
-        .map_err(|e| format!("archetype filterLineReachability: {e}"))?
-        .len();
-    stages.insert(
-        "filterLineReachability".to_owned(),
-        round6(flr_start.elapsed().as_secs_f64()),
-    );
-    counts.insert("shadowed_acl_lines".to_owned(), shadowed.into());
+    rec.time_count("routes", "routes", || {
+        RoutesQuestion::new().execute(&dp).len()
+    });
+    rec.time_count("bgpSessionCompatibility", "bgp_compat", || {
+        BgpSessionCompatibilityQuestion::new().execute(&dp).len()
+    });
 
     let src_ip: Ipv4Addr = meta.start_src_ip.parse().map_err(|e| format!("{e}"))?;
     let dst_ip: Ipv4Addr = meta.target_dst_ip.parse().map_err(|e| format!("{e}"))?;
-    let flow = Flow {
-        src_ip: IpAddr::V4(src_ip),
-        dst_ip: IpAddr::V4(dst_ip),
-        ip_protocol: 6,
-        src_port: 50_000,
-        dst_port: 443,
-        icmp_type: 0,
-        icmp_code: 0,
-        tcp_flags: TcpFlags::NONE,
-    };
-    let tf_start = Instant::now();
-    let tf_rows = TestFiltersQuestion::new(flow).execute(&snapshot).len();
-    stages.insert(
-        "testFilters".to_owned(),
-        round6(tf_start.elapsed().as_secs_f64()),
-    );
-    counts.insert("test_filters_rows".to_owned(), tf_rows.into());
-
-    let sf_start = Instant::now();
-    let sf_rows = SearchFiltersQuestion::new(AclAction::Permit)
-        .with_headers(
-            HeaderConstraint::any()
-                .with_src_ipv4(parse_hs_v4_prefix(&meta.start_src_prefix)?)
-                .with_ip_protocol(6)
-                .with_dst_port(PortRange::single(443)),
-        )
-        .with_max_bdd_nodes(8_000_000)
-        .execute(&snapshot)
-        .map_err(|e| format!("archetype searchFilters: {e}"))?
-        .len();
-    stages.insert(
-        "searchFilters".to_owned(),
-        round6(sf_start.elapsed().as_secs_f64()),
-    );
-    counts.insert("search_filters_rows".to_owned(), sf_rows.into());
-
-    let unused_start = Instant::now();
-    let unused_rows = UnusedStructuresQuestion::new().execute(&snapshot).len();
-    stages.insert(
-        "unusedStructures".to_owned(),
-        round6(unused_start.elapsed().as_secs_f64()),
-    );
-    counts.insert("unused_structures_rows".to_owned(), unused_rows.into());
-
-    let undef_start = Instant::now();
-    let undef_rows = UndefinedReferencesQuestion::new().execute(&snapshot).len();
-    stages.insert(
-        "undefinedReferences".to_owned(),
-        round6(undef_start.elapsed().as_secs_f64()),
-    );
-    counts.insert("undefined_references_rows".to_owned(), undef_rows.into());
-
-    let reach_start = Instant::now();
-    let headers = HeaderConstraint::any()
-        .with_src_ipv4(parse_hs_v4_prefix(&meta.start_src_prefix)?)
-        .with_dst_ipv4(parse_hs_v4_prefix(&meta.target_dst_prefix)?)
-        .with_ip_protocol(6)
-        .with_dst_port(PortRange::single(443));
-    let reach_rows = ReachabilityQuestion::new()
-        .with_start_location(StartLocation::node_vrf(&meta.start_edge, DEFAULT_VRF))
-        .with_headers(headers)
-        .with_actions(vec![
-            FlowDisposition::DeliveredToSubnet,
-            FlowDisposition::Accepted,
-        ])
-        .execute(&dp)
-        .map_err(|e| e.to_string())?
-        .len();
-    stages.insert(
-        "reachability".to_owned(),
-        round6(reach_start.elapsed().as_secs_f64()),
-    );
-    counts.insert("reachability_rows".to_owned(), reach_rows.into());
+    let flow = tcp_443_flow(IpAddr::V4(src_ip), IpAddr::V4(dst_ip));
+    record_filter_and_structure_stages(
+        &mut rec,
+        &snapshot,
+        flow,
+        &meta.start_src_prefix,
+        "archetype",
+    )?;
+    let start = StartLocation::node_vrf(&meta.start_edge, DEFAULT_VRF);
+    record_reachability_v4(
+        &mut rec,
+        &dp,
+        "reachability",
+        "reachability_rows",
+        Some(start.clone()),
+        parse_hs_v4_prefix(&meta.start_src_prefix)?,
+        Some(parse_hs_v4_prefix(&meta.target_dst_prefix)?),
+        "archetype reachability",
+    )?;
 
     if let (Some(p_node), Some(p_name), Some(p_alt), Some(p_pfx)) = (
         meta.policy_node.as_deref(),
@@ -295,570 +438,246 @@ fn run_archetype_once(dir: &Path) -> Result<RunOutcome, String> {
         meta.policy_alt.as_deref(),
         meta.policy_prefix.as_deref(),
     ) {
-        let policy_prefix_stem = p_node.rsplit_once('-').map_or(p_node, |(stem, _)| stem);
-        let policy_nodes: Vec<String> = snapshot
+        let stem = p_node.rsplit_once('-').map_or(p_node, |(s, _)| s);
+        let mut nodes: Vec<String> = snapshot
             .devices()
             .keys()
-            .filter(|name| name.starts_with(policy_prefix_stem))
+            .filter(|name| name.starts_with(stem))
             .cloned()
             .collect();
-        let target_nodes = if policy_nodes.is_empty() {
-            vec![p_node.to_owned()]
-        } else {
-            policy_nodes
-        };
-
-        let srp_start = Instant::now();
-        let pfx: IpPrefix = p_pfx.parse().map_err(|e| format!("{e}"))?;
-        let srp_rows = SearchRoutePoliciesQuestion::new(
-            BgpRouteConstraints::new().with_prefix(PrefixSpaceConstraint::subtree(pfx)),
-            RoutePolicyAction::Permit,
-        )
-        .with_nodes(target_nodes.clone())
-        .with_policies(vec![p_name.to_owned()])
-        .execute(&snapshot)
-        .len();
-        stages.insert(
-            "searchRoutePolicies".to_owned(),
-            round6(srp_start.elapsed().as_secs_f64()),
-        );
-        counts.insert("search_rp_rows".to_owned(), srp_rows.into());
-
-        let crp_start = Instant::now();
-        let crp_rows = CompareRoutePoliciesQuestion::new(p_name, p_alt)
-            .with_nodes(target_nodes)
-            .execute(&snapshot)
-            .len();
-        stages.insert(
-            "compareRoutePolicies".to_owned(),
-            round6(crp_start.elapsed().as_secs_f64()),
-        );
-        counts.insert("compare_rp_rows".to_owned(), crp_rows.into());
+        if nodes.is_empty() {
+            nodes.push(p_node.to_owned());
+        }
+        record_route_policy_stages(&mut rec, &snapshot, nodes, p_name, p_alt, p_pfx)?;
     }
 
-    let nat_start = Instant::now();
-    let dnat_rows = NatRulesQuestion::new()
-        .with_direction(NatDirection::Destination)
-        .execute(&snapshot)
-        .len();
-    stages.insert(
-        "natRules_dnat".to_owned(),
-        round6(nat_start.elapsed().as_secs_f64()),
-    );
-    counts.insert("dnat_rows".to_owned(), dnat_rows.into());
+    rec.time_count("natRules_dnat", "dnat_rows", || {
+        NatRulesQuestion::new()
+            .with_direction(NatDirection::Destination)
+            .execute(&snapshot)
+            .len()
+    });
+    rec.time_count("zonePolicies", "zone_policy_rows", || {
+        ZonePoliciesQuestion::new().execute(&snapshot).len()
+    });
+    rec.time_count("vrrpHsrpProperties", "fhrp_rows", || {
+        VrrpHsrpPropertiesQuestion::new().execute(&dp).len()
+    });
+    rec.time_count("bidirectionalTraceroute", "bidir_traceroute_rows", || {
+        BidirectionalTracerouteQuestion::new(start, flow)
+            .execute(&dp)
+            .len()
+    });
+    rec.try_time_count("multipathConsistency", "multipath_rows", || {
+        MultipathConsistencyQuestion::new()
+            .with_max_bdd_nodes(BDD_LIMIT)
+            .execute(&dp)
+            .map(|t| t.len())
+            .map_err(|e| format!("archetype multipathConsistency: {e}"))
+    })?;
+    rec.try_time_count("detectLoops", "loops", || {
+        DetectLoopsQuestion::new()
+            .execute(&dp)
+            .map(|t| t.len())
+            .map_err(|e| e.to_string())
+    })?;
+    Ok(rec.finish())
+}
 
-    let zp_start = Instant::now();
-    let zp_rows = ZonePoliciesQuestion::new().execute(&snapshot).len();
-    stages.insert(
-        "zonePolicies".to_owned(),
-        round6(zp_start.elapsed().as_secs_f64()),
+fn run_heavy_once(dir: &Path) -> Result<RunOutcome, String> {
+    let mut rec = Recorder::new();
+    let (snapshot, dp) = load_and_converge(&mut rec, &make_loader(), dir)?;
+    rec.time_count("routes", "routes", || {
+        RoutesQuestion::new().execute(&dp).len()
+    });
+    let flow = tcp_443_flow(
+        IpAddr::V4(Ipv4Addr::new(10, 1, 1, 10)),
+        IpAddr::V4(Ipv4Addr::new(172, 30, 16, 10)),
     );
-    counts.insert("zone_policy_rows".to_owned(), zp_rows.into());
-
-    let fhrp_start = Instant::now();
-    let fhrp_rows = VrrpHsrpPropertiesQuestion::new().execute(&dp).len();
-    stages.insert(
-        "vrrpHsrpProperties".to_owned(),
-        round6(fhrp_start.elapsed().as_secs_f64()),
-    );
-    counts.insert("fhrp_rows".to_owned(), fhrp_rows.into());
-
-    let bidir_start = Instant::now();
-    let bidir_flow = Flow {
-        src_ip: IpAddr::V4(meta.start_src_ip.parse().map_err(|e| format!("{e}"))?),
-        dst_ip: IpAddr::V4(meta.target_dst_ip.parse().map_err(|e| format!("{e}"))?),
-        ip_protocol: 6,
-        src_port: 50_000,
-        dst_port: 443,
-        icmp_type: 0,
-        icmp_code: 0,
-        tcp_flags: TcpFlags::NONE,
-    };
-    let bidir_rows = BidirectionalTracerouteQuestion::new(
-        StartLocation::node_vrf(&meta.start_edge, DEFAULT_VRF),
-        bidir_flow,
-    )
-    .execute(&dp)
-    .len();
-    stages.insert(
-        "bidirectionalTraceroute".to_owned(),
-        round6(bidir_start.elapsed().as_secs_f64()),
-    );
-    counts.insert("bidir_traceroute_rows".to_owned(), bidir_rows.into());
-
-    let mp_start = Instant::now();
-    let mp_rows = MultipathConsistencyQuestion::new()
-        .with_max_bdd_nodes(8_000_000)
-        .execute(&dp)
-        .map_err(|e| format!("archetype multipathConsistency: {e}"))?
-        .len();
-    stages.insert(
-        "multipathConsistency".to_owned(),
-        round6(mp_start.elapsed().as_secs_f64()),
-    );
-    counts.insert("multipath_rows".to_owned(), mp_rows.into());
-
-    let loops_start = Instant::now();
-    let loops = DetectLoopsQuestion::new()
-        .execute(&dp)
-        .map_err(|e| e.to_string())?
-        .len();
-    stages.insert(
-        "detectLoops".to_owned(),
-        round6(loops_start.elapsed().as_secs_f64()),
-    );
-    counts.insert("loops".to_owned(), loops.into());
-
-    Ok((round6(t0.elapsed().as_secs_f64()), stages, counts))
+    record_filter_and_structure_stages(&mut rec, &snapshot, flow, "10.1.0.0/16", "heavy")?;
+    record_reachability_v4(
+        &mut rec,
+        &dp,
+        "reachability",
+        "reachability_rows",
+        Some(StartLocation::node_vrf("heavy-edge-01", DEFAULT_VRF)),
+        parse_hs_v4_prefix("10.1.0.0/16")?,
+        Some(parse_hs_v4_prefix("172.30.16.0/24")?),
+        "heavy reachability",
+    )?;
+    record_route_policy_stages(
+        &mut rec,
+        &snapshot,
+        vec!["heavy-spine-01".to_owned()],
+        "RM_ENT_POLICY",
+        "RM_ENT_POLICY_ALT",
+        "10.2.0.0/16",
+    )?;
+    rec.try_time_count("multipathConsistency", "multipath_rows", || {
+        MultipathConsistencyQuestion::new()
+            .execute(&dp)
+            .map(|t| t.len())
+            .map_err(|e| e.to_string())
+    })?;
+    Ok(rec.finish())
 }
 
 #[allow(clippy::too_many_lines)]
-fn run_heavy_once(dir: &Path) -> Result<RunOutcome, String> {
-    let mut stages = BTreeMap::new();
-    let mut counts = BTreeMap::new();
-    let snap_loader = make_loader();
-
-    let t0 = Instant::now();
-    let loaded = snap_loader.load(dir).map_err(|e| e.to_string())?;
-    let snapshot = Arc::new(loaded.snapshot);
-    stages.insert(
-        "load_and_lower".to_owned(),
-        round6(t0.elapsed().as_secs_f64()),
-    );
-    counts.insert("devices".to_owned(), snapshot.devices().len().into());
-
-    let dp_start = Instant::now();
-    let topology = Arc::new(snapshot.synthesize());
-    let dp = Dataplane::from_snapshot_arc_with_topology(Arc::clone(&snapshot), topology, false);
-    stages.insert(
-        "dataplane_converge".to_owned(),
-        round6(dp_start.elapsed().as_secs_f64()),
-    );
-
-    let routes_start = Instant::now();
-    let routes_n = RoutesQuestion::new().execute(&dp).len();
-    stages.insert(
-        "routes".to_owned(),
-        round6(routes_start.elapsed().as_secs_f64()),
-    );
-    counts.insert("routes".to_owned(), routes_n.into());
-
-    let flr_start = Instant::now();
-    let shadowed = FilterLineReachabilityQuestion::new()
-        .with_max_bdd_nodes(8_000_000)
-        .execute(&snapshot)
-        .map_err(|e| format!("heavy filterLineReachability: {e}"))?
-        .len();
-    stages.insert(
-        "filterLineReachability".to_owned(),
-        round6(flr_start.elapsed().as_secs_f64()),
-    );
-    counts.insert("shadowed_acl_lines".to_owned(), shadowed.into());
-
-    let flow = Flow {
-        src_ip: IpAddr::V4(Ipv4Addr::new(10, 1, 1, 10)),
-        dst_ip: IpAddr::V4(Ipv4Addr::new(172, 30, 16, 10)),
-        ip_protocol: 6,
-        src_port: 50_000,
-        dst_port: 443,
-        icmp_type: 0,
-        icmp_code: 0,
-        tcp_flags: TcpFlags::NONE,
-    };
-    let tf_start = Instant::now();
-    let tf_rows = TestFiltersQuestion::new(flow).execute(&snapshot).len();
-    stages.insert(
-        "testFilters".to_owned(),
-        round6(tf_start.elapsed().as_secs_f64()),
-    );
-    counts.insert("test_filters_rows".to_owned(), tf_rows.into());
-
-    let reach_start = Instant::now();
-    let headers = HeaderConstraint::any()
-        .with_src_ipv4(parse_hs_v4_prefix("10.1.0.0/16")?)
-        .with_dst_ipv4(parse_hs_v4_prefix("172.30.16.0/24")?)
-        .with_ip_protocol(6)
-        .with_dst_port(PortRange::single(443));
-    let reach_rows = ReachabilityQuestion::new()
-        .with_start_location(StartLocation::node_vrf("heavy-edge-01", DEFAULT_VRF))
-        .with_headers(headers)
-        .with_actions(vec![
-            FlowDisposition::DeliveredToSubnet,
-            FlowDisposition::Accepted,
-        ])
-        .execute(&dp)
-        .map_err(|e| e.to_string())?
-        .len();
-    stages.insert(
-        "reachability".to_owned(),
-        round6(reach_start.elapsed().as_secs_f64()),
-    );
-    counts.insert("reachability_rows".to_owned(), reach_rows.into());
-
-    let srp_start = Instant::now();
-    let pfx: IpPrefix = "10.2.0.0/16".parse().map_err(|e| format!("{e}"))?;
-    let srp_rows = SearchRoutePoliciesQuestion::new(
-        BgpRouteConstraints::new().with_prefix(PrefixSpaceConstraint::subtree(pfx)),
-        RoutePolicyAction::Permit,
-    )
-    .with_nodes(vec!["heavy-spine-01".to_owned()])
-    .with_policies(vec!["RM_ENT_POLICY".to_owned()])
-    .execute(&snapshot)
-    .len();
-    stages.insert(
-        "searchRoutePolicies".to_owned(),
-        round6(srp_start.elapsed().as_secs_f64()),
-    );
-    counts.insert("search_rp_rows".to_owned(), srp_rows.into());
-
-    let crp_start = Instant::now();
-    let crp_rows = CompareRoutePoliciesQuestion::new("RM_ENT_POLICY", "RM_ENT_POLICY_ALT")
-        .with_nodes(vec!["heavy-spine-01".to_owned()])
-        .execute(&snapshot)
-        .len();
-    stages.insert(
-        "compareRoutePolicies".to_owned(),
-        round6(crp_start.elapsed().as_secs_f64()),
-    );
-    counts.insert("compare_rp_rows".to_owned(), crp_rows.into());
-
-    let mp_start = Instant::now();
-    let mp_rows = MultipathConsistencyQuestion::new()
-        .execute(&dp)
-        .map_err(|e| e.to_string())?
-        .len();
-    stages.insert(
-        "multipathConsistency".to_owned(),
-        round6(mp_start.elapsed().as_secs_f64()),
-    );
-    counts.insert("multipath_rows".to_owned(), mp_rows.into());
-
-    let sf_start = Instant::now();
-    let sf_rows = SearchFiltersQuestion::new(AclAction::Permit)
-        .with_headers(
-            HeaderConstraint::any()
-                .with_src_ipv4(parse_hs_v4_prefix("10.1.0.0/16")?)
-                .with_ip_protocol(6)
-                .with_dst_port(PortRange::single(443)),
-        )
-        .with_max_bdd_nodes(8_000_000)
-        .execute(&snapshot)
-        .map_err(|e| format!("heavy searchFilters: {e}"))?
-        .len();
-    stages.insert(
-        "searchFilters".to_owned(),
-        round6(sf_start.elapsed().as_secs_f64()),
-    );
-    counts.insert("search_filters_rows".to_owned(), sf_rows.into());
-
-    let unused_start = Instant::now();
-    let unused_rows = UnusedStructuresQuestion::new().execute(&snapshot).len();
-    stages.insert(
-        "unusedStructures".to_owned(),
-        round6(unused_start.elapsed().as_secs_f64()),
-    );
-    counts.insert("unused_structures_rows".to_owned(), unused_rows.into());
-
-    let undef_start = Instant::now();
-    let undef_rows = UndefinedReferencesQuestion::new().execute(&snapshot).len();
-    stages.insert(
-        "undefinedReferences".to_owned(),
-        round6(undef_start.elapsed().as_secs_f64()),
-    );
-    counts.insert("undefined_references_rows".to_owned(), undef_rows.into());
-
-    Ok((round6(t0.elapsed().as_secs_f64()), stages, counts))
-}
-
-#[allow(clippy::too_many_lines, clippy::cognitive_complexity)]
 fn run_scale_once(
     dir: &Path,
     stop_after: Option<&str>,
     lazy_fibs: bool,
 ) -> Result<RunOutcome, String> {
-    let mut stages = BTreeMap::new();
-    let mut counts = BTreeMap::new();
+    let mut rec = Recorder::new();
     let meta = load_meta(dir);
     let snap_loader = make_loader();
-
-    let t0 = Instant::now();
-    let loaded = snap_loader.load(dir).map_err(|e| e.to_string())?;
-    let snapshot = Arc::new(loaded.snapshot);
-    stages.insert(
-        "load_and_lower".to_owned(),
-        round6(t0.elapsed().as_secs_f64()),
-    );
-    counts.insert("devices".to_owned(), snapshot.devices().len().into());
+    let snapshot = load_snapshot(&mut rec, &snap_loader, dir)?;
     if stop_after == Some("load_and_lower") {
-        return Ok((round6(t0.elapsed().as_secs_f64()), stages, counts));
+        return Ok(rec.finish());
     }
 
-    let l3_start = Instant::now();
-    let topology = Arc::new(snapshot.synthesize());
-    let l3_edges = EdgesQuestion::new(EdgeType::Layer3)
-        .execute_with_topology(&snapshot, &topology)
-        .len();
-    stages.insert(
-        "layer3Edges".to_owned(),
-        round6(l3_start.elapsed().as_secs_f64()),
-    );
-    counts.insert("l3_edges".to_owned(), l3_edges.into());
+    let topology = rec.time("layer3Edges", || {
+        let topo = Arc::new(snapshot.synthesize());
+        let edges = EdgesQuestion::new(EdgeType::Layer3)
+            .execute_with_topology(&snapshot, &topo)
+            .len();
+        (topo, edges)
+    });
+    let (topology, l3_edges) = topology;
+    rec.count("l3_edges", l3_edges);
 
-    let dp_start = Instant::now();
-    let dp = Dataplane::from_snapshot_arc_with_topology(Arc::clone(&snapshot), topology, lazy_fibs);
-    stages.insert(
-        "dataplane_converge".to_owned(),
-        round6(dp_start.elapsed().as_secs_f64()),
-    );
+    let dp = rec.time("dataplane_converge", || {
+        Dataplane::from_snapshot_arc_with_topology(Arc::clone(&snapshot), topology, lazy_fibs)
+    });
     let mem = dp.memory_stats();
-    counts.insert(
-        "steady_route_bytes".to_owned(),
-        (mem.packed_route_bytes + mem.arena_bytes).into(),
+    rec.count(
+        "steady_route_bytes",
+        mem.packed_route_bytes + mem.arena_bytes,
     );
-    counts.insert(
-        "packed_route_bytes".to_owned(),
-        mem.packed_route_bytes.into(),
-    );
-    counts.insert("route_arena_bytes".to_owned(), mem.arena_bytes.into());
+    rec.count("packed_route_bytes", mem.packed_route_bytes);
+    rec.count("route_arena_bytes", mem.arena_bytes);
     if stop_after == Some("dataplane_converge") {
-        return Ok((round6(t0.elapsed().as_secs_f64()), stages, counts));
+        return Ok(rec.finish());
     }
 
-    let spine_routes_start = Instant::now();
-    let spine_routes_tbl = RoutesQuestion::new()
-        .with_nodes(vec!["spine-01".to_owned()])
-        .execute(&dp);
-    let routes_spine01 = spine_routes_tbl.len();
-    let mut exercised_rows = 0usize;
-    for row in &spine_routes_tbl {
-        if row.get("network").is_some() {
-            exercised_rows += 1;
-        }
-    }
-    stages.insert(
-        "routes_spine01".to_owned(),
-        round6(spine_routes_start.elapsed().as_secs_f64()),
-    );
-    counts.insert("routes_spine01".to_owned(), routes_spine01.into());
+    let (routes_spine01, mut exercised_rows) = rec.time("routes_spine01", || {
+        let tbl = RoutesQuestion::new()
+            .with_nodes(vec!["spine-01".to_owned()])
+            .execute(&dp);
+        let len = tbl.len();
+        let exercised = (&tbl)
+            .into_iter()
+            .filter(|r| r.get("network").is_some())
+            .count();
+        (len, exercised)
+    });
+    rec.count("routes_spine01", routes_spine01);
 
-    let routes_start = Instant::now();
-    let routes_tbl = RoutesQuestion::new().execute(&dp);
-    let routes_n = routes_tbl.len();
-    // Exercise lazy segmented row materialization across the full table (up to 2,048 evenly
-    // spaced row decodes across VRF segments) so segment decoding is reflected in wall/RSS.
-    if routes_n > 0 {
-        let samples = routes_n.min(256);
-        let stride = (routes_n / samples).max(1);
-        let mut idx = 0usize;
-        while idx < routes_n {
-            if routes_tbl.row_at(idx).is_some() {
-                exercised_rows += 1;
+    let routes_tbl = rec.time("routes_all", || {
+        let tbl = RoutesQuestion::new().execute(&dp);
+        let n = tbl.len();
+        if n > 0 {
+            let stride = (n / n.min(256)).max(1);
+            for idx in (0..n).step_by(stride) {
+                if tbl.row_at(idx).is_some() {
+                    exercised_rows += 1;
+                }
             }
-            idx += stride;
         }
-    }
-    stages.insert(
-        "routes_all".to_owned(),
-        round6(routes_start.elapsed().as_secs_f64()),
-    );
-    counts.insert("routes".to_owned(), routes_n.into());
+        tbl
+    });
+    rec.count("routes", routes_tbl.len());
     if snapshot.devices().len() <= 500 {
-        let mat_start = Instant::now();
-        let mut materialized = 0usize;
-        for row in &routes_tbl {
-            if row.get("network").is_some() {
-                materialized += 1;
-            }
-        }
-        stages.insert(
-            "routes_all_materialized".to_owned(),
-            round6(mat_start.elapsed().as_secs_f64()),
-        );
-        counts.insert(
-            "routes_all_materialized_rows".to_owned(),
-            materialized.into(),
+        rec.time_count(
+            "routes_all_materialized",
+            "routes_all_materialized_rows",
+            || {
+                (&routes_tbl)
+                    .into_iter()
+                    .filter(|r| r.get("network").is_some())
+                    .count()
+            },
         );
     }
-    counts.insert("exercised_route_rows".to_owned(), exercised_rows.into());
-    let mut ipv4_fib_entries = 0usize;
-    let mut ipv6_fib_entries = 0usize;
-    for vrf_map in dp.fibs().values() {
-        for fib in vrf_map.values() {
-            ipv4_fib_entries +=
-                fib.relative_fib().v4_entry_count() + fib.local_v4_overlay_entries().count();
-            ipv6_fib_entries +=
-                fib.relative_fib().v6_entry_count() + fib.local_v6_overlay_entries().count();
-        }
-    }
-    counts.insert("ipv4_fib_entries".to_owned(), ipv4_fib_entries.into());
-    counts.insert("ipv6_fib_entries".to_owned(), ipv6_fib_entries.into());
+    rec.count("exercised_route_rows", exercised_rows);
+
+    let (v4_fib, v6_fib) =
+        dp.fibs()
+            .values()
+            .flat_map(BTreeMap::values)
+            .fold((0usize, 0usize), |(v4, v6), fib| {
+                (
+                    v4 + fib.relative_fib().v4_entry_count()
+                        + fib.local_v4_overlay_entries().count(),
+                    v6 + fib.relative_fib().v6_entry_count()
+                        + fib.local_v6_overlay_entries().count(),
+                )
+            });
+    rec.count("ipv4_fib_entries", v4_fib);
+    rec.count("ipv6_fib_entries", v6_fib);
     if stop_after == Some("routes_all") {
-        return Ok((round6(t0.elapsed().as_secs_f64()), stages, counts));
+        return Ok(rec.finish());
     }
 
-    let bgp_start = Instant::now();
-    let bgp_compat = BgpSessionCompatibilityQuestion::new().execute(&dp).len();
-    stages.insert(
-        "bgpSessionCompatibility".to_owned(),
-        round6(bgp_start.elapsed().as_secs_f64()),
-    );
-    counts.insert("bgp_compat".to_owned(), bgp_compat.into());
-
-    let ospf_start = Instant::now();
-    let ospf_compat = OspfSessionCompatibilityQuestion::new().execute(&dp).len();
-    stages.insert(
-        "ospfSessionCompatibility".to_owned(),
-        round6(ospf_start.elapsed().as_secs_f64()),
-    );
-    counts.insert("ospf_compat".to_owned(), ospf_compat.into());
-
-    let flr_start = Instant::now();
-    let shadowed = FilterLineReachabilityQuestion::new()
-        .with_max_bdd_nodes(8_000_000)
-        .execute(&snapshot)
-        .map_err(|e| format!("heavy filterLineReachability: {e}"))?
-        .len();
-    stages.insert(
-        "filterLineReachability".to_owned(),
-        round6(flr_start.elapsed().as_secs_f64()),
-    );
-    counts.insert("shadowed_acl_lines".to_owned(), shadowed.into());
+    rec.time_count("bgpSessionCompatibility", "bgp_compat", || {
+        BgpSessionCompatibilityQuestion::new().execute(&dp).len()
+    });
+    rec.time_count("ospfSessionCompatibility", "ospf_compat", || {
+        OspfSessionCompatibilityQuestion::new().execute(&dp).len()
+    });
 
     let src_ip: Ipv4Addr = meta.start_src_ip.parse().map_err(|e| format!("{e}"))?;
     let dst_ip: Ipv4Addr = meta.target_dst_ip.parse().map_err(|e| format!("{e}"))?;
-    let flow = Flow {
-        src_ip: IpAddr::V4(src_ip),
-        dst_ip: IpAddr::V4(dst_ip),
-        ip_protocol: 6,
-        src_port: 50_000,
-        dst_port: 443,
-        icmp_type: 0,
-        icmp_code: 0,
-        tcp_flags: TcpFlags::NONE,
-    };
+    let flow = tcp_443_flow(IpAddr::V4(src_ip), IpAddr::V4(dst_ip));
+    record_filter_and_structure_stages(&mut rec, &snapshot, flow, &meta.start_src_prefix, "scale")?;
 
-    let filter_test_start = Instant::now();
-    let tf_rows = TestFiltersQuestion::new(flow).execute(&snapshot).len();
-    stages.insert(
-        "testFilters".to_owned(),
-        round6(filter_test_start.elapsed().as_secs_f64()),
-    );
-    counts.insert("test_filters_rows".to_owned(), tf_rows.into());
-
-    let sf_start = Instant::now();
-    let sf_rows = SearchFiltersQuestion::new(AclAction::Permit)
-        .with_headers(
-            HeaderConstraint::any()
-                .with_src_ipv4(parse_hs_v4_prefix(&meta.start_src_prefix)?)
-                .with_ip_protocol(6)
-                .with_dst_port(PortRange::single(443)),
-        )
-        .with_max_bdd_nodes(8_000_000)
-        .execute(&snapshot)
-        .map_err(|e| format!("scale searchFilters: {e}"))?
-        .len();
-    stages.insert(
-        "searchFilters".to_owned(),
-        round6(sf_start.elapsed().as_secs_f64()),
-    );
-    counts.insert("search_filters_rows".to_owned(), sf_rows.into());
-
-    let unused_start = Instant::now();
-    let unused_rows = UnusedStructuresQuestion::new().execute(&snapshot).len();
-    stages.insert(
-        "unusedStructures".to_owned(),
-        round6(unused_start.elapsed().as_secs_f64()),
-    );
-    counts.insert("unused_structures_rows".to_owned(), unused_rows.into());
-
-    let undef_start = Instant::now();
-    let undef_rows = UndefinedReferencesQuestion::new().execute(&snapshot).len();
-    stages.insert(
-        "undefinedReferences".to_owned(),
-        round6(undef_start.elapsed().as_secs_f64()),
-    );
-    counts.insert("undefined_references_rows".to_owned(), undef_rows.into());
-
-    let trace_start = Instant::now();
     let start = StartLocation::node_vrf(&meta.start_edge, DEFAULT_VRF);
-    let traces = dp.traceroute(&start, flow);
-    let _ = TracerouteQuestion::new(start.clone(), flow)
-        .execute(&dp)
-        .len();
-    stages.insert(
-        "traceroute".to_owned(),
-        round6(trace_start.elapsed().as_secs_f64()),
+    record_traceroute(
+        &mut rec,
+        &dp,
+        &start,
+        flow,
+        "traceroute",
+        "traceroute_disp",
+        "traceroute_hops",
     );
-    counts.insert(
-        "traceroute_disp".to_owned(),
-        traces
-            .first()
-            .map_or_else(|| "none".to_owned(), |t| format!("{:?}", t.disposition))
-            .into(),
-    );
-    counts.insert(
-        "traceroute_hops".to_owned(),
-        traces.first().map_or(0, |t| t.hops.len()).into(),
-    );
-
-    let bi_start = Instant::now();
-    let bidir_rows = BidirectionalTracerouteQuestion::new(start.clone(), flow)
-        .execute(&dp)
-        .len();
-    stages.insert(
-        "bidirectionalTraceroute".to_owned(),
-        round6(bi_start.elapsed().as_secs_f64()),
-    );
-    counts.insert("bidir_traceroute_rows".to_owned(), bidir_rows.into());
+    rec.time_count("bidirectionalTraceroute", "bidir_traceroute_rows", || {
+        BidirectionalTracerouteQuestion::new(start.clone(), flow)
+            .execute(&dp)
+            .len()
+    });
 
     let src_edge_pfx = parse_hs_v4_prefix(&meta.start_src_prefix)?;
     let src_all_pfx = parse_hs_v4_prefix("10.0.0.0/8")?;
     let src_host_pfx = HsIpv4Prefix::new(src_ip, 32).map_err(|e| e.to_string())?;
     let dst_pfx = parse_hs_v4_prefix(&meta.target_dst_prefix)?;
     let port_443 = PortRange::single(443);
-    let success_actions = vec![
-        FlowDisposition::DeliveredToSubnet,
-        FlowDisposition::Accepted,
-    ];
-
     let single_headers = HeaderConstraint::any()
         .with_src_ipv4(src_edge_pfx)
         .with_dst_ipv4(dst_pfx)
         .with_ip_protocol(6)
         .with_dst_port(port_443);
 
-    let r1_start = Instant::now();
-    let r1_rows = ReachabilityQuestion::new()
-        .with_start_location(start.clone())
-        .with_headers(single_headers.clone())
-        .with_actions(success_actions.clone())
-        .execute(&dp)
-        .map_err(|e| format!("reachability_all_sources: {e}"))?
-        .len();
-    stages.insert(
-        "reachability_single_src".to_owned(),
-        round6(r1_start.elapsed().as_secs_f64()),
-    );
-    counts.insert("reachability_single_rows".to_owned(), r1_rows.into());
-
-    let rall_start = Instant::now();
-    let rall_rows = ReachabilityQuestion::new()
-        .with_headers(
-            HeaderConstraint::any()
-                .with_src_ipv4(src_all_pfx)
-                .with_dst_ipv4(dst_pfx)
-                .with_ip_protocol(6)
-                .with_dst_port(port_443),
-        )
-        .with_actions(success_actions.clone())
-        .execute(&dp)
-        .map_err(|e| format!("reachability_all_sources: {e}"))?
-        .len();
-    stages.insert(
-        "reachability_all_sources".to_owned(),
-        round6(rall_start.elapsed().as_secs_f64()),
-    );
-    counts.insert("reachability_all_rows".to_owned(), rall_rows.into());
+    record_reachability_v4(
+        &mut rec,
+        &dp,
+        "reachability_single_src",
+        "reachability_single_rows",
+        Some(start.clone()),
+        src_edge_pfx,
+        Some(dst_pfx),
+        "reachability_all_sources",
+    )?;
+    record_reachability_v4(
+        &mut rec,
+        &dp,
+        "reachability_all_sources",
+        "reachability_all_rows",
+        None,
+        src_all_pfx,
+        Some(dst_pfx),
+        "reachability_all_sources",
+    )?;
 
     let rany_start = Instant::now();
     if let Ok(tbl) = ReachabilityQuestion::new()
@@ -869,21 +688,18 @@ fn run_scale_once(
                 .with_ip_protocol(6)
                 .with_dst_port(port_443),
         )
-        .with_actions(success_actions)
-        .with_max_bdd_nodes(8_000_000)
+        .with_actions(success_dispositions())
+        .with_max_bdd_nodes(BDD_LIMIT)
         .execute(&dp)
     {
-        stages.insert(
+        rec.stages.insert(
             "reachability_any_dst".to_owned(),
             round6(rany_start.elapsed().as_secs_f64()),
         );
-        counts.insert("reachability_any_dst_rows".to_owned(), tbl.len().into());
+        rec.count("reachability_any_dst_rows", tbl.len());
     } else {
-        stages.insert("reachability_any_dst".to_owned(), -1.0);
-        counts.insert(
-            "reachability_any_dst_rows".to_owned(),
-            serde_json::Value::String("bdd_limit_8M".to_owned()),
-        );
+        rec.stages.insert("reachability_any_dst".to_owned(), -1.0);
+        rec.count("reachability_any_dst_rows", "bdd_limit_8M");
     }
 
     if let (Some(src_v6_s), Some(dst_v6_s), Some(src_v6_pfx_s), Some(dst_v6_pfx_s)) = (
@@ -892,171 +708,109 @@ fn run_scale_once(
         meta.start_src_ipv6_prefix.as_deref(),
         meta.target_dst_ipv6_prefix.as_deref(),
     ) {
-        let src_v6: Ipv6Addr = src_v6_s.parse().map_err(|e| format!("{e}"))?;
-        let dst_v6: Ipv6Addr = dst_v6_s.parse().map_err(|e| format!("{e}"))?;
-        let flow_v6 = Flow {
-            src_ip: IpAddr::V6(src_v6),
-            dst_ip: IpAddr::V6(dst_v6),
-            ip_protocol: 6,
-            src_port: 50_000,
-            dst_port: 443,
-            icmp_type: 0,
-            icmp_code: 0,
-            tcp_flags: TcpFlags::NONE,
-        };
-        let tv6_start = Instant::now();
-        let traces_v6 = dp.traceroute(&start, flow_v6);
-        let _ = TracerouteQuestion::new(start.clone(), flow_v6)
-            .execute(&dp)
-            .len();
-        stages.insert(
-            "traceroute_v6".to_owned(),
-            round6(tv6_start.elapsed().as_secs_f64()),
+        let flow_v6 = tcp_443_flow(
+            IpAddr::V6(src_v6_s.parse::<Ipv6Addr>().map_err(|e| format!("{e}"))?),
+            IpAddr::V6(dst_v6_s.parse::<Ipv6Addr>().map_err(|e| format!("{e}"))?),
         );
-        counts.insert(
-            "traceroute_v6_disp".to_owned(),
-            traces_v6
-                .first()
-                .map_or_else(|| "none".to_owned(), |t| format!("{:?}", t.disposition))
-                .into(),
+        record_traceroute(
+            &mut rec,
+            &dp,
+            &start,
+            flow_v6,
+            "traceroute_v6",
+            "traceroute_v6_disp",
+            "traceroute_v6_hops",
         );
-        counts.insert(
-            "traceroute_v6_hops".to_owned(),
-            traces_v6.first().map_or(0, |t| t.hops.len()).into(),
-        );
-
-        let src_v6_ir: hier_config_ir::Ipv6Prefix =
-            src_v6_pfx_s.parse().map_err(|e| format!("{e}"))?;
-        let dst_v6_ir: hier_config_ir::Ipv6Prefix =
-            dst_v6_pfx_s.parse().map_err(|e| format!("{e}"))?;
+        let src_v6_ir: IrIpv6Prefix = src_v6_pfx_s.parse().map_err(|e| format!("{e}"))?;
+        let dst_v6_ir: IrIpv6Prefix = dst_v6_pfx_s.parse().map_err(|e| format!("{e}"))?;
         let src_v6_hs = HsIpv6Prefix::new(src_v6_ir.addr(), src_v6_ir.prefix_len())
             .map_err(|e| e.to_string())?;
         let dst_v6_hs = HsIpv6Prefix::new(dst_v6_ir.addr(), dst_v6_ir.prefix_len())
             .map_err(|e| e.to_string())?;
-        let rv6_start = Instant::now();
-        let rv6_rows = ReachabilityQuestion::new()
-            .with_start_location(start.clone())
-            .with_headers(
-                HeaderConstraint::any()
-                    .with_src_ipv6(src_v6_hs)
-                    .with_dst_ipv6(dst_v6_hs)
-                    .with_ip_protocol(6)
-                    .with_dst_port(port_443),
-            )
-            .with_actions(vec![
-                FlowDisposition::DeliveredToSubnet,
-                FlowDisposition::Accepted,
-            ])
-            .execute(&dp)
-            .map_err(|e| format!("reachability_v6: {e}"))?
-            .len();
-        stages.insert(
-            "reachability_v6".to_owned(),
-            round6(rv6_start.elapsed().as_secs_f64()),
-        );
-        counts.insert("reachability_v6_rows".to_owned(), rv6_rows.into());
+        rec.try_time_count("reachability_v6", "reachability_v6_rows", || {
+            ReachabilityQuestion::new()
+                .with_start_location(start.clone())
+                .with_headers(
+                    HeaderConstraint::any()
+                        .with_src_ipv6(src_v6_hs)
+                        .with_dst_ipv6(dst_v6_hs)
+                        .with_ip_protocol(6)
+                        .with_dst_port(port_443),
+                )
+                .with_actions(success_dispositions())
+                .execute(&dp)
+                .map(|t| t.len())
+                .map_err(|e| format!("reachability_v6: {e}"))
+        })?;
     }
 
-    let mp_start = Instant::now();
-    let mp_rows = MultipathConsistencyQuestion::new()
-        .with_max_bdd_nodes(8_000_000)
-        .execute(&dp)
-        .map_err(|e| format!("multipathConsistency: {e}"))?
-        .len();
-    stages.insert(
-        "multipathConsistency".to_owned(),
-        round6(mp_start.elapsed().as_secs_f64()),
-    );
-    counts.insert("multipath_rows".to_owned(), mp_rows.into());
-
-    let srp_start = Instant::now();
-    let rp_pfx: IpPrefix = "10.1.0.0/16".parse().map_err(|e| format!("{e}"))?;
-    let srp_rows = SearchRoutePoliciesQuestion::new(
-        BgpRouteConstraints::new().with_prefix(PrefixSpaceConstraint::subtree(rp_pfx)),
-        RoutePolicyAction::Permit,
-    )
-    .with_nodes(vec!["spine-01".to_owned()])
-    .with_policies(vec!["RM_TO_LEAF".to_owned()])
-    .execute(&snapshot)
-    .len();
-    stages.insert(
-        "searchRoutePolicies".to_owned(),
-        round6(srp_start.elapsed().as_secs_f64()),
-    );
-    counts.insert("search_rp_rows".to_owned(), srp_rows.into());
-
-    let crp_start = Instant::now();
-    let crp_rows = CompareRoutePoliciesQuestion::new("RM_TO_LEAF", "RM_TO_LEAF_ALT")
-        .with_nodes(vec!["spine-01".to_owned()])
-        .execute(&snapshot)
-        .len();
-    stages.insert(
-        "compareRoutePolicies".to_owned(),
-        round6(crp_start.elapsed().as_secs_f64()),
-    );
-    counts.insert("compare_rp_rows".to_owned(), crp_rows.into());
-
-    let loops_start = Instant::now();
-    let loops = DetectLoopsQuestion::new()
-        .execute(&dp)
-        .map_err(|e| format!("detectLoops: {e}"))?
-        .len();
-    stages.insert(
-        "detectLoops".to_owned(),
-        round6(loops_start.elapsed().as_secs_f64()),
-    );
-    counts.insert("loops".to_owned(), loops.into());
+    rec.try_time_count("multipathConsistency", "multipath_rows", || {
+        MultipathConsistencyQuestion::new()
+            .with_max_bdd_nodes(BDD_LIMIT)
+            .execute(&dp)
+            .map(|t| t.len())
+            .map_err(|e| format!("multipathConsistency: {e}"))
+    })?;
+    record_route_policy_stages(
+        &mut rec,
+        &snapshot,
+        vec!["spine-01".to_owned()],
+        "RM_TO_LEAF",
+        "RM_TO_LEAF_ALT",
+        "10.1.0.0/16",
+    )?;
+    rec.try_time_count("detectLoops", "loops", || {
+        DetectLoopsQuestion::new()
+            .execute(&dp)
+            .map(|t| t.len())
+            .map_err(|e| format!("detectLoops: {e}"))
+    })?;
 
     let delta_dir = PathBuf::from(&meta.delta_dir);
     if delta_dir.exists() {
-        let diff_start = Instant::now();
-        let delta_loaded = snap_loader.load(&delta_dir).map_err(|e| e.to_string())?;
-        let mut forked = (*snapshot).clone();
-        for (name, dev) in delta_loaded.snapshot.devices() {
-            forked = forked.with_device(name.clone(), dev.clone());
-        }
-        let cand_dp = dp.fork_with_snapshot(&forked);
-        let diff_rows = DifferentialReachabilityQuestion::new()
-            .with_start_location(start.clone())
-            .with_headers(single_headers)
-            .execute(&dp, &cand_dp)
-            .map_err(|e| format!("differentialReachability_fork: {e}"))?
-            .len();
-        stages.insert(
-            "differentialReachability_fork".to_owned(),
-            round6(diff_start.elapsed().as_secs_f64()),
-        );
-        counts.insert("diff_reachability_rows".to_owned(), diff_rows.into());
+        let (delta_loaded, forked) = rec.try_time("differentialReachability_fork", || {
+            let delta_loaded = snap_loader.load(&delta_dir).map_err(|e| e.to_string())?;
+            let mut forked = (*snapshot).clone();
+            for (name, dev) in delta_loaded.snapshot.devices() {
+                forked = forked.with_device(name.clone(), dev.clone());
+            }
+            let cand_dp = dp.fork_with_snapshot(&forked);
+            let diff_rows = DifferentialReachabilityQuestion::new()
+                .with_start_location(start.clone())
+                .with_headers(single_headers)
+                .execute(&dp, &cand_dp)
+                .map_err(|e| format!("differentialReachability_fork: {e}"))?
+                .len();
+            Ok((delta_loaded, (forked, diff_rows)))
+        })?;
+        let (forked, diff_rows) = forked;
+        rec.count("diff_reachability_rows", diff_rows);
 
-        let cf_start = Instant::now();
-        let delta_nodes: Vec<String> = delta_loaded.snapshot.devices().keys().cloned().collect();
-        let cf_rows = CompareFiltersQuestion::new()
-            .with_nodes(delta_nodes)
-            .with_max_bdd_nodes(8_000_000)
-            .execute_differential(&forked, &snapshot)
-            .map_err(|e| format!("compareFilters_fork: {e}"))?
-            .len();
-        stages.insert(
-            "compareFilters_fork".to_owned(),
-            round6(cf_start.elapsed().as_secs_f64()),
-        );
-        counts.insert("compare_filters_rows".to_owned(), cf_rows.into());
+        rec.try_time_count("compareFilters_fork", "compare_filters_rows", || {
+            let delta_nodes: Vec<String> =
+                delta_loaded.snapshot.devices().keys().cloned().collect();
+            CompareFiltersQuestion::new()
+                .with_nodes(delta_nodes)
+                .with_max_bdd_nodes(BDD_LIMIT)
+                .execute_differential(&forked, &snapshot)
+                .map(|t| t.len())
+                .map_err(|e| format!("compareFilters_fork: {e}"))
+        })?;
     }
 
     if snapshot.devices().len() == 500 && !lazy_fibs {
-        run_concurrent_read_bench(&dp, &snapshot, &start, flow, &mut stages, &mut counts);
+        run_concurrent_read_bench(&dp, &snapshot, &start, flow, &mut rec);
     }
 
-    Ok((round6(t0.elapsed().as_secs_f64()), stages, counts))
+    Ok(rec.finish())
 }
 
 fn run_concurrent_read_bench(
     dp: &Dataplane,
-    snapshot: &hier_config_topology::NetworkSnapshot,
+    snapshot: &NetworkSnapshot,
     start: &StartLocation,
     flow: Flow,
-    stages: &mut BTreeMap<String, f64>,
-    counts: &mut BTreeMap<String, serde_json::Value>,
+    rec: &mut Recorder,
 ) {
     const TOTAL_QUERIES: usize = 1_000;
     let threads = std::thread::available_parallelism()
@@ -1065,153 +819,111 @@ fn run_concurrent_read_bench(
     let per_thread = TOTAL_QUERIES / threads;
     let conc_start = Instant::now();
     let mut latencies_us: Vec<u64> = std::thread::scope(|scope| {
-        let mut handles = Vec::with_capacity(threads);
-        for tid in 0..threads {
-            let count = if tid + 1 == threads {
-                TOTAL_QUERIES - per_thread * (threads - 1)
-            } else {
-                per_thread
-            };
-            handles.push(scope.spawn(move || {
-                let mut local = Vec::with_capacity(count);
-                for i in 0..count {
-                    let q0 = Instant::now();
-                    match (tid + i) % 3 {
-                        0 => {
-                            let _ = dp.traceroute(start, flow).len();
-                        }
-                        1 => {
-                            let _ = TestFiltersQuestion::new(flow)
-                                .with_nodes(vec!["dc-leaf-0001".to_owned()])
-                                .execute(snapshot)
-                                .len();
-                        }
-                        _ => {
-                            let _ = RoutesQuestion::new()
-                                .with_nodes(vec!["spine-01".to_owned()])
-                                .execute(dp)
-                                .len();
-                        }
-                    }
-                    local.push(u64::try_from(q0.elapsed().as_micros()).unwrap_or(u64::MAX));
-                }
-                local
-            }));
-        }
-        let mut all = Vec::with_capacity(TOTAL_QUERIES);
-        for h in handles {
-            if let Ok(mut v) = h.join() {
-                all.append(&mut v);
-            }
-        }
-        all
+        #[allow(clippy::needless_collect)]
+        let handles: Vec<_> = (0..threads)
+            .map(|tid| {
+                let count = if tid + 1 == threads {
+                    TOTAL_QUERIES - per_thread * (threads - 1)
+                } else {
+                    per_thread
+                };
+                scope.spawn(move || {
+                    (0..count)
+                        .map(|i| {
+                            let q0 = Instant::now();
+                            match (tid + i) % 3 {
+                                0 => {
+                                    let _ = dp.traceroute(start, flow).len();
+                                }
+                                1 => {
+                                    let _ = TestFiltersQuestion::new(flow)
+                                        .with_nodes(vec!["dc-leaf-0001".to_owned()])
+                                        .execute(snapshot)
+                                        .len();
+                                }
+                                _ => {
+                                    let _ = RoutesQuestion::new()
+                                        .with_nodes(vec!["spine-01".to_owned()])
+                                        .execute(dp)
+                                        .len();
+                                }
+                            }
+                            u64::try_from(q0.elapsed().as_micros()).unwrap_or(u64::MAX)
+                        })
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .filter_map(|h| h.join().ok())
+            .flatten()
+            .collect()
     });
     let elapsed = conc_start.elapsed();
-    let conc_secs = elapsed.as_secs_f64();
     latencies_us.sort_unstable();
-    let p99_idx = (latencies_us.len() * 99) / 100;
-    let p99_us = latencies_us
-        .get(p99_idx.min(latencies_us.len().saturating_sub(1)))
-        .copied()
-        .unwrap_or(0);
-    let elapsed_us = elapsed.as_micros().max(1);
-    let qps = u64::try_from((TOTAL_QUERIES as u128 * 1_000_000) / elapsed_us).unwrap_or(u64::MAX);
-    stages.insert("concurrent_1000q".to_owned(), round6(conc_secs));
-    counts.insert("concurrent_qps".to_owned(), qps.into());
-    counts.insert("concurrent_p99_us".to_owned(), p99_us.into());
-    counts.insert("concurrent_threads".to_owned(), threads.into());
+    let p99_idx = ((latencies_us.len() * 99) / 100).min(latencies_us.len().saturating_sub(1));
+    let p99_us = latencies_us.get(p99_idx).copied().unwrap_or(0);
+    let qps = u64::try_from((TOTAL_QUERIES as u128 * 1_000_000) / elapsed.as_micros().max(1))
+        .unwrap_or(u64::MAX);
+    rec.stages
+        .insert("concurrent_1000q".to_owned(), round6(elapsed.as_secs_f64()));
+    rec.count("concurrent_qps", qps);
+    rec.count("concurrent_p99_us", p99_us);
+    rec.count("concurrent_threads", threads);
 }
 
 fn mixed_dfz_prefix(k: usize) -> Result<IpPrefix, String> {
     let k32 = u32::try_from(k).unwrap_or(0);
-    // DFZ-like weighted mix of IPv4 (/8, /12, /16, /20, /22, /24, /26, /28, /30, /32)
-    // and IPv6 (/32, /48, /56, /64, /128) prefix lengths.
+    let hi = u16::try_from((k >> 16) & 0xFFFF).unwrap_or(0);
+    let lo = u16::try_from(k & 0xFFFF).unwrap_or(0);
+    let v4 = |bits: u32, len: u8| {
+        IrIpv4Prefix::new(Ipv4Addr::from_bits(bits), len)
+            .map(IpPrefix::V4)
+            .map_err(|e| e.to_string())
+    };
+    let v6 = |seg1: u16, host: u16, len: u8| {
+        IrIpv6Prefix::new(Ipv6Addr::new(0x2001, seg1, hi, lo, 0, 0, 0, host), len)
+            .map(IpPrefix::V6)
+            .map_err(|e| e.to_string())
+    };
     match k % 15 {
         0 => {
             let a = u8::try_from(11 + (k % 100)).unwrap_or(11);
-            let bits = (u32::from(a) << 24) | ((k32 & 0xFF) << 16);
-            IrIpv4Prefix::new(Ipv4Addr::from_bits(bits), 16)
-                .map(IpPrefix::V4)
-                .map_err(|e| e.to_string())
+            v4((u32::from(a) << 24) | ((k32 & 0xFF) << 16), 16)
         }
-        1 | 2 => {
-            let bits = 0x0A00_0000u32.wrapping_add(k32.wrapping_shl(12));
-            IrIpv4Prefix::new(Ipv4Addr::from_bits(bits), 20)
-                .map(IpPrefix::V4)
-                .map_err(|e| e.to_string())
-        }
-        3 | 4 => {
-            let bits = 0xAC10_0000u32.wrapping_add(k32.wrapping_shl(10));
-            IrIpv4Prefix::new(Ipv4Addr::from_bits(bits), 22)
-                .map(IpPrefix::V4)
-                .map_err(|e| e.to_string())
-        }
-        5..=8 => {
-            let bits = 0x6440_0000u32.wrapping_add(k32.wrapping_shl(8));
-            IrIpv4Prefix::new(Ipv4Addr::from_bits(bits), 24)
-                .map(IpPrefix::V4)
-                .map_err(|e| e.to_string())
-        }
-        9 => {
-            let bits = 0xC612_0000u32.wrapping_add(k32.wrapping_shl(6));
-            IrIpv4Prefix::new(Ipv4Addr::from_bits(bits), 26)
-                .map(IpPrefix::V4)
-                .map_err(|e| e.to_string())
-        }
-        10 => {
-            let bits = 0xC633_6400u32.wrapping_add(k32.wrapping_shl(4));
-            IrIpv4Prefix::new(Ipv4Addr::from_bits(bits), 28)
-                .map(IpPrefix::V4)
-                .map_err(|e| e.to_string())
-        }
-        11 => {
-            let bits = 0xCB00_7100u32.wrapping_add(k32);
-            IrIpv4Prefix::new(Ipv4Addr::from_bits(bits), 32)
-                .map(IpPrefix::V4)
-                .map_err(|e| e.to_string())
-        }
-        12 => {
-            let hi = u16::try_from((k >> 16) & 0xFFFF).unwrap_or(0);
-            let lo = u16::try_from(k & 0xFFFF).unwrap_or(0);
-            IrIpv6Prefix::new(Ipv6Addr::new(0x2001, 0x0db8, hi, lo, 0, 0, 0, 0), 48)
-                .map(IpPrefix::V6)
-                .map_err(|e| e.to_string())
-        }
-        13 => {
-            let hi = u16::try_from((k >> 16) & 0xFFFF).unwrap_or(0);
-            let lo = u16::try_from(k & 0xFFFF).unwrap_or(0);
-            IrIpv6Prefix::new(Ipv6Addr::new(0x2001, 0x0db9, hi, lo, 0, 0, 0, 0), 64)
-                .map(IpPrefix::V6)
-                .map_err(|e| e.to_string())
-        }
-        _ => {
-            let hi = u16::try_from((k >> 16) & 0xFFFF).unwrap_or(0);
-            let lo = u16::try_from(k & 0xFFFF).unwrap_or(0);
-            IrIpv6Prefix::new(Ipv6Addr::new(0x2001, 0x0dba, hi, lo, 0, 0, 0, 1), 128)
-                .map(IpPrefix::V6)
-                .map_err(|e| e.to_string())
-        }
+        1 | 2 => v4(0x0A00_0000u32.wrapping_add(k32.wrapping_shl(12)), 20),
+        3 | 4 => v4(0xAC10_0000u32.wrapping_add(k32.wrapping_shl(10)), 22),
+        5..=8 => v4(0x6440_0000u32.wrapping_add(k32.wrapping_shl(8)), 24),
+        9 => v4(0xC612_0000u32.wrapping_add(k32.wrapping_shl(6)), 26),
+        10 => v4(0xC633_6400u32.wrapping_add(k32.wrapping_shl(4)), 28),
+        11 => v4(0xCB00_7100u32.wrapping_add(k32), 32),
+        12 => v6(0x0db8, 0, 48),
+        13 => v6(0x0db9, 0, 64),
+        _ => v6(0x0dba, 1, 128),
     }
 }
 
-#[allow(clippy::too_many_lines)]
-fn run_bmp_scale_once(peers: usize, prefixes_per_peer: usize) -> Result<RunOutcome, String> {
-    let mut stages = BTreeMap::new();
-    let mut counts = BTreeMap::new();
-    let t0 = Instant::now();
+fn bmp_peer_ip(p: usize) -> IpAddr {
+    IpAddr::V4(Ipv4Addr::new(
+        198,
+        51,
+        u8::try_from(p / 250).unwrap_or(0),
+        u8::try_from((p % 250) + 1).unwrap_or(1),
+    ))
+}
 
-    let cfg = BmpStoreConfig {
+fn run_bmp_scale_once(peers: usize, prefixes_per_peer: usize) -> Result<RunOutcome, String> {
+    let mut rec = Recorder::new();
+    let mut ingestor = BmpFeedIngestor::new(BmpStoreConfig {
         max_bmp_routes: peers.saturating_mul(prefixes_per_peer).max(1),
         page_capacity: 65_536,
         allow_multipath: true,
-    };
-    let mut ingestor = BmpFeedIngestor::new(cfg);
+    });
 
-    // 25,000 realistic unique BGP path-attribute vectors (AS-path lengths 2..8, multiple communities).
     let attr_templates: Vec<BgpPathAttrs> = (0..25_000u32)
         .map(|i| {
-            let path_len = 2 + (i % 7) as usize;
-            let as_path: Vec<u32> = (0..path_len)
+            let as_path: Vec<u32> = (0..(2 + (i % 7) as usize))
                 .map(|hop| 65_000 + ((i + u32::try_from(hop).unwrap_or(0) * 17) % 5000))
                 .collect();
             let communities = vec![
@@ -1237,94 +949,61 @@ fn run_bmp_scale_once(peers: usize, prefixes_per_peer: usize) -> Result<RunOutco
         })
         .collect();
 
-    let ingest_start = Instant::now();
-    for p in 0..peers {
-        let peer_ip = IpAddr::V4(Ipv4Addr::new(
-            198,
-            51,
-            u8::try_from(p / 250).unwrap_or(0),
-            u8::try_from((p % 250) + 1).unwrap_or(1),
-        ));
-        for k in 0..prefixes_per_peer {
-            let prefix = mixed_dfz_prefix(k)?;
-            let attrs = &attr_templates[(p * 997 + k) % attr_templates.len()];
-            ingestor
-                .ingest(peer_ip, prefix, attrs.clone())
-                .map_err(|e| e.to_string())?;
+    rec.try_time("bmp_ingest", || {
+        for p in 0..peers {
+            let peer_ip = bmp_peer_ip(p);
+            for k in 0..prefixes_per_peer {
+                let prefix = mixed_dfz_prefix(k)?;
+                let attrs = &attr_templates[(p * 997 + k) % attr_templates.len()];
+                ingestor
+                    .ingest(peer_ip, prefix, attrs.clone())
+                    .map_err(|e| e.to_string())?;
+            }
         }
-    }
-    ingestor.flush();
-    stages.insert(
-        "bmp_ingest".to_owned(),
-        round6(ingest_start.elapsed().as_secs_f64()),
-    );
+        ingestor.flush();
+        Ok(())
+    })?;
 
-    // Exercise 1,000 Adj-RIB-In lookups across peers and mixed prefix lengths.
-    let query_start = Instant::now();
-    let mut query_hits = 0usize;
-    for q in 0..1_000usize {
-        let p = q % peers;
-        let peer_ip = IpAddr::V4(Ipv4Addr::new(
-            198,
-            51,
-            u8::try_from(p / 250).unwrap_or(0),
-            u8::try_from((p % 250) + 1).unwrap_or(1),
-        ));
-        let prefix = mixed_dfz_prefix((q * 97) % prefixes_per_peer)?;
-        if ingestor.lookup_peer_adj_rib_in(peer_ip, prefix).is_some() {
-            query_hits += 1;
+    let query_hits = rec.try_time("bmp_adj_rib_in_queries", || {
+        let mut hits = 0usize;
+        for q in 0..1_000usize {
+            let prefix = mixed_dfz_prefix((q * 97) % prefixes_per_peer)?;
+            if ingestor
+                .lookup_peer_adj_rib_in(bmp_peer_ip(q % peers), prefix)
+                .is_some()
+            {
+                hits += 1;
+            }
         }
-    }
-    stages.insert(
-        "bmp_adj_rib_in_queries".to_owned(),
-        round6(query_start.elapsed().as_secs_f64()),
-    );
+        Ok(hits)
+    })?;
 
-    // Exercise BmpOracleDiff::compare against a 5,000-prefix modeled Loc-RIB slice.
-    let diff_start = Instant::now();
-    let live_rib = ingestor.to_bgp_loc_rib();
-    let modeled_slice: BTreeMap<IpPrefix, _> = live_rib
-        .iter()
-        .take(5_000)
-        .map(|(&k, v)| (k, v.clone()))
-        .collect();
-    let oracle_diff = BmpOracleDiff::compare(&modeled_slice, &live_rib);
-    stages.insert(
-        "bmp_oracle_diff".to_owned(),
-        round6(diff_start.elapsed().as_secs_f64()),
-    );
+    let oracle_diff = rec.time("bmp_oracle_diff", || {
+        let live_rib = ingestor.to_bgp_loc_rib();
+        let modeled_slice: BTreeMap<IpPrefix, _> = live_rib
+            .iter()
+            .take(5_000)
+            .map(|(&k, v)| (k, v.clone()))
+            .collect();
+        BmpOracleDiff::compare(&modeled_slice, &live_rib)
+    });
 
     let stats = ingestor.memory_stats();
-    counts.insert("bmp_routes".to_owned(), stats.total_bmp_routes.into());
-    counts.insert("unique_prefixes".to_owned(), stats.unique_prefixes.into());
-    counts.insert(
-        "unique_path_attrs".to_owned(),
-        stats.unique_path_attrs.into(),
-    );
-    counts.insert(
-        "packed_route_bytes".to_owned(),
-        stats.packed_route_bytes.into(),
-    );
-    counts.insert("arena_bytes".to_owned(), stats.arena_bytes.into());
-    counts.insert("adj_rib_in_bytes".to_owned(), stats.adj_rib_in_bytes.into());
-    counts.insert("bmp_query_hits".to_owned(), query_hits.into());
-    counts.insert(
-        "oracle_matched_prefixes".to_owned(),
-        oracle_diff.matched_prefixes.into(),
-    );
+    rec.count("bmp_routes", stats.total_bmp_routes);
+    rec.count("unique_prefixes", stats.unique_prefixes);
+    rec.count("unique_path_attrs", stats.unique_path_attrs);
+    rec.count("packed_route_bytes", stats.packed_route_bytes);
+    rec.count("arena_bytes", stats.arena_bytes);
+    rec.count("adj_rib_in_bytes", stats.adj_rib_in_bytes);
+    rec.count("bmp_query_hits", query_hits);
+    rec.count("oracle_matched_prefixes", oracle_diff.matched_prefixes);
 
-    Ok((round6(t0.elapsed().as_secs_f64()), stages, counts))
+    Ok(rec.finish())
 }
 
-#[allow(clippy::too_many_lines)]
 fn run_acl_scale_once() -> Result<RunOutcome, String> {
-    let mut stages = BTreeMap::new();
-    let mut counts = BTreeMap::new();
-    let t0 = Instant::now();
-
-    let templates = 100usize;
-    let lines_per_acl = 5_000usize;
-    let total_bindings = 50_000usize;
+    let mut rec = Recorder::new();
+    let (templates, lines_per_acl, total_bindings) = (100usize, 5_000usize, 50_000usize);
     let mut store = AclStore::new();
     let mut unique_templates = Vec::with_capacity(templates);
     for t in 0..templates {
@@ -1340,31 +1019,16 @@ fn run_acl_scale_once() -> Result<RunOutcome, String> {
                 32,
             )
             .map_err(|e| e.to_string())?;
-            lines.push(AclLine {
-                name: None,
-                sequence: Some(u32::try_from((i + 1) * 10).unwrap_or(10)),
-                action: if i % 5 == 0 {
-                    AclAction::Deny
-                } else {
-                    AclAction::Permit
-                },
-                protocol: IpProtocol::Tcp,
-                src_prefix: Some(src),
-                dst_prefix: None,
-                src_ports: Vec::new(),
-                dst_ports: vec![IrPortRange::single(443)],
-                tcp_flags: None,
-                icmp_type: None,
-                icmp_code: None,
-                log: false,
-                src_object_group: None,
-                dst_object_group: None,
-                service_object_group: None,
-                dscps: Vec::new(),
-                ttl: None,
-                tracked: false,
-                interface_match: None,
+            let mut line = AclLine::new(if i % 5 == 0 {
+                AclAction::Deny
+            } else {
+                AclAction::Permit
             });
+            line.sequence = Some(u32::try_from((i + 1) * 10).unwrap_or(10));
+            line.protocol = IpProtocol::Tcp;
+            line.src_prefix = Some(src);
+            line.dst_ports = vec![IrPortRange::single(443)];
+            lines.push(line);
         }
         unique_templates.push(IpAccessList {
             name: format!("ENT_TMPL_{t:03}"),
@@ -1372,183 +1036,115 @@ fn run_acl_scale_once() -> Result<RunOutcome, String> {
         });
     }
 
-    let intern_start = Instant::now();
-    let mut bindings = Vec::with_capacity(total_bindings);
-    for b in 0..total_bindings {
-        let tmpl = &unique_templates[b % templates];
-        bindings.push(store.intern_ipv4(tmpl));
-    }
-    stages.insert(
-        "acl_intern_250m_lines".to_owned(),
-        round6(intern_start.elapsed().as_secs_f64()),
-    );
-    counts.insert(
-        "deployed_acl_lines".to_owned(),
-        (total_bindings * lines_per_acl).into(),
-    );
-    counts.insert("unique_acls".to_owned(), store.unique_count().into());
-    counts.insert(
-        "interned_acl_bytes".to_owned(),
-        store.total_interned_bytes().into(),
-    );
+    let bindings = rec.time("acl_intern_250m_lines", || {
+        (0..total_bindings)
+            .map(|b| store.intern_ipv4(&unique_templates[b % templates]))
+            .collect::<Vec<_>>()
+    });
+    rec.count("deployed_acl_lines", total_bindings * lines_per_acl);
+    rec.count("unique_acls", store.unique_count());
+    rec.count("interned_acl_bytes", store.total_interned_bytes());
     drop(bindings);
 
     let mut cfg = NeutralConfig::default();
-    let mut src_og = NetworkObjectGroup {
-        name: "SRC_1K".to_owned(),
-        prefixes: Vec::with_capacity(1_000),
-        ipv6_prefixes: Vec::new(),
-        fqdns: Vec::new(),
-        nested_groups: Vec::new(),
+    let build_og = |name: &str, base: u32| -> Result<NetworkObjectGroup, String> {
+        let prefixes = (0..1_000u32)
+            .map(|i| {
+                IrIpv4Prefix::new(Ipv4Addr::from_bits(base + (i << 8)), 24)
+                    .map_err(|e| e.to_string())
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(NetworkObjectGroup {
+            name: name.to_owned(),
+            prefixes,
+            ipv6_prefixes: Vec::new(),
+            fqdns: Vec::new(),
+            nested_groups: Vec::new(),
+        })
     };
-    let mut dst_og = NetworkObjectGroup {
-        name: "DST_1K".to_owned(),
-        prefixes: Vec::with_capacity(1_000),
-        ipv6_prefixes: Vec::new(),
-        fqdns: Vec::new(),
-        nested_groups: Vec::new(),
-    };
-    for i in 0..1_000u32 {
-        src_og.prefixes.push(
-            IrIpv4Prefix::new(Ipv4Addr::from_bits(0x0A01_0000 + (i << 8)), 24)
-                .map_err(|e| e.to_string())?,
-        );
-        dst_og.prefixes.push(
-            IrIpv4Prefix::new(Ipv4Addr::from_bits(0xAC10_0000 + (i << 8)), 24)
-                .map_err(|e| e.to_string())?,
-        );
-    }
-    let mut service_group = ServiceObjectGroup {
+    let src_og = build_og("SRC_1K", 0x0A01_0000)?;
+    let dst_og = build_og("DST_1K", 0xAC10_0000)?;
+    let service_group = ServiceObjectGroup {
         name: "SVC_100".to_owned(),
-        entries: Vec::with_capacity(100),
+        entries: (0..100u16)
+            .map(|p| ServiceObjectEntry {
+                protocol: IpProtocol::Tcp,
+                src_ports: Vec::new(),
+                dst_ports: vec![IrPortRange::single(8000 + p)],
+                icmp_type: None,
+                icmp_code: None,
+            })
+            .collect(),
         nested_groups: Vec::new(),
     };
-    for p in 0..100u16 {
-        service_group.entries.push(ServiceObjectEntry {
-            protocol: IpProtocol::Tcp,
-            src_ports: Vec::new(),
-            dst_ports: vec![IrPortRange::single(8000 + p)],
-            icmp_type: None,
-            icmp_code: None,
-        });
-    }
-    cfg.security_mut()
-        .network_object_groups
+    let sec = cfg.security_mut();
+    sec.network_object_groups
         .insert(src_og.name.clone(), src_og.into());
-    cfg.security_mut()
-        .network_object_groups
+    sec.network_object_groups
         .insert(dst_og.name.clone(), dst_og.into());
-    cfg.security_mut()
-        .service_object_groups
+    sec.service_object_groups
         .insert(service_group.name.clone(), service_group.into());
 
+    let mut og_line = AclLine::new(AclAction::Permit);
+    og_line.sequence = Some(10);
+    og_line.src_object_group = Some("SRC_1K".to_owned());
+    og_line.dst_object_group = Some("DST_1K".to_owned());
+    og_line.service_object_group = Some("SVC_100".to_owned());
     let og_acl = IpAccessList {
         name: "OG_100M".to_owned(),
-        lines: vec![AclLine {
-            name: None,
-            sequence: Some(10),
-            action: AclAction::Permit,
-            protocol: IpProtocol::Any,
-            src_prefix: None,
-            dst_prefix: None,
-            src_ports: Vec::new(),
-            dst_ports: Vec::new(),
-            tcp_flags: None,
-            icmp_type: None,
-            icmp_code: None,
-            log: false,
-            src_object_group: Some("SRC_1K".to_owned()),
-            dst_object_group: Some("DST_1K".to_owned()),
-            service_object_group: Some("SVC_100".to_owned()),
-            dscps: Vec::new(),
-            ttl: None,
-            tracked: false,
-            interface_match: None,
-        }],
+        lines: vec![og_line],
     };
-    let og_start = Instant::now();
-    let mut fdd = FddArena::new();
-    let compiled = fdd.compile_ipv4_acl_with_config(&cfg, &og_acl);
-    stages.insert(
-        "og_100m_fdd_compile".to_owned(),
-        round6(og_start.elapsed().as_secs_f64()),
-    );
-    counts.insert(
-        "og_100m_permit_non_empty".to_owned(),
-        (!compiled.permit.is_false()).into(),
-    );
 
-    Ok((round6(t0.elapsed().as_secs_f64()), stages, counts))
+    let permit_non_empty = rec.time("og_100m_fdd_compile", || {
+        let mut fdd = FddArena::new();
+        !fdd.compile_ipv4_acl_with_config(&cfg, &og_acl)
+            .permit
+            .is_false()
+    });
+    rec.count("og_100m_permit_non_empty", permit_non_empty);
+
+    Ok(rec.finish())
 }
 
-fn run_lazy_tier0_once(
-    dir: &Path,
-) -> Result<
-    (
-        f64,
-        BTreeMap<String, f64>,
-        BTreeMap<String, serde_json::Value>,
-    ),
-    String,
-> {
-    let mut stages = BTreeMap::new();
-    let mut counts = BTreeMap::new();
-    let t0 = Instant::now();
-
-    let t = Instant::now();
-    let mut lazy = hier_config_questions::LazySnapshot::from_dir(dir)
-        .map_err(|err| format!("lazy from_dir failed: {err}"))?;
-    stages.insert("lazy_init".to_string(), round6(t.elapsed().as_secs_f64()));
-
+fn run_lazy_tier0_once(dir: &Path) -> Result<RunOutcome, String> {
+    let mut rec = Recorder::new();
+    let mut lazy = rec.try_time("lazy_init", || {
+        hier_config_questions::LazySnapshot::from_dir(dir)
+            .map_err(|err| format!("lazy from_dir failed: {err}"))
+    })?;
     let target = lazy
         .device_names()
         .into_iter()
         .next()
         .ok_or_else(|| format!("no devices found in {}", dir.display()))?;
 
-    let t = Instant::now();
-    let flr = lazy
-        .filter_line_reachability(std::slice::from_ref(&target))
-        .map_err(|err| format!("lazy flr failed: {err}"))?;
-    stages.insert(
-        "lazy_tier0_flr".to_string(),
-        round6(t.elapsed().as_secs_f64()),
-    );
-
-    let t = Instant::now();
-    let def = lazy
-        .defined_structures(std::slice::from_ref(&target))
-        .map_err(|err| format!("lazy defined_structures failed: {err}"))?;
-    stages.insert(
-        "lazy_tier0_defined".to_string(),
-        round6(t.elapsed().as_secs_f64()),
-    );
+    let flr = rec.try_time("lazy_tier0_flr", || {
+        lazy.filter_line_reachability(std::slice::from_ref(&target))
+            .map_err(|err| format!("lazy flr failed: {err}"))
+    })?;
+    let def = rec.try_time("lazy_tier0_defined", || {
+        lazy.defined_structures(std::slice::from_ref(&target))
+            .map_err(|err| format!("lazy defined_structures failed: {err}"))
+    })?;
 
     let stats = lazy.stats();
-    counts.insert(
-        "total_devices".to_string(),
-        serde_json::json!(stats.total_devices),
-    );
-    counts.insert(
-        "hydrated_devices".to_string(),
-        serde_json::json!(stats.hydrated_devices),
-    );
-    counts.insert(
-        "blobs_read".to_string(),
-        serde_json::json!(stats.blobs_read),
-    );
-    counts.insert(
-        "dataplane_builds".to_string(),
-        serde_json::json!(stats.dataplane_builds),
-    );
-    counts.insert("flr_rows".to_string(), serde_json::json!(flr.rows().len()));
-    counts.insert(
-        "defined_rows".to_string(),
-        serde_json::json!(def.rows().len()),
-    );
-    counts.insert("target_device".to_string(), serde_json::json!(target));
+    rec.count("total_devices", stats.total_devices);
+    rec.count("hydrated_devices", stats.hydrated_devices);
+    rec.count("blobs_read", stats.blobs_read);
+    rec.count("dataplane_builds", stats.dataplane_builds);
+    rec.count("flr_rows", flr.rows().len());
+    rec.count("defined_rows", def.rows().len());
+    rec.count("target_device", target);
 
-    Ok((round6(t0.elapsed().as_secs_f64()), stages, counts))
+    Ok(rec.finish())
+}
+
+fn parse_pos_usize(args: &mut impl Iterator<Item = String>, dest: &mut usize) {
+    if let Some(val) = args.next()
+        && let Ok(n) = val.parse::<usize>()
+    {
+        *dest = n.max(1);
+    }
 }
 
 fn main() -> ExitCode {
@@ -1567,36 +1163,16 @@ fn main() -> ExitCode {
     let mut args = env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
-            "--iterations" => {
-                if let Some(val) = args.next()
-                    && let Ok(n) = val.parse::<usize>()
-                {
-                    iterations = n.max(1);
-                }
-            }
+            "--iterations" => parse_pos_usize(&mut args, &mut iterations),
             "--heavy" => heavy = true,
             "--archetype" => archetype = true,
             "--bmp-scale" => bmp_scale = true,
             "--acl-scale" => acl_scale = true,
             "--lazy-fibs" => lazy_fibs = true,
             "--lazy-tier0" => lazy_tier0 = true,
-            "--stop-after" => {
-                stop_after = args.next();
-            }
-            "--bmp-peers" => {
-                if let Some(val) = args.next()
-                    && let Ok(n) = val.parse::<usize>()
-                {
-                    bmp_peers = n.max(1);
-                }
-            }
-            "--bmp-prefixes" => {
-                if let Some(val) = args.next()
-                    && let Ok(n) = val.parse::<usize>()
-                {
-                    bmp_prefixes = n.max(1);
-                }
-            }
+            "--stop-after" => stop_after = args.next(),
+            "--bmp-peers" => parse_pos_usize(&mut args, &mut bmp_peers),
+            "--bmp-prefixes" => parse_pos_usize(&mut args, &mut bmp_prefixes),
             other => dir = PathBuf::from(other),
         }
     }
@@ -1629,11 +1205,13 @@ fn main() -> ExitCode {
     let (warm_p50_total_s, warm_p50_stages_s) = if runs.len() > 1 {
         let warm = &runs[1..];
         let total = round6(median(warm.iter().map(|r| r.0).collect()));
-        let mut stage_meds = BTreeMap::new();
-        for key in cold_stages_s.keys() {
-            let vals: Vec<f64> = warm.iter().filter_map(|r| r.1.get(key).copied()).collect();
-            stage_meds.insert(key.clone(), round6(median(vals)));
-        }
+        let stage_meds = cold_stages_s
+            .keys()
+            .map(|key| {
+                let vals: Vec<f64> = warm.iter().filter_map(|r| r.1.get(key).copied()).collect();
+                (key.clone(), round6(median(vals)))
+            })
+            .collect();
         (Some(total), Some(stage_meds))
     } else {
         (None, None)
