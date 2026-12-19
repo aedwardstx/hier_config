@@ -87,52 +87,25 @@ impl StudioQuery {
 
     /// Encodes this query state into a deterministic URL query string (without leading `?`).
     pub fn to_query_string(&self) -> String {
-        let mut pairs: Vec<(&str, String)> = Vec::new();
-        if let Some(v) = &self.snapshot {
-            pairs.push(("snapshot", v.clone()));
-        }
-        if let Some(v) = &self.tab {
-            pairs.push(("tab", v.clone()));
-        }
-        if let Some(v) = &self.device {
-            pairs.push(("device", v.clone()));
-        }
-        if let Some(v) = &self.domain {
-            pairs.push(("domain", v.clone()));
-        }
-        if let Some(v) = &self.translate_to {
-            pairs.push(("translate_to", v.clone()));
-        }
-        if let Some(v) = &self.question {
-            pairs.push(("question", v.clone()));
-        }
-        if let Some(v) = &self.node_filter {
-            pairs.push(("node_filter", v.clone()));
-        }
-        if let Some(v) = &self.lens {
-            pairs.push(("lens", v.clone()));
-        }
-        if let Some(v) = self.fold {
-            pairs.push(("fold", v.to_string()));
-        }
-        if let Some(v) = &self.expand_cohort {
-            pairs.push(("expand_cohort", v.clone()));
-        }
-        if let Some(v) = &self.coi {
-            pairs.push(("coi", v.clone()));
-        }
-        if let Some(v) = self.coi_hops {
-            pairs.push(("coi_hops", v.to_string()));
-        }
-        if let Some(v) = self.page {
-            pairs.push(("page", v.to_string()));
-        }
-        if let Some(v) = &self.device_q {
-            pairs.push(("device_q", v.clone()));
-        }
-        pairs
+        let fields: [(&str, Option<String>); 14] = [
+            ("snapshot", self.snapshot.clone()),
+            ("tab", self.tab.clone()),
+            ("device", self.device.clone()),
+            ("domain", self.domain.clone()),
+            ("translate_to", self.translate_to.clone()),
+            ("question", self.question.clone()),
+            ("node_filter", self.node_filter.clone()),
+            ("lens", self.lens.clone()),
+            ("fold", self.fold.map(|v| v.to_string())),
+            ("expand_cohort", self.expand_cohort.clone()),
+            ("coi", self.coi.clone()),
+            ("coi_hops", self.coi_hops.map(|v| v.to_string())),
+            ("page", self.page.map(|v| v.to_string())),
+            ("device_q", self.device_q.clone()),
+        ];
+        fields
             .into_iter()
-            .map(|(k, v)| format!("{k}={}", url_encode(&v)))
+            .filter_map(|(k, v)| v.map(|val| format!("{k}={}", url_encode(&val))))
             .collect::<Vec<_>>()
             .join("&")
     }
