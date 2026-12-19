@@ -7,66 +7,10 @@
 //! 2. `render_tree(Strict)` round-trips both `model` and `residual` losslessly
 //! 3. `emit(lower(emit(model))) == emit(model)` (idempotent second emit)
 
-use hier_config_codecs::{codec_for_platform, lower_tree, lower_tree_model_only_ref, render_tree};
-use hier_config_core::{Platform, Tree};
-use hier_config_ir::{Ipv6Prefix, NeutralDeviceConfig, RenderMode, SwitchportMode};
-
-fn tree_lines(tree: &Tree) -> Vec<String> {
-    tree.lines(tree.root, false)
-}
-
-fn assert_all_reversibility_invariants(platform: Platform, raw_cfg: &str) -> NeutralDeviceConfig {
-    let codec = codec_for_platform(platform).expect("codec for platform");
-    let tree = Tree::from_str(platform, raw_cfg).expect("parse vendor config");
-    let lowered = lower_tree(&tree).expect("lower vendor config");
-
-    // 1. Model-only reversibility: lower(emit(model)) == model.
-    let emitted = codec
-        .emit(&lowered.neutral, lowered.vendor_ext.as_deref())
-        .expect("emit model");
-    let re_lowered_model = lower_tree_model_only_ref(&emitted).expect("re-lower emitted model");
-    assert_eq!(
-        re_lowered_model.neutral,
-        lowered.neutral,
-        "{platform:?}: lower(emit(model)) != model\n--- emitted ---\n{}",
-        tree_lines(&emitted).join("\n")
-    );
-
-    // 2. Full lossless Strict round-trip (model + residual).
-    let rendered =
-        render_tree(&lowered, platform, RenderMode::Strict).expect("render strict same-vendor");
-    assert!(
-        rendered.dropped_residual.is_none(),
-        "{platform:?}: unexpected dropped residual in Strict mode"
-    );
-    let round_tripped = lower_tree(&rendered.tree).expect("re-lower strict render");
-    assert_eq!(
-        round_tripped.neutral,
-        lowered.neutral,
-        "{platform:?}: strict round-trip mutated model\n--- rendered ---\n{}",
-        tree_lines(&rendered.tree).join("\n")
-    );
-    assert_eq!(
-        tree_lines(&round_tripped.residual.tree),
-        tree_lines(&lowered.residual.tree),
-        "{platform:?}: strict round-trip mutated residual"
-    );
-
-    // 3. Idempotent second emit: emit(lower(emit(model))) == emit(model).
-    let second_emit = codec
-        .emit(
-            &re_lowered_model.neutral,
-            re_lowered_model.vendor_ext.as_deref(),
-        )
-        .expect("second emit");
-    assert_eq!(
-        tree_lines(&second_emit),
-        tree_lines(&emitted),
-        "{platform:?}: emit is not idempotent"
-    );
-
-    lowered
-}
+use crate::common::{assert_full_reversibility as assert_all_reversibility_invariants, tree_lines};
+use hier_config_codecs::codec_for_platform;
+use hier_config_core::Platform;
+use hier_config_ir::{Ipv6Prefix, SwitchportMode};
 
 // ============================================================================
 // 1. Aruba AOS-CX: MC-LAG, LACP rate, trunk native tag, trunk allowed all,

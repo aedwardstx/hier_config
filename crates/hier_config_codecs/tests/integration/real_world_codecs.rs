@@ -3,55 +3,14 @@
 //!
 //! All IPv4/IPv6 addresses use RFC 5737 / RFC 3849 documentation ranges.
 
-use hier_config_codecs::{
-    codec_for_platform, detect_platform_override, lower_tree, preprocess_config_text, render_tree,
-};
+use crate::common::{assert_contains_all, assert_lossless_roundtrip, ip4, tree_lines, v4_pfx};
+use hier_config_codecs::{detect_platform_override, preprocess_config_text};
 use hier_config_core::{Platform, Tree};
 use hier_config_ir::{
-    AclAction, DEFAULT_VRF, FhrpProtocol, IpPrefix, Ipv4Prefix, NeutralDeviceConfig, RenderMode,
-    StaticRouteNextHop, StpMode, SwitchportMode,
+    AclAction, DEFAULT_VRF, FhrpProtocol, IpPrefix, StaticRouteNextHop, StpMode, SwitchportMode,
 };
-use std::net::{IpAddr, Ipv4Addr};
 
-fn assert_lossless_roundtrip(platform: Platform, raw: &str) -> NeutralDeviceConfig {
-    let source = Tree::from_str(platform, raw).expect("parse source config");
-    let codec = codec_for_platform(platform).expect("registered codec");
-    let canonical = codec.canonicalize_tree(&source).expect("canonicalize tree");
-    let lowered = lower_tree(&source).expect("lower tree");
-    let rendered =
-        render_tree(&lowered, platform, RenderMode::Strict).expect("same-vendor strict render");
-    assert!(rendered.dropped_residual.is_none());
-
-    let forward_diff = canonical
-        .config_to_get_to(&rendered.tree)
-        .expect("forward diff");
-    assert!(
-        forward_diff.is_empty(),
-        "expected empty canonical -> rendered diff for {platform:?}, got:\n{:?}\n--- canonical ---\n{:?}\n--- rendered ---\n{:?}",
-        forward_diff.lines(forward_diff.root, false),
-        canonical.lines(canonical.root, false),
-        rendered.tree.lines(rendered.tree.root, false),
-    );
-
-    let reverse_diff = rendered
-        .tree
-        .config_to_get_to(&canonical)
-        .expect("reverse diff");
-    assert!(
-        reverse_diff.is_empty(),
-        "expected empty rendered -> canonical diff for {platform:?}, got:\n{:?}",
-        reverse_diff.lines(reverse_diff.root, false),
-    );
-
-    let relowered = lower_tree(&rendered.tree).expect("re-lower rendered tree");
-    assert_eq!(relowered.neutral, lowered.neutral);
-
-    lowered
-}
-
-// ---------------------------------------------------------------------------
 // Rec #4: Tolerant Preprocessor + IOS-XR Platform Detection
-// ---------------------------------------------------------------------------
 
 #[test]
 fn preprocess_nxos_merges_duplicate_vsan_database_and_snmp_traps() {
@@ -71,7 +30,7 @@ vsan database
     let cleaned = preprocess_config_text(Platform::CiscoNxos, raw);
     let tree = Tree::from_str(Platform::CiscoNxos, &cleaned)
         .expect("preprocessed NX-OS config must parse without DuplicateChild");
-    let lines = tree.lines(tree.root, false);
+    let lines = tree_lines(&tree);
 
     assert_eq!(
         lines
@@ -107,14 +66,19 @@ interface GigabitEthernet0/1
 ";
 
     let cleaned = preprocess_config_text(Platform::CiscoIos, raw);
-    assert!(cleaned.contains("*:redacted secret-line #1"));
-    assert!(cleaned.contains("*:redacted secret-line #2"));
-    assert!(cleaned.contains("<REDACTED> #1"));
-    assert!(cleaned.contains("<REDACTED> #2"));
+    assert_contains_all(
+        &cleaned,
+        &[
+            "*:redacted secret-line #1",
+            "*:redacted secret-line #2",
+            "<REDACTED> #1",
+            "<REDACTED> #2",
+        ],
+    );
 
     let tree = Tree::from_str(Platform::CiscoIos, &cleaned)
         .expect("preprocessed IOS config must parse without DuplicateChild");
-    let lines = tree.lines(tree.root, false);
+    let lines = tree_lines(&tree);
     assert_eq!(
         lines
             .iter()
@@ -137,7 +101,7 @@ Disconnect immediately if unauthorized.";
 
     let tree = Tree::from_str(Platform::CiscoIos, &cleaned)
         .expect("preprocessed config with closed banner must parse");
-    let lines = tree.lines(tree.root, false);
+    let lines = tree_lines(&tree);
     assert!(lines.iter().any(|l| l.starts_with("banner motd")));
 }
 
@@ -202,7 +166,7 @@ interface fc1/1
     let cleaned = preprocess_config_text(Platform::CiscoNxos, raw);
     let tree = Tree::from_str(Platform::CiscoNxos, &cleaned)
         .expect("preprocessed NX-OS config with duplicate interface fc1/1 must parse");
-    let lines = tree.lines(tree.root, false);
+    let lines = tree_lines(&tree);
 
     assert_eq!(
         lines
@@ -240,10 +204,15 @@ crypto pki certificate chain LAB-TP
 ";
 
     let cleaned = preprocess_config_text(Platform::CiscoIos, raw);
-    assert!(cleaned.contains("  *:redacted quit #1"));
-    assert!(cleaned.contains("  *:redacted quit #2"));
-    assert!(cleaned.contains("  scrub:redacted quit #1"));
-    assert!(cleaned.contains("  scrub:redacted quit #2"));
+    assert_contains_all(
+        &cleaned,
+        &[
+            "  *:redacted quit #1",
+            "  *:redacted quit #2",
+            "  scrub:redacted quit #1",
+            "  scrub:redacted quit #2",
+        ],
+    );
 
     Tree::from_str(Platform::CiscoIos, &cleaned)
         .expect("preprocessed config with indented redaction placeholders must parse");
@@ -264,7 +233,7 @@ end-set
     let cleaned = preprocess_config_text(Platform::CiscoXr, raw);
     let tree = Tree::from_str(Platform::CiscoXr, &cleaned)
         .expect("preprocessed IOS-XR config with duplicate prefix-set entries must parse");
-    let lines = tree.lines(tree.root, false);
+    let lines = tree_lines(&tree);
 
     assert_eq!(
         lines.iter().filter(|l| l.trim() == "192.0.2.0/24,").count(),
@@ -275,9 +244,7 @@ end-set
     assert!(cleaned.contains("end-set"));
 }
 
-// ---------------------------------------------------------------------------
 // Rec #5a: Cisco NX-OS Codec Upgrades
-// ---------------------------------------------------------------------------
 
 #[test]
 fn nxos_prefix_list_and_community_list_roundtrip() {
@@ -292,11 +259,7 @@ ip community-list expanded REGEX_COMM seq 10 permit 65001:.*
     let lowered = assert_lossless_roundtrip(Platform::CiscoNxos, raw);
     let model = &lowered.neutral;
 
-    let pl = model
-        .policy
-        .prefix_lists
-        .get("EDGE_OUT")
-        .expect("EDGE_OUT prefix-list");
+    let pl = &model.policy.prefix_lists["EDGE_OUT"];
     assert_eq!(pl.entries.len(), 2);
     assert_eq!(pl.entries[0].sequence, Some(10));
     assert_eq!(pl.entries[0].action, AclAction::Permit);
@@ -304,22 +267,14 @@ ip community-list expanded REGEX_COMM seq 10 permit 65001:.*
     assert_eq!(pl.entries[0].max_prefix_len, Some(28));
     assert_eq!(pl.entries[1].action, AclAction::Deny);
 
-    let std_cl = model
-        .policy
-        .community_lists
-        .get("CUST_COMM")
-        .expect("CUST_COMM community-list");
+    let std_cl = &model.policy.community_lists["CUST_COMM"];
     assert!(!std_cl.expanded);
     assert_eq!(
         std_cl.entries[0].communities,
         vec!["65001:100".to_string(), "65001:200".to_string()]
     );
 
-    let exp_cl = model
-        .policy
-        .community_lists
-        .get("REGEX_COMM")
-        .expect("REGEX_COMM community-list");
+    let exp_cl = &model.policy.community_lists["REGEX_COMM"];
     assert!(exp_cl.expanded);
     assert_eq!(exp_cl.entries[0].communities, vec!["65001:.*".to_string()]);
 }
@@ -351,7 +306,7 @@ ip route 203.0.113.0/24 Null0 200
     assert_eq!(
         model.routing.static_routes[0].next_hop,
         StaticRouteNextHop::Ip {
-            address: IpAddr::V4(Ipv4Addr::new(192, 0, 2, 254))
+            address: ip4(192, 0, 2, 254)
         }
     );
     assert_eq!(
@@ -360,19 +315,17 @@ ip route 203.0.113.0/24 Null0 200
     );
     assert_eq!(model.routing.static_routes[1].admin_distance, Some(200));
 
-    let svi = model.interfaces.get("Vlan100").expect("Vlan100 interface");
+    let svi = &model.interfaces["Vlan100"];
     assert_eq!(svi.fhrp_groups().len(), 1);
     let hsrp = svi.fhrp_groups()[0];
     assert_eq!(hsrp.protocol, FhrpProtocol::Hsrp);
     assert_eq!(hsrp.group_id, 100);
-    assert_eq!(hsrp.virtual_ip, IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)));
+    assert_eq!(hsrp.virtual_ip, ip4(192, 0, 2, 1));
     assert_eq!(hsrp.priority, 110);
     assert!(hsrp.preempt);
 }
 
-// ---------------------------------------------------------------------------
 // Rec #5b: Arista EOS Codec Upgrades
-// ---------------------------------------------------------------------------
 
 #[test]
 fn eos_evpn_vlan_anycast_gateway_vrf_route_and_community_list_roundtrip() {
@@ -420,12 +373,9 @@ ip route vrf TENANT_A 203.0.113.0/24 192.0.2.254
     assert!(vni.export_rts.contains("65001:10100"));
 
     // Anycast gateway `ip address virtual`
-    let svi = model.interfaces.get("Vlan100").expect("Vlan100 SVI");
+    let svi = &model.interfaces["Vlan100"];
     assert_eq!(svi.vrf(), Some("TENANT_A"));
-    assert_eq!(
-        svi.ipv4_addresses(),
-        vec!["192.0.2.1/24".parse::<Ipv4Prefix>().expect("prefix")]
-    );
+    assert_eq!(svi.ipv4_addresses(), vec![v4_pfx("192.0.2.1/24")]);
 
     // VRF-scoped static route
     assert_eq!(model.routing.static_routes.len(), 1);
@@ -436,24 +386,14 @@ ip route vrf TENANT_A 203.0.113.0/24 192.0.2.254
     );
 
     // Community lists
-    let cl = model
-        .policy
-        .community_lists
-        .get("TRANSIT_IN")
-        .expect("TRANSIT_IN community-list");
+    let cl = &model.policy.community_lists["TRANSIT_IN"];
     assert!(!cl.expanded);
     assert_eq!(cl.entries[0].communities, vec!["65001:100".to_string()]);
-    let exp = model
-        .policy
-        .community_lists
-        .get("AS_MATCH")
-        .expect("AS_MATCH community-list");
+    let exp = &model.policy.community_lists["AS_MATCH"];
     assert!(exp.expanded);
 }
 
-// ---------------------------------------------------------------------------
 // Rec #5c: Aruba AOS-CX Codec Upgrades
-// ---------------------------------------------------------------------------
 
 #[test]
 fn aoscx_vsx_vlans_and_stp_roundtrip() {
@@ -487,10 +427,7 @@ vsx
 
     let mlag = model.mlag().expect("MLAG/VSX config");
     assert_eq!(mlag.peer_link.as_deref(), Some("lag 256"));
-    assert_eq!(
-        mlag.peer_address,
-        Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 2)))
-    );
+    assert_eq!(mlag.peer_address, Some(ip4(192, 0, 2, 2)));
     assert_eq!(mlag.domain_id, "vsx-sync vlans stp-global");
 }
 
@@ -522,24 +459,21 @@ interface vlan 10
     let model = &lowered.neutral;
     assert!(lowered.residual.is_empty());
 
-    let p1 = model.interfaces.get("1/1/1").expect("1/1/1");
+    let p1 = &model.interfaces["1/1/1"];
     assert!(p1.enabled);
     assert_eq!(p1.switchport_mode(), Some(SwitchportMode::Access));
     assert_eq!(p1.bundle_id(), Some("lag 1"));
 
-    let p2 = model.interfaces.get("1/1/2").expect("1/1/2");
+    let p2 = &model.interfaces["1/1/2"];
     assert!(!p2.enabled);
 
-    let lag1 = model.interfaces.get("lag 1").expect("lag 1");
+    let lag1 = &model.interfaces["lag 1"];
     assert_eq!(lag1.switchport_mode(), Some(SwitchportMode::Trunk));
     assert_eq!(lag1.native_vlan(), Some(10));
     assert!(lag1.allowed_vlans().is_some_and(|v| v.contains(&10)));
     assert!(lag1.allowed_vlans().is_some_and(|v| v.contains(&20)));
 
-    let svi10 = model.interfaces.get("vlan 10").expect("vlan 10");
-    assert_eq!(
-        svi10.ipv4_addresses(),
-        vec!["192.0.2.1/24".parse::<Ipv4Prefix>().expect("prefix")]
-    );
+    let svi10 = &model.interfaces["vlan 10"];
+    assert_eq!(svi10.ipv4_addresses(), vec![v4_pfx("192.0.2.1/24")]);
     assert_eq!(svi10.ipv6_addresses().len(), 1);
 }

@@ -2,11 +2,15 @@
 //! OSPF, BGP, prefix-lists, community-lists, AS-path lists, and route-maps
 //! across Tier-1 codecs (`CISCO_IOS`, `ARISTA_EOS`, `JUNIPER_JUNOS`).
 
+use crate::common::{
+    assert_lossless_roundtrip, assert_model_roundtrip, assert_password_redacted, ip4,
+    lower_and_assert_model_roundtrip, lower_raw, render_config, tree_lines,
+};
 use std::collections::BTreeSet;
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::Ipv4Addr;
 
-use hier_config_codecs::{codec_for_platform, lower_tree, render_tree};
-use hier_config_core::{Platform, Tree};
+use hier_config_codecs::lower_tree;
+use hier_config_core::Platform;
 use hier_config_ir::{
     AclAction, AsPathAccessList, AsPathAccessListEntry, CommunityList, CommunityListEntry,
     IpPrefix, PrefixList, PrefixListEntry, REDACTION_PLACEHOLDER, RenderMode, RoutePolicy,
@@ -14,24 +18,6 @@ use hier_config_ir::{
     format_as_path, format_ospf_area_dotted, matches_as_path_regex, parse_ospf_area,
     prefix_list_matches,
 };
-
-fn assert_lossless_roundtrip(platform: Platform, raw: &str) -> hier_config_ir::NeutralDeviceConfig {
-    let source = Tree::from_str(platform, raw).expect("parse source");
-    let codec = codec_for_platform(platform).expect("codec registered");
-    let canonical = codec.canonicalize_tree(&source).expect("canonicalize");
-    let lowered = lower_tree(&source).expect("lower");
-    let rendered = render_tree(&lowered, platform, RenderMode::Strict).expect("render");
-    let diff = canonical
-        .config_to_get_to(&rendered.tree)
-        .expect("remediation diff");
-    let diff_lines = diff.lines(diff.root, false);
-    assert!(
-        diff_lines.is_empty(),
-        "expected empty remediation diff on {platform:?}, got:\n{}",
-        diff_lines.join("\n")
-    );
-    lowered
-}
 
 #[test]
 fn cisco_ios_ospf_bgp_route_map_lossless_roundtrip_and_password_redaction() {
@@ -114,7 +100,7 @@ fn assert_ios_bgp_fields(lowered: &hier_config_ir::NeutralDeviceConfig) {
     assert_eq!(bgp.local_as, 65001);
     let nbr = bgp
         .neighbors
-        .get(&IpAddr::V4(Ipv4Addr::new(10, 0, 12, 2)))
+        .get(&ip4(10, 0, 12, 2))
         .expect("neighbor present");
     assert_eq!(nbr.remote_as, Some(65002));
     assert_eq!(nbr.update_source.as_deref(), Some("Loopback0"));
@@ -125,15 +111,6 @@ fn assert_ios_bgp_fields(lowered: &hier_config_ir::NeutralDeviceConfig) {
     assert_eq!(pw.reveal(), "SuperSecretBgpKey");
     assert!(!format!("{pw:?}").contains("SuperSecretBgpKey"));
     assert_eq!(format!("{pw}"), REDACTION_PLACEHOLDER);
-}
-
-fn assert_password_redacted(lowered: &hier_config_ir::NeutralDeviceConfig, secret: &str) {
-    let redacted_json = lowered.to_json(false).expect("json");
-    assert!(!redacted_json.contains(secret));
-    assert!(redacted_json.contains(REDACTION_PLACEHOLDER));
-
-    let revealed_json = lowered.to_json(true).expect("json with secrets");
-    assert!(revealed_json.contains(secret));
 }
 
 #[test]
@@ -259,22 +236,18 @@ fn routing_matchers_prefix_and_as_path_semantics() {
     assert!(!matches_as_path_regex("^65002_", &[65001, 65002]));
 
     let pl = sample_prefix_list();
-    assert!(!prefix_list_matches(
-        &pl,
-        "10.0.0.0/24".parse().expect("denied")
-    ));
-    assert!(prefix_list_matches(
-        &pl,
-        "10.0.1.0/24".parse().expect("permitted")
-    ));
-    assert!(!prefix_list_matches(
-        &pl,
-        "10.0.1.0/30".parse().expect("too long")
-    ));
-    assert!(!prefix_list_matches(
-        &pl,
-        "192.168.1.0/24".parse().expect("outside")
-    ));
+    for (cidr, expected) in [
+        ("10.0.0.0/24", false),
+        ("10.0.1.0/24", true),
+        ("10.0.1.0/30", false),
+        ("192.168.1.0/24", false),
+    ] {
+        assert_eq!(
+            prefix_list_matches(&pl, cidr.parse().expect("cidr")),
+            expected,
+            "{cidr}"
+        );
+    }
 }
 
 fn sample_prefix_list() -> PrefixList {
@@ -330,7 +303,7 @@ fn route_policy_evaluation_mutates_attributes_on_match() {
             match_as_path_regex: Some("_65002_".to_string()),
             set_local_preference: Some(300),
             set_metric: Some(42),
-            set_next_hop: Some(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1))),
+            set_next_hop: Some(ip4(10, 0, 0, 1)),
             set_as_path_prepend: vec![65001],
             set_communities: vec!["65001:900".to_string()],
             add_communities: vec!["65001:901".to_string()],
@@ -339,23 +312,9 @@ fn route_policy_evaluation_mutates_attributes_on_match() {
     };
 
     let mut ctx = RoutePolicyContext {
-        prefix: "10.0.5.0/24".parse().expect("p"),
-        local_preference: 100,
-        metric: 0,
         as_path: vec![65002],
         communities: BTreeSet::from(["65001:100".to_string()]),
-        next_hop: None,
-        origin: None,
-        tag: None,
-        color: None,
-        color2: None,
-        satisfied_conditions: hier_config_ir::empty_satisfied_conditions(),
-        source_vrf: None,
-        next_hop_self: false,
-        protocol: None,
-        weight: None,
-        source_protocol: None,
-        is_external_route: false,
+        ..RoutePolicyContext::new("10.0.5.0/24".parse().expect("p"))
     };
     let ok = evaluate_route_policy(
         &policy,
@@ -421,8 +380,7 @@ route-map as2_to_as1 permit 100
  set local-preference 350
 ";
 
-    let tree = hier_config_core::config_from_text(Platform::CiscoIos, cfg).expect("parse ios");
-    let lowered = lower_tree(&tree).expect("lower ios");
+    let lowered = lower_raw(Platform::CiscoIos, cfg);
 
     assert!(lowered.neutral.routing.ospf_processes[0].redistribute_connected);
     let bgp = &lowered.neutral.routing.bgp_processes[0];
@@ -433,7 +391,7 @@ route-map as2_to_as1 permit 100
 
     let ibgp_nbr = bgp
         .neighbors
-        .get(&IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10)))
+        .get(&ip4(192, 0, 2, 10))
         .expect("ibgp neighbor");
     assert_eq!(ibgp_nbr.peer_group.as_deref(), Some("as1"));
     assert_eq!(ibgp_nbr.remote_as, Some(65001));
@@ -443,16 +401,13 @@ route-map as2_to_as1 permit 100
 
     let ebgp_nbr = bgp
         .neighbors
-        .get(&IpAddr::V4(Ipv4Addr::new(198, 51, 100, 2)))
+        .get(&ip4(198, 51, 100, 2))
         .expect("ebgp neighbor");
     assert_eq!(ebgp_nbr.remote_as, Some(65002));
     assert_eq!(ebgp_nbr.import_policy.as_deref(), Some("as2_to_as1"));
     assert_eq!(ebgp_nbr.export_policy.as_deref(), Some("as1_to_as2"));
 
-    // Lossless round-trip: re-lowering rendered output yields the exact same NeutralConfig.
-    let rendered = render_tree(&lowered, Platform::CiscoIos, RenderMode::Strict).expect("render");
-    let relowered = lower_tree(&rendered.tree).expect("relower");
-    assert_eq!(lowered.neutral, relowered.neutral);
+    assert_model_roundtrip(Platform::CiscoIos, &lowered);
 }
 
 #[test]
@@ -468,15 +423,9 @@ route-map as1_to_as2 permit 1
  set metric 50
  set community 1:2 additive
 ";
-    let tree = hier_config_core::config_from_text(Platform::CiscoIos, cfg).expect("parse ios");
-    let lowered = lower_tree(&tree).expect("lower ios");
+    let lowered = lower_raw(Platform::CiscoIos, cfg);
 
-    let cl = lowered
-        .neutral
-        .policy
-        .community_lists
-        .get("as2_community")
-        .expect("expanded cl");
+    let cl = &lowered.neutral.policy.community_lists["as2_community"];
     assert!(cl.expanded);
     assert!(cl.matches(&BTreeSet::from(["2:1".to_string()])));
     assert!(cl.matches(&BTreeSet::from(["1:2".to_string(), "2:3".to_string()])));
@@ -501,12 +450,7 @@ route-map as1_to_as2 permit 1
         "203.0.113.64/26".parse().expect("p")
     ));
 
-    let rm_out = lowered
-        .neutral
-        .policy
-        .route_policies
-        .get("as1_to_as2")
-        .expect("rm out");
+    let rm_out = &lowered.neutral.policy.route_policies["as1_to_as2"];
     let mut ctx = RoutePolicyContext {
         prefix: "203.0.113.0/26".parse().expect("p"),
         local_preference: 100,
@@ -551,21 +495,16 @@ router bgp 65002
  neighbor IBGP send-community
  neighbor 192.0.2.10 peer group IBGP
 ";
-    let eos_tree =
-        hier_config_core::config_from_text(Platform::AristaEos, eos_cfg).expect("parse eos");
-    let eos_lowered = lower_tree(&eos_tree).expect("lower eos");
+    let eos_lowered = lower_raw(Platform::AristaEos, eos_cfg);
     let eos_nbr = eos_lowered.neutral.routing.bgp_processes[0]
         .neighbors
-        .get(&IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10)))
+        .get(&ip4(192, 0, 2, 10))
         .expect("eos nbr");
     assert_eq!(eos_nbr.remote_as, Some(65002));
     assert_eq!(eos_nbr.update_source.as_deref(), Some("Loopback0"));
     assert!(eos_nbr.route_reflector_client);
     assert!(eos_nbr.send_community);
-    let eos_rendered =
-        render_tree(&eos_lowered, Platform::AristaEos, RenderMode::Strict).expect("render eos");
-    let eos_relowered = lower_tree(&eos_rendered.tree).expect("relower eos");
-    assert_eq!(eos_lowered.neutral, eos_relowered.neutral);
+    assert_model_roundtrip(Platform::AristaEos, &eos_lowered);
 
     let junos_cfg = "\
 set system host-name junos-rr
@@ -576,12 +515,10 @@ set protocols bgp group RR-CLIENTS peer-as 65003
 set protocols bgp group RR-CLIENTS cluster 198.51.100.3
 set protocols bgp group RR-CLIENTS neighbor 198.51.100.10
 ";
-    let junos_tree =
-        hier_config_core::config_from_text(Platform::JuniperJunos, junos_cfg).expect("parse junos");
-    let junos_lowered = lower_tree(&junos_tree).expect("lower junos");
+    let junos_lowered = lower_raw(Platform::JuniperJunos, junos_cfg);
     let junos_nbr = junos_lowered.neutral.routing.bgp_processes[0]
         .neighbors
-        .get(&IpAddr::V4(Ipv4Addr::new(198, 51, 100, 10)))
+        .get(&ip4(198, 51, 100, 10))
         .expect("junos nbr");
     assert_eq!(junos_nbr.remote_as, Some(65003));
     assert!(junos_nbr.route_reflector_client);
@@ -616,19 +553,6 @@ router bgp 65100
  maximum-paths 4
  aggregate-address 203.0.113.0 255.255.255.0
 ";
-    let ios_tree = hier_config_core::config_from_text(Platform::CiscoIos, ios_cfg).expect("ios");
-    let ios_low = lower_tree(&ios_tree).expect("lower ios");
-    let ios_redacted = ios_low.to_json(false).expect("ios redacted json");
-    assert!(!ios_redacted.contains("secretpw"));
-    assert!(!ios_redacted.contains("012345"));
-    assert!(ios_redacted.contains(REDACTION_PLACEHOLDER));
-    let ios_revealed = ios_low.to_json(true).expect("ios revealed json");
-    assert!(ios_revealed.contains("secretpw"));
-    assert!(ios_revealed.contains("012345"));
-    let ios_ren = render_tree(&ios_low, Platform::CiscoIos, RenderMode::Strict).expect("ren ios");
-    let ios_re = lower_tree(&ios_ren.tree).expect("re ios");
-    assert_eq!(ios_low.neutral, ios_re.neutral);
-
     let eos_cfg = "\
 hostname eos-pg
 router bgp 65100
@@ -654,18 +578,14 @@ router bgp 65100
  neighbor 198.51.100.2 route-map RM_OUT2 out
  neighbor 198.51.100.2 activate
 ";
-    let eos_tree = hier_config_core::config_from_text(Platform::AristaEos, eos_cfg).expect("eos");
-    let eos_low = lower_tree(&eos_tree).expect("lower eos");
-    let eos_redacted = eos_low.to_json(false).expect("eos redacted json");
-    assert!(!eos_redacted.contains("secretpw"));
-    assert!(!eos_redacted.contains("012345"));
-    assert!(eos_redacted.contains(REDACTION_PLACEHOLDER));
-    let eos_revealed = eos_low.to_json(true).expect("eos revealed json");
-    assert!(eos_revealed.contains("secretpw"));
-    assert!(eos_revealed.contains("012345"));
-    let eos_ren = render_tree(&eos_low, Platform::AristaEos, RenderMode::Strict).expect("ren eos");
-    let eos_re = lower_tree(&eos_ren.tree).expect("re eos");
-    assert_eq!(eos_low.neutral, eos_re.neutral);
+    for (platform, cfg) in [
+        (Platform::CiscoIos, ios_cfg),
+        (Platform::AristaEos, eos_cfg),
+    ] {
+        let low = lower_and_assert_model_roundtrip(platform, cfg);
+        assert_password_redacted(&low, "secretpw");
+        assert_password_redacted(&low, "012345");
+    }
 }
 
 #[test]
@@ -839,16 +759,13 @@ track 10
 track 20
  type route reachability 198.51.100.0/24
 ";
-    let xr_tree = hier_config_core::config_from_text(Platform::CiscoXr, xr_cfg).expect("parse xr");
-    let xr_low = lower_tree(&xr_tree).expect("lower xr");
+    let xr_low = lower_raw(Platform::CiscoXr, xr_cfg);
     assert_eq!(
         xr_low.neutral.routing.bgp_processes[0].confederation_id,
         Some(64510)
     );
     assert_eq!(xr_low.neutral.routing.track_objects.len(), 2);
-    let xr_ren = render_tree(&xr_low, Platform::CiscoXr, RenderMode::Strict).expect("render xr");
-    let xr_re = lower_tree(&xr_ren.tree).expect("relower xr");
-    assert_eq!(xr_low.neutral, xr_re.neutral);
+    assert_model_roundtrip(Platform::CiscoXr, &xr_low);
 
     let nxos_cfg = "\
 hostname nx-edge
@@ -890,19 +807,14 @@ router bgp 65002
    allowas-in 1
    weight 200
 ";
-    let nx_tree =
-        hier_config_core::config_from_text(Platform::CiscoNxos, nxos_cfg).expect("parse nxos");
-    let nx_low = lower_tree(&nx_tree).expect("lower nxos");
+    let nx_low = lower_raw(Platform::CiscoNxos, nxos_cfg);
     assert_eq!(
         nx_low.neutral.routing.bgp_processes[0].confederation_id,
         Some(64510)
     );
     assert_eq!(nx_low.neutral.routing.track_objects.len(), 3);
     assert_eq!(nx_low.neutral.routing.static_routes[0].track_id, Some(1));
-    let nx_ren =
-        render_tree(&nx_low, Platform::CiscoNxos, RenderMode::Strict).expect("render nxos");
-    let nx_re = lower_tree(&nx_ren.tree).expect("relower nxos");
-    assert_eq!(nx_low.neutral, nx_re.neutral);
+    assert_model_roundtrip(Platform::CiscoNxos, &nx_low);
 
     let junos_cfg = "\
 set system host-name junos-adv
@@ -928,18 +840,13 @@ set protocols bgp group EBGP neighbor 192.0.2.4 peer-as 65004
 set protocols bgp group EBGP neighbor 192.0.2.4 local-as 65088
 set protocols bgp group EBGP neighbor 192.0.2.4 remove-private
 ";
-    let j_tree =
-        hier_config_core::config_from_text(Platform::JuniperJunos, junos_cfg).expect("parse junos");
-    let j_low = lower_tree(&j_tree).expect("lower junos");
+    let j_low = lower_raw(Platform::JuniperJunos, junos_cfg);
     let j_bgp = &j_low.neutral.routing.bgp_processes[0];
     assert_eq!(j_bgp.confederation_id, Some(64510));
     assert_eq!(j_bgp.confederation_peers, vec![65001]);
     assert!(j_bgp.multipath_relax);
     assert_eq!(j_bgp.dynamic_peer_ranges.len(), 1);
-    let j_nbr = j_bgp
-        .neighbors
-        .get(&IpAddr::V4(Ipv4Addr::new(192, 0, 2, 4)))
-        .expect("junos nbr");
+    let j_nbr = j_bgp.neighbors.get(&ip4(192, 0, 2, 4)).expect("junos nbr");
     assert_eq!(
         j_nbr.export_policy_chain,
         vec!["P1".to_string(), "P2".to_string()]
@@ -949,8 +856,7 @@ set protocols bgp group EBGP neighbor 192.0.2.4 remove-private
     assert!(j_nbr.add_path_send && j_nbr.add_path_receive);
 
     // Round-trip Junos advanced BGP & policy statements through render -> re-lower!
-    let j_ren =
-        render_tree(&j_low, Platform::JuniperJunos, RenderMode::Strict).expect("render junos");
+    let j_ren = render_config(&j_low, Platform::JuniperJunos, RenderMode::Strict);
     let j_re = lower_tree(&j_ren.tree).expect("relower junos");
     assert_eq!(
         j_re.neutral.routing.bgp_processes[0].confederation_id,
@@ -996,11 +902,7 @@ router bgp 65001
  neighbor 192.0.2.3 default-originate route-map RM_EDGE
  neighbor 192.0.2.3 allowas-in
 ";
-    let ios_tree = hier_config_core::config_from_text(Platform::CiscoIos, ios_edge).expect("ios");
-    let ios_low = lower_tree(&ios_tree).expect("lower ios");
-    let ios_ren = render_tree(&ios_low, Platform::CiscoIos, RenderMode::Strict).expect("render");
-    let ios_re = lower_tree(&ios_ren.tree).expect("relower");
-    assert_eq!(ios_low.neutral, ios_re.neutral);
+    lower_and_assert_model_roundtrip(Platform::CiscoIos, ios_edge);
 
     // EOS edge cases: origins igp/egp, continue without seq, allowas-in default, add-path variants,
     // no multipath-relax, ipv6 tracked static, network with mask.
@@ -1030,11 +932,7 @@ router bgp 65001
  neighbor 192.0.2.3 distribute-list 10 in
  neighbor 192.0.2.3 distribute-list 20 out
 ";
-    let eos_tree = hier_config_core::config_from_text(Platform::AristaEos, eos_edge).expect("eos");
-    let eos_low = lower_tree(&eos_tree).expect("lower eos");
-    let eos_ren = render_tree(&eos_low, Platform::AristaEos, RenderMode::Strict).expect("render");
-    let eos_re = lower_tree(&eos_ren.tree).expect("relower");
-    assert_eq!(eos_low.neutral, eos_re.neutral);
+    lower_and_assert_model_roundtrip(Platform::AristaEos, eos_edge);
 
     // XR RPL branches: elseif, else, drop, not destination in, set community non-additive,
     // origin igp/incomplete, shutdown neighbor, IP SLA track emission.
@@ -1072,8 +970,8 @@ router bgp 65001
             },
         ),
     );
-    let xr_ren = render_tree(&xr_low, Platform::CiscoXr, RenderMode::Strict).expect("render xr");
-    assert_ne!(xr_ren.tree.lines(xr_ren.tree.root, false).len(), 0);
+    let xr_ren = render_config(&xr_low, Platform::CiscoXr, RenderMode::Strict);
+    assert_ne!(tree_lines(&xr_ren.tree).len(), 0);
 
     // NX-OS edge cases: deny route-map, match prefix-list, continue without seq, origins egp/incomplete,
     // shutdown neighbor, default-originate without rm, allowas-in default.
@@ -1094,11 +992,7 @@ router bgp 65001
    default-originate
    allowas-in
 ";
-    let nx_tree = hier_config_core::config_from_text(Platform::CiscoNxos, nx_edge).expect("nx");
-    let nx_low = lower_tree(&nx_tree).expect("lower nx");
-    let nx_ren = render_tree(&nx_low, Platform::CiscoNxos, RenderMode::Strict).expect("render nx");
-    let nx_re = lower_tree(&nx_ren.tree).expect("relower nx");
-    assert_eq!(nx_low.neutral, nx_re.neutral);
+    lower_and_assert_model_roundtrip(Platform::CiscoNxos, nx_edge);
 }
 
 #[test]
@@ -1161,44 +1055,33 @@ fn route_policy_continue_delete_community_origin_tag_call_and_chain_semantics() 
     ]);
     let cls = BTreeMap::from([("DEL_ME".to_string(), cl_del)]);
 
+    let no_prefix_lists = BTreeMap::new();
+    let no_comm_lists = BTreeMap::new();
+    let no_as_paths = BTreeMap::new();
+    let no_acls = BTreeMap::new();
     let mut ctx = RoutePolicyContext {
-        prefix: "203.0.113.0/24".parse().expect("p"),
-        local_preference: 100,
-        metric: 0,
         as_path: vec![65002],
         communities: BTreeSet::from([
             "65001:100".to_string(),
             "65001:888".to_string(),
             "65001:999".to_string(),
         ]),
-        next_hop: None,
-        origin: None,
-        tag: None,
-        color: None,
-        color2: None,
-        satisfied_conditions: hier_config_ir::empty_satisfied_conditions(),
-        source_vrf: None,
-        next_hop_self: false,
-        protocol: None,
-        weight: None,
-        source_protocol: None,
-        is_external_route: false,
+        ..RoutePolicyContext::new("203.0.113.0/24".parse().expect("p"))
     };
     assert!(evaluate_route_policy_full(
         &main_pol,
         &mut ctx,
-        &BTreeMap::new(),
+        &no_prefix_lists,
         &cls,
-        &BTreeMap::new(),
-        &BTreeMap::new(),
-        &policies,
+        &no_as_paths,
+        &no_acls,
+        &policies
     ));
     assert_eq!(ctx.local_preference, 333);
     assert_eq!(ctx.origin, Some(BgpOrigin::Igp));
     assert_eq!(ctx.tag, Some(777));
     assert_eq!(ctx.communities, BTreeSet::from(["65001:100".to_string()]));
 
-    // Policy chain: first policy falls through (no match), second accepts!
     let p_nomatch = RoutePolicy {
         name: "P_NOMATCH".to_string(),
         statements: vec![RoutePolicyStatement {
@@ -1214,16 +1097,15 @@ fn route_policy_continue_delete_community_origin_tag_call_and_chain_semantics() 
     assert!(evaluate_policy_chain(
         &["P_NOMATCH".to_string(), "SUB".to_string()],
         &mut chain_ctx,
-        &BTreeMap::new(),
-        &BTreeMap::new(),
-        &BTreeMap::new(),
-        &BTreeMap::new(),
+        &no_prefix_lists,
+        &no_comm_lists,
+        &no_as_paths,
+        &no_acls,
         &chain_policies,
     ));
     assert_eq!(chain_ctx.tag, Some(777));
 
-    // Negated RPL predicates, continue_seq = Some(0), missing callee, and chain reject/missing.
-    let pl_bad = sample_prefix_list();
+    let pl_bad_map = BTreeMap::from([("PL_BAD".to_string(), sample_prefix_list())]);
     let rpl_neg = RoutePolicy {
         name: "RPL_NEG".to_string(),
         statements: vec![
@@ -1241,38 +1123,41 @@ fn route_policy_continue_delete_community_origin_tag_call_and_chain_semantics() 
             },
         ],
     };
-    let mut neg_ctx = RoutePolicyContext::new("198.51.100.0/24".parse().expect("p"));
-    neg_ctx.as_path = vec![65001];
+    let mut neg_ctx = RoutePolicyContext {
+        as_path: vec![65001],
+        ..RoutePolicyContext::new("198.51.100.0/24".parse().expect("p"))
+    };
     assert!(evaluate_route_policy_full(
         &rpl_neg,
         &mut neg_ctx,
-        &BTreeMap::from([("PL_BAD".to_string(), pl_bad.clone())]),
+        &pl_bad_map,
         &cls,
-        &BTreeMap::new(),
-        &BTreeMap::new(),
-        &policies,
+        &no_as_paths,
+        &no_acls,
+        &policies
     ));
     assert_eq!(neg_ctx.tag, Some(909));
 
-    // Negated prefix-list match rejects statement; missing callee rejects; chain missing rejects.
-    let mut neg_fail = RoutePolicyContext::new("10.0.1.0/24".parse().expect("p"));
-    neg_fail.as_path = vec![65001, 65002, 65003];
+    let mut neg_fail = RoutePolicyContext {
+        as_path: vec![65001, 65002, 65003],
+        ..RoutePolicyContext::new("10.0.1.0/24".parse().expect("p"))
+    };
     assert!(evaluate_route_policy_full(
         &rpl_neg,
         &mut neg_fail,
-        &BTreeMap::from([("PL_BAD".to_string(), pl_bad)]),
+        &pl_bad_map,
         &cls,
-        &BTreeMap::new(),
-        &BTreeMap::new(),
-        &policies,
+        &no_as_paths,
+        &no_acls,
+        &policies
     ));
     assert!(!evaluate_policy_chain(
         &["MISSING_POL".to_string()],
         &mut neg_fail,
-        &BTreeMap::new(),
-        &BTreeMap::new(),
-        &BTreeMap::new(),
-        &BTreeMap::new(),
+        &no_prefix_lists,
+        &no_comm_lists,
+        &no_as_paths,
+        &no_acls,
         &policies,
     ));
 }
@@ -1293,8 +1178,7 @@ interface Ethernet1/1
 router ospf 1
   router-id 10.254.0.2
 ";
-    let tree = hier_config_core::config_from_text(Platform::CiscoNxos, cfg).expect("parse nxos");
-    let lowered = lower_tree(&tree).expect("lower nxos");
+    let lowered = lower_and_assert_model_roundtrip(Platform::CiscoNxos, cfg);
     assert_eq!(lowered.neutral.routing.ospf_processes.len(), 1);
     let proc = &lowered.neutral.routing.ospf_processes[0];
     assert_eq!(proc.process_id, "1");
@@ -1303,9 +1187,4 @@ router ospf 1
     assert_eq!(proc.interface_areas.get("Ethernet1/1"), Some(&0));
     assert_eq!(proc.interface_costs.get("Ethernet1/1"), Some(&25));
     assert!(proc.passive_interfaces.contains("Ethernet1/1"));
-
-    let rendered =
-        render_tree(&lowered, Platform::CiscoNxos, RenderMode::Strict).expect("render nxos");
-    let relowered = lower_tree(&rendered.tree).expect("relower nxos");
-    assert_eq!(lowered.neutral, relowered.neutral);
 }

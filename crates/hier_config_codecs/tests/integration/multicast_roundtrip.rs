@@ -1,30 +1,18 @@
 //! Multi-vendor lossless round-trip integration tests for IP, BGP (`MBGP` / `NG-MVPN`),
 //! MPLS (`mLDP` / `BIER`), and `EVPN SMET` multicast codecs.
 
-use std::net::{IpAddr, Ipv4Addr};
-
-use hier_config_codecs::{lower_tree, lower_tree_with_opts, multicast_codecs, render_tree};
+use crate::common::{assert_zero_residual, ip4, lower_raw, render_config};
+use hier_config_codecs::{lower_tree, lower_tree_with_opts, multicast_codecs};
 use hier_config_core::{Platform, Tree};
 use hier_config_ir::{
-    BitStringLength, DEFAULT_VRF, LoweringOptions, MvpnSignalingMode, PimMode, PmsiTunnelSpec,
-    RenderMode,
+    BitStringLength, DEFAULT_VRF, LoweringOptions, MvpnSignalingMode, NeutralDeviceConfig, PimMode,
+    PmsiTunnelSpec, RenderMode,
 };
 
-fn assert_zero_residual_roundtrip(
-    platform: Platform,
-    config: &str,
-) -> hier_config_ir::NeutralDeviceConfig {
-    let tree = Tree::from_str(platform, config).expect("parse config");
-    let ndc = lower_tree(&tree).expect("lower tree");
-    assert!(
-        ndc.residual.is_empty(),
-        "expected zero residuals for {platform:?}, got:\n{}",
-        ndc.residual
-            .tree
-            .lines(ndc.residual.tree.root, false)
-            .join("\n")
-    );
-    let rendered = render_tree(&ndc, platform, RenderMode::Strict).expect("render tree");
+fn assert_zero_residual_roundtrip(platform: Platform, config: &str) -> NeutralDeviceConfig {
+    let ndc = lower_raw(platform, config);
+    assert_zero_residual(&ndc, &format!("{platform:?}"));
+    let rendered = render_config(&ndc, platform, RenderMode::Strict);
     let re_lowered = lower_tree(&rendered.tree).expect("re-lower rendered tree");
     assert_eq!(
         ndc.neutral.multicast(),
@@ -35,6 +23,7 @@ fn assert_zero_residual_roundtrip(
 }
 
 #[test]
+#[allow(clippy::cognitive_complexity)]
 fn cisco_ios_native_pim_msdp_mroute_mbgp_and_mvpn_roundtrip() {
     let cfg = "\
 ip multicast-routing
@@ -83,14 +72,17 @@ router bgp 65001
     let msdp = def.msdp.as_ref().expect("msdp");
     assert_eq!(msdp.peers.len(), 1);
     assert_eq!(
-        msdp.peers[0].password.as_ref().map(|s| s.reveal()),
+        msdp.peers[0]
+            .password
+            .as_ref()
+            .map(hier_config_ir::SecretValue::reveal),
         Some("msdp-secret-key")
     );
-    let icfg = mcast.interfaces.get("GigabitEthernet0/1").expect("iface");
+    let icfg = &mcast.interfaces["GigabitEthernet0/1"];
     assert_eq!(icfg.pim_mode, Some(PimMode::Sparse));
     assert_eq!(icfg.dr_priority, 100);
     assert_eq!(icfg.static_joins.len(), 1);
-    let cust = mcast.vrfs.get("CUST_A").expect("CUST_A");
+    let cust = &mcast.vrfs["CUST_A"];
     let mvpn = cust.mvpn.as_ref().expect("mvpn");
     assert_eq!(mvpn.mode, MvpnSignalingMode::BgpNgMvpnRfc6514);
     assert!(matches!(
@@ -227,7 +219,7 @@ fn frr_and_sros_standalone_multicast_parsers_populate_ir() {
     );
     assert_eq!(
         fm.interfaces["eth0"].igmp_join_groups[0].group,
-        IpAddr::V4(Ipv4Addr::new(239, 1, 1, 1))
+        ip4(239, 1, 1, 1)
     );
 
     let mut sros_model = hier_config_ir::NeutralConfig::new();

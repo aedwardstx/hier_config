@@ -9,14 +9,14 @@
 
 #![allow(clippy::cognitive_complexity, clippy::too_many_lines)]
 
-use std::net::{IpAddr, Ipv4Addr};
+use crate::common::{ip4, v4_pfx};
+use std::net::Ipv4Addr;
 
 use hier_config_codecs::checkpoint_codecs::parse_checkpoint_config;
 use hier_config_codecs::frr_cumulus_codecs::parse_frr_cumulus_sonic_config;
 use hier_config_codecs::sros_and_legacy_codecs::parse_nokia_sros_config;
 use hier_config_ir::{
-    AclAction, IpPrefix, Ipv4Prefix, RoutePolicyAction, StaticRouteNextHop, StructureId,
-    StructureKind,
+    AclAction, IpPrefix, RoutePolicyAction, StaticRouteNextHop, StructureId, StructureKind,
 };
 
 #[test]
@@ -83,14 +83,8 @@ exit
     assert_eq!(model.system.hostname.as_deref(), Some("sros-edge1"));
 
     // IES SAP interface
-    let ies_if = model
-        .interfaces
-        .get("ies-cust1")
-        .expect("IES interface ies-cust1");
-    assert_eq!(
-        ies_if.ipv4_addresses(),
-        vec!["10.10.1.1/24".parse::<Ipv4Prefix>().expect("v4")]
-    );
+    let ies_if = &model.interfaces["ies-cust1"];
+    assert_eq!(ies_if.ipv4_addresses(), vec![v4_pfx("10.10.1.1/24")]);
     assert_eq!(ies_if.access_vlan(), Some(100));
     assert_eq!(ies_if.mtu, Some(1500));
     assert_eq!(ies_if.description.as_deref(), Some("Customer 1 L3 SAP"));
@@ -98,14 +92,8 @@ exit
     assert!(model.vlans().is_some_and(|m| m.contains_key(&100)));
 
     // Routed-VPLS IRB interface bound to VPLS 200 ("CORP-LAN")
-    let irb = model
-        .interfaces
-        .get("irb-corp")
-        .expect("IRB interface irb-corp");
-    assert_eq!(
-        irb.ipv4_addresses(),
-        vec!["10.20.1.1/24".parse::<Ipv4Prefix>().expect("v4")]
-    );
+    let irb = &model.interfaces["irb-corp"];
+    assert_eq!(irb.ipv4_addresses(), vec![v4_pfx("10.20.1.1/24")]);
     assert_eq!(irb.access_vlan(), Some(200));
     let vpls_vlan = model
         .vlans()
@@ -132,22 +120,13 @@ exit
         model.routing.static_routes[1].next_hop,
         StaticRouteNextHop::InterfaceAndIp {
             interface: "lsp:to-pe2-lsp".to_string(),
-            address: IpAddr::V4(Ipv4Addr::new(198, 51, 100, 2)),
+            address: ip4(198, 51, 100, 2),
         }
     );
-    let lsp_iface = model
-        .interfaces
-        .get("lsp:to-pe2-lsp")
-        .expect("synthesized LSP tunnel interface");
+    let lsp_iface = &model.interfaces["lsp:to-pe2-lsp"];
     let tun = lsp_iface.tunnel.as_deref().expect("LSP TunnelConfig");
-    assert_eq!(
-        tun.source_ip,
-        Some(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1)))
-    );
-    assert_eq!(
-        tun.destination_ip,
-        Some(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 2)))
-    );
+    assert_eq!(tun.source_ip, Some(ip4(198, 51, 100, 1)));
+    assert_eq!(tun.destination_ip, Some(ip4(198, 51, 100, 2)));
     assert_eq!(
         model.routing.static_routes[2].next_hop,
         StaticRouteNextHop::Discard
@@ -294,12 +273,12 @@ exit
     let pe2 = parse_nokia_sros_config(pe2_cfg);
 
     // VRF 100 on PE1: RD, symmetric RTs (stripped of `target:` prefix), interface, OSPF
-    let vrf100 = pe1.vrfs.get("vprn-100").expect("vprn-100 VRF");
+    let vrf100 = &pe1.vrfs["vprn-100"];
     assert_eq!(vrf100.route_distinguisher.as_deref(), Some("65100:1001"));
     assert!(vrf100.import_route_targets.contains("65100:100"));
     assert!(vrf100.export_route_targets.contains("65100:100"));
 
-    let ce1 = pe1.interfaces.get("ce1-link").expect("ce1-link");
+    let ce1 = &pe1.interfaces["ce1-link"];
     assert_eq!(ce1.vrf(), Some("vprn-100"));
     assert_eq!(ce1.ipv4_addresses().len(), 1);
     assert_eq!(ce1.ipv6_addresses().len(), 1);
@@ -332,17 +311,14 @@ exit
     assert!(bgp1.ipv6_unicast.is_some());
     let peer = bgp1
         .neighbors
-        .get(&IpAddr::V4(Ipv4Addr::new(198, 51, 100, 2)))
+        .get(&ip4(198, 51, 100, 2))
         .expect("iBGP peer 198.51.100.2");
     assert_eq!(peer.remote_as, Some(65_100));
     assert!(peer.next_hop_self);
-    assert_eq!(
-        peer.local_address,
-        Some(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1)))
-    );
+    assert_eq!(peer.local_address, Some(ip4(198, 51, 100, 1)));
 
     // Asymmetric VRF-target parsing on VPRN 200, and auto-bind-tunnel disabled suppresses overlay synthesis
-    let vrf200 = pe1.vrfs.get("vprn-200").expect("vprn-200 VRF");
+    let vrf200 = &pe1.vrfs["vprn-200"];
     assert!(vrf200.import_route_targets.contains("65100:201"));
     assert!(!vrf200.import_route_targets.contains("65100:202"));
     assert!(vrf200.export_route_targets.contains("65100:202"));
@@ -360,14 +336,8 @@ exit
     assert!(pe1_l3.is_l3 && pe2_l3.is_l3);
     assert_eq!(pe1_l3.vrf.as_deref(), Some("vprn-100"));
     assert_eq!(pe2_l3.vrf.as_deref(), Some("vprn-100"));
-    assert_eq!(
-        pe1_l3.vtep_ip,
-        Some(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1)))
-    );
-    assert_eq!(
-        pe2_l3.vtep_ip,
-        Some(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 2)))
-    );
+    assert_eq!(pe1_l3.vtep_ip, Some(ip4(198, 51, 100, 1)));
+    assert_eq!(pe2_l3.vtep_ip, Some(ip4(198, 51, 100, 2)));
     assert!(!pe1_l3.export_rts.is_disjoint(&pe2_l3.import_rts));
     assert!(!pe2_l3.export_rts.is_disjoint(&pe1_l3.import_rts));
 }
@@ -431,10 +401,7 @@ set inbound-route-filter bgp-policy 65300 restrict-all-ipv4
     assert_eq!(bgp.redistribute_static_policy.as_deref(), Some("RM-OUT"));
     assert!(bgp.redistribute_ospf);
 
-    let ebgp_peer = bgp
-        .neighbors
-        .get(&IpAddr::V4(Ipv4Addr::new(192, 0, 2, 2)))
-        .expect("eBGP peer");
+    let ebgp_peer = bgp.neighbors.get(&ip4(192, 0, 2, 2)).expect("eBGP peer");
     assert_eq!(ebgp_peer.remote_as, Some(65_300));
     assert_eq!(ebgp_peer.ebgp_multihop, Some(255));
     assert!(ebgp_peer.next_hop_self);
@@ -444,10 +411,7 @@ set inbound-route-filter bgp-policy 65300 restrict-all-ipv4
         Some("cp_inbound_bgp_65300")
     );
 
-    let ibgp_peer = bgp
-        .neighbors
-        .get(&IpAddr::V4(Ipv4Addr::new(10, 255, 0, 2)))
-        .expect("iBGP peer");
+    let ibgp_peer = bgp.neighbors.get(&ip4(10, 255, 0, 2)).expect("iBGP peer");
     assert_eq!(ibgp_peer.remote_as, Some(65_200));
 
     // OSPF instance
@@ -459,11 +423,7 @@ set inbound-route-filter bgp-policy 65300 restrict-all-ipv4
     assert!(ospf.passive_interfaces.contains("eth1"));
 
     // Routemap RM-OUT
-    let rm = model
-        .policy
-        .route_policies
-        .get("RM-OUT")
-        .expect("RM-OUT policy");
+    let rm = &model.policy.route_policies["RM-OUT"];
     assert_eq!(rm.statements.len(), 2);
     assert_eq!(rm.statements[0].action, RoutePolicyAction::Permit);
     assert_eq!(rm.statements[0].set_local_preference, Some(200));
@@ -472,29 +432,17 @@ set inbound-route-filter bgp-policy 65300 restrict-all-ipv4
     assert_eq!(rm.statements[0].match_prefix_lists, vec!["cp_rm_RM-OUT_10"]);
     assert_eq!(rm.statements[1].action, RoutePolicyAction::Deny);
 
-    let pl = model
-        .policy
-        .prefix_lists
-        .get("cp_rm_RM-OUT_10")
-        .expect("RM-OUT prefix list");
+    let pl = &model.policy.prefix_lists["cp_rm_RM-OUT_10"];
     assert_eq!(pl.entries.len(), 1);
     assert_eq!(pl.entries[0].min_prefix_len, Some(16));
     assert_eq!(pl.entries[0].max_prefix_len, Some(24));
 
     // Inbound route filter for AS 65300
-    let irf = model
-        .policy
-        .route_policies
-        .get("cp_inbound_bgp_65300")
-        .expect("inbound route filter policy");
+    let irf = &model.policy.route_policies["cp_inbound_bgp_65300"];
     assert_eq!(irf.statements.len(), 2);
     assert_eq!(irf.statements[0].action, RoutePolicyAction::Permit);
     assert_eq!(irf.statements[1].action, RoutePolicyAction::Deny);
-    let irf_pl = model
-        .policy
-        .prefix_lists
-        .get("cp_inbound_bgp_65300_pfx")
-        .expect("inbound route filter prefix list");
+    let irf_pl = &model.policy.prefix_lists["cp_inbound_bgp_65300_pfx"];
     assert_eq!(irf_pl.entries[0].action, AclAction::Permit);
     assert_eq!(
         irf_pl.entries[0].prefix,

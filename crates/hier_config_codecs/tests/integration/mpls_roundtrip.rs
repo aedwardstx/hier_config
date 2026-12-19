@@ -1,8 +1,9 @@
 //! Integration tests for MPLS, LDP, RSVP-TE, SR-MPLS, SR-TE, and TI-LFA codec lowering & round-trip.
 
-use hier_config_codecs::{lower_tree, render_tree};
+use crate::common::{lower_raw, render_and_relower};
+use hier_config_codecs::lower_tree;
 use hier_config_core::{Platform, Tree};
-use hier_config_ir::{RenderMode, SrCandidatePathKind, TeMetricType, TiLfaTiebreakerKind};
+use hier_config_ir::{SrCandidatePathKind, TeMetricType, TiLfaTiebreakerKind};
 
 #[allow(clippy::cognitive_complexity, clippy::too_many_lines)]
 #[test]
@@ -109,8 +110,7 @@ router isis CORE
    fast-reroute per-prefix tiebreaker srlg-disjoint index 5
 ";
 
-    let tree1 = Tree::from_str(Platform::CiscoXr, cfg).expect("parse xr");
-    let ir1 = lower_tree(&tree1).expect("lower xr mpls");
+    let ir1 = lower_raw(Platform::CiscoXr, cfg);
     assert!(
         ir1.residual.is_empty(),
         "expected zero residuals, got: {:?}",
@@ -140,11 +140,7 @@ router isis CORE
     ));
     assert!(mpls.sr_odn_colors.contains_key(&200));
 
-    let g0 = ir1
-        .neutral
-        .interfaces
-        .get("GigabitEthernet0/0/0/0")
-        .expect("Gi0/0/0/0");
+    let g0 = &ir1.neutral.interfaces["GigabitEthernet0/0/0/0"];
     let g0_mpls = g0.mpls().expect("Gi0/0/0/0 mpls");
     assert_eq!(g0_mpls.delay_us, Some(1500));
     assert_eq!(g0_mpls.te_metric, Some(50));
@@ -165,8 +161,7 @@ router isis CORE
     assert_eq!(g0_tl.tiebreakers.len(), 2);
     assert_eq!(g0_tl.tiebreakers[0].kind, TiLfaTiebreakerKind::SrlgDisjoint);
 
-    let rendered = render_tree(&ir1, Platform::CiscoXr, RenderMode::Strict).expect("emit xr mpls");
-    let ir2 = lower_tree(&rendered.tree).expect("re-lower xr mpls");
+    let (_, ir2) = render_and_relower(&ir1, Platform::CiscoXr);
     assert_eq!(
         ir1.neutral.mpls(),
         ir2.neutral.mpls(),
@@ -194,11 +189,7 @@ interface GigabitEthernet0/0
     .expect("parse ios");
     let ios_ir = lower_tree(&ios_tree).expect("ios mpls");
     assert!(ios_ir.neutral.mpls().is_some_and(|m| m.ldp.is_some()));
-    let gi = ios_ir
-        .neutral
-        .interfaces
-        .get("GigabitEthernet0/0")
-        .expect("Gi0/0");
+    let gi = &ios_ir.neutral.interfaces["GigabitEthernet0/0"];
     assert_eq!(gi.mpls().and_then(|m| m.te_metric), Some(25));
     assert_eq!(gi.mpls().and_then(|m| m.rsvp_bandwidth_kbps), Some(100_000));
 

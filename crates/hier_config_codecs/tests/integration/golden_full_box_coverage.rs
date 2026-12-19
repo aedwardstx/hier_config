@@ -1,6 +1,7 @@
 //! 14-platform full-box golden corpus coverage ratchet (`>= 95%` modeled-line floor)
 //! and zero-remediation-diff lossless re-render verification.
 
+use crate::common::tree_lines;
 use std::path::PathBuf;
 
 use hier_config_codecs::{lower_tree, render_tree};
@@ -38,7 +39,7 @@ fn golden_full_box_corpus_meets_95_percent_modeled_floor_and_zero_diff() {
             .unwrap_or_else(|e| panic!("failed to read {}: {e}", path.display()));
         let tree = Tree::from_str(platform, &raw)
             .unwrap_or_else(|e| panic!("failed to parse {filename} ({platform:?}): {e}"));
-        let total_lines = tree.lines(tree.root, false).len();
+        let total_lines = tree_lines(&tree).len();
         assert!(
             total_lines >= 20,
             "{filename} should be a full-box config with >= 20 lines, got {total_lines}"
@@ -71,7 +72,7 @@ fn golden_full_box_corpus_meets_95_percent_modeled_floor_and_zero_diff() {
             .tree
             .config_to_get_to(&canonical)
             .unwrap_or_else(|e| panic!("failed to diff {filename} ({platform:?}): {e}"));
-        let diff_lines = diff.lines(diff.root, false);
+        let diff_lines = tree_lines(&diff);
         assert!(
             diff_lines.is_empty(),
             "non-empty remediation diff on {filename} ({platform:?}): {diff_lines:?}"

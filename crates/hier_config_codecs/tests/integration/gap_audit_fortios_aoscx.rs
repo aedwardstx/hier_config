@@ -2,93 +2,13 @@
 //! `Platform::FortinetFortios`, `Platform::ArubaAoscx`, and ProCurve/AOS-CX
 //! platform disambiguation (`detect_platform_override`).
 
-use hier_config_codecs::{
-    codec_for_platform, detect_platform_override, lower_tree, lower_tree_model_only_ref,
-    render_tree,
-};
+use crate::common::{assert_full_reversibility, v4_pfx};
+use hier_config_codecs::{detect_platform_override, lower_tree};
 use hier_config_core::{Platform, Tree};
-use hier_config_ir::{
-    IpPrefix, Ipv4Prefix, NeutralDeviceConfig, RenderMode, ResidualConfig, StaticRouteNextHop,
-    SwitchportMode,
-};
+use hier_config_ir::{IpPrefix, StaticRouteNextHop, SwitchportMode};
 use std::net::{IpAddr, Ipv4Addr};
 
-fn assert_full_reversibility(platform: Platform, raw: &str) {
-    let codec = codec_for_platform(platform).expect("codec registered");
-    let source_tree = Tree::from_str(platform, raw).expect("parse vendor config");
-
-    // Invariant 1: lower(emit(model)) == model
-    let model = lower_tree_model_only_ref(&source_tree).expect("lower model only");
-    let emitted = codec
-        .emit(&model.neutral, model.vendor_ext.as_deref())
-        .expect("emit model");
-    let relowered = lower_tree_model_only_ref(&emitted).expect("re-lower emitted tree");
-    assert_eq!(
-        relowered,
-        model,
-        "Model-only reversibility failed for {platform:?}\n--- emitted ---\n{}",
-        emitted.lines(emitted.root, false).join("\n")
-    );
-
-    // Also via render_tree with empty residual
-    let model_only_device = NeutralDeviceConfig {
-        neutral: model.neutral.clone(),
-        vendor_ext: model.vendor_ext.clone(),
-        residual: ResidualConfig::empty_for_platform(platform),
-        provenance: None,
-    };
-    let rendered_mo = render_tree(&model_only_device, platform, RenderMode::Strict)
-        .expect("render model-only strict");
-    let relowered_mo =
-        lower_tree_model_only_ref(&rendered_mo.tree).expect("re-lower model-only strict");
-    assert_eq!(relowered_mo, model);
-
-    // Invariant 2: Full lossless same-vendor Strict round-trip
-    let lowered_full = lower_tree(&source_tree).expect("full lower_tree");
-    assert_eq!(lowered_full.neutral, model.neutral);
-    let rendered_full =
-        render_tree(&lowered_full, platform, RenderMode::Strict).expect("strict render");
-    assert!(rendered_full.dropped_residual.is_none());
-    let relowered_full = lower_tree(&rendered_full.tree).expect("re-lower full strict");
-    assert_eq!(
-        relowered_full.neutral,
-        lowered_full.neutral,
-        "Full round-trip model mismatch for {platform:?}\n--- rendered ---\n{}",
-        rendered_full
-            .tree
-            .lines(rendered_full.tree.root, false)
-            .join("\n")
-    );
-    assert_eq!(
-        relowered_full.residual,
-        lowered_full.residual,
-        "Full round-trip residual mismatch for {platform:?}\n--- orig residual ---\n{}\n--- relowered residual ---\n{}",
-        lowered_full
-            .residual
-            .tree
-            .lines(lowered_full.residual.tree.root, false)
-            .join("\n"),
-        relowered_full
-            .residual
-            .tree
-            .lines(relowered_full.residual.tree.root, false)
-            .join("\n"),
-    );
-
-    // Invariant 3: Idempotent second emit
-    let emitted_second = codec
-        .emit(&relowered.neutral, relowered.vendor_ext.as_deref())
-        .expect("second emit");
-    assert_eq!(
-        emitted_second.lines(emitted_second.root, false),
-        emitted.lines(emitted.root, false),
-        "Idempotent second emit failed for {platform:?}"
-    );
-}
-
-// ============================================================================
 // 1. FortiOS: interfaces (aggregate, tunnel, vlanid, interface, status, vdom)
-// ============================================================================
 
 #[test]
 fn fortios_interface_aggregate_tunnel_vlan_and_vdom_round_trip() {
@@ -158,9 +78,7 @@ end
     assert_full_reversibility(Platform::FortinetFortios, raw);
 }
 
-// ============================================================================
 // 2. FortiOS: firewall address & addrgrp -> network_object_groups
-// ============================================================================
 
 #[test]
 fn fortios_firewall_address_and_addrgrp_round_trip() {
@@ -203,18 +121,12 @@ end
         .network_object_groups;
 
     assert!(groups.contains_key("CORP_LAN"));
-    assert_eq!(
-        groups["CORP_LAN"].prefixes,
-        vec!["10.10.0.0/24".parse::<Ipv4Prefix>().unwrap()]
-    );
+    assert_eq!(groups["CORP_LAN"].prefixes, vec![v4_pfx("10.10.0.0/24")]);
 
     assert!(groups.contains_key("DMZ_RANGE"));
     assert_eq!(
         groups["DMZ_RANGE"].prefixes,
-        vec![
-            "192.0.2.10/31".parse::<Ipv4Prefix>().unwrap(),
-            "192.0.2.12/31".parse::<Ipv4Prefix>().unwrap(),
-        ]
+        vec![v4_pfx("192.0.2.10/31"), v4_pfx("192.0.2.12/31"),]
     );
 
     assert!(groups.contains_key("PARTNER_FQDN"));
@@ -239,9 +151,7 @@ end
     assert_full_reversibility(Platform::FortinetFortios, raw);
 }
 
-// ============================================================================
 // 3. FortiOS: router bgp & router ospf
-// ============================================================================
 
 #[allow(clippy::cognitive_complexity, clippy::too_many_lines)]
 #[test]
@@ -369,9 +279,7 @@ end
     assert_full_reversibility(Platform::FortinetFortios, raw);
 }
 
-// ============================================================================
 // 4. Platform disambiguation: ArubaAoscx -> HpProcurve
-// ============================================================================
 
 #[test]
 fn detect_platform_override_aruba_aoscx_to_hp_procurve_header() {
@@ -420,9 +328,7 @@ interface 1/1/1
     );
 }
 
-// ============================================================================
 // 5. Aruba AOS-CX: LAG LACP, loopback/vlan + VRF attach, static routes, BGP
-// ============================================================================
 
 #[allow(clippy::cognitive_complexity, clippy::too_many_lines)]
 #[test]
@@ -499,13 +405,13 @@ ntp server 10.0.0.1
 
     assert_eq!(
         model.interfaces["loopback 0"].ipv4_addresses(),
-        vec!["10.255.0.1/32".parse::<Ipv4Prefix>().unwrap()]
+        vec![v4_pfx("10.255.0.1/32")]
     );
 
     assert_eq!(model.interfaces["vlan 10"].vrf(), Some("TENANT"));
     assert_eq!(
         model.interfaces["vlan 10"].ipv4_addresses(),
-        vec!["10.10.0.1/24".parse::<Ipv4Prefix>().unwrap()]
+        vec![v4_pfx("10.10.0.1/24")]
     );
 
     assert_eq!(model.routing.static_routes.len(), 2);
