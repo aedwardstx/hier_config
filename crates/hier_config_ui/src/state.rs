@@ -49,7 +49,7 @@ pub struct StudioQuery {
     /// Selected `VisualGraph` semantic lens slug.
     #[serde(default)]
     pub lens: Option<String>,
-    /// Swimlane grouping strategy (`architectural_layer`, `site_pod`, `bgp_as_vrf`, `connected_component`).
+    /// Swimlane grouping strategy (`architectural_layer`, `site_pod`, `bgp_asn`, `mlag_vpc`, `l2_domain`, `vrf`, `connected_component`; legacy `bgp_as_vrf`).
     #[serde(default)]
     pub group_by: Option<String>,
     /// Include Management / OOB plane links and pure-OOB devices (default `false`).

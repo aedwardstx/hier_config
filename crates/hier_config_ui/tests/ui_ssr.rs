@@ -476,7 +476,10 @@ async fn ssr_topology_canvas_group_by_mgmt_chip_tier_info_bundles_and_spotlight_
             "data-testid=\"group-by-select\"",
             "Group: Architectural Layer",
             "Group: Site / Pod",
-            "Group: BGP AS / VRF",
+            "Group: BGP AS",
+            "Group: MLAG / vPC",
+            "Group: L2 Domain",
+            "Group: VRF",
             "Group: Connected Component",
             "class=\"viz-tier-info\"",
             "data-tier-info=\"",
@@ -505,6 +508,25 @@ async fn ssr_topology_canvas_group_by_mgmt_chip_tier_info_bundles_and_spotlight_
         &pod_html,
         &["value=\"site_pod\" selected", "include_mgmt=false", "POD:"],
     );
+
+    // Verify all new dedicated Group By modes (and legacy bgp_as_vrf alias) route cleanly with 200 OK
+    for slug in ["bgp_asn", "mlag_vpc", "l2_domain", "vrf"] {
+        let route = format!(
+            "/?snapshot=scenario:bgp_session_mcdc&tab=topology&lens=l3_routing&group_by={slug}"
+        );
+        let gb_html = get_ok(&app, &route).await;
+        let expected_selected = format!("value=\"{slug}\" selected");
+        assert!(
+            gb_html.contains(&expected_selected),
+            "expected {expected_selected} in SSR HTML for group_by={slug}"
+        );
+    }
+    let legacy_html = get_ok(
+        &app,
+        "/?snapshot=scenario:bgp_session_mcdc&tab=topology&lens=l3_routing&group_by=bgp_as_vrf",
+    )
+    .await;
+    assert!(legacy_html.contains("data-testid=\"group-by-select\""));
 }
 
 #[tokio::test]

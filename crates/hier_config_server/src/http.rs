@@ -70,7 +70,7 @@ pub struct LoadDirectoryRequest {
 pub struct GraphQuery {
     /// Semantic lens name (`l1_interfaces`, `l2_stp`, `l3_routing`, `vrf_evpn_multicast`, `security_nat`, `epistemic_trust`).
     pub lens: Option<String>,
-    /// Swimlane grouping strategy (`architectural_layer`, `site_pod`, `bgp_as_vrf`, `connected_component`).
+    /// Swimlane grouping strategy (`architectural_layer`, `site_pod`, `bgp_asn`, `mlag_vpc`, `l2_domain`, `vrf`, `connected_component`; legacy `bgp_as_vrf`).
     pub group_by: Option<String>,
     /// Include Management / OOB plane links and pure-OOB devices (default `false`).
     #[serde(default)]

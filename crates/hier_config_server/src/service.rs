@@ -1228,6 +1228,9 @@ pub fn parse_lens_param(raw: Option<&str>) -> Result<Lens, ServerError> {
 
 /// Parses a `GroupBy` from an optional query string parameter (defaulting to `GroupBy::ArchitecturalLayer`).
 ///
+/// Supports `architectural_layer`, `site_pod`, `bgp_asn`, `mlag_vpc`, `l2_domain`, `vrf`,
+/// `connected_component`, and legacy alias `bgp_as_vrf`.
+///
 /// # Errors
 ///
 /// Returns [`ServerError::BadRequest`] if the `group_by` string is unknown.

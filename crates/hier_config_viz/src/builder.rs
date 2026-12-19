@@ -390,7 +390,12 @@ pub fn build_visual_graph_from_snapshot(
     }
 
     // Phase 1.3: Apply requested GroupBy swimlane mode before deterministic layout.
-    apply_group_by(opts.group_by, &mut nodes, &edges);
+    apply_group_by(
+        opts.group_by,
+        &mut nodes,
+        &edges,
+        Some((snapshot, &topology)),
+    );
 
     nodes.sort_by(|a, b| a.id.cmp(&b.id));
     edges.sort_by(|a, b| {
@@ -566,7 +571,7 @@ pub fn build_lazy_overview_graph(
     nodes.sort_by(|a, b| a.id.cmp(&b.id));
     let edges: Vec<VisualEdge> = Vec::new();
     let mut groups: Vec<VisualGroup> = Vec::new();
-    apply_group_by(opts.group_by, &mut nodes, &edges);
+    apply_group_by(opts.group_by, &mut nodes, &edges, None);
     assign_deterministic_layout(&mut nodes, &edges, &mut groups, &[]);
 
     let folded_cohorts = nodes.len();
@@ -1071,6 +1076,13 @@ fn build_device_metadata(
         if let Some(rid) = bgp.router_id {
             metadata.insert("router_id".to_string(), rid.to_string());
         }
+    }
+    if let Some(mlag) = dev
+        .neutral
+        .mlag()
+        .filter(|m| !m.domain_id.trim().is_empty())
+    {
+        metadata.insert("mlag_domain".to_string(), mlag.domain_id.trim().to_string());
     }
     let (primary_ip, ips, iface_summaries) = collect_interface_summaries(dev);
     if let Some(primary) = primary_ip {
@@ -2616,13 +2628,13 @@ fn bundle_parallel_edges(edges: &mut Vec<VisualEdge>) {
     *edges = out;
 }
 
-fn assign_keyed_tiers(
+fn assign_keyed_tiers<K: Ord>(
     nodes: &mut [VisualNode],
-    key_fn: impl Fn(&VisualNode) -> String,
-    label_fn: impl Fn(String) -> String,
+    key_fn: impl Fn(&VisualNode) -> K,
+    label_fn: impl Fn(K) -> String,
 ) {
-    let keys: BTreeSet<String> = nodes.iter().map(&key_fn).collect();
-    let key_to_tier: BTreeMap<String, u8> = keys
+    let keys: BTreeSet<K> = nodes.iter().map(&key_fn).collect();
+    let key_to_tier: BTreeMap<K, u8> = keys
         .into_iter()
         .enumerate()
         .map(|(i, k)| (k, u8::try_from(i).unwrap_or(u8::MAX)))
@@ -2634,8 +2646,324 @@ fn assign_keyed_tiers(
     }
 }
 
-#[allow(clippy::too_many_lines)]
-fn apply_group_by(group_by: GroupBy, nodes: &mut [VisualNode], edges: &[VisualEdge]) {
+fn primary_vrf_of(node: &VisualNode) -> Option<String> {
+    let vrfs: Vec<&str> = node.metadata.get("vrf_list").map_or_default(|raw| {
+        raw.split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect()
+    });
+    let is_default_vrf = |v: &str| {
+        v.eq_ignore_ascii_case("default")
+            || v.eq_ignore_ascii_case("global")
+            || v.eq_ignore_ascii_case("grt")
+    };
+    vrfs.iter()
+        .copied()
+        .find(|v| !is_default_vrf(v) && !is_mgmt_vrf(v))
+        .or_else(|| vrfs.iter().copied().find(|v| !is_default_vrf(v)))
+        .map(str::to_string)
+}
+
+fn format_mlag_domain_label(platform: Option<&str>, domain_id: &str) -> String {
+    let plat_lower = platform.unwrap_or_default().to_ascii_lowercase();
+    let dom = domain_id.trim();
+    if plat_lower.contains("nxos") {
+        format!("vPC Domain {dom}")
+    } else if plat_lower.contains("aoscx")
+        || dom.eq_ignore_ascii_case("vsx")
+        || dom.to_ascii_lowercase().starts_with("vsx-")
+    {
+        format!("VSX: {dom}")
+    } else if dom.chars().all(|c| c.is_ascii_digit()) {
+        format!("vPC Domain {dom}")
+    } else {
+        format!("MLAG: {dom}")
+    }
+}
+
+const fn is_non_default_vlan(vlan: u16) -> bool {
+    !matches!(vlan, 1 | 1002..=1005)
+}
+
+fn collect_device_non_default_vlans(dev: &NeutralDeviceConfig) -> BTreeSet<u16> {
+    const MAX_ALLOWED_VLAN_EXPANSION: usize = 512;
+    let mut vlans = BTreeSet::new();
+    if let Some(sw) = dev.neutral.switching.as_deref() {
+        for &vid in sw.vlans.keys() {
+            if is_non_default_vlan(vid) {
+                vlans.insert(vid);
+            }
+        }
+    }
+    for iface in dev.neutral.interfaces.values() {
+        if let Some(vid) = iface.access_vlan()
+            && is_non_default_vlan(vid)
+        {
+            vlans.insert(vid);
+        }
+        if let Some(vid) = iface.native_vlan()
+            && is_non_default_vlan(vid)
+        {
+            vlans.insert(vid);
+        }
+        if let Some(allowed) = iface.allowed_vlans()
+            && allowed.len() <= MAX_ALLOWED_VLAN_EXPANSION
+        {
+            for vid in allowed {
+                if is_non_default_vlan(vid) {
+                    vlans.insert(vid);
+                }
+            }
+        }
+    }
+    vlans
+}
+
+fn format_l2_domain_label(domain_num: usize, vlans: &BTreeSet<u16>) -> String {
+    if vlans.is_empty() {
+        return format!("L2 Domain {domain_num} (STP / Default VLAN)");
+    }
+    if vlans.len() == 1
+        && let Some(&v) = vlans.iter().next()
+    {
+        return format!("L2 Domain {domain_num} (VLAN {v})");
+    }
+    let sample: Vec<String> = vlans.iter().take(4).map(u16::to_string).collect();
+    if vlans.len() <= 4 {
+        format!("L2 Domain {domain_num} (VLANs {})", sample.join(", "))
+    } else {
+        format!("L2 Domain {domain_num} (VLANs {}, …)", sample.join(", "))
+    }
+}
+
+fn link_l2_pair(has_l2: &mut [bool], adj: &mut [Vec<usize>], u: usize, v: usize) {
+    if u != v {
+        has_l2[u] = true;
+        has_l2[v] = true;
+        adj[u].push(v);
+        adj[v].push(u);
+    }
+}
+
+fn connect_chain(adj: &mut [Vec<usize>], members: &[usize]) {
+    for w in members.windows(2) {
+        adj[w[0]].push(w[1]);
+        adj[w[1]].push(w[0]);
+    }
+}
+
+fn populate_l2_snapshot_signals(
+    nodes: &[VisualNode],
+    id_to_idx: &BTreeMap<&str, usize>,
+    snapshot: &NetworkSnapshot,
+    topology: &SynthesizedTopology,
+    has_l2: &mut [bool],
+    node_vlans: &mut [BTreeSet<u16>],
+    adj: &mut [Vec<usize>],
+) {
+    for (idx, node) in nodes.iter().enumerate() {
+        if let Some(dev) = snapshot.device(&node.id) {
+            let has_sw_cfg = dev
+                .neutral
+                .switching
+                .as_deref()
+                .is_some_and(|s| !s.vlans.is_empty() || s.stp.is_some() || s.mlag.is_some());
+            if has_sw_cfg || dev.neutral.interfaces.values().any(|i| i.l2.is_some()) {
+                has_l2[idx] = true;
+            }
+            node_vlans[idx].extend(collect_device_non_default_vlans(dev));
+        }
+    }
+    for edge in topology.layer2.edges() {
+        if let (Some(&u), Some(&v)) = (
+            id_to_idx.get(edge.node1.node.as_str()),
+            id_to_idx.get(edge.node2.node.as_str()),
+        ) {
+            link_l2_pair(has_l2, adj, u, v);
+        }
+    }
+    for pair in &topology.mlag_pairs {
+        if let (Some(&u), Some(&v)) = (
+            id_to_idx.get(pair.node1.as_str()),
+            id_to_idx.get(pair.node2.as_str()),
+        ) {
+            link_l2_pair(has_l2, adj, u, v);
+        }
+    }
+    for (&vlan, stp_vlan) in topology.stp.vlans() {
+        let mut members: Vec<usize> = stp_vlan
+            .ports
+            .keys()
+            .filter_map(|ni| id_to_idx.get(ni.node.as_str()).copied())
+            .collect();
+        members.sort_unstable();
+        members.dedup();
+        for &m in &members {
+            has_l2[m] = true;
+            if is_non_default_vlan(vlan) {
+                node_vlans[m].insert(vlan);
+            }
+        }
+        connect_chain(adj, &members);
+    }
+}
+
+fn collect_l2_components(
+    has_l2: &[bool],
+    node_vlans: &[BTreeSet<u16>],
+    adj: &[Vec<usize>],
+) -> Vec<(Vec<usize>, BTreeSet<u16>)> {
+    let mut visited = vec![false; has_l2.len()];
+    let mut domains: Vec<(Vec<usize>, BTreeSet<u16>)> = Vec::new();
+    for start in 0..has_l2.len() {
+        if !has_l2[start] || visited[start] {
+            continue;
+        }
+        let mut comp = Vec::new();
+        let mut comp_vlans = BTreeSet::new();
+        let mut q = VecDeque::new();
+        visited[start] = true;
+        q.push_back(start);
+        while let Some(u) = q.pop_front() {
+            comp.push(u);
+            comp_vlans.extend(&node_vlans[u]);
+            for &v in &adj[u] {
+                if has_l2[v] && !visited[v] {
+                    visited[v] = true;
+                    q.push_back(v);
+                }
+            }
+        }
+        comp.sort_unstable();
+        domains.push((comp, comp_vlans));
+    }
+    domains.sort_by(|a, b| {
+        b.0.len()
+            .cmp(&a.0.len())
+            .then_with(|| a.1.iter().next().cmp(&b.1.iter().next()))
+            .then_with(|| a.0.first().cmp(&b.0.first()))
+    });
+    domains
+}
+
+fn apply_l2_domain_grouping(
+    nodes: &mut [VisualNode],
+    edges: &[VisualEdge],
+    ctx: Option<(&NetworkSnapshot, &SynthesizedTopology)>,
+) {
+    let id_to_idx = build_node_index(nodes);
+    let mut has_l2 = vec![false; nodes.len()];
+    let mut node_vlans: Vec<BTreeSet<u16>> = vec![BTreeSet::new(); nodes.len()];
+    let mut adj: Vec<Vec<usize>> = vec![Vec::new(); nodes.len()];
+
+    for edge in edges {
+        if matches!(edge.protocol.as_str(), "stp" | "l2" | "mlag")
+            && let (Some(&u), Some(&v)) = (
+                id_to_idx.get(edge.source.as_str()),
+                id_to_idx.get(edge.target.as_str()),
+            )
+        {
+            link_l2_pair(&mut has_l2, &mut adj, u, v);
+        }
+    }
+    if let Some((snapshot, topology)) = ctx {
+        populate_l2_snapshot_signals(
+            nodes,
+            &id_to_idx,
+            snapshot,
+            topology,
+            &mut has_l2,
+            &mut node_vlans,
+            &mut adj,
+        );
+    }
+
+    let mut by_vlan: BTreeMap<u16, Vec<usize>> = BTreeMap::new();
+    for (idx, vlans) in node_vlans.iter().enumerate() {
+        for &v in vlans {
+            by_vlan.entry(v).or_default().push(idx);
+        }
+    }
+    for members in by_vlan.values() {
+        connect_chain(&mut adj, members);
+    }
+
+    let domains = collect_l2_components(&has_l2, &node_vlans, &adj);
+    let domain_count = domains.len();
+    for (d_idx, (comp, vlans)) in domains.into_iter().enumerate() {
+        let tier_u8 = u8::try_from(d_idx).unwrap_or(u8::MAX);
+        let label = format_l2_domain_label(d_idx + 1, &vlans);
+        for idx in comp {
+            nodes[idx].tier = tier_u8;
+            nodes[idx].tier_label.clone_from(&label);
+        }
+    }
+
+    let l3_tier = u8::try_from(domain_count).unwrap_or(u8::MAX);
+    for (idx, node) in nodes.iter_mut().enumerate() {
+        if !has_l2[idx] {
+            node.tier = l3_tier;
+            node.tier_label = "L3-Only / No L2".to_string();
+        }
+    }
+}
+
+fn apply_connected_component_grouping(nodes: &mut [VisualNode], edges: &[VisualEdge]) {
+    let id_to_idx = build_node_index(nodes);
+    let mut adj: Vec<Vec<usize>> = vec![Vec::new(); nodes.len()];
+    for edge in edges {
+        if let (Some(&u), Some(&v)) = (
+            id_to_idx.get(edge.source.as_str()),
+            id_to_idx.get(edge.target.as_str()),
+        ) {
+            adj[u].push(v);
+            adj[v].push(u);
+        }
+    }
+    let mut visited = vec![false; nodes.len()];
+    let mut components: Vec<Vec<usize>> = Vec::new();
+    for start in 0..nodes.len() {
+        if visited[start] {
+            continue;
+        }
+        let mut comp = Vec::new();
+        let mut q = VecDeque::new();
+        visited[start] = true;
+        q.push_back(start);
+        while let Some(u) = q.pop_front() {
+            comp.push(u);
+            for &v in &adj[u] {
+                if !visited[v] {
+                    visited[v] = true;
+                    q.push_back(v);
+                }
+            }
+        }
+        comp.sort_unstable();
+        components.push(comp);
+    }
+    components.sort_by(|a, b| {
+        b.len()
+            .cmp(&a.len())
+            .then_with(|| a.first().cmp(&b.first()))
+    });
+    for (c_idx, comp) in components.into_iter().enumerate() {
+        let tier_u8 = u8::try_from(c_idx).unwrap_or(u8::MAX);
+        let label = format!("Component {} ({} nodes)", c_idx + 1, comp.len());
+        for idx in comp {
+            nodes[idx].tier = tier_u8;
+            nodes[idx].tier_label.clone_from(&label);
+        }
+    }
+}
+
+fn apply_group_by(
+    group_by: GroupBy,
+    nodes: &mut [VisualNode],
+    edges: &[VisualEdge],
+    ctx: Option<(&NetworkSnapshot, &SynthesizedTopology)>,
+) {
     match group_by {
         GroupBy::ArchitecturalLayer => {}
         GroupBy::SitePod => assign_keyed_tiers(
@@ -2647,18 +2975,52 @@ fn apply_group_by(group_by: GroupBy, nodes: &mut [VisualNode], edges: &[VisualEd
             },
             |k| format!("Pod: {k}"),
         ),
+        GroupBy::BgpAsn => assign_keyed_tiers(
+            nodes,
+            |n| {
+                n.metadata.get("bgp_as").map_or_else(
+                    || (2_u8, 0_u32, "No BGP".to_string()),
+                    |asn| {
+                        asn.parse::<u32>().map_or_else(
+                            |_| (1_u8, 0_u32, format!("AS {asn}")),
+                            |num| (0_u8, num, format!("AS {num}")),
+                        )
+                    },
+                )
+            },
+            |(_, _, label)| label,
+        ),
+        GroupBy::MlagVpc => assign_keyed_tiers(
+            nodes,
+            |n| {
+                n.metadata
+                    .get("mlag_domain")
+                    .map(|s| s.trim())
+                    .filter(|s| !s.is_empty())
+                    .map_or_else(
+                        || (1_u8, "Standalone".to_string()),
+                        |dom| (0_u8, format_mlag_domain_label(n.platform.as_deref(), dom)),
+                    )
+            },
+            |(_, label)| label,
+        ),
+        GroupBy::L2Domain => apply_l2_domain_grouping(nodes, edges, ctx),
+        GroupBy::Vrf => assign_keyed_tiers(
+            nodes,
+            |n| {
+                primary_vrf_of(n).map_or_else(
+                    || (1_u8, "Default / Global VRF".to_string()),
+                    |vrf| (0_u8, format!("VRF {vrf}")),
+                )
+            },
+            |(_, label)| label,
+        ),
         GroupBy::BgpAsVrf => assign_keyed_tiers(
             nodes,
             |n| {
                 if let Some(asn) = n.metadata.get("bgp_as") {
                     format!("AS {asn}")
-                } else if let Some(vrf) = n
-                    .metadata
-                    .get("vrf_list")
-                    .and_then(|v| v.split(',').next())
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                {
+                } else if let Some(vrf) = primary_vrf_of(n) {
                     format!("VRF {vrf}")
                 } else {
                     "No BGP AS / Default VRF".to_string()
@@ -2666,54 +3028,7 @@ fn apply_group_by(group_by: GroupBy, nodes: &mut [VisualNode], edges: &[VisualEd
             },
             |k| k,
         ),
-        GroupBy::ConnectedComponent => {
-            let id_to_idx = build_node_index(nodes);
-            let mut adj: Vec<Vec<usize>> = vec![Vec::new(); nodes.len()];
-            for edge in edges {
-                if let (Some(&u), Some(&v)) = (
-                    id_to_idx.get(edge.source.as_str()),
-                    id_to_idx.get(edge.target.as_str()),
-                ) {
-                    adj[u].push(v);
-                    adj[v].push(u);
-                }
-            }
-            let mut visited = vec![false; nodes.len()];
-            let mut components: Vec<Vec<usize>> = Vec::new();
-            for start in 0..nodes.len() {
-                if visited[start] {
-                    continue;
-                }
-                let mut comp = Vec::new();
-                let mut q = VecDeque::new();
-                visited[start] = true;
-                q.push_back(start);
-                while let Some(u) = q.pop_front() {
-                    comp.push(u);
-                    for &v in &adj[u] {
-                        if !visited[v] {
-                            visited[v] = true;
-                            q.push_back(v);
-                        }
-                    }
-                }
-                comp.sort_unstable();
-                components.push(comp);
-            }
-            components.sort_by(|a, b| {
-                b.len()
-                    .cmp(&a.len())
-                    .then_with(|| a.first().cmp(&b.first()))
-            });
-            for (c_idx, comp) in components.into_iter().enumerate() {
-                let tier_u8 = u8::try_from(c_idx).unwrap_or(u8::MAX);
-                let label = format!("Component {} ({} nodes)", c_idx + 1, comp.len());
-                for idx in comp {
-                    nodes[idx].tier = tier_u8;
-                    nodes[idx].tier_label.clone_from(&label);
-                }
-            }
-        }
+        GroupBy::ConnectedComponent => apply_connected_component_grouping(nodes, edges),
     }
 }
 
