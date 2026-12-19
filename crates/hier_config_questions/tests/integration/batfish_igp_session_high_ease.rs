@@ -21,8 +21,7 @@ use hier_config_ir::{
     EigrpNetwork, EigrpProcess, EigrpRedistributeEntry, EigrpSeedMetric, IpPrefix, NeutralConfig,
     NeutralDeviceConfig, OspfAdvancedConfig, OspfDefaultOriginate, OspfExternalMetricType,
     OspfNetworkType, OspfProcess, OspfRedistributePolicy, OspfRedistributeSource, SecretValue,
-    StaticRoute, StaticRouteNextHop, SwitchportMode, VrfLeakConfig, VxlanVniConfig,
-    infer_ospf_router_id,
+    SwitchportMode, VrfLeakConfig, VxlanVniConfig, infer_ospf_router_id,
 };
 use hier_config_questions::{
     AnswerValue, BgpPeerConfigurationQuestion, BgpSessionCompatibilityQuestion, BgpSessionStatus,
@@ -31,8 +30,24 @@ use hier_config_questions::{
 };
 use hier_config_topology::{Layer1Topology, NetworkSnapshot, NodeInterface};
 
-use crate::common::row_str;
-use crate::common::{iface_v4, v4_str as v4, v6_str as v6};
+use crate::common::{
+    add_v4, dp_from_models, find_row, iface_v4, row_str, snap_from_models, static_route_discard,
+    v4_str as v4, v6_str as v6,
+};
+
+fn ospf_router(ifaces: &[(&str, &str, Option<u32>)], redist_conn: bool) -> NeutralConfig {
+    let mut r = NeutralConfig::new();
+    let mut ospf = OspfProcess::new("1");
+    for &(name, cidr, area) in ifaces {
+        add_v4(&mut r, name, cidr);
+        if let Some(a) = area {
+            ospf.interface_areas.insert(name.to_string(), a);
+        }
+    }
+    ospf.redistribute_connected = redist_conn;
+    r.routing.ospf_processes.push(ospf);
+    r
+}
 
 fn build_two_router_ospf_snapshot(
     r1_adv: OspfAdvancedConfig,
@@ -69,25 +84,36 @@ fn build_two_router_ospf_snapshot(
 
 #[test]
 fn ospf_priority_zero_blocks_dr_election_on_broadcast_and_nbma_but_allows_p2p() {
-    // 1. Both priority 0 on Broadcast segment -> DR election fails, no adjacency or routes.
-    let mut adv1 = OspfAdvancedConfig::default();
-    adv1.ospf_priority
-        .insert("GigabitEthernet0/0".to_string(), 0);
-    let mut adv2 = OspfAdvancedConfig::default();
-    adv2.ospf_priority
-        .insert("GigabitEthernet0/0".to_string(), 0);
-    let snap =
-        build_two_router_ospf_snapshot(adv1, adv2, None, None, "10.0.12.1/30", "10.0.12.2/30");
-    let dp = Dataplane::from_snapshot(&snap);
+    let mk_adv = |prio: u8, nbma: bool, p2p: bool| {
+        let mut adv = OspfAdvancedConfig::default();
+        adv.ospf_priority.insert("GigabitEthernet0/0".into(), prio);
+        if nbma {
+            adv.ospf_non_broadcast_interfaces
+                .insert("GigabitEthernet0/0".into());
+        }
+        if p2p {
+            adv.ospf_network_type
+                .insert("GigabitEthernet0/0".into(), OspfNetworkType::PointToPoint);
+        }
+        adv
+    };
+    let build_dp = |a1, a2| {
+        Dataplane::from_snapshot(&build_two_router_ospf_snapshot(
+            a1,
+            a2,
+            None,
+            None,
+            "10.0.12.1/30",
+            "10.0.12.2/30",
+        ))
+    };
 
+    // 1. Both priority 0 on Broadcast segment -> DR election fails, no adjacency or routes.
+    let dp = build_dp(mk_adv(0, false, false), mk_adv(0, false, false));
     let compat = OspfSessionCompatibilityQuestion::new()
         .with_nodes(vec!["r1".to_string()])
         .execute(&dp);
-    let link_row = compat
-        .rows()
-        .iter()
-        .find(|r| row_str(r, "interface") == Some("GigabitEthernet0/0"))
-        .expect("r1 link row");
+    let link_row = find_row(&compat, "interface", "GigabitEthernet0/0");
     assert_eq!(
         row_str(link_row, "status"),
         Some(OspfSessionStatus::Incompatible.as_str())
@@ -98,103 +124,47 @@ fn ospf_priority_zero_blocks_dr_election_on_broadcast_and_nbma_but_allows_p2p() 
             .contains("priority 0")
     );
     assert!(OspfEdgesQuestion::new().execute(&dp).is_empty());
-    let r2_rib = dp.vrf_rib("r2", DEFAULT_VRF).expect("r2 rib");
     assert!(
-        r2_rib
+        dp.vrf_rib("r2", DEFAULT_VRF)
+            .expect("r2 rib")
             .routes_for_prefix(IpPrefix::V4(v4("10.1.0.1/32")))
             .is_none(),
         "no OSPF routes should be exchanged when all peers on broadcast segment have priority 0"
     );
 
-    // 2. Both priority 0 on NBMA segment -> DR election also fails.
-    let mut nbma1 = OspfAdvancedConfig::default();
-    nbma1
-        .ospf_non_broadcast_interfaces
-        .insert("GigabitEthernet0/0".to_string());
-    nbma1
-        .ospf_priority
-        .insert("GigabitEthernet0/0".to_string(), 0);
-    let mut nbma2 = OspfAdvancedConfig::default();
-    nbma2
-        .ospf_non_broadcast_interfaces
-        .insert("GigabitEthernet0/0".to_string());
-    nbma2
-        .ospf_priority
-        .insert("GigabitEthernet0/0".to_string(), 0);
-    let snap_nbma =
-        build_two_router_ospf_snapshot(nbma1, nbma2, None, None, "10.0.12.1/30", "10.0.12.2/30");
-    let dp_nbma = Dataplane::from_snapshot(&snap_nbma);
-    assert!(OspfEdgesQuestion::new().execute(&dp_nbma).is_empty());
-
-    // 3. One peer priority 0, other priority 1 on Broadcast -> DR elected, routes exchanged.
-    let mut mixed1 = OspfAdvancedConfig::default();
-    mixed1
-        .ospf_priority
-        .insert("GigabitEthernet0/0".to_string(), 0);
-    let mut mixed2 = OspfAdvancedConfig::default();
-    mixed2
-        .ospf_priority
-        .insert("GigabitEthernet0/0".to_string(), 1);
-    let snap_mixed =
-        build_two_router_ospf_snapshot(mixed1, mixed2, None, None, "10.0.12.1/30", "10.0.12.2/30");
-    let dp_mixed = Dataplane::from_snapshot(&snap_mixed);
-    assert_eq!(OspfEdgesQuestion::new().execute(&dp_mixed).len(), 2);
-    assert!(
-        dp_mixed
-            .vrf_rib("r2", DEFAULT_VRF)
-            .expect("r2 rib")
-            .routes_for_prefix(IpPrefix::V4(v4("10.1.0.1/32")))
-            .is_some()
-    );
-
-    // 4. Both priority 0 on Point-to-Point -> no DR election needed, routes exchanged.
-    let mut p2p1 = OspfAdvancedConfig::default();
-    p2p1.ospf_network_type.insert(
-        "GigabitEthernet0/0".to_string(),
-        OspfNetworkType::PointToPoint,
-    );
-    p2p1.ospf_priority
-        .insert("GigabitEthernet0/0".to_string(), 0);
-    let mut p2p2 = OspfAdvancedConfig::default();
-    p2p2.ospf_network_type.insert(
-        "GigabitEthernet0/0".to_string(),
-        OspfNetworkType::PointToPoint,
-    );
-    p2p2.ospf_priority
-        .insert("GigabitEthernet0/0".to_string(), 0);
-    let snap_p2p =
-        build_two_router_ospf_snapshot(p2p1, p2p2, None, None, "10.0.12.1/30", "10.0.12.2/30");
-    let dp_p2p = Dataplane::from_snapshot(&snap_p2p);
-    assert_eq!(OspfEdgesQuestion::new().execute(&dp_p2p).len(), 2);
-    assert!(
-        dp_p2p
-            .vrf_rib("r2", DEFAULT_VRF)
-            .expect("r2 rib")
-            .routes_for_prefix(IpPrefix::V4(v4("10.1.0.1/32")))
-            .is_some()
-    );
+    // 2. NBMA (both 0 -> 0 edges), 3. Broadcast mixed (0 & 1 -> 2 edges + route), 4. P2P (both 0 -> 2 edges + route).
+    for (a1, a2, expected_edges, expect_route) in [
+        (mk_adv(0, true, false), mk_adv(0, true, false), 0, false),
+        (mk_adv(0, false, false), mk_adv(1, false, false), 2, true),
+        (mk_adv(0, false, true), mk_adv(0, false, true), 2, true),
+    ] {
+        let dp_case = build_dp(a1, a2);
+        assert_eq!(
+            OspfEdgesQuestion::new().execute(&dp_case).len(),
+            expected_edges
+        );
+        if expect_route {
+            assert!(
+                dp_case
+                    .vrf_rib("r2", DEFAULT_VRF)
+                    .expect("r2 rib")
+                    .routes_for_prefix(IpPrefix::V4(v4("10.1.0.1/32")))
+                    .is_some()
+            );
+        }
+    }
 }
 
 #[test]
 fn ospf_default_metric_applies_to_redistribute_connected_with_default_20() {
     let make_snap = |default_metric: Option<u32>, explicit_metric: Option<u32>| {
-        let mut r1 = NeutralConfig::new();
-        r1.interfaces.insert(
-            "GigabitEthernet0/0".to_string(),
-            iface_v4("GigabitEthernet0/0", "10.0.12.1/30"),
+        let mut r1 = ospf_router(
+            &[
+                ("GigabitEthernet0/0", "10.0.12.1/30", Some(0)),
+                ("GigabitEthernet0/1", "192.0.2.1/24", None),
+            ],
+            true,
         );
-        // Connected subnet NOT participating in OSPF directly, redistributed via redistribute connected.
-        r1.interfaces.insert(
-            "GigabitEthernet0/1".to_string(),
-            iface_v4("GigabitEthernet0/1", "192.0.2.1/24"),
-        );
-        let mut ospf1 = OspfProcess::new("1");
-        ospf1
-            .interface_areas
-            .insert("GigabitEthernet0/0".to_string(), 0);
-        ospf1.redistribute_connected = true;
-        r1.routing.ospf_processes.push(ospf1);
-
         let mut adv1 = OspfAdvancedConfig {
             default_metric,
             ..OspfAdvancedConfig::default()
@@ -213,21 +183,8 @@ fn ospf_default_metric_applies_to_redistribute_connected_with_default_20() {
         if !adv1.is_empty() {
             r1.routing.ospf_processes[0].advanced = Some(Box::new(adv1));
         }
-
-        let mut r2 = NeutralConfig::new();
-        r2.interfaces.insert(
-            "GigabitEthernet0/0".to_string(),
-            iface_v4("GigabitEthernet0/0", "10.0.12.2/30"),
-        );
-        let mut ospf2 = OspfProcess::new("1");
-        ospf2
-            .interface_areas
-            .insert("GigabitEthernet0/0".to_string(), 0);
-        r2.routing.ospf_processes.push(ospf2);
-
-        NetworkSnapshot::new()
-            .with_device("r1", NeutralDeviceConfig::from_model(r1))
-            .with_device("r2", NeutralDeviceConfig::from_model(r2))
+        let r2 = ospf_router(&[("GigabitEthernet0/0", "10.0.12.2/30", Some(0))], false);
+        snap_from_models([("r1", r1), ("r2", r2)])
     };
 
     for (default_metric, explicit_metric, expected_metric) in [
@@ -248,37 +205,15 @@ fn ospf_default_metric_applies_to_redistribute_connected_with_default_20() {
 
 #[test]
 fn ospf_admin_distance_and_external_admin_distance_overrides() {
-    let mut r1 = NeutralConfig::new();
-    r1.interfaces.insert(
-        "GigabitEthernet0/0".to_string(),
-        iface_v4("GigabitEthernet0/0", "10.0.12.1/30"),
+    let r1 = ospf_router(
+        &[
+            ("GigabitEthernet0/0", "10.0.12.1/30", Some(0)),
+            ("Loopback0", "10.1.1.1/32", Some(0)),
+            ("GigabitEthernet0/1", "198.51.100.1/24", None),
+        ],
+        true,
     );
-    r1.interfaces.insert(
-        "Loopback0".to_string(),
-        iface_v4("Loopback0", "10.1.1.1/32"),
-    );
-    r1.interfaces.insert(
-        "GigabitEthernet0/1".to_string(),
-        iface_v4("GigabitEthernet0/1", "198.51.100.1/24"),
-    );
-    let mut ospf1 = OspfProcess::new("1");
-    ospf1
-        .interface_areas
-        .insert("GigabitEthernet0/0".to_string(), 0);
-    ospf1.interface_areas.insert("Loopback0".to_string(), 0);
-    ospf1.redistribute_connected = true;
-    r1.routing.ospf_processes.push(ospf1);
-
-    let mut r2 = NeutralConfig::new();
-    r2.interfaces.insert(
-        "GigabitEthernet0/0".to_string(),
-        iface_v4("GigabitEthernet0/0", "10.0.12.2/30"),
-    );
-    let mut ospf2 = OspfProcess::new("1");
-    ospf2
-        .interface_areas
-        .insert("GigabitEthernet0/0".to_string(), 0);
-    r2.routing.ospf_processes.push(ospf2);
+    let mut r2 = ospf_router(&[("GigabitEthernet0/0", "10.0.12.2/30", Some(0))], false);
     let adv2 = OspfAdvancedConfig {
         admin_distance: Some(95),
         external_admin_distance: Some(150),
@@ -291,11 +226,7 @@ fn ospf_admin_distance_and_external_admin_distance_overrides() {
     assert_eq!(round_trip.effective_external_ad(), 150);
     r2.routing.ospf_processes[0].advanced = Some(Box::new(adv2));
 
-    let snap = NetworkSnapshot::new()
-        .with_device("r1", NeutralDeviceConfig::from_model(r1))
-        .with_device("r2", NeutralDeviceConfig::from_model(r2));
-
-    let dp = Dataplane::from_snapshot(&snap);
+    let (snap, dp) = dp_from_models([("r1", r1), ("r2", r2)]);
     let mut ribs: BTreeMap<String, BTreeMap<String, _>> = BTreeMap::new();
     for dev in snap.devices().keys() {
         if let Some(vrf_rib) = dp.vrf_rib(dev, DEFAULT_VRF) {
@@ -331,39 +262,20 @@ fn ospf_area_range_override_metric_sets_type3_summary_cost() {
     assert_eq!(parsed.override_metric(), Some(42));
 
     // Area 1 router (r1) -- ABR (r2) -- Area 0 router (r3).
-    let mut r1 = NeutralConfig::new();
-    r1.interfaces.insert(
-        "GigabitEthernet0/0".to_string(),
-        iface_v4("GigabitEthernet0/0", "10.0.12.1/30"),
+    let r1 = ospf_router(
+        &[
+            ("GigabitEthernet0/0", "10.0.12.1/30", Some(1)),
+            ("Loopback0", "10.10.1.1/24", Some(1)),
+        ],
+        false,
     );
-    r1.interfaces.insert(
-        "Loopback0".to_string(),
-        iface_v4("Loopback0", "10.10.1.1/24"),
+    let mut r2 = ospf_router(
+        &[
+            ("GigabitEthernet0/0", "10.0.12.2/30", Some(1)),
+            ("GigabitEthernet0/1", "10.0.23.1/30", Some(0)),
+        ],
+        false,
     );
-    let mut ospf1 = OspfProcess::new("1");
-    ospf1
-        .interface_areas
-        .insert("GigabitEthernet0/0".to_string(), 1);
-    ospf1.interface_areas.insert("Loopback0".to_string(), 1);
-    r1.routing.ospf_processes.push(ospf1);
-
-    let mut r2 = NeutralConfig::new();
-    r2.interfaces.insert(
-        "GigabitEthernet0/0".to_string(),
-        iface_v4("GigabitEthernet0/0", "10.0.12.2/30"),
-    );
-    r2.interfaces.insert(
-        "GigabitEthernet0/1".to_string(),
-        iface_v4("GigabitEthernet0/1", "10.0.23.1/30"),
-    );
-    let mut ospf2 = OspfProcess::new("1");
-    ospf2
-        .interface_areas
-        .insert("GigabitEthernet0/0".to_string(), 1);
-    ospf2
-        .interface_areas
-        .insert("GigabitEthernet0/1".to_string(), 0);
-    r2.routing.ospf_processes.push(ospf2);
     let mut adv2 = OspfAdvancedConfig::default();
     adv2.area_ranges.push(
         OspfAreaRange {
@@ -375,27 +287,11 @@ fn ospf_area_range_override_metric_sets_type3_summary_cost() {
         .with_override_metric(42),
     );
     r2.routing.ospf_processes[0].advanced = Some(Box::new(adv2));
-
-    let mut r3 = NeutralConfig::new();
-    r3.interfaces.insert(
-        "GigabitEthernet0/0".to_string(),
-        iface_v4("GigabitEthernet0/0", "10.0.23.2/30"),
-    );
-    let mut ospf3 = OspfProcess::new("1");
-    ospf3
-        .interface_areas
-        .insert("GigabitEthernet0/0".to_string(), 0);
-    ospf3
+    let mut r3 = ospf_router(&[("GigabitEthernet0/0", "10.0.23.2/30", Some(0))], false);
+    r3.routing.ospf_processes[0]
         .interface_costs
         .insert("GigabitEthernet0/0".to_string(), 5);
-    r3.routing.ospf_processes.push(ospf3);
-
-    let snap = NetworkSnapshot::new()
-        .with_device("r1", NeutralDeviceConfig::from_model(r1))
-        .with_device("r2", NeutralDeviceConfig::from_model(r2))
-        .with_device("r3", NeutralDeviceConfig::from_model(r3));
-
-    let dp = Dataplane::from_snapshot(&snap);
+    let (_, dp) = dp_from_models([("r1", r1), ("r2", r2), ("r3", r3)]);
     let r3_rib = dp.vrf_rib("r3", DEFAULT_VRF).expect("r3 rib");
     let summary = &r3_rib
         .routes_for_prefix(IpPrefix::V4(v4("10.10.0.0/16")))
@@ -412,72 +308,29 @@ fn ospf_area_range_override_metric_sets_type3_summary_cost() {
 
 #[test]
 fn ospf_default_information_originate_always_blocks_peer_default_route() {
-    let mut r1 = NeutralConfig::new();
-    r1.interfaces.insert(
-        "GigabitEthernet0/0".to_string(),
-        iface_v4("GigabitEthernet0/0", "10.0.12.1/30"),
-    );
-    let mut ospf1 = OspfProcess::new("1");
-    ospf1
-        .interface_areas
-        .insert("GigabitEthernet0/0".to_string(), 0);
-    r1.routing.ospf_processes.push(ospf1);
-    let adv1 = OspfAdvancedConfig {
-        default_information_originate: Some(OspfDefaultOriginate {
-            always: true,
-            metric: Some(1),
-            metric_type: OspfExternalMetricType::E2,
-            route_map: None,
-        }),
-        ..OspfAdvancedConfig::default()
+    let orig = |metric: u32| {
+        Some(Box::new(OspfAdvancedConfig {
+            default_information_originate: Some(OspfDefaultOriginate {
+                always: true,
+                metric: Some(metric),
+                metric_type: OspfExternalMetricType::E2,
+                route_map: None,
+            }),
+            ..OspfAdvancedConfig::default()
+        }))
     };
-    r1.routing.ospf_processes[0].advanced = Some(Box::new(adv1));
-
-    let mut r2 = NeutralConfig::new();
-    r2.interfaces.insert(
-        "GigabitEthernet0/0".to_string(),
-        iface_v4("GigabitEthernet0/0", "10.0.12.2/30"),
+    let mut r1 = ospf_router(&[("GigabitEthernet0/0", "10.0.12.1/30", Some(0))], false);
+    r1.routing.ospf_processes[0].advanced = orig(1);
+    let mut r2 = ospf_router(
+        &[
+            ("GigabitEthernet0/0", "10.0.12.2/30", Some(0)),
+            ("GigabitEthernet0/1", "10.0.23.1/30", Some(0)),
+        ],
+        false,
     );
-    r2.interfaces.insert(
-        "GigabitEthernet0/1".to_string(),
-        iface_v4("GigabitEthernet0/1", "10.0.23.1/30"),
-    );
-    let mut ospf2 = OspfProcess::new("1");
-    ospf2
-        .interface_areas
-        .insert("GigabitEthernet0/0".to_string(), 0);
-    ospf2
-        .interface_areas
-        .insert("GigabitEthernet0/1".to_string(), 0);
-    r2.routing.ospf_processes.push(ospf2);
-    let adv2 = OspfAdvancedConfig {
-        default_information_originate: Some(OspfDefaultOriginate {
-            always: true,
-            metric: Some(10),
-            metric_type: OspfExternalMetricType::E2,
-            route_map: None,
-        }),
-        ..OspfAdvancedConfig::default()
-    };
-    r2.routing.ospf_processes[0].advanced = Some(Box::new(adv2));
-
-    let mut r3 = NeutralConfig::new();
-    r3.interfaces.insert(
-        "GigabitEthernet0/0".to_string(),
-        iface_v4("GigabitEthernet0/0", "10.0.23.2/30"),
-    );
-    let mut ospf3 = OspfProcess::new("1");
-    ospf3
-        .interface_areas
-        .insert("GigabitEthernet0/0".to_string(), 0);
-    r3.routing.ospf_processes.push(ospf3);
-
-    let snap = NetworkSnapshot::new()
-        .with_device("r1", NeutralDeviceConfig::from_model(r1))
-        .with_device("r2", NeutralDeviceConfig::from_model(r2))
-        .with_device("r3", NeutralDeviceConfig::from_model(r3));
-
-    let dp = Dataplane::from_snapshot(&snap);
+    r2.routing.ospf_processes[0].advanced = orig(10);
+    let r3 = ospf_router(&[("GigabitEthernet0/0", "10.0.23.2/30", Some(0))], false);
+    let (_, dp) = dp_from_models([("r1", r1), ("r2", r2), ("r3", r3)]);
     let default_pfx = IpPrefix::V4(v4("0.0.0.0/0"));
     assert!(
         dp.vrf_rib("r2", DEFAULT_VRF)
@@ -564,26 +417,11 @@ fn ospf_automatic_router_id_inference_highest_loopback_else_highest_non_loopback
 fn eigrp_redistribute_without_explicit_metric_and_multiple_distinct_asns() {
     // 1. Static/connected redistribution into EIGRP without explicit metric clause uses default seed metric.
     let mut r1 = NeutralConfig::new();
-    r1.interfaces.insert(
-        "GigabitEthernet0/0".to_string(),
-        iface_v4("GigabitEthernet0/0", "10.0.12.1/30"),
-    );
-    r1.interfaces.insert(
-        "GigabitEthernet0/1".to_string(),
-        iface_v4("GigabitEthernet0/1", "192.0.2.1/24"),
-    );
-    r1.routing.static_routes.push(StaticRoute {
-        vrf: DEFAULT_VRF.to_string(),
-        prefix: IpPrefix::V4(v4("203.0.113.0/24")),
-        next_hop: StaticRouteNextHop::Discard,
-        admin_distance: Some(1),
-        tag: None,
-        track_id: None,
-        as_path: Vec::new(),
-        color: None,
-        color2: None,
-        no_resolve: false,
-    });
+    add_v4(&mut r1, "GigabitEthernet0/0", "10.0.12.1/30");
+    add_v4(&mut r1, "GigabitEthernet0/1", "192.0.2.1/24");
+    let mut sr = static_route_discard(DEFAULT_VRF, "203.0.113.0/24");
+    sr.admin_distance = Some(1);
+    r1.routing.static_routes.push(sr);
     let mut eigrp1 = EigrpProcess::new(100);
     eigrp1.networks.push(EigrpNetwork::new(v4("10.0.12.0/30")));
     eigrp1.redistribute_connected = true;

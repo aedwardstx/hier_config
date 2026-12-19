@@ -38,8 +38,10 @@ use hier_config_topology::{
     HostEndpoint, Layer1Edge, Layer1Topology, NetworkSnapshot, NodeInterface,
 };
 
-use crate::common::{ipv4_line, ipv6_line, residual_from_lines, v4, v6_str as v6};
-use crate::common::{row_bool, row_str, row_u64};
+use crate::common::{
+    add_v4, col_strs, dp_from_models, find_row, ipv4_line, ipv6_line, residual_from_lines,
+    row_bool, row_str, row_u64, v4, v6_str as v6,
+};
 
 fn tunnel_iface(
     name: &str,
@@ -488,34 +490,19 @@ fn specifier_parser_invalid_expressions() {
 fn resolve_node_specifier_all_operators() {
     let snap = build_rich_snapshot();
 
-    // Regex
-    let t = ResolveNodeSpecifierQuestion::new("/.*edge.*/")
-        .execute(&snap)
-        .expect("regex node spec");
-    let nodes: Vec<&str> = t.rows().iter().filter_map(|r| row_str(r, "node")).collect();
-    assert_eq!(nodes, vec!["edge-r1", "edge-r2", "edge-r3"]);
-
-    // Union + difference + role
-    let t2 = ResolveNodeSpecifierQuestion::new("@role(router) \\ edge-r3, @role(firewall)")
-        .execute(&snap)
-        .expect("role + diff + union");
-    let nodes2: Vec<&str> = t2
-        .rows()
-        .iter()
-        .filter_map(|r| row_str(r, "node"))
-        .collect();
-    assert_eq!(nodes2, vec!["core-fw1", "edge-r1", "edge-r2"]);
-
-    // Intersection with @vrf
-    let t3 = ResolveNodeSpecifierQuestion::new("/.*edge.*/ & @vrf(BLUE)")
-        .execute(&snap)
-        .expect("intersection with @vrf");
-    let nodes3: Vec<&str> = t3
-        .rows()
-        .iter()
-        .filter_map(|r| row_str(r, "node"))
-        .collect();
-    assert_eq!(nodes3, vec!["edge-r1"]);
+    for (spec, expected) in [
+        ("/.*edge.*/", vec!["edge-r1", "edge-r2", "edge-r3"]),
+        (
+            "@role(router) \\ edge-r3, @role(firewall)",
+            vec!["core-fw1", "edge-r1", "edge-r2"],
+        ),
+        ("/.*edge.*/ & @vrf(BLUE)", vec!["edge-r1"]),
+    ] {
+        let t = ResolveNodeSpecifierQuestion::new(spec)
+            .execute(&snap)
+            .expect(spec);
+        assert_eq!(col_strs(&t, "node"), expected);
+    }
 
     // @in is invalid in node specifier
     assert!(
@@ -534,13 +521,8 @@ fn resolve_interface_and_location_specifiers() {
         .with_nodes("edge-r1, edge-r2")
         .execute(&snap)
         .expect("interface spec");
-    let ifaces: Vec<&str> = t
-        .rows()
-        .iter()
-        .filter_map(|r| row_str(r, "interface"))
-        .collect();
     assert_eq!(
-        ifaces,
+        col_strs(&t, "interface"),
         vec![
             "edge-r1[GigabitEthernet0/0]",
             "edge-r1[GigabitEthernet0/1]",
@@ -552,13 +534,8 @@ fn resolve_interface_and_location_specifiers() {
     let t_vrf = ResolveInterfaceSpecifierQuestion::new("@vrf(BLUE)")
         .execute(&snap)
         .expect("vrf iface spec");
-    let vrf_ifaces: Vec<&str> = t_vrf
-        .rows()
-        .iter()
-        .filter_map(|r| row_str(r, "interface"))
-        .collect();
     assert_eq!(
-        vrf_ifaces,
+        col_strs(&t_vrf, "interface"),
         vec!["edge-r1[GigabitEthernet0/1]", "host1[eth0]"]
     );
 
@@ -589,13 +566,8 @@ fn resolve_interface_and_location_specifiers() {
     .execute(&snap)
     .expect("ips of location");
     assert_eq!(ips_loc.len(), 2);
-    let lo_row = ips_loc
-        .rows()
-        .iter()
-        .find(|r| row_str(r, "interface") == Some("Loopback0"))
-        .expect("Loopback0 row");
     assert_eq!(
-        lo_row.get("ips"),
+        find_row(&ips_loc, "interface", "Loopback0").get("ips"),
         Some(&AnswerValue::List(vec![AnswerValue::String(
             "203.0.113.1".to_string()
         )]))
@@ -612,12 +584,10 @@ fn resolve_ip_and_filter_specifiers() {
     )
     .execute(&snap)
     .expect("ip spec");
-    let spaces: Vec<&str> = ip_t
-        .rows()
-        .iter()
-        .filter_map(|r| row_str(r, "ip_space"))
-        .collect();
-    assert_eq!(spaces, vec!["192.0.2.0/31", "2001:db8:1::1"]);
+    assert_eq!(
+        col_strs(&ip_t, "ip_space"),
+        vec!["192.0.2.0/31", "2001:db8:1::1"]
+    );
 
     // IPv6 range difference
     let v6_diff = ResolveIpSpecifierQuestion::new("2001:db8::1-2001:db8::4 \\ 2001:db8::2")
@@ -666,28 +636,16 @@ fn diagnostics_and_unknowns_ledger_questions() {
         .with_file_names(custom_names)
         .execute(&snap);
     assert_eq!(fps.len(), 4);
-    let r1_row = fps
-        .rows()
-        .iter()
-        .find(|r| row_str(r, "File_Name") == Some("routers/edge-r1.cfg"))
-        .expect("edge-r1 row");
+    let r1_row = find_row(&fps, "File_Name", "routers/edge-r1.cfg");
     assert_eq!(row_str(r1_row, "Status"), Some("PARTIALLY_UNRECOGNIZED"));
     assert_eq!(row_u64(r1_row, "Residual_Lines"), Some(4));
-    let r2_row = fps
-        .rows()
-        .iter()
-        .find(|r| row_str(r, "File_Name") == Some("configs/edge-r2.cfg"))
-        .expect("edge-r2 row");
+    let r2_row = find_row(&fps, "File_Name", "configs/edge-r2.cfg");
     assert_eq!(row_str(r2_row, "Status"), Some("PASSED"));
     assert_eq!(row_u64(r2_row, "Residual_Lines"), Some(0));
 
     // 2. InitIssuesQuestion
     let issues = InitIssuesQuestion::new().execute(&snap);
-    let issue_types: Vec<&str> = issues
-        .rows()
-        .iter()
-        .filter_map(|r| row_str(r, "type"))
-        .collect();
+    let issue_types = col_strs(&issues, "type");
     assert!(issue_types.contains(&"parse_warning"));
     assert!(issue_types.contains(&"undefined_reference"));
     assert!(issue_types.contains(&"layer1_unknown_endpoint"));
@@ -701,26 +659,18 @@ fn diagnostics_and_unknowns_ledger_questions() {
     // 4. ViConversionStatusQuestion
     let vcs = ViConversionStatusQuestion::new().execute(&snap);
     assert_eq!(vcs.len(), 4);
-    let r3_vcs = vcs
-        .rows()
-        .iter()
-        .find(|r| row_str(r, "node") == Some("edge-r3"))
-        .expect("edge-r3 vi status");
-    assert_eq!(row_str(r3_vcs, "status"), Some("PASS"));
-    let r1_vcs = vcs
-        .rows()
-        .iter()
-        .find(|r| row_str(r, "node") == Some("edge-r1"))
-        .expect("edge-r1 vi status");
-    assert_eq!(row_str(r1_vcs, "status"), Some("PASS_WITH_WARNINGS"));
+    assert_eq!(
+        row_str(find_row(&vcs, "node", "edge-r3"), "status"),
+        Some("PASS")
+    );
+    assert_eq!(
+        row_str(find_row(&vcs, "node", "edge-r1"), "status"),
+        Some("PASS_WITH_WARNINGS")
+    );
 
     // 5. ViConversionWarningQuestion
     let vcw = ViConversionWarningQuestion::new().execute(&snap);
-    let warn_types: Vec<&str> = vcw
-        .rows()
-        .iter()
-        .filter_map(|r| row_str(r, "type"))
-        .collect();
+    let warn_types = col_strs(&vcw, "type");
     assert!(warn_types.contains(&"unmodeled_residual_line"));
     assert!(warn_types.contains(&"bgp_missing_remote_as"));
 }
@@ -930,10 +880,7 @@ fn appliance_aaa_and_snmp_questions() {
 #[test]
 fn ipsec_session_status_established_mismatch_and_missing() {
     let mut a = NeutralConfig::new();
-    a.interfaces.insert(
-        "GigabitEthernet0/0".into(),
-        crate::common::iface_v4("GigabitEthernet0/0", "192.0.2.1/30"),
-    );
+    add_v4(&mut a, "GigabitEthernet0/0", "192.0.2.1/30");
     let mut a_tun0 = tunnel_iface(
         "Tunnel0",
         Some("192.0.2.1"),
@@ -965,10 +912,7 @@ fn ipsec_session_status_established_mismatch_and_missing() {
     );
 
     let mut b = NeutralConfig::new();
-    b.interfaces.insert(
-        "GigabitEthernet0/0".into(),
-        crate::common::iface_v4("GigabitEthernet0/0", "192.0.2.2/30"),
-    );
+    add_v4(&mut b, "GigabitEthernet0/0", "192.0.2.2/30");
     let mut b_tun0 = tunnel_iface(
         "Tunnel0",
         Some("192.0.2.2"),
@@ -991,26 +935,22 @@ fn ipsec_session_status_established_mismatch_and_missing() {
         ),
     );
 
-    let snap = NetworkSnapshot::new()
-        .with_device("gw-a", NeutralDeviceConfig::from_model(a))
-        .with_device("gw-b", NeutralDeviceConfig::from_model(b))
-        .with_device("gw-c", NeutralDeviceConfig::from_model(c));
-    let dp = Dataplane::from_snapshot(&snap);
+    let (_, dp) = dp_from_models([("gw-a", a), ("gw-b", b), ("gw-c", c)]);
 
     let res = IpsecSessionStatusQuestion::new()
         .with_nodes(vec!["gw-a".to_string()])
         .execute(&dp);
     assert_eq!(res.len(), 3);
-
-    let status_for = |iface: &str| -> Option<&str> {
-        res.rows()
-            .iter()
-            .find(|r| row_str(r, "node_interface") == Some(iface))
-            .and_then(|r| row_str(r, "status"))
-    };
-    assert_eq!(status_for("Tunnel0"), Some("IPSEC_SESSION_ESTABLISHED"));
-    assert_eq!(status_for("Tunnel1"), Some("MISSING_END_POINT"));
-    assert_eq!(status_for("Tunnel2"), Some("IKE_PHASE1_FAILED"));
+    for (iface, expected) in [
+        ("Tunnel0", "IPSEC_SESSION_ESTABLISHED"),
+        ("Tunnel1", "MISSING_END_POINT"),
+        ("Tunnel2", "IKE_PHASE1_FAILED"),
+    ] {
+        assert_eq!(
+            row_str(find_row(&res, "node_interface", iface), "status"),
+            Some(expected)
+        );
+    }
 }
 
 // ---------------------------------------------------------------------------
