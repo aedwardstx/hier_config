@@ -29,7 +29,7 @@ use crate::control_plane::{
 };
 use crate::rib::{
     EBGP_ADMIN_DISTANCE, IBGP_ADMIN_DISTANCE, OSPF_ADMIN_DISTANCE, RibNextHop, RibRoute,
-    RouteProtocol, VrfRib,
+    RouteProtocol, VrfRib, ospf_protocol_rank,
 };
 use crate::route_arena::{PackedVrfRib, RouteArena};
 
@@ -63,17 +63,21 @@ trait V6RibSource {
     ) -> BTreeSet<IpPrefix>;
 }
 
+fn get_vrf<'a, T>(
+    map: &'a BTreeMap<String, BTreeMap<String, T>>,
+    node: &str,
+    vrf: &str,
+) -> Option<&'a T> {
+    map.get(node).and_then(|m| m.get(vrf))
+}
+
 impl V6RibSource for BTreeMap<String, BTreeMap<String, VrfRib>> {
     fn has_prefix(&self, node: &str, vrf: &str, prefix: IpPrefix) -> bool {
-        self.get(node)
-            .and_then(|m| m.get(vrf))
-            .is_some_and(|r| r.routes().contains_key(&prefix))
+        get_vrf(self, node, vrf).is_some_and(|r| r.routes().contains_key(&prefix))
     }
 
     fn has_lpm(&self, node: &str, vrf: &str, ip: IpAddr) -> bool {
-        self.get(node)
-            .and_then(|m| m.get(vrf))
-            .is_some_and(|r| r.longest_prefix_match(ip).is_some())
+        get_vrf(self, node, vrf).is_some_and(|r| r.longest_prefix_match(ip).is_some())
     }
 
     fn redistributable_prefixes(
@@ -84,20 +88,20 @@ impl V6RibSource for BTreeMap<String, BTreeMap<String, VrfRib>> {
         redist_connected: bool,
         redist_static: bool,
     ) -> BTreeSet<IpPrefix> {
-        let mut out = BTreeSet::new();
-        let Some(vrf_rib) = self.get(node).and_then(|m| m.get(vrf)) else {
-            return out;
+        let Some(vrf_rib) = get_vrf(self, node, vrf) else {
+            return BTreeSet::new();
         };
-        for (&prefix, routes) in vrf_rib.routes() {
-            if prefix_matches_ospfv3_af(prefix, af)
-                && routes
-                    .iter()
-                    .any(|r| is_redistributable_proto(r.protocol, redist_connected, redist_static))
-            {
-                out.insert(prefix);
-            }
-        }
-        out
+        vrf_rib
+            .routes()
+            .iter()
+            .filter(|&(&prefix, routes)| {
+                prefix_matches_ospfv3_af(prefix, af)
+                    && routes.iter().any(|r| {
+                        is_redistributable_proto(r.protocol, redist_connected, redist_static)
+                    })
+            })
+            .map(|(&prefix, _)| prefix)
+            .collect()
     }
 }
 
@@ -108,19 +112,12 @@ impl V6RibSource
     )
 {
     fn has_prefix(&self, node: &str, vrf: &str, prefix: IpPrefix) -> bool {
-        let (packed_ribs, route_arena) = *self;
-        packed_ribs
-            .get(node)
-            .and_then(|m| m.get(vrf))
-            .is_some_and(|r| !r.lookup_prefix(prefix, route_arena).is_empty())
+        get_vrf(self.0, node, vrf).is_some_and(|r| !r.lookup_prefix(prefix, self.1).is_empty())
     }
 
     fn has_lpm(&self, node: &str, vrf: &str, ip: IpAddr) -> bool {
-        let (packed_ribs, route_arena) = *self;
-        packed_ribs
-            .get(node)
-            .and_then(|m| m.get(vrf))
-            .is_some_and(|r| longest_prefix_match_packed(r, route_arena, ip).is_some())
+        get_vrf(self.0, node, vrf)
+            .is_some_and(|r| longest_prefix_match_packed(r, self.1, ip).is_some())
     }
 
     fn redistributable_prefixes(
@@ -131,20 +128,15 @@ impl V6RibSource
         redist_connected: bool,
         redist_static: bool,
     ) -> BTreeSet<IpPrefix> {
-        let mut out = BTreeSet::new();
-        let (packed_ribs, route_arena) = *self;
-        let Some(packed_rib) = packed_ribs.get(node).and_then(|m| m.get(vrf)) else {
-            return out;
+        let Some(packed_rib) = get_vrf(self.0, node, vrf) else {
+            return BTreeSet::new();
         };
-        for entry in packed_rib.iter() {
-            if is_redistributable_proto(entry.protocol(), redist_connected, redist_static)
-                && let Some(prefix) = route_arena.prefixes.get(entry.prefix)
-                && prefix_matches_ospfv3_af(prefix, af)
-            {
-                out.insert(prefix);
-            }
-        }
-        out
+        packed_rib
+            .iter()
+            .filter(|e| is_redistributable_proto(e.protocol(), redist_connected, redist_static))
+            .filter_map(|e| self.1.prefixes.get(e.prefix))
+            .filter(|&prefix| prefix_matches_ospfv3_af(prefix, af))
+            .collect()
     }
 }
 
@@ -272,22 +264,25 @@ fn find_ospfv3_af_iface_cfg<'a>(
     model: &'a NeutralConfig,
     vrf: &str,
     af: Ospfv3AddressFamily,
-    iface_name: &str,
-    iface_ospfv3: Option<&'a Ospfv3InterfaceConfig>,
+    iface: &'a hier_config_ir::NeutralInterface,
 ) -> Option<(&'a Ospfv3InterfaceConfig, bool)> {
     for proc in &model.routing.ospfv3_processes {
-        if proc.vrf != vrf || proc.address_family != af {
-            continue;
-        }
-        if let Some(cfg) = proc.interfaces.get(iface_name) {
-            let passive = cfg.passive || proc.is_interface_passive(iface_name);
-            return Some((cfg, passive));
+        if proc.vrf == vrf
+            && proc.address_family == af
+            && let Some(cfg) = proc.interfaces.get(&iface.name)
+        {
+            return Some((cfg, cfg.passive || proc.is_interface_passive(&iface.name)));
         }
     }
     if af == Ospfv3AddressFamily::Ipv6Unicast
-        && let Some(cfg) = iface_ospfv3
+        && let Some(cfg) = iface.ospfv3()
     {
-        let passive = is_ospfv3_iface_passive(model, vrf, iface_name, cfg.passive);
+        let passive = cfg.passive
+            || model.routing.ospfv3_processes.iter().any(|p| {
+                p.vrf == vrf
+                    && p.address_family == Ospfv3AddressFamily::Ipv6Unicast
+                    && p.is_interface_passive(&iface.name)
+            });
         return Some((cfg, passive));
     }
     None
@@ -302,14 +297,8 @@ fn match_ospfv3_af_pair(
     iface2: &hier_config_ir::NeutralInterface,
     af: Ospfv3AddressFamily,
 ) -> Option<(u32, u32)> {
-    let iface1_cfg = (af == Ospfv3AddressFamily::Ipv6Unicast)
-        .then(|| iface1.ospfv3())
-        .flatten();
-    let iface2_cfg = (af == Ospfv3AddressFamily::Ipv6Unicast)
-        .then(|| iface2.ospfv3())
-        .flatten();
-    let (cfg1, p1) = find_ospfv3_af_iface_cfg(model1, vrf1, af, &iface1.name, iface1_cfg)?;
-    let (cfg2, p2) = find_ospfv3_af_iface_cfg(model2, vrf2, af, &iface2.name, iface2_cfg)?;
+    let (cfg1, p1) = find_ospfv3_af_iface_cfg(model1, vrf1, af, iface1)?;
+    let (cfg2, p2) = find_ospfv3_af_iface_cfg(model2, vrf2, af, iface2)?;
     (!p1 && !p2 && cfg1.area == cfg2.area).then(|| (cfg1.area, cfg1.cost.unwrap_or(1).max(1)))
 }
 
@@ -466,20 +455,17 @@ fn upsert_ospfv3_adjacency(
     }
 }
 
-fn is_ospfv3_iface_passive(
-    model: &NeutralConfig,
-    vrf: &str,
-    iface_name: &str,
-    iface_passive: bool,
-) -> bool {
-    if iface_passive {
-        return true;
-    }
-    model.routing.ospfv3_processes.iter().any(|p| {
-        p.vrf == vrf
-            && p.address_family == Ospfv3AddressFamily::Ipv6Unicast
-            && p.is_interface_passive(iface_name)
-    })
+fn upsert_min_cost<K: Ord>(
+    map: &mut BTreeMap<K, BTreeMap<IpPrefix, u32>>,
+    key: K,
+    prefix: IpPrefix,
+    cost: u32,
+) {
+    map.entry(key)
+        .or_default()
+        .entry(prefix)
+        .and_modify(|c| *c = (*c).min(cost))
+        .or_insert(cost);
 }
 
 #[derive(Debug, Clone)]
@@ -530,11 +516,7 @@ fn compute_next_ospfv3_tables_with_source<S: V6RibSource>(
                 Ospfv3AddressFamily::Ipv6Unicast,
                 Ospfv3AddressFamily::Ipv4Unicast,
             ] {
-                let iface_cfg = (af == Ospfv3AddressFamily::Ipv6Unicast)
-                    .then(|| iface.ospfv3())
-                    .flatten();
-                let Some((cfg, _passive)) =
-                    find_ospfv3_af_iface_cfg(&dev.neutral, &vrf, af, &iface.name, iface_cfg)
+                let Some((cfg, _passive)) = find_ospfv3_af_iface_cfg(&dev.neutral, &vrf, af, iface)
                 else {
                     continue;
                 };
@@ -622,12 +604,12 @@ fn compute_next_ospfv3_tables_with_source<S: V6RibSource>(
 
     for (af_nv_key, origs) in &intra_originated {
         for orig in origs {
-            best_intra_by_area
-                .entry((af_nv_key.clone(), orig.area))
-                .or_default()
-                .entry(orig.prefix)
-                .and_modify(|c| *c = (*c).min(orig.stub_cost))
-                .or_insert(orig.stub_cost);
+            upsert_min_cost(
+                &mut best_intra_by_area,
+                (af_nv_key.clone(), orig.area),
+                orig.prefix,
+                orig.stub_cost,
+            );
         }
     }
 
@@ -644,12 +626,12 @@ fn compute_next_ospfv3_tables_with_source<S: V6RibSource>(
                     continue;
                 }
                 let total_cost = path_cost.saturating_add(orig.stub_cost);
-                best_intra_by_area
-                    .entry((src_af_key.clone(), *area))
-                    .or_default()
-                    .entry(orig.prefix)
-                    .and_modify(|c| *c = (*c).min(total_cost))
-                    .or_insert(total_cost);
+                upsert_min_cost(
+                    &mut best_intra_by_area,
+                    (src_af_key.clone(), *area),
+                    orig.prefix,
+                    total_cost,
+                );
                 push_ospfv3_candidates(
                     &mut candidates,
                     &src_nv_key,
@@ -678,12 +660,12 @@ fn compute_next_ospfv3_tables_with_source<S: V6RibSource>(
                     continue;
                 }
                 for (&prefix, &cost) in prefixes {
-                    abr_summaries
-                        .entry((af_nv_key.clone(), dst_area))
-                        .or_default()
-                        .entry(prefix)
-                        .and_modify(|c| *c = (*c).min(cost))
-                        .or_insert(cost);
+                    upsert_min_cost(
+                        &mut abr_summaries,
+                        (af_nv_key.clone(), dst_area),
+                        prefix,
+                        cost,
+                    );
                 }
             }
         }
@@ -740,7 +722,13 @@ fn compute_next_ospfv3_tables_with_source<S: V6RibSource>(
     // 6. Select best OSPFv3 routes per (node, vrf, prefix) preserving ECMP ties.
     crate::eigrp_rip::select_best_routes(
         candidates,
-        |r| (ospfv3_protocol_rank(r.protocol), r.cost, r.forwarder_cost),
+        |r| {
+            (
+                ospf_protocol_rank(r.protocol).unwrap_or(4),
+                r.cost,
+                r.forwarder_cost,
+            )
+        },
         PartialEq::eq,
     )
 }
@@ -783,16 +771,6 @@ fn push_ospfv3_candidates(
                 address: *peer_nh,
             },
         });
-    }
-}
-
-const fn ospfv3_protocol_rank(proto: RouteProtocol) -> u8 {
-    match proto {
-        RouteProtocol::Ospf => 0,
-        RouteProtocol::OspfInterArea => 1,
-        RouteProtocol::OspfE1 => 2,
-        RouteProtocol::OspfE2 => 3,
-        _ => 4,
     }
 }
 
@@ -868,6 +846,23 @@ pub fn append_ospfv3_rib_routes(
     });
 }
 
+fn any_dirty_vrf(
+    snapshot: &NetworkSnapshot,
+    dirty_vrfs: &FxHashSet<NodeVrfKey>,
+    pred: impl Fn(&NeutralConfig, &str) -> bool,
+) -> bool {
+    dirty_vrfs.iter().any(|(dev_name, vrf)| {
+        snapshot
+            .devices()
+            .get(dev_name)
+            .is_some_and(|d| pred(&d.neutral, vrf))
+    })
+}
+
+fn has_active_bgp_v6(proc: &BgpProcess) -> bool {
+    proc.ipv6_unicast.as_ref().is_some_and(|v6| !v6.is_empty())
+}
+
 /// Incrementally advances `ospfv3_tables` in place, skipping full Dijkstra SPF on
 /// iterations `> 1` when no redistributing `OSPFv3` VRF RIB changed, and returning
 /// the set of `(node, vrf)` keys whose `OSPFv3` table changed on this iteration.
@@ -880,18 +875,16 @@ pub(crate) fn step_ospfv3_tables_dirty(
     prev_dirty_rib_vrfs: &FxHashSet<NodeVrfKey>,
     ospfv3_tables: &mut Ospfv3Tables,
 ) -> FxHashSet<NodeVrfKey> {
-    if iter > 1 {
-        let any_redist_dirty =
-            prev_dirty_rib_vrfs.iter().any(|(dev_name, vrf)| {
-                snapshot.devices().get(dev_name).is_some_and(|d| {
-                    d.neutral.routing.ospfv3_processes.iter().any(|p| {
-                        p.vrf == *vrf && (p.redistribute_connected || p.redistribute_static)
-                    })
-                })
-            });
-        if !any_redist_dirty {
-            return FxHashSet::default();
-        }
+    if iter > 1
+        && !any_dirty_vrf(snapshot, prev_dirty_rib_vrfs, |neutral, vrf| {
+            neutral
+                .routing
+                .ospfv3_processes
+                .iter()
+                .any(|p| p.vrf == vrf && (p.redistribute_connected || p.redistribute_static))
+        })
+    {
+        return FxHashSet::default();
     }
 
     let rib_source = (packed_ribs, route_arena);
@@ -913,17 +906,17 @@ pub(crate) fn step_bgp_v6_tables_dirty(
     prev_dirty_bgp_v6_vrfs: &FxHashSet<NodeVrfKey>,
     bgp_v6_tables: &mut BgpV6Tables,
 ) -> FxHashSet<NodeVrfKey> {
-    if iter > 1 && prev_dirty_bgp_v6_vrfs.is_empty() {
-        let any_v6_rib_dirty = prev_dirty_rib_vrfs.iter().any(|(dev_name, vrf)| {
-            snapshot.devices().get(dev_name).is_some_and(|d| {
-                d.neutral.routing.bgp_processes.iter().any(|p| {
-                    p.vrf == *vrf && p.ipv6_unicast.as_ref().is_some_and(|v6| !v6.is_empty())
-                })
-            })
-        });
-        if !any_v6_rib_dirty {
-            return FxHashSet::default();
-        }
+    if iter > 1
+        && prev_dirty_bgp_v6_vrfs.is_empty()
+        && !any_dirty_vrf(snapshot, prev_dirty_rib_vrfs, |neutral, vrf| {
+            neutral
+                .routing
+                .bgp_processes
+                .iter()
+                .any(|p| p.vrf == vrf && has_active_bgp_v6(p))
+        })
+    {
+        return FxHashSet::default();
     }
 
     let rib_source = (packed_ribs, route_arena);
@@ -1429,7 +1422,7 @@ pub fn has_bgp_v6(snapshot: &NetworkSnapshot) -> bool {
             .routing
             .bgp_processes
             .iter()
-            .any(|p| p.ipv6_unicast.as_ref().is_some_and(|v6| !v6.is_empty()))
+            .any(has_active_bgp_v6)
     })
 }
 

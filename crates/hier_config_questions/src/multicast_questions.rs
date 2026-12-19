@@ -22,6 +22,7 @@ use hier_config_dataplane::{
 use hier_config_ir::{AclAction, DEFAULT_VRF, IpProtocol, PimMode};
 
 use crate::answer::AnswerTable;
+use crate::dsl::matches_filter;
 
 /// Traces a `1-to-N` multicast replication tree (`ReplicationDag`) for `(source, group)`
 /// from `(start_node, vrf)` in `RPT` (`SharedTree`), `SPT` (`ShortestPathTree`), or `Both` phases.
@@ -109,38 +110,22 @@ impl MulticastTreeQuestion {
     }
 }
 
-/// Audits multicast RPF and control-plane health across all devices, surfacing:
-/// - RPF failures and unicast-vs-PIM interface blackholes
-/// - BIER `BFR-ID` collisions and `BSL` mismatches
-/// - Missing RP mappings for ASM receiver joins & cross-device RP conflicts
-/// - MSDP Peer-RPF rejections
-/// - MVPN Route-Reflector `retain route-target all` drops & RSVP-TE P2MP CSPF leaf failures
-/// - Interface ACL / firewall rules blocking multicast traffic along active trees
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct MulticastRpfAuditQuestion {
-    /// Optional device hostname filter (empty audits all devices).
-    pub nodes: Vec<String>,
-}
-
-impl_question_builders!(MulticastRpfAuditQuestion {
-    new_default,
-    set nodes: Vec<String> => with_nodes,
-});
-
-impl MulticastRpfAuditQuestion {
-    fn matches_node(&self, node: &str) -> bool {
-        self.nodes.is_empty() || self.nodes.iter().any(|n| n == node)
-    }
-
-    /// Executes the RPF and multicast health audit over `dataplane`.
-    #[must_use]
-    pub fn execute(&self, dataplane: &Dataplane) -> AnswerTable {
-        let columns = answer_columns! {
-            "node": Str, "vrf": Str, "source": Str, "group": Str, "issue_kind": Str,
-            "detail": Str,
-        };
-
-        let mut rows = Vec::new();
+define_table_question! {
+    /// Audits multicast RPF and control-plane health across all devices, surfacing:
+    /// - RPF failures and unicast-vs-PIM interface blackholes
+    /// - BIER `BFR-ID` collisions and `BSL` mismatches
+    /// - Missing RP mappings for ASM receiver joins & cross-device RP conflicts
+    /// - MSDP Peer-RPF rejections
+    /// - MVPN Route-Reflector `retain route-target all` drops & RSVP-TE P2MP CSPF leaf failures
+    /// - Interface ACL / firewall rules blocking multicast traffic along active trees
+    pub struct MulticastRpfAuditQuestion(nodes);
+    table = "multicastRpfAudit",
+    input(self, dataplane: &Dataplane),
+    columns = {
+        "node": Str, "vrf": Str, "source": Str, "group": Str, "issue_kind": Str,
+        "detail": Str,
+    },
+    rows(rows) {
         let mut seen: BTreeSet<(String, String, String, String, String)> = BTreeSet::new();
         let mcast = dataplane.multicast();
         let snapshot = dataplane.snapshot();
@@ -165,7 +150,7 @@ impl MulticastRpfAuditQuestion {
 
         // 1. MFIB RPF failures, unicast-vs-PIM blackholes, and interface ACL drops.
         for ((node, vrf), entries) in &mcast.mfibs {
-            if !self.matches_node(node) {
+            if !matches_filter(&self.nodes, node) {
                 continue;
             }
             let dev_cfg = snapshot.devices().get(node);
@@ -231,10 +216,7 @@ impl MulticastRpfAuditQuestion {
         }
 
         // 2. ASM receiver joins missing any resolved RP (when not using MVPN or EVPN SMET).
-        for (node, dev_cfg) in snapshot.devices() {
-            if !self.matches_node(node) {
-                continue;
-            }
+        for (node, dev_cfg) in crate::dsl::filtered_devices(snapshot, &self.nodes) {
             let Some(mc) = dev_cfg.neutral.multicast() else {
                 continue;
             };
@@ -287,55 +269,51 @@ impl MulticastRpfAuditQuestion {
 
         // 3. Cross-device RP mapping conflicts & MSDP Peer-RPF rejections.
         for ((node, vrf), mappings) in &mcast.rp_tables {
-            if !self.matches_node(node) {
+            if !matches_filter(&self.nodes, node) {
                 continue;
             }
-            for m in mappings {
-                if m.has_conflict {
-                    push_issue(
-                        node,
-                        vrf,
-                        "*",
-                        &m.rp_addr.to_string(),
-                        "rp_mapping_conflict",
-                        format!(
-                            "conflicting RP {} ({}) in VRF {vrf}",
-                            m.rp_addr,
-                            m.origin.as_str()
-                        ),
-                    );
-                }
+            for m in mappings.iter().filter(|m| m.has_conflict) {
+                push_issue(
+                    node,
+                    vrf,
+                    "*",
+                    &m.rp_addr.to_string(),
+                    "rp_mapping_conflict",
+                    format!(
+                        "conflicting RP {} ({}) in VRF {vrf}",
+                        m.rp_addr,
+                        m.origin.as_str()
+                    ),
+                );
             }
         }
         for ((node, vrf), sas) in &mcast.msdp_sa_caches {
-            if !self.matches_node(node) {
+            if !matches_filter(&self.nodes, node) {
                 continue;
             }
-            for sa in sas {
-                if !sa.peer_rpf_accepted {
-                    push_issue(
-                        node,
-                        vrf,
-                        &sa.source.to_string(),
-                        &sa.group.to_string(),
-                        "msdp_peer_rpf_rejected",
-                        format!(
-                            "MSDP SA ({}, {}) from peer {:?} (orig RP {}) failed RFC 3618 Peer-RPF",
-                            sa.source, sa.group, sa.learned_from_peer, sa.originating_rp
-                        ),
-                    );
-                }
+            for sa in sas.iter().filter(|sa| !sa.peer_rpf_accepted) {
+                push_issue(
+                    node,
+                    vrf,
+                    &sa.source.to_string(),
+                    &sa.group.to_string(),
+                    "msdp_peer_rpf_rejected",
+                    format!(
+                        "MSDP SA ({}, {}) from peer {:?} (orig RP {}) failed RFC 3618 Peer-RPF",
+                        sa.source, sa.group, sa.learned_from_peer, sa.originating_rp
+                    ),
+                );
             }
         }
 
         // 4. MVPN anomalies (e.g. RR missing `retain route-target all`) & RSVP-TE P2MP CSPF failures.
         for (node, vrf, kind, detail) in &mcast.mvpn.anomalies {
-            if self.matches_node(node) {
+            if matches_filter(&self.nodes, node) {
                 push_issue(node, vrf, "*", "*", kind, detail.clone());
             }
         }
         for tree in &mcast.mpls_multicast.rsvp_p2mp_trees {
-            if !self.matches_node(&tree.headend) {
+            if !matches_filter(&self.nodes, &tree.headend) {
                 continue;
             }
             for (leaf_ip, reason) in &tree.cspf_failures {
@@ -356,7 +334,7 @@ impl MulticastRpfAuditQuestion {
         // 5. Surface BIER BFR-ID collisions and BSL mismatches as audit findings.
         for col in &mcast.bier.collisions {
             for node in &col.nodes {
-                if !self.matches_node(node) {
+                if !matches_filter(&self.nodes, node) {
                     continue;
                 }
                 push_issue(
@@ -374,12 +352,7 @@ impl MulticastRpfAuditQuestion {
             }
         }
         for mm in &mcast.bier.bsl_mismatches {
-            if !self.nodes.is_empty()
-                && !self
-                    .nodes
-                    .iter()
-                    .any(|n| n == &mm.node_a || n == &mm.node_b)
-            {
+            if !matches_filter(&self.nodes, &mm.node_a) && !matches_filter(&self.nodes, &mm.node_b) {
                 continue;
             }
             push_issue(
@@ -397,9 +370,30 @@ impl MulticastRpfAuditQuestion {
                 ),
             );
         }
-
-        AnswerTable::new("multicastRpfAudit", columns).with_rows(rows)
     }
+}
+
+fn eval_mcast_acl<T>(
+    acl_name: &str,
+    lines: impl IntoIterator<Item = (IpProtocol, AclAction, Option<T>, Option<T>)>,
+    is_default: impl Fn(&T) -> bool,
+    matches_src: impl Fn(&T) -> bool,
+    matches_dst: impl Fn(&T) -> bool,
+) -> Option<String> {
+    for (protocol, action, src_prefix, dst_prefix) in lines {
+        if !matches!(
+            protocol,
+            IpProtocol::Any | IpProtocol::Udp | IpProtocol::Igmp | IpProtocol::Number(103)
+        ) {
+            continue;
+        }
+        let src_ok = src_prefix.as_ref().is_none_or(&matches_src)
+            || src_prefix.as_ref().is_some_and(&is_default);
+        if src_ok && dst_prefix.as_ref().is_none_or(&matches_dst) {
+            return (action == AclAction::Deny).then(|| acl_name.to_string());
+        }
+    }
+    Some(acl_name.to_string()) // Implicit deny at end of ACL
 }
 
 fn iface_blocks_multicast(
@@ -418,41 +412,23 @@ fn iface_blocks_multicast(
                 iface.egress_ipv4_acl()?
             };
             let acl = model.ipv4_acls_or_empty().get(acl_name)?;
-            for line in &acl.lines {
-                let proto_ok = matches!(
-                    line.protocol,
-                    IpProtocol::Any | IpProtocol::Udp | IpProtocol::Igmp | IpProtocol::Number(103)
-                );
-                if !proto_ok {
-                    continue;
-                }
-                let src_ok = match (line.src_prefix, source) {
-                    (Some(sp), Some(IpAddr::V4(s4))) => {
-                        let plen = sp.prefix_len();
-                        let mask = if plen == 0 {
-                            0
-                        } else {
-                            u32::MAX << (32 - u32::from(plen))
-                        };
-                        (u32::from(s4) & mask) == (u32::from(sp.addr()) & mask)
-                    }
-                    (Some(sp), None) => sp.prefix_len() == 0,
+            let s4 = match source {
+                Some(IpAddr::V4(ip)) => Some(ip),
+                _ => None,
+            };
+            eval_mcast_acl(
+                acl_name,
+                acl.lines
+                    .iter()
+                    .map(|l| (l.protocol, l.action, l.src_prefix, l.dst_prefix)),
+                |sp| source.is_none() && sp.prefix_len() == 0,
+                |sp| match (s4, source) {
+                    (Some(ip), _) => sp.contains(ip),
+                    (None, None) => false,
                     _ => true,
-                };
-                let dst_ok = line.dst_prefix.is_none_or(|dp| {
-                    let plen = dp.prefix_len();
-                    let mask = if plen == 0 {
-                        0
-                    } else {
-                        u32::MAX << (32 - u32::from(plen))
-                    };
-                    (u32::from(g4) & mask) == (u32::from(dp.addr()) & mask)
-                });
-                if src_ok && dst_ok {
-                    return (line.action == AclAction::Deny).then(|| acl_name.to_string());
-                }
-            }
-            Some(acl_name.to_string()) // Implicit deny at end of ACL
+                },
+                |dp| dp.contains(g4),
+            )
         }
         IpAddr::V6(g6) => {
             let acl_name = if is_ingress {
@@ -461,71 +437,41 @@ fn iface_blocks_multicast(
                 iface.egress_ipv6_acl()?
             };
             let acl = model.ipv6_acls_or_empty().get(acl_name)?;
-            for line in &acl.lines {
-                let proto_ok = matches!(
-                    line.protocol,
-                    IpProtocol::Any | IpProtocol::Udp | IpProtocol::Igmp | IpProtocol::Number(103)
-                );
-                if !proto_ok {
-                    continue;
-                }
-                let src_ok = match (line.src_prefix, source) {
-                    (Some(sp), Some(IpAddr::V6(s6))) => {
-                        let plen = sp.prefix_len();
-                        let mask = if plen == 0 {
-                            0
-                        } else {
-                            u128::MAX << (128 - u32::from(plen))
-                        };
-                        (u128::from(s6) & mask) == (u128::from(sp.addr()) & mask)
-                    }
-                    (Some(sp), None) => sp.prefix_len() == 0,
+            let s6 = match source {
+                Some(IpAddr::V6(ip)) => Some(ip),
+                _ => None,
+            };
+            eval_mcast_acl(
+                acl_name,
+                acl.lines
+                    .iter()
+                    .map(|l| (l.protocol, l.action, l.src_prefix, l.dst_prefix)),
+                |sp| source.is_none() && sp.prefix_len() == 0,
+                |sp| match (s6, source) {
+                    (Some(ip), _) => sp.contains(ip),
+                    (None, None) => false,
                     _ => true,
-                };
-                let dst_ok = line.dst_prefix.is_none_or(|dp| {
-                    let plen = dp.prefix_len();
-                    let mask = if plen == 0 {
-                        0
-                    } else {
-                        u128::MAX << (128 - u32::from(plen))
-                    };
-                    (u128::from(g6) & mask) == (u128::from(dp.addr()) & mask)
-                });
-                if src_ok && dst_ok {
-                    return (line.action == AclAction::Deny).then(|| acl_name.to_string());
-                }
-            }
-            Some(acl_name.to_string())
+                },
+                |dp| dp.contains(g6),
+            )
         }
     }
 }
 
-/// Audits elected Rendezvous Point (`RP`) mappings, static-vs-dynamic conflicts,
-/// and `MSDP` / `Anycast-RP` Source-Active (`SA`) cache counts.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct MulticastRpStatusQuestion {
-    /// Optional device hostname filter (empty inspects all devices).
-    pub nodes: Vec<String>,
-}
-
-impl_question_builders!(MulticastRpStatusQuestion {
-    new_default,
-    set nodes: Vec<String> => with_nodes,
-});
-
-impl MulticastRpStatusQuestion {
-    /// Executes the RP status query over `dataplane`.
-    #[must_use]
-    pub fn execute(&self, dataplane: &Dataplane) -> AnswerTable {
-        let columns = answer_columns! {
-            "node": Str, "vrf": Str, "rp_addr": Str, "origin": Str, "bidir": Bool,
-            "group_acl": Str, "has_conflict": Bool, "msdp_sa_count": Int,
-        };
-
-        let mut rows = Vec::new();
+define_table_question! {
+    /// Audits elected Rendezvous Point (`RP`) mappings, static-vs-dynamic conflicts,
+    /// and `MSDP` / `Anycast-RP` Source-Active (`SA`) cache counts.
+    pub struct MulticastRpStatusQuestion(nodes);
+    table = "multicastRpStatus",
+    input(self, dataplane: &Dataplane),
+    columns = {
+        "node": Str, "vrf": Str, "rp_addr": Str, "origin": Str, "bidir": Bool,
+        "group_acl": Str, "has_conflict": Bool, "msdp_sa_count": Int,
+    },
+    rows(rows) {
         let mcast = dataplane.multicast();
         for ((node, vrf), mappings) in &mcast.rp_tables {
-            if !self.nodes.is_empty() && !self.nodes.iter().any(|n| n == node) {
+            if !matches_filter(&self.nodes, node) {
                 continue;
             }
             let sa_count = mcast
@@ -543,39 +489,25 @@ impl MulticastRpStatusQuestion {
                 });
             }
         }
-
-        AnswerTable::new("multicastRpStatus", columns).with_rows(rows)
     }
 }
 
-/// Audits BGP `NG-MVPN` (`RFC 6513`/`6514` Types 1–7) provider PMSI tunnel bindings
-/// (`I-PMSI` and `S-PMSI`), `UMH` election, and egress leaf membership.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct MvpnPmsiStatusQuestion {
-    /// Optional device hostname filter (empty inspects all PEs).
-    pub nodes: Vec<String>,
-}
-
-impl_question_builders!(MvpnPmsiStatusQuestion {
-    new_default,
-    set nodes: Vec<String> => with_nodes,
-});
-
-impl MvpnPmsiStatusQuestion {
-    /// Executes the MVPN PMSI status query over `dataplane`.
-    #[must_use]
-    pub fn execute(&self, dataplane: &Dataplane) -> AnswerTable {
-        let columns = answer_columns! {
-            "ingress_pe": Str, "vrf": Str, "binding_kind": Str, "tunnel_kind": Str,
-            "source": Str, "group": Str, "leaf_pes": Str, "encap_stack": Str,
-            "mvpn_route_count": Int,
-        };
-
+define_table_question! {
+    /// Audits BGP `NG-MVPN` (`RFC 6513`/`6514` Types 1–7) provider PMSI tunnel bindings
+    /// (`I-PMSI` and `S-PMSI`), `UMH` election, and egress leaf membership.
+    pub struct MvpnPmsiStatusQuestion(nodes);
+    table = "mvpnPmsiStatus",
+    input(self, dataplane: &Dataplane),
+    columns = {
+        "ingress_pe": Str, "vrf": Str, "binding_kind": Str, "tunnel_kind": Str,
+        "source": Str, "group": Str, "leaf_pes": Str, "encap_stack": Str,
+        "mvpn_route_count": Int,
+    },
+    rows(rows) {
         let mvpn = &dataplane.multicast().mvpn;
         let total_routes = i64::try_from(mvpn.routes.len()).unwrap_or(i64::MAX);
-        let mut rows = Vec::new();
         for b in &mvpn.pmsi_bindings {
-            if !self.nodes.is_empty() && !self.nodes.iter().any(|n| n == &b.ingress_pe) {
+            if !matches_filter(&self.nodes, &b.ingress_pe) {
                 continue;
             }
             rows.push(answer_row! {
@@ -589,37 +521,23 @@ impl MvpnPmsiStatusQuestion {
                 "mvpn_route_count" => total_routes,
             });
         }
-
-        AnswerTable::new("mvpnPmsiStatus", columns).with_rows(rows)
     }
 }
 
-/// Compares flooded BUM VTEPs (`EVPN Type-3 IMET`) against selective multicast
-/// VTEPs (`EVPN Type-6 SMET`, `RFC 9251`) and `OISM` (`RFC 9572` / `RFC 9625`) SBD VNI state.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct EvpnMulticastSmetQuestion {
-    /// Optional VTEP hostname filter (empty inspects all VTEPs).
-    pub nodes: Vec<String>,
-}
-
-impl_question_builders!(EvpnMulticastSmetQuestion {
-    new_default,
-    set nodes: Vec<String> => with_nodes,
-});
-
-impl EvpnMulticastSmetQuestion {
-    /// Executes the EVPN SMET pruning audit over `dataplane`.
-    #[must_use]
-    pub fn execute(&self, dataplane: &Dataplane) -> AnswerTable {
-        let columns = answer_columns! {
-            "node": Str, "vni": Int, "group": Str, "source": Str,
-            "imet_flood_vteps": Str, "smet_pruned_vteps": Str, "pruned_count": Int,
-            "oism_sbd_vni": Int,
-        };
-
-        let mut rows = Vec::new();
+define_table_question! {
+    /// Compares flooded BUM VTEPs (`EVPN Type-3 IMET`) against selective multicast
+    /// VTEPs (`EVPN Type-6 SMET`, `RFC 9251`) and `OISM` (`RFC 9572` / `RFC 9625`) SBD VNI state.
+    pub struct EvpnMulticastSmetQuestion(nodes);
+    table = "evpnMulticastSmet",
+    input(self, dataplane: &Dataplane),
+    columns = {
+        "node": Str, "vni": Int, "group": Str, "source": Str,
+        "imet_flood_vteps": Str, "smet_pruned_vteps": Str, "pruned_count": Int,
+        "oism_sbd_vni": Int,
+    },
+    rows(rows) {
         for c in &dataplane.multicast().mvpn.evpn_smet {
-            if !self.nodes.is_empty() && !self.nodes.iter().any(|n| n == &c.node) {
+            if !matches_filter(&self.nodes, &c.node) {
                 continue;
             }
             rows.push(answer_row! {
@@ -632,8 +550,6 @@ impl EvpnMulticastSmetQuestion {
                 "oism_sbd_vni" => c.oism_sbd_vni.map(i64::from),
             });
         }
-
-        AnswerTable::new("evpnMulticastSmet", columns).with_rows(rows)
     }
 }
 
@@ -641,37 +557,21 @@ impl EvpnMulticastSmetQuestion {
 mod tests {
     use super::*;
     use crate::LazySnapshot;
+    use crate::test_support::{add_v4_iface, cfg, ip_pfx, v4_ip, v4_pfx};
     use hier_config_core::Platform;
     use hier_config_ir::{
-        AclLine, IpAccessList, Ipv4Prefix, MulticastGroupJoin, NeutralConfig, NeutralDeviceConfig,
-        NeutralInterface, StaticRpEntry,
+        AclLine, IpAccessList, MulticastGroupJoin, NeutralDeviceConfig, StaticRpEntry,
     };
     use hier_config_topology::NetworkSnapshot;
-    use std::net::Ipv4Addr;
-
-    fn v4(a: u8, b: u8, c: u8, d: u8) -> IpAddr {
-        IpAddr::V4(Ipv4Addr::new(a, b, c, d))
-    }
-
-    fn p4(a: u8, b: u8, c: u8, d: u8, plen: u8) -> Ipv4Prefix {
-        Ipv4Prefix::new(Ipv4Addr::new(a, b, c, d), plen).expect("valid")
-    }
-
-    fn iface(name: &str, ip: Ipv4Prefix) -> NeutralInterface {
-        let mut i = NeutralInterface::new(name);
-        i.l3_mut().ipv4_addresses.push(ip);
-        i
-    }
 
     #[test]
     fn rpf_audit_surfaces_missing_rp_conflict_and_acl_blocked_multicast() {
-        let mut r1 = NeutralConfig::new();
-        r1.system.hostname = Some("r1".into());
-        let mut g0 = iface("Ethernet0", p4(10, 0, 0, 1, 24));
-        g0.security_mut().egress_ipv4_acl = Some("DENY_MCAST".into());
-        r1.interfaces.insert("Ethernet0".into(), g0);
+        let mut r1 = cfg("r1");
+        add_v4_iface(&mut r1, "Ethernet0", "10.0.0.1/24")
+            .security_mut()
+            .egress_ipv4_acl = Some("DENY_MCAST".into());
         let mut deny = AclLine::new(AclAction::Deny);
-        deny.dst_prefix = Some(p4(239, 0, 0, 0, 8));
+        deny.dst_prefix = Some(v4_pfx("239.0.0.0/8"));
         r1.security_mut().ipv4_acls.insert(
             "DENY_MCAST".into(),
             IpAccessList {
@@ -679,49 +579,37 @@ mod tests {
                 lines: vec![deny],
             },
         );
+        let static_rp = |ip: &str| StaticRpEntry {
+            rp_addr: v4_ip(ip),
+            group_acl: None,
+            group_prefixes: vec![ip_pfx("239.1.0.0/16")],
+            bidir: false,
+            override_dynamic: false,
+        };
         let m1 = r1.multicast_mut();
         m1.default_vrf_mut().enabled = true;
         m1.default_vrf_mut()
             .rp_config
             .static_rps
-            .push(StaticRpEntry {
-                rp_addr: v4(10, 255, 0, 1),
-                group_acl: None,
-                group_prefixes: vec![hier_config_ir::IpPrefix::V4(p4(239, 1, 0, 0, 16))],
-                bidir: false,
-                override_dynamic: false,
-            });
+            .push(static_rp("10.255.0.1"));
         m1.interface_mut("Ethernet0").pim_mode = Some(PimMode::Sparse);
-        // 239.1.1.1 has RP 10.255.0.1 (on r1? no, static RP) and egress ACL blocks it;
-        // 239.99.1.1 has NO RP at all -> missing_rp_for_asm_group!
-        m1.interface_mut("Ethernet0")
-            .static_joins
-            .push(MulticastGroupJoin {
-                group: v4(239, 1, 1, 1),
-                source: None,
-            });
-        m1.interface_mut("Ethernet0")
-            .static_joins
-            .push(MulticastGroupJoin {
-                group: v4(239, 99, 1, 1),
-                source: None,
-            });
+        // 239.1.1.1 has static RP and egress ACL blocks it; 239.99.1.1 has NO RP -> missing_rp_for_asm_group.
+        for grp in ["239.1.1.1", "239.99.1.1"] {
+            m1.interface_mut("Ethernet0")
+                .static_joins
+                .push(MulticastGroupJoin {
+                    group: v4_ip(grp),
+                    source: None,
+                });
+        }
 
-        let mut r2 = NeutralConfig::new();
-        r2.system.hostname = Some("r2".into());
-        // Conflicting static RP for 239.1.0.0/16!
+        let mut r2 = cfg("r2");
         let m2 = r2.multicast_mut();
         m2.default_vrf_mut().enabled = true;
         m2.default_vrf_mut()
             .rp_config
             .static_rps
-            .push(StaticRpEntry {
-                rp_addr: v4(10, 255, 0, 2),
-                group_acl: None,
-                group_prefixes: vec![hier_config_ir::IpPrefix::V4(p4(239, 1, 0, 0, 16))],
-                bidir: false,
-                override_dynamic: false,
-            });
+            .push(static_rp("10.255.0.2"));
 
         let mut snap = NetworkSnapshot::new();
         snap.insert_devices([
@@ -730,14 +618,10 @@ mod tests {
         ]);
         let dp = Dataplane::from_snapshot(&snap);
         let tbl = MulticastRpfAuditQuestion::new().execute(&dp);
-        let kinds: BTreeSet<String> = tbl
+        let kinds: BTreeSet<&str> = tbl
             .rows()
             .iter()
-            .filter_map(|r| {
-                r.get("issue_kind")
-                    .and_then(|v| v.as_str())
-                    .map(str::to_string)
-            })
+            .filter_map(|r| r.get("issue_kind").and_then(|v| v.as_str()))
             .collect();
         assert!(kinds.contains("missing_rp_for_asm_group"));
         assert!(kinds.contains("rp_mapping_conflict"));

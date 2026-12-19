@@ -16,6 +16,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, Ipv4Addr};
 use std::sync::Arc;
 
+use crate::frr_cumulus_codecs::{make_static_route, parse_host_or_cidr, push_unique};
 use hier_config_ir::evpn::TunnelConfig;
 use hier_config_ir::firewall::{ApplicationGroup, SecurityZone, ZonePolicyRule};
 use hier_config_ir::nfv_sdwan::TransparentBridgeChain;
@@ -26,8 +27,8 @@ use hier_config_ir::routing::{
 };
 use hier_config_ir::schema::{
     AclAction, DEFAULT_VRF, NeutralConfig, NeutralInterface, NeutralVrf, PrefixList,
-    PrefixListEntry, RoutePolicy, RoutePolicyAction, RoutePolicyStatement, StaticRoute,
-    StaticRouteNextHop, SwitchportMode,
+    PrefixListEntry, RoutePolicy, RoutePolicyAction, RoutePolicyStatement, StaticRouteNextHop,
+    SwitchportMode,
 };
 use hier_config_ir::secret::SecretValue;
 
@@ -69,10 +70,11 @@ pub fn emit_palo_alto_set(model: &NeutralConfig) -> String {
     lines.join("\n")
 }
 
-fn push_unique<T: PartialEq>(vec: &mut Vec<T>, val: T) {
-    if !vec.contains(&val) {
-        vec.push(val);
-    }
+fn ensure_panos_iface(model: &mut NeutralConfig, name: String) -> &mut NeutralInterface {
+    model
+        .interfaces
+        .entry(name.clone())
+        .or_insert_with(|| NeutralInterface::new(name))
 }
 
 const fn effective_vrf(vrf: &str) -> &str {
@@ -228,35 +230,27 @@ fn emit_panos_policies(model: &NeutralConfig, lines: &mut Vec<String>) {
 fn emit_panos_nat_rules(model: &NeutralConfig, lines: &mut Vec<String>) {
     for nat in model.nat_rules() {
         let base = format!("set vsys vsys1 rulebase nat rules {}", nat.name);
-        if let Some(src) = nat.match_prefix
-            && nat.direction == NatDirection::Source
-        {
-            lines.push(format!("{base} source [ {src} ]"));
-        }
-        if let Some(dst) = nat.match_prefix
-            && nat.direction == NatDirection::Destination
-        {
-            lines.push(format!("{base} destination [ {dst} ]"));
+        if let Some(mp) = nat.match_prefix {
+            let dir_kw = if nat.direction == NatDirection::Source {
+                "source"
+            } else {
+                "destination"
+            };
+            lines.push(format!("{base} {dir_kw} [ {mp} ]"));
         }
         if let Some(tpfx) = nat.translated_prefix {
-            match nat.direction {
-                NatDirection::Source => {
-                    lines.push(format!(
-                        "{base} source-translation static-ip translated-address {}",
-                        tpfx.addr()
-                    ));
-                }
-                NatDirection::Destination => {
-                    lines.push(format!(
-                        "{base} destination-translation translated-address {}",
-                        tpfx.addr()
-                    ));
-                    if let Some(tport) = nat.translated_port {
-                        lines.push(format!(
-                            "{base} destination-translation translated-port {tport}"
-                        ));
-                    }
-                }
+            let (kind_kw, is_dst) = match nat.direction {
+                NatDirection::Source => ("source-translation static-ip", false),
+                NatDirection::Destination => ("destination-translation", true),
+            };
+            lines.push(format!(
+                "{base} {kind_kw} translated-address {}",
+                tpfx.addr()
+            ));
+            if is_dst && let Some(tport) = nat.translated_port {
+                lines.push(format!(
+                    "{base} destination-translation translated-port {tport}"
+                ));
             }
         }
     }
@@ -1042,10 +1036,7 @@ fn handle_router_vrf_interface(tokens: &[String], state: &mut PanosParseState) -
     ensure_vrf(model, &vr);
     let (ifaces, _) = parse_bracket_list_slice(&tokens[iface_kw_pos + 1..]);
     for ifname in ifaces {
-        let iface = model
-            .interfaces
-            .entry(ifname.clone())
-            .or_insert_with(|| NeutralInterface::new(ifname));
+        let iface = ensure_panos_iface(model, ifname);
         if vr != DEFAULT_VRF {
             iface.l3_mut().vrf = Some(vr.clone());
         }
@@ -1159,18 +1150,13 @@ fn handle_interface(tokens: &[String], state: &mut PanosParseState) -> bool {
     };
 
     let mut aggregate_target: Option<String> = None;
-    {
-        let iface = model
-            .interfaces
-            .entry(iface_name.clone())
-            .or_insert_with(|| NeutralInterface::new(iface_name));
-        apply_panos_interface_attrs(attr_slice, iface, &mut aggregate_target);
-    }
+    apply_panos_interface_attrs(
+        attr_slice,
+        ensure_panos_iface(model, iface_name),
+        &mut aggregate_target,
+    );
     if let Some(lag) = aggregate_target {
-        model
-            .interfaces
-            .entry(lag.clone())
-            .or_insert_with(|| NeutralInterface::new(lag));
+        ensure_panos_iface(model, lag);
     }
     true
 }
@@ -1799,11 +1785,7 @@ fn finalize_panos_model(mut state: PanosParseState) -> NeutralConfig {
                 .and_then(|i| i.ipv4_addresses().first())
                 .map(|p| IpAddr::V4(p.addr()))
         });
-        let iface = state
-            .neutral
-            .interfaces
-            .entry(iface_name.clone())
-            .or_insert_with(|| NeutralInterface::new(iface_name));
+        let iface = ensure_panos_iface(&mut state.neutral, iface_name);
         if iface.bundle_id.is_none()
             && let Some(li) = local_iface
         {
@@ -1840,18 +1822,12 @@ fn finalize_panos_model(mut state: PanosParseState) -> NeutralConfig {
                 (None, None) => continue,
             }
         };
-        state.neutral.routing.static_routes.push(StaticRoute {
-            vrf: effective_vrf(&pending.vrf).to_string(),
-            prefix: IpPrefix::V4(dest),
+        state.neutral.routing.static_routes.push(make_static_route(
+            effective_vrf(&pending.vrf).to_string(),
+            IpPrefix::V4(dest),
             next_hop,
-            admin_distance: pending.metric,
-            tag: None,
-            track_id: None,
-            as_path: Vec::new(),
-            color: None,
-            color2: None,
-            no_resolve: false,
-        });
+            pending.metric,
+        ));
     }
     for (vr, pending) in state.ospf_vrs {
         if pending.disabled {
@@ -2293,31 +2269,23 @@ fn build_panos_bgp_policy(
 }
 
 fn parse_scm_terraform_plan_json(root: &serde_json::Value) -> NeutralConfig {
+    fn jstr<'a>(v: &'a serde_json::Value, k: &str) -> Option<&'a str> {
+        v.get(k).and_then(serde_json::Value::as_str)
+    }
     let mut model = NeutralConfig::new();
     let mut addresses: BTreeMap<String, Ipv4Prefix> = BTreeMap::new();
-    let mut resources: Vec<&serde_json::Value> = Vec::new();
-
-    if let Some(arr) = root
-        .pointer("/planned_values/root_module/resources")
-        .and_then(serde_json::Value::as_array)
-    {
-        resources.extend(arr.iter());
-    }
-    if let Some(arr) = root
-        .pointer("/resources")
-        .and_then(serde_json::Value::as_array)
-    {
-        resources.extend(arr.iter());
-    }
+    let resources: Vec<&serde_json::Value> =
+        ["/planned_values/root_module/resources", "/resources"]
+            .into_iter()
+            .filter_map(|p| root.pointer(p).and_then(serde_json::Value::as_array))
+            .flatten()
+            .collect();
 
     // Pass 1: address objects
     for res in &resources {
-        if res.get("type").and_then(serde_json::Value::as_str) == Some("scm_address_object")
+        if jstr(res, "type") == Some("scm_address_object")
             && let Some(vals) = res.get("values")
-            && let (Some(name), Some(cidr)) = (
-                vals.get("name").and_then(serde_json::Value::as_str),
-                vals.get("ip_netmask").and_then(serde_json::Value::as_str),
-            )
+            && let (Some(name), Some(cidr)) = (jstr(vals, "name"), jstr(vals, "ip_netmask"))
             && let Some(pfx) = parse_host_or_cidr(cidr)
         {
             addresses.insert(name.to_string(), pfx);
@@ -2327,15 +2295,11 @@ fn parse_scm_terraform_plan_json(root: &serde_json::Value) -> NeutralConfig {
 
     // Pass 2: security rules
     for res in &resources {
-        if res.get("type").and_then(serde_json::Value::as_str) == Some("scm_security_rule")
+        if jstr(res, "type") == Some("scm_security_rule")
             && let Some(vals) = res.get("values")
-            && let Some(name) = vals.get("name").and_then(serde_json::Value::as_str)
+            && let Some(name) = jstr(vals, "name")
         {
-            let act_str = vals
-                .get("action")
-                .and_then(serde_json::Value::as_str)
-                .unwrap_or("deny");
-            let action = if act_str.eq_ignore_ascii_case("allow") {
+            let action = if jstr(vals, "action").is_some_and(|a| a.eq_ignore_ascii_case("allow")) {
                 AclAction::Permit
             } else {
                 AclAction::Deny
@@ -2343,15 +2307,14 @@ fn parse_scm_terraform_plan_json(root: &serde_json::Value) -> NeutralConfig {
             let mut rule = ZonePolicyRule::new(name, action);
             rule.src_zones = json_str_list(vals.get("from")).into_iter().collect();
             rule.dst_zones = json_str_list(vals.get("to")).into_iter().collect();
-            rule.src_prefixes = resolve_addr_refs(&json_str_list(vals.get("source")), &addresses)
-                .into_iter()
-                .map(IpPrefix::V4)
-                .collect();
-            rule.dst_prefixes =
-                resolve_addr_refs(&json_str_list(vals.get("destination")), &addresses)
+            let resolve = |k: &str| {
+                resolve_addr_refs(&json_str_list(vals.get(k)), &addresses)
                     .into_iter()
                     .map(IpPrefix::V4)
-                    .collect();
+                    .collect()
+            };
+            rule.src_prefixes = resolve("source");
+            rule.dst_prefixes = resolve("destination");
             rule.applications = json_str_list(vals.get("application")).into_iter().collect();
             for svc in &json_str_list(vals.get("service")) {
                 apply_panos_service(svc, &mut rule);
@@ -2373,28 +2336,11 @@ fn json_str_list(val: Option<&serde_json::Value>) -> Vec<String> {
         })
 }
 
-fn parse_host_or_cidr(raw: &str) -> Option<Ipv4Prefix> {
-    if raw.contains('/') {
-        raw.parse::<Ipv4Prefix>().ok()
-    } else {
-        let ip = raw.parse::<Ipv4Addr>().ok()?;
-        Ipv4Prefix::new(ip, 32).ok()
-    }
-}
-
 fn resolve_addr_refs(refs: &[String], addresses: &BTreeMap<String, Ipv4Prefix>) -> Vec<Ipv4Prefix> {
-    let mut out = Vec::new();
-    for r in refs {
-        if r.eq_ignore_ascii_case("any") {
-            continue;
-        }
-        if let Some(&pfx) = addresses.get(r) {
-            out.push(pfx);
-        } else if let Some(pfx) = parse_host_or_cidr(r) {
-            out.push(pfx);
-        }
-    }
-    out
+    refs.iter()
+        .filter(|r| !r.eq_ignore_ascii_case("any"))
+        .filter_map(|r| addresses.get(r).copied().or_else(|| parse_host_or_cidr(r)))
+        .collect()
 }
 
 fn apply_panos_service(service: &str, rule: &mut ZonePolicyRule) {

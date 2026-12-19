@@ -148,7 +148,7 @@ impl RecoverySloPolicy {
     }
 
     fn applies_to(&self, node: &str) -> bool {
-        self.nodes.is_empty() || self.nodes.iter().any(|n| n == node)
+        crate::dsl::matches_filter(&self.nodes, node)
     }
 }
 
@@ -170,6 +170,26 @@ pub struct ResiliencyIssue {
     pub summary: String,
 }
 
+impl ResiliencyIssue {
+    fn new(
+        kind: ResiliencyIssueKind,
+        severity: FindingSeverity,
+        node: impl Into<String>,
+        resource: Option<String>,
+        blast_radius: usize,
+        summary: String,
+    ) -> Self {
+        Self {
+            kind,
+            severity,
+            node: node.into(),
+            resource,
+            blast_radius,
+            summary,
+        }
+    }
+}
+
 /// Explicit probe flow used for post-failure stateful firewall symmetry and
 /// capacity degradation checks.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -188,31 +208,24 @@ impl ResiliencyProbeFlow {
     }
 }
 
-/// Zero-config resiliency scanner sweeping a converged [`Dataplane`] for
-/// single points of failure, MLAG orphans, untracked statics, FHRP/STP
-/// tromboning, asymmetric stateful failover, recovery-timer SLO violations,
-/// and post-failover bandwidth degradation.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct ResiliencyScannerQuestion {
-    /// Optional device name filter (empty scans all devices).
-    pub nodes: Vec<String>,
-    /// Declarative failure-detection and recovery-time SLO policies to verify.
-    pub recovery_policies: Vec<RecoverySloPolicy>,
-    /// Optional minimum surviving bandwidth requirement in bits per second
-    /// under single-link failure (`min_bandwidth_bps`).
-    pub min_bandwidth_bps: Option<u64>,
-    /// Optional explicit probe flows for asymmetric stateful failover and
-    /// post-failover capacity checks (auto-discovered when empty).
-    pub probe_flows: Vec<ResiliencyProbeFlow>,
+define_question! {
+    /// Zero-config resiliency scanner sweeping a converged [`Dataplane`] for
+    /// single points of failure, MLAG orphans, untracked statics, FHRP/STP
+    /// tromboning, asymmetric stateful failover, recovery-timer SLO violations,
+    /// and post-failover bandwidth degradation.
+    pub struct ResiliencyScannerQuestion {
+        /// Optional device name filter (empty scans all devices).
+        nodes: Vec<String> => set with_nodes,
+        /// Declarative failure-detection and recovery-time SLO policies to verify.
+        recovery_policies: Vec<RecoverySloPolicy> => push(RecoverySloPolicy) with_recovery_policy,
+        /// Optional minimum surviving bandwidth requirement in bits per second
+        /// under single-link failure (`min_bandwidth_bps`).
+        min_bandwidth_bps: Option<u64> => const_some(u64) with_min_bandwidth_bps,
+        /// Optional explicit probe flows for asymmetric stateful failover and
+        /// post-failover capacity checks (auto-discovered when empty).
+        probe_flows: Vec<ResiliencyProbeFlow> => push(ResiliencyProbeFlow) with_probe_flow,
+    }
 }
-
-impl_question_builders!(ResiliencyScannerQuestion {
-    new_default,
-    set nodes: Vec<String> => with_nodes,
-    push recovery_policies: RecoverySloPolicy => with_recovery_policy,
-    const_some min_bandwidth_bps: u64 => with_min_bandwidth_bps,
-    push probe_flows: ResiliencyProbeFlow => with_probe_flow,
-});
 
 impl ResiliencyScannerQuestion {
     /// [`ResiliencyIssue`] findings sorted deterministically by severity
@@ -267,7 +280,7 @@ impl ResiliencyScannerQuestion {
     }
 
     fn matches_node(&self, node: &str) -> bool {
-        self.nodes.is_empty() || self.nodes.iter().any(|n| n == node)
+        crate::dsl::matches_filter(&self.nodes, node)
     }
 
     /// Detects `min_cut == 1` bridges/articulation links in the undirected
@@ -369,56 +382,53 @@ impl ResiliencyScannerQuestion {
             } else {
                 FindingSeverity::High
             };
-            issues.push(ResiliencyIssue {
-                kind: ResiliencyIssueKind::SinglePointOfFailure,
+            issues.push(ResiliencyIssue::new(
+                ResiliencyIssueKind::SinglePointOfFailure,
                 severity,
-                node: u_name.clone(),
-                resource: Some(link_desc.clone()),
-                blast_radius: comp_smaller_side.max(1),
-                summary: format!(
+                u_name,
+                Some(link_desc.clone()),
+                comp_smaller_side.max(1),
+                format!(
                     "Single point of failure (min_cut == 1) on bridge link {link_desc}: \
                      losing this link partitions {comp_smaller_side} device(s) from the rest of the topology"
                 ),
-            });
+            ));
         }
     }
 
     /// Detects MLAG / vPC orphan ports (single-homed L2 access/trunk ports on an
     /// MLAG switch) as well as missing `peer_link` / `peer_address` keepalives.
     fn scan_mlag_orphan_ports(&self, dataplane: &Dataplane, issues: &mut Vec<ResiliencyIssue>) {
-        for (node_name, dev) in dataplane.snapshot().devices() {
-            if !self.matches_node(node_name) {
-                continue;
-            }
+        for (node_name, dev) in crate::dsl::filtered_devices(dataplane.snapshot(), &self.nodes) {
             let Some(mlag) = dev.neutral.mlag() else {
                 continue;
             };
 
             if mlag.peer_link.is_none() {
-                issues.push(ResiliencyIssue {
-                    kind: ResiliencyIssueKind::MlagOrphanPort,
-                    severity: FindingSeverity::Critical,
-                    node: node_name.clone(),
-                    resource: Some(format!("mlag:{}", mlag.domain_id)),
-                    blast_radius: 1,
-                    summary: format!(
+                issues.push(ResiliencyIssue::new(
+                    ResiliencyIssueKind::MlagOrphanPort,
+                    FindingSeverity::Critical,
+                    node_name,
+                    Some(format!("mlag:{}", mlag.domain_id)),
+                    1,
+                    format!(
                         "MLAG domain '{}' on {node_name} has no configured peer-link",
                         mlag.domain_id
                     ),
-                });
+                ));
             }
             if mlag.peer_address.is_none() {
-                issues.push(ResiliencyIssue {
-                    kind: ResiliencyIssueKind::MlagOrphanPort,
-                    severity: FindingSeverity::High,
-                    node: node_name.clone(),
-                    resource: Some(format!("mlag:{}", mlag.domain_id)),
-                    blast_radius: 1,
-                    summary: format!(
+                issues.push(ResiliencyIssue::new(
+                    ResiliencyIssueKind::MlagOrphanPort,
+                    FindingSeverity::High,
+                    node_name,
+                    Some(format!("mlag:{}", mlag.domain_id)),
+                    1,
+                    format!(
                         "MLAG domain '{}' on {node_name} has no configured peer keepalive address",
                         mlag.domain_id
                     ),
-                });
+                ));
             }
 
             let protected_lags: BTreeSet<String> = mlag
@@ -429,37 +439,31 @@ impl ResiliencyScannerQuestion {
                 .collect();
 
             for iface in dev.neutral.interfaces.values() {
-                if !iface.is_enabled() {
-                    continue;
-                }
-                let is_l2 = matches!(
-                    iface.switchport_mode(),
-                    Some(SwitchportMode::Access | SwitchportMode::Trunk)
-                );
-                if !is_l2 {
-                    continue;
-                }
-                let lower_name = iface.name.to_ascii_lowercase();
-                if protected_lags.contains(&lower_name) {
-                    continue;
-                }
-                if let Some(bundle) = &iface.bundle_id
-                    && protected_lags.contains(&bundle.to_ascii_lowercase())
+                if !iface.is_enabled()
+                    || !matches!(
+                        iface.switchport_mode(),
+                        Some(SwitchportMode::Access | SwitchportMode::Trunk)
+                    )
+                    || protected_lags.contains(&iface.name.to_ascii_lowercase())
+                    || iface
+                        .bundle_id
+                        .as_deref()
+                        .is_some_and(|b| protected_lags.contains(&b.to_ascii_lowercase()))
                 {
                     continue;
                 }
-                issues.push(ResiliencyIssue {
-                    kind: ResiliencyIssueKind::MlagOrphanPort,
-                    severity: FindingSeverity::High,
-                    node: node_name.clone(),
-                    resource: Some(iface.name.clone()),
-                    blast_radius: 1,
-                    summary: format!(
+                issues.push(ResiliencyIssue::new(
+                    ResiliencyIssueKind::MlagOrphanPort,
+                    FindingSeverity::High,
+                    node_name,
+                    Some(iface.name.clone()),
+                    1,
+                    format!(
                         "MLAG orphan port {node_name}[{}] (MLAG domain '{}'): single-homed L2 \
                          interface is not bound to any MLAG member LAG",
                         iface.name, mlag.domain_id
                     ),
-                });
+                ));
             }
         }
     }
@@ -471,10 +475,7 @@ impl ResiliencyScannerQuestion {
         dataplane: &Dataplane,
         issues: &mut Vec<ResiliencyIssue>,
     ) {
-        for (node_name, dev) in dataplane.snapshot().devices() {
-            if !self.matches_node(node_name) {
-                continue;
-            }
+        for (node_name, dev) in crate::dsl::filtered_devices(dataplane.snapshot(), &self.nodes) {
             for route in &dev.neutral.routing.static_routes {
                 if route.track_id.is_some() {
                     continue;
@@ -489,18 +490,18 @@ impl ResiliencyScannerQuestion {
                     | StaticRouteNextHop::NextVrf { .. } => None,
                 };
                 if let Some(nh) = next_hop_desc {
-                    issues.push(ResiliencyIssue {
-                        kind: ResiliencyIssueKind::UntrackedStaticRoute,
-                        severity: FindingSeverity::Medium,
-                        node: node_name.clone(),
-                        resource: Some(format!("vrf={} prefix={}", route.vrf, route.prefix)),
-                        blast_radius: 1,
-                        summary: format!(
+                    issues.push(ResiliencyIssue::new(
+                        ResiliencyIssueKind::UntrackedStaticRoute,
+                        FindingSeverity::Medium,
+                        node_name,
+                        Some(format!("vrf={} prefix={}", route.vrf, route.prefix)),
+                        1,
+                        format!(
                             "Untracked static route {} -> {} in VRF '{}' on {node_name} has no \
                              track object (IP SLA / BFD) and may blackhole traffic on upstream failure",
                             route.prefix, nh, route.vrf
                         ),
-                    });
+                    ));
                 }
             }
         }
@@ -529,13 +530,13 @@ impl ResiliencyScannerQuestion {
                 continue;
             };
             if vlan_stp.root_bridge != owner.active_node {
-                issues.push(ResiliencyIssue {
-                    kind: ResiliencyIssueKind::FhrpStpTrombone,
-                    severity: FindingSeverity::High,
-                    node: owner.active_node.clone(),
-                    resource: Some(format!("vlan={vlan_id} iface={}", owner.active_interface)),
-                    blast_radius: 1,
-                    summary: format!(
+                issues.push(ResiliencyIssue::new(
+                    ResiliencyIssueKind::FhrpStpTrombone,
+                    FindingSeverity::High,
+                    &owner.active_node,
+                    Some(format!("vlan={vlan_id} iface={}", owner.active_interface)),
+                    1,
+                    format!(
                         "FHRP/STP trombone on VLAN {vlan_id}: {} group {} (VIP {}) is active on \
                          '{}', but STP root bridge for VLAN {vlan_id} is '{}'",
                         owner.protocol.as_str().to_uppercase(),
@@ -544,7 +545,7 @@ impl ResiliencyScannerQuestion {
                         owner.active_node,
                         vlan_stp.root_bridge
                     ),
-                });
+                ));
             }
         }
     }
@@ -626,13 +627,13 @@ impl ResiliencyScannerQuestion {
                         let rev_fws = firewalls_on_trace(rev, &firewalls);
                         if fwd_fws != rev_fws || !rev.disposition.is_successful() {
                             let primary_fw = fwd_fws.iter().next().map_or(n1, String::as_str);
-                            issues.push(ResiliencyIssue {
-                                kind: ResiliencyIssueKind::AsymmetricStatefulFailover,
-                                severity: FindingSeverity::Critical,
-                                node: primary_fw.to_string(),
-                                resource: Some(link_label.to_string()),
-                                blast_radius: 2,
-                                summary: format!(
+                            issues.push(ResiliencyIssue::new(
+                                ResiliencyIssueKind::AsymmetricStatefulFailover,
+                                FindingSeverity::Critical,
+                                primary_fw,
+                                Some(link_label.to_string()),
+                                2,
+                                format!(
                                     "Post-failure asymmetric stateful firewall path when link \
                                      {link_label} fails for flow {} -> {}: forward crossed {:?}, \
                                      reverse crossed {:?} (reverse disposition: {})",
@@ -642,7 +643,7 @@ impl ResiliencyScannerQuestion {
                                     rev_fws,
                                     disposition_name(rev.disposition)
                                 ),
-                            });
+                            ));
                             break;
                         }
                     }
@@ -725,17 +726,17 @@ impl ResiliencyScannerQuestion {
                 let worst_member = speeds.last().copied().unwrap_or(0);
                 let degraded_bps = total_bps.saturating_sub(worst_member);
                 if degraded_bps < min_bps {
-                    issues.push(ResiliencyIssue {
-                        kind: ResiliencyIssueKind::PostFailoverCapacityViolation,
-                        severity: FindingSeverity::High,
-                        node: node_name.clone(),
-                        resource: Some(lag_name.clone()),
-                        blast_radius: 1,
-                        summary: format!(
+                    issues.push(ResiliencyIssue::new(
+                        ResiliencyIssueKind::PostFailoverCapacityViolation,
+                        FindingSeverity::High,
+                        node_name,
+                        Some(lag_name.clone()),
+                        1,
+                        format!(
                             "LAG {node_name}[{lag_name}] degrades to {degraded_bps} bps after \
                              single-member failure (healthy: {total_bps} bps, required: {min_bps} bps)"
                         ),
-                    });
+                    ));
                 }
             }
         }
@@ -764,19 +765,19 @@ impl ResiliencyScannerQuestion {
                     if let Some(bottleneck) = trace_bottleneck_bandwidth_bps(failed_snap, &trace)
                         && bottleneck < min_bps
                     {
-                        issues.push(ResiliencyIssue {
-                            kind: ResiliencyIssueKind::PostFailoverCapacityViolation,
-                            severity: FindingSeverity::High,
-                            node: n1.to_string(),
-                            resource: Some(link_label.to_string()),
-                            blast_radius: 1,
-                            summary: format!(
+                        issues.push(ResiliencyIssue::new(
+                            ResiliencyIssueKind::PostFailoverCapacityViolation,
+                            FindingSeverity::High,
+                            n1,
+                            Some(link_label.to_string()),
+                            1,
+                            format!(
                                 "Post-failover capacity violation when link {link_label} fails \
                                  for flow {} -> {}: surviving path bottleneck is {bottleneck} bps \
                                  (below min_bandwidth_bps={min_bps} bps)",
                                 probe.flow.src_ip, probe.flow.dst_ip
                             ),
-                        });
+                        ));
                         break;
                     }
                 }
@@ -1642,19 +1643,19 @@ fn emit_timer_slo_violations(
 ) {
     for policy in policies {
         if detection_ms > policy.max_detection_ms || recovery_ms > policy.max_recovery_ms {
-            issues.push(ResiliencyIssue {
-                kind: ResiliencyIssueKind::RecoveryTimerViolation,
-                severity: FindingSeverity::High,
-                node: node_name.to_string(),
-                resource: Some(resource.to_string()),
-                blast_radius: 1,
-                summary: format!(
+            issues.push(ResiliencyIssue::new(
+                ResiliencyIssueKind::RecoveryTimerViolation,
+                FindingSeverity::High,
+                node_name,
+                Some(resource.to_string()),
+                1,
+                format!(
                     "{subject} violates RecoverySloPolicy '{}' \
                      (detection={detection_ms}ms > max {}ms, est_recovery={recovery_ms}ms \
                      > max {}ms; bfd={has_bfd})",
                     policy.name, policy.max_detection_ms, policy.max_recovery_ms
                 ),
-            });
+            ));
         }
     }
 }
@@ -1989,28 +1990,25 @@ pub fn effective_interface_bandwidth_bps(iface: &NeutralInterface, model: &Neutr
 }
 
 fn infer_bandwidth_bps_from_name(name: &str) -> u64 {
+    const TABLE: &[(&[&str], u64)] = &[
+        (&["fourhundredgig", "400g"], 400_000_000_000),
+        (&["hundredgig", "100g", "et-"], 100_000_000_000),
+        (&["fortygig", "40g"], 40_000_000_000),
+        (&["twentyfivegig", "25g"], 25_000_000_000),
+        (&["tengig", "xe-", "10g"], 10_000_000_000),
+        (&["fastethernet", "fe-"], 100_000_000),
+        (&["serial"], 1_544_000),
+    ];
     let lower = name.to_ascii_lowercase();
-    if lower.starts_with("fourhundredgig") || lower.starts_with("400g") {
-        400_000_000_000
-    } else if lower.starts_with("hundredgig")
-        || lower.starts_with("100g")
-        || lower.starts_with("et-")
-    {
-        100_000_000_000
-    } else if lower.starts_with("fortygig") || lower.starts_with("40g") {
-        40_000_000_000
-    } else if lower.starts_with("twentyfivegig") || lower.starts_with("25g") {
-        25_000_000_000
-    } else if lower.starts_with("tengig") || lower.starts_with("xe-") || lower.starts_with("10g") {
-        10_000_000_000
-    } else if lower.starts_with("fastethernet") || lower.starts_with("fe-") {
-        100_000_000
-    } else if lower.starts_with("serial") {
-        1_544_000
-    } else {
-        // Default 1 Gbps for GigabitEthernet, ge-, Ethernet, etc.
-        1_000_000_000
-    }
+    TABLE
+        .iter()
+        .find_map(|(prefixes, bps)| {
+            prefixes
+                .iter()
+                .any(|p| lower.starts_with(p))
+                .then_some(*bps)
+        })
+        .unwrap_or(1_000_000_000)
 }
 
 fn trace_bottleneck_bandwidth_bps(snapshot: &NetworkSnapshot, trace: &Trace) -> Option<u64> {

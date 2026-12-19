@@ -43,8 +43,7 @@ use hier_config_topology::{
 // ---------------------------------------------------------------------------
 
 use crate::common::{
-    find_corpus_with_subdir, has_rib_route as has_rib_prefix,
-    has_rib_route_with_protocol as has_rib_prefix_proto, load_and_converge,
+    assert_no_rib, assert_rib_proto, find_corpus_with_subdir, load_and_converge, p4 as ip4_v4,
 };
 
 fn find_corpus_dir() -> Option<PathBuf> {
@@ -54,10 +53,6 @@ fn find_corpus_dir() -> Option<PathBuf> {
 fn load_corpus_rig(corpus: &Path, rel_dir: &str) -> (NetworkSnapshot, Dataplane) {
     let (loaded, dp) = load_and_converge(corpus, rel_dir);
     (loaded.snapshot, dp)
-}
-
-fn ip4_v4(s: &str) -> Ipv4Addr {
-    s.parse().expect("valid IPv4")
 }
 
 fn ip4(s: &str) -> IpAddr {
@@ -216,6 +211,29 @@ fn assert_single_trace(traces: &[Trace], disp: FlowDisposition, hops: Option<usi
     }
 }
 
+fn assert_tr(dp: &Dataplane, node: &str, flow: Flow, disp: FlowDisposition, hops: Option<usize>) {
+    assert_single_trace(&trace_default(dp, node, flow), disp, hops);
+}
+
+fn assert_tr_if(
+    dp: &Dataplane,
+    node: &str,
+    iface: &str,
+    flow: Flow,
+    disp: FlowDisposition,
+    hops: Option<usize>,
+) {
+    assert_single_trace(&trace_iface(dp, node, iface, flow), disp, hops);
+}
+
+fn rib_p(dp: &Dataplane, node: &str, pfx: &str, proto: RouteProtocol) {
+    assert_rib_proto(dp, node, DEFAULT_VRF, pfx, proto);
+}
+
+fn no_rib(dp: &Dataplane, node: &str, pfx: &str) {
+    assert_no_rib(dp, node, DEFAULT_VRF, pfx);
+}
+
 fn last_egress_iface(trace: &Trace) -> Option<&str> {
     trace.hops.last()?.steps.iter().rev().find_map(|s| match s {
         TraceHopStep::DeliveredToSubnet { egress_iface }
@@ -260,7 +278,7 @@ fn bgp_router(
     name: &str,
     ifaces: &[(&str, &str)],
     asn: u32,
-    router_id: Ipv4Addr,
+    router_id: &str,
     configure_bgp: impl FnOnce(&mut BgpProcess),
 ) -> NeutralConfig {
     let mut cfg = dev(name);
@@ -268,10 +286,55 @@ fn bgp_router(
         add_iface(&mut cfg, iface, addr);
     }
     let mut bgp = BgpProcess::new(asn);
-    bgp.router_id = Some(router_id);
+    bgp.router_id = Some(ip4_v4(router_id));
     configure_bgp(&mut bgp);
     cfg.routing.bgp_processes.push(bgp);
     cfg
+}
+
+fn orig(
+    name: &str,
+    iface: &str,
+    cidr: &str,
+    asn: u32,
+    rid: &str,
+    peer: (&str, u32),
+    static_pfx: &str,
+) -> NeutralConfig {
+    let mut cfg = bgp_router(name, &[(iface, cidr)], asn, rid, |bgp| {
+        bgp.redistribute_static = true;
+        add_bgp_neighbor(bgp, peer.0, peer.1, |_| {});
+    });
+    add_static_discard(&mut cfg, static_pfx);
+    cfg
+}
+
+fn add_evpn_vrf_vni(
+    cfg: &mut NeutralConfig,
+    vrf_name: &str,
+    vni_id: u32,
+    rd: &str,
+    import_rt: Option<&str>,
+    export_rt: Option<&str>,
+) {
+    let mut vrf = NeutralVrf {
+        name: vrf_name.into(),
+        route_distinguisher: Some(rd.into()),
+        ..NeutralVrf::default()
+    };
+    let mut vni = VxlanVniConfig::l3(vni_id, vrf_name);
+    vni.source_interface = Some("Loopback0".into());
+    vni.route_distinguisher = Some(rd.into());
+    if let Some(rt) = import_rt {
+        vrf.import_route_targets.insert(rt.into());
+        vni.import_rts.insert(rt.into());
+    }
+    if let Some(rt) = export_rt {
+        vrf.export_route_targets.insert(rt.into());
+        vni.export_rts.insert(rt.into());
+    }
+    cfg.vrfs.insert(vrf_name.into(), vrf);
+    cfg.overlays_mut().vxlan_vnis.insert(vni_id, vni);
 }
 
 // ---------------------------------------------------------------------------
@@ -282,35 +345,29 @@ fn build_withdrawal_endpoints(
     iface0: &str,
     iface1: &str,
 ) -> (NeutralConfig, NeutralConfig, NeutralConfig) {
-    let mut a = bgp_router(
+    let a = orig(
         "a",
-        &[(iface0, "10.0.1.1/30")],
+        iface0,
+        "10.0.1.1/30",
         1,
-        Ipv4Addr::new(1, 1, 1, 1),
-        |bgp| {
-            bgp.redistribute_static = true;
-            add_bgp_neighbor(bgp, "10.0.1.2", 2, |_| {});
-        },
+        "1.1.1.1",
+        ("10.0.1.2", 2),
+        "5.5.5.5/32",
     );
-    add_static_discard(&mut a, "5.5.5.5/32");
-
-    let mut b = bgp_router(
+    let b = orig(
         "b",
-        &[(iface0, "10.0.4.2/30")],
+        iface0,
+        "10.0.4.2/30",
         3,
-        Ipv4Addr::new(3, 3, 3, 3),
-        |bgp| {
-            bgp.redistribute_static = true;
-            add_bgp_neighbor(bgp, "10.0.4.1", 5, |_| {});
-        },
+        "3.3.3.3",
+        ("10.0.4.1", 5),
+        "5.5.5.5/32",
     );
-    add_static_discard(&mut b, "5.5.5.5/32");
-
     let m2 = bgp_router(
         "m2",
         &[(iface0, "10.0.4.1/30"), (iface1, "10.0.3.2/30")],
         5,
-        Ipv4Addr::new(5, 5, 5, 5),
+        "5.5.5.5",
         |bgp| {
             add_bgp_neighbor(bgp, "10.0.4.2", 3, |_| {});
             add_bgp_neighbor(bgp, "10.0.3.1", 4, |_| {});
@@ -323,12 +380,11 @@ fn build_withdrawal_endpoints(
 fn test_01_bgp_withdrawal_and_replacement() {
     let target = pfx("5.5.5.5/32");
     let (a, b, m2) = build_withdrawal_endpoints("Ethernet0", "Ethernet1");
-
     let m1 = bgp_router(
         "m1",
         &[("Ethernet0", "10.0.3.1/30"), ("Ethernet1", "10.0.2.2/30")],
         4,
-        Ipv4Addr::new(4, 4, 4, 4),
+        "4.4.4.4",
         |bgp| {
             add_bgp_neighbor(bgp, "10.0.3.2", 5, |n| n.weight = Some(60));
             add_bgp_neighbor(bgp, "10.0.2.1", 2, |n| n.weight = Some(50));
@@ -342,20 +398,16 @@ fn test_01_bgp_withdrawal_and_replacement() {
             ("Ethernet2", "10.0.5.1/30"),
         ],
         2,
-        Ipv4Addr::new(2, 2, 2, 2),
+        "2.2.2.2",
         |bgp| {
             add_bgp_neighbor(bgp, "10.0.1.1", 1, |_| {});
             add_bgp_neighbor(bgp, "10.0.2.2", 4, |n| n.weight = Some(500));
             add_bgp_neighbor(bgp, "10.0.5.2", 6, |_| {});
         },
     );
-    let l = bgp_router(
-        "l",
-        &[("Ethernet0", "10.0.5.2/30")],
-        6,
-        Ipv4Addr::new(6, 6, 6, 6),
-        |bgp| add_bgp_neighbor(bgp, "10.0.5.1", 2, |_| {}),
-    );
+    let l = bgp_router("l", &[("Ethernet0", "10.0.5.2/30")], 6, "6.6.6.6", |bgp| {
+        add_bgp_neighbor(bgp, "10.0.5.1", 2, |_| {});
+    });
 
     let dp = converge(&ios_snap([a, b, m1, m2, s, l]));
 
@@ -371,28 +423,20 @@ fn test_01_bgp_withdrawal_and_replacement() {
         );
     }
     let s_backups = &dp.backup_bgp_routes("s", DEFAULT_VRF).expect("s backups")[&target];
-    assert!(
-        s_backups.iter().any(|r| r.as_path == vec![1]),
-        "S must keep A's [1] route as backup, got: {s_backups:?}"
-    );
+    assert!(s_backups.iter().any(|r| r.as_path == vec![1]));
     let l_all = &dp.backup_bgp_routes("l", DEFAULT_VRF).expect("l backups")[&target];
-    assert_eq!(
-        l_all.len(),
-        1,
-        "L must have no stale backup from A, got: {l_all:?}"
-    );
+    assert_eq!(l_all.len(), 1);
 }
 
 #[test]
 fn test_02_bgp_withdrawal_with_add_path() {
     let target = pfx("5.5.5.5/32");
     let (a, b, m2) = build_withdrawal_endpoints("ge-0/0/0.0", "ge-0/0/1.0");
-
     let mut m1 = bgp_router(
         "m1",
         &[("ge-0/0/0.0", "10.0.3.1/30"), ("ge-0/0/1.0", "10.0.2.2/30")],
         4,
-        Ipv4Addr::new(4, 4, 4, 4),
+        "4.4.4.4",
         |bgp| {
             add_bgp_neighbor(bgp, "10.0.3.2", 5, |_| {});
             add_bgp_neighbor(bgp, "10.0.2.1", 2, |n| {
@@ -410,10 +454,10 @@ fn test_02_bgp_withdrawal_with_add_path() {
             ("ge-0/0/2.0", "10.0.5.1/30"),
         ],
         2,
-        Ipv4Addr::new(2, 2, 2, 2),
+        "2.2.2.2",
         |bgp| {
             add_bgp_neighbor(bgp, "10.0.1.1", 1, |n| {
-                n.import_policy = Some("LOW_LP".to_string());
+                n.import_policy = Some("LOW_LP".into());
             });
             add_bgp_neighbor(bgp, "10.0.2.2", 4, |_| {});
             add_bgp_neighbor(bgp, "10.0.5.2", 2, |n| {
@@ -424,16 +468,11 @@ fn test_02_bgp_withdrawal_with_add_path() {
     );
     add_lp_policy(&mut s, "LOW_LP", 50);
 
-    let l = bgp_router(
-        "l",
-        &[("ge-0/0/0.0", "10.0.5.2/30")],
-        2,
-        Ipv4Addr::new(6, 6, 6, 6),
-        |bgp| add_bgp_neighbor(bgp, "10.0.5.1", 2, |n| n.add_path_receive = true),
-    );
+    let l = bgp_router("l", &[("ge-0/0/0.0", "10.0.5.2/30")], 2, "6.6.6.6", |bgp| {
+        add_bgp_neighbor(bgp, "10.0.5.1", 2, |n| n.add_path_receive = true);
+    });
 
     let dp = converge(&snap_of(Platform::JuniperJunos, [a, b, m1, m2, s, l]));
-
     let s_route = &dp.bgp_routes("s", DEFAULT_VRF).expect("s bgp")[&target];
     assert_eq!(s_route.as_path, vec![4, 5, 3]);
     assert_eq!(s_route.local_preference, DEFAULT_BGP_LOCAL_PREFERENCE);
@@ -442,20 +481,14 @@ fn test_02_bgp_withdrawal_with_add_path() {
     assert!(!l_route.is_ebgp);
 }
 
-// ---------------------------------------------------------------------------
-// 3. BgpForwardingContextTest (Junos forwarding-context master)
-// ---------------------------------------------------------------------------
-
 #[test]
 fn test_03_bgp_forwarding_context_cross_vrf_session() {
-    // Two routers each have BGP configured in non-default VRF `MY-VRF`, but
-    // the local loopback IPs (10.0.0.1/32, 10.0.0.2/32) live in `default` VRF.
-    let make = |name, asn, rid, ge_cidr, lo_ip, peer_lo, peer_ge, peer_as| {
+    let make = |name, asn, ge_cidr, lo_ip, peer_lo, peer_ge, peer_as| {
         let mut r = bgp_router(
             name,
             &[("ge-0/0/0.0", ge_cidr), ("lo0.0", &format!("{lo_ip}/32"))],
             asn,
-            rid,
+            lo_ip,
             |bgp| {
                 bgp.vrf = "MY-VRF".to_string();
                 add_bgp_neighbor(bgp, peer_lo, peer_as, |n| {
@@ -472,7 +505,6 @@ fn test_03_bgp_forwarding_context_cross_vrf_session() {
     let r1 = make(
         "r1",
         65001,
-        Ipv4Addr::new(10, 0, 0, 1),
         "192.168.0.1/30",
         "10.0.0.1",
         "10.0.0.2",
@@ -482,7 +514,6 @@ fn test_03_bgp_forwarding_context_cross_vrf_session() {
     let r2 = make(
         "r2",
         65002,
-        Ipv4Addr::new(10, 0, 0, 2),
         "192.168.0.2/30",
         "10.0.0.2",
         "10.0.0.1",
@@ -503,22 +534,17 @@ fn test_03_bgp_forwarding_context_cross_vrf_session() {
     }
 }
 
-// ---------------------------------------------------------------------------
-// 4 & 5. EbgpSessionEstablishmentTest (single-hop, 2-hop failure, multihop, ACL)
-// ---------------------------------------------------------------------------
-
 fn build_ebgp_linear_network(
     peer_is_node3: bool,
     ebgp_multihop: Option<u8>,
     deny_into_node3: bool,
 ) -> NetworkSnapshot {
-    // node1 (1.0.0.0/31) -- (1.0.0.1/31) node2 (1.0.0.2/31) -- (1.0.0.3/31) node3
     let listener_ip = if peer_is_node3 { "1.0.0.3" } else { "1.0.0.1" };
     let mut n1 = bgp_router(
         "node1",
         &[("Ethernet0", "1.0.0.0/31")],
         1,
-        Ipv4Addr::new(1, 0, 0, 0),
+        "1.0.0.0",
         |bgp| {
             bgp.redistribute_static = true;
             add_bgp_neighbor(bgp, listener_ip, 2, |n| {
@@ -540,12 +566,12 @@ fn build_ebgp_linear_network(
     if deny_into_node3 {
         n3.security_mut()
             .ipv4_acls
-            .insert("DENY_ALL".to_string(), acl_deny_all("DENY_ALL"));
+            .insert("DENY_ALL".into(), acl_deny_all("DENY_ALL"));
         n3.interfaces
             .get_mut("Ethernet0")
             .expect("node3 Ethernet0")
             .security_mut()
-            .ingress_ipv4_acl = Some("DENY_ALL".to_string());
+            .ingress_ipv4_acl = Some("DENY_ALL".into());
     }
 
     let mut bgp_listener = BgpProcess::new(2);
@@ -559,39 +585,27 @@ fn build_ebgp_linear_network(
     } else {
         n2.routing.bgp_processes.push(bgp_listener);
     }
-
     ios_snap([n1, n2, n3])
 }
 
 #[test]
 fn test_04_ebgp_singlehop_success_and_twohop_failure() {
-    // Case A: Directly connected single-hop eBGP (node1 <-> node2) succeeds.
     let dp_direct = converge(&build_ebgp_linear_network(false, None, false));
-    assert!(
-        has_rib_prefix_proto(
-            &dp_direct,
-            "node2",
-            DEFAULT_VRF,
-            "198.51.100.0/24",
-            RouteProtocol::Ebgp
-        ),
-        "single-hop eBGP between node1 and node2 must exchange routes"
-    );
-    assert_single_trace(
-        &trace_default(&dp_direct, "node1", tcp_bgp_syn_flow("1.0.0.0", "1.0.0.1")),
+    rib_p(&dp_direct, "node2", "198.51.100.0/24", RouteProtocol::Ebgp);
+    assert_tr(
+        &dp_direct,
+        "node1",
+        tcp_bgp_syn_flow("1.0.0.0", "1.0.0.1"),
         FlowDisposition::Accepted,
         Some(2),
     );
 
-    // Case B: Two-hop eBGP without multihop (node1 <-> node3) must NOT establish,
-    // even though TCP port 179 is reachable across node2!
     let dp_twohop = converge(&build_ebgp_linear_network(true, None, false));
-    assert!(
-        !has_rib_prefix(&dp_twohop, "node3", DEFAULT_VRF, "198.51.100.0/24"),
-        "single-hop eBGP must NOT establish across 2 hops"
-    );
-    assert_single_trace(
-        &trace_default(&dp_twohop, "node1", tcp_bgp_syn_flow("1.0.0.0", "1.0.0.3")),
+    no_rib(&dp_twohop, "node3", "198.51.100.0/24");
+    assert_tr(
+        &dp_twohop,
+        "node1",
+        tcp_bgp_syn_flow("1.0.0.0", "1.0.0.3"),
         FlowDisposition::Accepted,
         Some(3),
     );
@@ -599,36 +613,25 @@ fn test_04_ebgp_singlehop_success_and_twohop_failure() {
 
 #[test]
 fn test_05_ebgp_multihop_success_and_acl_blocking_flow() {
-    // Case A: eBGP multihop enabled (TTL 2) -> session establishes across node2.
     let dp_mh = converge(&build_ebgp_linear_network(true, Some(2), false));
-    assert!(
-        has_rib_prefix_proto(
-            &dp_mh,
-            "node3",
-            DEFAULT_VRF,
-            "198.51.100.0/24",
-            RouteProtocol::Ebgp
-        ),
-        "eBGP multihop between node1 and node3 must establish and exchange routes"
-    );
-    assert_single_trace(
-        &trace_default(&dp_mh, "node1", tcp_bgp_syn_flow("1.0.0.0", "1.0.0.3")),
+    rib_p(&dp_mh, "node3", "198.51.100.0/24", RouteProtocol::Ebgp);
+    assert_tr(
+        &dp_mh,
+        "node1",
+        tcp_bgp_syn_flow("1.0.0.0", "1.0.0.3"),
         FlowDisposition::Accepted,
         Some(3),
     );
 
-    // Case B: Deny-all inbound ACL on node3 blocks TCP/179 at node3 (DeniedIn).
     let dp_acl = converge(&build_ebgp_linear_network(true, Some(2), true));
-    assert_single_trace(
-        &trace_default(&dp_acl, "node1", tcp_bgp_syn_flow("1.0.0.0", "1.0.0.3")),
+    assert_tr(
+        &dp_acl,
+        "node1",
+        tcp_bgp_syn_flow("1.0.0.0", "1.0.0.3"),
         FlowDisposition::DeniedIn,
         Some(3),
     );
 }
-
-// ---------------------------------------------------------------------------
-// 6. eBGP auth mismatch & administrative shutdown
-// ---------------------------------------------------------------------------
 
 #[test]
 fn test_06_ebgp_session_auth_mismatch_and_shutdown() {
@@ -636,7 +639,7 @@ fn test_06_ebgp_session_auth_mismatch_and_shutdown() {
         "r1",
         &[("Ethernet0", "10.1.0.1/30"), ("Ethernet1", "10.2.0.1/30")],
         65001,
-        Ipv4Addr::new(1, 1, 1, 1),
+        "1.1.1.1",
         |bgp| {
             bgp.redistribute_static = true;
             add_bgp_neighbor(bgp, "10.1.0.2", 65002, |n| {
@@ -651,7 +654,7 @@ fn test_06_ebgp_session_auth_mismatch_and_shutdown() {
         "r2",
         &[("Ethernet0", "10.1.0.2/30")],
         65002,
-        Ipv4Addr::new(2, 2, 2, 2),
+        "2.2.2.2",
         |bgp| {
             add_bgp_neighbor(bgp, "10.1.0.1", 65001, |n| {
                 n.password = Some(SecretValue::new("secret-WRONG"));
@@ -662,24 +665,21 @@ fn test_06_ebgp_session_auth_mismatch_and_shutdown() {
         "r3",
         &[("Ethernet0", "10.2.0.2/30")],
         65003,
-        Ipv4Addr::new(3, 3, 3, 3),
-        |bgp| add_bgp_neighbor(bgp, "10.2.0.1", 65001, |_| {}),
+        "3.3.3.3",
+        |bgp| {
+            add_bgp_neighbor(bgp, "10.2.0.1", 65001, |_| {});
+        },
     );
 
     let dp = converge(&ios_snap([r1, r2, r3]));
-    assert!(
-        !has_rib_prefix(&dp, "r2", DEFAULT_VRF, "203.0.113.0/24"),
-        "mismatched BGP MD5 password must prevent route exchange"
-    );
-    assert!(
-        !has_rib_prefix(&dp, "r3", DEFAULT_VRF, "203.0.113.0/24"),
-        "administratively shutdown BGP neighbor must prevent route exchange"
-    );
-
-    let compat = BgpSessionCompatibilityQuestion::new().execute(&dp);
-    assert!(
-        !compat.rows().is_empty(),
-        "BgpSessionCompatibilityQuestion should report peer rows"
+    assert_no_rib(&dp, "r2", DEFAULT_VRF, "203.0.113.0/24");
+    assert_no_rib(&dp, "r3", DEFAULT_VRF, "203.0.113.0/24");
+    assert_ne!(
+        BgpSessionCompatibilityQuestion::new()
+            .execute(&dp)
+            .rows()
+            .len(),
+        0
     );
 }
 
@@ -822,7 +822,7 @@ fn test_09_isp_modeling_and_external_reachability() {
             ("Loopback0", "10.0.0.1/32"),
         ],
         65001,
-        Ipv4Addr::new(10, 0, 0, 1),
+        "10.0.0.1",
         |bgp| {
             bgp.redistribute_static = true;
             add_bgp_neighbor(bgp, "192.0.2.2", 65100, |_| {});
@@ -841,59 +841,34 @@ fn test_09_isp_modeling_and_external_reachability() {
         ..IspConfiguration::default()
     };
     let summary = apply_isp_configuration(&mut snap, &isp_cfg);
-    assert!(
-        summary.isp_nodes.iter().any(|n| n == "isp_65100"),
-        "expected synthesized isp_65100, got: {summary:?}"
-    );
+    assert!(summary.isp_nodes.iter().any(|n| n == "isp_65100"));
     assert!(snap.device("isp_65100").is_some());
     assert!(snap.device("internet").is_some());
 
     let dp = converge(&snap);
-    // Border router should learn 0.0.0.0/0 from synthesized ISP via eBGP.
-    assert!(
-        has_rib_prefix_proto(
-            &dp,
-            "border1",
-            DEFAULT_VRF,
-            "0.0.0.0/0",
-            RouteProtocol::Ebgp
-        ),
-        "border1 must learn default route from modeled ISP"
-    );
-    // External internet destination 8.8.8.8 must traverse isp_65100 -> internet.
+    rib_p(&dp, "border1", "0.0.0.0/0", RouteProtocol::Ebgp);
     let traces = trace_default(&dp, "border1", icmp_flow("10.0.0.1", "8.8.8.8"));
-    assert!(
-        !traces.is_empty(),
-        "expected traceroute to external IP 8.8.8.8"
-    );
-    assert!(
-        traces[0].hops.iter().any(|h| h.node == "isp_65100"),
-        "trace to 8.8.8.8 must traverse isp_65100, got: {traces:?}"
-    );
+    assert_ne!(traces.len(), 0);
+    assert!(traces[0].hops.iter().any(|h| h.node == "isp_65100"));
 }
 
-// ---------------------------------------------------------------------------
-// 10. BgpAddPathDuplicateTest
-// ---------------------------------------------------------------------------
+fn bgp_as1_originator(name: &str, rid: &str, local_cidr: &str, peer_ip: &str) -> NeutralConfig {
+    orig(
+        name,
+        "Ethernet0",
+        local_cidr,
+        1,
+        rid,
+        (peer_ip, 2),
+        "10.0.0.0/32",
+    )
+}
 
 #[test]
 fn test_10_bgp_add_path_duplicate_and_multipath() {
-    // {as1r1, as1r2} (AS 1) <=> as2border (AS 2) <=> as2leaf (AS 2)
-    // Both AS 1 routers originate 10.0.0.0/32. as2border has eBGP multipath +
-    // next-hop-self + add-path send to as2leaf.
     let prefix = pfx("10.0.0.0/32");
-    let as1r1 = bgp_as1_originator(
-        "as1r1",
-        Ipv4Addr::new(1, 1, 1, 1),
-        "10.12.1.1/24",
-        "10.12.1.2",
-    );
-    let as1r2 = bgp_as1_originator(
-        "as1r2",
-        Ipv4Addr::new(1, 1, 1, 2),
-        "10.12.2.1/24",
-        "10.12.2.2",
-    );
+    let as1r1 = bgp_as1_originator("as1r1", "1.1.1.1", "10.12.1.1/24", "10.12.1.2");
+    let as1r2 = bgp_as1_originator("as1r2", "1.1.1.2", "10.12.2.1/24", "10.12.2.2");
     let border = bgp_router(
         "as2border",
         &[
@@ -902,7 +877,7 @@ fn test_10_bgp_add_path_duplicate_and_multipath() {
             ("Ethernet2", "10.2.0.1/24"),
         ],
         2,
-        Ipv4Addr::new(2, 2, 2, 1),
+        "2.2.2.1",
         |bb| {
             bb.maximum_paths = Some(4);
             add_bgp_neighbor(bb, "10.12.1.1", 1, |_| {});
@@ -917,7 +892,7 @@ fn test_10_bgp_add_path_duplicate_and_multipath() {
         "as2leaf",
         &[("Ethernet0", "10.2.0.2/24")],
         2,
-        Ipv4Addr::new(2, 2, 2, 2),
+        "2.2.2.2",
         |bl| {
             bl.maximum_paths = Some(4);
             add_bgp_neighbor(bl, "10.2.0.1", 2, |n| n.add_path_receive = true);
@@ -925,64 +900,35 @@ fn test_10_bgp_add_path_duplicate_and_multipath() {
     );
 
     let dp = converge(&ios_snap([as1r1, as1r2, border, leaf]));
-
-    // as2border must have 2 ECMP routes in BGP multipath RIB and main RIB.
-    let border_mp = &dp
-        .bgp_multipath_routes("as2border", DEFAULT_VRF)
-        .expect("as2border mp")[&prefix];
     assert_eq!(
-        border_mp.len(),
-        2,
-        "as2border should have 2 eBGP ECMP paths"
+        dp.bgp_multipath_routes("as2border", DEFAULT_VRF)
+            .expect("mp")[&prefix]
+            .len(),
+        2
     );
-    let border_rib = dp
-        .vrf_rib("as2border", DEFAULT_VRF)
-        .expect("as2border rib")
-        .routes_for_prefix(prefix)
-        .expect("10.0.0.0/32 on as2border");
     assert_eq!(
-        border_rib.len(),
-        2,
-        "as2border main RIB should have 2 ECMP routes"
+        dp.vrf_rib("as2border", DEFAULT_VRF)
+            .expect("rib")
+            .routes_for_prefix(prefix)
+            .expect("pfx")
+            .len(),
+        2
     );
-
-    // as2leaf must have 1 active route in main RIB (since both paths share next-hop-self 10.2.0.1).
-    let leaf_rib = dp
-        .vrf_rib("as2leaf", DEFAULT_VRF)
-        .expect("as2leaf rib")
-        .routes_for_prefix(prefix)
-        .expect("10.0.0.0/32 on as2leaf");
-    assert_eq!(leaf_rib.len(), 1);
-}
-
-// ---------------------------------------------------------------------------
-// 11. BgpAddPathNonEcmpBestTest
-// ---------------------------------------------------------------------------
-
-fn bgp_as1_originator(name: &str, rid: Ipv4Addr, local_cidr: &str, peer_ip: &str) -> NeutralConfig {
-    let mut c = bgp_router(name, &[("Ethernet0", local_cidr)], 1, rid, |b| {
-        b.redistribute_static = true;
-        add_bgp_neighbor(b, peer_ip, 2, |_| {});
-    });
-    add_static_discard(&mut c, "10.0.0.0/32");
-    c
+    assert_eq!(
+        dp.vrf_rib("as2leaf", DEFAULT_VRF)
+            .expect("rib")
+            .routes_for_prefix(prefix)
+            .expect("pfx")
+            .len(),
+        1
+    );
 }
 
 #[test]
 fn test_11_bgp_add_path_non_ecmp_best() {
     let prefix = pfx("10.0.0.0/32");
-    let as1r1 = bgp_as1_originator(
-        "as1r1",
-        Ipv4Addr::new(1, 1, 1, 1),
-        "10.12.1.1/24",
-        "10.12.1.2",
-    );
-    let as1r2 = bgp_as1_originator(
-        "as1r2",
-        Ipv4Addr::new(1, 1, 1, 2),
-        "10.12.2.1/24",
-        "10.12.2.2",
-    );
+    let as1r1 = bgp_as1_originator("as1r1", "1.1.1.1", "10.12.1.1/24", "10.12.1.2");
+    let as1r2 = bgp_as1_originator("as1r2", "1.1.1.2", "10.12.2.1/24", "10.12.2.2");
 
     let mut border = bgp_router(
         "as2border",
@@ -992,7 +938,7 @@ fn test_11_bgp_add_path_non_ecmp_best() {
             ("Ethernet2", "10.2.0.1/24"),
         ],
         2,
-        Ipv4Addr::new(2, 2, 2, 1),
+        "2.2.2.1",
         |bb| {
             bb.maximum_paths = Some(4);
             add_bgp_neighbor(bb, "10.12.1.1", 1, |_| {});
@@ -1008,7 +954,7 @@ fn test_11_bgp_add_path_non_ecmp_best() {
         "as2leaf",
         &[("Ethernet0", "10.2.0.2/24")],
         2,
-        Ipv4Addr::new(2, 2, 2, 2),
+        "2.2.2.2",
         |bl| {
             bl.maximum_paths = Some(4);
             add_bgp_neighbor(bl, "10.2.0.1", 2, |n| n.add_path_receive = true);
@@ -1019,13 +965,14 @@ fn test_11_bgp_add_path_non_ecmp_best() {
     }
 
     let dp = converge(&ios_snap([as1r1, as1r2, border, leaf]));
-
     let border_best = &dp.bgp_routes("as2border", DEFAULT_VRF).expect("border bgp")[&prefix];
-    assert_eq!(border_best.next_hop, ip4("10.12.2.1"));
-    assert_eq!(border_best.local_preference, 200);
+    assert_eq!(
+        (border_best.next_hop, border_best.local_preference),
+        (ip4("10.12.2.1"), 200)
+    );
     let border_all = &dp
         .backup_bgp_routes("as2border", DEFAULT_VRF)
-        .expect("border backups")[&prefix];
+        .expect("backups")[&prefix];
     assert!(border_all.iter().any(|r| r.next_hop == ip4("10.12.1.1")));
     assert_eq!(
         dp.bgp_routes("as2leaf", DEFAULT_VRF).expect("leaf bgp")[&prefix].next_hop,
@@ -1036,24 +983,9 @@ fn test_11_bgp_add_path_non_ecmp_best() {
 #[test]
 fn test_12_bgp_add_path_unique_next_hop_via_rr() {
     let prefix = pfx("10.0.0.0/32");
-    let as1r1 = bgp_as1_originator(
-        "as1r1",
-        Ipv4Addr::new(1, 1, 1, 1),
-        "10.12.1.1/24",
-        "10.12.1.2",
-    );
-    let as1r2 = bgp_as1_originator(
-        "as1r2",
-        Ipv4Addr::new(1, 1, 1, 2),
-        "10.12.2.1/24",
-        "10.12.2.2",
-    );
-    let as1r3 = bgp_as1_originator(
-        "as1r3",
-        Ipv4Addr::new(1, 1, 1, 3),
-        "10.12.3.1/24",
-        "10.12.3.2",
-    );
+    let as1r1 = bgp_as1_originator("as1r1", "1.1.1.1", "10.12.1.1/24", "10.12.1.2");
+    let as1r2 = bgp_as1_originator("as1r2", "1.1.1.2", "10.12.2.1/24", "10.12.2.2");
+    let as1r3 = bgp_as1_originator("as1r3", "1.1.1.3", "10.12.3.1/24", "10.12.3.2");
 
     let bdr1 = bgp_router(
         "as2border1",
@@ -1063,7 +995,7 @@ fn test_12_bgp_add_path_unique_next_hop_via_rr() {
             ("Ethernet2", "10.0.2.1/24"),
         ],
         2,
-        Ipv4Addr::new(2, 2, 1, 1),
+        "2.2.1.1",
         |bb1| {
             bb1.maximum_paths = Some(4);
             add_bgp_neighbor(bb1, "10.12.1.1", 1, |_| {});
@@ -1078,7 +1010,7 @@ fn test_12_bgp_add_path_unique_next_hop_via_rr() {
         "as2border2",
         &[("Ethernet0", "10.12.3.2/24"), ("Ethernet1", "10.0.2.2/24")],
         2,
-        Ipv4Addr::new(2, 2, 2, 2),
+        "2.2.2.2",
         |bb2| {
             add_bgp_neighbor(bb2, "10.12.3.1", 1, |_| {});
             add_bgp_neighbor(bb2, "10.0.2.10", 2, |n| {
@@ -1091,7 +1023,7 @@ fn test_12_bgp_add_path_unique_next_hop_via_rr() {
         "as2rr",
         &[("Ethernet0", "10.0.2.10/24"), ("Ethernet1", "10.0.3.1/24")],
         2,
-        Ipv4Addr::new(2, 2, 0, 10),
+        "2.2.0.10",
         |brr| {
             brr.maximum_paths = Some(4);
             for peer in ["10.0.2.1", "10.0.2.2"] {
@@ -1110,7 +1042,7 @@ fn test_12_bgp_add_path_unique_next_hop_via_rr() {
         "as2leaf",
         &[("Ethernet0", "10.0.3.2/24")],
         2,
-        Ipv4Addr::new(2, 2, 3, 2),
+        "2.2.3.2",
         |bl| {
             bl.maximum_paths = Some(4);
             add_bgp_neighbor(bl, "10.0.3.1", 2, |n| n.add_path_receive = true);
@@ -1119,52 +1051,36 @@ fn test_12_bgp_add_path_unique_next_hop_via_rr() {
     add_static_ip(&mut leaf, "10.0.2.0/24", "10.0.3.1");
 
     let dp = converge(&ios_snap([as1r1, as1r2, as1r3, bdr1, bdr2, rr, leaf]));
-
     let expected = BTreeSet::from([ip4("10.0.2.1"), ip4("10.0.2.2")]);
-    for (node, msg) in [
-        ("as2rr", "as2rr must have 2 unique next-hops"),
-        (
-            "as2leaf",
-            "as2leaf must receive both unique next-hops via Add-Path from as2rr",
-        ),
-    ] {
+    for node in ["as2rr", "as2leaf"] {
         let nhs: BTreeSet<IpAddr> = dp.bgp_multipath_routes(node, DEFAULT_VRF).expect(node)
             [&prefix]
             .iter()
             .map(|r| r.next_hop)
             .collect();
-        assert_eq!(nhs, expected, "{msg}");
+        assert_eq!(nhs, expected, "{node}");
     }
 }
-
-// ---------------------------------------------------------------------------
-// 13. BgpNextHopUnchangedTest (eBGP overwrite vs iBGP preserve vs next-hop-self)
-// ---------------------------------------------------------------------------
 
 #[test]
 fn test_13_bgp_next_hop_ebgp_overwrite_vs_ibgp_preserve_and_nhs() {
     let prefix = pfx("23.23.23.0/24");
-
     let build = |ebgp: bool, next_hop_self: bool| -> Dataplane {
         let (as1, as2, as3) = if ebgp { (1, 2, 3) } else { (1, 1, 1) };
-
-        let mut r1 = bgp_router(
+        let r1 = orig(
             "r1",
-            &[("r1_r2", "2.2.2.2/24")],
+            "r1_r2",
+            "2.2.2.2/24",
             as1,
-            Ipv4Addr::new(1, 1, 1, 1),
-            |b| {
-                b.redistribute_static = true;
-                add_bgp_neighbor(b, "2.2.2.3", as2, |_| {});
-            },
+            "1.1.1.1",
+            ("2.2.2.3", as2),
+            "23.23.23.0/24",
         );
-        add_static_discard(&mut r1, "23.23.23.0/24");
-
         let r2 = bgp_router(
             "r2",
             &[("r2_r1", "2.2.2.3/24"), ("r2_r3", "3.3.3.3/24")],
             as2,
-            Ipv4Addr::new(2, 2, 2, 2),
+            "2.2.2.2",
             |b| {
                 add_bgp_neighbor(b, "2.2.2.2", as1, |_| {});
                 add_bgp_neighbor(b, "3.3.3.4", as3, |n| {
@@ -1173,20 +1089,13 @@ fn test_13_bgp_next_hop_ebgp_overwrite_vs_ibgp_preserve_and_nhs() {
                 });
             },
         );
-
-        let mut r3 = bgp_router(
-            "r3",
-            &[("r3_r2", "3.3.3.4/24")],
-            as3,
-            Ipv4Addr::new(3, 3, 3, 3),
-            |b| add_bgp_neighbor(b, "3.3.3.3", as2, |_| {}),
-        );
+        let mut r3 = bgp_router("r3", &[("r3_r2", "3.3.3.4/24")], as3, "3.3.3.3", |b| {
+            add_bgp_neighbor(b, "3.3.3.3", as2, |_| {});
+        });
         add_static_ip(&mut r3, "2.2.2.0/24", "3.3.3.3");
-
         converge(&ios_snap([r1, r2, r3]))
     };
 
-    // eBGP default: r2 overwrites next-hop to 3.3.3.3 for r3.
     let dp_ebgp = build(true, false);
     assert_eq!(
         dp_ebgp.bgp_routes("r2", DEFAULT_VRF).expect("r2")[&prefix].next_hop,
@@ -1196,87 +1105,57 @@ fn test_13_bgp_next_hop_ebgp_overwrite_vs_ibgp_preserve_and_nhs() {
         dp_ebgp.bgp_routes("r3", DEFAULT_VRF).expect("r3")[&prefix].next_hop,
         ip4("3.3.3.3")
     );
-
-    // iBGP reflected without next-hop-self: r2 preserves r1's next-hop 2.2.2.2!
-    let dp_ibgp_preserve = build(false, false);
     assert_eq!(
-        dp_ibgp_preserve.bgp_routes("r3", DEFAULT_VRF).expect("r3")[&prefix].next_hop,
+        build(false, false)
+            .bgp_routes("r3", DEFAULT_VRF)
+            .expect("r3")[&prefix]
+            .next_hop,
         ip4("2.2.2.2")
     );
-
-    // iBGP with next-hop-self: r2 rewrites next-hop to 3.3.3.3.
-    let dp_ibgp_nhs = build(false, true);
     assert_eq!(
-        dp_ibgp_nhs.bgp_routes("r3", DEFAULT_VRF).expect("r3")[&prefix].next_hop,
+        build(false, true)
+            .bgp_routes("r3", DEFAULT_VRF)
+            .expect("r3")[&prefix]
+            .next_hop,
         ip4("3.3.3.3")
     );
 }
 
-// ---------------------------------------------------------------------------
-// 14. BgpLocalPrefEbgpTest (RFC 4271 non-transitive local-pref reset)
-// ---------------------------------------------------------------------------
-
 #[test]
 fn test_14_bgp_local_pref_reset_across_ebgp() {
-    // R1 (AS 400) advertises 100.0.0.0/8 to R2 (AS 512) with an outbound
-    // route-map setting local-preference 50. Local-pref is non-transitive
-    // across eBGP, so R2 MUST install it with DEFAULT_BGP_LOCAL_PREFERENCE (100).
     let prefix = pfx("100.0.0.0/8");
-
-    let mut r1 = bgp_router(
-        "r1",
-        &[("Ethernet0", "10.0.0.1/30")],
-        400,
-        Ipv4Addr::new(1, 1, 1, 1),
-        |b| {
-            b.redistribute_static = true;
-            add_bgp_neighbor(b, "10.0.0.2", 512, |n| {
-                n.export_policy = Some("SET_LP_50".into());
-            });
-        },
-    );
+    let mut r1 = bgp_router("r1", &[("Ethernet0", "10.0.0.1/30")], 400, "1.1.1.1", |b| {
+        b.redistribute_static = true;
+        add_bgp_neighbor(b, "10.0.0.2", 512, |n| {
+            n.export_policy = Some("SET_LP_50".into());
+        });
+    });
     add_static_discard(&mut r1, "100.0.0.0/8");
     add_lp_policy(&mut r1, "SET_LP_50", 50);
 
-    let r2 = bgp_router(
-        "r2",
-        &[("Ethernet0", "10.0.0.2/30")],
-        512,
-        Ipv4Addr::new(2, 2, 2, 2),
-        |b| add_bgp_neighbor(b, "10.0.0.1", 400, |_| {}),
-    );
+    let r2 = bgp_router("r2", &[("Ethernet0", "10.0.0.2/30")], 512, "2.2.2.2", |b| {
+        add_bgp_neighbor(b, "10.0.0.1", 400, |_| {});
+    });
 
     let dp = converge(&ios_snap([r1, r2]));
-    let r2_route = &dp.bgp_routes("r2", DEFAULT_VRF).expect("r2 bgp")[&prefix];
     assert_eq!(
-        r2_route.local_preference, DEFAULT_BGP_LOCAL_PREFERENCE,
-        "eBGP export local-preference must NOT leak across AS boundary"
+        dp.bgp_routes("r2", DEFAULT_VRF).expect("r2 bgp")[&prefix].local_preference,
+        DEFAULT_BGP_LOCAL_PREFERENCE
     );
-
     if let Some(corpus) = find_corpus_dir() {
         let (_csnap, cdp) = load_corpus_rig(
             &corpus,
             "projects/batfish/src/test/resources/org/batfish/dataplane/ibdp/bgp-local-pref-ebgp",
         );
-        let cr2 = &cdp.bgp_routes("r2", DEFAULT_VRF).expect("corpus r2 bgp")[&prefix];
-        assert_eq!(cr2.local_preference, DEFAULT_BGP_LOCAL_PREFERENCE);
+        assert_eq!(
+            cdp.bgp_routes("r2", DEFAULT_VRF).expect("corpus r2 bgp")[&prefix].local_preference,
+            DEFAULT_BGP_LOCAL_PREFERENCE
+        );
     }
 }
 
-// ---------------------------------------------------------------------------
-// 15. RouteReflectionTest & ReceivedFromRouteReflectorTest (RFC 4456 matrix)
-// ---------------------------------------------------------------------------
-
 #[test]
 fn test_15_bgp_route_reflector_client_vs_non_client_split_horizon() {
-    // Hub-and-spoke iBGP (AS 65000) around `rr`:
-    // - c1, c2 are route-reflector-clients (originate 10.1.0.0/24, 10.2.0.0/24)
-    // - nc1, nc2 are non-clients (originate 10.3.0.0/24, 10.4.0.0/24)
-    // RFC 4456 reflection matrix:
-    //   c1  -> rr -> c2  (YES)
-    //   c1  -> rr -> nc1 (YES)
-    //   nc1 -> rr -> c1  (YES)
-    //   nc1 -> rr -> nc2 (NO - iBGP split-horizon!)
     let rr = bgp_router(
         "rr",
         &[
@@ -1286,7 +1165,7 @@ fn test_15_bgp_route_reflector_client_vs_non_client_split_horizon() {
             ("Ethernet4", "172.16.4.1/30"),
         ],
         65000,
-        Ipv4Addr::new(10, 0, 0, 254),
+        "10.0.0.254",
         |brr| {
             for (peer, is_client) in [
                 ("172.16.1.2", true),
@@ -1301,122 +1180,108 @@ fn test_15_bgp_route_reflector_client_vs_non_client_split_horizon() {
             }
         },
     );
-
-    let make_spoke = |name: &str, rid: u8, cidr: &str, rr_ip: &str, orig_pfx: &str| {
-        let mut c = bgp_router(
+    let mut devs = vec![rr];
+    for (name, cidr, rid, peer, pfx_s) in [
+        (
+            "c1",
+            "172.16.1.2/30",
+            "10.0.0.1",
+            "172.16.1.1",
+            "10.1.0.0/24",
+        ),
+        (
+            "c2",
+            "172.16.2.2/30",
+            "10.0.0.2",
+            "172.16.2.1",
+            "10.2.0.0/24",
+        ),
+        (
+            "nc1",
+            "172.16.3.2/30",
+            "10.0.0.3",
+            "172.16.3.1",
+            "10.3.0.0/24",
+        ),
+        (
+            "nc2",
+            "172.16.4.2/30",
+            "10.0.0.4",
+            "172.16.4.1",
+            "10.4.0.0/24",
+        ),
+    ] {
+        devs.push(orig(
             name,
-            &[("Ethernet0", cidr)],
+            "Ethernet0",
+            cidr,
             65000,
-            Ipv4Addr::new(10, 0, 0, rid),
-            |b| {
-                b.redistribute_static = true;
-                add_bgp_neighbor(b, rr_ip, 65000, |_| {});
-            },
-        );
-        add_static_discard(&mut c, orig_pfx);
-        c
-    };
+            rid,
+            (peer, 65000),
+            pfx_s,
+        ));
+    }
 
-    let c1 = make_spoke("c1", 1, "172.16.1.2/30", "172.16.1.1", "10.1.0.0/24");
-    let c2 = make_spoke("c2", 2, "172.16.2.2/30", "172.16.2.1", "10.2.0.0/24");
-    let nc1 = make_spoke("nc1", 3, "172.16.3.2/30", "172.16.3.1", "10.3.0.0/24");
-    let nc2 = make_spoke("nc2", 4, "172.16.4.2/30", "172.16.4.1", "10.4.0.0/24");
-
-    let dp = converge(&ios_snap([rr, c1, c2, nc1, nc2]));
-
-    // Client-to-client, client-to-non-client, and non-client-to-client reflection:
+    let dp = converge(&ios_snap(devs));
     for (node, pfx_str) in [
         ("c2", "10.1.0.0/24"),
         ("nc1", "10.1.0.0/24"),
         ("c1", "10.3.0.0/24"),
     ] {
-        assert!(has_rib_prefix_proto(
-            &dp,
-            node,
-            DEFAULT_VRF,
-            pfx_str,
-            RouteProtocol::Ibgp
-        ));
+        rib_p(&dp, node, pfx_str, RouteProtocol::Ibgp);
     }
-    // Non-client-to-non-client split horizon: nc2 MUST NOT learn nc1's prefix!
     for (node, pfx_str) in [("nc2", "10.3.0.0/24"), ("nc1", "10.4.0.0/24")] {
-        assert!(
-            !has_rib_prefix(&dp, node, DEFAULT_VRF, pfx_str),
-            "RR must NOT reflect non-client route to another non-client"
-        );
+        no_rib(&dp, node, pfx_str);
     }
 }
 
-// ---------------------------------------------------------------------------
-// 16. RouteReflectionTest (Dual-RR loop prevention & convergence)
-// ---------------------------------------------------------------------------
-
 #[test]
 fn test_16_bgp_dual_route_reflector_loop_prevention() {
-    // client1 -- rr1 -- rr2 -- client2 (all AS 65000)
-    // Both RRs peer with each other and reflect to their respective clients.
-    // Must converge cleanly with zero oscillation and full reachability.
-    let mut c1 = bgp_router(
+    let c1 = orig(
         "client1",
-        &[("Ethernet0", "10.0.1.2/30")],
+        "Ethernet0",
+        "10.0.1.2/30",
         65000,
-        Ipv4Addr::new(1, 1, 1, 1),
-        |b| {
-            b.redistribute_static = true;
-            add_bgp_neighbor(b, "10.0.1.1", 65000, |_| {});
-        },
+        "1.1.1.1",
+        ("10.0.1.1", 65000),
+        "192.168.1.0/24",
     );
-    add_static_discard(&mut c1, "192.168.1.0/24");
-
-    let rr1 = bgp_router(
+    let c2 = orig(
+        "client2",
+        "Ethernet0",
+        "10.0.2.2/30",
+        65000,
+        "3.3.3.3",
+        ("10.0.2.1", 65000),
+        "192.168.2.0/24",
+    );
+    let make_rr = |name, ifaces: &[(&str, &str)], rid, client_peer, rr_peer| {
+        bgp_router(name, ifaces, 65000, rid, |b| {
+            add_bgp_neighbor(b, client_peer, 65000, |n| {
+                n.route_reflector_client = true;
+                n.next_hop_self = true;
+            });
+            add_bgp_neighbor(b, rr_peer, 65000, |n| n.next_hop_self = true);
+        })
+    };
+    let rr1 = make_rr(
         "rr1",
         &[("Ethernet0", "10.0.1.1/30"), ("Ethernet1", "10.0.12.1/30")],
-        65000,
-        Ipv4Addr::new(2, 2, 2, 1),
-        |b| {
-            add_bgp_neighbor(b, "10.0.1.2", 65000, |n| {
-                n.route_reflector_client = true;
-                n.next_hop_self = true;
-            });
-            add_bgp_neighbor(b, "10.0.12.2", 65000, |n| n.next_hop_self = true);
-        },
+        "2.2.2.1",
+        "10.0.1.2",
+        "10.0.12.2",
     );
-
-    let rr2 = bgp_router(
+    let rr2 = make_rr(
         "rr2",
         &[("Ethernet0", "10.0.12.2/30"), ("Ethernet1", "10.0.2.1/30")],
-        65000,
-        Ipv4Addr::new(2, 2, 2, 2),
-        |b| {
-            add_bgp_neighbor(b, "10.0.12.1", 65000, |n| n.next_hop_self = true);
-            add_bgp_neighbor(b, "10.0.2.2", 65000, |n| {
-                n.route_reflector_client = true;
-                n.next_hop_self = true;
-            });
-        },
+        "2.2.2.2",
+        "10.0.2.2",
+        "10.0.12.1",
     );
-
-    let mut c2 = bgp_router(
-        "client2",
-        &[("Ethernet0", "10.0.2.2/30")],
-        65000,
-        Ipv4Addr::new(3, 3, 3, 3),
-        |b| {
-            b.redistribute_static = true;
-            add_bgp_neighbor(b, "10.0.2.1", 65000, |_| {});
-        },
-    );
-    add_static_discard(&mut c2, "192.168.2.0/24");
 
     let dp = converge(&ios_snap([c1, rr1, rr2, c2]));
     for (node, pfx_str) in [("client2", "192.168.1.0/24"), ("client1", "192.168.2.0/24")] {
-        assert!(has_rib_prefix_proto(
-            &dp,
-            node,
-            DEFAULT_VRF,
-            pfx_str,
-            RouteProtocol::Ibgp
-        ));
+        assert_rib_proto(&dp, node, DEFAULT_VRF, pfx_str, RouteProtocol::Ibgp);
     }
 }
 
@@ -1503,7 +1368,6 @@ fn test_17_track_interface_route_reachability_and_sla_override() {
 
     let snap = snap_of(Platform::CiscoNxos, [r1]);
 
-    // Default evaluator (SLA 100 default_up = true).
     let dp_up = converge(&snap);
     for (dst, installed) in [
         ("10.0.2.0/24", true),
@@ -1513,29 +1377,16 @@ fn test_17_track_interface_route_reachability_and_sla_override() {
         ("10.0.7.0/24", true),
     ] {
         if installed {
-            assert!(has_rib_prefix_proto(
-                &dp_up,
-                "r1",
-                DEFAULT_VRF,
-                dst,
-                RouteProtocol::Static
-            ));
+            assert_rib_proto(&dp_up, "r1", DEFAULT_VRF, dst, RouteProtocol::Static);
         } else {
-            assert!(!has_rib_prefix(&dp_up, "r1", DEFAULT_VRF, dst));
+            assert_no_rib(&dp_up, "r1", DEFAULT_VRF, dst);
         }
     }
 
-    // Override track 7 to DOWN -> 10.0.7.0/24 must disappear!
     let tracks_down = TrackEvaluator::new().with_override(7, false);
     let dp_down = Dataplane::from_snapshot_with_tracks(&snap, &tracks_down);
-    assert!(!has_rib_prefix(&dp_down, "r1", DEFAULT_VRF, "10.0.7.0/24"));
-    assert!(has_rib_prefix_proto(
-        &dp_down,
-        "r1",
-        DEFAULT_VRF,
-        "10.0.3.0/24",
-        RouteProtocol::Static
-    ));
+    no_rib(&dp_down, "r1", "10.0.7.0/24");
+    rib_p(&dp_down, "r1", "10.0.3.0/24", RouteProtocol::Static);
 }
 
 // ---------------------------------------------------------------------------
@@ -1657,14 +1508,20 @@ fn test_19_traceroute_vrf_isolation_and_no_route() {
     let dp = converge(&ios_snap([r]));
 
     // dst=3.3.3.3 entering vrf1 -> NoRoute (strict VRF isolation).
-    assert_single_trace(
-        &trace_iface(&dp, "r1", "Ethernet1", icmp_flow("1.1.1.99", "3.3.3.3")),
+    assert_tr_if(
+        &dp,
+        "r1",
+        "Ethernet1",
+        icmp_flow("1.1.1.99", "3.3.3.3"),
         FlowDisposition::NoRoute,
         None,
     );
     // dst=3.3.3.3 entering vrf2 -> Accepted.
-    assert_single_trace(
-        &trace_iface(&dp, "r1", "Ethernet2", icmp_flow("2.2.2.99", "3.3.3.3")),
+    assert_tr_if(
+        &dp,
+        "r1",
+        "Ethernet2",
+        icmp_flow("2.2.2.99", "3.3.3.3"),
         FlowDisposition::Accepted,
         None,
     );
@@ -1687,13 +1544,17 @@ fn test_20_traceroute_blackhole_loop_and_ecmp_diamond() {
     add_static_ip(&mut r2, "198.51.100.0/24", "10.0.0.1");
 
     let dp_bl = converge(&ios_snap([r1, r2]));
-    assert_single_trace(
-        &trace_default(&dp_bl, "r1", icmp_flow("10.0.0.1", "192.0.2.1")),
+    assert_tr(
+        &dp_bl,
+        "r1",
+        icmp_flow("10.0.0.1", "192.0.2.1"),
         FlowDisposition::NullRouted,
         None,
     );
-    assert_single_trace(
-        &trace_default(&dp_bl, "r1", icmp_flow("10.0.0.1", "198.51.100.1")),
+    assert_tr(
+        &dp_bl,
+        "r1",
+        icmp_flow("10.0.0.1", "198.51.100.1"),
         FlowDisposition::Loop,
         None,
     );
@@ -1808,8 +1669,11 @@ fn test_21_traceroute_dnat_and_acl_interaction() {
     assert_eq!(t_ok[0].hops.last().map(|h| h.node.as_str()), Some("server"));
 
     // Traffic directly to 10.0.0.20 is blocked by egress ACL on `inside` (DeniedOut).
-    assert_single_trace(
-        &trace_iface(&dp, "fw", "outside", icmp_flow("198.51.100.5", "10.0.0.20")),
+    assert_tr_if(
+        &dp,
+        "fw",
+        "outside",
+        icmp_flow("198.51.100.5", "10.0.0.20"),
         FlowDisposition::DeniedOut,
         None,
     );
@@ -1821,134 +1685,87 @@ fn test_21_traceroute_dnat_and_acl_interaction() {
 
 #[test]
 fn test_22_evpn_type5_arista_vrf_export_and_import() {
-    // Single Arista node with vrf1 (originates 12.12.12.0/24, exports RT 15004:15004)
-    // and vrf2 (imports RT 15004:15004) via L3 VNI 15004.
     let mut leaf = dev("evpn-type5-arista");
     add_iface(&mut leaf, "Loopback0", "192.168.255.1/32");
-
-    let mut vrf1 = NeutralVrf {
-        name: "vrf1".into(),
-        route_distinguisher: Some("192.168.255.1:15004".into()),
-        ..NeutralVrf::default()
-    };
-    vrf1.export_route_targets.insert("15004:15004".into());
-    leaf.vrfs.insert("vrf1".into(), vrf1);
-
-    let mut vrf2 = NeutralVrf {
-        name: "vrf2".into(),
-        route_distinguisher: Some("192.168.255.1:15005".into()),
-        ..NeutralVrf::default()
-    };
-    vrf2.import_route_targets.insert("15004:15004".into());
-    leaf.vrfs.insert("vrf2".into(), vrf2);
-
+    add_evpn_vrf_vni(
+        &mut leaf,
+        "vrf1",
+        15004,
+        "192.168.255.1:15004",
+        None,
+        Some("15004:15004"),
+    );
+    add_evpn_vrf_vni(
+        &mut leaf,
+        "vrf2",
+        15005,
+        "192.168.255.1:15005",
+        Some("15004:15004"),
+        None,
+    );
     add_iface_in_vrf(&mut leaf, "Ethernet1", "vrf1", "12.12.12.2/24");
 
-    let mut vni1 = VxlanVniConfig::l3(15004, "vrf1");
-    vni1.source_interface = Some("Loopback0".into());
-    vni1.route_distinguisher = Some("192.168.255.1:15004".into());
-    vni1.export_rts.insert("15004:15004".into());
-    leaf.overlays_mut().vxlan_vnis.insert(15004, vni1);
-
-    let mut vni2 = VxlanVniConfig::l3(15005, "vrf2");
-    vni2.source_interface = Some("Loopback0".into());
-    vni2.route_distinguisher = Some("192.168.255.1:15005".into());
-    vni2.import_rts.insert("15004:15004".into());
-    leaf.overlays_mut().vxlan_vnis.insert(15005, vni2);
-
     let mut bgp_default = BgpProcess::new(65001);
-    bgp_default.router_id = Some(Ipv4Addr::new(192, 168, 255, 1));
+    bgp_default.router_id = Some(ip4_v4("192.168.255.1"));
     leaf.routing.bgp_processes.push(bgp_default);
 
     let mut bgp_vrf1 = BgpProcess::new(65001);
     bgp_vrf1.vrf = "vrf1".into();
-    bgp_vrf1.router_id = Some(Ipv4Addr::new(12, 12, 12, 2));
+    bgp_vrf1.router_id = Some(ip4_v4("12.12.12.2"));
     bgp_vrf1.redistribute_connected = true;
     leaf.routing.bgp_processes.push(bgp_vrf1);
 
     let dp = converge(&snap_of(Platform::AristaEos, [leaf]));
-
-    // Default VRF must NOT have 12.12.12.0/24 in its main RIB.
-    assert!(!has_rib_prefix(
-        &dp,
-        "evpn-type5-arista",
-        DEFAULT_VRF,
-        "12.12.12.0/24"
-    ));
-    // vrf1 has Connected route for 12.12.12.0/24.
-    assert!(has_rib_prefix_proto(
+    assert_no_rib(&dp, "evpn-type5-arista", DEFAULT_VRF, "12.12.12.0/24");
+    assert_rib_proto(
         &dp,
         "evpn-type5-arista",
         "vrf1",
         "12.12.12.0/24",
-        RouteProtocol::Connected
-    ));
-    // EVPN RIB must contain a Type-5 route for 12.12.12.0/24.
-    let evpn = dp
-        .evpn_rib("evpn-type5-arista")
-        .expect("evpn rib for evpn-type5-arista");
+        RouteProtocol::Connected,
+    );
+    let evpn = dp.evpn_rib("evpn-type5-arista").expect("evpn rib");
     assert!(
         evpn.type5_routes
             .iter()
-            .any(|r| r.prefix == pfx("12.12.12.0/24")),
-        "expected EVPN Type-5 route for 12.12.12.0/24, got: {:?}",
-        evpn.type5_routes
+            .any(|r| r.prefix == pfx("12.12.12.0/24"))
     );
-    // vrf2 imports the Type-5 route into its main RIB!
-    assert!(
-        has_rib_prefix(&dp, "evpn-type5-arista", "vrf2", "12.12.12.0/24"),
-        "vrf2 must import 12.12.12.0/24 via RT 15004:15004"
-    );
+    assert!(crate::common::has_rib_route(
+        &dp,
+        "evpn-type5-arista",
+        "vrf2",
+        "12.12.12.0/24"
+    ));
 }
 
-// ---------------------------------------------------------------------------
-// 23. EvpnNxosTest (two-VTEP EVPN Type-5 L3VNI exchange & host reachability)
-// ---------------------------------------------------------------------------
-
 fn build_evpn_nxos_two_vtep_snapshot() -> NetworkSnapshot {
-    // h1 (10.0.1.2/24) <-> r1 (tenant: 10.0.1.1/24, underlay: 10.0.3.1/24, lo0: 10.0.4.1/32)
-    //                  <-> r2 (tenant: 10.0.2.1/24, underlay: 10.0.3.2/24, lo0: 10.0.4.2/32)
-    //                  <-> h2 (10.0.2.2/24)
-    let make_vtep = |name: &str,
-                     tenant_cidr: &str,
-                     underlay_cidr: &str,
-                     lo_cidr: &str,
-                     peer_underlay: &str,
-                     peer_lo: &str,
-                     rid: Ipv4Addr| {
-        let mut r = bgp_router(
-            name,
-            &[("Ethernet1/1", underlay_cidr), ("Loopback0", lo_cidr)],
-            65001,
-            rid,
-            |b| add_bgp_neighbor(b, peer_underlay, 65001, |_| {}),
-        );
-        let mut tenant = NeutralVrf {
-            name: "tenant".into(),
-            route_distinguisher: Some(format!("{rid}:10001")),
-            ..NeutralVrf::default()
+    let make_vtep =
+        |name, tenant_cidr, underlay_cidr, lo_cidr, peer_underlay, peer_lo, rid: &str| {
+            let mut r = bgp_router(
+                name,
+                &[("Ethernet1/1", underlay_cidr), ("Loopback0", lo_cidr)],
+                65001,
+                rid,
+                |b| add_bgp_neighbor(b, peer_underlay, 65001, |_| {}),
+            );
+            add_evpn_vrf_vni(
+                &mut r,
+                "tenant",
+                10001,
+                &format!("{rid}:10001"),
+                Some("65001:10001"),
+                Some("65001:10001"),
+            );
+            add_iface_in_vrf(&mut r, "Ethernet1/2", "tenant", tenant_cidr);
+            add_static_ip(&mut r, &format!("{peer_lo}/32"), peer_underlay);
+
+            let mut bgp_t = BgpProcess::new(65001);
+            bgp_t.vrf = "tenant".into();
+            bgp_t.router_id = Some(ip4_v4(rid));
+            bgp_t.redistribute_connected = true;
+            r.routing.bgp_processes.push(bgp_t);
+            r
         };
-        tenant.import_route_targets.insert("65001:10001".into());
-        tenant.export_route_targets.insert("65001:10001".into());
-        r.vrfs.insert("tenant".into(), tenant);
-
-        add_iface_in_vrf(&mut r, "Ethernet1/2", "tenant", tenant_cidr);
-        add_static_ip(&mut r, &format!("{peer_lo}/32"), peer_underlay);
-
-        let mut vni = VxlanVniConfig::l3(10001, "tenant");
-        vni.source_interface = Some("Loopback0".into());
-        vni.route_distinguisher = Some(format!("{rid}:10001"));
-        vni.import_rts.insert("65001:10001".into());
-        vni.export_rts.insert("65001:10001".into());
-        r.overlays_mut().vxlan_vnis.insert(10001, vni);
-
-        let mut bgp_t = BgpProcess::new(65001);
-        bgp_t.vrf = "tenant".into();
-        bgp_t.router_id = Some(rid);
-        bgp_t.redistribute_connected = true;
-        r.routing.bgp_processes.push(bgp_t);
-        r
-    };
 
     let r1 = make_vtep(
         "r1",
@@ -1957,7 +1774,7 @@ fn build_evpn_nxos_two_vtep_snapshot() -> NetworkSnapshot {
         "10.0.4.1/32",
         "10.0.3.2",
         "10.0.4.2",
-        Ipv4Addr::new(10, 0, 4, 1),
+        "10.0.4.1",
     );
     let r2 = make_vtep(
         "r2",
@@ -1966,20 +1783,20 @@ fn build_evpn_nxos_two_vtep_snapshot() -> NetworkSnapshot {
         "10.0.4.2/32",
         "10.0.3.1",
         "10.0.4.1",
-        Ipv4Addr::new(10, 0, 4, 2),
+        "10.0.4.2",
     );
 
     snap_of(Platform::CiscoNxos, [r1, r2])
         .with_host(
             HostEndpoint::new("h1", "i1")
                 .with_ipv4(pfx4("10.0.1.2/24"))
-                .with_gateway_ipv4(Ipv4Addr::new(10, 0, 1, 1))
+                .with_gateway_ipv4(ip4_v4("10.0.1.1"))
                 .with_vrf("tenant"),
         )
         .with_host(
             HostEndpoint::new("h2", "i1")
                 .with_ipv4(pfx4("10.0.2.2/24"))
-                .with_gateway_ipv4(Ipv4Addr::new(10, 0, 2, 1))
+                .with_gateway_ipv4(ip4_v4("10.0.2.1"))
                 .with_vrf("tenant"),
         )
 }
@@ -1988,26 +1805,16 @@ fn build_evpn_nxos_two_vtep_snapshot() -> NetworkSnapshot {
 fn test_23_evpn_type5_nxos_two_vtep_control_plane() {
     let snap = build_evpn_nxos_two_vtep_snapshot();
     let dp = converge(&snap);
-
-    let l3_vnis = EvpnL3VniPropertiesQuestion::new().execute(&snap);
     assert_eq!(
-        l3_vnis.rows().len(),
-        2,
-        "expected L3 VNI 10001 on r1 and r2"
+        EvpnL3VniPropertiesQuestion::new()
+            .execute(&snap)
+            .rows()
+            .len(),
+        2
     );
-
-    let evpn_tbl = EvpnRibQuestion::new().execute(&dp);
-    assert_eq!(
-        evpn_tbl.rows().len(),
-        4,
-        "expected local + remote EVPN Type-5 routes on r1 and r2, got: {:?}",
-        evpn_tbl.rows()
-    );
+    assert_eq!(EvpnRibQuestion::new().execute(&dp).rows().len(), 4);
     for (node, pfx_str) in [("r1", "10.0.2.0/24"), ("r2", "10.0.1.0/24")] {
-        assert!(
-            has_rib_prefix_proto(&dp, node, "tenant", pfx_str, RouteProtocol::EvpnType5),
-            "{node} tenant VRF must learn {pfx_str} via EVPN Type-5"
-        );
+        assert_rib_proto(&dp, node, "tenant", pfx_str, RouteProtocol::EvpnType5);
     }
 
     if let Some(corpus) = find_corpus_dir() {
@@ -2015,16 +1822,9 @@ fn test_23_evpn_type5_nxos_two_vtep_control_plane() {
             &corpus,
             "projects/batfish/src/test/resources/org/batfish/dataplane/testrigs/evpn-l3-vnis",
         );
-        let routes = RoutesQuestion::new().execute(&cdp);
-        assert_ne!(routes.rows().len(), 0);
+        assert_ne!(RoutesQuestion::new().execute(&cdp).rows().len(), 0);
         for (node, pfx_str) in [("r1", "10.0.2.0/24"), ("r2", "10.0.1.0/24")] {
-            assert!(has_rib_prefix_proto(
-                &cdp,
-                node,
-                "tenant",
-                pfx_str,
-                RouteProtocol::EvpnType5
-            ));
+            assert_rib_proto(&cdp, node, "tenant", pfx_str, RouteProtocol::EvpnType5);
         }
     }
 }
@@ -2037,52 +1837,37 @@ fn test_25_gap_evpn_nxos_vtep_data_plane_forwarding() {
     assert!(
         traces
             .iter()
-            .any(|t| t.disposition == FlowDisposition::Accepted),
-        "h1 -> h2 must succeed across EVPN L3VNI 10001 tunnel, got: {traces:?}"
+            .any(|t| t.disposition == FlowDisposition::Accepted)
     );
 }
 
-// ---------------------------------------------------------------------------
-// 24. BgpAdvertiseExternalTest & BgpExportTrackTest (known parity gaps)
-// ---------------------------------------------------------------------------
-
 #[test]
 fn test_24_bgp_advertise_external_demoted_best_ebgp_path() {
-    // Mirrors BgpAdvertiseExternalTest#testADemotedBestEbgpPathStaysAdvertised:
-    // r2 (AS 65000) learns 192.0.2.0/24 via eBGP from r1 (AS 65001, LP 100),
-    // and prefers an iBGP route from r3 (LP 200, learned from r6 AS 65006).
-    // r2 has `advertise-external` toward iBGP peer r4 (not an RR), so r4 must
-    // still receive r1's eBGP path [65001].
     let prefix = pfx("192.0.2.0/24");
-
-    let make_ext = |name, cidr, asn, rid, peer| {
-        let mut r = bgp_router(name, &[("Ethernet0", cidr)], asn, rid, |b| {
-            b.redistribute_static = true;
-            add_bgp_neighbor(b, peer, 65000, |_| {});
-        });
-        add_static_discard(&mut r, "192.0.2.0/24");
-        r
-    };
-    let r1 = make_ext(
+    let r1 = orig(
         "r1",
+        "Ethernet0",
         "10.0.12.0/31",
         65001,
-        Ipv4Addr::new(10, 0, 12, 0),
-        "10.0.12.1",
+        "10.0.12.0",
+        ("10.0.12.1", 65000),
+        "192.0.2.0/24",
     );
-    let r6 = make_ext(
+    let r6 = orig(
         "r6",
+        "Ethernet0",
         "10.0.36.0/31",
         65006,
-        Ipv4Addr::new(10, 0, 36, 0),
-        "10.0.36.1",
+        "10.0.36.0",
+        ("10.0.36.1", 65000),
+        "192.0.2.0/24",
     );
 
     let mut r3 = bgp_router(
         "r3",
         &[("Ethernet0", "10.0.36.1/31"), ("Ethernet1", "10.0.23.1/31")],
         65000,
-        Ipv4Addr::new(3, 3, 3, 3),
+        "3.3.3.3",
         |b| {
             add_bgp_neighbor(b, "10.0.36.0", 65006, |n| {
                 n.import_policy = Some("LP200".into());
@@ -2100,7 +1885,7 @@ fn test_24_bgp_advertise_external_demoted_best_ebgp_path() {
             ("Ethernet2", "10.0.24.0/31"),
         ],
         65000,
-        Ipv4Addr::new(2, 2, 2, 2),
+        "2.2.2.2",
         |b| {
             add_bgp_neighbor(b, "10.0.12.0", 65001, |_| {});
             add_bgp_neighbor(b, "10.0.23.1", 65000, |_| {});
@@ -2110,18 +1895,21 @@ fn test_24_bgp_advertise_external_demoted_best_ebgp_path() {
             });
         },
     );
-
     let r4 = bgp_router(
         "r4",
         &[("Ethernet0", "10.0.24.1/31")],
         65000,
-        Ipv4Addr::new(4, 4, 4, 4),
-        |b| add_bgp_neighbor(b, "10.0.24.0", 65000, |_| {}),
+        "4.4.4.4",
+        |b| {
+            add_bgp_neighbor(b, "10.0.24.0", 65000, |_| {});
+        },
     );
 
     let dp = converge(&ios_snap([r1, r2, r3, r4, r6]));
-    let r4_route = &dp.bgp_routes("r4", DEFAULT_VRF).expect("r4 bgp")[&prefix];
-    assert_eq!(r4_route.as_path, vec![65001]);
+    assert_eq!(
+        dp.bgp_routes("r4", DEFAULT_VRF).expect("r4 bgp")[&prefix].as_path,
+        vec![65001]
+    );
 }
 
 #[test]

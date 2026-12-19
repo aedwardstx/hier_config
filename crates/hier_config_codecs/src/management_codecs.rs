@@ -277,6 +277,14 @@ impl LowerCtx<'_> {
             });
     }
 
+    fn sflow_mut(&mut self) -> Option<&mut FlowExporterConfig> {
+        self.m()
+            .observability
+            .flow_exporters
+            .iter_mut()
+            .find(|e| e.protocol == FlowExportProtocol::Sflow)
+    }
+
     fn upsert_aaa_member(
         &mut self,
         gname: &str,
@@ -431,6 +439,45 @@ macro_rules! cf {
     };
 }
 
+macro_rules! emit_kw {
+    ($em:expr, $base:expr $(, $k:expr => $v:expr)* $(,)?) => {{
+        let mut cmd = String::from($base);
+        $(push_kw(&mut cmd, $k, $v);)*
+        $em.r(&cmd)?
+    }};
+}
+
+fn sec_str(opt: Option<&SecretValue>) -> Option<&str> {
+    opt.map(SecretValue::reveal)
+}
+
+fn is_secret_type_tok(tok: &str, allow_5: bool) -> bool {
+    matches!(
+        tok.to_ascii_lowercase().as_str(),
+        "0" | "7" | "ciphertext" | "plaintext"
+    ) || (allow_5 && tok == "5")
+}
+
+fn parse_snmpv3_cred(
+    tokens: &[&str],
+    ti: &mut usize,
+    pass_kw: &str,
+    stop_kw: Option<&str>,
+) -> (Option<String>, Option<SecretValue>) {
+    let proto = Some(tokens[*ti + 1].to_ascii_lowercase());
+    *ti += 2;
+    let sec = if tokens.get(*ti).is_some_and(|t| ieq(t, pass_kw)) && *ti + 2 < tokens.len() {
+        *ti += 3;
+        Some(SecretValue::new(tokens[*ti - 1]))
+    } else if *ti < tokens.len() && !stop_kw.is_some_and(|kw| ieq(tokens[*ti], kw)) {
+        *ti += 1;
+        Some(SecretValue::new(tokens[*ti - 1]))
+    } else {
+        None
+    };
+    (proto, sec)
+}
+
 fn push_if_new<T: PartialEq>(list: &mut Vec<T>, entry: T) {
     if !list.contains(&entry) {
         list.push(entry);
@@ -508,11 +555,7 @@ fn kw_any<'a>(tokens: &'a [&'a str], keys: &[&str]) -> Option<&'a str> {
     keys.iter().find_map(|k| kw(tokens, k))
 }
 
-fn kw_u16(tokens: &[&str], key: &str) -> Option<u16> {
-    kw(tokens, key).and_then(|s| s.parse().ok())
-}
-
-fn kw_u32(tokens: &[&str], key: &str) -> Option<u32> {
+fn kw_parse<T: std::str::FromStr>(tokens: &[&str], key: &str) -> Option<T> {
     kw(tokens, key).and_then(|s| s.parse().ok())
 }
 
@@ -604,7 +647,7 @@ fn lower_cisco_ntp_server(tokens: &[&str], line: &str, ctx: &mut LowerCtx<'_>) -
         vrf,
         kw_s(tokens, "source"),
         has_ci(tokens, "prefer"),
-        kw_u32(tokens, "key"),
+        kw_parse(tokens, "key"),
     );
     true
 }
@@ -722,11 +765,7 @@ fn lower_cisco_style_management(tree: &Tree, ctx: &mut LowerCtx<'_>) {
             }
         }
         if tokens.len() >= 3 && ci(&tokens, &["tacacs-server", "key"]) {
-            let (kt, sec) = if tokens.len() == 4
-                && matches!(
-                    tokens[2].to_ascii_lowercase().as_str(),
-                    "0" | "7" | "ciphertext" | "plaintext"
-                ) {
+            let (kt, sec) = if tokens.len() == 4 && is_secret_type_tok(tokens[2], false) {
                 (Some(tokens[2].to_string()), SecretValue::new(tokens[3]))
             } else if tokens.len() == 3 {
                 (None, SecretValue::new(tokens[2]))
@@ -734,8 +773,7 @@ fn lower_cisco_style_management(tree: &Tree, ctx: &mut LowerCtx<'_>) {
                 (None, SecretValue::new(tokens[2..].join(" ")))
             };
             let aaa = &mut ctx.m().aaa;
-            aaa.tacacs_global_key_type = kt;
-            aaa.tacacs_global_key = Some(sec);
+            (aaa.tacacs_global_key_type, aaa.tacacs_global_key) = (kt, Some(sec));
             return true;
         }
         if tokens.len() == 2 && ci(&tokens, &["password", "non-plaintext-sha256"]) {
@@ -803,10 +841,8 @@ fn lower_cisco_style_management(tree: &Tree, ctx: &mut LowerCtx<'_>) {
                         ti += 2;
                     }
                     ("key", Some(v)) => {
-                        if matches!(
-                            v.to_ascii_lowercase().as_str(),
-                            "0" | "7" | "ciphertext" | "plaintext"
-                        ) && let Some(&k2) = tokens.get(ti + 2)
+                        if is_secret_type_tok(v, false)
+                            && let Some(&k2) = tokens.get(ti + 2)
                         {
                             m.key_type = Some(v.to_string());
                             m.key = Some(SecretValue::new(strip_quotes(k2)));
@@ -880,12 +916,7 @@ fn lower_cisco_style_management(tree: &Tree, ctx: &mut LowerCtx<'_>) {
                 (!tail.is_empty()).then(|| SecretValue::new(tail.join(" ")))
             } else if let Some(pos) = pos_ci(&tokens, "password") {
                 match (tokens.get(pos + 1).copied(), tokens.get(pos + 2).copied()) {
-                    (Some(k), Some(h))
-                        if matches!(
-                            k.to_ascii_lowercase().as_str(),
-                            "0" | "5" | "7" | "ciphertext" | "plaintext"
-                        ) =>
-                    {
+                    (Some(k), Some(h)) if is_secret_type_tok(k, true) => {
                         password_kind = Some(format!("password {k}"));
                         Some(SecretValue::new(h))
                     }
@@ -1043,7 +1074,7 @@ fn lower_cisco_style_management(tree: &Tree, ctx: &mut LowerCtx<'_>) {
                     is_host
                         .then(|| kw_any_s(&tokens, &["transport", "protocol"]))
                         .flatten(),
-                    kw_u16(&tokens, "port"),
+                    kw_parse(&tokens, "port"),
                     (!is_host).then(|| kw_s(&tokens, "facility")).flatten(),
                     is_host.then(|| kw_s(&tokens, "severity")).flatten(),
                 );
@@ -1064,27 +1095,9 @@ fn lower_cisco_style_management(tree: &Tree, ctx: &mut LowerCtx<'_>) {
             let (mut ap, mut ak, mut pp, mut pk, mut ti) = (None, None, None, None, 3);
             while ti < tokens.len() {
                 if ieq(tokens[ti], "auth") && ti + 1 < tokens.len() {
-                    ap = Some(tokens[ti + 1].to_ascii_lowercase());
-                    ti += 2;
-                    if tokens.get(ti).is_some_and(|t| ieq(t, "auth-pass")) && ti + 2 < tokens.len()
-                    {
-                        ak = Some(SecretValue::new(tokens[ti + 2]));
-                        ti += 3;
-                    } else if ti < tokens.len() && !ieq(tokens[ti], "priv") {
-                        ak = Some(SecretValue::new(tokens[ti]));
-                        ti += 1;
-                    }
+                    (ap, ak) = parse_snmpv3_cred(&tokens, &mut ti, "auth-pass", Some("priv"));
                 } else if ieq(tokens[ti], "priv") && ti + 1 < tokens.len() {
-                    pp = Some(tokens[ti + 1].to_ascii_lowercase());
-                    ti += 2;
-                    if tokens.get(ti).is_some_and(|t| ieq(t, "priv-pass")) && ti + 2 < tokens.len()
-                    {
-                        pk = Some(SecretValue::new(tokens[ti + 2]));
-                        ti += 3;
-                    } else if ti < tokens.len() {
-                        pk = Some(SecretValue::new(tokens[ti]));
-                        ti += 1;
-                    }
+                    (pp, pk) = parse_snmpv3_cred(&tokens, &mut ti, "priv-pass", None);
                 } else {
                     return false;
                 }
@@ -1115,7 +1128,7 @@ fn lower_cisco_style_management(tree: &Tree, ctx: &mut LowerCtx<'_>) {
                 let port = tokens
                     .get(3)
                     .and_then(|s| s.parse().ok())
-                    .or_else(|| kw_u16(&tokens, "port"));
+                    .or_else(|| kw_parse(&tokens, "port"));
                 let vrf = kw_s(&tokens, "vrf");
                 ctx.vrf_ref(vrf.as_deref(), "sflow destination vrf", line);
                 ctx.sflow(format!("sflow-{dest}"), dest, port, vrf);
@@ -1123,25 +1136,14 @@ fn lower_cisco_style_management(tree: &Tree, ctx: &mut LowerCtx<'_>) {
             }
             if ieq(tokens[1], "sample") {
                 if let Ok(rate) = tokens[2].parse()
-                    && let Some(e) = ctx
-                        .m()
-                        .observability
-                        .flow_exporters
-                        .iter_mut()
-                        .find(|e| e.protocol == FlowExportProtocol::Sflow)
+                    && let Some(e) = ctx.sflow_mut()
                 {
                     e.sampling_rate = Some(rate);
                 }
                 return true;
             }
             if ieq(tokens[1], "source-interface") {
-                if let Some(e) = ctx
-                    .m()
-                    .observability
-                    .flow_exporters
-                    .iter_mut()
-                    .find(|e| e.protocol == FlowExportProtocol::Sflow)
-                {
+                if let Some(e) = ctx.sflow_mut() {
                     e.source_iface = Some(tokens[2].to_string());
                 }
                 return true;
@@ -1334,7 +1336,7 @@ fn lower_cisco_branch_stanza(
                     grp.servers.push(AaaGroupMember {
                         host,
                         key: kw(ctoks, "key").map(SecretValue::new),
-                        priority: kw_u32(ctoks, "priority"),
+                        priority: kw_parse(ctoks, "priority"),
                         ..AaaGroupMember::default()
                     });
                 }
@@ -1539,7 +1541,7 @@ fn lower_cisco_branch_stanza(
                     if g.len() >= 3 && ieq(g[0], "address-family") {
                         dg.address_family = Some(g[1].to_ascii_lowercase());
                         dg.address = Some(g[2].to_string());
-                        dg.port = kw_u16(g, "port");
+                        dg.port = kw_parse(g, "port");
                         ctx.walk(tree, gcid, |_, _, _, af| {
                             if af.len() >= 2 && ieq(af[0], "encoding") {
                                 dg.encoding = Some(af[1].to_string());
@@ -1754,16 +1756,18 @@ fn emit_cisco_style_management(
     } else {
         ("ip domain-name", "ip domain-list", "ip name-server")
     };
-    em.ro(dom_kw, id.domain_name.as_deref())?;
+    em.ros(&[
+        (dom_kw, id.domain_name.as_deref()),
+        ("clock timezone", id.timezone.as_deref()),
+        ("banner login", id.login_banner.as_deref()),
+        ("banner motd", id.motd_banner.as_deref()),
+        ("ntp source", tn.ntp_source_iface.as_deref()),
+    ])?;
     for dom in &id.domain_search {
         rf!(em, "{list_kw} {dom}");
     }
-    em.ro("clock timezone", id.timezone.as_deref())?;
-    em.ro("banner login", id.login_banner.as_deref())?;
-    em.ro("banner motd", id.motd_banner.as_deref())?;
 
     // Time & Naming
-    em.ro("ntp source", tn.ntp_source_iface.as_deref())?;
     for (kid, sec) in &tn.ntp_keys {
         rf!(em, "ntp authentication-key {kid} md5 {}", sec.reveal());
     }
@@ -1967,9 +1971,7 @@ fn emit_cisco_style_management(
             em.r("ip ssh filetransfer")?;
         }
         if let Some(ref vrf) = ssh.vrf {
-            let mut cmd = format!("ssh server vrf {vrf}");
-            push_kw(&mut cmd, "ipv4", ssh.acl_ipv4.as_deref());
-            em.r(&cmd)?;
+            emit_kw!(em, format!("ssh server vrf {vrf}"), "ipv4" => ssh.acl_ipv4.as_deref());
         }
     }
     em.ro("telnet-server listen", acc.telnet_listen_mode.as_deref())?;
@@ -2072,15 +2074,13 @@ fn emit_cisco_style_management(
         rf!(em, "snmp-server view {} {} {inc}", v.name, v.oid_subtree);
     }
     for g in &snmp.v3_groups {
-        let mut cmd = format!(
-            "snmp-server group {} v3 {}",
-            g.name,
-            sec_level_str(g.security_level, true, false)
+        emit_kw!(
+            em,
+            format!("snmp-server group {} v3 {}", g.name, sec_level_str(g.security_level, true, false)),
+            "read" => g.read_view.as_deref(),
+            "write" => g.write_view.as_deref(),
+            "access" => g.acl.as_deref(),
         );
-        push_kw(&mut cmd, "read", g.read_view.as_deref());
-        push_kw(&mut cmd, "write", g.write_view.as_deref());
-        push_kw(&mut cmd, "access", g.acl.as_deref());
-        em.r(&cmd)?;
     }
     for u in &snmp.v3_users {
         let no_creds = u.auth_protocol.is_none() && u.priv_protocol.is_none() && u.acl.is_none();
@@ -2235,21 +2235,20 @@ fn emit_cisco_style_management(
         || copp.host_protect_acl_v6.is_some()
     {
         let cid = em.r("control-plane")?;
-        em.co(
+        em.cos(
             cid,
-            "service-policy input",
-            copp.service_policy_in.as_deref(),
+            &[
+                ("service-policy input", copp.service_policy_in.as_deref()),
+                ("service-policy output", copp.service_policy_out.as_deref()),
+            ],
         )?;
-        em.co(
-            cid,
-            "service-policy output",
-            copp.service_policy_out.as_deref(),
-        )?;
-        if let Some(ref a) = copp.host_protect_acl_v4 {
-            cf!(em, cid, "ip access-group {a} in");
-        }
-        if let Some(ref a) = copp.host_protect_acl_v6 {
-            cf!(em, cid, "ipv6 access-group {a} in");
+        for (kw, acl) in [
+            ("ip", &copp.host_protect_acl_v4),
+            ("ipv6", &copp.host_protect_acl_v6),
+        ] {
+            if let Some(a) = acl {
+                cf!(em, cid, "{kw} access-group {a} in");
+            }
         }
     }
     Ok(())
@@ -2335,7 +2334,7 @@ fn lower_junos_management(tree: &Tree, ctx: &mut LowerCtx<'_>) {
                         vrf,
                         None,
                         t.contains(&"prefer"),
-                        kw_u32(&t, "key"),
+                        kw_parse(&t, "key"),
                     );
                 }
                 "ntp" if t.len() >= 4 && t[2] == "source-address" => {
@@ -2382,7 +2381,7 @@ fn lower_junos_management(tree: &Tree, ctx: &mut LowerCtx<'_>) {
                     "rest" => {
                         ctx.api(
                             ManagementApiKind::Restconf,
-                            kw_u16(&t, "port").or(Some(443)),
+                            kw_parse(&t, "port").or(Some(443)),
                             None,
                             None,
                         );
@@ -2390,7 +2389,7 @@ fn lower_junos_management(tree: &Tree, ctx: &mut LowerCtx<'_>) {
                     "extension-service" => {
                         ctx.api(
                             ManagementApiKind::Gnmi,
-                            kw_u16(&t, "port").or(Some(50051)),
+                            kw_parse(&t, "port").or(Some(50051)),
                             None,
                             None,
                         );
@@ -2484,7 +2483,12 @@ fn lower_junos_management(tree: &Tree, ctx: &mut LowerCtx<'_>) {
         }
         if t[0] == "protocols" && t[1] == "sflow" && t.len() >= 4 && t[2] == "collector" {
             let dest = t[3].to_string();
-            ctx.sflow(format!("sflow-{dest}"), dest, kw_u16(&t, "udp-port"), None);
+            ctx.sflow(
+                format!("sflow-{dest}"),
+                dest,
+                kw_parse(&t, "udp-port"),
+                None,
+            );
             return true;
         }
         false
@@ -2498,17 +2502,23 @@ fn emit_junos_management(mgmt: &ManagementConfig, em: &mut Em<'_>) -> Result<(),
         &mgmt.observability,
         &mgmt.observability.snmp,
     );
-    em.ro("set system domain-name", id.domain_name.as_deref())?;
+    em.ros(&[
+        ("set system domain-name", id.domain_name.as_deref()),
+        ("set system time-zone", id.timezone.as_deref()),
+        (
+            "set system ntp source-address",
+            tn.ntp_source_iface.as_deref(),
+        ),
+        (
+            "set system syslog source-address",
+            obs.syslog_source_iface.as_deref(),
+        ),
+    ])?;
     for dom in &id.domain_search {
         rf!(em, "set system domain-search {dom}");
     }
-    em.ro("set system time-zone", id.timezone.as_deref())?;
     em.rq("set system login message", id.login_banner.as_deref())?;
     em.rq("set system login announcement", id.motd_banner.as_deref())?;
-    em.ro(
-        "set system ntp source-address",
-        tn.ntp_source_iface.as_deref(),
-    )?;
     for (kid, sec) in &tn.ntp_keys {
         rf!(
             em,
@@ -2517,18 +2527,15 @@ fn emit_junos_management(mgmt: &ManagementConfig, em: &mut Em<'_>) -> Result<(),
         );
     }
     for ntp in &tn.ntp_servers {
-        let mut cmd = format!("set system ntp server {}", ntp.address);
-        if ntp.prefer {
-            cmd.push_str(" prefer");
-        }
-        push_kw(&mut cmd, "key", ntp.key_id);
-        push_kw(&mut cmd, "routing-instance", ntp.vrf.as_deref());
-        em.r(&cmd)?;
+        let base = format!(
+            "set system ntp server {}{}",
+            ntp.address,
+            if ntp.prefer { " prefer" } else { "" }
+        );
+        emit_kw!(em, base, "key" => ntp.key_id, "routing-instance" => ntp.vrf.as_deref());
     }
     for dns in &tn.dns_servers {
-        let mut cmd = format!("set system name-server {}", dns.address);
-        push_kw(&mut cmd, "routing-instance", dns.vrf.as_deref());
-        em.r(&cmd)?;
+        emit_kw!(em, format!("set system name-server {}", dns.address), "routing-instance" => dns.vrf.as_deref());
     }
     for grp in mgmt.aaa.server_groups.values() {
         let k = if grp.protocol == AaaGroupProtocol::Radius {
@@ -2537,32 +2544,23 @@ fn emit_junos_management(mgmt: &ManagementConfig, em: &mut Em<'_>) -> Result<(),
             "tacplus-server"
         };
         for srv in &grp.servers {
-            let mut cmd = format!("set system {k} {}", srv.host);
-            if let Some(ref s) = srv.key {
-                cmd.push_str(&format!(" secret {}", junos_quote(s.reveal())));
-            }
-            push_kw(&mut cmd, "routing-instance", grp.vrf.as_deref());
-            em.r(&cmd)?;
+            emit_kw!(
+                em,
+                format!("set system {k} {}", srv.host),
+                "secret" => sec_str(srv.key.as_ref()).map(junos_quote),
+                "routing-instance" => grp.vrf.as_deref(),
+            );
         }
     }
     for u in mgmt.aaa.local_users.values() {
-        if let Some(ref r) = u.role {
-            rf!(em, "set system login user {} class {r}", u.username);
-        }
-        if let Some(ref s) = u.secret {
-            rf!(
-                em,
-                "set system login user {} authentication encrypted-password {}",
-                u.username,
-                junos_quote(s.reveal())
-            );
-        }
+        let base = format!("set system login user {}", u.username);
+        em.ro(&format!("{base} class"), u.role.as_deref())?;
+        em.rjq(
+            &format!("{base} authentication encrypted-password"),
+            sec_str(u.secret.as_ref()),
+        )?;
         for k in &u.ssh_keys {
-            rf!(
-                em,
-                "set system login user {} authentication ssh-rsa \"{k}\"",
-                u.username
-            );
+            rf!(em, "{base} authentication ssh-rsa \"{k}\"");
         }
     }
     if let Some(v) = mgmt.access.ssh.as_ref().and_then(|s| s.version) {
@@ -2578,11 +2576,13 @@ fn emit_junos_management(mgmt: &ManagementConfig, em: &mut Em<'_>) -> Result<(),
                     api.port.unwrap_or(443)
                 )
             }
-            ManagementApiKind::Gnmi => rf!(
-                em,
-                "set system services extension-service request-response grpc ssl port {}",
-                api.port.unwrap_or(50051)
-            ),
+            ManagementApiKind::Gnmi => {
+                rf!(
+                    em,
+                    "set system services extension-service request-response grpc ssl port {}",
+                    api.port.unwrap_or(50051)
+                )
+            }
             ManagementApiKind::Http => {
                 rf!(
                     em,
@@ -2592,43 +2592,36 @@ fn emit_junos_management(mgmt: &ManagementConfig, em: &mut Em<'_>) -> Result<(),
             }
         };
     }
-    em.ro(
-        "set system syslog source-address",
-        obs.syslog_source_iface.as_deref(),
-    )?;
     for h in &obs.syslog_hosts {
-        let mut cmd = format!(
+        let base = format!(
             "set system syslog host {} {} {}",
             h.host,
             h.facility.as_deref().unwrap_or("any"),
             h.min_severity.as_deref().unwrap_or("info")
         );
-        push_kw(&mut cmd, "routing-instance", h.vrf.as_deref());
-        em.r(&cmd)?;
+        emit_kw!(em, base, "routing-instance" => h.vrf.as_deref());
     }
     em.rjq("set snmp location", snmp.location.as_deref())?;
     em.rjq("set snmp contact", snmp.contact.as_deref())?;
     for v in &snmp.v3_views {
-        let inc = if v.included { "include" } else { "exclude" };
-        rf!(em, "set snmp view {} oid {} {inc}", v.name, v.oid_subtree);
+        rf!(
+            em,
+            "set snmp view {} oid {} {}",
+            v.name,
+            v.oid_subtree,
+            if v.included { "include" } else { "exclude" }
+        );
     }
     for u in &snmp.v3_users {
-        if let Some(ref ak) = u.auth_secret {
-            rf!(
-                em,
-                "set snmp v3 usm local-engine user {} authentication-sha authentication-key {}",
-                u.username,
-                junos_quote(ak.reveal())
-            );
-        }
-        if let Some(ref pk) = u.priv_secret {
-            rf!(
-                em,
-                "set snmp v3 usm local-engine user {} privacy-aes128 privacy-key {}",
-                u.username,
-                junos_quote(pk.reveal())
-            );
-        }
+        let base = format!("set snmp v3 usm local-engine user {}", u.username);
+        em.rjq(
+            &format!("{base} authentication-sha authentication-key"),
+            sec_str(u.auth_secret.as_ref()),
+        )?;
+        em.rjq(
+            &format!("{base} privacy-aes128 privacy-key"),
+            sec_str(u.priv_secret.as_ref()),
+        )?;
         rf!(
             em,
             "set snmp v3 vacm security-to-group security-model usm security-name {} group {}",
@@ -2745,7 +2738,7 @@ fn lower_vrp_comware_management(tree: &Tree, ctx: &mut LowerCtx<'_>) {
                     vrf,
                     kw_s(&t, "source-interface"),
                     t.contains(&"preference"),
-                    kw_u32(&t, "authentication-keyid"),
+                    kw_parse(&t, "authentication-keyid"),
                 );
             }
             ("stelnet", _) | ("ssh", "server") => {
@@ -2828,7 +2821,7 @@ fn lower_vrp_comware_management(tree: &Tree, ctx: &mut LowerCtx<'_>) {
                 ctx.sflow(
                     format!("sflow-{ip}"),
                     ip.to_string(),
-                    kw_u16(&t, "port"),
+                    kw_parse(&t, "port"),
                     None,
                 );
             }
@@ -2851,29 +2844,30 @@ fn emit_vrp_comware_management(
         &mgmt.observability,
         &mgmt.observability.snmp,
     );
-    em.ro("dns domain", id.domain_name.as_deref())?;
-    em.ro("clock timezone", id.timezone.as_deref())?;
-    em.ro("header login information", id.login_banner.as_deref())?;
+    em.ros(&[
+        ("dns domain", id.domain_name.as_deref()),
+        ("clock timezone", id.timezone.as_deref()),
+        ("header login information", id.login_banner.as_deref()),
+        ("snmp-agent sys-info location", snmp.location.as_deref()),
+        ("snmp-agent sys-info contact", snmp.contact.as_deref()),
+        ("cpu-defend policy", mgmt.copp.service_policy_in.as_deref()),
+    ])?;
     for dns in &tn.dns_servers {
-        let mut cmd = format!("dns server {}", dns.address);
-        push_kw(&mut cmd, "vpn-instance", dns.vrf.as_deref());
-        em.r(&cmd)?;
+        emit_kw!(em, format!("dns server {}", dns.address), "vpn-instance" => dns.vrf.as_deref());
     }
     for ntp in &tn.ntp_servers {
-        let mut cmd = format!("ntp-service unicast-server {}", ntp.address);
-        push_kw(&mut cmd, "vpn-instance", ntp.vrf.as_deref());
-        push_kw(&mut cmd, "source-interface", ntp.source_iface.as_deref());
-        em.r(&cmd)?;
+        emit_kw!(
+            em,
+            format!("ntp-service unicast-server {}", ntp.address),
+            "vpn-instance" => ntp.vrf.as_deref(),
+            "source-interface" => ntp.source_iface.as_deref(),
+        );
     }
     for grp in mgmt.aaa.server_groups.values() {
         let gid = rf!(em, "hwtacacs-template {}", grp.name);
         for srv in &grp.servers {
             cf!(em, gid, "hwtacacs-server authentication {}", srv.host);
-            em.co(
-                gid,
-                "hwtacacs-server shared-key",
-                srv.key.as_ref().map(SecretValue::reveal),
-            )?;
+            em.co(gid, "hwtacacs-server shared-key", sec_str(srv.key.as_ref()))?;
         }
     }
     if mgmt.access.ssh.is_some() {
@@ -2904,35 +2898,32 @@ fn emit_vrp_comware_management(
         em.r("snetconf server enable")?;
     }
     for h in &obs.syslog_hosts {
-        let mut cmd = format!("info-center loghost {}", h.host);
-        push_kw(&mut cmd, "vpn-instance", h.vrf.as_deref());
-        em.r(&cmd)?;
+        emit_kw!(em, format!("info-center loghost {}", h.host), "vpn-instance" => h.vrf.as_deref());
     }
-    em.ro("snmp-agent sys-info location", snmp.location.as_deref())?;
-    em.ro("snmp-agent sys-info contact", snmp.contact.as_deref())?;
     for c in &snmp.communities {
         let rw = if c.access_mode.eq_ignore_ascii_case("rw") {
             "write"
         } else {
             "read"
         };
-        let mut cmd = format!("snmp-agent community {rw} {}", c.community.reveal());
-        push_kw(&mut cmd, "acl", c.client_filter.as_deref());
-        em.r(&cmd)?;
+        emit_kw!(em, format!("snmp-agent community {rw} {}", c.community.reveal()), "acl" => c.client_filter.as_deref());
     }
     for v in &snmp.v3_views {
-        let inc = if v.included { "included" } else { "excluded" };
-        rf!(em, "snmp-agent mib-view {inc} {} {}", v.name, v.oid_subtree);
+        rf!(
+            em,
+            "snmp-agent mib-view {} {} {}",
+            if v.included { "included" } else { "excluded" },
+            v.name,
+            v.oid_subtree
+        );
     }
     for g in &snmp.v3_groups {
-        let mut cmd = format!(
-            "snmp-agent group v3 {} {}",
-            g.name,
-            sec_level_str(g.security_level, false, true)
+        emit_kw!(
+            em,
+            format!("snmp-agent group v3 {} {}", g.name, sec_level_str(g.security_level, false, true)),
+            "read-view" => g.read_view.as_deref(),
+            "acl" => g.acl.as_deref(),
         );
-        push_kw(&mut cmd, "read-view", g.read_view.as_deref());
-        push_kw(&mut cmd, "acl", g.acl.as_deref());
-        em.r(&cmd)?;
     }
     for u in &snmp.v3_users {
         let mut cmd = format!("snmp-agent usm-user v3 {} {}", u.username, u.group);
@@ -2947,7 +2938,6 @@ fn emit_vrp_comware_management(
             exp.port.unwrap_or(6343)
         );
     }
-    em.ro("cpu-defend policy", mgmt.copp.service_policy_in.as_deref())?;
     Ok(())
 }
 
@@ -3155,17 +3145,14 @@ fn emit_fortios_management(mgmt: &ManagementConfig, em: &mut Em<'_>) -> Result<(
         let uid = em.r("config system snmp user")?;
         for u in &snmp.v3_users {
             let eid = cf!(em, uid, "edit \"{}\"", u.username);
-            em.co(eid, "set auth-proto", u.auth_protocol.as_deref())?;
-            em.co(
+            em.cos(
                 eid,
-                "set auth-pwd",
-                u.auth_secret.as_ref().map(SecretValue::reveal),
-            )?;
-            em.co(eid, "set priv-proto", u.priv_protocol.as_deref())?;
-            em.co(
-                eid,
-                "set priv-pwd",
-                u.priv_secret.as_ref().map(SecretValue::reveal),
+                &[
+                    ("set auth-proto", u.auth_protocol.as_deref()),
+                    ("set auth-pwd", sec_str(u.auth_secret.as_ref())),
+                    ("set priv-proto", u.priv_protocol.as_deref()),
+                    ("set priv-pwd", sec_str(u.priv_secret.as_ref())),
+                ],
             )?;
         }
     }
@@ -3246,7 +3233,7 @@ fn lower_srl_management(tree: &Tree, ctx: &mut LowerCtx<'_>) {
                     ctx.vrf_ref(vrf.as_deref(), "srl gnmi-server vrf", line);
                     ctx.api(
                         ManagementApiKind::Gnmi,
-                        kw_u16(&t, "port").or(Some(57400)),
+                        kw_parse(&t, "port").or(Some(57400)),
                         vrf,
                         kw_s(&t, "tls-profile"),
                     );
@@ -3260,7 +3247,7 @@ fn lower_srl_management(tree: &Tree, ctx: &mut LowerCtx<'_>) {
                         host.to_string(),
                         vrf,
                         kw_s(&t, "transport"),
-                        kw_u16(&t, "remote-port"),
+                        kw_parse(&t, "remote-port"),
                         None,
                         None,
                     );
@@ -3273,7 +3260,7 @@ fn lower_srl_management(tree: &Tree, ctx: &mut LowerCtx<'_>) {
                     ctx.sflow(
                         format!("sflow-{addr}"),
                         addr.to_string(),
-                        kw_u16(&t, "port"),
+                        kw_parse(&t, "port"),
                         vrf,
                     );
                 }
@@ -3315,26 +3302,26 @@ fn emit_srl_management(mgmt: &ManagementConfig, em: &mut Em<'_>) -> Result<(), R
         rf!(em, "set / system dns search-list [ {dom} ]");
     }
     for dns in &mgmt.time_and_naming.dns_servers {
+        let vrf = dns.vrf.as_deref().unwrap_or("default");
         rf!(
             em,
-            "set / system dns network-instance {} server-list [ {} ]",
-            dns.vrf.as_deref().unwrap_or("default"),
+            "set / system dns network-instance {vrf} server-list [ {} ]",
             dns.address
         );
     }
     for ntp in &mgmt.time_and_naming.ntp_servers {
+        let vrf = ntp.vrf.as_deref().unwrap_or("default");
         rf!(
             em,
-            "set / system ntp network-instance {} server {}",
-            ntp.vrf.as_deref().unwrap_or("default"),
+            "set / system ntp network-instance {vrf} server {}",
             ntp.address
         );
     }
     if let Some(ref ssh) = mgmt.access.ssh {
+        let vrf = ssh.vrf.as_deref().unwrap_or("default");
         rf!(
             em,
-            "set / system ssh-server mgmt network-instance {} admin-state enable",
-            ssh.vrf.as_deref().unwrap_or("default")
+            "set / system ssh-server mgmt network-instance {vrf} admin-state enable"
         );
     }
     for api in mgmt
@@ -3343,22 +3330,21 @@ fn emit_srl_management(mgmt: &ManagementConfig, em: &mut Em<'_>) -> Result<(), R
         .iter()
         .filter(|a| a.enabled && a.kind == ManagementApiKind::Gnmi)
     {
-        let mut cmd = format!(
-            "set / system gnmi-server network-instance {} admin-state enable",
-            api.vrf.as_deref().unwrap_or("default")
+        let vrf = api.vrf.as_deref().unwrap_or("default");
+        emit_kw!(
+            em,
+            format!("set / system gnmi-server network-instance {vrf} admin-state enable"),
+            "port" => api.port,
+            "tls-profile" => api.tls_profile.as_deref(),
         );
-        push_kw(&mut cmd, "port", api.port);
-        push_kw(&mut cmd, "tls-profile", api.tls_profile.as_deref());
-        em.r(&cmd)?;
     }
     for h in &mgmt.observability.syslog_hosts {
-        let mut cmd = format!(
-            "set / system logging network-instance {} remote-server {}",
-            h.vrf.as_deref().unwrap_or("default"),
-            h.host
+        let vrf = h.vrf.as_deref().unwrap_or("default");
+        emit_kw!(
+            em,
+            format!("set / system logging network-instance {vrf} remote-server {}", h.host),
+            "remote-port" => h.port,
         );
-        push_kw(&mut cmd, "remote-port", h.port);
-        em.r(&cmd)?;
     }
     em.rq(
         "set / system snmp location",
@@ -3369,13 +3355,13 @@ fn emit_srl_management(mgmt: &ManagementConfig, em: &mut Em<'_>) -> Result<(), R
         mgmt.observability.snmp.contact.as_deref(),
     )?;
     for (idx, exp) in mgmt.observability.flow_exporters.iter().enumerate() {
+        let vrf = exp.vrf.as_deref().unwrap_or("mgmt");
         rf!(
             em,
-            "set / system sflow collector {} collector-address {} port {} network-instance {}",
+            "set / system sflow collector {} collector-address {} port {} network-instance {vrf}",
             idx + 1,
             exp.destination,
-            exp.port.unwrap_or(6343),
-            exp.vrf.as_deref().unwrap_or("mgmt")
+            exp.port.unwrap_or(6343)
         );
     }
     em.ro(
@@ -3434,7 +3420,7 @@ fn lower_vyos_management(tree: &Tree, ctx: &mut LowerCtx<'_>) {
             }
             ("system", "sflow") if t[2] == "server" && t.len() >= 4 => {
                 let dest = strip_quotes(t[3]);
-                ctx.sflow(format!("sflow-{dest}"), dest, kw_u16(&t, "port"), None);
+                ctx.sflow(format!("sflow-{dest}"), dest, kw_parse(&t, "port"), None);
             }
             ("service", "ssh") => {
                 let vrf = kw(&t, "vrf");
@@ -3447,7 +3433,7 @@ fn lower_vyos_management(tree: &Tree, ctx: &mut LowerCtx<'_>) {
             ("service", "https") => {
                 ctx.api(
                     ManagementApiKind::Https,
-                    kw_u16(&t, "port").or(Some(443)),
+                    kw_parse(&t, "port").or(Some(443)),
                     kw(&t, "vrf").map(strip_quotes),
                     None,
                 );
@@ -3518,21 +3504,24 @@ fn emit_vyos_management(mgmt: &ManagementConfig, em: &mut Em<'_>) -> Result<(), 
         mgmt.identity.login_banner.as_deref(),
     )?;
     for ntp in &mgmt.time_and_naming.ntp_servers {
-        let sfx = if ntp.prefer { " prefer" } else { "" };
-        rf!(em, "set system ntp server {}{sfx}", ntp.address);
+        rf!(
+            em,
+            "set system ntp server {}{}",
+            ntp.address,
+            if ntp.prefer { " prefer" } else { "" }
+        );
     }
     for dns in &mgmt.time_and_naming.dns_servers {
         rf!(em, "set system name-server {}", dns.address);
     }
     for u in mgmt.aaa.local_users.values() {
-        if let Some(ref sec) = u.secret {
-            rf!(
-                em,
-                "set system login user {} authentication encrypted-password {}",
-                u.username,
-                junos_quote(sec.reveal())
-            );
-        }
+        em.rjq(
+            &format!(
+                "set system login user {} authentication encrypted-password",
+                u.username
+            ),
+            sec_str(u.secret.as_ref()),
+        )?;
     }
     if let Some(ref ssh) = mgmt.access.ssh {
         match &ssh.vrf {
@@ -3549,12 +3538,12 @@ fn emit_vyos_management(mgmt: &ManagementConfig, em: &mut Em<'_>) -> Result<(), 
         rf!(em, "set service https port {}", api.port.unwrap_or(443));
     }
     for h in &mgmt.observability.syslog_hosts {
+        let fac = h.facility.as_deref().unwrap_or("all");
+        let lvl = h.min_severity.as_deref().unwrap_or("info");
         rf!(
             em,
-            "set system syslog host {} facility {} level {}",
-            h.host,
-            h.facility.as_deref().unwrap_or("all"),
-            h.min_severity.as_deref().unwrap_or("info")
+            "set system syslog host {} facility {fac} level {lvl}",
+            h.host
         );
     }
     em.rjq("set service snmp location", snmp.location.as_deref())?;
@@ -3584,28 +3573,16 @@ fn emit_vyos_management(mgmt: &ManagementConfig, em: &mut Em<'_>) -> Result<(), 
         );
     }
     for u in &snmp.v3_users {
-        rf!(
-            em,
-            "set service snmp v3 user {} group {}",
-            u.username,
-            u.group
-        );
-        if let Some(ref ak) = u.auth_secret {
-            rf!(
-                em,
-                "set service snmp v3 user {} auth encrypted-password {}",
-                u.username,
-                junos_quote(ak.reveal())
-            );
-        }
-        if let Some(ref pk) = u.priv_secret {
-            rf!(
-                em,
-                "set service snmp v3 user {} privacy encrypted-password {}",
-                u.username,
-                junos_quote(pk.reveal())
-            );
-        }
+        let base = format!("set service snmp v3 user {}", u.username);
+        rf!(em, "{base} group {}", u.group);
+        em.rjq(
+            &format!("{base} auth encrypted-password"),
+            sec_str(u.auth_secret.as_ref()),
+        )?;
+        em.rjq(
+            &format!("{base} privacy encrypted-password"),
+            sec_str(u.priv_secret.as_ref()),
+        )?;
     }
     for exp in &mgmt.observability.flow_exporters {
         rf!(

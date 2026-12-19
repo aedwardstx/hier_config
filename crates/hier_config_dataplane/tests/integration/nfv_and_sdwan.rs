@@ -5,7 +5,6 @@
 //! (`192.0.2.0/24`, `198.51.100.0/24`, `203.0.113.0/24`).
 
 use std::collections::BTreeSet;
-use std::net::Ipv4Addr;
 
 use hier_config_dataplane::{
     BddArena, Dataplane, Flow, FlowDisposition, SlaEvaluator, StartLocation,
@@ -19,8 +18,8 @@ use hier_config_ir::{
 use hier_config_topology::{Layer1Topology, NetworkSnapshot, NodeInterface};
 
 use crate::common::{
-    bdd_dst_v4, bdd_proto, dataplane_from_models, empty_acl_line, flow_with, from_model,
-    insert_acl, ip_pfx, ip4, model_with_ifaces, static_ip, trace_default,
+    bdd_and, bdd_dst_v4, bdd_proto, dataplane_from_models, empty_acl_line, flow_with, from_model,
+    insert_acl, ip_pfx, ip4, router_v4, trace_default,
 };
 
 fn tcp_acl(seq: u32, action: AclAction, dst_port: u16) -> AclLine {
@@ -33,25 +32,16 @@ fn tcp_acl(seq: u32, action: AclAction, dst_port: u16) -> AclLine {
 }
 
 fn build_r_a_and_r_z() -> (NeutralDeviceConfig, NeutralDeviceConfig) {
-    let mut r_a = model_with_ifaces(
+    let r_a = router_v4(
         "r_a",
-        &[("Loopback0", "198.51.100.1/32"), ("Eth1", "192.0.2.1/30")],
+        "Loopback0=198.51.100.1/32; Eth1=192.0.2.1/30",
+        &[("203.0.113.0/24", "192.0.2.2")],
     );
-    r_a.routing.static_routes.push(static_ip(
-        "default",
-        "203.0.113.0/24",
-        Ipv4Addr::new(192, 0, 2, 2),
-    ));
-
-    let mut r_z = model_with_ifaces(
+    let r_z = router_v4(
         "r_z",
-        &[("Eth1", "192.0.2.2/30"), ("Loopback0", "203.0.113.10/32")],
+        "Eth1=192.0.2.2/30; Loopback0=203.0.113.10/32",
+        &[("198.51.100.0/24", "192.0.2.1")],
     );
-    r_z.routing.static_routes.push(static_ip(
-        "default",
-        "198.51.100.0/24",
-        Ipv4Addr::new(192, 0, 2, 1),
-    ));
     (from_model(r_a), from_model(r_z))
 }
 
@@ -171,7 +161,7 @@ fn transparent_inline_vfw_symbolic_reachability_matches_concrete_traceroute() {
     let mut arena = BddArena::new();
     let dst_host = bdd_dst_v4(&mut arena, "203.0.113.10/32");
     let tcp_proto = bdd_proto(&mut arena, 6);
-    let constraint = arena.and(dst_host, tcp_proto).expect("and");
+    let constraint = bdd_and(&mut arena, dst_host, tcp_proto);
 
     let sym = SymbolicReachabilityEngine::new(&dp)
         .reachability(&mut arena, &start, constraint)

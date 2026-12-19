@@ -6,7 +6,9 @@ use hier_config_ir::{
     NeutralDeviceConfig, NeutralInterface, NeutralVlan, ResidualConfig, SecretValue,
     SwitchportMode, TunnelConfig,
 };
-use hier_config_topology::{Layer1Edge, Layer1Topology, NodeInterface};
+use hier_config_topology::{
+    Layer1Edge, Layer1Topology, Layer2Topology, Layer3Topology, NetworkSnapshot, NodeInterface,
+};
 use std::net::{IpAddr, Ipv4Addr};
 
 pub(crate) fn v4(s: &str) -> Ipv4Prefix {
@@ -162,4 +164,30 @@ pub(crate) fn l1_edges(edges: &[(&str, &str, &str, &str)]) -> Layer1Topology {
             .iter()
             .map(|&(n1, i1, n2, i2)| Layer1Edge::new(ni(n1, i1), ni(n2, i2))),
     )
+}
+
+pub(crate) fn snap_models<'a>(
+    devs: impl IntoIterator<Item = (&'a str, NeutralConfig)>,
+) -> NetworkSnapshot {
+    devs.into_iter().fold(NetworkSnapshot::new(), |s, (n, c)| {
+        s.with_device(n, NeutralDeviceConfig::from_model(c))
+    })
+}
+
+pub(crate) fn snap_devs<'a>(
+    devs: impl IntoIterator<Item = (&'a str, NeutralDeviceConfig)>,
+) -> NetworkSnapshot {
+    devs.into_iter()
+        .fold(NetworkSnapshot::new(), |s, (n, d)| s.with_device(n, d))
+}
+
+pub(crate) fn assert_l2_same(l2: &Layer2Topology, a: (&str, &str), b: (&str, &str), same: bool) {
+    assert_eq!(
+        l2.in_same_broadcast_domain(&ni(a.0, a.1), &ni(b.0, b.1)),
+        same
+    );
+}
+
+pub(crate) fn assert_l3_edge(l3: &Layer3Topology, a: (&str, &str), b: (&str, &str), present: bool) {
+    assert_eq!(l3.contains_endpoints(&ni(a.0, a.1), &ni(b.0, b.1)), present);
 }

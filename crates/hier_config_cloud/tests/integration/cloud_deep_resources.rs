@@ -8,7 +8,7 @@
 use std::net::{IpAddr, Ipv4Addr};
 
 use crate::common::{
-    assert_tcp_cases, assert_tcp_with_hops, aws_dataplane, azure_dataplane, has_rib_route, ip4,
+    assert_tcp_cases, assert_tcp_hop_cases, aws_dataplane, azure_dataplane, has_rib_route, ip4,
     onprem_bgp_host_snapshot, tcp,
 };
 use hier_config_cloud::{load_aws_json_into_snapshot, load_azure_json_into_snapshot};
@@ -20,29 +20,12 @@ use hier_config_topology::{
 #[test]
 fn aws_tgw_isolated_route_tables_and_blackhole() {
     let aws_json = r#"{
-        "Vpcs": [
-            { "VpcId": "vpc-a", "CidrBlock": "10.1.0.0/16" },
-            { "VpcId": "vpc-b", "CidrBlock": "10.2.0.0/16" },
-            { "VpcId": "vpc-c", "CidrBlock": "10.3.0.0/16" }
-        ],
-        "Subnets": [
-            { "SubnetId": "sub-a", "VpcId": "vpc-a", "CidrBlock": "10.1.1.0/24" },
-            { "SubnetId": "sub-b", "VpcId": "vpc-b", "CidrBlock": "10.2.1.0/24" },
-            { "SubnetId": "sub-c", "VpcId": "vpc-c", "CidrBlock": "10.3.1.0/24" }
-        ],
+        "Vpcs": [{ "VpcId": "vpc-a", "CidrBlock": "10.1.0.0/16" }, { "VpcId": "vpc-b", "CidrBlock": "10.2.0.0/16" }, { "VpcId": "vpc-c", "CidrBlock": "10.3.0.0/16" }],
+        "Subnets": [{ "SubnetId": "sub-a", "VpcId": "vpc-a", "CidrBlock": "10.1.1.0/24" }, { "SubnetId": "sub-b", "VpcId": "vpc-b", "CidrBlock": "10.2.1.0/24" }, { "SubnetId": "sub-c", "VpcId": "vpc-c", "CidrBlock": "10.3.1.0/24" }],
         "TransitGateways": [{ "TransitGatewayId": "tgw-core", "AttachedVpcIds": ["vpc-a", "vpc-b", "vpc-c"] }],
         "TransitGatewayRouteTables": [
-            {
-                "TransitGatewayRouteTableId": "tgw-rtb-prod", "TransitGatewayId": "tgw-core", "AssociatedVpcIds": ["vpc-a"],
-                "Routes": [
-                    { "DestinationCidrBlock": "10.2.0.0/16", "TargetVpcId": "vpc-b" },
-                    { "DestinationCidrBlock": "10.3.0.0/16", "Blackhole": true }
-                ]
-            },
-            {
-                "TransitGatewayRouteTableId": "tgw-rtb-shared", "TransitGatewayId": "tgw-core", "AssociatedVpcIds": ["vpc-b"],
-                "Routes": [{ "DestinationCidrBlock": "10.1.0.0/16", "TargetVpcId": "vpc-a" }]
-            },
+            { "TransitGatewayRouteTableId": "tgw-rtb-prod", "TransitGatewayId": "tgw-core", "AssociatedVpcIds": ["vpc-a"], "Routes": [{ "DestinationCidrBlock": "10.2.0.0/16", "TargetVpcId": "vpc-b" }, { "DestinationCidrBlock": "10.3.0.0/16", "Blackhole": true }] },
+            { "TransitGatewayRouteTableId": "tgw-rtb-shared", "TransitGatewayId": "tgw-core", "AssociatedVpcIds": ["vpc-b"], "Routes": [{ "DestinationCidrBlock": "10.1.0.0/16", "TargetVpcId": "vpc-a" }] },
             { "TransitGatewayRouteTableId": "tgw-rtb-isolated", "TransitGatewayId": "tgw-core", "AssociatedVpcIds": ["vpc-c"], "Routes": [] }
         ],
         "RouteTables": [
@@ -50,49 +33,30 @@ fn aws_tgw_isolated_route_tables_and_blackhole() {
             { "RouteTableId": "rt-b", "VpcId": "vpc-b", "Routes": [{ "DestinationCidrBlock": "10.0.0.0/8", "TransitGatewayId": "tgw-core" }] },
             { "RouteTableId": "rt-c", "VpcId": "vpc-c", "Routes": [{ "DestinationCidrBlock": "10.0.0.0/8", "TransitGatewayId": "tgw-core" }] }
         ],
-        "Instances": [
-            { "InstanceId": "i-a", "SubnetId": "sub-a", "PrivateIp": "10.1.1.10" },
-            { "InstanceId": "i-b", "SubnetId": "sub-b", "PrivateIp": "10.2.1.10" },
-            { "InstanceId": "i-c", "SubnetId": "sub-c", "PrivateIp": "10.3.1.10" }
-        ]
+        "Instances": [{ "InstanceId": "i-a", "SubnetId": "sub-a", "PrivateIp": "10.1.1.10" }, { "InstanceId": "i-b", "SubnetId": "sub-b", "PrivateIp": "10.2.1.10" }, { "InstanceId": "i-c", "SubnetId": "sub-c", "PrivateIp": "10.3.1.10" }]
     }"#;
 
     let (_snap, dp) = aws_dataplane(aws_json);
     let engine = TracerouteEngine::new(&dp);
+    let acc = FlowDisposition::Accepted;
     assert_tcp_cases(
         &engine,
         &[
+            ("i-a", "10.1.1.10", "10.2.1.10", 443, acc),
+            ("i-b", "10.2.1.10", "10.1.1.10", 443, acc),
             (
                 "i-a",
-                ip4(10, 1, 1, 10),
-                ip4(10, 2, 1, 10),
-                443,
-                FlowDisposition::Accepted,
-                "VPC-A -> VPC-B",
-            ),
-            (
-                "i-b",
-                ip4(10, 2, 1, 10),
-                ip4(10, 1, 1, 10),
-                443,
-                FlowDisposition::Accepted,
-                "VPC-B -> VPC-A",
-            ),
-            (
-                "i-a",
-                ip4(10, 1, 1, 10),
-                ip4(10, 3, 1, 10),
+                "10.1.1.10",
+                "10.3.1.10",
                 443,
                 FlowDisposition::NullRouted,
-                "VPC-A -> VPC-C blackhole",
             ),
             (
                 "i-b",
-                ip4(10, 2, 1, 10),
-                ip4(10, 3, 1, 10),
+                "10.2.1.10",
+                "10.3.1.10",
                 443,
                 FlowDisposition::NoRoute,
-                "VPC-B -> VPC-C isolated",
             ),
         ],
     );
@@ -127,42 +91,17 @@ fn aws_network_firewall_inline_udr_inspection() {
 
     let (_snap, dp) = aws_dataplane(aws_json);
     let engine = TracerouteEngine::new(&dp);
-    assert_tcp_with_hops(
+    let (acc, din) = (FlowDisposition::Accepted, FlowDisposition::DeniedIn);
+    assert_tcp_hop_cases(
         &engine,
-        "i-app",
-        ip4(10, 10, 1, 10),
-        ip4(10, 10, 3, 10),
-        443,
-        FlowDisposition::Accepted,
-        &["nfw-prod"],
+        &[("i-app", "10.10.1.10", "10.10.3.10", 443, acc, &["nfw-prod"])],
     );
     assert_tcp_cases(
         &engine,
         &[
-            (
-                "i-app",
-                ip4(10, 10, 1, 10),
-                ip4(10, 10, 3, 10),
-                22,
-                FlowDisposition::DeniedIn,
-                "SSH denied stateful",
-            ),
-            (
-                "i-app",
-                ip4(10, 10, 1, 10),
-                ip4(10, 10, 3, 10),
-                23,
-                FlowDisposition::DeniedIn,
-                "Telnet denied stateless",
-            ),
-            (
-                "i-db",
-                ip4(10, 10, 3, 10),
-                ip4(10, 10, 1, 10),
-                443,
-                FlowDisposition::Accepted,
-                "return traffic",
-            ),
+            ("i-app", "10.10.1.10", "10.10.3.10", 22, din),
+            ("i-app", "10.10.1.10", "10.10.3.10", 23, din),
+            ("i-db", "10.10.3.10", "10.10.1.10", 443, acc),
         ],
     );
 }
@@ -184,57 +123,39 @@ fn aws_vpc_endpoints_privatelink_and_direct_connect_gateway_bgp() {
     }"#;
 
     let mut snap = onprem_bgp_host_snapshot(
-        "onprem-edge",
-        65_001,
+        ("onprem-edge", 65_001),
         "169.254.20.2/30",
-        ip4(169, 254, 20, 2),
-        ip4(169, 254, 20, 1),
-        64_512,
+        ("169.254.20.1", 64_512),
         "172.20.0.1/24",
-        "172.20.0.0/24",
-        "onprem-db",
-        "172.20.0.10/24",
-        ip4(172, 20, 0, 1),
+        ("onprem-db", "172.20.0.10/24"),
     );
     load_aws_json_into_snapshot(&mut snap, aws_json).expect("load aws");
     let dp = Dataplane::from_snapshot(&snap);
     let engine = TracerouteEngine::new(&dp);
 
-    assert_tcp_with_hops(
+    let acc = FlowDisposition::Accepted;
+    assert_tcp_hop_cases(
         &engine,
-        "i-app",
-        ip4(10, 20, 1, 10),
-        ip4(10, 20, 1, 50),
-        443,
-        FlowDisposition::Accepted,
-        &[],
-    );
-    assert_tcp_with_hops(
-        &engine,
-        "i-app",
-        ip4(10, 20, 1, 10),
-        ip4(52, 216, 0, 1),
-        443,
-        FlowDisposition::Accepted,
-        &["vpce-s3"],
-    );
-    assert_tcp_with_hops(
-        &engine,
-        "i-app",
-        ip4(10, 20, 1, 10),
-        ip4(172, 20, 0, 10),
-        5432,
-        FlowDisposition::Accepted,
-        &["dxgw-prod"],
-    );
-    assert_tcp_with_hops(
-        &engine,
-        "onprem-db",
-        ip4(172, 20, 0, 10),
-        ip4(10, 20, 1, 10),
-        443,
-        FlowDisposition::Accepted,
-        &["dxgw-prod"],
+        &[
+            ("i-app", "10.20.1.10", "10.20.1.50", 443, acc, &[]),
+            ("i-app", "10.20.1.10", "52.216.0.1", 443, acc, &["vpce-s3"]),
+            (
+                "i-app",
+                "10.20.1.10",
+                "172.20.0.10",
+                5432,
+                acc,
+                &["dxgw-prod"],
+            ),
+            (
+                "onprem-db",
+                "172.20.0.10",
+                "10.20.1.10",
+                443,
+                acc,
+                &["dxgw-prod"],
+            ),
+        ],
     );
 }
 
@@ -273,32 +194,18 @@ fn azure_vnet_peering_direct_and_non_transitive() {
     assert_eq!(peer_ifaces, vec!["peer-vnet-b"]);
 
     let engine = TracerouteEngine::new(&dp);
+    let acc = FlowDisposition::Accepted;
     assert_tcp_cases(
         &engine,
         &[
+            ("vm-a", "10.1.0.10", "10.2.0.10", 443, acc),
+            ("vm-b", "10.2.0.10", "10.3.0.10", 443, acc),
             (
                 "vm-a",
-                ip4(10, 1, 0, 10),
-                ip4(10, 2, 0, 10),
-                443,
-                FlowDisposition::Accepted,
-                "A <-> B",
-            ),
-            (
-                "vm-b",
-                ip4(10, 2, 0, 10),
-                ip4(10, 3, 0, 10),
-                443,
-                FlowDisposition::Accepted,
-                "B <-> C",
-            ),
-            (
-                "vm-a",
-                ip4(10, 1, 0, 10),
-                ip4(10, 3, 0, 10),
+                "10.1.0.10",
+                "10.3.0.10",
                 443,
                 FlowDisposition::NoRoute,
-                "A -> C non-transitive",
             ),
         ],
     );
@@ -359,25 +266,26 @@ fn azure_firewall_hub_and_spoke_udr_and_application_gateway() {
     assert_eq!(pool.members[0].port, 8443);
 
     let engine = TracerouteEngine::new(&dp);
-    assert_tcp_with_hops(
+    assert_tcp_hop_cases(
         &engine,
-        "vm-a",
-        ip4(10, 1, 0, 10),
-        ip4(10, 2, 0, 10),
-        443,
-        FlowDisposition::Accepted,
-        &["azfw-hub"],
-    );
-    assert_tcp_cases(
-        &engine,
-        &[(
-            "vm-a",
-            ip4(10, 1, 0, 10),
-            ip4(10, 2, 0, 10),
-            22,
-            FlowDisposition::DeniedIn,
-            "SSH denied",
-        )],
+        &[
+            (
+                "vm-a",
+                "10.1.0.10",
+                "10.2.0.10",
+                443,
+                FlowDisposition::Accepted,
+                &["azfw-hub"],
+            ),
+            (
+                "vm-a",
+                "10.1.0.10",
+                "10.2.0.10",
+                22,
+                FlowDisposition::DeniedIn,
+                &[],
+            ),
+        ],
     );
 }
 
@@ -419,60 +327,27 @@ fn aws_client_vpn_endpoint_authorization_and_return_reachability() {
     let dp = Dataplane::from_snapshot(&snap);
     let engine = TracerouteEngine::new(&dp);
 
+    let (acc, din, dout) = (
+        FlowDisposition::Accepted,
+        FlowDisposition::DeniedIn,
+        FlowDisposition::DeniedOut,
+    );
     assert_tcp_cases(
         &engine,
         &[
-            (
-                "cvpn-endpoint-corp",
-                ip4(172, 16, 0, 10),
-                ip4(10, 30, 1, 10),
-                443,
-                FlowDisposition::Accepted,
-                "gw -> app",
-            ),
-            (
-                "cvpn-endpoint-corp",
-                ip4(172, 16, 0, 10),
-                ip4(10, 30, 2, 10),
-                443,
-                FlowDisposition::DeniedOut,
-                "gw -> secret",
-            ),
-            (
-                "vpn-laptop",
-                ip4(172, 16, 0, 10),
-                ip4(10, 30, 2, 10),
-                443,
-                FlowDisposition::DeniedIn,
-                "laptop -> secret",
-            ),
-            (
-                "i-secret",
-                ip4(10, 30, 2, 10),
-                ip4(172, 16, 0, 10),
-                50_000,
-                FlowDisposition::DeniedIn,
-                "secret -> laptop",
-            ),
+            ("cvpn-endpoint-corp", "172.16.0.10", "10.30.1.10", 443, acc),
+            ("cvpn-endpoint-corp", "172.16.0.10", "10.30.2.10", 443, dout),
+            ("vpn-laptop", "172.16.0.10", "10.30.2.10", 443, din),
+            ("i-secret", "10.30.2.10", "172.16.0.10", 50_000, din),
         ],
     );
-    assert_tcp_with_hops(
+    let hops = &["cvpn-endpoint-corp"];
+    assert_tcp_hop_cases(
         &engine,
-        "vpn-laptop",
-        ip4(172, 16, 0, 10),
-        ip4(10, 30, 1, 10),
-        443,
-        FlowDisposition::Accepted,
-        &["cvpn-endpoint-corp"],
-    );
-    assert_tcp_with_hops(
-        &engine,
-        "i-app",
-        ip4(10, 30, 1, 10),
-        ip4(172, 16, 0, 10),
-        50_000,
-        FlowDisposition::Accepted,
-        &["cvpn-endpoint-corp"],
+        &[
+            ("vpn-laptop", "172.16.0.10", "10.30.1.10", 443, acc, hops),
+            ("i-app", "10.30.1.10", "172.16.0.10", 50_000, acc, hops),
+        ],
     );
 }
 
@@ -488,17 +363,11 @@ fn azure_express_route_circuit_ebgp_hybrid_reachability() {
     }"#;
 
     let mut snap = onprem_bgp_host_snapshot(
-        "onprem-er-edge",
-        65_010,
+        ("onprem-er-edge", 65_010),
         "169.254.40.2/30",
-        ip4(169, 254, 40, 2),
-        ip4(169, 254, 40, 1),
-        65_515,
+        ("169.254.40.1", 65_515),
         "172.30.0.1/24",
-        "172.30.0.0/24",
-        "onprem-erp",
-        "172.30.0.10/24",
-        ip4(172, 30, 0, 1),
+        ("onprem-erp", "172.30.0.10/24"),
     );
     load_azure_json_into_snapshot(&mut snap, az_json).expect("load azure");
 
@@ -507,23 +376,14 @@ fn azure_express_route_circuit_ebgp_hybrid_reachability() {
 
     let dp = Dataplane::from_snapshot(&snap);
     let engine = TracerouteEngine::new(&dp);
-    assert_tcp_with_hops(
+    let acc = FlowDisposition::Accepted;
+    let hops = &["er-gw-prod-er"];
+    assert_tcp_hop_cases(
         &engine,
-        "vm-app",
-        ip4(10, 40, 1, 10),
-        ip4(172, 30, 0, 10),
-        5432,
-        FlowDisposition::Accepted,
-        &["er-gw-prod-er"],
-    );
-    assert_tcp_with_hops(
-        &engine,
-        "onprem-erp",
-        ip4(172, 30, 0, 10),
-        ip4(10, 40, 1, 10),
-        443,
-        FlowDisposition::Accepted,
-        &["er-gw-prod-er"],
+        &[
+            ("vm-app", "10.40.1.10", "172.30.0.10", 5432, acc, hops),
+            ("onprem-erp", "172.30.0.10", "10.40.1.10", 443, acc, hops),
+        ],
     );
 }
 
@@ -557,69 +417,47 @@ fn aws_dxgw_tgw_association_allowed_prefixes_unidirectional() {
     }"#;
 
     let mut snap = onprem_bgp_host_snapshot(
-        "onprem-edge",
-        65_001,
+        ("onprem-edge", 65_001),
         "169.254.30.2/30",
-        ip4(169, 254, 30, 2),
-        ip4(169, 254, 30, 1),
-        64_512,
+        ("169.254.30.1", 64_512),
         "172.25.0.1/24",
-        "172.25.0.0/24",
-        "onprem-srv",
-        "172.25.0.10/24",
-        ip4(172, 25, 0, 1),
+        ("onprem-srv", "172.25.0.10/24"),
     );
     load_aws_json_into_snapshot(&mut snap, aws_json).expect("load aws");
     let dp = Dataplane::from_snapshot(&snap);
     let engine = TracerouteEngine::new(&dp);
 
-    assert!(
-        has_rib_route(&dp, "tgw-hub", "default", "172.25.0.0/24"),
-        "on-prem prefix outside AllowedPrefixes must still propagate into TGW"
-    );
-    assert_tcp_with_hops(
+    let acc = FlowDisposition::Accepted;
+    assert!(has_rib_route(&dp, "tgw-hub", "default", "172.25.0.0/24"));
+    assert!(has_rib_route(&dp, "onprem-edge", "default", "10.10.0.0/16"));
+    assert!(!has_rib_route(
+        &dp,
+        "onprem-edge",
+        "default",
+        "10.20.0.0/16"
+    ));
+    assert_tcp_hop_cases(
         &engine,
-        "i-allowed",
-        ip4(10, 10, 1, 10),
-        ip4(172, 25, 0, 10),
-        5432,
-        FlowDisposition::Accepted,
-        &["tgw-hub", "dxgw-corp"],
-    );
-    assert!(
-        has_rib_route(&dp, "onprem-edge", "default", "10.10.0.0/16"),
-        "AllowedPrefixes CIDR 10.10.0.0/16 must be advertised to on-prem"
-    );
-    assert!(
-        !has_rib_route(&dp, "onprem-edge", "default", "10.20.0.0/16"),
-        "non-allowed CIDR 10.20.0.0/16 must NOT be advertised to on-prem"
+        &[(
+            "i-allowed",
+            "10.10.1.10",
+            "172.25.0.10",
+            5432,
+            acc,
+            &["tgw-hub", "dxgw-corp"],
+        )],
     );
     assert_tcp_cases(
         &engine,
         &[
-            (
-                "i-restricted",
-                ip4(10, 20, 1, 10),
-                ip4(172, 25, 0, 10),
-                5432,
-                FlowDisposition::Accepted,
-                "restricted -> onprem",
-            ),
+            ("i-restricted", "10.20.1.10", "172.25.0.10", 5432, acc),
+            ("onprem-srv", "172.25.0.10", "10.10.1.10", 443, acc),
             (
                 "onprem-srv",
-                ip4(172, 25, 0, 10),
-                ip4(10, 10, 1, 10),
-                443,
-                FlowDisposition::Accepted,
-                "onprem -> allowed",
-            ),
-            (
-                "onprem-srv",
-                ip4(172, 25, 0, 10),
-                ip4(10, 20, 1, 10),
+                "172.25.0.10",
+                "10.20.1.10",
                 443,
                 FlowDisposition::NoRoute,
-                "onprem -> restricted",
             ),
         ],
     );
@@ -629,32 +467,14 @@ fn aws_dxgw_tgw_association_allowed_prefixes_unidirectional() {
 fn aws_vpc_route_table_network_interface_eni_target() {
     let aws_json = r#"{
         "Vpcs": [{ "VpcId": "vpc-nat", "CidrBlock": "10.50.0.0/16" }],
-        "Subnets": [
-            { "SubnetId": "sub-private", "VpcId": "vpc-nat", "CidrBlock": "10.50.1.0/24" },
-            { "SubnetId": "sub-public",  "VpcId": "vpc-nat", "CidrBlock": "10.50.2.0/24" }
-        ],
+        "Subnets": [{ "SubnetId": "sub-private", "VpcId": "vpc-nat", "CidrBlock": "10.50.1.0/24" }, { "SubnetId": "sub-public", "VpcId": "vpc-nat", "CidrBlock": "10.50.2.0/24" }],
         "InternetGateways": [{ "InternetGatewayId": "igw-nat", "VpcIds": ["vpc-nat"] }],
-        "NetworkInterfaces": [
-            { "NetworkInterfaceId": "eni-nat-01", "SubnetId": "sub-public", "PrivateIpAddress": "10.50.2.10", "InstanceId": "i-nat" },
-            { "NetworkInterfaceId": "eni-appliance-02", "SubnetId": "sub-public", "PrivateIp": "10.50.2.20" }
-        ],
+        "NetworkInterfaces": [{ "NetworkInterfaceId": "eni-nat-01", "SubnetId": "sub-public", "PrivateIpAddress": "10.50.2.10", "InstanceId": "i-nat" }, { "NetworkInterfaceId": "eni-appliance-02", "SubnetId": "sub-public", "PrivateIp": "10.50.2.20" }],
         "RouteTables": [
-            {
-                "RouteTableId": "rt-private", "VpcId": "vpc-nat", "SubnetIds": ["sub-private"],
-                "Routes": [
-                    { "DestinationCidrBlock": "198.51.100.0/24", "NetworkInterfaceId": "eni-appliance-02" },
-                    { "DestinationCidrBlock": "0.0.0.0/0", "NetworkInterfaceId": "eni-nat-01" }
-                ]
-            },
-            {
-                "RouteTableId": "rt-public", "VpcId": "vpc-nat", "SubnetIds": ["sub-public"],
-                "Routes": [{ "DestinationCidrBlock": "0.0.0.0/0", "GatewayId": "igw-nat" }]
-            }
+            { "RouteTableId": "rt-private", "VpcId": "vpc-nat", "SubnetIds": ["sub-private"], "Routes": [{ "DestinationCidrBlock": "198.51.100.0/24", "NetworkInterfaceId": "eni-appliance-02" }, { "DestinationCidrBlock": "0.0.0.0/0", "NetworkInterfaceId": "eni-nat-01" }] },
+            { "RouteTableId": "rt-public", "VpcId": "vpc-nat", "SubnetIds": ["sub-public"], "Routes": [{ "DestinationCidrBlock": "0.0.0.0/0", "GatewayId": "igw-nat" }] }
         ],
-        "Instances": [
-            { "InstanceId": "i-app", "SubnetId": "sub-private", "PrivateIp": "10.50.1.10" },
-            { "InstanceId": "i-nat", "SubnetId": "sub-public",  "PrivateIp": "10.50.2.10" }
-        ]
+        "Instances": [{ "InstanceId": "i-app", "SubnetId": "sub-private", "PrivateIp": "10.50.1.10" }, { "InstanceId": "i-nat", "SubnetId": "sub-public", "PrivateIp": "10.50.2.10" }]
     }"#;
 
     let (_snap, dp) = aws_dataplane(aws_json);

@@ -3,12 +3,13 @@
 //! platform disambiguation (`detect_platform_override`).
 
 use crate::common::{
-    assert_full_reversibility, assert_zero_residual, assert_zero_residual_and_lossless, ip_pfx,
-    ip4, net_group, residual_lines, v4_pfx,
+    assert_all, assert_eqs, assert_full_reversibility, assert_zero_residual,
+    assert_zero_residual_and_lossless, bgp0, ip_pfx, ip4, net_group, nh_ip, ospf0, residual_lines,
+    strs, v4_pfx,
 };
 use hier_config_codecs::detect_platform_override;
 use hier_config_core::Platform;
-use hier_config_ir::{StaticRouteNextHop, SwitchportMode};
+use hier_config_ir::SwitchportMode;
 use std::net::Ipv4Addr;
 
 // 1. FortiOS: interfaces (aggregate, tunnel, vlanid, interface, status, vdom)
@@ -49,29 +50,17 @@ end
 ";
 
     let lowered = assert_full_reversibility(Platform::FortinetFortios, raw);
-    let model = &lowered.neutral;
-
-    assert_eq!(model.interfaces["lag1"].vrf(), Some("root"));
-    assert!(model.interfaces["lag1"].is_enabled());
-    assert_eq!(model.interfaces["port1"].bundle_id(), Some("lag1"));
-    assert_eq!(model.interfaces["port2"].bundle_id(), Some("lag1"));
-
-    assert_eq!(model.interfaces["vlan100"].vrf(), Some("TENANT"));
-    assert_eq!(model.interfaces["vlan100"].native_vlan(), Some(100));
-    assert_eq!(model.interfaces["vlan100"].bundle_id(), Some("lag1"));
-
-    assert!(model.interfaces["ipsec-hq"].tunnel.is_some());
-    assert_eq!(model.interfaces["ipsec-hq"].bundle_id(), Some("wan1"));
-
-    assert!(!model.interfaces["port4"].is_enabled());
-
+    let ifs = &lowered.neutral.interfaces;
     let res = residual_lines(&lowered);
-    assert!(
-        !res.iter().any(|l| l.contains("set type")
-            || l.contains("set vlanid")
-            || l.contains("set interface")
-            || l.contains("set member")),
-        "modeled interface commands leaked into residual: {res:?}"
+    assert_all!(
+        ifs["lag1"].is_enabled(); ifs["ipsec-hq"].tunnel.is_some(); !ifs["port4"].is_enabled();
+        !res.iter().any(|l| l.contains("set type") || l.contains("set vlanid") || l.contains("set interface") || l.contains("set member"));
+    );
+    assert_eqs!(
+        ifs["lag1"].vrf() => Some("root");
+        ifs["port1"].bundle_id() => Some("lag1"); ifs["port2"].bundle_id() => Some("lag1");
+        ifs["vlan100"].vrf() => Some("TENANT"); ifs["vlan100"].native_vlan() => Some(100);
+        ifs["vlan100"].bundle_id() => Some("lag1"); ifs["ipsec-hq"].bundle_id() => Some("wan1");
     );
 }
 
@@ -110,25 +99,16 @@ end
 
     let lowered = assert_full_reversibility(Platform::FortinetFortios, raw);
     let m = &lowered.neutral;
-    assert_eq!(
-        net_group(m, "CORP_LAN").prefixes,
-        vec![v4_pfx("10.10.0.0/24")]
-    );
-    assert_eq!(
-        net_group(m, "DMZ_RANGE").prefixes,
-        vec![v4_pfx("192.0.2.10/31"), v4_pfx("192.0.2.12/31")]
-    );
     let _ = net_group(m, "PARTNER_FQDN");
-    assert_eq!(
-        net_group(m, "INTERNAL_GROUPS").nested_groups,
-        vec!["CORP_LAN".to_string(), "DMZ_RANGE".to_string()]
-    );
-
     let res = residual_lines(&lowered);
     assert!(
         !res.iter()
-            .any(|l| l.contains("firewall address") || l.contains("firewall addrgrp")),
-        "modeled firewall address/addrgrp leaked into residual: {res:?}"
+            .any(|l| l.contains("firewall address") || l.contains("firewall addrgrp"))
+    );
+    assert_eqs!(
+        net_group(m, "CORP_LAN").prefixes => vec![v4_pfx("10.10.0.0/24")];
+        net_group(m, "DMZ_RANGE").prefixes => vec![v4_pfx("192.0.2.10/31"), v4_pfx("192.0.2.12/31")];
+        net_group(m, "INTERNAL_GROUPS").nested_groups => strs(&["CORP_LAN", "DMZ_RANGE"]);
     );
 }
 
@@ -206,46 +186,27 @@ end
 ";
 
     let lowered = assert_full_reversibility(Platform::FortinetFortios, raw);
-    let model = &lowered.neutral;
-
-    assert_eq!(model.routing.bgp_processes.len(), 1);
-    let bgp = &model.routing.bgp_processes[0];
-    assert_eq!(bgp.local_as, 65001);
-    assert_eq!(bgp.router_id, Some(Ipv4Addr::new(10, 255, 0, 1)));
+    let m = &lowered.neutral;
+    let (bgp, ospf) = (bgp0(m), ospf0(m));
     let nbr = &bgp.neighbors[&ip4(10, 0, 12, 2)];
-    assert_eq!(nbr.remote_as, Some(65002));
-    assert_eq!(nbr.description.as_deref(), Some("Upstream ISP"));
-    assert_eq!(nbr.update_source.as_deref(), Some("loopback0"));
-    assert_eq!(nbr.ebgp_multihop, Some(255));
-    assert!(nbr.next_hop_self);
-    assert_eq!(nbr.import_policy.as_deref(), Some("IN_POLICY"));
-    assert_eq!(nbr.export_policy.as_deref(), Some("OUT_POLICY"));
-    assert_eq!(bgp.networks, vec![ip_pfx("10.255.0.1/32")]);
-    assert!(bgp.redistribute_connected);
-    assert_eq!(
-        bgp.redistribute_connected_policy.as_deref(),
-        Some("CONN_TO_BGP")
-    );
-    assert!(bgp.redistribute_static);
-
-    assert_eq!(model.routing.ospf_processes.len(), 1);
-    let ospf = &model.routing.ospf_processes[0];
-    assert_eq!(ospf.router_id, Some(Ipv4Addr::new(10, 255, 0, 1)));
-    assert!(ospf.passive_interfaces.contains("lan1"));
-    assert!(ospf.areas.contains_key(&0));
-    assert!(ospf.areas[&1].stub);
-    assert!(ospf.areas[&2].nssa);
-    assert_eq!(ospf.interface_costs.get("wan1").copied(), Some(25));
-    assert_eq!(ospf.networks.len(), 1);
-    assert_eq!(ospf.networks[0].area, 0);
-    assert!(ospf.redistribute_connected);
-    assert!(ospf.redistribute_static);
-
     let res = residual_lines(&lowered);
-    assert!(
-        !res.iter()
-            .any(|l| l.contains("router bgp") || l.contains("router ospf")),
-        "modeled BGP/OSPF commands leaked into residual: {res:?}"
+    assert_all!(
+        nbr.next_hop_self; bgp.redistribute_connected; bgp.redistribute_static;
+        ospf.passive_interfaces.contains("lan1"); ospf.areas.contains_key(&0);
+        ospf.areas[&1].stub; ospf.areas[&2].nssa; ospf.redistribute_connected; ospf.redistribute_static;
+        !res.iter().any(|l| l.contains("router bgp") || l.contains("router ospf"));
+    );
+    assert_eqs!(
+        m.routing.bgp_processes.len() => 1; bgp.local_as => 65001;
+        bgp.router_id => Some(Ipv4Addr::new(10, 255, 0, 1));
+        nbr.remote_as => Some(65002); nbr.description.as_deref() => Some("Upstream ISP");
+        nbr.update_source.as_deref() => Some("loopback0"); nbr.ebgp_multihop => Some(255);
+        nbr.import_policy.as_deref() => Some("IN_POLICY"); nbr.export_policy.as_deref() => Some("OUT_POLICY");
+        bgp.networks => vec![ip_pfx("10.255.0.1/32")];
+        bgp.redistribute_connected_policy.as_deref() => Some("CONN_TO_BGP");
+        m.routing.ospf_processes.len() => 1; ospf.router_id => Some(Ipv4Addr::new(10, 255, 0, 1));
+        ospf.interface_costs.get("wan1").copied() => Some(25);
+        ospf.networks.len() => 1; ospf.networks[0].area => 0;
     );
 }
 
@@ -347,76 +308,35 @@ ntp server 10.0.0.1
 ";
 
     let lowered = assert_zero_residual_and_lossless(Platform::ArubaAoscx, raw);
-    let model = &lowered.neutral;
-
-    assert!(model.vrfs.contains_key("TENANT"));
-    assert_eq!(
-        model.vrfs["TENANT"].route_distinguisher.as_deref(),
-        Some("65001:100")
+    let m = &lowered.neutral;
+    let (def_bgp, ten_bgp) = (&m.routing.bgp_processes[0], &m.routing.bgp_processes[1]);
+    let (p1, p2) = (
+        &def_bgp.neighbors[&ip4(10, 0, 12, 2)],
+        &ten_bgp.neighbors[&ip4(10, 10, 0, 254)],
     );
-
-    assert_eq!(
-        model.interfaces["lag 10"].switchport_mode(),
-        Some(SwitchportMode::Trunk)
-    );
-    assert_eq!(model.interfaces["lag 10"].native_vlan(), Some(10));
-    assert!(
-        model.interfaces["lag 10"]
-            .allowed_vlans()
-            .is_some_and(|v| v.contains(&20))
-    );
-
-    assert_eq!(
-        model.interfaces["lag 20"].switchport_mode(),
-        Some(SwitchportMode::Access)
-    );
-    assert_eq!(model.interfaces["lag 20"].access_vlan(), Some(10));
-    assert_eq!(
-        model.interfaces["loopback 0"].ipv4_addresses(),
-        vec![v4_pfx("10.255.0.1/32")]
-    );
-    assert_eq!(model.interfaces["vlan 10"].vrf(), Some("TENANT"));
-    assert_eq!(
-        model.interfaces["vlan 10"].ipv4_addresses(),
-        vec![v4_pfx("10.10.0.1/24")]
-    );
-
-    assert_eq!(model.routing.static_routes.len(), 2);
-    assert_eq!(model.routing.static_routes[0].vrf, "default");
-    assert_eq!(
-        model.routing.static_routes[0].next_hop,
-        StaticRouteNextHop::Ip {
-            address: ip4(192, 0, 2, 254),
-        }
-    );
-    assert_eq!(model.routing.static_routes[1].vrf, "TENANT");
-
-    assert_eq!(model.routing.bgp_processes.len(), 2);
-    let default_bgp = &model.routing.bgp_processes[0];
-    assert_eq!(default_bgp.local_as, 65001);
-    assert_eq!(default_bgp.vrf, "default");
-    assert_eq!(default_bgp.router_id, Some(Ipv4Addr::new(10, 255, 0, 1)));
-    let p1 = &default_bgp.neighbors[&ip4(10, 0, 12, 2)];
-    assert_eq!(p1.remote_as, Some(65002));
-    assert_eq!(p1.activated, Some(true));
-    assert!(p1.next_hop_self);
-    assert_eq!(p1.update_source.as_deref(), Some("loopback 0"));
-    assert!(default_bgp.redistribute_connected);
-
-    let tenant_bgp = &model.routing.bgp_processes[1];
-    assert_eq!(tenant_bgp.local_as, 65001);
-    assert_eq!(tenant_bgp.vrf, "TENANT");
-    let p2 = &tenant_bgp.neighbors[&ip4(10, 10, 0, 254)];
-    assert_eq!(p2.remote_as, Some(65100));
-    assert_eq!(p2.activated, Some(true));
-
     assert_zero_residual(&lowered, "aoscx ntp");
-    assert_eq!(
-        model
-            .effective_management()
-            .time_and_naming
-            .ntp_servers
-            .len(),
-        1
+    assert_all!(
+        m.vrfs.contains_key("TENANT");
+        m.interfaces["lag 10"].allowed_vlans().is_some_and(|v| v.contains(&20));
+        p1.next_hop_self; def_bgp.redistribute_connected;
+    );
+    assert_eqs!(
+        m.vrfs["TENANT"].route_distinguisher.as_deref() => Some("65001:100");
+        m.interfaces["lag 10"].switchport_mode() => Some(SwitchportMode::Trunk);
+        m.interfaces["lag 10"].native_vlan() => Some(10);
+        m.interfaces["lag 20"].switchport_mode() => Some(SwitchportMode::Access);
+        m.interfaces["lag 20"].access_vlan() => Some(10);
+        m.interfaces["loopback 0"].ipv4_addresses() => vec![v4_pfx("10.255.0.1/32")];
+        m.interfaces["vlan 10"].vrf() => Some("TENANT");
+        m.interfaces["vlan 10"].ipv4_addresses() => vec![v4_pfx("10.10.0.1/24")];
+        m.routing.static_routes.len() => 2; m.routing.static_routes[0].vrf => "default";
+        m.routing.static_routes[0].next_hop => nh_ip(ip4(192, 0, 2, 254));
+        m.routing.static_routes[1].vrf => "TENANT";
+        m.routing.bgp_processes.len() => 2; def_bgp.local_as => 65001; def_bgp.vrf => "default";
+        def_bgp.router_id => Some(Ipv4Addr::new(10, 255, 0, 1));
+        p1.remote_as => Some(65002); p1.activated => Some(true); p1.update_source.as_deref() => Some("loopback 0");
+        ten_bgp.local_as => 65001; ten_bgp.vrf => "TENANT";
+        p2.remote_as => Some(65100); p2.activated => Some(true);
+        m.effective_management().time_and_naming.ntp_servers.len() => 1;
     );
 }

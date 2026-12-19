@@ -16,8 +16,8 @@ use rustc_hash::FxHashMap;
 
 use crate::Dataplane;
 use crate::acl::{
-    compile_acl_to_bdds, compile_acl_to_bdds_with_config, compile_ipv6_acl_to_bdds,
-    test_filter_with_config, test_ipv6_filter_with_config,
+    compile_acl_to_bdds_with_config, compile_ipv6_acl_to_bdds, test_filter_with_config,
+    test_ipv6_filter_with_config,
 };
 use crate::bdd::{BddArena, BddId, BddLimitError};
 use crate::fib::FibAction;
@@ -38,6 +38,40 @@ pub fn expand_object_groups(config: &NeutralConfig, acl: &IpAccessList) -> IpAcc
     expand_object_groups_with_resolutions(config, acl, None)
 }
 
+macro_rules! expand_acl_og_impl {
+    ($family:ty, $list_ty:ident, $line_ty:ident, $config:expr, $acl:expr, $resolutions:expr) => {{
+        let lines = expand_acl_lines_family::<$family, _>(
+            $config,
+            &$acl.lines,
+            $resolutions,
+            |l| {
+                (
+                    l.src_object_group.as_deref(),
+                    l.dst_object_group.as_deref(),
+                    l.service_object_group.as_deref(),
+                )
+            },
+            |line, svc, src_prefix, dst_prefix| $line_ty {
+                protocol: svc.protocol,
+                src_prefix,
+                dst_prefix,
+                src_ports: svc.src_ports.clone(),
+                dst_ports: svc.dst_ports.clone(),
+                icmp_type: svc.icmp_type,
+                icmp_code: svc.icmp_code,
+                src_object_group: None,
+                dst_object_group: None,
+                service_object_group: None,
+                ..line.clone()
+            },
+        );
+        $list_ty {
+            name: $acl.name.clone(),
+            lines,
+        }
+    }};
+}
+
 /// Like [`expand_object_groups`], additionally hydrating FQDN / wildcard-FQDN
 /// entries inside [`hier_config_ir::NetworkObjectGroup`]s using `resolutions`.
 #[must_use]
@@ -46,43 +80,7 @@ pub fn expand_object_groups_with_resolutions(
     acl: &IpAccessList,
     resolutions: Option<&RuntimeResolutions>,
 ) -> IpAccessList {
-    let lines = expand_acl_lines_family::<Ipv4, _>(
-        config,
-        &acl.lines,
-        resolutions,
-        |l| {
-            (
-                l.src_object_group.as_deref(),
-                l.dst_object_group.as_deref(),
-                l.service_object_group.as_deref(),
-            )
-        },
-        |line, svc, src_prefix, dst_prefix| AclLine {
-            name: line.name.clone(),
-            sequence: line.sequence,
-            action: line.action,
-            protocol: svc.protocol,
-            src_prefix,
-            dst_prefix,
-            src_ports: svc.src_ports.clone(),
-            dst_ports: svc.dst_ports.clone(),
-            tcp_flags: line.tcp_flags,
-            icmp_type: svc.icmp_type,
-            icmp_code: svc.icmp_code,
-            log: line.log,
-            src_object_group: None,
-            dst_object_group: None,
-            service_object_group: None,
-            dscps: line.dscps.clone(),
-            ttl: line.ttl,
-            tracked: line.tracked,
-            interface_match: line.interface_match.clone(),
-        },
-    );
-    IpAccessList {
-        name: acl.name.clone(),
-        lines,
-    }
+    expand_acl_og_impl!(Ipv4, IpAccessList, AclLine, config, acl, resolutions)
 }
 
 fn expand_acl_lines_family<F, B>(
@@ -104,24 +102,19 @@ where
             expanded_lines.push(line.clone());
             continue;
         }
-        let srcs: Vec<Option<F::IrPrefix>> = match src_og {
-            Some(group_name) => {
-                resolve_network_object_group_family::<F>(config, group_name, resolutions)
+        let resolve_addrs = |og: Option<&str>,
+                             pfx: Option<F::IrPrefix>|
+         -> Vec<Option<F::IrPrefix>> {
+            match og {
+                Some(name) => resolve_network_object_group_family::<F>(config, name, resolutions)
                     .into_iter()
                     .map(Some)
-                    .collect()
+                    .collect(),
+                None => vec![pfx],
             }
-            None => vec![F::line_src_prefix(line)],
         };
-        let dsts: Vec<Option<F::IrPrefix>> = match dst_og {
-            Some(group_name) => {
-                resolve_network_object_group_family::<F>(config, group_name, resolutions)
-                    .into_iter()
-                    .map(Some)
-                    .collect()
-            }
-            None => vec![F::line_dst_prefix(line)],
-        };
+        let srcs = resolve_addrs(src_og, F::line_src_prefix(line));
+        let dsts = resolve_addrs(dst_og, F::line_dst_prefix(line));
         let services: Vec<ServiceObjectEntry> = match service_og {
             Some(group_name) => resolve_service_object_group(config, group_name),
             None => vec![ServiceObjectEntry {
@@ -143,6 +136,20 @@ where
     expanded_lines
 }
 
+macro_rules! expand_acl_cow_impl {
+    ($config:expr, $acl:expr, $expand_fn:ident) => {{
+        let has_any_ref = $acl.lines.iter().any(|line| {
+            line.src_object_group.is_some()
+                || line.dst_object_group.is_some()
+                || line.service_object_group.is_some()
+        });
+        if !has_any_ref {
+            return Cow::Borrowed($acl);
+        }
+        Cow::Owned($expand_fn($config, $acl))
+    }};
+}
+
 /// Returns a borrowed [`IpAccessList`] when no line references an object-group,
 /// or expands object-group references into an owned [`IpAccessList`] otherwise.
 #[must_use]
@@ -150,15 +157,7 @@ pub fn expand_object_groups_cow<'a>(
     config: &NeutralConfig,
     acl: &'a IpAccessList,
 ) -> Cow<'a, IpAccessList> {
-    let has_any_ref = acl.lines.iter().any(|line| {
-        line.src_object_group.is_some()
-            || line.dst_object_group.is_some()
-            || line.service_object_group.is_some()
-    });
-    if !has_any_ref {
-        return Cow::Borrowed(acl);
-    }
-    Cow::Owned(expand_object_groups(config, acl))
+    expand_acl_cow_impl!(config, acl, expand_object_groups)
 }
 
 /// Resolves a named [`hier_config_ir::NetworkObjectGroup`] recursively with
@@ -271,43 +270,7 @@ pub fn expand_ipv6_object_groups_with_resolutions(
     acl: &Ipv6AccessList,
     resolutions: Option<&RuntimeResolutions>,
 ) -> Ipv6AccessList {
-    let lines = expand_acl_lines_family::<Ipv6, _>(
-        config,
-        &acl.lines,
-        resolutions,
-        |l| {
-            (
-                l.src_object_group.as_deref(),
-                l.dst_object_group.as_deref(),
-                l.service_object_group.as_deref(),
-            )
-        },
-        |line, svc, src_prefix, dst_prefix| Ipv6AclLine {
-            name: line.name.clone(),
-            sequence: line.sequence,
-            action: line.action,
-            protocol: svc.protocol,
-            src_prefix,
-            dst_prefix,
-            src_ports: svc.src_ports.clone(),
-            dst_ports: svc.dst_ports.clone(),
-            tcp_flags: line.tcp_flags,
-            icmp_type: svc.icmp_type,
-            icmp_code: svc.icmp_code,
-            log: line.log,
-            src_object_group: None,
-            dst_object_group: None,
-            service_object_group: None,
-            dscps: line.dscps.clone(),
-            ttl: line.ttl,
-            tracked: line.tracked,
-            interface_match: line.interface_match.clone(),
-        },
-    );
-    Ipv6AccessList {
-        name: acl.name.clone(),
-        lines,
-    }
+    expand_acl_og_impl!(Ipv6, Ipv6AccessList, Ipv6AclLine, config, acl, resolutions)
 }
 
 /// Returns a borrowed [`Ipv6AccessList`] when no line references an object-group,
@@ -317,15 +280,7 @@ pub fn expand_ipv6_object_groups_cow<'a>(
     config: &NeutralConfig,
     acl: &'a Ipv6AccessList,
 ) -> Cow<'a, Ipv6AccessList> {
-    let has_any_ref = acl.lines.iter().any(|line| {
-        line.src_object_group.is_some()
-            || line.dst_object_group.is_some()
-            || line.service_object_group.is_some()
-    });
-    if !has_any_ref {
-        return Cow::Borrowed(acl);
-    }
-    Cow::Owned(expand_ipv6_object_groups(config, acl))
+    expand_acl_cow_impl!(config, acl, expand_ipv6_object_groups)
 }
 
 /// Resolves a named [`hier_config_ir::NetworkObjectGroup`] recursively into IPv6
@@ -355,26 +310,21 @@ fn collect_network_group_ip<'a>(
         .as_deref()
         .and_then(|s| s.network_object_groups.get(name))
     {
-        for &prefix in &group.prefixes {
-            let canon = IrIpPrefix::V4(prefix.canonical());
-            if seen.insert(canon) {
-                out.push(canon);
+        let mut push = |p: IrIpPrefix| {
+            if seen.insert(p) {
+                out.push(p);
             }
+        };
+        for &prefix in &group.prefixes {
+            push(IrIpPrefix::V4(prefix.canonical()));
         }
         for &prefix in &group.ipv6_prefixes {
-            let canon = IrIpPrefix::V6(prefix.canonical());
-            if seen.insert(canon) {
-                out.push(canon);
-            }
+            push(IrIpPrefix::V6(prefix.canonical()));
         }
         if let Some(res) = resolutions {
             for fqdn in &group.fqdns {
-                if let Some(resolved) = res.resolve_fqdn(fqdn) {
-                    for &pfx in resolved {
-                        if seen.insert(pfx) {
-                            out.push(pfx);
-                        }
-                    }
+                for &pfx in res.resolve_fqdn(fqdn).into_iter().flatten() {
+                    push(pfx);
                 }
             }
         }
@@ -473,21 +423,12 @@ pub fn apply_concrete_nat(
             NatDirection::Destination => flow.dst_ip,
         };
         let translated_ip = translate_ip(orig_ip, target_prefix, rule.kind);
-        let mut rewritten = flow;
-        match direction {
-            NatDirection::Source => {
-                rewritten.src_ip = translated_ip;
-                if let Some(tp) = rule.translated_port {
-                    rewritten.src_port = tp;
-                }
-            }
-            NatDirection::Destination => {
-                rewritten.dst_ip = translated_ip;
-                if let Some(tp) = rule.translated_port {
-                    rewritten.dst_port = tp;
-                }
-            }
-        }
+        let rewritten = crate::traceroute::rewrite_flow_nat_dir(
+            flow,
+            direction,
+            translated_ip,
+            rule.translated_port,
+        );
 
         return Some(NatTransformResult {
             rule_name: rule.name.clone(),
@@ -533,58 +474,27 @@ pub fn partition_symbolic_nat(
     direction: NatDirection,
     flows: BddId,
 ) -> Result<(Vec<SymbolicNatMatch>, BddId), BddLimitError> {
-    if flows.is_false() || config.nat_rules().is_empty() {
-        return Ok((Vec::new(), flows));
-    }
-
-    let mut remaining = flows;
-    let mut partitions = Vec::new();
-
-    for rule in config.nat_rules() {
-        if remaining.is_false() {
-            break;
-        }
-        if direction == NatDirection::Destination
-            && rule.direction == NatDirection::Source
-            && rule.reversible
-            && reversible_rule_in_scope(config, rule, vrf, iface)
-        {
-            apply_reversible_inbound_dnat_v4(
-                arena,
-                config,
-                rule,
-                iface,
-                &mut remaining,
-                &mut |m| partitions.push(m),
-            )?;
-            continue;
-        }
-        if !rule_in_scope(config, rule, vrf, iface, direction) {
-            continue;
-        }
-        let Some(target_prefix) = resolve_nat_target_prefix(config, rule) else {
-            continue;
-        };
-        let match_bdd = compile_nat_rule_match_family::<Ipv4>(arena, config, rule, iface)?;
-        if let Some((matched, transformed, rewrite_prefix_len)) = apply_symbolic_nat_match::<Ipv4>(
-            arena,
-            &mut remaining,
-            match_bdd,
+    let (all, remaining) = partition_symbolic_nat_core(
+        arena,
+        NatCtx {
+            node: "",
+            config,
+            vrf,
+            iface,
             direction,
-            target_prefix,
-            rule.kind,
-        )? {
-            partitions.push(SymbolicNatMatch {
-                matched,
-                transformed,
-                direction,
-                target_prefix,
-                rewrite_prefix_len,
-            });
-        }
-    }
-
-    Ok((partitions, remaining))
+        },
+        flows,
+        false,
+        None,
+    )?;
+    let v4 = all
+        .into_iter()
+        .filter_map(|m| match m {
+            SymbolicAnyNatMatch::V4(v4) => Some(v4),
+            SymbolicAnyNatMatch::V6(_) => None,
+        })
+        .collect();
+    Ok((v4, remaining))
 }
 
 /// Single symbolic IPv6 NAT66 rule partition returned by [`partition_symbolic_nat_all`].
@@ -669,33 +579,33 @@ struct SymbolicNatFlowBounds {
     flow_dst_v6: Option<(u128, u8)>,
 }
 
+#[derive(Clone, Copy)]
+struct NatCtx<'a> {
+    node: &'a str,
+    config: &'a NeutralConfig,
+    vrf: &'a str,
+    iface: Option<&'a str>,
+    direction: NatDirection,
+}
+
 fn symbolic_nat_flow_bounds(
     arena: &BddArena,
     flows: BddId,
     direction: NatDirection,
 ) -> SymbolicNatFlowBounds {
     let (may_have_v4, may_have_v6) = bdd_ip_family_flags(arena, flows);
-    let flow_dst_v4 = if may_have_v4 && !may_have_v6 && direction == NatDirection::Destination {
-        arena
-            .node(flows)
-            .and_then(|(v, lo, _)| (v == VAR_IP_VERSION).then_some(lo))
-            .and_then(|lo| arena.fixed_leading_bits_u32(lo, VAR_DST_IP_BASE, 32))
-    } else {
-        None
-    };
-    let flow_dst_v6 = if may_have_v6 && !may_have_v4 && direction == NatDirection::Destination {
-        arena
-            .node(flows)
-            .and_then(|(v, _, hi)| (v == VAR_IP_VERSION).then_some(hi))
-            .and_then(|hi| arena.fixed_leading_bits_u128(hi, VAR_DST_IP_BASE, 128))
-    } else {
-        None
-    };
+    let version_branch = (direction == NatDirection::Destination)
+        .then(|| arena.node(flows).filter(|&(v, _, _)| v == VAR_IP_VERSION))
+        .flatten();
     SymbolicNatFlowBounds {
         may_have_v4,
         may_have_v6,
-        flow_dst_v4,
-        flow_dst_v6,
+        flow_dst_v4: version_branch
+            .filter(|_| may_have_v4 && !may_have_v6)
+            .and_then(|(_, lo, _)| arena.fixed_leading_bits_u32(lo, VAR_DST_IP_BASE, 32)),
+        flow_dst_v6: version_branch
+            .filter(|_| may_have_v6 && !may_have_v4)
+            .and_then(|(_, _, hi)| arena.fixed_leading_bits_u128(hi, VAR_DST_IP_BASE, 128)),
     }
 }
 
@@ -705,7 +615,7 @@ fn symbolic_nat_flow_bounds(
 ///
 /// # Errors
 /// Returns [`BddLimitError`] if BDD node allocation exceeds `arena.max_nodes()`.
-#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn partition_symbolic_nat_all_cached(
     arena: &mut BddArena,
     node: &str,
@@ -716,117 +626,124 @@ pub(crate) fn partition_symbolic_nat_all_cached(
     flows: BddId,
     nat_cache: &mut FxHashMap<NatRuleCacheKey, BddId>,
 ) -> Result<(Vec<SymbolicAnyNatMatch>, BddId), BddLimitError> {
-    if flows.is_false() || config.nat_rules().is_empty() {
+    let ctx = NatCtx {
+        node,
+        config,
+        vrf,
+        iface,
+        direction,
+    };
+    partition_symbolic_nat_core(arena, ctx, flows, true, Some(nat_cache))
+}
+
+fn partition_symbolic_nat_core(
+    arena: &mut BddArena,
+    ctx: NatCtx<'_>,
+    flows: BddId,
+    include_v6: bool,
+    mut nat_cache: Option<&mut FxHashMap<NatRuleCacheKey, BddId>>,
+) -> Result<(Vec<SymbolicAnyNatMatch>, BddId), BddLimitError> {
+    if flows.is_false() || ctx.config.nat_rules().is_empty() {
         return Ok((Vec::new(), flows));
     }
 
-    let SymbolicNatFlowBounds {
-        may_have_v4,
-        may_have_v6,
-        flow_dst_v4,
-        flow_dst_v6,
-    } = symbolic_nat_flow_bounds(arena, flows, direction);
-
+    let bounds = symbolic_nat_flow_bounds(arena, flows, ctx.direction);
     let mut remaining = flows;
     let mut partitions = Vec::new();
 
-    for (rule_idx, rule) in config.nat_rules().iter().enumerate() {
+    for (rule_idx, rule) in ctx.config.nat_rules().iter().enumerate() {
         if remaining.is_false() {
             break;
         }
-        if direction == NatDirection::Destination
+        if ctx.direction == NatDirection::Destination
             && rule.direction == NatDirection::Source
             && rule.reversible
-            && reversible_rule_in_scope(config, rule, vrf, iface)
-            && may_have_v4
+            && reversible_rule_in_scope(ctx.config, rule, ctx.vrf, ctx.iface)
+            && bounds.may_have_v4
         {
             apply_reversible_inbound_dnat_v4(
                 arena,
-                config,
+                ctx.config,
                 rule,
-                iface,
+                ctx.iface,
                 &mut remaining,
                 &mut |m| partitions.push(SymbolicAnyNatMatch::V4(m)),
             )?;
             continue;
         }
-        if !rule_in_scope(config, rule, vrf, iface, direction) {
+        if !rule_in_scope(ctx.config, rule, ctx.vrf, ctx.iface, ctx.direction) {
             continue;
         }
-        let Some(target_prefix) = resolve_nat_target_ip_prefix(config, rule) else {
+        let Some(target_prefix) = resolve_nat_target_ip_prefix(ctx.config, rule) else {
             continue;
         };
         match target_prefix {
-            IrIpPrefix::V4(v4_target) => {
-                if !may_have_v4
-                    || dst_prefix_disjoint::<Ipv4>(flow_dst_v4, rule.match_prefix, direction)
-                {
-                    continue;
-                }
-                let match_bdd = get_or_compile_nat_match(
-                    arena, node, config, rule_idx, rule, iface, false, nat_cache,
-                )?;
-                if let Some((matched, transformed, rewrite_prefix_len)) =
-                    apply_symbolic_nat_match::<Ipv4>(
-                        arena,
-                        &mut remaining,
-                        match_bdd,
-                        direction,
-                        v4_target,
-                        rule.kind,
-                    )?
-                {
+            IrIpPrefix::V4(v4_target) if bounds.may_have_v4 => {
+                if let Some((matched, transformed, rewrite_prefix_len)) = try_apply_nat_rule::<Ipv4>(
+                    arena,
+                    ctx,
+                    rule_idx,
+                    rule,
+                    v4_target,
+                    bounds.flow_dst_v4,
+                    &mut remaining,
+                    nat_cache.as_deref_mut(),
+                )? {
                     partitions.push(SymbolicAnyNatMatch::V4(SymbolicNatMatch {
                         matched,
                         transformed,
-                        direction,
+                        direction: ctx.direction,
                         target_prefix: v4_target,
                         rewrite_prefix_len,
                     }));
                 }
             }
-            IrIpPrefix::V6(v6_target) => {
-                if !may_have_v6
-                    || dst_prefix_disjoint::<Ipv6>(flow_dst_v6, rule.match_prefix, direction)
-                {
-                    continue;
-                }
-                let match_bdd = get_or_compile_nat_match(
-                    arena, node, config, rule_idx, rule, iface, true, nat_cache,
-                )?;
-                if let Some((matched, transformed, rewrite_prefix_len)) =
-                    apply_symbolic_nat_match::<Ipv6>(
-                        arena,
-                        &mut remaining,
-                        match_bdd,
-                        direction,
-                        v6_target,
-                        rule.kind,
-                    )?
-                {
+            IrIpPrefix::V6(v6_target) if include_v6 && bounds.may_have_v6 => {
+                if let Some((matched, transformed, rewrite_prefix_len)) = try_apply_nat_rule::<Ipv6>(
+                    arena,
+                    ctx,
+                    rule_idx,
+                    rule,
+                    v6_target,
+                    bounds.flow_dst_v6,
+                    &mut remaining,
+                    nat_cache.as_deref_mut(),
+                )? {
                     partitions.push(SymbolicAnyNatMatch::V6(SymbolicNat66Match {
                         matched,
                         transformed,
-                        direction,
+                        direction: ctx.direction,
                         target_prefix: v6_target,
                         rewrite_prefix_len,
                     }));
                 }
             }
+            _ => {}
         }
     }
 
     Ok((partitions, remaining))
 }
 
-fn apply_symbolic_nat_match<F: IpFamily>(
+#[allow(clippy::too_many_arguments)]
+fn try_apply_nat_rule<F: IpFamily>(
     arena: &mut BddArena,
+    ctx: NatCtx<'_>,
+    rule_idx: usize,
+    rule: &NatRule,
+    target: F::IrPrefix,
+    flow_dst: Option<(F::Bits, u8)>,
     remaining: &mut BddId,
-    match_bdd: BddId,
-    direction: NatDirection,
-    target_prefix: F::IrPrefix,
-    kind: NatKind,
+    nat_cache: Option<&mut FxHashMap<NatRuleCacheKey, BddId>>,
 ) -> Result<Option<(BddId, BddId, u8)>, BddLimitError> {
+    if dst_prefix_disjoint::<F>(flow_dst, rule.match_prefix, ctx.direction) {
+        return Ok(None);
+    }
+    let match_bdd = if let Some(cache) = nat_cache {
+        get_or_compile_nat_match::<F>(arena, ctx, rule_idx, rule, cache)?
+    } else {
+        compile_nat_rule_match_family::<F>(arena, ctx.config, rule, ctx.iface)?
+    };
     if match_bdd.is_false() {
         return Ok(None);
     }
@@ -834,59 +751,45 @@ fn apply_symbolic_nat_match<F: IpFamily>(
     if matched.is_false() {
         return Ok(None);
     }
-    let rewrite_prefix_len = match kind {
-        NatKind::Static => F::ir_prefix_len(target_prefix),
+    let rewrite_prefix_len = match rule.kind {
+        NatKind::Static => F::ir_prefix_len(target),
         NatKind::DynamicPool => F::BITS,
     };
     let transformed =
-        symbolic_rewrite_family::<F>(arena, matched, direction, target_prefix, rewrite_prefix_len)?;
+        symbolic_rewrite_family::<F>(arena, matched, ctx.direction, target, rewrite_prefix_len)?;
     *remaining = arena.diff(*remaining, match_bdd)?;
     Ok(Some((matched, transformed, rewrite_prefix_len)))
 }
 
-#[allow(clippy::too_many_arguments)]
-fn get_or_compile_nat_match(
+fn get_or_compile_nat_match<F: IpFamily>(
     arena: &mut BddArena,
-    node: &str,
-    config: &NeutralConfig,
+    ctx: NatCtx<'_>,
     rule_idx: usize,
     rule: &NatRule,
-    iface: Option<&str>,
-    is_v6: bool,
     nat_cache: &mut FxHashMap<NatRuleCacheKey, BddId>,
 ) -> Result<BddId, BddLimitError> {
+    if ctx.node.is_empty() {
+        return compile_nat_rule_match_family::<F>(arena, ctx.config, rule, ctx.iface);
+    }
     let rm_depends_on_iface = rule
         .match_route_map
         .as_deref()
-        .and_then(|rm| config.policy.route_policies.get(rm))
+        .and_then(|rm| ctx.config.policy.route_policies.get(rm))
         .is_some_and(|pol| {
             pol.statements
                 .iter()
                 .any(|s| !s.match_interfaces.is_empty())
         });
-    let scoped_iface = if rm_depends_on_iface {
-        iface.map(str::to_owned)
-    } else {
-        None
-    };
-    if !node.is_empty() {
-        let key = (node.to_string(), rule_idx, is_v6, scoped_iface);
-        if let Some(&cached) = nat_cache.get(&key) {
-            return Ok(cached);
-        }
-        let compiled = if is_v6 {
-            compile_nat_rule_match_family::<Ipv6>(arena, config, rule, iface)?
-        } else {
-            compile_nat_rule_match_family::<Ipv4>(arena, config, rule, iface)?
-        };
-        nat_cache.insert(key, compiled);
-        return Ok(compiled);
+    let scoped_iface = rm_depends_on_iface
+        .then(|| ctx.iface.map(str::to_owned))
+        .flatten();
+    let key = (ctx.node.to_string(), rule_idx, F::IS_V6, scoped_iface);
+    if let Some(&cached) = nat_cache.get(&key) {
+        return Ok(cached);
     }
-    if is_v6 {
-        compile_nat_rule_match_family::<Ipv6>(arena, config, rule, iface)
-    } else {
-        compile_nat_rule_match_family::<Ipv4>(arena, config, rule, iface)
-    }
+    let compiled = compile_nat_rule_match_family::<F>(arena, ctx.config, rule, ctx.iface)?;
+    nat_cache.insert(key, compiled);
+    Ok(compiled)
 }
 
 /// Applies a forward symbolic IPv4 NAT rewrite to `flows` in `arena`.
@@ -1144,17 +1047,29 @@ pub(crate) fn partition_symbolic_pbr_cached(
         if remaining.is_false() {
             break;
         }
-        let entry_bdd = compile_pbr_entry_match_cached(
-            arena,
-            node,
-            policy_name,
-            entry_idx,
-            &device.neutral,
-            entry,
-            may_have_v4,
-            may_have_v6,
-            pbr_cache,
-        )?;
+        let entry_bdd = if let Some(acl_name) = &entry.match_acl {
+            let mut acc = BddId::FALSE;
+            for (enabled, is_v6) in [(may_have_v4, false), (may_have_v6, true)] {
+                if !enabled {
+                    continue;
+                }
+                let key = (node.to_string(), policy_name.to_string(), entry_idx, is_v6);
+                let permit = if let Some(&cached) = pbr_cache.get(&key) {
+                    cached
+                } else if let Some(compiled) =
+                    compile_named_acl_permit_bdd(arena, &device.neutral, acl_name, is_v6)?
+                {
+                    pbr_cache.insert(key, compiled);
+                    compiled
+                } else {
+                    continue;
+                };
+                acc = arena.or(acc, permit)?;
+            }
+            acc
+        } else {
+            BddId::TRUE
+        };
         if entry_bdd.is_false() {
             continue;
         }
@@ -1222,7 +1137,7 @@ fn resolve_pbr_entry_action(
     None
 }
 
-fn acl_permits_flow(config: &NeutralConfig, acl_name: &str, flow: Flow) -> bool {
+pub(crate) fn acl_permits_flow(config: &NeutralConfig, acl_name: &str, flow: Flow) -> bool {
     if flow.dst_ip.is_ipv6() {
         config
             .ipv6_acls()
@@ -1247,49 +1162,26 @@ fn pbr_entry_matches_concrete(config: &NeutralConfig, entry: &PbrEntry, flow: Fl
         .is_none_or(|acl_name| acl_permits_flow(config, acl_name, flow))
 }
 
-#[allow(clippy::too_many_arguments)]
-fn compile_pbr_entry_match_cached(
+pub(crate) fn compile_named_acl_permit_bdd(
     arena: &mut BddArena,
-    node: &str,
-    policy_name: &str,
-    entry_idx: usize,
     config: &NeutralConfig,
-    entry: &PbrEntry,
-    may_have_v4: bool,
-    may_have_v6: bool,
-    pbr_cache: &mut FxHashMap<PbrEntryCacheKey, BddId>,
-) -> Result<BddId, BddLimitError> {
-    let Some(acl_name) = &entry.match_acl else {
-        return Ok(BddId::TRUE);
-    };
-    let mut acc = BddId::FALSE;
-    for (enabled, is_v6) in [(may_have_v4, false), (may_have_v6, true)] {
-        if !enabled {
-            continue;
-        }
-        let key = (node.to_string(), policy_name.to_string(), entry_idx, is_v6);
-        let permit = if let Some(&cached) = pbr_cache.get(&key) {
-            cached
-        } else {
-            let compiled_permit = if is_v6 {
-                let Some(acl6) = config.ipv6_acls().and_then(|m| m.get(acl_name)) else {
-                    continue;
-                };
-                let expanded = expand_ipv6_object_groups_cow(config, acl6);
-                compile_ipv6_acl_to_bdds(arena, &expanded)?.permit_bdd
-            } else {
-                let Some(acl) = config.ipv4_acls().and_then(|m| m.get(acl_name)) else {
-                    continue;
-                };
-                let expanded = expand_object_groups_cow(config, acl);
-                compile_acl_to_bdds(arena, &expanded)?.permit_bdd
-            };
-            pbr_cache.insert(key, compiled_permit);
-            compiled_permit
+    acl_name: &str,
+    is_v6: bool,
+) -> Result<Option<BddId>, BddLimitError> {
+    if is_v6 {
+        let Some(acl6) = config.ipv6_acls().and_then(|m| m.get(acl_name)) else {
+            return Ok(None);
         };
-        acc = arena.or(acc, permit)?;
+        let expanded = expand_ipv6_object_groups_cow(config, acl6);
+        Ok(Some(compile_ipv6_acl_to_bdds(arena, &expanded)?.permit_bdd))
+    } else {
+        let Some(acl) = config.ipv4_acls().and_then(|m| m.get(acl_name)) else {
+            return Ok(None);
+        };
+        Ok(Some(
+            compile_acl_to_bdds_with_config(arena, config, acl)?.permit_bdd,
+        ))
     }
-    Ok(acc)
 }
 
 fn nat_iface_or_zone_matches(
@@ -1440,6 +1332,21 @@ fn nat_route_map_matches_concrete(
     false
 }
 
+fn accumulate_first_match(
+    arena: &mut BddArena,
+    matched: &mut BddId,
+    permit: &mut BddId,
+    item_bdd: BddId,
+    is_permit: bool,
+) -> Result<(), BddLimitError> {
+    let eff = arena.diff(item_bdd, *matched)?;
+    if is_permit {
+        *permit = arena.or(*permit, eff)?;
+    }
+    *matched = arena.or(*matched, item_bdd)?;
+    Ok(())
+}
+
 fn compile_prefix_list_ip_bdd(
     arena: &mut BddArena,
     pl: &PrefixList,
@@ -1453,11 +1360,13 @@ fn compile_prefix_list_ip_bdd(
             continue;
         }
         let entry_bdd = crate::firewall::encode_ir_prefix(arena, entry.prefix, is_src)?;
-        let eff = arena.diff(entry_bdd, matched)?;
-        if entry.action == AclAction::Permit {
-            permit = arena.or(permit, eff)?;
-        }
-        matched = arena.or(matched, entry_bdd)?;
+        accumulate_first_match(
+            arena,
+            &mut matched,
+            &mut permit,
+            entry_bdd,
+            entry.action == AclAction::Permit,
+        )?;
     }
     Ok(permit)
 }
@@ -1487,15 +1396,10 @@ fn compile_nat_route_map_bdd(
         if !stmt.match_acls.is_empty() {
             let mut acl_disj = BddId::FALSE;
             for acl_name in &stmt.match_acls {
-                if is_v6 {
-                    if let Some(acl6) = config.ipv6_acls().and_then(|m| m.get(acl_name)) {
-                        let expanded = expand_ipv6_object_groups_cow(config, acl6);
-                        let compiled = compile_ipv6_acl_to_bdds(arena, &expanded)?;
-                        acl_disj = arena.or(acl_disj, compiled.permit_bdd)?;
-                    }
-                } else if let Some(acl) = config.ipv4_acls().and_then(|m| m.get(acl_name)) {
-                    let compiled = compile_acl_to_bdds_with_config(arena, config, acl)?;
-                    acl_disj = arena.or(acl_disj, compiled.permit_bdd)?;
+                if let Some(permit_bdd) =
+                    compile_named_acl_permit_bdd(arena, config, acl_name, is_v6)?
+                {
+                    acl_disj = arena.or(acl_disj, permit_bdd)?;
                 }
             }
             stmt_bdd = arena.and(stmt_bdd, acl_disj)?;
@@ -1520,11 +1424,13 @@ fn compile_nat_route_map_bdd(
                 arena.and(stmt_bdd, pl_disj)?
             };
         }
-        let eff = arena.diff(stmt_bdd, matched)?;
-        if stmt.action == RoutePolicyAction::Permit {
-            permit = arena.or(permit, eff)?;
-        }
-        matched = arena.or(matched, stmt_bdd)?;
+        accumulate_first_match(
+            arena,
+            &mut matched,
+            &mut permit,
+            stmt_bdd,
+            stmt.action == RoutePolicyAction::Permit,
+        )?;
     }
     Ok(permit)
 }
@@ -1643,11 +1549,12 @@ fn apply_reversible_inbound_dnat_concrete(
         });
         if nat_rule_matches_concrete(config, rule, iface, rev_flow) {
             let translated_ip = IpAddr::V4(cand_ip);
-            let mut rewritten = flow;
-            rewritten.dst_ip = translated_ip;
-            if let Some(mp) = rule.match_port {
-                rewritten.dst_port = mp;
-            }
+            let rewritten = crate::traceroute::rewrite_flow_nat_dir(
+                flow,
+                NatDirection::Destination,
+                translated_ip,
+                rule.match_port,
+            );
             return Some(NatTransformResult {
                 rule_name: rule.name.clone(),
                 direction: NatDirection::Destination,
@@ -1727,11 +1634,13 @@ fn encode_reversed_acl_bdd(
         rev_line.dst_ports.clone_from(&line.src_ports);
         rev_line.dscps.clone_from(&line.dscps);
         let line_bdd = crate::acl::encode_ipv4_acl_line(arena, &rev_line)?;
-        let eff = arena.diff(line_bdd, matched)?;
-        if line.action == AclAction::Permit {
-            permit = arena.or(permit, eff)?;
-        }
-        matched = arena.or(matched, line_bdd)?;
+        accumulate_first_match(
+            arena,
+            &mut matched,
+            &mut permit,
+            line_bdd,
+            line.action == AclAction::Permit,
+        )?;
     }
     Ok(permit)
 }
@@ -1804,11 +1713,13 @@ fn encode_reversible_route_map_bdd(
         if pl_denied {
             stmt_bdd = BddId::FALSE;
         }
-        let eff = arena.diff(stmt_bdd, rm_matched)?;
-        if stmt.action == RoutePolicyAction::Permit {
-            rm_permit = arena.or(rm_permit, eff)?;
-        }
-        rm_matched = arena.or(rm_matched, stmt_bdd)?;
+        accumulate_first_match(
+            arena,
+            &mut rm_matched,
+            &mut rm_permit,
+            stmt_bdd,
+            stmt.action == RoutePolicyAction::Permit,
+        )?;
     }
     Ok(rm_permit)
 }
@@ -1904,18 +1815,9 @@ fn compile_nat_rule_match_family<F: IpFamily>(
         acc = arena.and(acc, port_bdd)?;
     }
     if let Some(acl_name) = &rule.match_acl {
-        let permit_bdd = if F::IS_V6 {
-            let Some(acl6) = config.ipv6_acls().and_then(|m| m.get(acl_name)) else {
-                return Ok(BddId::FALSE);
-            };
-            let expanded = expand_ipv6_object_groups_cow(config, acl6);
-            compile_ipv6_acl_to_bdds(arena, &expanded)?.permit_bdd
-        } else {
-            let Some(acl) = config.ipv4_acls().and_then(|m| m.get(acl_name)) else {
-                return Ok(BddId::FALSE);
-            };
-            let expanded = expand_object_groups_cow(config, acl);
-            compile_acl_to_bdds(arena, &expanded)?.permit_bdd
+        let Some(permit_bdd) = compile_named_acl_permit_bdd(arena, config, acl_name, F::IS_V6)?
+        else {
+            return Ok(BddId::FALSE);
         };
         acc = arena.and(acc, permit_bdd)?;
     }
@@ -1952,13 +1854,6 @@ fn resolve_nat_target_ip_prefix(config: &NeutralConfig, rule: &NatRule) -> Optio
         }
     }
     None
-}
-
-fn resolve_nat_target_prefix(config: &NeutralConfig, rule: &NatRule) -> Option<IrIpv4Prefix> {
-    match resolve_nat_target_ip_prefix(config, rule) {
-        Some(IrIpPrefix::V4(p4)) => Some(p4),
-        _ => None,
-    }
 }
 
 fn translate_ip(orig: IpAddr, target: IrIpPrefix, kind: NatKind) -> IpAddr {

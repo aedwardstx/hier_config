@@ -9,13 +9,13 @@
 //!   `clsact`, `ingress`, `sfq`, `flower`/`u32`/`fw` -> `drop`, `mirred egress redirect dev`,
 //!   `nat`, `skbedit mark`, `police`, `flowid`/`classid`).
 
+use crate::frr_cumulus_codecs::{make_static_route, tok_after};
 use hier_config_ir::{
     AclAction, AclLine, DEFAULT_VRF, DeviceConfig, IpAccessList, IpPrefix, IpProtocol, Ipv4Prefix,
     Ipv6AccessList, Ipv6AclLine, Ipv6Prefix, LinuxMangleRule, LinuxPolicyRule, LinuxRuleAction,
     NatDirection, NatKind, NatRule, NetworkObjectGroup, NeutralConfig, NeutralInterface,
-    NeutralVrf, PlatformExtensionData, PortRange, StaticRoute, StaticRouteNextHop, StructureKind,
-    TcAction, TcClass, TcDirection, TcFilter, TcMatch, TcQdisc, TcQdiscKind, TcpFlags,
-    VendorExtension,
+    NeutralVrf, PlatformExtensionData, PortRange, StaticRouteNextHop, StructureKind, TcAction,
+    TcClass, TcDirection, TcFilter, TcMatch, TcQdisc, TcQdiscKind, TcpFlags, VendorExtension,
 };
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
@@ -379,18 +379,14 @@ fn parse_linux_network_config_with_family_into(
         match tokens.first().copied() {
             Some("ip") => parse_ip_command(&tokens[1..], line_no, &mut ctx)?,
             Some("tc") => parse_tc_command(&tokens[1..], line_no, &mut ctx)?,
-            Some("ipset") => {
+            Some(cmd @ ("ipset" | "create" | "add")) => {
+                let args = if cmd == "ipset" {
+                    &tokens[1..]
+                } else {
+                    &tokens
+                };
                 parse_ipset_command(
-                    &tokens[1..],
-                    &mut ipset_types,
-                    &mut ipset_families,
-                    line_no,
-                    ctx.model,
-                )?;
-            }
-            Some("create" | "add") => {
-                parse_ipset_command(
-                    &tokens,
+                    args,
                     &mut ipset_types,
                     &mut ipset_families,
                     line_no,
@@ -979,10 +975,8 @@ fn parse_ip_addr(
         .ok_or_else(|| err(line_no, "missing prefix in ip addr"))?;
     let prefix = parse_ip_or_prefix(prefix_str)
         .ok_or_else(|| err(line_no, format!("invalid prefix '{prefix_str}'")))?;
-    let dev = args
-        .windows(2)
-        .find_map(|w| (w[0] == "dev").then_some(w[1]))
-        .ok_or_else(|| err(line_no, "missing 'dev <iface>' in ip addr"))?;
+    let dev =
+        tok_after(args, "dev").ok_or_else(|| err(line_no, "missing 'dev <iface>' in ip addr"))?;
 
     let iface = ensure_interface(model, dev);
     if let Some(ns) = netns {
@@ -1103,18 +1097,10 @@ fn parse_ip_route(
         }
     };
 
-    model.routing.static_routes.push(StaticRoute {
-        vrf,
-        prefix,
-        next_hop,
-        admin_distance: metric,
-        tag: None,
-        track_id: None,
-        as_path: Vec::new(),
-        color: None,
-        color2: None,
-        no_resolve: false,
-    });
+    model
+        .routing
+        .static_routes
+        .push(make_static_route(vrf, prefix, next_hop, metric));
     Ok(())
 }
 
@@ -1407,30 +1393,27 @@ fn parse_iptables_target_option(
     Ok(())
 }
 
+fn parse_first_port(s: &str) -> Option<u16> {
+    s.split('-').next()?.parse::<u16>().ok()
+}
+
 fn split_ip_and_port(raw: &str) -> Option<(IpAddr, Option<u16>)> {
     if let Some(rest) = raw.strip_prefix('[')
         && let Some((v6_s, tail)) = rest.split_once(']')
     {
-        let ip = v6_s.parse::<Ipv6Addr>().ok()?;
-        let port = tail
-            .strip_prefix(':')
-            .and_then(|p| p.split('-').next())
-            .and_then(|p| p.parse::<u16>().ok());
-        return Some((IpAddr::V6(ip), port));
+        return Some((
+            IpAddr::V6(v6_s.parse().ok()?),
+            tail.strip_prefix(':').and_then(parse_first_port),
+        ));
     }
     if let Ok(ip) = raw.parse::<IpAddr>() {
         return Some((ip, None));
     }
-    if let Some((ip_part, port_part)) = raw.split_once(':')
-        && let Ok(v4) = ip_part.parse::<Ipv4Addr>()
-    {
-        let port = port_part
-            .split('-')
-            .next()
-            .and_then(|p| p.parse::<u16>().ok());
-        return Some((IpAddr::V4(v4), port));
-    }
-    None
+    let (ip_part, port_part) = raw.split_once(':')?;
+    Some((
+        IpAddr::V4(ip_part.parse().ok()?),
+        parse_first_port(port_part),
+    ))
 }
 
 fn apply_iptables_rule(
@@ -1495,25 +1478,8 @@ fn apply_iptables_rule(
                 IptablesFamily::V4 => "iptables",
                 IptablesFamily::V6 => "ip6tables",
             };
-            let protocol = rule.matcher.protocol.unwrap_or(IpProtocol::Any);
-            let (line_name, tcp_flags, tracked) = conntrack_acl_semantics(
-                &rule.conntrack_states,
-                rule.conntrack_module,
-                protocol,
-                ctx.model,
-            );
             let acl_name = format!("{acl_prefix}_{}", chain.to_ascii_lowercase());
-            let spec = FirewallAclSpec {
-                acl_name: &acl_name,
-                line_name,
-                action: act,
-                matcher: &rule.matcher,
-                tcp_flags,
-                tracked,
-                in_iface: rule.in_iface,
-                extra: &rule.extra,
-            };
-            push_firewall_acl(effective_family, &spec, ctx.model);
+            push_rule_acl(&acl_name, act, rule, &[effective_family], ctx.model);
         }
         _ => {}
     }
@@ -1715,24 +1681,14 @@ fn parse_nft_tokens(
                 } else {
                     IpProtocol::Udp
                 });
-                match cur.peek() {
-                    Some("dport") => {
-                        cur.next();
-                        parse_nft_port_list(
-                            &mut cur,
-                            &mut rule.matcher.dst_port,
-                            &mut rule.extra.extra_dst_ports,
-                        );
-                    }
-                    Some("sport") => {
-                        cur.next();
-                        parse_nft_port_list(
-                            &mut cur,
-                            &mut rule.matcher.src_port,
-                            &mut rule.extra.extra_src_ports,
-                        );
-                    }
-                    _ => {}
+                if let Some(dir @ ("dport" | "sport")) = cur.peek() {
+                    cur.next();
+                    let (primary, extra) = if dir == "dport" {
+                        (&mut rule.matcher.dst_port, &mut rule.extra.extra_dst_ports)
+                    } else {
+                        (&mut rule.matcher.src_port, &mut rule.extra.extra_src_ports)
+                    };
+                    parse_nft_port_list(&mut cur, primary, extra);
                 }
             }
             "icmp" => {
@@ -1820,24 +1776,21 @@ fn apply_nft_addr_token(val: &str, prefix: &mut Option<IpPrefix>, og: &mut Optio
 
 fn parse_nft_ip_expr(cur: &mut TokenCursor<'_>, rule: &mut ParsedFirewallRule) {
     match cur.peek() {
-        Some("saddr") => {
+        Some(dir @ ("saddr" | "daddr")) => {
             cur.next();
             if let Some(v) = cur.next() {
-                apply_nft_addr_token(
-                    v,
-                    &mut rule.matcher.src_prefix,
-                    &mut rule.extra.src_object_group,
-                );
-            }
-        }
-        Some("daddr") => {
-            cur.next();
-            if let Some(v) = cur.next() {
-                apply_nft_addr_token(
-                    v,
-                    &mut rule.matcher.dst_prefix,
-                    &mut rule.extra.dst_object_group,
-                );
+                let (pfx, og) = if dir == "saddr" {
+                    (
+                        &mut rule.matcher.src_prefix,
+                        &mut rule.extra.src_object_group,
+                    )
+                } else {
+                    (
+                        &mut rule.matcher.dst_prefix,
+                        &mut rule.extra.dst_object_group,
+                    )
+                };
+                apply_nft_addr_token(v, pfx, og);
             }
         }
         Some("protocol") => {
@@ -1887,13 +1840,6 @@ fn apply_nft_rule(
     } else if rule.masquerade {
         ctx.push_nat("nft", "masq", &rule, None);
     } else if let Some(action) = rule.verdict {
-        let protocol = rule.matcher.protocol.unwrap_or(IpProtocol::Any);
-        let (line_name, tcp_flags, tracked) = conntrack_acl_semantics(
-            &rule.conntrack_states,
-            rule.conntrack_module,
-            protocol,
-            ctx.model,
-        );
         let acl_name = format!("nft_{}", chain.to_ascii_lowercase());
         let has_v6_selector = rule.explicit_ip_family == Some(IptablesFamily::V6)
             || rule.matcher.src_prefix.is_some_and(IpPrefix::is_ipv6)
@@ -1907,22 +1853,14 @@ fn apply_nft_rule(
             || has_v6_selector
             || (table_family == Some("inet") && !has_v4_selector);
         let emit_v4 = table_family != Some("ip6") && (!has_v6_selector || has_v4_selector);
-        let spec = FirewallAclSpec {
-            acl_name: &acl_name,
-            line_name,
-            action,
-            matcher: &rule.matcher,
-            tcp_flags,
-            tracked,
-            in_iface: rule.in_iface,
-            extra: &rule.extra,
-        };
+        let mut fams = Vec::new();
         if emit_v4 {
-            push_firewall_acl(IptablesFamily::V4, &spec, ctx.model);
+            fams.push(IptablesFamily::V4);
         }
         if emit_v6 {
-            push_firewall_acl(IptablesFamily::V6, &spec, ctx.model);
+            fams.push(IptablesFamily::V6);
         }
+        push_rule_acl(&acl_name, action, rule, &fams, ctx.model);
     }
 }
 
@@ -2014,21 +1952,27 @@ fn parse_nft_json_rule(rule_obj: &Map<String, Value>, ctx: &mut LinuxCtx<'_>) {
             rule.verdict = Some(AclAction::Deny);
         } else if expr.get("masquerade").is_some() {
             rule.masquerade = true;
-        } else if let Some(dnat) = expr.get("dnat").and_then(Value::as_object) {
-            let (ip, port) = parse_nft_json_nat_target(dnat);
+        } else if let Some((obj, is_dnat)) = expr
+            .get("dnat")
+            .and_then(Value::as_object)
+            .map(|o| (o, true))
+            .or_else(|| {
+                expr.get("snat")
+                    .and_then(Value::as_object)
+                    .map(|o| (o, false))
+            })
+        {
+            let (ip, port) = parse_nft_json_nat_target(obj);
+            let (ip_slot, port_slot) = if is_dnat {
+                (&mut rule.to_dest, &mut rule.to_dest_port)
+            } else {
+                (&mut rule.to_src, &mut rule.to_src_port)
+            };
             if ip.is_some() {
-                rule.to_dest = ip;
+                *ip_slot = ip;
             }
             if port.is_some() {
-                rule.to_dest_port = port;
-            }
-        } else if let Some(snat) = expr.get("snat").and_then(Value::as_object) {
-            let (ip, port) = parse_nft_json_nat_target(snat);
-            if ip.is_some() {
-                rule.to_src = ip;
-            }
-            if port.is_some() {
-                rule.to_src_port = port;
+                *port_slot = port;
             }
         } else if let Some(mangle) = expr.get("mangle")
             && mangle.pointer("/key/meta/key").and_then(Value::as_str) == Some("mark")
@@ -2151,14 +2095,13 @@ fn parse_tc_command(
     line_no: usize,
     ctx: &mut LinuxCtx<'_>,
 ) -> Result<(), LinuxParseError> {
-    let Some(&subcmd) = tokens.first() else {
+    let [subcmd, "add" | "replace" | "change", args @ ..] = tokens else {
         return Ok(());
     };
-    let rest = &tokens[1..];
-    match subcmd {
-        "qdisc" => parse_tc_qdisc(rest, line_no, ctx),
-        "class" => parse_tc_class(rest, line_no, ctx),
-        "filter" => parse_tc_filter(rest, line_no, ctx),
+    match *subcmd {
+        "qdisc" => parse_tc_qdisc(args, line_no, ctx),
+        "class" => parse_tc_class(args, line_no, ctx),
+        "filter" => parse_tc_filter(args, line_no, ctx),
         _ => Ok(()),
     }
 }
@@ -2178,16 +2121,13 @@ fn parse_qdisc_kind(tok: &str) -> Option<TcQdiscKind> {
 }
 
 fn parse_tc_qdisc(
-    tokens: &[&str],
+    args: &[&str],
     line_no: usize,
     ctx: &mut LinuxCtx<'_>,
 ) -> Result<(), LinuxParseError> {
-    let Some(&"add" | &"replace" | &"change") = tokens.first() else {
-        return Ok(());
-    };
     let (mut interface, mut handle, mut parent, mut kind) = (None, String::new(), None, None);
     let (mut default_class, mut delay_ms, mut loss_pct_x100) = (None, None, None);
-    let mut cur = TokenCursor::new(&tokens[1..]);
+    let mut cur = TokenCursor::new(args);
     while let Some(tok) = cur.next() {
         match tok {
             "dev" => interface = cur.next_str(),
@@ -2227,16 +2167,13 @@ fn parse_tc_qdisc(
 }
 
 fn parse_tc_class(
-    tokens: &[&str],
+    args: &[&str],
     line_no: usize,
     ctx: &mut LinuxCtx<'_>,
 ) -> Result<(), LinuxParseError> {
-    let Some(&"add" | &"replace" | &"change") = tokens.first() else {
-        return Ok(());
-    };
     let (mut interface, mut parent, mut handle) = (None, None, None);
     let (mut rate_bps, mut ceil_bps, mut priority) = (None, None, None);
-    let mut cur = TokenCursor::new(&tokens[1..]);
+    let mut cur = TokenCursor::new(args);
     while let Some(tok) = cur.next() {
         match tok {
             "dev" => interface = cur.next_str(),
@@ -2272,16 +2209,13 @@ fn parse_tc_class(
 }
 
 fn parse_tc_filter(
-    tokens: &[&str],
+    args: &[&str],
     line_no: usize,
     ctx: &mut LinuxCtx<'_>,
 ) -> Result<(), LinuxParseError> {
-    let Some(&"add" | &"replace" | &"change") = tokens.first() else {
-        return Ok(());
-    };
     let (mut interface, mut direction, mut priority) = (None, TcDirection::Egress, 49152u32);
     let (mut matcher, mut actions, mut handle_val) = (TcMatch::default(), Vec::new(), None);
-    let mut cur = TokenCursor::new(&tokens[1..]);
+    let mut cur = TokenCursor::new(args);
     while let Some(tok) = cur.next() {
         match tok {
             "dev" => interface = cur.next_str(),
@@ -2494,7 +2428,39 @@ fn ensure_vrf(model: &mut NeutralConfig, name: &str) {
         model
             .vrfs
             .entry(name.to_string())
-            .or_insert_with(|| NeutralVrf::new(name));
+            .or_insert_with(|| NeutralVrf {
+                name: name.to_string(),
+                ..NeutralVrf::default()
+            });
+    }
+}
+
+fn push_rule_acl(
+    acl_name: &str,
+    action: AclAction,
+    rule: ParsedFirewallRule,
+    families: &[IptablesFamily],
+    model: &mut NeutralConfig,
+) {
+    let protocol = rule.matcher.protocol.unwrap_or(IpProtocol::Any);
+    let (line_name, tcp_flags, tracked) = conntrack_acl_semantics(
+        &rule.conntrack_states,
+        rule.conntrack_module,
+        protocol,
+        model,
+    );
+    let spec = FirewallAclSpec {
+        acl_name,
+        line_name,
+        action,
+        matcher: &rule.matcher,
+        tcp_flags,
+        tracked,
+        in_iface: rule.in_iface,
+        extra: &rule.extra,
+    };
+    for &fam in families {
+        push_firewall_acl(fam, &spec, model);
     }
 }
 

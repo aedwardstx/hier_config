@@ -18,14 +18,10 @@ use hier_config_ir::{
 };
 
 use crate::common::{
-    bdd_dst_port, bdd_dst_v4, bdd_proto, bdd_src_v4, dataplane_from_models, empty_acl_line,
-    insert_acl, insert_vrf, ip4, make_nat_rule, model_with_ifaces, static_ip, static_route,
-    tcp_flow_v4, v4_pfx,
+    bdd_and, bdd_dst_port, bdd_dst_v4, bdd_or, bdd_proto, bdd_src_v4, dataplane_from_models,
+    empty_acl_line, insert_acl, insert_vrf, ip4, make_nat_rule, model_with_ifaces, router_v4,
+    static_ip, static_route, tcp_flow_v4, v4_pfx, v4a,
 };
-
-const fn v4a(a: u8, b: u8, c: u8, d: u8) -> Ipv4Addr {
-    Ipv4Addr::new(a, b, c, d)
-}
 
 fn pbr_entry(seq: u32, acl: &str, nh: Option<IpAddr>, vrf: Option<&str>, drop: bool) -> PbrEntry {
     PbrEntry {
@@ -58,9 +54,7 @@ fn static_nat(
     )
 }
 
-// ---------------------------------------------------------------------------
 // 1. Nested & cyclic ACL object-groups: permit, deny, shadowing, dataplane
-// ---------------------------------------------------------------------------
 
 fn build_nested_object_group_config() -> NeutralConfig {
     let mut cfg = NeutralConfig::new();
@@ -158,30 +152,23 @@ fn nested_and_cyclic_object_group_acl_permit_deny_shadowing() {
     );
 }
 
-// ---------------------------------------------------------------------------
 // 2. Static & dynamic SNAT/DNAT concrete + symbolic equivalence
-// ---------------------------------------------------------------------------
 
 fn build_nat_dataplane() -> Dataplane {
-    let mut r_nat = model_with_ifaces(
+    let mut r_nat = router_v4(
         "r_nat",
-        &[("Gi0/0", "192.0.2.1/24"), ("Gi0/1", "198.51.100.1/30")],
+        "Gi0/0=192.0.2.1/24; Gi0/1=198.51.100.1/30",
+        &[("203.0.113.0/24", "198.51.100.2")],
     );
-    r_nat.routing.static_routes.push(static_ip(
-        DEFAULT_VRF,
-        "203.0.113.0/24",
-        Ipv4Addr::new(198, 51, 100, 2),
-    ));
-
     let mut nat_acl = empty_acl_line(AclAction::Permit);
     nat_acl.src_prefix = Some(v4_pfx("192.0.2.64/26"));
     insert_acl(&mut r_nat, "DYN_NAT_ACL", vec![nat_acl]);
     r_nat.security_mut().nat_pools.insert(
-        "PUB_POOL".to_string(),
+        "PUB_POOL".into(),
         NatPool {
-            name: "PUB_POOL".to_string(),
-            start_ip: Ipv4Addr::new(198, 51, 100, 10),
-            end_ip: Ipv4Addr::new(198, 51, 100, 20),
+            name: "PUB_POOL".into(),
+            start_ip: v4a(198, 51, 100, 10),
+            end_ip: v4a(198, 51, 100, 20),
             prefix_len: 24,
         },
     );
@@ -193,8 +180,8 @@ fn build_nat_dataplane() -> Dataplane {
         None,
         None,
     );
-    dyn_snat.match_acl = Some("DYN_NAT_ACL".to_string());
-    dyn_snat.pool_name = Some("PUB_POOL".to_string());
+    dyn_snat.match_acl = Some("DYN_NAT_ACL".into());
+    dyn_snat.pool_name = Some("PUB_POOL".into());
     dyn_snat.overload = true;
     r_nat.security_mut().nat_rules.extend([
         static_nat(
@@ -221,16 +208,13 @@ fn build_nat_dataplane() -> Dataplane {
         ),
     ]);
 
-    let mut r_dst = model_with_ifaces(
-        "r_dst",
-        &[("Gi0/0", "198.51.100.2/30"), ("Lo0", "203.0.113.100/32")],
-    );
+    let mut r_dst = router_v4("r_dst", "Gi0/0=198.51.100.2/30; Lo0=203.0.113.100/32", &[]);
     r_dst
         .interfaces
         .get_mut("Gi0/0")
         .expect("Gi0/0")
         .security_mut()
-        .ingress_ipv4_acl = Some("ALLOW_NATTED".to_string());
+        .ingress_ipv4_acl = Some("ALLOW_NATTED".into());
     let allow_lines = ["198.51.100.50/32", "198.51.100.142/32", "198.51.100.10/32"]
         .into_iter()
         .map(|s| {
@@ -240,7 +224,6 @@ fn build_nat_dataplane() -> Dataplane {
         })
         .collect();
     insert_acl(&mut r_dst, "ALLOW_NATTED", allow_lines);
-
     dataplane_from_models([("r_nat", r_nat), ("r_dst", r_dst)])
 }
 
@@ -329,39 +312,24 @@ fn static_and_dynamic_snat_dnat_symbolic_reachability_equivalence() {
     }
 }
 
-// ---------------------------------------------------------------------------
 // 3. Ingress PBR next-hop / VRF steering / drop / fallback overriding FIB
-// ---------------------------------------------------------------------------
 
 fn build_pbr_dataplane() -> Dataplane {
-    let mut r1 = model_with_ifaces(
-        "r1",
-        &[
-            ("Gi0/0", "192.0.2.1/24"),
-            ("Gi0/1", "198.51.100.1/30"),
-            ("Gi0/2", "198.51.100.5/30"),
-            ("Gi0/3", "198.51.100.9/30"),
-        ],
-    );
+    let r1_ifs =
+        "Gi0/0=192.0.2.1/24; Gi0/1=198.51.100.1/30; Gi0/2=198.51.100.5/30; Gi0/3=198.51.100.9/30";
+    let mut r1 = router_v4("r1", r1_ifs, &[("203.0.113.50/32", "198.51.100.2")]);
     insert_vrf(&mut r1, "ALT_VRF");
     r1.interfaces
         .get_mut("Gi0/0")
         .expect("Gi0/0")
         .security_mut()
-        .pbr_policy = Some("PBR_POLICY".to_string());
-    r1.interfaces.get_mut("Gi0/3").expect("Gi0/3").l3_mut().vrf = Some("ALT_VRF".to_string());
-    r1.routing.static_routes.extend([
-        static_ip(
-            DEFAULT_VRF,
-            "203.0.113.50/32",
-            Ipv4Addr::new(198, 51, 100, 2),
-        ),
-        static_ip(
-            "ALT_VRF",
-            "203.0.113.50/32",
-            Ipv4Addr::new(198, 51, 100, 10),
-        ),
-    ]);
+        .pbr_policy = Some("PBR_POLICY".into());
+    r1.interfaces.get_mut("Gi0/3").expect("Gi0/3").l3_mut().vrf = Some("ALT_VRF".into());
+    r1.routing.static_routes.push(static_ip(
+        "ALT_VRF",
+        "203.0.113.50/32",
+        v4a(198, 51, 100, 10),
+    ));
 
     for (name, port) in [
         ("MATCH_HTTP", 80),
@@ -374,11 +342,10 @@ fn build_pbr_dataplane() -> Dataplane {
         line.dst_ports = vec![IrPortRange::single(port)];
         insert_acl(&mut r1, name, vec![line]);
     }
-
     r1.overlays_mut().pbr_policies.insert(
-        "PBR_POLICY".to_string(),
+        "PBR_POLICY".into(),
         PbrPolicy {
-            name: "PBR_POLICY".to_string(),
+            name: "PBR_POLICY".into(),
             entries: vec![
                 pbr_entry(10, "MATCH_HTTP", Some(ip4(198, 51, 100, 6)), None, false),
                 pbr_entry(20, "MATCH_TELNET", None, None, true),
@@ -400,20 +367,17 @@ fn build_pbr_dataplane() -> Dataplane {
         .get_mut("Gi0/0")
         .expect("Gi0/0")
         .security_mut()
-        .ingress_ipv4_acl = Some("DENY_ALL".to_string());
+        .ingress_ipv4_acl = Some("DENY_ALL".into());
     insert_acl(
         &mut r_fib,
         "DENY_ALL",
         vec![empty_acl_line(AclAction::Deny)],
     );
 
-    let mut r_pbr = model_with_ifaces(
+    let mut r_pbr = router_v4(
         "r_pbr",
-        &[
-            ("Gi0/0", "198.51.100.6/30"),
-            ("Gi0/1", "198.51.100.10/30"),
-            ("Lo0", "203.0.113.50/32"),
-        ],
+        "Gi0/0=198.51.100.6/30; Gi0/1=198.51.100.10/30; Lo0=203.0.113.50/32",
+        &[],
     );
     insert_vrf(&mut r_pbr, "ALT_VRF");
     r_pbr
@@ -421,15 +385,14 @@ fn build_pbr_dataplane() -> Dataplane {
         .get_mut("Gi0/1")
         .expect("Gi0/1")
         .l3_mut()
-        .vrf = Some("ALT_VRF".to_string());
+        .vrf = Some("ALT_VRF".into());
     r_pbr.routing.static_routes.push(static_route(
         "ALT_VRF",
         "203.0.113.50/32",
         StaticRouteNextHop::NextVrf {
-            vrf: DEFAULT_VRF.to_string(),
+            vrf: DEFAULT_VRF.into(),
         },
     ));
-
     dataplane_from_models([("r1", r1), ("r_fib", r_fib), ("r_pbr", r_pbr)])
 }
 
@@ -458,22 +421,24 @@ fn pbr_next_hop_vrf_drop_and_fallback_concrete_symbolic_equivalence() {
     let mut arena = BddArena::new();
     let dst_bdd = bdd_dst_v4(&mut arena, "203.0.113.50/32");
     let tcp_bdd = bdd_proto(&mut arena, 6);
-    let query = arena.and(dst_bdd, tcp_bdd).expect("and");
+    let query = bdd_and(&mut arena, dst_bdd, tcp_bdd);
 
     let res = SymbolicReachabilityEngine::new(&dp)
         .reachability(&mut arena, &start, query)
         .expect("sym");
-    let p80 = bdd_dst_port(&mut arena, 80);
-    let p443 = bdd_dst_port(&mut arena, 443);
-    let p23 = bdd_dst_port(&mut arena, 23);
-    let p80_or_443 = arena.or(p80, p443).expect("or");
+    let (p80, p443, p23) = (
+        bdd_dst_port(&mut arena, 80),
+        bdd_dst_port(&mut arena, 443),
+        bdd_dst_port(&mut arena, 23),
+    );
+    let p80_or_443 = bdd_or(&mut arena, p80, p443);
     assert_eq!(
         res.bdd_for(FlowDisposition::Accepted),
-        arena.and(query, p80_or_443).expect("and")
+        bdd_and(&mut arena, query, p80_or_443)
     );
     assert_eq!(
         res.bdd_for(FlowDisposition::NullRouted),
-        arena.and(query, p23).expect("and")
+        bdd_and(&mut arena, query, p23)
     );
 
     for (disp, witness) in res.witnesses(&arena) {

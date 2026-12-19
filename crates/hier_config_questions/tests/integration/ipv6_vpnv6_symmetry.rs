@@ -28,7 +28,20 @@ use hier_config_questions::{
 };
 use hier_config_topology::NetworkSnapshot;
 
-use crate::common::ipv6_line;
+use crate::common::{add_v4, ipv6_line, row_str, snap_from_models, static_route_ip};
+
+fn v6_tcp_flow(src: &str, dst: &str, src_port: u16, dst_port: u16) -> Flow {
+    Flow {
+        src_ip: IpAddr::V6(src.parse().expect("v6")),
+        dst_ip: IpAddr::V6(dst.parse().expect("v6")),
+        ip_protocol: 6,
+        src_port,
+        dst_port,
+        icmp_type: 0,
+        icmp_code: 0,
+        tcp_flags: TcpFlags::NONE,
+    }
+}
 
 fn v6_line(
     action: AclAction,
@@ -101,7 +114,7 @@ fn ipv6_acl_object_groups_shadowing_search_and_unknowns_symmetry() {
         },
     );
 
-    let snap = NetworkSnapshot::new().with_device("r1", NeutralDeviceConfig::from_model(cfg));
+    let snap = snap_from_models([("r1", cfg)]);
 
     // 1. UnknownsLedger flags unresolved FQDN referenced by IPv6 ACL
     let ledger = UnknownsLedger::for_snapshot(&snap);
@@ -114,21 +127,17 @@ fn ipv6_acl_object_groups_shadowing_search_and_unknowns_symmetry() {
     );
 
     // 2. TestFiltersQuestion expands IPv6 object-groups
-    let flow = Flow {
-        src_ip: IpAddr::V6("2001:db8:10:1::5".parse().expect("v6")),
-        dst_ip: IpAddr::V6("2001:db8:20::1".parse().expect("v6")),
-        ip_protocol: 6,
-        src_port: 50000,
-        dst_port: 443,
-        icmp_type: 0,
-        icmp_code: 0,
-        tcp_flags: TcpFlags::NONE,
-    };
-    let tf = TestFiltersQuestion::new(flow).execute(&snap);
+    let tf = TestFiltersQuestion::new(v6_tcp_flow(
+        "2001:db8:10:1::5",
+        "2001:db8:20::1",
+        50000,
+        443,
+    ))
+    .execute(&snap);
     assert_eq!(tf.len(), 1);
     assert_eq!(
         tf.row_at(0)
-            .and_then(|r| r.get("action").and_then(|v| v.as_str().map(str::to_owned)))
+            .and_then(|r| row_str(&r, "action").map(str::to_owned))
             .as_deref(),
         Some("permit")
     );
@@ -236,22 +245,12 @@ fn ipv6_pbr_concrete_and_symbolic_and_nat66_symbolic_symmetry() {
         },
     );
 
-    let snap = NetworkSnapshot::new().with_device("r1", NeutralDeviceConfig::from_model(cfg));
+    let snap = snap_from_models([("r1", cfg)]);
     let dp = Dataplane::from_snapshot(&snap);
 
-    let v6_flow = Flow {
-        src_ip: IpAddr::V6("2001:db8:a::10".parse().expect("v6")),
-        dst_ip: IpAddr::V6("2001:db8:ff::1".parse().expect("v6")),
-        ip_protocol: 6,
-        src_port: 40000,
-        dst_port: 443,
-        icmp_type: 0,
-        icmp_code: 0,
-        tcp_flags: TcpFlags::NONE,
-    };
-    let concrete = eval_concrete_pbr(&dp, "r1", "default", "Ethernet0", v6_flow);
+    let v6_flow = v6_tcp_flow("2001:db8:a::10", "2001:db8:ff::1", 40000, 443);
     assert_eq!(
-        concrete,
+        eval_concrete_pbr(&dp, "r1", "default", "Ethernet0", v6_flow),
         Some(ResolvedPbrAction::NextVrf("ALT".to_string()))
     );
 
@@ -289,26 +288,24 @@ fn ipv6_route_policy_acl_and_vpnv6_evpn_type5_export_symmetry() {
         name: "EXPORT_V6".to_string(),
         statements: vec![stmt],
     };
-    let mut ctx_ok = RoutePolicyContext::new("2001:db8:100:1::/64".parse().expect("v6"));
-    assert!(evaluate_route_policy_with_all_acls(
-        &pol,
-        &mut ctx_ok,
-        &cfg.policy.prefix_lists,
-        &cfg.policy.community_lists,
-        &cfg.policy.as_path_lists,
-        cfg.ipv4_acls_or_empty(),
-        cfg.ipv6_acls_or_empty(),
-    ));
-    let mut ctx_deny = RoutePolicyContext::new("2001:db8:200:1::/64".parse().expect("v6"));
-    assert!(!evaluate_route_policy_with_all_acls(
-        &pol,
-        &mut ctx_deny,
-        &cfg.policy.prefix_lists,
-        &cfg.policy.community_lists,
-        &cfg.policy.as_path_lists,
-        cfg.ipv4_acls_or_empty(),
-        cfg.ipv6_acls_or_empty(),
-    ));
+    for (pfx, expected) in [
+        ("2001:db8:100:1::/64", true),
+        ("2001:db8:200:1::/64", false),
+    ] {
+        let mut ctx = RoutePolicyContext::new(pfx.parse().expect("v6"));
+        assert_eq!(
+            evaluate_route_policy_with_all_acls(
+                &pol,
+                &mut ctx,
+                &cfg.policy.prefix_lists,
+                &cfg.policy.community_lists,
+                &cfg.policy.as_path_lists,
+                cfg.ipv4_acls_or_empty(),
+                cfg.ipv6_acls_or_empty(),
+            ),
+            expected
+        );
+    }
 
     // 2. VPNv6 EVPN Type-5 export via BgpIpv6UnicastConfig
     let make_pe = |lo_ip: &str, link_ip: &str, peer_ip: &str, tenant_v6: &str| {
@@ -322,18 +319,8 @@ fn ipv6_route_policy_acl_and_vpnv6_evpn_type5_export_symmetry() {
         vrf.export_route_targets.insert("65000:100".to_string());
         m.vrfs.insert(vrf.name.clone(), vrf);
 
-        let mut lo0 = NeutralInterface::new("Loopback0");
-        lo0.l3_mut()
-            .ipv4_addresses
-            .push(format!("{lo_ip}/32").parse().expect("v4"));
-        m.interfaces.insert(lo0.name.clone(), lo0);
-
-        let mut eth0 = NeutralInterface::new("Ethernet0");
-        eth0.l3_mut()
-            .ipv4_addresses
-            .push(format!("{link_ip}/30").parse().expect("v4"));
-        m.interfaces.insert(eth0.name.clone(), eth0);
-
+        add_v4(&mut m, "Loopback0", &format!("{lo_ip}/32"));
+        add_v4(&mut m, "Ethernet0", &format!("{link_ip}/30"));
         let mut eth1 = NeutralInterface::new("Ethernet1");
         eth1.l3_mut().vrf = Some("TENANT_A".to_string());
         eth1.l3_mut()
@@ -342,26 +329,14 @@ fn ipv6_route_policy_acl_and_vpnv6_evpn_type5_export_symmetry() {
         m.interfaces.insert(eth1.name.clone(), eth1);
 
         // Underlay static route to remote VTEP
-        m.routing.static_routes.push(hier_config_ir::StaticRoute {
-            vrf: "default".to_string(),
-            prefix: format!("{peer_ip}/32").parse().expect("v4"),
-            next_hop: hier_config_ir::StaticRouteNextHop::Ip {
-                address: if link_ip.ends_with(".1") {
-                    "192.0.2.2"
-                } else {
-                    "192.0.2.1"
-                }
-                .parse()
-                .expect("ip"),
-            },
-            admin_distance: Some(1),
-            tag: None,
-            track_id: None,
-            as_path: Vec::new(),
-            color: None,
-            color2: None,
-            no_resolve: false,
-        });
+        let nh = if link_ip.ends_with(".1") {
+            "192.0.2.2"
+        } else {
+            "192.0.2.1"
+        };
+        let mut sr = static_route_ip("default", &format!("{peer_ip}/32"), nh);
+        sr.admin_distance = Some(1);
+        m.routing.static_routes.push(sr);
 
         let mut vrf_bgp = BgpProcess::new(65000);
         vrf_bgp.vrf = "TENANT_A".to_string();
@@ -407,14 +382,11 @@ fn ipv6_route_policy_acl_and_vpnv6_evpn_type5_export_symmetry() {
         .with_vrfs(vec!["TENANT_A".to_string()])
         .execute(&dp);
 
-    let learned_v6_evpn = (0..routes.len())
-        .filter_map(|i| routes.row_at(i))
-        .any(|row| {
-            row.get("network").and_then(|v| v.as_str()) == Some("2001:db8:2::/64")
-                && row.get("protocol").and_then(|v| v.as_str()) == Some("evpn_type5")
-        });
     assert!(
-        learned_v6_evpn,
+        (0..routes.len())
+            .filter_map(|i| routes.row_at(i))
+            .any(|row| row_str(&row, "network") == Some("2001:db8:2::/64")
+                && row_str(&row, "protocol") == Some("evpn_type5")),
         "pe1 TENANT_A must learn pe2's 2001:db8:2::/64 via EVPN Type-5 (VPNv6)"
     );
 

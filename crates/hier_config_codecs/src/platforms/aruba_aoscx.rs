@@ -416,6 +416,34 @@ fn lower_aoscx_vlan_stanza(
     }
 }
 
+fn lower_leaf_stanza(
+    tree: &Tree,
+    node_id: NodeId,
+    consumed: &mut ConsumedNodes,
+    mut on_leaf: impl FnMut(&str) -> bool,
+) -> bool {
+    let children: Vec<NodeId> = tree.arena[node_id].children.iter().collect();
+    if children.is_empty() {
+        consumed.mark(node_id);
+        return true;
+    }
+    let mut all_consumed = true;
+    for cid in children {
+        let Some(child) = tree.get(cid) else {
+            continue;
+        };
+        if child.is_leaf() && on_leaf(child.text.trim()) {
+            consumed.mark(cid);
+        } else {
+            all_consumed = false;
+        }
+    }
+    if all_consumed {
+        consumed.mark(node_id);
+    }
+    all_consumed
+}
+
 fn lower_aoscx_vsx_stanza(
     tree: &Tree,
     node_id: NodeId,
@@ -432,48 +460,25 @@ fn lower_aoscx_vsx_stanza(
     if mlag.domain_id.is_empty() {
         mlag.domain_id = "vsx".to_string();
     }
-
-    let children: Vec<NodeId> = tree.arena[node_id].children.iter().collect();
-    if children.is_empty() {
-        consumed.mark(node_id);
-        return;
-    }
-
-    let mut all_consumed = true;
-    for cid in children {
-        let Some(child) = tree.get(cid) else {
-            continue;
-        };
-        if !child.is_leaf() {
-            all_consumed = false;
-            continue;
-        }
-        let text = child.text.trim();
+    lower_leaf_stanza(tree, node_id, consumed, |text| {
         if let Some(link) = text.strip_prefix("inter-switch-link ").map(str::trim)
             && !link.is_empty()
         {
             mlag.peer_link = Some(link.to_string());
-            consumed.mark(cid);
-        } else if let Some(rest) = text.strip_prefix("keepalive peer ") {
-            let tokens: Vec<&str> = rest.split_whitespace().collect();
-            if tokens.len() == 1
-                && let Ok(ip) = tokens[0].parse::<IpAddr>()
-            {
-                mlag.peer_address = Some(ip);
-                consumed.mark(cid);
-            } else {
-                all_consumed = false;
-            }
+            true
+        } else if let Some(rest) = text.strip_prefix("keepalive peer ")
+            && let [ip_s] = rest.split_whitespace().collect::<Vec<_>>().as_slice()
+            && let Ok(ip) = ip_s.parse::<IpAddr>()
+        {
+            mlag.peer_address = Some(ip);
+            true
         } else if text == "vsx-sync" || text.starts_with("vsx-sync ") {
             mlag.domain_id = text.to_string();
-            consumed.mark(cid);
+            true
         } else {
-            all_consumed = false;
+            false
         }
-    }
-    if all_consumed {
-        consumed.mark(node_id);
-    }
+    });
 }
 
 fn lower_aoscx_stp_global_line(text: &str, model: &mut NeutralConfig) -> bool {
@@ -838,32 +843,22 @@ fn lower_aoscx_interface_l3_leaf(
     }
     if let Some(rest) = text.strip_prefix("apply access-list ip ") {
         let toks: Vec<&str> = rest.split_whitespace().collect();
-        if let [acl, dir] = toks.as_slice() {
-            match *dir {
-                "in" => {
-                    iface.security_mut().ingress_ipv4_acl = Some((*acl).to_string());
-                    ios_family::push_ref(
-                        refs,
-                        StructureKind::Ipv4Acl,
-                        *acl,
-                        format!("interface {iface_name} ingress_ipv4_acl"),
-                        text,
-                    );
-                    return true;
-                }
-                "out" => {
-                    iface.security_mut().egress_ipv4_acl = Some((*acl).to_string());
-                    ios_family::push_ref(
-                        refs,
-                        StructureKind::Ipv4Acl,
-                        *acl,
-                        format!("interface {iface_name} egress_ipv4_acl"),
-                        text,
-                    );
-                    return true;
-                }
-                _ => {}
-            }
+        if let [acl, dir @ ("in" | "out")] = toks.as_slice() {
+            let ctx = if *dir == "in" {
+                iface.security_mut().ingress_ipv4_acl = Some((*acl).to_string());
+                "ingress_ipv4_acl"
+            } else {
+                iface.security_mut().egress_ipv4_acl = Some((*acl).to_string());
+                "egress_ipv4_acl"
+            };
+            ios_family::push_ref(
+                refs,
+                StructureKind::Ipv4Acl,
+                *acl,
+                format!("interface {iface_name} {ctx}"),
+                text,
+            );
+            return true;
         }
     }
     false
@@ -954,28 +949,19 @@ fn lower_aoscx_interface_l2_leaf(
 }
 
 fn lower_aoscx_interface_stp_leaf(text: &str, iface: &mut NeutralInterface) -> bool {
-    if text == "spanning-tree admin-edge" {
-        iface
+    if matches!(
+        text,
+        "spanning-tree admin-edge" | "spanning-tree bpdu-guard" | "spanning-tree root-guard"
+    ) {
+        let stp = iface
             .protocols_mut()
             .stp
-            .get_or_insert_with(StpInterfaceConfig::default)
-            .portfast = true;
-        return true;
-    }
-    if text == "spanning-tree bpdu-guard" {
-        iface
-            .protocols_mut()
-            .stp
-            .get_or_insert_with(StpInterfaceConfig::default)
-            .bpdu_guard = true;
-        return true;
-    }
-    if text == "spanning-tree root-guard" {
-        iface
-            .protocols_mut()
-            .stp
-            .get_or_insert_with(StpInterfaceConfig::default)
-            .root_guard = true;
+            .get_or_insert_with(StpInterfaceConfig::default);
+        match text {
+            "spanning-tree admin-edge" => stp.portfast = true,
+            "spanning-tree bpdu-guard" => stp.bpdu_guard = true,
+            _ => stp.root_guard = true,
+        }
         return true;
     }
     lower_stp_interface_line(text, iface)
@@ -999,39 +985,21 @@ fn lower_aoscx_vrf_stanza(
             name,
             ..NeutralVrf::default()
         });
-
-    let children: Vec<NodeId> = tree.arena[node_id].children.iter().collect();
-    if children.is_empty() {
-        consumed.mark(node_id);
-        return;
-    }
-    let mut all_consumed = true;
-    for cid in children {
-        let Some(child) = tree.get(cid) else {
-            continue;
-        };
-        if !child.is_leaf() {
-            all_consumed = false;
-            continue;
-        }
-        let text = child.text.trim();
+    lower_leaf_stanza(tree, node_id, consumed, |text| {
         if let Some(desc) = text.strip_prefix("description ").map(str::trim)
             && !desc.is_empty()
         {
             vrf.description = Some(desc.to_string());
-            consumed.mark(cid);
+            true
         } else if let Some(rd) = text.strip_prefix("rd ").map(str::trim)
             && !rd.is_empty()
         {
             vrf.route_distinguisher = Some(rd.to_string());
-            consumed.mark(cid);
+            true
         } else {
-            all_consumed = false;
+            false
         }
-    }
-    if all_consumed {
-        consumed.mark(node_id);
-    }
+    });
 }
 
 fn lower_aoscx_static_route(text: &str, model: &mut NeutralConfig) -> bool {
@@ -1155,30 +1123,9 @@ fn lower_aoscx_bgp_af_ipv4(
     refs: &mut Vec<StructureRef>,
     consumed: &mut ConsumedNodes,
 ) -> bool {
-    let children: Vec<NodeId> = tree.arena[af_id].children.iter().collect();
-    if children.is_empty() {
-        consumed.mark(af_id);
-        return true;
-    }
-    let mut all_consumed = true;
-    for cid in children {
-        let Some(child) = tree.get(cid) else {
-            continue;
-        };
-        if !child.is_leaf() {
-            all_consumed = false;
-            continue;
-        }
-        if lower_aoscx_bgp_leaf(child.text.trim(), bgp, refs) {
-            consumed.mark(cid);
-        } else {
-            all_consumed = false;
-        }
-    }
-    if all_consumed {
-        consumed.mark(af_id);
-    }
-    all_consumed
+    lower_leaf_stanza(tree, af_id, consumed, |text| {
+        lower_aoscx_bgp_leaf(text, bgp, refs)
+    })
 }
 
 fn lower_aoscx_bgp_leaf(text: &str, bgp: &mut BgpProcess, refs: &mut Vec<StructureRef>) -> bool {

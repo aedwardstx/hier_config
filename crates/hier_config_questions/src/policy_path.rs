@@ -247,12 +247,7 @@ impl PolicyPathReport {
             "epistemic_verdict": Str,
         };
 
-        let cut_set_val = AnswerValue::List(
-            self.minimal_enforcement_cut_set
-                .iter()
-                .map(|s| AnswerValue::from(s.as_str()))
-                .collect(),
-        );
+        let cut_set_val = crate::dsl::str_list(self.minimal_enforcement_cut_set.iter().cloned());
         let verdict_str = self.epistemic_verdict.as_str();
 
         let mut rows = Vec::new();
@@ -284,58 +279,70 @@ impl PolicyPathReport {
     ) {
         for (path_idx, path) in paths.iter().enumerate() {
             let disp = disposition_name(path.disposition);
-            if path.hops.is_empty() {
-                rows.push(answer_row! {
-                    "direction" => direction, "path_index" => path_idx,
-                    "hop_index" => 0usize, "disposition" => disp, "device" => "",
-                    "vrf" => "", "ingress_interface" => AnswerValue::Null,
-                    "egress_interface" => AnswerValue::Null,
-                    "ingress_zone" => AnswerValue::Null,
-                    "egress_zone" => AnswerValue::Null,
-                    "pre_nat_src" => path.initial_flow.format_src(),
-                    "pre_nat_dst" => path.initial_flow.format_dst(),
-                    "post_nat_src" => path.final_flow.format_src(),
-                    "post_nat_dst" => path.final_flow.format_dst(),
-                    "nat_applied" => false, "matched_policy" => AnswerValue::Null,
-                    "policy_action" => AnswerValue::Null,
-                    "is_enforcement_point" => false,
-                    "asymmetric_return_risk" => self.asymmetric_return_risk,
-                    "minimal_enforcement_cut_set" => cut_set_val.clone(),
-                    "epistemic_verdict" => verdict_str,
-                });
-                continue;
-            }
-
-            for (hop_idx, hop) in path.hops.iter().enumerate() {
+            let mut push_row = |hop_idx: usize,
+                                device: &str,
+                                vrf: &str,
+                                in_if: Option<&str>,
+                                out_if: Option<&str>,
+                                in_z: Option<&str>,
+                                out_z: Option<&str>,
+                                pre: &PolicyFlowTuple,
+                                post: &PolicyFlowTuple,
+                                nat_applied: bool,
+                                matched_policy: Option<&str>,
+                                policy_action: Option<&str>,
+                                is_ep: bool| {
                 rows.push(answer_row! {
                     "direction" => direction, "path_index" => path_idx,
                     "hop_index" => hop_idx, "disposition" => disp,
-                    "device" => hop.device.clone(), "vrf" => hop.vrf.clone(),
-                    "ingress_interface" => opt_str_val(hop.ingress_interface.as_deref()),
-                    "egress_interface" => opt_str_val(hop.egress_interface.as_deref()),
-                    "ingress_zone" => opt_str_val(hop.ingress_zone.as_deref()),
-                    "egress_zone" => opt_str_val(hop.egress_zone.as_deref()),
-                    "pre_nat_src" => hop.pre_nat_flow.format_src(),
-                    "pre_nat_dst" => hop.pre_nat_flow.format_dst(),
-                    "post_nat_src" => hop.post_nat_flow.format_src(),
-                    "post_nat_dst" => hop.post_nat_flow.format_dst(),
-                    "nat_applied" => hop.nat_applied(),
-                    "matched_policy" => opt_str_val(hop.matched_policy.as_deref()),
-                    "policy_action" => opt_str_val(hop.policy_action.map(PolicyHopAction::as_str)),
-                    "is_enforcement_point" => hop.is_enforcement_point,
+                    "device" => device, "vrf" => vrf,
+                    "ingress_interface" => in_if, "egress_interface" => out_if,
+                    "ingress_zone" => in_z, "egress_zone" => out_z,
+                    "pre_nat_src" => pre.format_src(), "pre_nat_dst" => pre.format_dst(),
+                    "post_nat_src" => post.format_src(), "post_nat_dst" => post.format_dst(),
+                    "nat_applied" => nat_applied, "matched_policy" => matched_policy,
+                    "policy_action" => policy_action, "is_enforcement_point" => is_ep,
                     "asymmetric_return_risk" => self.asymmetric_return_risk,
                     "minimal_enforcement_cut_set" => cut_set_val.clone(),
                     "epistemic_verdict" => verdict_str,
                 });
+            };
+            if path.hops.is_empty() {
+                push_row(
+                    0,
+                    "",
+                    "",
+                    None,
+                    None,
+                    None,
+                    None,
+                    &path.initial_flow,
+                    &path.final_flow,
+                    false,
+                    None,
+                    None,
+                    false,
+                );
+                continue;
+            }
+            for (hop_idx, hop) in path.hops.iter().enumerate() {
+                push_row(
+                    hop_idx,
+                    &hop.device,
+                    &hop.vrf,
+                    hop.ingress_interface.as_deref(),
+                    hop.egress_interface.as_deref(),
+                    hop.ingress_zone.as_deref(),
+                    hop.egress_zone.as_deref(),
+                    &hop.pre_nat_flow,
+                    &hop.post_nat_flow,
+                    hop.nat_applied(),
+                    hop.matched_policy.as_deref(),
+                    hop.policy_action.map(PolicyHopAction::as_str),
+                    hop.is_enforcement_point,
+                );
             }
         }
-    }
-}
-
-fn opt_str_val(s: Option<&str>) -> AnswerValue {
-    match s {
-        Some(v) => AnswerValue::from(v),
-        None => AnswerValue::Null,
     }
 }
 
@@ -790,52 +797,39 @@ fn apply_nat_to_tuple(
     translated_ip: IpAddr,
     sessions: &FirewallSessionTable,
 ) {
-    if let Some(orig_rule_name) = rule_name.strip_prefix("reverse_nat:") {
-        let rev_entry = sessions.nat_entries().iter().find(|e| {
-            e.node == node
-                && e.rule_name == orig_rule_name
-                && e.translated_ip == original_ip
-                && e.original_ip == translated_ip
-        });
-        match direction {
-            NatDirection::Source => {
-                tuple.src_ip = translated_ip;
-                if let Some(entry) = rev_entry
-                    && matches!(tuple.ip_protocol, 6 | 17)
-                {
-                    tuple.src_port = entry.original_port;
-                }
-            }
-            NatDirection::Destination => {
-                tuple.dst_ip = translated_ip;
-                if let Some(entry) = rev_entry
-                    && matches!(tuple.ip_protocol, 6 | 17)
-                {
-                    tuple.dst_port = entry.original_port;
-                }
-            }
-        }
-        return;
-    }
-
-    let fwd_entry = sessions.nat_entries().iter().find(|e| {
-        e.node == node
-            && e.rule_name == rule_name
-            && e.forward_direction == direction
-            && e.original_ip == original_ip
-            && e.translated_ip == translated_ip
-    });
+    let new_port = if let Some(orig_rule_name) = rule_name.strip_prefix("reverse_nat:") {
+        matches!(tuple.ip_protocol, 6 | 17)
+            .then(|| {
+                sessions.nat_entries().iter().find_map(|e| {
+                    (e.node == node
+                        && e.rule_name == orig_rule_name
+                        && e.translated_ip == original_ip
+                        && e.original_ip == translated_ip)
+                        .then_some(e.original_port)
+                })
+            })
+            .flatten()
+    } else {
+        sessions.nat_entries().iter().find_map(|e| {
+            (e.node == node
+                && e.rule_name == rule_name
+                && e.forward_direction == direction
+                && e.original_ip == original_ip
+                && e.translated_ip == translated_ip)
+                .then_some(e.translated_port)
+        })
+    };
     match direction {
         NatDirection::Source => {
             tuple.src_ip = translated_ip;
-            if let Some(entry) = fwd_entry {
-                tuple.src_port = entry.translated_port;
+            if let Some(p) = new_port {
+                tuple.src_port = p;
             }
         }
         NatDirection::Destination => {
             tuple.dst_ip = translated_ip;
-            if let Some(entry) = fwd_entry {
-                tuple.dst_port = entry.translated_port;
+            if let Some(p) = new_port {
+                tuple.dst_port = p;
             }
         }
     }

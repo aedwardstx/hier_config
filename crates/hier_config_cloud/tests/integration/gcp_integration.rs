@@ -1,11 +1,10 @@
 //! End-to-end integration tests for GCP VPC lowering in `hier_config_cloud`.
 
-use crate::common::{assert_tcp_cases, gcp_dataplane, ip4, onprem_bgp_host_snapshot};
-use hier_config_cloud::{load_gcp_json_into_snapshot, parse_gcp_snapshot_json};
-use hier_config_dataplane::{
-    BddArena, Dataplane, FlowDisposition, HeaderSpace, StartLocation, SymbolicReachabilityEngine,
-    TracerouteEngine,
+use crate::common::{
+    assert_tcp_cases, gcp_dataplane, ip4, onprem_bgp_host_snapshot, sym_tcp_reachability,
 };
+use hier_config_cloud::{load_gcp_json_into_snapshot, parse_gcp_snapshot_json};
+use hier_config_dataplane::{BddArena, Dataplane, FlowDisposition, HeaderSpace, TracerouteEngine};
 use hier_config_ir::primitives::{IpPrefix, Ipv4Prefix};
 
 #[test]
@@ -36,35 +35,31 @@ fn gcp_firewalls_priority_tags_egress_and_implied_deny() {
         &[
             (
                 "vm-web",
-                ip4(10, 10, 0, 10),
-                ip4(10, 20, 0, 10),
+                "10.10.0.10",
+                "10.20.0.10",
                 5432,
                 FlowDisposition::Accepted,
-                "web -> db:5432",
             ),
             (
                 "vm-bastion",
-                ip4(10, 10, 0, 20),
-                ip4(10, 20, 0, 10),
+                "10.10.0.20",
+                "10.20.0.10",
                 5432,
                 FlowDisposition::DeniedOut,
-                "bastion -> db:5432 implied deny",
             ),
             (
                 "vm-web",
-                ip4(10, 10, 0, 10),
-                ip4(10, 20, 0, 10),
+                "10.10.0.10",
+                "10.20.0.10",
                 22,
                 FlowDisposition::DeniedOut,
-                "web -> db:22 priority-100 deny",
             ),
             (
                 "vm-web",
-                ip4(10, 10, 0, 10),
-                ip4(10, 20, 0, 10),
+                "10.10.0.10",
+                "10.20.0.10",
                 23,
                 FlowDisposition::DeniedIn,
-                "web -> db:23 egress deny",
             ),
         ],
     );
@@ -93,32 +88,18 @@ fn gcp_vpc_peering_exchanges_subnets_custom_routes_and_is_non_transitive() {
 
     let (snap, dp) = gcp_dataplane(gcp_json);
     let engine = TracerouteEngine::new(&dp);
+    let acc = FlowDisposition::Accepted;
     assert_tcp_cases(
         &engine,
         &[
+            ("vm-a", "10.1.0.10", "10.2.0.10", 443, acc),
+            ("vm-b", "10.2.0.10", "10.3.0.10", 443, acc),
             (
                 "vm-a",
-                ip4(10, 1, 0, 10),
-                ip4(10, 2, 0, 10),
-                443,
-                FlowDisposition::Accepted,
-                "A <-> B",
-            ),
-            (
-                "vm-b",
-                ip4(10, 2, 0, 10),
-                ip4(10, 3, 0, 10),
-                443,
-                FlowDisposition::Accepted,
-                "B <-> C",
-            ),
-            (
-                "vm-a",
-                ip4(10, 1, 0, 10),
-                ip4(10, 3, 0, 10),
+                "10.1.0.10",
+                "10.3.0.10",
                 443,
                 FlowDisposition::NoRoute,
-                "A -> C non-transitive",
             ),
         ],
     );
@@ -152,17 +133,11 @@ fn gcp_cloud_router_bgp_hybrid_onprem_nat_vpn_and_forwarding_rule() {
     }"#;
 
     let mut snap = onprem_bgp_host_snapshot(
-        "onprem-edge",
-        65_001,
+        ("onprem-edge", 65_001),
         "169.254.10.2/30",
-        ip4(169, 254, 10, 2),
-        ip4(169, 254, 10, 1),
-        64_512,
+        ("169.254.10.1", 64_512),
         "172.16.10.1/24",
-        "172.16.10.0/24",
-        "onprem-app",
-        "172.16.10.50/24",
-        ip4(172, 16, 10, 1),
+        ("onprem-app", "172.16.10.50/24"),
     );
     load_gcp_json_into_snapshot(&mut snap, gcp_json).expect("load gcp");
 
@@ -183,25 +158,12 @@ fn gcp_cloud_router_bgp_hybrid_onprem_nat_vpn_and_forwarding_rule() {
 
     let dp = Dataplane::from_snapshot(&snap);
     let engine = TracerouteEngine::new(&dp);
+    let acc = FlowDisposition::Accepted;
     assert_tcp_cases(
         &engine,
         &[
-            (
-                "vm-gke-node",
-                ip4(10, 50, 0, 10),
-                ip4(172, 16, 10, 50),
-                443,
-                FlowDisposition::Accepted,
-                "gcp -> onprem",
-            ),
-            (
-                "onprem-app",
-                ip4(172, 16, 10, 50),
-                ip4(10, 50, 0, 10),
-                8080,
-                FlowDisposition::Accepted,
-                "onprem -> gcp",
-            ),
+            ("vm-gke-node", "10.50.0.10", "172.16.10.50", 443, acc),
+            ("onprem-app", "172.16.10.50", "10.50.0.10", 8080, acc),
         ],
     );
 }
@@ -225,33 +187,16 @@ fn gcp_symbolic_robdd_reachability_and_invalid_json() {
 
     let (_snap, dp) = gcp_dataplane(gcp_json);
     let mut bdd = BddArena::new();
-    let b_src = HeaderSpace::encode_src_prefix(
+    let disps = sym_tcp_reachability(
+        &dp,
         &mut bdd,
-        hier_config_dataplane::IpPrefix::V4(
-            hier_config_dataplane::Ipv4Prefix::new(ip4(10, 70, 1, 10), 32).expect("src prefix"),
-        ),
-    )
-    .expect("enc src");
-    let b_dst = HeaderSpace::encode_dst_prefix(
-        &mut bdd,
-        hier_config_dataplane::IpPrefix::V4(
-            hier_config_dataplane::Ipv4Prefix::new(ip4(10, 70, 2, 10), 32).expect("dst prefix"),
-        ),
-    )
-    .expect("enc dst");
-    let b_proto = HeaderSpace::encode_ip_protocol(&mut bdd, 6).expect("enc proto");
-    let h1 = bdd.and(b_src, b_dst).expect("and");
-    let header = bdd.and(h1, b_proto).expect("and");
-
-    let sym = SymbolicReachabilityEngine::new(&dp)
-        .reachability(
-            &mut bdd,
-            &StartLocation::node_vrf("vm-1", "default"),
-            header,
-        )
-        .expect("symbolic reachability");
-    let accepted = sym
-        .dispositions()
+        "vm-1",
+        Some(ip4(10, 70, 1, 10)),
+        ip4(10, 70, 2, 10),
+        None,
+        false,
+    );
+    let accepted = disps
         .get(&FlowDisposition::Accepted)
         .copied()
         .expect("expected Accepted disposition for vm-1 -> vm-2:443");

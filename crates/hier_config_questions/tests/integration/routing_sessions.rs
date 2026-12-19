@@ -9,7 +9,7 @@ use hier_config_questions::{
 };
 use hier_config_topology::NetworkSnapshot;
 
-use crate::common::parse_device;
+use crate::common::{parse_device, row_str, svec};
 
 #[test]
 #[allow(clippy::too_many_lines)]
@@ -21,37 +21,17 @@ fn bgp_session_compatibility_detects_unique_match_no_remote_as_and_mismatches() 
     //   - 10.0.15.2 -> missing remote-as (only description configured) -> NO_REMOTE_AS
     //   - 10.0.16.2 -> shutdown neighbor -> INCOMPATIBLE
     //   - 192.0.2.99 -> nonexistent peer IP -> INCOMPATIBLE
-    let r1 = "\
-hostname r1
-interface Ethernet1
- no switchport
- ip address 10.0.12.1/30
-interface Ethernet2
- no switchport
- ip address 10.0.13.1/30
-interface Ethernet3
- no switchport
- ip address 10.0.14.1/30
-interface Ethernet4
- no switchport
- ip address 10.0.15.1/30
-interface Ethernet5
- no switchport
- ip address 10.0.16.1/30
-router bgp 65001
- router-id 10.0.0.1
- neighbor 10.0.12.2 remote-as 65002
- neighbor 10.0.12.2 password 0 SharedKey
- neighbor 10.0.13.2 remote-as 65003
- neighbor 10.0.13.2 password 0 OnlyOnR1
- neighbor 10.0.14.2 remote-as 65999
- neighbor 10.0.15.2 description IncompletePeer
- neighbor 10.0.16.2 remote-as 65006
- neighbor 10.0.16.2 shutdown
- neighbor 192.0.2.99 remote-as 65099
-";
+    let mut r1 = String::from("hostname r1\n");
+    for (idx, oct) in [(1, 12), (2, 13), (3, 14), (4, 15), (5, 16)] {
+        r1.push_str(&format!(
+            "interface Ethernet{idx}\n no switchport\n ip address 10.0.{oct}.1/30\n"
+        ));
+    }
+    r1.push_str(
+        "router bgp 65001\n router-id 10.0.0.1\n neighbor 10.0.12.2 remote-as 65002\n neighbor 10.0.12.2 password 0 SharedKey\n neighbor 10.0.13.2 remote-as 65003\n neighbor 10.0.13.2 password 0 OnlyOnR1\n neighbor 10.0.14.2 remote-as 65999\n neighbor 10.0.15.2 description IncompletePeer\n neighbor 10.0.16.2 remote-as 65006\n neighbor 10.0.16.2 shutdown\n neighbor 192.0.2.99 remote-as 65099\n",
+    );
 
-    let mut snap = NetworkSnapshot::new().with_device("r1", parse_device(Platform::AristaEos, r1));
+    let mut snap = NetworkSnapshot::new().with_device("r1", parse_device(Platform::AristaEos, &r1));
     for (idx, oct, asn, pw) in [
         (
             2u8,
@@ -210,48 +190,32 @@ interface Ethernet1
 
     let dp = Dataplane::from_snapshot(&snap);
     let table = OspfSessionCompatibilityQuestion::new()
-        .with_nodes(vec!["r1".to_string()])
+        .with_nodes(svec(&["r1"]))
         .execute(&dp);
 
     assert_eq!(table.question(), "ospf_session_compatibility");
     assert_eq!(table.len(), 4);
 
-    let status_for = |iface: &str| -> String {
-        table
+    for (iface, expected) in [
+        ("GigabitEthernet0/0", OspfSessionStatus::UniqueMatch),
+        ("GigabitEthernet0/1", OspfSessionStatus::AreaMismatch),
+        ("GigabitEthernet0/2", OspfSessionStatus::Incompatible),
+        ("Loopback0", OspfSessionStatus::Passive),
+    ] {
+        let actual = table
             .rows()
             .iter()
-            .find(|r| r.get("interface").and_then(|v| v.as_str()) == Some(iface))
-            .and_then(|r| r.get("status").and_then(|v| v.as_str()))
-            .expect("iface row present")
-            .to_string()
-    };
-
-    assert_eq!(
-        status_for("GigabitEthernet0/0"),
-        OspfSessionStatus::UniqueMatch.as_str()
-    );
-    assert_eq!(
-        status_for("GigabitEthernet0/1"),
-        OspfSessionStatus::AreaMismatch.as_str()
-    );
-    assert_eq!(
-        status_for("GigabitEthernet0/2"),
-        OspfSessionStatus::Incompatible.as_str()
-    );
-    assert_eq!(status_for("Loopback0"), OspfSessionStatus::Passive.as_str());
+            .find(|r| row_str(r, "interface") == Some(iface))
+            .and_then(|r| row_str(r, "status"));
+        assert_eq!(actual, Some(expected.as_str()), "{iface}");
+    }
 
     // RoutesQuestion should report the OSPF-learned 10.255.0.2/32 route on r1.
     let routes_table = RoutesQuestion::new()
-        .with_nodes(vec!["r1".to_string()])
+        .with_nodes(svec(&["r1"]))
         .with_protocols(vec![RouteProtocol::Ospf])
         .execute(&dp);
-    assert!(
-        routes_table
-            .rows()
-            .iter()
-            .any(
-                |r| r.get("network").and_then(|v| v.as_str()) == Some("10.255.0.2/32")
-                    && r.get("protocol").and_then(|v| v.as_str()) == Some("ospf")
-            )
-    );
+    assert!(routes_table.rows().iter().any(|r| {
+        row_str(r, "network") == Some("10.255.0.2/32") && row_str(r, "protocol") == Some("ospf")
+    }));
 }

@@ -3,8 +3,8 @@
 //! differential parity for Cisco NX-OS and Cisco IOS-XR.
 
 use crate::common::{
-    ALL_PLATFORMS, assert_config_view_base_parity, assert_default_gw_parity,
-    assert_lossless_roundtrip as assert_lossless_same_vendor_roundtrip,
+    ALL_PLATFORMS, assert_all, assert_config_view_base_parity, assert_default_gw_parity,
+    assert_eqs, assert_lossless_roundtrip as assert_lossless_same_vendor_roundtrip,
     assert_next_vrf_static_route_unsupported, assert_zero_residual, ipv4_acl, ipv6_acl, lower_raw,
     render_and_relower, repo_root, v4_pfx,
 };
@@ -124,54 +124,33 @@ fn assert_tier1_translation_pair(src_platform: Platform, dst_platform: Platform)
 }
 
 fn assert_tier1_model_preserved(expected: &NeutralConfig, actual: &NeutralConfig) {
-    assert_eq!(actual.system.hostname, expected.system.hostname);
-    assert_eq!(actual.vlans(), expected.vlans());
-    assert_eq!(
-        actual.vrfs.keys().collect::<Vec<_>>(),
-        expected.vrfs.keys().collect::<Vec<_>>()
-    );
-    assert_eq!(
-        actual.vrfs["TENANT"].description,
-        expected.vrfs["TENANT"].description
-    );
-    assert_eq!(
-        actual.vrfs["TENANT"].route_distinguisher,
-        expected.vrfs["TENANT"].route_distinguisher
-    );
-    assert_eq!(
-        actual.routing.static_routes.len(),
-        expected.routing.static_routes.len()
-    );
     let acl = ipv4_acl(actual, "EDGE_IN");
-    assert_eq!(acl.lines.len(), 2);
-    assert_eq!(
-        (
-            acl.lines[0].action,
-            acl.lines[0].protocol,
-            acl.lines[0].log,
-            acl.lines[1].action
-        ),
-        (AclAction::Permit, IpProtocol::Tcp, true, AclAction::Deny)
+    assert_eqs!(
+        actual.system.hostname => expected.system.hostname,
+        actual.vlans() => expected.vlans(),
+        actual.vrfs.keys().collect::<Vec<_>>() => expected.vrfs.keys().collect::<Vec<_>>(),
+        actual.vrfs["TENANT"].description => expected.vrfs["TENANT"].description,
+        actual.vrfs["TENANT"].route_distinguisher => expected.vrfs["TENANT"].route_distinguisher,
+        actual.routing.static_routes.len() => expected.routing.static_routes.len(),
+        acl.lines.len() => 2,
+        (acl.lines[0].action, acl.lines[0].protocol, acl.lines[0].log, acl.lines[1].action)
+            => (AclAction::Permit, IpProtocol::Tcp, true, AclAction::Deny),
     );
-    assert!(
+    assert_all!(
         actual
             .interfaces
             .values()
-            .any(|i| i.vrf() == Some("TENANT"))
-    );
-    assert!(
+            .any(|i| i.vrf() == Some("TENANT")),
         actual
             .interfaces
             .values()
-            .any(|i| i.ipv4_addresses() == [v4_pfx("192.0.2.1/30")])
-    );
-    assert!(
+            .any(|i| i.ipv4_addresses() == [v4_pfx("192.0.2.1/30")]),
         actual
             .interfaces
             .values()
-            .any(|i| i.ingress_ipv4_acl() == Some("EDGE_IN"))
+            .any(|i| i.ingress_ipv4_acl() == Some("EDGE_IN")),
+        actual.interfaces.values().any(|i| !i.is_enabled()),
     );
-    assert!(actual.interfaces.values().any(|i| !i.is_enabled()));
 }
 
 // 2. Exhaustive 14-platform codec registration & lossless round-trip matrix
@@ -371,32 +350,26 @@ ntp server 10.0.0.1
 #[test]
 fn exhaustive_all_14_platforms_registered_and_lossless_roundtrip() {
     assert_eq!(ALL_PLATFORMS.len(), 14);
-
     for platform in ALL_PLATFORMS {
         assert!(
             codec_for_platform(platform).is_some(),
-            "missing codec for {platform:?}"
+            "missing codec {platform:?}"
         );
-        let raw = sample_mixed_config_for_platform(platform);
-        let lowered = assert_lossless_same_vendor_roundtrip(platform, raw);
-        assert!(
+        let lowered = assert_lossless_same_vendor_roundtrip(
+            platform,
+            sample_mixed_config_for_platform(platform),
+        );
+        assert_all!(
             lowered.neutral.system.hostname.is_some(),
-            "hostname should be lowered for {platform:?}"
-        );
-        assert!(
             !lowered.neutral.interfaces.is_empty(),
-            "interfaces should be lowered for {platform:?}"
-        );
-        assert!(
             !lowered.residual.is_empty(),
-            "mixed sample config should retain residual commands for {platform:?}"
         );
     }
 }
 
 #[test]
 fn integration_fixtures_lossless_roundtrip_across_platforms() {
-    let fixture_cases = [
+    for (platform, filename) in [
         (Platform::CiscoNxos, "nxos_running.conf"),
         (Platform::CiscoXr, "iosxr_running.conf"),
         (Platform::Vyos, "vyos_running.conf"),
@@ -405,18 +378,17 @@ fn integration_fixtures_lossless_roundtrip_across_platforms() {
         (Platform::HpComware5, "comware5_running.conf"),
         (Platform::HpProcurve, "procurve_running.conf"),
         (Platform::RuckusFastiron, "fastiron_l3_running.conf"),
-    ];
-
-    for (platform, filename) in fixture_cases {
+    ] {
         let path = repo_root()
             .join("tests/integration/fixtures")
             .join(filename);
-        let raw = std::fs::read_to_string(&path)
-            .unwrap_or_else(|e| panic!("failed to read {filename}: {e}"));
-        let lowered = assert_lossless_same_vendor_roundtrip(platform, &raw);
+        let raw = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{filename}: {e}"));
         assert!(
-            lowered.neutral.system.hostname.is_some(),
-            "expected hostname from {filename}"
+            assert_lossless_same_vendor_roundtrip(platform, &raw)
+                .neutral
+                .system
+                .hostname
+                .is_some()
         );
     }
 }
@@ -492,27 +464,19 @@ ipv6 route ::/0 Eth1/1
 ";
     let lowered = assert_lossless_same_vendor_roundtrip(Platform::CiscoNxos, raw);
     let m = &lowered.neutral;
-    assert_eq!(m.vlans().expect("vlans").len(), 2);
     assert!(!m.vlans().unwrap()[&20].is_active());
-    assert_eq!(
-        m.vrfs["CUST_A"].route_distinguisher.as_deref(),
-        Some("65001:100")
+    assert_eqs!(
+        m.vlans().expect("vlans").len() => 2,
+        m.vrfs["CUST_A"].route_distinguisher.as_deref() => Some("65001:100"),
+        m.interfaces["Ethernet1/1"].mtu => Some(9216),
+        m.interfaces["Ethernet1/1"].ipv4_addresses().len() => 2,
+        m.interfaces["Ethernet1/2"].bundle_id() => Some("port-channel1"),
+        m.interfaces["port-channel1"].allowed_vlans().map(|v| v.iter().collect::<BTreeSet<_>>())
+            => Some(BTreeSet::from([10, 20, 30, 31, 32])),
+        ipv4_acl(m, "IN_V4").lines.len() => 5,
+        ipv6_acl(m, "IN_V6").lines.len() => 2,
+        m.routing.static_routes.len() => 6,
     );
-    assert_eq!(m.interfaces["Ethernet1/1"].mtu, Some(9216));
-    assert_eq!(m.interfaces["Ethernet1/1"].ipv4_addresses().len(), 2);
-    assert_eq!(
-        m.interfaces["Ethernet1/2"].bundle_id(),
-        Some("port-channel1")
-    );
-    assert_eq!(
-        m.interfaces["port-channel1"]
-            .allowed_vlans()
-            .map(|v| v.iter().collect::<BTreeSet<_>>()),
-        Some(BTreeSet::from([10, 20, 30, 31, 32]))
-    );
-    assert_eq!(ipv4_acl(m, "IN_V4").lines.len(), 5);
-    assert_eq!(ipv6_acl(m, "IN_V6").lines.len(), 2);
-    assert_eq!(m.routing.static_routes.len(), 6);
 }
 
 #[test]
@@ -579,28 +543,16 @@ router static
 ";
     let lowered = assert_lossless_same_vendor_roundtrip(Platform::CiscoXr, raw);
     let m = &lowered.neutral;
-    assert_eq!(
-        m.vrfs["TENANT_A"].description.as_deref(),
-        Some("Tenant A VRF")
-    );
-    assert_eq!(
-        m.interfaces["GigabitEthernet0/0/0/0"]
-            .ipv4_addresses()
-            .len(),
-        2
-    );
-    assert_eq!(
-        m.interfaces["GigabitEthernet0/0/0/1.100"].native_vlan(),
-        Some(100)
-    );
-    assert_eq!(
-        m.interfaces["TenGigE0/0/0/2"].bundle_id(),
-        Some("Bundle-Ether10")
-    );
     assert!(!m.interfaces["Bundle-Ether10"].is_enabled());
-    assert_eq!(m.routing.static_routes.len(), 6);
-    assert_eq!(ipv4_acl(m, "EDGE_V4").lines.len(), 5);
-    assert_eq!(ipv6_acl(m, "EDGE_V6").lines.len(), 2);
+    assert_eqs!(
+        m.vrfs["TENANT_A"].description.as_deref() => Some("Tenant A VRF"),
+        m.interfaces["GigabitEthernet0/0/0/0"].ipv4_addresses().len() => 2,
+        m.interfaces["GigabitEthernet0/0/0/1.100"].native_vlan() => Some(100),
+        m.interfaces["TenGigE0/0/0/2"].bundle_id() => Some("Bundle-Ether10"),
+        m.routing.static_routes.len() => 6,
+        ipv4_acl(m, "EDGE_V4").lines.len() => 5,
+        ipv6_acl(m, "EDGE_V6").lines.len() => 2,
+    );
 }
 
 #[test]
@@ -707,21 +659,19 @@ config router static6
 end
 ";
     let lowered = assert_lossless_same_vendor_roundtrip(Platform::FortinetFortios, raw);
-    assert_eq!(
-        lowered.neutral.system.hostname.as_deref(),
-        Some("fg-edge-01")
-    );
-    assert_eq!(lowered.neutral.interfaces["wan1"].vrf(), Some("root"));
-    assert_eq!(lowered.neutral.interfaces["wan1"].mtu, Some(1500));
-    assert!(!lowered.neutral.interfaces["lan2"].is_enabled());
-    assert_eq!(lowered.neutral.routing.static_routes.len(), 5);
-    assert!(
-        lowered
-            .neutral
-            .routing
+    let m = &lowered.neutral;
+    assert_all!(
+        !m.interfaces["lan2"].is_enabled(),
+        m.routing
             .static_routes
             .iter()
-            .any(|r| r.next_hop == StaticRouteNextHop::Discard)
+            .any(|r| r.next_hop == StaticRouteNextHop::Discard),
+    );
+    assert_eqs!(
+        m.system.hostname.as_deref() => Some("fg-edge-01"),
+        m.interfaces["wan1"].vrf() => Some("root"),
+        m.interfaces["wan1"].mtu => Some(1500),
+        m.routing.static_routes.len() => 5,
     );
 }
 
@@ -780,17 +730,10 @@ ip route 0.0.0.0/0 172.16.1.254
 
     assert_config_view_base_parity(&lowered.neutral, &view);
     assert_default_gw_parity(&lowered.neutral, &view, Ipv4Addr::new(172, 16, 1, 254));
-    assert_eq!(
-        lowered.neutral.interfaces["Ethernet1/1"].switchport_mode(),
-        Some(SwitchportMode::Routed)
-    );
-    assert_eq!(
-        lowered.neutral.interfaces["Ethernet1/2"].switchport_mode(),
-        Some(SwitchportMode::Access)
-    );
-    assert_eq!(
-        lowered.neutral.interfaces["port-channel10"].switchport_mode(),
-        Some(SwitchportMode::Trunk)
+    assert_eqs!(
+        lowered.neutral.interfaces["Ethernet1/1"].switchport_mode() => Some(SwitchportMode::Routed),
+        lowered.neutral.interfaces["Ethernet1/2"].switchport_mode() => Some(SwitchportMode::Access),
+        lowered.neutral.interfaces["port-channel10"].switchport_mode() => Some(SwitchportMode::Trunk),
     );
 }
 

@@ -15,11 +15,12 @@ use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv4Addr};
 
 use crate::mpls_codecs::ensure_iface as ensure_interface;
+use crate::ospf_vrf_codecs::ensure_ospf_area;
 use hier_config_ir::evpn::{MlagDomain, VxlanVniConfig};
 use hier_config_ir::primitives::{IpPrefix, Ipv4Prefix, Ipv6Prefix};
 use hier_config_ir::routing::{
     BgpAggregate, BgpNeighbor, BgpPeerGroup, BgpProcess, CommunityList, CommunityListEntry,
-    OspfArea, OspfNetwork, OspfProcess, parse_ospf_area,
+    OspfNetwork, OspfProcess, parse_ospf_area,
 };
 use hier_config_ir::schema::{
     AclAction, DEFAULT_VRF, NeutralConfig, NeutralVlan, NeutralVrf, RoutePolicy, RoutePolicyAction,
@@ -322,14 +323,6 @@ pub(crate) const fn make_static_route(
     }
 }
 
-fn ensure_ospf_area(proc: &mut OspfProcess, area: u32) {
-    proc.areas.entry(area).or_insert(OspfArea {
-        id: area,
-        stub: false,
-        nssa: false,
-    });
-}
-
 #[allow(clippy::cognitive_complexity, clippy::too_many_lines)]
 fn parse_cumulus_nclu(input: &str) -> NeutralConfig {
     let mut model = NeutralConfig::new();
@@ -497,38 +490,83 @@ fn parse_cumulus_nclu(input: &str) -> NeutralConfig {
     model
 }
 
+pub(crate) fn tok_after<'a>(toks: &[&'a str], key: &str) -> Option<&'a str> {
+    toks.windows(2).find(|w| w[0] == key).map(|w| w[1])
+}
+
+pub(crate) fn push_unique<T: PartialEq>(out: &mut Vec<T>, val: T) {
+    if !out.contains(&val) {
+        out.push(val);
+    }
+}
+
+pub(crate) fn parse_host_or_cidr(raw: &str) -> Option<Ipv4Prefix> {
+    let trimmed = raw.trim();
+    if trimmed.contains('/') {
+        trimmed.parse::<Ipv4Prefix>().ok()
+    } else {
+        Ipv4Prefix::new(trimmed.parse::<Ipv4Addr>().ok()?, 32).ok()
+    }
+}
+
+fn ensure_peer_group<'a>(proc: &'a mut BgpProcess, name: &str) -> &'a mut BgpPeerGroup {
+    proc.peer_groups
+        .entry(name.to_string())
+        .or_insert_with(|| BgpPeerGroup::new(name))
+}
+
+fn ensure_neighbor(proc: &mut BgpProcess, ip: IpAddr) -> &mut BgpNeighbor {
+    proc.neighbors
+        .entry(ip)
+        .or_insert_with(|| BgpNeighbor::new(ip))
+}
+
+fn apply_common_iface_attr(ifname: &str, key: &str, val: &str, model: &mut NeutralConfig) -> bool {
+    let val = val.trim();
+    match key {
+        "description" | "alias" if !val.is_empty() => {
+            ensure_interface(model, ifname).set_description(val);
+        }
+        "mtu" => {
+            if let Ok(mtu) = val.parse::<u32>() {
+                ensure_interface(model, ifname).mtu = Some(mtu);
+            }
+        }
+        "link-speed" | "speed" => {
+            if let Ok(mbps) = val.parse::<u64>() {
+                ensure_interface(model, ifname).bandwidth_kbps = Some(mbps.saturating_mul(1_000));
+            }
+        }
+        "bandwidth" => {
+            if let Ok(kbps) = val.parse::<u64>() {
+                ensure_interface(model, ifname).bandwidth_kbps = Some(kbps);
+            }
+        }
+        "vrf" if !val.is_empty() => {
+            ensure_vrf(model, val);
+            ensure_interface(model, ifname).l3_mut().vrf = Some(val.to_string());
+        }
+        _ => return false,
+    }
+    true
+}
+
 fn apply_nclu_interface_attrs(ifname: &str, attrs: &[&str], model: &mut NeutralConfig) {
     ensure_interface(model, ifname);
     match attrs {
         ["ip", "address", cidr, ..] => add_iface_ip(model, ifname, cidr),
-        ["vrf", vrf, ..] => {
-            ensure_vrf(model, vrf);
-            ensure_interface(model, ifname).l3_mut().vrf = Some((*vrf).to_string());
+        [
+            k @ ("vrf" | "mtu" | "link-speed" | "speed" | "bandwidth"),
+            v,
+            ..,
+        ] => {
+            apply_common_iface_attr(ifname, k, v, model);
         }
-        ["mtu", mtu_s, ..] => {
-            if let Ok(mtu) = mtu_s.parse::<u32>() {
-                ensure_interface(model, ifname).mtu = Some(mtu);
-            }
+        [k @ ("alias" | "description"), rest @ ..] if !rest.is_empty() => {
+            apply_common_iface_attr(ifname, k, &rest.join(" "), model);
         }
-        ["link-speed" | "speed", mbps_s, ..] => {
-            if let Ok(mbps) = mbps_s.parse::<u64>() {
-                ensure_interface(model, ifname).bandwidth_kbps = Some(mbps.saturating_mul(1_000));
-            }
-        }
-        ["bandwidth", kbps_s, ..] => {
-            if let Ok(kbps) = kbps_s.parse::<u64>() {
-                ensure_interface(model, ifname).bandwidth_kbps = Some(kbps);
-            }
-        }
-        ["alias" | "description", rest @ ..] if !rest.is_empty() => {
-            ensure_interface(model, ifname).set_description(rest.join(" "));
-        }
-        ["clag", rest @ ..] => {
-            apply_nclu_clag_attrs(ifname, rest, model);
-        }
-        ["evpn", "mh", rest @ ..] => {
-            apply_evpn_mh_attrs(ifname, rest, model);
-        }
+        ["clag", rest @ ..] => apply_nclu_clag_attrs(ifname, rest, model),
+        ["evpn", "mh", rest @ ..] => apply_evpn_mh_attrs(ifname, rest, model),
         ["bond", "lacp-bypass-allow", ..] | ["bond-lacp-bypass-allow", ..] => {
             push_ref(
                 model,
@@ -537,11 +575,8 @@ fn apply_nclu_interface_attrs(ifname: &str, attrs: &[&str], model: &mut NeutralC
                 "bond-lacp-bypass-allow".to_string(),
             );
         }
-        ["pim", rest @ ..] => {
-            record_interface_multicast_ref(ifname, "pim", rest, model);
-        }
-        ["igmp", rest @ ..] => {
-            record_interface_multicast_ref(ifname, "igmp", rest, model);
+        [proto @ ("pim" | "igmp"), rest @ ..] => {
+            record_interface_multicast_ref(ifname, proto, rest, model);
         }
         _ => {}
     }
@@ -644,10 +679,7 @@ fn parse_nclu_bgp(toks: &[&str], model: &mut NeutralConfig) {
                 ensure_interface(model, target);
                 if rest.len() >= 5 && rest[3] == "peer-group" {
                     let pg_name = rest[4];
-                    ensure_bgp_vrf(model, vrf, 0)
-                        .peer_groups
-                        .entry(pg_name.to_string())
-                        .or_insert_with(|| BgpPeerGroup::new(pg_name));
+                    ensure_peer_group(ensure_bgp_vrf(model, vrf, 0), pg_name);
                     push_ref(
                         model,
                         StructureKind::Interface,
@@ -806,10 +838,7 @@ fn parse_frr_conf_into(input: &str, model: &mut NeutralConfig) {
                 }
             } else if trimmed.starts_with("router ospf") {
                 let ospf_toks: Vec<&str> = trimmed.split_whitespace().collect();
-                let ospf_vrf = ospf_toks
-                    .windows(2)
-                    .find(|w| w[0] == "vrf")
-                    .map_or(DEFAULT_VRF, |w| w[1]);
+                let ospf_vrf = tok_after(&ospf_toks, "vrf").unwrap_or(DEFAULT_VRF);
                 section = Section::Ospf(ensure_ospf_vrf(model, ospf_vrf));
             } else if trimmed == "router pim" || trimmed.starts_with("router pim ") {
                 section = Section::Pim;
@@ -960,42 +989,27 @@ fn parse_frr_interface_line(ifname: &str, trimmed: &str, model: &mut NeutralConf
         }
         return;
     }
-    match trimmed.split_once(' ') {
-        Some(("description" | "alias", desc)) => {
-            ensure_interface(model, ifname).set_description(desc.trim());
+    if let Some((key, val)) = trimmed.split_once(' ') {
+        if apply_common_iface_attr(ifname, key, val, model) {
+            return;
         }
-        Some(("mtu", mtu_s)) => {
-            if let Ok(mtu) = mtu_s.trim().parse::<u32>() {
-                ensure_interface(model, ifname).mtu = Some(mtu);
+        match (key, val) {
+            ("link-down", val @ ("yes" | "no")) => {
+                ensure_interface(model, ifname).enabled = Some(val == "no");
+                return;
             }
-        }
-        Some(("link-speed" | "speed", speed_s)) => {
-            if let Ok(mbps) = speed_s.trim().parse::<u64>() {
-                ensure_interface(model, ifname).bandwidth_kbps = Some(mbps.saturating_mul(1_000));
-            }
-        }
-        Some(("bandwidth", bw_s)) => {
-            if let Ok(kbps) = bw_s.trim().parse::<u64>() {
-                ensure_interface(model, ifname).bandwidth_kbps = Some(kbps);
-            }
-        }
-        Some(("link-down", val @ ("yes" | "no"))) => {
-            ensure_interface(model, ifname).enabled = Some(val == "no");
-        }
-        Some(("vrf", vrf_s)) if !vrf_s.trim().is_empty() => {
-            let vrf = vrf_s.trim();
-            ensure_vrf(model, vrf);
-            ensure_interface(model, ifname).l3_mut().vrf = Some(vrf.to_string());
-        }
-        Some(("bond-slaves", slaves)) => {
-            for tok in slaves.split_whitespace() {
-                for slave in expand_nclu_interface_glob(tok) {
-                    ensure_interface(model, &slave).set_bundle_id(ifname.to_string());
+            ("bond-slaves", slaves) => {
+                for tok in slaves.split_whitespace() {
+                    for slave in expand_nclu_interface_glob(tok) {
+                        ensure_interface(model, &slave).set_bundle_id(ifname.to_string());
+                    }
                 }
+                return;
             }
+            _ => {}
         }
-        _ => parse_frr_interface_clag_and_misc(ifname, trimmed, model),
     }
+    parse_frr_interface_clag_and_misc(ifname, trimmed, model);
 }
 
 fn parse_frr_interface_clag_and_misc(ifname: &str, trimmed: &str, model: &mut NeutralConfig) {
@@ -1092,10 +1106,7 @@ fn parse_frr_ospf_line(ospf_idx: usize, trimmed: &str, model: &mut NeutralConfig
         ["area", area_s, "range", pfx_s, tail @ ..] => {
             if let (Some(area), Ok(pfx)) = (parse_ospf_area(area_s), pfx_s.parse::<Ipv4Prefix>()) {
                 let not_advertise = tail.contains(&"not-advertise");
-                let cost = tail
-                    .windows(2)
-                    .find(|w| w[0] == "cost")
-                    .and_then(|w| w[1].parse::<u32>().ok());
+                let cost = tok_after(tail, "cost").and_then(|s| s.parse::<u32>().ok());
                 ensure_ospf_area(proc, area);
                 proc.advanced_mut()
                     .area_ranges
@@ -1129,10 +1140,7 @@ fn parse_frr_ospf_redistribute(
     let Some(proc) = model.routing.ospf_processes.get_mut(ospf_idx) else {
         return;
     };
-    let rm = tail
-        .windows(2)
-        .find(|w| w[0] == "route-map")
-        .map(|w| w[1].to_string());
+    let rm = tok_after(tail, "route-map").map(str::to_string);
     let src = match src_proto {
         "connected" => {
             proc.redistribute_connected = true;
@@ -1309,13 +1317,11 @@ fn parse_frr_bgp_neighbor(bgp_idx: usize, rest: &[&str], model: &mut NeutralConf
     if attrs.first().copied() == Some("interface") {
         ensure_interface(model, target);
         let tail = &attrs[1..];
-        let pg_opt = tail.windows(2).find(|w| w[0] == "peer-group").map(|w| w[1]);
-        let ras_tok = tail.windows(2).find(|w| w[0] == "remote-as").map(|w| w[1]);
+        let pg_opt = tok_after(tail, "peer-group");
+        let ras_tok = tok_after(tail, "remote-as");
         if let Some(proc) = model.routing.bgp_processes.get_mut(bgp_idx) {
             if let Some(pg_name) = pg_opt {
-                proc.peer_groups
-                    .entry(pg_name.to_string())
-                    .or_insert_with(|| BgpPeerGroup::new(pg_name));
+                ensure_peer_group(proc, pg_name);
             }
             let entry = proc
                 .interface_neighbors
@@ -1356,9 +1362,7 @@ fn parse_frr_bgp_neighbor(bgp_idx: usize, rest: &[&str], model: &mut NeutralConf
 
     // Peer-group declaration: `neighbor <name> peer-group`
     if attrs == ["peer-group"] {
-        proc.peer_groups
-            .entry(target.to_string())
-            .or_insert_with(|| BgpPeerGroup::new(target));
+        ensure_peer_group(proc, target);
         return;
     }
 
@@ -1366,29 +1370,16 @@ fn parse_frr_bgp_neighbor(bgp_idx: usize, rest: &[&str], model: &mut NeutralConf
     if let Ok(ip) = target.parse::<IpAddr>() {
         if attrs.len() >= 2 && attrs[0] == "peer-group" {
             let pg_name = attrs[1].to_string();
-            proc.peer_groups
-                .entry(pg_name.clone())
-                .or_insert_with(|| BgpPeerGroup::new(&pg_name));
-            proc.neighbors
-                .entry(ip)
-                .or_insert_with(|| BgpNeighbor::new(ip))
-                .peer_group = Some(pg_name);
+            ensure_peer_group(proc, &pg_name);
+            ensure_neighbor(proc, ip).peer_group = Some(pg_name);
             return;
         }
-        let nbr = proc
-            .neighbors
-            .entry(ip)
-            .or_insert_with(|| BgpNeighbor::new(ip));
-        apply_frr_neighbor_attrs(nbr, attrs, local_as);
+        apply_frr_neighbor_attrs(ensure_neighbor(proc, ip), attrs, local_as);
         return;
     }
 
     // Named peer-group attribute line
-    let pg = proc
-        .peer_groups
-        .entry(target.to_string())
-        .or_insert_with(|| BgpPeerGroup::new(target));
-    apply_frr_peer_group_attrs(pg, attrs, local_as);
+    apply_frr_peer_group_attrs(ensure_peer_group(proc, target), attrs, local_as);
 }
 
 fn parse_frr_remote_as(tok: &str, local_as: u32) -> Option<u32> {
@@ -1600,18 +1591,9 @@ fn parse_frr_prefix_list(rest: &str, model: &mut NeutralConfig) {
         return;
     };
     let tail = &toks[idx + 2..];
-    let ge = tail
-        .windows(2)
-        .find(|w| w[0] == "ge")
-        .and_then(|w| w[1].parse::<u8>().ok());
-    let mut le = tail
-        .windows(2)
-        .find(|w| w[0] == "le")
-        .and_then(|w| w[1].parse::<u8>().ok());
-    if pfx_tok.eq_ignore_ascii_case("any") && ge.is_none() && le.is_none() {
-        le = Some(32);
-    }
-    if ge.is_some() && le.is_none() {
+    let ge = tok_after(tail, "ge").and_then(|s| s.parse::<u8>().ok());
+    let mut le = tok_after(tail, "le").and_then(|s| s.parse::<u8>().ok());
+    if (pfx_tok.eq_ignore_ascii_case("any") || ge.is_some()) && le.is_none() {
         le = Some(32);
     }
     let pl = model

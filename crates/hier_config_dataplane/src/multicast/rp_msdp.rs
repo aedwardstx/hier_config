@@ -15,10 +15,14 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
-use hier_config_ir::{AclAction, DEFAULT_VRF, IpPrefix, extract_ipv6_embedded_rp, is_multicast_ip};
+use hier_config_ir::{DEFAULT_VRF, IpPrefix, extract_ipv6_embedded_rp};
 use hier_config_topology::{NetworkSnapshot, SynthesizedTopology};
 use serde::{Deserialize, Serialize};
 
+use super::{
+    acl_eval_group, acl_eval_sg, bsr_slice, collect_ip_maps, device_owns_ip, iface_primary_ip,
+    ip_in_prefix, prefix_len, walk_rpf_to_rp_owner,
+};
 use crate::multicast::rpf::{MbgpRoute, RpfOutcome, resolve_rpf};
 use crate::route_arena::{PackedVrfRib, RouteArena};
 
@@ -90,12 +94,18 @@ pub struct MsdpSaEntry {
     pub peer_rpf_accepted: bool,
 }
 
+const fn rfc5059_lcg(gm: u32, c: u32) -> u32 {
+    let step1 = 1_103_515_245u32.wrapping_mul(gm).wrapping_add(12_345);
+    let step3 = 1_103_515_245u32
+        .wrapping_mul(step1 ^ c)
+        .wrapping_add(12_345);
+    step3 & 0x7fff_ffff
+}
+
 /// Computes the exact `RFC 5059 §4.7.2` BSR hash value for an IPv4 group and C-RP address:
 /// `Value(G, M, C) = (1103515245 * ((1103515245 * (G & M) + 12345) ^ C) + 12345) & 0x7fff_ffff`
 #[must_use]
 pub const fn rfc5059_bsr_hash(group: Ipv4Addr, hash_mask_len: u8, rp: Ipv4Addr) -> u32 {
-    let g = u32::from_be_bytes(group.octets());
-    let c = u32::from_be_bytes(rp.octets());
     let mask = if hash_mask_len == 0 {
         0
     } else if hash_mask_len >= 32 {
@@ -103,27 +113,23 @@ pub const fn rfc5059_bsr_hash(group: Ipv4Addr, hash_mask_len: u8, rp: Ipv4Addr) 
     } else {
         u32::MAX << (32 - hash_mask_len)
     };
-    let gm = g & mask;
-    let step1 = 1_103_515_245u32.wrapping_mul(gm).wrapping_add(12_345);
-    let step2 = step1 ^ c;
-    let step3 = 1_103_515_245u32.wrapping_mul(step2).wrapping_add(12_345);
-    step3 & 0x7fff_ffff
+    rfc5059_lcg(
+        u32::from_be_bytes(group.octets()) & mask,
+        u32::from_be_bytes(rp.octets()),
+    )
 }
 
 /// Computes the `RFC 5059 §4.7.2` BSR hash value for an IPv6 group and C-RP address
 /// by XOR-folding the four 32-bit big-endian words of `(G & M)` and `C`.
 const fn fold_u128(v: u128) -> u32 {
-    let w0 = (v >> 96) as u32;
-    let w1 = ((v >> 64) & 0xffff_ffff) as u32;
-    let w2 = ((v >> 32) & 0xffff_ffff) as u32;
-    let w3 = (v & 0xffff_ffff) as u32;
-    w0 ^ w1 ^ w2 ^ w3
+    ((v >> 96) as u32)
+        ^ (((v >> 64) & 0xffff_ffff) as u32)
+        ^ (((v >> 32) & 0xffff_ffff) as u32)
+        ^ ((v & 0xffff_ffff) as u32)
 }
 
 #[must_use]
 pub const fn rfc5059_bsr_hash_v6(group: Ipv6Addr, hash_mask_len: u8, rp: Ipv6Addr) -> u32 {
-    let g = u128::from_be_bytes(group.octets());
-    let c = u128::from_be_bytes(rp.octets());
     let mask = if hash_mask_len == 0 {
         0
     } else if hash_mask_len >= 128 {
@@ -131,13 +137,10 @@ pub const fn rfc5059_bsr_hash_v6(group: Ipv6Addr, hash_mask_len: u8, rp: Ipv6Add
     } else {
         u128::MAX << (128 - hash_mask_len)
     };
-    let gm = g & mask;
-    let gm_fold = fold_u128(gm);
-    let c_fold = fold_u128(c);
-    let step1 = 1_103_515_245u32.wrapping_mul(gm_fold).wrapping_add(12_345);
-    let step2 = step1 ^ c_fold;
-    let step3 = 1_103_515_245u32.wrapping_mul(step2).wrapping_add(12_345);
-    step3 & 0x7fff_ffff
+    rfc5059_lcg(
+        fold_u128(u128::from_be_bytes(group.octets()) & mask),
+        fold_u128(u128::from_be_bytes(rp.octets())),
+    )
 }
 
 #[derive(Debug, Clone)]
@@ -148,6 +151,27 @@ struct ScopedCrp {
     bidir: bool,
     group_acl: Option<String>,
     group_prefixes: Vec<IpPrefix>,
+}
+
+fn resolve_static_rp(
+    model: &hier_config_ir::NeutralConfig,
+    static_rps: &[hier_config_ir::StaticRpEntry],
+    group: IpAddr,
+    override_dynamic: bool,
+) -> Option<(IpAddr, bool)> {
+    let mut best: Option<(u8, IpAddr, bool)> = None;
+    for rp in static_rps {
+        if rp.override_dynamic == override_dynamic && rp.rp_addr.is_ipv6() == group.is_ipv6() {
+            if let Some(plen) =
+                rp_matched_prefix_len(model, rp.group_acl.as_deref(), &rp.group_prefixes, group)
+            {
+                if best.is_none_or(|(bp, _, _)| plen > bp) {
+                    best = Some((plen, rp.rp_addr, rp.bidir));
+                }
+            }
+        }
+    }
+    best.map(|(_, ip, bidir)| (ip, bidir))
 }
 
 /// Resolves the elected RP address for a specific `(device, vrf, group)` using
@@ -171,69 +195,52 @@ pub fn resolve_rp_for_group(
 
     // 1. IPv6 Embedded-RP (RFC 3956)
     if let IpAddr::V6(g6) = group {
-        let enabled = vcfg.is_some_and(|v| v.rp_config.embedded_rp_v6);
-        if enabled {
+        if vcfg.is_some_and(|v| v.rp_config.embedded_rp_v6) {
             if let Some(rp6) = extract_ipv6_embedded_rp(g6) {
                 return Some((IpAddr::V6(rp6), RpOrigin::EmbeddedRpV6, false));
             }
         }
     }
 
-    // 2. Static RP with `override` (longest group prefix / first matching ACL wins)
-    if let Some(v) = vcfg {
-        let mut best_override: Option<(u8, IpAddr, bool)> = None;
-        for rp in &v.rp_config.static_rps {
-            if rp.override_dynamic && rp.rp_addr.is_ipv6() == group.is_ipv6() {
-                if let Some(plen) = rp_matched_prefix_len(
-                    &dev_cfg.neutral,
-                    rp.group_acl.as_deref(),
-                    &rp.group_prefixes,
-                    group,
-                ) {
-                    if best_override.is_none_or(|(bp, _, _)| plen > bp) {
-                        best_override = Some((plen, rp.rp_addr, rp.bidir));
-                    }
-                }
-            }
-        }
-        if let Some((_, rp_addr, bidir)) = best_override {
-            return Some((rp_addr, RpOrigin::StaticOverride, bidir));
-        }
+    // 2. Static RP with `override`
+    if let Some((rp_addr, bidir)) =
+        vcfg.and_then(|v| resolve_static_rp(&dev_cfg.neutral, &v.rp_config.static_rps, group, true))
+    {
+        return Some((rp_addr, RpOrigin::StaticOverride, bidir));
     }
 
-    // 3. Dynamic BSR election via RFC 5059 hash (filter by C-RP group scope first;
-    //    lowest priority value wins; ties broken by highest hash, then highest IP).
+    // 3. Dynamic BSR election via RFC 5059 hash
     let scoped_bsr_crps = collect_vrf_scoped_crps(snapshot, vrf_key, false);
     if !scoped_bsr_crps.is_empty() || !bsr_candidates.is_empty() {
-        let mut matching: Vec<(IpAddr, u8, bool)> = Vec::new();
-        if scoped_bsr_crps.is_empty() {
-            for &(ip, prio, bidir) in bsr_candidates {
-                if ip.is_ipv6() == group.is_ipv6() {
-                    matching.push((ip, prio, bidir));
-                }
-            }
+        let matching: Vec<(IpAddr, u8, bool)> = if scoped_bsr_crps.is_empty() {
+            bsr_candidates
+                .iter()
+                .copied()
+                .filter(|(ip, _, _)| ip.is_ipv6() == group.is_ipv6())
+                .collect()
         } else {
-            for crp in &scoped_bsr_crps {
-                if crp.rp_addr.is_ipv6() != group.is_ipv6() {
-                    continue;
-                }
-                let owner_neutral = snapshot
-                    .devices()
-                    .get(&crp.owner_node)
-                    .map_or(&dev_cfg.neutral, |d| &d.neutral);
-                if rp_matches_group(
-                    owner_neutral,
-                    crp.group_acl.as_deref(),
-                    &crp.group_prefixes,
-                    group,
-                ) {
-                    matching.push((crp.rp_addr, crp.priority, crp.bidir));
-                }
-            }
-        }
-        if !matching.is_empty() {
-            let best_prio = matching.iter().map(|(_, p, _)| *p).min().unwrap_or(255);
-            let winner = matching
+            scoped_bsr_crps
+                .iter()
+                .filter(|crp| {
+                    crp.rp_addr.is_ipv6() == group.is_ipv6() && {
+                        let owner = snapshot
+                            .devices()
+                            .get(&crp.owner_node)
+                            .map_or(&dev_cfg.neutral, |d| &d.neutral);
+                        rp_matched_prefix_len(
+                            owner,
+                            crp.group_acl.as_deref(),
+                            &crp.group_prefixes,
+                            group,
+                        )
+                        .is_some()
+                    }
+                })
+                .map(|c| (c.rp_addr, c.priority, c.bidir))
+                .collect()
+        };
+        if let Some(best_prio) = matching.iter().map(|(_, p, _)| *p).min() {
+            if let Some((ip, _, bidir)) = matching
                 .into_iter()
                 .filter(|(_, p, _)| *p == best_prio)
                 .max_by_key(|(ip, _, _)| {
@@ -247,66 +254,40 @@ pub fn resolve_rp_for_group(
                         _ => 0,
                     };
                     (hash, *ip)
-                });
-            if let Some((ip, _, bidir)) = winner {
+                })
+            {
                 return Some((ip, RpOrigin::Bsr, bidir));
             }
         }
     }
 
-    // 4. Cisco Auto-RP election (active when a Mapping Agent `send-rp-discovery` exists
-    //    in the VRF; longest group prefix, then highest C-RP IP wins ties).
+    // 4. Cisco Auto-RP election
     if vrf_has_autorp_mapping_agent(snapshot, vrf_key) {
-        let autorp_crps = collect_vrf_scoped_crps(snapshot, vrf_key, true);
-        let mut best_autorp: Option<((u8, IpAddr), bool)> = None;
-        for crp in &autorp_crps {
-            if crp.rp_addr.is_ipv6() != group.is_ipv6() {
-                continue;
-            }
-            let owner_neutral = snapshot
-                .devices()
-                .get(&crp.owner_node)
-                .map_or(&dev_cfg.neutral, |d| &d.neutral);
-            if let Some(plen) = rp_matched_prefix_len(
-                owner_neutral,
-                crp.group_acl.as_deref(),
-                &crp.group_prefixes,
-                group,
-            ) {
-                let key = (plen, crp.rp_addr);
-                if best_autorp.is_none_or(|(bk, _)| key > bk) {
-                    best_autorp = Some((key, crp.bidir));
-                }
-            }
-        }
-        if let Some(((_, rp_addr), bidir)) = best_autorp {
+        let winner = collect_vrf_scoped_crps(snapshot, vrf_key, true)
+            .into_iter()
+            .filter(|crp| crp.rp_addr.is_ipv6() == group.is_ipv6())
+            .filter_map(|crp| {
+                let owner = snapshot
+                    .devices()
+                    .get(&crp.owner_node)
+                    .map_or(&dev_cfg.neutral, |d| &d.neutral);
+                let plen = rp_matched_prefix_len(
+                    owner,
+                    crp.group_acl.as_deref(),
+                    &crp.group_prefixes,
+                    group,
+                )?;
+                Some(((plen, crp.rp_addr), crp.bidir))
+            })
+            .max_by_key(|(k, _)| *k);
+        if let Some(((_, rp_addr), bidir)) = winner {
             return Some((rp_addr, RpOrigin::AutoRp, bidir));
         }
     }
 
-    // 5. Static RP fallback (longest matching group prefix / first matching ACL)
-    if let Some(v) = vcfg {
-        let mut best_static: Option<(u8, IpAddr, bool)> = None;
-        for rp in &v.rp_config.static_rps {
-            if !rp.override_dynamic && rp.rp_addr.is_ipv6() == group.is_ipv6() {
-                if let Some(plen) = rp_matched_prefix_len(
-                    &dev_cfg.neutral,
-                    rp.group_acl.as_deref(),
-                    &rp.group_prefixes,
-                    group,
-                ) {
-                    if best_static.is_none_or(|(bp, _, _)| plen > bp) {
-                        best_static = Some((plen, rp.rp_addr, rp.bidir));
-                    }
-                }
-            }
-        }
-        if let Some((_, rp_addr, bidir)) = best_static {
-            return Some((rp_addr, RpOrigin::StaticFallback, bidir));
-        }
-    }
-
-    None
+    // 5. Static RP fallback
+    vcfg.and_then(|v| resolve_static_rp(&dev_cfg.neutral, &v.rp_config.static_rps, group, false))
+        .map(|(rp_addr, bidir)| (rp_addr, RpOrigin::StaticFallback, bidir))
 }
 
 fn vrf_has_autorp_mapping_agent(snapshot: &NetworkSnapshot, vrf: &str) -> bool {
@@ -316,6 +297,26 @@ fn vrf_has_autorp_mapping_agent(snapshot: &NetworkSnapshot, vrf: &str) -> bool {
             .and_then(|m| m.vrfs.get(vrf))
             .is_some_and(|v| v.rp_config.auto_rp_mapping_agent.is_some())
     })
+}
+
+fn push_scoped_crps(
+    dev_name: &str,
+    dev_cfg: &hier_config_ir::NeutralDeviceConfig,
+    list: &[hier_config_ir::RpCandidate],
+    out: &mut Vec<ScopedCrp>,
+) {
+    for cand in list {
+        if let Some(rp_addr) = iface_primary_ip(dev_cfg, &cand.source_iface) {
+            out.push(ScopedCrp {
+                owner_node: dev_name.to_string(),
+                rp_addr,
+                priority: cand.priority,
+                bidir: cand.bidir,
+                group_acl: cand.group_acl.clone(),
+                group_prefixes: cand.group_prefixes.clone(),
+            });
+        }
+    }
 }
 
 fn collect_vrf_scoped_crps(snapshot: &NetworkSnapshot, vrf: &str, autorp: bool) -> Vec<ScopedCrp> {
@@ -329,29 +330,9 @@ fn collect_vrf_scoped_crps(snapshot: &NetworkSnapshot, vrf: &str, autorp: bool) 
         } else {
             &vcfg.rp_config.rp_candidates
         };
-        for cand in list {
-            if let Some(ip) = iface_primary_ip(dev_cfg, &cand.source_iface) {
-                out.push(ScopedCrp {
-                    owner_node: dev_name.clone(),
-                    rp_addr: ip,
-                    priority: cand.priority,
-                    bidir: cand.bidir,
-                    group_acl: cand.group_acl.clone(),
-                    group_prefixes: cand.group_prefixes.clone(),
-                });
-            }
-        }
+        push_scoped_crps(dev_name, dev_cfg, list, &mut out);
     }
     out
-}
-
-fn rp_matches_group(
-    model: &hier_config_ir::NeutralConfig,
-    group_acl: Option<&str>,
-    group_prefixes: &[IpPrefix],
-    group: IpAddr,
-) -> bool {
-    rp_matched_prefix_len(model, group_acl, group_prefixes, group).is_some()
 }
 
 fn rp_matched_prefix_len(
@@ -363,245 +344,32 @@ fn rp_matched_prefix_len(
     if !group_prefixes.is_empty() {
         return group_prefixes
             .iter()
-            .filter(|p| prefix_contains_ip(**p, group))
-            .map(|p| match p {
-                IpPrefix::V4(v4) => v4.prefix_len(),
-                IpPrefix::V6(v6) => v6.prefix_len(),
-            })
+            .filter(|p| ip_in_prefix(group, **p))
+            .map(|p| prefix_len(*p))
             .max();
     }
     if let Some(acl_name) = group_acl {
-        match group {
-            IpAddr::V4(g4) => {
-                if let Some(acl) = model.ipv4_acls_or_empty().get(acl_name) {
-                    for line in &acl.lines {
-                        let matches = line
-                            .dst_prefix
-                            .is_none_or(|p| prefix_contains_ip(IpPrefix::V4(p), IpAddr::V4(g4)))
-                            && line.src_prefix.is_none_or(|p| {
-                                prefix_contains_ip(IpPrefix::V4(p), IpAddr::V4(g4))
-                            });
-                        if matches {
-                            return (line.action == AclAction::Permit).then(|| {
-                                line.dst_prefix
-                                    .or(line.src_prefix)
-                                    .map_or(4, hier_config_ir::Ipv4Prefix::prefix_len)
-                            });
-                        }
-                    }
-                    return None;
-                }
-            }
-            IpAddr::V6(g6) => {
-                if let Some(acl) = model.ipv6_acls_or_empty().get(acl_name) {
-                    for line in &acl.lines {
-                        let matches = line
-                            .dst_prefix
-                            .is_none_or(|p| prefix_contains_ip(IpPrefix::V6(p), IpAddr::V6(g6)))
-                            && line.src_prefix.is_none_or(|p| {
-                                prefix_contains_ip(IpPrefix::V6(p), IpAddr::V6(g6))
-                            });
-                        if matches {
-                            return (line.action == AclAction::Permit).then(|| {
-                                line.dst_prefix
-                                    .or(line.src_prefix)
-                                    .map_or(8, hier_config_ir::Ipv6Prefix::prefix_len)
-                            });
-                        }
-                    }
-                    return None;
-                }
-            }
+        if let Some((permitted, plen)) = acl_eval_group(model, acl_name, group) {
+            return permitted.then_some(plen);
         }
     }
     Some(0)
 }
 
-/// Evaluates an MSDP `sa-filter` ACL against `(source, group)`.
-///
-/// Standard ACLs (`dst_prefix == None`) match `group` when `src_prefix` is in
-/// multicast space (`224/4` or `ff00::/8`) and match `source` when unicast;
-/// extended ACLs match `src_prefix -> source` and `dst_prefix -> group`.
-fn msdp_sa_permitted(
-    model: &hier_config_ir::NeutralConfig,
-    acl_name: Option<&str>,
-    source: IpAddr,
-    group: IpAddr,
-) -> bool {
-    let Some(name) = acl_name else {
-        return true;
-    };
-    match (source, group) {
-        (IpAddr::V4(s4), IpAddr::V4(g4)) => {
-            let Some(acl) = model.ipv4_acls_or_empty().get(name) else {
-                return true;
-            };
-            for line in &acl.lines {
-                let matches = if let Some(dp) = line.dst_prefix {
-                    let s_ok = line.src_prefix.map_or(true, |sp| {
-                        prefix_contains_ip(IpPrefix::V4(sp), IpAddr::V4(s4))
-                    });
-                    let g_ok = prefix_contains_ip(IpPrefix::V4(dp), IpAddr::V4(g4));
-                    s_ok && g_ok
-                } else if let Some(sp) = line.src_prefix {
-                    let target = if is_multicast_ip(IpAddr::V4(sp.addr())) {
-                        IpAddr::V4(g4)
-                    } else {
-                        IpAddr::V4(s4)
-                    };
-                    prefix_contains_ip(IpPrefix::V4(sp), target)
-                } else {
-                    true
-                };
-                if matches {
-                    return line.action == AclAction::Permit;
-                }
-            }
-            false
-        }
-        (IpAddr::V6(s6), IpAddr::V6(g6)) => {
-            let Some(acl) = model.ipv6_acls_or_empty().get(name) else {
-                return true;
-            };
-            for line in &acl.lines {
-                let matches = if let Some(dp) = line.dst_prefix {
-                    let s_ok = line.src_prefix.map_or(true, |sp| {
-                        prefix_contains_ip(IpPrefix::V6(sp), IpAddr::V6(s6))
-                    });
-                    let g_ok = prefix_contains_ip(IpPrefix::V6(dp), IpAddr::V6(g6));
-                    s_ok && g_ok
-                } else if let Some(sp) = line.src_prefix {
-                    let target = if is_multicast_ip(IpAddr::V6(sp.addr())) {
-                        IpAddr::V6(g6)
-                    } else {
-                        IpAddr::V6(s6)
-                    };
-                    prefix_contains_ip(IpPrefix::V6(sp), target)
-                } else {
-                    true
-                };
-                if matches {
-                    return line.action == AclAction::Permit;
-                }
-            }
-            false
-        }
-        _ => true,
-    }
-}
-
-fn prefix_contains_ip(prefix: IpPrefix, ip: IpAddr) -> bool {
-    match (prefix, ip) {
-        (IpPrefix::V4(p4), IpAddr::V4(v4)) => {
-            let plen = p4.prefix_len();
-            if plen == 0 {
-                true
-            } else {
-                let mask = u32::MAX << (32 - u32::from(plen));
-                (u32::from(v4) & mask) == (u32::from(p4.addr()) & mask)
-            }
-        }
-        (IpPrefix::V6(p6), IpAddr::V6(v6)) => {
-            let plen = p6.prefix_len();
-            if plen == 0 {
-                true
-            } else {
-                let mask = u128::MAX << (128 - u32::from(plen));
-                (u128::from(v6) & mask) == (u128::from(p6.addr()) & mask)
-            }
-        }
-        _ => false,
-    }
-}
-
-/// Resolves the primary IP address of `iface_name` on `dev_cfg`.
-fn iface_primary_ip(
+fn msdp_originator_ip(
     dev_cfg: &hier_config_ir::NeutralDeviceConfig,
-    iface_name: &str,
+    vrf_name: &str,
 ) -> Option<IpAddr> {
-    let iface = dev_cfg.neutral.interfaces.get(iface_name)?;
-    if let Some(p4) = iface.ipv4_addresses().first() {
-        return Some(IpAddr::V4(p4.addr()));
-    }
-    iface
-        .ipv6_addresses()
-        .first()
-        .map(|p6| IpAddr::V6(p6.addr()))
-}
-
-fn device_owns_ip(dev_cfg: &hier_config_ir::NeutralDeviceConfig, target: IpAddr) -> bool {
-    for iface in dev_cfg.neutral.interfaces.values() {
-        if !iface.is_enabled() {
-            continue;
-        }
-        match target {
-            IpAddr::V4(v4) => {
-                if iface.ipv4_addresses().iter().any(|p| p.addr() == v4) {
-                    return true;
-                }
-            }
-            IpAddr::V6(v6) => {
-                if iface.ipv6_addresses().iter().any(|p| p.addr() == v6) {
-                    return true;
-                }
-            }
-        }
-    }
-    false
-}
-
-/// Walks unicast/RPF hops from `start_node` toward `rp_ip` to find the closest
-/// device owning `rp_ip` (resolving Anycast-RP closest-instance PIM Register target!).
-#[allow(clippy::too_many_arguments)]
-fn resolve_closest_rp_node(
-    snapshot: &NetworkSnapshot,
-    topology: &SynthesizedTopology,
-    packed_ribs: &BTreeMap<String, BTreeMap<String, PackedVrfRib>>,
-    route_arena: &RouteArena,
-    mbgp_ribs: &BTreeMap<String, BTreeMap<IpPrefix, MbgpRoute>>,
-    start_node: &str,
-    vrf: &str,
-    rp_ip: IpAddr,
-) -> Option<String> {
-    let mut cur = start_node.to_string();
-    let mut visited = BTreeSet::new();
-    for _ in 0..16 {
-        if !visited.insert(cur.clone()) {
-            break;
-        }
-        if let Some(dcfg) = snapshot.devices().get(&cur) {
-            if device_owns_ip(dcfg, rp_ip) {
-                return Some(cur);
-            }
-        }
-        match resolve_rpf(
-            snapshot,
-            topology,
-            packed_ribs,
-            route_arena,
-            mbgp_ribs,
-            &cur,
-            vrf,
-            rp_ip,
-            None,
-        ) {
-            RpfOutcome::Resolved {
-                upstream_node: Some(next),
-                ..
-            } => {
-                cur = next;
-            }
-            _ => break,
-        }
-    }
-    // Fallback: if single unique owner of `rp_ip` exists in snapshot, return it.
-    let mut owners = Vec::new();
-    for (name, dcfg) in snapshot.devices() {
-        if device_owns_ip(dcfg, rp_ip) {
-            owners.push(name.clone());
-        }
-    }
-    (owners.len() == 1).then(|| owners.remove(0))
+    let ifn = dev_cfg
+        .neutral
+        .multicast()?
+        .vrfs
+        .get(vrf_name)?
+        .msdp
+        .as_ref()?
+        .originator_id
+        .as_deref()?;
+    iface_primary_ip(dev_cfg, ifn)
 }
 
 /// Converges RP discovery tables (BSR / Auto-RP / Static / Embedded-RP) and
@@ -628,22 +396,9 @@ pub fn converge_rp_and_msdp(
     let mut vrf_autorp_cands: BTreeMap<String, Vec<ScopedCrp>> = BTreeMap::new();
     let mut vrf_anycast_sets: BTreeMap<String, BTreeSet<IpAddr>> = BTreeMap::new();
 
-    let mut ip_to_node: BTreeMap<IpAddr, String> = BTreeMap::new();
-    let mut node_ips: BTreeMap<String, BTreeSet<IpAddr>> = BTreeMap::new();
+    let (ip_to_node, node_ips) = collect_ip_maps(snapshot);
 
     for (dev_name, dev_cfg) in snapshot.devices() {
-        for iface in dev_cfg.neutral.interfaces.values() {
-            for p4 in iface.ipv4_addresses() {
-                let ip = IpAddr::V4(p4.addr());
-                ip_to_node.insert(ip, dev_name.clone());
-                node_ips.entry(dev_name.clone()).or_default().insert(ip);
-            }
-            for p6 in iface.ipv6_addresses() {
-                let ip = IpAddr::V6(p6.addr());
-                ip_to_node.insert(ip, dev_name.clone());
-                node_ips.entry(dev_name.clone()).or_default().insert(ip);
-            }
-        }
         let Some(mcast) = dev_cfg.neutral.multicast() else {
             continue;
         };
@@ -664,36 +419,18 @@ pub fn converge_rp_and_msdp(
                     vrf_elected_bsr.insert(vrf_name.clone(), (rank, bsr.hash_mask_len));
                 }
             }
-            for cand in &vcfg.rp_config.rp_candidates {
-                if let Some(ip) = iface_primary_ip(dev_cfg, &cand.source_iface) {
-                    vrf_crps
-                        .entry(vrf_name.clone())
-                        .or_default()
-                        .push(ScopedCrp {
-                            owner_node: dev_name.clone(),
-                            rp_addr: ip,
-                            priority: cand.priority,
-                            bidir: cand.bidir,
-                            group_acl: cand.group_acl.clone(),
-                            group_prefixes: cand.group_prefixes.clone(),
-                        });
-                }
-            }
-            for cand in &vcfg.rp_config.auto_rp_candidates {
-                if let Some(ip) = iface_primary_ip(dev_cfg, &cand.source_iface) {
-                    vrf_autorp_cands
-                        .entry(vrf_name.clone())
-                        .or_default()
-                        .push(ScopedCrp {
-                            owner_node: dev_name.clone(),
-                            rp_addr: ip,
-                            priority: cand.priority,
-                            bidir: cand.bidir,
-                            group_acl: cand.group_acl.clone(),
-                            group_prefixes: cand.group_prefixes.clone(),
-                        });
-                }
-            }
+            push_scoped_crps(
+                dev_name,
+                dev_cfg,
+                &vcfg.rp_config.rp_candidates,
+                vrf_crps.entry(vrf_name.clone()).or_default(),
+            );
+            push_scoped_crps(
+                dev_name,
+                dev_cfg,
+                &vcfg.rp_config.auto_rp_candidates,
+                vrf_autorp_cands.entry(vrf_name.clone()).or_default(),
+            );
         }
     }
 
@@ -750,7 +487,7 @@ pub fn converge_rp_and_msdp(
                     has_conflict: false,
                 });
             }
-            if let Some(cands) = vrf_crps.get(vrf_name) {
+            let mut push_crps = |cands: &[ScopedCrp], origin: RpOrigin| {
                 for crp in cands {
                     vrf_distinct_rps
                         .entry(vrf_name.clone())
@@ -760,32 +497,20 @@ pub fn converge_rp_and_msdp(
                         node: dev_name.clone(),
                         vrf: vrf_name.clone(),
                         rp_addr: crp.rp_addr,
-                        origin: RpOrigin::Bsr,
+                        origin,
                         bidir: crp.bidir,
                         group_acl: crp.group_acl.clone(),
                         group_prefixes: crp.group_prefixes.clone(),
                         has_conflict: false,
                     });
                 }
+            };
+            if let Some(cands) = vrf_crps.get(vrf_name) {
+                push_crps(cands, RpOrigin::Bsr);
             }
             if vrf_has_autorp_mapping_agent(snapshot, vrf_name) {
                 if let Some(cands) = vrf_autorp_cands.get(vrf_name) {
-                    for crp in cands {
-                        vrf_distinct_rps
-                            .entry(vrf_name.clone())
-                            .or_default()
-                            .insert(crp.rp_addr);
-                        entries.push(ResolvedRpMapping {
-                            node: dev_name.clone(),
-                            vrf: vrf_name.clone(),
-                            rp_addr: crp.rp_addr,
-                            origin: RpOrigin::AutoRp,
-                            bidir: crp.bidir,
-                            group_acl: crp.group_acl.clone(),
-                            group_prefixes: crp.group_prefixes.clone(),
-                            has_conflict: false,
-                        });
-                    }
+                    push_crps(cands, RpOrigin::AutoRp);
                 }
             }
             if !entries.is_empty() {
@@ -848,15 +573,9 @@ pub fn converge_rp_and_msdp(
             if vcfg.active_sources.is_empty() {
                 continue;
             }
-            let local_msdp_orig = vcfg
-                .msdp
-                .as_ref()
-                .and_then(|m| m.originator_id.as_deref())
-                .and_then(|iface| iface_primary_ip(dev_cfg, iface));
+            let local_msdp_orig = msdp_originator_ip(dev_cfg, vrf_name);
 
-            let (bsr_cands, bsr_mask) = bsr_by_vrf
-                .get(vrf_name)
-                .map_or((&[][..], 30u8), |(c, m)| (c.as_slice(), *m));
+            let (bsr_cands, bsr_mask) = bsr_slice(&bsr_by_vrf, vrf_name);
 
             for src in &vcfg.active_sources {
                 let rp_ip_opt = resolve_rp_for_group(
@@ -870,7 +589,7 @@ pub fn converge_rp_and_msdp(
                 } else if let Some(rp_ip) = rp_ip_opt {
                     if device_owns_ip(dev_cfg, rp_ip) {
                         (dev_name.clone(), rp_ip)
-                    } else if let Some(target_rp_node) = resolve_closest_rp_node(
+                    } else if let Some(target_rp_node) = walk_rpf_to_rp_owner(
                         snapshot,
                         topology,
                         packed_ribs,
@@ -879,20 +598,12 @@ pub fn converge_rp_and_msdp(
                         dev_name,
                         vrf_name,
                         rp_ip,
+                        false,
                     ) {
                         let target_orig = snapshot
                             .devices()
                             .get(&target_rp_node)
-                            .and_then(|d| d.neutral.multicast())
-                            .and_then(|m| m.vrfs.get(vrf_name))
-                            .and_then(|v| v.msdp.as_ref())
-                            .and_then(|ms| ms.originator_id.as_deref())
-                            .and_then(|ifn| {
-                                snapshot
-                                    .devices()
-                                    .get(&target_rp_node)
-                                    .and_then(|d| iface_primary_ip(d, ifn))
-                            })
+                            .and_then(|d| msdp_originator_ip(d, vrf_name))
                             .unwrap_or(rp_ip);
                         (target_rp_node, target_orig)
                     } else {
@@ -994,20 +705,11 @@ pub fn converge_rp_and_msdp(
                             }
 
                             // Outbound sa-filter on sender + inbound sa-filter on receiver.
-                            if !msdp_sa_permitted(
-                                &peer_cfg.neutral,
-                                remote_sa_out,
-                                sa.source,
-                                sa.group,
-                            ) {
-                                continue;
-                            }
-                            if !msdp_sa_permitted(
-                                &dev_cfg.neutral,
-                                peer.sa_filter_in.as_deref(),
-                                sa.source,
-                                sa.group,
-                            ) {
+                            if !remote_sa_out.is_none_or(|a| {
+                                acl_eval_sg(&peer_cfg.neutral, a, sa.source, sa.group)
+                            }) || !peer.sa_filter_in.as_deref().is_none_or(|a| {
+                                acl_eval_sg(&dev_cfg.neutral, a, sa.source, sa.group)
+                            }) {
                                 continue;
                             }
 
@@ -1134,39 +836,44 @@ pub fn converge_rp_and_msdp(
 mod tests {
     use super::*;
     use crate::Dataplane;
+    use crate::multicast::test_helpers::{
+        acl_v4, active_src, node, p4, snap, static_route, static_rp, v4,
+    };
     use hier_config_ir::{
-        AclLine, BsrCandidate, IpAccessList, Ipv4Prefix, MsdpPeer, MsdpVrfConfig,
-        MulticastActiveSource, NeutralConfig, NeutralDeviceConfig, NeutralInterface, PimMode,
-        RpCandidate, StaticRoute, StaticRouteNextHop, StaticRpEntry,
+        AclAction, BsrCandidate, MsdpPeer, MsdpVrfConfig, PimMode, RpCandidate, StaticRouteNextHop,
     };
 
-    fn v4(a: u8, b: u8, c: u8, d: u8) -> IpAddr {
-        IpAddr::V4(Ipv4Addr::new(a, b, c, d))
+    fn crp(prefix: hier_config_ir::Ipv4Prefix, priority: u8) -> RpCandidate {
+        RpCandidate {
+            source_iface: "Loopback0".into(),
+            group_acl: None,
+            group_prefixes: vec![IpPrefix::V4(prefix)],
+            priority,
+            bidir: false,
+            holdtime_secs: None,
+        }
     }
 
-    fn p4(a: u8, b: u8, c: u8, d: u8, plen: u8) -> Ipv4Prefix {
-        Ipv4Prefix::new(Ipv4Addr::new(a, b, c, d), plen).expect("valid")
-    }
-
-    fn iface(name: &str, ip: Ipv4Prefix) -> NeutralInterface {
-        let mut i = NeutralInterface::new(name);
-        i.l3_mut().ipv4_addresses.push(ip);
-        i
+    fn msdp_peer(peer_ip: IpAddr, mesh: &str, sa_in: Option<&str>) -> MsdpPeer {
+        MsdpPeer {
+            peer_ip,
+            connect_source: Some("Loopback0".into()),
+            mesh_group: Some(mesh.into()),
+            sa_filter_in: sa_in.map(String::from),
+            sa_filter_out: None,
+            default_peer: false,
+            password: None,
+        }
     }
 
     #[test]
     fn rfc5059_bsr_hash_is_deterministic_and_masks_group() {
-        let g1 = Ipv4Addr::new(239, 1, 1, 1);
-        let g2 = Ipv4Addr::new(239, 1, 1, 2);
-        let rp1 = Ipv4Addr::new(10, 255, 0, 1);
-        let rp2 = Ipv4Addr::new(10, 255, 0, 2);
-        // With /30 mask, 239.1.1.1 and 239.1.1.2 share the same masked group (239.1.1.0).
+        let (g1, g2) = (Ipv4Addr::new(239, 1, 1, 1), Ipv4Addr::new(239, 1, 1, 2));
+        let (rp1, rp2) = (Ipv4Addr::new(10, 255, 0, 1), Ipv4Addr::new(10, 255, 0, 2));
         assert_eq!(rfc5059_bsr_hash(g1, 30, rp1), rfc5059_bsr_hash(g2, 30, rp1));
         assert_ne!(rfc5059_bsr_hash(g1, 30, rp1), rfc5059_bsr_hash(g1, 30, rp2));
-        // Hash value is always 31-bit non-negative per RFC 5059.
         assert!(rfc5059_bsr_hash(g1, 30, rp1) <= 0x7fff_ffff);
 
-        // IPv6 BSR hash masks group prefix and distinguishes C-RPs.
         let g6_a: Ipv6Addr = "ff0e::1:1".parse().unwrap();
         let g6_b: Ipv6Addr = "ff0e::1:2".parse().unwrap();
         let c6_1: Ipv6Addr = "2001:db8::1".parse().unwrap();
@@ -1183,218 +890,113 @@ mod tests {
 
     #[test]
     fn auto_rp_mapping_agent_and_scoped_bsr_crp_election() {
-        let mut ma = NeutralConfig::new();
-        ma.system.hostname = Some("ma".into());
-        ma.interfaces
-            .insert("Loopback0".into(), iface("Loopback0", p4(10, 0, 0, 10, 32)));
+        let mut ma = node("ma", &[("Loopback0", p4(10, 0, 0, 10, 32))]);
         let m_ma = ma.multicast_mut().default_vrf_mut();
         m_ma.enabled = true;
         m_ma.rp_config.auto_rp_mapping_agent = Some("Loopback0".into());
-        m_ma.rp_config.auto_rp_candidates.push(RpCandidate {
-            source_iface: "Loopback0".into(),
-            group_acl: None,
-            group_prefixes: vec![IpPrefix::V4(p4(239, 200, 0, 0, 16))],
-            priority: 192,
-            bidir: false,
-            holdtime_secs: None,
-        });
+        m_ma.rp_config
+            .auto_rp_candidates
+            .push(crp(p4(239, 200, 0, 0, 16), 192));
 
-        let mut crp2 = NeutralConfig::new();
-        crp2.system.hostname = Some("crp2".into());
-        crp2.interfaces
-            .insert("Loopback0".into(), iface("Loopback0", p4(10, 0, 0, 20, 32)));
+        let mut crp2 = node("crp2", &[("Loopback0", p4(10, 0, 0, 20, 32))]);
         let m_c2 = crp2.multicast_mut().default_vrf_mut();
         m_c2.enabled = true;
-        m_c2.rp_config.auto_rp_candidates.push(RpCandidate {
-            source_iface: "Loopback0".into(),
-            group_acl: None,
-            group_prefixes: vec![IpPrefix::V4(p4(239, 200, 0, 0, 16))],
-            priority: 192,
-            bidir: false,
-            holdtime_secs: None,
-        });
-        // Also configure BSR with scoped group 239.100.0.0/16 ONLY so 239.200.1.1 falls through to Auto-RP!
+        m_c2.rp_config
+            .auto_rp_candidates
+            .push(crp(p4(239, 200, 0, 0, 16), 192));
         m_c2.rp_config.bsr_candidate = Some(BsrCandidate {
             source_iface: "Loopback0".into(),
             hash_mask_len: 30,
             priority: 100,
             scope_prefix: None,
         });
-        m_c2.rp_config.rp_candidates.push(RpCandidate {
-            source_iface: "Loopback0".into(),
-            group_acl: None,
-            group_prefixes: vec![IpPrefix::V4(p4(239, 100, 0, 0, 16))],
-            priority: 100,
-            bidir: false,
-            holdtime_secs: None,
-        });
+        m_c2.rp_config
+            .rp_candidates
+            .push(crp(p4(239, 100, 0, 0, 16), 100));
 
-        let mut snap = NetworkSnapshot::new();
-        snap.insert_devices([
-            ("ma".into(), NeutralDeviceConfig::from_model(ma)),
-            ("crp2".into(), NeutralDeviceConfig::from_model(crp2)),
-        ]);
-
-        // 239.100.1.1 matches BSR C-RP (10.0.0.20).
-        let bsr_win = resolve_rp_for_group(&snap, "ma", DEFAULT_VRF, v4(239, 100, 1, 1), &[], 30);
-        assert_eq!(bsr_win, Some((v4(10, 0, 0, 20), RpOrigin::Bsr, false)));
-
-        // 239.200.1.1 skips out-of-scope BSR C-RP and elects highest-IP Auto-RP candidate (10.0.0.20 > 10.0.0.10)!
-        let autorp_win =
-            resolve_rp_for_group(&snap, "ma", DEFAULT_VRF, v4(239, 200, 1, 1), &[], 30);
+        let s = snap([("ma", ma), ("crp2", crp2)]);
         assert_eq!(
-            autorp_win,
+            resolve_rp_for_group(&s, "ma", DEFAULT_VRF, v4(239, 100, 1, 1), &[], 30),
+            Some((v4(10, 0, 0, 20), RpOrigin::Bsr, false))
+        );
+        assert_eq!(
+            resolve_rp_for_group(&s, "ma", DEFAULT_VRF, v4(239, 200, 1, 1), &[], 30),
             Some((v4(10, 0, 0, 20), RpOrigin::AutoRp, false))
         );
     }
 
     #[test]
     fn fhr_register_to_anycast_rp_and_msdp_sa_filter_and_split_horizon() {
-        // Topology: fhr --- rp1 (anycast 10.255.0.1, orig 10.0.0.1) --- rp2 (orig 10.0.0.2) --- rp3 (orig 10.0.0.3)
-        // rp1, rp2, rp3 are in MSDP mesh-group "MESH1" (rp1<->rp2 and rp2<->rp3, NOT rp1<->rp3):
-        // split-horizon must prevent rp2 from re-forwarding rp1's mesh-group SA to rp3!
-        let mut fhr = NeutralConfig::new();
-        fhr.system.hostname = Some("fhr".into());
-        fhr.interfaces
-            .insert("Ethernet0".into(), iface("Ethernet0", p4(10, 1, 12, 1, 30)));
-        fhr.routing.static_routes.push(StaticRoute {
-            vrf: DEFAULT_VRF.into(),
-            prefix: IpPrefix::V4(p4(10, 255, 0, 1, 32)),
-            next_hop: StaticRouteNextHop::Ip {
+        let mut fhr = node("fhr", &[("Ethernet0", p4(10, 1, 12, 1, 30))]);
+        fhr.routing.static_routes.push(static_route(
+            DEFAULT_VRF,
+            p4(10, 255, 0, 1, 32),
+            StaticRouteNextHop::Ip {
                 address: v4(10, 1, 12, 2),
             },
-            admin_distance: Some(1),
-            tag: None,
-            track_id: None,
-            as_path: Vec::new(),
-            color: None,
-            color2: None,
-            no_resolve: false,
-        });
+            1,
+        ));
         let mfhr = fhr.multicast_mut();
         mfhr.default_vrf_mut().enabled = true;
         mfhr.interface_mut("Ethernet0").pim_mode = Some(PimMode::Sparse);
         mfhr.default_vrf_mut()
             .rp_config
             .static_rps
-            .push(StaticRpEntry {
-                rp_addr: v4(10, 255, 0, 1),
-                group_acl: None,
-                group_prefixes: vec![],
-                bidir: false,
-                override_dynamic: false,
-            });
-        // Two active sources on FHR: 239.1.1.1 (permitted) and 239.99.1.1 (denied by SA filter on rp2).
-        mfhr.default_vrf_mut()
-            .active_sources
-            .push(MulticastActiveSource {
-                source: v4(192, 168, 1, 10),
-                group: v4(239, 1, 1, 1),
-                ingress_iface: None,
-                rate_kbps: None,
-            });
-        mfhr.default_vrf_mut()
-            .active_sources
-            .push(MulticastActiveSource {
-                source: v4(192, 168, 1, 10),
-                group: v4(239, 99, 1, 1),
-                ingress_iface: None,
-                rate_kbps: None,
-            });
+            .push(static_rp(v4(10, 255, 0, 1)));
+        mfhr.default_vrf_mut().active_sources.extend([
+            active_src(v4(192, 168, 1, 10), v4(239, 1, 1, 1), None, None),
+            active_src(v4(192, 168, 1, 10), v4(239, 99, 1, 1), None, None),
+        ]);
 
-        let mut rp1 = NeutralConfig::new();
-        rp1.system.hostname = Some("rp1".into());
-        rp1.interfaces
-            .insert("Ethernet0".into(), iface("Ethernet0", p4(10, 1, 12, 2, 30)));
-        rp1.interfaces
-            .insert("Loopback0".into(), iface("Loopback0", p4(10, 0, 0, 1, 32)));
-        rp1.interfaces.insert(
-            "Loopback1".into(),
-            iface("Loopback1", p4(10, 255, 0, 1, 32)),
+        let mut rp1 = node(
+            "rp1",
+            &[
+                ("Ethernet0", p4(10, 1, 12, 2, 30)),
+                ("Loopback0", p4(10, 0, 0, 1, 32)),
+                ("Loopback1", p4(10, 255, 0, 1, 32)),
+            ],
         );
         let mrp1 = rp1.multicast_mut();
         mrp1.default_vrf_mut().enabled = true;
         mrp1.interface_mut("Ethernet0").pim_mode = Some(PimMode::Sparse);
         mrp1.default_vrf_mut().msdp = Some(MsdpVrfConfig {
             originator_id: Some("Loopback0".into()),
-            peers: vec![MsdpPeer {
-                peer_ip: v4(10, 0, 0, 2),
-                connect_source: Some("Loopback0".into()),
-                mesh_group: Some("MESH1".into()),
-                sa_filter_in: None,
-                sa_filter_out: None,
-                default_peer: false,
-                password: None,
-            }],
+            peers: vec![msdp_peer(v4(10, 0, 0, 2), "MESH1", None)],
         });
 
-        let mut rp2 = NeutralConfig::new();
-        rp2.system.hostname = Some("rp2".into());
-        rp2.interfaces
-            .insert("Loopback0".into(), iface("Loopback0", p4(10, 0, 0, 2, 32)));
-        let mut deny_99 = AclLine::new(AclAction::Deny);
-        deny_99.src_prefix = Some(p4(239, 99, 0, 0, 16));
-        let allow_all = AclLine::new(AclAction::Permit);
+        let mut rp2 = node("rp2", &[("Loopback0", p4(10, 0, 0, 2, 32))]);
         rp2.security_mut().ipv4_acls.insert(
             "SA_IN_FILTER".into(),
-            IpAccessList {
-                name: "SA_IN_FILTER".into(),
-                lines: vec![deny_99, allow_all],
-            },
+            acl_v4(
+                "SA_IN_FILTER",
+                &[
+                    (AclAction::Deny, Some(p4(239, 99, 0, 0, 16))),
+                    (AclAction::Permit, None),
+                ],
+            ),
         );
         rp2.multicast_mut().default_vrf_mut().enabled = true;
         rp2.multicast_mut().default_vrf_mut().msdp = Some(MsdpVrfConfig {
             originator_id: Some("Loopback0".into()),
             peers: vec![
-                MsdpPeer {
-                    peer_ip: v4(10, 0, 0, 1),
-                    connect_source: Some("Loopback0".into()),
-                    mesh_group: Some("MESH1".into()),
-                    sa_filter_in: Some("SA_IN_FILTER".into()),
-                    sa_filter_out: None,
-                    default_peer: false,
-                    password: None,
-                },
-                MsdpPeer {
-                    peer_ip: v4(10, 0, 0, 3),
-                    connect_source: Some("Loopback0".into()),
-                    mesh_group: Some("MESH1".into()),
-                    sa_filter_in: None,
-                    sa_filter_out: None,
-                    default_peer: false,
-                    password: None,
-                },
+                msdp_peer(v4(10, 0, 0, 1), "MESH1", Some("SA_IN_FILTER")),
+                msdp_peer(v4(10, 0, 0, 3), "MESH1", None),
             ],
         });
 
-        let mut rp3 = NeutralConfig::new();
-        rp3.system.hostname = Some("rp3".into());
-        rp3.interfaces
-            .insert("Loopback0".into(), iface("Loopback0", p4(10, 0, 0, 3, 32)));
+        let mut rp3 = node("rp3", &[("Loopback0", p4(10, 0, 0, 3, 32))]);
         rp3.multicast_mut().default_vrf_mut().enabled = true;
         rp3.multicast_mut().default_vrf_mut().msdp = Some(MsdpVrfConfig {
             originator_id: Some("Loopback0".into()),
-            peers: vec![MsdpPeer {
-                peer_ip: v4(10, 0, 0, 2),
-                connect_source: Some("Loopback0".into()),
-                mesh_group: Some("MESH1".into()),
-                sa_filter_in: None,
-                sa_filter_out: None,
-                default_peer: false,
-                password: None,
-            }],
+            peers: vec![msdp_peer(v4(10, 0, 0, 2), "MESH1", None)],
         });
 
-        let mut snap = NetworkSnapshot::new();
-        snap.insert_devices([
-            ("fhr".into(), NeutralDeviceConfig::from_model(fhr)),
-            ("rp1".into(), NeutralDeviceConfig::from_model(rp1)),
-            ("rp2".into(), NeutralDeviceConfig::from_model(rp2)),
-            ("rp3".into(), NeutralDeviceConfig::from_model(rp3)),
-        ]);
-        let dp = Dataplane::from_snapshot(&snap);
-
-        // rp1 learned both sources via PIM Register from fhr; rp2 accepted 239.1.1.1 and filtered 239.99.1.1!
+        let dp = Dataplane::from_snapshot(&snap([
+            ("fhr", fhr),
+            ("rp1", rp1),
+            ("rp2", rp2),
+            ("rp3", rp3),
+        ]));
         let rp2_sas = dp
             .multicast()
             .msdp_sa_caches
@@ -1402,8 +1004,6 @@ mod tests {
             .expect("rp2 cache");
         assert!(rp2_sas.iter().any(|s| s.group == v4(239, 1, 1, 1)));
         assert!(!rp2_sas.iter().any(|s| s.group == v4(239, 99, 1, 1)));
-
-        // Mesh-group split-horizon prevented rp2 from re-advertising MESH1 SA to rp3!
         assert!(
             !dp.multicast()
                 .msdp_sa_caches

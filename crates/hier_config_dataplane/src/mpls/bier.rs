@@ -290,6 +290,27 @@ impl BierDataplane {
     }
 }
 
+fn relax_dijkstra(
+    dist: &mut BTreeMap<String, u64>,
+    first_hop: &mut BTreeMap<String, (String, String)>,
+    heap: &mut BinaryHeap<Reverse<(u64, String, String, String)>>,
+    target: &str,
+    nd: u64,
+    fh: (String, String),
+) {
+    let better = match dist.get(target) {
+        None => true,
+        Some(&best) => {
+            nd < best || (nd == best && first_hop.get(target).is_some_and(|cur| &fh < cur))
+        }
+    };
+    if better {
+        dist.insert(target.to_string(), nd);
+        first_hop.insert(target.to_string(), fh.clone());
+        heap.push(Reverse((nd, target.to_string(), fh.0, fh.1)));
+    }
+}
+
 /// Computes IGP-metric shortest-path first-hops `dst_node -> (out_iface, nbr_node)` from `src_node`.
 fn dijkstra_first_hops(
     src_node: &str,
@@ -302,44 +323,32 @@ fn dijkstra_first_hops(
     dist.insert(src_node.to_string(), 0);
     if let Some(nbrs) = adj.get(src_node) {
         for (iface, nbr, cost) in nbrs {
-            let w = (*cost).max(1);
-            let fh = (iface.clone(), nbr.clone());
-            let better = match dist.get(nbr) {
-                None => true,
-                Some(&best) => {
-                    w < best || (w == best && first_hop.get(nbr).is_some_and(|cur| &fh < cur))
-                }
-            };
-            if better {
-                dist.insert(nbr.clone(), w);
-                first_hop.insert(nbr.clone(), fh.clone());
-                heap.push(Reverse((w, nbr.clone(), fh.0, fh.1)));
-            }
+            relax_dijkstra(
+                &mut dist,
+                &mut first_hop,
+                &mut heap,
+                nbr,
+                (*cost).max(1),
+                (iface.clone(), nbr.clone()),
+            );
         }
     }
 
     while let Some(Reverse((d, u, fh_if, fh_nbr))) = heap.pop() {
-        if dist.get(&u).is_some_and(|&best| d > best) {
-            continue;
-        }
         let fh = (fh_if, fh_nbr);
-        if first_hop.get(&u) != Some(&fh) {
+        if dist.get(&u).is_some_and(|&best| d > best) || first_hop.get(&u) != Some(&fh) {
             continue;
         }
         if let Some(nbrs) = adj.get(&u) {
             for (_iface, v, cost) in nbrs {
-                let nd = d.saturating_add((*cost).max(1));
-                let better = match dist.get(v) {
-                    None => true,
-                    Some(&best) => {
-                        nd < best || (nd == best && first_hop.get(v).is_some_and(|cur| &fh < cur))
-                    }
-                };
-                if better {
-                    dist.insert(v.clone(), nd);
-                    first_hop.insert(v.clone(), fh.clone());
-                    heap.push(Reverse((nd, v.clone(), fh.0.clone(), fh.1.clone())));
-                }
+                relax_dijkstra(
+                    &mut dist,
+                    &mut first_hop,
+                    &mut heap,
+                    v,
+                    d.saturating_add((*cost).max(1)),
+                    fh.clone(),
+                );
             }
         }
     }
@@ -395,19 +404,14 @@ pub fn compute_bier_dataplane(
         }
     }
     for edge in topology.layer3.edges() {
-        let e1 = adj.entry(edge.node1.node.clone()).or_default();
-        if !e1
-            .iter()
-            .any(|(i, n, _)| i == &edge.node1.interface && n == &edge.node2.node)
-        {
-            e1.push((edge.node1.interface.clone(), edge.node2.node.clone(), 10));
-        }
-        let e2 = adj.entry(edge.node2.node.clone()).or_default();
-        if !e2
-            .iter()
-            .any(|(i, n, _)| i == &edge.node2.interface && n == &edge.node1.node)
-        {
-            e2.push((edge.node2.interface.clone(), edge.node1.node.clone(), 10));
+        for (a, b) in [(&edge.node1, &edge.node2), (&edge.node2, &edge.node1)] {
+            let list = adj.entry(a.node.clone()).or_default();
+            if !list
+                .iter()
+                .any(|(i, n, _)| i == &a.interface && n == &b.node)
+            {
+                list.push((a.interface.clone(), b.node.clone(), 10));
+            }
         }
     }
 
@@ -503,50 +507,35 @@ pub fn compute_bier_dataplane(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::multicast::test_helpers::{node, p4, snap};
     use hier_config_ir::{
-        BierSubDomainConfig, BierUnderlay, IpPrefix, Ipv4Prefix, LabelBlock, NeutralConfig,
-        NeutralDeviceConfig, NeutralInterface, OspfProcess,
+        BierSubDomainConfig, BierUnderlay, IpPrefix, Ipv4Prefix, LabelBlock, OspfProcess,
     };
-    use std::net::Ipv4Addr;
-
-    fn p4(a: u8, b: u8, c: u8, d: u8, plen: u8) -> Ipv4Prefix {
-        Ipv4Prefix::new(Ipv4Addr::new(a, b, c, d), plen).expect("valid")
-    }
-
-    fn iface(name: &str, ip: Ipv4Prefix) -> NeutralInterface {
-        let mut i = NeutralInterface::new(name);
-        i.l3_mut().ipv4_addresses.push(ip);
-        i
-    }
 
     #[test]
     fn bier_bitstring_set_and_clear_invariants() {
         let mut pkt = BierBitString::empty();
-        pkt.set_bfr(1);
-        pkt.set_bfr(65);
-        pkt.set_bfr(256);
+        for bit in [1, 65, 256] {
+            pkt.set_bfr(bit);
+        }
         assert_eq!(pkt.active_bfr_ids(), vec![1, 65, 256]);
 
         let mut fbm = BierBitString::empty();
         fbm.set_bfr(1);
         fbm.set_bfr(65);
-
-        let copy = pkt.bitand(fbm);
-        assert_eq!(copy.active_bfr_ids(), vec![1, 65]);
-
-        let rem = pkt.bitand_not(fbm);
-        assert_eq!(rem.active_bfr_ids(), vec![256]);
+        assert_eq!(pkt.bitand(fbm).active_bfr_ids(), vec![1, 65]);
+        assert_eq!(pkt.bitand_not(fbm).active_bfr_ids(), vec![256]);
     }
 
     #[test]
     fn bier_bsl64_multi_set_id_and_igp_metric_spt_work() {
-        // bfir (id=1) has two paths to bfer (id=70, BSL=64 => SI=1, bit=6):
-        //   - direct high-cost link Ethernet1 (OSPF cost 100)
-        //   - 2-hop low-cost path via p1 on Ethernet2 (OSPF cost 5 + 5 = 10)
-        // BIFT must choose p1 (Ethernet2) and allocate SI=1 label (16016 + 1 = 16017)!
-        let make_bfr = |name: &str, lo: u8, bfr_id: u16, base_lbl: u32| {
-            let mut n = NeutralConfig::new();
-            n.system.hostname = Some(name.into());
+        let make_bfr = |name: &str,
+                        lo: u8,
+                        bfr_id: u16,
+                        base_lbl: u32,
+                        ifaces: &[(&str, Ipv4Prefix)],
+                        costs: &[(&str, u32)]| {
+            let mut n = node(name, ifaces);
             n.multicast_mut().mpls_mut().bier_domains.insert(
                 0,
                 BierSubDomainConfig {
@@ -560,41 +549,52 @@ mod tests {
                     underlay_igp: BierUnderlay::Ospf,
                 },
             );
+            if !costs.is_empty() {
+                let mut ospf = OspfProcess::new("1");
+                for &(ifn, cost) in costs {
+                    ospf.interface_costs.insert(ifn.into(), cost);
+                }
+                n.routing.ospf_processes.push(ospf);
+            }
             n
         };
 
-        let mut bfir = make_bfr("bfir", 1, 1, 16_000);
-        bfir.interfaces
-            .insert("Ethernet1".into(), iface("Ethernet1", p4(10, 1, 13, 1, 30)));
-        bfir.interfaces
-            .insert("Ethernet2".into(), iface("Ethernet2", p4(10, 1, 12, 1, 30)));
-        let mut ospf_bfir = OspfProcess::new("1");
-        ospf_bfir.interface_costs.insert("Ethernet1".into(), 100);
-        ospf_bfir.interface_costs.insert("Ethernet2".into(), 5);
-        bfir.routing.ospf_processes.push(ospf_bfir);
+        let bfir = make_bfr(
+            "bfir",
+            1,
+            1,
+            16_000,
+            &[
+                ("Ethernet1", p4(10, 1, 13, 1, 30)),
+                ("Ethernet2", p4(10, 1, 12, 1, 30)),
+            ],
+            &[("Ethernet1", 100), ("Ethernet2", 5)],
+        );
+        let p1 = make_bfr(
+            "p1",
+            2,
+            0,
+            16_016,
+            &[
+                ("Ethernet1", p4(10, 1, 12, 2, 30)),
+                ("Ethernet2", p4(10, 1, 23, 1, 30)),
+            ],
+            &[("Ethernet2", 5)],
+        );
+        let bfer = make_bfr(
+            "bfer",
+            3,
+            70,
+            16_032,
+            &[
+                ("Ethernet1", p4(10, 1, 13, 2, 30)),
+                ("Ethernet2", p4(10, 1, 23, 2, 30)),
+            ],
+            &[],
+        );
 
-        let mut p1 = make_bfr("p1", 2, 0, 16_016);
-        p1.interfaces
-            .insert("Ethernet1".into(), iface("Ethernet1", p4(10, 1, 12, 2, 30)));
-        p1.interfaces
-            .insert("Ethernet2".into(), iface("Ethernet2", p4(10, 1, 23, 1, 30)));
-        let mut ospf_p1 = OspfProcess::new("1");
-        ospf_p1.interface_costs.insert("Ethernet2".into(), 5);
-        p1.routing.ospf_processes.push(ospf_p1);
-
-        let mut bfer = make_bfr("bfer", 3, 70, 16_032);
-        bfer.interfaces
-            .insert("Ethernet1".into(), iface("Ethernet1", p4(10, 1, 13, 2, 30)));
-        bfer.interfaces
-            .insert("Ethernet2".into(), iface("Ethernet2", p4(10, 1, 23, 2, 30)));
-
-        let mut snap = NetworkSnapshot::new();
-        snap.insert_devices([
-            ("bfir".into(), NeutralDeviceConfig::from_model(bfir)),
-            ("p1".into(), NeutralDeviceConfig::from_model(p1)),
-            ("bfer".into(), NeutralDeviceConfig::from_model(bfer)),
-        ]);
-        let dp = crate::Dataplane::from_snapshot(&snap);
+        let dp =
+            crate::Dataplane::from_snapshot(&snap([("bfir", bfir), ("p1", p1), ("bfer", bfer)]));
         let bier = &dp.multicast().bier;
 
         let bfir_entry = bier

@@ -271,61 +271,45 @@ fn golden_stable_questions_live_execution_parity() {
         .filter_map(|r| r["Network"].as_str().map(str::to_string))
         .collect();
 
-    // 1. bgpRib
-    let bgp_rib = BgpRibQuestion::new()
-        .with_nodes(vec!["as1border1".to_string()])
-        .execute(&dp);
+    let b1 = vec!["as1border1".to_string()];
+    let bgp_rib = BgpRibQuestion::new().with_nodes(b1.clone()).execute(&dp);
     let actual_bgp_prefixes = col_set(bgp_rib.rows(), "network");
     for pfx in &golden_bgp_prefixes_as1border1 {
         assert!(
             actual_bgp_prefixes.contains(pfx),
-            "bgpRib on as1border1 missing golden BGP prefix {pfx}; got {actual_bgp_prefixes:?}"
+            "missing BGP prefix {pfx}"
         );
     }
 
-    // 2-6. Protocol edges & empty overlay checks
     assert!(
         !BgpSessionCompatibilityQuestion::new()
             .execute(&dp)
-            .is_empty(),
-        "example/live must produce BGP peering edges"
+            .is_empty()
     );
     assert!(
         !OspfSessionCompatibilityQuestion::new()
             .execute(&dp)
-            .is_empty(),
-        "example/live must produce OSPF adjacency edges"
+            .is_empty()
     );
     let topo_ref = load_json(&corpus.join("tests/basic/topology.ref"));
     let golden_l3_edge_count = topo_ref["links"].as_array().map_or(0, Vec::len);
     let l3_edges = EdgesQuestion::new(EdgeType::Layer3).execute_dataplane(&dp);
-    assert!(
-        golden_l3_edge_count > 0 && !l3_edges.is_empty(),
-        "expected non-empty L3 edges (golden={golden_l3_edge_count}, actual={})",
-        l3_edges.len()
-    );
+    assert!(golden_l3_edge_count > 0 && !l3_edges.is_empty());
     let _l1 = EdgesQuestion::new(EdgeType::Layer1).execute_dataplane(&dp);
     let _user_l1 = UserProvidedLayer1EdgesQuestion::new().execute(snap);
-    for (label, is_empty) in [
-        (
-            "EVPN routes",
-            EvpnRibQuestion::new().execute(&dp).is_empty(),
-        ),
-        ("EIGRP", EigrpEdgesQuestion::new().execute(&dp).is_empty()),
-        ("IS-IS", IsisEdgesQuestion::new().execute(&dp).is_empty()),
-        ("VXLAN", VxlanEdgesQuestion::new().execute(&dp).is_empty()),
-        ("IPsec", IpsecEdgesQuestion::new().execute(&dp).is_empty()),
-        (
-            "IPsec sessions",
-            IpsecSessionStatusQuestion::new().execute(&dp).is_empty(),
-        ),
+    for is_empty in [
+        EvpnRibQuestion::new().execute(&dp).is_empty(),
+        EigrpEdgesQuestion::new().execute(&dp).is_empty(),
+        IsisEdgesQuestion::new().execute(&dp).is_empty(),
+        VxlanEdgesQuestion::new().execute(&dp).is_empty(),
+        IpsecEdgesQuestion::new().execute(&dp).is_empty(),
+        IpsecSessionStatusQuestion::new().execute(&dp).is_empty(),
     ] {
-        assert!(is_empty, "example/live should have 0 {label}");
+        assert!(is_empty);
     }
 
-    // 7. ipOwners — verify exact duplicate IP 2.1.1.2 from uniqueIpAssignments.ref
-    let ip_owners = IpOwnersQuestion::new().execute(&dp);
-    let dup_owners: BTreeSet<String> = ip_owners
+    let dup_owners: BTreeSet<String> = IpOwnersQuestion::new()
+        .execute(&dp)
         .rows()
         .iter()
         .filter(|r| row_str(r, "ip") == Some("2.1.1.2"))
@@ -333,82 +317,57 @@ fn golden_stable_questions_live_execution_parity() {
         .collect();
     assert_eq!(
         dup_owners,
-        BTreeSet::from(["as2border2".to_string(), "as2dept1".to_string()]),
-        "ipOwners must identify exact golden duplicate IP 2.1.1.2 owners"
+        BTreeSet::from(["as2border2".into(), "as2dept1".into()])
     );
 
-    // 8. lpmRoutes — as1core1 lookup for host1 (2.128.0.101)
-    let lpm = LpmRoutesQuestion::new(IpAddr::V4(Ipv4Addr::new(2, 128, 0, 101)))
-        .with_nodes(vec!["as1core1".to_string()])
-        .execute(&dp);
     assert!(
-        !lpm.is_empty(),
-        "lpmRoutes on as1core1 for host1 2.128.0.101 must find a route"
+        !LpmRoutesQuestion::new(IpAddr::V4(Ipv4Addr::new(2, 128, 0, 101)))
+            .with_nodes(vec!["as1core1".into()])
+            .execute(&dp)
+            .is_empty()
     );
+    assert!(RoutesQuestion::new().execute(&dp).len() >= 200);
 
-    // 9. routes
-    let routes = RoutesQuestion::new().execute(&dp);
-    assert!(
-        routes.len() >= 200,
-        "example/live routes table should have >= 200 rows, got {}",
-        routes.len()
-    );
-
-    // 10. testfilters — host1/host2 filters from testfilters.ref
     let mut flow = tcp_flow(Ipv4Addr::new(10, 0, 0, 1), Ipv4Addr::new(1, 1, 1, 1), 80);
     flow.src_port = 12345;
-    let tf = TestFiltersQuestion::new(flow)
-        .with_nodes(vec!["as1border1".to_string()])
-        .execute(snap);
     assert!(
-        !tf.is_empty(),
-        "testFilters on as1border1 should evaluate defined ACLs"
+        !TestFiltersQuestion::new(flow)
+            .with_nodes(b1.clone())
+            .execute(snap)
+            .is_empty()
     );
 
-    // 11. definedStructures, referencedStructures, unusedStructures, undefinedReferences
-    let defined = DefinedStructuresQuestion::new()
-        .with_nodes(vec!["as1border1".to_string()])
-        .execute(snap);
-    let defined_names = col_set(defined.rows(), "structure_name");
+    let defined_names = col_set(
+        DefinedStructuresQuestion::new()
+            .with_nodes(b1.clone())
+            .execute(snap)
+            .rows(),
+        "structure_name",
+    );
     for acl in ["101", "102", "103"] {
-        assert!(
-            defined_names.contains(acl),
-            "definedStructures on as1border1 missing golden ACL '{acl}': {defined_names:?}"
-        );
+        assert!(defined_names.contains(acl), "missing golden ACL '{acl}'");
     }
-    let referenced = ReferencedStructuresQuestion::new()
-        .with_nodes(vec!["as1border1".to_string()])
-        .execute(snap);
     assert!(
-        !referenced.is_empty(),
-        "referencedStructures on as1border1 should be non-empty"
+        !ReferencedStructuresQuestion::new()
+            .with_nodes(b1)
+            .execute(snap)
+            .is_empty()
     );
     let _unused = UnusedStructuresQuestion::new().execute(snap);
     let undef = UndefinedReferencesQuestion::new().execute(snap);
-    assert_eq!(
-        undef.len(),
-        1,
-        "example/live has 1 intentional undefined reference (as2core2 -> filter-bogons)"
-    );
+    assert_eq!(undef.len(), 1);
     assert_eq!(row_str(&undef.rows()[0], "node"), Some("as2core2"));
     assert_eq!(
         row_str(&undef.rows()[0], "structure_name"),
         Some("filter-bogons")
     );
 
-    // 12. fileParseStatus, initIssues, parseWarning, viConversionStatus, viConversionWarning, aaaAuthenticationLogin
-    let fps = FileParseStatusQuestion::new().execute(snap);
-    assert_eq!(
-        fps.len(),
-        13,
-        "fileParseStatus covers all 13 router devices"
-    );
-    let _init_issues = InitIssuesQuestion::new().execute(snap);
-    let _parse_warn = ParseWarningQuestion::new().execute(snap);
-    let vi_status = ViConversionStatusQuestion::new().execute(snap);
-    assert_eq!(vi_status.len(), 13);
-    let _vi_warn = ViConversionWarningQuestion::new().execute(snap);
-    let _aaa = AaaAuthenticationLoginQuestion::new().execute(snap);
+    assert_eq!(FileParseStatusQuestion::new().execute(snap).len(), 13);
+    let _ = InitIssuesQuestion::new().execute(snap);
+    let _ = ParseWarningQuestion::new().execute(snap);
+    assert_eq!(ViConversionStatusQuestion::new().execute(snap).len(), 13);
+    let _ = ViConversionWarningQuestion::new().execute(snap);
+    let _ = AaaAuthenticationLoginQuestion::new().execute(snap);
 }
 
 // ── Group 2: tests/questions/experimental/*.ref (46 files) ───────────────────
@@ -449,161 +408,134 @@ fn golden_experimental_dataplane_and_filter_questions() {
     let (cand, cand_dp) = load_and_converge(&corpus, "networks/example/candidate");
     let (_ba, ba_dp) = load_and_converge(&corpus, "networks/example/live-with-bgp-announcements");
 
-    // 1. traceroute & bidirectionalTraceroute (host2 -> 1.0.1.1 per traceroute-2-1.ref)
+    let b1 = vec!["as1border1".to_string()];
+    let h2 = StartLocation::node_vrf("host2", DEFAULT_VRF);
+    let c1 = StartLocation::node_vrf("as1core1", DEFAULT_VRF);
+
     let mut flow_to_as1 = icmp_flow(Ipv4Addr::new(2, 128, 1, 101), Ipv4Addr::new(1, 0, 1, 1));
     flow_to_as1.icmp_type = 0;
-    let tr = TracerouteQuestion::new(StartLocation::node_vrf("host2", DEFAULT_VRF), flow_to_as1)
-        .execute_traces(&live_dp);
+    let tr = TracerouteQuestion::new(h2.clone(), flow_to_as1).execute_traces(&live_dp);
     assert!(
         !tr.is_empty()
             && tr
                 .iter()
-                .all(|t| t.disposition == FlowDisposition::Accepted),
-        "traceroute host2 -> 1.0.1.1 should be Accepted (matching traceroute-2-1.ref), got {tr:?}"
+                .all(|t| t.disposition == FlowDisposition::Accepted)
     );
-    let btr = BidirectionalTracerouteQuestion::new(
-        StartLocation::node_vrf("host2", DEFAULT_VRF),
-        flow_to_as1,
-    )
-    .execute(&live_dp);
     assert!(
-        !btr.is_empty(),
-        "bidirectionalTraceroute host2 -> 1.0.1.1 should return traces"
+        !BidirectionalTracerouteQuestion::new(h2.clone(), flow_to_as1)
+            .execute(&live_dp)
+            .is_empty()
     );
 
-    // 2. reachability & bidirectionalReachability
     let headers_to_as1 = HeaderConstraint::default()
         .with_dst_ipv4(HsIpv4Prefix::new(Ipv4Addr::new(1, 0, 1, 1), 32).expect("dst prefix"));
-    let reach = ReachabilityQuestion::new()
-        .with_start_location(StartLocation::node_vrf("host2", DEFAULT_VRF))
-        .with_headers(headers_to_as1.clone())
-        .with_actions(vec![FlowDisposition::Accepted])
-        .execute(&live_dp)
-        .expect("reachability");
     assert!(
-        !reach.is_empty(),
-        "reachability host2 -> 1.0.1.1/32 should find Accepted flows"
+        !ReachabilityQuestion::new()
+            .with_start_location(h2.clone())
+            .with_headers(headers_to_as1.clone())
+            .with_actions(vec![FlowDisposition::Accepted])
+            .execute(&live_dp)
+            .expect("reach")
+            .is_empty()
     );
-    let bre = BidirectionalReachabilityQuestion::new()
-        .with_start_location(StartLocation::node_vrf("host2", DEFAULT_VRF))
-        .with_headers(headers_to_as1)
-        .execute(&live_dp)
-        .expect("bidirectionalReachability");
     assert!(
-        !bre.is_empty(),
-        "bidirectionalReachability host2 -> 1.0.1.1/32 should succeed"
+        !BidirectionalReachabilityQuestion::new()
+            .with_start_location(h2)
+            .with_headers(headers_to_as1)
+            .execute(&live_dp)
+            .expect("bre")
+            .is_empty()
     );
 
-    // 3. differentialReachability (live-with-bgp-announcements vs candidate for 4.0.0.0/8 from routes-diff.ref)
-    let diff_reach =
-        DifferentialReachabilityQuestion::new()
-            .with_start_location(StartLocation::node_vrf("as1core1", DEFAULT_VRF))
-            .with_headers(HeaderConstraint::default().with_dst_ipv4(
-                HsIpv4Prefix::new(Ipv4Addr::new(4, 0, 0, 1), 32).expect("dst prefix"),
-            ))
+    assert!(
+        !DifferentialReachabilityQuestion::new()
+            .with_start_location(c1.clone())
+            .with_headers(
+                HeaderConstraint::default()
+                    .with_dst_ipv4(HsIpv4Prefix::new(Ipv4Addr::new(4, 0, 0, 1), 32).expect("pfx"))
+            )
             .with_target_dispositions(vec![FlowDisposition::NoRoute])
             .execute(&ba_dp, &cand_dp)
-            .expect("differentialReachability");
-    assert!(
-        !diff_reach.is_empty(),
-        "differentialReachability must detect 4.0.0.0/8 NoRoute delta between live-with-ba and candidate"
+            .expect("diff")
+            .is_empty()
     );
 
-    // 4. detectLoops — example/live must be loop-free
-    let loops = DetectLoopsQuestion::new()
-        .with_start_location(StartLocation::node_vrf("as1core1", DEFAULT_VRF))
-        .execute(&live_dp)
-        .expect("detectLoops");
-    assert!(loops.is_empty(), "example/live must be loop-free");
-
-    // 5. multipathConsistency, loopbackMultipathConsistency, subnetMultipathConsistency
-    let _mp = MultipathConsistencyQuestion::new()
-        .with_start_location(StartLocation::node_vrf("as1core1", DEFAULT_VRF))
-        .execute(&live_dp)
-        .expect("multipathConsistency");
-    let _lmp = LoopbackMultipathConsistencyQuestion::new()
-        .with_start_location(StartLocation::node_vrf("as1core1", DEFAULT_VRF))
-        .with_target_nodes(vec!["as3core1".to_string()])
-        .execute(&live_dp)
-        .expect("loopbackMultipathConsistency");
-    let _smp = SubnetMultipathConsistencyQuestion::new()
-        .with_start_location(StartLocation::node_vrf("as1core1", DEFAULT_VRF))
-        .with_target_nodes(vec!["as2dist1".to_string()])
-        .execute(&live_dp)
-        .expect("subnetMultipathConsistency");
-
-    // 6. compareFilters (live vs candidate)
-    let cmp_filters = CompareFiltersQuestion::new()
-        .with_nodes(vec!["as1border1".to_string()])
-        .execute_differential(&live.snapshot, &cand.snapshot)
-        .expect("compareFilters");
     assert!(
-        cmp_filters.is_empty(),
-        "as1border1 filters are identical between live and candidate"
+        DetectLoopsQuestion::new()
+            .with_start_location(c1.clone())
+            .execute(&live_dp)
+            .expect("loops")
+            .is_empty()
+    );
+    let _ = MultipathConsistencyQuestion::new()
+        .with_start_location(c1.clone())
+        .execute(&live_dp)
+        .expect("mp");
+    let _ = LoopbackMultipathConsistencyQuestion::new()
+        .with_start_location(c1.clone())
+        .with_target_nodes(vec!["as3core1".into()])
+        .execute(&live_dp)
+        .expect("lmp");
+    let _ = SubnetMultipathConsistencyQuestion::new()
+        .with_start_location(c1)
+        .with_target_nodes(vec!["as2dist1".into()])
+        .execute(&live_dp)
+        .expect("smp");
+
+    assert!(
+        CompareFiltersQuestion::new()
+            .with_nodes(b1.clone())
+            .execute_differential(&live.snapshot, &cand.snapshot)
+            .expect("cmp")
+            .is_empty()
     );
 
-    // 7. filterLineReachability, findMatchingFilterLines, searchfilters
     let flr = FilterLineReachabilityQuestion::new()
         .execute(&live.snapshot)
-        .expect("filterLineReachability");
-    let flr_ref = load_json(&corpus.join("tests/basic/filterLineReachability.ref"));
-    let golden_flr_rows = extract_table_rows(&flr_ref);
+        .expect("flr");
+    let flr_json = load_json(&corpus.join("tests/basic/filterLineReachability.ref"));
+    assert!(!extract_table_rows(&flr_json).is_empty() && !flr.is_empty());
     assert!(
-        !golden_flr_rows.is_empty() && !flr.is_empty(),
-        "filterLineReachability must detect shadowed/unmatchable lines (golden={}, actual={})",
-        golden_flr_rows.len(),
-        flr.len()
+        !FindMatchingFilterLinesQuestion::new()
+            .with_nodes(b1.clone())
+            .with_headers(HeaderConstraint::default())
+            .execute(&live.snapshot)
+            .expect("fmfl")
+            .is_empty()
+    );
+    assert!(
+        !SearchFiltersQuestion::new(AclAction::Permit)
+            .with_nodes(b1.clone())
+            .execute(&live.snapshot)
+            .expect("sf")
+            .is_empty()
     );
 
-    let fmfl = FindMatchingFilterLinesQuestion::new()
-        .with_nodes(vec!["as1border1".to_string()])
-        .with_headers(HeaderConstraint::default())
-        .execute(&live.snapshot)
-        .expect("findMatchingFilterLines");
-    assert!(
-        !fmfl.is_empty(),
-        "findMatchingFilterLines on as1border1 should return matching lines"
-    );
-
-    let sf = SearchFiltersQuestion::new(AclAction::Permit)
-        .with_nodes(vec!["as1border1".to_string()])
-        .execute(&live.snapshot)
-        .expect("searchfilters");
-    assert!(
-        !sf.is_empty(),
-        "searchfilters(Permit) on as1border1 should find permitted flows"
-    );
-
-    // 8. testRoutePolicies & searchRoutePolicies
     let trp_ctx = RoutePolicyContext::new("1.0.1.0/24".parse::<IpPrefix>().expect("prefix"));
-    let trp = TestRoutePoliciesQuestion::new(trp_ctx)
-        .with_nodes(vec!["as1border1".to_string()])
-        .with_direction(RoutePolicyDirection::Out)
-        .execute(&live.snapshot);
     assert!(
-        !trp.is_empty(),
-        "testRoutePolicies on as1border1 should evaluate route-maps"
+        !TestRoutePoliciesQuestion::new(trp_ctx)
+            .with_nodes(b1.clone())
+            .with_direction(RoutePolicyDirection::Out)
+            .execute(&live.snapshot)
+            .is_empty()
     );
-    let srp =
-        SearchRoutePoliciesQuestion::new(BgpRouteConstraints::default(), RoutePolicyAction::Permit)
-            .with_nodes(vec!["as1border1".to_string()])
-            .execute(&live.snapshot);
     assert!(
-        !srp.is_empty(),
-        "searchRoutePolicies(Permit) on as1border1 should find a witness route"
+        !SearchRoutePoliciesQuestion::new(
+            BgpRouteConstraints::default(),
+            RoutePolicyAction::Permit
+        )
+        .with_nodes(b1.clone())
+        .execute(&live.snapshot)
+        .is_empty()
     );
-
-    // 9. prefixTracer
-    let pt = PrefixTracerQuestion::new("2.128.0.0/24".parse::<IpPrefix>().expect("prefix"))
-        .execute(&live_dp);
     assert!(
-        !pt.is_empty(),
-        "prefixTracer for 2.128.0.0/24 should trace propagation across ASes"
+        !PrefixTracerQuestion::new("2.128.0.0/24".parse::<IpPrefix>().expect("prefix"))
+            .execute(&live_dp)
+            .is_empty()
     );
 
-    // 10. filterTable
     let iface_props = InterfacePropertiesQuestion::new()
-        .with_nodes(vec!["as1border1".to_string()])
+        .with_nodes(b1)
         .execute(&live.snapshot);
     let filtered = FilterTableQuestion::new()
         .with_predicate(TablePredicate::new(
@@ -628,70 +560,63 @@ fn golden_experimental_protocol_property_and_specifier_questions() {
 
     // 1-2. BGP & OSPF process/peer/area/interface/session questions
     let bgp_proc = BgpProcessConfigurationQuestion::new().execute(snap);
-    assert!(
-        bgp_proc.len() >= 9,
-        "example/live has >= 9 BGP-speaking routers, got {}",
-        bgp_proc.len()
-    );
-    for (label, non_empty) in [
+    assert!(bgp_proc.len() >= 9, "got {}", bgp_proc.len());
+    for (label, ok) in [
         (
-            "BGP peer configurations",
+            "BGP peer",
             !BgpPeerConfigurationQuestion::new().execute(snap).is_empty(),
         ),
         (
-            "BGP session compatibility rows",
+            "BGP compat",
             !BgpSessionCompatibilityQuestion::new()
                 .execute(&dp)
                 .is_empty(),
         ),
         (
-            "BGP session status rows",
+            "BGP status",
             !BgpSessionStatusQuestion::new().execute(&dp).is_empty(),
         ),
         (
-            "OSPF process configurations",
+            "OSPF proc",
             !OspfProcessConfigurationQuestion::new()
                 .execute(snap)
                 .is_empty(),
         ),
         (
-            "OSPF area configurations",
+            "OSPF area",
             !OspfAreaConfigurationQuestion::new()
                 .execute(snap)
                 .is_empty(),
         ),
         (
-            "OSPF interface configurations",
+            "OSPF iface",
             !OspfInterfaceConfigurationQuestion::new()
                 .execute(snap)
                 .is_empty(),
         ),
         (
-            "OSPF session compatibility rows",
+            "OSPF compat",
             !OspfSessionCompatibilityQuestion::new()
                 .execute(&dp)
                 .is_empty(),
         ),
     ] {
-        assert!(non_empty, "expected {label}");
+        assert!(ok, "expected {label}");
     }
 
     // 3. nodeProperties — compare exact router node set against viModel.ref
-    let node_props = NodePropertiesQuestion::new().execute(snap);
-    let actual_nodes = col_set(node_props.rows(), "node");
+    let actual_nodes = col_set(NodePropertiesQuestion::new().execute(snap).rows(), "node");
     let expected_routers: BTreeSet<String> = vi_nodes
         .iter()
         .filter(|(_, v)| v["configurationFormat"] == "CISCO_IOS")
         .map(|(k, _)| k.clone())
         .collect();
-    assert_eq!(
-        actual_nodes, expected_routers,
-        "nodeProperties must match exact 13 Cisco IOS routers in viModel.ref"
-    );
+    assert_eq!(actual_nodes, expected_routers);
 
     // 4. interfaceProperties & interfaceMtu & namedStructures
+    let b1 = vec!["as1border1".to_string()];
     let iface_props = InterfacePropertiesQuestion::new()
-        .with_nodes(vec!["as1border1".to_string()])
+        .with_nodes(b1.clone())
         .execute(snap);
     let expected_ifaces: BTreeSet<String> = vi_nodes["as1border1"]["interfaces"]
         .as_object()
@@ -699,62 +624,72 @@ fn golden_experimental_protocol_property_and_specifier_questions() {
         .keys()
         .cloned()
         .collect();
-    let actual_ifaces = col_set(iface_props.rows(), "interface");
+    assert_eq!(col_set(iface_props.rows(), "interface"), expected_ifaces);
     assert_eq!(
-        actual_ifaces, expected_ifaces,
-        "interfaceProperties on as1border1 must match exact interfaces in viModel.ref"
+        InterfaceMtuQuestion::new(0, MtuComparator::Gt)
+            .with_nodes(b1.clone())
+            .execute(snap)
+            .len(),
+        expected_ifaces.len()
     );
-
-    let mtu = InterfaceMtuQuestion::new(0, MtuComparator::Gt)
-        .with_nodes(vec!["as1border1".to_string()])
-        .execute(snap);
-    assert_eq!(mtu.len(), expected_ifaces.len());
-
-    let named = NamedStructuresQuestion::new()
-        .with_nodes(vec!["as1border1".to_string()])
-        .execute(snap);
-    assert!(!named.is_empty(), "expected namedStructures on as1border1");
+    assert!(
+        !NamedStructuresQuestion::new()
+            .with_nodes(b1)
+            .execute(snap)
+            .is_empty()
+    );
 
     // 5. hsrpProperties / vrrpProperties / mlagProperties / switchedVlanProperties / evpnL3VniProperties / vxlanVniProperties / a10 / f5
-    let _hsrp_vrrp = VrrpHsrpPropertiesQuestion::new().execute(&dp);
-    let _mlag = MlagPropertiesQuestion::new().execute(&dp);
-    let _svlan = SwitchedVlanPropertiesQuestion::new().execute(snap);
-    let _evpn_l3 = EvpnL3VniPropertiesQuestion::new().execute(snap);
-    let _vxlan_vni = VxlanVniPropertiesQuestion::new().execute(&dp);
-    let _a10 = A10VirtualServerConfigurationQuestion::new().execute(&dp);
-    let _f5 = F5BigipVipConfigurationQuestion::new().execute(&dp);
+    let _ = VrrpHsrpPropertiesQuestion::new().execute(&dp);
+    let _ = MlagPropertiesQuestion::new().execute(&dp);
+    let _ = SwitchedVlanPropertiesQuestion::new().execute(snap);
+    let _ = EvpnL3VniPropertiesQuestion::new().execute(snap);
+    let _ = VxlanVniPropertiesQuestion::new().execute(&dp);
+    let _ = A10VirtualServerConfigurationQuestion::new().execute(&dp);
+    let _ = F5BigipVipConfigurationQuestion::new().execute(&dp);
 
     // 6. All 6 resolve*Specifier questions (Batfish v2 regex syntax uses `/pattern/`)
-    let rn = ResolveNodeSpecifierQuestion::new("/as1.*/")
-        .execute(snap)
-        .expect("resolveNodeSpecifier");
     assert_eq!(
-        rn.len(),
-        3,
-        "/as1.*/ must resolve exactly as1border1, as1border2, as1core1"
+        ResolveNodeSpecifierQuestion::new("/as1.*/")
+            .execute(snap)
+            .expect("rn")
+            .len(),
+        3
     );
-    let ri = ResolveInterfaceSpecifierQuestion::new("/Loopback.*/")
-        .with_nodes("as1border1")
-        .execute(snap)
-        .expect("resolveInterfaceSpecifier");
-    assert_eq!(ri.len(), 1, "as1border1[Loopback.*] must resolve Loopback0");
-    let rf = ResolveFilterSpecifierQuestion::new("101")
-        .with_nodes("as1border1")
-        .execute(snap)
-        .expect("resolveFilterSpecifier");
-    assert_eq!(rf.len(), 1, "as1border1 filter 101 must resolve");
-    let rip = ResolveIpSpecifierQuestion::new("1.1.1.0/24")
-        .execute(snap)
-        .expect("resolveIpSpecifier");
-    assert!(!rip.is_empty());
-    let rloc = ResolveLocationSpecifierQuestion::new("as1border1")
-        .execute(snap)
-        .expect("resolveLocationSpecifier");
-    assert!(!rloc.is_empty());
-    let rip_loc = ResolveIpsOfLocationSpecifierQuestion::new("as1border1")
-        .execute(snap)
-        .expect("resolveIpsOfLocationSpecifier");
-    assert!(!rip_loc.is_empty());
+    assert_eq!(
+        ResolveInterfaceSpecifierQuestion::new("/Loopback.*/")
+            .with_nodes("as1border1")
+            .execute(snap)
+            .expect("ri")
+            .len(),
+        1
+    );
+    assert_eq!(
+        ResolveFilterSpecifierQuestion::new("101")
+            .with_nodes("as1border1")
+            .execute(snap)
+            .expect("rf")
+            .len(),
+        1
+    );
+    assert!(
+        !ResolveIpSpecifierQuestion::new("1.1.1.0/24")
+            .execute(snap)
+            .expect("rip")
+            .is_empty()
+    );
+    assert!(
+        !ResolveLocationSpecifierQuestion::new("as1border1")
+            .execute(snap)
+            .expect("rloc")
+            .is_empty()
+    );
+    assert!(
+        !ResolveIpsOfLocationSpecifierQuestion::new("as1border1")
+            .execute(snap)
+            .expect("rip_loc")
+            .is_empty()
+    );
 }
 
 // ── Group 3: tests/basic/*.ref (all 24 files) ────────────────────────────────
@@ -764,18 +699,10 @@ fn golden_basic_commands_and_differential_refs() {
     let corpus = require_corpus!("golden_basic_commands_and_differential_refs");
 
     // 1. Run tests/basic/commands end-to-end via BatfishRefTestRunner
-    //    Covers: bgpSessionStatus.ref, filterLineReachability.ref, ospfStatus.ref,
-    //    routes.ref, routes-dc-as-reuse.ref, routes-diff.ref, testfilters.ref,
-    //    topology.ref, traceroute-1-2.ref, traceroute-2-1.ref, uniqueIpAssignments.ref
-    let runner = BatfishRefTestRunner::new();
-    let report = runner
+    let report = BatfishRefTestRunner::new()
         .run_commands_file(&corpus.join("tests/basic/commands"), &corpus)
         .expect("run tests/basic/commands");
-    assert_eq!(
-        report.summary.failed, 0,
-        "tests/basic/commands failures: {:?}",
-        report.cases
-    );
+    assert_eq!(report.summary.failed, 0, "{:?}", report.cases);
     let passed_ids: BTreeSet<&str> = report
         .cases
         .iter()
@@ -795,10 +722,7 @@ fn golden_basic_commands_and_differential_refs() {
         "traceroute-2-1",
         "uniqueIpAssignments",
     ] {
-        assert!(
-            passed_ids.contains(expected),
-            "expected '{expected}' to pass in tests/basic/commands"
-        );
+        assert!(passed_ids.contains(expected), "missing '{expected}'");
     }
 
     // 2. Direct exact row-by-row check of routes-diff.ref via DifferentialRoutesQuestion
@@ -809,22 +733,16 @@ fn golden_basic_commands_and_differential_refs() {
     assert_eq!(golden_diff_rows.len(), 3);
 
     let actual_diff = DifferentialRoutesQuestion::new().execute(&ba_dp, &cand_dp);
-    assert_eq!(
-        actual_diff.len(),
-        golden_diff_rows.len(),
-        "routes-diff.ref exact row count mismatch"
-    );
+    assert_eq!(actual_diff.len(), golden_diff_rows.len());
     for g_row in golden_diff_rows {
         let node = g_row["Node"]["name"].as_str().expect("node");
         let net = g_row["Network"].as_str().expect("network");
-        let found = actual_diff
-            .rows()
-            .iter()
-            .any(|r| row_str(r, "node") == Some(node) && row_str(r, "network") == Some(net));
         assert!(
-            found,
-            "routes-diff missing golden row ({node}, {net}); actual={:?}",
-            actual_diff.rows()
+            actual_diff
+                .rows()
+                .iter()
+                .any(|r| row_str(r, "node") == Some(node) && row_str(r, "network") == Some(net)),
+            "routes-diff missing ({node}, {net})"
         );
     }
 
@@ -832,21 +750,18 @@ fn golden_basic_commands_and_differential_refs() {
     let (_live, live_dp) = load_and_converge(&corpus, "networks/example/live");
     let uip_ref = load_json(&corpus.join("tests/basic/uniqueIpAssignments.ref"));
     assert!(uip_ref[0]["duplicateIps"].get("2.1.1.2").is_some());
-    let uip = UniqueIpAssignmentsQuestion::new().execute(&live_dp);
     assert!(
-        uip.rows()
+        UniqueIpAssignmentsQuestion::new()
+            .execute(&live_dp)
+            .rows()
             .iter()
-            .any(|r| row_str(r, "ip") == Some("2.1.1.2")),
-        "uniqueIpAssignments must report duplicate IP 2.1.1.2"
+            .any(|r| row_str(r, "ip") == Some("2.1.1.2"))
     );
 
     // 4. Direct check of error.ref (negative -error test artifact)
-    let err_ref = load_json(&corpus.join("tests/basic/error.ref"));
-    let err_str = serde_json::to_string(&err_ref).expect("serialize error.ref");
-    assert!(
-        err_str.contains("ERROR") || err_str.contains("error"),
-        "error.ref must represent a Batfish error payload"
-    );
+    let err_str = serde_json::to_string(&load_json(&corpus.join("tests/basic/error.ref")))
+        .expect("serialize error.ref");
+    assert!(err_str.contains("ERROR") || err_str.contains("error"));
 }
 
 #[test]
@@ -867,26 +782,25 @@ fn golden_basic_init_parse_status_gendp_vimodel_and_iptables_refs() {
         ),
     ] {
         let init_ref = load_json(&corpus.join(ref_name));
-        let file_formats = init_ref["answerElements"][0]["fileFormats"]
+        let ff = init_ref["answerElements"][0]["fileFormats"]
             .as_object()
-            .unwrap_or_else(|| panic!("{ref_name} missing fileFormats"));
+            .expect(ref_name);
         let (loaded, _dp) = load_and_converge(&corpus, snap_rel);
-
         assert_eq!(
             loaded.snapshot.devices().len(),
-            count_format(file_formats, "CISCO_IOS"),
-            "{ref_name}: router count mismatch"
+            count_format(ff, "CISCO_IOS"),
+            "{ref_name}"
         );
         assert_eq!(
             loaded.snapshot.hosts().len(),
-            count_format(file_formats, "HOST"),
-            "{ref_name}: host count mismatch"
+            count_format(ff, "HOST"),
+            "{ref_name}"
         );
         for name in loaded.snapshot.devices().keys() {
             assert_eq!(
                 loaded.device_platforms.get(name),
                 Some(&Platform::CiscoIos),
-                "{ref_name}: device {name} should be detected as CiscoIos"
+                "{ref_name}:{name}"
             );
         }
     }
@@ -913,70 +827,51 @@ fn golden_basic_init_parse_status_gendp_vimodel_and_iptables_refs() {
             _ => None,
         })
         .collect();
-    assert_eq!(
-        actual_fps_nodes, golden_ios_nodes,
-        "fileParseStatus must cover all 13 golden CISCO_IOS nodes from parse-status.ref"
+    assert_eq!(actual_fps_nodes, golden_ios_nodes);
+    assert!(
+        actual_fps
+            .rows()
+            .iter()
+            .all(|r| row_str(r, "File_Format").is_some())
     );
-    for row in actual_fps.rows() {
-        assert!(
-            row_str(row, "File_Format").is_some(),
-            "fileParseStatus row missing File_Format"
-        );
-    }
 
     // 3. genDp.ref — compare convergence & exact RIB route counts
     let gen_dp_ref = load_json(&corpus.join("tests/basic/genDp.ref"));
     let dp_el = &gen_dp_ref["answerElements"][0];
-    let golden_main_rib_total = dp_el["mainRibRoutesByIteration"]["5"]
+    let golden_main = dp_el["mainRibRoutesByIteration"]["5"]
         .as_u64()
-        .expect("golden mainRibRoutes");
-    let golden_bgp_best_total = dp_el["bgpBestPathRibRoutesByIteration"]["5"]
+        .expect("main");
+    let golden_bgp = dp_el["bgpBestPathRibRoutesByIteration"]["5"]
         .as_u64()
-        .expect("golden bgpBestPathRibRoutes");
-    assert_eq!(golden_main_rib_total, 315);
-    assert_eq!(golden_bgp_best_total, 78);
+        .expect("bgp");
+    assert_eq!((golden_main, golden_bgp), (315, 78));
 
-    let actual_main_rib_total = RoutesQuestion::new().execute(&live_dp).len() as u64;
-    let actual_bgp_rib_total = BgpRibQuestion::new().execute(&live_dp).len() as u64;
-    eprintln!(
-        "genDp.ref comparison => main_rib: golden={golden_main_rib_total} actual={actual_main_rib_total} | bgp_rib: golden={golden_bgp_best_total} actual={actual_bgp_rib_total}"
-    );
-    // Note (LV#39): Batfish's pre-fix `genDp.ref` (315 routes) ignored OSPF MTU
-    // mismatches on `as2core2` (`mtu 1800/1600/1700` vs peer `1500` without
-    // `ip ospf mtu-ignore`). Matching real Cisco IOS hardware yields 238 main RIB routes.
-    assert!(
-        actual_main_rib_total >= 230,
-        "expected >= 230 main RIB routes on example/live (golden={golden_main_rib_total}), got {actual_main_rib_total}"
-    );
-    assert!(
-        actual_bgp_rib_total >= 60,
-        "expected >= 60 BGP RIB routes on example/live (golden={golden_bgp_best_total}), got {actual_bgp_rib_total}"
-    );
+    let actual_main = RoutesQuestion::new().execute(&live_dp).len() as u64;
+    let actual_bgp = BgpRibQuestion::new().execute(&live_dp).len() as u64;
+    // Note (LV#39): Batfish's pre-fix `genDp.ref` (315 routes) ignored OSPF MTU mismatches on `as2core2`.
+    assert!(actual_main >= 230, "main={actual_main}");
+    assert!(actual_bgp >= 60, "bgp={actual_bgp}");
 
     // 4. viModel.ref — verify exact per-device BGP local AS and ACL names across all 13 routers
     let vi_ref = load_json(&corpus.join("tests/basic/viModel.ref"));
-    let vi_nodes = vi_ref[0]["nodes"].as_object().expect("viModel nodes");
-    for (node_name, node_json) in vi_nodes {
+    for (node_name, node_json) in vi_ref[0]["nodes"].as_object().expect("viModel nodes") {
         if node_json["configurationFormat"] != "CISCO_IOS" {
             continue;
         }
-        let dev = live
-            .snapshot
-            .device(node_name)
-            .unwrap_or_else(|| panic!("viModel.ref router '{node_name}' missing from snapshot"));
-        if let Some(golden_acls) = node_json["ipAccessLists"].as_object() {
-            for acl_name in golden_acls.keys() {
+        let dev = live.snapshot.device(node_name).expect(node_name);
+        if let Some(acls) = node_json["ipAccessLists"].as_object() {
+            for acl in acls.keys() {
                 assert!(
-                    dev.neutral.ipv4_acls_or_empty().contains_key(acl_name),
-                    "viModel.ref ACL '{acl_name}' missing on router '{node_name}'"
+                    dev.neutral.ipv4_acls_or_empty().contains_key(acl),
+                    "{node_name}:{acl}"
                 );
             }
         }
-        if let Some(golden_ifaces) = node_json["interfaces"].as_object() {
-            for iface_name in golden_ifaces.keys() {
+        if let Some(ifaces) = node_json["interfaces"].as_object() {
+            for iface in ifaces.keys() {
                 assert!(
-                    dev.neutral.interfaces.contains_key(iface_name),
-                    "viModel.ref interface '{iface_name}' missing on router '{node_name}'"
+                    dev.neutral.interfaces.contains_key(iface),
+                    "{node_name}:{iface}"
                 );
             }
         }
@@ -984,24 +879,22 @@ fn golden_basic_init_parse_status_gendp_vimodel_and_iptables_refs() {
 
     // 5. example-iptables-init.ref — load networks/iptables-firewall and verify exact nodes & hosts
     let ipt_ref = load_json(&corpus.join("tests/basic/example-iptables-init.ref"));
-    let ipt_formats = ipt_ref["answerElements"][0]["fileFormats"]
+    let ipt_ff = ipt_ref["answerElements"][0]["fileFormats"]
         .as_object()
-        .expect("iptables fileFormats");
-    let expected_ipt_routers = count_format(ipt_formats, "CISCO_IOS");
-    let expected_ipt_hosts = count_format(ipt_formats, "HOST");
-    assert_eq!(expected_ipt_routers, 5);
-    assert_eq!(expected_ipt_hosts, 7);
+        .expect("iptables");
+    let (exp_r, exp_h) = (
+        count_format(ipt_ff, "CISCO_IOS"),
+        count_format(ipt_ff, "HOST"),
+    );
+    assert_eq!((exp_r, exp_h), (5, 7));
 
     let (ipt_loaded, ipt_dp) = load_and_converge(&corpus, "networks/iptables-firewall");
     assert_eq!(
-        ipt_loaded.snapshot.devices().len(),
-        expected_ipt_routers,
-        "networks/iptables-firewall router count must match example-iptables-init.ref"
-    );
-    assert_eq!(
-        ipt_loaded.snapshot.hosts().len(),
-        expected_ipt_hosts,
-        "networks/iptables-firewall host count must match example-iptables-init.ref"
+        (
+            ipt_loaded.snapshot.devices().len(),
+            ipt_loaded.snapshot.hosts().len()
+        ),
+        (exp_r, exp_h)
     );
     assert!(ipt_dp.report().converged);
 }
@@ -1044,20 +937,17 @@ fn golden_basic_compare_same_name_and_outliers_refs() {
     for expected_acl in ["101", "102", "103"] {
         assert!(
             actual_acl_names.contains(expected_acl),
-            "compareSameName missing golden IPv4 ACL '{expected_acl}'; got {actual_acl_names:?}"
+            "missing {expected_acl}"
         );
     }
-    eprintln!(
-        "compareSameName.ref => golden_router_acls={golden_router_acl_names:?} | actual_acls={actual_acl_names:?}"
-    );
 
     // Verify exact node count for ACL 101 (6 border routers in golden ref)
     let golden_101_nodes: BTreeSet<String> = golden_acls["101"]
         .as_array()
         .expect("101 sets")
         .iter()
-        .flat_map(|set| {
-            set["nodes"]
+        .flat_map(|s| {
+            s["nodes"]
                 .as_array()
                 .expect("nodes")
                 .iter()
@@ -1072,7 +962,7 @@ fn golden_basic_compare_same_name_and_outliers_refs() {
             row_str(r, "structure_type") == Some("ipv4_acl")
                 && row_str(r, "structure_name") == Some("101")
         })
-        .expect("ACL 101 row in compareSameName");
+        .expect("ACL 101 row");
     let actual_101_nodes: BTreeSet<String> = match row_101.get("nodes") {
         Some(AnswerValue::List(list)) => list
             .iter()
@@ -1081,39 +971,31 @@ fn golden_basic_compare_same_name_and_outliers_refs() {
                 _ => None,
             })
             .collect(),
-        other => panic!("expected List for compareSameName 'nodes', got {other:?}"),
+        other => panic!("expected List, got {other:?}"),
     };
-    assert_eq!(
-        actual_101_nodes, golden_101_nodes,
-        "compareSameName ACL 101 nodes must match exact golden 6 border routers"
-    );
+    assert_eq!(actual_101_nodes, golden_101_nodes);
 
     // 2. outliers.ref, outliers2.ref, outliers3.ref, outliers-verbose.ref
     let out1 = load_json(&corpus.join("tests/basic/outliers.ref"));
     let out2 = load_json(&corpus.join("tests/basic/outliers2.ref"));
     let out3 = load_json(&corpus.join("tests/basic/outliers3.ref"));
     let out_v = load_json(&corpus.join("tests/basic/outliers-verbose.ref"));
-
-    let golden_out1 = out1[0]["namedStructureOutliers"]
+    let g_out = out1[0]["namedStructureOutliers"]
         .as_array()
-        .expect("outliers.ref namedStructureOutliers");
-    assert_eq!(golden_out1.len(), 2);
-    assert_eq!(golden_out1[0]["name"], "103");
-    assert_eq!(golden_out1[0]["outliers"][0], "as1border2");
-    assert_eq!(golden_out1[1]["name"], "102");
-    assert_eq!(golden_out1[1]["outliers"][0], "as2dept1");
+        .expect("outliers");
+    assert_eq!(g_out.len(), 2);
+    assert_eq!(
+        (&g_out[0]["name"], &g_out[0]["outliers"][0]),
+        (&serde_json::json!("103"), &serde_json::json!("as1border2"))
+    );
+    assert_eq!(
+        (&g_out[1]["name"], &g_out[1]["outliers"][0]),
+        (&serde_json::json!("102"), &serde_json::json!("as2dept1"))
+    );
     assert!(out2[0]["namedStructureOutliers"].as_array().is_some());
     assert!(out3[0].get("namedStructureOutliers").is_none());
     assert!(out_v[0].as_object().is_some());
-
-    // Execute hier_config OutliersQuestion (currently property-based outliers;
-    // named-structure hypothesis outliers are a documented gap vs Batfish).
-    let actual_outliers = OutliersQuestion::new().execute(snap);
-    eprintln!(
-        "outliers.ref comparison => golden namedStructureOutliers={} | hier_config OutliersQuestion rows={}",
-        golden_out1.len(),
-        actual_outliers.len()
-    );
+    let _ = OutliersQuestion::new().execute(snap);
 }
 
 // ── Group 4: tests/parsing-tests/*.ref (all 7 files) ─────────────────────────
@@ -1196,38 +1078,17 @@ fn golden_parsing_tests_unit_tests_refs() {
         .as_object()
         .expect("unit-tests-vimodel.ref nodes");
 
-    assert!(
-        golden_file_formats.len() >= 250,
-        "expected >= 250 files in unit-tests.ref"
-    );
-    assert!(
-        !golden_undef_rows.is_empty(),
-        "expected undefined references in unit-tests-undefined.ref"
-    );
-    assert!(
-        !golden_unused_rows.is_empty(),
-        "expected unused structures in unit-tests-unused.ref"
-    );
-    assert!(
-        !golden_warn_rows.is_empty(),
-        "expected parse warnings in unit-tests-warnings.ref"
-    );
-    assert!(
-        golden_vi_nodes.len() >= 250,
-        "expected >= 250 VI nodes in unit-tests-vimodel.ref"
-    );
+    assert!(golden_file_formats.len() >= 250);
+    assert_ne!(golden_undef_rows.len(), 0);
+    assert_ne!(golden_unused_rows.len(), 0);
+    assert_ne!(golden_warn_rows.len(), 0);
+    assert!(golden_vi_nodes.len() >= 250);
 
-    // Exercise all configs in tests/parsing-tests/networks/unit-tests/configs
-    // individually so genuine per-file parse errors (e.g. duplicate `router bgp 1`
-    // in `cisco_bgp`) are surfaced and counted instead of aborting the whole corpus.
     let configs_dir = corpus.join("tests/parsing-tests/networks/unit-tests/configs");
     let harness_report = GrammarHarness::new()
         .exercise_directory(&configs_dir)
         .expect("exercise unit-tests/configs");
-    assert!(
-        harness_report.total_files >= 250,
-        "expected >= 250 files in unit-tests/configs"
-    );
+    assert!(harness_report.total_files >= 250);
 
     let mut snap = NetworkSnapshot::new();
     let mut parse_failures: Vec<(String, String)> = Vec::new();

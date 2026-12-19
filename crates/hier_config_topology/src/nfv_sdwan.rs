@@ -73,14 +73,7 @@ struct BridgeTransition {
     vlan_filter: BTreeSet<u16>,
 }
 
-/// Synthesizes Layer 3 adjacencies bridged transparently through one or more
-/// L2/SFC bump-in-the-wire NFV nodes configured with
-/// [`hier_config_ir::TransparentBridgeChain`].
-///
-/// When an NFV node bridges `(A:if1 <-> NFV:in)` and `(NFV:out <-> C:if1)` via a
-/// `TransparentBridgeChain` with no Layer 3 IP addresses on `NFV:in` or `NFV:out`,
-/// this synthesizes the directed [`Layer3Edge`] `A:if1 -> C:if1` (and reverse)
-/// annotated with [`Layer3Edge::inline_nfv_chain`].
+/// Synthesizes Layer 3 adjacencies bridged transparently through inline L2/SFC NFV chains.
 pub fn synthesize_transparent_nfv_l3_edges(
     snapshot: &NetworkSnapshot,
     active_l1: Option<&Layer1Topology>,
@@ -123,7 +116,9 @@ fn collect_transparent_bridge_transitions(
     snapshot: &NetworkSnapshot,
 ) -> BTreeMap<NodeInterface, Vec<BridgeTransition>> {
     let mut map: BTreeMap<NodeInterface, Vec<BridgeTransition>> = BTreeMap::new();
-
+    let is_transparent_l2 = |i: &hier_config_ir::NeutralInterface| {
+        i.is_enabled() && i.ipv4_addresses().is_empty() && i.ipv6_addresses().is_empty()
+    };
     for (device_name, device) in snapshot.devices() {
         let Some(sw) = device.neutral.switching.as_deref() else {
             continue;
@@ -132,50 +127,42 @@ fn collect_transparent_bridge_transitions(
             if chain.ingress_iface == chain.egress_iface {
                 continue;
             }
-            let Some(in_iface) = device.neutral.interfaces.get(&chain.ingress_iface) else {
+            let (Some(in_if), Some(out_if)) = (
+                device.neutral.interfaces.get(&chain.ingress_iface),
+                device.neutral.interfaces.get(&chain.egress_iface),
+            ) else {
                 continue;
             };
-            let Some(out_iface) = device.neutral.interfaces.get(&chain.egress_iface) else {
-                continue;
-            };
-            // Transparent bump-in-the-wire ports must be enabled and carry NO L3 IPs.
-            let is_transparent_l2 = |iface: &hier_config_ir::NeutralInterface| {
-                iface.is_enabled()
-                    && iface.ipv4_addresses().is_empty()
-                    && iface.ipv6_addresses().is_empty()
-            };
-            if !is_transparent_l2(in_iface) || !is_transparent_l2(out_iface) {
+            if !is_transparent_l2(in_if) || !is_transparent_l2(out_if) {
                 continue;
             }
-
             let in_ep = NodeInterface::new(device_name.clone(), chain.ingress_iface.clone());
             let out_ep = NodeInterface::new(device_name.clone(), chain.egress_iface.clone());
-            let mut add_dir =
-                |src_ep: NodeInterface, dst_ep: NodeInterface, src: &str, dst: &str| {
-                    map.entry(src_ep).or_default().push(BridgeTransition {
-                        egress_endpoint: dst_ep,
-                        hop: InlineNfvHop {
-                            node: device_name.clone(),
-                            chain_name: chain.name.clone(),
-                            ingress_iface: src.to_string(),
-                            egress_iface: dst.to_string(),
-                            inline_acl: chain.inline_acl.clone(),
-                            rewrite_dscp: chain.rewrite_dscp,
-                            fail_open: chain.fail_open,
-                        },
-                        vlan_filter: chain.vlan_filter.clone(),
-                    });
-                };
-            add_dir(
-                in_ep.clone(),
-                out_ep.clone(),
-                &chain.ingress_iface,
-                &chain.egress_iface,
-            );
-            add_dir(out_ep, in_ep, &chain.egress_iface, &chain.ingress_iface);
+            for (src_ep, dst_ep, src, dst) in [
+                (
+                    in_ep.clone(),
+                    out_ep.clone(),
+                    &chain.ingress_iface,
+                    &chain.egress_iface,
+                ),
+                (out_ep, in_ep, &chain.egress_iface, &chain.ingress_iface),
+            ] {
+                map.entry(src_ep).or_default().push(BridgeTransition {
+                    egress_endpoint: dst_ep,
+                    hop: InlineNfvHop {
+                        node: device_name.clone(),
+                        chain_name: chain.name.clone(),
+                        ingress_iface: src.clone(),
+                        egress_iface: dst.clone(),
+                        inline_acl: chain.inline_acl.clone(),
+                        rewrite_dscp: chain.rewrite_dscp,
+                        fail_open: chain.fail_open,
+                    },
+                    vlan_filter: chain.vlan_filter.clone(),
+                });
+            }
         }
     }
-
     map
 }
 
@@ -198,30 +185,25 @@ fn collect_peering_addrs(
 fn collect_l3_endpoint_addrs(
     snapshot: &NetworkSnapshot,
 ) -> BTreeMap<NodeInterface, Vec<L3EndpointAddr>> {
-    let mut endpoints: BTreeMap<NodeInterface, Vec<L3EndpointAddr>> = BTreeMap::new();
-
+    let mut endpoints = BTreeMap::new();
     for (device_name, device) in snapshot.devices() {
-        for iface in device.neutral.interfaces.values() {
-            if !iface.is_enabled()
-                || iface.bundle_id.is_some()
-                || iface.tunnel.is_some()
-                || is_switchport_l2(iface)
-            {
-                continue;
-            }
-            let endpoint = NodeInterface::new(device_name.clone(), iface.name.clone());
-            let vrf = iface.vrf().unwrap_or(DEFAULT_VRF);
-            let addrs = collect_peering_addrs(vrf, iface.ipv4_addresses(), iface.ipv6_addresses());
+        for iface in device.neutral.interfaces.values().filter(|i| {
+            i.is_enabled() && i.bundle_id.is_none() && i.tunnel.is_none() && !is_switchport_l2(i)
+        }) {
+            let addrs = collect_peering_addrs(
+                iface.vrf().unwrap_or(DEFAULT_VRF),
+                iface.ipv4_addresses(),
+                iface.ipv6_addresses(),
+            );
             if !addrs.is_empty() {
-                endpoints.insert(endpoint, addrs);
+                endpoints.insert(
+                    NodeInterface::new(device_name.clone(), iface.name.clone()),
+                    addrs,
+                );
             }
         }
     }
-
-    for host in snapshot.hosts().values() {
-        if !host.enabled {
-            continue;
-        }
+    for host in snapshot.hosts().values().filter(|h| h.enabled) {
         let addrs = collect_peering_addrs(
             host.effective_vrf(),
             &host.ipv4_addresses,
@@ -231,7 +213,6 @@ fn collect_l3_endpoint_addrs(
             endpoints.insert(host.node_interface(), addrs);
         }
     }
-
     endpoints
 }
 
@@ -240,26 +221,21 @@ fn vlan_filter_allows_endpoint(
     endpoint: &NodeInterface,
     vlan_filter: &BTreeSet<u16>,
 ) -> bool {
-    if vlan_filter.is_empty() {
-        return true;
-    }
-    let Some(iface) = snapshot.interface(endpoint) else {
+    let Some(iface) = (!vlan_filter.is_empty())
+        .then(|| snapshot.interface(endpoint))
+        .flatten()
+    else {
         return true;
     };
-    let mut configured_vlans = BTreeSet::new();
-    if let Some(v) = iface.access_vlan() {
-        configured_vlans.insert(v);
-    }
-    if let Some(v) = iface.native_vlan() {
-        configured_vlans.insert(v);
-    }
+    let mut configured: BTreeSet<u16> = iface
+        .access_vlan()
+        .into_iter()
+        .chain(iface.native_vlan())
+        .collect();
     if let Some(vlans) = iface.allowed_vlans() {
-        configured_vlans.extend(vlans.iter());
+        configured.extend(vlans.iter());
     }
-    if configured_vlans.is_empty() {
-        return true;
-    }
-    configured_vlans.iter().any(|v| vlan_filter.contains(v))
+    configured.is_empty() || configured.iter().any(|v| vlan_filter.contains(v))
 }
 
 struct NfvDfsCtx<'a> {
@@ -410,6 +386,30 @@ fn emit_sdwan_color_pairs(
     }
 }
 
+fn try_emit_sdwan_peer_color(
+    out: &mut BTreeSet<SdWanOverlayEdge>,
+    index: &SdWanIndex<'_>,
+    idx1: usize,
+    idx2: usize,
+    color: &str,
+    ifaces1: &[&str],
+) {
+    if idx1 == idx2 {
+        return;
+    }
+    let local = &index.nodes[idx1];
+    let peer = &index.nodes[idx2];
+    if sdwan_pair_allowed(
+        local.name,
+        &local.cfg.topology_mode,
+        peer.name,
+        &peer.cfg.topology_mode,
+    ) && let Some(ifaces2) = peer.enabled_by_color.get(color)
+    {
+        emit_sdwan_color_pairs(out, local, peer, color, ifaces1, ifaces2);
+    }
+}
+
 /// Synthesizes directed SD-WAN overlay tunnel edges ([`SdWanOverlayEdge`]) across
 /// all devices in `snapshot` configured with [`hier_config_ir::SdWanOverlayConfig`],
 /// respecting `FullMesh` and `HubAndSpoke` peering rules and matching transport colors.
@@ -421,66 +421,26 @@ pub fn synthesize_sdwan_overlay_edges(snapshot: &NetworkSnapshot) -> Vec<SdWanOv
         if let SdWanTopologyMode::HubAndSpoke { hubs } = &local.cfg.topology_mode
             && !hubs.contains(local.name)
         {
-            emit_spoke_to_hub_edges(&mut edges, &index, idx1, local, hubs);
+            for hub_name in hubs {
+                if let Some(&idx2) = index.by_name.get(hub_name.as_str()) {
+                    for (&color, ifaces1) in &local.enabled_by_color {
+                        try_emit_sdwan_peer_color(&mut edges, &index, idx1, idx2, color, ifaces1);
+                    }
+                }
+            }
             continue;
         }
 
         for (&color, ifaces1) in &local.enabled_by_color {
-            let Some(peer_indices) = index.by_color.get(color) else {
-                continue;
-            };
-            for &idx2 in peer_indices {
-                if idx1 == idx2 {
-                    continue;
-                }
-                let peer = &index.nodes[idx2];
-                if !sdwan_pair_allowed(
-                    local.name,
-                    &local.cfg.topology_mode,
-                    peer.name,
-                    &peer.cfg.topology_mode,
-                ) {
-                    continue;
-                }
-                if let Some(ifaces2) = peer.enabled_by_color.get(color) {
-                    emit_sdwan_color_pairs(&mut edges, local, peer, color, ifaces1, ifaces2);
+            if let Some(peer_indices) = index.by_color.get(color) {
+                for &idx2 in peer_indices {
+                    try_emit_sdwan_peer_color(&mut edges, &index, idx1, idx2, color, ifaces1);
                 }
             }
         }
     }
 
     edges.into_iter().collect()
-}
-
-fn emit_spoke_to_hub_edges(
-    out: &mut BTreeSet<SdWanOverlayEdge>,
-    index: &SdWanIndex<'_>,
-    idx1: usize,
-    local: &SdWanNodeInfo<'_>,
-    hubs: &BTreeSet<String>,
-) {
-    for hub_name in hubs {
-        let Some(&idx2) = index.by_name.get(hub_name.as_str()) else {
-            continue;
-        };
-        if idx1 == idx2 {
-            continue;
-        }
-        let peer = &index.nodes[idx2];
-        if !sdwan_pair_allowed(
-            local.name,
-            &local.cfg.topology_mode,
-            peer.name,
-            &peer.cfg.topology_mode,
-        ) {
-            continue;
-        }
-        for (&color, ifaces1) in &local.enabled_by_color {
-            if let Some(ifaces2) = peer.enabled_by_color.get(color) {
-                emit_sdwan_color_pairs(out, local, peer, color, ifaces1, ifaces2);
-            }
-        }
-    }
 }
 
 fn sdwan_pair_allowed(
@@ -525,20 +485,15 @@ mod tests {
 
     #[test]
     fn synthesizes_bump_in_the_wire_l3_adjacency_without_nfv_ips() {
-        let r1 = make_l3_router("Eth1", Ipv4Addr::new(192, 0, 2, 1), 30);
-        let r2 = make_l3_router("Eth1", Ipv4Addr::new(192, 0, 2, 2), 30);
-
         let mut vfw_cfg = NeutralConfig::new();
-        vfw_cfg
-            .interfaces
-            .insert("Eth1".to_string(), NeutralInterface::new("Eth1"));
-        vfw_cfg
-            .interfaces
-            .insert("Eth2".to_string(), NeutralInterface::new("Eth2"));
+        for iface in ["Eth1", "Eth2"] {
+            vfw_cfg
+                .interfaces
+                .insert(iface.to_string(), NeutralInterface::new(iface));
+        }
         vfw_cfg.switching_mut().transparent_bridges.push(
             TransparentBridgeChain::new("vfw-wire", "Eth1", "Eth2").with_inline_acl("VFW_POLICY"),
         );
-
         let l1 = Layer1Topology::new()
             .with_bidirectional_edge(
                 NodeInterface::new("r1", "Eth1"),
@@ -548,14 +503,19 @@ mod tests {
                 NodeInterface::new("vfw", "Eth2"),
                 NodeInterface::new("r2", "Eth1"),
             );
-
-        let snapshot = NetworkSnapshot::new()
-            .with_device("r1", r1)
+        let topo = NetworkSnapshot::new()
+            .with_device(
+                "r1",
+                make_l3_router("Eth1", Ipv4Addr::new(192, 0, 2, 1), 30),
+            )
             .with_device("vfw", NeutralDeviceConfig::from_model(vfw_cfg))
-            .with_device("r2", r2)
-            .with_layer1(l1);
+            .with_device(
+                "r2",
+                make_l3_router("Eth1", Ipv4Addr::new(192, 0, 2, 2), 30),
+            )
+            .with_layer1(l1)
+            .synthesize();
 
-        let topo = snapshot.synthesize();
         let forward = topo.layer3.neighbors(&NodeInterface::new("r1", "Eth1"));
         assert_eq!(forward.len(), 1);
         assert_eq!(forward[0].node2, NodeInterface::new("r2", "Eth1"));

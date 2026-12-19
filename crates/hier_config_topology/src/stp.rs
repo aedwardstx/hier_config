@@ -5,8 +5,7 @@
 use crate::layer2::{Layer2Edge, is_switchport_l2};
 use crate::snapshot::{NetworkSnapshot, NodeInterface};
 use hier_config_ir::{
-    DEFAULT_STP_BRIDGE_PRIORITY, DEFAULT_STP_PORT_COST, DEFAULT_STP_PORT_PRIORITY,
-    StpInterfaceConfig, StpMode,
+    DEFAULT_STP_BRIDGE_PRIORITY, DEFAULT_STP_PORT_COST, DEFAULT_STP_PORT_PRIORITY, StpMode,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -163,18 +162,16 @@ impl StpTopology {
     /// inter-device Layer 2 edges.
     #[must_use]
     pub fn synthesize(snapshot: &NetworkSnapshot, raw_l2_edges: &BTreeSet<Layer2Edge>) -> Self {
-        let mut owned_pairs: Vec<(NodeInterface, NodeInterface, u16)> = Vec::new();
-        for edge in raw_l2_edges {
-            let (Some(v1), Some(v2)) = (edge.node1.vlan, edge.node2.vlan) else {
-                continue;
-            };
-            if v1 != v2 || edge.node1.node == edge.node2.node {
-                continue;
-            }
-            owned_pairs.push((edge.node1.node_interface(), edge.node2.node_interface(), v1));
-        }
-        let borrowed: Vec<(&NodeInterface, &NodeInterface, u16)> =
-            owned_pairs.iter().map(|(a, b, v)| (a, b, *v)).collect();
+        let owned_pairs: Vec<_> = raw_l2_edges
+            .iter()
+            .filter_map(|e| match (e.node1.vlan, e.node2.vlan) {
+                (Some(v1), Some(v2)) if v1 == v2 && e.node1.node != e.node2.node => {
+                    Some((e.node1.node_interface(), e.node2.node_interface(), v1))
+                }
+                _ => None,
+            })
+            .collect();
+        let borrowed: Vec<_> = owned_pairs.iter().map(|(a, b, v)| (a, b, *v)).collect();
         Self::synthesize_from_pairs(snapshot, &borrowed)
     }
 
@@ -190,10 +187,8 @@ impl StpTopology {
         let mut vlan_switches: BTreeMap<u16, BTreeSet<&str>> = BTreeMap::new();
 
         for &(ep1, ep2, vlan) in raw_pairs {
-            if ep1.node == ep2.node {
-                continue;
-            }
-            if stp_port_info_cached(snapshot, ep1, &mut stp_port_cache).is_none()
+            if ep1.node == ep2.node
+                || stp_port_info_cached(snapshot, ep1, &mut stp_port_cache).is_none()
                 || stp_port_info_cached(snapshot, ep2, &mut stp_port_cache).is_none()
             {
                 continue;
@@ -258,21 +253,19 @@ fn compute_stp_port_info(
     if matches!(dev.neutral.stp().map(|s| s.mode), Some(StpMode::Disabled)) {
         return None;
     }
-    let iface = snapshot.interface(endpoint)?;
-    if !iface.is_enabled() || !is_switchport_l2(iface) {
-        return None;
-    }
-    let (cost, prio, root_guard) = iface.stp().map_or(
+    let iface = snapshot
+        .interface(endpoint)
+        .filter(|i| i.is_enabled() && is_switchport_l2(i))?;
+    Some(iface.stp().map_or(
         (DEFAULT_STP_PORT_COST, DEFAULT_STP_PORT_PRIORITY, false),
         |s| {
             (
-                StpInterfaceConfig::effective_cost(s),
-                StpInterfaceConfig::effective_port_priority(s),
+                s.effective_cost(),
+                s.effective_port_priority(),
                 s.root_guard,
             )
         },
-    );
-    Some((cost, prio, root_guard))
+    ))
 }
 
 fn bridge_id(snapshot: &NetworkSnapshot, node: &str, vlan: u16) -> BridgeId {
@@ -304,23 +297,17 @@ fn connected_components<'a>(
             .or_default()
             .push(ep1.node.as_str());
     }
-
     let mut visited: BTreeSet<&'a str> = BTreeSet::new();
     let mut components = Vec::new();
     for &sw in switches {
         if !visited.insert(sw) {
             continue;
         }
-        let mut comp = Vec::new();
-        let mut stack = vec![sw];
+        let (mut comp, mut stack) = (Vec::new(), vec![sw]);
         while let Some(cur) = stack.pop() {
             comp.push(cur);
             if let Some(neighbors) = adj.get(cur) {
-                for &nxt in neighbors {
-                    if visited.insert(nxt) {
-                        stack.push(nxt);
-                    }
-                }
+                stack.extend(neighbors.iter().copied().filter(|&n| visited.insert(n)));
             }
         }
         comp.sort_unstable();
@@ -359,12 +346,15 @@ fn solve_vlan_stp<'a>(
             .enumerate()
             .map(|(i, &sw)| (sw, i))
             .collect();
-        let comp_links: Vec<(&'a NodeInterface, &'a NodeInterface, usize, usize)> = links
+        let comp_links: Vec<_> = links
             .iter()
             .filter_map(|&(a, b)| {
-                let ia = *comp_index.get(a.node.as_str())?;
-                let ib = *comp_index.get(b.node.as_str())?;
-                Some((a, b, ia, ib))
+                Some((
+                    a,
+                    b,
+                    *comp_index.get(a.node.as_str())?,
+                    *comp_index.get(b.node.as_str())?,
+                ))
             })
             .collect();
         solve_component_stp(
@@ -419,12 +409,8 @@ fn solve_component_stp<'a>(
 
     let comp_bids: Vec<(u16, &str)> = component
         .iter()
-        .map(|&sw| {
-            let b = &bids[sw];
-            (b.0, b.1.as_str())
-        })
+        .map(|&sw| (bids[sw].0, bids[sw].1.as_str()))
         .collect();
-
     let lookup_info = |ep: &'a NodeInterface| -> (u32, u8, bool) {
         port_cache
             .get(&(ep.node.as_str(), ep.interface.as_str()))
@@ -434,13 +420,11 @@ fn solve_component_stp<'a>(
 
     // Build directed adjacency list per dense switch index with precomputed port parameters.
     let mut adj: Vec<Vec<AdjEdge<'a>>> = (0..comp_len).map(|_| Vec::new()).collect();
-    let mut push_adj = |src: usize,
-                        local_ep: &'a NodeInterface,
-                        remote_ep: &'a NodeInterface,
-                        remote_idx: usize,
-                        (local_cost, local_prio, local_root_guard): StpPortInfo,
-                        remote_prio: u8| {
-        adj[src].push(AdjEdge {
+    for &(ep1, ep2, i1, i2) in comp_links {
+        let (c1, p1, rg1) = lookup_info(ep1);
+        let (c2, p2, rg2) = lookup_info(ep2);
+        for (
+            src,
             local_ep,
             remote_ep,
             remote_idx,
@@ -448,13 +432,20 @@ fn solve_component_stp<'a>(
             local_prio,
             remote_prio,
             local_root_guard,
-        });
-    };
-    for &(ep1, ep2, i1, i2) in comp_links {
-        let info1 = lookup_info(ep1);
-        let info2 = lookup_info(ep2);
-        push_adj(i1, ep1, ep2, i2, info1, info2.1);
-        push_adj(i2, ep2, ep1, i1, info2, info1.1);
+        ) in [
+            (i1, ep1, ep2, i2, c1, p1, p2, rg1),
+            (i2, ep2, ep1, i1, c2, p2, p1, rg2),
+        ] {
+            adj[src].push(AdjEdge {
+                local_ep,
+                remote_ep,
+                remote_idx,
+                local_cost,
+                local_prio,
+                remote_prio,
+                local_root_guard,
+            });
+        }
     }
 
     // 2. Bellman-Ford shortest-path relaxation from `root` with full IEEE 802.1D/802.1w tie-breakers.
@@ -465,21 +456,13 @@ fn solve_component_stp<'a>(
 
     for _ in 0..comp_len {
         let mut changed = false;
-        for sw_idx in 0..comp_len {
-            if sw_idx == root_idx {
-                continue;
-            }
-            for edge in &adj[sw_idx] {
-                if edge.local_root_guard {
-                    continue;
-                }
+        for sw_idx in (0..comp_len).filter(|&i| i != root_idx) {
+            for edge in adj[sw_idx].iter().filter(|e| !e.local_root_guard) {
                 let Some(nbr_cost) = root_cost[edge.remote_idx] else {
                     continue;
                 };
                 let candidate_cost = nbr_cost.saturating_add(edge.local_cost);
-                if let Some(cur) = best_vec[sw_idx]
-                    && candidate_cost > cur.0
-                {
+                if best_vec[sw_idx].is_some_and(|cur| candidate_cost > cur.0) {
                     continue;
                 }
                 let (r_prio, r_id) = comp_bids[edge.remote_idx];
@@ -492,8 +475,7 @@ fn solve_component_stp<'a>(
                     edge.local_prio,
                     edge.local_ep.interface.as_str(),
                 );
-                let is_better = best_vec[sw_idx].is_none_or(|cur| candidate_vec < cur);
-                if is_better {
+                if best_vec[sw_idx].is_none_or(|cur| candidate_vec < cur) {
                     root_cost[sw_idx] = Some(candidate_cost);
                     best_vec[sw_idx] = Some(candidate_vec);
                     root_port[sw_idx] = Some(edge.local_ep);
@@ -530,38 +512,27 @@ fn solve_component_stp<'a>(
             (non_designated(i1, ep1), StpPortRole::Designated)
         };
 
-        record_port_state(vlan, ep1, ep2, role1, c1, pc1, p1, ports, blocked_ports);
-        record_port_state(vlan, ep2, ep1, role2, c2, pc2, p2, ports, blocked_ports);
+        for (local_ep, peer_ep, role, path_cost, port_cost, port_priority) in [
+            (ep1, ep2, role1, c1, pc1, p1),
+            (ep2, ep1, role2, c2, pc2, p2),
+        ] {
+            if role == StpPortRole::Blocked {
+                blocked_ports.insert(local_ep.clone());
+            }
+            ports.insert(
+                local_ep.clone(),
+                StpPortState {
+                    vlan,
+                    node: local_ep.node.clone(),
+                    interface: local_ep.interface.clone(),
+                    role,
+                    path_cost,
+                    port_cost,
+                    port_priority,
+                    peer_node: Some(peer_ep.node.clone()),
+                    peer_interface: Some(peer_ep.interface.clone()),
+                },
+            );
+        }
     }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn record_port_state(
-    vlan: u16,
-    local_ep: &NodeInterface,
-    peer_ep: &NodeInterface,
-    role: StpPortRole,
-    path_cost: u32,
-    p_cost: u32,
-    p_priority: u8,
-    ports: &mut BTreeMap<NodeInterface, StpPortState>,
-    blocked_ports: &mut BTreeSet<NodeInterface>,
-) {
-    if role == StpPortRole::Blocked {
-        blocked_ports.insert(local_ep.clone());
-    }
-    ports.insert(
-        local_ep.clone(),
-        StpPortState {
-            vlan,
-            node: local_ep.node.clone(),
-            interface: local_ep.interface.clone(),
-            role,
-            path_cost,
-            port_cost: p_cost,
-            port_priority: p_priority,
-            peer_node: Some(peer_ep.node.clone()),
-            peer_interface: Some(peer_ep.interface.clone()),
-        },
-    );
 }

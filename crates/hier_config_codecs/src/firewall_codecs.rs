@@ -31,9 +31,7 @@ impl Emit<'_> {
     }
 }
 
-fn add_raw(tree: &mut Tree, parent: NodeId, text: &str) -> Result<NodeId, RenderError> {
-    Ok(tree.add_child(parent, text, false, false)?)
-}
+use crate::ospf_vrf_codecs::add_raw;
 
 fn security_zones(model: &NeutralConfig) -> impl Iterator<Item = &SecurityZone> {
     model
@@ -1517,12 +1515,16 @@ pub fn lower_junos_security_tokens(
             }
             let entry = state.policies.entry(key).or_default();
             match tail {
-                ["match", "source-address", addr] => {
-                    entry.src_addrs.push((*addr).to_string());
-                    true
-                }
-                ["match", "destination-address", addr] => {
-                    entry.dst_addrs.push((*addr).to_string());
+                [
+                    "match",
+                    dir @ ("source-address" | "destination-address"),
+                    addr,
+                ] => {
+                    if *dir == "source-address" {
+                        entry.src_addrs.push((*addr).to_string());
+                    } else {
+                        entry.dst_addrs.push((*addr).to_string());
+                    }
                     true
                 }
                 ["match", "application", app] => {
@@ -1531,12 +1533,12 @@ pub fn lower_junos_security_tokens(
                     }
                     true
                 }
-                ["then", "permit"] => {
-                    entry.action = Some(AclAction::Permit);
-                    true
-                }
-                ["then", "deny" | "reject"] => {
-                    entry.action = Some(AclAction::Deny);
+                ["then", act @ ("permit" | "deny" | "reject")] => {
+                    entry.action = Some(if *act == "permit" {
+                        AclAction::Permit
+                    } else {
+                        AclAction::Deny
+                    });
                     true
                 }
                 ["then", "log", "session-init" | "session-close"] => {

@@ -109,6 +109,45 @@ fn add(tree: &mut Tree, parent: NodeId, text: &str) -> Result<NodeId, RenderErro
     Ok(tree.add_child(parent, text, false, false)?)
 }
 
+fn add_if(tree: &mut Tree, parent: NodeId, cond: bool, text: &str) -> Result<(), RenderError> {
+    if cond {
+        add(tree, parent, text)?;
+    }
+    Ok(())
+}
+
+fn add_opt<T: std::fmt::Display>(
+    tree: &mut Tree,
+    parent: NodeId,
+    val: Option<T>,
+    prefix: &str,
+) -> Result<(), RenderError> {
+    if let Some(v) = val {
+        add(tree, parent, &format!("{prefix}{v}"))?;
+    }
+    Ok(())
+}
+
+fn parse_label_block(low_s: &str, high_s: &str) -> Option<LabelBlock> {
+    Some(LabelBlock::new(low_s.parse().ok()?, high_s.parse().ok()?))
+}
+
+fn ldp_mut(model: &mut NeutralConfig) -> &mut LdpConfig {
+    model.mpls_mut().ldp.get_or_insert_with(LdpConfig::default)
+}
+
+fn enable_ldp(model: &mut NeutralConfig) -> &mut LdpConfig {
+    let ldp = ldp_mut(model);
+    ldp.enabled = true;
+    ldp
+}
+
+fn enable_iface_ldp(iface: &mut NeutralInterface) {
+    let m = iface.mpls_mut();
+    m.mpls_enabled = true;
+    m.ldp_enabled = Some(true);
+}
+
 pub(crate) fn lower_block(
     tree: &Tree,
     node_id: NodeId,
@@ -297,22 +336,20 @@ fn lower_xr_tunnel_te_leaf(
             tunnel.enabled = false;
             true
         }
-        ["path-option", prio_s, "explicit", "name", pname] => {
+        ["path-option", prio_s, rest @ ..] => {
+            let explicit_path = match rest {
+                ["explicit", "name", pname] => Some((*pname).to_string()),
+                ["dynamic"] => None,
+                _ => return false,
+            };
             prio_s.parse::<u32>().is_ok_and(|priority| {
                 tunnel.path_options.push(RsvpPathOption {
                     priority,
-                    explicit_path: Some((*pname).to_string()),
+                    explicit_path,
                 });
                 true
             })
         }
-        ["path-option", prio_s, "dynamic"] => prio_s.parse::<u32>().is_ok_and(|priority| {
-            tunnel.path_options.push(RsvpPathOption {
-                priority,
-                explicit_path: None,
-            });
-            true
-        }),
         _ => false,
     }
 }
@@ -338,18 +375,16 @@ fn lower_xr_segment_routing(
         let toks: Vec<&str> = text.split_whitespace().collect();
         match toks.as_slice() {
             [kind @ ("global-block" | "local-block"), low_s, high_s] => {
-                if let (Ok(start), Ok(end)) = (low_s.parse::<u32>(), high_s.parse::<u32>()) {
-                    let block = Some(LabelBlock::new(start, end));
+                parse_label_block(low_s, high_s).is_some_and(|block| {
+                    let mpls = model.mpls_mut();
                     if *kind == "global-block" {
-                        model.mpls_mut().srgb = block;
+                        mpls.srgb = Some(block);
                     } else {
-                        model.mpls_mut().srlb = block;
+                        mpls.srlb = Some(block);
                     }
                     c.mark(cid);
                     true
-                } else {
-                    false
-                }
+                })
             }
             ["adjacency-sid"] => lower_xr_sr_adj_sid_block(tree, cid, model, c, canon_iface),
             ["srv6"] => crate::srv6_codecs::lower_xr_srv6_block(tree, cid, model, c),
@@ -590,19 +625,13 @@ fn lower_xr_sr_preference_block(
     let pref_ok = lower_block(tree, cid, consumed, |scid, text, c| {
         let stoks: Vec<&str> = text.split_whitespace().collect();
         match stoks.as_slice() {
-            ["explicit", "segment-list", sl_name] => {
-                out.push(SrCandidatePath {
-                    preference,
-                    kind: SrCandidatePathKind::Explicit {
-                        segment_list: (*sl_name).to_string(),
-                        weight: 1,
-                    },
-                });
-                c.mark(scid);
-                true
-            }
-            ["explicit", "segment-list", sl_name, "weight", w_s] => {
-                w_s.parse::<u32>().is_ok_and(|weight| {
+            ["explicit", "segment-list", sl_name, rest @ ..] => {
+                let weight = match rest {
+                    [] => Some(1),
+                    ["weight", w_s] => w_s.parse::<u32>().ok(),
+                    _ => None,
+                };
+                weight.is_some_and(|weight| {
                     out.push(SrCandidatePath {
                         preference,
                         kind: SrCandidatePathKind::Explicit {
@@ -826,8 +855,7 @@ fn lower_xr_mpls_ldp(
     consumed: &mut ConsumedNodes,
     canon_iface: fn(&str) -> String,
 ) {
-    let ldp = model.mpls_mut().ldp.get_or_insert_with(LdpConfig::default);
-    ldp.enabled = true;
+    let ldp = enable_ldp(model);
     let mut ldp_ifaces = Vec::new();
     lower_leaf_block(tree, ldp_id, consumed, |toks| match toks {
         ["router-id", ip_s] => ip_s.parse::<Ipv4Addr>().is_ok_and(|ip| {
@@ -855,9 +883,7 @@ fn lower_xr_mpls_ldp(
         _ => false,
     });
     for ifname in ldp_ifaces {
-        let m = ensure_iface(model, &ifname).mpls_mut();
-        m.mpls_enabled = true;
-        m.ldp_enabled = Some(true);
+        enable_iface_ldp(ensure_iface(model, &ifname));
     }
 }
 
@@ -1137,15 +1163,10 @@ fn emit_xr_sr_policies(
                         affinity_include_all,
                         ..
                     } => {
-                        let dyn_node = add(tree, pref_node, "dynamic")?;
-                        add(
-                            tree,
-                            dyn_node,
-                            &format!("metric type {}", metric_type.as_str()),
-                        )?;
-                        emit_xr_sr_constraints(
+                        emit_xr_sr_dynamic_and_constraints(
                             tree,
                             pref_node,
+                            *metric_type,
                             affinity_exclude_any,
                             affinity_include_any,
                             affinity_include_all,
@@ -1165,15 +1186,10 @@ fn emit_xr_sr_odn_colors(
 ) -> Result<(), RenderError> {
     for tmpl in mpls.sr_odn_colors.values() {
         let odn_node = add(tree, te_id, &format!("on-demand color {}", tmpl.color))?;
-        let dyn_node = add(tree, odn_node, "dynamic")?;
-        add(
-            tree,
-            dyn_node,
-            &format!("metric type {}", tmpl.metric_type.as_str()),
-        )?;
-        emit_xr_sr_constraints(
+        emit_xr_sr_dynamic_and_constraints(
             tree,
             odn_node,
+            tmpl.metric_type,
             &tmpl.affinity_exclude_any,
             &tmpl.affinity_include_any,
             &tmpl.affinity_include_all,
@@ -1185,13 +1201,20 @@ fn emit_xr_sr_odn_colors(
     Ok(())
 }
 
-fn emit_xr_sr_constraints(
+fn emit_xr_sr_dynamic_and_constraints(
     tree: &mut Tree,
     parent_id: NodeId,
+    metric_type: TeMetricType,
     exclude_any: &BTreeSet<String>,
     include_any: &BTreeSet<String>,
     include_all: &BTreeSet<String>,
 ) -> Result<(), RenderError> {
+    let dyn_node = add(tree, parent_id, "dynamic")?;
+    add(
+        tree,
+        dyn_node,
+        &format!("metric type {}", metric_type.as_str()),
+    )?;
     if exclude_any.is_empty() && include_any.is_empty() && include_all.is_empty() {
         return Ok(());
     }
@@ -1218,15 +1241,9 @@ fn emit_xr_ldp_and_te_sections(
         && ldp.enabled
     {
         let ldp_id = add(tree, tree.root, "mpls ldp")?;
-        if let Some(rid) = ldp.router_id {
-            add(tree, ldp_id, &format!("router-id {rid}"))?;
-        }
-        if ldp.explicit_null {
-            add(tree, ldp_id, "explicit-null")?;
-        }
-        if let Some(delay) = ldp.igp_sync_delay_secs {
-            add(tree, ldp_id, &format!("igp sync delay {delay}"))?;
-        }
+        add_opt(tree, ldp_id, ldp.router_id, "router-id ")?;
+        add_if(tree, ldp_id, ldp.explicit_null, "explicit-null")?;
+        add_opt(tree, ldp_id, ldp.igp_sync_delay_secs, "igp sync delay ")?;
         for ifname in &ldp.interfaces {
             add(tree, ldp_id, &format!("interface {ifname}"))?;
         }
@@ -1282,13 +1299,14 @@ fn emit_xr_explicit_paths_and_tunnels(
     }
     for tun in &mpls.rsvp_tunnels {
         let tid = add(tree, tree.root, &format!("interface {}", tun.name))?;
-        if let Some(src) = &tun.source_interface {
-            add(tree, tid, &format!("ipv4 unnumbered {src}"))?;
-        }
+        add_opt(
+            tree,
+            tid,
+            tun.source_interface.as_deref(),
+            "ipv4 unnumbered ",
+        )?;
         add(tree, tid, &format!("destination {}", tun.destination))?;
-        if let Some(bw) = tun.bandwidth_kbps {
-            add(tree, tid, &format!("signalled-bandwidth {bw}"))?;
-        }
+        add_opt(tree, tid, tun.bandwidth_kbps, "signalled-bandwidth ")?;
         if tun.setup_priority != 7 || tun.holding_priority != 7 {
             add(
                 tree,
@@ -1296,15 +1314,9 @@ fn emit_xr_explicit_paths_and_tunnels(
                 &format!("priority {} {}", tun.setup_priority, tun.holding_priority),
             )?;
         }
-        if tun.autoroute_announce {
-            add(tree, tid, "autoroute announce")?;
-        }
-        if tun.fast_reroute {
-            add(tree, tid, "fast-reroute")?;
-        }
-        if !tun.enabled {
-            add(tree, tid, "shutdown")?;
-        }
+        add_if(tree, tid, tun.autoroute_announce, "autoroute announce")?;
+        add_if(tree, tid, tun.fast_reroute, "fast-reroute")?;
+        add_if(tree, tid, !tun.enabled, "shutdown")?;
         for po in &tun.path_options {
             let line = match &po.explicit_path {
                 Some(ep) => format!("path-option {} explicit name {ep}", po.priority),
@@ -1327,38 +1339,24 @@ pub fn lower_ios_eos_mpls_top_node(
     let toks: Vec<&str> = text.split_whitespace().collect();
     match toks.as_slice() {
         ["mpls", "ip"] => {
-            model
-                .mpls_mut()
-                .ldp
-                .get_or_insert_with(LdpConfig::default)
-                .enabled = true;
+            enable_ldp(model);
             consumed.mark(node_id);
             true
         }
         ["mpls", "label", "range", low_s, high_s]
-        | ["mpls", "label", "range", "dynamic", low_s, high_s] => {
-            if let (Ok(low), Ok(high)) = (low_s.parse::<u32>(), high_s.parse::<u32>()) {
-                model
-                    .mpls_mut()
-                    .ldp
-                    .get_or_insert_with(LdpConfig::default)
-                    .label_range = Some(LabelBlock::new(low, high));
+        | ["mpls", "label", "range", "dynamic", low_s, high_s] => parse_label_block(low_s, high_s)
+            .is_some_and(|block| {
+                ldp_mut(model).label_range = Some(block);
                 consumed.mark(node_id);
                 true
-            } else {
-                false
-            }
-        }
+            }),
         ["mpls", "ldp", "explicit-null"] => {
-            let ldp = model.mpls_mut().ldp.get_or_insert_with(LdpConfig::default);
-            ldp.enabled = true;
-            ldp.explicit_null = true;
+            enable_ldp(model).explicit_null = true;
             consumed.mark(node_id);
             true
         }
         ["mpls", "ldp"] => {
-            let ldp = model.mpls_mut().ldp.get_or_insert_with(LdpConfig::default);
-            ldp.enabled = true;
+            let ldp = enable_ldp(model);
             lower_leaf_block(tree, node_id, consumed, |ctoks| match ctoks {
                 ["no", "shutdown"] => true,
                 ["router-id", ip_s] => ip_s.parse::<Ipv4Addr>().is_ok_and(|ip| {
@@ -1376,12 +1374,10 @@ pub fn lower_ios_eos_mpls_top_node(
         ["segment-routing", "mpls"] => {
             lower_leaf_block(tree, node_id, consumed, |ctoks| match ctoks {
                 ["global-block", low_s, high_s] => {
-                    if let (Ok(low), Ok(high)) = (low_s.parse::<u32>(), high_s.parse::<u32>()) {
-                        model.mpls_mut().srgb = Some(LabelBlock::new(low, high));
+                    parse_label_block(low_s, high_s).is_some_and(|block| {
+                        model.mpls_mut().srgb = Some(block);
                         true
-                    } else {
-                        false
-                    }
+                    })
                 }
                 _ => false,
             });
@@ -1400,9 +1396,7 @@ pub fn lower_ios_eos_mpls_interface_leaf(text: &str, iface: &mut NeutralInterfac
     let toks: Vec<&str> = text.split_whitespace().collect();
     match toks.as_slice() {
         ["mpls", "ip"] | ["mpls", "ldp", "interface", "enable"] => {
-            let m = iface.mpls_mut();
-            m.mpls_enabled = true;
-            m.ldp_enabled = Some(true);
+            enable_iface_ldp(iface);
             true
         }
         ["mpls", "traffic-eng", "tunnels"] | ["mpls", "te", "tunnel", "enable"] => {
@@ -1412,23 +1406,17 @@ pub fn lower_ios_eos_mpls_interface_leaf(text: &str, iface: &mut NeutralInterfac
             true
         }
         ["mpls", "traffic-eng", "administrative-weight", w_s] => {
-            if let Ok(w) = w_s.parse::<u32>() {
+            w_s.parse::<u32>().is_ok_and(|w| {
                 iface.mpls_mut().te_metric = Some(w);
                 true
-            } else {
-                false
-            }
+            })
         }
-        ["ip", "rsvp", "bandwidth", bw_s, ..] => {
-            if let Ok(bw) = bw_s.parse::<u64>() {
-                let m = iface.mpls_mut();
-                m.rsvp_enabled = true;
-                m.rsvp_bandwidth_kbps = Some(bw);
-                true
-            } else {
-                false
-            }
-        }
+        ["ip", "rsvp", "bandwidth", bw_s, ..] => bw_s.parse::<u64>().is_ok_and(|bw| {
+            let m = iface.mpls_mut();
+            m.rsvp_enabled = true;
+            m.rsvp_bandwidth_kbps = Some(bw);
+            true
+        }),
         ["isis", "mpls", "ldp", "sync"] | ["mpls", "ldp", "sync"] => {
             iface.mpls_mut().ldp_igp_sync = true;
             true
@@ -1495,18 +1483,12 @@ pub fn lower_junos_mpls_tokens(tokens: &[&str], model: &mut NeutralConfig) -> bo
             true
         }),
         ["ldp", "interface", ifname] => {
-            let ldp = model.mpls_mut().ldp.get_or_insert_with(LdpConfig::default);
-            ldp.enabled = true;
-            ldp.interfaces.insert((*ifname).to_string());
-            let mi = ensure_iface(model, ifname).mpls_mut();
-            mi.mpls_enabled = true;
-            mi.ldp_enabled = Some(true);
+            enable_ldp(model).interfaces.insert((*ifname).to_string());
+            enable_iface_ldp(ensure_iface(model, ifname));
             true
         }
         ["ldp", "transport-address", ip_s] => ip_s.parse::<Ipv4Addr>().is_ok_and(|ip| {
-            let ldp = model.mpls_mut().ldp.get_or_insert_with(LdpConfig::default);
-            ldp.enabled = true;
-            ldp.router_id = Some(ip);
+            enable_ldp(model).router_id = Some(ip);
             true
         }),
         ["source-packet-routing", "srgb", "start-label", start_s] => {
@@ -1536,44 +1518,45 @@ pub fn lower_junos_mpls_tokens(tokens: &[&str], model: &mut NeutralConfig) -> bo
     }
 }
 
+fn find_rsvp_tunnel<'a>(model: &'a mut NeutralConfig, name: &str) -> Option<&'a mut RsvpTeTunnel> {
+    model
+        .mpls_mut()
+        .rsvp_tunnels
+        .iter_mut()
+        .find(|t| t.name == name)
+}
+
 fn lower_junos_mpls_lsp_tokens(tokens: &[&str], model: &mut NeutralConfig) -> bool {
     match tokens {
         [name, "to", ip_s] => ip_s.parse::<IpAddr>().is_ok_and(|dest| {
-            let mpls = model.mpls_mut();
-            if let Some(t) = mpls.rsvp_tunnels.iter_mut().find(|t| t.name == *name) {
+            if let Some(t) = find_rsvp_tunnel(model, name) {
                 t.destination = dest;
             } else {
-                mpls.rsvp_tunnels
-                    .push(new_rsvp_tunnel((*name).to_string(), dest, true));
+                model.mpls_mut().rsvp_tunnels.push(new_rsvp_tunnel(
+                    (*name).to_string(),
+                    dest,
+                    true,
+                ));
             }
             true
         }),
         [name, "bandwidth", bw_s] => bw_s.parse::<u64>().is_ok_and(|bw| {
-            if let Some(t) = model
-                .mpls_mut()
-                .rsvp_tunnels
-                .iter_mut()
-                .find(|t| t.name == *name)
-            {
+            if let Some(t) = find_rsvp_tunnel(model, name) {
                 t.bandwidth_kbps = Some(bw);
             }
             true
         }),
-        [name, "priority", sp_s, hp_s] => match (sp_s.parse::<u8>(), hp_s.parse::<u8>()) {
-            (Ok(sp), Ok(hp)) => {
-                if let Some(t) = model
-                    .mpls_mut()
-                    .rsvp_tunnels
-                    .iter_mut()
-                    .find(|t| t.name == *name)
-                {
+        [name, "priority", sp_s, hp_s] => sp_s
+            .parse::<u8>()
+            .ok()
+            .zip(hp_s.parse::<u8>().ok())
+            .is_some_and(|(sp, hp)| {
+                if let Some(t) = find_rsvp_tunnel(model, name) {
                     t.setup_priority = sp.min(7);
                     t.holding_priority = hp.min(7);
                 }
                 true
-            }
-            _ => false,
-        },
+            }),
         _ => false,
     }
 }

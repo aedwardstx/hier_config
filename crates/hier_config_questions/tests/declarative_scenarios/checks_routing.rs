@@ -9,40 +9,6 @@ use hier_config_questions::{
     TiLfaBackupsQuestion, VendorExtensionsQuestion,
 };
 
-macro_rules! opt_set {
-    ($q:ident, $val:expr, $setter:ident) => {
-        if let Some(v) = $val {
-            $q = $q.$setter(v);
-        }
-    };
-}
-
-macro_rules! exec_nodes {
-    ($q:expr, $nodes:expr, $target:expr) => {{
-        let mut q = $q;
-        opt_list!(q, $nodes, with_nodes);
-        q.execute($target)
-    }};
-}
-
-macro_rules! opt_list {
-    ($q:ident, $list:expr, $setter:ident) => {{
-        let vals = $list;
-        if !vals.is_empty() {
-            $q = $q.$setter(vals);
-        }
-    }};
-}
-
-macro_rules! exec_nodes_list {
-    ($q:expr, $nodes:expr, $list:expr, $setter:ident, $target:expr) => {{
-        let mut q = $q;
-        opt_list!(q, $nodes, with_nodes);
-        opt_list!(q, $list, $setter);
-        q.execute($target)
-    }};
-}
-
 fn build_reachability_question(
     p: &serde_json::Value,
     headers: HeaderConstraint,

@@ -1,6 +1,7 @@
 //! Shared helpers for `hier_config_codecs` integration tests.
 
-use std::net::{IpAddr, Ipv4Addr};
+use std::collections::BTreeSet;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::PathBuf;
 
 use hier_config_codecs::{codec_for_platform, lower_tree, lower_tree_model_only_ref, render_tree};
@@ -8,11 +9,24 @@ use hier_config_core::remediation::config_to_get_to;
 use hier_config_core::{ConfigView, Platform, Tree};
 use hier_config_ir::firewall::ApplicationGroup;
 use hier_config_ir::{
-    DEFAULT_VRF, IpAccessList, IpPrefix, Ipv4Prefix, Ipv6AccessList, Ipv6Prefix,
-    NetworkObjectGroup, NeutralConfig, NeutralDeviceConfig, REDACTION_PLACEHOLDER, RenderError,
-    RenderMode, RenderOutput, ResidualConfig, SecurityZone, ServiceObjectGroup, StaticRoute,
-    StaticRouteNextHop, StructureId, StructureKind,
+    BgpProcess, DEFAULT_VRF, IpAccessList, IpPrefix, Ipv4Prefix, Ipv6AccessList, Ipv6Prefix,
+    IsisProcess, ManagementConfig, NetworkObjectGroup, NeutralConfig, NeutralDeviceConfig,
+    OspfProcess, REDACTION_PLACEHOLDER, RenderError, RenderMode, RenderOutput, ResidualConfig,
+    SecurityZone, ServiceConfig, ServiceObjectGroup, StaticRoute, StaticRouteNextHop, StructureId,
+    StructureKind,
 };
+
+macro_rules! assert_eqs {
+    ($($lhs:expr => $rhs:expr),+ $(,)?) => { $(assert_eq!($lhs, $rhs);)+ };
+    ($($lhs:expr => $rhs:expr);+ $(;)?) => { $(assert_eq!($lhs, $rhs);)+ };
+}
+pub(crate) use assert_eqs;
+
+macro_rules! assert_all {
+    ($($cond:expr),+ $(,)?) => { $(assert!($cond);)+ };
+    ($($cond:expr);+ $(;)?) => { $(assert!($cond);)+ };
+}
+pub(crate) use assert_all;
 
 pub(crate) const ALL_PLATFORMS: [Platform; 14] = [
     Platform::AristaEos,
@@ -50,12 +64,12 @@ pub(crate) fn tree_text(tree: &Tree) -> String {
 
 pub(crate) fn lower_raw(platform: Platform, raw: &str) -> NeutralDeviceConfig {
     let tree = Tree::from_str(platform, raw)
-        .unwrap_or_else(|err| panic!("parse {platform:?} config failed: {err}"));
+        .unwrap_or_else(|e| panic!("parse {platform:?} config failed: {e}"));
     hier_config_codecs::lower_tree_with_opts(
         &tree,
         hier_config_ir::LoweringOptions::full().with_retain_provenance(true),
     )
-    .unwrap_or_else(|err| panic!("lower {platform:?} config failed: {err}"))
+    .unwrap_or_else(|e| panic!("lower {platform:?} config failed: {e}"))
 }
 
 pub(crate) fn lower_junos(raw: &str) -> NeutralDeviceConfig {
@@ -68,7 +82,7 @@ pub(crate) fn render_config(
     mode: RenderMode,
 ) -> RenderOutput {
     render_tree(cfg, target, mode)
-        .unwrap_or_else(|err| panic!("render {target:?} ({mode:?}) failed: {err}"))
+        .unwrap_or_else(|e| panic!("render {target:?} ({mode:?}) failed: {e}"))
 }
 
 pub(crate) fn render_lines(cfg: &NeutralDeviceConfig, platform: Platform) -> Vec<String> {
@@ -138,8 +152,7 @@ pub(crate) fn assert_lossless_roundtrip(platform: Platform, raw: &str) -> Neutra
 }
 
 pub(crate) fn assert_model_roundtrip(platform: Platform, lowered: &NeutralDeviceConfig) {
-    let rendered = render_config(lowered, platform, RenderMode::Strict);
-    let relowered = lower_tree(&rendered.tree).expect("re-lower rendered tree");
+    let (_, relowered) = render_and_relower(lowered, platform);
     assert_eq!(
         lowered.neutral, relowered.neutral,
         "round-trip model mismatch for {platform:?}"
@@ -156,37 +169,48 @@ pub(crate) fn lower_and_assert_model_roundtrip(
 }
 
 pub(crate) fn assert_strict_roundtrip(platform: Platform, ir1: &NeutralDeviceConfig) {
-    let rendered = render_config(ir1, platform, RenderMode::Strict);
-    let ir2 = lower_tree(&rendered.tree).expect("re-lower rendered tree");
+    let (_, ir2) = render_and_relower(ir1, platform);
     assert_eq!(
         ir1.neutral, ir2.neutral,
         "strict round-trip model mismatch for {platform:?}"
     );
-    let (mut r1, mut r2) = (
-        tree_lines(&ir1.residual.tree),
-        tree_lines(&ir2.residual.tree),
-    );
+    let (mut r1, mut r2) = (residual_lines(ir1), residual_lines(&ir2));
     r1.sort();
     r2.sort();
     assert_eq!(
         r1, r2,
         "strict round-trip residual line-set mismatch for {platform:?}"
     );
-    let rendered2 = render_config(&ir2, platform, RenderMode::Strict);
-    let ir3 = lower_tree(&rendered2.tree).expect("re-lower strict pass 2");
+    let (_, ir3) = render_and_relower(&ir2, platform);
     assert_eq!(
-        tree_lines(&ir2.residual.tree),
-        tree_lines(&ir3.residual.tree),
+        residual_lines(&ir2),
+        residual_lines(&ir3),
         "strict round-trip must be idempotent on pass 2 for {platform:?}"
     );
+}
+
+pub(crate) fn lower_strict(platform: Platform, raw: &str) -> NeutralDeviceConfig {
+    let ir = lower_raw(platform, raw);
+    assert_strict_roundtrip(platform, &ir);
+    ir
+}
+
+pub(crate) fn lower_zero_strict(platform: Platform, raw: &str, label: &str) -> NeutralDeviceConfig {
+    let ir = lower_raw(platform, raw);
+    assert_zero_residual(&ir, label);
+    assert_strict_roundtrip(platform, &ir);
+    ir
+}
+
+pub(crate) fn assert_render_strict(ir: &NeutralDeviceConfig, platform: Platform, needles: &[&str]) {
+    assert_render_contains(ir, platform, needles);
+    assert_strict_roundtrip(platform, ir);
 }
 
 pub(crate) fn assert_zero_residual_roundtrip(platform: Platform, raw: &str) -> NeutralDeviceConfig {
     let lowered = lower_raw(platform, raw);
     assert_zero_residual(&lowered, &format!("{platform:?} initial"));
-    let rendered = render_config(&lowered, platform, RenderMode::Strict);
-    let relowered = lower_tree(&rendered.tree)
-        .unwrap_or_else(|err| panic!("re-lower {platform:?} rendered tree failed: {err}"));
+    let (_, relowered) = render_and_relower(&lowered, platform);
     assert_zero_residual(&relowered, &format!("{platform:?} re-lowered"));
     assert_eq!(
         relowered.neutral, lowered.neutral,
@@ -233,7 +257,7 @@ pub(crate) fn assert_full_reversibility(platform: Platform, raw: &str) -> Neutra
     let rendered = render_config(&lowered, platform, RenderMode::Strict);
     assert!(
         rendered.dropped_residual.is_none(),
-        "{platform:?}: unexpected dropped residual in Strict mode"
+        "{platform:?}: unexpected dropped residual"
     );
     let round_tripped = lower_tree(&rendered.tree).expect("re-lower strict render");
     assert_eq!(
@@ -243,8 +267,8 @@ pub(crate) fn assert_full_reversibility(platform: Platform, raw: &str) -> Neutra
         tree_text(&rendered.tree)
     );
     assert_eq!(
-        tree_lines(&round_tripped.residual.tree),
-        tree_lines(&lowered.residual.tree),
+        residual_lines(&round_tripped),
+        residual_lines(&lowered),
         "{platform:?}: strict round-trip mutated residual"
     );
 
@@ -255,14 +279,13 @@ pub(crate) fn assert_full_reversibility(platform: Platform, raw: &str) -> Neutra
     assert_eq!(
         tree_lines(&second_emit),
         tree_lines(&emitted),
-        "{platform:?}: emit is not idempotent"
+        "{platform:?}: emit not idempotent"
     );
     let rem = config_to_get_to(&emitted, &second_emit).expect("remediation");
     assert!(
         tree_lines(&rem).is_empty(),
         "{platform:?}: non-empty remediation diff between emits"
     );
-
     lowered
 }
 
@@ -279,16 +302,26 @@ pub(crate) fn assert_password_redacted(lowered: &NeutralDeviceConfig, secret: &s
     let redacted_json = lowered.to_json(false).expect("json");
     assert!(!redacted_json.contains(secret));
     assert!(redacted_json.contains(REDACTION_PLACEHOLDER));
+    assert!(
+        lowered
+            .to_json(true)
+            .expect("json with secrets")
+            .contains(secret)
+    );
+}
 
-    let revealed_json = lowered.to_json(true).expect("json with secrets");
-    assert!(revealed_json.contains(secret));
+pub(crate) fn assert_secrets_not_leaked(lowered: &NeutralDeviceConfig, secrets: &[&str]) {
+    let red_json = serde_json::to_string(&lowered.neutral).expect("redacted json");
+    for &secret in secrets {
+        assert!(!red_json.contains(secret), "secret {secret} leaked");
+    }
 }
 
 pub(crate) fn assert_next_vrf_static_route_unsupported(platforms: &[Platform]) {
     let mut model = NeutralConfig::new();
     model.routing.static_routes.push(StaticRoute {
         vrf: DEFAULT_VRF.to_string(),
-        prefix: IpPrefix::V4("10.0.0.0/8".parse::<Ipv4Prefix>().expect("v4")),
+        prefix: ip_pfx("10.0.0.0/8"),
         next_hop: StaticRouteNextHop::NextVrf {
             vrf: "OTHER".to_string(),
         },
@@ -304,10 +337,9 @@ pub(crate) fn assert_next_vrf_static_route_unsupported(platforms: &[Platform]) {
     for &target in platforms {
         let err = render_tree(&dev, target, RenderMode::Strict)
             .expect_err("NextVrf static route must return UnsupportedFeature");
-        assert!(matches!(
-            err,
-            RenderError::UnsupportedFeature { platform, .. } if platform == target
-        ));
+        assert!(
+            matches!(err, RenderError::UnsupportedFeature { platform, .. } if platform == target)
+        );
     }
 }
 
@@ -325,7 +357,7 @@ pub(crate) fn assert_config_view_base_parity(model: &NeutralConfig, view: &Confi
         assert_eq!(
             iface.description.as_deref().unwrap_or(""),
             iv.description(),
-            "description mismatch on {name}"
+            "desc {name}"
         );
         assert_eq!(
             iface.is_enabled(),
@@ -361,23 +393,29 @@ pub(crate) fn assert_default_gw_parity(
     expected: Ipv4Addr,
 ) {
     let model_gw = model.routing.static_routes.iter().find_map(|r| {
-        if r.vrf == DEFAULT_VRF
-            && r.prefix.to_string() == "0.0.0.0/0"
-            && let StaticRouteNextHop::Ip {
-                address: IpAddr::V4(v4),
-            } = r.next_hop
-        {
-            Some(v4)
-        } else {
-            None
-        }
+        (r.vrf == DEFAULT_VRF && r.prefix.to_string() == "0.0.0.0/0")
+            .then_some(&r.next_hop)
+            .and_then(|nh| match nh {
+                StaticRouteNextHop::Ip {
+                    address: IpAddr::V4(v4),
+                } => Some(*v4),
+                _ => None,
+            })
     });
-    assert_eq!(model_gw, view.ipv4_default_gw());
-    assert_eq!(model_gw, Some(expected));
+    assert_eqs!(model_gw => view.ipv4_default_gw(), model_gw => Some(expected));
 }
 
 pub(crate) const fn ip4(a: u8, b: u8, c: u8, d: u8) -> IpAddr {
     IpAddr::V4(Ipv4Addr::new(a, b, c, d))
+}
+
+pub(crate) fn v6_addr(s: &str) -> Ipv6Addr {
+    s.parse()
+        .unwrap_or_else(|e| panic!("valid IPv6 addr {s}: {e}"))
+}
+
+pub(crate) fn ip6(s: &str) -> IpAddr {
+    IpAddr::V6(v6_addr(s))
 }
 
 pub(crate) fn ip_pfx(s: &str) -> IpPrefix {
@@ -395,8 +433,53 @@ pub(crate) fn v6_pfx(s: &str) -> Ipv6Prefix {
         .unwrap_or_else(|e| panic!("valid IPv6 prefix {s}: {e}"))
 }
 
+pub(crate) fn strs(items: &[&str]) -> Vec<String> {
+    items.iter().map(|s| (*s).to_string()).collect()
+}
+
+pub(crate) fn str_set(items: &[&str]) -> BTreeSet<String> {
+    items.iter().map(|s| (*s).to_string()).collect()
+}
+
+pub(crate) const fn nh_ip(address: IpAddr) -> StaticRouteNextHop {
+    StaticRouteNextHop::Ip { address }
+}
+
+pub(crate) fn nh_iface(interface: &str) -> StaticRouteNextHop {
+    StaticRouteNextHop::Interface {
+        interface: interface.to_string(),
+    }
+}
+
+pub(crate) fn nh_iface_ip(interface: &str, address: IpAddr) -> StaticRouteNextHop {
+    StaticRouteNextHop::InterfaceAndIp {
+        interface: interface.to_string(),
+        address,
+    }
+}
+
 pub(crate) fn residual_lines(ir: &NeutralDeviceConfig) -> Vec<String> {
     tree_lines(&ir.residual.tree)
+}
+
+pub(crate) fn bgp0(m: &NeutralConfig) -> &BgpProcess {
+    &m.routing.bgp_processes[0]
+}
+
+pub(crate) fn ospf0(m: &NeutralConfig) -> &OspfProcess {
+    &m.routing.ospf_processes[0]
+}
+
+pub(crate) fn isis0(m: &NeutralConfig) -> &IsisProcess {
+    &m.routing.isis_processes[0]
+}
+
+pub(crate) fn svc(m: &NeutralConfig) -> &ServiceConfig {
+    m.services.as_deref().expect("services")
+}
+
+pub(crate) fn mgmt(m: &NeutralConfig) -> &ManagementConfig {
+    m.management.as_deref().expect("management")
 }
 
 pub(crate) fn ipv4_acl<'a>(model: &'a NeutralConfig, name: &str) -> &'a IpAccessList {
@@ -465,6 +548,28 @@ pub(crate) fn has_def(model: &NeutralConfig, kind: StructureKind, name: &str) ->
     hier_config_ir::StructureGraph::from_model(model)
         .defined
         .contains(&target)
+}
+
+pub(crate) fn assert_refs(model: &NeutralConfig, refs: &[(StructureKind, &str)]) {
+    for &(kind, name) in refs {
+        assert!(has_ref(model, kind, name), "missing ref {kind:?}:{name}");
+    }
+}
+
+pub(crate) fn assert_defs(model: &NeutralConfig, defs: &[(StructureKind, &str)]) {
+    for &(kind, name) in defs {
+        assert!(has_def(model, kind, name), "missing def {kind:?}:{name}");
+    }
+}
+
+pub(crate) fn assert_has_stanzas(ir: &NeutralDeviceConfig, keys: &[&str]) {
+    let stanzas = &ir.vendor_ext.as_deref().expect("vendor_ext").data().stanzas;
+    for &key in keys {
+        assert!(
+            stanzas.contains_key(key),
+            "missing vendor_ext stanza {key:?}"
+        );
+    }
 }
 
 pub(crate) fn assert_contains_all(haystack: &str, needles: &[&str]) {

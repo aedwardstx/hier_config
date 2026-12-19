@@ -12,84 +12,64 @@
 //!   with lossless round-tripping)
 
 use crate::common::{
-    assert_contains_all, ip_pfx, ip4, lower_raw, render_and_relower, sec_zone, v4_pfx,
+    assert_all, assert_contains_all, assert_eqs, bgp0, ip_pfx, ip4, lower_raw, nh_iface_ip, ospf0,
+    render_and_relower, sec_zone, v4_pfx,
 };
 use std::net::Ipv4Addr;
 
 use hier_config_codecs::{emit_palo_alto_set, parse_palo_alto_config};
 use hier_config_core::Platform;
-use hier_config_ir::{AclAction, IpProtocol, NatDirection, NatKind, PortRange, StaticRouteNextHop};
+use hier_config_ir::{AclAction, IpProtocol, NatDirection, NatKind, PortRange};
 
 // [P2 Partial] #10441: PAN-OS 10.2+ logical-router (set + braces formats)
 
 #[test]
 #[allow(clippy::cognitive_complexity)]
 fn issue_10441_panos_logical_router_set_format() {
-    let cfg = concat!(
-        "set deviceconfig system hostname pa-are-01\n",
-        "set network interface ethernet ethernet1/1 layer3 ip 192.0.2.1/24\n",
-        "set network interface ethernet ethernet1/2 layer3 ip 198.51.100.1/24\n",
-        "set network interface ethernet ethernet1/3 layer3 ip 203.0.113.1/24\n",
-        "set network logical-router lr-edge vrf default interface [ ethernet1/1 ]\n",
-        "set network logical-router lr-edge vrf vrf-corp interface [ ethernet1/2 ethernet1/3 ]\n",
-        "set network logical-router lr-edge vrf vrf-corp routing-table ip static-route to-dc destination 10.50.0.0/16\n",
-        "set network logical-router lr-edge vrf vrf-corp routing-table ip static-route to-dc nexthop ip-address 198.51.100.254\n",
-        "set network logical-router lr-edge vrf vrf-corp routing-table ip static-route to-dc interface ethernet1/2\n",
-        "set network logical-router lr-edge vrf vrf-corp ospf enable yes\n",
-        "set network logical-router lr-edge vrf vrf-corp ospf router-id 198.51.100.1\n",
-        "set network logical-router lr-edge vrf vrf-corp ospf area 0.0.0.0 interface ethernet1/2 metric 20\n",
-        "set network logical-router lr-edge vrf vrf-corp ospf area 0.0.0.1 type stub\n",
-        "set network logical-router lr-edge vrf vrf-corp ospf area 0.0.0.1 interface ethernet1/3 passive yes\n",
-        "set network logical-router lr-edge vrf vrf-corp bgp enable yes\n",
-        "set network logical-router lr-edge vrf vrf-corp bgp local-as 65100\n",
-        "set network logical-router lr-edge vrf vrf-corp bgp router-id 198.51.100.1\n",
-        "set network logical-router lr-edge vrf vrf-corp bgp peer-group WAN peer wan1 peer-address ip 198.51.100.2\n",
-        "set network logical-router lr-edge vrf vrf-corp bgp peer-group WAN peer wan1 peer-as 65200\n",
-    );
-
+    let cfg = "\
+set deviceconfig system hostname pa-are-01
+set network interface ethernet ethernet1/1 layer3 ip 192.0.2.1/24
+set network interface ethernet ethernet1/2 layer3 ip 198.51.100.1/24
+set network interface ethernet ethernet1/3 layer3 ip 203.0.113.1/24
+set network logical-router lr-edge vrf default interface [ ethernet1/1 ]
+set network logical-router lr-edge vrf vrf-corp interface [ ethernet1/2 ethernet1/3 ]
+set network logical-router lr-edge vrf vrf-corp routing-table ip static-route to-dc destination 10.50.0.0/16
+set network logical-router lr-edge vrf vrf-corp routing-table ip static-route to-dc nexthop ip-address 198.51.100.254
+set network logical-router lr-edge vrf vrf-corp routing-table ip static-route to-dc interface ethernet1/2
+set network logical-router lr-edge vrf vrf-corp ospf enable yes
+set network logical-router lr-edge vrf vrf-corp ospf router-id 198.51.100.1
+set network logical-router lr-edge vrf vrf-corp ospf area 0.0.0.0 interface ethernet1/2 metric 20
+set network logical-router lr-edge vrf vrf-corp ospf area 0.0.0.1 type stub
+set network logical-router lr-edge vrf vrf-corp ospf area 0.0.0.1 interface ethernet1/3 passive yes
+set network logical-router lr-edge vrf vrf-corp bgp enable yes
+set network logical-router lr-edge vrf vrf-corp bgp local-as 65100
+set network logical-router lr-edge vrf vrf-corp bgp router-id 198.51.100.1
+set network logical-router lr-edge vrf vrf-corp bgp peer-group WAN peer wan1 peer-address ip 198.51.100.2
+set network logical-router lr-edge vrf vrf-corp bgp peer-group WAN peer wan1 peer-as 65200
+";
     let model = parse_palo_alto_config(cfg);
-    assert_eq!(model.system.hostname.as_deref(), Some("pa-are-01"));
-
-    // VRF and L3 interface bindings preserved
-    assert!(model.vrfs.contains_key("vrf-corp"));
-    assert_eq!(model.interfaces["ethernet1/1"].vrf(), None);
-    assert_eq!(model.interfaces["ethernet1/2"].vrf(), Some("vrf-corp"));
-    assert_eq!(model.interfaces["ethernet1/3"].vrf(), Some("vrf-corp"));
-
-    // Static route scoped to logical-router VRF
-    assert_eq!(model.routing.static_routes.len(), 1);
-    assert_eq!(model.routing.static_routes[0].vrf, "vrf-corp");
-    assert_eq!(
-        model.routing.static_routes[0].next_hop,
-        StaticRouteNextHop::InterfaceAndIp {
-            interface: "ethernet1/2".to_string(),
-            address: ip4(198, 51, 100, 254),
-        }
+    let (ospf, bgp) = (ospf0(&model), bgp0(&model));
+    let nbr = &bgp.neighbors[&ip4(198, 51, 100, 2)];
+    assert_all!(
+        model.vrfs.contains_key("vrf-corp"); ospf.passive_interfaces.contains("ethernet1/3");
+        ospf.areas[&1].stub;
     );
-
-    // OSPF process mapped cleanly into vrf-corp
-    assert_eq!(model.routing.ospf_processes.len(), 1);
-    let ospf = &model.routing.ospf_processes[0];
-    assert_eq!(ospf.vrf, "vrf-corp");
-    assert_eq!(ospf.router_id, Some(Ipv4Addr::new(198, 51, 100, 1)));
-    assert_eq!(ospf.interface_areas.get("ethernet1/2"), Some(&0));
-    assert_eq!(ospf.interface_areas.get("ethernet1/3"), Some(&1));
-    assert_eq!(ospf.interface_costs.get("ethernet1/2"), Some(&20));
-    assert!(ospf.passive_interfaces.contains("ethernet1/3"));
-    assert!(ospf.areas[&1].stub);
-
-    // BGP process mapped cleanly into vrf-corp
-    assert_eq!(model.routing.bgp_processes.len(), 1);
-    let bgp = &model.routing.bgp_processes[0];
-    assert_eq!(bgp.vrf, "vrf-corp");
-    assert_eq!(bgp.local_as, 65100);
-    assert_eq!(bgp.router_id, Some(Ipv4Addr::new(198, 51, 100, 1)));
-    let nbr = bgp
-        .neighbors
-        .get(&ip4(198, 51, 100, 2))
-        .expect("bgp neighbor");
-    assert_eq!(nbr.remote_as, Some(65200));
-    assert_eq!(nbr.peer_group.as_deref(), Some("WAN"));
+    assert_eqs!(
+        model.system.hostname.as_deref() => Some("pa-are-01");
+        model.interfaces["ethernet1/1"].vrf() => None;
+        model.interfaces["ethernet1/2"].vrf() => Some("vrf-corp");
+        model.interfaces["ethernet1/3"].vrf() => Some("vrf-corp");
+        model.routing.static_routes.len() => 1; model.routing.static_routes[0].vrf => "vrf-corp";
+        model.routing.static_routes[0].next_hop => nh_iface_ip("ethernet1/2", ip4(198, 51, 100, 254));
+        model.routing.ospf_processes.len() => 1; ospf.vrf => "vrf-corp";
+        ospf.router_id => Some(Ipv4Addr::new(198, 51, 100, 1));
+        ospf.interface_areas.get("ethernet1/2") => Some(&0);
+        ospf.interface_areas.get("ethernet1/3") => Some(&1);
+        ospf.interface_costs.get("ethernet1/2") => Some(&20);
+        model.routing.bgp_processes.len() => 1; bgp.vrf => "vrf-corp"; bgp.local_as => 65100;
+        bgp.router_id => Some(Ipv4Addr::new(198, 51, 100, 1));
+        nbr.remote_as => Some(65200); nbr.peer_group.as_deref() => Some("WAN");
+    );
 }
 
 #[test]
@@ -176,24 +156,14 @@ fn issue_10441_panos_logical_router_braces_format() {
 
     let model = parse_palo_alto_config(cfg);
     assert!(model.vrfs.contains_key("vrf-prod"));
-    assert_eq!(model.interfaces["ethernet1/1"].vrf(), Some("vrf-prod"));
-    assert_eq!(model.interfaces["ethernet1/2"].vrf(), Some("vrf-prod"));
-    assert_eq!(model.routing.static_routes.len(), 1);
-    assert_eq!(model.routing.static_routes[0].vrf, "vrf-prod");
-    assert_eq!(model.routing.ospf_processes.len(), 1);
-    assert_eq!(model.routing.ospf_processes[0].vrf, "vrf-prod");
-    assert_eq!(
-        model.routing.ospf_processes[0]
-            .interface_areas
-            .get("ethernet1/1"),
-        Some(&0)
-    );
-    assert_eq!(model.routing.bgp_processes.len(), 1);
-    assert_eq!(model.routing.bgp_processes[0].vrf, "vrf-prod");
-    assert_eq!(model.routing.bgp_processes[0].local_as, 65300);
-    assert_eq!(
-        model.routing.bgp_processes[0].neighbors[&ip4(10, 20, 0, 2)].remote_as,
-        Some(65400)
+    assert_eqs!(
+        model.interfaces["ethernet1/1"].vrf() => Some("vrf-prod");
+        model.interfaces["ethernet1/2"].vrf() => Some("vrf-prod");
+        model.routing.static_routes.len() => 1; model.routing.static_routes[0].vrf => "vrf-prod";
+        model.routing.ospf_processes.len() => 1; ospf0(&model).vrf => "vrf-prod";
+        ospf0(&model).interface_areas.get("ethernet1/1") => Some(&0);
+        model.routing.bgp_processes.len() => 1; bgp0(&model).vrf => "vrf-prod";
+        bgp0(&model).local_as => 65300; bgp0(&model).neighbors[&ip4(10, 20, 0, 2)].remote_as => Some(65400);
     );
 }
 
@@ -201,109 +171,82 @@ fn issue_10441_panos_logical_router_braces_format() {
 
 #[test]
 fn issue_8347_panos_bgp_redistribution_profiles_and_routing_options() {
-    let cfg = concat!(
-        "set network virtual-router default protocol redist-profile ipv4 REDIST_STATIC action redist\n",
-        "set network virtual-router default protocol redist-profile ipv4 REDIST_STATIC filter type [ static connect ]\n",
-        "set network virtual-router default protocol redist-profile ipv4 REDIST_STATIC filter destination 10.100.0.0/16\n",
-        "set network virtual-router default protocol redist-profile ipv4 REDIST_NO action no-redist\n",
-        "set network virtual-router default protocol redist-profile ipv4 REDIST_NO filter type ospf\n",
-        "set network virtual-router default protocol bgp local-as 65001\n",
-        "set network virtual-router default protocol bgp router-id 192.0.2.1\n",
-        "set network virtual-router default protocol bgp routing-options med deterministic-med-comparison yes\n",
-        "set network virtual-router default protocol bgp routing-options med always-compare-med yes\n",
-        "set network virtual-router default protocol bgp routing-options default-local-preference 150\n",
-        "set network virtual-router default protocol bgp redist-rules REDIST_STATIC enable yes\n",
-        "set network virtual-router default protocol bgp redist-rules REDIST_NO enable yes\n",
-        "set network virtual-router default protocol bgp redist-rules 172.16.0.0/12 enable yes\n",
-        "set network virtual-router default protocol bgp redist-rules 192.168.0.0/16 enable no\n",
-    );
-
+    let cfg = "\
+set network virtual-router default protocol redist-profile ipv4 REDIST_STATIC action redist
+set network virtual-router default protocol redist-profile ipv4 REDIST_STATIC filter type [ static connect ]
+set network virtual-router default protocol redist-profile ipv4 REDIST_STATIC filter destination 10.100.0.0/16
+set network virtual-router default protocol redist-profile ipv4 REDIST_NO action no-redist
+set network virtual-router default protocol redist-profile ipv4 REDIST_NO filter type ospf
+set network virtual-router default protocol bgp local-as 65001
+set network virtual-router default protocol bgp router-id 192.0.2.1
+set network virtual-router default protocol bgp routing-options med deterministic-med-comparison yes
+set network virtual-router default protocol bgp routing-options med always-compare-med yes
+set network virtual-router default protocol bgp routing-options default-local-preference 150
+set network virtual-router default protocol bgp redist-rules REDIST_STATIC enable yes
+set network virtual-router default protocol bgp redist-rules REDIST_NO enable yes
+set network virtual-router default protocol bgp redist-rules 172.16.0.0/12 enable yes
+set network virtual-router default protocol bgp redist-rules 192.168.0.0/16 enable no
+";
     let model = parse_palo_alto_config(cfg);
-    assert_eq!(model.routing.bgp_processes.len(), 1);
-    let bgp = &model.routing.bgp_processes[0];
-    assert!(bgp.deterministic_med);
-    assert!(bgp.always_compare_med);
-    assert_eq!(bgp.default_local_preference, Some(150));
-    assert!(bgp.redistribute_static);
-    assert!(bgp.redistribute_connected);
-    assert!(!bgp.redistribute_ospf);
-    assert_eq!(
-        bgp.redistribute_static_policy.as_deref(),
-        Some("REDIST_STATIC")
+    let bgp = bgp0(&model);
+    assert_all!(
+        bgp.deterministic_med; bgp.always_compare_med;
+        bgp.redistribute_static; bgp.redistribute_connected; !bgp.redistribute_ospf;
+        bgp.networks.contains(&ip_pfx("10.100.0.0/16")); bgp.networks.contains(&ip_pfx("172.16.0.0/12"));
+        !bgp.networks.contains(&ip_pfx("192.168.0.0/16"));
     );
-    assert!(bgp.networks.contains(&ip_pfx("10.100.0.0/16")));
-    assert!(bgp.networks.contains(&ip_pfx("172.16.0.0/12")));
-    assert!(!bgp.networks.contains(&ip_pfx("192.168.0.0/16")));
+    assert_eqs!(
+        model.routing.bgp_processes.len() => 1;
+        bgp.default_local_preference => Some(150);
+        bgp.redistribute_static_policy.as_deref() => Some("REDIST_STATIC");
+    );
 }
 
 #[test]
 #[allow(clippy::cognitive_complexity)]
 fn issue_8347_panos_set_nat_rules_ipsec_and_lag_interfaces() {
-    let cfg = concat!(
-        // LAG interface + members + subinterface
-        "set network interface aggregate-ethernet ae1 layer3 ip 10.10.0.1/24\n",
-        "set network interface aggregate-ethernet ae1 layer3 units ae1.100 ip 10.10.100.1/24\n",
-        "set network interface aggregate-ethernet ae1 comment \"Core-LAG\"\n",
-        "set network interface ethernet ethernet1/1 aggregate-group ae1\n",
-        "set network interface ethernet ethernet1/2 aggregate-group ae1\n",
-        "set network interface ethernet ethernet1/3 layer3 ip 198.51.100.1/24\n",
-        // IPsec tunnel + IKE gateway
-        "set network interface tunnel units tunnel.1 ip 169.254.1.1/30\n",
-        "set network interface tunnel units tunnel.1 mtu 1420\n",
-        "set network ike crypto-profiles ike-crypto-profiles IKE-AES256 encryption aes-256-cbc\n",
-        "set network ike gateway GW-BRANCH local-address interface ethernet1/3\n",
-        "set network ike gateway GW-BRANCH peer-address ip 203.0.113.2\n",
-        "set network ike gateway GW-BRANCH authentication pre-shared-key key SuperSecretPSK\n",
-        "set network tunnel ipsec TUN-BRANCH auto-key ike-gateway GW-BRANCH\n",
-        "set network tunnel ipsec TUN-BRANCH auto-key ipsec-crypto-profile IPSEC-AES256\n",
-        "set network tunnel ipsec TUN-BRANCH tunnel-interface tunnel.1\n",
-        // Address object + NAT rules (top-level `set rulebase` and `set vsys`)
-        "set vsys vsys1 address WEB_INT ip-netmask 10.10.0.50/32\n",
-        "set rulebase nat rules snat-egress from [ trust ] to [ untrust ] source [ 10.10.0.0/24 ] destination [ any ] source-translation dynamic-ip-and-port interface-address interface ethernet1/3\n",
-        "set vsys vsys1 rulebase nat rules dnat-web from [ untrust ] to [ untrust ] destination [ 198.51.100.50/32 ] destination-translation translated-address WEB_INT translated-port 8443\n",
-        "set vsys vsys1 rulebase nat rules disabled-nat from [ trust ] to [ untrust ] source-translation dynamic-ip-and-port interface-address interface ethernet1/3 disabled yes\n",
-    );
-
+    let cfg = "\
+set network interface aggregate-ethernet ae1 layer3 ip 10.10.0.1/24
+set network interface aggregate-ethernet ae1 layer3 units ae1.100 ip 10.10.100.1/24
+set network interface aggregate-ethernet ae1 comment \"Core-LAG\"
+set network interface ethernet ethernet1/1 aggregate-group ae1
+set network interface ethernet ethernet1/2 aggregate-group ae1
+set network interface ethernet ethernet1/3 layer3 ip 198.51.100.1/24
+set network interface tunnel units tunnel.1 ip 169.254.1.1/30
+set network interface tunnel units tunnel.1 mtu 1420
+set network ike crypto-profiles ike-crypto-profiles IKE-AES256 encryption aes-256-cbc
+set network ike gateway GW-BRANCH local-address interface ethernet1/3
+set network ike gateway GW-BRANCH peer-address ip 203.0.113.2
+set network ike gateway GW-BRANCH authentication pre-shared-key key SuperSecretPSK
+set network tunnel ipsec TUN-BRANCH auto-key ike-gateway GW-BRANCH
+set network tunnel ipsec TUN-BRANCH auto-key ipsec-crypto-profile IPSEC-AES256
+set network tunnel ipsec TUN-BRANCH tunnel-interface tunnel.1
+set vsys vsys1 address WEB_INT ip-netmask 10.10.0.50/32
+set rulebase nat rules snat-egress from [ trust ] to [ untrust ] source [ 10.10.0.0/24 ] destination [ any ] source-translation dynamic-ip-and-port interface-address interface ethernet1/3
+set vsys vsys1 rulebase nat rules dnat-web from [ untrust ] to [ untrust ] destination [ 198.51.100.50/32 ] destination-translation translated-address WEB_INT translated-port 8443
+set vsys vsys1 rulebase nat rules disabled-nat from [ trust ] to [ untrust ] source-translation dynamic-ip-and-port interface-address interface ethernet1/3 disabled yes
+";
     let model = parse_palo_alto_config(cfg);
-
-    // LAG assertions
-    let ae1 = &model.interfaces["ae1"];
-    assert_eq!(ae1.description.as_deref(), Some("Core-LAG"));
-    assert_eq!(ae1.ipv4_addresses(), vec![v4_pfx("10.10.0.1/24")]);
-    assert_eq!(
-        model.interfaces["ae1.100"].ipv4_addresses(),
-        vec![v4_pfx("10.10.100.1/24")]
-    );
-    assert_eq!(model.interfaces["ethernet1/1"].bundle_id(), Some("ae1"));
-    assert_eq!(model.interfaces["ethernet1/2"].bundle_id(), Some("ae1"));
-
-    // IPsec tunnel assertions
-    let tun_if = &model.interfaces["tunnel.1"];
-    assert_eq!(tun_if.mtu, Some(1420));
-    assert_eq!(tun_if.bundle_id(), Some("ethernet1/3"));
+    let (ae1, tun_if) = (&model.interfaces["ae1"], &model.interfaces["tunnel.1"]);
     let tunnel = tun_if.tunnel.as_deref().expect("tunnel config");
-    assert!(tunnel.is_ipsec());
-    assert_eq!(tunnel.source_ip, Some(ip4(198, 51, 100, 1)));
-    assert_eq!(tunnel.destination_ip, Some(ip4(203, 0, 113, 2)));
-    assert_eq!(tunnel.ipsec_profile.as_deref(), Some("IPSEC-AES256"));
-
-    // NAT rules assertions (disabled rule excluded)
-    assert_eq!(model.nat_rules().len(), 2);
-    let snat = &model.nat_rules()[0];
-    assert_eq!(snat.name, "snat-egress");
-    assert_eq!(snat.direction, NatDirection::Source);
-    assert_eq!(snat.kind, NatKind::DynamicPool);
-    assert!(snat.overload);
-    assert_eq!(snat.interface.as_deref(), Some("ethernet1/3"));
-
-    let dnat = &model.nat_rules()[1];
-    assert_eq!(dnat.name, "dnat-web");
-    assert_eq!(dnat.direction, NatDirection::Destination);
-    assert_eq!(dnat.kind, NatKind::Static);
-    assert_eq!(dnat.translated_prefix, Some(ip_pfx("10.10.0.50/32")));
-    assert_eq!(dnat.translated_port, Some(8443));
-
-    // Emitter preserves LAG and tunnel set syntax
+    let (snat, dnat) = (&model.nat_rules()[0], &model.nat_rules()[1]);
+    assert_all!(tunnel.is_ipsec(); snat.overload);
+    assert_eqs!(
+        ae1.description.as_deref() => Some("Core-LAG");
+        ae1.ipv4_addresses() => vec![v4_pfx("10.10.0.1/24")];
+        model.interfaces["ae1.100"].ipv4_addresses() => vec![v4_pfx("10.10.100.1/24")];
+        model.interfaces["ethernet1/1"].bundle_id() => Some("ae1");
+        model.interfaces["ethernet1/2"].bundle_id() => Some("ae1");
+        tun_if.mtu => Some(1420); tun_if.bundle_id() => Some("ethernet1/3");
+        tunnel.source_ip => Some(ip4(198, 51, 100, 1)); tunnel.destination_ip => Some(ip4(203, 0, 113, 2));
+        tunnel.ipsec_profile.as_deref() => Some("IPSEC-AES256");
+        model.nat_rules().len() => 2;
+        snat.name => "snat-egress"; snat.direction => NatDirection::Source;
+        snat.kind => NatKind::DynamicPool; snat.interface.as_deref() => Some("ethernet1/3");
+        dnat.name => "dnat-web"; dnat.direction => NatDirection::Destination;
+        dnat.kind => NatKind::Static; dnat.translated_prefix => Some(ip_pfx("10.10.0.50/32"));
+        dnat.translated_port => Some(8443);
+    );
     assert_contains_all(
         &emit_palo_alto_set(&model),
         &[
@@ -366,81 +309,44 @@ nat server mail_static global 203.0.113.60 inside 10.1.0.60
 
     let lowered = lower_raw(Platform::HuaweiVrp, raw);
     let m = &lowered.neutral;
-
-    // Zones
-    assert_eq!(
-        m.security_zones()
-            .map_or(0, std::collections::BTreeMap::len),
-        2
-    );
-    assert!(
-        sec_zone(m, "trust")
-            .interfaces
-            .contains("GigabitEthernet1/0/1")
-    );
-    assert!(
-        sec_zone(m, "untrust")
-            .interfaces
-            .contains("GigabitEthernet1/0/2")
-    );
-
-    // Security policy rules
-    assert_eq!(m.zone_policies().len(), 2);
-    let allow_web = &m.zone_policies()[0];
-    assert_eq!(allow_web.name, "allow_web");
-    assert_eq!(allow_web.action, AclAction::Permit);
-    assert!(allow_web.src_zones.contains("trust"));
-    assert!(allow_web.dst_zones.contains("untrust"));
-    assert_eq!(allow_web.src_prefixes, vec![ip_pfx("10.1.0.0/24")]);
-    assert!(allow_web.dst_object_groups.contains("WEB_SERVERS"));
-    assert!(allow_web.applications.contains("https"));
-    assert!(allow_web.applications.contains("http"));
-    assert!(allow_web.ip_protocols.contains(&IpProtocol::Tcp));
-    assert!(allow_web.dst_ports.contains(&PortRange::single(443)));
-    assert!(allow_web.dst_ports.contains(&PortRange::single(80)));
-
-    let deny_all = &m.zone_policies()[1];
-    assert_eq!(deny_all.name, "deny_all");
-    assert_eq!(deny_all.action, AclAction::Deny);
-    assert!(deny_all.src_zones.is_empty());
-    assert!(deny_all.dst_zones.is_empty());
-
-    // NAT pools + NAT rules (2 SNAT from nat-policy + 2 DNAT from nat server)
+    let (allow_web, deny_all) = (&m.zone_policies()[0], &m.zone_policies()[1]);
     let pool = &m.nat_pools().expect("nat pools")["SNAT_POOL"];
-    assert_eq!(pool.start_ip, Ipv4Addr::new(203, 0, 113, 10));
-    assert_eq!(pool.end_ip, Ipv4Addr::new(203, 0, 113, 20));
-
     let rules = m.nat_rules();
-    assert_eq!(rules.len(), 4);
-    assert_eq!(rules[0].name, "snat_corp");
-    assert_eq!(rules[0].direction, NatDirection::Source);
-    assert_eq!(rules[0].pool_name.as_deref(), Some("SNAT_POOL"));
-    assert_eq!(rules[0].interface.as_deref(), Some("untrust"));
-    assert!(rules[0].overload);
-
-    assert_eq!(rules[1].name, "snat_easy");
-    assert_eq!(rules[1].direction, NatDirection::Source);
-    assert_eq!(rules[1].pool_name, None);
-    assert!(rules[1].overload);
-
     let web_dnat = &rules[2];
-    assert_eq!(web_dnat.name, "web_dnat");
-    assert_eq!(web_dnat.direction, NatDirection::Destination);
-    assert_eq!(web_dnat.kind, NatKind::Static);
-    assert_eq!(web_dnat.interface.as_deref(), Some("untrust"));
-    assert_eq!(web_dnat.ip_protocol, Some(6));
-    assert_eq!(web_dnat.match_port, Some(443));
-    assert_eq!(web_dnat.translated_port, Some(8443));
-    assert_eq!(web_dnat.match_prefix, Some(ip_pfx("203.0.113.50/32")));
-    assert_eq!(web_dnat.translated_prefix, Some(ip_pfx("10.1.0.50/32")));
-
-    assert_eq!(rules[3].name, "mail_static");
-    assert_eq!(rules[3].direction, NatDirection::Destination);
-    assert_eq!(rules[3].ip_protocol, None);
-    assert_eq!(rules[3].match_port, None);
-
-    // Lossless round-trip: re-lowered model matches + residual lines preserved
-    let (rendered_tree, re_lowered) = render_and_relower(&lowered, Platform::HuaweiVrp);
+    let (rendered_tree, re) = render_and_relower(&lowered, Platform::HuaweiVrp);
+    assert_all!(
+        sec_zone(m, "trust").interfaces.contains("GigabitEthernet1/0/1");
+        sec_zone(m, "untrust").interfaces.contains("GigabitEthernet1/0/2");
+        allow_web.src_zones.contains("trust"); allow_web.dst_zones.contains("untrust");
+        allow_web.dst_object_groups.contains("WEB_SERVERS");
+        allow_web.applications.contains("https"); allow_web.applications.contains("http");
+        allow_web.ip_protocols.contains(&IpProtocol::Tcp);
+        allow_web.dst_ports.contains(&PortRange::single(443));
+        allow_web.dst_ports.contains(&PortRange::single(80));
+        deny_all.src_zones.is_empty(); deny_all.dst_zones.is_empty();
+        rules[0].overload; rules[1].overload;
+    );
+    assert_eqs!(
+        m.security_zones().map_or(0, std::collections::BTreeMap::len) => 2;
+        m.zone_policies().len() => 2;
+        allow_web.name => "allow_web"; allow_web.action => AclAction::Permit;
+        allow_web.src_prefixes => vec![ip_pfx("10.1.0.0/24")];
+        deny_all.name => "deny_all"; deny_all.action => AclAction::Deny;
+        pool.start_ip => Ipv4Addr::new(203, 0, 113, 10); pool.end_ip => Ipv4Addr::new(203, 0, 113, 20);
+        rules.len() => 4;
+        rules[0].name => "snat_corp"; rules[0].direction => NatDirection::Source;
+        rules[0].pool_name.as_deref() => Some("SNAT_POOL"); rules[0].interface.as_deref() => Some("untrust");
+        rules[1].name => "snat_easy"; rules[1].direction => NatDirection::Source; rules[1].pool_name => None;
+        web_dnat.name => "web_dnat"; web_dnat.direction => NatDirection::Destination;
+        web_dnat.kind => NatKind::Static; web_dnat.interface.as_deref() => Some("untrust");
+        web_dnat.ip_protocol => Some(6); web_dnat.match_port => Some(443); web_dnat.translated_port => Some(8443);
+        web_dnat.match_prefix => Some(ip_pfx("203.0.113.50/32"));
+        web_dnat.translated_prefix => Some(ip_pfx("10.1.0.50/32"));
+        rules[3].name => "mail_static"; rules[3].direction => NatDirection::Destination;
+        rules[3].ip_protocol => None; rules[3].match_port => None;
+        re.neutral.security_zones() => m.security_zones(); re.neutral.zone_policies() => m.zone_policies();
+        re.neutral.nat_pools() => m.nat_pools(); re.neutral.nat_rules() => m.nat_rules();
+    );
     assert_contains_all(
         &rendered_tree.dump_simple(false).join("\n"),
         &[
@@ -449,8 +355,4 @@ nat server mail_static global 203.0.113.60 inside 10.1.0.60
             "action no-nat",
         ],
     );
-    assert_eq!(re_lowered.neutral.security_zones(), m.security_zones());
-    assert_eq!(re_lowered.neutral.zone_policies(), m.zone_policies());
-    assert_eq!(re_lowered.neutral.nat_pools(), m.nat_pools());
-    assert_eq!(re_lowered.neutral.nat_rules(), m.nat_rules());
 }

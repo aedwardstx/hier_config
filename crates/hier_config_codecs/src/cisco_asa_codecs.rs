@@ -117,6 +117,24 @@ fn ensure_asa_service_group(model: &mut NeutralConfig, gname: &str) {
         .or_insert_with(|| Arc::new(ServiceObjectGroup::new(gname)));
 }
 
+fn parse_host_v4(tok: &str) -> Option<Ipv4Prefix> {
+    Ipv4Prefix::new(tok.parse::<Ipv4Addr>().ok()?, 32).ok()
+}
+
+fn ensure_aaa_group<'a>(
+    aaa_groups: &'a mut BTreeMap<String, AaaLoginMethodList>,
+    group: &str,
+    source_line: &str,
+) -> &'a mut AaaLoginMethodList {
+    aaa_groups
+        .entry(group.to_string())
+        .or_insert_with(|| AaaLoginMethodList {
+            list_name: group.to_string(),
+            methods: Vec::new(),
+            source_line: Some(source_line.to_string()),
+        })
+}
+
 fn parse_ip_mask_prefix(ip_tok: &str, mask_tok: &str) -> Option<Ipv4Prefix> {
     let (ip, mask) = (
         ip_tok.parse::<Ipv4Addr>().ok()?,
@@ -378,9 +396,7 @@ pub fn parse_cisco_asa_config(input: &str) -> NeutralConfig {
                     let grp = Arc::make_mut(grp_arc);
                     match toks.as_slice() {
                         ["host", ip_s, ..] | ["network-object", "host", ip_s, ..] => {
-                            if let Ok(ip) = ip_s.parse::<Ipv4Addr>()
-                                && let Ok(pfx) = Ipv4Prefix::new(ip, 32)
-                            {
+                            if let Some(pfx) = parse_host_v4(ip_s) {
                                 grp.prefixes.push(pfx);
                             }
                         }
@@ -390,11 +406,10 @@ pub fn parse_cisco_asa_config(input: &str) -> NeutralConfig {
                             }
                         }
                         ["network-object", a, b, ..] => {
-                            if a.eq_ignore_ascii_case("host")
-                                && let Ok(ip) = b.parse::<Ipv4Addr>()
-                                && let Ok(pfx) = Ipv4Prefix::new(ip, 32)
-                            {
-                                grp.prefixes.push(pfx);
+                            if a.eq_ignore_ascii_case("host") {
+                                if let Some(pfx) = parse_host_v4(b) {
+                                    grp.prefixes.push(pfx);
+                                }
                             } else if a.eq_ignore_ascii_case("object") {
                                 grp.nested_groups.push((*b).to_string());
                             } else if let Some(pfx) = parse_ip_mask_prefix(a, b) {
@@ -459,13 +474,7 @@ pub fn parse_cisco_asa_config(input: &str) -> NeutralConfig {
             format!("aaa-server {} host {}", entry.group, entry.host),
             &entry.line,
         );
-        let list = aaa_groups
-            .entry(entry.group.clone())
-            .or_insert_with(|| AaaLoginMethodList {
-                list_name: entry.group.clone(),
-                methods: Vec::new(),
-                source_line: Some(entry.line.clone()),
-            });
+        let list = ensure_aaa_group(&mut aaa_groups, &entry.group, &entry.line);
         list.methods
             .push(format!("host:{}@{resolved_iface}", entry.host));
     }
@@ -1021,34 +1030,16 @@ fn parse_asa_addr(toks: &[&str]) -> (Option<Ipv4Prefix>, Option<String>, usize) 
     let Some(&first) = toks.first() else {
         return (None, None, 0);
     };
-    if first.eq_ignore_ascii_case("any")
-        || first.eq_ignore_ascii_case("any4")
-        || first.eq_ignore_ascii_case("any6")
-    {
-        return (None, None, 1);
-    }
-    if first.eq_ignore_ascii_case("host") && toks.len() >= 2 {
-        if let Ok(ip) = toks[1].parse::<Ipv4Addr>()
-            && let Ok(pfx) = Ipv4Prefix::new(ip, 32)
-        {
-            return (Some(pfx), None, 2);
+    match first.to_ascii_lowercase().as_str() {
+        "any" | "any4" | "any6" => (None, None, 1),
+        "host" if toks.len() >= 2 => (parse_host_v4(toks[1]), None, 2),
+        "object-group" | "object" if toks.len() >= 2 => (None, Some(toks[1].to_string()), 2),
+        "interface" if toks.len() >= 2 => (None, None, 2),
+        _ if toks.len() >= 2 => {
+            parse_ip_mask_prefix(first, toks[1]).map_or((None, None, 0), |pfx| (Some(pfx), None, 2))
         }
-        return (None, None, 2);
+        _ => (None, None, 0),
     }
-    if (first.eq_ignore_ascii_case("object-group") || first.eq_ignore_ascii_case("object"))
-        && toks.len() >= 2
-    {
-        return (None, Some(toks[1].to_string()), 2);
-    }
-    if first.eq_ignore_ascii_case("interface") && toks.len() >= 2 {
-        return (None, None, 2);
-    }
-    if toks.len() >= 2
-        && let Some(pfx) = parse_ip_mask_prefix(first, toks[1])
-    {
-        return (Some(pfx), None, 2);
-    }
-    (None, None, 0)
 }
 
 const ASA_WELL_KNOWN_PORTS: &[(&str, u16)] = &[
@@ -1409,8 +1400,8 @@ fn resolve_asa_nat_token(
     if let Ok(pfx) = tok.parse::<Ipv4Prefix>() {
         return Some(pfx);
     }
-    if let Ok(ip) = tok.parse::<Ipv4Addr>() {
-        return Ipv4Prefix::new(ip, 32).ok();
+    if let Some(pfx) = parse_host_v4(tok) {
+        return Some(pfx);
     }
     model
         .security
@@ -1606,13 +1597,7 @@ fn parse_asa_aaa_server_top(
     let group = (*toks.first()?).to_string();
     if toks.len() >= 3 && toks[1].eq_ignore_ascii_case("protocol") {
         let proto = toks[2].to_ascii_lowercase();
-        let list = aaa_groups
-            .entry(group.clone())
-            .or_insert_with(|| AaaLoginMethodList {
-                list_name: group,
-                methods: Vec::new(),
-                source_line: Some(full_line.to_string()),
-            });
+        let list = ensure_aaa_group(aaa_groups, &group, full_line);
         if !list.methods.contains(&proto) {
             list.methods.push(proto);
         }
@@ -1688,16 +1673,13 @@ fn parse_asa_eigrp_child(
             }
         }
         ["passive-interface", "default"] => proc.passive_interface_default = true,
-        ["passive-interface", nameif] => pending_passive.push(PendingAsaEigrpPassive {
-            proc_idx,
-            nameif: (*nameif).to_string(),
-            active: false,
-        }),
-        ["no", "passive-interface", nameif] => pending_passive.push(PendingAsaEigrpPassive {
-            proc_idx,
-            nameif: (*nameif).to_string(),
-            active: true,
-        }),
+        ["passive-interface", nameif] | ["no", "passive-interface", nameif] => {
+            pending_passive.push(PendingAsaEigrpPassive {
+                proc_idx,
+                nameif: (*nameif).to_string(),
+                active: toks[0] == "no",
+            });
+        }
         ["redistribute", "connected", ..] => proc.redistribute_connected = true,
         ["redistribute", "static", ..] => proc.redistribute_static = true,
         ["redistribute", "bgp", ..] => proc.redistribute_bgp = true,

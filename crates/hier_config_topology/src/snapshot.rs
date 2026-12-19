@@ -17,11 +17,10 @@ use crate::layer3::Layer3Topology;
 use crate::nfv_sdwan::{SdWanOverlayEdge, synthesize_sdwan_overlay_edges};
 use crate::stp::StpTopology;
 use hier_config_core::Platform;
-use hier_config_ir::VtpMode;
 use hier_config_ir::{
     AclStore, BgpOrigin, CanonicalIpv4Acl, CanonicalIpv6Acl, DEFAULT_VRF, IpAccessList, IpPrefix,
     IpProtocol, Ipv4Prefix, Ipv6AccessList, Ipv6Prefix, NeutralConfig, NeutralDeviceConfig,
-    NeutralInterface, PortRange,
+    NeutralInterface, PortRange, VtpMode,
 };
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::collections::{BTreeMap, BTreeSet};
@@ -29,7 +28,7 @@ use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::Arc;
 
-const fn default_true() -> bool {
+pub(crate) const fn default_true() -> bool {
     true
 }
 
@@ -63,8 +62,7 @@ impl fmt::Display for NodeInterface {
     }
 }
 
-/// End-host endpoint attached to the network snapshot (analogous to Batfish
-/// `hosts/*.json` definitions).
+/// End-host endpoint attached to the network snapshot (Batfish `hosts/*.json`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HostEndpoint {
     /// Unique host name in [`NetworkSnapshot`].
@@ -90,18 +88,36 @@ pub struct HostEndpoint {
     /// Administrative status (`true` = up, `false` = down).
     #[serde(default = "default_true")]
     pub enabled: bool,
-    /// Optional host-local inbound IPv4 firewall/iptables ACL.
+    /// Optional host-local inbound IPv4 ACL.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ingress_ipv4_acl: Option<IpAccessList>,
-    /// Optional host-local outbound IPv4 firewall/iptables ACL.
+    /// Optional host-local outbound IPv4 ACL.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub egress_ipv4_acl: Option<IpAccessList>,
-    /// Optional host-local inbound IPv6 firewall/iptables ACL.
+    /// Optional host-local inbound IPv6 ACL.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ingress_ipv6_acl: Option<Ipv6AccessList>,
-    /// Optional host-local outbound IPv6 firewall/iptables ACL.
+    /// Optional host-local outbound IPv6 ACL.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub egress_ipv6_acl: Option<Ipv6AccessList>,
+}
+
+macro_rules! host_setters {
+    (
+        push { $($(#[doc = $pd:literal])+ $pfn:ident($pty:ty) => $pfield:ident;)* }
+        opt_const { $($(#[doc = $od:literal])+ $ofn:ident($oty:ty) => $ofield:ident;)* }
+    ) => {
+        $(
+            $(#[doc = $pd])+
+            #[must_use]
+            pub fn $pfn(mut self, val: $pty) -> Self { self.$pfield.push(val); self }
+        )*
+        $(
+            $(#[doc = $od])+
+            #[must_use]
+            pub const fn $ofn(mut self, val: $oty) -> Self { self.$ofield = Some(val); self }
+        )*
+    };
 }
 
 impl HostEndpoint {
@@ -123,32 +139,19 @@ impl HostEndpoint {
         }
     }
 
-    /// Appends an IPv4 address/prefix to this host interface.
-    #[must_use]
-    pub fn with_ipv4(mut self, prefix: Ipv4Prefix) -> Self {
-        self.ipv4_addresses.push(prefix);
-        self
-    }
-
-    /// Appends an IPv6 address/prefix to this host interface.
-    #[must_use]
-    pub fn with_ipv6(mut self, prefix: Ipv6Prefix) -> Self {
-        self.ipv6_addresses.push(prefix);
-        self
-    }
-
-    /// Sets the default IPv4 gateway for this host.
-    #[must_use]
-    pub const fn with_gateway_ipv4(mut self, gateway: Ipv4Addr) -> Self {
-        self.gateway_ipv4 = Some(gateway);
-        self
-    }
-
-    /// Sets the default IPv6 gateway for this host.
-    #[must_use]
-    pub const fn with_gateway_ipv6(mut self, gateway: Ipv6Addr) -> Self {
-        self.gateway_ipv6 = Some(gateway);
-        self
+    host_setters! {
+        push {
+            /// Appends an IPv4 address/prefix to this host interface.
+            with_ipv4(Ipv4Prefix) => ipv4_addresses;
+            /// Appends an IPv6 address/prefix to this host interface.
+            with_ipv6(Ipv6Prefix) => ipv6_addresses;
+        }
+        opt_const {
+            /// Sets the default IPv4 gateway for this host.
+            with_gateway_ipv4(Ipv4Addr) => gateway_ipv4;
+            /// Sets the default IPv6 gateway for this host.
+            with_gateway_ipv6(Ipv6Addr) => gateway_ipv6;
+        }
     }
 
     /// Sets the VRF for this host endpoint.
@@ -315,8 +318,7 @@ const fn default_originator_ip() -> Ipv4Addr {
     Ipv4Addr::UNSPECIFIED
 }
 
-/// File-system origin metadata for a device loaded via `load_files_parallel`,
-/// enabling cold hydration of dormant structures when `retain_residual=false`.
+/// File-system origin metadata for a device, enabling cold hydration of dormant structures.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeviceSource {
     /// Platform used to parse and lower the backing configuration file.
@@ -335,9 +337,7 @@ impl DeviceSource {
     }
 }
 
-/// Parse-status record for an auxiliary or public-cloud snapshot file (e.g.
-/// AWS, Azure, or GCP JSON) loaded into a [`NetworkSnapshot`], complementing
-/// per-device configuration parse status.
+/// Parse-status record for an auxiliary or public-cloud snapshot file (AWS, Azure, GCP JSON).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SnapshotFileParseStatus {
     /// Logical or filesystem path of the parsed snapshot file.
@@ -449,11 +449,7 @@ impl IsdbServiceEndpoint {
     }
 }
 
-/// Deterministic, offline point-in-time runtime resolution table attached to a
-/// [`NetworkSnapshot`] for FQDN / wildcard-FQDN address objects and Internet
-/// Service Database (ISDB) firewall selectors.
-///
-/// Keys are canonicalized to lowercase ASCII on insertion and lookup.
+/// Offline point-in-time FQDN and ISDB resolution table (keys normalized to lowercase ASCII).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RuntimeResolutions {
     /// Lowercase FQDN / wildcard-FQDN hostname -> resolved IPv4/IPv6 prefixes.
@@ -565,23 +561,10 @@ static EMPTY_ACL_STORE: AclStore = AclStore::new();
 static EMPTY_DEVICE_SOURCES: BTreeMap<String, DeviceSource> = BTreeMap::new();
 static EMPTY_RESOLUTIONS: RuntimeResolutions = RuntimeResolutions::new();
 
-/// Immutable collection of named device configurations, end-hosts, and
-/// optional explicit Layer 1 physical wiring.
-///
-/// Internally reference-counted via [`Arc`] with copy-on-write mutation so
-/// cloning a [`NetworkSnapshot`] into [`SynthesizedTopology`] or `Dataplane`
-/// is an `O(1)` zero-copy operation.
-#[derive(Debug, Default)]
+/// Immutable `Arc`-backed collection of device configs, hosts, and optional L1 wiring.
+#[derive(Debug, Clone, Default)]
 pub struct NetworkSnapshot {
     inner: Option<Arc<NetworkSnapshotData>>,
-}
-
-impl Clone for NetworkSnapshot {
-    fn clone(&self) -> Self {
-        Self {
-            inner: self.inner.as_ref().map(Arc::clone),
-        }
-    }
 }
 
 impl PartialEq for NetworkSnapshot {
@@ -608,14 +591,77 @@ impl Serialize for NetworkSnapshot {
 impl<'de> Deserialize<'de> for NetworkSnapshot {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let data = NetworkSnapshotData::deserialize(deserializer)?;
-        if data.is_empty() {
-            Ok(Self::new())
-        } else {
-            Ok(Self {
-                inner: Some(Arc::new(data)),
-            })
-        }
+        Ok(Self {
+            inner: (!data.is_empty()).then(|| Arc::new(data)),
+        })
     }
+}
+
+macro_rules! delegate_acl_methods {
+    (
+        intern { $($(#[doc = $doc:literal])+ $fn_name:ident => $cache_fn:ident($ty:ty) -> $ret:ty;)* }
+        lookup { $($(#[doc = $ldoc:literal])+ $lfn:ident => $lcache:ident -> $lret:ty;)* }
+    ) => {
+        $(
+            $(#[doc = $doc])+
+            pub fn $fn_name(&mut self, device: impl Into<String>, acl: $ty) -> $ret {
+                self.data_mut().acl_cache.$cache_fn(device, acl)
+            }
+        )*
+        $(
+            $(#[doc = $ldoc])+
+            pub fn $lfn(&self, device: &str, acl_name: &str) -> Option<&$lret> {
+                self.inner.as_deref().and_then(|d| d.acl_cache.$lcache(device, acl_name))
+            }
+        )*
+    };
+}
+
+macro_rules! resolution_builders {
+    ($($(#[doc = $d1:literal])+ $single:ident, $(#[doc = $d2:literal])+ $batch:ident => $insert:ident($ty:ty);)*) => {
+        $(
+            $(#[doc = $d1])+
+            #[must_use]
+            pub fn $single(mut self, key: impl Into<String>, vals: Vec<$ty>) -> Self {
+                self.data_mut().resolutions.$insert(key, vals);
+                self
+            }
+            $(#[doc = $d2])+
+            #[must_use]
+            pub fn $batch(mut self, entries: impl IntoIterator<Item = (String, Vec<$ty>)>) -> Self {
+                let res = &mut self.data_mut().resolutions;
+                entries.into_iter().for_each(|(k, v)| res.$insert(k, v));
+                self
+            }
+        )*
+    };
+}
+
+macro_rules! snapshot_accessors {
+    (
+        ref_field { $($(#[doc = $rd:literal])+ $rfn:ident -> $rty:ty = $empty:ident . $rfield:ident;)* }
+        slice_field { $($(#[doc = $sd:literal])+ $sfn:ident -> $sty:ty = $sfield:ident;)* }
+        map_get { $($(#[doc = $md:literal])+ $mfn:ident($map_fn:ident) -> $mty:ty;)* }
+    ) => {
+        $(
+            $(#[doc = $rd])+
+            pub fn $rfn(&self) -> &$rty {
+                self.inner.as_deref().map_or(&$empty, |d| &d.$rfield)
+            }
+        )*
+        $(
+            $(#[doc = $sd])+
+            pub fn $sfn(&self) -> &[$sty] {
+                self.inner.as_deref().map_or(&[], |d| d.$sfield.as_slice())
+            }
+        )*
+        $(
+            $(#[doc = $md])+
+            pub fn $mfn(&self, name: &str) -> Option<&$mty> {
+                self.$map_fn().get(name)
+            }
+        )*
+    };
 }
 
 impl NetworkSnapshot {
@@ -624,76 +670,60 @@ impl NetworkSnapshot {
         Self { inner: None }
     }
 
+    /// Returns the `Arc`-backed [`NetworkSnapshot`] data or inserts a default on mutation.
     fn data_mut(&mut self) -> &mut NetworkSnapshotData {
-        let arc = self
-            .inner
-            .get_or_insert_with(|| Arc::new(NetworkSnapshotData::default()));
-        Arc::make_mut(arc)
+        Arc::make_mut(
+            self.inner
+                .get_or_insert_with(|| Arc::new(NetworkSnapshotData::default())),
+        )
     }
 
     /// Inserts a named [`NeutralDeviceConfig`] into this snapshot.
     #[must_use]
-    pub fn with_device(mut self, name: impl Into<String>, mut config: NeutralDeviceConfig) -> Self {
-        let name = name.into();
-        let data = self.data_mut();
-        data.policy_cache.intern_device_in_place(&name, &mut config);
-        data.devices.insert(name, config);
+    pub fn with_device(mut self, name: impl Into<String>, config: NeutralDeviceConfig) -> Self {
+        self.insert_devices([(name.into(), config)]);
         self
     }
 
-    /// Returns the point-in-time FQDN and ISDB [`RuntimeResolutions`] attached to this snapshot.
-    pub fn resolutions(&self) -> &RuntimeResolutions {
-        self.inner
-            .as_deref()
-            .map_or(&EMPTY_RESOLUTIONS, |data| &data.resolutions)
-    }
-
-    /// Registers resolved IP prefixes for a single FQDN / wildcard-FQDN hostname.
-    #[must_use]
-    pub fn with_fqdn_resolution(
-        mut self,
-        fqdn: impl Into<String>,
-        prefixes: Vec<IpPrefix>,
-    ) -> Self {
-        self.data_mut().resolutions.insert_fqdn(fqdn, prefixes);
-        self
-    }
-
-    /// Registers a batch of FQDN / wildcard-FQDN -> IP prefix resolutions.
-    #[must_use]
-    pub fn with_fqdn_resolutions(
-        mut self,
-        entries: impl IntoIterator<Item = (String, Vec<IpPrefix>)>,
-    ) -> Self {
-        let res = &mut self.data_mut().resolutions;
-        for (fqdn, prefixes) in entries {
-            res.insert_fqdn(fqdn, prefixes);
+    snapshot_accessors! {
+        ref_field {
+            /// Returns the point-in-time FQDN and ISDB [`RuntimeResolutions`] attached to this snapshot.
+            resolutions -> RuntimeResolutions = EMPTY_RESOLUTIONS . resolutions;
+            /// Returns all registered [`DeviceSource`] entries keyed by device name.
+            device_sources -> BTreeMap<String, DeviceSource> = EMPTY_DEVICE_SOURCES . device_sources;
+            /// Returns all device configurations keyed by canonical device name.
+            devices -> BTreeMap<String, NeutralDeviceConfig> = EMPTY_DEVICES . devices;
+            /// Returns all host endpoints keyed by host name.
+            hosts -> BTreeMap<String, HostEndpoint> = EMPTY_HOSTS . hosts;
         }
-        self
-    }
-
-    /// Registers resolved endpoints for a single ISDB service name.
-    #[must_use]
-    pub fn with_isdb_resolution(
-        mut self,
-        service: impl Into<String>,
-        endpoints: Vec<IsdbServiceEndpoint>,
-    ) -> Self {
-        self.data_mut().resolutions.insert_isdb(service, endpoints);
-        self
-    }
-
-    /// Registers a batch of ISDB service -> endpoint resolutions.
-    #[must_use]
-    pub fn with_isdb_resolutions(
-        mut self,
-        entries: impl IntoIterator<Item = (String, Vec<IsdbServiceEndpoint>)>,
-    ) -> Self {
-        let res = &mut self.data_mut().resolutions;
-        for (service, endpoints) in entries {
-            res.insert_isdb(service, endpoints);
+        slice_field {
+            /// Returns all recorded [`SnapshotFileParseStatus`] entries in load order.
+            file_parse_statuses -> SnapshotFileParseStatus = file_parse_statuses;
+            /// Returns all external BGP route announcements attached to this snapshot.
+            external_bgp_announcements -> ExternalBgpAnnouncement = external_bgp_announcements;
+            /// Returns all correlated end-host [`EndpointLocation`] records attached to
+            /// this snapshot (populated by [`Self::apply_fact_bundle`]).
+            endpoint_locations -> EndpointLocation = endpoint_locations;
         }
-        self
+        map_get {
+            /// Looks up the registered [`DeviceSource`] for `device_name`, if any.
+            device_source(device_sources) -> DeviceSource;
+            /// Looks up a device configuration by name.
+            device(devices) -> NeutralDeviceConfig;
+            /// Looks up a host endpoint by name.
+            host(hosts) -> HostEndpoint;
+        }
+    }
+
+    resolution_builders! {
+        /// Registers resolved IP prefixes for a single FQDN / wildcard-FQDN hostname.
+        with_fqdn_resolution,
+        /// Registers a batch of FQDN / wildcard-FQDN -> IP prefix resolutions.
+        with_fqdn_resolutions => insert_fqdn(IpPrefix);
+        /// Registers resolved endpoints for a single ISDB service name.
+        with_isdb_resolution,
+        /// Registers a batch of ISDB service -> endpoint resolutions.
+        with_isdb_resolutions => insert_isdb(IsdbServiceEndpoint);
     }
 
     /// Inserts a batch of named [`NeutralDeviceConfig`] devices into this snapshot
@@ -721,31 +751,10 @@ impl NetworkSnapshot {
             .insert(device_name.into(), source);
     }
 
-    /// Looks up the registered [`DeviceSource`] for `device_name`, if any.
-    pub fn device_source(&self, device_name: &str) -> Option<&DeviceSource> {
-        self.inner
-            .as_deref()
-            .and_then(|d| d.device_sources.get(device_name))
-    }
-
-    /// Returns all registered [`DeviceSource`] entries keyed by device name.
-    pub fn device_sources(&self) -> &BTreeMap<String, DeviceSource> {
-        self.inner
-            .as_deref()
-            .map_or(&EMPTY_DEVICE_SOURCES, |d| &d.device_sources)
-    }
-
     /// Records a [`SnapshotFileParseStatus`] entry for an auxiliary or cloud
     /// snapshot file (such as an AWS, Azure, or GCP JSON file).
     pub fn record_file_parse_status(&mut self, entry: SnapshotFileParseStatus) {
         self.data_mut().file_parse_statuses.push(entry);
-    }
-
-    /// Returns all recorded [`SnapshotFileParseStatus`] entries in load order.
-    pub fn file_parse_statuses(&self) -> &[SnapshotFileParseStatus] {
-        self.inner
-            .as_deref()
-            .map_or(&[], |d| d.file_parse_statuses.as_slice())
     }
 
     /// Inserts a [`HostEndpoint`] keyed by its [`HostEndpoint::name`].
@@ -771,13 +780,6 @@ impl NetworkSnapshot {
         self
     }
 
-    /// Returns all external BGP route announcements attached to this snapshot.
-    pub fn external_bgp_announcements(&self) -> &[ExternalBgpAnnouncement] {
-        self.inner
-            .as_deref()
-            .map_or(&[], |d| d.external_bgp_announcements.as_slice())
-    }
-
     /// Returns a shared reference to the snapshot-level content-addressed [`AclStore`].
     pub fn acl_store(&self) -> &AclStore {
         self.inner
@@ -785,74 +787,30 @@ impl NetworkSnapshot {
             .map_or(&EMPTY_ACL_STORE, |d| d.acl_cache.store())
     }
 
-    /// Interns all IPv4 and IPv6 ACLs across every device currently in this snapshot
-    /// into the snapshot-level [`AclStore`] and returns the resulting [`AclMemoryStats`].
+    /// Interns all IPv4 and IPv6 ACLs across every device in this snapshot.
     pub fn intern_device_acls(&mut self) -> AclMemoryStats {
         let data = self.data_mut();
         data.acl_cache.intern_devices(&data.devices);
         data.acl_cache.memory_stats()
     }
 
-    /// Interns a single IPv4 ACL for `device` into the snapshot-level [`AclStore`],
-    /// recording its `(device, acl.name)` binding without duplicating ACL lines.
-    pub fn intern_ipv4_acl(
-        &mut self,
-        device: impl Into<String>,
-        acl: &IpAccessList,
-    ) -> Arc<CanonicalIpv4Acl> {
-        self.data_mut().acl_cache.intern_ipv4(device, acl)
-    }
-
-    /// Interns an already-canonicalized IPv4 ACL for `device` into the snapshot-level
-    /// [`AclStore`], fast-pathing pointer/hash deduplication.
-    pub fn intern_canonical_ipv4_acl(
-        &mut self,
-        device: impl Into<String>,
-        acl: &Arc<CanonicalIpv4Acl>,
-    ) -> Arc<CanonicalIpv4Acl> {
-        self.data_mut().acl_cache.intern_canonical_ipv4(device, acl)
-    }
-
-    /// Interns a single IPv6 ACL for `device` into the snapshot-level [`AclStore`],
-    /// recording its `(device, acl.name)` binding without duplicating ACL lines.
-    pub fn intern_ipv6_acl(
-        &mut self,
-        device: impl Into<String>,
-        acl: &Ipv6AccessList,
-    ) -> Arc<CanonicalIpv6Acl> {
-        self.data_mut().acl_cache.intern_ipv6(device, acl)
-    }
-
-    /// Interns an already-canonicalized IPv6 ACL for `device` into the snapshot-level
-    /// [`AclStore`], fast-pathing pointer/hash deduplication.
-    pub fn intern_canonical_ipv6_acl(
-        &mut self,
-        device: impl Into<String>,
-        acl: &Arc<CanonicalIpv6Acl>,
-    ) -> Arc<CanonicalIpv6Acl> {
-        self.data_mut().acl_cache.intern_canonical_ipv6(device, acl)
-    }
-
-    /// Looks up the interned canonical IPv4 ACL bound to `(device, acl_name)`.
-    pub fn interned_ipv4_acl(
-        &self,
-        device: &str,
-        acl_name: &str,
-    ) -> Option<&Arc<CanonicalIpv4Acl>> {
-        self.inner
-            .as_deref()
-            .and_then(|d| d.acl_cache.get_ipv4(device, acl_name))
-    }
-
-    /// Looks up the interned canonical IPv6 ACL bound to `(device, acl_name)`.
-    pub fn interned_ipv6_acl(
-        &self,
-        device: &str,
-        acl_name: &str,
-    ) -> Option<&Arc<CanonicalIpv6Acl>> {
-        self.inner
-            .as_deref()
-            .and_then(|d| d.acl_cache.get_ipv6(device, acl_name))
+    delegate_acl_methods! {
+        intern {
+            /// Interns an IPv4 ACL for `device` into the snapshot [`AclStore`].
+            intern_ipv4_acl => intern_ipv4(&IpAccessList) -> Arc<CanonicalIpv4Acl>;
+            /// Interns a canonical IPv4 ACL for `device` into the snapshot [`AclStore`].
+            intern_canonical_ipv4_acl => intern_canonical_ipv4(&Arc<CanonicalIpv4Acl>) -> Arc<CanonicalIpv4Acl>;
+            /// Interns an IPv6 ACL for `device` into the snapshot [`AclStore`].
+            intern_ipv6_acl => intern_ipv6(&Ipv6AccessList) -> Arc<CanonicalIpv6Acl>;
+            /// Interns a canonical IPv6 ACL for `device` into the snapshot [`AclStore`].
+            intern_canonical_ipv6_acl => intern_canonical_ipv6(&Arc<CanonicalIpv6Acl>) -> Arc<CanonicalIpv6Acl>;
+        }
+        lookup {
+            /// Looks up the interned canonical IPv4 ACL bound to `(device, acl_name)`.
+            interned_ipv4_acl => get_ipv4 -> Arc<CanonicalIpv4Acl>;
+            /// Looks up the interned canonical IPv6 ACL bound to `(device, acl_name)`.
+            interned_ipv6_acl => get_ipv6 -> Arc<CanonicalIpv6Acl>;
+        }
     }
 
     /// Returns memory and deduplication statistics for interned ACLs in this snapshot.
@@ -862,9 +820,7 @@ impl NetworkSnapshot {
             .map_or_else(AclMemoryStats::default, |d| d.acl_cache.memory_stats())
     }
 
-    /// Interns all network object groups, service object groups, and zone policies
-    /// across every device currently in this snapshot into the snapshot-level
-    /// [`FleetPolicyStore`] and returns the resulting [`FleetPolicyStats`].
+    /// Interns all object groups, service groups, and zone policies across every device.
     pub fn intern_device_policies(&mut self) -> FleetPolicyStats {
         let data = self.data_mut();
         data.policy_cache.clear();
@@ -875,47 +831,31 @@ impl NetworkSnapshot {
     /// Returns memory and deduplication statistics for interned firewall/policy
     /// objects and dormant structures across this snapshot.
     pub fn policy_memory_stats(&self) -> FleetPolicyStats {
-        let Some(data) = self.inner.as_deref() else {
+        let Some(data) = self.inner.as_deref().filter(|d| !d.devices.is_empty()) else {
             return FleetPolicyStats::default();
         };
-        if data.devices.is_empty() {
-            return FleetPolicyStats::default();
-        }
         if !data.policy_cache.is_empty() {
             let mut stats = data.policy_cache.memory_stats();
             stats.dormant_structures_count =
                 data.devices.values().map(dormant_structure_count).sum();
             return stats;
         }
-        let mut stats = FleetPolicyStats::default();
-        for dev in data.devices.values() {
-            if let Some(sec) = dev.neutral.security.as_deref() {
-                stats.total_object_group_bindings += sec.network_object_groups.len();
-                stats.total_service_group_bindings += sec.service_object_groups.len();
-            }
-            stats.dormant_structures_count += dormant_structure_count(dev);
-        }
-        stats
+        data.devices
+            .values()
+            .fold(FleetPolicyStats::default(), |mut s, dev| {
+                if let Some(sec) = dev.neutral.security.as_deref() {
+                    s.total_object_group_bindings += sec.network_object_groups.len();
+                    s.total_service_group_bindings += sec.service_object_groups.len();
+                }
+                s.dormant_structures_count += dormant_structure_count(dev);
+                s
+            })
     }
 
-    /// Hydrates dormant structures for `device_name` by promoting them into the
-    /// device's [`NeutralConfig`] model.
-    ///
-    /// When `device_name` has no dormant structures, returns `Ok(0)` without
-    /// invoking either callback. Otherwise:
-    /// - If the device carries a non-empty `residual.tree`, invokes
-    ///   `hydrate_from_residual(device)` to lower the residual tree in full mode
-    ///   and merges the promoted structures into `device.neutral`.
-    /// - Otherwise, looks up the device's registered [`DeviceSource`] and invokes
-    ///   `hydrate_from_source(source)` to reload the full device configuration.
-    ///
-    /// Returns the number of dormant structures promoted.
+    /// Hydrates dormant structures for `device_name` from its residual tree or [`DeviceSource`].
     ///
     /// # Errors
-    ///
-    /// Returns an error if `device_name` is not found in the snapshot, if no
-    /// residual tree or [`DeviceSource`] is available to hydrate dormant
-    /// structures, or if the supplied lowering callback fails.
+    /// Returns an error if `device_name` is missing, has no hydration source, or lowering fails.
     pub fn hydrate_device_from_residual_or_source<FR, FS, E>(
         &mut self,
         device_name: &str,
@@ -927,42 +867,30 @@ impl NetworkSnapshot {
         FS: FnOnce(&DeviceSource) -> Result<NeutralDeviceConfig, E>,
         E: From<String>,
     {
-        let (dormant_count, has_residual) = {
-            let Some(device) = self.device(device_name) else {
-                return Err(E::from(format!(
-                    "device '{device_name}' not found in snapshot"
-                )));
-            };
-            (dormant_structure_count(device), !device.residual.is_empty())
-        };
+        let device = self
+            .device(device_name)
+            .ok_or_else(|| E::from(format!("device '{device_name}' not found in snapshot")))?;
+        let dormant_count = dormant_structure_count(device);
         if dormant_count == 0 {
             return Ok(0);
         }
 
-        if has_residual {
-            let promoted = {
-                let device = self.device(device_name).ok_or_else(|| {
-                    E::from(format!("device '{device_name}' not found in snapshot"))
-                })?;
-                hydrate_from_residual(device)?
-            };
-            let data = self.data_mut();
-            if let Some(device) = data.devices.get_mut(device_name) {
-                merge_hydrated_model(&mut device.neutral, promoted.neutral);
-                device.neutral.dormant_structures_mut().clear();
-                device.residual = promoted.residual;
-                data.policy_cache
-                    .intern_device_in_place(device_name, device);
-            }
-            return Ok(dormant_count);
-        }
+        let hydrated = if device.residual.is_empty() {
+            let source = self.device_source(device_name).cloned().ok_or_else(|| {
+                E::from(format!(
+                    "device '{device_name}' has {dormant_count} dormant structure(s) but no residual tree or registered DeviceSource"
+                ))
+            })?;
+            hydrate_from_source(&source)?
+        } else {
+            let promoted = hydrate_from_residual(device)?;
+            let mut merged = device.clone();
+            merge_hydrated_model(&mut merged.neutral, promoted.neutral);
+            merged.residual = promoted.residual;
+            merged
+        };
 
-        let source = self.device_source(device_name).cloned().ok_or_else(|| {
-            E::from(format!(
-                "device '{device_name}' has {dormant_count} dormant structure(s) but no residual tree or registered DeviceSource"
-            ))
-        })?;
-        let mut hydrated = hydrate_from_source(&source)?;
+        let mut hydrated = hydrated;
         hydrated.neutral.dormant_structures_mut().clear();
         let data = self.data_mut();
         data.policy_cache
@@ -978,26 +906,6 @@ impl NetworkSnapshot {
         &mut data.devices
     }
 
-    /// Returns all device configurations keyed by canonical device name.
-    pub fn devices(&self) -> &BTreeMap<String, NeutralDeviceConfig> {
-        self.inner.as_deref().map_or(&EMPTY_DEVICES, |d| &d.devices)
-    }
-
-    /// Looks up a device configuration by name.
-    pub fn device(&self, name: &str) -> Option<&NeutralDeviceConfig> {
-        self.devices().get(name)
-    }
-
-    /// Returns all host endpoints keyed by host name.
-    pub fn hosts(&self) -> &BTreeMap<String, HostEndpoint> {
-        self.inner.as_deref().map_or(&EMPTY_HOSTS, |d| &d.hosts)
-    }
-
-    /// Looks up a host endpoint by name.
-    pub fn host(&self, name: &str) -> Option<&HostEndpoint> {
-        self.hosts().get(name)
-    }
-
     /// Returns the raw (unfiltered) explicit Layer 1 topology, if supplied.
     pub fn raw_layer1(&self) -> Option<&Layer1Topology> {
         self.inner.as_deref().and_then(|d| d.layer1.as_ref())
@@ -1006,14 +914,6 @@ impl NetworkSnapshot {
     /// Replaces the raw Layer 1 topology on this snapshot in place.
     pub(crate) fn set_layer1(&mut self, layer1: Layer1Topology) {
         self.data_mut().layer1 = Some(layer1);
-    }
-
-    /// Returns all correlated end-host [`EndpointLocation`] records attached to
-    /// this snapshot (populated by [`Self::apply_fact_bundle`]).
-    pub fn endpoint_locations(&self) -> &[EndpointLocation] {
-        self.inner
-            .as_deref()
-            .map_or(&[], |d| d.endpoint_locations.as_slice())
     }
 
     /// Merges new [`EndpointLocation`] records into this snapshot in sorted,
@@ -1026,37 +926,34 @@ impl NetworkSnapshot {
         data.endpoint_locations = merged.into_iter().collect();
     }
 
-    /// Applies an [`OperationalFactBundle`] to this snapshot:
-    /// - Optionally disables interfaces whose live `oper_up == false` or `admin_up == false`
-    /// - Resolves LLDP/CDP neighbors into bidirectional Layer 1 edges
-    /// - Correlates ARP + MAC table entries into [`EndpointLocation`] records
+    /// Applies an [`OperationalFactBundle`] (oper status, LLDP L1 links, ARP/MAC correlation).
     pub fn apply_fact_bundle(&mut self, bundle: &OperationalFactBundle) -> FactBundleReport {
         apply_fact_bundle_to_snapshot(self, bundle)
     }
 
-    /// Resolves a device hostname against this snapshot using exact match,
-    /// case-insensitive match, or case-insensitive short-hostname (domain-stripped)
-    /// fallback.
+    /// Resolves a device hostname (exact, case-insensitive, or short-hostname fallback).
     pub fn resolve_device_name(&self, name: &str) -> Option<&str> {
         let trimmed = name.trim();
         if trimmed.is_empty() {
             return None;
         }
         let devices = self.devices();
-        if let Some((key, _)) = devices.get_key_value(trimmed) {
-            return Some(key.as_str());
-        }
-        if let Some((key, _)) = devices
-            .iter()
-            .find(|(k, _)| k.eq_ignore_ascii_case(trimmed))
-        {
-            return Some(key.as_str());
-        }
         let short_target = short_hostname(trimmed);
         devices
-            .keys()
-            .find(|k| short_hostname(k).eq_ignore_ascii_case(short_target))
-            .map(String::as_str)
+            .get_key_value(trimmed)
+            .map(|(k, _)| k.as_str())
+            .or_else(|| {
+                devices
+                    .keys()
+                    .find(|k| k.eq_ignore_ascii_case(trimmed))
+                    .map(String::as_str)
+            })
+            .or_else(|| {
+                devices
+                    .keys()
+                    .find(|k| short_hostname(k).eq_ignore_ascii_case(short_target))
+                    .map(String::as_str)
+            })
     }
 
     fn resolve_interface_parts(
@@ -1108,27 +1005,24 @@ impl NetworkSnapshot {
         }
         if let Some(device) = self.devices().get(&endpoint.node) {
             let target = canonicalize_interface_name(&endpoint.interface);
-            for iface in device.neutral.interfaces.values() {
-                if !iface.is_enabled() {
-                    continue;
-                }
-                if let Some((parent, _unit)) = iface.name.rsplit_once('.')
-                    && canonical_interfaces_match(&target, &canonicalize_interface_name(parent))
-                {
-                    return Some(NodeInterface::new(
-                        endpoint.node.clone(),
-                        parent.to_string(),
-                    ));
-                }
+            if let Some(parent) = device
+                .neutral
+                .interfaces
+                .values()
+                .filter(|i| i.is_enabled())
+                .filter_map(|i| i.name.rsplit_once('.').map(|(p, _)| p))
+                .find(|p| canonical_interfaces_match(&target, &canonicalize_interface_name(p)))
+            {
+                return Some(NodeInterface::new(
+                    endpoint.node.clone(),
+                    parent.to_string(),
+                ));
             }
         }
-        if let Some(host) = self.hosts().get(&endpoint.node)
-            && host.enabled
-            && host.interface.eq_ignore_ascii_case(&endpoint.interface)
-        {
-            return Some(host.node_interface());
-        }
-        None
+        self.hosts()
+            .get(&endpoint.node)
+            .filter(|h| h.enabled && h.interface.eq_ignore_ascii_case(&endpoint.interface))
+            .map(HostEndpoint::node_interface)
     }
 
     /// Looks up a device's [`NeutralInterface`] by [`NodeInterface`], falling
@@ -1148,59 +1042,46 @@ impl NetworkSnapshot {
         device_name: &str,
         device: &NeutralDeviceConfig,
     ) -> bool {
-        if device
+        device
             .vendor_ext
             .as_deref()
             .and_then(|ve| ve.data().vtp_mode)
             == Some(VtpMode::Transparent)
-        {
-            return true;
-        }
-        let platform = device
-            .residual
-            .source_platform
-            .or_else(|| self.device_source(device_name).map(|src| src.platform));
-        platform == Some(Platform::JuniperJunos)
+            || device
+                .residual
+                .source_platform
+                .or_else(|| self.device_source(device_name).map(|src| src.platform))
+                == Some(Platform::JuniperJunos)
     }
 
-    /// Returns `true` when L2 VLAN forwarding on `device_name` is restricted to
-    /// explicitly defined VLANs (Junos switches and Cisco `vtp mode transparent`).
+    /// Returns `true` when L2 VLAN forwarding on `device_name` is restricted to defined VLANs.
     #[must_use]
     pub fn requires_explicit_vlan_definition(&self, device_name: &str) -> bool {
-        let Some(device) = self.devices().get(device_name) else {
-            return false;
-        };
-        self.device_requires_explicit_vlan_definition(device_name, device)
+        self.devices()
+            .get(device_name)
+            .is_some_and(|d| self.device_requires_explicit_vlan_definition(device_name, d))
     }
 
     /// Returns `true` if `vlan_id` is administratively active on `device_name`.
-    ///
-    /// On Junos and Cisco `vtp mode transparent` switches, only explicitly
-    /// declared VLANs with `active = true` are active for L2 forwarding. On
-    /// other platforms, undeclared VLANs are treated as active unless
-    /// explicitly configured with `active = false`.
     pub fn is_vlan_active(&self, device_name: &str, vlan_id: u16) -> bool {
-        let Some(device) = self.devices().get(device_name) else {
-            return true;
-        };
-        device_vlan_is_active(
-            device,
-            self.device_requires_explicit_vlan_definition(device_name, device),
-            vlan_id,
-        )
+        self.devices().get(device_name).is_none_or(|d| {
+            device_vlan_is_active(
+                d,
+                self.device_requires_explicit_vlan_definition(device_name, d),
+                vlan_id,
+            )
+        })
     }
 
     /// Returns `true` if `vlan_id` is explicitly declared with `active = false`.
     pub(crate) fn is_vlan_explicitly_inactive(&self, device_name: &str, vlan_id: u16) -> bool {
         self.devices()
             .get(device_name)
-            .and_then(|device| device.neutral.vlans().and_then(|vs| vs.get(&vlan_id)))
-            .is_some_and(|vlan| !vlan.is_active())
+            .and_then(|d| d.neutral.vlans()?.get(&vlan_id))
+            .is_some_and(|v| !v.is_active())
     }
 
-    /// Returns the effective switchport mode and VLAN settings for `endpoint`,
-    /// inheriting from its parent Port-Channel / LAG bundle when `endpoint` is
-    /// a bundle member.
+    /// Returns the effective switchport settings for `endpoint`, inheriting from its LAG parent.
     #[must_use]
     pub fn effective_switchport_settings(
         &self,
@@ -1209,8 +1090,7 @@ impl NetworkSnapshot {
         effective_switchport_settings(self, endpoint)
     }
 
-    /// Computes SVI operational up/down status consistently for both standard
-    /// (`1..=1005`) and extended (`1006..=4094`) VLANs.
+    /// Computes SVI operational status for standard (`1..=1005`) and extended (`1006..=4094`) VLANs.
     #[must_use]
     pub fn is_svi_operationally_up(
         &self,
@@ -1220,33 +1100,39 @@ impl NetworkSnapshot {
         is_svi_operationally_up(self, layer2, endpoint)
     }
 
-    /// Records interface parent-child (`Bind`) and aggregate-member (`Aggregate`)
-    /// dependencies on `device_name`, even when the parent interface (such as
-    /// `Port-Channel1` for `Port-Channel1.1`) is omitted from `model.interfaces`.
+    /// Records interface parent-child (`Bind`) and aggregate-member (`Aggregate`) dependencies.
     #[must_use]
     pub fn interface_dependencies(&self, device_name: &str) -> Vec<InterfaceDependency> {
         let Some(device) = self.devices().get(device_name) else {
             return Vec::new();
         };
         let mut deps = BTreeSet::new();
+        let mut push_dep = |dependent: &str, target: &str, kind, inferred_parent| {
+            deps.insert(InterfaceDependency {
+                dependent: dependent.to_string(),
+                target: target.to_string(),
+                kind,
+                inferred_parent,
+            });
+        };
         for iface in device.neutral.interfaces.values() {
             if let Some((parent, _)) = split_numeric_subinterface(&iface.name) {
                 let resolved = self.resolve_interface_name(device_name, parent);
-                deps.insert(InterfaceDependency {
-                    dependent: iface.name.clone(),
-                    target: resolved.unwrap_or(parent).to_string(),
-                    kind: InterfaceDependencyType::Bind,
-                    inferred_parent: resolved.is_none(),
-                });
+                push_dep(
+                    &iface.name,
+                    resolved.unwrap_or(parent),
+                    InterfaceDependencyType::Bind,
+                    resolved.is_none(),
+                );
             }
             if let Some(bundle_name) = iface.bundle_id() {
                 let resolved = self.resolve_interface_name(device_name, bundle_name);
-                deps.insert(InterfaceDependency {
-                    dependent: resolved.unwrap_or(bundle_name).to_string(),
-                    target: iface.name.clone(),
-                    kind: InterfaceDependencyType::Aggregate,
-                    inferred_parent: resolved.is_none(),
-                });
+                push_dep(
+                    resolved.unwrap_or(bundle_name),
+                    &iface.name,
+                    InterfaceDependencyType::Aggregate,
+                    resolved.is_none(),
+                );
             }
         }
         deps.into_iter().collect()
@@ -1265,13 +1151,9 @@ impl NetworkSnapshot {
         Layer2Topology::synthesize(self, active_l1.as_ref())
     }
 
-    /// Synthesizes the [`Layer3Topology`] from this snapshot's Layer 2
-    /// reachability (when explicit L1 is supplied) or global subnet matching
-    /// (when L1 is absent).
+    /// Synthesizes the [`Layer3Topology`] from this snapshot's Layer 2 reachability or subnets.
     pub fn synthesize_layer3(&self) -> Layer3Topology {
-        let active_l1 = self.synthesize_layer1();
-        let layer2 = Layer2Topology::synthesize(self, active_l1.as_ref());
-        Layer3Topology::synthesize(self, &layer2)
+        Layer3Topology::synthesize(self, &self.synthesize_layer2())
     }
 
     /// Synthesizes all topology layers (L1, L2, L3, VXLAN, tunnels, MLAG, IP owners) in one pass.
@@ -1301,61 +1183,45 @@ impl NetworkSnapshot {
         };
         let layer3 =
             Layer3Topology::synthesize_with_context(self, &layer2, layer1.as_ref(), &tunnel_edges);
-        let vxlan_edges = if has_vxlan {
-            synthesize_vxlan_edges(self)
-        } else {
-            Vec::new()
-        };
-        let mlag_pairs = if has_mlag {
-            synthesize_mlag_pairs(self, layer1.as_ref())
-        } else {
-            Vec::new()
-        };
-        let down_ipsec_tunnels = if has_tunnels {
-            failed_ipsec_tunnel_interfaces(self, &tunnel_edges)
-        } else {
-            BTreeSet::new()
-        };
         let ip_owners = IpOwners::synthesize_with_tunnels(self, &layer2, &tunnel_edges);
-        let sdwan_overlay_edges = if has_sdwan {
-            synthesize_sdwan_overlay_edges(self)
-        } else {
-            Vec::new()
-        };
         let stp = layer2.stp_arc();
         SynthesizedTopology {
+            vxlan_edges: if has_vxlan {
+                synthesize_vxlan_edges(self)
+            } else {
+                Vec::new()
+            },
+            mlag_pairs: if has_mlag {
+                synthesize_mlag_pairs(self, layer1.as_ref())
+            } else {
+                Vec::new()
+            },
+            down_ipsec_tunnels: if has_tunnels {
+                failed_ipsec_tunnel_interfaces(self, &tunnel_edges)
+            } else {
+                BTreeSet::new()
+            },
+            sdwan_overlay_edges: if has_sdwan {
+                synthesize_sdwan_overlay_edges(self)
+            } else {
+                Vec::new()
+            },
             layer1,
             layer2,
             layer3,
-            vxlan_edges,
             tunnel_edges,
-            mlag_pairs,
             ip_owners,
-            sdwan_overlay_edges,
             stp,
-            down_ipsec_tunnels,
         }
     }
 
     /// Computes per-device and fleet-wide IR modeling coverage metrics for this snapshot.
-    ///
-    /// Residual lines are counted from each device's non-dormant residual leaf
-    /// commands (skipping blank and comment lines), and normalized 2-token
-    /// command prefixes (e.g., `"router bgp"`, `"ip nat"`) are ranked by
-    /// descending frequency. When a readable [`DeviceSource`] backing file is
-    /// registered for a device and contains at least as many non-empty,
-    /// non-comment lines as `residual_lines`, its line count is used for
-    /// `total_lines`; otherwise `total_lines` falls back cleanly to
-    /// `estimated_modeled_lines + residual_lines`.
     #[must_use]
     pub fn modeling_coverage(&self) -> ModelingCoverageSummary {
         const TOP_PREFIX_LIMIT: usize = 10;
-
         let mut devices_out = Vec::with_capacity(self.devices().len());
-        let mut fleet_total_lines = 0usize;
-        let mut fleet_residual_lines = 0usize;
-        let mut fleet_modeled_lines = 0usize;
-        let mut fleet_prefix_counts: BTreeMap<String, usize> = BTreeMap::new();
+        let (mut fleet_total, mut fleet_residual, mut fleet_modeled) = (0usize, 0usize, 0usize);
+        let mut fleet_prefixes: BTreeMap<String, usize> = BTreeMap::new();
 
         for (device_name, device) in self.devices() {
             let platform = device
@@ -1363,114 +1229,95 @@ impl NetworkSnapshot {
                 .source_platform
                 .or_else(|| self.device_source(device_name).map(|src| src.platform))
                 .map_or_else(|| "GENERIC".to_string(), |p| p.as_str().to_string());
-
             let mut residual_lines = 0usize;
-            let mut device_prefix_counts: BTreeMap<String, usize> = BTreeMap::new();
+            let mut dev_prefixes: BTreeMap<String, usize> = BTreeMap::new();
 
             for node_id in device.residual.tree.descendants(device.residual.tree.root) {
                 let Some(node) = device.residual.tree.get(node_id) else {
                     continue;
                 };
-                if !node.is_leaf() || device.residual.is_dormant_lineage(node_id) {
-                    continue;
-                }
-                let trimmed = node.text.trim();
-                if is_empty_or_comment_line(trimmed) {
+                if !node.is_leaf()
+                    || device.residual.is_dormant_lineage(node_id)
+                    || is_empty_or_comment_line(node.text.trim())
+                {
                     continue;
                 }
                 residual_lines += 1;
-                let path = device.residual.tree.path(node_id);
-                if let Some(prefix) = extract_residual_prefix(&path) {
-                    *device_prefix_counts.entry(prefix.clone()).or_insert(0) += 1;
-                    *fleet_prefix_counts.entry(prefix).or_insert(0) += 1;
+                if let Some(prefix) = extract_residual_prefix(&device.residual.tree.path(node_id)) {
+                    *dev_prefixes.entry(prefix.clone()).or_insert(0) += 1;
+                    *fleet_prefixes.entry(prefix).or_insert(0) += 1;
                 }
             }
 
             let raw_total = self
                 .device_source(device_name)
                 .and_then(|src| std::fs::read_to_string(&src.file_path).ok())
-                .map(|text| count_meaningful_lines(&text))
-                .filter(|&count| count >= residual_lines);
-
-            let (total_lines, modeled_lines) = if let Some(raw_lines) = raw_total {
-                (raw_lines, raw_lines - residual_lines)
-            } else {
-                let modeled_estimate = estimate_modeled_lines(&device.neutral);
-                (modeled_estimate + residual_lines, modeled_estimate)
-            };
-
-            let coverage_pct = compute_coverage_pct(modeled_lines, total_lines, residual_lines);
-            let top_residual_prefixes = rank_top_prefixes(device_prefix_counts, TOP_PREFIX_LIMIT);
-
-            fleet_total_lines += total_lines;
-            fleet_residual_lines += residual_lines;
-            fleet_modeled_lines += modeled_lines;
-
+                .map(|t| {
+                    t.lines()
+                        .filter(|l| !is_empty_or_comment_line(l.trim()))
+                        .count()
+                })
+                .filter(|&c| c >= residual_lines);
+            let (total_lines, modeled_lines) = raw_total.map_or_else(
+                || {
+                    let est = estimate_modeled_lines(&device.neutral);
+                    (est + residual_lines, est)
+                },
+                |raw| (raw, raw - residual_lines),
+            );
+            fleet_total += total_lines;
+            fleet_residual += residual_lines;
+            fleet_modeled += modeled_lines;
             devices_out.push(DeviceModelingCoverage {
                 device: device_name.clone(),
                 platform,
                 total_lines,
                 residual_lines,
                 modeled_lines,
-                coverage_pct,
-                top_residual_prefixes,
+                coverage_pct: compute_coverage_pct(modeled_lines, total_lines, residual_lines),
+                top_residual_prefixes: rank_top_prefixes(dev_prefixes, TOP_PREFIX_LIMIT),
             });
         }
 
-        let fleet_coverage_pct =
-            compute_coverage_pct(fleet_modeled_lines, fleet_total_lines, fleet_residual_lines);
-        let top_residual_prefixes = rank_top_prefixes(fleet_prefix_counts, TOP_PREFIX_LIMIT);
-
         ModelingCoverageSummary {
             device_count: devices_out.len(),
-            total_lines: fleet_total_lines,
-            residual_lines: fleet_residual_lines,
-            modeled_lines: fleet_modeled_lines,
-            fleet_coverage_pct,
+            total_lines: fleet_total,
+            residual_lines: fleet_residual,
+            modeled_lines: fleet_modeled,
+            fleet_coverage_pct: compute_coverage_pct(fleet_modeled, fleet_total, fleet_residual),
             devices: devices_out,
-            top_residual_prefixes,
+            top_residual_prefixes: rank_top_prefixes(fleet_prefixes, TOP_PREFIX_LIMIT),
         }
     }
 }
 
 fn is_empty_or_comment_line(trimmed: &str) -> bool {
     trimmed.is_empty()
-        || trimmed.starts_with('!')
-        || trimmed.starts_with('#')
-        || trimmed.starts_with("//")
-        || trimmed.starts_with("--")
-}
-
-fn count_meaningful_lines(text: &str) -> usize {
-    text.lines()
-        .filter(|line| !is_empty_or_comment_line(line.trim()))
-        .count()
+        || ["!", "#", "//", "--"]
+            .iter()
+            .any(|p| trimmed.starts_with(p))
 }
 
 fn normalized_two_token_prefix(line: &str) -> Option<String> {
     let mut tokens = line.split_whitespace();
     let first = tokens.next()?.to_ascii_lowercase();
-    if let Some(second) = tokens.next() {
-        Some(format!("{first} {}", second.to_ascii_lowercase()))
-    } else {
-        Some(first)
-    }
+    Some(match tokens.next() {
+        Some(second) => format!("{first} {}", second.to_ascii_lowercase()),
+        None => first,
+    })
 }
 
 fn extract_residual_prefix(path: &[String]) -> Option<String> {
-    let first = path.first()?.trim();
-    let leaf = path.last()?.trim();
+    let (first, leaf) = (path.first()?.trim(), path.last()?.trim());
     let first_lower = first.to_ascii_lowercase();
-    let target = if path.len() > 1
-        && !(first_lower.starts_with("interface ")
-            || first_lower.starts_with("interfaces ")
-            || first_lower.starts_with("set interfaces "))
-    {
+    let is_iface = ["interface ", "interfaces ", "set interfaces "]
+        .iter()
+        .any(|p| first_lower.starts_with(p));
+    normalized_two_token_prefix(if path.len() > 1 && !is_iface {
         first
     } else {
         leaf
-    };
-    normalized_two_token_prefix(target)
+    })
 }
 
 fn rank_top_prefixes(counts: BTreeMap<String, usize>, limit: usize) -> Vec<(String, usize)> {
@@ -1490,29 +1337,32 @@ fn compute_coverage_pct(modeled_lines: usize, total_lines: usize, residual_lines
 }
 
 fn estimate_interface_lines(iface: &NeutralInterface) -> usize {
-    1 + usize::from(iface.description.is_some())
-        + usize::from(!iface.is_enabled())
-        + usize::from(iface.vrf().is_some())
-        + usize::from(iface.mtu.is_some())
+    let flags = [
+        iface.description.is_some(),
+        !iface.is_enabled(),
+        iface.vrf().is_some(),
+        iface.mtu.is_some(),
+        iface.switchport_mode().is_some(),
+        iface.access_vlan().is_some(),
+        iface.native_vlan().is_some(),
+        iface.allowed_vlans().is_some(),
+        iface.bundle_id.is_some(),
+        iface.ingress_ipv4_acl().is_some(),
+        iface.egress_ipv4_acl().is_some(),
+        iface.ingress_ipv6_acl().is_some(),
+        iface.egress_ipv6_acl().is_some(),
+        iface.isis().is_some(),
+        iface.eigrp().is_some(),
+        iface.tunnel.is_some(),
+        iface.pbr_policy().is_some(),
+        iface.stp().is_some(),
+        iface.ospfv3().is_some(),
+        iface.nac_policy().is_some(),
+    ];
+    1 + flags.into_iter().filter(|&b| b).count()
         + iface.ipv4_addresses().len()
         + iface.ipv6_addresses().len()
-        + usize::from(iface.switchport_mode().is_some())
-        + usize::from(iface.access_vlan().is_some())
-        + usize::from(iface.native_vlan().is_some())
-        + usize::from(iface.allowed_vlans().is_some())
-        + usize::from(iface.bundle_id.is_some())
-        + usize::from(iface.ingress_ipv4_acl().is_some())
-        + usize::from(iface.egress_ipv4_acl().is_some())
-        + usize::from(iface.ingress_ipv6_acl().is_some())
-        + usize::from(iface.egress_ipv6_acl().is_some())
-        + usize::from(iface.isis().is_some())
-        + usize::from(iface.eigrp().is_some())
         + iface.fhrp_groups().len()
-        + usize::from(iface.tunnel.is_some())
-        + usize::from(iface.pbr_policy().is_some())
-        + usize::from(iface.stp().is_some())
-        + usize::from(iface.ospfv3().is_some())
-        + usize::from(iface.nac_policy().is_some())
 }
 
 fn sum_with_header<T>(iter: impl IntoIterator<Item = T>, f: impl Fn(T) -> usize) -> usize {
@@ -1520,6 +1370,7 @@ fn sum_with_header<T>(iter: impl IntoIterator<Item = T>, f: impl Fn(T) -> usize)
 }
 
 fn estimate_modeled_lines(model: &NeutralConfig) -> usize {
+    let (pol, rt) = (&model.policy, &model.routing);
     let mut count = usize::from(model.system.hostname.is_some())
         + usize::from(model.system.ip_forwarding.is_some())
         + usize::from(model.stp().is_some())
@@ -1530,8 +1381,21 @@ fn estimate_modeled_lines(model: &NeutralConfig) -> usize {
             .interfaces
             .values()
             .map(estimate_interface_lines)
-            .sum::<usize>();
-
+            .sum::<usize>()
+        + sum_with_header(pol.prefix_lists.values(), |p| p.entries.len())
+        + sum_with_header(pol.community_lists.values(), |c| c.entries.len())
+        + sum_with_header(pol.as_path_lists.values(), |a| a.entries.len())
+        + sum_with_header(pol.route_policies.values(), |r| r.statements.len())
+        + sum_with_header(&rt.ospf_processes, |p| p.networks.len() + p.areas.len())
+        + rt.ospfv3_processes.len()
+        + rt.isis_processes.len()
+        + sum_with_header(&rt.eigrp_processes, |p| p.networks.len())
+        + sum_with_header(&rt.rip_processes, |p| p.networks.len())
+        + sum_with_header(&rt.bgp_processes, |p| {
+            p.neighbors.len() + p.networks.len() + p.aggregates.len()
+        })
+        + rt.static_routes.len()
+        + rt.track_objects.len();
     if let Some(sec) = model.security.as_deref() {
         count += sum_with_header(sec.ipv4_acls.values(), |a| a.lines.len())
             + sum_with_header(sec.ipv6_acls.values(), |a| a.lines.len())
@@ -1546,24 +1410,6 @@ fn estimate_modeled_lines(model: &NeutralConfig) -> usize {
         count +=
             sum_with_header(ovl.pbr_policies.values(), |p| p.entries.len()) + ovl.vxlan_vnis.len();
     }
-    let pol = &model.policy;
-    count += sum_with_header(pol.prefix_lists.values(), |p| p.entries.len())
-        + sum_with_header(pol.community_lists.values(), |c| c.entries.len())
-        + sum_with_header(pol.as_path_lists.values(), |a| a.entries.len())
-        + sum_with_header(pol.route_policies.values(), |r| r.statements.len());
-
-    let rt = &model.routing;
-    count += sum_with_header(&rt.ospf_processes, |p| p.networks.len() + p.areas.len())
-        + rt.ospfv3_processes.len()
-        + rt.isis_processes.len()
-        + sum_with_header(&rt.eigrp_processes, |p| p.networks.len())
-        + sum_with_header(&rt.rip_processes, |p| p.networks.len())
-        + sum_with_header(&rt.bgp_processes, |p| {
-            p.neighbors.len() + p.networks.len() + p.aggregates.len()
-        })
-        + rt.static_routes.len()
-        + rt.track_objects.len();
-
     if let Some(svc) = model.services.as_deref() {
         count += svc.lb_pools.len() + svc.virtual_servers.len();
     }
@@ -1599,6 +1445,8 @@ fn merge_hydrated_model(target: &mut NeutralConfig, promoted: NeutralConfig) {
         let t_sec = target.security_mut();
         merge_map(&mut t_sec.ipv4_acls, p_sec.ipv4_acls);
         merge_map(&mut t_sec.ipv6_acls, p_sec.ipv6_acls);
+        merge_map(&mut t_sec.nat_pools, p_sec.nat_pools);
+        merge_map(&mut t_sec.security_zones, p_sec.security_zones);
         merge_catalog_map(
             &mut t_sec.network_object_groups,
             p_sec.network_object_groups,
@@ -1607,21 +1455,19 @@ fn merge_hydrated_model(target: &mut NeutralConfig, promoted: NeutralConfig) {
             &mut t_sec.service_object_groups,
             p_sec.service_object_groups,
         );
-        merge_map(&mut t_sec.nat_pools, p_sec.nat_pools);
-        merge_map(&mut t_sec.security_zones, p_sec.security_zones);
         if !p_sec.zone_policies.is_empty() {
             let existing: BTreeSet<String> =
                 t_sec.zone_policies.iter().map(|r| r.name.clone()).collect();
-            for rule in p_sec.zone_policies {
-                if !existing.contains(&rule.name) {
-                    t_sec.zone_policies.push(rule);
-                }
-            }
+            t_sec.zone_policies.extend(
+                p_sec
+                    .zone_policies
+                    .into_iter()
+                    .filter(|r| !existing.contains(&r.name)),
+            );
         }
     }
     if !promoted.policy.is_empty() {
-        let p_pol = Arc::unwrap_or_clone(promoted.policy);
-        let t_pol = target.policy_mut();
+        let (p_pol, t_pol) = (Arc::unwrap_or_clone(promoted.policy), target.policy_mut());
         merge_map(&mut t_pol.prefix_lists, p_pol.prefix_lists);
         merge_map(&mut t_pol.community_lists, p_pol.community_lists);
         merge_map(&mut t_pol.as_path_lists, p_pol.as_path_lists);
@@ -1644,6 +1490,22 @@ mod tests {
     use super::*;
     use hier_config_ir::{NetworkObjectGroup, StructureId, StructureKind};
 
+    fn make_net_group(name: &str, ip: [u8; 4], len: u8) -> Arc<NetworkObjectGroup> {
+        let mut grp = NetworkObjectGroup::new(name);
+        grp.prefixes
+            .push(Ipv4Prefix::new(Ipv4Addr::from(ip), len).expect("valid prefix"));
+        Arc::new(grp)
+    }
+
+    fn device_with_net_group(name: &str, grp: Arc<NetworkObjectGroup>) -> NeutralDeviceConfig {
+        let mut model = NeutralConfig::default();
+        model
+            .security_mut()
+            .network_object_groups
+            .insert(name.to_owned(), grp);
+        NeutralDeviceConfig::from_model(model)
+    }
+
     #[test]
     fn device_source_and_cold_hydration_promote_dormant_structures() {
         let mut model = NeutralConfig::default();
@@ -1653,18 +1515,10 @@ mod tests {
         ));
         let mut snap =
             NetworkSnapshot::new().with_device("fw-1", NeutralDeviceConfig::from_model(model));
-        snap.set_device_source(
-            "fw-1",
-            DeviceSource::new(Platform::FortinetFortios, "/tmp/fw-1.cfg"),
-        );
+        let src_expected = DeviceSource::new(Platform::FortinetFortios, "/tmp/fw-1.cfg");
+        snap.set_device_source("fw-1", src_expected.clone());
 
-        assert_eq!(
-            snap.device_source("fw-1"),
-            Some(&DeviceSource::new(
-                Platform::FortinetFortios,
-                "/tmp/fw-1.cfg"
-            ))
-        );
+        assert_eq!(snap.device_source("fw-1"), Some(&src_expected));
         assert_eq!(snap.policy_memory_stats().dormant_structures_count, 1);
 
         let promoted = snap
@@ -1674,15 +1528,10 @@ mod tests {
                 |src| {
                     assert_eq!(src.platform, Platform::FortinetFortios);
                     assert_eq!(src.file_path, "/tmp/fw-1.cfg");
-                    let mut full = NeutralConfig::default();
-                    let mut grp = NetworkObjectGroup::new("ORPHAN_NET");
-                    grp.prefixes.push(
-                        Ipv4Prefix::new(Ipv4Addr::new(192, 0, 2, 0), 24).expect("valid prefix"),
-                    );
-                    full.security_mut()
-                        .network_object_groups
-                        .insert("ORPHAN_NET".to_owned(), Arc::new(grp));
-                    Ok(NeutralDeviceConfig::from_model(full))
+                    Ok(device_with_net_group(
+                        "ORPHAN_NET",
+                        make_net_group("ORPHAN_NET", [192, 0, 2, 0], 24),
+                    ))
                 },
             )
             .expect("hydration succeeds");
@@ -1707,19 +1556,13 @@ mod tests {
 
     #[test]
     fn snapshot_policy_memory_stats_deduplicates_across_inserted_devices() {
-        let mut grp = NetworkObjectGroup::new("SHARED");
-        grp.prefixes
-            .push(Ipv4Prefix::new(Ipv4Addr::new(198, 51, 100, 0), 24).expect("valid prefix"));
-
-        let mut batch = Vec::new();
-        for idx in 0..5 {
-            let mut model = NeutralConfig::default();
-            model
-                .security_mut()
-                .network_object_groups
-                .insert("SHARED".to_owned(), Arc::new(grp.clone()));
-            batch.push((format!("fw-{idx}"), NeutralDeviceConfig::from_model(model)));
-        }
+        let grp = make_net_group("SHARED", [198, 51, 100, 0], 24);
+        let batch = (0..5).map(|idx| {
+            (
+                format!("fw-{idx}"),
+                device_with_net_group("SHARED", Arc::new((*grp).clone())),
+            )
+        });
 
         let mut snap = NetworkSnapshot::new();
         snap.insert_devices(batch);

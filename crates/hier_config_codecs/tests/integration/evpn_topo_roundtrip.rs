@@ -2,10 +2,9 @@
 //! VRRP/HSRP, GRE/`IPsec` tunnels, and VLAN tag rewrite codecs across EOS, NX-OS,
 //! IOS, and Junos.
 
-use crate::common::{ip4, render_and_relower};
-use hier_config_codecs::lower_tree;
-use hier_config_core::{Platform, Tree};
-use hier_config_ir::{FhrpProtocol, REDACTION_PLACEHOLDER, VlanRewrite};
+use crate::common::{assert_eqs, assert_password_redacted, assert_zero_residual_roundtrip, ip4};
+use hier_config_core::Platform;
+use hier_config_ir::{FhrpProtocol, VlanRewrite};
 
 #[test]
 fn eos_vxlan_mlag_vrrp_tunnel_and_vlan_swap_roundtrip() {
@@ -47,50 +46,19 @@ mlag configuration
    peer-link Port-Channel1000
 ";
 
-    let tree = Tree::from_str(Platform::AristaEos, config).expect("parse EOS");
-    let ir = lower_tree(&tree).expect("lower EOS");
-
-    assert!(
-        ir.residual.is_empty(),
-        "residual should be empty: {:?}",
-        ir.residual
+    let ir = assert_zero_residual_roundtrip(Platform::AristaEos, config);
+    let m = &ir.neutral;
+    let vnis = m.vxlan_vnis().unwrap();
+    let mlag = m.mlag().expect("mlag");
+    assert!(vnis[&50001].is_l3);
+    assert_eqs!(
+        vnis.len() => 2; vnis[&10010].vlan => Some(10); vnis[&50001].vrf.as_deref() => Some("TENANT_A");
+        m.interfaces["Ethernet1"].vlan_rewrite() => Some(&VlanRewrite::Swap(200, 10));
+        m.interfaces["Vlan10"].fhrp_groups().len() => 1;
+        m.interfaces["Vlan10"].fhrp_groups()[0].protocol => FhrpProtocol::Vrrp;
+        mlag.domain_id => "MLAG-LEAF"; mlag.member_lags.get(&10).map(String::as_str) => Some("Port-Channel10");
     );
-    assert_eq!(
-        ir.neutral
-            .vxlan_vnis()
-            .map_or(0, std::collections::BTreeMap::len),
-        2
-    );
-    assert_eq!(ir.neutral.vxlan_vnis().unwrap()[&10010].vlan, Some(10));
-    assert!(ir.neutral.vxlan_vnis().unwrap()[&50001].is_l3);
-    assert_eq!(
-        ir.neutral.vxlan_vnis().unwrap()[&50001].vrf.as_deref(),
-        Some("TENANT_A")
-    );
-    assert_eq!(
-        ir.neutral.interfaces["Ethernet1"].vlan_rewrite(),
-        Some(&VlanRewrite::Swap(200, 10))
-    );
-    assert_eq!(ir.neutral.interfaces["Vlan10"].fhrp_groups().len(), 1);
-    assert_eq!(
-        ir.neutral.interfaces["Vlan10"].fhrp_groups()[0].protocol,
-        FhrpProtocol::Vrrp
-    );
-    let mlag = ir.neutral.mlag().expect("mlag");
-    assert_eq!(mlag.domain_id, "MLAG-LEAF");
-    assert_eq!(
-        mlag.member_lags.get(&10).map(String::as_str),
-        Some("Port-Channel10")
-    );
-
-    // Verify PSK redaction in default JSON serialization.
-    let redacted_json = ir.to_json(false).expect("json");
-    assert!(!redacted_json.contains("super-secret-eos-key"));
-    assert!(redacted_json.contains(REDACTION_PLACEHOLDER));
-
-    // Lossless round-trip: emit -> re-lower -> identical model.
-    let (_, re_ir) = render_and_relower(&ir, Platform::AristaEos);
-    assert_eq!(ir.neutral, re_ir.neutral);
+    assert_password_redacted(&ir, "super-secret-eos-key");
 }
 
 #[test]
@@ -117,24 +85,14 @@ interface nve1
    member vni 50001 associate-vrf
 ";
 
-    let tree = Tree::from_str(Platform::CiscoNxos, config).expect("parse NX-OS");
-    let ir = lower_tree(&tree).expect("lower NX-OS");
-    assert!(ir.residual.is_empty(), "residual: {:?}", ir.residual);
-    assert_eq!(ir.neutral.vxlan_vnis().unwrap()[&10010].vlan, Some(10));
-    assert_eq!(
-        ir.neutral.vxlan_vnis().unwrap()[&50001].vrf.as_deref(),
-        Some("TENANT_A")
-    );
+    let ir = assert_zero_residual_roundtrip(Platform::CiscoNxos, config);
+    let vnis = ir.neutral.vxlan_vnis().unwrap();
     let mlag = ir.neutral.mlag().expect("vpc");
-    assert_eq!(mlag.domain_id, "100");
-    assert_eq!(mlag.peer_link.as_deref(), Some("port-channel1000"));
-    assert_eq!(
-        mlag.member_lags.get(&10).map(String::as_str),
-        Some("port-channel10")
+    assert_eqs!(
+        vnis[&10010].vlan => Some(10); vnis[&50001].vrf.as_deref() => Some("TENANT_A");
+        mlag.domain_id => "100"; mlag.peer_link.as_deref() => Some("port-channel1000");
+        mlag.member_lags.get(&10).map(String::as_str) => Some("port-channel10");
     );
-
-    let (_, re_ir) = render_and_relower(&ir, Platform::CiscoNxos);
-    assert_eq!(ir.neutral, re_ir.neutral);
 }
 
 #[test]
@@ -156,22 +114,10 @@ interface Tunnel0
  tunnel ipsec pre-shared-key ios-psk-secret
 ";
 
-    let tree = Tree::from_str(Platform::CiscoIos, config).expect("parse IOS");
-    let ir = lower_tree(&tree).expect("lower IOS");
-    assert!(ir.residual.is_empty(), "residual: {:?}", ir.residual);
-    assert_eq!(
-        ir.neutral.interfaces["GigabitEthernet0/1"].vlan_rewrite(),
-        Some(&VlanRewrite::Push(300))
-    );
-    assert_eq!(
-        ir.neutral.interfaces["GigabitEthernet0/1"].fhrp_groups()[0].protocol,
-        FhrpProtocol::Hsrp
-    );
-    let json = ir.to_json(false).expect("json");
-    assert!(!json.contains("ios-psk-secret"));
-
-    let (_, re_ir) = render_and_relower(&ir, Platform::CiscoIos);
-    assert_eq!(ir.neutral, re_ir.neutral);
+    let ir = assert_zero_residual_roundtrip(Platform::CiscoIos, config);
+    let g1 = &ir.neutral.interfaces["GigabitEthernet0/1"];
+    assert_eqs!(g1.vlan_rewrite() => Some(&VlanRewrite::Push(300)); g1.fhrp_groups()[0].protocol => FhrpProtocol::Hsrp);
+    assert!(!ir.to_json(false).expect("json").contains("ios-psk-secret"));
 }
 
 #[test]
@@ -188,23 +134,11 @@ set interfaces gr-0/0/0 unit 0 tunnel destination 192.0.2.3
 set interfaces gr-0/0/0 unit 0 tunnel key 55
 ";
 
-    let tree = Tree::from_str(Platform::JuniperJunos, config).expect("parse Junos");
-    let ir = lower_tree(&tree).expect("lower Junos");
-    assert!(ir.residual.is_empty(), "residual: {:?}", ir.residual);
-    assert_eq!(
-        ir.neutral.interfaces["ge-0/0/0.0"].vlan_rewrite(),
-        Some(&VlanRewrite::Pop)
+    let ir = assert_zero_residual_roundtrip(Platform::JuniperJunos, config);
+    let g0 = &ir.neutral.interfaces["ge-0/0/0.0"];
+    assert_eqs!(
+        g0.vlan_rewrite() => Some(&VlanRewrite::Pop);
+        g0.fhrp_groups()[0].virtual_ip => ip4(192, 0, 2, 1);
+        ir.neutral.interfaces["gr-0/0/0.0"].tunnel.as_deref().expect("tunnel").tunnel_key => Some(55);
     );
-    assert_eq!(
-        ir.neutral.interfaces["ge-0/0/0.0"].fhrp_groups()[0].virtual_ip,
-        ip4(192, 0, 2, 1)
-    );
-    let tun = ir.neutral.interfaces["gr-0/0/0.0"]
-        .tunnel
-        .as_deref()
-        .expect("tunnel");
-    assert_eq!(tun.tunnel_key, Some(55));
-
-    let (_, re_ir) = render_and_relower(&ir, Platform::JuniperJunos);
-    assert_eq!(ir.neutral, re_ir.neutral);
 }

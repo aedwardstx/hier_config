@@ -46,70 +46,81 @@ pub fn emit_lb_config(vendor: LbVendor, model: &NeutralConfig) -> String {
     }
 }
 
+fn is_f5_builtin(name: &str, list: &[&str]) -> bool {
+    let lower = strip_f5_partition(name).to_ascii_lowercase();
+    list.contains(&lower.as_str())
+}
+
 /// Returns `true` if `name` (partition-stripped) is a built-in F5 BIG-IP health monitor.
 #[must_use]
 pub fn is_f5_builtin_monitor(name: &str) -> bool {
-    matches!(
-        strip_f5_partition(name).to_ascii_lowercase().as_str(),
-        "http"
-            | "https"
-            | "http_head_f5"
-            | "https_443"
-            | "tcp"
-            | "tcp_echo"
-            | "tcp_half_open"
-            | "udp"
-            | "icmp"
-            | "gateway_icmp"
-            | "inband"
-            | "real_server"
-            | "snmp_dca"
-            | "none"
+    is_f5_builtin(
+        name,
+        &[
+            "http",
+            "https",
+            "http_head_f5",
+            "https_443",
+            "tcp",
+            "tcp_echo",
+            "tcp_half_open",
+            "udp",
+            "icmp",
+            "gateway_icmp",
+            "inband",
+            "real_server",
+            "snmp_dca",
+            "none",
+        ],
     )
 }
 
 /// Returns `true` if `name` (partition-stripped) is a built-in F5 BIG-IP LTM profile.
 #[must_use]
 pub fn is_f5_builtin_profile(name: &str) -> bool {
-    matches!(
-        strip_f5_partition(name).to_ascii_lowercase().as_str(),
-        "tcp"
-            | "udp"
-            | "http"
-            | "https"
-            | "fastl4"
-            | "fasthttp"
-            | "oneconnect"
-            | "clientssl"
-            | "serverssl"
-            | "tcp-lan-optimized"
-            | "tcp-wan-optimized"
-            | "websecurity"
-            | "analytics"
-            | "httpcompression"
-            | "webacceleration"
-            | "stream"
-            | "ftp"
-            | "dns"
-            | "sip"
+    is_f5_builtin(
+        name,
+        &[
+            "tcp",
+            "udp",
+            "http",
+            "https",
+            "fastl4",
+            "fasthttp",
+            "oneconnect",
+            "clientssl",
+            "serverssl",
+            "tcp-lan-optimized",
+            "tcp-wan-optimized",
+            "websecurity",
+            "analytics",
+            "httpcompression",
+            "webacceleration",
+            "stream",
+            "ftp",
+            "dns",
+            "sip",
+        ],
     )
 }
 
 /// Returns `true` if `name` (partition-stripped) is a built-in F5 BIG-IP persistence profile.
 #[must_use]
 pub fn is_f5_builtin_persistence(name: &str) -> bool {
-    matches!(
-        strip_f5_partition(name).to_ascii_lowercase().as_str(),
-        "source_addr"
-            | "cookie"
-            | "dest_addr"
-            | "hash"
-            | "msrdp"
-            | "sip_info"
-            | "ssl"
-            | "universal"
-            | "host"
-            | "none"
+    is_f5_builtin(
+        name,
+        &[
+            "source_addr",
+            "cookie",
+            "dest_addr",
+            "hash",
+            "msrdp",
+            "sip_info",
+            "ssl",
+            "universal",
+            "host",
+            "none",
+        ],
     )
 }
 
@@ -169,6 +180,25 @@ fn record_f5_ref(
 
 fn f5_block_name(rest: &str) -> String {
     strip_f5_partition(rest.trim_end_matches('{').trim()).to_string()
+}
+
+fn for_each_f5_block(lines: &[&str], prefix: &str, mut f: impl FnMut(String, &[&str])) {
+    let mut idx = 0;
+    while idx < lines.len() {
+        if let Some(rest) = lines[idx].trim().strip_prefix(prefix) {
+            let (block, next_idx) = collect_brace_block(lines, idx);
+            f(f5_block_name(rest), &block);
+            idx = next_idx;
+        } else {
+            idx += 1;
+        }
+    }
+}
+
+fn push_unique_v4(iface: &mut hier_config_ir::NeutralInterface, pfx: Ipv4Prefix) {
+    if !iface.ipv4_addresses().contains(&pfx) {
+        iface.l3_mut().ipv4_addresses.push(pfx);
+    }
 }
 
 /// Parses F5 BIG-IP `ltm snatpool`, `ltm snat`, `ltm monitor`, `ltm profile`,
@@ -255,49 +285,31 @@ pub fn parse_f5_bigip_lb(text: &str, model: &mut NeutralConfig) {
 
     // Pass 2: parse `ltm pool` first, then `ltm virtual` so VIP DNAT rules can
     // see pool members and SNAT pools.
-    idx = 0;
-    while idx < lines.len() {
-        let trimmed = lines[idx].trim();
-        if let Some(rest) = trimmed.strip_prefix("ltm pool ") {
-            let name = f5_block_name(rest);
-            let (block, next_idx) = collect_brace_block(&lines, idx);
-            let pool = parse_f5_pool_block(&name, &block, &monitors);
-            if let Some(mon) = &pool.health_monitor {
-                record_f5_ref(
-                    model,
-                    "monitor",
-                    mon,
-                    format!("lb_pool {name} monitor"),
-                    is_f5_builtin_monitor(mon),
-                );
-            }
-            model.services_mut().lb_pools.insert(name, pool);
-            idx = next_idx;
-        } else {
-            idx += 1;
+    for_each_f5_block(&lines, "ltm pool ", |name, block| {
+        let pool = parse_f5_pool_block(&name, block, &monitors);
+        if let Some(mon) = &pool.health_monitor {
+            record_f5_ref(
+                model,
+                "monitor",
+                mon,
+                format!("lb_pool {name} monitor"),
+                is_f5_builtin_monitor(mon),
+            );
         }
-    }
+        model.services_mut().lb_pools.insert(name, pool);
+    });
 
-    idx = 0;
-    while idx < lines.len() {
-        let trimmed = lines[idx].trim();
-        if let Some(rest) = trimmed.strip_prefix("ltm virtual ") {
-            let name = f5_block_name(rest);
-            let (block, next_idx) = collect_brace_block(&lines, idx);
-            record_f5_virtual_profile_and_persist_refs(&name, &block, model);
-            let empty_pools = BTreeMap::new();
-            let pools_ref = model.lb_pools().unwrap_or(&empty_pools);
-            if let Some((vs, nat_rules)) =
-                parse_f5_virtual_block(&name, &block, &snatpools, &irule_pools, pools_ref)
-            {
-                model.security_mut().nat_rules.extend(nat_rules);
-                model.services_mut().virtual_servers.insert(name, vs);
-            }
-            idx = next_idx;
-        } else {
-            idx += 1;
+    for_each_f5_block(&lines, "ltm virtual ", |name, block| {
+        record_f5_virtual_profile_and_persist_refs(&name, block, model);
+        let empty_pools = BTreeMap::new();
+        let pools_ref = model.lb_pools().unwrap_or(&empty_pools);
+        if let Some((vs, nat_rules)) =
+            parse_f5_virtual_block(&name, block, &snatpools, &irule_pools, pools_ref)
+        {
+            model.security_mut().nat_rules.extend(nat_rules);
+            model.services_mut().virtual_servers.insert(name, vs);
         }
-    }
+    });
 }
 
 fn record_f5_virtual_profile_and_persist_refs(
@@ -634,10 +646,8 @@ fn parse_a10_interface(name: &str, children: &[&str], model: &mut NeutralConfig)
     for child in children {
         let line = child.trim();
         if let Some(rest) = line.strip_prefix("ip address ") {
-            if let Some(pfx) = parse_a10_ipv4_address(rest)
-                && !iface.ipv4_addresses().contains(&pfx)
-            {
-                iface.l3_mut().ipv4_addresses.push(pfx);
+            if let Some(pfx) = parse_a10_ipv4_address(rest) {
+                push_unique_v4(iface, pfx);
             }
         } else if let Some(mtu_s) = line.strip_prefix("mtu ") {
             if let Ok(mtu) = mtu_s.trim().parse::<u32>() {
@@ -659,8 +669,7 @@ fn parse_a10_vrrp_vrid(
 ) {
     let iface_name = format!("vrrp-a-vrid-{vrid}");
     for child in children {
-        let line = child.trim();
-        if let Some(ip_s) = line.strip_prefix("floating-ip ")
+        if let Some(ip_s) = child.trim().strip_prefix("floating-ip ")
             && let Some(first_tok) = ip_s.split_whitespace().next()
             && let Ok(ip) = first_tok.parse::<Ipv4Addr>()
             && let Ok(pfx) = Ipv4Prefix::new(ip, 32)
@@ -668,10 +677,7 @@ fn parse_a10_vrrp_vrid(
             if !floating_ips.contains(&ip) {
                 floating_ips.push(ip);
             }
-            let iface = ensure_iface(model, &iface_name);
-            if !iface.ipv4_addresses().contains(&pfx) {
-                iface.l3_mut().ipv4_addresses.push(pfx);
-            }
+            push_unique_v4(ensure_iface(model, &iface_name), pfx);
         }
     }
 }
@@ -1912,10 +1918,26 @@ mod tests {
     use super::*;
     use std::net::Ipv4Addr;
 
+    fn parse_lb(vendor: LbVendor, cfg: &str) -> NeutralConfig {
+        let mut model = NeutralConfig::new();
+        parse_lb_config(vendor, cfg, &mut model);
+        model
+    }
+
+    fn get_pool<'a>(model: &'a NeutralConfig, name: &str) -> &'a LoadBalancerPool {
+        model.lb_pools().and_then(|m| m.get(name)).expect("pool")
+    }
+
+    fn get_vs<'a>(model: &'a NeutralConfig, name: &str) -> &'a VirtualServer {
+        model
+            .virtual_servers()
+            .and_then(|m| m.get(name))
+            .expect("vs")
+    }
+
     fn assert_lb_roundtrip(vendor: LbVendor, model: &NeutralConfig) {
         let emitted = emit_lb_config(vendor, model);
-        let mut reparsed = NeutralConfig::new();
-        parse_lb_config(vendor, &emitted, &mut reparsed);
+        let reparsed = parse_lb(vendor, &emitted);
         assert_eq!(model.lb_pools(), reparsed.lb_pools());
         assert_eq!(model.virtual_servers(), reparsed.virtual_servers());
     }
@@ -1947,13 +1969,9 @@ ltm virtual /Common/web-vip {
     }
 }
 ";
-        let mut model = NeutralConfig::new();
-        parse_lb_config(LbVendor::F5Bigip, cfg, &mut model);
+        let model = parse_lb(LbVendor::F5Bigip, cfg);
 
-        let pool = model
-            .lb_pools()
-            .and_then(|m| m.get("web-pool"))
-            .expect("pool");
+        let pool = get_pool(&model, "web-pool");
         assert_eq!(pool.algorithm, LbAlgorithm::LeastConnections);
         assert_eq!(pool.health_monitor.as_deref(), Some("http"));
         assert_eq!(pool.members.len(), 2);
@@ -1961,10 +1979,7 @@ ltm virtual /Common/web-vip {
         assert_eq!(pool.members[0].track_id, Some(10));
         assert!(!pool.members[1].enabled);
 
-        let vs = model
-            .virtual_servers()
-            .and_then(|m| m.get("web-vip"))
-            .expect("vs");
+        let vs = get_vs(&model, "web-vip");
         assert_eq!(vs.vip, IpAddr::V4(Ipv4Addr::new(203, 0, 113, 10)));
         assert_eq!(vs.vip_port, Some(443));
         assert_eq!(vs.protocol, Some(6));
@@ -1991,13 +2006,9 @@ slb virtual-server api-vs 203.0.113.20
         source-nat pool 192.0.2.99
         access-list API_CLIENTS
 ";
-        let mut model = NeutralConfig::new();
-        parse_lb_config(LbVendor::A10Acos, cfg, &mut model);
+        let model = parse_lb(LbVendor::A10Acos, cfg);
 
-        let pool = model
-            .lb_pools()
-            .and_then(|m| m.get("api-sg"))
-            .expect("pool");
+        let pool = get_pool(&model, "api-sg");
         assert_eq!(pool.algorithm, LbAlgorithm::WeightedRoundRobin);
         assert_eq!(pool.members.len(), 2);
         assert_eq!(
@@ -2007,10 +2018,7 @@ slb virtual-server api-vs 203.0.113.20
         assert_eq!(pool.members[0].weight, 4);
         assert!(!pool.members[1].enabled);
 
-        let vs = model
-            .virtual_servers()
-            .and_then(|m| m.get("api-vs"))
-            .expect("vs");
+        let vs = get_vs(&model, "api-vs");
         assert_eq!(
             vs.snat,
             SnatMode::Pool(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 99)))
@@ -2035,23 +2043,16 @@ backend app-be
     server srv1 198.51.100.31:8080 weight 3 check
     server srv2 198.51.100.32:8080 disabled
 ";
-        let mut model = NeutralConfig::new();
-        parse_lb_config(LbVendor::HaProxy, cfg, &mut model);
+        let model = parse_lb(LbVendor::HaProxy, cfg);
 
-        let pool = model
-            .lb_pools()
-            .and_then(|m| m.get("app-be"))
-            .expect("pool");
+        let pool = get_pool(&model, "app-be");
         assert_eq!(pool.algorithm, LbAlgorithm::SourceIpHash);
         assert_eq!(pool.health_monitor.as_deref(), Some("httpchk GET /health"));
         assert_eq!(pool.members.len(), 2);
         assert_eq!(pool.members[0].weight, 3);
         assert!(!pool.members[1].enabled);
 
-        let vs = model
-            .virtual_servers()
-            .and_then(|m| m.get("app-fe"))
-            .expect("vs");
+        let vs = get_vs(&model, "app-fe");
         assert_eq!(vs.vip, IpAddr::V4(Ipv4Addr::new(203, 0, 113, 30)));
         assert_eq!(vs.vip_port, Some(80));
         assert_eq!(vs.protocol, Some(6));
@@ -2090,12 +2091,8 @@ ltm virtual any-vip {
     pool v6-pool
 }
 ";
-        let mut f5_model = NeutralConfig::new();
-        parse_f5_bigip_lb(f5_edge, &mut f5_model);
-        let v6_vs = f5_model
-            .virtual_servers()
-            .and_then(|m| m.get("v6-vip"))
-            .expect("v6-vip");
+        let f5_model = parse_lb(LbVendor::F5Bigip, f5_edge);
+        let v6_vs = get_vs(&f5_model, "v6-vip");
         assert_eq!(v6_vs.vrf, "prod");
         assert_eq!(v6_vs.vip_port, Some(443));
         assert_eq!(v6_vs.protocol, Some(17));
@@ -2121,17 +2118,11 @@ slb virtual-server multi-vs 203.0.113.40
         service-group sg-multi
         disable
 ";
-        let mut a10_model = NeutralConfig::new();
-        parse_a10_slb(a10_edge, &mut a10_model);
+        let a10_model = parse_lb(LbVendor::A10Acos, a10_edge);
         assert!(
             a10_model
                 .virtual_servers()
-                .is_some_and(|m| m.contains_key("multi-vs:80"))
-        );
-        assert!(
-            a10_model
-                .virtual_servers()
-                .is_some_and(|m| m.contains_key("multi-vs:443"))
+                .is_some_and(|m| m.contains_key("multi-vs:80") && m.contains_key("multi-vs:443"))
         );
         assert_lb_roundtrip(LbVendor::A10Acos, &a10_model);
     }
@@ -2153,12 +2144,8 @@ backend edge-be
     option tcp-check
     server s1 198.51.100.61:9000 track 3
 ";
-        let mut hap_model = NeutralConfig::new();
-        parse_haproxy_lb(hap_edge, &mut hap_model);
-        let fe = hap_model
-            .virtual_servers()
-            .and_then(|m| m.get("edge-fe"))
-            .expect("edge-fe");
+        let hap_model = parse_lb(LbVendor::HaProxy, hap_edge);
+        let fe = get_vs(&hap_model, "edge-fe");
         assert_eq!(fe.vrf, "edge");
         assert!(!fe.enabled);
         assert_eq!(fe.protocol, Some(17));

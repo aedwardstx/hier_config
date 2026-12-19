@@ -65,30 +65,24 @@ fn ipv6_prefix_matches_all_lengths_and_bit_flips() {
 
     for &net in &bases {
         for prefix_len in (0u8..=128).chain([129u8, 255u8]) {
-            // Exact match
             let expected = scalar_ipv6_prefix_matches(net, net, prefix_len);
-            assert_eq!(
-                ipv6_prefix_matches_simd_at(fallback, net, net, prefix_len),
-                expected
+            assert_simd3!(
+                expected,
+                ipv6_prefix_matches_simd_at,
+                ipv6_prefix_matches_simd,
+                (net, net, prefix_len)
             );
-            assert_eq!(
-                ipv6_prefix_matches_simd_at(native, net, net, prefix_len),
-                expected
-            );
-            assert_eq!(ipv6_prefix_matches_simd(net, net, prefix_len), expected);
-
-            // Flip each individual bit across the 128-bit address.
             for bit in 0u32..128 {
                 let flipped = net ^ (1u128 << bit);
                 let exp = scalar_ipv6_prefix_matches(flipped, net, prefix_len);
-                let fb = ipv6_prefix_matches_simd_at(fallback, flipped, net, prefix_len);
-                let nv = ipv6_prefix_matches_simd_at(native, flipped, net, prefix_len);
                 assert_eq!(
-                    fb, exp,
+                    ipv6_prefix_matches_simd_at(fallback, flipped, net, prefix_len),
+                    exp,
                     "fallback mismatch for prefix_len={prefix_len}, bit={bit}"
                 );
                 assert_eq!(
-                    nv, exp,
+                    ipv6_prefix_matches_simd_at(native, flipped, net, prefix_len),
+                    exp,
                     "native mismatch for prefix_len={prefix_len}, bit={bit}"
                 );
             }
@@ -158,47 +152,27 @@ fn ipv4_soa_acl_matching_equivalence_and_lane_order() {
                 sp,
                 dp,
             );
-            let fb = first_matching_ipv4_rule_simd_at(
-                fallback,
-                &src_nets,
-                &src_masks,
-                &dst_nets,
-                &dst_masks,
-                &protos,
-                &src_port_lo,
-                &src_port_hi,
-                &dst_port_lo,
-                &dst_port_hi,
-                src_ip,
-                dst_ip,
-                proto,
-                sp,
-                dp,
-            );
-            let nv = first_matching_ipv4_rule_simd_at(
-                native,
-                &src_nets,
-                &src_masks,
-                &dst_nets,
-                &dst_masks,
-                &protos,
-                &src_port_lo,
-                &src_port_hi,
-                &dst_port_lo,
-                &dst_port_hi,
-                src_ip,
-                dst_ip,
-                proto,
-                sp,
-                dp,
-            );
-            assert_eq!(fb, exp, "fallback mismatch for len={len}, target={target}");
-            assert_eq!(nv, exp, "native mismatch for len={len}, target={target}");
-            if target < len {
-                assert_eq!(nv, Some(target));
-            } else {
-                assert_eq!(nv, None);
+            for (lvl, label) in [(fallback, "fallback"), (native, "native")] {
+                let got = first_matching_ipv4_rule_simd_at(
+                    lvl,
+                    &src_nets,
+                    &src_masks,
+                    &dst_nets,
+                    &dst_masks,
+                    &protos,
+                    &src_port_lo,
+                    &src_port_hi,
+                    &dst_port_lo,
+                    &dst_port_hi,
+                    src_ip,
+                    dst_ip,
+                    proto,
+                    sp,
+                    dp,
+                );
+                assert_eq!(got, exp, "{label} mismatch for len={len}, target={target}");
             }
+            assert_eq!(exp, (target < len).then_some(target));
         }
     }
 }
@@ -262,13 +236,12 @@ fn binary_search_u32_simd_equivalence_lengths_0_to_257() {
         }
 
         for target in probes {
-            let expected = data.binary_search(&target);
-            let fb = binary_search_u32_simd_at(fallback, &data, target);
-            let nv = binary_search_u32_simd_at(native, &data, target);
-            assert_eq!(fb, expected, "fallback mismatch len={len}, target={target}");
-            assert_eq!(nv, expected, "native mismatch len={len}, target={target}");
-            assert_eq!(binary_search_u32_simd(&data, target), expected);
-
+            assert_simd3!(
+                data.binary_search(&target),
+                binary_search_u32_simd_at,
+                binary_search_u32_simd,
+                (&data, target)
+            );
             let exp_pp = data.partition_point(|&x| x < target);
             assert_eq!(partition_point_u32_simd_at(fallback, &data, target), exp_pp);
             assert_eq!(partition_point_u32_simd_at(native, &data, target), exp_pp);
@@ -289,76 +262,71 @@ fn binary_search_u32_simd_equivalence_lengths_0_to_257() {
 
 #[test]
 fn find_interval_u128_simd_equivalence() {
-    let fallback = Level::fallback();
-    let native = simd_level();
-
     for len in 0usize..=65 {
-        let mut hi_bounds = Vec::with_capacity(len);
-        for i in 0..len {
-            // Mix same-high-word and different-high-word 128-bit bounds.
-            let high = (i as u128 / 4) << 64;
-            let low = ((i as u128) % 4) * 1000 + 500;
-            hi_bounds.push(high | low);
-        }
-
+        let hi_bounds: Vec<u128> = (0..len)
+            .map(|i| ((i as u128 / 4) << 64) | (((i as u128) % 4) * 1000 + 500))
+            .collect();
         let mut probes = vec![0u128, u128::MAX];
         for &b in &hi_bounds {
-            probes.push(b.saturating_sub(1));
-            probes.push(b);
-            probes.push(b.saturating_add(1));
+            probes.extend([b.saturating_sub(1), b, b.saturating_add(1)]);
         }
-
         for target in probes {
-            let expected = hi_bounds.partition_point(|&hi| hi < target);
-            let fb = find_interval_u128_simd_at(fallback, &hi_bounds, target);
-            let nv = find_interval_u128_simd_at(native, &hi_bounds, target);
-            assert_eq!(fb, expected, "fallback mismatch len={len}, target={target}");
-            assert_eq!(nv, expected, "native mismatch len={len}, target={target}");
-            assert_eq!(find_interval_u128_simd(&hi_bounds, target), expected);
+            assert_simd3!(
+                hi_bounds.partition_point(|&hi| hi < target),
+                find_interval_u128_simd_at,
+                find_interval_u128_simd,
+                (&hi_bounds, target)
+            );
         }
     }
 }
 
 #[test]
 fn contains_u32_simd_equivalence() {
-    let fallback = Level::fallback();
-    let native = simd_level();
-
     for len in 0usize..=40 {
         let as_path: Vec<u32> = (0..len)
             .map(|i| 65_000 + u32::try_from(i).expect("small"))
             .collect();
         for &needle in &as_path {
-            assert!(contains_u32_simd_at(fallback, &as_path, needle));
-            assert!(contains_u32_simd_at(native, &as_path, needle));
-            assert!(contains_u32_simd(&as_path, needle));
+            assert_simd3!(
+                true,
+                contains_u32_simd_at,
+                contains_u32_simd,
+                (&as_path, needle)
+            );
         }
         for absent in [0u32, 64_999, 65_500, u32::MAX] {
-            assert!(!contains_u32_simd_at(fallback, &as_path, absent));
-            assert!(!contains_u32_simd_at(native, &as_path, absent));
-            assert!(!contains_u32_simd(&as_path, absent));
+            assert_simd3!(
+                false,
+                contains_u32_simd_at,
+                contains_u32_simd,
+                (&as_path, absent)
+            );
         }
     }
 }
 
 #[test]
 fn contains_u64_simd_equivalence() {
-    let fallback = Level::fallback();
-    let native = simd_level();
-
     for len in 0usize..=40 {
         let communities: Vec<u64> = (0..len)
             .map(|i| (65_000u64 << 16) | (i as u64 + 0x0064))
             .collect();
         for &needle in &communities {
-            assert!(contains_u64_simd_at(fallback, &communities, needle));
-            assert!(contains_u64_simd_at(native, &communities, needle));
-            assert!(contains_u64_simd(&communities, needle));
+            assert_simd3!(
+                true,
+                contains_u64_simd_at,
+                contains_u64_simd,
+                (&communities, needle)
+            );
         }
         for absent in [0u64, (65_000u64 << 16) | 0x0063, u64::MAX] {
-            assert!(!contains_u64_simd_at(fallback, &communities, absent));
-            assert!(!contains_u64_simd_at(native, &communities, absent));
-            assert!(!contains_u64_simd(&communities, absent));
+            assert_simd3!(
+                false,
+                contains_u64_simd_at,
+                contains_u64_simd,
+                (&communities, absent)
+            );
         }
     }
 }

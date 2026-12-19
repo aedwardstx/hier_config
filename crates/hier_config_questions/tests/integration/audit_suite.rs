@@ -15,6 +15,15 @@ fn net_sel(cidr: &str) -> EndpointSelector {
     EndpointSelector::parse_network(cidr).expect("cidr")
 }
 
+fn eos(cfg: &str) -> hier_config_ir::NeutralDeviceConfig {
+    parse_device(Platform::AristaEos, cfg)
+}
+
+fn eos_snap<'a>(devs: impl IntoIterator<Item = (&'a str, &'a str)>) -> NetworkSnapshot {
+    devs.into_iter()
+        .fold(NetworkSnapshot::new(), |s, (n, c)| s.with_device(n, eos(c)))
+}
+
 fn reach_a_to_z_suite() -> NetworkAuditSuite {
     let net_a = net_sel("192.0.2.0/25");
     let net_z = net_sel("198.51.100.0/24");
@@ -74,9 +83,7 @@ interface Ethernet3
 ip route 192.0.2.0/25 192.0.2.129
 ";
 
-    NetworkSnapshot::new()
-        .with_device("r1", parse_device(Platform::AristaEos, &r1))
-        .with_device("r2", parse_device(Platform::AristaEos, r2))
+    eos_snap([("r1", r1.as_str()), ("r2", r2)])
         .with_host(host_v4("host-a", "eth0", "192.0.2.10/25", "192.0.2.1"))
         .with_host(host_v4(
             "host-z",
@@ -158,11 +165,11 @@ ip access-list PARTIAL
  deny tcp 192.0.2.0/24 198.51.100.0/24 eq 22
  permit ip 192.0.2.0/24 198.51.100.0/24
 ";
-    let snap = NetworkSnapshot::new().with_device("r1", parse_device(Platform::AristaEos, r1));
+    let snap = eos_snap([("r1", r1)]);
     let dp = Dataplane::from_snapshot(&snap);
 
-    let net_a = EndpointSelector::parse_network("192.0.2.0/24").expect("cidr");
-    let net_z = EndpointSelector::parse_network("198.51.100.0/24").expect("cidr");
+    let net_a = net_sel("192.0.2.0/24");
+    let net_z = net_sel("198.51.100.0/24");
     let tcp_only = HeaderConstraint::ipv4().with_ip_protocol(6);
 
     let report = NetworkAuditSuite::new()
@@ -190,8 +197,8 @@ ip access-list PARTIAL
 
 #[test]
 fn network_cannot_reach_passes_when_isolated_and_fails_with_counterexample_on_leak() {
-    let net_a = EndpointSelector::parse_network("192.0.2.0/25").expect("cidr");
-    let net_x = EndpointSelector::parse_network("203.0.113.0/24").expect("cidr");
+    let net_a = net_sel("192.0.2.0/25");
+    let net_x = net_sel("203.0.113.0/24");
 
     // ACL isolation passes
     let snap_isolated = build_reachability_snapshot(false, false);
@@ -219,8 +226,7 @@ interface Ethernet2
  vrf TENANT_X
  ip address 203.0.113.1/24
 ";
-    let snap_vrf = NetworkSnapshot::new()
-        .with_device("vrf-rtr", parse_device(Platform::AristaEos, vrf_router));
+    let snap_vrf = eos_snap([("vrf-rtr", vrf_router)]);
     let dp_vrf = Dataplane::from_snapshot(&snap_vrf);
     let rep_vrf = suite.evaluate(&snap_vrf, &dp_vrf);
     assert!(rep_vrf.all_passed(), "{rep_vrf}");
@@ -254,70 +260,25 @@ interface Ethernet2
 #[test]
 #[allow(clippy::too_many_lines)]
 fn bgp_ospf_l3_and_no_protocol_adjacency_assertions() {
-    let r1 = "\
-hostname r1
-interface Ethernet1
- no switchport
- ip address 192.0.2.1/30
- ip ospf area 0.0.0.0
-interface Ethernet2
- no switchport
- ip address 192.0.2.5/30
- ip ospf area 0.0.0.0
-interface Ethernet3
- no switchport
- ip address 192.0.2.9/30
- ip ospf area 0.0.0.0
-router ospf 1
- router-id 198.51.100.1
- passive-interface Ethernet3
-router bgp 65001
- router-id 198.51.100.1
- neighbor 192.0.2.2 remote-as 65002
- neighbor 192.0.2.6 remote-as 65999
-";
-
-    let r2 = "\
-hostname r2
-interface Ethernet1
- no switchport
- ip address 192.0.2.2/30
- ip ospf area 0.0.0.0
-router ospf 1
- router-id 198.51.100.2
-router bgp 65002
- router-id 198.51.100.2
- neighbor 192.0.2.1 remote-as 65001
-";
-
-    let r3 = "\
-hostname r3
-interface Ethernet1
- no switchport
- ip address 192.0.2.6/30
- ip ospf area 0.0.0.1
-router ospf 1
- router-id 198.51.100.3
-router bgp 65003
- router-id 198.51.100.3
- neighbor 192.0.2.5 remote-as 65001
-";
-
-    let r4 = "\
-hostname r4
-interface Ethernet1
- no switchport
- ip address 192.0.2.10/30
- ip ospf area 0.0.0.0
-router ospf 1
- router-id 198.51.100.4
-";
-
-    let snap = NetworkSnapshot::new()
-        .with_device("r1", parse_device(Platform::AristaEos, r1))
-        .with_device("r2", parse_device(Platform::AristaEos, r2))
-        .with_device("r3", parse_device(Platform::AristaEos, r3))
-        .with_device("r4", parse_device(Platform::AristaEos, r4));
+    let r1 = "hostname r1\ninterface Ethernet1\n no switchport\n ip address 192.0.2.1/30\n ip ospf area 0.0.0.0\ninterface Ethernet2\n no switchport\n ip address 192.0.2.5/30\n ip ospf area 0.0.0.0\ninterface Ethernet3\n no switchport\n ip address 192.0.2.9/30\n ip ospf area 0.0.0.0\nrouter ospf 1\n router-id 198.51.100.1\n passive-interface Ethernet3\nrouter bgp 65001\n router-id 198.51.100.1\n neighbor 192.0.2.2 remote-as 65002\n neighbor 192.0.2.6 remote-as 65999\n";
+    let mk_peer = |idx: u8, ip: &str, area: u8, bgp: Option<(u32, &str)>| {
+        let b = bgp
+            .map(|(asn, n)| {
+                format!(
+                    "router bgp {asn}\n router-id 198.51.100.{idx}\n neighbor {n} remote-as 65001\n"
+                )
+            })
+            .unwrap_or_default();
+        format!(
+            "hostname r{idx}\ninterface Ethernet1\n no switchport\n ip address {ip}\n ip ospf area 0.0.0.{area}\nrouter ospf 1\n router-id 198.51.100.{idx}\n{b}"
+        )
+    };
+    let (r2, r3, r4) = (
+        mk_peer(2, "192.0.2.2/30", 0, Some((65002, "192.0.2.1"))),
+        mk_peer(3, "192.0.2.6/30", 1, Some((65003, "192.0.2.5"))),
+        mk_peer(4, "192.0.2.10/30", 0, None),
+    );
+    let snap = eos_snap([("r1", r1), ("r2", &r2), ("r3", &r3), ("r4", &r4)]);
     let dp = Dataplane::from_snapshot(&snap);
 
     let report = NetworkAuditSuite::new()
@@ -627,43 +588,22 @@ fn build_isis_audit_snapshot() -> NetworkSnapshot {
     //     - Eth5 (198.51.100.17/30, L1-only) -> r6 (Eth1, Area 49.0001, L2-only): LEVEL_MISMATCH
     //     - Eth6 (198.51.100.21/30, passive) -> r7 (Eth1, Area 49.0001, L1/L2): PASSIVE
     //   r2 and r7 have no link/IS-IS adjacency -> missing
-    let r1 = "\
-hostname r1
-interface Ethernet1
- no switchport
- ip address 198.51.100.1/30
- isis enable CORE
-interface Ethernet2
- no switchport
- ip address 198.51.100.5/30
- isis enable CORE
- isis circuit-type level-1
-interface Ethernet3
- no switchport
- ip address 198.51.100.9/30
- isis enable CORE
- isis circuit-type level-2
-interface Ethernet4
- no switchport
- ip address 198.51.100.13/30
- isis enable CORE
- isis circuit-type level-1
-interface Ethernet5
- no switchport
- ip address 198.51.100.17/30
- isis enable CORE
- isis circuit-type level-1
-interface Ethernet6
- no switchport
- ip address 198.51.100.21/30
- isis enable CORE
- isis passive
-router isis CORE
- net 49.0001.0000.0000.0001.00
- is-type level-1-2
-";
+    let mut r1 = String::from("hostname r1\n");
+    for (idx, ip, extra) in [
+        (1, "198.51.100.1/30", ""),
+        (2, "198.51.100.5/30", " isis circuit-type level-1\n"),
+        (3, "198.51.100.9/30", " isis circuit-type level-2\n"),
+        (4, "198.51.100.13/30", " isis circuit-type level-1\n"),
+        (5, "198.51.100.17/30", " isis circuit-type level-1\n"),
+        (6, "198.51.100.21/30", " isis passive\n"),
+    ] {
+        r1.push_str(&format!(
+            "interface Ethernet{idx}\n no switchport\n ip address {ip}\n isis enable CORE\n{extra}"
+        ));
+    }
+    r1.push_str("router isis CORE\n net 49.0001.0000.0000.0001.00\n is-type level-1-2\n");
 
-    let mut snap = NetworkSnapshot::new().with_device("r1", parse_device(Platform::AristaEos, r1));
+    let mut snap = NetworkSnapshot::new().with_device("r1", eos(&r1));
     for (idx, ip, circuit, area, is_type) in [
         (2u8, "198.51.100.2/30", "", "0001", "level-1-2"),
         (

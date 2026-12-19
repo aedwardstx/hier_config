@@ -538,24 +538,6 @@ fn compute_next_isis_tables_filtered(
     ranked
 }
 
-/// Computes one Bellman-Ford / SPF relaxation step of per-`(node, vrf)` IS-IS L1/L2 tables.
-pub(crate) fn compute_next_isis_tables(
-    snapshot: &NetworkSnapshot,
-    adjacencies: &[IsisAdjacency],
-    packed_ribs: &BTreeMap<String, BTreeMap<String, PackedVrfRib>>,
-    route_arena: &RouteArena,
-    prev_isis: &IsisTables,
-) -> IsisTables {
-    compute_next_isis_tables_filtered(
-        snapshot,
-        adjacencies,
-        packed_ribs,
-        route_arena,
-        prev_isis,
-        None,
-    )
-}
-
 /// Incrementally advances `isis_tables` in place for dirty `(node, vrf)` pairs only,
 /// returning the set of `(node, vrf)` keys whose IS-IS table changed on this iteration.
 #[allow(clippy::too_many_arguments)]
@@ -569,45 +551,42 @@ pub(crate) fn step_isis_tables_dirty(
     prev_dirty_isis_vrfs: &FxHashSet<NodeVrfKey>,
     isis_tables: &mut IsisTables,
 ) -> FxHashSet<NodeVrfKey> {
-    if iter == 1 {
-        let next =
-            compute_next_isis_tables(snapshot, adjacencies, packed_ribs, route_arena, isis_tables);
-        return crate::eigrp_rip::diff_replace_full(isis_tables, next);
-    }
-
-    let dirty_keys = crate::eigrp_rip::collect_dirty_vrf_keys(
-        snapshot,
-        prev_dirty_rib_vrfs,
-        prev_dirty_isis_vrfs,
-        adjacencies,
-        |neutral, vrf| {
-            neutral
-                .routing
-                .isis_processes
-                .iter()
-                .any(|p| p.vrf == vrf && p.net_address.is_some() && p.has_redistribution())
-        },
-        |adj| {
-            (
-                adj.node.as_str(),
-                adj.remote_node.as_str(),
-                adj.vrf.as_str(),
+    crate::eigrp_rip::step_protocol_tables_dirty(
+        iter,
+        isis_tables,
+        || {
+            crate::eigrp_rip::collect_dirty_vrf_keys(
+                snapshot,
+                prev_dirty_rib_vrfs,
+                prev_dirty_isis_vrfs,
+                adjacencies,
+                |neutral, vrf| {
+                    neutral
+                        .routing
+                        .isis_processes
+                        .iter()
+                        .any(|p| p.vrf == vrf && p.net_address.is_some() && p.has_redistribution())
+                },
+                |adj| {
+                    (
+                        adj.node.as_str(),
+                        adj.remote_node.as_str(),
+                        adj.vrf.as_str(),
+                    )
+                },
             )
         },
-    );
-    if dirty_keys.is_empty() {
-        return FxHashSet::default();
-    }
-
-    let ranked = compute_next_isis_tables_filtered(
-        snapshot,
-        adjacencies,
-        packed_ribs,
-        route_arena,
-        isis_tables,
-        Some(&dirty_keys),
-    );
-    crate::eigrp_rip::diff_replace_dirty(isis_tables, dirty_keys, ranked)
+        |prev, filter| {
+            compute_next_isis_tables_filtered(
+                snapshot,
+                adjacencies,
+                packed_ribs,
+                route_arena,
+                prev,
+                filter,
+            )
+        },
+    )
 }
 
 fn seed_local_isis_routes(

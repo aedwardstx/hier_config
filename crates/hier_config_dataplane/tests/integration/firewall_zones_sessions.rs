@@ -18,26 +18,16 @@ use hier_config_ir::{
 use hier_config_topology::NetworkSnapshot;
 
 use crate::common::{
-    add_zones, assert_trace_disp, bdd_dst_v4, bdd_src_v4, flow_with, from_model, host_v4,
-    icmp_flow_v4 as icmp_echo, ip_pfx, make_iface, model_with_ifaces, parse_device,
-    render_platform, tcp_flow_v4 as tcp_flow, v6_addr,
+    add_zones, assert_empty_residual, assert_neutral_roundtrip, assert_trace_disp, bdd_dst_v4,
+    bdd_src_v4, flow_with, from_model, host_v4, icmp_flow_v4 as icmp_echo, ip_pfx, make_iface,
+    model_with_ifaces, parse_device, render_platform, tcp_flow_v4 as tcp_flow, v4a, v6_addr,
 };
 
-/// Builds a 3-node topology:
-/// `client` (192.0.2.10/24) <-> `fw` (port1: 192.0.2.1/24 [trust], port2: 198.51.100.1/24 [untrust]) <-> `server` (198.51.100.10/24)
 fn build_firewall_snapshot(fw_model: NeutralConfig) -> NetworkSnapshot {
     NetworkSnapshot::new()
         .with_device("fw", from_model(fw_model))
-        .with_host(host_v4(
-            "client",
-            "192.0.2.10/24",
-            Ipv4Addr::new(192, 0, 2, 1),
-        ))
-        .with_host(host_v4(
-            "server",
-            "198.51.100.10/24",
-            Ipv4Addr::new(198, 51, 100, 1),
-        ))
+        .with_host(host_v4("client", "192.0.2.10/24", v4a(192, 0, 2, 1)))
+        .with_host(host_v4("server", "198.51.100.10/24", v4a(198, 51, 100, 1)))
 }
 
 fn base_two_zone_fw_model() -> NeutralConfig {
@@ -89,13 +79,8 @@ fn zone_count(ir: &NeutralDeviceConfig) -> usize {
 
 fn roundtrip_fw(platform: Platform, raw: &str) -> NeutralDeviceConfig {
     let ir = parse_device(platform, raw);
-    assert!(
-        ir.residual.is_empty(),
-        "expected zero residual lines for {platform:?}, got: {:?}",
-        ir.residual.tree.lines(ir.residual.tree.root, false)
-    );
-    let re_lowered = parse_device(platform, &render_platform(&ir, platform));
-    assert_eq!(re_lowered.neutral, ir.neutral);
+    assert_empty_residual(&ir, &format!("{platform:?}"));
+    assert_neutral_roundtrip(&ir, platform);
     ir
 }
 
@@ -425,24 +410,33 @@ end
     assert_eq!(fgt_ir.neutral.zone_policies()[1].action, AclAction::Deny);
     assert!(fgt_ir.neutral.zone_policies()[1].log);
 
-    fgt_ir.neutral.security_mut().zone_policies.push(Arc::new(
+    let rule = [
+        IpProtocol::Tcp,
+        IpProtocol::Udp,
+        IpProtocol::Icmp,
+        IpProtocol::Icmpv6,
+        IpProtocol::Igmp,
+        IpProtocol::Gre,
+        IpProtocol::Esp,
+        IpProtocol::Ah,
+        IpProtocol::Ospf,
+        IpProtocol::Number(132),
+    ]
+    .into_iter()
+    .fold(
         ZonePolicyRule::new("proto-ports", AclAction::Permit)
             .with_src_zone("dmz")
             .with_dst_zone("port1")
-            .with_ip_protocol(IpProtocol::Tcp)
-            .with_ip_protocol(IpProtocol::Udp)
-            .with_ip_protocol(IpProtocol::Icmp)
-            .with_ip_protocol(IpProtocol::Icmpv6)
-            .with_ip_protocol(IpProtocol::Igmp)
-            .with_ip_protocol(IpProtocol::Gre)
-            .with_ip_protocol(IpProtocol::Esp)
-            .with_ip_protocol(IpProtocol::Ah)
-            .with_ip_protocol(IpProtocol::Ospf)
-            .with_ip_protocol(IpProtocol::Number(132))
             .with_dst_port(PortRange::single(80))
             .with_dst_port(PortRange::single(53))
             .with_dst_port(PortRange::new(8000, 8080).expect("range")),
-    ));
+        ZonePolicyRule::with_ip_protocol,
+    );
+    fgt_ir
+        .neutral
+        .security_mut()
+        .zone_policies
+        .push(Arc::new(rule));
     let rendered = render_platform(&from_model(fgt_ir.neutral), Platform::FortinetFortios);
     assert!(rendered.lines().count() > 5);
 }

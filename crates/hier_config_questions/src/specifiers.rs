@@ -124,49 +124,35 @@ impl<'a> SpecifierParser<'a> {
         }
     }
 
-    fn parse_union(&mut self) -> Result<SpecifierExpr, QuestionError> {
-        let mut lhs = self.parse_difference()?;
+    fn parse_left_assoc(
+        &mut self,
+        op: u8,
+        next: fn(&mut Self) -> Result<SpecifierExpr, QuestionError>,
+        combine: fn(Box<SpecifierExpr>, Box<SpecifierExpr>) -> SpecifierExpr,
+    ) -> Result<SpecifierExpr, QuestionError> {
+        let mut lhs = next(self)?;
         loop {
             self.skip_ws();
-            if self.peek() == Some(b',') {
+            if self.peek() == Some(op) {
                 self.pos += 1;
-                let rhs = self.parse_difference()?;
-                lhs = SpecifierExpr::Union(Box::new(lhs), Box::new(rhs));
+                lhs = combine(Box::new(lhs), Box::new(next(self)?));
             } else {
                 break;
             }
         }
         Ok(lhs)
+    }
+
+    fn parse_union(&mut self) -> Result<SpecifierExpr, QuestionError> {
+        self.parse_left_assoc(b',', Self::parse_difference, SpecifierExpr::Union)
     }
 
     fn parse_difference(&mut self) -> Result<SpecifierExpr, QuestionError> {
-        let mut lhs = self.parse_intersection()?;
-        loop {
-            self.skip_ws();
-            if self.peek() == Some(b'\\') {
-                self.pos += 1;
-                let rhs = self.parse_intersection()?;
-                lhs = SpecifierExpr::Difference(Box::new(lhs), Box::new(rhs));
-            } else {
-                break;
-            }
-        }
-        Ok(lhs)
+        self.parse_left_assoc(b'\\', Self::parse_intersection, SpecifierExpr::Difference)
     }
 
     fn parse_intersection(&mut self) -> Result<SpecifierExpr, QuestionError> {
-        let mut lhs = self.parse_primary()?;
-        loop {
-            self.skip_ws();
-            if self.peek() == Some(b'&') {
-                self.pos += 1;
-                let rhs = self.parse_primary()?;
-                lhs = SpecifierExpr::Intersection(Box::new(lhs), Box::new(rhs));
-            } else {
-                break;
-            }
-        }
-        Ok(lhs)
+        self.parse_left_assoc(b'&', Self::parse_primary, SpecifierExpr::Intersection)
     }
 
     fn parse_primary(&mut self) -> Result<SpecifierExpr, QuestionError> {
@@ -1289,29 +1275,16 @@ trait IntervalInt: Copy + Ord {
     fn add_one(self) -> Self;
 }
 
-impl IntervalInt for u32 {
-    fn sat_add_one(self) -> Self {
-        self.saturating_add(1)
-    }
-    fn sub_one(self) -> Self {
-        self - 1
-    }
-    fn add_one(self) -> Self {
-        self + 1
-    }
+macro_rules! impl_interval_int {
+    ($($t:ty),*) => {$(
+        impl IntervalInt for $t {
+            fn sat_add_one(self) -> Self { self.saturating_add(1) }
+            fn sub_one(self) -> Self { self - 1 }
+            fn add_one(self) -> Self { self + 1 }
+        }
+    )*};
 }
-
-impl IntervalInt for u128 {
-    fn sat_add_one(self) -> Self {
-        self.saturating_add(1)
-    }
-    fn sub_one(self) -> Self {
-        self - 1
-    }
-    fn add_one(self) -> Self {
-        self + 1
-    }
-}
+impl_interval_int!(u32, u128);
 
 fn merge_intervals<T: IntervalInt>(a: &[(T, T)], b: &[(T, T)]) -> Vec<(T, T)> {
     let mut all = Vec::with_capacity(a.len() + b.len());

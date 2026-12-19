@@ -16,7 +16,8 @@ use hier_config_ir::{
     LoadBalancerPool, NeutralConfig, NeutralDeviceConfig, NeutralInterface, NeutralVlan,
     NeutralVrf, OspfArea, OspfNetwork, OspfProcess, PoolMember, PrefixList, PrefixListEntry,
     RoutePolicy, RoutePolicyAction, RoutePolicyStatement, SecretValue, SnatMode, SnmpCommunity,
-    StpConfig, StpMode, SwitchportMode, TunnelConfig, VirtualServer, VxlanVniConfig,
+    StpConfig, StpMode, StructureId, StructureKind, StructureRef, SwitchportMode, TunnelConfig,
+    VirtualServer, VxlanVniConfig,
 };
 use hier_config_questions::{
     A10VirtualServerConfigurationQuestion, AaaAuthenticationLoginQuestion, AnswerValue,
@@ -42,6 +43,67 @@ use crate::common::{
     row_bool, row_str, row_u64, v4, v6_str as v6,
 };
 
+fn svec(xs: &[&str]) -> Vec<String> {
+    xs.iter().map(|s| (*s).to_string()).collect()
+}
+
+fn device_cfg(hostname: &str, role: DeviceRole, ip_fwd: bool, stp: StpMode) -> NeutralConfig {
+    let mut cfg = NeutralConfig::new();
+    cfg.system.hostname = Some(hostname.to_string());
+    cfg.system.device_role = Some(role);
+    cfg.system.ip_forwarding = Some(ip_fwd);
+    cfg.switching_mut().stp = Some(StpConfig::new(stp));
+    cfg
+}
+
+fn add_mtu_v4<'a>(
+    cfg: &'a mut NeutralConfig,
+    name: &str,
+    mtu: Option<u32>,
+    pfx: hier_config_ir::Ipv4Prefix,
+) -> &'a mut NeutralInterface {
+    let mut iface = NeutralInterface::new(name);
+    iface.mtu = mtu;
+    iface.l3_mut().ipv4_addresses.push(pfx);
+    cfg.interfaces.entry(name.to_string()).or_insert(iface)
+}
+
+fn add_aaa(cfg: &mut NeutralConfig, list: &str, methods: &[&str], line: &str) {
+    cfg.management_mut()
+        .aaa
+        .login_lists
+        .push(AaaLoginMethodList {
+            list_name: list.to_string(),
+            methods: svec(methods),
+            source_line: Some(line.to_string()),
+        });
+}
+
+fn add_snmp(cfg: &mut NeutralConfig, comm: &str, mode: &str, filter: Option<&str>) {
+    cfg.management_mut()
+        .observability
+        .snmp
+        .communities
+        .push(SnmpCommunity {
+            community: SecretValue::new(comm),
+            access_mode: mode.to_string(),
+            client_filter: filter.map(str::to_string),
+        });
+}
+
+fn pl_corp() -> PrefixList {
+    PrefixList {
+        name: "PL_CORP".to_string(),
+        entries: vec![PrefixListEntry {
+            sequence: Some(10),
+            action: AclAction::Permit,
+            prefix: IpPrefix::V4(v4(198, 51, 100, 0, 24)),
+            min_prefix_len: None,
+            max_prefix_len: Some(28),
+        }],
+    }
+}
+
 fn tunnel_iface(
     name: &str,
     src: Option<&str>,
@@ -63,86 +125,85 @@ fn tunnel_iface(
 #[allow(clippy::too_many_lines)]
 fn build_rich_snapshot() -> NetworkSnapshot {
     // Device 1: edge-r1 (router, Cisco IOS, has BGP, OSPF, ACLs, VLANs, L3 VNI, VIP, residual AAA/SNMP)
-    let mut r1 = NeutralConfig::new();
-    r1.system.hostname = Some("edge-r1".to_string());
-    r1.system.device_role = Some(DeviceRole::Router);
-    r1.system.ip_forwarding = Some(true);
-    r1.switching_mut().stp = Some(StpConfig::new(StpMode::RapidPvst));
+    let mut r1 = device_cfg("edge-r1", DeviceRole::Router, true, StpMode::RapidPvst);
     r1.vrfs.insert(
-        "BLUE".to_string(),
+        "BLUE".into(),
         NeutralVrf {
-            name: "BLUE".to_string(),
-            route_distinguisher: Some("65001:100".to_string()),
+            name: "BLUE".into(),
+            route_distinguisher: Some("65001:100".into()),
             ..NeutralVrf::default()
         },
     );
     let mut vlan10 = NeutralVlan::new(10);
-    vlan10.name = Some("USERS".to_string());
+    vlan10.name = Some("USERS".into());
     r1.switching_mut().vlans.insert(10, vlan10);
 
-    let mut gi0 = NeutralInterface::new("GigabitEthernet0/0");
-    gi0.mtu = Some(1500);
-    gi0.l3_mut().ipv4_addresses.push(v4(192, 0, 2, 1, 30));
+    let gi0 = add_mtu_v4(
+        &mut r1,
+        "GigabitEthernet0/0",
+        Some(1500),
+        v4(192, 0, 2, 1, 30),
+    );
     gi0.l3_mut().ipv6_addresses.push(v6("2001:db8:1::1/64"));
-    gi0.security_mut().ingress_ipv4_acl = Some("EDGE_IN".to_string());
-    gi0.security_mut().egress_ipv4_acl = Some("EDGE_OUT".to_string());
-    gi0.security_mut().ingress_ipv6_acl = Some("EDGE_V6_IN".to_string());
-    r1.interfaces.insert("GigabitEthernet0/0".to_string(), gi0);
+    let sec = gi0.security_mut();
+    (
+        sec.ingress_ipv4_acl,
+        sec.egress_ipv4_acl,
+        sec.ingress_ipv6_acl,
+    ) = (
+        Some("EDGE_IN".into()),
+        Some("EDGE_OUT".into()),
+        Some("EDGE_V6_IN".into()),
+    );
 
-    let mut gi1 = NeutralInterface::new("GigabitEthernet0/1");
-    gi1.l3_mut().vrf = Some("BLUE".to_string());
-    gi1.mtu = Some(9000);
-    gi1.l3_mut().ipv4_addresses.push(v4(198, 51, 100, 1, 24));
+    let gi1 = add_mtu_v4(
+        &mut r1,
+        "GigabitEthernet0/1",
+        Some(9000),
+        v4(198, 51, 100, 1, 24),
+    );
+    gi1.l3_mut().vrf = Some("BLUE".into());
     gi1.l2_mut().mode = Some(SwitchportMode::Access);
     gi1.l2_mut().access_vlan = Some(10);
-    r1.interfaces.insert("GigabitEthernet0/1".to_string(), gi1);
 
-    let mut lo0 = NeutralInterface::new("Loopback0");
-    lo0.l3_mut().ipv4_addresses.push(v4(203, 0, 113, 1, 32));
-    r1.interfaces.insert("Loopback0".to_string(), lo0);
-
-    let mut svi10 = NeutralInterface::new("Vlan10");
-    svi10
-        .l3_mut()
-        .ipv4_addresses
-        .push(v4(198, 51, 100, 254, 24));
-    r1.interfaces.insert("Vlan10".to_string(), svi10);
+    add_mtu_v4(&mut r1, "Loopback0", None, v4(203, 0, 113, 1, 32));
+    add_mtu_v4(&mut r1, "Vlan10", None, v4(198, 51, 100, 254, 24));
 
     // L2 VNI for VLAN 10 and L3 VNI for VRF BLUE
     let mut l2_vni = VxlanVniConfig::l2(10010, 10);
-    l2_vni.source_interface = Some("Loopback0".to_string());
+    l2_vni.source_interface = Some("Loopback0".into());
     r1.overlays_mut().vxlan_vnis.insert(10010, l2_vni);
 
     let mut l3_vni = VxlanVniConfig::l3(50100, "BLUE");
-    l3_vni.source_interface = Some("Loopback0".to_string());
-    l3_vni.route_distinguisher = Some("65001:50100".to_string());
-    l3_vni.import_rts.insert("65001:50100".to_string());
-    l3_vni.export_rts.insert("65001:50100".to_string());
+    l3_vni.source_interface = Some("Loopback0".into());
+    l3_vni.route_distinguisher = Some("65001:50100".into());
+    l3_vni.import_rts.insert("65001:50100".into());
+    l3_vni.export_rts.insert("65001:50100".into());
     r1.overlays_mut().vxlan_vnis.insert(50100, l3_vni);
 
     // ACLs, prefix-list, route-policy
-    let acl_in = IpAccessList {
-        name: "EDGE_IN".to_string(),
-        lines: vec![AclLine {
-            sequence: Some(10),
-            src_prefix: Some(v4(192, 0, 2, 0, 24)),
-            ..ipv4_line(AclAction::Permit, IpProtocol::Tcp)
-        }],
-    };
-    r1.security_mut()
-        .ipv4_acls
-        .insert("EDGE_IN".to_string(), acl_in);
     r1.security_mut().ipv4_acls.insert(
-        "EDGE_OUT".to_string(),
+        "EDGE_IN".into(),
         IpAccessList {
-            name: "EDGE_OUT".to_string(),
+            name: "EDGE_IN".into(),
+            lines: vec![AclLine {
+                sequence: Some(10),
+                src_prefix: Some(v4(192, 0, 2, 0, 24)),
+                ..ipv4_line(AclAction::Permit, IpProtocol::Tcp)
+            }],
+        },
+    );
+    r1.security_mut().ipv4_acls.insert(
+        "EDGE_OUT".into(),
+        IpAccessList {
+            name: "EDGE_OUT".into(),
             lines: Vec::new(),
         },
     );
     r1.security_mut().ipv6_acls.insert(
-        "EDGE_V6_IN".to_string(),
+        "EDGE_V6_IN".into(),
         Ipv6AccessList {
-            name: "EDGE_V6_IN".to_string(),
+            name: "EDGE_V6_IN".into(),
             lines: vec![Ipv6AclLine {
                 sequence: Some(10),
                 src_prefix: Some(v6("2001:db8::/32")),
@@ -150,23 +211,13 @@ fn build_rich_snapshot() -> NetworkSnapshot {
             }],
         },
     );
-    r1.policy_mut().prefix_lists.insert(
-        "PL_CORP".to_string(),
-        PrefixList {
-            name: "PL_CORP".to_string(),
-            entries: vec![PrefixListEntry {
-                sequence: Some(10),
-                action: AclAction::Permit,
-                prefix: IpPrefix::V4(v4(198, 51, 100, 0, 24)),
-                min_prefix_len: None,
-                max_prefix_len: Some(28),
-            }],
-        },
-    );
+    r1.policy_mut()
+        .prefix_lists
+        .insert("PL_CORP".into(), pl_corp());
     r1.policy_mut().route_policies.insert(
-        "RM_EXPORT".to_string(),
+        "RM_EXPORT".into(),
         RoutePolicy {
-            name: "RM_EXPORT".to_string(),
+            name: "RM_EXPORT".into(),
             statements: vec![RoutePolicyStatement::new(RoutePolicyAction::Permit)],
         },
     );
@@ -185,12 +236,12 @@ fn build_rich_snapshot() -> NetworkSnapshot {
     bgp1.networks.push(IpPrefix::V4(v4(198, 51, 100, 0, 24)));
     bgp1.dynamic_peer_ranges.push(BgpDynamicPeerRange {
         listen_range: IpPrefix::V4(v4(192, 0, 2, 0, 28)),
-        peer_group: "EDGE_PEERS".to_string(),
+        peer_group: "EDGE_PEERS".into(),
     });
     let mut nbr1 = BgpNeighbor::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 2)));
     nbr1.remote_as = Some(65002);
-    nbr1.import_policy = Some("RM_IN".to_string());
-    nbr1.export_policy = Some("RM_EXPORT".to_string());
+    nbr1.import_policy = Some("RM_IN".into());
+    nbr1.export_policy = Some("RM_EXPORT".into());
     nbr1.next_hop_self = true;
     nbr1.send_community = true;
     nbr1.password = Some(SecretValue::new("bgp-secret-key"));
@@ -220,76 +271,48 @@ fn build_rich_snapshot() -> NetworkSnapshot {
         prefix: v4(192, 0, 2, 0, 30),
         area: 0,
     });
-    ospf1.interface_areas.insert("Loopback0".to_string(), 10);
-    ospf1.passive_interfaces.insert("Loopback0".to_string());
+    ospf1.interface_areas.insert("Loopback0".into(), 10);
+    ospf1.passive_interfaces.insert("Loopback0".into());
     ospf1
         .interface_costs
-        .insert("GigabitEthernet0/0".to_string(), 20);
+        .insert("GigabitEthernet0/0".into(), 20);
     ospf1.redistribute_connected = true;
     r1.routing.ospf_processes.push(ospf1);
 
     // Load balancer VIP + pool on r1
     let mut pool = LoadBalancerPool::new("web-pool");
     pool.algorithm = LbAlgorithm::LeastConnections;
-    pool.health_monitor = Some("https".to_string());
+    pool.health_monitor = Some("https".into());
     pool.members.push(PoolMember::new(
         IpAddr::V4(Ipv4Addr::new(198, 51, 100, 10)),
         8443,
     ));
-    r1.services_mut()
-        .lb_pools
-        .insert("web-pool".to_string(), pool);
+    r1.services_mut().lb_pools.insert("web-pool".into(), pool);
 
     let mut vs = VirtualServer::new(
         "web-vip",
         IpAddr::V4(Ipv4Addr::new(203, 0, 113, 50)),
         "web-pool",
     );
-    vs.vip_port = Some(443);
-    vs.protocol = Some(6);
-    vs.snat = SnatMode::Automap;
+    (vs.vip_port, vs.protocol, vs.snat) = (Some(443), Some(6), SnatMode::Automap);
     r1.services_mut()
         .virtual_servers
-        .insert("web-vip".to_string(), vs);
+        .insert("web-vip".into(), vs);
 
-    r1.management_mut()
-        .aaa
-        .login_lists
-        .push(AaaLoginMethodList {
-            list_name: "default".to_string(),
-            methods: vec![
-                "group".to_string(),
-                "tacacs+".to_string(),
-                "local".to_string(),
-            ],
-            source_line: Some("aaa authentication login default group tacacs+ local".to_string()),
-        });
-    r1.management_mut()
-        .aaa
-        .login_lists
-        .push(AaaLoginMethodList {
-            list_name: "CONSOLE".to_string(),
-            methods: vec!["none".to_string()],
-            source_line: Some("aaa authentication login CONSOLE none".to_string()),
-        });
-    r1.management_mut()
-        .observability
-        .snmp
-        .communities
-        .push(SnmpCommunity {
-            community: SecretValue::new("public"),
-            access_mode: "ro".to_string(),
-            client_filter: Some("10".to_string()),
-        });
-    r1.management_mut()
-        .observability
-        .snmp
-        .communities
-        .push(SnmpCommunity {
-            community: SecretValue::new("private"),
-            access_mode: "rw".to_string(),
-            client_filter: None,
-        });
+    add_aaa(
+        &mut r1,
+        "default",
+        &["group", "tacacs+", "local"],
+        "aaa authentication login default group tacacs+ local",
+    );
+    add_aaa(
+        &mut r1,
+        "CONSOLE",
+        &["none"],
+        "aaa authentication login CONSOLE none",
+    );
+    add_snmp(&mut r1, "public", "ro", Some("10"));
+    add_snmp(&mut r1, "private", "rw", None);
     let r1_residual = residual_from_lines(
         Platform::CiscoIos,
         &[
@@ -301,45 +324,24 @@ fn build_rich_snapshot() -> NetworkSnapshot {
     );
 
     // Device 2: edge-r2 (router, Arista EOS, peer of edge-r1)
-    let mut r2 = NeutralConfig::new();
-    r2.system.hostname = Some("edge-r2".to_string());
-    r2.system.device_role = Some(DeviceRole::Router);
-    r2.system.ip_forwarding = Some(true);
-    r2.switching_mut().stp = Some(StpConfig::new(StpMode::RapidPvst));
-
-    let mut r2_gi0 = NeutralInterface::new("GigabitEthernet0/0");
-    r2_gi0.mtu = Some(1500);
-    r2_gi0.l3_mut().ipv4_addresses.push(v4(192, 0, 2, 2, 30));
-    r2.interfaces
-        .insert("GigabitEthernet0/0".to_string(), r2_gi0);
-
-    let mut r2_eth1 = NeutralInterface::new("Ethernet1");
-    r2_eth1.mtu = Some(1400);
-    r2_eth1.enabled = Some(false);
-    r2_eth1.l3_mut().ipv4_addresses.push(v4(203, 0, 113, 2, 30));
-    r2.interfaces.insert("Ethernet1".to_string(), r2_eth1);
-
-    // Same-name ACL (DIFFERENT from r1) and same-name PrefixList (IDENTICAL to r1)
+    let mut r2 = device_cfg("edge-r2", DeviceRole::Router, true, StpMode::RapidPvst);
+    add_mtu_v4(
+        &mut r2,
+        "GigabitEthernet0/0",
+        Some(1500),
+        v4(192, 0, 2, 2, 30),
+    );
+    add_mtu_v4(&mut r2, "Ethernet1", Some(1400), v4(203, 0, 113, 2, 30)).enabled = Some(false);
     r2.security_mut().ipv4_acls.insert(
-        "EDGE_IN".to_string(),
+        "EDGE_IN".into(),
         IpAccessList {
-            name: "EDGE_IN".to_string(),
+            name: "EDGE_IN".into(),
             lines: Vec::new(),
         },
     );
-    r2.policy_mut().prefix_lists.insert(
-        "PL_CORP".to_string(),
-        PrefixList {
-            name: "PL_CORP".to_string(),
-            entries: vec![PrefixListEntry {
-                sequence: Some(10),
-                action: AclAction::Permit,
-                prefix: IpPrefix::V4(v4(198, 51, 100, 0, 24)),
-                min_prefix_len: None,
-                max_prefix_len: Some(28),
-            }],
-        },
-    );
+    r2.policy_mut()
+        .prefix_lists
+        .insert("PL_CORP".into(), pl_corp());
 
     // Reciprocal BGP on r2
     let mut bgp2 = BgpProcess::new(65002);
@@ -349,42 +351,20 @@ fn build_rich_snapshot() -> NetworkSnapshot {
     nbr2.remote_as = Some(65001);
     nbr2.password = Some(SecretValue::new("bgp-secret-key"));
     bgp2.neighbors.insert(nbr2.peer_ip, nbr2);
-    // Second neighbor with missing remote-as (NOT_COMPATIBLE)
     let nbr_bad = BgpNeighbor::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 99)));
     bgp2.neighbors.insert(nbr_bad.peer_ip, nbr_bad);
     r2.routing.bgp_processes.push(bgp2);
 
     // Device 3: core-fw1 (firewall, Junos, outlier on ip_forwarding & stp_mode)
-    let mut fw1 = NeutralConfig::new();
-    fw1.system.hostname = Some("core-fw1".to_string());
-    fw1.system.device_role = Some(DeviceRole::Firewall);
-    fw1.system.ip_forwarding = Some(false);
-    fw1.switching_mut().stp = Some(StpConfig::new(StpMode::Mstp));
-    let mut fw_eth0 = NeutralInterface::new("ge-0/0/0");
-    fw_eth0.mtu = Some(1500);
-    fw_eth0
-        .l3_mut()
-        .ipv4_addresses
-        .push(v4(203, 0, 113, 10, 24));
-    fw1.interfaces.insert("ge-0/0/0".to_string(), fw_eth0);
-
-    fw1.management_mut()
-        .aaa
-        .login_lists
-        .push(AaaLoginMethodList {
-            list_name: "default".to_string(),
-            methods: vec!["tacplus".to_string(), "password".to_string()],
-            source_line: Some("system authentication-order [ tacplus password ]".to_string()),
-        });
-    fw1.management_mut()
-        .observability
-        .snmp
-        .communities
-        .push(SnmpCommunity {
-            community: SecretValue::new("corp-ro"),
-            access_mode: "ro".to_string(),
-            client_filter: Some("192.0.2.0/24".to_string()),
-        });
+    let mut fw1 = device_cfg("core-fw1", DeviceRole::Firewall, false, StpMode::Mstp);
+    add_mtu_v4(&mut fw1, "ge-0/0/0", Some(1500), v4(203, 0, 113, 10, 24));
+    add_aaa(
+        &mut fw1,
+        "default",
+        &["tacplus", "password"],
+        "system authentication-order [ tacplus password ]",
+    );
+    add_snmp(&mut fw1, "corp-ro", "ro", Some("192.0.2.0/24"));
     let fw1_residual = residual_from_lines(
         Platform::JuniperJunos,
         &[
@@ -394,19 +374,13 @@ fn build_rich_snapshot() -> NetworkSnapshot {
     );
 
     // Device 4: edge-r3 (router, identical cohort props to r1/r2)
-    let mut r3 = NeutralConfig::new();
-    r3.system.hostname = Some("edge-r3".to_string());
-    r3.system.device_role = Some(DeviceRole::Router);
-    r3.system.ip_forwarding = Some(true);
-    r3.switching_mut().stp = Some(StpConfig::new(StpMode::RapidPvst));
-    let mut r3_eth0 = NeutralInterface::new("GigabitEthernet0/0");
-    r3_eth0.mtu = Some(1500);
-    r3_eth0
-        .l3_mut()
-        .ipv4_addresses
-        .push(v4(203, 0, 113, 30, 30));
-    r3.interfaces
-        .insert("GigabitEthernet0/0".to_string(), r3_eth0);
+    let mut r3 = device_cfg("edge-r3", DeviceRole::Router, true, StpMode::RapidPvst);
+    add_mtu_v4(
+        &mut r3,
+        "GigabitEthernet0/0",
+        Some(1500),
+        v4(203, 0, 113, 30, 30),
+    );
 
     // Layer 1 edges (one active, one inactive due to r2 Ethernet1 down, one unknown endpoint)
     let l1 = Layer1Topology::new()
@@ -1022,70 +996,59 @@ fn specifier_edge_cases_and_set_algebra() {
     }
 
     // Wildcards & set operations across interfaces, locations, filters, and IPs
-    assert!(
-        !ResolveNodeSpecifierQuestion::new("*")
-            .execute(&snap)
-            .expect("*")
-            .is_empty()
-    );
-    assert!(
-        !ResolveNodeSpecifierQuestion::new("@enter(edge-r1[GigabitEthernet0/0])")
-            .execute(&snap)
-            .expect("@enter node")
-            .is_empty()
-    );
-    assert!(
-        !ResolveInterfaceSpecifierQuestion::new("* \\ (@role(firewall), edge-r3) & @role(router)")
-            .execute(&snap)
-            .expect("iface ops")
-            .is_empty()
-    );
-    assert!(
-        !ResolveInterfaceSpecifierQuestion::new("@enter(edge-r1[GigabitEthernet0/0])")
-            .execute(&snap)
-            .expect("iface @enter")
-            .is_empty()
-    );
+    for spec in ["*", "@enter(edge-r1[GigabitEthernet0/0])"] {
+        assert!(
+            !ResolveNodeSpecifierQuestion::new(spec)
+                .execute(&snap)
+                .expect(spec)
+                .is_empty()
+        );
+    }
+    for spec in [
+        "* \\ (@role(firewall), edge-r3) & @role(router)",
+        "@enter(edge-r1[GigabitEthernet0/0])",
+    ] {
+        assert!(
+            !ResolveInterfaceSpecifierQuestion::new(spec)
+                .execute(&snap)
+                .expect(spec)
+                .is_empty()
+        );
+    }
     assert!(
         ResolveInterfaceSpecifierQuestion::new("@in(edge-r1)")
             .execute(&snap)
             .is_err()
     );
-    assert!(
-        !ResolveLocationSpecifierQuestion::new(
-            "(edge-r1[GigabitEthernet0/0], edge-r2[GigabitEthernet0/0]) \\ edge-r2[GigabitEthernet0/0]",
-        )
-        .execute(&snap)
-        .expect("loc diff")
-        .is_empty()
-    );
-    assert!(
-        !ResolveLocationSpecifierQuestion::new("edge-r1 & edge-r1[Loopback0]")
-            .execute(&snap)
-            .expect("loc inter")
-            .is_empty()
-    );
+    for spec in [
+        "(edge-r1[GigabitEthernet0/0], edge-r2[GigabitEthernet0/0]) \\ edge-r2[GigabitEthernet0/0]",
+        "edge-r1 & edge-r1[Loopback0]",
+    ] {
+        assert!(
+            !ResolveLocationSpecifierQuestion::new(spec)
+                .execute(&snap)
+                .expect(spec)
+                .is_empty()
+        );
+    }
     assert!(
         !ResolveFilterSpecifierQuestion::new("* & (@role(router), @vrf(BLUE)) \\ edge-r2")
             .execute(&snap)
             .expect("filter ops")
             .is_empty()
     );
-
     // IPv4/IPv6 set algebra (union, intersection, difference, ranges)
-    let v4_ops = ResolveIpSpecifierQuestion::new(
+    for spec in [
         "(192.0.2.1-192.0.2.10 & 192.0.2.0/28) \\ 192.0.2.5, 198.51.100.1",
-    )
-    .execute(&snap)
-    .expect("v4 ops");
-    assert!(!v4_ops.is_empty());
-
-    let v6_ops = ResolveIpSpecifierQuestion::new(
         "(2001:db8::/126 & 2001:db8::1-2001:db8::3), 2001:db8:2::/64",
-    )
-    .execute(&snap)
-    .expect("v6 ops");
-    assert!(!v6_ops.is_empty());
+    ] {
+        assert!(
+            !ResolveIpSpecifierQuestion::new(spec)
+                .execute(&snap)
+                .expect(spec)
+                .is_empty()
+        );
+    }
 }
 
 #[test]
@@ -1096,17 +1059,17 @@ fn introspection_builder_filters_and_edge_branches() {
     // Add a device with trunk VLAN, NSSA OSPF area, undefined VRF, undefined LB pool,
     // UDP/ICMP/None VIPs, and Pool SNAT.
     let mut extra = NeutralConfig::new();
-    extra.system.hostname = Some("extra-sw1".to_string());
+    extra.system.hostname = Some("extra-sw1".into());
     let mut v20 = NeutralVlan::new(20);
-    v20.name = Some("TRUNK_VLAN".to_string());
+    v20.name = Some("TRUNK_VLAN".into());
     extra.switching_mut().vlans.insert(20, v20);
 
     let mut trunk = NeutralInterface::new("Ethernet1");
-    trunk.l3_mut().vrf = Some("UNDEF_VRF".to_string());
+    trunk.l3_mut().vrf = Some("UNDEF_VRF".into());
     trunk.l2_mut().mode = Some(SwitchportMode::Trunk);
     trunk.l2_mut().native_vlan = Some(20);
     trunk.l2_mut().allowed_vlans.insert(20);
-    extra.interfaces.insert("Ethernet1".to_string(), trunk);
+    extra.interfaces.insert("Ethernet1".into(), trunk);
 
     let mut ospf = OspfProcess::new("2");
     ospf.passive_interface_default = true;
@@ -1120,50 +1083,26 @@ fn introspection_builder_filters_and_edge_branches() {
     );
     extra.routing.ospf_processes.push(ospf);
 
-    let mut vs_udp = VirtualServer::new(
-        "dns-vip",
-        IpAddr::V4(Ipv4Addr::new(203, 0, 113, 60)),
-        "missing-pool",
-    );
-    vs_udp.protocol = Some(17);
-    vs_udp.snat = SnatMode::Pool(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 61)));
-    extra
-        .services_mut()
-        .virtual_servers
-        .insert("dns-vip".to_string(), vs_udp);
+    for (name, ip, proto, snat) in [
+        (
+            "dns-vip",
+            60,
+            Some(17),
+            SnatMode::Pool(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 61))),
+        ),
+        ("icmp-vip", 62, Some(1), SnatMode::None),
+        ("any-vip", 63, None, SnatMode::None),
+    ] {
+        let mut vs = VirtualServer::new(
+            name,
+            IpAddr::V4(Ipv4Addr::new(203, 0, 113, ip)),
+            "missing-pool",
+        );
+        (vs.protocol, vs.snat) = (proto, snat);
+        extra.services_mut().virtual_servers.insert(name.into(), vs);
+    }
 
-    let mut vs_icmp = VirtualServer::new(
-        "icmp-vip",
-        IpAddr::V4(Ipv4Addr::new(203, 0, 113, 62)),
-        "missing-pool",
-    );
-    vs_icmp.protocol = Some(1);
-    extra
-        .services_mut()
-        .virtual_servers
-        .insert("icmp-vip".to_string(), vs_icmp);
-
-    let mut vs_any = VirtualServer::new(
-        "any-vip",
-        IpAddr::V4(Ipv4Addr::new(203, 0, 113, 63)),
-        "missing-pool",
-    );
-    vs_any.protocol = None;
-    extra
-        .services_mut()
-        .virtual_servers
-        .insert("any-vip".to_string(), vs_any);
-
-    extra
-        .management_mut()
-        .observability
-        .snmp
-        .communities
-        .push(SnmpCommunity {
-            community: SecretValue::new("rw-comm"),
-            access_mode: "rw".to_string(),
-            client_filter: Some("198.51.100.0/24".to_string()),
-        });
+    add_snmp(&mut extra, "rw-comm", "rw", Some("198.51.100.0/24"));
     let extra_res = residual_from_lines(
         Platform::JuniperJunos,
         &["snmp community rw-comm authorization read-write clients 198.51.100.0/24"],
@@ -1181,60 +1120,63 @@ fn introspection_builder_filters_and_edge_branches() {
     ] {
         assert_eq!(cmp.as_str(), sym);
         let _ = InterfaceMtuQuestion::new(1500, cmp)
-            .with_nodes(vec!["edge-r1".to_string()])
+            .with_nodes(svec(&["edge-r1"]))
             .execute(&snap);
     }
 
     // Warnings on extra-sw1: undefined_vrf + undefined_lb_pool + unmodeled_residual_line
-    let vcw = ViConversionWarningQuestion::new()
-        .with_nodes(vec!["extra-sw1".to_string()])
-        .execute(&snap);
-    assert!(vcw.len() >= 3);
+    assert!(
+        ViConversionWarningQuestion::new()
+            .with_nodes(svec(&["extra-sw1"]))
+            .execute(&snap)
+            .len()
+            >= 3
+    );
 
     // Builder filters across remaining questions
     assert_eq!(
         FileParseStatusQuestion::new()
-            .with_nodes(vec!["extra-sw1".to_string()])
+            .with_nodes(svec(&["extra-sw1"]))
             .execute(&snap)
             .len(),
         1
     );
     assert!(
         !InitIssuesQuestion::new()
-            .with_nodes(vec!["edge-r1".to_string()])
+            .with_nodes(svec(&["edge-r1"]))
             .execute(&snap)
             .is_empty()
     );
     assert_eq!(
         ViConversionStatusQuestion::new()
-            .with_nodes(vec!["extra-sw1".to_string()])
+            .with_nodes(svec(&["extra-sw1"]))
             .execute(&snap)
             .len(),
         1
     );
     assert_eq!(
         SwitchedVlanPropertiesQuestion::new()
-            .with_nodes(vec!["extra-sw1".to_string()])
+            .with_nodes(svec(&["extra-sw1"]))
             .execute(&snap)
             .len(),
         1
     );
     assert_eq!(
         OspfAreaConfigurationQuestion::new()
-            .with_nodes(vec!["extra-sw1".to_string()])
+            .with_nodes(svec(&["extra-sw1"]))
             .execute(&snap)
             .len(),
         1
     );
     assert!(
         !BgpSessionStatusQuestion::new()
-            .with_status(vec!["ESTABLISHED".to_string()])
+            .with_status(svec(&["ESTABLISHED"]))
             .execute(&dp)
             .is_empty()
     );
     assert_eq!(
         A10VirtualServerConfigurationQuestion::new()
-            .with_nodes(vec!["extra-sw1".to_string()])
+            .with_nodes(svec(&["extra-sw1"]))
             .with_vips(vec![IpAddr::V4(Ipv4Addr::new(203, 0, 113, 60))])
             .execute(&dp)
             .len(),
@@ -1242,24 +1184,24 @@ fn introspection_builder_filters_and_edge_branches() {
     );
     assert_eq!(
         SnmpCommunityClientsQuestion::new()
-            .with_nodes(vec!["extra-sw1".to_string()])
-            .with_communities(vec!["rw-comm".to_string()])
+            .with_nodes(svec(&["extra-sw1"]))
+            .with_communities(svec(&["rw-comm"]))
             .execute(&snap)
             .len(),
         1
     );
     assert_eq!(
         UserProvidedLayer1EdgesQuestion::new()
-            .with_nodes(vec!["edge-r3".to_string()])
+            .with_nodes(svec(&["edge-r3"]))
             .execute(&snap)
             .len(),
         1
     );
     assert_eq!(
         CompareSameNameQuestion::new()
-            .with_nodes(vec!["edge-r1".to_string(), "edge-r2".to_string()])
-            .with_structure_types(vec!["ipv4_acl".to_string()])
-            .with_names(vec!["EDGE_IN".to_string()])
+            .with_nodes(svec(&["edge-r1", "edge-r2"]))
+            .with_structure_types(svec(&["ipv4_acl"]))
+            .with_names(svec(&["EDGE_IN"]))
             .execute(&snap)
             .len(),
         1
@@ -1269,39 +1211,16 @@ fn introspection_builder_filters_and_edge_branches() {
 #[test]
 fn ipsec_session_status_shutdown_and_non_ipsec_remote() {
     let mut a = NeutralConfig::new();
-    a.interfaces.insert(
-        "Tunnel0".into(),
-        tunnel_iface("Tunnel0", None, None, Some("P1"), None),
-    );
-    let mut t_down = tunnel_iface(
-        "Tunnel1",
-        Some("192.0.2.10"),
-        Some("192.0.2.11"),
-        Some("P1"),
-        None,
-    );
-    t_down.enabled = Some(false);
-    a.interfaces.insert("Tunnel1".into(), t_down);
-    a.interfaces.insert(
-        "Tunnel2".into(),
-        tunnel_iface(
-            "Tunnel2",
-            Some("192.0.2.12"),
-            Some("192.0.2.13"),
-            Some("P1"),
-            None,
-        ),
-    );
-    a.interfaces.insert(
-        "Tunnel3".into(),
-        tunnel_iface(
-            "Tunnel3",
-            Some("192.0.2.14"),
-            Some("192.0.2.15"),
-            Some("P1"),
-            None,
-        ),
-    );
+    for (name, src, dst, enabled) in [
+        ("Tunnel0", None, None, true),
+        ("Tunnel1", Some("192.0.2.10"), Some("192.0.2.11"), false),
+        ("Tunnel2", Some("192.0.2.12"), Some("192.0.2.13"), true),
+        ("Tunnel3", Some("192.0.2.14"), Some("192.0.2.15"), true),
+    ] {
+        let mut t = tunnel_iface(name, src, dst, Some("P1"), None);
+        t.enabled = Some(enabled);
+        a.interfaces.insert(name.into(), t);
+    }
 
     let mut b = NeutralConfig::new();
     let mut b_down = tunnel_iface(
@@ -1325,19 +1244,20 @@ fn ipsec_session_status_shutdown_and_non_ipsec_remote() {
     }
     b.interfaces.insert("Tunnel3".into(), b_gre);
 
-    let snap = NetworkSnapshot::new()
-        .with_device("a", NeutralDeviceConfig::from_model(a))
-        .with_device("b", NeutralDeviceConfig::from_model(b));
-    let dp = Dataplane::from_snapshot(&snap);
-
-    let all = IpsecSessionStatusQuestion::new()
-        .with_nodes(vec!["a".to_string()])
-        .execute(&dp);
-    assert_eq!(all.len(), 4);
-
-    let phase2_only = IpsecSessionStatusQuestion::new()
-        .with_nodes(vec!["a".to_string()])
-        .with_status(vec!["IPSEC_PHASE2_FAILED".to_string()])
-        .execute(&dp);
-    assert_eq!(phase2_only.len(), 2);
+    let (_, dp) = dp_from_models([("a", a), ("b", b)]);
+    assert_eq!(
+        IpsecSessionStatusQuestion::new()
+            .with_nodes(svec(&["a"]))
+            .execute(&dp)
+            .len(),
+        4
+    );
+    assert_eq!(
+        IpsecSessionStatusQuestion::new()
+            .with_nodes(svec(&["a"]))
+            .with_status(svec(&["IPSEC_PHASE2_FAILED"]))
+            .execute(&dp)
+            .len(),
+        2
+    );
 }

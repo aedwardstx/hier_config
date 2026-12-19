@@ -9,14 +9,10 @@
 
 use crate::layer1::canonicalize_interface_name;
 use crate::layer2::parse_svi_vlan;
-use crate::snapshot::{NetworkSnapshot, NodeInterface};
+use crate::snapshot::{NetworkSnapshot, NodeInterface, default_true};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
-
-const fn default_true() -> bool {
-    true
-}
 
 /// Canonical LLDP/CDP neighbor observation reported by a network device.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -159,9 +155,7 @@ impl OperationalFactBundle {
     /// Parses a canonical [`OperationalFactBundle`] from JSON.
     ///
     /// # Errors
-    ///
-    /// Returns [`serde_json::Error`] if `json` is malformed or does not match
-    /// the [`OperationalFactBundle`] schema.
+    /// Returns [`serde_json::Error`] if `json` is malformed or invalid.
     pub fn from_json(json: &str) -> Result<Self, serde_json::Error> {
         serde_json::from_str(json)
     }
@@ -169,7 +163,6 @@ impl OperationalFactBundle {
     /// Serializes this [`OperationalFactBundle`] to compact canonical JSON.
     ///
     /// # Errors
-    ///
     /// Returns [`serde_json::Error`] if serialization fails.
     pub fn to_json(&self) -> Result<String, serde_json::Error> {
         serde_json::to_string(self)
@@ -178,7 +171,6 @@ impl OperationalFactBundle {
     /// Serializes this [`OperationalFactBundle`] to pretty-printed canonical JSON.
     ///
     /// # Errors
-    ///
     /// Returns [`serde_json::Error`] if serialization fails.
     pub fn to_json_pretty(&self) -> Result<String, serde_json::Error> {
         serde_json::to_string_pretty(self)
@@ -201,9 +193,7 @@ pub struct FactBundleReport {
     pub endpoint_locations: Vec<EndpointLocation>,
 }
 
-/// Normalizes a MAC address string (`aa:bb:cc:dd:ee:ff`, `AA-BB-CC-DD-EE-FF`,
-/// `aabb.ccdd.eeff`, etc.) into lowercase colon-separated `xx:xx:xx:xx:xx:xx`
-/// form. Non-standard strings fall back to trimmed lowercase.
+/// Normalizes a MAC address into lowercase colon-separated `xx:xx:xx:xx:xx:xx` form.
 #[must_use]
 pub fn canonicalize_mac_address(mac: &str) -> String {
     let trimmed = mac.trim();
@@ -213,15 +203,10 @@ pub fn canonicalize_mac_address(mac: &str) -> String {
         .map(|c| c.to_ascii_lowercase())
         .collect();
     if hex.len() == 12 && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
-        format!(
-            "{}:{}:{}:{}:{}:{}",
-            &hex[0..2],
-            &hex[2..4],
-            &hex[4..6],
-            &hex[6..8],
-            &hex[8..10],
-            &hex[10..12]
-        )
+        (0..6)
+            .map(|i| &hex[i * 2..i * 2 + 2])
+            .collect::<Vec<_>>()
+            .join(":")
     } else {
         trimmed.to_ascii_lowercase()
     }
@@ -235,12 +220,7 @@ struct ResolvedMacEntry {
     is_uplink: bool,
 }
 
-/// Applies `bundle` to `snapshot`:
-/// 1. Optionally marks interfaces with `oper_up == false` / `admin_up == false`
-///    as `enabled = false` when `bundle.apply_oper_status` is `true`.
-/// 2. Resolves LLDP/CDP neighbor entries into bidirectional [`Layer1Topology`]
-///    edges using case-insensitive short-hostname and canonical interface matching.
-/// 3. Correlates ARP + MAC tables into [`EndpointLocation`] records.
+/// Applies `bundle` (oper status, LLDP L1 links, ARP+MAC correlation) to `snapshot`.
 pub(crate) fn apply_fact_bundle_to_snapshot(
     snapshot: &mut NetworkSnapshot,
     bundle: &OperationalFactBundle,
@@ -284,13 +264,12 @@ fn apply_oper_status_overrides(
     if down_targets.is_empty() {
         return;
     }
-
     let devices = snapshot.devices_mut();
     for (dev_name, iface_name) in down_targets {
         if let Some(iface) = devices
             .get_mut(&dev_name)
             .and_then(|dev| dev.neutral.interfaces.get_mut(&iface_name))
-            && iface.is_enabled()
+            .filter(|i| i.is_enabled())
         {
             iface.enabled = Some(false);
             report.interfaces_marked_down += 1;
@@ -308,10 +287,7 @@ fn resolve_lldp_pair(
     let remote_iface = snapshot.resolve_interface_name(remote_dev, &nbr.neighbor_interface)?;
     let ep1 = NodeInterface::new(local_dev, local_iface);
     let ep2 = NodeInterface::new(remote_dev, remote_iface);
-    if ep1 == ep2 {
-        return None;
-    }
-    Some(if ep1 <= ep2 { (ep1, ep2) } else { (ep2, ep1) })
+    (ep1 != ep2).then(|| if ep1 <= ep2 { (ep1, ep2) } else { (ep2, ep1) })
 }
 
 fn apply_lldp_neighbors(
@@ -320,7 +296,6 @@ fn apply_lldp_neighbors(
     report: &mut FactBundleReport,
 ) {
     let mut resolved_pairs: BTreeSet<(NodeInterface, NodeInterface)> = BTreeSet::new();
-
     for (raw_dev, facts) in &bundle.devices {
         let Some(local_dev) = snapshot.resolve_device_name(raw_dev).map(str::to_string) else {
             report.lldp_entries_unresolved += facts.lldp_neighbors.len();
@@ -334,11 +309,9 @@ fn apply_lldp_neighbors(
             }
         }
     }
-
     if resolved_pairs.is_empty() {
         return;
     }
-
     let mut l1 = snapshot.raw_layer1().cloned().unwrap_or_default();
     for (ep1, ep2) in &resolved_pairs {
         l1.add_bidirectional_edge(ep1.clone(), ep2.clone());
@@ -364,17 +337,12 @@ fn build_uplink_set(snapshot: &NetworkSnapshot) -> BTreeSet<(String, String)> {
         return uplinks;
     };
     for edge in l1.edges() {
-        let ep1_is_dev = snapshot.device(&edge.node1.node).is_some();
-        let ep2_is_dev = snapshot.device(&edge.node2.node).is_some();
-        if ep1_is_dev && ep2_is_dev {
-            uplinks.insert((
-                edge.node1.node.clone(),
-                canonicalize_interface_name(&edge.node1.interface),
-            ));
-            uplinks.insert((
-                edge.node2.node.clone(),
-                canonicalize_interface_name(&edge.node2.interface),
-            ));
+        if snapshot.device(&edge.node1.node).is_some()
+            && snapshot.device(&edge.node2.node).is_some()
+        {
+            for ep in [&edge.node1, &edge.node2] {
+                uplinks.insert((ep.node.clone(), canonicalize_interface_name(&ep.interface)));
+            }
         }
     }
     uplinks

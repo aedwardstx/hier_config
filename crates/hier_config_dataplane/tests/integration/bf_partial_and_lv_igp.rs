@@ -8,8 +8,6 @@
 
 #![allow(clippy::cognitive_complexity, clippy::too_many_lines)]
 
-use std::net::Ipv4Addr;
-
 use hier_config_codecs::{parse_frr_cumulus_sonic_config, parse_nokia_sros_config};
 use hier_config_core::Platform;
 use hier_config_dataplane::traceroute::FlowDisposition;
@@ -17,33 +15,19 @@ use hier_config_dataplane::{
     BgpOrigin, Dataplane, OSPFV3_DEFAULT_REDISTRIBUTE_METRIC, RouteProtocol,
 };
 use hier_config_ir::{
-    DEFAULT_VRF, FhrpProtocol, NeutralDeviceConfig, Ospfv3AddressFamily, RouterIdSelectionOrder,
-    StructureId, StructureKind, infer_ospf_router_id_for_process,
+    DEFAULT_VRF, FhrpProtocol, Ospfv3AddressFamily, RouterIdSelectionOrder, StructureId,
+    StructureKind, infer_ospf_router_id_for_process,
 };
 use hier_config_topology::{Layer1Edge, Layer1Topology, NetworkSnapshot, NodeInterface};
 
 use crate::common::{
-    bgp_has, dataplane_from_configs, dataplane_from_devices, from_model, icmp_flow_v4,
-    ip_pfx as pfx, ip4, parse_device as parse_dev, render_platform, rib_has, rib_has_vrf,
-    rib_routes, rib_routes_vrf, trace_vrf,
+    assert_empty_residual, assert_neutral_roundtrip, assert_rib_proto_metric, bgp_has,
+    dataplane_from_configs, dataplane_from_devices, from_model, icmp_flow_v4, ios_ospf,
+    ip_pfx as pfx, ip4, junos_set, parse_device as parse_dev, render_platform, rib_has,
+    rib_has_vrf, rib_routes, rib_routes_vrf, trace_vrf, v4a,
 };
 
-fn assert_neutral_roundtrip(dev: &NeutralDeviceConfig, platform: Platform) {
-    let re = parse_dev(platform, &render_platform(dev, platform));
-    assert_eq!(re.neutral, dev.neutral);
-}
-
-fn assert_empty_residual(dev: &NeutralDeviceConfig, label: &str) {
-    assert!(
-        dev.residual.is_empty(),
-        "{label} residual: {:?}",
-        dev.residual.leaf_lineages()
-    );
-}
-
-// ===========================================================================
 // 1. #1607 & #9736: Junos IS-IS BFD + IOS/EOS BFD Templates & Session Validation
-// ===========================================================================
 
 #[test]
 fn bf_1607_and_9736_isis_and_ospf_bfd_roundtrip_and_session_validation() {
@@ -132,21 +116,17 @@ set protocols isis interface ge-0/0/0.0 point-to-point
 hostname ios-a
 bfd-template single-hop FAST_BFD
  interval min-tx 50 min-rx 50 multiplier 3
-!
 interface GigabitEthernet0/0
  ip address 10.10.0.1 255.255.255.252
  bfd template FAST_BFD
  ip ospf bfd
-!
 interface Loopback0
  ip address 192.0.2.1 255.255.255.255
  ip ospf bfd disable
-!
 router ospf 1
  bfd all-interfaces
  network 10.10.0.0 0.0.0.3 area 0
  network 192.0.2.1 0.0.0.0 area 0
-!
 ";
     let ios_b = "\
 hostname ios-b
@@ -154,14 +134,11 @@ interface GigabitEthernet0/0
  ip address 10.10.0.2 255.255.255.252
  bfd interval 100 min_rx 100 multiplier 3
  ip ospf bfd
-!
 interface Loopback0
  ip address 192.0.2.2 255.255.255.255
-!
 router ospf 1
  network 10.10.0.0 0.0.0.3 area 0
  network 192.0.2.2 0.0.0.0 area 0
-!
 ";
     let da = parse_dev(Platform::CiscoIos, ios_a);
     let db = parse_dev(Platform::CiscoIos, ios_b);
@@ -177,9 +154,7 @@ router ospf 1
     assert!(rib_has(&dp_ospf, "ios-a", "192.0.2.2/32"));
 }
 
-// ===========================================================================
 // 2. #1606: Junos IS-IS Hold-Time Defaults (9s DIS / 27s non-DIS) & DIS Election
-// ===========================================================================
 
 #[test]
 fn bf_1606_junos_isis_hold_time_defaults_and_dis_election() {
@@ -220,9 +195,7 @@ set protocols isis interface ge-0/0/0.0 level 2 priority {prio}
     );
 }
 
-// ===========================================================================
 // 3. #2070: EIGRP Route-Map `match metric [external] <val> [+- dev]` & `match source-protocol`
-// ===========================================================================
 
 #[test]
 fn bf_2070_eigrp_route_map_match_metric_deviation_and_source_protocol() {
@@ -230,57 +203,43 @@ fn bf_2070_eigrp_route_map_match_metric_deviation_and_source_protocol() {
 hostname r1
 interface GigabitEthernet0/0
  ip address 10.0.12.1 255.255.255.252
-!
 interface Loopback0
  ip address 10.1.1.1 255.255.255.0
-!
 ip route 10.99.1.0 255.255.255.0 Null0
-!
 router eigrp 10
  network 10.0.12.0 0.0.0.3
  network 10.1.1.0 0.0.0.255
  default-metric 10000 100 255 1 1500
  redistribute static
-!
 ";
     let r2_cfg = "\
 hostname r2
 interface GigabitEthernet0/0
  ip address 10.0.12.2 255.255.255.252
-!
 interface GigabitEthernet0/1
  ip address 10.0.23.1 255.255.255.252
-!
 interface Loopback20
  ip address 10.2.20.1 255.255.255.0
-!
 ip route 10.88.1.0 255.255.255.0 Null0
-!
 route-map ONLY_EXT permit 10
  match metric external 280000 +- 10000
-!
 route-map ONLY_STATIC permit 10
  match source-protocol static
-!
 router eigrp 10
  network 10.0.12.0 0.0.0.3
-!
 router eigrp 20
  network 10.0.23.0 0.0.0.3
  default-metric 10000 100 255 1 1500
  redistribute eigrp 10 metric 10000 100 255 1 1500 route-map ONLY_EXT
  redistribute connected route-map ONLY_STATIC
  redistribute static route-map ONLY_STATIC
-!
 ";
     let r3_cfg = "\
 hostname r3
 interface GigabitEthernet0/0
  ip address 10.0.23.2 255.255.255.252
-!
 router eigrp 20
  network 10.0.23.0 0.0.0.3
-!
 ";
     let d1 = parse_dev(Platform::CiscoIos, r1_cfg);
     let d2 = parse_dev(Platform::CiscoIos, r2_cfg);
@@ -299,9 +258,7 @@ router eigrp 20
     }
 }
 
-// ===========================================================================
 // 4. #8321: Multi-AF OSPFv3 `realm ipv4-unicast` Computing IPv4 RIB Routes
-// ===========================================================================
 
 #[test]
 fn bf_8321_junos_ospfv3_realm_ipv4_unicast_installs_ipv4_routes() {
@@ -330,84 +287,32 @@ set protocols ospf3 realm ipv4-unicast area 0.0.0.0 interface lo0.0 passive
     assert_neutral_roundtrip(&d1, Platform::JuniperJunos);
 
     let dp = dataplane_from_devices([("r1", d1), ("r2", d2)]);
-    let routes = rib_routes(&dp, "r1", "192.0.2.2/32");
-    assert_eq!(routes[0].protocol, RouteProtocol::Ospf);
-    assert_eq!(routes[0].metric, 6);
+    assert_rib_proto_metric(&dp, "r1", "192.0.2.2/32", RouteProtocol::Ospf, 6);
     let _ = OSPFV3_DEFAULT_REDISTRIBUTE_METRIC;
 }
 
-// ===========================================================================
-// 5. #7868 & LV#51: IOS-XR OSPF Lowest-Loopback Router-ID & `cost-fallback`
-// ===========================================================================
-
 #[test]
 fn bf_7868_and_lv_51_ios_xr_ospf_lowest_loopback_router_id_and_cost_fallback() {
-    let xr1 = "\
-hostname xr1
-interface Loopback0
- ipv4 address 10.0.0.1 255.255.255.255
-!
-interface Loopback10
- ipv4 address 10.255.0.1 255.255.255.255
-!
-interface Bundle-Ether1
- ipv4 address 10.0.12.1 255.255.255.252
-!
-interface TenGigE0/0/0/0
- bundle id 1 mode active
-!
-interface TenGigE0/0/0/1
- bundle id 1 mode active
- shutdown
-!
-interface GigabitEthernet0/0/0/2
- ipv4 address 10.0.13.1 255.255.255.252
-!
-router ospf CORE
- area 0
-  interface Loopback0
-   passive enable
-  !
-  interface Bundle-Ether1
-   cost 10
-   cost-fallback 500 threshold-bandwidth 1500
-  !
-  interface GigabitEthernet0/0/0/2
-   cost 50
-  !
- !
-!
-";
-    let xr2 = "\
-hostname xr2
-interface Loopback0
- ipv4 address 10.0.0.2 255.255.255.255
-!
-interface Bundle-Ether1
- ipv4 address 10.0.12.2 255.255.255.252
-!
-interface TenGigE0/0/0/0
- bundle id 1 mode active
-!
-interface GigabitEthernet0/0/0/2
- ipv4 address 10.0.13.2 255.255.255.252
-!
-router ospf CORE
- area 0
-  interface Loopback0
-   passive enable
-  !
-  interface Bundle-Ether1
-   cost 10
-  !
-  interface GigabitEthernet0/0/0/2
-   cost 50
-  !
- !
-!
-";
-    let d1 = parse_dev(Platform::CiscoXr, xr1);
-    let d2 = parse_dev(Platform::CiscoXr, xr2);
+    let make_xr = |idx, extra_if, fb| {
+        format!(
+            "hostname xr{idx}\ninterface Loopback0\n ipv4 address 10.0.0.{idx} 255.255.255.255\n{extra_if}\
+             interface Bundle-Ether1\n ipv4 address 10.0.12.{idx} 255.255.255.252\n\
+             interface TenGigE0/0/0/0\n bundle id 1 mode active\n\
+             interface GigabitEthernet0/0/0/2\n ipv4 address 10.0.13.{idx} 255.255.255.252\n\
+             router ospf CORE\n area 0\n  interface Loopback0\n   passive enable\n  !\n\
+             \x20 interface Bundle-Ether1\n   cost 10\n{fb}  !\n  interface GigabitEthernet0/0/0/2\n   cost 50\n  !\n !\n!\n"
+        )
+    };
+    let d1 = parse_dev(
+        Platform::CiscoXr,
+        &make_xr(
+            1,
+            "interface Loopback10\n ipv4 address 10.255.0.1 255.255.255.255\n\
+             interface TenGigE0/0/0/1\n bundle id 1 mode active\n shutdown\n",
+            "   cost-fallback 500 threshold-bandwidth 1500\n",
+        ),
+    );
+    let d2 = parse_dev(Platform::CiscoXr, &make_xr(2, "", ""));
     assert_empty_residual(&d1, "xr1");
     let ospf1 = &d1.neutral.routing.ospf_processes[0];
     assert_eq!(
@@ -416,7 +321,7 @@ router ospf CORE
     );
     assert_eq!(
         infer_ospf_router_id_for_process(&d1.neutral, ospf1),
-        Some(Ipv4Addr::new(10, 0, 0, 1))
+        Some(v4a(10, 0, 0, 1))
     );
     assert_neutral_roundtrip(&d1, Platform::CiscoXr);
 
@@ -439,69 +344,38 @@ router ospf CORE
     assert_eq!(rib_routes(&dp, "xr1", "10.0.0.2/32")[0].metric, 51);
 }
 
-// ===========================================================================
-// 6. #6070 & #6071: OSPF `max-metric` `include-stub` & `summary-lsa` in Live SPF
-// ===========================================================================
-
 #[test]
 fn bf_6070_and_6071_ospf_max_metric_include_stub_and_summary_lsa() {
-    let r_stub = "\
-hostname r-stub
-interface GigabitEthernet0/0
- ip address 10.1.12.1 255.255.255.252
- ip ospf cost 10
-!
-interface Loopback0
- ip address 10.1.99.1 255.255.255.255
-!
-router ospf 1
- max-metric router-lsa include-stub
- network 10.1.12.0 0.0.0.3 area 1
- network 10.1.99.1 0.0.0.0 area 1
-!
-";
-    let abr = "\
-hostname abr
-interface GigabitEthernet0/0
- ip address 10.1.12.2 255.255.255.252
- ip ospf cost 10
-!
-interface GigabitEthernet0/1
- ip address 10.0.23.1 255.255.255.252
- ip ospf cost 10
-!
-router ospf 1
- max-metric router-lsa summary-lsa
- network 10.1.12.0 0.0.0.3 area 1
- network 10.0.23.0 0.0.0.3 area 0
-!
-";
-    let r_core = "\
-hostname r-core
-interface GigabitEthernet0/0
- ip address 10.0.23.2 255.255.255.252
- ip ospf cost 10
-!
-router ospf 1
- network 10.0.23.0 0.0.0.3 area 0
-!
-";
-    let d_stub = parse_dev(Platform::CiscoIos, r_stub);
-    let d_abr = parse_dev(Platform::CiscoIos, abr);
-    let d_core = parse_dev(Platform::CiscoIos, r_core);
+    let r_stub = ios_ospf(
+        "r-stub",
+        "10.1.99.1",
+        "Gi0/0 10.1.12.1/30:10@1; Lo0 10.1.99.1/32@1",
+        " max-metric router-lsa include-stub\n",
+    );
+    let abr = ios_ospf(
+        "abr",
+        "10.1.12.2",
+        "Gi0/0 10.1.12.2/30:10@1; Gi0/1 10.0.23.1/30:10@0",
+        " max-metric router-lsa summary-lsa\n",
+    );
+    let r_core = ios_ospf("r-core", "10.0.23.2", "Gi0/0 10.0.23.2/30:10@0", "");
+    let d_stub = parse_dev(Platform::CiscoIos, &r_stub);
+    let d_abr = parse_dev(Platform::CiscoIos, &abr);
+    let d_core = parse_dev(Platform::CiscoIos, &r_core);
     assert!(d_stub.residual.is_empty() && d_abr.residual.is_empty());
 
     let dp = dataplane_from_devices([("r-stub", d_stub), ("abr", d_abr), ("r-core", d_core)]);
     assert_eq!(rib_routes(&dp, "abr", "10.1.99.1/32")[0].metric, 65_545);
-
-    let sum_r = rib_routes(&dp, "r-core", "10.1.99.1/32");
-    assert_eq!(sum_r[0].protocol, RouteProtocol::OspfInterArea);
-    assert_eq!(sum_r[0].metric, 16_711_690);
+    assert_rib_proto_metric(
+        &dp,
+        "r-core",
+        "10.1.99.1/32",
+        RouteProtocol::OspfInterArea,
+        16_711_690,
+    );
 }
 
-// ===========================================================================
 // 7. #10136: IOS-XR IS-IS SR-MPLS / Flex-Algo / Prefix-SID / TI-LFA Zero Residual
-// ===========================================================================
 
 #[test]
 fn bf_10136_ios_xr_isis_sr_mpls_flex_algo_tilfa_zero_residual_roundtrip() {
@@ -564,30 +438,16 @@ router isis CORE
     assert_eq!(relowered.neutral, dev.neutral);
 }
 
-// ===========================================================================
 // 8. LV#39: OSPF Neighbor MTU Mismatch & Asymmetric `ip ospf mtu-ignore`
-// ===========================================================================
 
 #[test]
 fn lv_39_ospf_mtu_mismatch_and_asymmetric_mtu_ignore() {
     let eos_node = |idx, mtu, ignore| {
         let ign = if ignore { " ip ospf mtu-ignore\n" } else { "" };
         format!(
-            "\
-hostname r{idx}
-interface Ethernet1
- no switchport
- mtu {mtu}
- ip address 10.0.12.{idx}/30
-{ign}!
-interface Loopback0
- ip address 192.0.2.{idx}/32
-!
-router ospf 1
- network 10.0.12.0/30 area 0
- network 192.0.2.{idx}/32 area 0
-!
-"
+            "hostname r{idx}\ninterface Ethernet1\n no switchport\n mtu {mtu}\n \
+             ip address 10.0.12.{idx}/30\n{ign}interface Loopback0\n ip address 192.0.2.{idx}/32\n\
+             router ospf 1\n network 10.0.12.0/30 area 0\n network 192.0.2.{idx}/32 area 0\n"
         )
     };
     let dp_fail = dataplane_from_configs(
@@ -611,9 +471,7 @@ router ospf 1
     assert!(rib_has(&dp_ok, "r1", "192.0.2.2/32"));
 }
 
-// ===========================================================================
 // 9. LV#27, LV#26, LV#24, LV#15: NX-OS OSPF VRF + Mutual OSPF<->EIGRP Redist + Wide Metrics
-// ===========================================================================
 
 #[test]
 fn lv_27_26_24_15_nxos_ospf_vrf_mutual_eigrp_redistribution_and_wide_metrics() {
@@ -625,18 +483,14 @@ interface Ethernet1/1
  vrf member TENANT
  ip address 10.50.12.1/30
  ip router ospf 1 area 0.0.0.0
-!
 interface loopback10
  vrf member TENANT
  ip address 10.50.99.1/32
-!
 route-map PERMIT_ALL permit 10
-!
 router ospf 1
  vrf TENANT
   address-family ipv4 unicast
    redistribute direct route-map PERMIT_ALL
-!
 ";
     let nx2 = "\
 hostname nx2
@@ -646,10 +500,8 @@ interface Ethernet1/1
  vrf member TENANT
  ip address 10.50.12.2/30
  ip router ospf 1 area 0.0.0.0
-!
 router ospf 1
  vrf TENANT
-!
 ";
     let dn1 = parse_dev(Platform::CiscoNxos, nx1);
     let dn2 = parse_dev(Platform::CiscoNxos, nx2);
@@ -667,54 +519,39 @@ router ospf 1
 hostname r-eigrp
 interface GigabitEthernet0/0
  ip address 10.10.12.1 255.255.255.252
-!
 interface Loopback0
  ip address 10.10.1.1 255.255.255.0
-!
 router eigrp 100
  network 10.10.0.0 0.0.255.255
-!
 ";
     let r_border = "\
 hostname r-border
 interface GigabitEthernet0/0
  ip address 10.10.12.2 255.255.255.252
-!
 interface GigabitEthernet0/1
  ip address 10.20.23.1 255.255.255.252
-!
 interface Loopback100
  ip address 10.10.200.1 255.255.255.0
-!
 router eigrp 100
  network 10.10.12.0 0.0.0.3
  network 10.10.200.0 0.0.0.255
  redistribute ospf 1 metric 10000 100 255 1 1500
-!
 router ospf 1
  network 10.20.23.0 0.0.0.3 area 0
  redistribute eigrp 100 subnets
-!
 ";
-    let r_ospf = "\
-hostname r-ospf
-interface GigabitEthernet0/0
- ip address 10.20.23.2 255.255.255.252
-!
-interface Loopback0
- ip address 10.20.3.1 255.255.255.255
-!
-router ospf 1
- network 10.20.23.0 0.0.0.3 area 0
- network 10.20.3.1 0.0.0.0 area 0
-!
-";
+    let r_ospf = ios_ospf(
+        "r-ospf",
+        "10.20.3.1",
+        "Gi0/0 10.20.23.2/30@0; Lo0 10.20.3.1/32@0",
+        "",
+    );
     let dp_mut = dataplane_from_configs(
         Platform::CiscoIos,
         [
             ("r-eigrp", r_eigrp),
             ("r-border", r_border),
-            ("r-ospf", r_ospf),
+            ("r-ospf", r_ospf.as_str()),
         ],
     );
     assert!(rib_has(&dp_mut, "r-ospf", "10.10.1.0/24"));
@@ -757,45 +594,32 @@ interface TenGigabitEthernet0/1
     assert!(format!("{:?}", wide_routes[0].next_hop).contains("HundredGigE0/0"));
 }
 
-// ===========================================================================
 // 10. LV#18, LV#45, LV#46, LV#117, LV#115: Junos VRF Leak AD 0, Static `no-resolve`,
 //     `resolution rib`, `auto-export`, & `virtual-gateway-address`
-// ===========================================================================
 
 #[test]
 fn lv_18_45_46_117_115_junos_static_no_resolve_resolution_rib_vrf_leak_and_vga() {
-    let junos_cfg = "\
-set system host-name junos-edge
-set interfaces irb unit 10 family inet address 10.10.10.2/24 virtual-gateway-address 10.10.10.1
-set interfaces ge-0/0/0 unit 0 family inet address 10.0.0.1/30
-set interfaces ge-0/0/1 unit 0 family inet address 172.16.1.1/24
-set interfaces ge-0/0/2 unit 0 family inet address 172.16.2.1/24
-set routing-options static route 10.200.0.0/24 next-hop 10.0.0.2
-set routing-options static route 198.51.100.0/24 next-hop 10.200.0.9
-set routing-options static route 198.51.101.0/24 next-hop 10.200.0.9 resolve
-set routing-options static route 198.51.102.0/24 next-hop 10.200.0.99 resolve
-set routing-options static route 10.200.0.99/32 next-hop 10.0.0.2
-set policy-options prefix-list ALLOW_RES 10.200.0.0/24
-set policy-options policy-statement RES_POL term OK from prefix-list ALLOW_RES
-set policy-options policy-statement RES_POL term OK then accept
-set policy-options policy-statement RES_POL term DENY then reject
-set routing-options resolution rib inet.0 import RES_POL
-set policy-options community SHARED_RT members target:65000:777
-set policy-options policy-statement VRF_A_EXP term T1 then community add SHARED_RT
-set policy-options policy-statement VRF_A_EXP term T1 then accept
-set policy-options policy-statement VRF_B_IMP term T1 from community SHARED_RT
-set policy-options policy-statement VRF_B_IMP term T1 then accept
-set policy-options policy-statement VRF_B_IMP term T2 then reject
-set routing-instances VRF_A instance-type vrf
-set routing-instances VRF_A interface ge-0/0/1.0
-set routing-instances VRF_A vrf-export VRF_A_EXP
-set routing-instances VRF_A routing-options auto-export
-set routing-instances VRF_B instance-type vrf
-set routing-instances VRF_B interface ge-0/0/2.0
-set routing-instances VRF_B vrf-import VRF_B_IMP
-set routing-instances VRF_B routing-options auto-export
-";
-    let dev = parse_dev(Platform::JuniperJunos, junos_cfg);
+    let junos_cfg = format!(
+        "set system host-name junos-edge\n{}{}{}{}{}",
+        junos_set(
+            "interfaces",
+            "irb unit 10 family inet address 10.10.10.2/24 virtual-gateway-address 10.10.10.1; ge-0/0/0 unit 0 family inet address 10.0.0.1/30; ge-0/0/1 unit 0 family inet address 172.16.1.1/24; ge-0/0/2 unit 0 family inet address 172.16.2.1/24"
+        ),
+        junos_set(
+            "routing-options static route",
+            "10.200.0.0/24 next-hop 10.0.0.2; 198.51.100.0/24 next-hop 10.200.0.9; 198.51.101.0/24 next-hop 10.200.0.9 resolve; 198.51.102.0/24 next-hop 10.200.0.99 resolve; 10.200.0.99/32 next-hop 10.0.0.2"
+        ),
+        "set policy-options prefix-list ALLOW_RES 10.200.0.0/24\nset routing-options resolution rib inet.0 import RES_POL\nset policy-options community SHARED_RT members target:65000:777\n",
+        junos_set(
+            "policy-options policy-statement",
+            "RES_POL term OK from prefix-list ALLOW_RES; RES_POL term OK then accept; RES_POL term DENY then reject; VRF_A_EXP term T1 then community add SHARED_RT; VRF_A_EXP term T1 then accept; VRF_B_IMP term T1 from community SHARED_RT; VRF_B_IMP term T1 then accept; VRF_B_IMP term T2 then reject"
+        ),
+        junos_set(
+            "routing-instances",
+            "VRF_A instance-type vrf; VRF_A interface ge-0/0/1.0; VRF_A vrf-export VRF_A_EXP; VRF_A routing-options auto-export; VRF_B instance-type vrf; VRF_B interface ge-0/0/2.0; VRF_B vrf-import VRF_B_IMP; VRF_B routing-options auto-export"
+        ),
+    );
+    let dev = parse_dev(Platform::JuniperJunos, &junos_cfg);
     assert_empty_residual(&dev, "junos-edge");
 
     let irb = &dev.neutral.interfaces["irb.10"];
@@ -813,9 +637,7 @@ set routing-instances VRF_B routing-options auto-export
     assert_eq!(leaked[0].admin_distance, 0);
 }
 
-// ===========================================================================
 // 11. LV#156, LV#118, LV#114, LV#69: EVPN Type-3 Local-RD, Type-5 Origin/AS-Path & MPLS VPNv4
-// ===========================================================================
 
 #[test]
 fn lv_156_118_114_evpn_type3_local_rd_and_type5_origin_as_path() {
@@ -824,15 +646,12 @@ hostname ce1
 interface Ethernet1
  no switchport
  ip address 10.100.12.1/30
-!
 interface Loopback0
  ip address 172.20.1.1/24
-!
 router bgp 65100
  router-id 172.20.1.1
  neighbor 10.100.12.2 remote-as 65001
  network 172.20.1.0/24
-!
 ";
     let evpn_leaf =
         |idx: u8, peer: u8, vlan_oct: u8, extra_if: &str, extra_route: &str, extra_vrf: &str| {
@@ -842,41 +661,31 @@ hostname leaf{idx}
 vrf instance TENANT
 ip routing vrf TENANT
 vlan 10
-!
 interface Loopback0
  ip address 10.255.0.{idx}/32
-!
 interface Loopback1
  ip address 10.255.1.{idx}/32
-!
 interface Ethernet1
  no switchport
  ip address 10.0.12.{idx}/30
-!
 {extra_if}interface Vlan10
  vrf TENANT
  ip address 10.10.{vlan_oct}.1/24
-!
 interface Vxlan1
  vxlan source-interface Loopback1
  vxlan vlan 10 vni 10010
  vxlan vrf TENANT vni 50001
-!
 {extra_route}ip route 10.255.1.{peer}/32 10.0.12.{peer}
-!
 router bgp {}
  router-id 10.255.0.{idx}
  neighbor 10.0.12.{peer} remote-as {}
  vlan 10
   rd 10.255.0.{idx}:10010
   route-target both 65000:10010
- !
  vrf TENANT
   rd 10.255.0.{idx}:50001
   route-target both 65000:50001
 {extra_vrf}  redistribute connected
- !
-!
 ",
                 65000 + u32::from(idx),
                 65000 + u32::from(peer),
@@ -933,21 +742,16 @@ ip vrf CUST
  rd 65000:100
  route-target export 65000:100
  route-target import 65000:100
-!
 interface Loopback0
  ip address 10.255.0.1 255.255.255.255
-!
 interface GigabitEthernet0/0
  ip address 10.0.12.1 255.255.255.252
-!
 interface GigabitEthernet0/1
  ip vrf forwarding CUST
  ip address 192.168.1.1 255.255.255.0
-!
 router ospf 1
  network 10.0.12.0 0.0.0.3 area 0
  network 10.255.0.1 0.0.0.0 area 0
-!
 router bgp 65000
  neighbor 10.255.0.2 remote-as 65000
  neighbor 10.255.0.2 update-source Loopback0
@@ -957,7 +761,6 @@ router bgp 65000
  address-family ipv4 vrf CUST
   redistribute connected
  exit-address-family
-!
 ";
     let pe2 = "\
 hostname pe2
@@ -1027,7 +830,7 @@ router bgp 65000
     assert!(rib_has_vrf(&dp, "pe1", "CUST", "192.168.2.0/24"));
     assert!(rib_has_vrf(&dp, "pe2", "CUST", "192.168.1.0/24"));
 
-    let flow = icmp_flow_v4(Ipv4Addr::new(192, 168, 1, 1), Ipv4Addr::new(192, 168, 2, 1));
+    let flow = icmp_flow_v4(v4a(192, 168, 1, 1), v4a(192, 168, 2, 1));
     let traces = trace_vrf(&dp, "pe1", "CUST", flow);
     assert!(
         traces
@@ -1036,32 +839,17 @@ router bgp 65000
     );
 }
 
-// ===========================================================================
 // 12. LV#232, LV#203, LV#200, LV#194: SONiC `PORT` Table & Nokia SR-OS VPRN / ECMP / Policy
-// ===========================================================================
 
 #[test]
 fn lv_232_sonic_config_db_port_speed_mtu_admin_status_and_description() {
     let sonic_json = r#"{
-  "DEVICE_METADATA": {
-    "localhost": { "hostname": "sonic-leaf1" }
-  },
+  "DEVICE_METADATA": { "localhost": { "hostname": "sonic-leaf1" } },
   "PORT": {
-    "Ethernet0": {
-      "speed": "100000",
-      "mtu": "9100",
-      "admin_status": "up",
-      "description": "Spine-1 Uplink"
-    },
-    "Ethernet4": {
-      "speed": "25000",
-      "admin_status": "down"
-    }
+    "Ethernet0": { "speed": "100000", "mtu": "9100", "admin_status": "up", "description": "Spine-1 Uplink" },
+    "Ethernet4": { "speed": "25000", "admin_status": "down" }
   },
-  "INTERFACE": {
-    "Ethernet0|10.0.0.1/31": {},
-    "Ethernet4|10.0.0.3/31": {}
-  }
+  "INTERFACE": { "Ethernet0|10.0.0.1/31": {}, "Ethernet4|10.0.0.3/31": {} }
 }"#;
     let dev = parse_frr_cumulus_sonic_config(sonic_json);
     let eth0 = &dev.interfaces["Ethernet0"];

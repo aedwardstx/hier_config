@@ -1,28 +1,13 @@
 //! Integration tests for IEEE 802.1D / 802.1w per-VLAN STP root-bridge election,
 //! alternate-port blocking, SVI L3 reachability preservation, and link failover.
 
-use crate::common::{l1_bidir, svi_iface, trunk_iface as common_trunk_iface};
-use hier_config_ir::{
-    DeviceRole, NeutralConfig, NeutralDeviceConfig, NeutralInterface, NeutralVlan, StpConfig,
-    StpInterfaceConfig, StpMode,
+use crate::common::{
+    assert_l2_same, assert_l3_edge, l1_bidir, model_with_interfaces, ni, snap_devs, svi_iface,
+    trunk_iface as common_trunk_iface,
 };
-use hier_config_topology::{NetworkSnapshot, NodeInterface, StpPortRole};
+use hier_config_ir::{DeviceRole, NeutralDeviceConfig, StpConfig, StpInterfaceConfig, StpMode};
+use hier_config_topology::{NetworkSnapshot, StpPortRole};
 use std::collections::BTreeSet;
-
-fn trunk_iface(name: &str, allowed: &[u16]) -> NeutralInterface {
-    common_trunk_iface(name, None, allowed)
-}
-
-fn has_l3_edge(
-    topo: &hier_config_topology::SynthesizedTopology,
-    a: &NodeInterface,
-    b: &NodeInterface,
-) -> bool {
-    topo.layer3
-        .edges()
-        .iter()
-        .any(|e| &e.node1 == a && &e.node2 == b)
-}
 
 fn build_switch(
     hostname: &str,
@@ -30,64 +15,60 @@ fn build_switch(
     svi_ip: &str,
     vlans: &[u16],
 ) -> NeutralDeviceConfig {
-    let mut model = NeutralConfig::new();
-    model.system.hostname = Some(hostname.to_string());
+    let mut model = model_with_interfaces(
+        Some(hostname),
+        vlans,
+        [
+            common_trunk_iface("Ethernet1", None, vlans),
+            common_trunk_iface("Ethernet2", None, vlans),
+            svi_iface("Vlan10", svi_ip),
+        ],
+    );
     model.system.device_role = Some(DeviceRole::L2L3Switch);
     model.system.ip_forwarding = Some(true);
     model.switching_mut().stp = Some(stp);
-    for &vid in vlans {
-        model
-            .switching_mut()
-            .vlans
-            .insert(vid, NeutralVlan::new(vid));
-    }
-    model
-        .interfaces
-        .insert("Ethernet1".to_string(), trunk_iface("Ethernet1", vlans));
-    model
-        .interfaces
-        .insert("Ethernet2".to_string(), trunk_iface("Ethernet2", vlans));
-    model
-        .interfaces
-        .insert("Vlan10".to_string(), svi_iface("Vlan10", svi_ip));
     NeutralDeviceConfig::from_model(model)
 }
 
-fn build_three_switch_ring() -> NetworkSnapshot {
-    let sw1 = build_switch(
-        "sw1",
-        StpConfig::new(StpMode::RapidPvst).with_vlan_priority(10, 4096),
-        "192.0.2.1/24",
-        &[10],
-    );
-    let sw2 = build_switch(
-        "sw2",
-        StpConfig::new(StpMode::RapidPvst).with_vlan_priority(10, 32_768),
-        "192.0.2.2/24",
-        &[10],
-    );
-    let sw3 = build_switch(
-        "sw3",
-        StpConfig::new(StpMode::RapidPvst).with_vlan_priority(10, 32_768),
-        "192.0.2.3/24",
-        &[10],
-    );
-
-    // Physical ring:
-    //   sw1[Ethernet1] <-> sw2[Ethernet1]
-    //   sw1[Ethernet2] <-> sw3[Ethernet1]
-    //   sw2[Ethernet2] <-> sw3[Ethernet2]
-    let l1 = l1_bidir(&[
+fn ring_l1() -> hier_config_topology::Layer1Topology {
+    l1_bidir(&[
         ("sw1", "Ethernet1", "sw2", "Ethernet1"),
         ("sw1", "Ethernet2", "sw3", "Ethernet1"),
         ("sw2", "Ethernet2", "sw3", "Ethernet2"),
-    ]);
+    ])
+}
 
-    NetworkSnapshot::new()
-        .with_device("sw1", sw1)
-        .with_device("sw2", sw2)
-        .with_device("sw3", sw3)
-        .with_layer1(l1)
+fn build_three_switch_ring() -> NetworkSnapshot {
+    snap_devs([
+        (
+            "sw1",
+            build_switch(
+                "sw1",
+                StpConfig::new(StpMode::RapidPvst).with_vlan_priority(10, 4096),
+                "192.0.2.1/24",
+                &[10],
+            ),
+        ),
+        (
+            "sw2",
+            build_switch(
+                "sw2",
+                StpConfig::new(StpMode::RapidPvst).with_vlan_priority(10, 32_768),
+                "192.0.2.2/24",
+                &[10],
+            ),
+        ),
+        (
+            "sw3",
+            build_switch(
+                "sw3",
+                StpConfig::new(StpMode::RapidPvst).with_vlan_priority(10, 32_768),
+                "192.0.2.3/24",
+                &[10],
+            ),
+        ),
+    ])
+    .with_layer1(ring_l1())
 }
 
 fn assert_port_role(
@@ -100,10 +81,18 @@ fn assert_port_role(
 ) {
     let state = topo
         .stp
-        .port_state(vlan, &NodeInterface::new(node, iface))
+        .port_state(vlan, &ni(node, iface))
         .expect("stp port state");
-    assert_eq!(state.role, expected_role);
-    assert_eq!(state.path_cost, expected_cost);
+    assert_eq!(
+        (state.role, state.path_cost),
+        (expected_role, expected_cost)
+    );
+}
+
+fn assert_all_svis_l3_connected(topo: &hier_config_topology::SynthesizedTopology) {
+    for (a, b) in [("sw1", "sw2"), ("sw1", "sw3"), ("sw2", "sw3")] {
+        assert_l3_edge(&topo.layer3, (a, "Vlan10"), (b, "Vlan10"), true);
+    }
 }
 
 #[test]
@@ -117,24 +106,23 @@ fn three_switch_ring_elects_root_blocks_one_port_and_preserves_svi_l3() {
     assert_eq!(vlan10.root_bridge_priority, 4096);
 
     // 2. Exactly one alternate port is blocked: sw3[Ethernet2] (sw2 < sw3 tie-break).
-    let expected_blocked = BTreeSet::from([NodeInterface::new("sw3", "Ethernet2")]);
-    assert_eq!(topo.stp.blocked_ports(10), expected_blocked);
-    assert!(
-        topo.stp
-            .is_port_blocked(10, &NodeInterface::new("sw3", "Ethernet2"))
+    assert_eq!(
+        topo.stp.blocked_ports(10),
+        BTreeSet::from([ni("sw3", "Ethernet2")])
     );
-    assert!(
-        !topo
-            .stp
-            .is_port_blocked(10, &NodeInterface::new("sw2", "Ethernet2"))
-    );
+    assert!(topo.stp.is_port_blocked(10, &ni("sw3", "Ethernet2")));
+    assert!(!topo.stp.is_port_blocked(10, &ni("sw2", "Ethernet2")));
 
     // Check individual port roles and root path costs.
-    assert_port_role(&topo, 10, "sw1", "Ethernet1", StpPortRole::Designated, 0);
-    assert_port_role(&topo, 10, "sw2", "Ethernet1", StpPortRole::Root, 4);
-    assert_port_role(&topo, 10, "sw3", "Ethernet1", StpPortRole::Root, 4);
-    assert_port_role(&topo, 10, "sw2", "Ethernet2", StpPortRole::Designated, 4);
-    assert_port_role(&topo, 10, "sw3", "Ethernet2", StpPortRole::Blocked, 4);
+    for (node, iface, role, cost) in [
+        ("sw1", "Ethernet1", StpPortRole::Designated, 0),
+        ("sw2", "Ethernet1", StpPortRole::Root, 4),
+        ("sw3", "Ethernet1", StpPortRole::Root, 4),
+        ("sw2", "Ethernet2", StpPortRole::Designated, 4),
+        ("sw3", "Ethernet2", StpPortRole::Blocked, 4),
+    ] {
+        assert_port_role(&topo, 10, node, iface, role, cost);
+    }
 
     // 3. Layer 2 edges must be loop-free: 2 undirected links = 4 directed L2 edges (not 6!).
     assert_eq!(topo.layer2.len(), 4);
@@ -147,16 +135,10 @@ fn three_switch_ring_elects_root_blocks_one_port_and_preserves_svi_l3() {
     );
 
     // 4. SVI L2 broadcast domain & L3 adjacencies remain intact across all 3 switches.
-    let svi1 = NodeInterface::new("sw1", "Vlan10");
-    let svi2 = NodeInterface::new("sw2", "Vlan10");
-    let svi3 = NodeInterface::new("sw3", "Vlan10");
-    assert!(topo.layer2.in_same_broadcast_domain(&svi1, &svi2));
-    assert!(topo.layer2.in_same_broadcast_domain(&svi1, &svi3));
-    assert!(topo.layer2.in_same_broadcast_domain(&svi2, &svi3));
-
-    assert!(has_l3_edge(&topo, &svi1, &svi2));
-    assert!(has_l3_edge(&topo, &svi1, &svi3));
-    assert!(has_l3_edge(&topo, &svi2, &svi3));
+    for (a, b) in [("sw1", "sw2"), ("sw1", "sw3"), ("sw2", "sw3")] {
+        assert_l2_same(&topo.layer2, (a, "Vlan10"), (b, "Vlan10"), true);
+    }
+    assert_all_svis_l3_connected(&topo);
 }
 
 #[test]
@@ -179,13 +161,7 @@ fn three_switch_ring_fails_over_cleanly_on_primary_link_shutdown() {
     // Root bridge stays sw1, zero ports are blocked, and sw3 fails over via sw2.
     assert_eq!(topo.stp.root_bridge(10), Some("sw1"));
     assert!(topo.stp.blocked_ports(10).is_empty());
-
-    let sw3_e2 = topo
-        .stp
-        .port_state(10, &NodeInterface::new("sw3", "Ethernet2"))
-        .expect("sw3 e2");
-    assert_eq!(sw3_e2.role, StpPortRole::Root);
-    assert_eq!(sw3_e2.path_cost, 8);
+    assert_port_role(&topo, 10, "sw3", "Ethernet2", StpPortRole::Root, 8);
 
     // L2 edges now include sw2[Ethernet2] <-> sw3[Ethernet2] (4 directed edges total).
     assert_eq!(topo.layer2.len(), 4);
@@ -197,12 +173,7 @@ fn three_switch_ring_fails_over_cleanly_on_primary_link_shutdown() {
     );
 
     // All 3 SVIs remain mutually reachable at L2 and L3!
-    let svi1 = NodeInterface::new("sw1", "Vlan10");
-    let svi2 = NodeInterface::new("sw2", "Vlan10");
-    let svi3 = NodeInterface::new("sw3", "Vlan10");
-    assert!(has_l3_edge(&topo, &svi1, &svi2));
-    assert!(has_l3_edge(&topo, &svi1, &svi3));
-    assert!(has_l3_edge(&topo, &svi2, &svi3));
+    assert_all_svis_l3_connected(&topo);
 }
 
 #[test]
@@ -248,17 +219,8 @@ fn per_vlan_root_election_and_tie_breakers() {
         ..StpInterfaceConfig::default()
     });
 
-    let l1 = l1_bidir(&[
-        ("sw1", "Ethernet1", "sw2", "Ethernet1"),
-        ("sw1", "Ethernet2", "sw3", "Ethernet1"),
-        ("sw2", "Ethernet2", "sw3", "Ethernet2"),
-    ]);
-
-    let topo = NetworkSnapshot::new()
-        .with_device("sw1", sw1)
-        .with_device("sw2", sw2)
-        .with_device("sw3", sw3)
-        .with_layer1(l1)
+    let topo = snap_devs([("sw1", sw1), ("sw2", sw2), ("sw3", sw3)])
+        .with_layer1(ring_l1())
         .synthesize();
     assert_eq!(topo.stp.root_bridge(10), Some("sw1"));
     assert_eq!(topo.stp.root_bridge(20), Some("sw2"));

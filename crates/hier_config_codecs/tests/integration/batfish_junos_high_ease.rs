@@ -4,13 +4,11 @@
 //! #5869, #6399, #6398, #6579, and #7001.
 
 use crate::common::{
-    assert_render_lines_contain, assert_render_lines_exact, has_def, has_ref, ip_pfx, ip4,
-    lower_junos, render_lines, v4_pfx,
+    assert_all, assert_eqs, assert_refs, assert_render_lines_contain, assert_render_lines_exact,
+    has_def, has_ref, ip_pfx, ip4, lower_junos, nh_ip, render_lines, v4_pfx,
 };
 use hier_config_core::Platform;
-use hier_config_ir::{
-    AclAction, DEFAULT_VRF, StaticRouteNextHop, StructureId, StructureKind, SwitchportMode,
-};
+use hier_config_ir::{AclAction, DEFAULT_VRF, StructureId, StructureKind, SwitchportMode};
 use std::collections::BTreeSet;
 
 #[test]
@@ -31,40 +29,26 @@ set security policies global policy GLOBAL_WEB then permit no-services-offload
 set security policies global policy GLOBAL_WEB then log session-init
 ";
     let lowered = lower_junos(cfg);
-    assert_eq!(lowered.neutral.zone_policies().len(), 2);
-
-    let zone_rule = lowered
-        .neutral
-        .zone_policies()
+    let pols = lowered.neutral.zone_policies();
+    let zr = pols
         .iter()
         .find(|r| r.name == "ALLOW_NO_OFFLOAD")
-        .expect("zone policy ALLOW_NO_OFFLOAD");
-    assert_eq!(zone_rule.action, AclAction::Permit);
-    assert!(zone_rule.src_zones.contains("trust"));
-    assert!(zone_rule.dst_zones.contains("untrust"));
-    assert!(zone_rule.applications.contains("junos-https"));
-
-    let global_rule = lowered
-        .neutral
-        .zone_policies()
+        .expect("ALLOW_NO_OFFLOAD");
+    let gr = pols
         .iter()
         .find(|r| r.name == "GLOBAL_WEB")
-        .expect("global policy GLOBAL_WEB");
-    assert_eq!(global_rule.action, AclAction::Permit);
-    assert!(global_rule.src_zones.is_empty());
-    assert!(global_rule.dst_zones.is_empty());
-    assert!(global_rule.log);
-    assert_eq!(global_rule.dst_prefixes, vec![ip_pfx("10.10.0.0/24")]);
-    assert!(global_rule.applications.contains("junos-http"));
-
-    // Lossless round-trip must preserve `no-services-offload` and `then count` (no silent drop).
+        .expect("GLOBAL_WEB");
     let lines = render_lines(&lowered, Platform::JuniperJunos);
-    assert!(
-        lines
-            .iter()
-            .any(|l| l.contains("permit no-services-offload"))
+    assert_all!(
+        zr.src_zones.contains("trust"); zr.dst_zones.contains("untrust"); zr.applications.contains("junos-https");
+        gr.src_zones.is_empty(); gr.dst_zones.is_empty(); gr.log; gr.applications.contains("junos-http");
+        lines.iter().any(|l| l.contains("permit no-services-offload"));
+        lines.iter().any(|l| l.ends_with("then count"));
     );
-    assert!(lines.iter().any(|l| l.ends_with("then count")));
+    assert_eqs!(
+        pols.len() => 2; zr.action => AclAction::Permit; gr.action => AclAction::Permit;
+        gr.dst_prefixes => vec![ip_pfx("10.10.0.0/24")];
+    );
 }
 
 #[test]
@@ -117,36 +101,20 @@ set interfaces ge-0/0/4 unit 0 family ethernet-switching interface-mode trunk
 set interfaces ge-0/0/4 unit 0 family ethernet-switching vlan members all
 ";
     let lowered = lower_junos(cfg);
-
-    // Default mode when `interface-mode` is omitted on a single-VLAN port is Access.
-    let ge1 = &lowered.neutral.interfaces["ge-0/0/1.0"];
-    assert_eq!(ge1.switchport_mode(), Some(SwitchportMode::Access));
-    assert_eq!(ge1.access_vlan(), Some(10));
-
-    // ELS physical `native-vlan-id CORP` propagates to `ge-0/0/2.0` + bracketed members.
-    let ge2 = &lowered.neutral.interfaces["ge-0/0/2.0"];
-    assert_eq!(ge2.switchport_mode(), Some(SwitchportMode::Trunk));
-    assert_eq!(ge2.native_vlan(), Some(10));
-    assert_eq!(
-        ge2.allowed_vlans()
-            .map(|v| v.iter().collect::<BTreeSet<_>>()),
-        Some(BTreeSet::from([10, 20, 30]))
-    );
-
-    // Numeric range `10-12`.
-    let ge3 = &lowered.neutral.interfaces["ge-0/0/3.0"];
-    assert_eq!(
-        ge3.allowed_vlans()
-            .map(|v| v.iter().collect::<BTreeSet<_>>()),
-        Some(BTreeSet::from([10, 11, 12]))
-    );
-
-    // Keyword `all` expands to all defined VLANs.
-    let ge4 = &lowered.neutral.interfaces["ge-0/0/4.0"];
-    assert_eq!(
-        ge4.allowed_vlans()
-            .map(|v| v.iter().collect::<BTreeSet<_>>()),
-        Some(BTreeSet::from([10, 20, 30]))
+    let ifs = &lowered.neutral.interfaces;
+    let vlans = |n: &str| {
+        ifs[n]
+            .allowed_vlans()
+            .map(|v| v.iter().collect::<BTreeSet<_>>())
+    };
+    assert_eqs!(
+        ifs["ge-0/0/1.0"].switchport_mode() => Some(SwitchportMode::Access);
+        ifs["ge-0/0/1.0"].access_vlan() => Some(10);
+        ifs["ge-0/0/2.0"].switchport_mode() => Some(SwitchportMode::Trunk);
+        ifs["ge-0/0/2.0"].native_vlan() => Some(10);
+        vlans("ge-0/0/2.0") => Some(BTreeSet::from([10, 20, 30]));
+        vlans("ge-0/0/3.0") => Some(BTreeSet::from([10, 11, 12]));
+        vlans("ge-0/0/4.0") => Some(BTreeSet::from([10, 20, 30]));
     );
 }
 
@@ -195,20 +163,20 @@ set interfaces irb unit 300 family inet address 10.30.0.1/24
             .vxlan_vnis()
             .is_some_and(|m| m.contains_key(&10100))
     );
-
-    for vlan in ["100", "200", "300"] {
-        assert!(
-            has_ref(&lowered.neutral, StructureKind::Vlan, vlan),
-            "{vlan}"
-        );
-    }
-
+    assert_refs(
+        &lowered.neutral,
+        &[
+            (StructureKind::Vlan, "100"),
+            (StructureKind::Vlan, "200"),
+            (StructureKind::Vlan, "300"),
+        ],
+    );
     let graph = hier_config_ir::StructureGraph::from_model(&lowered.neutral);
-    let unused: BTreeSet<StructureId> = graph
+    let unused: BTreeSet<&StructureId> = graph
         .defined
-        .into_iter()
+        .iter()
         .filter(|id| {
-            id.kind == StructureKind::Vlan && !graph.references.iter().any(|r| &r.target == id)
+            id.kind == StructureKind::Vlan && !graph.references.iter().any(|r| &r.target == *id)
         })
         .collect();
     assert!(
@@ -330,20 +298,18 @@ set protocols ospf area 0.0.0.1 interface ge-0/0/1.0
         .ospf_processes
         .iter()
         .find(|p| p.vrf == DEFAULT_VRF)
-        .expect("default OSPF process");
-
-    assert!(!ospf.interface_areas.contains_key("all"));
-    assert_eq!(ospf.interface_areas.get("ge-0/0/0.0"), Some(&0));
-    assert_eq!(ospf.interface_areas.get("lo0.0"), Some(&0));
-    // Explicit per-interface area wins over `interface all`.
-    assert_eq!(ospf.interface_areas.get("ge-0/0/1.0"), Some(&1));
-    // Explicitly disabled OSPF interface and admin-down interface are excluded.
-    assert!(!ospf.interface_areas.contains_key("fxp0.0"));
-    assert!(!ospf.interface_areas.contains_key("ge-0/0/2.0"));
-    // Inherited passive + metric parameters from `interface all`.
-    assert!(ospf.passive_interfaces.contains("ge-0/0/0.0"));
-    assert!(ospf.passive_interfaces.contains("lo0.0"));
-    assert_eq!(ospf.interface_costs.get("ge-0/0/0.0"), Some(&15));
+        .expect("ospf");
+    assert_all!(
+        !ospf.interface_areas.contains_key("all");
+        !ospf.interface_areas.contains_key("fxp0.0"); !ospf.interface_areas.contains_key("ge-0/0/2.0");
+        ospf.passive_interfaces.contains("ge-0/0/0.0"); ospf.passive_interfaces.contains("lo0.0");
+    );
+    assert_eqs!(
+        ospf.interface_areas.get("ge-0/0/0.0") => Some(&0);
+        ospf.interface_areas.get("lo0.0") => Some(&0);
+        ospf.interface_areas.get("ge-0/0/1.0") => Some(&1);
+        ospf.interface_costs.get("ge-0/0/0.0") => Some(&15);
+    );
 }
 
 #[test]
@@ -356,28 +322,12 @@ set policy-options policy-statement LEAK_FROM_VRF term T1 from instance VRF_A
 set policy-options policy-statement LEAK_FROM_VRF term T1 then accept
 ";
     let lowered = lower_junos(cfg);
-    assert!(
-        lowered
-            .neutral
-            .policy
-            .route_policies
-            .contains_key("LEAK_FROM_MASTER")
+    assert_all!(
+        lowered.neutral.policy.route_policies.contains_key("LEAK_FROM_MASTER");
+        lowered.neutral.policy.route_policies.contains_key("LEAK_FROM_VRF");
+        !has_ref(&lowered.neutral, StructureKind::Vrf, "master");
+        has_ref(&lowered.neutral, StructureKind::Vrf, "VRF_A");
     );
-    assert!(
-        lowered
-            .neutral
-            .policy
-            .route_policies
-            .contains_key("LEAK_FROM_VRF")
-    );
-
-    // `master` aliases DEFAULT_VRF and must NOT produce an undefined VRF reference.
-    assert!(
-        !has_ref(&lowered.neutral, StructureKind::Vrf, "master"),
-        "master must alias DEFAULT_VRF, not reference an undefined VRF"
-    );
-    // Non-default VRF_A IS tracked as a VRF reference.
-    assert!(has_ref(&lowered.neutral, StructureKind::Vrf, "VRF_A"));
 }
 
 #[test]
@@ -393,19 +343,19 @@ set routing-options rib-groups MASTER_RG import-policy [ POL1 POL2 ]
 set routing-options interface-routes rib-group inet MASTER_RG
 ";
     let lowered = lower_junos(cfg);
-    let rib_groups = &lowered
+    let rgs = &lowered
         .vendor_ext
         .as_deref()
         .expect("vendor_ext")
         .data()
         .rib_groups;
-    assert!(rib_groups.contains_key("EMPTY_RG"));
-    assert!(rib_groups.contains_key("PARTIAL_RG"));
-
-    let master_rg = rib_groups.get("MASTER_RG").expect("MASTER_RG");
-    assert_eq!(master_rg.source_vrf(), Some(DEFAULT_VRF));
-    assert_eq!(master_rg.target_vrfs(), vec!["VRF_A"]);
-    assert_eq!(master_rg.import_policy.as_deref(), Some("POL1"));
+    let master_rg = &rgs["MASTER_RG"];
+    assert_all!(rgs.contains_key("EMPTY_RG"); rgs.contains_key("PARTIAL_RG"));
+    assert_eqs!(
+        master_rg.source_vrf() => Some(DEFAULT_VRF);
+        master_rg.target_vrfs() => vec!["VRF_A"];
+        master_rg.import_policy.as_deref() => Some("POL1");
+    );
 }
 
 #[test]
@@ -416,16 +366,11 @@ set routing-options static route 10.200.0.0/16 as-path path \"65001 65002\"
 set routing-options static route 10.200.0.0/16 as-path origin igp
 ";
     let lowered = lower_junos(cfg);
-    assert_eq!(lowered.neutral.routing.static_routes.len(), 1);
     let route = &lowered.neutral.routing.static_routes[0];
-    assert_eq!(route.prefix, ip_pfx("10.200.0.0/16"));
-    assert_eq!(
-        route.next_hop,
-        StaticRouteNextHop::Ip {
-            address: ip4(192, 0, 2, 1)
-        }
+    assert_eqs!(
+        lowered.neutral.routing.static_routes.len() => 1;
+        route.prefix => ip_pfx("10.200.0.0/16"); route.next_hop => nh_ip(ip4(192, 0, 2, 1));
     );
-
     assert_render_lines_contain(
         &lowered,
         Platform::JuniperJunos,

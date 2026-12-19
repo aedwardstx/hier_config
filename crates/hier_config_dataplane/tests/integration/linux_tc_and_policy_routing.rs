@@ -5,8 +5,6 @@
 //! All test addresses use RFC 5737 documentation prefixes (`192.0.2.0/24`,
 //! `198.51.100.0/24`, `203.0.113.0/24`).
 
-use std::net::Ipv4Addr;
-
 use hier_config_codecs::{
     emit_linux_network_config, format_tc_rate, parse_dscp_value, parse_linux_network_config,
     parse_tc_rate_bps,
@@ -19,7 +17,7 @@ use hier_config_ir::{
 };
 use hier_config_topology::NetworkSnapshot;
 
-use crate::common::{ip4, tcp_flow_v4 as tcp_flow, udp_flow_v4 as udp_flow};
+use crate::common::{ip4, tcp_flow_v4 as tcp_flow, udp_flow_v4 as udp_flow, v4a as v4};
 
 fn linux_dp(devices: impl IntoIterator<Item = (&'static str, NeutralDeviceConfig)>) -> Dataplane {
     let mut snap = NetworkSnapshot::new();
@@ -36,10 +34,6 @@ fn linux_ext(dev: &NeutralDeviceConfig) -> &hier_config_ir::PlatformExtensionDat
 
 fn hop0_has(traces: &[hier_config_dataplane::Trace], pred: impl Fn(&TraceHopStep) -> bool) -> bool {
     traces[0].hops[0].steps.iter().any(pred)
-}
-
-const fn v4(a: u8, b: u8, c: u8, d: u8) -> Ipv4Addr {
-    Ipv4Addr::new(a, b, c, d)
 }
 
 fn build_multi_table_dataplane() -> (NeutralDeviceConfig, Dataplane) {

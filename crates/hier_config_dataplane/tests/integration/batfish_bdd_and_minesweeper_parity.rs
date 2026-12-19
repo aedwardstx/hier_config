@@ -13,7 +13,7 @@ use hier_config_dataplane::{
     PrefixSpaceConstraint, ResolvedPbrAction, RoutePolicyDirection, SearchRoutePolicyQuery,
     StartLocation, SymbolicReachabilityEngine, TraceHopStep, TracerouteEngine, build_return_flow,
     compare_peer_group_policies, compare_route_policies, partition_symbolic_nat,
-    partition_symbolic_pbr, search_route_policy, symbolic_preimage_ipv4, symbolic_rewrite_ipv4,
+    partition_symbolic_pbr, symbolic_preimage_ipv4, symbolic_rewrite_ipv4,
 };
 use hier_config_ir::{
     AclAction, AclLine, BgpOrigin, BgpPeerGroup, BgpProcess, DEFAULT_VRF, IpProtocol, NatDirection,
@@ -24,10 +24,11 @@ use hier_config_ir::{
 use hier_config_topology::NetworkSnapshot;
 
 use crate::common::{
-    add_as_path_list, add_zones, bdd_and_all, bdd_dst_port, bdd_dst_v4, bdd_proto, bdd_src_v4,
-    dataplane_from_models, empty_acl_line, host_v4, insert_acl, insert_community_list,
-    insert_policy, insert_prefix_list, insert_vrf, ip_pfx, make_nat_rule, model_with_ifaces,
-    pl_entry, static_ip, static_route, tcp_flow_v4, v4_pfx,
+    add_as_path_list, add_pl, add_zones, bdd_and, bdd_and_all, bdd_dst_port, bdd_dst_v4, bdd_or,
+    bdd_proto, bdd_src_v4, dataplane_from_models, deny_rp, empty_acl_line, host_v4, insert_acl,
+    insert_community_list, insert_policy, insert_prefix_list, insert_vrf, ip_pfx, make_nat_rule,
+    model_with_ifaces, permit_rp, pl_entry, router_v4, rp_stmt, static_ip, static_route,
+    tcp_flow_v4, v4_pfx, v4a,
 };
 
 fn attach_acl(
@@ -46,32 +47,7 @@ fn attach_acl(
     insert_acl(cfg, name, lines);
 }
 
-fn bdd_and(arena: &mut BddArena, a: BddId, b: BddId) -> BddId {
-    arena.and(a, b).expect("bdd and")
-}
-
-fn permit_rp(
-    cfg: &NeutralConfig,
-    pol: &str,
-    inp: &BgpRouteConstraints,
-    out: Option<&BgpRouteConstraints>,
-) -> Option<hier_config_dataplane::RoutePolicyWitness> {
-    search_route_policy(cfg, pol, inp, RoutePolicyAction::Permit, out)
-}
-
-fn deny_rp(
-    cfg: &NeutralConfig,
-    pol: &str,
-    inp: &BgpRouteConstraints,
-) -> Option<hier_config_dataplane::RoutePolicyWitness> {
-    search_route_policy(cfg, pol, inp, RoutePolicyAction::Deny, None)
-}
-
-fn s_ip(pfx: &str, a: u8, b: u8, c: u8, d: u8) -> hier_config_ir::StaticRoute {
-    static_ip(DEFAULT_VRF, pfx, Ipv4Addr::new(a, b, c, d))
-}
-
-fn verify_symbolic_witness_matches_traceroute(
+fn check_witness(
     dp: &Dataplane,
     start: &StartLocation,
     arena: &BddArena,
@@ -121,22 +97,19 @@ fn eval_policy(
     )
 }
 
-// ===========================================================================
 // PART A: Batfish BDD Reachability Parity (`bddreachability/*Test.java`)
-// ===========================================================================
 
 fn build_multi_hop_ecmp_dp() -> Dataplane {
-    let mut r1 = model_with_ifaces(
+    let mut r1 = router_v4(
         "r1",
+        "Gi0/0=10.0.12.1/30;Gi0/1=10.0.13.1/30;Gi0/2=192.0.2.1/24",
         &[
-            ("Gi0/0", "10.0.12.1/30"),
-            ("Gi0/1", "10.0.13.1/30"),
-            ("Gi0/2", "192.0.2.1/24"),
+            ("198.51.100.10/32", "10.0.12.2"),
+            ("198.51.100.10/32", "10.0.13.2"),
         ],
     );
     insert_vrf(&mut r1, "tenant");
     r1.interfaces.get_mut("Gi0/2").expect("Gi0/2").l3_mut().vrf = Some("tenant".to_string());
-    // Tenant VRF leaks 198.51.100.10/32 to default VRF, which has ECMP via r2 and r3.
     r1.routing.static_routes.extend([
         static_route(
             "tenant",
@@ -146,52 +119,35 @@ fn build_multi_hop_ecmp_dp() -> Dataplane {
             },
         ),
         static_route("tenant", "203.0.113.0/24", StaticRouteNextHop::Discard),
-        s_ip("198.51.100.10/32", 10, 0, 12, 2),
-        s_ip("198.51.100.10/32", 10, 0, 13, 2),
     ]);
 
-    // r2: blocks TCP/23 on ingress, forwards rest to r4
-    let mut r2 = model_with_ifaces(
-        "r2",
-        &[("Gi0/0", "10.0.12.2/30"), ("Gi0/1", "10.0.24.1/30")],
-    );
-    r2.routing
-        .static_routes
-        .push(s_ip("198.51.100.10/32", 10, 0, 24, 2));
     let deny_telnet = || {
         vec![
             tcp_dst_port_acl_line(AclAction::Deny, 23),
             empty_acl_line(AclAction::Permit),
         ]
     };
+    let mut r2 = router_v4(
+        "r2",
+        "Gi0/0=10.0.12.2/30;Gi0/1=10.0.24.1/30",
+        &[("198.51.100.10/32", "10.0.24.2")],
+    );
     attach_acl(&mut r2, "Gi0/0", "DENY_TELNET", true, deny_telnet());
-
-    // r3: blocks TCP/23 on egress, forwards rest to r4
-    let mut r3 = model_with_ifaces(
+    let mut r3 = router_v4(
         "r3",
-        &[("Gi0/0", "10.0.13.2/30"), ("Gi0/1", "10.0.34.1/30")],
+        "Gi0/0=10.0.13.2/30;Gi0/1=10.0.34.1/30",
+        &[("198.51.100.10/32", "10.0.34.2")],
     );
-    r3.routing
-        .static_routes
-        .push(s_ip("198.51.100.10/32", 10, 0, 34, 2));
     attach_acl(&mut r3, "Gi0/1", "DENY_TELNET_OUT", false, deny_telnet());
-
-    // r4: owns loopback 198.51.100.10/32
-    let r4 = model_with_ifaces(
+    let r4 = router_v4(
         "r4",
-        &[
-            ("Gi0/0", "10.0.24.2/30"),
-            ("Gi0/1", "10.0.34.2/30"),
-            ("Loopback0", "198.51.100.10/32"),
-        ],
+        "Gi0/0=10.0.24.2/30;Gi0/1=10.0.34.2/30;Loopback0=198.51.100.10/32",
+        &[],
     );
-
     dataplane_from_models([("r1", r1), ("r2", r2), ("r3", r3), ("r4", r4)])
 }
 
-/// Ported from `BDDReachabilityAnalysisTest.java`:
-/// Multi-hop ACL (ingress & egress) + VRF (`NextVrf`) + ECMP + disposition exactness
-/// verified 1-to-1 against `TracerouteEngine` witnesses.
+/// Ported from `BDDReachabilityAnalysisTest.java`: multi-hop ACL + VRF + ECMP witness exactness.
 #[test]
 fn bdd_reachability_multi_hop_acl_vrf_ecmp_witness_exactness() {
     let dp = build_multi_hop_ecmp_dp();
@@ -200,11 +156,8 @@ fn bdd_reachability_multi_hop_acl_vrf_ecmp_witness_exactness() {
     let start = StartLocation::node_vrf("r1", "tenant");
     let mut arena = BddArena::new();
     let query = bdd_src_v4(&mut arena, "192.0.2.0/24");
-    let reach = sym
-        .reachability(&mut arena, &start, query)
-        .expect("reachability");
+    let reach = sym.reachability(&mut arena, &start, query).expect("reach");
 
-    // Verify every expected disposition produces a concrete witness matching TracerouteEngine
     for disp in [
         FlowDisposition::Accepted,
         FlowDisposition::DeniedIn,
@@ -212,10 +165,9 @@ fn bdd_reachability_multi_hop_acl_vrf_ecmp_witness_exactness() {
         FlowDisposition::NullRouted,
         FlowDisposition::NoRoute,
     ] {
-        verify_symbolic_witness_matches_traceroute(&dp, &start, &arena, &reach, disp);
+        check_witness(&dp, &start, &arena, &reach, disp);
     }
 
-    // Exactness: for dst=198.51.100.10/32 TCP/23, both ECMP branches drop (DeniedIn on r2, DeniedOut on r3), never Accepted
     let dst_r4 = bdd_dst_v4(&mut arena, "198.51.100.10/32");
     let tcp = bdd_proto(&mut arena, 6);
     let port23 = bdd_dst_port(&mut arena, 23);
@@ -246,12 +198,10 @@ fn assert_single_arp_disposition(
     for &other in others {
         assert_eq!(reach.bdd_for(other), BddId::FALSE);
     }
-    verify_symbolic_witness_matches_traceroute(&dp, &start, &arena, &reach, expected);
+    check_witness(&dp, &start, &arena, &reach, expected);
 }
 
-/// Ported from `BDDReachabilityAnalysisArpFailureDispositionsTest.java`:
-/// Verifies `DeliveredToSubnet`, `ExitsNetwork`, and `NeighborUnreachable` dispositions
-/// are exact and pairwise disjoint on ARP-failure topologies.
+/// Ported from `BDDReachabilityAnalysisArpFailureDispositionsTest.java`: disjoint ARP dispositions.
 #[test]
 fn bdd_reachability_arp_failure_dispositions_disjoint_and_exact() {
     let all = [
@@ -259,31 +209,22 @@ fn bdd_reachability_arp_failure_dispositions_disjoint_and_exact() {
         FlowDisposition::ExitsNetwork,
         FlowDisposition::NeighborUnreachable,
     ];
+    let iface_nh = StaticRouteNextHop::Interface {
+        interface: "iface1".into(),
+    };
+    let iface_ip_nh = StaticRouteNextHop::InterfaceAndIp {
+        interface: "iface1".into(),
+        address: IpAddr::V4(v4a(192, 0, 2, 2)),
+    };
     let cases = [
-        // 1. dstInSubnet_dstUnowned -> DeliveredToSubnet
         (None, "192.0.2.2/32", FlowDisposition::DeliveredToSubnet),
-        // 2. noNHIp_subnetNotFull_externalDstIp -> ExitsNetwork
         (
-            Some(static_route(
-                DEFAULT_VRF,
-                "198.51.100.3/32",
-                StaticRouteNextHop::Interface {
-                    interface: "iface1".to_string(),
-                },
-            )),
+            Some(static_route(DEFAULT_VRF, "198.51.100.3/32", iface_nh)),
             "198.51.100.3/32",
             FlowDisposition::ExitsNetwork,
         ),
-        // 3. Explicit next-hop IP on connected interface with no L3 neighbor owning that IP -> NeighborUnreachable
         (
-            Some(static_route(
-                DEFAULT_VRF,
-                "203.0.113.5/32",
-                StaticRouteNextHop::InterfaceAndIp {
-                    interface: "iface1".to_string(),
-                    address: IpAddr::V4(Ipv4Addr::new(192, 0, 2, 2)),
-                },
-            )),
+            Some(static_route(DEFAULT_VRF, "203.0.113.5/32", iface_ip_nh)),
             "203.0.113.5/32",
             FlowDisposition::NeighborUnreachable,
         ),
@@ -299,10 +240,7 @@ fn bdd_reachability_arp_failure_dispositions_disjoint_and_exact() {
     }
 }
 
-/// Ported from `BDDReachabilityAnalysisArpFailureDispositionsTest.java::dstInSubnet_dstOwned`:
-/// In Batfish, if a destination IP is in a connected subnet on `node1` (unconnected to `node2`),
-/// but `node2` owns that IP on a loopback, ARP fails on `node1` with `NeighborUnreachable`
-/// (rather than `DeliveredToSubnet`) because the IP is owned internally elsewhere in the snapshot.
+/// Ported from `BDDReachabilityAnalysisArpFailureDispositionsTest.java::dstInSubnet_dstOwned`.
 #[test]
 fn bdd_reachability_arp_failure_dst_in_subnet_owned_elsewhere_is_neighbor_unreachable() {
     let n1 = model_with_ifaces("node1", &[("iface1", "192.0.2.1/30")]);
@@ -317,11 +255,7 @@ fn bdd_reachability_arp_failure_dst_in_subnet_owned_elsewhere_is_neighbor_unreac
     assert_eq!(reach.bdd_for(FlowDisposition::NeighborUnreachable), query);
 }
 
-/// Ported from `BDDReachabilityAnalysisSessionFactoryTest.java` &
-/// `SessionScopeFibLookupSessionEdgesTest.java`:
-/// Stateful firewall zone policy creates a return session on forward HTTPS permit,
-/// allowing reverse traffic (`matched_session: true`) while blocking unsolicited reverse
-/// traffic and non-HTTPS forward traffic.
+/// Ported from `BDDReachabilityAnalysisSessionFactoryTest.java`: stateful session return traffic.
 #[test]
 fn bdd_reachability_stateful_firewall_session_return_traffic() {
     let mut fw = model_with_ifaces(
@@ -342,19 +276,10 @@ fn bdd_reachability_stateful_firewall_session_return_traffic() {
 
     let snapshot = NetworkSnapshot::new()
         .with_device("fw", NeutralDeviceConfig::from_model(fw))
-        .with_host(host_v4(
-            "client",
-            "192.0.2.10/24",
-            Ipv4Addr::new(192, 0, 2, 1),
-        ))
-        .with_host(host_v4(
-            "server",
-            "198.51.100.10/24",
-            Ipv4Addr::new(198, 51, 100, 1),
-        ));
+        .with_host(host_v4("client", "192.0.2.10/24", v4a(192, 0, 2, 1)))
+        .with_host(host_v4("server", "198.51.100.10/24", v4a(198, 51, 100, 1)));
     let dp = Dataplane::from_snapshot(&snapshot);
 
-    // 1. Symbolic forward reachability: HTTPS Accepted, HTTP DeniedOut
     let sym = SymbolicReachabilityEngine::new(&dp);
     let start_client = StartLocation::node_vrf("client", DEFAULT_VRF);
     let mut arena = BddArena::new();
@@ -372,18 +297,11 @@ fn bdd_reachability_stateful_firewall_session_return_traffic() {
     let web_bdd = bdd_and(&mut arena, all_tcp, p80);
 
     assert_eq!(reach.bdd_for(FlowDisposition::Accepted), tls_bdd);
-    assert_eq!(
-        bdd_and(
-            &mut arena,
-            reach.bdd_for(FlowDisposition::DeniedOut),
-            web_bdd
-        ),
-        web_bdd
-    );
+    let den_out = reach.bdd_for(FlowDisposition::DeniedOut);
+    assert_eq!(bdd_and(&mut arena, den_out, web_bdd), web_bdd);
 
-    // 2. Concrete bidirectional trace with stateful session
     let engine = TracerouteEngine::new(&dp);
-    let witness_https = verify_symbolic_witness_matches_traceroute(
+    let witness_https = check_witness(
         &dp,
         &start_client,
         &arena,
@@ -396,8 +314,10 @@ fn bdd_reachability_stateful_firewall_session_return_traffic() {
         bidir[0].forward_trace.disposition,
         FlowDisposition::Accepted
     );
-    assert_eq!(bidir[0].sessions.len(), 1);
-    assert_eq!(bidir[0].reverse_traces.len(), 1);
+    assert_eq!(
+        (bidir[0].sessions.len(), bidir[0].reverse_traces.len()),
+        (1, 1)
+    );
     assert_eq!(
         bidir[0].reverse_traces[0].disposition,
         FlowDisposition::Accepted
@@ -415,7 +335,6 @@ fn bdd_reachability_stateful_firewall_session_return_traffic() {
         }
     )));
 
-    // 3. Unsolicited reverse flow without session is DeniedOut
     let unsolicited = build_return_flow(witness_https);
     let rev_only = engine.trace(&StartLocation::node_vrf("server", DEFAULT_VRF), unsolicited);
     assert_eq!(rev_only.len(), 1);
@@ -423,34 +342,21 @@ fn bdd_reachability_stateful_firewall_session_return_traffic() {
 }
 
 fn build_asymmetric_return_dp() -> Dataplane {
-    let mut r1 = model_with_ifaces(
+    let r1 = router_v4(
         "r1",
-        &[
-            ("Gi0/0", "10.0.12.1/30"),
-            ("Gi0/1", "10.0.13.1/30"),
-            ("Loopback0", "192.0.2.1/32"),
-        ],
+        "Gi0/0=10.0.12.1/30;Gi0/1=10.0.13.1/30;Loopback0=192.0.2.1/32",
+        &[("198.51.100.4/32", "10.0.12.2")],
     );
-    r1.routing
-        .static_routes
-        .push(s_ip("198.51.100.4/32", 10, 0, 12, 2));
-
-    let mut r2 = model_with_ifaces(
+    let r2 = router_v4(
         "r2",
-        &[("Gi0/0", "10.0.12.2/30"), ("Gi0/1", "10.0.24.1/30")],
+        "Gi0/0=10.0.12.2/30;Gi0/1=10.0.24.1/30",
+        &[("198.51.100.4/32", "10.0.24.2")],
     );
-    r2.routing
-        .static_routes
-        .push(s_ip("198.51.100.4/32", 10, 0, 24, 2));
-
-    // r3 is on the return path only and denies return traffic with src_port=8080
-    let mut r3 = model_with_ifaces(
+    let mut r3 = router_v4(
         "r3",
-        &[("Gi0/0", "10.0.13.2/30"), ("Gi0/1", "10.0.34.1/30")],
+        "Gi0/0=10.0.13.2/30;Gi0/1=10.0.34.1/30",
+        &[("192.0.2.1/32", "10.0.13.1")],
     );
-    r3.routing
-        .static_routes
-        .push(s_ip("192.0.2.1/32", 10, 0, 13, 1));
     let mut deny_8080_src = empty_acl_line(AclAction::Deny);
     deny_8080_src.protocol = IpProtocol::Tcp;
     deny_8080_src.src_ports = vec![IrPortRange::single(8080)];
@@ -461,41 +367,24 @@ fn build_asymmetric_return_dp() -> Dataplane {
         true,
         vec![deny_8080_src, empty_acl_line(AclAction::Permit)],
     );
-
-    let mut r4 = model_with_ifaces(
+    let r4 = router_v4(
         "r4",
-        &[
-            ("Gi0/0", "10.0.24.2/30"),
-            ("Gi0/1", "10.0.34.2/30"),
-            ("Loopback0", "198.51.100.4/32"),
-        ],
+        "Gi0/0=10.0.24.2/30;Gi0/1=10.0.34.2/30;Loopback0=198.51.100.4/32",
+        &[("192.0.2.1/32", "10.0.34.1")],
     );
-    // Asymmetric return via r3!
-    r4.routing
-        .static_routes
-        .push(s_ip("192.0.2.1/32", 10, 0, 34, 1));
-
     dataplane_from_models([("r1", r1), ("r2", r2), ("r3", r3), ("r4", r4)])
 }
 
-/// Ported from `BidirectionalReachabilityAnalysisTest.java`:
-/// Asymmetric forward (`r1 -> r2 -> r4`) vs return (`r4 -> r3 -> r1`) routing where
-/// an ACL on the return-only router `r3` blocks return traffic from TCP source port 8080
-/// while permitting TCP source port 443.
 #[test]
 fn bdd_bidirectional_reachability_asymmetric_return_path() {
     let dp = build_asymmetric_return_dp();
     let tracer = TracerouteEngine::new(&dp);
     let start = StartLocation::node_vrf("r1", DEFAULT_VRF);
 
-    // Port 443: forward via r2 succeeds, return via r3 succeeds
-    let ok_flow = tcp_flow_v4(
-        Ipv4Addr::new(192, 0, 2, 1),
-        Ipv4Addr::new(198, 51, 100, 4),
-        50000,
-        443,
+    let ok_bidir = tracer.trace_bidirectional(
+        &start,
+        tcp_flow_v4(v4a(192, 0, 2, 1), v4a(198, 51, 100, 4), 50000, 443),
     );
-    let ok_bidir = tracer.trace_bidirectional(&start, ok_flow);
     assert_eq!(ok_bidir.len(), 1);
     assert_eq!(
         ok_bidir[0].forward_trace.disposition,
@@ -519,35 +408,27 @@ fn bdd_bidirectional_reachability_asymmetric_return_path() {
             .any(|h| h.node == "r3")
     );
 
-    // Port 8080: forward via r2 succeeds, return via r3 is DeniedIn!
-    let blocked_flow = tcp_flow_v4(
-        Ipv4Addr::new(192, 0, 2, 1),
-        Ipv4Addr::new(198, 51, 100, 4),
-        50001,
-        8080,
+    let blocked = tracer.trace_bidirectional(
+        &start,
+        tcp_flow_v4(v4a(192, 0, 2, 1), v4a(198, 51, 100, 4), 50001, 8080),
     );
-    let blocked_bidir = tracer.trace_bidirectional(&start, blocked_flow);
-    assert_eq!(blocked_bidir.len(), 1);
+    assert_eq!(blocked.len(), 1);
     assert_eq!(
-        blocked_bidir[0].forward_trace.disposition,
+        blocked[0].forward_trace.disposition,
         FlowDisposition::Accepted
     );
     assert_eq!(
-        blocked_bidir[0].reverse_traces[0].disposition,
+        blocked[0].reverse_traces[0].disposition,
         FlowDisposition::DeniedIn
     );
 }
 
 fn build_snat_acl_models() -> (NeutralConfig, NeutralConfig) {
-    let mut nat_gw = model_with_ifaces(
+    let mut nat_gw = router_v4(
         "nat_gw",
-        &[("inside", "192.0.2.1/24"), ("outside", "10.0.12.1/30")],
+        "inside=192.0.2.1/24;outside=10.0.12.1/30",
+        &[("198.51.100.10/32", "10.0.12.2")],
     );
-    nat_gw.routing.static_routes.push(static_ip(
-        DEFAULT_VRF,
-        "198.51.100.10/32",
-        Ipv4Addr::new(10, 0, 12, 2),
-    ));
     nat_gw.security_mut().nat_rules.push(make_nat_rule(
         "snat-corp",
         Some("outside"),
@@ -556,12 +437,7 @@ fn build_snat_acl_models() -> (NeutralConfig, NeutralConfig) {
         Some("192.0.2.0/25"),
         Some("203.0.113.10/32"),
     ));
-
-    // Downstream router permits ONLY post-SNAT IP 203.0.113.10/32
-    let mut dst = model_with_ifaces(
-        "dst",
-        &[("Gi0/0", "10.0.12.2/30"), ("Loopback0", "198.51.100.10/32")],
-    );
+    let mut dst = router_v4("dst", "Gi0/0=10.0.12.2/30;Loopback0=198.51.100.10/32", &[]);
     let mut permit_natted = empty_acl_line(AclAction::Permit);
     permit_natted.src_prefix = Some(v4_pfx("203.0.113.10/32"));
     attach_acl(
@@ -574,57 +450,34 @@ fn build_snat_acl_models() -> (NeutralConfig, NeutralConfig) {
     (nat_gw, dst)
 }
 
-/// Ported from `BDDReverseFlowTransformationFactoryImplTest.java`:
-/// Verifies SNAT/DNAT symbolic preimage pullback (`symbolic_preimage_ipv4`,
-/// `symbolic_rewrite_ipv4`, `partition_symbolic_nat`) and end-to-end `SymbolicReachabilityEngine`
-/// through SNAT + post-SNAT ACL.
+/// Ported from `BDDReverseFlowTransformationFactoryImplTest.java`: SNAT/DNAT preimage pullback.
 #[test]
 fn bdd_reverse_flow_nat_symbolic_preimage_pullback() {
-    // 1. Direct symbolic preimage & rewrite pullback check
     let mut arena = BddArena::new();
     let orig_bdd = bdd_src_v4(&mut arena, "192.0.2.0/24");
     let pool = v4_pfx("203.0.113.10/32");
-    let rewritten = symbolic_rewrite_ipv4(&mut arena, orig_bdd, NatDirection::Source, pool, 32)
-        .expect("rewrite");
+    let dir = NatDirection::Source;
+    let rewritten = symbolic_rewrite_ipv4(&mut arena, orig_bdd, dir, pool, 32).expect("rewrite");
     let expected_post = bdd_src_v4(&mut arena, "203.0.113.10/32");
     assert_eq!(rewritten, expected_post);
 
-    // Pull back post-NAT constraint {src == 203.0.113.10} through SNAT -> recovers {src in 192.0.2.0/24}
-    let preimage = symbolic_preimage_ipv4(
-        &mut arena,
-        orig_bdd,
-        expected_post,
-        NatDirection::Source,
-        pool,
-        32,
-    )
-    .expect("preimage");
+    let preimage = symbolic_preimage_ipv4(&mut arena, orig_bdd, expected_post, dir, pool, 32)
+        .expect("preimage");
     assert_eq!(preimage, orig_bdd);
 
-    // Pull back disjoint post-NAT constraint {src == 198.51.100.99} -> FALSE (outside pool!)
     let outside_post = bdd_src_v4(&mut arena, "198.51.100.99/32");
-    let outside_preimage = symbolic_preimage_ipv4(
-        &mut arena,
-        orig_bdd,
-        outside_post,
-        NatDirection::Source,
-        pool,
-        32,
-    )
-    .expect("outside preimage");
-    assert_eq!(outside_preimage, BddId::FALSE);
+    let outside_pre = symbolic_preimage_ipv4(&mut arena, orig_bdd, outside_post, dir, pool, 32)
+        .expect("outside preimage");
+    assert_eq!(outside_pre, BddId::FALSE);
 
-    // 2. End-to-end SNAT + post-SNAT ACL on downstream router
     let (nat_gw, dst) = build_snat_acl_models();
-
-    // Verify partition_symbolic_nat splits 192.0.2.0/24 into matched /25 vs unmatched upper /25
     let all_src = bdd_src_v4(&mut arena, "192.0.2.0/24");
     let (matches, unmatched) = partition_symbolic_nat(
         &mut arena,
         &nat_gw,
         DEFAULT_VRF,
         Some("outside"),
-        NatDirection::Source,
+        dir,
         all_src,
     )
     .expect("partition nat");
@@ -640,14 +493,17 @@ fn bdd_reverse_flow_nat_symbolic_preimage_pullback() {
     let reach = sym.reachability(&mut arena, &start, query).expect("reach");
 
     let lower_half = bdd_src_v4(&mut arena, "192.0.2.0/25");
-    let expected_accepted = arena.and(lower_half, dst_10).expect("acc");
-    let expected_denied = arena.and(upper_half, dst_10).expect("den");
-
-    assert_eq!(reach.bdd_for(FlowDisposition::Accepted), expected_accepted);
-    assert_eq!(reach.bdd_for(FlowDisposition::DeniedIn), expected_denied);
+    assert_eq!(
+        reach.bdd_for(FlowDisposition::Accepted),
+        bdd_and(&mut arena, lower_half, dst_10)
+    );
+    assert_eq!(
+        reach.bdd_for(FlowDisposition::DeniedIn),
+        bdd_and(&mut arena, upper_half, dst_10)
+    );
 
     for disp in [FlowDisposition::Accepted, FlowDisposition::DeniedIn] {
-        verify_symbolic_witness_matches_traceroute(&dp, &start, &arena, &reach, disp);
+        check_witness(&dp, &start, &arena, &reach, disp);
     }
 }
 
@@ -736,21 +592,14 @@ fn build_pbr_steering_dp() -> Dataplane {
     dataplane_from_models([("r1", r1), ("r_web", r_web), ("r_tls", r_tls)])
 }
 
-/// Ported from `PacketPolicyToBddTest.java`:
-/// Symbolic Policy-Based Routing (PBR) with ordered clauses:
-/// - TCP/80 -> `NextVrf("vrf_web")`
-/// - TCP/443 -> `NextHop(10.0.13.2)`
-/// - UDP -> `Drop` (`NullRouted`)
-/// - Unmatched -> fallthrough to default FIB lookup.
+/// Ported from `PacketPolicyToBddTest.java`: symbolic PBR steering & fallthrough.
 #[test]
 fn bdd_packet_policy_symbolic_pbr_steering_and_fallthrough() {
     let dp = build_pbr_steering_dp();
-
-    // Verify partition_symbolic_pbr directly
     let mut arena = BddArena::new();
     let src_10 = bdd_src_v4(&mut arena, "192.0.2.10/32");
     let dst_10 = bdd_dst_v4(&mut arena, "198.51.100.10/32");
-    let base_bdd = arena.and(src_10, dst_10).expect("base");
+    let base_bdd = bdd_and(&mut arena, src_10, dst_10);
     let (branches, fallback) =
         partition_symbolic_pbr(&mut arena, &dp, "r1", DEFAULT_VRF, "Gi0/0", base_bdd)
             .expect("partition pbr");
@@ -766,9 +615,6 @@ fn bdd_packet_policy_symbolic_pbr_steering_and_fallthrough() {
         .reachability(&mut arena, &start, base_bdd)
         .expect("reach");
 
-    // HTTP (via vrf_web) and HTTPS (via NextHop r_tls) -> Accepted
-    // UDP -> NullRouted (PBR drop)
-    // TCP/22 (unmatched fallback -> default VRF with no route) -> NoRoute
     let tcp = bdd_proto(&mut arena, 6);
     let udp = bdd_proto(&mut arena, 17);
     let p80 = bdd_dst_port(&mut arena, 80);
@@ -776,59 +622,47 @@ fn bdd_packet_policy_symbolic_pbr_steering_and_fallthrough() {
     let p22 = bdd_dst_port(&mut arena, 22);
     let web_bdd = bdd_and_all(&mut arena, &[base_bdd, tcp, p80]);
     let tls_bdd = bdd_and_all(&mut arena, &[base_bdd, tcp, p443]);
-    let udp_bdd = arena.and(base_bdd, udp).expect("udp");
+    let udp_bdd = bdd_and(&mut arena, base_bdd, udp);
     let ssh_bdd = bdd_and_all(&mut arena, &[base_bdd, tcp, p22]);
 
-    let expected_accepted = arena.or(web_bdd, tls_bdd).expect("or");
-    assert_eq!(reach.bdd_for(FlowDisposition::Accepted), expected_accepted);
-    assert_eq!(reach.bdd_for(FlowDisposition::NullRouted), udp_bdd);
     assert_eq!(
-        arena
-            .and(reach.bdd_for(FlowDisposition::NoRoute), ssh_bdd)
-            .expect("and"),
-        ssh_bdd
+        reach.bdd_for(FlowDisposition::Accepted),
+        bdd_or(&mut arena, web_bdd, tls_bdd)
     );
+    assert_eq!(reach.bdd_for(FlowDisposition::NullRouted), udp_bdd);
+    let no_route = reach.bdd_for(FlowDisposition::NoRoute);
+    assert_eq!(bdd_and(&mut arena, no_route, ssh_bdd), ssh_bdd);
 
     for disp in [
         FlowDisposition::Accepted,
         FlowDisposition::NullRouted,
         FlowDisposition::NoRoute,
     ] {
-        verify_symbolic_witness_matches_traceroute(&dp, &start, &arena, &reach, disp);
+        check_witness(&dp, &start, &arena, &reach, disp);
     }
 }
 
-/// Ported from `BDDLoopDetectionAnalysisTest.java::testDetectLoopsEndToEnd`:
-/// Two routers connected by two parallel links (`LINK_1`, `LINK_2`):
-/// - `src` routes `DST_PREFIX_1` via `LINK_1` and `DST_PREFIX_2` via `LINK_2`
-/// - `dest` routes `DST_PREFIX_1` via `LINK_2` and `DST_PREFIX_2` via `LINK_1`
-///
-/// Exact symbolic loop set must equal `DST_PREFIX_1 | DST_PREFIX_2` with zero false positives.
 #[test]
 fn bdd_loop_detection_end_to_end_two_link_cycle() {
-    let mut src = model_with_ifaces("src", &[("Gi0/0", "10.0.1.1/30"), ("Gi0/1", "10.0.2.1/30")]);
-    src.routing.static_routes.extend([
-        s_ip("192.0.2.1/32", 10, 0, 1, 2),
-        s_ip("198.51.100.1/32", 10, 0, 2, 2),
-        s_ip("203.0.113.1/32", 10, 0, 1, 2),
-    ]);
-
-    let mut dest = model_with_ifaces(
-        "dest",
+    let src = router_v4(
+        "src",
+        "Gi0/0=10.0.1.1/30;Gi0/1=10.0.2.1/30",
         &[
-            ("Gi0/0", "10.0.1.2/30"),
-            ("Gi0/1", "10.0.2.2/30"),
-            ("Loopback0", "203.0.113.1/32"),
+            ("192.0.2.1/32", "10.0.1.2"),
+            ("198.51.100.1/32", "10.0.2.2"),
+            ("203.0.113.1/32", "10.0.1.2"),
         ],
     );
-    dest.routing.static_routes.extend([
-        s_ip("192.0.2.1/32", 10, 0, 2, 1),
-        s_ip("198.51.100.1/32", 10, 0, 1, 1),
-    ]);
-
+    let dest = router_v4(
+        "dest",
+        "Gi0/0=10.0.1.2/30;Gi0/1=10.0.2.2/30;Loopback0=203.0.113.1/32",
+        &[
+            ("192.0.2.1/32", "10.0.2.1"),
+            ("198.51.100.1/32", "10.0.1.1"),
+        ],
+    );
     let dp = dataplane_from_models([("src", src), ("dest", dest)]);
     let sym = SymbolicReachabilityEngine::new(&dp);
-
     let starts = vec![
         StartLocation::node_vrf("src", DEFAULT_VRF),
         StartLocation::node_vrf("dest", DEFAULT_VRF),
@@ -838,15 +672,11 @@ fn bdd_loop_detection_end_to_end_two_link_cycle() {
     let loops = sym
         .loop_flows_many(&mut arena, &starts, v4_only)
         .expect("loop_flows_many");
-
     let p1 = bdd_dst_v4(&mut arena, "192.0.2.1/32");
     let p2 = bdd_dst_v4(&mut arena, "198.51.100.1/32");
-    let expected_loop_bdd = arena.or(p1, p2).expect("or");
+    let expected = bdd_or(&mut arena, p1, p2);
+    assert_eq!((loops[0], loops[1]), (expected, expected));
 
-    assert_eq!(loops[0], expected_loop_bdd);
-    assert_eq!(loops[1], expected_loop_bdd);
-
-    // Concrete TracerouteEngine confirms Loop on a witness
     let witness = HeaderSpace::sat_flow(&arena, loops[0]).expect("loop witness");
     let traces = TracerouteEngine::new(&dp).trace(&starts[0], witness);
     assert!(
@@ -856,20 +686,10 @@ fn bdd_loop_detection_end_to_end_two_link_cycle() {
     );
 }
 
-/// Ported from `BDDLoopDetectionAnalysisTest.java::testNoFalsePositives`:
-/// A topological routing cycle exists between `r1` and `r2`, but an ACL on `r2` drops
-/// the traffic on the return edge so no packet can actually complete a loop.
 #[test]
 fn bdd_loop_detection_no_false_positives_disjoint_acl_cycle() {
-    let mut r1 = model_with_ifaces("r1", &[("Gi0/0", "10.0.12.1/30")]);
-    r1.routing
-        .static_routes
-        .push(s_ip("192.0.2.0/24", 10, 0, 12, 2));
-
-    let mut r2 = model_with_ifaces("r2", &[("Gi0/0", "10.0.12.2/30")]);
-    r2.routing
-        .static_routes
-        .push(s_ip("192.0.2.0/24", 10, 0, 12, 1));
+    let r1 = router_v4("r1", "Gi0/0=10.0.12.1/30", &[("192.0.2.0/24", "10.0.12.2")]);
+    let mut r2 = router_v4("r2", "Gi0/0=10.0.12.2/30", &[("192.0.2.0/24", "10.0.12.1")]);
     let mut deny_cycle = empty_acl_line(AclAction::Deny);
     deny_cycle.dst_prefix = Some(v4_pfx("192.0.2.0/24"));
     attach_acl(
@@ -882,14 +702,14 @@ fn bdd_loop_detection_no_false_positives_disjoint_acl_cycle() {
 
     let dp = dataplane_from_models([("r1", r1), ("r2", r2)]);
     let sym = SymbolicReachabilityEngine::new(&dp);
-
     let start = StartLocation::node_vrf("r1", DEFAULT_VRF);
     let mut arena = BddArena::new();
     let v4_only = HeaderSpace::encode_ipv4_only(&mut arena).expect("v4");
-    let loops = sym
-        .loop_flows_many(&mut arena, std::slice::from_ref(&start), v4_only)
-        .expect("loops");
-    assert_eq!(loops[0], BddId::FALSE);
+    assert_eq!(
+        sym.loop_flows_many(&mut arena, std::slice::from_ref(&start), v4_only)
+            .expect("loops")[0],
+        BddId::FALSE
+    );
 
     let query = bdd_dst_v4(&mut arena, "192.0.2.0/24");
     let reach = sym.reachability(&mut arena, &start, query).expect("reach");
@@ -897,33 +717,26 @@ fn bdd_loop_detection_no_false_positives_disjoint_acl_cycle() {
     assert_eq!(reach.bdd_for(FlowDisposition::DeniedIn), query);
 }
 
-/// Ported from `BDDMultipathInconsistencyTest.java`:
-/// ECMP diamond where path 1 (`mid1`) permits all traffic and path 2 (`mid2`) denies TCP/443.
-/// Intersecting `Accepted` and `DeniedIn` BDDs isolates the exact multipath inconsistency
-/// (TCP/443), and concrete `TracerouteEngine` confirms 1 `Accepted` + 1 `DeniedIn` trace.
 #[test]
 fn bdd_multipath_inconsistency_ecmp_permit_vs_deny() {
-    let mut src = model_with_ifaces("src", &[("Gi0/0", "10.0.1.1/30"), ("Gi0/1", "10.0.2.1/30")]);
-    src.routing.static_routes.extend([
-        s_ip("198.51.100.10/32", 10, 0, 1, 2),
-        s_ip("198.51.100.10/32", 10, 0, 2, 2),
-    ]);
-
-    let mut mid1 = model_with_ifaces(
+    let src = router_v4(
+        "src",
+        "Gi0/0=10.0.1.1/30;Gi0/1=10.0.2.1/30",
+        &[
+            ("198.51.100.10/32", "10.0.1.2"),
+            ("198.51.100.10/32", "10.0.2.2"),
+        ],
+    );
+    let mid1 = router_v4(
         "mid1",
-        &[("Gi0/0", "10.0.1.2/30"), ("Gi0/1", "10.0.3.1/30")],
+        "Gi0/0=10.0.1.2/30;Gi0/1=10.0.3.1/30",
+        &[("198.51.100.10/32", "10.0.3.2")],
     );
-    mid1.routing
-        .static_routes
-        .push(s_ip("198.51.100.10/32", 10, 0, 3, 2));
-
-    let mut mid2 = model_with_ifaces(
+    let mut mid2 = router_v4(
         "mid2",
-        &[("Gi0/0", "10.0.2.2/30"), ("Gi0/1", "10.0.4.1/30")],
+        "Gi0/0=10.0.2.2/30;Gi0/1=10.0.4.1/30",
+        &[("198.51.100.10/32", "10.0.4.2")],
     );
-    mid2.routing
-        .static_routes
-        .push(s_ip("198.51.100.10/32", 10, 0, 4, 2));
     attach_acl(
         &mut mid2,
         "Gi0/0",
@@ -934,31 +747,23 @@ fn bdd_multipath_inconsistency_ecmp_permit_vs_deny() {
             empty_acl_line(AclAction::Permit),
         ],
     );
-
-    let dst = model_with_ifaces(
+    let dst = router_v4(
         "dst",
-        &[
-            ("Gi0/0", "10.0.3.2/30"),
-            ("Gi0/1", "10.0.4.2/30"),
-            ("Loopback0", "198.51.100.10/32"),
-        ],
+        "Gi0/0=10.0.3.2/30;Gi0/1=10.0.4.2/30;Loopback0=198.51.100.10/32",
+        &[],
     );
 
     let dp = dataplane_from_models([("src", src), ("mid1", mid1), ("mid2", mid2), ("dst", dst)]);
     let sym = SymbolicReachabilityEngine::new(&dp);
-
     let start = StartLocation::node_vrf("src", DEFAULT_VRF);
     let mut arena = BddArena::new();
     let query = bdd_dst_v4(&mut arena, "198.51.100.10/32");
     let reach = sym.reachability(&mut arena, &start, query).expect("reach");
-
-    let inconsistent = arena
-        .and(
-            reach.bdd_for(FlowDisposition::Accepted),
-            reach.bdd_for(FlowDisposition::DeniedIn),
-        )
-        .expect("and");
-
+    let inconsistent = bdd_and(
+        &mut arena,
+        reach.bdd_for(FlowDisposition::Accepted),
+        reach.bdd_for(FlowDisposition::DeniedIn),
+    );
     let tcp = bdd_proto(&mut arena, 6);
     let p443 = bdd_dst_port(&mut arena, 443);
     assert_eq!(inconsistent, bdd_and_all(&mut arena, &[query, tcp, p443]));
@@ -973,23 +778,15 @@ fn bdd_multipath_inconsistency_ecmp_permit_vs_deny() {
     );
 }
 
-/// Ported from `BDDReachabilityAnalysisTest.java` differential semantics:
-/// Comparing two snapshots where an ACL change opens TCP/443 (`increased`) and blocks
-/// TCP/80 (`decreased`) yields exact differential witnesses verified on both snapshots.
 #[test]
 fn bdd_differential_reachability_acl_regression_and_fix() {
     let build_dp = |allow_port: u16| {
-        let mut r1 = model_with_ifaces("r1", &[("Gi0/0", "10.0.12.1/30")]);
-        r1.routing.static_routes.push(static_ip(
-            DEFAULT_VRF,
-            "198.51.100.10/32",
-            Ipv4Addr::new(10, 0, 12, 2),
-        ));
-
-        let mut r2 = model_with_ifaces(
-            "r2",
-            &[("Gi0/0", "10.0.12.2/30"), ("Loopback0", "198.51.100.10/32")],
+        let r1 = router_v4(
+            "r1",
+            "Gi0/0=10.0.12.1/30",
+            &[("198.51.100.10/32", "10.0.12.2")],
         );
+        let mut r2 = router_v4("r2", "Gi0/0=10.0.12.2/30;Loopback0=198.51.100.10/32", &[]);
         attach_acl(
             &mut r2,
             "Gi0/0",
@@ -999,15 +796,12 @@ fn bdd_differential_reachability_acl_regression_and_fix() {
         );
         dataplane_from_models([("r1", r1), ("r2", r2)])
     };
-
-    let base_dp = build_dp(80);
-    let delta_dp = build_dp(443);
-
+    let (base_dp, delta_dp) = (build_dp(80), build_dp(443));
     let start = StartLocation::node_vrf("r1", DEFAULT_VRF);
     let mut arena = BddArena::new();
     let dst = bdd_dst_v4(&mut arena, "198.51.100.10/32");
     let tcp = bdd_proto(&mut arena, 6);
-    let query = arena.and(dst, tcp).expect("query");
+    let query = bdd_and(&mut arena, dst, tcp);
     let diff = SymbolicReachabilityEngine::differential_reachability(
         &mut arena,
         &base_dp,
@@ -1017,19 +811,16 @@ fn bdd_differential_reachability_acl_regression_and_fix() {
         &[FlowDisposition::Accepted],
     )
     .expect("diff");
-
     assert!(diff.has_differences());
     for (witness, port, base_exp, delta_exp) in [
         (
-            diff.increased_witness(&arena)
-                .expect("increased Accepted witness (TCP/443)"),
+            diff.increased_witness(&arena).expect("inc 443"),
             443,
             FlowDisposition::DeniedIn,
             FlowDisposition::Accepted,
         ),
         (
-            diff.decreased_witness(&arena)
-                .expect("decreased Accepted witness (TCP/80)"),
+            diff.decreased_witness(&arena).expect("dec 80"),
             80,
             FlowDisposition::Accepted,
             FlowDisposition::DeniedIn,
@@ -1047,9 +838,7 @@ fn bdd_differential_reachability_acl_regression_and_fix() {
     }
 }
 
-// ===========================================================================
 // PART B: Batfish Minesweeper BGP Route-Policy Parity (`minesweeper/*Test.java`)
-// ===========================================================================
 
 /// Ported from `SearchRoutePoliciesAnswererTest.java`:
 /// `testPermitAll`, `testDenyNone`, `testInputAPrefix`, and `testOutputAPrefix`.
@@ -1091,18 +880,14 @@ fn minesweeper_search_permit_all_and_deny_none() {
 #[test]
 fn minesweeper_search_prefix_range_and_mutation_clauses() {
     let mut cfg = NeutralConfig::default();
-    insert_prefix_list(
-        &mut cfg,
-        "CUST_RANGE",
-        vec![pl_entry(10, "192.0.2.0/24", Some((25, 28)))],
-    );
-
-    let mut stmt = RoutePolicyStatement::new(RoutePolicyAction::Permit);
-    stmt.sequence = Some(10);
-    stmt.match_prefix_lists = vec!["CUST_RANGE".to_string()];
-    stmt.set_local_preference = Some(250);
-    stmt.set_metric = Some(50);
-    stmt.set_tag = Some(4200);
+    add_pl(&mut cfg, "CUST_RANGE", "192.0.2.0/24", Some((25, 28)));
+    let stmt = rp_stmt(RoutePolicyAction::Permit, |s| {
+        s.sequence = Some(10);
+        s.match_prefix_lists = vec!["CUST_RANGE".into()];
+        s.set_local_preference = Some(250);
+        s.set_metric = Some(50);
+        s.set_tag = Some(4200);
+    });
     insert_policy(&mut cfg, "CUST_IN", vec![stmt]);
 
     // 1. Permit witness must be inside 192.0.2.0/24 with len in 25..=28 and carry mutations
@@ -1408,17 +1193,12 @@ fn minesweeper_transfer_bdd_chained_call_and_continue_semantics() {
 #[test]
 fn minesweeper_transfer_bdd_default_deny_and_negated_match() {
     let mut cfg = NeutralConfig::default();
-    insert_prefix_list(
-        &mut cfg,
-        "PRIVATE",
-        vec![pl_entry(10, "192.0.2.0/24", Some((24, 32)))],
-    );
+    add_pl(&mut cfg, "PRIVATE", "192.0.2.0/24", Some((24, 32)));
     insert_community_list(&mut cfg, "NO_EXPORT", &["65535:65281"]);
-
-    // Permit only if NOT in PRIVATE and NOT carrying NO_EXPORT; implicit default deny otherwise
-    let mut stmt = RoutePolicyStatement::new(RoutePolicyAction::Permit);
-    stmt.match_not_prefix_lists = vec!["PRIVATE".to_string()];
-    stmt.match_not_communities = vec!["NO_EXPORT".to_string()];
+    let stmt = rp_stmt(RoutePolicyAction::Permit, |s| {
+        s.match_not_prefix_lists = vec!["PRIVATE".into()];
+        s.match_not_communities = vec!["NO_EXPORT".into()];
+    });
     insert_policy(&mut cfg, "SAFE_EXPORT", vec![stmt]);
 
     // 1. PRIVATE prefix -> implicit default deny (Permit is UNSAT)

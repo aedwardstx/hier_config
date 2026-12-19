@@ -1,6 +1,6 @@
 use crate::common::{
-    access_iface, bundle_member_iface, device_with_interfaces, dot1q_subiface, l1_bidir, ni,
-    routed_iface, svi_iface, trunk_iface, v4, v6,
+    access_iface, assert_l2_same, assert_l3_edge, bundle_member_iface, device_with_interfaces,
+    dot1q_subiface, l1_bidir, ni, routed_iface, snap_devs, svi_iface, trunk_iface, v4, v6,
 };
 use hier_config_ir::{DEFAULT_VRF, IpPrefix, NeutralInterface, NeutralVlan};
 use hier_config_topology::layer2::parse_svi_vlan;
@@ -111,23 +111,13 @@ fn mismatched_native_and_tagged_vlans_block_l3_adjacency() {
         ],
     );
 
-    let synth = NetworkSnapshot::new()
-        .with_device("sw1", sw1)
-        .with_device("sw2", sw2)
+    let synth = snap_devs([("sw1", sw1), ("sw2", sw2)])
         .with_layer1(l1_bidir(&[("sw1", "Ethernet1", "sw2", "Ethernet1")]))
         .synthesize();
     assert!(synth.layer2.is_empty());
     assert!(synth.layer3.is_empty());
-    assert!(
-        !synth
-            .layer3
-            .contains_endpoints(&ni("sw1", "Vlan10"), &ni("sw2", "Vlan10"))
-    );
-    assert!(
-        !synth
-            .layer3
-            .contains_endpoints(&ni("sw1", "Vlan20"), &ni("sw2", "Vlan20"))
-    );
+    assert_l3_edge(&synth.layer3, ("sw1", "Vlan10"), ("sw2", "Vlan10"), false);
+    assert_l3_edge(&synth.layer3, ("sw1", "Vlan20"), ("sw2", "Vlan20"), false);
 }
 
 #[test]
@@ -154,27 +144,13 @@ fn trunk_allowed_vlan_intersection_scopes_svi_adjacencies() {
         ],
     );
 
-    let synth = NetworkSnapshot::new()
-        .with_device("sw1", sw1)
-        .with_device("sw2", sw2)
+    let synth = snap_devs([("sw1", sw1), ("sw2", sw2)])
         .with_layer1(l1_bidir(&[("sw1", "Ethernet1", "sw2", "Ethernet1")]))
         .synthesize();
     // VLAN 10 (native) and VLAN 20 (tagged) bridge across the trunk; VLAN 30 does not.
-    assert!(
-        synth
-            .layer3
-            .contains_endpoints(&ni("sw1", "Vlan10"), &ni("sw2", "Vlan10"))
-    );
-    assert!(
-        synth
-            .layer3
-            .contains_endpoints(&ni("sw1", "Vlan20"), &ni("sw2", "Vlan20"))
-    );
-    assert!(
-        !synth
-            .layer3
-            .contains_endpoints(&ni("sw1", "Vlan30"), &ni("sw2", "Vlan30"))
-    );
+    for (vlan, present) in [("Vlan10", true), ("Vlan20", true), ("Vlan30", false)] {
+        assert_l3_edge(&synth.layer3, ("sw1", vlan), ("sw2", vlan), present);
+    }
 }
 
 #[test]
@@ -195,16 +171,10 @@ fn access_to_trunk_mismatch_blocks_svi_l3_adjacency() {
         ],
     );
 
-    let synth = NetworkSnapshot::new()
-        .with_device("sw1", sw1)
-        .with_device("sw2", sw2)
+    let synth = snap_devs([("sw1", sw1), ("sw2", sw2)])
         .with_layer1(l1_bidir(&[("sw1", "Ethernet1", "sw2", "Ethernet1")]))
         .synthesize();
-    assert!(
-        !synth
-            .layer3
-            .contains_endpoints(&ni("sw1", "Vlan10"), &ni("sw2", "Vlan10"))
-    );
+    assert_l3_edge(&synth.layer3, ("sw1", "Vlan10"), ("sw2", "Vlan10"), false);
 }
 
 #[test]
@@ -309,21 +279,10 @@ fn inactive_vlan_blocks_switching_and_svi_attachment() {
         .vlans
         .insert(10, NeutralVlan::new(10));
 
-    let l1 = Layer1Topology::new().with_bidirectional_edge(
-        NodeInterface::new("sw1", "Ethernet1"),
-        NodeInterface::new("sw2", "Ethernet1"),
-    );
-
-    let snapshot = NetworkSnapshot::new()
-        .with_device("sw1", sw1)
-        .with_device("sw2", sw2)
-        .with_layer1(l1);
-
-    let synth = snapshot.synthesize();
-    assert!(!synth.layer3.contains_endpoints(
-        &NodeInterface::new("sw1", "Vlan10"),
-        &NodeInterface::new("sw2", "Vlan10"),
-    ));
+    let synth = snap_devs([("sw1", sw1), ("sw2", sw2)])
+        .with_layer1(l1_bidir(&[("sw1", "Ethernet1", "sw2", "Ethernet1")]))
+        .synthesize();
+    assert_l3_edge(&synth.layer3, ("sw1", "Vlan10"), ("sw2", "Vlan10"), false);
 }
 
 #[test]
@@ -379,18 +338,9 @@ fn rfc3021_slash31_p2p_vs_slash24_broadcast_and_ipv6_peering() {
 
     // /24 valid hosts peer (r1 <-> r2 and r2 <-> r4), but duplicate IP (r1 <-> r4)
     // and mismatched mask (r3 /25) and network/broadcast (10.3.0.0/24 & .255/24) do not.
-    assert!(l3.contains_endpoints(
-        &NodeInterface::new("r1", "Ethernet2"),
-        &NodeInterface::new("r2", "Ethernet2"),
-    ));
-    assert!(!l3.contains_endpoints(
-        &NodeInterface::new("r1", "Ethernet2"),
-        &NodeInterface::new("r4", "Ethernet2"),
-    ));
-    assert!(!l3.contains_endpoints(
-        &NodeInterface::new("r1", "Ethernet2"),
-        &NodeInterface::new("r3", "Ethernet2"),
-    ));
+    assert_l3_edge(&l3, ("r1", "Ethernet2"), ("r2", "Ethernet2"), true);
+    assert_l3_edge(&l3, ("r1", "Ethernet2"), ("r4", "Ethernet2"), false);
+    assert_l3_edge(&l3, ("r1", "Ethernet2"), ("r3", "Ethernet2"), false);
     assert!(
         !l3.edges()
             .iter()
@@ -398,7 +348,7 @@ fn rfc3021_slash31_p2p_vs_slash24_broadcast_and_ipv6_peering() {
     );
 
     // IPv6 /64 valid unicast peers, while subnet-router anycast (2001:db8:3::/64) is excluded.
-    let v6_edges = l3.neighbors(&NodeInterface::new("r1", "Ethernet3"));
+    let v6_edges = l3.neighbors(&ni("r1", "Ethernet3"));
     assert_eq!(v6_edges.len(), 1);
     assert_eq!(v6_edges[0].prefix, IpPrefix::V6(v6("2001:db8:2::/64")));
 }
@@ -410,63 +360,52 @@ fn loopback_slash32_and_slash128_are_excluded_from_l3_adjacencies() {
     let mut r2_lo = routed_iface("Loopback0", &["192.0.2.2/32"]);
     r2_lo.l3_mut().ipv6_addresses.push(v6("2001:db8::2/128"));
 
-    let snapshot = NetworkSnapshot::new()
-        .with_device("r1", device_with_interfaces("r1", [r1_lo]))
-        .with_device("r2", device_with_interfaces("r2", [r2_lo]));
-
-    let l3 = snapshot.synthesize_layer3();
+    let l3 = snap_devs([
+        ("r1", device_with_interfaces("r1", [r1_lo])),
+        ("r2", device_with_interfaces("r2", [r2_lo])),
+    ])
+    .synthesize_layer3();
     assert!(l3.is_empty());
 
-    assert!(!is_valid_ipv4_peering_address(v4("0.0.0.0/0")));
-    assert!(!is_valid_ipv4_peering_address(v4("192.0.2.1/32")));
-    assert!(is_valid_ipv4_peering_address(v4("10.0.0.0/31")));
-    assert!(is_valid_ipv4_peering_address(v4("10.0.0.1/31")));
-    assert!(!is_valid_ipv6_peering_address(v6("::/0")));
-    assert!(!is_valid_ipv6_peering_address(v6("2001:db8::1/128")));
-    assert!(is_valid_ipv6_peering_address(v6("2001:db8::/127")));
+    for (s, ok) in [
+        ("0.0.0.0/0", false),
+        ("192.0.2.1/32", false),
+        ("10.0.0.0/31", true),
+        ("10.0.0.1/31", true),
+    ] {
+        assert_eq!(is_valid_ipv4_peering_address(v4(s)), ok);
+    }
+    for (s, ok) in [
+        ("::/0", false),
+        ("2001:db8::1/128", false),
+        ("2001:db8::/127", true),
+    ] {
+        assert_eq!(is_valid_ipv6_peering_address(v6(s)), ok);
+    }
 }
 
 #[test]
 fn strict_vrf_isolation_prevents_cross_vrf_peering() {
-    let mut r1_red = routed_iface("Ethernet1", &["10.10.0.1/24"]);
-    r1_red.l3_mut().vrf = Some("red".to_string());
-
-    let mut r2_blue = routed_iface("Ethernet1", &["10.10.0.2/24"]);
-    r2_blue.l3_mut().vrf = Some("blue".to_string());
-
-    let mut r3_red = routed_iface("Ethernet1", &["10.10.0.3/24"]);
-    r3_red.l3_mut().vrf = Some("red".to_string());
+    let vrf_dev = |name: &str, ip: &str, vrf: &str| {
+        let mut iface = routed_iface("Ethernet1", &[ip]);
+        iface.l3_mut().vrf = Some(vrf.to_string());
+        device_with_interfaces(name, [iface])
+    };
 
     // Even with explicit L1 wiring between r1 (red) and r2 (blue), VRF isolation blocks L3.
-    let l1 = Layer1Topology::new()
-        .with_bidirectional_edge(
-            NodeInterface::new("r1", "Ethernet1"),
-            NodeInterface::new("r2", "Ethernet1"),
-        )
-        .with_bidirectional_edge(
-            NodeInterface::new("r1", "Ethernet1"),
-            NodeInterface::new("r3", "Ethernet1"),
-        );
-
-    let snapshot = NetworkSnapshot::new()
-        .with_device("r1", device_with_interfaces("r1", [r1_red]))
-        .with_device("r2", device_with_interfaces("r2", [r2_blue]))
-        .with_device("r3", device_with_interfaces("r3", [r3_red]))
-        .with_layer1(l1);
-
-    let l3 = snapshot.synthesize_layer3();
-    assert!(!l3.contains_endpoints(
-        &NodeInterface::new("r1", "Ethernet1"),
-        &NodeInterface::new("r2", "Ethernet1"),
-    ));
-    assert!(l3.contains_endpoints(
-        &NodeInterface::new("r1", "Ethernet1"),
-        &NodeInterface::new("r3", "Ethernet1"),
-    ));
-    assert_eq!(
-        l3.neighbors(&NodeInterface::new("r1", "Ethernet1"))[0].vrf,
-        "red"
-    );
+    let l3 = snap_devs([
+        ("r1", vrf_dev("r1", "10.10.0.1/24", "red")),
+        ("r2", vrf_dev("r2", "10.10.0.2/24", "blue")),
+        ("r3", vrf_dev("r3", "10.10.0.3/24", "red")),
+    ])
+    .with_layer1(l1_bidir(&[
+        ("r1", "Ethernet1", "r2", "Ethernet1"),
+        ("r1", "Ethernet1", "r3", "Ethernet1"),
+    ]))
+    .synthesize_layer3();
+    assert_l3_edge(&l3, ("r1", "Ethernet1"), ("r2", "Ethernet1"), false);
+    assert_l3_edge(&l3, ("r1", "Ethernet1"), ("r3", "Ethernet1"), true);
+    assert_eq!(l3.neighbors(&ni("r1", "Ethernet1"))[0].vrf, "red");
 }
 
 #[test]
@@ -495,46 +434,38 @@ fn host_endpoint_attachment_over_access_port_and_svi() {
         .with_ipv4(v4("10.0.10.12/24"))
         .with_enabled(false);
 
-    let l1 = Layer1Topology::new()
-        .with_bidirectional_edge(
-            NodeInterface::new("web-1", "eth0"),
-            NodeInterface::new("sw1", "Ethernet1"),
-        )
-        .with_bidirectional_edge(
-            NodeInterface::new("web-2", "eth0"),
-            NodeInterface::new("sw1", "Ethernet2"),
-        )
-        .with_bidirectional_edge(
-            NodeInterface::new("web-down", "eth0"),
-            NodeInterface::new("sw1", "Ethernet3"),
-        );
-
     let snapshot = NetworkSnapshot::new()
         .with_device("sw1", sw1)
         .with_host(host_a)
         .with_host(host_b)
         .with_host(host_down)
-        .with_layer1(l1);
+        .with_layer1(l1_bidir(&[
+            ("web-1", "eth0", "sw1", "Ethernet1"),
+            ("web-2", "eth0", "sw1", "Ethernet2"),
+            ("web-down", "eth0", "sw1", "Ethernet3"),
+        ]));
 
     assert_eq!(snapshot.devices().len(), 1);
     assert_eq!(snapshot.hosts().len(), 3);
     assert!(snapshot.host("web-1").is_some());
 
     let synth = snapshot.synthesize();
-    let web1 = NodeInterface::new("web-1", "eth0");
-    let web2 = NodeInterface::new("web-2", "eth0");
-    let web_down = NodeInterface::new("web-down", "eth0");
-    let svi10 = NodeInterface::new("sw1", "Vlan10");
+    let (web1, web2, web_down, svi10) = (
+        ("web-1", "eth0"),
+        ("web-2", "eth0"),
+        ("web-down", "eth0"),
+        ("sw1", "Vlan10"),
+    );
 
-    assert!(synth.layer2.in_same_broadcast_domain(&web1, &svi10));
-    assert!(synth.layer2.in_same_broadcast_domain(&web1, &web2));
-    assert!(!synth.layer2.in_same_broadcast_domain(&web1, &web_down));
+    assert_l2_same(&synth.layer2, web1, svi10, true);
+    assert_l2_same(&synth.layer2, web1, web2, true);
+    assert_l2_same(&synth.layer2, web1, web_down, false);
     assert_ne!(synth.layer2.broadcast_domains(), []);
 
-    assert!(synth.layer3.contains_endpoints(&web1, &svi10));
-    assert!(synth.layer3.contains_endpoints(&web2, &svi10));
-    assert!(synth.layer3.contains_endpoints(&web1, &web2));
-    assert!(!synth.layer3.contains_endpoints(&web_down, &svi10));
+    assert_l3_edge(&synth.layer3, web1, svi10, true);
+    assert_l3_edge(&synth.layer3, web2, svi10, true);
+    assert_l3_edge(&synth.layer3, web1, web2, true);
+    assert_l3_edge(&synth.layer3, web_down, svi10, false);
 
     // Verify JSON round-trip of the synthesized topology.
     let json = serde_json::to_string(&synth).expect("serialize topology");
@@ -562,56 +493,50 @@ fn access_to_access_and_untagged_to_trunk_native_bridge_correctly() {
     );
     let r1 = device_with_interfaces("r1", [routed_iface("Ethernet1", &["10.0.10.3/24"])]);
 
-    let l1 = Layer1Topology::new()
-        .with_bidirectional_edge(
-            NodeInterface::new("sw1", "Ethernet1"),
-            NodeInterface::new("sw2", "Ethernet1"),
-        )
-        .with_bidirectional_edge(
-            NodeInterface::new("sw1", "Ethernet2"),
-            NodeInterface::new("r1", "Ethernet1"),
-        );
-
-    let snapshot = NetworkSnapshot::new()
-        .with_device("sw1", sw1)
-        .with_device("sw2", sw2)
-        .with_device("r1", r1)
-        .with_layer1(l1);
-
-    let synth = snapshot.synthesize();
-    let sw1_svi = NodeInterface::new("sw1", "Vlan10");
-    let sw2_svi = NodeInterface::new("sw2", "Vlan10");
-    let r1_eth1 = NodeInterface::new("r1", "Ethernet1");
-
-    assert!(synth.layer3.contains_endpoints(&sw1_svi, &sw2_svi));
-    assert!(synth.layer3.contains_endpoints(&sw1_svi, &r1_eth1));
-    assert!(synth.layer3.contains_endpoints(&sw2_svi, &r1_eth1));
+    let synth = snap_devs([("sw1", sw1), ("sw2", sw2), ("r1", r1)])
+        .with_layer1(l1_bidir(&[
+            ("sw1", "Ethernet1", "sw2", "Ethernet1"),
+            ("sw1", "Ethernet2", "r1", "Ethernet1"),
+        ]))
+        .synthesize();
+    for (a, b) in [
+        (("sw1", "Vlan10"), ("sw2", "Vlan10")),
+        (("sw1", "Vlan10"), ("r1", "Ethernet1")),
+        (("sw2", "Vlan10"), ("r1", "Ethernet1")),
+    ] {
+        assert_l3_edge(&synth.layer3, a, b, true);
+    }
 }
 
 #[test]
 fn svi_name_parsing_and_layer2_node_helpers() {
-    assert_eq!(parse_svi_vlan("Vlan10"), Some(10));
-    assert_eq!(parse_svi_vlan("vlan4094"), Some(4094));
-    assert_eq!(parse_svi_vlan("vlan.100"), Some(100));
-    assert_eq!(parse_svi_vlan("irb.20"), Some(20));
-    assert_eq!(parse_svi_vlan("Vlan0"), None);
-    assert_eq!(parse_svi_vlan("Vlan4095"), None);
-    assert_eq!(parse_svi_vlan("Vlan"), None);
-    assert_eq!(parse_svi_vlan("GigabitEthernet0/1"), None);
+    for (name, expected) in [
+        ("Vlan10", Some(10)),
+        ("vlan4094", Some(4094)),
+        ("vlan.100", Some(100)),
+        ("irb.20", Some(20)),
+        ("Vlan0", None),
+        ("Vlan4095", None),
+        ("Vlan", None),
+        ("GigabitEthernet0/1", None),
+    ] {
+        assert_eq!(parse_svi_vlan(name), expected);
+    }
 
     let node = Layer2Node::new("sw1", "Vlan10", Some(10));
-    assert_eq!(node.node_interface(), NodeInterface::new("sw1", "Vlan10"));
+    assert_eq!(node.node_interface(), ni("sw1", "Vlan10"));
 
     // Verify default/empty constructors and L2-only switchport exclusion from L3.
     let mut sw_only = access_iface("Ethernet1", 10);
     sw_only.l3_mut().ipv4_addresses.push(v4("10.0.10.99/24"));
-    let snapshot = NetworkSnapshot::new()
-        .with_device("sw1", device_with_interfaces("sw1", [sw_only]))
-        .with_device(
+    let l3 = snap_devs([
+        ("sw1", device_with_interfaces("sw1", [sw_only])),
+        (
             "r1",
             device_with_interfaces("r1", [routed_iface("Ethernet1", &["10.0.10.1/24"])]),
-        );
-    let l3 = snapshot.synthesize_layer3();
+        ),
+    ])
+    .synthesize_layer3();
     assert!(l3.is_empty());
 
     // Verify multi-VLAN allowed set helper compiles cleanly.
@@ -640,9 +565,7 @@ fn routed_dot1q_subinterfaces_on_lag_peer_with_switch_svis() {
         ],
     );
 
-    let synth = NetworkSnapshot::new()
-        .with_device("r1", r1)
-        .with_device("sw1", sw1)
+    let synth = snap_devs([("r1", r1), ("sw1", sw1)])
         .with_layer1(l1_bidir(&[(
             "r1",
             "GigabitEthernet0/1",
@@ -650,19 +573,22 @@ fn routed_dot1q_subinterfaces_on_lag_peer_with_switch_svis() {
             "Ethernet1",
         )]))
         .synthesize();
-    assert!(
-        synth
-            .layer3
-            .contains_endpoints(&ni("r1", "Port-channel1.10"), &ni("sw1", "Vlan10"))
+    assert_l3_edge(
+        &synth.layer3,
+        ("r1", "Port-channel1.10"),
+        ("sw1", "Vlan10"),
+        true,
     );
-    assert!(
-        synth
-            .layer3
-            .contains_endpoints(&ni("r1", "Port-channel1.20"), &ni("sw1", "Vlan20"))
+    assert_l3_edge(
+        &synth.layer3,
+        ("r1", "Port-channel1.20"),
+        ("sw1", "Vlan20"),
+        true,
     );
-    assert!(
-        !synth
-            .layer3
-            .contains_endpoints(&ni("r1", "Port-channel1.10"), &ni("sw1", "Vlan20"))
+    assert_l3_edge(
+        &synth.layer3,
+        ("r1", "Port-channel1.10"),
+        ("sw1", "Vlan20"),
+        false,
     );
 }

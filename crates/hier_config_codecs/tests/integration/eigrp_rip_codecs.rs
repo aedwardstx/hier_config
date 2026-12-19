@@ -3,22 +3,22 @@
 //!
 //! All IPv4 addresses strictly use RFC 5737 documentation ranges.
 
-use crate::common::{assert_contains_all, lower_raw, render_config, tree_text};
+use crate::common::{
+    assert_all, assert_contains_all, assert_eqs, lower_raw, render_and_relower, tree_text,
+};
 use std::net::Ipv4Addr;
 
-use hier_config_codecs::lower_tree;
 use hier_config_core::Platform;
-use hier_config_ir::{EigrpKValues, RenderMode};
+use hier_config_ir::EigrpKValues;
 
 fn round_trip(platform: Platform, raw: &str) -> (hier_config_ir::NeutralDeviceConfig, String) {
     let lowered = lower_raw(platform, raw);
-    let rendered = render_config(&lowered, platform, RenderMode::Strict);
-    let re_lowered = lower_tree(&rendered.tree).expect("re-lower rendered config");
+    let (tree, re_lowered) = render_and_relower(&lowered, platform);
     assert_eq!(
         lowered.neutral, re_lowered.neutral,
-        "IR model mismatch for {platform:?}"
+        "IR mismatch {platform:?}"
     );
-    (lowered, tree_text(&rendered.tree))
+    (lowered, tree_text(&tree))
 }
 
 #[test]
@@ -46,22 +46,18 @@ router eigrp 100
 ";
 
     let (lowered, rendered_text) = round_trip(Platform::CiscoIos, cfg);
-
-    let gi = &lowered.neutral.interfaces["GigabitEthernet0/1"];
-    let eigrp_if = gi.eigrp().expect("eigrp interface config");
-    assert_eq!(eigrp_if.bandwidth_kbps, Some(100_000));
-    assert_eq!(eigrp_if.delay_tens_usec, Some(50));
-
-    assert_eq!(lowered.neutral.routing.eigrp_processes.len(), 1);
+    let eigrp_if = lowered.neutral.interfaces["GigabitEthernet0/1"]
+        .eigrp()
+        .expect("eigrp if");
     let eigrp = &lowered.neutral.routing.eigrp_processes[0];
-    assert_eq!(eigrp.asn, 100);
-    assert_eq!(eigrp.router_id, Some(Ipv4Addr::new(203, 0, 113, 1)));
-    assert_eq!(eigrp.k_values, EigrpKValues::new(1, 0, 2, 0, 0));
-    assert_eq!(eigrp.networks.len(), 2);
-    assert!(eigrp.passive_interfaces.contains("Loopback0"));
-    assert!(eigrp.redistribute_connected && eigrp.redistribute_static);
-    assert_eq!((eigrp.internal_ad, eigrp.external_ad), (85, 165));
-
+    assert_all!(eigrp.passive_interfaces.contains("Loopback0"); eigrp.redistribute_connected && eigrp.redistribute_static);
+    assert_eqs!(
+        eigrp_if.bandwidth_kbps => Some(100_000); eigrp_if.delay_tens_usec => Some(50);
+        lowered.neutral.routing.eigrp_processes.len() => 1; eigrp.asn => 100;
+        eigrp.router_id => Some(Ipv4Addr::new(203, 0, 113, 1));
+        eigrp.k_values => EigrpKValues::new(1, 0, 2, 0, 0); eigrp.networks.len() => 2;
+        (eigrp.internal_ad, eigrp.external_ad) => (85, 165);
+    );
     assert_contains_all(
         &rendered_text,
         &[
@@ -126,21 +122,15 @@ router rip
 ";
 
     let (lowered, rendered_text) = round_trip(Platform::CiscoNxos, cfg);
-    let eth = &lowered.neutral.interfaces["Ethernet1/1"];
-    let eigrp_if = eth.eigrp().expect("eigrp if");
-    assert_eq!(eigrp_if.asn, Some(200));
-    assert!(eigrp_if.passive);
-    assert_eq!(eigrp_if.bandwidth_kbps, Some(1_000_000));
-    assert_eq!(eigrp_if.delay_tens_usec, Some(10));
-
-    assert_eq!(lowered.neutral.routing.eigrp_processes.len(), 1);
-    assert!(lowered.neutral.routing.eigrp_processes[0].passive_interface_default);
-    assert!(
-        lowered.neutral.routing.eigrp_processes[0]
-            .active_interfaces
-            .contains("Ethernet1/1")
+    let eigrp_if = lowered.neutral.interfaces["Ethernet1/1"]
+        .eigrp()
+        .expect("eigrp if");
+    let eigrp = &lowered.neutral.routing.eigrp_processes[0];
+    assert_all!(eigrp_if.passive; eigrp.passive_interface_default; eigrp.active_interfaces.contains("Ethernet1/1"));
+    assert_eqs!(
+        eigrp_if.asn => Some(200); eigrp_if.bandwidth_kbps => Some(1_000_000); eigrp_if.delay_tens_usec => Some(10);
+        lowered.neutral.routing.eigrp_processes.len() => 1; lowered.neutral.routing.rip_processes.len() => 1;
     );
-    assert_eq!(lowered.neutral.routing.rip_processes.len(), 1);
     assert_contains_all(
         &rendered_text,
         &["router eigrp 200", "ip router eigrp 200", "router rip"],

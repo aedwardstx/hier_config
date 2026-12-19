@@ -335,6 +335,19 @@ macro_rules! lazy_dispatch {
         }
         lazy_dispatch! { $($rest)* }
     };
+    (tier0_snap_eval $( #[doc = $d:literal] )* $m:ident => $q:path; $($rest:tt)*) => {
+        $( #[doc = $d] )*
+        ///
+        /// # Errors
+        /// Returns [`QuestionError`] if hydration fails.
+        pub fn $m(&mut self, nodes: &[String]) -> Result<AnswerTable, QuestionError> {
+            let scoped = self.prepare_node_local(nodes, false)?;
+            let mut q = <$q>::new();
+            q.nodes = nodes.to_vec();
+            Ok(q.evaluate(&scoped))
+        }
+        lazy_dispatch! { $($rest)* }
+    };
     (multicast_dp $( #[doc = $d:literal] )* $m:ident => $q:path; $($rest:tt)*) => {
         $( #[doc = $d] )*
         ///
@@ -655,6 +668,21 @@ impl LazySnapshot {
         tier0_snap
         /// Executes `interface_properties` (Tier 0 when `nodes` is non-empty).
         interface_properties(dormant = false) => InterfacePropertiesQuestion;
+        tier0_snap
+        /// Executes `unknowns_ledger` (Tier 0 when `nodes` is non-empty).
+        unknowns_ledger(dormant = false) => UnknownsLedgerQuestion;
+        tier0_snap
+        /// Reports per-node configuration properties (Tier 0 when `nodes` is non-empty).
+        node_properties(dormant = false) => NodePropertiesQuestion;
+
+        tier0_snap_eval
+        /// Inventories Ring 1b programmatic APIs, flow exporters, telemetry subscriptions,
+        /// and Ring 2 telemetry agents (Tier 0 when `nodes` is non-empty).
+        telemetry_and_flow => crate::management_questions::TelemetryAndFlowQuestion;
+        tier0_snap_eval
+        /// Inventories Ring 2 vendor extensions and cross-vendor portability dispositions
+        /// (Tier 0 when `nodes` is non-empty).
+        vendor_extensions => crate::management_questions::VendorExtensionsQuestion;
 
         tier0_snap_res
         /// Executes `filter_line_reachability` (Tier 0 when `nodes` is non-empty).
@@ -1136,20 +1164,6 @@ impl LazySnapshot {
         Ok(q.execute(&dp))
     }
 
-    /// Executes `unknowns_ledger` (Tier 0 when `nodes` is non-empty).
-    ///
-    /// # Errors
-    ///
-    /// Returns [`QuestionError`] if hydration fails.
-    pub fn unknowns_ledger(&mut self, nodes: &[String]) -> Result<AnswerTable, QuestionError> {
-        let scoped = self.prepare_node_local(nodes, false)?;
-        let mut q = UnknownsLedgerQuestion::new();
-        if !nodes.is_empty() {
-            q = q.with_nodes(nodes.iter().cloned());
-        }
-        Ok(q.execute(&scoped))
-    }
-
     /// Computes the epistemic [`EpistemicVerdict`] (`Proven`, `Conditional`,
     /// or `Unverifiable`) for `nodes` (Tier 0 when `nodes` is non-empty).
     ///
@@ -1183,32 +1197,6 @@ impl LazySnapshot {
         let q = crate::management_questions::ManagementPostureQuestion {
             nodes: nodes.to_vec(),
             failures_only,
-        };
-        Ok(q.evaluate(&scoped))
-    }
-
-    /// Inventories Ring 1b programmatic APIs, flow exporters, telemetry subscriptions,
-    /// and Ring 2 telemetry agents (Tier 0 when `nodes` is non-empty).
-    ///
-    /// # Errors
-    /// Returns [`QuestionError`] if hydration fails.
-    pub fn telemetry_and_flow(&mut self, nodes: &[String]) -> Result<AnswerTable, QuestionError> {
-        let scoped = self.prepare_node_local(nodes, false)?;
-        let q = crate::management_questions::TelemetryAndFlowQuestion {
-            nodes: nodes.to_vec(),
-        };
-        Ok(q.evaluate(&scoped))
-    }
-
-    /// Inventories Ring 2 vendor extensions and cross-vendor portability dispositions
-    /// (Tier 0 when `nodes` is non-empty).
-    ///
-    /// # Errors
-    /// Returns [`QuestionError`] if hydration fails.
-    pub fn vendor_extensions(&mut self, nodes: &[String]) -> Result<AnswerTable, QuestionError> {
-        let scoped = self.prepare_node_local(nodes, false)?;
-        let q = crate::management_questions::VendorExtensionsQuestion {
-            nodes: nodes.to_vec(),
         };
         Ok(q.evaluate(&scoped))
     }
@@ -1269,16 +1257,6 @@ impl LazySnapshot {
             .execute_same_snapshot(&scoped)
     }
 
-    /// Reports per-node configuration properties (Tier 0 when `nodes` is non-empty).
-    ///
-    /// # Errors
-    ///
-    /// Returns [`QuestionError`] if hydration fails.
-    pub fn node_properties(&mut self, nodes: &[String]) -> Result<AnswerTable, QuestionError> {
-        let scoped = self.prepare_node_local(nodes, false)?;
-        Ok(NodePropertiesQuestion::new().execute(&scoped))
-    }
-
     /// Pre-scans raw device configs for multicast/MVPN/mLDP/BIER tokens and expands
     /// to the connected L1/L3/BGP component closure so multi-hop core transit routers
     /// are hydrated (`lazy == eager` parity) while disconnected unicast enclaves and
@@ -1312,34 +1290,11 @@ impl LazySnapshot {
         if mc_nodes.len() == self.sources.len() {
             return self.materialize();
         }
-        self.ensure_aux_files_loaded()?;
-        self.ensure_ip_index()?;
-
-        let mut scope: BTreeSet<String> = mc_nodes.into_iter().collect();
-        if let Some(s) = seed_node
-            && self.sources.contains_key(s)
-        {
-            scope.insert(s.to_string());
+        let mut seed_nodes = mc_nodes;
+        if let Some(s) = seed_node {
+            seed_nodes.push(s.to_string());
         }
-        let mut worklist: VecDeque<String> = scope.iter().cloned().collect();
-        while let Some(cur) = worklist.pop_front() {
-            if let Some(l1) = &self.layer1_topology {
-                for peer in l1_neighbors_of(l1, &cur) {
-                    if self.sources.contains_key(&peer) && scope.insert(peer.clone()) {
-                        worklist.push_back(peer);
-                    }
-                }
-            }
-            if let Some(idx) = &self.ip_index {
-                for peer in idx.direct_neighbors_of(&cur) {
-                    if self.sources.contains_key(&peer) && scope.insert(peer.clone()) {
-                        worklist.push_back(peer);
-                    }
-                }
-            }
-        }
-
-        let ordered: Vec<String> = scope.into_iter().collect();
+        let ordered: Vec<String> = self.expand_cone(&seed_nodes, &[])?.into_iter().collect();
         self.hydrate_devices(&ordered, self.default_lowering_mode)?;
         Ok(self.build_scoped_snapshot(&ordered))
     }
@@ -1829,14 +1784,18 @@ fn l1_neighbors_of(topology: &Layer1Topology, device: &str) -> Vec<String> {
 }
 
 fn is_skipped_dir_file(path: &Path) -> bool {
-    let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
-        return true;
-    };
-    name.starts_with('.')
-        || name == "layer1_topology.json"
-        || name == "facts.json"
-        || name == "isp_configuration.json"
-        || name == "manifest.json"
+    path.file_name()
+        .and_then(|s| s.to_str())
+        .is_none_or(|name| {
+            name.starts_with('.')
+                || matches!(
+                    name,
+                    "layer1_topology.json"
+                        | "facts.json"
+                        | "isp_configuration.json"
+                        | "manifest.json"
+                )
+        })
 }
 
 fn find_optional_json(dir: &Path, filename: &str) -> Option<PathBuf> {
@@ -2036,20 +1995,23 @@ fn collect_audit_seeds(
 }
 
 fn text_has_multicast_tokens(text: &str) -> bool {
+    const TOKENS: &[&str] = &[
+        "pim",
+        "mvpn",
+        "mldp",
+        "bier",
+        "msdp",
+        "multicast",
+        "igmp",
+        "mld",
+        "smet",
+        "oism",
+        "mdt ",
+        "mroute",
+        "p2mp",
+        "tree-sid",
+        "provider-tunnel",
+    ];
     let lower = text.to_ascii_lowercase();
-    lower.contains("pim")
-        || lower.contains("mvpn")
-        || lower.contains("mldp")
-        || lower.contains("bier")
-        || lower.contains("msdp")
-        || lower.contains("multicast")
-        || lower.contains("igmp")
-        || lower.contains("mld")
-        || lower.contains("smet")
-        || lower.contains("oism")
-        || lower.contains("mdt ")
-        || lower.contains("mroute")
-        || lower.contains("p2mp")
-        || lower.contains("tree-sid")
-        || lower.contains("provider-tunnel")
+    TOKENS.iter().any(|t| lower.contains(t))
 }

@@ -3,10 +3,11 @@
 //!
 //! All test IP addresses strictly use RFC 5737 (IPv4) ranges.
 
+use crate::common::{row_str, snap_from_models, svec};
 use hier_config_dataplane::{BgpRouteConstraints, PrefixSpaceConstraint};
 use hier_config_ir::{
-    AclAction, BgpPeerGroup, BgpProcess, IpPrefix, NeutralConfig, NeutralDeviceConfig, PrefixList,
-    PrefixListEntry, RoutePolicy, RoutePolicyAction, RoutePolicyStatement,
+    AclAction, BgpPeerGroup, BgpProcess, IpPrefix, NeutralConfig, PrefixList, PrefixListEntry,
+    RoutePolicy, RoutePolicyAction, RoutePolicyStatement,
 };
 use hier_config_questions::{
     ComparePeerGroupPoliciesQuestion, CompareRoutePoliciesQuestion, RoutePolicyDirection,
@@ -23,85 +24,62 @@ fn build_test_snapshot() -> NetworkSnapshot {
     let mut cfg = NeutralConfig::new();
     cfg.system.hostname = Some("edge-r1".to_string());
 
-    cfg.policy_mut().prefix_lists.insert(
-        "RFC5737_A".to_string(),
-        PrefixList {
-            name: "RFC5737_A".to_string(),
-            entries: vec![PrefixListEntry {
-                sequence: Some(10),
-                action: AclAction::Permit,
-                prefix: p4("192.0.2.0/24"),
-                min_prefix_len: Some(24),
-                max_prefix_len: Some(28),
-            }],
-        },
-    );
-    cfg.policy_mut().prefix_lists.insert(
-        "RFC5737_B".to_string(),
-        PrefixList {
-            name: "RFC5737_B".to_string(),
-            entries: vec![PrefixListEntry {
-                sequence: Some(10),
-                action: AclAction::Permit,
-                prefix: p4("198.51.100.0/24"),
-                min_prefix_len: Some(24),
-                max_prefix_len: Some(28),
-            }],
-        },
-    );
+    for (name, cidr) in [
+        ("RFC5737_A", "192.0.2.0/24"),
+        ("RFC5737_B", "198.51.100.0/24"),
+    ] {
+        cfg.policy_mut().prefix_lists.insert(
+            name.to_string(),
+            PrefixList {
+                name: name.to_string(),
+                entries: vec![PrefixListEntry {
+                    sequence: Some(10),
+                    action: AclAction::Permit,
+                    prefix: p4(cidr),
+                    min_prefix_len: Some(24),
+                    max_prefix_len: Some(28),
+                }],
+            },
+        );
+    }
 
-    // SAFE_IN: denies 198.51.100.0/24..28, permits 192.0.2.0/24..28 with LP=200
-    let mut deny_b = RoutePolicyStatement::new(RoutePolicyAction::Deny);
-    deny_b.match_prefix_lists = vec!["RFC5737_B".to_string()];
+    let mk_stmt = |act, pl: &str, lp: Option<u32>| {
+        let mut s = RoutePolicyStatement::new(act);
+        s.match_prefix_lists = vec![pl.to_string()];
+        s.set_local_preference = lp;
+        s
+    };
+    let deny_b = mk_stmt(RoutePolicyAction::Deny, "RFC5737_B", None);
+    let permit_a = mk_stmt(RoutePolicyAction::Permit, "RFC5737_A", Some(200));
+    let permit_b = mk_stmt(RoutePolicyAction::Permit, "RFC5737_B", Some(150));
 
-    let mut permit_a = RoutePolicyStatement::new(RoutePolicyAction::Permit);
-    permit_a.match_prefix_lists = vec!["RFC5737_A".to_string()];
-    permit_a.set_local_preference = Some(200);
-
-    cfg.policy_mut().route_policies.insert(
-        "SAFE_IN".to_string(),
-        RoutePolicy {
-            name: "SAFE_IN".to_string(),
-            statements: vec![deny_b, permit_a.clone()],
-        },
-    );
-
-    // EQUIV_IN: directly permits only 192.0.2.0/24..28 with LP=200 (equivalent to SAFE_IN!)
-    cfg.policy_mut().route_policies.insert(
-        "EQUIV_IN".to_string(),
-        RoutePolicy {
-            name: "EQUIV_IN".to_string(),
-            statements: vec![permit_a.clone()],
-        },
-    );
-
-    // LEAKY_IN: permits 192.0.2.0/24..28 with LP=200 AND permits 198.51.100.0/24..28 with LP=150
-    let mut permit_b = RoutePolicyStatement::new(RoutePolicyAction::Permit);
-    permit_b.match_prefix_lists = vec!["RFC5737_B".to_string()];
-    permit_b.set_local_preference = Some(150);
-
-    cfg.policy_mut().route_policies.insert(
-        "LEAKY_IN".to_string(),
-        RoutePolicy {
-            name: "LEAKY_IN".to_string(),
-            statements: vec![permit_a, permit_b],
-        },
-    );
-
-    let mut pg_safe = BgpPeerGroup::new("PG_SAFE");
-    pg_safe.import_policy = Some("SAFE_IN".to_string());
-    pg_safe.export_policy = Some("SAFE_IN".to_string());
-
-    let mut pg_equiv = BgpPeerGroup::new("PG_EQUIV");
-    pg_equiv.import_policy = Some("EQUIV_IN".to_string());
-    pg_equiv.export_policy = Some("LEAKY_IN".to_string());
+    for (name, statements) in [
+        ("SAFE_IN", vec![deny_b, permit_a.clone()]),
+        ("EQUIV_IN", vec![permit_a.clone()]),
+        ("LEAKY_IN", vec![permit_a, permit_b]),
+    ] {
+        cfg.policy_mut().route_policies.insert(
+            name.to_string(),
+            RoutePolicy {
+                name: name.to_string(),
+                statements,
+            },
+        );
+    }
 
     let mut bgp = BgpProcess::new(65001);
-    bgp.peer_groups.insert(pg_safe.name.clone(), pg_safe);
-    bgp.peer_groups.insert(pg_equiv.name.clone(), pg_equiv);
+    for (name, imp, exp) in [
+        ("PG_SAFE", "SAFE_IN", "SAFE_IN"),
+        ("PG_EQUIV", "EQUIV_IN", "LEAKY_IN"),
+    ] {
+        let mut pg = BgpPeerGroup::new(name);
+        pg.import_policy = Some(imp.to_string());
+        pg.export_policy = Some(exp.to_string());
+        bgp.peer_groups.insert(name.to_string(), pg);
+    }
     cfg.routing.bgp_processes.push(bgp);
 
-    NetworkSnapshot::new().with_device("edge-r1", NeutralDeviceConfig::from_model(cfg))
+    snap_from_models([("edge-r1", cfg)])
 }
 
 #[test]
@@ -130,28 +108,23 @@ fn search_route_policies_question_emits_batfish_columns() {
     // Only LEAKY_IN permits 198.51.100.0/24..28
     assert_eq!(table.len(), 1);
     let row = &table.rows()[0];
-    assert_eq!(row.get("Node").and_then(|v| v.as_str()), Some("edge-r1"));
-    assert_eq!(
-        row.get("Policy_Name").and_then(|v| v.as_str()),
-        Some("LEAKY_IN")
-    );
-    assert_eq!(row.get("Action").and_then(|v| v.as_str()), Some("PERMIT"));
+    assert_eq!(row_str(row, "Node"), Some("edge-r1"));
+    assert_eq!(row_str(row, "Policy_Name"), Some("LEAKY_IN"));
+    assert_eq!(row_str(row, "Action"), Some("PERMIT"));
     assert!(row.get("Input_Route").is_some_and(|v| !v.is_null()));
     assert!(row.get("Output_Route").is_some_and(|v| !v.is_null()));
 
     // Violated output constraint check: LEAKY_IN permits a route with LP != 200
     let viol_table =
         SearchRoutePoliciesQuestion::new(BgpRouteConstraints::new(), RoutePolicyAction::Permit)
-            .with_policies(vec!["SAFE_IN".to_string(), "LEAKY_IN".to_string()])
+            .with_policies(svec(&["SAFE_IN", "LEAKY_IN"]))
             .with_violated_output_constraints(
                 BgpRouteConstraints::new().with_local_preference(200..=200),
             )
             .execute(&snap);
     assert_eq!(viol_table.len(), 1);
     assert_eq!(
-        viol_table.rows()[0]
-            .get("Policy_Name")
-            .and_then(|v| v.as_str()),
+        row_str(&viol_table.rows()[0], "Policy_Name"),
         Some("LEAKY_IN")
     );
 }

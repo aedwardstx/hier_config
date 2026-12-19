@@ -1,29 +1,29 @@
 //! Shared test helpers for `hier_config_dataplane` integration tests.
 
 use std::collections::BTreeSet;
+use std::fmt::Write as _;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::PathBuf;
 
 use hier_config_codecs::{lower_tree, render_tree};
 use hier_config_core::{Platform, Tree};
 use hier_config_dataplane::{
-    BddArena, BddId, BgpRoute, Dataplane, Flow, FlowDisposition, HeaderSpace,
+    BddArena, BddId, BgpRoute, BgpRouteConstraints, Dataplane, Flow, FlowDisposition, HeaderSpace,
     Ipv4Prefix as HsIpv4Prefix, Ipv6Prefix as HsIpv6Prefix, PortRange as HsPortRange, RibRoute,
-    StartLocation, TcpFlags, Trace, TracerouteEngine,
+    RoutePolicyWitness, RouteProtocol, StartLocation, SymbolicReachabilityEngine, TcpFlags, Trace,
+    TracerouteEngine, search_route_policy,
 };
 use hier_config_ir::{
     AclAction, AclLine, AsPathAccessList, AsPathAccessListEntry, BgpNeighbor, BgpProcess,
     CommunityList, CommunityListEntry, DEFAULT_VRF, EigrpNetwork, EigrpProcess, IpAccessList,
-    IpPrefix, IpProtocol, Ipv4Prefix, Ipv6AclLine, Ipv6Prefix, NatDirection, NatKind, NatRule,
-    NeutralConfig, NeutralDeviceConfig, NeutralInterface, NeutralVrf, OspfArea, OspfNetwork,
-    OspfProcess, PrefixList, PrefixListEntry, RenderMode, ResidualConfig, RoutePolicy,
+    IpPrefix, Ipv4Prefix, Ipv6AclLine, Ipv6Prefix, NatDirection, NatKind, NatRule, NeutralConfig,
+    NeutralDeviceConfig, NeutralInterface, NeutralVrf, OspfArea, OspfNetwork, OspfProcess,
+    PrefixList, PrefixListEntry, RenderMode, ResidualConfig, RoutePolicy, RoutePolicyAction,
     RoutePolicyStatement, SecurityZone, StaticRoute, StaticRouteNextHop,
 };
-use hier_config_topology::{HostEndpoint, NetworkSnapshot};
+use hier_config_topology::{HostEndpoint, Layer1Topology, NetworkSnapshot, NodeInterface};
 
-// ---------------------------------------------------------------------------
 // IP & Prefix Parsing
-// ---------------------------------------------------------------------------
 
 pub(crate) fn v4_pfx(s: &str) -> Ipv4Prefix {
     s.parse().expect("valid IPv4 prefix")
@@ -49,6 +49,10 @@ pub(crate) const fn ip4(a: u8, b: u8, c: u8, d: u8) -> IpAddr {
     IpAddr::V4(Ipv4Addr::new(a, b, c, d))
 }
 
+pub(crate) const fn v4a(a: u8, b: u8, c: u8, d: u8) -> Ipv4Addr {
+    Ipv4Addr::new(a, b, c, d)
+}
+
 pub(crate) fn hs_v4(s: &str) -> HsIpv4Prefix {
     let p = v4_pfx(s);
     HsIpv4Prefix::new(p.addr(), p.prefix_len()).expect("valid HeaderSpace IPv4 prefix")
@@ -67,9 +71,7 @@ pub(crate) fn v6_addr(s: &str) -> Ipv6Addr {
     s.parse().expect("valid IPv6 address")
 }
 
-// ---------------------------------------------------------------------------
 // Flow Constructors
-// ---------------------------------------------------------------------------
 
 pub(crate) const fn flow_with(
     src_ip: IpAddr,
@@ -124,9 +126,7 @@ pub(crate) const fn flow_v4(src: Ipv4Addr, dst: Ipv4Addr, ip_protocol: u8) -> Fl
     )
 }
 
-// ---------------------------------------------------------------------------
 // Device, Interface, Route, ACL, BGP & IGP Builders
-// ---------------------------------------------------------------------------
 
 pub(crate) fn from_model(model: NeutralConfig) -> NeutralDeviceConfig {
     NeutralDeviceConfig::new(model, ResidualConfig::default())
@@ -201,18 +201,9 @@ pub(crate) fn add_vrf_iface(dev: &mut NeutralDeviceConfig, name: &str, vrf: &str
 }
 
 pub(crate) fn static_route(vrf: &str, prefix: &str, next_hop: StaticRouteNextHop) -> StaticRoute {
-    StaticRoute {
-        vrf: vrf.to_string(),
-        prefix: ip_pfx(prefix),
-        next_hop,
-        admin_distance: None,
-        tag: None,
-        track_id: None,
-        as_path: Vec::new(),
-        color: None,
-        color2: None,
-        no_resolve: false,
-    }
+    let mut r = StaticRoute::new(ip_pfx(prefix), next_hop);
+    r.vrf = vrf.to_string();
+    r
 }
 
 pub(crate) fn static_ip(vrf: &str, prefix: &str, nh: Ipv4Addr) -> StaticRoute {
@@ -224,51 +215,11 @@ pub(crate) fn static_ip_addr(vrf: &str, prefix: &str, address: IpAddr) -> Static
 }
 
 pub(crate) const fn empty_acl_line(action: AclAction) -> AclLine {
-    AclLine {
-        name: None,
-        sequence: None,
-        action,
-        protocol: IpProtocol::Any,
-        src_prefix: None,
-        dst_prefix: None,
-        src_ports: Vec::new(),
-        dst_ports: Vec::new(),
-        tcp_flags: None,
-        icmp_type: None,
-        icmp_code: None,
-        log: false,
-        src_object_group: None,
-        dst_object_group: None,
-        service_object_group: None,
-        dscps: Vec::new(),
-        ttl: None,
-        tracked: false,
-        interface_match: None,
-    }
+    AclLine::new(action)
 }
 
 pub(crate) const fn empty_ipv6_acl_line(action: AclAction) -> Ipv6AclLine {
-    Ipv6AclLine {
-        name: None,
-        sequence: None,
-        action,
-        protocol: IpProtocol::Any,
-        src_prefix: None,
-        dst_prefix: None,
-        src_ports: Vec::new(),
-        dst_ports: Vec::new(),
-        tcp_flags: None,
-        icmp_type: None,
-        icmp_code: None,
-        log: false,
-        src_object_group: None,
-        dst_object_group: None,
-        service_object_group: None,
-        dscps: Vec::new(),
-        ttl: None,
-        tracked: false,
-        interface_match: None,
-    }
+    Ipv6AclLine::new(action)
 }
 
 pub(crate) fn insert_acl(cfg: &mut NeutralConfig, name: &str, lines: Vec<AclLine>) {
@@ -421,9 +372,7 @@ pub(crate) fn dataplane_from_devices<'a>(
     Dataplane::from_snapshot(&snap)
 }
 
-// ---------------------------------------------------------------------------
 // Parsing & Round-trip Helpers
-// ---------------------------------------------------------------------------
 
 pub(crate) fn parse_device(platform: Platform, raw: &str) -> NeutralDeviceConfig {
     let tree = Tree::from_str(platform, raw).expect("parse vendor config");
@@ -504,9 +453,15 @@ pub(crate) fn find_upstream_batfish_corpus() -> Option<PathBuf> {
     None
 }
 
-// ---------------------------------------------------------------------------
 // BDD Helpers
-// ---------------------------------------------------------------------------
+
+pub(crate) fn bdd_and(arena: &mut BddArena, a: BddId, b: BddId) -> BddId {
+    arena.and(a, b).expect("bdd and")
+}
+
+pub(crate) fn bdd_or(arena: &mut BddArena, a: BddId, b: BddId) -> BddId {
+    arena.or(a, b).expect("bdd or")
+}
 
 pub(crate) fn bdd_and_all(arena: &mut BddArena, items: &[BddId]) -> BddId {
     items
@@ -530,9 +485,7 @@ pub(crate) fn bdd_dst_port(arena: &mut BddArena, port: u16) -> BddId {
     HeaderSpace::encode_dst_port_range(arena, HsPortRange::single(port)).expect("encode dst port")
 }
 
-// ---------------------------------------------------------------------------
 // Dataplane Query & Assertion Helpers
-// ---------------------------------------------------------------------------
 
 pub(crate) fn dataplane_from_configs<'a>(
     platform: Platform,
@@ -674,4 +627,337 @@ pub(crate) fn make_nat_rule(
         match_route_map: None,
         reversible: false,
     }
+}
+
+// Compact Vendor Config & Assertion Helpers
+
+fn expand_ios_if(short: &str) -> String {
+    if let Some(rest) = short.strip_prefix("Lo") {
+        format!("Loopback{rest}")
+    } else if let Some(rest) = short.strip_prefix("Gi") {
+        format!("GigabitEthernet{rest}")
+    } else {
+        short.to_string()
+    }
+}
+
+fn ipv4_mask(prefix_len: u8) -> Ipv4Addr {
+    Ipv4Addr::from(if prefix_len == 0 {
+        0
+    } else {
+        !0u32 << (32 - prefix_len)
+    })
+}
+
+/// Compact Cisco IOS OSPF config builder.
+/// `spec` is semicolon-separated entries: `"Lo0 192.0.2.1/32@0; Gi0/0 198.51.100.1/30:10@0"`.
+/// Optional `:cost` sets `ip ospf cost`; optional `@area` adds a `network <net> <wc> area <area>` line.
+pub(crate) fn ios_ospf(host: &str, rid: &str, spec: &str, extra: &str) -> String {
+    let mut s = format!("hostname {host}\n");
+    let mut nets = Vec::new();
+    for part in spec.split(';').map(str::trim).filter(|p| !p.is_empty()) {
+        let (if_short, rest) = part.split_once(' ').expect("if cidr");
+        let (cidr_cost, area) = rest
+            .split_once('@')
+            .map_or((rest, None), |(a, b)| (a, Some(b)));
+        let (cidr, cost) = cidr_cost
+            .split_once(':')
+            .map_or((cidr_cost, None), |(a, b)| (a, Some(b)));
+        let p = v4_pfx(cidr);
+        let mask = ipv4_mask(p.prefix_len());
+        let _ = writeln!(
+            s,
+            "interface {}\n ip address {} {mask}",
+            expand_ios_if(if_short),
+            p.addr()
+        );
+        if let Some(c) = cost {
+            let _ = writeln!(s, " ip ospf cost {c}");
+        }
+        if let Some(a) = area {
+            let wc = Ipv4Addr::from(!u32::from(mask));
+            let net = Ipv4Addr::from(u32::from(p.addr()) & u32::from(mask));
+            nets.push(format!(" network {net} {wc} area {a}\n"));
+        }
+    }
+    let _ = writeln!(s, "router ospf 1\n router-id {rid}");
+    for n in nets {
+        s.push_str(&n);
+    }
+    s.push_str(extra);
+    s
+}
+
+/// Compact Cisco IOS IS-IS config builder.
+/// `spec`: semicolon-separated `"<if> <cidr|->[:<metric>][!|~]"`.
+/// `!` = passive, `~` = non-p2p, default = `isis network point-to-point`.
+pub(crate) fn ios_isis(
+    host: &str,
+    tag: &str,
+    net: &str,
+    is_type: &str,
+    spec: &str,
+    extra: &str,
+) -> String {
+    let mut s = format!("hostname {host}\n");
+    let tag_sp = if tag.is_empty() {
+        String::new()
+    } else {
+        format!(" {tag}")
+    };
+    for part in spec.split(';').map(str::trim).filter(|p| !p.is_empty()) {
+        let (if_short, mut rest) = part.split_once(' ').expect("if cidr");
+        let passive = rest.ends_with('!');
+        let no_p2p = rest.ends_with('~');
+        if passive || no_p2p {
+            rest = &rest[..rest.len() - 1];
+        }
+        let (cidr, metric) = rest
+            .split_once('@')
+            .map_or((rest, None), |(a, b)| (a, Some(b)));
+        let _ = writeln!(s, "interface {}", expand_ios_if(if_short));
+        if cidr != "-" {
+            if cidr.contains(':') {
+                let _ = writeln!(s, " ipv6 address {cidr}");
+            } else {
+                let p = v4_pfx(cidr);
+                let _ = writeln!(s, " ip address {} {}", p.addr(), ipv4_mask(p.prefix_len()));
+            }
+        }
+        let _ = writeln!(s, " ip router isis{tag_sp}");
+        if passive {
+            s.push_str(" isis passive\n");
+        } else if !no_p2p {
+            s.push_str(" isis network point-to-point\n");
+        }
+        if let Some(m) = metric {
+            let _ = writeln!(s, " isis metric {m}");
+        }
+    }
+    let _ = writeln!(s, "router isis{tag_sp}\n net {net}");
+    if !is_type.is_empty() {
+        let _ = writeln!(s, " is-type {is_type}");
+    }
+    s.push_str(extra);
+    s
+}
+
+/// Compact BGP node from semicolon-separated `"local_cidr:peer_ip@peer_as"` links
+/// and optional advertised `Loopback0` CIDR (`lo`).
+pub(crate) fn bgp_node(
+    name: &str,
+    asn: u32,
+    rid: u8,
+    links: &str,
+    lo: Option<&str>,
+    send_comm: bool,
+) -> NeutralDeviceConfig {
+    let mut ifaces = Vec::new();
+    let mut nbrs = Vec::new();
+    for (idx, part) in links
+        .split(';')
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .enumerate()
+    {
+        let slash = part.find('/').expect("cidr/");
+        let colon = slash + part[slash..].find(':').expect("cidr:peer@as");
+        let (cidr, rest) = (&part[..colon], &part[colon + 1..]);
+        let (peer, pas) = rest.split_once('@').expect("peer@as");
+        ifaces.push((format!("GigabitEthernet0/{idx}"), cidr.to_string()));
+        nbrs.push((
+            peer.parse::<IpAddr>().expect("peer ip"),
+            pas.parse::<u32>().expect("peer as"),
+        ));
+    }
+    let mut net_owned = String::new();
+    if let Some(lo_cidr) = lo {
+        ifaces.push(("Loopback0".to_string(), lo_cidr.to_string()));
+        let p = v4_pfx(lo_cidr);
+        let mask = ipv4_mask(p.prefix_len());
+        let net = Ipv4Addr::from(u32::from(p.addr()) & u32::from(mask));
+        net_owned = format!("{net}/{}", p.prefix_len());
+    }
+    let if_refs: Vec<(&str, &str)> = ifaces
+        .iter()
+        .map(|(n, c)| (n.as_str(), c.as_str()))
+        .collect();
+    let nets: Vec<&str> = if net_owned.is_empty() {
+        vec![]
+    } else {
+        vec![net_owned.as_str()]
+    };
+    make_bgp_device(
+        name,
+        &if_refs,
+        asn,
+        v4a(rid, rid, rid, rid),
+        &nets,
+        &nbrs,
+        send_comm,
+    )
+}
+
+/// Compact Cisco IOS BGP peer from `"host asn rid g0_ip->peer_ip@peer_as"`.
+pub(crate) fn ios_bgp(spec: &str, extra: &str) -> NeutralDeviceConfig {
+    let p: Vec<&str> = spec.split_whitespace().collect();
+    let (g0, rest) = p[3].split_once("->").expect("g0->peer@as");
+    let (peer, pas) = rest.split_once('@').expect("peer@as");
+    let raw = format!(
+        "hostname {}\ninterface GigabitEthernet0/0\n ip address {g0} 255.255.255.252\n\
+         router bgp {}\n bgp router-id {}\n neighbor {peer} remote-as {pas}\n{extra}",
+        p[0], p[1], p[2]
+    );
+    parse_device(Platform::CiscoIos, &raw)
+}
+
+/// Expands semicolon-separated Junos `set <prefix> <item>` lines.
+pub(crate) fn junos_set(prefix: &str, items: &str) -> String {
+    let mut s = String::new();
+    for item in items.split(';').map(str::trim).filter(|i| !i.is_empty()) {
+        let _ = writeln!(s, "set {prefix} {item}");
+    }
+    s
+}
+
+pub(crate) fn router_v4(name: &str, ifaces: &str, statics: &[(&str, &str)]) -> NeutralConfig {
+    let pairs: Vec<(&str, &str)> = ifaces
+        .split(';')
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .map(|p| p.split_once('=').expect("if=cidr"))
+        .collect();
+    let mut cfg = model_with_ifaces(name, &pairs);
+    for &(pfx, nh) in statics {
+        cfg.routing
+            .static_routes
+            .push(static_ip(DEFAULT_VRF, pfx, v4_addr(nh)));
+    }
+    cfg
+}
+
+pub(crate) fn two_host_l1_dp(
+    dev_name: &str,
+    dev: NeutralDeviceConfig,
+    h1: (&str, &str, &str, Ipv4Addr),
+    h2: (&str, &str, &str, Ipv4Addr),
+) -> Dataplane {
+    let snap = NetworkSnapshot::new()
+        .with_device(dev_name, dev)
+        .with_host(host_v4(h1.1, h1.2, h1.3))
+        .with_host(host_v4(h2.1, h2.2, h2.3))
+        .with_layer1(
+            Layer1Topology::new()
+                .with_bidirectional_edge(
+                    NodeInterface::new(dev_name, h1.0),
+                    NodeInterface::new(h1.1, "eth0"),
+                )
+                .with_bidirectional_edge(
+                    NodeInterface::new(dev_name, h2.0),
+                    NodeInterface::new(h2.1, "eth0"),
+                ),
+        );
+    Dataplane::from_snapshot(&snap)
+}
+
+pub(crate) fn assert_sym_has(
+    sym: &SymbolicReachabilityEngine<'_>,
+    arena: &mut BddArena,
+    start: &StartLocation,
+    flow: Flow,
+    expected: FlowDisposition,
+) {
+    let fbdd = HeaderSpace::encode_flow(arena, flow).expect("encode flow");
+    let res = sym.reachability(arena, start, fbdd).expect("reachability");
+    assert!(
+        !res.bdd_for(expected).is_false(),
+        "symbolic mismatch for {flow:?}: expected {expected:?}"
+    );
+}
+
+pub(crate) fn assert_conc_and_sym(
+    dp: &Dataplane,
+    arena: &mut BddArena,
+    cases: &[(&StartLocation, Flow, FlowDisposition)],
+) {
+    let (tr, sym) = (
+        TracerouteEngine::new(dp),
+        SymbolicReachabilityEngine::new(dp),
+    );
+    for &(start, flow, expected) in cases {
+        assert_eq!(tr.trace(start, flow)[0].disposition, expected);
+        assert_sym_has(&sym, arena, start, flow, expected);
+    }
+}
+
+pub(crate) fn assert_rib_proto(dp: &Dataplane, node: &str, prefix: &str, proto: RouteProtocol) {
+    assert_eq!(rib_routes(dp, node, prefix)[0].protocol, proto);
+}
+
+pub(crate) fn assert_rib_proto_metric(
+    dp: &Dataplane,
+    node: &str,
+    prefix: &str,
+    proto: RouteProtocol,
+    metric: u32,
+) {
+    let r = &rib_routes(dp, node, prefix)[0];
+    assert_eq!((r.protocol, r.metric), (proto, metric));
+}
+
+pub(crate) fn assert_trace_hops(dp: &Dataplane, node: &str, flow: Flow, expected_hops: &[&str]) {
+    let trace = assert_trace_disp(dp, node, flow, FlowDisposition::Accepted);
+    let hops: Vec<&str> = trace.hops.iter().map(|h| h.node.as_str()).collect();
+    assert_eq!(hops, expected_hops);
+}
+
+pub(crate) fn assert_empty_residual(dev: &NeutralDeviceConfig, label: &str) {
+    assert!(
+        dev.residual.is_empty(),
+        "{label} residual: {:?}",
+        dev.residual.leaf_lineages()
+    );
+}
+
+pub(crate) fn assert_neutral_roundtrip(dev: &NeutralDeviceConfig, platform: Platform) {
+    let re = parse_device(platform, &render_platform(dev, platform));
+    assert_eq!(re.neutral, dev.neutral);
+}
+
+pub(crate) fn corpus_dir(test: &str, rel: &str) -> Option<PathBuf> {
+    let Some(corpus) = find_upstream_batfish_corpus() else {
+        eprintln!("skipping {test}: .cache/batfish-corpus not found");
+        return None;
+    };
+    Some(corpus.join(rel))
+}
+
+pub(crate) fn add_pl(cfg: &mut NeutralConfig, name: &str, cidr: &str, range: Option<(u8, u8)>) {
+    insert_prefix_list(cfg, name, vec![pl_entry(10, cidr, range)]);
+}
+
+pub(crate) fn rp_stmt(
+    action: RoutePolicyAction,
+    f: impl FnOnce(&mut RoutePolicyStatement),
+) -> RoutePolicyStatement {
+    let mut s = RoutePolicyStatement::new(action);
+    f(&mut s);
+    s
+}
+
+pub(crate) fn permit_rp(
+    cfg: &NeutralConfig,
+    pol: &str,
+    inp: &BgpRouteConstraints,
+    out: Option<&BgpRouteConstraints>,
+) -> Option<RoutePolicyWitness> {
+    search_route_policy(cfg, pol, inp, RoutePolicyAction::Permit, out)
+}
+
+pub(crate) fn deny_rp(
+    cfg: &NeutralConfig,
+    pol: &str,
+    inp: &BgpRouteConstraints,
+) -> Option<RoutePolicyWitness> {
+    search_route_policy(cfg, pol, inp, RoutePolicyAction::Deny, None)
 }

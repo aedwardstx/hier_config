@@ -2,7 +2,7 @@
 //! [`AristaEosCodec`] and [`JuniperJunosCodec`].
 
 use crate::common::{
-    assert_config_view_base_parity,
+    assert_all, assert_config_view_base_parity, assert_eqs,
     assert_lossless_roundtrip as assert_lossless_same_vendor_roundtrip,
     assert_next_vrf_static_route_unsupported, assert_zero_residual, has_def, has_ref, ipv4_acl,
     ipv6_acl, lower_raw, render_and_relower, repo_root, v4_pfx,
@@ -29,25 +29,19 @@ fn eos_r2_fixture_lossless_roundtrip() {
     let raw = read_fixture("testdata/batfish/static_l3_ios_eos_junos/configs/r2-eos.cfg");
     let lowered = assert_lossless_same_vendor_roundtrip(Platform::AristaEos, &raw);
     let m = &lowered.neutral;
-    assert_eq!(m.system.hostname.as_deref(), Some("r2-eos"));
-    assert_eq!(m.interfaces.len(), 3);
-    assert_eq!(m.routing.static_routes.len(), 7);
-    assert_eq!(
-        m.interfaces["Ethernet1"].switchport_mode(),
-        Some(SwitchportMode::Routed)
-    );
-    assert_eq!(
-        m.interfaces["Ethernet1"].ipv4_addresses(),
-        vec![v4_pfx("198.51.100.2/30")]
-    );
     assert!(
         m.routing
             .static_routes
             .iter()
             .any(|r| r.next_hop == StaticRouteNextHop::Discard)
     );
-    // `ip routing` and `ipv6 unicast-routing` are preserved as residuals.
-    assert_eq!(lowered.residual.leaf_lineages().len(), 2);
+    assert_eqs!(
+        m.system.hostname.as_deref() => Some("r2-eos"); m.interfaces.len() => 3;
+        m.routing.static_routes.len() => 7;
+        m.interfaces["Ethernet1"].switchport_mode() => Some(SwitchportMode::Routed);
+        m.interfaces["Ethernet1"].ipv4_addresses() => vec![v4_pfx("198.51.100.2/30")];
+        lowered.residual.leaf_lineages().len() => 2;
+    );
 }
 
 #[test]
@@ -55,23 +49,20 @@ fn eos_sw1_vlan_lag_vrf_fixture_lossless_roundtrip() {
     let raw = read_fixture("testdata/batfish/vlan_lag_vrf/configs/sw1-eos.cfg");
     let lowered = assert_lossless_same_vendor_roundtrip(Platform::AristaEos, &raw);
     let m = &lowered.neutral;
-    assert_eq!(m.system.hostname.as_deref(), Some("sw1-eos"));
     assert_zero_residual(&lowered, "sw1-eos.cfg");
     let vlans = m.vlans().expect("vlans");
-    assert_eq!(vlans.len(), 2);
-    assert_eq!(vlans[&10].name.as_deref(), Some("BLUE_NET"));
-    assert_eq!(vlans[&20].name.as_deref(), Some("RED_NET"));
-    assert!(m.vrfs.contains_key("BLUE") && m.vrfs.contains_key("RED"));
-    assert_eq!(m.interfaces["Ethernet1"].bundle_id(), Some("Port-Channel1"));
-    assert_eq!(
-        m.interfaces["Port-Channel1"]
-            .allowed_vlans()
-            .map(|v| v.iter().collect::<BTreeSet<_>>()),
-        Some(BTreeSet::from([10, 20]))
+    assert_all!(
+        m.vrfs.contains_key("BLUE") && m.vrfs.contains_key("RED");
+        has_def(m, StructureKind::Vrf, "BLUE");
+        has_ref(m, StructureKind::Interface, "Port-Channel1");
     );
-    assert_eq!(m.interfaces["Vlan10"].vrf(), Some("BLUE"));
-    assert!(has_def(m, StructureKind::Vrf, "BLUE"));
-    assert!(has_ref(m, StructureKind::Interface, "Port-Channel1"));
+    assert_eqs!(
+        m.system.hostname.as_deref() => Some("sw1-eos"); vlans.len() => 2;
+        vlans[&10].name.as_deref() => Some("BLUE_NET"); vlans[&20].name.as_deref() => Some("RED_NET");
+        m.interfaces["Ethernet1"].bundle_id() => Some("Port-Channel1");
+        m.interfaces["Port-Channel1"].allowed_vlans().map(|v| v.iter().collect::<BTreeSet<_>>()) => Some(BTreeSet::from([10, 20]));
+        m.interfaces["Vlan10"].vrf() => Some("BLUE");
+    );
 }
 
 #[test]
@@ -79,17 +70,13 @@ fn junos_r3_fixture_lossless_roundtrip() {
     let raw = read_fixture("testdata/batfish/static_l3_ios_eos_junos/configs/r3-junos.cfg");
     let lowered = assert_lossless_same_vendor_roundtrip(Platform::JuniperJunos, &raw);
     let m = &lowered.neutral;
-    assert_eq!(m.system.hostname.as_deref(), Some("r3-junos"));
     assert_zero_residual(&lowered, "r3-junos.cfg");
-    assert_eq!(
-        m.interfaces["ge-0/0/0"].description.as_deref(),
-        Some("Transit link to r2-eos")
+    assert_eqs!(
+        m.system.hostname.as_deref() => Some("r3-junos");
+        m.interfaces["ge-0/0/0"].description.as_deref() => Some("Transit link to r2-eos");
+        m.interfaces["ge-0/0/0.0"].ipv4_addresses() => vec![v4_pfx("198.51.100.6/30")];
+        m.routing.static_routes.len() => 3;
     );
-    assert_eq!(
-        m.interfaces["ge-0/0/0.0"].ipv4_addresses(),
-        vec![v4_pfx("198.51.100.6/30")]
-    );
-    assert_eq!(m.routing.static_routes.len(), 3);
 }
 
 #[test]
@@ -208,7 +195,6 @@ spanning-tree mode mstp
 
 fn assert_eos_mixed_residuals_model(lowered: &NeutralDeviceConfig) {
     let m = &lowered.neutral;
-    assert_eq!(m.system.hostname.as_deref(), Some("eos-edge"));
     for iface in [
         "Ethernet1",
         "Ethernet2",
@@ -218,24 +204,22 @@ fn assert_eos_mixed_residuals_model(lowered: &NeutralDeviceConfig) {
     ] {
         assert!(m.interfaces.contains_key(iface));
     }
-    assert!(!m.interfaces["Port-Channel1"].is_enabled());
-    assert_eq!(
-        m.interfaces["Ethernet2"].switchport_mode(),
-        Some(SwitchportMode::Access)
-    );
     let v4 = ipv4_acl(m, "INGRESS_V4");
-    assert_eq!(v4.lines.len(), 5);
-    assert_eq!(v4.lines[0].dst_ports, vec![PortRange::single(80)]);
-    assert_eq!(ipv6_acl(m, "INGRESS_V6").lines.len(), 2);
-    assert_eq!(m.stp().map(|s| s.mode), Some(hier_config_ir::StpMode::Mstp));
-
-    let residual_lineages = lowered.residual.leaf_lineages();
-    assert_eq!(residual_lineages.len(), 2);
+    let res = lowered.residual.leaf_lineages();
+    assert!(!m.interfaces["Port-Channel1"].is_enabled());
+    assert_eqs!(
+        m.system.hostname.as_deref() => Some("eos-edge");
+        m.interfaces["Ethernet2"].switchport_mode() => Some(SwitchportMode::Access);
+        v4.lines.len() => 5; v4.lines[0].dst_ports => vec![PortRange::single(80)];
+        ipv6_acl(m, "INGRESS_V6").lines.len() => 2;
+        m.stp().map(|s| s.mode) => Some(hier_config_ir::StpMode::Mstp);
+        res.len() => 2;
+    );
     for expected in [
         vec!["vrf instance CUST", "custom-vrf-knob enabled"],
         vec!["ip access-list INGRESS_V4", "remark preserved as residual"],
     ] {
-        assert!(residual_lineages.iter().any(|l| l == &expected));
+        assert!(res.iter().any(|l| l == &expected));
     }
 }
 
@@ -300,31 +284,18 @@ set system services ssh root-login deny
 
 fn assert_junos_full_feature_model(lowered: &NeutralDeviceConfig) {
     let m = &lowered.neutral;
-    assert_eq!(m.system.hostname.as_deref(), Some("junos-core"));
-    assert_eq!(m.vlans().expect("vlans").len(), 2);
-    assert!(m.vrfs.contains_key("CUST"));
-    assert_eq!(m.interfaces["ge-0/0/1"].bundle_id(), Some("ae0"));
-    assert!(!m.interfaces["ge-0/0/2"].is_enabled());
-    assert_eq!(
-        m.interfaces["ge-0/0/4.0"].switchport_mode(),
-        Some(SwitchportMode::Access)
-    );
-    assert_eq!(m.interfaces["ge-0/0/4.0"].access_vlan(), Some(10));
-    assert_eq!(
-        m.interfaces["ge-0/0/5.0"]
-            .allowed_vlans()
-            .map(|v| v.iter().collect::<BTreeSet<_>>()),
-        Some(BTreeSet::from([10, 20]))
-    );
     let edge = ipv4_acl(m, "EDGE_IN");
-    assert_eq!(edge.lines.len(), 2);
-    assert_eq!(edge.lines[0].action, AclAction::Permit);
-    assert_eq!(edge.lines[1].action, AclAction::Deny);
-    assert_eq!(edge.lines[0].protocol, IpProtocol::Tcp);
-    assert_eq!(ipv6_acl(m, "EDGE_V6_IN").lines.len(), 1);
-    assert_eq!(
-        lowered.residual.leaf_lineages(),
-        vec![vec!["set system services ssh root-login deny"]]
+    assert_all!(m.vrfs.contains_key("CUST"); !m.interfaces["ge-0/0/2"].is_enabled());
+    assert_eqs!(
+        m.system.hostname.as_deref() => Some("junos-core"); m.vlans().expect("vlans").len() => 2;
+        m.interfaces["ge-0/0/1"].bundle_id() => Some("ae0");
+        m.interfaces["ge-0/0/4.0"].switchport_mode() => Some(SwitchportMode::Access);
+        m.interfaces["ge-0/0/4.0"].access_vlan() => Some(10);
+        m.interfaces["ge-0/0/5.0"].allowed_vlans().map(|v| v.iter().collect::<BTreeSet<_>>()) => Some(BTreeSet::from([10, 20]));
+        edge.lines.len() => 2; edge.lines[0].action => AclAction::Permit;
+        edge.lines[1].action => AclAction::Deny; edge.lines[0].protocol => IpProtocol::Tcp;
+        ipv6_acl(m, "EDGE_V6_IN").lines.len() => 1;
+        lowered.residual.leaf_lineages() => vec![vec!["set system services ssh root-login deny"]];
     );
 }
 
@@ -363,14 +334,16 @@ ipv6 route 2001:db8:2::/64 2001:db8:1::2
     assert_zero_residual(&eos_lowered, "eos xlat");
 
     let (junos_tree, junos_relowered) = render_and_relower(&eos_lowered, Platform::JuniperJunos);
-    assert_eq!(junos_tree.driver.platform, Platform::JuniperJunos);
     assert_zero_residual(&junos_relowered, "junos xlat");
     let jm = &junos_relowered.neutral;
-    assert_eq!(jm.system.hostname.as_deref(), Some("xlat-rtr"));
-    assert_eq!(jm.vlans().expect("vlans").len(), 1);
     assert!(jm.vrfs.contains_key("CUST"));
-    assert_eq!(jm.routing.static_routes.len(), 3);
-    assert_eq!(ipv4_acl(jm, "EDGE_IN").lines.len(), 2);
+    assert_eqs!(
+        junos_tree.driver.platform => Platform::JuniperJunos;
+        jm.system.hostname.as_deref() => Some("xlat-rtr");
+        jm.vlans().expect("vlans").len() => 1;
+        jm.routing.static_routes.len() => 3;
+        ipv4_acl(jm, "EDGE_IN").lines.len() => 2;
+    );
 }
 
 #[test]

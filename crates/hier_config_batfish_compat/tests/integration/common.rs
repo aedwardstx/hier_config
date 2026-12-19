@@ -92,6 +92,30 @@ pub(crate) fn has_rib_route_with_protocol(
         .is_some_and(|routes| routes.iter().any(|r| r.protocol == proto))
 }
 
+pub(crate) fn assert_rib_proto(
+    dp: &Dataplane,
+    node: &str,
+    vrf: &str,
+    prefix_str: &str,
+    proto: RouteProtocol,
+) {
+    assert!(
+        has_rib_route_with_protocol(dp, node, vrf, prefix_str, proto),
+        "{node} ({vrf}) missing {proto:?} route {prefix_str}"
+    );
+}
+
+pub(crate) fn assert_no_rib(dp: &Dataplane, node: &str, vrf: &str, prefix_str: &str) {
+    assert!(
+        !has_rib_route(dp, node, vrf, prefix_str),
+        "{node} ({vrf}) unexpectedly has route {prefix_str}"
+    );
+}
+
+pub(crate) fn p4(s: &str) -> Ipv4Addr {
+    s.parse().expect("valid IPv4")
+}
+
 pub(crate) const fn icmp_flow(src: Ipv4Addr, dst: Ipv4Addr) -> Flow {
     Flow {
         src_ip: IpAddr::V4(src),

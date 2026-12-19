@@ -267,60 +267,60 @@ fn lower_global_leaf(text: &str, model: &mut NeutralConfig) -> bool {
     lower_procurve_nac_global_leaf(text, model) || lower_procurve_nac_extra_leaf(text, model)
 }
 
+fn ensure_iface<'a>(model: &'a mut NeutralConfig, name: &str) -> &'a mut NeutralInterface {
+    model
+        .interfaces
+        .entry(name.to_string())
+        .or_insert_with(|| NeutralInterface::new(name.to_string()))
+}
+
+fn ensure_defined_iface<'a>(model: &'a mut NeutralConfig, name: &str) -> &'a mut NeutralInterface {
+    ensure_iface(model, name)
+}
+
+fn for_each_port(
+    model: &mut NeutralConfig,
+    ports: &[String],
+    mut f: impl FnMut(&mut NeutralInterface),
+) {
+    for port in ports {
+        if let Some(iface) = model.interfaces.get_mut(port) {
+            f(iface);
+        }
+    }
+}
+
 fn lower_procurve_nac_extra_leaf(text: &str, model: &mut NeutralConfig) -> bool {
     let Some(rest) = text.trim().strip_prefix("aaa port-access ") else {
         return false;
     };
     let tokens: Vec<&str> = rest.split_whitespace().collect();
-    match tokens.as_slice() {
-        [kind, port_spec, subcmd, val]
-            if kind.eq_ignore_ascii_case("authenticator")
-                && subcmd.eq_ignore_ascii_case("client-limit")
-                && val.parse::<u16>().is_ok()
-                && looks_like_port_spec(port_spec) =>
-        {
-            let ports = expand_procurve_port_list(port_spec);
-            if ports.is_empty() {
-                return false;
-            }
-            for port in ports {
-                let iface = model
-                    .interfaces
-                    .entry(port.clone())
-                    .or_insert_with(|| NeutralInterface::new(port));
-                iface
-                    .protocols_mut()
-                    .nac_policy
-                    .get_or_insert_with(hier_config_ir::SwitchportNacPolicy::default)
-                    .dot1x_enabled = true;
-            }
-            true
-        }
-        [kind, port_spec, subcmd, val]
-            if kind.eq_ignore_ascii_case("mac-based")
-                && subcmd.eq_ignore_ascii_case("addr-limit")
-                && val.parse::<u16>().is_ok()
-                && looks_like_port_spec(port_spec) =>
-        {
-            let ports = expand_procurve_port_list(port_spec);
-            if ports.is_empty() {
-                return false;
-            }
-            for port in ports {
-                let iface = model
-                    .interfaces
-                    .entry(port.clone())
-                    .or_insert_with(|| NeutralInterface::new(port));
-                iface
-                    .protocols_mut()
-                    .nac_policy
-                    .get_or_insert_with(hier_config_ir::SwitchportNacPolicy::default)
-                    .mab_enabled = true;
-            }
-            true
-        }
-        _ => false,
+    let [kind, port_spec, subcmd, val] = tokens.as_slice() else {
+        return false;
+    };
+    let is_dot1x =
+        kind.eq_ignore_ascii_case("authenticator") && subcmd.eq_ignore_ascii_case("client-limit");
+    let is_mab =
+        kind.eq_ignore_ascii_case("mac-based") && subcmd.eq_ignore_ascii_case("addr-limit");
+    if (!is_dot1x && !is_mab) || val.parse::<u16>().is_err() || !looks_like_port_spec(port_spec) {
+        return false;
     }
+    let ports = expand_procurve_port_list(port_spec);
+    if ports.is_empty() {
+        return false;
+    }
+    for port in ports {
+        let nac = ensure_defined_iface(model, &port)
+            .protocols_mut()
+            .nac_policy
+            .get_or_insert_with(hier_config_ir::SwitchportNacPolicy::default);
+        if is_dot1x {
+            nac.dot1x_enabled = true;
+        } else {
+            nac.mab_enabled = true;
+        }
+    }
+    true
 }
 
 fn looks_like_port_spec(spec: &str) -> bool {
@@ -485,10 +485,7 @@ fn lower_vlan_ip_address(
     if let Some(rest) = line.strip_prefix("ip address ") {
         let tokens: Vec<&str> = rest.split_whitespace().collect();
         if let Some((pfx, _)) = parse_ipv4_prefix_tokens(&tokens) {
-            let svi = model
-                .interfaces
-                .entry(svi_name.to_string())
-                .or_insert_with(|| NeutralInterface::new(svi_name.to_string()));
+            let svi = ensure_iface(model, svi_name);
             if !svi.ipv4_addresses().contains(&pfx) {
                 svi.l3_mut().ipv4_addresses.push(pfx);
             }
@@ -502,10 +499,7 @@ fn lower_vlan_ip_address(
     if let Some(rest) = line.strip_prefix("ipv6 address ") {
         let trimmed = rest.trim();
         if let Ok(pfx) = trimmed.parse::<Ipv6Prefix>() {
-            let svi = model
-                .interfaces
-                .entry(svi_name.to_string())
-                .or_insert_with(|| NeutralInterface::new(svi_name.to_string()));
+            let svi = ensure_iface(model, svi_name);
             if !svi.ipv6_addresses().contains(&pfx) {
                 svi.l3_mut().ipv6_addresses.push(pfx);
             }
@@ -517,11 +511,8 @@ fn lower_vlan_ip_address(
                 || mode.eq_ignore_ascii_case("full")
                 || mode.eq_ignore_ascii_case("rapid-commit")
             {
-                let svi = model
-                    .interfaces
-                    .entry(svi_name.to_string())
-                    .or_insert_with(|| NeutralInterface::new(svi_name.to_string()));
-                svi.services_mut().ipv6_dhcp_mode = Some(mode.to_ascii_lowercase());
+                ensure_iface(model, svi_name).services_mut().ipv6_dhcp_mode =
+                    Some(mode.to_ascii_lowercase());
                 return true;
             }
         }
@@ -529,11 +520,7 @@ fn lower_vlan_ip_address(
     }
     if line.eq_ignore_ascii_case("ipv6 enable") {
         if !has_static_ipv6 {
-            let svi = model
-                .interfaces
-                .entry(svi_name.to_string())
-                .or_insert_with(|| NeutralInterface::new(svi_name.to_string()));
-            svi.services_mut().ipv6_enabled = true;
+            ensure_iface(model, svi_name).services_mut().ipv6_enabled = true;
         }
         return true;
     }
@@ -549,10 +536,7 @@ fn lower_interface_section(
     consumed: &mut ConsumedNodes,
 ) {
     for port in ports {
-        model
-            .interfaces
-            .entry(port.clone())
-            .or_insert_with(|| NeutralInterface::new(port.clone()));
+        let _ = ensure_defined_iface(model, port);
     }
 
     let mut all_consumed = true;
@@ -563,49 +547,29 @@ fn lower_interface_section(
         let line = child.text.trim();
         let handled = if let Some(rest) = line.strip_prefix("name ") {
             let desc = unquote(rest);
-            for port in ports {
-                if let Some(iface) = model.interfaces.get_mut(port) {
-                    iface.set_description(desc.clone());
-                }
-            }
+            for_each_port(model, ports, |i| i.set_description(desc.clone()));
             true
-        } else if line.eq_ignore_ascii_case("disable") {
-            for port in ports {
-                if let Some(iface) = model.interfaces.get_mut(port) {
-                    iface.enabled = Some(false);
-                }
-            }
-            true
-        } else if line.eq_ignore_ascii_case("enable") {
-            for port in ports {
-                if let Some(iface) = model.interfaces.get_mut(port) {
-                    iface.enabled = None;
-                }
-            }
+        } else if line.eq_ignore_ascii_case("disable") || line.eq_ignore_ascii_case("enable") {
+            let en = line.eq_ignore_ascii_case("enable");
+            for_each_port(model, ports, |i| i.enabled = Some(en));
             true
         } else if let Some(rest) = line.strip_prefix("ip address ") {
             let tokens: Vec<&str> = rest.split_whitespace().collect();
-            if let Some((pfx, _)) = parse_ipv4_prefix_tokens(&tokens) {
-                for port in ports {
-                    if let Some(iface) = model.interfaces.get_mut(port)
-                        && !iface.ipv4_addresses().contains(&pfx)
-                    {
-                        iface.l3_mut().ipv4_addresses.push(pfx);
+            parse_ipv4_prefix_tokens(&tokens).is_some_and(|(pfx, _)| {
+                for_each_port(model, ports, |i| {
+                    if !i.ipv4_addresses().contains(&pfx) {
+                        i.l3_mut().ipv4_addresses.push(pfx);
                     }
-                }
+                });
                 true
-            } else {
-                false
-            }
+            })
         } else if let Some(rest) = line.strip_prefix("untagged vlan ") {
-            if let Ok(vid) = rest.trim().parse::<u16>() {
+            rest.trim().parse::<u16>().is_ok_and(|vid| {
                 for port in ports {
                     assign_untagged_vlan(model, port, vid);
                 }
                 true
-            } else {
-                false
-            }
+            })
         } else if let Some(rest) = line.strip_prefix("tagged vlan ") {
             let mut ok = false;
             for tok in rest.split([',', ' ']) {
@@ -617,19 +581,11 @@ fn lower_interface_section(
                 }
             }
             ok
-        } else if line.eq_ignore_ascii_case("no power-over-ethernet") {
-            for port in ports {
-                if let Some(iface) = model.interfaces.get_mut(port) {
-                    iface.services_mut().poe_enabled = Some(false);
-                }
-            }
-            true
-        } else if line.eq_ignore_ascii_case("power-over-ethernet") {
-            for port in ports {
-                if let Some(iface) = model.interfaces.get_mut(port) {
-                    iface.services_mut().poe_enabled = Some(true);
-                }
-            }
+        } else if line.eq_ignore_ascii_case("no power-over-ethernet")
+            || line.eq_ignore_ascii_case("power-over-ethernet")
+        {
+            let poe = !line.to_ascii_lowercase().starts_with("no ");
+            for_each_port(model, ports, |i| i.services_mut().poe_enabled = Some(poe));
             true
         } else if let Some(rest) = line.strip_prefix("ip access-group ") {
             ports
@@ -656,32 +612,26 @@ fn lower_interface_section(
 }
 
 fn assign_untagged_vlan(model: &mut NeutralConfig, port: &str, vlan_id: u16) {
-    let iface = model
-        .interfaces
-        .entry(port.to_string())
-        .or_insert_with(|| NeutralInterface::new(port.to_string()));
-    if iface.l2_mut().mode == Some(SwitchportMode::Trunk) {
-        iface.l2_mut().native_vlan = Some(vlan_id);
-        iface.l2_mut().allowed_vlans.insert(vlan_id);
+    let l2 = ensure_iface(model, port).l2_mut();
+    if l2.mode == Some(SwitchportMode::Trunk) {
+        l2.native_vlan = Some(vlan_id);
+        l2.allowed_vlans.insert(vlan_id);
     } else {
-        iface.l2_mut().mode = Some(SwitchportMode::Access);
-        iface.l2_mut().access_vlan = Some(vlan_id);
+        l2.mode = Some(SwitchportMode::Access);
+        l2.access_vlan = Some(vlan_id);
     }
 }
 
 fn assign_tagged_vlan(model: &mut NeutralConfig, port: &str, vlan_id: u16) {
-    let iface = model
-        .interfaces
-        .entry(port.to_string())
-        .or_insert_with(|| NeutralInterface::new(port.to_string()));
-    if iface.l2_mut().mode == Some(SwitchportMode::Access)
-        && let Some(prev) = iface.l2_mut().access_vlan.take()
+    let l2 = ensure_iface(model, port).l2_mut();
+    if l2.mode == Some(SwitchportMode::Access)
+        && let Some(prev) = l2.access_vlan.take()
     {
-        iface.l2_mut().native_vlan = Some(prev);
-        iface.l2_mut().allowed_vlans.insert(prev);
+        l2.native_vlan = Some(prev);
+        l2.allowed_vlans.insert(prev);
     }
-    iface.l2_mut().mode = Some(SwitchportMode::Trunk);
-    iface.l2_mut().allowed_vlans.insert(vlan_id);
+    l2.mode = Some(SwitchportMode::Trunk);
+    l2.allowed_vlans.insert(vlan_id);
 }
 
 fn apply_acl_attachment(
@@ -1516,84 +1466,76 @@ fn format_procurve_protocol(protocol: IpProtocol, is_v6: bool) -> String {
     }
 }
 
-fn emit_acls(tree: &mut Tree, root: NodeId, model: &NeutralConfig) -> Result<(), RenderError> {
-    for acl in model
-        .ipv4_acls()
-        .into_iter()
-        .flat_map(std::collections::BTreeMap::values)
-    {
-        let hdr = ios_family::add_line_f(
-            tree,
-            root,
-            &format!("ip access-list extended \"{}\"", acl.name),
-        )?;
-        for (idx, line) in acl.lines.iter().enumerate() {
-            let seq = line
-                .sequence
-                .unwrap_or_else(|| u32::try_from((idx + 1) * 10).unwrap_or(u32::MAX));
-            let act = match line.action {
-                AclAction::Permit => "permit",
-                AclAction::Deny => "deny",
-            };
-            let proto = format_procurve_protocol(line.protocol, false);
-            let src = line.src_prefix.map_or_else(
-                || "any".to_string(),
-                |p| {
-                    let (ip, mask) = format_ipv4_mask(p);
-                    format!("{ip} {mask}")
-                },
-            );
-            let src_port_suffix = format_procurve_port_clause(&line.src_ports);
-            let dst = line.dst_prefix.map_or_else(
-                || "any".to_string(),
-                |p| {
-                    let (ip, mask) = format_ipv4_mask(p);
-                    format!("{ip} {mask}")
-                },
-            );
-            let dst_port_suffix = format_procurve_port_clause(&line.dst_ports);
-            let log_suffix = if line.log { " log" } else { "" };
-            ios_family::add_line_f(
-                tree,
-                hdr,
-                &format!(
-                    "{seq} {act} {proto} {src}{src_port_suffix} {dst}{dst_port_suffix}{log_suffix}"
-                ),
-            )?;
+macro_rules! emit_procurve_acl_list {
+    ($tree:expr, $root:expr, $acls:expr, $hdr_fmt:literal, $is_v6:expr, $fmt_addr:expr) => {{
+        for acl in $acls
+            .into_iter()
+            .flat_map(std::collections::BTreeMap::values)
+        {
+            let hdr = ios_family::add_line_f($tree, $root, &format!($hdr_fmt, acl.name))?;
+            for (idx, line) in acl.lines.iter().enumerate() {
+                let seq = line
+                    .sequence
+                    .unwrap_or_else(|| u32::try_from((idx + 1) * 10).unwrap_or(u32::MAX));
+                let act = match line.action {
+                    AclAction::Permit => "permit",
+                    AclAction::Deny => "deny",
+                };
+                let proto = format_procurve_protocol(line.protocol, $is_v6);
+                let src = $fmt_addr(line.src_prefix);
+                let sp = format_procurve_port_clause(&line.src_ports);
+                let dst = $fmt_addr(line.dst_prefix);
+                let dp = format_procurve_port_clause(&line.dst_ports);
+                let log_sfx = if line.log { " log" } else { "" };
+                ios_family::add_line_f(
+                    $tree,
+                    hdr,
+                    &format!("{seq} {act} {proto} {src}{sp} {dst}{dp}{log_sfx}"),
+                )?;
+            }
         }
-    }
-    for acl in model
-        .ipv6_acls()
-        .into_iter()
-        .flat_map(std::collections::BTreeMap::values)
-    {
-        let hdr =
-            ios_family::add_line_f(tree, root, &format!("ipv6 access-list \"{}\"", acl.name))?;
-        for (idx, line) in acl.lines.iter().enumerate() {
-            let seq = line
-                .sequence
-                .unwrap_or_else(|| u32::try_from((idx + 1) * 10).unwrap_or(u32::MAX));
-            let act = match line.action {
-                AclAction::Permit => "permit",
-                AclAction::Deny => "deny",
-            };
-            let proto = format_procurve_protocol(line.protocol, true);
-            let src = line
-                .src_prefix
-                .map_or_else(|| "any".to_string(), |p| p.to_string());
-            let src_port_suffix = format_procurve_port_clause(&line.src_ports);
-            let dst = line
-                .dst_prefix
-                .map_or_else(|| "any".to_string(), |p| p.to_string());
-            let dst_port_suffix = format_procurve_port_clause(&line.dst_ports);
-            let log_suffix = if line.log { " log" } else { "" };
-            ios_family::add_line_f(
-                tree,
-                hdr,
-                &format!(
-                    "{seq} {act} {proto} {src}{src_port_suffix} {dst}{dst_port_suffix}{log_suffix}"
-                ),
-            )?;
+    }};
+}
+
+fn emit_acls(tree: &mut Tree, root: NodeId, model: &NeutralConfig) -> Result<(), RenderError> {
+    emit_procurve_acl_list!(
+        tree,
+        root,
+        model.ipv4_acls(),
+        "ip access-list extended \"{}\"",
+        false,
+        |p: Option<Ipv4Prefix>| p.map_or_else(
+            || "any".to_string(),
+            |p| {
+                let (ip, mask) = format_ipv4_mask(p);
+                format!("{ip} {mask}")
+            }
+        )
+    );
+    emit_procurve_acl_list!(
+        tree,
+        root,
+        model.ipv6_acls(),
+        "ipv6 access-list \"{}\"",
+        true,
+        |p: Option<Ipv6Prefix>| p.map_or_else(|| "any".to_string(), |p| p.to_string())
+    );
+    Ok(())
+}
+
+fn emit_iface_acls(
+    tree: &mut Tree,
+    parent: NodeId,
+    iface: &NeutralInterface,
+) -> Result<(), RenderError> {
+    for (cmd, dir, acl) in [
+        ("ip access-group", "in", iface.ingress_ipv4_acl()),
+        ("ip access-group", "out", iface.egress_ipv4_acl()),
+        ("ipv6 access-group", "in", iface.ingress_ipv6_acl()),
+        ("ipv6 access-group", "out", iface.egress_ipv6_acl()),
+    ] {
+        if let Some(acl) = acl {
+            ios_family::add_line_f(tree, parent, &format!("{cmd} \"{acl}\" {dir}"))?;
         }
     }
     Ok(())
@@ -1629,18 +1571,7 @@ fn emit_vlans(tree: &mut Tree, root: NodeId, model: &NeutralConfig) -> Result<()
                 };
                 ios_family::add_line_f(tree, vh, &cmd)?;
             }
-            if let Some(acl) = svi.ingress_ipv4_acl() {
-                ios_family::add_line_f(tree, vh, &format!("ip access-group \"{acl}\" in"))?;
-            }
-            if let Some(acl) = svi.egress_ipv4_acl() {
-                ios_family::add_line_f(tree, vh, &format!("ip access-group \"{acl}\" out"))?;
-            }
-            if let Some(acl) = svi.ingress_ipv6_acl() {
-                ios_family::add_line_f(tree, vh, &format!("ipv6 access-group \"{acl}\" in"))?;
-            }
-            if let Some(acl) = svi.egress_ipv6_acl() {
-                ios_family::add_line_f(tree, vh, &format!("ipv6 access-group \"{acl}\" out"))?;
-            }
+            emit_iface_acls(tree, vh, svi)?;
         }
     }
     Ok(())
@@ -1678,18 +1609,7 @@ fn emit_interfaces(
                 ios_family::add_line_f(tree, ih, &format!("tagged vlan {vid}"))?;
             }
         }
-        if let Some(acl) = iface.ingress_ipv4_acl() {
-            ios_family::add_line_f(tree, ih, &format!("ip access-group \"{acl}\" in"))?;
-        }
-        if let Some(acl) = iface.egress_ipv4_acl() {
-            ios_family::add_line_f(tree, ih, &format!("ip access-group \"{acl}\" out"))?;
-        }
-        if let Some(acl) = iface.ingress_ipv6_acl() {
-            ios_family::add_line_f(tree, ih, &format!("ipv6 access-group \"{acl}\" in"))?;
-        }
-        if let Some(acl) = iface.egress_ipv6_acl() {
-            ios_family::add_line_f(tree, ih, &format!("ipv6 access-group \"{acl}\" out"))?;
-        }
+        emit_iface_acls(tree, ih, iface)?;
         if let Some(svc) = iface.services() {
             match svc.poe_enabled {
                 Some(false) => {

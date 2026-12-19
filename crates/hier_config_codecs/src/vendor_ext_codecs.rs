@@ -615,6 +615,84 @@ pub fn lower_platform_vendor_ext(
             }
         }
     }
+
+    if matches!(platform, Platform::CiscoIos | Platform::CiscoNxos) {
+        let iface_top_ids: Vec<NodeId> = tree.arena[tree.root].children.iter().collect();
+        for top_id in iface_top_ids {
+            let Some(node) = tree.get(top_id) else {
+                continue;
+            };
+            let Some(raw_if) = node.text.trim().strip_prefix("interface ").map(str::trim) else {
+                continue;
+            };
+            if raw_if.is_empty() {
+                continue;
+            }
+            let iface_name = if platform == Platform::CiscoIos {
+                crate::platforms::cisco_ios::canonicalize_interface_name(raw_if)
+            } else {
+                crate::platforms::cisco_nxos::canonicalize_nxos_interface_name(raw_if)
+            };
+            let child_ids: Vec<NodeId> = tree.arena[top_id].children.iter().collect();
+            for cid in child_ids {
+                if consumed.is_consumed(cid) {
+                    continue;
+                }
+                let Some(child) = tree.get(cid) else {
+                    continue;
+                };
+                if !child.is_leaf() {
+                    continue;
+                }
+                let text = child.text.trim();
+                if platform == Platform::CiscoIos
+                    && matches!(
+                        text,
+                        "switchport"
+                            | "nmsp attachment suppress"
+                            | "negotiation auto"
+                            | "trust device cisco-phone"
+                            | "auto qos voip cisco-phone"
+                    )
+                {
+                    ext_data(vendor_ext, platform)
+                        .interface_extra_flags
+                        .entry(iface_name.clone())
+                        .or_default()
+                        .insert(text.to_string());
+                    consumed.mark(cid);
+                } else if platform == Platform::CiscoNxos {
+                    if matches!(
+                        text,
+                        "switchport mode fex-fabric"
+                            | "switchport trunk mode on"
+                            | "logging event port link-status"
+                    ) {
+                        ext_data(vendor_ext, platform)
+                            .interface_extra_flags
+                            .entry(iface_name.clone())
+                            .or_default()
+                            .insert(text.to_string());
+                        consumed.mark(cid);
+                    } else {
+                        for key in ["bind interface", "fex associate"] {
+                            if let Some(rest) =
+                                text.strip_prefix(key).and_then(|r| r.strip_prefix(' '))
+                            {
+                                ext_data(vendor_ext, platform)
+                                    .interface_extra_kv
+                                    .entry(iface_name.clone())
+                                    .or_default()
+                                    .insert(key.to_string(), rest.trim().to_string());
+                                consumed.mark(cid);
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// Emits Ring 2 vendor-extension stanzas from `model.vendor_ext` into `tree`.
@@ -767,6 +845,28 @@ pub fn emit_platform_vendor_ext(
     ) {
         for (hdr, lines) in &data.stanzas {
             emit_stanza_tree(tree, hdr, lines)?;
+        }
+    }
+    if matches!(platform, Platform::CiscoIos | Platform::CiscoNxos) {
+        for (iface_name, kv) in &data.interface_extra_kv {
+            let hdr = format!("interface {iface_name}");
+            let parent = match tree.get_child_by_text(tree.root, &hdr) {
+                Some(existing) => existing,
+                None => add_root(tree, &hdr)?,
+            };
+            for (k, v) in kv {
+                tree.add_child(parent, &format!("{k} {v}"), false, false)?;
+            }
+        }
+        for (iface_name, flags) in &data.interface_extra_flags {
+            let hdr = format!("interface {iface_name}");
+            let parent = match tree.get_child_by_text(tree.root, &hdr) {
+                Some(existing) => existing,
+                None => add_root(tree, &hdr)?,
+            };
+            for flag in flags {
+                tree.add_child(parent, flag, false, false)?;
+            }
         }
     }
     Ok(())

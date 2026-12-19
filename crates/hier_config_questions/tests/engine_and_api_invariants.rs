@@ -13,8 +13,8 @@ mod common;
 use common::{
     add_v4, dp_from_ios, dp_from_models, flow, host_v4, hs_v4, iface_v4, ip_pfx, ipv4_line,
     named_config, nat_rule, parse_device, parse_ios, snap_from_models, snapshot_from_ios,
-    static_route_discard, static_route_ip, static_route_next_vrf, static_route_v4, tcp_syn_flow,
-    v4, v4_str, v6_str,
+    static_route_discard, static_route_ip, static_route_next_vrf, static_route_v4, svec,
+    tcp_syn_flow, v4, v4_str, v6_str,
 };
 
 use std::collections::hash_map::DefaultHasher;
@@ -720,77 +720,38 @@ fn run_questions_deep_surface_invariants_check(
     //    FindMatchingFilterLinesQuestion builders, FilterTableQuestion,
     //    ReachabilityQuestion::execute_with_epistemic (factored + parallel).
     // ------------------------------------------------------------------
-    let acl_cfg_a = concat!(
-        "hostname fw-a\n",
-        "interface GigabitEthernet0/0\n",
-        " ip address 10.0.0.1 255.255.255.0\n",
-        " ipv6 address 2001:db8:1::1/64\n",
-        " ip access-group EDGE-V4 in\n",
-        " ipv6 traffic-filter EDGE-V6 in\n",
-        " no shutdown\n",
-        "!\n",
-        "ip access-list extended EDGE-V4\n",
-        " deny ip any host 10.0.0.10\n",
-        " permit ip any 10.0.0.0 0.0.0.255\n",
-        "!\n",
-        "ip access-list extended EDGE-V4-ALT\n",
-        " deny ip any host 10.0.0.11\n",
-        " permit ip any 10.0.0.0 0.0.0.255\n",
-        "!\n",
-        "ipv6 access-list EDGE-V6\n",
-        " deny ipv6 any host 2001:db8:1::10\n",
-        " permit ipv6 any 2001:db8:1::/64\n",
-        "!\n",
+    let acl_hdr = "hostname fw-a\ninterface GigabitEthernet0/0\n ip address 10.0.0.1 255.255.255.0\n ipv6 address 2001:db8:1::1/64\n ip access-group EDGE-V4 in\n";
+    let acl_cfg_a = format!(
+        "{acl_hdr} ipv6 traffic-filter EDGE-V6 in\n no shutdown\n!\n\
+         ip access-list extended EDGE-V4\n deny ip any host 10.0.0.10\n permit ip any 10.0.0.0 0.0.0.255\n!\n\
+         ip access-list extended EDGE-V4-ALT\n deny ip any host 10.0.0.11\n permit ip any 10.0.0.0 0.0.0.255\n!\n\
+         ipv6 access-list EDGE-V6\n deny ipv6 any host 2001:db8:1::10\n permit ipv6 any 2001:db8:1::/64\n!\n"
     );
-    let acl_cfg_b = concat!(
-        "hostname fw-a\n",
-        "interface GigabitEthernet0/0\n",
-        " ip address 10.0.0.1 255.255.255.0\n",
-        " ipv6 address 2001:db8:1::1/64\n",
-        " ip access-group EDGE-V4 in\n",
-        " no shutdown\n",
-        "!\n",
-        "ip access-list extended EDGE-V4\n",
-        " deny ip any host 10.0.0.10\n",
-        " deny ip any host 10.0.0.20\n",
-        " permit ip any 10.0.0.0 0.0.0.255\n",
-        "!\n",
+    let acl_cfg_b = format!(
+        "{acl_hdr} no shutdown\n!\n\
+         ip access-list extended EDGE-V4\n deny ip any host 10.0.0.10\n deny ip any host 10.0.0.20\n permit ip any 10.0.0.0 0.0.0.255\n!\n"
     );
-    let snap_acl_a = snapshot_from_ios(&[("fw-a", acl_cfg_a)]);
-    let snap_acl_b = snapshot_from_ios(&[("fw-a", acl_cfg_b)]);
+    let snap_acl_a = snapshot_from_ios(&[("fw-a", &acl_cfg_a)]);
+    let snap_acl_b = snapshot_from_ios(&[("fw-a", &acl_cfg_b)]);
 
     // SearchFiltersQuestion IPv4 & IPv6 BDD fallback: Permit after leading Deny,
     // Deny hitting implicit deny after Permit, Deny unsat after Permit.
+    let v4_hdr = |a, b, c, d, l| HeaderConstraint::ipv4().with_dst_ipv4(hs_v4(a, b, c, d, l));
     let v6_hdr = |ip: &str, len: u8| {
         HeaderConstraint::ipv6()
             .with_dst_ipv6(HsIpv6Prefix::new(ip.parse().expect("v6"), len).expect("v6 pfx"))
     };
     for (action, hdr, filter, expected_len) in [
-        (
-            AclAction::Permit,
-            HeaderConstraint::ipv4().with_dst_ipv4(hs_v4(10, 0, 0, 0, 24)),
-            "EDGE-V4",
-            1,
-        ),
-        (
-            AclAction::Deny,
-            HeaderConstraint::ipv4().with_dst_ipv4(hs_v4(10, 0, 0, 0, 23)),
-            "EDGE-V4",
-            1,
-        ),
-        (
-            AclAction::Deny,
-            HeaderConstraint::ipv4().with_dst_ipv4(hs_v4(10, 0, 0, 2, 32)),
-            "EDGE-V4",
-            0,
-        ),
+        (AclAction::Permit, v4_hdr(10, 0, 0, 0, 24), "EDGE-V4", 1),
+        (AclAction::Deny, v4_hdr(10, 0, 0, 0, 23), "EDGE-V4", 1),
+        (AclAction::Deny, v4_hdr(10, 0, 0, 2, 32), "EDGE-V4", 0),
         (AclAction::Permit, v6_hdr("2001:db8:1::", 64), "EDGE-V6", 1),
         (AclAction::Deny, v6_hdr("2001:db8::", 48), "EDGE-V6", 1),
         (AclAction::Deny, v6_hdr("2001:db8:1::2", 128), "EDGE-V6", 0),
     ] {
         let tbl = SearchFiltersQuestion::new(action)
             .with_headers(hdr)
-            .with_filters(vec![filter.to_string()])
+            .with_filters(svec(&[filter]))
             .execute(&snap_acl_a)
             .expect("search filters");
         assert_eq!(tbl.len(), expected_len);
@@ -808,52 +769,60 @@ fn run_questions_deep_surface_invariants_check(
             .execute_same_snapshot(&snap_acl_a)
             .is_err()
     );
-    let cmp_same = CompareFiltersQuestion::new()
-        .with_reference_filter("EDGE-V4")
-        .with_filters(vec!["EDGE-V4-ALT".to_string()])
-        .with_max_bdd_nodes(100_000)
-        .execute_same_snapshot(&snap_acl_a)
-        .expect("compare same snapshot");
-    assert!(!cmp_same.is_empty());
+    assert!(
+        !CompareFiltersQuestion::new()
+            .with_reference_filter("EDGE-V4")
+            .with_filters(svec(&["EDGE-V4-ALT"]))
+            .with_max_bdd_nodes(100_000)
+            .execute_same_snapshot(&snap_acl_a)
+            .expect("compare same snapshot")
+            .is_empty()
+    );
     let cmp_diff = CompareFiltersQuestion::new()
-        .with_nodes(vec!["fw-a".to_string()])
-        .with_filters(vec!["EDGE-V4".to_string()])
+        .with_nodes(svec(&["fw-a"]))
+        .with_filters(svec(&["EDGE-V4"]))
         .with_max_bdd_nodes(100_000)
         .execute_differential(&snap_acl_a, &snap_acl_b)
         .expect("compare differential");
     assert!(!cmp_diff.is_empty());
 
     // FindMatchingFilterLinesQuestion builders
-    let _fm_p = FindMatchingFilterLinesQuestion::new()
-        .with_action(AclAction::Permit)
-        .with_max_bdd_nodes(100_000)
-        .execute(&snap_acl_a)
-        .expect("find matching permit");
-    let _fm_d = FindMatchingFilterLinesQuestion::new()
-        .with_action(AclAction::Deny)
-        .execute(&snap_acl_a)
-        .expect("find matching deny");
+    for action in [AclAction::Permit, AclAction::Deny] {
+        let _ = FindMatchingFilterLinesQuestion::new()
+            .with_action(action)
+            .with_max_bdd_nodes(100_000)
+            .execute(&snap_acl_a)
+            .expect("find matching");
+    }
 
     // TablePredicate & FilterTableQuestion (valid + error paths)
-    assert!(TablePredicate::parse("no_operator_here").is_err());
-    assert!(TablePredicate::parse("== value_without_col").is_err());
+    for bad in ["no_operator_here", "== value_without_col"] {
+        assert!(TablePredicate::parse(bad).is_err());
+    }
     let pred_eq = TablePredicate::parse("Node == 'fw-a'").expect("pred eq");
     let pred_ne = TablePredicate::parse("Filter_Name != \"NONE\"").expect("pred ne");
     let pred_regex = TablePredicate::parse("Filter_Name ~= EDGE-.*").expect("pred re");
-    assert_eq!(pred_eq.op, TableFilterOp::Equals);
-    assert_eq!(pred_ne.op, TableFilterOp::NotEquals);
-    assert_eq!(pred_regex.op, TableFilterOp::RegexMatch);
-    let filtered = FilterTableQuestion::new()
-        .with_columns(vec!["Node".to_string(), "Filter_Name".to_string()])
-        .with_filter("Filter_Name ~= EDGE-V4")
-        .with_predicate(pred_eq)
-        .with_predicate(pred_ne)
-        .execute(&cmp_diff)
-        .expect("filterTable valid");
-    assert!(!filtered.is_empty());
+    assert_eq!(
+        (pred_eq.op, pred_ne.op, pred_regex.op),
+        (
+            TableFilterOp::Equals,
+            TableFilterOp::NotEquals,
+            TableFilterOp::RegexMatch
+        )
+    );
+    assert!(
+        !FilterTableQuestion::new()
+            .with_columns(svec(&["Node", "Filter_Name"]))
+            .with_filter("Filter_Name ~= EDGE-V4")
+            .with_predicate(pred_eq)
+            .with_predicate(pred_ne)
+            .execute(&cmp_diff)
+            .expect("filterTable valid")
+            .is_empty()
+    );
     assert!(
         FilterTableQuestion::new()
-            .with_columns(vec!["does_not_exist".to_string()])
+            .with_columns(svec(&["does_not_exist"]))
             .execute(&cmp_diff)
             .is_err()
     );
@@ -865,28 +834,19 @@ fn run_questions_deep_surface_invariants_check(
     );
 
     // ReachabilityQuestion::execute_with_epistemic (factored single-start + parallel >=16 starts)
-    let (_reach_ep, _ledger_ep) = ReachabilityQuestion::new()
+    let _ = ReachabilityQuestion::new()
         .with_start_location(StartLocation::node_vrf("ecmp-r1", "default"))
         .with_headers(HeaderConstraint::any())
         .with_actions(vec![FlowDisposition::Accepted])
         .execute_with_epistemic(&ecmp_dp)
         .expect("execute_with_epistemic factored");
 
-    let mut starts_16 = Vec::new();
-    for i in 0..16usize {
-        let node = match i % 4 {
-            0 => "ecmp-r1",
-            1 => "ecmp-r2",
-            2 => "ecmp-r3",
-            _ => "ecmp-r4",
-        };
-        starts_16.push(StartLocation::node_vrf(node, "default"));
-    }
-    let mut reach_par = ReachabilityQuestion::new().with_headers(HeaderConstraint::ipv4());
-    for s in starts_16 {
-        reach_par = reach_par.with_start_location(s);
-    }
-    let (_reach_par_tbl, _reach_par_ledger) = reach_par
+    let nodes_4 = ["ecmp-r1", "ecmp-r2", "ecmp-r3", "ecmp-r4"];
+    let reach_par = (0..16usize).fold(
+        ReachabilityQuestion::new().with_headers(HeaderConstraint::ipv4()),
+        |q, i| q.with_start_location(StartLocation::node_vrf(nodes_4[i % 4], "default")),
+    );
+    let _ = reach_par
         .execute_with_epistemic(&ecmp_dp)
         .expect("execute_with_epistemic parallel");
 
@@ -1595,75 +1555,82 @@ fn run_hier_config_core_formats_check(scenario_name: &str, p: &serde_json::Value
 
 #[allow(clippy::too_many_lines, clippy::cognitive_complexity)]
 fn run_hier_config_core_views_check(scenario_name: &str, p: &serde_json::Value) {
-    // 1. Exercise view::models types (Display, as_str, from_config_word, From, netmask, network).
-    for mode in [
+    // Exercise view::models types (Display, as_str, from_config_word, From, netmask, network).
+    macro_rules! check_str_enum {
+        ($vals:expr) => {
+            for v in $vals {
+                let s = v.as_str();
+                assert_eq!(v.to_string(), s);
+                assert_eq!(String::from(v), s);
+            }
+        };
+        ($vals:expr, $ty:ty, $bad:literal) => {
+            for v in $vals {
+                let s = v.as_str();
+                assert_eq!(v.to_string(), s);
+                assert_eq!(String::from(v), s);
+                assert_eq!(<$ty>::from_config_word(s), Some(v));
+            }
+            assert_eq!(<$ty>::from_config_word($bad), None);
+        };
+    }
+    check_str_enum!([
         InterfaceDot1qMode::Access,
         InterfaceDot1qMode::Tagged,
         InterfaceDot1qMode::TaggedAll,
-    ] {
-        let s = mode.as_str();
-        assert_eq!(mode.to_string(), s);
-        let owned: String = mode.into();
-        assert_eq!(owned, s);
-    }
+    ]);
+    check_str_enum!(
+        [
+            InterfaceDuplex::Auto,
+            InterfaceDuplex::Full,
+            InterfaceDuplex::Half
+        ],
+        InterfaceDuplex,
+        "unknown"
+    );
+    check_str_enum!(
+        [
+            NacHostMode::MultiAuth,
+            NacHostMode::MultiDomain,
+            NacHostMode::MultiHost,
+            NacHostMode::SingleHost,
+        ],
+        NacHostMode,
+        "invalid"
+    );
 
-    for dup in [
-        InterfaceDuplex::Auto,
-        InterfaceDuplex::Full,
-        InterfaceDuplex::Half,
-    ] {
-        let s = dup.as_str();
-        assert_eq!(dup.to_string(), s);
-        let owned: String = dup.into();
-        assert_eq!(owned, s);
-        assert_eq!(InterfaceDuplex::from_config_word(s), Some(dup));
-    }
-    assert_eq!(InterfaceDuplex::from_config_word("unknown"), None);
-
-    for nhm in [
-        NacHostMode::MultiAuth,
-        NacHostMode::MultiDomain,
-        NacHostMode::MultiHost,
-        NacHostMode::SingleHost,
-    ] {
-        let s = nhm.as_str();
-        assert_eq!(nhm.to_string(), s);
-        let owned: String = nhm.into();
-        assert_eq!(owned, s);
-        assert_eq!(NacHostMode::from_config_word(s), Some(nhm));
-    }
-    assert_eq!(NacHostMode::from_config_word("invalid"), None);
-
-    let ipv4_if = Ipv4Interface::new(Ipv4Addr::new(10, 1, 2, 3), 24).expect("valid ipv4_if");
-    assert_eq!(ipv4_if.netmask(), Ipv4Addr::new(255, 255, 255, 0));
-    assert_eq!(ipv4_if.network(), Ipv4Addr::new(10, 1, 2, 0));
+    let ipv4_if = Ipv4Interface::new(ip4("10.1.2.3"), 24).expect("valid ipv4_if");
+    assert_eq!(ipv4_if.netmask(), ip4("255.255.255.0"));
+    assert_eq!(ipv4_if.network(), ip4("10.1.2.0"));
     assert_eq!(ipv4_if.to_string(), "10.1.2.3/24");
-    let ipv4_str: String = ipv4_if.into();
-    assert_eq!(ipv4_str, "10.1.2.3/24");
-    assert!(Ipv4Interface::new(Ipv4Addr::new(10, 0, 0, 1), 33).is_none());
+    assert_eq!(String::from(ipv4_if), "10.1.2.3/24");
+    assert!(Ipv4Interface::new(ip4("10.0.0.1"), 33).is_none());
     assert_eq!(
-        Ipv4Interface::prefix_len_from_netmask(Ipv4Addr::new(255, 255, 255, 0)),
+        Ipv4Interface::prefix_len_from_netmask(ip4("255.255.255.0")),
         Some(24)
     );
     assert_eq!(
-        Ipv4Interface::prefix_len_from_netmask(Ipv4Addr::new(255, 0, 255, 0)),
+        Ipv4Interface::prefix_len_from_netmask(ip4("255.0.255.0")),
         None
     );
 
     // 2. Exercise view::helpers.
-    assert_eq!(
-        view_helpers::dot1q_mode_from_vlans(Some(10), &[], false),
-        Some(InterfaceDot1qMode::Access)
-    );
-    assert_eq!(
-        view_helpers::dot1q_mode_from_vlans(Some(10), &[20, 30], false),
-        Some(InterfaceDot1qMode::Tagged)
-    );
-    assert_eq!(
-        view_helpers::dot1q_mode_from_vlans(None, &[], true),
-        Some(InterfaceDot1qMode::TaggedAll)
-    );
-    assert_eq!(view_helpers::dot1q_mode_from_vlans(None, &[], false), None);
+    for (native, tagged, all, exp) in [
+        (Some(10), &[][..], false, Some(InterfaceDot1qMode::Access)),
+        (
+            Some(10),
+            &[20, 30][..],
+            false,
+            Some(InterfaceDot1qMode::Tagged),
+        ),
+        (None, &[][..], true, Some(InterfaceDot1qMode::TaggedAll)),
+        (None, &[][..], false, None),
+    ] {
+        assert_eq!(
+            view_helpers::dot1q_mode_from_vlans(native, tagged, all),
+            exp
+        );
+    }
     assert_eq!(
         view_helpers::parent_interface_name("GigabitEthernet0/0.100"),
         Some("GigabitEthernet0/0")
@@ -2139,53 +2106,51 @@ fn run_hier_config_core_tree_driver_check(scenario_name: &str, _p: &serde_json::
     );
     assert!(expand_range("5-2").is_err());
 
-    let hp_cfg = concat!(
-        "hostname hp-sw\n",
-        "device-profile name \"ap-prof\"\n",
-        " untagged-vlan 10\n",
-        " tagged-vlan 20,30\n",
-        " exit\n",
-        "vlan 10\n",
-        " name \"USERS\"\n",
-        " untagged 1-3,A1-A2\n",
-        " tagged Trk1\n",
-        " exit\n",
-        "aaa port-access authenticator 1-2\n",
-    );
-    let _ = Tree::from_str(Platform::HpProcurve, hp_cfg).expect("hp_procurve post-load");
-
+    let hp_cfg = "hostname hp-sw\ndevice-profile name \"ap-prof\"\n untagged-vlan 10\n tagged-vlan 20,30\n exit\nvlan 10\n name \"USERS\"\n untagged 1-3,A1-A2\n tagged Trk1\n exit\naaa port-access authenticator 1-2\n";
     let xr_cfg = "hostname xr-1\n!\ninterface GigabitEthernet0/0/0/0\n ! link comment\n ipv4 address 10.0.0.1 255.255.255.0\n!\n";
+    let ios_acl_cfg = "ip access-list extended V4\n remark test remark\n 10 permit ip any any\nipv6 access-list V6\n sequence 10 permit ipv6 any any\n";
+    let aoscx_cfg = "interface 1/1/1\n vlan trunk allowed 10,20-22\n";
+    let fg_cfg = "config system global\n set alias \"line1\nline2\"\n set hostname \"fg-1\"\nend\n";
+    for (p, cfg) in [
+        (Platform::HpProcurve, hp_cfg),
+        (Platform::CiscoIos, ios_acl_cfg),
+        (Platform::ArubaAoscx, aoscx_cfg),
+    ] {
+        let _ = Tree::from_str(p, cfg).expect("platform post-load");
+    }
     let xr_tree = Tree::from_str(Platform::CiscoXr, xr_cfg).expect("cisco_xr post-load");
     if let Some(hn_id) = xr_tree.get_child(xr_tree.root, &MatchRule::startswith("hostname ")) {
         let _ = xr_tree.is_idempotent_command(hn_id, &xr_tree, &[hn_id]);
     }
-
-    let ios_acl_cfg = "ip access-list extended V4\n remark test remark\n 10 permit ip any any\nipv6 access-list V6\n sequence 10 permit ipv6 any any\n";
-    let _ = Tree::from_str(Platform::CiscoIos, ios_acl_cfg).expect("cisco_ios post-load");
-
-    let aoscx_cfg = "interface 1/1/1\n vlan trunk allowed 10,20-22\n";
-    let _ = Tree::from_str(Platform::ArubaAoscx, aoscx_cfg).expect("aruba_aoscx post-load");
-
-    let fg_cfg = "config system global\n set alias \"line1\nline2\"\n set hostname \"fg-1\"\nend\n";
     let fg_tree = Tree::from_str(Platform::FortinetFortios, fg_cfg).expect("fortios multiline");
-    let _ = fg_tree.driver.swap_negation("set hostname \"fg-1\"");
-    let _ = fg_tree.driver.swap_negation("unset hostname");
+    let _ = (
+        fg_tree.driver.swap_negation("set hostname \"fg-1\""),
+        fg_tree.driver.swap_negation("unset hostname"),
+    );
 
     let vrp_drv = Driver::for_platform(Platform::HuaweiVrp);
     assert_eq!(vrp_drv.swap_negation("shutdown"), "undo shutdown");
     assert_eq!(vrp_drv.swap_negation("undo shutdown"), "shutdown");
-
-    let srl_drv = Driver::for_platform(Platform::NokiaSrl);
-    let _ = srl_drv.swap_negation("set / system name host-name srl1");
-    let _ = srl_drv.swap_negation("delete / system name host-name");
-
-    let junos_drv = Driver::for_platform(Platform::JuniperJunos);
-    let _ = junos_drv.swap_negation("set system host-name j1");
-    let _ = junos_drv.swap_negation("delete system host-name");
-
-    let vyos_drv = Driver::for_platform(Platform::Vyos);
-    let _ = vyos_drv.swap_negation("set system host-name v1");
-    let _ = vyos_drv.swap_negation("delete system host-name");
+    for (p, pos, neg) in [
+        (
+            Platform::NokiaSrl,
+            "set / system name host-name srl1",
+            "delete / system name host-name",
+        ),
+        (
+            Platform::JuniperJunos,
+            "set system host-name j1",
+            "delete system host-name",
+        ),
+        (
+            Platform::Vyos,
+            "set system host-name v1",
+            "delete system host-name",
+        ),
+    ] {
+        let d = Driver::for_platform(p);
+        let _ = (d.swap_negation(pos), d.swap_negation(neg));
+    }
 
     let _ = scenario_name;
 }
@@ -4769,18 +4734,18 @@ fn run_dataplane_fib_arena_bdd_invariants_check(_scenario_name: &str) {
     for i in (0..512).step_by(2) {
         bs_dense_b.set(i);
     }
-    assert_eq!(bs_sparse_a.and(&bs_sparse_b).count_ones(), 1);
-    assert_eq!(bs_sparse_a.or(&bs_sparse_b).count_ones(), 3);
-    assert_eq!(bs_sparse_a.diff(&bs_sparse_b).count_ones(), 1);
-    assert_eq!(bs_sparse_a.and(&bs_dense_a).count_ones(), 2);
-    assert_eq!(bs_dense_a.and(&bs_sparse_a).count_ones(), 2);
-    assert_eq!(bs_dense_a.and(&bs_dense_b).count_ones(), 256);
-    assert_eq!(bs_sparse_a.or(&bs_dense_b).count_ones(), 257);
-    assert_eq!(bs_dense_b.or(&bs_sparse_a).count_ones(), 257);
-    assert_eq!(bs_dense_a.or(&bs_dense_b).count_ones(), 512);
-    assert_eq!(bs_dense_a.diff(&bs_sparse_a).count_ones(), 510);
-    assert_eq!(bs_sparse_a.diff(&bs_dense_b).count_ones(), 1);
-    assert_eq!(bs_dense_a.diff(&bs_dense_b).count_ones(), 256);
+    for (lhs, rhs, and_n, or_n, diff_n) in [
+        (&bs_sparse_a, &bs_sparse_b, 1, 3, 1),
+        (&bs_sparse_a, &bs_dense_a, 2, 512, 0),
+        (&bs_dense_a, &bs_sparse_a, 2, 512, 510),
+        (&bs_dense_a, &bs_dense_b, 256, 512, 256),
+        (&bs_sparse_a, &bs_dense_b, 1, 257, 1),
+        (&bs_dense_b, &bs_sparse_a, 1, 257, 255),
+    ] {
+        assert_eq!(lhs.and(rhs).count_ones(), and_n);
+        assert_eq!(lhs.or(rhs).count_ones(), or_n);
+        assert_eq!(lhs.diff(rhs).count_ones(), diff_n);
+    }
     let mut bs_u = bs_sparse_a.clone();
     bs_u.union_with(&bs_sparse_b);
     assert_eq!(bs_u.count_ones(), 3);
@@ -6298,23 +6263,7 @@ fn verify_engine_invariants() {
     assert!(manual.is_failed());
 
     // 6. All 14 Platform drivers, parser fast-paths, codecs model-only lowering, and EndpointSelector.
-    let all_platforms = [
-        Platform::AristaEos,
-        Platform::ArubaAoscx,
-        Platform::CiscoIos,
-        Platform::CiscoNxos,
-        Platform::CiscoXr,
-        Platform::FortinetFortios,
-        Platform::Generic,
-        Platform::HpComware5,
-        Platform::HpProcurve,
-        Platform::HuaweiVrp,
-        Platform::JuniperJunos,
-        Platform::NokiaSrl,
-        Platform::RuckusFastiron,
-        Platform::Vyos,
-    ];
-    for p in all_platforms {
+    for p in Platform::ALL {
         let driver = Driver::for_platform(p);
         assert!(driver.rules.validate_regexes().is_ok());
         let _ = redact_line_for_platform(p, "enable secret 5 $1$abc$xyz");
@@ -6895,36 +6844,25 @@ fn test_policy_path_resiliency_symmetry_api_invariants() {
     let mut par_snap = NetworkSnapshot::new();
     for idx in 0u8..68 {
         let mut m = NeutralConfig::new();
-        let mut lo = hier_config_ir::NeutralInterface::new("Loopback0");
-        lo.l3_mut()
-            .ipv4_addresses
-            .push(Ipv4Prefix::new(Ipv4Addr::new(10, 200, 0, idx + 1), 32).expect("lo"));
-        m.interfaces.insert("Loopback0".to_string(), lo);
-        let mut eth = hier_config_ir::NeutralInterface::new("GigabitEthernet0/0");
-        eth.l3_mut()
-            .ipv4_addresses
-            .push(Ipv4Prefix::new(Ipv4Addr::new(10, 201, 0, idx + 1), 24).expect("eth"));
-        m.interfaces.insert("GigabitEthernet0/0".to_string(), eth);
+        let lo_cidr = format!("10.200.0.{}/32", idx + 1);
+        add_v4(&mut m, "Loopback0", &lo_cidr);
+        add_v4(
+            &mut m,
+            "GigabitEthernet0/0",
+            &format!("10.201.0.{}/24", idx + 1),
+        );
         let mut bgp = hier_config_ir::BgpProcess::new(65000 + u32::from(idx));
-        bgp.networks.push(IpPrefix::V4(
-            Ipv4Prefix::new(Ipv4Addr::new(10, 200, 0, idx + 1), 32).expect("net"),
-        ));
-        if idx > 0 {
-            let mut nbr =
-                hier_config_ir::BgpNeighbor::new(IpAddr::V4(Ipv4Addr::new(10, 201, 0, 1)));
-            nbr.remote_as = Some(65000);
-            bgp.neighbors.insert(nbr.peer_ip, nbr);
+        bgp.networks.push(ip_pfx(&lo_cidr));
+        let peers: Vec<(u8, u32)> = if idx > 0 {
+            vec![(1, 65000)]
         } else {
-            for peer_idx in 1u8..68 {
-                let mut nbr = hier_config_ir::BgpNeighbor::new(IpAddr::V4(Ipv4Addr::new(
-                    10,
-                    201,
-                    0,
-                    peer_idx + 1,
-                )));
-                nbr.remote_as = Some(65000 + u32::from(peer_idx));
-                bgp.neighbors.insert(nbr.peer_ip, nbr);
-            }
+            (1u8..68).map(|p| (p + 1, 65000 + u32::from(p))).collect()
+        };
+        for (oct, ras) in peers {
+            let mut nbr =
+                hier_config_ir::BgpNeighbor::new(IpAddr::V4(Ipv4Addr::new(10, 201, 0, oct)));
+            nbr.remote_as = Some(ras);
+            bgp.neighbors.insert(nbr.peer_ip, nbr);
         }
         m.routing.bgp_processes.push(bgp);
         par_snap = par_snap.with_device(

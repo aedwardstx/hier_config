@@ -15,7 +15,7 @@
 //! - `LV#34`: Junos SRX `SELF` / `junos-host` zone default-deny on `FibAction::Accept`
 //! - `LV#43`: Cumulus/FRR `/etc/network/interfaces` `auto swpN`, `link-speed`, and `bandwidth`
 
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::IpAddr;
 
 use hier_config_codecs::parse_frr_cumulus_sonic_config;
 use hier_config_core::Platform;
@@ -25,7 +25,7 @@ use hier_config_dataplane::acl::{
     test_ipv6_filter_with_meta,
 };
 use hier_config_dataplane::bdd::BddArena;
-use hier_config_dataplane::header_space::{Flow, HeaderSpace};
+use hier_config_dataplane::header_space::HeaderSpace;
 use hier_config_dataplane::linux_tc::PacketMeta;
 use hier_config_dataplane::symbolic::SymbolicReachabilityEngine;
 use hier_config_dataplane::traceroute::{FlowDisposition, StartLocation, TracerouteEngine};
@@ -37,25 +37,22 @@ use hier_config_ir::{
 use hier_config_topology::{Layer1Topology, NetworkSnapshot, NodeInterface};
 
 use crate::common::{
-    dataplane_from_devices, has_no_residual, host_v4, ip4 as v4, parse_device as lower_platform,
-    render_platform, tcp_flow_ip as tcp_flow, trace_default, udp_flow_ip as udp_flow, v6_addr,
+    assert_conc_and_sym, assert_sym_has, dataplane_from_devices, has_no_residual, host_v4,
+    ip4 as v4, junos_set, parse_device as lower_platform, render_platform, tcp_flow_ip as tcp_flow,
+    trace_default, two_host_l1_dp, udp_flow_ip as udp_flow, v4a, v6_addr,
 };
 
-const fn v4a(a: u8, b: u8, c: u8, d: u8) -> Ipv4Addr {
-    Ipv4Addr::new(a, b, c, d)
-}
-
-fn single_host_dp(
+fn host1_dp(
     dev_name: &str,
     dev: NeutralDeviceConfig,
     dev_if: &str,
     host_name: &str,
     host_cidr: &str,
-    gw: Ipv4Addr,
+    gw: &str,
 ) -> Dataplane {
     let snap = NetworkSnapshot::new()
         .with_device(dev_name, dev)
-        .with_host(host_v4(host_name, host_cidr, gw))
+        .with_host(host_v4(host_name, host_cidr, gw.parse().expect("gw")))
         .with_layer1(Layer1Topology::new().with_bidirectional_edge(
             NodeInterface::new(dev_name, dev_if),
             NodeInterface::new(host_name, "eth0"),
@@ -63,63 +60,17 @@ fn single_host_dp(
     Dataplane::from_snapshot(&snap)
 }
 
-fn two_host_l1_dp(
-    dev_name: &str,
-    dev: NeutralDeviceConfig,
-    h1: (&str, &str, &str, Ipv4Addr),
-    h2: (&str, &str, &str, Ipv4Addr),
-) -> Dataplane {
-    let snap = NetworkSnapshot::new()
-        .with_device(dev_name, dev)
-        .with_host(host_v4(h1.1, h1.2, h1.3))
-        .with_host(host_v4(h2.1, h2.2, h2.3))
-        .with_layer1(
-            Layer1Topology::new()
-                .with_bidirectional_edge(
-                    NodeInterface::new(dev_name, h1.0),
-                    NodeInterface::new(h1.1, "eth0"),
-                )
-                .with_bidirectional_edge(
-                    NodeInterface::new(dev_name, h2.0),
-                    NodeInterface::new(h2.1, "eth0"),
-                ),
-        );
-    Dataplane::from_snapshot(&snap)
-}
-
-fn assert_sym_has(
-    sym: &SymbolicReachabilityEngine<'_>,
-    arena: &mut BddArena,
-    start: &StartLocation,
-    flow: Flow,
-    expected: FlowDisposition,
-) {
-    let fbdd = HeaderSpace::encode_flow(arena, flow).expect("encode flow");
-    let res = sym.reachability(arena, start, fbdd).expect("reachability");
-    assert!(
-        !res.bdd_for(expected).is_false(),
-        "symbolic mismatch for {flow:?}: expected {expected:?}"
-    );
-}
-
-fn assert_conc_and_sym(
+fn chk(
     dp: &Dataplane,
     arena: &mut BddArena,
-    cases: &[(&StartLocation, Flow, FlowDisposition)],
+    start: &StartLocation,
+    flow: hier_config_dataplane::Flow,
+    disp: FlowDisposition,
 ) {
-    let (tr, sym) = (
-        TracerouteEngine::new(dp),
-        SymbolicReachabilityEngine::new(dp),
-    );
-    for &(start, flow, expected) in cases {
-        assert_eq!(tr.trace(start, flow)[0].disposition, expected);
-        assert_sym_has(&sym, arena, start, flow, expected);
-    }
+    assert_conc_and_sym(dp, arena, &[(start, flow, disp)]);
 }
 
-// ============================================================================
 // #8232: Arista EOS `dscp`, `ttl` / `hop-limit`, and `tracked` (Concrete + BDD)
-// ============================================================================
 
 fn assert_eos_ipv4_dscp_ttl_tracked_cases(
     arena: &BddArena,
@@ -231,23 +182,24 @@ ipv6 access-list EDGE_V6_IN
     ));
 
     let dns_v4 = udp_flow(v4(10, 0, 1, 10), v4(10, 0, 2, 10), 53000, 53);
-    let dp = single_host_dp(
+    let dp = host1_dp(
         "eos-edge",
         dev,
         "Ethernet2",
         "h2",
         "10.0.2.10/24",
-        v4a(10, 0, 2, 1),
+        "10.0.2.1",
     );
     let tr = TracerouteEngine::new(&dp);
     let start = StartLocation::interface("eos-edge", "Ethernet1");
 
+    let m = |d, t| PacketMeta::with_dscp(d).with_ttl(t);
     assert_eq!(
-        tr.trace_with_meta(&start, dns_v4, PacketMeta::with_dscp(46).with_ttl(64))[0].disposition,
+        tr.trace_with_meta(&start, dns_v4, m(46, 64))[0].disposition,
         FlowDisposition::Accepted
     );
     assert_eq!(
-        tr.trace_with_meta(&start, dns_v4, PacketMeta::with_dscp(0).with_ttl(64))[0].disposition,
+        tr.trace_with_meta(&start, dns_v4, m(0, 64))[0].disposition,
         FlowDisposition::DeniedIn
     );
 
@@ -261,24 +213,23 @@ ipv6 access-list EDGE_V6_IN
     assert!(!res_ok.bdd_for(FlowDisposition::Accepted).is_false());
 }
 
-// ============================================================================
 // #7950: Junos Firewall Filter `from dscp` (Zero Residual + Concrete + BDD)
-// ============================================================================
 
 #[test]
 fn issue_7950_junos_firewall_filter_from_dscp_concrete_and_bdd() {
-    let junos_cfg = "\
-set system host-name junos-qos-fw
-set interfaces ge-0/0/0 unit 0 family inet address 10.10.1.1/24
-set interfaces ge-0/0/0 unit 0 family inet filter input VOICE_VIDEO_FILTER
-set interfaces ge-0/0/1 unit 0 family inet address 10.10.2.1/24
-set firewall family inet filter VOICE_VIDEO_FILTER term ALLOW_VOICE_VIDEO from protocol udp
-set firewall family inet filter VOICE_VIDEO_FILTER term ALLOW_VOICE_VIDEO from dscp [ ef af41 10 ]
-set firewall family inet filter VOICE_VIDEO_FILTER term ALLOW_VOICE_VIDEO then accept
-set firewall family inet filter VOICE_VIDEO_FILTER term DENY_REST then discard
-";
+    let junos_cfg = format!(
+        "set system host-name junos-qos-fw\n{}{}",
+        junos_set(
+            "interfaces",
+            "ge-0/0/0 unit 0 family inet address 10.10.1.1/24; ge-0/0/0 unit 0 family inet filter input VOICE_VIDEO_FILTER; ge-0/0/1 unit 0 family inet address 10.10.2.1/24"
+        ),
+        junos_set(
+            "firewall family inet filter VOICE_VIDEO_FILTER",
+            "term ALLOW_VOICE_VIDEO from protocol udp; term ALLOW_VOICE_VIDEO from dscp [ ef af41 10 ]; term ALLOW_VOICE_VIDEO then accept; term DENY_REST then discard"
+        ),
+    );
 
-    let dev = lower_platform(Platform::JuniperJunos, junos_cfg);
+    let dev = lower_platform(Platform::JuniperJunos, &junos_cfg);
     assert!(
         has_no_residual(&dev),
         "Junos `from dscp` must be consumed with zero residual"
@@ -288,13 +239,13 @@ set firewall family inet filter VOICE_VIDEO_FILTER term DENY_REST then discard
     let dev_rt = lower_platform(Platform::JuniperJunos, &rendered);
     assert_eq!(dev.neutral.ipv4_acls(), dev_rt.neutral.ipv4_acls());
 
-    let dp = single_host_dp(
+    let dp = host1_dp(
         "junos-qos-fw",
         dev,
         "ge-0/0/1.0",
         "media-srv",
         "10.10.2.50/24",
-        v4a(10, 10, 2, 1),
+        "10.10.2.1",
     );
     let tr = TracerouteEngine::new(&dp);
     let start = StartLocation::interface("junos-qos-fw", "ge-0/0/0.0");
@@ -332,9 +283,7 @@ set firewall family inet filter VOICE_VIDEO_FILTER term DENY_REST then discard
     }
 }
 
-// ============================================================================
 // #7137: Cisco IOS `ip nat inside source route-map ... pool ... reversible`
-// ============================================================================
 
 #[test]
 fn issue_7137_ios_nat_route_map_pool_reversible_concrete_and_symbolic() {
@@ -467,9 +416,7 @@ ip route 198.51.100.50 255.255.255.255 198.51.100.1
     );
 }
 
-// ============================================================================
 // #8078: Multi-Vendor uRPF CLI Lowering & Auto-Enforcement
-// ============================================================================
 
 #[test]
 fn issue_8078_urpf_cli_lowering_and_auto_enforcement_across_vendors() {
@@ -540,13 +487,13 @@ ip route 0.0.0.0 0.0.0.0 198.51.100.254
     }
 
     // Auto-enforcement in TracerouteEngine & SymbolicReachabilityEngine WITHOUT `.with_urpf()`!
-    let dp = single_host_dp(
+    let dp = host1_dp(
         "r-ios",
         ios,
         "GigabitEthernet0/2",
         "isp",
         "198.51.100.254/24",
-        Ipv4Addr::new(198, 51, 100, 1),
+        "198.51.100.1",
     );
     let tr = TracerouteEngine::new(&dp);
     let sym = SymbolicReachabilityEngine::new(&dp);
@@ -580,32 +527,23 @@ ip route 0.0.0.0 0.0.0.0 198.51.100.254
     );
 }
 
-// ============================================================================
 // #6186: Junos `filter group` & `from interface` / `from interface-group`
-// ============================================================================
 
 #[test]
 fn issue_6186_junos_filter_group_and_from_interface_auto_enforced() {
-    let junos_cfg = "\
-set system host-name junos-re
-set interfaces ge-0/0/0 unit 0 family inet address 10.0.0.1/30
-set interfaces ge-0/0/0 unit 0 family inet filter group UNTRUST_GRP
-set interfaces ge-0/0/1 unit 0 family inet address 10.0.1.1/30
-set interfaces ge-0/0/1 unit 0 family inet filter group TRUST_GRP
-set interfaces lo0 unit 0 family inet address 192.0.2.1/32
-set interfaces lo0 unit 0 family inet filter input PROTECT_RE
-set firewall family inet filter PROTECT_RE term BLOCK_UNTRUST_SSH from protocol tcp
-set firewall family inet filter PROTECT_RE term BLOCK_UNTRUST_SSH from destination-port 22
-set firewall family inet filter PROTECT_RE term BLOCK_UNTRUST_SSH from interface-group UNTRUST_GRP
-set firewall family inet filter PROTECT_RE term BLOCK_UNTRUST_SSH then discard
-set firewall family inet filter PROTECT_RE term ALLOW_TRUST_SSH from protocol tcp
-set firewall family inet filter PROTECT_RE term ALLOW_TRUST_SSH from destination-port 22
-set firewall family inet filter PROTECT_RE term ALLOW_TRUST_SSH from interface ge-0/0/1.0
-set firewall family inet filter PROTECT_RE term ALLOW_TRUST_SSH then accept
-set firewall family inet filter PROTECT_RE term DENY_ALL then discard
-";
+    let junos_cfg = format!(
+        "set system host-name junos-re\n{}{}",
+        junos_set(
+            "interfaces",
+            "ge-0/0/0 unit 0 family inet address 10.0.0.1/30; ge-0/0/0 unit 0 family inet filter group UNTRUST_GRP; ge-0/0/1 unit 0 family inet address 10.0.1.1/30; ge-0/0/1 unit 0 family inet filter group TRUST_GRP; lo0 unit 0 family inet address 192.0.2.1/32; lo0 unit 0 family inet filter input PROTECT_RE"
+        ),
+        junos_set(
+            "firewall family inet filter PROTECT_RE",
+            "term BLOCK_UNTRUST_SSH from protocol tcp; term BLOCK_UNTRUST_SSH from destination-port 22; term BLOCK_UNTRUST_SSH from interface-group UNTRUST_GRP; term BLOCK_UNTRUST_SSH then discard; term ALLOW_TRUST_SSH from protocol tcp; term ALLOW_TRUST_SSH from destination-port 22; term ALLOW_TRUST_SSH from interface ge-0/0/1.0; term ALLOW_TRUST_SSH then accept; term DENY_ALL then discard"
+        ),
+    );
 
-    let dev = lower_platform(Platform::JuniperJunos, junos_cfg);
+    let dev = lower_platform(Platform::JuniperJunos, &junos_cfg);
     assert!(has_no_residual(&dev));
     assert_eq!(
         dev.vendor_ext
@@ -622,30 +560,16 @@ set firewall family inet filter PROTECT_RE term DENY_ALL then discard
 
     let dp = dataplane_from_devices([("junos-re", dev)]);
     // Notice: NO `.with_interface_filter_context(...)` needed!
-    let mut arena = BddArena::new();
+    let mut a = BddArena::new();
     let s0 = StartLocation::interface("junos-re", "ge-0/0/0.0");
     let s1 = StartLocation::interface("junos-re", "ge-0/0/1.0");
-    assert_conc_and_sym(
-        &dp,
-        &mut arena,
-        &[
-            (
-                &s0,
-                tcp_flow(v4(10, 0, 0, 2), v4(192, 0, 2, 1), 50000, 22),
-                FlowDisposition::DeniedIn,
-            ),
-            (
-                &s1,
-                tcp_flow(v4(10, 0, 1, 2), v4(192, 0, 2, 1), 50000, 22),
-                FlowDisposition::Accepted,
-            ),
-        ],
-    );
+    let f0 = tcp_flow(v4(10, 0, 0, 2), v4(192, 0, 2, 1), 50000, 22);
+    let f1 = tcp_flow(v4(10, 0, 1, 2), v4(192, 0, 2, 1), 50000, 22);
+    chk(&dp, &mut a, &s0, f0, FlowDisposition::DeniedIn);
+    chk(&dp, &mut a, &s1, f1, FlowDisposition::Accepted);
 }
 
-// ============================================================================
 // #1260 & #1296: Cisco IOS ZBFW Deny-ACE Accuracy & CBAC Stateful Return
-// ============================================================================
 
 #[test]
 fn issue_1260_ios_zbfw_class_map_deny_ace_honored_in_concrete_and_bdd() {
@@ -672,32 +596,20 @@ interface GigabitEthernet0/1
 ";
 
     let dev = lower_platform(Platform::CiscoIos, ios_cfg);
-    let dp = single_host_dp(
+    let dp = host1_dp(
         "zbfw-rtr",
         dev,
         "GigabitEthernet0/1",
         "web",
         "203.0.113.50/24",
-        v4a(203, 0, 113, 1),
+        "203.0.113.1",
     );
-    let start = StartLocation::interface("zbfw-rtr", "GigabitEthernet0/0");
-    let mut arena = BddArena::new();
-    assert_conc_and_sym(
-        &dp,
-        &mut arena,
-        &[
-            (
-                &start,
-                tcp_flow(v4(10, 1, 1, 99), v4(203, 0, 113, 50), 50000, 443),
-                FlowDisposition::DeniedOut,
-            ),
-            (
-                &start,
-                tcp_flow(v4(10, 1, 1, 10), v4(203, 0, 113, 50), 50000, 443),
-                FlowDisposition::Accepted,
-            ),
-        ],
-    );
+    let s = StartLocation::interface("zbfw-rtr", "GigabitEthernet0/0");
+    let mut a = BddArena::new();
+    let f1 = tcp_flow(v4(10, 1, 1, 99), v4(203, 0, 113, 50), 50000, 443);
+    let f2 = tcp_flow(v4(10, 1, 1, 10), v4(203, 0, 113, 50), 50000, 443);
+    chk(&dp, &mut a, &s, f1, FlowDisposition::DeniedOut);
+    chk(&dp, &mut a, &s, f2, FlowDisposition::Accepted);
 }
 
 #[test]
@@ -733,22 +645,19 @@ interface GigabitEthernet0/1
         Some("CBAC_WAN")
     );
 
-    let dp = two_host_l1_dp(
-        "cbac-rtr",
-        dev,
-        (
-            "GigabitEthernet0/0",
-            "lan-pc",
-            "10.1.1.10/24",
-            v4a(10, 1, 1, 1),
-        ),
-        (
-            "GigabitEthernet0/1",
-            "wan-srv",
-            "203.0.113.50/24",
-            v4a(203, 0, 113, 1),
-        ),
+    let h1 = (
+        "GigabitEthernet0/0",
+        "lan-pc",
+        "10.1.1.10/24",
+        v4a(10, 1, 1, 1),
     );
+    let h2 = (
+        "GigabitEthernet0/1",
+        "wan-srv",
+        "203.0.113.50/24",
+        v4a(203, 0, 113, 1),
+    );
+    let dp = two_host_l1_dp("cbac-rtr", dev, h1, h2);
     let tr = TracerouteEngine::new(&dp);
     let lan = StartLocation::node_vrf("lan-pc", "default");
     // Inspected TCP return bypasses WAN_IN_BLOCK; uninspected UDP return is blocked.
@@ -780,9 +689,7 @@ interface GigabitEthernet0/1
     );
 }
 
-// ============================================================================
 // #1835: Cisco IOS-XR `class-map` Negated Match (`match not dscp`)
-// ============================================================================
 
 #[test]
 fn issue_1835_xr_qos_class_map_negated_dscp_lowered_and_evaluated() {
@@ -828,9 +735,7 @@ class-map match-all NON_REALTIME_TCP
     assert_eq!(dev.neutral.qos_class_maps(), rt.neutral.qos_class_maps());
 }
 
-// ============================================================================
 // #10400, #5686 & LV#43: Reth Bandwidth, SNMP Trap Link-Status, Cumulus Speed
-// ============================================================================
 
 #[test]
 fn issue_10400_5686_and_lv43_bandwidth_and_snmp_trap_modeling() {
@@ -908,9 +813,7 @@ iface swp2 inet static
     assert!(!cum_model.interfaces["swp2"].is_enabled());
 }
 
-// ============================================================================
 // #6185 & #6128: Static ARP Entries & `ip local-proxy-arp` (Concrete + BDD)
-// ============================================================================
 
 #[test]
 fn issue_6185_static_arp_l2_interface_and_nexthop_concrete_and_symbolic() {
@@ -922,32 +825,20 @@ set interfaces ge-0/0/2 unit 0 family inet address 172.16.0.1/24 arp 172.16.0.25
 set routing-options static route 198.51.100.0/24 next-hop 172.16.0.254
 ";
     let dev = lower_platform(Platform::JuniperJunos, junos_cfg);
-    let dp = single_host_dp(
+    let dp = host1_dp(
         "srx-arp",
         dev,
         "xe-0/0/1",
         "srv-l2",
         "10.10.10.50/24",
-        v4a(10, 10, 10, 1),
+        "10.10.10.1",
     );
-    let start = StartLocation::node_vrf("srx-arp", "default");
-    let mut arena = BddArena::new();
-    assert_conc_and_sym(
-        &dp,
-        &mut arena,
-        &[
-            (
-                &start,
-                tcp_flow(v4(10, 10, 10, 1), v4(10, 10, 10, 50), 40000, 80),
-                FlowDisposition::Accepted,
-            ),
-            (
-                &start,
-                tcp_flow(v4(172, 16, 0, 1), v4(198, 51, 100, 25), 40000, 80),
-                FlowDisposition::DeliveredToSubnet,
-            ),
-        ],
-    );
+    let s = StartLocation::node_vrf("srx-arp", "default");
+    let mut a = BddArena::new();
+    let f1 = tcp_flow(v4(10, 10, 10, 1), v4(10, 10, 10, 50), 40000, 80);
+    let f2 = tcp_flow(v4(172, 16, 0, 1), v4(198, 51, 100, 25), 40000, 80);
+    chk(&dp, &mut a, &s, f1, FlowDisposition::Accepted);
+    chk(&dp, &mut a, &s, f2, FlowDisposition::DeliveredToSubnet);
 }
 
 #[test]
@@ -968,21 +859,23 @@ interface GigabitEthernet0/1
 ip route 10.0.1.200 255.255.255.255 GigabitEthernet0/2
 "
         );
+        let h1 = (
+            "GigabitEthernet0/1",
+            "iso-h1",
+            "10.0.1.10/24",
+            v4a(10, 0, 1, 1),
+        );
+        let h2 = (
+            "GigabitEthernet0/2",
+            "iso-h2",
+            "10.0.1.200/25",
+            v4a(10, 0, 1, 129),
+        );
         two_host_l1_dp(
             "agg-rtr",
             lower_platform(Platform::CiscoIos, &rtr_cfg),
-            (
-                "GigabitEthernet0/1",
-                "iso-h1",
-                "10.0.1.10/24",
-                v4a(10, 0, 1, 1),
-            ),
-            (
-                "GigabitEthernet0/2",
-                "iso-h2",
-                "10.0.1.200/25",
-                v4a(10, 0, 1, 129),
-            ),
+            h1,
+            h2,
         )
     };
 
@@ -999,50 +892,35 @@ ip route 10.0.1.200 255.255.255.255 GigabitEthernet0/2
     }
 }
 
-// ============================================================================
 // LV#34: Junos SRX `SELF` / `junos-host` Zone Default-Deny on `FibAction::Accept`
-// ============================================================================
 
 #[test]
 fn lv_34_junos_srx_self_zone_default_deny_on_local_accept() {
-    let srx_cfg = "\
-set system host-name srx-edge
-set interfaces ge-0/0/0 unit 0 family inet address 203.0.113.1/24
-set interfaces ge-0/0/1 unit 0 family inet address 10.0.0.1/24
-set interfaces lo0 unit 0 family inet address 10.255.255.1/32
-set security zones security-zone UNTRUST interfaces ge-0/0/0.0
-set security zones security-zone TRUST interfaces ge-0/0/1.0
-set security zones security-zone SELF interfaces lo0.0
-set security policies from-zone TRUST to-zone SELF policy ALLOW_TRUST_SSH match source-address any
-set security policies from-zone TRUST to-zone SELF policy ALLOW_TRUST_SSH match destination-address any
-set security policies from-zone TRUST to-zone SELF policy ALLOW_TRUST_SSH match application junos-ssh
-set security policies from-zone TRUST to-zone SELF policy ALLOW_TRUST_SSH then permit
-";
+    let srx_cfg = format!(
+        "set system host-name srx-edge\n{}{}{}",
+        junos_set(
+            "interfaces",
+            "ge-0/0/0 unit 0 family inet address 203.0.113.1/24; ge-0/0/1 unit 0 family inet address 10.0.0.1/24; lo0 unit 0 family inet address 10.255.255.1/32"
+        ),
+        junos_set(
+            "security zones security-zone",
+            "UNTRUST interfaces ge-0/0/0.0; TRUST interfaces ge-0/0/1.0; SELF interfaces lo0.0"
+        ),
+        junos_set(
+            "security policies from-zone TRUST to-zone SELF policy ALLOW_TRUST_SSH",
+            "match source-address any; match destination-address any; match application junos-ssh; then permit"
+        ),
+    );
 
     let dp =
-        dataplane_from_devices([("srx-edge", lower_platform(Platform::JuniperJunos, srx_cfg))]);
-    let mut arena = BddArena::new();
+        dataplane_from_devices([("srx-edge", lower_platform(Platform::JuniperJunos, &srx_cfg))]);
+    let mut a = BddArena::new();
     let untrust = StartLocation::interface("srx-edge", "ge-0/0/0.0");
     let trust = StartLocation::interface("srx-edge", "ge-0/0/1.0");
-    assert_conc_and_sym(
-        &dp,
-        &mut arena,
-        &[
-            (
-                &untrust,
-                tcp_flow(v4(203, 0, 113, 50), v4(10, 255, 255, 1), 55000, 22),
-                FlowDisposition::DeniedIn,
-            ),
-            (
-                &trust,
-                tcp_flow(v4(10, 0, 0, 50), v4(10, 255, 255, 1), 55000, 22),
-                FlowDisposition::Accepted,
-            ),
-            (
-                &trust,
-                tcp_flow(v4(10, 0, 0, 50), v4(10, 255, 255, 1), 55000, 23),
-                FlowDisposition::DeniedIn,
-            ),
-        ],
-    );
+    let f_u = tcp_flow(v4(203, 0, 113, 50), v4(10, 255, 255, 1), 55000, 22);
+    let f_t22 = tcp_flow(v4(10, 0, 0, 50), v4(10, 255, 255, 1), 55000, 22);
+    let f_t23 = tcp_flow(v4(10, 0, 0, 50), v4(10, 255, 255, 1), 55000, 23);
+    chk(&dp, &mut a, &untrust, f_u, FlowDisposition::DeniedIn);
+    chk(&dp, &mut a, &trust, f_t22, FlowDisposition::Accepted);
+    chk(&dp, &mut a, &trust, f_t23, FlowDisposition::DeniedIn);
 }

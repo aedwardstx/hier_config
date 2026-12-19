@@ -14,10 +14,14 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
 
-use hier_config_ir::{AclAction, DEFAULT_VRF, IpPrefix, PimMode, SptThreshold};
+use hier_config_ir::{DEFAULT_VRF, IpPrefix, PimMode, SptThreshold};
 use hier_config_topology::{NetworkSnapshot, SynthesizedTopology};
 use serde::{Deserialize, Serialize};
 
+use super::{
+    acl_eval_group, bsr_slice, find_iface_for_ip_in_vrf, iface_primary_ip_by_af, ip_in_prefix,
+    parse_svi_vlan_id, prefix_len, remote_iface_to_peer, walk_rpf_to_rp_owner,
+};
 use crate::multicast::rp_msdp::{MsdpSaEntry, resolve_rp_for_group};
 use crate::multicast::rpf::{MbgpRoute, RpfOutcome, find_l3_peer_on_iface, resolve_rpf};
 use crate::rib::VrfRib;
@@ -166,61 +170,7 @@ pub struct MfibEntry {
 }
 
 fn acl_permits_ip(model: &hier_config_ir::NeutralConfig, acl_name: &str, ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(v4) => {
-            if let Some(acl) = model.ipv4_acls_or_empty().get(acl_name) {
-                for line in &acl.lines {
-                    let matches = line.dst_prefix.is_none_or(|p| {
-                        let plen = p.prefix_len();
-                        let mask = if plen == 0 {
-                            0
-                        } else {
-                            u32::MAX << (32 - u32::from(plen))
-                        };
-                        (u32::from(v4) & mask) == (u32::from(p.addr()) & mask)
-                    }) && line.src_prefix.is_none_or(|p| {
-                        let plen = p.prefix_len();
-                        let mask = if plen == 0 {
-                            0
-                        } else {
-                            u32::MAX << (32 - u32::from(plen))
-                        };
-                        (u32::from(v4) & mask) == (u32::from(p.addr()) & mask)
-                    });
-                    if matches {
-                        return line.action == AclAction::Permit;
-                    }
-                }
-            }
-        }
-        IpAddr::V6(v6) => {
-            if let Some(acl) = model.ipv6_acls_or_empty().get(acl_name) {
-                for line in &acl.lines {
-                    let matches = line.dst_prefix.is_none_or(|p| {
-                        let plen = p.prefix_len();
-                        let mask = if plen == 0 {
-                            0
-                        } else {
-                            u128::MAX << (128 - u32::from(plen))
-                        };
-                        (u128::from(v6) & mask) == (u128::from(p.addr()) & mask)
-                    }) && line.src_prefix.is_none_or(|p| {
-                        let plen = p.prefix_len();
-                        let mask = if plen == 0 {
-                            0
-                        } else {
-                            u128::MAX << (128 - u32::from(plen))
-                        };
-                        (u128::from(v6) & mask) == (u128::from(p.addr()) & mask)
-                    });
-                    if matches {
-                        return line.action == AclAction::Permit;
-                    }
-                }
-            }
-        }
-    }
-    false
+    acl_eval_group(model, acl_name, ip).is_some_and(|(permitted, _)| permitted)
 }
 
 /// Returns `true` if `group` is inside the VRF's configured SSM range (`232/8`, `ff30::/12`,
@@ -235,38 +185,19 @@ pub fn is_group_in_ssm_range(
         return false;
     };
     if let Some(acl) = &vcfg.ssm_policy_acl {
-        if acl_permits_ip(&dev_cfg.neutral, acl, group) {
-            return true;
-        }
-        // When an explicit SSM range ACL is configured and present, only ACL-permitted groups are SSM.
-        let acl_defined = if group.is_ipv6() {
-            dev_cfg.neutral.ipv6_acls_or_empty().contains_key(acl)
-        } else {
-            dev_cfg.neutral.ipv4_acls_or_empty().contains_key(acl)
-        };
-        if acl_defined {
-            return false;
+        if let Some((permitted, _)) = acl_eval_group(&dev_cfg.neutral, acl, group) {
+            return permitted;
         }
     }
     match group {
-        IpAddr::V4(v4) => vcfg.effective_ssm_ranges_v4().iter().any(|p| {
-            let plen = p.prefix_len();
-            if plen == 0 {
-                true
-            } else {
-                let mask = u32::MAX << (32 - u32::from(plen));
-                (u32::from(v4) & mask) == (u32::from(p.addr()) & mask)
-            }
-        }),
-        IpAddr::V6(v6) => vcfg.effective_ssm_ranges_v6().iter().any(|p| {
-            let plen = p.prefix_len();
-            if plen == 0 {
-                true
-            } else {
-                let mask = u128::MAX << (128 - u32::from(plen));
-                (u128::from(v6) & mask) == (u128::from(p.addr()) & mask)
-            }
-        }),
+        IpAddr::V4(_) => vcfg
+            .effective_ssm_ranges_v4()
+            .iter()
+            .any(|p| ip_in_prefix(group, IpPrefix::V4(*p))),
+        IpAddr::V6(_) => vcfg
+            .effective_ssm_ranges_v6()
+            .iter()
+            .any(|p| ip_in_prefix(group, IpPrefix::V6(*p))),
     }
 }
 
@@ -289,19 +220,6 @@ pub fn should_switch_to_spt(
     }
 }
 
-fn iface_primary_ip_by_af(
-    dev_cfg: &hier_config_ir::NeutralDeviceConfig,
-    iface_name: &str,
-    is_v6: bool,
-) -> Option<IpAddr> {
-    let iface = dev_cfg.neutral.interfaces.get(iface_name)?;
-    if is_v6 {
-        iface.ipv6_addresses().first().map(|p| IpAddr::V6(p.addr()))
-    } else {
-        iface.ipv4_addresses().first().map(|p| IpAddr::V4(p.addr()))
-    }
-}
-
 /// Elects the PIM Designated Router (`DR`, `RFC 7761 §4.3.2`) on the shared L3 link
 /// attached to `(node, iface)`: highest `dr_priority`, tie-broken by highest interface IP.
 #[must_use]
@@ -312,35 +230,24 @@ pub fn elect_pim_dr(
     iface: &str,
     is_v6: bool,
 ) -> Option<String> {
-    let mut participants: Vec<(u32, Option<IpAddr>, String)> = Vec::new();
     let mut candidates = vec![(node.to_string(), iface.to_string())];
     candidates.extend(find_l3_peer_on_iface(node, iface, topology));
 
-    for (cand_node, cand_if) in candidates {
-        let Some(dcfg) = snapshot.devices().get(&cand_node) else {
-            continue;
-        };
-        let Some(icfg) = dcfg
-            .neutral
-            .multicast()
-            .and_then(|m| m.interfaces.get(&cand_if))
-        else {
-            continue;
-        };
-        let mode = if is_v6 {
-            icfg.pim_v6_mode
-        } else {
-            icfg.pim_mode
-        };
-        if !mode.is_some_and(PimMode::forms_adjacency) {
-            continue;
-        }
-        let ip = iface_primary_ip_by_af(dcfg, &cand_if, is_v6);
-        participants.push((icfg.dr_priority, ip, cand_node));
-    }
-
-    participants
+    candidates
         .into_iter()
+        .filter_map(|(cand_node, cand_if)| {
+            let dcfg = snapshot.devices().get(&cand_node)?;
+            let icfg = dcfg.neutral.multicast()?.interfaces.get(&cand_if)?;
+            let mode = if is_v6 {
+                icfg.pim_v6_mode
+            } else {
+                icfg.pim_mode
+            };
+            mode.is_some_and(PimMode::forms_adjacency).then(|| {
+                let ip = iface_primary_ip_by_af(dcfg, &cand_if, is_v6);
+                (icfg.dr_priority, ip, cand_node)
+            })
+        })
         .max_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)))
         .map(|(_, _, winner)| winner)
 }
@@ -354,70 +261,16 @@ fn best_unicast_ad_metric_to_ip(
     target_ip: IpAddr,
 ) -> Option<(u8, u32)> {
     let dev_cfg = snapshot.devices().get(node)?;
-    for iface in dev_cfg.neutral.interfaces.values() {
-        if !iface.is_enabled() || iface.vrf().unwrap_or(DEFAULT_VRF) != vrf {
-            continue;
-        }
-        match target_ip {
-            IpAddr::V4(v4) => {
-                if iface.ipv4_addresses().iter().any(|p| {
-                    let plen = p.prefix_len();
-                    let mask = if plen == 0 {
-                        0
-                    } else {
-                        u32::MAX << (32 - u32::from(plen))
-                    };
-                    (u32::from(v4) & mask) == (u32::from(p.addr()) & mask)
-                }) {
-                    return Some((0, 0));
-                }
-            }
-            IpAddr::V6(v6) => {
-                if iface.ipv6_addresses().iter().any(|p| {
-                    let plen = p.prefix_len();
-                    let mask = if plen == 0 {
-                        0
-                    } else {
-                        u128::MAX << (128 - u32::from(plen))
-                    };
-                    (u128::from(v6) & mask) == (u128::from(p.addr()) & mask)
-                }) {
-                    return Some((0, 0));
-                }
-            }
-        }
+    if find_iface_for_ip_in_vrf(dev_cfg, vrf, target_ip).is_some() {
+        return Some((0, 0));
     }
-    let packed = packed_ribs.get(node)?.get(vrf)?;
-    let rib: VrfRib = packed.to_vrf_rib(route_arena);
+    let rib: VrfRib = packed_ribs.get(node)?.get(vrf)?.to_vrf_rib(route_arena);
     let best_pfx = rib
         .routes()
         .keys()
         .copied()
-        .filter(|pfx| match (*pfx, target_ip) {
-            (IpPrefix::V4(p4), IpAddr::V4(v4)) => {
-                let plen = p4.prefix_len();
-                let mask = if plen == 0 {
-                    0
-                } else {
-                    u32::MAX << (32 - u32::from(plen))
-                };
-                (u32::from(v4) & mask) == (u32::from(p4.addr()) & mask)
-            }
-            (IpPrefix::V6(p6), IpAddr::V6(v6)) => {
-                let plen = p6.prefix_len();
-                let mask = if plen == 0 {
-                    0
-                } else {
-                    u128::MAX << (128 - u32::from(plen))
-                };
-                (u128::from(v6) & mask) == (u128::from(p6.addr()) & mask)
-            }
-            _ => false,
-        })
-        .max_by_key(|pfx| match pfx {
-            IpPrefix::V4(p4) => p4.prefix_len(),
-            IpPrefix::V6(p6) => p6.prefix_len(),
-        })?;
+        .filter(|pfx| ip_in_prefix(target_ip, *pfx))
+        .max_by_key(|pfx| prefix_len(*pfx))?;
     let r = rib.routes().get(&best_pfx)?.first()?;
     Some((r.admin_distance, r.metric))
 }
@@ -436,49 +289,25 @@ pub fn elect_pim_assert_or_bidir_df(
     lan_routers: &[(String, String)],
 ) -> Option<String> {
     let is_v6 = target_ip.is_ipv6();
-    let mut ranked: Vec<((u8, u32, std::cmp::Reverse<Option<IpAddr>>), String)> = Vec::new();
-    for (r_node, r_if) in lan_routers {
-        let Some((ad, metric)) = best_unicast_ad_metric_to_ip(
-            snapshot,
-            packed_ribs,
-            route_arena,
-            r_node,
-            vrf,
-            target_ip,
-        ) else {
-            continue;
-        };
-        let ip = snapshot
-            .devices()
-            .get(r_node)
-            .and_then(|d| iface_primary_ip_by_af(d, r_if, is_v6));
-        ranked.push(((ad, metric, std::cmp::Reverse(ip)), r_node.clone()));
-    }
-    ranked
-        .into_iter()
+    lan_routers
+        .iter()
+        .filter_map(|(r_node, r_if)| {
+            let (ad, metric) = best_unicast_ad_metric_to_ip(
+                snapshot,
+                packed_ribs,
+                route_arena,
+                r_node,
+                vrf,
+                target_ip,
+            )?;
+            let ip = snapshot
+                .devices()
+                .get(r_node)
+                .and_then(|d| iface_primary_ip_by_af(d, r_if, is_v6));
+            Some(((ad, metric, std::cmp::Reverse(ip)), r_node.clone()))
+        })
         .min_by(|a, b| a.0.cmp(&b.0))
         .map(|(_, winner)| winner)
-}
-
-fn device_owns_ip(dev_cfg: &hier_config_ir::NeutralDeviceConfig, target: IpAddr) -> bool {
-    for iface in dev_cfg.neutral.interfaces.values() {
-        if !iface.is_enabled() {
-            continue;
-        }
-        match target {
-            IpAddr::V4(v4) => {
-                if iface.ipv4_addresses().iter().any(|p| p.addr() == v4) {
-                    return true;
-                }
-            }
-            IpAddr::V6(v6) => {
-                if iface.ipv6_addresses().iter().any(|p| p.addr() == v6) {
-                    return true;
-                }
-            }
-        }
-    }
-    false
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -492,43 +321,269 @@ pub(crate) fn find_rp_owner_node(
     vrf: &str,
     rp_ip: IpAddr,
 ) -> Option<String> {
-    let mut cur = start_node.to_string();
-    let mut visited = BTreeSet::new();
-    for _ in 0..16 {
-        if !visited.insert(cur.clone()) {
-            break;
-        }
-        if let Some(dcfg) = snapshot.devices().get(&cur) {
-            if device_owns_ip(dcfg, rp_ip) {
-                return Some(cur);
-            }
-        }
-        match resolve_rpf(
-            snapshot,
-            topology,
-            packed_ribs,
-            route_arena,
-            mbgp_ribs,
-            &cur,
+    walk_rpf_to_rp_owner(
+        snapshot,
+        topology,
+        packed_ribs,
+        route_arena,
+        mbgp_ribs,
+        start_node,
+        vrf,
+        rp_ip,
+        true,
+    )
+}
+
+type MfibKey = (String, String, Option<IpAddr>, IpAddr, MulticastPhase);
+
+struct MfibCtx<'a> {
+    snapshot: &'a NetworkSnapshot,
+    topology: &'a SynthesizedTopology,
+    packed_ribs: &'a BTreeMap<String, BTreeMap<String, PackedVrfRib>>,
+    route_arena: &'a RouteArena,
+    mbgp_ribs: &'a BTreeMap<String, BTreeMap<IpPrefix, MbgpRoute>>,
+}
+
+fn upsert_oif(table: &mut BTreeMap<MfibKey, MfibEntry>, template: MfibEntry, oif: OutgoingTarget) {
+    let key = (
+        template.node.clone(),
+        template.vrf.clone(),
+        template.source,
+        template.group,
+        template.phase,
+    );
+    let entry = table.entry(key).or_insert(template);
+    if !entry.oifs.contains(&oif) {
+        entry.oifs.push(oif);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn mfib_template(
+    node: &str,
+    vrf: &str,
+    source: Option<IpAddr>,
+    group: IpAddr,
+    phase: MulticastPhase,
+    iif: IncomingSource,
+    rp_addr: Option<IpAddr>,
+    is_ssm: bool,
+    rpf_ok: bool,
+) -> MfibEntry {
+    MfibEntry {
+        node: node.to_string(),
+        vrf: vrf.to_string(),
+        source,
+        group,
+        phase,
+        iif,
+        oifs: Vec::new(),
+        rp_addr,
+        is_ssm,
+        rpf_ok,
+    }
+}
+
+impl MfibCtx<'_> {
+    fn rpf(&self, node: &str, vrf: &str, target: IpAddr, group: Option<IpAddr>) -> RpfOutcome {
+        resolve_rpf(
+            self.snapshot,
+            self.topology,
+            self.packed_ribs,
+            self.route_arena,
+            self.mbgp_ribs,
+            node,
+            vrf,
+            target,
+            group,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn stitch_pim_register(
+        &self,
+        fhr_node: &str,
+        vrf: &str,
+        source: IpAddr,
+        group: IpAddr,
+        rp_ip: IpAddr,
+        phase: MulticastPhase,
+        table: &mut BTreeMap<MfibKey, MfibEntry>,
+    ) {
+        let Some(rp_node) = find_rp_owner_node(
+            self.snapshot,
+            self.topology,
+            self.packed_ribs,
+            self.route_arena,
+            self.mbgp_ribs,
+            fhr_node,
             vrf,
             rp_ip,
-            None,
-        ) {
-            RpfOutcome::Resolved {
-                upstream_node: Some(next),
-                ..
-            } => {
-                cur = next;
+        ) else {
+            return;
+        };
+        if rp_node == fhr_node {
+            return;
+        }
+        upsert_oif(
+            table,
+            mfib_template(
+                fhr_node,
+                vrf,
+                Some(source),
+                group,
+                phase,
+                IncomingSource::LocalSource {
+                    iface: "local_source".to_string(),
+                },
+                Some(rp_ip),
+                false,
+                true,
+            ),
+            OutgoingTarget::PimRegister {
+                rp_node: rp_node.clone(),
+                rp_addr: rp_ip,
+            },
+        );
+        let rp_key = (rp_node, vrf.to_string(), None, group, phase);
+        if let Some(rp_entry) = table.get_mut(&rp_key) {
+            if matches!(rp_entry.iif, IncomingSource::LocalSource { .. }) {
+                rp_entry.iif = IncomingSource::PimRegisterTunnel {
+                    dr_node: fhr_node.to_string(),
+                };
             }
-            _ => break,
         }
     }
-    for (name, dcfg) in snapshot.devices() {
-        if device_owns_ip(dcfg, rp_ip) {
-            return Some(name.clone());
+
+    fn walk_bidir_source_to_rpa(
+        &self,
+        fhr_node: &str,
+        vrf: &str,
+        group: IpAddr,
+        rp_ip: IpAddr,
+        table: &mut BTreeMap<MfibKey, MfibEntry>,
+    ) {
+        let mut cur_node = fhr_node.to_string();
+        let mut visited = BTreeSet::new();
+        for _ in 0..16 {
+            if !visited.insert(cur_node.clone()) {
+                break;
+            }
+            let RpfOutcome::Resolved {
+                incoming_iface,
+                upstream_node: Some(up_node),
+                ..
+            } = self.rpf(&cur_node, vrf, rp_ip, Some(group))
+            else {
+                break;
+            };
+            let oif = OutgoingTarget::Interface {
+                iface: incoming_iface,
+                next_node: Some(up_node.clone()),
+            };
+            for ph in [MulticastPhase::SharedTree, MulticastPhase::ShortestPathTree] {
+                upsert_oif(
+                    table,
+                    mfib_template(
+                        &cur_node,
+                        vrf,
+                        None,
+                        group,
+                        ph,
+                        IncomingSource::LocalSource {
+                            iface: "bidir_df".to_string(),
+                        },
+                        Some(rp_ip),
+                        false,
+                        true,
+                    ),
+                    oif.clone(),
+                );
+            }
+            cur_node = up_node;
         }
     }
-    None
+
+    #[allow(clippy::too_many_arguments)]
+    fn walk_join(
+        &self,
+        start_node: &str,
+        vrf: &str,
+        source: Option<IpAddr>,
+        group: IpAddr,
+        rpf_target: IpAddr,
+        phase: MulticastPhase,
+        rp_addr: Option<IpAddr>,
+        is_ssm: bool,
+        initial_oif: OutgoingTarget,
+        table: &mut BTreeMap<MfibKey, MfibEntry>,
+    ) {
+        let mut cur_node = start_node.to_string();
+        let mut cur_oif = initial_oif;
+        let mut visited: BTreeSet<String> = BTreeSet::new();
+
+        for _hop in 0..32 {
+            if !visited.insert(cur_node.clone()) {
+                break;
+            }
+            let rpf = self.rpf(&cur_node, vrf, rpf_target, Some(group));
+            let (iif, rpf_ok, next_upstream) = match &rpf {
+                RpfOutcome::DirectlyConnected { incoming_iface } => (
+                    IncomingSource::LocalSource {
+                        iface: incoming_iface.clone(),
+                    },
+                    true,
+                    None,
+                ),
+                RpfOutcome::Resolved {
+                    incoming_iface,
+                    upstream_node,
+                    ..
+                } => (
+                    IncomingSource::Interface {
+                        iface: incoming_iface.clone(),
+                        upstream_node: upstream_node.clone(),
+                    },
+                    true,
+                    upstream_node.clone().map(|u| (u, incoming_iface.clone())),
+                ),
+                RpfOutcome::InterfaceNoPim { incoming_iface, .. } => (
+                    IncomingSource::RpfFailed {
+                        reason: format!("no PIM enabled on RPF interface {incoming_iface}"),
+                    },
+                    false,
+                    None,
+                ),
+                RpfOutcome::NoRoute => (
+                    IncomingSource::RpfFailed {
+                        reason: format!("no RPF route to {rpf_target}"),
+                    },
+                    false,
+                    None,
+                ),
+            };
+            upsert_oif(
+                table,
+                mfib_template(
+                    &cur_node, vrf, source, group, phase, iif, rp_addr, is_ssm, rpf_ok,
+                ),
+                cur_oif.clone(),
+            );
+            let Some((up_node, local_in_iface)) = next_upstream else {
+                break;
+            };
+            let Some(out_iface) =
+                remote_iface_to_peer(&cur_node, &local_in_iface, &up_node, self.topology)
+            else {
+                break;
+            };
+            cur_oif = OutgoingTarget::Interface {
+                iface: out_iface,
+                next_node: Some(cur_node.clone()),
+            };
+            cur_node = up_node;
+        }
+    }
 }
 
 /// Synthesizes converged per-`(node, vrf)` `MFIB` entries by walking PIM joins
@@ -568,8 +623,14 @@ pub fn synthesize_mfibs_with_sa(
     bsr_by_vrf: &BTreeMap<String, (Vec<(IpAddr, u8, bool)>, u8)>,
     msdp_sa_caches: &BTreeMap<(String, String), Vec<MsdpSaEntry>>,
 ) -> BTreeMap<(String, String), Vec<MfibEntry>> {
-    type EntryKey = (String, String, Option<IpAddr>, IpAddr, MulticastPhase);
-    let mut table: BTreeMap<EntryKey, MfibEntry> = BTreeMap::new();
+    let ctx = MfibCtx {
+        snapshot,
+        topology,
+        packed_ribs,
+        route_arena,
+        mbgp_ribs,
+    };
+    let mut table: BTreeMap<MfibKey, MfibEntry> = BTreeMap::new();
 
     // Collect known active sources `(source, rate_kbps, fhr_node)` per `(vrf, group)`.
     let mut vrf_sources: BTreeMap<(String, IpAddr), Vec<(IpAddr, Option<u64>, String)>> =
@@ -613,12 +674,7 @@ pub fn synthesize_mfibs_with_sa(
                 .unwrap_or(DEFAULT_VRF)
                 .to_string();
 
-            // Determine L2 snooping pruned ports if this interface is a VLAN SVI.
-            let snoop_vlan: Option<u16> = if_name
-                .strip_prefix("Vlan")
-                .or_else(|| if_name.strip_prefix("vlan"))
-                .or_else(|| if_name.strip_prefix("irb."))
-                .and_then(|s| s.parse::<u16>().ok());
+            let snoop_vlan = parse_svi_vlan_id(if_name);
 
             for join in icfg.static_joins.iter().chain(icfg.igmp_join_groups.iter()) {
                 let is_v6 = join.group.is_ipv6();
@@ -629,23 +685,23 @@ pub fn synthesize_mfibs_with_sa(
                 };
 
                 // IGMPv1/v2 and MLDv1 cannot signal native source-specific INCLUDE (S,G) joins.
-                if join.source.is_some() {
-                    if (!is_v6 && matches!(icfg.igmp_version, Some(1 | 2)))
-                        || (is_v6 && icfg.mld_version == Some(1))
-                    {
-                        continue;
-                    }
+                if join.source.is_some()
+                    && ((!is_v6 && matches!(icfg.igmp_version, Some(1 | 2)))
+                        || (is_v6 && icfg.mld_version == Some(1)))
+                {
+                    continue;
                 }
 
                 // Resolve static IGMP/MLD SSM-map translations when (*,G) is joined.
-                let mut ssm_mapped_sources: Vec<IpAddr> = Vec::new();
-                if join.source.is_none() {
-                    for sm in &icfg.ssm_maps {
-                        if acl_permits_ip(&dev_cfg.neutral, &sm.group_acl, join.group) {
-                            ssm_mapped_sources.push(sm.source_ip);
-                        }
-                    }
-                }
+                let ssm_mapped_sources: Vec<IpAddr> = if join.source.is_none() {
+                    icfg.ssm_maps
+                        .iter()
+                        .filter(|sm| acl_permits_ip(&dev_cfg.neutral, &sm.group_acl, join.group))
+                        .map(|sm| sm.source_ip)
+                        .collect()
+                } else {
+                    Vec::new()
+                };
 
                 let is_ssm = is_group_in_ssm_range(dev_cfg, &vrf_name, join.group)
                     || iface_pim_mode == Some(PimMode::SsmOnly)
@@ -656,9 +712,7 @@ pub fn synthesize_mfibs_with_sa(
                     continue;
                 }
 
-                let (bsr_cands, bsr_mask) = bsr_by_vrf
-                    .get(&vrf_name)
-                    .map_or((&[][..], 30u8), |(c, m)| (c.as_slice(), *m));
+                let (bsr_cands, bsr_mask) = bsr_slice(bsr_by_vrf, &vrf_name);
                 let rp_info = if is_ssm || iface_pim_mode == Some(PimMode::Dense) {
                     None
                 } else {
@@ -670,20 +724,15 @@ pub fn synthesize_mfibs_with_sa(
                 let is_bidir =
                     rp_info.is_some_and(|(_, _, b)| b) || iface_pim_mode == Some(PimMode::Bidir);
 
-                let local_target =
-                    compute_local_oif_target(dev_cfg, mcast, if_name, snoop_vlan, join.group);
-                let Some(local_target) = local_target else {
-                    continue; // Pruned by L2 IGMP snooping (`flood_unknown_multicast == false` with 0 members)
+                let Some(local_target) =
+                    compute_local_oif_target(dev_cfg, mcast, if_name, snoop_vlan, join.group)
+                else {
+                    continue;
                 };
 
                 // (A) Build (*,G) Shared Tree (RPT) toward RP when ASM and RP is known.
                 if let Some(rp_ip) = rp_addr {
-                    walk_pim_join_upstream(
-                        snapshot,
-                        topology,
-                        packed_ribs,
-                        route_arena,
-                        mbgp_ribs,
+                    ctx.walk_join(
                         rx_node,
                         &vrf_name,
                         None,
@@ -696,14 +745,7 @@ pub fn synthesize_mfibs_with_sa(
                         &mut table,
                     );
                     if is_bidir {
-                        // RFC 5015 Bidir-PIM never switches to (S,G) SPT: install (*,G) for SPT phase too,
-                        // and walk any active sources upstream toward RPA along DF links!
-                        walk_pim_join_upstream(
-                            snapshot,
-                            topology,
-                            packed_ribs,
-                            route_arena,
-                            mbgp_ribs,
+                        ctx.walk_join(
                             rx_node,
                             &vrf_name,
                             None,
@@ -718,17 +760,8 @@ pub fn synthesize_mfibs_with_sa(
                         if let Some(active_list) = vrf_sources.get(&(vrf_name.clone(), join.group))
                         {
                             for (_, _, fhr_node) in active_list {
-                                walk_bidir_source_to_rpa(
-                                    snapshot,
-                                    topology,
-                                    packed_ribs,
-                                    route_arena,
-                                    mbgp_ribs,
-                                    fhr_node,
-                                    &vrf_name,
-                                    join.group,
-                                    rp_ip,
-                                    &mut table,
+                                ctx.walk_bidir_source_to_rpa(
+                                    fhr_node, &vrf_name, join.group, rp_ip, &mut table,
                                 );
                             }
                         }
@@ -736,8 +769,7 @@ pub fn synthesize_mfibs_with_sa(
                     }
                 }
 
-                // (B) Build (S,G) Shortest-Path Tree (SPT) for explicit SSM source, SSM-mapped sources,
-                //     or active ASM sources (honoring SptThreshold!).
+                // (B) Build (S,G) Shortest-Path Tree (SPT) for explicit SSM, SSM-mapped, or active ASM sources.
                 let mut sources_to_join: Vec<(IpAddr, Option<u64>)> = Vec::new();
                 if let Some(s) = join.source {
                     sources_to_join.push((s, None));
@@ -750,19 +782,14 @@ pub fn synthesize_mfibs_with_sa(
                 if !is_ssm {
                     if let Some(active) = vrf_sources.get(&(vrf_name.clone(), join.group)) {
                         for &(s, rate, ref fhr_node) in active {
-                            // Also stitch PIM Register tunnel (FHR DR -> RP) for SharedTree (RPT)!
                             if let Some(rp_ip) = rp_addr {
-                                stitch_pim_register_for_rpt(
-                                    snapshot,
-                                    topology,
-                                    packed_ribs,
-                                    route_arena,
-                                    mbgp_ribs,
+                                ctx.stitch_pim_register(
                                     fhr_node,
                                     &vrf_name,
                                     s,
                                     join.group,
                                     rp_ip,
+                                    MulticastPhase::SharedTree,
                                     &mut table,
                                 );
                             }
@@ -771,13 +798,7 @@ pub fn synthesize_mfibs_with_sa(
                                     sources_to_join.push((s, rate));
                                 }
                             } else if let Some(rp_ip) = rp_addr {
-                                // Stay on (*,G) RPT even during post-switchover SPT phase!
-                                walk_pim_join_upstream(
-                                    snapshot,
-                                    topology,
-                                    packed_ribs,
-                                    route_arena,
-                                    mbgp_ribs,
+                                ctx.walk_join(
                                     rx_node,
                                     &vrf_name,
                                     None,
@@ -789,12 +810,7 @@ pub fn synthesize_mfibs_with_sa(
                                     local_target.clone(),
                                     &mut table,
                                 );
-                                stitch_pim_register_for_phase(
-                                    snapshot,
-                                    topology,
-                                    packed_ribs,
-                                    route_arena,
-                                    mbgp_ribs,
+                                ctx.stitch_pim_register(
                                     fhr_node,
                                     &vrf_name,
                                     s,
@@ -809,12 +825,7 @@ pub fn synthesize_mfibs_with_sa(
                 }
 
                 for (src_ip, _rate) in sources_to_join {
-                    walk_pim_join_upstream(
-                        snapshot,
-                        topology,
-                        packed_ribs,
-                        route_arena,
-                        mbgp_ribs,
+                    ctx.walk_join(
                         rx_node,
                         &vrf_name,
                         Some(src_ip),
@@ -847,230 +858,47 @@ fn compute_local_oif_target(
     snoop_vlan: Option<u16>,
     group: IpAddr,
 ) -> Option<OutgoingTarget> {
+    let local = || OutgoingTarget::LocalReceiver {
+        iface: if_name.to_string(),
+    };
     let Some(vid) = snoop_vlan else {
-        return Some(OutgoingTarget::LocalReceiver {
-            iface: if_name.to_string(),
-        });
+        return Some(local());
     };
-    let Some(snoop) = mcast.igmp_snooping_vlans.get(&vid) else {
-        return Some(OutgoingTarget::LocalReceiver {
-            iface: if_name.to_string(),
-        });
+    let Some(snoop) = mcast.igmp_snooping_vlans.get(&vid).filter(|s| s.enabled) else {
+        return Some(local());
     };
-    if !snoop.enabled {
-        return Some(OutgoingTarget::LocalReceiver {
-            iface: if_name.to_string(),
-        });
-    }
-    if let Some(member_set) = snoop.static_member_ports.get(&group) {
-        let mut ports: Vec<String> = member_set
+    let mut ports: Vec<String> = if let Some(member_set) = snoop.static_member_ports.get(&group) {
+        member_set
             .iter()
             .chain(snoop.static_mrouter_ifaces.iter())
             .cloned()
-            .collect();
-        ports.sort();
-        ports.dedup();
-        return Some(OutgoingTarget::L2SnoopingPorts { vlan: vid, ports });
-    }
-    if !snoop.flood_unknown_multicast {
-        // Strict unknown-multicast suppression: forward ONLY to mrouter ports (or drop if empty).
+            .collect()
+    } else if !snoop.flood_unknown_multicast {
         if snoop.static_mrouter_ifaces.is_empty() {
             return None;
         }
-        let ports: Vec<String> = snoop.static_mrouter_ifaces.iter().cloned().collect();
-        return Some(OutgoingTarget::L2SnoopingPorts { vlan: vid, ports });
-    }
-    // flood_unknown_multicast == true: collect L2 VLAN member ports if present, else SVI receiver.
-    let mut flood_ports: Vec<String> = dev_cfg
-        .neutral
-        .interfaces
-        .iter()
-        .filter(|(_, iface)| {
-            iface.is_enabled()
-                && iface.l2.as_ref().is_some_and(|l2| {
-                    l2.access_vlan == Some(vid) || l2.allowed_vlans.contains(&vid)
-                })
-        })
-        .map(|(n, _)| n.clone())
-        .chain(snoop.static_mrouter_ifaces.iter().cloned())
-        .collect();
-    flood_ports.sort();
-    flood_ports.dedup();
-    if flood_ports.is_empty() {
-        Some(OutgoingTarget::LocalReceiver {
-            iface: if_name.to_string(),
-        })
+        snoop.static_mrouter_ifaces.iter().cloned().collect()
     } else {
-        Some(OutgoingTarget::L2SnoopingPorts {
-            vlan: vid,
-            ports: flood_ports,
-        })
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn stitch_pim_register_for_rpt(
-    snapshot: &NetworkSnapshot,
-    topology: &SynthesizedTopology,
-    packed_ribs: &BTreeMap<String, BTreeMap<String, PackedVrfRib>>,
-    route_arena: &RouteArena,
-    mbgp_ribs: &BTreeMap<String, BTreeMap<IpPrefix, MbgpRoute>>,
-    fhr_node: &str,
-    vrf: &str,
-    source: IpAddr,
-    group: IpAddr,
-    rp_ip: IpAddr,
-    table: &mut BTreeMap<(String, String, Option<IpAddr>, IpAddr, MulticastPhase), MfibEntry>,
-) {
-    stitch_pim_register_for_phase(
-        snapshot,
-        topology,
-        packed_ribs,
-        route_arena,
-        mbgp_ribs,
-        fhr_node,
-        vrf,
-        source,
-        group,
-        rp_ip,
-        MulticastPhase::SharedTree,
-        table,
-    );
-}
-
-#[allow(clippy::too_many_arguments)]
-fn stitch_pim_register_for_phase(
-    snapshot: &NetworkSnapshot,
-    topology: &SynthesizedTopology,
-    packed_ribs: &BTreeMap<String, BTreeMap<String, PackedVrfRib>>,
-    route_arena: &RouteArena,
-    mbgp_ribs: &BTreeMap<String, BTreeMap<IpPrefix, MbgpRoute>>,
-    fhr_node: &str,
-    vrf: &str,
-    source: IpAddr,
-    group: IpAddr,
-    rp_ip: IpAddr,
-    phase: MulticastPhase,
-    table: &mut BTreeMap<(String, String, Option<IpAddr>, IpAddr, MulticastPhase), MfibEntry>,
-) {
-    let Some(rp_node) = find_rp_owner_node(
-        snapshot,
-        topology,
-        packed_ribs,
-        route_arena,
-        mbgp_ribs,
-        fhr_node,
-        vrf,
-        rp_ip,
-    ) else {
-        return;
+        dev_cfg
+            .neutral
+            .interfaces
+            .iter()
+            .filter(|(_, iface)| {
+                iface.is_enabled()
+                    && iface.l2.as_ref().is_some_and(|l2| {
+                        l2.access_vlan == Some(vid) || l2.allowed_vlans.contains(&vid)
+                    })
+            })
+            .map(|(n, _)| n.clone())
+            .chain(snoop.static_mrouter_ifaces.iter().cloned())
+            .collect()
     };
-    if rp_node == fhr_node {
-        return;
-    }
-    let reg_oif = OutgoingTarget::PimRegister {
-        rp_node: rp_node.clone(),
-        rp_addr: rp_ip,
-    };
-    let fhr_key = (
-        fhr_node.to_string(),
-        vrf.to_string(),
-        Some(source),
-        group,
-        phase,
-    );
-    let fhr_entry = table.entry(fhr_key).or_insert_with(|| MfibEntry {
-        node: fhr_node.to_string(),
-        vrf: vrf.to_string(),
-        source: Some(source),
-        group,
-        phase,
-        iif: IncomingSource::LocalSource {
-            iface: "local_source".to_string(),
-        },
-        oifs: Vec::new(),
-        rp_addr: Some(rp_ip),
-        is_ssm: false,
-        rpf_ok: true,
-    });
-    if !fhr_entry.oifs.contains(&reg_oif) {
-        fhr_entry.oifs.push(reg_oif);
-    }
-
-    // Mark the RP's (*,G) entry as accepting PIM Register decapsulation from FHR DR.
-    let rp_key = (rp_node, vrf.to_string(), None, group, phase);
-    if let Some(rp_entry) = table.get_mut(&rp_key) {
-        if matches!(rp_entry.iif, IncomingSource::LocalSource { .. }) {
-            rp_entry.iif = IncomingSource::PimRegisterTunnel {
-                dr_node: fhr_node.to_string(),
-            };
-        }
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn walk_bidir_source_to_rpa(
-    snapshot: &NetworkSnapshot,
-    topology: &SynthesizedTopology,
-    packed_ribs: &BTreeMap<String, BTreeMap<String, PackedVrfRib>>,
-    route_arena: &RouteArena,
-    mbgp_ribs: &BTreeMap<String, BTreeMap<IpPrefix, MbgpRoute>>,
-    fhr_node: &str,
-    vrf: &str,
-    group: IpAddr,
-    rp_ip: IpAddr,
-    table: &mut BTreeMap<(String, String, Option<IpAddr>, IpAddr, MulticastPhase), MfibEntry>,
-) {
-    let mut cur_node = fhr_node.to_string();
-    let mut visited = BTreeSet::new();
-    for _ in 0..16 {
-        if !visited.insert(cur_node.clone()) {
-            break;
-        }
-        let rpf = resolve_rpf(
-            snapshot,
-            topology,
-            packed_ribs,
-            route_arena,
-            mbgp_ribs,
-            &cur_node,
-            vrf,
-            rp_ip,
-            Some(group),
-        );
-        let RpfOutcome::Resolved {
-            incoming_iface,
-            upstream_node: Some(up_node),
-            ..
-        } = rpf
-        else {
-            break;
-        };
-        let oif = OutgoingTarget::Interface {
-            iface: incoming_iface,
-            next_node: Some(up_node.clone()),
-        };
-        for ph in [MulticastPhase::SharedTree, MulticastPhase::ShortestPathTree] {
-            let key = (cur_node.clone(), vrf.to_string(), None, group, ph);
-            let entry = table.entry(key).or_insert_with(|| MfibEntry {
-                node: cur_node.clone(),
-                vrf: vrf.to_string(),
-                source: None,
-                group,
-                phase: ph,
-                iif: IncomingSource::LocalSource {
-                    iface: "bidir_df".to_string(),
-                },
-                oifs: Vec::new(),
-                rp_addr: Some(rp_ip),
-                is_ssm: false,
-                rpf_ok: true,
-            });
-            if !entry.oifs.contains(&oif) {
-                entry.oifs.push(oif.clone());
-            }
-        }
-        cur_node = up_node;
+    ports.sort();
+    ports.dedup();
+    if ports.is_empty() {
+        Some(local())
+    } else {
+        Some(OutgoingTarget::L2SnoopingPorts { vlan: vid, ports })
     }
 }
 
@@ -1090,232 +918,108 @@ pub(crate) fn walk_pim_join_upstream(
     rp_addr: Option<IpAddr>,
     is_ssm: bool,
     initial_oif: OutgoingTarget,
-    table: &mut BTreeMap<(String, String, Option<IpAddr>, IpAddr, MulticastPhase), MfibEntry>,
+    table: &mut BTreeMap<MfibKey, MfibEntry>,
 ) {
-    let mut cur_node = start_node.to_string();
-    let mut cur_oif = initial_oif;
-    let mut visited: BTreeSet<String> = BTreeSet::new();
-
-    for _hop in 0..32 {
-        if !visited.insert(cur_node.clone()) {
-            break;
-        }
-        let rpf = resolve_rpf(
-            snapshot,
-            topology,
-            packed_ribs,
-            route_arena,
-            mbgp_ribs,
-            &cur_node,
-            vrf,
-            rpf_target,
-            Some(group),
-        );
-        let (iif, rpf_ok, next_upstream) = match &rpf {
-            RpfOutcome::DirectlyConnected { incoming_iface } => (
-                IncomingSource::LocalSource {
-                    iface: incoming_iface.clone(),
-                },
-                true,
-                None,
-            ),
-            RpfOutcome::Resolved {
-                incoming_iface,
-                upstream_node,
-                ..
-            } => (
-                IncomingSource::Interface {
-                    iface: incoming_iface.clone(),
-                    upstream_node: upstream_node.clone(),
-                },
-                true,
-                upstream_node.clone().map(|u| (u, incoming_iface.clone())),
-            ),
-            RpfOutcome::InterfaceNoPim { incoming_iface, .. } => (
-                IncomingSource::RpfFailed {
-                    reason: format!("no PIM enabled on RPF interface {incoming_iface}"),
-                },
-                false,
-                None,
-            ),
-            RpfOutcome::NoRoute => (
-                IncomingSource::RpfFailed {
-                    reason: format!("no RPF route to {rpf_target}"),
-                },
-                false,
-                None,
-            ),
-        };
-
-        let key = (cur_node.clone(), vrf.to_string(), source, group, phase);
-        let entry = table.entry(key).or_insert_with(|| MfibEntry {
-            node: cur_node.clone(),
-            vrf: vrf.to_string(),
-            source,
-            group,
-            phase,
-            iif: iif.clone(),
-            oifs: Vec::new(),
-            rp_addr,
-            is_ssm,
-            rpf_ok,
-        });
-        if !entry.oifs.contains(&cur_oif) {
-            entry.oifs.push(cur_oif.clone());
-        }
-
-        let Some((up_node, local_in_iface)) = next_upstream else {
-            break;
-        };
-        // Find the outgoing interface on `up_node` facing `cur_node`.
-        let up_out_iface = find_l3_peer_on_iface(&cur_node, &local_in_iface, topology)
-            .into_iter()
-            .find(|(n, _)| n == &up_node)
-            .map(|(_, remote_if)| remote_if);
-        let Some(out_iface) = up_out_iface else {
-            break;
-        };
-        cur_oif = OutgoingTarget::Interface {
-            iface: out_iface,
-            next_node: Some(cur_node.clone()),
-        };
-        cur_node = up_node;
-    }
+    let ctx = MfibCtx {
+        snapshot,
+        topology,
+        packed_ribs,
+        route_arena,
+        mbgp_ribs,
+    };
+    ctx.walk_join(
+        start_node,
+        vrf,
+        source,
+        group,
+        rpf_target,
+        phase,
+        rp_addr,
+        is_ssm,
+        initial_oif,
+        table,
+    );
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::Dataplane;
-    use hier_config_ir::{
-        AclLine, IgmpSnoopingVlanConfig, IgmpSsmMap, IpAccessList, Ipv4Prefix,
-        MulticastActiveSource, MulticastGroupJoin, NeutralConfig, NeutralDeviceConfig,
-        NeutralInterface, StaticRoute, StaticRouteNextHop, StaticRpEntry,
+    use crate::multicast::test_helpers::{
+        acl_v4, active_src, join, node, p4, snap, static_route, static_rp, v4,
     };
-    use std::net::Ipv4Addr;
-
-    fn v4(a: u8, b: u8, c: u8, d: u8) -> IpAddr {
-        IpAddr::V4(Ipv4Addr::new(a, b, c, d))
-    }
-
-    fn p4(a: u8, b: u8, c: u8, d: u8, plen: u8) -> Ipv4Prefix {
-        Ipv4Prefix::new(Ipv4Addr::new(a, b, c, d), plen).expect("valid")
-    }
-
-    fn iface(name: &str, ip: Ipv4Prefix) -> NeutralInterface {
-        let mut i = NeutralInterface::new(name);
-        i.l3_mut().ipv4_addresses.push(ip);
-        i
-    }
+    use hier_config_ir::{AclAction, IgmpSnoopingVlanConfig, IgmpSsmMap, StaticRouteNextHop};
 
     #[test]
     fn ssm_map_spt_threshold_infinity_and_dr_assert_elections() {
-        let mut r1 = NeutralConfig::new();
-        r1.system.hostname = Some("r1".into());
-        r1.interfaces
-            .insert("Ethernet0".into(), iface("Ethernet0", p4(10, 0, 12, 1, 30)));
-        r1.interfaces.insert(
-            "Loopback0".into(),
-            iface("Loopback0", p4(10, 255, 0, 1, 32)),
+        let mut r1 = node(
+            "r1",
+            &[
+                ("Ethernet0", p4(10, 0, 12, 1, 30)),
+                ("Loopback0", p4(10, 255, 0, 1, 32)),
+            ],
         );
         let m1 = r1.multicast_mut();
         m1.default_vrf_mut().enabled = true;
         m1.default_vrf_mut().ssm_enabled = true;
-        m1.default_vrf_mut()
-            .active_sources
-            .push(MulticastActiveSource {
-                source: v4(10, 255, 0, 1),
-                group: v4(239, 50, 1, 1),
-                ingress_iface: Some("Loopback0".into()),
-                rate_kbps: Some(100),
-            });
+        m1.default_vrf_mut().active_sources.push(active_src(
+            v4(10, 255, 0, 1),
+            v4(239, 50, 1, 1),
+            Some("Loopback0"),
+            Some(100),
+        ));
         m1.interface_mut("Ethernet0").pim_mode = Some(PimMode::Sparse);
         m1.interface_mut("Ethernet0").dr_priority = 50;
 
-        let mut r2 = NeutralConfig::new();
-        r2.system.hostname = Some("r2".into());
-        r2.interfaces
-            .insert("Ethernet0".into(), iface("Ethernet0", p4(10, 0, 12, 2, 30)));
-        r2.interfaces
-            .insert("Vlan10".into(), iface("Vlan10", p4(192, 168, 10, 1, 24)));
-        r2.routing.static_routes.push(StaticRoute {
-            vrf: DEFAULT_VRF.into(),
-            prefix: IpPrefix::V4(p4(10, 255, 0, 1, 32)),
-            next_hop: StaticRouteNextHop::Ip {
+        let mut r2 = node(
+            "r2",
+            &[
+                ("Ethernet0", p4(10, 0, 12, 2, 30)),
+                ("Vlan10", p4(192, 168, 10, 1, 24)),
+            ],
+        );
+        r2.routing.static_routes.push(static_route(
+            DEFAULT_VRF,
+            p4(10, 255, 0, 1, 32),
+            StaticRouteNextHop::Ip {
                 address: v4(10, 0, 12, 1),
             },
-            admin_distance: Some(1),
-            tag: None,
-            track_id: None,
-            as_path: Vec::new(),
-            color: None,
-            color2: None,
-            no_resolve: false,
-        });
-        let mut ssm_acl_line = AclLine::new(AclAction::Permit);
-        ssm_acl_line.src_prefix = Some(p4(232, 88, 0, 0, 16));
+            1,
+        ));
         r2.security_mut().ipv4_acls.insert(
             "SSM_MAP_ACL".into(),
-            IpAccessList {
-                name: "SSM_MAP_ACL".into(),
-                lines: vec![ssm_acl_line],
-            },
+            acl_v4(
+                "SSM_MAP_ACL",
+                &[(AclAction::Permit, Some(p4(232, 88, 0, 0, 16)))],
+            ),
         );
         let m2 = r2.multicast_mut();
         m2.default_vrf_mut().enabled = true;
         m2.default_vrf_mut().ssm_enabled = true;
-        // spt-threshold infinity keeps ASM 239.50.1.1 on (*,G) RPT!
         m2.default_vrf_mut().spt_switchover = SptThreshold::Infinity;
         m2.default_vrf_mut()
             .rp_config
             .static_rps
-            .push(StaticRpEntry {
-                rp_addr: v4(10, 255, 0, 1),
-                group_acl: None,
-                group_prefixes: vec![],
-                bidir: false,
-                override_dynamic: false,
-            });
+            .push(static_rp(v4(10, 255, 0, 1)));
         m2.interface_mut("Ethernet0").pim_mode = Some(PimMode::Sparse);
         m2.interface_mut("Ethernet0").dr_priority = 200;
-        m2.interface_mut("Vlan10").pim_mode = Some(PimMode::Sparse);
-        // IGMPv2 (*,G) join in 232/8 translated by SSM-map to (10.255.0.1, 232.88.1.1)!
-        m2.interface_mut("Vlan10").ssm_maps.push(IgmpSsmMap {
+        let v10 = m2.interface_mut("Vlan10");
+        v10.pim_mode = Some(PimMode::Sparse);
+        v10.ssm_maps.push(IgmpSsmMap {
             group_acl: "SSM_MAP_ACL".into(),
             source_ip: v4(10, 255, 0, 1),
         });
-        m2.interface_mut("Vlan10")
-            .static_joins
-            .push(MulticastGroupJoin {
-                group: v4(232, 88, 1, 1),
-                source: None,
-            });
-        // Unmapped (*,G) in 232/8 must be rejected!
-        m2.interface_mut("Vlan10")
-            .static_joins
-            .push(MulticastGroupJoin {
-                group: v4(232, 99, 1, 1),
-                source: None,
-            });
-        m2.interface_mut("Vlan10")
-            .static_joins
-            .push(MulticastGroupJoin {
-                group: v4(239, 50, 1, 1),
-                source: None,
-            });
+        v10.static_joins.extend([
+            join(v4(232, 88, 1, 1)),
+            join(v4(232, 99, 1, 1)),
+            join(v4(239, 50, 1, 1)),
+        ]);
         let mut snoop = IgmpSnoopingVlanConfig::default();
         snoop.flood_unknown_multicast = false;
         snoop.static_mrouter_ifaces.insert("Ethernet20".into());
         m2.igmp_snooping_vlans.insert(10, snoop);
 
-        let mut snap = NetworkSnapshot::new();
-        snap.insert_devices([
-            ("r1".into(), NeutralDeviceConfig::from_model(r1)),
-            ("r2".into(), NeutralDeviceConfig::from_model(r2)),
-        ]);
-        let dp = Dataplane::from_snapshot(&snap);
-
-        // DR election on shared link: r2 (prio 200) beats r1 (prio 50).
+        let dp = Dataplane::from_snapshot(&snap([("r1", r1), ("r2", r2)]));
         assert_eq!(
             elect_pim_dr(dp.snapshot(), dp.topology(), "r1", "Ethernet0", false),
             Some("r2".into())
@@ -1326,15 +1030,12 @@ mod tests {
             .mfibs
             .get(&("r2".into(), DEFAULT_VRF.into()))
             .expect("r2 mfib");
-        // SSM-map translated (*, 232.88.1.1) -> (10.255.0.1, 232.88.1.1).
         assert!(
             r2_mfib
                 .iter()
                 .any(|e| e.group == v4(232, 88, 1, 1) && e.source == Some(v4(10, 255, 0, 1)))
         );
-        // Unmapped (*, 232.99.1.1) was rejected.
         assert!(!r2_mfib.iter().any(|e| e.group == v4(232, 99, 1, 1)));
-        // spt-threshold infinity prevented (S,G) entry for 239.50.1.1, keeping (*,G)!
         assert!(
             !r2_mfib
                 .iter()

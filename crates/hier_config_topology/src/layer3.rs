@@ -76,12 +76,7 @@ impl Layer3Topology {
         }
     }
 
-    /// Synthesizes Layer 3 adjacencies for `snapshot`.
-    ///
-    /// When `snapshot.raw_layer1()` is `Some(_)`, two interfaces peer only if
-    /// they share a Layer 2 broadcast domain in `layer2`. When no explicit L1
-    /// topology is supplied, peering falls back to global shared-subnet
-    /// matching across distinct nodes (matching Batfish's default L3 inference).
+    /// Synthesizes Layer 3 adjacencies for `snapshot`, scoped by `layer2` when explicit L1 exists.
     pub fn synthesize(snapshot: &NetworkSnapshot, layer2: &Layer2Topology) -> Self {
         let active_l1 = snapshot.synthesize_layer1();
         let has_tunnels = snapshot.devices().values().any(|d| {
@@ -120,35 +115,34 @@ impl Layer3Topology {
         let mut edges = BTreeSet::new();
 
         for (canonical_prefix, endpoints) in buckets {
-            if endpoints.len() < 2 {
-                continue;
-            }
-            if scoped_by_l1 {
-                synthesize_scoped_bucket_edges(&mut edges, &endpoints, canonical_prefix, layer2);
-            } else {
-                synthesize_unscoped_bucket_edges(&mut edges, &endpoints, canonical_prefix);
+            if endpoints.len() >= 2 {
+                if scoped_by_l1 {
+                    synthesize_scoped_bucket_edges(
+                        &mut edges,
+                        &endpoints,
+                        canonical_prefix,
+                        layer2,
+                    );
+                } else {
+                    emit_bucket_edges(&mut edges, &endpoints, canonical_prefix, false);
+                }
             }
         }
-
         if !tunnel_edges.is_empty() {
             edges.extend(synthesize_tunnel_l3_edges(snapshot, tunnel_edges));
         }
-
-        let has_nfv = snapshot.devices().values().any(|d| {
+        if snapshot.devices().values().any(|d| {
             d.neutral
                 .switching
                 .as_deref()
                 .is_some_and(|s| !s.transparent_bridges.is_empty())
-        });
-        if has_nfv {
+        }) {
             edges.extend(synthesize_transparent_nfv_l3_edges(snapshot, active_l1));
         }
-
         synthesize_peer_interface_l3_edges(snapshot, &mut edges);
         if let Some(l1) = active_l1 {
             synthesize_unnumbered_l1_l3_edges(snapshot, l1, &mut edges);
         }
-
         Self { edges }
     }
 
@@ -217,14 +211,13 @@ fn collect_subnet_buckets(snapshot: &NetworkSnapshot) -> HashMap<IpPrefix, Vec<L
     for (device_name, device) in snapshot.devices() {
         let explicit_vlans = snapshot.device_requires_explicit_vlan_definition(device_name, device);
         for iface in device.neutral.interfaces.values() {
+            let has_ip = !iface.ipv4_addresses().is_empty() || !iface.ipv6_addresses().is_empty();
             if !iface.is_enabled()
+                || !has_ip
                 || iface.bundle_id.is_some()
                 || iface.tunnel.is_some()
                 || is_switchport_l2(iface)
             {
-                continue;
-            }
-            if iface.ipv4_addresses().is_empty() && iface.ipv6_addresses().is_empty() {
                 continue;
             }
             if let Some(svi_vlan) = parse_svi_vlan(&iface.name)
@@ -298,49 +291,25 @@ fn insert_interface_prefixes<'a>(
     });
 }
 
-/// Returns `true` if `prefix` represents a valid IPv4 interface address that
-/// can participate in Layer 3 subnet peering.
-///
-/// - `/32` (loopback/host) and `/0` are excluded.
-/// - `/31` (RFC 3021 point-to-point) permits both addresses in the prefix.
-/// - `/1..=/30` broadcast subnets exclude the network and broadcast addresses.
+/// Returns `true` if `prefix` is a valid IPv4 L3 peering address (`/31` P2P or `/1..=/30` host).
 pub const fn is_valid_ipv4_peering_address(prefix: Ipv4Prefix) -> bool {
-    let len = prefix.prefix_len();
-    if len == 0 || len == 32 {
-        return false;
+    match prefix.prefix_len() {
+        0 | 32 => false,
+        31 => true,
+        _ => {
+            let addr = prefix.addr().to_bits();
+            addr != prefix.network().to_bits() && addr != prefix.broadcast().to_bits()
+        }
     }
-    if len == 31 {
-        return true;
-    }
-    let addr = prefix.addr().to_bits();
-    let net = prefix.network().to_bits();
-    let bcast = prefix.broadcast().to_bits();
-    addr != net && addr != bcast
 }
 
-/// Returns `true` if `prefix` represents a valid IPv6 interface address that
-/// can participate in Layer 3 subnet peering.
-///
-/// - `/128` (loopback/host) and `/0` are excluded.
-/// - `/127` (RFC 6164 point-to-point) permits both addresses in the prefix.
-/// - `/1..=/126` subnets exclude the all-zeros subnet-router anycast address.
+/// Returns `true` if `prefix` is a valid IPv6 L3 peering address (`/127` P2P or `/1..=/126` non-anycast).
 pub const fn is_valid_ipv6_peering_address(prefix: Ipv6Prefix) -> bool {
-    let len = prefix.prefix_len();
-    if len == 0 || len == 128 {
-        return false;
+    match prefix.prefix_len() {
+        0 | 128 => false,
+        127 => true,
+        _ => prefix.addr().to_bits() != prefix.network().to_bits(),
     }
-    if len == 127 {
-        return true;
-    }
-    prefix.addr().to_bits() != prefix.network().to_bits()
-}
-
-fn synthesize_unscoped_bucket_edges(
-    edges: &mut BTreeSet<Layer3Edge>,
-    endpoints: &[L3Candidate<'_>],
-    canonical_prefix: IpPrefix,
-) {
-    emit_bucket_edges(edges, endpoints, canonical_prefix, false);
 }
 
 fn synthesize_scoped_bucket_edges(
@@ -422,33 +391,26 @@ fn emit_bucket_edges(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn insert_bidirectional_l3_edge(
+fn insert_bidir_l3(
     edges: &mut BTreeSet<Layer3Edge>,
-    ep_a: &NodeInterface,
-    ep_b: &NodeInterface,
-    ip_a: IpAddr,
-    ip_b: IpAddr,
-    prefix_ab: IpPrefix,
-    prefix_ba: IpPrefix,
-    vrf_a: &str,
-    vrf_b: &str,
+    a: (&NodeInterface, IpAddr, IpPrefix, &str),
+    b: (&NodeInterface, IpAddr, IpPrefix, &str),
 ) {
     edges.insert(Layer3Edge::new(
-        ep_a.clone(),
-        ep_b.clone(),
-        ip_a,
-        ip_b,
-        prefix_ab,
-        vrf_a.to_string(),
+        a.0.clone(),
+        b.0.clone(),
+        a.1,
+        b.1,
+        a.2,
+        a.3.to_string(),
     ));
     edges.insert(Layer3Edge::new(
-        ep_b.clone(),
-        ep_a.clone(),
-        ip_b,
-        ip_a,
-        prefix_ba,
-        vrf_b.to_string(),
+        b.0.clone(),
+        a.0.clone(),
+        b.1,
+        a.1,
+        b.2,
+        b.3.to_string(),
     ));
 }
 
@@ -456,20 +418,16 @@ fn insert_l3_edge_pair(
     edges: &mut BTreeSet<Layer3Edge>,
     a: &L3Candidate<'_>,
     b: &L3Candidate<'_>,
-    canonical_prefix: IpPrefix,
+    prefix: IpPrefix,
 ) {
-    let ep_a = NodeInterface::new(a.node, a.interface);
-    let ep_b = NodeInterface::new(b.node, b.interface);
-    insert_bidirectional_l3_edge(
+    let (ep_a, ep_b) = (
+        NodeInterface::new(a.node, a.interface),
+        NodeInterface::new(b.node, b.interface),
+    );
+    insert_bidir_l3(
         edges,
-        &ep_a,
-        &ep_b,
-        a.ip,
-        b.ip,
-        canonical_prefix,
-        canonical_prefix,
-        a.vrf,
-        b.vrf,
+        (&ep_a, a.ip, prefix, a.vrf),
+        (&ep_b, b.ip, prefix, b.vrf),
     );
 }
 
@@ -477,6 +435,19 @@ fn synthesize_peer_interface_l3_edges(
     snapshot: &NetworkSnapshot,
     edges: &mut BTreeSet<Layer3Edge>,
 ) {
+    let all_addrs = |iface: &hier_config_ir::NeutralInterface| -> Vec<(IpPrefix, IpAddr)> {
+        iface
+            .ipv4_addresses()
+            .iter()
+            .map(|p| (IpPrefix::V4(p.canonical()), IpAddr::V4(p.addr())))
+            .chain(
+                iface
+                    .ipv6_addresses()
+                    .iter()
+                    .map(|p| (IpPrefix::V6(p.canonical()), IpAddr::V6(p.addr()))),
+            )
+            .collect()
+    };
     for (dev_name, device) in snapshot.devices() {
         let Some(peers) = device
             .vendor_ext
@@ -486,51 +457,44 @@ fn synthesize_peer_interface_l3_edges(
         else {
             continue;
         };
-        for (iface_name, iface_a) in &device.neutral.interfaces {
-            if !iface_a.is_enabled() {
-                continue;
-            }
+        for (iface_name, iface_a) in device
+            .neutral
+            .interfaces
+            .iter()
+            .filter(|(_, i)| i.is_enabled())
+        {
             let Some(peer_name) = peers.get(iface_name).map(String::as_str) else {
                 continue;
             };
-            if iface_name.as_str() >= peer_name {
-                continue;
-            }
-            let Some(iface_b) = device.neutral.interfaces.get(peer_name) else {
-                continue;
-            };
-            if !iface_b.is_enabled()
+            if iface_name.as_str() >= peer_name
                 || peers.get(peer_name).map(String::as_str) != Some(iface_name.as_str())
             {
                 continue;
             }
-            let vrf_a = iface_a.vrf().unwrap_or(DEFAULT_VRF);
-            let vrf_b = iface_b.vrf().unwrap_or(DEFAULT_VRF);
-            let ep_a = NodeInterface::new(dev_name, iface_name);
-            let ep_b = NodeInterface::new(dev_name, peer_name);
-
-            let iface_addrs =
-                |iface: &hier_config_ir::NeutralInterface| -> Vec<(IpPrefix, IpAddr)> {
-                    iface
-                        .ipv4_addresses()
-                        .iter()
-                        .map(|p| (IpPrefix::V4(p.canonical()), IpAddr::V4(p.addr())))
-                        .chain(
-                            iface
-                                .ipv6_addresses()
-                                .iter()
-                                .map(|p| (IpPrefix::V6(p.canonical()), IpAddr::V6(p.addr()))),
-                        )
-                        .collect()
-                };
-            let addrs_a = iface_addrs(iface_a);
-            let addrs_b = iface_addrs(iface_b);
-
+            let Some(iface_b) = device
+                .neutral
+                .interfaces
+                .get(peer_name)
+                .filter(|i| i.is_enabled())
+            else {
+                continue;
+            };
+            let (vrf_a, vrf_b) = (
+                iface_a.vrf().unwrap_or(DEFAULT_VRF),
+                iface_b.vrf().unwrap_or(DEFAULT_VRF),
+            );
+            let (ep_a, ep_b) = (
+                NodeInterface::new(dev_name, iface_name),
+                NodeInterface::new(dev_name, peer_name),
+            );
+            let (addrs_a, addrs_b) = (all_addrs(iface_a), all_addrs(iface_b));
             for &(pfx_a, ip_a) in &addrs_a {
                 for &(pfx_b, ip_b) in &addrs_b {
                     if pfx_a == pfx_b && ip_a != ip_b {
-                        insert_bidirectional_l3_edge(
-                            edges, &ep_a, &ep_b, ip_a, ip_b, pfx_a, pfx_a, vrf_a, vrf_b,
+                        insert_bidir_l3(
+                            edges,
+                            (&ep_a, ip_a, pfx_a, vrf_a),
+                            (&ep_b, ip_b, pfx_a, vrf_b),
                         );
                     }
                 }
@@ -544,10 +508,11 @@ fn synthesize_unnumbered_l1_l3_edges(
     active_l1: &Layer1Topology,
     edges: &mut BTreeSet<Layer3Edge>,
 ) {
-    for l1_edge in active_l1.edges() {
-        if l1_edge.node1.node >= l1_edge.node2.node {
-            continue;
-        }
+    for l1_edge in active_l1
+        .edges()
+        .iter()
+        .filter(|e| e.node1.node < e.node2.node)
+    {
         let (Some(dev_a), Some(dev_b)) = (
             snapshot.devices().get(&l1_edge.node1.node),
             snapshot.devices().get(&l1_edge.node2.node),
@@ -568,28 +533,22 @@ fn synthesize_unnumbered_l1_l3_edges(
         {
             continue;
         }
-        let vrf_a = if_a.vrf().unwrap_or(DEFAULT_VRF);
-        let vrf_b = if_b.vrf().unwrap_or(DEFAULT_VRF);
-
+        let (vrf_a, vrf_b) = (
+            if_a.vrf().unwrap_or(DEFAULT_VRF),
+            if_b.vrf().unwrap_or(DEFAULT_VRF),
+        );
         if let (Some(ip_a), Some(ip_b)) = (
             resolve_donor_ipv4(&dev_a.neutral, if_a),
             resolve_donor_ipv4(&dev_b.neutral, if_b),
         ) && ip_a != ip_b
             && let (Ok(pfx_a), Ok(pfx_b)) = (Ipv4Prefix::new(ip_a, 32), Ipv4Prefix::new(ip_b, 32))
         {
-            insert_bidirectional_l3_edge(
+            insert_bidir_l3(
                 edges,
-                &ep_a,
-                &ep_b,
-                IpAddr::V4(ip_a),
-                IpAddr::V4(ip_b),
-                IpPrefix::V4(pfx_b),
-                IpPrefix::V4(pfx_a),
-                vrf_a,
-                vrf_b,
+                (&ep_a, IpAddr::V4(ip_a), IpPrefix::V4(pfx_b), vrf_a),
+                (&ep_b, IpAddr::V4(ip_b), IpPrefix::V4(pfx_a), vrf_b),
             );
         }
-
         if has_bgp_interface_neighbor(&dev_a.neutral, &if_a.name)
             && has_bgp_interface_neighbor(&dev_b.neutral, &if_b.name)
         {
@@ -599,17 +558,11 @@ fn synthesize_unnumbered_l1_l3_edges(
                 && let Ok(canon) =
                     Ipv6Prefix::new(std::net::Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 0), 64)
             {
-                let prefix = IpPrefix::V6(canon);
-                insert_bidirectional_l3_edge(
+                let pfx = IpPrefix::V6(canon);
+                insert_bidir_l3(
                     edges,
-                    &ep_a,
-                    &ep_b,
-                    IpAddr::V6(ll_a),
-                    IpAddr::V6(ll_b),
-                    prefix,
-                    prefix,
-                    vrf_a,
-                    vrf_b,
+                    (&ep_a, IpAddr::V6(ll_a), pfx, vrf_a),
+                    (&ep_b, IpAddr::V6(ll_b), pfx, vrf_b),
                 );
             }
         }
@@ -640,13 +593,12 @@ fn resolve_donor_ipv4(
     model: &hier_config_ir::NeutralConfig,
     iface: &hier_config_ir::NeutralInterface,
 ) -> Option<Ipv4Addr> {
-    if let Some(donor_name) = iface.unnumbered_donor()
-        && let Some(donor) = model.interfaces.get(donor_name)
-        && donor.is_enabled()
-    {
-        return donor.ipv4_addresses().first().map(|p| p.addr());
-    }
-    None
+    model
+        .interfaces
+        .get(iface.unnumbered_donor()?)
+        .filter(|d| d.is_enabled())
+        .and_then(|d| d.ipv4_addresses().first())
+        .map(|p| p.addr())
 }
 
 fn has_bgp_interface_neighbor(model: &hier_config_ir::NeutralConfig, ifname: &str) -> bool {

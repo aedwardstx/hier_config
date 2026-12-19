@@ -1,0 +1,154 @@
+//! URL-addressable query state for the Leptos Studio UI.
+
+use serde::{Deserialize, Serialize};
+
+/// Query parameters driving the single-page URL-addressable Studio UI (`/?snapshot=...&tab=...`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StudioQuery {
+    /// Active snapshot ID (e.g. `example:01_multivendor_change_impact` or `scenario:bgp_session_mcdc`).
+    #[serde(default)]
+    pub snapshot: Option<String>,
+    /// Active workspace tab (`explorer`, `workbench`, `topology`, `health`).
+    #[serde(default)]
+    pub tab: Option<String>,
+    /// Selected device hostname in the 3-Pane Provenance Explorer.
+    #[serde(default)]
+    pub device: Option<String>,
+    /// Active `NeutralConfig` domain tab (`system`, `interfaces`, `routing`, `security`, etc.).
+    #[serde(default)]
+    pub domain: Option<String>,
+    /// Optional target vendor platform for live `translate_to()` preview.
+    #[serde(default)]
+    pub translate_to: Option<String>,
+    /// Selected question slug in the Question Workbench.
+    #[serde(default)]
+    pub question: Option<String>,
+    /// Optional node filter pattern in the Question Workbench.
+    #[serde(default)]
+    pub node_filter: Option<String>,
+    /// Selected `VisualGraph` semantic lens slug.
+    #[serde(default)]
+    pub lens: Option<String>,
+    /// Whether symmetry folding (`×N` + snowflake pop-out) is active.
+    #[serde(default)]
+    pub fold: Option<bool>,
+    /// Optional cohort ID to pop open when `fold=true`.
+    #[serde(default)]
+    pub expand_cohort: Option<String>,
+    /// Optional Cone-of-Influence root device.
+    #[serde(default)]
+    pub coi: Option<String>,
+    /// Optional Cone-of-Influence hop radius.
+    #[serde(default)]
+    pub coi_hops: Option<usize>,
+    /// Optional trace source node.
+    #[serde(default)]
+    pub trace_src_node: Option<String>,
+    /// Optional trace source IP.
+    #[serde(default)]
+    pub trace_src_ip: Option<String>,
+    /// Optional trace destination IP.
+    #[serde(default)]
+    pub trace_dst_ip: Option<String>,
+    /// Optional trace protocol (`tcp`, `udp`, `icmp`).
+    #[serde(default)]
+    pub trace_proto: Option<String>,
+    /// Optional trace destination port.
+    #[serde(default)]
+    pub trace_port: Option<u16>,
+}
+
+impl StudioQuery {
+    /// Returns the active tab slug, defaulting to `"topology"`.
+    pub fn active_tab(&self) -> &str {
+        match self.tab.as_deref() {
+            Some("explorer" | "workbench" | "topology" | "health") => {
+                self.tab.as_deref().unwrap_or("topology")
+            }
+            _ => "topology",
+        }
+    }
+
+    /// Returns the active `NeutralConfig` domain slug, defaulting to `"interfaces"`.
+    pub fn active_domain(&self) -> &str {
+        self.domain.as_deref().unwrap_or("interfaces")
+    }
+
+    /// Returns the active semantic lens slug, defaulting to `"l3_routing"`.
+    pub fn active_lens(&self) -> &str {
+        self.lens.as_deref().unwrap_or("l3_routing")
+    }
+
+    /// Encodes this query state into a deterministic URL query string (without leading `?`).
+    pub fn to_query_string(&self) -> String {
+        let mut pairs: Vec<(&str, String)> = Vec::new();
+        if let Some(v) = &self.snapshot {
+            pairs.push(("snapshot", v.clone()));
+        }
+        if let Some(v) = &self.tab {
+            pairs.push(("tab", v.clone()));
+        }
+        if let Some(v) = &self.device {
+            pairs.push(("device", v.clone()));
+        }
+        if let Some(v) = &self.domain {
+            pairs.push(("domain", v.clone()));
+        }
+        if let Some(v) = &self.translate_to {
+            pairs.push(("translate_to", v.clone()));
+        }
+        if let Some(v) = &self.question {
+            pairs.push(("question", v.clone()));
+        }
+        if let Some(v) = &self.node_filter {
+            pairs.push(("node_filter", v.clone()));
+        }
+        if let Some(v) = &self.lens {
+            pairs.push(("lens", v.clone()));
+        }
+        if let Some(v) = self.fold {
+            pairs.push(("fold", v.to_string()));
+        }
+        if let Some(v) = &self.expand_cohort {
+            pairs.push(("expand_cohort", v.clone()));
+        }
+        if let Some(v) = &self.coi {
+            pairs.push(("coi", v.clone()));
+        }
+        if let Some(v) = self.coi_hops {
+            pairs.push(("coi_hops", v.to_string()));
+        }
+        pairs
+            .into_iter()
+            .map(|(k, v)| format!("{k}={}", url_encode(&v)))
+            .collect::<Vec<_>>()
+            .join("&")
+    }
+}
+
+fn url_encode(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for byte in raw.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~' | b':') {
+            out.push(char::from(byte));
+        } else {
+            use std::fmt::Write as _;
+            let _ = write!(out, "%{byte:02X}");
+        }
+    }
+    out
+}
+
+/// The 10 canonical `NeutralConfig` domains shown in the Provenance Explorer left pane.
+pub const NEUTRAL_DOMAINS: &[(&str, &str)] = &[
+    ("system", "System Identity"),
+    ("vrfs", "VRFs"),
+    ("interfaces", "Interfaces"),
+    ("routing", "Routing (BGP/OSPF/IS-IS)"),
+    ("policy", "Route Policies"),
+    ("switching", "L2 / Switching / STP"),
+    ("security", "Security / ACLs / NAT"),
+    ("overlays", "Overlays / MPLS / SRv6"),
+    ("services", "Services / VIP LB / QoS"),
+    ("management", "Management Plane"),
+];

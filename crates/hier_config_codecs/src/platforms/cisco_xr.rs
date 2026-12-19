@@ -5,7 +5,6 @@
 //! `Bundle-Ether` membership, `router static` (global and per-VRF IPv4/IPv6),
 //! and `ipv4 access-list` / `ipv6 access-list` definitions.
 
-use crate::platforms::arista_eos::canonicalize_port_token;
 use crate::platforms::ios_family::{
     self, IosDialect, copy_children_verbatim, extract_bundle_number, mask_to_prefix_len,
 };
@@ -23,9 +22,9 @@ use hier_config_ir::primitives::{IpPrefix, IpProtocol, Ipv4Prefix, Ipv6Prefix, p
 use hier_config_ir::qos::{QosClassMap, QosClassMatchClause, QosClassMatchMode, QosMatchCriterion};
 use hier_config_ir::residual::ConsumedNodes;
 use hier_config_ir::routing::{
-    AsPathAccessList, AsPathAccessListEntry, BgpNeighbor, BgpOrigin, BgpPeerGroup, BgpProcess,
-    CommunityList, CommunityListEntry, OspfArea, OspfProcess, RouterIdSelectionOrder, TrackKind,
-    TrackObject, format_ospf_area_dotted, parse_ospf_area,
+    AsPathAccessList, AsPathAccessListEntry, BgpNeighbor, BgpPeerGroup, BgpProcess, CommunityList,
+    CommunityListEntry, OspfArea, OspfProcess, RouterIdSelectionOrder, TrackKind, TrackObject,
+    format_ospf_area_dotted, parse_ospf_area,
 };
 use hier_config_ir::schema::{
     AclAction, DEFAULT_VRF, NeutralConfig, NeutralInterface, NeutralVrf, PrefixList,
@@ -38,7 +37,7 @@ use hier_config_ir::vrf_leak::{
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr};
 
 /// Bidirectional [`PlatformCodec`] implementation for Cisco IOS-XR.
 #[derive(Debug, Clone, Copy, Default)]
@@ -116,24 +115,15 @@ impl PlatformCodec for CiscoXrCodec {
 
         let param_rpl_templates = collect_xr_param_rpl_templates(canonical_tree, &root_children);
         let mut instantiated_rpl_templates = BTreeSet::new();
+        let mut rpl = XrRplCtx {
+            templates: &param_rpl_templates,
+            instantiated: &mut instantiated_rpl_templates,
+        };
 
         for &child_id in &root_children {
-            lower_xr_root_node(
-                canonical_tree,
-                child_id,
-                &param_rpl_templates,
-                &mut instantiated_rpl_templates,
-                &mut model,
-                consumed,
-            );
+            lower_xr_root_node(canonical_tree, child_id, &mut rpl, &mut model, consumed);
         }
-        finalize_xr_param_rpl_templates(
-            canonical_tree,
-            &param_rpl_templates,
-            &instantiated_rpl_templates,
-            &mut model,
-            consumed,
-        );
+        finalize_xr_param_rpl_templates(canonical_tree, &rpl, &mut model, consumed);
         synthesize_pbr_policies(canonical_tree, &mut model, consumed);
 
         Ok(model)
@@ -321,66 +311,18 @@ fn canonicalize_acl_children(
         let default_seq = u32::try_from(idx + 1)
             .unwrap_or(u32::MAX / ACL_SEQ_STEP)
             .saturating_mul(ACL_SEQ_STEP);
-        let canonical_line = canonicalize_acl_line(node.text.trim(), is_v6, default_seq);
+        let canonical_line = ios_family::canonicalize_acl_line_cow(
+            node.text.trim(),
+            is_v6,
+            Some(default_seq),
+            IosDialect::CiscoXr,
+        );
         let new_id = dest.add_child(dst_parent, &canonical_line, false, false)?;
         if node.is_branch() {
             copy_children_verbatim(source, child_id, dest, new_id)?;
         }
     }
     Ok(())
-}
-
-fn canonicalize_acl_line(line: &str, is_v6: bool, default_seq: u32) -> String {
-    let tokens: Vec<&str> = line.split_whitespace().collect();
-    if tokens.is_empty() {
-        return String::new();
-    }
-    let has_seq = tokens[0].parse::<u32>().is_ok();
-    let starts_with_action = matches!(tokens[0], "permit" | "deny");
-    let mut out: Vec<String> = Vec::with_capacity(tokens.len() + 1);
-    if !has_seq && starts_with_action {
-        out.push(default_seq.to_string());
-    }
-
-    let mut i = 0;
-    while i < tokens.len() {
-        let tok = tokens[i];
-        if tok == "host" && i + 1 < tokens.len() {
-            let next = tokens[i + 1];
-            if !is_v6 && next.parse::<Ipv4Addr>().is_ok() {
-                out.push(format!("{next}/32"));
-                i += 2;
-                continue;
-            }
-            if is_v6 && next.parse::<Ipv6Addr>().is_ok() {
-                out.push(format!("{next}/128"));
-                i += 2;
-                continue;
-            }
-        }
-        if matches!(tok, "eq" | "neq" | "lt" | "gt") && i + 1 < tokens.len() {
-            out.push(tok.to_string());
-            out.push(canonicalize_port_token(tokens[i + 1]));
-            i += 2;
-            continue;
-        }
-        if tok == "range" && i + 2 < tokens.len() {
-            out.push(tok.to_string());
-            out.push(canonicalize_port_token(tokens[i + 1]));
-            out.push(canonicalize_port_token(tokens[i + 2]));
-            i += 3;
-            continue;
-        }
-        if tok == "established" {
-            out.push("rst".to_string());
-            out.push("ack".to_string());
-            i += 1;
-            continue;
-        }
-        out.push(tok.to_string());
-        i += 1;
-    }
-    out.join(" ")
 }
 
 // ---------------------------------------------------------------------------
@@ -392,8 +334,7 @@ fn canonicalize_acl_line(line: &str, is_v6: bool, default_seq: u32) -> String {
 fn lower_xr_root_node(
     tree: &Tree,
     child_id: NodeId,
-    param_templates: &BTreeMap<String, XrParamRplTemplate>,
-    instantiated: &mut BTreeSet<String>,
+    rpl: &mut XrRplCtx<'_>,
     model: &mut NeutralConfig,
     consumed: &mut ConsumedNodes,
 ) {
@@ -455,26 +396,10 @@ fn lower_xr_root_node(
         lower_xr_extcommunity_set(tree, child_id, rest.trim(), model, consumed);
     } else if let Some(rest) = text.strip_prefix("route-policy ") {
         if parse_xr_param_rpl_header(rest.trim()).is_none() {
-            lower_xr_route_policy(
-                tree,
-                child_id,
-                rest.trim(),
-                param_templates,
-                instantiated,
-                model,
-                consumed,
-            );
+            lower_xr_route_policy(tree, child_id, rest.trim(), rpl, model, consumed);
         }
     } else if let Some(rest) = text.strip_prefix("router bgp ") {
-        lower_xr_bgp(
-            tree,
-            child_id,
-            rest.trim(),
-            param_templates,
-            instantiated,
-            model,
-            consumed,
-        );
+        lower_xr_bgp(tree, child_id, rest.trim(), rpl, model, consumed);
     } else if let Some(rest) = text.strip_prefix("router ospf ") {
         lower_xr_ospf(tree, child_id, rest.trim(), model, consumed);
     } else if let Some(rest) = text.strip_prefix("router isis ") {
@@ -524,22 +449,12 @@ fn lower_vrf_stanza(
             name: vrf_name.to_string(),
             ..NeutralVrf::default()
         });
-
-    let children: Vec<NodeId> = tree.arena[node_id].children.iter().collect();
-    if children.is_empty() {
+    if tree.arena[node_id].children.is_empty() {
         consumed.mark(node_id);
         return;
     }
-
-    for child_id in children {
-        let Some(child) = tree.get(child_id) else {
-            continue;
-        };
-        if !child.is_leaf() {
-            continue;
-        }
-        let text = child.text.trim();
-        if let Some(desc) = text.strip_prefix("description ") {
+    for (child_id, text, is_leaf) in ios_family::child_nodes(tree, node_id) {
+        if is_leaf && let Some(desc) = text.strip_prefix("description ") {
             vrf.description = Some(desc.trim().to_string());
             consumed.mark(child_id);
         }
@@ -558,28 +473,17 @@ fn lower_interface_stanza(
     if name.is_empty() {
         return;
     }
-
     let iface = model
         .interfaces
         .entry(name.clone())
         .or_insert_with(|| NeutralInterface::new(&name));
-
-    let children: Vec<NodeId> = tree.arena[node_id].children.iter().collect();
-    if children.is_empty() {
+    if tree.arena[node_id].children.is_empty() {
         consumed.mark(node_id);
         return;
     }
-
     let mut refs = Vec::new();
-    for child_id in children {
-        let Some(child) = tree.get(child_id) else {
-            continue;
-        };
-        if !child.is_leaf() {
-            continue;
-        }
-        let text = child.text.trim();
-        if lower_interface_leaf(text, &name, iface, &mut refs) {
+    for (child_id, text, is_leaf) in ios_family::child_nodes(tree, node_id) {
+        if is_leaf && lower_interface_leaf(text, &name, iface, &mut refs) {
             consumed.mark(child_id);
         }
     }
@@ -599,30 +503,31 @@ fn lower_interface_leaf(
         }
         return true;
     }
-    if text == "cdp" {
-        iface.services_mut().cdp_enabled = Some(true);
-        return true;
+    match text {
+        "cdp" => {
+            iface.services_mut().cdp_enabled = Some(true);
+            return true;
+        }
+        "shutdown" => {
+            iface.enabled = Some(false);
+            return true;
+        }
+        "no shutdown" => {
+            iface.enabled = None;
+            return true;
+        }
+        _ => {}
     }
-    if lower_interface_pbr_leaf(text, iface, refs) {
+    if lower_interface_pbr_leaf(text, iface, refs)
+        || ios_family::lower_urpf_line(text, iface, IosDialect::CiscoXr)
+    {
         return true;
     }
     if let Some(desc) = text.strip_prefix("description ") {
         iface.set_description(desc.trim().to_string());
         return true;
     }
-    if ios_family::lower_urpf_line(text, iface, IosDialect::CiscoXr) {
-        return true;
-    }
-    if text == "shutdown" {
-        iface.enabled = Some(false);
-        return true;
-    }
-    if text == "no shutdown" {
-        iface.enabled = None;
-        return true;
-    }
-    if let Some(rest) = text.strip_prefix("vrf ") {
-        let vrf_name = rest.trim();
+    if let Some(vrf_name) = text.strip_prefix("vrf ").map(str::trim) {
         if !vrf_name.is_empty() && !vrf_name.contains(char::is_whitespace) {
             iface.l3_mut().vrf = Some(vrf_name.to_string());
             ios_family::push_ref(
@@ -636,34 +541,27 @@ fn lower_interface_leaf(
         }
         return false;
     }
-    if let Some(rest) = text.strip_prefix("mtu ") {
-        if let Ok(mtu) = rest.trim().parse::<u32>() {
-            iface.mtu = Some(mtu);
-            return true;
-        }
-        return false;
+    if let Some(mtu) = ios_family::strip_parse::<u32>(text, "mtu ") {
+        iface.mtu = Some(mtu);
+        return true;
     }
-    if let Some((prefix, _secondary)) = parse_xr_ipv4_address(text) {
+    if let Some((prefix, _)) = parse_xr_ipv4_address(text) {
         iface.l3_mut().ipv4_addresses.push(prefix);
         return true;
     }
-    if let Some(rest) = text.strip_prefix("ipv6 address ") {
-        let tokens: Vec<&str> = rest.split_whitespace().collect();
-        if tokens.len() == 1
-            && let Ok(prefix) = tokens[0].parse::<Ipv6Prefix>()
-        {
-            iface.l3_mut().ipv6_addresses.push(prefix);
-            return true;
-        }
-        return false;
+    if let Some(prefix) = ios_family::strip_parse::<Ipv6Prefix>(text, "ipv6 address ") {
+        iface.l3_mut().ipv6_addresses.push(prefix);
+        return true;
     }
     if let Some(vlan) = parse_dot1q_encap(text) {
         iface.l2_mut().native_vlan = Some(vlan);
-        refs.push(StructureRef {
-            target: StructureId::new(StructureKind::Vlan, vlan.to_string()),
-            context: format!("interface {iface_name} encapsulation_dot1q"),
-            line_text: Some(text.to_string()),
-        });
+        ios_family::push_ref(
+            refs,
+            StructureKind::Vlan,
+            vlan.to_string(),
+            format!("interface {iface_name} encapsulation_dot1q"),
+            text,
+        );
         return true;
     }
     if let Some(bundle_num) = parse_bundle_id(text) {
@@ -719,23 +617,24 @@ fn lower_router_static(
     model: &mut NeutralConfig,
     consumed: &mut ConsumedNodes,
 ) {
-    let children: Vec<NodeId> = tree.arena[parent_id].children.iter().collect();
-    for child_id in children {
-        let Some(child) = tree.get(child_id) else {
-            continue;
-        };
-        let text = child.text.trim();
+    for (child_id, text, _) in ios_family::child_nodes(tree, parent_id) {
         if text == "address-family ipv4 unicast" {
             lower_af_static_routes(tree, child_id, vrf_name, false, model, consumed);
         } else if text == "address-family ipv6 unicast" {
             lower_af_static_routes(tree, child_id, vrf_name, true, model, consumed);
-        } else if let Some(rest) = text.strip_prefix("vrf ")
-            && vrf_name == DEFAULT_VRF
+        } else if vrf_name == DEFAULT_VRF
+            && let Some(nested_vrf) = text.strip_prefix("vrf ").map(str::trim)
+            && !nested_vrf.is_empty()
+            && !nested_vrf.contains(char::is_whitespace)
         {
-            let nested_vrf = rest.trim();
-            if !nested_vrf.is_empty() && !nested_vrf.contains(char::is_whitespace) {
-                lower_router_static(tree, child_id, nested_vrf, model, consumed);
-            }
+            ios_family::push_ref(
+                &mut Vec::new(),
+                StructureKind::Vrf,
+                nested_vrf,
+                "router static vrf".to_string(),
+                text,
+            );
+            lower_router_static(tree, child_id, nested_vrf, model, consumed);
         }
     }
 }
@@ -748,39 +647,37 @@ fn lower_af_static_routes(
     model: &mut NeutralConfig,
     consumed: &mut ConsumedNodes,
 ) {
-    let children: Vec<NodeId> = tree.arena[af_id].children.iter().collect();
-    for child_id in children {
-        let Some(child) = tree.get(child_id) else {
-            continue;
-        };
-        if !child.is_leaf() {
+    for (child_id, text, is_leaf) in ios_family::child_nodes(tree, af_id) {
+        if !is_leaf {
             continue;
         }
-        let text = child.text.trim();
         let tokens: Vec<&str> = text.split_whitespace().collect();
         if tokens.len() < 2 {
             continue;
         }
-        let prefix = if is_v6 {
-            let Ok(v6) = tokens[0].parse::<Ipv6Prefix>() else {
-                continue;
-            };
-            IpPrefix::V6(v6)
+        let Some(prefix) = (if is_v6 {
+            tokens[0].parse::<Ipv6Prefix>().ok().map(IpPrefix::V6)
         } else {
-            let Ok(v4) = tokens[0].parse::<Ipv4Prefix>() else {
-                continue;
-            };
-            IpPrefix::V4(v4)
+            tokens[0].parse::<Ipv4Prefix>().ok().map(IpPrefix::V4)
+        }) else {
+            continue;
         };
-
         let Some((next_hop, admin_distance, tag, _)) =
             ios_family::parse_route_tail(&tokens[1..], IosDialect::CiscoXr)
         else {
             continue;
         };
-        if let StaticRouteNextHop::Interface { interface: _ }
-        | StaticRouteNextHop::InterfaceAndIp { .. } = next_hop
-        {}
+        if let StaticRouteNextHop::Interface { ref interface }
+        | StaticRouteNextHop::InterfaceAndIp { ref interface, .. } = next_hop
+        {
+            ios_family::push_ref(
+                &mut Vec::new(),
+                StructureKind::Interface,
+                interface.clone(),
+                "static_route next_hop".to_string(),
+                text,
+            );
+        }
         model.routing.static_routes.push(StaticRoute {
             vrf: vrf_name.to_string(),
             prefix,
@@ -805,38 +702,29 @@ fn emit_interfaces(
     tree: &mut Tree,
     interfaces: &BTreeMap<String, NeutralInterface>,
 ) -> Result<(), RenderError> {
+    let mut e = ios_family::Emitter::new(tree, false);
     for iface in interfaces.values() {
-        let node = ios_family::add_line_f(tree, tree.root, &format!("interface {}", iface.name))?;
-        if let Some(desc) = &iface.description {
-            ios_family::add_line_f(tree, node, &format!("description {desc}"))?;
-        }
-        if let Some(vrf) = iface.vrf() {
-            ios_family::add_line_f(tree, node, &format!("vrf {vrf}"))?;
-        }
-        if let Some(mtu) = iface.mtu {
-            ios_family::add_line_f(tree, node, &format!("mtu {mtu}"))?;
-        }
-        if let Some(vlan) = iface.native_vlan() {
-            ios_family::add_line_f(tree, node, &format!("encapsulation dot1q {vlan}"))?;
-        }
-        if let Some(bundle) = &iface.bundle_id
-            && let Some(num) = extract_bundle_number(bundle)
-        {
-            ios_family::add_line_f(tree, node, &format!("bundle id {num} mode active"))?;
+        let node = e.line(e.tree.root, &format!("interface {}", iface.name))?;
+        e.opt_str(node, iface.description.as_deref(), "description")?;
+        e.opt_str(node, iface.vrf(), "vrf")?;
+        e.opt(node, iface.mtu, "mtu")?;
+        e.opt(node, iface.native_vlan(), "encapsulation dot1q")?;
+        if let Some(num) = iface.bundle_id().and_then(extract_bundle_number) {
+            e.line(node, &format!("bundle id {num} mode active"))?;
         }
         for (idx, addr) in iface.ipv4_addresses().iter().enumerate() {
             let suffix = if idx == 0 { "" } else { " secondary" };
-            let line = format!("ipv4 address {} {}{suffix}", addr.addr(), addr.mask());
-            ios_family::add_line_f(tree, node, &line)?;
+            e.line(
+                node,
+                &format!("ipv4 address {} {}{suffix}", addr.addr(), addr.mask()),
+            )?;
         }
         for addr in iface.ipv6_addresses() {
-            ios_family::add_line_f(tree, node, &format!("ipv6 address {addr}"))?;
+            e.line(node, &format!("ipv6 address {addr}"))?;
         }
-        emit_interface_acls_and_pbr(tree, node, iface)?;
-        ios_family::emit_urpf_line(tree, node, iface, IosDialect::CiscoXr, false)?;
-        if !iface.is_enabled() {
-            ios_family::add_line_f(tree, node, "shutdown")?;
-        }
+        emit_interface_acls_and_pbr(e.tree, node, iface)?;
+        ios_family::emit_urpf_line(e.tree, node, iface, IosDialect::CiscoXr, false)?;
+        e.flag(node, !iface.is_enabled(), "shutdown")?;
     }
     Ok(())
 }
@@ -846,42 +734,34 @@ fn emit_interface_acls_and_pbr(
     node: NodeId,
     iface: &NeutralInterface,
 ) -> Result<(), RenderError> {
-    if let Some(acl) = iface.ingress_ipv4_acl() {
-        ios_family::add_line_f(tree, node, &format!("ipv4 access-group {acl} ingress"))?;
-    }
-    if let Some(acl) = iface.egress_ipv4_acl() {
-        ios_family::add_line_f(tree, node, &format!("ipv4 access-group {acl} egress"))?;
-    }
-    if let Some(acl) = iface.ingress_ipv6_acl() {
-        ios_family::add_line_f(tree, node, &format!("ipv6 access-group {acl} ingress"))?;
-    }
-    if let Some(acl) = iface.egress_ipv6_acl() {
-        ios_family::add_line_f(tree, node, &format!("ipv6 access-group {acl} egress"))?;
-    }
+    let mut e = ios_family::Emitter::new(tree, false);
+    e.opt_fmt(node, iface.ingress_ipv4_acl(), |a| {
+        format!("ipv4 access-group {a} ingress")
+    })?;
+    e.opt_fmt(node, iface.egress_ipv4_acl(), |a| {
+        format!("ipv4 access-group {a} egress")
+    })?;
+    e.opt_fmt(node, iface.ingress_ipv6_acl(), |a| {
+        format!("ipv6 access-group {a} ingress")
+    })?;
+    e.opt_fmt(node, iface.egress_ipv6_acl(), |a| {
+        format!("ipv6 access-group {a} egress")
+    })?;
     if let Some(svc) = iface.services() {
         for fm in &svc.flow_monitors {
-            ios_family::add_line_f(tree, node, fm)?;
+            e.line(node, fm)?;
         }
-        if svc.cdp_enabled == Some(true) {
-            ios_family::add_line_f(tree, node, "cdp")?;
-        }
+        e.flag(node, svc.cdp_enabled == Some(true), "cdp")?;
     }
-    if let Some(pbr) = iface.pbr_policy() {
-        ios_family::add_line_f(tree, node, &format!("service-policy type pbr input {pbr}"))?;
-    }
-    Ok(())
+    e.opt_str(node, iface.pbr_policy(), "service-policy type pbr input")
 }
 
 fn emit_router_static(tree: &mut Tree, routes: &[StaticRoute]) -> Result<(), RenderError> {
     if routes.is_empty() {
         return Ok(());
     }
-    let router_node = tree.add_child(tree.root, "router static", false, false)?;
-
-    // Global VRF routes
+    let router_node = ios_family::add_line_f(tree, tree.root, "router static")?;
     emit_af_routes_for_vrf(tree, router_node, routes, DEFAULT_VRF)?;
-
-    // Named VRF routes
     let named_vrfs: BTreeSet<&str> = routes
         .iter()
         .map(|r| r.vrf.as_str())
@@ -891,7 +771,6 @@ fn emit_router_static(tree: &mut Tree, routes: &[StaticRoute]) -> Result<(), Ren
         let vrf_node = ios_family::add_line_f(tree, router_node, &format!("vrf {vrf_name}"))?;
         emit_af_routes_for_vrf(tree, vrf_node, routes, vrf_name)?;
     }
-
     Ok(())
 }
 
@@ -901,27 +780,20 @@ fn emit_af_routes_for_vrf(
     routes: &[StaticRoute],
     vrf_name: &str,
 ) -> Result<(), RenderError> {
-    let v4_routes: Vec<&StaticRoute> = routes
-        .iter()
-        .filter(|r| r.vrf == vrf_name && r.prefix.is_ipv4())
-        .collect();
-    if !v4_routes.is_empty() {
-        let af_node = tree.add_child(parent_node, "address-family ipv4 unicast", false, false)?;
-        for route in v4_routes {
-            let line = ios_family::format_cidr_static_route(route, IosDialect::CiscoXr)?;
-            ios_family::add_line_f(tree, af_node, &line)?;
-        }
-    }
-
-    let v6_routes: Vec<&StaticRoute> = routes
-        .iter()
-        .filter(|r| r.vrf == vrf_name && r.prefix.is_ipv6())
-        .collect();
-    if !v6_routes.is_empty() {
-        let af_node = tree.add_child(parent_node, "address-family ipv6 unicast", false, false)?;
-        for route in v6_routes {
-            let line = ios_family::format_cidr_static_route(route, IosDialect::CiscoXr)?;
-            ios_family::add_line_f(tree, af_node, &line)?;
+    for (is_v6, af_header) in [
+        (false, "address-family ipv4 unicast"),
+        (true, "address-family ipv6 unicast"),
+    ] {
+        let matching: Vec<&StaticRoute> = routes
+            .iter()
+            .filter(|r| r.vrf == vrf_name && r.prefix.is_ipv6() == is_v6)
+            .collect();
+        if !matching.is_empty() {
+            let af_node = ios_family::add_line_f(tree, parent_node, af_header)?;
+            for route in matching {
+                let line = ios_family::format_cidr_static_route(route, IosDialect::CiscoXr)?;
+                ios_family::add_line_f(tree, af_node, &line)?;
+            }
         }
     }
     Ok(())
@@ -935,19 +807,13 @@ fn parse_xr_ipv4_address(text: &str) -> Option<(Ipv4Prefix, bool)> {
     let rest = text.strip_prefix("ipv4 address ")?;
     let tokens: Vec<&str> = rest.split_whitespace().collect();
     match tokens.as_slice() {
-        [cidr] => Some((cidr.parse::<Ipv4Prefix>().ok()?, false)),
-        [cidr, "secondary"] => Some((cidr.parse::<Ipv4Prefix>().ok()?, true)),
-        [ip_s, mask_s] => {
-            let ip = ip_s.parse::<Ipv4Addr>().ok()?;
-            let mask = mask_s.parse::<Ipv4Addr>().ok()?;
-            let len = mask_to_prefix_len(mask)?;
-            Some((Ipv4Prefix::new(ip, len).ok()?, false))
-        }
-        [ip_s, mask_s, "secondary"] => {
-            let ip = ip_s.parse::<Ipv4Addr>().ok()?;
-            let mask = mask_s.parse::<Ipv4Addr>().ok()?;
-            let len = mask_to_prefix_len(mask)?;
-            Some((Ipv4Prefix::new(ip, len).ok()?, true))
+        [cidr] | [cidr, "secondary"] => Some((cidr.parse::<Ipv4Prefix>().ok()?, tokens.len() == 2)),
+        [ip_s, mask_s] | [ip_s, mask_s, "secondary"] => {
+            let len = mask_to_prefix_len(mask_s.parse::<Ipv4Addr>().ok()?)?;
+            Some((
+                Ipv4Prefix::new(ip_s.parse::<Ipv4Addr>().ok()?, len).ok()?,
+                tokens.len() == 3,
+            ))
         }
         _ => None,
     }
@@ -1098,15 +964,10 @@ fn lower_xr_as_path_set(
         return;
     }
     let mut entries = Vec::new();
-    let mut all_ok = true;
-    for cid in tree.arena[node_id].children.iter() {
-        let Some(child) = tree.get(cid) else {
-            continue;
-        };
-        let line = child.text.trim().trim_end_matches(',').trim();
+    let all_ok = ios_family::lower_children_with(tree, node_id, consumed, |_, raw, _, _| {
+        let line = raw.trim_end_matches(',').trim();
         if line == "end-set" {
-            consumed.mark(cid);
-            continue;
+            return true;
         }
         if let Some(rest) = line
             .strip_prefix("ios-regex ")
@@ -1118,12 +979,11 @@ fn lower_xr_as_path_set(
                     action: AclAction::Permit,
                     regex: pat,
                 });
-                consumed.mark(cid);
-                continue;
+                return true;
             }
         }
-        all_ok = false;
-    }
+        false
+    });
     if all_ok {
         consumed.mark(node_id);
     }
@@ -1310,30 +1170,13 @@ struct XrParamRplTemplate {
     params: Vec<String>,
 }
 
-fn parse_xr_param_rpl_header(header: &str) -> Option<(String, Vec<String>)> {
-    let open = header.find('(')?;
-    let close = header.rfind(')')?;
-    if close <= open || close + 1 != header.len() {
-        return None;
-    }
-    let name = header[..open].trim();
-    if name.is_empty() || name.contains(char::is_whitespace) {
-        return None;
-    }
-    let params: Vec<String> = header[open + 1..close]
-        .split(',')
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToString::to_string)
-        .collect();
-    if params.is_empty() || !params.iter().any(|p| p.starts_with('$')) {
-        return None;
-    }
-    Some((name.to_string(), params))
+struct XrRplCtx<'a> {
+    templates: &'a BTreeMap<String, XrParamRplTemplate>,
+    instantiated: &'a mut BTreeSet<String>,
 }
 
-fn parse_xr_rpl_call(expr: &str) -> Option<(String, Vec<String>)> {
-    let trimmed = expr.trim();
+fn parse_xr_rpl_paren_args(raw: &str, trim_quotes: bool) -> Option<(String, Vec<String>)> {
+    let trimmed = raw.trim();
     let open = trimmed.find('(')?;
     let close = trimmed.rfind(')')?;
     if close <= open || close + 1 != trimmed.len() {
@@ -1347,12 +1190,24 @@ fn parse_xr_rpl_call(expr: &str) -> Option<(String, Vec<String>)> {
         .split(',')
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(|s| s.trim_matches('\'').trim_matches('"').to_string())
+        .map(|s| {
+            if trim_quotes {
+                s.trim_matches('\'').trim_matches('"')
+            } else {
+                s
+            }
+            .to_string()
+        })
         .collect();
-    if args.is_empty() {
-        return None;
-    }
-    Some((name.to_string(), args))
+    (!args.is_empty()).then(|| (name.to_string(), args))
+}
+
+fn parse_xr_param_rpl_header(header: &str) -> Option<(String, Vec<String>)> {
+    parse_xr_rpl_paren_args(header, false).filter(|(_, p)| p.iter().any(|x| x.starts_with('$')))
+}
+
+fn parse_xr_rpl_call(expr: &str) -> Option<(String, Vec<String>)> {
+    parse_xr_rpl_paren_args(expr, true)
 }
 
 fn collect_xr_param_rpl_templates(
@@ -1394,17 +1249,16 @@ fn substitute_rpl_params(line: &str, bindings: &[(String, String)]) -> String {
 fn instantiate_xr_param_rpl(
     tree: &Tree,
     call_expr: &str,
-    param_templates: &BTreeMap<String, XrParamRplTemplate>,
-    instantiated: &mut BTreeSet<String>,
+    rpl: &mut XrRplCtx<'_>,
     model: &mut NeutralConfig,
 ) -> Option<String> {
     let (base_name, args) = parse_xr_rpl_call(call_expr)?;
-    let template = param_templates.get(&base_name)?;
+    let template = rpl.templates.get(&base_name)?;
     if template.params.len() != args.len() {
         return None;
     }
     let concrete_name = format!("{base_name}({})", args.join(","));
-    instantiated.insert(base_name);
+    rpl.instantiated.insert(base_name);
     if model.policy.route_policies.contains_key(&concrete_name) {
         return Some(concrete_name);
     }
@@ -1414,15 +1268,15 @@ fn instantiate_xr_param_rpl(
     let mut statements = Vec::new();
     let mut current: Option<RoutePolicyStatement> = None;
     for cid in tree.arena[template.node_id].children.iter() {
-        if !lower_xr_substituted_rpl_child(
+        if !lower_xr_rpl_child(
             tree,
             cid,
             &bindings,
-            param_templates,
-            instantiated,
+            rpl,
             &mut current,
             &mut statements,
             model,
+            None,
         ) {
             return None;
         }
@@ -1442,135 +1296,21 @@ fn instantiate_xr_param_rpl(
     Some(concrete_name)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn lower_xr_substituted_rpl_branch(
-    tree: &Tree,
-    branch_id: NodeId,
-    bindings: &[(String, String)],
-    param_templates: &BTreeMap<String, XrParamRplTemplate>,
-    instantiated: &mut BTreeSet<String>,
-    current: &mut Option<RoutePolicyStatement>,
-    statements: &mut Vec<RoutePolicyStatement>,
-    model: &mut NeutralConfig,
-) -> bool {
-    for gcid in tree.arena[branch_id].children.iter() {
-        let Some(gc) = tree.get(gcid) else {
-            continue;
-        };
-        if !gc.is_leaf() {
-            return false;
-        }
-        let gline = substitute_rpl_params(gc.text.trim(), bindings);
-        let target =
-            current.get_or_insert_with(|| RoutePolicyStatement::new(RoutePolicyAction::Permit));
-        if !apply_rpl_action_line_with_params(
-            tree,
-            &gline,
-            target,
-            param_templates,
-            instantiated,
-            model,
-        ) {
-            return false;
-        }
-        if matches!(gline.as_str(), "drop" | "done" | "pass")
-            && let Some(done_stmt) = current.take()
-        {
-            statements.push(done_stmt);
-        }
-    }
-    true
-}
-
-#[allow(clippy::too_many_arguments)]
-fn lower_xr_substituted_rpl_child(
-    tree: &Tree,
-    cid: NodeId,
-    bindings: &[(String, String)],
-    param_templates: &BTreeMap<String, XrParamRplTemplate>,
-    instantiated: &mut BTreeSet<String>,
-    current: &mut Option<RoutePolicyStatement>,
-    statements: &mut Vec<RoutePolicyStatement>,
-    model: &mut NeutralConfig,
-) -> bool {
-    let Some(child) = tree.get(cid) else {
-        return true;
-    };
-    let line = substitute_rpl_params(child.text.trim(), bindings);
-    if line == "end-policy" || line == "endif" {
-        if let Some(stmt) = current.take() {
-            statements.push(stmt);
-        }
-        return true;
-    }
-    if let Some(cond) = line
-        .strip_prefix("if ")
-        .or_else(|| line.strip_prefix("elseif "))
-    {
-        if let Some(stmt) = current.take() {
-            statements.push(stmt);
-        }
-        let cond = cond.strip_suffix(" then").unwrap_or(cond).trim();
-        let mut stmt = RoutePolicyStatement::new(RoutePolicyAction::Permit);
-        if !parse_rpl_condition(cond, &mut stmt) {
-            return false;
-        }
-        *current = Some(stmt);
-        return lower_xr_substituted_rpl_branch(
-            tree,
-            cid,
-            bindings,
-            param_templates,
-            instantiated,
-            current,
-            statements,
-            model,
-        );
-    }
-    if line == "else" {
-        if let Some(stmt) = current.take() {
-            statements.push(stmt);
-        }
-        *current = Some(RoutePolicyStatement::new(RoutePolicyAction::Permit));
-        return lower_xr_substituted_rpl_branch(
-            tree,
-            cid,
-            bindings,
-            param_templates,
-            instantiated,
-            current,
-            statements,
-            model,
-        );
-    }
-    let target =
-        current.get_or_insert_with(|| RoutePolicyStatement::new(RoutePolicyAction::Permit));
-    if apply_rpl_action_line_with_params(tree, &line, target, param_templates, instantiated, model)
-    {
-        if matches!(line.as_str(), "drop" | "done" | "pass")
-            && let Some(done_stmt) = current.take()
-        {
-            statements.push(done_stmt);
-        }
-        true
-    } else {
-        false
-    }
-}
-
 fn finalize_xr_param_rpl_templates(
     tree: &Tree,
-    param_templates: &BTreeMap<String, XrParamRplTemplate>,
-    instantiated: &BTreeSet<String>,
-    _model: &mut NeutralConfig,
+    rpl: &XrRplCtx<'_>,
+    model: &mut NeutralConfig,
     consumed: &mut ConsumedNodes,
 ) {
-    for (base_name, template) in param_templates {
-        if instantiated.contains(base_name) {
+    for (base_name, template) in rpl.templates {
+        if rpl.instantiated.contains(base_name) {
             consumed.mark_subtree(tree, template.node_id);
         } else {
-            consumed.record_definition(
-                StructureId::new(StructureKind::RoutePolicy, base_name),
+            ios_family::define_structure(
+                model,
+                consumed,
+                StructureKind::RoutePolicy,
+                base_name,
                 template.node_id,
             );
         }
@@ -1578,22 +1318,30 @@ fn finalize_xr_param_rpl_templates(
 }
 
 fn record_xr_route_policy_refs(
-    _name: &str,
+    name: &str,
     statements: &[RoutePolicyStatement],
     _model: &mut NeutralConfig,
 ) {
+    let _ctx = format!("route-policy {name}");
+    let push = |_kind: StructureKind, _target: &str| {};
     for stmt in statements {
-        for _pl in stmt
+        for pl in stmt
             .match_prefix_lists
             .iter()
             .chain(&stmt.match_not_prefix_lists)
-        {}
-        for _cl in stmt
+        {
+            push(StructureKind::PrefixList, pl);
+        }
+        for cl in stmt
             .match_communities
             .iter()
             .chain(&stmt.match_not_communities)
-        {}
-        if let Some(_callee) = &stmt.call_policy {}
+        {
+            push(StructureKind::CommunityList, cl);
+        }
+        if let Some(callee) = &stmt.call_policy {
+            push(StructureKind::RoutePolicy, callee);
+        }
     }
 }
 
@@ -1601,8 +1349,7 @@ fn lower_xr_route_policy(
     tree: &Tree,
     node_id: NodeId,
     name: &str,
-    param_templates: &BTreeMap<String, XrParamRplTemplate>,
-    instantiated: &mut BTreeSet<String>,
+    rpl: &mut XrRplCtx<'_>,
     model: &mut NeutralConfig,
     consumed: &mut ConsumedNodes,
 ) {
@@ -1614,15 +1361,15 @@ fn lower_xr_route_policy(
     let mut all_ok = true;
 
     for cid in tree.arena[node_id].children.iter() {
-        if !lower_xr_route_policy_child(
+        if !lower_xr_rpl_child(
             tree,
             cid,
-            param_templates,
-            instantiated,
+            &[],
+            rpl,
             &mut current,
             &mut statements,
             model,
-            consumed,
+            Some(consumed),
         ) {
             all_ok = false;
         }
@@ -1634,7 +1381,7 @@ fn lower_xr_route_policy(
         consumed.mark(node_id);
     }
     record_xr_route_policy_refs(name, &statements, model);
-    consumed.record_definition(StructureId::new(StructureKind::RoutePolicy, name), node_id);
+    ios_family::define_structure(model, consumed, StructureKind::RoutePolicy, name, node_id);
     model.policy_mut().route_policies.insert(
         name.to_string(),
         RoutePolicy {
@@ -1645,79 +1392,67 @@ fn lower_xr_route_policy(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn lower_xr_route_policy_child(
+fn lower_xr_rpl_child(
     tree: &Tree,
     cid: NodeId,
-    param_templates: &BTreeMap<String, XrParamRplTemplate>,
-    instantiated: &mut BTreeSet<String>,
+    bindings: &[(String, String)],
+    rpl: &mut XrRplCtx<'_>,
     current: &mut Option<RoutePolicyStatement>,
     statements: &mut Vec<RoutePolicyStatement>,
     model: &mut NeutralConfig,
-    consumed: &mut ConsumedNodes,
+    mut consumed: Option<&mut ConsumedNodes>,
 ) -> bool {
     let Some(child) = tree.get(cid) else {
         return true;
     };
-    let line = child.text.trim();
+    let line_owned =
+        (!bindings.is_empty()).then(|| substitute_rpl_params(child.text.trim(), bindings));
+    let line = line_owned.as_deref().unwrap_or_else(|| child.text.trim());
     if line == "end-policy" || line == "endif" {
         if let Some(stmt) = current.take() {
             statements.push(stmt);
         }
-        consumed.mark(cid);
+        if let Some(c) = consumed {
+            c.mark(cid);
+        }
         return true;
     }
     if let Some(cond) = line
         .strip_prefix("if ")
         .or_else(|| line.strip_prefix("elseif "))
+        .or_else(|| (line == "else").then_some(""))
     {
         if let Some(stmt) = current.take() {
             statements.push(stmt);
         }
-        let cond = cond.strip_suffix(" then").unwrap_or(cond).trim();
         let mut stmt = RoutePolicyStatement::new(RoutePolicyAction::Permit);
-        if !parse_rpl_condition(cond, &mut stmt) {
+        if !cond.is_empty()
+            && !parse_rpl_condition(cond.strip_suffix(" then").unwrap_or(cond).trim(), &mut stmt)
+        {
             return false;
         }
         *current = Some(stmt);
-        if lower_xr_rpl_branch_children(
+        let ok = lower_xr_rpl_branch(
             tree,
             cid,
-            param_templates,
-            instantiated,
+            bindings,
+            rpl,
             current,
             statements,
             model,
-            consumed,
-        ) {
-            consumed.mark(cid);
-            return true;
+            consumed.as_deref_mut(),
+        );
+        if ok && let Some(c) = consumed {
+            c.mark(cid);
         }
-        return false;
-    }
-    if line == "else" {
-        if let Some(stmt) = current.take() {
-            statements.push(stmt);
-        }
-        *current = Some(RoutePolicyStatement::new(RoutePolicyAction::Permit));
-        if lower_xr_rpl_branch_children(
-            tree,
-            cid,
-            param_templates,
-            instantiated,
-            current,
-            statements,
-            model,
-            consumed,
-        ) {
-            consumed.mark(cid);
-            return true;
-        }
-        return false;
+        return ok;
     }
     let target =
         current.get_or_insert_with(|| RoutePolicyStatement::new(RoutePolicyAction::Permit));
-    if apply_rpl_action_line_with_params(tree, line, target, param_templates, instantiated, model) {
-        consumed.mark(cid);
+    if apply_rpl_action_line_with_params(tree, line, target, rpl, model) {
+        if let Some(c) = consumed {
+            c.mark(cid);
+        }
         if matches!(line, "drop" | "done" | "pass")
             && let Some(stmt) = current.take()
         {
@@ -1730,42 +1465,43 @@ fn lower_xr_route_policy_child(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn lower_xr_rpl_branch_children(
+fn lower_xr_rpl_branch(
     tree: &Tree,
     branch_id: NodeId,
-    param_templates: &BTreeMap<String, XrParamRplTemplate>,
-    instantiated: &mut BTreeSet<String>,
+    bindings: &[(String, String)],
+    rpl: &mut XrRplCtx<'_>,
     current: &mut Option<RoutePolicyStatement>,
     statements: &mut Vec<RoutePolicyStatement>,
     model: &mut NeutralConfig,
-    consumed: &mut ConsumedNodes,
+    mut consumed: Option<&mut ConsumedNodes>,
 ) -> bool {
     let mut branch_ok = true;
     for gcid in tree.arena[branch_id].children.iter() {
-        let Some(grandchild) = tree.get(gcid) else {
+        let Some(gc) = tree.get(gcid) else {
             continue;
         };
-        if !grandchild.is_leaf() {
+        if !gc.is_leaf() {
+            if consumed.is_none() {
+                return false;
+            }
             branch_ok = false;
             continue;
         }
-        let gline = grandchild.text.trim();
+        let owned = (!bindings.is_empty()).then(|| substitute_rpl_params(gc.text.trim(), bindings));
+        let gline = owned.as_deref().unwrap_or_else(|| gc.text.trim());
         let target =
             current.get_or_insert_with(|| RoutePolicyStatement::new(RoutePolicyAction::Permit));
-        if apply_rpl_action_line_with_params(
-            tree,
-            gline,
-            target,
-            param_templates,
-            instantiated,
-            model,
-        ) {
-            consumed.mark(gcid);
+        if apply_rpl_action_line_with_params(tree, gline, target, rpl, model) {
+            if let Some(c) = consumed.as_deref_mut() {
+                c.mark(gcid);
+            }
             if matches!(gline, "drop" | "done" | "pass")
                 && let Some(stmt) = current.take()
             {
                 statements.push(stmt);
             }
+        } else if consumed.is_none() {
+            return false;
         } else {
             branch_ok = false;
         }
@@ -1777,71 +1513,63 @@ fn apply_rpl_action_line_with_params(
     tree: &Tree,
     line: &str,
     stmt: &mut RoutePolicyStatement,
-    param_templates: &BTreeMap<String, XrParamRplTemplate>,
-    instantiated: &mut BTreeSet<String>,
+    rpl: &mut XrRplCtx<'_>,
     model: &mut NeutralConfig,
 ) -> bool {
-    if let Some(callee) = line.strip_prefix("apply ") {
-        let callee = callee.trim();
-        if let Some(concrete) =
-            instantiate_xr_param_rpl(tree, callee, param_templates, instantiated, model)
-        {
-            stmt.call_policy = Some(concrete);
-            return true;
-        }
+    if let Some(callee) = line.strip_prefix("apply ").map(str::trim)
+        && let Some(concrete) = instantiate_xr_param_rpl(tree, callee, rpl, model)
+    {
+        stmt.call_policy = Some(concrete);
+        return true;
     }
     apply_rpl_action_line(line, stmt)
 }
 
 fn parse_rpl_condition(cond: &str, stmt: &mut RoutePolicyStatement) -> bool {
-    let mut trimmed = cond.trim();
-    while trimmed.starts_with('(') && trimmed.ends_with(')') {
-        trimmed = trimmed[1..trimmed.len() - 1].trim();
+    fn strip_parens(mut s: &str) -> &str {
+        while s.starts_with('(') && s.ends_with(')') {
+            s = s[1..s.len() - 1].trim();
+        }
+        s
     }
-    let clauses: Vec<&str> = trimmed.split(" and ").map(str::trim).collect();
+    let clauses: Vec<&str> = strip_parens(cond.trim())
+        .split(" and ")
+        .map(str::trim)
+        .collect();
     if clauses.is_empty() {
         return false;
     }
     for clause in clauses {
-        let mut clause = clause;
-        while clause.starts_with('(') && clause.ends_with(')') {
-            clause = clause[1..clause.len() - 1].trim();
-        }
+        let clause = strip_parens(clause);
         let (negated, inner) = clause
             .strip_prefix("not ")
             .map_or((false, clause), |rest| (true, rest.trim()));
         if let Some(set_name) = inner.strip_prefix("destination in ") {
-            let set_name = set_name.trim();
-            if negated {
-                stmt.match_not_prefix_lists.push(set_name.to_string());
+            let dst = if negated {
+                &mut stmt.match_not_prefix_lists
             } else {
-                stmt.match_prefix_lists.push(set_name.to_string());
-            }
+                &mut stmt.match_prefix_lists
+            };
+            dst.push(set_name.trim().to_string());
         } else if let Some(cl_name) = inner
             .strip_prefix("community matches-any ")
             .or_else(|| inner.strip_prefix("extcommunity rt matches-any "))
             .or_else(|| inner.strip_prefix("extcommunity rt matches-every "))
         {
-            let cl_name = cl_name.trim();
-            if negated {
-                stmt.match_not_communities.push(cl_name.to_string());
+            let dst = if negated {
+                &mut stmt.match_not_communities
             } else {
-                stmt.match_communities.push(cl_name.to_string());
-            }
+                &mut stmt.match_communities
+            };
+            dst.push(cl_name.trim().to_string());
         } else if let Some(rest) = inner.strip_prefix("as-path length ") {
             let toks: Vec<&str> = rest.split_whitespace().collect();
             match toks.as_slice() {
-                ["ge", n_s] => {
-                    let Ok(n) = n_s.parse::<u32>() else {
-                        return false;
-                    };
-                    stmt.match_as_path_length_ge = Some(n);
+                ["ge", n_s] if n_s.parse::<u32>().is_ok() => {
+                    stmt.match_as_path_length_ge = n_s.parse().ok();
                 }
-                ["le", n_s] => {
-                    let Ok(n) = n_s.parse::<u32>() else {
-                        return false;
-                    };
-                    stmt.match_as_path_length_le = Some(n);
+                ["le", n_s] if n_s.parse::<u32>().is_ok() => {
+                    stmt.match_as_path_length_le = n_s.parse().ok();
                 }
                 _ => return false,
             }
@@ -1861,29 +1589,26 @@ fn parse_rpl_condition(cond: &str, stmt: &mut RoutePolicyStatement) -> bool {
 }
 
 fn apply_rpl_action_line(line: &str, stmt: &mut RoutePolicyStatement) -> bool {
-    if line == "pass" || line == "done" {
-        stmt.action = RoutePolicyAction::Permit;
-        return true;
+    match line {
+        "pass" | "done" => {
+            stmt.action = RoutePolicyAction::Permit;
+            return true;
+        }
+        "drop" => {
+            stmt.action = RoutePolicyAction::Deny;
+            return true;
+        }
+        _ => {}
     }
-    if line == "drop" {
-        stmt.action = RoutePolicyAction::Deny;
-        return true;
-    }
-    if let Some(lp_s) = line.strip_prefix("set local-preference ")
-        && let Ok(lp) = lp_s.trim().parse::<u32>()
-    {
+    if let Some(lp) = ios_family::strip_parse::<u32>(line, "set local-preference ") {
         stmt.set_local_preference = Some(lp);
         return true;
     }
-    if let Some(med_s) = line.strip_prefix("set med ")
-        && let Ok(med) = med_s.trim().parse::<u32>()
-    {
+    if let Some(med) = ios_family::strip_parse::<u32>(line, "set med ") {
         stmt.set_metric = Some(med);
         return true;
     }
-    if let Some(nh_s) = line.strip_prefix("set next-hop ")
-        && let Ok(nh) = nh_s.trim().parse::<IpAddr>()
-    {
+    if let Some(nh) = ios_family::strip_parse::<IpAddr>(line, "set next-hop ") {
         stmt.set_next_hop = Some(nh);
         return true;
     }
@@ -1925,42 +1650,35 @@ fn apply_rpl_action_line(line: &str, stmt: &mut RoutePolicyStatement) -> bool {
         stmt.delete_communities.push(del.trim().to_string());
         return true;
     }
-    if let Some(origin_s) = line.strip_prefix("set origin ") {
-        let origin = match origin_s.trim() {
-            "igp" => Some(BgpOrigin::Igp),
-            "egp" => Some(BgpOrigin::Egp),
-            "incomplete" => Some(BgpOrigin::Incomplete),
-            _ => None,
-        };
-        if let Some(o) = origin {
-            stmt.set_origin = Some(o);
-            return true;
-        }
-    }
-    if let Some(tag_s) = line.strip_prefix("set tag ")
-        && let Ok(tag) = tag_s.trim().parse::<u32>()
+    if let Some(o) = line
+        .strip_prefix("set origin ")
+        .and_then(ios_family::parse_bgp_origin)
     {
+        stmt.set_origin = Some(o);
+        return true;
+    }
+    if let Some(tag) = ios_family::strip_parse::<u32>(line, "set tag ") {
         stmt.set_tag = Some(tag);
         return true;
     }
-    if let Some(callee) = line.strip_prefix("apply ") {
-        let callee = callee.trim();
-        if !callee.is_empty() && !callee.contains(char::is_whitespace) {
-            stmt.call_policy = Some(callee.to_string());
-            return true;
-        }
+    if let Some(callee) = line.strip_prefix("apply ").map(str::trim)
+        && !callee.is_empty()
+        && !callee.contains(char::is_whitespace)
+    {
+        stmt.call_policy = Some(callee.to_string());
+        return true;
     }
     false
 }
 
-#[allow(clippy::cognitive_complexity, clippy::too_many_lines)]
+#[allow(clippy::cognitive_complexity)]
 fn emit_xr_route_policies(
     tree: &mut Tree,
     policies: &BTreeMap<String, RoutePolicy>,
 ) -> Result<(), RenderError> {
+    let mut e = ios_family::Emitter::new(tree, false);
     for pol in policies.values() {
-        let pol_id =
-            ios_family::add_line_f(tree, tree.root, &format!("route-policy {}", pol.name))?;
+        let pol_id = e.line(e.tree.root, &format!("route-policy {}", pol.name))?;
         for stmt in &pol.statements {
             let mut conds = Vec::new();
             for pl in &stmt.match_prefix_lists {
@@ -1982,45 +1700,38 @@ fn emit_xr_route_policies(
                 conds.push(format!("as-path length le {max_len}"));
             }
             if let Some(re) = &stmt.match_as_path_regex {
-                let trimmed = re.trim_matches('_');
-                conds.push(format!("as-path passes-through '{trimmed}'"));
+                conds.push(format!("as-path passes-through '{}'", re.trim_matches('_')));
             }
             if let Some(re) = &stmt.match_not_as_path_regex {
-                let trimmed = re.trim_matches('_');
-                conds.push(format!("not as-path passes-through '{trimmed}'"));
+                conds.push(format!(
+                    "not as-path passes-through '{}'",
+                    re.trim_matches('_')
+                ));
             }
             let has_if = !conds.is_empty();
             if has_if {
-                ios_family::add_line_f(tree, pol_id, &format!("if {} then", conds.join(" and ")))?;
+                e.line(pol_id, &format!("if {} then", conds.join(" and ")))?;
             }
-            if let Some(lp) = stmt.set_local_preference {
-                ios_family::add_line_f(tree, pol_id, &format!("set local-preference {lp}"))?;
-            }
-            if let Some(med) = stmt.set_metric {
-                ios_family::add_line_f(tree, pol_id, &format!("set med {med}"))?;
-            }
-            if let Some(nh) = stmt.set_next_hop {
-                ios_family::add_line_f(tree, pol_id, &format!("set next-hop {nh}"))?;
-            }
+            e.opt(pol_id, stmt.set_local_preference, "set local-preference")?;
+            e.opt(pol_id, stmt.set_metric, "set med")?;
+            e.opt(pol_id, stmt.set_next_hop, "set next-hop")?;
             if !stmt.set_as_path_prepend.is_empty() {
-                let asns = stmt
-                    .set_as_path_prepend
-                    .iter()
-                    .map(u32::to_string)
-                    .collect::<Vec<_>>()
-                    .join(" ");
-                ios_family::add_line_f(tree, pol_id, &format!("prepend as-path {asns}"))?;
+                e.line(
+                    pol_id,
+                    &format!(
+                        "prepend as-path {}",
+                        ios_family::join_display(&stmt.set_as_path_prepend)
+                    ),
+                )?;
             }
             if !stmt.set_communities.is_empty() {
-                ios_family::add_line_f(
-                    tree,
+                e.line(
                     pol_id,
                     &format!("set community ({})", stmt.set_communities.join(", ")),
                 )?;
             }
             if !stmt.add_communities.is_empty() {
-                ios_family::add_line_f(
-                    tree,
+                e.line(
                     pol_id,
                     &format!(
                         "set community ({}) additive",
@@ -2029,37 +1740,27 @@ fn emit_xr_route_policies(
                 )?;
             }
             for del in &stmt.delete_communities {
-                ios_family::add_line_f(tree, pol_id, &format!("delete community in {del}"))?;
+                e.line(pol_id, &format!("delete community in {del}"))?;
             }
-            if let Some(origin) = stmt.set_origin {
-                let origin_s = match origin {
-                    BgpOrigin::Igp => "igp",
-                    BgpOrigin::Egp => "egp",
-                    BgpOrigin::Incomplete => "incomplete",
-                };
-                ios_family::add_line_f(tree, pol_id, &format!("set origin {origin_s}"))?;
-            }
-            if let Some(tag) = stmt.set_tag {
-                ios_family::add_line_f(tree, pol_id, &format!("set tag {tag}"))?;
-            }
-            if let Some(callee) = &stmt.call_policy {
-                ios_family::add_line_f(tree, pol_id, &format!("apply {callee}"))?;
-            }
-            let verdict = match stmt.action {
-                RoutePolicyAction::Permit => "pass",
-                RoutePolicyAction::Deny => "drop",
-            };
-            ios_family::add_line_f(tree, pol_id, verdict)?;
-            if has_if {
-                ios_family::add_line_f(tree, pol_id, "endif")?;
-            }
+            e.opt_fmt(pol_id, stmt.set_origin, |o| {
+                format!("set origin {}", ios_family::format_bgp_origin(o))
+            })?;
+            e.opt(pol_id, stmt.set_tag, "set tag")?;
+            e.opt_str(pol_id, stmt.call_policy.as_deref(), "apply")?;
+            e.line(
+                pol_id,
+                match stmt.action {
+                    RoutePolicyAction::Permit => "pass",
+                    RoutePolicyAction::Deny => "drop",
+                },
+            )?;
+            e.flag(pol_id, has_if, "endif")?;
         }
-        tree.add_child(pol_id, "end-policy", false, false)?;
+        e.line(pol_id, "end-policy")?;
     }
     Ok(())
 }
 
-#[allow(clippy::cognitive_complexity, clippy::too_many_lines)]
 #[allow(clippy::too_many_arguments)]
 fn lower_xr_bgp_common_child(
     tree: &Tree,
@@ -2067,14 +1768,11 @@ fn lower_xr_bgp_common_child(
     line: &str,
     allow_vpn_af: bool,
     proc: &mut BgpProcess,
-    param_templates: &BTreeMap<String, XrParamRplTemplate>,
-    instantiated: &mut BTreeSet<String>,
+    rpl: &mut XrRplCtx<'_>,
     model: &mut NeutralConfig,
     consumed: &mut ConsumedNodes,
 ) -> Option<bool> {
-    if let Some(rid_s) = line.strip_prefix("bgp router-id ")
-        && let Ok(rid) = rid_s.trim().parse::<Ipv4Addr>()
-    {
+    if let Some(rid) = ios_family::strip_parse::<Ipv4Addr>(line, "bgp router-id ") {
         proc.router_id = Some(rid);
         consumed.mark(cid);
         return Some(true);
@@ -2098,34 +1796,14 @@ fn lower_xr_bgp_common_child(
         && !pg_name.is_empty()
         && !pg_name.contains(char::is_whitespace)
     {
-        let ok = lower_xr_bgp_peer_group_stanza(
-            tree,
-            cid,
-            pg_name,
-            proc,
-            param_templates,
-            instantiated,
-            model,
-            consumed,
-        );
+        let ok = lower_xr_bgp_peer_group_stanza(tree, cid, pg_name, proc, rpl, model, consumed);
         if ok {
             consumed.mark(cid);
         }
         return Some(ok);
     }
-    if let Some(ip_s) = line.strip_prefix("neighbor ")
-        && let Ok(peer_ip) = ip_s.trim().parse::<IpAddr>()
-    {
-        let ok = lower_xr_bgp_neighbor_stanza(
-            tree,
-            cid,
-            peer_ip,
-            proc,
-            param_templates,
-            instantiated,
-            model,
-            consumed,
-        );
+    if let Some(peer_ip) = ios_family::strip_parse::<IpAddr>(line, "neighbor ") {
+        let ok = lower_xr_bgp_neighbor_stanza(tree, cid, peer_ip, proc, rpl, model, consumed);
         if ok {
             consumed.mark(cid);
         }
@@ -2138,8 +1816,7 @@ fn lower_xr_bgp(
     tree: &Tree,
     node_id: NodeId,
     as_s: &str,
-    param_templates: &BTreeMap<String, XrParamRplTemplate>,
-    instantiated: &mut BTreeSet<String>,
+    rpl: &mut XrRplCtx<'_>,
     model: &mut NeutralConfig,
     consumed: &mut ConsumedNodes,
 ) {
@@ -2148,43 +1825,26 @@ fn lower_xr_bgp(
     };
     let mut proc = BgpProcess::new(local_as);
     let mut all_ok = true;
-
-    for cid in tree.arena[node_id].children.iter() {
-        let Some(child) = tree.get(cid) else {
-            continue;
-        };
-        let line = child.text.trim();
-        if let Some(ok) = lower_xr_bgp_common_child(
-            tree,
-            cid,
-            line,
-            true,
-            &mut proc,
-            param_templates,
-            instantiated,
-            model,
-            consumed,
-        ) {
+    for (cid, line, _) in ios_family::child_nodes(tree, node_id) {
+        if let Some(ok) =
+            lower_xr_bgp_common_child(tree, cid, line, true, &mut proc, rpl, model, consumed)
+        {
             all_ok &= ok;
-        } else if let Some(cid_s) = line.strip_prefix("bgp confederation identifier ")
-            && let Ok(confed_id) = cid_s.trim().parse::<u32>()
+        } else if let Some(confed_id) =
+            ios_family::strip_parse::<u32>(line, "bgp confederation identifier ")
         {
             proc.confederation_id = Some(confed_id);
             consumed.mark(cid);
         } else if line == "bgp confederation peers" {
-            let mut peers_ok = true;
-            for pid in tree.arena[cid].children.iter() {
-                if let Some(pn) = tree.get(pid)
-                    && let Ok(asn) = pn.text.trim().parse::<u32>()
-                {
-                    if !proc.confederation_peers.contains(&asn) {
-                        proc.confederation_peers.push(asn);
-                    }
-                    consumed.mark(pid);
-                } else {
-                    peers_ok = false;
-                }
-            }
+            let peers_ok =
+                ios_family::lower_children_with(tree, cid, consumed, |_, pline, _, _| {
+                    pline.parse::<u32>().is_ok_and(|asn| {
+                        if !proc.confederation_peers.contains(&asn) {
+                            proc.confederation_peers.push(asn);
+                        }
+                        true
+                    })
+                });
             if peers_ok {
                 consumed.mark(cid);
             } else {
@@ -2197,16 +1857,7 @@ fn lower_xr_bgp(
             && !vrf_name.is_empty()
             && !vrf_name.contains(char::is_whitespace)
         {
-            if lower_xr_bgp_vrf_stanza(
-                tree,
-                cid,
-                local_as,
-                vrf_name,
-                param_templates,
-                instantiated,
-                model,
-                consumed,
-            ) {
+            if lower_xr_bgp_vrf_stanza(tree, cid, local_as, vrf_name, rpl, model, consumed) {
                 consumed.mark(cid);
             } else {
                 all_ok = false;
@@ -2221,43 +1872,36 @@ fn lower_xr_bgp(
     model.routing.bgp_processes.push(proc);
 }
 
-#[allow(clippy::too_many_arguments)]
 fn lower_xr_bgp_vrf_stanza(
     tree: &Tree,
     vrf_id: NodeId,
     local_as: u32,
     vrf_name: &str,
-    param_templates: &BTreeMap<String, XrParamRplTemplate>,
-    instantiated: &mut BTreeSet<String>,
+    rpl: &mut XrRplCtx<'_>,
     model: &mut NeutralConfig,
     consumed: &mut ConsumedNodes,
 ) -> bool {
     let mut vrf_proc = BgpProcess::new(local_as);
     vrf_proc.vrf = vrf_name.to_string();
+    ios_family::push_ref(
+        &mut Vec::new(),
+        StructureKind::Vrf,
+        vrf_name,
+        format!("router bgp {local_as} vrf"),
+        &format!("vrf {vrf_name}"),
+    );
 
     let mut vrf_ok = true;
-    for cid in tree.arena[vrf_id].children.iter() {
-        let Some(child) = tree.get(cid) else {
-            continue;
-        };
-        let line = child.text.trim();
-        if let Some(ok) = lower_xr_bgp_common_child(
-            tree,
-            cid,
-            line,
-            false,
-            &mut vrf_proc,
-            param_templates,
-            instantiated,
-            model,
-            consumed,
-        ) {
+    for (cid, line, _) in ios_family::child_nodes(tree, vrf_id) {
+        if let Some(ok) =
+            lower_xr_bgp_common_child(tree, cid, line, false, &mut vrf_proc, rpl, model, consumed)
+        {
             vrf_ok &= ok;
-        } else if let Some(rd_s) = line.strip_prefix("rd ")
-            && !rd_s.trim().is_empty()
+        } else if let Some(rd_s) = line.strip_prefix("rd ").map(str::trim)
+            && !rd_s.is_empty()
             && let Some(vrf) = model.vrfs.get_mut(vrf_name)
         {
-            vrf.route_distinguisher = Some(rd_s.trim().to_string());
+            vrf.route_distinguisher = Some(rd_s.to_string());
             consumed.mark(cid);
         } else {
             vrf_ok = false;
@@ -2274,100 +1918,76 @@ fn lower_xr_bgp_af(
     _model: &mut NeutralConfig,
     consumed: &mut ConsumedNodes,
 ) -> bool {
-    let mut af_ok = true;
-    for af_cid in tree.arena[af_id].children.iter() {
-        let Some(af_n) = tree.get(af_cid) else {
-            continue;
-        };
-        let af_line = af_n.text.trim();
-        if let Some(net_s) = af_line.strip_prefix("network ")
-            && let Ok(p) = net_s.trim().parse::<IpPrefix>()
-        {
+    ios_family::lower_children_with(tree, af_id, consumed, |af_cid, af_line, _, consumed| {
+        if let Some(p) = ios_family::strip_parse::<IpPrefix>(af_line, "network ") {
             proc.networks.push(p);
-            consumed.mark(af_cid);
-        } else if let Some(mp_s) = af_line
-            .strip_prefix("maximum-paths ebgp ")
-            .or_else(|| af_line.strip_prefix("maximum-paths ibgp "))
-            && let Ok(mp) = mp_s.trim().parse::<u32>()
+            true
+        } else if let Some(mp) = ios_family::strip_parse::<u32>(af_line, "maximum-paths ebgp ")
+            .or_else(|| ios_family::strip_parse::<u32>(af_line, "maximum-paths ibgp "))
         {
             proc.maximum_paths = Some(mp);
-            consumed.mark(af_cid);
-        } else if af_line == "redistribute connected" {
-            proc.redistribute_connected = true;
-            consumed.mark(af_cid);
-        } else if let Some(rp_name) = af_line.strip_prefix("redistribute connected route-policy ")
-            && !rp_name.trim().is_empty()
-            && !rp_name.trim().contains(char::is_whitespace)
-        {
-            proc.redistribute_connected = true;
-            consumed.mark(af_cid);
-        } else if af_line == "redistribute static" {
-            proc.redistribute_static = true;
-            consumed.mark(af_cid);
-        } else if let Some(rp_name) = af_line.strip_prefix("redistribute static route-policy ")
-            && !rp_name.trim().is_empty()
-            && !rp_name.trim().contains(char::is_whitespace)
-        {
-            proc.redistribute_static = true;
-            consumed.mark(af_cid);
+            true
+        } else if let Some(rest) = af_line.strip_prefix("redistribute ") {
+            let (flag, tail) = if let Some(t) = rest.strip_prefix("connected") {
+                (&mut proc.redistribute_connected, t)
+            } else if let Some(t) = rest.strip_prefix("static") {
+                (&mut proc.redistribute_static, t)
+            } else {
+                return false;
+            };
+            if tail.is_empty() {
+                *flag = true;
+                true
+            } else if let Some(rp) = tail.strip_prefix(" route-policy ").map(str::trim)
+                && !rp.is_empty()
+                && !rp.contains(char::is_whitespace)
+            {
+                *flag = true;
+                ios_family::push_ref(
+                    &mut Vec::new(),
+                    StructureKind::RoutePolicy,
+                    rp,
+                    format!("router bgp {} vrf {} redistribute", proc.local_as, proc.vrf),
+                    af_line,
+                );
+                true
+            } else {
+                false
+            }
         } else if af_line == "segment-routing srv6" {
-            if !crate::srv6_codecs::lower_xr_bgp_srv6_block(
+            crate::srv6_codecs::lower_xr_bgp_srv6_block(
                 tree,
                 af_cid,
                 &mut proc.srv6_locator,
                 &mut proc.srv6_alloc_mode,
                 consumed,
-            ) {
-                af_ok = false;
-            }
+            )
         } else {
-            af_ok = false;
+            false
         }
-    }
-    af_ok
+    })
 }
 
-#[allow(clippy::too_many_arguments)]
 fn lower_xr_bgp_peer_group_stanza(
     tree: &Tree,
     cid: NodeId,
     pg_name: &str,
     proc: &mut BgpProcess,
-    param_templates: &BTreeMap<String, XrParamRplTemplate>,
-    instantiated: &mut BTreeSet<String>,
+    rpl: &mut XrRplCtx<'_>,
     model: &mut NeutralConfig,
     consumed: &mut ConsumedNodes,
 ) -> bool {
     let mut pg = BgpPeerGroup::new(pg_name);
-    let mut pg_ok = true;
-    for ncid in tree.arena[cid].children.iter() {
-        let Some(nc) = tree.get(ncid) else {
-            continue;
-        };
-        if lower_xr_bgp_peer_group_line(
-            tree,
-            ncid,
-            nc.text.trim(),
-            &mut pg,
-            param_templates,
-            instantiated,
-            model,
-            consumed,
-        ) {
-            consumed.mark(ncid);
-        } else {
-            pg_ok = false;
-        }
-    }
+    let pg_ok = ios_family::lower_children_with(tree, cid, consumed, |ncid, nline, _, consumed| {
+        lower_xr_bgp_peer_group_line(tree, ncid, nline, &mut pg, rpl, model, consumed)
+    });
     proc.peer_groups.insert(pg_name.to_string(), pg);
     pg_ok
 }
 
 macro_rules! lower_xr_bgp_peer_line_common {
-    ($tree:expr, $ncid:expr, $nline:expr, $peer:expr, $param_templates:expr, $instantiated:expr, $model:expr, $consumed:expr) => {{
-        if let Some(asn_s) = $nline.strip_prefix("remote-as ")
-            && let Ok(asn) = asn_s.trim().parse::<u32>()
-        {
+    ($tree:expr, $ncid:expr, $nline:expr, $peer:expr, $rpl:expr, $model:expr, $consumed:expr) => {{
+        if let Some(asn) = ios_family::strip_parse::<u32>($nline, "remote-as ") {
             $peer.remote_as = Some(asn);
             return true;
         }
@@ -2379,9 +1999,7 @@ macro_rules! lower_xr_bgp_peer_line_common {
             $peer.update_source = Some(canonicalize_xr_interface_name(src.trim()));
             return true;
         }
-        if let Some(ttl_s) = $nline.strip_prefix("ebgp-multihop ")
-            && let Ok(ttl) = ttl_s.trim().parse::<u8>()
-        {
+        if let Some(ttl) = ios_family::strip_parse::<u8>($nline, "ebgp-multihop ") {
             $peer.ebgp_multihop = Some(ttl);
             return true;
         }
@@ -2389,20 +2007,20 @@ macro_rules! lower_xr_bgp_peer_line_common {
             let toks: Vec<&str> = rest.split_whitespace().collect();
             if let Some(Ok(asn)) = toks.first().map(|s| s.parse::<u32>()) {
                 $peer.local_as = Some(asn);
-                for tok in &toks[1..] {
-                    if *tok == "no-prepend" {
+                for &tok in &toks[1..] {
+                    if tok == "no-prepend" {
                         $peer.local_as_no_prepend = true;
-                    } else if *tok == "replace-as" {
+                    } else if tok == "replace-as" {
                         $peer.local_as_replace_as = true;
                     }
                 }
                 return true;
             }
         }
-        if $nline == "capability extended-nexthop"
-            || $nline == "extended-nexthop"
-            || $nline == "extended-nexthop-encoding"
-        {
+        if matches!(
+            $nline,
+            "capability extended-nexthop" | "extended-nexthop" | "extended-nexthop-encoding"
+        ) {
             $peer.extended_nexthop = true;
             return true;
         }
@@ -2417,42 +2035,25 @@ macro_rules! lower_xr_bgp_peer_line_common {
                 | "address-family vpnv4 unicast"
                 | "address-family vpnv6 unicast"
         ) {
-            let mut af_ok = true;
-            for af_id in $tree.arena[$ncid].children.iter() {
-                let Some(af_n) = $tree.get(af_id) else {
-                    continue;
-                };
-                let af_line = af_n.text.trim();
+            return ios_family::lower_children_with($tree, $ncid, $consumed, |_, af_line, _, _| {
                 if let Some(rest) = af_line.strip_prefix("route-policy ") {
-                    if let Some(expr) = rest.strip_suffix(" in") {
-                        let resolved = instantiate_xr_param_rpl(
-                            $tree,
-                            expr,
-                            $param_templates,
-                            $instantiated,
-                            $model,
-                        )
-                        .unwrap_or_else(|| expr.trim().to_string());
-                        $peer.import_policy = Some(resolved);
-                        $consumed.mark(af_id);
-                        continue;
-                    }
-                    if let Some(expr) = rest.strip_suffix(" out") {
-                        let resolved = instantiate_xr_param_rpl(
-                            $tree,
-                            expr,
-                            $param_templates,
-                            $instantiated,
-                            $model,
-                        )
-                        .unwrap_or_else(|| expr.trim().to_string());
-                        $peer.export_policy = Some(resolved);
-                        $consumed.mark(af_id);
-                        continue;
+                    if let Some((expr, is_in)) = rest
+                        .strip_suffix(" in")
+                        .map(|e| (e, true))
+                        .or_else(|| rest.strip_suffix(" out").map(|e| (e, false)))
+                    {
+                        let resolved = instantiate_xr_param_rpl($tree, expr, $rpl, $model)
+                            .unwrap_or_else(|| expr.trim().to_string());
+                        if is_in {
+                            $peer.import_policy = Some(resolved);
+                        } else {
+                            $peer.export_policy = Some(resolved);
+                        }
+                        return true;
                     }
                 }
                 let toks: Vec<&str> = af_line.split_whitespace().collect();
-                let ok = match toks.as_slice() {
+                match toks.as_slice() {
                     ["route-policy", name, "in"] => {
                         $peer.import_policy = Some((*name).to_string());
                         true
@@ -2517,103 +2118,60 @@ macro_rules! lower_xr_bgp_peer_line_common {
                         true
                     }),
                     _ => false,
-                };
-                if ok {
-                    $consumed.mark(af_id);
-                } else {
-                    af_ok = false;
                 }
-            }
-            return af_ok;
+            });
         }
         false
     }};
 }
 
-#[allow(
-    clippy::cognitive_complexity,
-    clippy::too_many_lines,
-    clippy::too_many_arguments
-)]
+#[allow(clippy::cognitive_complexity, clippy::too_many_lines)]
 fn lower_xr_bgp_peer_group_line(
     tree: &Tree,
     ncid: NodeId,
     nline: &str,
     pg: &mut BgpPeerGroup,
-    param_templates: &BTreeMap<String, XrParamRplTemplate>,
-    instantiated: &mut BTreeSet<String>,
+    rpl: &mut XrRplCtx<'_>,
     model: &mut NeutralConfig,
     consumed: &mut ConsumedNodes,
 ) -> bool {
-    lower_xr_bgp_peer_line_common!(
-        tree,
-        ncid,
-        nline,
-        pg,
-        param_templates,
-        instantiated,
-        model,
-        consumed
-    )
+    lower_xr_bgp_peer_line_common!(tree, ncid, nline, pg, rpl, model, consumed)
 }
 
-#[allow(clippy::too_many_arguments)]
 fn lower_xr_bgp_neighbor_stanza(
     tree: &Tree,
     cid: NodeId,
     peer_ip: IpAddr,
     proc: &mut BgpProcess,
-    param_templates: &BTreeMap<String, XrParamRplTemplate>,
-    instantiated: &mut BTreeSet<String>,
+    rpl: &mut XrRplCtx<'_>,
     model: &mut NeutralConfig,
     consumed: &mut ConsumedNodes,
 ) -> bool {
     let mut nbr = BgpNeighbor::new(peer_ip);
-    let mut nbr_ok = true;
-    for ncid in tree.arena[cid].children.iter() {
-        let Some(nc) = tree.get(ncid) else {
-            continue;
-        };
-        if lower_xr_bgp_neighbor_line(
-            tree,
-            ncid,
-            nc.text.trim(),
-            &mut nbr,
-            param_templates,
-            instantiated,
-            model,
-            consumed,
-        ) {
-            consumed.mark(ncid);
-        } else {
-            nbr_ok = false;
-        }
-    }
+    let nbr_ok =
+        ios_family::lower_children_with(tree, cid, consumed, |ncid, nline, _, consumed| {
+            lower_xr_bgp_neighbor_line(tree, ncid, nline, &mut nbr, rpl, model, consumed)
+        });
     proc.neighbors.insert(peer_ip, nbr);
     nbr_ok
 }
 
-#[allow(
-    clippy::cognitive_complexity,
-    clippy::too_many_lines,
-    clippy::too_many_arguments
-)]
+#[allow(clippy::cognitive_complexity, clippy::too_many_lines)]
 fn lower_xr_bgp_neighbor_line(
     tree: &Tree,
     ncid: NodeId,
     nline: &str,
     nbr: &mut BgpNeighbor,
-    param_templates: &BTreeMap<String, XrParamRplTemplate>,
-    instantiated: &mut BTreeSet<String>,
+    rpl: &mut XrRplCtx<'_>,
     model: &mut NeutralConfig,
     consumed: &mut ConsumedNodes,
 ) -> bool {
-    if let Some(pg_name) = nline.strip_prefix("use neighbor-group ") {
-        let pg_name = pg_name.trim();
-        if !pg_name.is_empty() && !pg_name.contains(char::is_whitespace) {
-            nbr.peer_group = Some(pg_name.to_string());
-            return true;
-        }
+    if let Some(pg_name) = nline.strip_prefix("use neighbor-group ").map(str::trim)
+        && !pg_name.is_empty()
+        && !pg_name.contains(char::is_whitespace)
+    {
+        nbr.peer_group = Some(pg_name.to_string());
+        return true;
     }
     if matches!(
         nline,
@@ -2621,16 +2179,7 @@ fn lower_xr_bgp_neighbor_line(
     ) {
         nbr.activated = Some(true);
     }
-    lower_xr_bgp_peer_line_common!(
-        tree,
-        ncid,
-        nline,
-        nbr,
-        param_templates,
-        instantiated,
-        model,
-        consumed
-    )
+    lower_xr_bgp_peer_line_common!(tree, ncid, nline, nbr, rpl, model, consumed)
 }
 
 fn emit_xr_bgp_af_body(
@@ -2639,27 +2188,26 @@ fn emit_xr_bgp_af_body(
     proc: &BgpProcess,
     always_emit: bool,
 ) -> Result<(), RenderError> {
-    let has_af_content = proc.maximum_paths.is_some()
+    let has_af = proc.maximum_paths.is_some()
         || !proc.networks.is_empty()
         || proc.redistribute_connected
         || proc.redistribute_static;
-    if !always_emit && !has_af_content {
+    if !always_emit && !has_af {
         return Ok(());
     }
-    let af_id = tree.add_child(parent_id, "address-family ipv4 unicast", false, false)?;
-    if let Some(mp) = proc.maximum_paths {
-        ios_family::add_line_f(tree, af_id, &format!("maximum-paths ebgp {mp}"))?;
-    }
+    let mut e = ios_family::Emitter::new(tree, false);
+    let af_id = e.line(parent_id, "address-family ipv4 unicast")?;
+    e.opt(af_id, proc.maximum_paths, "maximum-paths ebgp")?;
     for net in &proc.networks {
-        ios_family::add_line_f(tree, af_id, &format!("network {net}"))?;
+        e.line(af_id, &format!("network {net}"))?;
     }
-    if proc.redistribute_connected {
-        tree.add_child(af_id, "redistribute connected", false, false)?;
-    }
-    if proc.redistribute_static {
-        tree.add_child(af_id, "redistribute static", false, false)?;
-    }
-    Ok(())
+    e.flags(
+        af_id,
+        &[
+            (proc.redistribute_connected, "redistribute connected"),
+            (proc.redistribute_static, "redistribute static"),
+        ],
+    )
 }
 
 fn emit_xr_bgp_vrf_process(
@@ -2674,16 +2222,15 @@ fn emit_xr_bgp_vrf_process(
         bgp_nodes.insert(proc.local_as, id);
         id
     };
-    let vrf_id = ios_family::add_line_f(tree, bgp_id, &format!("vrf {}", proc.vrf))?;
-    if let Some(rid) = proc.router_id {
-        ios_family::add_line_f(tree, vrf_id, &format!("bgp router-id {rid}"))?;
-    }
-    emit_xr_bgp_af_body(tree, vrf_id, proc, false)?;
+    let mut e = ios_family::Emitter::new(tree, false);
+    let vrf_id = e.line(bgp_id, &format!("vrf {}", proc.vrf))?;
+    e.opt(vrf_id, proc.router_id, "bgp router-id")?;
+    emit_xr_bgp_af_body(e.tree, vrf_id, proc, false)?;
     for pg in proc.peer_groups.values() {
-        emit_xr_bgp_peer_group(tree, vrf_id, pg)?;
+        emit_xr_bgp_peer_group(e.tree, vrf_id, pg)?;
     }
     for nbr in proc.neighbors.values() {
-        emit_xr_bgp_neighbor(tree, vrf_id, nbr)?;
+        emit_xr_bgp_neighbor(e.tree, vrf_id, nbr)?;
     }
     Ok(())
 }
@@ -2691,30 +2238,32 @@ fn emit_xr_bgp_vrf_process(
 fn emit_xr_bgp_processes(tree: &mut Tree, procs: &[BgpProcess]) -> Result<(), RenderError> {
     let mut bgp_nodes: BTreeMap<u32, NodeId> = BTreeMap::new();
     for proc in procs.iter().filter(|p| p.vrf == DEFAULT_VRF) {
-        let bgp_id =
-            ios_family::add_line_f(tree, tree.root, &format!("router bgp {}", proc.local_as))?;
+        let mut e = ios_family::Emitter::new(tree, false);
+        let bgp_id = e.line(e.tree.root, &format!("router bgp {}", proc.local_as))?;
         bgp_nodes.insert(proc.local_as, bgp_id);
-        if let Some(rid) = proc.router_id {
-            ios_family::add_line_f(tree, bgp_id, &format!("bgp router-id {rid}"))?;
-        }
-        if let Some(cid) = proc.confederation_id {
-            ios_family::add_line_f(tree, bgp_id, &format!("bgp confederation identifier {cid}"))?;
-        }
+        e.opt(bgp_id, proc.router_id, "bgp router-id")?;
+        e.opt(
+            bgp_id,
+            proc.confederation_id,
+            "bgp confederation identifier",
+        )?;
         if !proc.confederation_peers.is_empty() {
-            let peers_id = tree.add_child(bgp_id, "bgp confederation peers", false, false)?;
+            let peers_id = e.line(bgp_id, "bgp confederation peers")?;
             for &asn in &proc.confederation_peers {
-                ios_family::add_line_f(tree, peers_id, &asn.to_string())?;
+                e.line(peers_id, &asn.to_string())?;
             }
         }
-        if proc.multipath_relax {
-            tree.add_child(bgp_id, "bgp bestpath as-path multipath-relax", false, false)?;
-        }
-        emit_xr_bgp_af_body(tree, bgp_id, proc, true)?;
+        e.flag(
+            bgp_id,
+            proc.multipath_relax,
+            "bgp bestpath as-path multipath-relax",
+        )?;
+        emit_xr_bgp_af_body(e.tree, bgp_id, proc, true)?;
         for pg in proc.peer_groups.values() {
-            emit_xr_bgp_peer_group(tree, bgp_id, pg)?;
+            emit_xr_bgp_peer_group(e.tree, bgp_id, pg)?;
         }
         for nbr in proc.neighbors.values() {
-            emit_xr_bgp_neighbor(tree, bgp_id, nbr)?;
+            emit_xr_bgp_neighbor(e.tree, bgp_id, nbr)?;
         }
     }
     for proc in procs.iter().filter(|p| p.vrf != DEFAULT_VRF) {
@@ -2725,18 +2274,11 @@ fn emit_xr_bgp_processes(tree: &mut Tree, procs: &[BgpProcess]) -> Result<(), Re
 
 macro_rules! emit_xr_bgp_peer_common {
     ($tree:expr, $peer_id:expr, $peer:expr, $extra_has_af:expr) => {{
-        if let Some(ras) = $peer.remote_as {
-            ios_family::add_line_f($tree, $peer_id, &format!("remote-as {ras}"))?;
-        }
-        if let Some(desc) = &$peer.description {
-            ios_family::add_line_f($tree, $peer_id, &format!("description {desc}"))?;
-        }
-        if let Some(src) = &$peer.update_source {
-            ios_family::add_line_f($tree, $peer_id, &format!("update-source {src}"))?;
-        }
-        if let Some(ttl) = $peer.ebgp_multihop {
-            ios_family::add_line_f($tree, $peer_id, &format!("ebgp-multihop {ttl}"))?;
-        }
+        let mut e = ios_family::Emitter::new($tree, false);
+        e.opt($peer_id, $peer.remote_as, "remote-as")?;
+        e.opt_str($peer_id, $peer.description.as_deref(), "description")?;
+        e.opt_str($peer_id, $peer.update_source.as_deref(), "update-source")?;
+        e.opt($peer_id, $peer.ebgp_multihop, "ebgp-multihop")?;
         if let Some(las) = $peer.local_as {
             let mut line = format!("local-as {las}");
             if $peer.local_as_no_prepend {
@@ -2745,11 +2287,9 @@ macro_rules! emit_xr_bgp_peer_common {
             if $peer.local_as_replace_as {
                 line.push_str(" replace-as");
             }
-            ios_family::add_line_f($tree, $peer_id, &line)?;
+            e.line($peer_id, &line)?;
         }
-        if !$peer.enabled {
-            ios_family::add_line_f($tree, $peer_id, "shutdown")?;
-        }
+        e.flag($peer_id, !$peer.enabled, "shutdown")?;
         let has_af = $extra_has_af
             || $peer.import_policy.is_some()
             || $peer.export_policy.is_some()
@@ -2761,54 +2301,50 @@ macro_rules! emit_xr_bgp_peer_common {
             || $peer.extended_nexthop
             || $peer.weight.is_some();
         if has_af {
-            let af_id = $tree.add_child($peer_id, "address-family ipv4 unicast", false, false)?;
-            if let Some(pol) = &$peer.import_policy {
-                ios_family::add_line_f($tree, af_id, &format!("route-policy {pol} in"))?;
-            }
-            if let Some(pol) = &$peer.export_policy {
-                ios_family::add_line_f($tree, af_id, &format!("route-policy {pol} out"))?;
-            }
-            for (flag, line) in [
-                ($peer.next_hop_self, "next-hop-self"),
-                ($peer.route_reflector_client, "route-reflector-client"),
-                ($peer.send_community, "send-community-ebgp"),
-                (
-                    $peer.send_extended_community,
-                    "send-extended-community-ebgp",
-                ),
-                (
-                    $peer.soft_reconfiguration_inbound_always,
-                    "soft-reconfiguration inbound always",
-                ),
-                (
-                    !$peer.soft_reconfiguration_inbound_always
-                        && $peer.soft_reconfiguration_inbound,
-                    "soft-reconfiguration inbound",
-                ),
-            ] {
-                if flag {
-                    ios_family::add_line_f($tree, af_id, line)?;
-                }
-            }
+            let af_id = e.line($peer_id, "address-family ipv4 unicast")?;
+            e.opt_fmt(af_id, $peer.import_policy.as_deref(), |p| {
+                format!("route-policy {p} in")
+            })?;
+            e.opt_fmt(af_id, $peer.export_policy.as_deref(), |p| {
+                format!("route-policy {p} out")
+            })?;
+            e.flags(
+                af_id,
+                &[
+                    ($peer.next_hop_self, "next-hop-self"),
+                    ($peer.route_reflector_client, "route-reflector-client"),
+                    ($peer.send_community, "send-community-ebgp"),
+                    (
+                        $peer.send_extended_community,
+                        "send-extended-community-ebgp",
+                    ),
+                    (
+                        $peer.soft_reconfiguration_inbound_always,
+                        "soft-reconfiguration inbound always",
+                    ),
+                    (
+                        !$peer.soft_reconfiguration_inbound_always
+                            && $peer.soft_reconfiguration_inbound,
+                        "soft-reconfiguration inbound",
+                    ),
+                ],
+            )?;
             if $peer.default_originate {
                 let line = $peer.default_originate_route_map.as_ref().map_or_else(
                     || "default-originate".to_string(),
                     |rm| format!("default-originate route-policy {rm}"),
                 );
-                ios_family::add_line_f($tree, af_id, &line)?;
+                e.line(af_id, &line)?;
             }
-            if let Some(c) = $peer.allowas_in {
-                ios_family::add_line_f($tree, af_id, &format!("allowas-in {c}"))?;
-            }
-            if $peer.remove_private_as {
-                ios_family::add_line_f($tree, af_id, "remove-private-as")?;
-            }
-            if $peer.extended_nexthop {
-                ios_family::add_line_f($tree, af_id, "extended-nexthop-encoding")?;
-            }
-            if let Some(w) = $peer.weight {
-                ios_family::add_line_f($tree, af_id, &format!("weight {w}"))?;
-            }
+            e.opt(af_id, $peer.allowas_in, "allowas-in")?;
+            e.flags(
+                af_id,
+                &[
+                    ($peer.remove_private_as, "remove-private-as"),
+                    ($peer.extended_nexthop, "extended-nexthop-encoding"),
+                ],
+            )?;
+            e.opt(af_id, $peer.weight, "weight")?;
         }
     }};
 }
@@ -3012,97 +2548,63 @@ fn lower_xr_isis_interface_af(
     ldp_igp_sync: &mut bool,
     consumed: &mut ConsumedNodes,
 ) -> bool {
-    let mut all_ok = true;
-    for cid in tree.arena[af_id].children.iter() {
-        let Some(child) = tree.get(cid) else {
-            continue;
-        };
-        let line = child.text.trim();
-        let toks: Vec<&str> = line.split_whitespace().collect();
-        match toks.as_slice() {
-            ["metric", val] if val.parse::<u32>().is_ok() => {
-                if let Ok(m) = val.parse::<u32>() {
+    let all_ok =
+        ios_family::lower_children_with(tree, af_id, consumed, |cid, line, is_leaf, consumed| {
+            let toks: Vec<&str> = line.split_whitespace().collect();
+            match toks.as_slice() {
+                ["metric", val] => val.parse::<u32>().is_ok_and(|m| {
                     cfg.metric_l1 = Some(m);
                     cfg.metric_l2 = Some(m);
-                    consumed.mark(cid);
-                }
-            }
-            ["metric", val, "level", lvl] if val.parse::<u32>().is_ok() => {
-                if let Ok(m) = val.parse::<u32>() {
-                    match *lvl {
-                        "1" => {
-                            cfg.metric_l1 = Some(m);
-                            consumed.mark(cid);
-                        }
-                        "2" => {
-                            cfg.metric_l2 = Some(m);
-                            consumed.mark(cid);
-                        }
-                        _ => all_ok = false,
-                    }
-                }
-            }
-            ["prefix-sid", rest @ ..] => {
-                if lower_xr_isis_prefix_sid(rest, cfg) {
-                    consumed.mark(cid);
-                } else {
-                    all_ok = false;
-                }
-            }
-            ["fast-reroute", "per-prefix"] => {
-                cfg.frr_per_prefix = true;
-                if child.is_branch() {
-                    if lower_xr_isis_interface_frr_branch(tree, cid, cfg, consumed) {
-                        consumed.mark(cid);
+                    true
+                }),
+                ["metric", val, "level", lvl @ ("1" | "2")] => val.parse::<u32>().is_ok_and(|m| {
+                    if *lvl == "1" {
+                        cfg.metric_l1 = Some(m);
                     } else {
-                        all_ok = false;
+                        cfg.metric_l2 = Some(m);
                     }
-                } else {
-                    consumed.mark(cid);
+                    true
+                }),
+                ["prefix-sid", rest @ ..] => crate::mpls_codecs::parse_sr_prefix_sid_tokens(rest)
+                    .is_some_and(|sid| {
+                        cfg.prefix_sids.push(sid);
+                        true
+                    }),
+                ["fast-reroute", "per-prefix"] => {
+                    cfg.frr_per_prefix = true;
+                    is_leaf || lower_xr_isis_interface_frr_branch(tree, cid, cfg, consumed)
                 }
-            }
-            ["mpls", "ldp", "sync"] => {
-                *ldp_igp_sync = true;
-                consumed.mark(cid);
-            }
-            ["fast-reroute", "per-prefix", "ti-lfa"]
-            | ["fast-reroute", "per-prefix", "ti-lfa", "enable"] => {
-                cfg.frr_per_prefix = true;
-                cfg.frr_ti_lfa = true;
-                cfg.ti_lfa.get_or_insert_with(Default::default).enabled = true;
-                consumed.mark(cid);
-            }
-            [
-                "fast-reroute",
-                "per-prefix",
-                "tiebreaker",
-                kind_tok,
-                "index",
-                idx_s,
-            ] => {
-                if let Some(tb) = crate::mpls_codecs::parse_ti_lfa_tiebreaker(kind_tok, idx_s) {
-                    crate::mpls_codecs::record_isis_iface_tiebreaker(cfg, tb);
-                    consumed.mark(cid);
-                } else {
-                    all_ok = false;
+                ["mpls", "ldp", "sync"] => {
+                    *ldp_igp_sync = true;
+                    true
                 }
+                ["fast-reroute", "per-prefix", "ti-lfa"]
+                | ["fast-reroute", "per-prefix", "ti-lfa", "enable"] => {
+                    cfg.frr_per_prefix = true;
+                    cfg.frr_ti_lfa = true;
+                    cfg.ti_lfa.get_or_insert_with(Default::default).enabled = true;
+                    true
+                }
+                [
+                    "fast-reroute",
+                    "per-prefix",
+                    "tiebreaker",
+                    kind_tok,
+                    "index",
+                    idx_s,
+                ] => {
+                    crate::mpls_codecs::parse_ti_lfa_tiebreaker(kind_tok, idx_s).is_some_and(|tb| {
+                        crate::mpls_codecs::record_isis_iface_tiebreaker(cfg, tb);
+                        true
+                    })
+                }
+                _ => false,
             }
-            _ => all_ok = false,
-        }
-    }
+        });
     if all_ok {
         consumed.mark(af_id);
     }
     all_ok
-}
-
-fn lower_xr_isis_prefix_sid(rest: &[&str], cfg: &mut IsisInterfaceConfig) -> bool {
-    if let Some(sid) = crate::mpls_codecs::parse_sr_prefix_sid_tokens(rest) {
-        cfg.prefix_sids.push(sid);
-        true
-    } else {
-        false
-    }
 }
 
 fn lower_xr_isis_interface_frr_branch(
@@ -3111,29 +2613,22 @@ fn lower_xr_isis_interface_frr_branch(
     cfg: &mut IsisInterfaceConfig,
     consumed: &mut ConsumedNodes,
 ) -> bool {
-    let mut frr_ok = true;
-    for scid in tree.arena[cid].children.iter() {
-        let Some(sn) = tree.get(scid) else {
-            continue;
-        };
-        let stoks: Vec<&str> = sn.text.split_whitespace().collect();
+    ios_family::lower_children_with(tree, cid, consumed, |_, line, _, _| {
+        let stoks: Vec<&str> = line.split_whitespace().collect();
         match stoks.as_slice() {
             ["ti-lfa"] | ["ti-lfa", "enable"] => {
                 cfg.frr_ti_lfa = true;
-                consumed.mark(scid);
+                true
             }
             ["tiebreaker", kind_tok, "index", idx_s] => {
-                if let Some(tb) = crate::mpls_codecs::parse_ti_lfa_tiebreaker(kind_tok, idx_s) {
+                crate::mpls_codecs::parse_ti_lfa_tiebreaker(kind_tok, idx_s).is_some_and(|tb| {
                     crate::mpls_codecs::record_isis_iface_tiebreaker(cfg, tb);
-                    consumed.mark(scid);
-                } else {
-                    frr_ok = false;
-                }
+                    true
+                })
             }
-            _ => frr_ok = false,
+            _ => false,
         }
-    }
-    frr_ok
+    })
 }
 
 fn lower_xr_isis_interface(
@@ -3149,57 +2644,52 @@ fn lower_xr_isis_interface(
         .interfaces
         .entry(iface_name.clone())
         .or_insert_with(|| NeutralInterface::new(iface_name.clone()));
-    let tag_opt = if proc.tag.is_empty() {
-        None
-    } else {
-        Some(proc.tag.clone())
-    };
+    let tag_opt = (!proc.tag.is_empty()).then(|| proc.tag.clone());
     let cfg = iface
         .protocols_mut()
         .isis
         .get_or_insert_with(|| IsisInterfaceConfig::new(tag_opt));
 
-    let mut all_ok = true;
     let mut iface_ldp_sync = false;
-    for cid in tree.arena[iface_node_id].children.iter() {
-        let Some(child) = tree.get(cid) else {
-            continue;
-        };
-        let line = child.text.trim();
-        if line == "passive" {
-            cfg.passive = true;
-            proc.passive_interfaces.insert(iface_name.clone());
-            consumed.mark(cid);
-        } else if line == "point-to-point" {
-            cfg.network_type = Some(IsisNetworkType::PointToPoint);
-            consumed.mark(cid);
-        } else if line == "hello-padding disable" {
-            cfg.hello_padding_disable = true;
-            consumed.mark(cid);
-        } else if line == "bfd fast-detect ipv4" || line == "bfd fast-detect" {
-            cfg.bfd = Some(InterfaceBfdConfig {
-                enabled: true,
-                timers: None,
-                profile: None,
-            });
-            consumed.mark(cid);
-        } else if let Some(lvl_s) = line.strip_prefix("circuit-type ")
-            && let Some(lvl) = ios_family::parse_isis_level(lvl_s.trim())
-        {
-            cfg.level = Some(lvl);
-            consumed.mark(cid);
-        } else if line == "address-family ipv4 unicast" || line == "address-family ipv6 unicast" {
-            let mut ldp_sync = false;
-            if !lower_xr_isis_interface_af(tree, cid, cfg, &mut ldp_sync, consumed) {
-                all_ok = false;
+    let all_ok =
+        ios_family::lower_children_with(tree, iface_node_id, consumed, |cid, line, _, consumed| {
+            match line {
+                "passive" => {
+                    cfg.passive = true;
+                    proc.passive_interfaces.insert(iface_name.clone());
+                    true
+                }
+                "point-to-point" => {
+                    cfg.network_type = Some(IsisNetworkType::PointToPoint);
+                    true
+                }
+                "hello-padding disable" => {
+                    cfg.hello_padding_disable = true;
+                    true
+                }
+                "bfd fast-detect ipv4" | "bfd fast-detect" => {
+                    cfg.bfd = Some(InterfaceBfdConfig {
+                        enabled: true,
+                        timers: None,
+                        profile: None,
+                    });
+                    true
+                }
+                "address-family ipv4 unicast" | "address-family ipv6 unicast" => {
+                    let mut ldp_sync = false;
+                    let ok = lower_xr_isis_interface_af(tree, cid, cfg, &mut ldp_sync, consumed);
+                    iface_ldp_sync |= ldp_sync;
+                    ok
+                }
+                _ => line
+                    .strip_prefix("circuit-type ")
+                    .and_then(|s| ios_family::parse_isis_level(s.trim()))
+                    .is_some_and(|lvl| {
+                        cfg.level = Some(lvl);
+                        true
+                    }),
             }
-            if ldp_sync {
-                iface_ldp_sync = true;
-            }
-        } else {
-            all_ok = false;
-        }
-    }
+        });
     if iface_ldp_sync {
         iface.mpls_mut().ldp_igp_sync = true;
     }
@@ -3215,21 +2705,17 @@ fn lower_xr_isis_affinity_map(
     proc: &mut IsisProcess,
     consumed: &mut ConsumedNodes,
 ) -> bool {
-    let mut all_ok = true;
-    for cid in tree.arena[map_id].children.iter() {
-        let Some(child) = tree.get(cid) else {
-            continue;
-        };
-        let toks: Vec<&str> = child.text.split_whitespace().collect();
+    let all_ok = ios_family::lower_children_with(tree, map_id, consumed, |_, line, _, _| {
+        let toks: Vec<&str> = line.split_whitespace().collect();
         if let ["name", name, "bit-position", bit_s] = toks.as_slice()
             && let Ok(bit) = bit_s.parse::<u8>()
         {
             proc.affinity_map.insert((*name).to_string(), bit);
-            consumed.mark(cid);
+            true
         } else {
-            all_ok = false;
+            false
         }
-    }
+    });
     if all_ok {
         consumed.mark(map_id);
     }
@@ -3250,59 +2736,42 @@ fn lower_xr_isis_flex_algo(
             id: algo_id,
             ..IsisFlexAlgo::default()
         });
-    let mut all_ok = true;
-    for cid in tree.arena[fa_id].children.iter() {
-        let Some(child) = tree.get(cid) else {
-            continue;
-        };
-        let toks: Vec<&str> = child.text.split_whitespace().collect();
+    let all_ok = ios_family::lower_children_with(tree, fa_id, consumed, |_, line, _, _| {
+        let toks: Vec<&str> = line.split_whitespace().collect();
         match toks.as_slice() {
             ["metric-type", mt] => {
                 fa.metric_type = Some((*mt).to_string());
-                consumed.mark(cid);
+                true
             }
-            ["priority", prio_s] => {
-                if let Ok(p) = prio_s.parse::<u8>() {
-                    fa.priority = Some(p);
-                    consumed.mark(cid);
-                } else {
-                    all_ok = false;
-                }
-            }
+            ["priority", prio_s] => prio_s.parse::<u8>().is_ok_and(|p| {
+                fa.priority = Some(p);
+                true
+            }),
             ["advertise-definition"] => {
                 fa.advertise_definition = true;
-                consumed.mark(cid);
+                true
             }
-            ["affinity", "exclude-any", names @ ..] if !names.is_empty() => {
+            [
+                "affinity",
+                kind @ ("exclude-any" | "include-any" | "include-all"),
+                names @ ..,
+            ] if !names.is_empty() => {
+                let dst = match *kind {
+                    "exclude-any" => &mut fa.affinity_exclude_any,
+                    "include-any" => &mut fa.affinity_include_any,
+                    _ => &mut fa.affinity_include_all,
+                };
                 for &n in names {
                     let s = n.to_string();
-                    if !fa.affinity_exclude_any.contains(&s) {
-                        fa.affinity_exclude_any.push(s);
+                    if !dst.contains(&s) {
+                        dst.push(s);
                     }
                 }
-                consumed.mark(cid);
+                true
             }
-            ["affinity", "include-any", names @ ..] if !names.is_empty() => {
-                for &n in names {
-                    let s = n.to_string();
-                    if !fa.affinity_include_any.contains(&s) {
-                        fa.affinity_include_any.push(s);
-                    }
-                }
-                consumed.mark(cid);
-            }
-            ["affinity", "include-all", names @ ..] if !names.is_empty() => {
-                for &n in names {
-                    let s = n.to_string();
-                    if !fa.affinity_include_all.contains(&s) {
-                        fa.affinity_include_all.push(s);
-                    }
-                }
-                consumed.mark(cid);
-            }
-            _ => all_ok = false,
+            _ => false,
         }
-    }
+    });
     proc.flex_algos.insert(algo_id, fa);
     if all_ok {
         consumed.mark(fa_id);
@@ -3409,26 +2878,26 @@ fn emit_xr_isis_interface(
     iface_name: &str,
     cfg: &IsisInterfaceConfig,
 ) -> Result<(), RenderError> {
-    let iface_id = ios_family::add_line_f(tree, proc_id, &format!("interface {iface_name}"))?;
-    if cfg.passive {
-        ios_family::add_line_f(tree, iface_id, "passive")?;
-    }
-    if let Some(lvl) = cfg.level {
-        ios_family::add_line_f(
-            tree,
-            iface_id,
-            &format!("circuit-type {}", ios_family::format_isis_level(lvl, true)),
-        )?;
-    }
-    if cfg.network_type == Some(IsisNetworkType::PointToPoint) {
-        tree.add_child(iface_id, "point-to-point", false, false)?;
-    }
-    if cfg.hello_padding_disable {
-        tree.add_child(iface_id, "hello-padding disable", false, false)?;
-    }
-    if cfg.bfd.as_ref().is_some_and(|b| b.enabled) {
-        tree.add_child(iface_id, "bfd fast-detect ipv4", false, false)?;
-    }
+    let mut e = ios_family::Emitter::new(tree, false);
+    let iface_id = e.line(proc_id, &format!("interface {iface_name}"))?;
+    e.flag(iface_id, cfg.passive, "passive")?;
+    e.opt_fmt(iface_id, cfg.level, |lvl| {
+        format!("circuit-type {}", ios_family::format_isis_level(lvl, true))
+    })?;
+    e.flags(
+        iface_id,
+        &[
+            (
+                cfg.network_type == Some(IsisNetworkType::PointToPoint),
+                "point-to-point",
+            ),
+            (cfg.hello_padding_disable, "hello-padding disable"),
+            (
+                cfg.bfd.as_ref().is_some_and(|b| b.enabled),
+                "bfd fast-detect ipv4",
+            ),
+        ],
+    )?;
     let has_af = cfg.metric_l1.is_some()
         || cfg.metric_l2.is_some()
         || !cfg.prefix_sids.is_empty()
@@ -3436,7 +2905,7 @@ fn emit_xr_isis_interface(
         || cfg.frr_ti_lfa
         || cfg.frr_tiebreaker_node_protecting.is_some();
     if has_af {
-        emit_xr_isis_interface_af(tree, iface_id, cfg)?;
+        emit_xr_isis_interface_af(e.tree, iface_id, cfg)?;
     }
     Ok(())
 }
@@ -3446,17 +2915,23 @@ fn emit_xr_isis_interface_af(
     iface_id: NodeId,
     cfg: &IsisInterfaceConfig,
 ) -> Result<(), RenderError> {
-    let af_id = tree.add_child(iface_id, "address-family ipv4 unicast", false, false)?;
+    let mut e = ios_family::Emitter::new(tree, false);
+    let af_id = e.line(iface_id, "address-family ipv4 unicast")?;
     for sid in &cfg.prefix_sids {
-        let line = crate::mpls_codecs::format_xr_prefix_sid(sid);
-        ios_family::add_line_f(tree, af_id, &line)?;
+        e.line(af_id, &crate::mpls_codecs::format_xr_prefix_sid(sid))?;
     }
-    if cfg.frr_per_prefix || cfg.frr_ti_lfa || cfg.frr_tiebreaker_node_protecting.is_some() {
-        tree.add_child(af_id, "fast-reroute per-prefix", false, false)?;
-    }
-    if cfg.frr_ti_lfa {
-        tree.add_child(af_id, "fast-reroute per-prefix ti-lfa", false, false)?;
-    }
+    e.flags(
+        af_id,
+        &[
+            (
+                cfg.frr_per_prefix
+                    || cfg.frr_ti_lfa
+                    || cfg.frr_tiebreaker_node_protecting.is_some(),
+                "fast-reroute per-prefix",
+            ),
+            (cfg.frr_ti_lfa, "fast-reroute per-prefix ti-lfa"),
+        ],
+    )?;
     if let Some(tl) = &cfg.ti_lfa
         && !tl.tiebreakers.is_empty()
     {
@@ -3467,30 +2942,25 @@ fn emit_xr_isis_interface_af(
                 hier_config_ir::TiLfaTiebreakerKind::LowestBackupMetric => "lowest-backup-metric",
                 hier_config_ir::TiLfaTiebreakerKind::LinecardDisjoint => "linecard-disjoint",
             };
-            ios_family::add_line_f(
-                tree,
+            e.line(
                 af_id,
                 &format!("fast-reroute per-prefix tiebreaker {k} index {}", tb.index),
             )?;
         }
-    } else if let Some(tb) = cfg.frr_tiebreaker_node_protecting {
-        ios_family::add_line_f(
-            tree,
+    } else {
+        e.opt(
             af_id,
-            &format!("fast-reroute per-prefix tiebreaker node-protecting index {tb}"),
+            cfg.frr_tiebreaker_node_protecting,
+            "fast-reroute per-prefix tiebreaker node-protecting index",
         )?;
     }
     match (cfg.metric_l1, cfg.metric_l2) {
         (Some(m1), Some(m2)) if m1 == m2 => {
-            ios_family::add_line_f(tree, af_id, &format!("metric {m1}"))?;
+            e.line(af_id, &format!("metric {m1}"))?;
         }
         (m1, m2) => {
-            if let Some(m) = m1 {
-                ios_family::add_line_f(tree, af_id, &format!("metric {m} level 1"))?;
-            }
-            if let Some(m) = m2 {
-                ios_family::add_line_f(tree, af_id, &format!("metric {m} level 2"))?;
-            }
+            e.opt_fmt(af_id, m1, |m| format!("metric {m} level 1"))?;
+            e.opt_fmt(af_id, m2, |m| format!("metric {m} level 2"))?;
         }
     }
     Ok(())
@@ -3502,15 +2972,15 @@ fn emit_xr_isis_processes(
     interfaces: &BTreeMap<String, NeutralInterface>,
 ) -> Result<(), RenderError> {
     for proc in processes {
+        let mut e = ios_family::Emitter::new(tree, false);
         let header = if proc.tag.is_empty() {
             "router isis".to_string()
         } else {
             format!("router isis {}", proc.tag)
         };
-        let proc_id = ios_family::add_line_f(tree, tree.root, &header)?;
+        let proc_id = e.line(e.tree.root, &header)?;
         if proc.level != IsisLevel::Level1_2 {
-            ios_family::add_line_f(
-                tree,
+            e.line(
                 proc_id,
                 &format!(
                     "is-type {}",
@@ -3518,33 +2988,29 @@ fn emit_xr_isis_processes(
                 ),
             )?;
         }
-        if let Some(net) = &proc.net_address {
-            ios_family::add_line_f(tree, proc_id, &format!("net {}", net.raw))?;
-        }
-        if proc.distribute_link_state {
-            tree.add_child(proc_id, "distribute link-state", false, false)?;
-        }
-        if let Some(nsf) = &proc.nsf_mode {
-            ios_family::add_line_f(tree, proc_id, &format!("nsf {nsf}"))?;
-        }
-        if proc.log_adjacency_changes {
-            tree.add_child(proc_id, "log adjacency changes", false, false)?;
-        }
+        e.opt_str(
+            proc_id,
+            proc.net_address.as_ref().map(|n| n.raw.as_str()),
+            "net",
+        )?;
+        e.flag(proc_id, proc.distribute_link_state, "distribute link-state")?;
+        e.opt_str(proc_id, proc.nsf_mode.as_deref(), "nsf")?;
+        e.flag(proc_id, proc.log_adjacency_changes, "log adjacency changes")?;
         if !proc.affinity_map.is_empty() {
-            let am_id = tree.add_child(proc_id, "affinity-map", false, false)?;
+            let am_id = e.line(proc_id, "affinity-map")?;
             for (name, bit) in &proc.affinity_map {
-                ios_family::add_line_f(tree, am_id, &format!("name {name} bit-position {bit}"))?;
+                e.line(am_id, &format!("name {name} bit-position {bit}"))?;
             }
         }
         for fa in proc.flex_algos.values() {
-            emit_xr_isis_flex_algo(tree, proc_id, fa)?;
+            emit_xr_isis_flex_algo(e.tree, proc_id, fa)?;
         }
-        emit_xr_isis_af(tree, proc_id, proc)?;
+        emit_xr_isis_af(e.tree, proc_id, proc)?;
         for (iface_name, iface) in interfaces {
             if let Some(cfg) = iface.isis()
                 && proc.matches_interface_tag(cfg.process_tag.as_deref())
             {
-                emit_xr_isis_interface(tree, proc_id, iface_name, cfg)?;
+                emit_xr_isis_interface(e.tree, proc_id, iface_name, cfg)?;
             }
         }
     }
@@ -3556,27 +3022,19 @@ fn emit_xr_isis_flex_algo(
     proc_id: NodeId,
     fa: &IsisFlexAlgo,
 ) -> Result<(), RenderError> {
-    let fa_id = ios_family::add_line_f(tree, proc_id, &format!("flex-algo {}", fa.id))?;
-    if let Some(mt) = &fa.metric_type {
-        ios_family::add_line_f(tree, fa_id, &format!("metric-type {mt}"))?;
-    }
-    if let Some(prio) = fa.priority {
-        ios_family::add_line_f(tree, fa_id, &format!("priority {prio}"))?;
-    }
-    if fa.advertise_definition {
-        tree.add_child(fa_id, "advertise-definition", false, false)?;
-    }
-    if !fa.affinity_exclude_any.is_empty() {
-        let joined = fa.affinity_exclude_any.join(" ");
-        ios_family::add_line_f(tree, fa_id, &format!("affinity exclude-any {joined}"))?;
-    }
-    if !fa.affinity_include_any.is_empty() {
-        let joined = fa.affinity_include_any.join(" ");
-        ios_family::add_line_f(tree, fa_id, &format!("affinity include-any {joined}"))?;
-    }
-    if !fa.affinity_include_all.is_empty() {
-        let joined = fa.affinity_include_all.join(" ");
-        ios_family::add_line_f(tree, fa_id, &format!("affinity include-all {joined}"))?;
+    let mut e = ios_family::Emitter::new(tree, false);
+    let fa_id = e.line(proc_id, &format!("flex-algo {}", fa.id))?;
+    e.opt_str(fa_id, fa.metric_type.as_deref(), "metric-type")?;
+    e.opt(fa_id, fa.priority, "priority")?;
+    e.flag(fa_id, fa.advertise_definition, "advertise-definition")?;
+    for (list, kw) in [
+        (&fa.affinity_exclude_any, "exclude-any"),
+        (&fa.affinity_include_any, "include-any"),
+        (&fa.affinity_include_all, "include-all"),
+    ] {
+        if !list.is_empty() {
+            e.line(fa_id, &format!("affinity {kw} {}", list.join(" ")))?;
+        }
     }
     Ok(())
 }
@@ -3595,38 +3053,32 @@ fn emit_xr_isis_af(
     if !has_af {
         return Ok(());
     }
-    let af_id = tree.add_child(proc_id, "address-family ipv4 unicast", false, false)?;
-    if let Some(srgb) = proc.srgb {
-        ios_family::add_line_f(
-            tree,
-            af_id,
-            &format!("segment-routing global-block {} {}", srgb.start, srgb.end),
-        )?;
-    }
-    if let Some(ms) = proc.explicit_metric_style {
-        let ms_s = match ms {
+    let mut e = ios_family::Emitter::new(tree, false);
+    let af_id = e.line(proc_id, "address-family ipv4 unicast")?;
+    e.opt_fmt(af_id, proc.srgb, |s| {
+        format!("segment-routing global-block {} {}", s.start, s.end)
+    })?;
+    e.opt_fmt(af_id, proc.explicit_metric_style, |ms| {
+        let s = match ms {
             IsisMetricStyle::Wide => "wide",
             IsisMetricStyle::Narrow => "narrow",
             IsisMetricStyle::Transition => "transition",
         };
-        ios_family::add_line_f(tree, af_id, &format!("metric-style {ms_s}"))?;
-    }
-    if proc.microloop_avoidance_sr {
-        tree.add_child(af_id, "microloop avoidance segment-routing", false, false)?;
-    }
-    if proc.sr_mpls_enabled {
-        tree.add_child(af_id, "segment-routing mpls", false, false)?;
-    }
-    if proc.sr_mpls_prefer {
-        tree.add_child(af_id, "segment-routing mpls sr-prefer", false, false)?;
-    }
-    if proc.redistribute_connected {
-        tree.add_child(af_id, "redistribute connected", false, false)?;
-    }
-    if proc.redistribute_static {
-        tree.add_child(af_id, "redistribute static", false, false)?;
-    }
-    Ok(())
+        format!("metric-style {s}")
+    })?;
+    e.flags(
+        af_id,
+        &[
+            (
+                proc.microloop_avoidance_sr,
+                "microloop avoidance segment-routing",
+            ),
+            (proc.sr_mpls_enabled, "segment-routing mpls"),
+            (proc.sr_mpls_prefer, "segment-routing mpls sr-prefer"),
+            (proc.redistribute_connected, "redistribute connected"),
+            (proc.redistribute_static, "redistribute static"),
+        ],
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -3659,6 +3111,13 @@ fn lower_xr_ospf(
             && !vrf_s.trim().contains(char::is_whitespace)
         {
             let vrf_name = vrf_s.trim();
+            ios_family::push_ref(
+                &mut Vec::new(),
+                StructureKind::Vrf,
+                vrf_name,
+                format!("router ospf {process_id} vrf"),
+                line,
+            );
             let mut vproc = OspfProcess::new(process_id);
             vproc.vrf = vrf_name.to_string();
             vproc.router_id_selection = RouterIdSelectionOrder::LowestLoopbackIndex;
@@ -3747,7 +3206,7 @@ fn lower_xr_ospf_child(
 
 fn lower_xr_ospf_redistribute(
     rest: &str,
-    _full_line: &str,
+    full_line: &str,
     proc: &mut OspfProcess,
     _model: &mut NeutralConfig,
 ) -> bool {
@@ -3802,6 +3261,13 @@ fn lower_xr_ospf_redistribute(
                     return false;
                 };
                 policy.route_map = Some(rp.to_string());
+                ios_family::push_ref(
+                    &mut Vec::new(),
+                    StructureKind::RoutePolicy,
+                    rp,
+                    format!("router ospf {} redistribute {src_tok}", proc.process_id),
+                    full_line,
+                );
                 idx += 2;
             }
             _ => return false,
@@ -4088,37 +3554,34 @@ fn emit_xr_ospf_body(
     model: &NeutralConfig,
 ) -> Result<(), RenderError> {
     let adv = proc.advanced.as_deref();
-    if let Some(rid) = proc.router_id {
-        ios_family::add_line_f(tree, parent_id, &format!("router-id {rid}"))?;
-    }
-    if proc.passive_interface_default {
-        tree.add_child(parent_id, "passive enable", false, false)?;
-    }
+    let mut e = ios_family::Emitter::new(tree, false);
+    e.opt(parent_id, proc.router_id, "router-id")?;
+    e.flag(parent_id, proc.passive_interface_default, "passive enable")?;
     if let Some(def) = adv.and_then(|a| a.default_information_originate.as_ref()) {
-        emit_xr_ospf_default_originate(tree, parent_id, def)?;
+        emit_xr_ospf_default_originate(e.tree, parent_id, def)?;
     }
-    if proc.redistribute_connected {
-        let line = adv
-            .and_then(|a| {
-                a.redistribute_policies
-                    .get(&OspfRedistributeSource::Connected)
-            })
-            .and_then(|p| p.route_map.as_ref())
-            .map_or_else(
-                || "redistribute connected".to_string(),
-                |rp| format!("redistribute connected route-policy {rp}"),
-            );
-        ios_family::add_line_f(tree, parent_id, &line)?;
-    }
-    if proc.redistribute_static {
-        let line = adv
-            .and_then(|a| a.redistribute_policies.get(&OspfRedistributeSource::Static))
-            .and_then(|p| p.route_map.as_ref())
-            .map_or_else(
-                || "redistribute static".to_string(),
-                |rp| format!("redistribute static route-policy {rp}"),
-            );
-        ios_family::add_line_f(tree, parent_id, &line)?;
+    for (enabled, src, kw) in [
+        (
+            proc.redistribute_connected,
+            OspfRedistributeSource::Connected,
+            "connected",
+        ),
+        (
+            proc.redistribute_static,
+            OspfRedistributeSource::Static,
+            "static",
+        ),
+    ] {
+        if enabled {
+            let line = adv
+                .and_then(|a| a.redistribute_policies.get(&src))
+                .and_then(|p| p.route_map.as_ref())
+                .map_or_else(
+                    || format!("redistribute {kw}"),
+                    |rp| format!("redistribute {kw} route-policy {rp}"),
+                );
+            e.line(parent_id, &line)?;
+        }
     }
     if let Some(bgp_pol) =
         adv.and_then(|a| a.redistribute_policies.get(&OspfRedistributeSource::Bgp))
@@ -4135,15 +3598,15 @@ fn emit_xr_ospf_body(
             || format!("redistribute bgp {bgp_asn}"),
             |rp| format!("redistribute bgp {bgp_asn} route-policy {rp}"),
         );
-        ios_family::add_line_f(tree, parent_id, &line)?;
+        e.line(parent_id, &line)?;
     }
     let mut area_ids: BTreeSet<u32> = proc.areas.keys().copied().collect();
-    for &aid in proc.interface_areas.values() {
-        area_ids.insert(aid);
-    }
+    area_ids.extend(proc.interface_areas.values().copied());
     for area_id in area_ids {
-        let area_s = format_ospf_area_dotted(area_id);
-        let area_node = ios_family::add_line_f(tree, parent_id, &format!("area {area_s}"))?;
+        let area_node = e.line(
+            parent_id,
+            &format!("area {}", format_ospf_area_dotted(area_id)),
+        )?;
         if let Some(area) = proc.areas.get(&area_id) {
             let ty = adv.map_or(
                 if area.stub {
@@ -4158,22 +3621,22 @@ fn emit_xr_ospf_body(
             match ty {
                 OspfAreaType::Normal => {}
                 OspfAreaType::Stub => {
-                    ios_family::add_line_f(tree, area_node, "stub")?;
+                    e.line(area_node, "stub")?;
                 }
                 OspfAreaType::TotallyStubby => {
-                    tree.add_child(area_node, "stub no-summary", false, false)?;
+                    e.line(area_node, "stub no-summary")?;
                 }
                 OspfAreaType::Nssa => {
-                    ios_family::add_line_f(tree, area_node, "nssa")?;
+                    e.line(area_node, "nssa")?;
                 }
                 OspfAreaType::TotallyNssa => {
-                    tree.add_child(area_node, "nssa no-summary", false, false)?;
+                    e.line(area_node, "nssa no-summary")?;
                 }
             }
         }
         for (ifname, &if_area) in &proc.interface_areas {
             if if_area == area_id {
-                emit_xr_ospf_interface_stanza(tree, area_node, ifname, proc, adv)?;
+                emit_xr_ospf_interface_stanza(e.tree, area_node, ifname, proc, adv)?;
             }
         }
     }
@@ -4187,40 +3650,48 @@ fn emit_xr_ospf_interface_stanza(
     proc: &OspfProcess,
     adv: Option<&OspfAdvancedConfig>,
 ) -> Result<(), RenderError> {
-    let if_node = ios_family::add_line_f(tree, area_node, &format!("interface {ifname}"))?;
-    if let Some(&cost) = proc.interface_costs.get(ifname) {
-        ios_family::add_line_f(tree, if_node, &format!("cost {cost}"))?;
-    }
-    if let Some(&(fb_cost, thresh_opt)) = adv.and_then(|a| a.ospf_cost_fallback.get(ifname)) {
-        let line = match thresh_opt {
+    let mut e = ios_family::Emitter::new(tree, false);
+    let if_node = e.line(area_node, &format!("interface {ifname}"))?;
+    e.opt(if_node, proc.interface_costs.get(ifname).copied(), "cost")?;
+    e.opt_fmt(
+        if_node,
+        adv.and_then(|a| a.ospf_cost_fallback.get(ifname)).copied(),
+        |(fb_cost, thresh_opt)| match thresh_opt {
             Some(bw) => format!("cost-fallback {fb_cost} threshold-bandwidth {bw}"),
             None => format!("cost-fallback {fb_cost}"),
-        };
-        ios_family::add_line_f(tree, if_node, &line)?;
-    }
-    if proc.passive_interfaces.contains(ifname) {
-        tree.add_child(if_node, "passive enable", false, false)?;
-    } else if proc.active_interfaces.contains(ifname) {
-        tree.add_child(if_node, "passive disable", false, false)?;
-    }
-    if let Some(&nt) = adv.and_then(|a| a.ospf_network_type.get(ifname)) {
-        match nt {
-            OspfNetworkType::PointToPoint => {
-                tree.add_child(if_node, "network point-to-point", false, false)?;
-            }
-            OspfNetworkType::Broadcast => {
-                tree.add_child(if_node, "network broadcast", false, false)?;
-            }
-            OspfNetworkType::Loopback => {}
-        }
-    }
-    if adv.is_some_and(|a| a.ospf_mtu_ignore.contains(ifname)) {
-        tree.add_child(if_node, "mtu-ignore enable", false, false)?;
-    }
-    if adv.is_some_and(|a| a.bfd_interfaces.get(ifname).is_some_and(|b| b.enabled)) {
-        tree.add_child(if_node, "bfd fast-detect", false, false)?;
-    }
-    Ok(())
+        },
+    )?;
+    e.flags(
+        if_node,
+        &[
+            (proc.passive_interfaces.contains(ifname), "passive enable"),
+            (
+                !proc.passive_interfaces.contains(ifname)
+                    && proc.active_interfaces.contains(ifname),
+                "passive disable",
+            ),
+            (
+                adv.is_some_and(|a| {
+                    a.ospf_network_type.get(ifname) == Some(&OspfNetworkType::PointToPoint)
+                }),
+                "network point-to-point",
+            ),
+            (
+                adv.is_some_and(|a| {
+                    a.ospf_network_type.get(ifname) == Some(&OspfNetworkType::Broadcast)
+                }),
+                "network broadcast",
+            ),
+            (
+                adv.is_some_and(|a| a.ospf_mtu_ignore.contains(ifname)),
+                "mtu-ignore enable",
+            ),
+            (
+                adv.is_some_and(|a| a.bfd_interfaces.get(ifname).is_some_and(|b| b.enabled)),
+                "bfd fast-detect",
+            ),
+        ],
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -4252,8 +3723,6 @@ fn lower_xr_class_map(
     };
 
     let mut clauses = Vec::new();
-    #[allow(clippy::collection_is_never_read)]
-    let mut pending_refs = Vec::new();
     let mut child_ids = Vec::new();
     let mut all_modeled = true;
 
@@ -4266,17 +3735,12 @@ fn lower_xr_class_map(
             child_ids.push(cid);
             continue;
         }
-        if let Some((clause, opt_ref)) = parse_xr_qos_match_clause(line, class_name) {
+        if let Some((clause, _opt_ref)) = parse_xr_qos_match_clause(line, class_name) {
             clauses.push(clause);
-            if let Some(r) = opt_ref {
-                pending_refs.push(r);
-            }
             child_ids.push(cid);
         } else {
             all_modeled = false;
-            if let Some(opt_ref) = extract_xr_class_map_acl_ref_fallback(line, class_name) {
-                pending_refs.push(opt_ref);
-            }
+            let _ = extract_xr_class_map_acl_ref_fallback(line, class_name);
         }
     }
 
@@ -4394,18 +3858,9 @@ fn extract_xr_class_map_acl_ref_fallback(line: &str, class_name: &str) -> Option
         .unwrap_or(after_match)
         .trim();
     let acl_rest = inner.strip_prefix("access-group ")?;
-    let acl_toks: Vec<&str> = acl_rest.split_whitespace().collect();
-    match acl_toks.as_slice() {
-        ["ipv4", acl_name] | [acl_name] => Some(StructureRef {
-            target: StructureId::new(StructureKind::Ipv4Acl, *acl_name),
-            context: format!("class-map {class_name}"),
-            line_text: Some(line.to_string()),
-        }),
-        ["ipv6", acl_name] => Some(StructureRef {
-            target: StructureId::new(StructureKind::Ipv6Acl, *acl_name),
-            context: format!("class-map {class_name}"),
-            line_text: Some(line.to_string()),
-        }),
-        _ => None,
+    let (_, mut opt_ref) = parse_xr_qos_access_group(acl_rest, class_name, false, "match")?;
+    if let Some(r) = &mut opt_ref {
+        r.line_text = Some(line.to_string());
     }
+    opt_ref
 }

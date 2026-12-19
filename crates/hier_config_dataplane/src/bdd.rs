@@ -796,13 +796,24 @@ impl BddArena {
         preferences: &[BddId],
         total_vars: u16,
     ) -> Result<(BddId, usize), BddLimitError> {
+        self.apply_ordered_preferences_until(bdd, preferences, |arena, cur| {
+            total_vars > 0 && arena.is_singleton(cur, total_vars)
+        })
+    }
+
+    pub(crate) fn apply_ordered_preferences_until(
+        &mut self,
+        bdd: BddId,
+        preferences: &[BddId],
+        mut is_done: impl FnMut(&Self, BddId) -> bool,
+    ) -> Result<(BddId, usize), BddLimitError> {
         if bdd.is_false() {
             return Ok((BddId::FALSE, 0));
         }
         let mut current = bdd;
         let mut evaluated = 0usize;
         for &pref in preferences {
-            if total_vars > 0 && self.is_singleton(current, total_vars) {
+            if is_done(self, current) {
                 break;
             }
             evaluated += 1;

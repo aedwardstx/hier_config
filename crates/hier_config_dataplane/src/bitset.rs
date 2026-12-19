@@ -333,20 +333,38 @@ impl HybridBitSet {
         })
     }
 
-    /// Returns `self & other`.
-    #[must_use]
-    pub fn and(&self, other: &Self) -> Self {
-        let mut out = Vec::new();
-        let mut i = 0usize;
-        let mut j = 0usize;
+    fn merge_chunks(
+        &self,
+        other: &Self,
+        keep_left: bool,
+        keep_right: bool,
+        combine: impl Fn(&Chunk, &Chunk) -> Option<Chunk>,
+    ) -> Self {
+        let cap = if keep_left || keep_right {
+            self.chunks.len().max(other.chunks.len())
+        } else {
+            0
+        };
+        let mut out = Vec::with_capacity(cap);
+        let (mut i, mut j) = (0usize, 0usize);
         while i < self.chunks.len() && j < other.chunks.len() {
             let (ka, ca) = &self.chunks[i];
             let (kb, cb) = &other.chunks[j];
             match ka.cmp(kb) {
-                Ordering::Less => i += 1,
-                Ordering::Greater => j += 1,
+                Ordering::Less => {
+                    if keep_left {
+                        out.push((*ka, ca.clone()));
+                    }
+                    i += 1;
+                }
+                Ordering::Greater => {
+                    if keep_right {
+                        out.push((*kb, cb.clone()));
+                    }
+                    j += 1;
+                }
                 Ordering::Equal => {
-                    if let Some(c) = chunk_and(ca, cb) {
+                    if let Some(c) = combine(ca, cb) {
                         out.push((*ka, c));
                     }
                     i += 1;
@@ -354,74 +372,31 @@ impl HybridBitSet {
                 }
             }
         }
+        if keep_left {
+            out.extend_from_slice(&self.chunks[i..]);
+        }
+        if keep_right {
+            out.extend_from_slice(&other.chunks[j..]);
+        }
         Self { chunks: out }
+    }
+
+    /// Returns `self & other`.
+    #[must_use]
+    pub fn and(&self, other: &Self) -> Self {
+        self.merge_chunks(other, false, false, chunk_and)
     }
 
     /// Returns `self | other`.
     #[must_use]
     pub fn or(&self, other: &Self) -> Self {
-        let mut out = Vec::with_capacity(self.chunks.len().max(other.chunks.len()));
-        let mut i = 0usize;
-        let mut j = 0usize;
-        while i < self.chunks.len() && j < other.chunks.len() {
-            let (ka, ca) = &self.chunks[i];
-            let (kb, cb) = &other.chunks[j];
-            match ka.cmp(kb) {
-                Ordering::Less => {
-                    out.push((*ka, ca.clone()));
-                    i += 1;
-                }
-                Ordering::Greater => {
-                    out.push((*kb, cb.clone()));
-                    j += 1;
-                }
-                Ordering::Equal => {
-                    out.push((*ka, chunk_or(ca, cb)));
-                    i += 1;
-                    j += 1;
-                }
-            }
-        }
-        while i < self.chunks.len() {
-            out.push(self.chunks[i].clone());
-            i += 1;
-        }
-        while j < other.chunks.len() {
-            out.push(other.chunks[j].clone());
-            j += 1;
-        }
-        Self { chunks: out }
+        self.merge_chunks(other, true, true, |a, b| Some(chunk_or(a, b)))
     }
 
     /// Returns `self & !other`.
     #[must_use]
     pub fn diff(&self, other: &Self) -> Self {
-        let mut out = Vec::with_capacity(self.chunks.len());
-        let mut i = 0usize;
-        let mut j = 0usize;
-        while i < self.chunks.len() && j < other.chunks.len() {
-            let (ka, ca) = &self.chunks[i];
-            let (kb, cb) = &other.chunks[j];
-            match ka.cmp(kb) {
-                Ordering::Less => {
-                    out.push((*ka, ca.clone()));
-                    i += 1;
-                }
-                Ordering::Greater => j += 1,
-                Ordering::Equal => {
-                    if let Some(c) = chunk_diff(ca, cb) {
-                        out.push((*ka, c));
-                    }
-                    i += 1;
-                    j += 1;
-                }
-            }
-        }
-        while i < self.chunks.len() {
-            out.push(self.chunks[i].clone());
-            i += 1;
-        }
-        Self { chunks: out }
+        self.merge_chunks(other, true, false, chunk_diff)
     }
 
     /// In-place `self |= other`.

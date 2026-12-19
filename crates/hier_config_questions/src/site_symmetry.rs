@@ -22,7 +22,7 @@ use hier_config_ir::{
 use hier_config_topology::NetworkSnapshot;
 use serde::{Deserialize, Serialize};
 
-use crate::answer::{AnswerTable, AnswerValue};
+use crate::answer::AnswerTable;
 
 /// Standard FNV-1a 128-bit offset basis.
 const FNV1A_128_OFFSET_BASIS: u128 = 0x6c62_272e_07bb_0142_62b8_2175_6295_c58d;
@@ -145,20 +145,16 @@ impl SiteSymmetryReport {
                 let nearest = sf.map(|s| s.nearest_cohort.clone());
                 let similarity =
                     sf.map_or_else(|| "1.0000".to_string(), |s| format!("{:.4}", s.similarity));
-                let missing = sf.map_or_else(Vec::new, |s| {
-                    s.missing_features
+                let missing = crate::dsl::str_list(
+                    sf.map_or(&[][..], |s| s.missing_features.as_slice())
                         .iter()
-                        .cloned()
-                        .map(AnswerValue::String)
-                        .collect()
-                });
-                let extra = sf.map_or_else(Vec::new, |s| {
-                    s.extra_features
+                        .cloned(),
+                );
+                let extra = crate::dsl::str_list(
+                    sf.map_or(&[][..], |s| s.extra_features.as_slice())
                         .iter()
-                        .cloned()
-                        .map(AnswerValue::String)
-                        .collect()
-                });
+                        .cloned(),
+                );
                 rows.push(answer_row! {
                     "site" => site.as_str(),
                     "cohort_id" => cohort.cohort_id.as_str(),
@@ -168,8 +164,8 @@ impl SiteSymmetryReport {
                     "fingerprint" => cohort.fingerprint_hex.as_str(),
                     "is_snowflake" => cohort.is_snowflake,
                     "nearest_cohort" => nearest, "similarity" => similarity,
-                    "missing_features" => AnswerValue::List(missing),
-                    "extra_features" => AnswerValue::List(extra),
+                    "missing_features" => missing,
+                    "extra_features" => extra,
                 });
             }
         }
@@ -808,16 +804,60 @@ const fn bgp_peer_role(local_as: u32, remote_as: Option<u32>) -> &'static str {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn record_bgp_peer_features(
+    features: &mut BTreeMap<String, usize>,
+    scope: &str,
+    suffix: &str,
+    role: &str,
+    import_policy: Option<&str>,
+    export_policy: Option<&str>,
+    import_chain: &[String],
+    export_chain: &[String],
+    rr_client: bool,
+    nhs: bool,
+    default_orig: bool,
+) {
+    inc(features, format!("bgp.{scope}_role:{suffix}:{role}"));
+    for pol in import_policy
+        .into_iter()
+        .chain(import_chain.iter().map(String::as_str))
+    {
+        inc(features, format!("bgp.{scope}_import:{suffix}:{pol}"));
+    }
+    for pol in export_policy
+        .into_iter()
+        .chain(export_chain.iter().map(String::as_str))
+    {
+        inc(features, format!("bgp.{scope}_export:{suffix}:{pol}"));
+    }
+    inc_if(
+        features,
+        rr_client,
+        format!("bgp.{scope}_rr_client:{suffix}"),
+    );
+    inc_if(features, nhs, format!("bgp.{scope}_nhs:{suffix}"));
+    inc_if(
+        features,
+        default_orig,
+        format!("bgp.{scope}_default_originate:{suffix}"),
+    );
+}
+
 fn extract_bgp_features(model: &NeutralConfig, features: &mut BTreeMap<String, usize>) {
     for bgp in &model.routing.bgp_processes {
         let vrf = &bgp.vrf;
         inc(features, format!("bgp.process:{vrf}"));
-        if bgp.multipath_relax {
-            inc(features, format!("bgp.multipath_relax:{vrf}"));
-        }
-        if bgp.maximum_paths.is_some() {
-            inc(features, format!("bgp.ecmp:{vrf}"));
-        }
+        inc_if(
+            features,
+            bgp.multipath_relax,
+            format!("bgp.multipath_relax:{vrf}"),
+        );
+        inc_if(
+            features,
+            bgp.maximum_paths.is_some(),
+            format!("bgp.ecmp:{vrf}"),
+        );
         inc_by(
             features,
             format!("bgp.network_count:{vrf}"),
@@ -830,85 +870,35 @@ fn extract_bgp_features(model: &NeutralConfig, features: &mut BTreeMap<String, u
         );
 
         for (pg_name, pg) in &bgp.peer_groups {
-            let role = bgp_peer_role(bgp.local_as, pg.remote_as);
             inc(features, format!("bgp.peer_group:{vrf}:{pg_name}"));
-            inc(
+            record_bgp_peer_features(
                 features,
-                format!("bgp.peer_group_role:{vrf}:{pg_name}:{role}"),
+                "peer_group",
+                &format!("{vrf}:{pg_name}"),
+                bgp_peer_role(bgp.local_as, pg.remote_as),
+                pg.import_policy.as_deref(),
+                pg.export_policy.as_deref(),
+                &pg.import_policy_chain,
+                &pg.export_policy_chain,
+                pg.route_reflector_client,
+                pg.next_hop_self,
+                pg.default_originate,
             );
-            if let Some(pol) = &pg.import_policy {
-                inc(
-                    features,
-                    format!("bgp.peer_group_import:{vrf}:{pg_name}:{pol}"),
-                );
-            }
-            if let Some(pol) = &pg.export_policy {
-                inc(
-                    features,
-                    format!("bgp.peer_group_export:{vrf}:{pg_name}:{pol}"),
-                );
-            }
-            for pol in &pg.import_policy_chain {
-                inc(
-                    features,
-                    format!("bgp.peer_group_import:{vrf}:{pg_name}:{pol}"),
-                );
-            }
-            for pol in &pg.export_policy_chain {
-                inc(
-                    features,
-                    format!("bgp.peer_group_export:{vrf}:{pg_name}:{pol}"),
-                );
-            }
-            if pg.route_reflector_client {
-                inc(
-                    features,
-                    format!("bgp.peer_group_rr_client:{vrf}:{pg_name}"),
-                );
-            }
-            if pg.next_hop_self {
-                inc(features, format!("bgp.peer_group_nhs:{vrf}:{pg_name}"));
-            }
-            if pg.default_originate {
-                inc(
-                    features,
-                    format!("bgp.peer_group_default_originate:{vrf}:{pg_name}"),
-                );
-            }
         }
-
-        extract_bgp_neighbor_features(bgp, features);
-    }
-}
-
-fn extract_bgp_neighbor_features(
-    bgp: &hier_config_ir::BgpProcess,
-    features: &mut BTreeMap<String, usize>,
-) {
-    let vrf = &bgp.vrf;
-    for nbr in bgp.neighbors.values() {
-        let role = bgp_peer_role(bgp.local_as, nbr.remote_as);
-        inc(features, format!("bgp.neighbor_role:{vrf}:{role}"));
-        if nbr.route_reflector_client {
-            inc(features, format!("bgp.neighbor_rr_client:{vrf}"));
-        }
-        if nbr.next_hop_self {
-            inc(features, format!("bgp.neighbor_nhs:{vrf}"));
-        }
-        if nbr.default_originate {
-            inc(features, format!("bgp.neighbor_default_originate:{vrf}"));
-        }
-        if let Some(pol) = &nbr.import_policy {
-            inc(features, format!("bgp.neighbor_import:{vrf}:{pol}"));
-        }
-        if let Some(pol) = &nbr.export_policy {
-            inc(features, format!("bgp.neighbor_export:{vrf}:{pol}"));
-        }
-        for pol in &nbr.import_policy_chain {
-            inc(features, format!("bgp.neighbor_import:{vrf}:{pol}"));
-        }
-        for pol in &nbr.export_policy_chain {
-            inc(features, format!("bgp.neighbor_export:{vrf}:{pol}"));
+        for nbr in bgp.neighbors.values() {
+            record_bgp_peer_features(
+                features,
+                "neighbor",
+                vrf,
+                bgp_peer_role(bgp.local_as, nbr.remote_as),
+                nbr.import_policy.as_deref(),
+                nbr.export_policy.as_deref(),
+                &nbr.import_policy_chain,
+                &nbr.export_policy_chain,
+                nbr.route_reflector_client,
+                nbr.next_hop_self,
+                nbr.default_originate,
+            );
         }
     }
 }
@@ -937,35 +927,48 @@ fn extract_static_and_igp_features(model: &NeutralConfig, features: &mut BTreeMa
     }
 }
 
+fn record_named_count<'a, V>(
+    features: &mut BTreeMap<String, usize>,
+    prefix: &str,
+    label: &str,
+    map: &'a BTreeMap<String, V>,
+    len_of: fn(&'a V) -> usize,
+) {
+    for (name, v) in map {
+        inc(features, format!("{prefix}:{name}"));
+        inc(features, format!("{prefix}:{name}:{label}={}", len_of(v)));
+    }
+}
+
 fn extract_policy_features(model: &NeutralConfig, features: &mut BTreeMap<String, usize>) {
-    for (name, acl) in model.ipv4_acls_or_empty() {
-        inc(features, format!("acl.ipv4:{name}"));
-        inc(
-            features,
-            format!("acl.ipv4:{name}:lines={}", acl.lines.len()),
-        );
-    }
-    for (name, acl) in model.ipv6_acls_or_empty() {
-        inc(features, format!("acl.ipv6:{name}"));
-        inc(
-            features,
-            format!("acl.ipv6:{name}:lines={}", acl.lines.len()),
-        );
-    }
-    for (name, rp) in &model.policy.route_policies {
-        inc(features, format!("route_policy:{name}"));
-        inc(
-            features,
-            format!("route_policy:{name}:statements={}", rp.statements.len()),
-        );
-    }
-    for (name, pl) in &model.policy.prefix_lists {
-        inc(features, format!("prefix_list:{name}"));
-        inc(
-            features,
-            format!("prefix_list:{name}:entries={}", pl.entries.len()),
-        );
-    }
+    record_named_count(
+        features,
+        "acl.ipv4",
+        "lines",
+        model.ipv4_acls_or_empty(),
+        |a| a.lines.len(),
+    );
+    record_named_count(
+        features,
+        "acl.ipv6",
+        "lines",
+        model.ipv6_acls_or_empty(),
+        |a| a.lines.len(),
+    );
+    record_named_count(
+        features,
+        "route_policy",
+        "statements",
+        &model.policy.route_policies,
+        |r| r.statements.len(),
+    );
+    record_named_count(
+        features,
+        "prefix_list",
+        "entries",
+        &model.policy.prefix_lists,
+        |p| p.entries.len(),
+    );
 }
 
 fn extract_firewall_features(model: &NeutralConfig, features: &mut BTreeMap<String, usize>) {
