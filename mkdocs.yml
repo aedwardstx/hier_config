@@ -141,6 +141,7 @@ nav:
       - Roadmap & Future Designs:
           - Overview: experimental/roadmap/index.md
           - Master Prioritized Backlog: experimental/roadmap/prioritized-master-backlog.md
+          - Pure-Rust CLI: experimental/roadmap/rust-cli.md
           - Priority 1 Implementation Roadmap: experimental/roadmap/priority-one-roadmap.md
           - Sub-2 GiB Fleet Memory: experimental/roadmap/sub-2gb-fleet-memory.md
           - Scaling to 1,000,000 Devices: experimental/roadmap/million-device-scale.md
