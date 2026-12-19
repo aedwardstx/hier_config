@@ -2343,33 +2343,14 @@ fn compute_satisfied_route_conditions(
     prev_bgp: &PackedBgpTableMap,
     route_arena: &RouteArena,
 ) -> Arc<BTreeSet<String>> {
-    if model.policy.route_conditions.is_empty() {
-        return hier_config_ir::empty_satisfied_conditions();
-    }
-    let mut set = BTreeSet::new();
-    for (name, cond) in &model.policy.route_conditions {
-        let eff_vrf = if cond.vrf == "master" {
-            DEFAULT_VRF
-        } else {
-            cond.vrf.as_str()
-        };
-        let canon = canonical_prefix(cond.prefix);
-        let in_rib = packed_ribs
+    crate::vrf_leak::compute_satisfied_conditions_with(model, |eff_vrf, canon| {
+        packed_ribs
             .get(node)
             .and_then(|m| m.get(eff_vrf))
-            .is_some_and(|rib| !rib.lookup_prefix(canon, route_arena).is_empty());
-        let in_bgp = !in_rib
-            && bgp_table_get(prev_bgp, node, eff_vrf)
-                .is_some_and(|tbl| !tbl.lookup_prefix(canon, route_arena).is_empty());
-        if in_rib || in_bgp {
-            set.insert(name.clone());
-        }
-    }
-    if set.is_empty() {
-        hier_config_ir::empty_satisfied_conditions()
-    } else {
-        Arc::new(set)
-    }
+            .is_some_and(|rib| !rib.lookup_prefix(canon, route_arena).is_empty())
+            || bgp_table_get(prev_bgp, node, eff_vrf)
+                .is_some_and(|tbl| !tbl.lookup_prefix(canon, route_arena).is_empty())
+    })
 }
 
 fn bgp_route_export_protocol(
@@ -5556,7 +5537,7 @@ fn reconstruct_attrs_communities(
     }
 }
 
-fn eval_model_policy(
+pub(crate) fn eval_model_policy(
     model: &NeutralConfig,
     pol: &RoutePolicy,
     ctx: &mut RoutePolicyContext,
@@ -7478,6 +7459,16 @@ fn resolve_egress_iface_packed<'a>(
     None
 }
 
+fn iface_first_ip_for_family(
+    iface: &hier_config_ir::NeutralInterface,
+    peer_ip: IpAddr,
+) -> Option<IpAddr> {
+    match peer_ip {
+        IpAddr::V4(_) => iface.ipv4_addresses().first().map(|p| IpAddr::V4(p.addr())),
+        IpAddr::V6(_) => iface.ipv6_addresses().first().map(|p| IpAddr::V6(p.addr())),
+    }
+}
+
 fn resolve_static_local_bgp_ip(
     config: &NeutralConfig,
     vrf: &str,
@@ -7490,10 +7481,7 @@ fn resolve_static_local_bgp_ip(
         && let Some(iface) = config.interfaces.get(src_iface)
         && iface.is_enabled()
     {
-        return match nbr.peer_ip {
-            IpAddr::V4(_) => iface.ipv4_addresses().first().map(|p| IpAddr::V4(p.addr())),
-            IpAddr::V6(_) => iface.ipv6_addresses().first().map(|p| IpAddr::V6(p.addr())),
-        };
+        return iface_first_ip_for_family(iface, nbr.peer_ip);
     }
     for iface in config.interfaces.values() {
         if !iface.is_enabled() || iface.vrf().unwrap_or(DEFAULT_VRF) != vrf {
@@ -7501,17 +7489,21 @@ fn resolve_static_local_bgp_ip(
         }
         match nbr.peer_ip {
             IpAddr::V4(peer_v4) => {
-                for p in iface.ipv4_addresses() {
-                    if p.canonical().contains(peer_v4) {
-                        return Some(IpAddr::V4(p.addr()));
-                    }
+                if let Some(p) = iface
+                    .ipv4_addresses()
+                    .iter()
+                    .find(|p| p.canonical().contains(peer_v4))
+                {
+                    return Some(IpAddr::V4(p.addr()));
                 }
             }
             IpAddr::V6(peer_v6) => {
-                for p in iface.ipv6_addresses() {
-                    if p.canonical().contains(peer_v6) {
-                        return Some(IpAddr::V6(p.addr()));
-                    }
+                if let Some(p) = iface
+                    .ipv6_addresses()
+                    .iter()
+                    .find(|p| p.canonical().contains(peer_v6))
+                {
+                    return Some(IpAddr::V6(p.addr()));
                 }
             }
         }
@@ -7529,7 +7521,6 @@ fn resolve_local_bgp_ip_packed(
     if let Some(ip) = resolve_static_local_bgp_ip(config, vrf, nbr) {
         return Some(ip);
     }
-
     if let Some(packed) = local_rib {
         let dummy = IpPrefix::V4(
             Ipv4Prefix::new(Ipv4Addr::UNSPECIFIED, 0).unwrap_or_else(|_| unreachable!()),
@@ -7539,13 +7530,9 @@ fn resolve_local_bgp_ip_packed(
             resolve_egress_iface_packed(packed, route_arena, nbr.peer_ip, 0, &mut visited, 0)
             && let Some(iface) = config.interfaces.get(name)
         {
-            return match nbr.peer_ip {
-                IpAddr::V4(_) => iface.ipv4_addresses().first().map(|p| IpAddr::V4(p.addr())),
-                IpAddr::V6(_) => iface.ipv6_addresses().first().map(|p| IpAddr::V6(p.addr())),
-            };
+            return iface_first_ip_for_family(iface, nbr.peer_ip);
         }
     }
-
     None
 }
 
@@ -7556,41 +7543,9 @@ pub fn resolve_local_bgp_ip(
     nbr: &BgpNeighbor,
     local_rib: Option<&VrfRib>,
 ) -> Option<IpAddr> {
-    if let Some(ip) = nbr.local_address {
-        return Some(ip);
-    }
-    if let Some(src_iface) = &nbr.update_source
-        && let Some(iface) = config.interfaces.get(src_iface)
-        && iface.is_enabled()
-    {
-        return match nbr.peer_ip {
-            IpAddr::V4(_) => iface.ipv4_addresses().first().map(|p| IpAddr::V4(p.addr())),
-            IpAddr::V6(_) => iface.ipv6_addresses().first().map(|p| IpAddr::V6(p.addr())),
-        };
-    }
-
-    // Check for an interface in the same subnet as peer_ip.
     let session_vrf = nbr.session_vrf.as_deref().unwrap_or(vrf);
-    for iface in config.interfaces.values() {
-        if !iface.is_enabled() || iface.vrf().unwrap_or(DEFAULT_VRF) != session_vrf {
-            continue;
-        }
-        match nbr.peer_ip {
-            IpAddr::V4(peer_v4) => {
-                for p in iface.ipv4_addresses() {
-                    if p.canonical().contains(peer_v4) {
-                        return Some(IpAddr::V4(p.addr()));
-                    }
-                }
-            }
-            IpAddr::V6(peer_v6) => {
-                for p in iface.ipv6_addresses() {
-                    if p.canonical().contains(peer_v6) {
-                        return Some(IpAddr::V6(p.addr()));
-                    }
-                }
-            }
-        }
+    if let Some(ip) = resolve_static_local_bgp_ip(config, session_vrf, nbr) {
+        return Some(ip);
     }
 
     // Fallback: egress interface of the best route to peer_ip.
@@ -7607,10 +7562,7 @@ pub fn resolve_local_bgp_ip(
             if let Some(name) = egress_name
                 && let Some(iface) = config.interfaces.get(&name)
             {
-                return match nbr.peer_ip {
-                    IpAddr::V4(_) => iface.ipv4_addresses().first().map(|p| IpAddr::V4(p.addr())),
-                    IpAddr::V6(_) => iface.ipv6_addresses().first().map(|p| IpAddr::V6(p.addr())),
-                };
+                return iface_first_ip_for_family(iface, nbr.peer_ip);
             }
         }
     }
@@ -7815,86 +7767,72 @@ impl DirectVrfRib {
         }
     }
 
-    fn intern_iface(&mut self, name: &str) -> IfaceOrdinal {
-        if self.iface_map.is_empty() {
-            if let Some(pos) = self.ifaces.iter().position(|s| s == name) {
-                return IfaceOrdinal(u16::try_from(pos).unwrap_or_else(|_| unreachable!()));
+    fn intern_small<K, Q, Id>(
+        table: &mut Vec<K>,
+        map: &mut FxHashMap<K, Id>,
+        key: &Q,
+        to_owned: impl FnOnce(&Q) -> K,
+        wrap: impl Fn(u16) -> Id,
+    ) -> Id
+    where
+        K: Eq + std::hash::Hash + Clone + std::borrow::Borrow<Q>,
+        Q: Eq + std::hash::Hash + ?Sized,
+        Id: Copy,
+    {
+        if map.is_empty() {
+            if let Some(pos) = table.iter().position(|item| item.borrow() == key) {
+                return wrap(u16::try_from(pos).unwrap_or_else(|_| unreachable!()));
             }
-            let ord =
-                IfaceOrdinal(u16::try_from(self.ifaces.len()).unwrap_or_else(|_| unreachable!()));
-            self.ifaces.push(name.to_string());
-            if self.ifaces.len() > 16 {
-                for (i, s) in self.ifaces.iter().enumerate() {
-                    self.iface_map.insert(
-                        s.clone(),
-                        IfaceOrdinal(u16::try_from(i).unwrap_or_else(|_| unreachable!())),
+            let id = wrap(u16::try_from(table.len()).unwrap_or_else(|_| unreachable!()));
+            table.push(to_owned(key));
+            if table.len() > 16 {
+                for (i, item) in table.iter().enumerate() {
+                    map.insert(
+                        item.clone(),
+                        wrap(u16::try_from(i).unwrap_or_else(|_| unreachable!())),
                     );
                 }
             }
-            return ord;
+            return id;
         }
-        if let Some(&ord) = self.iface_map.get(name) {
-            return ord;
+        if let Some(&id) = map.get(key) {
+            return id;
         }
-        let ord = IfaceOrdinal(u16::try_from(self.ifaces.len()).unwrap_or_else(|_| unreachable!()));
-        self.ifaces.push(name.to_string());
-        self.iface_map.insert(name.to_string(), ord);
-        ord
+        let id = wrap(u16::try_from(table.len()).unwrap_or_else(|_| unreachable!()));
+        let owned = to_owned(key);
+        table.push(owned.clone());
+        map.insert(owned, id);
+        id
+    }
+
+    fn intern_iface(&mut self, name: &str) -> IfaceOrdinal {
+        Self::intern_small(
+            &mut self.ifaces,
+            &mut self.iface_map,
+            name,
+            str::to_owned,
+            IfaceOrdinal,
+        )
     }
 
     fn intern_neighbor(&mut self, ip: IpAddr) -> NeighborSlot {
-        if self.neighbor_map.is_empty() {
-            if let Some(pos) = self.neighbors.iter().position(|&n| n == ip) {
-                return NeighborSlot(u16::try_from(pos).unwrap_or_else(|_| unreachable!()));
-            }
-            let slot = NeighborSlot(
-                u16::try_from(self.neighbors.len()).unwrap_or_else(|_| unreachable!()),
-            );
-            self.neighbors.push(ip);
-            if self.neighbors.len() > 16 {
-                for (i, &n) in self.neighbors.iter().enumerate() {
-                    self.neighbor_map.insert(
-                        n,
-                        NeighborSlot(u16::try_from(i).unwrap_or_else(|_| unreachable!())),
-                    );
-                }
-            }
-            return slot;
-        }
-        if let Some(&slot) = self.neighbor_map.get(&ip) {
-            return slot;
-        }
-        let slot =
-            NeighborSlot(u16::try_from(self.neighbors.len()).unwrap_or_else(|_| unreachable!()));
-        self.neighbors.push(ip);
-        self.neighbor_map.insert(ip, slot);
-        slot
+        Self::intern_small(
+            &mut self.neighbors,
+            &mut self.neighbor_map,
+            &ip,
+            |&addr| addr,
+            NeighborSlot,
+        )
     }
 
     fn intern_vrf(&mut self, name: &str) -> VrfId {
-        if self.vrf_map.is_empty() {
-            if let Some(pos) = self.next_vrfs.iter().position(|s| s == name) {
-                return VrfId(u16::try_from(pos).unwrap_or_else(|_| unreachable!()));
-            }
-            let id = VrfId(u16::try_from(self.next_vrfs.len()).unwrap_or_else(|_| unreachable!()));
-            self.next_vrfs.push(name.to_string());
-            if self.next_vrfs.len() > 16 {
-                for (i, s) in self.next_vrfs.iter().enumerate() {
-                    self.vrf_map.insert(
-                        s.clone(),
-                        VrfId(u16::try_from(i).unwrap_or_else(|_| unreachable!())),
-                    );
-                }
-            }
-            return id;
-        }
-        if let Some(&id) = self.vrf_map.get(name) {
-            return id;
-        }
-        let id = VrfId(u16::try_from(self.next_vrfs.len()).unwrap_or_else(|_| unreachable!()));
-        self.next_vrfs.push(name.to_string());
-        self.vrf_map.insert(name.to_string(), id);
-        id
+        Self::intern_small(
+            &mut self.next_vrfs,
+            &mut self.vrf_map,
+            name,
+            str::to_owned,
+            VrfId,
+        )
     }
 
     fn intern_rib_next_hop(&mut self, nh: &RibNextHop) -> CompactNextHop {

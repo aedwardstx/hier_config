@@ -19,12 +19,11 @@ use hier_config_topology::{NetworkSnapshot, SynthesizedTopology};
 use serde::{Deserialize, Serialize};
 
 use super::{
-    acl_eval_group, bsr_slice, find_iface_for_ip_in_vrf, iface_primary_ip_by_af, ip_in_prefix,
-    parse_svi_vlan_id, prefix_len, remote_iface_to_peer, walk_rpf_to_rp_owner,
+    acl_eval_group, bsr_slice, iface_primary_ip_by_af, ip_in_prefix, parse_svi_vlan_id,
+    remote_iface_to_peer, walk_rpf_to_rp_owner,
 };
 use crate::multicast::rp_msdp::{MsdpSaEntry, resolve_rp_for_group};
 use crate::multicast::rpf::{MbgpRoute, RpfOutcome, find_l3_peer_on_iface, resolve_rpf};
-use crate::rib::VrfRib;
 use crate::route_arena::{PackedVrfRib, RouteArena};
 
 /// Multicast forwarding phase for deterministic pre- and post-switchover analysis.
@@ -252,29 +251,6 @@ pub fn elect_pim_dr(
         .map(|(_, _, winner)| winner)
 }
 
-fn best_unicast_ad_metric_to_ip(
-    snapshot: &NetworkSnapshot,
-    packed_ribs: &BTreeMap<String, BTreeMap<String, PackedVrfRib>>,
-    route_arena: &RouteArena,
-    node: &str,
-    vrf: &str,
-    target_ip: IpAddr,
-) -> Option<(u8, u32)> {
-    let dev_cfg = snapshot.devices().get(node)?;
-    if find_iface_for_ip_in_vrf(dev_cfg, vrf, target_ip).is_some() {
-        return Some((0, 0));
-    }
-    let rib: VrfRib = packed_ribs.get(node)?.get(vrf)?.to_vrf_rib(route_arena);
-    let best_pfx = rib
-        .routes()
-        .keys()
-        .copied()
-        .filter(|pfx| ip_in_prefix(target_ip, *pfx))
-        .max_by_key(|pfx| prefix_len(*pfx))?;
-    let r = rib.routes().get(&best_pfx)?.first()?;
-    Some((r.admin_distance, r.metric))
-}
-
 /// Elects the PIM Assert Winner (`RFC 7761 §4.6.1`) or Bidirectional PIM Designated
 /// Forwarder (`DF`, `RFC 5015 §3.5`) among candidate `(node, lan_iface)` routers on a
 /// shared LAN toward `target_ip`: lowest `(admin_distance, metric)` wins, tie-broken by
@@ -292,13 +268,14 @@ pub fn elect_pim_assert_or_bidir_df(
     lan_routers
         .iter()
         .filter_map(|(r_node, r_if)| {
-            let (ad, metric) = best_unicast_ad_metric_to_ip(
+            let (ad, metric) = super::best_unicast_ad_metric_to_ip(
                 snapshot,
                 packed_ribs,
                 route_arena,
                 r_node,
                 vrf,
                 target_ip,
+                None,
             )?;
             let ip = snapshot
                 .devices()

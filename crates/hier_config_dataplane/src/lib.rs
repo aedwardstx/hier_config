@@ -337,13 +337,7 @@ impl Dataplane {
         topology: Arc<SynthesizedTopology>,
         lazy_fibs: bool,
     ) -> Self {
-        Self::from_snapshot_arc_with_options(
-            Arc::new(snapshot.clone()),
-            topology,
-            MAX_CONTROL_PLANE_ITERATIONS,
-            &TrackEvaluator::new(),
-            lazy_fibs,
-        )
+        Self::from_snapshot_arc_with_topology(Arc::new(snapshot.clone()), topology, lazy_fibs)
     }
 
     /// Builds a [`Dataplane`] from shared `Arc` handles to both [`NetworkSnapshot`] and
@@ -360,6 +354,7 @@ impl Dataplane {
             MAX_CONTROL_PLANE_ITERATIONS,
             &TrackEvaluator::new(),
             lazy_fibs,
+            None,
         )
     }
 
@@ -383,77 +378,14 @@ impl Dataplane {
     #[must_use]
     pub fn from_snapshot_with_seed(snapshot: &NetworkSnapshot, tie_break_seed: u64) -> Self {
         let topology = Arc::new(snapshot.synthesize());
-        let tracks = TrackEvaluator::new();
-        let cp = control_plane::converge_control_plane_with_tracks_and_opts_seeded(
-            snapshot,
-            &topology,
+        Self::from_snapshot_arc_with_options(
+            Arc::new(snapshot.clone()),
+            topology,
             MAX_CONTROL_PLANE_ITERATIONS,
-            &tracks,
+            &TrackEvaluator::new(),
             false,
             Some(tie_break_seed),
-        );
-        let route_arena = Arc::new(cp.route_arena);
-        let packed_ribs = Arc::new(cp.packed_ribs);
-        let total_rib_routes = cp.total_rib_routes;
-        let compiled = compile_all_fibs_from_packed(snapshot, &packed_ribs, &route_arena);
-        let mpls = Arc::new(compute_mpls_dataplane(
-            snapshot,
-            &topology,
-            &cp.isis_adjacencies,
-        ));
-        let srv6 = Arc::new(if snapshot_has_srv6(snapshot) {
-            let (ted, flex) = if mpls.is_active {
-                (mpls.ted.clone(), mpls.flex_algo.clone())
-            } else {
-                let ted =
-                    TrafficEngineeringDb::from_snapshot(snapshot, &topology, &cp.isis_adjacencies);
-                let flex = FlexAlgoTables::compute(snapshot, &ted);
-                (ted, flex)
-            };
-            compute_srv6_dataplane(snapshot, &ted, &flex)
-        } else {
-            Srv6Dataplane::empty()
-        });
-        let multicast = Arc::new(compute_multicast_dataplane(
-            snapshot,
-            &topology,
-            &packed_ribs,
-            &route_arena,
-        ));
-        Self {
-            inner: Arc::new(DataplaneInner {
-                snapshot: Arc::new(snapshot.clone()),
-                converged: Arc::new(ConvergedState {
-                    topology,
-                    route_arena,
-                    packed_ribs,
-                    total_rib_routes,
-                    packed_bgp_loc: cp.packed_bgp_loc,
-                    packed_bgp_multipath: cp.packed_bgp_multipath_overrides,
-                    packed_backup_bgp: cp.packed_backup_bgp_overrides,
-                    unpacked_ribs: OnceLock::new(),
-                    unpacked_vrf_ribs: OnceLock::new(),
-                    unpacked_bgp_loc: OnceLock::new(),
-                    unpacked_bgp_multipath: OnceLock::new(),
-                    unpacked_backup_bgp: OnceLock::new(),
-                    bgp_backup_index: OnceLock::new(),
-                    isis_adjacencies: cp.isis_adjacencies,
-                    eigrp_adjacencies: cp.eigrp_adjacencies,
-                    compact_evpn: cp.evpn_ribs,
-                    unpacked_evpn: OnceLock::new(),
-                    unpacked_evpn_devices: OnceLock::new(),
-                    vrf_leaks: cp.vrf_leaks,
-                    fibs: OnceLock::from(compiled),
-                    lazy_fib_slots: BTreeMap::new(),
-                    mpls,
-                    srv6,
-                    multicast,
-                    tracks,
-                    report: cp.report,
-                }),
-                owned_ips: OnceLock::new(),
-            }),
-        }
+        )
     }
 
     /// Fast coarse-grained FIB-based reachability check (`accepted` vs not) from
@@ -596,6 +528,7 @@ impl Dataplane {
             max_iterations,
             tracks,
             lazy_fibs,
+            None,
         )
     }
 
@@ -605,13 +538,24 @@ impl Dataplane {
         max_iterations: usize,
         tracks: &TrackEvaluator,
         lazy_fibs: bool,
+        tie_break_seed: Option<u64>,
     ) -> Self {
-        let cp = control_plane::converge_control_plane_with_tracks(
-            &snapshot,
-            &topology,
-            max_iterations,
-            tracks,
-        );
+        let cp = match tie_break_seed {
+            Some(seed) => control_plane::converge_control_plane_with_tracks_and_opts_seeded(
+                &snapshot,
+                &topology,
+                max_iterations,
+                tracks,
+                false,
+                Some(seed),
+            ),
+            None => control_plane::converge_control_plane_with_tracks(
+                &snapshot,
+                &topology,
+                max_iterations,
+                tracks,
+            ),
+        };
 
         let route_arena = Arc::new(cp.route_arena);
         let packed_ribs = Arc::new(cp.packed_ribs);
@@ -775,6 +719,7 @@ impl Dataplane {
                 MAX_CONTROL_PLANE_ITERATIONS,
                 &self.inner.converged.tracks,
                 lazy_fibs,
+                None,
             );
         }
         Self::from_snapshot_with_options(
