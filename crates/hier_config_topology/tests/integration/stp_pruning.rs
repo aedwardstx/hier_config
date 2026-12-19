@@ -6,9 +6,7 @@ use hier_config_ir::{
     DeviceRole, NeutralConfig, NeutralDeviceConfig, NeutralInterface, NeutralVlan, StpConfig,
     StpInterfaceConfig, StpMode,
 };
-use hier_config_topology::{
-    Layer1Edge, Layer1Topology, NetworkSnapshot, NodeInterface, StpPortRole,
-};
+use hier_config_topology::{NetworkSnapshot, NodeInterface, StpPortRole};
 use std::collections::BTreeSet;
 
 fn trunk_iface(name: &str, allowed: &[u16]) -> NeutralInterface {
@@ -250,50 +248,25 @@ fn per_vlan_root_election_and_tie_breakers() {
         ..StpInterfaceConfig::default()
     });
 
-    let l1 = Layer1Topology::new()
-        .with_edge(Layer1Edge::new(
-            NodeInterface::new("sw1", "Ethernet1"),
-            NodeInterface::new("sw2", "Ethernet1"),
-        ))
-        .with_edge(Layer1Edge::new(
-            NodeInterface::new("sw2", "Ethernet1"),
-            NodeInterface::new("sw1", "Ethernet1"),
-        ))
-        .with_bidirectional_edge(
-            NodeInterface::new("sw1", "Ethernet2"),
-            NodeInterface::new("sw3", "Ethernet1"),
-        )
-        .with_bidirectional_edge(
-            NodeInterface::new("sw2", "Ethernet2"),
-            NodeInterface::new("sw3", "Ethernet2"),
-        );
+    let l1 = l1_bidir(&[
+        ("sw1", "Ethernet1", "sw2", "Ethernet1"),
+        ("sw1", "Ethernet2", "sw3", "Ethernet1"),
+        ("sw2", "Ethernet2", "sw3", "Ethernet2"),
+    ]);
 
-    let snapshot = NetworkSnapshot::new()
+    let topo = NetworkSnapshot::new()
         .with_device("sw1", sw1)
         .with_device("sw2", sw2)
         .with_device("sw3", sw3)
-        .with_layer1(l1);
-
-    let topo = snapshot.synthesize();
+        .with_layer1(l1)
+        .synthesize();
     assert_eq!(topo.stp.root_bridge(10), Some("sw1"));
     assert_eq!(topo.stp.root_bridge(20), Some("sw2"));
 
     // On VLAN 20, sw1[Ethernet2] (cost 4+4=8 via sw3) beats sw1[Ethernet1] (cost 20 direct to sw2),
     // so sw1[Ethernet1] is Blocked on VLAN 20 while sw1[Ethernet2] is Root!
-    assert_eq!(
-        topo.stp
-            .port_state(20, &NodeInterface::new("sw1", "Ethernet2"))
-            .expect("sw1 e2 v20")
-            .role,
-        StpPortRole::Root
-    );
-    assert_eq!(
-        topo.stp
-            .port_state(20, &NodeInterface::new("sw1", "Ethernet1"))
-            .expect("sw1 e1 v20")
-            .role,
-        StpPortRole::Blocked
-    );
+    assert_port_role(&topo, 20, "sw1", "Ethernet2", StpPortRole::Root, 8);
+    assert_port_role(&topo, 20, "sw1", "Ethernet1", StpPortRole::Blocked, 8);
     assert_eq!(topo.stp.all_port_states().len(), 12);
 }
 

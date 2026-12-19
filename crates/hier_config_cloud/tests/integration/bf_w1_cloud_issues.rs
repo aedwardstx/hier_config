@@ -8,7 +8,10 @@
 
 use std::net::{IpAddr, Ipv4Addr};
 
-use crate::common::{make_onprem_bgp_router, tcp_ports as tcp};
+use crate::common::{
+    assert_tcp_cases, assert_tcp_with_hops, aws_dataplane, has_rib_route, ip4,
+    make_onprem_bgp_router, tcp_ports as tcp,
+};
 use hier_config_cloud::{
     load_aws_json_into_snapshot, load_aws_json_with_source_into_snapshot,
     load_azure_json_with_source_into_snapshot, load_gcp_json_with_source_into_snapshot,
@@ -64,70 +67,46 @@ fn issue_5673_aws_subnet_cidr_matches_full_vpc_cidr() {
       ]
     }"#;
 
-    let mut snap = NetworkSnapshot::new();
-    load_aws_json_into_snapshot(&mut snap, json).expect("valid aws json");
-
-    let dp = Dataplane::from_snapshot(&snap);
-    let vpc_rib = dp.vrf_rib("vpc-full", DEFAULT_VRF).expect("vpc-full RIB");
-    let full_pfx: IpPrefix = "10.50.0.0/16".parse().expect("prefix");
-    let default_pfx: IpPrefix = "0.0.0.0/0".parse().expect("prefix");
-    assert!(
-        vpc_rib.routes().contains_key(&full_pfx),
-        "connected /16 route must not be dropped when subnet CIDR == VPC CIDR"
-    );
-    assert!(
-        vpc_rib.routes().contains_key(&default_pfx),
-        "default route via IGW must remain installed"
-    );
+    let (_snap, dp) = aws_dataplane(json);
+    for (pfx, msg) in [
+        (
+            "10.50.0.0/16",
+            "connected /16 route must not be dropped when subnet CIDR == VPC CIDR",
+        ),
+        ("0.0.0.0/0", "default route via IGW must remain installed"),
+    ] {
+        assert!(has_rib_route(&dp, "vpc-full", DEFAULT_VRF, pfx), "{msg}");
+    }
 
     let engine = TracerouteEngine::new(&dp);
-
-    // Intra-subnet (full-VPC /16) reachability.
-    let intra = engine.trace(
-        &StartLocation::node_vrf("i-a", DEFAULT_VRF),
-        tcp(
-            Ipv4Addr::new(10, 50, 0, 10),
-            Ipv4Addr::new(10, 50, 0, 20),
-            44_000,
-            443,
-        ),
-    );
-    assert!(
-        intra
-            .iter()
-            .any(|t| t.disposition == FlowDisposition::Accepted),
-        "intra-subnet /16 traffic must be Accepted: {intra:?}"
-    );
-
-    // Cross-VPC reachability via TGW (both directions).
-    let fwd = engine.trace(
-        &StartLocation::node_vrf("i-a", DEFAULT_VRF),
-        tcp(
-            Ipv4Addr::new(10, 50, 0, 10),
-            Ipv4Addr::new(10, 60, 1, 10),
-            44_001,
-            80,
-        ),
-    );
-    assert!(
-        fwd.iter()
-            .any(|t| t.disposition == FlowDisposition::Accepted),
-        "full-VPC subnet -> peer VPC via TGW must be Accepted: {fwd:?}"
-    );
-
-    let rev = engine.trace(
-        &StartLocation::node_vrf("i-peer", DEFAULT_VRF),
-        tcp(
-            Ipv4Addr::new(10, 60, 1, 10),
-            Ipv4Addr::new(10, 50, 0, 10),
-            44_002,
-            80,
-        ),
-    );
-    assert!(
-        rev.iter()
-            .any(|t| t.disposition == FlowDisposition::Accepted),
-        "peer VPC -> full-VPC subnet via TGW must be Accepted: {rev:?}"
+    assert_tcp_cases(
+        &engine,
+        &[
+            (
+                "i-a",
+                ip4(10, 50, 0, 10),
+                ip4(10, 50, 0, 20),
+                443,
+                FlowDisposition::Accepted,
+                "intra-subnet /16 traffic must be Accepted",
+            ),
+            (
+                "i-a",
+                ip4(10, 50, 0, 10),
+                ip4(10, 60, 1, 10),
+                80,
+                FlowDisposition::Accepted,
+                "full-VPC subnet -> peer VPC via TGW must be Accepted",
+            ),
+            (
+                "i-peer",
+                ip4(10, 60, 1, 10),
+                ip4(10, 50, 0, 10),
+                80,
+                FlowDisposition::Accepted,
+                "peer VPC -> full-VPC subnet via TGW must be Accepted",
+            ),
+        ],
     );
 }
 
@@ -213,213 +192,79 @@ fn issue_2719_cloud_snapshot_json_files_recorded_in_parse_status() {
 }
 
 #[test]
-#[allow(clippy::too_many_lines)]
 fn issue_725_aws_tgw_and_vgw_bgp_ecmp_path_matching_modes() {
     let target_pfx: IpPrefix = "192.168.100.0/24".parse().expect("prefix");
 
-    // 1. TGW default mode is PATH_LENGTH (`multipath_relax = true`):
-    //    two peers in DIFFERENT ASNs (65001 vs 65002) with equal AS_PATH length MUST form ECMP.
-    let tgw_json = r#"{
-      "Vpcs": [{ "VpcId": "vpc-1", "CidrBlock": "10.1.0.0/16" }],
-      "TransitGateways": [{
-        "TransitGatewayId": "tgw-1",
-        "AmazonSideAsn": 64512,
-        "VpnEcmpSupport": "enable",
-        "AttachedVpcIds": ["vpc-1"],
-        "BgpPeers": [
-          {
-            "LocalIp": "169.254.10.1",
-            "PeerIp": "169.254.10.2",
-            "PeerAsn": 65001,
-            "PrefixLen": 30,
-            "RemoteDevice": "onprem-a",
-            "RemoteInterface": "eth0"
-          },
-          {
-            "LocalIp": "169.254.20.1",
-            "PeerIp": "169.254.20.2",
-            "PeerAsn": 65002,
-            "PrefixLen": 30,
-            "RemoteDevice": "onprem-b",
-            "RemoteInterface": "eth0"
-          }
-        ]
-      }]
-    }"#;
-
-    let mut tgw_snap = NetworkSnapshot::new()
-        .with_device(
-            "onprem-a",
-            make_onprem_bgp_router(
-                "onprem-a",
-                65_001,
-                "eth0",
-                Ipv4Addr::new(169, 254, 10, 2),
-                30,
-                Ipv4Addr::new(169, 254, 10, 1),
-                64_512,
-                Ipv4Addr::new(192, 168, 100, 1),
-                24,
-            ),
-        )
-        .with_device(
-            "onprem-b",
-            make_onprem_bgp_router(
-                "onprem-b",
-                65_002,
-                "eth0",
-                Ipv4Addr::new(169, 254, 20, 2),
-                30,
-                Ipv4Addr::new(169, 254, 20, 1),
-                64_512,
-                Ipv4Addr::new(192, 168, 100, 2),
-                24,
-            ),
+    let run_ecmp_case = |gw_key: &str, gw_id_field: &str, gw_id: &str, extra: &str, asn_b: u32| {
+        let json = format!(
+            r#"{{
+              "Vpcs": [{{ "VpcId": "vpc-1", "CidrBlock": "10.1.0.0/16" }}],
+              "{gw_key}": [{{
+                "{gw_id_field}": "{gw_id}", "AmazonSideAsn": 64512, {extra} "AttachedVpcIds": ["vpc-1"],
+                "BgpPeers": [
+                  {{ "LocalIp": "169.254.10.1", "PeerIp": "169.254.10.2", "PeerAsn": 65001, "PrefixLen": 30, "RemoteDevice": "onprem-a", "RemoteInterface": "eth0" }},
+                  {{ "LocalIp": "169.254.20.1", "PeerIp": "169.254.20.2", "PeerAsn": {asn_b}, "PrefixLen": 30, "RemoteDevice": "onprem-b", "RemoteInterface": "eth0" }}
+                ]
+              }}]
+            }}"#
         );
-    load_aws_json_into_snapshot(&mut tgw_snap, tgw_json).expect("tgw json");
-    let tgw_dp = Dataplane::from_snapshot(&tgw_snap);
-    let tgw_routes = tgw_dp
-        .bgp_multipath_routes("tgw-1", DEFAULT_VRF)
-        .and_then(|m| m.get(&target_pfx));
+        let mut snap = NetworkSnapshot::new()
+            .with_device(
+                "onprem-a",
+                make_onprem_bgp_router(
+                    "onprem-a",
+                    65_001,
+                    "eth0",
+                    ip4(169, 254, 10, 2),
+                    30,
+                    ip4(169, 254, 10, 1),
+                    64_512,
+                    ip4(192, 168, 100, 1),
+                    24,
+                ),
+            )
+            .with_device(
+                "onprem-b",
+                make_onprem_bgp_router(
+                    "onprem-b",
+                    asn_b,
+                    "eth0",
+                    ip4(169, 254, 20, 2),
+                    30,
+                    ip4(169, 254, 20, 1),
+                    64_512,
+                    ip4(192, 168, 100, 2),
+                    24,
+                ),
+            );
+        load_aws_json_into_snapshot(&mut snap, &json).expect("gateway json");
+        Dataplane::from_snapshot(&snap)
+            .bgp_multipath_routes(gw_id, DEFAULT_VRF)
+            .and_then(|m| m.get(&target_pfx))
+            .map(Vec::len)
+    };
+
+    // 1. TGW default PATH_LENGTH (`multipath_relax = true`): distinct peer ASNs form ECMP.
     assert_eq!(
-        tgw_routes.map(Vec::len),
+        run_ecmp_case(
+            "TransitGateways",
+            "TransitGatewayId",
+            "tgw-1",
+            r#""VpnEcmpSupport": "enable","#,
+            65_002
+        ),
         Some(2),
         "TGW PATH_LENGTH mode must install 2 ECMP routes across distinct peer ASNs"
     );
-
-    // 2. VGW default mode is EXACT_PATH (`multipath_relax = false`):
-    //    two peers in DIFFERENT ASNs (65001 vs 65002) MUST NOT form ECMP.
-    let vgw_diff_as_json = r#"{
-      "Vpcs": [{ "VpcId": "vpc-1", "CidrBlock": "10.1.0.0/16" }],
-      "VpnGateways": [{
-        "VpnGatewayId": "vgw-1",
-        "AmazonSideAsn": 64512,
-        "AttachedVpcIds": ["vpc-1"],
-        "BgpPeers": [
-          {
-            "LocalIp": "169.254.10.1",
-            "PeerIp": "169.254.10.2",
-            "PeerAsn": 65001,
-            "PrefixLen": 30,
-            "RemoteDevice": "onprem-a",
-            "RemoteInterface": "eth0"
-          },
-          {
-            "LocalIp": "169.254.20.1",
-            "PeerIp": "169.254.20.2",
-            "PeerAsn": 65002,
-            "PrefixLen": 30,
-            "RemoteDevice": "onprem-b",
-            "RemoteInterface": "eth0"
-          }
-        ]
-      }]
-    }"#;
-
-    let mut vgw_diff_snap = NetworkSnapshot::new()
-        .with_device(
-            "onprem-a",
-            make_onprem_bgp_router(
-                "onprem-a",
-                65_001,
-                "eth0",
-                Ipv4Addr::new(169, 254, 10, 2),
-                30,
-                Ipv4Addr::new(169, 254, 10, 1),
-                64_512,
-                Ipv4Addr::new(192, 168, 100, 1),
-                24,
-            ),
-        )
-        .with_device(
-            "onprem-b",
-            make_onprem_bgp_router(
-                "onprem-b",
-                65_002,
-                "eth0",
-                Ipv4Addr::new(169, 254, 20, 2),
-                30,
-                Ipv4Addr::new(169, 254, 20, 1),
-                64_512,
-                Ipv4Addr::new(192, 168, 100, 2),
-                24,
-            ),
-        );
-    load_aws_json_into_snapshot(&mut vgw_diff_snap, vgw_diff_as_json).expect("vgw json");
-    let vgw_diff_dp = Dataplane::from_snapshot(&vgw_diff_snap);
-    let vgw_diff_routes = vgw_diff_dp
-        .bgp_multipath_routes("vgw-1", DEFAULT_VRF)
-        .and_then(|m| m.get(&target_pfx));
+    // 2. VGW default EXACT_PATH (`multipath_relax = false`): distinct peer ASNs do NOT form ECMP.
     assert_eq!(
-        vgw_diff_routes.map(Vec::len),
+        run_ecmp_case("VpnGateways", "VpnGatewayId", "vgw-1", "", 65_002),
         Some(1),
-        "VGW EXACT_PATH mode must install only 1 best path (no ECMP) across different AS_PATHs: {vgw_diff_routes:?}"
+        "VGW EXACT_PATH mode must install only 1 best path (no ECMP) across different AS_PATHs"
     );
-
-    // 3. VGW EXACT_PATH mode with IDENTICAL AS_PATH (both AS 65001) MUST form ECMP.
-    let vgw_same_as_json = r#"{
-      "Vpcs": [{ "VpcId": "vpc-1", "CidrBlock": "10.1.0.0/16" }],
-      "VpnGateways": [{
-        "VpnGatewayId": "vgw-same",
-        "AmazonSideAsn": 64512,
-        "AttachedVpcIds": ["vpc-1"],
-        "BgpPeers": [
-          {
-            "LocalIp": "169.254.10.1",
-            "PeerIp": "169.254.10.2",
-            "PeerAsn": 65001,
-            "PrefixLen": 30,
-            "RemoteDevice": "onprem-a",
-            "RemoteInterface": "eth0"
-          },
-          {
-            "LocalIp": "169.254.20.1",
-            "PeerIp": "169.254.20.2",
-            "PeerAsn": 65001,
-            "PrefixLen": 30,
-            "RemoteDevice": "onprem-b",
-            "RemoteInterface": "eth0"
-          }
-        ]
-      }]
-    }"#;
-
-    let mut vgw_same_snap = NetworkSnapshot::new()
-        .with_device(
-            "onprem-a",
-            make_onprem_bgp_router(
-                "onprem-a",
-                65_001,
-                "eth0",
-                Ipv4Addr::new(169, 254, 10, 2),
-                30,
-                Ipv4Addr::new(169, 254, 10, 1),
-                64_512,
-                Ipv4Addr::new(192, 168, 100, 1),
-                24,
-            ),
-        )
-        .with_device(
-            "onprem-b",
-            make_onprem_bgp_router(
-                "onprem-b",
-                65_001,
-                "eth0",
-                Ipv4Addr::new(169, 254, 20, 2),
-                30,
-                Ipv4Addr::new(169, 254, 20, 1),
-                64_512,
-                Ipv4Addr::new(192, 168, 100, 2),
-                24,
-            ),
-        );
-    load_aws_json_into_snapshot(&mut vgw_same_snap, vgw_same_as_json).expect("vgw same-as json");
-    let vgw_same_dp = Dataplane::from_snapshot(&vgw_same_snap);
-    let vgw_same_routes = vgw_same_dp
-        .bgp_multipath_routes("vgw-same", DEFAULT_VRF)
-        .and_then(|m| m.get(&target_pfx));
+    // 3. VGW EXACT_PATH with identical AS_PATH (both AS 65001) MUST form ECMP.
     assert_eq!(
-        vgw_same_routes.map(Vec::len),
+        run_ecmp_case("VpnGateways", "VpnGatewayId", "vgw-same", "", 65_001),
         Some(2),
         "VGW EXACT_PATH mode must form ECMP when AS_PATH matches identically"
     );
@@ -482,155 +327,78 @@ fn issue_10593_aws_direct_connect_sitelink_inter_site_routing_and_isolation() {
       ]
     }"#;
 
-    let mut snap = NetworkSnapshot::new()
-        .with_device(
-            "site-a",
+    let mut snap = NetworkSnapshot::new();
+    for (name, asn, oct, lan_oct) in [
+        ("site-a", 65_101, 101, 1),
+        ("site-b", 65_102, 102, 2),
+        ("site-c", 65_103, 103, 3),
+    ] {
+        snap = snap.with_device(
+            name,
             make_onprem_bgp_router(
-                "site-a",
-                65_101,
+                name,
+                asn,
                 "eth0",
-                Ipv4Addr::new(169, 254, 101, 2),
+                ip4(169, 254, oct, 2),
                 30,
-                Ipv4Addr::new(169, 254, 101, 1),
+                ip4(169, 254, oct, 1),
                 64_512,
-                Ipv4Addr::new(172, 16, 1, 1),
-                24,
-            ),
-        )
-        .with_device(
-            "site-b",
-            make_onprem_bgp_router(
-                "site-b",
-                65_102,
-                "eth0",
-                Ipv4Addr::new(169, 254, 102, 2),
-                30,
-                Ipv4Addr::new(169, 254, 102, 1),
-                64_512,
-                Ipv4Addr::new(172, 16, 2, 1),
-                24,
-            ),
-        )
-        .with_device(
-            "site-c",
-            make_onprem_bgp_router(
-                "site-c",
-                65_103,
-                "eth0",
-                Ipv4Addr::new(169, 254, 103, 2),
-                30,
-                Ipv4Addr::new(169, 254, 103, 1),
-                64_512,
-                Ipv4Addr::new(172, 16, 3, 1),
+                ip4(172, 16, lan_oct, 1),
                 24,
             ),
         );
+    }
     load_aws_json_into_snapshot(&mut snap, aws_json).expect("dxgw sitelink json");
     let dp = Dataplane::from_snapshot(&snap);
 
-    let pfx_a: IpPrefix = "172.16.1.0/24".parse().expect("pfx");
-    let pfx_b: IpPrefix = "172.16.2.0/24".parse().expect("pfx");
-    let pfx_c: IpPrefix = "172.16.3.0/24".parse().expect("pfx");
-    let pfx_vpc: IpPrefix = "10.10.0.0/16".parse().expect("pfx");
-
-    let rib_a = dp.vrf_rib("site-a", DEFAULT_VRF).expect("site-a RIB");
-    let rib_b = dp.vrf_rib("site-b", DEFAULT_VRF).expect("site-b RIB");
-    let rib_c = dp.vrf_rib("site-c", DEFAULT_VRF).expect("site-c RIB");
-
-    // SiteLink-enabled VIFs (site-a <-> site-b) exchange routes with each other + AWS VPC.
-    assert!(
-        rib_a.routes().contains_key(&pfx_b),
-        "site-a must learn site-b via SiteLink"
-    );
-    assert!(
-        rib_a.routes().contains_key(&pfx_vpc),
-        "site-a must learn AWS VPC"
-    );
-    assert!(
-        !rib_a.routes().contains_key(&pfx_c),
-        "site-a must NOT learn non-SiteLink site-c"
-    );
-
-    assert!(
-        rib_b.routes().contains_key(&pfx_a),
-        "site-b must learn site-a via SiteLink"
-    );
-    assert!(
-        rib_b.routes().contains_key(&pfx_vpc),
-        "site-b must learn AWS VPC"
-    );
-    assert!(
-        !rib_b.routes().contains_key(&pfx_c),
-        "site-b must NOT learn non-SiteLink site-c"
-    );
-
-    // Non-SiteLink VIF (site-c) learns AWS VPC but NOT site-a or site-b.
-    assert!(
-        rib_c.routes().contains_key(&pfx_vpc),
-        "site-c must learn AWS VPC"
-    );
-    assert!(
-        !rib_c.routes().contains_key(&pfx_a),
-        "non-SiteLink site-c must NOT learn site-a"
-    );
-    assert!(
-        !rib_c.routes().contains_key(&pfx_b),
-        "non-SiteLink site-c must NOT learn site-b"
-    );
+    for (node, pfx, expected) in [
+        ("site-a", "172.16.2.0/24", true),
+        ("site-a", "10.10.0.0/16", true),
+        ("site-a", "172.16.3.0/24", false),
+        ("site-b", "172.16.1.0/24", true),
+        ("site-b", "10.10.0.0/16", true),
+        ("site-b", "172.16.3.0/24", false),
+        ("site-c", "10.10.0.0/16", true),
+        ("site-c", "172.16.1.0/24", false),
+        ("site-c", "172.16.2.0/24", false),
+    ] {
+        assert_eq!(
+            has_rib_route(&dp, node, DEFAULT_VRF, pfx),
+            expected,
+            "{node} route {pfx}"
+        );
+    }
 
     let engine = TracerouteEngine::new(&dp);
-
-    // SiteLink data-plane forwarding: site-a -> dxgw-1 -> site-b.
-    let a_to_b = engine.trace(
-        &StartLocation::node_vrf("site-a", DEFAULT_VRF),
-        tcp(
-            Ipv4Addr::new(172, 16, 1, 1),
-            Ipv4Addr::new(172, 16, 2, 1),
-            50_000,
-            443,
-        ),
+    assert_tcp_with_hops(
+        &engine,
+        "site-a",
+        ip4(172, 16, 1, 1),
+        ip4(172, 16, 2, 1),
+        443,
+        FlowDisposition::Accepted,
+        &["dxgw-1", "site-b"],
     );
-    assert!(
-        a_to_b.iter().any(|t| {
-            t.disposition == FlowDisposition::Accepted
-                && t.hops.iter().any(|h| h.node == "dxgw-1")
-                && t.hops.iter().any(|h| h.node == "site-b")
-        }),
-        "SiteLink traffic site-a -> dxgw-1 -> site-b must be Accepted: {a_to_b:?}"
-    );
-
-    // Non-SiteLink isolation: site-a -> site-c has no route.
-    let a_to_c = engine.trace(
-        &StartLocation::node_vrf("site-a", DEFAULT_VRF),
-        tcp(
-            Ipv4Addr::new(172, 16, 1, 1),
-            Ipv4Addr::new(172, 16, 3, 1),
-            50_001,
-            443,
-        ),
-    );
-    assert!(
-        a_to_c
-            .iter()
-            .all(|t| t.disposition == FlowDisposition::NoRoute),
-        "non-SiteLink site-c must be unreachable from site-a: {a_to_c:?}"
-    );
-
-    // Non-SiteLink site-c can still reach AWS VPC workloads.
-    let c_to_vpc = engine.trace(
-        &StartLocation::node_vrf("site-c", DEFAULT_VRF),
-        tcp(
-            Ipv4Addr::new(172, 16, 3, 1),
-            Ipv4Addr::new(10, 10, 1, 10),
-            50_002,
-            80,
-        ),
-    );
-    assert!(
-        c_to_vpc
-            .iter()
-            .any(|t| t.disposition == FlowDisposition::Accepted),
-        "non-SiteLink site-c must still reach AWS VPC workload: {c_to_vpc:?}"
+    assert_tcp_cases(
+        &engine,
+        &[
+            (
+                "site-a",
+                ip4(172, 16, 1, 1),
+                ip4(172, 16, 3, 1),
+                443,
+                FlowDisposition::NoRoute,
+                "non-SiteLink site-c must be unreachable from site-a",
+            ),
+            (
+                "site-c",
+                ip4(172, 16, 3, 1),
+                ip4(10, 10, 1, 10),
+                80,
+                FlowDisposition::Accepted,
+                "non-SiteLink site-c must still reach AWS VPC workload",
+            ),
+        ],
     );
 }
 
@@ -709,61 +477,33 @@ fn issue_761_aws_multi_eni_ec2_primary_default_route_and_source_based_routing() 
     let dp = Dataplane::from_snapshot(&snap);
     let engine = TracerouteEngine::new(&dp);
 
-    // 1. Source IP = primary ENI (10.0.1.10) -> exits eth0 -> subnet-a -> vpc-1 -> i-remote.
-    let from_primary = engine.trace(
-        &StartLocation::node_vrf("i-multi", DEFAULT_VRF),
-        tcp(
-            Ipv4Addr::new(10, 0, 1, 10),
-            Ipv4Addr::new(10, 0, 3, 10),
-            51_000,
-            443,
-        ),
-    );
-    assert!(
-        from_primary.iter().any(|t| {
-            t.disposition == FlowDisposition::Accepted
-                && t.hops.first().is_some_and(|h| {
-                    h.steps.iter().any(|s| {
-                        matches!(
-                            s,
-                            TraceHopStep::Routed {
-                                action: FibAction::Forward { egress_iface, .. },
-                                ..
-                            } if egress_iface == "eth0"
-                        )
+    // 1 & 2. Source IP = primary/secondary ENI -> egresses eth0 / eth1 via source-based routing.
+    for (src_ip, src_port, expected_iface) in [
+        (ip4(10, 0, 1, 10), 51_000, "eth0"),
+        (ip4(10, 0, 2, 10), 51_001, "eth1"),
+    ] {
+        let traces = engine.trace(
+            &StartLocation::node_vrf("i-multi", DEFAULT_VRF),
+            tcp(src_ip, ip4(10, 0, 3, 10), src_port, 443),
+        );
+        assert!(
+            traces.iter().any(|t| {
+                t.disposition == FlowDisposition::Accepted
+                    && t.hops.first().is_some_and(|h| {
+                        h.steps.iter().any(|s| {
+                            matches!(
+                                s,
+                                TraceHopStep::Routed {
+                                    action: FibAction::Forward { egress_iface, .. },
+                                    ..
+                                } if egress_iface == expected_iface
+                            )
+                        })
                     })
-                })
-        }),
-        "primary ENI source IP must egress eth0: {from_primary:?}"
-    );
-
-    // 2. Source IP = secondary ENI (10.0.2.10) -> source-based routing selects eni-table-eth1 -> exits eth1!
-    let from_secondary = engine.trace(
-        &StartLocation::node_vrf("i-multi", DEFAULT_VRF),
-        tcp(
-            Ipv4Addr::new(10, 0, 2, 10),
-            Ipv4Addr::new(10, 0, 3, 10),
-            51_001,
-            443,
-        ),
-    );
-    assert!(
-        from_secondary.iter().any(|t| {
-            t.disposition == FlowDisposition::Accepted
-                && t.hops.first().is_some_and(|h| {
-                    h.steps.iter().any(|s| {
-                        matches!(
-                            s,
-                            TraceHopStep::Routed {
-                                action: FibAction::Forward { egress_iface, .. },
-                                ..
-                            } if egress_iface == "eth1"
-                        )
-                    })
-                })
-        }),
-        "secondary ENI source IP must egress eth1 via source-based routing: {from_secondary:?}"
-    );
+            }),
+            "source IP {src_ip} must egress {expected_iface}: {traces:?}"
+        );
+    }
 
     // 3. Inbound reachability to both ENIs from remote subnet.
     for dst_ip in [Ipv4Addr::new(10, 0, 1, 10), Ipv4Addr::new(10, 0, 2, 10)] {

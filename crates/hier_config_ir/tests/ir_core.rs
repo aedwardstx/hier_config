@@ -15,6 +15,32 @@ use std::collections::BTreeSet;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::panic;
 
+fn emit_basic_tree(platform: Platform, model: &NeutralConfig) -> Result<Tree, RenderError> {
+    let mut tree = Tree::for_platform(platform);
+    if let Some(hostname) = &model.system.hostname {
+        tree.add_child(tree.root, &format!("hostname {hostname}"), true, true)?;
+    }
+    for iface in model.interfaces.values() {
+        let iface_id =
+            tree.add_child(tree.root, &format!("interface {}", iface.name), true, true)?;
+        if let Some(desc) = &iface.description {
+            tree.add_child(iface_id, &format!("description {desc}"), true, true)?;
+        }
+    }
+    Ok(tree)
+}
+
+fn sid(kind: StructureKind, name: &str) -> StructureId {
+    StructureId::new(kind, name)
+}
+
+fn empty_v4_acl(name: &str) -> IpAccessList {
+    IpAccessList {
+        name: name.to_string(),
+        lines: Vec::new(),
+    }
+}
+
 /// Minimal Cisco IOS mock codec that canonicalizes `Gi` -> `GigabitEthernet`
 /// and models `hostname` plus interface `description` lines, leaving all other
 /// commands as residuals.
@@ -73,18 +99,7 @@ impl PlatformCodec for MockIosCodec {
         model: &NeutralConfig,
         _vendor_ext: Option<&hier_config_ir::VendorExtension>,
     ) -> Result<Tree, RenderError> {
-        let mut tree = Tree::for_platform(Platform::CiscoIos);
-        if let Some(hostname) = &model.system.hostname {
-            tree.add_child(tree.root, &format!("hostname {hostname}"), true, true)?;
-        }
-        for iface in model.interfaces.values() {
-            let iface_id =
-                tree.add_child(tree.root, &format!("interface {}", iface.name), true, true)?;
-            if let Some(desc) = &iface.description {
-                tree.add_child(iface_id, &format!("description {desc}"), true, true)?;
-            }
-        }
-        Ok(tree)
+        emit_basic_tree(Platform::CiscoIos, model)
     }
 }
 
@@ -110,18 +125,7 @@ impl PlatformCodec for MockEosCodec {
         model: &NeutralConfig,
         _vendor_ext: Option<&hier_config_ir::VendorExtension>,
     ) -> Result<Tree, RenderError> {
-        let mut tree = Tree::for_platform(Platform::AristaEos);
-        if let Some(hostname) = &model.system.hostname {
-            tree.add_child(tree.root, &format!("hostname {hostname}"), true, true)?;
-        }
-        for iface in model.interfaces.values() {
-            let iface_id =
-                tree.add_child(tree.root, &format!("interface {}", iface.name), true, true)?;
-            if let Some(desc) = &iface.description {
-                tree.add_child(iface_id, &format!("description {desc}"), true, true)?;
-            }
-        }
-        Ok(tree)
+        emit_basic_tree(Platform::AristaEos, model)
     }
 }
 
@@ -483,27 +487,25 @@ interface Gi0/1
 
 #[test]
 fn redact_secret_line_handles_vendor_patterns_and_leaves_normal_lines_intact() {
-    assert_eq!(
-        redact_secret_line("enable secret 5 $1$abc$def"),
-        "enable secret 5 <REDACTED>"
-    );
-    assert_eq!(
-        redact_secret_line("snmp-server community my-comm RO 10"),
-        "snmp-server community <REDACTED> RO 10"
-    );
-    assert_eq!(
-        redact_secret_line(
-            r#"set system login user admin authentication encrypted-password "$6$salt hash""#
+    for (input, expected) in [
+        ("enable secret 5 $1$abc$def", "enable secret 5 <REDACTED>"),
+        (
+            "snmp-server community my-comm RO 10",
+            "snmp-server community <REDACTED> RO 10",
         ),
-        r#"set system login user admin authentication encrypted-password "<REDACTED>""#
-    );
-    assert_eq!(
-        redact_secret_line("interface GigabitEthernet0/1"),
-        "interface GigabitEthernet0/1"
-    );
+        (
+            r#"set system login user admin authentication encrypted-password "$6$salt hash""#,
+            r#"set system login user admin authentication encrypted-password "<REDACTED>""#,
+        ),
+        (
+            "interface GigabitEthernet0/1",
+            "interface GigabitEthernet0/1",
+        ),
+    ] {
+        assert_eq!(redact_secret_line(input), expected);
+    }
 }
 
-#[allow(clippy::too_many_lines)]
 fn sample_full_neutral_config() -> NeutralConfig {
     let mut model = NeutralConfig::new();
     model.set_hostname("rtr-1");
@@ -515,8 +517,7 @@ fn sample_full_neutral_config() -> NeutralConfig {
             route_distinguisher: Some("65001:100".to_string()),
             import_route_targets: BTreeSet::from(["65001:100".to_string()]),
             export_route_targets: BTreeSet::from(["65001:100".to_string()]),
-            max_ecmp_paths: None,
-            leak_policy: None,
+            ..NeutralVrf::default()
         },
     );
     model.switching_mut().vlans.insert(
@@ -546,19 +547,10 @@ fn sample_full_neutral_config() -> NeutralConfig {
             lines: vec![AclLine {
                 name: Some("allow-https".to_string()),
                 sequence: Some(10),
-                action: AclAction::Permit,
                 protocol: IpProtocol::Tcp,
                 src_prefix: Some("192.0.2.0/24".parse().expect("v4")),
-                dst_prefix: None,
-                src_ports: Vec::new(),
                 dst_ports: vec![PortRange::single(443)],
                 tcp_flags: Some(TcpFlags::require_all(TcpFlags::SYN)),
-                icmp_type: None,
-                icmp_code: None,
-                log: false,
-                src_object_group: None,
-                dst_object_group: None,
-                service_object_group: None,
                 ..AclLine::new(AclAction::Permit)
             }],
         },
@@ -583,18 +575,8 @@ fn sample_full_neutral_config() -> NeutralConfig {
             statements: vec![RoutePolicyStatement {
                 name: Some("term-1".to_string()),
                 sequence: Some(10),
-                action: RoutePolicyAction::Permit,
                 match_prefix_lists: vec!["RFC5737".to_string()],
-                match_acls: Vec::new(),
-                match_communities: Vec::new(),
-                match_as_path_lists: Vec::new(),
-                match_as_path_regex: None,
                 set_local_preference: Some(200),
-                set_metric: None,
-                set_next_hop: None,
-                set_as_path_prepend: Vec::new(),
-                set_communities: Vec::new(),
-                add_communities: Vec::new(),
                 ..RoutePolicyStatement::new(RoutePolicyAction::Permit)
             }],
         },
@@ -615,9 +597,9 @@ fn sample_full_neutral_config() -> NeutralConfig {
     });
     model
         .defined_structures_mut()
-        .insert(StructureId::new(StructureKind::Ipv4Acl, "EDGE_IN"));
+        .insert(sid(StructureKind::Ipv4Acl, "EDGE_IN"));
     model.structure_references_mut().push(StructureRef {
-        target: StructureId::new(StructureKind::Ipv4Acl, "EDGE_IN"),
+        target: sid(StructureKind::Ipv4Acl, "EDGE_IN"),
         context: "interface GigabitEthernet0/1 ingress_ipv4_acl".to_string(),
         line_text: Some("ip access-group EDGE_IN in".to_string()),
     });
@@ -910,21 +892,10 @@ fn build_overallocated_neutral_config() -> NeutralConfig {
         lines: Vec::with_capacity(128),
     };
     let mut line = AclLine {
-        name: None,
         sequence: Some(10),
-        action: AclAction::Permit,
         protocol: IpProtocol::Tcp,
-        src_prefix: None,
-        dst_prefix: None,
         src_ports: Vec::with_capacity(32),
         dst_ports: Vec::with_capacity(32),
-        tcp_flags: None,
-        icmp_type: None,
-        icmp_code: None,
-        log: false,
-        src_object_group: None,
-        dst_object_group: None,
-        service_object_group: None,
         ..AclLine::new(AclAction::Permit)
     };
     line.dst_ports.push(PortRange::single(443));
@@ -1064,6 +1035,7 @@ fn build_mixed_active_and_orphan_config() -> NeutralConfig {
         PbrEntry, PbrPolicy, SecurityZone, ServiceObjectGroup, SwitchportNacPolicy, VirtualServer,
         VrfLeakConfig, ZonePolicyRule,
     };
+    use std::sync::Arc;
 
     let mut cfg = NeutralConfig::new();
 
@@ -1088,20 +1060,9 @@ fn build_mixed_active_and_orphan_config() -> NeutralConfig {
         IpAccessList {
             name: "ACTIVE_ACL".to_string(),
             lines: vec![AclLine {
-                name: None,
                 sequence: Some(10),
-                action: AclAction::Permit,
                 protocol: IpProtocol::Tcp,
-                src_prefix: None,
-                dst_prefix: None,
-                src_ports: Vec::new(),
-                dst_ports: Vec::new(),
-                tcp_flags: None,
-                icmp_type: None,
-                icmp_code: None,
-                log: false,
                 src_object_group: Some("NET_PARENT".to_string()),
-                dst_object_group: None,
                 service_object_group: Some("SVC_PARENT".to_string()),
                 ..AclLine::new(AclAction::Permit)
             }],
@@ -1112,79 +1073,53 @@ fn build_mixed_active_and_orphan_config() -> NeutralConfig {
         IpAccessList {
             name: "ORPHAN_ACL".to_string(),
             lines: vec![AclLine {
-                name: None,
                 sequence: Some(10),
-                action: AclAction::Deny,
-                protocol: IpProtocol::Any,
-                src_prefix: None,
-                dst_prefix: None,
-                src_ports: Vec::new(),
-                dst_ports: Vec::new(),
-                tcp_flags: None,
-                icmp_type: None,
-                icmp_code: None,
-                log: false,
                 src_object_group: Some("ORPHAN_NET".to_string()),
-                dst_object_group: None,
-                service_object_group: None,
                 ..AclLine::new(AclAction::Deny)
             }],
         },
     );
-    cfg.security_mut().ipv6_acls.insert(
-        "SHUT_V6_ACL".to_string(),
-        Ipv6AccessList {
-            name: "SHUT_V6_ACL".to_string(),
-            lines: Vec::new(),
-        },
-    );
-    cfg.security_mut().ipv6_acls.insert(
-        "ORPHAN_V6_ACL".to_string(),
-        Ipv6AccessList {
-            name: "ORPHAN_V6_ACL".to_string(),
-            lines: Vec::new(),
-        },
-    );
+    for name in ["PBR_ACL", "NAT_ACL", "VIP_ACL", "NAC_ACL"] {
+        cfg.security_mut()
+            .ipv4_acls
+            .insert(name.to_string(), empty_v4_acl(name));
+    }
+    for name in ["SHUT_V6_ACL", "ORPHAN_V6_ACL"] {
+        cfg.security_mut().ipv6_acls.insert(
+            name.to_string(),
+            Ipv6AccessList {
+                name: name.to_string(),
+                lines: Vec::new(),
+            },
+        );
+    }
 
     let mut net_parent = NetworkObjectGroup::new("NET_PARENT");
     net_parent.nested_groups.push("NET_CHILD".to_string());
     cfg.security_mut()
         .network_object_groups
-        .insert("NET_PARENT".to_string(), std::sync::Arc::new(net_parent));
-    cfg.security_mut().network_object_groups.insert(
-        "NET_CHILD".to_string(),
-        std::sync::Arc::new(NetworkObjectGroup::new("NET_CHILD")),
-    );
-    cfg.security_mut().network_object_groups.insert(
-        "ORPHAN_NET".to_string(),
-        std::sync::Arc::new(NetworkObjectGroup::new("ORPHAN_NET")),
-    );
-    cfg.security_mut().network_object_groups.insert(
-        "FW_ACTIVE_NET".to_string(),
-        std::sync::Arc::new(NetworkObjectGroup::new("FW_ACTIVE_NET")),
-    );
-    cfg.security_mut().network_object_groups.insert(
-        "FW_DISABLED_NET".to_string(),
-        std::sync::Arc::new(NetworkObjectGroup::new("FW_DISABLED_NET")),
-    );
+        .insert("NET_PARENT".to_string(), Arc::new(net_parent));
+    for name in [
+        "NET_CHILD",
+        "ORPHAN_NET",
+        "FW_ACTIVE_NET",
+        "FW_DISABLED_NET",
+    ] {
+        cfg.security_mut()
+            .network_object_groups
+            .insert(name.to_string(), Arc::new(NetworkObjectGroup::new(name)));
+    }
 
     let mut svc_parent = ServiceObjectGroup::new("SVC_PARENT");
     svc_parent.nested_groups.push("SVC_CHILD".to_string());
     cfg.security_mut()
         .service_object_groups
-        .insert("SVC_PARENT".to_string(), std::sync::Arc::new(svc_parent));
-    cfg.security_mut().service_object_groups.insert(
-        "SVC_CHILD".to_string(),
-        std::sync::Arc::new(ServiceObjectGroup::new("SVC_CHILD")),
-    );
-    cfg.security_mut().service_object_groups.insert(
-        "FW_ACTIVE_SVC".to_string(),
-        std::sync::Arc::new(ServiceObjectGroup::new("FW_ACTIVE_SVC")),
-    );
-    cfg.security_mut().service_object_groups.insert(
-        "ORPHAN_SVC".to_string(),
-        std::sync::Arc::new(ServiceObjectGroup::new("ORPHAN_SVC")),
-    );
+        .insert("SVC_PARENT".to_string(), Arc::new(svc_parent));
+    for name in ["SVC_CHILD", "FW_ACTIVE_SVC", "ORPHAN_SVC"] {
+        cfg.security_mut()
+            .service_object_groups
+            .insert(name.to_string(), Arc::new(ServiceObjectGroup::new(name)));
+    }
 
     // PBR -> ACL.
     let mut active_pbr = PbrPolicy::new("ACTIVE_PBR");
@@ -1201,33 +1136,30 @@ fn build_mixed_active_and_orphan_config() -> NeutralConfig {
     cfg.overlays_mut()
         .pbr_policies
         .insert("ORPHAN_PBR".to_string(), PbrPolicy::new("ORPHAN_PBR"));
-    cfg.security_mut().ipv4_acls.insert(
-        "PBR_ACL".to_string(),
-        IpAccessList {
-            name: "PBR_ACL".to_string(),
-            lines: Vec::new(),
-        },
-    );
 
     // NAT rule -> NatPool + ACL.
-    cfg.security_mut().nat_pools.insert(
-        "ACTIVE_NAT_POOL".to_string(),
-        NatPool {
-            name: "ACTIVE_NAT_POOL".to_string(),
-            start_ip: Ipv4Addr::new(198, 51, 100, 10),
-            end_ip: Ipv4Addr::new(198, 51, 100, 20),
-            prefix_len: 24,
-        },
-    );
-    cfg.security_mut().nat_pools.insert(
-        "ORPHAN_NAT_POOL".to_string(),
-        NatPool {
-            name: "ORPHAN_NAT_POOL".to_string(),
-            start_ip: Ipv4Addr::new(203, 0, 113, 10),
-            end_ip: Ipv4Addr::new(203, 0, 113, 20),
-            prefix_len: 24,
-        },
-    );
+    for (name, start, end) in [
+        (
+            "ACTIVE_NAT_POOL",
+            Ipv4Addr::new(198, 51, 100, 10),
+            Ipv4Addr::new(198, 51, 100, 20),
+        ),
+        (
+            "ORPHAN_NAT_POOL",
+            Ipv4Addr::new(203, 0, 113, 10),
+            Ipv4Addr::new(203, 0, 113, 20),
+        ),
+    ] {
+        cfg.security_mut().nat_pools.insert(
+            name.to_string(),
+            NatPool {
+                name: name.to_string(),
+                start_ip: start,
+                end_ip: end,
+                prefix_len: 24,
+            },
+        );
+    }
     cfg.security_mut().nat_rules.push(NatRule {
         name: "snat-1".to_string(),
         direction: NatDirection::Source,
@@ -1245,13 +1177,6 @@ fn build_mixed_active_and_orphan_config() -> NeutralConfig {
         match_route_map: None,
         reversible: false,
     });
-    cfg.security_mut().ipv4_acls.insert(
-        "NAT_ACL".to_string(),
-        IpAccessList {
-            name: "NAT_ACL".to_string(),
-            lines: Vec::new(),
-        },
-    );
 
     // BGP -> RoutePolicy -> call_policy -> PrefixList / CommunityList / AsPathAccessList.
     let mut bgp = BgpProcess::new(65001);
@@ -1278,101 +1203,63 @@ fn build_mixed_active_and_orphan_config() -> NeutralConfig {
 
     let mut rm_root_stmt = RoutePolicyStatement::new(RoutePolicyAction::Permit);
     rm_root_stmt.call_policy = Some("RM_CHILD".to_string());
-    cfg.policy_mut().route_policies.insert(
-        "RM_ROOT".to_string(),
-        RoutePolicy {
-            name: "RM_ROOT".to_string(),
-            statements: vec![rm_root_stmt],
-        },
-    );
     let mut rm_child_stmt = RoutePolicyStatement::new(RoutePolicyAction::Permit);
     rm_child_stmt.match_prefix_lists.push("PL_USED".to_string());
     rm_child_stmt.match_communities.push("CL_USED".to_string());
     rm_child_stmt
         .match_as_path_lists
         .push("APL_USED".to_string());
-    cfg.policy_mut().route_policies.insert(
-        "RM_CHILD".to_string(),
-        RoutePolicy {
-            name: "RM_CHILD".to_string(),
-            statements: vec![rm_child_stmt],
-        },
-    );
-    cfg.policy_mut().route_policies.insert(
-        "RM_LEAK".to_string(),
-        RoutePolicy {
-            name: "RM_LEAK".to_string(),
-            statements: Vec::new(),
-        },
-    );
-    cfg.policy_mut().route_policies.insert(
-        "RM_RIB".to_string(),
-        RoutePolicy {
-            name: "RM_RIB".to_string(),
-            statements: Vec::new(),
-        },
-    );
-    cfg.policy_mut().route_policies.insert(
-        "RM_ORPHAN".to_string(),
-        RoutePolicy {
-            name: "RM_ORPHAN".to_string(),
-            statements: Vec::new(),
-        },
-    );
+    for (name, stmts) in [
+        ("RM_ROOT", vec![rm_root_stmt]),
+        ("RM_CHILD", vec![rm_child_stmt]),
+        ("RM_LEAK", Vec::new()),
+        ("RM_RIB", Vec::new()),
+        ("RM_ORPHAN", Vec::new()),
+    ] {
+        cfg.policy_mut().route_policies.insert(
+            name.to_string(),
+            RoutePolicy {
+                name: name.to_string(),
+                statements: stmts,
+            },
+        );
+    }
 
-    cfg.policy_mut().prefix_lists.insert(
-        "PL_USED".to_string(),
-        PrefixList {
-            name: "PL_USED".to_string(),
-            entries: Vec::new(),
-        },
-    );
-    cfg.policy_mut().prefix_lists.insert(
-        "PL_ORPHAN".to_string(),
-        PrefixList {
-            name: "PL_ORPHAN".to_string(),
-            entries: Vec::new(),
-        },
-    );
-    cfg.policy_mut().community_lists.insert(
-        "CL_USED".to_string(),
-        CommunityList {
-            name: "CL_USED".to_string(),
-            expanded: false,
-            entries: Vec::new(),
-        },
-    );
-    cfg.policy_mut().community_lists.insert(
-        "CL_ORPHAN".to_string(),
-        CommunityList {
-            name: "CL_ORPHAN".to_string(),
-            expanded: false,
-            entries: Vec::new(),
-        },
-    );
-    cfg.policy_mut().as_path_lists.insert(
-        "APL_USED".to_string(),
-        AsPathAccessList {
-            name: "APL_USED".to_string(),
-            entries: Vec::new(),
-        },
-    );
-    cfg.policy_mut().as_path_lists.insert(
-        "APL_ORPHAN".to_string(),
-        AsPathAccessList {
-            name: "APL_ORPHAN".to_string(),
-            entries: Vec::new(),
-        },
-    );
+    for name in ["PL_USED", "PL_ORPHAN"] {
+        cfg.policy_mut().prefix_lists.insert(
+            name.to_string(),
+            PrefixList {
+                name: name.to_string(),
+                entries: Vec::new(),
+            },
+        );
+    }
+    for name in ["CL_USED", "CL_ORPHAN"] {
+        cfg.policy_mut().community_lists.insert(
+            name.to_string(),
+            CommunityList {
+                name: name.to_string(),
+                expanded: false,
+                entries: Vec::new(),
+            },
+        );
+    }
+    for name in ["APL_USED", "APL_ORPHAN"] {
+        cfg.policy_mut().as_path_lists.insert(
+            name.to_string(),
+            AsPathAccessList {
+                name: name.to_string(),
+                entries: Vec::new(),
+            },
+        );
+    }
 
     // VIP -> LbPool + source_filter_acl.
-    cfg.services_mut()
-        .lb_pools
-        .insert("WEB_POOL".to_string(), LoadBalancerPool::new("WEB_POOL"));
-    cfg.services_mut().lb_pools.insert(
-        "ORPHAN_POOL".to_string(),
-        LoadBalancerPool::new("ORPHAN_POOL"),
-    );
+    for name in ["WEB_POOL", "ORPHAN_POOL"] {
+        cfg.services_mut()
+            .lb_pools
+            .insert(name.to_string(), LoadBalancerPool::new(name));
+    }
     let mut vip = VirtualServer::new(
         "WEB_VIP",
         IpAddr::V4(Ipv4Addr::new(203, 0, 113, 50)),
@@ -1382,13 +1269,6 @@ fn build_mixed_active_and_orphan_config() -> NeutralConfig {
     cfg.services_mut()
         .virtual_servers
         .insert(vip.name.clone(), vip);
-    cfg.security_mut().ipv4_acls.insert(
-        "VIP_ACL".to_string(),
-        IpAccessList {
-            name: "VIP_ACL".to_string(),
-            lines: Vec::new(),
-        },
-    );
 
     // NAC user role -> ACL (active because gi0 has nac_policy).
     let mut role = NacUserRole::new("CORP_ROLE");
@@ -1396,36 +1276,29 @@ fn build_mixed_active_and_orphan_config() -> NeutralConfig {
     cfg.services_mut()
         .nac_user_roles
         .insert(role.name.clone(), role);
-    cfg.security_mut().ipv4_acls.insert(
-        "NAC_ACL".to_string(),
-        IpAccessList {
-            name: "NAC_ACL".to_string(),
-            lines: Vec::new(),
-        },
-    );
 
     // Enabled vs disabled ZonePolicyRule.
     cfg.security_mut()
         .security_zones
         .insert("trust".to_string(), SecurityZone::new("trust"));
-    cfg.security_mut().zone_policies.push(std::sync::Arc::new(
+    cfg.security_mut().zone_policies.push(Arc::new(
         ZonePolicyRule::new("FW_ENABLED", AclAction::Permit)
             .with_src_zone("trust")
             .with_src_object_group("FW_ACTIVE_NET")
             .with_application("FW_ACTIVE_SVC")
             .with_enabled(true),
     ));
-    cfg.security_mut().zone_policies.push(std::sync::Arc::new(
+    cfg.security_mut().zone_policies.push(Arc::new(
         ZonePolicyRule::new("FW_DISABLED", AclAction::Permit)
             .with_src_zone("trust")
             .with_src_object_group("FW_DISABLED_NET")
             .with_enabled(false),
     ));
 
-    cfg.defined_structures_mut()
-        .insert(StructureId::new(StructureKind::Ipv4Acl, "ACTIVE_ACL"));
-    cfg.defined_structures_mut()
-        .insert(StructureId::new(StructureKind::Ipv4Acl, "ORPHAN_ACL"));
+    for name in ["ACTIVE_ACL", "ORPHAN_ACL"] {
+        cfg.defined_structures_mut()
+            .insert(sid(StructureKind::Ipv4Acl, name));
+    }
     cfg
 }
 
@@ -1442,31 +1315,33 @@ fn compute_active_structure_closure_and_prune_unreachable() {
         },
     );
     let active = cfg.compute_active_structure_closure_with_ext(Some(&junos_ext));
-    for expected in [
-        StructureId::new(StructureKind::Ipv4Acl, "ACTIVE_ACL"),
-        StructureId::new(StructureKind::Ipv6Acl, "SHUT_V6_ACL"),
-        StructureId::new(StructureKind::NetworkObjectGroup, "NET_CHILD"),
-        StructureId::new(StructureKind::ServiceObjectGroup, "SVC_CHILD"),
-        StructureId::new(StructureKind::NetworkObjectGroup, "FW_ACTIVE_NET"),
-        StructureId::new(StructureKind::ServiceObjectGroup, "FW_ACTIVE_SVC"),
-        StructureId::new(StructureKind::Ipv4Acl, "PBR_ACL"),
-        StructureId::new(StructureKind::Ipv4Acl, "NAT_ACL"),
-        StructureId::new(StructureKind::NatPool, "ACTIVE_NAT_POOL"),
-        StructureId::new(StructureKind::PrefixList, "PL_USED"),
-        StructureId::new(StructureKind::CommunityList, "CL_USED"),
-        StructureId::new(StructureKind::AsPathAccessList, "APL_USED"),
-        StructureId::new(StructureKind::RoutePolicy, "RM_LEAK"),
-        StructureId::new(StructureKind::LbPool, "WEB_POOL"),
-        StructureId::new(StructureKind::Ipv4Acl, "VIP_ACL"),
-        StructureId::new(StructureKind::Ipv4Acl, "NAC_ACL"),
+    for (kind, name) in [
+        (StructureKind::Ipv4Acl, "ACTIVE_ACL"),
+        (StructureKind::Ipv6Acl, "SHUT_V6_ACL"),
+        (StructureKind::NetworkObjectGroup, "NET_CHILD"),
+        (StructureKind::ServiceObjectGroup, "SVC_CHILD"),
+        (StructureKind::NetworkObjectGroup, "FW_ACTIVE_NET"),
+        (StructureKind::ServiceObjectGroup, "FW_ACTIVE_SVC"),
+        (StructureKind::Ipv4Acl, "PBR_ACL"),
+        (StructureKind::Ipv4Acl, "NAT_ACL"),
+        (StructureKind::NatPool, "ACTIVE_NAT_POOL"),
+        (StructureKind::PrefixList, "PL_USED"),
+        (StructureKind::CommunityList, "CL_USED"),
+        (StructureKind::AsPathAccessList, "APL_USED"),
+        (StructureKind::RoutePolicy, "RM_LEAK"),
+        (StructureKind::LbPool, "WEB_POOL"),
+        (StructureKind::Ipv4Acl, "VIP_ACL"),
+        (StructureKind::Ipv4Acl, "NAC_ACL"),
     ] {
+        let expected = sid(kind, name);
         assert!(active.contains(&expected), "missing active {expected:?}");
     }
-    for unexpected in [
-        StructureId::new(StructureKind::Ipv4Acl, "ORPHAN_ACL"),
-        StructureId::new(StructureKind::NetworkObjectGroup, "FW_DISABLED_NET"),
-        StructureId::new(StructureKind::FirewallPolicy, "FW_DISABLED"),
+    for (kind, name) in [
+        (StructureKind::Ipv4Acl, "ORPHAN_ACL"),
+        (StructureKind::NetworkObjectGroup, "FW_DISABLED_NET"),
+        (StructureKind::FirewallPolicy, "FW_DISABLED"),
     ] {
+        let unexpected = sid(kind, name);
         assert!(
             !active.contains(&unexpected),
             "unexpected active {unexpected:?}"
@@ -1474,32 +1349,35 @@ fn compute_active_structure_closure_and_prune_unreachable() {
     }
 
     let pruned = cfg.prune_unreachable_structures(&active);
-    let expected_pruned = BTreeSet::from([
-        StructureId::new(StructureKind::Ipv4Acl, "ORPHAN_ACL"),
-        StructureId::new(StructureKind::Ipv6Acl, "ORPHAN_V6_ACL"),
-        StructureId::new(StructureKind::NetworkObjectGroup, "ORPHAN_NET"),
-        StructureId::new(StructureKind::NetworkObjectGroup, "FW_DISABLED_NET"),
-        StructureId::new(StructureKind::ServiceObjectGroup, "ORPHAN_SVC"),
-        StructureId::new(StructureKind::PrefixList, "PL_ORPHAN"),
-        StructureId::new(StructureKind::CommunityList, "CL_ORPHAN"),
-        StructureId::new(StructureKind::AsPathAccessList, "APL_ORPHAN"),
-        StructureId::new(StructureKind::RoutePolicy, "RM_ORPHAN"),
-        StructureId::new(StructureKind::NatPool, "ORPHAN_NAT_POOL"),
-        StructureId::new(StructureKind::PbrPolicy, "ORPHAN_PBR"),
-        StructureId::new(StructureKind::LbPool, "ORPHAN_POOL"),
-        StructureId::new(StructureKind::FirewallPolicy, "FW_DISABLED"),
-    ]);
+    let expected_pruned: BTreeSet<StructureId> = [
+        (StructureKind::Ipv4Acl, "ORPHAN_ACL"),
+        (StructureKind::Ipv6Acl, "ORPHAN_V6_ACL"),
+        (StructureKind::NetworkObjectGroup, "ORPHAN_NET"),
+        (StructureKind::NetworkObjectGroup, "FW_DISABLED_NET"),
+        (StructureKind::ServiceObjectGroup, "ORPHAN_SVC"),
+        (StructureKind::PrefixList, "PL_ORPHAN"),
+        (StructureKind::CommunityList, "CL_ORPHAN"),
+        (StructureKind::AsPathAccessList, "APL_ORPHAN"),
+        (StructureKind::RoutePolicy, "RM_ORPHAN"),
+        (StructureKind::NatPool, "ORPHAN_NAT_POOL"),
+        (StructureKind::PbrPolicy, "ORPHAN_PBR"),
+        (StructureKind::LbPool, "ORPHAN_POOL"),
+        (StructureKind::FirewallPolicy, "FW_DISABLED"),
+    ]
+    .into_iter()
+    .map(|(k, n)| sid(k, n))
+    .collect();
     assert_eq!(pruned, expected_pruned);
     assert_eq!(cfg.dormant_structures.as_deref(), Some(&expected_pruned));
     assert!(
         cfg.defined_structures
             .as_deref()
-            .is_some_and(|s| s.contains(&StructureId::new(StructureKind::Ipv4Acl, "ACTIVE_ACL")))
+            .is_some_and(|s| s.contains(&sid(StructureKind::Ipv4Acl, "ACTIVE_ACL")))
     );
     assert!(
         !cfg.defined_structures
             .as_deref()
-            .is_some_and(|s| s.contains(&StructureId::new(StructureKind::Ipv4Acl, "ORPHAN_ACL")))
+            .is_some_and(|s| s.contains(&sid(StructureKind::Ipv4Acl, "ORPHAN_ACL")))
     );
     assert_eq!(cfg.zone_policies().len(), 1);
     assert_eq!(cfg.zone_policies()[0].name, "FW_ENABLED");
@@ -1519,20 +1397,8 @@ fn active_structure_closure_handles_cycles_in_nested_groups_and_route_policies()
         IpAccessList {
             name: "CYCLE_ACL".to_string(),
             lines: vec![AclLine {
-                name: None,
                 sequence: Some(10),
-                action: AclAction::Permit,
-                protocol: IpProtocol::Any,
-                src_prefix: None,
-                dst_prefix: None,
-                src_ports: Vec::new(),
-                dst_ports: Vec::new(),
-                tcp_flags: None,
-                icmp_type: None,
-                icmp_code: None,
-                log: false,
                 src_object_group: Some("G_A".to_string()),
-                dst_object_group: None,
                 service_object_group: Some("S_SELF".to_string()),
                 ..AclLine::new(AclAction::Permit)
             }],
@@ -1719,21 +1585,7 @@ impl PlatformCodec for MockPolicyCodec {
                     let child_text = &canonical_tree.arena[child_id].text;
                     if child_text.contains("permit") {
                         acl.lines.push(AclLine {
-                            name: None,
                             sequence: Some(10),
-                            action: AclAction::Permit,
-                            protocol: IpProtocol::Any,
-                            src_prefix: None,
-                            dst_prefix: None,
-                            src_ports: Vec::new(),
-                            dst_ports: Vec::new(),
-                            tcp_flags: None,
-                            icmp_type: None,
-                            icmp_code: None,
-                            log: false,
-                            src_object_group: None,
-                            dst_object_group: None,
-                            service_object_group: None,
                             ..AclLine::new(AclAction::Permit)
                         });
                         consumed.mark(child_id);

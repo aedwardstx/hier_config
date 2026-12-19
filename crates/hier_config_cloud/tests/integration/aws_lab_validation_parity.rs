@@ -23,19 +23,15 @@ use hier_config_cloud::{
     load_aws_json_into_snapshot, lower_aws_into_snapshot, parse_aws_snapshot_json,
 };
 use hier_config_dataplane::{
-    BddArena, Dataplane, FibAction, FlowDisposition, HeaderSpace, Ipv4Prefix as HsIpv4Prefix,
+    BddArena, Dataplane, FibAction, Flow, FlowDisposition, HeaderSpace, Ipv4Prefix as HsIpv4Prefix,
     PortRange as HsPortRange, StartLocation, SymbolicReachabilityEngine, TcpFlags, TcpFlagsMatch,
     TraceHopStep, TracerouteEngine,
 };
-use hier_config_ir::{
-    BgpNeighbor, BgpProcess, DEFAULT_VRF, IpPrefix, NatDirection, NeutralConfig,
-    NeutralDeviceConfig, NeutralInterface, SnatMode,
-};
-use hier_config_topology::{
-    HostEndpoint, Layer1Edge, Layer1Topology, NetworkSnapshot, NodeInterface,
-};
+use hier_config_ir::{DEFAULT_VRF, NatDirection, SnatMode};
+use hier_config_topology::NetworkSnapshot;
 
 #[test]
+#[allow(clippy::too_many_lines)]
 fn lv30_aws_nat_gateway_stateful_outbound_snat_and_return_reachability() {
     let aws_json = r#"{
         "Vpcs": [{ "VpcId": "vpc-prod", "CidrBlock": "10.0.0.0/16", "SecondaryCidrBlocks": ["100.64.0.0/16"] }],
@@ -284,6 +280,7 @@ fn lv36_aws_nat_gateway_blocks_unsolicited_inbound_and_asymmetric_return_tcp() {
 }
 
 #[test]
+#[allow(clippy::too_many_lines)]
 fn lv35_aws_nlb_client_ip_preservation_and_self_hairpin_blocking() {
     let aws_json = r#"{
         "Vpcs": [{ "VpcId": "vpc-lb", "CidrBlock": "10.10.0.0/16" }],
@@ -420,6 +417,21 @@ fn lv35_aws_nlb_client_ip_preservation_and_self_hairpin_blocking() {
     );
 }
 
+fn assert_tcp_flow_cases_on(
+    engine: &TracerouteEngine<'_>,
+    node: &str,
+    flows: &[Flow],
+    expected: FlowDisposition,
+) {
+    for &flow in flows {
+        let traces = engine.trace(&StartLocation::node_vrf(node, DEFAULT_VRF), flow);
+        assert!(
+            traces.iter().all(|t| t.disposition == expected),
+            "expected {expected:?} from {node} for {flow:?}, got {traces:?}"
+        );
+    }
+}
+
 #[test]
 fn lv33_aws_s3_endpoint_allows_only_http_https_and_icmp() {
     let aws_json = r#"{
@@ -437,32 +449,28 @@ fn lv33_aws_s3_endpoint_allows_only_http_https_and_icmp() {
     let engine = TracerouteEngine::new(&dp);
 
     for s3_dst in [ip4(52, 216, 0, 1), ip4(10, 20, 1, 60)] {
-        for allowed in [
-            tcp_syn(ip4(10, 20, 1, 10), s3_dst, 55_000, 80),
-            tcp_syn(ip4(10, 20, 1, 10), s3_dst, 55_001, 443),
-            icmp_echo(ip4(10, 20, 1, 10), s3_dst),
-        ] {
-            let traces = engine.trace(&StartLocation::node_vrf("i-app", DEFAULT_VRF), allowed);
-            assert!(
-                traces
-                    .iter()
-                    .any(|t| t.disposition == FlowDisposition::Accepted)
-            );
-        }
-        for denied in [
-            tcp_syn(ip4(10, 20, 1, 10), s3_dst, 55_010, 22),
-            tcp_syn(ip4(10, 20, 1, 10), s3_dst, 55_011, 8080),
-            tcp_syn(ip4(10, 20, 1, 10), s3_dst, 443, 22),
-            udp_flow(ip4(10, 20, 1, 10), s3_dst, 55_012, 53),
-            udp_flow(ip4(10, 20, 1, 10), s3_dst, 55_013, 443),
-        ] {
-            let traces = engine.trace(&StartLocation::node_vrf("i-app", DEFAULT_VRF), denied);
-            assert!(
-                traces
-                    .iter()
-                    .all(|t| t.disposition == FlowDisposition::DeniedIn)
-            );
-        }
+        assert_tcp_flow_cases_on(
+            &engine,
+            "i-app",
+            &[
+                tcp_syn(ip4(10, 20, 1, 10), s3_dst, 55_000, 80),
+                tcp_syn(ip4(10, 20, 1, 10), s3_dst, 55_001, 443),
+                icmp_echo(ip4(10, 20, 1, 10), s3_dst),
+            ],
+            FlowDisposition::Accepted,
+        );
+        assert_tcp_flow_cases_on(
+            &engine,
+            "i-app",
+            &[
+                tcp_syn(ip4(10, 20, 1, 10), s3_dst, 55_010, 22),
+                tcp_syn(ip4(10, 20, 1, 10), s3_dst, 55_011, 8080),
+                tcp_syn(ip4(10, 20, 1, 10), s3_dst, 443, 22),
+                udp_flow(ip4(10, 20, 1, 10), s3_dst, 55_012, 53),
+                udp_flow(ip4(10, 20, 1, 10), s3_dst, 55_013, 443),
+            ],
+            FlowDisposition::DeniedIn,
+        );
     }
 
     assert_flow_cases(
@@ -477,13 +485,14 @@ fn lv33_aws_s3_endpoint_allows_only_http_https_and_icmp() {
 }
 
 #[test]
+#[allow(clippy::too_many_lines)]
 fn lv32_aws_vpn_gateway_endpoint_ip_tcp_filtering_and_transit() {
     let aws_json = r#"{
         "Vpcs": [{ "VpcId": "vpc-vpn", "CidrBlock": "10.30.0.0/16" }],
         "Subnets": [{ "SubnetId": "sub-app", "VpcId": "vpc-vpn", "CidrBlock": "10.30.1.0/24" }],
         "VpnGateways": [{
             "VpnGatewayId": "vgw-sec", "AmazonSideAsn": 64512, "AttachedVpcIds": ["vpc-vpn"],
-            "BgpPeers": [{ "LocalIp": "169.254.44.1", "PeerIp": "169.254.44.2", "PeerAsn": 65001, "PrefixLen": 30, "RemoteDevice": "cgw-1", "RemoteInterface": "Tunnel0" }]
+            "BgpPeers": [{ "LocalIp": "169.254.44.1", "PeerIp": "169.254.44.2", "PeerAsn": 65001, "PrefixLen": 30, "RemoteDevice": "cgw-1", "RemoteInterface": "GigabitEthernet0/0" }]
         }],
         "RouteTables": [{
             "RouteTableId": "rt-vpn", "VpcId": "vpc-vpn", "SubnetIds": ["sub-app"],
@@ -495,42 +504,19 @@ fn lv32_aws_vpn_gateway_endpoint_ip_tcp_filtering_and_transit() {
         "Instances": [{ "InstanceId": "i-app", "SubnetId": "sub-app", "PrivateIp": "10.30.1.10" }]
     }"#;
 
-    let mut cgw = NeutralConfig::new();
-    cgw.system.hostname = Some("cgw-1".to_string());
-    let mut tun0 = NeutralInterface::new("Tunnel0");
-    tun0.l3_mut()
-        .ipv4_addresses
-        .push("169.254.44.2/30".parse().expect("tun"));
-    cgw.interfaces.insert("Tunnel0".to_string(), tun0);
-    let mut lan0 = NeutralInterface::new("GigabitEthernet0/0");
-    lan0.l3_mut()
-        .ipv4_addresses
-        .push("172.16.10.1/24".parse().expect("lan"));
-    cgw.interfaces
-        .insert("GigabitEthernet0/0".to_string(), lan0);
-
-    let mut bgp = BgpProcess::new(65_001);
-    bgp.router_id = Some(ip4(169, 254, 44, 2));
-    bgp.networks
-        .push(IpPrefix::V4("172.16.10.0/24".parse().expect("net")));
-    let mut nbr = BgpNeighbor::new(IpAddr::V4(ip4(169, 254, 44, 1)));
-    nbr.remote_as = Some(64_512);
-    bgp.neighbors.insert(IpAddr::V4(ip4(169, 254, 44, 1)), nbr);
-    cgw.routing.bgp_processes.push(bgp);
-
-    let mut onprem_host = HostEndpoint::new("onprem-host", "eth0")
-        .with_ipv4("172.16.10.10/24".parse().expect("host"));
-    onprem_host.gateway_ipv4 = Some(ip4(172, 16, 10, 1));
-    let mut l1 = Layer1Topology::new();
-    l1.add_edge(Layer1Edge::new(
-        NodeInterface::new("onprem-host", "eth0"),
-        NodeInterface::new("cgw-1", "GigabitEthernet0/0"),
-    ));
-
-    let mut snap = NetworkSnapshot::new()
-        .with_device("cgw-1", NeutralDeviceConfig::from_model(cgw))
-        .with_host(onprem_host)
-        .with_layer1(l1);
+    let mut snap = crate::common::onprem_bgp_host_snapshot(
+        "cgw-1",
+        65_001,
+        "169.254.44.2/30",
+        ip4(169, 254, 44, 2),
+        ip4(169, 254, 44, 1),
+        64_512,
+        "172.16.10.1/24",
+        "172.16.10.0/24",
+        "onprem-host",
+        "172.16.10.10/24",
+        ip4(172, 16, 10, 1),
+    );
     load_aws_json_into_snapshot(&mut snap, aws_json).expect("load aws");
 
     let dp = Dataplane::from_snapshot(&snap);
