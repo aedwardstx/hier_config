@@ -23,6 +23,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::bdd::{BddArena, BddId, BddLimitError};
 use crate::header_space::{HeaderSpace, VAR_IP_VERSION};
+use crate::ip_family::{IpFamily, Ipv4, Ipv6};
 use crate::rib::{MAX_RECURSION_DEPTH, ResolvedNextHop, RibNextHop, VrfRib};
 use crate::route_arena::{
     CompactNextHop, IfaceOrdinal, NeighborSlot, NextHopGroupId, PackedRibEntry, PackedVrfRib,
@@ -174,23 +175,23 @@ impl RelativeVrfFib {
     /// Collects all IPv4 `(Ipv4Prefix, action_set_id)` entries via iterative DFS over the trie.
     #[must_use]
     pub fn collect_v4_entries(&self) -> Vec<(Ipv4Prefix, u32)> {
-        self.v4.collect_v4_entries()
+        self.v4.collect_entries::<Ipv4>()
     }
 
     /// Collects all IPv6 `(Ipv6Prefix, action_set_id)` entries via iterative DFS over the trie.
     #[must_use]
     pub fn collect_v6_entries(&self) -> Vec<(Ipv6Prefix, u32)> {
-        self.v6.collect_v6_entries()
+        self.v6.collect_entries::<Ipv6>()
     }
 
     /// Visits every IPv4 `(Ipv4Prefix, action_set_id)` entry via iterative DFS without allocating.
     pub fn for_each_v4_entry(&self, f: impl FnMut(Ipv4Prefix, u32)) {
-        self.v4.for_each_v4(f);
+        self.v4.for_each::<Ipv4>(f);
     }
 
     /// Visits every IPv6 `(Ipv6Prefix, action_set_id)` entry via iterative DFS without allocating.
     pub fn for_each_v6_entry(&self, f: impl FnMut(Ipv6Prefix, u32)) {
-        self.v6.for_each_v6(f);
+        self.v6.for_each::<Ipv6>(f);
     }
 
     /// Returns the relative action sets indexed by trie node values.
@@ -355,35 +356,12 @@ impl PrefixTrie {
         Self { nodes, len: 0 }
     }
 
-    fn insert_v4(&mut self, bits: u32, prefix_len: u8, value: u32) {
-        let len = prefix_len.min(32);
+    #[inline]
+    fn insert<F: IpFamily>(&mut self, bits: F::Bits, prefix_len: u8, value: u32) {
+        let len = prefix_len.min(F::BITS);
         let mut idx = 0usize;
         for bit_pos in 0..len {
-            let shift = u32::from(31 - bit_pos);
-            let bit = usize::from(((bits >> shift) & 1) != 0);
-            let next = self.nodes[idx].children[bit];
-            if next == NO_CHILD {
-                let next_idx = self.nodes.len();
-                self.nodes.push(TrieNode::empty());
-                self.nodes[idx].children[bit] =
-                    u32::try_from(next_idx).unwrap_or_else(|_| unreachable!());
-                idx = next_idx;
-            } else {
-                idx = next as usize;
-            }
-        }
-        if self.nodes[idx].value == NO_VALUE {
-            self.len += 1;
-        }
-        self.nodes[idx].value = value;
-    }
-
-    fn insert_v6(&mut self, bits: u128, prefix_len: u8, value: u32) {
-        let len = prefix_len.min(128);
-        let mut idx = 0usize;
-        for bit_pos in 0..len {
-            let shift = u32::from(127 - bit_pos);
-            let bit = usize::from(((bits >> shift) & 1) != 0);
+            let bit = usize::from(F::bit_at(bits, bit_pos));
             let next = self.nodes[idx].children[bit];
             if next == NO_CHILD {
                 let next_idx = self.nodes.len();
@@ -403,35 +381,20 @@ impl PrefixTrie {
 
     /// Returns `true` if the exact prefix `(bits, prefix_len)` is stored in this trie
     /// with value `expected_val`.
-    fn contains_exact_v4(&self, bits: u32, prefix_len: u8, expected_val: u32) -> bool {
+    #[inline]
+    fn contains_exact<F: IpFamily>(
+        &self,
+        bits: F::Bits,
+        prefix_len: u8,
+        expected_val: u32,
+    ) -> bool {
         if self.len == 0 {
             return false;
         }
-        let len = prefix_len.min(32);
+        let len = prefix_len.min(F::BITS);
         let mut idx = 0usize;
         for bit_pos in 0..len {
-            let shift = u32::from(31 - bit_pos);
-            let bit = usize::from(((bits >> shift) & 1) != 0);
-            let next = self.nodes[idx].children[bit];
-            if next == NO_CHILD {
-                return false;
-            }
-            idx = next as usize;
-        }
-        self.nodes[idx].value == expected_val
-    }
-
-    /// Returns `true` if the exact prefix `(bits, prefix_len)` is stored in this trie
-    /// with value `expected_val`.
-    fn contains_exact_v6(&self, bits: u128, prefix_len: u8, expected_val: u32) -> bool {
-        if self.len == 0 {
-            return false;
-        }
-        let len = prefix_len.min(128);
-        let mut idx = 0usize;
-        for bit_pos in 0..len {
-            let shift = u32::from(127 - bit_pos);
-            let bit = usize::from(((bits >> shift) & 1) != 0);
+            let bit = usize::from(F::bit_at(bits, bit_pos));
             let next = self.nodes[idx].children[bit];
             if next == NO_CHILD {
                 return false;
@@ -510,26 +473,25 @@ impl PrefixTrie {
         Ok((best_len, best_val))
     }
 
-    /// Visits every `(Ipv4Prefix, value)` stored in this trie via iterative pre-order DFS
+    /// Visits every `(F::IrPrefix, value)` stored in this trie via iterative pre-order DFS
     /// (ascending bit-path order, zero recursion).
-    fn for_each_v4(&self, mut f: impl FnMut(Ipv4Prefix, u32)) {
+    #[inline]
+    fn for_each<F: IpFamily>(&self, mut f: impl FnMut(F::IrPrefix, u32)) {
         if self.len == 0 {
             return;
         }
-        let mut stack: Vec<(usize, u32, u8)> = Vec::with_capacity(33);
-        stack.push((0, 0, 0));
+        let mut stack: Vec<(usize, F::Bits, u8)> = Vec::with_capacity(usize::from(F::BITS) + 1);
+        stack.push((0, F::zero_bits(), 0));
         while let Some((idx, bits, depth)) = stack.pop() {
             let node = &self.nodes[idx];
             if node.value != NO_VALUE {
-                let prefix = Ipv4Prefix::new(Ipv4Addr::from_bits(bits), depth)
-                    .unwrap_or_else(|_| unreachable!());
+                let prefix = F::ir_prefix_from_bits(bits, depth).unwrap_or_else(|| unreachable!());
                 f(prefix, node.value);
             }
-            if depth < 32 {
-                let shift = u32::from(31 - depth);
+            if depth < F::BITS {
                 let c1 = node.children[1];
                 if c1 != NO_CHILD {
-                    stack.push((c1 as usize, bits | (1u32 << shift), depth + 1));
+                    stack.push((c1 as usize, F::set_bit(bits, depth), depth + 1));
                 }
                 let c0 = node.children[0];
                 if c0 != NO_CHILD {
@@ -539,55 +501,21 @@ impl PrefixTrie {
         }
     }
 
-    /// Visits every `(Ipv6Prefix, value)` stored in this trie via iterative pre-order DFS
-    /// (ascending bit-path order, zero recursion).
-    fn for_each_v6(&self, mut f: impl FnMut(Ipv6Prefix, u32)) {
-        if self.len == 0 {
-            return;
-        }
-        let mut stack: Vec<(usize, u128, u8)> = Vec::with_capacity(129);
-        stack.push((0, 0, 0));
-        while let Some((idx, bits, depth)) = stack.pop() {
-            let node = &self.nodes[idx];
-            if node.value != NO_VALUE {
-                let prefix = Ipv6Prefix::new(Ipv6Addr::from_bits(bits), depth)
-                    .unwrap_or_else(|_| unreachable!());
-                f(prefix, node.value);
-            }
-            if depth < 128 {
-                let shift = u32::from(127 - depth);
-                let c1 = node.children[1];
-                if c1 != NO_CHILD {
-                    stack.push((c1 as usize, bits | (1u128 << shift), depth + 1));
-                }
-                let c0 = node.children[0];
-                if c0 != NO_CHILD {
-                    stack.push((c0 as usize, bits, depth + 1));
-                }
-            }
-        }
-    }
-
-    fn collect_v4_entries(&self) -> Vec<(Ipv4Prefix, u32)> {
+    #[inline]
+    fn collect_entries<F: IpFamily>(&self) -> Vec<(F::IrPrefix, u32)> {
         let mut out = Vec::with_capacity(self.len);
-        self.for_each_v4(|prefix, id| out.push((prefix, id)));
+        self.for_each::<F>(|prefix, id| out.push((prefix, id)));
         out
     }
 
-    fn collect_v6_entries(&self) -> Vec<(Ipv6Prefix, u32)> {
-        let mut out = Vec::with_capacity(self.len);
-        self.for_each_v6(|prefix, id| out.push((prefix, id)));
-        out
-    }
-
-    fn lookup_v4_with_len(&self, bits: u32) -> (i16, u32) {
+    #[inline]
+    fn lookup_with_len<F: IpFamily>(&self, bits: F::Bits) -> (i16, u32) {
         let mut idx = 0usize;
         let root_val = self.nodes[0].value;
         let mut best_val = root_val;
         let mut best_len: i16 = if root_val == NO_VALUE { -1 } else { 0 };
-        for bit_pos in 0..32u8 {
-            let shift = u32::from(31 - bit_pos);
-            let bit = usize::from(((bits >> shift) & 1) != 0);
+        for bit_pos in 0..F::BITS {
+            let bit = usize::from(F::bit_at(bits, bit_pos));
             let next = self.nodes[idx].children[bit];
             if next == NO_CHILD {
                 break;
@@ -644,28 +572,6 @@ impl PrefixTrie {
             (best_len[6], best_val[6]),
             (best_len[7], best_val[7]),
         ]
-    }
-
-    fn lookup_v6_with_len(&self, bits: u128) -> (i16, u32) {
-        let mut idx = 0usize;
-        let root_val = self.nodes[0].value;
-        let mut best_val = root_val;
-        let mut best_len: i16 = if root_val == NO_VALUE { -1 } else { 0 };
-        for bit_pos in 0..128u8 {
-            let shift = u32::from(127 - bit_pos);
-            let bit = usize::from(((bits >> shift) & 1) != 0);
-            let next = self.nodes[idx].children[bit];
-            if next == NO_CHILD {
-                break;
-            }
-            idx = next as usize;
-            let val = self.nodes[idx].value;
-            if val != NO_VALUE {
-                best_val = val;
-                best_len = i16::from(bit_pos) + 1;
-            }
-        }
-        (best_len, best_val)
     }
 }
 
@@ -789,12 +695,12 @@ fn compute_relative_fib_hash(
         }
     }
     h.write_u64(0xA4_0000_0000_0000 | (v4.len as u64));
-    v4.for_each_v4(|prefix, id| {
+    v4.for_each::<Ipv4>(|prefix, id| {
         h.write_u64((u64::from(prefix.network().to_bits()) << 32) | u64::from(prefix.prefix_len()));
         h.write_u64(u64::from(id));
     });
     h.write_u64(0xA6_0000_0000_0000 | (v6.len as u64));
-    v6.for_each_v6(|prefix, id| {
+    v6.for_each::<Ipv6>(|prefix, id| {
         h.write_u128(prefix.network().to_bits());
         h.write_u64((u64::from(prefix.prefix_len()) << 32) | u64::from(id));
     });
@@ -1244,37 +1150,21 @@ fn find_dominant_dynamic_action_id<P>(entries: &[(P, u32, bool)]) -> Option<u32>
     Some(dom_id)
 }
 
-/// Returns `true` if `non_local` (sorted ascending by [`Ipv4Prefix`]) contains at least one
-/// peer `/32` prefix in the same `/16` block as `host`, indicating `/32` loopbacks from this
-/// pool are advertised into dynamic routing across sibling routers.
-fn has_peer_host_route_v4(host: Ipv4Prefix, non_local: &[(Ipv4Prefix, u32, bool)]) -> bool {
-    let block_hi = host.network().to_bits() & 0xFFFF_0000;
-    let start_pfx =
-        Ipv4Prefix::new(Ipv4Addr::from_bits(block_hi), 0).unwrap_or_else(|_| unreachable!());
+/// Returns `true` if `non_local` (sorted ascending by `F::IrPrefix`) contains at least one
+/// peer host route (`/32` or `/128`) in the same `/16` (IPv4) or `/64` (IPv6) block as `host`.
+#[inline]
+fn has_peer_host_route<F: IpFamily>(
+    host: F::IrPrefix,
+    non_local: &[(F::IrPrefix, u32, bool)],
+) -> bool {
+    let block_hi = F::mask_bits(F::ir_prefix_to_bits(host), F::PEER_HOST_BLOCK_LEN);
+    let start_pfx = F::ir_prefix_from_bits(block_hi, 0).unwrap_or_else(|| unreachable!());
     let start = non_local.partition_point(|&(p, _, _)| p < start_pfx);
     for &(p, _, _) in &non_local[start..] {
-        if (p.network().to_bits() & 0xFFFF_0000) != block_hi {
+        if F::mask_bits(F::ir_prefix_to_bits(p), F::PEER_HOST_BLOCK_LEN) != block_hi {
             break;
         }
-        if p.prefix_len() == 32 && p != host {
-            return true;
-        }
-    }
-    false
-}
-
-/// Returns `true` if `non_local` (sorted ascending by [`Ipv6Prefix`]) contains at least one
-/// peer `/128` prefix in the same `/64` block as `host`.
-fn has_peer_host_route_v6(host: Ipv6Prefix, non_local: &[(Ipv6Prefix, u32, bool)]) -> bool {
-    let block_hi = host.network().to_bits() & (!0u128 << 64);
-    let start_pfx =
-        Ipv6Prefix::new(Ipv6Addr::from_bits(block_hi), 0).unwrap_or_else(|_| unreachable!());
-    let start = non_local.partition_point(|&(p, _, _)| p < start_pfx);
-    for &(p, _, _) in &non_local[start..] {
-        if (p.network().to_bits() & (!0u128 << 64)) != block_hi {
-            break;
-        }
-        if p.prefix_len() == 128 && p != host {
+        if F::ir_prefix_len(p) == F::BITS && p != host {
             return true;
         }
     }
@@ -1316,17 +1206,21 @@ impl RelativeTrieAccumulator<'_> {
 
 const MAX_STATIC_ONLY_OVERLAY: usize = 32;
 
-fn populate_v4_trie(
-    non_local: &[(Ipv4Prefix, u32, bool)],
-    mut shadow: Vec<Ipv4Prefix>,
-    connected_hosts: Vec<Ipv4Prefix>,
-    local_overlay: &mut Vec<(Ipv4Prefix, u32)>,
+fn populate_trie<F: IpFamily>(
+    non_local: &[(F::IrPrefix, u32, bool)],
+    mut shadow: Vec<F::IrPrefix>,
+    connected_hosts: Vec<F::IrPrefix>,
+    local_overlay: &mut Vec<(F::IrPrefix, u32)>,
     acc: &mut RelativeTrieAccumulator<'_>,
     mut relativize: impl FnMut(u32) -> Vec<RelativeFibAction>,
     mut to_concrete: impl FnMut(u32) -> Vec<FibAction>,
 ) -> PrefixTrie {
-    let cap = (non_local.len() + shadow.len() + connected_hosts.len()).saturating_mul(12);
-    let mut trie = PrefixTrie::with_capacity(cap);
+    let mut trie = if F::IS_V6 {
+        PrefixTrie::new()
+    } else {
+        let cap = (non_local.len() + shadow.len() + connected_hosts.len()).saturating_mul(12);
+        PrefixTrie::with_capacity(cap)
+    };
     let Some(dom_act_id) = find_dominant_dynamic_action_id(non_local) else {
         let offload_static = non_local.len() <= MAX_STATIC_ONLY_OVERLAY;
         for &(canon, act_id, is_static) in non_local {
@@ -1335,7 +1229,7 @@ fn populate_v4_trie(
                 local_overlay.push((canon, local_id));
             } else {
                 let rel_id = acc.intern_rel(act_id, &mut relativize);
-                trie.insert_v4(canon.network().to_bits(), canon.prefix_len(), rel_id);
+                trie.insert::<F>(F::ir_prefix_to_bits(canon), F::ir_prefix_len(canon), rel_id);
             }
         }
         return trie;
@@ -1344,7 +1238,7 @@ fn populate_v4_trie(
     shadow.extend(
         connected_hosts
             .into_iter()
-            .filter(|&h| has_peer_host_route_v4(h, non_local)),
+            .filter(|&h| has_peer_host_route::<F>(h, non_local)),
     );
     shadow.sort_unstable();
     shadow.dedup();
@@ -1352,7 +1246,7 @@ fn populate_v4_trie(
     for &(canon, act_id, is_static) in non_local {
         while s_idx < shadow.len() && shadow[s_idx] < canon {
             let s = shadow[s_idx];
-            trie.insert_v4(s.network().to_bits(), s.prefix_len(), dom_rel_id);
+            trie.insert::<F>(F::ir_prefix_to_bits(s), F::ir_prefix_len(s), dom_rel_id);
             s_idx += 1;
         }
         if s_idx < shadow.len() && shadow[s_idx] == canon {
@@ -1362,65 +1256,15 @@ fn populate_v4_trie(
             let local_id = acc.intern_local(act_id, &mut to_concrete);
             local_overlay.push((canon, local_id));
         } else {
-            trie.insert_v4(canon.network().to_bits(), canon.prefix_len(), dom_rel_id);
+            trie.insert::<F>(
+                F::ir_prefix_to_bits(canon),
+                F::ir_prefix_len(canon),
+                dom_rel_id,
+            );
         }
     }
     for &s in &shadow[s_idx..] {
-        trie.insert_v4(s.network().to_bits(), s.prefix_len(), dom_rel_id);
-    }
-    trie
-}
-
-fn populate_v6_trie(
-    non_local: &[(Ipv6Prefix, u32, bool)],
-    mut shadow: Vec<Ipv6Prefix>,
-    connected_hosts: Vec<Ipv6Prefix>,
-    local_overlay: &mut Vec<(Ipv6Prefix, u32)>,
-    acc: &mut RelativeTrieAccumulator<'_>,
-    mut relativize: impl FnMut(u32) -> Vec<RelativeFibAction>,
-    mut to_concrete: impl FnMut(u32) -> Vec<FibAction>,
-) -> PrefixTrie {
-    let mut trie = PrefixTrie::new();
-    let Some(dom_act_id) = find_dominant_dynamic_action_id(non_local) else {
-        let offload_static = non_local.len() <= MAX_STATIC_ONLY_OVERLAY;
-        for &(canon, act_id, is_static) in non_local {
-            if offload_static && is_static {
-                let local_id = acc.intern_local(act_id, &mut to_concrete);
-                local_overlay.push((canon, local_id));
-            } else {
-                let rel_id = acc.intern_rel(act_id, &mut relativize);
-                trie.insert_v6(canon.network().to_bits(), canon.prefix_len(), rel_id);
-            }
-        }
-        return trie;
-    };
-    let dom_rel_id = acc.intern_rel(dom_act_id, &mut relativize);
-    shadow.extend(
-        connected_hosts
-            .into_iter()
-            .filter(|&h| has_peer_host_route_v6(h, non_local)),
-    );
-    shadow.sort_unstable();
-    shadow.dedup();
-    let mut s_idx = 0usize;
-    for &(canon, act_id, is_static) in non_local {
-        while s_idx < shadow.len() && shadow[s_idx] < canon {
-            let s = shadow[s_idx];
-            trie.insert_v6(s.network().to_bits(), s.prefix_len(), dom_rel_id);
-            s_idx += 1;
-        }
-        if s_idx < shadow.len() && shadow[s_idx] == canon {
-            s_idx += 1;
-        }
-        if is_static && act_id != dom_act_id {
-            let local_id = acc.intern_local(act_id, &mut to_concrete);
-            local_overlay.push((canon, local_id));
-        } else {
-            trie.insert_v6(canon.network().to_bits(), canon.prefix_len(), dom_rel_id);
-        }
-    }
-    for &s in &shadow[s_idx..] {
-        trie.insert_v6(s.network().to_bits(), s.prefix_len(), dom_rel_id);
+        trie.insert::<F>(F::ir_prefix_to_bits(s), F::ir_prefix_len(s), dom_rel_id);
     }
     trie
 }
@@ -1504,7 +1348,7 @@ impl ClassifiedPrefixes {
             local_action_sets: &mut self.local_action_sets,
             local_action_intern: &mut self.local_action_intern,
         };
-        let v4_trie = populate_v4_trie(
+        let v4_trie = populate_trie::<Ipv4>(
             &self.non_local_v4,
             self.connected_v4_prefixes,
             self.connected_host_v4,
@@ -1513,7 +1357,7 @@ impl ClassifiedPrefixes {
             |id| relativize(&mut binding_builder, id),
             &mut to_concrete,
         );
-        let v6_trie = populate_v6_trie(
+        let v6_trie = populate_trie::<Ipv6>(
             &self.non_local_v6,
             self.connected_v6_prefixes,
             self.connected_host_v6,
@@ -1797,7 +1641,7 @@ impl VrfFib {
     /// Visits every `(Ipv4Prefix, action_set_id)` entry in the shared [`RelativeVrfFib`]
     /// IPv4 trie without allocating a `Vec`.
     pub fn for_each_shared_v4_entry(&self, f: impl FnMut(Ipv4Prefix, u32)) {
-        self.relative.v4.for_each_v4(f);
+        self.relative.v4.for_each::<Ipv4>(f);
     }
 
     /// Iterates over per-device IPv6 overlay entries (`local_connected_v6` plus
@@ -1817,7 +1661,7 @@ impl VrfFib {
     /// Visits every `(Ipv6Prefix, action_set_id)` entry in the shared [`RelativeVrfFib`]
     /// IPv6 trie without allocating a `Vec`.
     pub fn for_each_shared_v6_entry(&self, f: impl FnMut(Ipv6Prefix, u32)) {
-        self.relative.v6.for_each_v6(f);
+        self.relative.v6.for_each::<Ipv6>(f);
     }
 
     /// Returns `true` if this FIB contains any IPv6 entries (shared or local overlay).
@@ -2007,106 +1851,110 @@ impl VrfFib {
     /// Looks up the longest-prefix-matching `(prefix_len, actions)` for `dst_ip`.
     pub fn lookup_with_prefix_len(&self, dst_ip: IpAddr) -> Option<(u8, &[FibAction])> {
         match dst_ip {
-            IpAddr::V4(v4) => {
-                if self.binding.local_v4.binary_search(&v4).is_ok() {
-                    return Some((32, &ACCEPT_ACTIONS));
-                }
-                let bits = v4.to_bits();
-                let (shared_len, shared_id) = self.relative.v4.lookup_v4_with_len(bits);
-                let mut local_best_len: i16 = -1;
-                let mut local_best_id = NO_VALUE;
-                for &(prefix, id) in &self.local_connected_v4 {
-                    if prefix.contains(v4) {
-                        let plen = i16::from(prefix.prefix_len());
-                        if plen > local_best_len {
-                            local_best_len = plen;
-                            local_best_id = id;
-                        }
-                    }
-                }
-                if local_best_len >= shared_len && local_best_id != NO_VALUE {
-                    Some((
-                        u8::try_from(local_best_len).unwrap_or(0),
-                        self.local_action_sets[local_best_id as usize].as_slice(),
-                    ))
-                } else if shared_id != NO_VALUE {
-                    Some((
-                        u8::try_from(shared_len).unwrap_or(0),
-                        self.resolved_action_sets[shared_id as usize].as_slice(),
-                    ))
-                } else {
-                    None
-                }
-            }
-            IpAddr::V6(v6) => {
-                if self.binding.local_v6.binary_search(&v6).is_ok() {
-                    return Some((128, &ACCEPT_ACTIONS));
-                }
-                let bits = v6.to_bits();
-                let (shared_len, shared_id) = self.relative.v6.lookup_v6_with_len(bits);
-                let mut local_best_len: i16 = -1;
-                let mut local_best_id = NO_VALUE;
-                for &(prefix, id) in &self.local_connected_v6 {
-                    if prefix.contains(v6) {
-                        let plen = i16::from(prefix.prefix_len());
-                        if plen > local_best_len {
-                            local_best_len = plen;
-                            local_best_id = id;
-                        }
-                    }
-                }
-                if local_best_len >= shared_len && local_best_id != NO_VALUE {
-                    Some((
-                        u8::try_from(local_best_len).unwrap_or(0),
-                        self.local_action_sets[local_best_id as usize].as_slice(),
-                    ))
-                } else if shared_id != NO_VALUE {
-                    Some((
-                        u8::try_from(shared_len).unwrap_or(0),
-                        self.resolved_action_sets[shared_id as usize].as_slice(),
-                    ))
-                } else {
-                    None
-                }
-            }
+            IpAddr::V4(v4) => self.lookup_family_with_prefix_len::<Ipv4>(
+                v4,
+                &self.relative.v4,
+                &self.binding.local_v4,
+                &self.local_connected_v4,
+            ),
+            IpAddr::V6(v6) => self.lookup_family_with_prefix_len::<Ipv6>(
+                v6,
+                &self.relative.v6,
+                &self.binding.local_v6,
+                &self.local_connected_v6,
+            ),
         }
     }
 
-    pub(crate) fn compile_ipv4_bdd_partition(
+    #[inline]
+    fn lookup_family_with_prefix_len<F: IpFamily>(
         &self,
+        addr: F::Addr,
+        trie: &PrefixTrie,
+        local_ips: &[F::Addr],
+        local_connected: &[(F::IrPrefix, u32)],
+    ) -> Option<(u8, &[FibAction])> {
+        if local_ips.binary_search(&addr).is_ok() {
+            return Some((F::BITS, &ACCEPT_ACTIONS));
+        }
+        let (shared_len, shared_id) = trie.lookup_with_len::<F>(F::addr_to_bits(addr));
+        let mut local_best_len: i16 = -1;
+        let mut local_best_id = NO_VALUE;
+        for &(prefix, id) in local_connected {
+            if F::ir_prefix_contains(prefix, addr) {
+                let plen = i16::from(F::ir_prefix_len(prefix));
+                if plen > local_best_len {
+                    local_best_len = plen;
+                    local_best_id = id;
+                }
+            }
+        }
+        if local_best_len >= shared_len && local_best_id != NO_VALUE {
+            Some((
+                u8::try_from(local_best_len).unwrap_or(0),
+                self.local_action_sets[local_best_id as usize].as_slice(),
+            ))
+        } else if shared_id != NO_VALUE {
+            Some((
+                u8::try_from(shared_len).unwrap_or(0),
+                self.resolved_action_sets[shared_id as usize].as_slice(),
+            ))
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    fn compile_bdd_partition_family<F: IpFamily>(
+        &self,
+        trie: &PrefixTrie,
+        local_ips: &[F::Addr],
+        local_connected: &[(F::IrPrefix, u32)],
         arena: &mut BddArena,
     ) -> Result<(Vec<(FibAction, BddId)>, BddId), BddLimitError> {
-        if self.local_connected_v4.is_empty() && self.binding.local_v4.is_empty() {
+        if local_connected.is_empty() && local_ips.is_empty() {
             return compile_trie_bdd_partition(
-                &self.relative.v4,
+                trie,
                 &self.resolved_action_sets,
                 &[],
-                false,
+                F::IS_V6,
                 arena,
             );
         }
-        let mut merged_trie = self.relative.v4.clone();
+        let mut merged_trie = trie.clone();
         let local_offset =
             u32::try_from(self.resolved_action_sets.len()).unwrap_or_else(|_| unreachable!());
-        for &(prefix, local_id) in &self.local_connected_v4 {
-            merged_trie.insert_v4(
-                prefix.network().to_bits(),
-                prefix.prefix_len(),
+        for &(prefix, local_id) in local_connected {
+            merged_trie.insert::<F>(
+                F::ir_prefix_to_bits(prefix),
+                F::ir_prefix_len(prefix),
                 local_offset + local_id,
             );
         }
-        if !self.binding.local_v4.is_empty() {
+        if !local_ips.is_empty() {
             let accept_id = local_offset
                 + u32::try_from(self.local_action_sets.len()).unwrap_or_else(|_| unreachable!());
-            for &ip in &self.binding.local_v4 {
-                merged_trie.insert_v4(ip.to_bits(), 32, accept_id);
+            for &ip in local_ips {
+                merged_trie.insert::<F>(F::addr_to_bits(ip), F::BITS, accept_id);
             }
         }
         compile_trie_bdd_partition(
             &merged_trie,
             &self.resolved_action_sets,
             &self.local_action_sets,
-            false,
+            F::IS_V6,
+            arena,
+        )
+    }
+
+    pub(crate) fn compile_ipv4_bdd_partition(
+        &self,
+        arena: &mut BddArena,
+    ) -> Result<(Vec<(FibAction, BddId)>, BddId), BddLimitError> {
+        self.compile_bdd_partition_family::<Ipv4>(
+            &self.relative.v4,
+            &self.binding.local_v4,
+            &self.local_connected_v4,
             arena,
         )
     }
@@ -2115,115 +1963,68 @@ impl VrfFib {
         &self,
         arena: &mut BddArena,
     ) -> Result<(Vec<(FibAction, BddId)>, BddId), BddLimitError> {
-        if self.local_connected_v6.is_empty() && self.binding.local_v6.is_empty() {
-            return compile_trie_bdd_partition(
-                &self.relative.v6,
-                &self.resolved_action_sets,
-                &[],
-                true,
-                arena,
-            );
-        }
-        let mut merged_trie = self.relative.v6.clone();
-        let local_offset =
-            u32::try_from(self.resolved_action_sets.len()).unwrap_or_else(|_| unreachable!());
-        for &(prefix, local_id) in &self.local_connected_v6 {
-            merged_trie.insert_v6(
-                prefix.network().to_bits(),
-                prefix.prefix_len(),
-                local_offset + local_id,
-            );
-        }
-        if !self.binding.local_v6.is_empty() {
-            let accept_id = local_offset
-                + u32::try_from(self.local_action_sets.len()).unwrap_or_else(|_| unreachable!());
-            for &ip in &self.binding.local_v6 {
-                merged_trie.insert_v6(ip.to_bits(), 128, accept_id);
-            }
-        }
-        compile_trie_bdd_partition(
-            &merged_trie,
-            &self.resolved_action_sets,
-            &self.local_action_sets,
-            true,
+        self.compile_bdd_partition_family::<Ipv6>(
+            &self.relative.v6,
+            &self.binding.local_v6,
+            &self.local_connected_v6,
             arena,
         )
     }
 
-    /// Returns all IPv4 FIB entries sorted from most-specific (`/32`) to least-specific (`/0`).
-    pub fn ipv4_entries_most_specific_first(&self) -> Vec<(Ipv4Prefix, &[FibAction])> {
-        let mut out: Vec<(Ipv4Prefix, &[FibAction])> = Vec::with_capacity(
-            self.relative.v4_entry_count()
-                + self.local_connected_v4.len()
-                + self.binding.local_v4.len(),
-        );
-        self.relative.v4.for_each_v4(|prefix, id| {
-            let shadowed_by_accept = prefix.prefix_len() == 32
-                && self
-                    .binding
-                    .local_v4
-                    .binary_search(&prefix.network())
+    #[inline]
+    fn entries_most_specific_first_family<F: IpFamily>(
+        &self,
+        trie: &PrefixTrie,
+        local_ips: &[F::Addr],
+        local_connected: &[(F::IrPrefix, u32)],
+    ) -> Vec<(F::IrPrefix, &[FibAction])> {
+        let mut out: Vec<(F::IrPrefix, &[FibAction])> =
+            Vec::with_capacity(trie.len + local_connected.len() + local_ips.len());
+        trie.for_each::<F>(|prefix, id| {
+            let shadowed_by_accept = F::ir_prefix_len(prefix) == F::BITS
+                && local_ips
+                    .binary_search(&F::ir_prefix_network(prefix))
                     .is_ok();
             let shadowed_by_local = !shadowed_by_accept
-                && self
-                    .local_connected_v4
+                && local_connected
                     .binary_search_by_key(&prefix, |&(p, _)| p)
                     .is_ok();
             if !shadowed_by_accept && !shadowed_by_local {
                 out.push((prefix, self.resolved_action_sets[id as usize].as_slice()));
             }
         });
-        for &(prefix, id) in &self.local_connected_v4 {
+        for &(prefix, id) in local_connected {
             out.push((prefix, self.local_action_sets[id as usize].as_slice()));
         }
-        for &ip in &self.binding.local_v4 {
-            let prefix = Ipv4Prefix::new(ip, 32).unwrap_or_else(|_| unreachable!());
+        for &ip in local_ips {
+            let prefix = F::ir_prefix_from_bits(F::addr_to_bits(ip), F::BITS)
+                .unwrap_or_else(|| unreachable!());
             out.push((prefix, &ACCEPT_ACTIONS));
         }
         out.sort_by(|(a, _), (b, _)| {
-            b.prefix_len()
-                .cmp(&a.prefix_len())
-                .then_with(|| a.addr().cmp(&b.addr()))
+            F::ir_prefix_len(*b)
+                .cmp(&F::ir_prefix_len(*a))
+                .then_with(|| F::ir_prefix_addr(*a).cmp(&F::ir_prefix_addr(*b)))
         });
         out
     }
 
+    /// Returns all IPv4 FIB entries sorted from most-specific (`/32`) to least-specific (`/0`).
+    pub fn ipv4_entries_most_specific_first(&self) -> Vec<(Ipv4Prefix, &[FibAction])> {
+        self.entries_most_specific_first_family::<Ipv4>(
+            &self.relative.v4,
+            &self.binding.local_v4,
+            &self.local_connected_v4,
+        )
+    }
+
     /// Returns all IPv6 FIB entries sorted from most-specific (`/128`) to least-specific (`/0`).
     pub fn ipv6_entries_most_specific_first(&self) -> Vec<(Ipv6Prefix, &[FibAction])> {
-        let mut out: Vec<(Ipv6Prefix, &[FibAction])> = Vec::with_capacity(
-            self.relative.v6_entry_count()
-                + self.local_connected_v6.len()
-                + self.binding.local_v6.len(),
-        );
-        self.relative.v6.for_each_v6(|prefix, id| {
-            let shadowed_by_accept = prefix.prefix_len() == 128
-                && self
-                    .binding
-                    .local_v6
-                    .binary_search(&prefix.network())
-                    .is_ok();
-            let shadowed_by_local = !shadowed_by_accept
-                && self
-                    .local_connected_v6
-                    .binary_search_by_key(&prefix, |&(p, _)| p)
-                    .is_ok();
-            if !shadowed_by_accept && !shadowed_by_local {
-                out.push((prefix, self.resolved_action_sets[id as usize].as_slice()));
-            }
-        });
-        for &(prefix, id) in &self.local_connected_v6 {
-            out.push((prefix, self.local_action_sets[id as usize].as_slice()));
-        }
-        for &ip in &self.binding.local_v6 {
-            let prefix = Ipv6Prefix::new(ip, 128).unwrap_or_else(|_| unreachable!());
-            out.push((prefix, &ACCEPT_ACTIONS));
-        }
-        out.sort_by(|(a, _), (b, _)| {
-            b.prefix_len()
-                .cmp(&a.prefix_len())
-                .then_with(|| a.addr().cmp(&b.addr()))
-        });
-        out
+        self.entries_most_specific_first_family::<Ipv6>(
+            &self.relative.v6,
+            &self.binding.local_v6,
+            &self.local_connected_v6,
+        )
     }
 
     /// Returns `(more_specific_entries, fallback_action)` for `query_prefix` in `O(q_len + k)`
@@ -2317,26 +2118,28 @@ impl VrfFib {
         Some((more_specific, fallback))
     }
 
-    /// Visits every unshadowed IPv4 FIB entry with more than one ECMP action, without
-    /// allocating or sorting non-ECMP entries.
-    pub fn for_each_ecmp_v4_entry(&self, mut f: impl FnMut(Ipv4Prefix, &[FibAction])) {
+    #[inline]
+    fn for_each_ecmp_entry_family<F: IpFamily>(
+        &self,
+        trie: &PrefixTrie,
+        local_ips: &[F::Addr],
+        local_connected: &[(F::IrPrefix, u32)],
+        mut f: impl FnMut(F::IrPrefix, &[FibAction]),
+    ) {
         if self.resolved_action_sets.iter().any(|s| s.len() > 1) {
-            self.relative.v4.for_each_v4(|prefix, id| {
+            trie.for_each::<F>(|prefix, id| {
                 let actions = self.resolved_action_sets[id as usize].as_slice();
                 if actions.len() <= 1 {
                     return;
                 }
-                let shadowed_by_accept = prefix.prefix_len() == 32
-                    && self
-                        .binding
-                        .local_v4
-                        .binary_search(&prefix.network())
+                let shadowed_by_accept = F::ir_prefix_len(prefix) == F::BITS
+                    && local_ips
+                        .binary_search(&F::ir_prefix_network(prefix))
                         .is_ok();
                 if shadowed_by_accept {
                     return;
                 }
-                let shadowed_by_local = self
-                    .local_connected_v4
+                let shadowed_by_local = local_connected
                     .binary_search_by_key(&prefix, |&(p, _)| p)
                     .is_ok();
                 if !shadowed_by_local {
@@ -2344,7 +2147,7 @@ impl VrfFib {
                 }
             });
         }
-        for &(prefix, id) in &self.local_connected_v4 {
+        for &(prefix, id) in local_connected {
             let actions = self.local_action_sets[id as usize].as_slice();
             if actions.len() > 1 {
                 f(prefix, actions);
@@ -2352,39 +2155,26 @@ impl VrfFib {
         }
     }
 
+    /// Visits every unshadowed IPv4 FIB entry with more than one ECMP action, without
+    /// allocating or sorting non-ECMP entries.
+    pub fn for_each_ecmp_v4_entry(&self, f: impl FnMut(Ipv4Prefix, &[FibAction])) {
+        self.for_each_ecmp_entry_family::<Ipv4>(
+            &self.relative.v4,
+            &self.binding.local_v4,
+            &self.local_connected_v4,
+            f,
+        );
+    }
+
     /// Visits every unshadowed IPv6 FIB entry with more than one ECMP action, without
     /// allocating or sorting non-ECMP entries.
-    pub fn for_each_ecmp_v6_entry(&self, mut f: impl FnMut(Ipv6Prefix, &[FibAction])) {
-        if self.resolved_action_sets.iter().any(|s| s.len() > 1) {
-            self.relative.v6.for_each_v6(|prefix, id| {
-                let actions = self.resolved_action_sets[id as usize].as_slice();
-                if actions.len() <= 1 {
-                    return;
-                }
-                let shadowed_by_accept = prefix.prefix_len() == 128
-                    && self
-                        .binding
-                        .local_v6
-                        .binary_search(&prefix.network())
-                        .is_ok();
-                if shadowed_by_accept {
-                    return;
-                }
-                let shadowed_by_local = self
-                    .local_connected_v6
-                    .binary_search_by_key(&prefix, |&(p, _)| p)
-                    .is_ok();
-                if !shadowed_by_local {
-                    f(prefix, actions);
-                }
-            });
-        }
-        for &(prefix, id) in &self.local_connected_v6 {
-            let actions = self.local_action_sets[id as usize].as_slice();
-            if actions.len() > 1 {
-                f(prefix, actions);
-            }
-        }
+    pub fn for_each_ecmp_v6_entry(&self, f: impl FnMut(Ipv6Prefix, &[FibAction])) {
+        self.for_each_ecmp_entry_family::<Ipv6>(
+            &self.relative.v6,
+            &self.binding.local_v6,
+            &self.local_connected_v6,
+            f,
+        );
     }
 }
 
@@ -2759,13 +2549,13 @@ fn try_build_vrf_fib_from_remote_base(
                 let c = v4.canonical();
                 base.relative
                     .v4
-                    .contains_exact_v4(c.network().to_bits(), c.prefix_len(), id)
+                    .contains_exact::<Ipv4>(c.network().to_bits(), c.prefix_len(), id)
             }),
             IpPrefix::V6(v6) => base.v6_rel_id.is_some_and(|id| {
                 let c = v6.canonical();
                 base.relative
                     .v6
-                    .contains_exact_v6(c.network().to_bits(), c.prefix_len(), id)
+                    .contains_exact::<Ipv6>(c.network().to_bits(), c.prefix_len(), id)
             }),
         }
     };
@@ -3674,11 +3464,11 @@ mod tests {
         ];
         for (addr, plen, val) in v4_inputs {
             let pfx = Ipv4Prefix::new(addr, plen).expect("valid v4");
-            v4_trie.insert_v4(pfx.network().to_bits(), pfx.prefix_len(), val);
+            v4_trie.insert::<Ipv4>(pfx.network().to_bits(), pfx.prefix_len(), val);
             expected_v4.insert(pfx.canonical(), val);
         }
         assert_eq!(v4_trie.len, expected_v4.len());
-        let mut collected_v4 = v4_trie.collect_v4_entries();
+        let mut collected_v4 = v4_trie.collect_entries::<Ipv4>();
         collected_v4.sort();
         let expected_v4_vec: Vec<(Ipv4Prefix, u32)> = expected_v4.into_iter().collect();
         assert_eq!(collected_v4, expected_v4_vec);
@@ -3697,11 +3487,11 @@ mod tests {
         for (addr_str, plen, val) in v6_inputs {
             let addr: Ipv6Addr = addr_str.parse().expect("valid v6");
             let pfx = Ipv6Prefix::new(addr, plen).expect("valid v6 prefix");
-            v6_trie.insert_v6(pfx.network().to_bits(), pfx.prefix_len(), val);
+            v6_trie.insert::<Ipv6>(pfx.network().to_bits(), pfx.prefix_len(), val);
             expected_v6.insert(pfx.canonical(), val);
         }
         assert_eq!(v6_trie.len, expected_v6.len());
-        let mut collected_v6 = v6_trie.collect_v6_entries();
+        let mut collected_v6 = v6_trie.collect_entries::<Ipv6>();
         collected_v6.sort();
         let expected_v6_vec: Vec<(Ipv6Prefix, u32)> = expected_v6.into_iter().collect();
         assert_eq!(collected_v6, expected_v6_vec);

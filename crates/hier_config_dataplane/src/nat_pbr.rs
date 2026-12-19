@@ -25,6 +25,7 @@ use crate::header_space::{
     Flow, HeaderSpace, Ipv4Prefix as HsIpv4Prefix, Ipv6Prefix as HsIpv6Prefix, VAR_DST_IP_BASE,
     VAR_IP_VERSION, VAR_SRC_IP_BASE,
 };
+use crate::ip_family::{IpFamily, Ipv4, Ipv6};
 
 /// Cycle-safely expands all `src_object_group`, `dst_object_group`, and
 /// `service_object_group` references in `acl` against `config`, returning an
@@ -46,78 +47,101 @@ pub fn expand_object_groups_with_resolutions(
     acl: &IpAccessList,
     resolutions: Option<&RuntimeResolutions>,
 ) -> IpAccessList {
-    let mut expanded_lines = Vec::with_capacity(acl.lines.len());
-    for line in &acl.lines {
-        if line.src_object_group.is_none()
-            && line.dst_object_group.is_none()
-            && line.service_object_group.is_none()
-        {
+    let lines = expand_acl_lines_family::<Ipv4, _>(
+        config,
+        &acl.lines,
+        resolutions,
+        |l| {
+            (
+                l.src_object_group.as_deref(),
+                l.dst_object_group.as_deref(),
+                l.service_object_group.as_deref(),
+            )
+        },
+        |line, svc, src_prefix, dst_prefix| AclLine {
+            name: line.name.clone(),
+            sequence: line.sequence,
+            action: line.action,
+            protocol: svc.protocol,
+            src_prefix,
+            dst_prefix,
+            src_ports: svc.src_ports.clone(),
+            dst_ports: svc.dst_ports.clone(),
+            tcp_flags: line.tcp_flags,
+            icmp_type: svc.icmp_type,
+            icmp_code: svc.icmp_code,
+            log: line.log,
+            src_object_group: None,
+            dst_object_group: None,
+            service_object_group: None,
+            dscps: line.dscps.clone(),
+            ttl: line.ttl,
+            tracked: line.tracked,
+            interface_match: line.interface_match.clone(),
+        },
+    );
+    IpAccessList {
+        name: acl.name.clone(),
+        lines,
+    }
+}
+
+fn expand_acl_lines_family<F, B>(
+    config: &NeutralConfig,
+    lines: &[F::AclLine],
+    resolutions: Option<&RuntimeResolutions>,
+    og_refs: impl Fn(&F::AclLine) -> (Option<&str>, Option<&str>, Option<&str>),
+    build_line: B,
+) -> Vec<F::AclLine>
+where
+    F: IpFamily,
+    F::AclLine: Clone,
+    B: Fn(&F::AclLine, &ServiceObjectEntry, Option<F::IrPrefix>, Option<F::IrPrefix>) -> F::AclLine,
+{
+    let mut expanded_lines = Vec::with_capacity(lines.len());
+    for line in lines {
+        let (src_og, dst_og, service_og) = og_refs(line);
+        if src_og.is_none() && dst_og.is_none() && service_og.is_none() {
             expanded_lines.push(line.clone());
             continue;
         }
-
-        let srcs: Vec<Option<IrIpv4Prefix>> = match &line.src_object_group {
+        let srcs: Vec<Option<F::IrPrefix>> = match src_og {
             Some(group_name) => {
-                resolve_network_object_group_v4_with_resolutions(config, group_name, resolutions)
+                resolve_network_object_group_family::<F>(config, group_name, resolutions)
                     .into_iter()
                     .map(Some)
                     .collect()
             }
-            None => vec![line.src_prefix],
+            None => vec![F::line_src_prefix(line)],
         };
-        let dsts: Vec<Option<IrIpv4Prefix>> = match &line.dst_object_group {
+        let dsts: Vec<Option<F::IrPrefix>> = match dst_og {
             Some(group_name) => {
-                resolve_network_object_group_v4_with_resolutions(config, group_name, resolutions)
+                resolve_network_object_group_family::<F>(config, group_name, resolutions)
                     .into_iter()
                     .map(Some)
                     .collect()
             }
-            None => vec![line.dst_prefix],
+            None => vec![F::line_dst_prefix(line)],
         };
-        let services: Vec<ServiceObjectEntry> = match &line.service_object_group {
+        let services: Vec<ServiceObjectEntry> = match service_og {
             Some(group_name) => resolve_service_object_group(config, group_name),
             None => vec![ServiceObjectEntry {
-                protocol: line.protocol,
-                src_ports: line.src_ports.clone(),
-                dst_ports: line.dst_ports.clone(),
-                icmp_type: line.icmp_type,
-                icmp_code: line.icmp_code,
+                protocol: F::line_protocol(line),
+                src_ports: F::line_src_ports(line).to_vec(),
+                dst_ports: F::line_dst_ports(line).to_vec(),
+                icmp_type: F::line_icmp_type(line),
+                icmp_code: F::line_icmp_code(line),
             }],
         };
-
         for svc in &services {
             for &src_prefix in &srcs {
                 for &dst_prefix in &dsts {
-                    expanded_lines.push(AclLine {
-                        name: line.name.clone(),
-                        sequence: line.sequence,
-                        action: line.action,
-                        protocol: svc.protocol,
-                        src_prefix,
-                        dst_prefix,
-                        src_ports: svc.src_ports.clone(),
-                        dst_ports: svc.dst_ports.clone(),
-                        tcp_flags: line.tcp_flags,
-                        icmp_type: svc.icmp_type,
-                        icmp_code: svc.icmp_code,
-                        log: line.log,
-                        src_object_group: None,
-                        dst_object_group: None,
-                        service_object_group: None,
-                        dscps: line.dscps.clone(),
-                        ttl: line.ttl,
-                        tracked: line.tracked,
-                        interface_match: line.interface_match.clone(),
-                    });
+                    expanded_lines.push(build_line(line, svc, src_prefix, dst_prefix));
                 }
             }
         }
     }
-
-    IpAccessList {
-        name: acl.name.clone(),
-        lines: expanded_lines,
-    }
+    expanded_lines
 }
 
 /// Returns a borrowed [`IpAccessList`] when no line references an object-group,
@@ -176,38 +200,37 @@ pub fn resolve_network_object_group_v4_with_resolutions(
     name: &str,
     resolutions: Option<&RuntimeResolutions>,
 ) -> Vec<IrIpv4Prefix> {
+    resolve_network_object_group_family::<Ipv4>(config, name, resolutions)
+}
+
+fn resolve_network_object_group_family<F: IpFamily>(
+    config: &NeutralConfig,
+    name: &str,
+    resolutions: Option<&RuntimeResolutions>,
+) -> Vec<F::IrPrefix> {
     if let Some(base) = name.strip_prefix('!') {
-        let pos = resolve_network_object_group_v4_with_resolutions(config, base, resolutions);
-        return complement_ipv4_prefixes(&pos);
+        let pos = resolve_network_object_group_family::<F>(config, base, resolutions);
+        return complement_prefixes::<F>(&pos);
     }
     resolve_network_object_group_with_resolutions(config, name, resolutions)
         .into_iter()
-        .filter_map(|p| match p {
-            IrIpPrefix::V4(v4) => Some(v4),
-            IrIpPrefix::V6(_) => None,
-        })
+        .filter_map(F::unwrap_ir_ip_prefix)
         .collect()
 }
 
-fn complement_ipv4_prefixes(excluded: &[IrIpv4Prefix]) -> Vec<IrIpv4Prefix> {
-    fn subtract_v4(cur_net: u32, cur_len: u8, excl: &[IrIpv4Prefix], out: &mut Vec<IrIpv4Prefix>) {
-        let cur_mask = if cur_len == 0 {
-            0
-        } else {
-            u32::MAX << (32 - cur_len)
-        };
-        let cur_hi = cur_net | !cur_mask;
+fn complement_prefixes<F: IpFamily>(excluded: &[F::IrPrefix]) -> Vec<F::IrPrefix> {
+    fn subtract<F: IpFamily>(
+        cur_net: F::Bits,
+        cur_len: u8,
+        excl: &[F::IrPrefix],
+        out: &mut Vec<F::IrPrefix>,
+    ) {
+        let cur_hi = F::prefix_hi_bits(cur_net, cur_len);
         let mut covered = false;
         let mut overlaps = false;
-        for p in excl {
-            let cp = p.canonical();
-            let pm = if cp.prefix_len() == 0 {
-                0
-            } else {
-                u32::MAX << (32 - cp.prefix_len())
-            };
-            let p_lo = cp.addr().to_bits();
-            let p_hi = p_lo | !pm;
+        for &p in excl {
+            let p_lo = F::ir_prefix_to_bits(p);
+            let p_hi = F::prefix_hi_bits(p_lo, F::ir_prefix_len(p));
             if p_lo <= cur_net && cur_hi <= p_hi {
                 covered = true;
                 break;
@@ -219,19 +242,18 @@ fn complement_ipv4_prefixes(excluded: &[IrIpv4Prefix]) -> Vec<IrIpv4Prefix> {
         if covered {
             return;
         }
-        if !overlaps || cur_len == 32 {
-            if let Ok(pfx) = IrIpv4Prefix::new(Ipv4Addr::from_bits(cur_net), cur_len) {
+        if !overlaps || cur_len == F::BITS {
+            if let Some(pfx) = F::ir_prefix_from_bits(cur_net, cur_len) {
                 out.push(pfx);
             }
             return;
         }
         let next_len = cur_len + 1;
-        let bit = 1u32 << (32 - next_len);
-        subtract_v4(cur_net, next_len, excl, out);
-        subtract_v4(cur_net | bit, next_len, excl, out);
+        subtract::<F>(cur_net, next_len, excl, out);
+        subtract::<F>(F::set_bit(cur_net, cur_len), next_len, excl, out);
     }
     let mut out = Vec::new();
-    subtract_v4(0, 0, excluded, &mut out);
+    subtract::<F>(F::zero_bits(), 0, excluded, &mut out);
     out
 }
 
@@ -250,77 +272,42 @@ pub fn expand_ipv6_object_groups_with_resolutions(
     acl: &Ipv6AccessList,
     resolutions: Option<&RuntimeResolutions>,
 ) -> Ipv6AccessList {
-    let mut expanded_lines = Vec::with_capacity(acl.lines.len());
-    for line in &acl.lines {
-        if line.src_object_group.is_none()
-            && line.dst_object_group.is_none()
-            && line.service_object_group.is_none()
-        {
-            expanded_lines.push(line.clone());
-            continue;
-        }
-
-        let srcs: Vec<Option<IrIpv6Prefix>> = match &line.src_object_group {
-            Some(group_name) => {
-                resolve_network_object_group_v6_with_resolutions(config, group_name, resolutions)
-                    .into_iter()
-                    .map(Some)
-                    .collect()
-            }
-            None => vec![line.src_prefix],
-        };
-        let dsts: Vec<Option<IrIpv6Prefix>> = match &line.dst_object_group {
-            Some(group_name) => {
-                resolve_network_object_group_v6_with_resolutions(config, group_name, resolutions)
-                    .into_iter()
-                    .map(Some)
-                    .collect()
-            }
-            None => vec![line.dst_prefix],
-        };
-        let services: Vec<ServiceObjectEntry> = match &line.service_object_group {
-            Some(group_name) => resolve_service_object_group(config, group_name),
-            None => vec![ServiceObjectEntry {
-                protocol: line.protocol,
-                src_ports: line.src_ports.clone(),
-                dst_ports: line.dst_ports.clone(),
-                icmp_type: line.icmp_type,
-                icmp_code: line.icmp_code,
-            }],
-        };
-
-        for svc in &services {
-            for &src_prefix in &srcs {
-                for &dst_prefix in &dsts {
-                    expanded_lines.push(Ipv6AclLine {
-                        name: line.name.clone(),
-                        sequence: line.sequence,
-                        action: line.action,
-                        protocol: svc.protocol,
-                        src_prefix,
-                        dst_prefix,
-                        src_ports: svc.src_ports.clone(),
-                        dst_ports: svc.dst_ports.clone(),
-                        tcp_flags: line.tcp_flags,
-                        icmp_type: svc.icmp_type,
-                        icmp_code: svc.icmp_code,
-                        log: line.log,
-                        src_object_group: None,
-                        dst_object_group: None,
-                        service_object_group: None,
-                        dscps: line.dscps.clone(),
-                        ttl: line.ttl,
-                        tracked: line.tracked,
-                        interface_match: line.interface_match.clone(),
-                    });
-                }
-            }
-        }
-    }
-
+    let lines = expand_acl_lines_family::<Ipv6, _>(
+        config,
+        &acl.lines,
+        resolutions,
+        |l| {
+            (
+                l.src_object_group.as_deref(),
+                l.dst_object_group.as_deref(),
+                l.service_object_group.as_deref(),
+            )
+        },
+        |line, svc, src_prefix, dst_prefix| Ipv6AclLine {
+            name: line.name.clone(),
+            sequence: line.sequence,
+            action: line.action,
+            protocol: svc.protocol,
+            src_prefix,
+            dst_prefix,
+            src_ports: svc.src_ports.clone(),
+            dst_ports: svc.dst_ports.clone(),
+            tcp_flags: line.tcp_flags,
+            icmp_type: svc.icmp_type,
+            icmp_code: svc.icmp_code,
+            log: line.log,
+            src_object_group: None,
+            dst_object_group: None,
+            service_object_group: None,
+            dscps: line.dscps.clone(),
+            ttl: line.ttl,
+            tracked: line.tracked,
+            interface_match: line.interface_match.clone(),
+        },
+    );
     Ipv6AccessList {
         name: acl.name.clone(),
-        lines: expanded_lines,
+        lines,
     }
 }
 
@@ -350,63 +337,7 @@ pub fn resolve_network_object_group_v6_with_resolutions(
     name: &str,
     resolutions: Option<&RuntimeResolutions>,
 ) -> Vec<IrIpv6Prefix> {
-    if let Some(base) = name.strip_prefix('!') {
-        let pos = resolve_network_object_group_v6_with_resolutions(config, base, resolutions);
-        return complement_ipv6_prefixes(&pos);
-    }
-    resolve_network_object_group_with_resolutions(config, name, resolutions)
-        .into_iter()
-        .filter_map(|p| match p {
-            IrIpPrefix::V6(v6) => Some(v6),
-            IrIpPrefix::V4(_) => None,
-        })
-        .collect()
-}
-
-fn complement_ipv6_prefixes(excluded: &[IrIpv6Prefix]) -> Vec<IrIpv6Prefix> {
-    fn subtract_v6(cur_net: u128, cur_len: u8, excl: &[IrIpv6Prefix], out: &mut Vec<IrIpv6Prefix>) {
-        let cur_mask = if cur_len == 0 {
-            0
-        } else {
-            u128::MAX << (128 - cur_len)
-        };
-        let cur_hi = cur_net | !cur_mask;
-        let mut covered = false;
-        let mut overlaps = false;
-        for p in excl {
-            let cp = p.canonical();
-            let pm = if cp.prefix_len() == 0 {
-                0
-            } else {
-                u128::MAX << (128 - cp.prefix_len())
-            };
-            let p_lo = cp.addr().to_bits();
-            let p_hi = p_lo | !pm;
-            if p_lo <= cur_net && cur_hi <= p_hi {
-                covered = true;
-                break;
-            }
-            if p_lo <= cur_hi && cur_net <= p_hi {
-                overlaps = true;
-            }
-        }
-        if covered {
-            return;
-        }
-        if !overlaps || cur_len == 128 {
-            if let Ok(pfx) = IrIpv6Prefix::new(Ipv6Addr::from_bits(cur_net), cur_len) {
-                out.push(pfx);
-            }
-            return;
-        }
-        let next_len = cur_len + 1;
-        let bit = 1u128 << (128 - next_len);
-        subtract_v6(cur_net, next_len, excl, out);
-        subtract_v6(cur_net | bit, next_len, excl, out);
-    }
-    let mut out = Vec::new();
-    subtract_v6(0, 0, excluded, &mut out);
-    out
+    resolve_network_object_group_family::<Ipv6>(config, name, resolutions)
 }
 
 fn collect_network_group_ip<'a>(
@@ -653,7 +584,7 @@ pub fn partition_symbolic_nat(
         let Some(target_prefix) = resolve_nat_target_prefix(config, rule) else {
             continue;
         };
-        let match_bdd = compile_nat_rule_match(arena, config, rule, iface)?;
+        let match_bdd = compile_nat_rule_match_family::<Ipv4>(arena, config, rule, iface)?;
         if match_bdd.is_false() {
             continue;
         }
@@ -733,42 +664,26 @@ pub(crate) fn bdd_ip_family_flags(arena: &BddArena, flows: BddId) -> (bool, bool
     (true, true)
 }
 
-fn dst_v4_prefix_disjoint(
-    flow_dst_v4: Option<(u32, u8)>,
+#[inline]
+fn dst_prefix_disjoint<F: IpFamily>(
+    flow_dst: Option<(F::Bits, u8)>,
     rule_prefix: Option<IrIpPrefix>,
     direction: NatDirection,
 ) -> bool {
     if direction != NatDirection::Destination {
         return false;
     }
-    let (Some((f_bits, f_len)), Some(IrIpPrefix::V4(r_pfx))) = (flow_dst_v4, rule_prefix) else {
+    let (Some((f_bits, f_len)), Some(r_pfx)) =
+        (flow_dst, rule_prefix.and_then(F::unwrap_ir_ip_prefix))
+    else {
         return false;
     };
-    let common = f_len.min(r_pfx.prefix_len());
-    if common == 0 {
-        return false;
-    }
-    let mask = u32::MAX << (32 - common);
-    (f_bits & mask) != (r_pfx.network().to_bits() & mask)
-}
-
-fn dst_v6_prefix_disjoint(
-    flow_dst_v6: Option<(u128, u8)>,
-    rule_prefix: Option<IrIpPrefix>,
-    direction: NatDirection,
-) -> bool {
-    if direction != NatDirection::Destination {
-        return false;
-    }
-    let (Some((f_bits, f_len)), Some(IrIpPrefix::V6(r_pfx))) = (flow_dst_v6, rule_prefix) else {
-        return false;
-    };
-    let common = f_len.min(r_pfx.prefix_len());
-    if common == 0 {
-        return false;
-    }
-    let mask = u128::MAX << (128 - common);
-    (f_bits & mask) != (r_pfx.network().to_bits() & mask)
+    !F::prefixes_overlap(
+        f_bits,
+        f_len,
+        F::ir_prefix_to_bits(r_pfx),
+        F::ir_prefix_len(r_pfx),
+    )
 }
 
 struct SymbolicNatFlowBounds {
@@ -867,7 +782,8 @@ pub(crate) fn partition_symbolic_nat_all_cached(
         };
         match target_prefix {
             IrIpPrefix::V4(v4_target) => {
-                if !may_have_v4 || dst_v4_prefix_disjoint(flow_dst_v4, rule.match_prefix, direction)
+                if !may_have_v4
+                    || dst_prefix_disjoint::<Ipv4>(flow_dst_v4, rule.match_prefix, direction)
                 {
                     continue;
                 }
@@ -902,7 +818,8 @@ pub(crate) fn partition_symbolic_nat_all_cached(
                 }));
             }
             IrIpPrefix::V6(v6_target) => {
-                if !may_have_v6 || dst_v6_prefix_disjoint(flow_dst_v6, rule.match_prefix, direction)
+                if !may_have_v6
+                    || dst_prefix_disjoint::<Ipv6>(flow_dst_v6, rule.match_prefix, direction)
                 {
                     continue;
                 }
@@ -973,17 +890,17 @@ fn get_or_compile_nat_match(
             return Ok(cached);
         }
         let compiled = if is_v6 {
-            compile_nat66_rule_match(arena, config, rule, iface)?
+            compile_nat_rule_match_family::<Ipv6>(arena, config, rule, iface)?
         } else {
-            compile_nat_rule_match(arena, config, rule, iface)?
+            compile_nat_rule_match_family::<Ipv4>(arena, config, rule, iface)?
         };
         nat_cache.insert(key, compiled);
         return Ok(compiled);
     }
     if is_v6 {
-        compile_nat66_rule_match(arena, config, rule, iface)
+        compile_nat_rule_match_family::<Ipv6>(arena, config, rule, iface)
     } else {
-        compile_nat_rule_match(arena, config, rule, iface)
+        compile_nat_rule_match_family::<Ipv4>(arena, config, rule, iface)
     }
 }
 
@@ -1001,14 +918,7 @@ pub fn symbolic_rewrite_ipv4(
     target_prefix: IrIpv4Prefix,
     rewrite_prefix_len: u8,
 ) -> Result<BddId, BddLimitError> {
-    let base = match direction {
-        NatDirection::Source => VAR_SRC_IP_BASE,
-        NatDirection::Destination => VAR_DST_IP_BASE,
-    };
-    let len = u16::from(rewrite_prefix_len.min(32));
-    let quantified = arena.exists_range(flows, base, base + len)?;
-    let target_bdd = encode_ipv4_field_prefix(arena, direction, target_prefix, rewrite_prefix_len)?;
-    arena.and(quantified, target_bdd)
+    symbolic_rewrite_family::<Ipv4>(arena, flows, direction, target_prefix, rewrite_prefix_len)
 }
 
 /// Computes the exact pre-NAT header-space BDD of flows in `matched` whose
@@ -1027,18 +937,14 @@ pub fn symbolic_preimage_ipv4(
     target_prefix: IrIpv4Prefix,
     rewrite_prefix_len: u8,
 ) -> Result<BddId, BddLimitError> {
-    if matched.is_false() || post_bdd.is_false() {
-        return Ok(BddId::FALSE);
-    }
-    let base = match direction {
-        NatDirection::Source => VAR_SRC_IP_BASE,
-        NatDirection::Destination => VAR_DST_IP_BASE,
-    };
-    let len = u16::from(rewrite_prefix_len.min(32));
-    let target_bdd = encode_ipv4_field_prefix(arena, direction, target_prefix, rewrite_prefix_len)?;
-    let restricted = arena.and(post_bdd, target_bdd)?;
-    let lifted = arena.exists_range(restricted, base, base + len)?;
-    arena.and(matched, lifted)
+    symbolic_preimage_family::<Ipv4>(
+        arena,
+        matched,
+        post_bdd,
+        direction,
+        target_prefix,
+        rewrite_prefix_len,
+    )
 }
 
 /// Applies a forward symbolic IPv6 NAT66 / `NPTv6` rewrite to `flows` in `arena`.
@@ -1055,14 +961,7 @@ pub fn symbolic_rewrite_ipv6(
     target_prefix: IrIpv6Prefix,
     rewrite_prefix_len: u8,
 ) -> Result<BddId, BddLimitError> {
-    let base = match direction {
-        NatDirection::Source => VAR_SRC_IP_BASE,
-        NatDirection::Destination => VAR_DST_IP_BASE,
-    };
-    let len = u16::from(rewrite_prefix_len.min(128));
-    let quantified = arena.exists_range(flows, base, base + len)?;
-    let target_bdd = encode_ipv6_field_prefix(arena, direction, target_prefix, rewrite_prefix_len)?;
-    arena.and(quantified, target_bdd)
+    symbolic_rewrite_family::<Ipv6>(arena, flows, direction, target_prefix, rewrite_prefix_len)
 }
 
 /// Computes the exact pre-NAT IPv6 header-space BDD of flows in `matched` whose
@@ -1078,6 +977,43 @@ pub fn symbolic_preimage_ipv6(
     target_prefix: IrIpv6Prefix,
     rewrite_prefix_len: u8,
 ) -> Result<BddId, BddLimitError> {
+    symbolic_preimage_family::<Ipv6>(
+        arena,
+        matched,
+        post_bdd,
+        direction,
+        target_prefix,
+        rewrite_prefix_len,
+    )
+}
+
+#[inline]
+fn symbolic_rewrite_family<F: IpFamily>(
+    arena: &mut BddArena,
+    flows: BddId,
+    direction: NatDirection,
+    target_prefix: F::IrPrefix,
+    rewrite_prefix_len: u8,
+) -> Result<BddId, BddLimitError> {
+    let base = match direction {
+        NatDirection::Source => VAR_SRC_IP_BASE,
+        NatDirection::Destination => VAR_DST_IP_BASE,
+    };
+    let len = u16::from(rewrite_prefix_len.min(F::BITS));
+    let quantified = arena.exists_range(flows, base, base + len)?;
+    let target_bdd = encode_field_prefix::<F>(arena, direction, target_prefix, rewrite_prefix_len)?;
+    arena.and(quantified, target_bdd)
+}
+
+#[inline]
+fn symbolic_preimage_family<F: IpFamily>(
+    arena: &mut BddArena,
+    matched: BddId,
+    post_bdd: BddId,
+    direction: NatDirection,
+    target_prefix: F::IrPrefix,
+    rewrite_prefix_len: u8,
+) -> Result<BddId, BddLimitError> {
     if matched.is_false() || post_bdd.is_false() {
         return Ok(BddId::FALSE);
     }
@@ -1085,28 +1021,28 @@ pub fn symbolic_preimage_ipv6(
         NatDirection::Source => VAR_SRC_IP_BASE,
         NatDirection::Destination => VAR_DST_IP_BASE,
     };
-    let len = u16::from(rewrite_prefix_len.min(128));
-    let target_bdd = encode_ipv6_field_prefix(arena, direction, target_prefix, rewrite_prefix_len)?;
+    let len = u16::from(rewrite_prefix_len.min(F::BITS));
+    let target_bdd = encode_field_prefix::<F>(arena, direction, target_prefix, rewrite_prefix_len)?;
     let restricted = arena.and(post_bdd, target_bdd)?;
     let lifted = arena.exists_range(restricted, base, base + len)?;
     arena.and(matched, lifted)
 }
 
-fn encode_ipv6_field_prefix(
+#[inline]
+fn encode_field_prefix<F: IpFamily>(
     arena: &mut BddArena,
     direction: NatDirection,
-    target_prefix: IrIpv6Prefix,
+    target_prefix: F::IrPrefix,
     prefix_len: u8,
 ) -> Result<BddId, BddLimitError> {
-    let Ok(hs_pfx) = HsIpv6Prefix::new(target_prefix.addr(), prefix_len.min(128)) else {
+    let Ok(hs_pfx) = F::prefix_new(F::ir_prefix_addr(target_prefix), prefix_len.min(F::BITS))
+    else {
         return Ok(BddId::FALSE);
     };
-    let v6_only = HeaderSpace::encode_ipv6_only(arena)?;
-    let pfx_bdd = match direction {
-        NatDirection::Source => HeaderSpace::encode_src_ipv6_prefix(arena, hs_pfx)?,
-        NatDirection::Destination => HeaderSpace::encode_dst_ipv6_prefix(arena, hs_pfx)?,
-    };
-    arena.and(v6_only, pfx_bdd)
+    match direction {
+        NatDirection::Source => F::encode_src_prefix_bdd(arena, hs_pfx),
+        NatDirection::Destination => F::encode_dst_prefix_bdd(arena, hs_pfx),
+    }
 }
 
 /// Resolved forwarding action from a matching Policy-Based Routing (PBR) entry.
@@ -2056,7 +1992,7 @@ fn compile_reversible_inbound_dnat_partitions(
     Ok(out)
 }
 
-fn compile_nat_rule_match(
+fn compile_nat_rule_match_family<F: IpFamily>(
     arena: &mut BddArena,
     config: &NeutralConfig,
     rule: &NatRule,
@@ -2065,17 +2001,17 @@ fn compile_nat_rule_match(
     if rule.match_acl.is_none() && rule.match_prefix.is_none() && rule.match_route_map.is_none() {
         return Ok(BddId::FALSE);
     }
-    let mut acc = HeaderSpace::encode_ipv4_only(arena)?;
+    let mut acc = F::encode_family_bdd(arena)?;
     if let Some(prefix) = rule.match_prefix {
-        let IrIpPrefix::V4(prefix) = prefix else {
+        let Some(pfx) = F::unwrap_ir_ip_prefix(prefix) else {
             return Ok(BddId::FALSE);
         };
-        let Ok(hs) = HsIpv4Prefix::new(prefix.addr(), prefix.prefix_len()) else {
+        let Ok(hs) = F::ir_prefix_to_dp(pfx) else {
             return Ok(BddId::FALSE);
         };
         let p_bdd = match rule.direction {
-            NatDirection::Source => HeaderSpace::encode_src_ipv4_prefix(arena, hs)?,
-            NatDirection::Destination => HeaderSpace::encode_dst_ipv4_prefix(arena, hs)?,
+            NatDirection::Source => F::encode_src_prefix_bdd(arena, hs)?,
+            NatDirection::Destination => F::encode_dst_prefix_bdd(arena, hs)?,
         };
         acc = arena.and(acc, p_bdd)?;
     }
@@ -2092,65 +2028,23 @@ fn compile_nat_rule_match(
         acc = arena.and(acc, port_bdd)?;
     }
     if let Some(acl_name) = &rule.match_acl {
-        let Some(acl) = config.ipv4_acls().and_then(|m| m.get(acl_name)) else {
-            return Ok(BddId::FALSE);
+        let permit_bdd = if F::IS_V6 {
+            let Some(acl6) = config.ipv6_acls().and_then(|m| m.get(acl_name)) else {
+                return Ok(BddId::FALSE);
+            };
+            let expanded = expand_ipv6_object_groups_cow(config, acl6);
+            compile_ipv6_acl_to_bdds(arena, &expanded)?.permit_bdd
+        } else {
+            let Some(acl) = config.ipv4_acls().and_then(|m| m.get(acl_name)) else {
+                return Ok(BddId::FALSE);
+            };
+            let expanded = expand_object_groups_cow(config, acl);
+            compile_acl_to_bdds(arena, &expanded)?.permit_bdd
         };
-        let expanded = expand_object_groups_cow(config, acl);
-        let compiled = compile_acl_to_bdds(arena, &expanded)?;
-        acc = arena.and(acc, compiled.permit_bdd)?;
+        acc = arena.and(acc, permit_bdd)?;
     }
     if let Some(rm_name) = &rule.match_route_map {
-        let rm_bdd = compile_nat_route_map_bdd(arena, config, rm_name, iface, false)?;
-        acc = arena.and(acc, rm_bdd)?;
-    }
-    Ok(acc)
-}
-
-fn compile_nat66_rule_match(
-    arena: &mut BddArena,
-    config: &NeutralConfig,
-    rule: &NatRule,
-    iface: Option<&str>,
-) -> Result<BddId, BddLimitError> {
-    if rule.match_acl.is_none() && rule.match_prefix.is_none() && rule.match_route_map.is_none() {
-        return Ok(BddId::FALSE);
-    }
-    let mut acc = HeaderSpace::encode_ipv6_only(arena)?;
-    if let Some(prefix) = rule.match_prefix {
-        let IrIpPrefix::V6(prefix) = prefix else {
-            return Ok(BddId::FALSE);
-        };
-        let Ok(hs) = HsIpv6Prefix::new(prefix.addr(), prefix.prefix_len()) else {
-            return Ok(BddId::FALSE);
-        };
-        let p_bdd = match rule.direction {
-            NatDirection::Source => HeaderSpace::encode_src_ipv6_prefix(arena, hs)?,
-            NatDirection::Destination => HeaderSpace::encode_dst_ipv6_prefix(arena, hs)?,
-        };
-        acc = arena.and(acc, p_bdd)?;
-    }
-    if let Some(proto) = rule.ip_protocol {
-        let proto_bdd = HeaderSpace::encode_ip_protocol(arena, proto)?;
-        acc = arena.and(acc, proto_bdd)?;
-    }
-    if let Some(mp) = rule.match_port {
-        let pr = crate::header_space::PortRange::single(mp);
-        let port_bdd = match rule.direction {
-            NatDirection::Source => HeaderSpace::encode_src_port_range(arena, pr)?,
-            NatDirection::Destination => HeaderSpace::encode_dst_port_range(arena, pr)?,
-        };
-        acc = arena.and(acc, port_bdd)?;
-    }
-    if let Some(acl_name) = &rule.match_acl {
-        let Some(acl6) = config.ipv6_acls().and_then(|m| m.get(acl_name)) else {
-            return Ok(BddId::FALSE);
-        };
-        let expanded = expand_ipv6_object_groups_cow(config, acl6);
-        let compiled = compile_ipv6_acl_to_bdds(arena, &expanded)?;
-        acc = arena.and(acc, compiled.permit_bdd)?;
-    }
-    if let Some(rm_name) = &rule.match_route_map {
-        let rm_bdd = compile_nat_route_map_bdd(arena, config, rm_name, iface, true)?;
+        let rm_bdd = compile_nat_route_map_bdd(arena, config, rm_name, iface, F::IS_V6)?;
         acc = arena.and(acc, rm_bdd)?;
     }
     Ok(acc)
@@ -2191,34 +2085,16 @@ fn resolve_nat_target_prefix(config: &NeutralConfig, rule: &NatRule) -> Option<I
     }
 }
 
-const fn translate_ipv6(orig: Ipv6Addr, target: IrIpv6Prefix, kind: NatKind) -> Ipv6Addr {
-    match kind {
-        NatKind::DynamicPool => target.addr(),
-        NatKind::Static => {
-            let len = target.prefix_len();
-            if len >= 128 {
-                target.addr()
-            } else if len == 0 {
-                orig
-            } else {
-                let mask = u128::MAX << (128 - len);
-                let bits = (target.addr().to_bits() & mask) | (orig.to_bits() & !mask);
-                Ipv6Addr::from_bits(bits)
-            }
-        }
-    }
-}
-
 fn translate_ip(orig: IpAddr, target: IrIpPrefix, kind: NatKind) -> IpAddr {
     match (orig, target) {
-        (IpAddr::V4(v4), IrIpPrefix::V4(t4)) => IpAddr::V4(translate_ipv4(v4, t4, kind)),
-        (IpAddr::V6(v6), IrIpPrefix::V6(t6)) => IpAddr::V6(translate_ipv6(v6, t6, kind)),
+        (IpAddr::V4(v4), IrIpPrefix::V4(t4)) => IpAddr::V4(Ipv4::translate_addr(v4, t4, kind)),
+        (IpAddr::V6(v6), IrIpPrefix::V6(t6)) => IpAddr::V6(Ipv6::translate_addr(v6, t6, kind)),
         // NAT64: IPv6 -> IPv4 (extract embedded low 32 bits for RFC 6052 prefix NAT, or static host).
         (IpAddr::V6(v6), IrIpPrefix::V4(t4)) => {
             if matches!(kind, NatKind::Static) && t4.prefix_len() < 32 {
                 #[allow(clippy::cast_possible_truncation)]
                 let low32 = v6.to_bits() as u32;
-                IpAddr::V4(translate_ipv4(Ipv4Addr::from_bits(low32), t4, kind))
+                IpAddr::V4(Ipv4::translate_addr(Ipv4Addr::from_bits(low32), t4, kind))
             } else {
                 IpAddr::V4(t4.addr())
             }
@@ -2237,38 +2113,5 @@ fn translate_ip(orig: IpAddr, target: IrIpPrefix, kind: NatKind) -> IpAddr {
                 IpAddr::V6(t6.addr())
             }
         }
-    }
-}
-
-const fn translate_ipv4(orig: Ipv4Addr, target: IrIpv4Prefix, kind: NatKind) -> Ipv4Addr {
-    match kind {
-        NatKind::DynamicPool => target.addr(),
-        NatKind::Static => {
-            let len = target.prefix_len();
-            if len >= 32 {
-                target.addr()
-            } else if len == 0 {
-                orig
-            } else {
-                let mask = u32::MAX << (32 - len);
-                let bits = (target.addr().to_bits() & mask) | (orig.to_bits() & !mask);
-                Ipv4Addr::from_bits(bits)
-            }
-        }
-    }
-}
-
-fn encode_ipv4_field_prefix(
-    arena: &mut BddArena,
-    direction: NatDirection,
-    target_prefix: IrIpv4Prefix,
-    rewrite_prefix_len: u8,
-) -> Result<BddId, BddLimitError> {
-    let Ok(hs) = HsIpv4Prefix::new(target_prefix.addr(), rewrite_prefix_len.min(32)) else {
-        return Ok(BddId::FALSE);
-    };
-    match direction {
-        NatDirection::Source => HeaderSpace::encode_src_ipv4_prefix(arena, hs),
-        NatDirection::Destination => HeaderSpace::encode_dst_ipv4_prefix(arena, hs),
     }
 }

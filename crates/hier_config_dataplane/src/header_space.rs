@@ -25,6 +25,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use hier_config_ir::TtlMatch;
 
 use crate::bdd::{BddArena, BddId, BddLimitError, BddVar};
+use crate::ip_family::{IpFamily, Ipv4, Ipv6};
 use crate::linux_tc::PacketMeta;
 
 /// Variable index for IP version (`false` = IPv4, `true` = IPv6).
@@ -445,7 +446,7 @@ impl HeaderSpace {
         arena: &mut BddArena,
         prefix: Ipv4Prefix,
     ) -> Result<BddId, BddLimitError> {
-        encode_ipv4_prefix(arena, prefix, Self::src_ip_var)
+        encode_ip_prefix::<Ipv4>(arena, prefix, Self::src_ip_var)
     }
 
     /// Encodes a destination IPv4 CIDR prefix predicate (including `ip_version == IPv4`).
@@ -456,7 +457,7 @@ impl HeaderSpace {
         arena: &mut BddArena,
         prefix: Ipv4Prefix,
     ) -> Result<BddId, BddLimitError> {
-        encode_ipv4_prefix(arena, prefix, Self::dst_ip_var)
+        encode_ip_prefix::<Ipv4>(arena, prefix, Self::dst_ip_var)
     }
 
     /// Encodes a source IPv6 CIDR prefix predicate (including `ip_version == IPv6`).
@@ -467,7 +468,7 @@ impl HeaderSpace {
         arena: &mut BddArena,
         prefix: Ipv6Prefix,
     ) -> Result<BddId, BddLimitError> {
-        encode_ipv6_prefix(arena, prefix, Self::src_ip_var)
+        encode_ip_prefix::<Ipv6>(arena, prefix, Self::src_ip_var)
     }
 
     /// Encodes a destination IPv6 CIDR prefix predicate (including `ip_version == IPv6`).
@@ -478,7 +479,7 @@ impl HeaderSpace {
         arena: &mut BddArena,
         prefix: Ipv6Prefix,
     ) -> Result<BddId, BddLimitError> {
-        encode_ipv6_prefix(arena, prefix, Self::dst_ip_var)
+        encode_ip_prefix::<Ipv6>(arena, prefix, Self::dst_ip_var)
     }
 
     /// Encodes a family-tagged source IP prefix predicate.
@@ -759,32 +760,19 @@ const fn var_range_16(base: BddVar) -> [BddVar; 16] {
     vars
 }
 
-fn encode_ipv4_prefix(
+#[inline]
+fn encode_ip_prefix<F: IpFamily>(
     arena: &mut BddArena,
-    prefix: Ipv4Prefix,
+    prefix: F::Prefix,
     var_fn: impl Fn(u16) -> BddVar,
 ) -> Result<BddId, BddLimitError> {
-    let bits = prefix.addr().to_bits();
+    let bits = F::addr_to_bits(F::prefix_addr(prefix));
     let mut acc = BddId::TRUE;
-    for i in (0..u16::from(prefix.prefix_len())).rev() {
-        let bit = ((bits >> (31 - i)) & 1) != 0;
-        acc = arena.conj_var_above(var_fn(i), bit, acc)?;
+    for i in (0..F::prefix_len(prefix)).rev() {
+        let bit = F::bit_at(bits, i);
+        acc = arena.conj_var_above(var_fn(u16::from(i)), bit, acc)?;
     }
-    arena.conj_var_above(VAR_IP_VERSION, false, acc)
-}
-
-fn encode_ipv6_prefix(
-    arena: &mut BddArena,
-    prefix: Ipv6Prefix,
-    var_fn: impl Fn(u16) -> BddVar,
-) -> Result<BddId, BddLimitError> {
-    let bits = prefix.addr().to_bits();
-    let mut acc = BddId::TRUE;
-    for i in (0..u16::from(prefix.prefix_len())).rev() {
-        let bit = ((bits >> (127 - i)) & 1) != 0;
-        acc = arena.conj_var_above(var_fn(i), bit, acc)?;
-    }
-    arena.conj_var_above(VAR_IP_VERSION, true, acc)
+    arena.conj_var_above(VAR_IP_VERSION, F::IS_V6, acc)
 }
 
 fn encode_u8_eq(

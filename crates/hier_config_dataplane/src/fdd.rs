@@ -27,6 +27,7 @@ use hier_config_ir::{
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::header_space::{Flow, TcpFlags};
+use crate::ip_family::{IpFamily, Ipv4, Ipv6};
 
 /// Ordered packet header field levels in an [`FddArena`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -228,8 +229,14 @@ impl FddArena {
 
     /// Encodes an IPv4 CIDR prefix on `field` (`DstIp` or `SrcIp`).
     pub fn encode_ipv4_prefix(&mut self, field: FddField, prefix: IrIpv4Prefix) -> FddId {
-        let (lo, hi) = ipv4_prefix_bounds(prefix);
-        self.encode_interval(field, u128::from(lo), u128::from(hi))
+        self.encode_prefix::<Ipv4>(field, prefix)
+    }
+
+    #[inline]
+    fn encode_prefix<F: IpFamily>(&mut self, field: FddField, prefix: F::IrPrefix) -> FddId {
+        let (lo, hi) =
+            F::prefix_bounds_u128(F::ir_prefix_to_bits(prefix), F::ir_prefix_len(prefix));
+        self.encode_interval(field, lo, hi)
     }
 
     /// Encodes a union of IPv4 CIDR prefixes on `field` (`DstIp` or `SrcIp`) in
@@ -242,8 +249,8 @@ impl FddArena {
         let mut intervals: Vec<(u128, u128)> = prefixes
             .iter()
             .map(|&p| {
-                let (lo, hi) = ipv4_prefix_bounds(p);
-                (u128::from(lo), u128::from(hi).min(max_v))
+                let (lo, hi) = Ipv4::prefix_bounds_u128(Ipv4::ir_prefix_to_bits(p), p.prefix_len());
+                (lo, hi.min(max_v))
             })
             .collect();
         intervals.sort_unstable();
@@ -296,8 +303,7 @@ impl FddArena {
 
     /// Encodes an IPv6 CIDR prefix on `field` (`DstIp` or `SrcIp`).
     pub fn encode_ipv6_prefix(&mut self, field: FddField, prefix: IrIpv6Prefix) -> FddId {
-        let (lo, hi) = ipv6_prefix_bounds(prefix);
-        self.encode_interval(field, lo, hi)
+        self.encode_prefix::<Ipv6>(field, prefix)
     }
 
     /// Encodes a union of port ranges on `field` (`DstPort` or `SrcPort`).
@@ -342,71 +348,49 @@ impl FddArena {
 
     /// Encodes a single IPv4 [`AclLine`] (after object-group expansion) as an [`FddId`].
     pub fn encode_ipv4_acl_line(&mut self, line: &AclLine) -> FddId {
-        let mut acc = self.encode_ipv4_only();
-        if line.protocol != IpProtocol::Any
-            && let Some(num) = protocol_number(line.protocol)
-        {
-            let p = self.encode_interval(FddField::IpProtocol, u128::from(num), u128::from(num));
-            acc = self.and(acc, p);
-        }
-        if let Some(dst) = line.dst_prefix {
-            let d = self.encode_ipv4_prefix(FddField::DstIp, dst);
-            acc = self.and(acc, d);
-        }
-        if !line.dst_ports.is_empty() {
-            let dp = self.encode_port_ranges(FddField::DstPort, &line.dst_ports);
-            acc = self.and(acc, dp);
-        }
-        if let Some(src) = line.src_prefix {
-            let s = self.encode_ipv4_prefix(FddField::SrcIp, src);
-            acc = self.and(acc, s);
-        }
-        if !line.src_ports.is_empty() {
-            let sp = self.encode_port_ranges(FddField::SrcPort, &line.src_ports);
-            acc = self.and(acc, sp);
-        }
-        if let Some(flags) = line.tcp_flags {
-            let f = self.encode_tcp_flags_mask(flags);
-            acc = self.and(acc, f);
-        }
-        if line.icmp_type.is_some() || line.icmp_code.is_some() {
-            let ic = self.encode_icmp(line.icmp_type, line.icmp_code);
-            acc = self.and(acc, ic);
-        }
-        acc
+        self.encode_acl_line::<Ipv4>(line)
     }
 
     /// Encodes a single IPv6 [`Ipv6AclLine`] as an [`FddId`].
     pub fn encode_ipv6_acl_line(&mut self, line: &Ipv6AclLine) -> FddId {
-        let mut acc = self.encode_ipv6_only();
-        if line.protocol != IpProtocol::Any
-            && let Some(num) = protocol_number(line.protocol)
+        self.encode_acl_line::<Ipv6>(line)
+    }
+
+    #[inline]
+    fn encode_acl_line<F: IpFamily>(&mut self, line: &F::AclLine) -> FddId {
+        let mut acc = F::encode_family_fdd(self);
+        let proto = F::line_protocol(line);
+        if proto != IpProtocol::Any
+            && let Some(num) = protocol_number(proto)
         {
             let p = self.encode_interval(FddField::IpProtocol, u128::from(num), u128::from(num));
             acc = self.and(acc, p);
         }
-        if let Some(dst) = line.dst_prefix {
-            let d = self.encode_ipv6_prefix(FddField::DstIp, dst);
+        if let Some(dst) = F::line_dst_prefix(line) {
+            let d = F::encode_prefix_fdd(self, FddField::DstIp, dst);
             acc = self.and(acc, d);
         }
-        if !line.dst_ports.is_empty() {
-            let dp = self.encode_port_ranges(FddField::DstPort, &line.dst_ports);
+        let dst_ports = F::line_dst_ports(line);
+        if !dst_ports.is_empty() {
+            let dp = self.encode_port_ranges(FddField::DstPort, dst_ports);
             acc = self.and(acc, dp);
         }
-        if let Some(src) = line.src_prefix {
-            let s = self.encode_ipv6_prefix(FddField::SrcIp, src);
+        if let Some(src) = F::line_src_prefix(line) {
+            let s = F::encode_prefix_fdd(self, FddField::SrcIp, src);
             acc = self.and(acc, s);
         }
-        if !line.src_ports.is_empty() {
-            let sp = self.encode_port_ranges(FddField::SrcPort, &line.src_ports);
+        let src_ports = F::line_src_ports(line);
+        if !src_ports.is_empty() {
+            let sp = self.encode_port_ranges(FddField::SrcPort, src_ports);
             acc = self.and(acc, sp);
         }
-        if let Some(flags) = line.tcp_flags {
+        if let Some(flags) = F::line_tcp_flags(line) {
             let f = self.encode_tcp_flags_mask(flags);
             acc = self.and(acc, f);
         }
-        if line.icmp_type.is_some() || line.icmp_code.is_some() {
-            let ic = self.encode_icmp(line.icmp_type, line.icmp_code);
+        let (icmp_type, icmp_code) = (F::line_icmp_type(line), F::line_icmp_code(line));
+        if icmp_type.is_some() || icmp_code.is_some() {
+            let ic = self.encode_icmp(icmp_type, icmp_code);
             acc = self.and(acc, ic);
         }
         acc
@@ -438,24 +422,30 @@ impl FddArena {
 
     /// Compiles an IPv4 [`IpAccessList`] into exact first-match permit/deny FDDs.
     pub fn compile_ipv4_acl(&mut self, acl: &IpAccessList) -> CompiledFddAcl {
-        let ipv4 = self.encode_ipv4_only();
+        self.compile_acl::<Ipv4>(acl)
+    }
+
+    #[inline]
+    fn compile_acl<F: IpFamily>(&mut self, acl: &F::Acl) -> CompiledFddAcl {
+        let family = F::encode_family_fdd(self);
+        let lines = F::acl_lines(acl);
         let mut covered = FddId::FALSE;
         let mut permit = FddId::FALSE;
         let mut deny = FddId::FALSE;
-        let mut effective_lines = Vec::with_capacity(acl.lines.len());
-        for line in &acl.lines {
-            let raw = self.encode_ipv4_acl_line(line);
+        let mut effective_lines = Vec::with_capacity(lines.len());
+        for line in lines {
+            let raw = self.encode_acl_line::<F>(line);
             let effective = self.diff(raw, covered);
             effective_lines.push(effective);
             if !effective.is_false() {
                 covered = self.or(covered, effective);
-                match line.action {
+                match F::line_action(line) {
                     AclAction::Permit => permit = self.or(permit, effective),
                     AclAction::Deny => deny = self.or(deny, effective),
                 }
             }
         }
-        let implicit_deny = self.diff(ipv4, covered);
+        let implicit_deny = self.diff(family, covered);
         deny = self.or(deny, implicit_deny);
         CompiledFddAcl {
             permit,
@@ -468,18 +458,23 @@ impl FddArena {
     /// exact `permit & universe` FDD while short-circuiting as soon as `universe`
     /// is completely covered by earlier ACL lines.
     pub fn compile_ipv4_acl_restricted(&mut self, acl: &IpAccessList, universe: FddId) -> FddId {
-        let ipv4 = self.encode_ipv4_only();
-        let mut remaining = self.and(universe, ipv4);
+        self.compile_acl_restricted::<Ipv4>(acl, universe)
+    }
+
+    #[inline]
+    fn compile_acl_restricted<F: IpFamily>(&mut self, acl: &F::Acl, universe: FddId) -> FddId {
+        let family = F::encode_family_fdd(self);
+        let mut remaining = self.and(universe, family);
         let mut permit = FddId::FALSE;
-        for line in &acl.lines {
+        for line in F::acl_lines(acl) {
             if remaining.is_false() {
                 break;
             }
-            let raw = self.encode_ipv4_acl_line(line);
+            let raw = self.encode_acl_line::<F>(line);
             let effective = self.and(raw, remaining);
             if !effective.is_false() {
                 remaining = self.diff(remaining, effective);
-                if line.action == AclAction::Permit {
+                if F::line_action(line) == AclAction::Permit {
                     permit = self.or(permit, effective);
                 }
             }
@@ -692,53 +687,14 @@ impl FddArena {
 
     /// Compiles an IPv6 [`Ipv6AccessList`] into exact first-match permit/deny FDDs.
     pub fn compile_ipv6_acl(&mut self, acl: &Ipv6AccessList) -> CompiledFddAcl {
-        let ipv6 = self.encode_ipv6_only();
-        let mut covered = FddId::FALSE;
-        let mut permit = FddId::FALSE;
-        let mut deny = FddId::FALSE;
-        let mut effective_lines = Vec::with_capacity(acl.lines.len());
-        for line in &acl.lines {
-            let raw = self.encode_ipv6_acl_line(line);
-            let effective = self.diff(raw, covered);
-            effective_lines.push(effective);
-            if !effective.is_false() {
-                covered = self.or(covered, effective);
-                match line.action {
-                    AclAction::Permit => permit = self.or(permit, effective),
-                    AclAction::Deny => deny = self.or(deny, effective),
-                }
-            }
-        }
-        let implicit_deny = self.diff(ipv6, covered);
-        deny = self.or(deny, implicit_deny);
-        CompiledFddAcl {
-            permit,
-            deny,
-            effective_lines,
-        }
+        self.compile_acl::<Ipv6>(acl)
     }
 
     /// Compiles an IPv6 [`Ipv6AccessList`] restricted to `universe`, returning
     /// the exact `permit & universe` FDD while short-circuiting as soon as
     /// `universe` is completely covered by earlier ACL lines.
     pub fn compile_ipv6_acl_restricted(&mut self, acl: &Ipv6AccessList, universe: FddId) -> FddId {
-        let ipv6 = self.encode_ipv6_only();
-        let mut remaining = self.and(universe, ipv6);
-        let mut permit = FddId::FALSE;
-        for line in &acl.lines {
-            if remaining.is_false() {
-                break;
-            }
-            let raw = self.encode_ipv6_acl_line(line);
-            let effective = self.and(raw, remaining);
-            if !effective.is_false() {
-                remaining = self.diff(remaining, effective);
-                if line.action == AclAction::Permit {
-                    permit = self.or(permit, effective);
-                }
-            }
-        }
-        permit
+        self.compile_acl_restricted::<Ipv6>(acl, universe)
     }
 
     /// Returns the logical complement `!id`.
@@ -1050,32 +1006,6 @@ impl FddArena {
         self.nodes.push(node.clone());
         self.unique.insert(node, id);
         id
-    }
-}
-
-const fn ipv4_prefix_bounds(prefix: IrIpv4Prefix) -> (u32, u32) {
-    let base = prefix.canonical().addr().to_bits();
-    let len = prefix.prefix_len();
-    if len == 0 {
-        (0, u32::MAX)
-    } else if len >= 32 {
-        (base, base)
-    } else {
-        let host_mask = (1u32 << (32 - len)) - 1;
-        (base, base | host_mask)
-    }
-}
-
-const fn ipv6_prefix_bounds(prefix: IrIpv6Prefix) -> (u128, u128) {
-    let base = prefix.canonical().addr().to_bits();
-    let len = prefix.prefix_len();
-    if len == 0 {
-        (0, u128::MAX)
-    } else if len >= 128 {
-        (base, base)
-    } else {
-        let host_mask = (1u128 << (128 - len)) - 1;
-        (base, base | host_mask)
     }
 }
 

@@ -349,13 +349,104 @@ impl BgpPathAttrs {
 // Sub-arenas with O(1) Arc-backed parent inheritance
 // ---------------------------------------------------------------------------
 
+/// Generic append-only, `Arc`-inheritable layered interning table.
+#[derive(Debug, Clone)]
+struct LayeredArena<T, Id> {
+    parent: Option<Arc<Self>>,
+    base_id: u32,
+    entries: Vec<T>,
+    index: FxHashMap<T, Id>,
+}
+
+impl<T, Id> Default for LayeredArena<T, Id> {
+    fn default() -> Self {
+        Self {
+            parent: None,
+            base_id: 0,
+            entries: Vec::new(),
+            index: FxHashMap::default(),
+        }
+    }
+}
+
+impl<T: Eq + std::hash::Hash + Clone, Id: Copy> LayeredArena<T, Id> {
+    fn with_parent(parent: Arc<Self>) -> Self {
+        let base_id = u32::try_from(parent.len()).unwrap_or_else(|_| unreachable!());
+        Self {
+            parent: Some(parent),
+            base_id,
+            entries: Vec::new(),
+            index: FxHashMap::default(),
+        }
+    }
+
+    fn fork(&mut self) -> Self {
+        if self.entries.is_empty() {
+            return match &self.parent {
+                Some(p) => Self::with_parent(Arc::clone(p)),
+                None => Self::default(),
+            };
+        }
+        let frozen = Arc::new(std::mem::take(self));
+        *self = Self::with_parent(Arc::clone(&frozen));
+        Self::with_parent(frozen)
+    }
+
+    const fn len(&self) -> usize {
+        self.base_id as usize + self.entries.len()
+    }
+
+    #[inline]
+    fn lookup<Q: ?Sized + std::hash::Hash + Eq>(&self, key: &Q) -> Option<Id>
+    where
+        T: std::borrow::Borrow<Q>,
+    {
+        let mut cursor = Some(self);
+        while let Some(layer) = cursor {
+            if let Some(&id) = layer.index.get(key) {
+                return Some(id);
+            }
+            cursor = layer.parent.as_deref();
+        }
+        None
+    }
+
+    fn insert_new(&mut self, value: T, make_id: impl FnOnce(u32) -> Id) -> Id {
+        let id = make_id(u32::try_from(self.len()).unwrap_or_else(|_| unreachable!()));
+        self.index.insert(value.clone(), id);
+        self.entries.push(value);
+        id
+    }
+
+    fn get(&self, raw_id: u32) -> Option<&T> {
+        let mut cursor = Some(self);
+        while let Some(layer) = cursor {
+            if raw_id >= layer.base_id {
+                return layer.entries.get((raw_id - layer.base_id) as usize);
+            }
+            cursor = layer.parent.as_deref();
+        }
+        None
+    }
+
+    fn approx_bytes(&self, item_heap: impl Fn(&T) -> usize) -> usize {
+        let mut total = 0usize;
+        let mut cursor = Some(self);
+        while let Some(layer) = cursor {
+            let heap: usize = layer.entries.iter().map(&item_heap).sum();
+            total += heap
+                + layer.entries.capacity() * size_of::<T>()
+                + layer.index.capacity() * (size_of::<T>() + size_of::<Id>() + 1);
+            cursor = layer.parent.as_deref();
+        }
+        total
+    }
+}
+
 /// Bidirectional `IpPrefix <-> PrefixId(u32)` interner supporting `Arc` parent inheritance.
 #[derive(Debug, Clone, Default)]
 pub struct PrefixArena {
-    parent: Option<Arc<Self>>,
-    base_id: u32,
-    entries: Vec<IpPrefix>,
-    index: FxHashMap<IpPrefix, PrefixId>,
+    inner: LayeredArena<IpPrefix, PrefixId>,
     v4_len_mask: u64,
     v6_len_mask: [u64; 3],
 }
@@ -367,38 +458,20 @@ impl PrefixArena {
         Self::default()
     }
 
-    fn with_parent(parent: Arc<Self>) -> Self {
-        let base_id = u32::try_from(parent.len()).unwrap_or_else(|_| unreachable!());
-        let v4_len_mask = parent.v4_len_mask;
-        let v6_len_mask = parent.v6_len_mask;
-        Self {
-            parent: Some(parent),
-            base_id,
-            entries: Vec::new(),
-            index: FxHashMap::default(),
-            v4_len_mask,
-            v6_len_mask,
-        }
-    }
-
     /// Freezes local entries (if any) into a shared parent [`Arc`] and returns a forked child.
     #[must_use]
     pub fn fork(&mut self) -> Self {
-        if self.entries.is_empty() {
-            return match &self.parent {
-                Some(p) => Self::with_parent(Arc::clone(p)),
-                None => Self::new(),
-            };
+        Self {
+            inner: self.inner.fork(),
+            v4_len_mask: self.v4_len_mask,
+            v6_len_mask: self.v6_len_mask,
         }
-        let frozen = Arc::new(std::mem::take(self));
-        *self = Self::with_parent(Arc::clone(&frozen));
-        Self::with_parent(frozen)
     }
 
     /// Returns the total number of interned prefixes (parent + local).
     #[must_use]
     pub const fn len(&self) -> usize {
-        self.base_id as usize + self.entries.len()
+        self.inner.len()
     }
 
     /// Returns `true` if no prefixes have been interned.
@@ -411,14 +484,7 @@ impl PrefixArena {
     #[inline]
     #[must_use]
     pub fn lookup_canonical(&self, canon: IpPrefix) -> Option<PrefixId> {
-        let mut cursor = Some(self);
-        while let Some(layer) = cursor {
-            if let Some(&id) = layer.index.get(&canon) {
-                return Some(id);
-            }
-            cursor = layer.parent.as_deref();
-        }
-        None
+        self.inner.lookup(&canon)
     }
 
     /// Looks up an existing [`PrefixId`] for `prefix` without inserting.
@@ -452,10 +518,9 @@ impl PrefixArena {
     /// Interns `prefix` (canonicalized) and returns its stable [`PrefixId`].
     pub fn intern(&mut self, prefix: IpPrefix) -> PrefixId {
         let canon = canonical_prefix(prefix);
-        if let Some(id) = self.lookup(canon) {
+        if let Some(id) = self.lookup_canonical(canon) {
             return id;
         }
-        let id = PrefixId(u32::try_from(self.len()).unwrap_or_else(|_| unreachable!()));
         match canon {
             IpPrefix::V4(v4) => {
                 self.v4_len_mask |= 1u64 << v4.prefix_len();
@@ -465,9 +530,7 @@ impl PrefixArena {
                 self.v6_len_mask[len / 64] |= 1u64 << (len % 64);
             }
         }
-        self.entries.push(canon);
-        self.index.insert(canon, id);
-        id
+        self.inner.insert_new(canon, PrefixId)
     }
 
     /// Returns the bitmask of all IPv4 prefix lengths (`0..=32`) interned in this arena
@@ -489,113 +552,13 @@ impl PrefixArena {
     /// Resolves `id` back to its canonical [`IpPrefix`].
     #[must_use]
     pub fn get(&self, id: PrefixId) -> Option<IpPrefix> {
-        let mut cursor = Some(self);
-        while let Some(layer) = cursor {
-            if id.0 >= layer.base_id {
-                return layer.entries.get((id.0 - layer.base_id) as usize).copied();
-            }
-            cursor = layer.parent.as_deref();
-        }
-        None
+        self.inner.get(id.0).copied()
     }
 
     /// Approximate bytes consumed by this arena (including inherited parent layers).
     #[must_use]
     pub fn approx_bytes(&self) -> usize {
-        let mut total = 0usize;
-        let mut cursor = Some(self);
-        while let Some(layer) = cursor {
-            total += layer.entries.capacity() * size_of::<IpPrefix>()
-                + layer.index.capacity() * (size_of::<IpPrefix>() + size_of::<PrefixId>() + 1);
-            cursor = layer.parent.as_deref();
-        }
-        total
-    }
-}
-
-#[derive(Debug, Clone, Default)]
-struct ExtCommunityArena {
-    parent: Option<Arc<Self>>,
-    base_id: u32,
-    entries: Vec<Box<str>>,
-    index: FxHashMap<Box<str>, ExtCommunityId>,
-}
-
-impl ExtCommunityArena {
-    fn with_parent(parent: Arc<Self>) -> Self {
-        let base_id = u32::try_from(parent.len()).unwrap_or_else(|_| unreachable!());
-        Self {
-            parent: Some(parent),
-            base_id,
-            entries: Vec::new(),
-            index: FxHashMap::default(),
-        }
-    }
-
-    fn fork(&mut self) -> Self {
-        if self.entries.is_empty() {
-            return match &self.parent {
-                Some(p) => Self::with_parent(Arc::clone(p)),
-                None => Self::default(),
-            };
-        }
-        let frozen = Arc::new(std::mem::take(self));
-        *self = Self::with_parent(Arc::clone(&frozen));
-        Self::with_parent(frozen)
-    }
-
-    const fn len(&self) -> usize {
-        self.base_id as usize + self.entries.len()
-    }
-
-    fn lookup(&self, s: &str) -> Option<ExtCommunityId> {
-        let mut cursor = Some(self);
-        while let Some(layer) = cursor {
-            if let Some(&id) = layer.index.get(s) {
-                return Some(id);
-            }
-            cursor = layer.parent.as_deref();
-        }
-        None
-    }
-
-    fn intern(&mut self, s: &str) -> ExtCommunityId {
-        if let Some(id) = self.lookup(s) {
-            return id;
-        }
-        let id = ExtCommunityId(u32::try_from(self.len()).unwrap_or_else(|_| unreachable!()));
-        let boxed: Box<str> = s.into();
-        self.entries.push(boxed.clone());
-        self.index.insert(boxed, id);
-        id
-    }
-
-    fn get(&self, id: ExtCommunityId) -> Option<&str> {
-        let mut cursor = Some(self);
-        while let Some(layer) = cursor {
-            if id.0 >= layer.base_id {
-                return layer
-                    .entries
-                    .get((id.0 - layer.base_id) as usize)
-                    .map(Box::as_ref);
-            }
-            cursor = layer.parent.as_deref();
-        }
-        None
-    }
-
-    fn approx_bytes(&self) -> usize {
-        let mut total = 0usize;
-        let mut cursor = Some(self);
-        while let Some(layer) = cursor {
-            let str_bytes: usize = layer.entries.iter().map(|s| s.len()).sum();
-            total += str_bytes
-                + layer.entries.capacity() * size_of::<Box<str>>()
-                + layer.index.capacity()
-                    * (size_of::<Box<str>>() + size_of::<ExtCommunityId>() + 1);
-            cursor = layer.parent.as_deref();
-        }
-        total
+        self.inner.approx_bytes(|_| 0)
     }
 }
 
@@ -603,11 +566,8 @@ impl ExtCommunityArena {
 /// and interning rare extended string communities separately.
 #[derive(Debug, Clone, Default)]
 pub struct BgpPathAttrArena {
-    parent: Option<Arc<Self>>,
-    base_id: u32,
-    entries: Vec<BgpPathAttrs>,
-    index: FxHashMap<BgpPathAttrs, PathAttrId>,
-    ext_communities: ExtCommunityArena,
+    inner: LayeredArena<BgpPathAttrs, PathAttrId>,
+    ext_communities: LayeredArena<Box<str>, ExtCommunityId>,
 }
 
 impl BgpPathAttrArena {
@@ -617,40 +577,19 @@ impl BgpPathAttrArena {
         Self::default()
     }
 
-    fn with_parent(parent: Arc<Self>, ext_communities: ExtCommunityArena) -> Self {
-        let base_id = u32::try_from(parent.len()).unwrap_or_else(|_| unreachable!());
-        Self {
-            parent: Some(parent),
-            base_id,
-            entries: Vec::new(),
-            index: FxHashMap::default(),
-            ext_communities,
-        }
-    }
-
     /// Freezes local entries into a shared [`Arc`] parent and returns a forked child.
     #[must_use]
     pub fn fork(&mut self) -> Self {
-        let ext_child = self.ext_communities.fork();
-        if self.entries.is_empty() {
-            return match &self.parent {
-                Some(p) => Self::with_parent(Arc::clone(p), ext_child),
-                None => Self {
-                    ext_communities: ext_child,
-                    ..Self::default()
-                },
-            };
+        Self {
+            inner: self.inner.fork(),
+            ext_communities: self.ext_communities.fork(),
         }
-        let ext_parent = self.ext_communities.fork();
-        let frozen = Arc::new(std::mem::take(self));
-        *self = Self::with_parent(Arc::clone(&frozen), ext_parent);
-        Self::with_parent(frozen, ext_child)
     }
 
     /// Returns the total number of unique interned [`BgpPathAttrs`] entries.
     #[must_use]
     pub const fn len(&self) -> usize {
-        self.base_id as usize + self.entries.len()
+        self.inner.len()
     }
 
     /// Returns `true` if no path attributes have been interned.
@@ -667,26 +606,23 @@ impl BgpPathAttrArena {
 
     /// Interns a rare/extended community string into the secondary table.
     pub fn intern_ext_community(&mut self, community: &str) -> ExtCommunityId {
-        self.ext_communities.intern(community)
+        if let Some(id) = self.ext_communities.lookup(community) {
+            return id;
+        }
+        self.ext_communities
+            .insert_new(community.into(), ExtCommunityId)
     }
 
     /// Resolves an [`ExtCommunityId`] back to its original string.
     #[must_use]
     pub fn get_ext_community(&self, id: ExtCommunityId) -> Option<&str> {
-        self.ext_communities.get(id)
+        self.ext_communities.get(id.0).map(Box::as_ref)
     }
 
     /// Looks up an existing [`PathAttrId`] without inserting.
     #[must_use]
     pub fn lookup(&self, attrs: &BgpPathAttrs) -> Option<PathAttrId> {
-        let mut cursor = Some(self);
-        while let Some(layer) = cursor {
-            if let Some(&id) = layer.index.get(attrs) {
-                return Some(id);
-            }
-            cursor = layer.parent.as_deref();
-        }
-        None
+        self.inner.lookup(attrs)
     }
 
     /// Interns `attrs` and returns its stable [`PathAttrId`].
@@ -694,28 +630,34 @@ impl BgpPathAttrArena {
         if let Some(id) = self.lookup(&attrs) {
             return id;
         }
-        let id = PathAttrId(u32::try_from(self.len()).unwrap_or_else(|_| unreachable!()));
-        self.index.insert(attrs.clone(), id);
-        self.entries.push(attrs);
-        id
+        self.inner.insert_new(attrs, PathAttrId)
     }
 
-    /// Builds a [`BgpPathAttrs`] from a [`BgpRoute`] (packing standard/32-bit communities
-    /// into `u64` and interning rare strings) and interns it.
-    pub fn intern_from_bgp_route(&mut self, route: &BgpRoute) -> PathAttrId {
+    fn pack_communities<'a>(
+        &mut self,
+        communities: impl IntoIterator<Item = &'a str>,
+    ) -> (Box<[u64]>, Box<[ExtCommunityId]>) {
         let mut packed = Vec::new();
         let mut ext = Vec::new();
-        for comm in &route.communities {
+        for comm in communities {
             if let Some(p) = pack_community(comm) {
                 packed.push(p);
             } else {
-                ext.push(self.ext_communities.intern(comm));
+                ext.push(self.intern_ext_community(comm));
             }
         }
         packed.sort_unstable();
         packed.dedup();
         ext.sort_unstable();
         ext.dedup();
+        (packed.into_boxed_slice(), ext.into_boxed_slice())
+    }
+
+    /// Builds a [`BgpPathAttrs`] from a [`BgpRoute`] (packing standard/32-bit communities
+    /// into `u64` and interning rare strings) and interns it.
+    pub fn intern_from_bgp_route(&mut self, route: &BgpRoute) -> PathAttrId {
+        let (communities, ext_communities) =
+            self.pack_communities(route.communities.iter().map(String::as_str));
         let attrs = BgpPathAttrs {
             weight: route.weight,
             local_pref: route.local_preference,
@@ -726,8 +668,8 @@ impl BgpPathAttrArena {
             tag: route.tag,
             as_path: route.as_path.clone().into_boxed_slice(),
             confed_as_path: route.confed_as_path.clone().into_boxed_slice(),
-            communities: packed.into_boxed_slice(),
-            ext_communities: ext.into_boxed_slice(),
+            communities,
+            ext_communities,
             aggregator: route.aggregator,
             color: route.color,
             color2: route.color2,
@@ -741,19 +683,8 @@ impl BgpPathAttrArena {
         &mut self,
         route: &crate::control_plane::ConvBgpRoute,
     ) -> PathAttrId {
-        let mut packed = Vec::new();
-        let mut ext = Vec::new();
-        for comm in route.communities() {
-            if let Some(p) = pack_community(comm) {
-                packed.push(p);
-            } else {
-                ext.push(self.ext_communities.intern(comm));
-            }
-        }
-        packed.sort_unstable();
-        packed.dedup();
-        ext.sort_unstable();
-        ext.dedup();
+        let (communities, ext_communities) =
+            self.pack_communities(route.communities().iter().map(String::as_str));
         let attrs = BgpPathAttrs {
             weight: route.weight,
             local_pref: route.local_preference,
@@ -764,8 +695,8 @@ impl BgpPathAttrArena {
             tag: route.tag,
             as_path: route.as_path().into(),
             confed_as_path: route.confed_as_path().into(),
-            communities: packed.into_boxed_slice(),
-            ext_communities: ext.into_boxed_slice(),
+            communities,
+            ext_communities,
             aggregator: route.attrs.aggregator,
             color: route.attrs.color,
             color2: route.attrs.color2,
@@ -776,14 +707,7 @@ impl BgpPathAttrArena {
     /// Resolves `id` back to its [`BgpPathAttrs`].
     #[must_use]
     pub fn get(&self, id: PathAttrId) -> Option<&BgpPathAttrs> {
-        let mut cursor = Some(self);
-        while let Some(layer) = cursor {
-            if id.0 >= layer.base_id {
-                return layer.entries.get((id.0 - layer.base_id) as usize);
-            }
-            cursor = layer.parent.as_deref();
-        }
-        None
+        self.inner.get(id.0)
     }
 
     /// Reconstructs the full `BTreeSet<String>` of communities for `attrs`.
@@ -794,7 +718,7 @@ impl BgpPathAttrArena {
             out.insert(unpack_community(packed));
         }
         for &ext_id in &attrs.ext_communities {
-            if let Some(s) = self.ext_communities.get(ext_id) {
+            if let Some(s) = self.get_ext_community(ext_id) {
                 out.insert(s.to_string());
             }
         }
@@ -804,27 +728,15 @@ impl BgpPathAttrArena {
     /// Approximate bytes consumed by this arena (including extended communities and parents).
     #[must_use]
     pub fn approx_bytes(&self) -> usize {
-        let mut total = self.ext_communities.approx_bytes();
-        let mut cursor = Some(self);
-        while let Some(layer) = cursor {
-            let heap: usize = layer.entries.iter().map(BgpPathAttrs::heap_bytes).sum();
-            total += heap
-                + layer.entries.capacity() * size_of::<BgpPathAttrs>()
-                + layer.index.capacity()
-                    * (size_of::<BgpPathAttrs>() + size_of::<PathAttrId>() + 1);
-            cursor = layer.parent.as_deref();
-        }
-        total
+        self.ext_communities.approx_bytes(|s| s.len())
+            + self.inner.approx_bytes(BgpPathAttrs::heap_bytes)
     }
 }
 
 /// Deduplicating arena for sorted device-relative ECMP [`CompactNextHop`] groups.
 #[derive(Debug, Clone, Default)]
 pub struct NextHopGroupArena {
-    parent: Option<Arc<Self>>,
-    base_id: u32,
-    entries: Vec<Box<[CompactNextHop]>>,
-    index: FxHashMap<Box<[CompactNextHop]>, NextHopGroupId>,
+    inner: LayeredArena<Box<[CompactNextHop]>, NextHopGroupId>,
 }
 
 impl NextHopGroupArena {
@@ -834,34 +746,18 @@ impl NextHopGroupArena {
         Self::default()
     }
 
-    fn with_parent(parent: Arc<Self>) -> Self {
-        let base_id = u32::try_from(parent.len()).unwrap_or_else(|_| unreachable!());
-        Self {
-            parent: Some(parent),
-            base_id,
-            entries: Vec::new(),
-            index: FxHashMap::default(),
-        }
-    }
-
     /// Freezes local entries into a shared [`Arc`] parent and returns a forked child.
     #[must_use]
     pub fn fork(&mut self) -> Self {
-        if self.entries.is_empty() {
-            return match &self.parent {
-                Some(p) => Self::with_parent(Arc::clone(p)),
-                None => Self::new(),
-            };
+        Self {
+            inner: self.inner.fork(),
         }
-        let frozen = Arc::new(std::mem::take(self));
-        *self = Self::with_parent(Arc::clone(&frozen));
-        Self::with_parent(frozen)
     }
 
     /// Returns the total number of unique interned next-hop groups.
     #[must_use]
     pub const fn len(&self) -> usize {
-        self.base_id as usize + self.entries.len()
+        self.inner.len()
     }
 
     /// Returns `true` if no next-hop groups have been interned.
@@ -873,14 +769,7 @@ impl NextHopGroupArena {
     /// Looks up an existing [`NextHopGroupId`] for a canonicalized slice without inserting.
     #[must_use]
     pub fn lookup(&self, group: &[CompactNextHop]) -> Option<NextHopGroupId> {
-        let mut cursor = Some(self);
-        while let Some(layer) = cursor {
-            if let Some(&id) = layer.index.get(group) {
-                return Some(id);
-            }
-            cursor = layer.parent.as_deref();
-        }
-        None
+        self.inner.lookup(group)
     }
 
     /// Sorts, deduplicates, and interns `group` into a stable [`NextHopGroupId`].
@@ -892,47 +781,21 @@ impl NextHopGroupArena {
         if let Some(id) = self.lookup(&group) {
             return id;
         }
-        let boxed = group.into_boxed_slice();
-        let id = NextHopGroupId(u32::try_from(self.len()).unwrap_or_else(|_| unreachable!()));
-        self.index.insert(boxed.clone(), id);
-        self.entries.push(boxed);
-        id
+        self.inner
+            .insert_new(group.into_boxed_slice(), NextHopGroupId)
     }
 
     /// Resolves `id` back to its slice of [`CompactNextHop`]s.
     #[must_use]
     pub fn get(&self, id: NextHopGroupId) -> Option<&[CompactNextHop]> {
-        let mut cursor = Some(self);
-        while let Some(layer) = cursor {
-            if id.0 >= layer.base_id {
-                return layer
-                    .entries
-                    .get((id.0 - layer.base_id) as usize)
-                    .map(Box::as_ref);
-            }
-            cursor = layer.parent.as_deref();
-        }
-        None
+        self.inner.get(id.0).map(Box::as_ref)
     }
 
     /// Approximate bytes consumed by this arena (including inherited parent layers).
     #[must_use]
     pub fn approx_bytes(&self) -> usize {
-        let mut total = 0usize;
-        let mut cursor = Some(self);
-        while let Some(layer) = cursor {
-            let slice_bytes: usize = layer
-                .entries
-                .iter()
-                .map(|g| g.len() * size_of::<CompactNextHop>())
-                .sum();
-            total += slice_bytes
-                + layer.entries.capacity() * size_of::<Box<[CompactNextHop]>>()
-                + layer.index.capacity()
-                    * (size_of::<Box<[CompactNextHop]>>() + size_of::<NextHopGroupId>() + 1);
-            cursor = layer.parent.as_deref();
-        }
-        total
+        self.inner
+            .approx_bytes(|g| g.len() * size_of::<CompactNextHop>())
     }
 }
 
@@ -2206,43 +2069,48 @@ impl PackedBgpTable {
         }
     }
 
-    /// Packs a `BTreeMap<IpPrefix, BgpRoute>` Loc-RIB into a [`PackedBgpTable`].
-    pub fn from_bgp_loc_rib(routes: &BTreeMap<IpPrefix, BgpRoute>, arena: &mut RouteArena) -> Self {
+    fn pack_bgp_routes<'a, R: 'a>(
+        capacity: usize,
+        stable_sort_by_prefix: bool,
+        arena: &mut RouteArena,
+        for_each: impl Fn(&mut dyn FnMut(IpPrefix, &'a R)),
+        route_meta: impl Fn(&R) -> (bool, IpAddr, Ipv4Addr, IpAddr),
+        mut intern_attr: impl FnMut(&R, &mut RouteArena) -> PathAttrId,
+    ) -> Self {
         let mut peers: Vec<(IpAddr, Ipv4Addr)> = Vec::new();
         let mut peer_map: FxHashMap<(IpAddr, Ipv4Addr), u16> = FxHashMap::default();
         let mut next_hops: Vec<IpAddr> = Vec::new();
         let mut nh_map: FxHashMap<IpAddr, u16> = FxHashMap::default();
-        let mut entries: Vec<PackedBgpEntry> = Vec::with_capacity(routes.len());
+        let mut entries: Vec<PackedBgpEntry> = Vec::with_capacity(capacity);
 
-        // Pre-intern remote (non-locally-originated) peers and next-hops first so their slot
-        // ordinals are invariant to where locally-originated prefixes sort in the BTreeMap.
-        for route in routes.values() {
-            if !route.locally_originated {
-                intern_bgp_peer(
-                    (route.peer_ip, route.origin_router_id),
-                    &mut peers,
-                    &mut peer_map,
-                );
-                intern_bgp_nh(route.next_hop, &mut next_hops, &mut nh_map);
+        // Pre-intern remote peers and next-hops first so their slot ordinals are invariant
+        // to where locally-originated prefixes sort in the BTreeMap.
+        for_each(&mut |_, route| {
+            let (locally_originated, peer_ip, origin_router_id, next_hop) = route_meta(route);
+            if !locally_originated {
+                intern_bgp_peer((peer_ip, origin_router_id), &mut peers, &mut peer_map);
+                intern_bgp_nh(next_hop, &mut next_hops, &mut nh_map);
             }
-        }
+        });
 
-        for (&prefix, route) in routes {
+        for_each(&mut |prefix, route| {
+            let (_, peer_ip, origin_router_id, next_hop) = route_meta(route);
             let prefix_id = arena.prefixes.intern(prefix);
-            let attr_id = arena.path_attrs.intern_from_bgp_route(route);
-            let peer_slot = intern_bgp_peer(
-                (route.peer_ip, route.origin_router_id),
-                &mut peers,
-                &mut peer_map,
-            );
-            let nh_slot = intern_bgp_nh(route.next_hop, &mut next_hops, &mut nh_map);
+            let attr_id = intern_attr(route, arena);
+            let peer_slot = intern_bgp_peer((peer_ip, origin_router_id), &mut peers, &mut peer_map);
+            let nh_slot = intern_bgp_nh(next_hop, &mut next_hops, &mut nh_map);
             entries.push(PackedBgpEntry {
                 prefix: prefix_id,
                 attr: attr_id,
                 peer_nh: PackedBgpEntry::pack_peer_nh(peer_slot, nh_slot),
             });
+        });
+
+        if stable_sort_by_prefix {
+            entries.sort_by_key(|e| e.prefix);
+        } else {
+            entries.sort_unstable();
         }
-        entries.sort_unstable();
         Self {
             entries: Arc::from(entries),
             shadowed_entries: Box::new([]),
@@ -2251,6 +2119,29 @@ impl PackedBgpTable {
             peers: peers.into_boxed_slice(),
             next_hops: next_hops.into_boxed_slice(),
         }
+    }
+
+    /// Packs a `BTreeMap<IpPrefix, BgpRoute>` Loc-RIB into a [`PackedBgpTable`].
+    pub fn from_bgp_loc_rib(routes: &BTreeMap<IpPrefix, BgpRoute>, arena: &mut RouteArena) -> Self {
+        Self::pack_bgp_routes(
+            routes.len(),
+            false,
+            arena,
+            |visit| {
+                for (&p, r) in routes {
+                    visit(p, r);
+                }
+            },
+            |r| {
+                (
+                    r.locally_originated,
+                    r.peer_ip,
+                    r.origin_router_id,
+                    r.next_hop,
+                )
+            },
+            |r, a| a.path_attrs.intern_from_bgp_route(r),
+        )
     }
 
     /// Reconstructs the `BTreeMap<IpPrefix, BgpRoute>` Loc-RIB using `arena`.
@@ -2272,54 +2163,27 @@ impl PackedBgpTable {
         routes: &BTreeMap<IpPrefix, Vec<BgpRoute>>,
         arena: &mut RouteArena,
     ) -> Self {
-        let mut peers: Vec<(IpAddr, Ipv4Addr)> = Vec::new();
-        let mut peer_map: FxHashMap<(IpAddr, Ipv4Addr), u16> = FxHashMap::default();
-        let mut next_hops: Vec<IpAddr> = Vec::new();
-        let mut nh_map: FxHashMap<IpAddr, u16> = FxHashMap::default();
-        let total_routes: usize = routes.values().map(Vec::len).sum();
-        let mut entries: Vec<PackedBgpEntry> = Vec::with_capacity(total_routes);
-
-        for route_list in routes.values() {
-            for route in route_list {
-                if !route.locally_originated {
-                    intern_bgp_peer(
-                        (route.peer_ip, route.origin_router_id),
-                        &mut peers,
-                        &mut peer_map,
-                    );
-                    intern_bgp_nh(route.next_hop, &mut next_hops, &mut nh_map);
+        Self::pack_bgp_routes(
+            routes.values().map(Vec::len).sum(),
+            true,
+            arena,
+            |visit| {
+                for (&p, list) in routes {
+                    for r in list {
+                        visit(p, r);
+                    }
                 }
-            }
-        }
-
-        for (&prefix, route_list) in routes {
-            let prefix_id = arena.prefixes.intern(prefix);
-            for route in route_list {
-                let attr_id = arena.path_attrs.intern_from_bgp_route(route);
-                let peer_slot = intern_bgp_peer(
-                    (route.peer_ip, route.origin_router_id),
-                    &mut peers,
-                    &mut peer_map,
-                );
-                let nh_slot = intern_bgp_nh(route.next_hop, &mut next_hops, &mut nh_map);
-                entries.push(PackedBgpEntry {
-                    prefix: prefix_id,
-                    attr: attr_id,
-                    peer_nh: PackedBgpEntry::pack_peer_nh(peer_slot, nh_slot),
-                });
-            }
-        }
-        // Stable sort by PrefixId keeps SIMD prefix lookup intact while preserving
-        // exact per-prefix candidate ranking order.
-        entries.sort_by_key(|e| e.prefix);
-        Self {
-            entries: Arc::from(entries),
-            shadowed_entries: Box::new([]),
-            shadowed_entry_count: 0,
-            local_overrides: Box::new([]),
-            peers: peers.into_boxed_slice(),
-            next_hops: next_hops.into_boxed_slice(),
-        }
+            },
+            |r| {
+                (
+                    r.locally_originated,
+                    r.peer_ip,
+                    r.origin_router_id,
+                    r.next_hop,
+                )
+            },
+            |r, a| a.path_attrs.intern_from_bgp_route(r),
+        )
     }
 
     /// Packs a convergence-internal `BTreeMap<IpPrefix, ConvBgpRoute>` Loc-RIB directly into a
@@ -2328,48 +2192,26 @@ impl PackedBgpTable {
         routes: &BTreeMap<IpPrefix, crate::control_plane::ConvBgpRoute>,
         arena: &mut RouteArena,
     ) -> Self {
-        let mut peers: Vec<(IpAddr, Ipv4Addr)> = Vec::new();
-        let mut peer_map: FxHashMap<(IpAddr, Ipv4Addr), u16> = FxHashMap::default();
-        let mut next_hops: Vec<IpAddr> = Vec::new();
-        let mut nh_map: FxHashMap<IpAddr, u16> = FxHashMap::default();
         let mut attr_memo: FxHashMap<ConvAttrCacheKey, PathAttrId> = FxHashMap::default();
-        let mut entries: Vec<PackedBgpEntry> = Vec::with_capacity(routes.len());
-
-        for route in routes.values() {
-            if !route.locally_originated {
-                intern_bgp_peer(
-                    (route.peer_ip, route.origin_router_id),
-                    &mut peers,
-                    &mut peer_map,
-                );
-                intern_bgp_nh(route.next_hop, &mut next_hops, &mut nh_map);
-            }
-        }
-
-        for (&prefix, route) in routes {
-            let prefix_id = arena.prefixes.intern(prefix);
-            let attr_id = intern_conv_route_attr(route, arena, &mut attr_memo);
-            let peer_slot = intern_bgp_peer(
-                (route.peer_ip, route.origin_router_id),
-                &mut peers,
-                &mut peer_map,
-            );
-            let nh_slot = intern_bgp_nh(route.next_hop, &mut next_hops, &mut nh_map);
-            entries.push(PackedBgpEntry {
-                prefix: prefix_id,
-                attr: attr_id,
-                peer_nh: PackedBgpEntry::pack_peer_nh(peer_slot, nh_slot),
-            });
-        }
-        entries.sort_unstable();
-        Self {
-            entries: Arc::from(entries),
-            shadowed_entries: Box::new([]),
-            shadowed_entry_count: 0,
-            local_overrides: Box::new([]),
-            peers: peers.into_boxed_slice(),
-            next_hops: next_hops.into_boxed_slice(),
-        }
+        Self::pack_bgp_routes(
+            routes.len(),
+            false,
+            arena,
+            |visit| {
+                for (&p, r) in routes {
+                    visit(p, r);
+                }
+            },
+            |r| {
+                (
+                    r.locally_originated,
+                    r.peer_ip,
+                    r.origin_router_id,
+                    r.next_hop,
+                )
+            },
+            |r, a| intern_conv_route_attr(r, a, &mut attr_memo),
+        )
     }
 
     /// Packs a convergence-internal multi-route `BTreeMap<IpPrefix, Vec<ConvBgpRoute>>` directly
@@ -2379,53 +2221,28 @@ impl PackedBgpTable {
         routes: &BTreeMap<IpPrefix, Vec<crate::control_plane::ConvBgpRoute>>,
         arena: &mut RouteArena,
     ) -> Self {
-        let mut peers: Vec<(IpAddr, Ipv4Addr)> = Vec::new();
-        let mut peer_map: FxHashMap<(IpAddr, Ipv4Addr), u16> = FxHashMap::default();
-        let mut next_hops: Vec<IpAddr> = Vec::new();
-        let mut nh_map: FxHashMap<IpAddr, u16> = FxHashMap::default();
         let mut attr_memo: FxHashMap<ConvAttrCacheKey, PathAttrId> = FxHashMap::default();
-        let total_routes: usize = routes.values().map(Vec::len).sum();
-        let mut entries: Vec<PackedBgpEntry> = Vec::with_capacity(total_routes);
-
-        for route_list in routes.values() {
-            for route in route_list {
-                if !route.locally_originated {
-                    intern_bgp_peer(
-                        (route.peer_ip, route.origin_router_id),
-                        &mut peers,
-                        &mut peer_map,
-                    );
-                    intern_bgp_nh(route.next_hop, &mut next_hops, &mut nh_map);
+        Self::pack_bgp_routes(
+            routes.values().map(Vec::len).sum(),
+            true,
+            arena,
+            |visit| {
+                for (&p, list) in routes {
+                    for r in list {
+                        visit(p, r);
+                    }
                 }
-            }
-        }
-
-        for (&prefix, route_list) in routes {
-            let prefix_id = arena.prefixes.intern(prefix);
-            for route in route_list {
-                let attr_id = intern_conv_route_attr(route, arena, &mut attr_memo);
-                let peer_slot = intern_bgp_peer(
-                    (route.peer_ip, route.origin_router_id),
-                    &mut peers,
-                    &mut peer_map,
-                );
-                let nh_slot = intern_bgp_nh(route.next_hop, &mut next_hops, &mut nh_map);
-                entries.push(PackedBgpEntry {
-                    prefix: prefix_id,
-                    attr: attr_id,
-                    peer_nh: PackedBgpEntry::pack_peer_nh(peer_slot, nh_slot),
-                });
-            }
-        }
-        entries.sort_by_key(|e| e.prefix);
-        Self {
-            entries: Arc::from(entries),
-            shadowed_entries: Box::new([]),
-            shadowed_entry_count: 0,
-            local_overrides: Box::new([]),
-            peers: peers.into_boxed_slice(),
-            next_hops: next_hops.into_boxed_slice(),
-        }
+            },
+            |r| {
+                (
+                    r.locally_originated,
+                    r.peer_ip,
+                    r.origin_router_id,
+                    r.next_hop,
+                )
+            },
+            |r, a| intern_conv_route_attr(r, a, &mut attr_memo),
+        )
     }
 
     /// Reconstructs a `BTreeMap<IpPrefix, Vec<BgpRoute>>` using `arena`, preserving the
