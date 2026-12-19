@@ -368,6 +368,66 @@ pub fn lower_tree_with_codec(
     lower_tree_with_codec_opts(tree, codec, LoweringOptions::full())
 }
 
+fn lower_canonical_tree(
+    canonical: &Tree,
+    codec: &dyn PlatformCodec,
+    opts: LoweringOptions,
+    retain_residual: bool,
+) -> Result<DeviceConfig, LowerError> {
+    let mut consumed = ConsumedNodes::for_tree(canonical);
+    let mut vendor_ext: Option<Box<VendorExtension>> = None;
+    let mut neutral = codec.lower(canonical, &mut vendor_ext, &mut consumed)?;
+    if opts.mode != LoweringMode::ForwardingOnly {
+        codec.lower_management_and_extensions(
+            canonical,
+            &mut neutral,
+            &mut vendor_ext,
+            &mut consumed,
+        )?;
+    }
+    let mut dormant_source_roots: BTreeSet<NodeId> = BTreeSet::new();
+    if opts.mode == LoweringMode::ActiveOnly {
+        let active = neutral.compute_active_structure_closure_with_ext(vendor_ext.as_deref());
+        let pruned = neutral.prune_unreachable_structures(&active);
+        if retain_residual {
+            for id in &pruned {
+                let roots: Vec<NodeId> = consumed.definition_nodes(id).to_vec();
+                for root_id in roots {
+                    consumed.unmark_subtree(canonical, root_id);
+                    dormant_source_roots.insert(root_id);
+                }
+            }
+        }
+    }
+    if vendor_ext.as_deref().is_some_and(|ve| ve.data().is_empty()) {
+        vendor_ext = None;
+    }
+    let provenance = (retain_residual && opts.retain_provenance).then(|| {
+        let mut prov = crate::device::SourceProvenance::default();
+        if let Some(refs) = neutral.structure_references.as_deref() {
+            for r in refs {
+                if let Some(line) = &r.line_text {
+                    prov.reference_lines
+                        .insert((r.target.clone(), r.context.clone()), line.clone());
+                }
+            }
+        }
+        std::sync::Arc::new(prov)
+    });
+    neutral.shrink_to_fit();
+    let residual = if retain_residual {
+        ResidualConfig::from_unconsumed_with_dormant(canonical, &consumed, &dormant_source_roots)?
+    } else {
+        ResidualConfig::empty_for_platform(codec.platform())
+    };
+    Ok(DeviceConfig {
+        neutral,
+        vendor_ext,
+        residual,
+        provenance,
+    })
+}
+
 /// Lowers `tree` using an explicit [`PlatformCodec`] and [`LoweringOptions`],
 /// returning a [`DeviceConfig`] pairing the typed model with vendor extensions and
 /// all unconsumed residuals.
@@ -381,55 +441,7 @@ pub fn lower_tree_with_codec_opts(
     opts: LoweringOptions,
 ) -> Result<DeviceConfig, LowerError> {
     let canonical = codec.canonicalize_tree_cow(tree)?;
-    let mut consumed = ConsumedNodes::for_tree(&canonical);
-    let mut vendor_ext: Option<Box<VendorExtension>> = None;
-    let mut neutral = codec.lower(&canonical, &mut vendor_ext, &mut consumed)?;
-    if opts.mode != LoweringMode::ForwardingOnly {
-        codec.lower_management_and_extensions(
-            &canonical,
-            &mut neutral,
-            &mut vendor_ext,
-            &mut consumed,
-        )?;
-    }
-    let mut dormant_source_roots: BTreeSet<NodeId> = BTreeSet::new();
-
-    if opts.mode == LoweringMode::ActiveOnly {
-        let active = neutral.compute_active_structure_closure_with_ext(vendor_ext.as_deref());
-        let pruned = neutral.prune_unreachable_structures(&active);
-        for id in &pruned {
-            let roots: Vec<NodeId> = consumed.definition_nodes(id).to_vec();
-            for root_id in roots {
-                consumed.unmark_subtree(&canonical, root_id);
-                dormant_source_roots.insert(root_id);
-            }
-        }
-    }
-
-    if vendor_ext.as_deref().is_some_and(|ve| ve.data().is_empty()) {
-        vendor_ext = None;
-    }
-    let provenance = opts.retain_provenance.then(|| {
-        let mut prov = crate::device::SourceProvenance::default();
-        if let Some(refs) = neutral.structure_references.as_deref() {
-            for r in refs {
-                if let Some(line) = &r.line_text {
-                    prov.reference_lines
-                        .insert((r.target.clone(), r.context.clone()), line.clone());
-                }
-            }
-        }
-        std::sync::Arc::new(prov)
-    });
-    neutral.shrink_to_fit();
-    let residual =
-        ResidualConfig::from_unconsumed_with_dormant(&canonical, &consumed, &dormant_source_roots)?;
-    Ok(DeviceConfig {
-        neutral,
-        vendor_ext,
-        residual,
-        provenance,
-    })
+    lower_canonical_tree(&canonical, codec, opts, true)
 }
 
 /// Lowers a borrowed `tree` into a [`DeviceConfig`] without projecting an unmodeled
@@ -457,31 +469,7 @@ pub fn lower_tree_model_only_ref_with_codec_opts(
     opts: LoweringOptions,
 ) -> Result<DeviceConfig, LowerError> {
     let canonical = codec.canonicalize_tree_cow(tree)?;
-    let mut consumed = ConsumedNodes::for_tree(&canonical);
-    let mut vendor_ext: Option<Box<VendorExtension>> = None;
-    let mut neutral = codec.lower(&canonical, &mut vendor_ext, &mut consumed)?;
-    if opts.mode != LoweringMode::ForwardingOnly {
-        codec.lower_management_and_extensions(
-            &canonical,
-            &mut neutral,
-            &mut vendor_ext,
-            &mut consumed,
-        )?;
-    }
-    if opts.mode == LoweringMode::ActiveOnly {
-        let active = neutral.compute_active_structure_closure_with_ext(vendor_ext.as_deref());
-        let _pruned = neutral.prune_unreachable_structures(&active);
-    }
-    if vendor_ext.as_deref().is_some_and(|ve| ve.data().is_empty()) {
-        vendor_ext = None;
-    }
-    neutral.shrink_to_fit();
-    Ok(DeviceConfig {
-        neutral,
-        vendor_ext,
-        residual: ResidualConfig::empty_for_platform(codec.platform()),
-        provenance: None,
-    })
+    lower_canonical_tree(&canonical, codec, opts, false)
 }
 
 /// Lowers an owned `tree` into a [`DeviceConfig`] without projecting an unmodeled
@@ -516,31 +504,7 @@ pub fn lower_tree_model_only_with_codec_opts(
         ..DriverRules::default()
     };
     let canonical = codec.canonicalize_owned_tree(tree)?;
-    let mut consumed = ConsumedNodes::for_tree(&canonical);
-    let mut vendor_ext: Option<Box<VendorExtension>> = None;
-    let mut neutral = codec.lower(&canonical, &mut vendor_ext, &mut consumed)?;
-    if opts.mode != LoweringMode::ForwardingOnly {
-        codec.lower_management_and_extensions(
-            &canonical,
-            &mut neutral,
-            &mut vendor_ext,
-            &mut consumed,
-        )?;
-    }
-    if opts.mode == LoweringMode::ActiveOnly {
-        let active = neutral.compute_active_structure_closure_with_ext(vendor_ext.as_deref());
-        let _pruned = neutral.prune_unreachable_structures(&active);
-    }
-    if vendor_ext.as_deref().is_some_and(|ve| ve.data().is_empty()) {
-        vendor_ext = None;
-    }
-    neutral.shrink_to_fit();
-    Ok(DeviceConfig {
-        neutral,
-        vendor_ext,
-        residual: ResidualConfig::empty_for_platform(codec.platform()),
-        provenance: None,
-    })
+    lower_canonical_tree(&canonical, codec, opts, false)
 }
 
 /// Renders `config` using an explicit [`PlatformCodec`] and [`RenderMode`].

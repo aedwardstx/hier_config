@@ -101,40 +101,68 @@ where
     }
 }
 
+#[allow(clippy::ref_option)]
+fn merge_opt<T: Clone>(base: &Option<T>, overlay: &Option<T>) -> Option<T> {
+    overlay.clone().or_else(|| base.clone())
+}
+
+fn merge_map_with<K: Clone + Ord, V: Clone>(
+    base: &BTreeMap<K, V>,
+    overlay: &BTreeMap<K, V>,
+    merge_fn: impl Fn(&V, &V) -> V,
+) -> BTreeMap<K, V> {
+    let mut out = base.clone();
+    for (k, ov) in overlay {
+        let merged = out.get(k).map_or_else(|| ov.clone(), |bv| merge_fn(bv, ov));
+        out.insert(k.clone(), merged);
+    }
+    out
+}
+
+macro_rules! override_opts {
+    ($dst:expr, $src:expr, $($path:ident).+ $(,)?) => {
+        if $src.$($path).+.is_some() {
+            $dst.$($path).+.clone_from(&$src.$($path).+);
+        }
+    };
+    ($dst:expr, $src:expr, $($($path:ident).+),+ $(,)?) => {
+        $(override_opts!($dst, $src, $($path).+);)+
+    };
+}
+
+macro_rules! merge_vecs_into {
+    ($dst:expr, $base:expr, $ov:expr, $lp:expr, $($($path:ident).+),+ $(,)?) => {
+        $($dst.$($path).+ = merge_vec(&$base.$($path).+, &$ov.$($path).+, $lp);)+
+    };
+}
+
+macro_rules! merge_maps_into {
+    ($dst:expr, $base:expr, $ov:expr, $($($path:ident).+),+ $(,)?) => {
+        $($dst.$($path).+ = merge_map_replace(&$base.$($path).+, &$ov.$($path).+);)+
+    };
+}
+
 fn merge_system(base: &SystemIdentity, overlay: &SystemIdentity) -> SystemIdentity {
     SystemIdentity {
-        hostname: overlay.hostname.clone().or_else(|| base.hostname.clone()),
+        hostname: merge_opt(&base.hostname, &overlay.hostname),
         device_role: overlay.device_role.or(base.device_role),
         ip_forwarding: overlay.ip_forwarding.or(base.ip_forwarding),
     }
 }
 
 fn merge_vrf(base: &NeutralVrf, overlay: &NeutralVrf) -> NeutralVrf {
-    let mut import_rts = base.import_route_targets.clone();
-    import_rts.extend(overlay.import_route_targets.iter().cloned());
-    let mut export_rts = base.export_route_targets.clone();
-    export_rts.extend(overlay.export_route_targets.iter().cloned());
     NeutralVrf {
         name: if overlay.name.is_empty() {
             base.name.clone()
         } else {
             overlay.name.clone()
         },
-        description: overlay
-            .description
-            .clone()
-            .or_else(|| base.description.clone()),
-        route_distinguisher: overlay
-            .route_distinguisher
-            .clone()
-            .or_else(|| base.route_distinguisher.clone()),
-        import_route_targets: import_rts,
-        export_route_targets: export_rts,
+        description: merge_opt(&base.description, &overlay.description),
+        route_distinguisher: merge_opt(&base.route_distinguisher, &overlay.route_distinguisher),
+        import_route_targets: merge_set(&base.import_route_targets, &overlay.import_route_targets),
+        export_route_targets: merge_set(&base.export_route_targets, &overlay.export_route_targets),
         max_ecmp_paths: overlay.max_ecmp_paths.or(base.max_ecmp_paths),
-        leak_policy: overlay
-            .leak_policy
-            .clone()
-            .or_else(|| base.leak_policy.clone()),
+        leak_policy: merge_opt(&base.leak_policy, &overlay.leak_policy),
     }
 }
 
@@ -156,13 +184,10 @@ fn merge_l3(
     policy: ListMergePolicy,
 ) -> Layer3InterfaceConfig {
     Layer3InterfaceConfig {
-        vrf: overlay.vrf.clone().or_else(|| base.vrf.clone()),
+        vrf: merge_opt(&base.vrf, &overlay.vrf),
         ipv4_addresses: merge_vec(&base.ipv4_addresses, &overlay.ipv4_addresses, policy),
         ipv6_addresses: merge_vec(&base.ipv6_addresses, &overlay.ipv6_addresses, policy),
-        unnumbered_donor: overlay
-            .unnumbered_donor
-            .clone()
-            .or_else(|| base.unnumbered_donor.clone()),
+        unnumbered_donor: merge_opt(&base.unnumbered_donor, &overlay.unnumbered_donor),
         ipv4_forwarding_enabled: base.ipv4_forwarding_enabled || overlay.ipv4_forwarding_enabled,
         local_proxy_arp: base.local_proxy_arp || overlay.local_proxy_arp,
         urpf_mode: overlay.urpf_mode.or(base.urpf_mode),
@@ -180,26 +205,11 @@ fn merge_iface_security(
     overlay: &InterfaceSecurityConfig,
 ) -> InterfaceSecurityConfig {
     InterfaceSecurityConfig {
-        ingress_ipv4_acl: overlay
-            .ingress_ipv4_acl
-            .clone()
-            .or_else(|| base.ingress_ipv4_acl.clone()),
-        egress_ipv4_acl: overlay
-            .egress_ipv4_acl
-            .clone()
-            .or_else(|| base.egress_ipv4_acl.clone()),
-        ingress_ipv6_acl: overlay
-            .ingress_ipv6_acl
-            .clone()
-            .or_else(|| base.ingress_ipv6_acl.clone()),
-        egress_ipv6_acl: overlay
-            .egress_ipv6_acl
-            .clone()
-            .or_else(|| base.egress_ipv6_acl.clone()),
-        pbr_policy: overlay
-            .pbr_policy
-            .clone()
-            .or_else(|| base.pbr_policy.clone()),
+        ingress_ipv4_acl: merge_opt(&base.ingress_ipv4_acl, &overlay.ingress_ipv4_acl),
+        egress_ipv4_acl: merge_opt(&base.egress_ipv4_acl, &overlay.egress_ipv4_acl),
+        ingress_ipv6_acl: merge_opt(&base.ingress_ipv6_acl, &overlay.ingress_ipv6_acl),
+        egress_ipv6_acl: merge_opt(&base.egress_ipv6_acl, &overlay.egress_ipv6_acl),
+        pbr_policy: merge_opt(&base.pbr_policy, &overlay.pbr_policy),
     }
 }
 
@@ -209,20 +219,17 @@ fn merge_iface_protocols(
     policy: ListMergePolicy,
 ) -> InterfaceProtocols {
     InterfaceProtocols {
-        isis: overlay.isis.clone().or_else(|| base.isis.clone()),
+        isis: merge_opt(&base.isis, &overlay.isis),
         eigrp: overlay.eigrp.or(base.eigrp),
-        ospfv3: overlay.ospfv3.clone().or_else(|| base.ospfv3.clone()),
-        mpls: overlay.mpls.clone().or_else(|| base.mpls.clone()),
-        bfd: overlay.bfd.clone().or_else(|| base.bfd.clone()),
+        ospfv3: merge_opt(&base.ospfv3, &overlay.ospfv3),
+        mpls: merge_opt(&base.mpls, &overlay.mpls),
+        bfd: merge_opt(&base.bfd, &overlay.bfd),
         fhrp_groups: merge_vec(&base.fhrp_groups, &overlay.fhrp_groups, policy),
         stp: overlay.stp.or(base.stp),
-        nac_policy: overlay
-            .nac_policy
-            .clone()
-            .or_else(|| base.nac_policy.clone()),
-        evpn_esi: overlay.evpn_esi.clone().or_else(|| base.evpn_esi.clone()),
+        nac_policy: merge_opt(&base.nac_policy, &overlay.nac_policy),
+        evpn_esi: merge_opt(&base.evpn_esi, &overlay.evpn_esi),
         snmp_trap_link_status: overlay.snmp_trap_link_status.or(base.snmp_trap_link_status),
-        services: overlay.services.clone().or_else(|| base.services.clone()),
+        services: merge_opt(&base.services, &overlay.services),
     }
 }
 
@@ -237,14 +244,11 @@ fn merge_interface(
         } else {
             overlay.name.clone()
         },
-        description: overlay
-            .description
-            .clone()
-            .or_else(|| base.description.clone()),
+        description: merge_opt(&base.description, &overlay.description),
         enabled: overlay.enabled,
         mtu: overlay.mtu.or(base.mtu),
         bandwidth_kbps: overlay.bandwidth_kbps.or(base.bandwidth_kbps),
-        bundle_id: overlay.bundle_id.clone().or_else(|| base.bundle_id.clone()),
+        bundle_id: merge_opt(&base.bundle_id, &overlay.bundle_id),
         l2: merge_opt_box(base.l2.as_deref(), overlay.l2.as_deref(), merge_l2),
         l3: merge_opt_box(base.l3.as_deref(), overlay.l3.as_deref(), |b, o| {
             merge_l3(b, o, policy)
@@ -259,7 +263,7 @@ fn merge_interface(
             overlay.protocols.as_deref(),
             |b, o| merge_iface_protocols(b, o, policy),
         ),
-        tunnel: overlay.tunnel.clone().or_else(|| base.tunnel.clone()),
+        tunnel: merge_opt(&base.tunnel, &overlay.tunnel),
     }
 }
 
@@ -284,7 +288,7 @@ fn merge_routing(
         rip_processes: merge_vec(&base.rip_processes, &overlay.rip_processes, policy),
         bfd_profiles: merge_map_replace(&base.bfd_profiles, &overlay.bfd_profiles),
         track_objects: merge_map_replace(&base.track_objects, &overlay.track_objects),
-        multicast: overlay.multicast.clone().or_else(|| base.multicast.clone()),
+        multicast: merge_opt(&base.multicast, &overlay.multicast),
     }
 }
 
@@ -311,8 +315,8 @@ fn merge_switching(
 ) -> SwitchingConfig {
     SwitchingConfig {
         vlans: merge_map_replace(&base.vlans, &overlay.vlans),
-        stp: overlay.stp.clone().or_else(|| base.stp.clone()),
-        mlag: overlay.mlag.clone().or_else(|| base.mlag.clone()),
+        stp: merge_opt(&base.stp, &overlay.stp),
+        mlag: merge_opt(&base.mlag, &overlay.mlag),
         transparent_bridges: merge_vec(
             &base.transparent_bridges,
             &overlay.transparent_bridges,
@@ -334,11 +338,6 @@ fn merge_security(
     for (k, v) in &overlay.service_object_groups {
         svc_groups.insert(Arc::clone(k), Arc::clone(v));
     }
-    let firewall_sessions = if overlay.firewall_sessions.is_default() {
-        base.firewall_sessions
-    } else {
-        overlay.firewall_sessions
-    };
     SecurityConfig {
         ipv4_acls: merge_map_replace(&base.ipv4_acls, &overlay.ipv4_acls),
         ipv6_acls: merge_map_replace(&base.ipv6_acls, &overlay.ipv6_acls),
@@ -356,7 +355,11 @@ fn merge_security(
             &base.webfilter_profiles,
             &overlay.webfilter_profiles,
         ),
-        firewall_sessions,
+        firewall_sessions: if overlay.firewall_sessions.is_default() {
+            base.firewall_sessions
+        } else {
+            overlay.firewall_sessions
+        },
     }
 }
 
@@ -372,12 +375,9 @@ fn merge_overlays(
             &overlay.local_evpn_type2_routes,
             policy,
         ),
-        mpls: overlay.mpls.clone().or_else(|| base.mpls.clone()),
-        srv6: overlay.srv6.clone().or_else(|| base.srv6.clone()),
-        sdwan_overlay: overlay
-            .sdwan_overlay
-            .clone()
-            .or_else(|| base.sdwan_overlay.clone()),
+        mpls: merge_opt(&base.mpls, &overlay.mpls),
+        srv6: merge_opt(&base.srv6, &overlay.srv6),
+        sdwan_overlay: merge_opt(&base.sdwan_overlay, &overlay.sdwan_overlay),
         pbr_policies: merge_map_replace(&base.pbr_policies, &overlay.pbr_policies),
     }
 }
@@ -392,7 +392,7 @@ fn merge_services(base: &ServiceConfig, overlay: &ServiceConfig) -> ServiceConfi
     }
 }
 
-#[allow(clippy::too_many_lines, clippy::cognitive_complexity)]
+#[allow(clippy::cognitive_complexity)]
 fn merge_management_arc(
     base: Option<&Arc<ManagementConfig>>,
     overlay: Option<&Arc<ManagementConfig>>,
@@ -410,141 +410,52 @@ fn merge_management_arc(
                 return Some(Arc::clone(o));
             }
             let mut merged = (**b).clone();
-            if o.identity.domain_name.is_some() {
-                merged
-                    .identity
-                    .domain_name
-                    .clone_from(&o.identity.domain_name);
-            }
-            if o.identity.timezone.is_some() {
-                merged.identity.timezone.clone_from(&o.identity.timezone);
-            }
-            if o.identity.login_banner.is_some() {
-                merged
-                    .identity
-                    .login_banner
-                    .clone_from(&o.identity.login_banner);
-            }
-            if o.identity.motd_banner.is_some() {
-                merged
-                    .identity
-                    .motd_banner
-                    .clone_from(&o.identity.motd_banner);
-            }
-            merged.time_and_naming.ntp_servers = merge_vec(
-                &b.time_and_naming.ntp_servers,
-                &o.time_and_naming.ntp_servers,
-                policy,
+            override_opts!(
+                merged,
+                o,
+                identity.domain_name,
+                identity.timezone,
+                identity.login_banner,
+                identity.motd_banner,
+                time_and_naming.ntp_source_iface,
+                access.ssh,
+                access.console,
+                observability.syslog_buffer_bytes,
+                observability.syslog_source_iface,
+                observability.snmp.location,
+                observability.snmp.contact,
+                copp.service_policy_in,
+                copp.service_policy_out,
+                copp.host_protect_acl_v4,
+                copp.host_protect_acl_v6,
             );
-            merged.time_and_naming.ntp_keys =
-                merge_map_replace(&b.time_and_naming.ntp_keys, &o.time_and_naming.ntp_keys);
-            if o.time_and_naming.ntp_source_iface.is_some() {
-                merged
-                    .time_and_naming
-                    .ntp_source_iface
-                    .clone_from(&o.time_and_naming.ntp_source_iface);
-            }
-            merged.time_and_naming.dns_servers = merge_vec(
-                &b.time_and_naming.dns_servers,
-                &o.time_and_naming.dns_servers,
+            merge_vecs_into!(
+                merged,
+                b,
+                o,
                 policy,
+                time_and_naming.ntp_servers,
+                time_and_naming.dns_servers,
+                aaa.login_lists,
+                aaa.authorization_lists,
+                aaa.accounting_lists,
+                access.vty_lines,
+                access.apis,
+                observability.syslog_hosts,
+                observability.snmp.communities,
+                observability.snmp.v3_users,
+                observability.snmp.trap_hosts,
+                observability.flow_exporters,
+                observability.telemetry_subscriptions,
             );
-            merged.aaa.server_groups =
-                merge_map_replace(&b.aaa.server_groups, &o.aaa.server_groups);
-            merged.aaa.login_lists = merge_vec(&b.aaa.login_lists, &o.aaa.login_lists, policy);
-            merged.aaa.authorization_lists = merge_vec(
-                &b.aaa.authorization_lists,
-                &o.aaa.authorization_lists,
-                policy,
+            merge_maps_into!(
+                merged,
+                b,
+                o,
+                time_and_naming.ntp_keys,
+                aaa.server_groups,
+                aaa.local_users,
             );
-            merged.aaa.accounting_lists =
-                merge_vec(&b.aaa.accounting_lists, &o.aaa.accounting_lists, policy);
-            merged.aaa.local_users = merge_map_replace(&b.aaa.local_users, &o.aaa.local_users);
-            if o.access.ssh.is_some() {
-                merged.access.ssh.clone_from(&o.access.ssh);
-            }
-            merged.access.vty_lines = merge_vec(&b.access.vty_lines, &o.access.vty_lines, policy);
-            if o.access.console.is_some() {
-                merged.access.console.clone_from(&o.access.console);
-            }
-            merged.access.apis = merge_vec(&b.access.apis, &o.access.apis, policy);
-            merged.observability.syslog_hosts = merge_vec(
-                &b.observability.syslog_hosts,
-                &o.observability.syslog_hosts,
-                policy,
-            );
-            if o.observability.syslog_buffer_bytes.is_some() {
-                merged.observability.syslog_buffer_bytes = o.observability.syslog_buffer_bytes;
-            }
-            if o.observability.syslog_source_iface.is_some() {
-                merged
-                    .observability
-                    .syslog_source_iface
-                    .clone_from(&o.observability.syslog_source_iface);
-            }
-            merged.observability.snmp.communities = merge_vec(
-                &b.observability.snmp.communities,
-                &o.observability.snmp.communities,
-                policy,
-            );
-            merged.observability.snmp.v3_users = merge_vec(
-                &b.observability.snmp.v3_users,
-                &o.observability.snmp.v3_users,
-                policy,
-            );
-            merged.observability.snmp.trap_hosts = merge_vec(
-                &b.observability.snmp.trap_hosts,
-                &o.observability.snmp.trap_hosts,
-                policy,
-            );
-            if o.observability.snmp.location.is_some() {
-                merged
-                    .observability
-                    .snmp
-                    .location
-                    .clone_from(&o.observability.snmp.location);
-            }
-            if o.observability.snmp.contact.is_some() {
-                merged
-                    .observability
-                    .snmp
-                    .contact
-                    .clone_from(&o.observability.snmp.contact);
-            }
-            merged.observability.flow_exporters = merge_vec(
-                &b.observability.flow_exporters,
-                &o.observability.flow_exporters,
-                policy,
-            );
-            merged.observability.telemetry_subscriptions = merge_vec(
-                &b.observability.telemetry_subscriptions,
-                &o.observability.telemetry_subscriptions,
-                policy,
-            );
-            if o.copp.service_policy_in.is_some() {
-                merged
-                    .copp
-                    .service_policy_in
-                    .clone_from(&o.copp.service_policy_in);
-            }
-            if o.copp.service_policy_out.is_some() {
-                merged
-                    .copp
-                    .service_policy_out
-                    .clone_from(&o.copp.service_policy_out);
-            }
-            if o.copp.host_protect_acl_v4.is_some() {
-                merged
-                    .copp
-                    .host_protect_acl_v4
-                    .clone_from(&o.copp.host_protect_acl_v4);
-            }
-            if o.copp.host_protect_acl_v6.is_some() {
-                merged
-                    .copp
-                    .host_protect_acl_v6
-                    .clone_from(&o.copp.host_protect_acl_v6);
-            }
             Some(Arc::new(merged))
         }
     }
@@ -570,14 +481,7 @@ fn merge_custom_map(
     base: &BTreeMap<String, serde_json::Value>,
     overlay: &BTreeMap<String, serde_json::Value>,
 ) -> BTreeMap<String, serde_json::Value> {
-    let mut out = base.clone();
-    for (k, ov) in overlay {
-        let merged = out
-            .get(k)
-            .map_or_else(|| ov.clone(), |bv| merge_json_value(bv, ov));
-        out.insert(k.clone(), merged);
-    }
-    out
+    merge_map_with(base, overlay, merge_json_value)
 }
 
 fn merge_set<T: Clone + Ord>(base: &BTreeSet<T>, overlay: &BTreeSet<T>) -> BTreeSet<T> {
@@ -601,27 +505,12 @@ impl NeutralConfig {
     #[must_use]
     pub fn merge_with_opts(&self, overlay: &Self, opts: MergeOptions) -> Self {
         let lp = opts.list_policy;
-
-        let mut vrfs = self.vrfs.clone();
-        for (name, ov) in &overlay.vrfs {
-            let merged = vrfs
-                .get(name)
-                .map_or_else(|| ov.clone(), |bv| merge_vrf(bv, ov));
-            vrfs.insert(name.clone(), merged);
-        }
-
-        let mut interfaces = self.interfaces.clone();
-        for (name, oi) in &overlay.interfaces {
-            let merged = interfaces
-                .get(name)
-                .map_or_else(|| oi.clone(), |bi| merge_interface(bi, oi, lp));
-            interfaces.insert(name.clone(), merged);
-        }
-
         Self {
             system: merge_system(&self.system, &overlay.system),
-            vrfs,
-            interfaces,
+            vrfs: merge_map_with(&self.vrfs, &overlay.vrfs, merge_vrf),
+            interfaces: merge_map_with(&self.interfaces, &overlay.interfaces, |b, o| {
+                merge_interface(b, o, lp)
+            }),
             routing: Box::new(merge_routing(&self.routing, &overlay.routing, lp)),
             policy: merge_policy_arc(&self.policy, &overlay.policy),
             switching: merge_opt_box(
