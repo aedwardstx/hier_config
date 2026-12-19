@@ -317,7 +317,7 @@ const ACCEPT_ACTIONS: [FibAction; 1] = [FibAction::Accept];
 /// Arena-backed binary prefix trie supporting Longest-Prefix Match (LPM) lookups.
 /// Stores compact `u32` action-set indices (`NO_VALUE` when a node has no entry).
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct PrefixTrie {
+pub(crate) struct PrefixTrie {
     nodes: Vec<TrieNode>,
     len: usize,
 }
@@ -350,14 +350,14 @@ impl PrefixTrie {
         }
     }
 
-    fn with_capacity(cap: usize) -> Self {
+    pub(crate) fn with_capacity(cap: usize) -> Self {
         let mut nodes = Vec::with_capacity(cap.max(1));
         nodes.push(TrieNode::empty());
         Self { nodes, len: 0 }
     }
 
     #[inline]
-    fn insert<F: IpFamily>(&mut self, bits: F::Bits, prefix_len: u8, value: u32) {
+    pub(crate) fn insert<F: IpFamily>(&mut self, bits: F::Bits, prefix_len: u8, value: u32) {
         let len = prefix_len.min(F::BITS);
         let mut idx = 0usize;
         for bit_pos in 0..len {
@@ -404,14 +404,14 @@ impl PrefixTrie {
         self.nodes[idx].value == expected_val
     }
 
-    /// Visits every `(Ipv4Prefix, value)` stored in this trie that is strictly more specific
+    /// Visits every `(F::IrPrefix, value)` stored in this trie that is strictly more specific
     /// than `(q_net_bits, q_len)`, returning the deepest fallback `(len, value)` at `depth <= q_len`.
     /// Stops early and returns `Err(())` if `f` returns `false`.
-    fn query_v4_constrained(
+    fn query_constrained<F: IpFamily>(
         &self,
-        q_net_bits: u32,
+        q_net_bits: F::Bits,
         q_len: u8,
-        mut f: impl FnMut(Ipv4Prefix, u32) -> bool,
+        mut f: impl FnMut(F::IrPrefix, u32) -> bool,
     ) -> Result<(i16, u32), ()> {
         if self.len == 0 {
             return Ok((-1, NO_VALUE));
@@ -422,8 +422,7 @@ impl PrefixTrie {
         let mut best_len: i16 = if root_val == NO_VALUE { -1 } else { 0 };
         let mut reached = true;
         for bit_pos in 0..q_len {
-            let shift = u32::from(31 - bit_pos);
-            let bit = usize::from(((q_net_bits >> shift) & 1) != 0);
+            let bit = usize::from(F::bit_at(q_net_bits, bit_pos));
             let next = self.nodes[idx].children[bit];
             if next == NO_CHILD {
                 reached = false;
@@ -436,14 +435,14 @@ impl PrefixTrie {
                 best_len = i16::from(bit_pos) + 1;
             }
         }
-        if reached && q_len < 32 {
-            let mut stack: Vec<(usize, u32, u8)> = Vec::with_capacity(33);
-            let shift = u32::from(31 - q_len);
+        if reached && q_len < F::BITS {
+            let mut stack: Vec<(usize, F::Bits, u8)> =
+                Vec::with_capacity(usize::from(F::BITS - q_len) + 1);
             let node = &self.nodes[idx];
             if node.children[1] != NO_CHILD {
                 stack.push((
                     node.children[1] as usize,
-                    q_net_bits | (1u32 << shift),
+                    F::set_bit(q_net_bits, q_len),
                     q_len + 1,
                 ));
             }
@@ -453,16 +452,15 @@ impl PrefixTrie {
             while let Some((cur, bits, depth)) = stack.pop() {
                 let n = &self.nodes[cur];
                 if n.value != NO_VALUE {
-                    let prefix = Ipv4Prefix::new(Ipv4Addr::from_bits(bits), depth)
-                        .unwrap_or_else(|_| unreachable!());
+                    let prefix =
+                        F::ir_prefix_from_bits(bits, depth).unwrap_or_else(|| unreachable!());
                     if !f(prefix, n.value) {
                         return Err(());
                     }
                 }
-                if depth < 32 {
-                    let s = u32::from(31 - depth);
+                if depth < F::BITS {
                     if n.children[1] != NO_CHILD {
-                        stack.push((n.children[1] as usize, bits | (1u32 << s), depth + 1));
+                        stack.push((n.children[1] as usize, F::set_bit(bits, depth), depth + 1));
                     }
                     if n.children[0] != NO_CHILD {
                         stack.push((n.children[0] as usize, bits, depth + 1));
@@ -714,6 +712,37 @@ struct BindingBuilder {
     vrf_map: FxHashMap<String, VrfId>,
 }
 
+fn intern_small_table<K: Eq + std::hash::Hash + Clone, Id: Copy>(
+    vec: &mut Vec<K>,
+    map: &mut FxHashMap<K, Id>,
+    key: K,
+    make_id: fn(u16) -> Id,
+) -> Id {
+    if map.is_empty() {
+        if let Some(pos) = vec.iter().position(|existing| existing == &key) {
+            return make_id(u16::try_from(pos).unwrap_or_else(|_| unreachable!()));
+        }
+        let id = make_id(u16::try_from(vec.len()).unwrap_or_else(|_| unreachable!()));
+        vec.push(key);
+        if vec.len() > 16 {
+            for (i, item) in vec.iter().enumerate() {
+                map.insert(
+                    item.clone(),
+                    make_id(u16::try_from(i).unwrap_or_else(|_| unreachable!())),
+                );
+            }
+        }
+        return id;
+    }
+    if let Some(&id) = map.get(&key) {
+        return id;
+    }
+    let id = make_id(u16::try_from(vec.len()).unwrap_or_else(|_| unreachable!()));
+    vec.push(key.clone());
+    map.insert(key, id);
+    id
+}
+
 impl BindingBuilder {
     fn new(local_ips: &BTreeSet<IpAddr>) -> Self {
         let mut local_v4 = Vec::new();
@@ -739,95 +768,43 @@ impl BindingBuilder {
     }
 
     fn intern_iface(&mut self, name: &str) -> IfaceOrdinal {
-        if self.iface_map.is_empty() {
-            if let Some(pos) = self.binding.ifaces.iter().position(|s| s == name) {
-                return IfaceOrdinal(u16::try_from(pos).unwrap_or_else(|_| unreachable!()));
-            }
-            let ord = IfaceOrdinal(
-                u16::try_from(self.binding.ifaces.len()).unwrap_or_else(|_| unreachable!()),
-            );
-            self.binding.ifaces.push(name.to_string());
-            if self.binding.ifaces.len() > 16 {
-                for (i, s) in self.binding.ifaces.iter().enumerate() {
-                    self.iface_map.insert(
-                        s.clone(),
-                        IfaceOrdinal(u16::try_from(i).unwrap_or_else(|_| unreachable!())),
-                    );
-                }
-            }
+        if !self.iface_map.is_empty()
+            && let Some(&ord) = self.iface_map.get(name)
+        {
             return ord;
         }
-        if let Some(&ord) = self.iface_map.get(name) {
-            return ord;
-        }
-        let ord = IfaceOrdinal(
-            u16::try_from(self.binding.ifaces.len()).unwrap_or_else(|_| unreachable!()),
-        );
-        self.binding.ifaces.push(name.to_string());
-        self.iface_map.insert(name.to_string(), ord);
-        ord
+        intern_small_table(
+            &mut self.binding.ifaces,
+            &mut self.iface_map,
+            name.to_string(),
+            IfaceOrdinal,
+        )
     }
 
     fn intern_neighbor(&mut self, arp_ip: Option<IpAddr>) -> NeighborSlot {
         let Some(ip) = arp_ip else {
             return NeighborSlot::NONE;
         };
-        if self.neighbor_map.is_empty() {
-            if let Some(pos) = self.binding.neighbors.iter().position(|&n| n == Some(ip)) {
-                return NeighborSlot(u16::try_from(pos).unwrap_or_else(|_| unreachable!()));
-            }
-            let slot = NeighborSlot(
-                u16::try_from(self.binding.neighbors.len()).unwrap_or_else(|_| unreachable!()),
-            );
-            self.binding.neighbors.push(Some(ip));
-            if self.binding.neighbors.len() > 16 {
-                for (i, &n) in self.binding.neighbors.iter().enumerate() {
-                    self.neighbor_map.insert(
-                        n,
-                        NeighborSlot(u16::try_from(i).unwrap_or_else(|_| unreachable!())),
-                    );
-                }
-            }
-            return slot;
-        }
-        if let Some(&slot) = self.neighbor_map.get(&Some(ip)) {
-            return slot;
-        }
-        let slot = NeighborSlot(
-            u16::try_from(self.binding.neighbors.len()).unwrap_or_else(|_| unreachable!()),
-        );
-        self.binding.neighbors.push(Some(ip));
-        self.neighbor_map.insert(Some(ip), slot);
-        slot
+        intern_small_table(
+            &mut self.binding.neighbors,
+            &mut self.neighbor_map,
+            Some(ip),
+            NeighborSlot,
+        )
     }
 
     fn intern_vrf(&mut self, vrf: &str) -> VrfId {
-        if self.vrf_map.is_empty() {
-            if let Some(pos) = self.binding.next_vrfs.iter().position(|s| s == vrf) {
-                return VrfId(u16::try_from(pos).unwrap_or_else(|_| unreachable!()));
-            }
-            let id = VrfId(
-                u16::try_from(self.binding.next_vrfs.len()).unwrap_or_else(|_| unreachable!()),
-            );
-            self.binding.next_vrfs.push(vrf.to_string());
-            if self.binding.next_vrfs.len() > 16 {
-                for (i, s) in self.binding.next_vrfs.iter().enumerate() {
-                    self.vrf_map.insert(
-                        s.clone(),
-                        VrfId(u16::try_from(i).unwrap_or_else(|_| unreachable!())),
-                    );
-                }
-            }
+        if !self.vrf_map.is_empty()
+            && let Some(&id) = self.vrf_map.get(vrf)
+        {
             return id;
         }
-        if let Some(&id) = self.vrf_map.get(vrf) {
-            return id;
-        }
-        let id =
-            VrfId(u16::try_from(self.binding.next_vrfs.len()).unwrap_or_else(|_| unreachable!()));
-        self.binding.next_vrfs.push(vrf.to_string());
-        self.vrf_map.insert(vrf.to_string(), id);
-        id
+        intern_small_table(
+            &mut self.binding.next_vrfs,
+            &mut self.vrf_map,
+            vrf.to_string(),
+            VrfId,
+        )
     }
 
     fn relativize(&mut self, actions: &[FibAction]) -> Vec<RelativeFibAction> {
@@ -1506,6 +1483,34 @@ fn resolve_relative_action_sets(
         .collect()
 }
 
+fn cached_ip_action_id<T: Eq + std::hash::Hash + Clone>(
+    ip_cache: &mut FxHashMap<IpAddr, Option<(IpPrefix, u32)>>,
+    address: IpAddr,
+    action_sets: &mut Vec<Vec<T>>,
+    action_intern: &mut FxHashMap<Vec<T>, u32>,
+    resolve: impl FnOnce() -> Option<(IpPrefix, Vec<T>)>,
+    sort_dedup: impl FnOnce(&mut Vec<T>),
+) -> Option<(IpPrefix, u32)> {
+    *ip_cache.entry(address).or_insert_with(|| {
+        resolve().map(|(matched, mut acts)| {
+            sort_dedup(&mut acts);
+            let id = if acts.is_empty() {
+                NO_VALUE
+            } else {
+                intern_action_set(action_sets, action_intern, acts)
+            };
+            (matched, id)
+        })
+    })
+}
+
+fn sort_and_dedup_fib_actions(acts: &mut Vec<FibAction>) {
+    if acts.len() > 1 {
+        acts.sort();
+        acts.dedup();
+    }
+}
+
 /// Fast-path resolution for a single-route prefix into an interned concrete action-set ID.
 fn try_resolve_single_route_action_id<'a>(
     rib: &'a VrfRib,
@@ -1546,20 +1551,14 @@ fn try_resolve_single_route_action_id<'a>(
                 }),
         ),
         RibNextHop::Ip { address } => {
-            let cached = *ip_cache.entry(*address).or_insert_with(|| {
-                resolve_direct_ip_actions(rib, *address).map(|(matched, mut acts)| {
-                    if acts.len() > 1 {
-                        acts.sort();
-                        acts.dedup();
-                    }
-                    let id = if acts.is_empty() {
-                        NO_VALUE
-                    } else {
-                        intern_action_set(action_sets, action_intern, acts)
-                    };
-                    (matched, id)
-                })
-            });
+            let cached = cached_ip_action_id(
+                ip_cache,
+                *address,
+                action_sets,
+                action_intern,
+                || resolve_direct_ip_actions(rib, *address),
+                sort_and_dedup_fib_actions,
+            );
             match cached {
                 Some((matched, id)) if matched != prefix => Some(id),
                 _ => None,
@@ -2031,31 +2030,29 @@ impl VrfFib {
     /// time using the prefix trie, returning `None` if more than `max_more_specific` strictly
     /// more-specific entries exist.
     #[allow(clippy::type_complexity)]
-    pub(crate) fn query_v4_constrained(
+    fn query_constrained_family<F: IpFamily>(
         &self,
-        q_addr: Ipv4Addr,
+        trie: &PrefixTrie,
+        local_ips: &[F::Addr],
+        local_connected: &[(F::IrPrefix, u32)],
+        q_addr: F::Addr,
         q_len: u8,
         max_more_specific: usize,
-    ) -> Option<(Vec<(Ipv4Prefix, &[FibAction])>, Option<&[FibAction]>)> {
-        let q_prefix = Ipv4Prefix::new(q_addr, q_len).ok()?.canonical();
-        let q_net_bits = q_prefix.network().to_bits();
-        let mut more_specific: Vec<(Ipv4Prefix, &[FibAction])> = Vec::new();
+    ) -> Option<(Vec<(F::IrPrefix, &[FibAction])>, Option<&[FibAction]>)> {
+        let q_net_bits = F::mask_bits(F::addr_to_bits(q_addr), q_len);
+        let q_prefix = F::ir_prefix_from_bits(q_net_bits, q_len)?;
+        let mut more_specific: Vec<(F::IrPrefix, &[FibAction])> = Vec::new();
 
-        let (mut best_len, shared_best_id) = self
-            .relative
-            .v4
-            .query_v4_constrained(q_net_bits, q_len, |prefix, id| {
-                let shadowed_by_accept = prefix.prefix_len() == 32
-                    && self
-                        .binding
-                        .local_v4
-                        .binary_search(&prefix.network())
+        let (mut best_len, shared_best_id) = trie
+            .query_constrained::<F>(q_net_bits, q_len, |prefix, id| {
+                let shadowed_by_accept = F::ir_prefix_len(prefix) == F::BITS
+                    && local_ips
+                        .binary_search(&F::ir_prefix_network(prefix))
                         .is_ok();
                 if shadowed_by_accept {
                     return true;
                 }
-                let shadowed_by_local = self
-                    .local_connected_v4
+                let shadowed_by_local = local_connected
                     .binary_search_by_key(&prefix, |&(p, _)| p)
                     .is_ok();
                 if shadowed_by_local {
@@ -2072,37 +2069,35 @@ impl VrfFib {
             Some(self.resolved_action_sets[shared_best_id as usize].as_slice())
         };
 
-        for &(prefix, id) in &self.local_connected_v4 {
-            let plen = prefix.prefix_len();
+        for &(prefix, id) in local_connected {
+            let plen = F::ir_prefix_len(prefix);
             if plen > q_len {
-                if q_prefix.contains(prefix.network()) {
+                if F::ir_prefix_contains(q_prefix, F::ir_prefix_network(prefix)) {
                     more_specific.push((prefix, self.local_action_sets[id as usize].as_slice()));
                     if more_specific.len() > max_more_specific {
                         return None;
                     }
                 }
-            } else if prefix.contains(q_addr) && i16::from(plen) >= best_len {
+            } else if F::ir_prefix_contains(prefix, q_addr) && i16::from(plen) >= best_len {
                 best_len = i16::from(plen);
                 fallback = Some(self.local_action_sets[id as usize].as_slice());
             }
         }
 
-        if q_len == 32 {
-            if self.binding.local_v4.binary_search(&q_addr).is_ok() {
+        if q_len == F::BITS {
+            if local_ips.binary_search(&q_addr).is_ok() {
                 fallback = Some(&ACCEPT_ACTIONS);
             }
         } else {
             let lo = q_net_bits;
-            let hi = q_net_bits | (!0u32 >> q_len);
-            let start = self
-                .binding
-                .local_v4
-                .partition_point(|ip| ip.to_bits() < lo);
-            for &ip in &self.binding.local_v4[start..] {
-                if ip.to_bits() > hi {
+            let hi = F::prefix_hi_bits(q_net_bits, q_len);
+            let start = local_ips.partition_point(|&ip| F::addr_to_bits(ip) < lo);
+            for &ip in &local_ips[start..] {
+                if F::addr_to_bits(ip) > hi {
                     break;
                 }
-                let prefix = Ipv4Prefix::new(ip, 32).unwrap_or_else(|_| unreachable!());
+                let prefix = F::ir_prefix_from_bits(F::addr_to_bits(ip), F::BITS)
+                    .unwrap_or_else(|| unreachable!());
                 more_specific.push((prefix, &ACCEPT_ACTIONS));
                 if more_specific.len() > max_more_specific {
                     return None;
@@ -2111,11 +2106,45 @@ impl VrfFib {
         }
 
         more_specific.sort_by(|(a, _), (b, _)| {
-            b.prefix_len()
-                .cmp(&a.prefix_len())
-                .then_with(|| a.addr().cmp(&b.addr()))
+            F::ir_prefix_len(*b)
+                .cmp(&F::ir_prefix_len(*a))
+                .then_with(|| F::ir_prefix_addr(*a).cmp(&F::ir_prefix_addr(*b)))
         });
         Some((more_specific, fallback))
+    }
+
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn query_v4_constrained(
+        &self,
+        q_addr: Ipv4Addr,
+        q_len: u8,
+        max_more_specific: usize,
+    ) -> Option<(Vec<(Ipv4Prefix, &[FibAction])>, Option<&[FibAction]>)> {
+        self.query_constrained_family::<Ipv4>(
+            &self.relative.v4,
+            &self.binding.local_v4,
+            &self.local_connected_v4,
+            q_addr,
+            q_len,
+            max_more_specific,
+        )
+    }
+
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn query_v6_constrained(
+        &self,
+        q_addr: Ipv6Addr,
+        q_len: u8,
+        max_more_specific: usize,
+    ) -> Option<(Vec<(Ipv6Prefix, &[FibAction])>, Option<&[FibAction]>)> {
+        self.query_constrained_family::<Ipv6>(
+            &self.relative.v6,
+            &self.binding.local_v6,
+            &self.local_connected_v6,
+            q_addr,
+            q_len,
+            max_more_specific,
+        )
     }
 
     #[inline]
@@ -2219,19 +2248,38 @@ pub(crate) fn collect_host_local_ips(host: &HostEndpoint) -> BTreeSet<IpAddr> {
     local_ips
 }
 
+fn compile_device_vrf_map<R>(
+    config: &NeutralConfig,
+    ribs: &BTreeMap<String, R>,
+    mut compile: impl FnMut(&R, &BTreeSet<IpAddr>) -> VrfFib,
+) -> BTreeMap<String, VrfFib> {
+    let local_ips_by_vrf = collect_device_local_ips(config);
+    let empty = BTreeSet::new();
+    ribs.iter()
+        .map(|(vrf, rib)| {
+            let local_ips = local_ips_by_vrf.get(vrf).unwrap_or(&empty);
+            (vrf.clone(), compile(rib, local_ips))
+        })
+        .collect()
+}
+
+fn compile_host_vrf_map<R>(
+    host: &HostEndpoint,
+    ribs: &BTreeMap<String, R>,
+    mut compile: impl FnMut(&R, &BTreeSet<IpAddr>) -> VrfFib,
+) -> BTreeMap<String, VrfFib> {
+    let local_ips = collect_host_local_ips(host);
+    ribs.iter()
+        .map(|(vrf, rib)| (vrf.clone(), compile(rib, &local_ips)))
+        .collect()
+}
+
 /// Compiles per-VRF FIBs for a device from its [`NeutralConfig`] and computed [`VrfRib`]s.
 pub fn compile_device_fibs(
     config: &NeutralConfig,
     ribs: &BTreeMap<String, VrfRib>,
 ) -> BTreeMap<String, VrfFib> {
-    let local_ips_by_vrf = collect_device_local_ips(config);
-    let empty = BTreeSet::new();
-    let mut fibs = BTreeMap::new();
-    for (vrf, rib) in ribs {
-        let local_ips = local_ips_by_vrf.get(vrf).unwrap_or(&empty);
-        fibs.insert(vrf.clone(), VrfFib::from_rib(rib, local_ips));
-    }
-    fibs
+    compile_device_vrf_map(config, ribs, VrfFib::from_rib)
 }
 
 /// Compiles per-VRF FIBs for a device while sharing [`RelativeVrfFib`] tries via `cache`.
@@ -2240,14 +2288,9 @@ pub fn compile_device_fibs_shared(
     ribs: &BTreeMap<String, VrfRib>,
     cache: &mut SharedFibCache,
 ) -> BTreeMap<String, VrfFib> {
-    let local_ips_by_vrf = collect_device_local_ips(config);
-    let empty = BTreeSet::new();
-    let mut fibs = BTreeMap::new();
-    for (vrf, rib) in ribs {
-        let local_ips = local_ips_by_vrf.get(vrf).unwrap_or(&empty);
-        fibs.insert(vrf.clone(), VrfFib::from_rib_shared(rib, local_ips, cache));
-    }
-    fibs
+    compile_device_vrf_map(config, ribs, |rib, ips| {
+        VrfFib::from_rib_shared(rib, ips, cache)
+    })
 }
 
 /// Compiles per-VRF FIBs for a [`HostEndpoint`].
@@ -2255,12 +2298,7 @@ pub fn compile_host_fibs(
     host: &HostEndpoint,
     ribs: &BTreeMap<String, VrfRib>,
 ) -> BTreeMap<String, VrfFib> {
-    let local_ips = collect_host_local_ips(host);
-    let mut fibs = BTreeMap::new();
-    for (vrf, rib) in ribs {
-        fibs.insert(vrf.clone(), VrfFib::from_rib(rib, &local_ips));
-    }
-    fibs
+    compile_host_vrf_map(host, ribs, VrfFib::from_rib)
 }
 
 /// Compiles per-VRF FIBs for a [`HostEndpoint`] while sharing [`RelativeVrfFib`] tries via `cache`.
@@ -2269,12 +2307,23 @@ pub fn compile_host_fibs_shared(
     ribs: &BTreeMap<String, VrfRib>,
     cache: &mut SharedFibCache,
 ) -> BTreeMap<String, VrfFib> {
-    let local_ips = collect_host_local_ips(host);
-    let mut fibs = BTreeMap::new();
-    for (vrf, rib) in ribs {
-        fibs.insert(vrf.clone(), VrfFib::from_rib_shared(rib, &local_ips, cache));
+    compile_host_vrf_map(host, ribs, |rib, ips| {
+        VrfFib::from_rib_shared(rib, ips, cache)
+    })
+}
+
+fn lpm_local_conn<F: IpFamily>(
+    addr: F::Addr,
+    local_conn: &[(F::IrPrefix, IfaceOrdinal)],
+) -> Option<IfaceOrdinal> {
+    let mut best: Option<(u8, IfaceOrdinal)> = None;
+    for &(pfx, iface) in local_conn {
+        let plen = F::ir_prefix_len(pfx);
+        if F::ir_prefix_contains(pfx, addr) && best.is_none_or(|(bl, _)| plen > bl) {
+            best = Some((plen, iface));
+        }
     }
-    fibs
+    best.map(|(_, iface)| iface)
 }
 
 /// Resolves `nh_group_id` directly using non-recursive next-hops plus `CompactNextHop::Ip`
@@ -2296,40 +2345,17 @@ fn resolve_remote_nh_group_via_local_connected(
             CompactNextHop::Connected { .. } => return None,
             CompactNextHop::Ip { neighbor } => {
                 let &addr = packed.neighbors().get(usize::from(neighbor.0))?;
-                match addr {
-                    IpAddr::V4(v4) => {
-                        let mut best: Option<(u8, IfaceOrdinal)> = None;
-                        for &(pfx, iface) in local_v4_conn {
-                            if pfx.contains(v4) && best.is_none_or(|(bl, _)| pfx.prefix_len() > bl)
-                            {
-                                best = Some((pfx.prefix_len(), iface));
-                            }
-                        }
-                        let (_, iface) = best?;
-                        acts.push(PackedFibAction::Forward {
-                            iface,
-                            arp_ip: Some(addr),
-                        });
-                    }
-                    IpAddr::V6(v6) => {
-                        let mut best: Option<(u8, IfaceOrdinal)> = None;
-                        for &(pfx, iface) in local_v6_conn {
-                            if pfx.contains(v6) && best.is_none_or(|(bl, _)| pfx.prefix_len() > bl)
-                            {
-                                best = Some((pfx.prefix_len(), iface));
-                            }
-                        }
-                        let (_, iface) = best?;
-                        acts.push(PackedFibAction::Forward {
-                            iface,
-                            arp_ip: Some(addr),
-                        });
-                    }
-                }
+                let iface = match addr {
+                    IpAddr::V4(v4) => lpm_local_conn::<Ipv4>(v4, local_v4_conn)?,
+                    IpAddr::V6(v6) => lpm_local_conn::<Ipv6>(v6, local_v6_conn)?,
+                };
+                acts.push(PackedFibAction::Forward {
+                    iface,
+                    arp_ip: Some(addr),
+                });
             }
             other => {
-                let act = non_recursive_compact_nh_to_action(packed, other)?;
-                acts.push(act);
+                acts.push(non_recursive_compact_nh_to_action(packed, other)?);
             }
         }
     }
@@ -2409,47 +2435,27 @@ fn build_remote_base_fib(
             return None;
         }
         let prefix = arena.prefixes.get(entry.prefix)?;
-        match prefix {
-            IpPrefix::V4(_) => {
-                if !v4_nh_groups.contains(&entry.nh_group) {
-                    if v4_nh_groups.len() >= 8 {
-                        return None;
-                    }
-                    let acts = resolve_remote_nh_group_via_local_connected(
-                        packed,
-                        arena,
-                        entry.nh_group,
-                        &local_v4_conn,
-                        &local_v6_conn,
-                    )?;
-                    match &dom_v4_acts {
-                        None => dom_v4_acts = Some(acts),
-                        Some(prev) if *prev == acts => {}
-                        Some(_) => return None,
-                    }
-                    v4_nh_groups.push(entry.nh_group);
-                }
+        let (nh_groups, dom_acts) = match prefix {
+            IpPrefix::V4(_) => (&mut v4_nh_groups, &mut dom_v4_acts),
+            IpPrefix::V6(_) => (&mut v6_nh_groups, &mut dom_v6_acts),
+        };
+        if !nh_groups.contains(&entry.nh_group) {
+            if nh_groups.len() >= 8 {
+                return None;
             }
-            IpPrefix::V6(_) => {
-                if !v6_nh_groups.contains(&entry.nh_group) {
-                    if v6_nh_groups.len() >= 8 {
-                        return None;
-                    }
-                    let acts = resolve_remote_nh_group_via_local_connected(
-                        packed,
-                        arena,
-                        entry.nh_group,
-                        &local_v4_conn,
-                        &local_v6_conn,
-                    )?;
-                    match &dom_v6_acts {
-                        None => dom_v6_acts = Some(acts),
-                        Some(prev) if *prev == acts => {}
-                        Some(_) => return None,
-                    }
-                    v6_nh_groups.push(entry.nh_group);
-                }
+            let acts = resolve_remote_nh_group_via_local_connected(
+                packed,
+                arena,
+                entry.nh_group,
+                &local_v4_conn,
+                &local_v6_conn,
+            )?;
+            match dom_acts {
+                None => *dom_acts = Some(acts),
+                Some(prev) if *prev == acts => {}
+                Some(_) => return None,
             }
+            nh_groups.push(entry.nh_group);
         }
     }
 
@@ -2458,20 +2464,16 @@ fn build_remote_base_fib(
     // see as dynamic routes in their local_entries masked-base overrides).
     let built = build_relative_fib_components_from_packed(packed, arena, local_ips);
     let mut bb = BindingBuilder::new(&BTreeSet::new());
-    let v4_rel_id = if let Some(acts) = &dom_v4_acts {
+    let mut find_rel_id = |dom: &Option<Vec<PackedFibAction>>| -> Option<Option<u32>> {
+        let Some(acts) = dom else {
+            return Some(None);
+        };
         let rel = bb.relativize_packed(acts, packed);
         let id = built.relative.action_sets.iter().position(|s| s == &rel)?;
-        Some(u32::try_from(id).ok()?)
-    } else {
-        None
+        Some(Some(u32::try_from(id).ok()?))
     };
-    let v6_rel_id = if let Some(acts) = &dom_v6_acts {
-        let rel = bb.relativize_packed(acts, packed);
-        let id = built.relative.action_sets.iter().position(|s| s == &rel)?;
-        Some(u32::try_from(id).ok()?)
-    } else {
-        None
-    };
+    let v4_rel_id = find_rel_id(&dom_v4_acts)?;
+    let v6_rel_id = find_rel_id(&dom_v6_acts)?;
     Some((
         built.relative,
         v4_nh_groups,
@@ -2498,48 +2500,38 @@ fn try_build_vrf_fib_from_remote_base(
     let base = remote_bases.get(&(remote.as_ptr() as usize))?.as_ref()?;
     let (local_v4_conn, local_v6_conn) = collect_local_connected_ifaces(packed, arena);
 
-    let mut dom_v4_acts: Option<Vec<PackedFibAction>> = None;
-    for &nh_group in &base.v4_nh_groups {
-        let acts = resolve_remote_nh_group_via_local_connected(
-            packed,
-            arena,
-            nh_group,
-            &local_v4_conn,
-            &local_v6_conn,
-        )?;
-        match &dom_v4_acts {
-            None => dom_v4_acts = Some(acts),
-            Some(prev) if *prev == acts => {}
-            Some(_) => return None,
-        }
-    }
-    let mut dom_v6_acts: Option<Vec<PackedFibAction>> = None;
-    for &nh_group in &base.v6_nh_groups {
-        let acts = resolve_remote_nh_group_via_local_connected(
-            packed,
-            arena,
-            nh_group,
-            &local_v4_conn,
-            &local_v6_conn,
-        )?;
-        match &dom_v6_acts {
-            None => dom_v6_acts = Some(acts),
-            Some(prev) if *prev == acts => {}
-            Some(_) => return None,
-        }
-    }
+    let resolve_uniform_groups =
+        |groups: &[NextHopGroupId]| -> Option<Option<Vec<PackedFibAction>>> {
+            let mut dom: Option<Vec<PackedFibAction>> = None;
+            for &nh_group in groups {
+                let acts = resolve_remote_nh_group_via_local_connected(
+                    packed,
+                    arena,
+                    nh_group,
+                    &local_v4_conn,
+                    &local_v6_conn,
+                )?;
+                match &dom {
+                    None => dom = Some(acts),
+                    Some(prev) if *prev == acts => {}
+                    Some(_) => return None,
+                }
+            }
+            Some(dom)
+        };
+    let dom_v4_acts = resolve_uniform_groups(&base.v4_nh_groups)?;
+    let dom_v6_acts = resolve_uniform_groups(&base.v6_nh_groups)?;
 
     let mut binding_builder = BindingBuilder::new(local_ips);
-    if let (Some(id), Some(acts)) = (base.v4_rel_id, &dom_v4_acts) {
-        let rel = binding_builder.relativize_packed(acts, packed);
-        if base.relative.action_sets.get(id as usize) != Some(&rel) {
-            return None;
-        }
-    }
-    if let (Some(id), Some(acts)) = (base.v6_rel_id, &dom_v6_acts) {
-        let rel = binding_builder.relativize_packed(acts, packed);
-        if base.relative.action_sets.get(id as usize) != Some(&rel) {
-            return None;
+    for (rel_id, dom_acts) in [
+        (base.v4_rel_id, &dom_v4_acts),
+        (base.v6_rel_id, &dom_v6_acts),
+    ] {
+        if let (Some(id), Some(acts)) = (rel_id, dom_acts) {
+            let rel = binding_builder.relativize_packed(acts, packed);
+            if base.relative.action_sets.get(id as usize) != Some(&rel) {
+                return None;
+            }
         }
     }
 
@@ -2604,13 +2596,16 @@ fn try_build_vrf_fib_from_remote_base(
                         IpPrefix::V4(v4) => {
                             let block_hi = v4.canonical().network().to_bits() & 0xFFFF_0000;
                             let mut found = false;
-                            let _ = base.relative.v4.query_v4_constrained(block_hi, 16, |p, _| {
-                                if p.prefix_len() == 32 && p != v4.canonical() {
-                                    found = true;
-                                    return false;
-                                }
-                                true
-                            });
+                            let _ =
+                                base.relative
+                                    .v4
+                                    .query_constrained::<Ipv4>(block_hi, 16, |p, _| {
+                                        if p.prefix_len() == 32 && p != v4.canonical() {
+                                            found = true;
+                                            return false;
+                                        }
+                                        true
+                                    });
                             found
                         }
                         IpPrefix::V6(_) => base.relative.v6.len > 0,
@@ -2748,23 +2743,9 @@ pub(crate) fn compile_device_fibs_from_packed_with_remote_bases(
     remote_bases: &FxHashMap<usize, Option<RemoteBaseFib>>,
     cache: &mut SharedFibCache,
 ) -> BTreeMap<String, VrfFib> {
-    let local_ips_by_vrf = collect_device_local_ips(config);
-    let empty = BTreeSet::new();
-    let mut fibs = BTreeMap::new();
-    for (vrf, packed) in packed_ribs {
-        let local_ips = local_ips_by_vrf.get(vrf).unwrap_or(&empty);
-        fibs.insert(
-            vrf.clone(),
-            VrfFib::from_packed_rib_with_remote_bases(
-                packed,
-                arena,
-                local_ips,
-                remote_bases,
-                cache,
-            ),
-        );
-    }
-    fibs
+    compile_device_vrf_map(config, packed_ribs, |packed, ips| {
+        VrfFib::from_packed_rib_with_remote_bases(packed, arena, ips, remote_bases, cache)
+    })
 }
 
 /// Compiles per-VRF FIBs for a device directly from [`PackedVrfRib`]s and [`RouteArena`]
@@ -2775,17 +2756,9 @@ pub fn compile_device_fibs_from_packed_shared(
     arena: &RouteArena,
     cache: &mut SharedFibCache,
 ) -> BTreeMap<String, VrfFib> {
-    let local_ips_by_vrf = collect_device_local_ips(config);
-    let empty = BTreeSet::new();
-    let mut fibs = BTreeMap::new();
-    for (vrf, packed) in packed_ribs {
-        let local_ips = local_ips_by_vrf.get(vrf).unwrap_or(&empty);
-        fibs.insert(
-            vrf.clone(),
-            VrfFib::from_packed_rib_shared(packed, arena, local_ips, cache),
-        );
-    }
-    fibs
+    compile_device_vrf_map(config, packed_ribs, |packed, ips| {
+        VrfFib::from_packed_rib_shared(packed, arena, ips, cache)
+    })
 }
 
 /// Compiles per-VRF FIBs for a [`HostEndpoint`] directly from [`PackedVrfRib`]s and
@@ -2796,15 +2769,9 @@ pub fn compile_host_fibs_from_packed_shared(
     arena: &RouteArena,
     cache: &mut SharedFibCache,
 ) -> BTreeMap<String, VrfFib> {
-    let local_ips = collect_host_local_ips(host);
-    let mut fibs = BTreeMap::new();
-    for (vrf, packed) in packed_ribs {
-        fibs.insert(
-            vrf.clone(),
-            VrfFib::from_packed_rib_shared(packed, arena, &local_ips, cache),
-        );
-    }
-    fibs
+    compile_host_vrf_map(host, packed_ribs, |packed, ips| {
+        VrfFib::from_packed_rib_shared(packed, arena, ips, cache)
+    })
 }
 
 fn build_relative_fib_components_from_packed(
@@ -2923,19 +2890,14 @@ fn try_resolve_single_packed_entry_action_id(
     if let Some(&[CompactNextHop::Ip { neighbor }]) = arena.next_hop_groups.get(nh_group_id)
         && let Some(&address) = packed.neighbors().get(usize::from(neighbor.0))
     {
-        let cached = *ip_cache.entry(address).or_insert_with(|| {
-            resolve_packed_direct_ip_actions(index, packed, arena, address).map(
-                |(matched, mut acts)| {
-                    sort_and_dedup_packed_actions(&mut acts, packed);
-                    let id = if acts.is_empty() {
-                        NO_VALUE
-                    } else {
-                        intern_action_set(packed_sets, packed_intern, acts)
-                    };
-                    (matched, id)
-                },
-            )
-        });
+        let cached = cached_ip_action_id(
+            ip_cache,
+            address,
+            packed_sets,
+            packed_intern,
+            || resolve_packed_direct_ip_actions(index, packed, arena, address),
+            |acts| sort_and_dedup_packed_actions(acts, packed),
+        );
         if let Some((matched, id)) = cached
             && matched != prefix
         {
@@ -2985,19 +2947,14 @@ fn resolve_or_intern_packed_prefix_actions(
             } else if let CompactNextHop::Ip { neighbor } = nh
                 && let Some(&address) = packed.neighbors().get(usize::from(neighbor.0))
             {
-                let cached = *ip_cache.entry(address).or_insert_with(|| {
-                    resolve_packed_direct_ip_actions(index, packed, arena, address).map(
-                        |(matched, mut acts)| {
-                            sort_and_dedup_packed_actions(&mut acts, packed);
-                            let id = if acts.is_empty() {
-                                NO_VALUE
-                            } else {
-                                intern_action_set(packed_sets, packed_intern, acts)
-                            };
-                            (matched, id)
-                        },
-                    )
-                });
+                let cached = cached_ip_action_id(
+                    ip_cache,
+                    address,
+                    packed_sets,
+                    packed_intern,
+                    || resolve_packed_direct_ip_actions(index, packed, arena, address),
+                    |acts| sort_and_dedup_packed_actions(acts, packed),
+                );
                 if let Some((matched, id)) = cached
                     && matched != prefix
                 {
@@ -3050,6 +3007,39 @@ fn non_recursive_compact_nh_to_action(
     }
 }
 
+fn push_resolved_compact_nh(
+    packed: &PackedVrfRib,
+    nh: CompactNextHop,
+    target_ip: IpAddr,
+    out: &mut Vec<PackedFibAction>,
+) {
+    match nh {
+        CompactNextHop::Connected { iface } => {
+            out.push(PackedFibAction::Forward {
+                iface,
+                arp_ip: Some(target_ip),
+            });
+        }
+        CompactNextHop::Forward { iface, neighbor } => {
+            let arp_ip = if neighbor.is_none() {
+                Some(target_ip)
+            } else {
+                Some(
+                    packed
+                        .neighbors()
+                        .get(usize::from(neighbor.0))
+                        .copied()
+                        .unwrap_or(target_ip),
+                )
+            };
+            out.push(PackedFibAction::Forward { iface, arp_ip });
+        }
+        CompactNextHop::Discard => out.push(PackedFibAction::DropNullRoute),
+        CompactNextHop::NextVrf { vrf } => out.push(PackedFibAction::NextVrf { vrf }),
+        CompactNextHop::Ip { .. } => {}
+    }
+}
+
 fn resolve_packed_direct_ip_actions(
     index: &PackedRibIndex<'_>,
     packed: &PackedVrfRib,
@@ -3061,40 +3051,17 @@ fn resolve_packed_direct_ip_actions(
         let Some(nhs) = arena.next_hop_groups.get(entry.nh_group) else {
             continue;
         };
-        for &nh in nhs {
-            if let CompactNextHop::Ip { neighbor } = nh
-                && packed.neighbors().get(usize::from(neighbor.0)).is_some()
-            {
-                return None;
-            }
+        if nhs.iter().any(|&nh| {
+            matches!(nh, CompactNextHop::Ip { neighbor } if packed.neighbors().get(usize::from(neighbor.0)).is_some())
+        }) {
+            return None;
         }
     }
     let mut acts = Vec::with_capacity(entries.len());
     for entry in entries {
-        let Some(nhs) = arena.next_hop_groups.get(entry.nh_group) else {
-            continue;
-        };
-        for &nh in nhs {
-            match nh {
-                CompactNextHop::Connected { iface } => {
-                    acts.push(PackedFibAction::Forward {
-                        iface,
-                        arp_ip: Some(address),
-                    });
-                }
-                CompactNextHop::Forward { iface, neighbor } => {
-                    let arp_ip = if neighbor.is_none() {
-                        Some(address)
-                    } else if let Some(&nh_ip) = packed.neighbors().get(usize::from(neighbor.0)) {
-                        Some(nh_ip)
-                    } else {
-                        Some(address)
-                    };
-                    acts.push(PackedFibAction::Forward { iface, arp_ip });
-                }
-                CompactNextHop::Discard => acts.push(PackedFibAction::DropNullRoute),
-                CompactNextHop::NextVrf { vrf } => acts.push(PackedFibAction::NextVrf { vrf }),
-                CompactNextHop::Ip { .. } => {}
+        if let Some(nhs) = arena.next_hop_groups.get(entry.nh_group) {
+            for &nh in nhs {
+                push_resolved_compact_nh(packed, nh, address, &mut acts);
             }
         }
     }
@@ -3127,39 +3094,21 @@ fn resolve_packed_recursive_ip(
             continue;
         };
         for &nh in nhs {
-            match nh {
-                CompactNextHop::Connected { iface } => {
-                    out.push(PackedFibAction::Forward {
-                        iface,
-                        arp_ip: Some(target_ip),
-                    });
+            if let CompactNextHop::Ip { neighbor } = nh {
+                if let Some(&address) = packed.neighbors().get(usize::from(neighbor.0)) {
+                    resolve_packed_recursive_ip(
+                        index,
+                        packed,
+                        arena,
+                        address,
+                        depth + 1,
+                        visited,
+                        visited_len + 1,
+                        out,
+                    );
                 }
-                CompactNextHop::Forward { iface, neighbor } => {
-                    let arp_ip = if neighbor.is_none() {
-                        Some(target_ip)
-                    } else if let Some(&nh_ip) = packed.neighbors().get(usize::from(neighbor.0)) {
-                        Some(nh_ip)
-                    } else {
-                        Some(target_ip)
-                    };
-                    out.push(PackedFibAction::Forward { iface, arp_ip });
-                }
-                CompactNextHop::Discard => out.push(PackedFibAction::DropNullRoute),
-                CompactNextHop::NextVrf { vrf } => out.push(PackedFibAction::NextVrf { vrf }),
-                CompactNextHop::Ip { neighbor } => {
-                    if let Some(&address) = packed.neighbors().get(usize::from(neighbor.0)) {
-                        resolve_packed_recursive_ip(
-                            index,
-                            packed,
-                            arena,
-                            address,
-                            depth + 1,
-                            visited,
-                            visited_len + 1,
-                            out,
-                        );
-                    }
-                }
+            } else {
+                push_resolved_compact_nh(packed, nh, target_ip, out);
             }
         }
     }
@@ -3231,20 +3180,14 @@ fn resolve_prefix_actions(
             RibNextHop::Discard => action_vec.push(FibAction::DropNullRoute),
             RibNextHop::NextVrf { vrf } => action_vec.push(FibAction::NextVrf(vrf.clone())),
             RibNextHop::Ip { address } => {
-                let cached = *ip_cache.entry(*address).or_insert_with(|| {
-                    resolve_direct_ip_actions(rib, *address).map(|(matched, mut acts)| {
-                        if acts.len() > 1 {
-                            acts.sort();
-                            acts.dedup();
-                        }
-                        let id = if acts.is_empty() {
-                            NO_VALUE
-                        } else {
-                            intern_action_set(action_sets, action_intern, acts)
-                        };
-                        (matched, id)
-                    })
-                });
+                let cached = cached_ip_action_id(
+                    ip_cache,
+                    *address,
+                    action_sets,
+                    action_intern,
+                    || resolve_direct_ip_actions(rib, *address),
+                    sort_and_dedup_fib_actions,
+                );
                 if let Some((matched, id)) = cached
                     && matched != prefix
                 {
@@ -3294,6 +3237,162 @@ fn lookup_bdd_action_set<'a>(
     }
 }
 
+enum TrieEvalResult {
+    Single(Option<u32>, BddId),
+    Multi(Vec<(Option<u32>, BddId)>),
+}
+
+impl PrefixTrie {
+    pub(crate) fn compile_bdd_partition_raw(
+        &self,
+        is_v6: bool,
+        arena: &mut BddArena,
+    ) -> Result<(Vec<(u32, BddId)>, BddId), BddLimitError> {
+        let root_eval = self.eval_bdd(arena, 0, 0, None)?;
+        let mut no_route = BddId::FALSE;
+        let by_action_set = match root_eval {
+            TrieEvalResult::Single(opt_id, raw_bdd) => {
+                let wrapped = arena.conj_var_above(VAR_IP_VERSION, is_v6, raw_bdd)?;
+                if let Some(set_id) = opt_id {
+                    vec![(set_id, wrapped)]
+                } else {
+                    no_route = wrapped;
+                    Vec::new()
+                }
+            }
+            TrieEvalResult::Multi(entries) => {
+                let mut out = Vec::with_capacity(entries.len());
+                for (opt_id, raw_bdd) in entries {
+                    let wrapped = arena.conj_var_above(VAR_IP_VERSION, is_v6, raw_bdd)?;
+                    if let Some(set_id) = opt_id {
+                        out.push((set_id, wrapped));
+                    } else {
+                        no_route = wrapped;
+                    }
+                }
+                out
+            }
+        };
+        Ok((by_action_set, no_route))
+    }
+
+    fn eval_bdd(
+        &self,
+        arena: &mut BddArena,
+        idx: usize,
+        bit_pos: u8,
+        inherited: Option<u32>,
+    ) -> Result<TrieEvalResult, BddLimitError> {
+        let raw_val = self.nodes[idx].value;
+        let effective = if raw_val == NO_VALUE {
+            inherited
+        } else {
+            Some(raw_val)
+        };
+        let [c0, c1] = self.nodes[idx].children;
+        if c0 == NO_CHILD && c1 == NO_CHILD {
+            return Ok(TrieEvalResult::Single(effective, BddId::TRUE));
+        }
+
+        let left = if c0 == NO_CHILD {
+            TrieEvalResult::Single(effective, BddId::TRUE)
+        } else {
+            self.eval_bdd(arena, c0 as usize, bit_pos + 1, effective)?
+        };
+        let right = if c1 == NO_CHILD {
+            TrieEvalResult::Single(effective, BddId::TRUE)
+        } else {
+            self.eval_bdd(arena, c1 as usize, bit_pos + 1, effective)?
+        };
+
+        let var = HeaderSpace::dst_ip_var(u16::from(bit_pos));
+        if let (TrieEvalResult::Single(kl, bl), TrieEvalResult::Single(kr, br)) = (&left, &right) {
+            if kl == kr {
+                return Ok(TrieEvalResult::Single(*kl, arena.mk_above(var, *bl, *br)?));
+            }
+            let bdd_l = arena.mk_above(var, *bl, BddId::FALSE)?;
+            let bdd_r = arena.mk_above(var, BddId::FALSE, *br)?;
+            let mut merged = Vec::with_capacity(2);
+            let ordered = if kl < kr {
+                [(*kl, bdd_l), (*kr, bdd_r)]
+            } else {
+                [(*kr, bdd_r), (*kl, bdd_l)]
+            };
+            for (k, b) in ordered {
+                if !b.is_false() {
+                    merged.push((k, b));
+                }
+            }
+            return Ok(TrieEvalResult::Multi(merged));
+        }
+
+        let mut single_l = [(None, BddId::FALSE); 1];
+        let mut single_r = [(None, BddId::FALSE); 1];
+        let left_slice: &[(Option<u32>, BddId)] = match &left {
+            TrieEvalResult::Single(k, b) => {
+                single_l[0] = (*k, *b);
+                &single_l
+            }
+            TrieEvalResult::Multi(v) => v.as_slice(),
+        };
+        let right_slice: &[(Option<u32>, BddId)] = match &right {
+            TrieEvalResult::Single(k, b) => {
+                single_r[0] = (*k, *b);
+                &single_r
+            }
+            TrieEvalResult::Multi(v) => v.as_slice(),
+        };
+        merge_eval_slices(arena, var, left_slice, right_slice).map(TrieEvalResult::Multi)
+    }
+}
+
+fn merge_eval_slices(
+    arena: &mut BddArena,
+    var: u16,
+    left_slice: &[(Option<u32>, BddId)],
+    right_slice: &[(Option<u32>, BddId)],
+) -> Result<Vec<(Option<u32>, BddId)>, BddLimitError> {
+    let mut merged = Vec::with_capacity(left_slice.len().max(right_slice.len()));
+    let mut i = 0usize;
+    let mut j = 0usize;
+    while i < left_slice.len() && j < right_slice.len() {
+        let (kl, bl) = left_slice[i];
+        let (kr, br) = right_slice[j];
+        let (key, low, high) = match kl.cmp(&kr) {
+            std::cmp::Ordering::Less => {
+                i += 1;
+                (kl, bl, BddId::FALSE)
+            }
+            std::cmp::Ordering::Greater => {
+                j += 1;
+                (kr, BddId::FALSE, br)
+            }
+            std::cmp::Ordering::Equal => {
+                i += 1;
+                j += 1;
+                (kl, bl, br)
+            }
+        };
+        let bdd = arena.mk_above(var, low, high)?;
+        if !bdd.is_false() {
+            merged.push((key, bdd));
+        }
+    }
+    for &(kl, bl) in &left_slice[i..] {
+        let bdd = arena.mk_above(var, bl, BddId::FALSE)?;
+        if !bdd.is_false() {
+            merged.push((kl, bdd));
+        }
+    }
+    for &(kr, br) in &right_slice[j..] {
+        let bdd = arena.mk_above(var, BddId::FALSE, br)?;
+        if !bdd.is_false() {
+            merged.push((kr, bdd));
+        }
+    }
+    Ok(merged)
+}
+
 fn compile_trie_bdd_partition(
     trie: &PrefixTrie,
     resolved_sets: &[Vec<FibAction>],
@@ -3301,145 +3400,20 @@ fn compile_trie_bdd_partition(
     is_v6: bool,
     arena: &mut BddArena,
 ) -> Result<(Vec<(FibAction, BddId)>, BddId), BddLimitError> {
-    let root_entries = eval_trie_bdd(arena, trie, 0, 0, None)?;
-    let mut no_route = BddId::FALSE;
+    let (by_set, no_route) = trie.compile_bdd_partition_raw(is_v6, arena)?;
     let mut by_action: BTreeMap<FibAction, BddId> = BTreeMap::new();
 
-    for (opt_id, raw_bdd) in root_entries {
-        let wrapped = arena.conj_var_above(VAR_IP_VERSION, is_v6, raw_bdd)?;
-        if let Some(set_id) = opt_id {
-            for action in lookup_bdd_action_set(set_id, resolved_sets, local_sets) {
-                if let Some(slot) = by_action.get_mut(action) {
-                    *slot = arena.or(*slot, wrapped)?;
-                } else {
-                    by_action.insert(action.clone(), wrapped);
-                }
+    for (set_id, wrapped) in by_set {
+        for action in lookup_bdd_action_set(set_id, resolved_sets, local_sets) {
+            if let Some(slot) = by_action.get_mut(action) {
+                *slot = arena.or(*slot, wrapped)?;
+            } else {
+                by_action.insert(action.clone(), wrapped);
             }
-        } else {
-            no_route = wrapped;
         }
     }
 
     Ok((by_action.into_iter().collect(), no_route))
-}
-
-fn wrap_unary_trie_bdd(
-    arena: &mut BddArena,
-    entries: &mut Vec<(Option<u32>, BddId)>,
-    var: u16,
-    effective: Option<u32>,
-    child_is_right: bool,
-) -> Result<(), BddLimitError> {
-    let mut found_effective = false;
-    for (k, bdd) in entries.iter_mut() {
-        if *k == effective {
-            found_effective = true;
-            *bdd = if child_is_right {
-                arena.mk_above(var, BddId::TRUE, *bdd)?
-            } else {
-                arena.mk_above(var, *bdd, BddId::TRUE)?
-            };
-        } else {
-            *bdd = if child_is_right {
-                arena.mk_above(var, BddId::FALSE, *bdd)?
-            } else {
-                arena.mk_above(var, *bdd, BddId::FALSE)?
-            };
-        }
-    }
-    if !found_effective {
-        let bdd = if child_is_right {
-            arena.mk_above(var, BddId::TRUE, BddId::FALSE)?
-        } else {
-            arena.mk_above(var, BddId::FALSE, BddId::TRUE)?
-        };
-        let pos = entries.partition_point(|&(k, _)| k < effective);
-        entries.insert(pos, (effective, bdd));
-    }
-    Ok(())
-}
-
-fn eval_trie_bdd(
-    arena: &mut BddArena,
-    trie: &PrefixTrie,
-    idx: usize,
-    bit_pos: u8,
-    inherited: Option<u32>,
-) -> Result<Vec<(Option<u32>, BddId)>, BddLimitError> {
-    let raw_val = trie.nodes[idx].value;
-    let effective = if raw_val == NO_VALUE {
-        inherited
-    } else {
-        Some(raw_val)
-    };
-    let [c0, c1] = trie.nodes[idx].children;
-    if c0 == NO_CHILD && c1 == NO_CHILD {
-        return Ok(vec![(effective, BddId::TRUE)]);
-    }
-
-    let var = HeaderSpace::dst_ip_var(u16::from(bit_pos));
-    if c0 == NO_CHILD {
-        let mut right = eval_trie_bdd(arena, trie, c1 as usize, bit_pos + 1, effective)?;
-        wrap_unary_trie_bdd(arena, &mut right, var, effective, true)?;
-        return Ok(right);
-    }
-    if c1 == NO_CHILD {
-        let mut left = eval_trie_bdd(arena, trie, c0 as usize, bit_pos + 1, effective)?;
-        wrap_unary_trie_bdd(arena, &mut left, var, effective, false)?;
-        return Ok(left);
-    }
-
-    let left = eval_trie_bdd(arena, trie, c0 as usize, bit_pos + 1, effective)?;
-    let right = eval_trie_bdd(arena, trie, c1 as usize, bit_pos + 1, effective)?;
-
-    let mut merged = Vec::with_capacity(left.len().max(right.len()));
-    let mut i = 0usize;
-    let mut j = 0usize;
-    while i < left.len() && j < right.len() {
-        let (kl, bl) = left[i];
-        let (kr, br) = right[j];
-        match kl.cmp(&kr) {
-            std::cmp::Ordering::Less => {
-                let bdd = arena.mk_above(var, bl, BddId::FALSE)?;
-                if !bdd.is_false() {
-                    merged.push((kl, bdd));
-                }
-                i += 1;
-            }
-            std::cmp::Ordering::Greater => {
-                let bdd = arena.mk_above(var, BddId::FALSE, br)?;
-                if !bdd.is_false() {
-                    merged.push((kr, bdd));
-                }
-                j += 1;
-            }
-            std::cmp::Ordering::Equal => {
-                let bdd = arena.mk_above(var, bl, br)?;
-                if !bdd.is_false() {
-                    merged.push((kl, bdd));
-                }
-                i += 1;
-                j += 1;
-            }
-        }
-    }
-    while i < left.len() {
-        let (kl, bl) = left[i];
-        let bdd = arena.mk_above(var, bl, BddId::FALSE)?;
-        if !bdd.is_false() {
-            merged.push((kl, bdd));
-        }
-        i += 1;
-    }
-    while j < right.len() {
-        let (kr, br) = right[j];
-        let bdd = arena.mk_above(var, BddId::FALSE, br)?;
-        if !bdd.is_false() {
-            merged.push((kr, bdd));
-        }
-        j += 1;
-    }
-    Ok(merged)
 }
 
 #[cfg(test)]
@@ -3447,11 +3421,25 @@ mod tests {
     use super::*;
     use crate::rib::{RibRoute, RouteProtocol};
 
+    fn assert_trie_dfs<F: IpFamily>(inputs: &[(F::IrPrefix, u32)]) {
+        let mut trie = PrefixTrie::new();
+        let mut expected: BTreeMap<F::IrPrefix, u32> = BTreeMap::new();
+        for &(pfx, val) in inputs {
+            let bits = F::ir_prefix_to_bits(pfx);
+            let plen = F::ir_prefix_len(pfx);
+            trie.insert::<F>(bits, plen, val);
+            let canon = F::ir_prefix_from_bits(bits, plen).expect("valid canon");
+            expected.insert(canon, val);
+        }
+        assert_eq!(trie.len, expected.len());
+        let mut collected = trie.collect_entries::<F>();
+        collected.sort();
+        assert_eq!(collected, expected.into_iter().collect::<Vec<_>>());
+    }
+
     #[test]
     fn prefix_trie_dfs_matches_exact_v4_and_v6_entries() {
-        let mut v4_trie = PrefixTrie::new();
-        let mut expected_v4: BTreeMap<Ipv4Prefix, u32> = BTreeMap::new();
-        let v4_inputs = [
+        let v4_inputs: Vec<_> = [
             (Ipv4Addr::new(0, 0, 0, 0), 0u8, 1u32),
             (Ipv4Addr::new(10, 0, 0, 0), 8, 2),
             (Ipv4Addr::new(10, 1, 0, 0), 16, 3),
@@ -3461,21 +3449,13 @@ mod tests {
             (Ipv4Addr::new(255, 255, 255, 255), 32, 7),
             // Overwrite existing prefix to ensure len does not double-count.
             (Ipv4Addr::new(10, 1, 2, 0), 24, 40),
-        ];
-        for (addr, plen, val) in v4_inputs {
-            let pfx = Ipv4Prefix::new(addr, plen).expect("valid v4");
-            v4_trie.insert::<Ipv4>(pfx.network().to_bits(), pfx.prefix_len(), val);
-            expected_v4.insert(pfx.canonical(), val);
-        }
-        assert_eq!(v4_trie.len, expected_v4.len());
-        let mut collected_v4 = v4_trie.collect_entries::<Ipv4>();
-        collected_v4.sort();
-        let expected_v4_vec: Vec<(Ipv4Prefix, u32)> = expected_v4.into_iter().collect();
-        assert_eq!(collected_v4, expected_v4_vec);
+        ]
+        .into_iter()
+        .map(|(a, len, v)| (Ipv4Prefix::new(a, len).expect("valid v4"), v))
+        .collect();
+        assert_trie_dfs::<Ipv4>(&v4_inputs);
 
-        let mut v6_trie = PrefixTrie::new();
-        let mut expected_v6: BTreeMap<Ipv6Prefix, u32> = BTreeMap::new();
-        let v6_inputs = [
+        let v6_inputs: Vec<_> = [
             ("::", 0u8, 10u32),
             ("2001:db8::", 32, 11),
             ("2001:db8:1::", 48, 12),
@@ -3483,68 +3463,37 @@ mod tests {
             ("ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff", 128, 14),
             // Overwrite existing prefix.
             ("2001:db8:1::", 48, 120),
-        ];
-        for (addr_str, plen, val) in v6_inputs {
-            let addr: Ipv6Addr = addr_str.parse().expect("valid v6");
-            let pfx = Ipv6Prefix::new(addr, plen).expect("valid v6 prefix");
-            v6_trie.insert::<Ipv6>(pfx.network().to_bits(), pfx.prefix_len(), val);
-            expected_v6.insert(pfx.canonical(), val);
-        }
-        assert_eq!(v6_trie.len, expected_v6.len());
-        let mut collected_v6 = v6_trie.collect_entries::<Ipv6>();
-        collected_v6.sort();
-        let expected_v6_vec: Vec<(Ipv6Prefix, u32)> = expected_v6.into_iter().collect();
-        assert_eq!(collected_v6, expected_v6_vec);
+        ]
+        .into_iter()
+        .map(|(s, len, v)| {
+            (
+                Ipv6Prefix::new(s.parse().expect("valid v6"), len).expect("valid v6"),
+                v,
+            )
+        })
+        .collect();
+        assert_trie_dfs::<Ipv6>(&v6_inputs);
     }
 
     #[test]
     fn vrf_fib_entries_most_specific_first_matches_trie_dfs() {
         let mut routes: BTreeMap<IpPrefix, Vec<RibRoute>> = BTreeMap::new();
-        let p_default = IpPrefix::V4(Ipv4Prefix::new(Ipv4Addr::UNSPECIFIED, 0).expect("v4"));
-        let p_remote = IpPrefix::V4(Ipv4Prefix::new(Ipv4Addr::new(10, 0, 0, 0), 16).expect("v4"));
-        let p_conn = IpPrefix::V4(Ipv4Prefix::new(Ipv4Addr::new(198, 51, 100, 0), 30).expect("v4"));
-        let p_v6 = IpPrefix::V6(
-            Ipv6Prefix::new("2001:db8:10::".parse().expect("v6"), 48).expect("v6 pfx"),
+        let nh = nh_iface_ip("Ethernet0", v4_ip(198, 51, 100, 1));
+        add_static(&mut routes, v4_pfx(0, 0, 0, 0, 0), nh.clone());
+        add_route(
+            &mut routes,
+            v4_pfx(10, 0, 0, 0, 16),
+            RouteProtocol::Ospf,
+            1,
+            0,
+            nh,
         );
-
-        for (pfx, proto, nh) in [
-            (
-                p_default,
-                RouteProtocol::Static,
-                RibNextHop::InterfaceAndIp {
-                    interface: "Ethernet0".to_string(),
-                    address: IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1)),
-                },
-            ),
-            (
-                p_remote,
-                RouteProtocol::Ospf,
-                RibNextHop::InterfaceAndIp {
-                    interface: "Ethernet0".to_string(),
-                    address: IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1)),
-                },
-            ),
-            (
-                p_conn,
-                RouteProtocol::Connected,
-                RibNextHop::Connected {
-                    interface: "Ethernet0".to_string(),
-                },
-            ),
-            (p_v6, RouteProtocol::Static, RibNextHop::Discard),
-        ] {
-            routes.insert(
-                pfx,
-                vec![RibRoute {
-                    prefix: pfx,
-                    protocol: proto,
-                    admin_distance: 1,
-                    metric: 0,
-                    next_hop: nh,
-                    tag: None,
-                }],
-            );
-        }
+        add_conn(&mut routes, v4_pfx(198, 51, 100, 0, 30), "Ethernet0");
+        add_static(
+            &mut routes,
+            v6_pfx("2001:db8:10::", 48),
+            RibNextHop::Discard,
+        );
 
         let rib = VrfRib::from_routes_map(DEFAULT_VRF, routes);
         let local_ips = BTreeSet::from([
@@ -3578,6 +3527,10 @@ mod tests {
         assert_eq!(v6_entries[1].1, &[FibAction::DropNullRoute]);
     }
 
+    fn v4_ip(a: u8, b: u8, c: u8, d: u8) -> IpAddr {
+        IpAddr::V4(Ipv4Addr::new(a, b, c, d))
+    }
+
     fn v4_pfx(a: u8, b: u8, c: u8, d: u8, len: u8) -> IpPrefix {
         IpPrefix::V4(Ipv4Prefix::new(Ipv4Addr::new(a, b, c, d), len).expect("valid v4 prefix"))
     }
@@ -3604,195 +3557,114 @@ mod tests {
         }
     }
 
+    fn add_route(
+        routes: &mut BTreeMap<IpPrefix, Vec<RibRoute>>,
+        prefix: IpPrefix,
+        protocol: RouteProtocol,
+        ad: u8,
+        metric: u32,
+        next_hop: RibNextHop,
+    ) {
+        routes
+            .entry(prefix)
+            .or_default()
+            .push(make_route(prefix, protocol, ad, metric, next_hop, None));
+    }
+
+    fn add_conn(routes: &mut BTreeMap<IpPrefix, Vec<RibRoute>>, prefix: IpPrefix, iface: &str) {
+        add_route(
+            routes,
+            prefix,
+            RouteProtocol::Connected,
+            0,
+            0,
+            RibNextHop::Connected {
+                interface: iface.to_string(),
+            },
+        );
+    }
+
+    fn add_static(
+        routes: &mut BTreeMap<IpPrefix, Vec<RibRoute>>,
+        prefix: IpPrefix,
+        next_hop: RibNextHop,
+    ) {
+        add_route(routes, prefix, RouteProtocol::Static, 1, 0, next_hop);
+    }
+
+    fn nh_iface_ip(iface: &str, address: IpAddr) -> RibNextHop {
+        RibNextHop::InterfaceAndIp {
+            interface: iface.to_string(),
+            address,
+        }
+    }
+
     #[test]
     fn from_packed_rib_shared_matches_from_rib_shared_all_variants() {
         let mut routes: BTreeMap<IpPrefix, Vec<RibRoute>> = BTreeMap::new();
 
-        // Connected IPv4 & IPv6 subnets
-        let p_conn_v4 = v4_pfx(192, 0, 2, 0, 30);
-        routes.insert(
-            p_conn_v4,
-            vec![make_route(
-                p_conn_v4,
-                RouteProtocol::Connected,
-                0,
-                0,
-                RibNextHop::Connected {
-                    interface: "Ethernet0".to_string(),
-                },
-                None,
-            )],
-        );
-        let p_conn_v4_b = v4_pfx(198, 51, 100, 0, 30);
-        routes.insert(
-            p_conn_v4_b,
-            vec![make_route(
-                p_conn_v4_b,
-                RouteProtocol::Connected,
-                0,
-                0,
-                RibNextHop::Connected {
-                    interface: "Ethernet1".to_string(),
-                },
-                None,
-            )],
-        );
-        let p_conn_v6 = v6_pfx("2001:db8:1::", 64);
-        routes.insert(
-            p_conn_v6,
-            vec![make_route(
-                p_conn_v6,
-                RouteProtocol::Connected,
-                0,
-                0,
-                RibNextHop::Connected {
-                    interface: "Ethernet0".to_string(),
-                },
-                None,
-            )],
-        );
-
-        // Local /32 and /128 in RIB that should be overridden by local_ips
-        let p_local_v4 = v4_pfx(10, 255, 0, 1, 32);
-        routes.insert(
-            p_local_v4,
-            vec![make_route(
-                p_local_v4,
-                RouteProtocol::Connected,
-                0,
-                0,
-                RibNextHop::Connected {
-                    interface: "Loopback0".to_string(),
-                },
-                None,
-            )],
-        );
-        let p_local_v6 = v6_pfx("2001:db8::1", 128);
-        routes.insert(
-            p_local_v6,
-            vec![make_route(
-                p_local_v6,
-                RouteProtocol::Connected,
-                0,
-                0,
-                RibNextHop::Connected {
-                    interface: "Loopback0".to_string(),
-                },
-                None,
-            )],
-        );
+        // Connected IPv4 & IPv6 subnets + local /32 and /128 overridden by local_ips
+        for (pfx, iface) in [
+            (v4_pfx(192, 0, 2, 0, 30), "Ethernet0"),
+            (v4_pfx(198, 51, 100, 0, 30), "Ethernet1"),
+            (v6_pfx("2001:db8:1::", 64), "Ethernet0"),
+            (v4_pfx(10, 255, 0, 1, 32), "Loopback0"),
+            (v6_pfx("2001:db8::1", 128), "Loopback0"),
+        ] {
+            add_conn(&mut routes, pfx, iface);
+        }
 
         // Static Interface-only, InterfaceAndIp, Discard, NextVrf (IPv4 + IPv6)
-        let p_iface_only = v4_pfx(10, 1, 0, 0, 24);
-        routes.insert(
-            p_iface_only,
-            vec![make_route(
-                p_iface_only,
-                RouteProtocol::Static,
-                1,
-                0,
-                RibNextHop::Interface {
-                    interface: "Tunnel0".to_string(),
-                },
-                None,
-            )],
+        add_static(
+            &mut routes,
+            v4_pfx(10, 1, 0, 0, 24),
+            RibNextHop::Interface {
+                interface: "Tunnel0".to_string(),
+            },
         );
-        let p_iface_ip = v4_pfx(10, 2, 0, 0, 24);
-        routes.insert(
-            p_iface_ip,
-            vec![make_route(
-                p_iface_ip,
-                RouteProtocol::Static,
-                1,
-                0,
-                RibNextHop::InterfaceAndIp {
-                    interface: "Ethernet0".to_string(),
-                    address: IpAddr::V4(Ipv4Addr::new(192, 0, 2, 2)),
-                },
-                None,
-            )],
+        add_static(
+            &mut routes,
+            v4_pfx(10, 2, 0, 0, 24),
+            nh_iface_ip("Ethernet0", v4_ip(192, 0, 2, 2)),
         );
-        let p_discard_v4 = v4_pfx(10, 99, 0, 0, 16);
-        routes.insert(
-            p_discard_v4,
-            vec![make_route(
-                p_discard_v4,
-                RouteProtocol::Static,
-                1,
-                0,
-                RibNextHop::Discard,
-                None,
-            )],
+        add_static(&mut routes, v4_pfx(10, 99, 0, 0, 16), RibNextHop::Discard);
+        add_static(
+            &mut routes,
+            v6_pfx("2001:db8:dead::", 48),
+            RibNextHop::Discard,
         );
-        let p_discard_v6 = v6_pfx("2001:db8:dead::", 48);
-        routes.insert(
-            p_discard_v6,
-            vec![make_route(
-                p_discard_v6,
-                RouteProtocol::Static,
-                1,
-                0,
-                RibNextHop::Discard,
-                None,
-            )],
+        add_static(
+            &mut routes,
+            v4_pfx(172, 16, 0, 0, 16),
+            RibNextHop::NextVrf {
+                vrf: "TENANT_A".to_string(),
+            },
         );
-        let p_next_vrf_v4 = v4_pfx(172, 16, 0, 0, 16);
-        routes.insert(
-            p_next_vrf_v4,
-            vec![make_route(
-                p_next_vrf_v4,
-                RouteProtocol::Static,
-                1,
-                0,
-                RibNextHop::NextVrf {
-                    vrf: "TENANT_A".to_string(),
-                },
-                None,
-            )],
-        );
-        let p_next_vrf_v6 = v6_pfx("2001:db8:cafe::", 48);
-        routes.insert(
-            p_next_vrf_v6,
-            vec![make_route(
-                p_next_vrf_v6,
-                RouteProtocol::Static,
-                1,
-                0,
-                RibNextHop::NextVrf {
-                    vrf: "TENANT_B".to_string(),
-                },
-                None,
-            )],
+        add_static(
+            &mut routes,
+            v6_pfx("2001:db8:cafe::", 48),
+            RibNextHop::NextVrf {
+                vrf: "TENANT_B".to_string(),
+            },
         );
 
         // ECMP: same metadata (single PackedRibEntry with multi-NH group)
         let p_ecmp_same_meta = v4_pfx(10, 10, 0, 0, 16);
-        routes.insert(
+        add_route(
+            &mut routes,
             p_ecmp_same_meta,
-            vec![
-                make_route(
-                    p_ecmp_same_meta,
-                    RouteProtocol::Ospf,
-                    110,
-                    20,
-                    RibNextHop::InterfaceAndIp {
-                        interface: "Ethernet1".to_string(),
-                        address: IpAddr::V4(Ipv4Addr::new(198, 51, 100, 2)),
-                    },
-                    None,
-                ),
-                make_route(
-                    p_ecmp_same_meta,
-                    RouteProtocol::Ospf,
-                    110,
-                    20,
-                    RibNextHop::InterfaceAndIp {
-                        interface: "Ethernet0".to_string(),
-                        address: IpAddr::V4(Ipv4Addr::new(192, 0, 2, 2)),
-                    },
-                    None,
-                ),
-            ],
+            RouteProtocol::Ospf,
+            110,
+            20,
+            nh_iface_ip("Ethernet1", v4_ip(198, 51, 100, 2)),
+        );
+        add_route(
+            &mut routes,
+            p_ecmp_same_meta,
+            RouteProtocol::Ospf,
+            110,
+            20,
+            nh_iface_ip("Ethernet0", v4_ip(192, 0, 2, 2)),
         );
 
         // ECMP: distinct metadata (multiple PackedRibEntry rows for the SAME PrefixId)
@@ -3805,10 +3677,7 @@ mod tests {
                     RouteProtocol::Static,
                     1,
                     10,
-                    RibNextHop::InterfaceAndIp {
-                        interface: "Ethernet0".to_string(),
-                        address: IpAddr::V4(Ipv4Addr::new(192, 0, 2, 2)),
-                    },
+                    nh_iface_ip("Ethernet0", v4_ip(192, 0, 2, 2)),
                     Some(100),
                 ),
                 make_route(
@@ -3816,199 +3685,102 @@ mod tests {
                     RouteProtocol::Static,
                     1,
                     10,
-                    RibNextHop::InterfaceAndIp {
-                        interface: "Ethernet1".to_string(),
-                        address: IpAddr::V4(Ipv4Addr::new(198, 51, 100, 2)),
-                    },
+                    nh_iface_ip("Ethernet1", v4_ip(198, 51, 100, 2)),
                     Some(200),
                 ),
             ],
         );
 
-        // Recursive IPv4: 1-hop via Connected, 1-hop via Interface, 1-hop via Discard, 1-hop via NextVrf
-        let p_rec_conn = v4_pfx(10, 20, 0, 0, 24);
-        routes.insert(
-            p_rec_conn,
-            vec![make_route(
-                p_rec_conn,
+        // Recursive IPv4/IPv6 (1-hop, multi-hop, ECMP, cycles, unresolvable)
+        for (pfx, proto, ad, addr) in [
+            (
+                v4_pfx(10, 20, 0, 0, 24),
                 RouteProtocol::Ibgp,
                 200,
-                0,
-                RibNextHop::Ip {
-                    address: IpAddr::V4(Ipv4Addr::new(192, 0, 2, 2)),
-                },
-                None,
-            )],
-        );
-        let p_rec_iface = v4_pfx(10, 21, 0, 0, 24);
-        routes.insert(
-            p_rec_iface,
-            vec![make_route(
-                p_rec_iface,
+                v4_ip(192, 0, 2, 2),
+            ),
+            (
+                v4_pfx(10, 21, 0, 0, 24),
                 RouteProtocol::Static,
                 1,
-                0,
-                RibNextHop::Ip {
-                    address: IpAddr::V4(Ipv4Addr::new(10, 1, 0, 5)),
-                },
-                None,
-            )],
-        );
-        let p_rec_discard = v4_pfx(10, 22, 0, 0, 24);
-        routes.insert(
-            p_rec_discard,
-            vec![make_route(
-                p_rec_discard,
+                v4_ip(10, 1, 0, 5),
+            ),
+            (
+                v4_pfx(10, 22, 0, 0, 24),
                 RouteProtocol::Static,
                 1,
-                0,
-                RibNextHop::Ip {
-                    address: IpAddr::V4(Ipv4Addr::new(10, 99, 1, 1)),
-                },
-                None,
-            )],
-        );
-        let p_rec_next_vrf = v4_pfx(10, 23, 0, 0, 24);
-        routes.insert(
-            p_rec_next_vrf,
-            vec![make_route(
-                p_rec_next_vrf,
+                v4_ip(10, 99, 1, 1),
+            ),
+            (
+                v4_pfx(10, 23, 0, 0, 24),
                 RouteProtocol::Static,
                 1,
-                0,
-                RibNextHop::Ip {
-                    address: IpAddr::V4(Ipv4Addr::new(172, 16, 5, 5)),
-                },
-                None,
-            )],
-        );
-
-        // Multi-hop recursive IPv4 chain: 10.30.0.0/24 -> 10.20.0.1 -> 192.0.2.2 (Connected)
-        let p_rec_multihop = v4_pfx(10, 30, 0, 0, 24);
-        routes.insert(
-            p_rec_multihop,
-            vec![make_route(
-                p_rec_multihop,
+                v4_ip(172, 16, 5, 5),
+            ),
+            (
+                v4_pfx(10, 30, 0, 0, 24),
                 RouteProtocol::Ibgp,
                 200,
-                0,
-                RibNextHop::Ip {
-                    address: IpAddr::V4(Ipv4Addr::new(10, 20, 0, 1)),
-                },
-                None,
-            )],
-        );
-
-        // Recursive IPv4 resolving to ECMP prefix (10.10.0.0/16)
-        let p_rec_ecmp = v4_pfx(10, 31, 0, 0, 24);
-        routes.insert(
-            p_rec_ecmp,
-            vec![make_route(
-                p_rec_ecmp,
+                v4_ip(10, 20, 0, 1),
+            ),
+            (
+                v4_pfx(10, 31, 0, 0, 24),
                 RouteProtocol::Ibgp,
                 200,
-                0,
-                RibNextHop::Ip {
-                    address: IpAddr::V4(Ipv4Addr::new(10, 10, 5, 5)),
-                },
-                None,
-            )],
-        );
-
-        // Recursive IPv6: 1-hop via Connected
-        let p_rec_v6 = v6_pfx("2001:db8:20::", 48);
-        routes.insert(
-            p_rec_v6,
-            vec![make_route(
-                p_rec_v6,
+                v4_ip(10, 10, 5, 5),
+            ),
+            (
+                v6_pfx("2001:db8:20::", 48),
                 RouteProtocol::Ibgp,
                 200,
-                0,
-                RibNextHop::Ip {
-                    address: "2001:db8:1::2".parse().expect("valid v6"),
-                },
-                None,
-            )],
-        );
-
-        // Cycle guard: mutual cycle (10.40.0.0/24 -> 10.41.0.1 -> 10.40.0.1) + self-loop
-        let p_cyc_a = v4_pfx(10, 40, 0, 0, 24);
-        let p_cyc_b = v4_pfx(10, 41, 0, 0, 24);
-        let p_self_loop = v4_pfx(10, 42, 0, 0, 24);
-        routes.insert(
-            p_cyc_a,
-            vec![make_route(
-                p_cyc_a,
+                "2001:db8:1::2".parse().expect("valid v6"),
+            ),
+            (
+                v4_pfx(10, 40, 0, 0, 24),
                 RouteProtocol::Static,
                 1,
-                0,
-                RibNextHop::Ip {
-                    address: IpAddr::V4(Ipv4Addr::new(10, 41, 0, 1)),
-                },
-                None,
-            )],
-        );
-        routes.insert(
-            p_cyc_b,
-            vec![make_route(
-                p_cyc_b,
+                v4_ip(10, 41, 0, 1),
+            ),
+            (
+                v4_pfx(10, 41, 0, 0, 24),
                 RouteProtocol::Static,
                 1,
-                0,
-                RibNextHop::Ip {
-                    address: IpAddr::V4(Ipv4Addr::new(10, 40, 0, 1)),
-                },
-                None,
-            )],
-        );
-        routes.insert(
-            p_self_loop,
-            vec![make_route(
-                p_self_loop,
+                v4_ip(10, 40, 0, 1),
+            ),
+            (
+                v4_pfx(10, 42, 0, 0, 24),
                 RouteProtocol::Static,
                 1,
-                0,
-                RibNextHop::Ip {
-                    address: IpAddr::V4(Ipv4Addr::new(10, 42, 0, 1)),
-                },
-                None,
-            )],
-        );
-
-        // Unresolvable recursive IP (no matching route)
-        let p_unresolvable = v4_pfx(10, 50, 0, 0, 24);
-        routes.insert(
-            p_unresolvable,
-            vec![make_route(
-                p_unresolvable,
+                v4_ip(10, 42, 0, 1),
+            ),
+            (
+                v4_pfx(10, 50, 0, 0, 24),
                 RouteProtocol::Static,
                 1,
+                v4_ip(203, 0, 113, 99),
+            ),
+        ] {
+            add_route(
+                &mut routes,
+                pfx,
+                proto,
+                ad,
                 0,
-                RibNextHop::Ip {
-                    address: IpAddr::V4(Ipv4Addr::new(203, 0, 113, 99)),
-                },
-                None,
-            )],
-        );
+                RibNextHop::Ip { address: addr },
+            );
+        }
 
         // Depth-limit guard chain exceeding MAX_RECURSION_DEPTH (18 hops)
         for hop in 0u8..18 {
-            let pfx = v4_pfx(10, 60, hop, 0, 24);
             let next_ip = if hop == 17 {
-                IpAddr::V4(Ipv4Addr::new(192, 0, 2, 2))
+                v4_ip(192, 0, 2, 2)
             } else {
-                IpAddr::V4(Ipv4Addr::new(10, 60, hop + 1, 1))
+                v4_ip(10, 60, hop + 1, 1)
             };
-            routes.insert(
-                pfx,
-                vec![make_route(
-                    pfx,
-                    RouteProtocol::Static,
-                    1,
-                    0,
-                    RibNextHop::Ip { address: next_ip },
-                    None,
-                )],
+            add_static(
+                &mut routes,
+                v4_pfx(10, 60, hop, 0, 24),
+                RibNextHop::Ip { address: next_ip },
             );
         }
 
@@ -4018,9 +3790,9 @@ mod tests {
         let unpacked_rib = packed.to_vrf_rib(&arena);
 
         let local_ips = BTreeSet::from([
-            IpAddr::V4(Ipv4Addr::new(10, 255, 0, 1)),
-            IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)),
-            IpAddr::V6("2001:db8::1".parse().expect("valid v6")),
+            v4_ip(10, 255, 0, 1),
+            v4_ip(192, 0, 2, 1),
+            "2001:db8::1".parse().expect("valid v6"),
         ]);
 
         let mut cache_rib = SharedFibCache::new();
@@ -4044,31 +3816,19 @@ mod tests {
         assert_eq!(shared_cache.unique_count(), 1);
 
         // Spot-check key lookups.
+        let fwd_eth0 = [FibAction::Forward {
+            egress_iface: "Ethernet0".to_string(),
+            arp_ip: Some(v4_ip(192, 0, 2, 2)),
+        }];
         assert_eq!(
-            fib_from_packed.lookup(IpAddr::V4(Ipv4Addr::new(10, 30, 0, 5))),
-            Some(
-                &[FibAction::Forward {
-                    egress_iface: "Ethernet0".to_string(),
-                    arp_ip: Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 2))),
-                }][..]
-            )
+            fib_from_packed.lookup(v4_ip(10, 30, 0, 5)),
+            Some(&fwd_eth0[..])
         );
+        assert_eq!(fib_from_packed.lookup(v4_ip(10, 40, 0, 5)), None);
+        assert_eq!(fib_from_packed.lookup(v4_ip(10, 60, 0, 5)), None);
         assert_eq!(
-            fib_from_packed.lookup(IpAddr::V4(Ipv4Addr::new(10, 40, 0, 5))),
-            None
-        );
-        assert_eq!(
-            fib_from_packed.lookup(IpAddr::V4(Ipv4Addr::new(10, 60, 0, 5))),
-            None
-        );
-        assert_eq!(
-            fib_from_packed.lookup(IpAddr::V4(Ipv4Addr::new(10, 60, 2, 5))),
-            Some(
-                &[FibAction::Forward {
-                    egress_iface: "Ethernet0".to_string(),
-                    arp_ip: Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 2))),
-                }][..]
-            )
+            fib_from_packed.lookup(v4_ip(10, 60, 2, 5)),
+            Some(&fwd_eth0[..])
         );
         assert_eq!(
             fib_from_packed.lookup("2001:db8:20::1".parse().expect("valid v6")),
@@ -4091,34 +3851,11 @@ mod tests {
         config.interfaces.insert("Ethernet0".to_string(), eth0);
 
         let mut routes: BTreeMap<IpPrefix, Vec<RibRoute>> = BTreeMap::new();
-        let p_conn = v4_pfx(192, 0, 2, 0, 30);
-        let p_def = v4_pfx(0, 0, 0, 0, 0);
-        routes.insert(
-            p_conn,
-            vec![make_route(
-                p_conn,
-                RouteProtocol::Connected,
-                0,
-                0,
-                RibNextHop::Connected {
-                    interface: "Ethernet0".to_string(),
-                },
-                None,
-            )],
-        );
-        routes.insert(
-            p_def,
-            vec![make_route(
-                p_def,
-                RouteProtocol::Static,
-                1,
-                0,
-                RibNextHop::InterfaceAndIp {
-                    interface: "Ethernet0".to_string(),
-                    address: IpAddr::V4(Ipv4Addr::new(192, 0, 2, 2)),
-                },
-                None,
-            )],
+        add_conn(&mut routes, v4_pfx(192, 0, 2, 0, 30), "Ethernet0");
+        add_static(
+            &mut routes,
+            v4_pfx(0, 0, 0, 0, 0),
+            nh_iface_ip("Ethernet0", v4_ip(192, 0, 2, 2)),
         );
 
         let rib = VrfRib::from_routes_map(DEFAULT_VRF, routes);
@@ -4153,61 +3890,12 @@ mod tests {
         let mut fibs_from_rib: Vec<VrfFib> = Vec::with_capacity(usize::from(LEAF_COUNT));
         let mut fibs_from_packed: Vec<VrfFib> = Vec::with_capacity(usize::from(LEAF_COUNT));
 
-        for i in 1..=LEAF_COUNT {
-            let mut routes: BTreeMap<IpPrefix, Vec<RibRoute>> = BTreeMap::new();
-            let my_lan = v4_pfx(172, 16, i, 0, 24);
-            let my_p2p = v4_pfx(10, 100, i, 0, 30);
-            let my_lo = v4_pfx(10, 254, 0, i, 32);
-            let spine_ip = IpAddr::V4(Ipv4Addr::new(10, 100, i, 1));
-            let lan_gw = IpAddr::V4(Ipv4Addr::new(172, 16, i, 254));
-
-            for (pfx, iface) in [(my_lan, "eth1"), (my_p2p, "eth0"), (my_lo, "lo0")] {
-                routes.insert(
-                    pfx,
-                    vec![make_route(
-                        pfx,
-                        RouteProtocol::Connected,
-                        0,
-                        0,
-                        RibNextHop::Connected {
-                            interface: iface.to_string(),
-                        },
-                        None,
-                    )],
-                );
-            }
-
-            // 10 device-specific local static /28 routes via LAN next-hop + 1 Null0 /24
-            for r in 1u8..=10 {
-                let p_static = v4_pfx(192, 168, i, r * 16, 28);
-                routes.insert(
-                    p_static,
-                    vec![make_route(
-                        p_static,
-                        RouteProtocol::Static,
-                        1,
-                        0,
-                        RibNextHop::Ip { address: lan_gw },
-                        None,
-                    )],
-                );
-            }
-            let p_null = v4_pfx(100, 64, i, 0, 24);
-            routes.insert(
-                p_null,
-                vec![make_route(
-                    p_null,
-                    RouteProtocol::Static,
-                    1,
-                    0,
-                    RibNextHop::Discard,
-                    None,
-                )],
-            );
-
-            // Remote OSPF/BGP routes for all other leaves' /24, /30, /32
+        let add_remote_leaf_routes = |routes: &mut BTreeMap<IpPrefix, Vec<RibRoute>>,
+                                      skip: Option<u8>,
+                                      iface: &str,
+                                      nh: IpAddr| {
             for j in 1..=LEAF_COUNT {
-                if j == i {
+                if skip == Some(j) {
                     continue;
                 }
                 for (pfx, proto, ad) in [
@@ -4215,27 +3903,39 @@ mod tests {
                     (v4_pfx(10, 100, j, 0, 30), RouteProtocol::Ospf, 110),
                     (v4_pfx(10, 254, 0, j, 32), RouteProtocol::Ospf, 110),
                 ] {
-                    routes.insert(
-                        pfx,
-                        vec![make_route(
-                            pfx,
-                            proto,
-                            ad,
-                            20,
-                            RibNextHop::InterfaceAndIp {
-                                interface: "eth0".to_string(),
-                                address: spine_ip,
-                            },
-                            None,
-                        )],
-                    );
+                    add_route(routes, pfx, proto, ad, 20, nh_iface_ip(iface, nh));
                 }
             }
+        };
+
+        for i in 1..=LEAF_COUNT {
+            let mut routes: BTreeMap<IpPrefix, Vec<RibRoute>> = BTreeMap::new();
+            let spine_ip = v4_ip(10, 100, i, 1);
+            let lan_gw = v4_ip(172, 16, i, 254);
+
+            for (pfx, iface) in [
+                (v4_pfx(172, 16, i, 0, 24), "eth1"),
+                (v4_pfx(10, 100, i, 0, 30), "eth0"),
+                (v4_pfx(10, 254, 0, i, 32), "lo0"),
+            ] {
+                add_conn(&mut routes, pfx, iface);
+            }
+
+            // 10 device-specific local static /28 routes via LAN next-hop + 1 Null0 /24
+            for r in 1u8..=10 {
+                add_static(
+                    &mut routes,
+                    v4_pfx(192, 168, i, r * 16, 28),
+                    RibNextHop::Ip { address: lan_gw },
+                );
+            }
+            add_static(&mut routes, v4_pfx(100, 64, i, 0, 24), RibNextHop::Discard);
+            add_remote_leaf_routes(&mut routes, Some(i), "eth0", spine_ip);
 
             let local_ips = BTreeSet::from([
-                IpAddr::V4(Ipv4Addr::new(172, 16, i, 1)),
-                IpAddr::V4(Ipv4Addr::new(10, 100, i, 2)),
-                IpAddr::V4(Ipv4Addr::new(10, 254, 0, i)),
+                v4_ip(172, 16, i, 1),
+                v4_ip(10, 100, i, 2),
+                v4_ip(10, 254, 0, i),
             ]);
             let rib = VrfRib::from_routes_map(DEFAULT_VRF, routes);
             let packed = rib.to_packed(&mut arena);
@@ -4252,44 +3952,14 @@ mod tests {
         // must also share the EXACT SAME Arc<RelativeVrfFib> as the 10 leaves!
         {
             let mut branch_routes: BTreeMap<IpPrefix, Vec<RibRoute>> = BTreeMap::new();
-            let branch_spine = IpAddr::V4(Ipv4Addr::new(10, 100, 1, 1));
-            let branch_lo = v4_pfx(10, 253, 0, 1, 32);
-            branch_routes.insert(
-                branch_lo,
-                vec![make_route(
-                    branch_lo,
-                    RouteProtocol::Connected,
-                    0,
-                    0,
-                    RibNextHop::Connected {
-                        interface: "Loopback0".to_string(),
-                    },
-                    None,
-                )],
+            add_conn(&mut branch_routes, v4_pfx(10, 253, 0, 1, 32), "Loopback0");
+            add_remote_leaf_routes(
+                &mut branch_routes,
+                None,
+                "GigabitEthernet0/0",
+                v4_ip(10, 100, 1, 1),
             );
-            for j in 1..=LEAF_COUNT {
-                for (pfx, proto, ad) in [
-                    (v4_pfx(172, 16, j, 0, 24), RouteProtocol::Ebgp, 20),
-                    (v4_pfx(10, 100, j, 0, 30), RouteProtocol::Ospf, 110),
-                    (v4_pfx(10, 254, 0, j, 32), RouteProtocol::Ospf, 110),
-                ] {
-                    branch_routes.insert(
-                        pfx,
-                        vec![make_route(
-                            pfx,
-                            proto,
-                            ad,
-                            20,
-                            RibNextHop::InterfaceAndIp {
-                                interface: "GigabitEthernet0/0".to_string(),
-                                address: branch_spine,
-                            },
-                            None,
-                        )],
-                    );
-                }
-            }
-            let branch_local_ips = BTreeSet::from([IpAddr::V4(Ipv4Addr::new(10, 253, 0, 1))]);
+            let branch_local_ips = BTreeSet::from([v4_ip(10, 253, 0, 1)]);
             let branch_rib = VrfRib::from_routes_map(DEFAULT_VRF, branch_routes);
             let branch_packed = branch_rib.to_packed(&mut arena);
             let branch_vrf_fib = VrfFib::from_packed_rib_shared(
@@ -4303,7 +3973,7 @@ mod tests {
                 branch_vrf_fib.relative_fib()
             ));
             assert_eq!(
-                branch_vrf_fib.lookup(IpAddr::V4(Ipv4Addr::new(10, 253, 0, 1))),
+                branch_vrf_fib.lookup(v4_ip(10, 253, 0, 1)),
                 Some(&[FibAction::Accept][..])
             );
         }
@@ -4320,33 +3990,26 @@ mod tests {
         // Verify exact lookups, deduplicated entry listing, and BDD partition for every leaf.
         for (idx, fib) in fibs_from_packed.iter().enumerate() {
             let i = u8::try_from(idx + 1).expect("fits u8");
-            let spine_ip = IpAddr::V4(Ipv4Addr::new(10, 100, i, 1));
-            let lan_gw = IpAddr::V4(Ipv4Addr::new(172, 16, i, 254));
             let fwd_uplink = FibAction::Forward {
                 egress_iface: "eth0".to_string(),
-                arp_ip: Some(spine_ip),
+                arp_ip: Some(v4_ip(10, 100, i, 1)),
             };
             let fwd_lan = FibAction::Forward {
                 egress_iface: "eth1".to_string(),
-                arp_ip: Some(lan_gw),
+                arp_ip: Some(v4_ip(172, 16, i, 254)),
             };
 
             // Own local Accept IPs
-            assert_eq!(
-                fib.lookup(IpAddr::V4(Ipv4Addr::new(172, 16, i, 1))),
-                Some(&[FibAction::Accept][..])
-            );
-            assert_eq!(
-                fib.lookup(IpAddr::V4(Ipv4Addr::new(10, 100, i, 2))),
-                Some(&[FibAction::Accept][..])
-            );
-            assert_eq!(
-                fib.lookup(IpAddr::V4(Ipv4Addr::new(10, 254, 0, i))),
-                Some(&[FibAction::Accept][..])
-            );
+            for ip in [
+                v4_ip(172, 16, i, 1),
+                v4_ip(10, 100, i, 2),
+                v4_ip(10, 254, 0, i),
+            ] {
+                assert_eq!(fib.lookup(ip), Some(&[FibAction::Accept][..]));
+            }
             // Own Connected subnets
             assert_eq!(
-                fib.lookup(IpAddr::V4(Ipv4Addr::new(172, 16, i, 50))),
+                fib.lookup(v4_ip(172, 16, i, 50)),
                 Some(
                     &[FibAction::DeliverToSubnet {
                         iface: "eth1".to_string()
@@ -4354,7 +4017,7 @@ mod tests {
                 )
             );
             assert_eq!(
-                fib.lookup(IpAddr::V4(Ipv4Addr::new(10, 100, i, 1))),
+                fib.lookup(v4_ip(10, 100, i, 1)),
                 Some(
                     &[FibAction::DeliverToSubnet {
                         iface: "eth0".to_string()
@@ -4364,12 +4027,12 @@ mod tests {
             // Own 10 local static /28s + Null0 /24
             for r in 1u8..=10 {
                 assert_eq!(
-                    fib.lookup(IpAddr::V4(Ipv4Addr::new(192, 168, i, r * 16 + 5))),
+                    fib.lookup(v4_ip(192, 168, i, r * 16 + 5)),
                     Some(std::slice::from_ref(&fwd_lan))
                 );
             }
             assert_eq!(
-                fib.lookup(IpAddr::V4(Ipv4Addr::new(100, 64, i, 42))),
+                fib.lookup(v4_ip(100, 64, i, 42)),
                 Some(&[FibAction::DropNullRoute][..])
             );
             // Other leaves' /24, /30, /32 -> Forward(eth0, spine_ip); their local statics -> None
@@ -4377,22 +4040,17 @@ mod tests {
                 if j == i {
                     continue;
                 }
-                assert_eq!(
-                    fib.lookup(IpAddr::V4(Ipv4Addr::new(172, 16, j, 50))),
-                    Some(std::slice::from_ref(&fwd_uplink))
-                );
-                assert_eq!(
-                    fib.lookup(IpAddr::V4(Ipv4Addr::new(10, 100, j, 2))),
-                    Some(std::slice::from_ref(&fwd_uplink))
-                );
-                assert_eq!(
-                    fib.lookup(IpAddr::V4(Ipv4Addr::new(10, 254, 0, j))),
-                    Some(std::slice::from_ref(&fwd_uplink))
-                );
-                assert_eq!(fib.lookup(IpAddr::V4(Ipv4Addr::new(192, 168, j, 21))), None);
+                for ip in [
+                    v4_ip(172, 16, j, 50),
+                    v4_ip(10, 100, j, 2),
+                    v4_ip(10, 254, 0, j),
+                ] {
+                    assert_eq!(fib.lookup(ip), Some(std::slice::from_ref(&fwd_uplink)));
+                }
+                assert_eq!(fib.lookup(v4_ip(192, 168, j, 21)), None);
             }
             // Unrouted IP -> None
-            assert_eq!(fib.lookup(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 5))), None);
+            assert_eq!(fib.lookup(v4_ip(203, 0, 113, 5)), None);
 
             // ipv4_entries_most_specific_first must have zero shadowed duplicates:
             // 9*3 remote + 2 connected (/24, /30) + 10 static /28 + 1 Null0 /24 + 3 local /32 = 43
@@ -4407,15 +4065,19 @@ mod tests {
                 .compile_ipv4_bdd_partition(&mut bdd_arena)
                 .expect("BDD partition");
             for a_idx in 0..partition.len() {
-                let overlap_no_route = bdd_arena
-                    .and(partition[a_idx].1, no_route)
-                    .expect("bdd and");
-                assert!(overlap_no_route.is_false());
+                assert!(
+                    bdd_arena
+                        .and(partition[a_idx].1, no_route)
+                        .expect("bdd and")
+                        .is_false()
+                );
                 for b_idx in (a_idx + 1)..partition.len() {
-                    let overlap = bdd_arena
-                        .and(partition[a_idx].1, partition[b_idx].1)
-                        .expect("bdd and");
-                    assert!(overlap.is_false());
+                    assert!(
+                        bdd_arena
+                            .and(partition[a_idx].1, partition[b_idx].1)
+                            .expect("bdd and")
+                            .is_false()
+                    );
                 }
             }
             let sample_ips = [
@@ -4460,42 +4122,21 @@ mod tests {
     fn vrf_fib_zero_alloc_helpers_and_ecmp_ipv6_predicates() {
         let mut cache = SharedFibCache::new();
         let mut routes = BTreeMap::new();
-        let conn_v4 = v4_pfx(10, 0, 1, 0, 24);
         let remote_v4 = v4_pfx(192, 168, 0, 0, 16);
         let ecmp_v4 = v4_pfx(172, 16, 0, 0, 16);
-        let v6_remote = IpPrefix::V6(
-            Ipv6Prefix::new(Ipv6Addr::new(0x2001, 0xdb8, 1, 0, 0, 0, 0, 0), 48).expect("v6"),
-        );
+        let v6_remote = v6_pfx("2001:db8:1::", 48);
 
-        routes.insert(
-            conn_v4,
-            vec![make_route(
-                conn_v4,
-                RouteProtocol::Connected,
-                0,
-                0,
-                RibNextHop::Connected {
-                    interface: "eth0".to_string(),
-                },
-                None,
-            )],
-        );
-        routes.insert(
+        add_conn(&mut routes, v4_pfx(10, 0, 1, 0, 24), "eth0");
+        add_route(
+            &mut routes,
             remote_v4,
-            vec![make_route(
-                remote_v4,
-                RouteProtocol::Ospf,
-                110,
-                10,
-                RibNextHop::InterfaceAndIp {
-                    interface: "eth0".to_string(),
-                    address: IpAddr::V4(Ipv4Addr::new(10, 0, 1, 2)),
-                },
-                None,
-            )],
+            RouteProtocol::Ospf,
+            110,
+            10,
+            nh_iface_ip("eth0", v4_ip(10, 0, 1, 2)),
         );
 
-        let local_v4_only = BTreeSet::from([IpAddr::V4(Ipv4Addr::new(10, 0, 1, 1))]);
+        let local_v4_only = BTreeSet::from([v4_ip(10, 0, 1, 1)]);
         let rib_single = VrfRib::from_routes_map(DEFAULT_VRF, routes.clone());
         let fib_single = VrfFib::from_rib_shared(&rib_single, &local_v4_only, &mut cache);
 
@@ -4519,48 +4160,25 @@ mod tests {
         }));
 
         // Add ECMP route and IPv6 route + local IPv6 address
-        routes.insert(
-            ecmp_v4,
-            vec![
-                make_route(
-                    ecmp_v4,
-                    RouteProtocol::Ospf,
-                    110,
-                    10,
-                    RibNextHop::InterfaceAndIp {
-                        interface: "eth0".to_string(),
-                        address: IpAddr::V4(Ipv4Addr::new(10, 0, 1, 2)),
-                    },
-                    None,
-                ),
-                make_route(
-                    ecmp_v4,
-                    RouteProtocol::Ospf,
-                    110,
-                    10,
-                    RibNextHop::InterfaceAndIp {
-                        interface: "eth0".to_string(),
-                        address: IpAddr::V4(Ipv4Addr::new(10, 0, 1, 3)),
-                    },
-                    None,
-                ),
-            ],
-        );
-        routes.insert(
+        for nh in [v4_ip(10, 0, 1, 2), v4_ip(10, 0, 1, 3)] {
+            add_route(
+                &mut routes,
+                ecmp_v4,
+                RouteProtocol::Ospf,
+                110,
+                10,
+                nh_iface_ip("eth0", nh),
+            );
+        }
+        add_static(
+            &mut routes,
             v6_remote,
-            vec![make_route(
-                v6_remote,
-                RouteProtocol::Static,
-                1,
-                0,
-                RibNextHop::Interface {
-                    interface: "eth0".to_string(),
-                },
-                None,
-            )],
+            RibNextHop::Interface {
+                interface: "eth0".to_string(),
+            },
         );
         let local_dual = BTreeSet::from([
-            IpAddr::V4(Ipv4Addr::new(10, 0, 1, 1)),
+            v4_ip(10, 0, 1, 1),
             IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1)),
         ]);
         let rib_ecmp = VrfRib::from_routes_map(DEFAULT_VRF, routes);
@@ -4591,89 +4209,47 @@ mod tests {
         let mut cache = SharedFibCache::new();
         let build_leaf = |leaf_id: u8, cache: &mut SharedFibCache| -> VrfFib {
             let mut routes: BTreeMap<IpPrefix, Vec<RibRoute>> = BTreeMap::new();
-            let v4_link = v4_pfx(10, 0, leaf_id, 0, 30);
-            routes.insert(
-                v4_link,
-                vec![make_route(
-                    v4_link,
-                    RouteProtocol::Connected,
-                    0,
-                    0,
-                    RibNextHop::Connected {
-                        interface: "Eth1".to_string(),
-                    },
-                    None,
-                )],
-            );
+            let uplink = nh_iface_ip("Eth1", v4_ip(10, 0, leaf_id, 1));
+            add_conn(&mut routes, v4_pfx(10, 0, leaf_id, 0, 30), "Eth1");
             // Peer leaf's link subnet learned via OSPF (symmetric across the OSPF fabric).
             let other_id = if leaf_id == 1 { 2 } else { 1 };
-            let other_link = v4_pfx(10, 0, other_id, 0, 30);
-            routes.insert(
-                other_link,
-                vec![make_route(
-                    other_link,
-                    RouteProtocol::Ospf,
-                    110,
-                    20,
-                    RibNextHop::InterfaceAndIp {
-                        interface: "Eth1".to_string(),
-                        address: IpAddr::V4(Ipv4Addr::new(10, 0, leaf_id, 1)),
-                    },
-                    None,
-                )],
+            add_route(
+                &mut routes,
+                v4_pfx(10, 0, other_id, 0, 30),
+                RouteProtocol::Ospf,
+                110,
+                20,
+                uplink.clone(),
             );
             // Identical dynamic IPv4 routes pointing at leaf's uplink peer.
             for net_b in 1u8..=8 {
-                let pfx = v4_pfx(172, 16, net_b, 0, 24);
-                routes.insert(
-                    pfx,
-                    vec![make_route(
-                        pfx,
-                        RouteProtocol::Ospf,
-                        110,
-                        10,
-                        RibNextHop::InterfaceAndIp {
-                            interface: "Eth1".to_string(),
-                            address: IpAddr::V4(Ipv4Addr::new(10, 0, leaf_id, 1)),
-                        },
-                        None,
-                    )],
+                add_route(
+                    &mut routes,
+                    v4_pfx(172, 16, net_b, 0, 24),
+                    RouteProtocol::Ospf,
+                    110,
+                    10,
+                    uplink.clone(),
                 );
             }
             // Unique per-leaf IPv6 static routes (no dynamic IPv6 routes).
-            let v6_lan = v6_pfx(&format!("2001:db8:a:{leaf_id:x}::"), 64);
-            routes.insert(
-                v6_lan,
-                vec![make_route(
-                    v6_lan,
-                    RouteProtocol::Connected,
-                    0,
-                    0,
-                    RibNextHop::Connected {
-                        interface: "Eth2".to_string(),
-                    },
-                    None,
-                )],
+            add_conn(
+                &mut routes,
+                v6_pfx(&format!("2001:db8:a:{leaf_id:x}::"), 64),
+                "Eth2",
             );
-            let v6_static = v6_pfx(&format!("2001:db8:100:{leaf_id:x}::"), 64);
             let v6_nh = IpAddr::V6(
                 format!("2001:db8:a:{leaf_id:x}::fe")
                     .parse()
                     .expect("valid v6 nh"),
             );
-            routes.insert(
-                v6_static,
-                vec![make_route(
-                    v6_static,
-                    RouteProtocol::Static,
-                    1,
-                    0,
-                    RibNextHop::Ip { address: v6_nh },
-                    None,
-                )],
+            add_static(
+                &mut routes,
+                v6_pfx(&format!("2001:db8:100:{leaf_id:x}::"), 64),
+                RibNextHop::Ip { address: v6_nh },
             );
             let local_ips = BTreeSet::from([
-                IpAddr::V4(Ipv4Addr::new(10, 0, leaf_id, 2)),
+                v4_ip(10, 0, leaf_id, 2),
                 IpAddr::V6(
                     format!("2001:db8:a:{leaf_id:x}::1")
                         .parse()
