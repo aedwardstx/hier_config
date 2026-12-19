@@ -8,16 +8,11 @@
 //! 3. Lossless `render_tree(Strict)` round-trip with empty remediation diff.
 //! 4. Idempotent second emit (`emit(lower(emit(model))) == emit(model)`).
 
-use crate::common::{assert_zero_residual_and_lossless, lower_raw};
+use crate::common::{
+    assert_all, assert_eqs, assert_has_stanzas, assert_secrets_not_leaked,
+    assert_zero_residual_and_lossless, bgp0, lower_raw, mgmt, svc,
+};
 use hier_config_core::Platform;
-use hier_config_ir::NeutralDeviceConfig;
-
-fn assert_secrets_not_leaked(lowered: &NeutralDeviceConfig, secrets: &[&str]) {
-    let red_json = serde_json::to_string(&lowered.neutral).expect("redacted json");
-    for &secret in secrets {
-        assert!(!red_json.contains(secret), "secret {secret} leaked");
-    }
-}
 
 #[test]
 #[allow(clippy::too_many_lines)]
@@ -88,44 +83,24 @@ oobm
 "#;
 
     let lowered = assert_zero_residual_and_lossless(Platform::HpProcurve, raw);
-    let nac = lowered.neutral.interfaces["1"]
-        .nac_policy()
-        .expect("NAC policy on port 1");
-    assert_eq!(nac.supplicant_timeout_secs, Some(15));
-    assert_eq!(nac.client_limit, Some(4));
-    assert_eq!(nac.logoff_period_secs, Some(300));
-    assert_eq!(nac.addr_limit, Some(4));
-    assert_eq!(
-        lowered
-            .neutral
-            .services
-            .as_deref()
-            .expect("services")
-            .nac_user_roles["EMPLOYEE"]
-            .cached_reauth_period_secs,
-        Some(86400)
+    let m = &lowered.neutral;
+    let p1 = &m.interfaces["1"];
+    let nac = p1.nac_policy().expect("NAC policy on port 1");
+    let stp = m.stp().expect("STP config");
+    assert_eqs!(
+        nac.supplicant_timeout_secs => Some(15),
+        nac.client_limit => Some(4),
+        nac.logoff_period_secs => Some(300),
+        nac.addr_limit => Some(4),
+        svc(m).nac_user_roles["EMPLOYEE"].cached_reauth_period_secs => Some(86400),
+        p1.services().and_then(|s| s.poe_enabled) => Some(false),
+        stp.vlan_priorities.get(&10) => Some(&16_384),
+        stp.bpdu_protection_timeout_secs => Some(60),
     );
-    assert_eq!(
-        lowered.neutral.interfaces["1"]
-            .services()
-            .and_then(|s| s.poe_enabled),
-        Some(false)
-    );
-    assert!(
-        lowered.neutral.interfaces["1"]
-            .stp()
-            .is_some_and(|s| s.bpdu_filter)
-    );
-    let stp = lowered.neutral.stp().expect("STP config");
-    assert_eq!(stp.vlan_priorities.get(&10), Some(&16_384));
-    assert_eq!(stp.bpdu_protection_timeout_secs, Some(60));
-    let ext = lowered.vendor_ext.as_deref().expect("ProCurve vendor_ext");
-    assert!(ext.data().stanzas.contains_key("stacking"));
-    assert!(ext.data().stanzas.contains_key("oobm"));
-    assert!(
-        ext.data()
-            .stanzas
-            .contains_key("class ipv4 \"VOICE_CLASS\"")
+    assert!(p1.stp().is_some_and(|s| s.bpdu_filter));
+    assert_has_stanzas(
+        &lowered,
+        &["stacking", "oobm", "class ipv4 \"VOICE_CLASS\""],
     );
 }
 
@@ -179,30 +154,28 @@ interface Vlan10
 ";
 
     let lowered = assert_zero_residual_and_lossless(Platform::CiscoIos, raw);
-    let gi1 = &lowered.neutral.interfaces["GigabitEthernet1/0/1"];
+    let m = &lowered.neutral;
+    let gi1 = &m.interfaces["GigabitEthernet1/0/1"];
     let nac = gi1.nac_policy().expect("NAC policy");
-    assert_eq!(nac.host_mode.as_deref(), Some("multi-auth"));
-    assert_eq!(nac.auth_order, vec!["mab", "dot1x"]);
-    assert!(nac.reauth_server);
-    assert!(gi1.stp().is_some_and(|s| s.portfast_trunk));
-    let svc = gi1.services().expect("services");
-    assert_eq!(svc.voice_vlan, Some(20));
-    assert_eq!(svc.udld_mode.as_deref(), Some("aggressive"));
-    assert_eq!(svc.ip_redirects, Some(false));
-    assert_eq!(svc.service_policy_in.as_deref(), Some("QOS_IN"));
-    assert_eq!(svc.service_policy_out.as_deref(), Some("QOS_OUT"));
-    let vlan10_svc = lowered.neutral.interfaces["Vlan10"]
-        .services()
-        .expect("Vlan10 services");
-    assert_eq!(vlan10_svc.dhcp_helpers.len(), 1);
-    let cm = &lowered
-        .neutral
-        .services
-        .as_deref()
-        .expect("services")
-        .qos_class_maps["VOICE_SIGNALING"];
-    assert_eq!(cm.description.as_deref(), Some("Voice control traffic"));
-    assert_eq!(cm.clauses.len(), 2);
+    let gi_svc = gi1.services().expect("services");
+    let vlan10 = m.interfaces["Vlan10"].services().expect("Vlan10 services");
+    let cm = &svc(m).qos_class_maps["VOICE_SIGNALING"];
+    assert_all!(
+        nac.reauth_server,
+        gi1.stp().is_some_and(|s| s.portfast_trunk)
+    );
+    assert_eqs!(
+        nac.host_mode.as_deref() => Some("multi-auth"),
+        nac.auth_order => vec!["mab", "dot1x"],
+        gi_svc.voice_vlan => Some(20),
+        gi_svc.udld_mode.as_deref() => Some("aggressive"),
+        gi_svc.ip_redirects => Some(false),
+        gi_svc.service_policy_in.as_deref() => Some("QOS_IN"),
+        gi_svc.service_policy_out.as_deref() => Some("QOS_OUT"),
+        vlan10.dhcp_helpers.len() => 1,
+        cm.description.as_deref() => Some("Voice control traffic"),
+        cm.clauses.len() => 2,
+    );
 }
 
 #[test]
@@ -242,32 +215,23 @@ interface Vlan10
 ";
 
     let lowered = assert_zero_residual_and_lossless(Platform::AristaEos, raw);
-    let eth1 = lowered.neutral.interfaces["Ethernet1"]
-        .services()
-        .expect("Eth1 services");
-    assert_eq!(eth1.sflow_enabled, Some(true));
-    assert_eq!(eth1.speed.as_deref(), Some("forced 10000full"));
-    assert_eq!(eth1.lacp_fallback_mode.as_deref(), Some("individual"));
-    assert_eq!(eth1.lacp_fallback_timeout, Some(90));
-    assert_eq!(
-        eth1.storm_control.get("broadcast").map(String::as_str),
-        Some("10")
-    );
-    let vlan10 = lowered.neutral.interfaces["Vlan10"]
-        .services()
-        .expect("Vlan10 services");
-    assert_eq!(vlan10.dhcp_helpers.len(), 1);
-    assert_eq!(
-        vlan10.dhcp_helpers[0].source_interface.as_deref(),
-        Some("Loopback0")
+    let m = &lowered.neutral;
+    let eth1 = m.interfaces["Ethernet1"].services().expect("Eth1 services");
+    let vlan10 = m.interfaces["Vlan10"].services().expect("Vlan10 services");
+    assert_eqs!(
+        eth1.sflow_enabled => Some(true),
+        eth1.speed.as_deref() => Some("forced 10000full"),
+        eth1.lacp_fallback_mode.as_deref() => Some("individual"),
+        eth1.lacp_fallback_timeout => Some(90),
+        eth1.storm_control.get("broadcast").map(String::as_str) => Some("10"),
+        vlan10.dhcp_helpers.len() => 1,
+        vlan10.dhcp_helpers[0].source_interface.as_deref() => Some("Loopback0"),
+        vlan10.pim_local_interface.as_deref() => Some("Loopback0"),
     );
     assert!(
-        lowered
-            .neutral
-            .multicast()
-            .is_some_and(|m| m.interfaces.contains_key("Vlan10"))
+        m.multicast()
+            .is_some_and(|mc| mc.interfaces.contains_key("Vlan10"))
     );
-    assert_eq!(vlan10.pim_local_interface.as_deref(), Some("Loopback0"));
 }
 
 #[test]
@@ -294,29 +258,22 @@ interface Vlan10
 ";
 
     let lowered = assert_zero_residual_and_lossless(Platform::CiscoNxos, raw);
-    let eth = lowered.neutral.interfaces["Ethernet1/1"]
+    let m = &lowered.neutral;
+    let eth = m.interfaces["Ethernet1/1"]
         .services()
         .expect("Eth1/1 services");
-    assert_eq!(eth.speed.as_deref(), Some("10000"));
-    assert_eq!(
-        eth.extra_kv.get("fex associate").map(String::as_str),
-        Some("101")
+    let vlan = m.interfaces["Vlan10"].services().expect("Vlan10 services");
+    assert_eqs!(
+        eth.speed.as_deref() => Some("10000"),
+        eth.extra_kv.get("fex associate").map(String::as_str) => Some("101"),
+        vlan.dhcp_helpers.len() => 1,
+        vlan.ip_redirects => Some(false),
+        vlan.ipv6_redirects => Some(false),
+        vlan.flow_monitors => vec!["ip flow monitor NETFLOW_MON input"],
     );
-    let vlan = lowered.neutral.interfaces["Vlan10"]
-        .services()
-        .expect("Vlan10 services");
-    assert_eq!(vlan.dhcp_helpers.len(), 1);
-    assert_eq!(vlan.ip_redirects, Some(false));
-    assert_eq!(vlan.ipv6_redirects, Some(false));
     assert!(
-        lowered
-            .neutral
-            .multicast()
-            .is_some_and(|m| m.interfaces.contains_key("Vlan10"))
-    );
-    assert_eq!(
-        vlan.flow_monitors,
-        vec!["ip flow monitor NETFLOW_MON input"]
+        m.multicast()
+            .is_some_and(|mc| mc.interfaces.contains_key("Vlan10"))
     );
 }
 
@@ -344,33 +301,24 @@ interface lag 10
 ";
 
     let lowered = assert_zero_residual_and_lossless(Platform::ArubaAoscx, raw);
-    assert_eq!(
-        lowered
-            .neutral
-            .stp()
-            .and_then(|s| s.vlan_hello_times.get(&10)),
-        Some(&2)
-    );
-    let vlan10 = lowered.neutral.interfaces["vlan 10"]
+    let m = &lowered.neutral;
+    let vlan10 = m.interfaces["vlan 10"]
         .services()
         .expect("vlan 10 services");
-    assert_eq!(vlan10.dhcp_helpers.len(), 1);
-    assert!(vlan10.pim_sparse_mode);
-    assert!(vlan10.igmp_enabled);
-    assert_eq!(
-        vlan10.active_gateway_ip,
-        Some("192.0.2.254".parse().expect("v4"))
+    let lag10 = m.interfaces["lag 10"].services().expect("lag 10 services");
+    assert_all!(
+        vlan10.pim_sparse_mode,
+        vlan10.igmp_enabled,
+        lag10.loop_protect
     );
-    assert_eq!(
-        vlan10.active_gateway_mac.as_deref(),
-        Some("00:00:5e:00:53:01")
+    assert_eqs!(
+        m.stp().and_then(|s| s.vlan_hello_times.get(&10)) => Some(&2),
+        vlan10.dhcp_helpers.len() => 1,
+        vlan10.active_gateway_ip => Some("192.0.2.254".parse().expect("v4")),
+        vlan10.active_gateway_mac.as_deref() => Some("00:00:5e:00:53:01"),
+        lag10.loop_protect_vlans.as_deref() => Some("10-20"),
+        lag10.qos_trust.as_deref() => Some("dscp"),
     );
-    let lag10 = lowered.neutral.interfaces["lag 10"]
-        .services()
-        .expect("lag 10 services");
-    assert!(lag10.loop_protect);
-    assert_eq!(lag10.loop_protect_vlans.as_deref(), Some("10-20"));
-    assert_eq!(lag10.qos_trust.as_deref(), Some("dscp"));
 }
 
 #[test]
@@ -397,11 +345,10 @@ interface GigabitEthernet0/0/0/0
     let gi = lowered.neutral.interfaces["GigabitEthernet0/0/0/0"]
         .services()
         .expect("Gi0/0/0/0 services");
-    assert_eq!(
-        gi.flow_monitors,
-        vec!["flow ipv4 monitor MON1 sampler SAMP1 ingress"]
+    assert_eqs!(
+        gi.flow_monitors => vec!["flow ipv4 monitor MON1 sampler SAMP1 ingress"],
+        gi.cdp_enabled => Some(true),
     );
-    assert_eq!(gi.cdp_enabled, Some(true));
 }
 
 #[test]
@@ -418,22 +365,15 @@ tacacs-server host 198.51.100.5 encrypted-key "FAKE_SECRET_DO_NOT_LEAK"
             "secret leaked into VendorExtension: {json}"
         );
     }
-    // Verify the secret is properly stored in Ring 1b ManagementConfig and redacted on default JSON serialize.
-    let mgmt = lowered
-        .neutral
-        .management
-        .as_deref()
-        .expect("management populated");
-    let mgmt_json = serde_json::to_string(mgmt).expect("serialize management");
+    let m = mgmt(&lowered.neutral);
+    let mgmt_json = serde_json::to_string(m).expect("serialize management");
     assert!(
         !mgmt_json.contains("FAKE_SECRET_DO_NOT_LEAK"),
-        "secret leaked in default ManagementConfig JSON: {mgmt_json}"
+        "secret leaked in ManagementConfig JSON: {mgmt_json}"
     );
+    let key = m.aaa.server_groups["tacacs+"].servers[0].key.as_ref();
     assert_eq!(
-        mgmt.aaa.server_groups["tacacs+"].servers[0]
-            .key
-            .as_ref()
-            .map(hier_config_ir::SecretValue::reveal),
+        key.map(hier_config_ir::SecretValue::reveal),
         Some("FAKE_SECRET_DO_NOT_LEAK")
     );
 }
@@ -474,33 +414,31 @@ vlan 20
 "#;
 
     let lowered = assert_zero_residual_and_lossless(Platform::HpProcurve, raw);
-    let mgmt = lowered.neutral.management.as_deref().expect("management");
-    assert!(mgmt.observability.snmp.v3_enabled);
-    assert!(mgmt.observability.snmp.v3_only);
-    assert_eq!(mgmt.observability.snmp.listen_mode.as_deref(), Some("data"));
-    assert_eq!(mgmt.observability.snmp.v3_users.len(), 1);
-    assert_eq!(mgmt.observability.snmp.v3_users[0].group, "managerpriv");
-    assert_eq!(
-        mgmt.aaa.password_policy.as_deref(),
-        Some("non-plaintext-sha256")
-    );
-    assert!(mgmt.aaa.server_groups["radius"].servers[0].dyn_authorization);
-    assert_eq!(
-        mgmt.aaa.server_groups["radius"].servers[0].time_windows,
-        vec!["plus-or-minus-time-window", "30"]
-    );
-    assert_secrets_not_leaked(&lowered, &["FAKE_RAD_KEY_01", "FAKE_TAC_KEY_01"]);
-    assert!(
-        lowered.neutral.vlans().expect("vlans")[&20]
-            .extensions
-            .as_deref()
-            .is_some_and(|e| e.voice)
-    );
+    let m = mgmt(&lowered.neutral);
+    let snmp = &m.observability.snmp;
+    let rad0 = &m.aaa.server_groups["radius"].servers[0];
     let svi20 = lowered.neutral.interfaces["Vlan20"]
         .services()
         .expect("Vlan20 services");
-    assert!(svi20.ipv6_enabled);
-    assert_eq!(svi20.ipv6_dhcp_mode.as_deref(), Some("full"));
+    assert_all!(
+        snmp.v3_enabled,
+        snmp.v3_only,
+        rad0.dyn_authorization,
+        lowered.neutral.vlans().expect("vlans")[&20]
+            .extensions
+            .as_deref()
+            .is_some_and(|e| e.voice),
+        svi20.ipv6_enabled,
+    );
+    assert_eqs!(
+        snmp.listen_mode.as_deref() => Some("data"),
+        snmp.v3_users.len() => 1,
+        snmp.v3_users[0].group => "managerpriv",
+        m.aaa.password_policy.as_deref() => Some("non-plaintext-sha256"),
+        rad0.time_windows => vec!["plus-or-minus-time-window", "30"],
+        svi20.ipv6_dhcp_mode.as_deref() => Some("full"),
+    );
+    assert_secrets_not_leaked(&lowered, &["FAKE_RAD_KEY_01", "FAKE_TAC_KEY_01"]);
 }
 
 #[test]
@@ -536,21 +474,19 @@ crypto pki certificate chain TP-TEST-01
 ";
 
     let lowered = assert_zero_residual_and_lossless(Platform::CiscoIos, raw);
-    let mgmt = lowered.neutral.management.as_deref().expect("management");
-    assert_eq!(mgmt.aaa.enable_lists.len(), 1);
-    assert_eq!(
-        mgmt.access.ssh.as_ref().and_then(|s| s.auth_retries),
-        Some(3)
-    );
+    let m = mgmt(&lowered.neutral);
     assert!(
-        mgmt.access
+        m.access
             .console
             .as_ref()
             .is_some_and(|c| c.logging_synchronous && c.stopbits == Some(1))
     );
-    assert_eq!(mgmt.access.vty_lines[0].transport_output, vec!["ssh"]);
-    let pki = mgmt.pki.as_deref().expect("pki populated");
-    assert_eq!(pki.trustpoints.len(), 2);
+    assert_eqs!(
+        m.aaa.enable_lists.len() => 1,
+        m.access.ssh.as_ref().and_then(|s| s.auth_retries) => Some(3),
+        m.access.vty_lines[0].transport_output => vec!["ssh"],
+        m.pki.as_deref().expect("pki populated").trustpoints.len() => 2,
+    );
 }
 
 #[test]
@@ -579,22 +515,21 @@ management security
 ";
 
     let lowered = assert_zero_residual_and_lossless(Platform::AristaEos, raw);
-    assert_eq!(
-        lowered.neutral.vlans().expect("vlans")[&100]
-            .extensions
-            .as_deref()
-            .map(|e| e.trunk_groups.as_slice()),
-        Some(&["MLAG".to_string()][..])
-    );
-    let mgmt = lowered.neutral.management.as_deref().expect("management");
-    assert_eq!(mgmt.identity.domain_name.as_deref(), Some("example.net"));
-    let ssh = mgmt.access.ssh.as_ref().expect("ssh");
-    assert_eq!(ssh.idle_timeout_secs, Some(15));
+    let m = mgmt(&lowered.neutral);
+    let ssh = m.access.ssh.as_ref().expect("ssh");
+    let pki = m.pki.as_deref().expect("pki");
+    let vlan100 = lowered.neutral.vlans().expect("vlans")[&100]
+        .extensions
+        .as_deref();
     assert!(!ssh.enabled);
-    assert_eq!(ssh.vrf_overrides, vec![("management".to_string(), true)]);
-    let pki = mgmt.pki.as_deref().expect("pki");
-    assert_eq!(pki.ssl_profiles.len(), 1);
-    assert_eq!(pki.ssl_profiles[0].name, "TLS_1_2");
+    assert_eqs!(
+        vlan100.map(|e| e.trunk_groups.as_slice()) => Some(&["MLAG".to_string()][..]),
+        m.identity.domain_name.as_deref() => Some("example.net"),
+        ssh.idle_timeout_secs => Some(15),
+        ssh.vrf_overrides => vec![("management".to_string(), true)],
+        pki.ssl_profiles.len() => 1,
+        pki.ssl_profiles[0].name => "TLS_1_2",
+    );
 }
 
 #[test]
@@ -645,21 +580,17 @@ router bgp 65001
             "FAKE_HSRP_AUTH",
         ],
     );
-    assert_eq!(
-        lowered.neutral.vlans().expect("vlans")[&300]
-            .extensions
-            .as_deref()
-            .and_then(|e| e.private_vlan_mode.as_deref()),
-        Some("primary")
-    );
-    assert_eq!(
-        lowered.neutral.interfaces["Ethernet1/1"]
-            .services()
-            .and_then(|s| s.switchport_description.as_deref()),
-        Some("Access-Server-01")
+    let m = &lowered.neutral;
+    let pvlan = m.vlans().expect("vlans")[&300].extensions.as_deref();
+    let eth_desc = m.interfaces["Ethernet1/1"]
+        .services()
+        .and_then(|s| s.switchport_description.as_deref());
+    assert_eqs!(
+        pvlan.and_then(|e| e.private_vlan_mode.as_deref()) => Some("primary"),
+        eth_desc => Some("Access-Server-01"),
     );
     assert!(
-        lowered.neutral.routing.bgp_processes[0]
+        bgp0(m)
             .neighbors
             .values()
             .next()
@@ -710,14 +641,8 @@ vlan 40
             .and_then(|m| m.igmp_snooping_vlans.get(&40))
             .is_some_and(|s| s.enabled)
     );
-    let pki = lowered
-        .neutral
-        .management
-        .as_deref()
-        .and_then(|m| m.pki.as_deref())
-        .expect("pki");
-    assert_eq!(pki.trustpoints.len(), 1);
-    assert_eq!(pki.applications.len(), 1);
+    let pki = mgmt(&lowered.neutral).pki.as_deref().expect("pki");
+    assert_eqs!(pki.trustpoints.len() => 1, pki.applications.len() => 1);
 }
 
 #[test]
@@ -744,23 +669,22 @@ router bgp 65010
 ";
 
     let lowered = assert_zero_residual_and_lossless(Platform::CiscoXr, raw);
-    let nbr = lowered.neutral.routing.bgp_processes[0]
+    let nbr = bgp0(&lowered.neutral)
         .neighbors
         .values()
         .next()
         .expect("neighbor");
-    assert!(nbr.send_community);
-    assert!(nbr.send_extended_community);
-    assert!(nbr.soft_reconfiguration_inbound);
-    assert!(nbr.soft_reconfiguration_inbound_always);
-    let mgmt = lowered.neutral.management.as_deref().expect("management");
-    assert_eq!(mgmt.time_and_naming.ntp_servers.len(), 1);
-    assert_eq!(mgmt.observability.telemetry_destination_groups.len(), 1);
-    assert_eq!(mgmt.observability.telemetry_sensor_groups.len(), 1);
-    assert_eq!(
-        mgmt.observability.telemetry_sensor_groups[0]
-            .sensor_paths
-            .len(),
-        2
+    assert_all!(
+        nbr.send_community,
+        nbr.send_extended_community,
+        nbr.soft_reconfiguration_inbound,
+        nbr.soft_reconfiguration_inbound_always,
+    );
+    let m = mgmt(&lowered.neutral);
+    assert_eqs!(
+        m.time_and_naming.ntp_servers.len() => 1,
+        m.observability.telemetry_destination_groups.len() => 1,
+        m.observability.telemetry_sensor_groups.len() => 1,
+        m.observability.telemetry_sensor_groups[0].sensor_paths.len() => 2,
     );
 }

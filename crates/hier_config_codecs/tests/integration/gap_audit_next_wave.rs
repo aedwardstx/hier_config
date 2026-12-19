@@ -8,8 +8,8 @@
 //! 3. `emit(lower(emit(model))) == emit(model)` (idempotent second emit)
 
 use crate::common::{
-    assert_full_reversibility, assert_zero_residual_and_lossless, render_lines, residual_lines,
-    v6_pfx,
+    assert_all, assert_eqs, assert_full_reversibility, assert_zero_residual_and_lossless,
+    render_lines, residual_lines, v6_pfx,
 };
 use hier_config_core::Platform;
 use hier_config_ir::SwitchportMode;
@@ -51,52 +51,22 @@ interface 1/1/1
     lag 10
 ";
     let lowered = assert_zero_residual_and_lossless(Platform::ArubaAoscx, raw);
-    let model = &lowered.neutral;
-
-    let mlag = model.mlag().expect("mlag domain populated");
-    assert_eq!(mlag.peer_link.as_deref(), Some("lag 256"));
-    assert_eq!(
-        mlag.member_lags.get(&10).map(String::as_str),
-        Some("lag 10")
+    let m = &lowered.neutral;
+    let mlag = m.mlag().expect("mlag domain");
+    let (lag10, lag20) = (&m.interfaces["lag 10"], &m.interfaces["lag 20"]);
+    assert_all!(
+        lag20.allowed_vlans().is_some_and(|v| v.contains(&10) && v.contains(&20));
+        m.multicast().and_then(|mc| mc.igmp_snooping_vlans.get(&10)).is_some_and(|s| s.enabled);
     );
-    assert_eq!(
-        mlag.member_lags.get(&20).map(String::as_str),
-        Some("lag 20")
-    );
-
-    let lag10 = &model.interfaces["lag 10"];
-    assert_eq!(lag10.switchport_mode(), Some(SwitchportMode::Trunk));
-    assert_eq!(lag10.native_vlan(), Some(10));
-    assert_eq!(
-        lag10
-            .allowed_vlans()
-            .map_or(0, hier_config_ir::VlanSet::len),
-        4094
-    );
-
-    let lag20 = &model.interfaces["lag 20"];
-    assert_eq!(lag20.switchport_mode(), Some(SwitchportMode::Trunk));
-    assert_eq!(lag20.native_vlan(), Some(10));
-    assert!(lag20.allowed_vlans().is_some_and(|v| v.contains(&10)));
-    assert!(lag20.allowed_vlans().is_some_and(|v| v.contains(&20)));
-    assert_eq!(
-        lag20
-            .allowed_vlans()
-            .map_or(0, hier_config_ir::VlanSet::len),
-        2
-    );
-
-    assert_eq!(model.interfaces["1/1/1"].bundle_id(), Some("lag 10"));
-
-    // `ip igmp snooping enable` is modeled in `MulticastConfig::igmp_snooping_vlans`,
-    // and `vsx-sync`, `multi-chassis`, `lacp rate`, `native ... tag`, and `allowed all`
-    // must NOT leak into residual.
-    assert!(
-        model
-            .multicast()
-            .and_then(|m| m.igmp_snooping_vlans.get(&10))
-            .is_some_and(|s| s.enabled),
-        "expected VLAN 10 IGMP snooping modeled in MulticastConfig"
+    assert_eqs!(
+        mlag.peer_link.as_deref() => Some("lag 256");
+        mlag.member_lags.get(&10).map(String::as_str) => Some("lag 10");
+        mlag.member_lags.get(&20).map(String::as_str) => Some("lag 20");
+        lag10.switchport_mode() => Some(SwitchportMode::Trunk); lag10.native_vlan() => Some(10);
+        lag10.allowed_vlans().map_or(0, hier_config_ir::VlanSet::len) => 4094;
+        lag20.switchport_mode() => Some(SwitchportMode::Trunk); lag20.native_vlan() => Some(10);
+        lag20.allowed_vlans().map_or(0, hier_config_ir::VlanSet::len) => 2;
+        m.interfaces["1/1/1"].bundle_id() => Some("lag 10");
     );
 }
 
@@ -152,26 +122,14 @@ vlan 30
  ipv6 address dhcp full
 ";
     let lowered = assert_zero_residual_and_lossless(Platform::HpProcurve, raw);
-    let model = &lowered.neutral;
-
-    assert_eq!(
-        model.interfaces["Vlan10"].ipv6_addresses(),
-        vec![v6_pfx("2001:db8:10::1/64")]
-    );
-    let v20_svc = model.interfaces["Vlan20"]
-        .services()
-        .expect("Vlan20 IPv6 services");
-    assert!(v20_svc.ipv6_enabled);
-    assert_eq!(v20_svc.ipv6_dhcp_mode.as_deref(), Some("full"));
-    assert_eq!(
-        model.interfaces["Vlan30"].ipv6_addresses(),
-        vec![v6_pfx("2001:db8:30::1/64")]
-    );
-    assert_eq!(
-        model.interfaces["Vlan30"]
-            .services()
-            .and_then(|s| s.ipv6_dhcp_mode.as_deref()),
-        Some("full")
+    let m = &lowered.neutral;
+    let v20 = m.interfaces["Vlan20"].services().expect("Vlan20 services");
+    assert!(v20.ipv6_enabled);
+    assert_eqs!(
+        m.interfaces["Vlan10"].ipv6_addresses() => vec![v6_pfx("2001:db8:10::1/64")];
+        v20.ipv6_dhcp_mode.as_deref() => Some("full");
+        m.interfaces["Vlan30"].ipv6_addresses() => vec![v6_pfx("2001:db8:30::1/64")];
+        m.interfaces["Vlan30"].services().and_then(|s| s.ipv6_dhcp_mode.as_deref()) => Some("full");
     );
 }
 

@@ -1,23 +1,24 @@
 //! Multi-vendor lossless round-trip integration tests for IP, BGP (`MBGP` / `NG-MVPN`),
 //! MPLS (`mLDP` / `BIER`), and `EVPN SMET` multicast codecs.
 
-use crate::common::{assert_zero_residual, ip4, lower_raw, render_config};
-use hier_config_codecs::{lower_tree, lower_tree_with_opts, multicast_codecs};
+use crate::common::{
+    assert_all, assert_eqs, assert_zero_residual, ip4, lower_raw, render_and_relower,
+};
+use hier_config_codecs::{lower_tree_with_opts, multicast_codecs};
 use hier_config_core::{Platform, Tree};
 use hier_config_ir::{
     BitStringLength, DEFAULT_VRF, LoweringOptions, MvpnSignalingMode, NeutralDeviceConfig, PimMode,
-    PmsiTunnelSpec, RenderMode,
+    PmsiTunnelSpec,
 };
 
 fn assert_zero_residual_roundtrip(platform: Platform, config: &str) -> NeutralDeviceConfig {
     let ndc = lower_raw(platform, config);
     assert_zero_residual(&ndc, &format!("{platform:?}"));
-    let rendered = render_config(&ndc, platform, RenderMode::Strict);
-    let re_lowered = lower_tree(&rendered.tree).expect("re-lower rendered tree");
+    let (_, re_lowered) = render_and_relower(&ndc, platform);
     assert_eq!(
         ndc.neutral.multicast(),
         re_lowered.neutral.multicast(),
-        "multicast IR must survive lossless round-trip on {platform:?}"
+        "{platform:?}"
     );
     ndc
 }
@@ -63,39 +64,22 @@ router bgp 65001
   neighbor 10.0.0.2 route-reflector-client
 ";
     let ndc = assert_zero_residual_roundtrip(Platform::CiscoIos, cfg);
-    let mcast = ndc.neutral.multicast().expect("multicast lowered");
-    let def = mcast.vrfs.get(DEFAULT_VRF).expect("default vrf");
-    assert!(def.enabled);
-    assert!(def.ssm_enabled);
-    assert_eq!(def.rp_config.static_rps.len(), 1);
-    assert_eq!(def.static_mroutes.len(), 1);
+    let mcast = ndc.neutral.multicast().expect("multicast");
+    let def = &mcast.vrfs[DEFAULT_VRF];
     let msdp = def.msdp.as_ref().expect("msdp");
-    assert_eq!(msdp.peers.len(), 1);
-    assert_eq!(
-        msdp.peers[0]
-            .password
-            .as_ref()
-            .map(hier_config_ir::SecretValue::reveal),
-        Some("msdp-secret-key")
-    );
     let icfg = &mcast.interfaces["GigabitEthernet0/1"];
-    assert_eq!(icfg.pim_mode, Some(PimMode::Sparse));
-    assert_eq!(icfg.dr_priority, 100);
-    assert_eq!(icfg.static_joins.len(), 1);
-    let cust = &mcast.vrfs["CUST_A"];
-    let mvpn = cust.mvpn.as_ref().expect("mvpn");
-    assert_eq!(mvpn.mode, MvpnSignalingMode::BgpNgMvpnRfc6514);
-    assert!(matches!(
-        mvpn.default_mdt_or_ipmsi,
-        Some(PmsiTunnelSpec::MldpP2mp { .. })
-    ));
-    assert_eq!(mvpn.data_mdt_or_spmsi.len(), 1);
-    assert!(mcast.mbgp.as_ref().is_some_and(|m| m.neighbors.len() == 1));
-    assert!(
-        mcast
-            .mvpn_bgp
-            .as_ref()
-            .is_some_and(|m| m.retain_route_target_all)
+    let mvpn = mcast.vrfs["CUST_A"].mvpn.as_ref().expect("mvpn");
+    assert_all!(
+        def.enabled; def.ssm_enabled;
+        matches!(mvpn.default_mdt_or_ipmsi, Some(PmsiTunnelSpec::MldpP2mp { .. }));
+        mcast.mbgp.as_ref().is_some_and(|m| m.neighbors.len() == 1);
+        mcast.mvpn_bgp.as_ref().is_some_and(|m| m.retain_route_target_all);
+    );
+    assert_eqs!(
+        def.rp_config.static_rps.len() => 1; def.static_mroutes.len() => 1; msdp.peers.len() => 1;
+        msdp.peers[0].password.as_ref().map(hier_config_ir::SecretValue::reveal) => Some("msdp-secret-key");
+        icfg.pim_mode => Some(PimMode::Sparse); icfg.dr_priority => 100; icfg.static_joins.len() => 1;
+        mvpn.mode => MvpnSignalingMode::BgpNgMvpnRfc6514; mvpn.data_mdt_or_spmsi.len() => 1;
     );
 }
 

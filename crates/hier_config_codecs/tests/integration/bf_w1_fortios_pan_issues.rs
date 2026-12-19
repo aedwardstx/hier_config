@@ -19,8 +19,8 @@
 //! - P2 Medium: `#5910` (Per-vsys Panorama device-group assignments on the same firewall)
 
 use crate::common::{
-    app_group, assert_render_dump_contains, ip_pfx, ip4, lower_raw, render_and_relower, sec_zone,
-    svc_group, v4_pfx,
+    app_group, assert_all, assert_eqs, assert_render_dump_contains, bgp0, ip_pfx, ip4, lower_raw,
+    nh_iface, nh_iface_ip, render_and_relower, sec_zone, strs, svc_group, v4_pfx,
 };
 
 use hier_config_codecs::firewall_manager::{
@@ -93,43 +93,30 @@ end
 "#;
 
     let lowered = lower_raw(Platform::FortinetFortios, raw);
-
     let pl = &lowered.neutral.policy.prefix_lists["PL_CORP"];
-    assert_eq!(pl.entries.len(), 2);
-    assert_eq!(pl.entries[0].action, AclAction::Permit);
-    assert_eq!(pl.entries[0].min_prefix_len, Some(16));
-    assert_eq!(pl.entries[0].max_prefix_len, Some(24));
-    assert_eq!(pl.entries[1].action, AclAction::Deny);
-
     let rm_in = &lowered.neutral.policy.route_policies["RM_IN"];
-    assert_eq!(rm_in.statements.len(), 2);
-    assert_eq!(rm_in.statements[0].action, RoutePolicyAction::Permit);
-    assert_eq!(
-        rm_in.statements[0].match_prefix_lists,
-        vec!["PL_CORP".to_string()]
-    );
-    assert_eq!(rm_in.statements[0].set_local_preference, Some(250));
-    assert_eq!(rm_in.statements[0].set_metric, Some(40));
-    assert_eq!(rm_in.statements[1].action, RoutePolicyAction::Deny);
-
-    let bgp = &lowered.neutral.routing.bgp_processes[0];
-    let nbr = bgp
+    let nbr = bgp0(&lowered.neutral)
         .neighbors
         .get(&ip4(198, 51, 100, 2))
         .expect("bgp neighbor");
+    let (_, re) = render_and_relower(&lowered, Platform::FortinetFortios);
     assert!(nbr.next_hop_self);
-    assert_eq!(nbr.import_policy.as_deref(), Some("RM_IN"));
-    assert_eq!(nbr.export_policy.as_deref(), Some("RM_OUT"));
-
-    // Lossless round-trip
-    let (_, re_lowered) = render_and_relower(&lowered, Platform::FortinetFortios);
-    assert_eq!(
-        re_lowered.neutral.policy.prefix_lists,
-        lowered.neutral.policy.prefix_lists
-    );
-    assert_eq!(
-        re_lowered.neutral.policy.route_policies,
-        lowered.neutral.policy.route_policies
+    assert_eqs!(
+        pl.entries.len() => 2,
+        pl.entries[0].action => AclAction::Permit,
+        pl.entries[0].min_prefix_len => Some(16),
+        pl.entries[0].max_prefix_len => Some(24),
+        pl.entries[1].action => AclAction::Deny,
+        rm_in.statements.len() => 2,
+        rm_in.statements[0].action => RoutePolicyAction::Permit,
+        rm_in.statements[0].match_prefix_lists => strs(&["PL_CORP"]),
+        rm_in.statements[0].set_local_preference => Some(250),
+        rm_in.statements[0].set_metric => Some(40),
+        rm_in.statements[1].action => RoutePolicyAction::Deny,
+        nbr.import_policy.as_deref() => Some("RM_IN"),
+        nbr.export_policy.as_deref() => Some("RM_OUT"),
+        re.neutral.policy.prefix_lists => lowered.neutral.policy.prefix_lists,
+        re.neutral.policy.route_policies => lowered.neutral.policy.route_policies,
     );
 }
 
@@ -169,15 +156,15 @@ end
 "#;
 
     let lowered = lower_raw(Platform::FortinetFortios, raw);
-
     let vpn_if = &lowered.neutral.interfaces["vpn-branch"];
-    assert_eq!(vpn_if.bundle_id(), Some("port1"));
     let tunnel = vpn_if.tunnel.as_deref().expect("tunnel config");
-    assert_eq!(tunnel.source_ip, Some(ip4(198, 51, 100, 1)));
-    assert_eq!(tunnel.destination_ip, Some(ip4(203, 0, 113, 2)));
-    assert_eq!(tunnel.ipsec_profile.as_deref(), Some("aes256-sha256"));
     assert!(tunnel.is_ipsec());
-
+    assert_eqs!(
+        vpn_if.bundle_id() => Some("port1"),
+        tunnel.source_ip => Some(ip4(198, 51, 100, 1)),
+        tunnel.destination_ip => Some(ip4(203, 0, 113, 2)),
+        tunnel.ipsec_profile.as_deref() => Some("aes256-sha256"),
+    );
     assert_render_dump_contains(
         &lowered,
         Platform::FortinetFortios,
@@ -316,39 +303,33 @@ end
 
 #[test]
 fn issue_10592_and_10591_panos_bgp_rules_enable_no_and_top_to_bottom_order() {
-    let cfg = concat!(
-        "set network virtual-router default protocol bgp local-as 65001\n",
-        "set network virtual-router default protocol bgp router-id 192.0.2.1\n",
-        "set network virtual-router default protocol bgp peer-group ISP peer isp1 peer-address ip 198.51.100.1\n",
-        "set network virtual-router default protocol bgp peer-group ISP peer isp1 peer-as 65002\n",
-        // Rule z-first appears BEFORE a-second; alphabetical sort would invert them!
-        "set network virtual-router default protocol bgp policy import rules z-first-deny enable yes\n",
-        "set network virtual-router default protocol bgp policy import rules z-first-deny match address-prefix 10.99.0.0/16 exact yes\n",
-        "set network virtual-router default protocol bgp policy import rules z-first-deny action deny\n",
-        // Disabled rule must be ignored (#10592)
-        "set network virtual-router default protocol bgp policy import rules m-disabled-rule enable no\n",
-        "set network virtual-router default protocol bgp policy import rules m-disabled-rule match address-prefix 10.0.0.0/8 exact no\n",
-        "set network virtual-router default protocol bgp policy import rules m-disabled-rule action deny\n",
-        // Third rule in config order, alphabetically first
-        "set network virtual-router default protocol bgp policy import rules a-second-allow enable yes\n",
-        "set network virtual-router default protocol bgp policy import rules a-second-allow match address-prefix 10.0.0.0/8 exact no\n",
-        "set network virtual-router default protocol bgp policy import rules a-second-allow action allow update local-preference 200\n",
-    );
-
+    let cfg = "\
+set network virtual-router default protocol bgp local-as 65001
+set network virtual-router default protocol bgp router-id 192.0.2.1
+set network virtual-router default protocol bgp peer-group ISP peer isp1 peer-address ip 198.51.100.1
+set network virtual-router default protocol bgp peer-group ISP peer isp1 peer-as 65002
+set network virtual-router default protocol bgp policy import rules z-first-deny enable yes
+set network virtual-router default protocol bgp policy import rules z-first-deny match address-prefix 10.99.0.0/16 exact yes
+set network virtual-router default protocol bgp policy import rules z-first-deny action deny
+set network virtual-router default protocol bgp policy import rules m-disabled-rule enable no
+set network virtual-router default protocol bgp policy import rules m-disabled-rule match address-prefix 10.0.0.0/8 exact no
+set network virtual-router default protocol bgp policy import rules m-disabled-rule action deny
+set network virtual-router default protocol bgp policy import rules a-second-allow enable yes
+set network virtual-router default protocol bgp policy import rules a-second-allow match address-prefix 10.0.0.0/8 exact no
+set network virtual-router default protocol bgp policy import rules a-second-allow action allow update local-preference 200
+";
     let model = parse_palo_alto_config(cfg);
-    assert_eq!(model.routing.bgp_processes.len(), 1);
-    let bgp = &model.routing.bgp_processes[0];
-    assert_eq!(bgp.local_as, 65001);
-
     let policy = &model.policy.route_policies["default-bgp-import"];
-    // Disabled rule excluded (#10592) -> only 2 statements
-    assert_eq!(policy.statements.len(), 2);
-    // Exact top-to-bottom order preserved (#10591): z-first-deny BEFORE a-second-allow
-    assert_eq!(policy.statements[0].name.as_deref(), Some("z-first-deny"));
-    assert_eq!(policy.statements[0].action, RoutePolicyAction::Deny);
-    assert_eq!(policy.statements[1].name.as_deref(), Some("a-second-allow"));
-    assert_eq!(policy.statements[1].action, RoutePolicyAction::Permit);
-    assert_eq!(policy.statements[1].set_local_preference, Some(200));
+    assert_eqs!(
+        model.routing.bgp_processes.len() => 1,
+        bgp0(&model).local_as => 65001,
+        policy.statements.len() => 2,
+        policy.statements[0].name.as_deref() => Some("z-first-deny"),
+        policy.statements[0].action => RoutePolicyAction::Deny,
+        policy.statements[1].name.as_deref() => Some("a-second-allow"),
+        policy.statements[1].action => RoutePolicyAction::Permit,
+        policy.statements[1].set_local_preference => Some(200),
+    );
 }
 
 // [P2 High] #10219: PAN-OS 9+ UUID tokens on security & NAT rule headers
@@ -417,35 +398,25 @@ fn issue_10219_panos_9_uuid_tokens_in_braces_format() {
 
 #[test]
 fn issue_9670_panos_set_static_route_nexthop_ip_address() {
-    let cfg = concat!(
-        "set network virtual-router vr-corp routing-table ip static-route \"Default Route\" destination 0.0.0.0/0\n",
-        "set network virtual-router vr-corp routing-table ip static-route \"Default Route\" nexthop ip-address 198.51.100.254\n",
-        "set network virtual-router vr-corp routing-table ip static-route \"Default Route\" interface ethernet1/1\n",
-        "set network virtual-router vr-corp routing-table ip static-route \"Default Route\" metric 10\n",
-        "set network virtual-router vr-corp routing-table ip static-route blackhole-net destination 192.0.2.0/24\n",
-        "set network virtual-router vr-corp routing-table ip static-route blackhole-net nexthop discard\n",
-    );
-
+    let cfg = "\
+set network virtual-router vr-corp routing-table ip static-route \"Default Route\" destination 0.0.0.0/0
+set network virtual-router vr-corp routing-table ip static-route \"Default Route\" nexthop ip-address 198.51.100.254
+set network virtual-router vr-corp routing-table ip static-route \"Default Route\" interface ethernet1/1
+set network virtual-router vr-corp routing-table ip static-route \"Default Route\" metric 10
+set network virtual-router vr-corp routing-table ip static-route blackhole-net destination 192.0.2.0/24
+set network virtual-router vr-corp routing-table ip static-route blackhole-net nexthop discard
+";
     let model = parse_palo_alto_config(cfg);
-    assert_eq!(model.routing.static_routes.len(), 2);
-    assert_eq!(model.routing.static_routes[0].vrf, "vr-corp");
-    assert_eq!(
-        model.routing.static_routes[0].next_hop,
-        StaticRouteNextHop::InterfaceAndIp {
-            interface: "ethernet1/1".to_string(),
-            address: ip4(198, 51, 100, 254),
-        }
+    let sr = &model.routing.static_routes;
+    let reparsed = parse_palo_alto_config(&emit_palo_alto_set(&model));
+    assert_eqs!(
+        sr.len() => 2,
+        sr[0].vrf => "vr-corp",
+        sr[0].next_hop => nh_iface_ip("ethernet1/1", ip4(198, 51, 100, 254)),
+        sr[0].admin_distance => Some(10),
+        sr[1].next_hop => StaticRouteNextHop::Discard,
+        reparsed.routing.static_routes => model.routing.static_routes,
     );
-    assert_eq!(model.routing.static_routes[0].admin_distance, Some(10));
-    assert_eq!(
-        model.routing.static_routes[1].next_hop,
-        StaticRouteNextHop::Discard
-    );
-
-    // Bidirectional round-trip via emit_palo_alto_set -> parse_palo_alto_config
-    let emitted = emit_palo_alto_set(&model);
-    let reparsed = parse_palo_alto_config(&emitted);
-    assert_eq!(reparsed.routing.static_routes, model.routing.static_routes);
 }
 
 // [P2 High] #8326: PAN-OS adjacent `[ ... ]` list tokenization
@@ -523,31 +494,25 @@ end
 "#;
 
     let lowered = lower_raw(Platform::FortinetFortios, raw);
-
     let sdwan_zone = sec_zone(&lowered.neutral, "virtual-wan-link");
-    assert!(sdwan_zone.interfaces.contains("wan1"));
-    assert!(sdwan_zone.interfaces.contains("wan2"));
-
     let svc = svc_group(&lowered.neutral, "APP_8443");
-    assert_eq!(svc.entries.len(), 2);
-    assert_eq!(svc.entries[0].protocol, IpProtocol::Tcp);
-
-    assert!(
+    assert_all!(
+        sdwan_zone.interfaces.contains("wan1"),
+        sdwan_zone.interfaces.contains("wan2"),
         lowered
             .neutral
             .pbr_policies()
-            .is_some_and(|m| m.contains_key("fortios-pbr"))
-    );
-    assert_eq!(
-        lowered.neutral.interfaces["port1"].pbr_policy(),
-        Some("fortios-pbr")
-    );
-    assert!(
+            .is_some_and(|m| m.contains_key("fortios-pbr")),
         lowered
             .neutral
             .nat_rules()
             .iter()
-            .any(|n| n.name == "central-snat-1")
+            .any(|n| n.name == "central-snat-1"),
+    );
+    assert_eqs!(
+        svc.entries.len() => 2,
+        svc.entries[0].protocol => IpProtocol::Tcp,
+        lowered.neutral.interfaces["port1"].pbr_policy() => Some("fortios-pbr"),
     );
 }
 
@@ -582,21 +547,10 @@ end
 "#;
 
     let lowered = lower_raw(Platform::FortinetFortios, fortios_full);
-    assert_eq!(
-        lowered.neutral.system.hostname.as_deref(),
-        Some("fgt-full-cfg")
-    );
-    // Unset `set ip 0.0.0.0 0.0.0.0` must NOT be added as 0.0.0.0/0
-    assert_eq!(
-        lowered.neutral.interfaces["port2"].ipv4_addresses().len(),
-        0
-    );
-    // `set gateway 0.0.0.0` with `set device "port1"` yields Interface next-hop
-    assert_eq!(
-        lowered.neutral.routing.static_routes[0].next_hop,
-        StaticRouteNextHop::Interface {
-            interface: "port1".to_string()
-        }
+    assert_eqs!(
+        lowered.neutral.system.hostname.as_deref() => Some("fgt-full-cfg"),
+        lowered.neutral.interfaces["port2"].ipv4_addresses().len() => 0,
+        lowered.neutral.routing.static_routes[0].next_hop => nh_iface("port1"),
     );
 
     // PAN-OS merged / pushed-shared-policy evaluation order: pre -> local -> post
@@ -700,65 +654,59 @@ end
 
 #[test]
 fn issue_5371_panos_virtual_wire_transparent_firewall() {
-    let cfg = concat!(
-        "set network interface ethernet ethernet1/1 virtual-wire\n",
-        "set network interface ethernet ethernet1/2 virtual-wire\n",
-        "set network virtual-wire vw-inline interface1 ethernet1/1\n",
-        "set network virtual-wire vw-inline interface2 ethernet1/2\n",
-        "set network virtual-wire vw-inline tag-allowed 100-102\n",
-        "set vsys vsys1 zone VW_TRUST network virtual-wire [ ethernet1/1 ]\n",
-        "set vsys vsys1 zone VW_UNTRUST network virtual-wire [ ethernet1/2 ]\n",
-        "set vsys vsys1 rulebase security rules allow-vw from [ VW_TRUST ] to [ VW_UNTRUST ] action allow\n",
-    );
-
+    let cfg = "\
+set network interface ethernet ethernet1/1 virtual-wire
+set network interface ethernet ethernet1/2 virtual-wire
+set network virtual-wire vw-inline interface1 ethernet1/1
+set network virtual-wire vw-inline interface2 ethernet1/2
+set network virtual-wire vw-inline tag-allowed 100-102
+set vsys vsys1 zone VW_TRUST network virtual-wire [ ethernet1/1 ]
+set vsys vsys1 zone VW_UNTRUST network virtual-wire [ ethernet1/2 ]
+set vsys vsys1 rulebase security rules allow-vw from [ VW_TRUST ] to [ VW_UNTRUST ] action allow
+";
     let model = parse_palo_alto_config(cfg);
-    assert_eq!(
-        model.interfaces["ethernet1/1"].switchport_mode(),
-        Some(SwitchportMode::Trunk)
-    );
     let bridges = &model
         .switching
         .as_deref()
         .expect("switching")
         .transparent_bridges;
-    assert_eq!(bridges.len(), 1);
     let vw = &bridges[0];
-    assert_eq!(vw.name, "vw-inline");
-    assert_eq!(vw.ingress_iface, "ethernet1/1");
-    assert_eq!(vw.egress_iface, "ethernet1/2");
+    assert_eqs!(
+        model.interfaces["ethernet1/1"].switchport_mode() => Some(SwitchportMode::Trunk),
+        bridges.len() => 1,
+        vw.name => "vw-inline",
+        vw.ingress_iface => "ethernet1/1",
+        vw.egress_iface => "ethernet1/2",
+        model.zone_policies().len() => 1,
+    );
     for vlan in [100, 101, 102] {
         assert!(vw.vlan_filter.contains(&vlan));
     }
-
-    assert!(
+    assert_all!(
         sec_zone(&model, "VW_TRUST")
             .interfaces
-            .contains("ethernet1/1")
-    );
-    assert!(
+            .contains("ethernet1/1"),
         sec_zone(&model, "VW_UNTRUST")
             .interfaces
-            .contains("ethernet1/2")
+            .contains("ethernet1/2"),
+        emit_palo_alto_set(&model)
+            .contains("set network virtual-wire vw-inline interface1 ethernet1/1"),
     );
-    assert_eq!(model.zone_policies().len(), 1);
-
-    let emitted = emit_palo_alto_set(&model);
-    assert!(emitted.contains("set network virtual-wire vw-inline interface1 ethernet1/1"));
 }
 
 // [P2 Medium] #4921: PAN-OS hybrid address-group (vsys-local + shared)
 
 #[test]
 fn issue_4921_panos_hybrid_address_group_vsys_local_and_shared() {
-    let cfg = concat!(
-        "set shared address SHARED_HOST ip-netmask 10.10.0.1/32\n",
-        "set shared address OVERRIDE_ME ip-netmask 10.10.0.99/32\n",
-        "set shared address-group SHARED_GRP static [ SHARED_HOST ]\n",
-        "set vsys vsys1 address LOCAL_HOST ip-netmask 10.20.0.1/32\n",
-        "set vsys vsys1 address OVERRIDE_ME ip-netmask 10.20.0.99/32\n",
-        "set vsys vsys1 address-group HYBRID_GRP static [ LOCAL_HOST SHARED_GRP OVERRIDE_ME ]\n",
-        "set vsys vsys1 rulebase security rules allow-hybrid from [ trust ] to [ untrust ] source [ HYBRID_GRP ] destination [ any ] action allow\n",
-    );
+    let cfg = "\
+set shared address SHARED_HOST ip-netmask 10.10.0.1/32
+set shared address OVERRIDE_ME ip-netmask 10.10.0.99/32
+set shared address-group SHARED_GRP static [ SHARED_HOST ]
+set vsys vsys1 address LOCAL_HOST ip-netmask 10.20.0.1/32
+set vsys vsys1 address OVERRIDE_ME ip-netmask 10.20.0.99/32
+set vsys vsys1 address-group HYBRID_GRP static [ LOCAL_HOST SHARED_GRP OVERRIDE_ME ]
+set vsys vsys1 rulebase security rules allow-hybrid from [ trust ] to [ untrust ] source [ HYBRID_GRP ] destination [ any ] action allow
+";
 
     let model = parse_palo_alto_config(cfg);
     assert_eq!(model.zone_policies().len(), 1);

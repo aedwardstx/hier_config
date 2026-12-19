@@ -7,8 +7,8 @@
 //! 3. `emit(lower(emit(model))) == emit(model)` (idempotent second emit)
 
 use crate::common::{
-    assert_full_reversibility, assert_lines_contain_all, assert_zero_residual_and_lossless, ip4,
-    ipv4_acl, ipv6_acl, residual_lines,
+    assert_all, assert_eqs, assert_full_reversibility, assert_lines_contain_all,
+    assert_zero_residual_and_lossless, ip4, ipv4_acl, ipv6_acl, residual_lines, svc,
 };
 use hier_config_core::Platform;
 use hier_config_ir::{AclAction, IpPrefix, IpProtocol, StpMode};
@@ -29,30 +29,20 @@ ipv6 prefix-list V6_PL seq 10 permit 2001:db8::/32 ge 48 le 64
 ipv6 prefix-list V6_PL deny ::/0 le 128
 ";
     let lowered = assert_zero_residual_and_lossless(Platform::AristaEos, cfg);
-
-    let mixed = &lowered.neutral.policy.prefix_lists["MIXED_PL"];
-    assert_eq!(mixed.entries.len(), 3);
-    assert_eq!(mixed.entries[0].sequence, Some(10));
-    assert_eq!(mixed.entries[0].min_prefix_len, Some(24));
-    assert_eq!(mixed.entries[0].max_prefix_len, Some(24));
-    assert_eq!(mixed.entries[1].sequence, None);
-    assert_eq!(mixed.entries[1].action, AclAction::Permit);
-    assert_eq!(mixed.entries[2].sequence, Some(30));
-    assert_eq!(mixed.entries[2].action, AclAction::Deny);
-
-    let block = &lowered.neutral.policy.prefix_lists["BLOCK_PL"];
-    assert_eq!(block.entries.len(), 3);
-    assert_eq!(block.entries[0].min_prefix_len, Some(24));
-    assert_eq!(block.entries[0].max_prefix_len, Some(24));
-    assert_eq!(block.entries[1].sequence, Some(20));
-    assert_eq!(block.entries[2].sequence, None);
-
-    let v6 = &lowered.neutral.policy.prefix_lists["V6_PL"];
-    assert_eq!(v6.entries.len(), 2);
+    let pls = &lowered.neutral.policy.prefix_lists;
+    let (mixed, block, v6) = (&pls["MIXED_PL"], &pls["BLOCK_PL"], &pls["V6_PL"]);
     assert!(matches!(v6.entries[0].prefix, IpPrefix::V6(_)));
-    assert_eq!(v6.entries[0].min_prefix_len, Some(48));
-    assert_eq!(v6.entries[0].max_prefix_len, Some(64));
-    assert_eq!(v6.entries[1].sequence, None);
+    assert_eqs!(
+        mixed.entries.len() => 3; mixed.entries[0].sequence => Some(10);
+        mixed.entries[0].min_prefix_len => Some(24); mixed.entries[0].max_prefix_len => Some(24);
+        mixed.entries[1].sequence => None; mixed.entries[1].action => AclAction::Permit;
+        mixed.entries[2].sequence => Some(30); mixed.entries[2].action => AclAction::Deny;
+        block.entries.len() => 3; block.entries[0].min_prefix_len => Some(24);
+        block.entries[0].max_prefix_len => Some(24); block.entries[1].sequence => Some(20);
+        block.entries[2].sequence => None;
+        v6.entries.len() => 2; v6.entries[0].min_prefix_len => Some(48);
+        v6.entries[0].max_prefix_len => Some(64); v6.entries[1].sequence => None;
+    );
 }
 
 #[test]
@@ -191,27 +181,18 @@ aaa port-access authenticator 1-2 client-limit 2
 aaa port-access authenticator 1 control auto
 ";
     let lowered = assert_zero_residual_and_lossless(Platform::HpProcurve, cfg);
-    assert!(lowered.neutral.vlans().is_some_and(|m| m.contains_key(&10)));
-    assert!(!lowered.neutral.interfaces.contains_key("Vlan10"));
-
-    let role = &lowered
-        .neutral
-        .services
-        .as_deref()
-        .expect("services")
-        .nac_user_roles["CORP_POLICY"];
+    assert_all!(
+        lowered.neutral.vlans().is_some_and(|m| m.contains_key(&10));
+        !lowered.neutral.interfaces.contains_key("Vlan10");
+        lowered.neutral.interfaces["1"].nac_policy().is_some_and(|n| n.dot1x_enabled);
+        lowered.neutral.interfaces["2"].nac_policy().is_some_and(|n| n.dot1x_enabled);
+    );
     assert_eq!(
-        role.policy.as_deref(),
+        svc(&lowered.neutral).nac_user_roles["CORP_POLICY"]
+            .policy
+            .as_deref(),
         Some("10 class ipv4 ALLOW_WEB action permit; 20 class ipv6 DENY_V6 action deny")
     );
-    for port in ["1", "2"] {
-        assert!(
-            lowered.neutral.interfaces[port]
-                .nac_policy()
-                .is_some_and(|n| n.dot1x_enabled),
-            "{port}"
-        );
-    }
 }
 
 #[allow(clippy::cognitive_complexity)]
@@ -238,31 +219,21 @@ vlan 10
  ipv6 access-group \"V6_EDGE\" in
 ";
     let lowered = assert_zero_residual_and_lossless(Platform::HpProcurve, cfg);
-
-    let std_acl = ipv4_acl(&lowered.neutral, "MGMT_HOSTS");
-    assert_eq!(std_acl.lines.len(), 3);
-    assert!(std_acl.lines[0].src_prefix.is_some());
-    assert!(std_acl.lines[2].src_prefix.is_none());
-    assert!(std_acl.lines[2].log);
-
-    let ext_acl = ipv4_acl(&lowered.neutral, "WEB_FILTER");
-    assert_eq!(ext_acl.lines.len(), 3);
-    assert_eq!(ext_acl.lines[0].protocol, IpProtocol::Tcp);
-    assert_eq!(ext_acl.lines[0].src_ports[0].start(), 1024);
-    assert_eq!(ext_acl.lines[0].src_ports[0].end(), 65535);
-    assert_eq!(ext_acl.lines[0].dst_ports[0].start(), 443);
-    assert_eq!(ext_acl.lines[1].dst_ports[0].start(), 53);
-    assert!(ext_acl.lines[2].log);
-
-    let v6_acl = ipv6_acl(&lowered.neutral, "V6_EDGE");
-    assert_eq!(v6_acl.lines.len(), 3);
-    assert_eq!(v6_acl.lines[0].protocol, IpProtocol::Tcp);
-    assert_eq!(v6_acl.lines[0].dst_ports[0].start(), 443);
-    assert_eq!(v6_acl.lines[1].protocol, IpProtocol::Icmpv6);
-    assert!(v6_acl.lines[2].log);
-
-    assert_eq!(
-        lowered.neutral.interfaces["Vlan10"].ingress_ipv6_acl(),
-        Some("V6_EDGE")
+    let (std_acl, ext_acl, v6_acl) = (
+        ipv4_acl(&lowered.neutral, "MGMT_HOSTS"),
+        ipv4_acl(&lowered.neutral, "WEB_FILTER"),
+        ipv6_acl(&lowered.neutral, "V6_EDGE"),
+    );
+    assert_all!(
+        std_acl.lines[0].src_prefix.is_some(); std_acl.lines[2].src_prefix.is_none();
+        std_acl.lines[2].log; ext_acl.lines[2].log; v6_acl.lines[2].log;
+    );
+    assert_eqs!(
+        std_acl.lines.len() => 3; ext_acl.lines.len() => 3; ext_acl.lines[0].protocol => IpProtocol::Tcp;
+        ext_acl.lines[0].src_ports[0].start() => 1024; ext_acl.lines[0].src_ports[0].end() => 65535;
+        ext_acl.lines[0].dst_ports[0].start() => 443; ext_acl.lines[1].dst_ports[0].start() => 53;
+        v6_acl.lines.len() => 3; v6_acl.lines[0].protocol => IpProtocol::Tcp;
+        v6_acl.lines[0].dst_ports[0].start() => 443; v6_acl.lines[1].protocol => IpProtocol::Icmpv6;
+        lowered.neutral.interfaces["Vlan10"].ingress_ipv6_acl() => Some("V6_EDGE");
     );
 }

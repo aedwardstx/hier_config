@@ -2,71 +2,53 @@
 //! bindings across Cisco IOS, Arista EOS, Cisco NX-OS, and Cisco IOS-XR codecs.
 
 use crate::common::{
-    assert_zero_residual, assert_zero_residual_roundtrip, ip4, ipv4_acl, lower_raw, net_group,
-    render_and_relower, svc_group,
+    assert_all, assert_eqs, assert_zero_residual, assert_zero_residual_roundtrip, ip4, ipv4_acl,
+    lower_raw, net_group, render_and_relower, strs, svc_group,
 };
 use hier_config_core::Platform;
 use hier_config_ir::{NatDirection, NatKind};
 use std::net::Ipv4Addr;
 
-fn assert_ios_object_groups(m: &hier_config_ir::NeutralConfig) {
-    let sec = m.security.as_deref().expect("security");
-    assert_eq!(sec.network_object_groups.len(), 2);
-    let internal = net_group(m, "INTERNAL_SUBNETS");
-    assert_eq!(internal.prefixes.len(), 2);
-    assert_eq!(internal.nested_groups, vec!["EXTRA_NETS".to_string()]);
-    assert_eq!(sec.service_object_groups.len(), 2);
-    assert_eq!(svc_group(m, "WEB_SERVICES").entries.len(), 8);
-
-    let acl_line = &ipv4_acl(m, "EDGE_IN").lines[0];
-    assert_eq!(
-        acl_line.service_object_group.as_deref(),
-        Some("WEB_SERVICES")
-    );
-    assert_eq!(
-        acl_line.src_object_group.as_deref(),
-        Some("INTERNAL_SUBNETS")
-    );
-    assert_eq!(acl_line.dst_object_group, None);
-}
-
-fn assert_ios_nat(m: &hier_config_ir::NeutralConfig) {
-    assert_eq!(m.nat_pools().map_or(0, std::collections::BTreeMap::len), 2);
-    assert_eq!(
-        m.nat_pools().unwrap()["PUB_POOL"].start_ip,
-        Ipv4Addr::new(203, 0, 113, 10)
-    );
-    assert_eq!(m.nat_pools().unwrap()["ALT_POOL"].prefix_len, 24);
-    assert_eq!(m.nat_rules().len(), 4);
-    assert_eq!(m.nat_rules()[0].direction, NatDirection::Source);
-    assert_eq!(m.nat_rules()[0].kind, NatKind::Static);
-    assert_eq!(m.nat_rules()[1].direction, NatDirection::Source);
-    assert_eq!(m.nat_rules()[1].kind, NatKind::DynamicPool);
-    assert_eq!(m.nat_rules()[1].vrf.as_deref(), Some("CORP"));
-    assert!(m.nat_rules()[1].overload);
-    assert_eq!(
-        m.nat_rules()[2].interface.as_deref(),
-        Some("GigabitEthernet0/1")
-    );
-    assert_eq!(m.nat_rules()[3].direction, NatDirection::Destination);
-}
-
-fn assert_ios_pbr(m: &hier_config_ir::NeutralConfig) {
-    assert_eq!(
-        m.interfaces["GigabitEthernet0/0"].pbr_policy(),
-        Some("PBR_STEER")
-    );
-    let pbr = &m.pbr_policies().unwrap()["PBR_STEER"];
-    assert_eq!(pbr.entries.len(), 3);
-    assert_eq!(pbr.entries[0].set_next_hop, Some(ip4(198, 51, 100, 2)));
-    assert_eq!(pbr.entries[1].set_next_vrf.as_deref(), Some("ALT_VRF"));
-    assert!(pbr.entries[2].drop);
-}
-
 fn assert_ios_policy_fwd_fields(m: &hier_config_ir::NeutralConfig) {
-    assert_ios_object_groups(m);
-    assert_ios_nat(m);
-    assert_ios_pbr(m);
+    assert_ios_obj_groups_and_acl(m);
+    assert_ios_nat_and_pbr(m);
+}
+
+fn assert_ios_obj_groups_and_acl(m: &hier_config_ir::NeutralConfig) {
+    let sec = m.security.as_deref().expect("security");
+    let internal = net_group(m, "INTERNAL_SUBNETS");
+    let acl_line = &ipv4_acl(m, "EDGE_IN").lines[0];
+    assert_eqs!(
+        sec.network_object_groups.len() => 2; internal.prefixes.len() => 2;
+        internal.nested_groups => strs(&["EXTRA_NETS"]);
+        sec.service_object_groups.len() => 2; svc_group(m, "WEB_SERVICES").entries.len() => 8;
+        acl_line.service_object_group.as_deref() => Some("WEB_SERVICES");
+        acl_line.src_object_group.as_deref() => Some("INTERNAL_SUBNETS");
+        acl_line.dst_object_group => None;
+    );
+}
+
+fn assert_ios_nat_and_pbr(m: &hier_config_ir::NeutralConfig) {
+    let (pools, rules, pbr) = (
+        m.nat_pools().unwrap(),
+        m.nat_rules(),
+        &m.pbr_policies().unwrap()["PBR_STEER"],
+    );
+    assert_all!(rules[1].overload; pbr.entries[2].drop);
+    assert_eqs!(
+        (pools.len(), pools["PUB_POOL"].start_ip, pools["ALT_POOL"].prefix_len)
+            => (2, Ipv4Addr::new(203, 0, 113, 10), 24);
+        rules.len() => 4;
+        (rules[0].direction, rules[0].kind) => (NatDirection::Source, NatKind::Static);
+        (rules[1].direction, rules[1].kind, rules[1].vrf.as_deref())
+            => (NatDirection::Source, NatKind::DynamicPool, Some("CORP"));
+        (rules[2].interface.as_deref(), rules[3].direction)
+            => (Some("GigabitEthernet0/1"), NatDirection::Destination);
+        (m.interfaces["GigabitEthernet0/0"].pbr_policy(), pbr.entries.len())
+            => (Some("PBR_STEER"), 3);
+        (pbr.entries[0].set_next_hop, pbr.entries[1].set_next_vrf.as_deref())
+            => (Some(ip4(198, 51, 100, 2)), Some("ALT_VRF"));
+    );
 }
 
 #[allow(clippy::too_many_lines)]
@@ -132,15 +114,11 @@ interface GigabitEthernet0/1
         a.security.as_deref().unwrap(),
         b.security.as_deref().unwrap(),
     );
-    assert_eq!(sa.network_object_groups, sb.network_object_groups);
-    assert_eq!(sa.service_object_groups, sb.service_object_groups);
-    assert_eq!(a.ipv4_acls(), b.ipv4_acls());
-    assert_eq!(a.nat_pools(), b.nat_pools());
-    assert_eq!(a.nat_rules(), b.nat_rules());
-    assert_eq!(a.pbr_policies(), b.pbr_policies());
-    assert_eq!(
-        a.interfaces["GigabitEthernet0/0"].pbr_policy(),
-        b.interfaces["GigabitEthernet0/0"].pbr_policy()
+    assert_eqs!(
+        sa.network_object_groups => sb.network_object_groups; sa.service_object_groups => sb.service_object_groups;
+        a.ipv4_acls() => b.ipv4_acls(); a.nat_pools() => b.nat_pools();
+        a.nat_rules() => b.nat_rules(); a.pbr_policies() => b.pbr_policies();
+        a.interfaces["GigabitEthernet0/0"].pbr_policy() => b.interfaces["GigabitEthernet0/0"].pbr_policy();
     );
 }
 
