@@ -1,27 +1,12 @@
 //! Multi-vendor lossless round-trip integration tests for IP, BGP (`MBGP` / `NG-MVPN`),
 //! MPLS (`mLDP` / `BIER`), and `EVPN SMET` multicast codecs.
 
-use crate::common::{
-    assert_all, assert_eqs, assert_zero_residual, ip4, lower_raw, render_and_relower,
-};
+use crate::common::{assert_all, assert_eqs, assert_zero_residual_roundtrip, ip4};
 use hier_config_codecs::{lower_tree_with_opts, multicast_codecs};
 use hier_config_core::{Platform, Tree};
 use hier_config_ir::{
-    BitStringLength, DEFAULT_VRF, LoweringOptions, MvpnSignalingMode, NeutralDeviceConfig, PimMode,
-    PmsiTunnelSpec,
+    BitStringLength, DEFAULT_VRF, LoweringOptions, MvpnSignalingMode, PimMode, PmsiTunnelSpec,
 };
-
-fn assert_zero_residual_roundtrip(platform: Platform, config: &str) -> NeutralDeviceConfig {
-    let ndc = lower_raw(platform, config);
-    assert_zero_residual(&ndc, &format!("{platform:?}"));
-    let (_, re_lowered) = render_and_relower(&ndc, platform);
-    assert_eq!(
-        ndc.neutral.multicast(),
-        re_lowered.neutral.multicast(),
-        "{platform:?}"
-    );
-    ndc
-}
 
 #[test]
 #[allow(clippy::cognitive_complexity)]

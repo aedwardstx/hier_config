@@ -1270,15 +1270,16 @@ ip sla responder
     assert_all!(
         tun_flags.contains("tunnel path-mtu-discovery"),
         tun_flags.contains("ntp disable"),
-        ext_data
-            .features
-            .contains("cmd:ip bgp-community new-format"),
-        ext_data.stanzas.contains_key("ip sla 1"),
-        ext_data
-            .features
-            .contains("cmd:ip sla schedule 1 life forever start-time now"),
-        ext_data.features.contains("cmd:ip sla 100"),
-        ext_data.features.contains("cmd:ip sla responder"),
+    );
+    assert_has_stanzas(&lowered, &["ip sla 1"]);
+    assert_has_features(
+        &lowered,
+        &[
+            "cmd:ip bgp-community new-format",
+            "cmd:ip sla schedule 1 life forever start-time now",
+            "cmd:ip sla 100",
+            "cmd:ip sla responder",
+        ],
     );
     assert_render_lines_contain(
         &lowered,
@@ -1370,11 +1371,9 @@ tacacs server TAC_V6
  key SYNTH_PLAIN_KEY
 ";
     let lowered = assert_zero_residual_and_lossless(Platform::CiscoIos, raw);
-    let ext_data = lowered.vendor_ext.as_ref().expect("vendor_ext").data();
-    assert!(
-        ext_data
-            .features
-            .contains("cmd:ip tacacs source-interface GigabitEthernet0 vrf MGMT")
+    assert_has_features(
+        &lowered,
+        &["cmd:ip tacacs source-interface GigabitEthernet0 vrf MGMT"],
     );
 
     let m = mgmt(&lowered.neutral);
@@ -1630,7 +1629,7 @@ call-home
 }
 
 #[test]
-#[allow(clippy::too_many_lines)]
+#[allow(clippy::too_many_lines, clippy::cognitive_complexity)]
 fn explicit_nine_families_lossless_roundtrip_zero_residual() {
     // Arista EOS: all 9 explicit families combined in one synthetic config.
     let eos_raw = "\
@@ -1673,9 +1672,6 @@ router pim sparse-mode
 ";
     let eos = assert_zero_residual_and_lossless(Platform::AristaEos, eos_raw);
     let mlag = eos.neutral.mlag().expect("mlag");
-    assert_eq!(mlag.domain_id, "MLAG_CORE");
-    assert_eq!(mlag.peer_link.as_deref(), Some("Port-Channel1000"));
-    assert!(mlag.reload_delay_lacp_standby);
     let vlans = eos.neutral.vlans().expect("vlans");
     for vid in [10u16, 11, 12, 30] {
         assert!(vlans.contains_key(&vid), "missing expanded vlan {vid}");
@@ -1686,34 +1682,36 @@ router pim sparse-mode
         .iter()
         .find(|e| e.destination == "198.51.100.63")
         .expect("sflow exporter");
-    assert_eq!(sflow.port, Some(6343));
-    assert_eq!(sflow.vrf.as_deref(), Some("management"));
-    assert_eq!(sflow.sampling_rate, Some(16384));
-    assert_eq!(sflow.source_iface.as_deref(), Some("Management1"));
-    assert_eq!(
-        eos.neutral.interfaces["Ethernet1"]
-            .services
-            .as_deref()
-            .and_then(|s| s.sflow_enabled),
-        Some(true)
-    );
-    assert_eq!(eos.neutral.vrfs["management"].ipv4_routing, Some(false));
     let cl = eos
         .neutral
         .policy
         .community_lists
         .get("MY_REGEXP_COMM")
         .expect("regexp community-list");
-    assert!(cl.expanded);
-    assert_eq!(cl.entries[0].communities, vec!["64[7-8].*:[0-9][0-9]6"]);
-    assert!(
+    assert_all!(
+        mlag.reload_delay_lacp_standby,
+        cl.expanded,
         eos.neutral
             .routing
             .static_routes
             .iter()
-            .any(|r| r.vrf == "management")
+            .any(|r| r.vrf == "management"),
+        eos.neutral.multicast().expect("multicast").vrfs["default"].enabled,
     );
-    assert!(eos.neutral.multicast().expect("multicast").vrfs["default"].enabled);
+    assert_eqs!(
+        mlag.domain_id => "MLAG_CORE",
+        mlag.peer_link.as_deref() => Some("Port-Channel1000"),
+        sflow.port => Some(6343),
+        sflow.vrf.as_deref() => Some("management"),
+        sflow.sampling_rate => Some(16384),
+        sflow.source_iface.as_deref() => Some("Management1"),
+        eos.neutral.interfaces["Ethernet1"]
+            .services
+            .as_deref()
+            .and_then(|s| s.sflow_enabled) => Some(true),
+        eos.neutral.vrfs["management"].ipv4_routing => Some(false),
+        cl.entries[0].communities => vec!["64[7-8].*:[0-9][0-9]6"],
+    );
 
     // Cisco IOS: VLAN ranges, `no ip routing`, `ip community-list regexp`,
     // `ip route vrf ...` with quoted multi-word `name`, and `ntp local-interface`.
@@ -1970,50 +1968,41 @@ line console
     // Ring 1: VRF-scoped PIM SSM ranges lowered into MulticastConfig.
     let mcast = m.multicast().expect("multicast config");
     let ecore = mcast.vrfs.get("ECORE").expect("ECORE multicast vrf");
-    assert!(ecore.ssm_enabled);
-    assert_eq!(
-        ecore.ssm_ranges_v4,
-        vec![
+    let edev = mcast.vrfs.get("EDEV").expect("EDEV multicast vrf");
+    // Ring 1b: NX-OS `line vty` / `line console` lowered into ManagementConfig.access.
+    let acc = &mgmt(m).access;
+    let con = acc.console.as_ref().expect("console line");
+    assert_all!(ecore.ssm_enabled, edev.ssm_enabled);
+    assert_eqs!(
+        ecore.ssm_ranges_v4 => vec![
             "232.0.0.0/8"
                 .parse::<hier_config_ir::Ipv4Prefix>()
                 .expect("valid v4 prefix")
-        ]
+        ],
+        edev.ssm_policy_acl.as_deref() => Some("none"),
+        acc.vty_lines.len() => 1,
+        acc.vty_lines[0].name => "vty",
+        acc.vty_lines[0].acl_in_v4.as_deref() => Some("98"),
+        acc.vty_lines[0].exec_timeout_secs => Some(900),
+        con.name => "console",
+        con.exec_timeout_secs => Some(600),
     );
-    let edev = mcast.vrfs.get("EDEV").expect("EDEV multicast vrf");
-    assert!(edev.ssm_enabled);
-    assert_eq!(edev.ssm_policy_acl.as_deref(), Some("none"));
-
-    // Ring 1b: NX-OS `line vty` / `line console` lowered into ManagementConfig.access.
-    let acc = &mgmt(m).access;
-    assert_eq!(acc.vty_lines.len(), 1);
-    assert_eq!(acc.vty_lines[0].name, "vty");
-    assert_eq!(acc.vty_lines[0].acl_in_v4.as_deref(), Some("98"));
-    assert_eq!(acc.vty_lines[0].exec_timeout_secs, Some(900));
-    let con = acc.console.as_ref().expect("console line");
-    assert_eq!(con.name, "console");
-    assert_eq!(con.exec_timeout_secs, Some(600));
 
     // Ring 2: Global PIM knobs, ipv6 dhcp relay, and outbound line access-class.
-    let ext = lowered
-        .vendor_ext
-        .as_deref()
-        .expect("vendor_ext populated")
-        .data();
-    for cmd in [
-        "cmd:ip pim log-neighbor-changes",
-        "cmd:ip pim bsr forward listen",
-        "cmd:ip pim pre-build-spt",
-        "cmd:ipv6 dhcp relay",
-    ] {
-        assert!(
-            ext.features.contains(cmd),
-            "missing vendor_ext feature {cmd:?}"
-        );
-    }
+    assert_has_features(
+        &lowered,
+        &[
+            "cmd:ip pim log-neighbor-changes",
+            "cmd:ip pim bsr forward listen",
+            "cmd:ip pim pre-build-spt",
+            "cmd:ipv6 dhcp relay",
+        ],
+    );
     assert_has_stanzas(&lowered, &["line vty"]);
 }
 
 #[test]
+#[allow(clippy::too_many_lines, clippy::cognitive_complexity)]
 fn fortios_sdwan_firewall_ipsec_bgp_aaa_and_ring2_zero_residual_roundtrip() {
     let raw = "\
 config system global
@@ -2209,30 +2198,26 @@ end
         grp.password.is_some(),
     );
     let pl = &lowered.neutral.policy.prefix_lists["PL-BRANCH"];
-    assert_eq!(pl.entries.len(), 1);
-    assert_eq!(pl.entries[0].min_prefix_len, None);
-    assert_eq!(pl.entries[0].max_prefix_len, None);
-
-    // Ring 1b: Admin, local user, TACACS+, RADIUS with SecretValue.
     let aaa = &mgmt(&lowered.neutral).aaa;
-    assert_eq!(
-        aaa.local_users["netops"].role.as_deref(),
-        Some("super_admin")
-    );
-    assert!(aaa.local_users["netops"].secret.is_some());
-    assert_eq!(
-        aaa.local_users["ops-local"].password_kind.as_deref(),
-        Some("user-local")
-    );
-    assert!(aaa.local_users["ops-local"].secret.is_some());
     let tacacs = &aaa.server_groups["TACACS-CORP"];
-    assert_eq!(tacacs.servers.len(), 1);
-    assert_eq!(tacacs.servers[0].host, "192.0.2.10");
-    assert!(tacacs.servers[0].key.is_some());
     let radius = &aaa.server_groups["RADIUS-CORP"];
-    assert_eq!(radius.servers.len(), 1);
-    assert_eq!(radius.servers[0].host, "192.0.2.11");
-    assert!(radius.servers[0].key.is_some());
+    assert_all!(
+        aaa.local_users["netops"].secret.is_some(),
+        aaa.local_users["ops-local"].secret.is_some(),
+        tacacs.servers[0].key.is_some(),
+        radius.servers[0].key.is_some(),
+    );
+    assert_eqs!(
+        pl.entries.len() => 1,
+        pl.entries[0].min_prefix_len => None,
+        pl.entries[0].max_prefix_len => None,
+        aaa.local_users["netops"].role.as_deref() => Some("super_admin"),
+        aaa.local_users["ops-local"].password_kind.as_deref() => Some("user-local"),
+        tacacs.servers.len() => 1,
+        tacacs.servers[0].host => "192.0.2.10",
+        radius.servers.len() => 1,
+        radius.servers[0].host => "192.0.2.11",
+    );
 
     // Ring 2: ISDB, NPU, UTM profiles, empty replacemsg, and unconsumed vendor metadata;
     // ZERO secrets in Ring 2.
@@ -2249,24 +2234,17 @@ end
             "config system replacemsg http \"url-block\"",
         ],
     );
-    let ext = lowered
-        .vendor_ext
-        .as_deref()
-        .expect("vendor_ext populated")
-        .data();
-    for (hdr, lines) in &ext.stanzas {
-        for line in std::iter::once(hdr).chain(lines.iter()) {
-            assert!(
-                !line.contains(" ENC ")
-                    && !line.contains("syntheticAdminHash")
-                    && !line.contains("syntheticLocalUserHash")
-                    && !line.contains("syntheticTacacsKey")
-                    && !line.contains("syntheticRadiusSecret")
-                    && !line.contains("syntheticBgpGroupSecret"),
-                "secret leaked into Ring 2 stanza {hdr:?}: {line:?}"
-            );
-        }
-    }
+    assert_no_secret_in_ext(
+        &lowered,
+        &[
+            " ENC ",
+            "syntheticAdminHash",
+            "syntheticLocalUserHash",
+            "syntheticTacacsKey",
+            "syntheticRadiusSecret",
+            "syntheticBgpGroupSecret",
+        ],
+    );
 }
 
 #[test]
@@ -2305,29 +2283,55 @@ end
         !lowered.residual.is_empty(),
         "unmodeled secret-bearing FortiOS lines must stay in Ring 3 residual"
     );
-    if let Some(ext) = lowered.vendor_ext.as_deref() {
-        let data = ext.data();
-        for (hdr, lines) in &data.stanzas {
-            for line in std::iter::once(hdr).chain(lines.iter()) {
-                assert!(
-                    !line.contains(" ENC ")
-                        && !line.contains("PRIVATE KEY")
-                        && !line.contains("syntheticHaSecret")
-                        && !line.contains("syntheticCertPass")
-                        && !line.contains("syntheticSshPass")
-                        && !line.contains("syntheticSshPrivKey")
-                        && !line.contains("syntheticPsk"),
-                    "secret leaked into Ring 2 stanza {hdr:?}: {line:?}"
-                );
-            }
-        }
-    }
+    assert_no_secret_in_ext(
+        &lowered,
+        &[
+            " ENC ",
+            "PRIVATE KEY",
+            "syntheticHaSecret",
+            "syntheticCertPass",
+            "syntheticSshPass",
+            "syntheticSshPrivKey",
+            "syntheticPsk",
+        ],
+    );
     // Strict render round-trips cleanly even with Ring 3 secret residuals.
     let (rendered_tree, re) =
         crate::common::render_and_relower(&lowered, Platform::FortinetFortios);
     assert_eq!(lowered.neutral, re.neutral);
     assert_eq!(lowered.vendor_ext, re.vendor_ext);
     assert!(!rendered_tree.is_empty());
+}
+
+fn assert_has_features(ir: &hier_config_ir::NeutralDeviceConfig, cmds: &[&str]) {
+    let features = &ir
+        .vendor_ext
+        .as_deref()
+        .expect("vendor_ext populated")
+        .data()
+        .features;
+    for &cmd in cmds {
+        assert!(features.contains(cmd), "missing vendor_ext feature {cmd:?}");
+    }
+}
+
+fn assert_bgp_wait(
+    cfg: &hier_config_ir::NeutralDeviceConfig,
+    vrf: &str,
+    wait_conv: bool,
+    wait_install: bool,
+    delay: Option<u32>,
+) {
+    let proc = cfg
+        .neutral
+        .routing
+        .bgp_processes
+        .iter()
+        .find(|p| p.vrf == vrf)
+        .unwrap_or_else(|| panic!("missing BGP process for VRF {vrf}"));
+    assert_eq!(proc.update_wait_for_convergence, wait_conv, "vrf {vrf}");
+    assert_eq!(proc.update_wait_install, wait_install, "vrf {vrf}");
+    assert_eq!(proc.update_delay_seconds, delay, "vrf {vrf}");
 }
 
 #[test]
@@ -2353,26 +2357,8 @@ router bgp 64700
         "EOS BGP wait knobs must lower purely into Ring 1, got vendor_ext: {:?}",
         eos.vendor_ext
     );
-    let eos_default = eos
-        .neutral
-        .routing
-        .bgp_processes
-        .iter()
-        .find(|p| p.vrf == "default")
-        .expect("EOS default BGP process");
-    assert!(eos_default.update_wait_for_convergence);
-    assert!(eos_default.update_wait_install);
-    assert_eq!(eos_default.update_delay_seconds, None);
-
-    let eos_vrf = eos
-        .neutral
-        .routing
-        .bgp_processes
-        .iter()
-        .find(|p| p.vrf == "TENANT")
-        .expect("EOS TENANT BGP process");
-    assert!(eos_vrf.update_wait_for_convergence);
-    assert!(eos_vrf.update_wait_install);
+    assert_bgp_wait(&eos, "default", true, true, None);
+    assert_bgp_wait(&eos, "TENANT", true, true, None);
 
     // 2. Cisco IOS-XR: process-level `update wait-install`, `update wait-for-convergence`,
     //    `bgp update-delay <seconds>`, plus AF-level `update wait-install` & per-VRF.
@@ -2397,26 +2383,8 @@ router bgp 64700
    remote-as 64702
 ";
     let xr = assert_zero_residual_and_lossless(Platform::CiscoXr, xr_raw);
-    let xr_default = xr
-        .neutral
-        .routing
-        .bgp_processes
-        .iter()
-        .find(|p| p.vrf == "default")
-        .expect("XR default BGP process");
-    assert!(xr_default.update_wait_for_convergence);
-    assert!(xr_default.update_wait_install);
-    assert_eq!(xr_default.update_delay_seconds, Some(120));
-
-    let xr_vrf = xr
-        .neutral
-        .routing
-        .bgp_processes
-        .iter()
-        .find(|p| p.vrf == "TENANT")
-        .expect("XR TENANT BGP process");
-    assert!(!xr_vrf.update_wait_for_convergence);
-    assert!(xr_vrf.update_wait_install);
+    assert_bgp_wait(&xr, "default", true, true, Some(120));
+    assert_bgp_wait(&xr, "TENANT", false, true, None);
 
     // Also verify XR AF-only `update wait-install` (under ipv4 unicast) lowers with zero residual.
     let xr_af_raw = "\
@@ -2427,74 +2395,26 @@ router bgp 64700
   update wait-install
 ";
     let xr_af = assert_zero_residual_and_lossless(Platform::CiscoXr, xr_af_raw);
-    let xr_af_bgp = &xr_af.neutral.routing.bgp_processes[0];
-    assert!(xr_af_bgp.update_wait_install);
-    assert!(!xr_af_bgp.update_wait_for_convergence);
+    assert_bgp_wait(&xr_af, "default", false, true, None);
 
     // 3. Cross-vendor translation: EOS -> IOS-XR and IOS-XR -> EOS preserve Ring 1 wait knobs.
-    let eos_to_xr_text = render_config(&eos, Platform::CiscoXr, RenderMode::Strict)
-        .tree
-        .dump_simple(false)
-        .join("\n");
-    assert!(
-        eos_to_xr_text.contains("update wait-for-convergence"),
-        "EOS->XR missing update wait-for-convergence:\n{eos_to_xr_text}"
-    );
-    assert!(
-        eos_to_xr_text.contains("update wait-install"),
-        "EOS->XR missing update wait-install:\n{eos_to_xr_text}"
-    );
-    let relowered_xr = lower_raw(Platform::CiscoXr, &eos_to_xr_text);
-    assert!(relowered_xr.residual.is_empty());
-    let relowered_xr_def = relowered_xr
-        .neutral
-        .routing
-        .bgp_processes
-        .iter()
-        .find(|p| p.vrf == "default")
-        .expect("relowered XR default");
-    assert!(relowered_xr_def.update_wait_for_convergence);
-    assert!(relowered_xr_def.update_wait_install);
-    let relowered_xr_vrf = relowered_xr
-        .neutral
-        .routing
-        .bgp_processes
-        .iter()
-        .find(|p| p.vrf == "TENANT")
-        .expect("relowered XR TENANT");
-    assert!(relowered_xr_vrf.update_wait_for_convergence);
-    assert!(relowered_xr_vrf.update_wait_install);
-
-    let xr_to_eos_text = render_config(&xr, Platform::AristaEos, RenderMode::Strict)
-        .tree
-        .dump_simple(false)
-        .join("\n");
-    assert!(
-        xr_to_eos_text.contains("update wait-for-convergence"),
-        "XR->EOS missing update wait-for-convergence:\n{xr_to_eos_text}"
-    );
-    assert!(
-        xr_to_eos_text.contains("update wait-install"),
-        "XR->EOS missing update wait-install:\n{xr_to_eos_text}"
-    );
-    let relowered_eos = lower_raw(Platform::AristaEos, &xr_to_eos_text);
-    assert!(relowered_eos.residual.is_empty());
-    let relowered_eos_def = relowered_eos
-        .neutral
-        .routing
-        .bgp_processes
-        .iter()
-        .find(|p| p.vrf == "default")
-        .expect("relowered EOS default");
-    assert!(relowered_eos_def.update_wait_for_convergence);
-    assert!(relowered_eos_def.update_wait_install);
-    let relowered_eos_vrf = relowered_eos
-        .neutral
-        .routing
-        .bgp_processes
-        .iter()
-        .find(|p| p.vrf == "TENANT")
-        .expect("relowered EOS TENANT");
-    assert!(!relowered_eos_vrf.update_wait_for_convergence);
-    assert!(relowered_eos_vrf.update_wait_install);
+    for (src, target, tenant_conv) in [
+        (&eos, Platform::CiscoXr, true),
+        (&xr, Platform::AristaEos, false),
+    ] {
+        let text = render_config(src, target, RenderMode::Strict)
+            .tree
+            .dump_simple(false)
+            .join("\n");
+        for needle in ["update wait-for-convergence", "update wait-install"] {
+            assert!(
+                text.contains(needle),
+                "translation to {target:?} missing {needle}:\n{text}"
+            );
+        }
+        let relowered = lower_raw(target, &text);
+        assert!(relowered.residual.is_empty());
+        assert_bgp_wait(&relowered, "default", true, true, None);
+        assert_bgp_wait(&relowered, "TENANT", tenant_conv, true, None);
+    }
 }
