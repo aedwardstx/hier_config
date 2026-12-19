@@ -5,245 +5,25 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, Ipv4Addr};
 
 use crate::cloud_common::{
-    acl_any, acl_rule, add_p2p_iface as add_azure_p2p_iface,
-    add_p2p_iface_with_plen as add_azure_p2p_iface_with_plen, flush_l1_edges, insert_ipv4_acl,
-    nh_v4, parse_cloud_proto, parse_port_range_token, push_l1_edge,
-    push_unique_static_route as push_unique_azure_route, register_cloud_device, static_route_v4,
-    static_route_v4_ip,
+    CloudLbSpec, EbgpPeerSpec, acl_any, acl_rule, add_ebgp_peer_iface,
+    add_p2p_iface as add_azure_p2p_iface, attach_host_endpoint, bgp_neighbor, build_cloud_lb_pair,
+    cloud_models, define_cloud_json_loaders, exchange_peering_prefixes, flush_l1_edges,
+    insert_ipv4_acl, insert_lb_pair, link_p2p_devices, link_peered_vpcs, new_cloud_router, nh_v4,
+    parse_cloud_proto, parse_lb_proto_num, parse_opt_v4_prefix, parse_port_range_token,
+    push_default_route_v4, push_l1_edge, push_route_v4,
+    push_unique_static_route as push_unique_azure_route, register_cloud_device,
+    upsert_default_bgp_neighbor,
 };
-use hier_config_ir::load_balancer::{
-    LbAlgorithm, LoadBalancerPool, PoolMember, SnatMode, VirtualServer,
-};
+use hier_config_ir::load_balancer::SnatMode;
 use hier_config_ir::policy_fwd::{PbrEntry, PbrPolicy};
-use hier_config_ir::primitives::{IpPrefix, IpProtocol, Ipv4Prefix, PortRange};
-use hier_config_ir::routing::{BgpNeighbor, BgpProcess};
+use hier_config_ir::primitives::{IpPrefix, Ipv4Prefix};
+use hier_config_ir::routing::BgpProcess;
 use hier_config_ir::schema::{
     AclAction, AclLine, DEFAULT_VRF, IpAccessList, NeutralConfig, NeutralInterface,
     StaticRouteNextHop,
 };
-use hier_config_topology::{HostEndpoint, Layer1Edge, NetworkSnapshot, NodeInterface};
+use hier_config_topology::{Layer1Edge, NetworkSnapshot};
 use serde::{Deserialize, Serialize};
-
-/// Top-level Azure JSON snapshot.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct AzureSnapshot {
-    /// Virtual Networks (`VNets`).
-    #[serde(default)]
-    pub vnets: Vec<AzureVnet>,
-    /// Network Security Groups (NSGs).
-    #[serde(default)]
-    pub nsgs: Vec<AzureNsg>,
-    /// User-Defined Route Tables (UDRs).
-    #[serde(default)]
-    pub route_tables: Vec<AzureRouteTable>,
-    /// Top-level `VNet` Peerings (in addition to any inline `vnet.peerings`).
-    #[serde(default)]
-    pub vnet_peerings: Vec<AzureVnetPeering>,
-    /// Azure Firewalls deployed as routed NVA nodes.
-    #[serde(default)]
-    pub firewalls: Vec<AzureFirewall>,
-    /// Azure Application Gateways (L7/L4 load balancers).
-    #[serde(default)]
-    pub application_gateways: Vec<AzureApplicationGateway>,
-    /// Azure `ExpressRoute` circuits / Virtual Network Gateways.
-    #[serde(default)]
-    pub express_route_circuits: Vec<AzureExpressRouteCircuit>,
-    /// Virtual Machine endpoints.
-    #[serde(default)]
-    pub vms: Vec<AzureVm>,
-}
-
-/// Azure Virtual Network (`VNet`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct AzureVnet {
-    /// `VNet` name or resource ID.
-    pub name: String,
-    /// Address prefixes (CIDRs).
-    #[serde(default)]
-    pub address_prefixes: Vec<String>,
-    /// Subnets inside this `VNet`.
-    #[serde(default)]
-    pub subnets: Vec<AzureSubnet>,
-    /// Optional inline `VNet` peerings.
-    #[serde(default)]
-    pub peerings: Vec<AzureVnetPeering>,
-}
-
-/// Azure Subnet inside an [`AzureVnet`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct AzureSubnet {
-    /// Subnet name.
-    pub name: String,
-    /// Subnet IPv4 CIDR prefix.
-    pub address_prefix: String,
-    /// Optional attached NSG name.
-    #[serde(default)]
-    pub nsg_name: Option<String>,
-    /// Optional attached UDR Route Table name.
-    #[serde(default)]
-    pub route_table_name: Option<String>,
-}
-
-/// Single security rule inside an [`AzureNsg`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct AzureNsgRule {
-    /// Rule name.
-    pub name: String,
-    /// Priority (100..=4096; lower evaluated first).
-    pub priority: u32,
-    /// `"Inbound"` or `"Outbound"`.
-    pub direction: String,
-    /// `"Allow"` or `"Deny"`.
-    pub access: String,
-    /// `"Tcp"`, `"Udp"`, `"Icmp"`, or `"*"`.
-    pub protocol: String,
-    /// Source CIDR or `"*"`.
-    pub source_address_prefix: String,
-    /// Destination CIDR or `"*"`.
-    pub destination_address_prefix: String,
-    /// Destination port (e.g. `"443"`, `"8000-8080"`, `"*"`).
-    pub destination_port_range: String,
-}
-
-/// Azure Network Security Group (NSG).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct AzureNsg {
-    /// NSG name.
-    pub name: String,
-    /// Ordered security rules.
-    #[serde(default)]
-    pub security_rules: Vec<AzureNsgRule>,
-}
-
-/// Single User-Defined Route (UDR) entry.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct AzureRoute {
-    /// Destination CIDR prefix.
-    pub address_prefix: String,
-    /// `"VirtualAppliance"`, `"Internet"`, `"None"`, or `"VnetLocal"`.
-    pub next_hop_type: String,
-    /// Optional NVA next-hop IPv4 address.
-    #[serde(default)]
-    pub next_hop_ip_address: Option<String>,
-}
-
-/// Azure UDR Route Table.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct AzureRouteTable {
-    /// Route Table name.
-    pub name: String,
-    /// UDR entries.
-    #[serde(default)]
-    pub routes: Vec<AzureRoute>,
-}
-
-/// Azure Virtual Machine endpoint.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct AzureVm {
-    /// VM name.
-    pub name: String,
-    /// Hosting `VNet` name.
-    pub vnet_name: String,
-    /// Hosting Subnet name.
-    pub subnet_name: String,
-    /// Private IPv4 address.
-    pub private_ip: String,
-}
-
-/// Azure `VNet` Peering connection.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct AzureVnetPeering {
-    /// Peering name.
-    pub name: String,
-    /// Local `VNet` name (optional when nested inside [`AzureVnet::peerings`]).
-    #[serde(default)]
-    pub local_vnet_name: String,
-    /// Remote `VNet` name.
-    pub remote_vnet_name: String,
-    /// Allow forwarded traffic from outside the remote `VNet`.
-    #[serde(default)]
-    pub allow_forwarded_traffic: bool,
-    /// Allow remote `VNet` to transit through this `VNet`'s gateway.
-    #[serde(default)]
-    pub allow_gateway_transit: bool,
-    /// Use the remote `VNet`'s gateway for transit.
-    #[serde(default)]
-    pub use_remote_gateways: bool,
-    /// Optional peering state (`"Connected"`, `"Disconnected"`, `"Initiated"`).
-    #[serde(default)]
-    pub peering_state: Option<String>,
-}
-
-/// Single policy rule inside an [`AzureFirewall`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct AzureFirewallRule {
-    /// Rule name.
-    pub name: String,
-    /// Priority (lower evaluated first).
-    pub priority: u32,
-    /// `"Allow"` or `"Deny"`.
-    pub action: String,
-    /// `"Tcp"`, `"Udp"`, `"Icmp"`, `"Any"`, or `"*"`.
-    pub protocol: String,
-    /// Source IPv4 CIDRs or `"*"`.
-    #[serde(default)]
-    pub source_addresses: Vec<String>,
-    /// Destination IPv4 CIDRs or `"*"`.
-    #[serde(default)]
-    pub destination_addresses: Vec<String>,
-    /// Destination ports or ranges (e.g. `["443"]`, `["8000-8080"]`, `["*"]`).
-    #[serde(default)]
-    pub destination_ports: Vec<String>,
-}
-
-/// Azure Firewall deployed in a `VNet`'s `AzureFirewallSubnet`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct AzureFirewall {
-    /// Firewall name.
-    pub name: String,
-    /// Owning `VNet` name.
-    pub vnet_name: String,
-    /// Hosting subnet name (typically `"AzureFirewallSubnet"`).
-    pub subnet_name: String,
-    /// Private IPv4 address of the firewall.
-    pub private_ip: String,
-    /// Ordered firewall policy rules.
-    #[serde(default)]
-    pub rules: Vec<AzureFirewallRule>,
-}
-
-/// Azure Application Gateway (VIP + backend pool).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct AzureApplicationGateway {
-    /// Application Gateway name.
-    pub name: String,
-    /// Owning `VNet` name.
-    pub vnet_name: String,
-    /// Frontend Virtual IPv4 address.
-    pub frontend_ip: String,
-    /// Frontend listener port.
-    pub frontend_port: u16,
-    /// Protocol (`"Http"`, `"Https"`, `"Tcp"`, `"Udp"`).
-    #[serde(default)]
-    pub protocol: String,
-    /// Backend pool target IPv4 addresses.
-    #[serde(default)]
-    pub backend_ips: Vec<String>,
-    /// Backend target port.
-    pub backend_port: u16,
-}
 
 const fn default_azure_gateway_asn() -> u32 {
     65_515
@@ -253,75 +33,215 @@ const fn default_azure_er_prefix_len() -> u8 {
     30
 }
 
-/// Azure `ExpressRoute` Circuit and associated Virtual Network Gateway eBGP peering.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct AzureExpressRouteCircuit {
-    /// `ExpressRoute` circuit name (lowered gateway node is `er-gw-<name>`).
-    pub name: String,
-    /// Owning Azure `VNet` name.
-    pub vnet_name: String,
-    /// Azure Virtual Network Gateway BGP ASN (defaults to `65515`).
-    #[serde(default = "default_azure_gateway_asn")]
-    pub gateway_asn: u32,
-    /// Local `ExpressRoute` gateway BGP interface IPv4 address.
-    pub local_ip: String,
-    /// Remote on-prem router BGP IPv4 address.
-    pub peer_ip: String,
-    /// Remote on-prem peer BGP ASN.
-    pub peer_asn: u32,
-    /// BGP interface IPv4 prefix length (defaults to `30`).
-    #[serde(default = "default_azure_er_prefix_len")]
-    pub prefix_len: u8,
-    /// Optional remote on-prem device name for automatic L1 wiring.
-    #[serde(default)]
-    pub remote_device: Option<String>,
-    /// Optional remote on-prem interface name for automatic L1 wiring.
-    #[serde(default)]
-    pub remote_interface: Option<String>,
+cloud_models! {
+    "camelCase";
+
+    /// Top-level Azure JSON snapshot.
+    #[derive(Default)]
+    pub struct AzureSnapshot {
+        /// Virtual Networks (`VNets`).
+        pub vnets: Vec<AzureVnet> = default,
+        /// Network Security Groups (NSGs).
+        pub nsgs: Vec<AzureNsg> = default,
+        /// User-Defined Route Tables (UDRs).
+        pub route_tables: Vec<AzureRouteTable> = default,
+        /// Top-level `VNet` Peerings (in addition to any inline `vnet.peerings`).
+        pub vnet_peerings: Vec<AzureVnetPeering> = default,
+        /// Azure Firewalls deployed as routed NVA nodes.
+        pub firewalls: Vec<AzureFirewall> = default,
+        /// Azure Application Gateways (L7/L4 load balancers).
+        pub application_gateways: Vec<AzureApplicationGateway> = default,
+        /// Azure `ExpressRoute` circuits / Virtual Network Gateways.
+        pub express_route_circuits: Vec<AzureExpressRouteCircuit> = default,
+        /// Virtual Machine endpoints.
+        pub vms: Vec<AzureVm> = default,
+    }
+
+    /// Azure Virtual Network (`VNet`).
+    pub struct AzureVnet {
+        /// `VNet` name or resource ID.
+        pub name: String,
+        /// Address prefixes (CIDRs).
+        pub address_prefixes: Vec<String> = default,
+        /// Subnets inside this `VNet`.
+        pub subnets: Vec<AzureSubnet> = default,
+        /// Optional inline `VNet` peerings.
+        pub peerings: Vec<AzureVnetPeering> = default,
+    }
+
+    /// Azure Subnet inside an [`AzureVnet`].
+    pub struct AzureSubnet {
+        /// Subnet name.
+        pub name: String,
+        /// Subnet IPv4 CIDR prefix.
+        pub address_prefix: String,
+        /// Optional attached NSG name.
+        pub nsg_name: Option<String> = default,
+        /// Optional attached UDR Route Table name.
+        pub route_table_name: Option<String> = default,
+    }
+
+    /// Single security rule inside an [`AzureNsg`].
+    pub struct AzureNsgRule {
+        /// Rule name.
+        pub name: String,
+        /// Priority (100..=4096; lower evaluated first).
+        pub priority: u32,
+        /// `"Inbound"` or `"Outbound"`.
+        pub direction: String,
+        /// `"Allow"` or `"Deny"`.
+        pub access: String,
+        /// `"Tcp"`, `"Udp"`, `"Icmp"`, or `"*"`.
+        pub protocol: String,
+        /// Source CIDR or `"*"`.
+        pub source_address_prefix: String,
+        /// Destination CIDR or `"*"`.
+        pub destination_address_prefix: String,
+        /// Destination port (e.g. `"443"`, `"8000-8080"`, `"*"`).
+        pub destination_port_range: String,
+    }
+
+    /// Azure Network Security Group (NSG).
+    pub struct AzureNsg {
+        /// NSG name.
+        pub name: String,
+        /// Ordered security rules.
+        pub security_rules: Vec<AzureNsgRule> = default,
+    }
+
+    /// Single User-Defined Route (UDR) entry.
+    pub struct AzureRoute {
+        /// Destination CIDR prefix.
+        pub address_prefix: String,
+        /// `"VirtualAppliance"`, `"Internet"`, `"None"`, or `"VnetLocal"`.
+        pub next_hop_type: String,
+        /// Optional NVA next-hop IPv4 address.
+        pub next_hop_ip_address: Option<String> = default,
+    }
+
+    /// Azure UDR Route Table.
+    pub struct AzureRouteTable {
+        /// Route Table name.
+        pub name: String,
+        /// UDR entries.
+        pub routes: Vec<AzureRoute> = default,
+    }
+
+    /// Azure Virtual Machine endpoint.
+    pub struct AzureVm {
+        /// VM name.
+        pub name: String,
+        /// Hosting `VNet` name.
+        pub vnet_name: String,
+        /// Hosting Subnet name.
+        pub subnet_name: String,
+        /// Private IPv4 address.
+        pub private_ip: String,
+    }
+
+    /// Azure `VNet` Peering connection.
+    pub struct AzureVnetPeering {
+        /// Peering name.
+        pub name: String,
+        /// Local `VNet` name (optional when nested inside [`AzureVnet::peerings`]).
+        pub local_vnet_name: String = default,
+        /// Remote `VNet` name.
+        pub remote_vnet_name: String,
+        /// Allow forwarded traffic from outside the remote `VNet`.
+        pub allow_forwarded_traffic: bool = default,
+        /// Allow remote `VNet` to transit through this `VNet`'s gateway.
+        pub allow_gateway_transit: bool = default,
+        /// Use the remote `VNet`'s gateway for transit.
+        pub use_remote_gateways: bool = default,
+        /// Optional peering state (`"Connected"`, `"Disconnected"`, `"Initiated"`).
+        pub peering_state: Option<String> = default,
+    }
+
+    /// Single policy rule inside an [`AzureFirewall`].
+    pub struct AzureFirewallRule {
+        /// Rule name.
+        pub name: String,
+        /// Priority (lower evaluated first).
+        pub priority: u32,
+        /// `"Allow"` or `"Deny"`.
+        pub action: String,
+        /// `"Tcp"`, `"Udp"`, `"Icmp"`, `"Any"`, or `"*"`.
+        pub protocol: String,
+        /// Source IPv4 CIDRs or `"*"`.
+        pub source_addresses: Vec<String> = default,
+        /// Destination IPv4 CIDRs or `"*"`.
+        pub destination_addresses: Vec<String> = default,
+        /// Destination ports or ranges (e.g. `["443"]`, `["8000-8080"]`, `["*"]`).
+        pub destination_ports: Vec<String> = default,
+    }
+
+    /// Azure Firewall deployed in a `VNet`'s `AzureFirewallSubnet`.
+    pub struct AzureFirewall {
+        /// Firewall name.
+        pub name: String,
+        /// Owning `VNet` name.
+        pub vnet_name: String,
+        /// Hosting subnet name (typically `"AzureFirewallSubnet"`).
+        pub subnet_name: String,
+        /// Private IPv4 address of the firewall.
+        pub private_ip: String,
+        /// Ordered firewall policy rules.
+        pub rules: Vec<AzureFirewallRule> = default,
+    }
+
+    /// Azure Application Gateway (VIP + backend pool).
+    pub struct AzureApplicationGateway {
+        /// Application Gateway name.
+        pub name: String,
+        /// Owning `VNet` name.
+        pub vnet_name: String,
+        /// Frontend Virtual IPv4 address.
+        pub frontend_ip: String,
+        /// Frontend listener port.
+        pub frontend_port: u16,
+        /// Protocol (`"Http"`, `"Https"`, `"Tcp"`, `"Udp"`).
+        pub protocol: String = default,
+        /// Backend pool target IPv4 addresses.
+        pub backend_ips: Vec<String> = default,
+        /// Backend target port.
+        pub backend_port: u16,
+    }
+
+    /// Azure `ExpressRoute` Circuit and associated Virtual Network Gateway eBGP peering.
+    pub struct AzureExpressRouteCircuit {
+        /// `ExpressRoute` circuit name (lowered gateway node is `er-gw-<name>`).
+        pub name: String,
+        /// Owning Azure `VNet` name.
+        pub vnet_name: String,
+        /// Azure Virtual Network Gateway BGP ASN (defaults to `65515`).
+        #[serde(default = "default_azure_gateway_asn")]
+        pub gateway_asn: u32,
+        /// Local `ExpressRoute` gateway BGP interface IPv4 address.
+        pub local_ip: String,
+        /// Remote on-prem router BGP IPv4 address.
+        pub peer_ip: String,
+        /// Remote on-prem peer BGP ASN.
+        pub peer_asn: u32,
+        /// BGP interface IPv4 prefix length (defaults to `30`).
+        #[serde(default = "default_azure_er_prefix_len")]
+        pub prefix_len: u8,
+        /// Optional remote on-prem device name for automatic L1 wiring.
+        pub remote_device: Option<String> = default,
+        /// Optional remote on-prem interface name for automatic L1 wiring.
+        pub remote_interface: Option<String> = default,
+    }
 }
 
-/// Parses an Azure JSON document into an [`AzureSnapshot`].
-///
-/// # Errors
-/// Returns [`serde_json::Error`] if the JSON is malformed.
-pub fn parse_azure_snapshot_json(json_str: &str) -> Result<AzureSnapshot, serde_json::Error> {
-    serde_json::from_str(json_str)
-}
-
-/// Lowers an Azure JSON document directly into `snapshot`, recording a
-/// `"AZURE"` [`hier_config_topology::SnapshotFileParseStatus`] entry under
-/// `"azure_configs/azure.json"`.
-///
-/// # Errors
-/// Returns [`serde_json::Error`] if the JSON is malformed (after recording a
-/// `"FAILED"` parse-status entry on `snapshot`).
-pub fn load_azure_json_into_snapshot(
-    snapshot: &mut NetworkSnapshot,
-    json_str: &str,
-) -> Result<(), serde_json::Error> {
-    load_azure_json_with_source_into_snapshot(snapshot, "azure_configs/azure.json", json_str)
-}
-
-/// Lowers an Azure JSON document into `snapshot` and records a `"AZURE"`
-/// [`hier_config_topology::SnapshotFileParseStatus`] entry under `file_name`.
-///
-/// # Errors
-/// Returns [`serde_json::Error`] if the JSON is malformed (after recording a
-/// `"FAILED"` parse-status entry on `snapshot`).
-pub fn load_azure_json_with_source_into_snapshot(
-    snapshot: &mut NetworkSnapshot,
-    file_name: &str,
-    json_str: &str,
-) -> Result<(), serde_json::Error> {
-    crate::record_cloud_parse_result(
-        snapshot,
-        file_name,
-        "AZURE",
-        parse_azure_snapshot_json(json_str),
-        lower_azure_into_snapshot,
-    )
-}
+define_cloud_json_loaders!(
+    snapshot_ty = AzureSnapshot,
+    parse_fn = parse_azure_snapshot_json,
+    load_fn = load_azure_json_into_snapshot,
+    load_with_source_fn = load_azure_json_with_source_into_snapshot,
+    lower_fn = lower_azure_into_snapshot,
+    format = "AZURE",
+    default_path = "azure_configs/azure.json",
+    label = "an Azure"
+);
 
 /// Lowers an [`AzureSnapshot`] into vendor-neutral `VNet` routers, Azure Firewalls,
 /// Application Gateways, and VM [`HostEndpoint`]s inside `snapshot`.
@@ -343,8 +263,7 @@ pub fn lower_azure_into_snapshot(snapshot: &mut NetworkSnapshot, az: &AzureSnaps
 
     // 1. VNets, Subnets, and NSGs.
     for vnet in &az.vnets {
-        let mut model = NeutralConfig::new();
-        model.system.hostname = Some(vnet.name.clone());
+        let mut model = new_cloud_router(&vnet.name);
 
         let mut prefixes: Vec<Ipv4Prefix> = vnet
             .address_prefixes
@@ -424,19 +343,16 @@ pub fn lower_azure_into_snapshot(snapshot: &mut NetworkSnapshot, az: &AzureSnaps
             continue;
         };
 
-        let mut fw_m = NeutralConfig::new();
-        fw_m.system.hostname = Some(fw.name.clone());
+        let mut fw_m = new_cloud_router(&fw.name);
 
         let policy_acl = lower_azure_firewall_acl(fw);
-        let acl_name_opt = if policy_acl.lines.is_empty() {
-            None
-        } else {
+        let acl_name_opt = (!policy_acl.lines.is_empty()).then(|| {
             let name = policy_acl.name.clone();
             fw_m.security_mut()
                 .ipv4_acls
                 .insert(name.clone(), policy_acl);
-            Some(name)
-        };
+            name
+        });
 
         let mut iface = NeutralInterface::new(fw.subnet_name.clone());
         iface.l3_mut().ipv4_addresses.push(fw_pfx);
@@ -446,11 +362,7 @@ pub fn lower_azure_into_snapshot(snapshot: &mut NetworkSnapshot, az: &AzureSnaps
             .clone_from(&acl_name_opt);
         fw_m.interfaces.insert(fw.subnet_name.clone(), iface);
 
-        if let Ok(default_pfx) = "0.0.0.0/0".parse::<Ipv4Prefix>() {
-            fw_m.routing
-                .static_routes
-                .push(static_route_v4_ip(default_pfx, gw_ip));
-        }
+        push_default_route_v4(&mut fw_m, nh_v4(gw_ip));
 
         push_l1_edge(
             &mut extra_l1,
@@ -555,10 +467,7 @@ pub fn lower_azure_into_snapshot(snapshot: &mut NetworkSnapshot, az: &AzureSnaps
                 };
 
                 if let Some(model) = vnet_models.get_mut(&vnet.name) {
-                    model
-                        .routing
-                        .static_routes
-                        .push(static_route_v4(dst, next_hop));
+                    push_route_v4(model, dst, next_hop);
                 }
             }
 
@@ -588,49 +497,18 @@ pub fn lower_azure_into_snapshot(snapshot: &mut NetworkSnapshot, az: &AzureSnaps
         let Ok(vip) = appgw.frontend_ip.parse::<Ipv4Addr>() else {
             continue;
         };
-        let proto_num = match appgw.protocol.trim().to_ascii_lowercase().as_str() {
-            "udp" | "17" => 17,
-            "icmp" | "1" => 1,
-            _ => 6,
-        };
-        let pool_name = format!("{}-pool", appgw.name);
-        let members: Vec<PoolMember> = appgw
-            .backend_ips
-            .iter()
-            .filter_map(|s| s.parse::<Ipv4Addr>().ok())
-            .map(|ip| PoolMember {
-                address: IpAddr::V4(ip),
-                port: appgw.backend_port,
-                weight: 1,
-                enabled: true,
-                track_id: None,
-            })
-            .collect();
-        vnet.services_mut().lb_pools.insert(
-            pool_name.clone(),
-            LoadBalancerPool {
-                name: pool_name.clone(),
-                algorithm: LbAlgorithm::RoundRobin,
-                members,
-                health_monitor: Some("http".to_string()),
-            },
-        );
-        vnet.services_mut().virtual_servers.insert(
-            appgw.name.clone(),
-            VirtualServer {
-                name: appgw.name.clone(),
-                vrf: DEFAULT_VRF.to_string(),
-                vip: IpAddr::V4(vip),
-                vip_port: Some(appgw.frontend_port),
-                protocol: Some(proto_num),
-                pool_name,
-                snat: SnatMode::Automap,
-                enabled: true,
-                source_filter_acl: None,
-                deny_self_hairpin: false,
-                snat_pool_ips: Vec::new(),
-            },
-        );
+        let (pool, vs) = build_cloud_lb_pair(&CloudLbSpec {
+            name: &appgw.name,
+            vip,
+            vip_port: Some(appgw.frontend_port),
+            protocol: parse_lb_proto_num(Some(&appgw.protocol)),
+            backend_ips: &appgw.backend_ips,
+            backend_port: appgw.backend_port,
+            health_monitor: "http",
+            snat: SnatMode::Automap,
+            deny_self_hairpin: false,
+        });
+        insert_lb_pair(vnet, pool, vs);
     }
 
     // 6. Azure ExpressRoute Circuits -> BGP-speaking Virtual Network Gateway nodes (er-gw-<name>).
@@ -653,15 +531,15 @@ pub fn lower_azure_into_snapshot(snapshot: &mut NetworkSnapshot, az: &AzureSnaps
     for vm in &az.vms {
         if let Some(&(gw_ip, plen)) = subnet_gw.get(&(vm.vnet_name.clone(), vm.subnet_name.clone()))
             && let Ok(ip) = vm.private_ip.parse::<Ipv4Addr>()
-            && let Ok(host_pfx) = Ipv4Prefix::new(ip, plen)
         {
-            let mut host = HostEndpoint::new(vm.name.clone(), "eth0").with_ipv4(host_pfx);
-            host.gateway_ipv4 = Some(gw_ip);
-            *snapshot = std::mem::take(snapshot).with_host(host);
-            extra_l1.push(Layer1Edge::new(
-                NodeInterface::new(vm.name.clone(), "eth0"),
-                NodeInterface::new(vm.vnet_name.clone(), vm.subnet_name.clone()),
-            ));
+            attach_host_endpoint(
+                snapshot,
+                &mut extra_l1,
+                (&vm.name, "eth0"),
+                (ip, plen, gw_ip),
+                (&vm.vnet_name, &vm.subnet_name),
+                None,
+            );
         }
     }
 
@@ -686,19 +564,15 @@ fn lower_azure_express_route_circuits(
     extra_l1: &mut Vec<Layer1Edge>,
 ) {
     for circuit in &az.express_route_circuits {
-        if !vnet_models.contains_key(&circuit.vnet_name) {
+        if !vnet_models.contains_key(&circuit.vnet_name)
+            || circuit.local_ip.parse::<Ipv4Addr>().is_err()
+            || circuit.peer_ip.parse::<Ipv4Addr>().is_err()
+        {
             continue;
         }
-        let Ok(local_ip) = circuit.local_ip.parse::<Ipv4Addr>() else {
-            continue;
-        };
-        let Ok(peer_ip) = circuit.peer_ip.parse::<Ipv4Addr>() else {
-            continue;
-        };
 
         let gw_name = format!("er-gw-{}", circuit.name);
-        let mut gw_m = NeutralConfig::new();
-        gw_m.system.hostname = Some(gw_name.clone());
+        let mut gw_m = new_cloud_router(&gw_name);
 
         let mut bgp = BgpProcess::new(circuit.gateway_asn);
         let default_vnet_asn = if circuit.gateway_asn == 65_534 {
@@ -708,11 +582,16 @@ fn lower_azure_express_route_circuits(
         };
 
         let (vnet_ip, gw_ip) = alloc_azure_p2p(p2p_idx);
-        add_azure_p2p_iface(&mut gw_m, &circuit.vnet_name, gw_ip);
         bgp.router_id = Some(gw_ip);
 
         if let Some(vnet) = vnet_models.get_mut(&circuit.vnet_name) {
-            add_azure_p2p_iface(vnet, &gw_name, vnet_ip);
+            link_p2p_devices(
+                vnet,
+                (&circuit.vnet_name, vnet_ip),
+                &mut gw_m,
+                (&gw_name, gw_ip),
+                extra_l1,
+            );
 
             let effective_vnet_asn = vnet
                 .routing
@@ -729,47 +608,37 @@ fn lower_azure_express_route_circuits(
             }
 
             // Internal eBGP handoff so dynamically learned on-prem BGP routes populate the VNet RIB.
-            let mut to_vnet_nbr = BgpNeighbor::new(IpAddr::V4(vnet_ip));
-            to_vnet_nbr.remote_as = Some(effective_vnet_asn);
-            to_vnet_nbr.next_hop_self = true;
-            bgp.neighbors.insert(IpAddr::V4(vnet_ip), to_vnet_nbr);
-
-            let mut to_gw_nbr = BgpNeighbor::new(IpAddr::V4(gw_ip));
-            to_gw_nbr.remote_as = Some(circuit.gateway_asn);
-            if let Some(existing) = vnet
-                .routing
-                .bgp_processes
-                .iter_mut()
-                .find(|p| p.vrf == DEFAULT_VRF)
-            {
-                existing.neighbors.insert(IpAddr::V4(gw_ip), to_gw_nbr);
-            } else {
-                let mut vnet_bgp = BgpProcess::new(effective_vnet_asn);
-                vnet_bgp.router_id = Some(vnet_ip);
-                vnet_bgp.neighbors.insert(IpAddr::V4(gw_ip), to_gw_nbr);
-                vnet.routing.bgp_processes.push(vnet_bgp);
-            }
-
-            extra_l1.push(Layer1Edge::new(
-                NodeInterface::new(circuit.vnet_name.clone(), gw_name.clone()),
-                NodeInterface::new(gw_name.clone(), circuit.vnet_name.clone()),
-            ));
+            bgp.neighbors.insert(
+                IpAddr::V4(vnet_ip),
+                bgp_neighbor(vnet_ip, effective_vnet_asn, true),
+            );
+            upsert_default_bgp_neighbor(
+                vnet,
+                effective_vnet_asn,
+                vnet_ip,
+                gw_ip,
+                bgp_neighbor(gw_ip, circuit.gateway_asn, false),
+            );
         }
 
         // On-prem ExpressRoute eBGP peering interface & neighbor.
-        let peer_iface = "er-peer".to_string();
-        add_azure_p2p_iface_with_plen(&mut gw_m, &peer_iface, local_ip, circuit.prefix_len);
-
-        let mut onprem_nbr = BgpNeighbor::new(IpAddr::V4(peer_ip));
-        onprem_nbr.remote_as = Some(circuit.peer_asn);
-        bgp.neighbors.insert(IpAddr::V4(peer_ip), onprem_nbr);
-
-        if let (Some(rem_dev), Some(rem_if)) = (&circuit.remote_device, &circuit.remote_interface) {
-            extra_l1.push(Layer1Edge::new(
-                NodeInterface::new(gw_name.clone(), peer_iface),
-                NodeInterface::new(rem_dev.clone(), rem_if.clone()),
-            ));
-        }
+        let _ = add_ebgp_peer_iface(
+            &mut gw_m,
+            &mut bgp,
+            &EbgpPeerSpec {
+                device_name: &gw_name,
+                iface_name: "er-peer",
+                local_ip: &circuit.local_ip,
+                remote_ip: &circuit.peer_ip,
+                peer_asn: circuit.peer_asn,
+                plen: circuit.prefix_len,
+                next_hop_self: false,
+                remote_device: circuit.remote_device.as_deref(),
+                remote_interface: circuit.remote_interface.as_deref(),
+            },
+            extra_l1,
+            |_| {},
+        );
 
         gw_m.routing.bgp_processes.push(bgp);
         register_cloud_device(snapshot, gw_name, gw_m);
@@ -819,17 +688,15 @@ fn lower_azure_vnet_peerings(
         };
         if created_pairs.insert(pair_key) {
             let (ip_a, ip_b) = alloc_azure_p2p(p2p_idx);
-            let iface_a = format!("peer-{b}");
-            let iface_b = format!("peer-{a}");
-            if let Some(vnet_a) = vnet_models.get_mut(&a) {
-                add_azure_p2p_iface(vnet_a, &iface_a, ip_a);
-            }
-            if let Some(vnet_b) = vnet_models.get_mut(&b) {
-                add_azure_p2p_iface(vnet_b, &iface_b, ip_b);
-            }
-            peering_next_hop.insert((a.clone(), b.clone()), ip_b);
-            peering_next_hop.insert((b.clone(), a.clone()), ip_a);
-            push_l1_edge(extra_l1, a.clone(), iface_a, b.clone(), iface_b);
+            link_peered_vpcs(
+                vnet_models,
+                &a,
+                &b,
+                ip_a,
+                ip_b,
+                &mut peering_next_hop,
+                extra_l1,
+            );
         }
 
         // Direct (non-transitive) address-prefix exchange between peered VNets.
@@ -847,23 +714,6 @@ fn lower_azure_vnet_peerings(
     );
 
     peering_next_hop
-}
-
-fn exchange_peering_prefixes(
-    vnet_models: &mut BTreeMap<String, NeutralConfig>,
-    vnet_prefixes: &BTreeMap<String, Vec<Ipv4Prefix>>,
-    peering_next_hop: &BTreeMap<(String, String), Ipv4Addr>,
-    local_vnet: &str,
-    remote_vnet: &str,
-) {
-    if let Some(&nh) = peering_next_hop.get(&(local_vnet.to_string(), remote_vnet.to_string()))
-        && let Some(remote_pfxs) = vnet_prefixes.get(remote_vnet)
-        && let Some(local_m) = vnet_models.get_mut(local_vnet)
-    {
-        for &pfx in remote_pfxs {
-            push_unique_azure_route(local_m, pfx, nh_v4(nh));
-        }
-    }
 }
 
 fn apply_azure_gateway_transit(
@@ -908,6 +758,14 @@ fn apply_azure_gateway_transit(
     }
 }
 
+fn parse_azure_cidr_list(raw: &[String]) -> Vec<Option<Ipv4Prefix>> {
+    if raw.is_empty() {
+        vec![None]
+    } else {
+        raw.iter().map(|s| parse_opt_v4_prefix(s)).collect()
+    }
+}
+
 fn lower_azure_firewall_acl(fw: &AzureFirewall) -> IpAccessList {
     let mut rules: Vec<&AzureFirewallRule> = fw.rules.iter().collect();
     rules.sort_by_key(|r| r.priority);
@@ -918,12 +776,7 @@ fn lower_azure_firewall_acl(fw: &AzureFirewall) -> IpAccessList {
             "allow" | "permit" => AclAction::Permit,
             _ => AclAction::Deny,
         };
-        let protocol = match rule.protocol.trim().to_ascii_lowercase().as_str() {
-            "tcp" => IpProtocol::Tcp,
-            "udp" => IpProtocol::Udp,
-            "icmp" => IpProtocol::Icmp,
-            _ => IpProtocol::Any,
-        };
+        let protocol = parse_cloud_proto(&rule.protocol);
         let mut dst_ports = Vec::new();
         for port_spec in &rule.destination_ports {
             let trimmed = port_spec.trim();
@@ -931,49 +784,13 @@ fn lower_azure_firewall_acl(fw: &AzureFirewall) -> IpAccessList {
                 dst_ports.clear();
                 break;
             }
-            if let Some((a, b)) = trimmed.split_once('-') {
-                if let (Ok(s), Ok(e)) = (a.parse::<u16>(), b.parse::<u16>())
-                    && let Ok(range) = PortRange::new(s, e)
-                {
-                    dst_ports.push(range);
-                }
-            } else if let Ok(p) = trimmed.parse::<u16>()
-                && let Ok(range) = PortRange::new(p, p)
-            {
+            if let Some(range) = parse_port_range_token(trimmed) {
                 dst_ports.push(range);
             }
         }
 
-        let srcs: Vec<Option<Ipv4Prefix>> = if rule.source_addresses.is_empty() {
-            vec![None]
-        } else {
-            rule.source_addresses
-                .iter()
-                .map(|s| {
-                    let t = s.trim();
-                    if t == "*" || t.eq_ignore_ascii_case("any") {
-                        None
-                    } else {
-                        t.parse::<Ipv4Prefix>().ok()
-                    }
-                })
-                .collect()
-        };
-        let dsts: Vec<Option<Ipv4Prefix>> = if rule.destination_addresses.is_empty() {
-            vec![None]
-        } else {
-            rule.destination_addresses
-                .iter()
-                .map(|s| {
-                    let t = s.trim();
-                    if t == "*" || t.eq_ignore_ascii_case("any") {
-                        None
-                    } else {
-                        t.parse::<Ipv4Prefix>().ok()
-                    }
-                })
-                .collect()
-        };
+        let srcs = parse_azure_cidr_list(&rule.source_addresses);
+        let dsts = parse_azure_cidr_list(&rule.destination_addresses);
 
         for &src_prefix in &srcs {
             for &dst_prefix in &dsts {
@@ -997,29 +814,19 @@ fn lower_azure_firewall_acl(fw: &AzureFirewall) -> IpAccessList {
 }
 
 fn lower_nsg(nsg: &AzureNsg) -> (IpAccessList, IpAccessList) {
-    let mut in_rules: Vec<&AzureNsgRule> = nsg
-        .security_rules
-        .iter()
-        .filter(|r| r.direction.eq_ignore_ascii_case("Inbound"))
-        .collect();
-    let mut out_rules: Vec<&AzureNsgRule> = nsg
-        .security_rules
-        .iter()
-        .filter(|r| r.direction.eq_ignore_ascii_case("Outbound"))
-        .collect();
-    in_rules.sort_by_key(|r| r.priority);
-    out_rules.sort_by_key(|r| r.priority);
-
-    (
+    let build = |dir: &str, suffix: &str| {
+        let mut rules: Vec<&AzureNsgRule> = nsg
+            .security_rules
+            .iter()
+            .filter(|r| r.direction.eq_ignore_ascii_case(dir))
+            .collect();
+        rules.sort_by_key(|r| r.priority);
         IpAccessList {
-            name: format!("{}-in", nsg.name),
-            lines: in_rules.iter().map(|r| lower_nsg_rule(r)).collect(),
-        },
-        IpAccessList {
-            name: format!("{}-out", nsg.name),
-            lines: out_rules.iter().map(|r| lower_nsg_rule(r)).collect(),
-        },
-    )
+            name: format!("{}-{suffix}", nsg.name),
+            lines: rules.iter().map(|r| lower_nsg_rule(r)).collect(),
+        }
+    };
+    (build("Inbound", "in"), build("Outbound", "out"))
 }
 
 fn lower_nsg_rule(rule: &AzureNsgRule) -> AclLine {
@@ -1029,12 +836,8 @@ fn lower_nsg_rule(rule: &AzureNsgRule) -> AclLine {
         AclAction::Deny
     };
     let protocol = parse_cloud_proto(&rule.protocol);
-    let src_prefix = (rule.source_address_prefix != "*")
-        .then(|| rule.source_address_prefix.parse::<Ipv4Prefix>().ok())
-        .flatten();
-    let dst_prefix = (rule.destination_address_prefix != "*")
-        .then(|| rule.destination_address_prefix.parse::<Ipv4Prefix>().ok())
-        .flatten();
+    let src_prefix = parse_opt_v4_prefix(&rule.source_address_prefix);
+    let dst_prefix = parse_opt_v4_prefix(&rule.destination_address_prefix);
     let dst_ports = if rule.destination_port_range == "*" {
         Vec::new()
     } else {
@@ -1061,16 +864,30 @@ mod tests {
         Dataplane, Flow, FlowDisposition, StartLocation, TcpFlags, TracerouteEngine,
     };
 
-    fn tcp(src: Ipv4Addr, dst: Ipv4Addr, port: u16) -> Flow {
-        Flow {
-            src_ip: IpAddr::V4(src),
-            dst_ip: IpAddr::V4(dst),
-            ip_protocol: 6,
-            src_port: 50_000,
-            dst_port: port,
-            icmp_type: 0,
-            icmp_code: 0,
-            tcp_flags: TcpFlags::default(),
+    fn lower_and_trace(
+        load: fn(&mut NetworkSnapshot, &str) -> Result<(), serde_json::Error>,
+        json: &str,
+        checks: &[(&str, Ipv4Addr, Ipv4Addr, u16, FlowDisposition)],
+    ) {
+        let mut snap = NetworkSnapshot::new();
+        load(&mut snap, json).expect("load cloud snapshot");
+        let dp = Dataplane::from_snapshot(&snap);
+        let engine = TracerouteEngine::new(&dp);
+        for &(src_node, src_ip, dst_ip, port, expected) in checks {
+            let traces = engine.trace(
+                &StartLocation::node_vrf(src_node, "default"),
+                Flow {
+                    src_ip: IpAddr::V4(src_ip),
+                    dst_ip: IpAddr::V4(dst_ip),
+                    ip_protocol: 6,
+                    src_port: 50_000,
+                    dst_port: port,
+                    icmp_type: 0,
+                    icmp_code: 0,
+                    tcp_flags: TcpFlags::default(),
+                },
+            );
+            assert_eq!(traces[0].disposition, expected);
         }
     }
 
@@ -1117,30 +934,16 @@ mod tests {
             ]
         }"#;
 
-        let mut snap = NetworkSnapshot::new();
-        load_aws_json_into_snapshot(&mut snap, aws_json).expect("load aws");
-        let dp = Dataplane::from_snapshot(&snap);
-        let engine = TracerouteEngine::new(&dp);
-
-        let pg_ok = engine.trace(
-            &StartLocation::node_vrf("i-app", "default"),
-            tcp(
-                Ipv4Addr::new(192, 0, 2, 10),
-                Ipv4Addr::new(198, 51, 100, 10),
-                5432,
-            ),
+        let app_ip = Ipv4Addr::new(192, 0, 2, 10);
+        let db_ip = Ipv4Addr::new(198, 51, 100, 10);
+        lower_and_trace(
+            load_aws_json_into_snapshot,
+            aws_json,
+            &[
+                ("i-app", app_ip, db_ip, 5432, FlowDisposition::Accepted),
+                ("i-app", app_ip, db_ip, 22, FlowDisposition::DeniedOut),
+            ],
         );
-        assert_eq!(pg_ok[0].disposition, FlowDisposition::Accepted);
-
-        let ssh_denied = engine.trace(
-            &StartLocation::node_vrf("i-app", "default"),
-            tcp(
-                Ipv4Addr::new(192, 0, 2, 10),
-                Ipv4Addr::new(198, 51, 100, 10),
-                22,
-            ),
-        );
-        assert_eq!(ssh_denied[0].disposition, FlowDisposition::DeniedOut);
     }
 
     #[test]
@@ -1167,29 +970,15 @@ mod tests {
             ]
         }"#;
 
-        let mut snap = NetworkSnapshot::new();
-        load_azure_json_into_snapshot(&mut snap, az_json).expect("load azure");
-        let dp = Dataplane::from_snapshot(&snap);
-        let engine = TracerouteEngine::new(&dp);
-
-        let https = engine.trace(
-            &StartLocation::node_vrf("vm-web", "default"),
-            tcp(
-                Ipv4Addr::new(192, 0, 2, 10),
-                Ipv4Addr::new(192, 0, 2, 140),
-                443,
-            ),
+        let web_ip = Ipv4Addr::new(192, 0, 2, 10);
+        let app_ip = Ipv4Addr::new(192, 0, 2, 140);
+        lower_and_trace(
+            load_azure_json_into_snapshot,
+            az_json,
+            &[
+                ("vm-web", web_ip, app_ip, 443, FlowDisposition::Accepted),
+                ("vm-web", web_ip, app_ip, 22, FlowDisposition::DeniedIn),
+            ],
         );
-        assert_eq!(https[0].disposition, FlowDisposition::Accepted);
-
-        let ssh = engine.trace(
-            &StartLocation::node_vrf("vm-web", "default"),
-            tcp(
-                Ipv4Addr::new(192, 0, 2, 10),
-                Ipv4Addr::new(192, 0, 2, 140),
-                22,
-            ),
-        );
-        assert_eq!(ssh[0].disposition, FlowDisposition::DeniedIn);
     }
 }

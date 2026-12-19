@@ -369,10 +369,7 @@ impl BatfishSnapshotLoader {
             &mut snapshot,
             &mut host_extra_filters,
         )?;
-        self.load_layer1(&canonical_root, &mut tracker, &mut snapshot)?;
-        self.load_isp_config(&canonical_root, &mut tracker, &mut snapshot)?;
-        self.load_external_bgp_announcements(&canonical_root, &mut tracker, &mut snapshot)?;
-        self.load_runtime_data(&canonical_root, &mut tracker, &mut snapshot)?;
+        self.load_auxiliary_files(&canonical_root, &mut tracker, &mut snapshot)?;
 
         Ok(LoadedSnapshot {
             snapshot,
@@ -410,6 +407,19 @@ impl BatfishSnapshotLoader {
             .then(|| (entry_path.to_path_buf(), meta.len())))
     }
 
+    fn confine_optional_subdir(
+        &self,
+        canonical_root: &Path,
+        subdir: &str,
+    ) -> Result<Option<PathBuf>, SnapshotLoadError> {
+        let dir = canonical_root.join(subdir);
+        if !dir.exists() {
+            return Ok(None);
+        }
+        let confined = self.confine_path(canonical_root, &dir)?;
+        Ok(confined.is_dir().then_some(confined))
+    }
+
     fn load_configs(
         &self,
         canonical_root: &Path,
@@ -417,14 +427,9 @@ impl BatfishSnapshotLoader {
         snapshot: &mut NetworkSnapshot,
         device_platforms: &mut BTreeMap<String, Platform>,
     ) -> Result<(), SnapshotLoadError> {
-        let configs_dir = canonical_root.join("configs");
-        if !configs_dir.exists() {
+        let Some(confined_dir) = self.confine_optional_subdir(canonical_root, "configs")? else {
             return Ok(());
-        }
-        let confined_dir = self.confine_path(canonical_root, &configs_dir)?;
-        if !confined_dir.is_dir() {
-            return Ok(());
-        }
+        };
 
         let entries = collect_sorted_entries(&confined_dir)?;
         let mut tasks = Vec::with_capacity(entries.len());
@@ -458,46 +463,34 @@ impl BatfishSnapshotLoader {
             return Ok(());
         }
 
+        let load_chunk =
+            |chunk: &[ConfigLoadTask]| -> Result<Vec<LoadedConfigItem>, SnapshotLoadError> {
+                chunk.iter().map(load_single_config_task).collect()
+            };
         let num_threads = thread::available_parallelism()
             .map_or(1, std::num::NonZeroUsize::get)
             .min(tasks.len());
 
-        let loaded_items: Vec<LoadedConfigItem> = if tasks.len() < 4 || num_threads <= 1 {
-            let mut items = Vec::with_capacity(tasks.len());
-            for task in &tasks {
-                items.push(load_single_config_task(task)?);
-            }
-            items
+        let loaded_items = if tasks.len() < 4 || num_threads <= 1 {
+            load_chunk(&tasks)?
         } else {
             let chunk_size = tasks.len().div_ceil(num_threads);
-            let chunk_results: Vec<Result<Vec<LoadedConfigItem>, SnapshotLoadError>> =
-                thread::scope(|scope| {
-                    let handles: Vec<_> = tasks
-                        .chunks(chunk_size)
-                        .map(|chunk| {
-                            scope.spawn(move || {
-                                let mut out = Vec::with_capacity(chunk.len());
-                                for task in chunk {
-                                    out.push(load_single_config_task(task)?);
-                                }
-                                Ok(out)
-                            })
-                        })
-                        .collect();
-
-                    let mut results = Vec::with_capacity(handles.len());
-                    for handle in handles {
-                        match handle.join() {
-                            Ok(res) => results.push(res),
-                            Err(_) => results.push(Err(SnapshotLoadError::Io {
-                                path: confined_dir.clone(),
-                                message: "config loader worker thread panicked".to_string(),
-                            })),
-                        }
-                    }
-                    results
-                });
-
+            let chunk_results = thread::scope(|scope| {
+                let handles: Vec<_> = tasks
+                    .chunks(chunk_size)
+                    .map(|chunk| scope.spawn(move || load_chunk(chunk)))
+                    .collect();
+                let mut results = Vec::with_capacity(handles.len());
+                for handle in handles {
+                    results.push(handle.join().unwrap_or_else(|_| {
+                        Err(SnapshotLoadError::io(
+                            &confined_dir,
+                            "config loader worker thread panicked",
+                        ))
+                    }));
+                }
+                results
+            });
             let mut items = Vec::with_capacity(tasks.len());
             for chunk_res in chunk_results {
                 items.extend(chunk_res?);
@@ -521,14 +514,9 @@ impl BatfishSnapshotLoader {
         snapshot: &mut NetworkSnapshot,
         host_extra_filters: &mut BTreeMap<String, Vec<IpAccessList>>,
     ) -> Result<(), SnapshotLoadError> {
-        let hosts_dir = canonical_root.join("hosts");
-        if !hosts_dir.exists() {
+        let Some(confined_dir) = self.confine_optional_subdir(canonical_root, "hosts")? else {
             return Ok(());
-        }
-        let confined_dir = self.confine_path(canonical_root, &hosts_dir)?;
-        if !confined_dir.is_dir() {
-            return Ok(());
-        }
+        };
 
         for entry_path in collect_sorted_entries(&confined_dir)? {
             let confined_file = self.confine_path(canonical_root, &entry_path)?;
@@ -597,42 +585,45 @@ impl BatfishSnapshotLoader {
         Ok(())
     }
 
-    fn load_layer1(
+    fn load_json_candidates<T: serde::de::DeserializeOwned>(
+        &self,
+        canonical_root: &Path,
+        tracker: &mut BudgetTracker,
+        rel_paths: &[&str],
+        mut on_parsed: impl FnMut(&Path, T) -> Result<(), SnapshotLoadError>,
+    ) -> Result<(), SnapshotLoadError> {
+        self.for_each_candidate_file(canonical_root, tracker, rel_paths, |confined, raw| {
+            on_parsed(confined, parse_json_file(confined, raw)?)
+        })
+    }
+
+    fn load_auxiliary_files(
         &self,
         canonical_root: &Path,
         tracker: &mut BudgetTracker,
         snapshot: &mut NetworkSnapshot,
     ) -> Result<(), SnapshotLoadError> {
         let mut layer1 = Layer1Topology::new();
-        let mut found = false;
-        self.for_each_candidate_file(
+        let mut found_l1 = false;
+        self.load_json_candidates::<BatfishLayer1File>(
             canonical_root,
             tracker,
             &["batfish/layer1_topology.json", "layer1_topology.json"],
-            |confined, raw_json| {
-                let parsed: BatfishLayer1File = parse_json_file(confined, raw_json)?;
+            |_, parsed| {
                 for edge in parsed.edges {
                     layer1.add_edge(Layer1Edge::new(
                         NodeInterface::new(edge.node1.hostname, edge.node1.interface_name),
                         NodeInterface::new(edge.node2.hostname, edge.node2.interface_name),
                     ));
                 }
-                found = true;
+                found_l1 = true;
                 Ok(())
             },
         )?;
-        if found {
+        if found_l1 {
             *snapshot = std::mem::take(snapshot).with_layer1(layer1);
         }
-        Ok(())
-    }
 
-    fn load_isp_config(
-        &self,
-        canonical_root: &Path,
-        tracker: &mut BudgetTracker,
-        snapshot: &mut NetworkSnapshot,
-    ) -> Result<(), SnapshotLoadError> {
         self.for_each_candidate_file(
             canonical_root,
             tracker,
@@ -646,45 +637,29 @@ impl BatfishSnapshotLoader {
                     .map(|_| ())
                     .map_err(|err| SnapshotLoadError::json(confined, err))
             },
-        )
-    }
+        )?;
 
-    fn load_external_bgp_announcements(
-        &self,
-        canonical_root: &Path,
-        tracker: &mut BudgetTracker,
-        snapshot: &mut NetworkSnapshot,
-    ) -> Result<(), SnapshotLoadError> {
-        self.for_each_candidate_file(
+        self.load_json_candidates::<BatfishBgpAnnouncementsFile>(
             canonical_root,
             tracker,
             &[
                 "batfish/external_bgp_announcements.json",
                 "external_bgp_announcements.json",
             ],
-            |confined, raw_json| {
-                let parsed: BatfishBgpAnnouncementsFile = parse_json_file(confined, raw_json)?;
+            |confined, parsed| {
                 for entry in parsed.announcements {
                     let ann = build_external_bgp_announcement(confined, entry)?;
                     *snapshot = std::mem::take(snapshot).with_external_bgp_announcement(ann);
                 }
                 Ok(())
             },
-        )
-    }
+        )?;
 
-    fn load_runtime_data(
-        &self,
-        canonical_root: &Path,
-        tracker: &mut BudgetTracker,
-        snapshot: &mut NetworkSnapshot,
-    ) -> Result<(), SnapshotLoadError> {
-        self.for_each_candidate_file(
+        self.load_json_candidates::<BatfishRuntimeDataFile>(
             canonical_root,
             tracker,
             &["batfish/runtime_data.json", "runtime_data.json"],
-            |confined, raw_json| {
-                let parsed: BatfishRuntimeDataFile = parse_json_file(confined, raw_json)?;
+            |_, parsed| {
                 apply_runtime_data(snapshot, &parsed);
                 Ok(())
             },
@@ -734,17 +709,15 @@ pub fn detect_platform(config_text: &str, filename: Option<&str>) -> Platform {
     }
     if let Some(name) = filename {
         let lower = name.to_ascii_lowercase();
-        if lower.contains("junos") || lower.contains("juniper") {
-            return Platform::JuniperJunos;
-        }
-        if lower.contains("eos") || lower.contains("arista") {
-            return Platform::AristaEos;
-        }
-        if lower.contains("nxos") {
-            return Platform::CiscoNxos;
-        }
-        if lower.contains("iosxr") || lower.contains("xr") {
-            return Platform::CiscoXr;
+        for &(needles, platform) in &[
+            (&["junos", "juniper"][..], Platform::JuniperJunos),
+            (&["eos", "arista"], Platform::AristaEos),
+            (&["nxos"], Platform::CiscoNxos),
+            (&["iosxr", "xr"], Platform::CiscoXr),
+        ] {
+            if needles.iter().any(|needle| lower.contains(needle)) {
+                return platform;
+            }
         }
     }
 
@@ -922,6 +895,22 @@ fn record_junos_term(entry: &mut JunosPolicySupplement, term_name: &str) {
     }
 }
 
+fn parse_junos_action(act: &str) -> RoutePolicyAction {
+    if act == "accept" {
+        RoutePolicyAction::Permit
+    } else {
+        RoutePolicyAction::Deny
+    }
+}
+
+fn strip_first_parsed<T: std::str::FromStr>(line: &str, prefix: &str) -> Option<T> {
+    line.strip_prefix(prefix)?
+        .split_whitespace()
+        .next()?
+        .parse()
+        .ok()
+}
+
 fn collect_junos_policy_supplements(
     raw_text: &str,
 ) -> (
@@ -935,17 +924,11 @@ fn collect_junos_policy_supplements(
 
     for line in raw_text.lines() {
         let trimmed = line.trim();
-        if let Some(rest) = trimmed.strip_prefix("set protocols bgp local-as ")
-            && let Some(asn_s) = rest.split_whitespace().next()
-            && let Ok(asn) = asn_s.parse::<u32>()
-        {
+        if let Some(asn) = strip_first_parsed(trimmed, "set protocols bgp local-as ") {
             proto_local_as = Some(asn);
             continue;
         }
-        if let Some(rest) = trimmed.strip_prefix("set protocols bgp local-address ")
-            && let Some(ip_s) = rest.split_whitespace().next()
-            && let Ok(ip) = ip_s.parse::<IpAddr>()
-        {
+        if let Some(ip) = strip_first_parsed(trimmed, "set protocols bgp local-address ") {
             proto_local_addr = Some(ip);
             continue;
         }
@@ -976,12 +959,9 @@ fn collect_junos_policy_supplements(
             [pol, "term", term_name, "then", act @ ("accept" | "reject")] => {
                 let entry = policies.entry((*pol).to_string()).or_default();
                 record_junos_term(entry, term_name);
-                let action = if *act == "accept" {
-                    RoutePolicyAction::Permit
-                } else {
-                    RoutePolicyAction::Deny
-                };
-                entry.term_actions.insert((*term_name).to_string(), action);
+                entry
+                    .term_actions
+                    .insert((*term_name).to_string(), parse_junos_action(act));
             }
             [pol, "from", "route-filter", cidr_s, "exact"] => {
                 if let Ok(pfx) = cidr_s.parse::<Ipv4Prefix>() {
@@ -995,11 +975,7 @@ fn collect_junos_policy_supplements(
                 policies
                     .entry((*pol).to_string())
                     .or_default()
-                    .default_action = Some(if *act == "accept" {
-                    RoutePolicyAction::Permit
-                } else {
-                    RoutePolicyAction::Deny
-                });
+                    .default_action = Some(parse_junos_action(act));
             }
             _ => {}
         }
@@ -1141,7 +1117,7 @@ fn should_strip_batfish_line(platform: Platform, line: &str) -> bool {
     ) && trimmed == "exit-address-family"
 }
 
-fn preprocess_batfish_config(platform: Platform, config_text: &str) -> Cow<'_, str> {
+pub(crate) fn preprocess_batfish_config(platform: Platform, config_text: &str) -> Cow<'_, str> {
     if !config_text
         .lines()
         .any(|line| should_strip_batfish_line(platform, line))
@@ -1225,6 +1201,14 @@ fn merge_duplicate_config_sections(platform: Platform, config_text: &str) -> Str
         children: Vec::new(),
     }];
 
+    let pop_into_parent = |sections: &mut Vec<RawConfigSection>| {
+        if let Some(finished) = sections.pop()
+            && let Some(parent) = sections.last_mut()
+        {
+            merge_raw_section(&mut parent.children, finished);
+        }
+    };
+
     for line in config_text.lines() {
         let trimmed = line.trim();
         if trimmed.is_empty() || trimmed.starts_with('!') {
@@ -1232,11 +1216,7 @@ fn merge_duplicate_config_sections(platform: Platform, config_text: &str) -> Str
         }
         let indent = line_indent_width(line);
         while stack.len() > 1 && stack.last().is_some_and(|top| top.indent >= indent) {
-            if let Some(finished) = stack.pop()
-                && let Some(parent) = stack.last_mut()
-            {
-                merge_raw_section(&mut parent.children, finished);
-            }
+            pop_into_parent(&mut stack);
         }
         stack.push(RawConfigSection {
             indent,
@@ -1246,11 +1226,7 @@ fn merge_duplicate_config_sections(platform: Platform, config_text: &str) -> Str
     }
 
     while stack.len() > 1 {
-        if let Some(finished) = stack.pop()
-            && let Some(parent) = stack.last_mut()
-        {
-            merge_raw_section(&mut parent.children, finished);
-        }
+        pop_into_parent(&mut stack);
     }
 
     let mut out = String::with_capacity(config_text.len());
@@ -1270,6 +1246,22 @@ struct LoadedConfigItem {
     platform: Platform,
     device: NeutralDeviceConfig,
     actual_len: u64,
+}
+
+fn resolve_device_name(device: &NeutralDeviceConfig, fallback: String, lowercase: bool) -> String {
+    device
+        .neutral
+        .system
+        .hostname
+        .as_deref()
+        .filter(|name| !name.is_empty())
+        .map_or(fallback, |name| {
+            if lowercase {
+                name.to_ascii_lowercase()
+            } else {
+                name.to_string()
+            }
+        })
 }
 
 fn load_single_config_task(task: &ConfigLoadTask) -> Result<LoadedConfigItem, SnapshotLoadError> {
@@ -1296,17 +1288,9 @@ fn load_single_config_task(task: &ConfigLoadTask) -> Result<LoadedConfigItem, Sn
         .to_string();
 
     if is_cumulus_nclu_config(&raw_text) {
-        let model = parse_frr_cumulus_sonic_config(&raw_text);
-        let device = NeutralDeviceConfig::from_model(model);
-        let device_name = device
-            .neutral
-            .system
-            .hostname
-            .as_deref()
-            .filter(|name| !name.is_empty())
-            .map_or(fallback_name, str::to_ascii_lowercase);
+        let device = NeutralDeviceConfig::from_model(parse_frr_cumulus_sonic_config(&raw_text));
         return Ok(LoadedConfigItem {
-            device_name,
+            device_name: resolve_device_name(&device, fallback_name, true),
             platform: Platform::Generic,
             device,
             actual_len,
@@ -1343,16 +1327,8 @@ fn load_single_config_task(task: &ConfigLoadTask) -> Result<LoadedConfigItem, Sn
     ) {
         normalize_route_map_weights(&raw_text, &mut device.neutral);
     }
-    let device_name = device
-        .neutral
-        .system
-        .hostname
-        .clone()
-        .filter(|name| !name.is_empty())
-        .unwrap_or(fallback_name);
-
     Ok(LoadedConfigItem {
-        device_name,
+        device_name: resolve_device_name(&device, fallback_name, false),
         platform,
         device,
         actual_len,
@@ -1406,38 +1382,26 @@ impl BudgetTracker {
         }
     }
 
+    const fn check(&self, add_bytes: u64) -> Result<(usize, u64), SnapshotLoadError> {
+        check_budget(self.config, self.files_loaded, self.bytes_loaded, add_bytes)
+    }
+
     fn record_loaded_file(&mut self, actual_len: u64) -> Result<(), SnapshotLoadError> {
-        (self.files_loaded, self.bytes_loaded) = check_budget(
-            self.config,
-            self.files_loaded,
-            self.bytes_loaded,
-            actual_len,
-        )?;
+        (self.files_loaded, self.bytes_loaded) = self.check(actual_len)?;
         Ok(())
     }
 
     fn read_utf8_file(&mut self, path: &Path) -> Result<String, SnapshotLoadError> {
         let meta = fs::metadata(path).map_err(|err| SnapshotLoadError::io(path, err))?;
-        let _ = check_budget(
-            self.config,
-            self.files_loaded,
-            self.bytes_loaded,
-            meta.len(),
-        )?;
+        let _ = self.check(meta.len())?;
 
         let bytes = fs::read(path).map_err(|err| SnapshotLoadError::io(path, err))?;
         let actual_len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
-        let (next_files, actual_bytes) = check_budget(
-            self.config,
-            self.files_loaded,
-            self.bytes_loaded,
-            actual_len,
-        )?;
+        let (next_files, actual_bytes) = self.check(actual_len)?;
 
         let text = String::from_utf8(bytes).map_err(|err| {
             SnapshotLoadError::io(path, format!("file is not valid UTF-8: {err}"))
         })?;
-
         self.files_loaded = next_files;
         self.bytes_loaded = actual_bytes;
         Ok(text)
@@ -1617,11 +1581,11 @@ fn parse_iptables_port_range(token: &str) -> Option<PortRange> {
 }
 
 fn parse_iptables_rule(line: &str) -> Option<(String, AclLine)> {
-    let tokens: Vec<&str> = line.split_whitespace().collect();
-    if tokens.len() < 4 || (tokens[0] != "-A" && tokens[0] != "-I") {
+    let mut iter = line.split_whitespace();
+    if !matches!(iter.next()?, "-A" | "-I") {
         return None;
     }
-    let chain = tokens[1].to_string();
+    let chain = iter.next()?.to_string();
     let mut protocol = IpProtocol::Any;
     let mut src_prefix = None;
     let mut dst_prefix = None;
@@ -1629,51 +1593,28 @@ fn parse_iptables_rule(line: &str) -> Option<(String, AclLine)> {
     let mut dst_ports = Vec::new();
     let mut action = None;
 
-    let mut idx = 2;
-    while idx < tokens.len() {
-        match tokens[idx] {
+    while let Some(flag) = iter.next() {
+        match flag {
             "-p" | "--protocol" => {
-                let tok = *tokens.get(idx + 1)?;
-                protocol = match tok.to_ascii_lowercase().as_str() {
+                protocol = match iter.next()?.to_ascii_lowercase().as_str() {
                     "all" | "ip" => IpProtocol::Any,
                     "tcp" => IpProtocol::Tcp,
                     "udp" => IpProtocol::Udp,
                     "icmp" => IpProtocol::Icmp,
-                    other => other.parse::<u8>().ok().map(IpProtocol::Number)?,
+                    other => IpProtocol::Number(other.parse::<u8>().ok()?),
                 };
-                idx += 2;
             }
-            "-s" | "--source" => {
-                let tok = *tokens.get(idx + 1)?;
-                src_prefix = Some(parse_iptables_ipv4_prefix(tok)?);
-                idx += 2;
-            }
-            "-d" | "--destination" => {
-                let tok = *tokens.get(idx + 1)?;
-                dst_prefix = Some(parse_iptables_ipv4_prefix(tok)?);
-                idx += 2;
-            }
-            "--sport" | "--source-port" => {
-                let tok = *tokens.get(idx + 1)?;
-                src_ports.push(parse_iptables_port_range(tok)?);
-                idx += 2;
-            }
+            "-s" | "--source" => src_prefix = Some(parse_iptables_ipv4_prefix(iter.next()?)?),
+            "-d" | "--destination" => dst_prefix = Some(parse_iptables_ipv4_prefix(iter.next()?)?),
+            "--sport" | "--source-port" => src_ports.push(parse_iptables_port_range(iter.next()?)?),
             "--dport" | "--destination-port" => {
-                let tok = *tokens.get(idx + 1)?;
-                dst_ports.push(parse_iptables_port_range(tok)?);
-                idx += 2;
+                dst_ports.push(parse_iptables_port_range(iter.next()?)?);
             }
-            "-j" | "--jump" => {
-                let tok = *tokens.get(idx + 1)?;
-                action = parse_iptables_action(tok);
-                idx += 2;
-            }
+            "-j" | "--jump" => action = parse_iptables_action(iter.next()?),
             "-i" | "-o" | "-m" | "--state" | "--ctstate" | "--reject-with" => {
-                idx += 2;
+                let _ = iter.next();
             }
-            _ => {
-                idx += 1;
-            }
+            _ => {}
         }
     }
 
@@ -1787,27 +1728,23 @@ fn build_external_bgp_announcement(
 
     let mut as_path = Vec::new();
     for item in &raw.as_path {
-        if let Some(n) = item.as_u64().and_then(|v| u32::try_from(v).ok()) {
+        if let Some(arr) = item.as_array() {
+            as_path.extend(arr.iter().filter_map(|v| u32::try_from(v.as_u64()?).ok()));
+        } else if let Some(n) = item.as_u64().and_then(|v| u32::try_from(v).ok()) {
             as_path.push(n);
-        } else if let Some(arr) = item.as_array() {
-            for inner in arr {
-                if let Some(n) = inner.as_u64().and_then(|v| u32::try_from(v).ok()) {
-                    as_path.push(n);
-                }
-            }
         }
     }
 
-    let mut communities = BTreeSet::new();
-    for comm in &raw.communities {
-        if let Some(s) = comm.as_str() {
-            communities.insert(s.to_string());
-        } else if let Some(n) = comm.as_u64().and_then(|v| u32::try_from(v).ok()) {
-            let high = n >> 16;
-            let low = n & 0xFFFF;
-            communities.insert(format!("{high}:{low}"));
-        }
-    }
+    let communities: BTreeSet<String> = raw
+        .communities
+        .iter()
+        .filter_map(|comm| {
+            comm.as_str().map(ToString::to_string).or_else(|| {
+                let n = u32::try_from(comm.as_u64()?).ok()?;
+                Some(format!("{}:{}", n >> 16, n & 0xFFFF))
+            })
+        })
+        .collect();
 
     Ok(ExternalBgpAnnouncement {
         dst_node: raw.dst_node,
@@ -1870,35 +1807,29 @@ fn apply_runtime_data(snapshot: &mut NetworkSnapshot, data: &BatfishRuntimeDataF
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::{SystemTime, UNIX_EPOCH};
+    use crate::test_util::TempDir;
 
-    fn temp_dir(tag: &str) -> PathBuf {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .expect("clock")
-            .as_nanos();
-        let dir = std::env::temp_dir().join(format!(
-            "hier_config_bf_loader_{tag}_{}_{nanos}",
-            std::process::id()
-        ));
-        fs::create_dir_all(&dir).expect("create temp dir");
-        dir
+    fn corpus_subdir(rel: &str) -> Option<PathBuf> {
+        let dir = PathBuf::from(std::env::var("BATFISH_CORPUS_DIR").ok()?).join(rel);
+        dir.is_dir().then_some(dir)
     }
 
     #[test]
     fn error_display_and_config_default() {
         let cfg = SnapshotLoadConfig::default();
-        assert_eq!(cfg.max_files, DEFAULT_MAX_SNAPSHOT_FILES);
-        assert_eq!(cfg.max_total_bytes, DEFAULT_MAX_SNAPSHOT_BYTES);
-
+        assert_eq!(
+            (cfg.max_files, cfg.max_total_bytes),
+            (DEFAULT_MAX_SNAPSHOT_FILES, DEFAULT_MAX_SNAPSHOT_BYTES)
+        );
+        let p = PathBuf::from("x");
         let errors = [
             SnapshotLoadError::InvalidSnapshotRoot {
-                path: PathBuf::from("/missing"),
-                reason: "nope".to_string(),
+                path: p.clone(),
+                reason: "nope".into(),
             },
             SnapshotLoadError::PathTraversal {
-                path: PathBuf::from("../x"),
-                reason: "escape".to_string(),
+                path: p.clone(),
+                reason: "escape".into(),
             },
             SnapshotLoadError::FileLimitExceeded {
                 limit: 1,
@@ -1908,27 +1839,21 @@ mod tests {
                 limit: 10,
                 attempted: 20,
             },
-            SnapshotLoadError::Io {
-                path: PathBuf::from("a"),
-                message: "io".to_string(),
-            },
-            SnapshotLoadError::Json {
-                path: PathBuf::from("b.json"),
-                message: "json".to_string(),
-            },
+            SnapshotLoadError::io(&p, "io"),
+            SnapshotLoadError::json(&p, "json"),
             SnapshotLoadError::ConfigParse {
-                path: PathBuf::from("c.cfg"),
+                path: p.clone(),
                 platform: Platform::CiscoIos,
-                message: "parse".to_string(),
+                message: "parse".into(),
             },
             SnapshotLoadError::ConfigLower {
-                path: PathBuf::from("d.cfg"),
+                path: p.clone(),
                 platform: Platform::CiscoIos,
-                message: "lower".to_string(),
+                message: "lower".into(),
             },
             SnapshotLoadError::InvalidHostConfig {
-                path: PathBuf::from("h.json"),
-                message: "bad host".to_string(),
+                path: p,
+                message: "bad host".into(),
             },
         ];
         for err in errors {
@@ -1954,20 +1879,24 @@ mod tests {
     #[test]
     fn host_endpoint_ipv6_vrf_empty_and_invalid_gateway() {
         let parse_host = |json_str: &str| {
-            let file: BatfishHostFile = serde_json::from_str(json_str).expect("host json");
-            build_host_endpoint(Path::new("host.json"), file)
+            build_host_endpoint(
+                Path::new("host.json"),
+                serde_json::from_str::<BatfishHostFile>(json_str).expect("host json"),
+            )
         };
 
-        let empty = parse_host(r#"{"hostname":"h0"}"#).expect("empty host interfaces");
-        assert_eq!(empty.interface, "eth0");
+        assert_eq!(
+            parse_host(r#"{"hostname":"h0"}"#).expect("empty").interface,
+            "eth0"
+        );
 
-        let v6_host = parse_host(
+        let v6 = parse_host(
             r#"{"hostname":"h6","hostInterfaces":{"eth1":{"name":"eth1","prefix":"2001:db8:1::10/64","gateway":"2001:db8:1::1","vrf":"BLUE"}}}"#,
         )
         .expect("ipv6 host");
-        assert_eq!(v6_host.effective_vrf(), "BLUE");
-        assert_eq!(v6_host.ipv6_addresses.len(), 1);
-        assert!(v6_host.gateway_ipv6.is_some());
+        assert_eq!(v6.effective_vrf(), "BLUE");
+        assert_eq!(v6.ipv6_addresses.len(), 1);
+        assert!(v6.gateway_ipv6.is_some());
 
         let err = parse_host(
             r#"{"hostname":"bad","hostInterfaces":{"eth0":{"prefix":"192.0.2.10/24","gateway":"not-an-ip"}}}"#,
@@ -1978,46 +1907,45 @@ mod tests {
 
     #[test]
     fn loader_skips_hidden_and_non_json_and_reports_malformed_files() {
-        let dir = temp_dir("misc");
-        let configs = dir.join("configs");
-        let hosts = dir.join("hosts");
-        let batfish = dir.join("batfish");
-        fs::create_dir_all(&configs).expect("configs");
-        fs::create_dir_all(&hosts).expect("hosts");
-        fs::create_dir_all(&batfish).expect("batfish");
-
-        fs::write(configs.join(".hidden"), "ignored\n").expect("hidden");
-        fs::write(configs.join("r1.cfg"), "hostname r1\n").expect("r1");
-        fs::write(hosts.join("readme.txt"), "not json").expect("txt");
+        let dir = TempDir::new("loader_misc");
+        dir.write_all(&[
+            ("configs/.hidden", "ignored\n"),
+            ("configs/r1.cfg", "hostname r1\n"),
+            ("hosts/readme.txt", "not json"),
+        ]);
+        fs::create_dir_all(dir.join("batfish")).expect("batfish");
 
         let loader = BatfishSnapshotLoader::new();
-        let snap = loader.load(&dir).expect("load clean snapshot");
+        let snap = loader.load(dir.path()).expect("load clean snapshot");
         assert_eq!(snap.snapshot.devices().len(), 1);
         assert!(snap.snapshot.hosts().is_empty());
 
-        fs::write(batfish.join("layer1_topology.json"), "{ invalid json").expect("bad l1");
-        let l1_err = loader.load(&dir).expect_err("bad l1 json must fail");
-        assert!(matches!(l1_err, SnapshotLoadError::Json { .. }));
-        fs::remove_file(batfish.join("layer1_topology.json")).ok();
-
-        fs::write(hosts.join("bad.json"), "{ invalid").expect("bad host json");
-        let host_err = loader.load(&dir).expect_err("bad host json must fail");
-        assert!(matches!(host_err, SnapshotLoadError::Json { .. }));
-        fs::remove_file(hosts.join("bad.json")).ok();
-
-        fs::write(configs.join("json_cfg.cfg"), "{\"not\": \"cli\"}").expect("json cfg");
-        let parse_err = loader.load(&dir).expect_err("json config must fail");
-        assert!(matches!(parse_err, SnapshotLoadError::ConfigParse { .. }));
-        fs::remove_file(configs.join("json_cfg.cfg")).ok();
+        for (rel, content, is_json) in [
+            ("batfish/layer1_topology.json", "{ invalid json", true),
+            ("hosts/bad.json", "{ invalid", true),
+            ("configs/json_cfg.cfg", r#"{"not": "cli"}"#, false),
+        ] {
+            let file = dir.write(rel, content);
+            let err = loader.load(dir.path()).expect_err(rel);
+            assert!(
+                if is_json {
+                    matches!(err, SnapshotLoadError::Json { .. })
+                } else {
+                    matches!(err, SnapshotLoadError::ConfigParse { .. })
+                },
+                "{rel}: {err:?}"
+            );
+            let _ = fs::remove_file(file);
+        }
 
         // Subdirectories inside configs/ and hosts/ are ignored, and invalid UTF-8 fails cleanly.
-        fs::create_dir_all(configs.join("subdir")).expect("subdir");
-        fs::create_dir_all(hosts.join("subdir")).expect("host subdir");
-        fs::write(configs.join("bad_utf8.cfg"), [0xFF_u8, 0xFE_u8]).expect("bad utf8");
-        let utf8_err = loader.load(&dir).expect_err("invalid utf8 must fail");
-        assert!(matches!(utf8_err, SnapshotLoadError::Io { .. }));
-
-        fs::remove_dir_all(&dir).ok();
+        fs::create_dir_all(dir.join("configs/subdir")).expect("subdir");
+        fs::create_dir_all(dir.join("hosts/subdir")).expect("host subdir");
+        dir.write("configs/bad_utf8.cfg", [0xFF_u8, 0xFE_u8]);
+        assert!(matches!(
+            loader.load(dir.path()),
+            Err(SnapshotLoadError::Io { .. })
+        ));
     }
 
     #[test]
@@ -2067,77 +1995,38 @@ COMMIT
 
     #[test]
     fn loader_parses_external_bgp_announcements_and_runtime_data() {
-        let dir = temp_dir("ext_bgp_runtime");
-        let configs = dir.join("configs");
-        let batfish = dir.join("batfish");
-        fs::create_dir_all(&configs).expect("configs");
-        fs::create_dir_all(&batfish).expect("batfish");
+        let dir = TempDir::new("loader_ext_bgp");
+        dir.write_all(&[
+            (
+                "configs/r1.cfg",
+                "hostname r1\ninterface GigabitEthernet0/0\n ip address 192.0.2.1 255.255.255.252\n no shutdown\ninterface GigabitEthernet0/1\n ip address 198.51.100.1 255.255.255.252\n no shutdown\n",
+            ),
+            (
+                "external_bgp_announcements.json",
+                r#"{"Announcements":[{"type":"ebgp_sent","network":"203.0.113.0/24","nextHopIp":"192.0.2.2","srcIp":"192.0.2.2","dstNode":"r1","dstVrf":"default","originType":"egp","localPreference":0,"med":25,"originatorIp":"0.0.0.0","asPath":[[65010],[65020,65030]],"communities":[262145,"65010:99"]}]}"#,
+            ),
+            (
+                "batfish/runtime_data.json",
+                r#"{"runtimeData":{"r1":{"interfaces":{"GigabitEthernet0/1":{"lineUp":false}}}}}"#,
+            ),
+        ]);
 
-        fs::write(
-            configs.join("r1.cfg"),
-            "\
-hostname r1
-interface GigabitEthernet0/0
- ip address 192.0.2.1 255.255.255.252
- no shutdown
-interface GigabitEthernet0/1
- ip address 198.51.100.1 255.255.255.252
- no shutdown
-",
-        )
-        .expect("r1.cfg");
-
-        fs::write(
-            dir.join("external_bgp_announcements.json"),
-            r#"{
-  "Announcements": [
-    {
-      "type": "ebgp_sent",
-      "network": "203.0.113.0/24",
-      "nextHopIp": "192.0.2.2",
-      "srcIp": "192.0.2.2",
-      "dstNode": "r1",
-      "dstVrf": "default",
-      "originType": "egp",
-      "localPreference": 0,
-      "med": 25,
-      "originatorIp": "0.0.0.0",
-      "asPath": [[65010], [65020, 65030]],
-      "communities": [262145, "65010:99"]
-    }
-  ]
-}"#,
-        )
-        .expect("external_bgp_announcements.json");
-
-        fs::write(
-            batfish.join("runtime_data.json"),
-            r#"{
-  "runtimeData": {
-    "r1": {
-      "interfaces": {
-        "GigabitEthernet0/1": {
-          "lineUp": false
-        }
-      }
-    }
-  }
-}"#,
-        )
-        .expect("runtime_data.json");
-
-        let loader = BatfishSnapshotLoader::new();
-        let snap = loader.load(&dir).expect("load snapshot");
-
+        let snap = BatfishSnapshotLoader::new()
+            .load(dir.path())
+            .expect("load snapshot");
         assert_eq!(snap.snapshot.external_bgp_announcements().len(), 1);
         let ann = &snap.snapshot.external_bgp_announcements()[0];
-        assert_eq!(ann.dst_node, "r1");
-        assert_eq!(ann.network.to_string(), "203.0.113.0/24");
-        assert_eq!(ann.med, 25);
-        assert_eq!(ann.origin, BgpOrigin::Egp);
+        assert_eq!(
+            (
+                ann.dst_node.as_str(),
+                ann.network.to_string().as_str(),
+                ann.med,
+                ann.origin
+            ),
+            ("r1", "203.0.113.0/24", 25, BgpOrigin::Egp)
+        );
         assert_eq!(ann.as_path, vec![65010, 65020, 65030]);
-        assert!(ann.communities.contains("4:1"));
-        assert!(ann.communities.contains("65010:99"));
+        assert!(ann.communities.contains("4:1") && ann.communities.contains("65010:99"));
 
         let r1 = snap.snapshot.device("r1").expect("r1");
         assert!(r1.neutral.interfaces["GigabitEthernet0/0"].enabled);
@@ -2145,8 +2034,6 @@ interface GigabitEthernet0/1
             !r1.neutral.interfaces["GigabitEthernet0/1"].enabled,
             "runtime_data.json lineUp:false must disable interface"
         );
-
-        fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
@@ -2163,71 +2050,34 @@ interface GigabitEthernet0/1
 
     #[test]
     fn junos_set_hash_comments_and_duplicate_sections_load_cleanly() {
-        let dir = temp_dir("dup_and_junos_comments");
-        let configs = dir.join("configs");
-        fs::create_dir_all(&configs).expect("configs dir");
+        let dir = TempDir::new("loader_dup_junos");
+        dir.write_all(&[
+            (
+                "configs/junos_comments.cfg",
+                "# RANCID-CONTENT-TYPE: juniper\nset #\nset # Sensitive line SCRUBBED by netconan\nset # Sensitive line SCRUBBED by netconan\nset system host-name junos-clean\nset interfaces ge-0/0/0 unit 0 family inet address 10.0.0.1/30\n",
+            ),
+            (
+                "configs/cisco_dups.cfg",
+                "!\nhostname cisco-dups\n!\ninterface GigabitEthernet0/0\n ip address 10.1.0.1 255.255.255.0\n!\ninterface GigabitEthernet0/0\n description merged-second-block\n!\nrouter bgp 65001\n bgp router-id 10.1.0.1\n neighbor 10.1.0.2 remote-as 65002\n!\nrouter bgp 65001\n neighbor 10.1.0.3 remote-as 65003\n!\nipv6 access-list V6_TEST\n deny icmpv6 any any nd\n deny icmpv6 any any nd\n permit ipv6 any any\n!\n",
+            ),
+        ]);
 
-        fs::write(
-            configs.join("junos_comments.cfg"),
-            "# RANCID-CONTENT-TYPE: juniper\n\
-             set #\n\
-             set # Sensitive line SCRUBBED by netconan\n\
-             set # Sensitive line SCRUBBED by netconan\n\
-             set system host-name junos-clean\n\
-             set interfaces ge-0/0/0 unit 0 family inet address 10.0.0.1/30\n",
-        )
-        .expect("write junos config");
-
-        fs::write(
-            configs.join("cisco_dups.cfg"),
-            "!\n\
-hostname cisco-dups\n\
-!\n\
-interface GigabitEthernet0/0\n\
-\x20ip address 10.1.0.1 255.255.255.0\n\
-!\n\
-interface GigabitEthernet0/0\n\
-\x20description merged-second-block\n\
-!\n\
-router bgp 65001\n\
-\x20bgp router-id 10.1.0.1\n\
-\x20neighbor 10.1.0.2 remote-as 65002\n\
-!\n\
-router bgp 65001\n\
-\x20neighbor 10.1.0.3 remote-as 65003\n\
-!\n\
-ipv6 access-list V6_TEST\n\
-\x20deny icmpv6 any any nd\n\
-\x20deny icmpv6 any any nd\n\
-\x20permit ipv6 any any\n\
-!\n",
-        )
-        .expect("write cisco dup config");
-
-        let loader = BatfishSnapshotLoader::new();
-        let loaded = loader.load(&dir).expect("load snapshot with dups & set #");
-
+        let loaded = BatfishSnapshotLoader::new()
+            .load(dir.path())
+            .expect("load snapshot with dups & set #");
         assert!(loaded.snapshot.device("junos-clean").is_some());
         let cisco = loaded.snapshot.device("cisco-dups").expect("cisco-dups");
         assert!(cisco.neutral.interfaces.contains_key("GigabitEthernet0/0"));
         assert_eq!(cisco.neutral.routing.bgp_processes.len(), 1);
         assert_eq!(cisco.neutral.routing.bgp_processes[0].neighbors.len(), 2);
-
-        fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
     fn unit_tests_corpus_loads_via_snapshot_loader() {
-        let Ok(corpus_env) = std::env::var("BATFISH_CORPUS_DIR") else {
+        let Some(unit_tests_dir) = corpus_subdir("tests/parsing-tests/networks/unit-tests") else {
             return;
         };
-        let unit_tests_dir =
-            PathBuf::from(corpus_env).join("tests/parsing-tests/networks/unit-tests");
-        if !unit_tests_dir.is_dir() {
-            return;
-        }
-        let loader = BatfishSnapshotLoader::new();
-        let loaded = loader
+        let loaded = BatfishSnapshotLoader::new()
             .load(&unit_tests_dir)
             .expect("unit-tests corpus must load cleanly without duplicate-section failures");
         assert!(
@@ -2239,13 +2089,9 @@ ipv6 access-list V6_TEST\n\
 
     #[test]
     fn example_live_parse_status_and_outliers_match_golden_refs() {
-        let Ok(corpus_env) = std::env::var("BATFISH_CORPUS_DIR") else {
+        let Some(live_dir) = corpus_subdir("networks/example/live") else {
             return;
         };
-        let live_dir = PathBuf::from(corpus_env).join("networks/example/live");
-        if !live_dir.is_dir() {
-            return;
-        }
         let loaded = BatfishSnapshotLoader::new()
             .load(&live_dir)
             .expect("load networks/example/live");
@@ -2261,31 +2107,25 @@ ipv6 access-list V6_TEST\n\
         );
 
         // 2. outliers.ref: sameDefinition flags ACL 103 on as1border2 and ACL 102 on as2dept1
+        let col = |r: &hier_config_questions::AnswerRow, k: &str| {
+            r.get(k)
+                .and_then(hier_config_questions::AnswerValue::as_str)
+                .map(str::to_string)
+        };
         let same_def = hier_config_questions::OutliersQuestion::new()
             .with_hypothesis("sameDefinition")
             .execute(&loaded.snapshot);
         let pairs: BTreeSet<(String, String)> = same_def
             .rows()
             .iter()
-            .filter_map(|r| {
-                Some((
-                    r.get("structure_name")
-                        .and_then(hier_config_questions::AnswerValue::as_str)?
-                        .to_string(),
-                    r.get("node")
-                        .and_then(hier_config_questions::AnswerValue::as_str)?
-                        .to_string(),
-                ))
-            })
+            .filter_map(|r| Some((col(r, "structure_name")?, col(r, "node")?)))
             .collect();
-        assert!(
-            pairs.contains(&("103".to_string(), "as1border2".to_string())),
-            "missing golden ACL 103 outlier on as1border2; got {pairs:?}"
-        );
-        assert!(
-            pairs.contains(&("102".to_string(), "as2dept1".to_string())),
-            "missing golden ACL 102 outlier on as2dept1; got {pairs:?}"
-        );
+        for (acl, node) in [("103", "as1border2"), ("102", "as2dept1")] {
+            assert!(
+                pairs.contains(&(acl.to_string(), node.to_string())),
+                "missing golden ACL {acl} outlier on {node}; got {pairs:?}"
+            );
+        }
 
         // 3. outliers2.ref: sameName flags host1 & host2 missing router interfaces
         let same_name = hier_config_questions::OutliersQuestion::new()
@@ -2295,11 +2135,7 @@ ipv6 access-list V6_TEST\n\
         let sn_ifaces: BTreeSet<String> = same_name
             .rows()
             .iter()
-            .filter_map(|r| {
-                r.get("structure_name")
-                    .and_then(hier_config_questions::AnswerValue::as_str)
-                    .map(str::to_string)
-            })
+            .filter_map(|r| col(r, "structure_name"))
             .collect();
         for expected in [
             "Ethernet0/0",

@@ -1,13 +1,72 @@
 //! Shared cloud-lowering primitives used across AWS, Azure, and GCP modules.
 
+use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv4Addr};
 
+use hier_config_ir::load_balancer::{
+    LbAlgorithm, LoadBalancerPool, PoolMember, SnatMode, VirtualServer,
+};
+use hier_config_ir::policy_fwd::{NatDirection, NatKind, NatRule};
 use hier_config_ir::{
     AclAction, AclLine, BgpNeighbor, BgpProcess, DEFAULT_VRF, IpAccessList, IpPrefix, IpProtocol,
-    Ipv4Prefix, NeutralConfig, NeutralDeviceConfig, NeutralInterface, PortRange, StaticRoute,
-    StaticRouteNextHop, TcpFlags,
+    Ipv4Prefix, NeutralConfig, NeutralDeviceConfig, NeutralInterface, NeutralVrf, PortRange,
+    StaticRoute, StaticRouteNextHop, TcpFlags,
 };
-use hier_config_topology::{Layer1Edge, Layer1Topology, NetworkSnapshot, NodeInterface};
+use hier_config_topology::{
+    HostEndpoint, Layer1Edge, Layer1Topology, NetworkSnapshot, NodeInterface,
+};
+
+/// Generates `parse_*_snapshot_json`, `load_*_json_into_snapshot`, and
+/// `load_*_json_with_source_into_snapshot` for a cloud provider module.
+macro_rules! define_cloud_json_loaders {
+    (
+        snapshot_ty = $snap:ty, parse_fn = $parse_fn:ident, load_fn = $load_fn:ident,
+        load_with_source_fn = $load_src_fn:ident, lower_fn = $lower_fn:ident,
+        format = $fmt:literal, default_path = $path:literal, label = $label:literal
+    ) => {
+        #[doc = concat!("Parses ", $label, " JSON document into a [`", stringify!($snap), "`].\n\n# Errors\nReturns [`serde_json::Error`] if the JSON is malformed.")]
+        pub fn $parse_fn(json_str: &str) -> Result<$snap, serde_json::Error> {
+            serde_json::from_str(json_str)
+        }
+        #[doc = concat!("Lowers ", $label, " JSON document directly into `snapshot` under `\"", $path, "\"`.\n\n# Errors\nReturns [`serde_json::Error`] if the JSON is malformed.")]
+        pub fn $load_fn(snapshot: &mut NetworkSnapshot, json_str: &str) -> Result<(), serde_json::Error> {
+            $load_src_fn(snapshot, $path, json_str)
+        }
+        #[doc = concat!("Lowers ", $label, " JSON document into `snapshot` and records a `\"", $fmt, "\"` parse status under `file_name`.\n\n# Errors\nReturns [`serde_json::Error`] if the JSON is malformed.")]
+        pub fn $load_src_fn(snapshot: &mut NetworkSnapshot, file_name: &str, json_str: &str) -> Result<(), serde_json::Error> {
+            crate::record_cloud_parse_result(snapshot, file_name, $fmt, $parse_fn(json_str), $lower_fn)
+        }
+    };
+}
+pub(crate) use define_cloud_json_loaders;
+
+/// Declares serde cloud-model structs sharing `Debug, Clone, PartialEq, Eq, Serialize, Deserialize`
+/// and a uniform `#[serde(rename_all = ...)]`, with `= default` shorthand for `#[serde(default)]`.
+macro_rules! cloud_models {
+    ($rename:literal; $(
+        $(#[$smeta:meta])*
+        pub struct $name:ident {
+            $(
+                $(#[$fmeta:meta])*
+                pub $field:ident : $ty:ty $(= $def:ident)?,
+            )*
+        }
+    )*) => {
+        $(
+            $(#[$smeta])*
+            #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+            #[serde(rename_all = $rename)]
+            pub struct $name {
+                $(
+                    $(#[$fmeta])*
+                    $(#[serde($def)])?
+                    pub $field: $ty,
+                )*
+            }
+        )*
+    };
+}
+pub(crate) use cloud_models;
 
 /// Parses a cloud protocol token (`"tcp"`, `"udp"`, `"icmp"`, `"6"`, `"-1"`, `"*"`, etc.).
 pub(crate) fn parse_cloud_proto(raw: &str) -> IpProtocol {
@@ -24,14 +83,10 @@ pub(crate) fn parse_cloud_proto(raw: &str) -> IpProtocol {
 
 /// Parses a single port (`"80"`) or inclusive range (`"8000-8080"`) into a [`PortRange`].
 pub(crate) fn parse_port_range_token(raw: &str) -> Option<PortRange> {
-    let trimmed = raw.trim();
-    if let Some((a, b)) = trimmed.split_once('-') {
-        let s = a.trim().parse::<u16>().ok()?;
-        let e = b.trim().parse::<u16>().ok()?;
-        PortRange::new(s, e).ok()
-    } else {
-        let p = trimmed.parse::<u16>().ok()?;
-        PortRange::new(p, p).ok()
+    let t = raw.trim();
+    match t.split_once('-') {
+        Some((a, b)) => PortRange::new(a.trim().parse().ok()?, b.trim().parse().ok()?).ok(),
+        None => PortRange::new(t.parse().ok()?, t.parse().ok()?).ok(),
     }
 }
 
@@ -105,14 +160,16 @@ pub(crate) fn static_route_v4(prefix: Ipv4Prefix, next_hop: StaticRouteNextHop) 
     StaticRoute::new(IpPrefix::V4(prefix), next_hop)
 }
 
-/// Builds a default-VRF IPv4 [`StaticRoute`] via `IpAddr::V4(nh)`.
-pub(crate) fn static_route_v4_ip(prefix: Ipv4Prefix, nh: Ipv4Addr) -> StaticRoute {
-    static_route_v4(
-        prefix,
-        StaticRouteNextHop::Ip {
-            address: IpAddr::V4(nh),
-        },
-    )
+/// Pushes a default-VRF IPv4 [`StaticRoute`] into `model`.
+pub(crate) fn push_route_v4(
+    model: &mut NeutralConfig,
+    prefix: Ipv4Prefix,
+    next_hop: StaticRouteNextHop,
+) {
+    model
+        .routing
+        .static_routes
+        .push(static_route_v4(prefix, next_hop));
 }
 
 /// Builds a default-VRF IPv4 [`StaticRoute`] with explicit `admin_distance`.
@@ -134,18 +191,14 @@ pub(crate) fn push_unique_static_route(
     next_hop: StaticRouteNextHop,
 ) {
     let ip_pfx = IpPrefix::V4(prefix);
-    if model
+    if !model
         .routing
         .static_routes
         .iter()
         .any(|r| r.vrf == DEFAULT_VRF && r.prefix == ip_pfx && r.next_hop == next_hop)
     {
-        return;
+        push_route_v4(model, prefix, next_hop);
     }
-    model
-        .routing
-        .static_routes
-        .push(static_route_v4(prefix, next_hop));
 }
 
 /// Builds an [`AclLine`] with `action` and optional `sequence`.
@@ -191,6 +244,13 @@ pub(crate) fn acl_rule(
     line.dst_prefix = dst_prefix;
     line.dst_ports = dst_ports;
     line
+}
+
+/// Appends `line` to `lines` with `sequence = Some(*seq)` and advances `*seq` by 10.
+pub(crate) fn push_acl_seq(lines: &mut Vec<AclLine>, seq: &mut u32, mut line: AclLine) {
+    line.sequence = Some(*seq);
+    *seq = seq.saturating_add(10);
+    lines.push(line);
 }
 
 /// Inserts an [`IpAccessList`] with `name` and `lines` into `model.security_mut().ipv4_acls`.
@@ -262,4 +322,303 @@ pub(crate) fn merge_unique_by<T>(
             dst.push(item);
         }
     }
+}
+
+/// Creates a new [`NeutralConfig`] with `system.hostname` set to `hostname`.
+pub(crate) fn new_cloud_router(hostname: impl Into<String>) -> NeutralConfig {
+    let mut model = NeutralConfig::new();
+    model.system.hostname = Some(hostname.into());
+    model
+}
+
+/// Parses an optional IPv4 CIDR string, treating `"*"` and `"any"` as `None`.
+pub(crate) fn parse_opt_v4_prefix(raw: &str) -> Option<Ipv4Prefix> {
+    let trimmed = raw.trim();
+    if trimmed == "*" || trimmed.eq_ignore_ascii_case("any") {
+        None
+    } else {
+        trimmed.parse::<Ipv4Prefix>().ok()
+    }
+}
+
+/// Resolves a cloud load-balancer protocol token to an IP protocol number (default TCP `6`).
+pub(crate) fn parse_lb_proto_num(raw: Option<&str>) -> u8 {
+    raw.and_then(|p| parse_cloud_proto(p).to_number())
+        .unwrap_or(6)
+}
+
+/// Parameters for building a vendor-neutral cloud load balancer pool + virtual server pair.
+pub(crate) struct CloudLbSpec<'a> {
+    pub name: &'a str,
+    pub vip: Ipv4Addr,
+    pub vip_port: Option<u16>,
+    pub protocol: u8,
+    pub backend_ips: &'a [String],
+    pub backend_port: u16,
+    pub health_monitor: &'a str,
+    pub snat: SnatMode,
+    pub deny_self_hairpin: bool,
+}
+
+/// Builds a `(LoadBalancerPool, VirtualServer)` pair from `spec`.
+pub(crate) fn build_cloud_lb_pair(spec: &CloudLbSpec<'_>) -> (LoadBalancerPool, VirtualServer) {
+    let pool_name = format!("{}-pool", spec.name);
+    let members: Vec<PoolMember> = spec
+        .backend_ips
+        .iter()
+        .filter_map(|s| s.parse::<Ipv4Addr>().ok())
+        .map(|ip| PoolMember {
+            address: IpAddr::V4(ip),
+            port: spec.backend_port,
+            weight: 1,
+            enabled: true,
+            track_id: None,
+        })
+        .collect();
+    let pool = LoadBalancerPool {
+        name: pool_name.clone(),
+        algorithm: LbAlgorithm::RoundRobin,
+        members,
+        health_monitor: Some(spec.health_monitor.to_string()),
+    };
+    let vs = VirtualServer {
+        name: spec.name.to_string(),
+        vrf: DEFAULT_VRF.to_string(),
+        vip: IpAddr::V4(spec.vip),
+        vip_port: spec.vip_port,
+        protocol: Some(spec.protocol),
+        pool_name,
+        snat: spec.snat,
+        enabled: true,
+        source_filter_acl: None,
+        deny_self_hairpin: spec.deny_self_hairpin,
+        snat_pool_ips: Vec::new(),
+    };
+    (pool, vs)
+}
+
+/// Inserts a `(LoadBalancerPool, VirtualServer)` pair into `model.services_mut()`.
+pub(crate) fn insert_lb_pair(model: &mut NeutralConfig, pool: LoadBalancerPool, vs: VirtualServer) {
+    model
+        .services_mut()
+        .lb_pools
+        .insert(pool.name.clone(), pool);
+    model
+        .services_mut()
+        .virtual_servers
+        .insert(vs.name.clone(), vs);
+}
+
+/// Parses an IPv4 address string into a `/32` host [`Ipv4Prefix`].
+pub(crate) fn parse_v4_host_prefix(raw: &str) -> Option<Ipv4Prefix> {
+    raw.parse::<Ipv4Addr>()
+        .ok()
+        .and_then(|ip| Ipv4Prefix::new(ip, 32).ok())
+}
+
+/// Connects two routers via symmetric `/31` interfaces named after each other and records the L1 edge.
+pub(crate) fn link_p2p_devices(
+    a_model: &mut NeutralConfig,
+    (a_name, a_ip): (&str, Ipv4Addr),
+    b_model: &mut NeutralConfig,
+    (b_name, b_ip): (&str, Ipv4Addr),
+    extra_l1: &mut Vec<Layer1Edge>,
+) {
+    add_p2p_iface(a_model, b_name, a_ip);
+    add_p2p_iface(b_model, a_name, b_ip);
+    push_l1_edge(extra_l1, a_name, b_name, b_name, a_name);
+}
+
+/// Creates a `/31` peering link between VPC/VNet routers `a` and `b` in `models`.
+pub(crate) fn link_peered_vpcs(
+    models: &mut BTreeMap<String, NeutralConfig>,
+    a: &str,
+    b: &str,
+    ip_a: Ipv4Addr,
+    ip_b: Ipv4Addr,
+    peering_next_hop: &mut BTreeMap<(String, String), Ipv4Addr>,
+    extra_l1: &mut Vec<Layer1Edge>,
+) {
+    let iface_a = format!("peer-{b}");
+    let iface_b = format!("peer-{a}");
+    if let Some(m_a) = models.get_mut(a) {
+        add_p2p_iface(m_a, &iface_a, ip_a);
+    }
+    if let Some(m_b) = models.get_mut(b) {
+        add_p2p_iface(m_b, &iface_b, ip_b);
+    }
+    peering_next_hop.insert((a.to_string(), b.to_string()), ip_b);
+    peering_next_hop.insert((b.to_string(), a.to_string()), ip_a);
+    push_l1_edge(extra_l1, a, iface_a, b, iface_b);
+}
+
+/// Installs unique static routes on `local` for every prefix in `remote` via their peering next-hop.
+pub(crate) fn exchange_peering_prefixes(
+    models: &mut BTreeMap<String, NeutralConfig>,
+    prefixes: &BTreeMap<String, Vec<Ipv4Prefix>>,
+    peering_next_hop: &BTreeMap<(String, String), Ipv4Addr>,
+    local: &str,
+    remote: &str,
+) {
+    if let Some(&nh) = peering_next_hop.get(&(local.to_string(), remote.to_string()))
+        && let Some(remote_pfxs) = prefixes.get(remote)
+        && let Some(local_m) = models.get_mut(local)
+    {
+        for &pfx in remote_pfxs {
+            push_unique_static_route(local_m, pfx, nh_v4(nh));
+        }
+    }
+}
+
+/// Creates a [`HostEndpoint`] with optional ACLs, adds it to `snapshot`, and pushes its L1 edge.
+pub(crate) fn attach_host_endpoint(
+    snapshot: &mut NetworkSnapshot,
+    extra_l1: &mut Vec<Layer1Edge>,
+    (host_id, iface_name): (&str, &str),
+    (ip, plen, gw_ip): (Ipv4Addr, u8, Ipv4Addr),
+    (peer_node, peer_iface): (&str, &str),
+    acls: Option<(Option<IpAccessList>, Option<IpAccessList>)>,
+) -> bool {
+    let Ok(host_pfx) = Ipv4Prefix::new(ip, plen) else {
+        return false;
+    };
+    let mut host = HostEndpoint::new(host_id, iface_name).with_ipv4(host_pfx);
+    host.gateway_ipv4 = Some(gw_ip);
+    if let Some((in_acl, out_acl)) = acls {
+        host.ingress_ipv4_acl = in_acl;
+        host.egress_ipv4_acl = out_acl;
+    }
+    *snapshot = std::mem::take(snapshot).with_host(host);
+    push_l1_edge(extra_l1, host_id, iface_name, peer_node, peer_iface);
+    true
+}
+
+/// Pushes a default-VRF `0.0.0.0/0` IPv4 static route into `model`.
+pub(crate) fn push_default_route_v4(model: &mut NeutralConfig, next_hop: StaticRouteNextHop) {
+    if let Ok(default_pfx) = Ipv4Prefix::new(Ipv4Addr::UNSPECIFIED, 0) {
+        model
+            .routing
+            .static_routes
+            .push(static_route_v4(default_pfx, next_hop));
+    }
+}
+
+/// Builds a [`BgpNeighbor`] for IPv4 `ip` with `remote_as` and `next_hop_self`.
+pub(crate) const fn bgp_neighbor(ip: Ipv4Addr, remote_as: u32, next_hop_self: bool) -> BgpNeighbor {
+    let mut nbr = BgpNeighbor::new(IpAddr::V4(ip));
+    nbr.remote_as = Some(remote_as);
+    nbr.next_hop_self = next_hop_self;
+    nbr
+}
+
+/// Parameters for wiring an eBGP peering interface, neighbor, and optional L1 edge.
+pub(crate) struct EbgpPeerSpec<'a> {
+    pub device_name: &'a str,
+    pub iface_name: &'a str,
+    pub local_ip: &'a str,
+    pub remote_ip: &'a str,
+    pub peer_asn: u32,
+    pub plen: u8,
+    pub next_hop_self: bool,
+    pub remote_device: Option<&'a str>,
+    pub remote_interface: Option<&'a str>,
+}
+
+/// Adds an eBGP peering interface + neighbor + optional L1 edge on `model` / `bgp`.
+/// Returns `Some((local_ip, remote_ip))` if both IP strings parsed cleanly.
+pub(crate) fn add_ebgp_peer_iface(
+    model: &mut NeutralConfig,
+    bgp: &mut BgpProcess,
+    spec: &EbgpPeerSpec<'_>,
+    extra_l1: &mut Vec<Layer1Edge>,
+    configure_nbr: impl FnOnce(&mut BgpNeighbor),
+) -> Option<(Ipv4Addr, Ipv4Addr)> {
+    let local_ip = spec.local_ip.parse::<Ipv4Addr>().ok()?;
+    let remote_ip = spec.remote_ip.parse::<Ipv4Addr>().ok()?;
+    if bgp.router_id.is_none() {
+        bgp.router_id = Some(local_ip);
+    }
+    add_p2p_iface_with_plen(model, spec.iface_name, local_ip, spec.plen);
+    let mut nbr = bgp_neighbor(remote_ip, spec.peer_asn, spec.next_hop_self);
+    configure_nbr(&mut nbr);
+    bgp.neighbors.insert(IpAddr::V4(remote_ip), nbr);
+    if let (Some(rem_dev), Some(rem_if)) = (spec.remote_device, spec.remote_interface) {
+        push_l1_edge(extra_l1, spec.device_name, spec.iface_name, rem_dev, rem_if);
+    }
+    Some((local_ip, remote_ip))
+}
+
+fn nat_rule(
+    name: String,
+    direction: NatDirection,
+    kind: NatKind,
+    match_pfx: Option<Ipv4Prefix>,
+    translated_pfx: Ipv4Prefix,
+    interface: Option<String>,
+    overload: bool,
+) -> NatRule {
+    NatRule {
+        name,
+        direction,
+        kind,
+        match_acl: None,
+        match_prefix: match_pfx.map(IpPrefix::V4),
+        translated_prefix: Some(IpPrefix::V4(translated_pfx)),
+        ip_protocol: None,
+        match_port: None,
+        translated_port: None,
+        pool_name: None,
+        interface,
+        vrf: None,
+        overload,
+        match_route_map: None,
+        reversible: false,
+    }
+}
+
+/// Builds a static 1:1 [`NatRule`].
+pub(crate) fn static_nat_rule(
+    name: String,
+    direction: NatDirection,
+    match_pfx: Ipv4Prefix,
+    translated_pfx: Ipv4Prefix,
+) -> NatRule {
+    nat_rule(
+        name,
+        direction,
+        NatKind::Static,
+        Some(match_pfx),
+        translated_pfx,
+        None,
+        false,
+    )
+}
+
+/// Builds a dynamic SNAT overload [`NatRule`].
+pub(crate) fn snat_overload_rule(
+    name: String,
+    match_pfx: Option<Ipv4Prefix>,
+    translated_pfx: Ipv4Prefix,
+    interface: Option<String>,
+) -> NatRule {
+    nat_rule(
+        name,
+        NatDirection::Source,
+        NatKind::DynamicPool,
+        match_pfx,
+        translated_pfx,
+        interface,
+        true,
+    )
+}
+
+/// Inserts a [`NeutralVrf`] named `name` into `model.vrfs`.
+pub(crate) fn insert_vrf(model: &mut NeutralConfig, name: &str) {
+    model.vrfs.insert(
+        name.to_string(),
+        NeutralVrf {
+            name: name.to_string(),
+            ..Default::default()
+        },
+    );
 }

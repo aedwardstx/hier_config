@@ -5,16 +5,8 @@ use crate::snapshot::{NetworkSnapshot, NodeInterface};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
-/// Canonicalizes a vendor interface name into a lowercase, expanded form suitable
-/// for cross-vendor LLDP/Layer-1 endpoint matching.
-///
-/// Examples:
-/// - `"Gi1/0/1"` / `"GigabitEthernet 1/0/1"` -> `"gigabitethernet1/0/1"`
-/// - `"Te1/1/1"` / `"TenGigabitEthernet1/1/1"` -> `"tengigabitethernet1/1/1"`
-/// - `"Eth1/1"` / `"Et1/1"` / `"Ethernet1/1"` -> `"ethernet1/1"`
-/// - `"Po1"` / `"Port-Channel1"` / `"Port-channel 1"` -> `"port-channel1"`
-/// - `"1/1"` -> `"1/1"` (matched against `"ethernet1/1"` during endpoint resolution)
-/// - `"et-0/0/0"` -> `"et-0/0/0"` (Juniper hyphenated prefixes are preserved)
+/// Canonicalizes a vendor interface name into a lowercase, expanded form for L1/LLDP matching
+/// (e.g. `"Gi1/0/1"` -> `"gigabitethernet1/0/1"`, `"Po1"` -> `"port-channel1"`).
 #[must_use]
 pub fn canonicalize_interface_name(name: &str) -> String {
     let trimmed = name.trim();
@@ -179,30 +171,18 @@ impl Layer1Topology {
             .collect()
     }
 
-    /// Filters this topology against `snapshot`, retaining only non-self-loop
-    /// edges whose endpoints both exist and are administratively enabled.
-    ///
-    /// Endpoint interface names are resolved against `snapshot` using canonical
-    /// interface-name normalization (e.g., `Gi1/0/1` -> `GigabitEthernet1/0/1`).
-    /// Active physical links are symmetrized so both `(node1, node2)` and
-    /// `(node2, node1)` appear in the resulting active topology.
+    /// Retains only non-self-loop edges with enabled endpoints, symmetrized with canonical names.
     #[must_use]
     pub fn filter_active(&self, snapshot: &NetworkSnapshot) -> Self {
         let mut active = Self::new();
-        for edge in &self.edges {
-            if edge.node1 == edge.node2 {
-                continue;
+        for edge in self.edges.iter().filter(|e| e.node1 != e.node2) {
+            if let (Some(ep1), Some(ep2)) = (
+                snapshot.resolve_enabled_endpoint(&edge.node1),
+                snapshot.resolve_enabled_endpoint(&edge.node2),
+            ) && ep1 != ep2
+            {
+                active.add_bidirectional_edge(ep1, ep2);
             }
-            let Some(ep1) = snapshot.resolve_enabled_endpoint(&edge.node1) else {
-                continue;
-            };
-            let Some(ep2) = snapshot.resolve_enabled_endpoint(&edge.node2) else {
-                continue;
-            };
-            if ep1 == ep2 {
-                continue;
-            }
-            active.add_bidirectional_edge(ep1, ep2);
         }
         active
     }

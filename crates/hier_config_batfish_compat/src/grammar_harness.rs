@@ -28,7 +28,7 @@ use hier_config_core::{Driver, Platform, parse_tree, reject_structured_format};
 use hier_config_ir::{NeutralConfig, RenderMode};
 use serde_json::Value;
 
-use crate::loader::{detect_platform, parse_iptables_filter_table};
+use crate::loader::{detect_platform, parse_iptables_filter_table, preprocess_batfish_config};
 
 /// Classification of a file discovered inside a Batfish parsing corpus directory.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -162,6 +162,31 @@ impl VendorGrammarMetrics {
             self.total_residual_lines as f64 / self.total_input_lines as f64
         }
     }
+
+    const fn record(&mut self, result: &FileGrammarResult) {
+        self.files_total += 1;
+        match &result.status {
+            FileExerciseStatus::RoundTripOk
+            | FileExerciseStatus::LoweredWithRoundTripDiff { .. } => {
+                self.parsed_ok += 1;
+                self.lowered_ok += 1;
+                if matches!(result.status, FileExerciseStatus::RoundTripOk) {
+                    self.strict_roundtrip_ok += 1;
+                } else {
+                    self.strict_roundtrip_diff += 1;
+                }
+                self.total_input_lines += result.input_lines;
+                self.total_residual_lines += result.residual_lines;
+            }
+            FileExerciseStatus::LowerError { .. } => {
+                self.parsed_ok += 1;
+                self.lower_errors += 1;
+                self.total_input_lines += result.input_lines;
+            }
+            FileExerciseStatus::ParseError { .. } => self.parse_errors += 1,
+            FileExerciseStatus::AuxiliaryChecked { .. } => {}
+        }
+    }
 }
 
 /// Aggregate report produced by [`GrammarHarness`].
@@ -263,33 +288,11 @@ impl GrammarHarness {
                     let vendor_key = result
                         .platform
                         .map_or_else(|| "unknown".to_owned(), |p| p.as_str().to_owned());
-                    let metrics = report.by_vendor.entry(vendor_key).or_default();
-                    metrics.files_total += 1;
-                    match &result.status {
-                        FileExerciseStatus::RoundTripOk => {
-                            metrics.parsed_ok += 1;
-                            metrics.lowered_ok += 1;
-                            metrics.strict_roundtrip_ok += 1;
-                            metrics.total_input_lines += result.input_lines;
-                            metrics.total_residual_lines += result.residual_lines;
-                        }
-                        FileExerciseStatus::LoweredWithRoundTripDiff { .. } => {
-                            metrics.parsed_ok += 1;
-                            metrics.lowered_ok += 1;
-                            metrics.strict_roundtrip_diff += 1;
-                            metrics.total_input_lines += result.input_lines;
-                            metrics.total_residual_lines += result.residual_lines;
-                        }
-                        FileExerciseStatus::LowerError { .. } => {
-                            metrics.parsed_ok += 1;
-                            metrics.lower_errors += 1;
-                            metrics.total_input_lines += result.input_lines;
-                        }
-                        FileExerciseStatus::ParseError { .. } => {
-                            metrics.parse_errors += 1;
-                        }
-                        FileExerciseStatus::AuxiliaryChecked { .. } => {}
-                    }
+                    report
+                        .by_vendor
+                        .entry(vendor_key)
+                        .or_default()
+                        .record(&result);
                 }
                 CorpusFileKind::HostJson
                 | CorpusFileKind::Iptables
@@ -340,51 +343,31 @@ impl GrammarHarness {
         platform: Platform,
         raw_text: &str,
     ) -> FileGrammarResult {
-        let cleaned = preprocess_config_text(platform, raw_text);
+        let cleaned = preprocess_batfish_config(platform, raw_text);
         let input_lines = cleaned.lines().filter(|l| !l.trim().is_empty()).count();
+        let fail = |status| {
+            FileGrammarResult::device(relative_path, platform, status, input_lines, 0, true)
+        };
 
         if let Err(err) = reject_structured_format(&cleaned) {
-            return FileGrammarResult::device(
-                relative_path,
-                platform,
-                FileExerciseStatus::ParseError {
-                    message: err.to_string(),
-                },
-                input_lines,
-                0,
-                true,
-            );
+            return fail(FileExerciseStatus::ParseError {
+                message: err.to_string(),
+            });
         }
-
         let tree = match parse_tree(Driver::for_platform(platform), &cleaned) {
             Ok(tree) => tree,
             Err(err) => {
-                return FileGrammarResult::device(
-                    relative_path,
-                    platform,
-                    FileExerciseStatus::ParseError {
-                        message: err.to_string(),
-                    },
-                    input_lines,
-                    0,
-                    true,
-                );
+                return fail(FileExerciseStatus::ParseError {
+                    message: err.to_string(),
+                });
             }
         };
-
         let lowered_first = match lower_tree(&tree) {
             Ok(cfg) => cfg,
             Err(err) => {
-                return FileGrammarResult::device(
-                    relative_path,
-                    platform,
-                    FileExerciseStatus::LowerError {
-                        message: err.to_string(),
-                    },
-                    input_lines,
-                    0,
-                    true,
-                );
+                return fail(FileExerciseStatus::LowerError {
+                    message: err.to_string(),
+                });
             }
         };
 
@@ -450,50 +433,16 @@ pub fn classify_corpus_file(rel_path: &Path) -> CorpusFileKind {
     CorpusFileKind::Other
 }
 
-fn preprocess_config_text(platform: Platform, config_text: &str) -> String {
-    let mut out = String::with_capacity(config_text.len());
-    for line in config_text.lines() {
-        let trimmed = line.trim();
-        if (trimmed.starts_with('!') || trimmed.starts_with('#'))
-            && trimmed.get(1..).is_some_and(|rest| {
-                rest.trim_start()
-                    .to_ascii_lowercase()
-                    .starts_with("rancid-content-type:")
-            })
-        {
-            continue;
-        }
-        if platform == Platform::JuniperJunos && trimmed.starts_with('#') {
-            continue;
-        }
-        if matches!(
-            platform,
-            Platform::CiscoIos | Platform::CiscoNxos | Platform::AristaEos
-        ) && trimmed == "exit-address-family"
-        {
-            continue;
-        }
-        out.push_str(line);
-        out.push('\n');
-    }
-    out
-}
-
 fn collect_files_sorted(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), GrammarHarnessError> {
-    let entries = fs::read_dir(dir).map_err(|err| GrammarHarnessError::Io {
+    let io_err = |err: std::io::Error| GrammarHarnessError::Io {
         path: dir.to_path_buf(),
         message: err.to_string(),
-    })?;
+    };
     let mut children = Vec::new();
-    for entry in entries {
-        let entry = entry.map_err(|err| GrammarHarnessError::Io {
-            path: dir.to_path_buf(),
-            message: err.to_string(),
-        })?;
-        children.push(entry.path());
+    for entry in fs::read_dir(dir).map_err(io_err)? {
+        children.push(entry.map_err(io_err)?.path());
     }
     children.sort();
-
     for path in children {
         if path.is_dir() {
             collect_files_sorted(&path, out)?;
@@ -515,14 +464,17 @@ pub struct OfflineGrammarFixture {
     pub config_text: &'static str,
 }
 
+macro_rules! grammar_fixtures {
+    ($( $name:literal, $platform:ident => $text:literal ; )*) => {
+        &[$(OfflineGrammarFixture { name: $name, platform: Platform::$platform, config_text: $text },)*]
+    };
+}
+
 /// Fast, self-contained offline grammar fixtures exercising Cisco IOS, NX-OS,
 /// IOS-XR, Arista EOS, Juniper Junos, Fortinet `FortiOS`, `VyOS`, ACL, NAT, PBR,
 /// Zone Firewall, and STP syntax.
-pub const OFFLINE_GRAMMAR_FIXTURES: &[OfflineGrammarFixture] = &[
-    OfflineGrammarFixture {
-        name: "cisco_ios_core_routing",
-        platform: Platform::CiscoIos,
-        config_text: "\
+pub const OFFLINE_GRAMMAR_FIXTURES: &[OfflineGrammarFixture] = grammar_fixtures! {
+    "cisco_ios_core_routing", CiscoIos => "\
 hostname ios-r1
 interface Loopback0
  ip address 192.0.2.1 255.255.255.255
@@ -539,12 +491,8 @@ router bgp 65001
  neighbor 198.51.100.2 remote-as 65002
  network 192.0.2.1 mask 255.255.255.255
 ip route 203.0.113.0 255.255.255.0 198.51.100.2
-",
-    },
-    OfflineGrammarFixture {
-        name: "cisco_nxos_datacenter",
-        platform: Platform::CiscoNxos,
-        config_text: "\
+";
+    "cisco_nxos_datacenter", CiscoNxos => "\
 hostname nxos-leaf1
 feature bgp
 feature ospf
@@ -560,12 +508,8 @@ interface loopback0
 router bgp 65100
  router-id 192.0.2.10
  neighbor 198.51.100.6 remote-as 65200
-",
-    },
-    OfflineGrammarFixture {
-        name: "cisco_xr_edge",
-        platform: Platform::CiscoXr,
-        config_text: "\
+";
+    "cisco_xr_edge", CiscoXr => "\
 hostname xr-pe1
 interface Loopback0
  ipv4 address 192.0.2.20 255.255.255.255
@@ -579,12 +523,8 @@ router bgp 65010
  bgp router-id 192.0.2.20
  neighbor 198.51.100.10
   remote-as 65020
-",
-    },
-    OfflineGrammarFixture {
-        name: "arista_eos_leaf",
-        platform: Platform::AristaEos,
-        config_text: "\
+";
+    "arista_eos_leaf", AristaEos => "\
 hostname eos-leaf1
 vrf instance PROD
 vlan 20
@@ -598,12 +538,8 @@ ip routing
 router bgp 65300
  router-id 192.0.2.30
  neighbor 198.51.100.14 remote-as 65301
-",
-    },
-    OfflineGrammarFixture {
-        name: "juniper_junos_set_syntax",
-        platform: Platform::JuniperJunos,
-        config_text: "\
+";
+    "juniper_junos_set_syntax", JuniperJunos => "\
 set system host-name junos-r1
 set interfaces ge-0/0/0 unit 0 family inet address 198.51.100.17/30
 set interfaces lo0 unit 0 family inet address 192.0.2.40/32
@@ -612,12 +548,8 @@ set routing-options autonomous-system 65400
 set routing-options static route 203.0.113.0/24 next-hop 198.51.100.18
 set protocols bgp group EBGP peer-as 65401
 set protocols bgp group EBGP neighbor 198.51.100.18
-",
-    },
-    OfflineGrammarFixture {
-        name: "fortinet_fortios_firewall",
-        platform: Platform::FortinetFortios,
-        config_text: "\
+";
+    "fortinet_fortios_firewall", FortinetFortios => "\
 config system global
     set hostname fortigate-fw1
 end
@@ -634,22 +566,14 @@ config firewall policy
         set action accept
     next
 end
-",
-    },
-    OfflineGrammarFixture {
-        name: "vyos_edge_router",
-        platform: Platform::Vyos,
-        config_text: "\
+";
+    "vyos_edge_router", Vyos => "\
 set system host-name vyos-r1
 set interfaces ethernet eth0 address 198.51.100.25/30
 set interfaces loopback lo address 192.0.2.50/32
 set protocols static route 203.0.113.0/24 next-hop 198.51.100.26
-",
-    },
-    OfflineGrammarFixture {
-        name: "ios_acl_nat_pbr",
-        platform: Platform::CiscoIos,
-        config_text: "\
+";
+    "ios_acl_nat_pbr", CiscoIos => "\
 hostname ios-nat-pbr
 ip access-list extended EDGE_IN
  permit tcp 192.0.2.0 0.0.0.255 198.51.100.0 0.0.0.255 eq 443
@@ -668,12 +592,8 @@ interface GigabitEthernet0/1
  ip address 203.0.113.1 255.255.255.252
  ip nat outside
 ip nat inside source list NAT_SRC interface GigabitEthernet0/1 overload
-",
-    },
-    OfflineGrammarFixture {
-        name: "ios_zone_firewall",
-        platform: Platform::CiscoIos,
-        config_text: "\
+";
+    "ios_zone_firewall", CiscoIos => "\
 hostname ios-zbfw
 zone security INSIDE
 zone security OUTSIDE
@@ -685,12 +605,8 @@ interface GigabitEthernet0/0
 interface GigabitEthernet0/1
  ip address 198.51.100.1 255.255.255.252
  zone-member security OUTSIDE
-",
-    },
-    OfflineGrammarFixture {
-        name: "ios_stp_switching",
-        platform: Platform::CiscoIos,
-        config_text: "\
+";
+    "ios_stp_switching", CiscoIos => "\
 hostname ios-sw1
 spanning-tree mode rapid-pvst
 spanning-tree vlan 10 priority 4096
@@ -703,9 +619,8 @@ interface GigabitEthernet0/1
 interface GigabitEthernet0/2
  switchport mode trunk
  switchport trunk allowed vlan 10,20
-",
-    },
-];
+";
+};
 
 /// Exercises the non-tree Linux (`ip`/`tc` + `iptables`) and Load Balancer
 /// (F5 BIG-IP, A10 SLB, `HAProxy`) codecs offline, returning the count of
@@ -839,48 +754,30 @@ mod tests {
 
     #[test]
     fn exercise_directory_and_non_roundtrip_mode() {
-        let tmp = std::env::temp_dir().join(format!(
-            "hier_config_grammar_harness_test_{}",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&tmp);
-        fs::create_dir_all(tmp.join("configs")).expect("mkdir configs");
-        fs::create_dir_all(tmp.join("hosts")).expect("mkdir hosts");
-        fs::create_dir_all(tmp.join("iptables")).expect("mkdir iptables");
-        fs::create_dir_all(tmp.join("aws_configs")).expect("mkdir aws_configs");
-
-        fs::write(
-            tmp.join("configs/r1.cfg"),
-            "! RANCID-CONTENT-TYPE: cisco\nhostname r1\ninterface Loopback0\n ip address 192.0.2.1 255.255.255.255\n",
-        )
-        .expect("write r1");
-        fs::write(tmp.join("configs/bad.cfg"), r#"{"json": true}"#).expect("write bad");
-        fs::write(
-            tmp.join("configs/rt_diff.cfg"),
-            "set system host-name j-diff\nset interfaces ge-0/0/0 unit 0 family inet address 198.51.100.1/30\nset routing-options static route 203.0.113.0/24 next-hop 198.51.100.2\n",
-        )
-        .expect("write rt_diff");
-        fs::write(
-            tmp.join("configs/dup_sec.cfg"),
-            "interface Loopback0\n ip address 192.0.2.1 255.255.255.255\ninterface Loopback0\n ip address 192.0.2.2 255.255.255.255\n",
-        )
-        .expect("write dup_sec");
-        fs::write(
-            tmp.join("hosts/h1.json"),
-            r#"{"hostname": "h1", "hostInterfaces": {}}"#,
-        )
-        .expect("write h1");
-        fs::write(tmp.join("aws_configs/gw.json"), r#"{"NatGateways": []}"#).expect("write aws");
-        fs::write(
-            tmp.join("iptables/h1.iptables"),
-            "*filter\n:INPUT ACCEPT [0:0]\nCOMMIT\n",
-        )
-        .expect("write iptables");
-        fs::write(tmp.join("README.txt"), "info\n").expect("write readme");
+        let tmp = crate::test_util::TempDir::new("grammar_harness");
+        tmp.write_all(&[
+            (
+                "configs/r1.cfg",
+                "! RANCID-CONTENT-TYPE: cisco\nhostname r1\ninterface Loopback0\n ip address 192.0.2.1 255.255.255.255\n",
+            ),
+            ("configs/bad.cfg", r#"{"json": true}"#),
+            (
+                "configs/rt_diff.cfg",
+                "set system host-name j-diff\nset interfaces ge-0/0/0 unit 0 family inet address 198.51.100.1/30\nset routing-options static route 203.0.113.0/24 next-hop 198.51.100.2\n",
+            ),
+            (
+                "configs/dup_sec.cfg",
+                "interface Loopback0\n ip address 192.0.2.1 255.255.255.255\ninterface Loopback0\n ip address 192.0.2.2 255.255.255.255\n",
+            ),
+            ("hosts/h1.json", r#"{"hostname": "h1", "hostInterfaces": {}}"#),
+            ("aws_configs/gw.json", r#"{"NatGateways": []}"#),
+            ("iptables/h1.iptables", "*filter\n:INPUT ACCEPT [0:0]\nCOMMIT\n"),
+            ("README.txt", "info\n"),
+        ]);
 
         let harness = GrammarHarness::new();
         let report = harness
-            .exercise_directory(&tmp)
+            .exercise_directory(tmp.path())
             .expect("exercise_directory");
         assert_eq!(report.total_files, 8);
         assert_eq!(report.device_config_files, 4);
@@ -890,9 +787,7 @@ mod tests {
         assert!(report.by_vendor.contains_key("juniper_junos"));
         assert_eq!(report.by_vendor["cisco_ios"].parse_errors, 2);
 
-        let default_harness = GrammarHarness::default();
-        assert!(!default_harness.check_strict_roundtrip);
-
+        assert!(!GrammarHarness::default().check_strict_roundtrip);
         let fast_harness = GrammarHarness {
             check_strict_roundtrip: false,
         };
@@ -915,18 +810,24 @@ mod tests {
         ));
 
         // Junos comments & exit-address-family preprocessing
-        let junos_res = harness.exercise_device_config(
-            Path::new("junos.cfg"),
-            Platform::JuniperJunos,
-            "# Junos comment\nset system host-name j1\n",
-        );
-        assert!(junos_res.deterministic);
-        let ios_af_res = harness.exercise_device_config(
-            Path::new("af.cfg"),
-            Platform::CiscoIos,
-            "hostname r2\nrouter bgp 65001\n address-family ipv4\n exit-address-family\n",
-        );
-        assert!(ios_af_res.deterministic);
+        for (name, platform, cfg) in [
+            (
+                "junos.cfg",
+                Platform::JuniperJunos,
+                "# Junos comment\nset system host-name j1\n",
+            ),
+            (
+                "af.cfg",
+                Platform::CiscoIos,
+                "hostname r2\nrouter bgp 65001\n address-family ipv4\n exit-address-family\n",
+            ),
+        ] {
+            assert!(
+                harness
+                    .exercise_device_config(Path::new(name), platform, cfg)
+                    .deterministic
+            );
+        }
 
         // Nonexistent directory returns Io error
         assert!(
@@ -934,7 +835,5 @@ mod tests {
                 .exercise_directory(&tmp.join("nonexistent"))
                 .is_err()
         );
-
-        let _ = fs::remove_dir_all(&tmp);
     }
 }

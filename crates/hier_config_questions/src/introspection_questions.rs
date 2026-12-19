@@ -1563,13 +1563,10 @@ impl OutliersQuestion {
             for (node, actual) in &node_vals {
                 if actual.as_str() != majority_val {
                     rows.push(answer_row! {
-                        "node" => node.as_str(), "property" => prop.as_str(),
-                        "actual_value" => actual.as_str(),
-                        "majority_value" => majority_val,
-                        "majority_count" => majority_count,
+                        "node" => node.as_str(), "property" => prop.as_str(), "actual_value" => actual.as_str(),
+                        "majority_value" => majority_val, "majority_count" => majority_count,
                         "cohort_size" => cohort_size, "hypothesis" => "property",
-                        "structure_type" => AnswerValue::Null,
-                        "structure_name" => AnswerValue::Null,
+                        "structure_type" => None::<&str>, "structure_name" => None::<&str>,
                     });
                 }
             }
@@ -1613,14 +1610,10 @@ impl OutliersQuestion {
             for (node, actual_def) in &node_defs {
                 if actual_def.as_str() != majority_def {
                     rows.push(answer_row! {
-                        "node" => node.as_str(), "property" => prop_key.as_str(),
-                        "actual_value" => actual_def.as_str(),
-                        "majority_value" => majority_def,
-                        "majority_count" => majority_count,
-                        "cohort_size" => cohort_size,
-                        "hypothesis" => "sameDefinition",
-                        "structure_type" => stype.as_str(),
-                        "structure_name" => sname.as_str(),
+                        "node" => node.as_str(), "property" => prop_key.as_str(), "actual_value" => actual_def.as_str(),
+                        "majority_value" => majority_def, "majority_count" => majority_count,
+                        "cohort_size" => cohort_size, "hypothesis" => "sameDefinition",
+                        "structure_type" => Some(stype.as_str()), "structure_name" => Some(sname.as_str()),
                     });
                 }
             }
@@ -1683,12 +1676,10 @@ impl OutliersQuestion {
             }
             for node in all_nodes.difference(&present_nodes) {
                 rows.push(answer_row! {
-                    "node" => node.as_str(), "property" => prop_key.as_str(),
-                    "actual_value" => "absent", "majority_value" => "present",
-                    "majority_count" => majority_count,
+                    "node" => node.as_str(), "property" => prop_key.as_str(), "actual_value" => "absent",
+                    "majority_value" => "present", "majority_count" => majority_count,
                     "cohort_size" => cohort_size, "hypothesis" => "sameName",
-                    "structure_type" => stype.as_str(),
-                    "structure_name" => sname.as_str(),
+                    "structure_type" => Some(stype.as_str()), "structure_name" => Some(sname.as_str()),
                 });
             }
         }
@@ -1828,7 +1819,7 @@ impl CompareSameNameQuestion {
 mod tests {
     use super::*;
     use crate::test_support::{cfg, v4_pfx};
-    use hier_config_ir::{AclAction, AclLine, IpAccessList, IpProtocol, NeutralInterface};
+    use hier_config_ir::{AclAction, AclLine, IpAccessList, NeutralInterface};
     use hier_config_topology::HostEndpoint;
 
     fn make_acl(name: &str, prefixes: &[&str]) -> IpAccessList {
@@ -1836,26 +1827,10 @@ mod tests {
             name: name.to_string(),
             lines: prefixes
                 .iter()
-                .map(|p| AclLine {
-                    name: None,
-                    sequence: None,
-                    action: AclAction::Permit,
-                    protocol: IpProtocol::Any,
-                    src_prefix: Some(v4_pfx(p)),
-                    dst_prefix: None,
-                    src_ports: Vec::new(),
-                    dst_ports: Vec::new(),
-                    tcp_flags: None,
-                    icmp_type: None,
-                    icmp_code: None,
-                    log: false,
-                    src_object_group: None,
-                    dst_object_group: None,
-                    service_object_group: None,
-                    dscps: Vec::new(),
-                    ttl: None,
-                    tracked: false,
-                    interface_match: None,
+                .map(|p| {
+                    let mut line = AclLine::new(AclAction::Permit);
+                    line.src_prefix = Some(v4_pfx(p));
+                    line
                 })
                 .collect(),
         }

@@ -107,200 +107,99 @@ pub const KNOWN_BATFISH_PARAM_TYPES: &[&str] = &[
     "vxlanVniPropertySpec",
 ];
 
-const fn s_entry(
-    name: &'static str,
-    hier_config_equivalent: &'static str,
-    status: QuestionMappingStatus,
-) -> QuestionCatalogEntry {
-    QuestionCatalogEntry {
-        name,
-        tier: TemplateTier::Stable,
-        hier_config_equivalent,
-        status,
-    }
-}
-
-const fn e_entry(
-    name: &'static str,
-    hier_config_equivalent: &'static str,
-    status: QuestionMappingStatus,
-) -> QuestionCatalogEntry {
-    QuestionCatalogEntry {
-        name,
-        tier: TemplateTier::Experimental,
-        hier_config_equivalent,
-        status,
-    }
+macro_rules! catalog_entries {
+    ($( $tier:ident : $name:literal => $equiv:literal, $status:ident ; )*) => {
+        &[$(
+            QuestionCatalogEntry {
+                name: $name,
+                tier: TemplateTier::$tier,
+                hier_config_equivalent: $equiv,
+                status: QuestionMappingStatus::$status,
+            },
+        )*]
+    };
 }
 
 /// Exhaustive static catalog of all 75 upstream Batfish question templates
 /// (`27` stable + `48` experimental).
-pub const BATFISH_QUESTION_CATALOG: &[QuestionCatalogEntry] = {
-    use QuestionMappingStatus::{BatfishInternal as B, Implemented as I, Planned as P};
-    use {e_entry as e, s_entry as s};
-    &[
-        // ── Stable (27) ──────────────────────────────────────────────────────
-        s(
-            "aaaAuthenticationLogin",
-            "AaaAuthenticationLoginQuestion",
-            P,
-        ),
-        s("bgpEdges", "EdgesQuestion(EdgeType::Bgp)", I),
-        s("bgpRib", "BgpRibQuestion", I),
-        s("definedStructures", "DefinedStructuresQuestion", P),
-        s("edges", "EdgesQuestion", I),
-        s("eigrpEdges", "EigrpEdgesQuestion", P),
-        s("evpnRib", "EvpnRibQuestion", I),
-        s("fileParseStatus", "FileParseStatusQuestion", P),
-        s("initIssues", "InitIssuesQuestion", P),
-        s("ipOwners", "IpOwnersQuestion", I),
-        s("ipsecEdges", "IpsecEdgesQuestion", I),
-        s("ipsecSessionStatus", "IpsecSessionStatusQuestion", P),
-        s("isisEdges", "IsisEdgesQuestion", I),
-        s("layer1Edges", "EdgesQuestion(EdgeType::Layer1)", I),
-        s("layer3Edges", "EdgesQuestion(EdgeType::Layer3)", I),
-        s("lpmRoutes", "LpmRoutesQuestion", I),
-        s("ospfEdges", "EdgesQuestion(EdgeType::Ospf)", I),
-        s("parseWarning", "ParseWarningQuestion", P),
-        s("referencedStructures", "ReferencedStructuresQuestion", P),
-        s("routes", "RoutesQuestion", I),
-        s("testFilters", "TestFiltersQuestion", I),
-        s("undefinedReferences", "UndefinedReferencesQuestion", I),
-        s("unusedStructures", "UnusedStructuresQuestion", I),
-        s(
-            "userProvidedLayer1Edges",
-            "UserProvidedLayer1EdgesQuestion",
-            P,
-        ),
-        s("viConversionStatus", "ViConversionStatusQuestion", P),
-        s("viConversionWarning", "ViConversionWarningQuestion", P),
-        s("vxlanEdges", "VxlanEdgesQuestion", I),
-        // ── Experimental (48) ────────────────────────────────────────────────
-        e("a10VirtualServerConfiguration", "VirtualServersQuestion", I),
-        e("bgpPeerConfiguration", "BgpPeerConfigurationQuestion", P),
-        e(
-            "bgpProcessConfiguration",
-            "BgpProcessConfigurationQuestion",
-            P,
-        ),
-        e(
-            "bgpSessionCompatibility",
-            "BgpSessionCompatibilityQuestion",
-            I,
-        ),
-        e("bgpSessionStatus", "BgpSessionStatusQuestion", P),
-        e(
-            "bidirectionalReachability",
-            "BidirectionalReachabilityQuestion",
-            P,
-        ),
-        e(
-            "bidirectionalTraceroute",
-            "BidirectionalTracerouteQuestion",
-            I,
-        ),
-        e("compareFilters", "CompareFiltersQuestion", P),
-        e(
-            "comparePeerGroupPolicies",
-            "ComparePeerGroupPoliciesQuestion",
-            P,
-        ),
-        e("compareRoutePolicies", "CompareRoutePoliciesQuestion", P),
-        e("detectLoops", "DetectLoopsQuestion", P),
-        e(
-            "differentialReachability",
-            "DifferentialReachabilityQuestion",
-            I,
-        ),
-        e("evpnL3VniProperties", "VxlanVniPropertiesQuestion", I),
-        e("f5BigipVipConfiguration", "VirtualServersQuestion", I),
-        e(
-            "filterLineReachability",
-            "FilterLineReachabilityQuestion",
-            I,
-        ),
-        e("filterTable", "FilterTableQuestion", P),
-        e(
-            "findMatchingFilterLines",
-            "FindMatchingFilterLinesQuestion",
-            P,
-        ),
-        e("hsrpProperties", "VrrpHsrpPropertiesQuestion", I),
-        e("interfaceMtu", "InterfaceMtuQuestion", P),
-        e("interfaceProperties", "InterfacePropertiesQuestion", I),
-        e(
-            "loopbackMultipathConsistency",
-            "LoopbackMultipathConsistencyQuestion",
-            P,
-        ),
-        e("mlagProperties", "MlagPropertiesQuestion", I),
-        e("multipathConsistency", "MultipathConsistencyQuestion", P),
-        e("namedStructures", "NamedStructuresQuestion", P),
-        e("nodeProperties", "NodePropertiesQuestion", P),
-        e("ospfAreaConfiguration", "OspfAreaConfigurationQuestion", P),
-        e(
-            "ospfInterfaceConfiguration",
-            "OspfInterfaceConfigurationQuestion",
-            P,
-        ),
-        e(
-            "ospfProcessConfiguration",
-            "OspfProcessConfigurationQuestion",
-            P,
-        ),
-        e(
-            "ospfSessionCompatibility",
-            "OspfSessionCompatibilityQuestion",
-            I,
-        ),
-        e("prefixTracer", "PrefixTracerQuestion", P),
-        e("reachability", "ReachabilityQuestion", I),
-        e(
-            "resolveFilterSpecifier",
-            "ResolveFilterSpecifierQuestion",
-            P,
-        ),
-        e(
-            "resolveInterfaceSpecifier",
-            "ResolveInterfaceSpecifierQuestion",
-            P,
-        ),
-        e("resolveIpSpecifier", "ResolveIpSpecifierQuestion", P),
-        e(
-            "resolveIpsOfLocationSpecifier",
-            "ResolveIpsOfLocationSpecifierQuestion",
-            P,
-        ),
-        e(
-            "resolveLocationSpecifier",
-            "ResolveLocationSpecifierQuestion",
-            P,
-        ),
-        e("resolveNodeSpecifier", "ResolveNodeSpecifierQuestion", P),
-        e("searchFilters", "SearchFiltersQuestion", I),
-        e("searchRoutePolicies", "SearchRoutePoliciesQuestion", P),
-        e("snmpCommunityClients", "SnmpCommunityClientsQuestion", P),
-        e(
-            "subnetMultipathConsistency",
-            "SubnetMultipathConsistencyQuestion",
-            P,
-        ),
-        e(
-            "switchedVlanProperties",
-            "SwitchedVlanPropertiesQuestion",
-            P,
-        ),
-        e("testRoutePolicies", "TestRoutePoliciesQuestion", I),
-        e("traceroute", "TracerouteQuestion", I),
-        e(
-            "transferBDDValidation",
-            "BatfishInternal(MinesweeperBDD)",
-            B,
-        ),
-        e("viModel", "NeutralDeviceConfig", B),
-        e("vrrpProperties", "VrrpHsrpPropertiesQuestion", I),
-        e("vxlanVniProperties", "VxlanVniPropertiesQuestion", I),
-    ]
+pub const BATFISH_QUESTION_CATALOG: &[QuestionCatalogEntry] = catalog_entries! {
+    // ── Stable (27) ──────────────────────────────────────────────────────────
+    Stable: "aaaAuthenticationLogin" => "AaaAuthenticationLoginQuestion", Planned;
+    Stable: "bgpEdges" => "EdgesQuestion(EdgeType::Bgp)", Implemented;
+    Stable: "bgpRib" => "BgpRibQuestion", Implemented;
+    Stable: "definedStructures" => "DefinedStructuresQuestion", Planned;
+    Stable: "edges" => "EdgesQuestion", Implemented;
+    Stable: "eigrpEdges" => "EigrpEdgesQuestion", Planned;
+    Stable: "evpnRib" => "EvpnRibQuestion", Implemented;
+    Stable: "fileParseStatus" => "FileParseStatusQuestion", Planned;
+    Stable: "initIssues" => "InitIssuesQuestion", Planned;
+    Stable: "ipOwners" => "IpOwnersQuestion", Implemented;
+    Stable: "ipsecEdges" => "IpsecEdgesQuestion", Implemented;
+    Stable: "ipsecSessionStatus" => "IpsecSessionStatusQuestion", Planned;
+    Stable: "isisEdges" => "IsisEdgesQuestion", Implemented;
+    Stable: "layer1Edges" => "EdgesQuestion(EdgeType::Layer1)", Implemented;
+    Stable: "layer3Edges" => "EdgesQuestion(EdgeType::Layer3)", Implemented;
+    Stable: "lpmRoutes" => "LpmRoutesQuestion", Implemented;
+    Stable: "ospfEdges" => "EdgesQuestion(EdgeType::Ospf)", Implemented;
+    Stable: "parseWarning" => "ParseWarningQuestion", Planned;
+    Stable: "referencedStructures" => "ReferencedStructuresQuestion", Planned;
+    Stable: "routes" => "RoutesQuestion", Implemented;
+    Stable: "testFilters" => "TestFiltersQuestion", Implemented;
+    Stable: "undefinedReferences" => "UndefinedReferencesQuestion", Implemented;
+    Stable: "unusedStructures" => "UnusedStructuresQuestion", Implemented;
+    Stable: "userProvidedLayer1Edges" => "UserProvidedLayer1EdgesQuestion", Planned;
+    Stable: "viConversionStatus" => "ViConversionStatusQuestion", Planned;
+    Stable: "viConversionWarning" => "ViConversionWarningQuestion", Planned;
+    Stable: "vxlanEdges" => "VxlanEdgesQuestion", Implemented;
+    // ── Experimental (48) ────────────────────────────────────────────────────
+    Experimental: "a10VirtualServerConfiguration" => "VirtualServersQuestion", Implemented;
+    Experimental: "bgpPeerConfiguration" => "BgpPeerConfigurationQuestion", Planned;
+    Experimental: "bgpProcessConfiguration" => "BgpProcessConfigurationQuestion", Planned;
+    Experimental: "bgpSessionCompatibility" => "BgpSessionCompatibilityQuestion", Implemented;
+    Experimental: "bgpSessionStatus" => "BgpSessionStatusQuestion", Planned;
+    Experimental: "bidirectionalReachability" => "BidirectionalReachabilityQuestion", Planned;
+    Experimental: "bidirectionalTraceroute" => "BidirectionalTracerouteQuestion", Implemented;
+    Experimental: "compareFilters" => "CompareFiltersQuestion", Planned;
+    Experimental: "comparePeerGroupPolicies" => "ComparePeerGroupPoliciesQuestion", Planned;
+    Experimental: "compareRoutePolicies" => "CompareRoutePoliciesQuestion", Planned;
+    Experimental: "detectLoops" => "DetectLoopsQuestion", Planned;
+    Experimental: "differentialReachability" => "DifferentialReachabilityQuestion", Implemented;
+    Experimental: "evpnL3VniProperties" => "VxlanVniPropertiesQuestion", Implemented;
+    Experimental: "f5BigipVipConfiguration" => "VirtualServersQuestion", Implemented;
+    Experimental: "filterLineReachability" => "FilterLineReachabilityQuestion", Implemented;
+    Experimental: "filterTable" => "FilterTableQuestion", Planned;
+    Experimental: "findMatchingFilterLines" => "FindMatchingFilterLinesQuestion", Planned;
+    Experimental: "hsrpProperties" => "VrrpHsrpPropertiesQuestion", Implemented;
+    Experimental: "interfaceMtu" => "InterfaceMtuQuestion", Planned;
+    Experimental: "interfaceProperties" => "InterfacePropertiesQuestion", Implemented;
+    Experimental: "loopbackMultipathConsistency" => "LoopbackMultipathConsistencyQuestion", Planned;
+    Experimental: "mlagProperties" => "MlagPropertiesQuestion", Implemented;
+    Experimental: "multipathConsistency" => "MultipathConsistencyQuestion", Planned;
+    Experimental: "namedStructures" => "NamedStructuresQuestion", Planned;
+    Experimental: "nodeProperties" => "NodePropertiesQuestion", Planned;
+    Experimental: "ospfAreaConfiguration" => "OspfAreaConfigurationQuestion", Planned;
+    Experimental: "ospfInterfaceConfiguration" => "OspfInterfaceConfigurationQuestion", Planned;
+    Experimental: "ospfProcessConfiguration" => "OspfProcessConfigurationQuestion", Planned;
+    Experimental: "ospfSessionCompatibility" => "OspfSessionCompatibilityQuestion", Implemented;
+    Experimental: "prefixTracer" => "PrefixTracerQuestion", Planned;
+    Experimental: "reachability" => "ReachabilityQuestion", Implemented;
+    Experimental: "resolveFilterSpecifier" => "ResolveFilterSpecifierQuestion", Planned;
+    Experimental: "resolveInterfaceSpecifier" => "ResolveInterfaceSpecifierQuestion", Planned;
+    Experimental: "resolveIpSpecifier" => "ResolveIpSpecifierQuestion", Planned;
+    Experimental: "resolveIpsOfLocationSpecifier" => "ResolveIpsOfLocationSpecifierQuestion", Planned;
+    Experimental: "resolveLocationSpecifier" => "ResolveLocationSpecifierQuestion", Planned;
+    Experimental: "resolveNodeSpecifier" => "ResolveNodeSpecifierQuestion", Planned;
+    Experimental: "searchFilters" => "SearchFiltersQuestion", Implemented;
+    Experimental: "searchRoutePolicies" => "SearchRoutePoliciesQuestion", Planned;
+    Experimental: "snmpCommunityClients" => "SnmpCommunityClientsQuestion", Planned;
+    Experimental: "subnetMultipathConsistency" => "SubnetMultipathConsistencyQuestion", Planned;
+    Experimental: "switchedVlanProperties" => "SwitchedVlanPropertiesQuestion", Planned;
+    Experimental: "testRoutePolicies" => "TestRoutePoliciesQuestion", Implemented;
+    Experimental: "traceroute" => "TracerouteQuestion", Implemented;
+    Experimental: "transferBDDValidation" => "BatfishInternal(MinesweeperBDD)", BatfishInternal;
+    Experimental: "viModel" => "NeutralDeviceConfig", BatfishInternal;
+    Experimental: "vrrpProperties" => "VrrpHsrpPropertiesQuestion", Implemented;
+    Experimental: "vxlanVniProperties" => "VxlanVniPropertiesQuestion", Implemented;
 };
 
 /// Returns the exhaustive static catalog of all upstream Batfish question templates.
@@ -716,20 +615,21 @@ impl TemplateRegistry {
         cmd: &TemplateValidationCommand,
         corpus_root: &Path,
     ) -> Result<(), String> {
+        let line_err = |msg: String| format!("line {}: {msg}", cmd.line_number);
         let Some(template) = self.get(&cmd.template_name) else {
-            return Err(format!(
-                "line {}: unknown template '{}'",
-                cmd.line_number, cmd.template_name
-            ));
+            return Err(line_err(format!(
+                "unknown template '{}'",
+                cmd.template_name
+            )));
         };
 
         // Check every supplied parameter exists in template.instance.variables.
         for param_name in cmd.supplied_params.keys() {
             if !template.instance.variables.contains_key(param_name) {
-                return Err(format!(
-                    "line {}: template '{}' has no declared variable '{}'",
-                    cmd.line_number, template.file_stem, param_name
-                ));
+                return Err(line_err(format!(
+                    "template '{}' has no declared variable '{param_name}'",
+                    template.file_stem
+                )));
             }
         }
 
@@ -740,51 +640,46 @@ impl TemplateRegistry {
                     && var_def.value.is_none()
                     && !cmd.supplied_params.contains_key(var_name)
                 {
-                    return Err(format!(
-                        "line {}: template '{}' missing required variable '{}'",
-                        cmd.line_number, template.file_stem, var_name
-                    ));
+                    return Err(line_err(format!(
+                        "template '{}' missing required variable '{var_name}'",
+                        template.file_stem
+                    )));
                 }
             }
         }
 
         // Verify the referenced .ref file exists and (for non-error tests) is valid JSON
         // matching the template's Java class name.
-        let ref_abs = corpus_root.join(&cmd.ref_path);
-        let ref_text = fs::read_to_string(&ref_abs).map_err(|err| {
-            format!(
-                "line {}: missing .ref file '{}': {err}",
-                cmd.line_number,
+        let ref_text = fs::read_to_string(corpus_root.join(&cmd.ref_path)).map_err(|err| {
+            line_err(format!(
+                "missing .ref file '{}': {err}",
                 cmd.ref_path.display()
-            )
+            ))
         })?;
 
         if cmd.expect_error {
             if ref_text.trim().is_empty() {
-                return Err(format!(
-                    "line {}: error .ref file '{}' is empty",
-                    cmd.line_number,
+                return Err(line_err(format!(
+                    "error .ref file '{}' is empty",
                     cmd.ref_path.display()
-                ));
+                )));
             }
             return Ok(());
         }
 
         let ref_json: Value = serde_json::from_str(&ref_text).map_err(|err| {
-            format!(
-                "line {}: invalid JSON in '{}': {err}",
-                cmd.line_number,
+            line_err(format!(
+                "invalid JSON in '{}': {err}",
                 cmd.ref_path.display()
-            )
+            ))
         })?;
-
         if let Some(ref_class) = ref_json.get("class").and_then(Value::as_str)
             && ref_class != template.class
         {
-            return Err(format!(
-                "line {}: class mismatch for '{}': template has '{}', ref has '{}'",
-                cmd.line_number, template.file_stem, template.class, ref_class
-            ));
+            return Err(line_err(format!(
+                "class mismatch for '{}': template has '{}', ref has '{ref_class}'",
+                template.file_stem, template.class
+            )));
         }
 
         Ok(())
@@ -830,12 +725,11 @@ pub fn parse_template_json(
             TemplateError::parse(source_path, format!("invalid 'instance' block: {err}"))
         })?;
 
-    let mut body_fields = BTreeMap::new();
-    for (k, v) in obj {
-        if k != "class" && k != "differential" && k != "instance" {
-            body_fields.insert(k.clone(), v.clone());
-        }
-    }
+    let body_fields = obj
+        .iter()
+        .filter(|(k, _)| !matches!(k.as_str(), "class" | "differential" | "instance"))
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
 
     Ok(QuestionTemplate {
         file_stem: file_stem.to_owned(),
@@ -851,6 +745,7 @@ pub fn parse_template_json(
 /// placeholder references, and catalog coverage.
 pub fn validate_template_schema(template: &QuestionTemplate) -> TemplateValidationResult {
     let mut issues = Vec::new();
+    let vars = &template.instance.variables;
 
     if !template.class.starts_with("org.batfish.") {
         issues.push(format!(
@@ -872,17 +767,15 @@ pub fn validate_template_schema(template: &QuestionTemplate) -> TemplateValidati
         issues.push("instance.description must not be empty".to_owned());
     }
 
-    // Validate orderedVariableNames references declared variables.
     for ordered_var in &template.instance.ordered_variable_names {
-        if !template.instance.variables.contains_key(ordered_var) {
+        if !vars.contains_key(ordered_var) {
             issues.push(format!(
                 "orderedVariableNames references undeclared variable '{ordered_var}'"
             ));
         }
     }
 
-    // Validate each variable's type, default value, and allowed-values constraint.
-    for (var_name, var_def) in &template.instance.variables {
+    for (var_name, var_def) in vars {
         if !is_known_param_type(&var_def.var_type) {
             issues.push(format!(
                 "variable '{var_name}' has unknown parameter type '{}'",
@@ -894,23 +787,20 @@ pub fn validate_template_schema(template: &QuestionTemplate) -> TemplateValidati
         }
     }
 
-    // Verify all `${var}` placeholders in body_fields refer to declared variables.
     let mut referenced = BTreeSet::new();
     for (key, val) in &template.body_fields {
-        if key == "displayHints" {
-            continue;
+        if key != "displayHints" {
+            collect_placeholders(val, &mut referenced);
         }
-        collect_placeholders(val, &mut referenced);
     }
     for placeholder in referenced {
-        if !template.instance.variables.contains_key(&placeholder) {
+        if !vars.contains_key(&placeholder) {
             issues.push(format!(
                 "body references undeclared placeholder '${{{placeholder}}}'"
             ));
         }
     }
 
-    // Verify catalog coverage and tier consistency.
     let catalog_entry = lookup_catalog_entry(&template.file_stem).copied();
     match catalog_entry {
         None => issues.push(format!(
@@ -928,7 +818,7 @@ pub fn validate_template_schema(template: &QuestionTemplate) -> TemplateValidati
         name: template.file_stem.clone(),
         tier: template.tier,
         class: template.class.clone(),
-        variable_count: template.instance.variables.len(),
+        variable_count: vars.len(),
         catalog_entry,
         issues,
     }
@@ -1166,34 +1056,7 @@ mod tests {
 
     #[test]
     fn parse_and_validate_template_schema_valid_and_invalid_cases() {
-        let valid_json = r#"{
-            "class": "org.batfish.question.routes.RoutesQuestion",
-            "differential": false,
-            "instance": {
-                "description": "Returns BGP routes.",
-                "instanceName": "bgpRib",
-                "orderedVariableNames": ["nodes", "prefixMatchType"],
-                "tags": ["dataplane"],
-                "variables": {
-                    "nodes": {
-                        "description": "Nodes",
-                        "type": "nodeSpec",
-                        "optional": true
-                    },
-                    "prefixMatchType": {
-                        "description": "Match type",
-                        "type": "string",
-                        "optional": true,
-                        "value": "EXACT",
-                        "values": [{"name": "EXACT"}, {"name": "LONGEST_PREFIX_MATCH"}]
-                    }
-                }
-            },
-            "nodes": "${nodes}",
-            "prefixMatchType": "${prefixMatchType}",
-            "nested": [{"x": "${nodes}"}]
-        }"#;
-
+        let valid_json = r#"{"class":"org.batfish.question.routes.RoutesQuestion","differential":false,"instance":{"description":"Returns BGP routes.","instanceName":"bgpRib","orderedVariableNames":["nodes","prefixMatchType"],"tags":["dataplane"],"variables":{"nodes":{"description":"Nodes","type":"nodeSpec","optional":true},"prefixMatchType":{"description":"Match type","type":"string","optional":true,"value":"EXACT","values":[{"name":"EXACT"},{"name":"LONGEST_PREFIX_MATCH"}]}}},"nodes":"${nodes}","prefixMatchType":"${prefixMatchType}","nested":[{"x":"${nodes}"}]}"#;
         let tmpl = parse_template_json(
             "bgpRib",
             TemplateTier::Stable,
@@ -1212,32 +1075,18 @@ mod tests {
         assert!(reg.get("BGPRIB").is_some());
         assert_eq!(reg.iter().count(), 1);
         let report = reg.validate_all();
-        assert_eq!(report.total_templates, 1);
-        assert_eq!(report.stable_templates, 1);
-        assert_eq!(report.valid_templates, 1);
-        assert_eq!(report.invalid_templates, 0);
+        assert_eq!(
+            (
+                report.total_templates,
+                report.stable_templates,
+                report.valid_templates,
+                report.invalid_templates
+            ),
+            (1, 1, 1, 0)
+        );
 
         // Invalid template exercising all schema validation branches.
-        let invalid_json = r#"{
-            "class": "com.example.WrongClass",
-            "instance": {
-                "description": "   ",
-                "instanceName": "wrongName",
-                "orderedVariableNames": ["missingVar"],
-                "variables": {
-                    "badType": {"type": "bogusType", "description": "x"},
-                    "badBool": {"type": "boolean", "value": "not-a-bool"},
-                    "badInt": {"type": "integer", "value": "not-an-int"},
-                    "badEnum": {
-                        "type": "string",
-                        "value": "NOPE",
-                        "values": [{"name": "YES"}]
-                    }
-                }
-            },
-            "ref": "${undeclaredVar}",
-            "unclosed": "${broken"
-        }"#;
+        let invalid_json = r#"{"class":"com.example.WrongClass","instance":{"description":"   ","instanceName":"wrongName","orderedVariableNames":["missingVar"],"variables":{"badType":{"type":"bogusType","description":"x"},"badBool":{"type":"boolean","value":"not-a-bool"},"badInt":{"type":"integer","value":"not-an-int"},"badEnum":{"type":"string","value":"NOPE","values":[{"name":"YES"}]}}},"ref":"${undeclaredVar}","unclosed":"${broken"}"#;
         let bad = parse_template_json(
             "bgpRib",
             TemplateTier::Experimental,
@@ -1309,75 +1158,40 @@ test tests/q3.ref -error validate-template searchRoutePolicies perPath=true
 
     #[test]
     fn load_from_corpus_and_validate_commands_file_offline() {
-        let tmp =
-            std::env::temp_dir().join(format!("hier_config_qtmpl_test_{}", std::process::id()));
-        let _ = fs::remove_dir_all(&tmp);
-        fs::create_dir_all(tmp.join("questions/stable")).expect("mkdir stable");
-        fs::create_dir_all(tmp.join("questions/experimental")).expect("mkdir exp");
-        fs::create_dir_all(tmp.join("tests/questions/stable")).expect("mkdir refs");
+        let tmp = crate::test_util::TempDir::new("qtmpl");
+        tmp.write_all(&[
+            (
+                "questions/stable/routes.json",
+                r#"{"class":"org.batfish.question.routes.RoutesQuestion","differential":false,"instance":{"description":"Returns routes.","instanceName":"routes","variables":{"nodes":{"type":"nodeSpec","description":"Nodes","optional":false},"vrfs":{"type":"vrf","description":"VRFs","optional":true}}},"nodes":"${nodes}","vrfs":"${vrfs}","displayHints":{"textDesc":"${ignoredHint}"}}"#,
+            ),
+            ("questions/stable/README.txt", "ignored"),
+            (
+                "questions/experimental/detectLoops.json",
+                r#"{"class":"org.batfish.question.loop.DetectLoopsQuestion","instance":{"description":"Detects loops.","instanceName":"detectLoops","variables":{}}}"#,
+            ),
+            ("tests/questions/stable/routes.ref", r#"{"class":"org.batfish.question.routes.RoutesQuestion"}"#),
+            ("tests/questions/stable/err_ok.ref", "Validation error message\n"),
+            ("tests/questions/stable/err_empty.ref", "   \n"),
+            ("tests/questions/stable/bad_json.ref", "{broken"),
+            ("tests/questions/stable/wrong_class.ref", r#"{"class":"org.batfish.OtherQuestion"}"#),
+        ]);
 
-        let routes_tmpl = r#"{
-            "class": "org.batfish.question.routes.RoutesQuestion",
-            "differential": false,
-            "instance": {
-                "description": "Returns routes.",
-                "instanceName": "routes",
-                "variables": {
-                    "nodes": { "type": "nodeSpec", "description": "Nodes", "optional": false },
-                    "vrfs": { "type": "vrf", "description": "VRFs", "optional": true }
-                }
-            },
-            "nodes": "${nodes}",
-            "vrfs": "${vrfs}",
-            "displayHints": { "textDesc": "${ignoredHint}" }
-        }"#;
-        fs::write(tmp.join("questions/stable/routes.json"), routes_tmpl).expect("write routes");
-        fs::write(tmp.join("questions/stable/README.txt"), "ignored").expect("write txt");
-
-        let exp_tmpl = r#"{
-            "class": "org.batfish.question.loop.DetectLoopsQuestion",
-            "instance": {
-                "description": "Detects loops.",
-                "instanceName": "detectLoops",
-                "variables": {}
-            }
-        }"#;
-        fs::write(
-            tmp.join("questions/experimental/detectLoops.json"),
-            exp_tmpl,
-        )
-        .expect("write detectLoops");
-
-        let reg = TemplateRegistry::load_from_corpus(&tmp).expect("load_from_corpus");
+        let reg = TemplateRegistry::load_from_corpus(tmp.path()).expect("load_from_corpus");
         assert_eq!(reg.len(), 2);
         let mut report = reg.validate_all();
-        assert_eq!(report.stable_templates, 1);
-        assert_eq!(report.experimental_templates, 1);
-        assert_eq!(report.valid_templates, 2);
-        assert_eq!(report.invalid_templates, 0);
+        assert_eq!(
+            (
+                report.stable_templates,
+                report.experimental_templates,
+                report.valid_templates,
+                report.invalid_templates
+            ),
+            (1, 1, 2, 0)
+        );
 
-        // Write .ref files for success, error, empty-error, bad-json, class-mismatch.
-        fs::write(
-            tmp.join("tests/questions/stable/routes.ref"),
-            r#"{"class":"org.batfish.question.routes.RoutesQuestion"}"#,
-        )
-        .expect("write routes.ref");
-        fs::write(
-            tmp.join("tests/questions/stable/err_ok.ref"),
-            "Validation error message\n",
-        )
-        .expect("write err_ok.ref");
-        fs::write(tmp.join("tests/questions/stable/err_empty.ref"), "   \n")
-            .expect("write err_empty.ref");
-        fs::write(tmp.join("tests/questions/stable/bad_json.ref"), "{broken")
-            .expect("write bad_json.ref");
-        fs::write(
-            tmp.join("tests/questions/stable/wrong_class.ref"),
-            r#"{"class":"org.batfish.OtherQuestion"}"#,
-        )
-        .expect("write wrong_class.ref");
-
-        let cmds = "\
+        let cmds_path = tmp.write(
+            "tests/questions/stable/commands",
+            "\
 test -raw tests/questions/stable/routes.ref validate-template routes nodes=\"n1\"
 test tests/questions/stable/err_ok.ref -error validate-template routes
 test -raw tests/questions/stable/routes.ref validate-template unknownTmpl
@@ -1387,22 +1201,24 @@ test -raw tests/questions/stable/missing.ref validate-template routes nodes=\"n1
 test tests/questions/stable/err_empty.ref -error validate-template routes nodes=\"n1\"
 test -raw tests/questions/stable/bad_json.ref validate-template routes nodes=\"n1\"
 test -raw tests/questions/stable/wrong_class.ref validate-template routes nodes=\"n1\"
-";
-        let cmds_path = tmp.join("tests/questions/stable/commands");
-        fs::write(&cmds_path, cmds).expect("write commands");
-        reg.validate_commands_file(&cmds_path, &tmp, &mut report)
+",
+        );
+        reg.validate_commands_file(&cmds_path, tmp.path(), &mut report)
             .expect("validate_commands_file");
-        assert_eq!(report.commands_checked, 9);
-        assert_eq!(report.commands_passed, 2);
-        assert_eq!(report.commands_failed, 7);
+        assert_eq!(
+            (
+                report.commands_checked,
+                report.commands_passed,
+                report.commands_failed
+            ),
+            (9, 2, 7)
+        );
 
         // Error branches for nonexistent corpus/commands dirs
         assert!(TemplateRegistry::load_from_corpus(&tmp.join("does_not_exist")).is_err());
         assert!(
-            reg.validate_commands_file(&tmp.join("no_cmds"), &tmp, &mut report)
+            reg.validate_commands_file(&tmp.join("no_cmds"), tmp.path(), &mut report)
                 .is_err()
         );
-
-        let _ = fs::remove_dir_all(&tmp);
     }
 }
