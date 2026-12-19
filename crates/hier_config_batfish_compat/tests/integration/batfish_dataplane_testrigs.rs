@@ -8,8 +8,6 @@
 //! Active tests verify every protocol and forwarding invariant with strict
 //! assertions across all 14 upstream testrigs.
 
-use std::net::Ipv4Addr;
-
 use hier_config_dataplane::{
     Dataplane, FlowDisposition, RouteProtocol, StartLocation, TracerouteEngine, TrackEvaluator,
 };
@@ -20,8 +18,8 @@ use hier_config_questions::{
 };
 
 use crate::common::{
-    find_corpus_with_subdir, has_rib_route, has_rib_route_with_protocol, icmp_flow,
-    load_and_converge as load_and_converge_rel,
+    assert_no_rib, assert_rib_proto, find_corpus_with_subdir, has_rib_route, icmp_flow,
+    load_and_converge as load_and_converge_rel, p4,
 };
 
 const TESTRIGS_REL_PREFIX: &str =
@@ -37,21 +35,14 @@ macro_rules! load_rig_or_skip {
     }};
 }
 
-fn assert_icmp_disp(
-    dp: &Dataplane,
-    node: &str,
-    src: Ipv4Addr,
-    dst: Ipv4Addr,
-    expected: FlowDisposition,
-    msg: &str,
-) {
+fn assert_icmp_disp(dp: &Dataplane, node: &str, src: &str, dst: &str, expected: FlowDisposition) {
     let traces = TracerouteEngine::new(dp).trace(
         &StartLocation::node_vrf(node, DEFAULT_VRF),
-        icmp_flow(src, dst),
+        icmp_flow(p4(src), p4(dst)),
     );
     assert!(
         traces.iter().any(|t| t.disposition == expected),
-        "{msg}, got: {traces:?}"
+        "{node}: {src}->{dst} expected {expected:?}, got: {traces:?}"
     );
 }
 
@@ -63,55 +54,16 @@ fn assert_icmp_disp(
 fn test_dataplane_rig_01_bgp_resolution() {
     let (loaded, dp) = load_rig_or_skip!("bgp-resolution");
     assert_eq!(loaded.snapshot.devices().len(), 2);
-
-    for (node, pfx, proto, msg) in [
-        (
-            "r2",
-            "5.5.5.5/32",
-            RouteProtocol::Static,
-            "r2 must have static route 5.5.5.5/32 -> null0",
-        ),
-        (
-            "r1",
-            "5.5.5.5/32",
-            RouteProtocol::Ebgp,
-            "r1 must learn 5.5.5.5/32 via eBGP from r2",
-        ),
-        (
-            "r1",
-            "4.0.0.0/8",
-            RouteProtocol::Ibgp,
-            "r1 must recursively resolve external BGP route 4.0.0.0/8 via next-hop 5.5.5.5",
-        ),
-        (
-            "r2",
-            "4.0.0.0/8",
-            RouteProtocol::Ebgp,
-            "r2 must learn 4.0.0.0/8 via eBGP from r1",
-        ),
+    for (node, pfx, proto) in [
+        ("r2", "5.5.5.5/32", RouteProtocol::Static),
+        ("r1", "5.5.5.5/32", RouteProtocol::Ebgp),
+        ("r1", "4.0.0.0/8", RouteProtocol::Ibgp),
+        ("r2", "4.0.0.0/8", RouteProtocol::Ebgp),
     ] {
-        assert!(
-            has_rib_route_with_protocol(&dp, node, DEFAULT_VRF, pfx, proto),
-            "{msg}"
-        );
+        assert_rib_proto(&dp, node, DEFAULT_VRF, pfx, proto);
     }
-
-    assert_icmp_disp(
-        &dp,
-        "r1",
-        Ipv4Addr::new(1, 1, 1, 1),
-        Ipv4Addr::new(5, 5, 5, 5),
-        FlowDisposition::NullRouted,
-        "r1 -> 5.5.5.5 must forward to r2 and hit Null0",
-    );
-    assert_icmp_disp(
-        &dp,
-        "r1",
-        Ipv4Addr::new(1, 1, 1, 1),
-        Ipv4Addr::new(4, 0, 0, 1),
-        FlowDisposition::Loop,
-        "r1 -> 4.0.0.1 must recursively forward to r2 and loop back via r2's eBGP route",
-    );
+    assert_icmp_disp(&dp, "r1", "1.1.1.1", "5.5.5.5", FlowDisposition::NullRouted);
+    assert_icmp_disp(&dp, "r1", "1.1.1.1", "4.0.0.1", FlowDisposition::Loop);
 }
 
 // ---------------------------------------------------------------------------
@@ -122,33 +74,20 @@ fn test_dataplane_rig_01_bgp_resolution() {
 fn test_dataplane_rig_02_bgp_resolution_loop() {
     let (loaded, dp) = load_rig_or_skip!("bgp-resolution-loop");
     assert_eq!(loaded.snapshot.devices().len(), 3);
-
-    let loops = DetectLoopsQuestion::new()
-        .execute(&dp)
-        .expect("detect loops");
     assert!(
-        loops.is_empty(),
-        "bgp-resolution-loop must not install forwarding loops, got: {loops:?}"
+        DetectLoopsQuestion::new()
+            .execute(&dp)
+            .expect("loops")
+            .is_empty()
     );
-
-    let bgp = BgpRibQuestion::new().execute(&dp);
-    assert!(
-        !bgp.is_empty(),
-        "r2 must retain the converged eBGP 0.0.0.0/0 route from r3 after rejecting the self-recursive iBGP candidate"
-    );
-    assert!(
-        has_rib_route_with_protocol(&dp, "r2", DEFAULT_VRF, "0.0.0.0/0", RouteProtocol::Ebgp),
-        "r2 must install eBGP 0.0.0.0/0 from r3 after rejecting self-recursive iBGP"
-    );
+    assert!(!BgpRibQuestion::new().execute(&dp).is_empty());
+    assert_rib_proto(&dp, "r2", DEFAULT_VRF, "0.0.0.0/0", RouteProtocol::Ebgp);
 }
 
 #[test]
 fn test_gap_02_bgp_resolution_loop_nxos_set_ip_next_hop() {
     let (_loaded, dp) = load_rig_or_skip!("bgp-resolution-loop");
-    assert!(
-        has_rib_route_with_protocol(&dp, "r2", DEFAULT_VRF, "0.0.0.0/0", RouteProtocol::Ebgp),
-        "r2 must reject self-recursive iBGP 0.0.0.0/0 (next-hop 5.5.5.5) and install eBGP 0.0.0.0/0 from r3"
-    );
+    assert_rib_proto(&dp, "r2", DEFAULT_VRF, "0.0.0.0/0", RouteProtocol::Ebgp);
 }
 
 // ---------------------------------------------------------------------------
@@ -191,10 +130,7 @@ fn test_gap_03_bgp_dynamic_session_listen_range() {
         ("r1", "9.9.9.33/32"),
         ("r1", "9.9.9.44/32"),
     ] {
-        assert!(
-            has_rib_route_with_protocol(&dp, node, DEFAULT_VRF, pfx, RouteProtocol::Ebgp),
-            "{node} must learn {pfx} via eBGP"
-        );
+        assert_rib_proto(&dp, node, DEFAULT_VRF, pfx, RouteProtocol::Ebgp);
     }
 }
 
@@ -202,54 +138,30 @@ fn test_gap_03_bgp_dynamic_session_listen_range() {
 fn test_dataplane_rig_04_bgp_dynamic_session_misconfigured() {
     let (loaded, dp) = load_rig_or_skip!("bgp-dynamic-session-misconfigured");
     assert_eq!(loaded.snapshot.devices().len(), 4);
-
-    // r4's Loopback0 is misconfigured as 9.9.99.4/32 (outside 9.9.9.0/24),
-    // so r2 must never learn 9.9.9.44/32.
-    assert!(
-        has_rib_route_with_protocol(
-            &dp,
-            "r4",
-            DEFAULT_VRF,
-            "9.9.99.4/32",
-            RouteProtocol::Connected
-        ),
-        "r4 must have misconfigured Loopback0 9.9.99.4/32"
+    assert_rib_proto(
+        &dp,
+        "r4",
+        DEFAULT_VRF,
+        "9.9.99.4/32",
+        RouteProtocol::Connected,
     );
-    assert!(
-        !has_rib_route(&dp, "r2", DEFAULT_VRF, "9.9.9.44/32"),
-        "r2 must NOT learn 9.9.9.44/32 from misconfigured peer r4"
-    );
+    assert_no_rib(&dp, "r2", DEFAULT_VRF, "9.9.9.44/32");
 }
 
 #[test]
 fn test_gap_04_bgp_dynamic_session_misconfigured_valid_peer_r3() {
     let (_loaded, dp) = load_rig_or_skip!("bgp-dynamic-session-misconfigured");
-    assert!(
-        has_rib_route_with_protocol(&dp, "r2", DEFAULT_VRF, "9.9.9.33/32", RouteProtocol::Ebgp),
-        "r2 must learn 9.9.9.33/32 from valid dynamic peer r3 while rejecting r4"
-    );
-    assert!(
-        !has_rib_route(&dp, "r2", DEFAULT_VRF, "9.9.9.44/32"),
-        "r2 must NOT learn 9.9.9.44/32 from misconfigured peer r4"
-    );
+    assert_rib_proto(&dp, "r2", DEFAULT_VRF, "9.9.9.33/32", RouteProtocol::Ebgp);
+    assert_no_rib(&dp, "r2", DEFAULT_VRF, "9.9.9.44/32");
 }
 
 #[test]
 fn test_dataplane_rig_05_bgp_dynamic_session_no_update_source() {
     let (loaded, dp) = load_rig_or_skip!("bgp-dynamic-session-no-update-source");
     assert_eq!(loaded.snapshot.devices().len(), 4);
-
-    // Direct L3 subnets between r2-r3 (2.0.0.0/30) and r2-r4 (2.0.0.8/30) are connected.
     for pfx in ["2.0.0.0/30", "2.0.0.8/30"] {
-        assert!(has_rib_route_with_protocol(
-            &dp,
-            "r2",
-            DEFAULT_VRF,
-            pfx,
-            RouteProtocol::Connected
-        ));
+        assert_rib_proto(&dp, "r2", DEFAULT_VRF, pfx, RouteProtocol::Connected);
     }
-    // Static eBGP r1 <-> r2 establishes.
     let status = BgpSessionStatusQuestion::new().execute(&dp);
     assert!(status.rows().iter().any(|row| {
         row.get("node").and_then(|v| v.as_str()) == Some("r1")
@@ -261,10 +173,7 @@ fn test_dataplane_rig_05_bgp_dynamic_session_no_update_source() {
 fn test_gap_05_bgp_dynamic_session_no_update_source_listen_range() {
     let (_loaded, dp) = load_rig_or_skip!("bgp-dynamic-session-no-update-source");
     for pfx in ["3.3.3.3/32", "4.4.4.4/32"] {
-        assert!(
-            has_rib_route_with_protocol(&dp, "r2", DEFAULT_VRF, pfx, RouteProtocol::Ebgp),
-            "r2 must learn {pfx} via dynamic listen range without update-source"
-        );
+        assert_rib_proto(&dp, "r2", DEFAULT_VRF, pfx, RouteProtocol::Ebgp);
     }
 }
 
@@ -313,10 +222,7 @@ fn test_dataplane_rig_07_evpn_l3_vnis() {
     );
 
     for (node, pfx) in [("r1", "10.0.2.0/24"), ("r2", "10.0.1.0/24")] {
-        assert!(
-            has_rib_route_with_protocol(&dp, node, "tenant", pfx, RouteProtocol::EvpnType5),
-            "{node} tenant VRF must learn {pfx} via EVPN Type-5"
-        );
+        assert_rib_proto(&dp, node, "tenant", pfx, RouteProtocol::EvpnType5);
     }
 }
 
@@ -330,20 +236,13 @@ fn test_dataplane_rig_08_evpn_l3_vnis_one_sided() {
             .len(),
         2
     );
-    // r2 exports 10.0.2.0/24 and r1 has `route-target import auto evpn`, so r1 learns 10.0.2.0/24.
-    assert!(
-        has_rib_route_with_protocol(&dp, "r1", "tenant", "10.0.2.0/24", RouteProtocol::EvpnType5),
-        "r1 tenant VRF must import 10.0.2.0/24 from r2"
-    );
+    assert_rib_proto(&dp, "r1", "tenant", "10.0.2.0/24", RouteProtocol::EvpnType5);
 }
 
 #[test]
 fn test_gap_08_evpn_l3_vnis_one_sided_asymmetry() {
     let (_loaded, dp) = load_rig_or_skip!("evpn-l3-vnis-one-sided");
-    assert!(
-        !has_rib_route(&dp, "r2", "tenant", "10.0.1.0/24"),
-        "r2 tenant VRF must NOT learn 10.0.1.0/24 (r1 has import-only RT and no redistribute direct)"
-    );
+    assert_no_rib(&dp, "r2", "tenant", "10.0.1.0/24");
 }
 
 #[test]
@@ -460,35 +359,23 @@ fn test_dataplane_rig_12_hmm() {
     assert_eq!(loaded.snapshot.devices().len(), 2);
     assert!(dp.topology().layer1.is_some());
     for node in ["r1", "r2"] {
-        assert!(
-            has_rib_route_with_protocol(
-                &dp,
-                node,
-                DEFAULT_VRF,
-                "192.0.2.0/24",
-                RouteProtocol::Connected
-            ),
-            "{node} must have connected route 192.0.2.0/24"
+        assert_rib_proto(
+            &dp,
+            node,
+            DEFAULT_VRF,
+            "192.0.2.0/24",
+            RouteProtocol::Connected,
         );
     }
 }
-
-// ---------------------------------------------------------------------------
-// 13. rip
-// ---------------------------------------------------------------------------
 
 #[test]
 fn test_dataplane_rig_13_rip() {
     let (loaded, dp) = load_rig_or_skip!("rip");
     assert_eq!(loaded.snapshot.devices().len(), 3);
-
     for (node, pfx) in [("r2", "1.0.0.0/8"), ("r1", "3.0.0.0/8")] {
-        assert!(
-            has_rib_route_with_protocol(&dp, node, DEFAULT_VRF, pfx, RouteProtocol::Rip),
-            "{node} must learn {pfx} via RIP"
-        );
+        assert_rib_proto(&dp, node, DEFAULT_VRF, pfx, RouteProtocol::Rip);
     }
-
     let r2_rip = dp
         .vrf_rib("r2", DEFAULT_VRF)
         .and_then(|rib| rib.routes_for_prefix("1.0.0.0/8".parse().expect("valid prefix")))
@@ -499,37 +386,15 @@ fn test_dataplane_rig_13_rip() {
             .any(|r| r.protocol == RouteProtocol::Rip && r.metric == 1),
         "expected RIP hop-count metric 1 for 1.0.0.0/8 on r2, got: {r2_rip:?}"
     );
-
-    assert_icmp_disp(
-        &dp,
-        "r1",
-        Ipv4Addr::new(1, 0, 0, 1),
-        Ipv4Addr::new(3, 0, 0, 1),
-        FlowDisposition::Accepted,
-        "traceroute r1 -> 3.0.0.1 via RIP must be Accepted",
-    );
+    assert_icmp_disp(&dp, "r1", "1.0.0.1", "3.0.0.1", FlowDisposition::Accepted);
 }
 
 #[test]
 fn test_gap_13_rip_bgp_redistribution() {
     let (_loaded, dp) = load_rig_or_skip!("rip");
-    assert!(
-        has_rib_route_with_protocol(&dp, "r3", DEFAULT_VRF, "1.0.0.0/8", RouteProtocol::Ebgp),
-        "r3 must learn 1.0.0.0/8 via eBGP redistributed from RIP on r2"
-    );
-    assert_icmp_disp(
-        &dp,
-        "r3",
-        Ipv4Addr::new(3, 0, 0, 2),
-        Ipv4Addr::new(1, 0, 0, 1),
-        FlowDisposition::Accepted,
-        "traceroute r3 -> 1.0.0.1 must be Accepted",
-    );
+    assert_rib_proto(&dp, "r3", DEFAULT_VRF, "1.0.0.0/8", RouteProtocol::Ebgp);
+    assert_icmp_disp(&dp, "r3", "3.0.0.2", "1.0.0.1", FlowDisposition::Accepted);
 }
-
-// ---------------------------------------------------------------------------
-// 14. a10-kernel-routes
-// ---------------------------------------------------------------------------
 
 #[test]
 fn test_dataplane_rig_14_a10_kernel_routes() {
@@ -544,9 +409,6 @@ fn test_dataplane_rig_14_a10_kernel_routes() {
 fn test_gap_14_a10_kernel_routes_lowering() {
     let (_loaded, dp) = load_rig_or_skip!("a10-kernel-routes");
     for (node, pfx) in [("r1", "10.0.1.0/24"), ("r2", "10.0.2.0/24")] {
-        assert!(
-            has_rib_route_with_protocol(&dp, node, DEFAULT_VRF, pfx, RouteProtocol::Connected),
-            "{node} must have connected route {pfx}"
-        );
+        assert_rib_proto(&dp, node, DEFAULT_VRF, pfx, RouteProtocol::Connected);
     }
 }

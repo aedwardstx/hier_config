@@ -6,7 +6,9 @@ use hier_config_cloud::{
     load_aws_json_into_snapshot, load_azure_json_into_snapshot, load_gcp_json_into_snapshot,
 };
 use hier_config_dataplane::{
-    Dataplane, Flow, FlowDisposition, StartLocation, TcpFlags, TracerouteEngine,
+    BddArena, BddId, Dataplane, Flow, FlowDisposition, HeaderSpace, Ipv4Prefix as HsIpv4Prefix,
+    PortRange as HsPortRange, StartLocation, SymbolicReachabilityEngine, TcpFlags, TcpFlagsMatch,
+    TracerouteEngine,
 };
 use hier_config_ir::{
     BgpNeighbor, BgpProcess, IpPrefix, Ipv4Prefix, NeutralConfig, NeutralDeviceConfig,
@@ -20,25 +22,41 @@ pub(crate) const fn ip4(a: u8, b: u8, c: u8, d: u8) -> Ipv4Addr {
     Ipv4Addr::new(a, b, c, d)
 }
 
-pub(crate) const fn tcp(src: Ipv4Addr, dst: Ipv4Addr, dst_port: u16) -> Flow {
-    tcp_ports(src, dst, 50_000, dst_port)
+pub(crate) fn p4(s: &str) -> Ipv4Addr {
+    s.parse().expect("valid IPv4")
 }
 
-pub(crate) const fn tcp_ports(src: Ipv4Addr, dst: Ipv4Addr, src_port: u16, dst_port: u16) -> Flow {
+const fn make_flow(
+    src: Ipv4Addr,
+    dst: Ipv4Addr,
+    ip_protocol: u8,
+    src_port: u16,
+    dst_port: u16,
+    icmp_type: u8,
+    flags: u8,
+) -> Flow {
     Flow {
         src_ip: IpAddr::V4(src),
         dst_ip: IpAddr::V4(dst),
-        ip_protocol: 6,
+        ip_protocol,
         src_port,
         dst_port,
-        icmp_type: 0,
+        icmp_type,
         icmp_code: 0,
-        tcp_flags: TcpFlags::NONE,
+        tcp_flags: TcpFlags::from_bits(flags),
     }
 }
 
+pub(crate) const fn tcp(src: Ipv4Addr, dst: Ipv4Addr, dst_port: u16) -> Flow {
+    make_flow(src, dst, 6, 50_000, dst_port, 0, 0)
+}
+
+pub(crate) const fn tcp_ports(src: Ipv4Addr, dst: Ipv4Addr, src_port: u16, dst_port: u16) -> Flow {
+    make_flow(src, dst, 6, src_port, dst_port, 0, 0)
+}
+
 pub(crate) const fn tcp_syn(src: Ipv4Addr, dst: Ipv4Addr, src_port: u16, dst_port: u16) -> Flow {
-    tcp_with_flags(src, dst, src_port, dst_port, TcpFlags::SYN)
+    make_flow(src, dst, 6, src_port, dst_port, 0, TcpFlags::SYN)
 }
 
 pub(crate) const fn tcp_with_flags(
@@ -48,55 +66,19 @@ pub(crate) const fn tcp_with_flags(
     dst_port: u16,
     flags: u8,
 ) -> Flow {
-    Flow {
-        src_ip: IpAddr::V4(src),
-        dst_ip: IpAddr::V4(dst),
-        ip_protocol: 6,
-        src_port,
-        dst_port,
-        icmp_type: 0,
-        icmp_code: 0,
-        tcp_flags: TcpFlags::from_bits(flags),
-    }
+    make_flow(src, dst, 6, src_port, dst_port, 0, flags)
 }
 
 pub(crate) const fn udp_flow(src: Ipv4Addr, dst: Ipv4Addr, src_port: u16, dst_port: u16) -> Flow {
-    Flow {
-        src_ip: IpAddr::V4(src),
-        dst_ip: IpAddr::V4(dst),
-        ip_protocol: 17,
-        src_port,
-        dst_port,
-        icmp_type: 0,
-        icmp_code: 0,
-        tcp_flags: TcpFlags::NONE,
-    }
+    make_flow(src, dst, 17, src_port, dst_port, 0, 0)
 }
 
 pub(crate) const fn icmp_echo(src: Ipv4Addr, dst: Ipv4Addr) -> Flow {
-    Flow {
-        src_ip: IpAddr::V4(src),
-        dst_ip: IpAddr::V4(dst),
-        ip_protocol: 1,
-        src_port: 0,
-        dst_port: 0,
-        icmp_type: 8,
-        icmp_code: 0,
-        tcp_flags: TcpFlags::NONE,
-    }
+    make_flow(src, dst, 1, 0, 0, 8, 0)
 }
 
 pub(crate) const fn ip_proto_flow(src: Ipv4Addr, dst: Ipv4Addr, proto: u8) -> Flow {
-    Flow {
-        src_ip: IpAddr::V4(src),
-        dst_ip: IpAddr::V4(dst),
-        ip_protocol: proto,
-        src_port: 0,
-        dst_port: 0,
-        icmp_type: 0,
-        icmp_code: 0,
-        tcp_flags: TcpFlags::NONE,
-    }
+    make_flow(src, dst, proto, 0, 0, 0, 0)
 }
 
 pub(crate) fn aws_dataplane(json: &str) -> (NetworkSnapshot, Dataplane) {
@@ -126,24 +108,65 @@ pub(crate) fn trace_disp(engine: &TracerouteEngine<'_>, node: &str, flow: Flow) 
 
 pub(crate) fn assert_tcp_cases(
     engine: &TracerouteEngine<'_>,
-    cases: &[(&str, Ipv4Addr, Ipv4Addr, u16, FlowDisposition, &str)],
+    cases: &[(&str, &str, &str, u16, FlowDisposition)],
 ) {
-    for &(node, src, dst, port, expected, msg) in cases {
+    for &(node, src, dst, port, expected) in cases {
         assert_eq!(
-            trace_disp(engine, node, tcp(src, dst, port)),
+            trace_disp(engine, node, tcp(p4(src), p4(dst), port)),
             expected,
-            "{msg}"
+            "{node}: {src} -> {dst}:{port}"
         );
     }
 }
 
 pub(crate) fn assert_flow_cases(
     engine: &TracerouteEngine<'_>,
-    cases: &[(&str, Flow, FlowDisposition, &str)],
+    cases: &[(&str, Flow, FlowDisposition)],
 ) {
-    for &(node, flow, expected, msg) in cases {
-        assert_eq!(trace_disp(engine, node, flow), expected, "{msg}");
+    for &(node, flow, expected) in cases {
+        assert_eq!(trace_disp(engine, node, flow), expected, "{node}: {flow:?}");
     }
+}
+
+pub(crate) fn sym_tcp_reachability(
+    dp: &Dataplane,
+    arena: &mut BddArena,
+    node: &str,
+    src: Option<Ipv4Addr>,
+    dst: Ipv4Addr,
+    dst_port: Option<u16>,
+    syn_only: bool,
+) -> std::collections::BTreeMap<FlowDisposition, BddId> {
+    let mut q =
+        HeaderSpace::encode_dst_ipv4_prefix(arena, HsIpv4Prefix::new(dst, 32).expect("dst prefix"))
+            .expect("dst bdd");
+    let proto = HeaderSpace::encode_ip_protocol(arena, 6).expect("proto bdd");
+    q = arena.and(q, proto).expect("and");
+    if let Some(s) = src {
+        let sb = HeaderSpace::encode_src_ipv4_prefix(
+            arena,
+            HsIpv4Prefix::new(s, 32).expect("src prefix"),
+        )
+        .expect("src bdd");
+        q = arena.and(q, sb).expect("and");
+    }
+    if let Some(port) = dst_port {
+        let pb = HeaderSpace::encode_dst_port_range(arena, HsPortRange::single(port)).expect("p");
+        q = arena.and(q, pb).expect("and");
+    }
+    if syn_only {
+        let fb = HeaderSpace::encode_tcp_flags(
+            arena,
+            TcpFlagsMatch::new(TcpFlags::SYN | TcpFlags::ACK, TcpFlags::SYN),
+        )
+        .expect("flags bdd");
+        q = arena.and(q, fb).expect("and");
+    }
+    SymbolicReachabilityEngine::new(dp)
+        .reachability(arena, &StartLocation::node_vrf(node, "default"), q)
+        .expect("symbolic reachability")
+        .dispositions()
+        .clone()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -195,15 +218,15 @@ pub(crate) fn has_rib_route(dp: &Dataplane, node: &str, vrf: &str, prefix: &str)
 pub(crate) fn assert_tcp_with_hops(
     engine: &TracerouteEngine<'_>,
     node: &str,
-    src: Ipv4Addr,
-    dst: Ipv4Addr,
+    src: &str,
+    dst: &str,
     port: u16,
     expected: FlowDisposition,
     required_hops: &[&str],
 ) {
     let traces = engine.trace(
         &StartLocation::node_vrf(node, "default"),
-        tcp(src, dst, port),
+        tcp(p4(src), p4(dst), port),
     );
     assert_eq!(traces[0].disposition, expected);
     let hops: Vec<&str> = traces[0].hops.iter().map(|h| h.node.as_str()).collect();
@@ -215,54 +238,61 @@ pub(crate) fn assert_tcp_with_hops(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn onprem_bgp_host_snapshot(
-    router_name: &str,
-    local_asn: u32,
-    p2p_cidr: &str,
-    router_id: Ipv4Addr,
-    peer_ip: Ipv4Addr,
-    peer_asn: u32,
-    lan_gw_cidr: &str,
-    lan_net_cidr: &str,
-    host_name: &str,
-    host_cidr: &str,
-    host_gw: Ipv4Addr,
-) -> NetworkSnapshot {
-    let mut onprem = NeutralConfig::new();
-    onprem.system.hostname = Some(router_name.to_string());
-    let mut gi0 = NeutralInterface::new("GigabitEthernet0/0");
-    gi0.l3_mut()
-        .ipv4_addresses
-        .push(p2p_cidr.parse().expect("p2p"));
-    onprem.interfaces.insert(gi0.name.clone(), gi0);
-    let mut gi1 = NeutralInterface::new("GigabitEthernet0/1");
-    gi1.l3_mut()
-        .ipv4_addresses
-        .push(lan_gw_cidr.parse().expect("lan"));
-    onprem.interfaces.insert(gi1.name.clone(), gi1);
+pub(crate) type TcpHopCase<'a> = (
+    &'a str,
+    &'a str,
+    &'a str,
+    u16,
+    FlowDisposition,
+    &'a [&'a str],
+);
 
-    let mut bgp = BgpProcess::new(local_asn);
-    bgp.router_id = Some(router_id);
-    bgp.networks
-        .push(IpPrefix::V4(lan_net_cidr.parse().expect("net")));
-    let mut nbr = BgpNeighbor::new(IpAddr::V4(peer_ip));
-    nbr.remote_as = Some(peer_asn);
-    bgp.neighbors.insert(IpAddr::V4(peer_ip), nbr);
+pub(crate) fn assert_tcp_hop_cases(engine: &TracerouteEngine<'_>, cases: &[TcpHopCase<'_>]) {
+    for &(node, src, dst, port, expected, required_hops) in cases {
+        assert_tcp_with_hops(engine, node, src, dst, port, expected, required_hops);
+    }
+}
+
+pub(crate) fn onprem_bgp_host_snapshot(
+    router: (&str, u32),
+    p2p_cidr: &str,
+    peer: (&str, u32),
+    lan_gw_cidr: &str,
+    host: (&str, &str),
+) -> NetworkSnapshot {
+    let p2p_pfx: Ipv4Prefix = p2p_cidr.parse().expect("p2p");
+    let lan_pfx: Ipv4Prefix = lan_gw_cidr.parse().expect("lan");
+    let mut onprem = NeutralConfig::new();
+    onprem.system.hostname = Some(router.0.to_string());
+    for (ifname, pfx) in [
+        ("GigabitEthernet0/0", p2p_pfx),
+        ("GigabitEthernet0/1", lan_pfx),
+    ] {
+        let mut iface = NeutralInterface::new(ifname);
+        iface.l3_mut().ipv4_addresses.push(pfx);
+        onprem.interfaces.insert(iface.name.clone(), iface);
+    }
+    let mut bgp = BgpProcess::new(router.1);
+    bgp.router_id = Some(p2p_pfx.addr());
+    bgp.networks.push(IpPrefix::V4(lan_pfx.canonical()));
+    let peer_ip = IpAddr::V4(p4(peer.0));
+    let mut nbr = BgpNeighbor::new(peer_ip);
+    nbr.remote_as = Some(peer.1);
+    bgp.neighbors.insert(peer_ip, nbr);
     onprem.routing.bgp_processes.push(bgp);
 
-    let mut host = HostEndpoint::new(host_name, "eth0").with_ipv4(host_cidr.parse().expect("host"));
-    host.gateway_ipv4 = Some(host_gw);
+    let mut ep = HostEndpoint::new(host.0, "eth0").with_ipv4(host.1.parse().expect("host"));
+    ep.gateway_ipv4 = Some(lan_pfx.addr());
 
     let mut l1 = Layer1Topology::new();
     l1.add_edge(Layer1Edge::new(
-        NodeInterface::new(host_name, "eth0"),
-        NodeInterface::new(router_name, "GigabitEthernet0/1"),
+        NodeInterface::new(host.0, "eth0"),
+        NodeInterface::new(router.0, "GigabitEthernet0/1"),
     ));
 
     NetworkSnapshot::new()
-        .with_device(router_name, NeutralDeviceConfig::from_model(onprem))
-        .with_host(host)
+        .with_device(router.0, NeutralDeviceConfig::from_model(onprem))
+        .with_host(ep)
         .with_layer1(l1)
 }
 

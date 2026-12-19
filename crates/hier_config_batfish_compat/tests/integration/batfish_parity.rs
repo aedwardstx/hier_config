@@ -99,108 +99,125 @@ fn individual_testrig_loading_and_platform_detection() {
     assert_eq!(single_report.summary.failed, 0);
 }
 
+fn json_map(val: Value) -> Map<String, Value> {
+    match val {
+        Value::Object(m) => m,
+        _ => panic!("expected json object"),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn make_spec(
+    spec_id: &str,
+    source_kind: &str,
+    source_path: &str,
+    testrig: Option<&str>,
+    question_kind: &str,
+    raw_question_class: &str,
+    description: &str,
+    differential: bool,
+    parameters: Map<String, Value>,
+    expected_rows: Vec<Map<String, Value>>,
+) -> CanonicalSpec {
+    CanonicalSpec {
+        spec_id: spec_id.to_string(),
+        source_kind: source_kind.to_string(),
+        source_path: source_path.to_string(),
+        testrig: testrig.map(str::to_string),
+        question_kind: question_kind.to_string(),
+        raw_question_class: raw_question_class.to_string(),
+        description: description.to_string(),
+        differential,
+        parameters,
+        expected_rows,
+        assertions: Vec::new(),
+    }
+}
+
 fn sample_spec_bundle() -> CanonicalSpecBundle {
-    let mut routes_params = Map::new();
-    routes_params.insert("nodes".to_string(), json!("r2-ios"));
-    routes_params.insert("vrfs".to_string(), json!("BLUE"));
-    routes_params.insert("protocols".to_string(), json!("connected,static"));
-
-    let mut expected_route = Map::new();
-    expected_route.insert("Node".to_string(), json!("r2-ios"));
-    expected_route.insert("VRF".to_string(), json!("BLUE"));
-    expected_route.insert("Network".to_string(), json!("192.0.2.0/24"));
-    expected_route.insert("Protocol".to_string(), json!("connected"));
-    expected_route.insert("Next_Hop_IP".to_string(), json!("AUTO/NONE(-1l)"));
-    expected_route.insert(
-        "Next_Hop_Interface".to_string(),
-        json!("GigabitEthernet0/0"),
-    );
-
-    let mut expected_static = Map::new();
-    expected_static.insert("Node".to_string(), json!("r2-ios"));
-    expected_static.insert("VRF".to_string(), json!("BLUE"));
-    expected_static.insert("Network".to_string(), json!("203.0.113.10/32"));
-    expected_static.insert("Protocol".to_string(), json!("static"));
-    expected_static.insert("Next_Hop_IP".to_string(), json!("192.0.2.3"));
-    expected_static.insert("Next_Hop_Interface".to_string(), json!("dynamic"));
-
+    let routes_params = json_map(json!({
+        "nodes": "r2-ios", "vrfs": "BLUE", "protocols": "connected,static"
+    }));
+    let expected_route = json_map(json!({
+        "Node": "r2-ios", "VRF": "BLUE", "Network": "192.0.2.0/24",
+        "Protocol": "connected", "Next_Hop_IP": "AUTO/NONE(-1l)",
+        "Next_Hop_Interface": "GigabitEthernet0/0"
+    }));
+    let expected_static = json_map(json!({
+        "Node": "r2-ios", "VRF": "BLUE", "Network": "203.0.113.10/32",
+        "Protocol": "static", "Next_Hop_IP": "192.0.2.3",
+        "Next_Hop_Interface": "dynamic"
+    }));
     let mut bad_route = expected_route.clone();
     bad_route.insert("Network".to_string(), json!("198.51.100.0/24"));
 
+    let rc = "org.batfish.question.routes.RoutesQuestion";
     CanonicalSpecBundle {
         schema_version: 1,
         spec_count: 5,
         supported_count: 4,
         unsupported_count: 1,
         specs: vec![
-            CanonicalSpec {
-                spec_id: "vlan_lag_vrf/routes_pass".to_string(),
-                source_kind: "declarative_ref".to_string(),
-                source_path: "vlan_lag_vrf/questions/routes_vrf_blue.json".to_string(),
-                testrig: Some("vlan_lag_vrf".to_string()),
-                question_kind: "routes".to_string(),
-                raw_question_class: "org.batfish.question.routes.RoutesQuestion".to_string(),
-                description: "Passing routes spec".to_string(),
-                differential: false,
-                parameters: routes_params.clone(),
-                expected_rows: vec![expected_route, expected_static],
-                assertions: Vec::new(),
-            },
-            CanonicalSpec {
-                spec_id: "vlan_lag_vrf/routes_fail".to_string(),
-                source_kind: "declarative_ref".to_string(),
-                source_path: "vlan_lag_vrf/questions/routes_vrf_blue.json".to_string(),
-                testrig: Some("vlan_lag_vrf".to_string()),
-                question_kind: "routes".to_string(),
-                raw_question_class: "org.batfish.question.routes.RoutesQuestion".to_string(),
-                description: "Intentionally failing routes spec".to_string(),
-                differential: false,
-                parameters: routes_params,
-                expected_rows: vec![bad_route],
-                assertions: Vec::new(),
-            },
-            CanonicalSpec {
-                spec_id: "vlan_lag_vrf/bgp_unmodeled".to_string(),
-                source_kind: "declarative_ref".to_string(),
-                source_path: "vlan_lag_vrf/questions/bgp.json".to_string(),
-                testrig: Some("vlan_lag_vrf".to_string()),
-                question_kind: "bgp_session_compatibility".to_string(),
-                raw_question_class:
-                    "org.batfish.question.bgpsessioncompatibility.BgpSessionCompatibilityQuestion"
-                        .to_string(),
-                description: "Unmodeled BGP question".to_string(),
-                differential: false,
-                parameters: Map::new(),
-                expected_rows: Vec::new(),
-                assertions: Vec::new(),
-            },
-            CanonicalSpec {
-                spec_id: "vlan_lag_vrf/diff_unmodeled".to_string(),
-                source_kind: "declarative_ref".to_string(),
-                source_path: "vlan_lag_vrf/questions/diff.json".to_string(),
-                testrig: Some("vlan_lag_vrf".to_string()),
-                question_kind: "reachability".to_string(),
-                raw_question_class: "org.batfish.question.reachability.ReachabilityQuestion"
-                    .to_string(),
-                description: "Differential reachability skipped".to_string(),
-                differential: true,
-                parameters: Map::new(),
-                expected_rows: Vec::new(),
-                assertions: Vec::new(),
-            },
-            CanonicalSpec {
-                spec_id: "junit/no_testrig".to_string(),
-                source_kind: "junit".to_string(),
-                source_path: "SomeTest.java".to_string(),
-                testrig: None,
-                question_kind: "routes".to_string(),
-                raw_question_class: "RoutesQuestion".to_string(),
-                description: "Spec without testrig".to_string(),
-                differential: false,
-                parameters: Map::new(),
-                expected_rows: Vec::new(),
-                assertions: Vec::new(),
-            },
+            make_spec(
+                "vlan_lag_vrf/routes_pass",
+                "declarative_ref",
+                "vlan_lag_vrf/questions/routes_vrf_blue.json",
+                Some("vlan_lag_vrf"),
+                "routes",
+                rc,
+                "Passing routes spec",
+                false,
+                routes_params.clone(),
+                vec![expected_route, expected_static],
+            ),
+            make_spec(
+                "vlan_lag_vrf/routes_fail",
+                "declarative_ref",
+                "vlan_lag_vrf/questions/routes_vrf_blue.json",
+                Some("vlan_lag_vrf"),
+                "routes",
+                rc,
+                "Intentionally failing routes spec",
+                false,
+                routes_params,
+                vec![bad_route],
+            ),
+            make_spec(
+                "vlan_lag_vrf/bgp_unmodeled",
+                "declarative_ref",
+                "vlan_lag_vrf/questions/bgp.json",
+                Some("vlan_lag_vrf"),
+                "bgp_session_compatibility",
+                "org.batfish.question.bgpsessioncompatibility.BgpSessionCompatibilityQuestion",
+                "Unmodeled BGP question",
+                false,
+                Map::new(),
+                Vec::new(),
+            ),
+            make_spec(
+                "vlan_lag_vrf/diff_unmodeled",
+                "declarative_ref",
+                "vlan_lag_vrf/questions/diff.json",
+                Some("vlan_lag_vrf"),
+                "reachability",
+                "org.batfish.question.reachability.ReachabilityQuestion",
+                "Differential reachability skipped",
+                true,
+                Map::new(),
+                Vec::new(),
+            ),
+            make_spec(
+                "junit/no_testrig",
+                "junit",
+                "SomeTest.java",
+                None,
+                "routes",
+                "RoutesQuestion",
+                "Spec without testrig",
+                false,
+                Map::new(),
+                Vec::new(),
+            ),
         ],
     }
 }
@@ -248,52 +265,40 @@ fn security_rejects_parent_dir_traversal() {
 }
 
 #[cfg(unix)]
-#[test]
-fn security_rejects_symlink_escape_outside_snapshot_root() {
+fn assert_symlink_rejected(prefix: &str, target_rel: &str, link_name: &str, create_target: bool) {
     use std::os::unix::fs::symlink;
 
-    let tmp_dir = make_temp_dir("symlink_escape");
+    let tmp_dir = make_temp_dir(prefix);
     let snapshot_dir = tmp_dir.join("snapshot");
     let configs_dir = snapshot_dir.join("configs");
     fs::create_dir_all(&configs_dir).expect("create configs dir");
-
-    let outside_secret = tmp_dir.join("outside_secret.cfg");
-    fs::write(&outside_secret, "hostname secret\n").expect("write outside file");
-
-    symlink(&outside_secret, configs_dir.join("escape.cfg")).expect("create escape symlink");
-
-    let loader = BatfishSnapshotLoader::new();
-    let err = loader
+    let target = tmp_dir.join(target_rel);
+    if create_target {
+        fs::write(&target, "hostname secret\n").expect("write outside file");
+    }
+    symlink(&target, configs_dir.join(link_name)).expect("create symlink");
+    let err = BatfishSnapshotLoader::new()
         .load(&snapshot_dir)
-        .expect_err("must reject symlink escaping snapshot root");
+        .expect_err("must reject symlink");
     assert!(matches!(err, SnapshotLoadError::PathTraversal { .. }));
-
     fs::remove_dir_all(&tmp_dir).ok();
 }
 
 #[cfg(unix)]
 #[test]
+fn security_rejects_symlink_escape_outside_snapshot_root() {
+    assert_symlink_rejected("symlink_escape", "outside_secret.cfg", "escape.cfg", true);
+}
+
+#[cfg(unix)]
+#[test]
 fn security_rejects_dangling_symlink_inside_configs() {
-    use std::os::unix::fs::symlink;
-
-    let tmp_dir = make_temp_dir("dangling_symlink");
-    let snapshot_dir = tmp_dir.join("snapshot");
-    let configs_dir = snapshot_dir.join("configs");
-    fs::create_dir_all(&configs_dir).expect("create configs dir");
-
-    symlink(
-        tmp_dir.join("does_not_exist.cfg"),
-        configs_dir.join("broken.cfg"),
-    )
-    .expect("create dangling symlink");
-
-    let loader = BatfishSnapshotLoader::new();
-    let err = loader
-        .load(&snapshot_dir)
-        .expect_err("must reject dangling symlink");
-    assert!(matches!(err, SnapshotLoadError::PathTraversal { .. }));
-
-    fs::remove_dir_all(&tmp_dir).ok();
+    assert_symlink_rejected(
+        "dangling_symlink",
+        "does_not_exist.cfg",
+        "broken.cfg",
+        false,
+    );
 }
 
 #[test]
@@ -424,8 +429,6 @@ fn loader_rejects_invalid_root_and_malformed_host_json() {
     ));
 
     // Verify undefined_references and unused_structures execution path via spec bundle.
-    let mut ref_params = Map::new();
-    ref_params.insert("nodes".to_string(), Value::String(".*".to_string()));
     let runner = BatfishRefTestRunner::with_load_config(SnapshotLoadConfig::new());
     let _ = runner.loader();
     let bundle = CanonicalSpecBundle {
@@ -433,20 +436,18 @@ fn loader_rejects_invalid_root_and_malformed_host_json() {
         spec_count: 1,
         supported_count: 1,
         unsupported_count: 0,
-        specs: vec![CanonicalSpec {
-            spec_id: "acl_shadowing_ios/undefined_refs".to_string(),
-            source_kind: "declarative_ref".to_string(),
-            source_path: "acl_shadowing_ios/questions/undef.json".to_string(),
-            testrig: Some("acl_shadowing_ios".to_string()),
-            question_kind: "undefined_references".to_string(),
-            raw_question_class:
-                "org.batfish.question.undefinedreferences.UndefinedReferencesQuestion".to_string(),
-            description: "Zero undefined references".to_string(),
-            differential: false,
-            parameters: ref_params,
-            expected_rows: Vec::new(),
-            assertions: Vec::new(),
-        }],
+        specs: vec![make_spec(
+            "acl_shadowing_ios/undefined_refs",
+            "declarative_ref",
+            "acl_shadowing_ios/questions/undef.json",
+            Some("acl_shadowing_ios"),
+            "undefined_references",
+            "org.batfish.question.undefinedreferences.UndefinedReferencesQuestion",
+            "Zero undefined references",
+            false,
+            json_map(json!({"nodes": ".*"})),
+            Vec::new(),
+        )],
     };
     let report = runner
         .run_spec_bundle_parsed(&bundle, &testdata_batfish_root())
@@ -461,154 +462,55 @@ fn loader_rejects_invalid_root_and_malformed_host_json() {
 fn host_iptables_and_commands_file_runner_end_to_end() {
     let tmp_dir = make_temp_dir("commands_runner");
     let snap_dir = tmp_dir.join("networks/mini");
-    fs::create_dir_all(snap_dir.join("configs")).expect("configs dir");
-    fs::create_dir_all(snap_dir.join("hosts")).expect("hosts dir");
-    fs::create_dir_all(snap_dir.join("iptables")).expect("iptables dir");
-    fs::create_dir_all(tmp_dir.join("tests/mini")).expect("tests dir");
-
-    fs::write(
-        snap_dir.join("configs/r1.cfg"),
-        "\
-hostname r1
-interface GigabitEthernet0/0
- ip address 203.0.113.1 255.255.255.252
-interface GigabitEthernet1/0
- ip address 192.0.2.1 255.255.255.0
- ip access-group HOST_IN in
-router bgp 65001
- bgp router-id 203.0.113.1
- neighbor peers peer-group
- neighbor peers remote-as 65002
- neighbor 203.0.113.2 peer-group peers
- address-family ipv4
-  network 192.0.2.0 mask 255.255.255.0
-  neighbor 203.0.113.2 activate
- exit-address-family
-ip access-list extended HOST_IN
- deny ip any any
- permit icmp any any
-",
-    )
-    .expect("write r1");
-
-    fs::write(
-        snap_dir.join("configs/r2.cfg"),
-        "\
-hostname r2
-interface GigabitEthernet0/0
- ip address 203.0.113.2 255.255.255.252
-interface GigabitEthernet1/0
- ip address 198.51.100.1 255.255.255.0
-router bgp 65002
- bgp router-id 203.0.113.2
- neighbor 203.0.113.1 remote-as 65001
- network 198.51.100.0 mask 255.255.255.0
-",
-    )
-    .expect("write r2");
-
-    fs::write(
-        snap_dir.join("hosts/host1.json"),
-        json!({
-            "hostname": "host1",
-            "iptablesFile": "iptables/host1.iptables",
-            "hostInterfaces": {
-                "eth0": {
-                    "name": "eth0",
-                    "prefix": "192.0.2.10/24",
-                    "gateway": "192.0.2.1"
-                }
-            }
-        })
-        .to_string(),
-    )
-    .expect("write host1.json");
-
-    fs::write(
-        snap_dir.join("iptables/host1.iptables"),
-        "\
-*filter
-:INPUT DROP [0:0]
-:FORWARD ACCEPT [0:0]
-:OUTPUT ACCEPT [0:0]
--A INPUT -p tcp --dport 22 -j ACCEPT
-COMMIT
-",
-    )
-    .expect("write host1.iptables");
-
-    // Reference answers in upstream Batfish array format
-    fs::write(
-        tmp_dir.join("tests/mini/flr.ref"),
-        json!([{
-            "rows": [{
-                "Sources": ["r1: HOST_IN"],
-                "Reason": "BLOCKING_LINES"
-            }]
-        }])
-        .to_string(),
-    )
-    .expect("write flr.ref");
-
-    fs::write(
-        tmp_dir.join("tests/mini/bgp.ref"),
-        json!([{
-            "rows": [{
-                "Node": {"name": "r1"},
-                "Remote_Node": {"name": "r2"},
-                "Remote_IP": {"value": "203.0.113.2"},
-                "Established_Status": "ESTABLISHED"
-            }]
-        }])
-        .to_string(),
-    )
-    .expect("write bgp.ref");
-
-    fs::write(
-        tmp_dir.join("tests/mini/tf.ref"),
-        json!([{
-            "rows": [
-                {"Node": {"name": "host1"}, "Filter_Name": "filter::INPUT", "Action": "DENY"},
-                {"Node": {"name": "host1"}, "Filter_Name": "filter::OUTPUT", "Action": "PERMIT"},
-                {"Node": {"name": "host1"}, "Filter_Name": "filter::FORWARD", "Action": "PERMIT"}
-            ]
-        }])
-        .to_string(),
-    )
-    .expect("write tf.ref");
-
-    fs::write(
-        tmp_dir.join("tests/mini/tr.ref"),
-        json!([{
-            "rows": [{
-                "Traces": [{
-                    "disposition": "DENIED_IN",
-                    "hops": [
-                        {"node": {"name": "r2"}},
-                        {"node": {"name": "r1"}},
-                        {"node": {"name": "host1"}}
-                    ]
-                }]
-            }]
-        }])
-        .to_string(),
-    )
-    .expect("write tr.ref");
-
-    fs::write(
-        tmp_dir.join("tests/mini/commands"),
-        "\
-# mini commands script
-add-batfish-option haltonparseerror
-test -compareall tests/mini/init.ref init-snapshot networks/mini mini
-test tests/mini/flr.ref get filterLineReachability
-test tests/mini/bgp.ref get bgpsessionstatus nodes=\"r1.*\", remoteNodes=\"r2.*\"
-test tests/mini/tf.ref get testFilters headers={\"dstIps\": \"198.51.100.1\"}, nodes=\"host.*\", filters=\"filter.*\"
-test tests/mini/tr.ref get traceroute startLocation=\"@enter(r2)\", headers={\"dstIps\": \"host1\"}
-test tests/mini/err.ref -error get error
-",
-    )
-    .expect("write commands");
+    for sub in [
+        "networks/mini/configs",
+        "networks/mini/hosts",
+        "networks/mini/iptables",
+        "tests/mini",
+    ] {
+        fs::create_dir_all(tmp_dir.join(sub)).expect("mkdir");
+    }
+    let files: &[(&str, &str)] = &[
+        (
+            "networks/mini/configs/r1.cfg",
+            "hostname r1\ninterface GigabitEthernet0/0\n ip address 203.0.113.1 255.255.255.252\ninterface GigabitEthernet1/0\n ip address 192.0.2.1 255.255.255.0\n ip access-group HOST_IN in\nrouter bgp 65001\n bgp router-id 203.0.113.1\n neighbor peers peer-group\n neighbor peers remote-as 65002\n neighbor 203.0.113.2 peer-group peers\n address-family ipv4\n  network 192.0.2.0 mask 255.255.255.0\n  neighbor 203.0.113.2 activate\n exit-address-family\nip access-list extended HOST_IN\n deny ip any any\n permit icmp any any\n",
+        ),
+        (
+            "networks/mini/configs/r2.cfg",
+            "hostname r2\ninterface GigabitEthernet0/0\n ip address 203.0.113.2 255.255.255.252\ninterface GigabitEthernet1/0\n ip address 198.51.100.1 255.255.255.0\nrouter bgp 65002\n bgp router-id 203.0.113.2\n neighbor 203.0.113.1 remote-as 65001\n network 198.51.100.0 mask 255.255.255.0\n",
+        ),
+        (
+            "networks/mini/hosts/host1.json",
+            r#"{"hostname":"host1","iptablesFile":"iptables/host1.iptables","hostInterfaces":{"eth0":{"name":"eth0","prefix":"192.0.2.10/24","gateway":"192.0.2.1"}}}"#,
+        ),
+        (
+            "networks/mini/iptables/host1.iptables",
+            "*filter\n:INPUT DROP [0:0]\n:FORWARD ACCEPT [0:0]\n:OUTPUT ACCEPT [0:0]\n-A INPUT -p tcp --dport 22 -j ACCEPT\nCOMMIT\n",
+        ),
+        (
+            "tests/mini/flr.ref",
+            r#"[{"rows":[{"Sources":["r1: HOST_IN"],"Reason":"BLOCKING_LINES"}]}]"#,
+        ),
+        (
+            "tests/mini/bgp.ref",
+            r#"[{"rows":[{"Node":{"name":"r1"},"Remote_Node":{"name":"r2"},"Remote_IP":{"value":"203.0.113.2"},"Established_Status":"ESTABLISHED"}]}]"#,
+        ),
+        (
+            "tests/mini/tf.ref",
+            r#"[{"rows":[{"Node":{"name":"host1"},"Filter_Name":"filter::INPUT","Action":"DENY"},{"Node":{"name":"host1"},"Filter_Name":"filter::OUTPUT","Action":"PERMIT"},{"Node":{"name":"host1"},"Filter_Name":"filter::FORWARD","Action":"PERMIT"}]}]"#,
+        ),
+        (
+            "tests/mini/tr.ref",
+            r#"[{"rows":[{"Traces":[{"disposition":"DENIED_IN","hops":[{"node":{"name":"r2"}},{"node":{"name":"r1"}},{"node":{"name":"host1"}}]}]}]}]"#,
+        ),
+        (
+            "tests/mini/commands",
+            "# mini commands script\nadd-batfish-option haltonparseerror\ntest -compareall tests/mini/init.ref init-snapshot networks/mini mini\ntest tests/mini/flr.ref get filterLineReachability\ntest tests/mini/bgp.ref get bgpsessionstatus nodes=\"r1.*\", remoteNodes=\"r2.*\"\ntest tests/mini/tf.ref get testFilters headers={\"dstIps\": \"198.51.100.1\"}, nodes=\"host.*\", filters=\"filter.*\"\ntest tests/mini/tr.ref get traceroute startLocation=\"@enter(r2)\", headers={\"dstIps\": \"host1\"}\ntest tests/mini/err.ref -error get error\n",
+        ),
+    ];
+    for &(rel, content) in files {
+        fs::write(tmp_dir.join(rel), content).expect("write fixture");
+    }
 
     let runner = BatfishRefTestRunner::new();
     let report = runner

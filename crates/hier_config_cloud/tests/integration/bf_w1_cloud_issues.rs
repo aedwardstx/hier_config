@@ -25,40 +25,13 @@ use hier_config_topology::NetworkSnapshot;
 #[test]
 fn issue_5673_aws_subnet_cidr_matches_full_vpc_cidr() {
     let json = r#"{
-      "Vpcs": [
-        { "VpcId": "vpc-full", "CidrBlock": "10.50.0.0/16" },
-        { "VpcId": "vpc-peer", "CidrBlock": "10.60.0.0/16" }
-      ],
-      "Subnets": [
-        { "SubnetId": "subnet-full", "VpcId": "vpc-full", "CidrBlock": "10.50.0.0/16" },
-        { "SubnetId": "subnet-peer", "VpcId": "vpc-peer", "CidrBlock": "10.60.1.0/24" }
-      ],
-      "InternetGateways": [
-        { "InternetGatewayId": "igw-full", "VpcIds": ["vpc-full"] }
-      ],
-      "TransitGateways": [
-        { "TransitGatewayId": "tgw-1", "AttachedVpcIds": ["vpc-full", "vpc-peer"] }
-      ],
+      "Vpcs": [{ "VpcId": "vpc-full", "CidrBlock": "10.50.0.0/16" }, { "VpcId": "vpc-peer", "CidrBlock": "10.60.0.0/16" }],
+      "Subnets": [{ "SubnetId": "subnet-full", "VpcId": "vpc-full", "CidrBlock": "10.50.0.0/16" }, { "SubnetId": "subnet-peer", "VpcId": "vpc-peer", "CidrBlock": "10.60.1.0/24" }],
+      "InternetGateways": [{ "InternetGatewayId": "igw-full", "VpcIds": ["vpc-full"] }],
+      "TransitGateways": [{ "TransitGatewayId": "tgw-1", "AttachedVpcIds": ["vpc-full", "vpc-peer"] }],
       "RouteTables": [
-        {
-          "RouteTableId": "rtb-full",
-          "VpcId": "vpc-full",
-          "SubnetIds": ["subnet-full"],
-          "Routes": [
-            { "DestinationCidrBlock": "10.50.0.0/16", "GatewayId": "local" },
-            { "DestinationCidrBlock": "10.60.0.0/16", "TransitGatewayId": "tgw-1" },
-            { "DestinationCidrBlock": "0.0.0.0/0", "GatewayId": "igw-full" }
-          ]
-        },
-        {
-          "RouteTableId": "rtb-peer",
-          "VpcId": "vpc-peer",
-          "SubnetIds": ["subnet-peer"],
-          "Routes": [
-            { "DestinationCidrBlock": "10.60.0.0/16", "GatewayId": "local" },
-            { "DestinationCidrBlock": "10.50.0.0/16", "TransitGatewayId": "tgw-1" }
-          ]
-        }
+        { "RouteTableId": "rtb-full", "VpcId": "vpc-full", "SubnetIds": ["subnet-full"], "Routes": [{ "DestinationCidrBlock": "10.50.0.0/16", "GatewayId": "local" }, { "DestinationCidrBlock": "10.60.0.0/16", "TransitGatewayId": "tgw-1" }, { "DestinationCidrBlock": "0.0.0.0/0", "GatewayId": "igw-full" }] },
+        { "RouteTableId": "rtb-peer", "VpcId": "vpc-peer", "SubnetIds": ["subnet-peer"], "Routes": [{ "DestinationCidrBlock": "10.60.0.0/16", "GatewayId": "local" }, { "DestinationCidrBlock": "10.50.0.0/16", "TransitGatewayId": "tgw-1" }] }
       ],
       "Instances": [
         { "InstanceId": "i-a", "SubnetId": "subnet-full", "PrivateIp": "10.50.0.10" },
@@ -79,33 +52,13 @@ fn issue_5673_aws_subnet_cidr_matches_full_vpc_cidr() {
     }
 
     let engine = TracerouteEngine::new(&dp);
+    let acc = FlowDisposition::Accepted;
     assert_tcp_cases(
         &engine,
         &[
-            (
-                "i-a",
-                ip4(10, 50, 0, 10),
-                ip4(10, 50, 0, 20),
-                443,
-                FlowDisposition::Accepted,
-                "intra-subnet /16 traffic must be Accepted",
-            ),
-            (
-                "i-a",
-                ip4(10, 50, 0, 10),
-                ip4(10, 60, 1, 10),
-                80,
-                FlowDisposition::Accepted,
-                "full-VPC subnet -> peer VPC via TGW must be Accepted",
-            ),
-            (
-                "i-peer",
-                ip4(10, 60, 1, 10),
-                ip4(10, 50, 0, 10),
-                80,
-                FlowDisposition::Accepted,
-                "peer VPC -> full-VPC subnet via TGW must be Accepted",
-            ),
+            ("i-a", "10.50.0.10", "10.50.0.20", 443, acc),
+            ("i-a", "10.50.0.10", "10.60.1.10", 80, acc),
+            ("i-peer", "10.60.1.10", "10.50.0.10", 80, acc),
         ],
     );
 }
@@ -113,40 +66,9 @@ fn issue_5673_aws_subnet_cidr_matches_full_vpc_cidr() {
 #[test]
 #[allow(clippy::cognitive_complexity)]
 fn issue_2719_cloud_snapshot_json_files_recorded_in_parse_status() {
-    let aws_json = r#"{
-      "Vpcs": [{ "VpcId": "vpc-1", "CidrBlock": "10.0.0.0/16" }],
-      "Subnets": [{ "SubnetId": "subnet-1", "VpcId": "vpc-1", "CidrBlock": "10.0.1.0/24" }],
-      "Instances": [{ "InstanceId": "i-aws-1", "SubnetId": "subnet-1", "PrivateIp": "10.0.1.10" }]
-    }"#;
-    let azure_json = r#"{
-      "vnets": [{
-        "name": "vnet-prod",
-        "addressPrefixes": ["10.20.0.0/16"],
-        "subnets": [{ "name": "sub-app", "addressPrefix": "10.20.1.0/24" }]
-      }],
-      "vms": [{
-        "name": "vm-app-1",
-        "vnetName": "vnet-prod",
-        "subnetName": "sub-app",
-        "privateIp": "10.20.1.10"
-      }]
-    }"#;
-    let gcp_json = r#"{
-      "networks": [{ "name": "gcp-vpc-1" }],
-      "subnetworks": [{
-        "name": "gcp-sub-1",
-        "network": "gcp-vpc-1",
-        "ipCidrRange": "10.30.1.0/24"
-      }],
-      "instances": [{
-        "name": "gcp-vm-1",
-        "networkInterfaces": [{
-          "network": "gcp-vpc-1",
-          "subnetwork": "gcp-sub-1",
-          "networkIP": "10.30.1.10"
-        }]
-      }]
-    }"#;
+    let aws_json = r#"{"Vpcs":[{"VpcId":"vpc-1","CidrBlock":"10.0.0.0/16"}],"Subnets":[{"SubnetId":"subnet-1","VpcId":"vpc-1","CidrBlock":"10.0.1.0/24"}],"Instances":[{"InstanceId":"i-aws-1","SubnetId":"subnet-1","PrivateIp":"10.0.1.10"}]}"#;
+    let azure_json = r#"{"vnets":[{"name":"vnet-prod","addressPrefixes":["10.20.0.0/16"],"subnets":[{"name":"sub-app","addressPrefix":"10.20.1.0/24"}]}],"vms":[{"name":"vm-app-1","vnetName":"vnet-prod","subnetName":"sub-app","privateIp":"10.20.1.10"}]}"#;
+    let gcp_json = r#"{"networks":[{"name":"gcp-vpc-1"}],"subnetworks":[{"name":"gcp-sub-1","network":"gcp-vpc-1","ipCidrRange":"10.30.1.0/24"}],"instances":[{"name":"gcp-vm-1","networkInterfaces":[{"network":"gcp-vpc-1","subnetwork":"gcp-sub-1","networkIP":"10.30.1.10"}]}]}"#;
 
     let mut snap = NetworkSnapshot::new();
     load_aws_json_with_source_into_snapshot(&mut snap, "aws_configs/us-east-1.json", aws_json)
@@ -164,31 +86,50 @@ fn issue_2719_cloud_snapshot_json_files_recorded_in_parse_status() {
 
     let statuses = snap.file_parse_statuses();
     assert_eq!(statuses.len(), 4, "all 4 cloud JSON files must be recorded");
-
-    assert_eq!(statuses[0].file_name, "aws_configs/us-east-1.json");
-    assert_eq!(statuses[0].status, "PASSED");
-    assert_eq!(statuses[0].file_format, "AWS");
-    assert!(statuses[0].nodes.contains(&"vpc-1".to_string()));
-    assert!(statuses[0].nodes.contains(&"i-aws-1".to_string()));
-    assert!(statuses[0].error_message.is_none());
-
-    assert_eq!(statuses[1].file_name, "azure_configs/prod.json");
-    assert_eq!(statuses[1].status, "PASSED");
-    assert_eq!(statuses[1].file_format, "AZURE");
-    assert!(statuses[1].nodes.contains(&"vnet-prod".to_string()));
-    assert!(statuses[1].nodes.contains(&"vm-app-1".to_string()));
-
-    assert_eq!(statuses[2].file_name, "gcp_configs/prod.json");
-    assert_eq!(statuses[2].status, "PASSED");
-    assert_eq!(statuses[2].file_format, "GCP");
-    assert!(statuses[2].nodes.contains(&"gcp-vpc-1".to_string()));
-    assert!(statuses[2].nodes.contains(&"gcp-vm-1".to_string()));
-
-    assert_eq!(statuses[3].file_name, "aws_configs/broken.json");
-    assert_eq!(statuses[3].status, "FAILED");
-    assert_eq!(statuses[3].file_format, "AWS");
-    assert_eq!(statuses[3].nodes, Vec::<String>::new());
-    assert!(statuses[3].error_message.is_some());
+    for (idx, file, status, fmt, nodes, has_err) in [
+        (
+            0,
+            "aws_configs/us-east-1.json",
+            "PASSED",
+            "AWS",
+            &["vpc-1", "i-aws-1"][..],
+            false,
+        ),
+        (
+            1,
+            "azure_configs/prod.json",
+            "PASSED",
+            "AZURE",
+            &["vnet-prod", "vm-app-1"],
+            false,
+        ),
+        (
+            2,
+            "gcp_configs/prod.json",
+            "PASSED",
+            "GCP",
+            &["gcp-vpc-1", "gcp-vm-1"],
+            false,
+        ),
+        (3, "aws_configs/broken.json", "FAILED", "AWS", &[], true),
+    ] {
+        let s = &statuses[idx];
+        assert_eq!(
+            (
+                s.file_name.as_str(),
+                s.status.as_str(),
+                s.file_format.as_str()
+            ),
+            (file, status, fmt)
+        );
+        assert_eq!(s.error_message.is_some(), has_err);
+        for &n in nodes {
+            assert!(s.nodes.contains(&n.to_string()));
+        }
+        if nodes.is_empty() {
+            assert_eq!(s.nodes, Vec::<String>::new());
+        }
+    }
 }
 
 #[test]
@@ -274,56 +215,14 @@ fn issue_725_aws_tgw_and_vgw_bgp_ecmp_path_matching_modes() {
 #[allow(clippy::too_many_lines)]
 fn issue_10593_aws_direct_connect_sitelink_inter_site_routing_and_isolation() {
     let aws_json = r#"{
-      "Vpcs": [
-        { "VpcId": "vpc-1", "CidrBlock": "10.10.0.0/16" }
-      ],
-      "Subnets": [
-        { "SubnetId": "subnet-1", "VpcId": "vpc-1", "CidrBlock": "10.10.1.0/24" }
-      ],
-      "Instances": [
-        { "InstanceId": "i-app", "SubnetId": "subnet-1", "PrivateIp": "10.10.1.10" }
-      ],
-      "DirectConnectGateways": [
-        {
-          "DirectConnectGatewayId": "dxgw-1",
-          "AmazonSideAsn": 64512,
-          "AttachedVpcIds": ["vpc-1"]
-        }
-      ],
+      "Vpcs": [{ "VpcId": "vpc-1", "CidrBlock": "10.10.0.0/16" }],
+      "Subnets": [{ "SubnetId": "subnet-1", "VpcId": "vpc-1", "CidrBlock": "10.10.1.0/24" }],
+      "Instances": [{ "InstanceId": "i-app", "SubnetId": "subnet-1", "PrivateIp": "10.10.1.10" }],
+      "DirectConnectGateways": [{ "DirectConnectGatewayId": "dxgw-1", "AmazonSideAsn": 64512, "AttachedVpcIds": ["vpc-1"] }],
       "DirectConnectVirtualInterfaces": [
-        {
-          "VirtualInterfaceId": "dxvif-site-a",
-          "DirectConnectGatewayId": "dxgw-1",
-          "LocalIp": "169.254.101.1",
-          "PeerIp": "169.254.101.2",
-          "PeerAsn": 65101,
-          "PrefixLen": 30,
-          "RemoteDevice": "site-a",
-          "RemoteInterface": "eth0",
-          "siteLinkEnabled": true
-        },
-        {
-          "VirtualInterfaceId": "dxvif-site-b",
-          "DirectConnectGatewayId": "dxgw-1",
-          "LocalIp": "169.254.102.1",
-          "PeerIp": "169.254.102.2",
-          "PeerAsn": 65102,
-          "PrefixLen": 30,
-          "RemoteDevice": "site-b",
-          "RemoteInterface": "eth0",
-          "siteLinkEnabled": true
-        },
-        {
-          "VirtualInterfaceId": "dxvif-site-c",
-          "DirectConnectGatewayId": "dxgw-1",
-          "LocalIp": "169.254.103.1",
-          "PeerIp": "169.254.103.2",
-          "PeerAsn": 65103,
-          "PrefixLen": 30,
-          "RemoteDevice": "site-c",
-          "RemoteInterface": "eth0",
-          "siteLinkEnabled": false
-        }
+        { "VirtualInterfaceId": "dxvif-site-a", "DirectConnectGatewayId": "dxgw-1", "LocalIp": "169.254.101.1", "PeerIp": "169.254.101.2", "PeerAsn": 65101, "PrefixLen": 30, "RemoteDevice": "site-a", "RemoteInterface": "eth0", "siteLinkEnabled": true },
+        { "VirtualInterfaceId": "dxvif-site-b", "DirectConnectGatewayId": "dxgw-1", "LocalIp": "169.254.102.1", "PeerIp": "169.254.102.2", "PeerAsn": 65102, "PrefixLen": 30, "RemoteDevice": "site-b", "RemoteInterface": "eth0", "siteLinkEnabled": true },
+        { "VirtualInterfaceId": "dxvif-site-c", "DirectConnectGatewayId": "dxgw-1", "LocalIp": "169.254.103.1", "PeerIp": "169.254.103.2", "PeerAsn": 65103, "PrefixLen": 30, "RemoteDevice": "site-c", "RemoteInterface": "eth0", "siteLinkEnabled": false }
       ]
     }"#;
 
@@ -373,8 +272,8 @@ fn issue_10593_aws_direct_connect_sitelink_inter_site_routing_and_isolation() {
     assert_tcp_with_hops(
         &engine,
         "site-a",
-        ip4(172, 16, 1, 1),
-        ip4(172, 16, 2, 1),
+        "172.16.1.1",
+        "172.16.2.1",
         443,
         FlowDisposition::Accepted,
         &["dxgw-1", "site-b"],
@@ -384,19 +283,17 @@ fn issue_10593_aws_direct_connect_sitelink_inter_site_routing_and_isolation() {
         &[
             (
                 "site-a",
-                ip4(172, 16, 1, 1),
-                ip4(172, 16, 3, 1),
+                "172.16.1.1",
+                "172.16.3.1",
                 443,
                 FlowDisposition::NoRoute,
-                "non-SiteLink site-c must be unreachable from site-a",
             ),
             (
                 "site-c",
-                ip4(172, 16, 3, 1),
-                ip4(10, 10, 1, 10),
+                "172.16.3.1",
+                "10.10.1.10",
                 80,
                 FlowDisposition::Accepted,
-                "non-SiteLink site-c must still reach AWS VPC workload",
             ),
         ],
     );
@@ -408,46 +305,19 @@ fn issue_761_aws_multi_eni_ec2_primary_default_route_and_source_based_routing() 
     // Deliberately list DeviceIndex 1 BEFORE DeviceIndex 0 to verify deterministic
     // primary-ENI (DeviceIndex == 0) default route selection.
     let aws_json = r#"{
-      "Vpcs": [
-        { "VpcId": "vpc-1", "CidrBlock": "10.0.0.0/16" }
-      ],
+      "Vpcs": [{ "VpcId": "vpc-1", "CidrBlock": "10.0.0.0/16" }],
       "Subnets": [
         { "SubnetId": "subnet-a", "VpcId": "vpc-1", "CidrBlock": "10.0.1.0/24" },
         { "SubnetId": "subnet-b", "VpcId": "vpc-1", "CidrBlock": "10.0.2.0/24" },
         { "SubnetId": "subnet-c", "VpcId": "vpc-1", "CidrBlock": "10.0.3.0/24" }
       ],
-      "RouteTables": [
-        {
-          "RouteTableId": "rtb-main",
-          "VpcId": "vpc-1",
-          "Routes": [
-            { "DestinationCidrBlock": "10.0.0.0/16", "GatewayId": "local" }
-          ]
-        }
-      ],
+      "RouteTables": [{ "RouteTableId": "rtb-main", "VpcId": "vpc-1", "Routes": [{ "DestinationCidrBlock": "10.0.0.0/16", "GatewayId": "local" }] }],
       "Instances": [
-        {
-          "InstanceId": "i-multi",
-          "NetworkInterfaces": [
-            {
-              "NetworkInterfaceId": "eni-secondary",
-              "SubnetId": "subnet-b",
-              "PrivateIp": "10.0.2.10",
-              "DeviceIndex": 1
-            },
-            {
-              "NetworkInterfaceId": "eni-primary",
-              "SubnetId": "subnet-a",
-              "PrivateIp": "10.0.1.10",
-              "DeviceIndex": 0
-            }
-          ]
-        },
-        {
-          "InstanceId": "i-remote",
-          "SubnetId": "subnet-c",
-          "PrivateIp": "10.0.3.10"
-        }
+        { "InstanceId": "i-multi", "NetworkInterfaces": [
+          { "NetworkInterfaceId": "eni-secondary", "SubnetId": "subnet-b", "PrivateIp": "10.0.2.10", "DeviceIndex": 1 },
+          { "NetworkInterfaceId": "eni-primary", "SubnetId": "subnet-a", "PrivateIp": "10.0.1.10", "DeviceIndex": 0 }
+        ]},
+        { "InstanceId": "i-remote", "SubnetId": "subnet-c", "PrivateIp": "10.0.3.10" }
       ]
     }"#;
 

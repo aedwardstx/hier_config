@@ -52,56 +52,14 @@ const EXAMPLE_AWS_FIXTURE_JSON: &str = r#"{
     { "InternetGatewayId": "igw-068fee63", "VpcIds": ["vpc-f8fad69d"] }
   ],
   "RouteTables": [
-    {
-      "RouteTableId": "rtb-925131f4",
-      "VpcId": "vpc-925131f4",
-      "SubnetIds": ["subnet-62f14104", "subnet-8d0cbdeb"],
-      "Routes": [
-        { "DestinationCidrBlock": "10.0.0.0/16", "GatewayId": "local" },
-        { "DestinationCidrBlock": "0.0.0.0/0", "GatewayId": "igw-fac5839d" }
-      ]
-    },
-    {
-      "RouteTableId": "rtb-b390fad5",
-      "VpcId": "vpc-b390fad5",
-      "SubnetIds": [
-        "subnet-1641fa70",
-        "subnet-7044ff16",
-        "subnet-073b8061",
-        "subnet-30398256",
-        "subnet-f73a8191"
-      ],
-      "Routes": [
-        { "DestinationCidrBlock": "192.168.0.0/16", "GatewayId": "local" },
-        { "DestinationCidrBlock": "0.0.0.0/0", "GatewayId": "igw-9b93ddfc" }
-      ]
-    },
-    {
-      "RouteTableId": "rtb-f8fad69d",
-      "VpcId": "vpc-f8fad69d",
-      "SubnetIds": ["subnet-1f315846", "subnet-d9cafabc", "subnet-9c8adceb"],
-      "Routes": [
-        { "DestinationCidrBlock": "172.31.0.0/16", "GatewayId": "local" },
-        { "DestinationCidrBlock": "0.0.0.0/0", "GatewayId": "igw-068fee63" }
-      ]
-    }
+    { "RouteTableId": "rtb-925131f4", "VpcId": "vpc-925131f4", "SubnetIds": ["subnet-62f14104", "subnet-8d0cbdeb"], "Routes": [{ "DestinationCidrBlock": "10.0.0.0/16", "GatewayId": "local" }, { "DestinationCidrBlock": "0.0.0.0/0", "GatewayId": "igw-fac5839d" }] },
+    { "RouteTableId": "rtb-b390fad5", "VpcId": "vpc-b390fad5", "SubnetIds": ["subnet-1641fa70", "subnet-7044ff16", "subnet-073b8061", "subnet-30398256", "subnet-f73a8191"], "Routes": [{ "DestinationCidrBlock": "192.168.0.0/16", "GatewayId": "local" }, { "DestinationCidrBlock": "0.0.0.0/0", "GatewayId": "igw-9b93ddfc" }] },
+    { "RouteTableId": "rtb-f8fad69d", "VpcId": "vpc-f8fad69d", "SubnetIds": ["subnet-1f315846", "subnet-d9cafabc", "subnet-9c8adceb"], "Routes": [{ "DestinationCidrBlock": "172.31.0.0/16", "GatewayId": "local" }, { "DestinationCidrBlock": "0.0.0.0/0", "GatewayId": "igw-068fee63" }] }
   ],
   "Instances": [
-    {
-      "InstanceId": "0-vpc-es-domain-uiqo2tedr5ttdqrhdzcu5upaee.us-west-2.es.amazonaws.com",
-      "SubnetId": "subnet-1641fa70",
-      "PrivateIp": "192.168.1.2"
-    },
-    {
-      "InstanceId": "test-rds",
-      "SubnetId": "subnet-1641fa70",
-      "PrivateIp": "192.168.1.3"
-    },
-    {
-      "InstanceId": "1-vpc-es-domain-uiqo2tedr5ttdqrhdzcu5upaee.us-west-2.es.amazonaws.com",
-      "SubnetId": "subnet-7044ff16",
-      "PrivateIp": "192.168.2.2"
-    }
+    { "InstanceId": "0-vpc-es-domain-uiqo2tedr5ttdqrhdzcu5upaee.us-west-2.es.amazonaws.com", "SubnetId": "subnet-1641fa70", "PrivateIp": "192.168.1.2" },
+    { "InstanceId": "test-rds", "SubnetId": "subnet-1641fa70", "PrivateIp": "192.168.1.3" },
+    { "InstanceId": "1-vpc-es-domain-uiqo2tedr5ttdqrhdzcu5upaee.us-west-2.es.amazonaws.com", "SubnetId": "subnet-7044ff16", "PrivateIp": "192.168.2.2" }
   ]
 }"#;
 
@@ -396,45 +354,33 @@ fn test_aws_init_ref_inventory_parity() {
 fn test_aws_example_dataplane_forwarding_and_reachability() {
     let (_snap, dp) = build_example_aws_snapshot();
     let engine = TracerouteEngine::new(&dp);
+    let rds = StartLocation::node_vrf("test-rds", DEFAULT_VRF);
 
-    // 1. Inter-subnet reachability inside vpc-b390fad5:
-    //    test-rds (192.168.1.3 in subnet-1641fa70) -> ES node 1 (192.168.2.2 in subnet-7044ff16).
     let inter_subnet = engine.trace(
-        &StartLocation::NodeVrf {
-            node: "test-rds".to_string(),
-            vrf: DEFAULT_VRF.to_string(),
-        },
+        &rds,
         icmp_flow(Ipv4Addr::new(192, 168, 1, 3), Ipv4Addr::new(192, 168, 2, 2)),
     );
     assert!(
         inter_subnet
             .iter()
-            .any(|t| t.disposition == FlowDisposition::Accepted),
-        "inter-subnet trace test-rds -> ES node 1 must be Accepted, got: {inter_subnet:?}"
+            .any(|t| t.disposition == FlowDisposition::Accepted)
     );
     assert!(
         inter_subnet
             .iter()
-            .any(|t| t.hops.iter().any(|h| h.node == "vpc-b390fad5")),
-        "inter-subnet trace must traverse vpc-b390fad5, got: {inter_subnet:?}"
+            .any(|t| t.hops.iter().any(|h| h.node == "vpc-b390fad5"))
     );
 
-    // 2. Internet egress from test-rds -> 8.8.8.8 must route through vpc-b390fad5 to igw-9b93ddfc.
     let egress = engine.trace(
-        &StartLocation::NodeVrf {
-            node: "test-rds".to_string(),
-            vrf: DEFAULT_VRF.to_string(),
-        },
+        &rds,
         icmp_flow(Ipv4Addr::new(192, 168, 1, 3), Ipv4Addr::new(8, 8, 8, 8)),
     );
     assert!(
         egress
             .iter()
-            .any(|t| t.hops.iter().any(|h| h.node == "igw-9b93ddfc")),
-        "internet egress from test-rds must reach igw-9b93ddfc, got: {egress:?}"
+            .any(|t| t.hops.iter().any(|h| h.node == "igw-9b93ddfc"))
     );
 
-    // 3. Connected subnet routes are installed on every VPC.
     for (vpc, pfx) in [
         ("vpc-925131f4", "10.0.0.0/24"),
         ("vpc-925131f4", "10.0.1.0/24"),

@@ -1,4 +1,7 @@
-use crate::common::{access_iface, device_with_interfaces, svi_iface, trunk_iface};
+use crate::common::{
+    access_iface, assert_l3_edge, device_with_interfaces, l1_bidir, ni, snap_devs, svi_iface,
+    trunk_iface,
+};
 use hier_config_ir::NeutralInterface;
 use hier_config_topology::{
     ArpEntry, DeviceFactBundle, EndpointLocation, InterfaceOperStatus, Layer1Topology,
@@ -161,72 +164,63 @@ fn layer1_and_lag_endpoint_resolution_uses_canonical_interface_names() {
         ],
     );
 
-    let l1 = Layer1Topology::new().with_bidirectional_edge(
-        NodeInterface::new("sw1", "Gi1/0/1"),
-        NodeInterface::new("sw2", "1/1"),
-    );
+    let snapshot = snap_devs([("sw1", sw1), ("sw2", sw2)])
+        .with_layer1(l1_bidir(&[("sw1", "Gi1/0/1", "sw2", "1/1")]));
 
-    let snapshot = NetworkSnapshot::new()
-        .with_device("sw1", sw1)
-        .with_device("sw2", sw2)
-        .with_layer1(l1);
-
-    assert_eq!(
-        snapshot.resolve_interface_name("sw1", "Gi1/0/1"),
-        Some("GigabitEthernet1/0/1")
-    );
-    assert_eq!(
-        snapshot.resolve_interface_name("sw2", "1/1"),
-        Some("Ethernet1/1")
-    );
-    assert_eq!(
-        snapshot.resolve_interface_name("sw1", "po1"),
-        Some("Port-Channel1")
-    );
+    for (dev, raw, canonical) in [
+        ("sw1", "Gi1/0/1", "GigabitEthernet1/0/1"),
+        ("sw2", "1/1", "Ethernet1/1"),
+        ("sw1", "po1", "Port-Channel1"),
+    ] {
+        assert_eq!(snapshot.resolve_interface_name(dev, raw), Some(canonical));
+    }
 
     let topo = snapshot.synthesize();
-    assert!(topo.layer3.contains_endpoints(
-        &NodeInterface::new("sw1", "Vlan20"),
-        &NodeInterface::new("sw2", "Vlan20"),
-    ));
+    assert_l3_edge(&topo.layer3, ("sw1", "Vlan20"), ("sw2", "Vlan20"), true);
+}
+
+fn lldp(
+    interface: &str,
+    neighbor_hostname: &str,
+    neighbor_interface: &str,
+    neighbor_chassis_id: Option<&str>,
+) -> LldpNeighborEntry {
+    LldpNeighborEntry {
+        interface: interface.to_string(),
+        neighbor_hostname: neighbor_hostname.to_string(),
+        neighbor_interface: neighbor_interface.to_string(),
+        neighbor_chassis_id: neighbor_chassis_id.map(str::to_string),
+        protocol: Some("lldp".to_string()),
+    }
 }
 
 #[test]
 fn operational_fact_bundle_json_roundtrip_and_lldp_oper_down() {
     let mut sw1_facts = DeviceFactBundle::default();
-    sw1_facts.lldp_neighbors.push(LldpNeighborEntry {
-        interface: "Gi1/0/1".to_string(),
-        neighbor_hostname: "SW2.example.net".to_string(),
-        neighbor_interface: "Eth1/1".to_string(),
-        neighbor_chassis_id: Some("00:53:00:00:00:02".to_string()),
-        protocol: Some("lldp".to_string()),
-    });
-    sw1_facts.lldp_neighbors.push(LldpNeighborEntry {
-        interface: "Gi1/0/2".to_string(),
-        neighbor_hostname: "sw2".to_string(),
-        neighbor_interface: "Eth1/2".to_string(),
-        neighbor_chassis_id: None,
-        protocol: Some("lldp".to_string()),
-    });
-    sw1_facts.lldp_neighbors.push(LldpNeighborEntry {
-        interface: "Gi1/0/12".to_string(),
-        neighbor_hostname: "unknown-ap".to_string(),
-        neighbor_interface: "eth0".to_string(),
-        neighbor_chassis_id: None,
-        protocol: Some("lldp".to_string()),
-    });
-    sw1_facts.interface_status.push(InterfaceOperStatus {
-        interface: "Gi1/0/2".to_string(),
-        oper_up: false,
-        admin_up: true,
-        speed_mbps: None,
-    });
-    sw1_facts.interface_status.push(InterfaceOperStatus {
-        interface: "Gi1/0/1".to_string(),
-        oper_up: true,
-        admin_up: true,
-        speed_mbps: Some(1000),
-    });
+    sw1_facts.lldp_neighbors.extend([
+        lldp(
+            "Gi1/0/1",
+            "SW2.example.net",
+            "Eth1/1",
+            Some("00:53:00:00:00:02"),
+        ),
+        lldp("Gi1/0/2", "sw2", "Eth1/2", None),
+        lldp("Gi1/0/12", "unknown-ap", "eth0", None),
+    ]);
+    sw1_facts.interface_status.extend([
+        InterfaceOperStatus {
+            interface: "Gi1/0/2".to_string(),
+            oper_up: false,
+            admin_up: true,
+            speed_mbps: None,
+        },
+        InterfaceOperStatus {
+            interface: "Gi1/0/1".to_string(),
+            oper_up: true,
+            admin_up: true,
+            speed_mbps: Some(1000),
+        },
+    ]);
 
     let bundle = OperationalFactBundle::new().with_device("SW1.example.net", sw1_facts);
     let json = bundle.to_json().expect("serialize fact bundle");
@@ -235,15 +229,19 @@ fn operational_fact_bundle_json_roundtrip_and_lldp_oper_down() {
 
     let mut snapshot = two_switch_campus_snapshot();
     let report = snapshot.apply_fact_bundle(&parsed);
-    assert_eq!(report.lldp_links_added, 2);
-    assert_eq!(report.lldp_entries_unresolved, 1);
-    assert_eq!(report.interfaces_marked_down, 1);
-    assert_eq!(report.interface_status_unresolved, 0);
-
+    assert_eq!(
+        (
+            report.lldp_links_added,
+            report.lldp_entries_unresolved,
+            report.interfaces_marked_down,
+            report.interface_status_unresolved,
+        ),
+        (2, 1, 1, 0)
+    );
     assert!(
         !snapshot
-            .interface(&NodeInterface::new("sw1", "GigabitEthernet1/0/2"))
-            .expect("iface exists")
+            .interface(&ni("sw1", "GigabitEthernet1/0/2"))
+            .expect("iface")
             .enabled
     );
 
@@ -251,54 +249,47 @@ fn operational_fact_bundle_json_roundtrip_and_lldp_oper_down() {
     let active_l1 = topo.layer1.expect("L1 synthesized from LLDP");
     assert_eq!(active_l1.len(), 2);
     assert!(active_l1.contains(
-        &NodeInterface::new("sw1", "GigabitEthernet1/0/1"),
-        &NodeInterface::new("sw2", "Ethernet1/1"),
+        &ni("sw1", "GigabitEthernet1/0/1"),
+        &ni("sw2", "Ethernet1/1")
     ));
     assert!(!active_l1.contains(
-        &NodeInterface::new("sw1", "GigabitEthernet1/0/2"),
-        &NodeInterface::new("sw2", "Ethernet1/2"),
+        &ni("sw1", "GigabitEthernet1/0/2"),
+        &ni("sw2", "Ethernet1/2")
     ));
-    assert!(topo.layer3.contains_endpoints(
-        &NodeInterface::new("sw1", "Vlan10"),
-        &NodeInterface::new("sw2", "Vlan10"),
-    ));
+    assert_l3_edge(&topo.layer3, ("sw1", "Vlan10"), ("sw2", "Vlan10"), true);
 }
 
 #[test]
 fn operational_fact_bundle_arp_mac_correlation_prefers_edge_ports() {
     let mut sw1_facts = DeviceFactBundle::default();
-    sw1_facts.lldp_neighbors.push(LldpNeighborEntry {
-        interface: "Gi1/0/1".to_string(),
-        neighbor_hostname: "sw2".to_string(),
-        neighbor_interface: "Eth1/1".to_string(),
-        neighbor_chassis_id: None,
-        protocol: Some("lldp".to_string()),
-    });
+    sw1_facts
+        .lldp_neighbors
+        .push(lldp("Gi1/0/1", "sw2", "Eth1/1", None));
     sw1_facts.mac_table.push(MacTableEntry {
         mac: "aabb.ccdd.eeff".to_string(),
         vlan: 10,
         interface: "Gi1/0/12".to_string(),
     });
 
+    let arp = |ip: IpAddr, mac: &str| ArpEntry {
+        ip,
+        mac: mac.to_string(),
+        interface: "Vlan10".to_string(),
+        vrf: None,
+    };
+    let v6_50 = IpAddr::V6("2001:db8:10::50".parse::<Ipv6Addr>().expect("valid v6"));
     let mut sw2_facts = DeviceFactBundle::default();
-    sw2_facts.arp_table.push(ArpEntry {
-        ip: IpAddr::V4(Ipv4Addr::new(203, 0, 113, 50)),
-        mac: "AA-BB-CC-DD-EE-FF".to_string(),
-        interface: "Vlan10".to_string(),
-        vrf: None,
-    });
-    sw2_facts.arp_table.push(ArpEntry {
-        ip: IpAddr::V6("2001:db8:10::50".parse::<Ipv6Addr>().expect("valid v6")),
-        mac: "aa:bb:cc:dd:ee:ff".to_string(),
-        interface: "Vlan10".to_string(),
-        vrf: None,
-    });
-    sw2_facts.arp_table.push(ArpEntry {
-        ip: IpAddr::V4(Ipv4Addr::new(203, 0, 113, 99)),
-        mac: "00:53:00:aa:bb:cc".to_string(),
-        interface: "Vlan10".to_string(),
-        vrf: None,
-    });
+    sw2_facts.arp_table.extend([
+        arp(
+            IpAddr::V4(Ipv4Addr::new(203, 0, 113, 50)),
+            "AA-BB-CC-DD-EE-FF",
+        ),
+        arp(v6_50, "aa:bb:cc:dd:ee:ff"),
+        arp(
+            IpAddr::V4(Ipv4Addr::new(203, 0, 113, 99)),
+            "00:53:00:aa:bb:cc",
+        ),
+    ]);
     // Same host MAC also seen on sw2's inter-switch uplink Eth1/1.
     sw2_facts.mac_table.push(MacTableEntry {
         mac: "aa:bb:cc:dd:ee:ff".to_string(),

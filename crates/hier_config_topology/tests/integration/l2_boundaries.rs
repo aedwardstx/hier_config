@@ -1,6 +1,6 @@
 use crate::common::{
-    access_iface, device_with_interfaces, dot1q_subiface, routed_iface1 as routed_iface, svi_iface,
-    trunk_iface, v6,
+    access_iface, assert_l2_same, assert_l3_edge, device_with_interfaces, dot1q_subiface, l1_bidir,
+    ni, routed_iface1 as routed_iface, snap_devs, svi_iface, trunk_iface, v6,
 };
 use hier_config_ir::{NeutralInterface, SwitchportMode, TunnelConfig};
 use hier_config_topology::{
@@ -204,25 +204,33 @@ fn routed_port_vs_switchport_on_same_device_does_not_merge_vlan_domains() {
         ],
     );
 
-    let l1 = Layer1Topology::new().with_bidirectional_edge(
-        NodeInterface::new("sw-01", "GigabitEthernet1/0/24"),
-        NodeInterface::new("sw-02", "GigabitEthernet1/0/24"),
-    );
-
-    let snapshot = NetworkSnapshot::new()
-        .with_device("sw-01", sw_a)
-        .with_device("sw-02", sw_b)
-        .with_layer1(l1);
+    let snapshot = snap_devs([("sw-01", sw_a), ("sw-02", sw_b)]).with_layer1(l1_bidir(&[(
+        "sw-01",
+        "GigabitEthernet1/0/24",
+        "sw-02",
+        "GigabitEthernet1/0/24",
+    )]));
 
     let topo = snapshot.synthesize();
-    let svi_a = NodeInterface::new("sw-01", "Vlan10");
-    let svi_b = NodeInterface::new("sw-02", "Vlan10");
-    let routed_a = NodeInterface::new("sw-01", "GigabitEthernet1/0/24");
-    let routed_b = NodeInterface::new("sw-02", "GigabitEthernet1/0/24");
+    let (svi_a, svi_b) = (ni("sw-01", "Vlan10"), ni("sw-02", "Vlan10"));
+    let (routed_a, routed_b) = (
+        ni("sw-01", "GigabitEthernet1/0/24"),
+        ni("sw-02", "GigabitEthernet1/0/24"),
+    );
 
     // Routed L3 link must NEVER merge the switches' VLAN 10 broadcast domains.
-    assert!(!topo.layer2.in_same_broadcast_domain(&svi_a, &svi_b));
-    assert!(!topo.layer3.contains_endpoints(&svi_a, &svi_b));
+    assert_l2_same(
+        &topo.layer2,
+        ("sw-01", "Vlan10"),
+        ("sw-02", "Vlan10"),
+        false,
+    );
+    assert_l3_edge(
+        &topo.layer3,
+        ("sw-01", "Vlan10"),
+        ("sw-02", "Vlan10"),
+        false,
+    );
 
     // The routed L3 ports themselves DO form an L3 adjacency.
     assert!(topo.layer3.contains_endpoints(&routed_a, &routed_b));
@@ -233,25 +241,14 @@ fn routed_port_vs_switchport_on_same_device_does_not_merge_vlan_domains() {
         boundaries.iter().filter(|b| b.vlan == Some(10)).collect();
     assert_eq!(vlan10_domains.len(), 2);
 
-    let dom_a = vlan10_domains
-        .iter()
-        .find(|b| b.endpoints.contains(&svi_a))
-        .expect("sw-01 VLAN 10 domain");
-    assert_eq!(dom_a.l3_gateways, BTreeSet::from([svi_a]));
-    assert_eq!(
-        dom_a.routed_perimeter_interfaces,
-        BTreeSet::from([routed_a])
-    );
-
-    let dom_b = vlan10_domains
-        .iter()
-        .find(|b| b.endpoints.contains(&svi_b))
-        .expect("sw-02 VLAN 10 domain");
-    assert_eq!(dom_b.l3_gateways, BTreeSet::from([svi_b]));
-    assert_eq!(
-        dom_b.routed_perimeter_interfaces,
-        BTreeSet::from([routed_b])
-    );
+    for (svi, routed) in [(svi_a, routed_a), (svi_b, routed_b)] {
+        let dom = vlan10_domains
+            .iter()
+            .find(|b| b.endpoints.contains(&svi))
+            .expect("VLAN 10 domain");
+        assert_eq!(dom.l3_gateways, BTreeSet::from([svi]));
+        assert_eq!(dom.routed_perimeter_interfaces, BTreeSet::from([routed]));
+    }
 }
 
 fn build_dot1q_subinterface_snapshot() -> NetworkSnapshot {
@@ -284,21 +281,25 @@ fn build_dot1q_subinterface_snapshot() -> NetworkSnapshot {
         ],
     );
 
-    let l1 = Layer1Topology::new()
-        .with_bidirectional_edge(
-            NodeInterface::new("edge-01", "GigabitEthernet0/0"),
-            NodeInterface::new("site-001-sw1", "GigabitEthernet1/0/1"),
-        )
-        .with_bidirectional_edge(
-            NodeInterface::new("edge-01", "GigabitEthernet0/1"),
-            NodeInterface::new("site-002-sw1", "GigabitEthernet1/0/1"),
-        );
-
-    NetworkSnapshot::new()
-        .with_device("edge-01", edge)
-        .with_device("site-001-sw1", sw1)
-        .with_device("site-002-sw1", sw2)
-        .with_layer1(l1)
+    snap_devs([
+        ("edge-01", edge),
+        ("site-001-sw1", sw1),
+        ("site-002-sw1", sw2),
+    ])
+    .with_layer1(l1_bidir(&[
+        (
+            "edge-01",
+            "GigabitEthernet0/0",
+            "site-001-sw1",
+            "GigabitEthernet1/0/1",
+        ),
+        (
+            "edge-01",
+            "GigabitEthernet0/1",
+            "site-002-sw1",
+            "GigabitEthernet1/0/1",
+        ),
+    ]))
 }
 
 fn assert_dot1q_site1_vlan10_boundary(site1_v10: &BroadcastDomainBoundary) {
@@ -359,37 +360,46 @@ fn routed_dot1q_subinterface_terminates_trunk_vlan_without_bridging_across_paren
 
 #[test]
 fn juniper_irb_svis_do_not_merge_across_routed_l3_link() {
-    let rtr_a = device_with_interfaces(
+    let make_rtr = |name: &str, svi_ip: &str, wan_ip: &str| {
+        device_with_interfaces(
+            name,
+            [
+                access_iface("ge-0/0/1", 10),
+                svi_iface("irb.10", svi_ip),
+                routed_iface("xe-0/0/0", wan_ip),
+            ],
+        )
+    };
+    let snapshot = snap_devs([
+        (
+            "site-001-rtr",
+            make_rtr("site-001-rtr", "10.10.0.1/24", "10.255.1.1/30"),
+        ),
+        (
+            "site-002-rtr",
+            make_rtr("site-002-rtr", "10.10.0.2/24", "10.255.1.2/30"),
+        ),
+    ])
+    .with_layer1(l1_bidir(&[(
         "site-001-rtr",
-        [
-            access_iface("ge-0/0/1", 10),
-            svi_iface("irb.10", "10.10.0.1/24"),
-            routed_iface("xe-0/0/0", "10.255.1.1/30"),
-        ],
-    );
-    let rtr_b = device_with_interfaces(
+        "xe-0/0/0",
         "site-002-rtr",
-        [
-            access_iface("ge-0/0/1", 10),
-            svi_iface("irb.10", "10.10.0.2/24"),
-            routed_iface("xe-0/0/0", "10.255.1.2/30"),
-        ],
-    );
-    let l1 = Layer1Topology::new().with_bidirectional_edge(
-        NodeInterface::new("site-001-rtr", "xe-0/0/0"),
-        NodeInterface::new("site-002-rtr", "xe-0/0/0"),
-    );
-    let snapshot = NetworkSnapshot::new()
-        .with_device("site-001-rtr", rtr_a)
-        .with_device("site-002-rtr", rtr_b)
-        .with_layer1(l1);
+        "xe-0/0/0",
+    )]));
 
     let topo = snapshot.synthesize();
-    let irb_a = NodeInterface::new("site-001-rtr", "irb.10");
-    let irb_b = NodeInterface::new("site-002-rtr", "irb.10");
-
-    assert!(!topo.layer2.in_same_broadcast_domain(&irb_a, &irb_b));
-    assert!(!topo.layer3.contains_endpoints(&irb_a, &irb_b));
+    assert_l2_same(
+        &topo.layer2,
+        ("site-001-rtr", "irb.10"),
+        ("site-002-rtr", "irb.10"),
+        false,
+    );
+    assert_l3_edge(
+        &topo.layer3,
+        ("site-001-rtr", "irb.10"),
+        ("site-002-rtr", "irb.10"),
+        false,
+    );
 
     let boundaries = topo.layer2.broadcast_domain_boundaries(&snapshot);
     assert_eq!(boundaries.iter().filter(|b| b.vlan == Some(10)).count(), 2);
@@ -397,50 +407,14 @@ fn juniper_irb_svis_do_not_merge_across_routed_l3_link() {
 
 #[test]
 fn is_l3_boundary_interface_classifies_all_interface_types() {
-    assert!(!is_l3_boundary_interface(&access_iface("Gi1/0/1", 10)));
-    assert!(!is_l3_boundary_interface(&trunk_iface(
-        "Gi1/0/2",
-        None,
-        &[10, 20]
-    )));
-    assert!(!is_l3_boundary_interface(&NeutralInterface::new("Gi0/0")));
-
     let mut unnumbered_routed = NeutralInterface::new("Gi0/1");
     unnumbered_routed.l2_mut().mode = Some(SwitchportMode::Routed);
-    assert!(is_l3_boundary_interface(&unnumbered_routed));
-
-    assert!(is_l3_boundary_interface(&routed_iface(
-        "Gi0/2",
-        "10.0.0.1/30"
-    )));
-
     let mut ipv6_only = NeutralInterface::new("Gi0/3");
     ipv6_only.l3_mut().ipv6_addresses.push(v6("2001:db8::1/64"));
-    assert!(is_l3_boundary_interface(&ipv6_only));
-
-    assert!(is_l3_boundary_interface(&svi_iface(
-        "Vlan10",
-        "10.10.0.1/24"
-    )));
-    assert!(!is_l3_boundary_interface(&NeutralInterface::new("Vlan10")));
-    assert!(is_l3_boundary_interface(&loopback_iface(
-        "Loopback0",
-        "10.254.0.1/32"
-    )));
-    assert!(is_l3_boundary_interface(&dot1q_subiface(
-        "Gi0/0.10",
-        10,
-        "10.1.10.1/24"
-    )));
-
     let mut shutdown_routed = routed_iface("Gi0/4", "10.0.0.5/30");
     shutdown_routed.enabled = false;
-    assert!(!is_l3_boundary_interface(&shutdown_routed));
-
     let mut lag_member = routed_iface("Gi0/5", "10.0.0.9/30");
     lag_member.set_bundle_id("Port-Channel1".to_string());
-    assert!(!is_l3_boundary_interface(&lag_member));
-
     let mut tunnel = NeutralInterface::new("Tunnel0");
     tunnel.tunnel = Some(Box::new(TunnelConfig {
         source_ip: Some("10.254.0.1".parse().expect("valid IP")),
@@ -449,5 +423,22 @@ fn is_l3_boundary_interface_classifies_all_interface_types() {
         ipsec_profile: None,
         pre_shared_key: None,
     }));
-    assert!(is_l3_boundary_interface(&tunnel));
+
+    for (iface, expected) in [
+        (access_iface("Gi1/0/1", 10), false),
+        (trunk_iface("Gi1/0/2", None, &[10, 20]), false),
+        (NeutralInterface::new("Gi0/0"), false),
+        (unnumbered_routed, true),
+        (routed_iface("Gi0/2", "10.0.0.1/30"), true),
+        (ipv6_only, true),
+        (svi_iface("Vlan10", "10.10.0.1/24"), true),
+        (NeutralInterface::new("Vlan10"), false),
+        (loopback_iface("Loopback0", "10.254.0.1/32"), true),
+        (dot1q_subiface("Gi0/0.10", 10, "10.1.10.1/24"), true),
+        (shutdown_routed, false),
+        (lag_member, false),
+        (tunnel, true),
+    ] {
+        assert_eq!(is_l3_boundary_interface(&iface), expected, "{}", iface.name);
+    }
 }
