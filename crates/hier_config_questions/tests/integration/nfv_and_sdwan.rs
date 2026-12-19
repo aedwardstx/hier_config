@@ -5,93 +5,54 @@
 
 use std::net::{IpAddr, Ipv4Addr};
 
-use crate::common::{row_bool, row_str};
-use hier_config_dataplane::{Dataplane, Flow, SlaEvaluator, StartLocation, TcpFlags};
+use crate::common::{
+    add_ipv4_acl, add_v4_many, ipv4_line, row_bool, row_str, snap_from_models, static_route_v4,
+    tcp_flow, v4,
+};
+use hier_config_dataplane::{Dataplane, SlaEvaluator, StartLocation};
 use hier_config_ir::{
-    AclAction, AclLine, IpAccessList, IpPrefix, IpProtocol, Ipv4Prefix, LinkSlaMetrics,
-    NeutralConfig, NeutralDeviceConfig, NeutralInterface, PortRange, SdWanOverlayConfig,
-    SdWanPathPolicy, SdWanSlaClass, StaticRoute, StaticRouteNextHop, TransparentBridgeChain,
+    AclAction, AclLine, IpProtocol, LinkSlaMetrics, NeutralConfig, NeutralInterface, PortRange,
+    SdWanOverlayConfig, SdWanPathPolicy, SdWanSlaClass, TransparentBridgeChain,
 };
 use hier_config_questions::{NfvChainsQuestion, SdWanPathsQuestion, assert_traffic_traverses_nfv};
-use hier_config_topology::{Layer1Topology, NetworkSnapshot, NodeInterface};
+use hier_config_topology::{Layer1Topology, NodeInterface};
 
 #[test]
 fn assert_traffic_traverses_nfv_verifies_network_a_to_z_inline_inspection() {
     let mut r_a = NeutralConfig::new();
-    let mut a_lo = NeutralInterface::new("Loopback0");
-    a_lo.l3_mut()
-        .ipv4_addresses
-        .push(Ipv4Prefix::new(Ipv4Addr::new(198, 51, 100, 1), 32).expect("v4"));
-    r_a.interfaces.insert("Loopback0".to_string(), a_lo);
-    let mut a_eth = NeutralInterface::new("Eth1");
-    a_eth
-        .l3_mut()
-        .ipv4_addresses
-        .push(Ipv4Prefix::new(Ipv4Addr::new(192, 0, 2, 1), 30).expect("v4"));
-    r_a.interfaces.insert("Eth1".to_string(), a_eth);
-    r_a.routing.static_routes.push(StaticRoute {
-        vrf: "default".to_string(),
-        prefix: IpPrefix::V4(Ipv4Prefix::new(Ipv4Addr::new(203, 0, 113, 0), 24).expect("v4")),
-        next_hop: StaticRouteNextHop::Ip {
-            address: IpAddr::V4(Ipv4Addr::new(192, 0, 2, 2)),
-        },
-        admin_distance: None,
-        tag: None,
-        track_id: None,
-        as_path: Vec::new(),
-        color: None,
-        color2: None,
-        no_resolve: false,
-    });
+    add_v4_many(
+        &mut r_a,
+        &[("Loopback0", "198.51.100.1/32"), ("Eth1", "192.0.2.1/30")],
+    );
+    r_a.routing.static_routes.push(static_route_v4(
+        v4(203, 0, 113, 0, 24),
+        Ipv4Addr::new(192, 0, 2, 2),
+    ));
 
     let mut vfw = NeutralConfig::new();
-    vfw.interfaces
-        .insert("Eth1".to_string(), NeutralInterface::new("Eth1"));
-    vfw.interfaces
-        .insert("Eth2".to_string(), NeutralInterface::new("Eth2"));
-    vfw.security_mut().ipv4_acls.insert(
-        "INLINE_IPS".to_string(),
-        IpAccessList {
-            name: "INLINE_IPS".to_string(),
-            lines: vec![AclLine {
-                name: Some("allow-https".to_string()),
-                sequence: Some(10),
-                action: AclAction::Permit,
-                protocol: IpProtocol::Tcp,
-                src_prefix: None,
-                dst_prefix: None,
-                src_ports: Vec::new(),
-                dst_ports: vec![PortRange::single(443)],
-                tcp_flags: None,
-                icmp_type: None,
-                icmp_code: None,
-                log: false,
-                src_object_group: None,
-                dst_object_group: None,
-                service_object_group: None,
-                dscps: Vec::new(),
-                ttl: None,
-                tracked: false,
-                interface_match: None,
-            }],
-        },
+    for n in ["Eth1", "Eth2"] {
+        vfw.interfaces
+            .insert(n.to_string(), NeutralInterface::new(n));
+    }
+    add_ipv4_acl(
+        &mut vfw,
+        "INLINE_IPS",
+        vec![AclLine {
+            name: Some("allow-https".to_string()),
+            sequence: Some(10),
+            dst_ports: vec![PortRange::single(443)],
+            ..ipv4_line(AclAction::Permit, IpProtocol::Tcp)
+        }],
     );
     vfw.switching_mut().transparent_bridges.push(
         TransparentBridgeChain::new("ips-wire", "Eth1", "Eth2").with_inline_acl("INLINE_IPS"),
     );
 
     let mut r_z = NeutralConfig::new();
-    let mut z_eth = NeutralInterface::new("Eth1");
-    z_eth
-        .l3_mut()
-        .ipv4_addresses
-        .push(Ipv4Prefix::new(Ipv4Addr::new(192, 0, 2, 2), 30).expect("v4"));
-    r_z.interfaces.insert("Eth1".to_string(), z_eth);
-    let mut z_lo = NeutralInterface::new("Loopback0");
-    z_lo.l3_mut()
-        .ipv4_addresses
-        .push(Ipv4Prefix::new(Ipv4Addr::new(203, 0, 113, 10), 32).expect("v4"));
-    r_z.interfaces.insert("Loopback0".to_string(), z_lo);
+    add_v4_many(
+        &mut r_z,
+        &[("Eth1", "192.0.2.2/30"), ("Loopback0", "203.0.113.10/32")],
+    );
 
     let l1 = Layer1Topology::new()
         .with_bidirectional_edge(
@@ -103,33 +64,21 @@ fn assert_traffic_traverses_nfv_verifies_network_a_to_z_inline_inspection() {
             NodeInterface::new("r_z", "Eth1"),
         );
 
-    let snap = NetworkSnapshot::new()
-        .with_device("r_a", NeutralDeviceConfig::from_model(r_a))
-        .with_device("ips_inline", NeutralDeviceConfig::from_model(vfw))
-        .with_device("r_z", NeutralDeviceConfig::from_model(r_z))
-        .with_layer1(l1);
-
+    let snap = snap_from_models([("r_a", r_a), ("ips_inline", vfw), ("r_z", r_z)]).with_layer1(l1);
     let dp = Dataplane::from_snapshot(&snap);
 
-    let chains = NfvChainsQuestion::new().execute(&dp);
-    assert_eq!(chains.len(), 2);
+    assert_eq!(NfvChainsQuestion::new().execute(&dp).len(), 2);
 
     let start = StartLocation::node_vrf("r_a", "default");
-    let https_flow = Flow {
-        src_ip: IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1)),
-        dst_ip: IpAddr::V4(Ipv4Addr::new(203, 0, 113, 10)),
-        ip_protocol: 6,
-        src_port: 55000,
-        dst_port: 443,
-        icmp_type: 0,
-        icmp_code: 0,
-        tcp_flags: TcpFlags::NONE,
-    };
+    let https_flow = tcp_flow(
+        Ipv4Addr::new(198, 51, 100, 1),
+        Ipv4Addr::new(203, 0, 113, 10),
+        55000,
+        443,
+    );
     let res = assert_traffic_traverses_nfv(&dp, &start, https_flow, "ips_inline");
     assert!(res.is_passed(), "{res}");
-
-    let wrong_node = assert_traffic_traverses_nfv(&dp, &start, https_flow, "other_fw");
-    assert!(wrong_node.is_failed());
+    assert!(assert_traffic_traverses_nfv(&dp, &start, https_flow, "other_fw").is_failed());
 }
 
 #[test]
@@ -157,9 +106,7 @@ fn sdwan_paths_question_full_mesh_healthy_and_failover() {
             .with_sla_class(sla),
     );
 
-    let snap = NetworkSnapshot::new()
-        .with_device("site_a", NeutralDeviceConfig::from_model(site_a))
-        .with_device("site_b", NeutralDeviceConfig::from_model(site_b));
+    let snap = snap_from_models([("site_a", site_a), ("site_b", site_b)]);
     let dp = Dataplane::from_snapshot(&snap);
 
     let eval_healthy = SlaEvaluator::new()

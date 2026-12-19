@@ -7,14 +7,15 @@ use std::net::{IpAddr, Ipv4Addr};
 use std::sync::Arc;
 
 use crate::common::{
-    add_v4, ipv4_line, nat_rule, row_bool, row_list, row_str, static_route_ip, v4_str,
+    add_bgp_peer, add_ipv4_acl, add_v4, add_zone, find_row, ipv4_line, nat_rule, row_bool,
+    row_list, row_str, static_route_discard, static_route_ip, v4_str,
 };
 use hier_config_ir::{
-    AclAction, AclLine, BgpNeighbor, BgpPeerGroup, BgpProcess, DEFAULT_VRF, FhrpProtocol,
-    FirstHopRedundancyGroup, IpAccessList, IpPrefix, IpProtocol, NatDirection, NatKind, NatRule,
-    NeutralConfig, NeutralDeviceConfig, NeutralInterface, NeutralVrf, OspfArea, OspfNetwork,
-    OspfProcess, RoutePolicy, RoutePolicyAction, RoutePolicyStatement, SecurityZone, StaticRoute,
-    StaticRouteNextHop, StpConfig, StpMode, SwitchportMode, VxlanVniConfig, ZonePolicyRule,
+    AclAction, AclLine, BgpPeerGroup, BgpProcess, DEFAULT_VRF, FhrpProtocol,
+    FirstHopRedundancyGroup, IpProtocol, NatDirection, NatKind, NatRule, NeutralConfig,
+    NeutralDeviceConfig, NeutralInterface, NeutralVrf, OspfArea, OspfNetwork, OspfProcess,
+    RoutePolicy, RoutePolicyAction, RoutePolicyStatement, StpConfig, StpMode, SwitchportMode,
+    VxlanVniConfig, ZonePolicyRule,
 };
 use hier_config_questions::{AnswerValue, SiteSymmetryQuestion, jaccard_similarity};
 use hier_config_topology::NetworkSnapshot;
@@ -92,37 +93,32 @@ fn build_standard_branch_router(site_idx: u8, asn: u32) -> NeutralDeviceConfig {
     pg.export_policy = Some("RM-HUB-OUT".to_string());
     bgp.peer_groups.insert("HUB-WAN".to_string(), pg);
 
-    let peer_ip = IpAddr::V4(Ipv4Addr::new(198, 51, 100, site_idx * 4 + 2));
-    let mut nbr = BgpNeighbor::new(peer_ip);
-    nbr.remote_as = Some(65000);
+    let peer_ip = format!("198.51.100.{}", site_idx * 4 + 2);
+    let nbr = add_bgp_peer(&mut bgp, &peer_ip, 65000);
     nbr.import_policy = Some("RM-HUB-IN".to_string());
     nbr.export_policy = Some("RM-HUB-OUT".to_string());
-    bgp.neighbors.insert(peer_ip, nbr);
     model.routing.bgp_processes.push(bgp);
 
-    model.routing.static_routes.push(static_route_ip(
-        DEFAULT_VRF,
-        "0.0.0.0/0",
-        &peer_ip.to_string(),
-    ));
+    model
+        .routing
+        .static_routes
+        .push(static_route_ip(DEFAULT_VRF, "0.0.0.0/0", &peer_ip));
 
-    model.security_mut().ipv4_acls.insert(
-        "WAN-INGRESS".into(),
-        IpAccessList {
-            name: "WAN-INGRESS".into(),
-            lines: vec![
-                AclLine {
-                    sequence: Some(10),
-                    dst_prefix: Some(v4_str(&format!("10.{site_idx}.0.0/16"))),
-                    ..ipv4_line(AclAction::Permit, IpProtocol::Tcp)
-                },
-                AclLine {
-                    sequence: Some(20),
-                    log: true,
-                    ..ipv4_line(AclAction::Deny, IpProtocol::Any)
-                },
-            ],
-        },
+    add_ipv4_acl(
+        &mut model,
+        "WAN-INGRESS",
+        vec![
+            AclLine {
+                sequence: Some(10),
+                dst_prefix: Some(v4_str(&format!("10.{site_idx}.0.0/16"))),
+                ..ipv4_line(AclAction::Permit, IpProtocol::Tcp)
+            },
+            AclLine {
+                sequence: Some(20),
+                log: true,
+                ..ipv4_line(AclAction::Deny, IpProtocol::Any)
+            },
+        ],
     );
 
     for name in ["RM-HUB-IN", "RM-HUB-OUT"] {
@@ -136,10 +132,7 @@ fn build_standard_branch_router(site_idx: u8, asn: u32) -> NeutralDeviceConfig {
     }
 
     for zone in ["inside", "outside"] {
-        model
-            .security_mut()
-            .security_zones
-            .insert(zone.into(), SecurityZone::new(zone));
+        add_zone(&mut model, zone, &[]);
     }
     model
         .security_mut()
@@ -243,13 +236,7 @@ fn drifted_snowflake_site_flagged_with_exact_delta_and_nearest_cohort() {
     // Site 06 drifts: drops VRF GUEST, adds extra ACL TEMP-BYPASS, and swaps BGP export policy.
     let mut drifted = build_standard_branch_router(6, 65106);
     drifted.neutral.vrfs.remove("GUEST");
-    drifted.neutral.security_mut().ipv4_acls.insert(
-        "TEMP-BYPASS".to_string(),
-        IpAccessList {
-            name: "TEMP-BYPASS".to_string(),
-            lines: Vec::new(),
-        },
-    );
+    add_ipv4_acl(&mut drifted.neutral, "TEMP-BYPASS", Vec::new());
     if let Some(bgp) = drifted.neutral.routing.bgp_processes.first_mut()
         && let Some(pg) = bgp.peer_groups.get_mut("HUB-WAN")
     {
@@ -310,18 +297,11 @@ fn explicit_site_map_vs_automatic_prefix_and_deterministic_answer_table() {
 
     // Add a drifted 4th site with an extra static route.
     let mut chi_rtr = build_standard_branch_router(4, 65204);
-    chi_rtr.neutral.routing.static_routes.push(StaticRoute {
-        vrf: "CORP".to_string(),
-        prefix: "10.99.0.0/16".parse::<IpPrefix>().expect("prefix"),
-        next_hop: StaticRouteNextHop::Discard,
-        admin_distance: None,
-        tag: None,
-        track_id: None,
-        as_path: Vec::new(),
-        color: None,
-        color2: None,
-        no_resolve: false,
-    });
+    chi_rtr
+        .neutral
+        .routing
+        .static_routes
+        .push(static_route_discard("CORP", "10.99.0.0/16"));
     snapshot = snapshot
         .with_device("chi_core_d", chi_rtr)
         .with_device("chi_acc_d", build_standard_branch_switch(4));
@@ -363,11 +343,7 @@ fn explicit_site_map_vs_automatic_prefix_and_deterministic_answer_table() {
     assert_eq!(table_1, table_2);
     assert_eq!(table_1.len(), 4);
 
-    let chi_row = table_1
-        .rows()
-        .iter()
-        .find(|r| row_str(r, "site") == Some("chi"))
-        .expect("chi row present");
+    let chi_row = find_row(&table_1, "site", "chi");
     assert_eq!(row_bool(chi_row, "is_snowflake"), Some(true));
     assert_eq!(row_str(chi_row, "nearest_cohort"), Some("cohort-1"));
     let extra = row_list(chi_row, "extra_features").expect("extra_features list");

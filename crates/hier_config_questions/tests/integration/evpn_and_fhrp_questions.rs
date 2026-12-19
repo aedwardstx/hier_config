@@ -13,7 +13,9 @@ use hier_config_topology::NetworkSnapshot;
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, Ipv4Addr};
 
-use crate::common::{routed_iface, row_bool, row_str, snap_from_models, static_route_ip, svec};
+use crate::common::{
+    find_row, has_row, routed_iface, row_bool, row_str, snap_from_models, static_route_ip, svec,
+};
 
 fn build_fabric_snapshot() -> NetworkSnapshot {
     let mk_leaf = |lo_oct: u8,
@@ -129,12 +131,7 @@ fn evpn_and_vxlan_questions_return_expected_tables() {
     let evpn_rib = EvpnRibQuestion::new().execute(&dp);
     assert_eq!(evpn_rib.question(), "evpn_rib");
     for rt in ["type2", "type3", "type5"] {
-        assert!(
-            evpn_rib
-                .rows()
-                .iter()
-                .any(|r| row_str(r, "route_type") == Some(rt))
-        );
+        assert!(has_row(&evpn_rib, &[("route_type", rt)]));
     }
     let only_t5 = EvpnRibQuestion::new()
         .with_nodes(svec(&["leaf1"]))
@@ -152,12 +149,7 @@ fn evpn_and_vxlan_questions_return_expected_tables() {
         .with_nodes(svec(&["leaf1"]))
         .with_vrfs(svec(&["TENANT_A"]))
         .execute(&dp);
-    assert!(
-        routes
-            .rows()
-            .iter()
-            .any(|r| row_str(r, "protocol") == Some("evpn_type5"))
-    );
+    assert!(has_row(&routes, &[("protocol", "evpn_type5")]));
 }
 
 #[test]
@@ -168,24 +160,20 @@ fn mlag_fhrp_and_ipsec_questions_return_expected_tables() {
     let mlag_props = MlagPropertiesQuestion::new().execute(&dp);
     assert_eq!(mlag_props.question(), "mlag_properties");
     assert_eq!(mlag_props.rows().len(), 2);
-    let leaf1_mlag = mlag_props
-        .rows()
-        .iter()
-        .find(|r| row_str(r, "node") == Some("leaf1"))
-        .expect("leaf1");
-    assert_eq!(row_str(leaf1_mlag, "peer_node"), Some("leaf2"));
+    assert_eq!(
+        row_str(find_row(&mlag_props, "node", "leaf1"), "peer_node"),
+        Some("leaf2")
+    );
 
     // 5. VrrpHsrpPropertiesQuestion
     let fhrp_props = VrrpHsrpPropertiesQuestion::new().execute(&dp);
     assert_eq!(fhrp_props.question(), "vrrp_hsrp_properties");
     assert_eq!(fhrp_props.rows().len(), 2);
     for (node, active) in [("leaf1", true), ("leaf2", false)] {
-        let row = fhrp_props
-            .rows()
-            .iter()
-            .find(|r| row_str(r, "node") == Some(node))
-            .expect(node);
-        assert_eq!(row_bool(row, "is_active"), Some(active));
+        assert_eq!(
+            row_bool(find_row(&fhrp_props, "node", node), "is_active"),
+            Some(active)
+        );
     }
 
     // 6. IpsecEdgesQuestion

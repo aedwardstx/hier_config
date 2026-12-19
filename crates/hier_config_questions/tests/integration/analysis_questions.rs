@@ -6,13 +6,13 @@
 //! All test IP addresses strictly use RFC 5737 (`192.0.2.0/24`, `198.51.100.0/24`,
 //! `203.0.113.0/24`) and RFC 3849 (`2001:db8::/32`) documentation ranges.
 
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::Ipv4Addr;
 
 use hier_config_dataplane::{Dataplane, PortRange as HsPortRange, StartLocation};
 use hier_config_ir::{
-    AclAction, AclLine, BgpNeighbor, BgpProcess, DEFAULT_VRF, IpAccessList, IpPrefix, IpProtocol,
-    Ipv6AccessList, NeutralConfig, NeutralDeviceConfig, PortRange, PrefixList, PrefixListEntry,
-    RoutePolicy, RoutePolicyAction, RoutePolicyStatement, SecurityZone, ZonePolicyRule,
+    AclAction, AclLine, BgpProcess, DEFAULT_VRF, IpPrefix, IpProtocol, Ipv6AclLine, NeutralConfig,
+    PortRange, PrefixList, PrefixListEntry, RoutePolicy, RoutePolicyAction, RoutePolicyStatement,
+    ZonePolicyRule,
 };
 use hier_config_questions::{
     AnswerValue, BidirectionalReachabilityQuestion, CompareFiltersQuestion, DetectLoopsQuestion,
@@ -23,8 +23,9 @@ use hier_config_questions::{
 use hier_config_topology::{HostEndpoint, NetworkSnapshot};
 
 use crate::common::{
-    add_v4, host_v4, hs_v4, hs_v6, iface_v4, ipv4_line, ipv6_line, row_bool, row_list, row_str,
-    row_u64, snap_from_models, static_route_v4, v4, v6,
+    add_bgp_peer, add_ipv4_acl, add_ipv6_acl, add_v4, add_v4_many, add_zone, col_names, host_v4,
+    hs_v4, hs_v6, ipv4_line, ipv6_line, row_bool, row_list, row_str, row_u64, snap_from_models,
+    static_route_v4, svec, v4, v6,
 };
 
 // ============================================================================
@@ -33,35 +34,24 @@ use crate::common::{
 
 fn build_loop_snapshot(create_loop: bool) -> NetworkSnapshot {
     let mut r1 = NeutralConfig::new();
-    r1.interfaces.insert(
-        "GigabitEthernet0/0".into(),
-        iface_v4("GigabitEthernet0/0", "192.0.2.1/30"),
-    );
+    add_v4(&mut r1, "GigabitEthernet0/0", "192.0.2.1/30");
     r1.routing.static_routes.push(static_route_v4(
         v4(203, 0, 113, 0, 24),
         Ipv4Addr::new(192, 0, 2, 2),
     ));
 
     let mut r2 = NeutralConfig::new();
-    r2.interfaces.insert(
-        "GigabitEthernet0/0".into(),
-        iface_v4("GigabitEthernet0/0", "192.0.2.2/30"),
-    );
+    add_v4(&mut r2, "GigabitEthernet0/0", "192.0.2.2/30");
     if create_loop {
         r2.routing.static_routes.push(static_route_v4(
             v4(203, 0, 113, 0, 24),
             Ipv4Addr::new(192, 0, 2, 1),
         ));
     } else {
-        r2.interfaces.insert(
-            "GigabitEthernet0/1".into(),
-            iface_v4("GigabitEthernet0/1", "203.0.113.1/24"),
-        );
+        add_v4(&mut r2, "GigabitEthernet0/1", "203.0.113.1/24");
     }
 
-    NetworkSnapshot::new()
-        .with_device("r1", NeutralDeviceConfig::from_model(r1))
-        .with_device("r2", NeutralDeviceConfig::from_model(r2))
+    snap_from_models([("r1", r1), ("r2", r2)])
 }
 
 #[test]
@@ -123,9 +113,7 @@ fn build_diamond_ecmp_snapshot(block_on_r3: bool) -> NetworkSnapshot {
     let dsts = [v4(203, 0, 113, 4, 32), v4(203, 0, 113, 128, 25)];
     let mk_router = |ifaces: &[(&str, &str)], nhs: &[Ipv4Addr]| {
         let mut cfg = NeutralConfig::new();
-        for &(name, cidr) in ifaces {
-            cfg.interfaces.insert(name.into(), iface_v4(name, cidr));
-        }
+        add_v4_many(&mut cfg, ifaces);
         for &dst in &dsts {
             for &nh in nhs {
                 cfg.routing.static_routes.push(static_route_v4(dst, nh));
@@ -161,16 +149,16 @@ fn build_diamond_ecmp_snapshot(block_on_r3: bool) -> NetworkSnapshot {
             .expect("gi0/0")
             .security_mut()
             .ingress_ipv4_acl = Some("BLOCK_DST".into());
-        let deny_line = AclLine {
-            dst_prefix: Some(v4(203, 0, 113, 0, 24)),
-            ..ipv4_line(AclAction::Deny, IpProtocol::Any)
-        };
-        r3.security_mut().ipv4_acls.insert(
-            "BLOCK_DST".into(),
-            IpAccessList {
-                name: "BLOCK_DST".into(),
-                lines: vec![deny_line, ipv4_line(AclAction::Permit, IpProtocol::Any)],
-            },
+        add_ipv4_acl(
+            &mut r3,
+            "BLOCK_DST",
+            vec![
+                AclLine {
+                    dst_prefix: Some(v4(203, 0, 113, 0, 24)),
+                    ..ipv4_line(AclAction::Deny, IpProtocol::Any)
+                },
+                ipv4_line(AclAction::Permit, IpProtocol::Any),
+            ],
         );
     }
     let r4 = mk_router(
@@ -183,11 +171,7 @@ fn build_diamond_ecmp_snapshot(block_on_r3: bool) -> NetworkSnapshot {
         &[],
     );
 
-    NetworkSnapshot::new()
-        .with_device("r1", NeutralDeviceConfig::from_model(r1))
-        .with_device("r2", NeutralDeviceConfig::from_model(r2))
-        .with_device("r3", NeutralDeviceConfig::from_model(r3))
-        .with_device("r4", NeutralDeviceConfig::from_model(r4))
+    snap_from_models([("r1", r1), ("r2", r2), ("r3", r3), ("r4", r4)])
 }
 
 #[test]
@@ -291,41 +275,40 @@ fn multipath_consistency_questions_pass_when_symmetric_or_no_targets() {
 
 fn build_acl_snapshot() -> NetworkSnapshot {
     let mut r1 = NeutralConfig::new();
-
-    // Filter V1: permits TCP/443 from 192.0.2.0/24, permits ICMP any.
-    let mut permit_https = ipv4_line(AclAction::Permit, IpProtocol::Tcp);
-    permit_https.sequence = Some(10);
-    permit_https.src_prefix = Some(v4(192, 0, 2, 0, 24));
-    permit_https.dst_ports.push(PortRange::single(443));
-
-    let mut permit_icmp = ipv4_line(AclAction::Permit, IpProtocol::Icmp);
-    permit_icmp.sequence = Some(20);
-
-    r1.security_mut().ipv4_acls.insert(
-        "EDGE_V1".to_string(),
-        IpAccessList {
-            name: "EDGE_V1".to_string(),
-            lines: vec![permit_https.clone(), permit_icmp],
-        },
+    let permit_https = AclLine {
+        sequence: Some(10),
+        src_prefix: Some(v4(192, 0, 2, 0, 24)),
+        dst_ports: vec![PortRange::single(443)],
+        ..ipv4_line(AclAction::Permit, IpProtocol::Tcp)
+    };
+    add_ipv4_acl(
+        &mut r1,
+        "EDGE_V1",
+        vec![
+            permit_https.clone(),
+            AclLine {
+                sequence: Some(20),
+                ..ipv4_line(AclAction::Permit, IpProtocol::Icmp)
+            },
+        ],
     );
-
-    // Filter V2: permits TCP/443 from 192.0.2.0/24, permits TCP/80 any, denies ICMP.
-    let mut permit_http = ipv4_line(AclAction::Permit, IpProtocol::Tcp);
-    permit_http.sequence = Some(15);
-    permit_http.dst_ports.push(PortRange::single(80));
-
-    let mut deny_icmp = ipv4_line(AclAction::Deny, IpProtocol::Icmp);
-    deny_icmp.sequence = Some(20);
-
-    r1.security_mut().ipv4_acls.insert(
-        "EDGE_V2".to_string(),
-        IpAccessList {
-            name: "EDGE_V2".to_string(),
-            lines: vec![permit_https, permit_http, deny_icmp],
-        },
+    add_ipv4_acl(
+        &mut r1,
+        "EDGE_V2",
+        vec![
+            permit_https,
+            AclLine {
+                sequence: Some(15),
+                dst_ports: vec![PortRange::single(80)],
+                ..ipv4_line(AclAction::Permit, IpProtocol::Tcp)
+            },
+            AclLine {
+                sequence: Some(20),
+                ..ipv4_line(AclAction::Deny, IpProtocol::Icmp)
+            },
+        ],
     );
-
-    NetworkSnapshot::new().with_device("r1", NeutralDeviceConfig::from_model(r1))
+    snap_from_models([("r1", r1)])
 }
 
 #[test]
@@ -340,9 +323,8 @@ fn compare_filters_detects_action_changes_same_snapshot_and_differential() {
         .expect("compareFilters same snapshot");
 
     assert_eq!(diff.question(), "compare_filters");
-    let col_names: Vec<&str> = diff.columns().iter().map(|c| c.name.as_str()).collect();
     assert_eq!(
-        col_names,
+        col_names(&diff),
         vec![
             "Node",
             "Filter_Name",
@@ -424,39 +406,37 @@ fn compare_filters_detects_action_changes_same_snapshot_and_differential() {
 #[test]
 fn find_matching_filter_lines_matches_ipv4_ipv6_and_action_filters() {
     let mut r1 = NeutralConfig::new();
-
-    let mut l0 = ipv4_line(AclAction::Permit, IpProtocol::Tcp);
-    l0.dst_ports.push(PortRange::single(443));
-    l0.src_prefix = Some(v4(192, 0, 2, 0, 24));
-
-    let mut l1 = ipv4_line(AclAction::Deny, IpProtocol::Tcp);
-    l1.dst_ports.push(PortRange::new(22, 23).expect("range"));
-
-    let mut l2 = ipv4_line(AclAction::Permit, IpProtocol::Udp);
-    l2.dst_ports.push(PortRange::single(53));
-
-    r1.security_mut().ipv4_acls.insert(
-        "INBOUND_V4".to_string(),
-        IpAccessList {
-            name: "INBOUND_V4".to_string(),
-            lines: vec![l0, l1, l2],
-        },
+    add_ipv4_acl(
+        &mut r1,
+        "INBOUND_V4",
+        vec![
+            AclLine {
+                src_prefix: Some(v4(192, 0, 2, 0, 24)),
+                dst_ports: vec![PortRange::single(443)],
+                ..ipv4_line(AclAction::Permit, IpProtocol::Tcp)
+            },
+            AclLine {
+                dst_ports: vec![PortRange::new(22, 23).expect("range")],
+                ..ipv4_line(AclAction::Deny, IpProtocol::Tcp)
+            },
+            AclLine {
+                dst_ports: vec![PortRange::single(53)],
+                ..ipv4_line(AclAction::Permit, IpProtocol::Udp)
+            },
+        ],
+    );
+    add_ipv6_acl(
+        &mut r1,
+        "INBOUND_V6",
+        vec![Ipv6AclLine {
+            name: Some("allow-v6-https".to_string()),
+            src_prefix: Some(v6([0x2001, 0x0db8, 1, 0, 0, 0, 0, 0], 48)),
+            dst_ports: vec![PortRange::single(443)],
+            ..ipv6_line(AclAction::Permit, IpProtocol::Tcp)
+        }],
     );
 
-    let mut v6_l0 = ipv6_line(AclAction::Permit, IpProtocol::Tcp);
-    v6_l0.name = Some("allow-v6-https".to_string());
-    v6_l0.src_prefix = Some(v6([0x2001, 0x0db8, 1, 0, 0, 0, 0, 0], 48));
-    v6_l0.dst_ports.push(PortRange::single(443));
-
-    r1.security_mut().ipv6_acls.insert(
-        "INBOUND_V6".to_string(),
-        Ipv6AccessList {
-            name: "INBOUND_V6".to_string(),
-            lines: vec![v6_l0],
-        },
-    );
-
-    let snap = NetworkSnapshot::new().with_device("r1", NeutralDeviceConfig::from_model(r1));
+    let snap = snap_from_models([("r1", r1)]);
 
     // Match IPv4 TCP/443.
     let https_res = FindMatchingFilterLinesQuestion::new()
@@ -516,39 +496,35 @@ fn find_matching_filter_lines_matches_ipv4_ipv6_and_action_filters() {
 
 fn build_stateful_firewall_snapshot(include_return_route: bool) -> NetworkSnapshot {
     let mut fw = NeutralConfig::new();
-    add_v4(&mut fw, "port1", "192.0.2.1/24");
-    add_v4(&mut fw, "port2", "198.51.100.1/24");
-
-    fw.security_mut().security_zones.insert(
-        "trust".to_string(),
-        SecurityZone::new("trust").with_interface("port1"),
+    add_v4_many(
+        &mut fw,
+        &[("port1", "192.0.2.1/24"), ("port2", "198.51.100.1/24")],
     );
-    fw.security_mut().security_zones.insert(
-        "untrust".to_string(),
-        SecurityZone::new("untrust").with_interface("port2"),
-    );
-    fw.security_mut().zone_policies.push(std::sync::Arc::new(
-        ZonePolicyRule::new("allow-https", AclAction::Permit)
-            .with_src_zone("trust")
-            .with_dst_zone("untrust")
-            .with_src_prefix(IpPrefix::V4(v4(192, 0, 2, 0, 24)))
-            .with_dst_prefix(IpPrefix::V4(v4(198, 51, 100, 0, 24)))
-            .with_ip_protocol(IpProtocol::Tcp)
-            .with_dst_port(PortRange::single(443)),
-    ));
-    fw.security_mut().zone_policies.push(std::sync::Arc::new(
-        ZonePolicyRule::new("deny-untrust", AclAction::Deny)
-            .with_src_zone("untrust")
-            .with_dst_zone("trust"),
-    ));
+    add_zone(&mut fw, "trust", &["port1"]);
+    add_zone(&mut fw, "untrust", &["port2"]);
+    fw.security_mut().zone_policies.extend([
+        std::sync::Arc::new(
+            ZonePolicyRule::new("allow-https", AclAction::Permit)
+                .with_src_zone("trust")
+                .with_dst_zone("untrust")
+                .with_src_prefix(IpPrefix::V4(v4(192, 0, 2, 0, 24)))
+                .with_dst_prefix(IpPrefix::V4(v4(198, 51, 100, 0, 24)))
+                .with_ip_protocol(IpProtocol::Tcp)
+                .with_dst_port(PortRange::single(443)),
+        ),
+        std::sync::Arc::new(
+            ZonePolicyRule::new("deny-untrust", AclAction::Deny)
+                .with_src_zone("untrust")
+                .with_dst_zone("trust"),
+        ),
+    ]);
 
     let mut server = HostEndpoint::new("server", "eth0").with_ipv4(v4(198, 51, 100, 10, 24));
     if include_return_route {
         server = server.with_gateway_ipv4(Ipv4Addr::new(198, 51, 100, 1));
     }
 
-    NetworkSnapshot::new()
-        .with_device("fw1", NeutralDeviceConfig::from_model(fw))
+    snap_from_models([("fw1", fw)])
         .with_host(host_v4("client", "eth0", "192.0.2.10/24", "192.0.2.1"))
         .with_host(server)
 }
@@ -620,13 +596,14 @@ fn bidirectional_reachability_supports_stateful_firewall_and_detects_return_fail
 
 fn build_bgp_r1_config(target: IpPrefix) -> NeutralConfig {
     let mut r1 = NeutralConfig::new();
-    for (n, c) in [
-        ("GigabitEthernet0/0", "192.0.2.1/30"),
-        ("GigabitEthernet0/1", "192.0.2.5/30"),
-        ("GigabitEthernet0/2", "203.0.113.1/24"),
-    ] {
-        add_v4(&mut r1, n, c);
-    }
+    add_v4_many(
+        &mut r1,
+        &[
+            ("GigabitEthernet0/0", "192.0.2.1/30"),
+            ("GigabitEthernet0/1", "192.0.2.5/30"),
+            ("GigabitEthernet0/2", "203.0.113.1/24"),
+        ],
+    );
 
     r1.policy_mut().prefix_lists.insert(
         "PL_TARGET".to_string(),
@@ -661,11 +638,11 @@ fn build_bgp_r1_config(target: IpPrefix) -> NeutralConfig {
     let mut bgp1 = BgpProcess::new(65_001);
     bgp1.router_id = Some(Ipv4Addr::new(192, 0, 2, 1));
     bgp1.networks.push(target);
-    for (peer_oct, ras, pol) in [(2, 65_002, "EXPORT_PERMIT"), (6, 65_003, "EXPORT_DENY")] {
-        let mut n = BgpNeighbor::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, peer_oct)));
-        n.remote_as = Some(ras);
-        n.export_policy = Some(pol.to_string());
-        bgp1.neighbors.insert(n.peer_ip, n);
+    for (peer_ip, ras, pol) in [
+        ("192.0.2.2", 65_002, "EXPORT_PERMIT"),
+        ("192.0.2.6", 65_003, "EXPORT_DENY"),
+    ] {
+        add_bgp_peer(&mut bgp1, peer_ip, ras).export_policy = Some(pol.to_string());
     }
     r1.routing.bgp_processes.push(bgp1);
     r1
@@ -689,10 +666,7 @@ fn build_bgp_prefix_tracer_snapshot() -> NetworkSnapshot {
     );
     let mut bgp2 = BgpProcess::new(65_002);
     bgp2.router_id = Some(Ipv4Addr::new(192, 0, 2, 2));
-    let mut n_r1_from_r2 = BgpNeighbor::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)));
-    n_r1_from_r2.remote_as = Some(65_001);
-    n_r1_from_r2.import_policy = Some("IMPORT_ALL".to_string());
-    bgp2.neighbors.insert(n_r1_from_r2.peer_ip, n_r1_from_r2);
+    add_bgp_peer(&mut bgp2, "192.0.2.1", 65_001).import_policy = Some("IMPORT_ALL".to_string());
     r2.routing.bgp_processes.push(bgp2);
 
     let mut r3 = NeutralConfig::new();
@@ -703,9 +677,7 @@ fn build_bgp_prefix_tracer_snapshot() -> NetworkSnapshot {
     ));
     let mut bgp3 = BgpProcess::new(65_003);
     bgp3.router_id = Some(Ipv4Addr::new(192, 0, 2, 6));
-    let mut n_r1_from_r3 = BgpNeighbor::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 5)));
-    n_r1_from_r3.remote_as = Some(65_001);
-    bgp3.neighbors.insert(n_r1_from_r3.peer_ip, n_r1_from_r3);
+    add_bgp_peer(&mut bgp3, "192.0.2.5", 65_001);
     r3.routing.bgp_processes.push(bgp3);
 
     snap_from_models([("r1", r1), ("r2", r2), ("r3", r3)])
@@ -721,9 +693,8 @@ fn prefix_tracer_reports_installed_routes_and_bgp_policy_decisions() {
         .execute(&dp);
 
     assert_eq!(table.question(), "prefix_tracer");
-    let col_names: Vec<&str> = table.columns().iter().map(|c| c.name.as_str()).collect();
     assert_eq!(
-        col_names,
+        col_names(&table),
         vec![
             "Node", "VRF", "Prefix", "Protocol", "Next_Hop", "Decision", "Reason"
         ]
@@ -778,12 +749,10 @@ fn filter_table_projects_columns_and_evaluates_eq_ne_regex_predicates() {
     // Filter with `==` and project a subset of columns (filtering on a non-projected column!).
     let eq_table = FilterTableQuestion::new()
         .with_filter("Decision == \"denied\"")
-        .with_columns(vec!["Node".to_string(), "Next_Hop".to_string()])
+        .with_columns(svec(&["Node", "Next_Hop"]))
         .execute(&base)
         .expect("filterTable ==");
-    assert_eq!(eq_table.columns().len(), 2);
-    assert_eq!(eq_table.columns()[0].name, "Node");
-    assert_eq!(eq_table.columns()[1].name, "Next_Hop");
+    assert_eq!(col_names(&eq_table), vec!["Node", "Next_Hop"]);
     assert_eq!(eq_table.len(), 1);
     assert_eq!(row_str(&eq_table.rows()[0], "Node"), Some("r1"));
     assert_eq!(row_str(&eq_table.rows()[0], "Next_Hop"), Some("192.0.2.6"));

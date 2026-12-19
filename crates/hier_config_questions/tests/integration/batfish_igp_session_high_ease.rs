@@ -17,8 +17,8 @@ use hier_config_dataplane::ospf_advanced::compute_ospf_rib_routes;
 use hier_config_dataplane::{Dataplane, RouteProtocol};
 use hier_config_ir::vrf_leak::OspfAreaRange;
 use hier_config_ir::{
-    BgpIpv6Neighbor, BgpIpv6UnicastConfig, BgpNeighbor, BgpPeerGroup, BgpProcess, DEFAULT_VRF,
-    EigrpNetwork, EigrpProcess, EigrpRedistributeEntry, EigrpSeedMetric, IpPrefix, NeutralConfig,
+    BgpIpv6Neighbor, BgpIpv6UnicastConfig, BgpPeerGroup, BgpProcess, DEFAULT_VRF, EigrpNetwork,
+    EigrpProcess, EigrpRedistributeEntry, EigrpSeedMetric, IpPrefix, NeutralConfig,
     NeutralDeviceConfig, OspfAdvancedConfig, OspfDefaultOriginate, OspfExternalMetricType,
     OspfNetworkType, OspfProcess, OspfRedistributePolicy, OspfRedistributeSource, SecretValue,
     SwitchportMode, VrfLeakConfig, VxlanVniConfig, infer_ospf_router_id,
@@ -31,8 +31,8 @@ use hier_config_questions::{
 use hier_config_topology::{Layer1Topology, NetworkSnapshot, NodeInterface};
 
 use crate::common::{
-    add_v4, dp_from_models, find_row, iface_v4, row_str, snap_from_models, static_route_discard,
-    v4_str as v4, v6_str as v6,
+    add_bgp_peer, add_v4, add_v4_many, dp_from_models, find_row, iface_v4, row_str,
+    snap_from_models, static_route_discard, v4_str as v4, v6_str as v6,
 };
 
 fn ospf_router(ifaces: &[(&str, &str, Option<u32>)], redist_conn: bool) -> NeutralConfig {
@@ -352,13 +352,14 @@ fn ospf_default_information_originate_always_blocks_peer_default_route() {
 fn ospf_automatic_router_id_inference_highest_loopback_else_highest_non_loopback() {
     // Device 1: multiple loopbacks (one shutdown) + higher physical IP -> highest active loopback wins.
     let mut d1 = NeutralConfig::new();
-    for (n, c) in [
-        ("Loopback0", "10.0.0.1/32"),
-        ("Loopback1", "10.0.0.9/32"),
-        ("GigabitEthernet0/0/0/0", "192.168.100.1/24"),
-    ] {
-        add_v4(&mut d1, n, c);
-    }
+    add_v4_many(
+        &mut d1,
+        &[
+            ("Loopback0", "10.0.0.1/32"),
+            ("Loopback1", "10.0.0.9/32"),
+            ("GigabitEthernet0/0/0/0", "192.168.100.1/24"),
+        ],
+    );
     let mut shut_lo = iface_v4("Loopback2", "10.0.0.99/32");
     shut_lo.enabled = Some(false);
     d1.interfaces.insert(shut_lo.name.clone(), shut_lo);
@@ -476,11 +477,7 @@ fn ospf_session_compatibility_validates_mtu_mask_network_type_and_timers() {
         let table = OspfSessionCompatibilityQuestion::new()
             .with_nodes(vec!["r1".to_string()])
             .execute(&dp);
-        let row = table
-            .rows()
-            .iter()
-            .find(|r| row_str(r, "interface") == Some("GigabitEthernet0/0"))
-            .expect("r1 GigabitEthernet0/0 row");
+        let row = find_row(&table, "interface", "GigabitEthernet0/0");
         (
             row_str(row, "status").unwrap_or_default().to_string(),
             row_str(row, "reason").unwrap_or_default().to_string(),
@@ -612,23 +609,16 @@ fn bgp_peer_configuration_reports_enabled_address_families() {
     }));
 
     let mut bgp = BgpProcess::new(65001);
-    let peer_v4 = IpAddr::V4(Ipv4Addr::new(10, 0, 12, 2));
-    let mut n4 = BgpNeighbor::new(peer_v4);
-    n4.remote_as = Some(65002);
-    bgp.neighbors.insert(peer_v4, n4);
-
+    add_bgp_peer(&mut bgp, "10.0.12.2", 65002);
     let peer_v6_addr = Ipv6Addr::new(0x2001, 0x0db8, 0x0012, 0, 0, 0, 0, 2);
-    let peer_v6 = IpAddr::V6(peer_v6_addr);
-    let mut n6 = BgpNeighbor::new(peer_v6);
-    n6.remote_as = Some(65002);
-    bgp.neighbors.insert(peer_v6, n6);
+    add_bgp_peer(&mut bgp, "2001:db8:12::2", 65002);
     bgp.ipv6_unicast = Some(BgpIpv6UnicastConfig {
         activated_neighbors: vec![BgpIpv6Neighbor::new(peer_v6_addr)],
         ..BgpIpv6UnicastConfig::default()
     });
     model.routing.bgp_processes.push(bgp);
 
-    let snap = NetworkSnapshot::new().with_device("leaf1", NeutralDeviceConfig::from_model(model));
+    let snap = snap_from_models([("leaf1", model)]);
 
     let table = BgpPeerConfigurationQuestion::new().execute(&snap);
     assert_eq!(table.len(), 2);
@@ -650,26 +640,20 @@ fn bgp_session_compatibility_checks_md5_password_direct_and_peer_group() {
         let mut r1 = NeutralConfig::new();
         add_v4(&mut r1, "Ethernet1", "10.0.12.1/30");
         let mut bgp1 = BgpProcess::new(65001);
-        let mut n1 = BgpNeighbor::new(IpAddr::V4(Ipv4Addr::new(10, 0, 12, 2)));
-        n1.remote_as = Some(65002);
         if use_peer_group {
             let mut pg = BgpPeerGroup::new("EBGP");
             pg.password = pw1.map(SecretValue::from);
             bgp1.peer_groups.insert("EBGP".into(), pg);
-            n1.peer_group = Some("EBGP".into());
+            add_bgp_peer(&mut bgp1, "10.0.12.2", 65002).peer_group = Some("EBGP".into());
         } else {
-            n1.password = pw1.map(SecretValue::from);
+            add_bgp_peer(&mut bgp1, "10.0.12.2", 65002).password = pw1.map(SecretValue::from);
         }
-        bgp1.neighbors.insert(n1.peer_ip, n1);
         r1.routing.bgp_processes.push(bgp1);
 
         let mut r2 = NeutralConfig::new();
         add_v4(&mut r2, "Ethernet1", "10.0.12.2/30");
         let mut bgp2 = BgpProcess::new(65002);
-        let mut n2 = BgpNeighbor::new(IpAddr::V4(Ipv4Addr::new(10, 0, 12, 1)));
-        n2.remote_as = Some(65001);
-        n2.password = pw2.map(SecretValue::from);
-        bgp2.neighbors.insert(n2.peer_ip, n2);
+        add_bgp_peer(&mut bgp2, "10.0.12.1", 65001).password = pw2.map(SecretValue::from);
         r2.routing.bgp_processes.push(bgp2);
 
         snap_from_models([("r1", r1), ("r2", r2)])

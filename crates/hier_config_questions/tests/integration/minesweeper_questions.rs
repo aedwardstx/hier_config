@@ -3,11 +3,11 @@
 //!
 //! All test IP addresses strictly use RFC 5737 (IPv4) ranges.
 
-use crate::common::{row_str, snap_from_models, svec};
+use crate::common::{assert_row_strs, col_names, ip_pfx as p4, snap_from_models, svec};
 use hier_config_dataplane::{BgpRouteConstraints, PrefixSpaceConstraint};
 use hier_config_ir::{
-    AclAction, BgpPeerGroup, BgpProcess, IpPrefix, NeutralConfig, PrefixList, PrefixListEntry,
-    RoutePolicy, RoutePolicyAction, RoutePolicyStatement,
+    AclAction, BgpPeerGroup, BgpProcess, NeutralConfig, PrefixList, PrefixListEntry, RoutePolicy,
+    RoutePolicyAction, RoutePolicyStatement,
 };
 use hier_config_questions::{
     ComparePeerGroupPoliciesQuestion, CompareRoutePoliciesQuestion, RoutePolicyDirection,
@@ -15,10 +15,6 @@ use hier_config_questions::{
     assert_route_policy_never_permits,
 };
 use hier_config_topology::NetworkSnapshot;
-
-fn p4(s: &str) -> IpPrefix {
-    s.parse::<IpPrefix>().expect("valid IPv4 prefix")
-}
 
 fn build_test_snapshot() -> NetworkSnapshot {
     let mut cfg = NeutralConfig::new();
@@ -92,9 +88,8 @@ fn search_route_policies_question_emits_batfish_columns() {
         .with_nodes(vec!["edge-r1".to_string()])
         .execute(&snap);
 
-    let col_names: Vec<&str> = table.columns().iter().map(|c| c.name.as_str()).collect();
     assert_eq!(
-        col_names,
+        col_names(&table),
         vec![
             "Node",
             "Policy_Name",
@@ -108,9 +103,14 @@ fn search_route_policies_question_emits_batfish_columns() {
     // Only LEAKY_IN permits 198.51.100.0/24..28
     assert_eq!(table.len(), 1);
     let row = &table.rows()[0];
-    assert_eq!(row_str(row, "Node"), Some("edge-r1"));
-    assert_eq!(row_str(row, "Policy_Name"), Some("LEAKY_IN"));
-    assert_eq!(row_str(row, "Action"), Some("PERMIT"));
+    assert_row_strs(
+        row,
+        &[
+            ("Node", "edge-r1"),
+            ("Policy_Name", "LEAKY_IN"),
+            ("Action", "PERMIT"),
+        ],
+    );
     assert!(row.get("Input_Route").is_some_and(|v| !v.is_null()));
     assert!(row.get("Output_Route").is_some_and(|v| !v.is_null()));
 
@@ -123,10 +123,7 @@ fn search_route_policies_question_emits_batfish_columns() {
             )
             .execute(&snap);
     assert_eq!(viol_table.len(), 1);
-    assert_eq!(
-        row_str(&viol_table.rows()[0], "Policy_Name"),
-        Some("LEAKY_IN")
-    );
+    assert_row_strs(&viol_table.rows()[0], &[("Policy_Name", "LEAKY_IN")]);
 }
 
 #[test]
@@ -137,13 +134,8 @@ fn compare_route_policies_question_and_assertions() {
     let equiv_table = CompareRoutePoliciesQuestion::new("SAFE_IN", "EQUIV_IN")
         .with_nodes(vec!["edge-r1".to_string()])
         .execute(&snap);
-    let col_names: Vec<&str> = equiv_table
-        .columns()
-        .iter()
-        .map(|c| c.name.as_str())
-        .collect();
     assert_eq!(
-        col_names,
+        col_names(&equiv_table),
         vec![
             "Node",
             "Policy_A",
@@ -160,9 +152,10 @@ fn compare_route_policies_question_and_assertions() {
     // SAFE_IN vs LEAKY_IN diverge -> 1 row
     let diff_table = CompareRoutePoliciesQuestion::new("SAFE_IN", "LEAKY_IN").execute(&snap);
     assert_eq!(diff_table.len(), 1);
-    let row = &diff_table.rows()[0];
-    assert_eq!(row.get("Action_A").and_then(|v| v.as_str()), Some("DENY"));
-    assert_eq!(row.get("Action_B").and_then(|v| v.as_str()), Some("PERMIT"));
+    assert_row_strs(
+        &diff_table.rows()[0],
+        &[("Action_A", "DENY"), ("Action_B", "PERMIT")],
+    );
 
     // Assertions: pass & fail paths
     let pass_never = assert_route_policy_never_permits(
@@ -221,12 +214,8 @@ fn compare_peer_group_policies_question_in_and_out() {
             .with_input_constraints(BgpRouteConstraints::new())
             .execute(&snap);
     assert_eq!(out_table.len(), 1);
-    assert_eq!(
-        out_table.rows()[0].get("Action_A").and_then(|v| v.as_str()),
-        Some("DENY")
-    );
-    assert_eq!(
-        out_table.rows()[0].get("Action_B").and_then(|v| v.as_str()),
-        Some("PERMIT")
+    assert_row_strs(
+        &out_table.rows()[0],
+        &[("Action_A", "DENY"), ("Action_B", "PERMIT")],
     );
 }

@@ -1,6 +1,11 @@
 //! Consolidated integration test harness for `hier_config_questions`.
 
 #![forbid(unsafe_code)]
+#![allow(
+    clippy::too_many_lines,
+    clippy::cognitive_complexity,
+    clippy::assert_is_empty
+)]
 
 #[path = "../common/mod.rs"]
 mod common;

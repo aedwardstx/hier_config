@@ -7,7 +7,8 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::{Path, PathBuf};
 
 use crate::common::{
-    ipv6_line, parse_ios, row_bool, row_str, row_u64, snap_from_models, tcp_syn_flow as tcp_v4_flow,
+    add_ipv6_acl, assert_row_strs, col_names, ipv6_line, parse_ios, row_bool, row_str, row_u64,
+    snap_from_models, svec, tcp_syn_flow as tcp_v4_flow,
 };
 use hier_config_codecs::lower_tree;
 use hier_config_core::{Platform, config_from_text};
@@ -356,13 +357,12 @@ fn differential_reachability_detects_remediation_breaking_and_fixing_connectivit
     );
     assert!(assert_row_count(&break_diff, 1).is_passed());
     assert_eq!(row_str(&break_diff.rows()[0], "change"), Some("decreased"));
-    assert_eq!(
-        row_str(&break_diff.rows()[0], "reference_disposition"),
-        Some("accepted")
-    );
-    assert_eq!(
-        row_str(&break_diff.rows()[0], "candidate_disposition"),
-        Some("no_route")
+    assert_row_strs(
+        &break_diff.rows()[0],
+        &[
+            ("reference_disposition", "accepted"),
+            ("candidate_disposition", "no_route"),
+        ],
     );
 
     // 3. Broken -> fixing remediation future -> increased reachability detected!
@@ -380,14 +380,13 @@ fn differential_reachability_detects_remediation_breaking_and_fixing_connectivit
         .execute_snapshots(&broken_snapshot, &fixed_snapshot)
         .expect("fix diff");
     assert!(assert_row_count(&fix_diff, 1).is_passed());
-    assert_eq!(row_str(&fix_diff.rows()[0], "change"), Some("increased"));
-    assert_eq!(
-        row_str(&fix_diff.rows()[0], "reference_disposition"),
-        Some("no_route")
-    );
-    assert_eq!(
-        row_str(&fix_diff.rows()[0], "candidate_disposition"),
-        Some("accepted")
+    assert_row_strs(
+        &fix_diff.rows()[0],
+        &[
+            ("change", "increased"),
+            ("reference_disposition", "no_route"),
+            ("candidate_disposition", "accepted"),
+        ],
     );
 }
 
@@ -598,7 +597,7 @@ end";
     let snapshot = NetworkSnapshot::new().with_device("r-bad", neutral);
 
     let undef = UndefinedReferencesQuestion::new()
-        .with_nodes(vec!["r-bad".to_string()])
+        .with_nodes(svec(&["r-bad"]))
         .with_structure_kinds(vec![StructureKind::Ipv4Acl])
         .execute(&snapshot);
     assert!(assert_zero_undefined_references(&undef).is_failed());
@@ -609,7 +608,7 @@ end";
     );
 
     let unused = UnusedStructuresQuestion::new()
-        .with_nodes(vec!["r-bad".to_string()])
+        .with_nodes(svec(&["r-bad"]))
         .with_structure_kinds(vec![StructureKind::Ipv4Acl])
         .execute(&snapshot);
     assert!(assert_row_count(&unused, 1).is_passed());
@@ -665,17 +664,15 @@ interface GigabitEthernet0/1
 
     let r1_dev = parse_ios(r1_cfg);
     let mut r2_dev = parse_ios(r2_cfg);
-    r2_dev.neutral.security_mut().ipv6_acls.insert(
-        "V6_IN".to_owned(),
-        hier_config_ir::Ipv6AccessList {
-            name: "V6_IN".to_owned(),
-            lines: vec![hier_config_ir::Ipv6AclLine {
-                name: Some("10".to_owned()),
-                sequence: Some(10),
-                dst_ports: vec![hier_config_ir::PortRange::single(443)],
-                ..ipv6_line(AclAction::Permit, hier_config_ir::IpProtocol::Tcp)
-            }],
-        },
+    add_ipv6_acl(
+        &mut r2_dev.neutral,
+        "V6_IN",
+        vec![hier_config_ir::Ipv6AclLine {
+            name: Some("10".to_owned()),
+            sequence: Some(10),
+            dst_ports: vec![hier_config_ir::PortRange::single(443)],
+            ..ipv6_line(AclAction::Permit, hier_config_ir::IpProtocol::Tcp)
+        }],
     );
     if let Some(iface) = r2_dev.neutral.interfaces.get_mut("GigabitEthernet0/0") {
         iface.security_mut().ingress_ipv6_acl = Some("V6_IN".to_owned());
@@ -755,26 +752,20 @@ fn dual_stack_reachability_question_dispatches_ipv6_and_merges_v4_v6_witnesses()
         );
     }
 
-    // V6-only dispositions (`null_routed`, `denied_in`) must carry IPv6 witnesses.
-    for v6_only in ["null_routed", "denied_in"] {
+    // V6-only dispositions (`null_routed`, `denied_in`) carry IPv6 witnesses; shared ones prefer IPv4.
+    for (disp, expect_v6) in [
+        ("null_routed", true),
+        ("denied_in", true),
+        ("accepted", false),
+        ("delivered_to_subnet", false),
+        ("no_route", false),
+    ] {
         let ip: IpAddr = by_disp
-            .get(v6_only)
-            .unwrap_or_else(|| panic!("missing {v6_only}"))
+            .get(disp)
+            .unwrap_or_else(|| panic!("missing {disp}"))
             .parse()
             .expect("valid ip");
-        assert!(
-            ip.is_ipv6(),
-            "expected IPv6 witness for {v6_only}, got {ip}"
-        );
-    }
-    // Shared dispositions (`accepted`, `delivered_to_subnet`, `no_route`) prefer IPv4 witnesses.
-    for shared in ["accepted", "delivered_to_subnet", "no_route"] {
-        let ip: IpAddr = by_disp
-            .get(shared)
-            .unwrap_or_else(|| panic!("missing {shared}"))
-            .parse()
-            .expect("valid ip");
-        assert!(ip.is_ipv4(), "expected IPv4 witness for {shared}, got {ip}");
+        assert_eq!(ip.is_ipv6(), expect_v6, "wrong family for {disp}: {ip}");
     }
 }
 
@@ -837,9 +828,8 @@ fn edges_layer2_summary_mode_returns_compact_broadcast_domains() {
         2,
         "expected 2 broadcast domains (VLAN 10 and VLAN 20)"
     );
-    let col_names: Vec<&str> = summary.columns().iter().map(|c| c.name.as_str()).collect();
     assert_eq!(
-        col_names,
+        col_names(&summary),
         vec!["Domain_Id", "Vlan", "Endpoint_Count", "Sample_Endpoints"]
     );
     let mut vlans: Vec<Option<u64>> = summary
