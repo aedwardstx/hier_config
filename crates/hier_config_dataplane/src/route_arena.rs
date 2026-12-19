@@ -16,7 +16,9 @@ use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 
 use crate::control_plane::BgpRoute;
-use crate::rib::{RibNextHop, RibRoute, RouteProtocol, VrfRib, canonical_prefix};
+use crate::rib::{
+    RibNextHop, RibRoute, RouteProtocol, VrfRib, canonical_prefix, record_prefix_len_mask,
+};
 
 /// Interned canonical IPv4/IPv6 prefix identifier.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -521,15 +523,7 @@ impl PrefixArena {
         if let Some(id) = self.lookup_canonical(canon) {
             return id;
         }
-        match canon {
-            IpPrefix::V4(v4) => {
-                self.v4_len_mask |= 1u64 << v4.prefix_len();
-            }
-            IpPrefix::V6(v6) => {
-                let len = usize::from(v6.prefix_len());
-                self.v6_len_mask[len / 64] |= 1u64 << (len % 64);
-            }
-        }
+        record_prefix_len_mask(canon, &mut self.v4_len_mask, &mut self.v6_len_mask);
         self.inner.insert_new(canon, PrefixId)
     }
 
@@ -1269,6 +1263,142 @@ fn lookup_prefix_in_sorted<T>(
     &entries[start..end]
 }
 
+fn iter_unshadowed_with_local<'a, T>(
+    base: &'a [T],
+    shadowed: &'a [PrefixId],
+    local: &'a [T],
+    prefix_of: fn(&T) -> PrefixId,
+) -> impl Iterator<Item = &'a T> {
+    let mut si = 0usize;
+    base.iter()
+        .filter(move |e| {
+            let p = prefix_of(e);
+            while si < shadowed.len() && shadowed[si] < p {
+                si += 1;
+            }
+            !(si < shadowed.len() && shadowed[si] == p)
+        })
+        .chain(local.iter())
+}
+
+fn lookup_prefix_id_overlay<'a, T>(
+    base: &'a [T],
+    shadowed: &[PrefixId],
+    local: &'a [T],
+    prefix_id: PrefixId,
+    prefix_of: impl Fn(&T) -> PrefixId,
+) -> &'a [T] {
+    if !local.is_empty() {
+        let local_hits = lookup_prefix_in_sorted(local, prefix_id, &prefix_of);
+        if !local_hits.is_empty() {
+            return local_hits;
+        }
+    }
+    if !shadowed.is_empty() && shadowed.binary_search(&prefix_id).is_ok() {
+        return &[];
+    }
+    lookup_prefix_in_sorted(base, prefix_id, prefix_of)
+}
+
+#[derive(Default)]
+struct RibPackTables<'a> {
+    ifaces: Vec<String>,
+    iface_map: FxHashMap<&'a str, u16>,
+    neighbors: Vec<IpAddr>,
+    neighbor_map: FxHashMap<IpAddr, u16>,
+    next_vrfs: Vec<String>,
+    vrf_map: FxHashMap<&'a str, u16>,
+    overflow: Vec<(u32, Option<u32>)>,
+    overflow_map: FxHashMap<(u32, Option<u32>), u16>,
+}
+
+impl<'a> RibPackTables<'a> {
+    fn iface(&mut self, name: &'a str) -> IfaceOrdinal {
+        IfaceOrdinal(intern_u16_slot(
+            name,
+            &mut self.ifaces,
+            &mut self.iface_map,
+            |s| (*s).to_string(),
+        ))
+    }
+
+    fn neighbor(&mut self, ip: IpAddr) -> NeighborSlot {
+        NeighborSlot(intern_u16_slot(
+            ip,
+            &mut self.neighbors,
+            &mut self.neighbor_map,
+            |&k| k,
+        ))
+    }
+
+    fn pack_prefix_routes(
+        &mut self,
+        prefix: IpPrefix,
+        routes: &'a [RibRoute],
+        arena: &mut RouteArena,
+        out: &mut Vec<PackedRibEntry>,
+    ) {
+        let prefix_id = arena.prefixes.intern(prefix);
+        // Group ECMP routes sharing (protocol, admin_distance, metric, tag) into one
+        // PackedRibEntry; if distinct metadata exists for the same prefix, emit one
+        // entry per group to preserve 100% lossless round-trip fidelity.
+        let mut by_meta: BTreeMap<(RouteProtocol, u8, u32, Option<u32>), Vec<CompactNextHop>> =
+            BTreeMap::new();
+        for route in routes {
+            let compact_nh = match &route.next_hop {
+                RibNextHop::Connected { interface } => CompactNextHop::Connected {
+                    iface: self.iface(interface),
+                },
+                RibNextHop::Interface { interface } => CompactNextHop::Forward {
+                    iface: self.iface(interface),
+                    neighbor: NeighborSlot::NONE,
+                },
+                RibNextHop::InterfaceAndIp { interface, address } => CompactNextHop::Forward {
+                    iface: self.iface(interface),
+                    neighbor: self.neighbor(*address),
+                },
+                RibNextHop::Ip { address } => CompactNextHop::Ip {
+                    neighbor: self.neighbor(*address),
+                },
+                RibNextHop::Discard => CompactNextHop::Discard,
+                RibNextHop::NextVrf { vrf } => CompactNextHop::NextVrf {
+                    vrf: VrfId(intern_u16_slot(
+                        vrf.as_str(),
+                        &mut self.next_vrfs,
+                        &mut self.vrf_map,
+                        |s| (*s).to_string(),
+                    )),
+                },
+            };
+            by_meta
+                .entry((
+                    route.protocol,
+                    route.admin_distance,
+                    route.metric,
+                    route.tag,
+                ))
+                .or_default()
+                .push(compact_nh);
+        }
+
+        for ((proto, ad, metric, tag), nhs) in by_meta {
+            let nh_group = arena.next_hop_groups.intern(nhs);
+            let metric_slot = PackedVrfRib::encode_metric_tag(
+                metric,
+                tag,
+                &mut self.overflow,
+                &mut self.overflow_map,
+            );
+            out.push(PackedRibEntry {
+                prefix: prefix_id,
+                nh_group,
+                proto_ad: PackedRibEntry::pack_proto_ad(proto, ad),
+                metric_slot,
+            });
+        }
+    }
+}
+
 /// Compact arena-backed representation of a [`VrfRib`] using `12 B` [`PackedRibEntry`] slices.
 ///
 /// Entries are split into a shareable `shared_remote` slice (remote dynamic routes, internable
@@ -1425,14 +1555,7 @@ impl PackedVrfRib {
     /// `shared_remote` are invariant to local subnets and can be structurally shared via
     /// [`SharedRibCache::intern_rib`].
     pub fn from_vrf_rib(rib: &VrfRib, arena: &mut RouteArena) -> Self {
-        let mut ifaces: Vec<String> = Vec::new();
-        let mut iface_map: FxHashMap<&str, IfaceOrdinal> = FxHashMap::default();
-        let mut neighbors: Vec<IpAddr> = Vec::new();
-        let mut neighbor_map: FxHashMap<IpAddr, NeighborSlot> = FxHashMap::default();
-        let mut next_vrfs: Vec<String> = Vec::new();
-        let mut vrf_map: FxHashMap<&str, VrfId> = FxHashMap::default();
-        let mut overflow: Vec<(u32, Option<u32>)> = Vec::new();
-        let mut overflow_map: FxHashMap<(u32, Option<u32>), u16> = FxHashMap::default();
+        let mut tables = RibPackTables::default();
 
         let static_prefix_count = rib
             .routes()
@@ -1450,89 +1573,27 @@ impl PackedVrfRib {
         // Pass 1: pack remote prefixes so their device-relative slot ordinals are completely
         // independent of local Connected and device-local Static prefixes.
         for (&prefix, routes) in rib.routes() {
-            if is_local(routes) {
-                continue;
+            if !is_local(routes) {
+                tables.pack_prefix_routes(prefix, routes, arena, &mut remote_entries);
             }
-            pack_prefix_routes(
-                prefix,
-                routes,
-                arena,
-                &mut ifaces,
-                &mut iface_map,
-                &mut neighbors,
-                &mut neighbor_map,
-                &mut next_vrfs,
-                &mut vrf_map,
-                &mut overflow,
-                &mut overflow_map,
-                &mut remote_entries,
-            );
         }
 
         // Pass 2: pack local (Connected and device-local Static) prefixes.
         for (&prefix, routes) in rib.routes() {
-            if !is_local(routes) {
-                continue;
+            if is_local(routes) {
+                tables.pack_prefix_routes(prefix, routes, arena, &mut local_entries);
             }
-            pack_prefix_routes(
-                prefix,
-                routes,
-                arena,
-                &mut ifaces,
-                &mut iface_map,
-                &mut neighbors,
-                &mut neighbor_map,
-                &mut next_vrfs,
-                &mut vrf_map,
-                &mut overflow,
-                &mut overflow_map,
-                &mut local_entries,
-            );
         }
 
-        if remote_entries.len() >= 256 {
-            let mut keyed: Vec<(u64, u32)> = remote_entries
-                .iter()
-                .enumerate()
-                .map(|(idx, e)| {
-                    let key = (u64::from(e.prefix.0) << 32) | u64::from(e.nh_group.0);
-                    #[allow(clippy::cast_possible_truncation)]
-                    (key, idx as u32)
-                })
-                .collect();
-            hier_config_simd::radix_sort_u64_with_u32_simd(&mut keyed);
-            let mut ordered: Vec<PackedRibEntry> = keyed
-                .into_iter()
-                .map(|(_, idx)| remote_entries[idx as usize])
-                .collect();
-            // Fix up any rare ties sharing the same (prefix, nh_group) to preserve exact Ord.
-            let mut i = 1usize;
-            while i < ordered.len() {
-                if ordered[i] < ordered[i - 1] {
-                    let mut j = i;
-                    while j > 0 && ordered[j] < ordered[j - 1] {
-                        ordered.swap(j - 1, j);
-                        j -= 1;
-                    }
-                }
-                i += 1;
-            }
-            remote_entries = ordered;
-        } else {
-            remote_entries.sort_unstable();
-        }
-        local_entries.sort_unstable();
-        Self {
-            vrf: rib.vrf().to_string(),
-            shared_remote: Arc::from(remote_entries),
-            shadowed_remote: Box::new([]),
-            shadowed_remote_entry_count: 0,
-            local_entries: local_entries.into_boxed_slice(),
-            ifaces: ifaces.into_boxed_slice(),
-            neighbors: neighbors.into_boxed_slice(),
-            next_vrfs: next_vrfs.into_boxed_slice(),
-            metric_tag_overflow: overflow.into_boxed_slice(),
-        }
+        Self::from_parts(
+            rib.vrf().to_string(),
+            remote_entries,
+            local_entries,
+            tables.ifaces,
+            tables.neighbors,
+            tables.next_vrfs,
+            tables.overflow,
+        )
     }
 
     /// Constructs a [`PackedVrfRib`] directly from pre-sorted remote/local entry vectors and
@@ -1750,17 +1811,12 @@ impl PackedVrfRib {
 
     /// Iterates over all active packed entries (unshadowed remote followed by local).
     pub fn iter(&self) -> impl Iterator<Item = &PackedRibEntry> {
-        let shadowed = &self.shadowed_remote;
-        let mut si = 0usize;
-        self.shared_remote
-            .iter()
-            .filter(move |e| {
-                while si < shadowed.len() && shadowed[si] < e.prefix {
-                    si += 1;
-                }
-                !(si < shadowed.len() && shadowed[si] == e.prefix)
-            })
-            .chain(self.local_entries.iter())
+        iter_unshadowed_with_local(
+            &self.shared_remote,
+            &self.shadowed_remote,
+            &self.local_entries,
+            |e| e.prefix,
+        )
     }
 
     /// Returns the total number of active packed entries (unshadowed remote + local).
@@ -1780,16 +1836,13 @@ impl PackedVrfRib {
     /// branchless 8-ary `u32x8` SIMD search over the sorted local and remote tables.
     #[must_use]
     pub fn lookup_prefix_id(&self, prefix_id: PrefixId) -> &[PackedRibEntry] {
-        if !self.local_entries.is_empty() {
-            let local_hits = lookup_prefix_in_sorted(&self.local_entries, prefix_id, |e| e.prefix);
-            if !local_hits.is_empty() {
-                return local_hits;
-            }
-        }
-        if self.is_remote_shadowed(prefix_id) {
-            return &[];
-        }
-        lookup_prefix_in_sorted(&self.shared_remote, prefix_id, |e| e.prefix)
+        lookup_prefix_id_overlay(
+            &self.shared_remote,
+            &self.shadowed_remote,
+            &self.local_entries,
+            prefix_id,
+            |e| e.prefix,
+        )
     }
 
     /// Looks up all [`PackedRibEntry`] records matching `prefix` by resolving
@@ -1828,80 +1881,6 @@ impl PackedVrfRib {
     #[must_use]
     pub fn packed_bytes(&self) -> usize {
         self.shared_remote_bytes() + self.local_only_bytes()
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn pack_prefix_routes<'a>(
-    prefix: IpPrefix,
-    routes: &'a [RibRoute],
-    arena: &mut RouteArena,
-    ifaces: &mut Vec<String>,
-    iface_map: &mut FxHashMap<&'a str, IfaceOrdinal>,
-    neighbors: &mut Vec<IpAddr>,
-    neighbor_map: &mut FxHashMap<IpAddr, NeighborSlot>,
-    next_vrfs: &mut Vec<String>,
-    vrf_map: &mut FxHashMap<&'a str, VrfId>,
-    overflow: &mut Vec<(u32, Option<u32>)>,
-    overflow_map: &mut FxHashMap<(u32, Option<u32>), u16>,
-    out: &mut Vec<PackedRibEntry>,
-) {
-    let prefix_id = arena.prefixes.intern(prefix);
-    // Group ECMP routes sharing (protocol, admin_distance, metric, tag) into one
-    // PackedRibEntry; if distinct metadata exists for the same prefix, emit one
-    // entry per group to preserve 100% lossless round-trip fidelity.
-    let mut by_meta: BTreeMap<(RouteProtocol, u8, u32, Option<u32>), Vec<CompactNextHop>> =
-        BTreeMap::new();
-    for route in routes {
-        let compact_nh = match &route.next_hop {
-            RibNextHop::Connected { interface } => CompactNextHop::Connected {
-                iface: intern_iface(interface, ifaces, iface_map),
-            },
-            RibNextHop::Interface { interface } => CompactNextHop::Forward {
-                iface: intern_iface(interface, ifaces, iface_map),
-                neighbor: NeighborSlot::NONE,
-            },
-            RibNextHop::InterfaceAndIp { interface, address } => CompactNextHop::Forward {
-                iface: intern_iface(interface, ifaces, iface_map),
-                neighbor: intern_neighbor(*address, neighbors, neighbor_map),
-            },
-            RibNextHop::Ip { address } => CompactNextHop::Ip {
-                neighbor: intern_neighbor(*address, neighbors, neighbor_map),
-            },
-            RibNextHop::Discard => CompactNextHop::Discard,
-            RibNextHop::NextVrf { vrf } => CompactNextHop::NextVrf {
-                vrf: intern_vrf(vrf, next_vrfs, vrf_map),
-            },
-        };
-        by_meta
-            .entry((
-                route.protocol,
-                route.admin_distance,
-                route.metric,
-                route.tag,
-            ))
-            .or_default()
-            .push(compact_nh);
-    }
-
-    for ((proto, ad, metric, tag), nhs) in by_meta {
-        let nh_group = arena.next_hop_groups.intern(nhs);
-        let metric_slot = if tag.is_none() && metric < u32::from(OVERFLOW_FLAG) {
-            u16::try_from(metric).unwrap_or_else(|_| unreachable!())
-        } else {
-            let idx = *overflow_map.entry((metric, tag)).or_insert_with(|| {
-                let next = u16::try_from(overflow.len()).unwrap_or_else(|_| unreachable!());
-                overflow.push((metric, tag));
-                next
-            });
-            OVERFLOW_FLAG | (idx & OVERFLOW_MASK)
-        };
-        out.push(PackedRibEntry {
-            prefix: prefix_id,
-            nh_group,
-            proto_ad: PackedRibEntry::pack_proto_ad(proto, ad),
-            metric_slot,
-        });
     }
 }
 
@@ -2041,19 +2020,8 @@ impl PackedBgpTable {
             routes.len(),
             false,
             arena,
-            |visit| {
-                for (&p, r) in routes {
-                    visit(p, r);
-                }
-            },
-            |r| {
-                (
-                    r.locally_originated,
-                    r.peer_ip,
-                    r.origin_router_id,
-                    r.next_hop,
-                )
-            },
+            |visit| routes.iter().for_each(|(&p, r)| visit(p, r)),
+            bgp_route_meta,
             |r, a| a.path_attrs.intern_from_bgp_route(r),
         )
     }
@@ -2061,13 +2029,9 @@ impl PackedBgpTable {
     /// Reconstructs the `BTreeMap<IpPrefix, BgpRoute>` Loc-RIB using `arena`.
     #[must_use]
     pub fn to_bgp_loc_rib(&self, arena: &RouteArena) -> BTreeMap<IpPrefix, BgpRoute> {
-        let mut out = BTreeMap::new();
-        for entry in self.iter() {
-            if let Some((prefix, route)) = self.unpack_entry(*entry, arena) {
-                out.insert(prefix, route);
-            }
-        }
-        out
+        self.iter()
+            .filter_map(|&entry| self.unpack_entry(entry, arena))
+            .collect()
     }
 
     /// Packs a multi-route `BTreeMap<IpPrefix, Vec<BgpRoute>>` (e.g. multipath or ranked
@@ -2088,14 +2052,7 @@ impl PackedBgpTable {
                     }
                 }
             },
-            |r| {
-                (
-                    r.locally_originated,
-                    r.peer_ip,
-                    r.origin_router_id,
-                    r.next_hop,
-                )
-            },
+            bgp_route_meta,
             |r, a| a.path_attrs.intern_from_bgp_route(r),
         )
     }
@@ -2111,19 +2068,8 @@ impl PackedBgpTable {
             routes.len(),
             false,
             arena,
-            |visit| {
-                for (&p, r) in routes {
-                    visit(p, r);
-                }
-            },
-            |r| {
-                (
-                    r.locally_originated,
-                    r.peer_ip,
-                    r.origin_router_id,
-                    r.next_hop,
-                )
-            },
+            |visit| routes.iter().for_each(|(&p, r)| visit(p, r)),
+            conv_bgp_route_meta,
             |r, a| intern_conv_route_attr(r, a, &mut attr_memo),
         )
     }
@@ -2147,14 +2093,7 @@ impl PackedBgpTable {
                     }
                 }
             },
-            |r| {
-                (
-                    r.locally_originated,
-                    r.peer_ip,
-                    r.origin_router_id,
-                    r.next_hop,
-                )
-            },
+            conv_bgp_route_meta,
             |r, a| intern_conv_route_attr(r, a, &mut attr_memo),
         )
     }
@@ -2277,17 +2216,12 @@ impl PackedBgpTable {
 
     /// Iterates over all active packed BGP entries (unshadowed base followed by local overrides).
     pub fn iter(&self) -> impl Iterator<Item = &PackedBgpEntry> {
-        let shadowed = &self.shadowed_entries;
-        let mut si = 0usize;
-        self.entries
-            .iter()
-            .filter(move |e| {
-                while si < shadowed.len() && shadowed[si] < e.prefix {
-                    si += 1;
-                }
-                !(si < shadowed.len() && shadowed[si] == e.prefix)
-            })
-            .chain(self.local_overrides.iter())
+        iter_unshadowed_with_local(
+            &self.entries,
+            &self.shadowed_entries,
+            &self.local_overrides,
+            |e| e.prefix,
+        )
     }
 
     /// Returns the device-local BGP next-hop IP table indexed by `entry.nh_slot()`.
@@ -2312,17 +2246,13 @@ impl PackedBgpTable {
     /// branchless 8-ary `u32x8` SIMD search over the local override and base entry tables.
     #[must_use]
     pub fn lookup_prefix_id(&self, prefix_id: PrefixId) -> &[PackedBgpEntry] {
-        if !self.local_overrides.is_empty() {
-            let local_hits =
-                lookup_prefix_in_sorted(&self.local_overrides, prefix_id, |e| e.prefix);
-            if !local_hits.is_empty() {
-                return local_hits;
-            }
-        }
-        if self.is_entry_shadowed(prefix_id) {
-            return &[];
-        }
-        lookup_prefix_in_sorted(&self.entries, prefix_id, |e| e.prefix)
+        lookup_prefix_id_overlay(
+            &self.entries,
+            &self.shadowed_entries,
+            &self.local_overrides,
+            prefix_id,
+            |e| e.prefix,
+        )
     }
 
     /// Looks up all [`PackedBgpEntry`] records matching `prefix` by resolving
@@ -2358,6 +2288,26 @@ impl PackedBgpTable {
     }
 }
 
+const fn bgp_route_meta(r: &BgpRoute) -> (bool, IpAddr, Ipv4Addr, IpAddr) {
+    (
+        r.locally_originated,
+        r.peer_ip,
+        r.origin_router_id,
+        r.next_hop,
+    )
+}
+
+const fn conv_bgp_route_meta(
+    r: &crate::control_plane::ConvBgpRoute,
+) -> (bool, IpAddr, Ipv4Addr, IpAddr) {
+    (
+        r.locally_originated,
+        r.peer_ip,
+        r.origin_router_id,
+        r.next_hop,
+    )
+}
+
 type ConvAttrCacheKey = (u32, u32, u32, BgpOrigin, bool, bool, Option<u32>, usize);
 
 fn intern_conv_route_attr(
@@ -2380,42 +2330,6 @@ fn intern_conv_route_attr(
         .or_insert_with(|| arena.path_attrs.intern_from_conv_bgp_route(route))
 }
 
-fn intern_iface<'a>(
-    name: &'a str,
-    ifaces: &mut Vec<String>,
-    map: &mut FxHashMap<&'a str, IfaceOrdinal>,
-) -> IfaceOrdinal {
-    *map.entry(name).or_insert_with(|| {
-        let ord = IfaceOrdinal(u16::try_from(ifaces.len()).unwrap_or_else(|_| unreachable!()));
-        ifaces.push(name.to_string());
-        ord
-    })
-}
-
-fn intern_neighbor(
-    ip: IpAddr,
-    neighbors: &mut Vec<IpAddr>,
-    map: &mut FxHashMap<IpAddr, NeighborSlot>,
-) -> NeighborSlot {
-    *map.entry(ip).or_insert_with(|| {
-        let slot = NeighborSlot(u16::try_from(neighbors.len()).unwrap_or_else(|_| unreachable!()));
-        neighbors.push(ip);
-        slot
-    })
-}
-
-fn intern_vrf<'a>(
-    vrf: &'a str,
-    vrfs: &mut Vec<String>,
-    map: &mut FxHashMap<&'a str, VrfId>,
-) -> VrfId {
-    *map.entry(vrf).or_insert_with(|| {
-        let id = VrfId(u16::try_from(vrfs.len()).unwrap_or_else(|_| unreachable!()));
-        vrfs.push(vrf.to_string());
-        id
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2429,7 +2343,7 @@ mod tests {
         routes: &mut BTreeMap<IpPrefix, Vec<RibRoute>>,
         prefix: IpPrefix,
         protocol: RouteProtocol,
-        admin_distance: u8,
+        ad: u8,
         metric: u32,
         next_hop: RibNextHop,
         tag: Option<u32>,
@@ -2439,11 +2353,54 @@ mod tests {
             vec![RibRoute {
                 prefix,
                 protocol,
-                admin_distance,
+                admin_distance: ad,
                 metric,
                 next_hop,
                 tag,
             }],
+        );
+    }
+
+    fn add_conn(routes: &mut BTreeMap<IpPrefix, Vec<RibRoute>>, prefix: IpPrefix, iface: &str) {
+        insert_rib(
+            routes,
+            prefix,
+            RouteProtocol::Connected,
+            0,
+            0,
+            RibNextHop::Connected {
+                interface: iface.to_string(),
+            },
+            None,
+        );
+    }
+
+    fn add_ospf(
+        routes: &mut BTreeMap<IpPrefix, Vec<RibRoute>>,
+        prefix: IpPrefix,
+        metric: u32,
+        spine_ip: Ipv4Addr,
+    ) {
+        insert_rib(
+            routes,
+            prefix,
+            RouteProtocol::Ospf,
+            110,
+            metric,
+            eth1_nh(spine_ip),
+            None,
+        );
+    }
+
+    fn add_discard(routes: &mut BTreeMap<IpPrefix, Vec<RibRoute>>, prefix: IpPrefix) {
+        insert_rib(
+            routes,
+            prefix,
+            RouteProtocol::Static,
+            1,
+            0,
+            RibNextHop::Discard,
+            None,
         );
     }
 
@@ -2454,29 +2411,25 @@ mod tests {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn make_bgp(
         prefix: IpPrefix,
         nh: IpAddr,
-        is_ebgp: bool,
-        local_preference: u32,
-        as_path: Vec<u32>,
-        med: u32,
-        communities: BTreeSet<String>,
+        as_path: &[u32],
+        comms: &[&str],
         origin_router_id: Ipv4Addr,
         locally_originated: bool,
     ) -> BgpRoute {
         BgpRoute {
             prefix,
             next_hop: nh,
-            is_ebgp,
+            is_ebgp: !locally_originated,
             weight: if locally_originated { 32768 } else { 0 },
-            local_preference,
-            as_path,
+            local_preference: 100,
+            as_path: as_path.to_vec(),
             confed_as_path: Vec::new(),
             origin: BgpOrigin::Igp,
-            med,
-            communities,
+            med: 0,
+            communities: comms.iter().map(|&s| s.to_string()).collect(),
             tag: None,
             origin_router_id,
             peer_ip: nh,
@@ -2494,33 +2447,20 @@ mod tests {
         spine_ip: Ipv4Addr,
         extra_remote: Option<IpPrefix>,
     ) -> VrfRib {
-        let mut routes: BTreeMap<IpPrefix, Vec<RibRoute>> = BTreeMap::new();
+        let mut routes = BTreeMap::new();
         for (pfx, iface) in [
             (local_lan, "Ethernet2"),
             (loopback, "Loopback0"),
             (uplink_subnet, "Ethernet1"),
         ] {
-            insert_rib(
-                &mut routes,
-                pfx,
-                RouteProtocol::Connected,
-                0,
-                0,
-                RibNextHop::Connected {
-                    interface: iface.to_string(),
-                },
-                None,
-            );
+            add_conn(&mut routes, pfx, iface);
         }
         for i in 0u8..16 {
-            insert_rib(
+            add_ospf(
                 &mut routes,
                 v4(10, 10, i, 0, 24),
-                RouteProtocol::Ospf,
-                110,
                 u32::from(i) * 10 + 20,
-                eth1_nh(spine_ip),
-                None,
+                spine_ip,
             );
         }
         insert_rib(
@@ -2532,25 +2472,9 @@ mod tests {
             eth1_nh(spine_ip),
             Some(42),
         );
-        insert_rib(
-            &mut routes,
-            v4(192, 0, 2, 0, 24),
-            RouteProtocol::Static,
-            1,
-            0,
-            RibNextHop::Discard,
-            None,
-        );
+        add_discard(&mut routes, v4(192, 0, 2, 0, 24));
         if let Some(pfx) = extra_remote {
-            insert_rib(
-                &mut routes,
-                pfx,
-                RouteProtocol::Ospf,
-                110,
-                30,
-                eth1_nh(spine_ip),
-                None,
-            );
+            add_ospf(&mut routes, pfx, 30, spine_ip);
         }
         VrfRib::from_routes_map(DEFAULT_VRF, routes)
     }
@@ -2648,57 +2572,38 @@ mod tests {
 
     #[test]
     fn shared_rib_cache_shares_identical_bgp_tables() {
-        let mut loc1 = BTreeMap::new();
-        let mut loc2 = BTreeMap::new();
-        let comms = BTreeSet::from(["65000:100".to_string(), "no-export".to_string()]);
-        for i in 0u8..8 {
-            let pfx = v4(10, 20, i, 0, 24);
-            loc1.insert(
-                pfx,
-                make_bgp(
-                    pfx,
-                    IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1)),
-                    true,
-                    100,
-                    vec![65001, 65002],
-                    10,
-                    comms.clone(),
-                    Ipv4Addr::new(192, 0, 2, 10),
-                    false,
-                ),
-            );
-            loc2.insert(
-                pfx,
-                make_bgp(
-                    pfx,
-                    IpAddr::V4(Ipv4Addr::new(198, 51, 100, 5)),
-                    true,
-                    100,
-                    vec![65001, 65002],
-                    10,
-                    comms.clone(),
-                    Ipv4Addr::new(192, 0, 2, 20),
-                    false,
-                ),
-            );
-        }
-
+        let comms = ["65000:100", "no-export"];
+        let mk_loc = |peer_octet, rid_octet| -> BTreeMap<IpPrefix, BgpRoute> {
+            (0u8..8)
+                .map(|i| {
+                    let pfx = v4(10, 20, i, 0, 24);
+                    let mut r = make_bgp(
+                        pfx,
+                        IpAddr::V4(Ipv4Addr::new(198, 51, 100, peer_octet)),
+                        &[65001, 65002],
+                        &comms,
+                        Ipv4Addr::new(192, 0, 2, rid_octet),
+                        false,
+                    );
+                    r.med = 10;
+                    (pfx, r)
+                })
+                .collect()
+        };
+        let loc1 = mk_loc(1, 10);
+        let loc2 = mk_loc(5, 20);
         let mut loc3 = loc1.clone();
         let extra = v4(203, 0, 113, 0, 24);
-        loc3.insert(
+        let mut extra_r = make_bgp(
             extra,
-            make_bgp(
-                extra,
-                IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1)),
-                true,
-                150,
-                vec![65001],
-                0,
-                BTreeSet::new(),
-                Ipv4Addr::new(192, 0, 2, 10),
-                false,
-            ),
+            IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1)),
+            &[65001],
+            &[],
+            Ipv4Addr::new(192, 0, 2, 10),
+            false,
         );
+        extra_r.local_preference = 150;
+        loc3.insert(extra, extra_r);
 
         let mut arena = RouteArena::new();
         let mut bgp1 = PackedBgpTable::from_bgp_loc_rib(&loc1, &mut arena);
@@ -2731,17 +2636,39 @@ mod tests {
                     make_bgp(
                         pfx,
                         IpAddr::V4(Ipv4Addr::new(198, 51, 100, peer_octet)),
-                        true,
-                        100,
-                        vec![65001],
-                        0,
-                        BTreeSet::from(["65000:200".to_string()]),
+                        &[65001],
+                        &["65000:200"],
                         Ipv4Addr::new(192, 0, 2, router_id_octet),
                         false,
                     ),
                 )
             })
             .collect()
+    }
+
+    fn assert_weak_cache_lifecycle<T, E>(
+        cache: &mut SharedRibCache,
+        mut make_pair: impl FnMut() -> (T, T, T),
+        mut intern: impl FnMut(&mut SharedRibCache, &mut T),
+        shared_arc: impl Fn(&T) -> &Arc<[E]>,
+        unique_count: impl Fn(&SharedRibCache) -> usize,
+    ) {
+        let (mut a, mut b, mut c) = make_pair();
+        intern(cache, &mut a);
+        intern(cache, &mut b);
+        assert!(Arc::ptr_eq(shared_arc(&a), shared_arc(&b)));
+        assert_eq!(unique_count(cache), 1);
+
+        drop(a);
+        assert_eq!(unique_count(cache), 1);
+        drop(b);
+        assert_eq!(unique_count(cache), 0);
+
+        intern(cache, &mut c);
+        assert_eq!(unique_count(cache), 1);
+        drop(c);
+        assert_eq!(unique_count(cache), 0);
+        cache.prune_dead();
     }
 
     #[test]
@@ -2765,50 +2692,37 @@ mod tests {
         let mut cache = SharedRibCache::new();
 
         // PackedVrfRib deduplication and release on drop.
-        let mut packed1 = PackedVrfRib::from_vrf_rib(&rib1, &mut arena);
-        let mut packed2 = PackedVrfRib::from_vrf_rib(&rib2, &mut arena);
-        cache.intern_rib(&mut packed1);
-        cache.intern_rib(&mut packed2);
-        assert!(Arc::ptr_eq(
-            packed1.shared_remote(),
-            packed2.shared_remote()
-        ));
-        assert_eq!(cache.unique_rib_count(), 1);
-
-        drop(packed1);
-        assert_eq!(cache.unique_rib_count(), 1);
-        drop(packed2);
-        assert_eq!(cache.unique_rib_count(), 0);
-
-        let mut packed3 = PackedVrfRib::from_vrf_rib(&rib1, &mut arena);
-        cache.intern_rib(&mut packed3);
-        assert_eq!(cache.unique_rib_count(), 1);
-        drop(packed3);
-        assert_eq!(cache.unique_rib_count(), 0);
-        cache.prune_dead();
+        assert_weak_cache_lifecycle(
+            &mut cache,
+            || {
+                (
+                    PackedVrfRib::from_vrf_rib(&rib1, &mut arena),
+                    PackedVrfRib::from_vrf_rib(&rib2, &mut arena),
+                    PackedVrfRib::from_vrf_rib(&rib1, &mut arena),
+                )
+            },
+            SharedRibCache::intern_rib,
+            PackedVrfRib::shared_remote,
+            SharedRibCache::unique_rib_count,
+        );
         assert!(cache.rib_buckets.is_empty());
 
         // PackedBgpTable deduplication and release on drop.
         let loc1 = build_test_bgp_loc_rib(1, 10);
         let loc2 = build_test_bgp_loc_rib(5, 20);
-        let mut bgp1 = PackedBgpTable::from_bgp_loc_rib(&loc1, &mut arena);
-        let mut bgp2 = PackedBgpTable::from_bgp_loc_rib(&loc2, &mut arena);
-        cache.intern_bgp(&mut bgp1);
-        cache.intern_bgp(&mut bgp2);
-        assert!(Arc::ptr_eq(bgp1.entries(), bgp2.entries()));
-        assert_eq!(cache.unique_bgp_count(), 1);
-
-        drop(bgp1);
-        assert_eq!(cache.unique_bgp_count(), 1);
-        drop(bgp2);
-        assert_eq!(cache.unique_bgp_count(), 0);
-
-        let mut bgp3 = PackedBgpTable::from_bgp_loc_rib(&loc1, &mut arena);
-        cache.intern_bgp(&mut bgp3);
-        assert_eq!(cache.unique_bgp_count(), 1);
-        drop(bgp3);
-        assert_eq!(cache.unique_bgp_count(), 0);
-        cache.prune_dead();
+        assert_weak_cache_lifecycle(
+            &mut cache,
+            || {
+                (
+                    PackedBgpTable::from_bgp_loc_rib(&loc1, &mut arena),
+                    PackedBgpTable::from_bgp_loc_rib(&loc2, &mut arena),
+                    PackedBgpTable::from_bgp_loc_rib(&loc1, &mut arena),
+                )
+            },
+            SharedRibCache::intern_bgp,
+            PackedBgpTable::entries,
+            SharedRibCache::unique_bgp_count,
+        );
         assert!(cache.bgp_buckets.is_empty());
         assert!(cache.rib_sample_index.is_empty());
         assert!(cache.bgp_sample_index.is_empty());
@@ -2816,34 +2730,16 @@ mod tests {
 
     fn build_sibling_leaf_rib(leaf: u8, leaf_count: u8, extra_remote: Option<IpPrefix>) -> VrfRib {
         let spine_ip = Ipv4Addr::new(198, 51, 100, leaf.wrapping_mul(2).wrapping_add(1));
-        let mut routes: BTreeMap<IpPrefix, Vec<RibRoute>> = BTreeMap::new();
+        let mut routes = BTreeMap::new();
         for (pfx, iface) in [
             (v4(10, 1, leaf, 0, 24), "Ethernet2"),
             (v4(192, 0, 2, leaf, 32), "Loopback0"),
             (v4(198, 51, 100, leaf.wrapping_mul(2), 31), "Ethernet1"),
         ] {
-            insert_rib(
-                &mut routes,
-                pfx,
-                RouteProtocol::Connected,
-                0,
-                0,
-                RibNextHop::Connected {
-                    interface: iface.to_string(),
-                },
-                None,
-            );
+            add_conn(&mut routes, pfx, iface);
         }
         for s in 0u8..10 {
-            insert_rib(
-                &mut routes,
-                v4(10, 2, leaf, s * 16, 28),
-                RouteProtocol::Static,
-                1,
-                0,
-                RibNextHop::Discard,
-                None,
-            );
+            add_discard(&mut routes, v4(10, 2, leaf, s * 16, 28));
         }
         for peer in (0..leaf_count).filter(|&p| p != leaf) {
             insert_rib(
@@ -2857,26 +2753,15 @@ mod tests {
             );
         }
         for r in 0u8..80 {
-            insert_rib(
+            add_ospf(
                 &mut routes,
                 v4(172, 16, r, 0, 24),
-                RouteProtocol::Ospf,
-                110,
                 20 + u32::from(r),
-                eth1_nh(spine_ip),
-                None,
+                spine_ip,
             );
         }
         if let Some(pfx) = extra_remote {
-            insert_rib(
-                &mut routes,
-                pfx,
-                RouteProtocol::Ospf,
-                110,
-                50,
-                eth1_nh(spine_ip),
-                None,
-            );
+            add_ospf(&mut routes, pfx, 50, spine_ip);
         }
         VrfRib::from_routes_map(DEFAULT_VRF, routes)
     }
@@ -2950,37 +2835,17 @@ mod tests {
                 } else {
                     spine_ip
                 };
+                let as_path: &[u32] = if is_self { &[] } else { &[65000, 65100] };
                 (
                     pfx,
-                    make_bgp(
-                        pfx,
-                        nh,
-                        !is_self,
-                        100,
-                        if is_self { vec![] } else { vec![65000, 65100] },
-                        0,
-                        BTreeSet::from(["65000:100".to_string()]),
-                        router_id,
-                        is_self,
-                    ),
+                    make_bgp(pfx, nh, as_path, &["65000:100"], router_id, is_self),
                 )
             })
             .collect();
         if let Some(pfx) = extra_remote {
-            loc.insert(
-                pfx,
-                make_bgp(
-                    pfx,
-                    spine_ip,
-                    true,
-                    100,
-                    vec![65000],
-                    5,
-                    BTreeSet::new(),
-                    router_id,
-                    false,
-                ),
-            );
+            let mut r = make_bgp(pfx, spine_ip, &[65000], &[], router_id, false);
+            r.med = 5;
+            loc.insert(pfx, r);
         }
         loc
     }

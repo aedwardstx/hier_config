@@ -793,43 +793,68 @@ impl OspfTable {
         )
     }
 
-    fn merge_candidate_into_occupied(
+    #[allow(clippy::too_many_arguments)]
+    fn merge_ranked_into_slot<P>(
         slot: &mut CompactOspfEntry,
         overflow: &mut Vec<Vec<OspfRouteEntry>>,
-        route: OspfRouteEntry,
+        kind: OspfRouteKind,
+        cost: u32,
+        forwarder_cost: u32,
+        payload: P,
+        is_dup_overflow: impl FnOnce(&[OspfRouteEntry], &P) -> bool,
+        is_dup_inline: impl FnOnce(CompactOspfEntry, &P) -> bool,
+        make_route: impl FnOnce(P) -> OspfRouteEntry,
     ) -> bool {
-        let cmp = (route.kind, route.cost)
+        let cmp = (kind, cost)
             .cmp(&(slot.kind(), slot.cost))
-            .then_with(|| route.forwarder_cost.cmp(&slot.forwarder_cost(overflow)));
+            .then_with(|| forwarder_cost.cmp(&slot.forwarder_cost(overflow)));
         match cmp {
             std::cmp::Ordering::Greater => false,
             std::cmp::Ordering::Less => {
-                Self::replace_slot_with_route(slot, overflow, route);
+                Self::replace_slot_with_route(slot, overflow, make_route(payload));
                 true
             }
             std::cmp::Ordering::Equal => {
                 if slot.is_overflow() {
                     let entries = &mut overflow[slot.overflow_idx()];
-                    if entries.contains(&route) {
+                    if is_dup_overflow(entries, &payload) {
                         return false;
                     }
-                    entries.push(route);
+                    entries.push(make_route(payload));
                     return true;
                 }
-                let same_meta = route.forwarder_cost == 0
-                    && slot.inline_area() == route.area
-                    && slot.nssa_type7() == route.nssa_type7
-                    && slot.locally_originated() == route.locally_originated;
-                if same_meta
-                    && let Some(nh_code) = encode_inline_next_hop(&route.next_hop)
-                    && slot.inline_nh() == nh_code
-                {
+                if is_dup_inline(*slot, &payload) {
                     return false;
                 }
-                Self::spill_and_push(slot, overflow, route);
+                Self::spill_and_push(slot, overflow, make_route(payload));
                 true
             }
         }
+    }
+
+    fn merge_candidate_into_occupied(
+        slot: &mut CompactOspfEntry,
+        overflow: &mut Vec<Vec<OspfRouteEntry>>,
+        route: OspfRouteEntry,
+    ) -> bool {
+        let (kind, cost, fc) = (route.kind, route.cost, route.forwarder_cost);
+        Self::merge_ranked_into_slot(
+            slot,
+            overflow,
+            kind,
+            cost,
+            fc,
+            route,
+            <[OspfRouteEntry]>::contains,
+            |s, r| {
+                r.forwarder_cost == 0
+                    && s.inline_area() == r.area
+                    && s.nssa_type7() == r.nssa_type7
+                    && s.locally_originated() == r.locally_originated
+                    && encode_inline_next_hop(&r.next_hop) == Some(s.inline_nh())
+            },
+            |r| r,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -844,7 +869,7 @@ impl OspfTable {
         nssa_type7: bool,
         adj_idx: u32,
     ) -> bool {
-        let make_route = || OspfRouteEntry {
+        let make_route = |()| OspfRouteEntry {
             area,
             cost,
             forwarder_cost,
@@ -852,6 +877,15 @@ impl OspfTable {
             kind,
             nssa_type7,
             locally_originated: false,
+        };
+        let same_adj = |existing_idx: u32| {
+            existing_idx == adj_idx || {
+                let (e, c) = (
+                    &in_edges[existing_idx as usize],
+                    &in_edges[adj_idx as usize],
+                );
+                e.peer_ip == c.peer_ip && e.egress_iface.as_ref() == c.egress_iface.as_ref()
+            }
         };
         self.upsert_slot(
             prefix_id,
@@ -870,60 +904,38 @@ impl OspfTable {
                         low_u16(adj_idx),
                     )
                 } else {
-                    Self::push_overflow_vec(overflow, vec![make_route()])
+                    Self::push_overflow_vec(overflow, vec![make_route(())])
                 }
             },
             |slot, overflow, ()| {
-                let cmp = (kind, cost)
-                    .cmp(&(slot.kind(), slot.cost))
-                    .then_with(|| forwarder_cost.cmp(&slot.forwarder_cost(overflow)));
-                match cmp {
-                    std::cmp::Ordering::Greater => false,
-                    std::cmp::Ordering::Less => {
-                        Self::replace_slot_with_route(slot, overflow, make_route());
-                        true
-                    }
-                    std::cmp::Ordering::Equal => {
-                        let cand_adj = &in_edges[adj_idx as usize];
-                        let same_adj = |existing_idx: u32| {
-                            existing_idx == adj_idx || {
-                                let existing_adj = &in_edges[existing_idx as usize];
-                                existing_adj.peer_ip == cand_adj.peer_ip
-                                    && existing_adj.egress_iface.as_ref()
-                                        == cand_adj.egress_iface.as_ref()
-                            }
-                        };
-                        if slot.is_overflow() {
-                            let entries = &mut overflow[slot.overflow_idx()];
-                            let already_present = entries.iter().any(|existing| {
-                                !existing.locally_originated
-                                    && existing.area == area
-                                    && existing.nssa_type7 == nssa_type7
-                                    && matches!(
-                                        existing.next_hop,
-                                        OspfNextHop::Adjacency(idx) if same_adj(idx)
-                                    )
-                            });
-                            if already_present {
-                                return false;
-                            }
-                            entries.push(make_route());
-                            return true;
-                        }
-                        let same_meta = !slot.locally_originated()
+                Self::merge_ranked_into_slot(
+                    slot,
+                    overflow,
+                    kind,
+                    cost,
+                    forwarder_cost,
+                    (),
+                    |entries, ()| {
+                        entries.iter().any(|existing| {
+                            !existing.locally_originated
+                                && existing.area == area
+                                && existing.nssa_type7 == nssa_type7
+                                && matches!(
+                                    existing.next_hop,
+                                    OspfNextHop::Adjacency(idx) if same_adj(idx)
+                                )
+                        })
+                    },
+                    |s, ()| {
+                        !s.locally_originated()
                             && forwarder_cost == 0
-                            && slot.inline_area() == area
-                            && slot.nssa_type7() == nssa_type7;
-                        if same_meta
-                            && slot.inline_nh() < NH_CONNECTED_BIT
-                            && same_adj(u32::from(slot.inline_nh()))
-                        {
-                            return false;
-                        }
-                        Self::spill_and_push(slot, overflow, make_route());
-                        true
-                    }
-                }
+                            && s.inline_area() == area
+                            && s.nssa_type7() == nssa_type7
+                            && s.inline_nh() < NH_CONNECTED_BIT
+                            && same_adj(u32::from(s.inline_nh()))
+                    },
+                    make_route,
+                )
             },
         )
     }
@@ -3075,6 +3087,17 @@ fn ospf_redistribute_policy_for_protocol(
     }
 }
 
+fn find_normal_area(
+    ospf: &OspfProcess,
+    adv: Option<&OspfAdvancedConfig>,
+    active_areas: &BTreeSet<u32>,
+) -> Option<u32> {
+    active_areas
+        .iter()
+        .copied()
+        .find(|&a| effective_area_type(ospf, adv, a) == OspfAreaType::Normal)
+}
+
 fn seed_redistributed_routes(
     config: &NeutralConfig,
     ospf: &OspfProcess,
@@ -3084,10 +3107,7 @@ fn seed_redistributed_routes(
     bucket: &mut Vec<PrefixedOspfRoute>,
 ) {
     let default_prefix = default_ipv4_prefix();
-    let normal_area = active_areas
-        .iter()
-        .copied()
-        .find(|&a| effective_area_type(ospf, adv, a) == OspfAreaType::Normal);
+    let normal_area = find_normal_area(ospf, adv, active_areas);
     let nssa_areas: Vec<u32> = active_areas
         .iter()
         .copied()
@@ -3382,11 +3402,7 @@ fn seed_default_information_originate(
     }
 
     let kind = OspfRouteKind::from_external_metric_type(def_cfg.metric_type);
-    let normal_area = active_areas
-        .iter()
-        .copied()
-        .find(|&a| effective_area_type(ospf, adv, a) == OspfAreaType::Normal);
-    if let Some(area) = normal_area {
+    if let Some(area) = find_normal_area(ospf, adv, active_areas) {
         bucket.push((
             default_prefix,
             OspfRouteEntry::local(area, kind, ctx.metric, false, OspfNextHop::Discard),
@@ -3514,15 +3530,7 @@ mod tests {
     }
 
     fn test_local_route(area: u32, kind: OspfRouteKind, cost: u32) -> OspfRouteEntry {
-        OspfRouteEntry {
-            area,
-            cost,
-            forwarder_cost: 0,
-            next_hop: OspfNextHop::Connected(0),
-            kind,
-            nssa_type7: false,
-            locally_originated: true,
-        }
+        OspfRouteEntry::local(area, kind, cost, false, OspfNextHop::Connected(0))
     }
 
     fn test_adj(
@@ -3563,26 +3571,14 @@ mod tests {
     }
 
     fn collect_view_rib_routes(view: &OspfVrfView<'_>) -> Vec<RibRoute> {
-        let adjs: Vec<(String, IpAddr)> = view
-            .adjacencies()
-            .map(|(iface, ip)| (iface.to_string(), ip))
-            .collect();
         let mut out = Vec::new();
         view.for_each_route(|prefix, protocol, metric, nh| {
-            let next_hop = match nh {
-                BorrowedOspfNextHop::Adjacency(idx) => RibNextHop::InterfaceAndIp {
-                    interface: adjs[idx].0.clone(),
-                    address: adjs[idx].1,
-                },
-                BorrowedOspfNextHop::Discard => RibNextHop::Discard,
-                BorrowedOspfNextHop::Other(other) => other.clone(),
-            };
             out.push(RibRoute {
                 prefix,
                 protocol,
                 admin_distance: OSPF_ADMIN_DISTANCE,
                 metric,
-                next_hop,
+                next_hop: nh.to_rib_next_hop(view.incoming_edges),
                 tag: None,
             });
         });
