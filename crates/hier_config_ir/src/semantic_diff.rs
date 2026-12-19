@@ -142,6 +142,13 @@ fn index_keyed_array<'a>(path: &str, arr: &'a [Value]) -> Option<BTreeMap<String
     Some(map)
 }
 
+fn union_keys<'a>(
+    a: impl IntoIterator<Item = &'a str>,
+    b: impl IntoIterator<Item = &'a str>,
+) -> BTreeSet<&'a str> {
+    a.into_iter().chain(b).collect()
+}
+
 fn diff_values(
     domain: &str,
     path: &str,
@@ -180,14 +187,7 @@ fn diff_values(
                 return;
             }
             if let (Value::Object(bm), Value::Object(am)) = (b, a) {
-                let mut keys: BTreeSet<&str> = BTreeSet::new();
-                for k in bm.keys() {
-                    keys.insert(k.as_str());
-                }
-                for k in am.keys() {
-                    keys.insert(k.as_str());
-                }
-                for k in keys {
+                for k in union_keys(bm.keys().map(String::as_str), am.keys().map(String::as_str)) {
                     let child_path = if path.is_empty() {
                         k.to_string()
                     } else {
@@ -199,14 +199,7 @@ fn diff_values(
                 && let (Some(bm), Some(am)) =
                     (index_keyed_array(path, ba), index_keyed_array(path, aa))
             {
-                let mut keys: BTreeSet<&str> = BTreeSet::new();
-                for k in bm.keys() {
-                    keys.insert(k.as_str());
-                }
-                for k in am.keys() {
-                    keys.insert(k.as_str());
-                }
-                for k in keys {
+                for k in union_keys(bm.keys().map(String::as_str), am.keys().map(String::as_str)) {
                     let child_path = format!("{path}[{k}]");
                     diff_values(
                         domain,
@@ -257,6 +250,17 @@ fn diff_opt_domain<T: Serialize + PartialEq>(
     include_secrets: bool,
     out: &mut Vec<SemanticDiffEntry>,
 ) {
+    diff_opt_domain_at(domain, domain, before, after, include_secrets, out);
+}
+
+fn diff_opt_domain_at<T: Serialize + PartialEq>(
+    domain: &str,
+    path: &str,
+    before: Option<&T>,
+    after: Option<&T>,
+    include_secrets: bool,
+    out: &mut Vec<SemanticDiffEntry>,
+) {
     if before == after {
         return;
     }
@@ -266,7 +270,7 @@ fn diff_opt_domain<T: Serialize + PartialEq>(
             after.map(|v| serde_json::to_value(v).unwrap_or(Value::Null)),
         )
     });
-    diff_values(domain, domain, bv.as_ref(), av.as_ref(), out);
+    diff_values(domain, path, bv.as_ref(), av.as_ref(), out);
 }
 
 fn is_empty_container(v: &Value) -> bool {
@@ -307,27 +311,18 @@ impl NeutralConfig {
             &mut entries,
         );
         if self.interfaces != target.interfaces {
-            let mut keys: BTreeSet<&str> = BTreeSet::new();
-            for k in self.interfaces.keys() {
-                keys.insert(k.as_str());
-            }
-            for k in target.interfaces.keys() {
-                keys.insert(k.as_str());
-            }
-            for k in keys {
-                let bi = self.interfaces.get(k);
-                let ai = target.interfaces.get(k);
-                if bi == ai {
-                    continue;
-                }
-                let path = format!("interfaces.{k}");
-                let (bv, av) = serialize_with_secrets(include_secrets, || {
-                    (
-                        bi.map(|v| serde_json::to_value(v).unwrap_or(Value::Null)),
-                        ai.map(|v| serde_json::to_value(v).unwrap_or(Value::Null)),
-                    )
-                });
-                diff_values("interfaces", &path, bv.as_ref(), av.as_ref(), &mut entries);
+            for k in union_keys(
+                self.interfaces.keys().map(String::as_str),
+                target.interfaces.keys().map(String::as_str),
+            ) {
+                diff_opt_domain_at(
+                    "interfaces",
+                    &format!("interfaces.{k}"),
+                    self.interfaces.get(k),
+                    target.interfaces.get(k),
+                    include_secrets,
+                    &mut entries,
+                );
             }
         }
         let mgmt_same = match (&self.management, &target.management) {
