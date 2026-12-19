@@ -1138,3 +1138,467 @@ async fn perf_regression_1500_device_ssr_and_load_dataset_within_budget() {
 
     let _ = std::fs::remove_dir_all(&repo_dir);
 }
+
+#[allow(clippy::too_many_lines)]
+fn synthetic_full_neutral_config() -> serde_json::Value {
+    serde_json::json!({
+        "system": {
+            "hostname": "core-pe-1",
+            "device_role": "router",
+            "ip_forwarding": true
+        },
+        "vrfs": {
+            "CUST-A": {
+                "rd": "65001:100",
+                "import_route_targets": ["65001:100"],
+                "export_route_targets": ["65001:100"]
+            }
+        },
+        "interfaces": {
+            "Loopback0": { "enabled": true, "l3": { "ipv4_addresses": ["10.255.0.1/32"] } },
+            "Ethernet1": { "enabled": true, "l3": { "vrf": "CUST-A", "ipv4_addresses": ["10.1.0.1/30"] } }
+        },
+        "routing": {
+            "ospfv3_processes": [{ "process_id": "1", "vrf": "default", "router_id": "10.255.0.1", "address_family": "ipv6" }],
+            "eigrp_processes": [{ "asn": 100, "vrf": "default", "router_id": "10.255.0.1", "wide_metrics": true }],
+            "rip_processes": [{ "vrf": "default", "version": 2, "admin_distance": 120 }],
+            "bfd_profiles": {
+                "FAST_BFD": {
+                    "name": "FAST_BFD",
+                    "timers": { "desired_min_tx_ms": 50, "required_min_rx_ms": 50, "detect_multiplier": 3, "echo_mode": true },
+                    "authentication_key": "<REDACTED>"
+                }
+            },
+            "track_objects": {
+                "10": {
+                    "id": 10,
+                    "kind": { "type": "interface_line_protocol", "interface": "Ethernet1" },
+                    "default_up": true
+                }
+            },
+            "multicast": {
+                "vrfs": {
+                    "default": {
+                        "enabled": true,
+                        "ssm_enabled": true,
+                        "rp_config": { "static_rps": [{ "address": "10.255.0.254" }] }
+                    }
+                },
+                "interfaces": {
+                    "Ethernet1": { "pim_mode": "sparse", "bfd_enabled": true, "igmp_enabled": true, "igmp_version": 3 }
+                },
+                "mpls": { "mldp_enabled": true, "bier_domains": { "0": { "sub_domain_id": 0 } } }
+            },
+            "future_routing_ext": { "custom_flag": "routing_catchall_marker" }
+        },
+        "switching": {
+            "vlans": { "100": { "name": "PROD", "state": "active" } },
+            "transparent_bridges": [{
+                "name": "BR-INLINE-1",
+                "ingress_iface": "Ethernet1",
+                "egress_iface": "Ethernet2",
+                "inline_acl": "FILTER-IN",
+                "vlan_filter": [100, 200],
+                "rewrite_dscp": 46,
+                "fail_open": true
+            }],
+            "future_switching_ext": { "marker": "switching_catchall_marker" }
+        },
+        "security": {
+            "nat_pools": {
+                "INET_POOL": { "name": "INET_POOL", "start_ip": "198.51.100.10", "end_ip": "198.51.100.20", "prefix_len": 24 }
+            },
+            "nat_rules": [{
+                "name": "SNAT-OUT",
+                "direction": "source",
+                "kind": "dynamic",
+                "pool_name": "INET_POOL",
+                "overload": true
+            }],
+            "application_groups": {
+                "WEB_APPS": { "name": "WEB_APPS", "members": ["http", "https", "quic"] }
+            },
+            "zone_policies": [{
+                "name": "ALLOW-WEB",
+                "src_zones": ["trust"],
+                "dst_zones": ["untrust"],
+                "applications": ["WEB_APPS"],
+                "webfilter_profile": "CORP-WF",
+                "action": "permit",
+                "enabled": true
+            }],
+            "webfilter_profiles": {
+                "CORP-WF": { "name": "CORP-WF", "url_filter_id": 42, "entries": [{ "url": "*.example.com", "action": "allow" }] }
+            },
+            "firewall_sessions": { "enabled": true, "match_return_flows": true, "pre_nat_zone_policy": false },
+            "future_security_ext": { "marker": "security_catchall_marker" }
+        },
+        "overlays": {
+            "vxlan_vnis": {
+                "10100": {
+                    "vni": 10100,
+                    "is_l3": false,
+                    "vlan": 100,
+                    "vrf": "CUST-A",
+                    "source_interface": "Loopback0",
+                    "multicast_group": "239.1.1.100",
+                    "flood_vteps": ["10.255.0.2"]
+                }
+            },
+            "local_evpn_type2_routes": [{
+                "vni": 10100,
+                "mac": "00:11:22:33:44:55",
+                "ip": "10.100.0.10",
+                "vtep_ip": "10.255.0.1"
+            }],
+            "mpls": {
+                "srgb": { "start": 16000, "end": 23999 },
+                "srlb": { "start": 15000, "end": 15999 },
+                "ldp": { "enabled": true, "router_id": "10.255.0.1", "interfaces": ["Ethernet1"] },
+                "rsvp_tunnels": [{ "name": "TUN-CORE-1", "destination": "10.255.0.9", "source_interface": "Loopback0", "bandwidth_kbps": 100_000, "cspf": true, "fast_reroute": true, "enabled": true }],
+                "sr_policies": [{ "name": "SR-LOW-LAT", "color": 100, "endpoint": "10.255.0.9", "binding_sid": 24001 }]
+            },
+            "srv6": {
+                "enabled": true,
+                "encap_source_address": "fc00:0:1::1",
+                "locators": { "MAIN": { "name": "MAIN", "prefix": "fc00:0:1::/48", "algorithm": 0, "psp_usd": true } },
+                "static_sids": [{ "sid": "fc00:0:1:e001::", "behavior": "end_dt4", "vrf": "CUST-A" }],
+                "te_policies": [{ "name": "SRV6-TE-1", "color": 200, "endpoint": "fc00:0:9::1", "locator": "MAIN" }]
+            },
+            "sdwan_overlay": {
+                "site_id": 101,
+                "system_ip": "10.255.0.1",
+                "topology_mode": "full_mesh",
+                "path_policies": [{ "name": "VOICE-SLA", "sla_class": "LOW_JITTER", "match_dscp": 46, "preferred_colors": ["mpls"] }]
+            },
+            "pbr_policies": {
+                "PBR-BRANCH": {
+                    "name": "PBR-BRANCH",
+                    "entries": [{ "sequence": 10, "match_acl": "BRANCH-TRAFFIC", "set_next_hop": "10.1.0.2", "set_next_vrf": "CUST-A" }]
+                }
+            },
+            "future_overlays_ext": { "marker": "overlays_catchall_marker" }
+        },
+        "services": {
+            "lb_pools": {
+                "APP_POOL": {
+                    "name": "APP_POOL",
+                    "algorithm": "round_robin",
+                    "health_monitor": "https-200",
+                    "members": [{ "address": "10.10.1.10", "port": 8443, "weight": 1, "enabled": true, "track_id": 10 }]
+                }
+            },
+            "virtual_servers": {
+                "VIP_APP": {
+                    "name": "VIP_APP",
+                    "vrf": "CUST-A",
+                    "vip": "198.51.100.50",
+                    "vip_port": 443,
+                    "protocol": 6,
+                    "pool_name": "APP_POOL",
+                    "enabled": true
+                }
+            },
+            "qos_class_maps": {
+                "CM-VOICE": {
+                    "name": "CM-VOICE",
+                    "match_mode": "match_any",
+                    "clauses": [{ "negated": false, "criterion": { "type": "dscp", "values": [46] } }]
+                }
+            },
+            "qos_policy_maps": {
+                "PM-EGRESS": {
+                    "name": "PM-EGRESS",
+                    "classes": [{ "class_name": "CM-VOICE", "priority": true, "priority_kbps": 10000, "set_dscp": 46 }]
+                }
+            },
+            "nac_global_enabled": true,
+            "nac_user_roles": {
+                "CORP_EMP": { "name": "CORP_EMP", "vlan_id": 100, "policy": "ALLOW-CORP", "reauth_period_secs": 3600 }
+            },
+            "future_services_ext": { "marker": "services_catchall_marker" }
+        },
+        "management": {
+            "identity": { "domain_name": "corp.example", "timezone": "UTC", "motd_banner": "Authorized Only" },
+            "time_and_naming": {
+                "ntp_servers": [{ "address": "10.0.0.123", "source_iface": "Loopback0", "prefer": true }],
+                "ntp_source_iface": "Loopback0",
+                "dns_servers": [{ "address": "10.0.0.53" }]
+            },
+            "aaa": {
+                "local_users": { "netops": { "username": "netops", "role": "network-admin", "privilege": 15, "secret": "<REDACTED>" } },
+                "server_groups": { "ISE_TACACS": { "name": "ISE_TACACS", "protocol": "tacacs_plus", "source_iface": "Loopback0", "servers": [{ "address": "10.0.0.49" }] } }
+            },
+            "access": {
+                "ssh": { "enabled": true, "version": 2, "source_iface": "Loopback0" },
+                "apis": [{ "kind": "restconf", "enabled": true, "port": 443 }],
+                "vty_lines": [{ "name": "0 4", "transport_input": ["ssh"], "acl_in_v4": "MGMT-VTY" }]
+            },
+            "observability": {
+                "syslog_hosts": [{ "host": "10.0.0.514", "transport": "udp", "port": 514, "source_iface": "Loopback0" }],
+                "snmp": { "contact": "noc@corp.example", "v3_enabled": true, "communities": [{ "access": "ro", "acl": "SNMP-ACL" }] },
+                "flow_exporters": [{ "name": "SFLOW-1", "protocol": "sflow", "destination": "10.0.0.205", "port": 6343, "sampling_rate": 1000, "source_iface": "Loopback0" }],
+                "telemetry_subscriptions": [{ "name": "GNMI-IFACES", "sample_interval_ms": 10000 }]
+            },
+            "copp": { "service_policy_in": "PM-EGRESS", "host_protect_acl_v4": "COPP-V4" },
+            "pki": { "trustpoints": [{ "name": "CORP-CA" }], "ssl_profiles": [{ "name": "TLS-13" }] },
+            "future_mgmt_ext": { "marker": "mgmt_catchall_marker" }
+        },
+        "dormant_structures": [
+            { "kind": "ipv4_acl", "name": "UNUSED-LEGACY-ACL" },
+            { "kind": "bfd_profile", "name": "FAST_BFD" }
+        ],
+        "secrets": {
+            "bgp.neighbor.10.1.0.2.md5": "SUPER_SECRET_NEVER_LEAK_12345",
+            "snmp.community.ro": "TOP_SECRET_COMMUNITY_99999"
+        }
+    })
+}
+
+fn render_synthetic_domain(domain: &str) -> String {
+    use hier_config_server::{
+        DatasetKind, DeviceModelResponse, LazySnapshotStatsDto, Principal, SnapshotSummary,
+    };
+    use hier_config_ui::{StudioPageData, render_studio_html};
+
+    let snap = SnapshotSummary {
+        id: "synthetic:full_neutral".to_string(),
+        kind: DatasetKind::DeclarativeScenario,
+        name: "full_neutral".to_string(),
+        description: None,
+        devices: vec!["core-pe-1".to_string()],
+        host_count: 0,
+        load_duration_ms: 1,
+        preset_queries: Vec::new(),
+        stats: LazySnapshotStatsDto {
+            total_devices: 1,
+            hydrated_devices: 1,
+            tier0_queries: 0,
+            tier1_queries: 0,
+            tier2_queries: 0,
+            tier3_queries: 0,
+        },
+        revision: 1,
+    };
+    let dm = DeviceModelResponse {
+        snapshot_id: "synthetic:full_neutral".to_string(),
+        device: "core-pe-1".to_string(),
+        epistemic_verdict: "proven".to_string(),
+        neutral: synthetic_full_neutral_config(),
+        vendor_ext: None,
+        residual_lines: Vec::new(),
+        source_cli_lines: vec!["hostname core-pe-1".to_string()],
+        unknowns: serde_json::json!([]),
+        revision: 1,
+    };
+    let data = StudioPageData {
+        principal: Principal::local_default(false),
+        read_only: false,
+        diag_enabled: false,
+        diag_count: 0,
+        diag_log_path: None,
+        query: StudioQuery {
+            snapshot: Some("synthetic:full_neutral".to_string()),
+            tab: Some("explorer".to_string()),
+            device: Some("core-pe-1".to_string()),
+            domain: Some(domain.to_string()),
+            ..StudioQuery::default()
+        },
+        snapshots: vec![snap.clone()],
+        catalog: Vec::new(),
+        active_snapshot: Some(snap),
+        device_model: Some(dm),
+        translation: None,
+        question_result: None,
+        graph: None,
+        trace_summary: None,
+        stage_result: None,
+        fleet_health: None,
+        assertions: Vec::new(),
+        banner: None,
+    };
+    render_studio_html(data)
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn ssr_covers_all_neutral_config_domains_dormant_secrets_and_zero_drop_catchall() {
+    // 1. Routing: multicast, ospfv3, eigrp, rip, bfd_profiles, track_objects + dormant + catch-all
+    let routing_html = render_synthetic_domain("routing");
+    assert_contains_all(
+        &routing_html,
+        &[
+            "data-testid=\"routing-bfd-profiles\"",
+            "FAST_BFD",
+            "data-testid=\"routing-track-objects\"",
+            "data-testid=\"routing-multicast\"",
+            "data-testid=\"routing-ospfv3\"",
+            "data-testid=\"routing-eigrp\"",
+            "data-testid=\"routing-rip\"",
+            "routing_catchall_marker",
+            "data-testid=\"dormant-structures-section\"",
+            "UNUSED-LEGACY-ACL",
+            "data-drill-kind=\"bfd_profile\"",
+        ],
+    );
+
+    // 2. Switching: transparent_bridges + catch-all
+    let switching_html = render_synthetic_domain("switching");
+    assert_contains_all(
+        &switching_html,
+        &[
+            "data-testid=\"switching-transparent-bridges\"",
+            "BR-INLINE-1",
+            "switching_catchall_marker",
+        ],
+    );
+
+    // 3. Security: nat_pools, application_groups, webfilter_profiles, firewall_sessions + catch-all
+    let security_html = render_synthetic_domain("security");
+    assert_contains_all(
+        &security_html,
+        &[
+            "data-testid=\"security-nat-pools\"",
+            "INET_POOL",
+            "data-testid=\"security-application-groups\"",
+            "WEB_APPS",
+            "data-testid=\"security-webfilter-profiles\"",
+            "CORP-WF",
+            "data-testid=\"security-firewall-sessions\"",
+            "security_catchall_marker",
+        ],
+    );
+
+    // 4. Overlays: vxlan_vnis, local_evpn_type2_routes, mpls, srv6, sdwan_overlay, pbr_policies + catch-all
+    let overlays_html = render_synthetic_domain("overlays");
+    assert_contains_all(
+        &overlays_html,
+        &[
+            "data-testid=\"overlays-vxlan-vnis\"",
+            "10100",
+            "data-testid=\"overlays-evpn-type2\"",
+            "00:11:22:33:44:55",
+            "data-testid=\"overlays-mpls\"",
+            "TUN-CORE-1",
+            "SR-LOW-LAT",
+            "data-testid=\"overlays-srv6\"",
+            "fc00:0:1::/48",
+            "SRV6-TE-1",
+            "data-testid=\"overlays-sdwan\"",
+            "VOICE-SLA",
+            "data-testid=\"overlays-pbr-policies\"",
+            "PBR-BRANCH",
+            "overlays_catchall_marker",
+        ],
+    );
+
+    // 5. Services: virtual_servers, lb_pools, qos_policy_maps, qos_class_maps, nac + catch-all
+    let services_html = render_synthetic_domain("services");
+    assert_contains_all(
+        &services_html,
+        &[
+            "data-testid=\"services-virtual-servers\"",
+            "VIP_APP",
+            "data-testid=\"services-lb-pools\"",
+            "APP_POOL",
+            "data-testid=\"services-qos-policy-maps\"",
+            "PM-EGRESS",
+            "data-testid=\"services-qos-class-maps\"",
+            "CM-VOICE",
+            "data-testid=\"services-nac\"",
+            "NAC Global: Enabled",
+            "CORP_EMP",
+            "services_catchall_marker",
+        ],
+    );
+
+    // 6. Management: identity, time_and_naming, aaa, access, observability, copp, pki, secrets + catch-all
+    let mgmt_html = render_synthetic_domain("management");
+    assert_contains_all(
+        &mgmt_html,
+        &[
+            "data-testid=\"mgmt-identity\"",
+            "corp.example",
+            "data-testid=\"mgmt-time-naming\"",
+            "10.0.0.123",
+            "data-testid=\"mgmt-aaa\"",
+            "ISE_TACACS",
+            "data-testid=\"mgmt-access\"",
+            "restconf",
+            "data-testid=\"mgmt-observability\"",
+            "SFLOW-1",
+            "GNMI-IFACES",
+            "data-testid=\"mgmt-copp\"",
+            "COPP-V4",
+            "data-testid=\"mgmt-pki\"",
+            "CORP-CA",
+            "data-testid=\"secrets-inventory\"",
+            "bgp.neighbor.10.1.0.2.md5",
+            "snmp.community.ro",
+            "🔒 REDACTED",
+            "mgmt_catchall_marker",
+        ],
+    );
+    // Secrets Inventory SSR HTML MUST NEVER expose raw secret values!
+    let host_start = mgmt_html
+        .find("data-testid=\"secrets-inventory\"")
+        .expect("secrets-inventory rendered");
+    let host_end = mgmt_html
+        .find("id=\"explorer-raw-json-details\"")
+        .expect("raw json details");
+    let secrets_slice = &mgmt_html[host_start..host_end];
+    assert_contains_none(
+        secrets_slice,
+        &[
+            "SUPER_SECRET_NEVER_LEAK_12345",
+            "TOP_SECRET_COMMUNITY_99999",
+        ],
+    );
+
+    // 7. Embedded JS exposes all newly clickable drill-downs + zero-double-scale SVG fix
+    assert_contains_all(
+        &mgmt_html,
+        &[
+            "kind === 'lb_pool'",
+            "kind === 'nat_pool'",
+            "kind === 'app_group'",
+            "kind === 'bfd_profile'",
+            "kind === 'track_object'",
+            "kind === 'vxlan_vni'",
+            "kind === 'pbr_policy'",
+            "kind === 'qos_class_map'",
+            "kind === 'qos_policy_map'",
+            "renderRemainingKeysHtml",
+            "renderDormantStructuresHtml",
+            "renderSecretsInventoryHtml",
+            "max-width: none; max-height: none;",
+            "svg.setAttribute('viewBox'",
+        ],
+    );
+}
+
+#[test]
+fn studio_js_passes_node_syntax_check() {
+    let Ok(output) = std::process::Command::new("node").arg("--version").output() else {
+        return;
+    };
+    if !output.status.success() {
+        return;
+    }
+    let tmp = std::env::temp_dir().join(format!(
+        "hier_config_studio_syntax_{}.js",
+        std::process::id()
+    ));
+    std::fs::write(&tmp, hier_config_ui::assets::STUDIO_JS).expect("write temp JS");
+    let check = std::process::Command::new("node")
+        .arg("--check")
+        .arg(&tmp)
+        .output()
+        .expect("run node --check");
+    let _ = std::fs::remove_file(&tmp);
+    assert!(
+        check.status.success(),
+        "STUDIO_JS failed `node --check`: {}",
+        String::from_utf8_lossy(&check.stderr)
+    );
+}

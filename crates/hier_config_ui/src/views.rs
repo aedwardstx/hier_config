@@ -1586,11 +1586,723 @@ fn render_cli_line_view(idx: usize, line: &str) -> impl IntoView + use<> {
     }
 }
 
-fn domain_item_count(neutral: &serde_json::Value, slug: &str) -> usize {
-    let Some(val) = neutral.get(slug) else {
-        return 0;
+fn is_empty_json_val(v: &serde_json::Value) -> bool {
+    match v {
+        serde_json::Value::Null => true,
+        serde_json::Value::String(s) => s.is_empty(),
+        serde_json::Value::Array(a) => a.is_empty(),
+        serde_json::Value::Object(m) => m.is_empty(),
+        _ => false,
+    }
+}
+
+fn drill_chip_html(kind: &str, name: &str, label: &str, extra_cls: &str, dev: &str) -> String {
+    let cls = if extra_cls.is_empty() {
+        "drill-chip mono".to_string()
+    } else {
+        format!("drill-chip mono {extra_cls}")
     };
-    match val {
+    let dev_attr = if dev.is_empty() {
+        String::new()
+    } else {
+        format!(" data-drill-device=\"{}\"", escape_html(dev))
+    };
+    format!(
+        "<button type=\"button\" class=\"{cls}\" data-drill-kind=\"{}\" data-drill-name=\"{}\"{dev_attr}>{}</button>",
+        escape_html(kind),
+        escape_html(name),
+        escape_html(label),
+    )
+}
+
+fn map_structure_kind_to_drill(kind: &str) -> &str {
+    match kind {
+        "network_object_group" | "service_object_group" => "object_group",
+        "as_path_access_list" => "as_path_list",
+        "firewall_policy" => "zone_policy",
+        other => other,
+    }
+}
+
+fn infer_secret_category(key: &str) -> &'static str {
+    let k = key.to_ascii_lowercase();
+    if k.contains("bgp") {
+        "BGP"
+    } else if k.contains("ospf")
+        || k.contains("isis")
+        || k.contains("bfd")
+        || k.contains("eigrp")
+        || k.contains("rip")
+    {
+        "Routing"
+    } else if k.contains("snmp") {
+        "SNMP"
+    } else if k.contains("tacacs")
+        || k.contains("radius")
+        || k.contains("aaa")
+        || k.contains("user")
+        || k.contains("enable")
+    {
+        "AAA"
+    } else if k.contains("ntp") {
+        "NTP"
+    } else if k.contains("pki") || k.contains("tls") || k.contains("ssl") || k.contains("cert") {
+        "PKI"
+    } else if k.contains("ipsec") || k.contains("ike") || k.contains("vpn") {
+        "VPN / Crypto"
+    } else {
+        "Secret"
+    }
+}
+
+fn render_ssr_table(headers: &[&str], rows_html: &str) -> String {
+    use std::fmt::Write as _;
+    let mut out =
+        String::from("<div class=\"table-wrap\" style=\"max-height:260px;\"><table><thead><tr>");
+    for h in headers {
+        let _ = write!(out, "<th>{}</th>", escape_html(h));
+    }
+    let _ = write!(out, "</tr></thead><tbody>{rows_html}</tbody></table></div>");
+    out
+}
+
+fn render_ssr_card(title: &str, badge_html: &str, body_html: &str, testid: Option<&str>) -> String {
+    let tid = testid.map_or_else(String::new, |t| {
+        format!(" data-testid=\"{}\"", escape_html(t))
+    });
+    format!(
+        "<div class=\"nm-card\"{tid}><div class=\"nm-card-title\"><span>{}</span>{badge_html}</div>{body_html}</div>",
+        escape_html(title)
+    )
+}
+
+fn render_dormant_structures_ssr(neutral: &serde_json::Value, dev: &str) -> String {
+    use std::fmt::Write as _;
+    let Some(items) = neutral
+        .get("dormant_structures")
+        .and_then(serde_json::Value::as_array)
+        .filter(|a| !a.is_empty())
+    else {
+        return String::new();
+    };
+    let mut rows = String::new();
+    for item in items {
+        let kind = item
+            .get("kind")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("unknown");
+        let name = item
+            .get("name")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("");
+        let dkind = map_structure_kind_to_drill(kind);
+        let _ = write!(
+            rows,
+            "<tr class=\"drill-row\" data-drill-kind=\"{}\" data-drill-name=\"{}\" data-drill-device=\"{}\"><td><span class=\"pill pill-warn mono\">{}</span></td><td class=\"mono\"><strong>{}</strong></td><td>{}</td></tr>",
+            escape_html(dkind),
+            escape_html(name),
+            escape_html(dev),
+            escape_html(&humanize_key(kind)),
+            escape_html(name),
+            drill_chip_html(dkind, name, "Inspect ↗", "", dev),
+        );
+    }
+    render_ssr_card(
+        "Dormant / Unused Structures",
+        &format!(
+            "<span class=\"pill pill-warn mono\">{} unused</span>",
+            items.len()
+        ),
+        &render_ssr_table(&["Kind", "Structure Name", "Action"], &rows),
+        Some("dormant-structures-section"),
+    )
+}
+
+fn render_secrets_inventory_ssr(neutral: &serde_json::Value) -> String {
+    use std::fmt::Write as _;
+    let Some(secrets) = neutral
+        .get("secrets")
+        .and_then(serde_json::Value::as_object)
+        .filter(|m| !m.is_empty())
+    else {
+        return String::new();
+    };
+    let mut keys: Vec<&String> = secrets.keys().collect();
+    keys.sort();
+    let mut rows = String::new();
+    for k in &keys {
+        let _ = write!(
+            rows,
+            "<tr><td class=\"mono\"><strong>{}</strong></td><td><span class=\"pill mono\">{}</span></td><td><span class=\"secret-badge\">🔒 REDACTED</span></td></tr>",
+            escape_html(k),
+            infer_secret_category(k),
+        );
+    }
+    render_ssr_card(
+        "Secrets Inventory",
+        &format!(
+            "<span class=\"secret-badge\">{} 🔒 REDACTED</span>",
+            keys.len()
+        ),
+        &render_ssr_table(&["Secret Key", "Category", "Value"], &rows),
+        Some("secrets-inventory"),
+    )
+}
+
+fn render_remaining_keys_ssr(
+    map: &serde_json::Map<String, serde_json::Value>,
+    handled: &[&str],
+) -> String {
+    let mut out = String::new();
+    for (k, v) in map {
+        if handled.contains(&k.as_str()) || is_empty_json_val(v) {
+            continue;
+        }
+        out.push_str(&render_ssr_card(
+            &humanize_key(k),
+            "",
+            &render_structured_value(v, 0),
+            None,
+        ));
+    }
+    out
+}
+
+#[allow(clippy::too_many_lines)]
+fn render_neutral_domain_ssr(neutral: &serde_json::Value, domain: &str, dev: &str) -> String {
+    use std::fmt::Write as _;
+    let data = neutral.get(domain);
+    let Some(map) = data.and_then(serde_json::Value::as_object) else {
+        if domain == "management" {
+            return render_secrets_inventory_ssr(neutral);
+        }
+        return data.map_or_else(String::new, |v| render_structured_value(v, 0));
+    };
+
+    match domain {
+        "system" => {
+            let mut out = render_ssr_card(
+                "System Identity",
+                "<span class=\"pill pill-accent\">Ring 1</span>",
+                &render_structured_value(&serde_json::Value::Object(map.clone()), 0),
+                None,
+            );
+            out.push_str(&render_secrets_inventory_ssr(neutral));
+            if let Some(custom) = neutral.get("custom").filter(|v| !is_empty_json_val(v)) {
+                out.push_str(&render_ssr_card(
+                    "Custom Metadata",
+                    "<span class=\"pill mono\">custom</span>",
+                    &render_structured_value(custom, 0),
+                    None,
+                ));
+            }
+            out
+        }
+        "routing" => {
+            let mut out = String::new();
+            for (key, title, badge, tid) in [
+                (
+                    "bgp_processes",
+                    "BGP Processes",
+                    "<span class=\"pill pill-accent\">BGP</span>",
+                    None,
+                ),
+                (
+                    "ospf_processes",
+                    "OSPF Processes",
+                    "<span class=\"pill pill-ok\">OSPF</span>",
+                    None,
+                ),
+                (
+                    "ospfv3_processes",
+                    "OSPFv3 Processes",
+                    "<span class=\"pill pill-ok\">OSPFv3</span>",
+                    Some("routing-ospfv3"),
+                ),
+                (
+                    "isis_processes",
+                    "IS-IS Processes",
+                    "<span class=\"pill pill-purple\">IS-IS</span>",
+                    None,
+                ),
+                (
+                    "eigrp_processes",
+                    "EIGRP Processes",
+                    "<span class=\"pill pill-accent\">EIGRP</span>",
+                    Some("routing-eigrp"),
+                ),
+                (
+                    "rip_processes",
+                    "RIP Processes",
+                    "<span class=\"pill pill-warn\">RIP</span>",
+                    Some("routing-rip"),
+                ),
+                ("static_routes", "Static Routes", "", None),
+            ] {
+                if let Some(val) = map.get(key).filter(|v| !is_empty_json_val(v)) {
+                    out.push_str(&render_ssr_card(
+                        title,
+                        badge,
+                        &render_structured_value(val, 0),
+                        tid,
+                    ));
+                }
+            }
+            if let Some(bfds) = map
+                .get("bfd_profiles")
+                .and_then(serde_json::Value::as_object)
+                .filter(|m| !m.is_empty())
+            {
+                let mut rows = String::new();
+                for (name, prof) in bfds {
+                    let t = prof.get("timers");
+                    let tx = t
+                        .and_then(|x| x.get("desired_min_tx_ms"))
+                        .and_then(serde_json::Value::as_u64)
+                        .map_or_else(|| "—".to_string(), |n| n.to_string());
+                    let rx = t
+                        .and_then(|x| x.get("required_min_rx_ms"))
+                        .and_then(serde_json::Value::as_u64)
+                        .map_or_else(|| "—".to_string(), |n| n.to_string());
+                    let mult = t
+                        .and_then(|x| x.get("detect_multiplier"))
+                        .and_then(serde_json::Value::as_u64)
+                        .map_or_else(|| "—".to_string(), |n| n.to_string());
+                    let auth = if prof.get("authentication_key").is_some_and(|v| !v.is_null()) {
+                        "<span class=\"secret-badge\">🔒 REDACTED</span>"
+                    } else {
+                        "<span class=\"muted\">—</span>"
+                    };
+                    let _ = write!(
+                        rows,
+                        "<tr class=\"drill-row\" data-drill-kind=\"bfd_profile\" data-drill-name=\"{}\" data-drill-device=\"{}\"><td class=\"mono\"><strong>{}</strong></td><td class=\"mono\">{tx}</td><td class=\"mono\">{rx}</td><td class=\"mono\">{mult}</td><td>{auth}</td></tr>",
+                        escape_html(name),
+                        escape_html(dev),
+                        escape_html(name),
+                    );
+                }
+                out.push_str(&render_ssr_card(
+                    "BFD Profiles",
+                    &format!(
+                        "<span class=\"pill pill-accent mono\">{}</span>",
+                        bfds.len()
+                    ),
+                    &render_ssr_table(
+                        &[
+                            "Profile",
+                            "Min TX (ms)",
+                            "Min RX (ms)",
+                            "Multiplier",
+                            "Auth",
+                        ],
+                        &rows,
+                    ),
+                    Some("routing-bfd-profiles"),
+                ));
+            }
+            if let Some(tracks) = map
+                .get("track_objects")
+                .and_then(serde_json::Value::as_object)
+                .filter(|m| !m.is_empty())
+            {
+                let mut rows = String::new();
+                for (id, obj) in tracks {
+                    let kind_html = obj.get("kind").map_or_else(
+                        || "<span class=\"muted\">—</span>".to_string(),
+                        |k| render_structured_value(k, 0),
+                    );
+                    let _ = write!(
+                        rows,
+                        "<tr class=\"drill-row\" data-drill-kind=\"track_object\" data-drill-name=\"{}\" data-drill-device=\"{}\"><td class=\"mono\"><strong>{}</strong></td><td>{kind_html}</td></tr>",
+                        escape_html(id),
+                        escape_html(dev),
+                        escape_html(id),
+                    );
+                }
+                out.push_str(&render_ssr_card(
+                    "Track Objects (IP SLA / Object Tracking)",
+                    &format!(
+                        "<span class=\"pill pill-accent mono\">{}</span>",
+                        tracks.len()
+                    ),
+                    &render_ssr_table(&["Track ID", "Kind / Target"], &rows),
+                    Some("routing-track-objects"),
+                ));
+            }
+            if let Some(mc) = map.get("multicast").filter(|v| !is_empty_json_val(v)) {
+                out.push_str(&render_ssr_card(
+                    "Multicast (PIM / IGMP / MSDP / MVPN / BIER)",
+                    "<span class=\"pill pill-purple\">Multicast</span>",
+                    &render_structured_value(mc, 0),
+                    Some("routing-multicast"),
+                ));
+            }
+            out.push_str(&render_remaining_keys_ssr(
+                map,
+                &[
+                    "bgp_processes",
+                    "ospf_processes",
+                    "ospfv3_processes",
+                    "isis_processes",
+                    "eigrp_processes",
+                    "rip_processes",
+                    "static_routes",
+                    "bfd_profiles",
+                    "track_objects",
+                    "multicast",
+                ],
+            ));
+            out
+        }
+        "switching" => {
+            let mut out = String::new();
+            for (key, title, badge, tid) in [
+                (
+                    "vlans",
+                    "VLANs",
+                    "<span class=\"pill pill-accent\">VLANs</span>",
+                    None,
+                ),
+                (
+                    "stp",
+                    "Spanning Tree (STP)",
+                    "<span class=\"pill pill-warn\">STP</span>",
+                    None,
+                ),
+                (
+                    "mlag",
+                    "MLAG / vPC",
+                    "<span class=\"pill pill-accent\">MLAG</span>",
+                    None,
+                ),
+                (
+                    "transparent_bridges",
+                    "Transparent Bridges",
+                    "<span class=\"pill pill-purple\">Bridges</span>",
+                    Some("switching-transparent-bridges"),
+                ),
+            ] {
+                if let Some(val) = map.get(key).filter(|v| !is_empty_json_val(v)) {
+                    out.push_str(&render_ssr_card(
+                        title,
+                        badge,
+                        &render_structured_value(val, 0),
+                        tid,
+                    ));
+                }
+            }
+            out.push_str(&render_remaining_keys_ssr(
+                map,
+                &["vlans", "stp", "mlag", "transparent_bridges"],
+            ));
+            out
+        }
+        "security" => {
+            let mut out = String::new();
+            for (key, title, badge, tid) in [
+                (
+                    "ipv4_acls",
+                    "IPv4 Access Control Lists",
+                    "<span class=\"pill pill-accent\">IPv4</span>",
+                    None,
+                ),
+                (
+                    "ipv6_acls",
+                    "IPv6 Access Control Lists",
+                    "<span class=\"pill pill-accent\">IPv6</span>",
+                    None,
+                ),
+                (
+                    "network_object_groups",
+                    "Network Object Groups",
+                    "<span class=\"pill pill-purple\">Objects</span>",
+                    None,
+                ),
+                (
+                    "service_object_groups",
+                    "Service Object Groups",
+                    "<span class=\"pill pill-purple\">Services</span>",
+                    None,
+                ),
+                (
+                    "security_zones",
+                    "Security Zones",
+                    "<span class=\"pill pill-purple\">Zones</span>",
+                    None,
+                ),
+                (
+                    "nat_pools",
+                    "NAT Pools",
+                    "<span class=\"pill pill-ok\">NAT Pools</span>",
+                    Some("security-nat-pools"),
+                ),
+                (
+                    "nat_rules",
+                    "NAT Rules",
+                    "<span class=\"pill pill-ok\">NAT</span>",
+                    Some("security-nat-rules"),
+                ),
+                (
+                    "application_groups",
+                    "Application Groups",
+                    "<span class=\"pill pill-purple\">Apps</span>",
+                    Some("security-application-groups"),
+                ),
+                (
+                    "zone_policies",
+                    "Zone Firewall Policies",
+                    "<span class=\"pill pill-warn\">Firewall</span>",
+                    Some("security-zone-policies"),
+                ),
+                (
+                    "webfilter_profiles",
+                    "Webfilter Profiles",
+                    "<span class=\"pill pill-warn\">Webfilter</span>",
+                    Some("security-webfilter-profiles"),
+                ),
+                (
+                    "firewall_sessions",
+                    "Firewall Sessions",
+                    "<span class=\"pill pill-accent\">Stateful</span>",
+                    Some("security-firewall-sessions"),
+                ),
+            ] {
+                if let Some(val) = map.get(key).filter(|v| !is_empty_json_val(v)) {
+                    out.push_str(&render_ssr_card(
+                        title,
+                        badge,
+                        &render_structured_value(val, 0),
+                        tid,
+                    ));
+                }
+            }
+            out.push_str(&render_remaining_keys_ssr(
+                map,
+                &[
+                    "ipv4_acls",
+                    "ipv6_acls",
+                    "network_object_groups",
+                    "service_object_groups",
+                    "security_zones",
+                    "nat_pools",
+                    "nat_rules",
+                    "application_groups",
+                    "zone_policies",
+                    "webfilter_profiles",
+                    "firewall_sessions",
+                ],
+            ));
+            out
+        }
+        "overlays" => {
+            let mut out = String::new();
+            for (key, title, badge, tid) in [
+                (
+                    "vxlan_vnis",
+                    "VXLAN VNIs",
+                    "<span class=\"pill pill-purple\">VXLAN</span>",
+                    Some("overlays-vxlan-vnis"),
+                ),
+                (
+                    "local_evpn_type2_routes",
+                    "Local EVPN Type-2 Routes",
+                    "<span class=\"pill pill-purple\">EVPN</span>",
+                    Some("overlays-evpn-type2"),
+                ),
+                (
+                    "mpls",
+                    "MPLS / LDP / RSVP-TE / SR-MPLS",
+                    "<span class=\"pill pill-accent\">MPLS</span>",
+                    Some("overlays-mpls"),
+                ),
+                (
+                    "srv6",
+                    "SRv6 Locators / SIDs / TE",
+                    "<span class=\"pill pill-purple\">SRv6</span>",
+                    Some("overlays-srv6"),
+                ),
+                (
+                    "sdwan_overlay",
+                    "SD-WAN Overlay",
+                    "<span class=\"pill pill-ok\">SD-WAN</span>",
+                    Some("overlays-sdwan"),
+                ),
+                (
+                    "pbr_policies",
+                    "Policy-Based Routing (PBR) Policies",
+                    "<span class=\"pill pill-ok\">PBR</span>",
+                    Some("overlays-pbr-policies"),
+                ),
+            ] {
+                if let Some(val) = map.get(key).filter(|v| !is_empty_json_val(v)) {
+                    out.push_str(&render_ssr_card(
+                        title,
+                        badge,
+                        &render_structured_value(val, 0),
+                        tid,
+                    ));
+                }
+            }
+            out.push_str(&render_remaining_keys_ssr(
+                map,
+                &[
+                    "vxlan_vnis",
+                    "local_evpn_type2_routes",
+                    "mpls",
+                    "srv6",
+                    "sdwan_overlay",
+                    "pbr_policies",
+                ],
+            ));
+            out
+        }
+        "services" => {
+            let mut out = String::new();
+            for (key, title, badge, tid) in [
+                (
+                    "virtual_servers",
+                    "Virtual Servers (VIPs)",
+                    "<span class=\"pill pill-accent\">VIP</span>",
+                    Some("services-virtual-servers"),
+                ),
+                (
+                    "lb_pools",
+                    "Load Balancer Pools",
+                    "<span class=\"pill pill-ok\">LB Pool</span>",
+                    Some("services-lb-pools"),
+                ),
+                (
+                    "qos_policy_maps",
+                    "QoS Policy-Maps",
+                    "<span class=\"pill pill-warn\">QoS</span>",
+                    Some("services-qos-policy-maps"),
+                ),
+                (
+                    "qos_class_maps",
+                    "QoS Class-Maps",
+                    "<span class=\"pill pill-warn\">QoS</span>",
+                    Some("services-qos-class-maps"),
+                ),
+            ] {
+                if let Some(val) = map.get(key).filter(|v| !is_empty_json_val(v)) {
+                    out.push_str(&render_ssr_card(
+                        title,
+                        badge,
+                        &render_structured_value(val, 0),
+                        tid,
+                    ));
+                }
+            }
+            let nac_enabled = map
+                .get("nac_global_enabled")
+                .and_then(serde_json::Value::as_bool);
+            let nac_roles = map.get("nac_user_roles").filter(|v| !is_empty_json_val(v));
+            if nac_enabled.is_some() || nac_roles.is_some() {
+                let badge = if nac_enabled == Some(true) {
+                    "<span class=\"pill pill-ok\">NAC Global: Enabled</span>"
+                } else {
+                    "<span class=\"pill\">NAC Global: Disabled</span>"
+                };
+                let body = nac_roles.map_or_else(
+                    || "<div class=\"muted\" style=\"font-size:12px;\">No NAC user roles defined.</div>".to_string(),
+                    |v| render_structured_value(v, 0),
+                );
+                out.push_str(&render_ssr_card(
+                    "Network Access Control (NAC / 802.1X)",
+                    badge,
+                    &body,
+                    Some("services-nac"),
+                ));
+            }
+            out.push_str(&render_remaining_keys_ssr(
+                map,
+                &[
+                    "virtual_servers",
+                    "lb_pools",
+                    "qos_policy_maps",
+                    "qos_class_maps",
+                    "nac_global_enabled",
+                    "nac_user_roles",
+                ],
+            ));
+            out
+        }
+        "management" => {
+            let mut out = String::new();
+            for (key, title, badge, tid) in [
+                (
+                    "identity",
+                    "Identity & Banners",
+                    "<span class=\"pill pill-accent\">Identity</span>",
+                    Some("mgmt-identity"),
+                ),
+                (
+                    "time_and_naming",
+                    "Time & Naming (NTP / DNS)",
+                    "<span class=\"pill pill-accent\">NTP / DNS</span>",
+                    Some("mgmt-time-naming"),
+                ),
+                (
+                    "aaa",
+                    "AAA & Local Users",
+                    "<span class=\"secret-badge\">🔒 Redacted</span>",
+                    Some("mgmt-aaa"),
+                ),
+                (
+                    "access",
+                    "Access Services (SSH / APIs / Lines)",
+                    "<span class=\"pill pill-ok\">Access</span>",
+                    Some("mgmt-access"),
+                ),
+                (
+                    "observability",
+                    "Observability (Syslog / SNMP / Flow / gNMI)",
+                    "<span class=\"pill pill-purple\">Telemetry</span>",
+                    Some("mgmt-observability"),
+                ),
+                (
+                    "copp",
+                    "Control Plane Policing (CoPP)",
+                    "<span class=\"pill pill-warn\">CoPP</span>",
+                    Some("mgmt-copp"),
+                ),
+                (
+                    "pki",
+                    "PKI & TLS Profiles",
+                    "<span class=\"pill pill-purple\">PKI</span>",
+                    Some("mgmt-pki"),
+                ),
+            ] {
+                if let Some(val) = map.get(key).filter(|v| !is_empty_json_val(v)) {
+                    out.push_str(&render_ssr_card(
+                        title,
+                        badge,
+                        &render_structured_value(val, 0),
+                        tid,
+                    ));
+                }
+            }
+            out.push_str(&render_secrets_inventory_ssr(neutral));
+            out.push_str(&render_remaining_keys_ssr(
+                map,
+                &[
+                    "identity",
+                    "time_and_naming",
+                    "aaa",
+                    "access",
+                    "observability",
+                    "copp",
+                    "pki",
+                ],
+            ));
+            out
+        }
+        _ => render_structured_value(&serde_json::Value::Object(map.clone()), 0),
+    }
+}
+
+fn domain_item_count(neutral: &serde_json::Value, slug: &str) -> usize {
+    let base = neutral.get(slug).map_or(0, |val| match val {
         serde_json::Value::Null => 0,
         serde_json::Value::Array(arr) => arr.len(),
         serde_json::Value::Object(map) => {
@@ -1608,6 +2320,15 @@ fn domain_item_count(neutral: &serde_json::Value, slug: &str) -> usize {
             }
         }
         _ => 1,
+    });
+    if slug == "management" {
+        let secrets_cnt = neutral
+            .get("secrets")
+            .and_then(serde_json::Value::as_object)
+            .map_or(0, serde_json::Map::len);
+        base + secrets_cnt
+    } else {
+        base
     }
 }
 
@@ -1631,15 +2352,17 @@ fn render_explorer_section(data: &StudioPageData) -> impl IntoView {
     let snap_id = snap.id.clone();
 
     let active_domain_val = dm.and_then(|m| m.neutral.get(&active_domain));
-    let active_domain_empty = active_domain_val.is_none()
-        || dm.is_some_and(|m| domain_item_count(&m.neutral, &active_domain) == 0);
+    let active_domain_empty = dm.is_none_or(|m| domain_item_count(&m.neutral, &active_domain) == 0);
     let domain_json = active_domain_val.map_or_else(
         || format!("{{ /* no '{active_domain}' configuration on {active_device} */ }}"),
         |val| json_pretty(val, "{}"),
     );
-    let active_domain_ssr_html = active_domain_val
+    let active_domain_ssr_html = dm
         .filter(|_| !active_domain_empty)
-        .map_or_default(|v| render_structured_value(v, 0));
+        .map_or_default(|m| render_neutral_domain_ssr(&m.neutral, &active_domain, &active_device));
+    let dormant_ssr_html = dm.map_or_else(String::new, |m| {
+        render_dormant_structures_ssr(&m.neutral, &active_device)
+    });
     let vendor_ext_html = dm.and_then(|m| m.vendor_ext.as_ref()).map_or_else(
         || "<div class=\"muted\" style=\"font-size:12px;\">None</div>".to_string(),
         |v| {
@@ -1759,6 +2482,12 @@ fn render_explorer_section(data: &StudioPageData) -> impl IntoView {
                         view! { <div class="sv-root" inner_html=active_domain_ssr_html></div> }.into_any()
                     }}
                 </div>
+
+                {if dormant_ssr_html.is_empty() {
+                    None
+                } else {
+                    Some(view! { <div style="margin-top:10px;" inner_html=dormant_ssr_html></div> })
+                }}
 
                 <details style="margin-top:12px;" id="explorer-raw-json-details">
                     <summary class="muted" style="cursor:pointer;margin-bottom:6px;font-weight:600;" id="explorer-raw-json-summary">

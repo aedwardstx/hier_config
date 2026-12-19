@@ -113,7 +113,8 @@ button:active, .btn:active { transform: translateY(1px); }
 .canvas-stage { position: relative; overflow: hidden; border-radius: var(--radius-md); border: 1px solid var(--border); background: #090e1a; min-height: 340px; height: 62vh; max-height: 1200px; cursor: grab; user-select: none; }
 .canvas-stage.is-panning { cursor: grabbing; }
 [data-theme="light"] .canvas-stage { background: #f8fafc; }
-.canvas-stage svg.viz-svg, .canvas-stage canvas.viz-canvas { width: 100%; height: 100%; display: block; }
+.canvas-stage svg.viz-svg { width: 100%; height: 100%; max-width: none; max-height: none; display: block; }
+.canvas-stage canvas.viz-canvas { width: 100%; height: 100%; display: block; }
 /* Resizable Panels & Split Handles */
 .resizable-split-2 { display: grid; grid-template-columns: minmax(260px, 1fr) 8px minmax(260px, 1fr); gap: 8px; align-items: stretch; }
 .resizable-split-3 { display: grid; grid-template-columns: minmax(280px, 1.2fr) 8px minmax(240px, 1.15fr) 8px minmax(220px, 0.9fr); gap: 8px; align-items: stretch; }
@@ -354,18 +355,32 @@ pub const STUDIO_JS: &str = r##"
       : escapeHtml(s);
   };
 
+  const isEmptyVal = (v) =>
+    v === null || v === undefined || v === '' ||
+    (Array.isArray(v) && !v.length) ||
+    (typeof v === 'object' && !Array.isArray(v) && !Object.keys(v).length);
+
   const domainCount = (neutral, slug) => {
     const val = neutral && neutral[slug];
-    if (val === undefined || val === null) return 0;
-    if (Array.isArray(val)) return val.length;
-    if (typeof val === 'object') {
-      if (slug === 'vrfs' || slug === 'interfaces') return Object.keys(val).length;
-      return Object.values(val).reduce((acc, v) =>
-        v === null || v === undefined ? acc
-          : Array.isArray(v) ? acc + v.length
-          : typeof v === 'object' ? acc + Object.keys(v).length : acc + 1, 0);
+    let total = 0;
+    if (val !== undefined && val !== null) {
+      if (Array.isArray(val)) total = val.length;
+      else if (typeof val === 'object') {
+        if (slug === 'vrfs' || slug === 'interfaces') total = Object.keys(val).length;
+        else {
+          total = Object.values(val).reduce((acc, v) =>
+            v === null || v === undefined ? acc
+              : Array.isArray(v) ? acc + v.length
+              : typeof v === 'object' ? acc + Object.keys(v).length : acc + 1, 0);
+        }
+      } else {
+        total = 1;
+      }
     }
-    return 1;
+    if (slug === 'management' && neutral?.secrets && typeof neutral.secrets === 'object') {
+      total += Object.keys(neutral.secrets).length;
+    }
+    return total;
   };
 
   const drillChip = (kind, name, label, extraCls = '', device = '', extra = '') => {
@@ -375,30 +390,46 @@ pub const STUDIO_JS: &str = r##"
   };
 
   const REF_KEY_KINDS = {
-    vrf: 'vrf', session_vrf: 'vrf',
+    vrf: 'vrf', session_vrf: 'vrf', set_next_vrf: 'vrf',
     update_source: 'interface', ntp_source_iface: 'interface', source_interface: 'interface',
-    tacacs_source_interface: 'interface', interface: 'interface',
+    source_iface: 'interface', syslog_source_iface: 'interface', tacacs_source_interface: 'interface',
+    interface: 'interface', ingress_iface: 'interface', egress_iface: 'interface',
+    egress_interface: 'interface', pim_local_interface: 'interface',
     peer_group: 'bgp_peer_group',
+    bfd_profile: 'bfd_profile',
+    track_id: 'track_object', track_object: 'track_object',
+    nat_pool: 'nat_pool', lb_pool: 'lb_pool',
+    webfilter_profile: 'webfilter_profile',
     import_policy: 'route_policy', export_policy: 'route_policy',
     route_map_in: 'route_policy', route_map_out: 'route_policy',
     default_originate_route_map: 'route_policy', call_policy: 'route_policy',
+    match_route_map: 'route_policy',
     prefix_list_in: 'prefix_list', prefix_list_out: 'prefix_list',
     distribute_list_in: 'ipv4_acl', distribute_list_out: 'ipv4_acl',
     filter_list_in: 'as_path_list', filter_list_out: 'as_path_list',
     ingress_ipv4_acl: 'ipv4_acl', egress_ipv4_acl: 'ipv4_acl', inbound_acl: 'ipv4_acl', outbound_acl: 'ipv4_acl',
     ingress_ipv6_acl: 'ipv6_acl', egress_ipv6_acl: 'ipv6_acl', ipv6_inbound_acl: 'ipv6_acl', ipv6_outbound_acl: 'ipv6_acl',
+    host_protect_acl_v4: 'ipv4_acl', host_protect_acl_v6: 'ipv6_acl',
+    acl_ipv4: 'ipv4_acl', acl_ipv6: 'ipv6_acl', acl_in_v4: 'ipv4_acl', acl_in_v6: 'ipv6_acl',
+    boundary_acl: 'ipv4_acl', ssm_policy_acl: 'ipv4_acl', inline_acl: 'ipv4_acl',
+    source_filter_acl: 'ipv4_acl', match_acl: 'ipv4_acl', acl: 'ipv4_acl',
     pbr_policy: 'pbr_policy', policy_route_map: 'pbr_policy',
-    service_policy_in: 'qos_policy', service_policy_out: 'qos_policy',
+    service_policy_in: 'qos_policy_map', service_policy_out: 'qos_policy_map', service_policy: 'qos_policy_map',
+    class_name: 'qos_class_map', qos_class_map: 'qos_class_map',
     access_vlan: 'vlan', native_vlan: 'vlan', voice_vlan: 'vlan', vlan: 'vlan', vlan_id: 'vlan',
+    vni: 'vxlan_vni',
     device: 'device', node: 'device', hostname: 'device',
   };
 
   const LIST_REF_KEY_KINDS = {
     match_prefix_lists: 'prefix_list', match_not_prefix_lists: 'prefix_list',
     match_acls: 'ipv4_acl', ingress_acls: 'ipv4_acl', egress_acls: 'ipv4_acl',
+    match_ipv4_acls: 'ipv4_acl', match_ipv6_acls: 'ipv6_acl',
     match_communities: 'community_list', match_as_path_lists: 'as_path_list',
     match_policies: 'route_policy', import_policy_chain: 'route_policy', export_policy_chain: 'route_policy',
     match_conditions: 'route_condition', match_interfaces: 'interface',
+    passive_interfaces: 'interface', active_interfaces: 'interface',
+    src_object_groups: 'object_group', dst_object_groups: 'object_group',
   };
 
   const PRIMARY_ITEM_KEYS = [
@@ -632,6 +663,12 @@ pub const STUDIO_JS: &str = r##"
       if (refKind === 'vlan' && Number.isInteger(val) && val >= 1 && val <= 4094) {
         return drillChip('vlan', String(val), `VLAN ${val}`, '', dev);
       }
+      if (refKind === 'vxlan_vni' && Number.isInteger(val) && val > 0) {
+        return drillChip('vxlan_vni', String(val), `VNI ${val}`, '', dev);
+      }
+      if (refKind === 'track_object' && Number.isInteger(val)) {
+        return drillChip('track_object', String(val), `Track ${val}`, '', dev);
+      }
       return `<span class="mono">${escapeHtml(val)}</span>`;
     }
     if (typeof val === 'string') {
@@ -754,8 +791,9 @@ pub const STUDIO_JS: &str = r##"
       ['ipv6_acl', sec.ingress_ipv6_acl || sec.ipv6_inbound_acl, 'in6: ', 'policy-chip-in'],
       ['ipv6_acl', sec.egress_ipv6_acl || sec.ipv6_outbound_acl, 'out6: ', 'policy-chip-out'],
       ['pbr_policy', sec.pbr_policy || sec.policy_route_map, 'pbr: ', 'policy-chip-pbr'],
-      ['qos_policy', svc.service_policy_in, 'qos-in: ', 'policy-chip-qos'],
-      ['qos_policy', svc.service_policy_out, 'qos-out: ', 'policy-chip-qos'],
+      ['qos_policy_map', svc.service_policy_in, 'qos-in: ', 'policy-chip-qos'],
+      ['qos_policy_map', svc.service_policy_out, 'qos-out: ', 'policy-chip-qos'],
+      ['bfd_profile', iface?.bfd_profile || svc.bfd_profile, 'bfd: ', ''],
     ].filter(([, name]) => Boolean(name)).map(([kind, name, prefix, cls]) => drillChip(kind, name, `${prefix}${name}`, cls, dev));
   };
 
@@ -795,7 +833,128 @@ pub const STUDIO_JS: &str = r##"
     route_policies: 'route_policy', prefix_lists: 'prefix_list', community_lists: 'community_list',
     as_path_lists: 'as_path_list', route_conditions: 'route_condition',
     ipv4_acls: 'ipv4_acl', ipv6_acls: 'ipv6_acl', pbr_policies: 'pbr_policy',
-    qos_class_maps: 'qos_policy', network_object_groups: 'object_group', service_object_groups: 'object_group',
+    qos_class_maps: 'qos_class_map', qos_policy_maps: 'qos_policy_map',
+    network_object_groups: 'object_group', service_object_groups: 'object_group',
+    security_zones: 'security_zone', nat_pools: 'nat_pool', application_groups: 'app_group',
+    webfilter_profiles: 'webfilter_profile', lb_pools: 'lb_pool', bfd_profiles: 'bfd_profile',
+  };
+
+  const renderRemainingKeysHtml = (data, handled, dev = '') => {
+    if (!data || typeof data !== 'object' || Array.isArray(data)) return '';
+    return Object.entries(data)
+      .filter(([k, v]) => !handled.has(k) && !isEmptyVal(v))
+      .map(([k, v]) => {
+        const sub = (typeof v === 'object' && !Array.isArray(v))
+          ? Object.entries(v).filter(([, sv]) => !isEmptyVal(sv)).map(([sk, sv]) => [sk.replace(/_/g, ' '), sv])
+          : [[k.replace(/_/g, ' '), v]];
+        return sub.length ? renderKvCard(k.replace(/_/g, ' ').toUpperCase(), sub, '', dev) : '';
+      })
+      .filter(Boolean)
+      .join('');
+  };
+
+  const STRUCTURE_DRILL_MAP = {
+    ipv4_acl: 'ipv4_acl', ipv6_acl: 'ipv6_acl', prefix_list: 'prefix_list',
+    route_policy: 'route_policy', vrf: 'vrf', vlan: 'vlan', interface: 'interface',
+    network_object_group: 'object_group', service_object_group: 'object_group',
+    community_list: 'community_list', as_path_access_list: 'as_path_list',
+    nat_pool: 'nat_pool', pbr_policy: 'pbr_policy', security_zone: 'security_zone',
+    firewall_policy: 'zone_policy', lb_pool: 'lb_pool', virtual_server: 'virtual_server',
+    nac_user_role: 'nac_user_role', route_condition: 'route_condition',
+    qos_class_map: 'qos_class_map', qos_policy_map: 'qos_policy_map', bfd_profile: 'bfd_profile',
+  };
+
+  const renderDormantStructuresHtml = (neutral, dev = '') => {
+    const items = Array.isArray(neutral?.dormant_structures) ? neutral.dormant_structures : [];
+    if (!items.length) return '';
+    const rows = items.map((s) => {
+      const kind = String(s?.kind || 'unknown');
+      const name = String(s?.name || '');
+      const dKind = STRUCTURE_DRILL_MAP[kind] || kind;
+      return drillRow(dKind, name, dev,
+        `<td><span class="pill pill-warn mono">${escapeHtml(kind.replace(/_/g, ' '))}</span></td>` +
+        `<td class="mono"><strong>${escapeHtml(name)}</strong></td>` +
+        `<td>${drillChip(dKind, name, 'Inspect ↗', '', dev)}</td>`);
+    }).join('');
+    return `<div class="nm-card" data-testid="dormant-structures-section" style="margin-top:10px;">` +
+      `<div class="nm-card-title"><span>Dormant / Unused Structures</span><span class="pill pill-warn mono">${items.length} unused</span></div>` +
+      renderTable(['Kind', 'Structure Name', 'Action'], rows, 240) + `</div>`;
+  };
+
+  const inferSecretCategory = (key) => {
+    const k = String(key || '').toLowerCase();
+    if (k.includes('bgp')) return 'BGP';
+    if (k.includes('ospf') || k.includes('isis') || k.includes('bfd') || k.includes('eigrp') || k.includes('rip')) return 'Routing';
+    if (k.includes('snmp')) return 'SNMP';
+    if (k.includes('tacacs') || k.includes('radius') || k.includes('aaa') || k.includes('user') || k.includes('enable')) return 'AAA';
+    if (k.includes('ntp')) return 'NTP';
+    if (k.includes('pki') || k.includes('tls') || k.includes('ssl') || k.includes('cert')) return 'PKI';
+    if (k.includes('ipsec') || k.includes('ike') || k.includes('vpn')) return 'VPN / Crypto';
+    return 'Secret';
+  };
+
+  const renderSecretsInventoryHtml = (neutral) => {
+    const secrets = neutral?.secrets;
+    if (!secrets || typeof secrets !== 'object' || Array.isArray(secrets)) return '';
+    const keys = Object.keys(secrets).sort();
+    if (!keys.length) return '';
+    const rows = keys.map((k) =>
+      `<tr><td class="mono"><strong>${escapeHtml(k)}</strong></td>` +
+      `<td><span class="pill mono">${escapeHtml(inferSecretCategory(k))}</span></td>` +
+      `<td><span class="secret-badge">🔒 REDACTED</span></td></tr>`
+    ).join('');
+    return `<div class="nm-card" data-testid="secrets-inventory">` +
+      `<div class="nm-card-title"><span>Secrets Inventory</span><span class="secret-badge">${keys.length} 🔒 REDACTED</span></div>` +
+      renderTable(['Secret Key', 'Category', 'Value'], rows, 240) + `</div>`;
+  };
+
+  const formatIpProto = (p) => {
+    const n = Number(p);
+    if (n === 6) return 'TCP (6)';
+    if (n === 17) return 'UDP (17)';
+    if (n === 1) return 'ICMP (1)';
+    if (n === 47) return 'GRE (47)';
+    if (n === 50) return 'ESP (50)';
+    return p !== null && p !== undefined && p !== '' ? String(p) : '—';
+  };
+
+  const formatTrackKind = (kind, dev = '') => {
+    if (!kind || typeof kind !== 'object') return escapeHtml(String(kind || '—'));
+    const t = String(kind.type || 'track');
+    const extras = [];
+    if (kind.interface) extras.push(drillChip('interface', kind.interface, kind.interface, '', dev));
+    if (kind.prefix) extras.push(`<span class="pill mono">${escapeHtml(kind.prefix)}</span>`);
+    if (kind.vrf) extras.push(vrfCell(kind.vrf, dev));
+    if (kind.sla_id !== undefined) extras.push(`<span class="pill mono">SLA #${escapeHtml(kind.sla_id)}</span>`);
+    if (Array.isArray(kind.members) && kind.members.length) {
+      extras.push(...kind.members.map((m) => drillChip('track_object', String(m), `Track ${m}`, '', dev)));
+    }
+    return `<div class="sv-chips"><span class="pill pill-accent mono">${escapeHtml(t.replace(/_/g, ' '))}</span>${extras.join('')}</div>`;
+  };
+
+  const formatQosActions = (cls, dev = '') => {
+    const parts = [];
+    if (cls.priority) parts.push(`<span class="pill pill-warn mono">priority${cls.priority_kbps ? ` ${cls.priority_kbps} kbps` : ''}</span>`);
+    if (cls.bandwidth_kbps) parts.push(`<span class="pill mono">bw ${cls.bandwidth_kbps} kbps</span>`);
+    if (cls.bandwidth_percent) parts.push(`<span class="pill mono">bw ${cls.bandwidth_percent}%</span>`);
+    if (cls.shape_average_bps) parts.push(`<span class="pill mono">shape ${cls.shape_average_bps} bps</span>`);
+    if (cls.police_cir_bps) parts.push(`<span class="pill pill-err mono">police ${cls.police_cir_bps} bps</span>`);
+    if (cls.set_dscp !== undefined && cls.set_dscp !== null) parts.push(`<span class="pill pill-accent mono">set dscp ${cls.set_dscp}</span>`);
+    if (cls.set_cos !== undefined && cls.set_cos !== null) parts.push(`<span class="pill pill-accent mono">set cos ${cls.set_cos}</span>`);
+    if (cls.queue_limit_packets) parts.push(`<span class="pill mono">q-limit ${cls.queue_limit_packets} pkts</span>`);
+    if (cls.service_policy) parts.push(drillChip('qos_policy_map', cls.service_policy, `child: ${cls.service_policy}`, 'policy-chip-qos', dev));
+    return parts.length ? `<div class="sv-chips">${parts.join('')}</div>` : '<span class="muted">—</span>';
+  };
+
+  const formatQosClause = (cl, dev = '') => {
+    const neg = cl?.negated ? '<span class="pill pill-err mono">NOT</span>' : '';
+    const c = cl?.criterion;
+    if (!c || typeof c !== 'object') return `${neg}<span class="pill mono">${escapeHtml(String(c ?? '—'))}</span>`;
+    const t = c.type || Object.keys(c)[0] || 'match';
+    const acl = c.acl || c.access_group || c.acl_name;
+    if (acl) return `${neg}${drillChip('ipv4_acl', acl, `acl: ${acl}`, 'policy-chip-in', dev)}`;
+    const vals = Object.entries(c).filter(([k]) => k !== 'type').map(([k, v]) => `${k}=${Array.isArray(v) ? v.join(',') : v}`).join(' ');
+    return `${neg}<span class="pill mono">${escapeHtml(t)}${vals ? `: ${escapeHtml(vals)}` : ''}</span>`;
   };
 
   const renderBuckets = (data, defs, fallbackPrefix, countKeys, unit = '', dev = '') => {
@@ -833,12 +992,20 @@ pub const STUDIO_JS: &str = r##"
   const renderNeutralDomainHtml = (neutral, domain, deviceName) => {
     const dev = deviceName || '';
     const data = neutral && neutral[domain];
-    if (!data || domainCount(neutral, domain) === 0) {
+    const hasSecrets = Boolean(neutral?.secrets && typeof neutral.secrets === 'object' && Object.keys(neutral.secrets).length);
+    if ((!data || domainCount(neutral, domain) === 0) && !(domain === 'management' && hasSecrets)) {
       return `<div class="nm-empty">No <strong>${escapeHtml(domain)}</strong> configuration modeled on <span class="mono">${escapeHtml(dev || 'this device')}</span>.</div>`;
     }
 
     if (domain === 'system') {
-      return renderKvCard('System Identity', kvEntriesFrom(data), '<span class="pill pill-accent">Ring 1</span>', dev);
+      const handled = new Set(['hostname', 'device_role', 'ip_forwarding']);
+      let html = renderKvCard('System Identity', kvEntriesFrom(data), '<span class="pill pill-accent">Ring 1</span>', dev);
+      if (hasSecrets) html += renderSecretsInventoryHtml(neutral);
+      if (neutral?.custom && !isEmptyVal(neutral.custom)) {
+        html += renderKvCard('Custom Metadata', kvEntriesFrom(neutral.custom), '<span class="pill mono">custom</span>', dev);
+      }
+      html += renderRemainingKeysHtml(data, handled, dev);
+      return html;
     }
 
     if (domain === 'vrfs') {
@@ -875,16 +1042,23 @@ pub const STUDIO_JS: &str = r##"
     }
 
     if (domain === 'routing') {
+      const handled = new Set([
+        'bgp_processes', 'ospf_processes', 'ospfv3_processes', 'isis_processes',
+        'eigrp_processes', 'rip_processes', 'static_routes', 'bfd_profiles',
+        'track_objects', 'multicast',
+      ]);
       let html = '';
       (data.bgp_processes || []).forEach((p, pIdx) => {
         const nbrs = Array.isArray(p.neighbors) ? p.neighbors : Object.values(p.neighbors || {});
         const pgMap = p.peer_groups || {};
-        const nbrTbl = nbrs.length ? renderTable(['Neighbor', 'Remote AS', 'Description', 'Policy / Auth'], nbrs.map((n, nIdx) => {
+        const nbrTbl = nbrs.length ? renderTable(['Neighbor', 'Remote AS', 'Description', 'Policy / BFD / Auth'], nbrs.map((n, nIdx) => {
           const peerIp = n.peer_ip || n.ip || n.address || '—';
           const pgObj = n.peer_group ? pgMap[n.peer_group] : null;
           const auth = (n.md5_password || n.password || pgObj?.password) ? '<span class="secret-badge">🔒 REDACTED</span>' : '';
           const polChips = collectBgpNeighborPolicies(n, pgObj, dev);
           if (n.peer_group) polChips.unshift(drillChip('bgp_peer_group', n.peer_group, `pg: ${n.peer_group}`, '', dev, String(pIdx)));
+          const bfdProf = n.bfd_profile || pgObj?.bfd_profile;
+          if (bfdProf) polChips.push(drillChip('bfd_profile', bfdProf, `bfd: ${bfdProf}`, '', dev));
           const polCell = (polChips.length || auth) ? `<div class="sv-chips">${polChips.join('')}${auth}</div>` : '<span class="muted">—</span>';
           return drillRow('bgp_neighbor', peerIp, dev, `<td class="mono"><strong>${escapeHtml(peerIp)}</strong></td><td class="mono">${escapeHtml(n.remote_as ?? pgObj?.remote_as ?? '—')}</td><td class="muted">${escapeHtml(n.description || '—')}</td><td>${polCell}</td>`, `${pIdx}:${nIdx}`);
         }).join(''), 260, 'bgp-nbr-table') : '';
@@ -897,37 +1071,147 @@ pub const STUDIO_JS: &str = r##"
         html += renderKvCard(`OSPF Process ${o.process_id ?? ''}`, [
           ['Router ID', o.router_id || '—'], ['VRF', o.vrf || 'default'],
           ['Areas', areas.length], ['Reference BW', o.reference_bandwidth_mbps ? `${o.reference_bandwidth_mbps} Mbps` : ''],
+          ['BFD Profile', o.bfd_profile || ''],
+        ], badge, dev);
+      });
+      (data.ospfv3_processes || []).forEach((o, oIdx) => {
+        const areas = Array.isArray(o.areas) ? o.areas : Object.entries(o.areas || {});
+        const ifaces = Object.keys(o.interfaces || {});
+        const badge = drillChip('ospfv3_process', String(o.process_id ?? oIdx), 'Inspect OSPFv3 ↗', 'pill-ok', dev, String(oIdx));
+        html += renderKvCard(`OSPFv3 Process ${o.process_id ?? ''}`, [
+          ['Router ID', o.router_id || '—'], ['VRF', o.vrf || 'default'],
+          ['Address Family', o.address_family || 'ipv6'], ['Areas', areas.length],
+          ['Interfaces', ifaces.length], ['Passive Interfaces', o.passive_interfaces],
         ], badge, dev);
       });
       (data.isis_processes || []).forEach((is, iIdx) => {
         const badge = drillChip('isis_process', String(is.tag || is.name || iIdx), 'Inspect IS-IS ↗', 'pill-purple', dev, String(iIdx));
         html += renderKvCard(`IS-IS Process ${is.tag || is.name || ''}`, [
           ['NET', is.net || (is.nets && is.nets.join(', ')) || '—'], ['Level', is.level || '—'], ['VRF', is.vrf || 'default'],
+          ['BFD Profile', is.bfd_profile || ''],
+        ], badge, dev);
+      });
+      (data.eigrp_processes || []).forEach((eg, eIdx) => {
+        const badge = drillChip('eigrp_process', String(eg.asn ?? eIdx), 'Inspect EIGRP ↗', 'pill-accent', dev, String(eIdx));
+        html += renderKvCard(`EIGRP Process · AS ${eg.asn ?? ''}`, [
+          ['Router ID', eg.router_id || '—'], ['VRF', eg.vrf || 'default'],
+          ['Wide Metrics', eg.wide_metrics], ['Auto Summary', eg.auto_summary],
+          ['Internal / External AD', `${eg.internal_ad ?? 90} / ${eg.external_ad ?? 170}`],
+          ['Networks', eg.networks], ['Passive Interfaces', eg.passive_interfaces],
+        ], badge, dev);
+      });
+      (data.rip_processes || []).forEach((rp, rIdx) => {
+        const badge = drillChip('rip_process', String(rp.vrf || rIdx), 'Inspect RIP ↗', 'pill-warn', dev, String(rIdx));
+        html += renderKvCard(`RIP Process (v${rp.version ?? 2})`, [
+          ['VRF', rp.vrf || 'default'], ['Admin Distance', rp.admin_distance ?? '—'],
+          ['Default Metric', rp.default_metric ?? '—'], ['Networks', rp.networks],
+          ['Passive Interfaces', rp.passive_interfaces],
         ], badge, dev);
       });
       const statics = data.static_routes || [];
       if (statics.length) {
         html += `<div class="nm-card"><div class="nm-card-title"><span>Static Routes</span><span class="pill mono">${statics.length}</span></div>` +
-          renderTable(['Prefix', 'Next-Hop / Interface', 'VRF', 'AD'], statics.slice(0, 60).map((r) => {
+          renderTable(['Prefix', 'Next-Hop / Interface', 'VRF', 'AD', 'Track'], statics.slice(0, 60).map((r) => {
             const nh = r.next_hop && typeof r.next_hop === 'object'
               ? [r.next_hop.type, r.next_hop.address, r.next_hop.interface, r.next_hop.vrf].filter(Boolean).join(' ')
               : (r.next_hop || r.next_hop_ip || r.next_hop_interface || '—');
-            return `<tr><td class="mono">${escapeHtml(r.prefix || r.network || '—')}</td><td class="mono">${escapeHtml(nh)}</td><td>${vrfCell(r.vrf, dev)}</td><td class="mono">${escapeHtml(r.admin_distance ?? r.preference ?? '—')}</td></tr>`;
+            const trk = r.track_id !== undefined && r.track_id !== null
+              ? drillChip('track_object', String(r.track_id), `Track ${r.track_id}`, '', dev) : '<span class="muted">—</span>';
+            return `<tr><td class="mono">${escapeHtml(r.prefix || r.network || '—')}</td><td class="mono">${escapeHtml(nh)}</td><td>${vrfCell(r.vrf, dev)}</td><td class="mono">${escapeHtml(r.admin_distance ?? r.preference ?? '—')}</td><td>${trk}</td></tr>`;
           }).join(''), 200) + `</div>`;
       }
-      if (!html) html = Object.entries(data).map(([k, v]) => renderKvCard(k.replace(/_/g, ' '), [[k, v]], '', dev)).join('');
+      const bfdEntries = Object.entries(data.bfd_profiles || {});
+      if (bfdEntries.length) {
+        html += `<div class="nm-card" data-testid="routing-bfd-profiles"><div class="nm-card-title"><span>BFD Profiles</span><span class="pill pill-accent mono">${bfdEntries.length}</span></div>` +
+          renderTable(['Profile', 'Min TX (ms)', 'Min RX (ms)', 'Multiplier', 'Echo Mode', 'Auth'], bfdEntries.map(([name, prof]) => {
+            const t = prof?.timers || {};
+            const auth = prof?.authentication_key ? '<span class="secret-badge">🔒 REDACTED</span>' : '<span class="muted">—</span>';
+            return drillRow('bfd_profile', name, dev,
+              `<td class="mono"><strong>${escapeHtml(name)}</strong></td><td class="mono">${escapeHtml(t.desired_min_tx_ms ?? '—')}</td>` +
+              `<td class="mono">${escapeHtml(t.required_min_rx_ms ?? '—')}</td><td class="mono">${escapeHtml(t.detect_multiplier ?? '—')}</td>` +
+              `<td>${t.echo_mode ? '<span class="pill pill-ok">echo</span>' : '<span class="muted">off</span>'}</td><td>${auth}</td>`);
+          }).join(''), 220) + `</div>`;
+      }
+      const trackEntries = Object.entries(data.track_objects || {});
+      if (trackEntries.length) {
+        html += `<div class="nm-card" data-testid="routing-track-objects"><div class="nm-card-title"><span>Track Objects (IP SLA / Object Tracking)</span><span class="pill pill-accent mono">${trackEntries.length}</span></div>` +
+          renderTable(['Track ID', 'Kind / Target', 'Default State'], trackEntries.map(([id, obj]) => {
+            const tid = String(obj?.id ?? id);
+            return drillRow('track_object', tid, dev,
+              `<td class="mono"><strong>${escapeHtml(tid)}</strong></td>` +
+              `<td>${formatTrackKind(obj?.kind, dev)}</td>` +
+              `<td>${obj?.default_up === false ? '<span class="pill pill-err">down</span>' : '<span class="pill pill-ok">up</span>'}</td>`);
+          }).join(''), 220) + `</div>`;
+      }
+      if (data.multicast && !isEmptyVal(data.multicast)) {
+        const mc = data.multicast;
+        const mcHandled = new Set(['vrfs', 'interfaces', 'igmp_snooping_vlans', 'mbgp', 'mvpn_bgp', 'mpls', 'evpn']);
+        let mcHtml = '';
+        const mcVrfs = Object.entries(mc.vrfs || {});
+        if (mcVrfs.length) {
+          mcHtml += `<div class="nm-card"><div class="nm-card-title"><span>Multicast VRF Routing (PIM / RP / MSDP / MVPN)</span><span class="pill pill-accent mono">${mcVrfs.length}</span></div>` +
+            renderTable(['VRF', 'IPv4 / IPv6', 'RPF / ECMP', 'SSM', 'Static RPs / Discovery', 'MSDP / MVPN'], mcVrfs.map(([vrfName, vc]) => {
+              const rps = vc?.rp_config?.static_rps || [];
+              const rpSummary = rps.length
+                ? rps.map((r) => `${r.address || r.rp_address || '?'}${r.group_acl ? ` (${r.group_acl})` : ''}`).join(', ')
+                : (vc?.rp_config?.bsr_candidate ? 'BSR' : (vc?.rp_config?.auto_rp_listener ? 'Auto-RP' : '—'));
+              const msdpMvpn = [
+                vc?.msdp && !isEmptyVal(vc.msdp) ? pill('MSDP', 'pill-purple') : '',
+                vc?.mvpn && !isEmptyVal(vc.mvpn) ? pill('MVPN', 'pill-accent') : '',
+              ].filter(Boolean).join(' ') || '<span class="muted">—</span>';
+              return `<tr><td>${vrfCell(vrfName, dev)}</td>` +
+                `<td>${vc?.enabled ? pill('IPv4', 'pill-ok') : ''}${vc?.ipv6_enabled ? ' ' + pill('IPv6', 'pill-ok') : (!vc?.enabled ? '<span class="muted">off</span>' : '')}</td>` +
+                `<td class="mono">${escapeHtml([vc?.rpf_lookup_mode, vc?.multipath_mode].filter(Boolean).join(' / ') || '—')}</td>` +
+                `<td>${vc?.ssm_enabled ? pill('SSM', 'pill-ok') : '<span class="muted">off</span>'}</td>` +
+                `<td class="mono">${escapeHtml(rpSummary)}</td><td>${msdpMvpn}</td></tr>`;
+            }).join(''), 240) + `</div>`;
+        }
+        const mcIfaces = Object.entries(mc.interfaces || {});
+        if (mcIfaces.length) {
+          mcHtml += `<div class="nm-card"><div class="nm-card-title"><span>PIM / IGMP Interfaces</span><span class="pill pill-accent mono">${mcIfaces.length}</span></div>` +
+            renderTable(['Interface', 'PIM Mode (v4/v6)', 'DR Prio / Hello', 'BFD', 'IGMP', 'Boundary ACL'], mcIfaces.map(([ifName, ic]) => {
+              const mode = [ic?.pim_mode, ic?.pim_v6_mode].filter(Boolean).join(' / ') || '—';
+              const igmp = ic?.igmp_enabled ? pill(`v${ic.igmp_version || 2}`, 'pill-ok') : '<span class="muted">off</span>';
+              const acl = ic?.boundary_acl ? drillChip('ipv4_acl', ic.boundary_acl, ic.boundary_acl, 'policy-chip-in', dev) : '<span class="muted">—</span>';
+              return `<tr><td>${drillChip('interface', ifName, ifName, '', dev)}</td>` +
+                `<td class="mono">${escapeHtml(mode)}</td>` +
+                `<td class="mono">${escapeHtml(`${ic?.dr_priority ?? '—'} / ${ic?.hello_interval_secs ?? '—'}s`)}</td>` +
+                `<td>${ic?.bfd_enabled ? pill('BFD', 'pill-ok') : '<span class="muted">—</span>'}</td>` +
+                `<td>${igmp}</td><td>${acl}</td></tr>`;
+            }).join(''), 240) + `</div>`;
+        }
+        const igmpVlans = Object.entries(mc.igmp_snooping_vlans || {});
+        if (igmpVlans.length) {
+          mcHtml += `<div class="nm-card"><div class="nm-card-title"><span>IGMP Snooping VLANs</span><span class="pill mono">${igmpVlans.length}</span></div>` +
+            renderTable(['VLAN', 'Details'], igmpVlans.map(([vid, vcfg]) =>
+              `<tr><td>${drillChip('vlan', vid, `VLAN ${vid}`, '', dev)}</td><td>${renderStructuredValue(vcfg, { device: dev })}</td></tr>`
+            ).join(''), 200) + `</div>`;
+        }
+        if (mc.mpls && !isEmptyVal(mc.mpls)) {
+          mcHtml += renderKvCard('MPLS Multicast / mLDP / BIER', kvEntriesFrom(mc.mpls), '<span class="pill pill-purple">BIER / mLDP</span>', dev);
+        }
+        if (mc.mbgp && !isEmptyVal(mc.mbgp)) mcHtml += renderKvCard('Multicast BGP (MBGP)', kvEntriesFrom(mc.mbgp), '', dev);
+        if (mc.mvpn_bgp && !isEmptyVal(mc.mvpn_bgp)) mcHtml += renderKvCard('MVPN BGP', kvEntriesFrom(mc.mvpn_bgp), '', dev);
+        if (mc.evpn && !isEmptyVal(mc.evpn)) mcHtml += renderKvCard('EVPN Multicast', kvEntriesFrom(mc.evpn), '', dev);
+        mcHtml += renderRemainingKeysHtml(mc, mcHandled, dev);
+        if (mcHtml) html += `<div data-testid="routing-multicast">${mcHtml}</div>`;
+      }
+      html += renderRemainingKeysHtml(data, handled, dev);
       return html || `<div class="nm-empty">No routing entries modeled.</div>`;
     }
 
     if (domain === 'policy') {
-      return renderBuckets(data, [
+      const handled = new Set(['route_policies', 'prefix_lists', 'community_lists', 'as_path_lists', 'route_conditions']);
+      const html = renderBuckets(data, [
         ['route_policies', 'Route Maps / Route Policies'], ['prefix_lists', 'Prefix Lists'],
         ['community_lists', 'Community Lists'], ['as_path_lists', 'AS-Path Lists'],
         ['route_conditions', 'Route Conditions'],
-      ], '#', ['statements', 'terms', 'entries', 'rules'], '', dev) || `<div class="nm-empty">No route policies configured on this device.</div>`;
+      ], '#', ['statements', 'terms', 'entries', 'rules'], '', dev) + renderRemainingKeysHtml(data, handled, dev);
+      return html || `<div class="nm-empty">No route policies configured on this device.</div>`;
     }
 
     if (domain === 'switching') {
+      const handled = new Set(['vlans', 'stp', 'mlag', 'transparent_bridges']);
       let html = '';
       const vlans = data.vlans ? Object.entries(data.vlans).sort(([a], [b]) => Number(a) - Number(b)) : [];
       if (vlans.length) {
@@ -939,21 +1223,540 @@ pub const STUDIO_JS: &str = r##"
       }
       if (data.stp) html += renderKvCard('Spanning Tree (STP)', kvEntriesFrom(data.stp), '<span class="pill pill-warn">STP</span>', dev);
       if (data.mlag) html += renderKvCard('MLAG / vPC', kvEntriesFrom(data.mlag), '<span class="pill pill-accent">MLAG</span>', dev);
+      const bridges = data.transparent_bridges || [];
+      if (bridges.length) {
+        html += `<div class="nm-card" data-testid="switching-transparent-bridges"><div class="nm-card-title"><span>Transparent Bridges</span><span class="pill pill-purple mono">${bridges.length}</span></div>` +
+          renderTable(['Name', 'Ingress Interface', 'Egress Interface', 'Inline ACL', 'VLAN Filter', 'DSCP / Fail-Open'], bridges.map((b) => {
+            const ing = b.ingress_iface ? drillChip('interface', b.ingress_iface, b.ingress_iface, '', dev) : '<span class="muted">—</span>';
+            const egr = b.egress_iface ? drillChip('interface', b.egress_iface, b.egress_iface, '', dev) : '<span class="muted">—</span>';
+            const acl = b.inline_acl ? drillChip('ipv4_acl', b.inline_acl, b.inline_acl, 'policy-chip-in', dev) : '<span class="muted">—</span>';
+            const vf = Array.isArray(b.vlan_filter) && b.vlan_filter.length ? renderVlanSetHtml(b.vlan_filter, dev) : '<span class="muted">all</span>';
+            const extra = [
+              b.rewrite_dscp !== undefined && b.rewrite_dscp !== null ? pill(`DSCP ${b.rewrite_dscp}`, 'mono') : '',
+              b.fail_open ? pill('fail-open', 'pill-warn') : '',
+            ].filter(Boolean).join(' ') || '<span class="muted">—</span>';
+            return `<tr><td class="mono"><strong>${escapeHtml(b.name || '—')}</strong></td><td>${ing}</td><td>${egr}</td><td>${acl}</td><td>${vf}</td><td>${extra}</td></tr>`;
+          }).join(''), 220) + `</div>`;
+      }
+      html += renderRemainingKeysHtml(data, handled, dev);
       return html || `<div class="nm-empty">No switching configuration modeled.</div>`;
     }
 
     if (domain === 'security') {
-      return renderBuckets(data, [
+      const handled = new Set([
+        'ipv4_acls', 'ipv6_acls', 'network_object_groups', 'service_object_groups',
+        'security_zones', 'nat_pools', 'nat_rules', 'application_groups',
+        'zone_policies', 'webfilter_profiles', 'firewall_sessions',
+      ]);
+      let html = renderBuckets(data, [
         ['ipv4_acls', 'IPv4 Access Control Lists', 'pill-accent'], ['ipv6_acls', 'IPv6 Access Control Lists', 'pill-accent'],
         ['network_object_groups', 'Network Object Groups', 'pill-purple'], ['service_object_groups', 'Service Object Groups', 'pill-purple'],
-        ['security_zones', 'Security Zones', 'pill-purple'], ['zone_policies', 'Zone Firewall Policies', 'pill-warn'],
-        ['nat_rules', 'NAT Rules', 'pill-ok'],
-      ], 'Rule #', ['lines', 'rules', 'entries'], ' rules', dev) || `<div class="nm-empty">No security / ACL / NAT policies modeled.</div>`;
+        ['security_zones', 'Security Zones', 'pill-purple'],
+      ], 'Rule #', ['lines', 'rules', 'entries'], ' rules', dev);
+
+      const natPools = Object.entries(data.nat_pools || {});
+      if (natPools.length) {
+        html += `<div class="nm-card" data-testid="security-nat-pools"><div class="nm-card-title"><span>NAT Pools</span><span class="pill pill-ok mono">${natPools.length}</span></div>` +
+          renderTable(['Pool Name', 'Start IP', 'End IP', 'Prefix Len'], natPools.map(([name, np]) =>
+            drillRow('nat_pool', name, dev,
+              `<td class="mono"><strong>${escapeHtml(name)}</strong></td><td class="mono">${escapeHtml(np?.start_ip || '—')}</td>` +
+              `<td class="mono">${escapeHtml(np?.end_ip || '—')}</td><td class="mono">${escapeHtml(np?.prefix_len !== undefined && np?.prefix_len !== null ? `/${np.prefix_len}` : '—')}</td>`)
+          ).join(''), 220) + `</div>`;
+      }
+      const natRules = data.nat_rules || [];
+      if (natRules.length) {
+        html += `<div class="nm-card" data-testid="security-nat-rules"><div class="nm-card-title"><span>NAT Rules</span><span class="pill pill-ok mono">${natRules.length}</span></div>` +
+          renderTable(['Rule', 'Direction / Kind', 'Match', 'Translation / Pool', 'Interface / VRF'], natRules.map((r, idx) => {
+            const matchParts = [
+              r.match_acl ? drillChip('ipv4_acl', r.match_acl, `acl: ${r.match_acl}`, 'policy-chip-in', dev) : '',
+              r.match_route_map ? drillChip('route_policy', r.match_route_map, `rm: ${r.match_route_map}`, '', dev) : '',
+              r.match_prefix ? `<span class="pill mono">${escapeHtml(r.match_prefix)}</span>` : '',
+              r.match_port ? `<span class="pill mono">:${escapeHtml(r.match_port)}</span>` : '',
+            ].filter(Boolean);
+            const xlatParts = [
+              r.pool_name ? drillChip('nat_pool', r.pool_name, `pool: ${r.pool_name}`, 'pill-ok', dev) : '',
+              r.translated_prefix ? `<span class="pill mono">${escapeHtml(r.translated_prefix)}</span>` : '',
+              r.translated_port ? `<span class="pill mono">:${escapeHtml(r.translated_port)}</span>` : '',
+              r.overload ? pill('overload', 'pill-accent') : '',
+            ].filter(Boolean);
+            const ifVrf = [
+              r.interface ? drillChip('interface', r.interface, r.interface, '', dev) : '',
+              r.vrf ? vrfCell(r.vrf, dev) : '',
+            ].filter(Boolean);
+            return `<tr><td class="mono"><strong>${escapeHtml(r.name || `Rule #${idx + 1}`)}</strong></td>` +
+              `<td class="mono">${escapeHtml([r.direction, r.kind].filter(Boolean).join(' · ') || '—')}</td>` +
+              `<td><div class="sv-chips">${matchParts.join('') || '<span class="muted">—</span>'}</div></td>` +
+              `<td><div class="sv-chips">${xlatParts.join('') || '<span class="muted">—</span>'}</div></td>` +
+              `<td><div class="sv-chips">${ifVrf.join('') || '<span class="muted">—</span>'}</div></td></tr>`;
+          }).join(''), 260) + `</div>`;
+      }
+      const appGroups = Object.entries(data.application_groups || {});
+      const appGroupNames = new Set(appGroups.map(([k]) => k));
+      if (appGroups.length) {
+        html += `<div class="nm-card" data-testid="security-application-groups"><div class="nm-card-title"><span>Application Groups</span><span class="pill pill-purple mono">${appGroups.length}</span></div>` +
+          renderTable(['Group Name', 'Members'], appGroups.map(([name, ag]) =>
+            drillRow('app_group', name, dev,
+              `<td class="mono"><strong>${escapeHtml(name)}</strong></td>` +
+              `<td>${renderStructuredValue(ag?.members || [], { device: dev })}</td>`)
+          ).join(''), 220) + `</div>`;
+      }
+      const zpols = data.zone_policies || [];
+      if (zpols.length) {
+        html += `<div class="nm-card" data-testid="security-zone-policies"><div class="nm-card-title"><span>Zone Firewall Policies</span><span class="pill pill-warn mono">${zpols.length}</span></div>` +
+          renderTable(['Policy', 'Zones (Src → Dst)', 'Action', 'Applications / Profiles', 'ACLs / Groups'], zpols.map((zp, idx) => {
+            const act = String(zp.action || 'permit').toLowerCase();
+            const actCls = act.includes('permit') || act.includes('accept') ? 'pill-ok' : 'pill-err';
+            const zones = `${(zp.src_zones || []).join(', ') || 'any'} → ${(zp.dst_zones || []).join(', ') || 'any'}`;
+            const apps = [
+              ...(zp.applications || []).map((a) => appGroupNames.has(a) ? drillChip('app_group', a, a, 'pill-purple', dev) : `<span class="pill mono">${escapeHtml(a)}</span>`),
+              zp.webfilter_profile ? drillChip('webfilter_profile', zp.webfilter_profile, `wf: ${zp.webfilter_profile}`, 'pill-warn', dev) : '',
+            ].filter(Boolean);
+            const refs = [
+              ...(zp.src_object_groups || []).map((g) => drillChip('object_group', g, `src:${g}`, '', dev)),
+              ...(zp.dst_object_groups || []).map((g) => drillChip('object_group', g, `dst:${g}`, '', dev)),
+              ...(zp.match_ipv4_acls || []).map((a) => drillChip('ipv4_acl', a, a, 'policy-chip-in', dev)),
+              ...(zp.match_ipv6_acls || []).map((a) => drillChip('ipv6_acl', a, a, 'policy-chip-in', dev)),
+            ];
+            return `<tr><td class="mono"><strong>${escapeHtml(zp.name || `Policy #${idx + 1}`)}</strong></td>` +
+              `<td class="mono">${escapeHtml(zones)}</td>` +
+              `<td><span class="pill ${actCls}">${escapeHtml(act.toUpperCase())}</span>${zp.enabled === false ? ' ' + pill('disabled', 'pill-err') : ''}</td>` +
+              `<td><div class="sv-chips">${apps.join('') || '<span class="muted">any</span>'}</div></td>` +
+              `<td><div class="sv-chips">${refs.join('') || '<span class="muted">—</span>'}</div></td></tr>`;
+          }).join(''), 260) + `</div>`;
+      }
+      const wfEntries = Object.entries(data.webfilter_profiles || {});
+      if (wfEntries.length) {
+        html += `<div class="nm-card" data-testid="security-webfilter-profiles"><div class="nm-card-title"><span>Webfilter Profiles</span><span class="pill pill-warn mono">${wfEntries.length}</span></div>` +
+          renderTable(['Profile', 'URL Filter ID', 'Entries'], wfEntries.map(([name, wf]) =>
+            drillRow('webfilter_profile', name, dev,
+              `<td class="mono"><strong>${escapeHtml(name)}</strong></td>` +
+              `<td class="mono">${escapeHtml(wf?.url_filter_id ?? '—')}</td>` +
+              `<td class="mono">${escapeHtml((wf?.entries || []).length)} rule(s)</td>`)
+          ).join(''), 220) + `</div>`;
+      }
+      if (data.firewall_sessions && !isEmptyVal(data.firewall_sessions)) {
+        html += `<div data-testid="security-firewall-sessions">` +
+          renderKvCard('Firewall Sessions', kvEntriesFrom(data.firewall_sessions), '<span class="pill pill-accent">Stateful</span>', dev) + `</div>`;
+      }
+      html += renderRemainingKeysHtml(data, handled, dev);
+      return html || `<div class="nm-empty">No security / ACL / NAT policies modeled.</div>`;
+    }
+
+    if (domain === 'overlays') {
+      const handled = new Set(['vxlan_vnis', 'local_evpn_type2_routes', 'mpls', 'srv6', 'sdwan_overlay', 'pbr_policies']);
+      let html = '';
+      const vnis = Object.entries(data.vxlan_vnis || {}).sort(([a], [b]) => Number(a) - Number(b));
+      if (vnis.length) {
+        html += `<div class="nm-card" data-testid="overlays-vxlan-vnis"><div class="nm-card-title"><span>VXLAN VNIs</span><span class="pill pill-purple mono">${vnis.length}</span></div>` +
+          renderTable(['VNI', 'Type', 'VLAN', 'VRF', 'Multicast Group', 'Source Interface', 'Flood Peers'], vnis.map(([key, v]) => {
+            const vniId = String(v?.vni ?? key);
+            const typePill = v?.is_l3 ? '<span class="pill pill-accent mono">L3</span>' : '<span class="pill pill-purple mono">L2</span>';
+            const vlanHtml = v?.vlan ? drillChip('vlan', String(v.vlan), `VLAN ${v.vlan}`, '', dev) : '<span class="muted">—</span>';
+            const srcHtml = v?.source_interface ? drillChip('interface', v.source_interface, v.source_interface, '', dev) : (v?.vtep_ip ? `<span class="mono">${escapeHtml(v.vtep_ip)}</span>` : '<span class="muted">—</span>');
+            const peers = Array.isArray(v?.flood_vteps) && v.flood_vteps.length ? renderStructuredValue(v.flood_vteps, { device: dev }) : '<span class="muted">—</span>';
+            return drillRow('vxlan_vni', vniId, dev,
+              `<td class="mono"><strong>${escapeHtml(vniId)}</strong></td><td>${typePill}</td><td>${vlanHtml}</td>` +
+              `<td>${vrfCell(v?.vrf, dev)}</td><td class="mono">${escapeHtml(v?.multicast_group || '—')}</td><td>${srcHtml}</td><td>${peers}</td>`);
+          }).join(''), 280) + `</div>`;
+      }
+      const evpnRoutes = data.local_evpn_type2_routes || [];
+      if (evpnRoutes.length) {
+        html += `<div class="nm-card" data-testid="overlays-evpn-type2"><div class="nm-card-title"><span>Local EVPN Type-2 Routes</span><span class="pill pill-purple mono">${evpnRoutes.length}</span></div>` +
+          renderTable(['MAC', 'IP', 'VNI', 'VLAN', 'VRF', 'Next-Hop'], evpnRoutes.map((r) => {
+            const vniKey = String(r.vni ?? '');
+            const vniDef = data.vxlan_vnis?.[vniKey];
+            const vlanHtml = vniDef?.vlan ? drillChip('vlan', String(vniDef.vlan), `VLAN ${vniDef.vlan}`, '', dev) : '<span class="muted">—</span>';
+            const vrfHtml = vrfCell(r.vrf || vniDef?.vrf, dev);
+            const nh = [r.vtep_ip, r.origin_node].filter(Boolean).join(' · ') || '—';
+            return `<tr><td class="mono">${escapeHtml(r.mac || '—')}</td><td class="mono">${escapeHtml(r.ip || '—')}</td>` +
+              `<td>${vniKey ? drillChip('vxlan_vni', vniKey, `VNI ${vniKey}`, '', dev) : '<span class="muted">—</span>'}</td>` +
+              `<td>${vlanHtml}</td><td>${vrfHtml}</td><td class="mono">${escapeHtml(nh)}</td></tr>`;
+          }).join(''), 240) + `</div>`;
+      }
+      if (data.mpls && !isEmptyVal(data.mpls)) {
+        const m = data.mpls;
+        const mHandled = new Set(['srgb', 'srlb', 'maximum_sid_depth', 'affinity_map', 'flex_algos', 'ldp', 'rsvp_tunnels', 'sr_policies', 'static_lsps', 'explicit_paths', 'sr_segment_lists', 'sr_odn_colors']);
+        let mHtml = '';
+        const srSummary = [
+          ['SRGB', m.srgb ? `${m.srgb.start}–${m.srgb.end}` : ''],
+          ['SRLB', m.srlb ? `${m.srlb.start}–${m.srlb.end}` : ''],
+          ['Max SID Depth', m.maximum_sid_depth ?? ''],
+          ['Affinity Map', !isEmptyVal(m.affinity_map) ? m.affinity_map : ''],
+          ['Flex Algos', !isEmptyVal(m.flex_algos) ? m.flex_algos : ''],
+        ];
+        mHtml += renderKvCard('MPLS / SR-MPLS Global', srSummary, '<span class="pill pill-accent">SR-MPLS</span>', dev);
+        if (m.ldp && !isEmptyVal(m.ldp)) {
+          const ldp = m.ldp;
+          mHtml += renderKvCard('MPLS LDP', [
+            ['Enabled', ldp.enabled], ['Router ID', ldp.router_id || ''],
+            ['Explicit Null', ldp.explicit_null], ['Label Range', ldp.label_range ? `${ldp.label_range.start}–${ldp.label_range.end}` : ''],
+            ['IGP Sync Delay (s)', ldp.igp_sync_delay_secs ?? ''],
+            ['Interfaces', ldp.interfaces], ['Targeted Peers', ldp.targeted_peers],
+          ], '<span class="pill pill-ok">LDP</span>', dev);
+        }
+        if (Array.isArray(m.rsvp_tunnels) && m.rsvp_tunnels.length) {
+          mHtml += `<div class="nm-card"><div class="nm-card-title"><span>RSVP-TE Tunnels</span><span class="pill pill-accent mono">${m.rsvp_tunnels.length}</span></div>` +
+            renderTable(['Tunnel', 'Destination', 'Source Interface', 'Bandwidth (kbps)', 'Flags', 'State'], m.rsvp_tunnels.map((t) => {
+              const src = t.source_interface ? drillChip('interface', t.source_interface, t.source_interface, '', dev) : '<span class="muted">—</span>';
+              const flags = [t.cspf ? pill('CSPF', 'pill-ok') : '', t.fast_reroute ? pill('FRR', 'pill-accent') : '', t.autoroute_announce ? pill('Autoroute', 'pill-purple') : ''].filter(Boolean).join(' ') || '<span class="muted">—</span>';
+              return `<tr><td class="mono"><strong>${escapeHtml(t.name || '—')}</strong></td><td class="mono">${escapeHtml(t.destination || '—')}</td>` +
+                `<td>${src}</td><td class="mono">${escapeHtml(t.bandwidth_kbps ?? '—')}</td><td>${flags}</td>` +
+                `<td>${t.enabled === false ? pill('down', 'pill-err') : pill('up', 'pill-ok')}</td></tr>`;
+            }).join(''), 220) + `</div>`;
+        }
+        if (Array.isArray(m.sr_policies) && m.sr_policies.length) {
+          mHtml += `<div class="nm-card"><div class="nm-card-title"><span>SR-TE Policies</span><span class="pill pill-purple mono">${m.sr_policies.length}</span></div>` +
+            renderTable(['Policy', 'Color', 'Endpoint', 'Binding SID', 'Candidate Paths', 'Autoroute'], m.sr_policies.map((sp) =>
+              `<tr><td class="mono"><strong>${escapeHtml(sp.name || '—')}</strong></td><td class="mono">${escapeHtml(sp.color ?? '—')}</td>` +
+              `<td class="mono">${escapeHtml(sp.endpoint || '—')}</td><td class="mono">${escapeHtml(sp.binding_sid ?? '—')}</td>` +
+              `<td class="mono">${escapeHtml((sp.candidate_paths || []).length)}</td><td>${sp.autoroute_announce ? pill('yes', 'pill-ok') : '<span class="muted">no</span>'}</td></tr>`
+            ).join(''), 220) + `</div>`;
+        }
+        for (const [k, lbl] of [['static_lsps', 'Static MPLS LSPs'], ['explicit_paths', 'Explicit Paths'], ['sr_segment_lists', 'SR Segment Lists'], ['sr_odn_colors', 'SR ODN Templates']]) {
+          if (!isEmptyVal(m[k])) mHtml += renderKvCard(lbl, [[k, m[k]]], '', dev);
+        }
+        mHtml += renderRemainingKeysHtml(m, mHandled, dev);
+        if (mHtml) html += `<div data-testid="overlays-mpls">${mHtml}</div>`;
+      }
+      if (data.srv6 && !isEmptyVal(data.srv6)) {
+        const s6 = data.srv6;
+        const s6Handled = new Set(['enabled', 'encap_source_address', 'max_srh_sids', 'formats', 'locators', 'static_sids', 'te_policies', 'te_segment_lists', 'odn_colors']);
+        let s6Html = renderKvCard('SRv6 Global', [
+          ['Enabled', s6.enabled], ['Encap Source Address', s6.encap_source_address || ''],
+          ['Max SRH SIDs', s6.max_srh_sids ?? ''], ['Formats', !isEmptyVal(s6.formats) ? s6.formats : ''],
+        ], '<span class="pill pill-purple">SRv6</span>', dev);
+        const locs = Object.entries(s6.locators || {});
+        if (locs.length) {
+          s6Html += `<div class="nm-card"><div class="nm-card-title"><span>SRv6 Locators</span><span class="pill pill-accent mono">${locs.length}</span></div>` +
+            renderTable(['Locator', 'Prefix', 'Algorithm', 'Flags'], locs.map(([name, loc]) =>
+              `<tr><td class="mono"><strong>${escapeHtml(name)}</strong></td><td class="mono">${escapeHtml(loc?.prefix || '—')}</td>` +
+              `<td class="mono">${escapeHtml(loc?.algorithm ?? 0)}</td>` +
+              `<td>${[loc?.anycast ? pill('anycast', 'pill-accent') : '', loc?.psp_usd ? pill('PSP/USD', 'pill-ok') : ''].filter(Boolean).join(' ') || '<span class="muted">—</span>'}</td></tr>`
+            ).join(''), 200) + `</div>`;
+        }
+        const sids = s6.static_sids || [];
+        if (sids.length) {
+          s6Html += `<div class="nm-card"><div class="nm-card-title"><span>SRv6 Static SIDs</span><span class="pill pill-accent mono">${sids.length}</span></div>` +
+            renderTable(['SID', 'Behavior', 'VRF', 'Egress Interface', 'Next-Hop'], sids.map((sd) =>
+              `<tr><td class="mono"><strong>${escapeHtml(sd.sid || '—')}</strong></td><td class="mono">${escapeHtml(sd.behavior || '—')}</td>` +
+              `<td>${vrfCell(sd.vrf, dev)}</td><td>${sd.egress_iface ? drillChip('interface', sd.egress_iface, sd.egress_iface, '', dev) : '<span class="muted">—</span>'}</td>` +
+              `<td class="mono">${escapeHtml(sd.next_hop || '—')}</td></tr>`
+            ).join(''), 200) + `</div>`;
+        }
+        const tePols = s6.te_policies || [];
+        if (tePols.length) {
+          s6Html += `<div class="nm-card"><div class="nm-card-title"><span>SRv6 TE Policies</span><span class="pill pill-purple mono">${tePols.length}</span></div>` +
+            renderTable(['Policy', 'Color', 'Endpoint', 'Locator', 'Binding SID', 'Paths'], tePols.map((tp) =>
+              `<tr><td class="mono"><strong>${escapeHtml(tp.name || '—')}</strong></td><td class="mono">${escapeHtml(tp.color ?? '—')}</td>` +
+              `<td class="mono">${escapeHtml(tp.endpoint || '—')}</td><td class="mono">${escapeHtml(tp.locator || '—')}</td>` +
+              `<td class="mono">${escapeHtml(tp.binding_sid || '—')}</td><td class="mono">${escapeHtml((tp.candidate_paths || []).length)}</td></tr>`
+            ).join(''), 200) + `</div>`;
+        }
+        for (const [k, lbl] of [['te_segment_lists', 'SRv6 TE Segment Lists'], ['odn_colors', 'SRv6 ODN Templates']]) {
+          if (!isEmptyVal(s6[k])) s6Html += renderKvCard(lbl, [[k, s6[k]]], '', dev);
+        }
+        s6Html += renderRemainingKeysHtml(s6, s6Handled, dev);
+        html += `<div data-testid="overlays-srv6">${s6Html}</div>`;
+      }
+      if (data.sdwan_overlay && !isEmptyVal(data.sdwan_overlay)) {
+        const sd = data.sdwan_overlay;
+        const sdHandled = new Set(['site_id', 'system_ip', 'topology_mode', 'tunnel_colors', 'sla_classes', 'path_policies']);
+        let sdHtml = renderKvCard('SD-WAN Overlay', [
+          ['Site ID', sd.site_id ?? ''], ['System IP', sd.system_ip || ''],
+          ['Topology Mode', sd.topology_mode || ''], ['Tunnel Colors', !isEmptyVal(sd.tunnel_colors) ? sd.tunnel_colors : ''],
+          ['SLA Classes', !isEmptyVal(sd.sla_classes) ? sd.sla_classes : ''],
+        ], '<span class="pill pill-ok">SD-WAN</span>', dev);
+        const ppols = sd.path_policies || [];
+        if (ppols.length) {
+          sdHtml += `<div class="nm-card"><div class="nm-card-title"><span>SD-WAN Path Policies</span><span class="pill pill-accent mono">${ppols.length}</span></div>` +
+            renderTable(['Policy', 'SLA Class', 'Match DSCP / Prefix', 'Preferred Colors', 'Backup Colors'], ppols.map((pp) =>
+              `<tr><td class="mono"><strong>${escapeHtml(pp.name || '—')}</strong></td><td class="mono">${escapeHtml(pp.sla_class || '—')}</td>` +
+              `<td class="mono">${escapeHtml([pp.match_dscp !== undefined && pp.match_dscp !== null ? `DSCP ${pp.match_dscp}` : '', pp.match_dst_prefix].filter(Boolean).join(' · ') || 'any')}</td>` +
+              `<td>${renderStructuredValue(pp.preferred_colors || [], { device: dev })}</td>` +
+              `<td>${renderStructuredValue(pp.backup_colors || [], { device: dev })}</td></tr>`
+            ).join(''), 220) + `</div>`;
+        }
+        sdHtml += renderRemainingKeysHtml(sd, sdHandled, dev);
+        html += `<div data-testid="overlays-sdwan">${sdHtml}</div>`;
+      }
+      const pbrEntries = Object.entries(data.pbr_policies || {});
+      if (pbrEntries.length) {
+        html += `<div class="nm-card" data-testid="overlays-pbr-policies"><div class="nm-card-title"><span>Policy-Based Routing (PBR) Policies</span><span class="pill pill-ok mono">${pbrEntries.length}</span></div>` +
+          renderTable(['Policy Name', 'Rules', 'Match ACLs', 'Set Next-Hop / VRF'], pbrEntries.map(([name, pol]) => {
+            const entries = pol?.entries || [];
+            const acls = [...new Set(entries.map((e) => e.match_acl).filter(Boolean))]
+              .map((a) => drillChip('ipv4_acl', a, a, 'policy-chip-in', dev));
+            const actions = entries.map((e) => {
+              if (e.drop) return pill('DROP', 'pill-err');
+              const parts = [e.set_next_hop ? `<span class="pill mono">nh:${escapeHtml(e.set_next_hop)}</span>` : '', e.set_next_vrf ? drillChip('vrf', e.set_next_vrf, `vrf:${e.set_next_vrf}`, '', dev) : ''].filter(Boolean);
+              return parts.join('');
+            }).filter(Boolean);
+            return drillRow('pbr_policy', name, dev,
+              `<td class="mono"><strong>${escapeHtml(name)}</strong></td><td class="mono">${entries.length}</td>` +
+              `<td><div class="sv-chips">${acls.join('') || '<span class="muted">—</span>'}</div></td>` +
+              `<td><div class="sv-chips">${actions.join('') || '<span class="muted">—</span>'}</div></td>`);
+          }).join(''), 240) + `</div>`;
+      }
+      html += renderRemainingKeysHtml(data, handled, dev);
+      return html || `<div class="nm-empty">No overlays / MPLS / SRv6 entries modeled.</div>`;
+    }
+
+    if (domain === 'services') {
+      const handled = new Set(['virtual_servers', 'lb_pools', 'qos_policy_maps', 'qos_class_maps', 'nac_global_enabled', 'nac_user_roles']);
+      let html = '';
+      const vips = Object.entries(data.virtual_servers || {});
+      if (vips.length) {
+        html += `<div class="nm-card" data-testid="services-virtual-servers"><div class="nm-card-title"><span>Virtual Servers (VIPs)</span><span class="pill pill-accent mono">${vips.length}</span></div>` +
+          renderTable(['Name', 'VIP:Port', 'Protocol', 'Pool', 'VRF', 'SNAT / ACL', 'Status'], vips.map(([name, vs]) => {
+            const vipPort = vs?.vip ? `${vs.vip}${vs.vip_port ? `:${vs.vip_port}` : ''}` : '—';
+            const poolHtml = vs?.pool_name ? drillChip('lb_pool', vs.pool_name, vs.pool_name, 'pill-ok', dev) : '<span class="muted">—</span>';
+            const extras = [
+              vs?.snat ? pill(`SNAT: ${vs.snat}`, 'mono') : '',
+              vs?.source_filter_acl ? drillChip('ipv4_acl', vs.source_filter_acl, `acl: ${vs.source_filter_acl}`, 'policy-chip-in', dev) : '',
+            ].filter(Boolean);
+            return drillRow('virtual_server', name, dev,
+              `<td class="mono"><strong>${escapeHtml(name)}</strong></td><td class="mono">${escapeHtml(vipPort)}</td>` +
+              `<td class="mono">${escapeHtml(formatIpProto(vs?.protocol))}</td><td>${poolHtml}</td>` +
+              `<td>${vrfCell(vs?.vrf, dev)}</td><td><div class="sv-chips">${extras.join('') || '<span class="muted">—</span>'}</div></td>` +
+              `<td>${vs?.enabled === false ? pill('disabled', 'pill-err') : pill('enabled', 'pill-ok')}</td>`);
+          }).join(''), 260) + `</div>`;
+      }
+      const pools = Object.entries(data.lb_pools || {});
+      if (pools.length) {
+        html += `<div class="nm-card" data-testid="services-lb-pools"><div class="nm-card-title"><span>Load Balancer Pools</span><span class="pill pill-ok mono">${pools.length}</span></div>` +
+          renderTable(['Pool Name', 'Algorithm', 'Health Monitor', 'Members'], pools.map(([name, p]) => {
+            const mems = (p?.members || []).map((m) => `<span class="pill${m.enabled === false ? ' pill-err' : ''} mono">${escapeHtml(m.address || '?')}${m.port ? `:${escapeHtml(m.port)}` : ''}</span>`);
+            return drillRow('lb_pool', name, dev,
+              `<td class="mono"><strong>${escapeHtml(name)}</strong></td><td class="mono">${escapeHtml(p?.algorithm || '—')}</td>` +
+              `<td class="mono">${escapeHtml(p?.health_monitor || '—')}</td>` +
+              `<td><div class="sv-chips">${mems.join('') || '<span class="muted">none</span>'}</div></td>`);
+          }).join(''), 240) + `</div>`;
+      }
+      const qPols = Object.entries(data.qos_policy_maps || {});
+      if (qPols.length) {
+        html += `<div class="nm-card" data-testid="services-qos-policy-maps"><div class="nm-card-title"><span>QoS Policy-Maps</span><span class="pill pill-warn mono">${qPols.length}</span></div>` +
+          renderTable(['Policy-Map', 'Class-Maps', 'Actions Summary'], qPols.map(([name, pm]) => {
+            const classes = pm?.classes || [];
+            const clsChips = classes.map((c) => drillChip('qos_class_map', c.class_name, c.class_name, 'policy-chip-qos', dev));
+            const acts = classes.map((c) => formatQosActions(c, dev)).filter((x) => !x.includes('muted'));
+            return drillRow('qos_policy_map', name, dev,
+              `<td class="mono"><strong>${escapeHtml(name)}</strong></td>` +
+              `<td><div class="sv-chips">${clsChips.join('') || '<span class="muted">—</span>'}</div></td>` +
+              `<td>${acts[0] || '<span class="muted">—</span>'}${acts.length > 1 ? ` <span class="muted" style="font-size:11px;">(+${acts.length - 1} more)</span>` : ''}</td>`);
+          }).join(''), 260) + `</div>`;
+      }
+      const qCls = Object.entries(data.qos_class_maps || {});
+      if (qCls.length) {
+        html += `<div class="nm-card" data-testid="services-qos-class-maps"><div class="nm-card-title"><span>QoS Class-Maps</span><span class="pill pill-warn mono">${qCls.length}</span></div>` +
+          renderTable(['Class-Map', 'Match Mode', 'Type', 'Clauses'], qCls.map(([name, cm]) => {
+            const clauses = (cm?.clauses || []).slice(0, 6).map((cl) => formatQosClause(cl, dev));
+            return drillRow('qos_class_map', name, dev,
+              `<td class="mono"><strong>${escapeHtml(name)}</strong></td><td class="mono">${escapeHtml(cm?.match_mode || '—')}</td>` +
+              `<td class="mono">${escapeHtml(cm?.class_type || '—')}</td>` +
+              `<td><div class="sv-chips">${clauses.join('') || '<span class="muted">—</span>'}</div></td>`);
+          }).join(''), 240) + `</div>`;
+      }
+      const nacRoles = Object.entries(data.nac_user_roles || {});
+      if (data.nac_global_enabled !== undefined || nacRoles.length) {
+        const nacBadge = data.nac_global_enabled ? '<span class="pill pill-ok">NAC Global: Enabled</span>' : '<span class="pill">NAC Global: Disabled</span>';
+        const rolesTbl = nacRoles.length ? renderTable(['Role Name', 'VLAN', 'Policy', 'Reauth (s)', 'Cached Reauth (s)'], nacRoles.map(([name, nr]) =>
+          drillRow('nac_user_role', name, dev,
+            `<td class="mono"><strong>${escapeHtml(name)}</strong></td>` +
+            `<td>${nr?.vlan_id ? drillChip('vlan', String(nr.vlan_id), `VLAN ${nr.vlan_id}`, '', dev) : '<span class="muted">—</span>'}</td>` +
+            `<td class="mono">${escapeHtml(nr?.policy || '—')}</td>` +
+            `<td class="mono">${escapeHtml(nr?.reauth_period_secs ?? '—')}</td>` +
+            `<td class="mono">${escapeHtml(nr?.cached_reauth_period_secs ?? '—')}</td>`)
+        ).join(''), 220) : '<div class="muted" style="font-size:12px;">No NAC user roles defined.</div>';
+        html += `<div class="nm-card" data-testid="services-nac"><div class="nm-card-title"><span>Network Access Control (NAC / 802.1X)</span>${nacBadge}</div>${rolesTbl}</div>`;
+      }
+      html += renderRemainingKeysHtml(data, handled, dev);
+      return html || `<div class="nm-empty">No services / VIP LB / QoS entries modeled.</div>`;
+    }
+
+    if (domain === 'management') {
+      const handled = new Set(['identity', 'time_and_naming', 'aaa', 'access', 'observability', 'copp', 'pki']);
+      let html = '';
+      if (data?.identity && !isEmptyVal(data.identity)) {
+        html += `<div data-testid="mgmt-identity">` +
+          renderKvCard('Identity & Banners', kvEntriesFrom(data.identity), '<span class="pill pill-accent">Identity</span>', dev) + `</div>`;
+      }
+      if (data?.time_and_naming && !isEmptyVal(data.time_and_naming)) {
+        const tn = data.time_and_naming;
+        let tnHtml = '';
+        const ntpServers = tn.ntp_servers || [];
+        if (ntpServers.length) {
+          tnHtml += `<div class="nm-card"><div class="nm-card-title"><span>NTP Servers</span><span class="pill pill-accent mono">${ntpServers.length}</span></div>` +
+            renderTable(['Address', 'VRF', 'Source Interface', 'Prefer', 'Key ID'], ntpServers.map((s) =>
+              `<tr><td class="mono"><strong>${escapeHtml(s.address || '—')}</strong></td><td>${vrfCell(s.vrf, dev)}</td>` +
+              `<td>${s.source_iface ? drillChip('interface', s.source_iface, s.source_iface, '', dev) : '<span class="muted">—</span>'}</td>` +
+              `<td>${s.prefer ? pill('prefer', 'pill-ok') : '<span class="muted">—</span>'}</td><td class="mono">${escapeHtml(s.key_id ?? '—')}</td></tr>`
+            ).join(''), 200) + `</div>`;
+        }
+        const ntpMeta = [
+          ['NTP Source Interface', tn.ntp_source_iface || ''],
+          ['NTP Keys', tn.ntp_keys && Object.keys(tn.ntp_keys).length ? Object.keys(tn.ntp_keys).map((k) => `${k}: <REDACTED>`).join(', ') : ''],
+          ['NTP Block Syntax', tn.ntp_block_syntax],
+        ];
+        tnHtml += renderKvCard('NTP Settings', ntpMeta, '', dev);
+        const dnsServers = tn.dns_servers || [];
+        if (dnsServers.length) {
+          tnHtml += `<div class="nm-card"><div class="nm-card-title"><span>DNS Servers</span><span class="pill pill-accent mono">${dnsServers.length}</span></div>` +
+            renderTable(['Address', 'VRF', 'Source Interface'], dnsServers.map((s) =>
+              `<tr><td class="mono"><strong>${escapeHtml(s.address || '—')}</strong></td><td>${vrfCell(s.vrf, dev)}</td>` +
+              `<td>${s.source_iface ? drillChip('interface', s.source_iface, s.source_iface, '', dev) : '<span class="muted">—</span>'}</td></tr>`
+            ).join(''), 200) + `</div>`;
+        }
+        tnHtml += renderRemainingKeysHtml(tn, new Set(['ntp_servers', 'ntp_keys', 'ntp_source_iface', 'dns_servers', 'ntp_block_syntax']), dev);
+        html += `<div data-testid="mgmt-time-naming">${tnHtml}</div>`;
+      }
+      if (data?.aaa && !isEmptyVal(data.aaa)) {
+        const aaa = data.aaa;
+        let aaaHtml = '';
+        const users = Object.entries(aaa.local_users || {});
+        if (users.length) {
+          aaaHtml += `<div class="nm-card"><div class="nm-card-title"><span>Local Users</span><span class="pill pill-accent mono">${users.length}</span></div>` +
+            renderTable(['Username', 'Role', 'Privilege', 'Credential', 'SSH Keys'], users.map(([uname, u]) =>
+              `<tr><td class="mono"><strong>${escapeHtml(u?.username || uname)}</strong></td><td class="mono">${escapeHtml(u?.role || '—')}</td>` +
+              `<td class="mono">${escapeHtml(u?.privilege ?? '—')}</td>` +
+              `<td>${u?.secret ? '<span class="secret-badge">🔒 REDACTED</span>' : '<span class="muted">—</span>'}</td>` +
+              `<td class="mono">${escapeHtml((u?.ssh_keys || []).length)}</td></tr>`
+            ).join(''), 220) + `</div>`;
+        }
+        const sgs = Object.entries(aaa.server_groups || {});
+        if (sgs.length) {
+          aaaHtml += `<div class="nm-card"><div class="nm-card-title"><span>AAA Server Groups</span><span class="pill pill-purple mono">${sgs.length}</span></div>` +
+            renderTable(['Group Name', 'Protocol', 'VRF', 'Source Interface', 'Servers'], sgs.map(([gname, g]) =>
+              drillRow('aaa_server_group', gname, dev,
+                `<td class="mono"><strong>${escapeHtml(gname)}</strong></td><td class="mono">${escapeHtml(g?.protocol || '—')}</td>` +
+                `<td>${vrfCell(g?.vrf, dev)}</td><td>${g?.source_iface ? drillChip('interface', g.source_iface, g.source_iface, '', dev) : '<span class="muted">—</span>'}</td>` +
+                `<td class="mono">${escapeHtml((g?.servers || []).length)}</td>`)
+            ).join(''), 200) + `</div>`;
+        }
+        aaaHtml += renderKvCard('AAA Method Lists & Global Settings', [
+          ['Login Lists', aaa.login_lists], ['Enable Lists', aaa.enable_lists],
+          ['Authorization Lists', aaa.authorization_lists], ['Accounting Lists', aaa.accounting_lists],
+          ['TACACS Timeout (s)', aaa.tacacs_timeout_secs ?? ''], ['TACACS Deadtime (m)', aaa.tacacs_deadtime_mins ?? ''],
+          ['TACACS Global Key', aaa.tacacs_global_key ? '<REDACTED>' : ''],
+          ['RADIUS Timeout (s)', aaa.radius_timeout_secs ?? ''], ['RADIUS Deadtime (m)', aaa.radius_deadtime_mins ?? ''],
+          ['Password Policy', aaa.password_policy || ''],
+        ], '', dev);
+        aaaHtml += renderRemainingKeysHtml(aaa, new Set([
+          'local_users', 'server_groups', 'login_lists', 'enable_lists', 'authorization_lists',
+          'accounting_lists', 'tacacs_timeout_secs', 'tacacs_deadtime_mins', 'tacacs_global_key',
+          'tacacs_global_key_type', 'radius_timeout_secs', 'radius_deadtime_mins', 'password_policy',
+        ]), dev);
+        html += `<div data-testid="mgmt-aaa">${aaaHtml}</div>`;
+      }
+      if (data?.access && !isEmptyVal(data.access)) {
+        const acc = data.access;
+        let accHtml = '';
+        if (acc.ssh && !isEmptyVal(acc.ssh)) accHtml += renderKvCard('SSH Service', kvEntriesFrom(acc.ssh), '<span class="pill pill-ok">SSH</span>', dev);
+        const apis = acc.apis || [];
+        if (apis.length) {
+          accHtml += `<div class="nm-card"><div class="nm-card-title"><span>Management APIs (HTTP / HTTPS / eAPI / RESTCONF / NETCONF)</span><span class="pill pill-accent mono">${apis.length}</span></div>` +
+            renderTable(['API', 'State', 'Port', 'VRF', 'TLS Profile', 'ACL'], apis.map((a) =>
+              `<tr><td class="mono"><strong>${escapeHtml(a.kind || '—')}</strong></td>` +
+              `<td>${a.enabled === false ? pill('disabled', 'pill-err') : pill('enabled', 'pill-ok')}</td>` +
+              `<td class="mono">${escapeHtml(a.port ?? '—')}</td><td>${vrfCell(a.vrf, dev)}</td>` +
+              `<td class="mono">${escapeHtml(a.tls_profile || '—')}</td>` +
+              `<td>${a.acl ? drillChip('ipv4_acl', a.acl, a.acl, 'policy-chip-in', dev) : '<span class="muted">—</span>'}</td></tr>`
+            ).join(''), 200) + `</div>`;
+        }
+        const lines = [...(acc.vty_lines || []), ...(acc.console ? [acc.console] : [])];
+        if (lines.length) {
+          accHtml += `<div class="nm-card"><div class="nm-card-title"><span>VTY & Console Lines</span><span class="pill mono">${lines.length}</span></div>` +
+            renderTable(['Line', 'Transport In', 'ACL In (v4/v6)', 'VRF', 'Login Auth', 'Exec Timeout (s)'], lines.map((l) => {
+              const acls = [
+                l.acl_in_v4 ? drillChip('ipv4_acl', l.acl_in_v4, l.acl_in_v4, 'policy-chip-in', dev) : '',
+                l.acl_in_v6 ? drillChip('ipv6_acl', l.acl_in_v6, l.acl_in_v6, 'policy-chip-in', dev) : '',
+              ].filter(Boolean);
+              return `<tr><td class="mono"><strong>${escapeHtml(l.name || 'console')}</strong></td>` +
+                `<td>${renderStructuredValue(l.transport_input || [], { device: dev })}</td>` +
+                `<td><div class="sv-chips">${acls.join('') || '<span class="muted">—</span>'}</div></td>` +
+                `<td>${vrfCell(l.vrf, dev)}</td><td class="mono">${escapeHtml(l.login_authentication || '—')}</td>` +
+                `<td class="mono">${escapeHtml(l.exec_timeout_secs ?? '—')}</td></tr>`;
+            }).join(''), 200) + `</div>`;
+        }
+        accHtml += renderKvCard('Legacy Access Modes', [
+          ['Telnet Listen Mode', acc.telnet_listen_mode || ''],
+          ['Web Listen Mode', acc.web_listen_mode || ''],
+          ['Web SSL', acc.web_ssl],
+        ], '', dev);
+        accHtml += renderRemainingKeysHtml(acc, new Set(['ssh', 'apis', 'vty_lines', 'console', 'telnet_listen_mode', 'web_listen_mode', 'web_ssl']), dev);
+        html += `<div data-testid="mgmt-access">${accHtml}</div>`;
+      }
+      if (data?.observability && !isEmptyVal(data.observability)) {
+        const obs = data.observability;
+        let obsHtml = '';
+        const syslogs = obs.syslog_hosts || [];
+        if (syslogs.length || obs.syslog_buffer_bytes || obs.syslog_source_iface) {
+          obsHtml += `<div class="nm-card"><div class="nm-card-title"><span>Syslog</span><span class="pill pill-accent mono">${syslogs.length} host(s)</span></div>` +
+            kvGrid([['Buffer Bytes', obs.syslog_buffer_bytes ?? ''], ['Source Interface', obs.syslog_source_iface || '']], 'margin-bottom:6px;', dev) +
+            (syslogs.length ? renderTable(['Host', 'VRF', 'Transport / Port', 'Facility / Severity', 'Source Interface'], syslogs.map((s) =>
+              `<tr><td class="mono"><strong>${escapeHtml(s.host || '—')}</strong></td><td>${vrfCell(s.vrf, dev)}</td>` +
+              `<td class="mono">${escapeHtml([s.transport, s.port].filter(Boolean).join(':') || '—')}</td>` +
+              `<td class="mono">${escapeHtml([s.facility, s.min_severity].filter(Boolean).join(' / ') || '—')}</td>` +
+              `<td>${s.source_iface ? drillChip('interface', s.source_iface, s.source_iface, '', dev) : '<span class="muted">—</span>'}</td></tr>`
+            ).join(''), 200) : '') + `</div>`;
+        }
+        if (obs.snmp && !isEmptyVal(obs.snmp)) {
+          const snmp = obs.snmp;
+          const comms = (snmp.communities || []).map((c) => `<span class="secret-badge">🔒 REDACTED</span>${c?.access ? ` <span class="pill mono">${escapeHtml(c.access)}</span>` : ''}${c?.acl ? ' ' + drillChip('ipv4_acl', c.acl, c.acl, 'policy-chip-in', dev) : ''}`);
+          const v3u = (snmp.v3_users || []).map((u) => `<span class="pill mono">${escapeHtml(u?.username || u?.name || 'user')}</span> <span class="secret-badge">🔒 REDACTED</span>`);
+          obsHtml += `<div class="nm-card"><div class="nm-card-title"><span>SNMP</span><span class="secret-badge">🔒 Redacted</span></div>` +
+            kvGrid([
+              ['Contact', snmp.contact || ''], ['Location', snmp.location || ''],
+              ['VRF', snmp.vrf || ''], ['Source Interface', snmp.source_iface || ''],
+              ['v3 Enabled', snmp.v3_enabled], ['v3 Only', snmp.v3_only],
+              ['Engine ID', snmp.engine_id || ''], ['Trap Hosts', snmp.trap_hosts],
+              ['v3 Groups', snmp.v3_groups], ['v3 Views', snmp.v3_views],
+            ], '', dev) +
+            (comms.length ? `<div style="margin-top:6px;"><span class="kv-key">Communities:</span> <div class="sv-chips" style="margin-top:3px;">${comms.join(' ')}</div></div>` : '') +
+            (v3u.length ? `<div style="margin-top:6px;"><span class="kv-key">SNMPv3 Users:</span> <div class="sv-chips" style="margin-top:3px;">${v3u.join(' ')}</div></div>` : '') +
+            `</div>`;
+        }
+        const flows = obs.flow_exporters || [];
+        if (flows.length) {
+          obsHtml += `<div class="nm-card"><div class="nm-card-title"><span>Flow Exporters (sFlow / NetFlow / IPFIX)</span><span class="pill pill-purple mono">${flows.length}</span></div>` +
+            renderTable(['Name', 'Protocol', 'Destination:Port', 'VRF', 'Source Interface', 'Sampling Rate'], flows.map((f) =>
+              `<tr><td class="mono"><strong>${escapeHtml(f.name || '—')}</strong></td><td><span class="pill mono">${escapeHtml(f.protocol || '—')}</span></td>` +
+              `<td class="mono">${escapeHtml(`${f.destination || '—'}${f.port ? `:${f.port}` : ''}`)}</td><td>${vrfCell(f.vrf, dev)}</td>` +
+              `<td>${f.source_iface ? drillChip('interface', f.source_iface, f.source_iface, '', dev) : '<span class="muted">—</span>'}</td>` +
+              `<td class="mono">${escapeHtml(f.sampling_rate ? `1:${f.sampling_rate}` : '—')}</td></tr>`
+            ).join(''), 200) + `</div>`;
+        }
+        if (!isEmptyVal(obs.telemetry_subscriptions) || !isEmptyVal(obs.telemetry_sensor_groups) || !isEmptyVal(obs.telemetry_destination_groups)) {
+          obsHtml += renderKvCard('gNMI / Streaming Telemetry', [
+            ['Subscriptions', obs.telemetry_subscriptions],
+            ['Sensor Groups', obs.telemetry_sensor_groups],
+            ['Destination Groups', obs.telemetry_destination_groups],
+          ], '<span class="pill pill-accent">gNMI</span>', dev);
+        }
+        obsHtml += renderRemainingKeysHtml(obs, new Set([
+          'syslog_hosts', 'syslog_buffer_bytes', 'syslog_source_iface', 'snmp', 'flow_exporters',
+          'telemetry_subscriptions', 'telemetry_sensor_groups', 'telemetry_destination_groups',
+        ]), dev);
+        html += `<div data-testid="mgmt-observability">${obsHtml}</div>`;
+      }
+      if (data?.copp && !isEmptyVal(data.copp)) {
+        html += `<div data-testid="mgmt-copp">` +
+          renderKvCard('Control Plane Policing (CoPP)', kvEntriesFrom(data.copp), '<span class="pill pill-warn">CoPP</span>', dev) + `</div>`;
+      }
+      if (data?.pki && !isEmptyVal(data.pki)) {
+        const pki = data.pki;
+        let pkiHtml = renderKvCard('PKI & TLS Profiles', [
+          ['Trustpoints', pki.trustpoints], ['SSL/TLS Profiles', pki.ssl_profiles], ['Applications', pki.applications],
+        ], '<span class="pill pill-purple">PKI</span>', dev);
+        pkiHtml += renderRemainingKeysHtml(pki, new Set(['trustpoints', 'ssl_profiles', 'applications']), dev);
+        html += `<div data-testid="mgmt-pki">${pkiHtml}</div>`;
+      }
+      if (hasSecrets) html += renderSecretsInventoryHtml(neutral);
+      html += renderRemainingKeysHtml(data, handled, dev);
+      return html || `<div class="nm-empty">No management plane entries modeled.</div>`;
     }
 
     const cards = Object.entries(data).map(([k, v]) => {
-      if (v === null || v === undefined || (Array.isArray(v) && !v.length)) return '';
-      if (typeof v === 'object' && !Array.isArray(v) && !Object.keys(v).length) return '';
+      if (isEmptyVal(v)) return '';
       const subEntries = (typeof v === 'object' && !Array.isArray(v))
         ? Object.entries(v).map(([sk, sv]) => [sk.replace(/_/g, ' '), sv])
         : [[k.replace(/_/g, ' '), v]];
@@ -981,6 +1784,7 @@ pub const STUDIO_JS: &str = r##"
           return `<button type="button" class="nm-tab${slug === activeDom ? ' active' : ''}" data-nm-modal-tab="${slug}">${escapeHtml(label)} <span class="${cnt > 0 ? 'pill pill-accent mono' : 'pill mono'}" style="padding:1px 6px;font-size:10px;">${cnt}</span></button>`;
         }).join('') + `</div>` +
         `<div>${renderNeutralDomainHtml(neutral, activeDom, deviceModel.device)}</div>` +
+        renderDormantStructuresHtml(neutral, deviceModel.device) +
         rawJsonToggle(activeDom, formatDomainRaw(neutral, activeDom, deviceModel.device), 280, 12) +
         (deviceModel.residual_lines?.length
           ? `<details style="margin-top:10px;"><summary class="muted" style="cursor:pointer;font-size:12px;font-weight:600;">ResidualConfig (${deviceModel.residual_lines.length} unmodeled lines)</summary><pre style="max-height:200px;margin-top:6px;">${escapeHtml(deviceModel.residual_lines.join('\n'))}</pre></details>`
@@ -1182,7 +1986,7 @@ pub const STUDIO_JS: &str = r##"
     const neutral = model?.neutral || {};
     const activeDev = model?.device || dev;
 
-    if (['route_policy', 'prefix_list', 'community_list', 'as_path_list', 'route_condition', 'ipv4_acl', 'ipv6_acl', 'pbr_policy', 'qos_policy', 'object_group'].includes(kind)) {
+    if (['route_policy', 'prefix_list', 'community_list', 'as_path_list', 'route_condition', 'ipv4_acl', 'ipv6_acl', 'object_group'].includes(kind)) {
       const { def, kindLabel } = lookupPolicyDefinition(neutral, kind, name);
       drillSub.innerHTML = `${pill(kindLabel, 'pill-accent')} ${activeDev ? drillChip('device', activeDev, activeDev, '', activeDev) : ''}`;
       if (!def) {
@@ -1191,6 +1995,179 @@ pub const STUDIO_JS: &str = r##"
       } else {
         drillBody.innerHTML = renderPolicyStatementsHtml(def, kind, activeDev);
       }
+      return;
+    }
+
+    if (kind === 'pbr_policy') {
+      const def = neutral?.overlays?.pbr_policies?.[name] || neutral?.policy?.route_policies?.[name];
+      drillTitle.textContent = `PBR Policy ${name}`;
+      drillSub.innerHTML = `${pill('PBR Policy', 'pill-ok')} ${activeDev ? drillChip('device', activeDev, activeDev, '', activeDev) : ''}`;
+      if (!def) {
+        drillBody.innerHTML = `<div class="nm-card"><div class="nm-card-title"><span>Reference Not Defined</span><span class="pill policy-undef">⚠ Undefined reference</span></div><p class="muted" style="margin:0;font-size:12.5px;">PBR policy <strong class="mono">${escapeHtml(name)}</strong> not found.</p></div>`;
+        return;
+      }
+      const entries = def.entries || [];
+      const tbl = entries.length ? `<div class="nm-card"><div class="nm-card-title"><span>PBR Rules</span><span class="pill pill-accent mono">${entries.length}</span></div>` +
+        renderTable(['Seq', 'Match ACL', 'Set Next-Hop', 'Set Next-VRF', 'Action'], entries.map((e, i) =>
+          `<tr><td class="mono">${escapeHtml(e.sequence ?? (i + 1))}</td>` +
+          `<td>${e.match_acl ? drillChip('ipv4_acl', e.match_acl, e.match_acl, 'policy-chip-in', activeDev) : '<span class="muted">any</span>'}</td>` +
+          `<td class="mono">${escapeHtml(e.set_next_hop || '—')}</td>` +
+          `<td>${e.set_next_vrf ? drillChip('vrf', e.set_next_vrf, e.set_next_vrf, '', activeDev) : '<span class="muted">—</span>'}</td>` +
+          `<td>${e.drop ? pill('DROP', 'pill-err') : pill('FORWARD', 'pill-ok')}</td></tr>`
+        ).join(''), 280) + `</div>` : renderPolicyStatementsHtml(def, kind, activeDev);
+      drillBody.innerHTML = tbl + rawJsonToggle('pbr_policy', def, 220, 10);
+      return;
+    }
+
+    if (kind === 'lb_pool') {
+      const pool = neutral?.services?.lb_pools?.[name];
+      drillTitle.textContent = `LB Pool ${name}`;
+      drillSub.innerHTML = `${pill('Load Balancer Pool', 'pill-ok')} ${pool?.algorithm ? pill(pool.algorithm, 'mono') : ''} ${activeDev ? drillChip('device', activeDev, activeDev, '', activeDev) : ''}`;
+      if (!pool) { drillBody.innerHTML = `<div class="nm-empty">LB Pool <span class="mono">${escapeHtml(name)}</span> not defined.</div>`; return; }
+      const members = pool.members || [];
+      const memTbl = members.length ? `<div class="nm-card"><div class="nm-card-title"><span>Backend Members</span><span class="pill pill-accent mono">${members.length}</span></div>` +
+        renderTable(['Address', 'Port', 'Weight', 'Track', 'State'], members.map((m) =>
+          `<tr><td class="mono"><strong>${escapeHtml(m.address || '—')}</strong></td><td class="mono">${escapeHtml(m.port ?? '—')}</td>` +
+          `<td class="mono">${escapeHtml(m.weight ?? 1)}</td>` +
+          `<td>${m.track_id !== undefined && m.track_id !== null ? drillChip('track_object', String(m.track_id), `Track ${m.track_id}`, '', activeDev) : '<span class="muted">—</span>'}</td>` +
+          `<td>${m.enabled === false ? pill('disabled', 'pill-err') : pill('enabled', 'pill-ok')}</td></tr>`
+        ).join(''), 260) + `</div>` : '';
+      const refVips = Object.entries(neutral?.services?.virtual_servers || {})
+        .filter(([, vs]) => vs?.pool_name === name)
+        .map(([vn]) => drillChip('virtual_server', vn, vn, '', activeDev));
+      drillBody.innerHTML = renderKvCard('Pool Configuration', [
+        ['Algorithm', pool.algorithm || '—'], ['Health Monitor', pool.health_monitor || '—'],
+      ], '', activeDev) + memTbl + chipsCard('Referencing Virtual Servers', refVips) + rawJsonToggle('lb_pool', pool, 220, 10);
+      return;
+    }
+
+    if (kind === 'nat_pool') {
+      const np = neutral?.security?.nat_pools?.[name];
+      drillTitle.textContent = `NAT Pool ${name}`;
+      drillSub.innerHTML = `${pill('NAT Pool', 'pill-ok')} ${activeDev ? drillChip('device', activeDev, activeDev, '', activeDev) : ''}`;
+      if (!np) { drillBody.innerHTML = `<div class="nm-empty">NAT Pool <span class="mono">${escapeHtml(name)}</span> not defined.</div>`; return; }
+      const refs = (neutral?.security?.nat_rules || []).filter((r) => r.pool_name === name);
+      drillBody.innerHTML = renderKvCard('NAT Pool Range', kvEntriesFrom(np, new Set(['name'])), '', activeDev) +
+        (refs.length ? renderKvCard(`Referencing NAT Rules (${refs.length})`, [['rules', refs]], '', activeDev) : '') +
+        rawJsonToggle('nat_pool', np, 220, 10);
+      return;
+    }
+
+    if (kind === 'app_group') {
+      const ag = neutral?.security?.application_groups?.[name];
+      drillTitle.textContent = `Application Group ${name}`;
+      drillSub.innerHTML = `${pill('Application Group', 'pill-purple')} ${activeDev ? drillChip('device', activeDev, activeDev, '', activeDev) : ''}`;
+      if (!ag) { drillBody.innerHTML = `<div class="nm-empty">Application Group <span class="mono">${escapeHtml(name)}</span> not defined.</div>`; return; }
+      const refPols = (neutral?.security?.zone_policies || [])
+        .filter((zp) => (zp.applications || []).includes(name))
+        .map((zp, i) => `<span class="pill mono">${escapeHtml(zp.name || `Policy #${i + 1}`)}</span>`);
+      drillBody.innerHTML = renderKvCard('Members', [['members', ag.members || []]], '', activeDev) +
+        chipsCard('Referencing Zone Policies', refPols, 'pill-warn') +
+        rawJsonToggle('app_group', ag, 220, 10);
+      return;
+    }
+
+    if (kind === 'bfd_profile') {
+      const prof = neutral?.routing?.bfd_profiles?.[name];
+      drillTitle.textContent = `BFD Profile ${name}`;
+      drillSub.innerHTML = `${pill('BFD Profile', 'pill-accent')} ${prof?.authentication_key ? '<span class="secret-badge">🔒 REDACTED</span>' : ''} ${activeDev ? drillChip('device', activeDev, activeDev, '', activeDev) : ''}`;
+      if (!prof) { drillBody.innerHTML = `<div class="nm-empty">BFD Profile <span class="mono">${escapeHtml(name)}</span> not defined.</div>`; return; }
+      const t = prof.timers || {};
+      drillBody.innerHTML = renderKvCard('BFD Timers & Auth', [
+        ['Desired Min TX (ms)', t.desired_min_tx_ms ?? '—'],
+        ['Required Min RX (ms)', t.required_min_rx_ms ?? '—'],
+        ['Detect Multiplier', t.detect_multiplier ?? '—'],
+        ['Echo Mode', t.echo_mode],
+        ['Authentication', prof.authentication_key ? '<REDACTED>' : ''],
+      ], '', activeDev) + rawJsonToggle('bfd_profile', { ...prof, authentication_key: prof.authentication_key ? '<REDACTED>' : undefined }, 220, 10);
+      return;
+    }
+
+    if (kind === 'track_object') {
+      const obj = neutral?.routing?.track_objects?.[name] || Object.values(neutral?.routing?.track_objects || {}).find((t) => String(t?.id) === String(name));
+      drillTitle.textContent = `Track Object #${name}`;
+      drillSub.innerHTML = `${pill('Track Object', 'pill-accent')} ${activeDev ? drillChip('device', activeDev, activeDev, '', activeDev) : ''}`;
+      if (!obj) { drillBody.innerHTML = `<div class="nm-empty">Track Object <span class="mono">${escapeHtml(name)}</span> not defined.</div>`; return; }
+      drillBody.innerHTML = `<div class="nm-card"><div class="nm-card-title"><span>Target</span>${obj.default_up === false ? pill('default down', 'pill-err') : pill('default up', 'pill-ok')}</div>${formatTrackKind(obj.kind, activeDev)}</div>` +
+        renderKvCard('Track Attributes', kvEntriesFrom(obj), '', activeDev) +
+        rawJsonToggle('track_object', obj, 220, 10);
+      return;
+    }
+
+    if (kind === 'vxlan_vni') {
+      const v = neutral?.overlays?.vxlan_vnis?.[name];
+      drillTitle.textContent = `VXLAN VNI ${name}`;
+      drillSub.innerHTML = `${v?.is_l3 ? pill('L3 VNI', 'pill-accent') : pill('L2 VNI', 'pill-purple')} ${v?.vlan ? drillChip('vlan', String(v.vlan), `VLAN ${v.vlan}`, '', activeDev) : ''} ${v?.vrf ? drillChip('vrf', v.vrf, `VRF ${v.vrf}`, '', activeDev) : ''} ${activeDev ? drillChip('device', activeDev, activeDev, '', activeDev) : ''}`;
+      if (!v) { drillBody.innerHTML = `<div class="nm-empty">VXLAN VNI <span class="mono">${escapeHtml(name)}</span> not defined.</div>`; return; }
+      const evpn = (neutral?.overlays?.local_evpn_type2_routes || []).filter((r) => String(r.vni) === String(name));
+      const evpnTbl = evpn.length ? `<div class="nm-card"><div class="nm-card-title"><span>Local EVPN Type-2 Routes</span><span class="pill pill-purple mono">${evpn.length}</span></div>` +
+        renderTable(['MAC', 'IP', 'VTEP IP', 'Origin'], evpn.map((r) =>
+          `<tr><td class="mono">${escapeHtml(r.mac || '—')}</td><td class="mono">${escapeHtml(r.ip || '—')}</td><td class="mono">${escapeHtml(r.vtep_ip || '—')}</td><td class="mono">${escapeHtml(r.origin_node || '—')}</td></tr>`
+        ).join(''), 200) + `</div>` : '';
+      drillBody.innerHTML = renderKvCard('VNI Configuration', kvEntriesFrom(v), '', activeDev) + evpnTbl + rawJsonToggle('vxlan_vni', v, 220, 10);
+      return;
+    }
+
+    if (kind === 'qos_class_map') {
+      const cm = neutral?.services?.qos_class_maps?.[name];
+      drillTitle.textContent = `QoS Class-Map ${name}`;
+      drillSub.innerHTML = `${pill('QoS Class-Map', 'pill-warn')} ${cm?.match_mode ? pill(cm.match_mode, 'mono') : ''} ${activeDev ? drillChip('device', activeDev, activeDev, '', activeDev) : ''}`;
+      if (!cm) { drillBody.innerHTML = `<div class="nm-empty">QoS Class-Map <span class="mono">${escapeHtml(name)}</span> not defined.</div>`; return; }
+      const clauses = cm.clauses || [];
+      const clauseHtml = clauses.length
+        ? `<div class="nm-card"><div class="nm-card-title"><span>Match Clauses</span><span class="pill pill-accent mono">${clauses.length}</span></div><div class="sv-chips">${clauses.map((cl) => formatQosClause(cl, activeDev)).join('')}</div></div>`
+        : '';
+      const refPms = Object.entries(neutral?.services?.qos_policy_maps || {})
+        .filter(([, pm]) => (pm?.classes || []).some((c) => c.class_name === name))
+        .map(([pn]) => drillChip('qos_policy_map', pn, pn, 'policy-chip-qos', activeDev));
+      drillBody.innerHTML = renderKvCard('Class-Map Metadata', [
+        ['Match Mode', cm.match_mode || '—'], ['Class Type', cm.class_type || '—'], ['Description', cm.description || ''],
+      ], '', activeDev) + clauseHtml + chipsCard('Referencing Policy-Maps', refPms, 'pill-warn') + rawJsonToggle('qos_class_map', cm, 220, 10);
+      return;
+    }
+
+    if (kind === 'qos_policy_map' || kind === 'qos_policy') {
+      const pm = neutral?.services?.qos_policy_maps?.[name];
+      if (!pm && neutral?.services?.qos_class_maps?.[name]) {
+        return renderDrillContent({ ...entry, kind: 'qos_class_map' });
+      }
+      drillTitle.textContent = `QoS Policy-Map ${name}`;
+      drillSub.innerHTML = `${pill('QoS Policy-Map', 'pill-warn')} ${activeDev ? drillChip('device', activeDev, activeDev, '', activeDev) : ''}`;
+      if (!pm) { drillBody.innerHTML = `<div class="nm-empty">QoS Policy-Map <span class="mono">${escapeHtml(name)}</span> not defined.</div>`; return; }
+      const classes = pm.classes || [];
+      const clsTbl = classes.length ? `<div class="nm-card"><div class="nm-card-title"><span>Policy Classes & Actions</span><span class="pill pill-warn mono">${classes.length}</span></div>` +
+        renderTable(['Class-Map', 'Shaping / Policing / Queueing Actions'], classes.map((c) =>
+          `<tr><td>${drillChip('qos_class_map', c.class_name, c.class_name, 'policy-chip-qos', activeDev)}</td><td>${formatQosActions(c, activeDev)}</td></tr>`
+        ).join(''), 280) + `</div>` : '';
+      drillBody.innerHTML = clsTbl + rawJsonToggle('qos_policy_map', pm, 220, 10);
+      return;
+    }
+
+    if (['security_zone', 'webfilter_profile', 'virtual_server', 'nac_user_role'].includes(kind)) {
+      const lookup = {
+        security_zone: [neutral?.security?.security_zones?.[name], 'Security Zone'],
+        webfilter_profile: [neutral?.security?.webfilter_profiles?.[name], 'Webfilter Profile'],
+        virtual_server: [neutral?.services?.virtual_servers?.[name], 'Virtual Server'],
+        nac_user_role: [neutral?.services?.nac_user_roles?.[name], 'NAC User Role'],
+      }[kind];
+      const [obj, lbl] = lookup;
+      drillTitle.textContent = `${lbl} ${name}`;
+      drillSub.innerHTML = `${pill(lbl, 'pill-accent')} ${activeDev ? drillChip('device', activeDev, activeDev, '', activeDev) : ''}`;
+      drillBody.innerHTML = obj
+        ? renderKvCard(`${lbl} Details`, kvEntriesFrom(obj, new Set(['name'])), '', activeDev) + rawJsonToggle(kind, obj, 220, 10)
+        : `<div class="nm-empty">${escapeHtml(lbl)} <span class="mono">${escapeHtml(name)}</span> not defined.</div>`;
+      return;
+    }
+
+    if (['ospfv3_process', 'eigrp_process', 'rip_process'].includes(kind)) {
+      const list = kind === 'ospfv3_process' ? neutral?.routing?.ospfv3_processes
+        : kind === 'eigrp_process' ? neutral?.routing?.eigrp_processes : neutral?.routing?.rip_processes;
+      const obj = (list || [])[Number(extra)] || (list || [])[0];
+      const lbl = kind === 'ospfv3_process' ? 'OSPFv3' : kind === 'eigrp_process' ? 'EIGRP' : 'RIP';
+      drillTitle.textContent = `${lbl} Process ${name}`;
+      drillBody.innerHTML = obj
+        ? renderKvCard(`${lbl} Process Details`, kvEntriesFrom(obj), '', activeDev) + rawJsonToggle(kind, obj, 220, 10)
+        : `<div class="nm-empty">${lbl} process not found.</div>`;
       return;
     }
 
@@ -1419,20 +2396,39 @@ pub const STUDIO_JS: &str = r##"
     if (zLabel) zLabel.textContent = `${Math.round(scale * 100)}%`;
     updateZoomDeclutter();
   };
-  const fitCanvas = () => {
+  const initialSvgVb = svg?.viewBox?.baseVal;
+  const graphNativeW = (initialSvgVb && initialSvgVb.width > 0) ? initialSvgVb.width : 0;
+  const graphNativeH = (initialSvgVb && initialSvgVb.height > 0) ? initialSvgVb.height : 0;
+
+  const fitCanvas = (initial = false) => {
     if (!svg || !stage) { tx = 0; ty = 0; scale = 1; updateTransform(); return; }
-    const vb = svg.viewBox?.baseVal;
     const rect = stage.getBoundingClientRect();
-    if (!vb || vb.width <= 0 || vb.height <= 0 || rect.width <= 0 || rect.height <= 0) {
+    const gw = graphNativeW || svg.viewBox?.baseVal?.width || 0;
+    const gh = graphNativeH || svg.viewBox?.baseVal?.height || 0;
+    if (gw <= 0 || gh <= 0 || rect.width <= 0 || rect.height <= 0) {
       tx = 0; ty = 0; scale = 1; updateTransform(); return;
     }
-    const pad = 24;
-    const fitX = (rect.width - pad * 2) / vb.width;
-    const fitY = (rect.height - pad * 2) / vb.height;
-    const fitRatio = Math.min(fitX, fitY);
-    scale = Math.max(0.35, Math.min(1.15, fitRatio > 0 ? fitRatio : 1));
-    tx = (vb.width * (1 - scale)) / 2;
-    ty = Math.max(0, (vb.height * (1 - scale)) / 2);
+    // Sync SVG viewBox to stage pixel dimensions (1 SVG unit = 1 CSS pixel) so
+    // #viz-viewport transform is the SOLE scale — eliminates double-scaling postage stamp.
+    svg.setAttribute('viewBox', `0 0 ${rect.width.toFixed(1)} ${rect.height.toFixed(1)}`);
+    svg.setAttribute('width', String(Math.round(rect.width)));
+    svg.setAttribute('height', String(Math.round(rect.height)));
+    const bgRect = svg.querySelector('.viz-bg');
+    if (bgRect) { bgRect.setAttribute('width', '100%'); bgRect.setAttribute('height', '100%'); }
+
+    const padX = Math.max(16, rect.width * 0.04);
+    const padY = Math.max(16, rect.height * 0.04);
+    const fitRatio = Math.min((rect.width - padX * 2) / gw, (rect.height - padY * 2) / gh);
+    const tightFit = Math.max(0.15, Math.min(1.15, fitRatio > 0 ? fitRatio : 1));
+    if (initial && tightFit < 0.55) {
+      scale = 0.55;
+      tx = (rect.width - gw * scale) / 2;
+      ty = padY;
+    } else {
+      scale = tightFit;
+      tx = (rect.width - gw * scale) / 2;
+      ty = (rect.height - gh * scale) / 2;
+    }
     updateTransform();
   };
   const zoomAt = (factor, cx, cy) => {
@@ -1788,8 +2784,8 @@ pub const STUDIO_JS: &str = r##"
         drawer?.classList.add('is-open');
       });
     });
-    // Auto-fit wide graphs cleanly on initial mount
-    fitCanvas();
+    // Auto-fit wide graphs cleanly on initial mount with readable default zoom floor
+    fitCanvas(true);
 
     stage.addEventListener('pointerdown', (ev) => {
       if (ev.target.closest('.viz-node, .viz-edge, .canvas-toolbar')) return;
@@ -1831,7 +2827,7 @@ pub const STUDIO_JS: &str = r##"
     const zoomCenter = (factor) => () => { const vb = svg.viewBox.baseVal; zoomAt(factor, vb.width / 2, vb.height / 2); };
     onClick('viz-zoom-in', zoomCenter(1.22));
     onClick('viz-zoom-out', zoomCenter(0.82));
-    onClick('viz-fit', fitCanvas);
+    onClick('viz-fit', () => fitCanvas(false));
     onClick('viz-reset', () => { fitCanvas(); closeDrawer(); });
   }
 
@@ -1905,7 +2901,7 @@ pub const STUDIO_JS: &str = r##"
       return { w, h };
     };
 
-    const fitCanvas2D = () => {
+    const fitCanvas2D = (initial = false) => {
       const { w, h } = resizeCanvas();
       if (!graph.nodes.length) { cTx = 0; cTy = 0; cScale = 1; scheduleDraw(); return; }
       let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
@@ -1915,12 +2911,21 @@ pub const STUDIO_JS: &str = r##"
         if (n.y < minY) minY = n.y;
         if (n.y > maxY) maxY = n.y;
       });
-      const bw = Math.max(240, (maxX - minX) + NODE_W + 120);
-      const bh = Math.max(180, (maxY - minY) + NODE_H + 120);
-      cScale = Math.max(0.05, Math.min(1.35, Math.min((w - 48) / bw, (h - 48) / bh)));
+      const bw = Math.max(240, (maxX - minX) + NODE_W + 80);
+      const bh = Math.max(180, (maxY - minY) + NODE_H + 80);
+      const padX = Math.max(16, w * 0.04);
+      const padY = Math.max(16, h * 0.04);
+      const tightFit = Math.max(0.05, Math.min(1.35, Math.min((w - padX * 2) / bw, (h - padY * 2) / bh)));
       const midX = (minX + maxX) / 2, midY = (minY + maxY) / 2;
-      cTx = w / 2 - midX * cScale;
-      cTy = h / 2 - midY * cScale;
+      if (initial && tightFit < 0.55 && graph.nodes.length <= 120) {
+        cScale = 0.55;
+        cTx = w / 2 - midX * cScale;
+        cTy = padY - (minY - NODE_H / 2) * cScale;
+      } else {
+        cScale = tightFit;
+        cTx = w / 2 - midX * cScale;
+        cTy = h / 2 - midY * cScale;
+      }
       const zLabel = $('viz-zoom-pct');
       if (zLabel && canvasActive) zLabel.textContent = `${Math.round(cScale * 100)}%`;
       scheduleDraw();
