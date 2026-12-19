@@ -1,10 +1,4 @@
-"""Smoke tests for full Batfish-parity PyO3 FFI veneers on ``NetworkSnapshot``.
-
-Exercises EIGRP/RIP convergence, Minesweeper symbolic route-policy verification,
-loop and multipath consistency detection, ACL comparison and line matching,
-prefix tracing, introspection/outlier/same-name diagnostics, and Batfish
-specifier resolution strictly using RFC 5737 documentation IP ranges.
-"""
+"""Smoke tests for full Batfish-parity PyO3 FFI veneers on ``NetworkSnapshot``."""
 
 from __future__ import annotations
 
@@ -14,128 +8,99 @@ from hier_config import HConfig, Platform
 from hier_config.experimental import AnswerTable, NetworkSnapshot
 
 
-def test_eigrp_edges_and_rip_routes_ffi() -> None:
-    """EIGRP adjacencies and RIP route convergence are exposed via FFI."""
-    r1 = HConfig.from_lines(
-        Platform.CISCO_IOS,
-        (
-            "hostname r1",
-            "interface Loopback0",
-            " ip address 198.51.100.1 255.255.255.255",
-            " no shutdown",
-            "interface GigabitEthernet0/0",
-            " ip address 192.0.2.1 255.255.255.252",
-            " no shutdown",
-            "router eigrp 100",
-            " network 192.0.2.0 0.0.0.3",
-            " network 198.51.100.1 0.0.0.0",
-            " no auto-summary",
-        ),
-    )
-    r2 = HConfig.from_lines(
-        Platform.CISCO_IOS,
-        (
-            "hostname r2",
-            "interface Loopback0",
-            " ip address 198.51.100.2 255.255.255.255",
-            " no shutdown",
-            "interface GigabitEthernet0/0",
-            " ip address 192.0.2.2 255.255.255.252",
-            " no shutdown",
-            "router eigrp 100",
-            " network 192.0.2.0 0.0.0.3",
-            " network 198.51.100.2 0.0.0.0",
-            " no auto-summary",
-        ),
-    )
-    snap = NetworkSnapshot()
-    snap.add_hconfig("r1", r1)
-    snap.add_hconfig("r2", r2)
-    snap.add_layer1_edge("r1", "GigabitEthernet0/0", "r2", "GigabitEthernet0/0")
+def _ios(lines: tuple[str, ...]) -> HConfig:
+    return HConfig.from_lines(Platform.CISCO_IOS, lines)
 
+
+def _pair_snapshot(
+    a_name: str, a_lines: tuple[str, ...], b_name: str, b_lines: tuple[str, ...]
+) -> NetworkSnapshot:
+    snap = NetworkSnapshot()
+    snap.add_hconfig(a_name, _ios(a_lines))
+    snap.add_hconfig(b_name, _ios(b_lines))
+    snap.add_layer1_edge(a_name, "GigabitEthernet0/0", b_name, "GigabitEthernet0/0")
+    return snap
+
+
+def test_eigrp_edges_and_rip_routes_ffi() -> None:
+    def _eigrp_rtr(name: str, lo: str, gi: str) -> tuple[str, ...]:
+        return (
+            f"hostname {name}",
+            "interface Loopback0",
+            f" ip address {lo} 255.255.255.255",
+            " no shutdown",
+            "interface GigabitEthernet0/0",
+            f" ip address {gi} 255.255.255.252",
+            " no shutdown",
+            "router eigrp 100",
+            " network 192.0.2.0 0.0.0.3",
+            f" network {lo} 0.0.0.0",
+            " no auto-summary",
+        )
+
+    snap = _pair_snapshot(
+        "r1",
+        _eigrp_rtr("r1", "198.51.100.1", "192.0.2.1"),
+        "r2",
+        _eigrp_rtr("r2", "198.51.100.2", "192.0.2.2"),
+    )
     edges = snap.eigrp_edges()
     assert isinstance(edges, AnswerTable)
-    assert edges.question == "eigrp_edges"
-    assert len(edges) == 2
+    assert (edges.question, len(edges)) == ("eigrp_edges", 2)
     assert all(row["ASN"] == 100 for row in edges.rows())
-
-    eigrp_routes = snap.routes(protocols=["eigrp"])
     assert any(
-        row["node"] == "r1" and row["network"] == "198.51.100.2/32"
-        for row in eigrp_routes.rows()
+        r["node"] == "r1" and r["network"] == "198.51.100.2/32"
+        for r in snap.routes(protocols=["eigrp"]).rows()
     )
 
-    rip1 = HConfig.from_lines(
-        Platform.CISCO_IOS,
-        (
-            "hostname rip1",
+    def _rip_rtr(name: str, lo: str, gi: str) -> tuple[str, ...]:
+        return (
+            f"hostname {name}",
             "interface Loopback0",
-            " ip address 203.0.113.1 255.255.255.255",
+            f" ip address {lo} 255.255.255.255",
             " no shutdown",
             "interface GigabitEthernet0/0",
-            " ip address 192.0.2.5 255.255.255.252",
+            f" ip address {gi} 255.255.255.252",
             " no shutdown",
             "router rip",
             " version 2",
             " network 192.0.2.0",
             " network 203.0.113.0",
             " no auto-summary",
-        ),
-    )
-    rip2 = HConfig.from_lines(
-        Platform.CISCO_IOS,
-        (
-            "hostname rip2",
-            "interface Loopback0",
-            " ip address 203.0.113.2 255.255.255.255",
-            " no shutdown",
-            "interface GigabitEthernet0/0",
-            " ip address 192.0.2.6 255.255.255.252",
-            " no shutdown",
-            "router rip",
-            " version 2",
-            " network 192.0.2.0",
-            " network 203.0.113.0",
-            " no auto-summary",
-        ),
-    )
-    rip_snap = NetworkSnapshot()
-    rip_snap.add_hconfig("rip1", rip1)
-    rip_snap.add_hconfig("rip2", rip2)
-    rip_snap.add_layer1_edge(
+        )
+
+    rip_snap = _pair_snapshot(
         "rip1",
-        "GigabitEthernet0/0",
+        _rip_rtr("rip1", "203.0.113.1", "192.0.2.5"),
         "rip2",
-        "GigabitEthernet0/0",
+        _rip_rtr("rip2", "203.0.113.2", "192.0.2.6"),
     )
-    rip_routes = rip_snap.routes(protocols=["rip"])
     assert any(
-        row["node"] == "rip1" and row["network"] == "203.0.113.2/32"
-        for row in rip_routes.rows()
+        r["node"] == "rip1" and r["network"] == "203.0.113.2/32"
+        for r in rip_snap.routes(protocols=["rip"]).rows()
     )
 
 
 def test_minesweeper_route_policy_verification_ffi() -> None:
-    """Minesweeper search_route_policies() and compare_route_policies() work via FFI."""
-    r1 = HConfig.from_lines(
-        Platform.CISCO_IOS,
-        (
-            "hostname r1",
-            "ip prefix-list CUST seq 10 permit 198.51.100.0/24 le 25",
-            "route-map POL_A permit 10",
-            " match ip address prefix-list CUST",
-            " set local-preference 200",
-            "route-map POL_B permit 10",
-            " match ip address prefix-list CUST",
-            " set local-preference 200",
-            "route-map POL_C permit 10",
-            " match ip address prefix-list CUST",
-            " set local-preference 150",
+    snap = NetworkSnapshot()
+    snap.add_hconfig(
+        "r1",
+        _ios(
+            (
+                "hostname r1",
+                "ip prefix-list CUST seq 10 permit 198.51.100.0/24 le 25",
+                "route-map POL_A permit 10",
+                " match ip address prefix-list CUST",
+                " set local-preference 200",
+                "route-map POL_B permit 10",
+                " match ip address prefix-list CUST",
+                " set local-preference 200",
+                "route-map POL_C permit 10",
+                " match ip address prefix-list CUST",
+                " set local-preference 150",
+            )
         ),
     )
-    snap = NetworkSnapshot()
-    snap.add_hconfig("r1", r1)
-
     search = snap.search_route_policies(
         "POL_A",
         action="permit",
@@ -145,31 +110,22 @@ def test_minesweeper_route_policy_verification_ffi() -> None:
         node="r1",
     )
     assert isinstance(search, AnswerTable)
-    assert search.question == "search_route_policies"
-    assert len(search) == 1
-    assert search.rows()[0]["Action"] == "PERMIT"
-
-    equiv = snap.compare_route_policies("r1", "POL_A", "POL_B")
-    assert equiv.question == "compare_route_policies"
-    assert len(equiv) == 0
-
-    diff = snap.compare_route_policies(
-        "r1",
-        "POL_A",
-        "POL_C",
-        prefix="198.51.100.0/24",
+    assert (search.question, len(search), search.rows()[0]["Action"]) == (
+        "search_route_policies",
+        1,
+        "PERMIT",
     )
-    assert len(diff) == 1
-    assert diff.rows()[0]["Node"] == "r1"
-
+    equiv = snap.compare_route_policies("r1", "POL_A", "POL_B")
+    assert (equiv.question, len(equiv)) == ("compare_route_policies", 0)
+    diff = snap.compare_route_policies("r1", "POL_A", "POL_C", prefix="198.51.100.0/24")
+    assert (len(diff), diff.rows()[0]["Node"]) == (1, "r1")
     with pytest.raises(ValueError, match="route policy action"):
         snap.search_route_policies("POL_A", action="bogus")
 
 
 def test_detect_loops_and_multipath_consistency_ffi() -> None:
-    """detect_loops() catches static loops and multipath_consistency() catches ECMP drift."""
-    loop_r1 = HConfig.from_lines(
-        Platform.CISCO_IOS,
+    loop_snap = _pair_snapshot(
+        "r1",
         (
             "hostname r1",
             "interface GigabitEthernet0/0",
@@ -177,9 +133,7 @@ def test_detect_loops_and_multipath_consistency_ffi() -> None:
             " no shutdown",
             "ip route 203.0.113.0 255.255.255.0 192.0.2.2",
         ),
-    )
-    loop_r2 = HConfig.from_lines(
-        Platform.CISCO_IOS,
+        "r2",
         (
             "hostname r2",
             "interface GigabitEthernet0/0",
@@ -188,103 +142,91 @@ def test_detect_loops_and_multipath_consistency_ffi() -> None:
             "ip route 203.0.113.0 255.255.255.0 192.0.2.1",
         ),
     )
-    loop_snap = NetworkSnapshot()
-    loop_snap.add_hconfig("r1", loop_r1)
-    loop_snap.add_hconfig("r2", loop_r2)
-    loop_snap.add_layer1_edge("r1", "GigabitEthernet0/0", "r2", "GigabitEthernet0/0")
-
     loops = loop_snap.detect_loops()
     assert loops.question == "detect_loops"
     assert len(loops) >= 1
 
-    # ECMP multipath inconsistency: r1 load-balances to r2 and r3; r3 denies traffic
-    src = HConfig.from_lines(
-        Platform.CISCO_IOS,
-        (
-            "hostname src",
-            "interface GigabitEthernet0/0",
-            " ip address 192.0.2.1 255.255.255.252",
-            " no shutdown",
-            "interface GigabitEthernet0/1",
-            " ip address 192.0.2.5 255.255.255.252",
-            " no shutdown",
-            "ip route 198.51.100.1 255.255.255.255 192.0.2.2",
-            "ip route 198.51.100.1 255.255.255.255 192.0.2.6",
-        ),
-    )
-    ok_hop = HConfig.from_lines(
-        Platform.CISCO_IOS,
-        (
-            "hostname ok_hop",
-            "interface GigabitEthernet0/0",
-            " ip address 192.0.2.2 255.255.255.252",
-            " no shutdown",
-            "interface Loopback0",
-            " ip address 198.51.100.1 255.255.255.255",
-            " no shutdown",
-        ),
-    )
-    deny_hop = HConfig.from_lines(
-        Platform.CISCO_IOS,
-        (
-            "hostname deny_hop",
-            "ip access-list extended BLOCK_ALL",
-            " deny ip any any",
-            "interface GigabitEthernet0/0",
-            " ip address 192.0.2.6 255.255.255.252",
-            " ip access-group BLOCK_ALL in",
-            " no shutdown",
-            "interface Loopback0",
-            " ip address 198.51.100.1 255.255.255.255",
-            " no shutdown",
-        ),
-    )
     ecmp_snap = NetworkSnapshot()
-    ecmp_snap.add_hconfig("src", src)
-    ecmp_snap.add_hconfig("ok_hop", ok_hop)
-    ecmp_snap.add_hconfig("deny_hop", deny_hop)
-    ecmp_snap.add_layer1_edge(
+    ecmp_snap.add_hconfig(
         "src",
-        "GigabitEthernet0/0",
+        _ios(
+            (
+                "hostname src",
+                "interface GigabitEthernet0/0",
+                " ip address 192.0.2.1 255.255.255.252",
+                " no shutdown",
+                "interface GigabitEthernet0/1",
+                " ip address 192.0.2.5 255.255.255.252",
+                " no shutdown",
+                "ip route 198.51.100.1 255.255.255.255 192.0.2.2",
+                "ip route 198.51.100.1 255.255.255.255 192.0.2.6",
+            )
+        ),
+    )
+    ecmp_snap.add_hconfig(
         "ok_hop",
-        "GigabitEthernet0/0",
+        _ios(
+            (
+                "hostname ok_hop",
+                "interface GigabitEthernet0/0",
+                " ip address 192.0.2.2 255.255.255.252",
+                " no shutdown",
+                "interface Loopback0",
+                " ip address 198.51.100.1 255.255.255.255",
+                " no shutdown",
+            )
+        ),
+    )
+    ecmp_snap.add_hconfig(
+        "deny_hop",
+        _ios(
+            (
+                "hostname deny_hop",
+                "ip access-list extended BLOCK_ALL",
+                " deny ip any any",
+                "interface GigabitEthernet0/0",
+                " ip address 192.0.2.6 255.255.255.252",
+                " ip access-group BLOCK_ALL in",
+                " no shutdown",
+                "interface Loopback0",
+                " ip address 198.51.100.1 255.255.255.255",
+                " no shutdown",
+            )
+        ),
     )
     ecmp_snap.add_layer1_edge(
-        "src",
-        "GigabitEthernet0/1",
-        "deny_hop",
-        "GigabitEthernet0/0",
+        "src", "GigabitEthernet0/0", "ok_hop", "GigabitEthernet0/0"
     )
-
+    ecmp_snap.add_layer1_edge(
+        "src", "GigabitEthernet0/1", "deny_hop", "GigabitEthernet0/0"
+    )
     mp = ecmp_snap.multipath_consistency()
     assert mp.question == "multipath_consistency"
     assert len(mp) >= 1
 
 
 def test_compare_filters_find_matching_and_prefix_tracer_ffi() -> None:
-    """compare_filters(), find_matching_filter_lines(), and prefix_tracer() work."""
-    r1 = HConfig.from_lines(
-        Platform.CISCO_IOS,
-        (
-            "hostname r1",
-            "ip access-list extended ACL_A",
-            " permit tcp any 198.51.100.0 0.0.0.255 eq 443",
-            " deny ip any any",
-            "ip access-list extended ACL_B",
-            " permit tcp any 198.51.100.0 0.0.0.255 eq 80",
-            " deny ip any any",
-            "interface Loopback0",
-            " ip address 198.51.100.1 255.255.255.255",
-            " no shutdown",
+    snap = NetworkSnapshot()
+    snap.add_hconfig(
+        "r1",
+        _ios(
+            (
+                "hostname r1",
+                "ip access-list extended ACL_A",
+                " permit tcp any 198.51.100.0 0.0.0.255 eq 443",
+                " deny ip any any",
+                "ip access-list extended ACL_B",
+                " permit tcp any 198.51.100.0 0.0.0.255 eq 80",
+                " deny ip any any",
+                "interface Loopback0",
+                " ip address 198.51.100.1 255.255.255.255",
+                " no shutdown",
+            )
         ),
     )
-    snap = NetworkSnapshot()
-    snap.add_hconfig("r1", r1)
-
     cmp_table = snap.compare_filters("r1", "ACL_A", "ACL_B")
     assert cmp_table.question == "compare_filters"
     assert len(cmp_table) >= 1
-
     matching = snap.find_matching_filter_lines(
         node="r1",
         filter_name="ACL_A",
@@ -293,94 +235,83 @@ def test_compare_filters_find_matching_and_prefix_tracer_ffi() -> None:
         dst_ports=[443],
         action="permit",
     )
-    assert matching.question == "find_matching_filter_lines"
-    assert len(matching) == 1
-
+    assert (matching.question, len(matching)) == ("find_matching_filter_lines", 1)
     traced = snap.prefix_tracer("198.51.100.1/32")
     assert traced.question == "prefix_tracer"
     assert len(traced) >= 1
     assert traced.rows()[0]["Node"] == "r1"
-
     with pytest.raises(ValueError, match="ACL action"):
         snap.find_matching_filter_lines(action="invalid")
 
 
 def test_introspection_outliers_and_specifiers_ffi() -> None:
-    """Introspection, outliers, same-name comparison, and specifiers work via FFI."""
-    r1 = HConfig.from_lines(
-        Platform.CISCO_IOS,
-        (
-            "hostname r1",
+    def _edge(name: str, acl_line: str, mtu: int, ip: str, *, bind: bool) -> HConfig:
+        lines = [
+            f"hostname {name}",
             "ip access-list extended EDGE_IN",
-            " permit tcp any 198.51.100.0 0.0.0.255 eq 443",
+            f" {acl_line}",
             "interface GigabitEthernet0/0",
-            " mtu 9000",
-            " ip address 192.0.2.1 255.255.255.252",
-            " ip access-group EDGE_IN in",
+            f" mtu {mtu}",
+            f" ip address {ip} 255.255.255.252",
+            *([" ip access-group EDGE_IN in"] if bind else []),
             " no shutdown",
-        ),
-    )
-    r2 = HConfig.from_lines(
-        Platform.CISCO_IOS,
-        (
-            "hostname r2",
-            "ip access-list extended EDGE_IN",
-            " permit tcp any 198.51.100.0 0.0.0.255 eq 443",
-            "interface GigabitEthernet0/0",
-            " mtu 9000",
-            " ip address 192.0.2.2 255.255.255.252",
-            " ip access-group EDGE_IN in",
-            " no shutdown",
-        ),
-    )
-    r3 = HConfig.from_lines(
-        Platform.CISCO_IOS,
-        (
-            "hostname r3",
-            "ip access-list extended EDGE_IN",
-            " deny ip any any",
-            "interface GigabitEthernet0/0",
-            " mtu 1500",
-            " ip address 192.0.2.6 255.255.255.252",
-            " no shutdown",
-        ),
-    )
+        ]
+        return _ios(tuple(lines))
+
     snap = NetworkSnapshot()
-    snap.add_hconfig("r1", r1)
-    snap.add_hconfig("r2", r2)
-    snap.add_hconfig("r3", r3)
+    snap.add_hconfig(
+        "r1",
+        _edge(
+            "r1",
+            "permit tcp any 198.51.100.0 0.0.0.255 eq 443",
+            9000,
+            "192.0.2.1",
+            bind=True,
+        ),
+    )
+    snap.add_hconfig(
+        "r2",
+        _edge(
+            "r2",
+            "permit tcp any 198.51.100.0 0.0.0.255 eq 443",
+            9000,
+            "192.0.2.2",
+            bind=True,
+        ),
+    )
+    snap.add_hconfig(
+        "r3", _edge("r3", "deny ip any any", 1500, "192.0.2.6", bind=False)
+    )
 
-    parse_status = snap.file_parse_status()
-    assert parse_status.question == "file_parse_status"
-    assert len(parse_status) == 3
-
-    node_props = snap.node_properties()
-    assert node_props.question == "node_properties"
-    assert len(node_props) == 3
-
-    defined = snap.defined_structures()
-    assert defined.question == "defined_structures"
-    assert len(defined) >= 3
-
-    referenced = snap.referenced_structures()
-    assert referenced.question == "referenced_structures"
-    assert len(referenced) >= 2
-
+    assert (snap.file_parse_status().question, len(snap.file_parse_status())) == (
+        "file_parse_status",
+        3,
+    )
+    assert (snap.node_properties().question, len(snap.node_properties())) == (
+        "node_properties",
+        3,
+    )
+    assert (
+        snap.defined_structures().question,
+        len(snap.defined_structures()) >= 3,
+    ) == ("defined_structures", True)
+    assert (
+        snap.referenced_structures().question,
+        len(snap.referenced_structures()) >= 2,
+    ) == ("referenced_structures", True)
     outliers = snap.outliers()
     assert outliers.question == "outliers"
     assert any(row["node"] == "r3" for row in outliers.rows())
-
     same_name = snap.compare_same_name()
     assert same_name.question == "compare_same_name"
     assert len(same_name) >= 1
-
     resolved_nodes = snap.resolve_node_specifier(r"/r.*/ \ r3")
     assert resolved_nodes.question == "resolve_node_specifier"
     assert [row["node"] for row in resolved_nodes.rows()] == ["r1", "r2"]
-
     resolved_ifaces = snap.resolve_interface_specifier("r1[/Gi.*/]")
-    assert resolved_ifaces.question == "resolve_interface_specifier"
-    assert len(resolved_ifaces) == 1
-
+    assert (resolved_ifaces.question, len(resolved_ifaces)) == (
+        "resolve_interface_specifier",
+        1,
+    )
     with pytest.raises(ValueError, match="specifier"):
         snap.resolve_node_specifier("")

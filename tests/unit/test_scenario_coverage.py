@@ -20,98 +20,71 @@ from scripts.check_scenario_coverage import (
 if TYPE_CHECKING:
     from pathlib import Path
 
+_PURE_PASSING: dict[str, tuple[int, int]] = {
+    "hier_config_cloud": (930, 1000),
+    "hier_config_codecs": (920, 1000),
+    "hier_config_dataplane": (850, 1000),
+    "hier_config_ir": (810, 1000),
+    "hier_config_questions": (860, 1000),
+    "hier_config_topology": (830, 1000),
+}
+
 
 def _make_payload(crate_pcts: dict[str, tuple[int, int]]) -> str:
-    files = [
+    return json.dumps(
         {
-            "filename": f"/repo/crates/{crate}/src/lib.rs",
-            "summary": {
-                "lines": {"covered": covered, "count": total},
-                "functions": {"covered": 10, "count": 10},
-            },
-        }
-        for crate, (covered, total) in crate_pcts.items()
-    ]
-    return json.dumps({"data": [{"files": files}]})
-
-
-def test_parse_and_evaluate_pure_passing() -> None:
-    """Pure mode passes when aggregate and every modeling crate meet floors."""
-    payload = _make_payload(
-        {
-            "hier_config_cloud": (930, 1000),
-            "hier_config_codecs": (920, 1000),
-            "hier_config_dataplane": (850, 1000),
-            "hier_config_ir": (810, 1000),
-            "hier_config_questions": (860, 1000),
-            "hier_config_topology": (830, 1000),
+            "data": [
+                {
+                    "files": [
+                        {
+                            "filename": f"/repo/crates/{crate}/src/lib.rs",
+                            "summary": {
+                                "lines": {"covered": covered, "count": total},
+                                "functions": {"covered": 10, "count": 10},
+                            },
+                        }
+                        for crate, (covered, total) in crate_pcts.items()
+                    ]
+                }
+            ]
         }
     )
-    by_crate = parse_llvm_cov_json(payload)
-    evaluation = evaluate_coverage(by_crate, mode="pure")
-    assert evaluation.passed
-    assert evaluation.aggregate_floor == PURE_AGGREGATE_FLOOR
-    assert set(evaluation.crate_floors) == set(PURE_CRATE_FLOORS)
-    report = format_report(evaluation)
+
+
+def test_parse_evaluate_and_cli(tmp_path: Path) -> None:
+    payload = _make_payload(_PURE_PASSING)
+    ev = evaluate_coverage(parse_llvm_cov_json(payload), mode="pure")
+    assert ev.passed
+    assert ev.aggregate_floor == PURE_AGGREGATE_FLOOR
+    assert set(ev.crate_floors) == set(PURE_CRATE_FLOORS)
+    report = format_report(ev)
     assert "TOTAL" in report
     assert "FAIL" not in report
 
-
-def test_evaluate_pure_fails_on_per_crate_regression() -> None:
-    """A single crate dropping below its floor fails even if aggregate passes."""
-    by_crate = {
-        "hier_config_cloud": CrateCounts(950, 1000, 10, 10),
-        "hier_config_codecs": CrateCounts(920, 1000, 10, 10),
-        "hier_config_dataplane": CrateCounts(850, 1000, 10, 10),
-        "hier_config_ir": CrateCounts(700, 1000, 10, 10),  # below 78.5%
-        "hier_config_questions": CrateCounts(860, 1000, 10, 10),
-        "hier_config_topology": CrateCounts(850, 1000, 10, 10),
+    regressed = {
+        k: CrateCounts(700 if k == "hier_config_ir" else c, t, 10, 10)
+        for k, (c, t) in _PURE_PASSING.items()
     }
-    evaluation = evaluate_coverage(by_crate, mode="pure")
-    assert not evaluation.passed
-    assert any("hier_config_ir" in msg for msg in evaluation.failures)
+    ev_fail = evaluate_coverage(regressed, mode="pure")
+    assert not ev_fail.passed
+    assert any("hier_config_ir" in msg for msg in ev_fail.failures)
 
-
-def test_evaluate_combined_detects_missing_crate() -> None:
-    """Missing expected crates are reported as failures."""
-    by_crate = {
-        crate: CrateCounts(950, 1000, 10, 10)
-        for crate in COMBINED_CRATE_FLOORS
-        if crate != "hier_config_simd"
+    missing = {
+        c: CrateCounts(950, 1000, 10, 10)
+        for c in COMBINED_CRATE_FLOORS
+        if c != "hier_config_simd"
     }
-    evaluation = evaluate_coverage(by_crate, mode="combined")
-    assert not evaluation.passed
-    assert evaluation.aggregate_floor == COMBINED_AGGREGATE_FLOOR
-    assert any("hier_config_simd" in msg for msg in evaluation.failures)
+    ev_comb = evaluate_coverage(missing, mode="combined")
+    assert not ev_comb.passed
+    assert ev_comb.aggregate_floor == COMBINED_AGGREGATE_FLOOR
+    assert any("hier_config_simd" in msg for msg in ev_comb.failures)
 
-
-def test_cli_main_with_input_file_and_override(tmp_path: Path) -> None:
-    """CLI entrypoint reads --input JSON and honors --aggregate-floor."""
     report_path = tmp_path / "cov.json"
-    report_path.write_text(
-        _make_payload(
-            {
-                "hier_config_cloud": (930, 1000),
-                "hier_config_codecs": (920, 1000),
-                "hier_config_dataplane": (850, 1000),
-                "hier_config_ir": (810, 1000),
-                "hier_config_questions": (860, 1000),
-                "hier_config_topology": (830, 1000),
-            }
-        ),
-        encoding="utf-8",
-    )
+    report_path.write_text(payload, encoding="utf-8")
     assert main(["--mode", "pure", "--input", str(report_path)]) == 0
     assert (
         main(
-            [
-                "--mode",
-                "pure",
-                "--input",
-                str(report_path),
-                "--aggregate-floor",
-                "99.0",
-            ]
+            ["--mode", "pure", "--input", str(report_path), "--aggregate-floor", "99.0"]
         )
         == 1
     )
