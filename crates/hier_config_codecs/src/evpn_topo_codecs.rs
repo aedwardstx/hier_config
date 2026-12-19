@@ -2,6 +2,7 @@
 //! FHRP (VRRP/HSRP), GRE/IPsec tunnels, and 802.1Q VLAN tag rewrites across
 //! EOS, NX-OS, IOS, and Junos codecs.
 
+use crate::ospf_vrf_codecs::{TreeEmitter, add_raw as add_line};
 use hier_config_core::{NodeId, Tree};
 use hier_config_ir::codec::RenderError;
 use hier_config_ir::evpn::{
@@ -13,10 +14,6 @@ use hier_config_ir::schema::{NeutralConfig, NeutralInterface};
 use hier_config_ir::secret::SecretValue;
 use std::collections::BTreeSet;
 use std::net::IpAddr;
-
-fn add_line(tree: &mut Tree, parent: NodeId, text: &str) -> Result<NodeId, RenderError> {
-    Ok(tree.add_child(parent, text, false, false)?)
-}
 
 fn tunnel_mut(iface: &mut NeutralInterface) -> &mut TunnelConfig {
     iface
@@ -247,14 +244,13 @@ pub fn emit_tunnel_lines(
     let Some(tun) = &iface.tunnel else {
         return Ok(());
     };
-    if let Some(src) = tun.source_ip {
-        add_line(tree, parent, &format!("tunnel source {src}"))?;
-    }
-    if let Some(dst) = tun.destination_ip {
-        add_line(tree, parent, &format!("tunnel destination {dst}"))?;
-    }
-    if let Some(mode) = tun.mode {
-        let mode_str = match mode {
+    let mut em = TreeEmitter { tree, idemp: false };
+    em.opt(parent, "tunnel source", tun.source_ip)?;
+    em.opt(parent, "tunnel destination", tun.destination_ip)?;
+    em.opt(
+        parent,
+        "tunnel mode",
+        tun.mode.map(|m| match m {
             TunnelMode::GreIp => "gre ip",
             TunnelMode::GreMultipoint => "gre multipoint",
             TunnelMode::GreIpv6 => "gre ipv6",
@@ -262,27 +258,19 @@ pub fn emit_tunnel_lines(
             TunnelMode::Ipip => "ipip",
             TunnelMode::IpsecIpv4 => "ipsec ipv4",
             TunnelMode::IpsecIpv6 => "ipsec ipv6",
-        };
-        add_line(tree, parent, &format!("tunnel mode {mode_str}"))?;
-    }
-    if let Some(key) = tun.tunnel_key {
-        add_line(tree, parent, &format!("tunnel key {key}"))?;
-    }
-    if let Some(profile) = &tun.ipsec_profile {
-        add_line(
-            tree,
-            parent,
-            &format!("tunnel protection ipsec profile {profile}"),
-        )?;
-    }
-    if let Some(psk) = &tun.pre_shared_key {
-        add_line(
-            tree,
-            parent,
-            &format!("tunnel ipsec pre-shared-key {}", psk.reveal()),
-        )?;
-    }
-    Ok(())
+        }),
+    )?;
+    em.opt(parent, "tunnel key", tun.tunnel_key)?;
+    em.opt(
+        parent,
+        "tunnel protection ipsec profile",
+        tun.ipsec_profile.as_deref(),
+    )?;
+    em.opt(
+        parent,
+        "tunnel ipsec pre-shared-key",
+        tun.pre_shared_key.as_ref().map(SecretValue::reveal),
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -565,23 +553,21 @@ pub fn emit_eos_mlag(tree: &mut Tree, model: &NeutralConfig) -> Result<(), Rende
     let Some(mlag) = model.mlag() else {
         return Ok(());
     };
-    let parent = add_line(tree, tree.root, "mlag configuration")?;
-    if !mlag.domain_id.is_empty() {
-        add_line(tree, parent, &format!("domain-id {}", mlag.domain_id))?;
-    }
-    if let Some(local_if) = &mlag.local_interface {
-        add_line(tree, parent, &format!("local-interface {local_if}"))?;
-    }
-    if let Some(peer_ip) = mlag.peer_address {
-        add_line(tree, parent, &format!("peer-address {peer_ip}"))?;
-    }
-    if let Some(peer_link) = &mlag.peer_link {
-        add_line(tree, parent, &format!("peer-link {peer_link}"))?;
-    }
-    if mlag.reload_delay_lacp_standby {
-        add_line(tree, parent, "reload-delay mode lacp standby")?;
-    }
-    Ok(())
+    let mut em = TreeEmitter { tree, idemp: false };
+    let parent = em.root("mlag configuration")?;
+    em.opt(
+        parent,
+        "domain-id",
+        (!mlag.domain_id.is_empty()).then_some(mlag.domain_id.as_str()),
+    )?;
+    em.opt(parent, "local-interface", mlag.local_interface.as_deref())?;
+    em.opt(parent, "peer-address", mlag.peer_address)?;
+    em.opt(parent, "peer-link", mlag.peer_link.as_deref())?;
+    em.add_if(
+        parent,
+        mlag.reload_delay_lacp_standby,
+        "reload-delay mode lacp standby",
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -877,24 +863,16 @@ pub fn emit_junos_unit_evpn_topo(
         }
     }
 
+    let mut em = TreeEmitter { tree, idemp: false };
+    let root = em.tree.root;
     if let Some(tun) = &iface.tunnel {
-        if let Some(src) = tun.source_ip {
-            add_line(
-                tree,
-                tree.root,
-                &format!("{unit_prefix} tunnel source {src}"),
-            )?;
-        }
-        if let Some(dst) = tun.destination_ip {
-            add_line(
-                tree,
-                tree.root,
-                &format!("{unit_prefix} tunnel destination {dst}"),
-            )?;
-        }
-        if let Some(key) = tun.tunnel_key {
-            add_line(tree, tree.root, &format!("{unit_prefix} tunnel key {key}"))?;
-        }
+        em.opt(root, &format!("{unit_prefix} tunnel source"), tun.source_ip)?;
+        em.opt(
+            root,
+            &format!("{unit_prefix} tunnel destination"),
+            tun.destination_ip,
+        )?;
+        em.opt(root, &format!("{unit_prefix} tunnel key"), tun.tunnel_key)?;
     }
 
     if let Some(rw) = iface.vlan_rewrite() {
@@ -903,11 +881,7 @@ pub fn emit_junos_unit_evpn_topo(
             VlanRewrite::Push(vid) => format!("push vlan-id {vid}"),
             VlanRewrite::Swap(from, to) => format!("swap vlan-id {from} {to}"),
         };
-        add_line(
-            tree,
-            tree.root,
-            &format!("{unit_prefix} input-vlan-map {suffix}"),
-        )?;
+        em.root(&format!("{unit_prefix} input-vlan-map {suffix}"))?;
     }
 
     Ok(())

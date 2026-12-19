@@ -6,7 +6,9 @@
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
+use crate::frr_cumulus_codecs::push_unique;
 use crate::mpls_codecs::ensure_iface;
+use crate::ospf_vrf_codecs::TreeEmitter;
 use hier_config_core::{NodeId, Tree};
 use hier_config_ir::{
     BgpIpv6Neighbor, BgpIpv6UnicastConfig, BgpProcess, ConsumedNodes, DEFAULT_VRF, Ipv6Prefix,
@@ -14,19 +16,6 @@ use hier_config_ir::{
     Ospfv3Process, RenderError, StructureId, StructureKind, StructureRef, format_ospf_area_dotted,
     parse_ospf_area,
 };
-
-struct Emitter<'a> {
-    tree: &'a mut Tree,
-    use_ordered: bool,
-}
-
-impl Emitter<'_> {
-    fn line(&mut self, parent: NodeId, text: &str) -> Result<NodeId, RenderError> {
-        Ok(self
-            .tree
-            .add_child(parent, text, self.use_ordered, self.use_ordered)?)
-    }
-}
 
 fn is_cmd_or_prefixed(line: &str, cmd: &str) -> bool {
     line == cmd || line.strip_prefix(cmd).is_some_and(|r| r.starts_with(' '))
@@ -62,10 +51,7 @@ fn lower_bgp_ipv6_common_line(line: &str, v6_cfg: &mut BgpIpv6UnicastConfig) -> 
     if let Some(net_s) = line.strip_prefix("network ").map(str::trim)
         && let Ok(prefix) = net_s.parse::<Ipv6Prefix>()
     {
-        let canonical = prefix.canonical();
-        if !v6_cfg.networks.contains(&canonical) {
-            v6_cfg.networks.push(canonical);
-        }
+        push_unique(&mut v6_cfg.networks, prefix.canonical());
         return true;
     }
     if is_redistribute_connected(line) {
@@ -317,9 +303,7 @@ where
         if let Some(&pfx_tok) = sub_toks.first()
             && let Ok(pfx) = pfx_tok.parse::<Ipv6Prefix>()
         {
-            if !proc.summary_addresses.contains(&pfx) {
-                proc.summary_addresses.push(pfx);
-            }
+            push_unique(&mut proc.summary_addresses, pfx);
             if sub_toks[1..].contains(&"not-advertise") {
                 proc.summary_not_advertise.insert(pfx);
             }
@@ -347,15 +331,17 @@ pub fn emit_ios_eos_ospfv3_processes(
     model: &NeutralConfig,
     use_ordered: bool,
 ) -> Result<(), RenderError> {
-    let mut emit = Emitter { tree, use_ordered };
-    let root = emit.tree.root;
+    let mut emit = TreeEmitter {
+        tree,
+        idemp: use_ordered,
+    };
     for proc in &model.routing.ospfv3_processes {
         let header = if proc.vrf == DEFAULT_VRF {
             format!("ipv6 router ospf {}", proc.process_id)
         } else {
             format!("ipv6 router ospf {} vrf {}", proc.process_id, proc.vrf)
         };
-        let proc_id = emit.line(root, &header)?;
+        let proc_id = emit.root(&header)?;
         emit_ospfv3_body(&mut emit, proc_id, proc, "connected")?;
     }
     Ok(())
@@ -370,17 +356,13 @@ pub fn emit_nxos_ospfv3_processes(
     tree: &mut Tree,
     model: &NeutralConfig,
 ) -> Result<(), RenderError> {
-    let mut emit = Emitter {
-        tree,
-        use_ordered: false,
-    };
-    let root = emit.tree.root;
+    let mut emit = TreeEmitter { tree, idemp: false };
     for proc in &model.routing.ospfv3_processes {
-        let proc_id = emit.line(root, &format!("router ospfv3 {}", proc.process_id))?;
+        let proc_id = emit.root(&format!("router ospfv3 {}", proc.process_id))?;
         let parent_id = if proc.vrf == DEFAULT_VRF {
             proc_id
         } else {
-            emit.line(proc_id, &format!("vrf {}", proc.vrf))?
+            emit.add(proc_id, &format!("vrf {}", proc.vrf))?
         };
         emit_ospfv3_body(&mut emit, parent_id, proc, "direct")?;
     }
@@ -388,38 +370,32 @@ pub fn emit_nxos_ospfv3_processes(
 }
 
 fn emit_ospfv3_body(
-    emit: &mut Emitter<'_>,
+    emit: &mut TreeEmitter<'_>,
     parent_id: NodeId,
     proc: &Ospfv3Process,
     connected_kw: &str,
 ) -> Result<(), RenderError> {
-    if let Some(rid) = proc.router_id {
-        emit.line(parent_id, &format!("router-id {rid}"))?;
-    }
+    emit.opt(parent_id, "router-id", proc.router_id)?;
     for iface in &proc.passive_interfaces {
-        emit.line(parent_id, &format!("passive-interface {iface}"))?;
+        emit.add(parent_id, &format!("passive-interface {iface}"))?;
     }
     for area in proc.areas.values() {
-        if area.stub {
-            emit.line(parent_id, &format!("area {} stub", area.id))?;
-        }
-        if area.nssa {
-            emit.line(parent_id, &format!("area {} nssa", area.id))?;
-        }
+        emit.add_if(parent_id, area.stub, &format!("area {} stub", area.id))?;
+        emit.add_if(parent_id, area.nssa, &format!("area {} nssa", area.id))?;
     }
-    if proc.redistribute_connected {
-        emit.line(parent_id, &format!("redistribute {connected_kw}"))?;
-    }
-    if proc.redistribute_static {
-        emit.line(parent_id, "redistribute static")?;
-    }
+    emit.add_if(
+        parent_id,
+        proc.redistribute_connected,
+        &format!("redistribute {connected_kw}"),
+    )?;
+    emit.add_if(parent_id, proc.redistribute_static, "redistribute static")?;
     for pfx in &proc.summary_addresses {
         let line = if proc.summary_not_advertise.contains(pfx) {
             format!("summary-address {pfx} not-advertise")
         } else {
             format!("summary-address {pfx}")
         };
-        emit.line(parent_id, &line)?;
+        emit.add(parent_id, &line)?;
     }
     Ok(())
 }
@@ -435,18 +411,20 @@ fn emit_interface_ospfv3_with_prefixes(
     let Some(cfg) = iface.ospfv3() else {
         return Ok(());
     };
-    let mut emit = Emitter { tree, use_ordered };
-    emit.line(
+    let mut emit = TreeEmitter {
+        tree,
+        idemp: use_ordered,
+    };
+    emit.add(
         iface_id,
         &format!("{area_prefix} {} area {}", cfg.process_id, cfg.area),
     )?;
-    if let Some(cost) = cfg.cost {
-        emit.line(iface_id, &format!("{opt_prefix} cost {cost}"))?;
-    }
-    if cfg.passive {
-        emit.line(iface_id, &format!("{opt_prefix} passive-interface"))?;
-    }
-    Ok(())
+    emit.opt(iface_id, &format!("{opt_prefix} cost"), cfg.cost)?;
+    emit.add_if(
+        iface_id,
+        cfg.passive,
+        &format!("{opt_prefix} passive-interface"),
+    )
 }
 
 /// Emits IOS/EOS per-interface `OSPFv3` configuration (`ipv6 ospf <pid> area <area>`).
@@ -537,6 +515,80 @@ pub fn lower_ios_eos_bgp_ipv6_af(
     all_consumed
 }
 
+fn lower_v6_neighbor_attr(
+    attrs: &[&str],
+    nbr: &mut BgpIpv6Neighbor,
+    ctx_prefix: &str,
+    line: &str,
+    refs: &mut Vec<StructureRef>,
+) -> bool {
+    match attrs {
+        ["next-hop-self"] => {
+            nbr.next_hop_self = true;
+            true
+        }
+        ["maximum-prefix", rest @ ..] => {
+            crate::platforms::ios_family::parse_bgp_maximum_prefix(rest).is_some_and(|mp| {
+                nbr.maximum_prefix = Some(mp);
+                true
+            })
+        }
+        ["allowas-in"] => {
+            nbr.allowas_in = Some(3);
+            true
+        }
+        ["allowas-in", count_s] => count_s.parse::<u8>().is_ok_and(|c| {
+            nbr.allowas_in = Some(c);
+            true
+        }),
+        ["as-override"] => {
+            nbr.as_override = true;
+            true
+        }
+        ["route-map", rm_name, dir @ ("in" | "out")] => {
+            set_v6_neighbor_route_map(nbr, dir, rm_name, format!("{ctx_prefix} {dir}"), line, refs)
+        }
+        _ => false,
+    }
+}
+
+fn emit_v6_neighbor_attrs(
+    emit: &mut TreeEmitter<'_>,
+    af_id: NodeId,
+    prefix: &str,
+    nbr: &BgpIpv6Neighbor,
+    nhs_first: bool,
+) -> Result<(), RenderError> {
+    emit.add_if(
+        af_id,
+        nhs_first && nbr.next_hop_self,
+        &format!("{prefix}next-hop-self"),
+    )?;
+    if let Some(rm) = &nbr.import_policy {
+        emit.add(af_id, &format!("{prefix}route-map {rm} in"))?;
+    }
+    if let Some(rm) = &nbr.export_policy {
+        emit.add(af_id, &format!("{prefix}route-map {rm} out"))?;
+    }
+    emit.add_if(
+        af_id,
+        !nhs_first && nbr.next_hop_self,
+        &format!("{prefix}next-hop-self"),
+    )?;
+    emit.opt(af_id, &format!("{prefix}allowas-in"), nbr.allowas_in)?;
+    emit.add_if(af_id, nbr.as_override, &format!("{prefix}as-override"))?;
+    if let Some(mp) = nbr.maximum_prefix {
+        emit.add(
+            af_id,
+            &format!(
+                "{prefix}{}",
+                crate::platforms::ios_family::format_bgp_maximum_prefix(mp)
+            ),
+        )?;
+    }
+    Ok(())
+}
+
 fn lower_bgp_ipv6_af_line(
     line: &str,
     local_as: u32,
@@ -547,54 +599,20 @@ fn lower_bgp_ipv6_af_line(
         return true;
     }
     let toks: Vec<&str> = line.split_whitespace().collect();
-    if toks.first() == Some(&"neighbor")
-        && let Some(peer_s) = toks.get(1)
+    if let ["neighbor", peer_s, attrs @ ..] = toks.as_slice()
         && let Ok(peer_ip) = peer_s.parse::<Ipv6Addr>()
     {
-        match toks.get(2..) {
-            Some(["activate"]) => {
-                let _ = v6_cfg.ensure_neighbor_mut(peer_ip);
-                return true;
-            }
-            Some(["next-hop-self"]) => {
-                v6_cfg.ensure_neighbor_mut(peer_ip).next_hop_self = true;
-                return true;
-            }
-            Some(["maximum-prefix", rest @ ..]) => {
-                if let Some(mp) = crate::platforms::ios_family::parse_bgp_maximum_prefix(rest) {
-                    v6_cfg.ensure_neighbor_mut(peer_ip).maximum_prefix = Some(mp);
-                    return true;
-                }
-            }
-            Some(["allowas-in"]) => {
-                v6_cfg.ensure_neighbor_mut(peer_ip).allowas_in = Some(3);
-                return true;
-            }
-            Some(["allowas-in", count_s]) => {
-                if let Ok(c) = count_s.parse::<u8>() {
-                    v6_cfg.ensure_neighbor_mut(peer_ip).allowas_in = Some(c);
-                    return true;
-                }
-            }
-            Some(["as-override"]) => {
-                v6_cfg.ensure_neighbor_mut(peer_ip).as_override = true;
-                return true;
-            }
-            Some(["route-map", rm_name, dir @ ("in" | "out")]) => {
-                let ctx = format!(
-                    "router bgp {local_as} address-family ipv6 unicast neighbor {peer_ip} {dir}"
-                );
-                return set_v6_neighbor_route_map(
-                    v6_cfg.ensure_neighbor_mut(peer_ip),
-                    dir,
-                    rm_name,
-                    ctx,
-                    line,
-                    refs,
-                );
-            }
-            _ => {}
+        if attrs == ["activate"] {
+            let _ = v6_cfg.ensure_neighbor_mut(peer_ip);
+            return true;
         }
+        return lower_v6_neighbor_attr(
+            attrs,
+            v6_cfg.ensure_neighbor_mut(peer_ip),
+            &format!("router bgp {local_as} address-family ipv6 unicast neighbor {peer_ip}"),
+            line,
+            refs,
+        );
     }
     false
 }
@@ -614,55 +632,26 @@ pub fn emit_ios_eos_bgp_ipv6_af(
     let Some(v6_cfg) = proc.ipv6_unicast.as_ref().filter(|v| !v.is_empty()) else {
         return Ok(());
     };
-    let mut emit = Emitter { tree, use_ordered };
-    let af_id = emit.line(parent_id, "address-family ipv6 unicast")?;
+    let mut emit = TreeEmitter {
+        tree,
+        idemp: use_ordered,
+    };
+    let af_id = emit.add(parent_id, "address-family ipv6 unicast")?;
     for prefix in &v6_cfg.networks {
-        emit.line(af_id, &format!("network {prefix}"))?;
+        emit.add(af_id, &format!("network {prefix}"))?;
     }
     for nbr in &v6_cfg.activated_neighbors {
-        emit.line(af_id, &format!("neighbor {} activate", nbr.peer_ip))?;
-        if nbr.next_hop_self {
-            emit.line(af_id, &format!("neighbor {} next-hop-self", nbr.peer_ip))?;
-        }
-        if let Some(rm) = &nbr.import_policy {
-            emit.line(
-                af_id,
-                &format!("neighbor {} route-map {rm} in", nbr.peer_ip),
-            )?;
-        }
-        if let Some(rm) = &nbr.export_policy {
-            emit.line(
-                af_id,
-                &format!("neighbor {} route-map {rm} out", nbr.peer_ip),
-            )?;
-        }
-        if let Some(n) = nbr.allowas_in {
-            emit.line(af_id, &format!("neighbor {} allowas-in {n}", nbr.peer_ip))?;
-        }
-        if nbr.as_override {
-            emit.line(af_id, &format!("neighbor {} as-override", nbr.peer_ip))?;
-        }
-        if let Some(mp) = nbr.maximum_prefix {
-            emit.line(
-                af_id,
-                &format!(
-                    "neighbor {} {}",
-                    nbr.peer_ip,
-                    crate::platforms::ios_family::format_bgp_maximum_prefix(mp)
-                ),
-            )?;
-        }
+        let pfx = format!("neighbor {} ", nbr.peer_ip);
+        emit.add(af_id, &format!("{pfx}activate"))?;
+        emit_v6_neighbor_attrs(&mut emit, af_id, &pfx, nbr, true)?;
     }
-    if v6_cfg.redistribute_connected {
-        emit.line(af_id, "redistribute connected")?;
-    }
-    if v6_cfg.redistribute_static {
-        emit.line(af_id, "redistribute static")?;
-    }
-    if emit_exit_af {
-        emit.line(af_id, "exit-address-family")?;
-    }
-    Ok(())
+    emit.add_if(
+        af_id,
+        v6_cfg.redistribute_connected,
+        "redistribute connected",
+    )?;
+    emit.add_if(af_id, v6_cfg.redistribute_static, "redistribute static")?;
+    emit.add_if(af_id, emit_exit_af, "exit-address-family")
 }
 
 /// Lowers NX-OS process-level `address-family ipv6 unicast` under `router bgp <asn>`.
@@ -696,39 +685,10 @@ pub fn lower_nxos_bgp_neighbor_ipv6_af(
         .ipv6_unicast
         .get_or_insert_with(BgpIpv6UnicastConfig::default)
         .ensure_neighbor_mut(peer_ip);
+    let ctx = format!("router bgp {local_as} neighbor {peer_ip} address-family ipv6 unicast");
     lower_children_all(tree, af_id, consumed, |_, text, _| {
         let toks: Vec<&str> = text.split_whitespace().collect();
-        match toks.as_slice() {
-            ["route-map", name, dir @ ("in" | "out")] => {
-                let ctx = format!(
-                    "router bgp {local_as} neighbor {peer_ip} address-family ipv6 unicast {dir}"
-                );
-                set_v6_neighbor_route_map(nbr, dir, name, ctx, text, refs)
-            }
-            ["next-hop-self"] => {
-                nbr.next_hop_self = true;
-                true
-            }
-            ["maximum-prefix", rest @ ..] => {
-                crate::platforms::ios_family::parse_bgp_maximum_prefix(rest).is_some_and(|mp| {
-                    nbr.maximum_prefix = Some(mp);
-                    true
-                })
-            }
-            ["allowas-in"] => {
-                nbr.allowas_in = Some(3);
-                true
-            }
-            ["allowas-in", count_s] => count_s.parse::<u8>().is_ok_and(|c| {
-                nbr.allowas_in = Some(c);
-                true
-            }),
-            ["as-override"] => {
-                nbr.as_override = true;
-                true
-            }
-            _ => false,
-        }
+        lower_v6_neighbor_attr(&toks, nbr, &ctx, text, refs)
     })
 }
 
@@ -748,21 +708,13 @@ pub fn emit_nxos_bgp_ipv6_af(
     if v6_cfg.networks.is_empty() && !v6_cfg.redistribute_connected && !v6_cfg.redistribute_static {
         return Ok(());
     }
-    let mut emit = Emitter {
-        tree,
-        use_ordered: false,
-    };
-    let af_id = emit.line(bgp_id, "address-family ipv6 unicast")?;
+    let mut emit = TreeEmitter { tree, idemp: false };
+    let af_id = emit.add(bgp_id, "address-family ipv6 unicast")?;
     for net in &v6_cfg.networks {
-        emit.line(af_id, &format!("network {net}"))?;
+        emit.add(af_id, &format!("network {net}"))?;
     }
-    if v6_cfg.redistribute_connected {
-        emit.line(af_id, "redistribute direct")?;
-    }
-    if v6_cfg.redistribute_static {
-        emit.line(af_id, "redistribute static")?;
-    }
-    Ok(())
+    emit.add_if(af_id, v6_cfg.redistribute_connected, "redistribute direct")?;
+    emit.add_if(af_id, v6_cfg.redistribute_static, "redistribute static")
 }
 
 /// Emits NX-OS neighbor-level `address-family ipv6 unicast` under `neighbor <v6>`.
@@ -775,33 +727,9 @@ pub fn emit_nxos_bgp_neighbor_ipv6_af(
     nbr_id: NodeId,
     v6_nbr: &BgpIpv6Neighbor,
 ) -> Result<(), RenderError> {
-    let mut emit = Emitter {
-        tree,
-        use_ordered: false,
-    };
-    let af_id = emit.line(nbr_id, "address-family ipv6 unicast")?;
-    if let Some(rm) = &v6_nbr.import_policy {
-        emit.line(af_id, &format!("route-map {rm} in"))?;
-    }
-    if let Some(rm) = &v6_nbr.export_policy {
-        emit.line(af_id, &format!("route-map {rm} out"))?;
-    }
-    if v6_nbr.next_hop_self {
-        emit.line(af_id, "next-hop-self")?;
-    }
-    if let Some(n) = v6_nbr.allowas_in {
-        emit.line(af_id, &format!("allowas-in {n}"))?;
-    }
-    if v6_nbr.as_override {
-        emit.line(af_id, "as-override")?;
-    }
-    if let Some(mp) = v6_nbr.maximum_prefix {
-        emit.line(
-            af_id,
-            &crate::platforms::ios_family::format_bgp_maximum_prefix(mp),
-        )?;
-    }
-    Ok(())
+    let mut emit = TreeEmitter { tree, idemp: false };
+    let af_id = emit.add(nbr_id, "address-family ipv6 unicast")?;
+    emit_v6_neighbor_attrs(&mut emit, af_id, "", v6_nbr, false)
 }
 
 // ---------------------------------------------------------------------------
@@ -864,7 +792,7 @@ fn ensure_junos_ospfv3_process(model: &mut NeutralConfig) -> &mut Ospfv3Process 
 }
 
 fn emit_junos_ospf3_interface(
-    emit: &mut Emitter<'_>,
+    emit: &mut TreeEmitter<'_>,
     realm_prefix: &str,
     iface_name: &str,
     cfg: &Ospfv3InterfaceConfig,
@@ -872,16 +800,9 @@ fn emit_junos_ospf3_interface(
     let root = emit.tree.root;
     let area_str = format_ospf_area_dotted(cfg.area);
     let base = format!("{realm_prefix} area {area_str} interface {iface_name}");
-    if !cfg.passive && cfg.cost.is_none() {
-        emit.line(root, &base)?;
-    }
-    if cfg.passive {
-        emit.line(root, &format!("{base} passive"))?;
-    }
-    if let Some(cost) = cfg.cost {
-        emit.line(root, &format!("{base} metric {cost}"))?;
-    }
-    Ok(())
+    emit.add_if(root, !cfg.passive && cfg.cost.is_none(), &base)?;
+    emit.add_if(root, cfg.passive, &format!("{base} passive"))?;
+    emit.opt(root, &format!("{base} metric"), cfg.cost)
 }
 
 /// Emits canonical Junos `set protocols ospf3 ...` lines for all default-VRF
@@ -892,10 +813,7 @@ fn emit_junos_ospf3_interface(
 ///
 /// Propagates [`RenderError`] if tree insertion fails.
 pub fn emit_junos_ospf3(tree: &mut Tree, model: &NeutralConfig) -> Result<(), RenderError> {
-    let mut emit = Emitter {
-        tree,
-        use_ordered: false,
-    };
+    let mut emit = TreeEmitter { tree, idemp: false };
     for proc in &model.routing.ospfv3_processes {
         if proc.vrf == DEFAULT_VRF {
             emit_junos_ospf3_process(&mut emit, proc)?;
@@ -911,7 +829,7 @@ pub fn emit_junos_ospf3(tree: &mut Tree, model: &NeutralConfig) -> Result<(), Re
 }
 
 fn emit_junos_ospf3_process(
-    emit: &mut Emitter<'_>,
+    emit: &mut TreeEmitter<'_>,
     proc: &Ospfv3Process,
 ) -> Result<(), RenderError> {
     let root = emit.tree.root;
@@ -920,17 +838,19 @@ fn emit_junos_ospf3_process(
         Ospfv3AddressFamily::Ipv4Unicast => "set protocols ospf3 realm ipv4-unicast",
         Ospfv3AddressFamily::Ipv6Multicast => "set protocols ospf3 realm ipv6-multicast",
     };
-    if let Some(rid) = proc.router_id {
-        emit.line(root, &format!("{realm_prefix} router-id {rid}"))?;
-    }
+    emit.opt(root, &format!("{realm_prefix} router-id"), proc.router_id)?;
     for area in proc.areas.values() {
         let area_str = format_ospf_area_dotted(area.id);
-        if area.stub {
-            emit.line(root, &format!("{realm_prefix} area {area_str} stub"))?;
-        }
-        if area.nssa {
-            emit.line(root, &format!("{realm_prefix} area {area_str} nssa"))?;
-        }
+        emit.add_if(
+            root,
+            area.stub,
+            &format!("{realm_prefix} area {area_str} stub"),
+        )?;
+        emit.add_if(
+            root,
+            area.nssa,
+            &format!("{realm_prefix} area {area_str} nssa"),
+        )?;
     }
     if proc.address_family != Ospfv3AddressFamily::Ipv6Unicast {
         for (iface_name, cfg) in &proc.interfaces {

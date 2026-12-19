@@ -4,6 +4,8 @@
 use std::fmt::Display;
 use std::str::FromStr;
 
+use crate::mpls_codecs::ensure_iface;
+use crate::ospf_vrf_codecs::TreeEmitter;
 use crate::platforms::expand_procurve_port_list;
 use hier_config_core::{NodeId, Tree};
 use hier_config_ir::codec::RenderError;
@@ -18,36 +20,25 @@ enum ProcurveNacMode {
     Shared,
 }
 
-struct Emitter<'a> {
-    tree: &'a mut Tree,
-    parent: NodeId,
-    check_dup: bool,
+struct PfxEmit<'a, 'b> {
+    em: &'a mut TreeEmitter<'b>,
+    root: NodeId,
+    pfx: String,
 }
 
-impl Emitter<'_> {
-    fn line(&mut self, text: &str) -> Result<NodeId, RenderError> {
-        Ok(self
-            .tree
-            .add_child(self.parent, text, self.check_dup, self.check_dup)?)
-    }
-
-    fn opt<T: Display>(&mut self, prefix: &str, val: Option<T>) -> Result<(), RenderError> {
+impl PfxEmit<'_, '_> {
+    fn kv<T: Display>(&mut self, key: &str, val: Option<T>) -> Result<(), RenderError> {
         if let Some(v) = val {
-            self.line(&format!("{prefix} {v}"))?;
+            self.em.add(self.root, &format!("{} {key} {v}", self.pfx))?;
         }
         Ok(())
     }
 
-    fn kv<T: Display>(
-        &mut self,
-        prefix: &str,
-        key: &str,
-        val: Option<T>,
-    ) -> Result<(), RenderError> {
-        if let Some(v) = val {
-            self.line(&format!("{prefix} {key} {v}"))?;
-        }
-        Ok(())
+    fn common_auth(&mut self, nac: &SwitchportNacPolicy) -> Result<(), RenderError> {
+        self.kv("server-timeout", nac.server_timeout_secs)?;
+        self.kv("max-requests", nac.max_reauth_req)?;
+        self.kv("unauth-vid", nac.unauth_vlan)?;
+        self.kv("auth-vid", nac.auth_vlan)
     }
 }
 
@@ -84,11 +75,7 @@ fn ensure_iface_nac(iface: &mut NeutralInterface) -> &mut SwitchportNacPolicy {
 }
 
 fn ensure_port_nac<'a>(model: &'a mut NeutralConfig, port: &str) -> &'a mut SwitchportNacPolicy {
-    let iface = model
-        .interfaces
-        .entry(port.to_string())
-        .or_insert_with(|| NeutralInterface::new(port.to_string()));
-    ensure_iface_nac(iface)
+    ensure_iface_nac(ensure_iface(model, port))
 }
 
 fn apply_to_ports(
@@ -395,126 +382,89 @@ pub fn emit_procurve_nac(
     root: NodeId,
     model: &NeutralConfig,
 ) -> Result<(), RenderError> {
+    let mut em = TreeEmitter { tree, idemp: false };
     if let Some(svc) = model.services.as_deref() {
         for role in svc.nac_user_roles.values() {
-            let hdr = tree.add_child(
+            let hdr = em.add(
                 root,
                 &format!("aaa authorization user-role name \"{}\"", role.name),
-                false,
-                false,
             )?;
-            let mut re = Emitter {
-                tree,
-                parent: hdr,
-                check_dup: false,
-            };
-            re.opt("vlan-id", role.vlan_id)?;
+            em.opt(hdr, "vlan-id", role.vlan_id)?;
             if let Some(policy) = &role.policy {
-                re.line(&format!("policy \"{policy}\""))?;
+                em.add(hdr, &format!("policy \"{policy}\""))?;
             }
-            re.opt("reauth-period", role.reauth_period_secs)?;
-            re.opt("cached-reauth-period", role.cached_reauth_period_secs)?;
+            em.opt(hdr, "reauth-period", role.reauth_period_secs)?;
+            em.opt(hdr, "cached-reauth-period", role.cached_reauth_period_secs)?;
         }
-
-        if svc.nac_global_enabled {
-            tree.add_child(root, "aaa port-access authenticator active", false, false)?;
-        }
+        em.add_if(
+            root,
+            svc.nac_global_enabled,
+            "aaa port-access authenticator active",
+        )?;
     }
 
-    let mut emit = Emitter {
-        tree,
-        parent: root,
-        check_dup: false,
-    };
     for (port, iface) in &model.interfaces {
         let Some(nac) = iface.nac_policy().filter(|n| !n.is_empty()) else {
             continue;
         };
-        emit_procurve_port_nac(&mut emit, port, nac)?;
+        emit_procurve_port_nac(&mut em, root, port, nac)?;
     }
 
     Ok(())
 }
 
 fn emit_procurve_port_nac(
-    emit: &mut Emitter<'_>,
+    em: &mut TreeEmitter<'_>,
+    root: NodeId,
     port: &str,
     nac: &SwitchportNacPolicy,
 ) -> Result<(), RenderError> {
     if nac.dot1x_enabled {
-        emit_procurve_port_authenticator(emit, port, nac)?;
+        let mut pe = PfxEmit {
+            em,
+            root,
+            pfx: format!("aaa port-access authenticator {port}"),
+        };
+        pe.em.add(pe.root, &pe.pfx)?;
+        let ctrl_s = nac.port_control.map(|ctrl| match ctrl {
+            NacPortControl::Auto => "auto",
+            NacPortControl::ForceAuthorized => "authorized",
+            NacPortControl::ForceUnauthorized => "unauthorized",
+        });
+        pe.kv("control", ctrl_s)?;
+        pe.kv("tx-period", nac.tx_period_secs)?;
+        pe.common_auth(nac)?;
+        pe.kv("supplicant-timeout", nac.supplicant_timeout_secs)?;
+        pe.kv("client-limit", nac.client_limit)?;
     }
     if nac.mab_enabled {
-        emit_procurve_port_mac_based(emit, port, nac)?;
+        let mut pe = PfxEmit {
+            em,
+            root,
+            pfx: format!("aaa port-access mac-based {port}"),
+        };
+        pe.em.add(pe.root, &pe.pfx)?;
+        pe.kv("logoff-period", nac.logoff_period_secs)?;
+        pe.kv("addr-limit", nac.addr_limit)?;
+        if !nac.dot1x_enabled {
+            pe.common_auth(nac)?;
+        }
     }
-    emit_procurve_port_shared(emit, port, nac)
-}
-
-fn emit_procurve_common_auth_fields(
-    emit: &mut Emitter<'_>,
-    prefix: &str,
-    nac: &SwitchportNacPolicy,
-) -> Result<(), RenderError> {
-    emit.kv(prefix, "server-timeout", nac.server_timeout_secs)?;
-    emit.kv(prefix, "max-requests", nac.max_reauth_req)?;
-    emit.kv(prefix, "unauth-vid", nac.unauth_vlan)?;
-    emit.kv(prefix, "auth-vid", nac.auth_vlan)
-}
-
-fn emit_procurve_port_authenticator(
-    emit: &mut Emitter<'_>,
-    port: &str,
-    nac: &SwitchportNacPolicy,
-) -> Result<(), RenderError> {
-    let pfx = format!("aaa port-access authenticator {port}");
-    emit.line(&pfx)?;
-    let ctrl_s = nac.port_control.map(|ctrl| match ctrl {
-        NacPortControl::Auto => "auto",
-        NacPortControl::ForceAuthorized => "authorized",
-        NacPortControl::ForceUnauthorized => "unauthorized",
-    });
-    emit.kv(&pfx, "control", ctrl_s)?;
-    emit.kv(&pfx, "tx-period", nac.tx_period_secs)?;
-    emit_procurve_common_auth_fields(emit, &pfx, nac)?;
-    emit.kv(&pfx, "supplicant-timeout", nac.supplicant_timeout_secs)?;
-    emit.kv(&pfx, "client-limit", nac.client_limit)
-}
-
-fn emit_procurve_port_mac_based(
-    emit: &mut Emitter<'_>,
-    port: &str,
-    nac: &SwitchportNacPolicy,
-) -> Result<(), RenderError> {
-    let pfx = format!("aaa port-access mac-based {port}");
-    emit.line(&pfx)?;
-    emit.kv(&pfx, "logoff-period", nac.logoff_period_secs)?;
-    emit.kv(&pfx, "addr-limit", nac.addr_limit)?;
-    if !nac.dot1x_enabled {
-        emit_procurve_common_auth_fields(emit, &pfx, nac)?;
-    }
-    Ok(())
-}
-
-fn emit_procurve_port_shared(
-    emit: &mut Emitter<'_>,
-    port: &str,
-    nac: &SwitchportNacPolicy,
-) -> Result<(), RenderError> {
-    let pfx = format!("aaa port-access {port}");
-    emit.kv(
-        &pfx,
-        "controlled-direction",
-        nac.controlled_direction.as_deref(),
-    )?;
-    emit.kv(&pfx, "reauth-period", nac.reauth_period_secs)?;
-    emit.kv(&pfx, "cached-reauth-period", nac.cached_reauth_period_secs)?;
+    let mut pe = PfxEmit {
+        em,
+        root,
+        pfx: format!("aaa port-access {port}"),
+    };
+    pe.kv("controlled-direction", nac.controlled_direction.as_deref())?;
+    pe.kv("reauth-period", nac.reauth_period_secs)?;
+    pe.kv("cached-reauth-period", nac.cached_reauth_period_secs)?;
     if !nac.auth_priority.is_empty() {
-        emit.kv(&pfx, "auth-priority", Some(nac.auth_priority.join(" ")))?;
+        pe.kv("auth-priority", Some(nac.auth_priority.join(" ")))?;
     }
-    emit.kv(&pfx, "critical-auth", nac.critical_auth_action.as_deref())?;
+    pe.kv("critical-auth", nac.critical_auth_action.as_deref())?;
     if !nac.dot1x_enabled && !nac.mab_enabled {
-        emit.kv(&pfx, "unauth-vid", nac.unauth_vlan)?;
-        emit.kv(&pfx, "auth-vid", nac.auth_vlan)?;
+        pe.kv("unauth-vid", nac.unauth_vlan)?;
+        pe.kv("auth-vid", nac.auth_vlan)?;
     }
     Ok(())
 }
@@ -701,21 +651,20 @@ pub fn emit_ios_nac_interface_lines(
     let Some(nac) = iface.nac_policy().filter(|n| !n.is_empty()) else {
         return Ok(());
     };
-    let mut emit = Emitter {
-        tree,
-        parent: iface_id,
-        check_dup: true,
-    };
+    let mut em = TreeEmitter { tree, idemp: true };
 
-    emit.opt(
+    em.opt(
+        iface_id,
         "authentication event server dead action",
         nac.critical_auth_action.as_deref(),
     )?;
-    emit.opt(
+    em.opt(
+        iface_id,
         "authentication event server alive action",
         nac.server_alive_action.as_deref(),
     )?;
-    emit.opt(
+    em.opt(
+        iface_id,
         "authentication event no-response action authorize vlan",
         nac.unauth_vlan,
     )?;
@@ -724,38 +673,44 @@ pub fn emit_ios_nac_interface_lines(
         NacPortControl::ForceAuthorized => "force-authorized",
         NacPortControl::ForceUnauthorized => "force-unauthorized",
     });
-    emit.opt("authentication port-control", ctrl_s)?;
+    em.opt(iface_id, "authentication port-control", ctrl_s)?;
     if !nac.auth_order.is_empty() {
-        emit.opt("authentication order", Some(nac.auth_order.join(" ")))?;
+        em.opt(
+            iface_id,
+            "authentication order",
+            Some(nac.auth_order.join(" ")),
+        )?;
     }
-    emit.opt("authentication host-mode", nac.host_mode.as_deref())?;
+    em.opt(
+        iface_id,
+        "authentication host-mode",
+        nac.host_mode.as_deref(),
+    )?;
     if !nac.auth_priority.is_empty() {
-        emit.opt("authentication priority", Some(nac.auth_priority.join(" ")))?;
+        em.opt(
+            iface_id,
+            "authentication priority",
+            Some(nac.auth_priority.join(" ")),
+        )?;
     }
-    for (enabled, cmd) in [
-        (nac.periodic_reauth, "authentication periodic"),
-        (
-            nac.reauth_server,
-            "authentication timer reauthenticate server",
-        ),
-    ] {
-        if enabled {
-            emit.line(cmd)?;
-        }
-    }
-    emit.opt(
+    em.add_if(iface_id, nac.periodic_reauth, "authentication periodic")?;
+    em.add_if(
+        iface_id,
+        nac.reauth_server,
+        "authentication timer reauthenticate server",
+    )?;
+    em.opt(
+        iface_id,
         "authentication timer reauthenticate",
         nac.reauth_period_secs,
     )?;
-    for (enabled, cmd) in [
-        (nac.mab_enabled, "mab"),
-        (nac.dot1x_enabled, "dot1x pae authenticator"),
-    ] {
-        if enabled {
-            emit.line(cmd)?;
-        }
-    }
-    emit.opt("dot1x timeout server-timeout", nac.server_timeout_secs)?;
-    emit.opt("dot1x timeout tx-period", nac.tx_period_secs)?;
-    emit.opt("dot1x max-reauth-req", nac.max_reauth_req)
+    em.add_if(iface_id, nac.mab_enabled, "mab")?;
+    em.add_if(iface_id, nac.dot1x_enabled, "dot1x pae authenticator")?;
+    em.opt(
+        iface_id,
+        "dot1x timeout server-timeout",
+        nac.server_timeout_secs,
+    )?;
+    em.opt(iface_id, "dot1x timeout tx-period", nac.tx_period_secs)?;
+    em.opt(iface_id, "dot1x max-reauth-req", nac.max_reauth_req)
 }

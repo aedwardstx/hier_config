@@ -9,6 +9,7 @@
 pub mod aaa_snmp_codecs;
 pub mod checkpoint_codecs;
 pub mod cisco_asa_codecs;
+pub(crate) mod codec_util;
 pub mod eigrp_rip_codecs;
 pub mod evpn_topo_codecs;
 pub mod f5_tmsh_codecs;

@@ -6,7 +6,7 @@
 //! optional hooks so both codecs stay concise without duplicating the core
 //! canonicalizer, lowering, or emission logic.
 
-use crate::platforms::ios_family::add_line_f;
+use crate::platforms::ios_family;
 use hier_config_core::{NodeId, Platform, Tree};
 use hier_config_ir::codec::{LowerError, RenderError};
 use hier_config_ir::primitives::{IpPrefix, IpProtocol, Ipv4Prefix, Ipv6Prefix, PortRange};
@@ -180,23 +180,7 @@ fn canonicalize_interface(
     Ok(())
 }
 
-fn copy_children_verbatim(
-    source: &Tree,
-    src_parent: NodeId,
-    dest: &mut Tree,
-    dst_parent: NodeId,
-) -> Result<(), LowerError> {
-    for child_id in source.arena[src_parent].children.iter() {
-        let Some(node) = source.get(child_id) else {
-            continue;
-        };
-        let new_id = dest.add_child(dst_parent, node.text.trim(), false, false)?;
-        if node.is_branch() {
-            copy_children_verbatim(source, child_id, dest, new_id)?;
-        }
-    }
-    Ok(())
-}
+use crate::codec_util::copy_children_verbatim;
 
 // ---------------------------------------------------------------------------
 // Lowering
@@ -1152,21 +1136,24 @@ fn emit_vrfs(
     model: &NeutralConfig,
     dialect: VrpDialect,
 ) -> Result<(), RenderError> {
+    let mut e = ios_family::Emitter::new(tree, false);
     for vrf in model.vrfs.values() {
-        let node = add_line_f(tree, tree.root, &format!("ip vpn-instance {}", vrf.name))?;
+        let node = e.line(e.tree.root, &format!("ip vpn-instance {}", vrf.name))?;
         let parent = match dialect {
             VrpDialect::Comware5 => node,
-            VrpDialect::HuaweiVrp => tree.add_child(node, "ipv4-family", false, false)?,
+            VrpDialect::HuaweiVrp => e.line(node, "ipv4-family")?,
         };
-        if let Some(rd) = &vrf.route_distinguisher {
-            add_line_f(tree, parent, &format!("route-distinguisher {rd}"))?;
-        }
+        e.opt_str(
+            parent,
+            vrf.route_distinguisher.as_deref(),
+            "route-distinguisher",
+        )?;
         for (dir, rts) in [
             ("import-extcommunity", &vrf.import_route_targets),
             ("export-extcommunity", &vrf.export_route_targets),
         ] {
             for rt in rts {
-                add_line_f(tree, parent, &format!("vpn-target {rt} {dir}"))?;
+                e.line(parent, &format!("vpn-target {rt} {dir}"))?;
             }
         }
     }
@@ -1174,15 +1161,14 @@ fn emit_vrfs(
 }
 
 fn emit_vlans(tree: &mut Tree, model: &NeutralConfig) -> Result<(), RenderError> {
+    let mut e = ios_family::Emitter::new(tree, false);
     for vlan in model
         .vlans()
         .into_iter()
         .flat_map(std::collections::BTreeMap::values)
     {
-        let node = add_line_f(tree, tree.root, &format!("vlan {}", vlan.id))?;
-        if let Some(name) = &vlan.name {
-            add_line_f(tree, node, &format!("name {name}"))?;
-        }
+        let node = e.line(e.tree.root, &format!("vlan {}", vlan.id))?;
+        e.opt_str(node, vlan.name.as_deref(), "name")?;
     }
     Ok(())
 }
@@ -1196,21 +1182,16 @@ fn emit_stp_global(
         return Ok(());
     };
     let syn = dialect.syntax();
-    if stp.mode == StpMode::Disabled {
-        add_line_f(tree, tree.root, syn.stp_disable_cmd)?;
-        return Ok(());
-    }
+    let mut e = ios_family::Emitter::new(tree, false);
+    let root = e.tree.root;
     let mode_s = match stp.mode {
+        StpMode::Disabled => return e.line(root, syn.stp_disable_cmd).map(|_| ()),
         StpMode::Pvst => syn.stp_pvst_mode,
         StpMode::RapidPvst => "rstp",
         StpMode::Mstp => "mstp",
-        StpMode::Disabled => return Ok(()),
     };
-    add_line_f(tree, tree.root, &format!("stp mode {mode_s}"))?;
-    if let Some(prio) = stp.bridge_priority {
-        add_line_f(tree, tree.root, &format!("stp priority {prio}"))?;
-    }
-    Ok(())
+    e.line(root, &format!("stp mode {mode_s}"))?;
+    e.opt(root, stp.bridge_priority, "stp priority")
 }
 
 fn emit_acls(
@@ -1218,6 +1199,7 @@ fn emit_acls(
     model: &NeutralConfig,
     dialect: VrpDialect,
 ) -> Result<(), RenderError> {
+    let mut e = ios_family::Emitter::new(tree, false);
     for acl in model
         .ipv4_acls()
         .into_iter()
@@ -1231,7 +1213,7 @@ fn emit_acls(
                 VrpDialect::HuaweiVrp => format!("acl name {}", acl.name),
             }
         };
-        let node = add_line_f(tree, tree.root, &header)?;
+        let node = e.line(e.tree.root, &header)?;
         for (idx, line) in acl.lines.iter().enumerate() {
             let seq = line
                 .sequence
@@ -1258,7 +1240,7 @@ fn emit_acls(
             if let Some(pr) = line.dst_ports.first() {
                 let _ = write!(text, " destination-port eq {}", pr.start());
             }
-            add_line_f(tree, node, &text)?;
+            e.line(node, &text)?;
         }
     }
     Ok(())
@@ -1270,38 +1252,23 @@ fn emit_interfaces(
     model: &NeutralConfig,
     dialect: VrpDialect,
 ) -> Result<(), RenderError> {
+    let mut e = ios_family::Emitter::new(tree, false);
     for iface in model.interfaces.values() {
-        let node = add_line_f(tree, tree.root, &format!("interface {}", iface.name))?;
-        if let Some(desc) = &iface.description {
-            add_line_f(tree, node, &format!("description {desc}"))?;
-        }
-        if let Some(vrf) = iface.vrf() {
-            add_line_f(tree, node, &format!("ip binding vpn-instance {vrf}"))?;
-        }
-        if let Some(mtu) = iface.mtu {
-            add_line_f(tree, node, &format!("mtu {mtu}"))?;
-        }
-        emit_interface_l2(tree, node, iface, dialect)?;
+        let node = e.line(e.tree.root, &format!("interface {}", iface.name))?;
+        e.opt_str(node, iface.description.as_deref(), "description")?;
+        e.opt_str(node, iface.vrf(), "ip binding vpn-instance")?;
+        e.opt(node, iface.mtu, "mtu")?;
+        emit_interface_l2(e.tree, node, iface, dialect)?;
         for addr in iface.ipv4_addresses() {
-            add_line_f(
-                tree,
-                node,
-                &format!("ip address {} {}", addr.addr(), addr.mask()),
-            )?;
+            e.line(node, &format!("ip address {} {}", addr.addr(), addr.mask()))?;
         }
         for addr in iface.ipv6_addresses() {
-            add_line_f(tree, node, &format!("ipv6 address {addr}"))?;
+            e.line(node, &format!("ipv6 address {addr}"))?;
         }
         if let Some(stp) = iface.stp() {
-            if stp.portfast {
-                add_line_f(tree, node, dialect.syntax().edged_cmd)?;
-            }
-            if stp.root_guard {
-                add_line_f(tree, node, "stp root-protection")?;
-            }
-            if let Some(cost) = stp.cost {
-                add_line_f(tree, node, &format!("stp cost {cost}"))?;
-            }
+            e.flag(node, stp.portfast, dialect.syntax().edged_cmd)?;
+            e.flag(node, stp.root_guard, "stp root-protection")?;
+            e.opt(node, stp.cost, "stp cost")?;
         }
         for (dir, acl) in [
             ("inbound", iface.ingress_ipv4_acl()),
@@ -1312,12 +1279,10 @@ fn emit_interfaces(
                     VrpDialect::Comware5 => format!("packet-filter {acl} {dir}"),
                     VrpDialect::HuaweiVrp => format!("traffic-filter {dir} acl {acl}"),
                 };
-                add_line_f(tree, node, &line)?;
+                e.line(node, &line)?;
             }
         }
-        if !iface.is_enabled() {
-            add_line_f(tree, node, "shutdown")?;
-        }
+        e.flag(node, !iface.is_enabled(), "shutdown")?;
     }
     Ok(())
 }
@@ -1329,21 +1294,18 @@ fn emit_interface_l2(
     dialect: VrpDialect,
 ) -> Result<(), RenderError> {
     let syn = dialect.syntax();
+    let mut e = ios_family::Emitter::new(tree, false);
     match iface.switchport_mode() {
         Some(SwitchportMode::Routed) => {
-            add_line_f(tree, node, syn.routed_cmd)?;
+            e.line(node, syn.routed_cmd)?;
         }
         Some(SwitchportMode::Access | SwitchportMode::Dot1qTunnel) => {
-            add_line_f(tree, node, "port link-type access")?;
-            if let Some(vid) = iface.access_vlan() {
-                add_line_f(tree, node, &format!("{} {vid}", syn.access_vlan_cmd))?;
-            }
+            e.line(node, "port link-type access")?;
+            e.opt(node, iface.access_vlan(), syn.access_vlan_cmd)?;
         }
         Some(SwitchportMode::Trunk) => {
-            add_line_f(tree, node, "port link-type trunk")?;
-            if let Some(vid) = iface.native_vlan() {
-                add_line_f(tree, node, &format!("port trunk pvid vlan {vid}"))?;
-            }
+            e.line(node, "port link-type trunk")?;
+            e.opt(node, iface.native_vlan(), "port trunk pvid vlan")?;
             if let Some(allowed) = iface.allowed_vlans() {
                 let line = if allowed.len() == 4094 {
                     format!("{} all", syn.trunk_vlan_cmd)
@@ -1354,23 +1316,26 @@ fn emit_interface_l2(
                         format_vlans(&allowed.to_btree_set())
                     )
                 };
-                add_line_f(tree, node, &line)?;
+                e.line(node, &line)?;
             }
         }
         None => {}
     }
-    if let Some(bundle) = &iface.bundle_id
-        && let Some(id) = bundle.strip_prefix(syn.lag_bundle_prefix)
-    {
-        add_line_f(tree, node, &format!("{} {id}", syn.lag_cmd))?;
-    }
-    Ok(())
+    e.opt_str(
+        node,
+        iface
+            .bundle_id
+            .as_deref()
+            .and_then(|b| b.strip_prefix(syn.lag_bundle_prefix)),
+        syn.lag_cmd,
+    )
 }
 
 fn emit_static_routes(tree: &mut Tree, model: &NeutralConfig) -> Result<(), RenderError> {
+    let mut e = ios_family::Emitter::new(tree, false);
     for route in &model.routing.static_routes {
         if let Some(line) = format_static_route(route) {
-            add_line_f(tree, tree.root, &line)?;
+            e.line(e.tree.root, &line)?;
         }
     }
     Ok(())
@@ -1381,6 +1346,7 @@ fn emit_ospf(
     model: &NeutralConfig,
     dialect: VrpDialect,
 ) -> Result<(), RenderError> {
+    let mut e = ios_family::Emitter::new(tree, false);
     for proc in &model.routing.ospf_processes {
         let mut header = format!("ospf {}", proc.process_id);
         if let Some(rid) = proc.router_id {
@@ -1389,37 +1355,32 @@ fn emit_ospf(
         if proc.vrf != DEFAULT_VRF {
             let _ = write!(header, " vpn-instance {}", proc.vrf);
         }
-        let node = add_line_f(tree, tree.root, &header)?;
-        if proc.passive_interface_default {
-            tree.add_child(node, "silent-interface all", false, false)?;
-        }
+        let node = e.line(e.tree.root, &header)?;
+        e.flag(node, proc.passive_interface_default, "silent-interface all")?;
         for iface in &proc.passive_interfaces {
-            add_line_f(tree, node, &format!("silent-interface {iface}"))?;
+            e.line(node, &format!("silent-interface {iface}"))?;
         }
         if dialect == VrpDialect::HuaweiVrp {
-            if proc.redistribute_connected {
-                tree.add_child(node, "import-route direct", false, false)?;
-            }
-            if proc.redistribute_static {
-                tree.add_child(node, "import-route static", false, false)?;
-            }
+            e.flags(
+                node,
+                &[
+                    (proc.redistribute_connected, "import-route direct"),
+                    (proc.redistribute_static, "import-route static"),
+                ],
+            )?;
         }
         for area in proc.areas.values() {
-            let anode = add_line_f(tree, node, &format!("area {}", area.id))?;
+            let anode = e.line(node, &format!("area {}", area.id))?;
             if dialect == VrpDialect::HuaweiVrp {
                 if area.stub {
-                    add_line_f(tree, anode, "stub")?;
+                    e.line(anode, "stub")?;
                 } else if area.nssa {
-                    add_line_f(tree, anode, "nssa")?;
+                    e.line(anode, "nssa")?;
                 }
             }
             for net in proc.networks.iter().filter(|n| n.area == area.id) {
                 let wild = Ipv4Addr::from(!net.prefix.mask().to_bits());
-                add_line_f(
-                    tree,
-                    anode,
-                    &format!("network {} {wild}", net.prefix.addr()),
-                )?;
+                e.line(anode, &format!("network {} {wild}", net.prefix.addr()))?;
             }
         }
     }
@@ -1432,61 +1393,49 @@ fn emit_bgp(
     model: &NeutralConfig,
     dialect: VrpDialect,
 ) -> Result<(), RenderError> {
+    let mut e = ios_family::Emitter::new(tree, false);
     for proc in &model.routing.bgp_processes {
-        let node = add_line_f(tree, tree.root, &format!("bgp {}", proc.local_as))?;
-        if let Some(rid) = proc.router_id {
-            add_line_f(tree, node, &format!("router-id {rid}"))?;
-        }
+        let node = e.line(e.tree.root, &format!("bgp {}", proc.local_as))?;
+        e.opt(node, proc.router_id, "router-id")?;
         for nbr in proc.neighbors.values() {
-            if let Some(ras) = nbr.remote_as {
-                add_line_f(tree, node, &format!("peer {} as-number {ras}", nbr.peer_ip))?;
-            }
-            if let Some(desc) = &nbr.description {
-                add_line_f(
-                    tree,
-                    node,
-                    &format!("peer {} description {desc}", nbr.peer_ip),
-                )?;
-            }
-            if let Some(src) = &nbr.update_source {
-                add_line_f(
-                    tree,
-                    node,
-                    &format!("peer {} connect-interface {src}", nbr.peer_ip),
-                )?;
-            }
+            let ip = nbr.peer_ip;
+            e.opt_fmt(node, nbr.remote_as, |ras| {
+                format!("peer {ip} as-number {ras}")
+            })?;
+            e.opt_fmt(node, nbr.description.as_deref(), |d| {
+                format!("peer {ip} description {d}")
+            })?;
+            e.opt_fmt(node, nbr.update_source.as_deref(), |s| {
+                format!("peer {ip} connect-interface {s}")
+            })?;
         }
-        let af = add_line_f(tree, node, dialect.syntax().bgp_af_header)?;
+        let af = e.line(node, dialect.syntax().bgp_af_header)?;
         for net in &proc.networks {
             if let IpPrefix::V4(v4) = net {
-                add_line_f(tree, af, &format!("network {} {}", v4.addr(), v4.mask()))?;
+                e.line(af, &format!("network {} {}", v4.addr(), v4.mask()))?;
             }
         }
-        for (flag, cmd) in [
-            (proc.redistribute_connected, "import-route direct"),
-            (proc.redistribute_static, "import-route static"),
-            (proc.redistribute_ospf, "import-route ospf"),
-        ] {
-            if flag {
-                add_line_f(tree, af, cmd)?;
-            }
-        }
+        e.flags(
+            af,
+            &[
+                (proc.redistribute_connected, "import-route direct"),
+                (proc.redistribute_static, "import-route static"),
+                (proc.redistribute_ospf, "import-route ospf"),
+            ],
+        )?;
         for nbr in proc.neighbors.values() {
-            if nbr.activated == Some(true) {
-                add_line_f(tree, af, &format!("peer {} enable", nbr.peer_ip))?;
-            }
-            for (dir, pol) in [
-                ("import", &nbr.import_policy),
-                ("export", &nbr.export_policy),
-            ] {
-                if let Some(rm) = pol {
-                    add_line_f(
-                        tree,
-                        af,
-                        &format!("peer {} route-policy {rm} {dir}", nbr.peer_ip),
-                    )?;
-                }
-            }
+            let ip = nbr.peer_ip;
+            e.flag(
+                af,
+                nbr.activated == Some(true),
+                &format!("peer {ip} enable"),
+            )?;
+            e.opt_fmt(af, nbr.import_policy.as_deref(), |rm| {
+                format!("peer {ip} route-policy {rm} import")
+            })?;
+            e.opt_fmt(af, nbr.export_policy.as_deref(), |rm| {
+                format!("peer {ip} route-policy {rm} export")
+            })?;
         }
     }
     Ok(())
