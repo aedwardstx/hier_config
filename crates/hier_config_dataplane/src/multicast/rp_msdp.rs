@@ -1043,8 +1043,7 @@ pub fn converge_rp_and_msdp(
                                 || single_msdp_peer;
                             let peer_is_originator = sa.originating_rp == peer.peer_ip
                                 || sa.originating_node == *peer_node;
-                            let rpf_ok =
-                                peer_bypass_rpf || peer_is_originator || rpf_matches_peer;
+                            let rpf_ok = peer_bypass_rpf || peer_is_originator || rpf_matches_peer;
 
                             let entry = MsdpSaEntry {
                                 source: sa.source,
