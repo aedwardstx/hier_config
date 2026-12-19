@@ -7,7 +7,6 @@
 //! - FRR / Cumulus Linux (NCLU + `frr.conf`) / `SONiC` (`config_db.json`)
 //! - Check Point (Gaia CLI + Management JSON)
 
-use std::net::Ipv4Addr;
 use std::path::Path;
 
 use hier_config_codecs::{
@@ -21,7 +20,22 @@ use hier_config_ir::{AclAction, NeutralDeviceConfig};
 use hier_config_questions::{EpistemicVerdict, UnknownsLedger};
 use hier_config_topology::NetworkSnapshot;
 
-use crate::common::tcp_flow;
+use crate::common::{p4, tcp_flow};
+
+#[allow(clippy::needless_pass_by_value)]
+fn assert_tcp_trace(
+    engine: &TracerouteEngine<'_>,
+    loc: StartLocation,
+    src: &str,
+    dst: &str,
+    port: u16,
+    expected: FlowDisposition,
+) {
+    assert_eq!(
+        engine.trace(&loc, tcp_flow(p4(src), p4(dst), port))[0].disposition,
+        expected
+    );
+}
 
 #[test]
 fn hp_procurve_end_to_end_svi_routing_acl_and_fixture_parity() {
@@ -84,25 +98,22 @@ fn hp_procurve_end_to_end_svi_routing_acl_and_fixture_parity() {
 
     let dp = Dataplane::from_snapshot(&snap);
     let engine = TracerouteEngine::new(&dp);
-    let https = engine.trace(
-        &StartLocation::node_vrf("sw1", "default"),
-        tcp_flow(
-            Ipv4Addr::new(192, 0, 2, 1),
-            Ipv4Addr::new(203, 0, 113, 1),
-            443,
-        ),
+    assert_tcp_trace(
+        &engine,
+        StartLocation::node_vrf("sw1", "default"),
+        "192.0.2.1",
+        "203.0.113.1",
+        443,
+        FlowDisposition::Accepted,
     );
-    assert_eq!(https[0].disposition, FlowDisposition::Accepted);
-
-    let telnet = engine.trace(
-        &StartLocation::node_vrf("sw1", "default"),
-        tcp_flow(
-            Ipv4Addr::new(192, 0, 2, 1),
-            Ipv4Addr::new(203, 0, 113, 1),
-            23,
-        ),
+    assert_tcp_trace(
+        &engine,
+        StartLocation::node_vrf("sw1", "default"),
+        "192.0.2.1",
+        "203.0.113.1",
+        23,
+        FlowDisposition::DeniedOut,
     );
-    assert_eq!(telnet[0].disposition, FlowDisposition::DeniedOut);
 }
 
 #[test]
@@ -125,26 +136,22 @@ fn palo_alto_and_cisco_asa_end_to_end_dataplane_and_corpus_fixtures() {
         .with_device("fw-panos", NeutralDeviceConfig::from_model(panos_model));
     let dp = Dataplane::from_snapshot(&snap);
     let engine = TracerouteEngine::new(&dp);
-
-    let https_ok = engine.trace(
-        &StartLocation::interface("fw-panos", "ethernet1/1"),
-        tcp_flow(
-            Ipv4Addr::new(192, 0, 2, 10),
-            Ipv4Addr::new(198, 51, 100, 10),
-            443,
-        ),
+    assert_tcp_trace(
+        &engine,
+        StartLocation::interface("fw-panos", "ethernet1/1"),
+        "192.0.2.10",
+        "198.51.100.10",
+        443,
+        FlowDisposition::DeliveredToSubnet,
     );
-    assert_eq!(https_ok[0].disposition, FlowDisposition::DeliveredToSubnet);
-
-    let ssh_blocked = engine.trace(
-        &StartLocation::interface("fw-panos", "ethernet1/1"),
-        tcp_flow(
-            Ipv4Addr::new(192, 0, 2, 10),
-            Ipv4Addr::new(198, 51, 100, 10),
-            22,
-        ),
+    assert_tcp_trace(
+        &engine,
+        StartLocation::interface("fw-panos", "ethernet1/1"),
+        "192.0.2.10",
+        "198.51.100.10",
+        22,
+        FlowDisposition::DeniedOut,
     );
-    assert_eq!(ssh_blocked[0].disposition, FlowDisposition::DeniedOut);
 
     // 2. Live Cisco ASA security-level zone verification.
     let asa_cfg = concat!(
@@ -159,31 +166,28 @@ fn palo_alto_and_cisco_asa_end_to_end_dataplane_and_corpus_fixtures() {
         " security-level 0\n",
         " ip address 203.0.113.1 255.255.255.0\n",
     );
-    let asa_model = parse_cisco_asa_config(asa_cfg);
-    let asa_snap =
-        NetworkSnapshot::new().with_device("fw-asa", NeutralDeviceConfig::from_model(asa_model));
+    let asa_snap = NetworkSnapshot::new().with_device(
+        "fw-asa",
+        NeutralDeviceConfig::from_model(parse_cisco_asa_config(asa_cfg)),
+    );
     let asa_dp = Dataplane::from_snapshot(&asa_snap);
     let asa_engine = TracerouteEngine::new(&asa_dp);
-
-    let out_ok = asa_engine.trace(
-        &StartLocation::interface("fw-asa", "GigabitEthernet0/0"),
-        tcp_flow(
-            Ipv4Addr::new(192, 0, 2, 10),
-            Ipv4Addr::new(203, 0, 113, 10),
-            443,
-        ),
+    assert_tcp_trace(
+        &asa_engine,
+        StartLocation::interface("fw-asa", "GigabitEthernet0/0"),
+        "192.0.2.10",
+        "203.0.113.10",
+        443,
+        FlowDisposition::DeliveredToSubnet,
     );
-    assert_eq!(out_ok[0].disposition, FlowDisposition::DeliveredToSubnet);
-
-    let in_denied = asa_engine.trace(
-        &StartLocation::interface("fw-asa", "GigabitEthernet0/1"),
-        tcp_flow(
-            Ipv4Addr::new(203, 0, 113, 10),
-            Ipv4Addr::new(192, 0, 2, 10),
-            443,
-        ),
+    assert_tcp_trace(
+        &asa_engine,
+        StartLocation::interface("fw-asa", "GigabitEthernet0/1"),
+        "203.0.113.10",
+        "192.0.2.10",
+        443,
+        FlowDisposition::DeniedOut,
     );
-    assert_eq!(in_denied[0].disposition, FlowDisposition::DeniedOut);
 
     // 3. Upstream Batfish corpus fixtures (when .cache/batfish-corpus is present).
     let unit_configs = Path::new(env!("CARGO_MANIFEST_DIR"))

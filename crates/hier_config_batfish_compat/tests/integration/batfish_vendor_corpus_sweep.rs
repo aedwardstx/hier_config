@@ -53,131 +53,81 @@ struct VendorCorpusSpec {
     min_loaded_floor: usize,
 }
 
+macro_rules! gspec {
+    ($name:expr, $sub:expr, $parser:expr, $floor:expr) => {
+        VendorCorpusSpec {
+            name: $name,
+            rel_dir: concat!(
+                "projects/batfish/src/test/resources/org/batfish/grammar/",
+                $sub,
+                "/testconfigs"
+            ),
+            parser: $parser,
+            min_loaded_floor: $floor,
+        }
+    };
+}
+
+macro_rules! vspec {
+    ($name:expr, $sub:expr, $parser:expr, $floor:expr) => {
+        VendorCorpusSpec {
+            name: $name,
+            rel_dir: concat!(
+                "projects/batfish/src/test/resources/org/batfish/vendor/",
+                $sub,
+                "/grammar/testconfigs"
+            ),
+            parser: $parser,
+            min_loaded_floor: $floor,
+        }
+    };
+}
+
+use Platform as P;
+use VendorParserKind as K;
+
 const VENDOR_CORPUS_SPECS: &[VendorCorpusSpec] = &[
-    VendorCorpusSpec {
-        name: "Cisco IOS",
-        rel_dir: "projects/batfish/src/test/resources/org/batfish/grammar/cisco/testconfigs",
-        parser: VendorParserKind::TreeCodec(Platform::CiscoIos),
-        min_loaded_floor: 170,
-    },
-    VendorCorpusSpec {
-        name: "Cisco IOS-XR",
-        rel_dir: "projects/batfish/src/test/resources/org/batfish/grammar/cisco_xr/testconfigs",
-        parser: VendorParserKind::TreeCodec(Platform::CiscoXr),
-        min_loaded_floor: 80,
-    },
-    VendorCorpusSpec {
-        name: "Cisco ASA",
-        rel_dir: "projects/batfish/src/test/resources/org/batfish/grammar/cisco_asa/testconfigs",
-        parser: VendorParserKind::CiscoAsa,
-        min_loaded_floor: 63,
-    },
-    VendorCorpusSpec {
-        name: "Juniper Junos",
-        rel_dir: "projects/batfish/src/test/resources/org/batfish/grammar/juniper/testconfigs",
-        parser: VendorParserKind::TreeCodec(Platform::JuniperJunos),
-        min_loaded_floor: 230,
-    },
-    VendorCorpusSpec {
-        name: "Palo Alto PAN-OS",
-        rel_dir: "projects/batfish/src/test/resources/org/batfish/grammar/palo_alto/testconfigs",
-        parser: VendorParserKind::PaloAlto,
-        min_loaded_floor: 164,
-    },
-    VendorCorpusSpec {
-        name: "Fortinet FortiOS",
-        rel_dir: "projects/batfish/src/test/resources/org/batfish/grammar/fortios/testconfigs",
-        parser: VendorParserKind::TreeCodec(Platform::FortinetFortios),
-        min_loaded_floor: 56,
-    },
-    VendorCorpusSpec {
-        name: "FRR",
-        rel_dir: "projects/batfish/src/test/resources/org/batfish/grammar/frr/testconfigs",
-        parser: VendorParserKind::Frr,
-        min_loaded_floor: 0,
-    },
-    VendorCorpusSpec {
-        name: "Cumulus NCLU",
-        rel_dir: "projects/batfish/src/test/resources/org/batfish/grammar/cumulus_nclu/testconfigs",
-        parser: VendorParserKind::CumulusNclu,
-        min_loaded_floor: 27,
-    },
-    VendorCorpusSpec {
-        name: "F5 BIG-IP",
-        rel_dir: "projects/batfish/src/test/resources/org/batfish/grammar/f5_bigip_structured/testconfigs",
-        parser: VendorParserKind::F5BigIp,
-        min_loaded_floor: 43,
-    },
-    VendorCorpusSpec {
-        name: "Arista EOS",
-        rel_dir: "projects/batfish/src/test/resources/org/batfish/vendor/arista/grammar/testconfigs",
-        parser: VendorParserKind::TreeCodec(Platform::AristaEos),
-        min_loaded_floor: 110,
-    },
-    VendorCorpusSpec {
-        name: "Cisco NX-OS",
-        rel_dir: "projects/batfish/src/test/resources/org/batfish/vendor/cisco_nxos/grammar/testconfigs",
-        parser: VendorParserKind::TreeCodec(Platform::CiscoNxos),
-        min_loaded_floor: 150,
-    },
-    VendorCorpusSpec {
-        name: "A10 ACOS",
-        rel_dir: "projects/batfish/src/test/resources/org/batfish/vendor/a10/grammar/testconfigs",
-        parser: VendorParserKind::A10Acos,
-        min_loaded_floor: 61,
-    },
-    VendorCorpusSpec {
-        name: "Nokia SR OS",
-        rel_dir: "projects/batfish/src/test/resources/org/batfish/vendor/sros/grammar/testconfigs",
-        parser: VendorParserKind::NokiaSros,
-        min_loaded_floor: 33,
-    },
-    VendorCorpusSpec {
-        name: "Check Point Gaia",
-        rel_dir: "projects/batfish/src/test/resources/org/batfish/vendor/check_point_gateway/grammar/testconfigs",
-        parser: VendorParserKind::CheckPointGaia,
-        min_loaded_floor: 26,
-    },
-    VendorCorpusSpec {
-        name: "Broadcom FASTPATH",
-        rel_dir: "projects/batfish/src/test/resources/org/batfish/vendor/fastpath/grammar/testconfigs",
-        parser: VendorParserKind::BroadcomFastpath,
-        min_loaded_floor: 13,
-    },
+    gspec!("Cisco IOS", "cisco", K::TreeCodec(P::CiscoIos), 170),
+    gspec!("Cisco IOS-XR", "cisco_xr", K::TreeCodec(P::CiscoXr), 80),
+    gspec!("Cisco ASA", "cisco_asa", K::CiscoAsa, 63),
+    gspec!(
+        "Juniper Junos",
+        "juniper",
+        K::TreeCodec(P::JuniperJunos),
+        230
+    ),
+    gspec!("Palo Alto PAN-OS", "palo_alto", K::PaloAlto, 164),
+    gspec!(
+        "Fortinet FortiOS",
+        "fortios",
+        K::TreeCodec(P::FortinetFortios),
+        56
+    ),
+    gspec!("FRR", "frr", K::Frr, 0),
+    gspec!("Cumulus NCLU", "cumulus_nclu", K::CumulusNclu, 27),
+    gspec!("F5 BIG-IP", "f5_bigip_structured", K::F5BigIp, 43),
+    vspec!("Arista EOS", "arista", K::TreeCodec(P::AristaEos), 110),
+    vspec!("Cisco NX-OS", "cisco_nxos", K::TreeCodec(P::CiscoNxos), 150),
+    vspec!("A10 ACOS", "a10", K::A10Acos, 61),
+    vspec!("Nokia SR OS", "sros", K::NokiaSros, 33),
+    vspec!(
+        "Check Point Gaia",
+        "check_point_gateway",
+        K::CheckPointGaia,
+        26
+    ),
+    vspec!("Broadcom FASTPATH", "fastpath", K::BroadcomFastpath, 13),
 ];
 
-const CORE_REVERSIBILITY_SPECS: &[(&str, &str, Platform)] = &[
-    (
-        "Cisco IOS",
-        "projects/batfish/src/test/resources/org/batfish/grammar/cisco/testconfigs",
-        Platform::CiscoIos,
-    ),
-    (
-        "Cisco NX-OS",
-        "projects/batfish/src/test/resources/org/batfish/vendor/cisco_nxos/grammar/testconfigs",
-        Platform::CiscoNxos,
-    ),
-    (
-        "Cisco IOS-XR",
-        "projects/batfish/src/test/resources/org/batfish/grammar/cisco_xr/testconfigs",
-        Platform::CiscoXr,
-    ),
-    (
-        "Arista EOS",
-        "projects/batfish/src/test/resources/org/batfish/vendor/arista/grammar/testconfigs",
-        Platform::AristaEos,
-    ),
-    (
-        "Juniper Junos",
-        "projects/batfish/src/test/resources/org/batfish/grammar/juniper/testconfigs",
-        Platform::JuniperJunos,
-    ),
-    (
-        "Fortinet FortiOS",
-        "projects/batfish/src/test/resources/org/batfish/grammar/fortios/testconfigs",
-        Platform::FortinetFortios,
-    ),
-];
+fn core_reversibility_specs() -> Vec<(&'static str, &'static str, Platform)> {
+    VENDOR_CORPUS_SPECS
+        .iter()
+        .filter_map(|s| match s.parser {
+            VendorParserKind::TreeCodec(p) => Some((s.name, s.rel_dir, p)),
+            _ => None,
+        })
+        .collect()
+}
 
 fn collect_files_sorted(root: &Path) -> Vec<PathBuf> {
     let mut out = Vec::new();
@@ -212,50 +162,42 @@ enum LowerOutcome {
 }
 
 fn parse_and_lower_vendor(parser: VendorParserKind, raw: &str) -> LowerOutcome {
-    match parser {
-        VendorParserKind::TreeCodec(platform) => {
-            let cleaned = preprocess_config_text(platform, raw);
-            if reject_structured_format(&cleaned).is_err() {
-                return LowerOutcome::ParseError;
-            }
-            let driver = (*Driver::cached_for_platform(platform)).clone();
-            let Ok(tree) = parse_tree(driver, &cleaned) else {
-                return LowerOutcome::ParseError;
-            };
-            match lower_tree(&tree) {
-                Ok(dev) => LowerOutcome::Loaded(Box::new(dev)),
-                Err(_) => LowerOutcome::LowerError,
-            }
+    if let VendorParserKind::TreeCodec(platform) = parser {
+        let cleaned = preprocess_config_text(platform, raw);
+        if reject_structured_format(&cleaned).is_err() {
+            return LowerOutcome::ParseError;
         }
-        VendorParserKind::CiscoAsa => LowerOutcome::Loaded(Box::new(
-            NeutralDeviceConfig::from_model(parse_cisco_asa_config(raw)),
-        )),
-        VendorParserKind::PaloAlto => LowerOutcome::Loaded(Box::new(
-            NeutralDeviceConfig::from_model(parse_palo_alto_config(raw)),
-        )),
-        VendorParserKind::Frr | VendorParserKind::CumulusNclu => LowerOutcome::Loaded(Box::new(
-            NeutralDeviceConfig::from_model(parse_frr_cumulus_sonic_config(raw)),
-        )),
+        let driver = (*Driver::cached_for_platform(platform)).clone();
+        let Ok(tree) = parse_tree(driver, &cleaned) else {
+            return LowerOutcome::ParseError;
+        };
+        return match lower_tree(&tree) {
+            Ok(dev) => LowerOutcome::Loaded(Box::new(dev)),
+            Err(_) => LowerOutcome::LowerError,
+        };
+    }
+    let model = match parser {
+        VendorParserKind::TreeCodec(_) => unreachable!(),
+        VendorParserKind::CiscoAsa => parse_cisco_asa_config(raw),
+        VendorParserKind::PaloAlto => parse_palo_alto_config(raw),
+        VendorParserKind::Frr | VendorParserKind::CumulusNclu => {
+            parse_frr_cumulus_sonic_config(raw)
+        }
         VendorParserKind::F5BigIp => {
-            let mut model = parse_f5_tmsh_config(raw);
-            parse_f5_bigip_lb(raw, &mut model);
-            LowerOutcome::Loaded(Box::new(NeutralDeviceConfig::from_model(model)))
+            let mut m = parse_f5_tmsh_config(raw);
+            parse_f5_bigip_lb(raw, &mut m);
+            m
         }
         VendorParserKind::A10Acos => {
-            let mut model = NeutralConfig::default();
-            parse_a10_slb(raw, &mut model);
-            LowerOutcome::Loaded(Box::new(NeutralDeviceConfig::from_model(model)))
+            let mut m = NeutralConfig::default();
+            parse_a10_slb(raw, &mut m);
+            m
         }
-        VendorParserKind::NokiaSros => LowerOutcome::Loaded(Box::new(
-            NeutralDeviceConfig::from_model(parse_nokia_sros_config(raw)),
-        )),
-        VendorParserKind::CheckPointGaia => LowerOutcome::Loaded(Box::new(
-            NeutralDeviceConfig::from_model(parse_checkpoint_config(raw)),
-        )),
-        VendorParserKind::BroadcomFastpath => LowerOutcome::Loaded(Box::new(
-            NeutralDeviceConfig::from_model(parse_fastpath_config(raw)),
-        )),
-    }
+        VendorParserKind::NokiaSros => parse_nokia_sros_config(raw),
+        VendorParserKind::CheckPointGaia => parse_checkpoint_config(raw),
+        VendorParserKind::BroadcomFastpath => parse_fastpath_config(raw),
+    };
+    LowerOutcome::Loaded(Box::new(NeutralDeviceConfig::from_model(model)))
 }
 
 #[derive(Debug, Default)]
@@ -339,28 +281,28 @@ fn vendor_corpus_zero_panic_parse_and_lower_sweep() {
     );
     eprintln!("{}", "-".repeat(92));
 
-    let vendor_results: Vec<(VendorCorpusSpec, Option<(VendorSweepStats, Vec<String>)>)> =
-        std::thread::scope(|s| {
-            let handles: Vec<_> = VENDOR_CORPUS_SPECS
-                .iter()
-                .map(|&spec| {
-                    let corpus_ref = &corpus;
-                    s.spawn(move || {
-                        let dir = corpus_ref.join(spec.rel_dir);
-                        if !dir.is_dir() {
-                            return (spec, None);
-                        }
-                        let mut local_panics = Vec::new();
-                        let stats = sweep_single_vendor(spec, &dir, &mut local_panics);
-                        (spec, Some((stats, local_panics)))
-                    })
+    let vendor_results: Vec<_> = std::thread::scope(|s| {
+        #[allow(clippy::needless_collect)]
+        let handles: Vec<_> = VENDOR_CORPUS_SPECS
+            .iter()
+            .map(|&spec| {
+                let corpus_ref = &corpus;
+                s.spawn(move || {
+                    let dir = corpus_ref.join(spec.rel_dir);
+                    if !dir.is_dir() {
+                        return (spec, None);
+                    }
+                    let mut local_panics = Vec::new();
+                    let stats = sweep_single_vendor(spec, &dir, &mut local_panics);
+                    (spec, Some((stats, local_panics)))
                 })
-                .collect();
-            handles
-                .into_iter()
-                .map(|h| h.join().expect("vendor sweep worker"))
-                .collect()
-        });
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| h.join().expect("vendor sweep worker"))
+            .collect()
+    });
 
     for (spec, result) in vendor_results {
         let Some((stats, local_panics)) = result else {
@@ -457,64 +399,68 @@ struct SharedCoreCorpusVendor {
     devices: Vec<(PathBuf, NeutralDeviceConfig)>,
 }
 
+fn par_chunks<T: Sync, R: Send>(items: &[T], f: impl Fn(&[T]) -> R + Sync) -> Vec<R> {
+    if items.is_empty() {
+        return Vec::new();
+    }
+    let workers = std::thread::available_parallelism()
+        .map_or(4, std::num::NonZeroUsize::get)
+        .min(items.len());
+    let chunk_size = items.len().div_ceil(workers);
+    std::thread::scope(|s| {
+        let handles: Vec<_> = items
+            .chunks(chunk_size)
+            .map(|c| {
+                let f_ref = &f;
+                s.spawn(move || f_ref(c))
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| h.join().expect("worker"))
+            .collect()
+    })
+}
+
 fn shared_core_corpus(corpus: &Path) -> &'static [SharedCoreCorpusVendor] {
     static CACHE: OnceLock<Vec<SharedCoreCorpusVendor>> = OnceLock::new();
     CACHE
         .get_or_init(|| {
+            let specs = core_reversibility_specs();
             let mut work: Vec<(usize, Platform, PathBuf)> = Vec::new();
-            for (v_idx, &(_, rel_dir, platform)) in CORE_REVERSIBILITY_SPECS.iter().enumerate() {
+            for (v_idx, &(_, rel_dir, platform)) in specs.iter().enumerate() {
                 let dir = corpus.join(rel_dir);
                 if dir.is_dir() {
-                    for file in collect_files_sorted(&dir) {
-                        work.push((v_idx, platform, file));
-                    }
+                    work.extend(
+                        collect_files_sorted(&dir)
+                            .into_iter()
+                            .map(|f| (v_idx, platform, f)),
+                    );
                 }
             }
-            let workers = std::thread::available_parallelism()
-                .map_or(4, std::num::NonZeroUsize::get)
-                .min(work.len().max(1));
-            let chunk_size = work.len().div_ceil(workers);
-            let mut grouped: Vec<Vec<(PathBuf, NeutralDeviceConfig)>> = (0
-                ..CORE_REVERSIBILITY_SPECS.len())
-                .map(|_| Vec::new())
-                .collect();
-            let loaded_chunks: Vec<Vec<(usize, PathBuf, NeutralDeviceConfig)>> =
-                std::thread::scope(|s| {
-                    let handles: Vec<_> = work
-                        .chunks(chunk_size)
-                        .map(|chunk| {
-                            s.spawn(move || {
-                                let mut out = Vec::with_capacity(chunk.len());
-                                for (v_idx, platform, file) in chunk {
-                                    let Ok(bytes) = fs::read(file) else {
-                                        continue;
-                                    };
-                                    let raw = String::from_utf8_lossy(&bytes);
-                                    if let LowerOutcome::Loaded(dev) = parse_and_lower_vendor(
-                                        VendorParserKind::TreeCodec(*platform),
-                                        &raw,
-                                    ) {
-                                        out.push((*v_idx, file.clone(), *dev));
-                                    }
-                                }
-                                out
-                            })
-                        })
-                        .collect();
-                    handles
-                        .into_iter()
-                        .map(|h| h.join().expect("core corpus loader"))
-                        .collect()
-                });
-            for chunk in loaded_chunks {
+            let mut grouped: Vec<Vec<(PathBuf, NeutralDeviceConfig)>> =
+                (0..specs.len()).map(|_| Vec::new()).collect();
+            for chunk in par_chunks(&work, |chunk| {
+                chunk
+                    .iter()
+                    .filter_map(|(v_idx, platform, file)| {
+                        let bytes = fs::read(file).ok()?;
+                        let raw = String::from_utf8_lossy(&bytes);
+                        match parse_and_lower_vendor(VendorParserKind::TreeCodec(*platform), &raw) {
+                            LowerOutcome::Loaded(dev) => Some((*v_idx, file.clone(), *dev)),
+                            _ => None,
+                        }
+                    })
+                    .collect::<Vec<_>>()
+            }) {
                 for (v_idx, file, dev) in chunk {
                     grouped[v_idx].push((file, dev));
                 }
             }
-            CORE_REVERSIBILITY_SPECS
-                .iter()
+            specs
+                .into_iter()
                 .zip(grouped)
-                .map(|(&(name, _, platform), devices)| SharedCoreCorpusVendor {
+                .map(|((name, _, platform), devices)| SharedCoreCorpusVendor {
                     name,
                     platform,
                     devices,
@@ -525,6 +471,7 @@ fn shared_core_corpus(corpus: &Path) -> &'static [SharedCoreCorpusVendor] {
 }
 
 #[test]
+#[allow(clippy::too_many_lines)]
 fn vendor_corpus_bidirectional_reversibility_sweep() {
     let Some(corpus) = find_upstream_batfish_corpus() else {
         eprintln!(
@@ -543,80 +490,44 @@ fn vendor_corpus_bidirectional_reversibility_sweep() {
     );
     eprintln!("{}", "-".repeat(83));
 
-    let mut flat_items: Vec<(
-        usize,
-        Platform,
-        &'static str,
-        &PathBuf,
-        &NeutralDeviceConfig,
-    )> = Vec::new();
-    for (v_idx, vendor) in shared.iter().enumerate() {
-        for (file, dev1) in &vendor.devices {
-            flat_items.push((v_idx, vendor.platform, vendor.name, file, dev1));
-        }
-    }
-    let workers = std::thread::available_parallelism()
-        .map_or(4, std::num::NonZeroUsize::get)
-        .min(flat_items.len().max(1));
-    let chunk_size = flat_items.len().div_ceil(workers);
+    let flat_items: Vec<_> = shared
+        .iter()
+        .enumerate()
+        .flat_map(|(v_idx, v)| {
+            v.devices
+                .iter()
+                .map(move |(file, dev1)| (v_idx, v.platform, v.name, file, dev1))
+        })
+        .collect();
     let mut agg: Vec<(ReversibilityStats, Vec<String>)> = (0..shared.len())
         .map(|_| (ReversibilityStats::default(), Vec::new()))
         .collect();
-    let chunk_results: Vec<Vec<(usize, ReversibilityStats, Vec<String>)>> =
-        std::thread::scope(|s| {
-            let handles: Vec<_> = flat_items
-                .chunks(chunk_size)
-                .map(|chunk| {
-                    let n_vendors = shared.len();
-                    s.spawn(move || {
-                        let mut local: Vec<(ReversibilityStats, Vec<String>)> = (0..n_vendors)
-                            .map(|_| (ReversibilityStats::default(), Vec::new()))
-                            .collect();
-                        for &(v_idx, platform, name, file, dev1) in chunk {
-                            let (stats, local_panics) = &mut local[v_idx];
-                            stats.lowered += 1;
-                            let rt_result = catch_unwind(AssertUnwindSafe(|| {
-                                check_single_file_reversibility(dev1, platform)
-                            }));
-                            match rt_result {
-                                Ok(Ok((pass1_eq, idempotent))) => {
-                                    stats.render_ok += 1;
-                                    if pass1_eq {
-                                        stats.first_pass_exact += 1;
-                                    }
-                                    if idempotent {
-                                        stats.idempotent_second_pass += 1;
-                                    }
-                                }
-                                Ok(Err(is_render)) => {
-                                    if is_render {
-                                        stats.render_err += 1;
-                                    } else {
-                                        stats.relower_err += 1;
-                                    }
-                                }
-                                Err(_) => {
-                                    stats.panics += 1;
-                                    local_panics.push(format!("{name}: {}", file.display()));
-                                }
-                            }
-                        }
-                        local
-                            .into_iter()
-                            .enumerate()
-                            .map(|(i, (st, p))| (i, st, p))
-                            .collect()
-                    })
-                })
-                .collect();
-            handles
-                .into_iter()
-                .map(|h| h.join().expect("reversibility worker"))
-                .collect()
-        });
-    for chunk in chunk_results {
-        for (v_idx, st, panics) in chunk {
-            let (dst, dst_panics) = &mut agg[v_idx];
+    for local in par_chunks(&flat_items, |chunk| {
+        let mut local: Vec<(ReversibilityStats, Vec<String>)> = (0..shared.len())
+            .map(|_| (ReversibilityStats::default(), Vec::new()))
+            .collect();
+        for &(v_idx, platform, name, file, dev1) in chunk {
+            let (stats, local_panics) = &mut local[v_idx];
+            stats.lowered += 1;
+            match catch_unwind(AssertUnwindSafe(|| {
+                check_single_file_reversibility(dev1, platform)
+            })) {
+                Ok(Ok((pass1_eq, idempotent))) => {
+                    stats.render_ok += 1;
+                    stats.first_pass_exact += usize::from(pass1_eq);
+                    stats.idempotent_second_pass += usize::from(idempotent);
+                }
+                Ok(Err(true)) => stats.render_err += 1,
+                Ok(Err(false)) => stats.relower_err += 1,
+                Err(_) => {
+                    stats.panics += 1;
+                    local_panics.push(format!("{name}: {}", file.display()));
+                }
+            }
+        }
+        local
+    }) {
+        for ((dst, dst_panics), (st, panics)) in agg.iter_mut().zip(local) {
             dst.lowered += st.lowered;
             dst.render_ok += st.render_ok;
             dst.render_err += st.render_err;
@@ -627,20 +538,18 @@ fn vendor_corpus_bidirectional_reversibility_sweep() {
             dst_panics.extend(panics);
         }
     }
-    let per_vendor: Vec<(&'static str, ReversibilityStats, Vec<String>)> = shared
+
+    for (vendor, (stats, local_panics)) in shared
         .iter()
         .zip(agg)
         .filter(|(v, _)| !v.devices.is_empty())
-        .map(|(v, (st, p))| (v.name, st, p))
-        .collect();
-
-    for (name, stats, local_panics) in per_vendor {
+    {
+        let name = vendor.name;
         total_panics += stats.panics;
         panic_files.extend(local_panics);
 
         eprintln!(
-            "{:<18} | {:>7} | {:>8} | {:>7} | {:>7} | {:>8} | {:>11}",
-            name,
+            "{name:<18} | {:>7} | {:>8} | {:>7} | {:>7} | {:>8} | {:>11}",
             stats.lowered,
             stats.render_ok,
             stats.render_err,
@@ -675,6 +584,18 @@ fn vendor_corpus_bidirectional_reversibility_sweep() {
     );
 }
 
+#[derive(Default)]
+struct UnknownsAgg {
+    devices: usize,
+    proven: usize,
+    conditional: usize,
+    unverifiable: usize,
+    benign: usize,
+    affecting: usize,
+    critical: usize,
+    lineages: BTreeMap<(String, String), usize>,
+}
+
 #[test]
 fn vendor_corpus_unknowns_ledger_summary() {
     let Some(corpus) = find_upstream_batfish_corpus() else {
@@ -683,104 +604,86 @@ fn vendor_corpus_unknowns_ledger_summary() {
     };
 
     let shared = shared_core_corpus(&corpus);
-    let mut lineage_counts: BTreeMap<(String, String), usize> = BTreeMap::new();
-    let mut total_devices = 0usize;
-    let mut proven_devices = 0usize;
-    let mut conditional_devices = 0usize;
-    let mut unverifiable_devices = 0usize;
-    let mut total_benign = 0usize;
-    let mut total_affecting = 0usize;
-    let mut total_critical = 0usize;
-
-    let per_vendor = std::thread::scope(|s| {
+    let per_vendor: Vec<(&'static str, UnknownsAgg)> = std::thread::scope(|s| {
+        #[allow(clippy::needless_collect)]
         let handles: Vec<_> = shared
             .iter()
             .filter(|v| !v.devices.is_empty())
             .map(|vendor| {
                 s.spawn(move || {
-                    let mut local_lineages: BTreeMap<(String, String), usize> = BTreeMap::new();
-                    let mut v_proven = 0usize;
-                    let mut v_conditional = 0usize;
-                    let mut v_unverifiable = 0usize;
-                    let mut v_benign = 0usize;
-                    let mut v_affecting = 0usize;
-                    let mut v_critical = 0usize;
+                    let mut agg = UnknownsAgg {
+                        devices: vendor.devices.len(),
+                        ..UnknownsAgg::default()
+                    };
                     for (idx, (_, dev)) in vendor.devices.iter().enumerate() {
-                        let dev_name = format!("{}_{idx}", vendor.platform.as_str());
-                        let snap = NetworkSnapshot::new().with_device(dev_name, dev.clone());
+                        let snap = NetworkSnapshot::new().with_device(
+                            format!("{}_{idx}", vendor.platform.as_str()),
+                            dev.clone(),
+                        );
                         let ledger = UnknownsLedger::for_snapshot(&snap);
-                        v_benign += ledger.benign_count;
-                        v_affecting += ledger.affecting_count;
-                        v_critical += ledger.critical_count;
+                        agg.benign += ledger.benign_count;
+                        agg.affecting += ledger.affecting_count;
+                        agg.critical += ledger.critical_count;
                         match ledger.verdict {
-                            EpistemicVerdict::Proven => v_proven += 1,
-                            EpistemicVerdict::Conditional => v_conditional += 1,
-                            EpistemicVerdict::Unverifiable => v_unverifiable += 1,
+                            EpistemicVerdict::Proven => agg.proven += 1,
+                            EpistemicVerdict::Conditional => agg.conditional += 1,
+                            EpistemicVerdict::Unverifiable => agg.unverifiable += 1,
                         }
                         for entry in ledger.entries {
                             if matches!(
                                 entry.impact,
                                 ResidualImpact::Affecting | ResidualImpact::Critical
                             ) {
-                                let head = entry.lineage.first().map_or_default(|s| {
-                                    s.split_whitespace().take(2).collect::<Vec<_>>().join(" ")
+                                let head = entry.lineage.first().map_or_default(|line| {
+                                    line.split_whitespace()
+                                        .take(2)
+                                        .collect::<Vec<_>>()
+                                        .join(" ")
                                 });
-                                *local_lineages.entry((entry.platform, head)).or_insert(0) += 1;
+                                *agg.lineages.entry((entry.platform, head)).or_insert(0) += 1;
                             }
                         }
                     }
-                    (
-                        vendor.name,
-                        vendor.devices.len(),
-                        v_proven,
-                        v_conditional,
-                        v_unverifiable,
-                        v_benign,
-                        v_affecting,
-                        v_critical,
-                        local_lineages,
-                    )
+                    (vendor.name, agg)
                 })
             })
             .collect();
         handles
             .into_iter()
             .map(|h| h.join().expect("unknowns worker"))
-            .collect::<Vec<_>>()
+            .collect()
     });
 
-    for (
-        name,
-        v_devices,
-        vendor_proven,
-        vendor_conditional,
-        vendor_unverifiable,
-        v_benign,
-        v_affecting,
-        v_critical,
-        local_lineages,
-    ) in per_vendor
-    {
-        total_devices += v_devices;
-        proven_devices += vendor_proven;
-        conditional_devices += vendor_conditional;
-        unverifiable_devices += vendor_unverifiable;
-        total_benign += v_benign;
-        total_affecting += v_affecting;
-        total_critical += v_critical;
-        for (k, c) in local_lineages {
-            *lineage_counts.entry(k).or_insert(0) += c;
+    let mut tot = UnknownsAgg::default();
+    for (name, v) in per_vendor {
+        tot.devices += v.devices;
+        tot.proven += v.proven;
+        tot.conditional += v.conditional;
+        tot.unverifiable += v.unverifiable;
+        tot.benign += v.benign;
+        tot.affecting += v.affecting;
+        tot.critical += v.critical;
+        for (k, c) in v.lineages {
+            *tot.lineages.entry(k).or_insert(0) += c;
         }
         eprintln!(
-            "UnknownsLedger [{name:<16}]: proven={vendor_proven}, conditional={vendor_conditional}, unverifiable={vendor_unverifiable}"
+            "UnknownsLedger [{name:<16}]: proven={}, conditional={}, unverifiable={}",
+            v.proven, v.conditional, v.unverifiable
         );
     }
 
-    let mut top: Vec<((String, String), usize)> = lineage_counts.into_iter().collect();
+    let mut top: Vec<((String, String), usize)> = tot.lineages.into_iter().collect();
     top.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
 
     eprintln!(
-        "\nUnknownsLedger TOTAL devices={total_devices}: proven={proven_devices}, conditional={conditional_devices}, unverifiable={unverifiable_devices} | benign={total_benign}, affecting={total_affecting}, critical={total_critical}"
+        "\nUnknownsLedger TOTAL devices={}: proven={}, conditional={}, unverifiable={} | benign={}, affecting={}, critical={}",
+        tot.devices,
+        tot.proven,
+        tot.conditional,
+        tot.unverifiable,
+        tot.benign,
+        tot.affecting,
+        tot.critical
     );
     eprintln!("Top 20 Affecting/Critical Residual Command Heads:");
     for ((plat, head), count) in top.iter().take(20) {
@@ -788,11 +691,13 @@ fn vendor_corpus_unknowns_ledger_summary() {
     }
 
     assert!(
-        total_devices >= 800,
-        "expected >= 800 lowered devices in UnknownsLedger sweep, got {total_devices}"
+        tot.devices >= 800,
+        "expected >= 800 lowered devices, got {}",
+        tot.devices
     );
     assert!(
-        proven_devices >= 140,
-        "expected >= 140 Proven devices in UnknownsLedger sweep, got {proven_devices}"
+        tot.proven >= 140,
+        "expected >= 140 Proven devices, got {}",
+        tot.proven
     );
 }

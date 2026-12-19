@@ -9,9 +9,9 @@
 //! - `#3543`: Fast coarse-grained reachability check for control-plane/tunnel convergence
 
 use crate::common::{
-    access_iface, bundle_member_iface, device_with_platform, dot1q_subiface, fhrp_v6_iface, ip4,
-    l1_edges, model_with_interfaces, ni, routed_iface, routed_iface1, svi_iface, trunk_iface,
-    tunnel_iface, v4,
+    access_iface, assert_l2_same, assert_l3_edge, bundle_member_iface, device_with_platform,
+    dot1q_subiface, fhrp_v6_iface, ip4, l1_edges, model_with_interfaces, ni, routed_iface,
+    routed_iface1, snap_models, svi_iface, trunk_iface, tunnel_iface, v4,
 };
 use hier_config_core::Platform;
 use hier_config_ir::schema::VtpMode;
@@ -30,58 +30,28 @@ use std::net::{IpAddr, Ipv6Addr};
 #[test]
 fn bf_8606_fhrp_group_id_reused_on_separate_l2_domains_does_not_collide() {
     let vip6 = IpAddr::V6("fe80::1".parse::<Ipv6Addr>().expect("valid v6"));
+    let vrrp = |i, ip, prio| fhrp_v6_iface(i, ip, FhrpProtocol::Vrrp, 1, vip6, prio);
     let r1 = model_with_interfaces(
         None,
         &[],
         [
-            fhrp_v6_iface(
-                "Ethernet1",
-                "2001:db8:1::1/64",
-                FhrpProtocol::Vrrp,
-                1,
-                vip6,
-                120,
-            ),
-            fhrp_v6_iface(
-                "Ethernet2",
-                "2001:db8:2::1/64",
-                FhrpProtocol::Vrrp,
-                1,
-                vip6,
-                110,
-            ),
+            vrrp("Ethernet1", "2001:db8:1::1/64", 120),
+            vrrp("Ethernet2", "2001:db8:2::1/64", 110),
         ],
     );
     let r2 = model_with_interfaces(
         None,
         &[],
         [
-            fhrp_v6_iface(
-                "Ethernet1",
-                "2001:db8:1::2/64",
-                FhrpProtocol::Vrrp,
-                1,
-                vip6,
-                100,
-            ),
-            fhrp_v6_iface(
-                "Ethernet2",
-                "2001:db8:2::2/64",
-                FhrpProtocol::Vrrp,
-                1,
-                vip6,
-                150,
-            ),
+            vrrp("Ethernet1", "2001:db8:1::2/64", 100),
+            vrrp("Ethernet2", "2001:db8:2::2/64", 150),
         ],
     );
 
-    let snap = NetworkSnapshot::new()
-        .with_device("r1", NeutralDeviceConfig::from_model(r1))
-        .with_device("r2", NeutralDeviceConfig::from_model(r2))
-        .with_layer1(l1_edges(&[
-            ("r1", "Ethernet1", "r2", "Ethernet1"),
-            ("r1", "Ethernet2", "r2", "Ethernet2"),
-        ]));
+    let snap = snap_models([("r1", r1), ("r2", r2)]).with_layer1(l1_edges(&[
+        ("r1", "Ethernet1", "r2", "Ethernet1"),
+        ("r1", "Ethernet2", "r2", "Ethernet2"),
+    ]));
     let topo = snap.synthesize();
     let active = resolve_fhrp_active_owners(&snap, &topo.layer2);
 
@@ -105,33 +75,19 @@ fn bf_8606_fhrp_group_id_reused_on_separate_l2_domains_does_not_collide() {
 #[test]
 fn bf_8606_fhrp_group_id_reused_on_separate_subnets_without_l1_does_not_collide() {
     let vip6 = IpAddr::V6("fe80::1".parse::<Ipv6Addr>().expect("valid v6"));
+    let hsrp = |i, ip, prio| fhrp_v6_iface(i, ip, FhrpProtocol::Hsrp, 10, vip6, prio);
     let r1 = model_with_interfaces(
         None,
         &[],
         [
-            fhrp_v6_iface(
-                "Ethernet1",
-                "2001:db8:10::1/64",
-                FhrpProtocol::Hsrp,
-                10,
-                vip6,
-                120,
-            ),
-            fhrp_v6_iface(
-                "Ethernet2",
-                "2001:db8:20::1/64",
-                FhrpProtocol::Hsrp,
-                10,
-                vip6,
-                100,
-            ),
+            hsrp("Ethernet1", "2001:db8:10::1/64", 120),
+            hsrp("Ethernet2", "2001:db8:20::1/64", 100),
         ],
     );
 
     let snap = NetworkSnapshot::new().with_device("r1", NeutralDeviceConfig::from_model(r1));
     let topo = snap.synthesize();
     let active = resolve_fhrp_active_owners(&snap, &topo.layer2);
-
     assert_eq!(
         active.len(),
         2,
@@ -266,14 +222,17 @@ fn bf_5867_junos_and_cisco_vtp_transparent_only_forward_defined_vlans() {
     }
 
     let topo = snap.synthesize();
-    assert!(
-        topo.layer2
-            .in_same_broadcast_domain(&ni("junos1", "irb.10"), &ni("cisco1", "Vlan10"))
+    assert_l2_same(
+        &topo.layer2,
+        ("junos1", "irb.10"),
+        ("cisco1", "Vlan10"),
+        true,
     );
-    assert!(
-        !topo
-            .layer2
-            .in_same_broadcast_domain(&ni("junos1", "irb.20"), &ni("cisco1", "Vlan20"))
+    assert_l2_same(
+        &topo.layer2,
+        ("junos1", "irb.20"),
+        ("cisco1", "Vlan20"),
+        false,
     );
 }
 
@@ -315,9 +274,7 @@ fn bf_2954_ipsec_tunnel_marked_down_when_session_fails_to_establish() {
         ],
     );
 
-    let snap = NetworkSnapshot::new()
-        .with_device("r1", NeutralDeviceConfig::from_model(r1))
-        .with_device("r2", NeutralDeviceConfig::from_model(r2));
+    let snap = snap_models([("r1", r1), ("r2", r2)]);
     let topo = snap.synthesize();
 
     let (tun0, tun1) = (ni("r1", "Tunnel0"), ni("r1", "Tunnel1"));
@@ -368,10 +325,12 @@ fn bf_4128_omitted_parent_interface_dependencies_and_l2_binding() {
         ],
     );
 
-    let snap = NetworkSnapshot::new()
-        .with_device("r1", NeutralDeviceConfig::from_model(r1))
-        .with_device("r2", NeutralDeviceConfig::from_model(r2))
-        .with_layer1(l1_edges(&[("r1", "Port-Channel1", "r2", "Port-Channel1")]));
+    let snap = snap_models([("r1", r1), ("r2", r2)]).with_layer1(l1_edges(&[(
+        "r1",
+        "Port-Channel1",
+        "r2",
+        "Port-Channel1",
+    )]));
 
     let deps = snap.interface_dependencies("r1");
     for (dep, target, kind) in [
@@ -442,37 +401,39 @@ fn bf_1610_preserve_configured_order_of_dns_ntp_aaa_servers() {
         },
     );
 
-    let json = cfg.to_json(false).expect("serialize NeutralConfig");
-    let decoded: NeutralConfig = serde_json::from_str(&json).expect("deserialize NeutralConfig");
+    let decoded: NeutralConfig =
+        serde_json::from_str(&cfg.to_json(false).expect("serialize")).expect("deserialize");
     let dmgmt = decoded.management.as_deref().expect("management");
-
-    let dns: Vec<&str> = dmgmt
-        .time_and_naming
-        .dns_servers
-        .iter()
-        .map(|s| s.address.as_str())
-        .collect();
-    assert_eq!(dns, vec!["9.9.9.9", "1.1.1.1", "8.8.8.8"]);
-    let ntp: Vec<&str> = dmgmt
-        .time_and_naming
-        .ntp_servers
-        .iter()
-        .map(|s| s.address.as_str())
-        .collect();
     assert_eq!(
-        ntp,
-        vec![
+        dmgmt
+            .time_and_naming
+            .dns_servers
+            .iter()
+            .map(|s| s.address.as_str())
+            .collect::<Vec<_>>(),
+        ["9.9.9.9", "1.1.1.1", "8.8.8.8"]
+    );
+    assert_eq!(
+        dmgmt
+            .time_and_naming
+            .ntp_servers
+            .iter()
+            .map(|s| s.address.as_str())
+            .collect::<Vec<_>>(),
+        [
             "time3.example.net",
             "time1.example.net",
             "time2.example.net"
         ]
     );
-    let aaa_addrs: Vec<&str> = dmgmt.aaa.server_groups["CORP"]
-        .servers
-        .iter()
-        .map(|s| s.host.as_str())
-        .collect();
-    assert_eq!(aaa_addrs, vec!["10.0.0.30", "10.0.0.10", "10.0.0.20"]);
+    assert_eq!(
+        dmgmt.aaa.server_groups["CORP"]
+            .servers
+            .iter()
+            .map(|s| s.host.as_str())
+            .collect::<Vec<_>>(),
+        ["10.0.0.30", "10.0.0.10", "10.0.0.20"]
+    );
 }
 
 #[test]
@@ -513,11 +474,7 @@ fn bf_3543_fast_coarse_grained_reachability_filters_tunnel_convergence() {
         ],
     );
 
-    let snap = NetworkSnapshot::new()
-        .with_device("r1", NeutralDeviceConfig::from_model(r1))
-        .with_device("r2", NeutralDeviceConfig::from_model(r2))
-        .with_device("r3", NeutralDeviceConfig::from_model(r3))
-        .with_device("r4", NeutralDeviceConfig::from_model(r4));
+    let snap = snap_models([("r1", r1), ("r2", r2), ("r3", r3), ("r4", r4)]);
     let topo = snap.synthesize();
 
     assert!(is_underlay_ip_reachable_fast(
@@ -564,16 +521,20 @@ fn bf_4850_logical_tunnel_peer_interface_synthesizes_cross_vrf_l3_edges() {
         .insert("lt-0/0/0.0".to_string(), "lt-0/0/0.1".to_string());
     ext.interface_peers
         .insert("lt-0/0/0.1".to_string(), "lt-0/0/0.0".to_string());
-    let snap = NetworkSnapshot::new().with_device("r1", r1_dev);
-    let topo = snap.synthesize();
+    let topo = NetworkSnapshot::new()
+        .with_device("r1", r1_dev)
+        .synthesize();
 
-    let (ep0, ep1) = (ni("r1", "lt-0/0/0.0"), ni("r1", "lt-0/0/0.1"));
-    assert!(
-        topo.layer3.contains_endpoints(&ep0, &ep1),
-        "lt-0/0/0.0 -> lt-0/0/0.1 L3 edge must be synthesized"
+    assert_l3_edge(
+        &topo.layer3,
+        ("r1", "lt-0/0/0.0"),
+        ("r1", "lt-0/0/0.1"),
+        true,
     );
-    assert!(
-        topo.layer3.contains_endpoints(&ep1, &ep0),
-        "lt-0/0/0.1 -> lt-0/0/0.0 L3 edge must be synthesized"
+    assert_l3_edge(
+        &topo.layer3,
+        ("r1", "lt-0/0/0.1"),
+        ("r1", "lt-0/0/0.0"),
+        true,
     );
 }

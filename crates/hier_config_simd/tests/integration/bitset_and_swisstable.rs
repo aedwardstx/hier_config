@@ -71,66 +71,53 @@ fn scalar_intersect_u16(a: &[u16], b: &[u16]) -> Vec<u16> {
     out
 }
 
+fn check_bitmap_bool_op(
+    a: &Bitmap,
+    b: &Bitmap,
+    at_fn: fn(Level, &[u64; BITMAP_WORDS], &[u64; BITMAP_WORDS], &mut [u64; BITMAP_WORDS]) -> bool,
+    pub_fn: fn(&[u64; BITMAP_WORDS], &[u64; BITMAP_WORDS], &mut [u64; BITMAP_WORDS]) -> bool,
+    scalar: fn(u64, u64) -> u64,
+) {
+    let (mut fb, mut rt, mut def) = (zero_bitmap(), zero_bitmap(), zero_bitmap());
+    let any_fb = at_fn(Level::fallback(), a, b, &mut fb);
+    let any_rt = at_fn(simd_level(), a, b, &mut rt);
+    let any_pub = pub_fn(a, b, &mut def);
+    assert_eq!((any_fb, any_fb), (any_rt, any_pub));
+    assert_eq!((&fb, &fb), (&rt, &def));
+    for i in 0..BITMAP_WORDS {
+        assert_eq!(rt[i], scalar(a[i], b[i]));
+    }
+    assert_eq!(any_rt, rt.iter().any(|&w| w != 0));
+}
+
 fn assert_bitmap_and_diff_equivalence(a: &Bitmap, b: &Bitmap) {
-    let fallback = Level::fallback();
-    let runtime = simd_level();
-
-    let mut out_fb = zero_bitmap();
-    let mut out_rt = zero_bitmap();
-    let mut out_pub = zero_bitmap();
-    let any_fb = bitmap_and_simd_with_level(fallback, a, b, &mut out_fb);
-    let any_rt = bitmap_and_simd_with_level(runtime, a, b, &mut out_rt);
-    let any_pub = bitmap_and_simd(a, b, &mut out_pub);
-    assert_eq!(any_fb, any_rt);
-    assert_eq!(any_fb, any_pub);
-    assert_eq!(out_fb, out_rt);
-    assert_eq!(out_fb, out_pub);
-    for i in 0..BITMAP_WORDS {
-        assert_eq!(out_rt[i], a[i] & b[i]);
-    }
-    assert_eq!(any_rt, out_rt.iter().any(|&w| w != 0));
-
-    let mut diff_fb = zero_bitmap();
-    let mut diff_rt = zero_bitmap();
-    let mut diff_pub = zero_bitmap();
-    let d_any_fb = bitmap_diff_simd_with_level(fallback, a, b, &mut diff_fb);
-    let d_any_rt = bitmap_diff_simd_with_level(runtime, a, b, &mut diff_rt);
-    let d_any_pub = bitmap_diff_simd(a, b, &mut diff_pub);
-    assert_eq!(d_any_fb, d_any_rt);
-    assert_eq!(d_any_fb, d_any_pub);
-    assert_eq!(diff_fb, diff_rt);
-    assert_eq!(diff_fb, diff_pub);
-    for i in 0..BITMAP_WORDS {
-        assert_eq!(diff_rt[i], a[i] & !b[i]);
-    }
-    assert_eq!(d_any_rt, diff_rt.iter().any(|&w| w != 0));
+    check_bitmap_bool_op(a, b, bitmap_and_simd_with_level, bitmap_and_simd, |x, y| {
+        x & y
+    });
+    check_bitmap_bool_op(
+        a,
+        b,
+        bitmap_diff_simd_with_level,
+        bitmap_diff_simd,
+        |x, y| x & !y,
+    );
 }
 
 fn assert_bitmap_or_union_equivalence(a: &Bitmap, b: &Bitmap) {
-    let fallback = Level::fallback();
-    let runtime = simd_level();
-
-    let mut or_fb = zero_bitmap();
-    let mut or_rt = zero_bitmap();
-    let mut or_pub = zero_bitmap();
-    bitmap_or_simd_with_level(fallback, a, b, &mut or_fb);
-    bitmap_or_simd_with_level(runtime, a, b, &mut or_rt);
+    let (mut or_fb, mut or_rt, mut or_pub) = (zero_bitmap(), zero_bitmap(), zero_bitmap());
+    bitmap_or_simd_with_level(Level::fallback(), a, b, &mut or_fb);
+    bitmap_or_simd_with_level(simd_level(), a, b, &mut or_rt);
     bitmap_or_simd(a, b, &mut or_pub);
-    assert_eq!(or_fb, or_rt);
-    assert_eq!(or_fb, or_pub);
+    assert_eq!((&or_fb, &or_fb), (&or_rt, &or_pub));
     for i in 0..BITMAP_WORDS {
         assert_eq!(or_rt[i], a[i] | b[i]);
     }
 
-    let mut u_fb = a.clone();
-    let mut u_rt = a.clone();
-    let mut u_pub = a.clone();
-    bitmap_union_with_simd_with_level(fallback, &mut u_fb, b);
-    bitmap_union_with_simd_with_level(runtime, &mut u_rt, b);
+    let (mut u_fb, mut u_rt, mut u_pub) = (a.clone(), a.clone(), a.clone());
+    bitmap_union_with_simd_with_level(Level::fallback(), &mut u_fb, b);
+    bitmap_union_with_simd_with_level(simd_level(), &mut u_rt, b);
     bitmap_union_with_simd(&mut u_pub, b);
-    assert_eq!(u_fb, u_rt);
-    assert_eq!(u_fb, u_pub);
-    assert_eq!(u_rt, or_rt);
+    assert_eq!((&u_fb, &u_fb, &u_rt), (&u_rt, &u_pub, &or_rt));
 }
 
 #[test]
@@ -162,9 +149,6 @@ fn bitmap_ops_match_fallback_and_scalar() {
 
 #[test]
 fn array_intersect_u16_matches_fallback_and_scalar() {
-    let fallback = Level::fallback();
-    let runtime = simd_level();
-
     let cases: Vec<(Vec<u16>, Vec<u16>)> = vec![
         (vec![], vec![]),
         (vec![1, 2, 3], vec![]),
@@ -204,24 +188,17 @@ fn array_intersect_u16_matches_fallback_and_scalar() {
     ];
 
     for (a, b) in &cases {
-        let expected = scalar_intersect_u16(a, b);
-        let mut out_fb = Vec::new();
-        let mut out_rt = Vec::new();
-        let mut out_pub = Vec::new();
-        array_intersect_u16_simd_with_level(fallback, a, b, &mut out_fb);
-        array_intersect_u16_simd_with_level(runtime, a, b, &mut out_rt);
-        array_intersect_u16_simd(a, b, &mut out_pub);
-        assert_eq!(out_fb, expected);
-        assert_eq!(out_rt, expected);
-        assert_eq!(out_pub, expected);
+        assert_simd_vec3!(
+            scalar_intersect_u16(a, b),
+            array_intersect_u16_simd_with_level,
+            array_intersect_u16_simd,
+            (a, b)
+        );
     }
 }
 
 #[test]
 fn swisstable_probe_h2_and_empty_match_fallback() {
-    let fallback = Level::fallback();
-    let runtime = simd_level();
-
     let groups: [[u8; 16]; 5] = [
         [CTRL_EMPTY; 16],
         [0; 16],
@@ -236,32 +213,26 @@ fn swisstable_probe_h2_and_empty_match_fallback() {
         ],
     ];
 
-    for ctrl in &groups {
-        let expected_empty = ctrl
-            .iter()
+    let mask_of = |ctrl: &[u8; 16], target: u8| {
+        ctrl.iter()
             .enumerate()
-            .fold(0u16, |acc, (i, &b)| acc | (u16::from(b == CTRL_EMPTY) << i));
-        assert_eq!(
-            probe_empty_group16_simd_with_level(fallback, ctrl),
-            expected_empty
-        );
-        assert_eq!(
-            probe_empty_group16_simd_with_level(runtime, ctrl),
-            expected_empty
-        );
-        assert_eq!(probe_empty_group16_simd(ctrl), expected_empty);
+            .fold(0u16, |acc, (i, &b)| acc | (u16::from(b == target) << i))
+    };
 
+    for ctrl in &groups {
+        assert_simd3!(
+            mask_of(ctrl, CTRL_EMPTY),
+            probe_empty_group16_simd_with_level,
+            probe_empty_group16_simd,
+            (ctrl)
+        );
         for h2 in 0u8..=127 {
-            let expected_h2 = ctrl
-                .iter()
-                .enumerate()
-                .fold(0u16, |acc, (i, &b)| acc | (u16::from(b == h2) << i));
-            let fb = probe_h2_group16_simd_with_level(fallback, ctrl, h2);
-            let rt = probe_h2_group16_simd_with_level(runtime, ctrl, h2);
-            let pub_res = probe_h2_group16_simd(ctrl, h2);
-            assert_eq!(fb, expected_h2);
-            assert_eq!(rt, expected_h2);
-            assert_eq!(pub_res, expected_h2);
+            assert_simd3!(
+                mask_of(ctrl, h2),
+                probe_h2_group16_simd_with_level,
+                probe_h2_group16_simd,
+                (ctrl, h2)
+            );
         }
     }
 }

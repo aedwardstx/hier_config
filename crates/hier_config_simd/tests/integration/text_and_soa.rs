@@ -56,52 +56,36 @@ fn scalar_scan_quotes(bytes: &[u8], mut in_quote: bool) -> (bool, usize) {
 }
 
 fn assert_normalized_matches(s: &str) {
-    let expected = scalar_is_already_normalized(s);
-    let fallback = is_already_normalized_with_level(Level::fallback(), s);
-    let runtime = is_already_normalized_with_level(simd_level(), s);
-    let default = is_already_normalized_simd(s);
-    assert_eq!(fallback, expected, "fallback mismatch for {s:?}");
-    assert_eq!(runtime, expected, "runtime mismatch for {s:?}");
-    assert_eq!(default, expected, "default mismatch for {s:?}");
+    assert_simd3!(
+        scalar_is_already_normalized(s),
+        is_already_normalized_with_level,
+        is_already_normalized_simd,
+        (s)
+    );
 }
 
 fn assert_quotes_match(bytes: &[u8]) {
     for initial in [false, true] {
         let (expected_state, expected_count) = scalar_scan_quotes(bytes, initial);
-        assert_eq!(
-            toggle_double_quote_state_with_level(Level::fallback(), bytes, initial),
+        assert_simd3!(
             expected_state,
-            "fallback toggle mismatch (initial={initial}) for {bytes:?}"
-        );
-        assert_eq!(
-            toggle_double_quote_state_with_level(simd_level(), bytes, initial),
-            expected_state,
-            "runtime toggle mismatch (initial={initial}) for {bytes:?}"
-        );
-        assert_eq!(
-            toggle_double_quote_state_simd(bytes, initial),
-            expected_state,
-            "default toggle mismatch (initial={initial}) for {bytes:?}"
+            toggle_double_quote_state_with_level,
+            toggle_double_quote_state_simd,
+            (bytes, initial)
         );
         if !initial {
-            assert_eq!(
-                quote_parity_is_odd_with_level(Level::fallback(), bytes),
-                expected_state
+            assert_simd3!(
+                expected_state,
+                quote_parity_is_odd_with_level,
+                quote_parity_is_odd_simd,
+                (bytes)
             );
-            assert_eq!(
-                quote_parity_is_odd_with_level(simd_level(), bytes),
-                expected_state
+            assert_simd3!(
+                expected_count,
+                count_unescaped_quotes_with_level,
+                count_unescaped_quotes_simd,
+                (bytes)
             );
-            assert_eq!(quote_parity_is_odd_simd(bytes), expected_state);
-            assert_eq!(
-                count_unescaped_quotes_with_level(Level::fallback(), bytes),
-                expected_count
-            );
-            assert_eq!(
-                count_unescaped_quotes_with_level(simd_level(), bytes),
-                expected_count
-            );
-            assert_eq!(count_unescaped_quotes_simd(bytes), expected_count);
         }
     }
 }
@@ -283,31 +267,18 @@ fn soa_filter_and_count_exhaustive_lengths_and_alignments() {
                     .filter_map(|(idx, &v)| (v == needle).then_some(idx))
                     .collect();
 
-                let mut out_fallback = Vec::new();
-                filter_eq_u32_indices_with_level(
-                    Level::fallback(),
-                    slice,
-                    needle,
-                    &mut out_fallback,
+                assert_simd_vec3!(
+                    expected,
+                    filter_eq_u32_indices_with_level,
+                    filter_eq_u32_indices_simd,
+                    (slice, needle)
                 );
-                let mut out_runtime = Vec::new();
-                filter_eq_u32_indices_with_level(simd_level(), slice, needle, &mut out_runtime);
-                let mut out_default = Vec::new();
-                filter_eq_u32_indices_simd(slice, needle, &mut out_default);
-
-                assert_eq!(out_fallback, expected);
-                assert_eq!(out_runtime, expected);
-                assert_eq!(out_default, expected);
-
-                assert_eq!(
-                    count_eq_u32_with_level(Level::fallback(), slice, needle),
-                    expected.len()
+                assert_simd3!(
+                    expected.len(),
+                    count_eq_u32_with_level,
+                    count_eq_u32_simd,
+                    (slice, needle)
                 );
-                assert_eq!(
-                    count_eq_u32_with_level(simd_level(), slice, needle),
-                    expected.len()
-                );
-                assert_eq!(count_eq_u32_simd(slice, needle), expected.len());
             }
         }
     }

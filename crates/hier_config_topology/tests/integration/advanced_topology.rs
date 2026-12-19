@@ -6,14 +6,15 @@
 //! - VXLAN L2 / L3 VNI overlay edges (`VxlanEdge`)
 
 use crate::common::{
-    access_iface, bundle_member_iface, ip4, l1_bidir, model_with_interfaces, ni,
-    routed_iface1 as routed_iface, trunk_iface as common_trunk_iface,
+    access_iface, assert_l2_same, assert_l3_edge, bundle_member_iface, ip4, l1_bidir,
+    model_with_interfaces, ni, routed_iface1 as routed_iface, snap_models,
+    trunk_iface as common_trunk_iface,
 };
 use hier_config_ir::{
-    DEFAULT_VRF, FhrpProtocol, FirstHopRedundancyGroup, MlagDomain, NeutralConfig,
-    NeutralDeviceConfig, NeutralInterface, SecretValue, TunnelConfig, VlanRewrite, VxlanVniConfig,
+    DEFAULT_VRF, FhrpProtocol, FirstHopRedundancyGroup, MlagDomain, NeutralInterface, SecretValue,
+    TunnelConfig, VlanRewrite, VxlanVniConfig,
 };
-use hier_config_topology::{NetworkSnapshot, synthesize_tunnel_edges, synthesize_vxlan_edges};
+use hier_config_topology::{synthesize_tunnel_edges, synthesize_vxlan_edges};
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, Ipv4Addr};
 
@@ -63,14 +64,6 @@ fn fhrp_iface(
     iface
 }
 
-fn snap_models(devs: impl IntoIterator<Item = (&'static str, NeutralConfig)>) -> NetworkSnapshot {
-    let mut snap = NetworkSnapshot::new();
-    for (name, cfg) in devs {
-        snap = snap.with_device(name, NeutralDeviceConfig::from_model(cfg));
-    }
-    snap
-}
-
 #[test]
 fn vlan_rewrite_swap_push_and_pop_connect_l2_and_l3_domains() {
     let mut a_eth1 = trunk_iface("Ethernet1", &[100]);
@@ -109,21 +102,19 @@ fn vlan_rewrite_swap_push_and_pop_connect_l2_and_l3_domains() {
         ]))
         .synthesize();
 
-    assert!(
-        topo.layer2
-            .in_same_broadcast_domain(&ni("sw-a", "Vlan100"), &ni("sw-b", "Vlan200"))
+    assert_l2_same(&topo.layer2, ("sw-a", "Vlan100"), ("sw-b", "Vlan200"), true);
+    assert_l3_edge(&topo.layer3, ("sw-a", "Vlan100"), ("sw-b", "Vlan200"), true);
+    assert_l2_same(
+        &topo.layer2,
+        ("sw-a", "Ethernet2"),
+        ("sw-b", "Ethernet2"),
+        true,
     );
-    assert!(
-        topo.layer3
-            .contains_endpoints(&ni("sw-a", "Vlan100"), &ni("sw-b", "Vlan200"))
-    );
-    assert!(
-        topo.layer2
-            .in_same_broadcast_domain(&ni("sw-a", "Ethernet2"), &ni("sw-b", "Ethernet2"))
-    );
-    assert!(
-        topo.layer2
-            .in_same_broadcast_domain(&ni("sw-a", "Ethernet3"), &ni("sw-b", "Ethernet3"))
+    assert_l2_same(
+        &topo.layer2,
+        ("sw-a", "Ethernet3"),
+        ("sw-b", "Ethernet3"),
+        true,
     );
 }
 
@@ -299,15 +290,8 @@ fn gre_and_ipsec_tunnel_overlay_edges_and_mismatch_rejection() {
     );
 
     let topo = snapshot.synthesize();
-    assert!(
-        topo.layer3
-            .contains_endpoints(&ni("r1", "Tunnel0"), &ni("r2", "Tunnel0"))
-    );
-    assert!(
-        !topo
-            .layer3
-            .contains_endpoints(&ni("r1", "Tunnel1"), &ni("r2", "Tunnel1"))
-    );
+    assert_l3_edge(&topo.layer3, ("r1", "Tunnel0"), ("r2", "Tunnel0"), true);
+    assert_l3_edge(&topo.layer3, ("r1", "Tunnel1"), ("r2", "Tunnel1"), false);
 }
 
 #[test]
@@ -422,18 +406,23 @@ fn multipoint_gre_dmvpn_tunnels_synthesize_edges_without_explicit_destination() 
     }));
 
     let topo = snapshot.synthesize();
-    assert!(
-        topo.layer3
-            .contains_endpoints(&ni("hub", "Tunnel0"), &ni("spoke1", "Tunnel0"))
+    assert_l3_edge(
+        &topo.layer3,
+        ("hub", "Tunnel0"),
+        ("spoke1", "Tunnel0"),
+        true,
     );
-    assert!(
-        topo.layer3
-            .contains_endpoints(&ni("hub", "Tunnel0"), &ni("spoke2", "Tunnel0"))
+    assert_l3_edge(
+        &topo.layer3,
+        ("hub", "Tunnel0"),
+        ("spoke2", "Tunnel0"),
+        true,
     );
-    assert!(
-        !topo
-            .layer3
-            .contains_endpoints(&ni("hub", "Tunnel0"), &ni("spoke-bad", "Tunnel0"))
+    assert_l3_edge(
+        &topo.layer3,
+        ("hub", "Tunnel0"),
+        ("spoke-bad", "Tunnel0"),
+        false,
     );
 }
 
@@ -498,13 +487,11 @@ fn wildcard_zero_ikev2_keyring_and_incomplete_tunnels_handled_gracefully() {
     }));
 
     let topo = snapshot.synthesize();
-    assert!(
-        topo.layer3
-            .contains_endpoints(&ni("hub", "Tunnel0"), &ni("spoke", "Tunnel0"))
-    );
-    assert!(
-        !topo
-            .layer3
-            .contains_endpoints(&ni("hub", "Tunnel0"), &ni("incomplete", "Tunnel0"))
+    assert_l3_edge(&topo.layer3, ("hub", "Tunnel0"), ("spoke", "Tunnel0"), true);
+    assert_l3_edge(
+        &topo.layer3,
+        ("hub", "Tunnel0"),
+        ("incomplete", "Tunnel0"),
+        false,
     );
 }

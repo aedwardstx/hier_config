@@ -18,18 +18,22 @@ fn first_mismatch_and_count_lt_match_fallback_and_scalar() {
         if diff_pos < cur.len() {
             cur[diff_pos][1] ^= 1;
         }
-        let native = first_mismatch_u32_triples_simd(&base, &cur, |&x| x);
-        let fb = first_mismatch_u32_triples_with_level(Level::fallback(), &base, &cur, |&x| x);
-        assert_eq!(native, diff_pos);
-        assert_eq!(native, fb);
+        assert_simd2!(
+            diff_pos,
+            first_mismatch_u32_triples_with_level,
+            first_mismatch_u32_triples_simd,
+            (&base, &cur, |&x| x)
+        );
     }
 
     for limit in [0u32, 1, 14, 16, 17, 60, 100] {
-        let native = count_lt_u32_key_simd(&base, limit, |x| x[0]);
-        let fb = count_lt_u32_key_with_level(Level::fallback(), &base, limit, |x| x[0]);
         let scalar = base.iter().take_while(|x| x[0] < limit).count();
-        assert_eq!(native, scalar);
-        assert_eq!(native, fb);
+        assert_simd2!(
+            scalar,
+            count_lt_u32_key_with_level,
+            count_lt_u32_key_simd,
+            (&base, limit, |x| x[0])
+        );
     }
 }
 
