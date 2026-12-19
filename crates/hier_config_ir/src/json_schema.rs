@@ -150,7 +150,7 @@ pub const NEUTRAL_CONFIG_SCHEMA_V1: &str = r##"{
     "SwitchportConfig": {
       "type": "object",
       "properties": {
-        "mode": { "type": "string", "enum": ["access", "trunk", "routed"] },
+        "mode": { "type": "string", "enum": ["access", "trunk", "routed", "dot1q_tunnel"] },
         "access_vlan": { "type": "integer", "minimum": 1, "maximum": 4094 },
         "native_vlan": { "type": "integer", "minimum": 1, "maximum": 4094 },
         "allowed_vlans": { "type": "array", "items": { "type": "integer", "minimum": 1, "maximum": 4094 } },
@@ -228,10 +228,14 @@ pub const NEUTRAL_CONFIG_SCHEMA_V1: &str = r##"{
     },
     "TunnelConfig": {
       "type": "object",
-      "description": "GRE / IPsec point-to-point tunnel encapsulation.",
+      "description": "GRE / IPsec overlay tunnel encapsulation.",
       "properties": {
         "source_ip": { "type": "string" },
         "destination_ip": { "type": "string" },
+        "mode": {
+          "type": "string",
+          "enum": ["gre_ip", "gre_multipoint", "gre_ipv6", "gre_multipoint_ipv6", "ipip", "ipsec_ipv4", "ipsec_ipv6"]
+        },
         "tunnel_key": { "type": "integer", "minimum": 0 },
         "ipsec_profile": { "type": "string" },
         "pre_shared_key": { "type": "string", "description": "Redacted by default." }
@@ -368,6 +372,18 @@ pub const NEUTRAL_CONFIG_SCHEMA_V1: &str = r##"{
       },
       "additionalProperties": true
     },
+    "BgpMaximumPrefix": {
+      "type": "object",
+      "description": "BGP per-peer received-prefix limit.",
+      "required": ["limit"],
+      "properties": {
+        "limit": { "type": "integer", "minimum": 1 },
+        "threshold_pct": { "type": "integer", "minimum": 1, "maximum": 100 },
+        "warning_only": { "type": "boolean" },
+        "restart_minutes": { "type": "integer", "minimum": 1 }
+      },
+      "additionalProperties": false
+    },
     "BgpNeighbor": {
       "type": "object",
       "description": "BGP peer session and policy configuration.",
@@ -387,7 +403,8 @@ pub const NEUTRAL_CONFIG_SCHEMA_V1: &str = r##"{
         "send_community": { "type": "boolean" },
         "send_extended_community": { "type": "boolean" },
         "default_originate": { "type": "boolean" },
-        "weight": { "type": "integer", "minimum": 0 }
+        "weight": { "type": "integer", "minimum": 0 },
+        "maximum_prefix": { "$ref": "#/$defs/BgpMaximumPrefix" }
       },
       "additionalProperties": true
     },

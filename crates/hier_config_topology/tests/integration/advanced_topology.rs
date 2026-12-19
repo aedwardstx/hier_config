@@ -34,6 +34,7 @@ fn make_tunnel_iface(
     t.tunnel = Some(Box::new(TunnelConfig {
         source_ip: src,
         destination_ip: dst,
+        mode: None,
         tunnel_key: key,
         ipsec_profile: ipsec.map(|(p, _)| p.to_string()),
         pre_shared_key: ipsec.map(|(_, k)| SecretValue::new(k)),

@@ -24,9 +24,9 @@ use hier_config_ir::primitives::{
 use hier_config_ir::residual::ConsumedNodes;
 use hier_config_ir::routing::{
     AsPathAccessList, AsPathAccessListEntry, BgpAggregate, BgpConditionalAdvertisement,
-    BgpConditionalInjection, BgpDynamicPeerRange, BgpNeighbor, BgpOrigin, BgpPeerGroup, BgpProcess,
-    CommunityList, CommunityListEntry, MetricOp, OspfArea, OspfNetwork, OspfProcess, TrackKind,
-    TrackObject, parse_ospf_area,
+    BgpConditionalInjection, BgpDynamicPeerRange, BgpMaximumPrefix, BgpNeighbor, BgpOrigin,
+    BgpPeerGroup, BgpProcess, CommunityList, CommunityListEntry, MetricOp, OspfArea, OspfNetwork,
+    OspfProcess, TrackKind, TrackObject, parse_ospf_area,
 };
 use hier_config_ir::schema::{
     AclAction, AclLine, DEFAULT_VRF, IpAccessList, Ipv6AccessList, Ipv6AclLine, NeutralConfig,
@@ -41,6 +41,58 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 /// Default sequence step used when synthesizing ACL entry sequence numbers.
 pub(crate) const ACL_SEQ_STEP: u32 = 10;
+
+/// Parses IOS / EOS / NX-OS / XR `maximum-prefix <limit> [<threshold>] [restart <min>] [warning-only]`
+/// tokens (after the `maximum-prefix` keyword).
+///
+/// Returns `None` if `<limit>` is missing/zero or any trailing token is unrecognized
+/// (ensuring unknown modifiers remain in residual rather than being silently dropped).
+#[must_use]
+pub(crate) fn parse_bgp_maximum_prefix(tokens: &[&str]) -> Option<BgpMaximumPrefix> {
+    let (&limit_s, mut rest) = tokens.split_first()?;
+    let limit = limit_s.parse::<u32>().ok().filter(|&n| n > 0)?;
+    let mut mp = BgpMaximumPrefix::new(limit);
+    while !rest.is_empty() {
+        match rest {
+            ["warning-only", tail @ ..] => {
+                mp.warning_only = true;
+                rest = tail;
+            }
+            ["restart", restart_s, tail @ ..] => {
+                let restart_mins = restart_s.parse::<u16>().ok().filter(|&m| m > 0)?;
+                mp.restart_minutes = Some(restart_mins);
+                rest = tail;
+            }
+            [pct_s, tail @ ..] if mp.threshold_pct.is_none() => {
+                let pct = pct_s
+                    .parse::<u8>()
+                    .ok()
+                    .filter(|&p| (1..=100).contains(&p))?;
+                mp.threshold_pct = Some(pct);
+                rest = tail;
+            }
+            _ => return None,
+        }
+    }
+    Some(mp)
+}
+
+/// Formats a [`BgpMaximumPrefix`] as a canonical IOS / EOS / NX-OS / XR
+/// `maximum-prefix ...` command (without the leading `neighbor <peer>` prefix).
+#[must_use]
+pub(crate) fn format_bgp_maximum_prefix(mp: BgpMaximumPrefix) -> String {
+    let mut out = format!("maximum-prefix {}", mp.limit);
+    if let Some(pct) = mp.threshold_pct {
+        let _ = write!(out, " {pct}");
+    }
+    if let Some(mins) = mp.restart_minutes {
+        let _ = write!(out, " restart {mins}");
+    }
+    if mp.warning_only {
+        out.push_str(" warning-only");
+    }
+    out
+}
 
 /// Dialect selector for IOS-like CLI platforms.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2029,6 +2081,12 @@ macro_rules! apply_bgp_peer_common {
                 $peer.allowas_in = Some(c);
                 true
             }),
+            ["maximum-prefix", rest @ ..] => {
+                crate::platforms::ios_family::parse_bgp_maximum_prefix(rest).is_some_and(|mp| {
+                    $peer.maximum_prefix = Some(mp);
+                    true
+                })
+            }
             ["remove-private-as" | "remove-private-AS", rest @ ..] => {
                 if $dialect == IosDialect::AristaEos {
                     if rest.is_empty() {
@@ -2228,6 +2286,11 @@ macro_rules! emit_bgp_peer_body {
             emit_n(&s)?;
         }
         opt_copy!(allowas_in, "allowas-in {}");
+        if let Some(mp) = $peer.maximum_prefix
+            && pg_opt.and_then(|g| g.maximum_prefix) != Some(mp)
+        {
+            emit_n(&crate::platforms::ios_family::format_bgp_maximum_prefix(mp))?;
+        }
         if is_eos
             && $is_neighbor
             && $peer.extended_nexthop
@@ -3367,6 +3430,10 @@ pub(crate) fn lower_interface_l2_and_acl_leaf(
             iface.l2_mut().mode = Some(SwitchportMode::Trunk);
             return true;
         }
+        "switchport mode dot1q-tunnel" => {
+            iface.l2_mut().mode = Some(SwitchportMode::Dot1qTunnel);
+            return true;
+        }
         _ => {}
     }
     for (pfx, is_access, ctx) in [
@@ -3667,6 +3734,7 @@ pub(crate) fn emit_interface_switchport_and_bundle(
                 SwitchportMode::Access => "switchport mode access",
                 SwitchportMode::Trunk => "switchport mode trunk",
                 SwitchportMode::Routed => "no switchport",
+                SwitchportMode::Dot1qTunnel => "switchport mode dot1q-tunnel",
             },
         )?;
     }

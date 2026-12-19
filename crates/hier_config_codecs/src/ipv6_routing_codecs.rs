@@ -560,6 +560,12 @@ fn lower_bgp_ipv6_af_line(
                 v6_cfg.ensure_neighbor_mut(peer_ip).next_hop_self = true;
                 return true;
             }
+            Some(["maximum-prefix", rest @ ..]) => {
+                if let Some(mp) = crate::platforms::ios_family::parse_bgp_maximum_prefix(rest) {
+                    v6_cfg.ensure_neighbor_mut(peer_ip).maximum_prefix = Some(mp);
+                    return true;
+                }
+            }
             Some(["route-map", rm_name, dir @ ("in" | "out")]) => {
                 let ctx = format!(
                     "router bgp {local_as} address-family ipv6 unicast neighbor {peer_ip} {dir}"
@@ -614,6 +620,16 @@ pub fn emit_ios_eos_bgp_ipv6_af(
             emit.line(
                 af_id,
                 &format!("neighbor {} route-map {rm} out", nbr.peer_ip),
+            )?;
+        }
+        if let Some(mp) = nbr.maximum_prefix {
+            emit.line(
+                af_id,
+                &format!(
+                    "neighbor {} {}",
+                    nbr.peer_ip,
+                    crate::platforms::ios_family::format_bgp_maximum_prefix(mp)
+                ),
             )?;
         }
     }
@@ -672,6 +688,12 @@ pub fn lower_nxos_bgp_neighbor_ipv6_af(
             ["next-hop-self"] => {
                 nbr.next_hop_self = true;
                 true
+            }
+            ["maximum-prefix", rest @ ..] => {
+                crate::platforms::ios_family::parse_bgp_maximum_prefix(rest).is_some_and(|mp| {
+                    nbr.maximum_prefix = Some(mp);
+                    true
+                })
             }
             _ => false,
         }
@@ -734,6 +756,12 @@ pub fn emit_nxos_bgp_neighbor_ipv6_af(
     }
     if v6_nbr.next_hop_self {
         emit.line(af_id, "next-hop-self")?;
+    }
+    if let Some(mp) = v6_nbr.maximum_prefix {
+        emit.line(
+            af_id,
+            &crate::platforms::ios_family::format_bgp_maximum_prefix(mp),
+        )?;
     }
     Ok(())
 }

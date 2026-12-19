@@ -692,6 +692,7 @@ fn classify_interface_role(iface: &NeutralInterface) -> &'static str {
     match iface.switchport_mode() {
         Some(SwitchportMode::Access) => "access",
         Some(SwitchportMode::Trunk) => "trunk",
+        Some(SwitchportMode::Dot1qTunnel) => "dot1q_tunnel",
         Some(SwitchportMode::Routed) | None => "routed",
     }
 }

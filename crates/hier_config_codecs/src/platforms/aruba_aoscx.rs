@@ -876,11 +876,17 @@ fn lower_aoscx_interface_l2_leaf(
         }
         return true;
     }
+    if text == "qinq" || text == "switchport mode dot1q-tunnel" {
+        iface.l2_mut().mode = Some(SwitchportMode::Dot1qTunnel);
+        return true;
+    }
     if let Some(rest) = text.strip_prefix("vlan access ")
         && let Ok(vid) = rest.trim().parse::<u16>()
         && (1..=4094).contains(&vid)
     {
-        iface.l2_mut().mode = Some(SwitchportMode::Access);
+        if iface.switchport_mode() != Some(SwitchportMode::Dot1qTunnel) {
+            iface.l2_mut().mode = Some(SwitchportMode::Access);
+        }
         iface.l2_mut().access_vlan = Some(vid);
         refs.push(StructureRef {
             target: StructureId::new(StructureKind::Vlan, vid.to_string()),
@@ -1356,6 +1362,11 @@ fn lower_aoscx_bgp_neighbor_leaf(
             nbr.allowas_in = Some(n);
             true
         }),
+        ["maximum-prefix", mp_args @ ..] => ios_family::parse_bgp_maximum_prefix(mp_args)
+            .is_some_and(|mp| {
+                nbr.maximum_prefix = Some(mp);
+                true
+            }),
         _ => false,
     }
 }
@@ -1515,9 +1526,12 @@ fn emit_aoscx_interface_l2(
 ) -> Result<(), RenderError> {
     if matches!(
         iface.switchport_mode(),
-        Some(SwitchportMode::Access | SwitchportMode::Trunk)
+        Some(SwitchportMode::Access | SwitchportMode::Trunk | SwitchportMode::Dot1qTunnel)
     ) {
         tree.add_child(node, "no routing", false, false)?;
+    }
+    if iface.switchport_mode() == Some(SwitchportMode::Dot1qTunnel) {
+        tree.add_child(node, "qinq", false, false)?;
     }
     if let Some(vid) = iface.access_vlan() {
         ios_family::add_line_f(tree, node, &format!("vlan access {vid}"))?;
@@ -1693,6 +1707,7 @@ fn emit_aoscx_bgp_scope(
             || n.export_policy.is_some()
             || n.default_originate
             || n.allowas_in.is_some()
+            || n.maximum_prefix.is_some()
             || n.remove_private_as
             || n.weight.is_some()
     }) || !bgp.networks.is_empty()
@@ -1767,6 +1782,9 @@ fn emit_aoscx_bgp_af_neighbor(
     }
     if let Some(n) = nbr.allowas_in {
         emit_n(&format!("allowas-in {n}"))?;
+    }
+    if let Some(mp) = nbr.maximum_prefix {
+        emit_n(&ios_family::format_bgp_maximum_prefix(mp))?;
     }
     if nbr.remove_private_as {
         emit_n("remove-private-as")?;

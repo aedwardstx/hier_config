@@ -419,6 +419,7 @@ fn is_l3_boundary_interface_classifies_all_interface_types() {
     tunnel.tunnel = Some(Box::new(TunnelConfig {
         source_ip: Some("10.254.0.1".parse().expect("valid IP")),
         destination_ip: Some("10.254.0.2".parse().expect("valid IP")),
+        mode: None,
         tunnel_key: None,
         ipsec_profile: None,
         pre_shared_key: None,

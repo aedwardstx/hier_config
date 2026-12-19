@@ -704,3 +704,382 @@ router bgp 65010
         m.observability.telemetry_sensor_groups[0].sensor_paths.len() => 2,
     );
 }
+
+#[test]
+fn bgp_maximum_prefix_roundtrip_zero_residual_across_vendors() {
+    use hier_config_ir::{BgpMaximumPrefix, SwitchportMode, TunnelMode};
+    use std::net::IpAddr;
+
+    // Cisco IOS: neighbor + peer-group + IPv6 AF maximum-prefix with threshold, restart, warning-only.
+    let ios_raw = r"
+hostname ios-maxpfx-01
+interface Tunnel5
+  ip address 10.99.0.1 255.255.255.0
+  tunnel source 10.50.0.11
+  tunnel mode gre multipoint
+  tunnel key 500
+interface GigabitEthernet0/4
+  switchport mode dot1q-tunnel
+  switchport access vlan 30
+router bgp 65000
+  neighbor PG_EDGE peer-group
+  neighbor PG_EDGE remote-as 65100
+  neighbor PG_EDGE maximum-prefix 2000 80 warning-only
+  neighbor 172.16.1.2 peer-group PG_EDGE
+  neighbor 172.16.2.2 remote-as 65102
+  neighbor 172.16.2.2 maximum-prefix 1000 75 restart 5
+  neighbor 172.16.0.2 remote-as 65000
+  neighbor 172.16.0.2 maximum-prefix 5000
+  neighbor 2001:db8::2 remote-as 65102
+  address-family ipv6 unicast
+    neighbor 2001:db8::2 activate
+    neighbor 2001:db8::2 maximum-prefix 500 90 warning-only
+    exit-address-family
+";
+    let ios = assert_zero_residual_and_lossless(Platform::CiscoIos, ios_raw);
+    let m = &ios.neutral;
+    assert_eq!(
+        m.interfaces["Tunnel5"]
+            .tunnel
+            .as_deref()
+            .and_then(|t| t.mode),
+        Some(TunnelMode::GreMultipoint)
+    );
+    assert_eq!(
+        m.interfaces["GigabitEthernet0/4"].switchport_mode(),
+        Some(SwitchportMode::Dot1qTunnel)
+    );
+    let bgp = bgp0(m);
+    assert_eq!(
+        bgp.peer_groups["PG_EDGE"].maximum_prefix,
+        Some(BgpMaximumPrefix {
+            limit: 2000,
+            threshold_pct: Some(80),
+            warning_only: true,
+            restart_minutes: None,
+        })
+    );
+    assert_eq!(
+        bgp.neighbors[&"172.16.2.2".parse::<IpAddr>().expect("ip")].maximum_prefix,
+        Some(BgpMaximumPrefix {
+            limit: 1000,
+            threshold_pct: Some(75),
+            warning_only: false,
+            restart_minutes: Some(5),
+        })
+    );
+    assert_eq!(
+        bgp.neighbors[&"172.16.0.2".parse::<IpAddr>().expect("ip")].maximum_prefix,
+        Some(BgpMaximumPrefix::new(5000))
+    );
+    let v6_nbr = &bgp
+        .ipv6_unicast
+        .as_ref()
+        .expect("v6 af")
+        .activated_neighbors[0];
+    assert_eq!(
+        v6_nbr.maximum_prefix,
+        Some(BgpMaximumPrefix {
+            limit: 500,
+            threshold_pct: Some(90),
+            warning_only: true,
+            restart_minutes: None,
+        })
+    );
+
+    // Arista EOS: maximum-prefix + mGRE tunnel + dot1q-tunnel.
+    let eos_raw = r"
+hostname eos-maxpfx-01
+interface Tunnel5
+  ip address 10.99.0.1/24
+  tunnel source 10.50.0.11
+  tunnel mode gre multipoint
+  tunnel key 500
+interface Ethernet4
+  switchport mode dot1q-tunnel
+  switchport access vlan 30
+router bgp 65000
+  neighbor 172.16.1.2 remote-as 65101
+  neighbor 172.16.1.2 maximum-prefix 1000
+  neighbor 172.16.2.2 remote-as 65102
+  neighbor 172.16.2.2 maximum-prefix 1000 80 warning-only
+";
+    let eos = assert_zero_residual_and_lossless(Platform::AristaEos, eos_raw);
+    assert_eq!(
+        eos.neutral.interfaces["Tunnel5"]
+            .tunnel
+            .as_deref()
+            .and_then(|t| t.mode),
+        Some(TunnelMode::GreMultipoint)
+    );
+    assert_eq!(
+        eos.neutral.interfaces["Ethernet4"].switchport_mode(),
+        Some(SwitchportMode::Dot1qTunnel)
+    );
+    assert_eq!(
+        bgp0(&eos.neutral).neighbors[&"172.16.1.2".parse::<IpAddr>().expect("ip")].maximum_prefix,
+        Some(BgpMaximumPrefix::new(1000))
+    );
+
+    // Cisco NX-OS: maximum-prefix + mGRE tunnel + dot1q-tunnel.
+    let nxos_raw = r"
+hostname nxos-maxpfx-01
+interface Tunnel5
+  ip address 10.99.0.1/24
+  tunnel source 10.50.0.11
+  tunnel mode gre multipoint
+  tunnel key 500
+interface Ethernet1/4
+  switchport mode dot1q-tunnel
+  switchport access vlan 30
+router bgp 65000
+  neighbor 172.16.1.2
+    remote-as 65101
+    address-family ipv4 unicast
+      maximum-prefix 1000 80 restart 10
+";
+    let nxos = assert_zero_residual_and_lossless(Platform::CiscoNxos, nxos_raw);
+    assert_eq!(
+        nxos.neutral.interfaces["Tunnel5"]
+            .tunnel
+            .as_deref()
+            .and_then(|t| t.mode),
+        Some(TunnelMode::GreMultipoint)
+    );
+    assert_eq!(
+        nxos.neutral.interfaces["Ethernet1/4"].switchport_mode(),
+        Some(SwitchportMode::Dot1qTunnel)
+    );
+    assert_eq!(
+        bgp0(&nxos.neutral).neighbors[&"172.16.1.2".parse::<IpAddr>().expect("ip")].maximum_prefix,
+        Some(BgpMaximumPrefix {
+            limit: 1000,
+            threshold_pct: Some(80),
+            warning_only: false,
+            restart_minutes: Some(10),
+        })
+    );
+
+    // Cisco IOS-XR: maximum-prefix under neighbor and neighbor-group.
+    let xr_raw = r"
+hostname xr-maxpfx-01
+router bgp 65000
+  neighbor-group PG_TRANSIT
+    remote-as 65100
+    address-family ipv4 unicast
+      maximum-prefix 4000 85 warning-only
+  neighbor 172.16.1.2
+    remote-as 65101
+    address-family ipv4 unicast
+      maximum-prefix 1000 75 restart 5
+";
+    let xr = assert_zero_residual_and_lossless(Platform::CiscoXr, xr_raw);
+    assert_eq!(
+        bgp0(&xr.neutral).peer_groups["PG_TRANSIT"].maximum_prefix,
+        Some(BgpMaximumPrefix {
+            limit: 4000,
+            threshold_pct: Some(85),
+            warning_only: true,
+            restart_minutes: None,
+        })
+    );
+    assert_eq!(
+        bgp0(&xr.neutral).neighbors[&"172.16.1.2".parse::<IpAddr>().expect("ip")].maximum_prefix,
+        Some(BgpMaximumPrefix {
+            limit: 1000,
+            threshold_pct: Some(75),
+            warning_only: false,
+            restart_minutes: Some(5),
+        })
+    );
+
+    // Juniper Junos: prefix-limit maximum + teardown + idle-timeout.
+    let junos_raw = r"
+set system host-name junos-maxpfx-01
+set routing-options autonomous-system 65000
+set protocols bgp group EBGP peer-as 65101
+set protocols bgp group EBGP neighbor 172.16.1.2 family inet unicast prefix-limit maximum 1000
+set protocols bgp group EBGP neighbor 172.16.1.2 family inet unicast prefix-limit teardown 80 idle-timeout 5
+";
+    let junos = assert_zero_residual_and_lossless(Platform::JuniperJunos, junos_raw);
+    assert_eq!(
+        bgp0(&junos.neutral).neighbors[&"172.16.1.2".parse::<IpAddr>().expect("ip")].maximum_prefix,
+        Some(BgpMaximumPrefix {
+            limit: 1000,
+            threshold_pct: Some(80),
+            warning_only: false,
+            restart_minutes: Some(5),
+        })
+    );
+}
+
+#[test]
+fn qinq_dot1q_tunnel_roundtrip_zero_residual_aoscx_and_procurve() {
+    use hier_config_ir::SwitchportMode;
+
+    let aoscx_raw = r"
+hostname aoscx-qinq-01
+interface 1/1/4
+    no routing
+    qinq
+    vlan access 30
+";
+    let aoscx = assert_zero_residual_and_lossless(Platform::ArubaAoscx, aoscx_raw);
+    assert_eq!(
+        aoscx.neutral.interfaces["1/1/4"].switchport_mode(),
+        Some(SwitchportMode::Dot1qTunnel)
+    );
+    assert_eq!(aoscx.neutral.interfaces["1/1/4"].access_vlan(), Some(30));
+
+    let procurve_raw = r#"
+hostname "procurve-qinq-01"
+interface 4
+  qinq port-type customer-network
+  untagged vlan 30
+"#;
+    let procurve = assert_zero_residual_and_lossless(Platform::HpProcurve, procurve_raw);
+    assert_eq!(
+        procurve.neutral.interfaces["4"].switchport_mode(),
+        Some(SwitchportMode::Dot1qTunnel)
+    );
+    assert_eq!(procurve.neutral.interfaces["4"].access_vlan(), Some(30));
+}
+
+#[test]
+fn user_reported_examples_and_scenarios_have_zero_target_residual() {
+    let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let repo_root = manifest_dir
+        .parent()
+        .and_then(std::path::Path::parent)
+        .expect("repo root");
+
+    // 1. Example 5 isp-core1 (Arista EOS): zero residual!
+    let isp_core1 = std::fs::read_to_string(
+        repo_root
+            .join("examples/05_site_symmetry_resiliency_and_bgp_security/configs/isp-core1.cfg"),
+    )
+    .expect("read isp-core1.cfg");
+    let isp_lowered = lower_raw(Platform::AristaEos, &isp_core1);
+    assert!(
+        isp_lowered.residual.is_empty(),
+        "expected zero residual on Example 5 isp-core1.cfg, got: {:?}",
+        isp_lowered.residual.leaf_lineages()
+    );
+
+    // 2. topology_sessions_specifiers_deep_mcdc rtr-ios1: Tunnel5 `tunnel mode gre multipoint` zero residual!
+    let mcdc_json: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(
+            repo_root.join("testdata/scenarios/native/topology_sessions_specifiers_deep_mcdc.json"),
+        )
+        .expect("read topology_sessions_specifiers_deep_mcdc.json"),
+    )
+    .expect("parse mcdc json");
+    let rtr_ios1_cfg = mcdc_json["devices"]
+        .as_array()
+        .expect("devices array")
+        .iter()
+        .find(|d| d["name"] == "rtr-ios1")
+        .and_then(|d| d["config"].as_str())
+        .expect("rtr-ios1 config");
+    let rtr_lowered = lower_raw(Platform::CiscoIos, rtr_ios1_cfg);
+    assert!(
+        !rtr_lowered
+            .residual
+            .leaf_lineages()
+            .iter()
+            .any(|l| l.iter().any(|s| s.contains("tunnel mode gre multipoint"))),
+        "tunnel mode gre multipoint should not be residual: {:?}",
+        rtr_lowered.residual.leaf_lineages()
+    );
+    assert_eq!(
+        rtr_lowered.neutral.interfaces["Tunnel5"]
+            .tunnel
+            .as_deref()
+            .and_then(|t| t.mode),
+        Some(hier_config_ir::TunnelMode::GreMultipoint)
+    );
+
+    // 3. topology_ir_core_w3_mcdc sw-l2-a: GigabitEthernet0/4 `switchport mode dot1q-tunnel` zero residual!
+    let w3_json: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(
+            repo_root.join("testdata/scenarios/native/topology_ir_core_w3_mcdc.json"),
+        )
+        .expect("read topology_ir_core_w3_mcdc.json"),
+    )
+    .expect("parse w3 json");
+    let sw_cfg = w3_json["devices"]
+        .as_array()
+        .expect("devices array")
+        .iter()
+        .find(|d| d["name"] == "sw-l2-a")
+        .and_then(|d| d["config"].as_str())
+        .expect("sw-l2-a config");
+    let sw_lowered = lower_raw(Platform::CiscoIos, sw_cfg);
+    assert!(
+        sw_lowered.residual.is_empty(),
+        "expected zero residual on sw-l2-a, got: {:?}",
+        sw_lowered.residual.leaf_lineages()
+    );
+    assert_eq!(
+        sw_lowered.neutral.interfaces["GigabitEthernet0/4"].switchport_mode(),
+        Some(hier_config_ir::SwitchportMode::Dot1qTunnel)
+    );
+}
+
+#[test]
+fn examples_01_through_10_configs_residual_audit() {
+    use hier_config_codecs::preprocess::detect_platform_override;
+
+    let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let repo_root = manifest_dir
+        .parent()
+        .and_then(std::path::Path::parent)
+        .expect("repo root");
+    let examples_dir = repo_root.join("examples");
+
+    let mut unexpected_residuals: Vec<(String, Vec<Vec<String>>)> = Vec::new();
+    let mut checked = 0_usize;
+    let mut stack = vec![examples_dir];
+    while let Some(dir) = stack.pop() {
+        for entry in std::fs::read_dir(&dir).expect("read_dir") {
+            let path = entry.expect("dir entry").path();
+            if path.is_dir() {
+                stack.push(path);
+            } else if path.extension().and_then(|e| e.to_str()) == Some("cfg") {
+                let raw = std::fs::read_to_string(&path).expect("read cfg");
+                let rel = path
+                    .strip_prefix(repo_root)
+                    .unwrap_or(&path)
+                    .display()
+                    .to_string();
+                let default_platform = if raw.lines().any(|l| l.trim_start().starts_with("set ")) {
+                    Platform::JuniperJunos
+                } else if raw.contains("interface Ethernet") && !raw.contains("Ethernet1/") {
+                    Platform::AristaEos
+                } else {
+                    Platform::CiscoIos
+                };
+                let platform = detect_platform_override(default_platform, &raw);
+                checked += 1;
+                let lowered = lower_raw(platform, &raw);
+                let is_intentional_residual_demo = matches!(
+                    rel.as_str(),
+                    "examples/01_multivendor_change_impact/configs/leaf-a.cfg"
+                        | "examples/08_cross_vendor_conversion/configs/edge-cisco-ios.cfg"
+                        | "examples/09_load_modify_render_remediate/configs/dc1-leaf-ios.cfg"
+                );
+                if !is_intentional_residual_demo && !lowered.residual.is_empty() {
+                    unexpected_residuals.push((rel, lowered.residual.leaf_lineages()));
+                }
+            }
+        }
+    }
+    assert!(
+        checked >= 15,
+        "expected to audit >= 15 example configs, got {checked}"
+    );
+    assert!(
+        unexpected_residuals.is_empty(),
+        "found unexpected residual lines in examples/01..10 configs: {unexpected_residuals:#?}"
+    );
+}

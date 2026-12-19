@@ -402,6 +402,7 @@ fn bf_4090_eigrp_adjacency_and_routes_over_gre_ipsec_tunnel() {
         tun.tunnel = Some(Box::new(TunnelConfig {
             source_ip: Some(IpAddr::V4(v4_addr(src))),
             destination_ip: Some(IpAddr::V4(v4_addr(dst))),
+            mode: None,
             tunnel_key: Some(42),
             ipsec_profile: Some("IPSEC_PROF".into()),
             pre_shared_key: None,

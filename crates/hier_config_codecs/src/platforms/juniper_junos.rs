@@ -23,9 +23,9 @@ use hier_config_ir::primitives::{
 use hier_config_ir::residual::ConsumedNodes;
 use hier_config_ir::routing::{
     AsPathAccessList, AsPathAccessListEntry, BgpAggregate, BgpAggregator, BgpDynamicPeerRange,
-    BgpNeighbor, BgpOrigin, BgpProcess, CommunityList, CommunityListEntry, MetricOp, OspfArea,
-    OspfProcess, RouteExistenceCondition, expand_community_list_literals, format_ospf_area_dotted,
-    parse_ospf_area,
+    BgpMaximumPrefix, BgpNeighbor, BgpOrigin, BgpProcess, CommunityList, CommunityListEntry,
+    MetricOp, OspfArea, OspfProcess, RouteExistenceCondition, expand_community_list_literals,
+    format_ospf_area_dotted, parse_ospf_area,
 };
 use hier_config_ir::schema::{
     AclAction, AclLine, DEFAULT_VRF, IpAccessList, Ipv6AccessList, Ipv6AclLine, NeutralConfig,
@@ -648,6 +648,7 @@ struct JunosBgpGroup {
     add_path_receive: bool,
     family_inet6_unicast: bool,
     extended_nexthop: bool,
+    maximum_prefix: Option<BgpMaximumPrefix>,
     neighbors: BTreeMap<IpAddr, BgpNeighbor>,
 }
 
@@ -3294,7 +3295,7 @@ fn emit_unit_l2_family(
     }
     let es = format!("set interfaces {phys} unit {unit} family ethernet-switching");
     match iface.switchport_mode() {
-        Some(SwitchportMode::Access) => {
+        Some(SwitchportMode::Access | SwitchportMode::Dot1qTunnel) => {
             jf!(j, "{es} interface-mode access")?;
             j.opt(&es, "vlan members", iface.access_vlan())?;
         }
@@ -4295,6 +4296,91 @@ macro_rules! lower_bgp_common_tail {
                 $target.extended_nexthop = true;
                 Some(true)
             }
+            [
+                "family",
+                "inet",
+                "unicast",
+                "prefix-limit",
+                "maximum",
+                max_s,
+            ] => Some(
+                max_s
+                    .parse::<u32>()
+                    .ok()
+                    .filter(|&n| n > 0)
+                    .is_some_and(|n| {
+                        $target
+                            .maximum_prefix
+                            .get_or_insert_with(|| BgpMaximumPrefix::new(n))
+                            .limit = n;
+                        true
+                    }),
+            ),
+            [
+                "family",
+                "inet",
+                "unicast",
+                "prefix-limit",
+                "teardown",
+                pct_s,
+            ] => Some(
+                pct_s
+                    .parse::<u8>()
+                    .ok()
+                    .filter(|&p| (1..=100).contains(&p))
+                    .is_some_and(|p| {
+                        $target
+                            .maximum_prefix
+                            .get_or_insert_with(|| BgpMaximumPrefix::new(0))
+                            .threshold_pct = Some(p);
+                        true
+                    }),
+            ),
+            [
+                "family",
+                "inet",
+                "unicast",
+                "prefix-limit",
+                "teardown",
+                pct_s,
+                "idle-timeout",
+                min_s,
+            ] => Some(
+                if let (Some(p), Some(m)) = (
+                    pct_s.parse::<u8>().ok().filter(|&p| (1..=100).contains(&p)),
+                    min_s.parse::<u16>().ok().filter(|&m| m > 0),
+                ) {
+                    let mp = $target
+                        .maximum_prefix
+                        .get_or_insert_with(|| BgpMaximumPrefix::new(0));
+                    mp.threshold_pct = Some(p);
+                    mp.restart_minutes = Some(m);
+                    true
+                } else {
+                    false
+                },
+            ),
+            [
+                "family",
+                "inet",
+                "unicast",
+                "prefix-limit",
+                "teardown",
+                "idle-timeout",
+                min_s,
+            ] => Some(
+                min_s
+                    .parse::<u16>()
+                    .ok()
+                    .filter(|&m| m > 0)
+                    .is_some_and(|m| {
+                        $target
+                            .maximum_prefix
+                            .get_or_insert_with(|| BgpMaximumPrefix::new(0))
+                            .restart_minutes = Some(m);
+                        true
+                    }),
+            ),
             ["remove-private"] => {
                 $target.remove_private_as = true;
                 Some(true)
@@ -4910,6 +4996,7 @@ fn apply_junos_group_defaults(nbr: &mut BgpNeighbor, group: &JunosBgpGroup, grou
         .allowas_in
         .or_else(|| group.loops.map(|l| l.saturating_sub(1)));
     nbr.extended_nexthop |= group.extended_nexthop;
+    nbr.maximum_prefix = nbr.maximum_prefix.or(group.maximum_prefix);
     nbr.remove_private_as |= group.remove_private_as;
     nbr.advertise_peer_as |= group.advertise_peer_as;
     nbr.suppress_peer_as_on_export = !nbr.advertise_peer_as;
@@ -5306,6 +5393,31 @@ fn emit_junos_bgp_neighbor(
             (nbr.advertise_peer_as, "advertise-peer-as"),
         ],
     )?;
+    if let Some(mp) = nbr.maximum_prefix {
+        jf!(
+            j,
+            "{base} family inet unicast prefix-limit maximum {}",
+            mp.limit
+        )?;
+        match (mp.threshold_pct, mp.restart_minutes) {
+            (Some(pct), Some(mins)) => {
+                jf!(
+                    j,
+                    "{base} family inet unicast prefix-limit teardown {pct} idle-timeout {mins}"
+                )?;
+            }
+            (Some(pct), None) => {
+                jf!(j, "{base} family inet unicast prefix-limit teardown {pct}")?;
+            }
+            (None, Some(mins)) => {
+                jf!(
+                    j,
+                    "{base} family inet unicast prefix-limit teardown idle-timeout {mins}"
+                )?;
+            }
+            (None, None) => {}
+        }
+    }
     j.opt(
         base,
         "authentication-key",

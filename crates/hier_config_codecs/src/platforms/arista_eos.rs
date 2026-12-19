@@ -382,7 +382,10 @@ fn canonicalize_interface_children_in_place(tree: &mut Tree, parent_id: NodeId) 
     let children: Vec<NodeId> = tree.arena[parent_id].children.iter().collect();
     let has_explicit_switchport_mode = children.iter().any(|&id| {
         let t = tree.arena[id].text.trim();
-        t == "switchport mode access" || t == "switchport mode trunk"
+        matches!(
+            t,
+            "switchport mode access" | "switchport mode trunk" | "switchport mode dot1q-tunnel"
+        )
     });
 
     for child_id in children {

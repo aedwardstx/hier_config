@@ -1128,6 +1128,7 @@ fn attach_lsp_to_static_route(
     state.ensure_interface(&tun_iface_name, None).tunnel = Some(Box::new(TunnelConfig {
         source_ip: None,
         destination_ip: dest_ip,
+        mode: None,
         tunnel_key: None,
         ipsec_profile: None,
         pre_shared_key: None,

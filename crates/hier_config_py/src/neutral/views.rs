@@ -27,6 +27,7 @@ const fn switchport_mode_str(mode: SwitchportMode) -> &'static str {
         SwitchportMode::Access => "access",
         SwitchportMode::Trunk => "trunk",
         SwitchportMode::Routed => "routed",
+        SwitchportMode::Dot1qTunnel => "dot1q_tunnel",
     }
 }
 

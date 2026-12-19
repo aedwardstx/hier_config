@@ -294,6 +294,26 @@ pub struct FirstHopRedundancyGroup {
     pub auth: Option<SecretValue>,
 }
 
+/// Overlay tunnel encapsulation mode (`tunnel mode ...`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TunnelMode {
+    /// Point-to-point GRE over IPv4 (`tunnel mode gre ip`).
+    GreIp,
+    /// Multipoint GRE (mGRE / DMVPN) over IPv4 (`tunnel mode gre multipoint`).
+    GreMultipoint,
+    /// Point-to-point GRE over IPv6 (`tunnel mode gre ipv6`).
+    GreIpv6,
+    /// Multipoint GRE over IPv6 (`tunnel mode gre multipoint ipv6`).
+    GreMultipointIpv6,
+    /// IP-in-IP encapsulation (`tunnel mode ipip`).
+    Ipip,
+    /// `IPsec` over IPv4 (`tunnel mode ipsec ipv4`).
+    IpsecIpv4,
+    /// `IPsec` over IPv6 (`tunnel mode ipsec ipv6`).
+    IpsecIpv6,
+}
+
 /// GRE / `IPsec` overlay tunnel interface configuration.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TunnelConfig {
@@ -303,6 +323,9 @@ pub struct TunnelConfig {
     /// Tunnel underlay destination IP address.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub destination_ip: Option<IpAddr>,
+    /// Optional tunnel encapsulation mode (`tunnel mode gre multipoint`, `gre ip`, etc.).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<TunnelMode>,
     /// Optional GRE key (`tunnel key <N>`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tunnel_key: Option<u32>,
@@ -315,9 +338,14 @@ pub struct TunnelConfig {
 }
 
 impl TunnelConfig {
-    /// Returns `true` if this tunnel has `IPsec` protection configured (profile or PSK).
+    /// Returns `true` if this tunnel has `IPsec` protection configured (profile, PSK, or `IPsec` mode).
     #[must_use]
     pub const fn is_ipsec(&self) -> bool {
-        self.ipsec_profile.is_some() || self.pre_shared_key.is_some()
+        self.ipsec_profile.is_some()
+            || self.pre_shared_key.is_some()
+            || matches!(
+                self.mode,
+                Some(TunnelMode::IpsecIpv4 | TunnelMode::IpsecIpv6)
+            )
     }
 }

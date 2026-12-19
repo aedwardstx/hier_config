@@ -654,6 +654,9 @@ macro_rules! define_bgp_peer_struct {
             /// Optional Cisco/EOS BGP `weight` applied to routes learned.
             #[serde(default, skip_serializing_if = "Option::is_none")]
             pub weight: Option<u32>,
+            /// Optional per-peer received-prefix limit (`maximum-prefix` / Junos `prefix-limit`).
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            pub maximum_prefix: Option<BgpMaximumPrefix>,
             $(
                 $(#[$extra_meta])*
                 pub $extra_field: $extra_ty,
@@ -712,6 +715,7 @@ macro_rules! define_bgp_peer_struct {
                     remove_private_as_all: false,
                     remove_private_as_replace_as: false,
                     weight: None,
+                    maximum_prefix: None,
                     $($extra_field: $extra_init,)*
                     extended_nexthop: false,
                     suppress_peer_as_on_export: false,
@@ -732,6 +736,35 @@ define_bgp_peer_struct!(
     }
     new(name: impl Into<String> => name.into()) []
 );
+
+/// BGP per-peer received-prefix limit (`maximum-prefix` / Junos `prefix-limit`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct BgpMaximumPrefix {
+    /// Maximum number of prefixes accepted from the peer.
+    pub limit: u32,
+    /// Optional warning threshold percentage (`1..=100`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub threshold_pct: Option<u8>,
+    /// Whether exceeding `limit` logs a warning instead of tearing down the session (`warning-only`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub warning_only: bool,
+    /// Optional session restart timer in minutes after teardown (`restart <min>` / Junos `idle-timeout`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restart_minutes: Option<u16>,
+}
+
+impl BgpMaximumPrefix {
+    /// Creates a [`BgpMaximumPrefix`] with only `limit` configured.
+    #[must_use]
+    pub const fn new(limit: u32) -> Self {
+        Self {
+            limit,
+            threshold_pct: None,
+            warning_only: false,
+            restart_minutes: None,
+        }
+    }
+}
 
 /// BGP `AGGREGATOR` path attribute (`as-path aggregator <asn> <router_id>`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -842,7 +875,14 @@ impl BgpNeighbor {
                 $(self.$f |= group.$f;)*
             };
         }
-        inherit_copy!(remote_as, local_address, ebgp_multihop, allowas_in, weight);
+        inherit_copy!(
+            remote_as,
+            local_address,
+            ebgp_multihop,
+            allowas_in,
+            weight,
+            maximum_prefix
+        );
         inherit_clone!(
             description,
             update_source,
