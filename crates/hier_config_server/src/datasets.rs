@@ -422,14 +422,30 @@ impl LoadedDataset {
             expand_l1_coi_bfs(l1, &valid, max_hops, max_devices, &mut selected, &mut queue);
         }
 
-        // 2. If no L1 sidecar expanded the seed, include immediate same-site peers (bounded).
+        // 2. If no L1 sidecar expanded the seed, include a bounded set of same-site peers
+        // (preferring already-hydrated peers first to avoid cold disk/parse overhead).
         if selected.len() <= seeds.len() && !self.lazy_files.is_empty() {
+            let fallback_cap = max_devices.min(12);
             let seed_sites: BTreeSet<String> = selected
                 .iter()
                 .filter_map(|s| self.lazy_files.get(s).map(|e| e.site.clone()))
                 .collect();
+            if let Ok(guard) = self.hydrated_lazy.read() {
+                for name in guard.keys() {
+                    if selected.len() >= fallback_cap {
+                        break;
+                    }
+                    if self
+                        .lazy_files
+                        .get(name)
+                        .is_some_and(|entry| seed_sites.contains(&entry.site))
+                    {
+                        selected.insert(name.clone());
+                    }
+                }
+            }
             for (name, entry) in &self.lazy_files {
-                if selected.len() >= max_devices {
+                if selected.len() >= fallback_cap {
                     break;
                 }
                 if seed_sites.contains(&entry.site) {
@@ -445,18 +461,30 @@ impl LoadedDataset {
     /// (`"<site>:<role>:<platform>"` or `"other_fleet"`).
     #[must_use]
     pub fn cohort_members(&self, cohort_id: &str, max_devices: usize) -> Vec<String> {
-        let mut out = Vec::new();
-        for summary in self.lazy_device_summaries() {
-            let plat = summary
-                .platform
-                .as_deref()
-                .unwrap_or("generic")
-                .to_ascii_lowercase();
-            let cid = format!("{}:{}:{}", summary.site, summary.role, plat);
-            if cid == cohort_id || cohort_id == "other_fleet" {
-                out.push(summary.id);
+        let mut out = Vec::with_capacity(max_devices.min(64));
+        let is_other = cohort_id == "other_fleet";
+        for (id, entry) in &self.lazy_files {
+            if out.len() >= max_devices {
+                break;
+            }
+            if is_other
+                || matches_cohort_id(cohort_id, &entry.site, entry.role, Some(entry.platform))
+            {
+                out.push(id.clone());
+            }
+        }
+        if out.len() < max_devices && self.network.stats().total_devices > 0 {
+            for name in self.network.device_names() {
                 if out.len() >= max_devices {
                     break;
+                }
+                if self.lazy_files.contains_key(&name) {
+                    continue;
+                }
+                let site = infer_site_hint(&name, None);
+                let role = infer_role_hint(&name);
+                if is_other || matches_cohort_id(cohort_id, &site, role, None) {
+                    out.push(name);
                 }
             }
         }
@@ -567,6 +595,21 @@ impl LoadedDataset {
         let dp = Arc::new(Dataplane::from_snapshot(&snap));
         let _ = self.dataplane_cache.set(Arc::clone(&dp));
         Ok(dp)
+    }
+}
+
+fn matches_cohort_id(cohort_id: &str, site: &str, role: &str, platform: Option<Platform>) -> bool {
+    let mut parts = cohort_id.splitn(3, ':');
+    let (Some(c_site), Some(c_role), Some(c_plat)) = (parts.next(), parts.next(), parts.next())
+    else {
+        return false;
+    };
+    if c_site != site || c_role != role {
+        return false;
+    }
+    match platform {
+        Some(p) => format!("{p:?}").eq_ignore_ascii_case(c_plat),
+        None => c_plat.eq_ignore_ascii_case("generic"),
     }
 }
 
@@ -1541,8 +1584,8 @@ fn looks_like_non_config_sample(sample: &str) -> bool {
     MARKUP_PREFIXES.iter().any(|p| lower_prefix.starts_with(p))
 }
 
-fn is_candidate_config_file(path: &Path, check_contents: bool) -> bool {
-    if !path.is_file() || is_known_non_config_file(path) {
+fn is_candidate_config_path(path: &Path, check_contents: bool) -> bool {
+    if is_known_non_config_file(path) {
         return false;
     }
     let known_or_extless = is_preferred_config_ext(path)
@@ -1567,27 +1610,91 @@ fn collect_config_files_recursive(
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
-    let mut paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
-    paths.sort();
 
-    for path in paths {
-        if path.is_dir() {
-            if let Some(name) = path.file_name().and_then(|s| s.to_str())
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        let is_dir = if ft.is_symlink() {
+            path.is_dir()
+        } else {
+            ft.is_dir()
+        };
+        if is_dir {
+            if let Some(name) = entry.file_name().to_str()
                 && is_skipped_dir_name(name)
             {
                 continue;
             }
             collect_config_files_recursive(&path, depth + 1, check_contents, out);
-        } else if is_candidate_config_file(&path, check_contents) {
-            out.push(path);
+        } else {
+            let is_file = if ft.is_symlink() {
+                path.is_file()
+            } else {
+                ft.is_file()
+            };
+            if is_file && is_candidate_config_path(&path, check_contents) {
+                out.push(path);
+            }
         }
     }
 }
 
-fn count_dir_config_files_fast(dir: &Path) -> usize {
-    let mut files = Vec::new();
-    collect_config_files_recursive(dir, 0, false, &mut files);
-    files.len()
+fn collect_config_files_parallel(dir: &Path, check_contents: bool) -> Vec<PathBuf> {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut top_files = Vec::new();
+    let mut top_dirs = Vec::new();
+
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        let is_dir = if ft.is_symlink() {
+            path.is_dir()
+        } else {
+            ft.is_dir()
+        };
+        if is_dir {
+            if let Some(name) = entry.file_name().to_str()
+                && is_skipped_dir_name(name)
+            {
+                continue;
+            }
+            top_dirs.push(path);
+        } else {
+            let is_file = if ft.is_symlink() {
+                path.is_file()
+            } else {
+                ft.is_file()
+            };
+            if is_file && is_candidate_config_path(&path, check_contents) {
+                top_files.push(path);
+            }
+        }
+    }
+
+    if top_dirs.len() >= 4 {
+        for chunk_files in run_parallel_chunks(&top_dirs, |dirs| {
+            let mut local = Vec::new();
+            for sub in dirs {
+                collect_config_files_recursive(sub, 1, check_contents, &mut local);
+            }
+            local
+        }) {
+            top_files.extend(chunk_files);
+        }
+    } else {
+        for sub in &top_dirs {
+            collect_config_files_recursive(sub, 1, check_contents, &mut top_files);
+        }
+    }
+
+    top_files.sort();
+    top_files
 }
 
 fn assign_repo_root_keys(repos_roots: &[PathBuf]) -> Vec<(String, PathBuf)> {
@@ -1610,23 +1717,23 @@ fn assign_repo_root_keys(repos_roots: &[PathBuf]) -> Vec<(String, PathBuf)> {
     out
 }
 
-/// Discovers each configured `--repos-dir` root as **ONE single giant snapshot/scenario**
-/// (`repo:<dir_name>`) without reading or parsing config files at startup.
-///
-/// All config files discovered recursively within a `--repos-dir` belong to that single
-/// snapshot rather than splitting every subdirectory into a separate micro-snapshot.
-#[must_use]
-pub fn discover_repo_dirs(repos_roots: &[PathBuf]) -> Vec<DatasetCatalogEntry> {
+pub(crate) fn discover_repo_dirs_with_files(
+    repos_roots: &[PathBuf],
+) -> (Vec<DatasetCatalogEntry>, BTreeMap<PathBuf, Vec<PathBuf>>) {
     let mut catalog = Vec::new();
+    let mut files_by_root = BTreeMap::new();
 
     for (repo_key, root) in assign_repo_root_keys(repos_roots) {
         if !root.is_dir() {
             continue;
         }
-        let count = count_dir_config_files_fast(&root);
+        let canon = fs::canonicalize(&root).unwrap_or_else(|_| root.clone());
+        let files = collect_config_files_parallel(&canon, false);
+        let count = files.len();
         if count == 0 {
             continue;
         }
+        files_by_root.insert(canon, files);
         catalog.push(DatasetCatalogEntry {
             id: format!("repo:{repo_key}"),
             kind: DatasetKind::SnapshotDir,
@@ -1641,7 +1748,17 @@ pub fn discover_repo_dirs(repos_roots: &[PathBuf]) -> Vec<DatasetCatalogEntry> {
     }
 
     catalog.sort_by(|a, b| a.id.cmp(&b.id));
-    catalog
+    (catalog, files_by_root)
+}
+
+/// Discovers each configured `--repos-dir` root as **ONE single giant snapshot/scenario**
+/// (`repo:<dir_name>`) without reading or parsing config files at startup.
+///
+/// All config files discovered recursively within a `--repos-dir` belong to that single
+/// snapshot rather than splitting every subdirectory into a separate micro-snapshot.
+#[must_use]
+pub fn discover_repo_dirs(repos_roots: &[PathBuf]) -> Vec<DatasetCatalogEntry> {
+    discover_repo_dirs_with_files(repos_roots).0
 }
 
 /// Loads a `repo:<dir_name>` (or explicit sandboxed `repo:<subpath>`) directory from
@@ -1655,6 +1772,14 @@ pub fn load_repo_subdir(
     repos_roots: &[PathBuf],
     rel_path: &str,
 ) -> Result<LoadedDataset, ServerError> {
+    load_repo_subdir_with_cache(repos_roots, rel_path, None)
+}
+
+pub(crate) fn load_repo_subdir_with_cache(
+    repos_roots: &[PathBuf],
+    rel_path: &str,
+    cached_files: Option<&BTreeMap<PathBuf, Vec<PathBuf>>>,
+) -> Result<LoadedDataset, ServerError> {
     if repos_roots.is_empty() {
         return Err(ServerError::BadRequest(
             "repositories directory not configured (--repos-dir)".to_string(),
@@ -1664,10 +1789,15 @@ pub fn load_repo_subdir(
     // Single Giant Scenario Mode: `repo:<dir_name>` loads the entire matching `--repos-dir` root.
     for (repo_key, root) in assign_repo_root_keys(repos_roots) {
         if repo_key == rel_path && root.is_dir() {
-            return load_config_dir(
+            let prediscovered = cached_files.and_then(|map| {
+                let canon = fs::canonicalize(&root).ok()?;
+                map.get(&canon).cloned()
+            });
+            return load_config_dir_with_candidates(
                 format!("repo:{rel_path}"),
                 &root,
                 Some(rel_path.to_string()),
+                prediscovered,
             );
         }
     }
@@ -1677,10 +1807,12 @@ pub fn load_repo_subdir(
     for root in repos_roots {
         match resolve_sandboxed_path(root, Path::new(rel_path)) {
             Ok(dir) => {
-                return load_config_dir(
+                let prediscovered = cached_files.and_then(|map| map.get(&dir).cloned());
+                return load_config_dir_with_candidates(
                     format!("repo:{rel_path}"),
                     &dir,
                     Some(rel_path.to_string()),
+                    prediscovered,
                 );
             }
             Err(ServerError::PathSandboxViolation(msg)) => {
@@ -1967,11 +2099,11 @@ fn infer_site_hint(dev_name: &str, rel_parent: Option<&str>) -> String {
 }
 
 fn read_sniff_sample(path: &Path) -> Option<String> {
-    let meta = fs::metadata(path).ok()?;
+    let mut file = fs::File::open(path).ok()?;
+    let meta = file.metadata().ok()?;
     if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_CONFIG_FILE_BYTES {
         return None;
     }
-    let mut file = fs::File::open(path).ok()?;
     let mut buf = [0u8; SNIFF_BYTES];
     let n = file.read(&mut buf).ok()?;
     if n == 0 {
@@ -2153,6 +2285,16 @@ pub fn load_config_dir(
     dir: &Path,
     name_override: Option<String>,
 ) -> Result<LoadedDataset, ServerError> {
+    load_config_dir_with_candidates(id, dir, name_override, None)
+}
+
+#[allow(clippy::too_many_lines)]
+pub(crate) fn load_config_dir_with_candidates(
+    id: impl Into<String>,
+    dir: &Path,
+    name_override: Option<String>,
+    prediscovered_candidates: Option<Vec<PathBuf>>,
+) -> Result<LoadedDataset, ServerError> {
     let started = Instant::now();
     let id = id.into();
     let canon = fs::canonicalize(dir).map_err(|err| {
@@ -2168,9 +2310,9 @@ pub fn load_config_dir(
         )));
     }
 
-    // Step 1: Fast metadata-only recursive walk (zero file opens).
-    let mut candidate_paths = Vec::new();
-    collect_config_files_recursive(&canon, 0, false, &mut candidate_paths);
+    // Step 1: Fast parallel metadata-only recursive walk (or reuse cached catalog scan).
+    let candidate_paths =
+        prediscovered_candidates.unwrap_or_else(|| collect_config_files_parallel(&canon, false));
     if candidate_paths.is_empty() {
         return Err(ServerError::BadRequest(format!(
             "directory '{}' contains no loadable config files",

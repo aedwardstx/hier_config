@@ -616,7 +616,6 @@ fn StudioApp(data: StudioPageData) -> impl IntoView {
         format!("/?{}", q.to_query_string())
     };
 
-    let loaded_opts = data.snapshots.clone();
     let catalog_for_modal = data.catalog.clone();
     let catalog_count = data.catalog.len();
     let banner = data.banner.clone();
@@ -682,10 +681,12 @@ fn StudioApp(data: StudioPageData) -> impl IntoView {
                         <input type="hidden" name="tab" value=active_tab.clone()/>
                         <select name="snapshot" aria-label="Active Snapshot" style="max-width:260px;">
                             <option value="">"-- Loaded Snapshots --"</option>
-                            {loaded_opts.into_iter().map(|s| {
-                                let selected = s.id == active_id;
-                                let label = format!("{} ({} devs)", s.id, s.devices.len());
-                                view! { <option value=s.id selected=selected>{label}</option> }
+                            {data.snapshots.iter().map(|s| {
+                                let id = s.id.clone();
+                                let selected = id == active_id;
+                                let dev_count = s.stats.total_devices.max(s.devices.len());
+                                let label = format!("{id} ({dev_count} devs)");
+                                view! { <option value=id selected=selected>{label}</option> }
                             }).collect_view()}
                         </select>
                         <button type="submit" class="btn-ghost btn-sm">"Switch"</button>
