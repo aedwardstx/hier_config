@@ -68,7 +68,7 @@ pub fn build_visual_graph_from_snapshot(
     groups.sort_by(|a, b| a.id.cmp(&b.id));
 
     let truncated = apply_element_cap(opts.max_elements, &mut nodes, &mut edges);
-    assign_deterministic_layout(&mut nodes);
+    assign_deterministic_layout(&mut nodes, &edges);
 
     let snowflake_count = nodes.iter().filter(|n| n.is_snowflake).count();
     let stats = VisualGraphStats {
@@ -131,6 +131,170 @@ fn infer_device_role(cfg: &NeutralDeviceConfig) -> &'static str {
     "device"
 }
 
+const fn tier_label_for(tier: u8) -> &'static str {
+    match tier {
+        0 => "Internet / Cloud",
+        1 => "Border / Firewall",
+        2 => "Spine / Core",
+        3 => "Leaf / Distribution",
+        4 => "Access / Switch",
+        _ => "Hosts / Endpoints",
+    }
+}
+
+fn infer_device_tier(name: &str, role: &str, kind: NodeKind) -> u8 {
+    match kind {
+        NodeKind::Host | NodeKind::VirtualServer => return 5,
+        NodeKind::FoldedCohort => return 3,
+        NodeKind::Device => {}
+    }
+    let lower = name.to_ascii_lowercase();
+    if lower.contains("inet")
+        || lower.contains("isp")
+        || lower.contains("cloud")
+        || lower.contains("aws")
+        || lower.contains("azure")
+        || lower.contains("gcp")
+        || lower.contains("ext-")
+        || lower.starts_with("ext")
+    {
+        return 0;
+    }
+    if role == "firewall"
+        || role == "load_balancer"
+        || lower.contains("fw")
+        || lower.contains("asa")
+        || lower.contains("pan")
+        || lower.contains("fgt")
+        || lower.contains("forti")
+        || lower.contains("srx")
+        || lower.contains("border")
+        || lower.contains("wan-edge")
+        || lower.contains("edge")
+        || lower.contains("dmz")
+        || lower.contains("lb")
+        || lower.contains("f5")
+        || lower.contains("haproxy")
+    {
+        return 1;
+    }
+    if lower.contains("spine")
+        || lower.contains("core")
+        || lower.contains("backbone")
+        || lower.contains("hub")
+        || lower.starts_with("rr")
+        || lower.contains("-rr")
+        || lower.starts_with("pe")
+        || lower.starts_with("cr")
+    {
+        return 2;
+    }
+    if role == "switch"
+        || lower.contains("access")
+        || lower.contains("sw")
+        || lower.contains("campus")
+        || lower.contains("closet")
+    {
+        return 4;
+    }
+    3
+}
+
+fn collect_device_protocols(dev: &NeutralDeviceConfig) -> Vec<&'static str> {
+    let mut protocols: Vec<&'static str> = Vec::new();
+    if !dev.neutral.routing.bgp_processes.is_empty() {
+        protocols.push("BGP");
+    }
+    if !dev.neutral.routing.ospf_processes.is_empty() {
+        protocols.push("OSPF");
+    }
+    if !dev.neutral.routing.isis_processes.is_empty() {
+        protocols.push("IS-IS");
+    }
+    if !dev.neutral.routing.static_routes.is_empty() {
+        protocols.push("Static");
+    }
+    if dev
+        .neutral
+        .switching
+        .as_deref()
+        .is_some_and(|s| s.stp.is_some())
+    {
+        protocols.push("STP");
+    }
+    if let Some(sec) = dev.neutral.security.as_deref() {
+        if !sec.nat_rules.is_empty() {
+            protocols.push("NAT");
+        }
+        if !sec.zone_policies.is_empty() || !sec.ipv4_acls.is_empty() {
+            protocols.push("ACL/FW");
+        }
+    }
+    protocols
+}
+
+fn build_device_metadata(
+    dev: &NeutralDeviceConfig,
+    unknown_count: usize,
+) -> BTreeMap<String, String> {
+    let mut metadata = BTreeMap::new();
+    metadata.insert(
+        "interfaces".to_string(),
+        dev.neutral.interfaces.len().to_string(),
+    );
+    metadata.insert("vrfs".to_string(), dev.neutral.vrfs.len().to_string());
+    if !dev.neutral.vrfs.is_empty() {
+        let vrf_names: Vec<&str> = dev.neutral.vrfs.keys().map(String::as_str).collect();
+        metadata.insert("vrf_list".to_string(), vrf_names.join(", "));
+    }
+    let protocols = collect_device_protocols(dev);
+    if !protocols.is_empty() {
+        metadata.insert("protocols".to_string(), protocols.join(", "));
+    }
+    if let Some(bgp) = dev.neutral.routing.bgp_processes.first() {
+        metadata.insert("bgp_as".to_string(), bgp.local_as.to_string());
+        if let Some(rid) = bgp.router_id {
+            metadata.insert("router_id".to_string(), rid.to_string());
+        }
+    }
+    let mut ips = Vec::new();
+    let mut iface_summaries = Vec::new();
+    for (iname, iface) in dev.neutral.interfaces.iter().take(16) {
+        let mut ip_parts = Vec::new();
+        if let Some(l3) = iface.l3.as_deref() {
+            for p in &l3.ipv4_addresses {
+                let s = p.to_string();
+                if ips.len() < 12 {
+                    ips.push(s.clone());
+                }
+                ip_parts.push(s);
+            }
+            for p in &l3.ipv6_addresses {
+                let s = p.to_string();
+                if ips.len() < 12 {
+                    ips.push(s.clone());
+                }
+                ip_parts.push(s);
+            }
+        }
+        let state = if iface.enabled { "up" } else { "down" };
+        let ip_str = if ip_parts.is_empty() {
+            String::new()
+        } else {
+            format!(" {}", ip_parts.join(","))
+        };
+        iface_summaries.push(format!("{iname}[{state}]{ip_str}"));
+    }
+    if !ips.is_empty() {
+        metadata.insert("ips".to_string(), ips.join(", "));
+    }
+    if !iface_summaries.is_empty() {
+        metadata.insert("iface_summary".to_string(), iface_summaries.join(" | "));
+    }
+    metadata.insert("unknowns".to_string(), unknown_count.to_string());
+    metadata
+}
+
 fn build_base_nodes(snapshot: &NetworkSnapshot, symmetry: &SiteSymmetryReport) -> Vec<VisualNode> {
     let mut snowflake_by_site: BTreeMap<&str, Vec<String>> = BTreeMap::new();
     for sf in &symmetry.snowflakes {
@@ -150,18 +314,8 @@ fn build_base_nodes(snapshot: &NetworkSnapshot, symmetry: &SiteSymmetryReport) -
         let verdict = verdict_str(ledger.verdict).to_string();
         let unknown_count = ledger.entries.len();
         let role = infer_device_role(dev).to_string();
-
-        let mut metadata = BTreeMap::new();
-        metadata.insert(
-            "interfaces".to_string(),
-            dev.neutral.interfaces.len().to_string(),
-        );
-        metadata.insert("vrfs".to_string(), dev.neutral.vrfs.len().to_string());
-        if let Some(bgp) = dev.neutral.routing.bgp_processes.first() {
-            metadata.insert("bgp_as".to_string(), bgp.local_as.to_string());
-        }
-        metadata.insert("unknowns".to_string(), unknown_count.to_string());
-
+        let tier = infer_device_tier(name, &role, NodeKind::Device);
+        let metadata = build_device_metadata(dev, unknown_count);
         let snowflake_diffs = find_snowflake_diffs(name, &snowflake_by_site);
         let is_snowflake = !snowflake_diffs.is_empty();
 
@@ -174,6 +328,8 @@ fn build_base_nodes(snapshot: &NetworkSnapshot, symmetry: &SiteSymmetryReport) -
                 .as_deref()
                 .map(|ext| ext.platform_name().to_string()),
             role,
+            tier,
+            tier_label: tier_label_for(tier).to_string(),
             x: 0.0,
             y: 0.0,
             epistemic_verdict: verdict,
@@ -198,6 +354,8 @@ fn build_base_nodes(snapshot: &NetworkSnapshot, symmetry: &SiteSymmetryReport) -
             kind: NodeKind::Host,
             platform: None,
             role: "host".to_string(),
+            tier: 5,
+            tier_label: tier_label_for(5).to_string(),
             x: 0.0,
             y: 0.0,
             epistemic_verdict: "proven".to_string(),
@@ -236,8 +394,8 @@ fn build_lens_edges_and_groups(
     nodes: &mut Vec<VisualNode>,
 ) -> (Vec<VisualEdge>, Vec<VisualGroup>) {
     match lens {
-        Lens::L1Interfaces => build_l1_lens(topology),
-        Lens::L2Stp => build_l2_stp_lens(topology),
+        Lens::L1Interfaces => build_l1_lens(snapshot, topology),
+        Lens::L2Stp => build_l2_stp_lens(snapshot, topology),
         Lens::L3Routing => build_l3_routing_lens(snapshot, topology),
         Lens::VrfEvpnMulticast => build_vrf_evpn_lens(snapshot, topology),
         Lens::SecurityNat => build_security_nat_lens(snapshot, topology, nodes),
@@ -253,7 +411,10 @@ fn undirected_key(a: &str, ai: &str, b: &str, bi: &str) -> (String, String, Stri
     }
 }
 
-fn build_l1_lens(topology: &SynthesizedTopology) -> (Vec<VisualEdge>, Vec<VisualGroup>) {
+fn build_l1_lens(
+    snapshot: &NetworkSnapshot,
+    topology: &SynthesizedTopology,
+) -> (Vec<VisualEdge>, Vec<VisualGroup>) {
     let mut edges = Vec::new();
     let mut seen = BTreeSet::new();
 
@@ -268,17 +429,19 @@ fn build_l1_lens(topology: &SynthesizedTopology) -> (Vec<VisualEdge>, Vec<Visual
             if !seen.insert(key.clone()) {
                 continue;
             }
+            let mut metadata = BTreeMap::new();
+            enrich_interface_edge_metadata(snapshot, &key.0, &key.1, &key.2, &key.3, &mut metadata);
             edges.push(VisualEdge {
                 id: format!("l1:{}:{}-{}:{}", key.0, key.1, key.2, key.3),
                 source: key.0,
                 target: key.2,
                 source_iface: Some(key.1.clone()),
                 target_iface: Some(key.3.clone()),
-                label: format!("{} <-> {}", key.1, key.3),
+                label: format!("{} ↔ {}", key.1, key.3),
                 protocol: "l1".to_string(),
                 status: EdgeStatus::Up,
                 bidirectional: true,
-                metadata: BTreeMap::new(),
+                metadata,
             });
         }
     }
@@ -294,17 +457,19 @@ fn build_l1_lens(topology: &SynthesizedTopology) -> (Vec<VisualEdge>, Vec<Visual
             if !seen.insert(key.clone()) {
                 continue;
             }
+            let mut metadata = BTreeMap::new();
+            enrich_interface_edge_metadata(snapshot, &key.0, &key.1, &key.2, &key.3, &mut metadata);
             edges.push(VisualEdge {
                 id: format!("l1_inferred:{}:{}-{}:{}", key.0, key.1, key.2, key.3),
                 source: key.0,
                 target: key.2,
                 source_iface: Some(key.1.clone()),
                 target_iface: Some(key.3.clone()),
-                label: format!("{} <-> {}", key.1, key.3),
+                label: format!("{} ↔ {}", key.1, key.3),
                 protocol: "l1_inferred".to_string(),
                 status: EdgeStatus::Up,
                 bidirectional: true,
-                metadata: BTreeMap::new(),
+                metadata,
             });
         }
     }
@@ -312,7 +477,10 @@ fn build_l1_lens(topology: &SynthesizedTopology) -> (Vec<VisualEdge>, Vec<Visual
     (edges, Vec::new())
 }
 
-fn build_l2_stp_lens(topology: &SynthesizedTopology) -> (Vec<VisualEdge>, Vec<VisualGroup>) {
+fn build_l2_stp_lens(
+    snapshot: &NetworkSnapshot,
+    topology: &SynthesizedTopology,
+) -> (Vec<VisualEdge>, Vec<VisualGroup>) {
     let mut edges = Vec::new();
     let mut groups = Vec::new();
     let mut blocked_ports: BTreeSet<(String, String)> = BTreeSet::new();
@@ -346,6 +514,12 @@ fn build_l2_stp_lens(topology: &SynthesizedTopology) -> (Vec<VisualEdge>, Vec<Vi
         }
         let is_blocked = blocked_ports.contains(&(key.0.clone(), key.1.clone()))
             || blocked_ports.contains(&(key.2.clone(), key.3.clone()));
+        let mut metadata = BTreeMap::new();
+        enrich_interface_edge_metadata(snapshot, &key.0, &key.1, &key.2, &key.3, &mut metadata);
+        metadata.insert(
+            "stp_state".to_string(),
+            if is_blocked { "blocking" } else { "forwarding" }.to_string(),
+        );
         edges.push(VisualEdge {
             id: format!("l2:{}:{}-{}:{}", key.0, key.1, key.2, key.3),
             source: key.0,
@@ -364,7 +538,7 @@ fn build_l2_stp_lens(topology: &SynthesizedTopology) -> (Vec<VisualEdge>, Vec<Vi
                 EdgeStatus::Up
             },
             bidirectional: true,
-            metadata: BTreeMap::new(),
+            metadata,
         });
     }
 
@@ -422,9 +596,20 @@ fn append_session_edges(
         }
         let mut metadata = BTreeMap::new();
         metadata.insert("status".to_string(), status_raw.clone());
-        let reason = cell_str(row, "reason");
-        if !reason.is_empty() {
-            metadata.insert("reason".to_string(), reason);
+        for extra_key in [
+            "reason",
+            "vrf",
+            "local_as",
+            "remote_as",
+            "local_ip",
+            "remote_ip",
+            "area",
+            "interface",
+        ] {
+            let val = cell_str(row, extra_key);
+            if !val.is_empty() {
+                metadata.insert(extra_key.to_string(), val);
+            }
         }
         edges.push(VisualEdge {
             id: format!("{protocol}:{a}-{b}"),
@@ -457,6 +642,8 @@ fn build_l3_routing_lens(
         if !seen_l3.insert(key.clone()) {
             continue;
         }
+        let mut metadata = BTreeMap::new();
+        enrich_interface_edge_metadata(snapshot, &key.0, &key.1, &key.2, &key.3, &mut metadata);
         edges.push(VisualEdge {
             id: format!("l3:{}:{}-{}:{}", key.0, key.1, key.2, key.3),
             source: key.0,
@@ -467,7 +654,7 @@ fn build_l3_routing_lens(
             protocol: "l3".to_string(),
             status: EdgeStatus::Up,
             bidirectional: true,
-            metadata: BTreeMap::new(),
+            metadata,
         });
     }
 
@@ -565,7 +752,7 @@ fn build_vrf_evpn_lens(
     }
 
     if edges.is_empty() {
-        let (l1_edges, _) = build_l1_lens(topology);
+        let (l1_edges, _) = build_l1_lens(snapshot, topology);
         edges.extend(l1_edges);
     }
 
@@ -577,7 +764,7 @@ fn build_security_nat_lens(
     topology: &SynthesizedTopology,
     nodes: &mut Vec<VisualNode>,
 ) -> (Vec<VisualEdge>, Vec<VisualGroup>) {
-    let (mut edges, _) = build_l1_lens(topology);
+    let (mut edges, _) = build_l1_lens(snapshot, topology);
     let mut groups = Vec::new();
     let mut extra_nodes = Vec::new();
 
@@ -633,6 +820,8 @@ fn build_security_nat_lens(
                     kind: NodeKind::VirtualServer,
                     platform: None,
                     role: "vip".to_string(),
+                    tier: 5,
+                    tier_label: tier_label_for(5).to_string(),
                     x: 0.0,
                     y: 0.0,
                     epistemic_verdict: "proven".to_string(),
@@ -668,7 +857,7 @@ fn build_epistemic_lens(
     topology: &SynthesizedTopology,
     nodes: &mut [VisualNode],
 ) -> (Vec<VisualEdge>, Vec<VisualGroup>) {
-    let (edges, _) = build_l1_lens(topology);
+    let (edges, _) = build_l1_lens(snapshot, topology);
     let mut proven = Vec::new();
     let mut conditional = Vec::new();
     let mut unverifiable = Vec::new();
@@ -821,6 +1010,8 @@ fn apply_symmetry_folding(
             kind: NodeKind::FoldedCohort,
             platform: None,
             role: "cohort".to_string(),
+            tier: 3,
+            tier_label: tier_label_for(3).to_string(),
             x: 0.0,
             y: 0.0,
             epistemic_verdict: if total_unknowns == 0 {
@@ -915,15 +1106,160 @@ fn apply_element_cap(
     true
 }
 
-fn assign_deterministic_layout(nodes: &mut [VisualNode]) {
-    let cols = 4_usize;
-    for (idx, node) in nodes.iter_mut().enumerate() {
-        let col = idx % cols;
-        let row = idx / cols;
+fn enrich_interface_edge_metadata(
+    snapshot: &NetworkSnapshot,
+    src_node: &str,
+    src_iface: &str,
+    dst_node: &str,
+    dst_iface: &str,
+    metadata: &mut BTreeMap<String, String>,
+) {
+    if let Some(iface) = snapshot
+        .device(src_node)
+        .and_then(|d| d.neutral.interfaces.get(src_iface))
+    {
+        if let Some(l3) = iface.l3.as_deref() {
+            if let Some(ip) = l3.ipv4_addresses.first() {
+                metadata.insert("source_ip".to_string(), ip.to_string());
+            } else if let Some(ip6) = l3.ipv6_addresses.first() {
+                metadata.insert("source_ip".to_string(), ip6.to_string());
+            }
+            if let Some(vrf) = &l3.vrf {
+                metadata.insert("vrf".to_string(), vrf.clone());
+            }
+        }
+        if let Some(l2) = iface.l2.as_deref()
+            && let Some(vlan) = l2.access_vlan
+        {
+            metadata.insert("access_vlan".to_string(), vlan.to_string());
+        }
+    }
+    if let Some(iface) = snapshot
+        .device(dst_node)
+        .and_then(|d| d.neutral.interfaces.get(dst_iface))
+        && let Some(l3) = iface.l3.as_deref()
+    {
+        if let Some(ip) = l3.ipv4_addresses.first() {
+            metadata.insert("target_ip".to_string(), ip.to_string());
+        } else if let Some(ip6) = l3.ipv6_addresses.first() {
+            metadata.insert("target_ip".to_string(), ip6.to_string());
+        }
+    }
+}
+
+fn assign_deterministic_layout(nodes: &mut [VisualNode], edges: &[VisualEdge]) {
+    if nodes.is_empty() {
+        return;
+    }
+
+    // Group node indices by architectural tier (0..=5), keeping only populated tiers.
+    let mut by_tier: BTreeMap<u8, Vec<usize>> = BTreeMap::new();
+    for (idx, node) in nodes.iter().enumerate() {
+        by_tier.entry(node.tier).or_default().push(idx);
+    }
+
+    // Build adjacency list of node indices for barycenter crossing minimization.
+    let id_to_idx: BTreeMap<&str, usize> = nodes
+        .iter()
+        .enumerate()
+        .map(|(i, n)| (n.id.as_str(), i))
+        .collect();
+    let mut adj: Vec<Vec<usize>> = vec![Vec::new(); nodes.len()];
+    for edge in edges {
+        if let (Some(&u), Some(&v)) = (
+            id_to_idx.get(edge.source.as_str()),
+            id_to_idx.get(edge.target.as_str()),
+        ) {
+            adj[u].push(v);
+            adj[v].push(u);
+        }
+    }
+
+    let max_per_row = 7_usize;
+    let col_spacing = 240.0_f64;
+    let row_spacing = 152.0_f64;
+    let subrow_spacing = 112.0_f64;
+    let left_margin = 165.0_f64;
+    let top_margin = 96.0_f64;
+
+    // Initial X estimate by index within each tier.
+    let mut tier_order: Vec<Vec<usize>> = by_tier.into_values().collect();
+    let widest_row = tier_order
+        .iter()
+        .map(|r| r.len().min(max_per_row))
+        .max()
+        .unwrap_or(1);
+    #[allow(clippy::cast_precision_loss)]
+    let canvas_center_x = left_margin + ((widest_row.saturating_sub(1) as f64) * col_spacing) / 2.0;
+
+    // Two deterministic barycenter sweeps (top-down, then bottom-up) to reduce edge crossings.
+    let mut x_est = vec![0.0_f64; nodes.len()];
+    for row in &tier_order {
+        for (pos, &idx) in row.iter().enumerate() {
+            #[allow(clippy::cast_precision_loss)]
+            {
+                x_est[idx] = pos as f64;
+            }
+        }
+    }
+    for _pass in 0..2 {
+        for r in 1..tier_order.len() {
+            let prev: BTreeSet<usize> = tier_order[r - 1].iter().copied().collect();
+            tier_order[r].sort_by(|&a, &b| {
+                let ba = barycenter(a, &adj[a], &prev, &x_est);
+                let bb = barycenter(b, &adj[b], &prev, &x_est);
+                ba.total_cmp(&bb)
+                    .then_with(|| nodes[a].id.cmp(&nodes[b].id))
+            });
+            for (pos, &idx) in tier_order[r].iter().enumerate() {
+                #[allow(clippy::cast_precision_loss)]
+                {
+                    x_est[idx] = pos as f64;
+                }
+            }
+        }
+    }
+
+    // Assign final deterministic (x, y) coordinates centered horizontally per tier/sub-row.
+    let mut cur_y = top_margin;
+    for row in &tier_order {
+        for chunk in row.chunks(max_per_row) {
+            #[allow(clippy::cast_precision_loss)]
+            let chunk_width = (chunk.len().saturating_sub(1) as f64) * col_spacing;
+            let start_x = (canvas_center_x - chunk_width / 2.0).max(left_margin);
+            for (pos, &idx) in chunk.iter().enumerate() {
+                #[allow(clippy::cast_precision_loss)]
+                {
+                    nodes[idx].x = start_x + (pos as f64) * col_spacing;
+                    nodes[idx].y = cur_y;
+                }
+            }
+            cur_y += subrow_spacing;
+        }
+        cur_y += row_spacing - subrow_spacing;
+    }
+}
+
+fn barycenter(
+    node: usize,
+    neighbors: &[usize],
+    target_set: &BTreeSet<usize>,
+    x_est: &[f64],
+) -> f64 {
+    let mut sum = 0.0_f64;
+    let mut count = 0_usize;
+    for &nbr in neighbors {
+        if target_set.contains(&nbr) {
+            sum += x_est[nbr];
+            count += 1;
+        }
+    }
+    if count == 0 {
+        x_est[node]
+    } else {
         #[allow(clippy::cast_precision_loss)]
         {
-            node.x = 110.0 + (col as f64) * 185.0;
-            node.y = 85.0 + (row as f64) * 105.0;
+            sum / (count as f64)
         }
     }
 }

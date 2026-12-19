@@ -703,10 +703,33 @@ impl ApplicationService {
             .unknowns(..)
             .map_err(|err| ServerError::Internal(err.to_string()))?;
 
+        let symmetry_json = serde_json::json!({
+            "total_devices": symmetry.total_devices,
+            "total_sites": symmetry.total_sites,
+            "compression_ratio": symmetry.compression_ratio,
+            "cohorts": symmetry.cohorts.iter().map(|c| serde_json::json!({
+                "cohort_id": c.cohort_id,
+                "fingerprint_hex": c.fingerprint_hex,
+                "canonical_site": c.canonical_site,
+                "members": c.members,
+                "device_count_per_site": c.device_count_per_site,
+                "is_snowflake": c.is_snowflake,
+            })).collect::<Vec<_>>(),
+            "snowflakes": symmetry.snowflakes.iter().map(|sf| serde_json::json!({
+                "site": sf.site,
+                "cohort_id": sf.cohort_id,
+                "fingerprint_hex": format!("{:032x}", sf.fingerprint),
+                "nearest_cohort": sf.nearest_cohort,
+                "nearest_canonical_site": sf.nearest_canonical_site,
+                "similarity": sf.similarity,
+                "missing_features": sf.missing_features,
+                "extra_features": sf.extra_features,
+            })).collect::<Vec<_>>(),
+        });
+
         Ok(FleetHealthResponse {
             snapshot_id: snapshot_id.to_string(),
-            symmetry: serde_json::to_value(&symmetry)
-                .map_err(|err| ServerError::Internal(err.to_string()))?,
+            symmetry: symmetry_json,
             resiliency_issues: serde_json::to_value(&resiliency)
                 .map_err(|err| ServerError::Internal(err.to_string()))?,
             control_plane_findings: serde_json::to_value(&cp_sec)

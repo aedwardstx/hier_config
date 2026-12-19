@@ -56,6 +56,7 @@ fn studio_query_round_trips_url_state() {
         tab: Some("topology".to_string()),
         lens: Some("epistemic_trust".to_string()),
         fold: Some(true),
+        expand_cohort: Some("cohort-1".to_string()),
         coi: Some("wan-edge-1".to_string()),
         coi_hops: Some(1),
         ..StudioQuery::default()
@@ -65,8 +66,91 @@ fn studio_query_round_trips_url_state() {
     assert!(encoded.contains("tab=topology"));
     assert!(encoded.contains("lens=epistemic_trust"));
     assert!(encoded.contains("fold=true"));
+    assert!(encoded.contains("expand_cohort=cohort-1"));
     assert!(encoded.contains("coi=wan-edge-1"));
     assert!(encoded.contains("coi_hops=1"));
+}
+
+#[tokio::test]
+async fn ssr_renders_studio_chrome_drawers_health_and_zero_external_cdns() {
+    let app = build_app_router(make_ui_state(false));
+    let topo_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/?snapshot=scenario:bgp_session_mcdc&tab=topology&lens=l3_routing")
+                .body(Body::empty())
+                .expect("req"),
+        )
+        .await
+        .expect("resp");
+    assert_eq!(topo_resp.status(), StatusCode::OK);
+    let html = body_text(topo_resp).await;
+
+    // Interactive studio chrome, drawers, modals, toolbar, and zero external CDNs
+    assert!(html.contains("data-testid=\"theme-toggle\""));
+    assert!(html.contains("data-testid=\"command-palette\""));
+    assert!(html.contains("data-testid=\"dataset-modal\""));
+    assert!(html.contains("data-testid=\"inspector-drawer\""));
+    assert!(html.contains("data-testid=\"canvas-toolbar\""));
+    assert!(html.contains("data-testid=\"protocol-filter-bar\""));
+    assert!(html.contains("id=\"studio-graph-data\""));
+    assert!(
+        !html.contains("<link rel=\"stylesheet\" href=\"http"),
+        "UI must not reference external CDN stylesheets"
+    );
+    assert!(
+        !html.contains("<script src=\"http"),
+        "UI must not reference external CDN scripts"
+    );
+
+    // Health tab renders executive KPI cards & structured symmetry view
+    let health_resp = app
+        .oneshot(
+            Request::builder()
+                .uri("/?snapshot=scenario:bgp_session_mcdc&tab=health")
+                .body(Body::empty())
+                .expect("req"),
+        )
+        .await
+        .expect("resp");
+    assert_eq!(health_resp.status(), StatusCode::OK);
+    let health_html = body_text(health_resp).await;
+    assert!(
+        health_html.contains("data-testid=\"fleet-kpi-grid\""),
+        "expected fleet-kpi-grid; got snippet: {}",
+        health_html
+            .find("<main")
+            .map_or("", |i| &health_html[i..health_html.len().min(i + 800)])
+    );
+    assert!(health_html.contains("Open Folded Canvas"));
+}
+
+#[tokio::test]
+async fn ssr_empty_state_renders_welcome_cleanly() {
+    let root = workspace_root();
+    let empty_registry = Arc::new(SnapshotRegistry::new(
+        Some(root.join("examples")),
+        Some(root.join("testdata/scenarios/native")),
+    ));
+    let app = build_app_router(Arc::new(AppState::new(
+        empty_registry,
+        AuthConfig::default(),
+        false,
+    )));
+    let resp = app
+        .oneshot(
+            Request::builder()
+                .uri("/")
+                .body(Body::empty())
+                .expect("req"),
+        )
+        .await
+        .expect("resp");
+    assert_eq!(resp.status(), StatusCode::OK);
+    let html = body_text(resp).await;
+    assert!(html.contains("Welcome to hier_config Studio"));
+    assert!(html.contains("data-testid=\"dataset-modal\""));
 }
 
 #[tokio::test]

@@ -165,6 +165,13 @@ pub struct VisualNode {
     pub platform: Option<String>,
     /// Derived role tag (e.g., `"router"`, `"switch"`, `"firewall"`, `"cohort"`).
     pub role: String,
+    /// Inferred architectural network tier (`0` = Internet/Cloud, `1` = Border/FW/LB,
+    /// `2` = Spine/Core, `3` = Leaf/Dist/Router, `4` = Access/Switch, `5` = Host/VIP).
+    #[serde(default)]
+    pub tier: u8,
+    /// Human-readable label for the architectural tier lane.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub tier_label: String,
     /// Deterministic X coordinate for SVG / canvas rendering.
     pub x: f64,
     /// Deterministic Y coordinate for SVG / canvas rendering.

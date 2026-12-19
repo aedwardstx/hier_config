@@ -32,6 +32,9 @@ pub struct StudioQuery {
     /// Whether symmetry folding (`×N` + snowflake pop-out) is active.
     #[serde(default)]
     pub fold: Option<bool>,
+    /// Optional cohort ID to pop open when `fold=true`.
+    #[serde(default)]
+    pub expand_cohort: Option<String>,
     /// Optional Cone-of-Influence root device.
     #[serde(default)]
     pub coi: Option<String>,
@@ -105,6 +108,9 @@ impl StudioQuery {
         }
         if let Some(v) = self.fold {
             pairs.push(("fold", v.to_string()));
+        }
+        if let Some(v) = &self.expand_cohort {
+            pairs.push(("expand_cohort", v.clone()));
         }
         if let Some(v) = &self.coi {
             pairs.push(("coi", v.clone()));
