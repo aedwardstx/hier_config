@@ -119,18 +119,29 @@ pub enum GroupBy {
     ArchitecturalLayer,
     /// Group devices by inferred site / pod prefix.
     SitePod,
-    /// Group devices by BGP local AS or primary VRF.
+    /// Group devices by primary BGP Autonomous System Number (`AS 65000`, ..., `No BGP`).
+    BgpAsn,
+    /// Group devices by MLAG / vPC / VSX redundancy domain (`MLAG: ...`, `vPC Domain ...`, `Standalone`).
+    MlagVpc,
+    /// Group devices by connected L2 switching / STP / shared-VLAN broadcast domain.
+    L2Domain,
+    /// Group devices by primary configured VRF (`VRF ...`, `Default / Global VRF`).
+    Vrf,
+    /// Legacy combined BGP AS / VRF grouping (kept for backward compatibility).
     BgpAsVrf,
     /// Group devices by graph connected component (separates islands cleanly).
     ConnectedComponent,
 }
 
 impl GroupBy {
-    /// All four grouping modes in canonical UI order.
-    pub const ALL: [Self; 4] = [
+    /// All canonical grouping modes in UI dropdown order.
+    pub const ALL: [Self; 7] = [
         Self::ArchitecturalLayer,
         Self::SitePod,
-        Self::BgpAsVrf,
+        Self::BgpAsn,
+        Self::MlagVpc,
+        Self::L2Domain,
+        Self::Vrf,
         Self::ConnectedComponent,
     ];
 
@@ -139,6 +150,10 @@ impl GroupBy {
         match self {
             Self::ArchitecturalLayer => "architectural_layer",
             Self::SitePod => "site_pod",
+            Self::BgpAsn => "bgp_asn",
+            Self::MlagVpc => "mlag_vpc",
+            Self::L2Domain => "l2_domain",
+            Self::Vrf => "vrf",
             Self::BgpAsVrf => "bgp_as_vrf",
             Self::ConnectedComponent => "connected_component",
         }
@@ -149,6 +164,10 @@ impl GroupBy {
         match self {
             Self::ArchitecturalLayer => "Architectural Layer",
             Self::SitePod => "Site / Pod",
+            Self::BgpAsn => "BGP AS",
+            Self::MlagVpc => "MLAG / vPC",
+            Self::L2Domain => "L2 Domain",
+            Self::Vrf => "VRF",
             Self::BgpAsVrf => "BGP AS / VRF",
             Self::ConnectedComponent => "Connected Component",
         }
@@ -168,7 +187,11 @@ impl FromStr for GroupBy {
         match s.trim().to_ascii_lowercase().as_str() {
             "" | "layer" | "tier" | "architectural_layer" => Ok(Self::ArchitecturalLayer),
             "site" | "pod" | "site_pod" => Ok(Self::SitePod),
-            "bgp" | "as" | "vrf" | "bgp_as_vrf" => Ok(Self::BgpAsVrf),
+            "bgp" | "as" | "asn" | "bgp_as" | "bgp_asn" => Ok(Self::BgpAsn),
+            "mlag" | "vpc" | "vsx" | "mlag_vpc" => Ok(Self::MlagVpc),
+            "l2" | "vlan" | "stp" | "l2_domain" => Ok(Self::L2Domain),
+            "vrf" => Ok(Self::Vrf),
+            "bgp_as_vrf" => Ok(Self::BgpAsVrf),
             "component" | "island" | "connected_component" => Ok(Self::ConnectedComponent),
             other => Err(VizError::UnknownGroupBy(other.to_string())),
         }

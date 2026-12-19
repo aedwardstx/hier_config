@@ -478,3 +478,174 @@ fn large_1200_device_node_regex_and_expand_all_fast_layout_under_2s() {
         "1,200-device expand_all graph took too long: {full_elapsed:?}"
     );
 }
+
+fn build_grouping_test_network() -> Network {
+    let eos_mlag_1 = concat!(
+        "hostname ar-l2leaf5-01\n",
+        "vlan 10,20\n",
+        "interface Port-Channel1000\n",
+        "  switchport mode trunk\n",
+        "mlag configuration\n",
+        "  domain-id AR_L2LEAF5\n",
+        "  local-interface Vlan4094\n",
+        "  peer-address 10.255.0.2\n",
+        "  peer-link Port-Channel1000\n",
+        "router bgp 65000\n",
+    );
+    let eos_mlag_2 = concat!(
+        "hostname ar-l2leaf5-02\n",
+        "vlan 10,20\n",
+        "interface Port-Channel1000\n",
+        "  switchport mode trunk\n",
+        "mlag configuration\n",
+        "  domain-id AR_L2LEAF5\n",
+        "  local-interface Vlan4094\n",
+        "  peer-address 10.255.0.1\n",
+        "  peer-link Port-Channel1000\n",
+        "router bgp 65000\n",
+    );
+    let nxos_vpc_1 = concat!(
+        "hostname nx-agg-01\n",
+        "vrf context PROD\n",
+        "vlan 30\n",
+        "vpc domain 10\n",
+        "  peer-keepalive destination 10.254.0.2 source 10.254.0.1\n",
+        "interface port-channel100\n",
+        "  switchport mode trunk\n",
+        "  vpc peer-link\n",
+        "router bgp 65001\n",
+    );
+    let nxos_vpc_2 = concat!(
+        "hostname nx-agg-02\n",
+        "vrf context PROD\n",
+        "vlan 30\n",
+        "vpc domain 10\n",
+        "  peer-keepalive destination 10.254.0.1 source 10.254.0.2\n",
+        "interface port-channel100\n",
+        "  switchport mode trunk\n",
+        "  vpc peer-link\n",
+        "router bgp 65001\n",
+    );
+    let l3_only = concat!(
+        "hostname core-rtr-01\n",
+        "vrf definition CORP\n",
+        "interface GigabitEthernet0/0\n",
+        "  ip address 10.0.0.1 255.255.255.252\n",
+    );
+
+    Network::from_typed_configs([
+        (
+            "ar-l2leaf5-01",
+            (Platform::AristaEos, eos_mlag_1.to_string()),
+        ),
+        (
+            "ar-l2leaf5-02",
+            (Platform::AristaEos, eos_mlag_2.to_string()),
+        ),
+        ("nx-agg-01", (Platform::CiscoNxos, nxos_vpc_1.to_string())),
+        ("nx-agg-02", (Platform::CiscoNxos, nxos_vpc_2.to_string())),
+        ("core-rtr-01", (Platform::CiscoIos, l3_only.to_string())),
+    ])
+}
+
+fn lane_labels(graph: &hier_config_viz::VisualGraph) -> std::collections::BTreeMap<&str, &str> {
+    graph
+        .nodes
+        .iter()
+        .map(|n| (n.id.as_str(), n.tier_label.as_str()))
+        .collect()
+}
+
+#[test]
+fn group_by_bgp_asn_and_vrf_assign_expected_lanes() {
+    let net = build_grouping_test_network();
+
+    let g_bgp = build_visual_graph(
+        &net,
+        &GraphOptions {
+            group_by: GroupBy::BgpAsn,
+            ..GraphOptions::default()
+        },
+    )
+    .expect("bgp_asn graph");
+    assert_eq!(g_bgp.group_by, GroupBy::BgpAsn);
+    let bgp = lane_labels(&g_bgp);
+    assert_eq!(bgp["ar-l2leaf5-01"], "AS 65000");
+    assert_eq!(bgp["ar-l2leaf5-02"], "AS 65000");
+    assert_eq!(bgp["nx-agg-01"], "AS 65001");
+    assert_eq!(bgp["nx-agg-02"], "AS 65001");
+    assert_eq!(bgp["core-rtr-01"], "No BGP");
+    let tier_of = |id: &str| g_bgp.nodes.iter().find(|n| n.id == id).expect("node").tier;
+    assert!(tier_of("ar-l2leaf5-01") < tier_of("nx-agg-01"));
+    assert!(tier_of("nx-agg-01") < tier_of("core-rtr-01"));
+
+    let g_vrf = build_visual_graph(
+        &net,
+        &GraphOptions {
+            group_by: GroupBy::Vrf,
+            ..GraphOptions::default()
+        },
+    )
+    .expect("vrf graph");
+    assert_eq!(g_vrf.group_by, GroupBy::Vrf);
+    let vrf = lane_labels(&g_vrf);
+    assert_eq!(vrf["core-rtr-01"], "VRF CORP");
+    assert_eq!(vrf["nx-agg-01"], "VRF PROD");
+    assert_eq!(vrf["nx-agg-02"], "VRF PROD");
+    assert_eq!(vrf["ar-l2leaf5-01"], "Default / Global VRF");
+    assert_eq!(vrf["ar-l2leaf5-02"], "Default / Global VRF");
+}
+
+#[test]
+fn group_by_mlag_vpc_and_l2_domain_assign_expected_lanes() {
+    let net = build_grouping_test_network();
+
+    let g_mlag = build_visual_graph(
+        &net,
+        &GraphOptions {
+            group_by: GroupBy::MlagVpc,
+            ..GraphOptions::default()
+        },
+    )
+    .expect("mlag_vpc graph");
+    assert_eq!(g_mlag.group_by, GroupBy::MlagVpc);
+    let mlag = lane_labels(&g_mlag);
+    assert_eq!(mlag["ar-l2leaf5-01"], "MLAG: AR_L2LEAF5");
+    assert_eq!(mlag["ar-l2leaf5-02"], "MLAG: AR_L2LEAF5");
+    assert_eq!(mlag["nx-agg-01"], "vPC Domain 10");
+    assert_eq!(mlag["nx-agg-02"], "vPC Domain 10");
+    assert_eq!(mlag["core-rtr-01"], "Standalone");
+
+    let g_l2 = build_visual_graph(
+        &net,
+        &GraphOptions {
+            group_by: GroupBy::L2Domain,
+            ..GraphOptions::default()
+        },
+    )
+    .expect("l2_domain graph");
+    assert_eq!(g_l2.group_by, GroupBy::L2Domain);
+    let l2 = lane_labels(&g_l2);
+    assert_eq!(l2["ar-l2leaf5-01"], "L2 Domain 1 (VLANs 10, 20)");
+    assert_eq!(l2["ar-l2leaf5-02"], "L2 Domain 1 (VLANs 10, 20)");
+    assert_eq!(l2["nx-agg-01"], "L2 Domain 2 (VLAN 30)");
+    assert_eq!(l2["nx-agg-02"], "L2 Domain 2 (VLAN 30)");
+    assert_eq!(l2["core-rtr-01"], "L3-Only / No L2");
+}
+
+#[test]
+fn group_by_slugs_and_legacy_alias_round_trip() {
+    for (slug, expected) in [
+        ("architectural_layer", GroupBy::ArchitecturalLayer),
+        ("site_pod", GroupBy::SitePod),
+        ("bgp_asn", GroupBy::BgpAsn),
+        ("mlag_vpc", GroupBy::MlagVpc),
+        ("l2_domain", GroupBy::L2Domain),
+        ("vrf", GroupBy::Vrf),
+        ("bgp_as_vrf", GroupBy::BgpAsVrf),
+        ("connected_component", GroupBy::ConnectedComponent),
+    ] {
+        assert_eq!(slug.parse::<GroupBy>().expect("parse group_by"), expected);
+        assert_eq!(expected.as_str(), slug);
+    }
+}
