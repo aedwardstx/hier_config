@@ -10,7 +10,6 @@ from __future__ import annotations
 import argparse
 import json
 import pathlib
-import shutil
 import statistics
 import sys
 import tempfile
@@ -20,11 +19,13 @@ from typing import TYPE_CHECKING
 
 from scripts.bench_heavy_policy_gen import (
     branch_lan_prefix,
+    eos_routed_eth,
     generate_branches,
     generate_dc_leaves,
     generate_heavy_policy_snapshot,
     generate_wan_edges,
     p2p_octets,
+    reset_configs_dir,
     write_cfg,
 )
 
@@ -97,19 +98,16 @@ def _generate_spines(
         for count, p2p_base, asn_base, ospf_v6_last in tiers:
             for dev_idx in range(spine_idx, count + 1, n_spines):
                 octet_b, octet_c = p2p_octets(p2p_base, dev_idx)
-                lines.extend(
-                    (
-                        f"interface Ethernet{eth_idx}",
-                        "  no switchport",
-                        f"  ip address 10.{octet_b}.{octet_c}.1/30",
-                        f"  ipv6 address 2001:db8:{octet_b:x}:{octet_c:x}::1/64",
-                        *(
-                            ["  ipv6 ospf 1 area 0.0.0.0"]
-                            if ospf_v6_last and dev_idx == count
-                            else []
-                        ),
-                        "  no shutdown",
+                extra = (
+                    f"  ipv6 address 2001:db8:{octet_b:x}:{octet_c:x}::1/64",
+                    *(
+                        ("  ipv6 ospf 1 area 0.0.0.0",)
+                        if ospf_v6_last and dev_idx == count
+                        else ()
                     ),
+                )
+                lines.extend(
+                    eos_routed_eth(eth_idx, f"10.{octet_b}.{octet_c}.1/30", *extra)
                 )
                 ospf_nets.append(f"10.{octet_b}.{octet_c}.0/30")
                 bgp_nbrs.append(
@@ -120,13 +118,11 @@ def _generate_spines(
         prev_spine = n_spines if spine_idx == 1 else spine_idx - 1
         for offset, (sub, host) in enumerate(((spine_idx, 1), (prev_spine, 2))):
             lines.extend(
-                (
-                    f"interface Ethernet{eth_idx + offset}",
-                    "  no switchport",
-                    f"  ip address 10.250.{sub}.{host}/30",
+                eos_routed_eth(
+                    eth_idx + offset,
+                    f"10.250.{sub}.{host}/30",
                     f"  ipv6 address 2001:db8:fa:{sub:x}::{host}/64",
                     "  ipv6 ospf 1 area 0.0.0.0",
-                    "  no shutdown",
                 ),
             )
         ospf_nets.extend((f"10.250.{spine_idx}.0/30", f"10.250.{prev_spine}.0/30"))
@@ -156,10 +152,7 @@ def _generate_spines(
 def _write_delta_snapshot(out_dir: pathlib.Path, n_branches: int) -> pathlib.Path:
     """Create a multi-device delta (up to 10 branches) for realistic what-if ``fork`` diffs."""
     delta_dir = out_dir.with_name(f"{out_dir.name}_delta")
-    if delta_dir.exists():
-        shutil.rmtree(delta_dir)
-    delta_cfgs = delta_dir / "configs"
-    delta_cfgs.mkdir(parents=True)
+    delta_cfgs = reset_configs_dir(delta_dir)
     for br_idx in range(max(1, n_branches - 9), n_branches + 1):
         br_name = f"branch-{br_idx:04d}.cfg"
         original = (out_dir / "configs" / br_name).read_text(encoding="utf-8")
@@ -177,10 +170,7 @@ def generate_diverse_snapshot(
     devices: int = 500,
 ) -> dict[str, object]:
     """Generate a parameterized N-device 4-vendor multi-protocol snapshot."""
-    if out_dir.exists():
-        shutil.rmtree(out_dir)
-    configs_dir = out_dir / "configs"
-    configs_dir.mkdir(parents=True)
+    configs_dir = reset_configs_dir(out_dir)
 
     n_spines, n_leaves, n_branches, n_edges = _scale_counts(devices)
     totals = [

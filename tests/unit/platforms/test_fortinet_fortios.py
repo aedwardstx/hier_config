@@ -1,3 +1,5 @@
+import pytest
+
 from hier_config import HConfig, Platform, WorkflowRemediation, get_hconfig_fast_load
 from hier_config.child import HConfigChild
 
@@ -10,30 +12,18 @@ def _remediation(running: str, intended: str) -> tuple[str, ...]:
     return workflow.remediation_config.dump_simple()
 
 
-def test_negation_swaps_set_and_unset() -> None:
-    """FortiOS toggles between `set` and `unset` when negating."""
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    (
+        ("unset description", "set description"),
+        ('set description "Port 1"', "unset description"),
+        ("set", "set"),
+    ),
+)
+def test_negation(raw: str, expected: str) -> None:
+    """FortiOS toggles `set`/`unset`, drops values on `unset`, and keeps bare `set` (#225)."""
     config = HConfig.from_text(Platform.FORTINET_FORTIOS)
-
-    assert HConfigChild(config, "unset description").negate().text == "set description"
-
-
-def test_negation_drops_parameters_intentionally() -> None:
-    """FortiOS negation resets an attribute to its default via `unset <attribute>`.
-
-    The value is never part of the unset command, so parameters after the
-    attribute name must be dropped (#225).
-    """
-    config = HConfig.from_text(Platform.FORTINET_FORTIOS)
-    child = HConfigChild(config, 'set description "Port 1"')
-
-    assert child.negate().text == "unset description"
-
-
-def test_negation_of_bare_set_is_unchanged() -> None:
-    """A bare `set` command has no attribute to negate (#225)."""
-    config = HConfig.from_text(Platform.FORTINET_FORTIOS)
-
-    assert HConfigChild(config, "set").negate().text == "set"
+    assert HConfigChild(config, raw).negate().text == expected
 
 
 def test_same_attribute_is_replaced_not_negated() -> None:

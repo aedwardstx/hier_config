@@ -5,20 +5,22 @@ from ipaddress import IPv4Address, IPv4Interface
 
 import pytest
 
-from hier_config import HConfig, Platform, get_hconfig_view
+from hier_config import Platform
 from hier_config.platforms.hp_procurve.view import ConfigViewInterfaceHPProcurve
 from hier_config.platforms.models import InterfaceDuplex, StackMember
 from hier_config.platforms.view_base import HConfigViewBase
 
+from ._helpers import make_iface_view, make_view
+
 
 def _view(text: str = "") -> HConfigViewBase:
-    return get_hconfig_view(HConfig.from_text(Platform.HP_PROCURVE, text))
+    return make_view(Platform.HP_PROCURVE, text)
 
 
 def _iface_view(text: str, name: str = "1/1") -> ConfigViewInterfaceHPProcurve:
-    iv = _view(text).interface_view_by_name(name)
-    assert isinstance(iv, ConfigViewInterfaceHPProcurve)
-    return iv
+    return make_iface_view(
+        Platform.HP_PROCURVE, ConfigViewInterfaceHPProcurve, text, name
+    )
 
 
 _IFACE_CASES: tuple[

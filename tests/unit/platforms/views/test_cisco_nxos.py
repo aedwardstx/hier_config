@@ -5,37 +5,27 @@ from ipaddress import IPv4Address, IPv4Interface
 
 import pytest
 
-from hier_config import (
-    HConfig,
-    InterfaceBundleViewMixin,
-    InterfaceNACViewMixin,
-    InterfacePhysicalViewMixin,
-    InterfaceVlanViewMixin,
-    Platform,
-    get_hconfig_view,
-)
+from hier_config import Platform
 from hier_config.platforms.cisco_nxos.view import ConfigViewInterfaceCiscoNXOS
 from hier_config.platforms.models import InterfaceDot1qMode, Vlan
 from hier_config.platforms.view_base import HConfigViewBase
 
+from ._helpers import assert_bundle_vlan_only, make_iface_view, make_view
+
 
 def _view(text: str = "") -> HConfigViewBase:
-    return get_hconfig_view(HConfig.from_text(Platform.CISCO_NXOS, text))
+    return make_view(Platform.CISCO_NXOS, text)
 
 
 def _iface_view(text: str, name: str = "Ethernet1/1") -> ConfigViewInterfaceCiscoNXOS:
-    iv = _view(text).interface_view_by_name(name)
-    assert isinstance(iv, ConfigViewInterfaceCiscoNXOS)
-    return iv
+    return make_iface_view(
+        Platform.CISCO_NXOS, ConfigViewInterfaceCiscoNXOS, text, name
+    )
 
 
 def test_capabilities() -> None:
     """NX-OS interface views support bundles and VLANs but not NAC or physical."""
-    iv = _iface_view("interface Ethernet1/1")
-    assert isinstance(iv, InterfaceBundleViewMixin)
-    assert isinstance(iv, InterfaceVlanViewMixin)
-    assert not isinstance(iv, InterfaceNACViewMixin)
-    assert not isinstance(iv, InterfacePhysicalViewMixin)
+    assert_bundle_vlan_only(_iface_view("interface Ethernet1/1"))
 
 
 _IFACE_CASES: tuple[
