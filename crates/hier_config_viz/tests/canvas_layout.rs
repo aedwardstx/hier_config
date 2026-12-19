@@ -1,0 +1,345 @@
+//! Unit and integration tests covering all 4 phases of the topology canvas
+//! organization, de-cluttering, and layer transparency plan.
+
+use std::fmt::Write as _;
+
+use hier_config_core::Platform;
+use hier_config_questions::Network;
+use hier_config_viz::export::{
+    NODE_HALF_H, NODE_HALF_W, compute_edge_routes, segment_intersects_box,
+};
+use hier_config_viz::{EdgeStatus, GraphOptions, GroupBy, Lens, NodeKind, build_visual_graph};
+
+#[test]
+fn mgmt_filter_excludes_mgmt_edges_and_pure_oob_by_default_and_restores_when_enabled() {
+    let mgmt_sw = concat!(
+        "hostname ar-l3-mgmt-01\n",
+        "interface Management1\n",
+        "  ip address 192.168.100.1 255.255.255.0\n",
+    );
+    let leaf1 = concat!(
+        "hostname ar-prod-shrd-lf-01\n",
+        "interface Management1\n",
+        "  ip address 192.168.100.11 255.255.255.0\n",
+        "interface Ethernet1\n",
+        "  ip address 10.10.0.1 255.255.255.252\n",
+        "router bgp 65100\n",
+        "  bgp router-id 10.255.0.1\n",
+        "  neighbor 10.10.0.2 remote-as 65101\n",
+    );
+    let leaf2 = concat!(
+        "hostname ar-prod-shrd-lf-02\n",
+        "interface Management1\n",
+        "  ip address 192.168.100.12 255.255.255.0\n",
+        "interface Ethernet1\n",
+        "  ip address 10.10.0.2 255.255.255.252\n",
+        "router bgp 65101\n",
+        "  bgp router-id 10.255.0.2\n",
+        "  neighbor 10.10.0.1 remote-as 65100\n",
+    );
+
+    let net = Network::from_typed_configs([
+        ("ar-l3-mgmt-01", (Platform::CiscoIos, mgmt_sw.to_string())),
+        (
+            "ar-prod-shrd-lf-01",
+            (Platform::CiscoIos, leaf1.to_string()),
+        ),
+        (
+            "ar-prod-shrd-lf-02",
+            (Platform::CiscoIos, leaf2.to_string()),
+        ),
+    ]);
+
+    // Default: include_mgmt == false
+    let g_default = build_visual_graph(&net, &GraphOptions::default()).expect("default graph");
+    assert!(!g_default.include_mgmt);
+    assert!(
+        g_default.stats.hidden_mgmt_edges > 0,
+        "expected hidden_mgmt_edges > 0, got {:?}",
+        g_default.stats
+    );
+    assert!(
+        !g_default.nodes.iter().any(|n| n.id == "ar-l3-mgmt-01"),
+        "pure-OOB device ar-l3-mgmt-01 should be hidden when include_mgmt == false"
+    );
+    assert!(
+        g_default
+            .edges
+            .iter()
+            .all(|e| e.metadata.get("plane").map(String::as_str) != Some("mgmt")),
+        "no mgmt-plane edges should remain when include_mgmt == false"
+    );
+
+    // Restored: include_mgmt == true
+    let g_mgmt = build_visual_graph(
+        &net,
+        &GraphOptions {
+            include_mgmt: true,
+            ..GraphOptions::default()
+        },
+    )
+    .expect("mgmt graph");
+    assert!(g_mgmt.include_mgmt);
+    assert_eq!(g_mgmt.stats.hidden_mgmt_edges, 0);
+    let oob_node = g_mgmt
+        .nodes
+        .iter()
+        .find(|n| n.id == "ar-l3-mgmt-01")
+        .expect("ar-l3-mgmt-01 restored");
+    assert_eq!(oob_node.tier, 6, "OOB device must land in Tier 6");
+    assert!(
+        g_mgmt
+            .edges
+            .iter()
+            .any(|e| e.metadata.get("plane").map(String::as_str) == Some("mgmt")),
+        "mgmt-plane edges should be restored when include_mgmt == true"
+    );
+}
+
+#[test]
+fn eighteen_parallel_svis_collapse_into_one_bundled_edge_preserving_worst_status() {
+    let mut sw1 = String::from("hostname ar-prod-shrd-lf-01\n");
+    let mut sw2 = String::from("hostname ar-prod-shrd-lf-02\n");
+    for i in 1..=18_u16 {
+        let vlan = 1000 + i;
+        let _ = writeln!(
+            sw1,
+            "interface Vlan{vlan}\n  ip address 10.50.{i}.1 255.255.255.252"
+        );
+        let _ = writeln!(
+            sw2,
+            "interface Vlan{vlan}\n  ip address 10.50.{i}.2 255.255.255.252"
+        );
+        if i == 12 {
+            // Make one SVI MTU-mismatched so the bundle must propagate Degraded!
+            sw1.push_str("  mtu 9000\n");
+            sw2.push_str("  mtu 1500\n");
+        }
+    }
+
+    let net = Network::from_typed_configs([
+        ("ar-prod-shrd-lf-01", (Platform::CiscoIos, sw1)),
+        ("ar-prod-shrd-lf-02", (Platform::CiscoIos, sw2)),
+    ]);
+
+    let graph = build_visual_graph(&net, &GraphOptions::default()).expect("bundled graph");
+    let l3_edges: Vec<_> = graph.edges.iter().filter(|e| e.protocol == "l3").collect();
+    assert_eq!(
+        l3_edges.len(),
+        1,
+        "18 parallel SVI links should bundle into 1 VisualEdge, got {}",
+        l3_edges.len()
+    );
+    let bundle = l3_edges[0];
+    assert_eq!(bundle.bundle_count, 18);
+    assert_eq!(bundle.bundled_items.len(), 18);
+    assert_eq!(
+        bundle.status,
+        EdgeStatus::Degraded,
+        "worst member status (Degraded from MTU mismatch) must propagate to bundle"
+    );
+    assert!(
+        bundle.label.contains("18×"),
+        "bundle label should show multiplicity: {}",
+        bundle.label
+    );
+}
+
+#[test]
+fn ten_switch_shared_vlan_subnet_produces_one_shared_segment_node_and_ten_spokes() {
+    let mut configs = Vec::new();
+    for i in 1..=10_u8 {
+        let name = format!("ar-prod-shrd-lf-{i:02}");
+        let cfg = format!(
+            "hostname {name}\ninterface Vlan1000\n  ip address 10.20.0.{i} 255.255.255.0\n"
+        );
+        configs.push((name, (Platform::CiscoIos, cfg)));
+    }
+    let net = Network::from_typed_configs(configs);
+    let graph = build_visual_graph(&net, &GraphOptions::default()).expect("shared segment graph");
+
+    let seg_nodes: Vec<_> = graph
+        .nodes
+        .iter()
+        .filter(|n| n.kind == NodeKind::SharedSegment)
+        .collect();
+    assert_eq!(
+        seg_nodes.len(),
+        1,
+        "expected exactly 1 SharedSegment node for 10-switch Vlan1000, got {} (nodes={}, edges={}, edge_sample={:?})",
+        seg_nodes.len(),
+        graph.nodes.len(),
+        graph.edges.len(),
+        graph.edges.first()
+    );
+    assert_eq!(
+        graph.edges.len(),
+        10,
+        "expected 10 spoke edges instead of 45 pairwise clique chords, got {}",
+        graph.edges.len()
+    );
+    assert!(
+        seg_nodes[0].label.contains("10.20.0.0/24") && seg_nodes[0].label.contains("(10)"),
+        "SharedSegment label should identify subnet and participant count: {}",
+        seg_nodes[0].label
+    );
+    let svg = graph.to_svg();
+    assert!(svg.contains("viz-node-segment"));
+}
+
+#[test]
+fn zero_edge_segments_intersect_non_incident_node_bounding_boxes_on_multi_row_tiers() {
+    // 2 core routers + 12 leaf routers (forcing multi-row sub-ranks in Tier 3)
+    // with cross-tier and same-row non-adjacent edges.
+    let mut configs = Vec::new();
+    let mut core1 = String::from("hostname core-sp-01\n");
+    let mut core2 = String::from("hostname core-sp-02\n");
+    for i in 1..=12_u8 {
+        let leaf_name = format!("ar-prod-shrd-lf-{i:02}");
+        let mut leaf_cfg = format!(
+            "hostname {leaf_name}\ninterface GigabitEthernet0/0\n  ip address 10.1.{i}.2 255.255.255.252\ninterface GigabitEthernet0/1\n  ip address 10.2.{i}.2 255.255.255.252\n"
+        );
+        let _ = writeln!(
+            core1,
+            "interface GigabitEthernet0/{i}\n  ip address 10.1.{i}.1 255.255.255.252"
+        );
+        let _ = writeln!(
+            core2,
+            "interface GigabitEthernet0/{i}\n  ip address 10.2.{i}.1 255.255.255.252"
+        );
+        // Add a non-adjacent same-tier link between lf-01 and lf-05
+        if i == 1 {
+            leaf_cfg
+                .push_str("interface GigabitEthernet0/9\n  ip address 10.99.0.1 255.255.255.252\n");
+        } else if i == 5 {
+            leaf_cfg
+                .push_str("interface GigabitEthernet0/9\n  ip address 10.99.0.2 255.255.255.252\n");
+        }
+        configs.push((leaf_name, (Platform::CiscoIos, leaf_cfg)));
+    }
+    configs.push(("core-sp-01".to_string(), (Platform::CiscoIos, core1)));
+    configs.push(("core-sp-02".to_string(), (Platform::CiscoIos, core2)));
+
+    let net = Network::from_typed_configs(configs);
+    let graph = build_visual_graph(
+        &net,
+        &GraphOptions {
+            lens: Lens::L1Interfaces,
+            ..GraphOptions::default()
+        },
+    )
+    .expect("multi-row graph");
+
+    let routes = compute_edge_routes(&graph.nodes, &graph.edges);
+    assert!(
+        routes.len() >= 25,
+        "expected >= 25 routed multi-row edges, got {}",
+        routes.len()
+    );
+    assert_eq!(routes.len(), graph.edges.len());
+
+    for route in &routes {
+        for seg in route.points.windows(2) {
+            for node in &graph.nodes {
+                if node.id == route.source || node.id == route.target {
+                    continue;
+                }
+                let hit = segment_intersects_box(
+                    seg[0],
+                    seg[1],
+                    node.x - NODE_HALF_W,
+                    node.y - NODE_HALF_H,
+                    node.x + NODE_HALF_W,
+                    node.y + NODE_HALF_H,
+                );
+                assert!(
+                    !hit,
+                    "edge {} ({} -> {}) segment {:?}..{:?} intersected non-incident node {} at ({}, {})",
+                    route.id, route.source, route.target, seg[0], seg[1], node.id, node.x, node.y
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn every_node_populates_tier_reason_and_group_by_modes_reorganize_lanes() {
+    let isp = concat!(
+        "hostname ar-isp-an25-c85-1\n",
+        "interface GigabitEthernet0/0\n",
+        "  ip address 10.0.0.1 255.255.255.252\n",
+        "router bgp 65001\n",
+        "  neighbor 10.0.0.2 remote-as 65002\n",
+    );
+    let leaf1 = concat!(
+        "hostname ar-prod-shrd-lf-01\n",
+        "interface GigabitEthernet0/0\n",
+        "  ip address 10.0.0.2 255.255.255.252\n",
+        "router bgp 65002\n",
+        "  neighbor 10.0.0.1 remote-as 65001\n",
+    );
+    let leaf2 = concat!(
+        "hostname ar-prod-shrd-lf-02\n",
+        "interface GigabitEthernet0/1\n",
+        "  ip address 10.0.1.1 255.255.255.252\n",
+        "router bgp 65002\n",
+    );
+    let net = Network::from_typed_configs([
+        ("ar-isp-an25-c85-1", (Platform::CiscoIos, isp.to_string())),
+        (
+            "ar-prod-shrd-lf-01",
+            (Platform::CiscoIos, leaf1.to_string()),
+        ),
+        (
+            "ar-prod-shrd-lf-02",
+            (Platform::CiscoIos, leaf2.to_string()),
+        ),
+    ]);
+
+    let g_arch = build_visual_graph(&net, &GraphOptions::default()).expect("arch graph");
+    for node in &g_arch.nodes {
+        assert!(
+            !node.tier_reason.trim().is_empty(),
+            "node {} must have a non-empty tier_reason",
+            node.id
+        );
+    }
+    let isp_node = g_arch
+        .nodes
+        .iter()
+        .find(|n| n.id == "ar-isp-an25-c85-1")
+        .expect("isp node");
+    assert_eq!(
+        isp_node.tier, 1,
+        "internal WAN/ISP edge router ar-isp-an25-c85-1 should be Tier 1 WAN/Security Border, not Tier 0"
+    );
+    assert!(
+        g_arch
+            .groups
+            .iter()
+            .any(|g| g.kind == "pod" && g.member_ids.len() == 2),
+        "expected dashed Pod Group Frame for prod-shrd pair: {:?}",
+        g_arch.groups
+    );
+
+    let svg = g_arch.to_svg();
+    assert!(svg.contains("viz-tier-info"));
+    assert!(svg.contains("viz-pod-frame"));
+
+    for gb in [
+        GroupBy::SitePod,
+        GroupBy::BgpAsVrf,
+        GroupBy::ConnectedComponent,
+    ] {
+        let g = build_visual_graph(
+            &net,
+            &GraphOptions {
+                group_by: gb,
+                ..GraphOptions::default()
+            },
+        )
+        .expect("group_by graph");
+        assert_eq!(g.group_by, gb);
+        assert!(g.nodes.iter().all(|n| !n.tier_label.is_empty()));
+    }
+}

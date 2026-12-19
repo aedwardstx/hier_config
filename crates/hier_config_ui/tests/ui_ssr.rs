@@ -461,6 +461,53 @@ async fn ssr_renders_diagnostics_pill_and_drawer_only_when_enabled() {
 }
 
 #[tokio::test]
+async fn ssr_topology_canvas_group_by_mgmt_chip_tier_info_bundles_and_spotlight_suppression() {
+    let app = make_ui_app(false, true);
+    let html = get_ok(
+        &app,
+        "/?snapshot=scenario:bgp_session_mcdc&tab=topology&lens=l3_routing",
+    )
+    .await;
+
+    assert_contains_all(
+        &html,
+        &[
+            // Phase 1: Group By selector + swimlane ⓘ info badges + Device Inspector Layer Placement
+            "data-testid=\"group-by-select\"",
+            "Group: Architectural Layer",
+            "Group: Site / Pod",
+            "Group: BGP AS / VRF",
+            "Group: Connected Component",
+            "class=\"viz-tier-info\"",
+            "data-tier-info=\"",
+            "Layer Placement",
+            // Phase 2: Mgmt / OOB toggle chip + bundled-link table in Edge Inspector
+            "data-testid=\"mgmt-filter-chip\"",
+            "Mgmt / OOB (",
+            "bundled-links-table",
+            "Bundled Links",
+            // Phase 4: Semantic-zoom labels toggle + true spotlight background-label suppression + fitCanvas
+            "data-testid=\"labels-toggle\"",
+            "is-zoom-declutter",
+            ".viz-svg.is-spotlight .viz-edge .viz-edge-path { opacity: 0.06; }",
+            ".viz-svg.is-spotlight .viz-edge .viz-edge-pill, .viz-svg.is-spotlight .viz-edge .viz-edge-label, .viz-svg.is-spotlight .viz-edge .viz-iface-badge { opacity: 0; pointer-events: none; }",
+            "fitCanvas();",
+        ],
+    );
+
+    // Verify Group By query switching & include_mgmt=true query plumbing via SSR
+    let pod_html = get_ok(
+        &app,
+        "/?snapshot=scenario:bgp_session_mcdc&tab=topology&lens=l3_routing&group_by=site_pod&include_mgmt=true",
+    )
+    .await;
+    assert_contains_all(
+        &pod_html,
+        &["value=\"site_pod\" selected", "include_mgmt=false", "POD:"],
+    );
+}
+
+#[tokio::test]
 #[allow(clippy::too_many_lines)]
 async fn ssr_large_1500_device_repo_every_tab_responds_sub_second_with_bounded_html() {
     let repo_dir = std::env::temp_dir().join(format!(

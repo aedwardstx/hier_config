@@ -13,9 +13,9 @@ use hier_config_questions::{
 use hier_config_topology::{NetworkSnapshot, SynthesizedTopology};
 
 use crate::model::{
-    EdgeStatus, GraphOptions, LARGE_FLEET_FOLD_THRESHOLD, LazyDeviceSummary, Lens,
-    MAX_AUTO_FOLD_EDGES, MAX_AUTO_FOLD_NODES, NodeKind, VisualEdge, VisualGraph, VisualGraphStats,
-    VisualGroup, VisualNode, VizError,
+    BundledLinkSummary, EdgeStatus, GraphOptions, GroupBy, LARGE_FLEET_FOLD_THRESHOLD,
+    LazyDeviceSummary, Lens, MAX_AUTO_FOLD_EDGES, MAX_AUTO_FOLD_NODES, NodeKind, VisualEdge,
+    VisualGraph, VisualGraphStats, VisualGroup, VisualNode, VizError,
 };
 
 const BARYCENTER_TIER_LIMIT: usize = 60;
@@ -23,25 +23,24 @@ const MAX_COHORT_SAMPLE_MEMBERS: usize = 40;
 
 type CohortKey = (String, String, String);
 
-const TIER_PATTERNS: &[(&[&str], u8)] = &[
-    (&["inet", "isp", "cloud", "aws", "azure", "gcp", "ext-"], 0),
-    (
-        &[
-            "fw", "asa", "pan", "fgt", "forti", "srx", "border", "wan-edge", "edge", "dmz", "lb",
-            "f5", "haproxy",
-        ],
-        1,
-    ),
-    (&["spine", "core", "backbone", "hub", "-rr"], 2),
-    (&["access", "sw", "campus", "closet"], 4),
+const BORDER_PATTERNS: &[&str] = &[
+    "fw", "asa", "pan", "fgt", "forti", "srx", "border", "wan-edge", "wan", "edge", "dmz", "lb",
+    "f5", "haproxy",
 ];
+const CORE_PATTERNS: &[&str] = &["spine", "core", "backbone", "hub", "-rr"];
+const ACCESS_PATTERNS: &[&str] = &["access", "sw", "campus", "closet"];
+const EXTERNAL_PATTERNS: &[&str] = &["inet", "cloud", "aws", "azure", "gcp", "ext-"];
+const OOB_PATTERNS: &[&str] = &["oob", "l3-mgmt", "-mgmt-", "mgmt-sw", "console", "opengear"];
 
+#[allow(clippy::too_many_arguments)]
 fn make_node(
     id: String,
     label: String,
     kind: NodeKind,
     role: impl Into<String>,
     tier: u8,
+    tier_reason: impl Into<String>,
+    site_pod: Option<String>,
     epistemic_verdict: impl Into<String>,
     metadata: BTreeMap<String, String>,
 ) -> VisualNode {
@@ -53,6 +52,8 @@ fn make_node(
         role: role.into(),
         tier,
         tier_label: tier_label_for(tier).to_string(),
+        tier_reason: tier_reason.into(),
+        site_pod,
         x: 0.0,
         y: 0.0,
         epistemic_verdict: epistemic_verdict.into(),
@@ -72,6 +73,8 @@ fn make_cohort_node(
     platform: Option<String>,
     role: impl Into<String>,
     tier: u8,
+    tier_reason: impl Into<String>,
+    site_pod: Option<String>,
     unknown_count: usize,
     verdict: Option<&str>,
     folded_count: usize,
@@ -89,6 +92,8 @@ fn make_cohort_node(
         NodeKind::FoldedCohort,
         role,
         tier,
+        tier_reason,
+        site_pod,
         verdict_s,
         metadata,
     );
@@ -122,6 +127,8 @@ fn make_edge(
         protocol: protocol.to_string(),
         status,
         bidirectional,
+        bundle_count: 1,
+        bundled_items: Vec::new(),
         metadata,
     }
 }
@@ -163,6 +170,13 @@ pub fn build_visual_graph_from_snapshot(
     let (mut edges, mut groups) =
         build_lens_edges_and_groups(snapshot, &topology, opts.lens, &mut nodes);
 
+    // Phase 2.1: Tag and optionally filter Management / OOB plane links & pure-OOB devices.
+    let (hidden_mgmt_edges, hidden_mgmt_nodes) =
+        filter_mgmt_plane(opts.include_mgmt, &opts.coi_nodes, &mut nodes, &mut edges);
+
+    // Phase 2.2: Bundle parallel multi-edges sharing (canonical_pair, protocol) into ×N super-edges.
+    bundle_parallel_edges(&mut edges);
+
     let mut folded_cohorts = 0_usize;
     if auto_folded {
         folded_cohorts = apply_large_fleet_auto_folding(&mut nodes, &mut edges, &mut groups);
@@ -188,6 +202,9 @@ pub fn build_visual_graph_from_snapshot(
         );
     }
 
+    // Phase 1.3: Apply requested GroupBy swimlane mode before deterministic layout.
+    apply_group_by(opts.group_by, &mut nodes, &edges);
+
     nodes.sort_by(|a, b| a.id.cmp(&b.id));
     edges.sort_by(|a, b| {
         a.status
@@ -207,7 +224,12 @@ pub fn build_visual_graph_from_snapshot(
     } else {
         apply_element_cap(effective_max, &mut nodes, &mut edges)
     };
-    assign_deterministic_layout(&mut nodes, &edges);
+    let mlag_twins: Vec<(&str, &str)> = topology
+        .mlag_pairs
+        .iter()
+        .map(|p| (p.node1.as_str(), p.node2.as_str()))
+        .collect();
+    assign_deterministic_layout(&mut nodes, &edges, &mut groups, &mlag_twins);
 
     let snowflake_count = nodes.iter().filter(|n| n.is_snowflake).count();
     let stats = VisualGraphStats {
@@ -217,10 +239,14 @@ pub fn build_visual_graph_from_snapshot(
         folded_cohorts,
         snowflake_count,
         truncated,
+        hidden_mgmt_edges,
+        hidden_mgmt_nodes,
     };
 
     VisualGraph {
         lens: opts.lens,
+        group_by: opts.group_by,
+        include_mgmt: opts.include_mgmt,
         folded: opts.fold_symmetry || auto_folded,
         auto_folded,
         coi_roots: opts.coi_nodes.clone(),
@@ -272,7 +298,7 @@ pub fn build_lazy_overview_graph(
     for ((site, role, plat_key), members) in ranked.iter().take(limit) {
         let count = members.len();
         let cohort_id = format!("{site}:{role}:{plat_key}");
-        let tier = infer_device_tier(site, role, NodeKind::Device);
+        let (tier, tier_reason) = infer_lazy_device_tier(site, role);
         let sample_members: Vec<String> = members
             .iter()
             .take(MAX_COHORT_SAMPLE_MEMBERS)
@@ -292,6 +318,8 @@ pub fn build_lazy_overview_graph(
             members.first().and_then(|m| m.platform.clone()),
             role.clone(),
             tier,
+            tier_reason,
+            Some(site.clone()),
             0,
             Some("conditional"),
             count,
@@ -322,6 +350,8 @@ pub fn build_lazy_overview_graph(
             None,
             "cohort",
             3,
+            "Truncated fleet tail cohort",
+            None,
             0,
             Some("conditional"),
             tail_count,
@@ -332,7 +362,9 @@ pub fn build_lazy_overview_graph(
 
     nodes.sort_by(|a, b| a.id.cmp(&b.id));
     let edges: Vec<VisualEdge> = Vec::new();
-    assign_deterministic_layout(&mut nodes, &edges);
+    let mut groups: Vec<VisualGroup> = Vec::new();
+    apply_group_by(opts.group_by, &mut nodes, &edges);
+    assign_deterministic_layout(&mut nodes, &edges, &mut groups, &[]);
 
     let folded_cohorts = nodes.len();
     let stats = VisualGraphStats {
@@ -342,16 +374,20 @@ pub fn build_lazy_overview_graph(
         folded_cohorts,
         snowflake_count: 0,
         truncated,
+        hidden_mgmt_edges: 0,
+        hidden_mgmt_nodes: 0,
     };
 
     VisualGraph {
         lens: opts.lens,
+        group_by: opts.group_by,
+        include_mgmt: opts.include_mgmt,
         folded: true,
         auto_folded: true,
         coi_roots: opts.coi_nodes.clone(),
         nodes,
         edges,
-        groups: Vec::new(),
+        groups,
         stats,
     }
 }
@@ -396,41 +432,373 @@ fn infer_device_role(cfg: &NeutralDeviceConfig) -> &'static str {
     "device"
 }
 
-const fn tier_label_for(tier: u8) -> &'static str {
+pub(crate) const fn tier_label_for(tier: u8) -> &'static str {
     match tier {
-        0 => "Internet / Cloud",
-        1 => "Border / Firewall",
+        0 => "External / Provider",
+        1 => "WAN / Security Border",
         2 => "Spine / Core",
         3 => "Leaf / Distribution",
-        4 => "Access / Switch",
-        _ => "Hosts / Endpoints",
+        4 => "Access / L2 Switch",
+        5 => "Hosts / VIPs / Segments",
+        6 => "Out-of-Band / Management",
+        _ => "Other",
     }
 }
 
-fn infer_device_tier(name: &str, role: &str, kind: NodeKind) -> u8 {
-    match kind {
-        NodeKind::Host | NodeKind::VirtualServer => return 5,
-        NodeKind::FoldedCohort => return 3,
-        NodeKind::Device => {}
+pub(crate) const fn tier_explanation_for(tier: u8) -> &'static str {
+    match tier {
+        0 => {
+            "Unmanaged/external eBGP stubs, cloud gateways, or ext-*/inet-* routers with no internal IGP or VLANs."
+        }
+        1 => {
+            "Firewalls (security zones/policies), load balancers (VIPs), or WAN/ISP edge routers with NAT/ACL/border roles."
+        }
+        2 => {
+            "BGP route reflectors, OSPF Area 0 / IS-IS L2 transit routers, or core/spine/backbone hubs."
+        }
+        3 => {
+            "L3 leaf/distribution routers and switches terminating dynamic L3 routing alongside SVIs, VLANs, or VXLAN."
+        }
+        4 => "Pure L2 switches running STP/VLANs with no dynamic L3 routing protocols.",
+        5 => {
+            "End-hosts, load-balancer VIPs, and multipoint shared broadcast subnet/VLAN segments (k >= 3)."
+        }
+        6 => {
+            "Dedicated Out-of-Band / Management plane switches, console servers, and devices scoped exclusively to Mgmt VRFs."
+        }
+        _ => "Custom grouping swimlane.",
     }
+}
+
+fn is_mgmt_interface(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
-    if lower.starts_with("ext") || TIER_PATTERNS[0].0.iter().any(|p| lower.contains(p)) {
-        return 0;
+    lower.starts_with("management")
+        || lower.starts_with("mgmt")
+        || lower.starts_with("fxp0")
+        || lower.starts_with("me0")
+        || lower.starts_with("em0")
+        || lower.starts_with("oob")
+        || lower == "ma0"
+        || lower == "ma1"
+}
+
+fn is_mgmt_vrf(vrf: &str) -> bool {
+    let lower = vrf.to_ascii_lowercase();
+    lower.starts_with("mgmt")
+        || lower.starts_with("management")
+        || lower.starts_with("oob")
+        || lower.contains("mgmt-intf")
+        || lower.contains("oob-mgmt")
+}
+
+fn is_oob_device(name: &str, dev: &NeutralDeviceConfig) -> Option<&'static str> {
+    let lower = name.to_ascii_lowercase();
+    if OOB_PATTERNS.iter().any(|p| lower.contains(p)) {
+        return Some("OOB/Management device naming");
+    }
+    let enabled_l3: Vec<(&String, &hier_config_ir::InterfaceConfig)> = dev
+        .neutral
+        .interfaces
+        .iter()
+        .filter(|(_, iface)| {
+            iface.is_enabled()
+                && iface.l3.as_deref().is_some_and(|l3| {
+                    !l3.ipv4_addresses.is_empty() || !l3.ipv6_addresses.is_empty()
+                })
+        })
+        .collect();
+    if !enabled_l3.is_empty()
+        && enabled_l3.iter().all(|(iname, iface)| {
+            is_mgmt_interface(iname)
+                || iface
+                    .l3
+                    .as_deref()
+                    .and_then(|l3| l3.vrf.as_deref())
+                    .is_some_and(is_mgmt_vrf)
+        })
+        && dev.neutral.routing.bgp_processes.is_empty()
+        && dev.neutral.routing.ospf_processes.is_empty()
+        && dev.neutral.routing.isis_processes.is_empty()
+    {
+        return Some("All active L3 interfaces in Management/OOB VRF");
+    }
+    None
+}
+
+fn is_role_or_index_token(tok: &str) -> bool {
+    if tok.chars().all(|c| c.is_ascii_digit()) {
+        return true;
+    }
+    matches!(
+        tok,
+        "lf" | "leaf"
+            | "sp"
+            | "spine"
+            | "sw"
+            | "rtr"
+            | "rt"
+            | "fw"
+            | "lb"
+            | "og"
+            | "rr"
+            | "pe"
+            | "cr"
+            | "a1"
+            | "a2"
+            | "b1"
+            | "b2"
+            | "c85"
+            | "r1"
+            | "r2"
+            | "r3"
+    ) || (tok.len() <= 4
+        && tok.chars().next().is_some_and(|c| c.is_ascii_alphabetic())
+        && tok.chars().skip(1).all(|c| c.is_ascii_digit()))
+}
+
+/// Extracts a human-meaningful site/pod grouping key from a hostname (e.g.
+/// `ar-prod-shrd-lf-01` → `Some("prod-shrd")`, `ar-isp-an25-c85-1` → `Some("an25")`).
+pub(crate) fn extract_site_pod(id: &str) -> Option<String> {
+    if let Some((dir, _)) = id.split_once('/') {
+        let d = dir.trim();
+        if !d.is_empty() {
+            return Some(d.to_string());
+        }
+    }
+    let raw_tokens: Vec<String> = id
+        .split(['-', '_'])
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase)
+        .collect();
+    if raw_tokens.len() < 2 {
+        return None;
+    }
+    if raw_tokens.iter().any(|t| t == "oob") {
+        return Some("oob".to_string());
+    }
+    let mut tokens = raw_tokens.as_slice();
+    // Skip short 2-letter vendor/org prefix (e.g. "ar-prod-shrd-lf-01" -> "prod-shrd-lf-01")
+    if tokens.len() >= 3
+        && tokens[0].len() == 2
+        && tokens[0].chars().all(|c| c.is_ascii_alphabetic())
+    {
+        tokens = &tokens[1..];
+    }
+    // Skip leading "isp" or "mod" role prefix when a site code follows (e.g. "isp-an25-c85-1" -> "an25")
+    if tokens.len() >= 2 && matches!(tokens[0].as_str(), "isp" | "mod" | "ext") {
+        tokens = &tokens[1..];
+    }
+    let mut end = tokens.len();
+    while end > 1 && is_role_or_index_token(&tokens[end - 1]) {
+        end -= 1;
+    }
+    let kept = &tokens[..end];
+    if kept.is_empty() {
+        return None;
+    }
+    let pod = if kept.len() >= 2 {
+        format!("{}-{}", kept[0], kept[1])
+    } else {
+        kept[0].clone()
+    };
+    Some(pod)
+}
+
+fn infer_lazy_device_tier(name: &str, role: &str) -> (u8, String) {
+    let lower = name.to_ascii_lowercase();
+    if OOB_PATTERNS.iter().any(|p| lower.contains(p)) {
+        return (6, "OOB/Management cohort (naming)".to_string());
+    }
+    if lower.starts_with("ext") || EXTERNAL_PATTERNS.iter().any(|p| lower.contains(p)) {
+        return (0, "External/provider cohort (external naming)".to_string());
     }
     if matches!(role, "firewall" | "load_balancer")
-        || TIER_PATTERNS[1].0.iter().any(|p| lower.contains(p))
+        || BORDER_PATTERNS.iter().any(|p| lower.contains(p))
+        || lower.contains("isp")
     {
-        return 1;
+        return (1, format!("WAN/Security border cohort ({role})"));
     }
     if ["rr", "pe", "cr"].iter().any(|p| lower.starts_with(p))
-        || TIER_PATTERNS[2].0.iter().any(|p| lower.contains(p))
+        || CORE_PATTERNS.iter().any(|p| lower.contains(p))
     {
-        return 2;
+        return (2, "Core/Spine cohort (naming)".to_string());
     }
-    if role == "switch" || TIER_PATTERNS[3].0.iter().any(|p| lower.contains(p)) {
-        return 4;
+    if role == "switch" || ACCESS_PATTERNS.iter().any(|p| lower.contains(p)) {
+        return (4, format!("L2 Access cohort ({role})"));
     }
-    3
+    (3, format!("Leaf/Distribution cohort ({role})"))
+}
+
+#[allow(clippy::cognitive_complexity, clippy::too_many_lines)]
+fn classify_device_tier(name: &str, role: &str, dev: &NeutralDeviceConfig) -> (u8, String) {
+    // Signal 0: Out-of-Band / Management plane separation.
+    if let Some(reason) = is_oob_device(name, dev) {
+        return (6, format!("OOB/Management plane ({reason})"));
+    }
+
+    let lower = name.to_ascii_lowercase();
+    let has_bgp = !dev.neutral.routing.bgp_processes.is_empty();
+    let has_ospf = !dev.neutral.routing.ospf_processes.is_empty();
+    let has_isis = !dev.neutral.routing.isis_processes.is_empty();
+    let has_interior_igp = has_ospf || has_isis;
+    let svi_count = dev
+        .neutral
+        .interfaces
+        .keys()
+        .filter(|k| {
+            let l = k.to_ascii_lowercase();
+            l.starts_with("vlan") || l.starts_with("irb") || l.starts_with("bvi")
+        })
+        .count();
+    let vlan_count = dev
+        .neutral
+        .switching
+        .as_deref()
+        .map_or(0, |s| s.vlans.len());
+    let has_stp = dev
+        .neutral
+        .switching
+        .as_deref()
+        .is_some_and(|s| s.stp.is_some());
+    let has_nat = dev
+        .neutral
+        .security
+        .as_deref()
+        .is_some_and(|s| !s.nat_rules.is_empty());
+    let has_acl_or_fw = dev.neutral.security.as_deref().is_some_and(|s| {
+        !s.zone_policies.is_empty() || !s.security_zones.is_empty() || !s.ipv4_acls.is_empty()
+    });
+    let is_bgp_rr = dev
+        .neutral
+        .routing
+        .bgp_processes
+        .iter()
+        .any(|p| p.neighbors.values().any(|n| n.route_reflector_client));
+    let has_ospf_area0 = dev
+        .neutral
+        .routing
+        .ospf_processes
+        .iter()
+        .any(|p| p.areas.contains_key(&0));
+
+    // Signal 1: Tier 0 — External / Provider (only when no internal IGP or VLAN switching footprint).
+    if (lower.starts_with("ext") || EXTERNAL_PATTERNS.iter().any(|p| lower.contains(p)))
+        && !has_interior_igp
+        && vlan_count == 0
+        && svi_count == 0
+    {
+        let proto = if has_bgp {
+            "eBGP-only"
+        } else {
+            "external stub"
+        };
+        return (
+            0,
+            format!("External/provider router (external naming, {proto}, no internal IGP/VLANs)"),
+        );
+    }
+
+    // Signal 2: Tier 1 — WAN / Security Border.
+    if role == "firewall" {
+        return (
+            1,
+            "Security firewall (zone policies / security zones)".to_string(),
+        );
+    }
+    if role == "load_balancer" {
+        return (1, "Load balancer (virtual servers / VIPs)".to_string());
+    }
+    if lower.contains("isp") || BORDER_PATTERNS.iter().any(|p| lower.contains(p)) || has_nat {
+        let mut signals = Vec::new();
+        if has_bgp {
+            signals.push("BGP");
+        }
+        if has_nat {
+            signals.push("NAT");
+        }
+        if has_acl_or_fw {
+            signals.push("ACL/FW");
+        }
+        if lower.contains("isp") {
+            signals.push("ISP-edge naming");
+        } else if BORDER_PATTERNS.iter().any(|p| lower.contains(p)) {
+            signals.push("border/edge naming");
+        }
+        return (1, format!("WAN/Security border ({})", signals.join(" + ")));
+    }
+
+    // Signal 3: Tier 2 — Spine / Core.
+    if is_bgp_rr {
+        return (2, "Core/Spine transit (BGP route reflector)".to_string());
+    }
+    if ["rr", "pe", "cr"].iter().any(|p| lower.starts_with(p))
+        || CORE_PATTERNS.iter().any(|p| lower.contains(p))
+    {
+        let mut signals = Vec::new();
+        if has_bgp {
+            signals.push("BGP");
+        }
+        if has_ospf_area0 {
+            signals.push("OSPF Area 0");
+        } else if has_ospf {
+            signals.push("OSPF");
+        }
+        if has_isis {
+            signals.push("IS-IS");
+        }
+        signals.push("core/spine naming");
+        return (2, format!("Core/Spine transit ({})", signals.join(" + ")));
+    }
+    if (has_ospf_area0 || has_isis)
+        && vlan_count == 0
+        && svi_count == 0
+        && dev.neutral.interfaces.len() >= 3
+    {
+        let igp = if has_ospf_area0 {
+            "OSPF Area 0"
+        } else {
+            "IS-IS"
+        };
+        return (
+            2,
+            format!("Core/Spine transit ({igp} transit, no access VLANs)"),
+        );
+    }
+
+    // Signal 4: Tier 4 — Access / L2 Switch (pure L2 with no dynamic L3 routing).
+    if (role == "switch" || ACCESS_PATTERNS.iter().any(|p| lower.contains(p)))
+        && !has_bgp
+        && !has_interior_igp
+    {
+        return (
+            4,
+            "L2 Access switch (STP/VLANs, no dynamic L3 routing)".to_string(),
+        );
+    }
+
+    // Signal 5: Tier 3 — Leaf / Distribution (default for L3 routers/switches).
+    let mut signals = Vec::new();
+    if has_bgp {
+        signals.push("BGP".to_string());
+    }
+    if has_ospf {
+        signals.push("OSPF".to_string());
+    }
+    if has_isis {
+        signals.push("IS-IS".to_string());
+    }
+    if svi_count > 0 {
+        signals.push(format!("{svi_count} SVIs"));
+    } else if vlan_count > 0 {
+        signals.push(format!("{vlan_count} VLANs"));
+    }
+    if has_stp {
+        signals.push("STP".to_string());
+    }
+    if signals.is_empty() {
+        signals.push(format!("role: {role}"));
+    }
+    (3, format!("L3 Leaf/Distribution ({})", signals.join(" + ")))
 }
 
 fn collect_device_protocols(dev: &NeutralDeviceConfig) -> Vec<&'static str> {
@@ -591,7 +959,8 @@ fn build_base_nodes(
         let verdict = verdict_str(ledger.verdict).to_string();
         let unknown_count = ledger.entries.len();
         let role = infer_device_role(dev).to_string();
-        let tier = infer_device_tier(name, &role, NodeKind::Device);
+        let (tier, tier_reason) = classify_device_tier(name, &role, dev);
+        let site_pod = extract_site_pod(name);
         let metadata = build_device_metadata(dev, unknown_count);
         let snowflake_diffs = find_snowflake_diffs(name, &snowflake_by_site);
         let is_snowflake = !snowflake_diffs.is_empty();
@@ -602,6 +971,8 @@ fn build_base_nodes(
             NodeKind::Device,
             role,
             tier,
+            tier_reason,
+            site_pod,
             verdict,
             metadata,
         );
@@ -626,6 +997,8 @@ fn build_base_nodes(
             NodeKind::Host,
             "host",
             5,
+            "End-host endpoint",
+            extract_site_pod(host_name),
             "proven",
             metadata,
         ));
@@ -657,10 +1030,10 @@ fn build_lens_edges_and_groups(
     nodes: &mut Vec<VisualNode>,
 ) -> (Vec<VisualEdge>, Vec<VisualGroup>) {
     match lens {
-        Lens::L1Interfaces => build_l1_lens(snapshot, topology),
+        Lens::L1Interfaces => build_l1_lens(snapshot, topology, nodes),
         Lens::L2Stp => build_l2_stp_lens(snapshot, topology),
-        Lens::L3Routing => build_l3_routing_lens(snapshot, topology),
-        Lens::VrfEvpnMulticast => build_vrf_evpn_lens(snapshot, topology),
+        Lens::L3Routing => build_l3_routing_lens(snapshot, topology, nodes),
+        Lens::VrfEvpnMulticast => build_vrf_evpn_lens(snapshot, topology, nodes),
         Lens::SecurityNat => build_security_nat_lens(snapshot, topology, nodes),
         Lens::EpistemicTrust => build_epistemic_lens(snapshot, topology, nodes),
     }
@@ -707,9 +1080,172 @@ fn append_iface_edges<'a>(
     }
 }
 
+/// Appends L3 interface edges, collapsing any shared L3 subnet / stretched-VLAN broadcast
+/// domain with `>= 3` participating devices into a single [`NodeKind::SharedSegment`] bus node
+/// plus `k` spoke edges instead of `k*(k-1)/2` pairwise clique chords.
+#[allow(clippy::cognitive_complexity, clippy::too_many_lines)]
+fn append_l3_edges_with_shared_segments(
+    snapshot: &NetworkSnapshot,
+    topology: &SynthesizedTopology,
+    protocol: &str,
+    origin: &str,
+    label_fn: impl Fn(&str, &str) -> String,
+    nodes: &mut Vec<VisualNode>,
+    edges: &mut Vec<VisualEdge>,
+) {
+    // 1. Collect all (node, iface) participants per shared (vrf, canonical_subnet) from Layer3Edge.
+    let mut subnet_members: BTreeMap<(String, String), BTreeSet<(String, String)>> =
+        BTreeMap::new();
+    let mut edge_subnets: BTreeMap<(String, String, String, String), (String, String)> =
+        BTreeMap::new();
+
+    for edge in topology.layer3.edges() {
+        let key = undirected_key(
+            &edge.node1.node,
+            &edge.node1.interface,
+            &edge.node2.node,
+            &edge.node2.interface,
+        );
+        if edge_subnets.contains_key(&key) {
+            continue;
+        }
+        let sub = (edge.vrf.clone(), edge.prefix.canonical().to_string());
+        let entry = subnet_members.entry(sub.clone()).or_default();
+        entry.insert((key.0.clone(), key.1.clone()));
+        entry.insert((key.2.clone(), key.3.clone()));
+        edge_subnets.insert(key, sub);
+    }
+
+    // 2. Identify multipoint subnets with k >= 3 distinct devices.
+    let mut multipoint_subnets: BTreeSet<(String, String)> = BTreeSet::new();
+    let existing_ids: BTreeSet<String> = nodes.iter().map(|n| n.id.clone()).collect();
+    for (sub_key, members) in &subnet_members {
+        let distinct_devices: BTreeSet<&str> = members.iter().map(|(n, _)| n.as_str()).collect();
+        if distinct_devices.len() < 3 {
+            continue;
+        }
+        multipoint_subnets.insert(sub_key.clone());
+        let (vrf, net_str) = sub_key;
+        let seg_id = format!("seg:{vrf}:{net_str}");
+
+        // Detect common VLAN/SVI prefix (e.g. "Vlan1000") across participating interfaces.
+        let mut vlan_names: BTreeSet<String> = BTreeSet::new();
+        for (_, iname) in members {
+            let lower = iname.to_ascii_lowercase();
+            if lower.starts_with("vlan") || lower.starts_with("irb") || lower.starts_with("bvi") {
+                vlan_names.insert(iname.clone());
+            }
+        }
+        let vlan_prefix = if vlan_names.len() == 1 {
+            format!("{} · ", vlan_names.iter().next().map_or("", String::as_str))
+        } else {
+            String::new()
+        };
+        let participant_count = distinct_devices.len();
+        let seg_label = format!("{vlan_prefix}{net_str} ({participant_count})");
+        let is_mgmt_seg =
+            is_mgmt_vrf(vrf) || members.iter().all(|(_, iname)| is_mgmt_interface(iname));
+
+        if !existing_ids.contains(&seg_id) {
+            let mut meta = kv_map([
+                ("subnet", net_str.clone()),
+                ("vrf", vrf.clone()),
+                ("participants", participant_count.to_string()),
+            ]);
+            if is_mgmt_seg {
+                meta.insert("plane".to_string(), "mgmt".to_string());
+            }
+            if vlan_names.len() == 1
+                && let Some(vname) = vlan_names.iter().next()
+            {
+                meta.insert("vlan".to_string(), vname.clone());
+            }
+            nodes.push(make_node(
+                seg_id.clone(),
+                seg_label,
+                NodeKind::SharedSegment,
+                "shared_segment",
+                5,
+                format!(
+                    "Shared L3 broadcast segment ({participant_count} participants on {net_str})"
+                ),
+                None,
+                "proven",
+                meta,
+            ));
+        }
+
+        for (dev_name, iname) in members {
+            let mut meta = kv_map([
+                ("link_origin", origin.to_string()),
+                ("subnet", net_str.clone()),
+                ("vrf", vrf.clone()),
+                ("shared_segment", seg_id.clone()),
+            ]);
+            let mut status = EdgeStatus::Up;
+            if let Some(iface) = snapshot
+                .device(dev_name)
+                .and_then(|d| d.neutral.interfaces.get(iname))
+            {
+                let (enabled, _) = enrich_endpoint_metadata(iface, "source", &mut meta);
+                if !enabled {
+                    meta.insert(
+                        "problem_reason".to_string(),
+                        format!("{dev_name}:{iname} is administratively shutdown"),
+                    );
+                    status = EdgeStatus::Down;
+                }
+            }
+            if is_mgmt_seg || is_mgmt_interface(iname) || is_mgmt_vrf(vrf) {
+                meta.insert("plane".to_string(), "mgmt".to_string());
+            }
+            edges.push(make_edge(
+                format!("{protocol}_seg:{dev_name}:{iname}-{seg_id}"),
+                dev_name.clone(),
+                seg_id.clone(),
+                Some(iname.clone()),
+                None,
+                format!("{iname} → {net_str}"),
+                protocol,
+                status,
+                true,
+                meta,
+            ));
+        }
+    }
+
+    // 3. Emit normal point-to-point edges for non-multipoint L3 links.
+    let mut seen = BTreeSet::new();
+    for (key, sub) in edge_subnets {
+        if multipoint_subnets.contains(&sub) {
+            continue;
+        }
+        if !seen.insert(key.clone()) {
+            continue;
+        }
+        let mut metadata = kv_map([("link_origin", origin.to_string()), ("subnet", sub.1)]);
+        let status =
+            enrich_interface_edge_metadata(snapshot, &key.0, &key.1, &key.2, &key.3, &mut metadata);
+        let label = label_fn(&key.1, &key.3);
+        edges.push(make_edge(
+            format!("{protocol}:{}:{}-{}:{}", key.0, key.1, key.2, key.3),
+            key.0,
+            key.2,
+            Some(key.1),
+            Some(key.3),
+            label,
+            protocol,
+            status,
+            true,
+            metadata,
+        ));
+    }
+}
+
 fn build_l1_lens(
     snapshot: &NetworkSnapshot,
     topology: &SynthesizedTopology,
+    nodes: &mut Vec<VisualNode>,
 ) -> (Vec<VisualEdge>, Vec<VisualGroup>) {
     let mut edges = Vec::new();
     if let Some(l1) = &topology.layer1 {
@@ -730,19 +1266,13 @@ fn build_l1_lens(
         );
     }
     if edges.is_empty() {
-        append_iface_edges(
+        append_l3_edges_with_shared_segments(
             snapshot,
-            topology.layer3.edges().iter().map(|e| {
-                (
-                    e.node1.node.as_str(),
-                    e.node1.interface.as_str(),
-                    e.node2.node.as_str(),
-                    e.node2.interface.as_str(),
-                )
-            }),
+            topology,
             "l1_inferred",
             "inferred_l3",
             |i1, i2| format!("{i1} ↔ {i2}"),
+            nodes,
             &mut edges,
         );
     }
@@ -804,37 +1334,37 @@ fn build_l2_stp_lens(
         } else {
             iface_status
         };
-        edges.push(VisualEdge {
-            id: format!("l2:{}:{}-{}:{}", key.0, key.1, key.2, key.3),
-            source: key.0,
-            target: key.2,
-            source_iface: Some(key.1.clone()),
-            target_iface: Some(key.3.clone()),
-            label: if is_blocked {
+        edges.push(make_edge(
+            format!("l2:{}:{}-{}:{}", key.0, key.1, key.2, key.3),
+            key.0,
+            key.2,
+            Some(key.1.clone()),
+            Some(key.3.clone()),
+            if is_blocked {
                 format!("STP BLK {} / {}", key.1, key.3)
             } else {
                 format!("L2 {} / {}", key.1, key.3)
             },
-            protocol: "stp".to_string(),
+            "stp",
             status,
-            bidirectional: true,
+            true,
             metadata,
-        });
+        ));
     }
 
     for pair in &topology.mlag_pairs {
-        edges.push(VisualEdge {
-            id: format!("mlag:{}-{}", pair.node1, pair.node2),
-            source: pair.node1.clone(),
-            target: pair.node2.clone(),
-            source_iface: pair.peer_link1.clone(),
-            target_iface: pair.peer_link2.clone(),
-            label: format!("MLAG domain {}", pair.domain_id),
-            protocol: "mlag".to_string(),
-            status: EdgeStatus::Up,
-            bidirectional: true,
-            metadata: BTreeMap::new(),
-        });
+        edges.push(make_edge(
+            format!("mlag:{}-{}", pair.node1, pair.node2),
+            pair.node1.clone(),
+            pair.node2.clone(),
+            pair.peer_link1.clone(),
+            pair.peer_link2.clone(),
+            format!("MLAG domain {}", pair.domain_id),
+            "mlag",
+            EdgeStatus::Up,
+            true,
+            BTreeMap::new(),
+        ));
     }
 
     (edges, groups)
@@ -912,39 +1442,40 @@ fn append_session_edges(
         }
         let src_iface = metadata.get("interface").cloned();
         let dst_iface = metadata.get("remote_interface").cloned();
-        edges.push(VisualEdge {
-            id: format!("{protocol}:{a}-{b}"),
-            source: a,
-            target: b,
-            source_iface: src_iface,
-            target_iface: dst_iface,
-            label: format!("{} ({status_raw})", protocol.to_ascii_uppercase()),
-            protocol: protocol.to_string(),
+        if metadata.get("vrf").is_some_and(|v| is_mgmt_vrf(v))
+            || src_iface.as_deref().is_some_and(is_mgmt_interface)
+            || dst_iface.as_deref().is_some_and(is_mgmt_interface)
+        {
+            metadata.insert("plane".to_string(), "mgmt".to_string());
+        }
+        edges.push(make_edge(
+            format!("{protocol}:{a}-{b}"),
+            a,
+            b,
+            src_iface,
+            dst_iface,
+            format!("{} ({status_raw})", protocol.to_ascii_uppercase()),
+            protocol,
             status,
-            bidirectional: true,
+            true,
             metadata,
-        });
+        ));
     }
 }
 
 fn build_l3_routing_lens(
     snapshot: &NetworkSnapshot,
     topology: &SynthesizedTopology,
+    nodes: &mut Vec<VisualNode>,
 ) -> (Vec<VisualEdge>, Vec<VisualGroup>) {
     let mut edges = Vec::new();
-    append_iface_edges(
+    append_l3_edges_with_shared_segments(
         snapshot,
-        topology.layer3.edges().iter().map(|e| {
-            (
-                e.node1.node.as_str(),
-                e.node1.interface.as_str(),
-                e.node2.node.as_str(),
-                e.node2.interface.as_str(),
-            )
-        }),
+        topology,
         "l3",
         "inferred_l3",
         |i1, i2| format!("L3 {i1} / {i2}"),
+        nodes,
         &mut edges,
     );
 
@@ -975,6 +1506,7 @@ fn build_l3_routing_lens(
 fn build_vrf_evpn_lens(
     snapshot: &NetworkSnapshot,
     topology: &SynthesizedTopology,
+    nodes: &mut Vec<VisualNode>,
 ) -> (Vec<VisualEdge>, Vec<VisualGroup>) {
     let mut edges = Vec::new();
     let mut vrf_members: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
@@ -999,62 +1531,62 @@ fn build_vrf_evpn_lens(
         .collect();
 
     for vxlan in &topology.vxlan_edges {
-        edges.push(VisualEdge {
-            id: format!("vxlan:{}-{}:{}", vxlan.node1, vxlan.node2, vxlan.vni),
-            source: vxlan.node1.clone(),
-            target: vxlan.node2.clone(),
-            source_iface: None,
-            target_iface: None,
-            label: format!("VXLAN VNI {}", vxlan.vni),
-            protocol: "vxlan".to_string(),
-            status: EdgeStatus::Up,
-            bidirectional: false,
-            metadata: BTreeMap::new(),
-        });
+        edges.push(make_edge(
+            format!("vxlan:{}-{}:{}", vxlan.node1, vxlan.node2, vxlan.vni),
+            vxlan.node1.clone(),
+            vxlan.node2.clone(),
+            None,
+            None,
+            format!("VXLAN VNI {}", vxlan.vni),
+            "vxlan",
+            EdgeStatus::Up,
+            false,
+            BTreeMap::new(),
+        ));
     }
 
     for tunnel in &topology.tunnel_edges {
-        edges.push(VisualEdge {
-            id: format!(
+        edges.push(make_edge(
+            format!(
                 "tunnel:{}:{}-{}:{}",
                 tunnel.node1.node,
                 tunnel.node1.interface,
                 tunnel.node2.node,
                 tunnel.node2.interface
             ),
-            source: tunnel.node1.node.clone(),
-            target: tunnel.node2.node.clone(),
-            source_iface: Some(tunnel.node1.interface.clone()),
-            target_iface: Some(tunnel.node2.interface.clone()),
-            label: if tunnel.ipsec_profile.is_some() {
+            tunnel.node1.node.clone(),
+            tunnel.node2.node.clone(),
+            Some(tunnel.node1.interface.clone()),
+            Some(tunnel.node2.interface.clone()),
+            if tunnel.ipsec_profile.is_some() {
                 "IPsec Tunnel".to_string()
             } else {
                 "GRE Tunnel".to_string()
             },
-            protocol: "tunnel".to_string(),
-            status: EdgeStatus::Up,
-            bidirectional: false,
-            metadata: BTreeMap::new(),
-        });
+            "tunnel",
+            EdgeStatus::Up,
+            false,
+            BTreeMap::new(),
+        ));
     }
 
     for sdwan in &topology.sdwan_overlay_edges {
-        edges.push(VisualEdge {
-            id: format!("sdwan:{}-{}:{}", sdwan.node1, sdwan.node2, sdwan.color),
-            source: sdwan.node1.clone(),
-            target: sdwan.node2.clone(),
-            source_iface: Some(sdwan.iface1.clone()),
-            target_iface: Some(sdwan.iface2.clone()),
-            label: format!("SD-WAN {}", sdwan.color),
-            protocol: "sdwan".to_string(),
-            status: EdgeStatus::Up,
-            bidirectional: false,
-            metadata: BTreeMap::new(),
-        });
+        edges.push(make_edge(
+            format!("sdwan:{}-{}:{}", sdwan.node1, sdwan.node2, sdwan.color),
+            sdwan.node1.clone(),
+            sdwan.node2.clone(),
+            Some(sdwan.iface1.clone()),
+            Some(sdwan.iface2.clone()),
+            format!("SD-WAN {}", sdwan.color),
+            "sdwan",
+            EdgeStatus::Up,
+            false,
+            BTreeMap::new(),
+        ));
     }
 
     if edges.is_empty() {
-        let (l1_edges, _) = build_l1_lens(snapshot, topology);
+        let (l1_edges, _) = build_l1_lens(snapshot, topology, nodes);
         edges.extend(l1_edges);
     }
 
@@ -1066,7 +1598,7 @@ fn build_security_nat_lens(
     topology: &SynthesizedTopology,
     nodes: &mut Vec<VisualNode>,
 ) -> (Vec<VisualEdge>, Vec<VisualGroup>) {
-    let (mut edges, _) = build_l1_lens(snapshot, topology);
+    let (mut edges, _) = build_l1_lens(snapshot, topology, nodes);
     let mut groups = Vec::new();
     let mut extra_nodes = Vec::new();
     let node_index: BTreeMap<String, usize> = nodes
@@ -1126,6 +1658,8 @@ fn build_security_nat_lens(
                     NodeKind::VirtualServer,
                     "vip",
                     5,
+                    format!("Load-balancer virtual server hosted on {name}"),
+                    extract_site_pod(name),
                     "proven",
                     meta,
                 ));
@@ -1152,9 +1686,9 @@ fn build_security_nat_lens(
 fn build_epistemic_lens(
     snapshot: &NetworkSnapshot,
     topology: &SynthesizedTopology,
-    nodes: &mut [VisualNode],
+    nodes: &mut Vec<VisualNode>,
 ) -> (Vec<VisualEdge>, Vec<VisualGroup>) {
-    let (edges, _) = build_l1_lens(snapshot, topology);
+    let (edges, _) = build_l1_lens(snapshot, topology, nodes);
     let mut proven = Vec::new();
     let mut conditional = Vec::new();
     let mut unverifiable = Vec::new();
@@ -1296,6 +1830,8 @@ fn apply_symmetry_folding(
             None,
             "cohort",
             3,
+            "Symmetry-folded isomorphic site cohort",
+            Some(cohort.canonical_site.clone()),
             total_unknowns,
             None,
             cohort.members.len(),
@@ -1442,6 +1978,8 @@ fn apply_large_fleet_auto_folding(
             platform,
             role.clone(),
             tier,
+            format!("Large-fleet auto-folded cohort ({site} {role})"),
+            Some(site.clone()),
             total_unknowns,
             None,
             count,
@@ -1477,6 +2015,8 @@ fn apply_large_fleet_auto_folding(
             None,
             "cohort",
             3,
+            "Large-fleet tail cohort",
+            None,
             tail_unknowns,
             None,
             tail_count,
@@ -1639,6 +2179,15 @@ fn enrich_interface_edge_metadata(
         (dst_up, dst_mtu) = enrich_endpoint_metadata(iface, "target", metadata);
     }
 
+    if is_mgmt_interface(src_iface)
+        || is_mgmt_interface(dst_iface)
+        || metadata.get("vrf").is_some_and(|v| is_mgmt_vrf(v))
+        || metadata.get("source_vrf").is_some_and(|v| is_mgmt_vrf(v))
+        || metadata.get("target_vrf").is_some_and(|v| is_mgmt_vrf(v))
+    {
+        metadata.insert("plane".to_string(), "mgmt".to_string());
+    }
+
     if !src_up || !dst_up {
         let reason = match (src_up, dst_up) {
             (false, false) => {
@@ -1662,136 +2211,716 @@ fn enrich_interface_edge_metadata(
     EdgeStatus::Up
 }
 
-fn run_barycenter_sweeps(nodes: &[VisualNode], adj: &[Vec<usize>], tier_order: &mut [Vec<usize>]) {
-    let mut x_est = vec![0.0_f64; nodes.len()];
-    for row in tier_order.iter_mut() {
-        if row.len() > BARYCENTER_TIER_LIMIT {
-            row.sort_by(|&a, &b| {
-                nodes[a]
-                    .role
-                    .cmp(&nodes[b].role)
-                    .then_with(|| nodes[a].id.cmp(&nodes[b].id))
-            });
-        }
-        for (pos, &idx) in row.iter().enumerate() {
-            #[allow(clippy::cast_precision_loss)]
-            {
-                x_est[idx] = pos as f64;
-            }
+fn filter_mgmt_plane(
+    include_mgmt: bool,
+    coi_nodes: &[String],
+    nodes: &mut Vec<VisualNode>,
+    edges: &mut Vec<VisualEdge>,
+) -> (usize, usize) {
+    let oob_node_ids: BTreeSet<String> = nodes
+        .iter()
+        .filter(|n| n.tier == 6 || n.metadata.get("plane").is_some_and(|p| p == "mgmt"))
+        .map(|n| n.id.clone())
+        .collect();
+
+    // Tag any edge touching an OOB/Mgmt device or Mgmt interface/VRF.
+    for edge in edges.iter_mut() {
+        let touches_oob =
+            oob_node_ids.contains(&edge.source) || oob_node_ids.contains(&edge.target);
+        let touches_mgmt_iface = edge.source_iface.as_deref().is_some_and(is_mgmt_interface)
+            || edge.target_iface.as_deref().is_some_and(is_mgmt_interface);
+        let touches_mgmt_vrf = edge.metadata.get("vrf").is_some_and(|v| is_mgmt_vrf(v));
+        if touches_oob || touches_mgmt_iface || touches_mgmt_vrf {
+            edge.metadata
+                .entry("plane".to_string())
+                .or_insert_with(|| "mgmt".to_string());
         }
     }
-    let mut in_prev = vec![false; nodes.len()];
-    let mut bary_scores = vec![0.0_f64; nodes.len()];
-    for _pass in 0..2 {
-        for r in 1..tier_order.len() {
-            if tier_order[r].len() > BARYCENTER_TIER_LIMIT {
-                continue;
+
+    if include_mgmt {
+        return (0, 0);
+    }
+
+    let before_edges = edges.len();
+    edges.retain(|e| e.metadata.get("plane").map(String::as_str) != Some("mgmt"));
+    let hidden_edges = before_edges - edges.len();
+
+    let mut active_endpoints: BTreeSet<String> = BTreeSet::new();
+    for edge in edges.iter() {
+        active_endpoints.insert(edge.source.clone());
+        active_endpoints.insert(edge.target.clone());
+    }
+    let coi_set: BTreeSet<&str> = coi_nodes.iter().map(String::as_str).collect();
+
+    let before_nodes = nodes.len();
+    nodes.retain(|n| {
+        if coi_set.contains(n.id.as_str()) {
+            return true;
+        }
+        // Hide pure-OOB devices (tier 6) and mgmt-only SharedSegment nodes with no remaining edges.
+        if n.tier == 6 && !active_endpoints.contains(&n.id) {
+            return false;
+        }
+        if n.kind == NodeKind::SharedSegment && !active_endpoints.contains(&n.id) {
+            return false;
+        }
+        true
+    });
+    let hidden_nodes = before_nodes - nodes.len();
+    (hidden_edges, hidden_nodes)
+}
+
+fn summarize_bundle_label(protocol: &str, items: &[VisualEdge]) -> String {
+    let count = items.len();
+    let mut ifaces: Vec<&str> = items
+        .iter()
+        .filter_map(|e| e.source_iface.as_deref().or(e.target_iface.as_deref()))
+        .collect();
+    ifaces.sort_unstable();
+    ifaces.dedup();
+
+    let all_svi = !ifaces.is_empty()
+        && ifaces.iter().all(|i| {
+            let l = i.to_ascii_lowercase();
+            l.starts_with("vlan") || l.starts_with("irb") || l.starts_with("bvi")
+        });
+    let proto_label = if all_svi {
+        "L3 SVIs".to_string()
+    } else {
+        protocol.to_ascii_uppercase()
+    };
+    if let (Some(first), Some(last)) = (ifaces.first(), ifaces.last()) {
+        if first == last {
+            format!("{count}× {proto_label} ({first})")
+        } else {
+            format!("{count}× {proto_label} ({first}..{last})")
+        }
+    } else {
+        format!("{count}× {proto_label}")
+    }
+}
+
+fn bundle_parallel_edges(edges: &mut Vec<VisualEdge>) {
+    let mut grouped: BTreeMap<(String, String, String), Vec<VisualEdge>> = BTreeMap::new();
+    for edge in std::mem::take(edges) {
+        let (a, b) = if edge.source <= edge.target {
+            (edge.source.clone(), edge.target.clone())
+        } else {
+            (edge.target.clone(), edge.source.clone())
+        };
+        grouped
+            .entry((a, b, edge.protocol.clone()))
+            .or_default()
+            .push(edge);
+    }
+
+    let mut out = Vec::with_capacity(grouped.len());
+    for ((a, b, protocol), mut group) in grouped {
+        if group.len() == 1 {
+            if let Some(single) = group.pop() {
+                out.push(single);
             }
-            for &idx in &tier_order[r - 1] {
-                in_prev[idx] = true;
+            continue;
+        }
+
+        group.sort_by(|x, y| {
+            x.status
+                .severity_rank()
+                .cmp(&y.status.severity_rank())
+                .then_with(|| x.source_iface.cmp(&y.source_iface))
+                .then_with(|| x.target_iface.cmp(&y.target_iface))
+                .then_with(|| x.id.cmp(&y.id))
+        });
+
+        let worst_status = group
+            .iter()
+            .map(|e| e.status)
+            .min_by_key(|s| s.severity_rank())
+            .unwrap_or(EdgeStatus::Up);
+        let bidirectional = group.iter().all(|e| e.bidirectional);
+        let bundle_count = group.len();
+        let label = summarize_bundle_label(&protocol, &group);
+
+        let mut metadata = BTreeMap::new();
+        metadata.insert("bundle_count".to_string(), bundle_count.to_string());
+        if let Some(origin) = group.first().and_then(|e| e.metadata.get("link_origin")) {
+            metadata.insert("link_origin".to_string(), origin.clone());
+        }
+        if let Some(reason) = group
+            .iter()
+            .find_map(|e| e.metadata.get("problem_reason").cloned())
+        {
+            metadata.insert("problem_reason".to_string(), reason);
+        }
+
+        let bundled_items: Vec<BundledLinkSummary> = group
+            .into_iter()
+            .map(|e| {
+                let subnet_or_vlan = e
+                    .metadata
+                    .get("subnet")
+                    .or_else(|| e.metadata.get("access_vlan"))
+                    .or_else(|| e.metadata.get("source_ip"))
+                    .cloned();
+                let problem_reason = e.metadata.get("problem_reason").cloned();
+                BundledLinkSummary {
+                    source_iface: e.source_iface,
+                    target_iface: e.target_iface,
+                    label: e.label,
+                    protocol: e.protocol,
+                    status: e.status,
+                    subnet_or_vlan,
+                    problem_reason,
+                }
+            })
+            .collect();
+
+        out.push(VisualEdge {
+            id: format!("bundle:{protocol}:{a}-{b}"),
+            source: a,
+            target: b,
+            source_iface: None,
+            target_iface: None,
+            label,
+            protocol,
+            status: worst_status,
+            bidirectional,
+            bundle_count,
+            bundled_items,
+            metadata,
+        });
+    }
+
+    *edges = out;
+}
+
+#[allow(clippy::too_many_lines)]
+fn apply_group_by(group_by: GroupBy, nodes: &mut [VisualNode], edges: &[VisualEdge]) {
+    match group_by {
+        GroupBy::ArchitecturalLayer => {}
+        GroupBy::SitePod => {
+            let mut pods: BTreeSet<String> = BTreeSet::new();
+            for node in nodes.iter() {
+                pods.insert(
+                    node.site_pod
+                        .clone()
+                        .unwrap_or_else(|| "ungrouped".to_string()),
+                );
             }
-            for &idx in &tier_order[r] {
-                bary_scores[idx] = barycenter(idx, &adj[idx], &in_prev, &x_est);
+            let pod_to_tier: BTreeMap<String, u8> = pods
+                .into_iter()
+                .enumerate()
+                .map(|(i, p)| (p, u8::try_from(i).unwrap_or(u8::MAX)))
+                .collect();
+            for node in nodes.iter_mut() {
+                let key = node
+                    .site_pod
+                    .clone()
+                    .unwrap_or_else(|| "ungrouped".to_string());
+                node.tier = pod_to_tier.get(&key).copied().unwrap_or(0);
+                node.tier_label = format!("Pod: {key}");
             }
-            for &idx in &tier_order[r - 1] {
-                in_prev[idx] = false;
-            }
-            tier_order[r].sort_by(|&a, &b| {
-                bary_scores[a]
-                    .total_cmp(&bary_scores[b])
-                    .then_with(|| nodes[a].id.cmp(&nodes[b].id))
-            });
-            for (pos, &idx) in tier_order[r].iter().enumerate() {
-                #[allow(clippy::cast_precision_loss)]
+        }
+        GroupBy::BgpAsVrf => {
+            let key_for = |n: &VisualNode| -> String {
+                if let Some(asn) = n.metadata.get("bgp_as") {
+                    format!("AS {asn}")
+                } else if let Some(vrf) = n
+                    .metadata
+                    .get("vrf_list")
+                    .and_then(|v| v.split(',').next())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
                 {
-                    x_est[idx] = pos as f64;
+                    format!("VRF {vrf}")
+                } else {
+                    "No BGP AS / Default VRF".to_string()
+                }
+            };
+            let mut keys: BTreeSet<String> = BTreeSet::new();
+            for node in nodes.iter() {
+                keys.insert(key_for(node));
+            }
+            let key_to_tier: BTreeMap<String, u8> = keys
+                .into_iter()
+                .enumerate()
+                .map(|(i, k)| (k, u8::try_from(i).unwrap_or(u8::MAX)))
+                .collect();
+            for node in nodes.iter_mut() {
+                let k = key_for(node);
+                node.tier = key_to_tier.get(&k).copied().unwrap_or(0);
+                node.tier_label = k;
+            }
+        }
+        GroupBy::ConnectedComponent => {
+            let id_to_idx: BTreeMap<&str, usize> = nodes
+                .iter()
+                .enumerate()
+                .map(|(i, n)| (n.id.as_str(), i))
+                .collect();
+            let mut adj: Vec<Vec<usize>> = vec![Vec::new(); nodes.len()];
+            for edge in edges {
+                if let (Some(&u), Some(&v)) = (
+                    id_to_idx.get(edge.source.as_str()),
+                    id_to_idx.get(edge.target.as_str()),
+                ) {
+                    adj[u].push(v);
+                    adj[v].push(u);
+                }
+            }
+            let mut visited = vec![false; nodes.len()];
+            let mut components: Vec<Vec<usize>> = Vec::new();
+            for start in 0..nodes.len() {
+                if visited[start] {
+                    continue;
+                }
+                let mut comp = Vec::new();
+                let mut q = VecDeque::new();
+                visited[start] = true;
+                q.push_back(start);
+                while let Some(u) = q.pop_front() {
+                    comp.push(u);
+                    for &v in &adj[u] {
+                        if !visited[v] {
+                            visited[v] = true;
+                            q.push_back(v);
+                        }
+                    }
+                }
+                comp.sort_unstable();
+                components.push(comp);
+            }
+            components.sort_by(|a, b| {
+                b.len()
+                    .cmp(&a.len())
+                    .then_with(|| a.first().cmp(&b.first()))
+            });
+            for (c_idx, comp) in components.into_iter().enumerate() {
+                let tier_u8 = u8::try_from(c_idx).unwrap_or(u8::MAX);
+                let label = format!("Component {} ({} nodes)", c_idx + 1, comp.len());
+                for idx in comp {
+                    nodes[idx].tier = tier_u8;
+                    nodes[idx].tier_label.clone_from(&label);
                 }
             }
         }
     }
 }
 
-fn assign_deterministic_layout(nodes: &mut [VisualNode], edges: &[VisualEdge]) {
-    if nodes.is_empty() {
-        return;
+fn twin_stem(id: &str) -> Option<String> {
+    let lower = id.to_ascii_lowercase();
+    for suffix in [
+        "-01", "-02", "_01", "_02", "-1", "-2", "_1", "_2", "-a", "-b",
+    ] {
+        if let Some(stem) = lower.strip_suffix(suffix)
+            && !stem.is_empty()
+        {
+            return Some(stem.to_string());
+        }
     }
+    None
+}
 
-    // Group node indices by architectural tier (0..=5), keeping only populated tiers.
-    let mut by_tier: BTreeMap<u8, Vec<usize>> = BTreeMap::new();
-    for (idx, node) in nodes.iter().enumerate() {
-        by_tier.entry(node.tier).or_default().push(idx);
-    }
-
-    // Build adjacency list of node indices for barycenter crossing minimization.
+fn build_twin_partner_map(nodes: &[VisualNode], mlag_pairs: &[(&str, &str)]) -> Vec<Option<usize>> {
+    let mut partner = vec![None; nodes.len()];
     let id_to_idx: BTreeMap<&str, usize> = nodes
         .iter()
         .enumerate()
         .map(|(i, n)| (n.id.as_str(), i))
         .collect();
-    let mut adj: Vec<Vec<usize>> = vec![Vec::new(); nodes.len()];
+
+    // 1. Explicit MLAG pairs.
+    for &(n1, n2) in mlag_pairs {
+        if let (Some(&u), Some(&v)) = (id_to_idx.get(n1), id_to_idx.get(n2))
+            && nodes[u].tier == nodes[v].tier
+            && partner[u].is_none()
+            && partner[v].is_none()
+        {
+            partner[u] = Some(v);
+            partner[v] = Some(u);
+        }
+    }
+
+    // 2. Hostname `-01`/`-02` twin pairing within the same tier.
+    let mut by_stem: BTreeMap<(u8, String), Vec<usize>> = BTreeMap::new();
+    for (idx, node) in nodes.iter().enumerate() {
+        if partner[idx].is_some() {
+            continue;
+        }
+        if let Some(stem) = twin_stem(&node.id) {
+            by_stem.entry((node.tier, stem)).or_default().push(idx);
+        }
+    }
+    for (_, mut members) in by_stem {
+        if members.len() == 2 {
+            members.sort_by(|&a, &b| nodes[a].id.cmp(&nodes[b].id));
+            let (u, v) = (members[0], members[1]);
+            partner[u] = Some(v);
+            partner[v] = Some(u);
+        }
+    }
+
+    partner
+}
+
+/// Counts crossings between adjacent ranks `upper` and `lower` given weighted adjacency.
+fn count_rank_crossings(
+    upper: &[usize],
+    lower: &[usize],
+    adj: &[Vec<(usize, f64)>],
+    pos_in_upper: &[Option<usize>],
+) -> usize {
+    let mut pairs: Vec<(usize, usize)> = Vec::new();
+    for (l_pos, &l_node) in lower.iter().enumerate() {
+        for &(nbr, _) in &adj[l_node] {
+            if let Some(u_pos) = pos_in_upper.get(nbr).copied().flatten() {
+                pairs.push((u_pos, l_pos));
+            }
+        }
+    }
+    let _ = upper;
+    let mut crossings = 0_usize;
+    for i in 0..pairs.len() {
+        for j in (i + 1)..pairs.len() {
+            let (u1, l1) = pairs[i];
+            let (u2, l2) = pairs[j];
+            if (u1 < u2 && l1 > l2) || (u1 > u2 && l1 < l2) {
+                crossings += 1;
+            }
+        }
+    }
+    crossings
+}
+
+/// Runs 6 alternating top-down + bottom-up weighted barycenter sweeps plus an adjacent-pair
+/// swap pass across sub-ranks (including virtual dummy vertices for multi-rank edges).
+#[allow(clippy::cognitive_complexity, clippy::too_many_lines)]
+fn run_sugiyama_sweeps(
+    total_verts: usize,
+    real_count: usize,
+    nodes: &[VisualNode],
+    adj: &[Vec<(usize, f64)>],
+    ranks: &mut [Vec<usize>],
+    twins: &[Option<usize>],
+) {
+    let mut x_est = vec![0.0_f64; total_verts];
+    let update_x = |row: &[usize], x_pos: &mut [f64]| {
+        for (pos, &idx) in row.iter().enumerate() {
+            #[allow(clippy::cast_precision_loss)]
+            {
+                x_pos[idx] = pos as f64;
+            }
+        }
+    };
+    for row in ranks.iter() {
+        update_x(row, &mut x_est);
+    }
+
+    let mut in_ref = vec![false; total_verts];
+    let mut scores = vec![0.0_f64; total_verts];
+
+    // 6 alternating passes: even = top-down, odd = bottom-up.
+    for pass in 0..6 {
+        let range: Vec<usize> = if pass % 2 == 0 {
+            (1..ranks.len()).collect()
+        } else {
+            (0..ranks.len().saturating_sub(1)).rev().collect()
+        };
+
+        for r in range {
+            if ranks[r].len() > BARYCENTER_TIER_LIMIT {
+                continue;
+            }
+            let ref_r = if pass % 2 == 0 { r - 1 } else { r + 1 };
+            for &idx in &ranks[ref_r] {
+                in_ref[idx] = true;
+            }
+            for &idx in &ranks[r] {
+                scores[idx] = weighted_barycenter(idx, &adj[idx], &in_ref, &x_est);
+            }
+            for &idx in &ranks[ref_r] {
+                in_ref[idx] = false;
+            }
+
+            // Average twin scores so MLAG/-01/-02 twins stay tightly paired.
+            for &idx in &ranks[r] {
+                if idx < real_count
+                    && let Some(p) = twins[idx]
+                    && ranks[r].contains(&p)
+                {
+                    let avg = f64::midpoint(scores[idx], scores[p]);
+                    scores[idx] = avg;
+                    scores[p] = avg;
+                }
+            }
+
+            ranks[r].sort_by(|&a, &b| {
+                scores[a].total_cmp(&scores[b]).then_with(|| {
+                    let pod_a = if a < real_count {
+                        nodes[a].site_pod.as_deref().unwrap_or("")
+                    } else {
+                        ""
+                    };
+                    let pod_b = if b < real_count {
+                        nodes[b].site_pod.as_deref().unwrap_or("")
+                    } else {
+                        ""
+                    };
+                    pod_a.cmp(pod_b).then_with(|| {
+                        let id_a = if a < real_count {
+                            nodes[a].id.as_str()
+                        } else {
+                            ""
+                        };
+                        let id_b = if b < real_count {
+                            nodes[b].id.as_str()
+                        } else {
+                            ""
+                        };
+                        id_a.cmp(id_b).then_with(|| a.cmp(&b))
+                    })
+                })
+            });
+            update_x(&ranks[r], &mut x_est);
+        }
+    }
+
+    // Local adjacent-pair swap pass to eliminate remaining crossings.
+    let mut pos_in_ref: Vec<Option<usize>> = vec![None; total_verts];
+    for r in 1..ranks.len() {
+        if ranks[r].len() > BARYCENTER_TIER_LIMIT || ranks[r].len() < 2 {
+            continue;
+        }
+        for (p, &u) in ranks[r - 1].iter().enumerate() {
+            pos_in_ref[u] = Some(p);
+        }
+        let mut improved = true;
+        let mut iters = 0_usize;
+        while improved && iters < 4 {
+            improved = false;
+            iters += 1;
+            for i in 0..(ranks[r].len() - 1) {
+                let u = ranks[r][i];
+                let v = ranks[r][i + 1];
+                // Keep twin pairs in deterministic ID order.
+                if u < real_count && twins[u] == Some(v) {
+                    continue;
+                }
+                let before = count_rank_crossings(&ranks[r - 1], &ranks[r], adj, &pos_in_ref);
+                ranks[r].swap(i, i + 1);
+                let after = count_rank_crossings(&ranks[r - 1], &ranks[r], adj, &pos_in_ref);
+                if after < before {
+                    improved = true;
+                } else {
+                    ranks[r].swap(i, i + 1);
+                }
+            }
+        }
+        for &u in &ranks[r - 1] {
+            pos_in_ref[u] = None;
+        }
+    }
+}
+
+#[allow(clippy::cognitive_complexity, clippy::too_many_lines)]
+fn assign_deterministic_layout(
+    nodes: &mut [VisualNode],
+    edges: &[VisualEdge],
+    groups: &mut Vec<VisualGroup>,
+    mlag_pairs: &[(&str, &str)],
+) {
+    if nodes.is_empty() {
+        return;
+    }
+
+    let real_count = nodes.len();
+    let id_to_idx: BTreeMap<&str, usize> = nodes
+        .iter()
+        .enumerate()
+        .map(|(i, n)| (n.id.as_str(), i))
+        .collect();
+
+    // Build real-node weighted adjacency for sub-rank partitioning and Sugiyama sweeps.
+    let mut raw_edges: Vec<(usize, usize, f64)> = Vec::new();
     for edge in edges {
         if let (Some(&u), Some(&v)) = (
             id_to_idx.get(edge.source.as_str()),
             id_to_idx.get(edge.target.as_str()),
         ) {
-            adj[u].push(v);
-            adj[v].push(u);
+            if u == v {
+                continue;
+            }
+            #[allow(clippy::cast_precision_loss)]
+            let mut w = (edge.bundle_count.max(1) as f64).min(8.0);
+            if nodes[u].site_pod.is_some() && nodes[u].site_pod == nodes[v].site_pod {
+                w *= 2.0;
+            }
+            raw_edges.push((u, v, w));
+        }
+    }
+
+    // Group node indices by tier (0..=6), keeping only populated tiers.
+    let mut by_tier: BTreeMap<u8, Vec<usize>> = BTreeMap::new();
+    for (idx, node) in nodes.iter().enumerate() {
+        by_tier.entry(node.tier).or_default().push(idx);
+    }
+
+    // Emit dashed Pod Group Frames (VisualGroup kind="pod") when >= 2 nodes in a tier share a pod.
+    let existing_group_ids: BTreeSet<String> = groups.iter().map(|g| g.id.clone()).collect();
+    for (&tier, members) in &by_tier {
+        let mut by_pod: BTreeMap<&str, Vec<String>> = BTreeMap::new();
+        for &idx in members {
+            if let Some(pod) = nodes[idx].site_pod.as_deref() {
+                by_pod.entry(pod).or_default().push(nodes[idx].id.clone());
+            }
+        }
+        for (pod, mut pod_members) in by_pod {
+            if pod_members.len() >= 2 {
+                pod_members.sort();
+                let gid = format!("pod:{tier}:{pod}");
+                if !existing_group_ids.contains(&gid) {
+                    groups.push(VisualGroup {
+                        id: gid,
+                        label: format!("Pod: {pod}"),
+                        kind: "pod".to_string(),
+                        member_ids: pod_members,
+                    });
+                }
+            }
         }
     }
 
     let max_per_row = 7_usize;
-    let col_spacing = 264.0_f64;
-    let row_spacing = 176.0_f64;
-    let subrow_spacing = 132.0_f64;
+    let col_spacing = 296.0_f64;
+    let subrow_spacing = 216.0_f64;
+    let row_spacing = 256.0_f64;
     let left_margin = 180.0_f64;
     let top_margin = 104.0_f64;
 
-    let mut tier_order: Vec<Vec<usize>> = by_tier.into_values().collect();
-    let widest_row = tier_order
+    // Count upward vs downward links per node for topological pre-sweep sub-rank splitting.
+    let mut up_links = vec![0_usize; real_count];
+    let mut down_links = vec![0_usize; real_count];
+    for &(u, v, _) in &raw_edges {
+        if nodes[u].tier > nodes[v].tier {
+            up_links[u] += 1;
+            down_links[v] += 1;
+        } else if nodes[v].tier > nodes[u].tier {
+            up_links[v] += 1;
+            down_links[u] += 1;
+        }
+    }
+
+    // Phase 3.2: Pre-sweep topological sub-rank splitting (never blindly chunks(7) after 1D sort!).
+    let mut ranks: Vec<Vec<usize>> = Vec::new();
+    let mut rank_tier: Vec<u8> = Vec::new();
+    for (tier, mut members) in by_tier {
+        members.sort_by(|&a, &b| {
+            let up_a = up_links[a] > 0;
+            let up_b = up_links[b] > 0;
+            up_b.cmp(&up_a)
+                .then_with(|| nodes[a].site_pod.cmp(&nodes[b].site_pod))
+                .then_with(|| up_links[b].cmp(&up_links[a]))
+                .then_with(|| nodes[a].id.cmp(&nodes[b].id))
+        });
+        let sub_count = members.len().div_ceil(max_per_row).max(1);
+        let chunk_size = members.len().div_ceil(sub_count);
+        for chunk in members.chunks(chunk_size) {
+            ranks.push(chunk.to_vec());
+            rank_tier.push(tier);
+        }
+    }
+
+    // Map each real node to its assigned sub-rank index.
+    let mut node_rank = vec![0_usize; real_count];
+    for (r_idx, row) in ranks.iter().enumerate() {
+        for &idx in row {
+            node_rank[idx] = r_idx;
+        }
+    }
+
+    // Insert virtual dummy vertices for edges spanning >= 2 sub-ranks so vertical corridors stay open.
+    let mut total_verts = real_count;
+    let mut adj: Vec<Vec<(usize, f64)>> = vec![Vec::new(); real_count];
+    for &(u, v, w) in &raw_edges {
+        let ru = node_rank[u];
+        let rv = node_rank[v];
+        if ru == rv || ru.abs_diff(rv) == 1 {
+            adj[u].push((v, w));
+            adj[v].push((u, w));
+        } else {
+            let (top_u, bot_v, r_min, r_max) = if ru < rv {
+                (u, v, ru, rv)
+            } else {
+                (v, u, rv, ru)
+            };
+            let mut prev = top_u;
+            for rank_row in ranks.iter_mut().take(r_max).skip(r_min + 1) {
+                let dummy = total_verts;
+                total_verts += 1;
+                adj.push(Vec::new());
+                rank_row.push(dummy);
+                adj[prev].push((dummy, w));
+                adj[dummy].push((prev, w));
+                prev = dummy;
+            }
+            adj[prev].push((bot_v, w));
+            adj[bot_v].push((prev, w));
+        }
+    }
+
+    let twins = build_twin_partner_map(nodes, mlag_pairs);
+    run_sugiyama_sweeps(total_verts, real_count, nodes, &adj, &mut ranks, &twins);
+
+    let widest_row = ranks
         .iter()
-        .map(|r| r.len().min(max_per_row))
+        .map(|r| r.iter().filter(|&&v| v < real_count).count())
         .max()
         .unwrap_or(1);
     #[allow(clippy::cast_precision_loss)]
     let canvas_center_x = left_margin + ((widest_row.saturating_sub(1) as f64) * col_spacing) / 2.0;
 
-    run_barycenter_sweeps(nodes, &adj, &mut tier_order);
-
-    // Assign final deterministic (x, y) coordinates centered horizontally per tier/sub-row.
+    // Assign final deterministic (x, y) coordinates centered horizontally per sub-rank,
+    // respecting wider adaptive spacing (col=296, subrow=216, row=256).
     let mut cur_y = top_margin;
-    for row in &tier_order {
-        for chunk in row.chunks(max_per_row) {
-            #[allow(clippy::cast_precision_loss)]
-            let chunk_width = (chunk.len().saturating_sub(1) as f64) * col_spacing;
-            let start_x = (canvas_center_x - chunk_width / 2.0).max(left_margin);
-            for (pos, &idx) in chunk.iter().enumerate() {
-                #[allow(clippy::cast_precision_loss)]
-                {
-                    nodes[idx].x = start_x + (pos as f64) * col_spacing;
-                    nodes[idx].y = cur_y;
-                }
+    for (r_idx, row) in ranks.iter().enumerate() {
+        if r_idx > 0 {
+            if rank_tier[r_idx] == rank_tier[r_idx - 1] {
+                cur_y += subrow_spacing;
+            } else {
+                cur_y += row_spacing;
             }
-            cur_y += subrow_spacing;
         }
-        cur_y += row_spacing - subrow_spacing;
+        let real_row: Vec<usize> = row.iter().copied().filter(|&v| v < real_count).collect();
+        #[allow(clippy::cast_precision_loss)]
+        let row_width = (real_row.len().saturating_sub(1) as f64) * col_spacing;
+        let start_x = (canvas_center_x - row_width / 2.0).max(left_margin);
+        for (pos, idx) in real_row.into_iter().enumerate() {
+            #[allow(clippy::cast_precision_loss)]
+            {
+                nodes[idx].x = start_x + (pos as f64) * col_spacing;
+                nodes[idx].y = cur_y;
+            }
+        }
     }
 }
 
-fn barycenter(node: usize, neighbors: &[usize], target_mask: &[bool], x_est: &[f64]) -> f64 {
-    let mut sum = 0.0_f64;
-    let mut count = 0_usize;
-    for &nbr in neighbors {
+fn weighted_barycenter(
+    node: usize,
+    neighbors: &[(usize, f64)],
+    target_mask: &[bool],
+    x_est: &[f64],
+) -> f64 {
+    let mut w_sum = 0.0_f64;
+    let mut total_w = 0.0_f64;
+    for &(nbr, w) in neighbors {
         if target_mask.get(nbr).copied().unwrap_or(false) {
-            sum += x_est[nbr];
-            count += 1;
+            w_sum += x_est[nbr] * w;
+            total_w += w;
         }
     }
-    if count == 0 {
+    if total_w <= f64::EPSILON {
         x_est[node]
     } else {
-        #[allow(clippy::cast_precision_loss)]
-        {
-            sum / (count as f64)
-        }
+        w_sum / total_w
     }
 }

@@ -11,6 +11,8 @@ use serde::{Deserialize, Serialize};
 pub enum VizError {
     /// Unknown semantic lens name.
     UnknownLens(String),
+    /// Unknown grouping mode name.
+    UnknownGroupBy(String),
     /// Underlying network hydration or question execution failed.
     SnapshotError(String),
 }
@@ -19,6 +21,7 @@ impl fmt::Display for VizError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::UnknownLens(name) => write!(f, "unknown visualization lens '{name}'"),
+            Self::UnknownGroupBy(name) => write!(f, "unknown topology group_by mode '{name}'"),
             Self::SnapshotError(msg) => write!(f, "snapshot visualization error: {msg}"),
         }
     }
@@ -105,6 +108,73 @@ impl FromStr for Lens {
     }
 }
 
+/// Swimlane grouping strategy for organizing nodes on the topology canvas.
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum GroupBy {
+    /// Group devices by inferred architectural network layer (default).
+    #[default]
+    ArchitecturalLayer,
+    /// Group devices by inferred site / pod prefix.
+    SitePod,
+    /// Group devices by BGP local AS or primary VRF.
+    BgpAsVrf,
+    /// Group devices by graph connected component (separates islands cleanly).
+    ConnectedComponent,
+}
+
+impl GroupBy {
+    /// All four grouping modes in canonical UI order.
+    pub const ALL: [Self; 4] = [
+        Self::ArchitecturalLayer,
+        Self::SitePod,
+        Self::BgpAsVrf,
+        Self::ConnectedComponent,
+    ];
+
+    /// Short machine-readable slug matching serde serialization.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ArchitecturalLayer => "architectural_layer",
+            Self::SitePod => "site_pod",
+            Self::BgpAsVrf => "bgp_as_vrf",
+            Self::ConnectedComponent => "connected_component",
+        }
+    }
+
+    /// Human-readable display label for toolbar dropdowns.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::ArchitecturalLayer => "Architectural Layer",
+            Self::SitePod => "Site / Pod",
+            Self::BgpAsVrf => "BGP AS / VRF",
+            Self::ConnectedComponent => "Connected Component",
+        }
+    }
+}
+
+impl fmt::Display for GroupBy {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for GroupBy {
+    type Err = VizError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "" | "layer" | "tier" | "architectural_layer" => Ok(Self::ArchitecturalLayer),
+            "site" | "pod" | "site_pod" => Ok(Self::SitePod),
+            "bgp" | "as" | "vrf" | "bgp_as_vrf" => Ok(Self::BgpAsVrf),
+            "component" | "island" | "connected_component" => Ok(Self::ConnectedComponent),
+            other => Err(VizError::UnknownGroupBy(other.to_string())),
+        }
+    }
+}
+
 /// Visual classification of a node in a [`VisualGraph`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -117,6 +187,8 @@ pub enum NodeKind {
     Host,
     /// Load-balancer virtual server (VIP).
     VirtualServer,
+    /// Multipoint shared L2/L3 broadcast segment or stretched-VLAN bus (`k >= 3` participants).
+    SharedSegment,
 }
 
 /// Semantic health/operational status of a [`VisualEdge`].
@@ -181,13 +253,20 @@ pub struct VisualNode {
     pub platform: Option<String>,
     /// Derived role tag (e.g., `"router"`, `"switch"`, `"firewall"`, `"cohort"`).
     pub role: String,
-    /// Inferred architectural network tier (`0` = Internet/Cloud, `1` = Border/FW/LB,
-    /// `2` = Spine/Core, `3` = Leaf/Dist/Router, `4` = Access/Switch, `5` = Host/VIP).
+    /// Inferred architectural network tier (`0` = External/Provider, `1` = WAN/Security Border,
+    /// `2` = Spine/Core, `3` = Leaf/Distribution, `4` = Access/L2 Switch,
+    /// `5` = Hosts/VIPs/Shared Segments, `6` = Out-of-Band/Management).
     #[serde(default)]
     pub tier: u8,
     /// Human-readable label for the architectural tier lane.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub tier_label: String,
+    /// Explicit human-readable explanation of why this node was placed in its tier/lane.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub tier_reason: String,
+    /// Optional inferred site / pod clustering key (e.g., `"prod-shrd"`, `"an25"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub site_pod: Option<String>,
     /// Deterministic X coordinate for SVG / canvas rendering.
     pub x: f64,
     /// Deterministic Y coordinate for SVG / canvas rendering.
@@ -209,6 +288,33 @@ pub struct VisualNode {
     /// Lens-specific key-value properties shown in the relationship/inspector drawer.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub metadata: BTreeMap<String, String>,
+}
+
+const fn default_bundle_count() -> usize {
+    1
+}
+
+/// Summary of an individual parallel link collapsed into a bundled [`VisualEdge`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BundledLinkSummary {
+    /// Optional source interface name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_iface: Option<String>,
+    /// Optional target interface name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_iface: Option<String>,
+    /// Human-readable link label.
+    pub label: String,
+    /// Protocol family slug.
+    pub protocol: String,
+    /// Operational/health status of this member link.
+    pub status: EdgeStatus,
+    /// Optional shared subnet or VLAN tag.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subnet_or_vlan: Option<String>,
+    /// Optional problem explanation when `status.is_problem()`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub problem_reason: Option<String>,
 }
 
 /// A single rendered relationship edge in the [`VisualGraph`] scene IR.
@@ -234,6 +340,12 @@ pub struct VisualEdge {
     pub status: EdgeStatus,
     /// `true` when the relationship is undirected/bidirectional.
     pub bidirectional: bool,
+    /// Number of parallel links collapsed into this edge (`1` for unbundled links, `>= 2` for bundles).
+    #[serde(default = "default_bundle_count")]
+    pub bundle_count: usize,
+    /// Individual links collapsed into this edge when `bundle_count >= 2`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bundled_items: Vec<BundledLinkSummary>,
     /// Lens-specific key-value attributes shown in the inspector drawer.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub metadata: BTreeMap<String, String>,
@@ -267,6 +379,12 @@ pub struct VisualGraphStats {
     pub snowflake_count: usize,
     /// `true` when elements were capped to `GraphOptions::max_elements`.
     pub truncated: bool,
+    /// Number of Management/OOB edges filtered out when `include_mgmt == false`.
+    #[serde(default)]
+    pub hidden_mgmt_edges: usize,
+    /// Number of pure-OOB devices hidden when `include_mgmt == false`.
+    #[serde(default)]
+    pub hidden_mgmt_nodes: usize,
 }
 
 /// Device-count threshold above which [`crate::build_visual_graph_from_snapshot`]
@@ -299,6 +417,12 @@ pub struct LazyDeviceSummary {
 pub struct VisualGraph {
     /// Semantic lens used to project this graph.
     pub lens: Lens,
+    /// Swimlane grouping strategy used to organize nodes.
+    #[serde(default)]
+    pub group_by: GroupBy,
+    /// Whether Management / OOB plane links and pure-OOB devices were included.
+    #[serde(default)]
+    pub include_mgmt: bool,
     /// Whether symmetry folding was enabled.
     pub folded: bool,
     /// `true` when large-fleet auto-folding (`total_devices > LARGE_FLEET_FOLD_THRESHOLD`)
@@ -319,11 +443,18 @@ pub struct VisualGraph {
     pub stats: VisualGraphStats,
 }
 
-/// Projection options controlling lens selection, symmetry folding, and `CoI` pruning.
+/// Projection options controlling lens selection, grouping, OOB filtering,
+/// symmetry folding, and `CoI` pruning.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GraphOptions {
     /// Semantic lens to project.
     pub lens: Lens,
+    /// Swimlane grouping strategy (default [`GroupBy::ArchitecturalLayer`]).
+    #[serde(default)]
+    pub group_by: GroupBy,
+    /// Include Management / OOB plane links and pure-OOB devices (default `false`).
+    #[serde(default)]
+    pub include_mgmt: bool,
     /// Fold structurally isomorphic cohorts (`>= 2` members) into `×N` super-nodes.
     pub fold_symmetry: bool,
     /// Optional cohort ID to pop open (unfold) when `fold_symmetry` is `true`.
@@ -340,6 +471,8 @@ impl Default for GraphOptions {
     fn default() -> Self {
         Self {
             lens: Lens::L3Routing,
+            group_by: GroupBy::ArchitecturalLayer,
+            include_mgmt: false,
             fold_symmetry: false,
             expand_cohort: None,
             coi_nodes: Vec::new(),

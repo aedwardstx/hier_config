@@ -37,7 +37,7 @@ use crate::service::{
     DeviceRemediationDto, FleetHealthResponse, FlowChangeDto, LazySnapshotStatsDto,
     QuestionRequest, QuestionResponse, SnapshotSummary, StageCreatedResponse, StageDiffResponse,
     StageRemediationResponse, TraceRequest, TranslateDeviceRequest, TranslateDeviceResponse,
-    parse_lens_param,
+    parse_group_by_param, parse_lens_param,
 };
 
 /// Request body for `POST /api/v1/datasets/load`.
@@ -65,6 +65,11 @@ pub struct LoadDirectoryRequest {
 pub struct GraphQuery {
     /// Semantic lens name (`l1_interfaces`, `l2_stp`, `l3_routing`, `vrf_evpn_multicast`, `security_nat`, `epistemic_trust`).
     pub lens: Option<String>,
+    /// Swimlane grouping strategy (`architectural_layer`, `site_pod`, `bgp_as_vrf`, `connected_component`).
+    pub group_by: Option<String>,
+    /// Include Management / OOB plane links and pure-OOB devices (default `false`).
+    #[serde(default)]
+    pub include_mgmt: bool,
     /// Enable symmetry folding (`×N` + snowflake pop-out).
     #[serde(default)]
     pub fold: bool,
@@ -914,6 +919,7 @@ async fn get_graph(
     Query(query): Query<GraphQuery>,
 ) -> Result<Response, ServerError> {
     let lens = parse_lens_param(query.lens.as_deref())?;
+    let group_by = parse_group_by_param(query.group_by.as_deref())?;
     let coi_nodes: Vec<String> = query.coi.as_deref().map_or_default(|s| {
         s.split(',')
             .map(str::trim)
@@ -923,6 +929,8 @@ async fn get_graph(
     });
     let opts = GraphOptions {
         lens,
+        group_by,
+        include_mgmt: query.include_mgmt,
         fold_symmetry: query.fold,
         expand_cohort: query.expand_cohort,
         coi_nodes,
@@ -932,9 +940,11 @@ async fn get_graph(
     let svc = app_svc(&state);
     let graph = run_blocking(move || svc.get_graph(&principal, &id, &opts)).await?;
     let etag = format!(
-        "\"rev-{}-{}-{}\"",
+        "\"rev-{}-{}-{}-{}-{}\"",
         state.registry.revision(),
         lens.as_str(),
+        group_by.as_str(),
+        query.include_mgmt,
         query.fold
     );
 
