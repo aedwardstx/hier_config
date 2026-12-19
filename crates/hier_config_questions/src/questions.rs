@@ -3527,7 +3527,7 @@ impl EdgesQuestion {
                     .execute_adjacencies(&adjacencies),
             );
         }
-        self.execute_topology(topology)
+        self.execute_topology(snapshot, topology)
     }
 
     /// Extracts matching edges from an already-compiled [`Dataplane`].
@@ -3539,7 +3539,7 @@ impl EdgesQuestion {
                     .execute(dataplane),
             );
         }
-        self.execute_topology(dataplane.topology())
+        self.execute_topology(dataplane.snapshot(), dataplane.topology())
     }
 
     fn finish_eigrp(&self, mut table: AnswerTable) -> AnswerTable {
@@ -3549,7 +3549,11 @@ impl EdgesQuestion {
         table
     }
 
-    fn execute_topology(&self, topology: &SynthesizedTopology) -> AnswerTable {
+    fn execute_topology(
+        &self,
+        snapshot: &NetworkSnapshot,
+        topology: &SynthesizedTopology,
+    ) -> AnswerTable {
         match self.edge_type {
             EdgeType::Layer1 => self.collect_edges(
                 "edges_layer1",
@@ -3585,15 +3589,24 @@ impl EdgesQuestion {
                 answer_columns! {
                     "node1": Str, "interface1": Str, "ip1": Str, "node2": Str,
                     "interface2": Str, "ip2": Str, "prefix": Str, "vrf": Str,
+                    "mtu1": Int, "mtu2": Int, "mtu_mismatch": Bool,
                 },
                 topology.layer3.edges(),
                 topology.layer3.edges().len(),
                 |e| (&e.node1.node, &e.node2.node),
-                |e| answer_row! {
-                    "node1" => e.node1.node.clone(), "interface1" => e.node1.interface.clone(),
-                    "ip1" => e.ip1.to_string(), "node2" => e.node2.node.clone(),
-                    "interface2" => e.node2.interface.clone(), "ip2" => e.ip2.to_string(),
-                    "prefix" => e.prefix.to_string(), "vrf" => e.vrf.clone(),
+                |e| {
+                    let mtu1 = hier_config_topology::resolve_l3_endpoint_mtu(snapshot, &e.node1);
+                    let mtu2 = hier_config_topology::resolve_l3_endpoint_mtu(snapshot, &e.node2);
+                    let mtu_mismatch = mtu1.mtu != mtu2.mtu
+                        && !hier_config_ir::is_loopback_interface_name(&e.node1.interface)
+                        && !hier_config_ir::is_loopback_interface_name(&e.node2.interface);
+                    answer_row! {
+                        "node1" => e.node1.node.clone(), "interface1" => e.node1.interface.clone(),
+                        "ip1" => e.ip1.to_string(), "node2" => e.node2.node.clone(),
+                        "interface2" => e.node2.interface.clone(), "ip2" => e.ip2.to_string(),
+                        "prefix" => e.prefix.to_string(), "vrf" => e.vrf.clone(),
+                        "mtu1" => mtu1.mtu, "mtu2" => mtu2.mtu, "mtu_mismatch" => mtu_mismatch,
+                    }
                 },
             ),
             EdgeType::Eigrp => crate::eigrp_rip::EigrpEdgesQuestion::new()
@@ -3696,7 +3709,7 @@ impl InterfacePropertiesQuestion {
     pub fn execute(&self, snapshot: &NetworkSnapshot) -> AnswerTable {
         let columns = answer_columns! {
             "node": Str, "interface": Str, "interface_type": Str, "active": Bool,
-            "vrf": Str, "description": Str, "mtu": Int, "bandwidth": Int,
+            "vrf": Str, "description": Str, "mtu": Int, "mtu_source": Str, "bandwidth": Int,
             "snmp_trap_link_status": Bool, "ipv4_addresses": List,
             "ipv6_addresses": List, "switchport_mode": Str, "access_vlan": Int,
             "native_vlan": Int, "allowed_vlans": List, "bundle_id": Str,
@@ -3722,6 +3735,8 @@ impl InterfacePropertiesQuestion {
                     .map(AnswerValue::from)
                     .collect();
 
+                let eff_mtu = hier_config_ir::effective_mtu(device, iface_name);
+
                 rows.push(
                     answer_row! {
                         "node" => node_name.clone(),
@@ -3729,7 +3744,8 @@ impl InterfacePropertiesQuestion {
                         "interface_type" => classify_interface_type(iface_name, iface),
                         "active" => iface.enabled, "vrf" => effective_vrf,
                         "description" => iface.description().map(str::to_owned),
-                        "mtu" => iface.mtu,
+                        "mtu" => eff_mtu.mtu,
+                        "mtu_source" => eff_mtu.source.as_str(),
                         "bandwidth" => hier_config_ir::effective_interface_bandwidth_kbps_with_ext( &device.neutral, device.vendor_ext.as_deref(), iface_name, ) .and_then(|bw| i64::try_from(bw).ok()),
                         "snmp_trap_link_status" => iface.snmp_trap_link_status().unwrap_or(true),
                         "ipv4_addresses" => ipv4s,

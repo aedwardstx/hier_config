@@ -40,6 +40,11 @@ pub use fact_bundle::{
     ArpEntry, DeviceFactBundle, EndpointLocation, FactBundleReport, InterfaceOperStatus,
     LldpNeighborEntry, MacTableEntry, OperationalFactBundle, canonicalize_mac_address,
 };
+pub use hier_config_ir::{
+    DEFAULT_ETHERNET_IP_MTU, DEFAULT_GRE_IPV4_MTU, DEFAULT_IPSEC_TUNNEL_MTU, DEFAULT_LOOPBACK_MTU,
+    DEFAULT_PROCURVE_JUMBO_MTU, EffectiveMtu, MtuSource, effective_mtu,
+    effective_mtu_for_device_with_default, effective_mtu_with_ext,
+};
 pub use isp::{
     BgpPeerInfo, BorderInterfaceInfo, IspAnnouncement, IspAttachment, IspConfiguration, IspFilter,
     IspModelingSummary, IspNodeInfo, IspPeerEndpoint, IspPeeringInfo, NodeInterfacePair,
@@ -50,7 +55,10 @@ pub use layer2::{
     BroadcastDomainBoundary, EffectiveSwitchportSettings, Layer2Edge, Layer2Node, Layer2Topology,
     effective_switchport_settings, is_l3_boundary_interface, is_svi_operationally_up,
 };
-pub use layer3::{Layer3Edge, Layer3Topology, deterministic_link_local_ipv6};
+pub use layer3::{
+    Layer3Edge, Layer3MtuMismatch, Layer3Topology, deterministic_link_local_ipv6,
+    resolve_l3_endpoint_mtu,
+};
 pub use nfv_sdwan::{
     InlineNfvHop, MAX_INLINE_NFV_CHAIN_DEPTH, SdWanOverlayEdge, synthesize_sdwan_overlay_edges,
     synthesize_transparent_nfv_l3_edges,

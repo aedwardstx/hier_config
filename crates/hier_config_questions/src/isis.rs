@@ -122,7 +122,19 @@ define_table_question! {
                     let (bfd_enabled, bfd_compatible) = evaluate_isis_bfd_compatibility(
                         &device.neutral, &local, remote_dev.map(|d| &d.neutral), remote_binding.as_ref(),
                     );
-                    let (status, reason) = evaluate_isis_pair(&local, remote_binding.as_ref(), bfd_enabled, bfd_compatible);
+                    let mtu_mismatch = remote_dev.is_some_and(|rd| {
+                        !hier_config_ir::is_loopback_interface_name(&iface.name)
+                            && !hier_config_ir::is_loopback_interface_name(&remote_iface)
+                            && hier_config_ir::effective_mtu(device, &iface.name).mtu
+                                != hier_config_ir::effective_mtu(rd, &remote_iface).mtu
+                    });
+                    let (status, reason) = evaluate_isis_pair(
+                        &local,
+                        remote_binding.as_ref(),
+                        bfd_enabled,
+                        bfd_compatible,
+                        mtu_mismatch,
+                    );
                     let adj_match = established.iter().find(|a| {
                         a.node == *device_name && a.interface == iface.name
                             && a.remote_node == remote_node && a.remote_interface == remote_iface
@@ -171,6 +183,7 @@ fn evaluate_isis_pair(
     remote_opt: Option<&IsisInterfaceBinding<'_>>,
     bfd_enabled: bool,
     bfd_compatible: bool,
+    mtu_mismatch: bool,
 ) -> (IsisSessionStatus, &'static str) {
     let Some(remote) = remote_opt else {
         return if local.passive {
@@ -230,6 +243,10 @@ fn evaluate_isis_pair(
     let l2_ok = common_level.supports_l2();
     if !l1_ok && !l2_ok {
         return (IsisSessionStatus::AreaMismatch, "IS-IS L1 area ID mismatch");
+    }
+
+    if mtu_mismatch {
+        return (IsisSessionStatus::Incompatible, "IS-IS IP MTU mismatch");
     }
 
     if bfd_enabled && !bfd_compatible {
