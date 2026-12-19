@@ -1,30 +1,21 @@
 //! Lossless round-trip tests for Spanning Tree Protocol (STP / RSTP / MSTP)
 //! lowering and emission across Cisco IOS, Arista EOS, Cisco NX-OS, and Juniper Junos.
 
-use crate::common::{lower_raw, tree_lines};
-use hier_config_codecs::{lower_tree, render_tree};
-use hier_config_core::{Platform, Tree};
-use hier_config_ir::{RenderMode, StpMode};
+use crate::common::{assert_all, assert_eqs, assert_zero_residual_roundtrip};
+use hier_config_core::Platform;
+use hier_config_ir::{NeutralDeviceConfig, StpMode};
 
-fn assert_stp_roundtrip(platform: Platform, raw: &str, expected_mode: StpMode) {
-    let tree = Tree::from_str(platform, raw).expect("parse config");
-    let ir1 = lower_tree(&tree).expect("lower initial");
-    assert!(
-        ir1.residual.is_empty(),
-        "expected zero residual lines for {platform:?}, got: {:?}",
-        tree_lines(&ir1.residual.tree)
-    );
-    let stp = ir1.neutral.stp().expect("model.stp populated");
-    assert_eq!(stp.mode, expected_mode);
-
-    let rendered = render_tree(&ir1, platform, RenderMode::Strict).expect("render strict");
-    let ir2 = lower_tree(&rendered.tree).expect("re-lower rendered");
+fn assert_stp_roundtrip(
+    platform: Platform,
+    raw: &str,
+    expected_mode: StpMode,
+) -> NeutralDeviceConfig {
+    let ir = assert_zero_residual_roundtrip(platform, raw);
     assert_eq!(
-        ir1.neutral,
-        ir2.neutral,
-        "lossless STP round-trip mismatch on {platform:?}:\n{:?}",
-        tree_lines(&rendered.tree)
+        ir.neutral.stp().expect("model.stp populated").mode,
+        expected_mode
     );
+    ir
 }
 
 #[test]
@@ -49,29 +40,21 @@ interface GigabitEthernet0/2
  spanning-tree portfast
  spanning-tree bpduguard enable
 ";
-    assert_stp_roundtrip(Platform::CiscoIos, cfg, StpMode::RapidPvst);
-
-    let ir = lower_raw(Platform::CiscoIos, cfg);
+    let ir = assert_stp_roundtrip(Platform::CiscoIos, cfg, StpMode::RapidPvst);
     let stp = ir.neutral.stp().expect("stp");
-    assert_eq!(stp.bridge_priority, Some(8192));
-    assert_eq!(stp.vlan_priorities.get(&10), Some(&4096));
-    assert_eq!(stp.vlan_priorities.get(&20), Some(&16384));
-    assert_eq!(stp.vlan_priorities.get(&30), Some(&16384));
-    assert_eq!(stp.vlan_priorities.get(&31), Some(&16384));
-
-    let g1_stp = ir.neutral.interfaces["GigabitEthernet0/1"]
+    let g1 = ir.neutral.interfaces["GigabitEthernet0/1"]
         .stp()
-        .expect("g1 stp");
-    assert_eq!(g1_stp.cost, Some(19));
-    assert_eq!(g1_stp.port_priority, Some(64));
-    assert!(g1_stp.root_guard);
-    assert!(!g1_stp.portfast);
-
-    let g2_stp = ir.neutral.interfaces["GigabitEthernet0/2"]
+        .expect("g1");
+    let g2 = ir.neutral.interfaces["GigabitEthernet0/2"]
         .stp()
-        .expect("g2 stp");
-    assert!(g2_stp.portfast);
-    assert!(g2_stp.bpdu_guard);
+        .expect("g2");
+    assert_all!(g1.root_guard; !g1.portfast; g2.portfast; g2.bpdu_guard);
+    assert_eqs!(
+        stp.bridge_priority => Some(8192); stp.vlan_priorities.get(&10) => Some(&4096);
+        stp.vlan_priorities.get(&20) => Some(&16384); stp.vlan_priorities.get(&30) => Some(&16384);
+        stp.vlan_priorities.get(&31) => Some(&16384);
+        g1.cost => Some(19); g1.port_priority => Some(64);
+    );
 }
 
 #[test]

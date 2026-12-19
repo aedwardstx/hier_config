@@ -5,8 +5,8 @@
 use std::net::Ipv4Addr;
 
 use crate::common::{
-    assert_contains_all, assert_render_dump_contains, assert_zero_residual, has_def, ip4,
-    lower_raw, render_and_relower, v4_pfx, v6_pfx,
+    assert_all, assert_contains_all, assert_eqs, assert_render_dump_contains, assert_zero_residual,
+    bgp0, has_def, ip4, lower_raw, render_and_relower, v4_pfx, v6_pfx,
 };
 use hier_config_core::Platform;
 use hier_config_ir::{EigrpKValues, NatDirection, NatKind, StructureId, StructureKind};
@@ -30,29 +30,22 @@ interface Vlan20
 ";
     let ir = lower_raw(Platform::AristaEos, cfg);
     let v10 = &ir.neutral.interfaces["Vlan10"];
-    assert!(v10.ipv4_addresses().contains(&v4_pfx("10.10.10.1/24")));
-    assert!(v10.ipv4_addresses().contains(&v4_pfx("10.10.20.1/24")));
-    assert!(v10.ipv6_addresses().contains(&v6_pfx("2001:db8:10::1/64")));
-    assert!(
+    let (rendered, ir2) = render_and_relower(&ir, Platform::AristaEos);
+    assert_all!(
+        v10.ipv4_addresses().contains(&v4_pfx("10.10.10.1/24")),
+        v10.ipv4_addresses().contains(&v4_pfx("10.10.20.1/24")),
+        v10.ipv6_addresses().contains(&v6_pfx("2001:db8:10::1/64")),
         ir.neutral.interfaces["Vlan20"]
             .ipv4_addresses()
-            .contains(&v4_pfx("10.20.20.1/24"))
-    );
-
-    let (rendered_tree, ir2) = render_and_relower(&ir, Platform::AristaEos);
-    assert!(
-        rendered_tree
+            .contains(&v4_pfx("10.20.20.1/24")),
+        rendered
             .dump_simple(false)
             .join("\n")
-            .contains("ip virtual-router mac-address 00:1c:73:00:dc:01")
+            .contains("ip virtual-router mac-address 00:1c:73:00:dc:01"),
     );
-    assert_eq!(
-        ir.neutral.interfaces["Vlan10"],
-        ir2.neutral.interfaces["Vlan10"]
-    );
-    assert_eq!(
-        ir.neutral.interfaces["Vlan20"],
-        ir2.neutral.interfaces["Vlan20"]
+    assert_eqs!(
+        ir.neutral.interfaces["Vlan10"] => ir2.neutral.interfaces["Vlan10"],
+        ir.neutral.interfaces["Vlan20"] => ir2.neutral.interfaces["Vlan20"],
     );
 }
 
@@ -99,34 +92,32 @@ router bgp 65101
         .bgp_processes
         .iter()
         .find(|p| p.vrf == "TENANT1")
-        .expect("TENANT1 BGP process must exist");
-    assert!(vrf_bgp.redistribute_connected);
-    assert!(vrf_bgp.redistribute_static);
-    assert!(
+        .expect("TENANT1 BGP");
+    let nbr = &vrf_bgp.neighbors[&ip4(10, 255, 255, 2)];
+    let vrf = &ir.neutral.vrfs["TENANT1"];
+    let l3 = &ir.neutral.vxlan_vnis().unwrap()[&50001];
+    assert_all!(
+        vrf_bgp.redistribute_connected,
+        vrf_bgp.redistribute_static,
         vrf_bgp
             .ipv6_unicast
             .as_ref()
             .is_some_and(|v6| v6.redistribute_connected),
-        "VRF address-family ipv6 redistribute connected must be lowered"
+        nbr.next_hop_self,
+        nbr.send_community,
+        vrf.import_route_targets.contains("50001:50001"),
+        vrf.export_route_targets.contains("50001:50001"),
+        l3.is_l3,
+        l3.import_rts.contains("50001:50001"),
+        l3.export_rts.contains("50001:50001"),
     );
-
-    let nbr = &vrf_bgp.neighbors[&ip4(10, 255, 255, 2)];
-    assert_eq!(nbr.remote_as, Some(65102));
-    assert_eq!(nbr.import_policy.as_deref(), Some("RM_MLAG_IN"));
-    assert!(nbr.next_hop_self);
-    assert!(nbr.send_community);
-
-    let vrf = &ir.neutral.vrfs["TENANT1"];
-    assert_eq!(vrf.route_distinguisher.as_deref(), Some("10.255.0.1:50001"));
-    assert!(vrf.import_route_targets.contains("50001:50001"));
-    assert!(vrf.export_route_targets.contains("50001:50001"));
-
-    let l3_vni = &ir.neutral.vxlan_vnis().unwrap()[&50001];
-    assert!(l3_vni.is_l3);
-    assert_eq!(l3_vni.vrf.as_deref(), Some("TENANT1"));
-    assert_eq!(l3_vni.source_interface.as_deref(), Some("Loopback1"));
-    assert!(l3_vni.import_rts.contains("50001:50001"));
-    assert!(l3_vni.export_rts.contains("50001:50001"));
+    assert_eqs!(
+        nbr.remote_as => Some(65102),
+        nbr.import_policy.as_deref() => Some("RM_MLAG_IN"),
+        vrf.route_distinguisher.as_deref() => Some("10.255.0.1:50001"),
+        l3.vrf.as_deref() => Some("TENANT1"),
+        l3.source_interface.as_deref() => Some("Loopback1"),
+    );
 }
 
 // P1 #8832: Arista EOS EVPN RIB / Type-5 routes from external non-EVPN peers
@@ -165,39 +156,33 @@ router bgp 65200
          redistribute connected
 ";
     let ir = lower_raw(Platform::AristaEos, cfg);
-    let l2 = &ir.neutral.vxlan_vnis().unwrap()[&10010];
-    assert!(!l2.is_l3);
-    assert_eq!(l2.vlan, Some(10));
-    assert_eq!(
-        l2.source_interface.as_deref(),
-        Some("Loopback1"),
-        "lowercase loopback1 must canonicalize to Loopback1 for VTEP IP resolution"
-    );
-    assert!(l2.export_rts.contains("65200:10010"));
-
-    let l3 = &ir.neutral.vxlan_vnis().unwrap()[&50100];
-    assert!(l3.is_l3);
-    assert_eq!(l3.vrf.as_deref(), Some("PROD"));
-    assert_eq!(l3.source_interface.as_deref(), Some("Loopback1"));
-    assert_eq!(l3.route_distinguisher.as_deref(), Some("10.254.0.1:50100"));
-    assert!(l3.import_rts.contains("65200:50100"));
-    assert!(l3.export_rts.contains("65200:50100"));
-
-    let prod_bgp = ir
+    let vnis = ir.neutral.vxlan_vnis().unwrap();
+    let (l2, l3) = (&vnis[&10010], &vnis[&50100]);
+    let prod = ir
         .neutral
         .routing
         .bgp_processes
         .iter()
         .find(|p| p.vrf == "PROD")
         .expect("PROD BGP");
-    assert_eq!(
-        prod_bgp.neighbors[&ip4(198, 51, 100, 2)].remote_as,
-        Some(65999)
+    assert_all!(
+        !l2.is_l3,
+        l2.export_rts.contains("65200:10010"),
+        l3.is_l3,
+        l3.import_rts.contains("65200:50100"),
+        l3.export_rts.contains("65200:50100"),
+        prod.redistribute_connected,
     );
-    assert!(prod_bgp.redistribute_connected);
-
     let (_, ir2) = render_and_relower(&ir, Platform::AristaEos);
-    assert_eq!(ir.neutral.vxlan_vnis(), ir2.neutral.vxlan_vnis());
+    assert_eqs!(
+        l2.vlan => Some(10),
+        l2.source_interface.as_deref() => Some("Loopback1"),
+        l3.vrf.as_deref() => Some("PROD"),
+        l3.source_interface.as_deref() => Some("Loopback1"),
+        l3.route_distinguisher.as_deref() => Some("10.254.0.1:50100"),
+        prod.neighbors[&ip4(198, 51, 100, 2)].remote_as => Some(65999),
+        ir.neutral.vxlan_vnis() => ir2.neutral.vxlan_vnis(),
+    );
 }
 
 // P1 #3582: NX-OS standalone EVPN/VXLAN fabric configs
@@ -236,28 +221,8 @@ router bgp 65001
       address-family ipv4 unicast
 ";
     let ir = lower_raw(Platform::CiscoNxos, cfg);
-
-    assert!(ir.neutral.interfaces.contains_key("loopback1"));
-    let l2 = &ir.neutral.vxlan_vnis().unwrap()[&10010];
-    assert!(!l2.is_l3);
-    assert_eq!(l2.vlan, Some(10));
-    assert_eq!(
-        l2.source_interface.as_deref(),
-        Some("loopback1"),
-        "NX-OS source-interface Loopback1 must canonicalize to loopback1 matching model.interfaces"
-    );
-    assert_eq!(l2.route_distinguisher.as_deref(), Some("65001:10010"));
-    assert!(l2.import_rts.contains("65001:10010"));
-    assert!(l2.export_rts.contains("65001:10010"));
-
-    let l3 = &ir.neutral.vxlan_vnis().unwrap()[&50001];
-    assert!(l3.is_l3);
-    assert_eq!(l3.vrf.as_deref(), Some("TENANT1"));
-    assert_eq!(l3.source_interface.as_deref(), Some("loopback1"));
-    assert_eq!(l3.route_distinguisher.as_deref(), Some("65001:50001"));
-    assert!(l3.import_rts.contains("65001:50001"));
-    assert!(l3.export_rts.contains("65001:50001"));
-
+    let vnis = ir.neutral.vxlan_vnis().unwrap();
+    let (l2, l3) = (&vnis[&10010], &vnis[&50001]);
     let vrf_bgp = ir
         .neutral
         .routing
@@ -265,10 +230,26 @@ router bgp 65001
         .iter()
         .find(|p| p.vrf == "TENANT1")
         .expect("TENANT1 BGP");
-    assert_eq!(vrf_bgp.neighbors[&ip4(10, 1, 1, 2)].remote_as, Some(65002));
-
+    assert_all!(
+        ir.neutral.interfaces.contains_key("loopback1"),
+        !l2.is_l3,
+        l2.import_rts.contains("65001:10010"),
+        l2.export_rts.contains("65001:10010"),
+        l3.is_l3,
+        l3.import_rts.contains("65001:50001"),
+        l3.export_rts.contains("65001:50001"),
+    );
     let (_, ir2) = render_and_relower(&ir, Platform::CiscoNxos);
-    assert_eq!(ir.neutral.vxlan_vnis(), ir2.neutral.vxlan_vnis());
+    assert_eqs!(
+        l2.vlan => Some(10),
+        l2.source_interface.as_deref() => Some("loopback1"),
+        l2.route_distinguisher.as_deref() => Some("65001:10010"),
+        l3.vrf.as_deref() => Some("TENANT1"),
+        l3.source_interface.as_deref() => Some("loopback1"),
+        l3.route_distinguisher.as_deref() => Some("65001:50001"),
+        vrf_bgp.neighbors[&ip4(10, 1, 1, 2)].remote_as => Some(65002),
+        ir.neutral.vxlan_vnis() => ir2.neutral.vxlan_vnis(),
+    );
 }
 
 // P2 High #8654: NX-OS `no route-map <name>` negation directives
@@ -287,22 +268,17 @@ route-map RM_PARTIAL permit 20
 no route-map RM_PARTIAL permit 10
 ";
     let ir = lower_raw(Platform::CiscoNxos, cfg);
-    assert!(!ir.neutral.policy.route_policies.contains_key("RM_DELETED"));
-    assert!(!has_def(
-        &ir.neutral,
-        StructureKind::RoutePolicy,
-        "RM_DELETED"
-    ));
-
+    assert_all!(
+        !ir.neutral.policy.route_policies.contains_key("RM_DELETED"),
+        !has_def(&ir.neutral, StructureKind::RoutePolicy, "RM_DELETED"),
+    );
     let partial = &ir.neutral.policy.route_policies["RM_PARTIAL"];
-    assert_eq!(partial.statements.len(), 1);
-    assert_eq!(partial.statements[0].sequence, Some(20));
-    assert_eq!(partial.statements[0].set_local_preference, Some(220));
-
     let (_, ir2) = render_and_relower(&ir, Platform::CiscoNxos);
-    assert_eq!(
-        ir.neutral.policy.route_policies,
-        ir2.neutral.policy.route_policies
+    assert_eqs!(
+        partial.statements.len() => 1,
+        partial.statements[0].sequence => Some(20),
+        partial.statements[0].set_local_preference => Some(220),
+        ir.neutral.policy.route_policies => ir2.neutral.policy.route_policies,
     );
 }
 
@@ -381,26 +357,26 @@ interface Ethernet1/4
   spanning-tree guard loop
 ";
     let ir = lower_raw(Platform::CiscoNxos, cfg);
-    assert!(ir.neutral.stp().is_some());
-
-    let e1 = ir.neutral.interfaces["Ethernet1/1"].stp().expect("e1 stp");
-    assert!(e1.portfast);
-    assert!(e1.bpdu_guard);
-
-    let e2 = ir.neutral.interfaces["Ethernet1/2"].stp().expect("e2 stp");
-    assert!(e2.portfast);
-    assert!(e2.bpdu_filter, "bpdufilter enable must set bpdu_filter");
-
-    let e3 = ir.neutral.interfaces["Ethernet1/3"].stp().expect("e3 stp");
-    assert!(!e3.portfast, "port type normal must clear edge/portfast");
-    assert!(!e3.bpdu_guard, "bpduguard disable must clear bpdu_guard");
-    assert!(!e3.root_guard, "guard none must clear root_guard");
-    assert!(!e3.loop_guard, "guard none must clear loop_guard");
-
-    let e4 = ir.neutral.interfaces["Ethernet1/4"].stp().expect("e4 stp");
-    assert!(e4.network_port, "port type network must set network_port");
-    assert!(e4.loop_guard, "guard loop must set loop_guard");
-
+    let stp = |n: &str| ir.neutral.interfaces[n].stp().expect(n);
+    let (e1, e2, e3, e4) = (
+        stp("Ethernet1/1"),
+        stp("Ethernet1/2"),
+        stp("Ethernet1/3"),
+        stp("Ethernet1/4"),
+    );
+    assert_all!(
+        ir.neutral.stp().is_some(),
+        e1.portfast,
+        e1.bpdu_guard,
+        e2.portfast,
+        e2.bpdu_filter,
+        !e3.portfast,
+        !e3.bpdu_guard,
+        !e3.root_guard,
+        !e3.loop_guard,
+        e4.network_port,
+        e4.loop_guard,
+    );
     assert_render_dump_contains(
         &ir,
         Platform::CiscoNxos,
@@ -432,29 +408,17 @@ router eigrp CORE
     metric weights 0 1 1 1 0 0 0
 ";
     let ir = lower_raw(Platform::CiscoNxos, cfg);
-    let p100 = ir
-        .neutral
-        .routing
-        .eigrp_processes
-        .iter()
-        .find(|p| p.asn == 100)
-        .expect("EIGRP 100");
-    assert_eq!(p100.router_id, Some(Ipv4Addr::new(10, 0, 0, 1)));
-    assert_eq!(p100.k_values, EigrpKValues::new_wide(1, 0, 2, 0, 0, 3));
-    assert_eq!(p100.rib_scale, Some(128));
-    assert!(p100.auto_summary);
-    assert!(p100.redistribute_static);
-
-    let p200 = ir
-        .neutral
-        .routing
-        .eigrp_processes
-        .iter()
-        .find(|p| p.asn == 200)
-        .expect("Named EIGRP CORE with autonomous-system 200");
-    assert_eq!(p200.router_id, Some(Ipv4Addr::new(10, 0, 0, 2)));
-    assert_eq!(p200.k_values, EigrpKValues::new(1, 1, 1, 0, 0));
-
+    let eigrp = &ir.neutral.routing.eigrp_processes;
+    let p100 = eigrp.iter().find(|p| p.asn == 100).expect("EIGRP 100");
+    let p200 = eigrp.iter().find(|p| p.asn == 200).expect("EIGRP 200");
+    assert_all!(p100.auto_summary, p100.redistribute_static);
+    assert_eqs!(
+        p100.router_id => Some(Ipv4Addr::new(10, 0, 0, 1)),
+        p100.k_values => EigrpKValues::new_wide(1, 0, 2, 0, 0, 3),
+        p100.rib_scale => Some(128),
+        p200.router_id => Some(Ipv4Addr::new(10, 0, 0, 2)),
+        p200.k_values => EigrpKValues::new(1, 1, 1, 0, 0),
+    );
     assert_render_dump_contains(
         &ir,
         Platform::CiscoNxos,
@@ -516,24 +480,15 @@ router bgp 65001
    neighbor 10.0.0.2 import-localpref 250
 ";
     let ir = lower_raw(Platform::AristaEos, cfg);
-    let bgp = &ir.neutral.routing.bgp_processes[0];
-    let nbr_pol_name = bgp.neighbors[&ip4(10, 0, 0, 2)]
+    let bgp = bgp0(&ir.neutral);
+    let nbr_pol = bgp.neighbors[&ip4(10, 0, 0, 2)]
         .import_policy
         .as_deref()
-        .expect("neighbor import_policy");
-    assert_eq!(
-        ir.neutral.policy.route_policies[nbr_pol_name].statements[0].set_local_preference,
-        Some(250)
-    );
-    let pg_pol_name = bgp.peer_groups["UPSTREAM"]
+        .expect("nbr pol");
+    let pg_pol = bgp.peer_groups["UPSTREAM"]
         .import_policy
         .as_deref()
-        .expect("pg import_policy");
-    assert_eq!(
-        ir.neutral.policy.route_policies[pg_pol_name].statements[0].set_local_preference,
-        Some(150)
-    );
-
+        .expect("pg pol");
     let (rendered_tree, ir2) = render_and_relower(&ir, Platform::AristaEos);
     let rendered_text = rendered_tree.dump_simple(false).join("\n");
     assert_contains_all(
@@ -544,13 +499,11 @@ router bgp 65001
         ],
     );
     assert!(!rendered_text.contains("route-map __eos_import_localpref_"));
-    assert_eq!(
-        ir.neutral.routing.bgp_processes,
-        ir2.neutral.routing.bgp_processes
-    );
-    assert_eq!(
-        ir.neutral.policy.route_policies,
-        ir2.neutral.policy.route_policies
+    assert_eqs!(
+        ir.neutral.policy.route_policies[nbr_pol].statements[0].set_local_preference => Some(250),
+        ir.neutral.policy.route_policies[pg_pol].statements[0].set_local_preference => Some(150),
+        ir.neutral.routing.bgp_processes => ir2.neutral.routing.bgp_processes,
+        ir.neutral.policy.route_policies => ir2.neutral.policy.route_policies,
     );
 }
 
@@ -573,21 +526,21 @@ interface Ethernet1
    ip nat source dynamic access-list ACL_INVALID_DST overload
 ";
     let ir = lower_raw(Platform::AristaEos, cfg);
-    assert!(
+    let rule = &ir.neutral.nat_rules()[0];
+    assert_all!(
         ir.neutral
             .nat_pools()
-            .is_some_and(|m| m.contains_key("NAT_POOL1"))
+            .is_some_and(|m| m.contains_key("NAT_POOL1")),
+        rule.overload
     );
-    assert_eq!(ir.neutral.nat_pools().unwrap()["NAT_POOL1"].prefix_len, 28);
-
-    // Valid source-only ACL rule is lowered; invalid destination/port ACL rule is rejected.
-    assert_eq!(ir.neutral.nat_rules().len(), 1);
-    let rule = &ir.neutral.nat_rules()[0];
-    assert_eq!(rule.direction, NatDirection::Source);
-    assert_eq!(rule.kind, NatKind::DynamicPool);
-    assert_eq!(rule.match_acl.as_deref(), Some("ACL_VALID_SRC"));
-    assert_eq!(rule.pool_name.as_deref(), Some("NAT_POOL1"));
-    assert!(rule.overload);
+    assert_eqs!(
+        ir.neutral.nat_pools().unwrap()["NAT_POOL1"].prefix_len => 28,
+        ir.neutral.nat_rules().len() => 1,
+        rule.direction => NatDirection::Source,
+        rule.kind => NatKind::DynamicPool,
+        rule.match_acl.as_deref() => Some("ACL_VALID_SRC"),
+        rule.pool_name.as_deref() => Some("NAT_POOL1"),
+    );
 }
 
 #[test]

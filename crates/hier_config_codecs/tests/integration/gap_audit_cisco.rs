@@ -10,8 +10,8 @@
 //!    - `emit(lower(emit(model)))` produces the exact same lines as `emit(model)`
 
 use crate::common::{
-    assert_full_reversibility, assert_render_contains, assert_zero_residual_and_lossless, ip4,
-    ipv4_acl, residual_lines,
+    assert_all, assert_eqs, assert_full_reversibility, assert_render_contains,
+    assert_zero_residual_and_lossless, bgp0, ip4, ipv4_acl, residual_lines,
 };
 
 use hier_config_core::Platform;
@@ -35,14 +35,12 @@ vrf definition TENANT
   exit-address-family
 ";
     let ir = assert_zero_residual_and_lossless(Platform::CiscoIos, raw);
-
-    let vrf = ir.neutral.vrfs.get("TENANT").expect("TENANT VRF present");
-    assert_eq!(vrf.description.as_deref(), Some("Customer VRF"));
-    assert_eq!(vrf.route_distinguisher.as_deref(), Some("65001:100"));
-    assert!(vrf.import_route_targets.contains("65001:100"));
-    assert!(vrf.import_route_targets.contains("65001:200"));
-    assert!(vrf.export_route_targets.contains("65001:101"));
-    assert!(vrf.export_route_targets.contains("65001:200"));
+    let vrf = &ir.neutral.vrfs["TENANT"];
+    assert_all!(
+        vrf.import_route_targets.contains("65001:100"); vrf.import_route_targets.contains("65001:200");
+        vrf.export_route_targets.contains("65001:101"); vrf.export_route_targets.contains("65001:200");
+    );
+    assert_eqs!(vrf.description.as_deref() => Some("Customer VRF"); vrf.route_distinguisher.as_deref() => Some("65001:100"));
 }
 
 #[test]
@@ -78,29 +76,21 @@ ip access-list extended EDGE_EXT
         );
     }
 
-    let std_acl = ipv4_acl(&ir.neutral, "MGMT_STD");
-    assert_eq!(std_acl.lines.len(), 5);
-    assert_eq!(std_acl.lines[1].sequence, Some(20));
-    assert!(std_acl.lines[1].log);
-    assert_eq!(std_acl.lines[3].sequence, Some(40));
-    assert_eq!(std_acl.lines[4].action, AclAction::Deny);
-
-    let ext_acl = ipv4_acl(&ir.neutral, "EDGE_EXT");
-    assert_eq!(ext_acl.lines.len(), 7);
-    assert_eq!(
-        ext_acl.lines[0].dst_ports,
-        vec![PortRange::single(80), PortRange::single(443)]
+    let (std_acl, ext_acl) = (
+        ipv4_acl(&ir.neutral, "MGMT_STD"),
+        ipv4_acl(&ir.neutral, "EDGE_EXT"),
     );
-    assert_eq!(ext_acl.lines[1].protocol, IpProtocol::Tcp);
-    assert_eq!(
-        ext_acl.lines[1].tcp_flags,
-        Some(TcpFlags::require_all(TcpFlags::ACK))
+    assert_all!(std_acl.lines[1].log; ext_acl.lines[6].log);
+    assert_eqs!(
+        std_acl.lines.len() => 5; std_acl.lines[1].sequence => Some(20);
+        std_acl.lines[3].sequence => Some(40); std_acl.lines[4].action => AclAction::Deny;
+        ext_acl.lines.len() => 7;
+        ext_acl.lines[0].dst_ports => vec![PortRange::single(80), PortRange::single(443)];
+        ext_acl.lines[1].protocol => IpProtocol::Tcp;
+        ext_acl.lines[1].tcp_flags => Some(TcpFlags::require_all(TcpFlags::ACK));
+        ext_acl.lines[2].icmp_type => Some(8); ext_acl.lines[3].icmp_type => Some(0);
+        ext_acl.lines[4].icmp_type => Some(3); ext_acl.lines[5].icmp_type => Some(11);
     );
-    assert_eq!(ext_acl.lines[2].icmp_type, Some(8));
-    assert_eq!(ext_acl.lines[3].icmp_type, Some(0));
-    assert_eq!(ext_acl.lines[4].icmp_type, Some(3));
-    assert_eq!(ext_acl.lines[5].icmp_type, Some(11));
-    assert!(ext_acl.lines[6].log);
 }
 
 #[test]
@@ -124,31 +114,16 @@ router bgp 65001
  redistribute ospf 1 match internal external 1 external 2 route-map OSPF_TO_BGP
 ";
     let ir = assert_zero_residual_and_lossless(Platform::CiscoIos, raw);
-
-    let eigrp = ir
-        .neutral
-        .routing
-        .eigrp_processes
-        .first()
-        .expect("EIGRP process present");
-    assert_eq!(eigrp.asn, 100);
-    assert!(eigrp.redistribute_connected);
-    assert!(eigrp.redistribute_static);
-
-    let bgp = ir
-        .neutral
-        .routing
-        .bgp_processes
-        .first()
-        .expect("BGP process present");
-    assert!(bgp.redistribute_connected);
-    assert_eq!(
-        bgp.redistribute_connected_policy.as_deref(),
-        Some("CONN_TO_BGP")
+    let (eigrp, bgp) = (&ir.neutral.routing.eigrp_processes[0], bgp0(&ir.neutral));
+    assert_all!(
+        eigrp.redistribute_connected; eigrp.redistribute_static;
+        bgp.redistribute_connected; bgp.redistribute_static; bgp.redistribute_ospf;
     );
-    assert!(bgp.redistribute_static);
-    assert!(bgp.redistribute_ospf);
-    assert_eq!(bgp.redistribute_ospf_policy.as_deref(), Some("OSPF_TO_BGP"));
+    assert_eqs!(
+        eigrp.asn => 100;
+        bgp.redistribute_connected_policy.as_deref() => Some("CONN_TO_BGP");
+        bgp.redistribute_ospf_policy.as_deref() => Some("OSPF_TO_BGP");
+    );
 }
 
 #[test]
@@ -197,22 +172,18 @@ community-set EXP_COMM
  end-set
 ";
     let ir = assert_zero_residual_and_lossless(Platform::CiscoXr, raw);
-
     let apl = &ir.neutral.policy.as_path_lists["FROM_65002"];
-    assert_eq!(apl.entries.len(), 2);
-    assert_eq!(apl.entries[0].regex, "_65002_");
-    assert_eq!(apl.entries[1].regex, "^65003_");
-
-    let gold = &ir.neutral.policy.community_lists["GOLD"];
-    assert!(!gold.expanded);
-    assert_eq!(gold.entries.len(), 2);
-    assert_eq!(gold.entries[0].communities, vec!["65001:100"]);
-    assert_eq!(gold.entries[1].communities, vec!["65001:200"]);
-
-    let exp = &ir.neutral.policy.community_lists["EXP_COMM"];
-    assert!(exp.expanded);
-    assert_eq!(exp.entries.len(), 1);
-    assert_eq!(exp.entries[0].communities, vec!["^65001:"]);
+    let (gold, exp) = (
+        &ir.neutral.policy.community_lists["GOLD"],
+        &ir.neutral.policy.community_lists["EXP_COMM"],
+    );
+    assert_all!(!gold.expanded; exp.expanded);
+    assert_eqs!(
+        apl.entries.len() => 2; apl.entries[0].regex => "_65002_"; apl.entries[1].regex => "^65003_";
+        gold.entries.len() => 2; gold.entries[0].communities => vec!["65001:100"];
+        gold.entries[1].communities => vec!["65001:200"];
+        exp.entries.len() => 1; exp.entries[0].communities => vec!["^65001:"];
+    );
 }
 
 #[test]
@@ -245,19 +216,14 @@ router bgp 65001
    route-policy IN_POL in
 ";
     let ir = assert_zero_residual_and_lossless(Platform::CiscoXr, raw);
-
-    let bgp = &ir.neutral.routing.bgp_processes[0];
+    let bgp = bgp0(&ir.neutral);
     let pg = &bgp.peer_groups["EBGP_PEERS"];
-    assert_eq!(pg.remote_as, Some(65002));
-    assert_eq!(pg.description.as_deref(), Some("Upstream Peers"));
-    assert_eq!(pg.update_source.as_deref(), Some("Loopback0"));
-    assert_eq!(pg.ebgp_multihop, Some(2));
-    assert_eq!(pg.import_policy.as_deref(), Some("IN_POL"));
-    assert_eq!(pg.export_policy.as_deref(), Some("OUT_POL"));
     assert!(pg.next_hop_self);
-    assert_eq!(
-        bgp.neighbors[&ip4(192, 0, 2, 2)].peer_group.as_deref(),
-        Some("EBGP_PEERS")
+    assert_eqs!(
+        pg.remote_as => Some(65002); pg.description.as_deref() => Some("Upstream Peers");
+        pg.update_source.as_deref() => Some("Loopback0"); pg.ebgp_multihop => Some(2);
+        pg.import_policy.as_deref() => Some("IN_POL"); pg.export_policy.as_deref() => Some("OUT_POL");
+        bgp.neighbors[&ip4(192, 0, 2, 2)].peer_group.as_deref() => Some("EBGP_PEERS");
     );
 }
 
@@ -319,14 +285,11 @@ interface port-channel10
             "delay restore 120",
         ],
     );
-
     let mlag = ir.neutral.mlag().expect("model.mlag present");
-    assert_eq!(mlag.domain_id, "10");
-    assert_eq!(mlag.peer_address, Some(ip4(10, 255, 0, 2)));
-    assert_eq!(mlag.peer_link.as_deref(), Some("port-channel1000"));
-    assert_eq!(
-        mlag.member_lags.get(&10).map(String::as_str),
-        Some("port-channel10")
+    assert_eqs!(
+        mlag.domain_id => "10"; mlag.peer_address => Some(ip4(10, 255, 0, 2));
+        mlag.peer_link.as_deref() => Some("port-channel1000");
+        mlag.member_lags.get(&10).map(String::as_str) => Some("port-channel10");
     );
 }
 

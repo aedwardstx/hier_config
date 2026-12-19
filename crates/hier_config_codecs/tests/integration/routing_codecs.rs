@@ -3,8 +3,9 @@
 //! across Tier-1 codecs (`CISCO_IOS`, `ARISTA_EOS`, `JUNIPER_JUNOS`).
 
 use crate::common::{
-    assert_lossless_roundtrip, assert_model_roundtrip, assert_password_redacted, ip_pfx, ip4,
-    ipv4_acl, lower_and_assert_model_roundtrip, lower_raw, render_and_relower, render_lines,
+    assert_all, assert_eqs, assert_lossless_roundtrip, assert_model_roundtrip,
+    assert_password_redacted, bgp0, ip_pfx, ip4, ipv4_acl, lower_and_assert_model_roundtrip,
+    lower_raw, ospf0, render_and_relower, render_lines, str_set, strs,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::Ipv4Addr;
@@ -81,34 +82,31 @@ router bgp 65001
 }
 
 fn assert_ios_ospf_and_bgp_fields(lowered: &hier_config_ir::NeutralDeviceConfig) {
-    assert_eq!(lowered.neutral.routing.ospf_processes.len(), 1);
-    let ospf = &lowered.neutral.routing.ospf_processes[0];
-    assert_eq!(ospf.router_id, Some(Ipv4Addr::new(10, 255, 0, 1)));
-    assert!(ospf.passive_interface_default);
-    assert!(!ospf.is_interface_passive("GigabitEthernet0/1"));
-    assert!(ospf.is_interface_passive("Loopback0"));
-    assert_eq!(ospf.cost_for_interface("GigabitEthernet0/1"), 25);
-    assert_eq!(ospf.interface_areas.get("Loopback0"), Some(&0));
-    assert_ios_bgp_fields(lowered);
+    let ospf = ospf0(&lowered.neutral);
+    assert_all!(
+        ospf.passive_interface_default; !ospf.is_interface_passive("GigabitEthernet0/1");
+        ospf.is_interface_passive("Loopback0");
+    );
+    assert_eqs!(
+        lowered.neutral.routing.ospf_processes.len() => 1;
+        ospf.router_id => Some(Ipv4Addr::new(10, 255, 0, 1));
+        ospf.cost_for_interface("GigabitEthernet0/1") => 25;
+        ospf.interface_areas.get("Loopback0") => Some(&0);
+    );
+    assert_ios_bgp_fields(&lowered.neutral);
 }
 
-fn assert_ios_bgp_fields(lowered: &hier_config_ir::NeutralDeviceConfig) {
-    assert_eq!(lowered.neutral.routing.bgp_processes.len(), 2);
-    let bgp = &lowered.neutral.routing.bgp_processes[0];
-    assert_eq!(bgp.local_as, 65001);
-    let nbr = bgp
-        .neighbors
-        .get(&ip4(10, 0, 12, 2))
-        .expect("neighbor present");
-    assert_eq!(nbr.remote_as, Some(65002));
-    assert_eq!(nbr.update_source.as_deref(), Some("Loopback0"));
-    assert_eq!(nbr.ebgp_multihop, Some(2));
-    assert!(nbr.next_hop_self);
-
+fn assert_ios_bgp_fields(m: &hier_config_ir::NeutralConfig) {
+    let bgp = bgp0(m);
+    let nbr = &bgp.neighbors[&ip4(10, 0, 12, 2)];
     let pw = nbr.password.as_ref().expect("password modeled");
-    assert_eq!(pw.reveal(), "SuperSecretBgpKey");
-    assert!(!format!("{pw:?}").contains("SuperSecretBgpKey"));
-    assert_eq!(format!("{pw}"), REDACTION_PLACEHOLDER);
+    assert_all!(nbr.next_hop_self; !format!("{pw:?}").contains("SuperSecretBgpKey"));
+    assert_eqs!(
+        m.routing.bgp_processes.len() => 2; bgp.local_as => 65001;
+        nbr.remote_as => Some(65002); nbr.update_source.as_deref() => Some("Loopback0");
+        nbr.ebgp_multihop => Some(2); pw.reveal() => "SuperSecretBgpKey";
+        format!("{pw}") => REDACTION_PLACEHOLDER;
+    );
 }
 
 #[test]
@@ -375,32 +373,23 @@ route-map as2_to_as1 permit 100
 ";
 
     let lowered = lower_raw(Platform::CiscoIos, cfg);
-
-    assert!(lowered.neutral.routing.ospf_processes[0].redistribute_connected);
-    let bgp = &lowered.neutral.routing.bgp_processes[0];
-    assert_eq!(bgp.peer_groups.len(), 2);
-    assert_eq!(bgp.maximum_paths_eibgp, Some(5));
-    assert_eq!(bgp.aggregates.len(), 1);
-    assert!(bgp.aggregates[0].summary_only);
-
-    let ibgp_nbr = bgp
-        .neighbors
-        .get(&ip4(192, 0, 2, 10))
-        .expect("ibgp neighbor");
-    assert_eq!(ibgp_nbr.peer_group.as_deref(), Some("as1"));
-    assert_eq!(ibgp_nbr.remote_as, Some(65001));
-    assert_eq!(ibgp_nbr.update_source.as_deref(), Some("Loopback0"));
-    assert!(ibgp_nbr.route_reflector_client && ibgp_nbr.next_hop_self && ibgp_nbr.send_community);
-    assert_eq!(ibgp_nbr.activated, Some(true));
-
-    let ebgp_nbr = bgp
-        .neighbors
-        .get(&ip4(198, 51, 100, 2))
-        .expect("ebgp neighbor");
-    assert_eq!(ebgp_nbr.remote_as, Some(65002));
-    assert_eq!(ebgp_nbr.import_policy.as_deref(), Some("as2_to_as1"));
-    assert_eq!(ebgp_nbr.export_policy.as_deref(), Some("as1_to_as2"));
-
+    let bgp = bgp0(&lowered.neutral);
+    let (ibgp_nbr, ebgp_nbr) = (
+        &bgp.neighbors[&ip4(192, 0, 2, 10)],
+        &bgp.neighbors[&ip4(198, 51, 100, 2)],
+    );
+    assert_all!(
+        ospf0(&lowered.neutral).redistribute_connected; bgp.aggregates[0].summary_only;
+        ibgp_nbr.route_reflector_client && ibgp_nbr.next_hop_self && ibgp_nbr.send_community;
+    );
+    assert_eqs!(
+        bgp.peer_groups.len() => 2; bgp.maximum_paths_eibgp => Some(5); bgp.aggregates.len() => 1;
+        ibgp_nbr.peer_group.as_deref() => Some("as1"); ibgp_nbr.remote_as => Some(65001);
+        ibgp_nbr.update_source.as_deref() => Some("Loopback0"); ibgp_nbr.activated => Some(true);
+        ebgp_nbr.remote_as => Some(65002);
+        ebgp_nbr.import_policy.as_deref() => Some("as2_to_as1");
+        ebgp_nbr.export_policy.as_deref() => Some("as1_to_as2");
+    );
     assert_model_roundtrip(Platform::CiscoIos, &lowered);
 }
 
@@ -420,11 +409,10 @@ route-map as1_to_as2 permit 1
     let lowered = lower_raw(Platform::CiscoIos, cfg);
 
     let cl = &lowered.neutral.policy.community_lists["as2_community"];
-    assert!(cl.expanded);
-    assert!(cl.matches(&BTreeSet::from(["2:1".to_string()])));
-    assert!(cl.matches(&BTreeSet::from(["1:2".to_string(), "2:3".to_string()])));
-    assert!(!cl.matches(&BTreeSet::from(["1:2".to_string()])));
-    assert!(!cl.matches(&BTreeSet::from(["12:1".to_string()])));
+    assert_all!(
+        cl.expanded; cl.matches(&str_set(&["2:1"])); cl.matches(&str_set(&["1:2", "2:3"]));
+        !cl.matches(&str_set(&["1:2"])); !cl.matches(&str_set(&["12:1"]));
+    );
 
     let acl_101 = ipv4_acl(&lowered.neutral, "101");
     for (pfx, expected) in [
@@ -812,31 +800,18 @@ set protocols bgp group EBGP neighbor 192.0.2.4 local-as 65088
 set protocols bgp group EBGP neighbor 192.0.2.4 remove-private
 ";
     let j_low = lower_raw(Platform::JuniperJunos, junos_cfg);
-    let j_bgp = &j_low.neutral.routing.bgp_processes[0];
-    assert_eq!(j_bgp.confederation_id, Some(64510));
-    assert_eq!(j_bgp.confederation_peers, vec![65001]);
-    assert!(j_bgp.multipath_relax);
-    assert_eq!(j_bgp.dynamic_peer_ranges.len(), 1);
-    let j_nbr = j_bgp.neighbors.get(&ip4(192, 0, 2, 4)).expect("junos nbr");
-    assert_eq!(
-        j_nbr.export_policy_chain,
-        vec!["P1".to_string(), "P2".to_string()]
-    );
-    assert_eq!(j_nbr.local_as, Some(65088));
-    assert!(j_nbr.remove_private_as);
-    assert!(j_nbr.add_path_send && j_nbr.add_path_receive);
-
-    // Round-trip Junos advanced BGP & policy statements through render -> re-lower!
+    let j_bgp = bgp0(&j_low.neutral);
+    let j_nbr = &j_bgp.neighbors[&ip4(192, 0, 2, 4)];
     let (_, j_re) = render_and_relower(&j_low, Platform::JuniperJunos);
-    assert_eq!(
-        j_re.neutral.routing.bgp_processes[0].confederation_id,
-        Some(64510)
+    assert_all!(j_bgp.multipath_relax; j_nbr.remove_private_as; j_nbr.add_path_send && j_nbr.add_path_receive);
+    assert_eqs!(
+        j_bgp.confederation_id => Some(64510); j_bgp.confederation_peers => vec![65001];
+        j_bgp.dynamic_peer_ranges.len() => 1;
+        j_nbr.export_policy_chain => strs(&["P1", "P2"]); j_nbr.local_as => Some(65088);
+        bgp0(&j_re.neutral).confederation_id => Some(64510);
+        bgp0(&j_re.neutral).confederation_peers => vec![65001];
+        j_re.neutral.policy.route_policies.len() => 2;
     );
-    assert_eq!(
-        j_re.neutral.routing.bgp_processes[0].confederation_peers,
-        vec![65001]
-    );
-    assert_eq!(j_re.neutral.policy.route_policies.len(), 2);
 }
 
 #[test]
@@ -1150,12 +1125,13 @@ router ospf 1
   router-id 10.254.0.2
 ";
     let lowered = lower_and_assert_model_roundtrip(Platform::CiscoNxos, cfg);
-    assert_eq!(lowered.neutral.routing.ospf_processes.len(), 1);
-    let proc = &lowered.neutral.routing.ospf_processes[0];
-    assert_eq!(proc.process_id, "1");
-    assert_eq!(proc.router_id, Some("10.254.0.2".parse().expect("rid")));
-    assert_eq!(proc.interface_areas.get("loopback0"), Some(&0));
-    assert_eq!(proc.interface_areas.get("Ethernet1/1"), Some(&0));
-    assert_eq!(proc.interface_costs.get("Ethernet1/1"), Some(&25));
+    let proc = ospf0(&lowered.neutral);
     assert!(proc.passive_interfaces.contains("Ethernet1/1"));
+    assert_eqs!(
+        lowered.neutral.routing.ospf_processes.len() => 1; proc.process_id => "1";
+        proc.router_id => Some("10.254.0.2".parse().expect("rid"));
+        proc.interface_areas.get("loopback0") => Some(&0);
+        proc.interface_areas.get("Ethernet1/1") => Some(&0);
+        proc.interface_costs.get("Ethernet1/1") => Some(&25);
+    );
 }

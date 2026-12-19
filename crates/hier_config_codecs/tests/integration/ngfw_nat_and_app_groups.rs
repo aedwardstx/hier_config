@@ -4,7 +4,7 @@
 //! - Fortinet `FortiOS` `config firewall vip` (DNAT / port-forward VIP) & `config firewall ippool` (SNAT)
 //! - Application-ID groups (PAN-OS `application-group`, `FortiOS` `service group` / `application-list`)
 
-use crate::common::{app_group, ip4, lower_raw, v4_pfx};
+use crate::common::{app_group, assert_all, assert_eqs, ip4, lower_raw, v4_pfx};
 use hier_config_codecs::cisco_asa_codecs::parse_cisco_asa_config;
 use hier_config_codecs::palo_alto_codecs::parse_palo_alto_config;
 use hier_config_core::Platform;
@@ -18,139 +18,90 @@ fn asa_twice_nat_respects_three_section_ordering() {
     // Deliberately place Section 3 (after-auto) first, Section 2 (object auto-NAT) second,
     // and Section 1 (manual before-auto) last in the config text to verify exact 3-section
     // ordering: Section 1 -> Section 2 -> Section 3.
-    let cfg = concat!(
-        "ASA Version 9.16\n",
-        "hostname asa-twice-nat\n",
-        "interface GigabitEthernet0/0\n",
-        " nameif outside\n",
-        " security-level 0\n",
-        " ip address 203.0.113.1 255.255.255.0\n",
-        "interface GigabitEthernet0/1\n",
-        " nameif inside\n",
-        " security-level 100\n",
-        " ip address 10.10.0.1 255.255.255.0\n",
-        "object network REAL_NET\n",
-        " subnet 10.10.0.0 255.255.255.0\n",
-        "object network MAPPED_S1\n",
-        " host 203.0.113.10\n",
-        "object network MAPPED_S3\n",
-        " host 203.0.113.30\n",
-        "object network REMOTE_MAPPED\n",
-        " host 198.51.100.50\n",
-        "object network REMOTE_REAL\n",
-        " host 172.16.50.50\n",
-        // Section 3 (after-auto) appears FIRST in config text:
-        "nat (inside,outside) after-auto source dynamic REAL_NET MAPPED_S3\n",
-        // Section 2 (object auto-NAT) appears SECOND in config text:
-        "object network AUTO_HOST\n",
-        " host 10.10.0.20\n",
-        " nat (inside,outside) static 203.0.113.20\n",
-        // Section 1 (manual before-auto) appears LAST in config text (with Twice-NAT destination):
-        "nat (inside,outside) source static REAL_NET MAPPED_S1 destination static REMOTE_MAPPED REMOTE_REAL\n",
-    );
-
+    let cfg = "\
+ASA Version 9.16
+hostname asa-twice-nat
+interface GigabitEthernet0/0
+ nameif outside
+ security-level 0
+ ip address 203.0.113.1 255.255.255.0
+interface GigabitEthernet0/1
+ nameif inside
+ security-level 100
+ ip address 10.10.0.1 255.255.255.0
+object network REAL_NET
+ subnet 10.10.0.0 255.255.255.0
+object network MAPPED_S1
+ host 203.0.113.10
+object network MAPPED_S3
+ host 203.0.113.30
+object network REMOTE_MAPPED
+ host 198.51.100.50
+object network REMOTE_REAL
+ host 172.16.50.50
+nat (inside,outside) after-auto source dynamic REAL_NET MAPPED_S3
+object network AUTO_HOST
+ host 10.10.0.20
+ nat (inside,outside) static 203.0.113.20
+nat (inside,outside) source static REAL_NET MAPPED_S1 destination static REMOTE_MAPPED REMOTE_REAL
+";
     let model = parse_cisco_asa_config(cfg);
-
-    // Expected order:
-    // [0] Section 1 source (203.0.113.10/32)
-    // [1] Section 1 destination (198.51.100.50/32 -> 172.16.50.50/32)
-    // [2] Section 2 object auto-NAT (10.10.0.20/32 -> 203.0.113.20/32)
-    // [3] Section 3 after-auto (10.10.0.0/24 -> 203.0.113.30/32)
     let r = model.nat_rules();
-    assert_eq!(r.len(), 4);
-
-    assert!(r[0].name.starts_with("asa-nat-s1-"));
-    assert_eq!(
-        (r[0].direction, r[0].kind),
-        (NatDirection::Source, NatKind::Static)
-    );
-    assert_eq!(r[0].match_ipv4_prefix(), Some(v4_pfx("10.10.0.0/24")));
-    assert_eq!(
-        r[0].translated_ipv4_prefix(),
-        Some(v4_pfx("203.0.113.10/32"))
-    );
-
-    assert!(r[1].name.ends_with("-dst"));
-    assert_eq!(r[1].direction, NatDirection::Destination);
-    assert_eq!(r[1].match_ipv4_prefix(), Some(v4_pfx("198.51.100.50/32")));
-    assert_eq!(
-        r[1].translated_ipv4_prefix(),
-        Some(v4_pfx("172.16.50.50/32"))
-    );
-
-    assert_eq!(r[2].name, "asa-nat-s2-AUTO_HOST");
-    assert_eq!(
-        (r[2].direction, r[2].kind),
-        (NatDirection::Source, NatKind::Static)
-    );
-    assert_eq!(r[2].match_ipv4_prefix(), Some(v4_pfx("10.10.0.20/32")));
-    assert_eq!(
-        r[2].translated_ipv4_prefix(),
-        Some(v4_pfx("203.0.113.20/32"))
-    );
-
-    assert!(r[3].name.starts_with("asa-nat-s3-"));
-    assert_eq!(
-        (r[3].direction, r[3].kind),
-        (NatDirection::Source, NatKind::DynamicPool)
-    );
-    assert_eq!(r[3].pool_name.as_deref(), Some("MAPPED_S3"));
-    assert_eq!(
-        r[3].translated_ipv4_prefix(),
-        Some(v4_pfx("203.0.113.30/32"))
+    assert_all!(r[0].name.starts_with("asa-nat-s1-"); r[1].name.ends_with("-dst"); r[3].name.starts_with("asa-nat-s3-"));
+    assert_eqs!(
+        r.len() => 4;
+        (r[0].direction, r[0].kind) => (NatDirection::Source, NatKind::Static);
+        r[0].match_ipv4_prefix() => Some(v4_pfx("10.10.0.0/24"));
+        r[0].translated_ipv4_prefix() => Some(v4_pfx("203.0.113.10/32"));
+        r[1].direction => NatDirection::Destination;
+        r[1].match_ipv4_prefix() => Some(v4_pfx("198.51.100.50/32"));
+        r[1].translated_ipv4_prefix() => Some(v4_pfx("172.16.50.50/32"));
+        r[2].name => "asa-nat-s2-AUTO_HOST";
+        (r[2].direction, r[2].kind) => (NatDirection::Source, NatKind::Static);
+        r[2].match_ipv4_prefix() => Some(v4_pfx("10.10.0.20/32"));
+        r[2].translated_ipv4_prefix() => Some(v4_pfx("203.0.113.20/32"));
+        (r[3].direction, r[3].kind) => (NatDirection::Source, NatKind::DynamicPool);
+        r[3].pool_name.as_deref() => Some("MAPPED_S3");
+        r[3].translated_ipv4_prefix() => Some(v4_pfx("203.0.113.30/32"));
     );
 }
 
 #[allow(clippy::cognitive_complexity)]
 #[test]
 fn junos_srx_multi_pool_source_and_destination_nat() {
-    let cfg = concat!(
-        "set system host-name srx-nat-01\n",
-        "set security nat source pool CORP_POOL address 203.0.113.0/28\n",
-        "set security nat source pool GUEST_POOL address 198.51.100.0/29\n",
-        "set security nat source rule-set TRUST_TO_UNTRUST from zone trust\n",
-        "set security nat source rule-set TRUST_TO_UNTRUST to zone untrust\n",
-        "set security nat source rule-set TRUST_TO_UNTRUST rule CORP_SNAT match source-address 10.1.0.0/16\n",
-        "set security nat source rule-set TRUST_TO_UNTRUST rule CORP_SNAT then source-nat pool CORP_POOL\n",
-        "set security nat source rule-set TRUST_TO_UNTRUST rule GUEST_SNAT match source-address 10.2.0.0/16\n",
-        "set security nat source rule-set TRUST_TO_UNTRUST rule GUEST_SNAT then source-nat pool GUEST_POOL\n",
-        "set security nat destination pool WEB_POOL address 10.10.10.10/32 port 8443\n",
-        "set security nat destination rule-set UNTRUST_DNAT from zone untrust\n",
-        "set security nat destination rule-set UNTRUST_DNAT rule WEB_VIP match destination-address 203.0.113.50/32\n",
-        "set security nat destination rule-set UNTRUST_DNAT rule WEB_VIP then destination-nat pool WEB_POOL\n",
-    );
-
+    let cfg = "\
+set system host-name srx-nat-01
+set security nat source pool CORP_POOL address 203.0.113.0/28
+set security nat source pool GUEST_POOL address 198.51.100.0/29
+set security nat source rule-set TRUST_TO_UNTRUST from zone trust
+set security nat source rule-set TRUST_TO_UNTRUST to zone untrust
+set security nat source rule-set TRUST_TO_UNTRUST rule CORP_SNAT match source-address 10.1.0.0/16
+set security nat source rule-set TRUST_TO_UNTRUST rule CORP_SNAT then source-nat pool CORP_POOL
+set security nat source rule-set TRUST_TO_UNTRUST rule GUEST_SNAT match source-address 10.2.0.0/16
+set security nat source rule-set TRUST_TO_UNTRUST rule GUEST_SNAT then source-nat pool GUEST_POOL
+set security nat destination pool WEB_POOL address 10.10.10.10/32 port 8443
+set security nat destination rule-set UNTRUST_DNAT from zone untrust
+set security nat destination rule-set UNTRUST_DNAT rule WEB_VIP match destination-address 203.0.113.50/32
+set security nat destination rule-set UNTRUST_DNAT rule WEB_VIP then destination-nat pool WEB_POOL
+";
     let model = lower_raw(Platform::JuniperJunos, cfg).neutral;
     let pools = model.nat_pools().expect("nat pools");
-    assert_eq!(pools.len(), 3);
-    for pool in ["CORP_POOL", "GUEST_POOL", "WEB_POOL"] {
-        assert!(pools.contains_key(pool), "{pool}");
-    }
-
-    assert_eq!(model.nat_rules().len(), 3);
-
-    let r0 = &model.nat_rules()[0];
-    assert_eq!(r0.name, "TRUST_TO_UNTRUST/CORP_SNAT");
-    assert_eq!(r0.direction, NatDirection::Source);
-    assert_eq!(r0.kind, NatKind::DynamicPool);
-    assert_eq!(r0.pool_name.as_deref(), Some("CORP_POOL"));
-    assert_eq!(r0.match_ipv4_prefix(), Some(v4_pfx("10.1.0.0/16")));
-    assert_eq!(r0.translated_ipv4_prefix(), Some(v4_pfx("203.0.113.0/28")));
-
-    let r1 = &model.nat_rules()[1];
-    assert_eq!(r1.name, "TRUST_TO_UNTRUST/GUEST_SNAT");
-    assert_eq!(r1.direction, NatDirection::Source);
-    assert_eq!(r1.pool_name.as_deref(), Some("GUEST_POOL"));
-    assert_eq!(r1.translated_ipv4_prefix(), Some(v4_pfx("198.51.100.0/29")));
-
-    let r2 = &model.nat_rules()[2];
-    assert_eq!(r2.name, "UNTRUST_DNAT/WEB_VIP");
-    assert_eq!(r2.direction, NatDirection::Destination);
-    assert_eq!(r2.kind, NatKind::Static);
-    assert_eq!(r2.pool_name.as_deref(), Some("WEB_POOL"));
-    assert_eq!(r2.match_ipv4_prefix(), Some(v4_pfx("203.0.113.50/32")));
-    assert_eq!(r2.translated_ipv4_prefix(), Some(v4_pfx("10.10.10.10/32")));
-    assert!(r2.overload);
+    let r = model.nat_rules();
+    assert_all!(pools.contains_key("CORP_POOL"); pools.contains_key("GUEST_POOL"); pools.contains_key("WEB_POOL"); r[2].overload);
+    assert_eqs!(
+        pools.len() => 3; r.len() => 3;
+        r[0].name => "TRUST_TO_UNTRUST/CORP_SNAT"; r[0].direction => NatDirection::Source;
+        r[0].kind => NatKind::DynamicPool; r[0].pool_name.as_deref() => Some("CORP_POOL");
+        r[0].match_ipv4_prefix() => Some(v4_pfx("10.1.0.0/16"));
+        r[0].translated_ipv4_prefix() => Some(v4_pfx("203.0.113.0/28"));
+        r[1].name => "TRUST_TO_UNTRUST/GUEST_SNAT"; r[1].direction => NatDirection::Source;
+        r[1].pool_name.as_deref() => Some("GUEST_POOL");
+        r[1].translated_ipv4_prefix() => Some(v4_pfx("198.51.100.0/29"));
+        r[2].name => "UNTRUST_DNAT/WEB_VIP"; r[2].direction => NatDirection::Destination;
+        r[2].kind => NatKind::Static; r[2].pool_name.as_deref() => Some("WEB_POOL");
+        r[2].match_ipv4_prefix() => Some(v4_pfx("203.0.113.50/32"));
+        r[2].translated_ipv4_prefix() => Some(v4_pfx("10.10.10.10/32"));
+    );
 }
 
 #[allow(clippy::cognitive_complexity, clippy::too_many_lines)]
@@ -214,79 +165,43 @@ fn fortios_vip_portforward_dnat_ippool_snat_and_service_groups() {
     );
 
     let mut model = lower_raw(Platform::FortinetFortios, cfg).neutral;
-
-    // DNAT NatRule + VirtualServer for port-forwarding VIP
-    let vip_rule = model
+    let vip = model
         .nat_rules()
         .iter()
         .find(|r| r.name == "WEB_VIP")
-        .expect("WEB_VIP nat rule");
-    assert_eq!(vip_rule.direction, NatDirection::Destination);
-    assert_eq!(vip_rule.kind, NatKind::Static);
-    assert_eq!(
-        vip_rule.match_ipv4_prefix(),
-        Some(v4_pfx("203.0.113.44/32"))
-    );
-    assert_eq!(
-        vip_rule.translated_ipv4_prefix(),
-        Some(v4_pfx("10.20.0.10/32"))
-    );
-    assert_eq!(vip_rule.ip_protocol, Some(6));
-    assert_eq!(vip_rule.match_port, Some(443));
-    assert_eq!(vip_rule.translated_port, Some(8443));
-    assert!(vip_rule.overload);
-
-    let vs = model
-        .virtual_servers()
-        .and_then(|m| m.get("WEB_VIP"))
-        .expect("WEB_VIP virtual server");
-    assert_eq!(vs.vip, ip4(203, 0, 113, 44));
-    assert_eq!(vs.vip_port, Some(443));
-    assert_eq!(vs.protocol, Some(6));
-    let lb_pool = model
-        .lb_pools()
-        .and_then(|m| m.get(&vs.pool_name))
-        .expect("vip lb pool");
-    assert_eq!(lb_pool.members.len(), 1);
-    assert_eq!(lb_pool.members[0].address, ip4(10, 20, 0, 10));
-    assert_eq!(lb_pool.members[0].port, 8443);
-
-    // SNAT NatRule + NatPool for ippool
-    let snat_rule = model
+        .expect("WEB_VIP");
+    let vs = &model.virtual_servers().unwrap()["WEB_VIP"];
+    let lb = &model.lb_pools().unwrap()[&vs.pool_name];
+    let snat = model
         .nat_rules()
         .iter()
         .find(|r| r.name == "OUTBOUND_SNAT")
-        .expect("OUTBOUND_SNAT nat rule");
-    assert_eq!(snat_rule.direction, NatDirection::Source);
-    assert_eq!(snat_rule.kind, NatKind::DynamicPool);
-    assert_eq!(snat_rule.pool_name.as_deref(), Some("OUTBOUND_SNAT"));
-    assert_eq!(
-        snat_rule.translated_ipv4_prefix(),
-        Some(v4_pfx("203.0.113.100/30"))
+        .expect("OUTBOUND_SNAT");
+    assert_all!(
+        vip.overload; model.nat_pools().is_some_and(|m| m.contains_key("OUTBOUND_SNAT"));
+        model.zone_policies()[0].applications.contains("WEB_SVC_GRP");
+        model.zone_policies()[0].applications.contains("CORP_APP_LIST");
     );
-    assert!(
-        model
-            .nat_pools()
-            .is_some_and(|m| m.contains_key("OUTBOUND_SNAT"))
+    assert_eqs!(
+        vip.direction => NatDirection::Destination; vip.kind => NatKind::Static;
+        vip.match_ipv4_prefix() => Some(v4_pfx("203.0.113.44/32"));
+        vip.translated_ipv4_prefix() => Some(v4_pfx("10.20.0.10/32"));
+        vip.ip_protocol => Some(6); vip.match_port => Some(443); vip.translated_port => Some(8443);
+        vs.vip => ip4(203, 0, 113, 44); vs.vip_port => Some(443); vs.protocol => Some(6);
+        lb.members.len() => 1; lb.members[0].address => ip4(10, 20, 0, 10); lb.members[0].port => 8443;
+        snat.direction => NatDirection::Source; snat.kind => NatKind::DynamicPool;
+        snat.pool_name.as_deref() => Some("OUTBOUND_SNAT");
+        snat.translated_ipv4_prefix() => Some(v4_pfx("203.0.113.100/30"));
+        app_group(&model, "WEB_SVC_GRP").members => vec!["HTTP", "HTTPS"];
+        app_group(&model, "CORP_APP_LIST").members => vec!["ssl", "dns"];
+        model.zone_policies().len() => 1;
     );
-
-    // Application groups lowered & bound on policy
-    assert_eq!(
-        app_group(&model, "WEB_SVC_GRP").members,
-        vec!["HTTP", "HTTPS"]
-    );
-    assert_eq!(
-        app_group(&model, "CORP_APP_LIST").members,
-        vec!["ssl", "dns"]
-    );
-    assert_eq!(model.zone_policies().len(), 1);
-    for app in ["WEB_SVC_GRP", "CORP_APP_LIST"] {
-        assert!(model.zone_policies()[0].applications.contains(app), "{app}");
-    }
-
     model.shrink_to_fit();
-    let json = serde_json::to_string(&model).expect("serialize");
-    assert!(json.contains("WEB_SVC_GRP"));
+    assert!(
+        serde_json::to_string(&model)
+            .expect("serialize")
+            .contains("WEB_SVC_GRP")
+    );
 }
 
 #[test]

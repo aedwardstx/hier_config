@@ -1,8 +1,7 @@
 //! Integration tests for MPLS, LDP, RSVP-TE, SR-MPLS, SR-TE, and TI-LFA codec lowering & round-trip.
 
-use crate::common::{lower_raw, render_and_relower};
-use hier_config_codecs::lower_tree;
-use hier_config_core::{Platform, Tree};
+use crate::common::{assert_all, assert_eqs, assert_zero_residual, lower_raw, render_and_relower};
+use hier_config_core::Platform;
 use hier_config_ir::{SrCandidatePathKind, TeMetricType, TiLfaTiebreakerKind};
 
 #[allow(clippy::cognitive_complexity, clippy::too_many_lines)]
@@ -111,128 +110,58 @@ router isis CORE
 ";
 
     let ir1 = lower_raw(Platform::CiscoXr, cfg);
-    assert!(
-        ir1.residual.is_empty(),
-        "expected zero residuals, got: {:?}",
-        ir1.residual
-    );
-
-    let mpls = ir1.neutral.mpls().expect("mpls config populated");
-    assert_eq!(mpls.srgb.map(|b| (b.start, b.end)), Some((16000, 23999)));
-    assert_eq!(mpls.srlb.map(|b| (b.start, b.end)), Some((15000, 15999)));
-    assert_eq!(mpls.maximum_sid_depth, Some(6));
-    assert_eq!(mpls.rsvp_tunnels.len(), 1);
-    assert_eq!(mpls.rsvp_tunnels[0].name, "tunnel-te10");
-    assert_eq!(mpls.rsvp_tunnels[0].bandwidth_kbps, Some(500_000));
-    assert_eq!(mpls.rsvp_tunnels[0].setup_priority, 2);
-    assert_eq!(mpls.rsvp_tunnels[0].path_options.len(), 2);
-    assert!(mpls.explicit_paths.contains_key("VIA-P2"));
-    assert_eq!(mpls.sr_policies.len(), 1);
-    assert_eq!(mpls.sr_policies[0].color, 100);
-    assert_eq!(mpls.sr_policies[0].binding_sid, Some(25100));
-    assert_eq!(mpls.sr_policies[0].candidate_paths.len(), 2);
-    assert!(matches!(
-        mpls.sr_policies[0].candidate_paths[1].kind,
-        SrCandidatePathKind::Dynamic {
-            metric_type: TeMetricType::Delay,
-            ..
-        }
-    ));
-    assert!(mpls.sr_odn_colors.contains_key(&200));
-
+    assert_zero_residual(&ir1, "xr mpls");
+    let mpls = ir1.neutral.mpls().expect("mpls");
     let g0 = &ir1.neutral.interfaces["GigabitEthernet0/0/0/0"];
     let g0_mpls = g0.mpls().expect("Gi0/0/0/0 mpls");
-    assert_eq!(g0_mpls.delay_us, Some(1500));
-    assert_eq!(g0_mpls.te_metric, Some(50));
-    assert_eq!(g0_mpls.rsvp_bandwidth_kbps, Some(1_000_000));
-    assert!(g0_mpls.srlgs.contains("42"));
-    assert!(g0_mpls.affinities.contains("blue"));
-    assert!(g0_mpls.ldp_igp_sync);
-    assert_eq!(g0_mpls.adj_sids.len(), 1);
-    assert_eq!(g0_mpls.adj_sids[0].value, 24012);
-
-    let g0_tl = g0
-        .isis()
-        .and_then(|i| i.ti_lfa.as_ref())
-        .expect("TI-LFA on Gi0/0/0/0");
-    assert!(g0_tl.enabled);
-    assert!(g0_tl.node_protection);
-    assert!(g0_tl.srlg_protection);
-    assert_eq!(g0_tl.tiebreakers.len(), 2);
-    assert_eq!(g0_tl.tiebreakers[0].kind, TiLfaTiebreakerKind::SrlgDisjoint);
-
+    let g0_tl = g0.isis().and_then(|i| i.ti_lfa.as_ref()).expect("TI-LFA");
     let (_, ir2) = render_and_relower(&ir1, Platform::CiscoXr);
-    assert_eq!(
-        ir1.neutral.mpls(),
-        ir2.neutral.mpls(),
-        "MPLS IR must round-trip losslessly"
+    assert_all!(
+        mpls.explicit_paths.contains_key("VIA-P2"); mpls.sr_odn_colors.contains_key(&200);
+        matches!(mpls.sr_policies[0].candidate_paths[1].kind, SrCandidatePathKind::Dynamic { metric_type: TeMetricType::Delay, .. });
+        g0_mpls.srlgs.contains("42"); g0_mpls.affinities.contains("blue"); g0_mpls.ldp_igp_sync;
+        g0_tl.enabled; g0_tl.node_protection; g0_tl.srlg_protection;
+    );
+    assert_eqs!(
+        mpls.srgb.map(|b| (b.start, b.end)) => Some((16000, 23999));
+        mpls.srlb.map(|b| (b.start, b.end)) => Some((15000, 15999));
+        mpls.maximum_sid_depth => Some(6); mpls.rsvp_tunnels.len() => 1;
+        mpls.rsvp_tunnels[0].name => "tunnel-te10"; mpls.rsvp_tunnels[0].bandwidth_kbps => Some(500_000);
+        mpls.rsvp_tunnels[0].setup_priority => 2; mpls.rsvp_tunnels[0].path_options.len() => 2;
+        mpls.sr_policies.len() => 1; mpls.sr_policies[0].color => 100;
+        mpls.sr_policies[0].binding_sid => Some(25100); mpls.sr_policies[0].candidate_paths.len() => 2;
+        g0_mpls.delay_us => Some(1500); g0_mpls.te_metric => Some(50);
+        g0_mpls.rsvp_bandwidth_kbps => Some(1_000_000);
+        g0_mpls.adj_sids.len() => 1; g0_mpls.adj_sids[0].value => 24012;
+        g0_tl.tiebreakers.len() => 2; g0_tl.tiebreakers[0].kind => TiLfaTiebreakerKind::SrlgDisjoint;
+        ir1.neutral.mpls() => ir2.neutral.mpls();
     );
 }
 
 #[test]
 fn ios_eos_junos_mpls_lowering() {
-    // Cisco IOS
-    let ios_tree = Tree::from_str(
+    let ios_ir = lower_raw(
         Platform::CiscoIos,
-        "\
-hostname ios-p1
-mpls ip
-mpls ldp router-id Loopback0
-interface GigabitEthernet0/0
- ip address 10.1.12.1 255.255.255.252
- mpls ip
- mpls traffic-eng tunnels
- mpls traffic-eng administrative-weight 25
- ip rsvp bandwidth 100000
-",
-    )
-    .expect("parse ios");
-    let ios_ir = lower_tree(&ios_tree).expect("ios mpls");
-    assert!(ios_ir.neutral.mpls().is_some_and(|m| m.ldp.is_some()));
-    let gi = &ios_ir.neutral.interfaces["GigabitEthernet0/0"];
-    assert_eq!(gi.mpls().and_then(|m| m.te_metric), Some(25));
-    assert_eq!(gi.mpls().and_then(|m| m.rsvp_bandwidth_kbps), Some(100_000));
-
-    // Arista EOS
-    let eos_tree = Tree::from_str(
-        Platform::AristaEos,
-        "\
-hostname eos-p1
-mpls ip
-interface Ethernet1
- ip address 10.1.12.1/30
- mpls ip
- isis address-family fast-reroute ti-lfa mode node-protection
-",
-    )
-    .expect("parse eos");
-    let eos_ir = lower_tree(&eos_tree).expect("eos mpls");
-    let eth1 = eos_ir.neutral.interfaces.get("Ethernet1").expect("Eth1");
-    assert!(
-        eth1.mpls()
-            .and_then(|m| m.ti_lfa.as_ref())
-            .is_some_and(|t| t.enabled && t.node_protection)
+        "hostname ios-p1\nmpls ip\nmpls ldp router-id Loopback0\ninterface GigabitEthernet0/0\n ip address 10.1.12.1 255.255.255.252\n mpls ip\n mpls traffic-eng tunnels\n mpls traffic-eng administrative-weight 25\n ip rsvp bandwidth 100000\n",
     );
-
-    // Juniper Junos
-    let junos_tree = Tree::from_str(
+    let gi = &ios_ir.neutral.interfaces["GigabitEthernet0/0"];
+    let eos_ir = lower_raw(
+        Platform::AristaEos,
+        "hostname eos-p1\nmpls ip\ninterface Ethernet1\n ip address 10.1.12.1/30\n mpls ip\n isis address-family fast-reroute ti-lfa mode node-protection\n",
+    );
+    let junos_ir = lower_raw(
         Platform::JuniperJunos,
-        "\
-set system host-name junos-p1
-set protocols mpls interface xe-0/0/0.0 te-metric 30
-set protocols mpls interface xe-0/0/0.0 srlg fiber-1
-set protocols mpls label-switched-path LSP-TO-PE2 to 10.0.0.2
-set protocols mpls label-switched-path LSP-TO-PE2 bandwidth 250000
-set protocols rsvp interface xe-0/0/0.0 bandwidth 1000000
-set protocols ldp interface xe-0/0/0.0
-set protocols source-packet-routing srgb start-label 16000
-set protocols source-packet-routing srgb index-range 8000
-",
-    )
-    .expect("parse junos");
-    let junos_ir = lower_tree(&junos_tree).expect("junos mpls");
+        "set system host-name junos-p1\nset protocols mpls interface xe-0/0/0.0 te-metric 30\nset protocols mpls interface xe-0/0/0.0 srlg fiber-1\nset protocols mpls label-switched-path LSP-TO-PE2 to 10.0.0.2\nset protocols mpls label-switched-path LSP-TO-PE2 bandwidth 250000\nset protocols rsvp interface xe-0/0/0.0 bandwidth 1000000\nset protocols ldp interface xe-0/0/0.0\nset protocols source-packet-routing srgb start-label 16000\nset protocols source-packet-routing srgb index-range 8000\n",
+    );
     let jmpls = junos_ir.neutral.mpls().expect("junos mpls");
-    assert_eq!(jmpls.srgb.map(|b| (b.start, b.end)), Some((16000, 23999)));
-    assert_eq!(jmpls.rsvp_tunnels.len(), 1);
-    assert_eq!(jmpls.rsvp_tunnels[0].bandwidth_kbps, Some(250_000));
+    assert_all!(
+        ios_ir.neutral.mpls().is_some_and(|m| m.ldp.is_some());
+        eos_ir.neutral.interfaces["Ethernet1"].mpls().and_then(|m| m.ti_lfa.as_ref()).is_some_and(|t| t.enabled && t.node_protection);
+    );
+    assert_eqs!(
+        gi.mpls().and_then(|m| m.te_metric) => Some(25);
+        gi.mpls().and_then(|m| m.rsvp_bandwidth_kbps) => Some(100_000);
+        jmpls.srgb.map(|b| (b.start, b.end)) => Some((16000, 23999));
+        jmpls.rsvp_tunnels.len() => 1; jmpls.rsvp_tunnels[0].bandwidth_kbps => Some(250_000);
+    );
 }
