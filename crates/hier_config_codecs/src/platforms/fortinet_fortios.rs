@@ -42,21 +42,26 @@ fn promote_single_root_vdom(model: &mut NeutralConfig, has_vdom_stanza: bool) {
     {
         return;
     }
-    for bgp in &mut model.routing.bgp_processes {
-        if bgp.vrf == DEFAULT_VRF {
-            bgp.vrf = "root".to_string();
+    let set_root = |vrf: &mut String| {
+        if vrf == DEFAULT_VRF {
+            *vrf = "root".to_string();
         }
-    }
-    for ospf in &mut model.routing.ospf_processes {
-        if ospf.vrf == DEFAULT_VRF {
-            ospf.vrf = "root".to_string();
-        }
-    }
-    for route in &mut model.routing.static_routes {
-        if route.vrf == DEFAULT_VRF {
-            route.vrf = "root".to_string();
-        }
-    }
+    };
+    model
+        .routing
+        .bgp_processes
+        .iter_mut()
+        .for_each(|p| set_root(&mut p.vrf));
+    model
+        .routing
+        .ospf_processes
+        .iter_mut()
+        .for_each(|p| set_root(&mut p.vrf));
+    model
+        .routing
+        .static_routes
+        .iter_mut()
+        .for_each(|r| set_root(&mut r.vrf));
 }
 
 impl PlatformCodec for FortinetFortiosCodec {
@@ -100,8 +105,13 @@ impl PlatformCodec for FortinetFortiosCodec {
         for (child_id, text, _) in child_entries(canonical_tree, canonical_tree.root) {
             if text == "config global" {
                 current_flat_vdom = None;
+                let mut ctx = LowerCtx {
+                    vdom: None,
+                    model: &mut model,
+                    consumed,
+                };
                 for sub_id in canonical_tree.arena[child_id].children.iter() {
-                    lower_fortios_section(canonical_tree, sub_id, None, &mut model, consumed);
+                    lower_fortios_section(canonical_tree, sub_id, &mut ctx);
                 }
             } else if text == "config vdom" {
                 let mut has_nested_edits = false;
@@ -111,14 +121,13 @@ impl PlatformCodec for FortinetFortiosCodec {
                         continue;
                     }
                     ensure_vdom_vrf(&mut model, vdom_name);
+                    let mut ctx = LowerCtx {
+                        vdom: Some(vdom_name),
+                        model: &mut model,
+                        consumed,
+                    };
                     for sub_id in canonical_tree.arena[edit_id].children.iter() {
-                        lower_fortios_section(
-                            canonical_tree,
-                            sub_id,
-                            Some(vdom_name),
-                            &mut model,
-                            consumed,
-                        );
+                        lower_fortios_section(canonical_tree, sub_id, &mut ctx);
                     }
                 }
                 if !has_nested_edits {
@@ -128,13 +137,12 @@ impl PlatformCodec for FortinetFortiosCodec {
                 ensure_vdom_vrf(&mut model, vdom_name);
                 current_flat_vdom = Some(vdom_name.to_string());
             } else if !text.starts_with("edit ") {
-                lower_fortios_section(
-                    canonical_tree,
-                    child_id,
-                    current_flat_vdom.as_deref(),
-                    &mut model,
+                let mut ctx = LowerCtx {
+                    vdom: current_flat_vdom.as_deref(),
+                    model: &mut model,
                     consumed,
-                );
+                };
+                lower_fortios_section(canonical_tree, child_id, &mut ctx);
             }
         }
 
@@ -168,7 +176,21 @@ impl PlatformCodec for FortinetFortiosCodec {
         if let Some(sec) = model.security.as_deref() {
             emit_firewall_object_groups(&mut tree, &sec.network_object_groups)?;
             emit_firewall_service_custom(&mut tree, &sec.service_object_groups)?;
-            emit_firewall_service_groups(&mut tree, &sec.application_groups)?;
+            if !sec.application_groups.is_empty() {
+                let root = tree.root;
+                let s = add_line(&mut tree, root, "config firewall service group")?;
+                for g in sec.application_groups.values() {
+                    let e = add_edit(&mut tree, s, &g.name)?;
+                    if !g.members.is_empty() {
+                        emit_set_quoted_list(
+                            &mut tree,
+                            e,
+                            "member",
+                            g.members.iter().map(String::as_str),
+                        )?;
+                    }
+                }
+            }
         }
         emit_firewall_nat(&mut tree, model)?;
         emit_router_prefix_lists(&mut tree, &model.policy.prefix_lists)?;
@@ -262,11 +284,12 @@ fn canonicalize_fortios_section(
                 canonicalize_fortios_section(tree, sub_id, sub_text, out, sub_parent)?;
             }
         }
-        "config vdom" => canonicalize_quoted_edit_section(
+        "config vdom" => canonicalize_edit_section(
             tree,
             child_id,
             out,
             new_parent,
+            false,
             |src, edit_id, dst, edit_out| {
                 for (sub_id, sub_text, _) in non_delim_children(src, edit_id) {
                     let sub_parent = dst.add_child(edit_out, sub_text, false, false)?;
@@ -283,21 +306,23 @@ fn canonicalize_fortios_section(
             })?;
         }
         "config system interface" => {
-            canonicalize_quoted_edit_section(
+            canonicalize_edit_section(
                 tree,
                 child_id,
                 out,
                 new_parent,
+                false,
                 canonicalize_interface_edit_children,
             )?;
         }
         "config router static" | "config router static6" => {
             let is_v6 = text == "config router static6";
-            canonicalize_numbered_edit_section(
+            canonicalize_edit_section(
                 tree,
                 child_id,
                 out,
                 new_parent,
+                true,
                 |src, edit_id, dst, edit_out| {
                     canonicalize_mapped_block(src, edit_id, dst, edit_out, |t| {
                         Some(canonicalize_static_leaf(t, is_v6))
@@ -325,11 +350,12 @@ fn canonicalize_fortios_section(
             })?;
         }
         "config firewall ippool" => {
-            canonicalize_quoted_edit_section(
+            canonicalize_edit_section(
                 tree,
                 child_id,
                 out,
                 new_parent,
+                false,
                 copy_children_strip_delimiters,
             )?;
         }
@@ -350,82 +376,42 @@ fn canonicalize_fortios_section(
     Ok(())
 }
 
-fn lower_fortios_section(
-    canonical_tree: &Tree,
-    child_id: NodeId,
-    vdom: Option<&str>,
-    model: &mut NeutralConfig,
-    consumed: &mut ConsumedNodes,
-) {
-    let Some(node) = canonical_tree.get(child_id) else {
-        return;
-    };
+struct LowerCtx<'a> {
+    vdom: Option<&'a str>,
+    model: &'a mut NeutralConfig,
+    consumed: &'a mut ConsumedNodes,
+}
+
+fn lower_fortios_section(tree: &Tree, id: NodeId, ctx: &mut LowerCtx<'_>) {
+    let Some(node) = tree.get(id) else { return };
     match node.text.trim() {
-        "config system global" => {
-            lower_system_global(canonical_tree, child_id, model, consumed);
-        }
-        "config system interface" => {
-            lower_system_interface(canonical_tree, child_id, vdom, model, consumed);
-        }
+        "config system global" => lower_system_global(tree, id, ctx),
+        "config system interface" => lower_system_interface(tree, id, ctx),
         "config system sdwan" | "config system virtual-wan-link" => {
-            lower_system_sdwan(canonical_tree, child_id, vdom, model, consumed);
+            lower_system_sdwan(tree, id, ctx);
         }
-        "config router static" => {
-            lower_router_static(canonical_tree, child_id, false, vdom, model, consumed);
-        }
-        "config router static6" => {
-            lower_router_static(canonical_tree, child_id, true, vdom, model, consumed);
-        }
-        "config router prefix-list" => {
-            lower_router_prefix_list(canonical_tree, child_id, false, vdom, model, consumed);
-        }
-        "config router prefix-list6" => {
-            lower_router_prefix_list(canonical_tree, child_id, true, vdom, model, consumed);
-        }
-        "config router route-map" => {
-            lower_router_route_map(canonical_tree, child_id, vdom, model, consumed);
-        }
-        "config router policy" => {
-            lower_router_policy(canonical_tree, child_id, vdom, model, consumed);
-        }
-        "config firewall address" => {
-            lower_firewall_address(canonical_tree, child_id, vdom, model, consumed);
-        }
-        "config firewall wildcard-fqdn custom" => {
-            lower_firewall_wildcard_fqdn(canonical_tree, child_id, vdom, model, consumed);
-        }
-        "config firewall addrgrp" => {
-            lower_firewall_addrgrp(canonical_tree, child_id, vdom, model, consumed);
-        }
-        "config firewall service custom" => {
-            lower_firewall_service_custom(canonical_tree, child_id, vdom, model, consumed);
-        }
-        "config firewall service group" => {
-            lower_firewall_service_group(canonical_tree, child_id, model, consumed);
-        }
-        "config application list" => {
-            lower_application_list(canonical_tree, child_id, model, consumed);
-        }
-        "config firewall vip" => {
-            lower_firewall_vip(canonical_tree, child_id, vdom, model, consumed);
-        }
-        "config firewall ippool" => {
-            lower_firewall_ippool(canonical_tree, child_id, vdom, model, consumed);
-        }
-        "config firewall central-snat-map" => {
-            lower_firewall_central_snat(canonical_tree, child_id, vdom, model, consumed);
-        }
-        "config router bgp" => {
-            lower_router_bgp(canonical_tree, child_id, vdom, model, consumed);
-        }
-        "config router ospf" => {
-            lower_router_ospf(canonical_tree, child_id, vdom, model, consumed);
-        }
+        "config router static" => lower_router_static(tree, id, false, ctx),
+        "config router static6" => lower_router_static(tree, id, true, ctx),
+        "config router prefix-list" => lower_router_prefix_list(tree, id, false, ctx),
+        "config router prefix-list6" => lower_router_prefix_list(tree, id, true, ctx),
+        "config router route-map" => lower_router_route_map(tree, id, ctx),
+        "config router policy" => lower_router_policy(tree, id, ctx),
+        "config firewall address" => lower_firewall_address(tree, id, ctx),
+        "config firewall wildcard-fqdn custom" => lower_firewall_wildcard_fqdn(tree, id, ctx),
+        "config firewall addrgrp" => lower_firewall_addrgrp(tree, id, ctx),
+        "config firewall service custom" => lower_firewall_service_custom(tree, id, ctx),
+        "config firewall service group" => lower_firewall_service_group(tree, id, ctx),
+        "config application list" => lower_application_list(tree, id, ctx),
+        "config firewall vip" => lower_firewall_vip(tree, id, ctx),
+        "config firewall ippool" => lower_firewall_ippool(tree, id, ctx),
+        "config firewall central-snat-map" => lower_firewall_central_snat(tree, id, ctx),
+        "config router bgp" => lower_router_bgp(tree, id, ctx),
+        "config router ospf" => lower_router_ospf(tree, id, ctx),
         "config vpn ipsec phase1-interface" | "config vpn ipsec phase1" => {
-            lower_vpn_ipsec_phase1(canonical_tree, child_id, vdom, model, consumed);
+            lower_vpn_ipsec_phase1(tree, id, ctx);
         }
         "config vpn ipsec phase2-interface" | "config vpn ipsec phase2" => {
-            lower_vpn_ipsec_phase2(canonical_tree, child_id, vdom, model, consumed);
+            lower_vpn_ipsec_phase2(tree, id, ctx);
         }
         _ => {}
     }
@@ -439,6 +425,21 @@ fn strip_quotes(s: &str) -> &str {
         .unwrap_or(trimmed)
 }
 
+fn copy_node_stripped(
+    source: &Tree,
+    child_id: NodeId,
+    text: &str,
+    is_branch: bool,
+    dest: &mut Tree,
+    dst_parent: NodeId,
+) -> Result<(), LowerError> {
+    let new_id = dest.add_child(dst_parent, text, false, false)?;
+    if is_branch {
+        copy_children_strip_delimiters(source, child_id, dest, new_id)?;
+    }
+    Ok(())
+}
+
 fn copy_children_strip_delimiters(
     source: &Tree,
     src_parent: NodeId,
@@ -446,10 +447,7 @@ fn copy_children_strip_delimiters(
     dst_parent: NodeId,
 ) -> Result<(), LowerError> {
     for (child_id, text, is_branch) in non_delim_children(source, src_parent) {
-        let new_id = dest.add_child(dst_parent, text, false, false)?;
-        if is_branch {
-            copy_children_strip_delimiters(source, child_id, dest, new_id)?;
-        }
+        copy_node_stripped(source, child_id, text, is_branch, dest, dst_parent)?;
     }
     Ok(())
 }
@@ -497,77 +495,30 @@ where
         let Some(canonical) = map_line(text) else {
             continue;
         };
-        let new_id = dest.add_child(dst_parent, &canonical, false, false)?;
-        if is_branch {
-            copy_children_strip_delimiters(source, child_id, dest, new_id)?;
-        }
+        copy_node_stripped(source, child_id, &canonical, is_branch, dest, dst_parent)?;
     }
     Ok(())
 }
 
-fn canonicalize_flat_leaves<F>(
+fn canonicalize_flat_leaves(
     source: &Tree,
     src_parent: NodeId,
     dest: &mut Tree,
     dst_parent: NodeId,
-    mut map_line: F,
-) -> Result<(), LowerError>
-where
-    F: FnMut(&str) -> String,
-{
+    mut map_line: impl FnMut(&str) -> String,
+) -> Result<(), LowerError> {
     for (_, text, _) in non_delim_children(source, src_parent) {
-        let canonical = map_line(text);
-        dest.add_child(dst_parent, &canonical, false, false)?;
+        dest.add_child(dst_parent, &map_line(text), false, false)?;
     }
     Ok(())
 }
 
-fn canonicalize_quoted_edit_section<F>(
+fn canonicalize_edit_section<F>(
     source: &Tree,
     src_parent: NodeId,
     dest: &mut Tree,
     dst_parent: NodeId,
-    mut on_edit: F,
-) -> Result<(), LowerError>
-where
-    F: FnMut(&Tree, NodeId, &mut Tree, NodeId) -> Result<(), LowerError>,
-{
-    for (child_id, text, is_branch) in non_delim_children(source, src_parent) {
-        if let Some(rest) = text.strip_prefix("edit ") {
-            let name = strip_quotes(rest);
-            let edit_node =
-                dest.add_child(dst_parent, &format!("edit \"{name}\""), false, false)?;
-            on_edit(source, child_id, dest, edit_node)?;
-        } else {
-            let new_id = dest.add_child(dst_parent, text, false, false)?;
-            if is_branch {
-                copy_children_strip_delimiters(source, child_id, dest, new_id)?;
-            }
-        }
-    }
-    Ok(())
-}
-
-fn canonicalize_quoted_edit_leaves<F>(
-    source: &Tree,
-    src_parent: NodeId,
-    dest: &mut Tree,
-    dst_parent: NodeId,
-    mut map_line: F,
-) -> Result<(), LowerError>
-where
-    F: FnMut(&str) -> String,
-{
-    canonicalize_quoted_edit_section(source, src_parent, dest, dst_parent, |s, cid, d, en| {
-        canonicalize_flat_leaves(s, cid, d, en, &mut map_line)
-    })
-}
-
-fn canonicalize_numbered_edit_section<F>(
-    source: &Tree,
-    src_parent: NodeId,
-    dest: &mut Tree,
-    dst_parent: NodeId,
+    numbered: bool,
     mut on_edit: F,
 ) -> Result<(), LowerError>
 where
@@ -575,19 +526,33 @@ where
 {
     let mut next_edit_id: u32 = 1;
     for (child_id, text, is_branch) in non_delim_children(source, src_parent) {
-        if text.starts_with("edit ") {
-            let edit_node =
-                dest.add_child(dst_parent, &format!("edit {next_edit_id}"), false, false)?;
-            next_edit_id = next_edit_id.saturating_add(1);
+        if let Some(rest) = text.strip_prefix("edit ") {
+            let label = if numbered {
+                let id = next_edit_id;
+                next_edit_id = next_edit_id.saturating_add(1);
+                format!("edit {id}")
+            } else {
+                format!("edit \"{}\"", strip_quotes(rest))
+            };
+            let edit_node = dest.add_child(dst_parent, &label, false, false)?;
             on_edit(source, child_id, dest, edit_node)?;
         } else {
-            let new_id = dest.add_child(dst_parent, text, false, false)?;
-            if is_branch {
-                copy_children_strip_delimiters(source, child_id, dest, new_id)?;
-            }
+            copy_node_stripped(source, child_id, text, is_branch, dest, dst_parent)?;
         }
     }
     Ok(())
+}
+
+fn canonicalize_quoted_edit_leaves(
+    source: &Tree,
+    src_parent: NodeId,
+    dest: &mut Tree,
+    dst_parent: NodeId,
+    mut map_line: impl FnMut(&str) -> String,
+) -> Result<(), LowerError> {
+    canonicalize_edit_section(source, src_parent, dest, dst_parent, false, |s, c, d, e| {
+        canonicalize_flat_leaves(s, c, d, e, &mut map_line)
+    })
 }
 
 fn canonicalize_interface_edit_children(
@@ -662,13 +627,20 @@ fn canonicalize_numbered_prefix_block(
     dest: &mut Tree,
     dst_parent: NodeId,
 ) -> Result<(), LowerError> {
-    canonicalize_numbered_edit_section(source, src_parent, dest, dst_parent, |s, cid, d, en| {
-        canonicalize_flat_leaves(s, cid, d, en, |t| {
-            canonicalize_ipv4_set(t, "set prefix ")
-                .or_else(|| canonicalize_ospf_area_set(t))
-                .unwrap_or_else(|| t.to_string())
-        })
-    })
+    canonicalize_edit_section(
+        source,
+        src_parent,
+        dest,
+        dst_parent,
+        true,
+        |s, cid, d, en| {
+            canonicalize_flat_leaves(s, cid, d, en, |t| {
+                canonicalize_ipv4_set(t, "set prefix ")
+                    .or_else(|| canonicalize_ospf_area_set(t))
+                    .unwrap_or_else(|| t.to_string())
+            })
+        },
+    )
 }
 
 fn canonicalize_router_bgp(
@@ -699,10 +671,7 @@ fn canonicalize_router_bgp(
             let sub_parent = dest.add_child(dst_parent, text, false, false)?;
             canonicalize_numbered_prefix_block(source, child_id, dest, sub_parent)?;
         } else {
-            let new_id = dest.add_child(dst_parent, text, false, false)?;
-            if is_branch {
-                copy_children_strip_delimiters(source, child_id, dest, new_id)?;
-            }
+            copy_node_stripped(source, child_id, text, is_branch, dest, dst_parent)?;
         }
     }
     Ok(())
@@ -735,10 +704,7 @@ fn canonicalize_router_ospf(
                     )?;
                     copy_children_strip_delimiters(source, aid, dest, edit_node)?;
                 } else {
-                    let new_id = dest.add_child(sub_parent, atext, false, false)?;
-                    if abranch {
-                        copy_children_strip_delimiters(source, aid, dest, new_id)?;
-                    }
+                    copy_node_stripped(source, aid, atext, abranch, dest, sub_parent)?;
                 }
             }
         } else if text == "config ospf-interface" {
@@ -752,10 +718,7 @@ fn canonicalize_router_ospf(
             let sub_parent = dest.add_child(dst_parent, text, false, false)?;
             canonicalize_numbered_prefix_block(source, child_id, dest, sub_parent)?;
         } else {
-            let new_id = dest.add_child(dst_parent, text, false, false)?;
-            if is_branch {
-                copy_children_strip_delimiters(source, child_id, dest, new_id)?;
-            }
+            copy_node_stripped(source, child_id, text, is_branch, dest, dst_parent)?;
         }
     }
     Ok(())
@@ -765,18 +728,26 @@ fn canonicalize_router_ospf(
 // Lowering helpers
 // ---------------------------------------------------------------------------
 
-fn push_ref(
-    refs: &mut Vec<StructureRef>,
-    kind: StructureKind,
-    target: &str,
-    context: String,
-    line_text: String,
-) {
-    refs.push(StructureRef {
-        target: StructureId::new(kind, target),
-        context,
-        line_text: Some(line_text),
-    });
+macro_rules! push_ref {
+    ($refs:expr, $kind:ident, $target:expr, $ctx:expr, $line:expr) => {
+        $refs.push(StructureRef {
+            target: StructureId::new(StructureKind::$kind, $target),
+            context: $ctx.into(),
+            line_text: Some($line.into()),
+        })
+    };
+}
+
+fn split_set_leaf(text: &str) -> Option<(&str, &str)> {
+    text.strip_prefix("set ")?.split_once(' ')
+}
+
+fn parse_enable_disable(val: &str) -> Option<bool> {
+    match val {
+        "enable" => Some(true),
+        "disable" => Some(false),
+        _ => None,
+    }
 }
 
 fn strip_set_quoted<'a>(text: &'a str, kw: &str) -> Option<&'a str> {
@@ -788,14 +759,6 @@ fn strip_set_parsed<T: std::str::FromStr>(text: &str, kw: &str) -> Option<T> {
     strip_quotes(text.strip_prefix(kw)?).parse::<T>().ok()
 }
 
-fn strip_enable_disable(text: &str, kw: &str) -> Option<bool> {
-    match text.strip_prefix(kw)? {
-        "enable" => Some(true),
-        "disable" => Some(false),
-        _ => None,
-    }
-}
-
 fn parse_fortios_first<T: std::str::FromStr>(raw: &str) -> Option<T> {
     strip_quotes(raw)
         .split('-')
@@ -803,6 +766,73 @@ fn parse_fortios_first<T: std::str::FromStr>(raw: &str) -> Option<T> {
         .trim()
         .parse::<T>()
         .ok()
+}
+
+fn set_some<T>(slot: &mut Option<T>, val: Option<T>) -> bool {
+    let Some(v) = val else { return false };
+    *slot = Some(v);
+    true
+}
+
+fn parse_into<T: std::str::FromStr>(slot: &mut Option<T>, raw: &str) -> bool {
+    set_some(slot, strip_quotes(raw).parse::<T>().ok())
+}
+
+const fn set_bool(slot: &mut bool, val: Option<bool>) -> bool {
+    let Some(v) = val else { return false };
+    *slot = v;
+    true
+}
+
+fn push_unique<T: PartialEq>(vec: &mut Vec<T>, val: T) {
+    if !vec.contains(&val) {
+        vec.push(val);
+    }
+}
+
+fn ensure_interface<'a>(
+    model: &'a mut NeutralConfig,
+    name: &str,
+    vdom: Option<&str>,
+) -> &'a mut NeutralInterface {
+    model
+        .defined_structures_mut()
+        .insert(StructureId::new(StructureKind::Interface, name));
+    let iface = model
+        .interfaces
+        .entry(name.to_string())
+        .or_insert_with(|| NeutralInterface::new(name));
+    if iface.vrf().is_none()
+        && let Some(v) = vdom
+    {
+        iface.l3_mut().vrf = Some(v.to_string());
+    }
+    iface
+}
+
+fn new_nat_rule(
+    name: String,
+    direction: NatDirection,
+    kind: NatKind,
+    vdom: Option<&str>,
+) -> NatRule {
+    NatRule {
+        name,
+        direction,
+        kind,
+        match_acl: None,
+        match_prefix: None,
+        translated_prefix: None,
+        ip_protocol: None,
+        match_port: None,
+        translated_port: None,
+        pool_name: None,
+        interface: None,
+        vrf: vdom.map(str::to_string),
+        overload: false,
+        match_route_map: None,
+        reversible: false,
+    }
 }
 
 fn push_ipv4_if_set(iface: &mut NeutralInterface, prefix: Ipv4Prefix) {
@@ -840,43 +870,20 @@ fn ensure_network_object_group<'a>(
     )
 }
 
-fn lower_system_global(
-    tree: &Tree,
-    node_id: NodeId,
-    model: &mut NeutralConfig,
-    consumed: &mut ConsumedNodes,
-) {
+fn lower_system_global(tree: &Tree, node_id: NodeId, ctx: &mut LowerCtx<'_>) {
     for (child_id, text) in leaf_children(tree, node_id) {
         if let Some(host) = strip_set_quoted(text, "set hostname ") {
-            model.system.hostname = Some(host.to_string());
-            consumed.mark(child_id);
+            ctx.model.system.hostname = Some(host.to_string());
+            ctx.consumed.mark(child_id);
         }
     }
 }
 
-fn lower_system_interface(
-    tree: &Tree,
-    node_id: NodeId,
-    vdom: Option<&str>,
-    model: &mut NeutralConfig,
-    consumed: &mut ConsumedNodes,
-) {
+fn lower_system_interface(tree: &Tree, node_id: NodeId, ctx: &mut LowerCtx<'_>) {
     for (edit_id, name) in edit_blocks(tree, node_id) {
-        model
-            .defined_structures_mut()
-            .insert(StructureId::new(StructureKind::Interface, name));
-        let iface = model
-            .interfaces
-            .entry(name.to_string())
-            .or_insert_with(|| NeutralInterface::new(name));
-        if iface.vrf().is_none()
-            && let Some(v) = vdom
-        {
-            iface.l3_mut().vrf = Some(v.to_string());
-        }
-
+        let iface = ensure_interface(ctx.model, name, ctx.vdom);
         if tree.arena[edit_id].children.is_empty() {
-            consumed.mark(edit_id);
+            ctx.consumed.mark(edit_id);
             continue;
         }
 
@@ -884,42 +891,42 @@ fn lower_system_interface(
         let mut agg_members: Vec<String> = Vec::new();
         for (child_id, text, is_branch) in child_entries(tree, edit_id) {
             if text == "config ipv6" {
-                lower_interface_ipv6(tree, child_id, iface, consumed);
+                lower_interface_ipv6(tree, child_id, iface, ctx.consumed);
             } else if text == "config secondaryip" {
-                lower_interface_secondary_ip(tree, child_id, iface, consumed);
+                for (sec_id, _) in any_edit_blocks(tree, child_id) {
+                    for (leaf_id, ltext) in leaf_children(tree, sec_id) {
+                        if let Some(prefix) = parse_fortios_ipv4(ltext, "set ip ") {
+                            push_ipv4_if_set(iface, prefix);
+                            ctx.consumed.mark(leaf_id);
+                        }
+                    }
+                }
             } else if !is_branch {
                 if let Some(m_rest) = text.strip_prefix("set member ") {
                     let members = split_quoted_tokens(m_rest);
                     if !members.is_empty() {
                         agg_members.extend(members);
-                        consumed.mark(child_id);
+                        ctx.consumed.mark(child_id);
                     }
                 } else if lower_interface_leaf(text, name, iface, &mut refs) {
-                    consumed.mark(child_id);
+                    ctx.consumed.mark(child_id);
                 }
             }
         }
         if let Some(vrf_name) = iface.vrf().map(str::to_string) {
-            ensure_vdom_vrf(model, &vrf_name);
+            ensure_vdom_vrf(ctx.model, &vrf_name);
         }
         for member_name in agg_members {
-            model
-                .defined_structures_mut()
-                .insert(StructureId::new(StructureKind::Interface, &member_name));
-            model
-                .interfaces
-                .entry(member_name.clone())
-                .or_insert_with(|| NeutralInterface::new(&member_name))
-                .set_bundle_id(name.to_string());
-            push_ref(
+            ensure_interface(ctx.model, &member_name, None).set_bundle_id(name.to_string());
+            push_ref!(
                 &mut refs,
-                StructureKind::Interface,
+                Interface,
                 name,
                 format!("interface {member_name} bundle_id"),
-                format!("set interface \"{name}\""),
+                format!("set interface \"{name}\"")
             );
         }
-        model.structure_references_mut().extend(refs);
+        ctx.model.structure_references_mut().extend(refs);
     }
 }
 
@@ -961,168 +968,117 @@ fn lower_interface_ipv6(
     }
 }
 
-fn lower_interface_secondary_ip(
-    tree: &Tree,
-    sec_node_id: NodeId,
-    iface: &mut NeutralInterface,
-    consumed: &mut ConsumedNodes,
-) {
-    for (edit_id, _) in any_edit_blocks(tree, sec_node_id) {
-        for (leaf_id, text) in leaf_children(tree, edit_id) {
-            if let Some(prefix) = parse_fortios_ipv4(text, "set ip ") {
-                push_ipv4_if_set(iface, prefix);
-                consumed.mark(leaf_id);
-            }
-        }
-    }
-}
-
 fn lower_interface_leaf(
     text: &str,
     iface_name: &str,
     iface: &mut NeutralInterface,
     refs: &mut Vec<StructureRef>,
 ) -> bool {
-    if let Some(prefix) = parse_fortios_ipv4(text, "set ip ") {
-        push_ipv4_if_set(iface, prefix);
-        return true;
-    }
-    if let Some(rest) = text.strip_prefix("set description ") {
-        iface.set_description(strip_quotes(rest).to_string());
-        return true;
-    }
-    if matches!(text, "set status down" | "set status disable") {
-        iface.enabled = false;
-        return true;
-    }
-    if matches!(text, "set status up" | "set status enable") {
-        iface.enabled = true;
-        return true;
-    }
-    if let Some(mtu) = strip_set_parsed::<u32>(text, "set mtu ") {
-        iface.mtu = Some(mtu);
-        return true;
-    }
-    if let Some(vdom) = strip_set_quoted(text, "set vdom ") {
-        iface.l3_mut().vrf = Some(vdom.to_string());
-        push_ref(
-            refs,
-            StructureKind::Vrf,
-            vdom,
-            format!("interface {iface_name} vrf"),
-            text.to_string(),
-        );
-        return true;
-    }
-    if let Some(vrf_id) = strip_set_parsed::<u32>(text, "set vrf ") {
-        if vrf_id > 0 {
-            let vrf_s = vrf_id.to_string();
-            iface.l3_mut().vrf = Some(vrf_s.clone());
-            push_ref(
+    let Some((key, val)) = split_set_leaf(text) else {
+        return false;
+    };
+    let q = strip_quotes(val);
+    match key {
+        "ip" => {
+            let Some(pfx) = parse_fortios_ipv4_val(val) else {
+                return false;
+            };
+            push_ipv4_if_set(iface, pfx);
+        }
+        "description" => iface.set_description(q.to_string()),
+        "status" if matches!(val, "down" | "disable") => iface.enabled = false,
+        "status" if matches!(val, "up" | "enable") => iface.enabled = true,
+        "mtu" => return parse_into(&mut iface.mtu, val),
+        "vdom" if !q.is_empty() => {
+            iface.l3_mut().vrf = Some(q.to_string());
+            push_ref!(refs, Vrf, q, format!("interface {iface_name} vrf"), text);
+        }
+        "vrf" => {
+            if let Ok(id) = q.parse::<u32>()
+                && id > 0
+            {
+                let s = id.to_string();
+                iface.l3_mut().vrf = Some(s.clone());
+                push_ref!(refs, Vrf, &s, format!("interface {iface_name} vrf"), text);
+            }
+            return false;
+        }
+        "type" if val == "aggregate" => {}
+        "type" if val == "tunnel" => {
+            iface
+                .tunnel
+                .get_or_insert_with(|| Box::new(TunnelConfig::default()));
+        }
+        "vlanid" => {
+            let Ok(vid) = q.parse::<u16>() else {
+                return false;
+            };
+            if !(1..=4094).contains(&vid) {
+                return false;
+            }
+            iface.l2_mut().native_vlan = Some(vid);
+            push_ref!(
                 refs,
-                StructureKind::Vrf,
-                &vrf_s,
-                format!("interface {iface_name} vrf"),
-                text.to_string(),
+                Vlan,
+                &vid.to_string(),
+                format!("interface {iface_name} vlanid"),
+                text
             );
         }
-        return false;
-    }
-    if text == "set type aggregate" {
-        return true;
-    }
-    if text == "set type tunnel" {
-        iface
-            .tunnel
-            .get_or_insert_with(|| Box::new(TunnelConfig::default()));
-        return true;
-    }
-    if let Some(vid) = strip_set_parsed::<u16>(text, "set vlanid ")
-        && (1..=4094).contains(&vid)
-    {
-        iface.l2_mut().native_vlan = Some(vid);
-        push_ref(
-            refs,
-            StructureKind::Vlan,
-            &vid.to_string(),
-            format!("interface {iface_name} vlanid"),
-            text.to_string(),
-        );
-        return true;
-    }
-    if let Some(parent) = strip_set_quoted(text, "set interface ") {
-        iface.set_bundle_id(parent.to_string());
-        push_ref(
-            refs,
-            StructureKind::Interface,
-            parent,
-            format!("interface {iface_name} bundle_id"),
-            format!("set interface \"{parent}\""),
-        );
-        return true;
-    }
-    false
-}
-
-#[derive(Default)]
-struct FortiStaticRouteDraft {
-    prefix: Option<IpPrefix>,
-    gateway: Option<IpAddr>,
-    device: Option<String>,
-    blackhole: bool,
-    distance: Option<u8>,
-}
-
-fn lower_router_static_leaf(text: &str, is_v6: bool, draft: &mut FortiStaticRouteDraft) -> bool {
-    if !is_v6 && let Some(v4) = parse_fortios_ipv4(text, "set dst ") {
-        draft.prefix = Some(IpPrefix::V4(v4));
-        return true;
-    }
-    if is_v6 && let Some(v6) = strip_set_parsed::<Ipv6Prefix>(text, "set dst ") {
-        draft.prefix = Some(IpPrefix::V6(v6));
-        return true;
-    }
-    if let Some(ip) = strip_set_parsed::<IpAddr>(text, "set gateway ") {
-        if !ip.is_unspecified() {
-            draft.gateway = Some(ip);
+        "interface" if !q.is_empty() => {
+            iface.set_bundle_id(q.to_string());
+            push_ref!(
+                refs,
+                Interface,
+                q,
+                format!("interface {iface_name} bundle_id"),
+                format!("set interface \"{q}\"")
+            );
         }
-        return true;
+        _ => return false,
     }
-    if let Some(dev) = strip_set_quoted(text, "set device ") {
-        draft.device = Some(dev.to_string());
-        return true;
-    }
-    if text == "set blackhole enable" {
-        draft.blackhole = true;
-        return true;
-    }
-    if let Some(ad) = strip_set_parsed::<u8>(text, "set distance ") {
-        draft.distance = Some(ad);
-        return true;
-    }
-    false
+    true
 }
 
-fn lower_router_static(
-    tree: &Tree,
-    node_id: NodeId,
-    is_v6: bool,
-    vdom: Option<&str>,
-    model: &mut NeutralConfig,
-    consumed: &mut ConsumedNodes,
-) {
+fn lower_router_static(tree: &Tree, node_id: NodeId, is_v6: bool, ctx: &mut LowerCtx<'_>) {
     for (edit_id, _) in any_edit_blocks(tree, node_id) {
-        let mut draft = FortiStaticRouteDraft::default();
+        let (mut prefix, mut gateway, mut device, mut blackhole, mut distance) =
+            (None, None, None, false, None);
         let mut matched_ids = Vec::new();
         for (child_id, text) in leaf_children(tree, edit_id) {
-            if lower_router_static_leaf(text, is_v6, &mut draft) {
+            let ok = split_set_leaf(text).is_some_and(|(key, val)| {
+                let q = strip_quotes(val);
+                match key {
+                    "dst" if !is_v6 => {
+                        set_some(&mut prefix, parse_fortios_ipv4_val(val).map(IpPrefix::V4))
+                    }
+                    "dst" => set_some(&mut prefix, q.parse().ok().map(IpPrefix::V6)),
+                    "gateway" => q.parse::<IpAddr>().is_ok_and(|ip| {
+                        if !ip.is_unspecified() {
+                            gateway = Some(ip);
+                        }
+                        true
+                    }),
+                    "device" if !q.is_empty() => {
+                        device = Some(q.to_string());
+                        true
+                    }
+                    "blackhole" if val == "enable" => {
+                        blackhole = true;
+                        true
+                    }
+                    "distance" => parse_into(&mut distance, val),
+                    _ => false,
+                }
+            });
+            if ok {
                 matched_ids.push(child_id);
             }
         }
 
-        let prefix = if let Some(p) = draft.prefix {
+        let prefix = if let Some(p) = prefix {
             p
-        } else if draft.blackhole || draft.gateway.is_some() || draft.device.is_some() {
+        } else if blackhole || gateway.is_some() || device.is_some() {
             if is_v6 {
                 let Ok(v6_def) = "::/0".parse::<Ipv6Prefix>() else {
                     continue;
@@ -1137,19 +1093,19 @@ fn lower_router_static(
         } else {
             continue;
         };
-        let next_hop = if draft.blackhole {
+        let next_hop = if blackhole {
             StaticRouteNextHop::Discard
         } else {
-            if let Some(interface) = &draft.device {
-                push_ref(
-                    model.structure_references_mut(),
-                    StructureKind::Interface,
+            if let Some(interface) = &device {
+                push_ref!(
+                    ctx.model.structure_references_mut(),
+                    Interface,
                     interface,
-                    "static_route next_hop".to_string(),
-                    format!("set device \"{interface}\""),
+                    "static_route next_hop",
+                    format!("set device \"{interface}\"")
                 );
             }
-            match (draft.device, draft.gateway) {
+            match (device, gateway) {
                 (Some(interface), Some(address)) => {
                     StaticRouteNextHop::InterfaceAndIp { interface, address }
                 }
@@ -1159,12 +1115,12 @@ fn lower_router_static(
             }
         };
 
-        mark_all(consumed, &matched_ids);
-        model.routing.static_routes.push(StaticRoute {
-            vrf: vdom.unwrap_or(DEFAULT_VRF).to_string(),
+        mark_all(ctx.consumed, &matched_ids);
+        ctx.model.routing.static_routes.push(StaticRoute {
+            vrf: ctx.vdom.unwrap_or(DEFAULT_VRF).to_string(),
             prefix,
             next_hop,
-            admin_distance: draft.distance,
+            admin_distance: distance,
             tag: None,
             track_id: None,
             as_path: Vec::new(),
@@ -1175,33 +1131,39 @@ fn lower_router_static(
     }
 }
 
-fn lower_firewall_address(
+fn push_fqdn_unique(group: &mut NetworkObjectGroup, raw: &str) {
+    let fqdn = strip_quotes(raw);
+    if !fqdn.is_empty() && !group.fqdns.iter().any(|f| f.eq_ignore_ascii_case(fqdn)) {
+        group.fqdns.push(fqdn.to_string());
+    }
+}
+
+fn for_each_net_group_edit(
     tree: &Tree,
     node_id: NodeId,
-    vdom: Option<&str>,
-    model: &mut NeutralConfig,
-    consumed: &mut ConsumedNodes,
+    ctx: &mut LowerCtx<'_>,
+    mut on_edit: impl FnMut(NodeId, &mut NetworkObjectGroup, &mut ConsumedNodes),
 ) {
     for (edit_id, raw_name) in edit_blocks(tree, node_id) {
-        let group = ensure_network_object_group(model, consumed, edit_id, vdom, raw_name);
+        let group =
+            ensure_network_object_group(ctx.model, ctx.consumed, edit_id, ctx.vdom, raw_name);
         if tree.arena[edit_id].children.is_empty() {
-            consumed.mark(edit_id);
-            continue;
+            ctx.consumed.mark(edit_id);
+        } else {
+            on_edit(edit_id, group, ctx.consumed);
         }
+    }
+}
 
-        let mut start_ip: Option<Ipv4Addr> = None;
-        let mut end_ip: Option<Ipv4Addr> = None;
-        let mut range_ids: Vec<NodeId> = Vec::new();
-
+fn lower_firewall_address(tree: &Tree, node_id: NodeId, ctx: &mut LowerCtx<'_>) {
+    for_each_net_group_edit(tree, node_id, ctx, |edit_id, group, consumed| {
+        let (mut start_ip, mut end_ip, mut range_ids) = (None, None, Vec::new());
         for (child_id, text) in leaf_children(tree, edit_id) {
             if let Some(pfx) = parse_fortios_ipv4(text, "set subnet ") {
                 group.prefixes.push(pfx);
                 consumed.mark(child_id);
-            } else if let Some(fqdn_rest) = text.strip_prefix("set fqdn ") {
-                let fqdn = strip_quotes(fqdn_rest);
-                if !fqdn.is_empty() && !group.fqdns.iter().any(|f| f.eq_ignore_ascii_case(fqdn)) {
-                    group.fqdns.push(fqdn.to_string());
-                }
+            } else if let Some(rest) = text.strip_prefix("set fqdn ") {
+                push_fqdn_unique(group, rest);
                 consumed.mark(child_id);
             } else if matches!(
                 text,
@@ -1216,52 +1178,27 @@ fn lower_firewall_address(
                 range_ids.push(child_id);
             }
         }
-
         if let (Some(s), Some(e)) = (start_ip, end_ip) {
             group.prefixes.extend(ipv4_range_to_prefixes(s, e));
             mark_all(consumed, &range_ids);
         }
-    }
+    });
 }
 
-fn lower_firewall_wildcard_fqdn(
-    tree: &Tree,
-    node_id: NodeId,
-    vdom: Option<&str>,
-    model: &mut NeutralConfig,
-    consumed: &mut ConsumedNodes,
-) {
-    for (edit_id, raw_name) in edit_blocks(tree, node_id) {
-        let group = ensure_network_object_group(model, consumed, edit_id, vdom, raw_name);
-        if tree.arena[edit_id].children.is_empty() {
-            consumed.mark(edit_id);
-            continue;
-        }
+fn lower_firewall_wildcard_fqdn(tree: &Tree, node_id: NodeId, ctx: &mut LowerCtx<'_>) {
+    for_each_net_group_edit(tree, node_id, ctx, |edit_id, group, consumed| {
         for (child_id, text) in leaf_children(tree, edit_id) {
-            if let Some(fqdn_rest) = text.strip_prefix("set wildcard-fqdn ") {
-                let fqdn = strip_quotes(fqdn_rest);
-                if !fqdn.is_empty() && !group.fqdns.iter().any(|f| f.eq_ignore_ascii_case(fqdn)) {
-                    group.fqdns.push(fqdn.to_string());
-                }
+            if let Some(rest) = text.strip_prefix("set wildcard-fqdn ") {
+                push_fqdn_unique(group, rest);
                 consumed.mark(child_id);
             }
         }
-    }
+    });
 }
 
-fn lower_firewall_addrgrp(
-    tree: &Tree,
-    node_id: NodeId,
-    vdom: Option<&str>,
-    model: &mut NeutralConfig,
-    consumed: &mut ConsumedNodes,
-) {
-    for (edit_id, raw_name) in edit_blocks(tree, node_id) {
-        let group = ensure_network_object_group(model, consumed, edit_id, vdom, raw_name);
-        if tree.arena[edit_id].children.is_empty() {
-            consumed.mark(edit_id);
-            continue;
-        }
+fn lower_firewall_addrgrp(tree: &Tree, node_id: NodeId, ctx: &mut LowerCtx<'_>) {
+    let vdom = ctx.vdom;
+    for_each_net_group_edit(tree, node_id, ctx, |edit_id, group, consumed| {
         for (child_id, text) in leaf_children(tree, edit_id) {
             if let Some(m_rest) = text.strip_prefix("set member ") {
                 let members: Vec<String> = split_quoted_tokens(m_rest)
@@ -1274,60 +1211,47 @@ fn lower_firewall_addrgrp(
                 }
             }
         }
-    }
+    });
 }
 
-fn lower_firewall_service_group(
-    tree: &Tree,
-    node_id: NodeId,
-    model: &mut NeutralConfig,
-    consumed: &mut ConsumedNodes,
-) {
+fn lower_firewall_service_group(tree: &Tree, node_id: NodeId, ctx: &mut LowerCtx<'_>) {
     for (edit_id, name) in edit_blocks(tree, node_id) {
-        let group = model
+        let group = ctx
+            .model
             .security_mut()
             .application_groups
             .entry(name.to_string())
             .or_insert_with(|| ApplicationGroup::new(name));
         if tree.arena[edit_id].children.is_empty() {
-            consumed.mark(edit_id);
+            ctx.consumed.mark(edit_id);
             continue;
         }
         for (child_id, text) in leaf_children(tree, edit_id) {
             if let Some(m_rest) = text.strip_prefix("set member ") {
                 for member in split_quoted_tokens(m_rest) {
-                    if !group.members.contains(&member) {
-                        group.members.push(member);
-                    }
+                    push_unique(&mut group.members, member);
                 }
-                consumed.mark(child_id);
+                ctx.consumed.mark(child_id);
             }
         }
     }
 }
 
-fn lower_application_list(
-    tree: &Tree,
-    node_id: NodeId,
-    model: &mut NeutralConfig,
-    consumed: &mut ConsumedNodes,
-) {
+fn lower_application_list(tree: &Tree, node_id: NodeId, ctx: &mut LowerCtx<'_>) {
     for (edit_id, name) in edit_blocks(tree, node_id) {
-        let mut members: Vec<String> = Vec::new();
-        let mut matched_ids: Vec<NodeId> = Vec::new();
+        let (mut members, mut matched_ids) = (Vec::new(), Vec::new());
         collect_fortios_app_list_members(tree, edit_id, &mut members, &mut matched_ids);
         if !members.is_empty() {
-            let group = model
+            let group = ctx
+                .model
                 .security_mut()
                 .application_groups
                 .entry(name.to_string())
                 .or_insert_with(|| ApplicationGroup::new(name));
             for member in members {
-                if !group.members.contains(&member) {
-                    group.members.push(member);
-                }
+                push_unique(&mut group.members, member);
             }
-            mark_all(consumed, &matched_ids);
+            mark_all(ctx.consumed, &matched_ids);
         }
     }
 }
@@ -1399,61 +1323,36 @@ struct FortiVipEntry {
 }
 
 fn parse_fortios_vip_leaf(text: &str, entry: &mut FortiVipEntry) -> bool {
-    if let Some(val) = text.strip_prefix("set extip ")
-        && let Some(ip) = parse_fortios_first::<Ipv4Addr>(val)
-    {
-        entry.extip = Some(ip);
-        return true;
-    }
-    if let Some(val) = text.strip_prefix("set mappedip ")
-        && let Some(ip) = parse_fortios_first::<Ipv4Addr>(val)
-    {
-        entry.mappedip = Some(ip);
-        return true;
-    }
-    if let Some(val) = text.strip_prefix("set extintf ") {
-        let iface = strip_quotes(val);
-        if !iface.is_empty() && !iface.eq_ignore_ascii_case("any") {
-            entry.extintf = Some(iface.to_string());
+    let Some((key, val)) = split_set_leaf(text) else {
+        return false;
+    };
+    match key {
+        "extip" => return set_some(&mut entry.extip, parse_fortios_first(val)),
+        "mappedip" => return set_some(&mut entry.mappedip, parse_fortios_first(val)),
+        "extintf" => {
+            let iface = strip_quotes(val);
+            if !iface.is_empty() && !iface.eq_ignore_ascii_case("any") {
+                entry.extintf = Some(iface.to_string());
+            }
         }
-        return true;
+        "portforward" => return set_bool(&mut entry.portforward, parse_enable_disable(val)),
+        "protocol" => {
+            entry.protocol = Some(match strip_quotes(val).to_ascii_lowercase().as_str() {
+                "tcp" => 6,
+                "udp" => 17,
+                _ => return false,
+            });
+        }
+        "extport" => return set_some(&mut entry.extport, parse_fortios_first(val)),
+        "mappedport" => return set_some(&mut entry.mappedport, parse_fortios_first(val)),
+        _ => return false,
     }
-    if let Some(pf) = strip_enable_disable(text, "set portforward ") {
-        entry.portforward = pf;
-        return true;
-    }
-    if let Some(val) = text.strip_prefix("set protocol ") {
-        entry.protocol = match strip_quotes(val).to_ascii_lowercase().as_str() {
-            "tcp" => Some(6),
-            "udp" => Some(17),
-            _ => return false,
-        };
-        return true;
-    }
-    if let Some(val) = text.strip_prefix("set extport ")
-        && let Some(p) = parse_fortios_first::<u16>(val)
-    {
-        entry.extport = Some(p);
-        return true;
-    }
-    if let Some(val) = text.strip_prefix("set mappedport ")
-        && let Some(p) = parse_fortios_first::<u16>(val)
-    {
-        entry.mappedport = Some(p);
-        return true;
-    }
-    false
+    true
 }
 
-fn lower_firewall_vip(
-    tree: &Tree,
-    node_id: NodeId,
-    vdom: Option<&str>,
-    model: &mut NeutralConfig,
-    consumed: &mut ConsumedNodes,
-) {
+fn lower_firewall_vip(tree: &Tree, node_id: NodeId, ctx: &mut LowerCtx<'_>) {
     for (edit_id, raw_name) in edit_blocks(tree, node_id) {
-        let name = scope_vdom_name(vdom, raw_name);
+        let name = scope_vdom_name(ctx.vdom, raw_name);
         let mut entry = FortiVipEntry::default();
         let mut matched_ids: Vec<NodeId> = Vec::new();
         for (child_id, text) in leaf_children(tree, edit_id) {
@@ -1466,23 +1365,20 @@ fn lower_firewall_vip(
             && let (Ok(ext_pfx), Ok(mapped_pfx)) =
                 (Ipv4Prefix::new(ext, 32), Ipv4Prefix::new(mapped, 32))
         {
-            model.security_mut().nat_rules.push(NatRule {
-                name: name.clone(),
-                direction: NatDirection::Destination,
-                kind: NatKind::Static,
-                match_acl: None,
-                match_prefix: Some(IpPrefix::V4(ext_pfx)),
-                translated_prefix: Some(IpPrefix::V4(mapped_pfx)),
-                ip_protocol: entry.protocol,
-                match_port: entry.extport,
-                translated_port: entry.mappedport.or(entry.extport),
-                pool_name: None,
-                interface: entry.extintf,
-                vrf: vdom.map(str::to_string),
-                overload: entry.portforward,
-                match_route_map: None,
-                reversible: false,
-            });
+            let mut rule = new_nat_rule(
+                name.clone(),
+                NatDirection::Destination,
+                NatKind::Static,
+                ctx.vdom,
+            );
+            rule.match_prefix = Some(IpPrefix::V4(ext_pfx));
+            rule.translated_prefix = Some(IpPrefix::V4(mapped_pfx));
+            rule.ip_protocol = entry.protocol;
+            rule.match_port = entry.extport;
+            rule.translated_port = entry.mappedport.or(entry.extport);
+            rule.interface = entry.extintf;
+            rule.overload = entry.portforward;
+            ctx.model.security_mut().nat_rules.push(rule);
 
             if entry.portforward {
                 let pool_name = format!("{name}_pool");
@@ -1491,7 +1387,7 @@ fn lower_firewall_vip(
                     IpAddr::V4(mapped),
                     entry.mappedport.or(entry.extport).unwrap_or(0),
                 ));
-                model
+                ctx.model
                     .services_mut()
                     .lb_pools
                     .insert(pool_name.clone(), pool);
@@ -1499,33 +1395,25 @@ fn lower_firewall_vip(
                 let mut vs = VirtualServer::new(&name, IpAddr::V4(ext), pool_name);
                 vs.vip_port = entry.extport;
                 vs.protocol = entry.protocol;
-                model
+                ctx.model
                     .services_mut()
                     .virtual_servers
                     .insert(name.clone(), vs);
-                model
+                ctx.model
                     .defined_structures_mut()
                     .insert(StructureId::new(StructureKind::VirtualServer, &name));
             }
 
-            mark_all(consumed, &matched_ids);
+            mark_all(ctx.consumed, &matched_ids);
         }
     }
 }
 
-fn lower_firewall_ippool(
-    tree: &Tree,
-    node_id: NodeId,
-    vdom: Option<&str>,
-    model: &mut NeutralConfig,
-    consumed: &mut ConsumedNodes,
-) {
+fn lower_firewall_ippool(tree: &Tree, node_id: NodeId, ctx: &mut LowerCtx<'_>) {
     for (edit_id, raw_name) in edit_blocks(tree, node_id) {
-        let name = scope_vdom_name(vdom, raw_name);
-        let mut start_ip: Option<Ipv4Addr> = None;
-        let mut end_ip: Option<Ipv4Addr> = None;
-        let mut overload = true;
-        let mut matched_ids: Vec<NodeId> = Vec::new();
+        let name = scope_vdom_name(ctx.vdom, raw_name);
+        let (mut start_ip, mut end_ip, mut overload, mut matched_ids) =
+            (None, None, true, Vec::new());
 
         for (child_id, text) in leaf_children(tree, edit_id) {
             if let Some(ip) = strip_set_parsed::<Ipv4Addr>(text, "set startip ") {
@@ -1542,14 +1430,13 @@ fn lower_firewall_ippool(
 
         if let Some(start) = start_ip {
             let end = end_ip.unwrap_or(start);
-            let prefixes = ipv4_range_to_prefixes(start, end);
-            let translated_pfx = prefixes
+            let translated_pfx = ipv4_range_to_prefixes(start, end)
                 .first()
                 .copied()
                 .or_else(|| Ipv4Prefix::new(start, 32).ok());
             let prefix_len = translated_pfx.map_or(32, Ipv4Prefix::prefix_len);
 
-            model.security_mut().nat_pools.insert(
+            ctx.model.security_mut().nat_pools.insert(
                 name.clone(),
                 NatPool {
                     name: name.clone(),
@@ -1558,51 +1445,22 @@ fn lower_firewall_ippool(
                     prefix_len,
                 },
             );
-            model
+            ctx.model
                 .defined_structures_mut()
                 .insert(StructureId::new(StructureKind::NatPool, &name));
-            model.security_mut().nat_rules.push(NatRule {
-                name: name.clone(),
-                direction: NatDirection::Source,
-                kind: NatKind::DynamicPool,
-                match_acl: None,
-                match_prefix: None,
-                translated_prefix: translated_pfx.map(IpPrefix::V4),
-                ip_protocol: None,
-                match_port: None,
-                translated_port: None,
-                pool_name: Some(name),
-                interface: None,
-                vrf: vdom.map(str::to_string),
-                overload,
-                match_route_map: None,
-                reversible: false,
-            });
-            mark_all(consumed, &matched_ids);
+            let mut rule = new_nat_rule(
+                name.clone(),
+                NatDirection::Source,
+                NatKind::DynamicPool,
+                ctx.vdom,
+            );
+            rule.translated_prefix = translated_pfx.map(IpPrefix::V4);
+            rule.pool_name = Some(name);
+            rule.overload = overload;
+            ctx.model.security_mut().nat_rules.push(rule);
+            mark_all(ctx.consumed, &matched_ids);
         }
     }
-}
-
-fn emit_firewall_service_groups(
-    tree: &mut Tree,
-    groups: &BTreeMap<String, ApplicationGroup>,
-) -> Result<(), RenderError> {
-    if groups.is_empty() {
-        return Ok(());
-    }
-    let section = add_line(tree, tree.root, "config firewall service group")?;
-    for group in groups.values() {
-        let edit = add_edit(tree, section, &group.name)?;
-        if !group.members.is_empty() {
-            emit_set_quoted_list(
-                tree,
-                edit,
-                "member",
-                group.members.iter().map(String::as_str),
-            )?;
-        }
-    }
-    Ok(())
 }
 
 fn emit_firewall_nat(tree: &mut Tree, model: &NeutralConfig) -> Result<(), RenderError> {
@@ -1657,15 +1515,10 @@ fn emit_firewall_nat(tree: &mut Tree, model: &NeutralConfig) -> Result<(), Rende
     Ok(())
 }
 
-fn lower_router_bgp(
-    tree: &Tree,
-    node_id: NodeId,
-    vdom: Option<&str>,
-    model: &mut NeutralConfig,
-    consumed: &mut ConsumedNodes,
-) {
+#[allow(clippy::cognitive_complexity)]
+fn lower_router_bgp(tree: &Tree, node_id: NodeId, ctx: &mut LowerCtx<'_>) {
     let mut bgp = BgpProcess::new(0);
-    if let Some(v) = vdom {
+    if let Some(v) = ctx.vdom {
         bgp.vrf = v.to_string();
     }
     let mut saw_any = false;
@@ -1673,59 +1526,102 @@ fn lower_router_bgp(
 
     for (child_id, text, is_branch) in child_entries(tree, node_id) {
         let matched = if is_branch {
-            lower_bgp_sub_block(tree, child_id, text, vdom, &mut bgp, &mut refs, consumed)
-        } else {
-            lower_bgp_root_leaf(text, &mut bgp) && {
-                consumed.mark(child_id);
-                true
+            match text {
+                "config neighbor" => {
+                    lower_bgp_neighbors(tree, child_id, ctx.vdom, &mut bgp, &mut refs, ctx.consumed)
+                }
+                "config neighbor-group" => lower_bgp_neighbor_groups(
+                    tree,
+                    child_id,
+                    ctx.vdom,
+                    &mut bgp,
+                    &mut refs,
+                    ctx.consumed,
+                ),
+                "config network" | "config network6" => {
+                    let is_v6 = text == "config network6";
+                    let mut ok = false;
+                    for (eid, _) in any_edit_blocks(tree, child_id) {
+                        for (lid, ltext) in leaf_children(tree, eid) {
+                            let pfx = if is_v6 {
+                                strip_set_parsed::<Ipv6Prefix>(ltext, "set prefix6 ")
+                                    .map(IpPrefix::V6)
+                            } else {
+                                parse_fortios_ipv4(ltext, "set prefix ").map(IpPrefix::V4)
+                            };
+                            if let Some(p) = pfx {
+                                bgp.networks.push(p);
+                                ctx.consumed.mark(lid);
+                                ok = true;
+                            }
+                        }
+                    }
+                    ok
+                }
+                "config aggregate-address" => {
+                    let mut ok = false;
+                    for (eid, _) in any_edit_blocks(tree, child_id) {
+                        let (mut prefix, mut summary_only, mut ids) = (None, false, Vec::new());
+                        for (lid, ltext) in leaf_children(tree, eid) {
+                            if let Some(v4) = parse_fortios_ipv4(ltext, "set prefix ") {
+                                prefix = Some(IpPrefix::V4(v4));
+                                ids.push(lid);
+                            } else if ltext == "set summary-only enable" {
+                                summary_only = true;
+                                ids.push(lid);
+                            }
+                        }
+                        if let Some(prefix) = prefix {
+                            bgp.aggregates.push(BgpAggregate {
+                                prefix,
+                                summary_only,
+                                aggregator: None,
+                                attribute_policy: None,
+                            });
+                            mark_all(ctx.consumed, &ids);
+                            ok = true;
+                        }
+                    }
+                    ok
+                }
+                _ => text.strip_prefix("config redistribute ").is_some_and(|r| {
+                    lower_bgp_redistribute(
+                        tree,
+                        child_id,
+                        strip_quotes(r),
+                        ctx.vdom,
+                        &mut bgp,
+                        &mut refs,
+                        ctx.consumed,
+                    )
+                }),
             }
+        } else {
+            let leaf_ok = if let Some(asn) = strip_set_parsed::<u32>(text, "set as ") {
+                bgp.local_as = asn;
+                true
+            } else if let Some(rid) = strip_set_parsed::<Ipv4Addr>(text, "set router-id ") {
+                bgp.router_id = Some(rid);
+                true
+            } else {
+                false
+            };
+            if leaf_ok {
+                ctx.consumed.mark(child_id);
+            }
+            leaf_ok
         };
         saw_any |= matched;
     }
 
     if saw_any {
-        model.structure_references_mut().extend(refs);
-        model.routing.bgp_processes.push(bgp);
+        ctx.model.structure_references_mut().extend(refs);
+        ctx.model.routing.bgp_processes.push(bgp);
     }
 }
 
-fn lower_bgp_root_leaf(text: &str, bgp: &mut BgpProcess) -> bool {
-    if let Some(asn) = strip_set_parsed::<u32>(text, "set as ") {
-        bgp.local_as = asn;
-        return true;
-    }
-    if let Some(rid) = strip_set_parsed::<Ipv4Addr>(text, "set router-id ") {
-        bgp.router_id = Some(rid);
-        return true;
-    }
-    false
-}
-
-fn lower_bgp_sub_block(
-    tree: &Tree,
-    child_id: NodeId,
-    text: &str,
-    vdom: Option<&str>,
-    bgp: &mut BgpProcess,
-    refs: &mut Vec<StructureRef>,
-    consumed: &mut ConsumedNodes,
-) -> bool {
-    match text {
-        "config neighbor" => lower_bgp_neighbors(tree, child_id, vdom, bgp, refs, consumed),
-        "config neighbor-group" => {
-            lower_bgp_neighbor_groups(tree, child_id, vdom, bgp, refs, consumed)
-        }
-        "config network" => lower_bgp_networks(tree, child_id, false, bgp, consumed),
-        "config network6" => lower_bgp_networks(tree, child_id, true, bgp, consumed),
-        "config aggregate-address" => lower_bgp_aggregates(tree, child_id, bgp, consumed),
-        _ => text.strip_prefix("config redistribute ").is_some_and(|r| {
-            lower_bgp_redistribute(tree, child_id, strip_quotes(r), vdom, bgp, refs, consumed)
-        }),
-    }
-}
-
-fn lower_scoped_policy_ref(
-    text: &str,
+fn lower_scoped_ref(
+    val: &str,
     kw: &str,
     vdom: Option<&str>,
     kind: StructureKind,
@@ -1733,15 +1629,16 @@ fn lower_scoped_policy_ref(
     slot: &mut Option<String>,
     refs: &mut Vec<StructureRef>,
 ) -> bool {
-    let Some(rest) = text.strip_prefix(kw) else {
-        return false;
-    };
-    let name = scope_vdom_name(vdom, strip_quotes(rest));
+    let name = scope_vdom_name(vdom, strip_quotes(val));
     if name.is_empty() {
         return false;
     }
     *slot = Some(name.clone());
-    push_ref(refs, kind, &name, context, format!("{kw}\"{name}\""));
+    refs.push(StructureRef {
+        target: StructureId::new(kind, &name),
+        context,
+        line_text: Some(format!("set {kw} \"{name}\"")),
+    });
     true
 }
 
@@ -1761,46 +1658,33 @@ fn lower_bgp_neighbor_groups(
             .or_insert_with(|| BgpPeerGroup::new(group_name));
         matched_any = true;
         for (child_id, text) in leaf_children(tree, edit_id) {
-            if lower_bgp_peer_group_leaf(text, group_name, vdom, grp, refs) {
+            let ok = split_set_leaf(text).is_some_and(|(key, val)| match key {
+                "remote-as" => parse_into(&mut grp.remote_as, val),
+                "next-hop-self" => set_bool(&mut grp.next_hop_self, parse_enable_disable(val)),
+                "route-map-in" | "route-map-out" => {
+                    let (dir, slot) = if key == "route-map-in" {
+                        ("import_policy", &mut grp.import_policy)
+                    } else {
+                        ("export_policy", &mut grp.export_policy)
+                    };
+                    lower_scoped_ref(
+                        val,
+                        key,
+                        vdom,
+                        StructureKind::RoutePolicy,
+                        format!("bgp neighbor-group {group_name} {dir}"),
+                        slot,
+                        refs,
+                    )
+                }
+                _ => false,
+            });
+            if ok {
                 consumed.mark(child_id);
             }
         }
     }
     matched_any
-}
-
-fn lower_bgp_peer_group_leaf(
-    text: &str,
-    group_name: &str,
-    vdom: Option<&str>,
-    grp: &mut BgpPeerGroup,
-    refs: &mut Vec<StructureRef>,
-) -> bool {
-    if let Some(asn) = strip_set_parsed::<u32>(text, "set remote-as ") {
-        grp.remote_as = Some(asn);
-        return true;
-    }
-    if let Some(nhs) = strip_enable_disable(text, "set next-hop-self ") {
-        grp.next_hop_self = nhs;
-        return true;
-    }
-    lower_scoped_policy_ref(
-        text,
-        "set route-map-in ",
-        vdom,
-        StructureKind::RoutePolicy,
-        format!("bgp neighbor-group {group_name} import_policy"),
-        &mut grp.import_policy,
-        refs,
-    ) || lower_scoped_policy_ref(
-        text,
-        "set route-map-out ",
-        vdom,
-        StructureKind::RoutePolicy,
-        format!("bgp neighbor-group {group_name} export_policy"),
-        &mut grp.export_policy,
-        refs,
-    )
 }
 
 fn lower_bgp_neighbors(
@@ -1821,7 +1705,6 @@ fn lower_bgp_neighbors(
             .entry(peer_ip)
             .or_insert_with(|| BgpNeighbor::new(peer_ip));
         matched_any = true;
-
         if tree.arena[edit_id].children.is_empty() {
             consumed.mark(edit_id);
             continue;
@@ -1842,204 +1725,82 @@ fn lower_bgp_neighbor_leaf(
     nbr: &mut BgpNeighbor,
     refs: &mut Vec<StructureRef>,
 ) -> bool {
-    if let Some(asn) = strip_set_parsed::<u32>(text, "set remote-as ") {
-        nbr.remote_as = Some(asn);
-        return true;
-    }
-    if let Some(desc) = text.strip_prefix("set description ") {
-        nbr.description = Some(strip_quotes(desc).to_string());
-        return true;
-    }
-    if let Some(src) = strip_set_quoted(text, "set update-source ") {
-        nbr.update_source = Some(src.to_string());
-        push_ref(
-            refs,
-            StructureKind::Interface,
-            src,
-            format!("bgp neighbor {peer_ip} update_source"),
-            format!("set update-source \"{src}\""),
-        );
-        return true;
-    }
-    if text == "set ebgp-enforce-multihop enable" {
-        if nbr.ebgp_multihop.is_none() {
-            nbr.ebgp_multihop = Some(255);
+    let Some((key, val)) = split_set_leaf(text) else {
+        return false;
+    };
+    let q = strip_quotes(val);
+    match key {
+        "remote-as" => return parse_into(&mut nbr.remote_as, val),
+        "description" => nbr.description = Some(q.to_string()),
+        "update-source" if !q.is_empty() => {
+            nbr.update_source = Some(q.to_string());
+            push_ref!(
+                refs,
+                Interface,
+                q,
+                format!("bgp neighbor {peer_ip} update_source"),
+                format!("set update-source \"{q}\"")
+            );
         }
-        return true;
-    }
-    if let Some(ttl) = strip_set_parsed::<u8>(text, "set ebgp-multihop-ttl ") {
-        nbr.ebgp_multihop = Some(ttl);
-        return true;
-    }
-    if let Some(nhs) = strip_enable_disable(text, "set next-hop-self ") {
-        nbr.next_hop_self = nhs;
-        return true;
-    }
-    if text == "set route-reflector-client enable" {
-        nbr.route_reflector_client = true;
-        return true;
-    }
-    if matches!(
-        text,
-        "set send-community both" | "set send-community standard" | "set send-community extended"
-    ) {
-        nbr.send_community = true;
-        return true;
-    }
-    lower_bgp_neighbor_policy_leaf(text, peer_ip, vdom, nbr, refs)
-        || lower_bgp_neighbor_advanced_leaf(text, nbr)
-}
-
-fn lower_bgp_neighbor_policy_leaf(
-    text: &str,
-    peer_ip: IpAddr,
-    vdom: Option<&str>,
-    nbr: &mut BgpNeighbor,
-    refs: &mut Vec<StructureRef>,
-) -> bool {
-    if lower_scoped_policy_ref(
-        text,
-        "set route-map-in ",
-        vdom,
-        StructureKind::RoutePolicy,
-        format!("bgp neighbor {peer_ip} import_policy"),
-        &mut nbr.import_policy,
-        refs,
-    ) || lower_scoped_policy_ref(
-        text,
-        "set route-map-out ",
-        vdom,
-        StructureKind::RoutePolicy,
-        format!("bgp neighbor {peer_ip} export_policy"),
-        &mut nbr.export_policy,
-        refs,
-    ) || lower_scoped_policy_ref(
-        text,
-        "set prefix-list-in ",
-        vdom,
-        StructureKind::PrefixList,
-        format!("bgp neighbor {peer_ip} prefix_list_in"),
-        &mut nbr.distribute_list_in,
-        refs,
-    ) || lower_scoped_policy_ref(
-        text,
-        "set prefix-list-out ",
-        vdom,
-        StructureKind::PrefixList,
-        format!("bgp neighbor {peer_ip} prefix_list_out"),
-        &mut nbr.distribute_list_out,
-        refs,
-    ) {
-        return true;
-    }
-    if let Some(grp) = strip_set_quoted(text, "set neighbor-group ") {
-        nbr.peer_group = Some(grp.to_string());
-        return true;
-    }
-    false
-}
-
-fn lower_bgp_neighbor_advanced_leaf(text: &str, nbr: &mut BgpNeighbor) -> bool {
-    if text == "set default-originate enable" {
-        nbr.default_originate = true;
-        return true;
-    }
-    if let Some(rm) = strip_set_quoted(text, "set default-originate-routemap ") {
-        nbr.default_originate = true;
-        nbr.default_originate_route_map = Some(rm.to_string());
-        return true;
-    }
-    if let Some(asn) = strip_set_parsed::<u32>(text, "set local-as ") {
-        nbr.local_as = Some(asn);
-        return true;
-    }
-    if text == "set local-as-no-prepend enable" {
-        nbr.local_as_no_prepend = true;
-        return true;
-    }
-    if text == "set local-as-replace-as enable" {
-        nbr.local_as_replace_as = true;
-        return true;
-    }
-    if let Some(n) = strip_set_parsed::<u8>(text, "set allowas-in ") {
-        nbr.allowas_in = Some(n);
-        return true;
-    }
-    if text == "set remove-private-as enable" {
-        nbr.remove_private_as = true;
-        return true;
-    }
-    if let Some(w) = strip_set_parsed::<u32>(text, "set weight ") {
-        nbr.weight = Some(w);
-        return true;
-    }
-    if let Some(shut) = strip_enable_disable(text, "set shutdown ") {
-        nbr.enabled = !shut;
-        return true;
-    }
-    if let Some(act) = strip_enable_disable(text, "set activate ") {
-        nbr.activated = Some(act);
-        return true;
-    }
-    false
-}
-
-fn lower_bgp_networks(
-    tree: &Tree,
-    section_id: NodeId,
-    is_v6: bool,
-    bgp: &mut BgpProcess,
-    consumed: &mut ConsumedNodes,
-) -> bool {
-    let mut matched_any = false;
-    for (edit_id, _) in any_edit_blocks(tree, section_id) {
-        for (child_id, text) in leaf_children(tree, edit_id) {
-            if !is_v6 && let Some(v4) = parse_fortios_ipv4(text, "set prefix ") {
-                bgp.networks.push(IpPrefix::V4(v4));
-                consumed.mark(child_id);
-                matched_any = true;
-            } else if is_v6 && let Some(v6) = strip_set_parsed::<Ipv6Prefix>(text, "set prefix6 ") {
-                bgp.networks.push(IpPrefix::V6(v6));
-                consumed.mark(child_id);
-                matched_any = true;
-            }
+        "ebgp-enforce-multihop" if val == "enable" => {
+            nbr.ebgp_multihop.get_or_insert(255);
         }
-    }
-    matched_any
-}
-
-fn lower_bgp_aggregates(
-    tree: &Tree,
-    section_id: NodeId,
-    bgp: &mut BgpProcess,
-    consumed: &mut ConsumedNodes,
-) -> bool {
-    let mut matched_any = false;
-    for (edit_id, _) in any_edit_blocks(tree, section_id) {
-        let mut prefix: Option<IpPrefix> = None;
-        let mut summary_only = false;
-        let mut matched_ids = Vec::new();
-        for (child_id, text) in leaf_children(tree, edit_id) {
-            if let Some(v4) = parse_fortios_ipv4(text, "set prefix ") {
-                prefix = Some(IpPrefix::V4(v4));
-                matched_ids.push(child_id);
-            } else if text == "set summary-only enable" {
-                summary_only = true;
-                matched_ids.push(child_id);
-            }
+        "ebgp-multihop-ttl" => return parse_into(&mut nbr.ebgp_multihop, val),
+        "next-hop-self" => return set_bool(&mut nbr.next_hop_self, parse_enable_disable(val)),
+        "route-reflector-client" if val == "enable" => nbr.route_reflector_client = true,
+        "send-community" if matches!(val, "both" | "standard" | "extended") => {
+            nbr.send_community = true;
         }
-        if let Some(prefix) = prefix {
-            bgp.aggregates.push(BgpAggregate {
-                prefix,
-                summary_only,
-                aggregator: None,
-                attribute_policy: None,
-            });
-            mark_all(consumed, &matched_ids);
-            matched_any = true;
+        "route-map-in" | "route-map-out" | "prefix-list-in" | "prefix-list-out" => {
+            let (kind, ctx_label, slot) = match key {
+                "route-map-in" => (
+                    StructureKind::RoutePolicy,
+                    "import_policy",
+                    &mut nbr.import_policy,
+                ),
+                "route-map-out" => (
+                    StructureKind::RoutePolicy,
+                    "export_policy",
+                    &mut nbr.export_policy,
+                ),
+                "prefix-list-in" => (
+                    StructureKind::PrefixList,
+                    "prefix_list_in",
+                    &mut nbr.distribute_list_in,
+                ),
+                _ => (
+                    StructureKind::PrefixList,
+                    "prefix_list_out",
+                    &mut nbr.distribute_list_out,
+                ),
+            };
+            return lower_scoped_ref(
+                val,
+                key,
+                vdom,
+                kind,
+                format!("bgp neighbor {peer_ip} {ctx_label}"),
+                slot,
+                refs,
+            );
         }
+        "neighbor-group" if !q.is_empty() => nbr.peer_group = Some(q.to_string()),
+        "default-originate" if val == "enable" => nbr.default_originate = true,
+        "default-originate-routemap" if !q.is_empty() => {
+            nbr.default_originate = true;
+            nbr.default_originate_route_map = Some(q.to_string());
+        }
+        "local-as" => return parse_into(&mut nbr.local_as, val),
+        "local-as-no-prepend" if val == "enable" => nbr.local_as_no_prepend = true,
+        "local-as-replace-as" if val == "enable" => nbr.local_as_replace_as = true,
+        "allowas-in" => return parse_into(&mut nbr.allowas_in, val),
+        "remove-private-as" if val == "enable" => nbr.remove_private_as = true,
+        "weight" => return parse_into(&mut nbr.weight, val),
+        "shutdown" => return set_bool(&mut nbr.enabled, parse_enable_disable(val).map(|s| !s)),
+        "activate" => return set_some(&mut nbr.activated, parse_enable_disable(val)),
+        _ => return false,
     }
-    matched_any
+    true
 }
 
 fn lower_redistribute_status(
@@ -2053,7 +1814,10 @@ fn lower_redistribute_status(
     let mut policy: Option<String> = None;
     let mut matched_ids = Vec::new();
     for (child_id, text) in leaf_children(tree, section_id) {
-        if let Some(st) = strip_enable_disable(text, "set status ") {
+        if let Some(st) = text
+            .strip_prefix("set status ")
+            .and_then(parse_enable_disable)
+        {
             enabled = st;
             matched_ids.push(child_id);
         } else if allow_route_map && let Some(rm_rest) = text.strip_prefix("set route-map ") {
@@ -2089,12 +1853,12 @@ fn lower_bgp_redistribute(
     };
     if enabled {
         if let Some(rm) = &policy {
-            push_ref(
+            push_ref!(
                 refs,
-                StructureKind::RoutePolicy,
+                RoutePolicy,
                 rm,
                 format!("bgp redistribute {proto}"),
-                format!("set route-map \"{rm}\""),
+                format!("set route-map \"{rm}\"")
             );
         }
         match proto {
@@ -2116,67 +1880,66 @@ fn lower_bgp_redistribute(
     true
 }
 
-fn lower_router_ospf(
-    tree: &Tree,
-    node_id: NodeId,
-    vdom: Option<&str>,
-    model: &mut NeutralConfig,
-    consumed: &mut ConsumedNodes,
-) {
+fn lower_router_ospf(tree: &Tree, node_id: NodeId, ctx: &mut LowerCtx<'_>) {
     let mut ospf = OspfProcess::new("default");
-    if let Some(v) = vdom {
+    if let Some(v) = ctx.vdom {
         ospf.vrf = v.to_string();
     }
     let mut saw_any = false;
 
     for (child_id, text, is_branch) in child_entries(tree, node_id) {
         let matched = if is_branch {
-            lower_ospf_sub_block(tree, child_id, text, &mut ospf, consumed)
-        } else {
-            lower_ospf_root_leaf(text, &mut ospf) && {
-                consumed.mark(child_id);
-                true
+            match text {
+                "config area" => lower_ospf_areas(tree, child_id, &mut ospf, ctx.consumed),
+                "config ospf-interface" => {
+                    lower_ospf_interfaces(tree, child_id, &mut ospf, ctx.consumed)
+                }
+                "config network" => lower_ospf_networks(tree, child_id, &mut ospf, ctx.consumed),
+                _ => text.strip_prefix("config redistribute ").is_some_and(|r| {
+                    let proto = strip_quotes(r);
+                    if !matches!(proto, "connected" | "static") {
+                        return false;
+                    }
+                    let Some((enabled, _)) =
+                        lower_redistribute_status(tree, child_id, None, false, ctx.consumed)
+                    else {
+                        return false;
+                    };
+                    if enabled {
+                        if proto == "connected" {
+                            ospf.redistribute_connected = true;
+                        } else {
+                            ospf.redistribute_static = true;
+                        }
+                    }
+                    true
+                }),
             }
+        } else {
+            let leaf_ok = if let Some(rid) = strip_set_parsed::<Ipv4Addr>(text, "set router-id ") {
+                ospf.router_id = Some(rid);
+                true
+            } else if let Some(pass_rest) = text.strip_prefix("set passive-interface ") {
+                let ifaces = split_quoted_tokens(pass_rest);
+                if ifaces.is_empty() {
+                    false
+                } else {
+                    ospf.passive_interfaces.extend(ifaces);
+                    true
+                }
+            } else {
+                false
+            };
+            if leaf_ok {
+                ctx.consumed.mark(child_id);
+            }
+            leaf_ok
         };
         saw_any |= matched;
     }
 
     if saw_any {
-        model.routing.ospf_processes.push(ospf);
-    }
-}
-
-fn lower_ospf_root_leaf(text: &str, ospf: &mut OspfProcess) -> bool {
-    if let Some(rid) = strip_set_parsed::<Ipv4Addr>(text, "set router-id ") {
-        ospf.router_id = Some(rid);
-        return true;
-    }
-    if let Some(pass_rest) = text.strip_prefix("set passive-interface ") {
-        let ifaces = split_quoted_tokens(pass_rest);
-        if !ifaces.is_empty() {
-            ospf.passive_interfaces.extend(ifaces);
-            return true;
-        }
-    }
-    false
-}
-
-fn lower_ospf_sub_block(
-    tree: &Tree,
-    child_id: NodeId,
-    text: &str,
-    ospf: &mut OspfProcess,
-    consumed: &mut ConsumedNodes,
-) -> bool {
-    match text {
-        "config area" => lower_ospf_areas(tree, child_id, ospf, consumed),
-        "config ospf-interface" => lower_ospf_interfaces(tree, child_id, ospf, consumed),
-        "config network" => lower_ospf_networks(tree, child_id, ospf, consumed),
-        _ => text
-            .strip_prefix("config redistribute ")
-            .is_some_and(|proto_rest| {
-                lower_ospf_redistribute(tree, child_id, strip_quotes(proto_rest), ospf, consumed)
-            }),
+        ctx.model.routing.ospf_processes.push(ospf);
     }
 }
 
@@ -2301,30 +2064,6 @@ fn lower_ospf_networks(
         }
     }
     matched_any
-}
-
-fn lower_ospf_redistribute(
-    tree: &Tree,
-    section_id: NodeId,
-    proto: &str,
-    ospf: &mut OspfProcess,
-    consumed: &mut ConsumedNodes,
-) -> bool {
-    if !matches!(proto, "connected" | "static") {
-        return false;
-    }
-    let Some((enabled, _)) = lower_redistribute_status(tree, section_id, None, false, consumed)
-    else {
-        return false;
-    };
-    if enabled {
-        match proto {
-            "connected" => ospf.redistribute_connected = true,
-            "static" => ospf.redistribute_static = true,
-            _ => {}
-        }
-    }
-    true
 }
 
 // ---------------------------------------------------------------------------
@@ -2484,31 +2223,26 @@ fn emit_interfaces(
                 emit_set_ipv4(tree, sec_edit, "ip", extra)?;
             }
         }
-        emit_interface_ipv6(tree, edit, iface.ipv6_addresses())?;
+        if !iface.ipv6_addresses().is_empty() {
+            let ipv6_sec = add_line(tree, edit, "config ipv6")?;
+            emit_set_opt(
+                tree,
+                ipv6_sec,
+                "ip6-address",
+                iface.ipv6_addresses().first(),
+            )?;
+            if iface.ipv6_addresses().len() > 1 {
+                let extra_sec = add_line(tree, ipv6_sec, "config ip6-extra-addr")?;
+                for (idx, extra) in iface.ipv6_addresses().iter().skip(1).enumerate() {
+                    let extra_edit = add_edit_num(tree, extra_sec, idx + 1)?;
+                    emit_set(tree, extra_edit, "prefix", extra)?;
+                }
+            }
+        }
         emit_set_quoted_opt(tree, edit, "description", iface.description.as_deref())?;
         emit_set_opt(tree, edit, "mtu", iface.mtu)?;
         if !iface.enabled {
             add_line(tree, edit, "set status down")?;
-        }
-    }
-    Ok(())
-}
-
-fn emit_interface_ipv6(
-    tree: &mut Tree,
-    edit: NodeId,
-    ipv6_addresses: &[Ipv6Prefix],
-) -> Result<(), RenderError> {
-    if ipv6_addresses.is_empty() {
-        return Ok(());
-    }
-    let ipv6_sec = add_line(tree, edit, "config ipv6")?;
-    emit_set_opt(tree, ipv6_sec, "ip6-address", ipv6_addresses.first())?;
-    if ipv6_addresses.len() > 1 {
-        let extra_sec = add_line(tree, ipv6_sec, "config ip6-extra-addr")?;
-        for (idx, extra) in ipv6_addresses.iter().skip(1).enumerate() {
-            let extra_edit = add_edit_num(tree, extra_sec, idx + 1)?;
-            emit_set(tree, extra_edit, "prefix", extra)?;
         }
     }
     Ok(())
@@ -2591,9 +2325,65 @@ fn emit_router_bgp(tree: &mut Tree, processes: &[BgpProcess]) -> Result<(), Rend
         emit_set(tree, section, "as", bgp.local_as)?;
         emit_set_opt(tree, section, "router-id", bgp.router_id)?;
         emit_bgp_neighbors(tree, section, &bgp.neighbors)?;
-        emit_bgp_networks(tree, section, &bgp.networks)?;
-        emit_bgp_aggregates(tree, section, &bgp.aggregates)?;
-        emit_bgp_redistribute(tree, section, bgp)?;
+        let v4: Vec<_> = bgp
+            .networks
+            .iter()
+            .filter_map(|p| match *p {
+                IpPrefix::V4(v) => Some(v),
+                IpPrefix::V6(_) => None,
+            })
+            .collect();
+        if !v4.is_empty() {
+            let sec = add_line(tree, section, "config network")?;
+            for (i, pfx) in v4.into_iter().enumerate() {
+                let edit = add_edit_num(tree, sec, i + 1)?;
+                emit_set_ipv4(tree, edit, "prefix", pfx)?;
+            }
+        }
+        let v6: Vec<_> = bgp
+            .networks
+            .iter()
+            .filter_map(|p| match *p {
+                IpPrefix::V6(v) => Some(v),
+                IpPrefix::V4(_) => None,
+            })
+            .collect();
+        if !v6.is_empty() {
+            let sec = add_line(tree, section, "config network6")?;
+            for (i, pfx) in v6.into_iter().enumerate() {
+                let edit = add_edit_num(tree, sec, i + 1)?;
+                emit_set(tree, edit, "prefix6", pfx)?;
+            }
+        }
+        if !bgp.aggregates.is_empty() {
+            let sec = add_line(tree, section, "config aggregate-address")?;
+            for (i, agg) in bgp.aggregates.iter().enumerate() {
+                let edit = add_edit_num(tree, sec, i + 1)?;
+                if let IpPrefix::V4(agg_v4) = agg.prefix {
+                    emit_set_ipv4(tree, edit, "prefix", agg_v4)?;
+                }
+                emit_set_enable(tree, edit, "summary-only", agg.summary_only)?;
+            }
+        }
+        for (en, proto, pol) in [
+            (
+                bgp.redistribute_connected,
+                "connected",
+                &bgp.redistribute_connected_policy,
+            ),
+            (
+                bgp.redistribute_static,
+                "static",
+                &bgp.redistribute_static_policy,
+            ),
+            (bgp.redistribute_ospf, "ospf", &bgp.redistribute_ospf_policy),
+        ] {
+            if en {
+                let sec = add_line(tree, section, &format!("config redistribute \"{proto}\""))?;
+                add_line(tree, sec, "set status enable")?;
+                emit_set_quoted_opt(tree, sec, "route-map", pol.as_deref())?;
+            }
+        }
     }
     Ok(())
 }
@@ -2619,129 +2409,39 @@ fn emit_bgp_neighbors(
                 emit_set(tree, edit, "ebgp-multihop-ttl", ttl)?;
             }
         }
-        emit_set_enable(tree, edit, "next-hop-self", nbr.next_hop_self)?;
-        emit_set_enable(
-            tree,
-            edit,
-            "route-reflector-client",
-            nbr.route_reflector_client,
-        )?;
         if nbr.send_community {
             add_line(tree, edit, "set send-community both")?;
         }
-        emit_set_quoted_opt(tree, edit, "route-map-in", nbr.import_policy.as_deref())?;
-        emit_set_quoted_opt(tree, edit, "route-map-out", nbr.export_policy.as_deref())?;
-        emit_bgp_neighbor_advanced(tree, edit, nbr)?;
-    }
-    Ok(())
-}
-
-fn emit_bgp_neighbor_advanced(
-    tree: &mut Tree,
-    edit: NodeId,
-    nbr: &BgpNeighbor,
-) -> Result<(), RenderError> {
-    emit_set_enable(tree, edit, "default-originate", nbr.default_originate)?;
-    emit_set_quoted_opt(
-        tree,
-        edit,
-        "default-originate-routemap",
-        nbr.default_originate_route_map.as_deref(),
-    )?;
-    emit_set_opt(tree, edit, "local-as", nbr.local_as)?;
-    emit_set_enable(tree, edit, "local-as-no-prepend", nbr.local_as_no_prepend)?;
-    emit_set_enable(tree, edit, "local-as-replace-as", nbr.local_as_replace_as)?;
-    emit_set_opt(tree, edit, "allowas-in", nbr.allowas_in)?;
-    emit_set_enable(tree, edit, "remove-private-as", nbr.remove_private_as)?;
-    emit_set_opt(tree, edit, "weight", nbr.weight)?;
-    emit_set_enable(tree, edit, "shutdown", !nbr.enabled)?;
-    emit_set_opt(
-        tree,
-        edit,
-        "activate",
-        nbr.activated.map(|a| if a { "enable" } else { "disable" }),
-    )?;
-    Ok(())
-}
-
-fn emit_bgp_networks(
-    tree: &mut Tree,
-    parent: NodeId,
-    networks: &[IpPrefix],
-) -> Result<(), RenderError> {
-    let v4: Vec<Ipv4Prefix> = networks
-        .iter()
-        .filter_map(|p| match *p {
-            IpPrefix::V4(v4) => Some(v4),
-            IpPrefix::V6(_) => None,
-        })
-        .collect();
-    if !v4.is_empty() {
-        let section = add_line(tree, parent, "config network")?;
-        for (idx, pfx) in v4.into_iter().enumerate() {
-            let edit = add_edit_num(tree, section, idx + 1)?;
-            emit_set_ipv4(tree, edit, "prefix", pfx)?;
+        for (k, v) in [
+            ("route-map-in", nbr.import_policy.as_deref()),
+            ("route-map-out", nbr.export_policy.as_deref()),
+            (
+                "default-originate-routemap",
+                nbr.default_originate_route_map.as_deref(),
+            ),
+        ] {
+            emit_set_quoted_opt(tree, edit, k, v)?;
         }
-    }
-    let v6: Vec<Ipv6Prefix> = networks
-        .iter()
-        .filter_map(|p| match *p {
-            IpPrefix::V6(v6) => Some(v6),
-            IpPrefix::V4(_) => None,
-        })
-        .collect();
-    if !v6.is_empty() {
-        let section = add_line(tree, parent, "config network6")?;
-        for (idx, pfx) in v6.into_iter().enumerate() {
-            let edit = add_edit_num(tree, section, idx + 1)?;
-            emit_set(tree, edit, "prefix6", pfx)?;
+        for (k, en) in [
+            ("next-hop-self", nbr.next_hop_self),
+            ("route-reflector-client", nbr.route_reflector_client),
+            ("default-originate", nbr.default_originate),
+            ("local-as-no-prepend", nbr.local_as_no_prepend),
+            ("local-as-replace-as", nbr.local_as_replace_as),
+            ("remove-private-as", nbr.remove_private_as),
+            ("shutdown", !nbr.enabled),
+        ] {
+            emit_set_enable(tree, edit, k, en)?;
         }
-    }
-    Ok(())
-}
-
-fn emit_bgp_aggregates(
-    tree: &mut Tree,
-    parent: NodeId,
-    aggregates: &[BgpAggregate],
-) -> Result<(), RenderError> {
-    if aggregates.is_empty() {
-        return Ok(());
-    }
-    let section = add_line(tree, parent, "config aggregate-address")?;
-    for (idx, agg) in aggregates.iter().enumerate() {
-        let edit = add_edit_num(tree, section, idx + 1)?;
-        if let IpPrefix::V4(v4) = agg.prefix {
-            emit_set_ipv4(tree, edit, "prefix", v4)?;
-        }
-        emit_set_enable(tree, edit, "summary-only", agg.summary_only)?;
-    }
-    Ok(())
-}
-
-fn emit_bgp_redistribute(
-    tree: &mut Tree,
-    parent: NodeId,
-    bgp: &BgpProcess,
-) -> Result<(), RenderError> {
-    for (enabled, proto, policy) in [
-        (
-            bgp.redistribute_connected,
-            "connected",
-            &bgp.redistribute_connected_policy,
-        ),
-        (
-            bgp.redistribute_static,
-            "static",
-            &bgp.redistribute_static_policy,
-        ),
-        (bgp.redistribute_ospf, "ospf", &bgp.redistribute_ospf_policy),
-    ] {
-        if enabled {
-            let sec = add_line(tree, parent, &format!("config redistribute \"{proto}\""))?;
-            add_line(tree, sec, "set status enable")?;
-            emit_set_quoted_opt(tree, sec, "route-map", policy.as_deref())?;
-        }
+        emit_set_opt(tree, edit, "local-as", nbr.local_as)?;
+        emit_set_opt(tree, edit, "allowas-in", nbr.allowas_in)?;
+        emit_set_opt(tree, edit, "weight", nbr.weight)?;
+        emit_set_opt(
+            tree,
+            edit,
+            "activate",
+            nbr.activated.map(|a| if a { "enable" } else { "disable" }),
+        )?;
     }
     Ok(())
 }
@@ -2758,14 +2458,53 @@ fn emit_router_ospf(tree: &mut Tree, processes: &[OspfProcess]) -> Result<(), Re
                 ospf.passive_interfaces.iter().map(String::as_str),
             )?;
         }
-        emit_ospf_areas(tree, section, &ospf.areas)?;
-        emit_ospf_interfaces(tree, section, ospf)?;
-        emit_ospf_networks(tree, section, &ospf.networks)?;
-        for (enabled, proto) in [
+        if !ospf.areas.is_empty() {
+            let area_sec = add_line(tree, section, "config area")?;
+            for area in ospf.areas.values() {
+                let edit = add_edit_num(tree, area_sec, format_ospf_area_dotted(area.id))?;
+                if area.stub {
+                    add_line(tree, edit, "set type stub")?;
+                } else if area.nssa {
+                    add_line(tree, edit, "set type nssa")?;
+                }
+            }
+        }
+        let ospf_ifaces: BTreeSet<&str> = ospf
+            .interface_costs
+            .keys()
+            .chain(ospf.interface_areas.keys())
+            .map(String::as_str)
+            .collect();
+        if !ospf_ifaces.is_empty() {
+            let if_sec = add_line(tree, section, "config ospf-interface")?;
+            for iface in ospf_ifaces {
+                let edit = add_edit(tree, if_sec, iface)?;
+                emit_set_quoted(tree, edit, "interface", iface)?;
+                emit_set_opt(tree, edit, "cost", ospf.interface_costs.get(iface).copied())?;
+                emit_set_opt(
+                    tree,
+                    edit,
+                    "area",
+                    ospf.interface_areas
+                        .get(iface)
+                        .copied()
+                        .map(format_ospf_area_dotted),
+                )?;
+            }
+        }
+        if !ospf.networks.is_empty() {
+            let net_sec = add_line(tree, section, "config network")?;
+            for (i, net) in ospf.networks.iter().enumerate() {
+                let edit = add_edit_num(tree, net_sec, i + 1)?;
+                emit_set_ipv4(tree, edit, "prefix", net.prefix)?;
+                emit_set(tree, edit, "area", format_ospf_area_dotted(net.area))?;
+            }
+        }
+        for (en, proto) in [
             (ospf.redistribute_connected, "connected"),
             (ospf.redistribute_static, "static"),
         ] {
-            if enabled {
+            if en {
                 let sec = add_line(tree, section, &format!("config redistribute \"{proto}\""))?;
                 add_line(tree, sec, "set status enable")?;
             }
@@ -2774,126 +2513,47 @@ fn emit_router_ospf(tree: &mut Tree, processes: &[OspfProcess]) -> Result<(), Re
     Ok(())
 }
 
-fn emit_ospf_areas(
-    tree: &mut Tree,
-    section: NodeId,
-    areas: &BTreeMap<u32, OspfArea>,
-) -> Result<(), RenderError> {
-    if areas.is_empty() {
-        return Ok(());
-    }
-    let area_sec = add_line(tree, section, "config area")?;
-    for area in areas.values() {
-        let edit = add_edit_num(tree, area_sec, format_ospf_area_dotted(area.id))?;
-        if area.stub {
-            add_line(tree, edit, "set type stub")?;
-        } else if area.nssa {
-            add_line(tree, edit, "set type nssa")?;
-        }
-    }
-    Ok(())
-}
-
-fn emit_ospf_interfaces(
-    tree: &mut Tree,
-    section: NodeId,
-    ospf: &OspfProcess,
-) -> Result<(), RenderError> {
-    let ospf_ifaces: BTreeSet<&str> = ospf
-        .interface_costs
-        .keys()
-        .chain(ospf.interface_areas.keys())
-        .map(String::as_str)
-        .collect();
-    if ospf_ifaces.is_empty() {
-        return Ok(());
-    }
-    let if_sec = add_line(tree, section, "config ospf-interface")?;
-    for iface in ospf_ifaces {
-        let edit = add_edit(tree, if_sec, iface)?;
-        emit_set_quoted(tree, edit, "interface", iface)?;
-        emit_set_opt(tree, edit, "cost", ospf.interface_costs.get(iface).copied())?;
-        emit_set_opt(
-            tree,
-            edit,
-            "area",
-            ospf.interface_areas
-                .get(iface)
-                .copied()
-                .map(format_ospf_area_dotted),
-        )?;
-    }
-    Ok(())
-}
-
-fn emit_ospf_networks(
-    tree: &mut Tree,
-    section: NodeId,
-    networks: &[OspfNetwork],
-) -> Result<(), RenderError> {
-    if networks.is_empty() {
-        return Ok(());
-    }
-    let net_sec = add_line(tree, section, "config network")?;
-    for (idx, net) in networks.iter().enumerate() {
-        let edit = add_edit_num(tree, net_sec, idx + 1)?;
-        emit_set_ipv4(tree, edit, "prefix", net.prefix)?;
-        emit_set(tree, edit, "area", format_ospf_area_dotted(net.area))?;
-    }
-    Ok(())
-}
-
 fn emit_static_routes(tree: &mut Tree, routes: &[StaticRoute]) -> Result<(), RenderError> {
-    let v4_routes: Vec<&StaticRoute> = routes.iter().filter(|r| r.prefix.is_ipv4()).collect();
-    if !v4_routes.is_empty() {
-        let section = add_line(tree, tree.root, "config router static")?;
-        for (idx, route) in v4_routes.into_iter().enumerate() {
+    for (is_v6, header) in [
+        (false, "config router static"),
+        (true, "config router static6"),
+    ] {
+        let subset: Vec<&StaticRoute> = routes
+            .iter()
+            .filter(|r| r.prefix.is_ipv6() == is_v6)
+            .collect();
+        if subset.is_empty() {
+            continue;
+        }
+        let section = add_line(tree, tree.root, header)?;
+        for (idx, route) in subset.into_iter().enumerate() {
             let edit = add_edit_num(tree, section, idx + 1)?;
-            if let IpPrefix::V4(v4) = route.prefix {
-                emit_set_ipv4(tree, edit, "dst", v4)?;
+            match route.prefix {
+                IpPrefix::V4(v4) => emit_set_ipv4(tree, edit, "dst", v4)?,
+                IpPrefix::V6(v6) => emit_set(tree, edit, "dst", v6)?,
             }
-            emit_route_next_hop(tree, edit, route)?;
+            match &route.next_hop {
+                StaticRouteNextHop::Ip { address } => emit_set(tree, edit, "gateway", address)?,
+                StaticRouteNextHop::Interface { interface } => {
+                    emit_set_quoted(tree, edit, "device", interface)?;
+                }
+                StaticRouteNextHop::InterfaceAndIp { interface, address } => {
+                    emit_set(tree, edit, "gateway", address)?;
+                    emit_set_quoted(tree, edit, "device", interface)?;
+                }
+                StaticRouteNextHop::Discard => {
+                    add_line(tree, edit, "set blackhole enable")?;
+                }
+                StaticRouteNextHop::NextVrf { .. } => {
+                    return Err(RenderError::UnsupportedFeature {
+                        platform: Platform::FortinetFortios,
+                        feature: "static_route.next_vrf".to_string(),
+                    });
+                }
+            }
+            emit_set_opt(tree, edit, "distance", route.admin_distance)?;
         }
     }
-
-    let v6_routes: Vec<&StaticRoute> = routes.iter().filter(|r| r.prefix.is_ipv6()).collect();
-    if !v6_routes.is_empty() {
-        let section = add_line(tree, tree.root, "config router static6")?;
-        for (idx, route) in v6_routes.into_iter().enumerate() {
-            let edit = add_edit_num(tree, section, idx + 1)?;
-            emit_set(tree, edit, "dst", route.prefix)?;
-            emit_route_next_hop(tree, edit, route)?;
-        }
-    }
-
-    Ok(())
-}
-
-fn emit_route_next_hop(
-    tree: &mut Tree,
-    edit: NodeId,
-    route: &StaticRoute,
-) -> Result<(), RenderError> {
-    match &route.next_hop {
-        StaticRouteNextHop::Ip { address } => emit_set(tree, edit, "gateway", address)?,
-        StaticRouteNextHop::Interface { interface } => {
-            emit_set_quoted(tree, edit, "device", interface)?;
-        }
-        StaticRouteNextHop::InterfaceAndIp { interface, address } => {
-            emit_set(tree, edit, "gateway", address)?;
-            emit_set_quoted(tree, edit, "device", interface)?;
-        }
-        StaticRouteNextHop::Discard => {
-            add_line(tree, edit, "set blackhole enable")?;
-        }
-        StaticRouteNextHop::NextVrf { .. } => {
-            return Err(RenderError::UnsupportedFeature {
-                platform: Platform::FortinetFortios,
-                feature: "static_route.next_vrf".to_string(),
-            });
-        }
-    }
-    emit_set_opt(tree, edit, "distance", route.admin_distance)?;
     Ok(())
 }
 
@@ -2916,16 +2576,9 @@ fn for_each_config_rule(
     }
 }
 
-fn lower_router_prefix_list(
-    tree: &Tree,
-    node_id: NodeId,
-    is_v6: bool,
-    vdom: Option<&str>,
-    model: &mut NeutralConfig,
-    consumed: &mut ConsumedNodes,
-) {
+fn lower_router_prefix_list(tree: &Tree, node_id: NodeId, is_v6: bool, ctx: &mut LowerCtx<'_>) {
     for (edit_id, raw_name) in edit_blocks(tree, node_id) {
-        let name = scope_vdom_name(vdom, raw_name);
+        let name = scope_vdom_name(ctx.vdom, raw_name);
         let mut pl = PrefixList {
             name: name.clone(),
             entries: Vec::new(),
@@ -2933,63 +2586,78 @@ fn lower_router_prefix_list(
         let mut saw_rule = false;
 
         for_each_config_rule(tree, edit_id, |rule_id, seq| {
-            if let Some(entry) = lower_prefix_list_rule(tree, rule_id, seq, is_v6, consumed) {
+            if let Some(entry) = lower_prefix_list_rule(tree, rule_id, seq, is_v6, ctx.consumed) {
                 pl.entries.push(entry);
                 saw_rule = true;
             }
         });
 
         if saw_rule || tree.arena[edit_id].children.is_empty() {
-            model
+            ctx.model
                 .defined_structures_mut()
                 .insert(StructureId::new(StructureKind::PrefixList, &name));
-            model.policy_mut().prefix_lists.insert(name, pl);
+            ctx.model.policy_mut().prefix_lists.insert(name, pl);
         }
     }
 }
 
-struct PrefixListRuleDraft {
-    action: AclAction,
-    prefix: Option<IpPrefix>,
-    min_prefix_len: Option<u8>,
-    max_prefix_len: Option<u8>,
+fn lower_prefix_list_rule(
+    tree: &Tree,
+    rule_id: NodeId,
+    sequence: Option<u32>,
+    is_v6: bool,
+    consumed: &mut ConsumedNodes,
+) -> Option<PrefixListEntry> {
+    let (mut action, mut prefix, mut min_prefix_len, mut max_prefix_len) =
+        (AclAction::Permit, None, None, None);
+    let mut matched_ids = Vec::new();
+    for (leaf_id, text) in leaf_children(tree, rule_id) {
+        let ok = split_set_leaf(text).is_some_and(|(key, val)| {
+            let q = strip_quotes(val);
+            match key {
+                "action" => match q {
+                    "permit" => {
+                        action = AclAction::Permit;
+                        true
+                    }
+                    "deny" => {
+                        action = AclAction::Deny;
+                        true
+                    }
+                    _ => false,
+                },
+                "prefix" | "prefix6" => {
+                    set_some(&mut prefix, parse_fortios_prefix_list_target(val, is_v6))
+                }
+                "ge" | "le" => q.parse::<u8>().is_ok_and(|n| {
+                    if n > 0 {
+                        *(if key == "ge" {
+                            &mut min_prefix_len
+                        } else {
+                            &mut max_prefix_len
+                        }) = Some(n);
+                    }
+                    true
+                }),
+                _ => false,
+            }
+        });
+        if ok {
+            matched_ids.push(leaf_id);
+        }
+    }
+    let prefix = prefix?;
+    mark_all(consumed, &matched_ids);
+    Some(PrefixListEntry {
+        sequence,
+        action,
+        prefix,
+        min_prefix_len,
+        max_prefix_len,
+    })
 }
 
-fn lower_prefix_list_rule_leaf(text: &str, is_v6: bool, draft: &mut PrefixListRuleDraft) -> bool {
-    if let Some(act_s) = text.strip_prefix("set action ") {
-        draft.action = match strip_quotes(act_s) {
-            "permit" => AclAction::Permit,
-            "deny" => AclAction::Deny,
-            _ => return false,
-        };
-        return true;
-    }
-    if let Some(pfx_rest) = text
-        .strip_prefix("set prefix ")
-        .or_else(|| text.strip_prefix("set prefix6 "))
-    {
-        if let Some(pfx) = parse_fortios_prefix_list_target(text, pfx_rest, is_v6) {
-            draft.prefix = Some(pfx);
-            return true;
-        }
-        return false;
-    }
-    if let Some(ge) = strip_set_parsed::<u8>(text, "set ge ") {
-        if ge > 0 {
-            draft.min_prefix_len = Some(ge);
-        }
-        return true;
-    }
-    if let Some(le) = strip_set_parsed::<u8>(text, "set le ") {
-        if le > 0 {
-            draft.max_prefix_len = Some(le);
-        }
-        return true;
-    }
-    false
-}
-
-fn parse_fortios_prefix_list_target(text: &str, pfx_rest: &str, is_v6: bool) -> Option<IpPrefix> {
+fn parse_fortios_prefix_list_target(pfx_rest: &str, is_v6: bool) -> Option<IpPrefix> {
     let trimmed = strip_quotes(pfx_rest);
     if trimmed.eq_ignore_ascii_case("any") {
         return Some(if is_v6 {
@@ -3001,51 +2669,13 @@ fn parse_fortios_prefix_list_target(text: &str, pfx_rest: &str, is_v6: bool) -> 
     if is_v6 {
         trimmed.parse::<Ipv6Prefix>().ok().map(IpPrefix::V6)
     } else {
-        parse_fortios_ipv4(text, "set prefix ").map(IpPrefix::V4)
+        parse_fortios_ipv4_val(pfx_rest).map(IpPrefix::V4)
     }
 }
 
-fn lower_prefix_list_rule(
-    tree: &Tree,
-    rule_id: NodeId,
-    sequence: Option<u32>,
-    is_v6: bool,
-    consumed: &mut ConsumedNodes,
-) -> Option<PrefixListEntry> {
-    let mut draft = PrefixListRuleDraft {
-        action: AclAction::Permit,
-        prefix: None,
-        min_prefix_len: None,
-        max_prefix_len: None,
-    };
-    let mut matched_ids = Vec::new();
-
-    for (leaf_id, text) in leaf_children(tree, rule_id) {
-        if lower_prefix_list_rule_leaf(text, is_v6, &mut draft) {
-            matched_ids.push(leaf_id);
-        }
-    }
-
-    let prefix = draft.prefix?;
-    mark_all(consumed, &matched_ids);
-    Some(PrefixListEntry {
-        sequence,
-        action: draft.action,
-        prefix,
-        min_prefix_len: draft.min_prefix_len,
-        max_prefix_len: draft.max_prefix_len,
-    })
-}
-
-fn lower_router_route_map(
-    tree: &Tree,
-    node_id: NodeId,
-    vdom: Option<&str>,
-    model: &mut NeutralConfig,
-    consumed: &mut ConsumedNodes,
-) {
+fn lower_router_route_map(tree: &Tree, node_id: NodeId, ctx: &mut LowerCtx<'_>) {
     for (edit_id, raw_name) in edit_blocks(tree, node_id) {
-        let name = scope_vdom_name(vdom, raw_name);
+        let name = scope_vdom_name(ctx.vdom, raw_name);
         let mut policy = RoutePolicy {
             name: name.clone(),
             statements: Vec::new(),
@@ -3054,20 +2684,21 @@ fn lower_router_route_map(
 
         for_each_config_rule(tree, edit_id, |rule_id, seq| {
             if let Some(stmt) =
-                lower_route_map_rule(tree, rule_id, &name, seq, vdom, &mut refs, consumed)
+                lower_route_map_rule(tree, rule_id, &name, seq, ctx.vdom, &mut refs, ctx.consumed)
             {
                 policy.statements.push(stmt);
             }
         });
 
-        model
+        ctx.model
             .defined_structures_mut()
             .insert(StructureId::new(StructureKind::RoutePolicy, &name));
-        model.structure_references_mut().extend(refs);
-        model.policy_mut().route_policies.insert(name, policy);
+        ctx.model.structure_references_mut().extend(refs);
+        ctx.model.policy_mut().route_policies.insert(name, policy);
     }
 }
 
+#[allow(clippy::too_many_lines)]
 fn lower_route_map_rule(
     tree: &Tree,
     rule_id: NodeId,
@@ -3084,14 +2715,86 @@ fn lower_route_map_rule(
     let mut matched_ids = Vec::new();
 
     for (leaf_id, text) in leaf_children(tree, rule_id) {
-        if lower_route_map_match_leaf(text, rm_name, vdom, &mut stmt, refs)
-            || lower_route_map_set_leaf(
-                text,
-                &mut stmt,
-                &mut raw_communities,
-                &mut community_additive,
-            )
-        {
+        let Some((key, val)) = split_set_leaf(text) else {
+            continue;
+        };
+        let q = strip_quotes(val);
+        let ok = match key {
+            "action" => match q {
+                "permit" => {
+                    stmt.action = RoutePolicyAction::Permit;
+                    true
+                }
+                "deny" => {
+                    stmt.action = RoutePolicyAction::Deny;
+                    true
+                }
+                _ => false,
+            },
+            "match-ip-address" | "match-ip6-address" if !q.is_empty() => {
+                let scoped = scope_vdom_name(vdom, q);
+                stmt.match_prefix_lists.push(scoped.clone());
+                push_ref!(
+                    refs,
+                    PrefixList,
+                    &scoped,
+                    format!("route-map {rm_name} match-ip-address"),
+                    text
+                );
+                true
+            }
+            "match-community" if !q.is_empty() => {
+                stmt.match_communities.push(q.to_string());
+                true
+            }
+            "match-as-path" if !q.is_empty() => {
+                stmt.match_as_path_lists.push(q.to_string());
+                true
+            }
+            "match-interface" if !q.is_empty() => {
+                stmt.match_interfaces.push(q.to_string());
+                true
+            }
+            "set-local-preference" => parse_into(&mut stmt.set_local_preference, val),
+            "set-metric" => parse_into(&mut stmt.set_metric, val),
+            "set-ip-nexthop" => parse_into(&mut stmt.set_next_hop, val),
+            "set-aspath" => {
+                let asns: Vec<u32> = split_quoted_tokens(val)
+                    .into_iter()
+                    .flat_map(|t| {
+                        t.split_whitespace()
+                            .filter_map(|p| p.parse().ok())
+                            .collect::<Vec<_>>()
+                    })
+                    .collect();
+                !asns.is_empty() && {
+                    stmt.set_as_path_prepend.extend(asns);
+                    true
+                }
+            }
+            "set-community" => {
+                let comms = split_quoted_tokens(val);
+                !comms.is_empty() && {
+                    raw_communities.extend(comms);
+                    true
+                }
+            }
+            "set-community-additive" => {
+                set_bool(&mut community_additive, parse_enable_disable(val))
+            }
+            "set-origin" => set_some(
+                &mut stmt.set_origin,
+                match q {
+                    "igp" => Some(BgpOrigin::Igp),
+                    "egp" => Some(BgpOrigin::Egp),
+                    "incomplete" => Some(BgpOrigin::Incomplete),
+                    _ => None,
+                },
+            ),
+            "set-tag" => parse_into(&mut stmt.set_tag, val),
+            _ => false,
+        };
+        if ok {
             matched_ids.push(leaf_id);
         }
     }
@@ -3103,7 +2806,6 @@ fn lower_route_map_rule(
             stmt.set_communities.extend(raw_communities);
         }
     }
-
     if matched_ids.is_empty() && !tree.arena[rule_id].children.is_empty() {
         return None;
     }
@@ -3111,209 +2813,62 @@ fn lower_route_map_rule(
     Some(stmt)
 }
 
-fn lower_route_map_match_leaf(
-    text: &str,
-    rm_name: &str,
-    vdom: Option<&str>,
-    stmt: &mut RoutePolicyStatement,
-    refs: &mut Vec<StructureRef>,
-) -> bool {
-    if let Some(act_s) = text.strip_prefix("set action ") {
-        stmt.action = match strip_quotes(act_s) {
-            "permit" => RoutePolicyAction::Permit,
-            "deny" => RoutePolicyAction::Deny,
-            _ => return false,
-        };
-        return true;
-    }
-    if let Some(pl_rest) = text
-        .strip_prefix("set match-ip-address ")
-        .or_else(|| text.strip_prefix("set match-ip6-address "))
-    {
-        let raw_pl = strip_quotes(pl_rest);
-        if !raw_pl.is_empty() {
-            let scoped = scope_vdom_name(vdom, raw_pl);
-            stmt.match_prefix_lists.push(scoped.clone());
-            push_ref(
-                refs,
-                StructureKind::PrefixList,
-                &scoped,
-                format!("route-map {rm_name} match-ip-address"),
-                text.to_string(),
-            );
-            return true;
-        }
-    }
-    if let Some(cl) = strip_set_quoted(text, "set match-community ") {
-        stmt.match_communities.push(cl.to_string());
-        return true;
-    }
-    if let Some(apl) = strip_set_quoted(text, "set match-as-path ") {
-        stmt.match_as_path_lists.push(apl.to_string());
-        return true;
-    }
-    if let Some(iface) = strip_set_quoted(text, "set match-interface ") {
-        stmt.match_interfaces.push(iface.to_string());
-        return true;
-    }
-    false
-}
-
-fn lower_route_map_set_leaf(
-    text: &str,
-    stmt: &mut RoutePolicyStatement,
-    raw_communities: &mut Vec<String>,
-    community_additive: &mut bool,
-) -> bool {
-    if let Some(lp) = strip_set_parsed::<u32>(text, "set set-local-preference ") {
-        stmt.set_local_preference = Some(lp);
-        return true;
-    }
-    if let Some(metric) = strip_set_parsed::<u32>(text, "set set-metric ") {
-        stmt.set_metric = Some(metric);
-        return true;
-    }
-    if let Some(ip) = strip_set_parsed::<IpAddr>(text, "set set-ip-nexthop ") {
-        stmt.set_next_hop = Some(ip);
-        return true;
-    }
-    if let Some(as_rest) = text.strip_prefix("set set-aspath ") {
-        let asns: Vec<u32> = split_quoted_tokens(as_rest)
-            .into_iter()
-            .flat_map(|tok| {
-                tok.split_whitespace()
-                    .filter_map(|p| p.parse::<u32>().ok())
-                    .collect::<Vec<_>>()
-            })
-            .collect();
-        if !asns.is_empty() {
-            stmt.set_as_path_prepend.extend(asns);
-            return true;
-        }
-    }
-    if let Some(comm_rest) = text.strip_prefix("set set-community ") {
-        let comms = split_quoted_tokens(comm_rest);
-        if !comms.is_empty() {
-            raw_communities.extend(comms);
-            return true;
-        }
-    }
-    if let Some(add) = strip_enable_disable(text, "set set-community-additive ") {
-        *community_additive = add;
-        return true;
-    }
-    if let Some(orig_s) = text.strip_prefix("set set-origin ") {
-        let origin = match strip_quotes(orig_s) {
-            "igp" => Some(BgpOrigin::Igp),
-            "egp" => Some(BgpOrigin::Egp),
-            "incomplete" => Some(BgpOrigin::Incomplete),
-            _ => None,
-        };
-        if let Some(o) = origin {
-            stmt.set_origin = Some(o);
-            return true;
-        }
-    }
-    if let Some(tag) = strip_set_parsed::<u32>(text, "set set-tag ") {
-        stmt.set_tag = Some(tag);
-        return true;
-    }
-    false
-}
-
-fn lower_vpn_ipsec_phase1(
-    tree: &Tree,
-    node_id: NodeId,
-    vdom: Option<&str>,
-    model: &mut NeutralConfig,
-    consumed: &mut ConsumedNodes,
-) {
+fn lower_vpn_ipsec_phase1(tree: &Tree, node_id: NodeId, ctx: &mut LowerCtx<'_>) {
     for (edit_id, raw_name) in edit_blocks(tree, node_id) {
-        let name = scope_vdom_name(vdom, raw_name);
-        model
-            .defined_structures_mut()
-            .insert(StructureId::new(StructureKind::Interface, &name));
-        let iface = model
-            .interfaces
-            .entry(name.clone())
-            .or_insert_with(|| NeutralInterface::new(&name));
-        if iface.vrf().is_none()
-            && let Some(v) = vdom
-        {
-            iface.l3_mut().vrf = Some(v.to_string());
-        }
+        let name = scope_vdom_name(ctx.vdom, raw_name);
+        let iface = ensure_interface(ctx.model, &name, ctx.vdom);
         let mut tunnel = iface.tunnel.take().unwrap_or_default();
         let mut refs: Vec<StructureRef> = Vec::new();
-
         for (leaf_id, text) in leaf_children(tree, edit_id) {
-            if lower_ipsec_phase1_leaf(text, &name, iface, &mut tunnel, &mut refs) {
-                consumed.mark(leaf_id);
+            let ok = split_set_leaf(text).is_some_and(|(key, val)| {
+                let q = strip_quotes(val);
+                match key {
+                    "interface" if !q.is_empty() => {
+                        iface.set_bundle_id(q.to_string());
+                        push_ref!(
+                            &mut refs,
+                            Interface,
+                            q,
+                            format!("vpn ipsec phase1 {name} interface"),
+                            text
+                        );
+                        true
+                    }
+                    "remote-gw" => parse_into(&mut tunnel.destination_ip, val),
+                    "local-gw" => q.parse::<IpAddr>().is_ok_and(|ip| {
+                        if !ip.is_unspecified() {
+                            tunnel.source_ip = Some(ip);
+                        }
+                        true
+                    }),
+                    "proposal" if !q.is_empty() => {
+                        tunnel.ipsec_profile = Some(q.to_string());
+                        true
+                    }
+                    "psksecret" if !q.is_empty() => {
+                        tunnel.pre_shared_key = Some(SecretValue::new(q));
+                        true
+                    }
+                    _ => false,
+                }
+            });
+            if ok {
+                ctx.consumed.mark(leaf_id);
             }
         }
-        if tunnel.ipsec_profile.is_none() {
-            tunnel.ipsec_profile = Some(name);
-        }
+        tunnel.ipsec_profile.get_or_insert(name);
         iface.tunnel = Some(tunnel);
-        model.structure_references_mut().extend(refs);
+        ctx.model.structure_references_mut().extend(refs);
     }
 }
 
-fn lower_ipsec_phase1_leaf(
-    text: &str,
-    vpn_name: &str,
-    iface: &mut NeutralInterface,
-    tunnel: &mut TunnelConfig,
-    refs: &mut Vec<StructureRef>,
-) -> bool {
-    if let Some(underlay) = strip_set_quoted(text, "set interface ") {
-        iface.set_bundle_id(underlay.to_string());
-        push_ref(
-            refs,
-            StructureKind::Interface,
-            underlay,
-            format!("vpn ipsec phase1 {vpn_name} interface"),
-            text.to_string(),
-        );
-        return true;
-    }
-    if let Some(ip) = strip_set_parsed::<IpAddr>(text, "set remote-gw ") {
-        tunnel.destination_ip = Some(ip);
-        return true;
-    }
-    if let Some(ip) = strip_set_parsed::<IpAddr>(text, "set local-gw ") {
-        if !ip.is_unspecified() {
-            tunnel.source_ip = Some(ip);
-        }
-        return true;
-    }
-    if let Some(prop) = strip_set_quoted(text, "set proposal ") {
-        tunnel.ipsec_profile = Some(prop.to_string());
-        return true;
-    }
-    if let Some(raw_psk) = strip_set_quoted(text, "set psksecret ") {
-        tunnel.pre_shared_key = Some(SecretValue::new(raw_psk));
-        return true;
-    }
-    // Preserve non-IR phase1 metadata (`localid-type`, `localid`, `ike-version`, `peertype`, etc.)
-    // in residual while recognizing them cleanly.
-    false
-}
-
-fn lower_vpn_ipsec_phase2(
-    tree: &Tree,
-    node_id: NodeId,
-    vdom: Option<&str>,
-    model: &mut NeutralConfig,
-    _consumed: &mut ConsumedNodes,
-) {
+fn lower_vpn_ipsec_phase2(tree: &Tree, node_id: NodeId, ctx: &mut LowerCtx<'_>) {
     for (edit_id, raw_name) in edit_blocks(tree, node_id) {
-        let mut phase1_name: Option<String> = None;
-        let mut proposal: Option<String> = None;
-        let mut dst_subnet: Option<Ipv4Prefix> = None;
+        let (mut phase1_name, mut proposal, mut dst_subnet) = (None, None, None);
 
         for (_, text) in leaf_children(tree, edit_id) {
             if let Some(p1_clean) = strip_set_quoted(text, "set phase1name ") {
-                phase1_name = Some(scope_vdom_name(vdom, p1_clean));
+                phase1_name = Some(scope_vdom_name(ctx.vdom, p1_clean));
             } else if let Some(p) = strip_set_quoted(text, "set proposal ") {
                 proposal = Some(p.to_string());
             } else if let Some(pfx) = parse_fortios_ipv4(text, "set dst-subnet ") {
@@ -3322,14 +2877,15 @@ fn lower_vpn_ipsec_phase2(
         }
 
         if let Some(p1) = phase1_name {
-            push_ref(
-                model.structure_references_mut(),
-                StructureKind::Interface,
+            push_ref!(
+                ctx.model.structure_references_mut(),
+                Interface,
                 &p1,
                 format!("vpn ipsec phase2 {raw_name} phase1name"),
-                format!("set phase1name \"{p1}\""),
+                format!("set phase1name \"{p1}\"")
             );
-            let iface = model
+            let iface = ctx
+                .model
                 .interfaces
                 .entry(p1.clone())
                 .or_insert_with(|| NeutralInterface::new(&p1));
@@ -3339,7 +2895,6 @@ fn lower_vpn_ipsec_phase2(
             if tunnel.ipsec_profile.is_none() {
                 tunnel.ipsec_profile = proposal.or_else(|| Some(raw_name.to_string()));
             }
-            // Note: dst_subnet is parsed & validated; phase2 leaves stay in residual for lossless round-trip.
             let _ = dst_subnet;
         }
     }
@@ -3359,15 +2914,9 @@ fn push_service_portranges(group: &mut ServiceObjectGroup, protocol: IpProtocol,
     }
 }
 
-fn lower_firewall_service_custom(
-    tree: &Tree,
-    node_id: NodeId,
-    vdom: Option<&str>,
-    model: &mut NeutralConfig,
-    consumed: &mut ConsumedNodes,
-) {
+fn lower_firewall_service_custom(tree: &Tree, node_id: NodeId, ctx: &mut LowerCtx<'_>) {
     for (edit_id, raw_name) in edit_blocks(tree, node_id) {
-        let name = scope_vdom_name(vdom, raw_name);
+        let name = scope_vdom_name(ctx.vdom, raw_name);
         let mut group = ServiceObjectGroup::new(&name);
         let mut matched_ids = Vec::new();
 
@@ -3393,11 +2942,11 @@ fn lower_firewall_service_custom(
         }
 
         if !group.entries.is_empty() {
-            mark_all(consumed, &matched_ids);
-            model
+            mark_all(ctx.consumed, &matched_ids);
+            ctx.model
                 .defined_structures_mut()
                 .insert(StructureId::new(StructureKind::ServiceObjectGroup, &name));
-            model
+            ctx.model
                 .security_mut()
                 .service_object_groups
                 .insert(name, std::sync::Arc::new(group));
@@ -3406,44 +2955,35 @@ fn lower_firewall_service_custom(
 }
 
 fn parse_fortios_port_spec(spec: &str) -> Option<PortRange> {
-    // FortiOS portrange format: "443", "8000-8080", or "8000-8080:1024-65535" (dst:src)
     let dst_part = spec.split(':').next()?;
     if let Some((start_s, end_s)) = dst_part.split_once('-') {
-        let start = start_s.parse::<u16>().ok()?;
-        let end = end_s.parse::<u16>().ok()?;
-        PortRange::new(start, end).ok()
+        PortRange::new(start_s.parse().ok()?, end_s.parse().ok()?).ok()
     } else {
         let port = dst_part.parse::<u16>().ok()?;
         PortRange::new(port, port).ok()
     }
 }
 
-fn lower_system_sdwan(
-    tree: &Tree,
-    node_id: NodeId,
-    vdom: Option<&str>,
-    model: &mut NeutralConfig,
-    _consumed: &mut ConsumedNodes,
-) {
+fn lower_system_sdwan(tree: &Tree, node_id: NodeId, ctx: &mut LowerCtx<'_>) {
     let mut zone_members: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for (sub_id, text, _) in child_entries(tree, node_id) {
         match text {
             "config zone" => {
                 for (_, raw_z) in edit_blocks(tree, sub_id) {
                     zone_members
-                        .entry(scope_vdom_name(vdom, raw_z))
+                        .entry(scope_vdom_name(ctx.vdom, raw_z))
                         .or_default();
                 }
             }
             "config members" => {
                 for edit_id in tree.arena[sub_id].children.iter() {
                     let mut iface_name: Option<String> = None;
-                    let mut zone_name = scope_vdom_name(vdom, "virtual-wan-link");
+                    let mut zone_name = scope_vdom_name(ctx.vdom, "virtual-wan-link");
                     for (_, ltext, _) in child_entries(tree, edit_id) {
                         if let Some(i) = strip_set_quoted(ltext, "set interface ") {
                             iface_name = Some(i.to_string());
                         } else if let Some(z) = strip_set_quoted(ltext, "set zone ") {
-                            zone_name = scope_vdom_name(vdom, z);
+                            zone_name = scope_vdom_name(ctx.vdom, z);
                         }
                     }
                     if let Some(iface) = iface_name {
@@ -3456,25 +2996,18 @@ fn lower_system_sdwan(
     }
 
     for (zname, ifaces) in zone_members {
-        let zone = model
+        let zone = ctx
+            .model
             .security_mut()
             .security_zones
             .entry(zname.clone())
             .or_insert_with(|| SecurityZone::new(&zname));
-        for iface in ifaces {
-            zone.interfaces.insert(iface);
-        }
+        zone.interfaces.extend(ifaces);
     }
 }
 
-fn lower_router_policy(
-    tree: &Tree,
-    node_id: NodeId,
-    vdom: Option<&str>,
-    model: &mut NeutralConfig,
-    _consumed: &mut ConsumedNodes,
-) {
-    let policy_name = scope_vdom_name(vdom, "fortios-pbr");
+fn lower_router_policy(tree: &Tree, node_id: NodeId, ctx: &mut LowerCtx<'_>) {
+    let policy_name = scope_vdom_name(ctx.vdom, "fortios-pbr");
     let mut pbr = PbrPolicy::new(&policy_name);
     for (edit_id, seq_str) in any_edit_blocks(tree, node_id) {
         let mut entry = PbrEntry {
@@ -3501,29 +3034,24 @@ fn lower_router_policy(
         if entry.set_next_hop.is_some() || entry.drop {
             pbr.entries.push(entry);
             if let Some(dev) = input_dev
-                && let Some(iface) = model.interfaces.get_mut(&dev)
+                && let Some(iface) = ctx.model.interfaces.get_mut(&dev)
             {
                 iface.security_mut().pbr_policy = Some(policy_name.clone());
             }
         }
     }
     if !pbr.entries.is_empty() {
-        model.overlays_mut().pbr_policies.insert(policy_name, pbr);
+        ctx.model
+            .overlays_mut()
+            .pbr_policies
+            .insert(policy_name, pbr);
     }
 }
 
-fn lower_firewall_central_snat(
-    tree: &Tree,
-    node_id: NodeId,
-    vdom: Option<&str>,
-    model: &mut NeutralConfig,
-    _consumed: &mut ConsumedNodes,
-) {
+fn lower_firewall_central_snat(tree: &Tree, node_id: NodeId, ctx: &mut LowerCtx<'_>) {
     for (edit_id, rule_id) in any_edit_blocks(tree, node_id) {
-        let name = scope_vdom_name(vdom, &format!("central-snat-{rule_id}"));
-        let mut dst_intf: Option<String> = None;
-        let mut pool_name: Option<String> = None;
-        let mut nat_enabled = true;
+        let name = scope_vdom_name(ctx.vdom, &format!("central-snat-{rule_id}"));
+        let (mut dst_intf, mut pool_name, mut nat_enabled) = (None, None, true);
 
         for (_, text, _) in child_entries(tree, edit_id) {
             if let Some(rest) = text.strip_prefix("set dstintf ") {
@@ -3532,7 +3060,7 @@ fn lower_firewall_central_snat(
                 pool_name = split_quoted_tokens(rest)
                     .into_iter()
                     .next()
-                    .map(|p| scope_vdom_name(vdom, &p));
+                    .map(|p| scope_vdom_name(ctx.vdom, &p));
             } else if text == "set nat disable" {
                 nat_enabled = false;
             }
@@ -3541,26 +3069,15 @@ fn lower_firewall_central_snat(
         if nat_enabled && (dst_intf.is_some() || pool_name.is_some()) {
             let translated_prefix = pool_name
                 .as_ref()
-                .and_then(|p| model.nat_pools().and_then(|m| m.get(p)))
+                .and_then(|p| ctx.model.nat_pools().and_then(|m| m.get(p)))
                 .and_then(|pool| Ipv4Prefix::new(pool.start_ip, pool.prefix_len).ok())
                 .map(IpPrefix::V4);
-            model.security_mut().nat_rules.push(NatRule {
-                name,
-                direction: NatDirection::Source,
-                kind: NatKind::DynamicPool,
-                match_acl: None,
-                match_prefix: None,
-                translated_prefix,
-                ip_protocol: None,
-                match_port: None,
-                translated_port: None,
-                pool_name,
-                interface: dst_intf,
-                vrf: vdom.map(str::to_string),
-                overload: true,
-                match_route_map: None,
-                reversible: false,
-            });
+            let mut rule = new_nat_rule(name, NatDirection::Source, NatKind::DynamicPool, ctx.vdom);
+            rule.translated_prefix = translated_prefix;
+            rule.pool_name = pool_name;
+            rule.interface = dst_intf;
+            rule.overload = true;
+            ctx.model.security_mut().nat_rules.push(rule);
         }
     }
 }
@@ -3612,93 +3129,76 @@ fn emit_router_route_maps(
     let section = add_line(tree, tree.root, "config router route-map")?;
     for rp in route_policies.values() {
         let edit = add_edit(tree, section, &rp.name)?;
-        if !rp.statements.is_empty() {
-            let rules = add_line(tree, edit, "config rule")?;
-            for (idx, stmt) in rp.statements.iter().enumerate() {
-                let seq = stmt
-                    .sequence
-                    .unwrap_or_else(|| u32::try_from((idx + 1) * 10).unwrap_or(u32::MAX));
-                let rule_edit = add_edit_num(tree, rules, seq)?;
-                emit_route_map_statement_matches(tree, rule_edit, stmt)?;
-                emit_route_map_statement_sets(tree, rule_edit, stmt)?;
+        if rp.statements.is_empty() {
+            continue;
+        }
+        let rules = add_line(tree, edit, "config rule")?;
+        for (idx, stmt) in rp.statements.iter().enumerate() {
+            let seq = stmt
+                .sequence
+                .unwrap_or_else(|| u32::try_from((idx + 1) * 10).unwrap_or(u32::MAX));
+            let re = add_edit_num(tree, rules, seq)?;
+            emit_set(
+                tree,
+                re,
+                "action",
+                if stmt.action == RoutePolicyAction::Permit {
+                    "permit"
+                } else {
+                    "deny"
+                },
+            )?;
+            for (key, items) in [
+                ("match-ip-address", &stmt.match_prefix_lists),
+                ("match-community", &stmt.match_communities),
+                ("match-as-path", &stmt.match_as_path_lists),
+                ("match-interface", &stmt.match_interfaces),
+            ] {
+                for item in items {
+                    emit_set_quoted(tree, re, key, item)?;
+                }
             }
+            emit_set_opt(tree, re, "set-local-preference", stmt.set_local_preference)?;
+            emit_set_opt(tree, re, "set-metric", stmt.set_metric)?;
+            emit_set_opt(tree, re, "set-ip-nexthop", stmt.set_next_hop)?;
+            if !stmt.set_as_path_prepend.is_empty() {
+                let as_str = stmt
+                    .set_as_path_prepend
+                    .iter()
+                    .map(u32::to_string)
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                emit_set_quoted(tree, re, "set-aspath", &as_str)?;
+            }
+            if !stmt.set_communities.is_empty() {
+                emit_set_quoted_list(
+                    tree,
+                    re,
+                    "set-community",
+                    stmt.set_communities.iter().map(String::as_str),
+                )?;
+            } else if !stmt.add_communities.is_empty() {
+                emit_set_quoted_list(
+                    tree,
+                    re,
+                    "set-community",
+                    stmt.add_communities.iter().map(String::as_str),
+                )?;
+                add_line(tree, re, "set set-community-additive enable")?;
+            }
+            emit_set_opt(
+                tree,
+                re,
+                "set-origin",
+                stmt.set_origin.map(|o| match o {
+                    BgpOrigin::Igp => "igp",
+                    BgpOrigin::Egp => "egp",
+                    BgpOrigin::Incomplete => "incomplete",
+                }),
+            )?;
+            emit_set_opt(tree, re, "set-tag", stmt.set_tag)?;
         }
     }
-    Ok(())
-}
-
-fn emit_route_map_statement_matches(
-    tree: &mut Tree,
-    rule_edit: NodeId,
-    stmt: &RoutePolicyStatement,
-) -> Result<(), RenderError> {
-    let act = match stmt.action {
-        RoutePolicyAction::Permit => "permit",
-        RoutePolicyAction::Deny => "deny",
-    };
-    emit_set(tree, rule_edit, "action", act)?;
-    for (key, items) in [
-        ("match-ip-address", &stmt.match_prefix_lists),
-        ("match-community", &stmt.match_communities),
-        ("match-as-path", &stmt.match_as_path_lists),
-        ("match-interface", &stmt.match_interfaces),
-    ] {
-        for item in items {
-            emit_set_quoted(tree, rule_edit, key, item)?;
-        }
-    }
-    Ok(())
-}
-
-fn emit_route_map_statement_sets(
-    tree: &mut Tree,
-    rule_edit: NodeId,
-    stmt: &RoutePolicyStatement,
-) -> Result<(), RenderError> {
-    emit_set_opt(
-        tree,
-        rule_edit,
-        "set-local-preference",
-        stmt.set_local_preference,
-    )?;
-    emit_set_opt(tree, rule_edit, "set-metric", stmt.set_metric)?;
-    emit_set_opt(tree, rule_edit, "set-ip-nexthop", stmt.set_next_hop)?;
-    if !stmt.set_as_path_prepend.is_empty() {
-        let as_str = stmt
-            .set_as_path_prepend
-            .iter()
-            .map(u32::to_string)
-            .collect::<Vec<_>>()
-            .join(" ");
-        emit_set_quoted(tree, rule_edit, "set-aspath", &as_str)?;
-    }
-    if !stmt.set_communities.is_empty() {
-        emit_set_quoted_list(
-            tree,
-            rule_edit,
-            "set-community",
-            stmt.set_communities.iter().map(String::as_str),
-        )?;
-    } else if !stmt.add_communities.is_empty() {
-        emit_set_quoted_list(
-            tree,
-            rule_edit,
-            "set-community",
-            stmt.add_communities.iter().map(String::as_str),
-        )?;
-        add_line(tree, rule_edit, "set set-community-additive enable")?;
-    }
-    emit_set_opt(
-        tree,
-        rule_edit,
-        "set-origin",
-        stmt.set_origin.map(|o| match o {
-            BgpOrigin::Igp => "igp",
-            BgpOrigin::Egp => "egp",
-            BgpOrigin::Incomplete => "incomplete",
-        }),
-    )?;
-    emit_set_opt(tree, rule_edit, "set-tag", stmt.set_tag)?;
     Ok(())
 }
 
@@ -3791,15 +3291,17 @@ fn emit_firewall_service_custom(
 // ---------------------------------------------------------------------------
 
 fn parse_fortios_ipv4(text: &str, prefix_kw: &str) -> Option<Ipv4Prefix> {
-    let rest = text.strip_prefix(prefix_kw)?;
+    parse_fortios_ipv4_val(text.strip_prefix(prefix_kw)?)
+}
+
+fn parse_fortios_ipv4_val(rest: &str) -> Option<Ipv4Prefix> {
     let tokens: Vec<&str> = rest.split_whitespace().collect();
     match tokens.as_slice() {
         [cidr] => cidr.parse::<Ipv4Prefix>().ok(),
         [ip_s, mask_s] => {
             let ip = ip_s.parse::<Ipv4Addr>().ok()?;
             let mask = mask_s.parse::<Ipv4Addr>().ok()?;
-            let len = mask_to_prefix_len(mask)?;
-            Ipv4Prefix::new(ip, len).ok()
+            Ipv4Prefix::new(ip, mask_to_prefix_len(mask)?).ok()
         }
         _ => None,
     }
