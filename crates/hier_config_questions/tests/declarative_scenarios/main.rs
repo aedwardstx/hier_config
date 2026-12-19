@@ -1605,13 +1605,9 @@ fn isp_nfv_sdwan_assertions_and_epistemic_schema_hooks() {
                     "system_ip": "192.0.2.1",
                     "site_id": 1,
                     "topology_mode": { "mode": "full_mesh" },
-                    "tlocs": [
-                        {
-                            "interface": "GigabitEthernet0/0",
-                            "color": "mpls",
-                            "encapsulation": "ipsec"
-                        }
-                    ]
+                    "tunnel_colors": {
+                        "GigabitEthernet0/0": "mpls"
+                    }
                 }
             }
         ],

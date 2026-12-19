@@ -41,6 +41,7 @@ pub const DEFAULT_MAXIMUM_SID_DEPTH: u8 = 10;
 
 /// Contiguous inclusive 20-bit MPLS label range (`[start, end]`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct LabelBlock {
     /// First label in the block (inclusive).
     pub start: u32,
@@ -153,6 +154,7 @@ impl TeMetricType {
 
 /// Manual or static Segment Routing Adjacency-SID (`Adj-SID`) bound to an interface.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SrAdjSid {
     /// Index into `SRLB` (when `is_absolute == false`) or absolute local MPLS label (`is_absolute == true`).
     pub value: u32,
@@ -199,6 +201,7 @@ impl TiLfaTiebreakerKind {
 
 /// Weighted `TI-LFA` tiebreaker preference (`lower index = higher priority` on IOS-XR).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TiLfaTiebreaker {
     /// Tiebreaker criterion.
     pub kind: TiLfaTiebreakerKind,
@@ -208,6 +211,7 @@ pub struct TiLfaTiebreaker {
 
 /// Structured `TI-LFA` (`RFC 9855`) configuration at process or interface scope.
 #[derive(Debug, Clone, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TiLfaConfig {
     /// Whether `TI-LFA` fast-reroute is enabled.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -231,6 +235,7 @@ pub struct TiLfaConfig {
 /// Attached to [`crate::NeutralInterface`] via `Option<Box<MplsInterfaceConfig>>` (`8 B` when absent).
 #[allow(clippy::struct_excessive_bools)]
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct MplsInterfaceConfig {
     /// Whether MPLS label switching (`mpls ip` / `family mpls`) is enabled on this interface.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -275,6 +280,7 @@ pub struct MplsInterfaceConfig {
 
 /// Device-level `LDP` (`RFC 5036`) control-plane configuration.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct LdpConfig {
     /// Whether `LDP` is enabled on this device.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -301,6 +307,7 @@ pub struct LdpConfig {
 
 /// Single hop in a named `explicit-path` (`ERO`) for `RSVP-TE`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ExplicitPathHop {
     /// Hop sequence number.
     pub index: u32,
@@ -313,6 +320,7 @@ pub struct ExplicitPathHop {
 
 /// Named `explicit-path` definition referenced by `RSVP-TE` tunnels.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ExplicitPath {
     /// Path name.
     pub name: String,
@@ -323,6 +331,7 @@ pub struct ExplicitPath {
 
 /// Path selection option on an `RSVP-TE` tunnel (`path-option <priority> explicit|dynamic`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RsvpPathOption {
     /// Option priority (lower value = higher preference).
     pub priority: u32,
@@ -334,6 +343,7 @@ pub struct RsvpPathOption {
 /// Configured `RSVP-TE` MPLS tunnel / LSP (`RFC 3209`).
 #[allow(clippy::struct_excessive_bools)]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RsvpTeTunnel {
     /// Tunnel / LSP name (e.g. `"tunnel-te10"`, `"TO-PE2"`).
     pub name: String,
@@ -444,6 +454,7 @@ pub enum SrCandidatePathKind {
 
 /// Candidate path inside an `SR-TE` Policy (`RFC 9256`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SrCandidatePath {
     /// RFC 9256 preference (higher value wins; default `100`).
     pub preference: u32,
@@ -453,6 +464,7 @@ pub struct SrCandidatePath {
 
 /// Configured `SR-TE` Policy (`<headend, color, endpoint>`, `RFC 9256`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SrTePolicy {
     /// Policy name.
     pub name: String,
@@ -473,6 +485,7 @@ pub struct SrTePolicy {
 
 /// On-Demand Next-Hop (`ODN`) color template (`segment-routing traffic-eng on-demand color <C>`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SrOdnTemplate {
     /// 32-bit BGP color matched by this ODN template.
     pub color: u32,
@@ -498,6 +511,7 @@ pub struct SrOdnTemplate {
 
 /// Static MPLS LSP / LFIB cross-connect binding.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct StaticMplsLsp {
     /// Optional destination IP prefix FEC (when installing an FTN push entry).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -519,6 +533,7 @@ pub struct StaticMplsLsp {
 ///
 /// Attached to [`crate::NeutralConfig`] via `Option<Box<MplsConfig>>` (`8 B` when absent).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct MplsConfig {
     /// Global Segment Routing Global Block (`SRGB`); defaults to `16_000..=23_999` when SR is active.
     #[serde(default, skip_serializing_if = "Option::is_none")]

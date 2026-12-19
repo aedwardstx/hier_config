@@ -43,6 +43,7 @@ fn default_vrf_name() -> String {
 
 /// Vendor-neutral Virtual Routing and Forwarding (VRF) definition.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct NeutralVrf {
     /// Canonical VRF name.
     pub name: String,
@@ -141,6 +142,7 @@ impl NeutralVrf {
 
 /// Optional vendor-neutral VLAN extensions stored behind `Option<Box<...>>` on [`NeutralVlan`].
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct VlanExtensions {
     /// Whether this VLAN is designated as a voice VLAN (`vlan <id> / voice` on `ProCurve`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -158,6 +160,7 @@ pub struct VlanExtensions {
 
 /// Vendor-neutral Layer 2 VLAN definition.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct NeutralVlan {
     /// IEEE 802.1Q VLAN ID (`1..=4094`).
     pub id: u16,
@@ -198,6 +201,7 @@ impl NeutralVlan {
 
 /// DHCP relay / IP helper-address entry on an interface.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct DhcpHelperAddress {
     /// Target DHCP server IP address.
     pub address: IpAddr,
@@ -211,6 +215,7 @@ pub struct DhcpHelperAddress {
 
 /// Boxed per-interface physical/L2/`QoS`/DHCP service attributes (`8 B` when absent on [`crate::InterfaceConfig`]).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct InterfaceServicesConfig {
     /// Configured DHCP relay / `ip helper-address` targets.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -292,6 +297,7 @@ pub enum AclAction {
 /// Supports both numbered IOS/EOS entries (`sequence`) and named Junos terms (`name`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(bound(deserialize = "P: Deserialize<'de>"))]
+#[serde(deny_unknown_fields)]
 pub struct AclEntry<P> {
     /// Optional term/line name (used by Junos firewall filters).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -384,6 +390,7 @@ pub type AclLine = AclEntry<Ipv4Prefix>;
 
 /// Named IPv4 access control list.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct IpAccessList {
     /// ACL or filter name.
     pub name: String,
@@ -397,6 +404,7 @@ pub type Ipv6AclLine = AclEntry<Ipv6Prefix>;
 
 /// Named IPv6 access control list.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Ipv6AccessList {
     /// ACL or filter name.
     pub name: String,
@@ -407,6 +415,7 @@ pub struct Ipv6AccessList {
 
 /// Single entry inside a [`PrefixList`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PrefixListEntry {
     /// Optional sequence number.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -425,6 +434,7 @@ pub struct PrefixListEntry {
 
 /// Named IP prefix list used by route policies.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PrefixList {
     /// Prefix-list name.
     pub name: String,
@@ -445,6 +455,7 @@ pub enum RoutePolicyAction {
 
 /// Single ordered statement/term in a [`RoutePolicy`] (route-map / policy-statement).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RoutePolicyStatement {
     /// Optional term name.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -715,6 +726,7 @@ impl RoutePolicyStatement {
 
 /// Named routing policy (`route-map`, Junos `policy-statement`, etc.).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RoutePolicy {
     /// Policy name.
     pub name: String,
@@ -777,6 +789,7 @@ pub enum StaticRouteNextHop {
 
 /// Vendor-neutral static route entry.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct StaticRoute {
     /// VRF owning this static route (defaults to [`DEFAULT_VRF`]).
     #[serde(default = "default_vrf_name")]
@@ -877,6 +890,7 @@ pub enum StructureKind {
 
 /// Canonical identifier for a defined or referenced named structure.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct StructureId {
     /// Category of the structure.
     pub kind: StructureKind,
@@ -896,6 +910,7 @@ impl StructureId {
 
 /// Reference from a configuration context to a named [`StructureId`].
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct StructureRef {
     /// Target structure being referenced.
     pub target: StructureId,
@@ -919,6 +934,7 @@ fn is_policy_empty(p: &PolicyCatalog) -> bool {
 /// Organizes device intent into 10 cohesive domains with cold-boxed optional sub-domains
 /// and `Arc`-interned `PolicyCatalog` / `ManagementConfig` for fleet-wide deduplication.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct NeutralConfig {
     /// Core device identity (`hostname`, `device_role`, `ip_forwarding`).
     #[serde(default, skip_serializing_if = "SystemIdentity::is_empty")]

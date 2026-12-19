@@ -170,6 +170,7 @@ impl PimMode {
 
 /// Static multicast route (`ip mroute` / `ipv6 mroute`) overriding or supplementing RPF.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct StaticMroute {
     /// Source prefix matched during RPF lookup.
     pub source_prefix: IpPrefix,
@@ -186,6 +187,7 @@ pub struct StaticMroute {
 
 /// Static Rendezvous Point (`RP`) assignment (`ip pim rp-address`).
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct StaticRpEntry {
     /// RP IPv4 or IPv6 address.
     pub rp_addr: IpAddr,
@@ -205,6 +207,7 @@ pub struct StaticRpEntry {
 
 /// PIM Bootstrap Router (`BSR`) candidate (`RFC 5059`).
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct BsrCandidate {
     /// Source interface whose IP becomes the BSR address.
     pub source_iface: String,
@@ -221,6 +224,7 @@ pub struct BsrCandidate {
 
 /// Candidate Rendezvous Point (`C-RP`) advertised via BSR or Auto-RP.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RpCandidate {
     /// Source interface whose IP is advertised as the RP address.
     pub source_iface: String,
@@ -243,6 +247,7 @@ pub struct RpCandidate {
 
 /// Rendezvous Point (`RP`) discovery configuration for a VRF.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RpDiscoveryConfig {
     /// Static RP entries.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -287,6 +292,7 @@ impl RpDiscoveryConfig {
 
 /// Multicast Source Discovery Protocol (`MSDP`, `RFC 3618`) peer definition.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct MsdpPeer {
     /// Remote MSDP peer IP address.
     pub peer_ip: IpAddr,
@@ -312,6 +318,7 @@ pub struct MsdpPeer {
 
 /// Per-VRF MSDP (`RFC 3618`) configuration.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct MsdpVrfConfig {
     /// Optional originator-ID interface name (whose IP stamps originated SA messages).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -331,6 +338,7 @@ impl MsdpVrfConfig {
 
 /// IGMP / MLD group membership join (`(*,G)` when `source == None`, `(S,G)` when `Some`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct MulticastGroupJoin {
     /// Multicast group address (`224.0.0.0/4` or `ff00::/8`).
     pub group: IpAddr,
@@ -341,6 +349,7 @@ pub struct MulticastGroupJoin {
 
 /// IGMP/MLD SSM mapping entry translating IGMPv2/MLDv1 `(*,G)` joins to `(S,G)`.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct IgmpSsmMap {
     /// ACL name matching group addresses.
     pub group_acl: String,
@@ -350,6 +359,7 @@ pub struct IgmpSsmMap {
 
 /// Active multicast source stream declaration for deterministic tree synthesis.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct MulticastActiveSource {
     /// Multicast source IP address.
     pub source: IpAddr,
@@ -366,6 +376,7 @@ pub struct MulticastActiveSource {
 /// Per-interface PIM and IGMP/MLD configuration (stored in `MulticastConfig::interfaces`
 /// so `NeutralInterface` size stays unchanged).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct InterfaceMulticastConfig {
     /// IPv4 PIM operating mode on this interface.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -452,6 +463,7 @@ impl InterfaceMulticastConfig {
 
 /// Layer 2 VLAN IGMP/MLD Snooping configuration (`RFC 4541`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct IgmpSnoopingVlanConfig {
     /// Whether IGMP/MLD snooping is enabled on this VLAN.
     #[serde(default = "default_true")]
@@ -661,6 +673,7 @@ impl PmsiTunnelSpec {
 
 /// Selective PMSI (`S-PMSI`) / Data-MDT switchover policy specification.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SPmsiPolicySpec {
     /// Policy name or identifier.
     pub name: String,
@@ -685,6 +698,7 @@ pub struct SPmsiPolicySpec {
 
 /// Per-VRF BGP MVPN (`RFC 6513`/`6514`) or Draft-Rosen MDT configuration.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct MvpnVrfConfig {
     /// MVPN signaling architecture.
     #[serde(default)]
@@ -725,6 +739,7 @@ impl Default for MvpnVrfConfig {
 
 /// Per-VRF native IPv4/IPv6 multicast configuration.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct VrfMulticastConfig {
     /// Whether IPv4 multicast routing (`ip multicast-routing`) is enabled in this VRF.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -798,6 +813,7 @@ impl VrfMulticastConfig {
 
 /// BGP `SAFI 2` (`address-family ipv4/ipv6 multicast`) neighbor configuration.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct MbgpNeighbor {
     /// BGP peer IP address.
     pub peer_ip: IpAddr,
@@ -823,6 +839,7 @@ pub struct MbgpNeighbor {
 
 /// Device-level BGP `SAFI 2` (`MBGP`) configuration.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct MbgpConfig {
     /// IPv4 prefixes originated into `ipv4 multicast` (`SAFI 2`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -845,6 +862,7 @@ impl MbgpConfig {
 
 /// BGP `SAFI 5` (`address-family ipv4/ipv6 mvpn`) neighbor activation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct MvpnBgpNeighbor {
     /// BGP peer IP address.
     pub peer_ip: IpAddr,
@@ -867,6 +885,7 @@ pub struct MvpnBgpNeighbor {
 
 /// Device-level BGP `SAFI 5` (`MVPN`) address-family configuration.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct MvpnBgpConfig {
     /// Activated `SAFI 5` neighbors.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -886,6 +905,7 @@ impl MvpnBgpConfig {
 
 /// RSVP-TE Point-to-Multipoint (`P2MP`, `RFC 4875`) tunnel configuration.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RsvpP2mpTunnel {
     /// Tunnel name or template name.
     pub name: String,
@@ -916,6 +936,7 @@ pub struct RsvpP2mpTunnel {
 
 /// Per-node Segment Routing Replication Segment (`RFC 9524`) state.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SrReplicationNode {
     /// Incoming Replication-SID MPLS label (for SR-MPLS).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -933,6 +954,7 @@ pub struct SrReplicationNode {
 
 /// Single downstream branch of an SR Tree-SID Replication Segment.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SrReplicationBranch {
     /// Downstream next-hop IP address or router ID.
     pub next_hop: IpAddr,
@@ -949,6 +971,7 @@ pub struct SrReplicationBranch {
 
 /// Segment Routing P2MP (`Tree-SID`, `RFC 9524`) policy definition.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SrTreePolicy {
     /// Numeric Tree-SID policy identifier.
     pub tree_id: u32,
@@ -992,6 +1015,7 @@ pub enum BierUnderlay {
 
 /// Per-sub-domain BIER (`RFC 8279`) router configuration.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct BierSubDomainConfig {
     /// BIER sub-domain ID (`0..=255`).
     pub sub_domain_id: u8,
@@ -1011,6 +1035,7 @@ pub struct BierSubDomainConfig {
 
 /// Device-level MPLS multicast (`mLDP`, `RSVP-TE P2MP`, `Tree-SID`, `BIER`) underlay config.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct MplsMulticastConfig {
     /// Whether Multipoint LDP (`mLDP`, `RFC 6388`) is enabled.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -1051,6 +1076,7 @@ impl MplsMulticastConfig {
 
 /// EVPN Multicast (`RFC 9251` Type-6 `SMET`, Type-7/8 IGMP Synch, `RFC 9572` `OISM`) config.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct EvpnMulticastConfig {
     /// Whether EVPN IGMP snooping proxy (`RFC 9251`) is enabled.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -1088,6 +1114,7 @@ impl EvpnMulticastConfig {
 /// Top-level device multicast configuration, stored behind `Option<Box<MulticastConfig>>`
 /// on [`crate::NeutralConfig`].
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct MulticastConfig {
     /// Per-VRF native multicast, RP, MSDP, and MVPN config (keyed by VRF name, `"default"` for global).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]

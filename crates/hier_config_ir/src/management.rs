@@ -20,6 +20,7 @@ use crate::secret::SecretValue;
 
 /// Vendor-neutral AAA login authentication method list.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AaaLoginMethodList {
     /// Method list name (e.g. `"default"`, `"CONSOLE"`).
     pub list_name: String,
@@ -33,6 +34,7 @@ pub struct AaaLoginMethodList {
 
 /// Vendor-neutral SNMP community access entry.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SnmpCommunity {
     /// Community string (stored in [`SecretValue`] for safe redaction).
     pub community: SecretValue,
@@ -45,6 +47,7 @@ pub struct SnmpCommunity {
 
 /// System identity, domain naming, timezone, and login/MOTD banners.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SystemIdentityConfig {
     /// Primary DNS domain name (`ip domain-name` / `set system domain-name`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -65,6 +68,7 @@ pub struct SystemIdentityConfig {
 
 /// Configured NTP server entry with VRF, source-interface, preference, and key ID.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct NtpServerEntry {
     /// IP address or hostname of the NTP server.
     pub address: String,
@@ -84,6 +88,7 @@ pub struct NtpServerEntry {
 
 /// Configured DNS resolver entry with optional VRF and source-interface.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct DnsServerEntry {
     /// IP address or hostname of the DNS resolver.
     pub address: String,
@@ -97,6 +102,7 @@ pub struct DnsServerEntry {
 
 /// Time (`NTP`) and name-resolution (`DNS`) management configuration.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TimeAndNamingConfig {
     /// Configured NTP servers in priority order.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -141,6 +147,7 @@ impl AaaGroupProtocol {
 
 /// Single AAA server host inside an [`AaaServerGroup`].
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AaaGroupMember {
     /// Server IP address or hostname.
     pub host: String,
@@ -172,6 +179,7 @@ pub struct AaaGroupMember {
 
 /// Named AAA server group (`aaa group server tacacs+|radius <NAME>`).
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AaaServerGroup {
     /// Group name (e.g., `"TAC_SERVERS"`, `"tacacs+"`).
     pub name: String,
@@ -190,6 +198,7 @@ pub struct AaaServerGroup {
 
 /// Generic AAA authorization or accounting method list.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AaaMethodList {
     /// Method list scope/kind (e.g., `"exec"`, `"commands 15"`, `"system"`).
     pub scope: String,
@@ -202,6 +211,7 @@ pub struct AaaMethodList {
 
 /// Local break-glass or administrative user account.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct LocalUser {
     /// Username.
     pub username: String,
@@ -225,6 +235,7 @@ pub struct LocalUser {
 
 /// Consolidated AAA management configuration.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AaaManagementConfig {
     /// Named AAA server groups keyed by group name.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -269,6 +280,7 @@ pub struct AaaManagementConfig {
 
 /// SSH server daemon configuration.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SshServiceConfig {
     /// Whether SSH is enabled.
     #[serde(default = "default_true")]
@@ -320,6 +332,7 @@ const fn default_true() -> bool {
 
 /// VTY or Console terminal access line configuration.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct LineAccessConfig {
     /// Line identifier (e.g., `"vty 0 4"`, `"con 0"`).
     pub name: String,
@@ -384,6 +397,7 @@ impl ManagementApiKind {
 
 /// Programmatic management API listener (`NETCONF`, `RESTCONF`, `gNMI`, `HTTP`, `HTTPS`).
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ManagementApiConfig {
     /// API protocol kind.
     pub kind: ManagementApiKind,
@@ -406,6 +420,7 @@ pub struct ManagementApiConfig {
 
 /// Administrative access services (`SSH`, `VTY`, `console`, programmatic APIs).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AccessServicesConfig {
     /// SSH server configuration.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -432,6 +447,7 @@ pub struct AccessServicesConfig {
 
 /// Remote syslog collector target.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SyslogTarget {
     /// Syslog collector IP address or hostname.
     pub host: String,
@@ -481,6 +497,7 @@ impl SnmpV3SecurityLevel {
 
 /// SNMPv3 view definition (`snmp-server view <NAME> <OID> included|excluded`).
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SnmpV3View {
     /// View name.
     pub name: String,
@@ -493,6 +510,7 @@ pub struct SnmpV3View {
 
 /// SNMPv3 group definition (`snmp-server group <NAME> v3 priv read <V> access <ACL>`).
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SnmpV3Group {
     /// Group name.
     pub name: String,
@@ -511,6 +529,7 @@ pub struct SnmpV3Group {
 
 /// SNMPv3 USM user (`snmp-server user <USER> <GROUP> v3 auth sha <KEY> priv aes 128 <KEY>`).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SnmpV3User {
     /// Username.
     pub username: String,
@@ -538,6 +557,7 @@ pub struct SnmpV3User {
 
 /// SNMP trap / inform destination host.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SnmpTrapHost {
     /// Collector IP address or hostname.
     pub host: String,
@@ -553,6 +573,7 @@ pub struct SnmpTrapHost {
 
 /// Consolidated SNMPv1/v2c/v3 configuration.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SnmpConfig {
     /// SNMPv1/v2c communities.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -621,6 +642,7 @@ impl FlowExportProtocol {
 
 /// Flow exporter configuration (`NetFlow v9`, `IPFIX`, `sFlow`).
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct FlowExporterConfig {
     /// Exporter name.
     pub name: String,
@@ -644,6 +666,7 @@ pub struct FlowExporterConfig {
 
 /// Model-driven streaming telemetry subscription (`gNMI` / `gRPC` dial-out).
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TelemetrySubscription {
     /// Subscription name.
     pub name: String,
@@ -666,6 +689,7 @@ pub struct TelemetrySubscription {
 
 /// Observability configuration (`syslog`, `SNMP`, `NetFlow`/`sFlow`, streaming telemetry).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ObservabilityConfig {
     /// Remote syslog targets.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -695,6 +719,7 @@ pub struct ObservabilityConfig {
 
 /// Named model-driven telemetry sensor group (`telemetry model-driven / sensor-group <NAME>`).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TelemetrySensorGroup {
     /// Sensor group name.
     pub name: String,
@@ -705,6 +730,7 @@ pub struct TelemetrySensorGroup {
 
 /// Named model-driven telemetry destination group (`telemetry model-driven / destination-group <NAME>`).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TelemetryDestinationGroup {
     /// Destination group name.
     pub name: String,
@@ -727,6 +753,7 @@ pub struct TelemetryDestinationGroup {
 
 /// PKI trustpoint or Trust Anchor (TA) profile (`crypto pki trustpoint` / `crypto pki ta-profile`).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PkiTrustpoint {
     /// Trustpoint / TA-profile name.
     pub name: String,
@@ -757,6 +784,7 @@ pub struct PkiTrustpoint {
 
 /// TLS / SSL profile (`management security / ssl profile <NAME>`).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TlsSslProfile {
     /// Profile name.
     pub name: String,
@@ -776,6 +804,7 @@ pub struct TlsSslProfile {
 
 /// PKI trust stores, CA certificates, and TLS/SSL profiles (`Option<Box<PkiConfig>>` on [`ManagementConfig`]).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PkiConfig {
     /// Configured PKI trustpoints / TA profiles / certificate chains.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -790,6 +819,7 @@ pub struct PkiConfig {
 
 /// Control-Plane Policing (`CoPP`) and host-bound traffic protection.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ControlPlanePolicingConfig {
     /// Ingress `CoPP` service-policy name (`control-plane -> service-policy input <NAME>`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -807,6 +837,7 @@ pub struct ControlPlanePolicingConfig {
 
 /// Unified Ring 1b vendor-neutral Management-Plane configuration.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ManagementConfig {
     /// System identity, domain, timezone, and banners.
     #[serde(default)]

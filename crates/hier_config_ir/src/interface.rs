@@ -49,6 +49,7 @@ pub enum SwitchportMode {
 
 /// EVPN Ethernet Segment Identifier (ESI) configuration on an aggregated interface.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct EvpnEsiConfig {
     /// 10-byte Ethernet Segment Identifier (e.g. `"00:11:22:33:44:55:66:77:88:99"` or `"auto-derive"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -60,6 +61,7 @@ pub struct EvpnEsiConfig {
 
 /// Static ARP binding configured on an interface (optionally pinned to an L2 interface).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct StaticArpEntry {
     /// Resolved IP address.
     pub ip: IpAddr,
@@ -73,6 +75,7 @@ pub struct StaticArpEntry {
 
 /// Layer 2 switchport capability sub-struct (`l2`).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SwitchportConfig {
     /// Layer 2 / Layer 3 switchport mode.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -106,6 +109,7 @@ impl SwitchportConfig {
 /// Layer 3 addressing, VRF, uRPF, and ARP capability sub-struct (`l3`).
 #[allow(clippy::struct_excessive_bools)]
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Layer3InterfaceConfig {
     /// VRF membership (`None` denotes the default/global VRF).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -161,6 +165,7 @@ impl Layer3InterfaceConfig {
 
 /// Per-interface ACL and Policy-Based Routing capability sub-struct (`security`).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct InterfaceSecurityConfig {
     /// Inbound IPv4 ACL name applied on this interface.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -193,6 +198,7 @@ impl InterfaceSecurityConfig {
 
 /// Per-interface control-plane protocol bindings (`protocols`).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct InterfaceProtocols {
     /// Optional IS-IS per-interface configuration.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -253,6 +259,7 @@ impl InterfaceProtocols {
 
 /// Compact vendor-neutral network interface definition (`<= 128 B` stack footprint).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct InterfaceConfig {
     /// Canonical interface name (e.g. `GigabitEthernet0/1`, `Ethernet1`, `ge-0/0/0.0`).
     pub name: String,

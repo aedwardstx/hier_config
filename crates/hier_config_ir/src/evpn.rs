@@ -33,6 +33,7 @@ const fn is_default_evpn_origin(origin: &BgpOrigin) -> bool {
 
 /// Vendor-neutral VXLAN VNI mapping configuration (L2 VLAN-to-VNI or L3 VRF-to-VNI).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct VxlanVniConfig {
     /// 24-bit VXLAN Network Identifier (`1..=16_777_215`).
     pub vni: u32,
@@ -109,6 +110,7 @@ impl VxlanVniConfig {
 
 /// EVPN Type-2 (MAC/IP Advertisement) route entry.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct EvpnType2Route {
     /// L2 VNI carrying this MAC/IP binding.
     pub vni: u32,
@@ -130,6 +132,7 @@ pub struct EvpnType2Route {
 
 /// EVPN Type-3 (Inclusive Multicast Ethernet Tag / IMET) route entry for BUM flood lists.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct EvpnType3Route {
     /// L2 VNI for which this VTEP participates in BUM flooding.
     pub vni: u32,
@@ -146,6 +149,7 @@ pub struct EvpnType3Route {
 
 /// EVPN Type-5 (IP Prefix) route entry for symmetric IRB / L3 VNI routing.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct EvpnType5Route {
     /// L3 VNI carrying routed traffic for `vrf`.
     pub vni: u32,
@@ -227,6 +231,7 @@ impl VlanRewrite {
 
 /// Multi-Chassis Link Aggregation (MLAG / Cisco NX-OS vPC) domain configuration.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct MlagDomain {
     /// Domain identifier (e.g. `"MLAG-LEAF"` or `"10"`).
     pub domain_id: String,
@@ -273,6 +278,7 @@ impl FhrpProtocol {
 
 /// First-Hop Redundancy Protocol (VRRP / HSRP / Active-Gateway) group configured on an interface.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct FirstHopRedundancyGroup {
     /// Protocol (`Vrrp`, `Hsrp`, or `ActiveGateway`).
     pub protocol: FhrpProtocol,
@@ -316,6 +322,7 @@ pub enum TunnelMode {
 
 /// GRE / `IPsec` overlay tunnel interface configuration.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TunnelConfig {
     /// Tunnel underlay source IP address.
     #[serde(default, skip_serializing_if = "Option::is_none")]

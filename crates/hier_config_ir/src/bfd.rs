@@ -21,6 +21,7 @@ pub enum BfdProtocolBinding {
 
 /// Vendor-independent BFD liveness detection timer parameters (RFC 5880).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct BfdTimers {
     /// Desired minimum transmit interval in milliseconds (`> 0`).
     pub desired_min_tx_ms: u32,
@@ -85,6 +86,7 @@ impl BfdTimers {
 
 /// Named vendor-independent BFD timer/authentication profile (`bfd-template` / `bfd profile`).
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct BfdProfile {
     /// Profile or template name.
     pub name: String,
@@ -98,6 +100,7 @@ pub struct BfdProfile {
 
 /// Per-interface or per-protocol-interface BFD configuration.
 #[derive(Debug, Clone, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct InterfaceBfdConfig {
     /// Whether BFD liveness detection is enabled on this interface/protocol binding.
     #[serde(default)]

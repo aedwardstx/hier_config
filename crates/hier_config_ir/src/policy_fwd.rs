@@ -14,6 +14,7 @@ use std::net::{IpAddr, Ipv4Addr};
 /// point-in-time resolution table on `NetworkSnapshot`, and optional references
 /// to nested [`NetworkObjectGroup`] names.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct NetworkObjectGroup {
     /// Canonical object-group name.
     pub name: String,
@@ -60,6 +61,7 @@ impl NetworkObjectGroup {
 
 /// Single protocol/port/ICMP match entry inside a [`ServiceObjectGroup`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ServiceObjectEntry {
     /// IP protocol selector (`tcp`, `udp`, `icmp`, `ip`, etc.).
     #[serde(default)]
@@ -95,6 +97,7 @@ impl Default for ServiceObjectEntry {
 /// Holds protocol/port/ICMP match entries and optional references to nested
 /// [`ServiceObjectGroup`] names.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ServiceObjectGroup {
     /// Canonical object-group name.
     pub name: String,
@@ -139,6 +142,7 @@ pub enum NatKind {
 
 /// Named IPv4 NAT address pool (`ip nat pool <name> <start> <end> ...`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct NatPool {
     /// Pool name.
     pub name: String,
@@ -152,6 +156,7 @@ pub struct NatPool {
 
 /// Vendor-neutral IPv4/IPv6/NAT64/NAT66 NAT and L4 port-forwarding rule.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct NatRule {
     /// Logical rule identifier (explicit or synthesized).
     pub name: String,
@@ -262,6 +267,7 @@ impl NatRule {
 
 /// Single ordered rule inside a [`PbrPolicy`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PbrEntry {
     /// Optional sequence number (e.g. Cisco route-map sequence).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -282,6 +288,7 @@ pub struct PbrEntry {
 
 /// Named Policy-Based Routing (PBR) policy applied on interface ingress.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PbrPolicy {
     /// Canonical PBR policy name (e.g. route-map name).
     pub name: String,

@@ -10,6 +10,7 @@ use std::net::IpAddr;
 /// bridge pairing an ingress and egress interface on an inline NFV appliance
 /// (e.g. transparent vFW, IPS, or WAN optimizer) without Layer 3 IP addresses.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TransparentBridgeChain {
     /// Canonical chain or virtual-wire name.
     pub name: String,
@@ -97,6 +98,7 @@ pub enum SdWanTopologyMode {
 #[derive(
     Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
 )]
+#[serde(deny_unknown_fields)]
 pub struct LinkSlaMetrics {
     /// Observed one-way or RTT latency in milliseconds.
     pub latency_ms: u32,
@@ -119,6 +121,7 @@ impl LinkSlaMetrics {
 
 /// Named SD-WAN Service Level Agreement (SLA) threshold class.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SdWanSlaClass {
     /// SLA class name (e.g. `"voice"`, `"business-critical"`).
     pub name: String,
@@ -157,6 +160,7 @@ impl SdWanSlaClass {
 /// Application-aware SD-WAN path selection policy matching traffic by DSCP and/or
 /// destination prefix and steering it across preferred or backup transport colors.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SdWanPathPolicy {
     /// Policy name.
     pub name: String,
@@ -226,6 +230,7 @@ impl SdWanPathPolicy {
 
 /// Per-device SD-WAN overlay and application-aware routing configuration.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SdWanOverlayConfig {
     /// Numeric SD-WAN site identifier.
     pub site_id: u32,

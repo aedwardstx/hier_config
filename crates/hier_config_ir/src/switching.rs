@@ -9,6 +9,7 @@ use std::collections::BTreeMap;
 
 /// Device-level Layer 2 switching configuration (VLANs, STP, MLAG/vPC, transparent bridges).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SwitchingConfig {
     /// Defined VLANs keyed by VLAN ID.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]

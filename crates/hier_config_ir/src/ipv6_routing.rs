@@ -37,6 +37,7 @@ const fn is_default_ospfv3_af(af: &Ospfv3AddressFamily) -> bool {
 
 /// Vendor-neutral `OSPFv3` (RFC 5340 / RFC 5838) routing process configuration.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Ospfv3Process {
     /// Process identifier (e.g. `"1"` on IOS/EOS/NX-OS, `"default"` on Junos).
     pub process_id: String,
@@ -99,6 +100,7 @@ impl Ospfv3Process {
 
 /// Per-interface `OSPFv3` configuration attached to [`crate::NeutralInterface`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Ospfv3InterfaceConfig {
     /// `OSPFv3` process identifier (e.g. `"1"` or `"default"`).
     pub process_id: String,
@@ -130,6 +132,7 @@ impl Ospfv3InterfaceConfig {
 /// IPv6 unicast address families remain symmetric across vendors and dataplane evaluation.
 #[allow(clippy::struct_excessive_bools)]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct BgpIpv6Neighbor {
     /// Peer IPv6 address (global unicast or `fe80::` link-local).
     pub peer_ip: Ipv6Addr,
@@ -254,6 +257,7 @@ impl BgpIpv6Neighbor {
 
 /// MP-BGP `address-family ipv6 unicast` configuration attached to [`crate::BgpProcess`].
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct BgpIpv6UnicastConfig {
     /// Explicitly advertised IPv6 `network` prefixes.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

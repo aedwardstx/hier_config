@@ -2154,6 +2154,7 @@ fn json_schema_v1_artifact_matches_rust_definition_byte_for_byte() {
 }
 
 #[test]
+#[allow(clippy::too_many_lines, clippy::cognitive_complexity)]
 fn wave_a_tristate_merge_and_identity_keyed_protocols_and_keyed_semantic_diff() {
     use hier_config_ir::{
         BgpNeighbor, BgpProcess, FhrpProtocol, FirstHopRedundancyGroup, InterfaceServicesConfig,
@@ -2379,6 +2380,7 @@ fn wave_b_cohesion_fhrp_auth_redaction_and_ipv4_ipv6_symmetry() {
 }
 
 #[test]
+#[allow(clippy::items_after_statements)]
 fn wave_c_fluent_builders_and_deep_json_schema_refs() {
     use hier_config_ir::{BgpNeighbor, BgpProcess, DeviceRole, InterfaceConfig};
 
@@ -2449,4 +2451,162 @@ fn wave_c_fluent_builders_and_deep_json_schema_refs() {
         }
     }
     check_refs(&schema, defs);
+}
+
+#[test]
+fn milestone_a_deny_unknown_fields_rejects_typos_and_preserves_custom() {
+    let bad_json = r#"{"interfaces": {"Ethernet1": {"name": "Ethernet1", "mtuu": 9000}}}"#;
+    let err = serde_json::from_str::<NeutralConfig>(bad_json)
+        .expect_err("unknown field 'mtuu' must be rejected");
+    let msg = err.to_string();
+    assert!(
+        msg.contains("mtuu"),
+        "error message should name unknown field 'mtuu', got: {msg}"
+    );
+
+    // Top-level unknown field also rejected.
+    let bad_top = r#"{"unknown_domain": {}}"#;
+    assert!(serde_json::from_str::<NeutralConfig>(bad_top).is_err());
+
+    // Arbitrary user keys inside `custom` remain open.
+    let ok_custom = r#"{"custom": {"site_code": "iad1", "nested": {"tier": 1}}}"#;
+    let parsed: NeutralConfig =
+        serde_json::from_str(ok_custom).expect("custom map must allow arbitrary keys");
+    assert_eq!(
+        parsed.custom.as_ref().expect("custom")["site_code"],
+        serde_json::json!("iad1")
+    );
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn milestone_a_semantic_validate_detects_invariants() {
+    use hier_config_ir::{
+        AclAction, AclLine, BgpNeighbor, BgpProcess, DiagnosticSeverity, InterfaceConfig,
+        IpAccessList, NeutralVlan, OspfArea, OspfProcess, QosClassMap, QosClassMatchClause,
+        QosMatchCriterion, SwitchportMode,
+    };
+
+    // Valid baseline produces zero diagnostics.
+    let valid = NeutralConfig::new()
+        .with_hostname("leaf-valid")
+        .with_vlan(NeutralVlan::new(100))
+        .with_interface(
+            InterfaceConfig::new("Ethernet1").with_ipv4_address("10.0.0.1/31".parse().expect("v4")),
+        );
+    assert!(
+        valid.validate().is_empty(),
+        "valid config should have no diagnostics: {:?}",
+        valid.validate()
+    );
+
+    // Construct a config violating every Milestone A invariant.
+    let mut cfg = NeutralConfig::new();
+
+    // 1. Out-of-range VLANs (0 and 4095)
+    cfg.switching_mut().vlans.insert(0, NeutralVlan::new(0));
+    cfg.switching_mut()
+        .vlans
+        .insert(4095, NeutralVlan::new(4095));
+
+    // 2. Out-of-range DSCP (64) in ACL & QoS class-map
+    let mut acl = IpAccessList {
+        name: "BAD_ACL".to_string(),
+        lines: Vec::new(),
+    };
+    let mut line = AclLine::new(AclAction::Permit);
+    line.dscps.push(64);
+    acl.lines.push(line);
+    cfg.security_mut()
+        .ipv4_acls
+        .insert("BAD_ACL".to_string(), acl);
+
+    let mut qmap = QosClassMap::new("BAD_QOS", hier_config_ir::QosClassMatchMode::MatchAll);
+    qmap.clauses
+        .push(QosClassMatchClause::positive(QosMatchCriterion::Dscp(
+            vec![64],
+        )));
+    cfg.services_mut()
+        .qos_class_maps
+        .insert("BAD_QOS".to_string(), qmap);
+
+    // 3. SwitchportMode::Access + l3.ipv4_addresses on same interface + self bundle_id
+    let mut eth1 = InterfaceConfig::new("Ethernet1");
+    eth1.l2_mut().mode = Some(SwitchportMode::Access);
+    eth1.l2_mut().access_vlan = Some(0);
+    eth1.l3_mut()
+        .ipv4_addresses
+        .push("10.1.0.1/24".parse().expect("v4"));
+    eth1.bundle_id = Some(Box::new("Ethernet1".to_string()));
+    cfg.interfaces.insert("Ethernet1".to_string(), eth1);
+
+    // 4. Overlapping subnet in default VRF + missing bundle_id
+    let mut eth2 = InterfaceConfig::new("Ethernet2");
+    eth2.l3_mut()
+        .ipv4_addresses
+        .push("10.1.0.2/24".parse().expect("v4"));
+    eth2.bundle_id = Some(Box::new("Port-Channel99".to_string()));
+    cfg.interfaces.insert("Ethernet2".to_string(), eth2);
+
+    // 5. Circular unnumbered_donor (Ethernet3 <-> Ethernet4)
+    let mut eth3 = InterfaceConfig::new("Ethernet3");
+    eth3.l3_mut().unnumbered_donor = Some("Ethernet4".to_string());
+    cfg.interfaces.insert("Ethernet3".to_string(), eth3);
+    let mut eth4 = InterfaceConfig::new("Ethernet4");
+    eth4.l3_mut().unnumbered_donor = Some("Ethernet3".to_string());
+    cfg.interfaces.insert("Ethernet4".to_string(), eth4);
+
+    // 6. BgpNeighbor with remote_as == 0 / None and no peer_group supplying remote_as
+    let mut bgp = BgpProcess::new(65001);
+    let mut nbr = BgpNeighbor::new(IpAddr::V4(Ipv4Addr::new(10, 2, 0, 1)));
+    nbr.remote_as = Some(0);
+    bgp.neighbors.insert(nbr.peer_ip, nbr);
+    cfg.routing.bgp_processes.push(bgp);
+
+    // 7. OspfArea conflicting stub + nssa
+    let mut ospf = OspfProcess::new("1");
+    let area = OspfArea {
+        id: 10,
+        stub: true,
+        nssa: true,
+    };
+    ospf.areas.insert(10, area);
+    cfg.routing.ospf_processes.push(ospf);
+
+    // 8. Undefined structure reference
+    let mut eth5 = InterfaceConfig::new("Ethernet5");
+    eth5.security_mut().ingress_ipv4_acl = Some("MISSING_ACL".to_string());
+    cfg.interfaces.insert("Ethernet5".to_string(), eth5);
+
+    let diags = cfg.validate();
+    let codes: Vec<&str> = diags.iter().map(|d| d.code).collect();
+    for expected in [
+        "invalid_vlan_id",
+        "invalid_dscp",
+        "l2_l3_conflict",
+        "self_bundle_id",
+        "missing_bundle_id",
+        "overlapping_subnet",
+        "circular_unnumbered_donor",
+        "bgp_neighbor_missing_remote_as",
+        "ospf_area_stub_nssa_conflict",
+        "undefined_reference",
+    ] {
+        assert!(
+            codes.contains(&expected),
+            "expected diagnostic code '{expected}', got: {codes:?}"
+        );
+    }
+    assert!(
+        diags
+            .iter()
+            .any(|d| d.severity == DiagnosticSeverity::Error)
+    );
+    assert!(
+        diags
+            .iter()
+            .any(|d| d.severity == DiagnosticSeverity::Warning)
+    );
+    // Deterministic ordering across repeated calls.
+    assert_eq!(diags, cfg.validate());
 }

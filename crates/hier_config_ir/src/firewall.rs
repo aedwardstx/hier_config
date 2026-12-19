@@ -17,6 +17,7 @@ const fn default_permit() -> AclAction {
 
 /// Named security zone grouping one or more interfaces with a shared trust boundary.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SecurityZone {
     /// Canonical security zone name (e.g. `trust`, `untrust`, `dmz`).
     pub name: String,
@@ -60,6 +61,7 @@ impl SecurityZone {
 /// for that dimension.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[expect(clippy::struct_excessive_bools)]
+#[serde(deny_unknown_fields)]
 pub struct ZonePolicyRule {
     /// Policy rule identifier or name.
     pub name: String,
@@ -281,6 +283,7 @@ impl ZonePolicyRule {
 /// Named group of firewall application/service identifiers (e.g. PAN-OS
 /// `application-group`, `FortiOS` `firewall service group` / `application-list`).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ApplicationGroup {
     /// Canonical application group name.
     pub name: String,
@@ -333,6 +336,7 @@ pub enum WebfilterUrlAction {
 
 /// Single L7 URL filter rule inside a [`WebfilterProfile`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct WebfilterUrlEntry {
     /// URL or hostname pattern (e.g. `*.bad.example.com`, `example.com/admin`).
     pub url: String,
@@ -420,6 +424,7 @@ fn wildcard_match(pattern: &str, text: &str) -> bool {
 /// Named L7 webfilter / URL-filter profile (e.g. `FortiOS` `config webfilter profile`
 /// linked to `config webfilter urlfilter`).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct WebfilterProfile {
     /// Canonical profile name (e.g. `"corporate-web"`).
     pub name: String,
@@ -461,6 +466,7 @@ impl WebfilterProfile {
 
 /// Device-level stateful firewall session tracking configuration.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct FirewallSessionConfig {
     /// Whether stateful firewall session creation is enabled on this device.
     #[serde(default = "default_true")]
@@ -494,6 +500,7 @@ impl FirewallSessionConfig {
 /// Cisco IOS / IOS-XE Context-Based Access Control (`ip inspect name <NAME> <proto>`)
 /// stateful inspection rule-set (#1296).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CbacInspectGroup {
     /// Canonical inspection rule-set name (`ip inspect name <name> <proto>`).
     pub name: String,
@@ -542,6 +549,7 @@ impl CbacInspectGroup {
 /// respective dimension. Interface patterns support exact names and Junos `*` / `?`
 /// glob wildcards (e.g. `ge-0/0/*`, `xe-*`).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct FilterInterfaceMatch {
     /// Exact interface names or glob patterns (`from interface <name-or-pattern>`).
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
@@ -699,6 +707,7 @@ impl FilterInterfaceMatch {
 /// Device-scoped Junos interface-group memberships and per-filter-line
 /// `from interface` / `from interface-group` selectors (#6186).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct InterfaceFilterContext {
     /// Configured `family inet/inet6 filter group <id>` memberships keyed by interface name.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]

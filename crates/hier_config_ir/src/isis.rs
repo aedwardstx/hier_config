@@ -129,6 +129,7 @@ impl IsisNetworkType {
 /// - `system_id`: 6 bytes formatted as `xxxx.xxxx.xxxx` (e.g. `1921.6800.1001`)
 /// - `nsel`: 1 byte selector, typically `00`
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct IsisNetAddress {
     /// Canonical dotted ISO NET string (e.g. `49.0001.1921.6800.1001.00`).
     pub raw: String,
@@ -214,6 +215,7 @@ fn format_area_hex(area_hex: &str) -> String {
 #[derive(
     Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
 )]
+#[serde(deny_unknown_fields)]
 pub struct SrPrefixSid {
     /// Optional Flex-Algo / SR algorithm ID (`None` = default SPF algorithm 0, `Some(1)` = Strict-SPF, `Some(128..=255)` = Flex-Algo).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -239,6 +241,7 @@ pub struct SrPrefixSid {
 
 /// IS-IS Flexible Algorithm (`flex-algo <128..=255>`) definition (#10136).
 #[derive(Debug, Clone, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct IsisFlexAlgo {
     /// Flex-Algo numeric identifier (`128..=255`).
     pub id: u8,
@@ -265,6 +268,7 @@ pub struct IsisFlexAlgo {
 /// Vendor-neutral IS-IS per-interface configuration attached to [`crate::NeutralInterface`].
 #[allow(clippy::struct_excessive_bools)]
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct IsisInterfaceConfig {
     /// IS-IS process tag this interface belongs to (`None` or `Some("")` for unnamed default process).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -472,6 +476,7 @@ pub enum IsisRedistributeProtocol {
 
 /// Structured IS-IS route redistribution rule.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct IsisRedistributeRule {
     /// Source protocol to redistribute into IS-IS.
     pub protocol: IsisRedistributeProtocol,
@@ -494,6 +499,7 @@ pub struct IsisRedistributeRule {
 
 /// IS-IS Level-2-to-Level-1 route leaking policy (RFC 5302 / RFC 2966).
 #[derive(Debug, Clone, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct IsisL2ToL1LeakPolicy {
     /// Optional route-policy (`route-map`) filtering/mutating leaked L2 routes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -511,6 +517,7 @@ pub struct IsisL2ToL1LeakPolicy {
 
 /// IS-IS route summarization entry (`summary-address` / `summary-prefix`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct IsisSummaryAddress {
     /// Aggregate prefix to advertise when at least one contributing route exists.
     pub prefix: IpPrefix,
@@ -522,6 +529,7 @@ pub struct IsisSummaryAddress {
 /// Vendor-neutral IS-IS routing process configuration.
 #[allow(clippy::struct_excessive_bools)]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct IsisProcess {
     /// Process tag (e.g. `""` for unnamed IOS `router isis`, `"CORE"` for named IOS/EOS, `"default"` for Junos).
     pub tag: String,

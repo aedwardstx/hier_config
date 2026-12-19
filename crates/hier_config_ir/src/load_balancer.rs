@@ -49,6 +49,7 @@ impl LbAlgorithm {
 
 /// Single backend server member inside a [`LoadBalancerPool`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PoolMember {
     /// Backend server IP address (IPv4 or IPv6).
     pub address: IpAddr,
@@ -102,6 +103,7 @@ impl PoolMember {
 
 /// Named backend server pool referenced by one or more [`VirtualServer`]s.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct LoadBalancerPool {
     /// Canonical pool / service-group / backend name.
     pub name: String,
@@ -146,6 +148,7 @@ pub enum SnatMode {
 
 /// Vendor-neutral load-balancer virtual server (VIP) definition.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct VirtualServer {
     /// Canonical virtual-server / frontend name.
     pub name: String,

@@ -342,6 +342,7 @@ impl std::error::Error for PortRangeError {}
 
 /// Inclusive L4 port range (`start..=end`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PortRange {
     start: u16,
     end: u16,
@@ -514,6 +515,7 @@ impl FromStr for IpProtocol {
 #[derive(
     Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
 )]
+#[serde(deny_unknown_fields)]
 pub struct TcpFlags {
     /// Bits that are checked against `value`.
     pub mask: u8,
@@ -568,6 +570,7 @@ impl TcpFlags {
 
 /// Inclusive IPv4 TTL / IPv6 Hop-Limit match condition (`start..=end`, optionally negated) (#8232).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TtlMatch {
     /// Inclusive lower TTL / hop-limit bound (`0..=255`).
     pub start: u8,

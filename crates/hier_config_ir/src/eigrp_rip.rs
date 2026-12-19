@@ -60,6 +60,7 @@ const fn is_zero_u8(v: &u8) -> bool {
 ///
 /// Defaults to Cisco/RFC 7868 standard weights (`k1 = 1, k2 = 0, k3 = 1, k4 = 0, k5 = 0, k6 = 0`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct EigrpKValues {
     /// Bandwidth weight (default `1`).
     pub k1: u8,
@@ -125,6 +126,7 @@ impl EigrpKValues {
 
 /// Single `network <prefix>` statement in an [`EigrpProcess`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct EigrpNetwork {
     /// IPv4 network prefix matched against interface addresses.
     pub prefix: Ipv4Prefix,
@@ -140,6 +142,7 @@ impl EigrpNetwork {
 
 /// Per-interface EIGRP and link metric configuration attached to [`crate::NeutralInterface`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct EigrpInterfaceConfig {
     /// Optional explicit EIGRP autonomous system number binding on this interface.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -177,6 +180,7 @@ pub const DEFAULT_EIGRP_MTU: u16 = 1500;
 
 /// EIGRP 5-tuple seed metric (`default-metric <bw> <delay> <rel> <load> <mtu>`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct EigrpSeedMetric {
     /// Seed bandwidth in kbps.
     pub bandwidth_kbps: u32,
@@ -204,6 +208,7 @@ impl Default for EigrpSeedMetric {
 
 /// Per-source-AS EIGRP redistribution configuration (`redistribute eigrp <asn> [metric ...] [route-map <rm>]`).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct EigrpRedistributeEntry {
     /// Optional explicit seed metric; falls back to process `default_metric` or RFC 7868 default.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -216,6 +221,7 @@ pub struct EigrpRedistributeEntry {
 /// Vendor-neutral EIGRP routing process configuration (`router eigrp <asn>`).
 #[allow(clippy::struct_excessive_bools)]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct EigrpProcess {
     /// VRF owning this EIGRP process (defaults to [`DEFAULT_VRF`]).
     #[serde(default = "default_vrf_name")]
@@ -360,6 +366,7 @@ impl EigrpProcess {
 
 /// Vendor-neutral RIP routing process configuration (`router rip`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RipProcess {
     /// VRF owning this RIP process (defaults to [`DEFAULT_VRF`]).
     #[serde(default = "default_vrf_name")]

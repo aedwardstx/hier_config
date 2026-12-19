@@ -22,6 +22,7 @@ use std::sync::{Arc, OnceLock};
 
 /// Cohesive device-level routing protocol domain (`routing: Box<RoutingConfig>`).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RoutingConfig {
     /// Configured static routes across VRFs.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -121,6 +122,7 @@ impl RoutingConfig {
 /// Shared across identical spines/leaves via `FleetPolicyStore` so fleet-wide
 /// policy definitions are allocated once in memory.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PolicyCatalog {
     /// Configured prefix lists keyed by name.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -214,6 +216,7 @@ pub fn format_ospf_area_dotted(area: u32) -> String {
 
 /// Single `network <prefix> area <area>` statement in an [`OspfProcess`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct OspfNetwork {
     /// IPv4 network prefix matched against interface addresses.
     pub prefix: Ipv4Prefix,
@@ -223,6 +226,7 @@ pub struct OspfNetwork {
 
 /// Vendor-neutral OSPF area metadata.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct OspfArea {
     /// OSPF area identifier (`0` = backbone `0.0.0.0`).
     pub id: u32,
@@ -276,6 +280,7 @@ pub enum RouteSourceProtocol {
 
 /// Route-map `match metric [external] <target> [+- <deviation>]` predicate (#2070).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RouteMetricMatch {
     /// Target metric value (`<val>`).
     pub target: u32,
@@ -323,6 +328,7 @@ impl RouteMetricMatch {
 /// Vendor-neutral OSPF routing process configuration.
 #[allow(clippy::struct_excessive_bools)]
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct OspfProcess {
     /// Process identifier (e.g. `"1"` on IOS/EOS, `"default"` on Junos).
     pub process_id: String,
@@ -455,6 +461,7 @@ pub const fn is_private_as(asn: u32) -> bool {
 
 /// Dynamic BGP peer listen range (`bgp listen range <prefix> peer-group <name>`).
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct BgpDynamicPeerRange {
     /// Prefix of remote peer IPs allowed to establish dynamic sessions.
     pub listen_range: IpPrefix,
@@ -491,6 +498,7 @@ pub enum TrackKind {
 
 /// Track object used to gate tracked static routes or conditional features.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TrackObject {
     /// Numeric track identifier (`track <id> ...`).
     pub id: u32,
@@ -516,6 +524,7 @@ impl TrackObject {
 /// Cisco IOS conditional BGP advertisement
 /// (`neighbor <ip> advertise-map <AM> exist-map|non-exist-map <EM>`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct BgpConditionalAdvertisement {
     /// Route-map selecting prefixes subject to conditional advertisement.
     pub advertise_map: String,
@@ -529,6 +538,7 @@ pub struct BgpConditionalAdvertisement {
 /// Cisco IOS BGP conditional route injection
 /// (`bgp inject-map <IM> exist-map <EM> [copy-attributes]`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct BgpConditionalInjection {
     /// Route-map selecting more-specific prefixes to originate.
     pub inject_map: String,
@@ -739,6 +749,7 @@ define_bgp_peer_struct!(
 
 /// BGP per-peer received-prefix limit (`maximum-prefix` / Junos `prefix-limit`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct BgpMaximumPrefix {
     /// Maximum number of prefixes accepted from the peer.
     pub limit: u32,
@@ -768,6 +779,7 @@ impl BgpMaximumPrefix {
 
 /// BGP `AGGREGATOR` path attribute (`as-path aggregator <asn> <router_id>`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct BgpAggregator {
     /// Autonomous system number that formed the aggregate.
     pub asn: u32,
@@ -789,6 +801,7 @@ pub enum MetricOp {
 
 /// Named route-existence condition (`policy-options condition <name> if-route-exists ...`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RouteExistenceCondition {
     /// Condition name.
     pub name: String,
@@ -801,6 +814,7 @@ pub struct RouteExistenceCondition {
 
 /// BGP aggregate route entry (`aggregate-address <prefix> [summary-only]`).
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct BgpAggregate {
     /// Canonical aggregate prefix.
     pub prefix: IpPrefix,
@@ -930,6 +944,7 @@ impl BgpNeighbor {
 
 /// Unnumbered / RFC 5549 interface-scoped BGP neighbor (`neighbor interface <if> peer-group <pg>`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct BgpInterfaceNeighbor {
     /// Local routed interface name on which BGP unnumbered peering runs.
     pub interface: String,
@@ -950,6 +965,7 @@ pub struct BgpInterfaceNeighbor {
 /// Vendor-neutral BGP routing process configuration.
 #[allow(clippy::struct_excessive_bools)]
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct BgpProcess {
     /// Local autonomous system number.
     pub local_as: u32,
@@ -1179,6 +1195,7 @@ impl BgpProcess {
 
 /// Single entry inside a [`CommunityList`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CommunityListEntry {
     /// Permit or deny action.
     pub action: AclAction,
@@ -1189,6 +1206,7 @@ pub struct CommunityListEntry {
 
 /// Named BGP community list used by [`RoutePolicy`].
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CommunityList {
     /// Community-list name.
     pub name: String,
@@ -1412,6 +1430,7 @@ fn split_expanded_community_terms(raw_terms: &[String]) -> Vec<String> {
 
 /// Single entry inside an [`AsPathAccessList`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AsPathAccessListEntry {
     /// Permit or deny action.
     pub action: AclAction,
@@ -1421,6 +1440,7 @@ pub struct AsPathAccessListEntry {
 
 /// Named BGP AS-path access list used by [`RoutePolicy`].
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AsPathAccessList {
     /// AS-path access-list name.
     pub name: String,

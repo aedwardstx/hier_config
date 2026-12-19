@@ -80,7 +80,7 @@
         "path_policies": [
           {
             "name": "v6-policy",
-            "match_dst_prefixes": ["2001:db8:89::/64"],
+            "match_dst_prefix": "2001:db8:89::/64",
             "sla_class": "strict-sla",
             "preferred_colors": ["mpls"],
             "backup_colors": ["biz-internet"]

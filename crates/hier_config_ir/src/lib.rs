@@ -45,6 +45,7 @@ pub mod stp;
 pub mod structure_graph;
 pub mod switching;
 pub mod system;
+pub mod validate;
 pub mod vendor_ext;
 pub mod vlan_set;
 pub mod vrf_leak;
@@ -191,6 +192,7 @@ pub use stp::{
 pub use structure_graph::StructureGraph;
 pub use switching::SwitchingConfig;
 pub use system::SystemIdentity;
+pub use validate::{DiagnosticSeverity, IrDiagnostic};
 pub use vendor_ext::{
     FabricRedundancyMode, PlatformExtensionData, TelemetryAgentPosture, VendorExtDisposition,
     VendorExtRow, VendorExtension, VtpMode,

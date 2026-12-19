@@ -106,6 +106,7 @@ pub enum OspfExternalMetricType {
 
 /// OSPF `default-information originate` configuration.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct OspfDefaultOriginate {
     /// Originate `0.0.0.0/0` unconditionally (`default-information originate always`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -135,6 +136,7 @@ pub enum OspfRedistributeSource {
 
 /// Per-source OSPF redistribution policy (`redistribute <src> [metric <m>] [metric-type 1|2] [route-map <rm>]`).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct OspfRedistributePolicy {
     /// Whether redistribution for this source is enabled.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -166,6 +168,7 @@ pub fn is_loopback_interface_name(iface_name: &str) -> bool {
 
 /// `OSPFv2` virtual-link configuration (`area <transit-area> virtual-link <peer-rid>`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct OspfVirtualLink {
     /// Non-backbone transit area traversed by the virtual link.
     pub transit_area: OspfArea,
@@ -175,6 +178,7 @@ pub struct OspfVirtualLink {
 
 /// OSPF ABR Type-3 summary range (`area <area> range <prefix> <mask> [not-advertise]`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct OspfAreaRange {
     /// Source OSPF area whose intra-area routes are summarized or suppressed.
     pub area_id: u32,
@@ -209,6 +213,7 @@ impl OspfAreaRange {
 
 /// Advanced OSPF configuration extending [`crate::routing::OspfProcess`].
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct OspfAdvancedConfig {
     /// Per-area OSPF area type overrides (`Stub`, `TotallyStubby`, `Nssa`, `TotallyNssa`).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -511,6 +516,7 @@ pub fn infer_ospf_router_id(model: &NeutralConfig, ospf: &OspfProcess) -> Option
 
 /// Per-VRF BGP Route-Target leaking policy (`import`/`export` RTs + optional route-maps).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct VrfLeakConfig {
     /// Canonical VRF name.
     pub vrf: String,
@@ -530,6 +536,7 @@ pub struct VrfLeakConfig {
 
 /// Vendor-neutral RIB-group definition for cross-VRF route installation.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RibGroup {
     /// Rib-group name.
     pub name: String,
@@ -589,6 +596,7 @@ pub enum VrfLeakMechanism {
 
 /// Provenance record for a route leaked from `source_vrf` into `target_vrf`.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CrossVrfRouteProvenance {
     /// VRF where the route originated.
     pub source_vrf: String,

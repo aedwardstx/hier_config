@@ -23,6 +23,7 @@ pub enum NacPortControl {
 /// Per-switchport Network Access Control (802.1X / MAB) policy.
 #[allow(clippy::struct_excessive_bools)]
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SwitchportNacPolicy {
     /// Whether IEEE 802.1X PAE authenticator is enabled on this port.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -123,6 +124,7 @@ impl SwitchportNacPolicy {
 
 /// Named AAA authorization user role (e.g. HP `ProCurve` `aaa authorization user-role name <name>`).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct NacUserRole {
     /// Canonical user-role name.
     pub name: String,
