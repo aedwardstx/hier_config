@@ -1,0 +1,350 @@
+//! `SnapshotRegistry`, TTL-evicted ephemeral `StagedNetwork` sessions,
+//! monotonic `revision: u64` tagging, and `ModelEvent` broadcast channel.
+
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, RwLock};
+use std::time::{Duration, Instant};
+
+use hier_config_questions::StagedNetwork;
+use serde::{Deserialize, Serialize};
+use tokio::sync::broadcast;
+use utoipa::ToSchema;
+
+use crate::auth::AuthConfig;
+use crate::datasets::{
+    DatasetCatalogEntry, LoadedDataset, discover_examples, discover_scenarios, load_example_dir,
+    load_scenario_by_stem,
+};
+use crate::error::ServerError;
+
+/// Default TTL for ephemeral in-memory `StagedNetwork` sessions (30 minutes).
+pub const DEFAULT_STAGE_TTL: Duration = Duration::from_mins(30);
+
+/// Lightweight model-change notification broadcast over SSE (`GET /api/v1/snapshots/{id}/events`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(tag = "event", rename_all = "snake_case")]
+pub enum ModelEvent {
+    /// A snapshot or dataset was loaded or reloaded.
+    SnapshotReloaded {
+        /// Snapshot identifier.
+        snapshot_id: String,
+        /// Monotonic server revision.
+        revision: u64,
+    },
+    /// Operational facts were updated for one or more devices.
+    FactsUpdated {
+        /// Snapshot identifier.
+        snapshot_id: String,
+        /// Affected device hostnames.
+        devices: Vec<String>,
+        /// Monotonic server revision.
+        revision: u64,
+    },
+    /// An ephemeral what-if stage session was created or removed.
+    StageUpdated {
+        /// Snapshot identifier.
+        snapshot_id: String,
+        /// Stage session identifier.
+        stage_id: String,
+        /// Monotonic server revision.
+        revision: u64,
+    },
+}
+
+/// Ephemeral in-memory `StagedNetwork` what-if session with TTL eviction.
+#[derive(Debug, Clone)]
+pub struct StageSession {
+    /// Unique stage identifier.
+    pub id: String,
+    /// Parent snapshot identifier.
+    pub snapshot_id: String,
+    /// Live Copy-on-Write staged overlay.
+    pub staged: Arc<StagedNetwork>,
+    /// Devices modified in this stage.
+    pub scope_nodes: Vec<String>,
+    /// Expiration timestamp for automatic TTL eviction.
+    pub expires_at: Instant,
+}
+
+/// Thread-safe registry of loaded [`LoadedDataset`]s, discoverable catalog roots,
+/// and ephemeral TTL-evicted [`StageSession`]s.
+#[derive(Debug)]
+pub struct SnapshotRegistry {
+    snapshots: RwLock<BTreeMap<String, Arc<LoadedDataset>>>,
+    stages: RwLock<BTreeMap<String, StageSession>>,
+    examples_dir: Option<PathBuf>,
+    scenarios_dir: Option<PathBuf>,
+    stage_ttl: Duration,
+    revision: AtomicU64,
+    stage_seq: AtomicU64,
+    events: broadcast::Sender<ModelEvent>,
+}
+
+impl Default for SnapshotRegistry {
+    fn default() -> Self {
+        Self::new(None, None)
+    }
+}
+
+impl SnapshotRegistry {
+    /// Creates a new [`SnapshotRegistry`] with optional `examples/` and `scenarios/` roots.
+    pub fn new(examples_dir: Option<PathBuf>, scenarios_dir: Option<PathBuf>) -> Self {
+        let (events, _) = broadcast::channel(128);
+        Self {
+            snapshots: RwLock::new(BTreeMap::new()),
+            stages: RwLock::new(BTreeMap::new()),
+            examples_dir,
+            scenarios_dir,
+            stage_ttl: DEFAULT_STAGE_TTL,
+            revision: AtomicU64::new(1),
+            stage_seq: AtomicU64::new(1),
+            events,
+        }
+    }
+
+    /// Configures a custom TTL for ephemeral `StagedNetwork` sessions.
+    #[must_use]
+    pub const fn with_stage_ttl(mut self, ttl: Duration) -> Self {
+        self.stage_ttl = ttl;
+        self
+    }
+
+    /// Returns the current monotonic revision counter.
+    pub fn revision(&self) -> u64 {
+        self.revision.load(Ordering::SeqCst)
+    }
+
+    fn bump_revision(&self) -> u64 {
+        self.revision.fetch_add(1, Ordering::SeqCst) + 1
+    }
+
+    /// Subscribes to the live [`ModelEvent`] broadcast stream.
+    pub fn subscribe(&self) -> broadcast::Receiver<ModelEvent> {
+        self.events.subscribe()
+    }
+
+    /// Registers (or replaces) a [`LoadedDataset`] in the registry and emits `SnapshotReloaded`.
+    pub fn insert(&self, dataset: LoadedDataset) -> Arc<LoadedDataset> {
+        let id = dataset.id.clone();
+        let arc = Arc::new(dataset);
+        if let Ok(mut guard) = self.snapshots.write() {
+            guard.insert(id.clone(), Arc::clone(&arc));
+        }
+        let rev = self.bump_revision();
+        let _ = self.events.send(ModelEvent::SnapshotReloaded {
+            snapshot_id: id,
+            revision: rev,
+        });
+        arc
+    }
+
+    /// Looks up a loaded snapshot by ID.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ServerError::NotFound`] if `id` is not loaded.
+    pub fn get(&self, id: &str) -> Result<Arc<LoadedDataset>, ServerError> {
+        let guard = self
+            .snapshots
+            .read()
+            .map_err(|_| ServerError::Internal("snapshot registry lock poisoned".to_string()))?;
+        guard
+            .get(id)
+            .cloned()
+            .ok_or_else(|| ServerError::NotFound(format!("snapshot '{id}' is not loaded")))
+    }
+
+    /// Returns all currently loaded snapshots in deterministic sorted order.
+    pub fn list_loaded(&self) -> Vec<Arc<LoadedDataset>> {
+        self.snapshots
+            .read()
+            .map_or_default(|g| g.values().cloned().collect())
+    }
+
+    /// Lists all discoverable `examples/` and `scenarios/` datasets on disk,
+    /// annotated with whether each is already loaded.
+    pub fn list_catalog(&self) -> Vec<DatasetCatalogEntry> {
+        let loaded_ids: std::collections::BTreeSet<String> = self
+            .snapshots
+            .read()
+            .map_or_default(|g| g.keys().cloned().collect());
+
+        let mut out = Vec::new();
+        if let Some(ex_dir) = &self.examples_dir
+            && let Ok(entries) = discover_examples(ex_dir)
+        {
+            out.extend(entries);
+        }
+        if let Some(sc_dir) = &self.scenarios_dir
+            && let Ok(entries) = discover_scenarios(sc_dir)
+        {
+            out.extend(entries);
+        }
+        for entry in &mut out {
+            entry.loaded = loaded_ids.contains(&entry.id);
+        }
+        out
+    }
+
+    /// Loads a catalog dataset on demand (`example:<dir>` or `scenario:<stem>`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ServerError`] if the prefix is unknown, root is unconfigured,
+    /// path escapes sandbox, or dataset parsing fails.
+    pub fn load_catalog_dataset(
+        &self,
+        dataset_id: &str,
+    ) -> Result<Arc<LoadedDataset>, ServerError> {
+        if let Some(dir_name) = dataset_id.strip_prefix("example:") {
+            let root = self.examples_dir.as_ref().ok_or_else(|| {
+                ServerError::BadRequest(
+                    "examples directory not configured (--examples-dir)".to_string(),
+                )
+            })?;
+            let ds = load_example_dir(root, dir_name)?;
+            return Ok(self.insert(ds));
+        }
+        if let Some(stem) = dataset_id.strip_prefix("scenario:") {
+            let root = self.scenarios_dir.as_ref().ok_or_else(|| {
+                ServerError::BadRequest(
+                    "scenarios directory not configured (--scenarios-dir)".to_string(),
+                )
+            })?;
+            let ds = load_scenario_by_stem(root, stem)?;
+            return Ok(self.insert(ds));
+        }
+        Err(ServerError::BadRequest(format!(
+            "dataset ID '{dataset_id}' must start with 'example:' or 'scenario:'"
+        )))
+    }
+
+    /// Evicts expired ephemeral stage sessions.
+    pub fn evict_expired_stages(&self) {
+        let now = Instant::now();
+        if let Ok(mut guard) = self.stages.write() {
+            guard.retain(|_, session| session.expires_at > now);
+        }
+    }
+
+    /// Stores a new ephemeral [`StagedNetwork`] session and emits `StageUpdated`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ServerError::Internal`] if the stage registry lock is poisoned.
+    pub fn insert_stage(
+        &self,
+        snapshot_id: String,
+        staged: StagedNetwork,
+        scope_nodes: Vec<String>,
+    ) -> Result<StageSession, ServerError> {
+        self.evict_expired_stages();
+        let seq = self.stage_seq.fetch_add(1, Ordering::SeqCst);
+        let stage_id = format!("stage-{seq}");
+        let session = StageSession {
+            id: stage_id.clone(),
+            snapshot_id: snapshot_id.clone(),
+            staged: Arc::new(staged),
+            scope_nodes,
+            expires_at: Instant::now() + self.stage_ttl,
+        };
+        let mut guard = self
+            .stages
+            .write()
+            .map_err(|_| ServerError::Internal("stage registry lock poisoned".to_string()))?;
+        guard.insert(stage_id.clone(), session.clone());
+        drop(guard);
+
+        let rev = self.bump_revision();
+        let _ = self.events.send(ModelEvent::StageUpdated {
+            snapshot_id,
+            stage_id,
+            revision: rev,
+        });
+        Ok(session)
+    }
+
+    /// Retrieves a live, non-expired stage session.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ServerError::NotFound`] if missing or expired.
+    pub fn get_stage(
+        &self,
+        snapshot_id: &str,
+        stage_id: &str,
+    ) -> Result<StageSession, ServerError> {
+        self.evict_expired_stages();
+        let guard = self
+            .stages
+            .read()
+            .map_err(|_| ServerError::Internal("stage registry lock poisoned".to_string()))?;
+        guard
+            .get(stage_id)
+            .filter(|s| s.snapshot_id == snapshot_id)
+            .cloned()
+            .ok_or_else(|| {
+                ServerError::NotFound(format!(
+                    "stage '{stage_id}' not found for snapshot '{snapshot_id}'"
+                ))
+            })
+    }
+
+    /// Deletes an ephemeral stage session.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ServerError::NotFound`] if missing.
+    pub fn remove_stage(&self, snapshot_id: &str, stage_id: &str) -> Result<(), ServerError> {
+        let mut guard = self
+            .stages
+            .write()
+            .map_err(|_| ServerError::Internal("stage registry lock poisoned".to_string()))?;
+        let removed = guard
+            .get(stage_id)
+            .is_some_and(|s| s.snapshot_id == snapshot_id)
+            .then(|| guard.remove(stage_id))
+            .flatten();
+        drop(guard);
+
+        if removed.is_none() {
+            return Err(ServerError::NotFound(format!(
+                "stage '{stage_id}' not found for snapshot '{snapshot_id}'"
+            )));
+        }
+        let rev = self.bump_revision();
+        let _ = self.events.send(ModelEvent::StageUpdated {
+            snapshot_id: snapshot_id.to_string(),
+            stage_id: stage_id.to_string(),
+            revision: rev,
+        });
+        Ok(())
+    }
+}
+
+/// Shared application state passed into `build_router` and Leptos UI server functions.
+#[derive(Debug)]
+pub struct AppState {
+    /// Snapshot and ephemeral stage registry.
+    pub registry: Arc<SnapshotRegistry>,
+    /// Authentication and `--read-only` configuration.
+    pub auth: AuthConfig,
+    /// Whether `POST /mcp` Streamable HTTP is mounted (`--enable-mcp`).
+    pub enable_mcp: bool,
+    /// Maximum HTTP request body size in bytes (default 4 MiB).
+    pub max_body_bytes: usize,
+}
+
+impl AppState {
+    /// Creates a new [`AppState`] with sensible defaults (`4 MiB` body limit).
+    pub const fn new(registry: Arc<SnapshotRegistry>, auth: AuthConfig, enable_mcp: bool) -> Self {
+        Self {
+            registry,
+            auth,
+            enable_mcp,
+            max_body_bytes: 4 * 1024 * 1024,
+        }
+    }
+}

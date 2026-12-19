@@ -10,6 +10,9 @@ members = [
     "crates/hier_config_dataplane",
     "crates/hier_config_questions",
     "crates/hier_config_batfish_compat",
+    "crates/hier_config_viz",
+    "crates/hier_config_server",
+    "crates/hier_config_ui",
     "crates/hier_config_py",
 ]
 
@@ -122,6 +125,8 @@ hier_config_topology = { path = "crates/hier_config_topology" }
 hier_config_cloud = { path = "crates/hier_config_cloud" }
 hier_config_dataplane = { path = "crates/hier_config_dataplane" }
 hier_config_questions = { path = "crates/hier_config_questions" }
+hier_config_viz = { path = "crates/hier_config_viz" }
+hier_config_server = { path = "crates/hier_config_server" }
 regex = "1.11"
 fancy-regex = "0.14"
 rustc-hash = "2.1"

@@ -1,0 +1,177 @@
+//! Shared `clap` CLI configuration for `hier-config-server` and `hier-config-ui`.
+
+use std::collections::BTreeMap;
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use clap::{Parser, Subcommand, ValueEnum};
+
+use crate::auth::{AuthConfig, AuthMode, Capability, hash_bearer_token};
+use crate::datasets::{load_scenario_file, load_snapshot_dir};
+use crate::error::ServerError;
+use crate::registry::{AppState, SnapshotRegistry};
+
+/// Built-in authentication mode selector for CLI flags.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, ValueEnum)]
+pub enum AuthModeArg {
+    /// Localhost-only unauthenticated mode.
+    #[default]
+    None,
+    /// Trust reverse-proxy identity headers (`X-Forwarded-User`, `X-Forwarded-Groups`).
+    ProxyHeaders,
+    /// Static bearer tokens supplied via `--bearer-token` (`subject:capability:secret`).
+    BearerToken,
+}
+
+/// Subcommands supported by `hier-config-server`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Subcommand)]
+pub enum ServerCommand {
+    /// Run the single-port HTTP server (`/`, `/api/v1/*`, optional `/mcp`).
+    Serve,
+    /// Run the Model Context Protocol (MCP) server over stdin/stdout for local IDEs.
+    McpStdio,
+}
+
+/// CLI options for `hier-config-server` (and reused by `hier-config-ui`).
+#[derive(Debug, Parser)]
+#[allow(clippy::struct_excessive_bools)]
+#[command(
+    name = "hier-config-server",
+    version,
+    about = "Pure-Rust hier_config verification server & MCP"
+)]
+pub struct ServerCli {
+    /// Subcommand (defaults to `serve`).
+    #[command(subcommand)]
+    pub command: Option<ServerCommand>,
+
+    /// Listening address (`host:port`). Refuses non-loopback unless auth or `--allow-insecure-bind` is set.
+    #[arg(long, default_value = "127.0.0.1:8080", env = "HIER_CONFIG_BIND")]
+    pub bind: SocketAddr,
+
+    /// One or more standard snapshot directories to preload (`--snapshot path` or `id=path`).
+    #[arg(long = "snapshot")]
+    pub snapshots: Vec<String>,
+
+    /// Directory containing self-contained example subdirectories (e.g. `examples/`).
+    #[arg(long, env = "HIER_CONFIG_EXAMPLES_DIR")]
+    pub examples_dir: Option<PathBuf>,
+
+    /// Directory containing declarative `schema_version: 1` JSON scenarios (e.g. `testdata/scenarios/native/`).
+    #[arg(long, env = "HIER_CONFIG_SCENARIOS_DIR")]
+    pub scenarios_dir: Option<PathBuf>,
+
+    /// One or more individual declarative JSON scenario files to preload at startup.
+    #[arg(long = "scenario")]
+    pub scenario_files: Vec<PathBuf>,
+
+    /// Authentication mode (`none`, `proxy-headers`, `bearer-token`).
+    #[arg(long, value_enum, default_value_t = AuthModeArg::None, env = "HIER_CONFIG_AUTH")]
+    pub auth: AuthModeArg,
+
+    /// Shorthand to enable `proxy-headers` authentication mode.
+    #[arg(long, default_value_t = false)]
+    pub trust_proxy_headers: bool,
+
+    /// Header name carrying the authenticated username in `proxy-headers` mode.
+    #[arg(long, default_value = "X-Forwarded-User")]
+    pub proxy_user_header: String,
+
+    /// Header name carrying comma-separated groups in `proxy-headers` mode.
+    #[arg(long, default_value = "X-Forwarded-Groups")]
+    pub proxy_groups_header: String,
+
+    /// Bearer token entries formatted as `subject:capability:token` (repeatable).
+    #[arg(long = "bearer-token")]
+    pub bearer_tokens: Vec<String>,
+
+    /// Global read-only mode: disables all mutating REST routes, MCP write tools, and UI staging controls.
+    #[arg(long, default_value_t = false, env = "HIER_CONFIG_READ_ONLY")]
+    pub read_only: bool,
+
+    /// Mount `POST /mcp` Streamable HTTP on the same Axum router.
+    #[arg(long, default_value_t = false, env = "HIER_CONFIG_ENABLE_MCP")]
+    pub enable_mcp: bool,
+
+    /// Explicitly allow binding to non-loopback addresses when `auth=none`.
+    #[arg(long, default_value_t = false)]
+    pub allow_insecure_bind: bool,
+
+    /// Optional CORS `Access-Control-Allow-Origin` header value (CORS disabled by default).
+    #[arg(long)]
+    pub cors_allow_origin: Option<String>,
+}
+
+impl ServerCli {
+    /// Builds [`AppState`] and preloads any `--snapshot` and `--scenario` arguments.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ServerError`] if any token spec or preloaded dataset is invalid.
+    pub fn build_app_state(&self) -> Result<Arc<AppState>, ServerError> {
+        let mode = if self.trust_proxy_headers || self.auth == AuthModeArg::ProxyHeaders {
+            AuthMode::ProxyHeaders {
+                user_header: self.proxy_user_header.clone(),
+                groups_header: self.proxy_groups_header.clone(),
+                admin_groups: vec!["admin".to_string(), "netops-admin".to_string()],
+                mutate_groups: vec!["mutate".to_string(), "netops".to_string()],
+            }
+        } else if self.auth == AuthModeArg::BearerToken || !self.bearer_tokens.is_empty() {
+            let mut tokens = BTreeMap::new();
+            for spec in &self.bearer_tokens {
+                let mut parts = spec.splitn(3, ':');
+                let subject = parts.next().unwrap_or("").trim();
+                let cap_str = parts.next().unwrap_or("").trim();
+                let raw = parts.next().unwrap_or("").trim();
+                if subject.is_empty() || raw.is_empty() {
+                    return Err(ServerError::BadRequest(format!(
+                        "invalid --bearer-token '{spec}' (expected subject:capability:secret)"
+                    )));
+                }
+                let cap = match cap_str.to_ascii_lowercase().as_str() {
+                    "admin" => Capability::Admin,
+                    "mutate" => Capability::Mutate,
+                    "read_only" | "readonly" | "read" => Capability::ReadOnly,
+                    other => {
+                        return Err(ServerError::BadRequest(format!(
+                            "unknown capability '{other}' in --bearer-token"
+                        )));
+                    }
+                };
+                tokens.insert(hash_bearer_token(raw), (subject.to_string(), cap));
+            }
+            AuthMode::BearerToken { tokens }
+        } else {
+            AuthMode::None
+        };
+
+        let auth = AuthConfig {
+            mode,
+            read_only: self.read_only,
+            allow_insecure_bind: self.allow_insecure_bind,
+            cors_allow_origin: self.cors_allow_origin.clone(),
+        };
+
+        let registry = Arc::new(SnapshotRegistry::new(
+            self.examples_dir.clone(),
+            self.scenarios_dir.clone(),
+        ));
+
+        for (idx, spec) in self.snapshots.iter().enumerate() {
+            let (id, path_str) = spec.split_once('=').map_or_else(
+                || (format!("snapshot-{}", idx + 1), spec.as_str()),
+                |(k, v)| (k.to_string(), v),
+            );
+            let ds = load_snapshot_dir(id, PathBuf::from(path_str).as_path())?;
+            registry.insert(ds);
+        }
+
+        for scenario_path in &self.scenario_files {
+            let ds = load_scenario_file(scenario_path)?;
+            registry.insert(ds);
+        }
+
+        Ok(Arc::new(AppState::new(registry, auth, self.enable_mcp)))
+    }
+}
