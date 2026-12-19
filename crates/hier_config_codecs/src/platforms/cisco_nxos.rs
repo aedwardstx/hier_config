@@ -82,13 +82,13 @@ impl PlatformCodec for CiscoNxosCodec {
     fn lower(
         &self,
         canonical_tree: &Tree,
-        _vendor_ext: &mut Option<Box<hier_config_ir::VendorExtension>>,
+        vendor_ext: &mut Option<Box<hier_config_ir::VendorExtension>>,
         consumed: &mut ConsumedNodes,
     ) -> Result<NeutralConfig, LowerError> {
         let mut model = NeutralConfig::new();
 
         for child_id in canonical_tree.arena[canonical_tree.root].children.iter() {
-            lower_nxos_root_node(canonical_tree, child_id, &mut model, consumed);
+            lower_nxos_root_node(canonical_tree, child_id, &mut model, vendor_ext, consumed);
         }
         reconcile_nxos_evpn_vxlan(&mut model);
         lower_ios_eos_ospf_interface_network_types(
@@ -143,7 +143,7 @@ impl PlatformCodec for CiscoNxosCodec {
             &model.policy.route_policies,
             &model.policy.community_lists,
         )?;
-        emit_interfaces(&mut tree, model)?;
+        emit_interfaces(&mut tree, model, vendor_ext)?;
         emit_nxos_nve(&mut tree, model)?;
         emit_nxos_evpn(&mut tree, model)?;
         emit_nxos_vpc_domain(&mut tree, model)?;
@@ -731,6 +731,7 @@ fn lower_nxos_root_node(
     tree: &Tree,
     child_id: NodeId,
     model: &mut NeutralConfig,
+    vendor_ext: &mut Option<Box<hier_config_ir::VendorExtension>>,
     consumed: &mut ConsumedNodes,
 ) {
     let Some(node) = tree.get(child_id) else {
@@ -757,7 +758,7 @@ fn lower_nxos_root_node(
         {
             lower_nxos_nve_stanza(tree, child_id, model, consumed);
         } else {
-            lower_interface_stanza(tree, child_id, iface, model, consumed);
+            lower_interface_stanza(tree, child_id, iface, model, vendor_ext, consumed);
         }
     } else if let Some(rest) = text.strip_prefix("vpc domain ") {
         lower_nxos_vpc_domain(tree, child_id, rest.trim(), model, consumed);
@@ -1329,6 +1330,7 @@ fn lower_interface_stanza(
     node_id: NodeId,
     raw_name: &str,
     model: &mut NeutralConfig,
+    vendor_ext: &mut Option<Box<hier_config_ir::VendorExtension>>,
     consumed: &mut ConsumedNodes,
 ) {
     let name = canonicalize_nxos_interface_name(raw_name);
@@ -1367,7 +1369,8 @@ fn lower_interface_stanza(
             }
             continue;
         }
-        if text.starts_with("hsrp version ") || lower_interface_leaf(text, &name, iface, &mut refs)
+        if text.starts_with("hsrp version ")
+            || lower_interface_leaf(text, &name, iface, vendor_ext, &mut refs)
         {
             consumed.mark(child_id);
         } else if let Some(binding) = parse_nxos_interface_ospf_area(text) {
@@ -1445,6 +1448,7 @@ fn lower_nxos_hsrp_stanza(
     let mut virtual_ip: Option<IpAddr> = None;
     let mut priority = DEFAULT_FHRP_PRIORITY;
     let mut preempt = false;
+    let mut auth_text: Option<hier_config_ir::SecretValue> = None;
     let mut any_modeled = false;
 
     for cid in tree.arena[hsrp_id].children.iter() {
@@ -1479,10 +1483,7 @@ fn lower_nxos_hsrp_stanza(
                 consumed.mark(cid);
             }
             ["authentication", "text", secret] => {
-                iface
-                    .services_mut()
-                    .hsrp_auth_text
-                    .insert(group_id, hier_config_ir::SecretValue::new(*secret));
+                auth_text = Some(hier_config_ir::SecretValue::new(*secret));
                 any_modeled = true;
                 consumed.mark(cid);
             }
@@ -1509,6 +1510,9 @@ fn lower_nxos_hsrp_stanza(
             if preempt {
                 existing.preempt = true;
             }
+            if auth_text.is_some() {
+                existing.auth = auth_text;
+            }
         } else {
             iface
                 .protocols_mut()
@@ -1519,6 +1523,8 @@ fn lower_nxos_hsrp_stanza(
                     virtual_ip: vip,
                     priority,
                     preempt,
+                    virtual_mac: None,
+                    auth: auth_text,
                 });
         }
     }
@@ -1530,7 +1536,7 @@ fn emit_nxos_fhrp_lines(
     iface: &NeutralInterface,
 ) -> Result<(), RenderError> {
     let mut groups = iface.fhrp_groups().to_vec();
-    groups.sort();
+    groups.sort_by_key(|g| (g.protocol, g.group_id, g.virtual_ip));
     let has_hsrp = groups.iter().any(|g| g.protocol == FhrpProtocol::Hsrp);
     if has_hsrp {
         tree.add_child(parent, "hsrp version 2", false, false)?;
@@ -1549,10 +1555,7 @@ fn emit_nxos_fhrp_lines(
                 if g.virtual_ip != IpAddr::V4(Ipv4Addr::UNSPECIFIED) {
                     tree.add_child(hsrp_node, &format!("ip {}", g.virtual_ip), false, false)?;
                 }
-                if let Some(sec) = iface
-                    .services()
-                    .and_then(|s| s.hsrp_auth_text.get(&g.group_id))
-                {
+                if let Some(sec) = &g.auth {
                     tree.add_child(
                         hsrp_node,
                         &format!("authentication text {}", sec.reveal()),
@@ -1585,6 +1588,7 @@ fn emit_nxos_fhrp_lines(
                     )?;
                 }
             }
+            FhrpProtocol::ActiveGateway => {}
         }
     }
     Ok(())
@@ -1594,6 +1598,7 @@ fn lower_interface_leaf(
     text: &str,
     iface_name: &str,
     iface: &mut NeutralInterface,
+    vendor_ext: &mut Option<Box<hier_config_ir::VendorExtension>>,
     refs: &mut Vec<StructureRef>,
 ) -> bool {
     if lower_interface_l3_leaf(text, iface_name, iface, refs) {
@@ -1611,10 +1616,15 @@ fn lower_interface_leaf(
     if lower_interface_l2_and_acl_leaf(text, iface_name, iface, refs) {
         return true;
     }
-    lower_nxos_interface_services_leaf(text, iface)
+    lower_nxos_interface_services_leaf(text, iface_name, iface, vendor_ext)
 }
 
-fn lower_nxos_interface_services_leaf(text: &str, iface: &mut NeutralInterface) -> bool {
+fn lower_nxos_interface_services_leaf(
+    text: &str,
+    iface_name: &str,
+    iface: &mut NeutralInterface,
+    vendor_ext: &mut Option<Box<hier_config_ir::VendorExtension>>,
+) -> bool {
     if let Some(ip_s) = text.strip_prefix("ip dhcp relay address ")
         && let Ok(ip) = ip_s.trim().parse::<IpAddr>()
     {
@@ -1652,16 +1662,30 @@ fn lower_nxos_interface_services_leaf(text: &str, iface: &mut NeutralInterface) 
         return true;
     }
     if let Some(rest) = text.strip_prefix("bind interface ") {
-        iface
-            .services_mut()
-            .extra_kv
+        vendor_ext
+            .get_or_insert_with(|| {
+                Box::new(hier_config_ir::VendorExtension::for_platform(
+                    Platform::CiscoNxos,
+                ))
+            })
+            .data_mut()
+            .interface_extra_kv
+            .entry(iface_name.to_string())
+            .or_default()
             .insert("bind interface".to_string(), rest.trim().to_string());
         return true;
     }
     if let Some(rest) = text.strip_prefix("fex associate ") {
-        iface
-            .services_mut()
-            .extra_kv
+        vendor_ext
+            .get_or_insert_with(|| {
+                Box::new(hier_config_ir::VendorExtension::for_platform(
+                    Platform::CiscoNxos,
+                ))
+            })
+            .data_mut()
+            .interface_extra_kv
+            .entry(iface_name.to_string())
+            .or_default()
             .insert("fex associate".to_string(), rest.trim().to_string());
         return true;
     }
@@ -1675,7 +1699,17 @@ fn lower_nxos_interface_services_leaf(text: &str, iface: &mut NeutralInterface) 
             | "switchport trunk mode on"
             | "logging event port link-status"
     ) {
-        iface.services_mut().extra_flags.insert(text.to_string());
+        vendor_ext
+            .get_or_insert_with(|| {
+                Box::new(hier_config_ir::VendorExtension::for_platform(
+                    Platform::CiscoNxos,
+                ))
+            })
+            .data_mut()
+            .interface_extra_flags
+            .entry(iface_name.to_string())
+            .or_default()
+            .insert(text.to_string());
         return true;
     }
     false
@@ -2492,7 +2526,11 @@ fn emit_vrfs_and_vrf_routes(tree: &mut Tree, model: &NeutralConfig) -> Result<()
     Ok(())
 }
 
-fn emit_interfaces(tree: &mut Tree, model: &NeutralConfig) -> Result<(), RenderError> {
+fn emit_interfaces(
+    tree: &mut Tree,
+    model: &NeutralConfig,
+    vendor_ext: Option<&hier_config_ir::VendorExtension>,
+) -> Result<(), RenderError> {
     for iface in model.interfaces.values() {
         let node = tree.add_child(
             tree.root,
@@ -2500,7 +2538,7 @@ fn emit_interfaces(tree: &mut Tree, model: &NeutralConfig) -> Result<(), RenderE
             false,
             false,
         )?;
-        emit_interface_l2_and_meta(tree, node, iface)?;
+        emit_interface_l2_and_meta(tree, node, iface, vendor_ext)?;
         emit_interface_l3_and_acl(tree, node, iface)?;
         emit_nxos_interface_ospf(tree, node, iface, model)?;
         emit_ios_eos_interface_ospf_network_type(
@@ -2529,6 +2567,7 @@ fn emit_interface_l2_and_meta(
     tree: &mut Tree,
     node: NodeId,
     iface: &NeutralInterface,
+    vendor_ext: Option<&hier_config_ir::VendorExtension>,
 ) -> Result<(), RenderError> {
     if let Some(desc) = &iface.description {
         tree.add_child(node, &format!("description {desc}"), false, false)?;
@@ -2589,45 +2628,50 @@ fn emit_interface_l2_and_meta(
     emit_stp_interface_lines(tree, node, iface)?;
     crate::eigrp_rip_codecs::emit_interface_eigrp_metrics(tree, node, iface, false)?;
     crate::ipv6_routing_codecs::emit_nxos_interface_ospfv3(tree, node, iface)?;
-    emit_nxos_interface_services(tree, node, iface)
+    emit_nxos_interface_services(tree, node, iface, vendor_ext)
 }
 
 fn emit_nxos_interface_services(
     tree: &mut Tree,
     node: NodeId,
     iface: &NeutralInterface,
+    vendor_ext: Option<&hier_config_ir::VendorExtension>,
 ) -> Result<(), RenderError> {
-    let Some(svc) = iface.services() else {
-        return Ok(());
-    };
-    for helper in &svc.dhcp_helpers {
-        tree.add_child(
-            node,
-            &format!("ip dhcp relay address {}", helper.address),
-            false,
-            false,
-        )?;
+    if let Some(svc) = iface.services() {
+        for helper in &svc.dhcp_helpers {
+            tree.add_child(
+                node,
+                &format!("ip dhcp relay address {}", helper.address),
+                false,
+                false,
+            )?;
+        }
+        if svc.ip_redirects == Some(false) {
+            tree.add_child(node, "no ip redirects", false, false)?;
+        }
+        if svc.ipv6_redirects == Some(false) {
+            tree.add_child(node, "no ipv6 redirects", false, false)?;
+        }
+        if let Some(sp) = &svc.speed {
+            tree.add_child(node, &format!("speed {sp}"), false, false)?;
+        }
+        for fm in &svc.flow_monitors {
+            tree.add_child(node, fm, false, false)?;
+        }
+        if let Some(ref sd) = svc.switchport_description {
+            tree.add_child(node, &format!("switchport description {sd}"), false, false)?;
+        }
     }
-    if svc.ip_redirects == Some(false) {
-        tree.add_child(node, "no ip redirects", false, false)?;
+    if let Some(kv) = vendor_ext.and_then(|ve| ve.data().interface_extra_kv.get(&iface.name)) {
+        for (k, v) in kv {
+            tree.add_child(node, &format!("{k} {v}"), false, false)?;
+        }
     }
-    if svc.ipv6_redirects == Some(false) {
-        tree.add_child(node, "no ipv6 redirects", false, false)?;
-    }
-    if let Some(sp) = &svc.speed {
-        tree.add_child(node, &format!("speed {sp}"), false, false)?;
-    }
-    for fm in &svc.flow_monitors {
-        tree.add_child(node, fm, false, false)?;
-    }
-    for (k, v) in &svc.extra_kv {
-        tree.add_child(node, &format!("{k} {v}"), false, false)?;
-    }
-    if let Some(ref sd) = svc.switchport_description {
-        tree.add_child(node, &format!("switchport description {sd}"), false, false)?;
-    }
-    for flag in &svc.extra_flags {
-        tree.add_child(node, flag, false, false)?;
+    if let Some(flags) = vendor_ext.and_then(|ve| ve.data().interface_extra_flags.get(&iface.name))
+    {
+        for flag in flags {
+            tree.add_child(node, flag, false, false)?;
+        }
     }
     Ok(())
 }

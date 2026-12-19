@@ -391,6 +391,12 @@ pub struct InterfaceMulticastConfig {
     /// Optional PIM authentication key (redacted via [`SecretValue`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pim_auth_key: Option<SecretValue>,
+    /// Optional PIM local-interface override (`pim ipv4 local-interface <iface>`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pim_local_interface: Option<String>,
+    /// Whether IGMP is explicitly enabled on this interface (`ip igmp enable`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub igmp_enabled: bool,
     /// Configured IGMP version (`1`, `2`, or `3`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub igmp_version: Option<u8>,
@@ -419,6 +425,8 @@ impl Default for InterfaceMulticastConfig {
             boundary_acl: None,
             ttl_threshold: DEFAULT_MULTICAST_TTL_THRESHOLD,
             pim_auth_key: None,
+            pim_local_interface: None,
+            igmp_enabled: false,
             igmp_version: None,
             mld_version: None,
             static_joins: Vec::new(),

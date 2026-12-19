@@ -259,7 +259,7 @@ fn merge_vlan(base: &NeutralVlan, overlay: &NeutralVlan) -> NeutralVlan {
     }
 }
 
-const fn merge_fhrp_group(
+fn merge_fhrp_group(
     base: &FirstHopRedundancyGroup,
     overlay: &FirstHopRedundancyGroup,
 ) -> FirstHopRedundancyGroup {
@@ -267,8 +267,13 @@ const fn merge_fhrp_group(
         protocol: overlay.protocol,
         group_id: overlay.group_id,
         virtual_ip: overlay.virtual_ip,
+        virtual_mac: overlay
+            .virtual_mac
+            .clone()
+            .or_else(|| base.virtual_mac.clone()),
         priority: overlay.priority,
         preempt: base.preempt || overlay.preempt,
+        auth: overlay.auth.clone().or_else(|| base.auth.clone()),
     }
 }
 
@@ -285,17 +290,6 @@ fn merge_interface_services(
         ip_redirects: overlay.ip_redirects.or(base.ip_redirects),
         ipv6_redirects: overlay.ipv6_redirects.or(base.ipv6_redirects),
         sflow_enabled: overlay.sflow_enabled.or(base.sflow_enabled),
-        pim_sparse_mode: base.pim_sparse_mode || overlay.pim_sparse_mode,
-        pim_local_interface: overlay
-            .pim_local_interface
-            .clone()
-            .or_else(|| base.pim_local_interface.clone()),
-        igmp_enabled: base.igmp_enabled || overlay.igmp_enabled,
-        active_gateway_ip: overlay.active_gateway_ip.or(base.active_gateway_ip),
-        active_gateway_mac: overlay
-            .active_gateway_mac
-            .clone()
-            .or_else(|| base.active_gateway_mac.clone()),
         loop_protect: base.loop_protect || overlay.loop_protect,
         loop_protect_vlans: overlay
             .loop_protect_vlans
@@ -311,7 +305,6 @@ fn merge_interface_services(
             .switchport_description
             .clone()
             .or_else(|| base.switchport_description.clone()),
-        hsrp_auth_text: merge_map_replace(&base.hsrp_auth_text, &overlay.hsrp_auth_text),
         udld_mode: overlay.udld_mode.clone().or_else(|| base.udld_mode.clone()),
         cdp_enabled: overlay.cdp_enabled.or(base.cdp_enabled),
         flow_monitors: merge_vec(&base.flow_monitors, &overlay.flow_monitors, policy),
@@ -329,8 +322,6 @@ fn merge_interface_services(
             .or_else(|| base.lacp_fallback_mode.clone()),
         lacp_fallback_timeout: overlay.lacp_fallback_timeout.or(base.lacp_fallback_timeout),
         storm_control: merge_map_replace(&base.storm_control, &overlay.storm_control),
-        extra_flags: merge_set(&base.extra_flags, &overlay.extra_flags),
-        extra_kv: merge_map_replace(&base.extra_kv, &overlay.extra_kv),
     }
 }
 
@@ -789,11 +780,6 @@ fn merge_iface_protocols(
             .or_else(|| base.nac_policy.clone()),
         evpn_esi: overlay.evpn_esi.clone().or_else(|| base.evpn_esi.clone()),
         snmp_trap_link_status: overlay.snmp_trap_link_status.or(base.snmp_trap_link_status),
-        services: merge_opt_box(
-            base.services.as_deref(),
-            overlay.services.as_deref(),
-            |b, o| merge_interface_services(b, o, policy),
-        ),
     }
 }
 
@@ -831,6 +817,11 @@ fn merge_interface(
             |b, o| merge_iface_protocols(b, o, policy),
         ),
         tunnel: overlay.tunnel.clone().or_else(|| base.tunnel.clone()),
+        services: merge_opt_box(
+            base.services.as_deref(),
+            overlay.services.as_deref(),
+            |b, o| merge_interface_services(b, o, policy),
+        ),
     }
 }
 

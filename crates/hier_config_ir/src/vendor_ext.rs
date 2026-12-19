@@ -143,6 +143,14 @@ pub struct PlatformExtensionData {
     /// Arista EOS Virtual ARP (VARP) global virtual-router MAC address (`ip virtual-router mac-address`, #7863).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub varp_virtual_router_mac: Option<String>,
+    /// Ring 2 per-interface vendor-specific non-secret CLI flags keyed by canonical interface name
+    /// (e.g. IOS `"negotiation auto"`, `"nmsp attachment suppress"`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub interface_extra_flags: BTreeMap<String, BTreeSet<String>>,
+    /// Ring 2 per-interface vendor-specific non-secret key-value directives keyed by canonical interface name
+    /// (e.g. AOS-CX `"vsx-sync" -> "active-gateways policies"`, NX-OS `"fex associate" -> "101"`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub interface_extra_kv: BTreeMap<String, BTreeMap<String, String>>,
     /// Linux policy-based routing rules (`ip rule`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub linux_policy_rules: Vec<LinuxPolicyRule>,
@@ -177,6 +185,8 @@ impl PlatformExtensionData {
             && self.interface_filter_groups.is_empty()
             && self.interface_peers.is_empty()
             && self.varp_virtual_router_mac.is_none()
+            && self.interface_extra_flags.is_empty()
+            && self.interface_extra_kv.is_empty()
             && self.linux_policy_rules.is_empty()
             && self.linux_mangle_rules.is_empty()
             && self.linux_tc.is_empty()

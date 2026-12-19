@@ -167,8 +167,8 @@ pub use routing::{
     parse_ospf_area, prefix_list_matches, route_protocol_token_matches,
 };
 pub use schema::{
-    AclAction, AclLine, DEFAULT_VRF, DhcpHelperAddress, InterfaceServicesConfig, IpAccessList,
-    Ipv6AccessList, Ipv6AclLine, NeutralConfig, NeutralVlan, NeutralVrf, PrefixList,
+    AclAction, AclEntry, AclLine, DEFAULT_VRF, DhcpHelperAddress, InterfaceServicesConfig,
+    IpAccessList, Ipv6AccessList, Ipv6AclLine, NeutralConfig, NeutralVlan, NeutralVrf, PrefixList,
     PrefixListEntry, RoutePolicy, RoutePolicyAction, RoutePolicyStatement, StaticRoute,
     StaticRouteNextHop, StructureId, StructureKind, StructureRef, TermFlow, VlanExtensions,
     VrfConfig, effective_interface_bandwidth_kbps, effective_interface_bandwidth_kbps_with_ext,

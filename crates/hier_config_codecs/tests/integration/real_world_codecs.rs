@@ -362,7 +362,7 @@ ip route 203.0.113.0/24 Null0 200
 
     let svi = model.interfaces.get("Vlan100").expect("Vlan100 interface");
     assert_eq!(svi.fhrp_groups().len(), 1);
-    let hsrp = svi.fhrp_groups()[0];
+    let hsrp = &svi.fhrp_groups()[0];
     assert_eq!(hsrp.protocol, FhrpProtocol::Hsrp);
     assert_eq!(hsrp.group_id, 100);
     assert_eq!(hsrp.virtual_ip, IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)));

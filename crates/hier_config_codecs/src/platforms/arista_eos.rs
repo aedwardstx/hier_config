@@ -1031,6 +1031,7 @@ fn lower_interface_stanza(
 
     let mut refs: Vec<StructureRef> = Vec::new();
     let mut mlag_id: Option<u32> = None;
+    let mut pim_local_interface: Option<String> = None;
     let mut pending_nat_rules: Vec<hier_config_ir::NatRule> = Vec::new();
     for child_id in children {
         let Some(child) = tree.get(child_id) else {
@@ -1041,6 +1042,11 @@ fn lower_interface_stanza(
         }
         let text = child.text.trim();
         if lower_interface_leaf(text, &name, iface, &mut refs) {
+            consumed.mark(child_id);
+        } else if let Some(li) = text.strip_prefix("pim ipv4 local-interface ")
+            && !li.trim().is_empty()
+        {
+            pim_local_interface = Some(li.trim().to_string());
             consumed.mark(child_id);
         } else if let Some(id_s) = text.strip_prefix("mlag ")
             && let Ok(id) = id_s.trim().parse::<u32>()
@@ -1060,6 +1066,12 @@ fn lower_interface_stanza(
         }
     }
     model.security_mut().nat_rules.extend(pending_nat_rules);
+    if let Some(li) = pim_local_interface {
+        model
+            .multicast_mut()
+            .interface_mut(&name)
+            .pim_local_interface = Some(li);
+    }
     if let Some(id) = mlag_id {
         model
             .switching_mut()
@@ -1129,13 +1141,6 @@ fn lower_eos_interface_services_leaf(text: &str, iface: &mut NeutralInterface) -
     if text == "no sflow enable" {
         iface.services_mut().sflow_enabled = Some(false);
         return true;
-    }
-    if let Some(li) = text.strip_prefix("pim ipv4 local-interface ") {
-        let val = li.trim();
-        if !val.is_empty() {
-            iface.services_mut().pim_local_interface = Some(val.to_string());
-            return true;
-        }
     }
     if let Some(sp) = text.strip_prefix("speed ") {
         let val = sp.trim();
@@ -2315,6 +2320,18 @@ fn emit_interfaces(tree: &mut Tree, model: &NeutralConfig) -> Result<(), RenderE
         crate::ospf_vrf_codecs::emit_ios_eos_interface_bfd(tree, parent, iface, false)?;
         crate::eigrp_rip_codecs::emit_interface_eigrp_metrics(tree, parent, iface, false)?;
         crate::ipv6_routing_codecs::emit_ios_eos_interface_ospfv3(tree, parent, iface, false)?;
+        if let Some(li) = model
+            .multicast()
+            .and_then(|mc| mc.interfaces.get(&iface.name))
+            .and_then(|i| i.pim_local_interface.as_deref())
+        {
+            tree.add_child(
+                parent,
+                &format!("pim ipv4 local-interface {li}"),
+                false,
+                false,
+            )?;
+        }
         if let Some(mlag) = model.mlag() {
             for (&id, member) in &mlag.member_lags {
                 if member == &iface.name {
@@ -2415,14 +2432,6 @@ fn emit_eos_interface_services(
             tree.add_child(parent, "no sflow enable", false, false)?;
         }
         None => {}
-    }
-    if let Some(li) = &svc.pim_local_interface {
-        tree.add_child(
-            parent,
-            &format!("pim ipv4 local-interface {li}"),
-            false,
-            false,
-        )?;
     }
     if let Some(sp) = &svc.speed {
         tree.add_child(parent, &format!("speed {sp}"), false, false)?;

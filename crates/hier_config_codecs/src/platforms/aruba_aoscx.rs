@@ -47,13 +47,13 @@ impl PlatformCodec for ArubaAoscxCodec {
     fn lower(
         &self,
         canonical_tree: &Tree,
-        _vendor_ext: &mut Option<Box<hier_config_ir::VendorExtension>>,
+        vendor_ext: &mut Option<Box<hier_config_ir::VendorExtension>>,
         consumed: &mut ConsumedNodes,
     ) -> Result<NeutralConfig, LowerError> {
         let mut model = NeutralConfig::new();
 
         for child_id in canonical_tree.arena[canonical_tree.root].children.iter() {
-            lower_aoscx_root_node(canonical_tree, child_id, &mut model, consumed);
+            lower_aoscx_root_node(canonical_tree, child_id, &mut model, vendor_ext, consumed);
         }
 
         Ok(model)
@@ -76,7 +76,7 @@ impl PlatformCodec for ArubaAoscxCodec {
         emit_aoscx_vsx(&mut tree, model)?;
         emit_aoscx_ipv4_acls(&mut tree, model)?;
         emit_aoscx_prefix_lists(&mut tree, model)?;
-        emit_aoscx_interfaces(&mut tree, model)?;
+        emit_aoscx_interfaces(&mut tree, model, vendor_ext)?;
         emit_aoscx_static_routes(&mut tree, model)?;
         emit_aoscx_ospf(&mut tree, model)?;
         emit_aoscx_bgp(&mut tree, model)?;
@@ -254,6 +254,7 @@ fn lower_aoscx_root_node(
     tree: &Tree,
     child_id: NodeId,
     model: &mut NeutralConfig,
+    vendor_ext: &mut Option<Box<hier_config_ir::VendorExtension>>,
     consumed: &mut ConsumedNodes,
 ) {
     let Some(node) = tree.get(child_id) else {
@@ -274,7 +275,7 @@ fn lower_aoscx_root_node(
     } else if let Some(rest) = text.strip_prefix("vlan ") {
         lower_aoscx_vlan_stanza(tree, child_id, rest.trim(), model, consumed);
     } else if let Some(rest) = text.strip_prefix("interface ") {
-        lower_aoscx_interface_stanza(tree, child_id, rest.trim(), model, consumed);
+        lower_aoscx_interface_stanza(tree, child_id, rest.trim(), model, vendor_ext, consumed);
     } else if let Some(rest) = text.strip_prefix("access-list ip ") {
         lower_aoscx_ipv4_acl_stanza(tree, child_id, rest.trim(), model, consumed);
     } else if let Some(rest) = text.strip_prefix("ip prefix-list ")
@@ -600,6 +601,7 @@ fn lower_aoscx_interface_stanza(
     node_id: NodeId,
     raw_name: &str,
     model: &mut NeutralConfig,
+    vendor_ext: &mut Option<Box<hier_config_ir::VendorExtension>>,
     consumed: &mut ConsumedNodes,
 ) {
     let trimmed = raw_name.trim();
@@ -637,6 +639,8 @@ fn lower_aoscx_interface_stanza(
 
     let mut refs: Vec<StructureRef> = Vec::new();
     let mut ospf_bindings: Vec<(String, Option<u32>, Option<u32>, bool)> = Vec::new();
+    let mut pim_sparse = false;
+    let mut igmp_enabled = false;
     let mut all_consumed = true;
     for cid in children {
         let Some(child) = tree.get(cid) else {
@@ -647,7 +651,13 @@ fn lower_aoscx_interface_stanza(
             continue;
         }
         let text = child.text.trim();
-        if lower_aoscx_interface_leaf(text, &name, iface, &mut refs)
+        if text == "ip pim-sparse enable" {
+            pim_sparse = true;
+            consumed.mark(cid);
+        } else if text == "ip igmp enable" {
+            igmp_enabled = true;
+            consumed.mark(cid);
+        } else if lower_aoscx_interface_leaf(text, &name, iface, vendor_ext, &mut refs)
             || lower_aoscx_interface_ospf_leaf(text, &mut ospf_bindings)
         {
             consumed.mark(cid);
@@ -659,6 +669,7 @@ fn lower_aoscx_interface_stanza(
         consumed.mark(node_id);
     }
     let iface_vrf = iface.vrf().unwrap_or(DEFAULT_VRF).to_string();
+    apply_aoscx_interface_multicast(model, &name, pim_sparse, igmp_enabled);
     for (pid, area_opt, cost_opt, passive) in ospf_bindings {
         let proc = ensure_aoscx_ospf(model, &pid, &iface_vrf);
         if let Some(area) = area_opt {
@@ -678,19 +689,68 @@ fn lower_aoscx_interface_stanza(
     }
 }
 
+fn apply_aoscx_interface_multicast(
+    model: &mut NeutralConfig,
+    name: &str,
+    pim_sparse: bool,
+    igmp_enabled: bool,
+) {
+    if !pim_sparse && !igmp_enabled {
+        return;
+    }
+    let mc_if = model.multicast_mut().interface_mut(name);
+    if pim_sparse {
+        mc_if.pim_mode = Some(hier_config_ir::PimMode::Sparse);
+    }
+    if igmp_enabled {
+        mc_if.igmp_enabled = true;
+    }
+}
+
 fn lower_aoscx_interface_leaf(
     text: &str,
     iface_name: &str,
     iface: &mut NeutralInterface,
+    vendor_ext: &mut Option<Box<hier_config_ir::VendorExtension>>,
     refs: &mut Vec<StructureRef>,
 ) -> bool {
     lower_aoscx_interface_l3_leaf(text, iface_name, iface, refs)
         || lower_aoscx_interface_l2_leaf(text, iface_name, iface, refs)
         || lower_aoscx_interface_stp_leaf(text, iface)
-        || lower_aoscx_interface_services_leaf(text, iface)
+        || lower_aoscx_interface_services_leaf(text, iface_name, iface, vendor_ext)
 }
 
-fn lower_aoscx_interface_services_leaf(text: &str, iface: &mut NeutralInterface) -> bool {
+fn upsert_aoscx_active_gateway(
+    iface: &mut NeutralInterface,
+    update: impl FnOnce(&mut hier_config_ir::FirstHopRedundancyGroup),
+) {
+    let groups = &mut iface.protocols_mut().fhrp_groups;
+    if let Some(existing) = groups
+        .iter_mut()
+        .find(|g| g.protocol == hier_config_ir::FhrpProtocol::ActiveGateway && g.group_id == 0)
+    {
+        update(existing);
+    } else {
+        let mut group = hier_config_ir::FirstHopRedundancyGroup {
+            protocol: hier_config_ir::FhrpProtocol::ActiveGateway,
+            group_id: 0,
+            virtual_ip: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+            priority: hier_config_ir::DEFAULT_FHRP_PRIORITY,
+            preempt: false,
+            virtual_mac: None,
+            auth: None,
+        };
+        update(&mut group);
+        groups.push(group);
+    }
+}
+
+fn lower_aoscx_interface_services_leaf(
+    text: &str,
+    iface_name: &str,
+    iface: &mut NeutralInterface,
+    vendor_ext: &mut Option<Box<hier_config_ir::VendorExtension>>,
+) -> bool {
     if let Some(ip_s) = text.strip_prefix("ip helper-address ")
         && let Ok(ip) = ip_s.trim().parse::<IpAddr>()
     {
@@ -708,31 +768,30 @@ fn lower_aoscx_interface_services_leaf(text: &str, iface: &mut NeutralInterface)
     if let Some(mtu_s) = text.strip_prefix("ip mtu ")
         && mtu_s.trim().parse::<u32>().is_ok()
     {
-        iface
-            .services_mut()
-            .extra_kv
+        vendor_ext
+            .get_or_insert_with(|| {
+                Box::new(hier_config_ir::VendorExtension::for_platform(
+                    Platform::ArubaAoscx,
+                ))
+            })
+            .data_mut()
+            .interface_extra_kv
+            .entry(iface_name.to_string())
+            .or_default()
             .insert("ip mtu".to_string(), mtu_s.trim().to_string());
-        return true;
-    }
-    if text == "ip pim-sparse enable" {
-        iface.services_mut().pim_sparse_mode = true;
-        return true;
-    }
-    if text == "ip igmp enable" {
-        iface.services_mut().igmp_enabled = true;
         return true;
     }
     if let Some(mac_s) = text.strip_prefix("active-gateway ip mac ") {
         let mac = mac_s.trim();
         if !mac.is_empty() {
-            iface.services_mut().active_gateway_mac = Some(mac.to_string());
+            upsert_aoscx_active_gateway(iface, |g| g.virtual_mac = Some(mac.to_string()));
             return true;
         }
     }
     if let Some(ip_s) = text.strip_prefix("active-gateway ip ")
         && let Ok(ip) = ip_s.trim().parse::<Ipv4Addr>()
     {
-        iface.services_mut().active_gateway_ip = Some(ip);
+        upsert_aoscx_active_gateway(iface, |g| g.virtual_ip = IpAddr::V4(ip));
         return true;
     }
     if text == "loop-protect" {
@@ -756,9 +815,16 @@ fn lower_aoscx_interface_services_leaf(text: &str, iface: &mut NeutralInterface)
     if let Some(rest) = text.strip_prefix("vsx-sync ") {
         let v = rest.trim();
         if !v.is_empty() {
-            iface
-                .services_mut()
-                .extra_kv
+            vendor_ext
+                .get_or_insert_with(|| {
+                    Box::new(hier_config_ir::VendorExtension::for_platform(
+                        Platform::ArubaAoscx,
+                    ))
+                })
+                .data_mut()
+                .interface_extra_kv
+                .entry(iface_name.to_string())
+                .or_default()
                 .insert("vsx-sync".to_string(), v.to_string());
             return true;
         }
@@ -1551,7 +1617,11 @@ fn emit_aoscx_vsx(tree: &mut Tree, model: &NeutralConfig) -> Result<(), RenderEr
     Ok(())
 }
 
-fn emit_aoscx_interfaces(tree: &mut Tree, model: &NeutralConfig) -> Result<(), RenderError> {
+fn emit_aoscx_interfaces(
+    tree: &mut Tree,
+    model: &NeutralConfig,
+    vendor_ext: Option<&hier_config_ir::VendorExtension>,
+) -> Result<(), RenderError> {
     for iface in model.interfaces.values() {
         let is_mc_lag = iface.name.starts_with("lag ")
             && model
@@ -1572,7 +1642,7 @@ fn emit_aoscx_interfaces(tree: &mut Tree, model: &NeutralConfig) -> Result<(), R
         if let Some(mtu) = iface.mtu {
             tree.add_child(node, &format!("mtu {mtu}"), false, false)?;
         }
-        emit_aoscx_interface_l2(tree, node, iface)?;
+        emit_aoscx_interface_l2(tree, node, model, iface, vendor_ext)?;
         for addr in iface.ipv4_addresses() {
             tree.add_child(node, &format!("ip address {addr}"), false, false)?;
         }
@@ -1622,7 +1692,9 @@ fn emit_aoscx_interfaces(tree: &mut Tree, model: &NeutralConfig) -> Result<(), R
 fn emit_aoscx_interface_l2(
     tree: &mut Tree,
     node: NodeId,
+    model: &NeutralConfig,
     iface: &NeutralInterface,
+    vendor_ext: Option<&hier_config_ir::VendorExtension>,
 ) -> Result<(), RenderError> {
     if matches!(
         iface.switchport_mode(),
@@ -1663,48 +1735,77 @@ fn emit_aoscx_interface_l2(
     {
         tree.add_child(node, &format!("lag {lag_id}"), false, false)?;
     }
-    emit_aoscx_interface_services(tree, node, iface)
+    emit_aoscx_interface_services(tree, node, model, iface, vendor_ext)
+}
+
+fn emit_aoscx_interface_mcast_and_ag(
+    tree: &mut Tree,
+    node: NodeId,
+    model: &NeutralConfig,
+    iface: &NeutralInterface,
+) -> Result<(), RenderError> {
+    if let Some(mc_if) = model
+        .multicast()
+        .and_then(|mc| mc.interfaces.get(&iface.name))
+    {
+        if mc_if.pim_mode == Some(hier_config_ir::PimMode::Sparse) {
+            tree.add_child(node, "ip pim-sparse enable", false, false)?;
+        }
+        if mc_if.igmp_enabled {
+            tree.add_child(node, "ip igmp enable", false, false)?;
+        }
+    }
+    for g in iface.fhrp_groups() {
+        if g.protocol == hier_config_ir::FhrpProtocol::ActiveGateway {
+            if g.virtual_ip != IpAddr::V4(Ipv4Addr::UNSPECIFIED) {
+                tree.add_child(
+                    node,
+                    &format!("active-gateway ip {}", g.virtual_ip),
+                    false,
+                    false,
+                )?;
+            }
+            if let Some(mac) = &g.virtual_mac {
+                tree.add_child(node, &format!("active-gateway ip mac {mac}"), false, false)?;
+            }
+        }
+    }
+    Ok(())
 }
 
 fn emit_aoscx_interface_services(
     tree: &mut Tree,
     node: NodeId,
+    model: &NeutralConfig,
     iface: &NeutralInterface,
+    vendor_ext: Option<&hier_config_ir::VendorExtension>,
 ) -> Result<(), RenderError> {
-    let Some(svc) = iface.services() else {
-        return Ok(());
-    };
-    for helper in &svc.dhcp_helpers {
-        tree.add_child(
-            node,
-            &format!("ip helper-address {}", helper.address),
-            false,
-            false,
-        )?;
+    if let Some(svc) = iface.services() {
+        for helper in &svc.dhcp_helpers {
+            tree.add_child(
+                node,
+                &format!("ip helper-address {}", helper.address),
+                false,
+                false,
+            )?;
+        }
     }
-    if svc.pim_sparse_mode {
-        tree.add_child(node, "ip pim-sparse enable", false, false)?;
+    emit_aoscx_interface_mcast_and_ag(tree, node, model, iface)?;
+    if let Some(svc) = iface.services() {
+        if svc.loop_protect {
+            tree.add_child(node, "loop-protect", false, false)?;
+        }
+        if let Some(vlans) = &svc.loop_protect_vlans {
+            tree.add_child(node, &format!("loop-protect vlan {vlans}"), false, false)?;
+        }
+        if let Some(trust) = &svc.qos_trust {
+            tree.add_child(node, &format!("qos trust {trust}"), false, false)?;
+        }
     }
-    if svc.igmp_enabled {
-        tree.add_child(node, "ip igmp enable", false, false)?;
-    }
-    if let Some(ip) = svc.active_gateway_ip {
-        tree.add_child(node, &format!("active-gateway ip {ip}"), false, false)?;
-    }
-    if let Some(mac) = &svc.active_gateway_mac {
-        tree.add_child(node, &format!("active-gateway ip mac {mac}"), false, false)?;
-    }
-    if svc.loop_protect {
-        tree.add_child(node, "loop-protect", false, false)?;
-    }
-    if let Some(vlans) = &svc.loop_protect_vlans {
-        tree.add_child(node, &format!("loop-protect vlan {vlans}"), false, false)?;
-    }
-    if let Some(trust) = &svc.qos_trust {
-        tree.add_child(node, &format!("qos trust {trust}"), false, false)?;
-    }
-    for (k, v) in &svc.extra_kv {
-        tree.add_child(node, &format!("{k} {v}"), false, false)?;
+    if let Some(kv) = vendor_ext.and_then(|ve| ve.data().interface_extra_kv.get(&iface.name)) {
+        for (k, v) in kv {
+            tree.add_child(node, &format!("{k} {v}"), false, false)?;
+        }
     }
     Ok(())
 }

@@ -308,13 +308,12 @@ interface Vlan10
         vlan10.dhcp_helpers[0].source_interface.as_deref(),
         Some("Loopback0")
     );
-    assert!(
-        lowered
-            .neutral
-            .multicast()
-            .is_some_and(|m| m.interfaces.contains_key("Vlan10"))
-    );
-    assert_eq!(vlan10.pim_local_interface.as_deref(), Some("Loopback0"));
+    let vlan10_mc = lowered
+        .neutral
+        .multicast()
+        .and_then(|m| m.interfaces.get("Vlan10"))
+        .expect("Vlan10 multicast");
+    assert_eq!(vlan10_mc.pim_local_interface.as_deref(), Some("Loopback0"));
 }
 
 #[test]
@@ -346,7 +345,12 @@ interface Vlan10
         .expect("Eth1/1 services");
     assert_eq!(eth.speed.as_deref(), Some("10000"));
     assert_eq!(
-        eth.extra_kv.get("fex associate").map(String::as_str),
+        lowered
+            .vendor_ext
+            .as_deref()
+            .and_then(|ve| ve.data().interface_extra_kv.get("Ethernet1/1"))
+            .and_then(|kv| kv.get("fex associate"))
+            .map(String::as_str),
         Some("101")
     );
     let vlan = lowered.neutral.interfaces["Vlan10"]
@@ -398,19 +402,34 @@ interface lag 10
             .and_then(|s| s.vlan_hello_times.get(&10)),
         Some(&2)
     );
-    let vlan10 = lowered.neutral.interfaces["vlan 10"]
-        .services()
-        .expect("vlan 10 services");
+    let vlan10_iface = &lowered.neutral.interfaces["vlan 10"];
+    let vlan10 = vlan10_iface.services().expect("vlan 10 services");
     assert_eq!(vlan10.dhcp_helpers.len(), 1);
-    assert!(vlan10.pim_sparse_mode);
-    assert!(vlan10.igmp_enabled);
+    let vlan10_mc = lowered
+        .neutral
+        .multicast()
+        .and_then(|m| m.interfaces.get("vlan 10"))
+        .expect("vlan 10 multicast");
+    assert_eq!(vlan10_mc.pim_mode, Some(hier_config_ir::PimMode::Sparse));
+    assert!(vlan10_mc.igmp_enabled);
+    let ag = vlan10_iface
+        .fhrp_groups()
+        .iter()
+        .find(|g| g.protocol == hier_config_ir::FhrpProtocol::ActiveGateway)
+        .expect("active-gateway FHRP group");
     assert_eq!(
-        vlan10.active_gateway_ip,
-        Some("192.0.2.254".parse().expect("v4"))
+        ag.virtual_ip,
+        std::net::IpAddr::V4("192.0.2.254".parse().expect("v4"))
     );
+    assert_eq!(ag.virtual_mac.as_deref(), Some("00:00:5e:00:53:01"));
     assert_eq!(
-        vlan10.active_gateway_mac.as_deref(),
-        Some("00:00:5e:00:53:01")
+        lowered
+            .vendor_ext
+            .as_deref()
+            .and_then(|ve| ve.data().interface_extra_kv.get("vlan 10"))
+            .and_then(|kv| kv.get("ip mtu"))
+            .map(String::as_str),
+        Some("1500")
     );
     let lag10 = lowered.neutral.interfaces["lag 10"]
         .services()

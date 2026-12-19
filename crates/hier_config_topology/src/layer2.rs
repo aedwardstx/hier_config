@@ -1053,7 +1053,7 @@ fn resolve_logical_interface(
                 break;
             }
             depth += 1;
-            let bundle_ep = NodeInterface::new(physical.node.clone(), bundle_name.clone());
+            let bundle_ep = NodeInterface::new(physical.node.clone(), bundle_name.as_str());
             let (resolved_bundle_name, bundle_iface) = snapshot.resolve_interface(&bundle_ep)?;
             if !bundle_iface.is_enabled() {
                 return None;
@@ -1086,7 +1086,7 @@ fn port_framing(snapshot: &NetworkSnapshot, endpoint: &NodeInterface) -> Option<
         return None;
     }
     if let Some(bundle_name) = &iface.bundle_id {
-        let bundle_ep = NodeInterface::new(endpoint.node.clone(), bundle_name.clone());
+        let bundle_ep = NodeInterface::new(endpoint.node.clone(), bundle_name.as_str());
         if let Some((_, parent)) = snapshot.resolve_interface(&bundle_ep)
             && parent.is_enabled()
             && parent.switchport_mode().is_some()

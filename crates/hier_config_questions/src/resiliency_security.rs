@@ -2465,7 +2465,7 @@ mod tests {
 
         let mut mlag_member = NeutralInterface::new("Ethernet1");
         mlag_member.l2_mut().mode = Some(SwitchportMode::Trunk);
-        mlag_member.bundle_id = Some("Port-Channel10".into());
+        mlag_member.set_bundle_id("Port-Channel10");
         leaf.neutral
             .interfaces
             .insert("Ethernet1".to_string(), mlag_member);
@@ -2558,6 +2558,8 @@ mod tests {
                 virtual_ip: IpAddr::V4(Ipv4Addr::new(10, 10, 0, 1)),
                 priority: 100, // Standby
                 preempt: true,
+                virtual_mac: None,
+                auth: None,
             });
         sw1.neutral.interfaces.insert("Vlan10".to_string(), sw1_svi);
 
@@ -2583,6 +2585,8 @@ mod tests {
                 virtual_ip: IpAddr::V4(Ipv4Addr::new(10, 10, 0, 1)),
                 priority: 150, // Active on non-root!
                 preempt: true,
+                virtual_mac: None,
+                auth: None,
             });
         sw2.neutral.interfaces.insert("Vlan10".to_string(), sw2_svi);
 
@@ -2645,7 +2649,7 @@ mod tests {
         let mut r1 = make_dev("r1");
         for i in 1..=2 {
             let mut m = NeutralInterface::new(format!("TenGigabitEthernet0/{i}"));
-            m.bundle_id = Some("Port-Channel1".into());
+            m.set_bundle_id("Port-Channel1");
             m.protocols_mut().eigrp = Some(EigrpInterfaceConfig {
                 bandwidth_kbps: Some(10_000_000), // 10 Gbps
                 ..EigrpInterfaceConfig::default()

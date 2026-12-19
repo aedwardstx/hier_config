@@ -58,6 +58,8 @@ fn bf_8606_fhrp_group_id_reused_on_separate_l2_domains_does_not_collide() {
             virtual_ip: vip6,
             priority: 120,
             preempt: true,
+            virtual_mac: None,
+            auth: None,
         });
     let mut r1_e2 = NeutralInterface::new("Ethernet2");
     r1_e2.l3_mut().ipv6_addresses.push(pfx6("2001:db8:2::1/64"));
@@ -70,6 +72,8 @@ fn bf_8606_fhrp_group_id_reused_on_separate_l2_domains_does_not_collide() {
             virtual_ip: vip6,
             priority: 110,
             preempt: true,
+            virtual_mac: None,
+            auth: None,
         });
     r1.interfaces.insert(r1_e1.name.clone(), r1_e1);
     r1.interfaces.insert(r1_e2.name.clone(), r1_e2);
@@ -86,6 +90,8 @@ fn bf_8606_fhrp_group_id_reused_on_separate_l2_domains_does_not_collide() {
             virtual_ip: vip6,
             priority: 100,
             preempt: true,
+            virtual_mac: None,
+            auth: None,
         });
     let mut r2_e2 = NeutralInterface::new("Ethernet2");
     r2_e2.l3_mut().ipv6_addresses.push(pfx6("2001:db8:2::2/64"));
@@ -98,6 +104,8 @@ fn bf_8606_fhrp_group_id_reused_on_separate_l2_domains_does_not_collide() {
             virtual_ip: vip6,
             priority: 150,
             preempt: true,
+            virtual_mac: None,
+            auth: None,
         });
     r2.interfaces.insert(r2_e1.name.clone(), r2_e1);
     r2.interfaces.insert(r2_e2.name.clone(), r2_e2);
@@ -152,6 +160,8 @@ fn bf_8606_fhrp_group_id_reused_on_separate_subnets_without_l1_does_not_collide(
             virtual_ip: vip6,
             priority: 120,
             preempt: true,
+            virtual_mac: None,
+            auth: None,
         });
     let mut e2 = NeutralInterface::new("Ethernet2");
     e2.l3_mut().ipv6_addresses.push(pfx6("2001:db8:20::1/64"));
@@ -163,6 +173,8 @@ fn bf_8606_fhrp_group_id_reused_on_separate_subnets_without_l1_does_not_collide(
             virtual_ip: vip6,
             priority: 100,
             preempt: true,
+            virtual_mac: None,
+            auth: None,
         });
     r1.interfaces.insert(e1.name.clone(), e1);
     r1.interfaces.insert(e2.name.clone(), e2);

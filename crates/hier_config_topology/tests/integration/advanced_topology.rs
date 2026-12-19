@@ -231,6 +231,8 @@ fn fhrp_vrrp_and_hsrp_active_owner_resolution_with_priority_and_ip_tiebreak() {
             virtual_ip: IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)),
             priority: 120,
             preempt: true,
+            virtual_mac: None,
+            auth: None,
         });
     let mut r1_v20 = routed_iface("Vlan20", "198.51.100.2/24");
     r1_v20
@@ -242,6 +244,8 @@ fn fhrp_vrrp_and_hsrp_active_owner_resolution_with_priority_and_ip_tiebreak() {
             virtual_ip: IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1)),
             priority: 110,
             preempt: true,
+            virtual_mac: None,
+            auth: None,
         });
     r1.interfaces.insert("Vlan10".to_string(), r1_v10);
     r1.interfaces.insert("Vlan20".to_string(), r1_v20);
@@ -257,6 +261,8 @@ fn fhrp_vrrp_and_hsrp_active_owner_resolution_with_priority_and_ip_tiebreak() {
             virtual_ip: IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)),
             priority: 100,
             preempt: false,
+            virtual_mac: None,
+            auth: None,
         });
     let mut r2_v20 = routed_iface("Vlan20", "198.51.100.3/24");
     r2_v20
@@ -268,6 +274,8 @@ fn fhrp_vrrp_and_hsrp_active_owner_resolution_with_priority_and_ip_tiebreak() {
             virtual_ip: IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1)),
             priority: 110,
             preempt: true,
+            virtual_mac: None,
+            auth: None,
         });
     r2.interfaces.insert("Vlan10".to_string(), r2_v10);
     r2.interfaces.insert("Vlan20".to_string(), r2_v20);

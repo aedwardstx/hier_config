@@ -908,6 +908,7 @@ fn lower_interface(
 
     let mut cbac_in: Option<String> = None;
     let mut cbac_out: Option<String> = None;
+    let mut extra_flags: BTreeSet<String> = BTreeSet::new();
 
     // First apply any inherited IOS-XE `source template <name>` lines (#5858)
     // so explicit interface-local commands below override template defaults.
@@ -925,6 +926,7 @@ fn lower_interface(
                     &mut tpl_refs,
                     &mut cbac_in,
                     &mut cbac_out,
+                    &mut extra_flags,
                 );
             }
             consumed.mark(child_id);
@@ -936,7 +938,14 @@ fn lower_interface(
         if child.trim().starts_with("source template ") {
             continue;
         }
-        if lower_interface_child(child, &mut iface, &mut refs, &mut cbac_in, &mut cbac_out) {
+        if lower_interface_child(
+            child,
+            &mut iface,
+            &mut refs,
+            &mut cbac_in,
+            &mut cbac_out,
+            &mut extra_flags,
+        ) {
             consumed.mark(child_id);
         } else if let Some(cost_s) = child.strip_prefix("ip ospf cost ")
             && let Ok(cost) = cost_s.trim().parse::<u32>()
@@ -959,29 +968,39 @@ fn lower_interface(
             refs.push(tref);
         }
     }
+    store_ios_interface_vendor_ext(vendor_ext, &name, cbac_in, cbac_out, extra_flags);
+    model.interfaces.insert(name, iface);
+}
+
+fn store_ios_interface_vendor_ext(
+    vendor_ext: &mut Option<Box<hier_config_ir::VendorExtension>>,
+    name: &str,
+    cbac_in: Option<String>,
+    cbac_out: Option<String>,
+    extra_flags: BTreeSet<String>,
+) {
+    if cbac_in.is_none() && cbac_out.is_none() && extra_flags.is_empty() {
+        return;
+    }
+    let data = vendor_ext
+        .get_or_insert_with(|| {
+            Box::new(hier_config_ir::VendorExtension::for_platform(
+                Platform::CiscoIos,
+            ))
+        })
+        .data_mut();
     if let Some(grp) = cbac_in {
-        vendor_ext
-            .get_or_insert_with(|| {
-                Box::new(hier_config_ir::VendorExtension::for_platform(
-                    Platform::CiscoIos,
-                ))
-            })
-            .data_mut()
-            .interface_cbac_in
-            .insert(name.clone(), grp);
+        data.interface_cbac_in.insert(name.to_string(), grp);
     }
     if let Some(grp) = cbac_out {
-        vendor_ext
-            .get_or_insert_with(|| {
-                Box::new(hier_config_ir::VendorExtension::for_platform(
-                    Platform::CiscoIos,
-                ))
-            })
-            .data_mut()
-            .interface_cbac_out
-            .insert(name.clone(), grp);
+        data.interface_cbac_out.insert(name.to_string(), grp);
     }
-    model.interfaces.insert(name, iface);
+    if !extra_flags.is_empty() {
+        data.interface_extra_flags
+            .entry(name.to_string())
+            .or_default()
+            .extend(extra_flags);
+    }
 }
 
 fn lower_interface_child(
@@ -990,6 +1009,7 @@ fn lower_interface_child(
     refs: &mut Vec<StructureRef>,
     cbac_in: &mut Option<String>,
     cbac_out: &mut Option<String>,
+    extra_flags: &mut BTreeSet<String>,
 ) -> bool {
     let trimmed = child.trim();
     if let Some(desc) = child.strip_prefix("description ") {
@@ -1090,7 +1110,7 @@ fn lower_interface_child(
     }
     lower_interface_isis(trimmed, iface)
         || crate::mpls_codecs::lower_ios_eos_mpls_interface_leaf(trimmed, iface)
-        || lower_interface_l2_and_acl(child, trimmed, iface, refs)
+        || lower_interface_l2_and_acl(child, trimmed, iface, refs, extra_flags)
 }
 
 fn lower_interface_l2_and_acl(
@@ -1098,6 +1118,7 @@ fn lower_interface_l2_and_acl(
     trimmed: &str,
     iface: &mut NeutralInterface,
     refs: &mut Vec<StructureRef>,
+    extra_flags: &mut BTreeSet<String>,
 ) -> bool {
     if let Some(vlan) = parse_dot1q_encap(child) {
         iface.l2_mut().native_vlan = Some(vlan);
@@ -1165,13 +1186,17 @@ fn lower_interface_l2_and_acl(
     if lower_interface_pbr_leaf(child, iface, refs) {
         return true;
     }
-    if lower_interface_services_leaf(trimmed, iface) {
+    if lower_interface_services_leaf(trimmed, iface, extra_flags) {
         return true;
     }
     lower_interface_acl(child, iface, refs)
 }
 
-fn lower_interface_services_leaf(trimmed: &str, iface: &mut NeutralInterface) -> bool {
+fn lower_interface_services_leaf(
+    trimmed: &str,
+    iface: &mut NeutralInterface,
+    extra_flags: &mut BTreeSet<String>,
+) -> bool {
     if let Some(vlan_s) = trimmed.strip_prefix("switchport voice vlan ")
         && let Ok(vlan) = vlan_s.trim().parse::<u16>()
         && (MIN_VLAN_ID..=MAX_VLAN_ID).contains(&vlan)
@@ -1230,7 +1255,7 @@ fn lower_interface_services_leaf(trimmed: &str, iface: &mut NeutralInterface) ->
             | "trust device cisco-phone"
             | "auto qos voip cisco-phone"
     ) {
-        iface.services_mut().extra_flags.insert(trimmed.to_string());
+        extra_flags.insert(trimmed.to_string());
         return true;
     }
     false
@@ -2579,6 +2604,13 @@ fn emit_ios_interface_security_and_state(
     if let Some(cbac) = vendor_ext.and_then(|ve| ve.data().interface_cbac_out.get(canonical_name)) {
         tree.add_child(iface_id, &format!("ip inspect {cbac} out"), true, true)?;
     }
+    if let Some(flags) =
+        vendor_ext.and_then(|ve| ve.data().interface_extra_flags.get(canonical_name))
+    {
+        for flag in flags {
+            tree.add_child(iface_id, flag, true, true)?;
+        }
+    }
     match iface.snmp_trap_link_status() {
         Some(false) => {
             tree.add_child(iface_id, "no snmp trap link-status", true, true)?;
@@ -2707,9 +2739,6 @@ fn emit_interface_l2_and_acl(
                 true,
                 true,
             )?;
-        }
-        for flag in &svc.extra_flags {
-            tree.add_child(iface_id, flag, true, true)?;
         }
     }
     if let Some(pbr) = iface.pbr_policy() {

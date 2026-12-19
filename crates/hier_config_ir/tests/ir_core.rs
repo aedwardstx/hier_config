@@ -8,8 +8,8 @@ use hier_config_ir::{
     NeutralVrf, PlatformCodec, PortRange, PortRangeError, PrefixError, PrefixList, PrefixListEntry,
     REDACTION_PLACEHOLDER, RenderError, RenderMode, ResidualConfig, RoutePolicy, RoutePolicyAction,
     RoutePolicyStatement, SecretValue, StaticRoute, StaticRouteNextHop, StructureId, StructureKind,
-    StructureRef, SwitchportMode, TcpFlags, lower_tree_with_codec, redact_secret_line,
-    render_tree_with_codec, serialize_with_secrets,
+    SwitchportMode, TcpFlags, lower_tree_with_codec, redact_secret_line, render_tree_with_codec,
+    serialize_with_secrets,
 };
 use std::collections::BTreeSet;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
@@ -2174,6 +2174,8 @@ fn wave_a_tristate_merge_and_identity_keyed_protocols_and_keyed_semantic_diff() 
             virtual_ip: IpAddr::V4(Ipv4Addr::new(10, 0, 10, 1)),
             priority: 100,
             preempt: false,
+            virtual_mac: None,
+            auth: None,
         });
     base_eth1.services_mut().speed = Some("10000".to_string());
     base.interfaces.insert("Ethernet1".to_string(), base_eth1);
@@ -2216,8 +2218,10 @@ fn wave_a_tristate_merge_and_identity_keyed_protocols_and_keyed_semantic_diff() 
             virtual_ip: IpAddr::V4(Ipv4Addr::new(10, 0, 10, 1)),
             priority: 120,
             preempt: true,
+            virtual_mac: None,
+            auth: None,
         });
-    ov_eth1.protocols_mut().services = Some(Box::new(InterfaceServicesConfig {
+    ov_eth1.services = Some(Box::new(InterfaceServicesConfig {
         voice_vlan: Some(200),
         ..InterfaceServicesConfig::default()
     }));
@@ -2296,4 +2300,80 @@ fn wave_a_tristate_merge_and_identity_keyed_protocols_and_keyed_semantic_diff() 
         "expected keyed FHRP priority diff, got: {:?}",
         diff.entries.iter().map(|e| &e.path).collect::<Vec<_>>()
     );
+}
+
+#[test]
+fn wave_b_cohesion_fhrp_auth_redaction_and_ipv4_ipv6_symmetry() {
+    use hier_config_ir::{
+        AclEntry, BgpIpv6Neighbor, BgpNeighbor, FhrpProtocol, FirstHopRedundancyGroup,
+        InterfaceConfig, Ipv4Prefix, Ipv6AclLine, Ipv6Prefix, PimMode, SecretValue,
+        VendorExtension,
+    };
+
+    // 1. FHRP ActiveGateway + SecretValue auth redaction
+    let mut cfg = NeutralConfig::new();
+    let mut vlan10 = InterfaceConfig::new("Vlan10");
+    vlan10
+        .protocols_mut()
+        .fhrp_groups
+        .push(FirstHopRedundancyGroup {
+            protocol: FhrpProtocol::ActiveGateway,
+            group_id: 0,
+            virtual_ip: IpAddr::V4(Ipv4Addr::new(192, 0, 2, 254)),
+            priority: 100,
+            preempt: false,
+            virtual_mac: Some("00:00:5e:00:53:01".to_string()),
+            auth: Some(SecretValue::new("super-secret-hsrp-key")),
+        });
+    vlan10.services_mut().loop_protect = true;
+    cfg.interfaces.insert("Vlan10".to_string(), vlan10);
+
+    let mc_if = cfg.multicast_mut().interface_mut("Vlan10");
+    mc_if.pim_mode = Some(PimMode::Sparse);
+    mc_if.pim_local_interface = Some("Loopback0".to_string());
+    mc_if.igmp_enabled = true;
+
+    let json = serde_json::to_string(&cfg).expect("serialize");
+    assert!(
+        !json.contains("super-secret-hsrp-key"),
+        "FHRP auth secret must be redacted in JSON output"
+    );
+    assert!(json.contains("\"active_gateway\""));
+
+    // 2. Ring 2 VendorExtension interface extra_flags / extra_kv
+    let mut ve = VendorExtension::for_platform(Platform::CiscoNxos);
+    ve.data_mut()
+        .interface_extra_kv
+        .entry("Ethernet1/1".to_string())
+        .or_default()
+        .insert("fex associate".to_string(), "101".to_string());
+    assert!(!ve.data().is_empty());
+
+    // 3. Generic AclEntry<P> IPv4/IPv6 symmetry
+    let mut v4: AclEntry<Ipv4Prefix> = AclLine::new(AclAction::Permit);
+    v4.sequence = Some(10);
+    v4.protocol = IpProtocol::Tcp;
+    v4.src_prefix = Some("10.0.0.0/8".parse().expect("v4"));
+
+    let mut v6: AclEntry<Ipv6Prefix> = Ipv6AclLine::new(AclAction::Permit);
+    v6.sequence = Some(10);
+    v6.protocol = IpProtocol::Tcp;
+    v6.src_prefix = Some("2001:db8::/32".parse().expect("v6"));
+    assert_eq!(v4.sequence, v6.sequence);
+    assert_eq!(v4.action, v6.action);
+
+    // 4. Multi-AF BgpNeighbor -> BgpIpv6Neighbor symmetry
+    let mut v6_peer = BgpNeighbor::new("2001:db8::1".parse().expect("ip"));
+    v6_peer.remote_as = Some(65002);
+    v6_peer.route_reflector_client = true;
+    v6_peer.send_community = true;
+    v6_peer.weight = Some(200);
+    let converted = BgpIpv6Neighbor::from_bgp_neighbor(&v6_peer).expect("ipv6 peer");
+    assert_eq!(
+        converted.peer_ip,
+        "2001:db8::1".parse::<Ipv6Addr>().expect("v6")
+    );
+    assert!(converted.route_reflector_client);
+    assert!(converted.send_community);
+    assert_eq!(converted.weight, Some(200));
 }

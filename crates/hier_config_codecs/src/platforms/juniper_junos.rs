@@ -1577,6 +1577,8 @@ fn register_junos_vga(iface: &mut NeutralInterface, vip: IpAddr) {
                 virtual_ip: vip,
                 priority: 255,
                 preempt: true,
+                virtual_mac: None,
+                auth: None,
             });
     }
 }

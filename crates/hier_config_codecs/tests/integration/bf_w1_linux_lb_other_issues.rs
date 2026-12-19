@@ -794,9 +794,7 @@ bgp 65001
         Some(SwitchportMode::Trunk)
     );
     assert_eq!(
-        lowered.neutral.interfaces["GigabitEthernet0/0/1"]
-            .bundle_id
-            .as_deref(),
+        lowered.neutral.interfaces["GigabitEthernet0/0/1"].bundle_id(),
         Some("Eth-Trunk1")
     );
     assert_eq!(lowered.neutral.interfaces["Vlanif10"].vrf(), Some("CORP"));
@@ -885,9 +883,7 @@ bgp 65100
         Some(10)
     );
     assert_eq!(
-        lowered.neutral.interfaces["GigabitEthernet1/0/1"]
-            .bundle_id
-            .as_deref(),
+        lowered.neutral.interfaces["GigabitEthernet1/0/1"].bundle_id(),
         Some("Bridge-Aggregation1")
     );
     assert_eq!(

@@ -59,6 +59,7 @@ const fn fhrp_protocol_name(protocol: FhrpProtocol) -> &'static str {
     match protocol {
         FhrpProtocol::Vrrp => "vrrp",
         FhrpProtocol::Hsrp => "hsrp",
+        FhrpProtocol::ActiveGateway => "active_gateway",
     }
 }
 
@@ -1622,6 +1623,8 @@ mod tests {
                 virtual_ip: IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)),
                 priority: 120,
                 preempt: true,
+                virtual_mac: None,
+                auth: None,
             });
         r1.interfaces.insert("Ethernet1".to_string(), r1_eth0);
         r1.interfaces.insert(
@@ -1640,6 +1643,8 @@ mod tests {
                 virtual_ip: IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)),
                 priority: 100,
                 preempt: true,
+                virtual_mac: None,
+                auth: None,
             });
         r2.interfaces.insert("Ethernet1".to_string(), r2_eth0);
         // Intentional duplicate loopback IP on r2

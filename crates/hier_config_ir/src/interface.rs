@@ -222,9 +222,6 @@ pub struct InterfaceProtocols {
     /// Optional per-interface SNMP link-status trap setting (`Some(false)` = `no snmp trap link-status`, #5686).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub snmp_trap_link_status: Option<bool>,
-    /// Optional per-interface L2/L3 services (DHCP helpers, voice VLAN, `PoE`, speed, PIM/IGMP, sFlow, redirects, `QoS`, flow monitors).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub services: Option<Box<crate::schema::InterfaceServicesConfig>>,
 }
 
 impl InterfaceProtocols {
@@ -241,7 +238,6 @@ impl InterfaceProtocols {
             && self.nac_policy.is_none()
             && self.evpn_esi.is_none()
             && self.snmp_trap_link_status.is_none()
-            && self.services.is_none()
     }
 
     /// Shrinks internal collection capacities to fit.
@@ -270,9 +266,9 @@ pub struct InterfaceConfig {
     /// Optional explicit interface bandwidth in kilobits per second (`kbps`, #10400, LV#43).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bandwidth_kbps: Option<u64>,
-    /// Parent LAG/bundle interface name (e.g. `Port-Channel1`, `ae0`).
+    /// Parent LAG/bundle interface name (e.g. `Port-Channel1`, `ae0`), thin-boxed (`8 B`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub bundle_id: Option<Box<str>>,
+    pub bundle_id: Option<Box<String>>,
     /// Layer 2 switchport capability (`8 B` when absent).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub l2: Option<Box<SwitchportConfig>>,
@@ -288,6 +284,9 @@ pub struct InterfaceConfig {
     /// Optional GRE/IPsec tunnel configuration (`8 B` when absent).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tunnel: Option<Box<TunnelConfig>>,
+    /// Optional per-interface physical/L2/QoS/DHCP services (`8 B` when absent).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub services: Option<Box<crate::schema::InterfaceServicesConfig>>,
 }
 
 /// Compatibility alias for [`InterfaceConfig`].
@@ -308,6 +307,7 @@ impl InterfaceConfig {
             security: None,
             protocols: None,
             tunnel: None,
+            services: None,
         }
     }
 
@@ -331,12 +331,12 @@ impl InterfaceConfig {
     /// Returns the parent LAG/bundle interface name as `&str`, if set.
     #[must_use]
     pub fn bundle_id(&self) -> Option<&str> {
-        self.bundle_id.as_deref()
+        self.bundle_id.as_deref().map(String::as_str)
     }
 
     /// Sets the parent LAG/bundle interface name.
     pub fn set_bundle_id(&mut self, bundle: impl Into<String>) {
-        self.bundle_id = Some(bundle.into().into_boxed_str());
+        self.bundle_id = Some(Box::new(bundle.into()));
     }
 
     /// Returns a mutable reference to [`SwitchportConfig`], allocating on demand.
@@ -373,15 +373,12 @@ impl InterfaceConfig {
     /// Returns this interface's [`crate::schema::InterfaceServicesConfig`], if configured.
     #[must_use]
     pub fn services(&self) -> Option<&crate::schema::InterfaceServicesConfig> {
-        self.protocols
-            .as_deref()
-            .and_then(|p| p.services.as_deref())
+        self.services.as_deref()
     }
 
     /// Returns a mutable reference to this interface's [`crate::schema::InterfaceServicesConfig`], allocating on demand.
     pub fn services_mut(&mut self) -> &mut crate::schema::InterfaceServicesConfig {
-        self.protocols_mut()
-            .services
+        self.services
             .get_or_insert_with(|| Box::new(crate::schema::InterfaceServicesConfig::default()))
     }
 

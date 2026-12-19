@@ -1052,7 +1052,9 @@ fn emit_cisco_ios_multicast(
         } else {
             tree.add_child(tree.root, &hdr, false, false)?
         };
-        if let Some(mode) = icfg.pim_mode {
+        if let Some(mode) = icfg.pim_mode
+            && !(tree.driver.platform == Platform::ArubaAoscx && mode == PimMode::Sparse)
+        {
             tree.add_child(
                 iface_node,
                 &format!("ip pim {}", cisco_pim_mode_str(mode)),

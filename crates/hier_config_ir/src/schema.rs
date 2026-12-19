@@ -31,7 +31,7 @@ use crate::vendor_ext::VendorExtension;
 use crate::vrf_leak::VrfLeakConfig;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::IpAddr;
 use std::sync::Arc;
 
 /// Default VRF name used when a route or interface is in the global routing table.
@@ -158,8 +158,7 @@ pub struct DhcpHelperAddress {
     pub vrf: Option<String>,
 }
 
-/// Boxed per-interface L2/L3 service attributes (`8 B` when absent on [`crate::InterfaceProtocols`]).
-#[allow(clippy::struct_excessive_bools)]
+/// Boxed per-interface physical/L2/`QoS`/DHCP service attributes (`8 B` when absent on [`crate::InterfaceConfig`]).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InterfaceServicesConfig {
     /// Configured DHCP relay / `ip helper-address` targets.
@@ -183,21 +182,6 @@ pub struct InterfaceServicesConfig {
     /// sFlow sampling enablement (`Some(true)` = `sflow enable`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sflow_enabled: Option<bool>,
-    /// Whether PIM sparse-mode is enabled on this interface.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub pim_sparse_mode: bool,
-    /// Optional PIM local-interface override (`pim ipv4 local-interface <iface>`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub pim_local_interface: Option<String>,
-    /// Whether IGMP is enabled on this interface (`ip igmp enable`).
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub igmp_enabled: bool,
-    /// Optional Aruba AOS-CX VSX active-gateway IPv4 address (`active-gateway ip <ip>`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub active_gateway_ip: Option<Ipv4Addr>,
-    /// Optional Aruba AOS-CX VSX active-gateway virtual MAC (`active-gateway ip mac <mac>`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub active_gateway_mac: Option<String>,
     /// Whether loop-protect is enabled on this interface.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub loop_protect: bool,
@@ -216,9 +200,6 @@ pub struct InterfaceServicesConfig {
     /// Optional switchport description (`switchport description <text>`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub switchport_description: Option<String>,
-    /// Per-HSRP-group plaintext authentication secrets (`hsrp <id> / authentication text <key>`).
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub hsrp_auth_text: BTreeMap<u16, SecretValue>,
     /// Optional UDLD port mode (`aggressive`, `normal`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub udld_mode: Option<String>,
@@ -243,12 +224,6 @@ pub struct InterfaceServicesConfig {
     /// Storm-control thresholds keyed by traffic class (`broadcast`, `multicast`, `unknown-unicast`).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub storm_control: BTreeMap<String, String>,
-    /// Additional non-secret per-interface flags/toggles (e.g. `"negotiation auto"`, `"nmsp attachment suppress"`).
-    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
-    pub extra_flags: BTreeSet<String>,
-    /// Additional non-secret per-interface key-value attributes (e.g. `"vsx-sync" -> "active-gateways policies"`).
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub extra_kv: BTreeMap<String, String>,
 }
 /// Action taken by an ACL or prefix-list entry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -260,11 +235,13 @@ pub enum AclAction {
     Deny,
 }
 
-/// Single ordered rule in an IPv4 access control list.
+/// Single ordered rule in an IPv4 or IPv6 access control list, parameterized by prefix type `P`.
 ///
+/// Keeps IPv4 ([`AclLine`]) and IPv6 ([`Ipv6AclLine`]) ACL entries in guaranteed field lockstep.
 /// Supports both numbered IOS/EOS entries (`sequence`) and named Junos terms (`name`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AclLine {
+#[serde(bound(deserialize = "P: Deserialize<'de>"))]
+pub struct AclEntry<P> {
     /// Optional term/line name (used by Junos firewall filters).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
@@ -276,12 +253,12 @@ pub struct AclLine {
     /// IP protocol selector.
     #[serde(default)]
     pub protocol: IpProtocol,
-    /// Source IPv4 prefix (`None` matches any source).
+    /// Source IP prefix (`None` matches any source).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub src_prefix: Option<Ipv4Prefix>,
-    /// Destination IPv4 prefix (`None` matches any destination).
+    pub src_prefix: Option<P>,
+    /// Destination IP prefix (`None` matches any destination).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub dst_prefix: Option<Ipv4Prefix>,
+    pub dst_prefix: Option<P>,
     /// Source L4 port ranges (empty matches any source port).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub src_ports: Vec<PortRange>,
@@ -291,10 +268,10 @@ pub struct AclLine {
     /// Optional TCP flag bitmask match.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tcp_flags: Option<TcpFlags>,
-    /// Optional ICMP type selector.
+    /// Optional ICMP / `ICMPv6` type selector.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub icmp_type: Option<u8>,
-    /// Optional ICMP code selector.
+    /// Optional ICMP / `ICMPv6` code selector.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub icmp_code: Option<u8>,
     /// Whether matches are logged.
@@ -312,7 +289,7 @@ pub struct AclLine {
     /// Optional `DiffServ` Code Point (DSCP) match values (`0..=63`, #8232, #7950).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub dscps: Vec<u8>,
-    /// Optional IPv4 TTL match condition (`ttl eq|neq|gt|lt|range ...`, #8232).
+    /// Optional IPv4 TTL or IPv6 Hop-Limit match condition (`ttl|hop-limit eq|neq|gt|lt|range ...`, #8232).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ttl: Option<TtlMatch>,
     /// Whether this ACE requires an established connection-tracker session (`tracked`, #8232).
@@ -323,8 +300,8 @@ pub struct AclLine {
     pub interface_match: Option<FilterInterfaceMatch>,
 }
 
-impl AclLine {
-    /// Creates an unconstrained [`AclLine`] with the given [`AclAction`].
+impl<P> AclEntry<P> {
+    /// Creates an unconstrained [`AclEntry`] with the given [`AclAction`].
     #[must_use]
     pub const fn new(action: AclAction) -> Self {
         Self {
@@ -350,6 +327,9 @@ impl AclLine {
         }
     }
 }
+
+/// Single ordered rule in an IPv4 access control list.
+pub type AclLine = AclEntry<Ipv4Prefix>;
 
 /// Named IPv4 access control list.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -362,93 +342,7 @@ pub struct IpAccessList {
 }
 
 /// Single ordered rule in an IPv6 access control list.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Ipv6AclLine {
-    /// Optional term/line name.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub name: Option<String>,
-    /// Optional explicit sequence number.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub sequence: Option<u32>,
-    /// Permit or deny action.
-    pub action: AclAction,
-    /// IP protocol selector.
-    #[serde(default)]
-    pub protocol: IpProtocol,
-    /// Source IPv6 prefix (`None` matches any source).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub src_prefix: Option<Ipv6Prefix>,
-    /// Destination IPv6 prefix (`None` matches any destination).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub dst_prefix: Option<Ipv6Prefix>,
-    /// Source L4 port ranges (empty matches any source port).
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub src_ports: Vec<PortRange>,
-    /// Destination L4 port ranges (empty matches any destination port).
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub dst_ports: Vec<PortRange>,
-    /// Optional TCP flag bitmask match.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub tcp_flags: Option<TcpFlags>,
-    /// Optional `ICMPv6` type selector.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub icmp_type: Option<u8>,
-    /// Optional `ICMPv6` code selector.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub icmp_code: Option<u8>,
-    /// Whether matches are logged.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub log: bool,
-    /// Optional source network object-group name (`object-group <name>`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub src_object_group: Option<String>,
-    /// Optional destination network object-group name (`object-group <name>`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub dst_object_group: Option<String>,
-    /// Optional service object-group name (`object-group <name>`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub service_object_group: Option<String>,
-    /// Optional `DiffServ` Code Point (DSCP) match values (`0..=63`, #8232, #7950).
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub dscps: Vec<u8>,
-    /// Optional IPv6 Hop-Limit match condition (`hop-limit eq|neq|gt|lt|range ...`, #8232).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub ttl: Option<TtlMatch>,
-    /// Whether this ACE requires an established connection-tracker session (`tracked`, #8232).
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub tracked: bool,
-    /// Optional Junos `from interface` / `from interface-group` match condition (#6186).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub interface_match: Option<FilterInterfaceMatch>,
-}
-
-impl Ipv6AclLine {
-    /// Creates an unconstrained [`Ipv6AclLine`] with the given [`AclAction`].
-    #[must_use]
-    pub const fn new(action: AclAction) -> Self {
-        Self {
-            name: None,
-            sequence: None,
-            action,
-            protocol: IpProtocol::Any,
-            src_prefix: None,
-            dst_prefix: None,
-            src_ports: Vec::new(),
-            dst_ports: Vec::new(),
-            tcp_flags: None,
-            icmp_type: None,
-            icmp_code: None,
-            log: false,
-            src_object_group: None,
-            dst_object_group: None,
-            service_object_group: None,
-            dscps: Vec::new(),
-            ttl: None,
-            tracked: false,
-            interface_match: None,
-        }
-    }
-}
+pub type Ipv6AclLine = AclEntry<Ipv6Prefix>;
 
 /// Named IPv6 access control list.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

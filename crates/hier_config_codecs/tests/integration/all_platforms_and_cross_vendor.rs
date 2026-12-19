@@ -695,9 +695,7 @@ router static
         Some(100)
     );
     assert_eq!(
-        lowered.neutral.interfaces["TenGigE0/0/0/2"]
-            .bundle_id
-            .as_deref(),
+        lowered.neutral.interfaces["TenGigE0/0/0/2"].bundle_id(),
         Some("Bundle-Ether10")
     );
     assert!(!lowered.neutral.interfaces["Bundle-Ether10"].is_enabled());

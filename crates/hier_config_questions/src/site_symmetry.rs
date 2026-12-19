@@ -1224,6 +1224,8 @@ mod tests {
                 virtual_ip: IpAddr::V4(Ipv4Addr::new(10, site_idx, 10, 254)),
                 priority: 110,
                 preempt: true,
+                virtual_mac: None,
+                auth: None,
             });
         model.interfaces.insert("Vlan10".to_string(), svi);
 

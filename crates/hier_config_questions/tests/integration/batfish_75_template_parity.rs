@@ -79,6 +79,8 @@ fn build_vrrp_snapshot() -> NetworkSnapshot {
             virtual_ip: IpAddr::V4(Ipv4Addr::new(10, 10, 0, 1)),
             priority: 150,
             preempt: true,
+            virtual_mac: None,
+            auth: None,
         });
     // Add an HSRP group on the same interface to prove VrrpPropertiesQuestion filters it out.
     r1_vlan10
@@ -90,6 +92,8 @@ fn build_vrrp_snapshot() -> NetworkSnapshot {
             virtual_ip: IpAddr::V4(Ipv4Addr::new(10, 10, 0, 254)),
             priority: 200,
             preempt: true,
+            virtual_mac: None,
+            auth: None,
         });
     r1.interfaces.insert("Vlan10".to_string(), r1_vlan10);
 
@@ -105,6 +109,8 @@ fn build_vrrp_snapshot() -> NetworkSnapshot {
             virtual_ip: IpAddr::V4(Ipv4Addr::new(10, 20, 0, 1)),
             priority: 120,
             preempt: false,
+            virtual_mac: None,
+            auth: None,
         });
     r1.interfaces.insert("Vlan20".to_string(), r1_vlan20);
 
@@ -119,6 +125,8 @@ fn build_vrrp_snapshot() -> NetworkSnapshot {
             virtual_ip: IpAddr::V4(Ipv4Addr::new(10, 10, 0, 1)),
             priority: 100,
             preempt: false,
+            virtual_mac: None,
+            auth: None,
         });
     r2.interfaces.insert("Vlan10".to_string(), r2_vlan10);
 

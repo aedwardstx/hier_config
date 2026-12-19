@@ -136,7 +136,7 @@ fn mlag_orphan_port_detected_and_cleared_when_remediated() {
         .interfaces
         .get_mut("Ethernet10")
         .expect("eth10")
-        .bundle_id = Some("Port-Channel20".into());
+        .set_bundle_id("Port-Channel20");
     let snap_fixed = NetworkSnapshot::new().with_device("leaf1", leaf);
     let dp_fixed = Dataplane::from_snapshot(&snap_fixed);
     let fixed_orphans: Vec<_> = find_resiliency_issues(&dp_fixed)
@@ -202,6 +202,8 @@ fn fhrp_stp_trombone_detected_and_cleared_when_aligned() {
                 virtual_ip: IpAddr::V4(Ipv4Addr::new(10, 20, 0, 1)),
                 priority: sw1_vrrp_prio,
                 preempt: true,
+                virtual_mac: None,
+                auth: None,
             });
         sw1.neutral.interfaces.insert("Vlan20".to_string(), sw1_v20);
 
@@ -227,6 +229,8 @@ fn fhrp_stp_trombone_detected_and_cleared_when_aligned() {
                 virtual_ip: IpAddr::V4(Ipv4Addr::new(10, 20, 0, 1)),
                 priority: sw2_vrrp_prio,
                 preempt: true,
+                virtual_mac: None,
+                auth: None,
             });
         sw2.neutral.interfaces.insert("Vlan20".to_string(), sw2_v20);
 
