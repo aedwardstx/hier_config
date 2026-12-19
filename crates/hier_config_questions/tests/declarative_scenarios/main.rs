@@ -2518,3 +2518,311 @@ set interfaces irb unit 10 virtual-gateway-v4-mac 00:00:5e:00:01:01
     .expect("junos vga");
     assert!(!jv_dev.neutral.interfaces.is_empty());
 }
+
+#[test]
+#[allow(clippy::too_many_lines, clippy::cognitive_complexity)]
+fn neutral_v3_validate_deep_merge_tombstones_and_af_symmetry_hooks() {
+    use hier_config_ir::{
+        AclAction, AclLine, BgpInterfaceNeighbor, BgpIpv6Neighbor, BgpIpv6UnicastConfig,
+        BgpMaximumPrefix, BgpNeighbor, BgpPeerGroup, BgpProcess, DiagnosticSeverity, FhrpProtocol,
+        FirstHopRedundancyGroup, InterfaceConfig, IpAccessList, Ipv6AccessList, Ipv6AclLine,
+        MergeOptions, NeutralVlan, NeutralVrf, OspfArea, OspfProcess, QosClassMap,
+        QosClassMatchClause, QosClassMatchMode, QosMatchCriterion, SwitchportMode,
+    };
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+
+    // 1. Strict serde(deny_unknown_fields) rejects typos while preserving custom.
+    assert!(
+        serde_json::from_str::<NeutralConfig>(
+            r#"{"interfaces": {"Ethernet1": {"name": "Ethernet1", "mtuu": 9000}}}"#,
+        )
+        .is_err()
+    );
+    let custom_cfg: NeutralConfig =
+        serde_json::from_str(r#"{"custom": {"site": "dc1"}}"#).expect("custom");
+    assert!(custom_cfg.validate().is_empty());
+
+    // 2. Semantic validator exercises every invariant branch.
+    let mut bad = NeutralConfig::new();
+    bad.switching_mut().vlans.insert(0, NeutralVlan::new(0));
+    bad.switching_mut().vlans.insert(10, NeutralVlan::new(4095));
+
+    let mut v4_acl = IpAccessList {
+        name: "ACL4".to_string(),
+        lines: Vec::new(),
+    };
+    let mut l4 = AclLine::new(AclAction::Permit);
+    l4.dscps.push(64);
+    v4_acl.lines.push(l4);
+    bad.security_mut()
+        .ipv4_acls
+        .insert("ACL4".to_string(), v4_acl);
+
+    let mut v6_acl = Ipv6AccessList {
+        name: "ACL6".to_string(),
+        lines: Vec::new(),
+    };
+    let mut l6 = Ipv6AclLine::new(AclAction::Permit);
+    l6.dscps.push(99);
+    v6_acl.lines.push(l6);
+    bad.security_mut()
+        .ipv6_acls
+        .insert("ACL6".to_string(), v6_acl);
+
+    let mut qm = QosClassMap::new("QM1", QosClassMatchMode::MatchAll);
+    qm.clauses
+        .push(QosClassMatchClause::positive(QosMatchCriterion::Dscp(
+            vec![70],
+        )));
+    bad.services_mut()
+        .qos_class_maps
+        .insert("QM1".to_string(), qm);
+
+    let mut e1 = InterfaceConfig::new("Ethernet1");
+    e1.l2_mut().mode = Some(SwitchportMode::Access);
+    e1.l2_mut().access_vlan = Some(0);
+    e1.l2_mut().native_vlan = Some(4095);
+    e1.services_mut().voice_vlan = Some(0);
+    e1.l3_mut()
+        .ipv4_addresses
+        .push("10.1.0.1/24".parse().expect("v4"));
+    e1.l3_mut()
+        .ipv6_addresses
+        .push("2001:db8:1::1/64".parse().expect("v6"));
+    e1.bundle_id = Some(Box::new("Ethernet1".to_string()));
+    e1.security_mut().ingress_ipv4_acl = Some("MISSING_ACL".to_string());
+    bad.interfaces.insert("Ethernet1".to_string(), e1);
+
+    let mut e2 = InterfaceConfig::new("Ethernet2");
+    e2.l3_mut()
+        .ipv4_addresses
+        .push("10.1.0.2/24".parse().expect("v4"));
+    e2.l3_mut()
+        .ipv6_addresses
+        .push("2001:db8:1::2/64".parse().expect("v6"));
+    e2.bundle_id = Some(Box::new("Po99".to_string()));
+    bad.interfaces.insert("Ethernet2".to_string(), e2);
+
+    let mut e3 = InterfaceConfig::new("Ethernet3");
+    e3.l3_mut().unnumbered_donor = Some("Ethernet4".to_string());
+    bad.interfaces.insert("Ethernet3".to_string(), e3);
+    let mut e4 = InterfaceConfig::new("Ethernet4");
+    e4.l3_mut().unnumbered_donor = Some("Ethernet3".to_string());
+    bad.interfaces.insert("Ethernet4".to_string(), e4);
+
+    let mut bad_bgp = BgpProcess::new(65001);
+    bad_bgp.neighbors.insert(
+        IpAddr::V4(Ipv4Addr::new(10, 9, 0, 1)),
+        BgpNeighbor::new(IpAddr::V4(Ipv4Addr::new(10, 9, 0, 1))),
+    );
+    bad.routing.bgp_processes.push(bad_bgp);
+
+    let mut bad_ospf = OspfProcess::new("1");
+    bad_ospf.areas.insert(
+        10,
+        OspfArea {
+            id: 10,
+            stub: true,
+            nssa: true,
+        },
+    );
+    bad.routing.ospf_processes.push(bad_ospf);
+
+    let diags = bad.validate();
+    assert!(
+        diags
+            .iter()
+            .any(|d| d.severity == DiagnosticSeverity::Error)
+    );
+    assert!(
+        diags
+            .iter()
+            .any(|d| d.severity == DiagnosticSeverity::Warning)
+    );
+
+    // 3. Second-order deep merge, tombstones, boolean overrides, and BgpAfPeerSettings projection.
+    let peer1 = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1));
+    let peer2 = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2));
+    let v6_peer: Ipv6Addr = "2001:db8::1".parse().expect("v6");
+
+    let mut pod = NeutralConfig::new()
+        .with_vrf(NeutralVrf::new("TENANT"))
+        .with_vlan(NeutralVlan::new(100))
+        .with_vlan(NeutralVlan::new(200));
+
+    let mut if1 = InterfaceConfig::new("Ethernet1");
+    if1.l3_mut().local_proxy_arp = true;
+    if1.l3_mut().ipv4_forwarding_enabled = true;
+    if1.l3_mut().urpf_allow_default = true;
+    if1.services_mut().loop_protect = true;
+    if1.services_mut().ipv6_enabled = true;
+    if1.protocols_mut()
+        .fhrp_groups
+        .push(FirstHopRedundancyGroup {
+            protocol: FhrpProtocol::Hsrp,
+            group_id: 1,
+            virtual_ip: IpAddr::V4(Ipv4Addr::new(10, 1, 0, 254)),
+            priority: 110,
+            preempt: true,
+            virtual_mac: None,
+            auth: None,
+        });
+    pod.interfaces.insert("Ethernet1".to_string(), if1);
+    pod.interfaces
+        .insert("Ethernet9".to_string(), InterfaceConfig::new("Ethernet9"));
+
+    let mut bgp_pod = BgpProcess::new(65001);
+    bgp_pod.multipath_relax = true;
+    bgp_pod.deterministic_med = true;
+    bgp_pod.always_compare_med = true;
+    bgp_pod.redistribute_connected = true;
+    bgp_pod.redistribute_static = true;
+    bgp_pod.redistribute_ospf = true;
+    bgp_pod.redistribute_rip = true;
+    bgp_pod.redistribute_eigrp = true;
+    bgp_pod.auto_summary = true;
+
+    let mut pg_pod = BgpPeerGroup::new("SPINE");
+    pg_pod.remote_as = Some(65000);
+    pg_pod.as_override = true;
+    assert!(pg_pod.af_settings().as_override);
+    bgp_pod.peer_groups.insert("SPINE".to_string(), pg_pod);
+
+    let mut nbr1 = BgpNeighbor::new(peer1);
+    nbr1.remote_as = Some(65000);
+    nbr1.peer_group = Some("SPINE".to_string());
+    nbr1.next_hop_self = true;
+    nbr1.route_reflector_client = true;
+    nbr1.send_community = true;
+    nbr1.send_extended_community = true;
+    nbr1.default_originate = true;
+    nbr1.as_override = true;
+    nbr1.maximum_prefix = Some(BgpMaximumPrefix::new(5000));
+    assert_eq!(
+        nbr1.af_settings().maximum_prefix.map(|m| m.limit),
+        Some(5000)
+    );
+    bgp_pod.neighbors.insert(peer1, nbr1);
+    bgp_pod.neighbors.insert(peer2, BgpNeighbor::new(peer2));
+
+    bgp_pod.interface_neighbors.insert(
+        "Ethernet1".to_string(),
+        BgpInterfaceNeighbor {
+            interface: "Ethernet1".to_string(),
+            peer_group: Some("SPINE".to_string()),
+            remote_as: Some(65000),
+            remote_as_external: false,
+            extended_nexthop: false,
+        },
+    );
+
+    let mut v6_nbr_pod = BgpIpv6Neighbor::new(v6_peer);
+    v6_nbr_pod.allowas_in = Some(2);
+    v6_nbr_pod.as_override = true;
+    assert!(v6_nbr_pod.af_settings().as_override);
+    let mut v6_af_pod = BgpIpv6UnicastConfig::default();
+    v6_af_pod.activated_neighbors.push(v6_nbr_pod);
+    bgp_pod.ipv6_unicast = Some(v6_af_pod);
+    pod.routing.bgp_processes.push(bgp_pod);
+
+    let mut ospf_pod = OspfProcess::new("1");
+    ospf_pod.areas.insert(
+        10,
+        OspfArea {
+            id: 10,
+            stub: true,
+            nssa: false,
+        },
+    );
+    pod.routing.ospf_processes.push(ospf_pod);
+
+    let mut leaf = NeutralConfig::new();
+    let mut bgp_leaf = BgpProcess::new(65001);
+    let mut pg_leaf = BgpPeerGroup::new("SPINE");
+    pg_leaf.description = Some("spine-pg".to_string());
+    bgp_leaf.peer_groups.insert("SPINE".to_string(), pg_leaf);
+    let mut nbr1_leaf = BgpNeighbor::new(peer1);
+    nbr1_leaf.description = Some("spine-01".to_string());
+    bgp_leaf.neighbors.insert(peer1, nbr1_leaf);
+    bgp_leaf.interface_neighbors.insert(
+        "Ethernet1".to_string(),
+        BgpInterfaceNeighbor {
+            interface: "Ethernet1".to_string(),
+            peer_group: None,
+            remote_as: None,
+            remote_as_external: false,
+            extended_nexthop: true,
+        },
+    );
+    let mut v6_af_leaf = BgpIpv6UnicastConfig::default();
+    let mut v6_nbr_leaf = BgpIpv6Neighbor::new(v6_peer);
+    v6_nbr_leaf.route_policy_in = Some("V6_IN".to_string());
+    v6_af_leaf.activated_neighbors.push(v6_nbr_leaf);
+    bgp_leaf.ipv6_unicast = Some(v6_af_leaf);
+    leaf.routing.bgp_processes.push(bgp_leaf);
+    let mut ospf_leaf = OspfProcess::new("1");
+    ospf_leaf.areas.insert(
+        10,
+        OspfArea {
+            id: 10,
+            stub: false,
+            nssa: false,
+        },
+    );
+    leaf.routing.ospf_processes.push(ospf_leaf);
+
+    let opts = MergeOptions::default()
+        .without_interface("Ethernet9")
+        .without_vrf("TENANT")
+        .without_vlan(200)
+        .without_bgp_neighbor("default", peer2)
+        .with_bool_override("interfaces.Ethernet1.l3.local_proxy_arp", false)
+        .with_bool_override("interfaces.Ethernet1.l3.ipv4_forwarding_enabled", false)
+        .with_bool_override("interfaces.Ethernet1.l3.urpf_allow_default", false)
+        .with_bool_override("interfaces.Ethernet1.services.loop_protect", false)
+        .with_bool_override("interfaces.Ethernet1.services.ipv6_enabled", false)
+        .with_bool_override("interfaces.Ethernet1.fhrp.hsrp.1.preempt", false)
+        .with_bool_override("routing.bgp.default.65001.multipath_relax", false)
+        .with_bool_override("routing.bgp.default.65001.deterministic_med", false)
+        .with_bool_override("routing.bgp.default.65001.always_compare_med", false)
+        .with_bool_override("routing.bgp.default.65001.redistribute_connected", false)
+        .with_bool_override("routing.bgp.default.65001.redistribute_static", false)
+        .with_bool_override("routing.bgp.default.65001.redistribute_ospf", false)
+        .with_bool_override("routing.bgp.default.65001.redistribute_rip", false)
+        .with_bool_override("routing.bgp.default.65001.redistribute_eigrp", false)
+        .with_bool_override("routing.bgp.default.65001.auto_summary", false)
+        .with_bool_override(
+            "routing.bgp.default.65001.neighbors.10.0.0.1.enabled",
+            false,
+        )
+        .with_bool_override(
+            "routing.bgp.default.65001.neighbors.10.0.0.1.next_hop_self",
+            false,
+        )
+        .with_bool_override(
+            "routing.bgp.default.65001.neighbors.10.0.0.1.route_reflector_client",
+            false,
+        )
+        .with_bool_override(
+            "routing.bgp.default.65001.neighbors.10.0.0.1.send_community",
+            false,
+        )
+        .with_bool_override(
+            "routing.bgp.default.65001.neighbors.10.0.0.1.send_extended_community",
+            false,
+        )
+        .with_bool_override(
+            "routing.bgp.default.65001.neighbors.10.0.0.1.default_originate",
+            false,
+        );
+
+    let merged = pod.merge_with_opts(&leaf, opts);
+    assert!(!merged.interfaces.contains_key("Ethernet9"));
+    assert!(!merged.vrfs.contains_key("TENANT"));
+    assert_eq!(
+        merged.routing.bgp_processes[0].neighbors[&peer1].remote_as,
+        Some(65000)
+    );
+    assert!(!merged.routing.bgp_processes[0].neighbors[&peer1].enabled);
+    assert!(merged.routing.ospf_processes[0].areas[&10].stub);
+}
