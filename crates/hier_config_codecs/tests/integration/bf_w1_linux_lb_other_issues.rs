@@ -4,8 +4,8 @@
 #![allow(clippy::cognitive_complexity)]
 
 use crate::common::{
-    assert_all, assert_defs, assert_eqs, assert_refs, bgp0, ip_pfx, ip4, ipv4_acl, lower_raw,
-    net_group, nh_ip, render_and_relower, strs, v4_pfx,
+    assert_all, assert_eqs, bgp0, ip_pfx, ip4, ipv4_acl, lower_raw, net_group, nh_ip,
+    render_and_relower, strs, v4_pfx,
 };
 use hier_config_codecs::frr_cumulus_codecs::{
     expand_nclu_interface_glob, parse_frr_cumulus_sonic_config,
@@ -207,10 +207,12 @@ iface bond1
     let model = parse_frr_cumulus_sonic_config(cfg);
     assert!(model.vrfs.contains_key("mgmt"));
     let mlag = model.mlag().expect("mlag domain");
-    assert_eq!(mlag.domain_id, "44:38:39:ff:00:01");
-    assert_eq!(mlag.peer_link.as_deref(), Some("peerlink.4094"));
-    assert_eq!(mlag.peer_address, Some(ip4(169, 254, 1, 2)));
-    assert_eq!(mlag.member_lags.get(&1).map(String::as_str), Some("bond1"));
+    assert_eqs!(
+        mlag.domain_id => "44:38:39:ff:00:01",
+        mlag.peer_link.as_deref() => Some("peerlink.4094"),
+        mlag.peer_address => Some(ip4(169, 254, 1, 2)),
+        mlag.member_lags.get(&1).map(String::as_str) => Some("bond1"),
+    );
 }
 
 #[test]
@@ -224,12 +226,13 @@ interface vlan10-v0 vrf tenant1
 !
 ";
     let model = parse_frr_cumulus_sonic_config(cfg);
-    let i1 = &model.interfaces["vlan10"];
-    let i2 = &model.interfaces["vlan10-v0"];
-    assert_eq!(i1.vrf(), Some("tenant1"));
-    assert_eq!(i2.vrf(), Some("tenant1"));
-    assert_eq!(i1.ipv4_addresses(), vec![v4_pfx("10.10.10.2/24")]);
-    assert_eq!(i2.ipv4_addresses(), vec![v4_pfx("10.10.10.1/24")]);
+    let (i1, i2) = (&model.interfaces["vlan10"], &model.interfaces["vlan10-v0"]);
+    assert_eqs!(
+        i1.vrf() => Some("tenant1"),
+        i2.vrf() => Some("tenant1"),
+        i1.ipv4_addresses() => vec![v4_pfx("10.10.10.2/24")],
+        i2.ipv4_addresses() => vec![v4_pfx("10.10.10.1/24")],
+    );
 }
 
 #[test]
@@ -244,30 +247,22 @@ router bgp 65010
 !
 ";
     let model = parse_frr_cumulus_sonic_config(cfg);
-    assert!(model.routing.bgp_processes[0].multipath_relax);
-    assert!(model.routing.bgp_processes[0].deterministic_med);
-    let nbr = &model.routing.bgp_processes[0].neighbors[&ip4(192, 0, 2, 2)];
-    assert!(nbr.default_originate);
+    let bgp = bgp0(&model);
+    let nbr = &bgp.neighbors[&ip4(192, 0, 2, 2)];
+    let ov = parse_frr_cumulus_sonic_config(
+        "frr defaults datacenter\nrouter bgp 65010\n no bgp deterministic-med\n!\n",
+    );
+    let trad = parse_frr_cumulus_sonic_config("frr defaults traditional\nrouter bgp 65010\n!\n");
+    assert_all!(
+        bgp.multipath_relax,
+        bgp.deterministic_med,
+        nbr.default_originate,
+        bgp0(&ov).multipath_relax,
+        !bgp0(&ov).deterministic_med,
+        !bgp0(&trad).multipath_relax,
+        !bgp0(&trad).deterministic_med,
+    );
     assert_eq!(nbr.default_originate_route_map.as_deref(), Some("ORIG_DEF"));
-
-    let override_no_det = "\
-frr defaults datacenter
-router bgp 65010
- no bgp deterministic-med
-!
-";
-    let ov_model = parse_frr_cumulus_sonic_config(override_no_det);
-    assert!(ov_model.routing.bgp_processes[0].multipath_relax);
-    assert!(!ov_model.routing.bgp_processes[0].deterministic_med);
-
-    let traditional = "\
-frr defaults traditional
-router bgp 65010
-!
-";
-    let trad_model = parse_frr_cumulus_sonic_config(traditional);
-    assert!(!trad_model.routing.bgp_processes[0].multipath_relax);
-    assert!(!trad_model.routing.bgp_processes[0].deterministic_med);
 }
 
 #[test]
@@ -359,27 +354,32 @@ router bgp 65001
     parse_a10_slb(cfg, &mut model);
 
     let apl = &model.policy.as_path_lists["ALLOW_65002"];
-    assert!(apl.matches(&[65002]));
-    assert!(apl.matches(&[65001, 65002, 65003]));
-    assert!(!apl.matches(&[65001, 65003]));
-
-    let bgp = &model.routing.bgp_processes[0];
-    assert!(bgp.multipath_relax);
-    assert!(bgp.bestpath_med_missing_as_worst);
-    assert_eq!(bgp.default_local_preference, Some(150));
-    assert_eq!(bgp.maximum_paths, Some(4));
-    let nbr = bgp.neighbors.get(&ip4(192, 0, 2, 2)).expect("neighbor");
-    assert_eq!(nbr.filter_list_in.as_deref(), Some("ALLOW_65002"));
+    let bgp = bgp0(&model);
+    let nbr = &bgp.neighbors[&ip4(192, 0, 2, 2)];
+    assert_all!(
+        apl.matches(&[65002]),
+        apl.matches(&[65001, 65002, 65003]),
+        !apl.matches(&[65001, 65003]),
+        bgp.multipath_relax,
+        bgp.bestpath_med_missing_as_worst,
+    );
+    assert_eqs!(
+        bgp.default_local_preference => Some(150),
+        bgp.maximum_paths => Some(4),
+        nbr.filter_list_in.as_deref() => Some("ALLOW_65002"),
+    );
 }
 
 #[test]
 fn bf_3199_f5_builtin_monitors_profiles_and_persistence() {
-    assert!(is_f5_builtin_monitor("/Common/http"));
-    assert!(is_f5_builtin_monitor("/Common/gateway_icmp"));
-    assert!(is_f5_builtin_profile("/Common/fastL4"));
-    assert!(is_f5_builtin_profile("/Common/tcp"));
-    assert!(is_f5_builtin_persistence("/Common/source_addr"));
-    assert!(is_f5_builtin_persistence("/Common/cookie"));
+    assert_all!(
+        is_f5_builtin_monitor("/Common/http"),
+        is_f5_builtin_monitor("/Common/gateway_icmp"),
+        is_f5_builtin_profile("/Common/fastL4"),
+        is_f5_builtin_profile("/Common/tcp"),
+        is_f5_builtin_persistence("/Common/source_addr"),
+        is_f5_builtin_persistence("/Common/cookie"),
+    );
 
     let cfg = "\
 ltm profile http /Common/custom_http {
@@ -517,18 +517,19 @@ router bgp 65001
 !
 ";
     let model = parse_f5_tmsh_config(cfg);
-    assert!(model.policy.prefix_lists.contains_key("EXPORT_VIPS"));
-    assert!(model.policy.route_policies.contains_key("TO_UPSTREAM"));
-    let bgp = &model.routing.bgp_processes[0];
-    assert_eq!(bgp.local_as, 65001);
-    assert!(bgp.redistribute_static);
-    assert_eq!(
-        bgp.redistribute_static_policy.as_deref(),
-        Some("TO_UPSTREAM")
+    let bgp = bgp0(&model);
+    assert_all!(
+        model.policy.prefix_lists.contains_key("EXPORT_VIPS"),
+        model.policy.route_policies.contains_key("TO_UPSTREAM"),
+        bgp.redistribute_static,
+        bgp.aggregates[0].summary_only,
+        bgp.networks.contains(&ip_pfx("203.0.113.55/32")),
     );
-    assert_eq!(bgp.aggregates.len(), 1);
-    assert!(bgp.aggregates[0].summary_only);
-    assert!(bgp.networks.contains(&ip_pfx("203.0.113.55/32")));
+    assert_eqs!(
+        bgp.local_as => 65001,
+        bgp.redistribute_static_policy.as_deref() => Some("TO_UPSTREAM"),
+        bgp.aggregates.len() => 1,
+    );
 }
 
 #[test]

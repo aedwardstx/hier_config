@@ -9,10 +9,29 @@
 //! 4. Idempotent second emit (`emit(lower(emit(model))) == emit(model)`).
 
 use crate::common::{
-    assert_all, assert_eqs, assert_has_stanzas, assert_secrets_not_leaked,
-    assert_zero_residual_and_lossless, bgp0, lower_raw, mgmt, svc,
+    assert_all, assert_eqs, assert_has_stanzas, assert_no_secret_in_ext,
+    assert_render_lines_contain, assert_render_lines_exact, assert_secrets_not_leaked,
+    assert_zero_residual, assert_zero_residual_and_lossless, bgp0, ip4,
+    load_scenario_device_config, lower_raw, mgmt, net_group, render_config, rendered_children,
+    repo_root, svc,
 };
 use hier_config_core::Platform;
+use hier_config_ir::{BgpMaximumPrefix, RenderMode};
+
+#[allow(clippy::unnecessary_wraps)]
+const fn max_pfx(
+    limit: u32,
+    threshold_pct: Option<u8>,
+    warning_only: bool,
+    restart_minutes: Option<u16>,
+) -> Option<BgpMaximumPrefix> {
+    Some(BgpMaximumPrefix {
+        limit,
+        threshold_pct,
+        warning_only,
+        restart_minutes,
+    })
+}
 
 #[test]
 #[allow(clippy::too_many_lines)]
@@ -374,20 +393,11 @@ hostname "procurve-sec"
 tacacs-server host 198.51.100.5 encrypted-key "FAKE_SECRET_DO_NOT_LEAK"
 "#;
     let lowered = lower_raw(Platform::HpProcurve, raw);
-    if let Some(ext) = lowered.vendor_ext.as_deref() {
-        let json = serde_json::to_string(ext).expect("serialize vendor_ext");
-        assert!(
-            !json.contains("FAKE_SECRET_DO_NOT_LEAK"),
-            "secret leaked into VendorExtension: {json}"
-        );
-    }
-    let m = mgmt(&lowered.neutral);
-    let mgmt_json = serde_json::to_string(m).expect("serialize management");
-    assert!(
-        !mgmt_json.contains("FAKE_SECRET_DO_NOT_LEAK"),
-        "secret leaked in ManagementConfig JSON: {mgmt_json}"
-    );
-    let key = m.aaa.server_groups["tacacs+"].servers[0].key.as_ref();
+    assert_no_secret_in_ext(&lowered, &["FAKE_SECRET_DO_NOT_LEAK"]);
+    assert_secrets_not_leaked(&lowered, &["FAKE_SECRET_DO_NOT_LEAK"]);
+    let key = mgmt(&lowered.neutral).aaa.server_groups["tacacs+"].servers[0]
+        .key
+        .as_ref();
     assert_eq!(
         key.map(hier_config_ir::SecretValue::reveal),
         Some("FAKE_SECRET_DO_NOT_LEAK")
@@ -706,9 +716,9 @@ router bgp 65010
 }
 
 #[test]
+#[allow(clippy::too_many_lines, clippy::cognitive_complexity)]
 fn bgp_maximum_prefix_roundtrip_zero_residual_across_vendors() {
-    use hier_config_ir::{BgpMaximumPrefix, SwitchportMode, TunnelMode};
-    use std::net::IpAddr;
+    use hier_config_ir::{SwitchportMode, TunnelMode};
 
     // Cisco IOS: neighbor + peer-group + IPv6 AF maximum-prefix with threshold, restart, warning-only.
     let ios_raw = r"
@@ -738,53 +748,19 @@ router bgp 65000
 ";
     let ios = assert_zero_residual_and_lossless(Platform::CiscoIos, ios_raw);
     let m = &ios.neutral;
-    assert_eq!(
-        m.interfaces["Tunnel5"]
-            .tunnel
-            .as_deref()
-            .and_then(|t| t.mode),
-        Some(TunnelMode::GreMultipoint)
-    );
-    assert_eq!(
-        m.interfaces["GigabitEthernet0/4"].switchport_mode(),
-        Some(SwitchportMode::Dot1qTunnel)
-    );
     let bgp = bgp0(m);
-    assert_eq!(
-        bgp.peer_groups["PG_EDGE"].maximum_prefix,
-        Some(BgpMaximumPrefix {
-            limit: 2000,
-            threshold_pct: Some(80),
-            warning_only: true,
-            restart_minutes: None,
-        })
-    );
-    assert_eq!(
-        bgp.neighbors[&"172.16.2.2".parse::<IpAddr>().expect("ip")].maximum_prefix,
-        Some(BgpMaximumPrefix {
-            limit: 1000,
-            threshold_pct: Some(75),
-            warning_only: false,
-            restart_minutes: Some(5),
-        })
-    );
-    assert_eq!(
-        bgp.neighbors[&"172.16.0.2".parse::<IpAddr>().expect("ip")].maximum_prefix,
-        Some(BgpMaximumPrefix::new(5000))
-    );
     let v6_nbr = &bgp
         .ipv6_unicast
         .as_ref()
         .expect("v6 af")
         .activated_neighbors[0];
-    assert_eq!(
-        v6_nbr.maximum_prefix,
-        Some(BgpMaximumPrefix {
-            limit: 500,
-            threshold_pct: Some(90),
-            warning_only: true,
-            restart_minutes: None,
-        })
+    assert_eqs!(
+        m.interfaces["Tunnel5"].tunnel.as_deref().and_then(|t| t.mode) => Some(TunnelMode::GreMultipoint),
+        m.interfaces["GigabitEthernet0/4"].switchport_mode() => Some(SwitchportMode::Dot1qTunnel),
+        bgp.peer_groups["PG_EDGE"].maximum_prefix => max_pfx(2000, Some(80), true, None),
+        bgp.neighbors[&ip4(172, 16, 2, 2)].maximum_prefix => max_pfx(1000, Some(75), false, Some(5)),
+        bgp.neighbors[&ip4(172, 16, 0, 2)].maximum_prefix => Some(BgpMaximumPrefix::new(5000)),
+        v6_nbr.maximum_prefix => max_pfx(500, Some(90), true, None),
     );
 
     // Arista EOS: maximum-prefix + mGRE tunnel + dot1q-tunnel.
@@ -805,20 +781,10 @@ router bgp 65000
   neighbor 172.16.2.2 maximum-prefix 1000 80 warning-only
 ";
     let eos = assert_zero_residual_and_lossless(Platform::AristaEos, eos_raw);
-    assert_eq!(
-        eos.neutral.interfaces["Tunnel5"]
-            .tunnel
-            .as_deref()
-            .and_then(|t| t.mode),
-        Some(TunnelMode::GreMultipoint)
-    );
-    assert_eq!(
-        eos.neutral.interfaces["Ethernet4"].switchport_mode(),
-        Some(SwitchportMode::Dot1qTunnel)
-    );
-    assert_eq!(
-        bgp0(&eos.neutral).neighbors[&"172.16.1.2".parse::<IpAddr>().expect("ip")].maximum_prefix,
-        Some(BgpMaximumPrefix::new(1000))
+    assert_eqs!(
+        eos.neutral.interfaces["Tunnel5"].tunnel.as_deref().and_then(|t| t.mode) => Some(TunnelMode::GreMultipoint),
+        eos.neutral.interfaces["Ethernet4"].switchport_mode() => Some(SwitchportMode::Dot1qTunnel),
+        bgp0(&eos.neutral).neighbors[&ip4(172, 16, 1, 2)].maximum_prefix => Some(BgpMaximumPrefix::new(1000)),
     );
 
     // Cisco NX-OS: maximum-prefix + mGRE tunnel + dot1q-tunnel.
@@ -839,25 +805,10 @@ router bgp 65000
       maximum-prefix 1000 80 restart 10
 ";
     let nxos = assert_zero_residual_and_lossless(Platform::CiscoNxos, nxos_raw);
-    assert_eq!(
-        nxos.neutral.interfaces["Tunnel5"]
-            .tunnel
-            .as_deref()
-            .and_then(|t| t.mode),
-        Some(TunnelMode::GreMultipoint)
-    );
-    assert_eq!(
-        nxos.neutral.interfaces["Ethernet1/4"].switchport_mode(),
-        Some(SwitchportMode::Dot1qTunnel)
-    );
-    assert_eq!(
-        bgp0(&nxos.neutral).neighbors[&"172.16.1.2".parse::<IpAddr>().expect("ip")].maximum_prefix,
-        Some(BgpMaximumPrefix {
-            limit: 1000,
-            threshold_pct: Some(80),
-            warning_only: false,
-            restart_minutes: Some(10),
-        })
+    assert_eqs!(
+        nxos.neutral.interfaces["Tunnel5"].tunnel.as_deref().and_then(|t| t.mode) => Some(TunnelMode::GreMultipoint),
+        nxos.neutral.interfaces["Ethernet1/4"].switchport_mode() => Some(SwitchportMode::Dot1qTunnel),
+        bgp0(&nxos.neutral).neighbors[&ip4(172, 16, 1, 2)].maximum_prefix => max_pfx(1000, Some(80), false, Some(10)),
     );
 
     // Cisco IOS-XR: maximum-prefix under neighbor and neighbor-group.
@@ -874,23 +825,9 @@ router bgp 65000
       maximum-prefix 1000 75 restart 5
 ";
     let xr = assert_zero_residual_and_lossless(Platform::CiscoXr, xr_raw);
-    assert_eq!(
-        bgp0(&xr.neutral).peer_groups["PG_TRANSIT"].maximum_prefix,
-        Some(BgpMaximumPrefix {
-            limit: 4000,
-            threshold_pct: Some(85),
-            warning_only: true,
-            restart_minutes: None,
-        })
-    );
-    assert_eq!(
-        bgp0(&xr.neutral).neighbors[&"172.16.1.2".parse::<IpAddr>().expect("ip")].maximum_prefix,
-        Some(BgpMaximumPrefix {
-            limit: 1000,
-            threshold_pct: Some(75),
-            warning_only: false,
-            restart_minutes: Some(5),
-        })
+    assert_eqs!(
+        bgp0(&xr.neutral).peer_groups["PG_TRANSIT"].maximum_prefix => max_pfx(4000, Some(85), true, None),
+        bgp0(&xr.neutral).neighbors[&ip4(172, 16, 1, 2)].maximum_prefix => max_pfx(1000, Some(75), false, Some(5)),
     );
 
     // Juniper Junos: prefix-limit maximum + teardown + idle-timeout.
@@ -903,13 +840,8 @@ set protocols bgp group EBGP neighbor 172.16.1.2 family inet unicast prefix-limi
 ";
     let junos = assert_zero_residual_and_lossless(Platform::JuniperJunos, junos_raw);
     assert_eq!(
-        bgp0(&junos.neutral).neighbors[&"172.16.1.2".parse::<IpAddr>().expect("ip")].maximum_prefix,
-        Some(BgpMaximumPrefix {
-            limit: 1000,
-            threshold_pct: Some(80),
-            warning_only: false,
-            restart_minutes: Some(5),
-        })
+        bgp0(&junos.neutral).neighbors[&ip4(172, 16, 1, 2)].maximum_prefix,
+        max_pfx(1000, Some(80), false, Some(5))
     );
 }
 
@@ -917,71 +849,46 @@ set protocols bgp group EBGP neighbor 172.16.1.2 family inet unicast prefix-limi
 fn qinq_dot1q_tunnel_roundtrip_zero_residual_aoscx_and_procurve() {
     use hier_config_ir::SwitchportMode;
 
-    let aoscx_raw = r"
-hostname aoscx-qinq-01
-interface 1/1/4
-    no routing
-    qinq
-    vlan access 30
-";
-    let aoscx = assert_zero_residual_and_lossless(Platform::ArubaAoscx, aoscx_raw);
-    assert_eq!(
-        aoscx.neutral.interfaces["1/1/4"].switchport_mode(),
-        Some(SwitchportMode::Dot1qTunnel)
-    );
-    assert_eq!(aoscx.neutral.interfaces["1/1/4"].access_vlan(), Some(30));
-
-    let procurve_raw = r#"
-hostname "procurve-qinq-01"
-interface 4
-  qinq port-type customer-network
-  untagged vlan 30
-"#;
-    let procurve = assert_zero_residual_and_lossless(Platform::HpProcurve, procurve_raw);
-    assert_eq!(
-        procurve.neutral.interfaces["4"].switchport_mode(),
-        Some(SwitchportMode::Dot1qTunnel)
-    );
-    assert_eq!(procurve.neutral.interfaces["4"].access_vlan(), Some(30));
+    for (platform, iface, raw) in [
+        (
+            Platform::ArubaAoscx,
+            "1/1/4",
+            "\nhostname aoscx-qinq-01\ninterface 1/1/4\n    no routing\n    qinq\n    vlan access 30\n",
+        ),
+        (
+            Platform::HpProcurve,
+            "4",
+            "\nhostname \"procurve-qinq-01\"\ninterface 4\n  qinq port-type customer-network\n  untagged vlan 30\n",
+        ),
+    ] {
+        let lowered = assert_zero_residual_and_lossless(platform, raw);
+        let port = &lowered.neutral.interfaces[iface];
+        assert_eqs!(
+            port.switchport_mode() => Some(SwitchportMode::Dot1qTunnel),
+            port.access_vlan() => Some(30),
+        );
+    }
 }
 
 #[test]
 fn user_reported_examples_and_scenarios_have_zero_target_residual() {
-    let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-    let repo_root = manifest_dir
-        .parent()
-        .and_then(std::path::Path::parent)
-        .expect("repo root");
-
     // 1. Example 5 isp-core1 (Arista EOS): zero residual!
     let isp_core1 = std::fs::read_to_string(
-        repo_root
+        repo_root()
             .join("examples/05_site_symmetry_resiliency_and_bgp_security/configs/isp-core1.cfg"),
     )
     .expect("read isp-core1.cfg");
-    let isp_lowered = lower_raw(Platform::AristaEos, &isp_core1);
-    assert!(
-        isp_lowered.residual.is_empty(),
-        "expected zero residual on Example 5 isp-core1.cfg, got: {:?}",
-        isp_lowered.residual.leaf_lineages()
+    assert_zero_residual(
+        &lower_raw(Platform::AristaEos, &isp_core1),
+        "Example 5 isp-core1.cfg",
     );
 
     // 2. topology_sessions_specifiers_deep_mcdc rtr-ios1: Tunnel5 `tunnel mode gre multipoint` zero residual!
-    let mcdc_json: serde_json::Value = serde_json::from_str(
-        &std::fs::read_to_string(
-            repo_root.join("testdata/scenarios/native/topology_sessions_specifiers_deep_mcdc.json"),
-        )
-        .expect("read topology_sessions_specifiers_deep_mcdc.json"),
-    )
-    .expect("parse mcdc json");
-    let rtr_ios1_cfg = mcdc_json["devices"]
-        .as_array()
-        .expect("devices array")
-        .iter()
-        .find(|d| d["name"] == "rtr-ios1")
-        .and_then(|d| d["config"].as_str())
-        .expect("rtr-ios1 config");
-    let rtr_lowered = lower_raw(Platform::CiscoIos, rtr_ios1_cfg);
+    let rtr_cfg = load_scenario_device_config(
+        "testdata/scenarios/native/topology_sessions_specifiers_deep_mcdc.json",
+        "rtr-ios1",
+    );
+    let rtr_lowered = lower_raw(Platform::CiscoIos, &rtr_cfg);
     assert!(
         !rtr_lowered
             .residual
@@ -1000,26 +907,12 @@ fn user_reported_examples_and_scenarios_have_zero_target_residual() {
     );
 
     // 3. topology_ir_core_w3_mcdc sw-l2-a: GigabitEthernet0/4 `switchport mode dot1q-tunnel` zero residual!
-    let w3_json: serde_json::Value = serde_json::from_str(
-        &std::fs::read_to_string(
-            repo_root.join("testdata/scenarios/native/topology_ir_core_w3_mcdc.json"),
-        )
-        .expect("read topology_ir_core_w3_mcdc.json"),
-    )
-    .expect("parse w3 json");
-    let sw_cfg = w3_json["devices"]
-        .as_array()
-        .expect("devices array")
-        .iter()
-        .find(|d| d["name"] == "sw-l2-a")
-        .and_then(|d| d["config"].as_str())
-        .expect("sw-l2-a config");
-    let sw_lowered = lower_raw(Platform::CiscoIos, sw_cfg);
-    assert!(
-        sw_lowered.residual.is_empty(),
-        "expected zero residual on sw-l2-a, got: {:?}",
-        sw_lowered.residual.leaf_lineages()
+    let sw_cfg = load_scenario_device_config(
+        "testdata/scenarios/native/topology_ir_core_w3_mcdc.json",
+        "sw-l2-a",
     );
+    let sw_lowered = lower_raw(Platform::CiscoIos, &sw_cfg);
+    assert_zero_residual(&sw_lowered, "sw-l2-a");
     assert_eq!(
         sw_lowered.neutral.interfaces["GigabitEthernet0/4"].switchport_mode(),
         Some(hier_config_ir::SwitchportMode::Dot1qTunnel)
@@ -1030,12 +923,8 @@ fn user_reported_examples_and_scenarios_have_zero_target_residual() {
 fn examples_01_through_10_configs_residual_audit() {
     use hier_config_codecs::preprocess::detect_platform_override;
 
-    let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-    let repo_root = manifest_dir
-        .parent()
-        .and_then(std::path::Path::parent)
-        .expect("repo root");
-    let examples_dir = repo_root.join("examples");
+    let root = repo_root();
+    let examples_dir = root.join("examples");
 
     let mut unexpected_residuals: Vec<(String, Vec<Vec<String>>)> = Vec::new();
     let mut checked = 0_usize;
@@ -1048,7 +937,7 @@ fn examples_01_through_10_configs_residual_audit() {
             } else if path.extension().and_then(|e| e.to_str()) == Some("cfg") {
                 let raw = std::fs::read_to_string(&path).expect("read cfg");
                 let rel = path
-                    .strip_prefix(repo_root)
+                    .strip_prefix(&root)
                     .unwrap_or(&path)
                     .display()
                     .to_string();
@@ -1085,6 +974,7 @@ fn examples_01_through_10_configs_residual_audit() {
 }
 
 #[test]
+#[allow(clippy::too_many_lines)]
 fn scenario_and_example_residual_reduction_lossless_roundtrip() {
     // Cisco IOS: IPv6 prefix-lists, IPv6 object-groups, IPv6 route-map match/next-hop,
     // CIDR OSPF network, NAT inside/outside, BGP cluster-id/timers/soft-reconfig,
@@ -1128,15 +1018,11 @@ router bgp 65100
  neighbor 10.0.12.2 soft-reconfiguration inbound
 ";
     let ios = assert_zero_residual_and_lossless(Platform::CiscoIos, ios_raw);
-    assert!(ios.neutral.policy.prefix_lists.contains_key("PL_V6"));
-    assert!(
-        !ios.neutral
-            .security
-            .as_deref()
-            .expect("security")
-            .network_object_groups["OG_V6_NET"]
+    assert_all!(
+        ios.neutral.policy.prefix_lists.contains_key("PL_V6"),
+        !net_group(&ios.neutral, "OG_V6_NET")
             .ipv6_prefixes
-            .is_empty()
+            .is_empty(),
     );
 
     // Arista EOS: ip routing, ipv6 unicast-routing, system jumbomtu, management ssh,
@@ -1251,10 +1137,14 @@ set applications application APP_WEB protocol tcp
 set applications application APP_WEB destination-port 8443
 ";
     let junos = assert_zero_residual_and_lossless(Platform::JuniperJunos, junos_raw);
-    assert!(junos.neutral.routing.bgp_processes.iter().any(|p| {
-        p.neighbors
-            .contains_key(&"10.1.12.2".parse::<std::net::IpAddr>().expect("ip"))
-    }));
+    assert!(
+        junos
+            .neutral
+            .routing
+            .bgp_processes
+            .iter()
+            .any(|p| p.neighbors.contains_key(&ip4(10, 1, 12, 2)))
+    );
 
     // Fortinet FortiOS: address6, TCP/UDP/SCTP service, BGP password (SecretValue),
     // policy NAT/ippool/comments, central-snat-map, router policy.
@@ -1305,20 +1195,11 @@ config router bgp
 end
 ";
     let fgt = assert_zero_residual_and_lossless(Platform::FortinetFortios, fortios_raw);
-    assert!(
-        !fgt.neutral
-            .security
-            .as_deref()
-            .expect("security")
-            .network_object_groups["lan-v6"]
-            .ipv6_prefixes
-            .is_empty()
-    );
-    assert!(
-        fgt.neutral.routing.bgp_processes[0].neighbors
-            [&"10.90.1.254".parse::<std::net::IpAddr>().expect("ip")]
+    assert_all!(
+        !net_group(&fgt.neutral, "lan-v6").ipv6_prefixes.is_empty(),
+        bgp0(&fgt.neutral).neighbors[&ip4(10, 90, 1, 254)]
             .password
-            .is_some()
+            .is_some(),
     );
 
     // Secret-token guard: Ring 2 must NEVER absorb secret-bearing lines.
@@ -1374,68 +1255,46 @@ ip sla responder
 ";
     let lowered = assert_zero_residual_and_lossless(Platform::CiscoIos, raw);
     let tun1 = &lowered.neutral.interfaces["Tunnel1"];
-    assert_eq!(
-        tun1.tunnel.as_ref().and_then(|t| t.destination_ip),
-        Some("198.51.100.10".parse().expect("ip"))
-    );
     let ext_data = lowered.vendor_ext.as_ref().expect("vendor_ext").data();
     let tun_kv = &ext_data.interface_extra_kv["Tunnel1"];
-    assert_eq!(
-        tun_kv.get("tunnel source").map(String::as_str),
-        Some("TenGigabitEthernet0/0/2")
-    );
-    assert_eq!(tun_kv.get("tunnel vrf").map(String::as_str), Some("EDGE1"));
-    assert_eq!(tun_kv.get("ip mtu").map(String::as_str), Some("1476"));
-    assert_eq!(
-        tun_kv.get("ip tcp adjust-mss").map(String::as_str),
-        Some("1436")
-    );
-    assert_eq!(tun_kv.get("keepalive").map(String::as_str), Some("5 3"));
     let tun_flags = &ext_data.interface_extra_flags["Tunnel1"];
-    assert!(tun_flags.contains("tunnel path-mtu-discovery"));
-    assert!(tun_flags.contains("ntp disable"));
-
-    assert_eq!(lowered.neutral.routing.static_routes.len(), 4);
-    assert!(
+    assert_eqs!(
+        tun1.tunnel.as_ref().and_then(|t| t.destination_ip) => Some(ip4(198, 51, 100, 10)),
+        tun_kv.get("tunnel source").map(String::as_str) => Some("TenGigabitEthernet0/0/2"),
+        tun_kv.get("tunnel vrf").map(String::as_str) => Some("EDGE1"),
+        tun_kv.get("ip mtu").map(String::as_str) => Some("1476"),
+        tun_kv.get("ip tcp adjust-mss").map(String::as_str) => Some("1436"),
+        tun_kv.get("keepalive").map(String::as_str) => Some("5 3"),
+        lowered.neutral.routing.static_routes.len() => 4,
+    );
+    assert_all!(
+        tun_flags.contains("tunnel path-mtu-discovery"),
+        tun_flags.contains("ntp disable"),
         ext_data
             .features
-            .contains("cmd:ip bgp-community new-format")
-    );
-    assert!(ext_data.stanzas.contains_key("ip sla 1"));
-    assert!(
+            .contains("cmd:ip bgp-community new-format"),
+        ext_data.stanzas.contains_key("ip sla 1"),
         ext_data
             .features
-            .contains("cmd:ip sla schedule 1 life forever start-time now")
+            .contains("cmd:ip sla schedule 1 life forever start-time now"),
+        ext_data.features.contains("cmd:ip sla 100"),
+        ext_data.features.contains("cmd:ip sla responder"),
     );
-    assert!(ext_data.features.contains("cmd:ip sla 100"));
-    assert!(ext_data.features.contains("cmd:ip sla responder"));
-
-    let rendered = hier_config_codecs::render_tree(
+    assert_render_lines_contain(
         &lowered,
         Platform::CiscoIos,
-        hier_config_ir::RenderMode::Strict,
-    )
-    .expect("render strict");
-    let lines = rendered.tree.lines(rendered.tree.root, false);
-    assert!(
-        lines
-            .iter()
-            .any(|l| l.trim() == "ip flow monitor NetFlowMon input")
+        &[
+            "ip flow monitor NetFlowMon input",
+            "ip flow monitor NetFlowMon output",
+        ],
     );
-    assert!(
-        lines
-            .iter()
-            .any(|l| l.trim() == "ip flow monitor NetFlowMon output")
-    );
-    assert!(
-        lines
-            .iter()
-            .any(|l| l == "ip route vrf MGMT 0.0.0.0 0.0.0.0 192.0.2.1 name oob_gw")
-    );
-    assert!(
-        lines
-            .iter()
-            .any(|l| l == "ipv6 route vrf EDGE1 2001:db8:cafe::/48 2001:db8:1::1 name v6_edge_rt")
+    assert_render_lines_exact(
+        &lowered,
+        Platform::CiscoIos,
+        &[
+            "ip route vrf MGMT 0.0.0.0 0.0.0.0 192.0.2.1 name oob_gw",
+            "ipv6 route vrf EDGE1 2001:db8:cafe::/48 2001:db8:1::1 name v6_edge_rt",
+        ],
     );
 }
 
@@ -1453,23 +1312,9 @@ ip access-list extended EDGE_IN
  50 remark trailing remark after last rule
 ";
     let lowered = assert_zero_residual_and_lossless(Platform::CiscoIos, raw);
-    let rendered = hier_config_codecs::render_tree(
-        &lowered,
-        Platform::CiscoIos,
-        hier_config_ir::RenderMode::Strict,
-    )
-    .expect("render strict");
-    let acl_id = rendered
-        .tree
-        .get_child_by_text(rendered.tree.root, "ip access-list extended EDGE_IN")
-        .expect("EDGE_IN ACL header");
-    let acl_children: Vec<&str> = rendered.tree.arena[acl_id]
-        .children
-        .iter()
-        .map(|cid| rendered.tree.arena[cid].text.as_ref())
-        .collect();
+    let rendered = render_config(&lowered, Platform::CiscoIos, RenderMode::Strict);
     assert_eq!(
-        acl_children,
+        rendered_children(&rendered.tree, "ip access-list extended EDGE_IN"),
         vec![
             "10 remark block snmp discovery",
             "10 permit udp host 192.0.2.10 198.51.100.0 0.0.0.255 eq 161",
@@ -1490,34 +1335,18 @@ ip access-list extended EDGE_IN
             false,
         )
         .expect("acl");
-    tree.add_child(unnum_acl, "remark header comment", false, false)
-        .expect("r0");
-    tree.add_child(unnum_acl, "10 permit ip any any", false, false)
-        .expect("p1");
-    tree.add_child(unnum_acl, "remark footer comment", false, false)
-        .expect("r1");
+    for line in [
+        "remark header comment",
+        "10 permit ip any any",
+        "remark footer comment",
+    ] {
+        tree.add_child(unnum_acl, line, false, false).expect(line);
+    }
     let unnum_lowered = hier_config_codecs::lower_tree(&tree).expect("lower unnum");
-    assert!(unnum_lowered.residual.is_empty());
-    let unnum_rendered = hier_config_codecs::render_tree(
-        &unnum_lowered,
-        Platform::CiscoIos,
-        hier_config_ir::RenderMode::Strict,
-    )
-    .expect("render unnum");
-    let unnum_id = unnum_rendered
-        .tree
-        .get_child_by_text(
-            unnum_rendered.tree.root,
-            "ip access-list extended UNNUM_REMARK",
-        )
-        .expect("unnum acl");
-    let unnum_children: Vec<&str> = unnum_rendered.tree.arena[unnum_id]
-        .children
-        .iter()
-        .map(|cid| unnum_rendered.tree.arena[cid].text.as_ref())
-        .collect();
+    assert_zero_residual(&unnum_lowered, "UNNUM_REMARK");
+    let unnum_rendered = render_config(&unnum_lowered, Platform::CiscoIos, RenderMode::Strict);
     assert_eq!(
-        unnum_children,
+        rendered_children(&unnum_rendered.tree, "ip access-list extended UNNUM_REMARK"),
         vec![
             "remark header comment",
             "10 permit ip any any",
@@ -1548,44 +1377,27 @@ tacacs server TAC_V6
             .contains("cmd:ip tacacs source-interface GigabitEthernet0 vrf MGMT")
     );
 
-    let mgmt = lowered.neutral.management.as_deref().expect("management");
-    let tac_primary = &mgmt.aaa.server_groups["tacacs-server:TAC_PRIMARY"];
-    assert_eq!(tac_primary.servers[0].host, "192.0.2.50");
-    assert_eq!(tac_primary.servers[0].port, Some(49));
-    assert_eq!(tac_primary.servers[0].timeout_secs, Some(60));
-    assert_eq!(tac_primary.servers[0].key_type.as_deref(), Some("7"));
-    assert_eq!(
-        tac_primary.servers[0]
-            .key
-            .as_ref()
-            .map(hier_config_ir::SecretValue::reveal),
-        Some("SYNTH_TACACS_SECRET_7")
+    let m = mgmt(&lowered.neutral);
+    let tac_primary = &m.aaa.server_groups["tacacs-server:TAC_PRIMARY"].servers[0];
+    let tac_v6 = &m.aaa.server_groups["tacacs-server:TAC_V6"].servers[0];
+    assert_eqs!(
+        tac_primary.host => "192.0.2.50",
+        tac_primary.port => Some(49),
+        tac_primary.timeout_secs => Some(60),
+        tac_primary.key_type.as_deref() => Some("7"),
+        tac_primary.key.as_ref().map(hier_config_ir::SecretValue::reveal) => Some("SYNTH_TACACS_SECRET_7"),
+        tac_v6.host => "2001:db8::50",
+        tac_v6.key.as_ref().map(hier_config_ir::SecretValue::reveal) => Some("SYNTH_PLAIN_KEY"),
     );
-    let tac_v6 = &mgmt.aaa.server_groups["tacacs-server:TAC_V6"];
-    assert_eq!(tac_v6.servers[0].host, "2001:db8::50");
-    assert_eq!(
-        tac_v6.servers[0]
-            .key
-            .as_ref()
-            .map(hier_config_ir::SecretValue::reveal),
-        Some("SYNTH_PLAIN_KEY")
-    );
-
-    let full_json = serde_json::to_string(&lowered).expect("serialize full ndc");
-    assert!(
-        !full_json.contains("SYNTH_TACACS_SECRET_7") && !full_json.contains("SYNTH_PLAIN_KEY"),
-        "TACACS keys must be redacted by SecretValue in serialized IR JSON"
-    );
-    let ext_json = serde_json::to_string(&lowered.vendor_ext).expect("serialize vendor_ext");
-    assert!(
-        !ext_json.contains("SYNTH_TACACS_SECRET_7")
-            && !ext_json.contains("SYNTH_PLAIN_KEY")
-            && !ext_json.contains("tacacs server"),
-        "TACACS server secrets must NEVER enter Ring 2 VendorExtension"
+    assert_secrets_not_leaked(&lowered, &["SYNTH_TACACS_SECRET_7", "SYNTH_PLAIN_KEY"]);
+    assert_no_secret_in_ext(
+        &lowered,
+        &["SYNTH_TACACS_SECRET_7", "SYNTH_PLAIN_KEY", "tacacs server"],
     );
 }
 
 #[test]
+#[allow(clippy::too_many_lines)]
 fn ntb_residual_50_procurve_eos_ios_nxos_aoscx_roundtrip_zero_residual() {
     // 1. HP ProCurve: policy user redirect, partial user-role stanzas, interface/vlan Ring 2.
     let procurve_raw = r#"

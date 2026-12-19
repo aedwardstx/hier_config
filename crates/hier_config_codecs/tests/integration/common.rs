@@ -317,6 +317,53 @@ pub(crate) fn assert_secrets_not_leaked(lowered: &NeutralDeviceConfig, secrets: 
     }
 }
 
+pub(crate) fn assert_no_secret_in_ext(lowered: &NeutralDeviceConfig, forbidden: &[&str]) {
+    if let Some(ext) = lowered.vendor_ext.as_deref() {
+        let json = serde_json::to_string(ext).expect("serialize vendor_ext");
+        for &tok in forbidden {
+            assert!(
+                !json.contains(tok),
+                "forbidden token {tok:?} leaked into VendorExtension: {json}"
+            );
+        }
+    }
+}
+
+pub(crate) fn load_fixture_tree(platform: Platform, rel_path: &str) -> Tree {
+    let full = repo_root().join(rel_path);
+    let raw = std::fs::read_to_string(&full)
+        .unwrap_or_else(|e| panic!("failed to read {}: {e}", full.display()));
+    Tree::from_str(platform, &raw)
+        .unwrap_or_else(|e| panic!("parse {platform:?} fixture {rel_path} failed: {e}"))
+}
+
+pub(crate) fn load_scenario_device_config(rel_path: &str, device_name: &str) -> String {
+    let full = repo_root().join(rel_path);
+    let raw = std::fs::read_to_string(&full)
+        .unwrap_or_else(|e| panic!("failed to read {}: {e}", full.display()));
+    let json: serde_json::Value = serde_json::from_str(&raw)
+        .unwrap_or_else(|e| panic!("parse scenario json {rel_path}: {e}"));
+    json["devices"]
+        .as_array()
+        .expect("devices array")
+        .iter()
+        .find(|d| d["name"] == device_name)
+        .and_then(|d| d["config"].as_str())
+        .unwrap_or_else(|| panic!("device {device_name:?} missing in {rel_path}"))
+        .to_string()
+}
+
+pub(crate) fn rendered_children<'a>(tree: &'a Tree, header: &str) -> Vec<&'a str> {
+    let id = tree
+        .get_child_by_text(tree.root, header)
+        .unwrap_or_else(|| panic!("missing rendered header {header:?}"));
+    tree.arena[id]
+        .children
+        .iter()
+        .map(|cid| tree.arena[cid].text.as_ref())
+        .collect()
+}
+
 pub(crate) fn assert_next_vrf_static_route_unsupported(platforms: &[Platform]) {
     let mut model = NeutralConfig::new();
     model.routing.static_routes.push(StaticRoute {

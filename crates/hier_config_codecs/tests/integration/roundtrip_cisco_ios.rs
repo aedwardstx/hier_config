@@ -8,7 +8,8 @@
 use crate::common::{
     assert_all, assert_config_view_base_parity, assert_eqs, assert_lossless_roundtrip,
     assert_lossless_tree_roundtrip, assert_password_redacted, assert_zero_residual, has_def,
-    has_ref, ip_pfx, ip4, ipv4_acl, ipv6_acl, nh_ip, repo_root, strs, tree_lines, v4_pfx, v6_pfx,
+    has_ref, ip_pfx, ip4, ipv4_acl, ipv6_acl, load_fixture_tree, nh_ip, strs, tree_lines, v4_pfx,
+    v6_pfx,
 };
 use hier_config_codecs::platforms::cisco_ios::{canonicalize_interface_name, canonicalize_l4_port};
 use hier_config_codecs::{CISCO_IOS_CODEC, codec_for_platform, lower_tree, render_tree};
@@ -17,18 +18,14 @@ use hier_config_ir::{
     AclAction, AclLine, DEFAULT_VRF, IpAccessList, IpPrefix, IpProtocol, Ipv4Prefix,
     Ipv6AccessList, Ipv6AclLine, Ipv6Prefix, NeutralConfig, NeutralDeviceConfig, NeutralInterface,
     NeutralVlan, NeutralVrf, PlatformCodec, PortRange, RenderError, RenderMode, SecretValue,
-    StaticRoute, StaticRouteNextHop, StructureId, StructureKind, SwitchportMode, TcpFlags,
+    StaticRoute, StaticRouteNextHop, StructureKind, SwitchportMode, TcpFlags,
 };
 use proptest::prelude::*;
 use std::collections::BTreeSet;
-use std::fs;
 use std::net::{Ipv4Addr, Ipv6Addr};
 
 fn load_ios_fixture(rel_path: &str) -> Tree {
-    let full = repo_root().join(rel_path);
-    let raw = fs::read_to_string(&full)
-        .unwrap_or_else(|e| panic!("failed to read {}: {e}", full.display()));
-    Tree::from_str(Platform::CiscoIos, &raw).expect("parse IOS fixture")
+    load_fixture_tree(Platform::CiscoIos, rel_path)
 }
 
 fn assert_lossless_ios_roundtrip(source: &Tree) -> NeutralDeviceConfig {
@@ -628,7 +625,7 @@ fn build_arb_neutral_config(
     model.vrfs.insert(
         vrf_name.clone(),
         NeutralVrf {
-            name: vrf_name.clone(),
+            name: vrf_name,
             description: Some(format!("Tenant {vlan_id}")),
             route_distinguisher: Some(format!("65000:{vlan_id}")),
             import_route_targets: BTreeSet::from([format!("65000:{vlan_id}")]),
@@ -676,7 +673,7 @@ fn populate_arb_acls(model: &mut NeutralConfig, v4: Ipv4Prefix, v6: Ipv6Prefix, 
     model.security_mut().ipv4_acls.insert(
         acl_name.clone(),
         IpAccessList {
-            name: acl_name.clone(),
+            name: acl_name,
             lines: vec![
                 AclLine {
                     sequence: Some(10),
@@ -698,7 +695,7 @@ fn populate_arb_acls(model: &mut NeutralConfig, v4: Ipv4Prefix, v6: Ipv6Prefix, 
     model.security_mut().ipv6_acls.insert(
         v6_acl_name.clone(),
         Ipv6AccessList {
-            name: v6_acl_name.clone(),
+            name: v6_acl_name,
             lines: vec![Ipv6AclLine {
                 protocol: IpProtocol::Tcp,
                 src_prefix: Some(v6.canonical()),
