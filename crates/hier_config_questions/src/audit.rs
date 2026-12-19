@@ -194,7 +194,8 @@ impl fmt::Display for AdjacencyProtocol {
 }
 
 /// First-class declarative network intent assertion.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
 pub enum NetworkAssertion {
     /// Asserts that `src` has connectivity to `dst` under optional `headers`.
     ///
@@ -207,8 +208,10 @@ pub enum NetworkAssertion {
         /// Destination endpoint selector.
         dst: EndpointSelector,
         /// Optional packet header constraint.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         headers: Option<HeaderConstraint>,
         /// Require every header in the constrained space to succeed.
+        #[serde(default)]
         require_all_headers: bool,
     },
     /// Asserts that `src` has zero connectivity to `dst` under optional `headers`.
@@ -221,6 +224,7 @@ pub enum NetworkAssertion {
         /// Destination endpoint selector.
         dst: EndpointSelector,
         /// Optional packet header constraint.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         headers: Option<HeaderConstraint>,
     },
     /// Asserts that `device_a` and `device_b` have a compatible (`UNIQUE_MATCH`)
@@ -231,6 +235,7 @@ pub enum NetworkAssertion {
         /// Second BGP speaker device name.
         device_b: String,
         /// Optional expected `(as_of_device_a, as_of_device_b)` pair.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         expected_as_pair: Option<(u32, u32)>,
     },
     /// Asserts that `device_a` and `device_b` have a compatible (`UNIQUE_MATCH`)
@@ -241,6 +246,7 @@ pub enum NetworkAssertion {
         /// Second OSPF router device name.
         device_b: String,
         /// Optional expected OSPF area ID.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         expected_area: Option<u32>,
     },
     /// Asserts that `device_a` and `device_b` have an established IS-IS adjacency,
@@ -251,6 +257,7 @@ pub enum NetworkAssertion {
         /// Second IS-IS router device name.
         device_b: String,
         /// Optional expected IS-IS adjacency level (`Level1`, `Level2`, or `Level1_2`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         expected_level: Option<IsisLevel>,
     },
     /// Asserts that `device_a` and `device_b` share at least one synthesized Layer 3 edge.
@@ -279,6 +286,7 @@ pub enum NetworkAssertion {
         /// Destination endpoint selector.
         dst: EndpointSelector,
         /// Optional packet header constraint.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         headers: Option<HeaderConstraint>,
     },
     /// Asserts that zero shadowed or unreachable ACL lines exist (wraps [`FilterLineReachabilityQuestion`]).
@@ -294,9 +302,10 @@ pub enum NetworkAssertion {
 }
 
 /// Named assertion entry stored inside a [`NetworkAuditSuite`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct NamedAssertion {
     name: String,
+    #[serde(flatten)]
     assertion: NetworkAssertion,
 }
 
@@ -474,10 +483,13 @@ impl fmt::Display for AuditReport {
 
 /// Composable suite of declarative [`NetworkAssertion`]s evaluated deterministically
 /// against a [`NetworkSnapshot`] and [`Dataplane`].
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct NetworkAuditSuite {
     assertions: Vec<NamedAssertion>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     max_hops: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     max_bdd_nodes: Option<usize>,
 }
 
@@ -489,6 +501,23 @@ impl NetworkAuditSuite {
             max_hops: None,
             max_bdd_nodes: None,
         }
+    }
+
+    /// Deserializes a [`NetworkAuditSuite`] from a JSON policy document.
+    ///
+    /// # Errors
+    /// Returns [`serde_json::Error`] if `json` is malformed or contains invalid
+    /// CIDR prefixes, port ranges, or assertion variants.
+    pub fn from_json(json: &str) -> Result<Self, serde_json::Error> {
+        serde_json::from_str(json)
+    }
+
+    /// Serializes this [`NetworkAuditSuite`] to pretty-printed JSON.
+    ///
+    /// # Errors
+    /// Returns [`serde_json::Error`] if JSON serialization fails.
+    pub fn to_json(&self) -> Result<String, serde_json::Error> {
+        serde_json::to_string_pretty(self)
     }
 
     /// Overrides the maximum hop count used for symbolic and concrete traces.
@@ -2113,5 +2142,99 @@ where
             repr.serialize(serializer)
         }
         None => serializer.serialize_none(),
+    }
+}
+
+#[cfg(test)]
+mod serde_tests {
+    use super::*;
+
+    #[test]
+    fn audit_suite_json_roundtrip_all_variants() {
+        let json = r#"{
+            "max_hops": 32,
+            "assertions": [
+                {
+                    "name": "https_reach",
+                    "type": "network_can_reach",
+                    "src": { "type": "network", "value": "10.10.0.0/24" },
+                    "dst": { "type": "network", "value": "10.20.0.0/24" },
+                    "headers": {
+                        "ip_version": "v4",
+                        "ip_protocols": [6],
+                        "dst_ports": [443, [8443, 8444]],
+                        "tcp_flags": { "mask": 2, "value": 2 }
+                    },
+                    "require_all_headers": true
+                },
+                {
+                    "name": "block_telnet",
+                    "type": "network_cannot_reach",
+                    "src": { "type": "device", "value": "leaf-1" },
+                    "dst": { "type": "network", "value": "10.20.0.0/24" },
+                    "headers": { "ip_protocols": [6], "dst_ports": [{"start": 23, "end": 23}] }
+                },
+                {
+                    "name": "bgp_peer",
+                    "type": "bgp_adjacency",
+                    "device_a": "leaf-1",
+                    "device_b": "spine-1",
+                    "expected_as_pair": [65001, 65000]
+                },
+                {
+                    "name": "ospf_peer",
+                    "type": "ospf_adjacency",
+                    "device_a": "leaf-1",
+                    "device_b": "spine-1",
+                    "expected_area": 0
+                },
+                {
+                    "name": "isis_peer",
+                    "type": "isis_adjacency",
+                    "device_a": "core-1",
+                    "device_b": "core-2",
+                    "expected_level": "level2"
+                },
+                {
+                    "name": "l3_peer",
+                    "type": "l3_adjacency",
+                    "device_a": "leaf-1",
+                    "device_b": "spine-1"
+                },
+                {
+                    "name": "no_rogue_bgp",
+                    "type": "no_protocol_adjacency",
+                    "protocol": "bgp",
+                    "device_a": "leaf-1",
+                    "device_b": "dmz-1"
+                },
+                { "name": "loop_free", "type": "no_forwarding_loops" },
+                {
+                    "name": "ecmp_consistent",
+                    "type": "multipath_consistency",
+                    "src": { "type": "network", "value": "10.10.0.0/24" },
+                    "dst": { "type": "network", "value": "10.20.0.0/24" }
+                },
+                { "name": "clean_acls", "type": "no_shadowed_acls" },
+                { "name": "clean_refs", "type": "zero_undefined_references" },
+                {
+                    "name": "no_regression",
+                    "type": "no_connectivity_regression",
+                    "protected_flows": [
+                        [
+                            { "type": "network", "value": "10.10.0.0/24" },
+                            { "type": "network", "value": "10.20.0.0/24" },
+                            { "ip_protocols": [6], "dst_ports": [443] }
+                        ]
+                    ]
+                }
+            ]
+        }"#;
+
+        let suite = NetworkAuditSuite::from_json(json).expect("valid JSON policy");
+        assert_eq!(suite.len(), 12);
+        let serialized = suite.to_json().expect("serialize suite");
+        let reparsed = NetworkAuditSuite::from_json(&serialized).expect("reparse suite");
+        assert_eq!(suite, reparsed);
     }
 }

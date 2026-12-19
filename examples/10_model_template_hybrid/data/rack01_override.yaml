@@ -1,0 +1,42 @@
+system:
+  hostname: rack01-leaf-01
+interfaces:
+  Loopback0:
+    name: Loopback0
+    description: Underlay Router-ID
+    l3:
+      ipv4_addresses:
+        - 10.255.10.1/32
+  Ethernet1:
+    name: Ethernet1
+    description: Uplink to spine-01
+    mtu: 9214
+    l3:
+      ipv4_addresses:
+        - 10.0.50.1/30
+routing:
+  ospf_processes:
+    - process_id: "1"
+      vrf: default
+      router_id: 10.255.10.1
+      networks:
+        - prefix: 10.0.50.0/30
+          area: 0
+        - prefix: 10.255.10.1/32
+          area: 0
+  bgp_processes:
+    - local_as: 65101
+      vrf: default
+      router_id: 10.255.10.1
+      neighbors:
+        10.0.50.2:
+          peer_ip: 10.0.50.2
+          remote_as: 65100
+          description: spine-01
+          export_policy: RM_FABRIC_EXPORT
+      networks:
+        - 10.255.10.1/32
+custom:
+  fabric:
+    rack: rack-01
+    hardware_sku: DCS-7050SX3-48YC8

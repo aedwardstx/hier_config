@@ -120,6 +120,173 @@ pub struct HeaderConstraint {
     pub tcp_flags: Option<TcpFlagsMatch>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(untagged)]
+enum PortRangeWire {
+    Single(u16),
+    Pair(u16, u16),
+    Range { start: u16, end: u16 },
+}
+
+impl From<HsPortRange> for PortRangeWire {
+    fn from(range: HsPortRange) -> Self {
+        if range.start() == range.end() {
+            Self::Single(range.start())
+        } else {
+            Self::Range {
+                start: range.start(),
+                end: range.end(),
+            }
+        }
+    }
+}
+
+impl TryFrom<PortRangeWire> for HsPortRange {
+    type Error = HeaderError;
+
+    fn try_from(wire: PortRangeWire) -> Result<Self, Self::Error> {
+        match wire {
+            PortRangeWire::Single(port) => Ok(Self::single(port)),
+            PortRangeWire::Pair(start, end) | PortRangeWire::Range { start, end } => {
+                Self::new(start, end)
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+struct TcpFlagsMatchWire {
+    mask: u8,
+    value: u8,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+struct HeaderConstraintWire {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ip_version: Option<IpVersion>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    src_prefixes: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    dst_prefixes: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    ip_protocols: Vec<u8>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    src_ports: Vec<PortRangeWire>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    dst_ports: Vec<PortRangeWire>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    icmp_types: Vec<u8>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    icmp_codes: Vec<u8>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tcp_flags: Option<TcpFlagsMatchWire>,
+}
+
+fn format_hs_prefix(prefix: HsIpPrefix) -> String {
+    match prefix {
+        HsIpPrefix::V4(v4) => format!("{}/{}", v4.addr(), v4.prefix_len()),
+        HsIpPrefix::V6(v6) => format!("{}/{}", v6.addr(), v6.prefix_len()),
+    }
+}
+
+fn parse_hs_prefix(raw: &str) -> Result<HsIpPrefix, String> {
+    let parsed: IrIpPrefix = raw
+        .parse()
+        .map_err(|err| format!("invalid CIDR prefix '{raw}': {err}"))?;
+    match parsed {
+        IrIpPrefix::V4(v4) => HsIpv4Prefix::new(v4.network(), v4.prefix_len())
+            .map(HsIpPrefix::V4)
+            .map_err(|err| format!("invalid IPv4 prefix '{raw}': {err}")),
+        IrIpPrefix::V6(v6) => HsIpv6Prefix::new(v6.network(), v6.prefix_len())
+            .map(HsIpPrefix::V6)
+            .map_err(|err| format!("invalid IPv6 prefix '{raw}': {err}")),
+    }
+}
+
+impl Serialize for HeaderConstraint {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        let wire = HeaderConstraintWire {
+            ip_version: self.ip_version,
+            src_prefixes: self
+                .src_prefixes
+                .iter()
+                .copied()
+                .map(format_hs_prefix)
+                .collect(),
+            dst_prefixes: self
+                .dst_prefixes
+                .iter()
+                .copied()
+                .map(format_hs_prefix)
+                .collect(),
+            ip_protocols: self.ip_protocols.clone(),
+            src_ports: self
+                .src_ports
+                .iter()
+                .copied()
+                .map(PortRangeWire::from)
+                .collect(),
+            dst_ports: self
+                .dst_ports
+                .iter()
+                .copied()
+                .map(PortRangeWire::from)
+                .collect(),
+            icmp_types: self.icmp_types.clone(),
+            icmp_codes: self.icmp_codes.clone(),
+            tcp_flags: self.tcp_flags.map(|f| TcpFlagsMatchWire {
+                mask: f.mask(),
+                value: f.value(),
+            }),
+        };
+        wire.serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for HeaderConstraint {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let wire = HeaderConstraintWire::deserialize(deserializer)?;
+        let src_prefixes = wire
+            .src_prefixes
+            .iter()
+            .map(|s| parse_hs_prefix(s).map_err(serde::de::Error::custom))
+            .collect::<Result<Vec<_>, _>>()?;
+        let dst_prefixes = wire
+            .dst_prefixes
+            .iter()
+            .map(|s| parse_hs_prefix(s).map_err(serde::de::Error::custom))
+            .collect::<Result<Vec<_>, _>>()?;
+        let src_ports = wire
+            .src_ports
+            .into_iter()
+            .map(|p| HsPortRange::try_from(p).map_err(serde::de::Error::custom))
+            .collect::<Result<Vec<_>, _>>()?;
+        let dst_ports = wire
+            .dst_ports
+            .into_iter()
+            .map(|p| HsPortRange::try_from(p).map_err(serde::de::Error::custom))
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(Self {
+            ip_version: wire.ip_version,
+            src_prefixes,
+            dst_prefixes,
+            ip_protocols: wire.ip_protocols,
+            src_ports,
+            dst_ports,
+            icmp_types: wire.icmp_types,
+            icmp_codes: wire.icmp_codes,
+            tcp_flags: wire.tcp_flags.map(|f| TcpFlagsMatch::new(f.mask, f.value)),
+        })
+    }
+}
+
 impl HeaderConstraint {
     /// Creates an unconstrained header predicate matching all IPv4 and IPv6 packets.
     pub fn any() -> Self {
