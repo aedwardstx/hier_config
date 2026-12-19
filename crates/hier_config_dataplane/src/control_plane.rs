@@ -1879,22 +1879,7 @@ fn model_has_custom_rib_policy(model: &NeutralConfig) -> bool {
 const fn source_protocol_for_rib_entry(
     proto: RouteProtocol,
 ) -> (Option<hier_config_ir::RouteSourceProtocol>, bool) {
-    use hier_config_ir::RouteSourceProtocol;
-    match proto {
-        RouteProtocol::Connected => (Some(RouteSourceProtocol::Connected), false),
-        RouteProtocol::Static => (Some(RouteSourceProtocol::Static), false),
-        RouteProtocol::Ebgp => (Some(RouteSourceProtocol::Bgp), true),
-        RouteProtocol::Ibgp => (Some(RouteSourceProtocol::Bgp), false),
-        RouteProtocol::Ospf | RouteProtocol::OspfInterArea => {
-            (Some(RouteSourceProtocol::Ospf), false)
-        }
-        RouteProtocol::OspfE1 | RouteProtocol::OspfE2 => (Some(RouteSourceProtocol::Ospf), true),
-        RouteProtocol::IsisL1 | RouteProtocol::IsisL2 => (Some(RouteSourceProtocol::Isis), false),
-        RouteProtocol::EigrpInternal => (Some(RouteSourceProtocol::EigrpInternal), false),
-        RouteProtocol::EigrpExternal => (Some(RouteSourceProtocol::EigrpExternal), true),
-        RouteProtocol::Rip => (Some(RouteSourceProtocol::Rip), false),
-        RouteProtocol::EvpnType5 => (None, false),
-    }
+    crate::rib::route_protocol_source(proto)
 }
 
 fn record_active_rib_exports_in_bgp_loc(
@@ -2373,19 +2358,7 @@ fn bgp_route_export_protocol(
 }
 
 const fn rib_protocol_policy_name(proto: RouteProtocol) -> &'static str {
-    match proto {
-        RouteProtocol::Connected => "connected",
-        RouteProtocol::Static => "static",
-        RouteProtocol::Ospf
-        | RouteProtocol::OspfInterArea
-        | RouteProtocol::OspfE1
-        | RouteProtocol::OspfE2 => "ospf",
-        RouteProtocol::IsisL1 | RouteProtocol::IsisL2 => "isis",
-        RouteProtocol::EigrpInternal | RouteProtocol::EigrpExternal => "eigrp",
-        RouteProtocol::Rip => "rip",
-        RouteProtocol::Ebgp | RouteProtocol::Ibgp => "bgp",
-        RouteProtocol::EvpnType5 => "evpn",
-    }
+    crate::rib::rib_protocol_name(proto)
 }
 
 fn find_static_route_attrs<'a>(

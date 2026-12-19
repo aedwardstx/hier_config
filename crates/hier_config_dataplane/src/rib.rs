@@ -700,7 +700,25 @@ enum ResolutionPolicyFilter<'a> {
     Policy(&'a RoutePolicy),
 }
 
-const fn route_protocol_source(proto: RouteProtocol) -> (Option<RouteSourceProtocol>, bool) {
+pub(crate) const fn rib_protocol_name(proto: RouteProtocol) -> &'static str {
+    match proto {
+        RouteProtocol::Connected => "connected",
+        RouteProtocol::Static => "static",
+        RouteProtocol::Ospf
+        | RouteProtocol::OspfInterArea
+        | RouteProtocol::OspfE1
+        | RouteProtocol::OspfE2 => "ospf",
+        RouteProtocol::IsisL1 | RouteProtocol::IsisL2 => "isis",
+        RouteProtocol::EigrpInternal | RouteProtocol::EigrpExternal => "eigrp",
+        RouteProtocol::Rip => "rip",
+        RouteProtocol::Ebgp | RouteProtocol::Ibgp => "bgp",
+        RouteProtocol::EvpnType5 => "evpn",
+    }
+}
+
+pub(crate) const fn route_protocol_source(
+    proto: RouteProtocol,
+) -> (Option<RouteSourceProtocol>, bool) {
     match proto {
         RouteProtocol::Connected => (Some(RouteSourceProtocol::Connected), false),
         RouteProtocol::Static => (Some(RouteSourceProtocol::Static), false),

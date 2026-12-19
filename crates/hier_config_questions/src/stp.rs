@@ -76,6 +76,40 @@ impl StpTopologyQuestion {
     }
 }
 
+fn assert_stp_column(
+    assertion_name: &str,
+    matching: &[&AnswerRow],
+    column: &str,
+    expected: &str,
+    empty_msg: String,
+    pass_msg: String,
+    fail_prefix: &str,
+) -> AssertionResult {
+    if matching.is_empty() {
+        return AssertionResult::fail(assertion_name, empty_msg, Vec::new());
+    }
+
+    let failing: Vec<AnswerRow> = matching
+        .iter()
+        .filter(|row| row.get(column).and_then(AnswerValue::as_str) != Some(expected))
+        .map(|row| (*row).clone())
+        .collect();
+
+    if failing.is_empty() {
+        AssertionResult::pass(assertion_name, pass_msg)
+    } else {
+        let observed = failing[0]
+            .get(column)
+            .and_then(AnswerValue::as_str)
+            .unwrap_or("<missing>");
+        AssertionResult::fail(
+            assertion_name,
+            format!("{fail_prefix} '{expected}', observed '{observed}'"),
+            failing,
+        )
+    }
+}
+
 /// Asserts that `table` (produced by [`StpTopologyQuestion`]) reports `expected_root`
 /// as the elected root bridge for `vlan`.
 #[must_use]
@@ -91,36 +125,15 @@ pub fn assert_stp_root_bridge(
         .filter(|row| row.get("vlan").and_then(AnswerValue::as_i64) == Some(target_vlan))
         .collect();
 
-    if vlan_rows.is_empty() {
-        return AssertionResult::fail(
-            "assert_stp_root_bridge",
-            format!("no STP rows found for VLAN {vlan} (expected root '{expected_root}')"),
-            Vec::new(),
-        );
-    }
-
-    let failing: Vec<AnswerRow> = vlan_rows
-        .iter()
-        .filter(|row| row.get("root_bridge").and_then(AnswerValue::as_str) != Some(expected_root))
-        .map(|row| (*row).clone())
-        .collect();
-
-    if failing.is_empty() {
-        AssertionResult::pass(
-            "assert_stp_root_bridge",
-            format!("VLAN {vlan} elected root bridge '{expected_root}'"),
-        )
-    } else {
-        let observed = failing[0]
-            .get("root_bridge")
-            .and_then(AnswerValue::as_str)
-            .unwrap_or("<missing>");
-        AssertionResult::fail(
-            "assert_stp_root_bridge",
-            format!("VLAN {vlan} expected root bridge '{expected_root}', observed '{observed}'"),
-            failing,
-        )
-    }
+    assert_stp_column(
+        "assert_stp_root_bridge",
+        &vlan_rows,
+        "root_bridge",
+        expected_root,
+        format!("no STP rows found for VLAN {vlan} (expected root '{expected_root}')"),
+        format!("VLAN {vlan} elected root bridge '{expected_root}'"),
+        &format!("VLAN {vlan} expected root bridge"),
+    )
 }
 
 /// Asserts that `table` (produced by [`StpTopologyQuestion`]) reports `expected_role`
@@ -145,38 +158,15 @@ pub fn assert_stp_port_state(
         })
         .collect();
 
-    if matching.is_empty() {
-        return AssertionResult::fail(
-            "assert_stp_port_state",
-            format!(
-                "no STP port row found for VLAN {vlan} on {node}[{interface}] (expected '{expected_str}')"
-            ),
-            Vec::new(),
-        );
-    }
-
-    let failing: Vec<AnswerRow> = matching
-        .iter()
-        .filter(|row| row.get("role").and_then(AnswerValue::as_str) != Some(expected_str))
-        .map(|row| (*row).clone())
-        .collect();
-
-    if failing.is_empty() {
-        AssertionResult::pass(
-            "assert_stp_port_state",
-            format!("VLAN {vlan} port {node}[{interface}] has role '{expected_str}'"),
-        )
-    } else {
-        let observed = failing[0]
-            .get("role")
-            .and_then(AnswerValue::as_str)
-            .unwrap_or("<missing>");
-        AssertionResult::fail(
-            "assert_stp_port_state",
-            format!(
-                "VLAN {vlan} port {node}[{interface}] expected role '{expected_str}', observed '{observed}'"
-            ),
-            failing,
-        )
-    }
+    assert_stp_column(
+        "assert_stp_port_state",
+        &matching,
+        "role",
+        expected_str,
+        format!(
+            "no STP port row found for VLAN {vlan} on {node}[{interface}] (expected '{expected_str}')"
+        ),
+        format!("VLAN {vlan} port {node}[{interface}] has role '{expected_str}'"),
+        &format!("VLAN {vlan} port {node}[{interface}] expected role"),
+    )
 }

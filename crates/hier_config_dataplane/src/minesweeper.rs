@@ -2316,21 +2316,7 @@ fn collect_as_path_refs(
 }
 
 fn extract_asns_from_regex(pattern: &str, out: &mut BTreeSet<u32>) {
-    let bytes = pattern.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i].is_ascii_digit() {
-            let start = i;
-            while i < bytes.len() && bytes[i].is_ascii_digit() {
-                i += 1;
-            }
-            if let Ok(asn) = pattern[start..i].parse::<u32>() {
-                out.insert(asn);
-            }
-        } else {
-            i += 1;
-        }
-    }
+    out.extend(extract_asn_sequence(pattern));
 }
 
 // ---------------------------------------------------------------------------

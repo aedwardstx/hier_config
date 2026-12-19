@@ -263,19 +263,11 @@ fn resolve_eos_interface_defaults_mtu(
 
     let res = residual?;
     let tree = &res.tree;
-    for top_id in tree.arena[tree.root].children.iter() {
-        let Some(node) = tree.get(top_id) else {
-            continue;
-        };
-        if node.text.trim().eq_ignore_ascii_case("interface defaults") {
-            let mut collected = Vec::new();
-            collect_tree_stanza_lines(tree, top_id, 0, &mut collected);
-            if let Some(mtu) = parse_eos_interface_defaults_lines(&collected, iface_name) {
-                return Some(mtu);
-            }
-        }
-    }
-    None
+    find_residual_stanza(tree, "interface defaults", |top_id| {
+        let mut collected = Vec::new();
+        collect_tree_stanza_lines(tree, top_id, 0, &mut collected);
+        parse_eos_interface_defaults_lines(&collected, iface_name)
+    })
 }
 
 fn collect_tree_stanza_lines(
@@ -380,30 +372,49 @@ fn parse_vlan_id_for_interface(iface_name: &str, iface: Option<&InterfaceConfig>
     iface.and_then(|i| i.access_vlan().or_else(|| i.native_vlan()))
 }
 
+fn find_residual_stanza<T>(
+    tree: &hier_config_core::Tree,
+    header: &str,
+    mut f: impl FnMut(hier_config_core::NodeId) -> Option<T>,
+) -> Option<T> {
+    for top_id in tree.arena[tree.root].children.iter() {
+        if let Some(node) = tree.get(top_id)
+            && node.text.trim().eq_ignore_ascii_case(header)
+            && let Some(found) = f(top_id)
+        {
+            return Some(found);
+        }
+    }
+    None
+}
+
+fn find_residual_stanza_child<T>(
+    residual: Option<&ResidualConfig>,
+    header: &str,
+    mut f: impl FnMut(&str) -> Option<T>,
+) -> Option<T> {
+    let tree = &residual?.tree;
+    find_residual_stanza(tree, header, |top_id| {
+        for cid in tree.arena[top_id].children.iter() {
+            if let Some(child) = tree.get(cid)
+                && let Some(found) = f(child.text.trim())
+            {
+                return Some(found);
+            }
+        }
+        None
+    })
+}
+
 fn residual_stanza_contains(
     residual: Option<&ResidualConfig>,
     header: &str,
     child_exact: &str,
 ) -> bool {
-    let Some(res) = residual else {
-        return false;
-    };
-    let tree = &res.tree;
-    for top_id in tree.arena[tree.root].children.iter() {
-        let Some(node) = tree.get(top_id) else {
-            continue;
-        };
-        if node.text.trim().eq_ignore_ascii_case(header) {
-            for cid in tree.arena[top_id].children.iter() {
-                if let Some(child) = tree.get(cid)
-                    && child.text.trim().eq_ignore_ascii_case(child_exact)
-                {
-                    return true;
-                }
-            }
-        }
-    }
-    false
+    find_residual_stanza_child(residual, header, |text| {
+        text.eq_ignore_ascii_case(child_exact).then_some(())
+    })
+    .is_some()
 }
 
 fn find_vendor_ext_interface_ip_mtu(
@@ -420,34 +431,15 @@ fn find_residual_interface_ip_mtu(
     residual: Option<&ResidualConfig>,
     iface_name: &str,
 ) -> Option<u32> {
-    let res = residual?;
-    let tree = &res.tree;
     let header = format!("interface {iface_name}");
-    for top_id in tree.arena[tree.root].children.iter() {
-        let Some(node) = tree.get(top_id) else {
-            continue;
-        };
-        if node.text.trim().eq_ignore_ascii_case(&header) {
-            for cid in tree.arena[top_id].children.iter() {
-                if let Some(child) = tree.get(cid)
-                    && let Some(mtu) = parse_mtu_directive(child.text.trim())
-                {
-                    return Some(mtu);
-                }
-            }
-        }
-    }
-    None
+    find_residual_stanza_child(residual, &header, parse_mtu_directive)
 }
 
 fn find_residual_root_mtu(residual: Option<&ResidualConfig>, prefix: &str) -> Option<u32> {
-    let res = residual?;
-    let tree = &res.tree;
+    let tree = &residual?.tree;
     for top_id in tree.arena[tree.root].children.iter() {
-        let Some(node) = tree.get(top_id) else {
-            continue;
-        };
-        if let Some(rest) = node.text.trim().strip_prefix(prefix)
+        if let Some(node) = tree.get(top_id)
+            && let Some(rest) = node.text.trim().strip_prefix(prefix)
             && let Ok(mtu) = rest.trim().parse::<u32>()
         {
             return Some(mtu);
@@ -456,45 +448,57 @@ fn find_residual_root_mtu(residual: Option<&ResidualConfig>, prefix: &str) -> Op
     None
 }
 
+fn lower_base_name(iface_name: &str) -> String {
+    iface_name
+        .split('.')
+        .next()
+        .unwrap_or(iface_name)
+        .to_ascii_lowercase()
+}
+
+const ETHERNET_OR_LAG_PREFIXES: &[&str] = &[
+    "eth",
+    "gi",
+    "fa",
+    "te",
+    "fo",
+    "hu",
+    "tw",
+    "po",
+    "ae",
+    "ge-",
+    "xe-",
+    "et-",
+    "swp",
+    "bundle-ether",
+];
+
 fn is_ethernet_or_lag_interface(iface_name: &str) -> bool {
-    let base = iface_name.split('.').next().unwrap_or(iface_name);
-    let lower = base.to_ascii_lowercase();
-    lower.starts_with("eth")
-        || lower.starts_with("gi")
-        || lower.starts_with("fa")
-        || lower.starts_with("te")
-        || lower.starts_with("fo")
-        || lower.starts_with("hu")
-        || lower.starts_with("tw")
-        || lower.starts_with("po")
-        || lower.starts_with("ae")
-        || lower.starts_with("ge-")
-        || lower.starts_with("xe-")
-        || lower.starts_with("et-")
-        || lower.starts_with("swp")
-        || lower.starts_with("bundle-ether")
+    let lower = lower_base_name(iface_name);
+    ETHERNET_OR_LAG_PREFIXES
+        .iter()
+        .any(|prefix| lower.starts_with(prefix))
 }
 
 fn is_tunnel_interface(iface_name: &str, iface: Option<&InterfaceConfig>) -> bool {
     if iface.is_some_and(|i| i.tunnel.is_some()) {
         return true;
     }
-    let base = iface_name.split('.').next().unwrap_or(iface_name);
-    let lower = base.to_ascii_lowercase();
+    let lower = lower_base_name(iface_name);
     lower.starts_with("tunnel")
         || lower.starts_with("gr-")
         || has_prefix_then_boundary(&lower, "gre")
-        || has_prefix_then_boundary(&lower, "st0")
-        || lower.starts_with("ipsec")
-        || has_prefix_then_boundary(&lower, "vti")
+        || is_ipsec_lower_base(&lower)
 }
 
 fn is_ipsec_tunnel_name(iface_name: &str) -> bool {
-    let base = iface_name.split('.').next().unwrap_or(iface_name);
-    let lower = base.to_ascii_lowercase();
-    has_prefix_then_boundary(&lower, "st0")
+    is_ipsec_lower_base(&lower_base_name(iface_name))
+}
+
+fn is_ipsec_lower_base(lower: &str) -> bool {
+    has_prefix_then_boundary(lower, "st0")
         || lower.starts_with("ipsec")
-        || has_prefix_then_boundary(&lower, "vti")
+        || has_prefix_then_boundary(lower, "vti")
 }
 
 fn has_prefix_then_boundary(lower: &str, prefix: &str) -> bool {
@@ -516,21 +520,25 @@ mod tests {
     use crate::vendor_ext::{PlatformExtensionData, VendorExtension};
     use hier_config_core::{Platform, Tree};
 
+    fn neutral_with_ifaces(ifaces: &[(&str, Option<u32>)]) -> NeutralConfig {
+        let mut neutral = NeutralConfig::new();
+        for &(name, mtu) in ifaces {
+            let mut iface = InterfaceConfig::new(name);
+            if let Some(m) = mtu {
+                iface = iface.with_mtu(m);
+            }
+            neutral.interfaces.insert(name.into(), iface);
+        }
+        neutral
+    }
+
     #[test]
     fn explicit_mtu_overrides_parent_device_and_tunnel_defaults() {
-        let mut neutral = NeutralConfig::new();
-        neutral
-            .interfaces
-            .insert("Gi0/0".into(), InterfaceConfig::new("Gi0/0").with_mtu(9000));
-        neutral.interfaces.insert(
-            "Gi0/0.100".into(),
-            InterfaceConfig::new("Gi0/0.100").with_mtu(1400),
-        );
-        neutral.interfaces.insert(
-            "Tunnel0".into(),
-            InterfaceConfig::new("Tunnel0").with_mtu(1380),
-        );
-        let mut dev = DeviceConfig::from_neutral(neutral);
+        let mut dev = DeviceConfig::from_neutral(neutral_with_ifaces(&[
+            ("Gi0/0", Some(9000)),
+            ("Gi0/0.100", Some(1400)),
+            ("Tunnel0", Some(1380)),
+        ]));
         dev.vendor_ext_mut(Platform::CiscoIos)
             .data_mut()
             .system_jumbomtu = Some(9216);
@@ -547,14 +555,10 @@ mod tests {
 
     #[test]
     fn subinterface_inherits_parent_explicit_mtu() {
-        let mut neutral = NeutralConfig::new();
-        neutral
-            .interfaces
-            .insert("Gi0/0".into(), InterfaceConfig::new("Gi0/0").with_mtu(9000));
-        neutral
-            .interfaces
-            .insert("Gi0/0.100".into(), InterfaceConfig::new("Gi0/0.100"));
-        let dev = DeviceConfig::from_neutral(neutral);
+        let dev = DeviceConfig::from_neutral(neutral_with_ifaces(&[
+            ("Gi0/0", Some(9000)),
+            ("Gi0/0.100", None),
+        ]));
 
         assert_eq!(
             effective_mtu(&dev, "Gi0/0.100"),
@@ -564,14 +568,10 @@ mod tests {
 
     #[test]
     fn arista_eos_interface_defaults_propagates_to_implicit_ethernet() {
-        let mut neutral = NeutralConfig::new();
-        neutral
-            .interfaces
-            .insert("Ethernet1".into(), InterfaceConfig::new("Ethernet1"));
-        neutral
-            .interfaces
-            .insert("Loopback0".into(), InterfaceConfig::new("Loopback0"));
-        let mut dev = DeviceConfig::from_neutral(neutral);
+        let mut dev = DeviceConfig::from_neutral(neutral_with_ifaces(&[
+            ("Ethernet1", None),
+            ("Loopback0", None),
+        ]));
         dev.vendor_ext_mut(Platform::AristaEos)
             .data_mut()
             .stanzas
@@ -589,14 +589,10 @@ mod tests {
 
     #[test]
     fn arista_eos_interface_defaults_ethernet_subsection() {
-        let mut neutral = NeutralConfig::new();
-        neutral
-            .interfaces
-            .insert("Ethernet1".into(), InterfaceConfig::new("Ethernet1"));
-        neutral
-            .interfaces
-            .insert("Vlan10".into(), InterfaceConfig::new("Vlan10"));
-        let mut dev = DeviceConfig::from_neutral(neutral);
+        let mut dev = DeviceConfig::from_neutral(neutral_with_ifaces(&[
+            ("Ethernet1", None),
+            ("Vlan10", None),
+        ]));
         dev.vendor_ext_mut(Platform::AristaEos)
             .data_mut()
             .stanzas
@@ -617,11 +613,7 @@ mod tests {
 
     #[test]
     fn cisco_ios_system_mtu_routing_overrides_system_mtu_jumbo() {
-        let mut neutral = NeutralConfig::new();
-        neutral.interfaces.insert(
-            "GigabitEthernet0/1".into(),
-            InterfaceConfig::new("GigabitEthernet0/1"),
-        );
+        let neutral = neutral_with_ifaces(&[("GigabitEthernet0/1", None)]);
         let tree =
             Tree::from_str(Platform::CiscoIos, "system mtu routing 1500\n").expect("parse tree");
         let residual =
@@ -640,14 +632,8 @@ mod tests {
 
     #[test]
     fn procurve_vlan_jumbo_resolves_to_9216() {
-        let mut neutral = NeutralConfig::new();
-        neutral
-            .interfaces
-            .insert("Vlan10".into(), InterfaceConfig::new("Vlan10"));
-        neutral
-            .interfaces
-            .insert("Vlan20".into(), InterfaceConfig::new("Vlan20"));
-        let mut dev = DeviceConfig::from_neutral(neutral);
+        let mut dev =
+            DeviceConfig::from_neutral(neutral_with_ifaces(&[("Vlan10", None), ("Vlan20", None)]));
         dev.vendor_ext_mut(Platform::HpProcurve)
             .data_mut()
             .stanzas
@@ -665,39 +651,26 @@ mod tests {
 
     #[test]
     fn tunnel_interfaces_resolve_encap_defaults() {
-        let mut neutral = NeutralConfig::new();
-        neutral
-            .interfaces
-            .insert("Tunnel0".into(), InterfaceConfig::new("Tunnel0"));
+        let mut neutral =
+            neutral_with_ifaces(&[("Tunnel0", None), ("st0.0", None), ("gr-0/0/0.0", None)]);
         let mut ipsec_tun = InterfaceConfig::new("Tunnel1");
         ipsec_tun.tunnel = Some(Box::new(TunnelConfig {
             mode: Some(TunnelMode::IpsecIpv4),
             ..TunnelConfig::default()
         }));
         neutral.interfaces.insert("Tunnel1".into(), ipsec_tun);
-        neutral
-            .interfaces
-            .insert("st0.0".into(), InterfaceConfig::new("st0.0"));
-        neutral
-            .interfaces
-            .insert("gr-0/0/0.0".into(), InterfaceConfig::new("gr-0/0/0.0"));
         let dev = DeviceConfig::from_neutral(neutral);
 
-        assert_eq!(
-            effective_mtu(&dev, "Tunnel0"),
-            EffectiveMtu::new(1476, MtuSource::TunnelEncapDefault)
-        );
-        assert_eq!(
-            effective_mtu(&dev, "Tunnel1"),
-            EffectiveMtu::new(1420, MtuSource::TunnelEncapDefault)
-        );
-        assert_eq!(
-            effective_mtu(&dev, "st0.0"),
-            EffectiveMtu::new(1420, MtuSource::TunnelEncapDefault)
-        );
-        assert_eq!(
-            effective_mtu(&dev, "gr-0/0/0.0"),
-            EffectiveMtu::new(1476, MtuSource::TunnelEncapDefault)
-        );
+        for (iface, expected_mtu) in [
+            ("Tunnel0", 1476),
+            ("Tunnel1", 1420),
+            ("st0.0", 1420),
+            ("gr-0/0/0.0", 1476),
+        ] {
+            assert_eq!(
+                effective_mtu(&dev, iface),
+                EffectiveMtu::new(expected_mtu, MtuSource::TunnelEncapDefault)
+            );
+        }
     }
 }

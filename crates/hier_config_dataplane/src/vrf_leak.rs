@@ -10,12 +10,13 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use hier_config_ir::{
-    CrossVrfRouteProvenance, DEFAULT_VRF, NeutralConfig, RoutePolicyContext, RouteSourceProtocol,
-    VrfLeakMechanism, evaluate_route_policy_full_with_all_acls,
+    CrossVrfRouteProvenance, DEFAULT_VRF, NeutralConfig, RoutePolicyContext, VrfLeakMechanism,
+    evaluate_route_policy_full_with_all_acls,
 };
 
 use crate::rib::{
     EBGP_ADMIN_DISTANCE, RibNextHop, RibRoute, RouteProtocol, VrfRib, canonical_prefix,
+    rib_protocol_name, route_protocol_source,
 };
 
 /// Returns `true` if `device` defines any VRF Route-Target leaking or RIB-groups.
@@ -125,40 +126,6 @@ fn effective_vrf_rts(
     (import_rts, export_rts)
 }
 
-const fn rib_protocol_name(proto: RouteProtocol) -> &'static str {
-    match proto {
-        RouteProtocol::Connected => "connected",
-        RouteProtocol::Static => "static",
-        RouteProtocol::Ospf
-        | RouteProtocol::OspfInterArea
-        | RouteProtocol::OspfE1
-        | RouteProtocol::OspfE2 => "ospf",
-        RouteProtocol::IsisL1 | RouteProtocol::IsisL2 => "isis",
-        RouteProtocol::EigrpInternal | RouteProtocol::EigrpExternal => "eigrp",
-        RouteProtocol::Rip => "rip",
-        RouteProtocol::Ebgp | RouteProtocol::Ibgp => "bgp",
-        RouteProtocol::EvpnType5 => "evpn",
-    }
-}
-
-const fn source_proto_for_rib_route(proto: RouteProtocol) -> (Option<RouteSourceProtocol>, bool) {
-    match proto {
-        RouteProtocol::Connected => (Some(RouteSourceProtocol::Connected), false),
-        RouteProtocol::Static => (Some(RouteSourceProtocol::Static), false),
-        RouteProtocol::Ebgp => (Some(RouteSourceProtocol::Bgp), true),
-        RouteProtocol::Ibgp => (Some(RouteSourceProtocol::Bgp), false),
-        RouteProtocol::Ospf | RouteProtocol::OspfInterArea => {
-            (Some(RouteSourceProtocol::Ospf), false)
-        }
-        RouteProtocol::OspfE1 | RouteProtocol::OspfE2 => (Some(RouteSourceProtocol::Ospf), true),
-        RouteProtocol::IsisL1 | RouteProtocol::IsisL2 => (Some(RouteSourceProtocol::Isis), false),
-        RouteProtocol::EigrpInternal => (Some(RouteSourceProtocol::EigrpInternal), false),
-        RouteProtocol::EigrpExternal => (Some(RouteSourceProtocol::EigrpExternal), true),
-        RouteProtocol::Rip => (Some(RouteSourceProtocol::Rip), false),
-        RouteProtocol::EvpnType5 => (None, false),
-    }
-}
-
 fn make_leak_policy_ctx(
     config: &NeutralConfig,
     src_vrf: &str,
@@ -166,7 +133,7 @@ fn make_leak_policy_ctx(
     route: &RibRoute,
     export_rts: &BTreeSet<String>,
 ) -> RoutePolicyContext {
-    let (source_protocol, is_external_route) = source_proto_for_rib_route(route.protocol);
+    let (source_protocol, is_external_route) = route_protocol_source(route.protocol);
     let mut communities = BTreeSet::new();
     for rt in export_rts {
         communities.insert(rt.clone());
@@ -335,27 +302,47 @@ fn leak_via_bgp_route_targets(
                 if !evaluate_leak_policy_ctx(config, import_map, route, &mut ctx) {
                     continue;
                 }
-                dst_bucket.push(RibRoute {
-                    prefix: route.prefix,
-                    protocol: route.protocol,
-                    admin_distance: leaked_admin_distance(route),
-                    metric: ctx.metric,
-                    next_hop: RibNextHop::NextVrf {
-                        vrf: src_vrf.to_string(),
-                    },
-                    tag: ctx.tag,
-                });
-                provenance.insert(CrossVrfRouteProvenance {
-                    source_vrf: src_vrf.to_string(),
-                    target_vrf: dst_vrf.to_string(),
-                    prefix: route.prefix,
-                    mechanism: VrfLeakMechanism::BgpRouteTarget {
+                record_leaked_route(
+                    dst_bucket,
+                    provenance,
+                    src_vrf,
+                    dst_vrf,
+                    route,
+                    &ctx,
+                    VrfLeakMechanism::BgpRouteTarget {
                         route_target: rt_label,
                     },
-                });
+                );
             }
         }
     }
+}
+
+fn record_leaked_route(
+    dst_bucket: &mut Vec<RibRoute>,
+    provenance: &mut BTreeSet<CrossVrfRouteProvenance>,
+    src_vrf: &str,
+    dst_vrf: &str,
+    route: &RibRoute,
+    ctx: &RoutePolicyContext,
+    mechanism: VrfLeakMechanism,
+) {
+    dst_bucket.push(RibRoute {
+        prefix: route.prefix,
+        protocol: route.protocol,
+        admin_distance: leaked_admin_distance(route),
+        metric: ctx.metric,
+        next_hop: RibNextHop::NextVrf {
+            vrf: src_vrf.to_string(),
+        },
+        tag: ctx.tag,
+    });
+    provenance.insert(CrossVrfRouteProvenance {
+        source_vrf: src_vrf.to_string(),
+        target_vrf: dst_vrf.to_string(),
+        prefix: route.prefix,
+        mechanism,
+    });
 }
 
 fn leak_via_rib_groups(
@@ -398,24 +385,17 @@ fn leak_via_rib_groups(
                 if !evaluate_leak_policy_ctx(config, import_pol, route, &mut ctx) {
                     continue;
                 }
-                dst_bucket.push(RibRoute {
-                    prefix: route.prefix,
-                    protocol: route.protocol,
-                    admin_distance: leaked_admin_distance(route),
-                    metric: ctx.metric,
-                    next_hop: RibNextHop::NextVrf {
-                        vrf: src_vrf.to_string(),
-                    },
-                    tag: ctx.tag,
-                });
-                provenance.insert(CrossVrfRouteProvenance {
-                    source_vrf: src_vrf.to_string(),
-                    target_vrf: dst_vrf.to_string(),
-                    prefix: route.prefix,
-                    mechanism: VrfLeakMechanism::RibGroup {
+                record_leaked_route(
+                    dst_bucket,
+                    provenance,
+                    src_vrf,
+                    dst_vrf,
+                    route,
+                    &ctx,
+                    VrfLeakMechanism::RibGroup {
                         rib_group: rg.name.clone(),
                     },
-                });
+                );
             }
         }
     }
