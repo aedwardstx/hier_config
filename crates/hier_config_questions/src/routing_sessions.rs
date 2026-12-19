@@ -192,7 +192,7 @@ fn evaluate_bgp_neighbor(
         )
     };
 
-    if !nbr.enabled {
+    if !nbr.is_enabled() {
         return incompat(
             local_ip,
             remote_node,
@@ -282,7 +282,7 @@ fn check_reciprocal_bgp_compatibility(
     direct_l3: &BTreeSet<(String, IpAddr, IpAddr)>,
 ) -> (BgpSessionStatus, &'static str) {
     let local_as = bgp.local_as;
-    if !peer_nbr.enabled {
+    if !peer_nbr.is_enabled() {
         return (
             BgpSessionStatus::Incompatible,
             "remote neighbor is administratively shutdown",

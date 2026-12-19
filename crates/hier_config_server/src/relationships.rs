@@ -6,6 +6,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use hier_config_dataplane::Dataplane;
 use hier_config_ir::NeutralInterface;
 use hier_config_questions::{
     AnswerValue, BgpSessionCompatibilityQuestion, EdgeType, EdgesQuestion,
@@ -19,6 +20,9 @@ use utoipa::ToSchema;
 
 use crate::datasets::LoadedDataset;
 use crate::error::ServerError;
+
+const MAX_SCOPED_REL_DEVICES: usize = 60;
+const MAX_LAZY_L1_EDGES: usize = 500;
 
 /// Ingress/egress ACL, NAT, and zone security context attached to a relationship's endpoints.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, ToSchema)]
@@ -365,20 +369,103 @@ fn push_enriched(
 
 /// Builds the full rich relationship list for `dataset`, sorted with `is_problem == true` FIRST.
 ///
+/// For large lazy file-backed fleets (`> 120` devices) when unscoped, returns zero-hydration
+/// Layer 1 sidecar relationships (if present) instead of converging the entire fleet.
+///
 /// # Errors
 ///
 /// Returns [`ServerError::Internal`] if hydrating the snapshot or dataplane fails.
-#[allow(clippy::too_many_lines, clippy::cognitive_complexity)]
 pub fn build_relationships(
     dataset: &LoadedDataset,
     revision: u64,
 ) -> Result<RelationshipsResponse, ServerError> {
+    build_relationships_scoped(dataset, None, revision)
+}
+
+/// Builds relationships optionally scoped by a device/substring filter `query` so large lazy
+/// fleets hydrate only the matched device neighborhood (`<= 60` devices).
+///
+/// # Errors
+///
+/// Returns [`ServerError::Internal`] if hydrating the scoped snapshot fails.
+pub fn build_relationships_scoped(
+    dataset: &LoadedDataset,
+    query: Option<&str>,
+    revision: u64,
+) -> Result<RelationshipsResponse, ServerError> {
+    if dataset.is_large_lazy_fleet() {
+        let trimmed = query.map(str::trim).filter(|s| !s.is_empty());
+        if let Some(q) = trimmed {
+            let seeds = dataset.match_devices_substring(q, 25);
+            if seeds.is_empty() {
+                return Ok(RelationshipsResponse {
+                    snapshot_id: dataset.id.clone(),
+                    total: 0,
+                    problem_count: 0,
+                    relationships: Vec::new(),
+                    revision,
+                });
+            }
+            let scoped_names = dataset.expand_lazy_coi(&seeds, 1, MAX_SCOPED_REL_DEVICES);
+            let scoped_snap = dataset.build_scoped_snapshot(&scoped_names)?;
+            let scoped_dp = Dataplane::from_snapshot(&scoped_snap);
+            return Ok(build_relationships_on_snapshot(
+                &dataset.id,
+                &scoped_snap,
+                &scoped_dp,
+                revision,
+            ));
+        }
+        return Ok(build_lazy_l1_relationships(dataset, revision));
+    }
+
     let snapshot = dataset.snapshot()?;
     let dataplane = dataset.dataplane()?;
+    Ok(build_relationships_on_snapshot(
+        &dataset.id,
+        &snapshot,
+        &dataplane,
+        revision,
+    ))
+}
+
+fn build_lazy_l1_relationships(dataset: &LoadedDataset, revision: u64) -> RelationshipsResponse {
+    let mut rels = Vec::new();
+    if let Some(l1) = &dataset.layer1_topology {
+        for (idx, edge) in l1.edges().iter().take(MAX_LAZY_L1_EDGES).enumerate() {
+            let mut rel = RelationshipDetail::new(
+                format!("l1:{}->{}:{idx}", edge.node1.node, edge.node2.node),
+                "l1",
+                edge.node1.node.clone(),
+                edge.node2.node.clone(),
+                "up",
+            );
+            rel.source_interface = Some(edge.node1.interface.clone());
+            rel.target_interface = Some(edge.node2.interface.clone());
+            rels.push(rel);
+        }
+    }
+    let total = rels.len();
+    RelationshipsResponse {
+        snapshot_id: dataset.id.clone(),
+        total,
+        problem_count: 0,
+        relationships: rels,
+        revision,
+    }
+}
+
+#[allow(clippy::too_many_lines, clippy::cognitive_complexity)]
+fn build_relationships_on_snapshot(
+    snapshot_id: &str,
+    snapshot: &NetworkSnapshot,
+    dataplane: &Dataplane,
+    revision: u64,
+) -> RelationshipsResponse {
     let mut rels: Vec<RelationshipDetail> = Vec::new();
 
     // Index STP port roles by (node, interface) for L2 enrichment
-    let stp_tbl = StpTopologyQuestion::new().execute_on_dataplane(&dataplane);
+    let stp_tbl = StpTopologyQuestion::new().execute_on_dataplane(dataplane);
     let mut stp_index: BTreeMap<(String, String), Vec<Value>> = BTreeMap::new();
     for row in stp_tbl.rows() {
         if let (Some(node), Some(iface)) = (row_str(row, "node"), row_str(row, "interface")) {
@@ -396,7 +483,7 @@ pub fn build_relationships(
 
     // 1. BGP relationships
     for (idx, row) in BgpSessionCompatibilityQuestion::new()
-        .execute(&dataplane)
+        .execute(dataplane)
         .rows()
         .iter()
         .enumerate()
@@ -437,12 +524,12 @@ pub fn build_relationships(
             "session_type": row_str(row, "session_type"),
             "configured_status": cfg_status,
         }));
-        push_enriched(&snapshot, &mut rels, rel);
+        push_enriched(snapshot, &mut rels, rel);
     }
 
     // 2. OSPF relationships
     for (idx, row) in OspfSessionCompatibilityQuestion::new()
-        .execute(&dataplane)
+        .execute(dataplane)
         .rows()
         .iter()
         .enumerate()
@@ -480,12 +567,12 @@ pub fn build_relationships(
             "remote_area": row_str(row, "remote_area"),
             "session_status": st,
         }));
-        push_enriched(&snapshot, &mut rels, rel);
+        push_enriched(snapshot, &mut rels, rel);
     }
 
     // 3. IS-IS relationships
     for (idx, row) in IsisSessionCompatibilityQuestion::new()
-        .execute(&dataplane)
+        .execute(dataplane)
         .rows()
         .iter()
         .enumerate()
@@ -515,12 +602,12 @@ pub fn build_relationships(
         rel.is_problem = !is_compat;
         rel.problem_reason = (!is_compat).then(|| format!("IS-IS session status: {st}"));
         rel.isis = Some(json!({ "level": row_str(row, "level"), "status": st }));
-        push_enriched(&snapshot, &mut rels, rel);
+        push_enriched(snapshot, &mut rels, rel);
     }
 
     // 4. Layer 3 edges
     for (idx, row) in Layer3EdgesQuestion::new()
-        .execute(&snapshot)
+        .execute(snapshot)
         .rows()
         .iter()
         .enumerate()
@@ -540,12 +627,12 @@ pub fn build_relationships(
         rel.target_ips =
             row_str_or(row, "remote_ips", "ip2").map_or_default(|s| vec![s.to_string()]);
         rel.subnet = row_str(row, "subnet").map(ToString::to_string);
-        push_enriched(&snapshot, &mut rels, rel);
+        push_enriched(snapshot, &mut rels, rel);
     }
 
     // 5. Layer 2 edges (with STP role/state & VLAN enrichment)
     for (idx, row) in EdgesQuestion::new(EdgeType::Layer2)
-        .execute_dataplane(&dataplane)
+        .execute_dataplane(dataplane)
         .rows()
         .iter()
         .enumerate()
@@ -579,12 +666,12 @@ pub fn build_relationships(
         rel.target_interface =
             row_str_or(row, "remote_interface", "interface2").map(ToString::to_string);
         rel.stp = stp_info.map(Value::Array);
-        push_enriched(&snapshot, &mut rels, rel);
+        push_enriched(snapshot, &mut rels, rel);
     }
 
     // 6. VXLAN tunnel edges
     for (idx, row) in VxlanEdgesQuestion::new()
-        .execute(&dataplane)
+        .execute(dataplane)
         .rows()
         .iter()
         .enumerate()
@@ -648,7 +735,7 @@ pub fn build_relationships(
                 rel.vlans = iface_vlans(iface);
                 rel.lag = iface_lag(iface);
                 let mut sec = RelationshipSecurityDto::default();
-                collect_endpoint_security(&snapshot, dev_name, Some(if_name), &mut sec);
+                collect_endpoint_security(snapshot, dev_name, Some(if_name), &mut sec);
                 if !sec.is_empty() {
                     rel.security = Some(sec);
                 }
@@ -671,11 +758,11 @@ pub fn build_relationships(
     let total = rels.len();
     let problem_count = rels.iter().filter(|r| r.is_problem).count();
 
-    Ok(RelationshipsResponse {
-        snapshot_id: dataset.id.clone(),
+    RelationshipsResponse {
+        snapshot_id: snapshot_id.to_string(),
         total,
         problem_count,
         relationships: rels,
         revision,
-    })
+    }
 }

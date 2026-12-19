@@ -253,7 +253,7 @@ fn multi_as_mp_bgp_ipv6_ebgp_ibgp_policy_and_link_local_next_hop() {
         .as_mut()
         .expect("v6")
         .activated_neighbors;
-    v6_nbrs[0].route_policy_in = Some("FILTER_IN".to_string());
+    v6_nbrs[0].import_policy = Some("FILTER_IN".to_string());
     v6_nbrs[1].next_hop_self = true;
 
     let r3_model = build_bgp_v6_model(
@@ -378,8 +378,8 @@ fn assert_v6_bgp_nbr<'a>(
     assert_eq!(v6_bgp.activated_neighbors.len(), 1);
     let nbr = &v6_bgp.activated_neighbors[0];
     assert_eq!(nbr.next_hop_self, nhs);
-    assert_eq!(nbr.route_policy_in.as_deref(), pol_in);
-    assert_eq!(nbr.route_policy_out.as_deref(), pol_out);
+    assert_eq!(nbr.import_policy.as_deref(), pol_in);
+    assert_eq!(nbr.export_policy.as_deref(), pol_out);
     v6_bgp
 }
 

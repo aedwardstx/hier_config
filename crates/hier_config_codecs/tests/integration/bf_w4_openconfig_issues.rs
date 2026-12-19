@@ -142,7 +142,7 @@ fn openconfig_network_instances_static_bgp_ospf_and_vrf() {
         nbr4.update_source.as_deref() => Some("Loopback0"); nbr4.ebgp_multihop => Some(2);
         nbr4.activated => Some(true);
         nbr4.import_policy.as_deref() => Some("SPINE_IN"); nbr4.export_policy.as_deref() => Some("SPINE_OUT");
-        v6_nbr.route_policy_in.as_deref() => Some("V6_IN");
+        v6_nbr.import_policy.as_deref() => Some("V6_IN");
         model.routing.ospf_processes.len() => 1; ospf.router_id => Some(Ipv4Addr::new(10, 255, 0, 1));
         ospf.interface_areas.get("Ethernet1") => Some(&0); ospf.interface_costs.get("Ethernet1") => Some(&100);
     );

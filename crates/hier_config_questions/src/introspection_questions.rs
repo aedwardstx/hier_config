@@ -951,7 +951,7 @@ fn build_bgp_peer_row(
         "export_policy" => AnswerValue::List(export_policies),
         "route_reflector_client" => nbr.route_reflector_client,
         "next_hop_self" => nbr.next_hop_self, "send_community" => nbr.send_community,
-        "ebgp_multihop" => nbr.ebgp_multihop, "enabled" => nbr.enabled,
+        "ebgp_multihop" => nbr.ebgp_multihop, "enabled" => nbr.is_enabled(),
         "has_password" => nbr.password.is_some(),
         "address_families" => AnswerValue::List(address_families),
     }

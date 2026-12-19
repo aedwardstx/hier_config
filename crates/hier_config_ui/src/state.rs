@@ -1,6 +1,26 @@
 //! URL-addressable query state for the Leptos Studio UI.
 
-use serde::{Deserialize, Serialize};
+use std::str::FromStr;
+
+use serde::{Deserialize, Deserializer, Serialize};
+
+fn deserialize_opt_from_str<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: FromStr,
+    T::Err: std::fmt::Display,
+{
+    let opt = Option::<String>::deserialize(deserializer)?;
+    match opt {
+        None => Ok(None),
+        Some(s) if s.trim().is_empty() => Ok(None),
+        Some(s) => s
+            .trim()
+            .parse::<T>()
+            .map(Some)
+            .map_err(serde::de::Error::custom),
+    }
+}
 
 /// Query parameters driving the single-page URL-addressable Studio UI (`/?snapshot=...&tab=...`).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -33,10 +53,10 @@ pub struct StudioQuery {
     #[serde(default)]
     pub group_by: Option<String>,
     /// Include Management / OOB plane links and pure-OOB devices (default `false`).
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_opt_from_str")]
     pub include_mgmt: Option<bool>,
     /// Whether symmetry folding (`×N` + snowflake pop-out) is active.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_opt_from_str")]
     pub fold: Option<bool>,
     /// Optional cohort ID to pop open when `fold=true`.
     #[serde(default)]
@@ -45,7 +65,7 @@ pub struct StudioQuery {
     #[serde(default)]
     pub coi: Option<String>,
     /// Optional Cone-of-Influence hop radius.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_opt_from_str")]
     pub coi_hops: Option<usize>,
     /// Optional trace source node.
     #[serde(default)]
@@ -60,10 +80,10 @@ pub struct StudioQuery {
     #[serde(default)]
     pub trace_proto: Option<String>,
     /// Optional trace destination port.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_opt_from_str")]
     pub trace_port: Option<u16>,
     /// Optional 1-based page number for paginated device & relationship lists.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_opt_from_str")]
     pub page: Option<usize>,
     /// Optional device search filter for large-fleet pagination.
     #[serde(default)]
@@ -99,6 +119,64 @@ impl StudioQuery {
             .unwrap_or("architectural_layer")
     }
 
+    /// Returns `true` when a non-empty `CoI` root or expanded cohort focus is active.
+    pub fn has_focus(&self) -> bool {
+        self.coi.as_deref().is_some_and(|s| !s.trim().is_empty())
+            || self
+                .expand_cohort
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty())
+    }
+
+    /// Builds a properly URL-encoded Topology route preserving `snapshot`, `tab=topology`,
+    /// `lens`, `group_by`, `include_mgmt`, `fold`, and optionally active focus
+    /// (`coi`, `coi_hops`, `expand_cohort`).
+    pub fn topology_href(
+        &self,
+        snapshot_id: &str,
+        lens: &str,
+        fold: bool,
+        preserve_focus: bool,
+    ) -> String {
+        let coi = preserve_focus
+            .then(|| {
+                self.coi
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string)
+            })
+            .flatten();
+        let expand_cohort = preserve_focus
+            .then(|| {
+                self.expand_cohort
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string)
+            })
+            .flatten();
+        let coi_hops = if coi.is_some() { self.coi_hops } else { None };
+        let q = Self {
+            snapshot: Some(snapshot_id.to_string()),
+            tab: Some("topology".to_string()),
+            lens: Some(lens.to_string()),
+            group_by: self
+                .group_by
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string),
+            include_mgmt: self.include_mgmt,
+            fold: Some(fold),
+            coi,
+            coi_hops,
+            expand_cohort,
+            ..Self::default()
+        };
+        format!("/?{}", q.to_query_string())
+    }
+
     /// Encodes this query state into a deterministic URL query string (without leading `?`).
     pub fn to_query_string(&self) -> String {
         let fields: [(&str, Option<String>); 16] = [
@@ -121,13 +199,16 @@ impl StudioQuery {
         ];
         fields
             .into_iter()
-            .filter_map(|(k, v)| v.map(|val| format!("{k}={}", url_encode(&val))))
+            .filter_map(|(k, v)| {
+                v.filter(|val| !val.trim().is_empty())
+                    .map(|val| format!("{k}={}", url_encode(&val)))
+            })
             .collect::<Vec<_>>()
             .join("&")
     }
 }
 
-fn url_encode(raw: &str) -> String {
+pub(crate) fn url_encode(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     for byte in raw.bytes() {
         if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~' | b':') {

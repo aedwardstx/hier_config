@@ -12,7 +12,11 @@ use std::collections::BTreeMap;
 #[serde(deny_unknown_fields)]
 pub struct SwitchingConfig {
     /// Defined VLANs keyed by VLAN ID.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    #[serde(
+        default,
+        skip_serializing_if = "BTreeMap::is_empty",
+        deserialize_with = "crate::primitives::deserialize_keyed_btree_map"
+    )]
     pub vlans: BTreeMap<u16, NeutralVlan>,
     /// Optional device-level Spanning Tree Protocol configuration.
     #[serde(default, skip_serializing_if = "Option::is_none")]

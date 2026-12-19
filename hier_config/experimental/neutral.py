@@ -10,6 +10,8 @@ O(1) ``Arc``-backed frozen lazy views without ``serde_json`` serialization.
 from __future__ import annotations
 
 from hier_config._hier_config_rust import (
+    AclsView,
+    AclView,
     BgpProcessView,
     DeviceConfig,
     InterfacesView,
@@ -19,6 +21,12 @@ from hier_config._hier_config_rust import (
     OspfProcessView,
     OverlaysView,
     PolicyView,
+    PrefixListsView,
+    PrefixListView,
+    QosPolicyMapsView,
+    QosPolicyMapView,
+    RoutePoliciesView,
+    RoutePolicyView,
     RoutingView,
     SecurityView,
     SemanticDiff,
@@ -27,6 +35,8 @@ from hier_config._hier_config_rust import (
     SwitchingView,
     SystemView,
     UnmodeledResidualError,
+    VlansView,
+    VlanView,
     VrfsView,
     VrfView,
 )
@@ -76,6 +86,8 @@ from hier_config.experimental._neutral_typed_dicts import (
 
 __all__ = (
     "AclEntryDict",
+    "AclView",
+    "AclsView",
     "BgpIpv6NeighborDict",
     "BgpMaximumPrefixDict",
     "BgpNeighborDict",
@@ -109,8 +121,14 @@ __all__ = (
     "PolicyView",
     "PrefixListDict",
     "PrefixListEntryDict",
+    "PrefixListView",
+    "PrefixListsView",
+    "QosPolicyMapView",
+    "QosPolicyMapsView",
+    "RoutePoliciesView",
     "RoutePolicyDict",
     "RoutePolicyStatementDict",
+    "RoutePolicyView",
     "RoutingConfigDict",
     "RoutingView",
     "SecurityConfigDict",
@@ -131,6 +149,8 @@ __all__ = (
     "TunnelConfigDict",
     "UnmodeledResidualError",
     "VlanConfigDict",
+    "VlanView",
+    "VlansView",
     "VrfConfigDict",
     "VrfLeakConfigDict",
     "VrfView",

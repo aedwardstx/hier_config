@@ -31,7 +31,7 @@ use hier_config_questions::{LazySnapshotStats, Network, StagedNetwork, detect_pl
 use hier_config_topology::{
     HostEndpoint, Layer1Edge, Layer1Topology, NetworkSnapshot, NodeInterface, OperationalFactBundle,
 };
-use hier_config_viz::LazyDeviceSummary;
+use hier_config_viz::{LARGE_FLEET_FOLD_THRESHOLD, LazyDeviceSummary};
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
@@ -224,6 +224,86 @@ impl LoadedDataset {
                 self.device_names().len()
             }
         }
+    }
+
+    /// Returns `true` when this dataset is a large lazy file-backed fleet (`> 120` devices)
+    /// whose full `NetworkSnapshot` has not been materialized into memory.
+    #[must_use]
+    pub fn is_large_lazy_fleet(&self) -> bool {
+        !self.lazy_files.is_empty()
+            && self.snapshot_cache.get().is_none()
+            && self.device_count() > LARGE_FLEET_FOLD_THRESHOLD
+    }
+
+    /// Expands exact names, comma-separated lists, and `*`/`?` globs against known device
+    /// names without triggering full-fleet config hydration.
+    #[must_use]
+    pub fn match_device_names(&self, raw_patterns: &[String]) -> Vec<String> {
+        if raw_patterns.is_empty() {
+            return Vec::new();
+        }
+        let known = self.device_names();
+        let mut matched = BTreeSet::new();
+        for entry in raw_patterns {
+            for token in entry
+                .trim()
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                if token.contains('*') || token.contains('?') {
+                    let mut found_exact = false;
+                    for name in &known {
+                        if crate::questions::glob_matches(token, name) {
+                            matched.insert(name.clone());
+                            found_exact = true;
+                        }
+                    }
+                    if !found_exact {
+                        let lower_tok = token.to_ascii_lowercase();
+                        for name in &known {
+                            if crate::questions::glob_matches(
+                                &lower_tok,
+                                &name.to_ascii_lowercase(),
+                            ) {
+                                matched.insert(name.clone());
+                            }
+                        }
+                    }
+                } else if known.iter().any(|n| n == token) {
+                    matched.insert(token.to_string());
+                } else {
+                    let lower_tok = token.to_ascii_lowercase();
+                    for name in &known {
+                        if name.to_ascii_lowercase() == lower_tok {
+                            matched.insert(name.clone());
+                        }
+                    }
+                }
+            }
+        }
+        matched.into_iter().collect()
+    }
+
+    /// Returns up to `max_devices` device names matching `query` (case-insensitive substring or
+    /// `*`/`?` glob) without hydrating any configs.
+    #[must_use]
+    pub fn match_devices_substring(&self, query: &str, max_devices: usize) -> Vec<String> {
+        let trimmed = query.trim();
+        if trimmed.is_empty() || max_devices == 0 {
+            return Vec::new();
+        }
+        if trimmed.contains('*') || trimmed.contains('?') || trimmed.contains(',') {
+            let mut matched = self.match_device_names(&[trimmed.to_string()]);
+            matched.truncate(max_devices);
+            return matched;
+        }
+        let needle = trimmed.to_ascii_lowercase();
+        self.device_names()
+            .into_iter()
+            .filter(|name| name.to_ascii_lowercase().contains(&needle))
+            .take(max_devices)
+            .collect()
     }
 
     /// Returns all registered device names in deterministic sorted order.

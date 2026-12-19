@@ -2672,6 +2672,7 @@ fn milestone_b_deep_sub_entity_merge_and_tombstones_and_bool_overrides() {
             remote_as: Some(65000),
             remote_as_external: false,
             extended_nexthop: false,
+            enabled: None,
         },
     );
 
@@ -2715,12 +2716,13 @@ fn milestone_b_deep_sub_entity_merge_and_tombstones_and_bool_overrides() {
             remote_as: None,
             remote_as_external: false,
             extended_nexthop: true,
+            enabled: None,
         },
     );
 
     let mut v6_af_leaf = BgpIpv6UnicastConfig::default();
     let mut v6_nbr_leaf = BgpIpv6Neighbor::new(v6_peer);
-    v6_nbr_leaf.route_policy_in = Some("V6_IN".to_string());
+    v6_nbr_leaf.import_policy = Some("V6_IN".to_string());
     v6_af_leaf.activated_neighbors.push(v6_nbr_leaf);
     bgp_leaf.ipv6_unicast = Some(v6_af_leaf);
     leaf.routing.bgp_processes.push(bgp_leaf);
@@ -2763,7 +2765,7 @@ fn milestone_b_deep_sub_entity_merge_and_tombstones_and_bool_overrides() {
         .neighbor(v6_peer)
         .expect("v6 peer");
     assert!(m_v6.send_community);
-    assert_eq!(m_v6.route_policy_in.as_deref(), Some("V6_IN"));
+    assert_eq!(m_v6.import_policy.as_deref(), Some("V6_IN"));
 
     assert!(merged.routing.ospf_processes[0].areas[&10].stub);
 
@@ -2818,4 +2820,374 @@ fn milestone_b_deep_sub_entity_merge_and_tombstones_and_bool_overrides() {
             .loop_protect
     );
     assert!(!pruned.interfaces["Ethernet1"].fhrp_groups()[0].preempt);
+}
+
+#[test]
+fn map_key_auto_hydration_populates_inner_name_and_id() {
+    let raw = r#"{
+        "interfaces": {
+            "Ethernet1": {"mtu": 9000}
+        },
+        "vrfs": {
+            "PROD": {"route_distinguisher": "65001:10"}
+        },
+        "switching": {
+            "vlans": {
+                "100": {"name": "USERS"}
+            }
+        },
+        "security": {
+            "ipv4_acls": {
+                "EDGE_IN": {"lines": []}
+            },
+            "ipv6_acls": {
+                "EDGE_V6": {"lines": []}
+            },
+            "network_object_groups": {
+                "CORP_NETS": {"prefixes": ["10.0.0.0/8"]}
+            },
+            "service_object_groups": {
+                "WEB_PORTS": {"entries": []}
+            },
+            "nat_pools": {
+                "SNAT1": {"start_ip": "198.51.100.1", "end_ip": "198.51.100.10", "prefix_len": 24}
+            },
+            "security_zones": {
+                "trust": {"interfaces": ["Ethernet1"]}
+            },
+            "application_groups": {
+                "APPS": {"members": ["http"]}
+            },
+            "webfilter_profiles": {
+                "CORP_WEB": {"entries": []}
+            }
+        },
+        "policy": {
+            "prefix_lists": {
+                "PL1": {"entries": []}
+            },
+            "community_lists": {
+                "CL1": {"entries": []}
+            },
+            "as_path_lists": {
+                "AS1": {"entries": []}
+            },
+            "route_policies": {
+                "RM1": {"statements": []}
+            },
+            "route_conditions": {
+                "COND1": {"prefix": "10.0.0.0/8"}
+            }
+        },
+        "overlays": {
+            "vxlan_vnis": {
+                "10100": {"is_l3": false}
+            },
+            "pbr_policies": {
+                "PBR1": {"entries": []}
+            }
+        },
+        "services": {
+            "lb_pools": {
+                "POOL1": {"members": []}
+            },
+            "virtual_servers": {
+                "VS1": {"vip": "203.0.113.10", "vip_port": 443, "protocol": 6, "pool_name": "POOL1"}
+            },
+            "qos_class_maps": {
+                "VOICE": {"clauses": []}
+            },
+            "nac_user_roles": {
+                "STAFF": {"vlan_id": 100}
+            }
+        },
+        "routing": {
+            "bfd_profiles": {
+                "FAST": {}
+            },
+            "track_objects": {
+                "10": {"kind": {"type": "interface_line_protocol", "interface": "Ethernet1"}}
+            }
+        }
+    }"#;
+
+    let cfg: NeutralConfig = serde_json::from_str(raw).expect("hydrate map keys");
+    assert_eq!(cfg.interfaces["Ethernet1"].name, "Ethernet1");
+    assert_eq!(cfg.interfaces["Ethernet1"].mtu, Some(9000));
+    assert_eq!(cfg.vrfs["PROD"].name, "PROD");
+    let sw = cfg.switching.as_deref().expect("switching");
+    assert_eq!(sw.vlans[&100].id, 100);
+    assert_eq!(sw.vlans[&100].name.as_deref(), Some("USERS"));
+    let sec = cfg.security.as_deref().expect("security");
+    assert_eq!(sec.ipv4_acls["EDGE_IN"].name, "EDGE_IN");
+    assert_eq!(sec.ipv6_acls["EDGE_V6"].name, "EDGE_V6");
+    assert_eq!(sec.network_object_groups["CORP_NETS"].name, "CORP_NETS");
+    assert_eq!(sec.service_object_groups["WEB_PORTS"].name, "WEB_PORTS");
+    assert_eq!(sec.nat_pools["SNAT1"].name, "SNAT1");
+    assert_eq!(sec.security_zones["trust"].name, "trust");
+    assert_eq!(sec.application_groups["APPS"].name, "APPS");
+    assert_eq!(sec.webfilter_profiles["CORP_WEB"].name, "CORP_WEB");
+    assert_eq!(cfg.policy.prefix_lists["PL1"].name, "PL1");
+    assert_eq!(cfg.policy.community_lists["CL1"].name, "CL1");
+    assert_eq!(cfg.policy.as_path_lists["AS1"].name, "AS1");
+    assert_eq!(cfg.policy.route_policies["RM1"].name, "RM1");
+    assert_eq!(cfg.policy.route_conditions["COND1"].name, "COND1");
+    let ov = cfg.overlays.as_deref().expect("overlays");
+    assert_eq!(ov.vxlan_vnis[&10100].vni, 10100);
+    assert_eq!(ov.pbr_policies["PBR1"].name, "PBR1");
+    let svc = cfg.services.as_deref().expect("services");
+    assert_eq!(svc.lb_pools["POOL1"].name, "POOL1");
+    assert_eq!(svc.virtual_servers["VS1"].name, "VS1");
+    assert_eq!(svc.qos_class_maps["VOICE"].name, "VOICE");
+    assert_eq!(svc.nac_user_roles["STAFF"].name, "STAFF");
+    assert_eq!(cfg.routing.bfd_profiles["FAST"].name, "FAST");
+    assert_eq!(cfg.routing.track_objects[&10].id, 10);
+}
+
+#[test]
+fn map_key_auto_hydration_rejects_mismatched_inner_keys() {
+    let bad_iface = r#"{"interfaces": {"Ethernet1": {"name": "Ethernet2"}}}"#;
+    let err = serde_json::from_str::<NeutralConfig>(bad_iface)
+        .expect_err("mismatched interface name must fail");
+    let msg = err.to_string();
+    assert!(
+        msg.contains("Ethernet1") && msg.contains("Ethernet2"),
+        "expected mismatch details, got: {msg}"
+    );
+
+    let bad_vlan = r#"{"switching": {"vlans": {"100": {"id": 200}}}}"#;
+    let err =
+        serde_json::from_str::<NeutralConfig>(bad_vlan).expect_err("mismatched vlan id must fail");
+    let msg = err.to_string();
+    assert!(
+        msg.contains("100") && msg.contains("200"),
+        "expected mismatch details, got: {msg}"
+    );
+
+    let bad_acl = r#"{"security": {"ipv4_acls": {"EDGE_IN": {"name": "OTHER"}}}}"#;
+    let err =
+        serde_json::from_str::<NeutralConfig>(bad_acl).expect_err("mismatched acl name must fail");
+    let msg = err.to_string();
+    assert!(
+        msg.contains("EDGE_IN") && msg.contains("OTHER"),
+        "expected mismatch details, got: {msg}"
+    );
+}
+
+#[test]
+fn milestone_b_tristate_bgp_enabled_and_canonical_policy_aliases() {
+    use hier_config_ir::{BgpIpv6Neighbor, BgpNeighbor, BgpProcess};
+    let peer_ip: IpAddr = "10.0.0.1".parse().expect("ip");
+    let mut base = NeutralConfig::new();
+    let mut bgp_base = BgpProcess::new(65001);
+    let mut nbr_base = BgpNeighbor::new(peer_ip);
+    nbr_base.remote_as = Some(65000);
+    nbr_base.enabled = Some(false);
+    bgp_base.neighbors.insert(peer_ip, nbr_base);
+    base.routing.bgp_processes.push(bgp_base);
+
+    // Overlay omitting `enabled` (None) preserves `Some(false)` from base.
+    let mut overlay_omit = NeutralConfig::new();
+    let mut bgp_omit = BgpProcess::new(65001);
+    let mut nbr_omit = BgpNeighbor::new(peer_ip);
+    nbr_omit.description = Some("kept-shutdown".to_string());
+    bgp_omit.neighbors.insert(peer_ip, nbr_omit);
+    overlay_omit.routing.bgp_processes.push(bgp_omit);
+
+    let merged_still_down = base.merge(&overlay_omit);
+    let n_down = &merged_still_down.routing.bgp_processes[0].neighbors[&peer_ip];
+    assert_eq!(n_down.enabled, Some(false));
+    assert!(!n_down.is_enabled());
+    assert_eq!(n_down.description.as_deref(), Some("kept-shutdown"));
+
+    // Child overlay setting `enabled: Some(true)` re-enables the peer.
+    let mut overlay_up = NeutralConfig::new();
+    let mut bgp_up = BgpProcess::new(65001);
+    let mut nbr_up = BgpNeighbor::new(peer_ip);
+    nbr_up.enabled = Some(true);
+    bgp_up.neighbors.insert(peer_ip, nbr_up);
+    overlay_up.routing.bgp_processes.push(bgp_up);
+
+    let merged_up = base.merge(&overlay_up);
+    let n_up = &merged_up.routing.bgp_processes[0].neighbors[&peer_ip];
+    assert_eq!(n_up.enabled, Some(true));
+    assert!(n_up.is_enabled());
+
+    // Canonical `import_policy`/`export_policy` + legacy `route_policy_in`/`route_policy_out` aliases.
+    let v6_from_alias: BgpIpv6Neighbor = serde_json::from_str(
+        r#"{"peer_ip": "2001:db8::1", "route_policy_in": "LEGACY_IN", "route_policy_out": "LEGACY_OUT"}"#,
+    )
+    .expect("v6 alias deserialization");
+    assert_eq!(v6_from_alias.import_policy.as_deref(), Some("LEGACY_IN"));
+    assert_eq!(v6_from_alias.export_policy.as_deref(), Some("LEGACY_OUT"));
+    let v6_json = serde_json::to_string(&v6_from_alias).expect("v6 serialize");
+    assert!(v6_json.contains("\"import_policy\":\"LEGACY_IN\""));
+    assert!(v6_json.contains("\"export_policy\":\"LEGACY_OUT\""));
+    assert!(!v6_json.contains("route_policy_in"));
+
+    let v4_from_alias: BgpNeighbor = serde_json::from_str(
+        r#"{"peer_ip": "10.0.0.1", "route_policy_in": "V4_IN", "route_policy_out": "V4_OUT"}"#,
+    )
+    .expect("v4 alias deserialization");
+    assert_eq!(v4_from_alias.import_policy.as_deref(), Some("V4_IN"));
+    assert_eq!(v4_from_alias.export_policy.as_deref(), Some("V4_OUT"));
+}
+
+#[test]
+fn milestone_c_qos_policy_map_structure_graph_and_validation() {
+    use hier_config_ir::{
+        DiagnosticSeverity, InterfaceConfig, QosClassMap, QosClassMatchMode, QosPolicyClass,
+        QosPolicyMap, StructureGraph,
+    };
+
+    let mut cfg = NeutralConfig::new();
+    let mut iface = InterfaceConfig::new("GigabitEthernet0/0");
+    iface.services_mut().service_policy_out = Some("MISSING_PMAP".to_string());
+    cfg.interfaces.insert(iface.name.clone(), iface);
+
+    let mut unused_pm = QosPolicyMap::new("UNUSED_PMAP");
+    let mut cls = QosPolicyClass::new("VOICE");
+    cls.set_dscp = Some(64); // invalid (> 63)
+    cls.set_cos = Some(8); // invalid (> 7)
+    unused_pm.classes.push(cls);
+    cfg.services_mut()
+        .qos_policy_maps
+        .insert("UNUSED_PMAP".to_string(), unused_pm);
+    cfg.services_mut().qos_class_maps.insert(
+        "VOICE".to_string(),
+        QosClassMap::new("VOICE", QosClassMatchMode::MatchAll),
+    );
+
+    let graph = StructureGraph::from_model(&cfg);
+    assert!(
+        graph
+            .undefined_references()
+            .iter()
+            .any(|r| { r.target == StructureId::new(StructureKind::QosPolicyMap, "MISSING_PMAP") })
+    );
+    assert!(graph.unused_structures(None).contains(&StructureId::new(
+        StructureKind::QosPolicyMap,
+        "UNUSED_PMAP"
+    )));
+
+    let diags = cfg.validate();
+    assert!(
+        diags
+            .iter()
+            .any(|d| { d.code == "undefined_reference" && d.message.contains("MISSING_PMAP") })
+    );
+    assert!(
+        diags
+            .iter()
+            .any(|d| { d.severity == DiagnosticSeverity::Error && d.code == "invalid_dscp" })
+    );
+    assert!(
+        diags
+            .iter()
+            .any(|d| { d.severity == DiagnosticSeverity::Error && d.code == "invalid_cos" })
+    );
+}
+
+#[test]
+fn milestone_d_production_validate_refinements() {
+    use hier_config_ir::{
+        DiagnosticSeverity, InterfaceConfig, LabelBlock, MplsConfig, NeutralVlan,
+    };
+
+    let mut cfg = NeutralConfig::new();
+
+    // 1. Shutdown interface IP overlap -> Warning ("overlapping_subnet_shutdown"),
+    //    while two active interfaces -> Error ("overlapping_subnet").
+    let mut active_a = InterfaceConfig::new("Ethernet1");
+    active_a
+        .l3_mut()
+        .ipv4_addresses
+        .push("10.0.1.1/24".parse().expect("v4"));
+    let mut active_b = InterfaceConfig::new("Ethernet2");
+    active_b
+        .l3_mut()
+        .ipv4_addresses
+        .push("10.0.1.2/24".parse().expect("v4"));
+    let mut shut_c = InterfaceConfig::new("Ethernet3");
+    shut_c.enabled = Some(false);
+    shut_c
+        .l3_mut()
+        .ipv4_addresses
+        .push("10.0.2.1/24".parse().expect("v4"));
+    let mut active_d = InterfaceConfig::new("Ethernet4");
+    active_d
+        .l3_mut()
+        .ipv4_addresses
+        .push("10.0.2.2/24".parse().expect("v4"));
+    cfg.interfaces.insert(active_a.name.clone(), active_a);
+    cfg.interfaces.insert(active_b.name.clone(), active_b);
+    cfg.interfaces.insert(shut_c.name.clone(), shut_c);
+    cfg.interfaces.insert(active_d.name.clone(), active_d);
+
+    // 2. Suspended VLAN assigned on access_vlan -> Warning ("suspended_vlan_assigned").
+    let mut suspended = NeutralVlan::new(200);
+    suspended.active = Some(false);
+    cfg.switching_mut().vlans.insert(200, suspended);
+    let mut sw_if = InterfaceConfig::new("Ethernet5");
+    sw_if.l2_mut().access_vlan = Some(200);
+    cfg.interfaces.insert(sw_if.name.clone(), sw_if);
+
+    // 3. LAG member with L3 IP -> Error ("lag_member_has_l3_address"),
+    //    and MTU mismatch against parent Port-Channel1 -> Warning ("lag_member_mtu_mismatch").
+    let mut po1 = InterfaceConfig::new("Port-Channel1");
+    po1.mtu = Some(9000);
+    cfg.interfaces.insert(po1.name.clone(), po1);
+    let mut member = InterfaceConfig::new("Ethernet6");
+    member.bundle_id = Some(Box::new("Port-Channel1".to_string()));
+    member.mtu = Some(1500);
+    member
+        .l3_mut()
+        .ipv4_addresses
+        .push("10.99.0.1/30".parse().expect("v4"));
+    cfg.interfaces.insert(member.name.clone(), member);
+
+    // 4. MPLS invalid label block & overlapping SRGB/SRLB -> Error.
+    cfg.overlays_mut().mpls = Some(Box::new(MplsConfig {
+        srgb: Some(LabelBlock {
+            start: 16000,
+            end: 23999,
+        }),
+        srlb: Some(LabelBlock {
+            start: 20000,
+            end: 25000,
+        }),
+        ..MplsConfig::default()
+    }));
+    let mut ospf = hier_config_ir::OspfProcess::new("1");
+    ospf.srgb = Some(LabelBlock { start: 10, end: 5 });
+    cfg.routing.ospf_processes.push(ospf);
+
+    let diags = cfg.validate();
+    assert!(diags.iter().any(|d| {
+        d.severity == DiagnosticSeverity::Error
+            && d.code == "overlapping_subnet"
+            && d.message.contains("Ethernet1")
+    }));
+    assert!(diags.iter().any(|d| {
+        d.severity == DiagnosticSeverity::Warning
+            && d.code == "overlapping_subnet_shutdown"
+            && d.message.contains("Ethernet3")
+    }));
+    assert!(diags.iter().any(|d| {
+        d.severity == DiagnosticSeverity::Warning && d.code == "suspended_vlan_assigned"
+    }));
+    assert!(diags.iter().any(|d| {
+        d.severity == DiagnosticSeverity::Error && d.code == "lag_member_has_l3_address"
+    }));
+    assert!(diags.iter().any(|d| {
+        d.severity == DiagnosticSeverity::Warning && d.code == "lag_member_mtu_mismatch"
+    }));
+    assert!(
+        diags.iter().any(|d| {
+            d.severity == DiagnosticSeverity::Error && d.code == "overlapping_srgb_srlb"
+        })
+    );
+    assert!(diags.iter().any(|d| {
+        d.severity == DiagnosticSeverity::Error && d.code == "invalid_mpls_label_block"
+    }));
 }

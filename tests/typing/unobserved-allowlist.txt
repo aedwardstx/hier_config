@@ -21,6 +21,8 @@
 # line. The metadata members (`tags`, `comments`, `facts`, `instances`) are
 # populated by tagging and diff workflows rather than by parsing, so they need
 # a probe that applies tag rules before they can be confirmed.
+AclView.line_count
+AclView.name
 ConfigViewInterface.bundle_id
 ConfigViewInterface.bundle_member_interfaces
 ConfigViewInterface.bundle_name
@@ -28,9 +30,25 @@ ConfigViewInterface.nac_host_mode
 ConfigViewInterface.parent_name
 ConfigViewInterface.speed
 ConfigViewInterface.subinterface_number
+DeviceConfig.management
+DeviceConfig.overlays
+DeviceConfig.security
+DeviceConfig.services
+DeviceConfig.switching
 HConfigBase.tags
 HConfigChild.comments
 HConfigChild.facts
 HConfigChild.instances
 HConfigView.bundle_interface_views
 HConfigView.stack_members
+PrefixListView.entry_count
+PrefixListView.name
+QosPolicyMapView.class_names
+QosPolicyMapView.name
+RoutePolicyView.name
+RoutePolicyView.statement_count
+ServicesView.qos_policy_map_names
+VlanView.active
+VlanView.id
+VlanView.is_active
+VlanView.name

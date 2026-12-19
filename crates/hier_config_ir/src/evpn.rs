@@ -36,6 +36,7 @@ const fn is_default_evpn_origin(origin: &BgpOrigin) -> bool {
 #[serde(deny_unknown_fields)]
 pub struct VxlanVniConfig {
     /// 24-bit VXLAN Network Identifier (`1..=16_777_215`).
+    #[serde(default)]
     pub vni: u32,
     /// `true` for a Layer 3 VNI (associated with a VRF for symmetric IRB),
     /// `false` for a Layer 2 VNI (associated with a VLAN/bridge domain).

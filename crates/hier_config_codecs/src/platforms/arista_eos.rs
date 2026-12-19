@@ -158,6 +158,13 @@ impl PlatformCodec for AristaEosCodec {
             }
         }
 
+        crate::qos_codecs::lower_qos_policy_maps(
+            canonical_tree,
+            &mut model,
+            consumed,
+            &mut Vec::new(),
+        );
+
         Ok(model)
     }
 
@@ -242,6 +249,7 @@ impl PlatformCodec for AristaEosCodec {
         )?;
         emit_static_routes(&mut tree, &model.routing.static_routes)?;
         emit_policy_fwd(&mut tree, model)?;
+        crate::qos_codecs::emit_qos_policy_maps(&mut tree, model, false, false)?;
         crate::emit_platform_management_and_ext(self.platform(), model, vendor_ext, &mut tree)?;
 
         Ok(tree)
@@ -2005,6 +2013,7 @@ fn lower_eos_bgp_neighbor(
                     remote_as: None,
                     remote_as_external: false,
                     extended_nexthop: true,
+                    enabled: None,
                 });
             for w in toks[1..].windows(2) {
                 match w[0] {

@@ -1446,8 +1446,8 @@ mod tests {
             activate_v4: true,
             activate_v6: false,
             route_reflector_client: rr_client,
-            route_policy_in: None,
-            route_policy_out: None,
+            import_policy: None,
+            export_policy: None,
         }
     }
 

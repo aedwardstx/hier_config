@@ -17,6 +17,7 @@ use std::net::{IpAddr, Ipv4Addr};
 #[serde(deny_unknown_fields)]
 pub struct NetworkObjectGroup {
     /// Canonical object-group name.
+    #[serde(default)]
     pub name: String,
     /// Directly configured IPv4 prefixes and `/32` host entries.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -100,6 +101,7 @@ impl Default for ServiceObjectEntry {
 #[serde(deny_unknown_fields)]
 pub struct ServiceObjectGroup {
     /// Canonical object-group name.
+    #[serde(default)]
     pub name: String,
     /// Directly configured protocol/port/ICMP entries.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -145,6 +147,7 @@ pub enum NatKind {
 #[serde(deny_unknown_fields)]
 pub struct NatPool {
     /// Pool name.
+    #[serde(default)]
     pub name: String,
     /// Inclusive first IPv4 address in the pool.
     pub start_ip: Ipv4Addr,
@@ -291,6 +294,7 @@ pub struct PbrEntry {
 #[serde(deny_unknown_fields)]
 pub struct PbrPolicy {
     /// Canonical PBR policy name (e.g. route-map name).
+    #[serde(default)]
     pub name: String,
     /// Ordered PBR entries evaluated top-down before standard FIB lookup.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

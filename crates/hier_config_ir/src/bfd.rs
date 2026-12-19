@@ -89,6 +89,7 @@ impl BfdTimers {
 #[serde(deny_unknown_fields)]
 pub struct BfdProfile {
     /// Profile or template name.
+    #[serde(default)]
     pub name: String,
     /// Timer settings provided by this profile.
     #[serde(default)]

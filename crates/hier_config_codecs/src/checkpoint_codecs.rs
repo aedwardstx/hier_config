@@ -337,8 +337,8 @@ fn apply_gaia_bgp_peer_attrs(
             nbr.remote_as = Some(ras);
         }
         match attrs {
-            ["on"] => nbr.enabled = true,
-            ["off"] => nbr.enabled = false,
+            ["on"] => nbr.enabled = Some(true),
+            ["off"] => nbr.enabled = Some(false),
             ["description", desc @ ..] if !desc.is_empty() => {
                 nbr.description = Some(unquote_gaia(&desc.join(" ")));
             }

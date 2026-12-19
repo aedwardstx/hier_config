@@ -2713,6 +2713,7 @@ fn neutral_v3_validate_deep_merge_tombstones_and_af_symmetry_hooks() {
             remote_as: Some(65000),
             remote_as_external: false,
             extended_nexthop: false,
+            enabled: None,
         },
     );
 
@@ -2752,11 +2753,12 @@ fn neutral_v3_validate_deep_merge_tombstones_and_af_symmetry_hooks() {
             remote_as: None,
             remote_as_external: false,
             extended_nexthop: true,
+            enabled: None,
         },
     );
     let mut v6_af_leaf = BgpIpv6UnicastConfig::default();
     let mut v6_nbr_leaf = BgpIpv6Neighbor::new(v6_peer);
-    v6_nbr_leaf.route_policy_in = Some("V6_IN".to_string());
+    v6_nbr_leaf.import_policy = Some("V6_IN".to_string());
     v6_af_leaf.activated_neighbors.push(v6_nbr_leaf);
     bgp_leaf.ipv6_unicast = Some(v6_af_leaf);
     leaf.routing.bgp_processes.push(bgp_leaf);
@@ -2823,6 +2825,6 @@ fn neutral_v3_validate_deep_merge_tombstones_and_af_symmetry_hooks() {
         merged.routing.bgp_processes[0].neighbors[&peer1].remote_as,
         Some(65000)
     );
-    assert!(!merged.routing.bgp_processes[0].neighbors[&peer1].enabled);
+    assert!(!merged.routing.bgp_processes[0].neighbors[&peer1].is_enabled());
     assert!(merged.routing.ospf_processes[0].areas[&10].stub);
 }
