@@ -594,6 +594,7 @@ fn bgp_peer_configuration_reports_enabled_address_families() {
             vtep_ip: Some(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1))),
             udp_port: 4789,
             flood_vteps: BTreeSet::new(),
+            multicast_group: None,
             route_distinguisher: None,
             import_rts: BTreeSet::new(),
             export_rts: BTreeSet::new(),

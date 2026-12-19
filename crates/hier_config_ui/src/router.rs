@@ -243,7 +243,7 @@ fn build_page_data(
     let catalog = svc.list_datasets(principal)?;
 
     let active_snapshot = opt_non_empty(query.snapshot.as_deref())
-        .and_then(|id| svc.snapshot_summary(principal, id).ok())
+        .and_then(|id| snapshots.iter().find(|s| s.id == id).cloned())
         .or_else(|| snapshots.first().cloned());
 
     let (
@@ -308,6 +308,10 @@ fn build_page_data(
                     fold_symmetry: query.fold.unwrap_or(false),
                     expand_cohort: opt_non_empty(query.expand_cohort.as_deref())
                         .map(ToString::to_string),
+                    node_regex: opt_non_empty(query.node_regex.as_deref()).map(ToString::to_string),
+                    cohort_regex: opt_non_empty(query.cohort_regex.as_deref())
+                        .map(ToString::to_string),
+                    expand_all: query.expand_all.unwrap_or(false),
                     coi_nodes: opt_single_vec(query.coi.clone()),
                     coi_hops: query.coi_hops.unwrap_or(2),
                     max_elements: 300,

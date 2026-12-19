@@ -16,19 +16,24 @@ use utoipa::ToSchema;
 use crate::assertions::AssertionsResponse;
 use crate::auth::AuthConfig;
 use crate::datasets::{
-    DatasetCatalogEntry, LoadedDataset, discover_examples, discover_repo_dirs, discover_scenarios,
-    load_config_dir_with_inventory, load_example_dir, load_repo_subdir_with_inventory,
-    load_scenario_by_stem,
+    DatasetCatalogEntry, LoadedDataset, discover_examples, discover_repo_dirs_with_files,
+    discover_scenarios, load_config_dir_with_inventory, load_example_dir,
+    load_repo_subdir_with_cache, load_scenario_by_stem,
 };
 use crate::diagnostics::DiagnosticsSink;
 use crate::error::ServerError;
 use crate::inventory::DeviceInventory;
 use crate::relationships::RelationshipsResponse;
 use crate::sandbox::resolve_allowed_directory;
-use crate::service::FleetHealthResponse;
+use crate::service::{DeviceModelResponse, FleetHealthResponse};
 
 const MAX_GRAPH_CACHE_ENTRIES: usize = 128;
-const CATALOG_CACHE_TTL: Duration = Duration::from_secs(30);
+const MAX_RELATIONSHIPS_CACHE_ENTRIES: usize = 128;
+const MAX_DEVICE_MODEL_CACHE_ENTRIES: usize = 64;
+const CATALOG_CACHE_TTL: Duration = Duration::from_secs(300);
+
+type ScopedRevCache<T> = RwLock<BTreeMap<(String, u64, String), Arc<T>>>;
+type RepoFilesMap = BTreeMap<PathBuf, Vec<PathBuf>>;
 
 /// Cache key uniquely identifying a [`VisualGraph`] projection at a specific server revision.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -47,6 +52,12 @@ pub struct GraphCacheKey {
     pub fold: bool,
     /// Optional expanded cohort identifier.
     pub expand_cohort: Option<String>,
+    /// Optional device regex filter (e.g. `^ar-`).
+    pub node_regex: Option<String>,
+    /// Optional custom cohort grouping regex (e.g. `^([a-z]{2,4})-`).
+    pub cohort_regex: Option<String>,
+    /// Whether large-fleet auto-folding is bypassed to show all devices.
+    pub expand_all: bool,
     /// Cone-of-Influence root device names.
     pub coi_nodes: Vec<String>,
     /// Cone-of-Influence hop radius.
@@ -109,10 +120,12 @@ pub struct SnapshotRegistry {
     snapshots: RwLock<BTreeMap<String, Arc<LoadedDataset>>>,
     stages: RwLock<BTreeMap<String, StageSession>>,
     graph_cache: RwLock<BTreeMap<GraphCacheKey, Arc<VisualGraph>>>,
-    relationships_cache: RwLock<BTreeMap<(String, u64), Arc<RelationshipsResponse>>>,
+    relationships_cache: ScopedRevCache<RelationshipsResponse>,
+    device_model_cache: ScopedRevCache<DeviceModelResponse>,
     assertions_cache: RwLock<BTreeMap<(String, u64), Arc<AssertionsResponse>>>,
     fleet_health_cache: RwLock<BTreeMap<(String, u64), Arc<FleetHealthResponse>>>,
     catalog_cache: RwLock<Option<(Instant, Vec<DatasetCatalogEntry>)>>,
+    repo_files_cache: RwLock<Option<(Instant, RepoFilesMap)>>,
     examples_dir: Option<PathBuf>,
     scenarios_dir: Option<PathBuf>,
     repos_dirs: Vec<PathBuf>,
@@ -143,9 +156,11 @@ impl SnapshotRegistry {
             stages: RwLock::new(BTreeMap::new()),
             graph_cache: RwLock::new(BTreeMap::new()),
             relationships_cache: RwLock::new(BTreeMap::new()),
+            device_model_cache: RwLock::new(BTreeMap::new()),
             assertions_cache: RwLock::new(BTreeMap::new()),
             fleet_health_cache: RwLock::new(BTreeMap::new()),
             catalog_cache: RwLock::new(None),
+            repo_files_cache: RwLock::new(None),
             examples_dir,
             scenarios_dir,
             repos_dirs: Vec::new(),
@@ -238,7 +253,8 @@ impl SnapshotRegistry {
         if let Ok(mut g) = self.graph_cache.write() {
             g.retain(|k, _| k.snapshot_id != snapshot_id);
         }
-        Self::clear_rev_cache(&self.relationships_cache, snapshot_id);
+        Self::clear_scoped_rev_cache(&self.relationships_cache, snapshot_id);
+        Self::clear_scoped_rev_cache(&self.device_model_cache, snapshot_id);
         Self::clear_rev_cache(&self.assertions_cache, snapshot_id);
         Self::clear_rev_cache(&self.fleet_health_cache, snapshot_id);
     }
@@ -246,6 +262,12 @@ impl SnapshotRegistry {
     fn clear_rev_cache<T>(cache: &RwLock<BTreeMap<(String, u64), Arc<T>>>, snapshot_id: &str) {
         if let Ok(mut guard) = cache.write() {
             guard.retain(|(id, _), _| id != snapshot_id);
+        }
+    }
+
+    fn clear_scoped_rev_cache<T>(cache: &ScopedRevCache<T>, snapshot_id: &str) {
+        if let Ok(mut guard) = cache.write() {
+            guard.retain(|(id, _, _), _| id != snapshot_id);
         }
     }
 
@@ -289,24 +311,87 @@ impl SnapshotRegistry {
         }
     }
 
-    /// Looks up a cached [`RelationshipsResponse`] for `(snapshot_id, revision)`.
+    /// Looks up a cached [`RelationshipsResponse`] for `(snapshot_id, revision)` (unscoped).
     #[must_use]
     pub fn get_cached_relationships(
         &self,
         snapshot_id: &str,
         revision: u64,
     ) -> Option<Arc<RelationshipsResponse>> {
-        Self::get_rev_cache(&self.relationships_cache, snapshot_id, revision)
+        self.get_cached_relationships_scoped(snapshot_id, revision, "")
     }
 
-    /// Stores a [`RelationshipsResponse`] in the in-memory cache.
+    /// Stores an unscoped [`RelationshipsResponse`] in the in-memory cache.
     pub fn put_cached_relationships(
         &self,
         snapshot_id: String,
         revision: u64,
         resp: Arc<RelationshipsResponse>,
     ) {
-        Self::put_rev_cache(&self.relationships_cache, snapshot_id, revision, resp);
+        self.put_cached_relationships_scoped(snapshot_id, revision, String::new(), resp);
+    }
+
+    /// Looks up a cached [`RelationshipsResponse`] for `(snapshot_id, revision, scope_key)`.
+    #[must_use]
+    pub fn get_cached_relationships_scoped(
+        &self,
+        snapshot_id: &str,
+        revision: u64,
+        scope_key: &str,
+    ) -> Option<Arc<RelationshipsResponse>> {
+        self.relationships_cache
+            .read()
+            .ok()?
+            .get(&(snapshot_id.to_string(), revision, scope_key.to_string()))
+            .cloned()
+    }
+
+    /// Stores a [`RelationshipsResponse`] for `(snapshot_id, revision, scope_key)` in the
+    /// bounded in-memory cache.
+    pub fn put_cached_relationships_scoped(
+        &self,
+        snapshot_id: String,
+        revision: u64,
+        scope_key: String,
+        resp: Arc<RelationshipsResponse>,
+    ) {
+        if let Ok(mut guard) = self.relationships_cache.write() {
+            if guard.len() >= MAX_RELATIONSHIPS_CACHE_ENTRIES {
+                guard.clear();
+            }
+            guard.insert((snapshot_id, revision, scope_key), resp);
+        }
+    }
+
+    /// Looks up a cached [`DeviceModelResponse`] for `(snapshot_id, revision, device_name)`.
+    #[must_use]
+    pub fn get_cached_device_model(
+        &self,
+        snapshot_id: &str,
+        revision: u64,
+        device_name: &str,
+    ) -> Option<Arc<DeviceModelResponse>> {
+        self.device_model_cache
+            .read()
+            .ok()?
+            .get(&(snapshot_id.to_string(), revision, device_name.to_string()))
+            .cloned()
+    }
+
+    /// Stores a [`DeviceModelResponse`] in the bounded in-memory cache.
+    pub fn put_cached_device_model(
+        &self,
+        snapshot_id: String,
+        revision: u64,
+        device_name: String,
+        resp: Arc<DeviceModelResponse>,
+    ) {
+        if let Ok(mut guard) = self.device_model_cache.write() {
+            if guard.len() >= MAX_DEVICE_MODEL_CACHE_ENTRIES {
+                guard.clear();
+            }
+            guard.insert((snapshot_id, revision, device_name), resp);
+        }
     }
 
     /// Looks up a cached [`AssertionsResponse`] for `(snapshot_id, revision)`.
@@ -399,7 +484,11 @@ impl SnapshotRegistry {
                 discovered.extend(entries);
             }
             if !self.repos_dirs.is_empty() {
-                discovered.extend(discover_repo_dirs(&self.repos_dirs));
+                let (repo_entries, files_by_root) = discover_repo_dirs_with_files(&self.repos_dirs);
+                discovered.extend(repo_entries);
+                if let Ok(mut rf_guard) = self.repo_files_cache.write() {
+                    *rf_guard = Some((Instant::now(), files_by_root));
+                }
             }
             if let Ok(mut guard) = self.catalog_cache.write() {
                 *guard = Some((Instant::now(), discovered.clone()));
@@ -437,7 +526,18 @@ impl SnapshotRegistry {
             })?;
             load_scenario_by_stem(root, stem)?
         } else if let Some(rel_path) = dataset_id.strip_prefix("repo:") {
-            load_repo_subdir_with_inventory(&self.repos_dirs, rel_path, self.inventory.as_deref())?
+            let cached_files = self.repo_files_cache.read().ok().and_then(|guard| {
+                guard
+                    .as_ref()
+                    .filter(|(fetched_at, _)| fetched_at.elapsed() < CATALOG_CACHE_TTL)
+                    .map(|(_, files)| files.clone())
+            });
+            load_repo_subdir_with_cache(
+                &self.repos_dirs,
+                rel_path,
+                cached_files.as_ref(),
+                self.inventory.as_deref(),
+            )?
         } else {
             return Err(ServerError::BadRequest(format!(
                 "dataset ID '{dataset_id}' must start with 'example:', 'scenario:', or 'repo:'"

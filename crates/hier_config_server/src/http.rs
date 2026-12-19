@@ -80,6 +80,13 @@ pub struct GraphQuery {
     pub fold: bool,
     /// Optional cohort ID to pop open when `fold=true`.
     pub expand_cohort: Option<String>,
+    /// Optional regex filtering which devices appear on the topology canvas (e.g. `^ar-`).
+    pub node_regex: Option<String>,
+    /// Optional regex with capture group 1 grouping devices into custom cohorts (e.g. `^([a-z]{2,4})-`).
+    pub cohort_regex: Option<String>,
+    /// Bypass large-fleet auto-folding to show all devices on the canvas.
+    #[serde(default)]
+    pub expand_all: bool,
     /// Optional comma-separated Cone-of-Influence seed nodes.
     pub coi: Option<String>,
     /// Optional `CoI` hop radius (default `2`).
@@ -952,6 +959,9 @@ async fn get_graph(
         include_mgmt: query.include_mgmt,
         fold_symmetry: query.fold,
         expand_cohort: query.expand_cohort,
+        node_regex: query.node_regex.clone(),
+        cohort_regex: query.cohort_regex.clone(),
+        expand_all: query.expand_all,
         coi_nodes,
         coi_hops: query.coi_hops.unwrap_or(2),
         max_elements: 300,
@@ -959,12 +969,15 @@ async fn get_graph(
     let svc = state.service();
     let graph = run_blocking(move || svc.get_graph(&principal, &id, &opts)).await?;
     let etag = format!(
-        "\"rev-{}-{}-{}-{}-{}\"",
+        "\"rev-{}-{}-{}-{}-{}-{}-{}-{}\"",
         state.registry.revision(),
         lens.as_str(),
         group_by.as_str(),
         query.include_mgmt,
-        query.fold
+        query.fold,
+        query.expand_all,
+        query.node_regex.as_deref().unwrap_or(""),
+        query.cohort_regex.as_deref().unwrap_or(""),
     );
 
     let mut response = match query.format.as_deref().unwrap_or("json") {

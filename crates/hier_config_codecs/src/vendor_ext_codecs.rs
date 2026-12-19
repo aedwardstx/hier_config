@@ -84,6 +84,7 @@ fn collect_unconsumed_nested(
 ) -> bool {
     let prefix = "  ".repeat(depth);
     let mut all_consumed = true;
+    let mut branches: Vec<(String, Vec<String>)> = Vec::new();
     for cid in tree.arena[parent_id].children.iter() {
         let Some(child) = tree.get(cid) else {
             continue;
@@ -94,8 +95,7 @@ fn collect_unconsumed_nested(
             let sub_all =
                 collect_unconsumed_nested(tree, cid, depth + 1, &mut sub_out, consumed, pred);
             if !sub_out.is_empty() && !text.is_empty() {
-                out.push(format!("{prefix}{text}"));
-                out.extend(sub_out);
+                branches.push((format!("{prefix}{text}"), sub_out));
             }
             if sub_all {
                 consumed.mark(cid);
@@ -113,6 +113,11 @@ fn collect_unconsumed_nested(
         } else {
             all_consumed = false;
         }
+    }
+    branches.sort_by(|a, b| a.0.cmp(&b.0));
+    for (hdr, sub_out) in branches {
+        out.push(hdr);
+        out.extend(sub_out);
     }
     all_consumed
 }
@@ -541,6 +546,8 @@ const EOS_PREFIXES: &[&str] = &[
     "service unsupported-transceiver ",
     "no service interface inactive ",
     "sflow extension ",
+    "sflow interface ",
+    "ip dhcp relay ",
     "ip domain lookup vrf ",
     "aaa authentication policy ",
     "no spanning-tree vlan-id ",
@@ -946,15 +953,34 @@ pub fn lower_platform_vendor_ext(
                     && line.starts_with("interface ")
                     && line != "interface defaults"
                 {
+                    let is_vxlan = line.starts_with("interface Vxlan");
                     ctx.lower_unconsumed(top_id, line, |t| {
-                        t == "no autostate" || t.starts_with("switchport trunk group ")
+                        t == "no autostate"
+                            || t == "bfd per-link"
+                            || t.starts_with("switchport trunk group ")
+                            || (is_vxlan
+                                && (t.starts_with("description ")
+                                    || t.starts_with("vxlan mlag source-interface ")
+                                    || t.starts_with(
+                                        "vxlan virtual-router encapsulation mac-address ",
+                                    )))
                     });
                 } else if node.is_branch() && line.starts_with("route-map ") {
                     ctx.lower_unconsumed(top_id, line, |t| t.starts_with("description "));
                 } else if node.is_branch() && line.starts_with("router bgp ") {
-                    ctx.lower_unconsumed(top_id, line, |t| {
-                        matches!(t, "no bgp default ipv4-unicast" | "graceful-restart")
-                            || t.starts_with("graceful-restart restart-time ")
+                    ctx.lower_nested(top_id, line, |t| {
+                        matches!(
+                            t,
+                            "no bgp default ipv4-unicast"
+                                | "graceful-restart"
+                                | "update wait-install"
+                                | "evpn multicast"
+                        ) || t.starts_with("graceful-restart restart-time ")
+                            || (t.starts_with("neighbor ")
+                                && (t.ends_with(" bfd")
+                                    || t.ends_with(" next-hop-unchanged")
+                                    || t.ends_with(" activate")))
+                            || (t.starts_with("no neighbor ") && t.ends_with(" activate"))
                     });
                 } else if node.is_branch() && line == "router multicast" {
                     ctx.lower_nested(top_id, line, |t| t.starts_with("software-forwarding "));
@@ -987,7 +1013,11 @@ pub fn lower_platform_vendor_ext(
                         || line == "system l1"
                         || ((matches!(
                             line,
-                            "management ssh" | "router bfd" | "dhcp relay" | "queue-monitor"
+                            "interface defaults"
+                                | "management ssh"
+                                | "router bfd"
+                                | "dhcp relay"
+                                | "queue-monitor"
                         ) || line.starts_with("queue-monitor ")
                             || line.starts_with("monitor ")
                             || line.starts_with("ip access-list standard "))

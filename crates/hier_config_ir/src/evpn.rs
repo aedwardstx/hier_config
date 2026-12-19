@@ -60,6 +60,10 @@ pub struct VxlanVniConfig {
     /// Static head-end replication / flood-list remote VTEP IPs.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub flood_vteps: BTreeSet<IpAddr>,
+    /// Optional underlay multicast group IP for BUM/EVPN multicast encapsulation
+    /// (e.g. Arista EOS `vxlan vrf <vrf> multicast group <ip>` / `vxlan vlan <vid> multicast group <ip>`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub multicast_group: Option<IpAddr>,
     /// Optional EVPN route distinguisher (e.g. `65001:10010`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub route_distinguisher: Option<String>,
@@ -84,6 +88,7 @@ impl VxlanVniConfig {
             vtep_ip: None,
             udp_port: DEFAULT_VXLAN_UDP_PORT,
             flood_vteps: BTreeSet::new(),
+            multicast_group: None,
             route_distinguisher: None,
             import_rts: BTreeSet::new(),
             export_rts: BTreeSet::new(),
@@ -102,6 +107,7 @@ impl VxlanVniConfig {
             vtep_ip: None,
             udp_port: DEFAULT_VXLAN_UDP_PORT,
             flood_vteps: BTreeSet::new(),
+            multicast_group: None,
             route_distinguisher: None,
             import_rts: BTreeSet::new(),
             export_rts: BTreeSet::new(),
