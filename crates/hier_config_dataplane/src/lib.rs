@@ -41,6 +41,7 @@ pub mod linux_tc;
 pub mod load_balancer;
 pub mod minesweeper;
 pub mod mpls;
+pub mod multicast;
 pub mod nat_pbr;
 pub mod nfv_sdwan;
 pub mod ospf_advanced;
@@ -130,12 +131,24 @@ pub use minesweeper::{
     search_route_policy,
 };
 pub use mpls::{
-    CspfFailureReason, CspfHop, CspfPath, CspfRequest, ElectedFad, FlexAlgoNextHop,
-    FlexAlgoSpfEntry, FlexAlgoTables, FrRerouteEntry, FtnEntry, LdpBlackhole, LdpSession,
-    LfibEntry, MPLS_EXPLICIT_NULL_V4, MPLS_EXPLICIT_NULL_V6, MPLS_IMPLICIT_NULL, MplsDataplane,
-    MplsFtn, MplsLabelEntry, MplsLfib, MplsProtocol, NhlfeAction, PrefixSidRecord, ResolvedAdjSid,
-    ResolvedTeTunnel, SrDomainIndex, TeTunnelStatus, TedLink, TiLfaProtectionType, TiLfaSid,
-    TrafficEngineeringDb, compute_mpls_dataplane, solve_cspf,
+    BierBiftEntry, BierBitString, BierBslMismatch, BierCollision, BierDataplane, CspfFailureReason,
+    CspfHop, CspfPath, CspfRequest, ElectedFad, FlexAlgoNextHop, FlexAlgoSpfEntry, FlexAlgoTables,
+    FrRerouteEntry, FtnEntry, LdpBlackhole, LdpSession, LfibEntry, MPLS_EXPLICIT_NULL_V4,
+    MPLS_EXPLICIT_NULL_V6, MPLS_IMPLICIT_NULL, MldpTree, MlfibEntry, MplsDataplane, MplsFtn,
+    MplsLabelEntry, MplsLfib, MplsMulticastDataplane, MplsMulticastLabelAction,
+    MplsMulticastProtocol, MplsProtocol, MplsReplicationBranch, NhlfeAction, PrefixSidRecord,
+    ResolvedAdjSid, ResolvedTeTunnel, RsvpP2mpResolvedTree, SrDomainIndex, TeTunnelStatus, TedLink,
+    TiLfaProtectionType, TiLfaSid, TrafficEngineeringDb, compute_bier_dataplane,
+    compute_mpls_dataplane, compute_mpls_multicast, solve_cspf,
+};
+pub use multicast::{
+    EvpnSmetComparison, IncomingSource, MbgpRoute, MfibEntry, MsdpSaEntry, MulticastDataplane,
+    MulticastDisposition, MulticastPhase, MulticastStats, MvpnDataplane, MvpnRoute, MvpnRouteType,
+    OutgoingTarget, PmsiBinding, PmsiTunnelAttribute, ReplicationDag, ReplicationHop,
+    ResolvedRpMapping, RpOrigin, RpfCandidate, RpfOutcome, RpfSource, UmhElectionRecord,
+    compute_multicast_dataplane, converge_mbgp_safi2, converge_mvpn_and_evpn_smet,
+    converge_rp_and_msdp, is_group_in_ssm_range, resolve_rp_for_group, resolve_rpf,
+    rfc5059_bsr_hash, snapshot_has_multicast, synthesize_mfibs, trace_multicast,
 };
 pub use nat_pbr::{
     NatTransformResult, ResolvedPbrAction, SymbolicNatMatch, apply_concrete_nat, eval_concrete_pbr,
@@ -240,6 +253,7 @@ struct ConvergedState {
     lazy_fib_slots: BTreeMap<String, BTreeMap<String, OnceLock<VrfFib>>>,
     mpls: Arc<MplsDataplane>,
     srv6: Arc<Srv6Dataplane>,
+    multicast: Arc<MulticastDataplane>,
     tracks: TrackEvaluator,
     report: DataplaneReport,
 }
@@ -375,6 +389,12 @@ impl Dataplane {
         } else {
             Srv6Dataplane::empty()
         });
+        let multicast = Arc::new(compute_multicast_dataplane(
+            snapshot,
+            &topology,
+            &packed_ribs,
+            &route_arena,
+        ));
         Self {
             inner: Arc::new(DataplaneInner {
                 snapshot: Arc::new(snapshot.clone()),
@@ -402,6 +422,7 @@ impl Dataplane {
                     lazy_fib_slots: BTreeMap::new(),
                     mpls,
                     srv6,
+                    multicast,
                     tracks,
                     report: cp.report,
                 }),
@@ -605,6 +626,12 @@ impl Dataplane {
             Srv6Dataplane::empty()
         });
 
+        let multicast = Arc::new(compute_multicast_dataplane(
+            &snapshot,
+            &topology,
+            &packed_ribs,
+            &route_arena,
+        ));
         Self {
             inner: Arc::new(DataplaneInner {
                 snapshot,
@@ -632,6 +659,7 @@ impl Dataplane {
                     lazy_fib_slots,
                     mpls,
                     srv6,
+                    multicast,
                     tracks: tracks.clone(),
                     report: cp.report,
                 }),
@@ -650,6 +678,38 @@ impl Dataplane {
     #[must_use]
     pub fn srv6(&self) -> &Srv6Dataplane {
         &self.inner.converged.srv6
+    }
+
+    /// Returns the converged IP / BGP / MPLS multicast dataplane.
+    #[must_use]
+    pub fn multicast(&self) -> &MulticastDataplane {
+        &self.inner.converged.multicast
+    }
+
+    /// Traces a multicast flow `(source, group)` from `(start_node, vrf)` across the
+    /// converged multicast dataplane, returning a deterministic `1-to-N` [`ReplicationDag`].
+    #[must_use]
+    pub fn trace_multicast(
+        &self,
+        start_node: &str,
+        vrf: &str,
+        source: std::net::IpAddr,
+        group: std::net::IpAddr,
+        phase: MulticastPhase,
+    ) -> ReplicationDag {
+        trace_multicast(
+            &self.inner.snapshot,
+            &self.inner.converged.topology,
+            &self.inner.converged.packed_ribs,
+            &self.inner.converged.route_arena,
+            &self.inner.converged.multicast,
+            start_node,
+            vrf,
+            source,
+            group,
+            phase,
+            64,
+        )
     }
 
     /// Returns `true` when `delta_snapshot` has identical routing- and topology-relevant
@@ -1448,7 +1508,7 @@ fn neutral_config_routing_equal(
             return false;
         }
     }
-    routing_referenced_acls_equal(a, b)
+    a.multicast() == b.multicast() && routing_referenced_acls_equal(a, b)
 }
 
 fn neutral_config_topology_equal(

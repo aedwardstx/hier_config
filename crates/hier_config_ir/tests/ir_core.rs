@@ -525,6 +525,7 @@ fn sample_full_neutral_config() -> NeutralConfig {
             id: 100,
             name: Some("USERS".to_string()),
             active: true,
+            extensions: None,
         },
     );
     let mut gi01 = NeutralInterface::new("GigabitEthernet0/1");

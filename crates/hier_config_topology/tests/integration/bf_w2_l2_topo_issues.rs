@@ -550,18 +550,21 @@ fn bf_1610_preserve_configured_order_of_dns_ntp_aaa_servers() {
                     port: None,
                     key: None,
                     timeout_secs: None,
+                    ..hier_config_ir::AaaGroupMember::default()
                 },
                 hier_config_ir::AaaGroupMember {
                     host: "10.0.0.10".to_string(),
                     port: None,
                     key: None,
                     timeout_secs: None,
+                    ..hier_config_ir::AaaGroupMember::default()
                 },
                 hier_config_ir::AaaGroupMember {
                     host: "10.0.0.20".to_string(),
                     port: None,
                     key: None,
                     timeout_secs: None,
+                    ..hier_config_ir::AaaGroupMember::default()
                 },
             ],
         },

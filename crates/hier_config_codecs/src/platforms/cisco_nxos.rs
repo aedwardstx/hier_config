@@ -1212,6 +1212,29 @@ fn lower_vrf_ipv4_af(
     }
 }
 
+fn parse_nxos_vlan_range_list(rest: &str) -> Option<Vec<u16>> {
+    let mut ids = Vec::new();
+    for part in rest.split(',') {
+        let part = part.trim();
+        if let Some((a, b)) = part.split_once('-') {
+            let start = a.trim().parse::<u16>().ok()?;
+            let end = b.trim().parse::<u16>().ok()?;
+            if start == 0 || end > 4094 || start > end {
+                return None;
+            }
+            ids.extend(start..=end);
+        } else {
+            let vid = part.parse::<u16>().ok()?;
+            if vid == 0 || vid > 4094 {
+                return None;
+            }
+            ids.push(vid);
+        }
+    }
+    (!ids.is_empty()).then_some(ids)
+}
+
+#[allow(clippy::cognitive_complexity)]
 fn lower_vlan_stanza(
     tree: &Tree,
     node_id: NodeId,
@@ -1219,6 +1242,24 @@ fn lower_vlan_stanza(
     model: &mut NeutralConfig,
     consumed: &mut ConsumedNodes,
 ) {
+    let children: Vec<NodeId> = tree.arena[node_id].children.iter().collect();
+    if children.is_empty() && (rest.contains(',') || rest.contains('-')) {
+        if let Some(ids) = parse_nxos_vlan_range_list(rest) {
+            for vid in ids {
+                model
+                    .switching_mut()
+                    .vlans
+                    .entry(vid)
+                    .or_insert_with(|| NeutralVlan::new(vid));
+                model
+                    .defined_structures_mut()
+                    .insert(StructureId::new(StructureKind::Vlan, vid.to_string()));
+            }
+            consumed.mark(node_id);
+        }
+        return;
+    }
+
     let Ok(vlan_id) = rest.parse::<u16>() else {
         return;
     };
@@ -1235,17 +1276,18 @@ fn lower_vlan_stanza(
         .entry(vlan_id)
         .or_insert_with(|| NeutralVlan::new(vlan_id));
 
-    let children: Vec<NodeId> = tree.arena[node_id].children.iter().collect();
     if children.is_empty() {
         consumed.mark(node_id);
         return;
     }
 
+    let mut all_consumed = true;
     for child_id in children {
         let Some(child) = tree.get(child_id) else {
             continue;
         };
         if !child.is_leaf() {
+            all_consumed = false;
             continue;
         }
         let text = child.text.trim();
@@ -1264,6 +1306,21 @@ fn lower_vlan_stanza(
                 vlan.active = true;
             }
             consumed.mark(child_id);
+        } else if matches!(
+            text,
+            "private-vlan primary" | "private-vlan community" | "private-vlan isolated"
+        ) {
+            if let Some(mode) = text.strip_prefix("private-vlan ") {
+                if let Some(vlan) = model.switching_mut().vlans.get_mut(&vlan_id) {
+                    vlan.extensions_mut().private_vlan_mode = Some(mode.to_string());
+                }
+                consumed.mark(child_id);
+            }
+        } else if let Some(assoc) = text.strip_prefix("private-vlan association ") {
+            if let Some(vlan) = model.switching_mut().vlans.get_mut(&vlan_id) {
+                vlan.extensions_mut().private_vlan_association = Some(assoc.trim().to_string());
+            }
+            consumed.mark(child_id);
         } else if let Some(vni_s) = text.strip_prefix("vn-segment ")
             && let Ok(vni) = vni_s.trim().parse::<u32>()
         {
@@ -1275,7 +1332,12 @@ fn lower_vlan_stanza(
             entry.is_l3 = false;
             entry.vlan = Some(vlan_id);
             consumed.mark(child_id);
+        } else {
+            all_consumed = false;
         }
+    }
+    if all_consumed {
+        consumed.mark(node_id);
     }
 }
 
@@ -1439,8 +1501,16 @@ fn lower_nxos_hsrp_stanza(
                 any_modeled = true;
                 consumed.mark(cid);
             }
-            // Leave `authentication ...` and any other unmodeled HSRP sub-commands
-            // unconsumed so `ResidualConfig` preserves them losslessly under `hsrp <group>`.
+            ["authentication", "text", secret] => {
+                iface
+                    .services_mut()
+                    .hsrp_auth_text
+                    .insert(group_id, hier_config_ir::SecretValue::new(*secret));
+                any_modeled = true;
+                consumed.mark(cid);
+            }
+            // Leave other unmodeled HSRP sub-commands unconsumed so `ResidualConfig`
+            // preserves them losslessly under `hsrp <group>`.
             _ => {}
         }
     }
@@ -1502,6 +1572,17 @@ fn emit_nxos_fhrp_lines(
                 if g.virtual_ip != IpAddr::V4(Ipv4Addr::UNSPECIFIED) {
                     tree.add_child(hsrp_node, &format!("ip {}", g.virtual_ip), false, false)?;
                 }
+                if let Some(sec) = iface
+                    .services()
+                    .and_then(|s| s.hsrp_auth_text.get(&g.group_id))
+                {
+                    tree.add_child(
+                        hsrp_node,
+                        &format!("authentication text {}", sec.reveal()),
+                        false,
+                        false,
+                    )?;
+                }
             }
             FhrpProtocol::Vrrp => {
                 tree.add_child(
@@ -1550,7 +1631,77 @@ fn lower_interface_leaf(
     {
         return true;
     }
-    lower_interface_l2_and_acl_leaf(text, iface_name, iface, refs)
+    if lower_interface_l2_and_acl_leaf(text, iface_name, iface, refs) {
+        return true;
+    }
+    lower_nxos_interface_services_leaf(text, iface)
+}
+
+fn lower_nxos_interface_services_leaf(text: &str, iface: &mut NeutralInterface) -> bool {
+    if let Some(ip_s) = text.strip_prefix("ip dhcp relay address ")
+        && let Ok(ip) = ip_s.trim().parse::<IpAddr>()
+    {
+        let helper = hier_config_ir::DhcpHelperAddress {
+            address: ip,
+            source_interface: None,
+            vrf: None,
+        };
+        let helpers = &mut iface.services_mut().dhcp_helpers;
+        if !helpers.contains(&helper) {
+            helpers.push(helper);
+        }
+        return true;
+    }
+    if text == "no ip redirects" {
+        iface.services_mut().ip_redirects = Some(false);
+        return true;
+    }
+    if text == "no ipv6 redirects" {
+        iface.services_mut().ipv6_redirects = Some(false);
+        return true;
+    }
+    if let Some(sp) = text.strip_prefix("speed ") {
+        let val = sp.trim();
+        if !val.is_empty() {
+            iface.services_mut().speed = Some(val.to_string());
+            return true;
+        }
+    }
+    if text.starts_with("ip flow monitor ") {
+        let list = &mut iface.services_mut().flow_monitors;
+        if !list.iter().any(|x| x == text) {
+            list.push(text.to_string());
+        }
+        return true;
+    }
+    if let Some(rest) = text.strip_prefix("bind interface ") {
+        iface
+            .services_mut()
+            .extra_kv
+            .insert("bind interface".to_string(), rest.trim().to_string());
+        return true;
+    }
+    if let Some(rest) = text.strip_prefix("fex associate ") {
+        iface
+            .services_mut()
+            .extra_kv
+            .insert("fex associate".to_string(), rest.trim().to_string());
+        return true;
+    }
+    if let Some(rest) = text.strip_prefix("switchport description ") {
+        iface.services_mut().switchport_description = Some(rest.trim().to_string());
+        return true;
+    }
+    if matches!(
+        text,
+        "switchport mode fex-fabric"
+            | "switchport trunk mode on"
+            | "logging event port link-status"
+    ) {
+        iface.services_mut().extra_flags.insert(text.to_string());
+        return true;
+    }
+    false
 }
 
 fn lower_nxos_stp_interface_line(text: &str, iface: &mut NeutralInterface) -> bool {
@@ -2309,6 +2460,19 @@ fn emit_vlans(tree: &mut Tree, model: &NeutralConfig) -> Result<(), RenderError>
         if !vlan.active {
             tree.add_child(node, "state suspend", false, false)?;
         }
+        if let Some(ext) = &vlan.extensions {
+            if let Some(ref mode) = ext.private_vlan_mode {
+                tree.add_child(node, &format!("private-vlan {mode}"), false, false)?;
+            }
+            if let Some(ref assoc) = ext.private_vlan_association {
+                tree.add_child(
+                    node,
+                    &format!("private-vlan association {assoc}"),
+                    false,
+                    false,
+                )?;
+            }
+        }
         if let Some(vni) = model
             .vxlan_vnis()
             .into_iter()
@@ -2466,6 +2630,46 @@ fn emit_interface_l2_and_meta(
     emit_stp_interface_lines(tree, node, iface)?;
     crate::eigrp_rip_codecs::emit_interface_eigrp_metrics(tree, node, iface, false)?;
     crate::ipv6_routing_codecs::emit_nxos_interface_ospfv3(tree, node, iface)?;
+    emit_nxos_interface_services(tree, node, iface)
+}
+
+fn emit_nxos_interface_services(
+    tree: &mut Tree,
+    node: NodeId,
+    iface: &NeutralInterface,
+) -> Result<(), RenderError> {
+    let Some(svc) = iface.services() else {
+        return Ok(());
+    };
+    for helper in &svc.dhcp_helpers {
+        tree.add_child(
+            node,
+            &format!("ip dhcp relay address {}", helper.address),
+            false,
+            false,
+        )?;
+    }
+    if svc.ip_redirects == Some(false) {
+        tree.add_child(node, "no ip redirects", false, false)?;
+    }
+    if svc.ipv6_redirects == Some(false) {
+        tree.add_child(node, "no ipv6 redirects", false, false)?;
+    }
+    if let Some(sp) = &svc.speed {
+        tree.add_child(node, &format!("speed {sp}"), false, false)?;
+    }
+    for fm in &svc.flow_monitors {
+        tree.add_child(node, fm, false, false)?;
+    }
+    for (k, v) in &svc.extra_kv {
+        tree.add_child(node, &format!("{k} {v}"), false, false)?;
+    }
+    if let Some(ref sd) = svc.switchport_description {
+        tree.add_child(node, &format!("switchport description {sd}"), false, false)?;
+    }
+    for flag in &svc.extra_flags {
+        tree.add_child(node, flag, false, false)?;
+    }
     Ok(())
 }
 
@@ -3878,6 +4082,15 @@ fn lower_nxos_bgp_neighbor_af(
                 nbr.send_community = true;
                 true
             }
+            ["soft-reconfiguration", "inbound"] => {
+                nbr.soft_reconfiguration_inbound = true;
+                true
+            }
+            ["soft-reconfiguration", "inbound", "always"] => {
+                nbr.soft_reconfiguration_inbound = true;
+                nbr.soft_reconfiguration_inbound_always = true;
+                true
+            }
             ["default-originate"] => {
                 nbr.default_originate = true;
                 true
@@ -4178,6 +4391,11 @@ fn emit_nxos_bgp_neighbor_af(
     }
     if nbr.send_community {
         tree.add_child(af_id, "send-community", false, false)?;
+    }
+    if nbr.soft_reconfiguration_inbound_always {
+        tree.add_child(af_id, "soft-reconfiguration inbound always", false, false)?;
+    } else if nbr.soft_reconfiguration_inbound {
+        tree.add_child(af_id, "soft-reconfiguration inbound", false, false)?;
     }
     if nbr.default_originate {
         let line = nbr.default_originate_route_map.as_ref().map_or_else(

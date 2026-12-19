@@ -50,6 +50,9 @@ pub struct RoutingConfig {
     /// Configured object trackers keyed by numeric track ID.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub track_objects: BTreeMap<u32, TrackObject>,
+    /// Optional device-level IP, BGP (`MBGP` / `NG-MVPN` / `EVPN SMET`), and MPLS (`mLDP` / `P2MP-TE` / `Tree-SID` / `BIER`) multicast config.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub multicast: Option<Box<crate::multicast::MulticastConfig>>,
 }
 
 impl RoutingConfig {
@@ -65,6 +68,7 @@ impl RoutingConfig {
             && self.rip_processes.is_empty()
             && self.bfd_profiles.is_empty()
             && self.track_objects.is_empty()
+            && self.multicast.is_none()
     }
 
     /// Shrinks internal collection capacities to fit.
@@ -606,6 +610,15 @@ pub struct BgpPeerGroup {
     /// Whether standard BGP communities are sent to peers in this group.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub send_community: bool,
+    /// Whether extended BGP communities are sent to peers in this group.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub send_extended_community: bool,
+    /// Whether `soft-reconfiguration inbound` is enabled for peers in this group.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub soft_reconfiguration_inbound: bool,
+    /// Whether `soft-reconfiguration inbound always` is enabled for peers in this group.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub soft_reconfiguration_inbound_always: bool,
     /// Whether `default-originate` (`0.0.0.0/0`) is enabled for peers in this group.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub default_originate: bool,
@@ -681,6 +694,9 @@ impl BgpPeerGroup {
             next_hop_self: false,
             route_reflector_client: false,
             send_community: false,
+            send_extended_community: false,
+            soft_reconfiguration_inbound: false,
+            soft_reconfiguration_inbound_always: false,
             default_originate: false,
             default_originate_route_map: None,
             add_path_send: false,
@@ -821,6 +837,15 @@ pub struct BgpNeighbor {
     /// Whether standard BGP communities are sent to this peer.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub send_community: bool,
+    /// Whether extended BGP communities are sent to this peer (`send-extended-community-ebgp`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub send_extended_community: bool,
+    /// Whether inbound `soft-reconfiguration inbound` is enabled for this peer.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub soft_reconfiguration_inbound: bool,
+    /// Whether `soft-reconfiguration inbound always` is enabled for this peer.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub soft_reconfiguration_inbound_always: bool,
     /// Whether `default-originate` (`0.0.0.0/0`) is enabled for this peer.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub default_originate: bool,
@@ -910,6 +935,9 @@ impl BgpNeighbor {
             next_hop_self: false,
             route_reflector_client: false,
             send_community: false,
+            send_extended_community: false,
+            soft_reconfiguration_inbound: false,
+            soft_reconfiguration_inbound_always: false,
             default_originate: false,
             default_originate_route_map: None,
             add_path_send: false,
@@ -993,6 +1021,9 @@ impl BgpNeighbor {
         self.next_hop_self |= group.next_hop_self;
         self.route_reflector_client |= group.route_reflector_client;
         self.send_community |= group.send_community;
+        self.send_extended_community |= group.send_extended_community;
+        self.soft_reconfiguration_inbound |= group.soft_reconfiguration_inbound;
+        self.soft_reconfiguration_inbound_always |= group.soft_reconfiguration_inbound_always;
         self.default_originate |= group.default_originate;
         self.add_path_send |= group.add_path_send;
         self.add_path_receive |= group.add_path_receive;

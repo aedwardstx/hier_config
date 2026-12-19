@@ -21,6 +21,7 @@ pub enum NacPortControl {
 }
 
 /// Per-switchport Network Access Control (802.1X / MAB) policy.
+#[allow(clippy::struct_excessive_bools)]
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SwitchportNacPolicy {
     /// Whether IEEE 802.1X PAE authenticator is enabled on this port.
@@ -68,6 +69,27 @@ pub struct SwitchportNacPolicy {
     /// Authorized default VLAN ID (`auth-vid`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auth_vlan: Option<u16>,
+    /// 802.1X supplicant timeout in seconds (`supplicant-timeout`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supplicant_timeout_secs: Option<u16>,
+    /// MAC-based authentication logoff period in seconds (`logoff-period`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub logoff_period_secs: Option<u32>,
+    /// Port authentication host mode (`multi-auth`, `multi-domain`, `multi-host`, `single-host`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_mode: Option<String>,
+    /// Explicit authentication method order (`authentication order mab dot1x`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub auth_order: Vec<String>,
+    /// Whether reauthentication timer is driven by AAA server (`authentication timer reauthenticate server`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub reauth_server: bool,
+    /// Maximum 802.1X authenticator clients (`client-limit`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_limit: Option<u16>,
+    /// Maximum MAC-based authentication addresses (`addr-limit`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub addr_limit: Option<u16>,
 }
 
 impl SwitchportNacPolicy {
@@ -89,6 +111,13 @@ impl SwitchportNacPolicy {
             && self.controlled_direction.is_none()
             && self.unauth_vlan.is_none()
             && self.auth_vlan.is_none()
+            && self.supplicant_timeout_secs.is_none()
+            && self.logoff_period_secs.is_none()
+            && self.host_mode.is_none()
+            && self.auth_order.is_empty()
+            && !self.reauth_server
+            && self.client_limit.is_none()
+            && self.addr_limit.is_none()
     }
 }
 
@@ -106,6 +135,9 @@ pub struct NacUserRole {
     /// Optional role-specific reauthentication period in seconds (`reauth-period`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reauth_period_secs: Option<u32>,
+    /// Optional role-specific cached reauthentication period in seconds (`cached-reauth-period`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cached_reauth_period_secs: Option<u32>,
 }
 
 impl NacUserRole {
@@ -117,6 +149,7 @@ impl NacUserRole {
             vlan_id: None,
             policy: None,
             reauth_period_secs: None,
+            cached_reauth_period_secs: None,
         }
     }
 }

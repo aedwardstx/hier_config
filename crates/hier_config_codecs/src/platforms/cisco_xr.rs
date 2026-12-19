@@ -621,6 +621,17 @@ fn lower_interface_leaf(
     iface: &mut NeutralInterface,
     refs: &mut Vec<StructureRef>,
 ) -> bool {
+    if text.starts_with("flow ipv4 monitor ") || text.starts_with("flow ipv6 monitor ") {
+        let list = &mut iface.services_mut().flow_monitors;
+        if !list.iter().any(|x| x == text) {
+            list.push(text.to_string());
+        }
+        return true;
+    }
+    if text == "cdp" {
+        iface.services_mut().cdp_enabled = Some(true);
+        return true;
+    }
     if lower_interface_pbr_leaf(text, iface, refs) {
         return true;
     }
@@ -1334,6 +1345,14 @@ fn emit_interface_acls_and_pbr(
             false,
             false,
         )?;
+    }
+    if let Some(svc) = iface.services() {
+        for fm in &svc.flow_monitors {
+            tree.add_child(node, fm, false, false)?;
+        }
+        if svc.cdp_enabled == Some(true) {
+            tree.add_child(node, "cdp", false, false)?;
+        }
     }
     if let Some(pbr) = iface.pbr_policy() {
         tree.add_child(
@@ -3265,6 +3284,23 @@ fn lower_xr_bgp_peer_group_line(
                     pg.route_reflector_client = true;
                     true
                 }
+                ["send-community-ebgp"] => {
+                    pg.send_community = true;
+                    true
+                }
+                ["send-extended-community-ebgp"] => {
+                    pg.send_extended_community = true;
+                    true
+                }
+                ["soft-reconfiguration", "inbound"] => {
+                    pg.soft_reconfiguration_inbound = true;
+                    true
+                }
+                ["soft-reconfiguration", "inbound", "always"] => {
+                    pg.soft_reconfiguration_inbound = true;
+                    pg.soft_reconfiguration_inbound_always = true;
+                    true
+                }
                 ["default-originate"] => {
                     pg.default_originate = true;
                     true
@@ -3459,6 +3495,23 @@ fn lower_xr_bgp_neighbor_line(
                 }
                 ["route-reflector-client"] => {
                     nbr.route_reflector_client = true;
+                    true
+                }
+                ["send-community-ebgp"] => {
+                    nbr.send_community = true;
+                    true
+                }
+                ["send-extended-community-ebgp"] => {
+                    nbr.send_extended_community = true;
+                    true
+                }
+                ["soft-reconfiguration", "inbound"] => {
+                    nbr.soft_reconfiguration_inbound = true;
+                    true
+                }
+                ["soft-reconfiguration", "inbound", "always"] => {
+                    nbr.soft_reconfiguration_inbound = true;
+                    nbr.soft_reconfiguration_inbound_always = true;
                     true
                 }
                 ["default-originate"] => {
@@ -3672,6 +3725,22 @@ fn emit_xr_bgp_peer_group_af(
     if pg.route_reflector_client {
         tree.add_child(pg_af_id, "route-reflector-client", false, false)?;
     }
+    if pg.send_community {
+        tree.add_child(pg_af_id, "send-community-ebgp", false, false)?;
+    }
+    if pg.send_extended_community {
+        tree.add_child(pg_af_id, "send-extended-community-ebgp", false, false)?;
+    }
+    if pg.soft_reconfiguration_inbound_always {
+        tree.add_child(
+            pg_af_id,
+            "soft-reconfiguration inbound always",
+            false,
+            false,
+        )?;
+    } else if pg.soft_reconfiguration_inbound {
+        tree.add_child(pg_af_id, "soft-reconfiguration inbound", false, false)?;
+    }
     if pg.default_originate {
         let line = pg.default_originate_route_map.as_ref().map_or_else(
             || "default-originate".to_string(),
@@ -3761,6 +3830,22 @@ fn emit_xr_bgp_neighbor_af(
     }
     if nbr.route_reflector_client {
         tree.add_child(nbr_af_id, "route-reflector-client", false, false)?;
+    }
+    if nbr.send_community {
+        tree.add_child(nbr_af_id, "send-community-ebgp", false, false)?;
+    }
+    if nbr.send_extended_community {
+        tree.add_child(nbr_af_id, "send-extended-community-ebgp", false, false)?;
+    }
+    if nbr.soft_reconfiguration_inbound_always {
+        tree.add_child(
+            nbr_af_id,
+            "soft-reconfiguration inbound always",
+            false,
+            false,
+        )?;
+    } else if nbr.soft_reconfiguration_inbound {
+        tree.add_child(nbr_af_id, "soft-reconfiguration inbound", false, false)?;
     }
     if nbr.default_originate {
         let line = nbr.default_originate_route_map.as_ref().map_or_else(
@@ -5399,6 +5484,7 @@ fn lower_xr_class_map(
             name: class_name.to_string(),
             match_mode,
             class_type,
+            description: None,
             clauses,
         },
     );

@@ -18,7 +18,7 @@ use crate::nac_codecs::{
 use hier_config_core::{NodeId, Platform, Tree};
 use hier_config_ir::codec::{LowerError, PlatformCodec, RenderError};
 use hier_config_ir::eigrp_rip::RipProcess;
-use hier_config_ir::nac::{NacUserRole, SwitchportNacPolicy};
+use hier_config_ir::nac::NacUserRole;
 use hier_config_ir::primitives::{IpPrefix, IpProtocol, Ipv4Prefix, Ipv6Prefix, PortRange};
 use hier_config_ir::residual::ConsumedNodes;
 use hier_config_ir::routing::{OspfArea, OspfNetwork, OspfProcess, parse_ospf_area};
@@ -311,7 +311,7 @@ fn lower_procurve_nac_extra_leaf(text: &str, model: &mut NeutralConfig) -> bool 
                 iface
                     .protocols_mut()
                     .nac_policy
-                    .get_or_insert_with(SwitchportNacPolicy::default)
+                    .get_or_insert_with(hier_config_ir::SwitchportNacPolicy::default)
                     .dot1x_enabled = true;
             }
             true
@@ -337,7 +337,7 @@ fn lower_procurve_nac_extra_leaf(text: &str, model: &mut NeutralConfig) -> bool 
                 iface
                     .protocols_mut()
                     .nac_policy
-                    .get_or_insert_with(SwitchportNacPolicy::default)
+                    .get_or_insert_with(hier_config_ir::SwitchportNacPolicy::default)
                     .mab_enabled = true;
             }
             true
@@ -474,6 +474,11 @@ fn lower_vlan_section_line(
             v.name = Some(unquote(rest));
         }
         true
+    } else if line.eq_ignore_ascii_case("voice") {
+        if let Some(v) = model.switching_mut().vlans.get_mut(&vlan_id) {
+            v.extensions_mut().voice = true;
+        }
+        true
     } else if lower_vlan_ip_address(line, svi_name, has_static_ipv6, model) {
         true
     } else if let Some(rest) = line.strip_prefix("untagged ") {
@@ -521,7 +526,8 @@ fn lower_vlan_ip_address(
         return true;
     }
     if let Some(rest) = line.strip_prefix("ipv6 address ") {
-        if let Ok(pfx) = rest.trim().parse::<Ipv6Prefix>() {
+        let trimmed = rest.trim();
+        if let Ok(pfx) = trimmed.parse::<Ipv6Prefix>() {
             let svi = model
                 .interfaces
                 .entry(svi_name.to_string())
@@ -531,12 +537,36 @@ fn lower_vlan_ip_address(
             }
             return true;
         }
+        if let Some(dhcp_rest) = trimmed.strip_prefix("dhcp") {
+            let mode = dhcp_rest.trim();
+            if mode.is_empty()
+                || mode.eq_ignore_ascii_case("full")
+                || mode.eq_ignore_ascii_case("rapid-commit")
+            {
+                let svi = model
+                    .interfaces
+                    .entry(svi_name.to_string())
+                    .or_insert_with(|| NeutralInterface::new(svi_name.to_string()));
+                svi.services_mut().ipv6_dhcp_mode = Some(mode.to_ascii_lowercase());
+                return true;
+            }
+        }
         return false;
     }
-    line.eq_ignore_ascii_case("ipv6 enable") && has_static_ipv6
+    if line.eq_ignore_ascii_case("ipv6 enable") {
+        if !has_static_ipv6 {
+            let svi = model
+                .interfaces
+                .entry(svi_name.to_string())
+                .or_insert_with(|| NeutralInterface::new(svi_name.to_string()));
+            svi.services_mut().ipv6_enabled = true;
+        }
+        return true;
+    }
+    false
 }
 
-#[allow(clippy::cognitive_complexity)]
+#[allow(clippy::cognitive_complexity, clippy::too_many_lines)]
 fn lower_interface_section(
     tree: &Tree,
     section_id: NodeId,
@@ -616,6 +646,20 @@ fn lower_interface_section(
                 }
             }
             ok
+        } else if line.eq_ignore_ascii_case("no power-over-ethernet") {
+            for port in ports {
+                if let Some(iface) = model.interfaces.get_mut(port) {
+                    iface.services_mut().poe_enabled = Some(false);
+                }
+            }
+            true
+        } else if line.eq_ignore_ascii_case("power-over-ethernet") {
+            for port in ports {
+                if let Some(iface) = model.interfaces.get_mut(port) {
+                    iface.services_mut().poe_enabled = Some(true);
+                }
+            }
+            true
         } else if let Some(rest) = line.strip_prefix("ip access-group ") {
             ports
                 .iter()
@@ -789,7 +833,7 @@ fn lower_static_route(text: &str, model: &mut NeutralConfig) -> bool {
     true
 }
 
-#[allow(clippy::cognitive_complexity)]
+#[allow(clippy::cognitive_complexity, clippy::too_many_lines)]
 fn lower_spanning_tree(text: &str, model: &mut NeutralConfig) -> bool {
     let tokens: Vec<&str> = text.split_whitespace().collect();
     if tokens.len() == 1 {
@@ -840,6 +884,34 @@ fn lower_spanning_tree(text: &str, model: &mut NeutralConfig) -> bool {
                 false
             }
         }
+        "vlan"
+            if tokens.len() >= 5
+                && tokens[3].eq_ignore_ascii_case("priority")
+                && tokens[2].parse::<u16>().is_ok()
+                && tokens[4].parse::<u16>().is_ok() =>
+        {
+            let vid = tokens[2].parse::<u16>().unwrap_or(1);
+            let prio = tokens[4].parse::<u16>().unwrap_or(8);
+            let stp = model
+                .switching_mut()
+                .stp
+                .get_or_insert_with(|| StpConfig::new(StpMode::RapidPvst));
+            stp.vlan_priorities
+                .insert(vid, if prio <= 15 { prio * 4096 } else { prio });
+            true
+        }
+        "bpdu-protection-timeout" if tokens.len() >= 3 => {
+            if let Ok(secs) = tokens[2].parse::<u16>() {
+                let stp = model
+                    .switching_mut()
+                    .stp
+                    .get_or_insert_with(|| StpConfig::new(StpMode::RapidPvst));
+                stp.bpdu_protection_timeout_secs = Some(secs);
+                true
+            } else {
+                false
+            }
+        }
         port_tok => {
             if !looks_like_port_spec(port_tok) || tokens.len() < 3 {
                 return false;
@@ -879,6 +951,9 @@ fn lower_spanning_tree(text: &str, model: &mut NeutralConfig) -> bool {
                 if parsed.bpdu_guard {
                     cfg.bpdu_guard = true;
                 }
+                if parsed.bpdu_filter {
+                    cfg.bpdu_filter = true;
+                }
                 if parsed.root_guard {
                     cfg.root_guard = true;
                 }
@@ -910,6 +985,10 @@ fn parse_procurve_stp_port_attrs(tokens: &[&str]) -> Option<StpInterfaceConfig> 
             }
             "bpdu-protection" => {
                 cfg.bpdu_guard = true;
+                idx += 1;
+            }
+            "bpdu-filter" => {
+                cfg.bpdu_filter = true;
                 idx += 1;
             }
             "root-guard" => {
@@ -1553,6 +1632,22 @@ fn emit_stp(tree: &mut Tree, root: NodeId, model: &NeutralConfig) -> Result<(), 
             false,
         )?;
     }
+    for (vid, prio) in &stp.vlan_priorities {
+        tree.add_child(
+            root,
+            &format!("spanning-tree vlan {vid} priority {}", prio / 4096),
+            false,
+            false,
+        )?;
+    }
+    if let Some(secs) = stp.bpdu_protection_timeout_secs {
+        tree.add_child(
+            root,
+            &format!("spanning-tree bpdu-protection-timeout {secs}"),
+            false,
+            false,
+        )?;
+    }
     for (port, iface) in &model.interfaces {
         let Some(cfg) = iface.stp() else {
             continue;
@@ -1585,6 +1680,14 @@ fn emit_stp(tree: &mut Tree, root: NodeId, model: &NeutralConfig) -> Result<(), 
             tree.add_child(
                 root,
                 &format!("spanning-tree {port} bpdu-protection"),
+                false,
+                false,
+            )?;
+        }
+        if cfg.bpdu_filter {
+            tree.add_child(
+                root,
+                &format!("spanning-tree {port} bpdu-filter"),
                 false,
                 false,
             )?;
@@ -1724,17 +1827,29 @@ fn emit_vlans(tree: &mut Tree, root: NodeId, model: &NeutralConfig) -> Result<()
         if let Some(name) = &vlan.name {
             tree.add_child(vh, &format!("name \"{name}\""), false, false)?;
         }
+        if vlan.extensions.as_deref().is_some_and(|e| e.voice) {
+            tree.add_child(vh, "voice", false, false)?;
+        }
         let svi_name = format!("Vlan{vid}");
         if let Some(svi) = model.interfaces.get(&svi_name) {
             for pfx in svi.ipv4_addresses() {
                 let (ip, mask) = format_ipv4_mask(*pfx);
                 tree.add_child(vh, &format!("ip address {ip} {mask}"), false, false)?;
             }
-            if !svi.ipv6_addresses().is_empty() {
+            let svc_v6_en = svi.services().is_some_and(|s| s.ipv6_enabled);
+            if !svi.ipv6_addresses().is_empty() || svc_v6_en {
                 tree.add_child(vh, "ipv6 enable", false, false)?;
                 for pfx in svi.ipv6_addresses() {
                     tree.add_child(vh, &format!("ipv6 address {pfx}"), false, false)?;
                 }
+            }
+            if let Some(mode) = svi.services().and_then(|s| s.ipv6_dhcp_mode.as_deref()) {
+                let cmd = if mode.is_empty() {
+                    "ipv6 address dhcp".to_string()
+                } else {
+                    format!("ipv6 address dhcp {mode}")
+                };
+                tree.add_child(vh, &cmd, false, false)?;
             }
             if let Some(acl) = svi.ingress_ipv4_acl() {
                 tree.add_child(vh, &format!("ip access-group \"{acl}\" in"), false, false)?;
@@ -1806,6 +1921,17 @@ fn emit_interfaces(
                 false,
                 false,
             )?;
+        }
+        if let Some(svc) = iface.services() {
+            match svc.poe_enabled {
+                Some(false) => {
+                    tree.add_child(ih, "no power-over-ethernet", false, false)?;
+                }
+                Some(true) => {
+                    tree.add_child(ih, "power-over-ethernet", false, false)?;
+                }
+                None => {}
+            }
         }
         if !iface.enabled {
             tree.add_child(ih, "disable", false, false)?;

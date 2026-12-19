@@ -26,6 +26,7 @@ pub mod load_balancer;
 pub mod management;
 pub mod merge;
 pub mod mpls;
+pub mod multicast;
 pub mod nac;
 pub mod nfv_sdwan;
 pub mod overlays;
@@ -106,9 +107,10 @@ pub use management::{
     AaaGroupMember, AaaGroupProtocol, AaaManagementConfig, AaaMethodList, AaaServerGroup,
     AccessServicesConfig, ControlPlanePolicingConfig, DnsServerEntry, FlowExportProtocol,
     FlowExporterConfig, LineAccessConfig, LocalUser, ManagementApiConfig, ManagementApiKind,
-    ManagementConfig, NtpServerEntry, ObservabilityConfig, SnmpConfig, SnmpTrapHost, SnmpV3Group,
-    SnmpV3SecurityLevel, SnmpV3User, SnmpV3View, SshServiceConfig, SyslogTarget,
-    SystemIdentityConfig, TelemetrySubscription, TimeAndNamingConfig,
+    ManagementConfig, NtpServerEntry, ObservabilityConfig, PkiConfig, PkiTrustpoint, SnmpConfig,
+    SnmpTrapHost, SnmpV3Group, SnmpV3SecurityLevel, SnmpV3User, SnmpV3View, SshServiceConfig,
+    SyslogTarget, SystemIdentityConfig, TelemetryDestinationGroup, TelemetrySensorGroup,
+    TelemetrySubscription, TimeAndNamingConfig, TlsSslProfile,
 };
 pub use merge::{ListMergePolicy, MergeOptions};
 pub use mpls::{
@@ -119,6 +121,19 @@ pub use mpls::{
     RsvpPathOption, RsvpTeTunnel, SrAdjSid, SrCandidatePath, SrCandidatePathKind,
     SrExplicitSegment, SrOdnTemplate, SrTePolicy, StaticMplsLsp, TeMetricType, TiLfaConfig,
     TiLfaTiebreaker, TiLfaTiebreakerKind,
+};
+pub use multicast::{
+    BierEncap, BierSubDomainConfig, BierUnderlay, BitStringLength, BsrCandidate,
+    DEFAULT_BSR_HASH_MASK_LEN_V4, DEFAULT_BSR_PRIORITY, DEFAULT_IPV4_SSM_RANGE,
+    DEFAULT_IPV6_SSM_RANGE, DEFAULT_MULTICAST_TTL_THRESHOLD, DEFAULT_PIM_DR_PRIORITY,
+    DEFAULT_PIM_HELLO_INTERVAL_SECS, DEFAULT_RP_CANDIDATE_PRIORITY, EvpnMulticastConfig,
+    IgmpSnoopingVlanConfig, IgmpSsmMap, InterfaceMulticastConfig, IrLabelMode, MbgpConfig,
+    MbgpNeighbor, MplsMulticastConfig, MsdpPeer, MsdpVrfConfig, MulticastActiveSource,
+    MulticastConfig, MulticastEcmpMode, MulticastGroupJoin, MvpnBgpConfig, MvpnBgpNeighbor,
+    MvpnSignalingMode, MvpnVrfConfig, PimMode, PmsiTunnelSpec, RpCandidate, RpDiscoveryConfig,
+    RpfLookupMode, RsvpP2mpTunnel, SPmsiPolicySpec, SptThreshold, SrReplicationBranch,
+    SrReplicationNode, SrTreePolicy, StaticMroute, StaticRpEntry, UmhSelection, VrfMulticastConfig,
+    extract_ipv6_embedded_rp, is_multicast_ip,
 };
 pub use nac::{NacPortControl, NacUserRole, SwitchportNacPolicy};
 pub use nfv_sdwan::{
@@ -152,10 +167,11 @@ pub use routing::{
 };
 pub use schema::{
     AaaLoginMethodList, AaaServer, AaaServerProtocol, AclAction, AclLine, DEFAULT_VRF,
-    FabricRedundancyMode, IpAccessList, Ipv6AccessList, Ipv6AclLine, NeutralConfig, NeutralVlan,
-    NeutralVrf, PolicyVendorSemantics, PrefixList, PrefixListEntry, RoutePolicy, RoutePolicyAction,
-    RoutePolicyStatement, SnmpCommunity, StaticRoute, StaticRouteNextHop, StructureId,
-    StructureKind, StructureRef, TermFlow, VrfConfig, VtpMode, effective_interface_bandwidth_kbps,
+    DhcpHelperAddress, FabricRedundancyMode, InterfaceServicesConfig, IpAccessList, Ipv6AccessList,
+    Ipv6AclLine, NeutralConfig, NeutralVlan, NeutralVrf, PolicyVendorSemantics, PrefixList,
+    PrefixListEntry, RoutePolicy, RoutePolicyAction, RoutePolicyStatement, SnmpCommunity,
+    StaticRoute, StaticRouteNextHop, StructureId, StructureKind, StructureRef, TermFlow,
+    VlanExtensions, VrfConfig, VtpMode, effective_interface_bandwidth_kbps,
     effective_interface_bandwidth_kbps_with_ext,
 };
 pub use secret::{

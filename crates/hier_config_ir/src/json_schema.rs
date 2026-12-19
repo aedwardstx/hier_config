@@ -181,7 +181,8 @@ pub const NEUTRAL_CONFIG_SCHEMA_V1: &str = r##"{
         "eigrp_processes": { "type": "array", "items": { "type": "object" } },
         "rip_processes": { "type": "array", "items": { "type": "object" } },
         "bfd_profiles": { "type": "object", "additionalProperties": { "type": "object" } },
-        "track_objects": { "type": "object", "additionalProperties": { "type": "object" } }
+        "track_objects": { "type": "object", "additionalProperties": { "type": "object" } },
+        "multicast": { "type": "object" }
       },
       "additionalProperties": false
     },

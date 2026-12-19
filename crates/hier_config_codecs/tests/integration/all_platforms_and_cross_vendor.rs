@@ -285,6 +285,7 @@ interface Et1
  ip address 192.0.2.1/30
  storm-control broadcast level 10
  no shutdown
+lldp timer 30
 ntp server 10.0.0.1
 "
         }

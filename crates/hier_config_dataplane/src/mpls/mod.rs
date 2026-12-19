@@ -1,10 +1,12 @@
 //! MPLS label-stack forwarding, Traffic Engineering Database (TED), CSPF, RFC 9350
 //! Flex-Algorithm, LDP, SR-MPLS, RSVP-TE, SR-TE/ODN, and RFC 9855 TI-LFA engine.
 
+pub mod bier;
 pub mod cspf;
 pub mod flex_algo;
 pub mod ldp;
 pub mod lfib;
+pub mod multicast;
 pub mod sr_mpls;
 pub mod ti_lfa;
 
@@ -14,6 +16,10 @@ use hier_config_topology::{NetworkSnapshot, SynthesizedTopology};
 
 use crate::isis::IsisAdjacency;
 
+pub use bier::{
+    BierBiftEntry, BierBitString, BierBslMismatch, BierCollision, BierDataplane,
+    compute_bier_dataplane,
+};
 pub use cspf::{
     CspfFailureReason, CspfHop, CspfPath, CspfRequest, TedLink, TrafficEngineeringDb, solve_cspf,
 };
@@ -23,6 +29,10 @@ pub use lfib::{
     FrRerouteEntry, FtnEntry, LdpBlackhole, LfibEntry, MPLS_EXPLICIT_NULL_V4,
     MPLS_EXPLICIT_NULL_V6, MPLS_IMPLICIT_NULL, MplsDataplane, MplsFtn, MplsLabelEntry, MplsLfib,
     MplsProtocol, NhlfeAction, ResolvedTeTunnel, TeTunnelStatus, TiLfaProtectionType,
+};
+pub use multicast::{
+    MldpTree, MlfibEntry, MplsMulticastDataplane, MplsMulticastLabelAction, MplsMulticastProtocol,
+    MplsReplicationBranch, RsvpP2mpResolvedTree, compute_mpls_multicast,
 };
 pub use sr_mpls::{
     DYNAMIC_ADJ_SID_BASE, PrefixSidRecord, ResolvedAdjSid, SrDomainIndex, compress_path_to_sids,

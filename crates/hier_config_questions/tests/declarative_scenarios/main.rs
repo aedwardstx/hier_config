@@ -1694,3 +1694,254 @@ fn isp_nfv_sdwan_assertions_and_epistemic_schema_hooks() {
         run_check(&scenario.name, &snapshot, &dp, check, false);
     }
 }
+
+#[test]
+#[allow(clippy::too_many_lines, clippy::cognitive_complexity)]
+fn neutral_intent_merge_diff_registry_and_translate_hooks() {
+    use hier_config_codecs::{
+        CodecRegistry, InterfaceNamingPolicy, MigrationSpec, PlatformId, device_from_text,
+        device_to_text, registered_codec_ids, translate_device,
+    };
+
+    assert!(NeutralConfig::json_schema().contains("\"$schema\""));
+
+    let ids = registered_codec_ids();
+    assert!(ids.len() >= 24);
+    let registry = CodecRegistry::with_builtins();
+    for name in [
+        "arista_eos",
+        "cisco_ios",
+        "cisco_nxos",
+        "juniper_junos",
+        "cisco_xr",
+        "aruba_aoscx",
+        "vyos",
+        "nokia_srl",
+        "fortinet_fortios",
+        "huawei_vrp",
+        "hp_procurve",
+        "hp_comware5",
+        "ruckus_fastiron",
+        "generic",
+        "openconfig",
+        "palo_alto",
+        "linux",
+        "nokia_sros",
+        "cisco_asa",
+        "checkpoint",
+        "f5_tmsh",
+        "frr",
+        "fastpath",
+        "mrv",
+    ] {
+        let pid = PlatformId::parse(name);
+        let codec = registry.get(&pid).expect("registered platform codec");
+        assert!(codec.capabilities().lower);
+    }
+    let missing = PlatformId::parse("nonexistent_nos_xyz");
+    assert!(
+        registry
+            .lower_text(&missing, "", LoweringOptions::default())
+            .is_err()
+    );
+    assert!(
+        registry
+            .emit_text(
+                &missing,
+                &NeutralDeviceConfig::default(),
+                RenderMode::Strict
+            )
+            .is_err()
+    );
+
+    let base_eos = "\
+hostname leaf-base
+vrf instance TENANT_A
+vlan 10
+  name USERS
+ip prefix-list BASE_PL seq 10 permit 10.10.0.0/24
+ip access-list MGMT_IN
+  10 permit tcp 192.0.2.0/24 any eq 22
+  20 deny ip any any
+route-map TO_SPINE permit 10
+  match ip address prefix-list BASE_PL
+  set local-preference 200
+interface Ethernet1
+  no switchport
+  ip address 10.0.12.1/30
+  ip access-group MGMT_IN in
+  ip pim sparse-mode
+interface Loopback0
+  ip address 10.255.0.1/32
+router bgp 65001
+  router-id 10.255.0.1
+  neighbor 10.0.12.2 remote-as 65000
+  neighbor 10.0.12.2 route-map TO_SPINE out
+  network 10.10.0.0/24
+router ospf 1
+  router-id 10.255.0.1
+  network 10.0.12.0/30 area 0.0.0.0
+ip route 10.99.0.0/16 10.0.12.2
+ntp server 192.0.2.10
+logging host 192.0.2.20
+snmp-server community READONLY ro
+";
+
+    let overlay_eos = "\
+hostname leaf-merged
+vrf instance TENANT_B
+vlan 20
+  name SERVERS
+ip prefix-list OVERLAY_PL seq 10 permit 10.20.0.0/24
+ip access-list EDGE_OUT
+  10 permit tcp any any eq 443
+route-map FROM_SPINE permit 10
+  match ip address prefix-list OVERLAY_PL
+  set metric 50
+interface Ethernet1
+  description uplink-to-spine
+  mtu 9000
+interface Ethernet2
+  no switchport
+  vrf TENANT_B
+  ip address 10.20.0.1/24
+  ip helper-address 10.20.0.254
+router bgp 65001
+  neighbor 10.0.12.6 remote-as 65000
+  network 10.20.0.0/24
+router multicast
+  ipv4
+    routing
+    multipath deterministic
+ip route 10.88.0.0/16 10.0.12.2
+ntp server 192.0.2.11
+";
+
+    let base_dev = device_from_text(Platform::AristaEos, base_eos, LoweringOptions::default())
+        .expect("lower base EOS");
+    let overlay_dev =
+        device_from_text(Platform::AristaEos, overlay_eos, LoweringOptions::default())
+            .expect("lower overlay EOS");
+
+    let emitted_eos = device_to_text(
+        &base_dev,
+        Platform::AristaEos,
+        RenderMode::AuditDropResidual,
+    )
+    .expect("emit EOS");
+    assert!(emitted_eos.contains("hostname leaf-base"));
+
+    let merged = base_dev.neutral.merge(&overlay_dev.neutral);
+    assert_eq!(merged.hostname(), Some("leaf-merged"));
+    assert!(merged.interfaces.contains_key("Ethernet1"));
+    assert!(merged.interfaces.contains_key("Ethernet2"));
+    assert!(merged.vrfs.contains_key("TENANT_A"));
+    assert!(merged.vrfs.contains_key("TENANT_B"));
+
+    // Idempotent self-merge produces empty semantic diff.
+    let idempotent = merged.merge(&merged);
+    let self_diff = merged.semantic_diff(&idempotent);
+    assert!(self_diff.is_empty());
+
+    // Base vs merged produces non-empty semantic diff across multiple domains.
+    let diff = base_dev.neutral.semantic_diff(&merged);
+    assert!(!diff.is_empty());
+
+    // Exercise cross-vendor translation (EOS -> IOS, NX-OS, Junos) via translate_device.
+    for target in [
+        Platform::CiscoIos,
+        Platform::CiscoNxos,
+        Platform::JuniperJunos,
+    ] {
+        let mut spec = MigrationSpec::new(target);
+        spec.vrf_map
+            .insert("TENANT_A".to_string(), "CORP_A".to_string());
+        let translated = translate_device(&base_dev, &spec, RenderMode::AuditDropResidual)
+            .expect("translate EOS to target");
+        assert_eq!(translated.report.target_platform, target.as_str());
+        assert_ne!(
+            translated
+                .rendered
+                .lines(translated.rendered.root, false)
+                .len(),
+            0
+        );
+    }
+    let mut preserve_spec = MigrationSpec::new(Platform::CiscoIos);
+    preserve_spec.naming_policy = InterfaceNamingPolicy::PreserveNames;
+    preserve_spec
+        .interface_map
+        .insert("Ethernet1".to_string(), "GigabitEthernet0/1".to_string());
+    let preserved = translate_device(&base_dev, &preserve_spec, RenderMode::AuditDropResidual)
+        .expect("translate with explicit interface_map");
+    assert!(
+        preserved
+            .config
+            .neutral
+            .interfaces
+            .contains_key("GigabitEthernet0/1")
+    );
+
+    // Exercise extended CodecRegistry adapters (OpenConfig, Palo Alto, Linux) lower + emit.
+    let oc_pid = PlatformId::parse("openconfig");
+    let oc_json = registry
+        .emit_text(&oc_pid, &base_dev, RenderMode::AuditDropResidual)
+        .expect("emit OpenConfig JSON via registry");
+    let oc_dev = registry
+        .lower_text(&oc_pid, &oc_json, LoweringOptions::default())
+        .expect("lower OpenConfig JSON via registry");
+    assert_eq!(oc_dev.neutral.hostname(), Some("leaf-base"));
+
+    let pan_pid = PlatformId::parse("palo_alto");
+    let pan_set = registry
+        .emit_text(&pan_pid, &base_dev, RenderMode::AuditDropResidual)
+        .expect("emit Palo Alto set via registry");
+    let pan_dev = registry
+        .lower_text(&pan_pid, &pan_set, LoweringOptions::default())
+        .expect("lower Palo Alto set via registry");
+    assert!(!pan_dev.neutral.interfaces.is_empty());
+
+    let linux_pid = PlatformId::parse("linux");
+    let linux_cfg = registry
+        .emit_text(&linux_pid, &base_dev, RenderMode::AuditDropResidual)
+        .expect("emit Linux config via registry");
+    let linux_dev = registry
+        .lower_text(&linux_pid, &linux_cfg, LoweringOptions::default())
+        .expect("lower Linux config via registry");
+    assert!(!linux_dev.neutral.interfaces.is_empty());
+
+    // Extended parse-only codec returns UnsupportedOperation on emit_text.
+    let asa_pid = PlatformId::parse("cisco_asa");
+    assert!(
+        registry
+            .emit_text(&asa_pid, &base_dev, RenderMode::Strict)
+            .is_err()
+    );
+}
+
+#[test]
+fn qos_class_map_evaluation_hooks() {
+    use hier_config_ir::{QosClassMap, QosClassMatchClause, QosClassMatchMode, QosMatchCriterion};
+    let mut cm_all = QosClassMap {
+        name: "VOICE".to_string(),
+        match_mode: QosClassMatchMode::MatchAll,
+        class_type: Some("qos".to_string()),
+        description: Some("Voice traffic".to_string()),
+        clauses: vec![
+            QosClassMatchClause::positive(QosMatchCriterion::Dscp(vec![46])),
+            QosClassMatchClause::positive(QosMatchCriterion::Cos(vec![5])),
+            QosClassMatchClause::positive(QosMatchCriterion::Precedence(vec![5])),
+            QosClassMatchClause::positive(QosMatchCriterion::Protocol(IpProtocol::Udp)),
+            QosClassMatchClause::positive(QosMatchCriterion::QosGroup(vec![1])),
+            QosClassMatchClause::negated(QosMatchCriterion::Ipv4AccessGroup("DENY_VOICE".into())),
+            QosClassMatchClause::negated(QosMatchCriterion::Ipv6AccessGroup("DENY_V6".into())),
+        ],
+    };
+    let no_acl = |_name: &str, _is_v6: bool| false;
+    assert!(cm_all.matches(46, Some(5), None, 17, Some(1), no_acl));
+    assert!(!cm_all.matches(0, Some(5), None, 17, Some(1), no_acl));
+    cm_all.match_mode = QosClassMatchMode::MatchAny;
+    assert!(cm_all.matches(0, Some(5), None, 6, None, no_acl));
+    let empty_cm = QosClassMap::new("class-default", QosClassMatchMode::MatchAny);
+    assert!(empty_cm.matches(0, None, None, 6, None, no_acl));
+}

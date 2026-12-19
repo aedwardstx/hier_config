@@ -31,7 +31,7 @@ use crate::vendor_ext::VendorExtension;
 use crate::vrf_leak::VrfLeakConfig;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr};
 use std::sync::Arc;
 
 /// Default VRF name used when a route or interface is in the global routing table.
@@ -86,6 +86,23 @@ impl NeutralVrf {
     }
 }
 
+/// Optional vendor-neutral VLAN extensions stored behind `Option<Box<...>>` on [`NeutralVlan`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VlanExtensions {
+    /// Whether this VLAN is designated as a voice VLAN (`vlan <id> / voice` on `ProCurve`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub voice: bool,
+    /// Configured trunk groups bound to this VLAN (e.g., EOS `vlan <id> / trunk group <name>`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub trunk_groups: Vec<String>,
+    /// Private-VLAN mode (`"primary"`, `"community"`, `"isolated"` on NX-OS/IOS).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub private_vlan_mode: Option<String>,
+    /// Private-VLAN secondary association list (`private-vlan association <range>`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub private_vlan_association: Option<String>,
+}
+
 /// Vendor-neutral Layer 2 VLAN definition.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NeutralVlan {
@@ -97,6 +114,9 @@ pub struct NeutralVlan {
     /// Whether the VLAN is administratively active (not shut down/suspended).
     #[serde(default = "default_true")]
     pub active: bool,
+    /// Optional boxed VLAN extensions (voice, trunk groups, private-VLAN).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extensions: Option<Box<VlanExtensions>>,
 }
 
 impl NeutralVlan {
@@ -106,7 +126,14 @@ impl NeutralVlan {
             id,
             name: None,
             active: true,
+            extensions: None,
         }
+    }
+
+    /// Returns a mutable reference to the boxed [`VlanExtensions`], allocating on first use.
+    pub fn extensions_mut(&mut self) -> &mut VlanExtensions {
+        self.extensions
+            .get_or_insert_with(|| Box::new(VlanExtensions::default()))
     }
 }
 
@@ -120,6 +147,111 @@ pub enum FabricRedundancyMode {
     IncreasedBandwidth,
 }
 
+/// DHCP relay / IP helper-address entry on an interface.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct DhcpHelperAddress {
+    /// Target DHCP server IP address.
+    pub address: IpAddr,
+    /// Optional source interface (`source-interface <iface>`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_interface: Option<String>,
+    /// Optional VRF context (`vrf <name>`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vrf: Option<String>,
+}
+
+/// Boxed per-interface L2/L3 service attributes (`8 B` when absent on [`crate::InterfaceProtocols`]).
+#[allow(clippy::struct_excessive_bools)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InterfaceServicesConfig {
+    /// Configured DHCP relay / `ip helper-address` targets.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dhcp_helpers: Vec<DhcpHelperAddress>,
+    /// Voice VLAN ID (`switchport voice vlan <id>`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub voice_vlan: Option<u16>,
+    /// Power-over-Ethernet administrative state (`Some(false)` = `no power-over-ethernet`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub poe_enabled: Option<bool>,
+    /// Explicit interface speed string (e.g. `"10000"`, `"forced 10000full"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speed: Option<String>,
+    /// IPv4 ICMP redirects setting (`Some(false)` = `no ip redirects`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ip_redirects: Option<bool>,
+    /// IPv6 ICMP redirects setting (`Some(false)` = `no ipv6 redirects`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ipv6_redirects: Option<bool>,
+    /// sFlow sampling enablement (`Some(true)` = `sflow enable`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sflow_enabled: Option<bool>,
+    /// Whether PIM sparse-mode is enabled on this interface.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pim_sparse_mode: bool,
+    /// Optional PIM local-interface override (`pim ipv4 local-interface <iface>`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pim_local_interface: Option<String>,
+    /// Whether IGMP is enabled on this interface (`ip igmp enable`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub igmp_enabled: bool,
+    /// Optional Aruba AOS-CX VSX active-gateway IPv4 address (`active-gateway ip <ip>`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_gateway_ip: Option<Ipv4Addr>,
+    /// Optional Aruba AOS-CX VSX active-gateway virtual MAC (`active-gateway ip mac <mac>`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_gateway_mac: Option<String>,
+    /// Whether loop-protect is enabled on this interface.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub loop_protect: bool,
+    /// Optional loop-protect VLAN list (`loop-protect vlan <spec>`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub loop_protect_vlans: Option<String>,
+    /// Optional `QoS` trust mode (`qos trust dscp|cos`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub qos_trust: Option<String>,
+    /// Whether IPv6 is explicitly enabled on this interface/SVI (`ipv6 enable`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ipv6_enabled: bool,
+    /// Optional IPv6 DHCP client mode (e.g., `"full"` for `ipv6 address dhcp full`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ipv6_dhcp_mode: Option<String>,
+    /// Optional switchport description (`switchport description <text>`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub switchport_description: Option<String>,
+    /// Per-HSRP-group plaintext authentication secrets (`hsrp <id> / authentication text <key>`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub hsrp_auth_text: BTreeMap<u16, SecretValue>,
+    /// Optional UDLD port mode (`aggressive`, `normal`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub udld_mode: Option<String>,
+    /// Explicit CDP enablement (`Some(true)` = `cdp`, `Some(false)` = `no cdp enable`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cdp_enabled: Option<bool>,
+    /// Attached NetFlow/IPFIX flow monitor statements (e.g. `"flow ipv4 monitor M sampler S ingress"`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub flow_monitors: Vec<String>,
+    /// Inbound `QoS` service-policy name (`service-policy input <name>`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service_policy_in: Option<String>,
+    /// Outbound `QoS` service-policy name (`service-policy output <name>`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service_policy_out: Option<String>,
+    /// LACP fallback mode (`individual`, `static`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lacp_fallback_mode: Option<String>,
+    /// LACP fallback timeout in seconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lacp_fallback_timeout: Option<u32>,
+    /// Storm-control thresholds keyed by traffic class (`broadcast`, `multicast`, `unknown-unicast`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub storm_control: BTreeMap<String, String>,
+    /// Additional non-secret per-interface flags/toggles (e.g. `"negotiation auto"`, `"nmsp attachment suppress"`).
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub extra_flags: BTreeSet<String>,
+    /// Additional non-secret per-interface key-value attributes (e.g. `"vsx-sync" -> "active-gateways policies"`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub extra_kv: BTreeMap<String, String>,
+}
 /// Action taken by an ACL or prefix-list entry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -1097,6 +1229,19 @@ impl NeutralConfig {
         self.overlays_mut()
             .srv6
             .get_or_insert_with(|| Box::new(Srv6Config::default()))
+    }
+
+    /// Returns device-level multicast config (`routing.multicast`), if configured.
+    #[must_use]
+    pub fn multicast(&self) -> Option<&crate::multicast::MulticastConfig> {
+        self.routing.multicast.as_deref()
+    }
+
+    /// Returns a mutable reference to this device's [`crate::multicast::MulticastConfig`], allocating on demand.
+    pub fn multicast_mut(&mut self) -> &mut crate::multicast::MulticastConfig {
+        self.routing
+            .multicast
+            .get_or_insert_with(|| Box::new(crate::multicast::MulticastConfig::default()))
     }
 
     /// Returns a mutable reference to this device's Ring 1b [`ManagementConfig`],

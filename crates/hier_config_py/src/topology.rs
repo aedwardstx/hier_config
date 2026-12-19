@@ -13,8 +13,7 @@ use hier_config_dataplane::{
 };
 use hier_config_ir::{
     AclAction, IpPrefix, IpProtocol, Ipv4Prefix, Ipv6Prefix, LowerError, LoweringMode,
-    LoweringOptions, NeutralDeviceConfig, PortRange, RoutePolicyAction,
-    StructureKind,
+    LoweringOptions, NeutralDeviceConfig, PortRange, RoutePolicyAction, StructureKind,
 };
 use hier_config_questions::{
     BgpRibQuestion, BgpSessionCompatibilityQuestion, BidirectionalTracerouteQuestion,

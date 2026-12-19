@@ -92,11 +92,11 @@ fn modeling_coverage_ranks_unmodeled_residual_prefixes_and_computes_percentages(
                 "hostname r1\n",
                 "interface GigabitEthernet0/0\n",
                 " ip address 192.0.2.1 255.255.255.252\n",
-                " service-policy output WAN_SHAPE\n",
+                " shape average 100000000\n",
                 " no shutdown\n",
                 "interface GigabitEthernet0/1\n",
                 " ip address 198.51.100.1 255.255.255.252\n",
-                " service-policy output LAN_SHAPE\n",
+                " shape average 50000000\n",
                 " no shutdown\n",
                 "router bgp 65001\n",
                 " bgp log-neighbor-changes\n",
@@ -111,7 +111,7 @@ fn modeling_coverage_ranks_unmodeled_residual_prefixes_and_computes_percentages(
                 "interface GigabitEthernet0/0\n",
                 " ip address 192.0.2.2 255.255.255.252\n",
                 " no shutdown\n",
-                "ip multicast-routing\n",
+                "ip wccp 61\n",
             ),
         ),
     ]);
@@ -135,7 +135,7 @@ fn modeling_coverage_ranks_unmodeled_residual_prefixes_and_computes_percentages(
     assert!(r1.modeled_lines <= r1.total_lines);
     assert!(r1.coverage_pct > 0.0 && r1.coverage_pct < 100.0);
 
-    // "router bgp" has 3 unmodeled sub-commands and "service-policy output" has 2 on r1.
+    // "router bgp" has 3 unmodeled sub-commands and "shape average" has 2 on r1.
     let bgp_count = r1
         .top_residual_prefixes
         .iter()
@@ -144,7 +144,7 @@ fn modeling_coverage_ranks_unmodeled_residual_prefixes_and_computes_percentages(
     let sp_count = r1
         .top_residual_prefixes
         .iter()
-        .find(|(prefix, _)| prefix == "service-policy output")
+        .find(|(prefix, _)| prefix == "shape average")
         .map(|(_, c)| *c);
     assert_eq!(
         bgp_count,
@@ -175,7 +175,7 @@ fn modeling_coverage_uses_device_source_raw_line_count_when_readable() {
         "hostname r1\n",
         "interface GigabitEthernet0/0\n",
         " ip address 192.0.2.1 255.255.255.252\n",
-        " service-policy output WAN_SHAPE\n",
+        " shape average 100000000\n",
         " no shutdown\n",
     );
     let tmp_path = std::env::temp_dir().join("hier_config_modeling_coverage_test_r1.cfg");
@@ -216,7 +216,7 @@ fn epistemic_verdict_for_devices_aggregates_worst_verdict_and_reasons() {
                 "hostname cond\n",
                 "interface GigabitEthernet0/0\n",
                 " ip address 192.0.2.2 255.255.255.0\n",
-                " service-policy output SHAPE\n",
+                " shape average 100000000\n",
                 " no shutdown\n",
             ),
         ),
@@ -224,7 +224,7 @@ fn epistemic_verdict_for_devices_aggregates_worst_verdict_and_reasons() {
             "crit",
             concat!(
                 "hostname crit\n",
-                "ip multicast-routing\n",
+                "ip wccp 61\n",
                 "interface GigabitEthernet0/0\n",
                 " ip address 192.0.2.3 255.255.255.0\n",
                 " no shutdown\n",
@@ -289,7 +289,7 @@ fn path_scoped_epistemic_verdict_proven_when_only_untraversed_sibling_has_unknow
             "r3",
             concat!(
                 "hostname r3\n",
-                "ip multicast-routing\n",
+                "ip wccp 61\n",
                 "zone-pair security IN-OUT source INSIDE destination OUTSIDE\n",
                 " service-policy type inspect INSPECT_POLICY\n",
                 "interface GigabitEthernet0/0\n",
@@ -383,7 +383,7 @@ fn path_scoped_epistemic_verdict_downgrades_to_conditional_when_traversed_device
                 " bgp bestpath as-path multipath-relax\n",
                 "interface GigabitEthernet0/0\n",
                 " ip address 192.0.2.2 255.255.255.252\n",
-                " service-policy output EDGE_SHAPE\n",
+                " shape average 100000000\n",
                 " no shutdown\n",
                 "interface Loopback0\n",
                 " ip address 203.0.113.1 255.255.255.255\n",

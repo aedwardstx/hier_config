@@ -312,6 +312,7 @@ fn lower_aoscx_root_node(
 }
 
 #[allow(clippy::cognitive_complexity)]
+#[allow(clippy::too_many_lines)]
 fn lower_aoscx_vlan_stanza(
     tree: &Tree,
     node_id: NodeId,
@@ -342,6 +343,7 @@ fn lower_aoscx_vlan_stanza(
     }
 
     let mut all_consumed = true;
+    let mut igmp_snooping_enabled = false;
     for cid in children {
         let Some(child) = tree.get(cid) else {
             continue;
@@ -378,6 +380,9 @@ fn lower_aoscx_vlan_stanza(
                 mlag.domain_id = "vsx-sync".to_string();
             }
             consumed.mark(cid);
+        } else if text == "ip igmp snooping enable" {
+            igmp_snooping_enabled = true;
+            consumed.mark(cid);
         } else if let Some(prefix) = parse_ipv4_cmd(text) {
             // ArubaOS-Switch SVI IP configured inside `vlan <id>`
             let svi_name = format!("vlan {vlan_id}");
@@ -412,6 +417,14 @@ fn lower_aoscx_vlan_stanza(
         } else {
             all_consumed = false;
         }
+    }
+    if igmp_snooping_enabled {
+        model
+            .multicast_mut()
+            .igmp_snooping_vlans
+            .entry(vlan_id)
+            .or_default()
+            .enabled = true;
     }
     if all_consumed {
         consumed.mark(node_id);
@@ -537,6 +550,22 @@ fn lower_aoscx_stp_global_line(text: &str, model: &mut NeutralConfig) -> bool {
                 stp.vlan_priorities
                     .entry(vid)
                     .or_insert(DEFAULT_STP_BRIDGE_PRIORITY);
+            }
+            true
+        }
+        ["spanning-tree", "vlan", vlan_spec, "hello-time", secs_s] => {
+            let Some(vlans) = parse_vlan_list(vlan_spec) else {
+                return false;
+            };
+            let Ok(secs) = secs_s.parse::<u8>() else {
+                return false;
+            };
+            let stp = model
+                .switching_mut()
+                .stp
+                .get_or_insert_with(|| StpConfig::new(StpMode::RapidPvst));
+            for vid in vlans {
+                stp.vlan_hello_times.insert(vid, secs);
             }
             true
         }
@@ -669,6 +698,83 @@ fn lower_aoscx_interface_leaf(
     lower_aoscx_interface_l3_leaf(text, iface_name, iface, refs)
         || lower_aoscx_interface_l2_leaf(text, iface_name, iface, refs)
         || lower_aoscx_interface_stp_leaf(text, iface)
+        || lower_aoscx_interface_services_leaf(text, iface)
+}
+
+fn lower_aoscx_interface_services_leaf(text: &str, iface: &mut NeutralInterface) -> bool {
+    if let Some(ip_s) = text.strip_prefix("ip helper-address ")
+        && let Ok(ip) = ip_s.trim().parse::<IpAddr>()
+    {
+        let helper = hier_config_ir::DhcpHelperAddress {
+            address: ip,
+            source_interface: None,
+            vrf: None,
+        };
+        let helpers = &mut iface.services_mut().dhcp_helpers;
+        if !helpers.contains(&helper) {
+            helpers.push(helper);
+        }
+        return true;
+    }
+    if let Some(mtu_s) = text.strip_prefix("ip mtu ")
+        && mtu_s.trim().parse::<u32>().is_ok()
+    {
+        iface
+            .services_mut()
+            .extra_kv
+            .insert("ip mtu".to_string(), mtu_s.trim().to_string());
+        return true;
+    }
+    if text == "ip pim-sparse enable" {
+        iface.services_mut().pim_sparse_mode = true;
+        return true;
+    }
+    if text == "ip igmp enable" {
+        iface.services_mut().igmp_enabled = true;
+        return true;
+    }
+    if let Some(mac_s) = text.strip_prefix("active-gateway ip mac ") {
+        let mac = mac_s.trim();
+        if !mac.is_empty() {
+            iface.services_mut().active_gateway_mac = Some(mac.to_string());
+            return true;
+        }
+    }
+    if let Some(ip_s) = text.strip_prefix("active-gateway ip ")
+        && let Ok(ip) = ip_s.trim().parse::<Ipv4Addr>()
+    {
+        iface.services_mut().active_gateway_ip = Some(ip);
+        return true;
+    }
+    if text == "loop-protect" {
+        iface.services_mut().loop_protect = true;
+        return true;
+    }
+    if let Some(vlans) = text.strip_prefix("loop-protect vlan ") {
+        let v = vlans.trim();
+        if !v.is_empty() {
+            iface.services_mut().loop_protect_vlans = Some(v.to_string());
+            return true;
+        }
+    }
+    if let Some(trust) = text.strip_prefix("qos trust ") {
+        let m = trust.trim();
+        if !m.is_empty() {
+            iface.services_mut().qos_trust = Some(m.to_string());
+            return true;
+        }
+    }
+    if let Some(rest) = text.strip_prefix("vsx-sync ") {
+        let v = rest.trim();
+        if !v.is_empty() {
+            iface
+                .services_mut()
+                .extra_kv
+                .insert("vsx-sync".to_string(), v.to_string());
+            return true;
+        }
+    }
+    false
 }
 
 fn lower_aoscx_interface_l3_leaf(
@@ -1368,6 +1474,13 @@ fn emit_aoscx_vlans(tree: &mut Tree, model: &NeutralConfig) -> Result<(), Render
         if !vlan.active {
             tree.add_child(node, "shutdown", false, false)?;
         }
+        if model
+            .multicast()
+            .and_then(|m| m.igmp_snooping_vlans.get(&vlan.id))
+            .is_some_and(|s| s.enabled)
+        {
+            tree.add_child(node, "ip igmp snooping enable", false, false)?;
+        }
     }
     Ok(())
 }
@@ -1416,6 +1529,14 @@ fn emit_aoscx_stp_global(tree: &mut Tree, model: &NeutralConfig) -> Result<(), R
                 false,
             )?;
         }
+    }
+    for (&vlan, &secs) in &stp.vlan_hello_times {
+        tree.add_child(
+            tree.root,
+            &format!("spanning-tree vlan {vlan} hello-time {secs}"),
+            false,
+            false,
+        )?;
     }
     Ok(())
 }
@@ -1573,6 +1694,49 @@ fn emit_aoscx_interface_l2(
         })
     {
         tree.add_child(node, &format!("lag {lag_id}"), false, false)?;
+    }
+    emit_aoscx_interface_services(tree, node, iface)
+}
+
+fn emit_aoscx_interface_services(
+    tree: &mut Tree,
+    node: NodeId,
+    iface: &NeutralInterface,
+) -> Result<(), RenderError> {
+    let Some(svc) = iface.services() else {
+        return Ok(());
+    };
+    for helper in &svc.dhcp_helpers {
+        tree.add_child(
+            node,
+            &format!("ip helper-address {}", helper.address),
+            false,
+            false,
+        )?;
+    }
+    if svc.pim_sparse_mode {
+        tree.add_child(node, "ip pim-sparse enable", false, false)?;
+    }
+    if svc.igmp_enabled {
+        tree.add_child(node, "ip igmp enable", false, false)?;
+    }
+    if let Some(ip) = svc.active_gateway_ip {
+        tree.add_child(node, &format!("active-gateway ip {ip}"), false, false)?;
+    }
+    if let Some(mac) = &svc.active_gateway_mac {
+        tree.add_child(node, &format!("active-gateway ip mac {mac}"), false, false)?;
+    }
+    if svc.loop_protect {
+        tree.add_child(node, "loop-protect", false, false)?;
+    }
+    if let Some(vlans) = &svc.loop_protect_vlans {
+        tree.add_child(node, &format!("loop-protect vlan {vlans}"), false, false)?;
+    }
+    if let Some(trust) = &svc.qos_trust {
+        tree.add_child(node, &format!("qos trust {trust}"), false, false)?;
+    }
+    for (k, v) in &svc.extra_kv {
+        tree.add_child(node, &format!("{k} {v}"), false, false)?;
     }
     Ok(())
 }

@@ -222,6 +222,7 @@ fn merge_iface_protocols(
             .or_else(|| base.nac_policy.clone()),
         evpn_esi: overlay.evpn_esi.clone().or_else(|| base.evpn_esi.clone()),
         snmp_trap_link_status: overlay.snmp_trap_link_status.or(base.snmp_trap_link_status),
+        services: overlay.services.clone().or_else(|| base.services.clone()),
     }
 }
 
@@ -283,6 +284,7 @@ fn merge_routing(
         rip_processes: merge_vec(&base.rip_processes, &overlay.rip_processes, policy),
         bfd_profiles: merge_map_replace(&base.bfd_profiles, &overlay.bfd_profiles),
         track_objects: merge_map_replace(&base.track_objects, &overlay.track_objects),
+        multicast: overlay.multicast.clone().or_else(|| base.multicast.clone()),
     }
 }
 

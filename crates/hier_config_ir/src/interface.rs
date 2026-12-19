@@ -226,6 +226,9 @@ pub struct InterfaceProtocols {
     /// Optional per-interface SNMP link-status trap setting (`Some(false)` = `no snmp trap link-status`, #5686).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub snmp_trap_link_status: Option<bool>,
+    /// Optional per-interface L2/L3 services (DHCP helpers, voice VLAN, `PoE`, speed, PIM/IGMP, sFlow, redirects, `QoS`, flow monitors).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub services: Option<Box<crate::schema::InterfaceServicesConfig>>,
 }
 
 impl InterfaceProtocols {
@@ -242,6 +245,7 @@ impl InterfaceProtocols {
             && self.nac_policy.is_none()
             && self.evpn_esi.is_none()
             && self.snmp_trap_link_status.is_none()
+            && self.services.is_none()
     }
 
     /// Shrinks internal collection capacities to fit.
@@ -362,6 +366,21 @@ impl InterfaceConfig {
         self.protocols_mut()
             .mpls
             .get_or_insert_with(|| Box::new(MplsInterfaceConfig::default()))
+    }
+
+    /// Returns this interface's [`crate::schema::InterfaceServicesConfig`], if configured.
+    #[must_use]
+    pub fn services(&self) -> Option<&crate::schema::InterfaceServicesConfig> {
+        self.protocols
+            .as_deref()
+            .and_then(|p| p.services.as_deref())
+    }
+
+    /// Returns a mutable reference to this interface's [`crate::schema::InterfaceServicesConfig`], allocating on demand.
+    pub fn services_mut(&mut self) -> &mut crate::schema::InterfaceServicesConfig {
+        self.protocols_mut()
+            .services
+            .get_or_insert_with(|| Box::new(crate::schema::InterfaceServicesConfig::default()))
     }
 
     // ---- Borrowing getters across cold-boxed sub-structs ----

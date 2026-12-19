@@ -313,6 +313,7 @@ impl PlatformCodec for CiscoIosCodec {
         crate::firewall_codecs::lower_ios_zbfw(canonical_tree, &mut model, consumed);
         lower_ios_cbac_inspection(canonical_tree, &mut model, vendor_ext, consumed);
         lower_ios_crypto_keyring_and_isakmp(canonical_tree, &mut model);
+        lower_ios_qos_class_maps(canonical_tree, &mut model, consumed);
 
         model.structure_references_mut().sort_by(|a, b| {
             a.context
@@ -362,6 +363,7 @@ impl PlatformCodec for CiscoIosCodec {
         emit_static_routes(&mut tree, model)?;
         emit_policy_fwd(&mut tree, model)?;
         emit_ios_cbac_groups(&mut tree, vendor_ext)?;
+        emit_ios_qos_class_maps(&mut tree, model)?;
         crate::firewall_codecs::emit_ios_zbfw(&mut tree, model)?;
         crate::emit_platform_management_and_ext(self.platform(), model, vendor_ext, &mut tree)?;
 
@@ -1171,7 +1173,204 @@ fn lower_interface_l2_and_acl(
     if lower_interface_pbr_leaf(child, iface, refs) {
         return true;
     }
+    if lower_interface_services_leaf(trimmed, iface) {
+        return true;
+    }
     lower_interface_acl(child, iface, refs)
+}
+
+fn lower_interface_services_leaf(trimmed: &str, iface: &mut NeutralInterface) -> bool {
+    if let Some(vlan_s) = trimmed.strip_prefix("switchport voice vlan ")
+        && let Ok(vlan) = vlan_s.trim().parse::<u16>()
+        && (MIN_VLAN_ID..=MAX_VLAN_ID).contains(&vlan)
+    {
+        iface.services_mut().voice_vlan = Some(vlan);
+        return true;
+    }
+    if let Some(ip_s) = trimmed.strip_prefix("ip helper-address ")
+        && let Ok(ip) = ip_s.trim().parse::<IpAddr>()
+    {
+        let helper = hier_config_ir::DhcpHelperAddress {
+            address: ip,
+            source_interface: None,
+            vrf: None,
+        };
+        let helpers = &mut iface.services_mut().dhcp_helpers;
+        if !helpers.contains(&helper) {
+            helpers.push(helper);
+        }
+        return true;
+    }
+    if let Some(mode) = trimmed.strip_prefix("udld port ") {
+        let m = mode.trim();
+        if !m.is_empty() {
+            iface.services_mut().udld_mode = Some(m.to_string());
+            return true;
+        }
+    }
+    if trimmed == "no ip redirects" {
+        iface.services_mut().ip_redirects = Some(false);
+        return true;
+    }
+    if trimmed == "no ipv6 redirects" {
+        iface.services_mut().ipv6_redirects = Some(false);
+        return true;
+    }
+    if let Some(pol) = trimmed.strip_prefix("service-policy input ") {
+        let name = pol.trim();
+        if !name.is_empty() {
+            iface.services_mut().service_policy_in = Some(name.to_string());
+            return true;
+        }
+    }
+    if let Some(pol) = trimmed.strip_prefix("service-policy output ") {
+        let name = pol.trim();
+        if !name.is_empty() {
+            iface.services_mut().service_policy_out = Some(name.to_string());
+            return true;
+        }
+    }
+    if matches!(
+        trimmed,
+        "switchport"
+            | "nmsp attachment suppress"
+            | "negotiation auto"
+            | "trust device cisco-phone"
+            | "auto qos voip cisco-phone"
+    ) {
+        iface.services_mut().extra_flags.insert(trimmed.to_string());
+        return true;
+    }
+    false
+}
+
+fn lower_ios_qos_class_maps(tree: &Tree, model: &mut NeutralConfig, consumed: &mut ConsumedNodes) {
+    for top_id in tree.arena[tree.root].children.iter() {
+        if consumed.is_consumed(top_id) {
+            continue;
+        }
+        let text = tree.arena[top_id].text.trim();
+        let tokens: Vec<&str> = text.split_whitespace().collect();
+        if tokens.len() < 3 || tokens[0] != "class-map" {
+            continue;
+        }
+        let (match_mode, name_idx) = match tokens[1] {
+            "match-any" => (hier_config_ir::QosClassMatchMode::MatchAny, 2),
+            "match-all" => (hier_config_ir::QosClassMatchMode::MatchAll, 2),
+            _ => continue,
+        };
+        let class_name = tokens[name_idx..].join(" ");
+        let mut cm = hier_config_ir::QosClassMap::new(class_name.clone(), match_mode);
+        let mut all_ok = true;
+        for cid in tree.arena[top_id].children.iter() {
+            let cline = tree.arena[cid].text.trim();
+            if let Some(desc) = cline.strip_prefix("description ") {
+                cm.description = Some(desc.to_string());
+                consumed.mark(cid);
+            } else if let Some(dscp_s) = cline
+                .strip_prefix("match dscp ")
+                .or_else(|| cline.strip_prefix("match ip dscp "))
+            {
+                let vals: Option<Vec<u8>> = dscp_s
+                    .split_whitespace()
+                    .map(hier_config_ir::parse_dscp_value)
+                    .collect();
+                if let Some(v) = vals
+                    && !v.is_empty()
+                {
+                    cm.clauses
+                        .push(hier_config_ir::QosClassMatchClause::positive(
+                            hier_config_ir::QosMatchCriterion::Dscp(v),
+                        ));
+                    consumed.mark(cid);
+                } else {
+                    all_ok = false;
+                }
+            } else if let Some(cos_s) = cline.strip_prefix("match cos ") {
+                let vals: Option<Vec<u8>> = cos_s
+                    .split_whitespace()
+                    .map(|t| t.parse::<u8>().ok().filter(|v| *v <= 7))
+                    .collect();
+                if let Some(v) = vals
+                    && !v.is_empty()
+                {
+                    cm.clauses
+                        .push(hier_config_ir::QosClassMatchClause::positive(
+                            hier_config_ir::QosMatchCriterion::Cos(v),
+                        ));
+                    consumed.mark(cid);
+                } else {
+                    all_ok = false;
+                }
+            } else if let Some(acl_s) = cline.strip_prefix("match access-group name ") {
+                let acl = acl_s.trim();
+                if acl.is_empty() {
+                    all_ok = false;
+                } else {
+                    cm.clauses
+                        .push(hier_config_ir::QosClassMatchClause::positive(
+                            hier_config_ir::QosMatchCriterion::Ipv4AccessGroup(acl.to_string()),
+                        ));
+                    consumed.mark(cid);
+                }
+            } else {
+                all_ok = false;
+            }
+        }
+        if all_ok || cm.description.is_some() || !cm.clauses.is_empty() {
+            model
+                .services_mut()
+                .qos_class_maps
+                .insert(class_name.clone(), cm);
+            model
+                .defined_structures_mut()
+                .insert(StructureId::new(StructureKind::QosClassMap, class_name));
+            if all_ok {
+                consumed.mark(top_id);
+            }
+        }
+    }
+}
+
+fn emit_ios_qos_class_maps(tree: &mut Tree, model: &NeutralConfig) -> Result<(), RenderError> {
+    let Some(qos_maps) = model.services.as_deref().map(|s| &s.qos_class_maps) else {
+        return Ok(());
+    };
+    for cm in qos_maps.values() {
+        let mode_str = match cm.match_mode {
+            hier_config_ir::QosClassMatchMode::MatchAll => "match-all",
+            hier_config_ir::QosClassMatchMode::MatchAny => "match-any",
+        };
+        let hdr = tree.add_child(
+            tree.root,
+            &format!("class-map {mode_str} {}", cm.name),
+            true,
+            true,
+        )?;
+        if let Some(desc) = &cm.description {
+            tree.add_child(hdr, &format!("description {desc}"), true, true)?;
+        }
+        for clause in &cm.clauses {
+            match &clause.criterion {
+                hier_config_ir::QosMatchCriterion::Dscp(vals) => {
+                    let s: Vec<String> = vals
+                        .iter()
+                        .map(|v| hier_config_ir::format_dscp_value(*v))
+                        .collect();
+                    tree.add_child(hdr, &format!("match dscp {}", s.join(" ")), true, true)?;
+                }
+                hier_config_ir::QosMatchCriterion::Cos(vals) => {
+                    let s: Vec<String> = vals.iter().map(u8::to_string).collect();
+                    tree.add_child(hdr, &format!("match cos {}", s.join(" ")), true, true)?;
+                }
+                hier_config_ir::QosMatchCriterion::Ipv4AccessGroup(acl) => {
+                    tree.add_child(hdr, &format!("match access-group name {acl}"), true, true)?;
+                }
+                _ => {}
+            }
+        }
+    }
+    Ok(())
 }
 
 fn lower_interface_acl(
@@ -2430,6 +2629,7 @@ fn emit_ios_interface_security_and_state(
     Ok(())
 }
 
+#[allow(clippy::too_many_lines, clippy::cognitive_complexity)]
 fn emit_interface_l2_and_acl(
     tree: &mut Tree,
     iface_id: NodeId,
@@ -2505,6 +2705,47 @@ fn emit_interface_l2_and_acl(
             true,
             true,
         )?;
+    }
+    if let Some(svc) = iface.services() {
+        if let Some(vid) = svc.voice_vlan {
+            tree.add_child(
+                iface_id,
+                &format!("switchport voice vlan {vid}"),
+                true,
+                true,
+            )?;
+        }
+        for helper in &svc.dhcp_helpers {
+            tree.add_child(
+                iface_id,
+                &format!("ip helper-address {}", helper.address),
+                true,
+                true,
+            )?;
+        }
+        if let Some(mode) = &svc.udld_mode {
+            tree.add_child(iface_id, &format!("udld port {mode}"), true, true)?;
+        }
+        if svc.ip_redirects == Some(false) {
+            tree.add_child(iface_id, "no ip redirects", true, true)?;
+        }
+        if svc.ipv6_redirects == Some(false) {
+            tree.add_child(iface_id, "no ipv6 redirects", true, true)?;
+        }
+        if let Some(pol) = &svc.service_policy_in {
+            tree.add_child(iface_id, &format!("service-policy input {pol}"), true, true)?;
+        }
+        if let Some(pol) = &svc.service_policy_out {
+            tree.add_child(
+                iface_id,
+                &format!("service-policy output {pol}"),
+                true,
+                true,
+            )?;
+        }
+        for flag in &svc.extra_flags {
+            tree.add_child(iface_id, flag, true, true)?;
+        }
     }
     if let Some(pbr) = iface.pbr_policy() {
         tree.add_child(iface_id, &format!("ip policy route-map {pbr}"), true, true)?;

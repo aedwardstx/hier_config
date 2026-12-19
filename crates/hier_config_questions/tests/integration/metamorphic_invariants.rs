@@ -342,7 +342,7 @@ fn metamorphic_benign_residuals_preserve_bdd_and_proven_verdict() {
         "ip multicast-routing\n",
         "interface GigabitEthernet0/0\n",
         " ip address 192.0.2.1 255.255.255.252\n",
-        " ip pim sparse-mode\n",
+        " ip nhrp network-id 1\n",
         " no shutdown\n",
         "ip route 203.0.113.0 255.255.255.0 192.0.2.2\n",
     );

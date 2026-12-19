@@ -142,21 +142,19 @@ interface 1/1/1
 
     assert_eq!(model.interfaces["1/1/1"].bundle_id(), Some("lag 10"));
 
-    // Non-forwarding `ip igmp snooping enable` must remain losslessly in residual,
-    // while `vsx-sync`, `multi-chassis`, `lacp rate`, `native ... tag`, and `allowed all`
+    // `ip igmp snooping enable` is modeled in `MulticastConfig::igmp_snooping_vlans`,
+    // and `vsx-sync`, `multi-chassis`, `lacp rate`, `native ... tag`, and `allowed all`
     // must NOT leak into residual.
+    assert!(
+        model
+            .multicast()
+            .and_then(|m| m.igmp_snooping_vlans.get(&10))
+            .is_some_and(|s| s.enabled),
+        "expected VLAN 10 IGMP snooping modeled in MulticastConfig"
+    );
     let residual_lines = tree_lines(&lowered.residual.tree);
     assert!(
-        residual_lines
-            .iter()
-            .any(|l| l.trim() == "ip igmp snooping enable"),
-        "expected ip igmp snooping enable in residual, got: {residual_lines:?}"
-    );
-    assert!(
-        !residual_lines.iter().any(|l| l.contains("vsx-sync")
-            || l.contains("multi-chassis")
-            || l.contains("lacp rate")
-            || l.contains("vlan trunk")),
+        residual_lines.is_empty(),
         "modeled AOS-CX lines leaked into residual: {residual_lines:?}"
     );
 }
@@ -228,31 +226,26 @@ vlan 30
         model.interfaces["Vlan10"].ipv6_addresses(),
         vec!["2001:db8:10::1/64".parse::<Ipv6Prefix>().unwrap()]
     );
-    assert!(
-        !model.interfaces.contains_key("Vlan20"),
-        "DHCPv6-only VLAN should not fabricate an empty SVI"
-    );
+    let v20_svc = model.interfaces["Vlan20"]
+        .services()
+        .expect("Vlan20 IPv6 services");
+    assert!(v20_svc.ipv6_enabled);
+    assert_eq!(v20_svc.ipv6_dhcp_mode.as_deref(), Some("full"));
     assert_eq!(
         model.interfaces["Vlan30"].ipv6_addresses(),
         vec!["2001:db8:30::1/64".parse::<Ipv6Prefix>().unwrap()]
     );
+    assert_eq!(
+        model.interfaces["Vlan30"]
+            .services()
+            .and_then(|s| s.ipv6_dhcp_mode.as_deref()),
+        Some("full")
+    );
 
     let residual_lines = tree_lines(&lowered.residual.tree);
     assert!(
-        !residual_lines.iter().any(|l| l.contains("2001:db8:")),
-        "modeled static IPv6 addresses leaked into residual: {residual_lines:?}"
-    );
-    assert!(
-        residual_lines
-            .iter()
-            .filter(|l| l.trim() == "ipv6 address dhcp full")
-            .count()
-            == 2,
-        "expected both unmodeled DHCPv6 lines preserved in residual, got: {residual_lines:?}"
-    );
-    assert!(
-        residual_lines.iter().any(|l| l.trim() == "ipv6 enable"),
-        "standalone ipv6 enable on DHCPv6-only VLAN must remain in residual: {residual_lines:?}"
+        residual_lines.is_empty(),
+        "modeled ProCurve IPv6 SVI/DHCPv6 lines leaked into residual: {residual_lines:?}"
     );
 }
 
