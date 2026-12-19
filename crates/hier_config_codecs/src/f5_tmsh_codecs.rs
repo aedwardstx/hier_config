@@ -288,10 +288,11 @@ pub fn parse_f5_tmsh_config(input: &str) -> NeutralConfig {
 
     for (self_name, vlan_name) in self_vlan_refs {
         if let Some(iface) = model.interfaces.get_mut(&self_name) {
-            if let Some(&vid) = vlan_name_to_id.get(&vlan_name) {
-                iface.l2_mut().access_vlan = Some(vid);
-                iface.l2_mut().mode = Some(SwitchportMode::Access);
-            } else if let Ok(vid) = vlan_name.parse::<u16>() {
+            if let Some(vid) = vlan_name_to_id
+                .get(&vlan_name)
+                .copied()
+                .or_else(|| vlan_name.parse::<u16>().ok())
+            {
                 iface.l2_mut().access_vlan = Some(vid);
                 iface.l2_mut().mode = Some(SwitchportMode::Access);
             } else if iface.description.is_none() {
@@ -316,33 +317,31 @@ fn apply_f5_bgp_redistribute(
         .position(|&t| t == "route-map")
         .and_then(|pos| rest.get(pos + 1))
         .map(|s| strip_partition(s));
-    match rest.first().copied() {
+    let (flag, slot) = match rest.first().copied() {
         Some("kernel") => {
             *redistribute_kernel = true;
-            proc.redistribute_static = true;
-            if rm.is_some() {
-                proc.redistribute_static_policy = rm;
-            }
+            (
+                &mut proc.redistribute_static,
+                &mut proc.redistribute_static_policy,
+            )
         }
-        Some("connected") => {
-            proc.redistribute_connected = true;
-            if rm.is_some() {
-                proc.redistribute_connected_policy = rm;
-            }
-        }
-        Some("static") => {
-            proc.redistribute_static = true;
-            if rm.is_some() {
-                proc.redistribute_static_policy = rm;
-            }
-        }
-        Some("ospf") => {
-            proc.redistribute_ospf = true;
-            if rm.is_some() {
-                proc.redistribute_ospf_policy = rm;
-            }
-        }
-        _ => {}
+        Some("connected") => (
+            &mut proc.redistribute_connected,
+            &mut proc.redistribute_connected_policy,
+        ),
+        Some("static") => (
+            &mut proc.redistribute_static,
+            &mut proc.redistribute_static_policy,
+        ),
+        Some("ospf") => (
+            &mut proc.redistribute_ospf,
+            &mut proc.redistribute_ospf_policy,
+        ),
+        _ => return,
+    };
+    *flag = true;
+    if rm.is_some() {
+        *slot = rm;
     }
 }
 

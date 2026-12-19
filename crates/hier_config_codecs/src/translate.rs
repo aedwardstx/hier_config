@@ -248,41 +248,34 @@ pub fn translate_device(
     if !same_platform && let Some(src_ext) = vendor_ext.take() {
         let mut target_ext = VendorExtension::for_platform(spec.target_platform);
         for row in src_ext.flatten_entries() {
-            match row.portability {
+            let (bucket, detail) = match row.portability {
                 VendorExtDisposition::MappedEquivalent => {
                     if row.key == "system_jumbomtu"
                         && let Ok(mtu) = row.value.parse::<u32>()
                     {
                         target_ext.data_mut().system_jumbomtu = Some(mtu);
                     }
-                    report.mapped_equivalents.push(TranslationDispositionEntry {
-                        category: row.category,
-                        key: row.key,
-                        value: row.value,
-                        disposition: VendorExtDisposition::MappedEquivalent,
-                        detail: "automatically mapped to target platform equivalent".to_string(),
-                    });
+                    (
+                        &mut report.mapped_equivalents,
+                        "automatically mapped to target platform equivalent",
+                    )
                 }
-                VendorExtDisposition::SafeTargetDefaultDrop => {
-                    report.safe_drops.push(TranslationDispositionEntry {
-                        category: row.category,
-                        key: row.key,
-                        value: row.value,
-                        disposition: VendorExtDisposition::SafeTargetDefaultDrop,
-                        detail: "source platform toggle safely dropped on target".to_string(),
-                    });
-                }
-                VendorExtDisposition::ManualHardwareReview => {
-                    report.manual_reviews.push(TranslationDispositionEntry {
-                        category: row.category,
-                        key: row.key,
-                        value: row.value,
-                        disposition: VendorExtDisposition::ManualHardwareReview,
-                        detail: "hardware/daemon/script directive requires manual review on target"
-                            .to_string(),
-                    });
-                }
-            }
+                VendorExtDisposition::SafeTargetDefaultDrop => (
+                    &mut report.safe_drops,
+                    "source platform toggle safely dropped on target",
+                ),
+                VendorExtDisposition::ManualHardwareReview => (
+                    &mut report.manual_reviews,
+                    "hardware/daemon/script directive requires manual review on target",
+                ),
+            };
+            bucket.push(TranslationDispositionEntry {
+                category: row.category,
+                key: row.key,
+                value: row.value,
+                disposition: row.portability,
+                detail: detail.to_string(),
+            });
         }
         if !target_ext.data().is_empty() {
             vendor_ext = Some(Box::new(target_ext));
@@ -411,11 +404,37 @@ fn map_name(name: &str, map: &BTreeMap<String, String>) -> String {
     map.get(name).cloned().unwrap_or_else(|| name.to_string())
 }
 
+fn map_in_place(val: &mut String, map: &BTreeMap<String, String>) {
+    if let Some(new_val) = map.get(val.as_str()) {
+        val.clone_from(new_val);
+    }
+}
+
 fn map_opt_name(opt: &mut Option<String>, map: &BTreeMap<String, String>) {
-    if let Some(val) = opt.as_mut()
-        && let Some(new_val) = map.get(val.as_str())
-    {
-        *val = new_val.clone();
+    if let Some(val) = opt.as_mut() {
+        map_in_place(val, map);
+    }
+}
+
+fn rewrite_structures(
+    model: &mut NeutralConfig,
+    kind: StructureKind,
+    map: &BTreeMap<String, String>,
+) {
+    if let Some(old_defs) = model.defined_structures.take() {
+        for mut id in *old_defs {
+            if id.kind == kind {
+                map_in_place(&mut id.name, map);
+            }
+            model.defined_structures_mut().insert(id);
+        }
+    }
+    if let Some(refs) = model.structure_references.as_deref_mut() {
+        for sref in refs {
+            if sref.target.kind == kind {
+                map_in_place(&mut sref.target.name, map);
+            }
+        }
     }
 }
 
@@ -437,11 +456,7 @@ fn rewrite_interfaces(model: &mut NeutralConfig, map: &BTreeMap<String, String>)
             StaticRouteNextHop::Interface { interface: iface }
             | StaticRouteNextHop::InterfaceAndIp {
                 interface: iface, ..
-            } => {
-                if let Some(new_name) = map.get(iface.as_str()) {
-                    *iface = new_name.clone();
-                }
-            }
+            } => map_in_place(iface, map),
             _ => {}
         }
     }
@@ -459,25 +474,7 @@ fn rewrite_interfaces(model: &mut NeutralConfig, map: &BTreeMap<String, String>)
         }
     }
 
-    if let Some(old_defs) = model.defined_structures.take() {
-        for mut id in *old_defs {
-            if id.kind == StructureKind::Interface
-                && let Some(new_name) = map.get(id.name.as_str())
-            {
-                id.name.clone_from(new_name);
-            }
-            model.defined_structures_mut().insert(id);
-        }
-    }
-    if let Some(refs) = model.structure_references.as_deref_mut() {
-        for sref in refs {
-            if sref.target.kind == StructureKind::Interface
-                && let Some(new_name) = map.get(sref.target.name.as_str())
-            {
-                sref.target.name = new_name.clone();
-            }
-        }
-    }
+    rewrite_structures(model, StructureKind::Interface, map);
 
     if let Some(mgmt_arc) = model.management.as_mut() {
         let mgmt = Arc::make_mut(mgmt_arc);
@@ -518,39 +515,15 @@ fn rewrite_vrfs(model: &mut NeutralConfig, map: &BTreeMap<String, String>) {
         }
     }
     for route in &mut model.routing.static_routes {
-        if let Some(new_v) = map.get(route.vrf.as_str()) {
-            route.vrf = new_v.clone();
-        }
+        map_in_place(&mut route.vrf, map);
     }
     for bgp in &mut model.routing.bgp_processes {
-        if let Some(new_v) = map.get(bgp.vrf.as_str()) {
-            bgp.vrf = new_v.clone();
-        }
+        map_in_place(&mut bgp.vrf, map);
     }
     for ospf in &mut model.routing.ospf_processes {
-        if let Some(new_v) = map.get(ospf.vrf.as_str()) {
-            ospf.vrf = new_v.clone();
-        }
+        map_in_place(&mut ospf.vrf, map);
     }
-    if let Some(old_defs) = model.defined_structures.take() {
-        for mut id in *old_defs {
-            if id.kind == StructureKind::Vrf
-                && let Some(new_name) = map.get(id.name.as_str())
-            {
-                id.name.clone_from(new_name);
-            }
-            model.defined_structures_mut().insert(id);
-        }
-    }
-    if let Some(refs) = model.structure_references.as_deref_mut() {
-        for sref in refs {
-            if sref.target.kind == StructureKind::Vrf
-                && let Some(new_name) = map.get(sref.target.name.as_str())
-            {
-                sref.target.name = new_name.clone();
-            }
-        }
-    }
+    rewrite_structures(model, StructureKind::Vrf, map);
 
     if let Some(mgmt_arc) = model.management.as_mut() {
         let mgmt = Arc::make_mut(mgmt_arc);

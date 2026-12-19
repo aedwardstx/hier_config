@@ -4,7 +4,7 @@
 use fearless_simd::prelude::*;
 use fearless_simd::{Level, Simd, dispatch, u8x16, u8x32, u32x4};
 
-use crate::simd_level;
+use crate::{define_simd_pair, simd_level};
 
 /// Scalar tail for [`is_already_normalized_kernel`].
 #[inline]
@@ -28,43 +28,28 @@ fn is_already_normalized_tail(tail: &[u8], mut prev_space: bool) -> bool {
 #[inline]
 fn is_already_normalized_kernel<S: Simd>(simd: S, bytes: &[u8]) -> bool {
     let mut prev_space = false;
-
-    let min_ascii_32 = u8x32::splat(simd, 0x20);
-    let max_ascii_32 = u8x32::splat(simd, 0x80);
-    let space_32 = u8x32::splat(simd, b' ');
-
-    let (chunks32, rem32) = bytes.as_chunks::<32>();
-    for &chunk in chunks32 {
-        let v = u8x32::simd_from(simd, chunk);
-        let invalid = v.simd_lt(min_ascii_32) | v.simd_ge(max_ascii_32);
-        if invalid.any_true() {
-            return false;
-        }
-        let sp_mask = v.simd_eq(space_32).to_bitmask();
-        if (prev_space && (sp_mask & 1) != 0) || (sp_mask & (sp_mask >> 1)) != 0 {
-            return false;
-        }
-        prev_space = (sp_mask & (1u64 << 31)) != 0;
+    macro_rules! check_chunks {
+        ($rem:expr, $vec:ident, $width:literal) => {{
+            let min_ascii = $vec::splat(simd, 0x20);
+            let max_ascii = $vec::splat(simd, 0x80);
+            let space = $vec::splat(simd, b' ');
+            let (chunks, rem) = $rem.as_chunks::<$width>();
+            for &chunk in chunks {
+                let v = $vec::simd_from(simd, chunk);
+                if (v.simd_lt(min_ascii) | v.simd_ge(max_ascii)).any_true() {
+                    return false;
+                }
+                let sp_mask = v.simd_eq(space).to_bitmask();
+                if (prev_space && (sp_mask & 1) != 0) || (sp_mask & (sp_mask >> 1)) != 0 {
+                    return false;
+                }
+                prev_space = (sp_mask & (1u64 << ($width - 1))) != 0;
+            }
+            rem
+        }};
     }
-
-    let min_ascii_16 = u8x16::splat(simd, 0x20);
-    let max_ascii_16 = u8x16::splat(simd, 0x80);
-    let space_16 = u8x16::splat(simd, b' ');
-
-    let (chunks16, rem16) = rem32.as_chunks::<16>();
-    for &chunk in chunks16 {
-        let v = u8x16::simd_from(simd, chunk);
-        let invalid = v.simd_lt(min_ascii_16) | v.simd_ge(max_ascii_16);
-        if invalid.any_true() {
-            return false;
-        }
-        let sp_mask = v.simd_eq(space_16).to_bitmask();
-        if (prev_space && (sp_mask & 1) != 0) || (sp_mask & (sp_mask >> 1)) != 0 {
-            return false;
-        }
-        prev_space = (sp_mask & (1u64 << 15)) != 0;
-    }
-
+    let rem32 = check_chunks!(bytes, u8x32, 32);
+    let rem16 = check_chunks!(rem32, u8x16, 16);
     is_already_normalized_tail(rem16, prev_space)
 }
 
@@ -180,33 +165,25 @@ pub fn quote_parity_is_odd_with_level(level: Level, bytes: &[u8]) -> bool {
 
 #[inline]
 fn find_line_boundary_candidate_kernel<S: Simd>(simd: S, bytes: &[u8]) -> Option<usize> {
-    let max_ctrl_32 = u8x32::splat(simd, 0x1E);
-    let non_ascii_32 = u8x32::splat(simd, 0x80);
-    let (chunks32, rem32) = bytes.as_chunks::<32>();
     let mut base = 0usize;
-    for &chunk in chunks32 {
-        let v = u8x32::simd_from(simd, chunk);
-        let cand = v.simd_le(max_ctrl_32) | v.simd_ge(non_ascii_32);
-        let mask = cand.to_bitmask();
-        if mask != 0 {
-            return Some(base + mask.trailing_zeros() as usize);
-        }
-        base += 32;
+    macro_rules! scan_chunks {
+        ($rem:expr, $vec:ident, $width:literal) => {{
+            let max_ctrl = $vec::splat(simd, 0x1E);
+            let non_ascii = $vec::splat(simd, 0x80);
+            let (chunks, rem) = $rem.as_chunks::<$width>();
+            for &chunk in chunks {
+                let v = $vec::simd_from(simd, chunk);
+                let mask = (v.simd_le(max_ctrl) | v.simd_ge(non_ascii)).to_bitmask();
+                if mask != 0 {
+                    return Some(base + mask.trailing_zeros() as usize);
+                }
+                base += $width;
+            }
+            rem
+        }};
     }
-
-    let max_ctrl_16 = u8x16::splat(simd, 0x1E);
-    let non_ascii_16 = u8x16::splat(simd, 0x80);
-    let (chunks16, rem16) = rem32.as_chunks::<16>();
-    for &chunk in chunks16 {
-        let v = u8x16::simd_from(simd, chunk);
-        let cand = v.simd_le(max_ctrl_16) | v.simd_ge(non_ascii_16);
-        let mask = cand.to_bitmask();
-        if mask != 0 {
-            return Some(base + mask.trailing_zeros() as usize);
-        }
-        base += 16;
-    }
-
+    let rem32 = scan_chunks!(bytes, u8x32, 32);
+    let rem16 = scan_chunks!(rem32, u8x16, 16);
     for (offset, &b) in rem16.iter().enumerate() {
         if b <= 0x1E || b >= 0x80 {
             return Some(base + offset);
@@ -215,21 +192,15 @@ fn find_line_boundary_candidate_kernel<S: Simd>(simd: S, bytes: &[u8]) -> Option
     None
 }
 
-/// Returns the byte offset of the first byte in `bytes` that could begin a Python
-/// `str.splitlines()` boundary (`b <= 0x1E || b >= 0x80`) using the specified SIMD [`Level`].
-///
-/// Pure printable ASCII slices (`0x1F..0x80`) are skipped 32 bytes per iteration without
-/// UTF-8 decoding.
-#[inline]
-pub fn find_line_boundary_candidate_with_level(level: Level, bytes: &[u8]) -> Option<usize> {
-    dispatch!(level, simd => find_line_boundary_candidate_kernel(simd, bytes))
-}
-
-/// Returns the byte offset of the first byte in `bytes` that could begin a Python
-/// `str.splitlines()` boundary (`b <= 0x1E || b >= 0x80`) using runtime-dispatched SIMD.
-#[inline]
-pub fn find_line_boundary_candidate_simd(bytes: &[u8]) -> Option<usize> {
-    find_line_boundary_candidate_with_level(simd_level(), bytes)
+define_simd_pair! {
+    /// Returns the byte offset of the first byte in `bytes` that could begin a Python
+    /// `str.splitlines()` boundary (`b <= 0x1E || b >= 0x80`).
+    ///
+    /// Pure printable ASCII slices (`0x1F..0x80`) are skipped 32 bytes per iteration without
+    /// UTF-8 decoding.
+    pub fn find_line_boundary_candidate_simd / find_line_boundary_candidate_with_level(
+        bytes: &[u8],
+    ) -> Option<usize> => find_line_boundary_candidate_kernel(bytes);
 }
 
 #[inline]
@@ -237,39 +208,29 @@ fn count_lf_lines_ascii_fast_kernel<S: Simd>(simd: S, bytes: &[u8]) -> Option<us
     if bytes.is_empty() {
         return Some(0);
     }
-    let max_ctrl_32 = u8x32::splat(simd, 0x1E);
-    let non_ascii_32 = u8x32::splat(simd, 0x80);
-    let lf_32 = u8x32::splat(simd, b'\n');
-    let tab_32 = u8x32::splat(simd, b'\t');
-
     let mut lf_count = 0usize;
-    let (chunks32, rem32) = bytes.as_chunks::<32>();
-    for &chunk in chunks32 {
-        let v = u8x32::simd_from(simd, chunk);
-        let is_lf = v.simd_eq(lf_32);
-        let exotic =
-            (v.simd_le(max_ctrl_32) & !is_lf & !v.simd_eq(tab_32)) | v.simd_ge(non_ascii_32);
-        if exotic.any_true() {
-            return None;
-        }
-        lf_count += is_lf.to_bitmask().count_ones() as usize;
+    macro_rules! count_chunks {
+        ($rem:expr, $vec:ident, $width:literal) => {{
+            let max_ctrl = $vec::splat(simd, 0x1E);
+            let non_ascii = $vec::splat(simd, 0x80);
+            let lf = $vec::splat(simd, b'\n');
+            let tab = $vec::splat(simd, b'\t');
+            let (chunks, rem) = $rem.as_chunks::<$width>();
+            for &chunk in chunks {
+                let v = $vec::simd_from(simd, chunk);
+                let is_lf = v.simd_eq(lf);
+                let exotic =
+                    (v.simd_le(max_ctrl) & !is_lf & !v.simd_eq(tab)) | v.simd_ge(non_ascii);
+                if exotic.any_true() {
+                    return None;
+                }
+                lf_count += is_lf.to_bitmask().count_ones() as usize;
+            }
+            rem
+        }};
     }
-
-    let max_ctrl_16 = u8x16::splat(simd, 0x1E);
-    let non_ascii_16 = u8x16::splat(simd, 0x80);
-    let lf_16 = u8x16::splat(simd, b'\n');
-    let tab_16 = u8x16::splat(simd, b'\t');
-    let (chunks16, rem16) = rem32.as_chunks::<16>();
-    for &chunk in chunks16 {
-        let v = u8x16::simd_from(simd, chunk);
-        let is_lf = v.simd_eq(lf_16);
-        let exotic =
-            (v.simd_le(max_ctrl_16) & !is_lf & !v.simd_eq(tab_16)) | v.simd_ge(non_ascii_16);
-        if exotic.any_true() {
-            return None;
-        }
-        lf_count += is_lf.to_bitmask().count_ones() as usize;
-    }
+    let rem32 = count_chunks!(bytes, u8x32, 32);
+    let rem16 = count_chunks!(rem32, u8x16, 16);
 
     for &b in rem16 {
         if b == b'\n' {
@@ -283,19 +244,13 @@ fn count_lf_lines_ascii_fast_kernel<S: Simd>(simd: S, bytes: &[u8]) -> Option<us
     Some(lf_count + trailing_non_lf)
 }
 
-/// Counts lines in `bytes` matching Python's `str.splitlines()` when `bytes` is pure
-/// ASCII with `\n`-only line endings (allowing `\t`), returning `None` if any `\r`,
-/// exotic control byte, or non-ASCII UTF-8 byte is encountered.
-#[inline]
-pub fn count_lf_lines_ascii_fast_with_level(level: Level, bytes: &[u8]) -> Option<usize> {
-    dispatch!(level, simd => count_lf_lines_ascii_fast_kernel(simd, bytes))
-}
-
-/// Counts lines in `bytes` using runtime-dispatched 32-byte SIMD fast path, returning
-/// `None` if a scalar `splitlines()` fallback is needed.
-#[inline]
-pub fn count_lf_lines_ascii_fast_simd(bytes: &[u8]) -> Option<usize> {
-    count_lf_lines_ascii_fast_with_level(simd_level(), bytes)
+define_simd_pair! {
+    /// Counts lines in `bytes` matching Python's `str.splitlines()` when `bytes` is pure
+    /// ASCII with `\n`-only line endings (allowing `\t`), returning `None` if any `\r`,
+    /// exotic control byte, or non-ASCII UTF-8 byte is encountered.
+    pub fn count_lf_lines_ascii_fast_simd / count_lf_lines_ascii_fast_with_level(
+        bytes: &[u8],
+    ) -> Option<usize> => count_lf_lines_ascii_fast_kernel(bytes);
 }
 
 #[inline]
@@ -330,21 +285,13 @@ fn leading_ascii_spaces_kernel<S: Simd>(simd: S, bytes: &[u8]) -> Option<usize> 
     Some(bytes.len())
 }
 
-/// Counts leading ASCII space (`b' '`) bytes using the specified SIMD [`Level`].
-///
-/// Returns `None` if the first non-space byte is a control character (`<= 0x20`, e.g. `\t`)
-/// or non-ASCII UTF-8 byte (`>= 0x80`), signaling the caller to fall back to Unicode-aware
-/// `trim_start()`.
-#[inline]
-pub fn leading_ascii_spaces_with_level(level: Level, bytes: &[u8]) -> Option<usize> {
-    dispatch!(level, simd => leading_ascii_spaces_kernel(simd, bytes))
-}
-
-/// Counts leading ASCII space (`b' '`) bytes using runtime-dispatched SIMD, returning
-/// `None` when Unicode/tab fallback is required.
-#[inline]
-pub fn leading_ascii_spaces_simd(bytes: &[u8]) -> Option<usize> {
-    leading_ascii_spaces_with_level(simd_level(), bytes)
+define_simd_pair! {
+    /// Counts leading ASCII space (`b' '`) bytes, returning `None` if the first non-space byte
+    /// is a control character (`<= 0x20`, e.g. `\t`) or non-ASCII UTF-8 byte (`>= 0x80`),
+    /// signaling the caller to fall back to Unicode-aware `trim_start()`.
+    pub fn leading_ascii_spaces_simd / leading_ascii_spaces_with_level(
+        bytes: &[u8],
+    ) -> Option<usize> => leading_ascii_spaces_kernel(bytes);
 }
 
 #[inline]
@@ -403,21 +350,14 @@ fn parse_ipv4_kernel<S: Simd>(simd: S, bytes: &[u8]) -> Option<u32> {
     Some((o0 << 24) | (o1 << 16) | (o2 << 8) | o3)
 }
 
-/// Parses an IPv4 dotted-quad ASCII string into big-endian `u32` bits using `u8x16` SIMD
-/// validation and dot-mask extraction at an explicit [`Level`].
-///
-/// Matches `std::net::Ipv4Addr::from_str` semantics strictly (rejects leading zeros,
-/// values `> 255`, and non-ASCII bytes).
-#[inline]
-pub fn parse_ipv4_with_level(level: Level, bytes: &[u8]) -> Option<u32> {
-    dispatch!(level, simd => parse_ipv4_kernel(simd, bytes))
-}
-
-/// Parses an IPv4 dotted-quad ASCII string into big-endian `u32` bits using
-/// runtime-dispatched `u8x16` SIMD.
-#[inline]
-pub fn parse_ipv4_simd(bytes: &[u8]) -> Option<u32> {
-    parse_ipv4_with_level(simd_level(), bytes)
+define_simd_pair! {
+    /// Parses an IPv4 dotted-quad ASCII string into big-endian `u32` bits using `u8x16` SIMD
+    /// validation and dot-mask extraction.
+    ///
+    /// Matches `std::net::Ipv4Addr::from_str` semantics strictly (rejects leading zeros,
+    /// values `> 255`, and non-ASCII bytes).
+    pub fn parse_ipv4_simd / parse_ipv4_with_level(bytes: &[u8]) -> Option<u32>
+        => parse_ipv4_kernel(bytes);
 }
 
 #[inline]
@@ -473,18 +413,13 @@ fn tokenize_ascii_words_kernel<S: Simd>(simd: S, bytes: &[u8], out: &mut Vec<(us
     }
 }
 
-/// Appends `(start, end)` byte ranges of ASCII space/tab-separated words in `bytes`
-/// into `out` using 32-byte `u8x32` transition-bitmask SIMD at an explicit [`Level`].
-#[inline]
-pub fn tokenize_ascii_words_with_level(level: Level, bytes: &[u8], out: &mut Vec<(usize, usize)>) {
-    dispatch!(level, simd => tokenize_ascii_words_kernel(simd, bytes, out));
-}
-
-/// Appends `(start, end)` byte ranges of ASCII space/tab-separated words in `bytes`
-/// into `out` using runtime-dispatched 32-byte `u8x32` SIMD.
-#[inline]
-pub fn tokenize_ascii_words_simd(bytes: &[u8], out: &mut Vec<(usize, usize)>) {
-    tokenize_ascii_words_with_level(simd_level(), bytes, out);
+define_simd_pair! {
+    /// Appends `(start, end)` byte ranges of ASCII space/tab-separated words in `bytes`
+    /// into `out` using 32-byte `u8x32` transition-bitmask SIMD.
+    pub fn tokenize_ascii_words_simd / tokenize_ascii_words_with_level(
+        bytes: &[u8],
+        out: &mut Vec<(usize, usize)>,
+    ) => tokenize_ascii_words_kernel(bytes, out);
 }
 
 #[inline]
@@ -532,18 +467,13 @@ fn format_ipv4_u32_kernel<S: Simd>(simd: S, ip_bits: u32, buf: &mut [u8; 15]) ->
     pos
 }
 
-/// Formats a big-endian IPv4 `u32` address into `buf` using 4-octet `u32x4` SIMD
-/// reciprocal division at an explicit [`Level`], returning the written ASCII byte length.
-#[inline]
-pub fn format_ipv4_u32_with_level(level: Level, ip_bits: u32, buf: &mut [u8; 15]) -> usize {
-    dispatch!(level, simd => format_ipv4_u32_kernel(simd, ip_bits, buf))
-}
-
-/// Formats a big-endian IPv4 `u32` address into `buf` using runtime-dispatched `u32x4` SIMD,
-/// returning the written ASCII byte length.
-#[inline]
-pub fn format_ipv4_u32_simd(ip_bits: u32, buf: &mut [u8; 15]) -> usize {
-    format_ipv4_u32_with_level(simd_level(), ip_bits, buf)
+define_simd_pair! {
+    /// Formats a big-endian IPv4 `u32` address into `buf` using 4-octet `u32x4` SIMD
+    /// reciprocal division, returning the written ASCII byte length.
+    pub fn format_ipv4_u32_simd / format_ipv4_u32_with_level(
+        ip_bits: u32,
+        buf: &mut [u8; 15],
+    ) -> usize => format_ipv4_u32_kernel(ip_bits, buf);
 }
 
 /// Returns `true` iff `bytes` contains an odd number of unescaped double quotes

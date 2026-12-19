@@ -101,11 +101,9 @@ impl PlatformCodec for VyosCodec {
         let mut tree = Tree::for_platform(Platform::Vyos);
 
         if let Some(hostname) = &model.system.hostname {
-            tree.add_child(
-                tree.root,
+            add_root_line(
+                &mut tree,
                 &format!("set system host-name {}", format_vyos_token(hostname)),
-                false,
-                false,
             )?;
         }
 
@@ -113,10 +111,24 @@ impl PlatformCodec for VyosCodec {
         emit_interfaces(&mut tree, &model.interfaces)?;
         emit_static_routes(&mut tree, &model.routing.static_routes)?;
         if let Some(acls) = model.ipv4_acls() {
-            emit_ipv4_firewalls(&mut tree, acls)?;
+            for acl in acls.values() {
+                emit_firewall_rules(
+                    &mut tree,
+                    "name",
+                    &acl.name,
+                    acl.lines.iter().map(firewall_rule_ref!()),
+                )?;
+            }
         }
         if let Some(acls) = model.ipv6_acls() {
-            emit_ipv6_firewalls(&mut tree, acls)?;
+            for acl in acls.values() {
+                emit_firewall_rules(
+                    &mut tree,
+                    "ipv6-name",
+                    &acl.name,
+                    acl.lines.iter().map(firewall_rule_ref!()),
+                )?;
+            }
         }
         crate::emit_platform_management_and_ext(self.platform(), model, vendor_ext, &mut tree)?;
 
@@ -435,43 +447,26 @@ fn lower_static_route_tokens(
         _ => return false,
     };
 
-    let (next_hop, ad) = match tail {
+    let (nh_tokens, ad) = match tail {
+        [head @ .., "distance", ad_str] => {
+            let Ok(ad) = ad_str.parse::<u8>() else {
+                return false;
+            };
+            (head, Some(ad))
+        }
+        _ => (tail, None),
+    };
+    let next_hop = match nh_tokens {
         ["next-hop", ip_str] => {
             let Ok(address) = ip_str.parse::<IpAddr>() else {
                 return false;
             };
-            (StaticRouteNextHop::Ip { address }, None)
+            StaticRouteNextHop::Ip { address }
         }
-        ["next-hop", ip_str, "distance", ad_str] => {
-            let (Ok(address), Ok(ad)) = (ip_str.parse::<IpAddr>(), ad_str.parse::<u8>()) else {
-                return false;
-            };
-            (StaticRouteNextHop::Ip { address }, Some(ad))
-        }
-        ["interface", iface] => (
-            StaticRouteNextHop::Interface {
-                interface: (*iface).to_string(),
-            },
-            None,
-        ),
-        ["interface", iface, "distance", ad_str] => {
-            let Ok(ad) = ad_str.parse::<u8>() else {
-                return false;
-            };
-            (
-                StaticRouteNextHop::Interface {
-                    interface: (*iface).to_string(),
-                },
-                Some(ad),
-            )
-        }
-        ["blackhole"] => (StaticRouteNextHop::Discard, None),
-        ["blackhole", "distance", ad_str] => {
-            let Ok(ad) = ad_str.parse::<u8>() else {
-                return false;
-            };
-            (StaticRouteNextHop::Discard, Some(ad))
-        }
+        ["interface", iface] => StaticRouteNextHop::Interface {
+            interface: (*iface).to_string(),
+        },
+        ["blackhole"] => StaticRouteNextHop::Discard,
         _ => return false,
     };
 
@@ -501,75 +496,40 @@ fn lower_firewall_rule_tokens(
         return false;
     };
     if is_v6 {
-        let rule = state
-            .v6_firewalls
-            .entry(acl_name.to_string())
-            .or_default()
-            .entry(seq)
-            .or_default();
-        if apply_v6_rule_tokens(rule, rest) {
-            rule.node_ids.push(node_id);
-        }
+        insert_firewall_rule(&mut state.v6_firewalls, acl_name, seq, rest, node_id);
     } else {
-        let rule = state
-            .v4_firewalls
-            .entry(acl_name.to_string())
-            .or_default()
-            .entry(seq)
-            .or_default();
-        if apply_v4_rule_tokens(rule, rest) {
-            rule.node_ids.push(node_id);
-        }
+        insert_firewall_rule(&mut state.v4_firewalls, acl_name, seq, rest, node_id);
     }
     false
 }
 
-fn apply_v4_rule_tokens(rule: &mut RuleBuilder<Ipv4Prefix>, rest: &[&str]) -> bool {
-    match rest {
-        ["source", "address", cidr] => {
-            if let Ok(p) = cidr.parse::<Ipv4Prefix>() {
-                rule.src_prefix = Some(p);
-                true
-            } else {
-                false
-            }
-        }
-        ["destination", "address", cidr] => {
-            if let Ok(p) = cidr.parse::<Ipv4Prefix>() {
-                rule.dst_prefix = Some(p);
-                true
-            } else {
-                false
-            }
-        }
-        other => apply_common_rule_tokens(rule, other),
+fn insert_firewall_rule<P: std::str::FromStr>(
+    map: &mut BTreeMap<String, BTreeMap<u32, RuleBuilder<P>>>,
+    acl_name: &str,
+    seq: u32,
+    rest: &[&str],
+    node_id: NodeId,
+) {
+    let rule = map
+        .entry(acl_name.to_string())
+        .or_default()
+        .entry(seq)
+        .or_default();
+    if apply_rule_tokens(rule, rest) {
+        rule.node_ids.push(node_id);
     }
 }
 
-fn apply_v6_rule_tokens(rule: &mut RuleBuilder<Ipv6Prefix>, rest: &[&str]) -> bool {
+fn apply_rule_tokens<P: std::str::FromStr>(rule: &mut RuleBuilder<P>, rest: &[&str]) -> bool {
     match rest {
-        ["source", "address", cidr] => {
-            if let Ok(p) = cidr.parse::<Ipv6Prefix>() {
-                rule.src_prefix = Some(p);
-                true
-            } else {
-                false
-            }
-        }
-        ["destination", "address", cidr] => {
-            if let Ok(p) = cidr.parse::<Ipv6Prefix>() {
-                rule.dst_prefix = Some(p);
-                true
-            } else {
-                false
-            }
-        }
-        other => apply_common_rule_tokens(rule, other),
-    }
-}
-
-fn apply_common_rule_tokens<P>(rule: &mut RuleBuilder<P>, rest: &[&str]) -> bool {
-    match rest {
+        ["source", "address", cidr] => cidr.parse::<P>().is_ok_and(|p| {
+            rule.src_prefix = Some(p);
+            true
+        }),
+        ["destination", "address", cidr] => cidr.parse::<P>().is_ok_and(|p| {
+            rule.dst_prefix = Some(p);
+            true
+        }),
         ["action", "accept"] => {
             rule.action = Some(AclAction::Permit);
             true
@@ -582,30 +542,18 @@ fn apply_common_rule_tokens<P>(rule: &mut RuleBuilder<P>, rest: &[&str]) -> bool
             rule.protocol = IpProtocol::Any;
             true
         }
-        ["protocol", proto_str] => {
-            if let Ok(proto) = proto_str.parse::<IpProtocol>() {
-                rule.protocol = proto;
-                true
-            } else {
-                false
-            }
-        }
-        ["source", "port", port_str] => {
-            if let Some(range) = parse_vyos_port_range(port_str) {
-                rule.src_ports.push(range);
-                true
-            } else {
-                false
-            }
-        }
-        ["destination", "port", port_str] => {
-            if let Some(range) = parse_vyos_port_range(port_str) {
-                rule.dst_ports.push(range);
-                true
-            } else {
-                false
-            }
-        }
+        ["protocol", proto_str] => proto_str.parse::<IpProtocol>().is_ok_and(|proto| {
+            rule.protocol = proto;
+            true
+        }),
+        ["source", "port", port_str] => parse_vyos_port_range(port_str).is_some_and(|range| {
+            rule.src_ports.push(range);
+            true
+        }),
+        ["destination", "port", port_str] => parse_vyos_port_range(port_str).is_some_and(|range| {
+            rule.dst_ports.push(range);
+            true
+        }),
         ["log", "enable"] => {
             rule.log = true;
             true
@@ -661,6 +609,60 @@ fn finalize_vyos_static_routes(
     }
 }
 
+fn finalize_firewalls<P, L>(
+    firewalls: BTreeMap<String, BTreeMap<u32, RuleBuilder<P>>>,
+    kind: StructureKind,
+    model: &mut NeutralConfig,
+    consumed: &mut ConsumedNodes,
+    build_line: impl Fn(u32, AclAction, RuleBuilder<P>) -> L,
+    mut insert_acl: impl FnMut(&mut NeutralConfig, String, Vec<L>),
+) {
+    for (name, rules) in firewalls {
+        let mut lines = Vec::new();
+        for (seq, rb) in rules {
+            if let Some(action) = rb.action {
+                for &id in &rb.node_ids {
+                    consumed.mark(id);
+                    consumed.record_definition(StructureId::new(kind, &name), id);
+                }
+                lines.push(build_line(seq, action, rb));
+            }
+        }
+        if !lines.is_empty() {
+            model
+                .defined_structures_mut()
+                .insert(StructureId::new(kind, &name));
+            insert_acl(model, name, lines);
+        }
+    }
+}
+
+macro_rules! build_acl_line {
+    ($ty:ident, $seq:expr, $action:expr, $rb:expr) => {
+        $ty {
+            name: None,
+            sequence: Some($seq),
+            action: $action,
+            protocol: $rb.protocol,
+            src_prefix: $rb.src_prefix,
+            dst_prefix: $rb.dst_prefix,
+            src_ports: $rb.src_ports,
+            dst_ports: $rb.dst_ports,
+            tcp_flags: None,
+            icmp_type: None,
+            icmp_code: None,
+            log: $rb.log,
+            src_object_group: None,
+            dst_object_group: None,
+            service_object_group: None,
+            dscps: Vec::new(),
+            ttl: None,
+            tracked: false,
+            interface_match: None,
+        }
+    };
+}
+
 fn finalize_vyos_state(
     mut state: VyosLowerState,
     model: &mut NeutralConfig,
@@ -668,107 +670,51 @@ fn finalize_vyos_state(
 ) {
     finalize_vyos_static_routes(state.route_order, &mut state.routes, model, consumed);
 
-    for (name, rules) in state.v4_firewalls {
-        let mut lines = Vec::new();
-        for (seq, rb) in rules {
-            if let Some(action) = rb.action {
-                for id in rb.node_ids {
-                    consumed.mark(id);
-                    consumed.record_definition(StructureId::new(StructureKind::Ipv4Acl, &name), id);
-                }
-                lines.push(AclLine {
-                    name: None,
-                    sequence: Some(seq),
-                    action,
-                    protocol: rb.protocol,
-                    src_prefix: rb.src_prefix,
-                    dst_prefix: rb.dst_prefix,
-                    src_ports: rb.src_ports,
-                    dst_ports: rb.dst_ports,
-                    tcp_flags: None,
-                    icmp_type: None,
-                    icmp_code: None,
-                    log: rb.log,
-                    src_object_group: None,
-                    dst_object_group: None,
-                    service_object_group: None,
-                    dscps: Vec::new(),
-                    ttl: None,
-                    tracked: false,
-                    interface_match: None,
-                });
-            }
-        }
-        if !lines.is_empty() {
-            model
-                .defined_structures_mut()
-                .insert(StructureId::new(StructureKind::Ipv4Acl, &name));
-            model
-                .security_mut()
+    finalize_firewalls(
+        state.v4_firewalls,
+        StructureKind::Ipv4Acl,
+        model,
+        consumed,
+        |seq, action, rb| build_acl_line!(AclLine, seq, action, rb),
+        |m, name, lines| {
+            m.security_mut()
                 .ipv4_acls
                 .insert(name.clone(), IpAccessList { name, lines });
-        }
-    }
-
-    for (name, rules) in state.v6_firewalls {
-        let mut lines = Vec::new();
-        for (seq, rb) in rules {
-            if let Some(action) = rb.action {
-                for id in rb.node_ids {
-                    consumed.mark(id);
-                    consumed.record_definition(StructureId::new(StructureKind::Ipv6Acl, &name), id);
-                }
-                lines.push(Ipv6AclLine {
-                    name: None,
-                    sequence: Some(seq),
-                    action,
-                    protocol: rb.protocol,
-                    src_prefix: rb.src_prefix,
-                    dst_prefix: rb.dst_prefix,
-                    src_ports: rb.src_ports,
-                    dst_ports: rb.dst_ports,
-                    tcp_flags: None,
-                    icmp_type: None,
-                    icmp_code: None,
-                    log: rb.log,
-                    src_object_group: None,
-                    dst_object_group: None,
-                    service_object_group: None,
-                    dscps: Vec::new(),
-                    ttl: None,
-                    tracked: false,
-                    interface_match: None,
-                });
-            }
-        }
-        if !lines.is_empty() {
-            model
-                .defined_structures_mut()
-                .insert(StructureId::new(StructureKind::Ipv6Acl, &name));
-            model
-                .security_mut()
+        },
+    );
+    finalize_firewalls(
+        state.v6_firewalls,
+        StructureKind::Ipv6Acl,
+        model,
+        consumed,
+        |seq, action, rb| build_acl_line!(Ipv6AclLine, seq, action, rb),
+        |m, name, lines| {
+            m.security_mut()
                 .ipv6_acls
                 .insert(name.clone(), Ipv6AccessList { name, lines });
-        }
-    }
+        },
+    );
 }
 
 // ---------------------------------------------------------------------------
 // Emission helpers
 // ---------------------------------------------------------------------------
 
+fn add_root_line(tree: &mut Tree, line: &str) -> Result<(), RenderError> {
+    tree.add_child(tree.root, line, false, false)?;
+    Ok(())
+}
+
 fn emit_vrfs(tree: &mut Tree, vrfs: &BTreeMap<String, NeutralVrf>) -> Result<(), RenderError> {
     for vrf in vrfs.values() {
         if let Some(desc) = &vrf.description {
-            tree.add_child(
-                tree.root,
+            add_root_line(
+                tree,
                 &format!(
                     "set vrf name {} description {}",
                     vrf.name,
                     format_vyos_token(desc)
                 ),
-                false,
-                false,
             )?;
         }
     }
@@ -787,59 +733,35 @@ fn emit_interfaces(
         };
 
         for addr in iface.ipv4_addresses() {
-            tree.add_child(tree.root, &format!("{prefix} address {addr}"), false, false)?;
+            add_root_line(tree, &format!("{prefix} address {addr}"))?;
         }
         for addr in iface.ipv6_addresses() {
-            tree.add_child(tree.root, &format!("{prefix} address {addr}"), false, false)?;
+            add_root_line(tree, &format!("{prefix} address {addr}"))?;
         }
         if let Some(desc) = &iface.description {
-            tree.add_child(
-                tree.root,
+            add_root_line(
+                tree,
                 &format!("{prefix} description {}", format_vyos_token(desc)),
-                false,
-                false,
             )?;
         }
         if let Some(mtu) = iface.mtu {
-            tree.add_child(tree.root, &format!("{prefix} mtu {mtu}"), false, false)?;
+            add_root_line(tree, &format!("{prefix} mtu {mtu}"))?;
         }
         if let Some(vrf) = iface.vrf() {
-            tree.add_child(tree.root, &format!("{prefix} vrf {vrf}"), false, false)?;
+            add_root_line(tree, &format!("{prefix} vrf {vrf}"))?;
         }
-        if let Some(acl) = iface.ingress_ipv4_acl() {
-            tree.add_child(
-                tree.root,
-                &format!("{prefix} firewall in name {acl}"),
-                false,
-                false,
-            )?;
-        }
-        if let Some(acl) = iface.egress_ipv4_acl() {
-            tree.add_child(
-                tree.root,
-                &format!("{prefix} firewall out name {acl}"),
-                false,
-                false,
-            )?;
-        }
-        if let Some(acl) = iface.ingress_ipv6_acl() {
-            tree.add_child(
-                tree.root,
-                &format!("{prefix} firewall in ipv6-name {acl}"),
-                false,
-                false,
-            )?;
-        }
-        if let Some(acl) = iface.egress_ipv6_acl() {
-            tree.add_child(
-                tree.root,
-                &format!("{prefix} firewall out ipv6-name {acl}"),
-                false,
-                false,
-            )?;
+        for (dir, fw_kind, acl) in [
+            ("in", "name", iface.ingress_ipv4_acl()),
+            ("out", "name", iface.egress_ipv4_acl()),
+            ("in", "ipv6-name", iface.ingress_ipv6_acl()),
+            ("out", "ipv6-name", iface.egress_ipv6_acl()),
+        ] {
+            if let Some(acl) = acl {
+                add_root_line(tree, &format!("{prefix} firewall {dir} {fw_kind} {acl}"))?;
+            }
         }
         if !iface.enabled {
-            tree.add_child(tree.root, &format!("{prefix} disable"), false, false)?;
+            add_root_line(tree, &format!("{prefix} disable"))?;
         }
     }
     Ok(())
@@ -873,146 +795,73 @@ fn emit_static_routes(tree: &mut Tree, routes: &[StaticRoute]) -> Result<(), Ren
         if let Some(ad) = route.admin_distance {
             let _ = write!(line, " distance {ad}");
         }
-        tree.add_child(tree.root, &line, false, false)?;
+        add_root_line(tree, &line)?;
     }
     Ok(())
 }
 
-fn emit_ipv4_firewalls(
-    tree: &mut Tree,
-    acls: &BTreeMap<String, IpAccessList>,
-) -> Result<(), RenderError> {
-    for acl in acls.values() {
-        for (idx, line) in acl.lines.iter().enumerate() {
-            let seq = line.sequence.unwrap_or_else(|| {
-                u32::try_from(idx + 1)
-                    .unwrap_or(u32::MAX / ACL_SEQ_STEP)
-                    .saturating_mul(ACL_SEQ_STEP)
-            });
-            let prefix = format!("set firewall name {} rule {seq}", acl.name);
-            let action = match line.action {
-                AclAction::Permit => "accept",
-                AclAction::Deny => "drop",
-            };
-            tree.add_child(
-                tree.root,
-                &format!("{prefix} action {action}"),
-                false,
-                false,
-            )?;
-            if line.protocol != IpProtocol::Any {
-                tree.add_child(
-                    tree.root,
-                    &format!("{prefix} protocol {}", line.protocol),
-                    false,
-                    false,
-                )?;
-            }
-            if let Some(src) = line.src_prefix {
-                tree.add_child(
-                    tree.root,
-                    &format!("{prefix} source address {src}"),
-                    false,
-                    false,
-                )?;
-            }
-            for port in &line.src_ports {
-                tree.add_child(
-                    tree.root,
-                    &format!("{prefix} source port {port}"),
-                    false,
-                    false,
-                )?;
-            }
-            if let Some(dst) = line.dst_prefix {
-                tree.add_child(
-                    tree.root,
-                    &format!("{prefix} destination address {dst}"),
-                    false,
-                    false,
-                )?;
-            }
-            for port in &line.dst_ports {
-                tree.add_child(
-                    tree.root,
-                    &format!("{prefix} destination port {port}"),
-                    false,
-                    false,
-                )?;
-            }
-            if line.log {
-                tree.add_child(tree.root, &format!("{prefix} log enable"), false, false)?;
-            }
+struct FirewallRuleRef<'a, P> {
+    sequence: Option<u32>,
+    action: AclAction,
+    protocol: IpProtocol,
+    src_prefix: Option<P>,
+    dst_prefix: Option<P>,
+    src_ports: &'a [PortRange],
+    dst_ports: &'a [PortRange],
+    log: bool,
+}
+
+macro_rules! firewall_rule_ref {
+    () => {
+        |line| FirewallRuleRef {
+            sequence: line.sequence,
+            action: line.action,
+            protocol: line.protocol,
+            src_prefix: line.src_prefix,
+            dst_prefix: line.dst_prefix,
+            src_ports: &line.src_ports,
+            dst_ports: &line.dst_ports,
+            log: line.log,
         }
-    }
-    Ok(())
+    };
 }
+use firewall_rule_ref;
 
-fn emit_ipv6_firewalls(
+fn emit_firewall_rules<'a, P: std::fmt::Display + Copy>(
     tree: &mut Tree,
-    acls: &BTreeMap<String, Ipv6AccessList>,
+    fw_kind: &str,
+    name: &str,
+    lines: impl Iterator<Item = FirewallRuleRef<'a, P>>,
 ) -> Result<(), RenderError> {
-    for acl in acls.values() {
-        for (idx, line) in acl.lines.iter().enumerate() {
-            let seq = line.sequence.unwrap_or_else(|| {
-                u32::try_from(idx + 1)
-                    .unwrap_or(u32::MAX / ACL_SEQ_STEP)
-                    .saturating_mul(ACL_SEQ_STEP)
-            });
-            let prefix = format!("set firewall ipv6-name {} rule {seq}", acl.name);
-            let action = match line.action {
-                AclAction::Permit => "accept",
-                AclAction::Deny => "drop",
-            };
-            tree.add_child(
-                tree.root,
-                &format!("{prefix} action {action}"),
-                false,
-                false,
-            )?;
-            if line.protocol != IpProtocol::Any {
-                tree.add_child(
-                    tree.root,
-                    &format!("{prefix} protocol {}", line.protocol),
-                    false,
-                    false,
-                )?;
-            }
-            if let Some(src) = line.src_prefix {
-                tree.add_child(
-                    tree.root,
-                    &format!("{prefix} source address {src}"),
-                    false,
-                    false,
-                )?;
-            }
-            for port in &line.src_ports {
-                tree.add_child(
-                    tree.root,
-                    &format!("{prefix} source port {port}"),
-                    false,
-                    false,
-                )?;
-            }
-            if let Some(dst) = line.dst_prefix {
-                tree.add_child(
-                    tree.root,
-                    &format!("{prefix} destination address {dst}"),
-                    false,
-                    false,
-                )?;
-            }
-            for port in &line.dst_ports {
-                tree.add_child(
-                    tree.root,
-                    &format!("{prefix} destination port {port}"),
-                    false,
-                    false,
-                )?;
-            }
-            if line.log {
-                tree.add_child(tree.root, &format!("{prefix} log enable"), false, false)?;
-            }
+    for (idx, line) in lines.enumerate() {
+        let seq = line.sequence.unwrap_or_else(|| {
+            u32::try_from(idx + 1)
+                .unwrap_or(u32::MAX / ACL_SEQ_STEP)
+                .saturating_mul(ACL_SEQ_STEP)
+        });
+        let prefix = format!("set firewall {fw_kind} {name} rule {seq}");
+        let action = match line.action {
+            AclAction::Permit => "accept",
+            AclAction::Deny => "drop",
+        };
+        add_root_line(tree, &format!("{prefix} action {action}"))?;
+        if line.protocol != IpProtocol::Any {
+            add_root_line(tree, &format!("{prefix} protocol {}", line.protocol))?;
+        }
+        if let Some(src) = line.src_prefix {
+            add_root_line(tree, &format!("{prefix} source address {src}"))?;
+        }
+        for port in line.src_ports {
+            add_root_line(tree, &format!("{prefix} source port {port}"))?;
+        }
+        if let Some(dst) = line.dst_prefix {
+            add_root_line(tree, &format!("{prefix} destination address {dst}"))?;
+        }
+        for port in line.dst_ports {
+            add_root_line(tree, &format!("{prefix} destination port {port}"))?;
+        }
+        if line.log {
+            add_root_line(tree, &format!("{prefix} log enable"))?;
         }
     }
     Ok(())

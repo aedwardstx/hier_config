@@ -12,6 +12,8 @@
 //! Any unrecognized child statements remain unconsumed in [`ConsumedNodes`] so
 //! same-vendor round-trips preserve them losslessly via [`hier_config_ir::ResidualConfig`].
 
+use std::collections::BTreeSet;
+use std::fmt::Display;
 use std::net::Ipv4Addr;
 
 use hier_config_core::{NodeId, Tree};
@@ -22,6 +24,98 @@ use hier_config_ir::{
     RouteMetricMatch, RoutePolicyStatement, RouteSourceProtocol, StructureId, StructureKind,
     StructureRef,
 };
+
+struct Emitter<'a> {
+    tree: &'a mut Tree,
+    check_dup: bool,
+}
+
+impl Emitter<'_> {
+    fn line(&mut self, parent: NodeId, text: &str) -> Result<NodeId, RenderError> {
+        Ok(self
+            .tree
+            .add_child(parent, text, self.check_dup, self.check_dup)?)
+    }
+
+    fn opt<T: Display>(
+        &mut self,
+        parent: NodeId,
+        prefix: &str,
+        val: Option<T>,
+    ) -> Result<(), RenderError> {
+        if let Some(v) = val {
+            self.line(parent, &format!("{prefix} {v}"))?;
+        }
+        Ok(())
+    }
+
+    fn passive(
+        &mut self,
+        parent: NodeId,
+        default: bool,
+        passive: &BTreeSet<String>,
+        active: &BTreeSet<String>,
+    ) -> Result<(), RenderError> {
+        if default {
+            self.line(parent, "passive-interface default")?;
+        }
+        for iface in passive {
+            self.line(parent, &format!("passive-interface {iface}"))?;
+        }
+        for iface in active {
+            self.line(parent, &format!("no passive-interface {iface}"))?;
+        }
+        Ok(())
+    }
+
+    fn redistribute(
+        &mut self,
+        parent: NodeId,
+        target: &str,
+        policy: Option<&str>,
+    ) -> Result<(), RenderError> {
+        let line = match policy {
+            Some(rm) => format!("redistribute {target} route-map {rm}"),
+            None => format!("redistribute {target}"),
+        };
+        self.line(parent, &line)?;
+        Ok(())
+    }
+}
+
+fn ensure_iface_eigrp(iface: &mut NeutralInterface) -> &mut EigrpInterfaceConfig {
+    iface
+        .protocols_mut()
+        .eigrp
+        .get_or_insert_with(EigrpInterfaceConfig::default)
+}
+
+fn lower_passive_interface<F>(
+    tokens: &[&str],
+    default: &mut bool,
+    passive: &mut BTreeSet<String>,
+    active: &mut BTreeSet<String>,
+    canonicalize_iface: &F,
+) -> bool
+where
+    F: Fn(&str) -> String,
+{
+    match tokens {
+        ["passive-interface", "default"] => {
+            *default = true;
+            true
+        }
+        ["passive-interface", iface @ ..] if !iface.is_empty() => {
+            passive.insert(canonicalize_iface(&iface.join(" ")));
+            true
+        }
+        ["no", "passive-interface", iface @ ..] if !iface.is_empty() => {
+            active.insert(canonicalize_iface(&iface.join(" ")));
+            true
+        }
+        _ => false,
+    }
+}
 
 /// Lowers top-level `router eigrp`, `router rip`, and per-interface EIGRP / link
 /// metric commands (`bandwidth`, `delay`, `ip router eigrp`, `ip passive-interface eigrp`)
@@ -64,44 +158,36 @@ fn lower_interface_eigrp_metrics(
     };
     for child_id in tree.arena[iface_id].children.iter() {
         let text = tree.arena[child_id].text.trim();
-        if let Some(rest) = text.strip_prefix("bandwidth ") {
-            if let Ok(kbps) = rest.trim().parse::<u32>()
-                && kbps > 0
-            {
-                iface
-                    .protocols_mut()
-                    .eigrp
-                    .get_or_insert_with(EigrpInterfaceConfig::default)
-                    .bandwidth_kbps = Some(kbps);
-                consumed.mark(child_id);
-            }
+        let handled = if let Some(rest) = text.strip_prefix("bandwidth ") {
+            rest.trim()
+                .parse::<u32>()
+                .ok()
+                .filter(|&kbps| kbps > 0)
+                .map(|kbps| ensure_iface_eigrp(iface).bandwidth_kbps = Some(kbps))
+                .is_some()
         } else if let Some(rest) = text.strip_prefix("delay ") {
-            if let Ok(delay) = rest.trim().parse::<u32>() {
-                iface
-                    .protocols_mut()
-                    .eigrp
-                    .get_or_insert_with(EigrpInterfaceConfig::default)
-                    .delay_tens_usec = Some(delay);
-                consumed.mark(child_id);
-            }
+            rest.trim()
+                .parse::<u32>()
+                .map(|delay| ensure_iface_eigrp(iface).delay_tens_usec = Some(delay))
+                .is_ok()
         } else if let Some(rest) = text.strip_prefix("ip router eigrp ") {
-            if let Ok(asn) = rest.trim().parse::<u32>() {
-                iface
-                    .protocols_mut()
-                    .eigrp
-                    .get_or_insert_with(EigrpInterfaceConfig::default)
-                    .asn = Some(asn);
-                consumed.mark(child_id);
-            }
-        } else if let Some(rest) = text.strip_prefix("ip passive-interface eigrp ")
-            && let Ok(asn) = rest.trim().parse::<u32>()
-        {
-            let cfg = iface
-                .protocols_mut()
-                .eigrp
-                .get_or_insert_with(EigrpInterfaceConfig::default);
-            cfg.asn = Some(asn);
-            cfg.passive = true;
+            rest.trim()
+                .parse::<u32>()
+                .map(|asn| ensure_iface_eigrp(iface).asn = Some(asn))
+                .is_ok()
+        } else if let Some(rest) = text.strip_prefix("ip passive-interface eigrp ") {
+            rest.trim()
+                .parse::<u32>()
+                .map(|asn| {
+                    let cfg = ensure_iface_eigrp(iface);
+                    cfg.asn = Some(asn);
+                    cfg.passive = true;
+                })
+                .is_ok()
+        } else {
+            false
+        };
+        if handled {
             consumed.mark(child_id);
         }
     }
@@ -143,8 +229,7 @@ fn lower_eigrp_process<F>(
     let mut vrf_procs: Vec<EigrpProcess> = Vec::new();
     let mut policy_refs: Vec<StructureRef> = Vec::new();
 
-    let children: Vec<NodeId> = tree.arena[top_id].children.iter().collect();
-    for child_id in children {
+    for child_id in tree.arena[top_id].children.iter() {
         let child_text = tree.arena[child_id].text.trim();
         if let Some(vrf_name) = parse_eigrp_vrf_header(child_text) {
             consumed.mark(child_id);
@@ -226,8 +311,7 @@ fn lower_named_eigrp_process<F>(
                 let target = af_iface.trim();
                 consumed.mark(child_id);
                 for sub_id in tree.arena[child_id].children.iter() {
-                    let sub_text = tree.arena[sub_id].text.trim();
-                    match sub_text {
+                    match tree.arena[sub_id].text.trim() {
                         "exit-af-interface" => consumed.mark(sub_id),
                         "passive-interface" => {
                             if target == "default" {
@@ -311,82 +395,53 @@ where
     F: Fn(&str) -> String,
 {
     let tokens: Vec<&str> = line.split_whitespace().collect();
+    if lower_passive_interface(
+        &tokens,
+        &mut proc.passive_interface_default,
+        &mut proc.passive_interfaces,
+        &mut proc.active_interfaces,
+        canonicalize_iface,
+    ) {
+        return true;
+    }
     match tokens.as_slice() {
-        ["eigrp", "router-id", rid] | ["router-id", rid] => {
-            if let Ok(ip) = rid.parse::<Ipv4Addr>() {
-                proc.router_id = Some(ip);
-                return true;
-            }
-            false
+        ["eigrp", "router-id", rid] | ["router-id", rid] => rid
+            .parse::<Ipv4Addr>()
+            .map(|ip| proc.router_id = Some(ip))
+            .is_ok(),
+        ["metric", "weights", "0", rest @ ..] if rest.len() == 5 || rest.len() == 6 => {
+            let Ok(ks) = rest
+                .iter()
+                .map(|s| s.parse::<u8>())
+                .collect::<Result<Vec<_>, _>>()
+            else {
+                return false;
+            };
+            proc.k_values = if ks.len() == 6 {
+                EigrpKValues::new_wide(ks[0], ks[1], ks[2], ks[3], ks[4], ks[5])
+            } else {
+                EigrpKValues::new(ks[0], ks[1], ks[2], ks[3], ks[4])
+            };
+            true
         }
-        ["metric", "weights", tos, k1, k2, k3, k4, k5] => {
-            if *tos == "0"
-                && let (Ok(k1), Ok(k2), Ok(k3), Ok(k4), Ok(k5)) = (
-                    k1.parse::<u8>(),
-                    k2.parse::<u8>(),
-                    k3.parse::<u8>(),
-                    k4.parse::<u8>(),
-                    k5.parse::<u8>(),
-                )
-            {
-                proc.k_values = EigrpKValues::new(k1, k2, k3, k4, k5);
-                return true;
-            }
-            false
-        }
-        ["metric", "weights", tos, k1, k2, k3, k4, k5, k6] => {
-            if *tos == "0"
-                && let (Ok(k1), Ok(k2), Ok(k3), Ok(k4), Ok(k5), Ok(k6)) = (
-                    k1.parse::<u8>(),
-                    k2.parse::<u8>(),
-                    k3.parse::<u8>(),
-                    k4.parse::<u8>(),
-                    k5.parse::<u8>(),
-                    k6.parse::<u8>(),
-                )
-            {
-                proc.k_values = EigrpKValues::new_wide(k1, k2, k3, k4, k5, k6);
-                return true;
-            }
-            false
-        }
-        ["metric", "rib-scale", scale] => {
-            if let Ok(val) = scale.parse::<u8>()
-                && val > 0
-            {
-                proc.rib_scale = Some(val);
-                return true;
-            }
-            false
-        }
+        ["metric", "rib-scale", scale] => scale
+            .parse::<u8>()
+            .ok()
+            .filter(|&val| val > 0)
+            .map(|val| proc.rib_scale = Some(val))
+            .is_some(),
         ["auto-summary"] => {
             proc.auto_summary = true;
             true
         }
-        ["network", rest @ ..] => {
-            if let Some(prefix) = parse_network_prefix(rest) {
+        ["network", rest @ ..] => parse_network_prefix(rest)
+            .map(|prefix| {
                 let net = EigrpNetwork::new(prefix);
                 if !proc.networks.contains(&net) {
                     proc.networks.push(net);
                 }
-                return true;
-            }
-            false
-        }
-        ["passive-interface", "default"] => {
-            proc.passive_interface_default = true;
-            true
-        }
-        ["passive-interface", iface @ ..] if !iface.is_empty() => {
-            let canonical = canonicalize_iface(&iface.join(" "));
-            proc.passive_interfaces.insert(canonical);
-            true
-        }
-        ["no", "passive-interface", iface @ ..] if !iface.is_empty() => {
-            let canonical = canonicalize_iface(&iface.join(" "));
-            proc.active_interfaces.insert(canonical);
-            true
-        }
+            })
+            .is_some(),
         ["redistribute", rest @ ..] if !rest.is_empty() => {
             lower_eigrp_redistribute(rest, line, proc, policy_refs)
         }
@@ -394,9 +449,10 @@ where
             if let (Ok(int_ad), Ok(ext_ad)) = (internal.parse::<u8>(), external.parse::<u8>()) {
                 proc.internal_ad = int_ad;
                 proc.external_ad = ext_ad;
-                return true;
+                true
+            } else {
+                false
             }
-            false
         }
         _ => false,
     }
@@ -438,39 +494,29 @@ where
     F: Fn(&str) -> String,
 {
     let tokens: Vec<&str> = line.split_whitespace().collect();
+    if lower_passive_interface(
+        &tokens,
+        &mut proc.passive_interface_default,
+        &mut proc.passive_interfaces,
+        &mut proc.active_interfaces,
+        canonicalize_iface,
+    ) {
+        return true;
+    }
     match tokens.as_slice() {
-        ["version", ver] => {
-            if let Ok(v) = ver.parse::<u8>()
-                && (v == 1 || v == 2)
-            {
-                proc.version = v;
-                return true;
-            }
-            false
-        }
-        ["network", rest @ ..] => {
-            if let Some(prefix) = parse_network_prefix(rest) {
+        ["version", ver] => ver
+            .parse::<u8>()
+            .ok()
+            .filter(|&v| v == 1 || v == 2)
+            .map(|v| proc.version = v)
+            .is_some(),
+        ["network", rest @ ..] => parse_network_prefix(rest)
+            .map(|prefix| {
                 if !proc.networks.contains(&prefix) {
                     proc.networks.push(prefix);
                 }
-                return true;
-            }
-            false
-        }
-        ["passive-interface", "default"] => {
-            proc.passive_interface_default = true;
-            true
-        }
-        ["passive-interface", iface @ ..] if !iface.is_empty() => {
-            let canonical = canonicalize_iface(&iface.join(" "));
-            proc.passive_interfaces.insert(canonical);
-            true
-        }
-        ["no", "passive-interface", iface @ ..] if !iface.is_empty() => {
-            let canonical = canonicalize_iface(&iface.join(" "));
-            proc.active_interfaces.insert(canonical);
-            true
-        }
+            })
+            .is_some(),
         ["redistribute", "connected"] => {
             proc.redistribute_connected = true;
             true
@@ -479,22 +525,16 @@ where
             proc.redistribute_static = true;
             true
         }
-        ["distance", ad] => {
-            if let Ok(dist) = ad.parse::<u8>() {
-                proc.admin_distance = dist;
-                return true;
-            }
-            false
-        }
-        ["default-metric", metric] => {
-            if let Ok(hops) = metric.parse::<u8>()
-                && (1..=16).contains(&hops)
-            {
-                proc.default_metric = Some(hops);
-                return true;
-            }
-            false
-        }
+        ["distance", ad] => ad
+            .parse::<u8>()
+            .map(|dist| proc.admin_distance = dist)
+            .is_ok(),
+        ["default-metric", metric] => metric
+            .parse::<u8>()
+            .ok()
+            .filter(|hops| (1..=16).contains(hops))
+            .map(|hops| proc.default_metric = Some(hops))
+            .is_some(),
         _ => false,
     }
 }
@@ -514,26 +554,13 @@ pub fn emit_interface_eigrp_metrics(
     let Some(eigrp) = iface.eigrp() else {
         return Ok(());
     };
-    if let Some(bw) = eigrp.bandwidth_kbps {
-        tree.add_child(iface_id, &format!("bandwidth {bw}"), check_dup, check_dup)?;
-    }
-    if let Some(delay) = eigrp.delay_tens_usec {
-        tree.add_child(iface_id, &format!("delay {delay}"), check_dup, check_dup)?;
-    }
+    let mut emit = Emitter { tree, check_dup };
+    emit.opt(iface_id, "bandwidth", eigrp.bandwidth_kbps)?;
+    emit.opt(iface_id, "delay", eigrp.delay_tens_usec)?;
     if let Some(asn) = eigrp.asn {
-        tree.add_child(
-            iface_id,
-            &format!("ip router eigrp {asn}"),
-            check_dup,
-            check_dup,
-        )?;
+        emit.line(iface_id, &format!("ip router eigrp {asn}"))?;
         if eigrp.passive {
-            tree.add_child(
-                iface_id,
-                &format!("ip passive-interface eigrp {asn}"),
-                check_dup,
-                check_dup,
-            )?;
+            emit.line(iface_id, &format!("ip passive-interface eigrp {asn}"))?;
         }
     }
     Ok(())
@@ -550,10 +577,11 @@ pub fn emit_eigrp_and_rip_processes(
     model: &NeutralConfig,
     check_dup: bool,
 ) -> Result<(), RenderError> {
+    let mut emit = Emitter { tree, check_dup };
+    let root = emit.tree.root;
     for proc in &model.routing.eigrp_processes {
-        if proc.wide_metrics {
-            let header = format!("router eigrp WIDE_{}", proc.asn);
-            let router_id = tree.add_child(tree.root, &header, check_dup, check_dup)?;
+        let target_id = if proc.wide_metrics {
+            let router_id = emit.line(root, &format!("router eigrp WIDE_{}", proc.asn))?;
             let af_header = if proc.vrf == DEFAULT_VRF {
                 format!("address-family ipv4 unicast autonomous-system {}", proc.asn)
             } else {
@@ -562,115 +590,67 @@ pub fn emit_eigrp_and_rip_processes(
                     proc.vrf, proc.asn
                 )
             };
-            let af_id = tree.add_child(router_id, &af_header, check_dup, check_dup)?;
-            emit_eigrp_children(tree, af_id, proc, model, check_dup)?;
-            continue;
-        }
-        let header = format!("router eigrp {}", proc.asn);
-        let router_id = tree.add_child(tree.root, &header, check_dup, check_dup)?;
-        let target_id = if proc.vrf == DEFAULT_VRF {
-            router_id
+            emit.line(router_id, &af_header)?
         } else {
-            tree.add_child(
-                router_id,
-                &format!("address-family ipv4 vrf {}", proc.vrf),
-                check_dup,
-                check_dup,
-            )?
+            let router_id = emit.line(root, &format!("router eigrp {}", proc.asn))?;
+            if proc.vrf == DEFAULT_VRF {
+                router_id
+            } else {
+                emit.line(router_id, &format!("address-family ipv4 vrf {}", proc.vrf))?
+            }
         };
-        emit_eigrp_children(tree, target_id, proc, model, check_dup)?;
+        emit_eigrp_children(&mut emit, target_id, proc, model)?;
     }
 
-    emit_rip_processes(tree, model, check_dup)
+    emit_rip_processes(&mut emit, model)
 }
 
-fn emit_rip_processes(
-    tree: &mut Tree,
-    model: &NeutralConfig,
-    check_dup: bool,
-) -> Result<(), RenderError> {
+fn emit_rip_processes(emit: &mut Emitter<'_>, model: &NeutralConfig) -> Result<(), RenderError> {
+    let root = emit.tree.root;
     for proc in &model.routing.rip_processes {
         let header = if proc.vrf == DEFAULT_VRF {
             "router rip".to_string()
         } else {
             format!("router rip vrf {}", proc.vrf)
         };
-        let rip_id = tree.add_child(tree.root, &header, check_dup, check_dup)?;
-        tree.add_child(
-            rip_id,
-            &format!("version {}", proc.version),
-            check_dup,
-            check_dup,
-        )?;
+        let rip_id = emit.line(root, &header)?;
+        emit.line(rip_id, &format!("version {}", proc.version))?;
         for net in &proc.networks {
             let line = if net.prefix_len() == classful_prefix_len(net.addr()) {
                 format!("network {}", net.addr())
             } else {
                 format!("network {net}")
             };
-            tree.add_child(rip_id, &line, check_dup, check_dup)?;
+            emit.line(rip_id, &line)?;
         }
-        if proc.passive_interface_default {
-            tree.add_child(rip_id, "passive-interface default", check_dup, check_dup)?;
-        }
-        for iface in &proc.passive_interfaces {
-            tree.add_child(
-                rip_id,
-                &format!("passive-interface {iface}"),
-                check_dup,
-                check_dup,
-            )?;
-        }
-        for iface in &proc.active_interfaces {
-            tree.add_child(
-                rip_id,
-                &format!("no passive-interface {iface}"),
-                check_dup,
-                check_dup,
-            )?;
-        }
+        emit.passive(
+            rip_id,
+            proc.passive_interface_default,
+            &proc.passive_interfaces,
+            &proc.active_interfaces,
+        )?;
         if proc.redistribute_connected {
-            tree.add_child(rip_id, "redistribute connected", check_dup, check_dup)?;
+            emit.line(rip_id, "redistribute connected")?;
         }
         if proc.redistribute_static {
-            tree.add_child(rip_id, "redistribute static", check_dup, check_dup)?;
+            emit.line(rip_id, "redistribute static")?;
         }
         if proc.admin_distance != DEFAULT_RIP_ADMIN_DISTANCE {
-            tree.add_child(
-                rip_id,
-                &format!("distance {}", proc.admin_distance),
-                check_dup,
-                check_dup,
-            )?;
+            emit.line(rip_id, &format!("distance {}", proc.admin_distance))?;
         }
-        if let Some(metric) = proc.default_metric {
-            tree.add_child(
-                rip_id,
-                &format!("default-metric {metric}"),
-                check_dup,
-                check_dup,
-            )?;
-        }
+        emit.opt(rip_id, "default-metric", proc.default_metric)?;
     }
 
     Ok(())
 }
 
 fn emit_eigrp_children(
-    tree: &mut Tree,
+    emit: &mut Emitter<'_>,
     parent_id: NodeId,
     proc: &EigrpProcess,
     model: &NeutralConfig,
-    check_dup: bool,
 ) -> Result<(), RenderError> {
-    if let Some(rid) = proc.router_id {
-        tree.add_child(
-            parent_id,
-            &format!("eigrp router-id {rid}"),
-            check_dup,
-            check_dup,
-        )?;
-    }
+    emit.opt(parent_id, "eigrp router-id", proc.router_id)?;
     if !proc.k_values.is_default() {
         let k = proc.k_values;
         let line = if k.k6 != 0 {
@@ -684,81 +664,53 @@ fn emit_eigrp_children(
                 k.k1, k.k2, k.k3, k.k4, k.k5
             )
         };
-        tree.add_child(parent_id, &line, check_dup, check_dup)?;
+        emit.line(parent_id, &line)?;
     }
-    if let Some(scale) = proc.rib_scale {
-        tree.add_child(
-            parent_id,
-            &format!("metric rib-scale {scale}"),
-            check_dup,
-            check_dup,
-        )?;
-    }
+    emit.opt(parent_id, "metric rib-scale", proc.rib_scale)?;
     if proc.auto_summary {
-        tree.add_child(parent_id, "auto-summary", check_dup, check_dup)?;
+        emit.line(parent_id, "auto-summary")?;
     }
     for net in &proc.networks {
-        let wildcard = prefix_len_to_wildcard(net.prefix.prefix_len());
-        tree.add_child(
-            parent_id,
-            &format!("network {} {wildcard}", net.prefix.addr()),
-            check_dup,
-            check_dup,
-        )?;
+        let wc = prefix_len_to_wildcard(net.prefix.prefix_len());
+        emit.line(parent_id, &format!("network {} {wc}", net.prefix.addr()))?;
     }
-    if proc.passive_interface_default {
-        tree.add_child(parent_id, "passive-interface default", check_dup, check_dup)?;
-    }
-    for iface in &proc.passive_interfaces {
-        tree.add_child(
-            parent_id,
-            &format!("passive-interface {iface}"),
-            check_dup,
-            check_dup,
-        )?;
-    }
-    for iface in &proc.active_interfaces {
-        tree.add_child(
-            parent_id,
-            &format!("no passive-interface {iface}"),
-            check_dup,
-            check_dup,
-        )?;
-    }
-    emit_eigrp_redistribute_children(tree, parent_id, proc, model, check_dup)?;
+    emit.passive(
+        parent_id,
+        proc.passive_interface_default,
+        &proc.passive_interfaces,
+        &proc.active_interfaces,
+    )?;
+    emit_eigrp_redistribute_children(emit, parent_id, proc, model)?;
     if proc.internal_ad != DEFAULT_EIGRP_INTERNAL_AD
         || proc.external_ad != DEFAULT_EIGRP_EXTERNAL_AD
     {
-        tree.add_child(
+        emit.line(
             parent_id,
             &format!("distance eigrp {} {}", proc.internal_ad, proc.external_ad),
-            check_dup,
-            check_dup,
         )?;
     }
     Ok(())
 }
 
 fn emit_eigrp_redistribute_children(
-    tree: &mut Tree,
+    emit: &mut Emitter<'_>,
     parent_id: NodeId,
     proc: &EigrpProcess,
     model: &NeutralConfig,
-    check_dup: bool,
 ) -> Result<(), RenderError> {
     if proc.redistribute_connected {
-        let line = match &proc.redistribute_connected_policy {
-            Some(rm) => format!("redistribute connected route-map {rm}"),
-            None => "redistribute connected".to_string(),
-        };
-        tree.add_child(parent_id, &line, check_dup, check_dup)?;
+        emit.redistribute(
+            parent_id,
+            "connected",
+            proc.redistribute_connected_policy.as_deref(),
+        )?;
     }
     if proc.redistribute_static {
-        let line = match &proc.redistribute_static_policy {
-            Some(rm) => format!("redistribute static route-map {rm}"),
-            None => "redistribute static".to_string(),
-        };
-        tree.add_child(parent_id, &line, check_dup, check_dup)?;
+        emit.redistribute(
+            parent_id,
+            "static",
+            proc.redistribute_static_policy.as_deref(),
+        )?;
     }
     if proc.redistribute_bgp {
         let bgp_asn = model
@@ -768,11 +720,11 @@ fn emit_eigrp_redistribute_children(
             .find(|b| b.vrf == proc.vrf)
             .or_else(|| model.routing.bgp_processes.first())
             .map_or(proc.asn, |b| b.local_as);
-        let line = match &proc.redistribute_bgp_policy {
-            Some(rm) => format!("redistribute bgp {bgp_asn} route-map {rm}"),
-            None => format!("redistribute bgp {bgp_asn}"),
-        };
-        tree.add_child(parent_id, &line, check_dup, check_dup)?;
+        emit.redistribute(
+            parent_id,
+            &format!("bgp {bgp_asn}"),
+            proc.redistribute_bgp_policy.as_deref(),
+        )?;
     }
     if proc.redistribute_ospf {
         let ospf_pid = model
@@ -782,11 +734,11 @@ fn emit_eigrp_redistribute_children(
             .find(|o| o.vrf == proc.vrf)
             .or_else(|| model.routing.ospf_processes.first())
             .map_or("1", |o| o.process_id.as_str());
-        let line = match &proc.redistribute_ospf_policy {
-            Some(rm) => format!("redistribute ospf {ospf_pid} route-map {rm}"),
-            None => format!("redistribute ospf {ospf_pid}"),
-        };
-        tree.add_child(parent_id, &line, check_dup, check_dup)?;
+        emit.redistribute(
+            parent_id,
+            &format!("ospf {ospf_pid}"),
+            proc.redistribute_ospf_policy.as_deref(),
+        )?;
     }
     Ok(())
 }
@@ -807,10 +759,9 @@ fn lower_eigrp_redistribute(
             }
         }
         "ospf" => {
-            if let Some(&tok) = rest.get(1)
-                && tok != "route-map"
-                && tok != "metric"
-                && tok != "match"
+            if rest
+                .get(1)
+                .is_some_and(|&tok| !matches!(tok, "route-map" | "metric" | "match"))
             {
                 idx = 2;
             }
@@ -855,32 +806,28 @@ fn lower_eigrp_redistribute(
         }
     }
 
-    match proto {
-        "connected" | "direct" => {
-            proc.redistribute_connected = true;
-            if route_map.is_some() {
-                proc.redistribute_connected_policy = route_map;
-            }
-        }
-        "static" => {
-            proc.redistribute_static = true;
-            if route_map.is_some() {
-                proc.redistribute_static_policy = route_map;
-            }
-        }
-        "bgp" => {
-            proc.redistribute_bgp = true;
-            if route_map.is_some() {
-                proc.redistribute_bgp_policy = route_map;
-            }
-        }
-        "ospf" => {
-            proc.redistribute_ospf = true;
-            if route_map.is_some() {
-                proc.redistribute_ospf_policy = route_map;
-            }
-        }
+    let (flag, policy_slot) = match proto {
+        "connected" | "direct" => (
+            &mut proc.redistribute_connected,
+            &mut proc.redistribute_connected_policy,
+        ),
+        "static" => (
+            &mut proc.redistribute_static,
+            &mut proc.redistribute_static_policy,
+        ),
+        "bgp" => (
+            &mut proc.redistribute_bgp,
+            &mut proc.redistribute_bgp_policy,
+        ),
+        "ospf" => (
+            &mut proc.redistribute_ospf,
+            &mut proc.redistribute_ospf_policy,
+        ),
         _ => return false,
+    };
+    *flag = true;
+    if route_map.is_some() {
+        *policy_slot = route_map;
     }
     true
 }
@@ -903,13 +850,11 @@ pub fn lower_route_map_metric_and_source_protocol(
                 .parse::<u32>()
                 .ok()
                 .map(|val| RouteMetricMatch::exact(val, external_only)),
-            [val_s, "+-", dev_s] | [val_s, "+", "-", dev_s] => {
-                if let (Ok(val), Ok(dev)) = (val_s.parse::<u32>(), dev_s.parse::<u32>()) {
-                    Some(RouteMetricMatch::with_deviation(val, dev, external_only))
-                } else {
-                    None
-                }
-            }
+            [val_s, "+-", dev_s] | [val_s, "+", "-", dev_s] => val_s
+                .parse::<u32>()
+                .ok()
+                .zip(dev_s.parse::<u32>().ok())
+                .map(|(val, dev)| RouteMetricMatch::with_deviation(val, dev, external_only)),
             _ => None,
         };
         if let Some(mm) = parsed {
@@ -919,11 +864,8 @@ pub fn lower_route_map_metric_and_source_protocol(
         return false;
     }
 
-    if let Some(rest) = line.strip_prefix("match source-protocol ") {
-        return lower_route_map_source_protocol(rest, stmt);
-    }
-
-    false
+    line.strip_prefix("match source-protocol ")
+        .is_some_and(|rest| lower_route_map_source_protocol(rest, stmt))
 }
 
 fn lower_route_map_source_protocol(rest: &str, stmt: &mut RoutePolicyStatement) -> bool {
@@ -934,59 +876,47 @@ fn lower_route_map_source_protocol(rest: &str, stmt: &mut RoutePolicyStatement) 
     let mut out: Vec<RouteSourceProtocol> = Vec::new();
     let mut idx = 0usize;
     while idx < toks.len() {
+        let simple = match toks[idx] {
+            "connected" | "direct" => Some(RouteSourceProtocol::Connected),
+            "static" => Some(RouteSourceProtocol::Static),
+            "rip" => Some(RouteSourceProtocol::Rip),
+            "isis" => Some(RouteSourceProtocol::Isis),
+            "eigrp-internal" => Some(RouteSourceProtocol::EigrpInternal),
+            "eigrp-external" => Some(RouteSourceProtocol::EigrpExternal),
+            _ => None,
+        };
+        if let Some(proto) = simple {
+            push_unique_source_proto(&mut out, proto);
+            idx += 1;
+            continue;
+        }
         match toks[idx] {
-            "connected" | "direct" => {
-                push_unique_source_proto(&mut out, RouteSourceProtocol::Connected);
-                idx += 1;
-            }
-            "static" => {
-                push_unique_source_proto(&mut out, RouteSourceProtocol::Static);
-                idx += 1;
-            }
             "bgp" => {
                 push_unique_source_proto(&mut out, RouteSourceProtocol::Bgp);
-                idx += 1;
-                if idx < toks.len() && toks[idx].parse::<u32>().is_ok() {
-                    idx += 1;
-                }
+                idx += 1 + usize::from(toks.get(idx + 1).is_some_and(|t| t.parse::<u32>().is_ok()));
             }
             "ospf" => {
                 push_unique_source_proto(&mut out, RouteSourceProtocol::Ospf);
-                idx += 1;
-                if idx < toks.len() && !is_source_proto_keyword(toks[idx]) {
-                    idx += 1;
-                }
-            }
-            "rip" => {
-                push_unique_source_proto(&mut out, RouteSourceProtocol::Rip);
-                idx += 1;
-            }
-            "isis" => {
-                push_unique_source_proto(&mut out, RouteSourceProtocol::Isis);
-                idx += 1;
-            }
-            "eigrp-internal" => {
-                push_unique_source_proto(&mut out, RouteSourceProtocol::EigrpInternal);
-                idx += 1;
-            }
-            "eigrp-external" => {
-                push_unique_source_proto(&mut out, RouteSourceProtocol::EigrpExternal);
-                idx += 1;
+                idx += 1 + usize::from(
+                    toks.get(idx + 1)
+                        .is_some_and(|t| !is_source_proto_keyword(t)),
+                );
             }
             "eigrp" => {
-                idx += 1;
-                if idx < toks.len() && toks[idx].parse::<u32>().is_ok() {
-                    idx += 1;
-                }
-                if idx < toks.len() && toks[idx] == "internal" {
-                    push_unique_source_proto(&mut out, RouteSourceProtocol::EigrpInternal);
-                    idx += 1;
-                } else if idx < toks.len() && toks[idx] == "external" {
-                    push_unique_source_proto(&mut out, RouteSourceProtocol::EigrpExternal);
-                    idx += 1;
-                } else {
-                    push_unique_source_proto(&mut out, RouteSourceProtocol::EigrpInternal);
-                    push_unique_source_proto(&mut out, RouteSourceProtocol::EigrpExternal);
+                idx += 1 + usize::from(toks.get(idx + 1).is_some_and(|t| t.parse::<u32>().is_ok()));
+                match toks.get(idx).copied() {
+                    Some("internal") => {
+                        push_unique_source_proto(&mut out, RouteSourceProtocol::EigrpInternal);
+                        idx += 1;
+                    }
+                    Some("external") => {
+                        push_unique_source_proto(&mut out, RouteSourceProtocol::EigrpExternal);
+                        idx += 1;
+                    }
+                    _ => {
+                        push_unique_source_proto(&mut out, RouteSourceProtocol::EigrpInternal);
+                        push_unique_source_proto(&mut out, RouteSourceProtocol::EigrpExternal);
+                    }
                 }
             }
             _ => return false,
@@ -1035,27 +965,24 @@ pub fn emit_route_map_metric_and_source_protocol(
     stmt: &RoutePolicyStatement,
     check_dup: bool,
 ) -> Result<(), RenderError> {
+    let mut emit = Emitter { tree, check_dup };
     if let Some(mm) = stmt.match_metric {
-        let mut line = String::from("match metric");
-        if mm.external_only {
-            line.push_str(" external");
-        }
-        line.push(' ');
-        line.push_str(&mm.target.to_string());
-        if mm.deviation > 0 {
-            line.push_str(" +- ");
-            line.push_str(&mm.deviation.to_string());
-        }
-        tree.add_child(rm_id, &line, check_dup, check_dup)?;
+        let ext = if mm.external_only { " external" } else { "" };
+        let line = if mm.deviation > 0 {
+            format!("match metric{ext} {} +- {}", mm.target, mm.deviation)
+        } else {
+            format!("match metric{ext} {}", mm.target)
+        };
+        emit.line(rm_id, &line)?;
     }
     if !stmt.match_source_protocols.is_empty() {
         let mut toks: Vec<&'static str> = Vec::new();
-        let has_eigrp_int = stmt
+        let has_both_eigrp = stmt
             .match_source_protocols
-            .contains(&RouteSourceProtocol::EigrpInternal);
-        let has_eigrp_ext = stmt
-            .match_source_protocols
-            .contains(&RouteSourceProtocol::EigrpExternal);
+            .contains(&RouteSourceProtocol::EigrpInternal)
+            && stmt
+                .match_source_protocols
+                .contains(&RouteSourceProtocol::EigrpExternal);
         let mut emitted_both_eigrp = false;
         for &p in &stmt.match_source_protocols {
             match p {
@@ -1066,7 +993,7 @@ pub fn emit_route_map_metric_and_source_protocol(
                 RouteSourceProtocol::Rip => toks.push("rip"),
                 RouteSourceProtocol::Isis => toks.push("isis"),
                 RouteSourceProtocol::EigrpInternal | RouteSourceProtocol::EigrpExternal => {
-                    if has_eigrp_int && has_eigrp_ext {
+                    if has_both_eigrp {
                         if !emitted_both_eigrp {
                             toks.push("eigrp");
                             emitted_both_eigrp = true;
@@ -1079,12 +1006,7 @@ pub fn emit_route_map_metric_and_source_protocol(
                 }
             }
         }
-        tree.add_child(
-            rm_id,
-            &format!("match source-protocol {}", toks.join(" ")),
-            check_dup,
-            check_dup,
-        )?;
+        emit.line(rm_id, &format!("match source-protocol {}", toks.join(" ")))?;
     }
     Ok(())
 }

@@ -2,11 +2,11 @@
 //! root-bridge election, shortest-path root/designated port selection, and
 //! alternate/backup port blocking.
 
-use crate::layer2::Layer2Edge;
+use crate::layer2::{Layer2Edge, is_switchport_l2};
 use crate::snapshot::{NetworkSnapshot, NodeInterface};
 use hier_config_ir::{
     DEFAULT_STP_BRIDGE_PRIORITY, DEFAULT_STP_PORT_COST, DEFAULT_STP_PORT_PRIORITY,
-    StpInterfaceConfig, StpMode, SwitchportMode,
+    StpInterfaceConfig, StpMode,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -259,12 +259,7 @@ fn compute_stp_port_info(
         return None;
     }
     let iface = snapshot.interface(endpoint)?;
-    if !iface.enabled
-        || !matches!(
-            iface.switchport_mode(),
-            Some(SwitchportMode::Access | SwitchportMode::Trunk)
-        )
-    {
+    if !iface.enabled || !is_switchport_l2(iface) {
         return None;
     }
     let (cost, prio, root_guard) = iface.stp().map_or(
@@ -281,20 +276,19 @@ fn compute_stp_port_info(
 }
 
 fn bridge_id(snapshot: &NetworkSnapshot, node: &str, vlan: u16) -> BridgeId {
-    let Some(dev) = snapshot.device(node) else {
-        return (DEFAULT_STP_BRIDGE_PRIORITY, node.to_string());
-    };
-    match dev.neutral.stp() {
-        Some(stp) => {
-            let prio = stp.effective_priority(vlan);
-            let id_str = stp
-                .bridge_mac
-                .as_deref()
-                .map_or_else(|| node.to_string(), str::to_ascii_lowercase);
-            (prio, id_str)
-        }
-        None => (DEFAULT_STP_BRIDGE_PRIORITY, node.to_string()),
-    }
+    snapshot
+        .device(node)
+        .and_then(|dev| dev.neutral.stp())
+        .map_or_else(
+            || (DEFAULT_STP_BRIDGE_PRIORITY, node.to_string()),
+            |stp| {
+                let id_str = stp
+                    .bridge_mac
+                    .as_deref()
+                    .map_or_else(|| node.to_string(), str::to_ascii_lowercase);
+                (stp.effective_priority(vlan), id_str)
+            },
+        )
 }
 
 fn connected_components<'a>(
@@ -440,27 +434,27 @@ fn solve_component_stp<'a>(
 
     // Build directed adjacency list per dense switch index with precomputed port parameters.
     let mut adj: Vec<Vec<AdjEdge<'a>>> = (0..comp_len).map(|_| Vec::new()).collect();
+    let mut push_adj = |src: usize,
+                        local_ep: &'a NodeInterface,
+                        remote_ep: &'a NodeInterface,
+                        remote_idx: usize,
+                        (local_cost, local_prio, local_root_guard): StpPortInfo,
+                        remote_prio: u8| {
+        adj[src].push(AdjEdge {
+            local_ep,
+            remote_ep,
+            remote_idx,
+            local_cost,
+            local_prio,
+            remote_prio,
+            local_root_guard,
+        });
+    };
     for &(ep1, ep2, i1, i2) in comp_links {
-        let (c1, p1, rg1) = lookup_info(ep1);
-        let (c2, p2, rg2) = lookup_info(ep2);
-        adj[i1].push(AdjEdge {
-            local_ep: ep1,
-            remote_ep: ep2,
-            remote_idx: i2,
-            local_cost: c1,
-            local_prio: p1,
-            remote_prio: p2,
-            local_root_guard: rg1,
-        });
-        adj[i2].push(AdjEdge {
-            local_ep: ep2,
-            remote_ep: ep1,
-            remote_idx: i1,
-            local_cost: c2,
-            local_prio: p2,
-            remote_prio: p1,
-            local_root_guard: rg2,
-        });
+        let info1 = lookup_info(ep1);
+        let info2 = lookup_info(ep2);
+        push_adj(i1, ep1, ep2, i2, info1, info2.1);
+        push_adj(i2, ep2, ep1, i1, info2, info1.1);
     }
 
     // 2. Bellman-Ford shortest-path relaxation from `root` with full IEEE 802.1D/802.1w tie-breakers.
@@ -523,20 +517,17 @@ fn solve_component_stp<'a>(
         let bpdu1: SegmentBpduRef<'_> = (c1, b1_prio, b1_id, p1, ep1.interface.as_str());
         let bpdu2: SegmentBpduRef<'_> = (c2, b2_prio, b2_id, p2, ep2.interface.as_str());
 
+        let non_designated = |idx: usize, ep: &'a NodeInterface| {
+            if root_port[idx] == Some(ep) {
+                StpPortRole::Root
+            } else {
+                StpPortRole::Blocked
+            }
+        };
         let (role1, role2) = if bpdu1 < bpdu2 {
-            let r2 = if root_port[i2] == Some(ep2) {
-                StpPortRole::Root
-            } else {
-                StpPortRole::Blocked
-            };
-            (StpPortRole::Designated, r2)
+            (StpPortRole::Designated, non_designated(i2, ep2))
         } else {
-            let r1 = if root_port[i1] == Some(ep1) {
-                StpPortRole::Root
-            } else {
-                StpPortRole::Blocked
-            };
-            (r1, StpPortRole::Designated)
+            (non_designated(i1, ep1), StpPortRole::Designated)
         };
 
         record_port_state(vlan, ep1, ep2, role1, c1, pc1, p1, ports, blocked_ports);

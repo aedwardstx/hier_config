@@ -7,14 +7,15 @@
 //! - VXLAN L2/L3 VNI overlay edge synthesis ([`VxlanEdge`])
 
 use crate::layer1::Layer1Topology;
-use crate::layer2::{Layer2Edge, Layer2Node, Layer2Topology};
-use crate::layer3::{
-    Layer3Edge, Layer3Topology, is_valid_ipv4_peering_address, is_valid_ipv6_peering_address,
+use crate::layer2::{
+    Layer2Edge, Layer2Node, Layer2Topology, active_trunk_vlans, is_switchport_l2,
+    resolve_trunk_framing,
 };
+use crate::layer3::{Layer3Edge, Layer3Topology, for_each_peering_addr};
 use crate::snapshot::{NetworkSnapshot, NodeInterface};
 use hier_config_ir::{
-    DEFAULT_VRF, FhrpProtocol, IpPrefix, NeutralConfig, NeutralInterface, SwitchportMode,
-    TunnelConfig, VlanRewrite, VxlanVniConfig,
+    DEFAULT_VRF, FhrpProtocol, IpPrefix, Ipv4Prefix, Ipv6Prefix, NeutralConfig, NeutralInterface,
+    SwitchportMode, TunnelConfig, VlanRewrite, VxlanVniConfig,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
@@ -138,36 +139,14 @@ fn collect_base_wire_vlans(
             }
         }
         Some(SwitchportMode::Trunk) => {
-            let raw_native = iface.native_vlan().unwrap_or(1);
-            let allowed = iface.allowed_vlans();
-            let native_vlan = if allowed.is_none_or(|a| a.contains(&raw_native)) {
-                snapshot
-                    .is_vlan_active(device_name, raw_native)
-                    .then_some(raw_native)
-            } else {
-                None
-            };
+            let device = snapshot.device(device_name);
+            let explicit = device
+                .is_some_and(|d| snapshot.device_requires_explicit_vlan_definition(device_name, d));
+            let (native_vlan, tagged_vlans) = resolve_trunk_framing(device, explicit, iface);
             if let Some(nv) = native_vlan {
                 map.entry(None).or_default().insert(Some(nv));
             }
-            let tagged: BTreeSet<u16> = if let Some(allowed) = allowed {
-                allowed
-                    .iter()
-                    .filter(|&v| Some(v) != native_vlan && snapshot.is_vlan_active(device_name, v))
-                    .collect()
-            } else {
-                snapshot
-                    .device(device_name)
-                    .and_then(|dev| dev.neutral.vlans())
-                    .map_or_default(|vlans| {
-                        vlans
-                            .values()
-                            .filter(|v| v.active && Some(v.id) != native_vlan)
-                            .map(|v| v.id)
-                            .collect()
-                    })
-            };
-            for vid in tagged {
+            for vid in tagged_vlans {
                 map.entry(Some(vid)).or_default().insert(Some(vid));
             }
         }
@@ -255,14 +234,15 @@ fn mlag_peers_connected(
 ) -> bool {
     // Check explicit peer-link L1 wiring if L1 is present and both have peer_link configured.
     if let (Some(l1), Some(pl1), Some(pl2)) = (active_l1, &m1.peer_link, &m2.peer_link) {
-        let linked = l1.edges().iter().any(|e| {
-            let ep1_ok = is_interface_or_bundle_member(snapshot, &e.node1, n1, pl1)
-                && is_interface_or_bundle_member(snapshot, &e.node2, n2, pl2);
-            let ep2_ok = is_interface_or_bundle_member(snapshot, &e.node1, n2, pl2)
-                && is_interface_or_bundle_member(snapshot, &e.node2, n1, pl1);
-            ep1_ok || ep2_ok
-        });
-        if linked {
+        let matches_pair = |a, b| {
+            is_interface_or_bundle_member(snapshot, a, n1, pl1)
+                && is_interface_or_bundle_member(snapshot, b, n2, pl2)
+        };
+        if l1
+            .edges()
+            .iter()
+            .any(|e| matches_pair(&e.node1, &e.node2) || matches_pair(&e.node2, &e.node1))
+        {
             return true;
         }
     }
@@ -338,23 +318,14 @@ fn interface_local_vlans(
             }
         }
         Some(SwitchportMode::Trunk) => {
+            let device = snapshot.device(device_name);
+            let explicit = device
+                .is_some_and(|d| snapshot.device_requires_explicit_vlan_definition(device_name, d));
+            vlans = active_trunk_vlans(device, explicit, iface.allowed_vlans(), None);
             if let Some(nv) = iface.native_vlan()
                 && snapshot.is_vlan_active(device_name, nv)
             {
                 vlans.insert(nv);
-            }
-            if let Some(allowed) = iface.allowed_vlans() {
-                for v in allowed {
-                    if snapshot.is_vlan_active(device_name, v) {
-                        vlans.insert(v);
-                    }
-                }
-            } else if let Some(dev) = snapshot.device(device_name)
-                && let Some(dev_vlans) = dev.neutral.vlans()
-            {
-                for v in dev_vlans.values().filter(|v| v.active) {
-                    vlans.insert(v.id);
-                }
             }
         }
         None | Some(SwitchportMode::Routed) => {}
@@ -441,23 +412,14 @@ impl IpOwners {
 
         // 2. Host endpoint IPs.
         for host in snapshot.hosts().values() {
-            if !host.enabled {
-                continue;
-            }
-            let vrf = host.effective_vrf().to_string();
-            let ep = host.node_interface();
-            let vrf_map = owners.entry(vrf).or_default();
-            for p in &host.ipv4_addresses {
-                vrf_map
-                    .entry(IpAddr::V4(p.addr()))
-                    .or_default()
-                    .insert(ep.clone());
-            }
-            for p in &host.ipv6_addresses {
-                vrf_map
-                    .entry(IpAddr::V6(p.addr()))
-                    .or_default()
-                    .insert(ep.clone());
+            if host.enabled {
+                register_ip_addrs(
+                    &mut owners,
+                    host.effective_vrf(),
+                    &host.node_interface(),
+                    &host.ipv4_addresses,
+                    &host.ipv6_addresses,
+                );
             }
         }
 
@@ -488,6 +450,30 @@ impl IpOwners {
     }
 }
 
+fn register_ip_addrs(
+    owners: &mut BTreeMap<String, BTreeMap<IpAddr, BTreeSet<NodeInterface>>>,
+    vrf: &str,
+    ep: &NodeInterface,
+    v4: &[Ipv4Prefix],
+    v6: &[Ipv6Prefix],
+) {
+    if v4.is_empty() && v6.is_empty() {
+        return;
+    }
+    let vrf_map = if let Some(map) = owners.get_mut(vrf) {
+        map
+    } else {
+        owners.entry(vrf.to_string()).or_default()
+    };
+    for ip in v4
+        .iter()
+        .map(|p| IpAddr::V4(p.addr()))
+        .chain(v6.iter().map(|p| IpAddr::V6(p.addr())))
+    {
+        vrf_map.entry(ip).or_default().insert(ep.clone());
+    }
+}
+
 fn register_device_ip_owners(
     snapshot: &NetworkSnapshot,
     down_ipsec: &BTreeSet<NodeInterface>,
@@ -497,38 +483,22 @@ fn register_device_ip_owners(
         for iface in device.neutral.interfaces.values() {
             if !iface.enabled
                 || iface.bundle_id.is_some()
+                || is_switchport_l2(iface)
                 || (iface.ipv4_addresses().is_empty() && iface.ipv6_addresses().is_empty())
             {
-                continue;
-            }
-            if matches!(
-                iface.switchport_mode(),
-                Some(SwitchportMode::Access | SwitchportMode::Trunk)
-            ) {
                 continue;
             }
             let ep = NodeInterface::new(device_name.clone(), iface.name.clone());
             if down_ipsec.contains(&ep) {
                 continue;
             }
-            let vrf = iface.vrf().unwrap_or(DEFAULT_VRF);
-            let vrf_map = if let Some(map) = owners.get_mut(vrf) {
-                map
-            } else {
-                owners.entry(vrf.to_string()).or_default()
-            };
-            for p in iface.ipv4_addresses() {
-                vrf_map
-                    .entry(IpAddr::V4(p.addr()))
-                    .or_default()
-                    .insert(ep.clone());
-            }
-            for p in iface.ipv6_addresses() {
-                vrf_map
-                    .entry(IpAddr::V6(p.addr()))
-                    .or_default()
-                    .insert(ep.clone());
-            }
+            register_ip_addrs(
+                owners,
+                iface.vrf().unwrap_or(DEFAULT_VRF),
+                &ep,
+                iface.ipv4_addresses(),
+                iface.ipv6_addresses(),
+            );
         }
     }
 }
@@ -749,16 +719,9 @@ fn collect_tunnel_endpoints(snapshot: &NetworkSnapshot) -> Vec<TunnelEndpoint<'_
 
 fn collect_overlay_peering_subnets(iface: &NeutralInterface) -> Vec<IpPrefix> {
     let mut subnets = Vec::new();
-    for &p in iface.ipv4_addresses() {
-        if is_valid_ipv4_peering_address(p) {
-            subnets.push(IpPrefix::V4(p.canonical()));
-        }
-    }
-    for &p in iface.ipv6_addresses() {
-        if is_valid_ipv6_peering_address(p) {
-            subnets.push(IpPrefix::V6(p.canonical()));
-        }
-    }
+    for_each_peering_addr(iface.ipv4_addresses(), iface.ipv6_addresses(), |pfx, _| {
+        subnets.push(pfx);
+    });
     subnets
 }
 
@@ -771,31 +734,26 @@ fn tunnels_compatible(a: &TunnelEndpoint<'_>, b: &TunnelEndpoint<'_>) -> bool {
         && a.pre_shared_key == b.pre_shared_key
 }
 
+fn make_tunnel_edge(src: &TunnelEndpoint<'_>, dst: &TunnelEndpoint<'_>) -> TunnelEdge {
+    TunnelEdge {
+        node1: src.endpoint.clone(),
+        node2: dst.endpoint.clone(),
+        source_ip: src.source_ip,
+        destination_ip: dst.source_ip,
+        tunnel_key: src.tunnel_key,
+        is_ipsec: src.is_ipsec,
+        ipsec_profile: src.ipsec_profile.clone(),
+        vrf: src.vrf.clone(),
+    }
+}
+
 fn insert_tunnel_pair(
     edges: &mut BTreeSet<TunnelEdge>,
     a: &TunnelEndpoint<'_>,
     b: &TunnelEndpoint<'_>,
 ) {
-    edges.insert(TunnelEdge {
-        node1: a.endpoint.clone(),
-        node2: b.endpoint.clone(),
-        source_ip: a.source_ip,
-        destination_ip: b.source_ip,
-        tunnel_key: a.tunnel_key,
-        is_ipsec: a.is_ipsec,
-        ipsec_profile: a.ipsec_profile.clone(),
-        vrf: a.vrf.clone(),
-    });
-    edges.insert(TunnelEdge {
-        node1: b.endpoint.clone(),
-        node2: a.endpoint.clone(),
-        source_ip: b.source_ip,
-        destination_ip: a.source_ip,
-        tunnel_key: b.tunnel_key,
-        is_ipsec: b.is_ipsec,
-        ipsec_profile: b.ipsec_profile.clone(),
-        vrf: b.vrf.clone(),
-    });
+    edges.insert(make_tunnel_edge(a, b));
+    edges.insert(make_tunnel_edge(b, a));
 }
 
 fn pair_wildcard_tunnel_endpoints(
@@ -1035,46 +993,24 @@ pub fn synthesize_tunnel_l3_edges(
         if vrf1 != vrf2 {
             continue;
         }
-        for &p1 in i1.ipv4_addresses() {
-            if !is_valid_ipv4_peering_address(p1) {
-                continue;
-            }
-            for &p2 in i2.ipv4_addresses() {
-                if is_valid_ipv4_peering_address(p2)
-                    && p1.canonical() == p2.canonical()
-                    && p1.addr() != p2.addr()
-                {
+        let mut addrs1 = Vec::new();
+        for_each_peering_addr(i1.ipv4_addresses(), i1.ipv6_addresses(), |pfx, ip| {
+            addrs1.push((pfx, ip));
+        });
+        for_each_peering_addr(i2.ipv4_addresses(), i2.ipv6_addresses(), |pfx2, ip2| {
+            for &(pfx1, ip1) in &addrs1 {
+                if pfx1 == pfx2 && ip1 != ip2 {
                     out.insert(Layer3Edge::new(
                         te.node1.clone(),
                         te.node2.clone(),
-                        IpAddr::V4(p1.addr()),
-                        IpAddr::V4(p2.addr()),
-                        IpPrefix::V4(p1.canonical()),
+                        ip1,
+                        ip2,
+                        pfx1,
                         vrf1.to_string(),
                     ));
                 }
             }
-        }
-        for &p1 in i1.ipv6_addresses() {
-            if !is_valid_ipv6_peering_address(p1) {
-                continue;
-            }
-            for &p2 in i2.ipv6_addresses() {
-                if is_valid_ipv6_peering_address(p2)
-                    && p1.canonical() == p2.canonical()
-                    && p1.addr() != p2.addr()
-                {
-                    out.insert(Layer3Edge::new(
-                        te.node1.clone(),
-                        te.node2.clone(),
-                        IpAddr::V6(p1.addr()),
-                        IpAddr::V6(p2.addr()),
-                        IpPrefix::V6(p1.canonical()),
-                        vrf1.to_string(),
-                    ));
-                }
-            }
-        }
+        });
     }
     out.into_iter().collect()
 }
@@ -1171,30 +1107,20 @@ pub fn synthesize_vxlan_edges(snapshot: &NetworkSnapshot) -> Vec<VxlanEdge> {
                 if !vxlan_vteps_compatible(a.cfg, a.vtep_ip, b.cfg, b.vtep_ip) {
                     continue;
                 }
-                edges.insert(VxlanEdge {
+                let make_edge = |src: &VtepEntry<'_>, dst: &VtepEntry<'_>| VxlanEdge {
                     vni,
-                    is_l3: a.cfg.is_l3,
-                    node1: a.node.to_string(),
-                    vtep1: a.vtep_ip,
-                    node2: b.node.to_string(),
-                    vtep2: b.vtep_ip,
-                    udp_port: a.cfg.udp_port,
-                    vlan1: a.cfg.vlan,
-                    vlan2: b.cfg.vlan,
-                    vrf: a.cfg.vrf.clone().or_else(|| b.cfg.vrf.clone()),
-                });
-                edges.insert(VxlanEdge {
-                    vni,
-                    is_l3: b.cfg.is_l3,
-                    node1: b.node.to_string(),
-                    vtep1: b.vtep_ip,
-                    node2: a.node.to_string(),
-                    vtep2: a.vtep_ip,
-                    udp_port: b.cfg.udp_port,
-                    vlan1: b.cfg.vlan,
-                    vlan2: a.cfg.vlan,
-                    vrf: b.cfg.vrf.clone().or_else(|| a.cfg.vrf.clone()),
-                });
+                    is_l3: src.cfg.is_l3,
+                    node1: src.node.to_string(),
+                    vtep1: src.vtep_ip,
+                    node2: dst.node.to_string(),
+                    vtep2: dst.vtep_ip,
+                    udp_port: src.cfg.udp_port,
+                    vlan1: src.cfg.vlan,
+                    vlan2: dst.cfg.vlan,
+                    vrf: src.cfg.vrf.clone().or_else(|| dst.cfg.vrf.clone()),
+                };
+                edges.insert(make_edge(a, b));
+                edges.insert(make_edge(b, a));
             }
         }
     }

@@ -129,6 +129,17 @@ fn emit_panos_interfaces_and_zones(model: &NeutralConfig, lines: &mut Vec<String
     }
 }
 
+fn emit_panos_list<I, S>(lines: &mut Vec<String>, base: &str, key: &str, items: I)
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    let joined: Vec<String> = items.into_iter().map(|s| s.as_ref().to_string()).collect();
+    if !joined.is_empty() {
+        lines.push(format!("{base} {key} [ {} ]", joined.join(" ")));
+    }
+}
+
 fn emit_panos_routes_and_apps(model: &NeutralConfig, lines: &mut Vec<String>) {
     for route in &model.routing.static_routes {
         if let IpPrefix::V4(v4) = route.prefix {
@@ -142,39 +153,27 @@ fn emit_panos_routes_and_apps(model: &NeutralConfig, lines: &mut Vec<String>) {
             } else {
                 route.vrf.as_str()
             };
-            lines.push(format!(
-                "set network virtual-router {vr} routing-table ip static-route {rname} destination {v4}"
-            ));
+            let rbase =
+                format!("set network virtual-router {vr} routing-table ip static-route {rname}");
+            lines.push(format!("{rbase} destination {v4}"));
             match &route.next_hop {
                 StaticRouteNextHop::Ip { address } => {
-                    lines.push(format!(
-                        "set network virtual-router {vr} routing-table ip static-route {rname} nexthop ip-address {address}"
-                    ));
+                    lines.push(format!("{rbase} nexthop ip-address {address}"));
                 }
                 StaticRouteNextHop::InterfaceAndIp { interface, address } => {
-                    lines.push(format!(
-                        "set network virtual-router {vr} routing-table ip static-route {rname} nexthop ip-address {address}"
-                    ));
-                    lines.push(format!(
-                        "set network virtual-router {vr} routing-table ip static-route {rname} interface {interface}"
-                    ));
+                    lines.push(format!("{rbase} nexthop ip-address {address}"));
+                    lines.push(format!("{rbase} interface {interface}"));
                 }
                 StaticRouteNextHop::Interface { interface } => {
-                    lines.push(format!(
-                        "set network virtual-router {vr} routing-table ip static-route {rname} interface {interface}"
-                    ));
+                    lines.push(format!("{rbase} interface {interface}"));
                 }
                 StaticRouteNextHop::Discard => {
-                    lines.push(format!(
-                        "set network virtual-router {vr} routing-table ip static-route {rname} nexthop discard"
-                    ));
+                    lines.push(format!("{rbase} nexthop discard"));
                 }
                 StaticRouteNextHop::NextVrf { .. } => {}
             }
             if let Some(metric) = route.admin_distance {
-                lines.push(format!(
-                    "set network virtual-router {vr} routing-table ip static-route {rname} metric {metric}"
-                ));
+                lines.push(format!("{rbase} metric {metric}"));
             }
         }
     }
@@ -184,39 +183,33 @@ fn emit_panos_routes_and_apps(model: &NeutralConfig, lines: &mut Vec<String>) {
         .into_iter()
         .flat_map(|s| s.application_groups.values())
     {
-        if !group.members.is_empty() {
-            lines.push(format!(
-                "set vsys vsys1 application-group {} members [ {} ]",
-                group.name,
-                group.members.join(" ")
-            ));
-        }
+        emit_panos_list(
+            lines,
+            &format!("set vsys vsys1 application-group {}", group.name),
+            "members",
+            &group.members,
+        );
     }
 }
 
 fn emit_panos_policies(model: &NeutralConfig, lines: &mut Vec<String>) {
     for rule in model.zone_policies() {
         let base = format!("set vsys vsys1 rulebase security rules {}", rule.name);
-        if !rule.src_zones.is_empty() {
-            let zs: Vec<&str> = rule.src_zones.iter().collect();
-            lines.push(format!("{base} from [ {} ]", zs.join(" ")));
-        }
-        if !rule.dst_zones.is_empty() {
-            let zs: Vec<&str> = rule.dst_zones.iter().collect();
-            lines.push(format!("{base} to [ {} ]", zs.join(" ")));
-        }
-        if !rule.src_prefixes.is_empty() {
-            let srcs: Vec<String> = rule.src_prefixes.iter().map(ToString::to_string).collect();
-            lines.push(format!("{base} source [ {} ]", srcs.join(" ")));
-        }
-        if !rule.dst_prefixes.is_empty() {
-            let dsts: Vec<String> = rule.dst_prefixes.iter().map(ToString::to_string).collect();
-            lines.push(format!("{base} destination [ {} ]", dsts.join(" ")));
-        }
-        if !rule.applications.is_empty() {
-            let apps: Vec<&str> = rule.applications.iter().collect();
-            lines.push(format!("{base} application [ {} ]", apps.join(" ")));
-        }
+        emit_panos_list(lines, &base, "from", rule.src_zones.iter());
+        emit_panos_list(lines, &base, "to", rule.dst_zones.iter());
+        emit_panos_list(
+            lines,
+            &base,
+            "source",
+            rule.src_prefixes.iter().map(ToString::to_string),
+        );
+        emit_panos_list(
+            lines,
+            &base,
+            "destination",
+            rule.dst_prefixes.iter().map(ToString::to_string),
+        );
+        emit_panos_list(lines, &base, "application", rule.applications.iter());
         let act = match rule.action {
             AclAction::Permit => "allow",
             AclAction::Deny => "deny",
@@ -1820,88 +1813,67 @@ fn parse_bgp_rule_update_attr(slice: &[String], rule: &mut PendingBgpRule) -> Op
     }
 }
 
+fn find_rule_header<'a>(tokens: &'a [String], kind: &str) -> Option<(&'a str, usize)> {
+    let pos = tokens
+        .windows(2)
+        .position(|w| w[0] == kind && w[1] == "rules")?;
+    if pos + 3 >= tokens.len() {
+        return None;
+    }
+    let mut start = pos + 3;
+    // Skip inline PAN-OS 9+ `uuid <val>` token if present on flat set lines.
+    if start + 1 < tokens.len() && tokens[start].eq_ignore_ascii_case("uuid") {
+        start += 2;
+    }
+    Some((tokens[pos + 2].as_str(), start))
+}
+
+fn extend_bracket_list(rest: &[String], target: &mut Vec<String>) -> usize {
+    let (vals, c) = parse_bracket_list_slice(rest);
+    target.extend(vals);
+    1 + c.max(1)
+}
+
 fn handle_security_rule(
     tokens: &[String],
     vsys: Option<&str>,
     state: &mut PanosParseState,
 ) -> bool {
-    let Some(pos) = tokens
-        .windows(2)
-        .position(|w| w[0] == "security" && w[1] == "rules")
-    else {
+    let Some((rname, mut i)) = find_rule_header(tokens, "security") else {
         return false;
     };
-    if pos + 3 >= tokens.len() {
-        return false;
-    }
-    let rname = tokens[pos + 2].clone();
-    let tier = detect_rulebase_tier(tokens);
-    let rule = match tier {
-        RulebaseTier::Pre => state.pre_rules.entry_mut(rname),
-        RulebaseTier::Local => state.local_rules.entry_mut(rname),
-        RulebaseTier::Post => state.post_rules.entry_mut(rname),
+    let rule = match detect_rulebase_tier(tokens) {
+        RulebaseTier::Pre => state.pre_rules.entry_mut(rname.to_string()),
+        RulebaseTier::Local => state.local_rules.entry_mut(rname.to_string()),
+        RulebaseTier::Post => state.post_rules.entry_mut(rname.to_string()),
     };
     if rule.vsys.is_none() {
         rule.vsys = vsys.map(str::to_string);
     }
 
-    let mut i = pos + 3;
-    // Skip inline PAN-OS 9+ `uuid <val>` token if present on flat set lines.
-    if i + 1 < tokens.len() && tokens[i].eq_ignore_ascii_case("uuid") {
-        i += 2;
-    }
-    while i < tokens.len() {
-        let field = tokens[i].as_str();
+    while i + 1 < tokens.len() {
         let rest = &tokens[i + 1..];
-        if rest.is_empty() {
-            break;
-        }
-        match field {
-            "from" => {
-                let (vals, c) = parse_bracket_list_slice(rest);
-                rule.src_zones.extend(vals);
-                i += 1 + c.max(1);
-            }
-            "to" => {
-                let (vals, c) = parse_bracket_list_slice(rest);
-                rule.dst_zones.extend(vals);
-                i += 1 + c.max(1);
-            }
-            "source" => {
-                let (vals, c) = parse_bracket_list_slice(rest);
-                rule.src_addrs.extend(vals);
-                i += 1 + c.max(1);
-            }
-            "destination" => {
-                let (vals, c) = parse_bracket_list_slice(rest);
-                rule.dst_addrs.extend(vals);
-                i += 1 + c.max(1);
-            }
-            "application" => {
-                let (vals, c) = parse_bracket_list_slice(rest);
-                rule.applications.extend(vals);
-                i += 1 + c.max(1);
-            }
-            "service" => {
-                let (vals, c) = parse_bracket_list_slice(rest);
-                rule.services.extend(vals);
-                i += 1 + c.max(1);
-            }
+        i += match tokens[i].as_str() {
+            "from" => extend_bracket_list(rest, &mut rule.src_zones),
+            "to" => extend_bracket_list(rest, &mut rule.dst_zones),
+            "source" => extend_bracket_list(rest, &mut rule.src_addrs),
+            "destination" => extend_bracket_list(rest, &mut rule.dst_addrs),
+            "application" => extend_bracket_list(rest, &mut rule.applications),
+            "service" => extend_bracket_list(rest, &mut rule.services),
             "action" => {
-                let act = rest[0].to_ascii_lowercase();
-                rule.action = Some(if act == "allow" {
+                rule.action = Some(if rest[0].eq_ignore_ascii_case("allow") {
                     AclAction::Permit
                 } else {
                     AclAction::Deny
                 });
-                i += 2;
+                2
             }
             "disabled" => {
                 rule.disabled = rest[0].eq_ignore_ascii_case("yes");
-                i += 2;
+                2
             }
-            _ => i += 1,
-        }
+            _ => 1,
+        };
     }
     true
 }
@@ -1911,70 +1883,35 @@ fn handle_nat_rule(
     vsys: Option<&str>,
     nat_rules: &mut OrderedMap<PendingNatRule>,
 ) {
-    let Some(pos) = tokens
-        .windows(2)
-        .position(|w| w[0] == "nat" && w[1] == "rules")
-    else {
+    let Some((rname, mut i)) = find_rule_header(tokens, "nat") else {
         return;
     };
-    if pos + 3 >= tokens.len() {
-        return;
-    }
-    let rname = tokens[pos + 2].clone();
-    let nat = nat_rules.entry_mut(rname);
+    let nat = nat_rules.entry_mut(rname.to_string());
     if nat.vsys.is_none() {
         nat.vsys = vsys.map(str::to_string);
     }
 
-    let mut i = pos + 3;
-    if i + 1 < tokens.len() && tokens[i].eq_ignore_ascii_case("uuid") {
-        i += 2;
-    }
-    while i < tokens.len() {
-        let field = tokens[i].as_str();
+    while i + 1 < tokens.len() {
         let rest = &tokens[i + 1..];
-        if rest.is_empty() {
-            break;
-        }
-        match field {
-            "from" => {
-                let (vals, c) = parse_bracket_list_slice(rest);
-                nat.src_zones.extend(vals);
-                i += 1 + c.max(1);
-            }
-            "to" => {
-                let (vals, c) = parse_bracket_list_slice(rest);
-                nat.dst_zones.extend(vals);
-                i += 1 + c.max(1);
-            }
-            "source" => {
-                let (vals, c) = parse_bracket_list_slice(rest);
-                nat.src_addrs.extend(vals);
-                i += 1 + c.max(1);
-            }
-            "destination" => {
-                let (vals, c) = parse_bracket_list_slice(rest);
-                nat.dst_addrs.extend(vals);
-                i += 1 + c.max(1);
-            }
+        i += match tokens[i].as_str() {
+            "from" => extend_bracket_list(rest, &mut nat.src_zones),
+            "to" => extend_bracket_list(rest, &mut nat.dst_zones),
+            "source" => extend_bracket_list(rest, &mut nat.src_addrs),
+            "destination" => extend_bracket_list(rest, &mut nat.dst_addrs),
             "to-interface" => {
                 nat.to_interface = Some(rest[0].clone());
-                i += 2;
+                2
             }
             "disabled" => {
                 nat.disabled = rest[0].eq_ignore_ascii_case("yes");
-                i += 2;
+                2
             }
-            "source-translation" => {
-                let consumed = parse_panos_src_translation(rest, nat);
-                i += 1 + consumed.max(1);
-            }
+            "source-translation" => 1 + parse_panos_src_translation(rest, nat).max(1),
             "destination-translation" | "dynamic-destination-translation" => {
-                let consumed = parse_panos_dst_translation(rest, nat);
-                i += 1 + consumed.max(1);
+                1 + parse_panos_dst_translation(rest, nat).max(1)
             }
-            _ => i += 1,
-        }
+            _ => 1,
+        };
     }
 }
 
@@ -2262,6 +2199,49 @@ fn finalize_panos_security_rules(
     }
 }
 
+fn resolve_nat_translated_prefix(
+    ip: Option<Ipv4Addr>,
+    ref_name: Option<&String>,
+    vsys_ref: Option<&str>,
+    addr_book: &ScopedAddressBook,
+) -> Option<Ipv4Prefix> {
+    ip.and_then(|a| Ipv4Prefix::new(a, 32).ok()).or_else(|| {
+        ref_name.and_then(|r| {
+            addr_book
+                .resolve_refs(vsys_ref, std::slice::from_ref(r))
+                .into_iter()
+                .next()
+        })
+    })
+}
+
+fn first_non_any_zone(zones: &[String]) -> Option<String> {
+    zones
+        .first()
+        .filter(|z| !z.eq_ignore_ascii_case("any"))
+        .cloned()
+}
+
+const fn new_panos_nat_rule(name: String, direction: NatDirection, kind: NatKind) -> NatRule {
+    NatRule {
+        name,
+        direction,
+        kind,
+        match_acl: None,
+        match_prefix: None,
+        translated_prefix: None,
+        ip_protocol: None,
+        match_port: None,
+        translated_port: None,
+        pool_name: None,
+        interface: None,
+        vrf: None,
+        overload: false,
+        match_route_map: None,
+        reversible: false,
+    }
+}
+
 fn finalize_panos_nat_rules(
     nat_rules: OrderedMap<PendingNatRule>,
     addr_book: &ScopedAddressBook,
@@ -2280,88 +2260,42 @@ fn finalize_panos_nat_rules(
             .resolve_refs(vsys_ref, &pending.dst_addrs)
             .into_iter()
             .next();
-        let resolved_t_src = pending
-            .translated_src
-            .and_then(|ip| Ipv4Prefix::new(ip, 32).ok())
-            .or_else(|| {
-                pending.translated_src_ref.as_ref().and_then(|r| {
-                    addr_book
-                        .resolve_refs(vsys_ref, std::slice::from_ref(r))
-                        .into_iter()
-                        .next()
-                })
-            });
-        let has_src_nat = resolved_t_src.is_some()
+        let resolved_t_src = resolve_nat_translated_prefix(
+            pending.translated_src,
+            pending.translated_src_ref.as_ref(),
+            vsys_ref,
+            addr_book,
+        );
+        if resolved_t_src.is_some()
             || pending.src_nat_interface.is_some()
-            || pending.src_nat_kind.is_some();
-        if has_src_nat {
-            let iface = pending
+            || pending.src_nat_kind.is_some()
+        {
+            let mut rule = new_panos_nat_rule(
+                name.clone(),
+                NatDirection::Source,
+                pending.src_nat_kind.unwrap_or(NatKind::DynamicPool),
+            );
+            rule.match_prefix = src_prefix.map(IpPrefix::V4);
+            rule.translated_prefix = resolved_t_src.map(IpPrefix::V4);
+            rule.interface = pending
                 .src_nat_interface
                 .or_else(|| pending.to_interface.clone())
-                .or_else(|| {
-                    pending
-                        .dst_zones
-                        .first()
-                        .filter(|z| !z.eq_ignore_ascii_case("any"))
-                        .cloned()
-                });
-            let kind = pending.src_nat_kind.unwrap_or(NatKind::DynamicPool);
-            let overload = if pending.src_nat_kind.is_some() {
-                pending.src_nat_overload
-            } else {
-                true
-            };
-            model.security_mut().nat_rules.push(NatRule {
-                name: name.clone(),
-                direction: NatDirection::Source,
-                kind,
-                match_acl: None,
-                match_prefix: src_prefix.map(IpPrefix::V4),
-                translated_prefix: resolved_t_src.map(IpPrefix::V4),
-                ip_protocol: None,
-                match_port: None,
-                translated_port: None,
-                pool_name: None,
-                interface: iface,
-                vrf: None,
-                overload,
-                match_route_map: None,
-                reversible: false,
-            });
+                .or_else(|| first_non_any_zone(&pending.dst_zones));
+            rule.overload = pending.src_nat_kind.is_none() || pending.src_nat_overload;
+            model.security_mut().nat_rules.push(rule);
         }
-        let resolved_t_dst = pending
-            .translated_dst
-            .and_then(|ip| Ipv4Prefix::new(ip, 32).ok())
-            .or_else(|| {
-                pending.translated_dst_ref.as_ref().and_then(|r| {
-                    addr_book
-                        .resolve_refs(vsys_ref, std::slice::from_ref(r))
-                        .into_iter()
-                        .next()
-                })
-            });
-        if let Some(t_pfx) = resolved_t_dst {
-            model.security_mut().nat_rules.push(NatRule {
-                name,
-                direction: NatDirection::Destination,
-                kind: NatKind::Static,
-                match_acl: None,
-                match_prefix: dst_prefix.map(IpPrefix::V4),
-                translated_prefix: Some(IpPrefix::V4(t_pfx)),
-                ip_protocol: None,
-                match_port: None,
-                translated_port: pending.translated_dst_port,
-                pool_name: None,
-                interface: pending
-                    .src_zones
-                    .first()
-                    .filter(|z| !z.eq_ignore_ascii_case("any"))
-                    .cloned(),
-                vrf: None,
-                overload: false,
-                match_route_map: None,
-                reversible: false,
-            });
+        if let Some(t_pfx) = resolve_nat_translated_prefix(
+            pending.translated_dst,
+            pending.translated_dst_ref.as_ref(),
+            vsys_ref,
+            addr_book,
+        ) {
+            let mut rule = new_panos_nat_rule(name, NatDirection::Destination, NatKind::Static);
+            rule.match_prefix = dst_prefix.map(IpPrefix::V4);
+            rule.translated_prefix = Some(IpPrefix::V4(t_pfx));
+            rule.translated_port = pending.translated_dst_port;
+            rule.interface = first_non_any_zone(&pending.src_zones);
+            model.security_mut().nat_rules.push(rule);
         }
     }
 }
@@ -2568,32 +2502,28 @@ fn apply_panos_bgp_redistribution(
 }
 
 fn set_bgp_redist_proto(proc: &mut BgpProcess, proto: &str, policy: Option<&str>) {
-    match proto {
-        "static" => {
-            proc.redistribute_static = true;
-            if let Some(p) = policy {
-                proc.redistribute_static_policy = Some(p.to_string());
-            }
-        }
-        "connect" | "connected" => {
-            proc.redistribute_connected = true;
-            if let Some(p) = policy {
-                proc.redistribute_connected_policy = Some(p.to_string());
-            }
-        }
-        "ospf" => {
-            proc.redistribute_ospf = true;
-            if let Some(p) = policy {
-                proc.redistribute_ospf_policy = Some(p.to_string());
-            }
-        }
-        "rip" => {
-            proc.redistribute_rip = true;
-            if let Some(p) = policy {
-                proc.redistribute_rip_policy = Some(p.to_string());
-            }
-        }
-        _ => {}
+    let (flag, slot) = match proto {
+        "static" => (
+            &mut proc.redistribute_static,
+            &mut proc.redistribute_static_policy,
+        ),
+        "connect" | "connected" => (
+            &mut proc.redistribute_connected,
+            &mut proc.redistribute_connected_policy,
+        ),
+        "ospf" => (
+            &mut proc.redistribute_ospf,
+            &mut proc.redistribute_ospf_policy,
+        ),
+        "rip" => (
+            &mut proc.redistribute_rip,
+            &mut proc.redistribute_rip_policy,
+        ),
+        _ => return,
+    };
+    *flag = true;
+    if let Some(p) = policy {
+        *slot = Some(p.to_string());
     }
 }
 
@@ -2785,21 +2715,14 @@ fn resolve_addr_refs(refs: &[String], addresses: &BTreeMap<String, Ipv4Prefix>) 
 }
 
 fn apply_panos_service(service: &str, rule: &mut ZonePolicyRule) {
-    let lower = service.to_ascii_lowercase();
-    match lower.as_str() {
-        "service-http" => {
-            rule.ip_protocols.push(IpProtocol::Tcp);
-            if let Ok(r) = PortRange::new(80, 80) {
-                rule.dst_ports.push(r);
-            }
-        }
-        "service-https" => {
-            rule.ip_protocols.push(IpProtocol::Tcp);
-            if let Ok(r) = PortRange::new(443, 443) {
-                rule.dst_ports.push(r);
-            }
-        }
-        _ => {}
+    let port = match service.to_ascii_lowercase().as_str() {
+        "service-http" => 80,
+        "service-https" => 443,
+        _ => return,
+    };
+    rule.ip_protocols.push(IpProtocol::Tcp);
+    if let Ok(r) = PortRange::new(port, port) {
+        rule.dst_ports.push(r);
     }
 }
 

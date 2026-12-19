@@ -529,32 +529,28 @@ fn parse_gaia_route_redistribution(state: &mut GaiaParseState, toks: &[&str]) {
 
     if toks.len() >= 4 && toks[1] == "to" && toks[2] == "bgp-as" {
         let proc = state.ensure_bgp();
-        match src_proto {
-            "interface" | "direct" | "connected" | "kernel" => {
-                proc.redistribute_connected = true;
-                if rm.is_some() {
-                    proc.redistribute_connected_policy = rm;
-                }
-            }
-            "static-route" | "static" => {
-                proc.redistribute_static = true;
-                if rm.is_some() {
-                    proc.redistribute_static_policy = rm;
-                }
-            }
-            "ospf2" | "ospf2ase" | "ospf" => {
-                proc.redistribute_ospf = true;
-                if rm.is_some() {
-                    proc.redistribute_ospf_policy = rm;
-                }
-            }
-            "rip" => {
-                proc.redistribute_rip = true;
-                if rm.is_some() {
-                    proc.redistribute_rip_policy = rm;
-                }
-            }
-            _ => {}
+        let (flag, slot) = match src_proto {
+            "interface" | "direct" | "connected" | "kernel" => (
+                &mut proc.redistribute_connected,
+                &mut proc.redistribute_connected_policy,
+            ),
+            "static-route" | "static" => (
+                &mut proc.redistribute_static,
+                &mut proc.redistribute_static_policy,
+            ),
+            "ospf2" | "ospf2ase" | "ospf" => (
+                &mut proc.redistribute_ospf,
+                &mut proc.redistribute_ospf_policy,
+            ),
+            "rip" => (
+                &mut proc.redistribute_rip,
+                &mut proc.redistribute_rip_policy,
+            ),
+            _ => return,
+        };
+        *flag = true;
+        if rm.is_some() {
+            *slot = rm;
         }
     } else if toks.len() >= 3 && toks[1] == "to" && matches!(toks[2], "ospf2" | "ospf") {
         let inst = if toks.len() >= 5 && toks[3] == "instance" {
@@ -573,6 +569,47 @@ fn parse_gaia_route_redistribution(state: &mut GaiaParseState, toks: &[&str]) {
             _ => {}
         }
     }
+}
+
+fn push_gaia_prefix_list_match<'a>(
+    state: &'a mut GaiaParseState,
+    prefix_list_name: String,
+    action: AclAction,
+    prefix: IpPrefix,
+    rest: &[&str],
+    pol_name: &str,
+    stmt_seq: u32,
+) -> &'a mut RoutePolicyStatement {
+    let (min_prefix_len, max_prefix_len) = parse_gaia_prefix_bounds(prefix, rest);
+    state
+        .neutral
+        .defined_structures_mut()
+        .insert(StructureId::new(
+            StructureKind::PrefixList,
+            &prefix_list_name,
+        ));
+    let pl = state
+        .neutral
+        .policy_mut()
+        .prefix_lists
+        .entry(prefix_list_name.clone())
+        .or_insert_with(|| PrefixList {
+            name: prefix_list_name.clone(),
+            entries: Vec::new(),
+        });
+    let entry_seq = u32::try_from((pl.entries.len() + 1) * 10).unwrap_or(u32::MAX);
+    pl.entries.push(PrefixListEntry {
+        sequence: Some(entry_seq),
+        action,
+        prefix,
+        min_prefix_len,
+        max_prefix_len,
+    });
+    let stmt = state.ensure_route_policy_stmt(pol_name, stmt_seq);
+    if !stmt.match_prefix_lists.contains(&prefix_list_name) {
+        stmt.match_prefix_lists.push(prefix_list_name);
+    }
+    stmt
 }
 
 #[allow(clippy::too_many_lines)]
@@ -597,33 +634,15 @@ fn parse_gaia_routemap(state: &mut GaiaParseState, toks: &[&str]) {
         }
         ["match", "network", pfx_s, rest @ ..] => {
             if let Some(prefix) = parse_gaia_prefix(pfx_s) {
-                let (min_len, max_len) = parse_gaia_prefix_bounds(prefix, rest);
-                let pl_name = format!("cp_rm_{name}_{seq}");
-                state
-                    .neutral
-                    .defined_structures_mut()
-                    .insert(StructureId::new(StructureKind::PrefixList, &pl_name));
-                let pl = state
-                    .neutral
-                    .policy_mut()
-                    .prefix_lists
-                    .entry(pl_name.clone())
-                    .or_insert_with(|| PrefixList {
-                        name: pl_name.clone(),
-                        entries: Vec::new(),
-                    });
-                let entry_seq = u32::try_from((pl.entries.len() + 1) * 10).unwrap_or(u32::MAX);
-                pl.entries.push(PrefixListEntry {
-                    sequence: Some(entry_seq),
-                    action: AclAction::Permit,
+                let _ = push_gaia_prefix_list_match(
+                    state,
+                    format!("cp_rm_{name}_{seq}"),
+                    AclAction::Permit,
                     prefix,
-                    min_prefix_len: min_len,
-                    max_prefix_len: max_len,
-                });
-                let stmt = state.ensure_route_policy_stmt(&name, seq);
-                if !stmt.match_prefix_lists.contains(&pl_name) {
-                    stmt.match_prefix_lists.push(pl_name);
-                }
+                    rest,
+                    &name,
+                    seq,
+                );
             }
         }
         ["match", "community", comm, ..] => {
@@ -716,42 +735,21 @@ fn parse_gaia_inbound_route_filter(state: &mut GaiaParseState, toks: &[&str]) {
             let Some(prefix) = parse_gaia_prefix(pfx_s) else {
                 return;
             };
-            let is_deny = rest.contains(&"restrict") || rest.contains(&"deny");
-            let (min_len, max_len) = parse_gaia_prefix_bounds(prefix, rest);
-            let prefix_list_name = format!("cp_inbound_bgp_{asn}_pfx");
-            state
-                .neutral
-                .defined_structures_mut()
-                .insert(StructureId::new(
-                    StructureKind::PrefixList,
-                    &prefix_list_name,
-                ));
-            let pl = state
-                .neutral
-                .policy_mut()
-                .prefix_lists
-                .entry(prefix_list_name.clone())
-                .or_insert_with(|| PrefixList {
-                    name: prefix_list_name.clone(),
-                    entries: Vec::new(),
-                });
-            let entry_seq = u32::try_from((pl.entries.len() + 1) * 10).unwrap_or(u32::MAX);
-            pl.entries.push(PrefixListEntry {
-                sequence: Some(entry_seq),
-                action: if is_deny {
-                    AclAction::Deny
-                } else {
-                    AclAction::Permit
-                },
+            let action = if rest.contains(&"restrict") || rest.contains(&"deny") {
+                AclAction::Deny
+            } else {
+                AclAction::Permit
+            };
+            push_gaia_prefix_list_match(
+                state,
+                format!("cp_inbound_bgp_{asn}_pfx"),
+                action,
                 prefix,
-                min_prefix_len: min_len,
-                max_prefix_len: max_len,
-            });
-            let stmt = state.ensure_route_policy_stmt(&pol_name, 10);
-            stmt.action = RoutePolicyAction::Permit;
-            if !stmt.match_prefix_lists.contains(&prefix_list_name) {
-                stmt.match_prefix_lists.push(prefix_list_name);
-            }
+                rest,
+                &pol_name,
+                10,
+            )
+            .action = RoutePolicyAction::Permit;
         }
         ["accept-all-ipv4", ..] => {
             state.ensure_route_policy_stmt(&pol_name, 1000).action = RoutePolicyAction::Permit;

@@ -365,12 +365,9 @@ fn parse_cumulus_nclu(input: &str) -> NeutralConfig {
                             iface.l3_mut().ipv4_addresses.push(pfx);
                         }
                     } else if toks.len() >= 4 && toks[2] == "vrf" {
-                        let vrf = toks[3].to_string();
-                        model.vrfs.entry(vrf.clone()).or_insert_with(|| NeutralVrf {
-                            name: vrf.clone(),
-                            ..NeutralVrf::default()
-                        });
-                        ensure_interface(&mut model, &svi_name).l3_mut().vrf = Some(vrf);
+                        ensure_vrf(&mut model, toks[3]);
+                        ensure_interface(&mut model, &svi_name).l3_mut().vrf =
+                            Some(toks[3].to_string());
                     } else if toks.len() >= 3 && matches!(toks[2], "pim" | "igmp") {
                         apply_nclu_interface_attrs(&svi_name, &toks[2..], &mut model);
                     }
@@ -378,10 +375,7 @@ fn parse_cumulus_nclu(input: &str) -> NeutralConfig {
             }
             "vrf" if toks.len() >= 2 => {
                 let vrf = toks[1].to_string();
-                model.vrfs.entry(vrf.clone()).or_insert_with(|| NeutralVrf {
-                    name: vrf.clone(),
-                    ..NeutralVrf::default()
-                });
+                ensure_vrf(&mut model, &vrf);
                 if toks.len() >= 4
                     && toks[2] == "vni"
                     && let Ok(vni) = toks[3].parse::<u32>()
@@ -504,14 +498,7 @@ fn parse_cumulus_nclu(input: &str) -> NeutralConfig {
     }
 
     for proc in &mut model.routing.bgp_processes {
-        let groups = proc.peer_groups.clone();
-        for nbr in proc.neighbors.values_mut() {
-            if let Some(pg_name) = &nbr.peer_group
-                && let Some(pg) = groups.get(pg_name)
-            {
-                nbr.apply_peer_group(pg);
-            }
-        }
+        proc.resolve_peer_group_inheritance();
     }
 
     model
@@ -641,17 +628,15 @@ fn parse_nclu_bgp(toks: &[&str], model: &mut NeutralConfig) {
         return;
     }
     let (vrf, rest) = if toks[0] == "vrf" && toks.len() >= 2 {
-        let v = toks[1];
-        model
-            .vrfs
-            .entry(v.to_string())
-            .or_insert_with(|| NeutralVrf {
-                name: v.to_string(),
-                ..NeutralVrf::default()
-            });
-        (v, &toks[2..])
+        ensure_vrf(model, toks[1]);
+        (toks[1], &toks[2..])
     } else {
         (DEFAULT_VRF, toks)
+    };
+    let rest = if rest.len() >= 3 && rest[0] == "ipv4" && rest[1] == "unicast" {
+        &rest[2..]
+    } else {
+        rest
     };
     if rest.is_empty() {
         return;
@@ -659,14 +644,12 @@ fn parse_nclu_bgp(toks: &[&str], model: &mut NeutralConfig) {
     match rest[0] {
         "autonomous-system" if rest.len() >= 2 => {
             if let Ok(asn) = rest[1].parse::<u32>() {
-                let proc = ensure_bgp_vrf(model, vrf, asn);
-                proc.local_as = asn;
+                ensure_bgp_vrf(model, vrf, asn).local_as = asn;
             }
         }
         "router-id" if rest.len() >= 2 => {
             if let Ok(rid) = rest[1].parse::<Ipv4Addr>() {
-                let proc = ensure_bgp_vrf(model, vrf, 0);
-                proc.router_id = Some(rid);
+                ensure_bgp_vrf(model, vrf, 0).router_id = Some(rid);
             }
         }
         "neighbor" if rest.len() >= 3 => {
@@ -675,8 +658,8 @@ fn parse_nclu_bgp(toks: &[&str], model: &mut NeutralConfig) {
                 ensure_interface(model, target);
                 if rest.len() >= 5 && rest[3] == "peer-group" {
                     let pg_name = rest[4];
-                    let proc = ensure_bgp_vrf(model, vrf, 0);
-                    proc.peer_groups
+                    ensure_bgp_vrf(model, vrf, 0)
+                        .peer_groups
                         .entry(pg_name.to_string())
                         .or_insert_with(|| BgpPeerGroup::new(pg_name));
                     model.structure_references_mut().push(StructureRef {
@@ -704,26 +687,6 @@ fn parse_nclu_bgp(toks: &[&str], model: &mut NeutralConfig) {
                 if !proc.networks.contains(&ip_pfx) {
                     proc.networks.push(ip_pfx);
                 }
-            }
-        }
-        "ipv4" if rest.len() >= 4 && rest[1] == "unicast" && rest[2] == "network" => {
-            if let Ok(pfx) = rest[3].parse::<Ipv4Prefix>() {
-                let proc = ensure_bgp_vrf(model, vrf, 0);
-                let ip_pfx = IpPrefix::V4(pfx);
-                if !proc.networks.contains(&ip_pfx) {
-                    proc.networks.push(ip_pfx);
-                }
-            }
-        }
-        "ipv4" if rest.len() >= 5 && rest[1] == "unicast" && rest[2] == "neighbor" => {
-            let _ = ensure_bgp_vrf(model, vrf, 0);
-            if let Some(bgp_idx) = model
-                .routing
-                .bgp_processes
-                .iter()
-                .position(|p| p.vrf == vrf)
-            {
-                parse_frr_bgp_neighbor(bgp_idx, &rest[3..], model);
             }
         }
         "l2vpn" if rest.len() >= 2 && rest[1] == "evpn" => {
@@ -938,14 +901,7 @@ fn parse_frr_conf_into(input: &str, model: &mut NeutralConfig) {
         if datacenter_defaults && !explicit_no_deterministic_med.contains(&idx) {
             proc.deterministic_med = true;
         }
-        let groups = proc.peer_groups.clone();
-        for nbr in proc.neighbors.values_mut() {
-            if let Some(pg_name) = &nbr.peer_group
-                && let Some(pg) = groups.get(pg_name)
-            {
-                nbr.apply_peer_group(pg);
-            }
-        }
+        proc.resolve_peer_group_inheritance();
     }
 }
 
@@ -1596,135 +1552,79 @@ fn parse_frr_remote_as(tok: &str, local_as: u32) -> Option<u32> {
     }
 }
 
-fn apply_frr_neighbor_attrs(nbr: &mut BgpNeighbor, attrs: &[&str], local_as: u32) {
-    match attrs {
-        ["remote-as", ras, ..] => {
-            if let Some(asn) = parse_frr_remote_as(ras, local_as) {
-                nbr.remote_as = Some(asn);
-            }
-        }
-        ["description", rest @ ..] if !rest.is_empty() => {
-            nbr.description = Some(rest.join(" "));
-        }
-        ["update-source", src, ..] => {
-            if let Ok(ip) = src.parse::<IpAddr>() {
-                nbr.local_address = Some(ip);
-            } else {
-                nbr.update_source = Some((*src).to_string());
-            }
-        }
-        ["ebgp-multihop", ttl, ..] => {
-            nbr.ebgp_multihop = ttl.parse::<u8>().ok();
-        }
-        ["ebgp-multihop"] => {
-            nbr.ebgp_multihop = Some(255);
-        }
-        ["next-hop-self", ..] => nbr.next_hop_self = true,
-        ["route-reflector-client", ..] => nbr.route_reflector_client = true,
-        ["send-community", ..] => nbr.send_community = true,
-        ["activate", ..] => nbr.activated = Some(true),
-        ["shutdown", ..] => nbr.enabled = false,
-        ["default-originate", "route-map", rm, ..] => {
-            nbr.default_originate = true;
-            nbr.default_originate_route_map = Some((*rm).to_string());
-        }
-        ["default-originate", ..] => nbr.default_originate = true,
-        ["route-map", rm, "in", ..] => nbr.import_policy = Some((*rm).to_string()),
-        ["route-map", rm, "out", ..] => nbr.export_policy = Some((*rm).to_string()),
-        ["capability", "extended-nexthop", ..] | ["extended-nexthop", ..] => {
-            nbr.extended_nexthop = true;
-        }
-        ["remove-private-AS" | "remove-private-as", tail @ ..] => {
-            nbr.remove_private_as = true;
-            for &opt in tail {
-                if opt.eq_ignore_ascii_case("all") {
-                    nbr.remove_private_as_all = true;
-                } else if opt.eq_ignore_ascii_case("replace-as") {
-                    nbr.remove_private_as_replace_as = true;
+macro_rules! apply_frr_common_bgp_peer_attrs {
+    ($target:expr, $attrs:expr, $local_as:expr) => {
+        match $attrs {
+            ["remote-as", ras, ..] => {
+                if let Some(asn) = parse_frr_remote_as(ras, $local_as) {
+                    $target.remote_as = Some(asn);
                 }
             }
-        }
-        ["local-as", asn_s, tail @ ..] => {
-            if let Ok(asn) = asn_s.parse::<u32>() {
-                nbr.local_as = Some(asn);
+            ["description", rest @ ..] if !rest.is_empty() => {
+                $target.description = Some(rest.join(" "));
+            }
+            ["update-source", src, ..] => {
+                if let Ok(ip) = src.parse::<IpAddr>() {
+                    $target.local_address = Some(ip);
+                } else {
+                    $target.update_source = Some((*src).to_string());
+                }
+            }
+            ["ebgp-multihop", ttl, ..] => $target.ebgp_multihop = ttl.parse::<u8>().ok(),
+            ["ebgp-multihop"] => $target.ebgp_multihop = Some(255),
+            ["next-hop-self", ..] => $target.next_hop_self = true,
+            ["route-reflector-client", ..] => $target.route_reflector_client = true,
+            ["send-community", ..] => $target.send_community = true,
+            ["shutdown", ..] => $target.enabled = false,
+            ["default-originate", "route-map", rm, ..] => {
+                $target.default_originate = true;
+                $target.default_originate_route_map = Some((*rm).to_string());
+            }
+            ["default-originate", ..] => $target.default_originate = true,
+            ["route-map", rm, "in", ..] => $target.import_policy = Some((*rm).to_string()),
+            ["route-map", rm, "out", ..] => $target.export_policy = Some((*rm).to_string()),
+            ["capability", "extended-nexthop", ..] | ["extended-nexthop", ..] => {
+                $target.extended_nexthop = true;
+            }
+            ["remove-private-AS" | "remove-private-as", tail @ ..] => {
+                $target.remove_private_as = true;
                 for &opt in tail {
-                    if opt.eq_ignore_ascii_case("no-prepend") {
-                        nbr.local_as_no_prepend = true;
+                    if opt.eq_ignore_ascii_case("all") {
+                        $target.remove_private_as_all = true;
                     } else if opt.eq_ignore_ascii_case("replace-as") {
-                        nbr.local_as_replace_as = true;
+                        $target.remove_private_as_replace_as = true;
                     }
                 }
             }
+            ["local-as", asn_s, tail @ ..] => {
+                if let Ok(asn) = asn_s.parse::<u32>() {
+                    $target.local_as = Some(asn);
+                    for &opt in tail {
+                        if opt.eq_ignore_ascii_case("no-prepend") {
+                            $target.local_as_no_prepend = true;
+                        } else if opt.eq_ignore_ascii_case("replace-as") {
+                            $target.local_as_replace_as = true;
+                        }
+                    }
+                }
+            }
+            ["allowas-in"] => $target.allowas_in = Some(3),
+            ["allowas-in", count_s, ..] => $target.allowas_in = count_s.parse::<u8>().ok(),
+            _ => {}
         }
-        ["allowas-in"] => nbr.allowas_in = Some(3),
-        ["allowas-in", count_s, ..] => nbr.allowas_in = count_s.parse::<u8>().ok(),
-        _ => {}
+    };
+}
+
+fn apply_frr_neighbor_attrs(nbr: &mut BgpNeighbor, attrs: &[&str], local_as: u32) {
+    if matches!(attrs, ["activate", ..]) {
+        nbr.activated = Some(true);
+        return;
     }
+    apply_frr_common_bgp_peer_attrs!(nbr, attrs, local_as);
 }
 
 fn apply_frr_peer_group_attrs(pg: &mut BgpPeerGroup, attrs: &[&str], local_as: u32) {
-    match attrs {
-        ["remote-as", ras, ..] => {
-            if let Some(asn) = parse_frr_remote_as(ras, local_as) {
-                pg.remote_as = Some(asn);
-            }
-        }
-        ["description", rest @ ..] if !rest.is_empty() => {
-            pg.description = Some(rest.join(" "));
-        }
-        ["update-source", src, ..] => {
-            if let Ok(ip) = src.parse::<IpAddr>() {
-                pg.local_address = Some(ip);
-            } else {
-                pg.update_source = Some((*src).to_string());
-            }
-        }
-        ["ebgp-multihop", ttl, ..] => {
-            pg.ebgp_multihop = ttl.parse::<u8>().ok();
-        }
-        ["ebgp-multihop"] => {
-            pg.ebgp_multihop = Some(255);
-        }
-        ["next-hop-self", ..] => pg.next_hop_self = true,
-        ["route-reflector-client", ..] => pg.route_reflector_client = true,
-        ["send-community", ..] => pg.send_community = true,
-        ["shutdown", ..] => pg.enabled = false,
-        ["default-originate", "route-map", rm, ..] => {
-            pg.default_originate = true;
-            pg.default_originate_route_map = Some((*rm).to_string());
-        }
-        ["default-originate", ..] => pg.default_originate = true,
-        ["route-map", rm, "in", ..] => pg.import_policy = Some((*rm).to_string()),
-        ["route-map", rm, "out", ..] => pg.export_policy = Some((*rm).to_string()),
-        ["capability", "extended-nexthop", ..] | ["extended-nexthop", ..] => {
-            pg.extended_nexthop = true;
-        }
-        ["remove-private-AS" | "remove-private-as", tail @ ..] => {
-            pg.remove_private_as = true;
-            for &opt in tail {
-                if opt.eq_ignore_ascii_case("all") {
-                    pg.remove_private_as_all = true;
-                } else if opt.eq_ignore_ascii_case("replace-as") {
-                    pg.remove_private_as_replace_as = true;
-                }
-            }
-        }
-        ["local-as", asn_s, tail @ ..] => {
-            if let Ok(asn) = asn_s.parse::<u32>() {
-                pg.local_as = Some(asn);
-                for &opt in tail {
-                    if opt.eq_ignore_ascii_case("no-prepend") {
-                        pg.local_as_no_prepend = true;
-                    } else if opt.eq_ignore_ascii_case("replace-as") {
-                        pg.local_as_replace_as = true;
-                    }
-                }
-            }
-        }
-        ["allowas-in"] => pg.allowas_in = Some(3),
-        ["allowas-in", count_s, ..] => pg.allowas_in = count_s.parse::<u8>().ok(),
-        _ => {}
-    }
+    apply_frr_common_bgp_peer_attrs!(pg, attrs, local_as);
 }
 
 fn parse_frr_route_map_header(rest: &str, model: &mut NeutralConfig) -> Option<(String, usize)> {
