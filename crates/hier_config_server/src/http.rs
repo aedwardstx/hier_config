@@ -19,11 +19,13 @@ use tower_http::compression::CompressionLayer;
 use tower_http::cors::{Any, CorsLayer};
 use utoipa::{OpenApi, ToSchema};
 
+use crate::assertions::{AssertionItem, AssertionsResponse, RunAssertionsRequest};
 use crate::auth::{Principal, auth_and_audit_middleware};
 use crate::datasets::{DatasetCatalogEntry, DatasetKind, PresetQuery};
 use crate::error::{ErrorBody, ServerError};
 use crate::mcp::mcp_http_handler;
 use crate::registry::{AppState, ModelEvent};
+use crate::relationships::{RelationshipDetail, RelationshipSecurityDto, RelationshipsResponse};
 use crate::service::{
     ApplicationService, AuditSuiteResponse, CreateStageRequest, DeviceModelResponse,
     DeviceRemediationDto, FleetHealthResponse, FlowChangeDto, LazySnapshotStatsDto,
@@ -35,8 +37,21 @@ use crate::service::{
 /// Request body for `POST /api/v1/datasets/load`.
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct LoadDatasetRequest {
-    /// Canonical catalog ID (`example:<dir>` or `scenario:<stem>`).
+    /// Canonical catalog ID (`example:<dir>`, `scenario:<stem>`, or `repo:<subpath>`).
     pub id: String,
+}
+
+/// Request body for `POST /api/v1/datasets/load-directory`.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct LoadDirectoryRequest {
+    /// Local directory path (relative to an allowed root, or absolute within an allowed root).
+    pub path: String,
+    /// Optional human-readable display name override.
+    #[serde(default)]
+    pub name: Option<String>,
+    /// Optional snapshot ID override.
+    #[serde(default)]
+    pub id: Option<String>,
 }
 
 /// Query parameters for `GET /api/v1/snapshots/{id}/graph`.
@@ -76,6 +91,7 @@ pub struct AuditQuery {
         healthz,
         list_datasets,
         load_dataset,
+        load_directory,
         list_snapshots,
         get_snapshot_summary,
         get_snapshot_stats,
@@ -86,6 +102,9 @@ pub struct AuditQuery {
         trace_flow,
         policy_path,
         run_audit_suite,
+        get_assertions,
+        run_assertions,
+        get_relationships,
         get_graph,
         fleet_health,
         create_stage,
@@ -99,6 +118,7 @@ pub struct AuditQuery {
         PresetQuery,
         DatasetCatalogEntry,
         LoadDatasetRequest,
+        LoadDirectoryRequest,
         SnapshotSummary,
         LazySnapshotStatsDto,
         DeviceModelResponse,
@@ -108,6 +128,12 @@ pub struct AuditQuery {
         QuestionResponse,
         TraceRequest,
         AuditSuiteResponse,
+        AssertionItem,
+        RunAssertionsRequest,
+        AssertionsResponse,
+        RelationshipSecurityDto,
+        RelationshipDetail,
+        RelationshipsResponse,
         FleetHealthResponse,
         CreateStageRequest,
         StageCreatedResponse,
@@ -135,6 +161,7 @@ pub fn build_router_with_ui(state: Arc<AppState>, ui_router: Router) -> Router {
         .route("/api/v1/openapi.json", get(openapi_json))
         .route("/api/v1/datasets", get(list_datasets))
         .route("/api/v1/datasets/load", post(load_dataset))
+        .route("/api/v1/datasets/load-directory", post(load_directory))
         .route("/api/v1/snapshots", get(list_snapshots))
         .route("/api/v1/snapshots/{id}", get(get_snapshot_summary))
         .route("/api/v1/snapshots/{id}/stats", get(get_snapshot_stats))
@@ -152,6 +179,15 @@ pub fn build_router_with_ui(state: Arc<AppState>, ui_router: Router) -> Router {
         .route("/api/v1/snapshots/{id}/trace", post(trace_flow))
         .route("/api/v1/snapshots/{id}/policy-path", post(policy_path))
         .route("/api/v1/snapshots/{id}/audit", post(run_audit_suite))
+        .route("/api/v1/snapshots/{id}/assertions", get(get_assertions))
+        .route(
+            "/api/v1/snapshots/{id}/assertions/run",
+            post(run_assertions),
+        )
+        .route(
+            "/api/v1/snapshots/{id}/relationships",
+            get(get_relationships),
+        )
         .route("/api/v1/snapshots/{id}/graph", get(get_graph))
         .route("/api/v1/snapshots/{id}/health", get(fleet_health))
         .route("/api/v1/snapshots/{id}/stages", post(create_stage))
@@ -247,6 +283,23 @@ async fn load_dataset(
 ) -> Result<Json<SnapshotSummary>, ServerError> {
     let svc = ApplicationService::new(Arc::clone(&state.registry));
     Ok(Json(svc.load_dataset(&principal, &req.id)?))
+}
+
+#[utoipa::path(
+    post,
+    path = "/api/v1/datasets/load-directory",
+    request_body = LoadDirectoryRequest,
+    responses((status = 200, description = "Loaded config directory summary", body = SnapshotSummary))
+)]
+async fn load_directory(
+    State(state): State<Arc<AppState>>,
+    Extension(principal): Extension<Principal>,
+    Json(req): Json<LoadDirectoryRequest>,
+) -> Result<Json<SnapshotSummary>, ServerError> {
+    let svc = ApplicationService::new(Arc::clone(&state.registry));
+    Ok(Json(
+        svc.load_directory(&principal, &req.path, req.id, req.name)?,
+    ))
 }
 
 #[utoipa::path(
@@ -457,6 +510,76 @@ async fn run_audit_suite(
         return Ok(out);
     }
     Ok(Json(resp).into_response())
+}
+
+#[utoipa::path(
+    get,
+    path = "/api/v1/snapshots/{id}/assertions",
+    params(("id" = String, Path, description = "Snapshot ID")),
+    responses((status = 200, description = "Pass/fail fleet & scenario assertions (failures sorted first)", body = AssertionsResponse))
+)]
+async fn get_assertions(
+    State(state): State<Arc<AppState>>,
+    Extension(principal): Extension<Principal>,
+    Path(id): Path<String>,
+) -> Result<Json<AssertionsResponse>, ServerError> {
+    let svc = ApplicationService::new(Arc::clone(&state.registry));
+    Ok(Json(svc.evaluate_assertions(&principal, &id, None)?))
+}
+
+#[utoipa::path(
+    post,
+    path = "/api/v1/snapshots/{id}/assertions/run",
+    params(("id" = String, Path, description = "Snapshot ID")),
+    request_body = RunAssertionsRequest,
+    responses((status = 200, description = "Pass/fail assertions including optional custom audit suite (failures sorted first)", body = AssertionsResponse))
+)]
+async fn run_assertions(
+    State(state): State<Arc<AppState>>,
+    Extension(principal): Extension<Principal>,
+    Path(id): Path<String>,
+    body: String,
+) -> Result<Json<AssertionsResponse>, ServerError> {
+    let svc = ApplicationService::new(Arc::clone(&state.registry));
+    let trimmed = body.trim();
+    let custom_suite = if trimmed.is_empty() || trimmed == "{}" {
+        None
+    } else {
+        let val: serde_json::Value = serde_json::from_str(trimmed).map_err(|err| {
+            ServerError::BadRequest(format!("invalid assertions request JSON: {err}"))
+        })?;
+        if let Some(inner) = val.get("suite") {
+            if inner.is_null() {
+                None
+            } else {
+                Some(inner.clone())
+            }
+        } else if val.get("assertions").is_some() {
+            Some(val)
+        } else {
+            None
+        }
+    };
+    Ok(Json(svc.evaluate_assertions(
+        &principal,
+        &id,
+        custom_suite.as_ref(),
+    )?))
+}
+
+#[utoipa::path(
+    get,
+    path = "/api/v1/snapshots/{id}/relationships",
+    params(("id" = String, Path, description = "Snapshot ID")),
+    responses((status = 200, description = "Rich network relationships sorted with down/degraded/mismatched first", body = RelationshipsResponse))
+)]
+async fn get_relationships(
+    State(state): State<Arc<AppState>>,
+    Extension(principal): Extension<Principal>,
+    Path(id): Path<String>,
+) -> Result<Json<RelationshipsResponse>, ServerError> {
+    let svc = ApplicationService::new(Arc::clone(&state.registry));
+    Ok(Json(svc.get_relationships(&principal, &id)?))
 }
 
 #[utoipa::path(

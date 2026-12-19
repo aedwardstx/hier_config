@@ -8,7 +8,7 @@ use std::sync::Arc;
 use clap::{Parser, Subcommand, ValueEnum};
 
 use crate::auth::{AuthConfig, AuthMode, Capability, hash_bearer_token};
-use crate::datasets::{load_scenario_file, load_snapshot_dir};
+use crate::datasets::{load_config_dir, load_scenario_file, load_snapshot_dir};
 use crate::error::ServerError;
 use crate::registry::{AppState, SnapshotRegistry};
 
@@ -65,6 +65,19 @@ pub struct ServerCli {
     /// One or more individual declarative JSON scenario files to preload at startup.
     #[arg(long = "scenario")]
     pub scenario_files: Vec<PathBuf>,
+
+    /// One or more generic local config directories to preload at startup (`--config-dir <path>`).
+    #[arg(long = "config-dir")]
+    pub config_dirs: Vec<PathBuf>,
+
+    /// One or more multi-snapshot repository root directories for lazy `repo:<subpath>` discovery
+    /// (e.g. `--repos-dir /path/to/ntb_artifacts/snapshots`).
+    #[arg(long = "repos-dir", env = "HIER_CONFIG_REPOS_DIR")]
+    pub repos_dirs: Vec<PathBuf>,
+
+    /// Explicit directory allowlist roots for `POST /api/v1/datasets/load-directory`.
+    #[arg(long = "allow-root", env = "HIER_CONFIG_ALLOW_ROOT")]
+    pub allow_roots: Vec<PathBuf>,
 
     /// Authentication mode (`none`, `proxy-headers`, `bearer-token`).
     #[arg(long, value_enum, default_value_t = AuthModeArg::None, env = "HIER_CONFIG_AUTH")]
@@ -153,10 +166,14 @@ impl ServerCli {
             cors_allow_origin: self.cors_allow_origin.clone(),
         };
 
-        let registry = Arc::new(SnapshotRegistry::new(
-            self.examples_dir.clone(),
-            self.scenarios_dir.clone(),
-        ));
+        let mut allowed_roots = self.allow_roots.clone();
+        allowed_roots.extend(self.config_dirs.iter().cloned());
+
+        let registry = Arc::new(
+            SnapshotRegistry::new(self.examples_dir.clone(), self.scenarios_dir.clone())
+                .with_repos_dirs(self.repos_dirs.clone())
+                .with_allowed_roots(allowed_roots),
+        );
 
         for (idx, spec) in self.snapshots.iter().enumerate() {
             let (id, path_str) = spec.split_once('=').map_or_else(
@@ -164,6 +181,15 @@ impl ServerCli {
                 |(k, v)| (k.to_string(), v),
             );
             let ds = load_snapshot_dir(id, PathBuf::from(path_str).as_path())?;
+            registry.insert(ds);
+        }
+
+        for (idx, cfg_dir) in self.config_dirs.iter().enumerate() {
+            let label = cfg_dir
+                .file_name()
+                .and_then(|s| s.to_str())
+                .map_or_else(|| format!("config-dir-{}", idx + 1), ToString::to_string);
+            let ds = load_config_dir(format!("dir:{label}"), cfg_dir, Some(label))?;
             registry.insert(ds);
         }
 
