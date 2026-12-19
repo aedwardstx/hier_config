@@ -16,6 +16,14 @@ from hier_config.experimental import (
     SemanticDiff,
     SemanticDiffEntry,
 )
+from hier_config.experimental.neutral import (
+    ManagementView,
+    OverlaysView,
+    PolicyView,
+    SecurityView,
+    ServicesView,
+    SwitchingView,
+)
 
 if TYPE_CHECKING:
     from hier_config.experimental.neutral import NeutralConfigDict
@@ -312,3 +320,138 @@ def test_neutral_config_lazy_domain_views_and_deep_schema() -> None:
         schema_doc["$defs"]["InterfaceConfig"]["properties"]["services"]["$ref"]
         == "#/$defs/InterfaceServicesConfig"
     )
+
+
+def test_all_ten_lazy_frozen_views_with_patch_validate_and_with_neutral() -> None:
+    """Verify 10/10 O(1) frozen domain views, with_patch(), validate(), and with_neutral()."""
+    cfg = NeutralConfig.from_dict(
+        {
+            "system": {"hostname": "leaf-e1"},
+            "interfaces": {
+                "Ethernet1": {
+                    "name": "Ethernet1",
+                    "description": "uplink-01",
+                    "mtu": 9000,
+                    "l3": {"ipv4_addresses": ["10.1.0.1/31"]},
+                },
+            },
+            "policy": {
+                "prefix_lists": {
+                    "PL_CORE": {
+                        "name": "PL_CORE",
+                        "entries": [
+                            {
+                                "sequence": 10,
+                                "action": "permit",
+                                "prefix": "10.0.0.0/8",
+                            },
+                        ],
+                    },
+                },
+            },
+            "switching": {
+                "vlans": {"100": {"id": 100, "name": "USERS"}},
+            },
+            "security": {
+                "ipv4_acls": {"EDGE_IN": {"name": "EDGE_IN", "lines": []}},
+            },
+            "overlays": {
+                "pbr_policies": {"PBR1": {"name": "PBR1", "entries": []}},
+            },
+            "services": {
+                "nac_global_enabled": True,
+                "qos_class_maps": {
+                    "VOICE": {
+                        "name": "VOICE",
+                        "match_mode": "match_all",
+                        "clauses": [],
+                    },
+                },
+            },
+            "management": {
+                "identity": {"domain_name": "corp.example", "timezone": "UTC"},
+            },
+        },
+    )
+
+    # All 6 newly lazy-viewed domains return frozen Rust view objects.
+    assert isinstance(cfg.policy, PolicyView)
+    assert cfg.policy.prefix_list_names == ["PL_CORE"]
+    assert "prefix_lists" in cfg.policy
+    assert isinstance(cfg.policy.to_dict(), dict)
+
+    assert isinstance(cfg.switching, SwitchingView)
+    assert cfg.switching.vlan_ids == [100]
+    assert cfg.switching.has_stp is False
+    assert "vlans" in cfg.switching
+
+    assert isinstance(cfg.security, SecurityView)
+    assert cfg.security.ipv4_acl_names == ["EDGE_IN"]
+    assert cfg.security.nat_rule_count == 0
+    assert "ipv4_acls" in cfg.security
+
+    assert isinstance(cfg.overlays, OverlaysView)
+    assert cfg.overlays.pbr_policy_names == ["PBR1"]
+    assert cfg.overlays.has_mpls is False
+
+    assert isinstance(cfg.services, ServicesView)
+    assert cfg.services.nac_global_enabled is True
+    assert cfg.services.qos_class_map_names == ["VOICE"]
+
+    assert isinstance(cfg.management, ManagementView)
+    assert cfg.management.domain_name == "corp.example"
+    assert cfg.management.timezone == "UTC"
+
+    # Absent optional domains return None.
+    empty = NeutralConfig()
+    assert empty.switching is None
+    assert empty.security is None
+    assert empty.overlays is None
+    assert empty.services is None
+    assert empty.management is None
+
+    # with_patch() deep-merges preserving existing fields and rejects unknown keys.
+    patched = cfg.with_patch(
+        {"interfaces": {"Ethernet1": {"name": "Ethernet1", "mtu": 9216}}},
+    )
+    assert patched.interfaces["Ethernet1"].mtu == 9216
+    assert patched.interfaces["Ethernet1"].description == "uplink-01"
+    assert patched.interfaces["Ethernet1"].ipv4_addresses == ["10.1.0.1/31"]
+
+    with pytest.raises(ValueError, match="mtuu"):
+        cfg.with_patch(
+            {"interfaces": {"Ethernet1": {"name": "Ethernet1", "mtuu": 9000}}},
+        )
+
+    # validate() returns [] on valid config and diagnostics on invalid config.
+    assert cfg.validate() == []
+    bad = NeutralConfig.from_dict(
+        {"switching": {"vlans": {"0": {"id": 0, "name": "BAD"}}}},
+    )
+    diags = bad.validate()
+    assert any(
+        d["code"] == "invalid_vlan_id" and d["severity"] == "error" for d in diags
+    )
+
+    # DeviceConfig.with_neutral() swaps Ring 1 while preserving Ring 3 residuals.
+    ios_text = (
+        "hostname leaf-01\n"
+        "ip wccp 61\n"
+        "interface Ethernet1\n"
+        " description old\n"
+        " ip address 10.1.0.1 255.255.255.254\n"
+    )
+    dev = DeviceConfig.from_text(Platform.CISCO_IOS, ios_text)
+    assert dev.has_residuals is True
+    updated_neutral = dev.neutral.with_patch(
+        {
+            "interfaces": {
+                "Ethernet1": {"name": "Ethernet1", "description": "new-uplink"}
+            }
+        },
+    )
+    updated_dev = dev.with_neutral(updated_neutral)
+    assert updated_dev.has_residuals is True
+    rendered = updated_dev.to_text(Platform.CISCO_IOS)
+    assert "description new-uplink" in rendered
+    assert "ip wccp 61" in rendered

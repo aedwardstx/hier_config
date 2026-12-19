@@ -36,14 +36,20 @@ __all__ = [
     "InterfacesView",
     "InvalidConfigError",
     "LazySnapshot",
+    "ManagementView",
     "NetworkAuditSuite",
     "NetworkSnapshot",
     "NeutralConfig",
     "NodeComments",
     "OspfProcessView",
+    "OverlaysView",
+    "PolicyView",
     "RoutingView",
+    "SecurityView",
     "SemanticDiff",
     "SemanticDiffEntry",
+    "ServicesView",
+    "SwitchingView",
     "SystemView",
     "Trace",
     "UnmodeledResidualError",
@@ -488,6 +494,11 @@ class DeviceConfig:
     def from_json(cls, json_str: str) -> DeviceConfig:
         r"""
         Deserializes a `DeviceConfig` from JSON.
+        """
+    def with_neutral(self, neutral: NeutralConfig) -> DeviceConfig:
+        r"""
+        Returns a new `DeviceConfig` with Ring 1 `neutral` replaced while preserving
+        Ring 2 `vendor_ext` and Ring 3 `residual_config` for lossless `Load -> Modify -> Render`.
         """
     def to_hconfig(
         self, platform: hier_config.models.Platform | str, *, strict: bool = True
@@ -1464,6 +1475,31 @@ class LazySnapshot:
         """
 
 @typing.final
+class ManagementView:
+    r"""
+    Frozen O(1) view over `NeutralConfig.management` (`ManagementConfig`).
+    """
+    @property
+    def domain_name(self) -> str | None: ...
+    @property
+    def timezone(self) -> str | None: ...
+    @property
+    def ntp_server_count(self) -> int: ...
+    @property
+    def dns_server_count(self) -> int: ...
+    @property
+    def local_user_names(self) -> list[str]: ...
+    @property
+    def syslog_host_count(self) -> int: ...
+    @property
+    def has_ssh(self) -> bool: ...
+    def to_dict(self) -> dict[str, object]: ...
+    def __getitem__(self, key: builtins.str, /) -> object: ...
+    def get(self, key: builtins.str, default: object = None) -> object: ...
+    def __contains__(self, key: builtins.str, /) -> bool: ...
+    def __eq__(self, other: object, /) -> bool: ...
+
+@typing.final
 class NetworkAuditSuite:
     r"""
     Composable declarative network audit suite backed by `hier_config_questions::NetworkAuditSuite`.
@@ -2293,34 +2329,34 @@ class NeutralConfig:
         O(1) frozen lazy view over the routing protocol domain (`RoutingView`).
         """
     @property
-    def policy(self) -> dict[str, object]:
+    def policy(self) -> PolicyView:
         r"""
-        Routing policy catalog (`dict`).
+        O(1) frozen lazy view over the routing policy catalog (`PolicyView`).
         """
     @property
-    def switching(self) -> dict[str, object] | None:
+    def switching(self) -> SwitchingView | None:
         r"""
-        Optional Layer 2 switching domain (`dict | None`).
+        Optional O(1) frozen lazy view over Layer 2 switching (`SwitchingView | None`).
         """
     @property
-    def security(self) -> dict[str, object] | None:
+    def security(self) -> SecurityView | None:
         r"""
-        Optional security, packet filtering, NAT, and zone-firewall domain (`dict | None`).
+        Optional O(1) frozen lazy view over security/firewall (`SecurityView | None`).
         """
     @property
-    def overlays(self) -> dict[str, object] | None:
+    def overlays(self) -> OverlaysView | None:
         r"""
-        Optional overlay, MPLS/SRv6 TE, SD-WAN, and PBR domain (`dict | None`).
+        Optional O(1) frozen lazy view over overlays/MPLS/SRv6/SD-WAN (`OverlaysView | None`).
         """
     @property
-    def services(self) -> dict[str, object] | None:
+    def services(self) -> ServicesView | None:
         r"""
-        Optional network services domain (`dict | None`).
+        Optional O(1) frozen lazy view over network services (`ServicesView | None`).
         """
     @property
-    def management(self) -> dict[str, object] | None:
+    def management(self) -> ManagementView | None:
         r"""
-        Optional Ring 1b management-plane domain (`dict | None`).
+        Optional O(1) frozen lazy view over Ring 1b management-plane (`ManagementView | None`).
         """
     @property
     def custom(self) -> dict[str, object] | None:
@@ -2378,6 +2414,19 @@ class NeutralConfig:
         Deep-merges `overlay` onto this `NeutralConfig` (`fabric -> pod -> rack -> leaf`).
 
         `list_policy` may be `"append_unique"` (default) or `"replace"`.
+        """
+    def with_patch(
+        self, patch: dict[str, object], *, list_policy: str = "append_unique"
+    ) -> NeutralConfig:
+        r"""
+        Deep-merges a strict Python `dict` patch onto this `NeutralConfig`, returning a new copy.
+
+        Unknown keys raise `ValueError` via Ring 1 `#[serde(deny_unknown_fields)]`.
+        """
+    def validate(self) -> list[dict[str, str]]:
+        r"""
+        Runs cross-field semantic validation across all 10 Ring 1 domains and returns
+        deterministic diagnostic dicts (`severity`, `code`, `path`, `message`).
         """
     def semantic_diff(
         self, other: NeutralConfig, *, include_secrets: bool = False
@@ -2602,6 +2651,48 @@ class OspfProcessView:
     def to_dict(self) -> dict[str, object]: ...
 
 @typing.final
+class OverlaysView:
+    r"""
+    Frozen O(1) view over `NeutralConfig.overlays` (`OverlayTeConfig`).
+    """
+    @property
+    def vxlan_vni_ids(self) -> list[int]: ...
+    @property
+    def has_mpls(self) -> bool: ...
+    @property
+    def has_srv6(self) -> bool: ...
+    @property
+    def has_sdwan_overlay(self) -> bool: ...
+    @property
+    def pbr_policy_names(self) -> list[str]: ...
+    def to_dict(self) -> dict[str, object]: ...
+    def __getitem__(self, key: builtins.str, /) -> object: ...
+    def get(self, key: builtins.str, default: object = None) -> object: ...
+    def __contains__(self, key: builtins.str, /) -> bool: ...
+    def __eq__(self, other: object, /) -> bool: ...
+
+@typing.final
+class PolicyView:
+    r"""
+    Frozen O(1) view over `NeutralConfig.policy` (`PolicyCatalog`).
+    """
+    @property
+    def prefix_list_names(self) -> list[str]: ...
+    @property
+    def community_list_names(self) -> list[str]: ...
+    @property
+    def as_path_list_names(self) -> list[str]: ...
+    @property
+    def route_policy_names(self) -> list[str]: ...
+    @property
+    def route_condition_names(self) -> list[str]: ...
+    def to_dict(self) -> dict[str, object]: ...
+    def __getitem__(self, key: builtins.str, /) -> object: ...
+    def get(self, key: builtins.str, default: object = None) -> object: ...
+    def __contains__(self, key: builtins.str, /) -> bool: ...
+    def __eq__(self, other: object, /) -> bool: ...
+
+@typing.final
 class RoutingView:
     r"""
     Frozen O(1) view over `NeutralConfig.routing`.
@@ -2619,6 +2710,27 @@ class RoutingView:
         Materializes the entire routing domain as a plain Python `dict`.
         """
     def __getitem__(self, key: builtins.str, /) -> object: ...
+    def __eq__(self, other: object, /) -> bool: ...
+
+@typing.final
+class SecurityView:
+    r"""
+    Frozen O(1) view over `NeutralConfig.security` (`SecurityConfig`).
+    """
+    @property
+    def ipv4_acl_names(self) -> list[str]: ...
+    @property
+    def ipv6_acl_names(self) -> list[str]: ...
+    @property
+    def security_zone_names(self) -> list[str]: ...
+    @property
+    def nat_rule_count(self) -> int: ...
+    @property
+    def zone_policy_count(self) -> int: ...
+    def to_dict(self) -> dict[str, object]: ...
+    def __getitem__(self, key: builtins.str, /) -> object: ...
+    def get(self, key: builtins.str, default: object = None) -> object: ...
+    def __contains__(self, key: builtins.str, /) -> bool: ...
     def __eq__(self, other: object, /) -> bool: ...
 
 @typing.final
@@ -2681,6 +2793,46 @@ class SemanticDiffEntry:
         r"""
         Returns this diff entry as a plain Python `dict`.
         """
+
+@typing.final
+class ServicesView:
+    r"""
+    Frozen O(1) view over `NeutralConfig.services` (`ServiceConfig`).
+    """
+    @property
+    def lb_pool_names(self) -> list[str]: ...
+    @property
+    def virtual_server_names(self) -> list[str]: ...
+    @property
+    def qos_class_map_names(self) -> list[str]: ...
+    @property
+    def nac_global_enabled(self) -> bool: ...
+    @property
+    def nac_user_role_names(self) -> list[str]: ...
+    def to_dict(self) -> dict[str, object]: ...
+    def __getitem__(self, key: builtins.str, /) -> object: ...
+    def get(self, key: builtins.str, default: object = None) -> object: ...
+    def __contains__(self, key: builtins.str, /) -> bool: ...
+    def __eq__(self, other: object, /) -> bool: ...
+
+@typing.final
+class SwitchingView:
+    r"""
+    Frozen O(1) view over `NeutralConfig.switching` (`SwitchingConfig`).
+    """
+    @property
+    def vlan_ids(self) -> list[int]: ...
+    @property
+    def has_stp(self) -> bool: ...
+    @property
+    def has_mlag(self) -> bool: ...
+    @property
+    def transparent_bridge_count(self) -> int: ...
+    def to_dict(self) -> dict[str, object]: ...
+    def __getitem__(self, key: builtins.str, /) -> object: ...
+    def get(self, key: builtins.str, default: object = None) -> object: ...
+    def __contains__(self, key: builtins.str, /) -> bool: ...
+    def __eq__(self, other: object, /) -> bool: ...
 
 @typing.final
 class SystemView:

@@ -21,7 +21,8 @@ pub(crate) use config::PyNeutralConfig;
 pub(crate) use device::PyDeviceConfig;
 pub(crate) use diff::{PySemanticDiff, PySemanticDiffEntry};
 pub(crate) use views::{
-    PyBgpProcessView, PyInterfaceView, PyInterfacesView, PyOspfProcessView, PyRoutingView,
+    PyBgpProcessView, PyInterfaceView, PyInterfacesView, PyManagementView, PyOspfProcessView,
+    PyOverlaysView, PyPolicyView, PyRoutingView, PySecurityView, PyServicesView, PySwitchingView,
     PySystemView, PyVrfView, PyVrfsView,
 };
 

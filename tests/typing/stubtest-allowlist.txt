@@ -18,6 +18,14 @@
 # Unused entries are an error, so this list stays honest: when a divergence is
 # fixed the entry must be deleted. Do not add an entry to silence a genuine
 # signature mismatch - fix the Rust binding or the stub instead.
+hier_config\.experimental\._neutral_typed_dicts\..*Literal
+hier_config.experimental._neutral_typed_dicts.AclEntryDict
+hier_config.experimental._neutral_typed_dicts.InterfaceMulticastDict
+hier_config.experimental._neutral_typed_dicts.InterfaceSecurityDict
+hier_config.experimental._neutral_typed_dicts.InterfaceServicesDict
+hier_config.experimental._neutral_typed_dicts.Layer3InterfaceDict
+hier_config.experimental._neutral_typed_dicts.VlanConfigDict
+hier_config.experimental._neutral_typed_dicts.VrfConfigDict
 hier_config.experimental.network_models.BgpSessionRecord.__init__
 hier_config.experimental.network_models.FlowChangeRecord.__init__
 hier_config.experimental.network_models.HydrationStats.__init__

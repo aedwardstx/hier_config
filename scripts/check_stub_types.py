@@ -646,6 +646,50 @@ def _populate_analysis_probes(probes: dict[str, list[object]]) -> None:
                     ],
                 },
             },
+            "community_lists": {
+                "CL1": {"name": "CL1", "entries": []},
+            },
+            "as_path_lists": {
+                "ASP1": {"name": "ASP1", "entries": []},
+            },
+            "route_policies": {
+                "RP1": {"name": "RP1", "statements": []},
+            },
+            "route_conditions": {
+                "RC1": {"name": "RC1", "prefix": "10.0.0.0/8"},
+            },
+        },
+        switching={
+            "vlans": {"10": {"id": 10, "name": "USERS"}},
+            "stp": {"mode": "rapid_pvst"},
+            "mlag": {"domain_id": "1"},
+            "transparent_bridges": [
+                {
+                    "name": "br1",
+                    "ingress_iface": "Ethernet1",
+                    "egress_iface": "Ethernet2",
+                },
+            ],
+        },
+        security={
+            "ipv4_acls": {"ACL4": {"name": "ACL4", "lines": []}},
+            "ipv6_acls": {"ACL6": {"name": "ACL6", "lines": []}},
+            "security_zones": {"TRUST": {"name": "TRUST"}},
+            "nat_rules": [
+                {
+                    "name": "NAT1",
+                    "kind": "static",
+                    "direction": "source",
+                },
+            ],
+            "zone_policies": [
+                {
+                    "name": "ZP1",
+                    "src_zones": ["TRUST"],
+                    "dst_zones": ["UNTRUST"],
+                    "action": "permit",
+                },
+            ],
         },
         overlays={
             "vxlan_vnis": {
@@ -655,8 +699,30 @@ def _populate_analysis_probes(probes: dict[str, list[object]]) -> None:
                     "vrf": None,
                 },
             },
+            "mpls": {"ldp": {"enabled": True}},
+            "srv6": {"enabled": True},
+            "sdwan_overlay": {"site_id": 1, "system_ip": "192.0.2.1"},
+            "pbr_policies": {"PBR1": {"name": "PBR1", "entries": []}},
         },
-        services={"nac_global_enabled": True},
+        services={
+            "lb_pools": {"POOL1": {"name": "POOL1"}},
+            "virtual_servers": {
+                "VS1": {"name": "VS1", "vip": "10.9.0.1", "pool_name": "POOL1"},
+            },
+            "qos_class_maps": {"CM1": {"name": "CM1", "match_mode": "match_all"}},
+            "nac_global_enabled": True,
+            "nac_user_roles": {"ROLE1": {"name": "ROLE1"}},
+        },
+        management={
+            "identity": {"domain_name": "probe.example", "timezone": "UTC"},
+            "time_and_naming": {
+                "ntp_servers": [{"address": "192.0.2.10"}],
+                "dns_servers": [{"address": "192.0.2.53"}],
+            },
+            "aaa": {"local_users": {"admin": {"username": "admin"}}},
+            "access": {"ssh": {"version": 2}},
+            "observability": {"syslog_hosts": [{"host": "192.0.2.20"}]},
+        },
         custom={"avd": {"fabric": "probe"}},
     )
     rich_target = NeutralConfig(hostname="probe-r2")
@@ -670,6 +736,8 @@ def _populate_analysis_probes(probes: dict[str, list[object]]) -> None:
     probes.setdefault("RoutingView", []).append(rich_base.routing)
     probes.setdefault("BgpProcessView", []).extend(rich_base.routing.bgp_processes)
     probes.setdefault("OspfProcessView", []).extend(rich_base.routing.ospf_processes)
+    probes.setdefault("PolicyView", []).append(rich_base.policy)
+    _append_optional_view_probes(probes, rich_base)
     probes.setdefault("SemanticDiff", []).append(sdiff)
     probes.setdefault("SemanticDiffEntry", []).extend(sdiff.entries)
     probes.setdefault("DeviceConfig", []).append(
@@ -678,6 +746,23 @@ def _populate_analysis_probes(probes: dict[str, list[object]]) -> None:
             "hostname probe-ios\nvtp mode transparent\nservice timestamps log datetime\n",
         ),
     )
+
+
+def _append_optional_view_probes(
+    probes: dict[str, list[object]],
+    rich_base: object,
+) -> None:
+    """Register probes for optional NeutralConfig domain views when populated."""
+    for attr, cls_name in (
+        ("switching", "SwitchingView"),
+        ("security", "SecurityView"),
+        ("overlays", "OverlaysView"),
+        ("services", "ServicesView"),
+        ("management", "ManagementView"),
+    ):
+        view = getattr(rich_base, attr, None)
+        if view is not None:
+            probes.setdefault(cls_name, []).append(view)
 
 
 def _neutral_probes(by_platform: dict[str, list[HConfig]]) -> list[object]:

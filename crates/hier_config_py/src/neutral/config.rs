@@ -25,7 +25,10 @@ use crate::root::{PyHConfig, create_py_hconfig};
 use crate::tree::PyRwLockExt;
 
 use super::diff::PySemanticDiff;
-use super::views::{PyInterfacesView, PyRoutingView, PySystemView, PyVrfsView};
+use super::views::{
+    PyInterfacesView, PyManagementView, PyOverlaysView, PyPolicyView, PyRoutingView,
+    PySecurityView, PyServicesView, PySwitchingView, PySystemView, PyVrfsView,
+};
 use super::{
     json_to_py_any, parse_platform_arg, parse_platform_id_arg, platform_to_py_enum, py_any_to_json,
     translate_device_to_py_dict,
@@ -234,6 +237,58 @@ impl PyNeutralConfig {
             .neutral
             .merge_with_opts(&overlay.neutral, MergeOptions::with_list_policy(lp));
         Ok(Self::from_neutral_model(merged))
+    }
+
+    /// Deep-merges a strict Python `dict` patch onto this `NeutralConfig`, returning a new copy.
+    ///
+    /// Unknown keys raise `ValueError` via Ring 1 `#[serde(deny_unknown_fields)]`.
+    #[pyo3(signature = (patch, *, list_policy = "append_unique"))]
+    #[gen_stub(override_return_type(type_repr="NeutralConfig", imports=()))]
+    fn with_patch(
+        &self,
+        #[gen_stub(override_type(type_repr="dict[str, object]", imports=()))] patch: &Bound<
+            '_,
+            PyAny,
+        >,
+        #[gen_stub(override_type(type_repr="str", imports=()))] list_policy: &str,
+    ) -> PyResult<Self> {
+        let lp = match list_policy {
+            "append_unique" => ListMergePolicy::AppendUnique,
+            "replace" => ListMergePolicy::Replace,
+            other => {
+                return Err(PyValueError::new_err(format!(
+                    "invalid list_policy '{other}': expected 'append_unique' or 'replace'"
+                )));
+            }
+        };
+        let json_val = py_any_to_json(patch, "patch")?;
+        let overlay: NeutralConfig = serde_json::from_value(json_val)
+            .map_err(|err| PyValueError::new_err(err.to_string()))?;
+        let merged = self
+            .neutral
+            .merge_with_opts(&overlay, MergeOptions::with_list_policy(lp));
+        Ok(Self::from_neutral_model(merged))
+    }
+
+    /// Runs cross-field semantic validation across all 10 Ring 1 domains and returns
+    /// deterministic diagnostic dicts (`severity`, `code`, `path`, `message`).
+    #[gen_stub(override_return_type(type_repr="list[dict[str, str]]", imports=()))]
+    fn validate(&self, py: Python<'_>) -> PyResult<Py<PyList>> {
+        let diags = self.neutral.validate();
+        let list = PyList::empty(py);
+        for diag in diags {
+            let entry = PyDict::new(py);
+            let sev = match diag.severity {
+                hier_config_ir::DiagnosticSeverity::Error => "error",
+                hier_config_ir::DiagnosticSeverity::Warning => "warning",
+            };
+            entry.set_item("severity", sev)?;
+            entry.set_item("code", diag.code)?;
+            entry.set_item("path", diag.path)?;
+            entry.set_item("message", diag.message)?;
+            list.append(entry)?;
+        }
+        Ok(list.unbind())
     }
 
     /// Computes a deterministic, vendor-independent `SemanticDiff` from `self` to `other`.
@@ -584,61 +639,58 @@ impl PyNeutralConfig {
         }
     }
 
-    /// Routing policy catalog (`dict`).
+    /// O(1) frozen lazy view over the routing policy catalog (`PolicyView`).
     #[getter]
-    #[gen_stub(override_return_type(type_repr="dict[str, object]", imports=()))]
-    fn policy(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
-        serialize_domain_to_py(py, self.neutral.policy.as_ref())
-    }
-
-    /// Optional Layer 2 switching domain (`dict | None`).
-    #[getter]
-    #[gen_stub(override_return_type(type_repr="dict[str, object] | None", imports=()))]
-    fn switching(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
-        match self.neutral.switching.as_deref() {
-            Some(s) => serialize_domain_to_py(py, s),
-            None => Ok(py.None()),
+    #[gen_stub(override_return_type(type_repr="PolicyView", imports=()))]
+    fn policy(&self) -> PyPolicyView {
+        PyPolicyView {
+            neutral: Arc::clone(&self.neutral),
         }
     }
 
-    /// Optional security, packet filtering, NAT, and zone-firewall domain (`dict | None`).
+    /// Optional O(1) frozen lazy view over Layer 2 switching (`SwitchingView | None`).
     #[getter]
-    #[gen_stub(override_return_type(type_repr="dict[str, object] | None", imports=()))]
-    fn security(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
-        match self.neutral.security.as_deref() {
-            Some(s) => serialize_domain_to_py(py, s),
-            None => Ok(py.None()),
-        }
+    #[gen_stub(override_return_type(type_repr="SwitchingView | None", imports=()))]
+    fn switching(&self) -> Option<PySwitchingView> {
+        self.neutral.switching.as_ref().map(|_| PySwitchingView {
+            neutral: Arc::clone(&self.neutral),
+        })
     }
 
-    /// Optional overlay, MPLS/SRv6 TE, SD-WAN, and PBR domain (`dict | None`).
+    /// Optional O(1) frozen lazy view over security/firewall (`SecurityView | None`).
     #[getter]
-    #[gen_stub(override_return_type(type_repr="dict[str, object] | None", imports=()))]
-    fn overlays(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
-        match self.neutral.overlays.as_deref() {
-            Some(o) => serialize_domain_to_py(py, o),
-            None => Ok(py.None()),
-        }
+    #[gen_stub(override_return_type(type_repr="SecurityView | None", imports=()))]
+    fn security(&self) -> Option<PySecurityView> {
+        self.neutral.security.as_ref().map(|_| PySecurityView {
+            neutral: Arc::clone(&self.neutral),
+        })
     }
 
-    /// Optional network services domain (`dict | None`).
+    /// Optional O(1) frozen lazy view over overlays/MPLS/SRv6/SD-WAN (`OverlaysView | None`).
     #[getter]
-    #[gen_stub(override_return_type(type_repr="dict[str, object] | None", imports=()))]
-    fn services(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
-        match self.neutral.services.as_deref() {
-            Some(s) => serialize_domain_to_py(py, s),
-            None => Ok(py.None()),
-        }
+    #[gen_stub(override_return_type(type_repr="OverlaysView | None", imports=()))]
+    fn overlays(&self) -> Option<PyOverlaysView> {
+        self.neutral.overlays.as_ref().map(|_| PyOverlaysView {
+            neutral: Arc::clone(&self.neutral),
+        })
     }
 
-    /// Optional Ring 1b management-plane domain (`dict | None`).
+    /// Optional O(1) frozen lazy view over network services (`ServicesView | None`).
     #[getter]
-    #[gen_stub(override_return_type(type_repr="dict[str, object] | None", imports=()))]
-    fn management(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
-        match self.neutral.management.as_deref() {
-            Some(m) => serialize_domain_to_py(py, m),
-            None => Ok(py.None()),
-        }
+    #[gen_stub(override_return_type(type_repr="ServicesView | None", imports=()))]
+    fn services(&self) -> Option<PyServicesView> {
+        self.neutral.services.as_ref().map(|_| PyServicesView {
+            neutral: Arc::clone(&self.neutral),
+        })
+    }
+
+    /// Optional O(1) frozen lazy view over Ring 1b management-plane (`ManagementView | None`).
+    #[getter]
+    #[gen_stub(override_return_type(type_repr="ManagementView | None", imports=()))]
+    fn management(&self) -> Option<PyManagementView> {
+        self.neutral.management.as_ref().map(|_| PyManagementView {
+            neutral: Arc::clone(&self.neutral),
+        })
     }
 
     /// Optional open extension namespace (`dict | None`).

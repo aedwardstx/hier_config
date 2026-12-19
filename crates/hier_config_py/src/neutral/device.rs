@@ -159,6 +159,21 @@ impl PyDeviceConfig {
         PyNeutralConfig::from_neutral_model(self.inner.neutral.clone())
     }
 
+    /// Returns a new `DeviceConfig` with Ring 1 `neutral` replaced while preserving
+    /// Ring 2 `vendor_ext` and Ring 3 `residual_config` for lossless `Load -> Modify -> Render`.
+    #[pyo3(signature = (neutral))]
+    #[gen_stub(override_return_type(type_repr="DeviceConfig", imports=()))]
+    fn with_neutral(
+        &self,
+        #[gen_stub(override_type(type_repr="NeutralConfig", imports=()))] neutral: &PyNeutralConfig,
+    ) -> Self {
+        let mut updated = (*self.inner).clone();
+        updated.neutral = (*neutral.neutral).clone();
+        Self {
+            inner: Arc::new(updated),
+        }
+    }
+
     /// Typed Ring 2 vendor extensions serialized as a `dict`, or `None` when absent.
     #[getter]
     #[gen_stub(override_return_type(type_repr="dict[str, object] | None", imports=()))]
