@@ -158,6 +158,59 @@ pub struct LazyFileEntry {
     pub inventory_pinned: bool,
 }
 
+/// Lightweight per-device topology summary cached in [`LoadedDataset`] so repeated
+/// graph projections, metadata lookups, and filter switches avoid re-parsing configs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeviceGraphSummary {
+    /// Canonical device hostname.
+    pub id: String,
+    /// Detected platform name.
+    pub platform: Option<String>,
+    /// Primary BGP Autonomous System Number, if configured.
+    pub bgp_as: Option<u32>,
+    /// MLAG / vPC / VSX domain identifier, if configured.
+    pub mlag_domain: Option<String>,
+    /// Configured non-default VRF names.
+    pub vrfs: Vec<String>,
+    /// Interface count on this device.
+    pub interface_count: usize,
+    /// Number of unmodeled residual leaf lines on this device.
+    pub residual_leaf_count: usize,
+}
+
+impl DeviceGraphSummary {
+    fn from_neutral(id: String, dev: &NeutralDeviceConfig) -> Self {
+        let bgp_as = dev
+            .neutral
+            .routing
+            .bgp_processes
+            .first()
+            .map(|p| p.local_as);
+        let mlag_domain = dev
+            .neutral
+            .mlag()
+            .map(|m| m.domain_id.clone())
+            .filter(|s| !s.trim().is_empty());
+        let vrfs: Vec<String> = dev.neutral.vrfs.keys().cloned().collect();
+        let residual_leaf_count = dev
+            .residual
+            .tree
+            .arena
+            .iter()
+            .filter(|(_, n)| n.parent.is_some() && n.is_leaf())
+            .count();
+        Self {
+            id,
+            platform: Some(format!("{:?}", dev.residual.tree.driver.platform)),
+            bgp_as,
+            mlag_domain,
+            vrfs,
+            interface_count: dev.neutral.interfaces.len(),
+            residual_leaf_count,
+        }
+    }
+}
+
 /// A live loaded snapshot stored in [`crate::registry::SnapshotRegistry`].
 #[derive(Debug, Clone)]
 pub struct LoadedDataset {
@@ -191,6 +244,8 @@ pub struct LoadedDataset {
     pub source_path: Option<PathBuf>,
     /// On-demand hydrated device cache for lazy file-backed devices.
     hydrated_lazy: Arc<RwLock<BTreeMap<String, NeutralDeviceConfig>>>,
+    /// Lightweight per-device topology summary cache populated alongside lazy hydration.
+    device_graph_summaries: Arc<RwLock<BTreeMap<String, Arc<DeviceGraphSummary>>>>,
     /// Lazily materialized full [`NetworkSnapshot`] cache for repeated queries.
     snapshot_cache: Arc<OnceLock<Arc<NetworkSnapshot>>>,
     /// Lazily converged [`Dataplane`] cache for repeated queries.
@@ -215,6 +270,7 @@ impl LoadedDataset {
             load_duration_ms: 0,
             source_path: None,
             hydrated_lazy: Arc::new(RwLock::new(BTreeMap::new())),
+            device_graph_summaries: Arc::new(RwLock::new(BTreeMap::new())),
             snapshot_cache: Arc::new(OnceLock::new()),
             dataplane_cache: Arc::new(OnceLock::new()),
         }
@@ -389,7 +445,7 @@ impl LoadedDataset {
             return Ok(dev.clone());
         }
         if let Some(entry) = self.lazy_files.get(device_name) {
-            let dev = hydrate_lazy_file_entry(device_name, entry)?;
+            let dev = hydrate_lazy_file_entry(device_name, entry, false)?;
             if let Ok(mut guard) = self.hydrated_lazy.write() {
                 guard.insert(device_name.to_string(), dev.clone());
             }
@@ -536,6 +592,21 @@ impl LoadedDataset {
         out
     }
 
+    /// Returns a cached lightweight [`DeviceGraphSummary`] for `device_name`, if hydrated.
+    #[must_use]
+    pub fn device_graph_summary(&self, device_name: &str) -> Option<Arc<DeviceGraphSummary>> {
+        self.device_graph_summaries
+            .read()
+            .ok()
+            .and_then(|g| g.get(device_name).cloned())
+    }
+
+    /// Returns the number of cached lightweight [`DeviceGraphSummary`] records.
+    #[must_use]
+    pub fn cached_summary_count(&self) -> usize {
+        self.device_graph_summaries.read().map_or(0, |g| g.len())
+    }
+
     /// Hydrates ONLY `device_names` (in parallel for lazy file-backed devices) and returns
     /// a scoped [`NetworkSnapshot`] without touching the rest of the fleet.
     ///
@@ -545,6 +616,29 @@ impl LoadedDataset {
     pub fn build_scoped_snapshot(
         &self,
         device_names: &[String],
+    ) -> Result<NetworkSnapshot, ServerError> {
+        self.build_scoped_snapshot_inner(device_names, false)
+    }
+
+    /// Fast topology-projection variant of [`Self::build_scoped_snapshot`] used by live UI
+    /// `/graph` requests: skips synchronous 8-driver `detect_platform_best_fit()` trial-loads
+    /// when initial parsing succeeds, relying on O(1) header signature detection instead.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ServerError::Internal`] if hydrating non-lazy devices fails.
+    pub fn build_scoped_snapshot_for_topology(
+        &self,
+        device_names: &[String],
+    ) -> Result<NetworkSnapshot, ServerError> {
+        self.build_scoped_snapshot_inner(device_names, true)
+    }
+
+    #[allow(clippy::cognitive_complexity)]
+    fn build_scoped_snapshot_inner(
+        &self,
+        device_names: &[String],
+        fast_topology: bool,
     ) -> Result<NetworkSnapshot, ServerError> {
         let mut snap = NetworkSnapshot::new();
         let mut to_parse: Vec<(String, LazyFileEntry)> = Vec::new();
@@ -564,10 +658,18 @@ impl LoadedDataset {
         }
 
         if !to_parse.is_empty() {
-            let parsed = hydrate_lazy_batch_parallel(&to_parse);
+            let parsed = hydrate_lazy_batch_parallel(&to_parse, fast_topology);
             if let Ok(mut guard) = self.hydrated_lazy.write() {
                 for (name, dev) in &parsed {
                     guard.insert(name.clone(), dev.clone());
+                }
+            }
+            if let Ok(mut sum_guard) = self.device_graph_summaries.write() {
+                for (name, dev) in &parsed {
+                    sum_guard.insert(
+                        name.clone(),
+                        Arc::new(DeviceGraphSummary::from_neutral(name.clone(), dev)),
+                    );
                 }
             }
             for (name, dev) in parsed {
@@ -696,6 +798,7 @@ fn expand_l1_coi_bfs(
 fn hydrate_lazy_file_entry(
     dev_name: &str,
     entry: &LazyFileEntry,
+    fast_topology: bool,
 ) -> Result<NeutralDeviceConfig, ServerError> {
     let text = fs::read_to_string(&entry.path).map_err(|err| {
         ServerError::BadRequest(format!(
@@ -707,6 +810,12 @@ fn hydrate_lazy_file_entry(
     let initial = Tree::from_str(entry.platform, &preprocessed)
         .ok()
         .and_then(|tree| lower_tree_with_opts(&tree, LoweringOptions::default()).ok());
+
+    // In fast topology projection mode, avoid blocking live UI graph requests with synchronous
+    // 8-driver `detect_platform_best_fit()` trial-loads whenever the initial parse succeeded.
+    if fast_topology && let Some(dev) = initial {
+        return Ok(dev);
+    }
 
     if !entry.inventory_pinned {
         let should_try_best_fit = match &initial {
@@ -794,11 +903,12 @@ fn run_parallel_chunks<T: Sync, R: Send>(items: &[T], f: impl Fn(&[T]) -> R + Sy
 
 fn hydrate_lazy_batch_parallel(
     items: &[(String, LazyFileEntry)],
+    fast_topology: bool,
 ) -> Vec<(String, NeutralDeviceConfig)> {
     run_parallel_chunks(items, |chunk| {
         let mut local = Vec::with_capacity(chunk.len());
         for (name, entry) in chunk {
-            match hydrate_lazy_file_entry(name, entry) {
+            match hydrate_lazy_file_entry(name, entry, fast_topology) {
                 Ok(dev) => local.push((name.clone(), dev)),
                 Err(err) => log_skipped_file(&entry.path, name, &err.to_string()),
             }

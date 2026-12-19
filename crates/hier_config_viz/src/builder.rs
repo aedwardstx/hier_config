@@ -10,11 +10,12 @@ use hier_config_questions::{
 };
 use hier_config_topology::{NetworkSnapshot, SynthesizedTopology};
 
+use crate::force_layout::assign_compound_layout;
 use crate::model::{
     BundledLinkSummary, EdgeStatus, GraphOptions, GroupBy, LARGE_FLEET_FOLD_THRESHOLD,
-    LARGE_GRAPH_FAST_LAYOUT_THRESHOLD, LazyDeviceSummary, Lens, MAX_AUTO_FOLD_EDGES,
-    MAX_AUTO_FOLD_NODES, NodeKind, VisualEdge, VisualGraph, VisualGraphStats, VisualGroup,
-    VisualNode, VizError,
+    LARGE_GRAPH_FAST_LAYOUT_THRESHOLD, LayoutMode, LazyDeviceSummary, Lens, MAX_AUTO_FOLD_EDGES,
+    MAX_AUTO_FOLD_NODES, NodeKind, VisualCluster, VisualEdge, VisualGraph, VisualGraphStats,
+    VisualGroup, VisualNode, VizError,
 };
 
 const BARYCENTER_TIER_LIMIT: usize = 60;
@@ -53,6 +54,7 @@ fn make_node(
         tier_label: tier_label_for(tier).to_string(),
         tier_reason: tier_reason.into(),
         site_pod,
+        cluster_id: None,
         x: 0.0,
         y: 0.0,
         epistemic_verdict: epistemic_verdict.into(),
@@ -212,6 +214,7 @@ fn make_tail_cohort_node(
 #[allow(clippy::too_many_arguments)]
 fn finalize_visual_graph(
     opts: &GraphOptions,
+    layout_mode: LayoutMode,
     total_devices: usize,
     folded: bool,
     auto_folded: bool,
@@ -222,6 +225,7 @@ fn finalize_visual_graph(
     nodes: Vec<VisualNode>,
     edges: Vec<VisualEdge>,
     groups: Vec<VisualGroup>,
+    clusters: Vec<VisualCluster>,
 ) -> VisualGraph {
     let snowflake_count = nodes.iter().filter(|n| n.is_snowflake).count();
     let stats = VisualGraphStats {
@@ -237,6 +241,7 @@ fn finalize_visual_graph(
     VisualGraph {
         lens: opts.lens,
         group_by: opts.group_by,
+        layout_mode,
         include_mgmt: opts.include_mgmt,
         folded,
         auto_folded,
@@ -244,6 +249,7 @@ fn finalize_visual_graph(
         nodes,
         edges,
         groups,
+        clusters,
         stats,
     }
 }
@@ -383,8 +389,32 @@ pub fn build_visual_graph_from_cached(
     bundle_parallel_edges(&mut edges);
 
     // Optional custom regex device filter (e.g. `^ar-` to view all Arsenal campus devices together).
+    // Preserve incident `SharedSegment` broadcast bus nodes whose IDs (`shared:l3:...`) don't
+    // match device hostnames so multi-access subnets stay connected.
     if let Some(pattern) = node_regex {
-        nodes.retain(|n| regex_matches_device(pattern, &n.id));
+        let matched_ids: BTreeSet<String> = nodes
+            .iter()
+            .filter(|n| n.kind != NodeKind::SharedSegment && regex_matches_device(pattern, &n.id))
+            .map(|n| n.id.clone())
+            .collect();
+        let shared_ids: BTreeSet<String> = nodes
+            .iter()
+            .filter(|n| n.kind == NodeKind::SharedSegment)
+            .map(|n| n.id.clone())
+            .collect();
+        let mut kept_shared: BTreeSet<String> = BTreeSet::new();
+        for e in &edges {
+            if shared_ids.contains(&e.source) && matched_ids.contains(&e.target) {
+                kept_shared.insert(e.source.clone());
+            } else if shared_ids.contains(&e.target) && matched_ids.contains(&e.source) {
+                kept_shared.insert(e.target.clone());
+            }
+        }
+        nodes.retain(|n| {
+            matched_ids.contains(&n.id)
+                || kept_shared.contains(&n.id)
+                || (n.kind == NodeKind::SharedSegment && regex_matches_device(pattern, &n.id))
+        });
         let kept: BTreeSet<String> = nodes.iter().map(|n| n.id.clone()).collect();
         edges.retain(|e| kept.contains(&e.source) && kept.contains(&e.target));
         for group in &mut groups {
@@ -452,10 +482,23 @@ pub fn build_visual_graph_from_cached(
         .iter()
         .map(|p| (p.node1.as_str(), p.node2.as_str()))
         .collect();
-    assign_deterministic_layout(&mut nodes, &edges, &mut groups, &mlag_twins);
+    let resolved_layout = LayoutMode::resolve(opts.layout_mode, nodes.len());
+    let clusters = if resolved_layout.is_organic() {
+        assign_compound_layout(
+            resolved_layout,
+            opts.group_by,
+            &mut nodes,
+            &edges,
+            &mlag_twins,
+        )
+    } else {
+        assign_deterministic_layout(&mut nodes, &edges, &mut groups, &mlag_twins);
+        Vec::new()
+    };
 
     finalize_visual_graph(
         opts,
+        resolved_layout,
         total_devices,
         opts.fold_symmetry || auto_folded,
         auto_folded,
@@ -466,6 +509,7 @@ pub fn build_visual_graph_from_cached(
         nodes,
         edges,
         groups,
+        clusters,
     )
 }
 
@@ -605,11 +649,18 @@ pub fn build_lazy_overview_graph(
     let edges: Vec<VisualEdge> = Vec::new();
     let mut groups: Vec<VisualGroup> = Vec::new();
     apply_group_by(opts.group_by, &mut nodes, &edges, None);
-    assign_deterministic_layout(&mut nodes, &edges, &mut groups, &[]);
+    let resolved_layout = opts.layout_mode.unwrap_or(LayoutMode::Hierarchical);
+    let clusters = if resolved_layout.is_organic() {
+        assign_compound_layout(resolved_layout, opts.group_by, &mut nodes, &edges, &[])
+    } else {
+        assign_deterministic_layout(&mut nodes, &edges, &mut groups, &[]);
+        Vec::new()
+    };
 
     let folded_cohorts = nodes.len();
     finalize_visual_graph(
         opts,
+        resolved_layout,
         total_devices,
         true,
         true,
@@ -620,6 +671,7 @@ pub fn build_lazy_overview_graph(
         nodes,
         edges,
         groups,
+        clusters,
     )
 }
 

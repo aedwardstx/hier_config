@@ -12,7 +12,7 @@ use axum::routing::{get, post};
 use hier_config_server::{
     AppState, ApplicationService, CreateStageRequest, Principal, QuestionRequest, ServerError,
     TraceRequest, TranslateDeviceRequest, build_router_with_ui, parse_group_by_param,
-    parse_lens_param,
+    parse_layout_mode_param, parse_lens_param,
 };
 use hier_config_viz::GraphOptions;
 use serde::Deserialize;
@@ -376,6 +376,7 @@ fn build_page_data(
                 let opts = GraphOptions {
                     lens: parse_lens_param(query.lens.as_deref()).unwrap_or_default(),
                     group_by: parse_group_by_param(query.group_by.as_deref()).unwrap_or_default(),
+                    layout_mode: parse_layout_mode_param(query.layout.as_deref()).unwrap_or(None),
                     include_mgmt: query.include_mgmt.unwrap_or(false),
                     fold_symmetry: query.fold.unwrap_or(false),
                     expand_cohort: opt_non_empty(query.expand_cohort.as_deref())

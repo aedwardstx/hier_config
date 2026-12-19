@@ -2901,7 +2901,7 @@ pub const STUDIO_JS: &str = r##"
     onClick('viz-reset', () => { fitCanvas(); closeDrawer(); });
   }
 
-  // 2b. Hardware-Accelerated 60fps HTML5 <canvas> 2D Renderer (Auto-engaged > 120 nodes, toggleable <= 120)
+  // 2b. Hardware-Accelerated 60fps HTML5 <canvas> 2D Renderer (Organic Force + Curved Highway Bundling + AJAX Swaps)
   (() => {
     const canvasEl = $('viz-canvas');
     const svgHost = $('viz-svg-host');
@@ -2911,36 +2911,159 @@ pub const STUDIO_JS: &str = r##"
     const ctx = canvasEl.getContext('2d');
     if (!ctx) return;
 
+    let currentGraph = graph;
     let canvasActive = stage.dataset.renderMode === 'canvas' || !svg;
     let cTx = 0, cTy = 0, cScale = 1;
     let cCompact = readStore('hc-studio-density') === 'compact';
     let cLabelsAll = readStore('hc-studio-labels') === 'all';
-    let hoveredNodeId = null, hoveredEdgeId = null;
+    let bundleBeta = 0.78;
+    let physicsLive = true;
+    let condenseLeafFans = false;
+    let hoveredNodeId = null, hoveredEdgeId = null, hoveredClusterId = null;
     let rafPending = false;
+    let dashOffset = 0;
     const hiddenProtos = new Set();
+    const collapsedClusters = new Set();
+    const expandedFanKeys = new Set();
 
     const NODE_W = 192, NODE_H = 58, CELL_SIZE = 260;
+    const CLUSTER_COLORS = [
+      { fill: 'rgba(56,189,248,0.06)', stroke: 'rgba(56,189,248,0.28)', pill: '#38bdf8' },
+      { fill: 'rgba(52,211,153,0.06)', stroke: 'rgba(52,211,153,0.28)', pill: '#34d399' },
+      { fill: 'rgba(167,139,250,0.06)', stroke: 'rgba(167,139,250,0.28)', pill: '#a78bfa' },
+      { fill: 'rgba(251,146,60,0.06)', stroke: 'rgba(251,146,60,0.28)', pill: '#fb923c' },
+      { fill: 'rgba(244,114,182,0.06)', stroke: 'rgba(244,114,182,0.28)', pill: '#f472b6' },
+      { fill: 'rgba(45,212,191,0.06)', stroke: 'rgba(45,212,191,0.28)', pill: '#2dd4bf' },
+    ];
+
+    const isOrganic = () => currentGraph && (currentGraph.layout_mode === 'organic_clustered' || currentGraph.layout_mode === 'radial_hub_spoke');
+
     const nodeMap = new Map();
     const adjMap = new Map();
     const spatialGrid = new Map();
+    const clusterMap = new Map();
+    const clusterHeaderBoxes = new Map();
+    let resolvedEdges = [];
+    let leafFanGroups = new Map();
+    let hiddenByLeafFan = new Set();
     const gridKey = (cx, cy) => `${cx},${cy}`;
 
-    graph.nodes.forEach((n) => {
-      nodeMap.set(n.id, n);
-      adjMap.set(n.id, new Set([n.id]));
-      const cx = Math.floor(n.x / CELL_SIZE), cy = Math.floor(n.y / CELL_SIZE);
-      const k = gridKey(cx, cy);
-      if (!spatialGrid.has(k)) spatialGrid.set(k, []);
-      spatialGrid.get(k).push(n);
-    });
-    const resolvedEdges = [];
-    (graph.edges || []).forEach((e) => {
-      const s = nodeMap.get(e.source), t = nodeMap.get(e.target);
-      if (!s || !t) return;
-      adjMap.get(s.id)?.add(t.id);
-      adjMap.get(t.id)?.add(s.id);
-      resolvedEdges.push({ edge: e, s, t });
-    });
+    const orient2d = (a, b, c) => (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]);
+    const computeHullPadded = (pts, pad) => {
+      if (!pts.length) return [];
+      const exp = [];
+      for (let i = 0; i < pts.length; i++) {
+        const [px, py] = pts[i];
+        for (let k = 0; k < 8; k++) {
+          const ang = (k * Math.PI * 2) / 8;
+          exp.push([px + pad * Math.cos(ang), py + pad * Math.sin(ang)]);
+        }
+      }
+      exp.sort((a, b) => (a[0] - b[0]) || (a[1] - b[1]));
+      const lower = [];
+      for (const p of exp) {
+        while (lower.length >= 2 && orient2d(lower[lower.length - 2], lower[lower.length - 1], p) <= 0) lower.pop();
+        lower.push(p);
+      }
+      const upper = [];
+      for (let i = exp.length - 1; i >= 0; i--) {
+        const p = exp[i];
+        while (upper.length >= 2 && orient2d(upper[upper.length - 2], upper[upper.length - 1], p) <= 0) upper.pop();
+        upper.push(p);
+      }
+      lower.pop(); upper.pop();
+      return lower.concat(upper);
+    };
+
+    const rebuildSpatialGrid = () => {
+      spatialGrid.clear();
+      for (const n of currentGraph.nodes) {
+        const cx = Math.floor(n.x / CELL_SIZE), cy = Math.floor(n.y / CELL_SIZE);
+        const k = gridKey(cx, cy);
+        if (!spatialGrid.has(k)) spatialGrid.set(k, []);
+        spatialGrid.get(k).push(n);
+      }
+    };
+
+    const recomputeClusterGeometry = (cl) => {
+      const pts = [];
+      let sx = 0, sy = 0;
+      for (const mid of (cl.member_ids || [])) {
+        const n = nodeMap.get(mid);
+        if (!n) continue;
+        pts.push([n.x, n.y]);
+        sx += n.x; sy += n.y;
+      }
+      if (!pts.length) return;
+      cl.cx = sx / pts.length;
+      cl.cy = sy / pts.length;
+      let maxD = 0;
+      for (const [px, py] of pts) {
+        const d = Math.hypot(px - cl.cx, py - cl.cy);
+        if (d > maxD) maxD = d;
+      }
+      cl.radius = maxD + 34;
+      cl.hull = computeHullPadded(pts, 28);
+    };
+
+    const rebuildLeafFans = () => {
+      leafFanGroups = new Map();
+      hiddenByLeafFan = new Set();
+      if (!condenseLeafFans) return;
+      const byHubSig = new Map();
+      for (const n of currentGraph.nodes) {
+        if (n.kind === 'folded_cohort' || n.kind === 'shared_segment') continue;
+        const peers = adjMap.get(n.id);
+        if (!peers) continue;
+        const nbrs = Array.from(peers).filter((id) => id !== n.id).sort();
+        if (nbrs.length >= 1 && nbrs.length <= 2 && (n.tier >= 4 || nbrs.length === 1)) {
+          const sig = nbrs.join('|');
+          if (!byHubSig.has(sig)) byHubSig.set(sig, { sig, hubs: nbrs, members: [] });
+          byHubSig.get(sig).members.push(n);
+        }
+      }
+      for (const [sig, grp] of byHubSig.entries()) {
+        if (grp.members.length >= 6 && !expandedFanKeys.has(sig)) {
+          let sx = 0, sy = 0;
+          for (const m of grp.members) { sx += m.x; sy += m.y; hiddenByLeafFan.add(m.id); }
+          grp.x = sx / grp.members.length;
+          grp.y = sy / grp.members.length;
+          leafFanGroups.set(sig, grp);
+        }
+      }
+    };
+
+    const indexGraph = (g) => {
+      currentGraph = g;
+      nodeMap.clear();
+      adjMap.clear();
+      clusterMap.clear();
+      resolvedEdges = [];
+      (g.nodes || []).forEach((n) => {
+        nodeMap.set(n.id, n);
+        adjMap.set(n.id, new Set([n.id]));
+      });
+      (g.edges || []).forEach((e) => {
+        const s = nodeMap.get(e.source), t = nodeMap.get(e.target);
+        if (!s || !t) return;
+        adjMap.get(s.id)?.add(t.id);
+        adjMap.get(t.id)?.add(s.id);
+        resolvedEdges.push({ edge: e, s, t });
+      });
+      (g.clusters || []).forEach((cl, idx) => {
+        cl._colorIdx = idx;
+        clusterMap.set(cl.id, cl);
+      });
+      rebuildSpatialGrid();
+      rebuildLeafFans();
+      stage.dataset.nodeCount = String((g.nodes || []).length);
+      const statsPill = $('viz-stats-pill');
+      if (statsPill && g.stats) {
+        statsPill.textContent = `${g.stats.visible_nodes} visible nodes · ${g.stats.visible_edges} edges · ${g.stats.folded_cohorts} cohorts · ${g.stats.snowflake_count} snowflakes`;
+      }
+    };
+
+    indexGraph(currentGraph);
 
     const protoColor = (proto, status) => {
       if (status === 'down') return '#f87171';
@@ -2951,12 +3074,39 @@ pub const STUDIO_JS: &str = r##"
         case 'ospf': return '#34d399';
         case 'isis': return '#a78bfa';
         case 'stp': return '#f59e0b';
+        case 'mlag': return '#fb923c';
         case 'vxlan': case 'evpn': return '#c084fc';
         case 'l1': return '#22c55e';
         default: return '#60a5fa';
       }
     };
     const verdictColor = (v) => v === 'unverifiable' ? '#ef4444' : v === 'conditional' ? '#f59e0b' : '#22c55e';
+    const roleAccent = (n) => {
+      if (n.is_snowflake) return '#f59e0b';
+      if (n.kind === 'folded_cohort') return '#818cf8';
+      if (n.kind === 'shared_segment') return '#22d3ee';
+      if (n.kind === 'virtual_server') return '#a78bfa';
+      switch (n.role) {
+        case 'firewall': return '#fb7185';
+        case 'load_balancer': return '#c084fc';
+        case 'switch': return '#2dd4bf';
+        case 'router': return '#38bdf8';
+        default: return '#60a5fa';
+      }
+    };
+    const roleGlyphChar = (n) => {
+      if (n.kind === 'folded_cohort') return '⊞';
+      if (n.kind === 'shared_segment') return '⇌';
+      if (n.kind === 'virtual_server') return '◈';
+      if (n.kind === 'host') return '▭';
+      switch (n.role) {
+        case 'firewall': return '⛨';
+        case 'load_balancer': return '⇄';
+        case 'switch': return '▤';
+        case 'router': return '◎';
+        default: return '●';
+      }
+    };
 
     const resizeCanvas = () => {
       const rect = stage.getBoundingClientRect();
@@ -2973,21 +3123,21 @@ pub const STUDIO_JS: &str = r##"
 
     const fitCanvas2D = (initial = false) => {
       const { w, h } = resizeCanvas();
-      if (!graph.nodes.length) { cTx = 0; cTy = 0; cScale = 1; scheduleDraw(); return; }
+      if (!currentGraph.nodes.length) { cTx = 0; cTy = 0; cScale = 1; scheduleDraw(); return; }
       let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
-      graph.nodes.forEach((n) => {
+      currentGraph.nodes.forEach((n) => {
         if (n.x < minX) minX = n.x;
         if (n.x > maxX) maxX = n.x;
         if (n.y < minY) minY = n.y;
         if (n.y > maxY) maxY = n.y;
       });
-      const bw = Math.max(240, (maxX - minX) + NODE_W + 80);
-      const bh = Math.max(180, (maxY - minY) + NODE_H + 80);
+      const bw = Math.max(240, (maxX - minX) + NODE_W + 100);
+      const bh = Math.max(180, (maxY - minY) + NODE_H + 100);
       const padX = Math.max(16, w * 0.04);
       const padY = Math.max(16, h * 0.04);
       const tightFit = Math.max(0.05, Math.min(1.35, Math.min((w - padX * 2) / bw, (h - padY * 2) / bh)));
       const midX = (minX + maxX) / 2, midY = (minY + maxY) / 2;
-      if (initial && tightFit < 0.55 && graph.nodes.length <= 120) {
+      if (initial && !isOrganic() && tightFit < 0.55 && currentGraph.nodes.length <= 120) {
         cScale = 0.55;
         cTx = w / 2 - midX * cScale;
         cTy = padY - (minY - NODE_H / 2) * cScale;
@@ -3014,17 +3164,38 @@ pub const STUDIO_JS: &str = r##"
 
     const screenToWorld = (sx, sy) => ({ wx: (sx - cTx) / cScale, wy: (sy - cTy) / cScale });
 
+    const hitTestClusterHeader = (wx, wy) => {
+      for (const [cid, box] of clusterHeaderBoxes.entries()) {
+        if (wx >= box.x && wx <= box.x + box.w && wy >= box.y && wy <= box.y + box.h) return cid;
+      }
+      return null;
+    };
+
+    const hitTestLeafFan = (wx, wy) => {
+      for (const [sig, grp] of leafFanGroups.entries()) {
+        if (Math.hypot(wx - grp.x, wy - grp.y) <= 28) return sig;
+      }
+      return null;
+    };
+
     const hitTestNode = (wx, wy) => {
+      const organic = isOrganic();
       const cx = Math.floor(wx / CELL_SIZE), cy = Math.floor(wy / CELL_SIZE);
-      const hw = cScale < 0.25 ? Math.max(28, 12 / cScale) : NODE_W / 2;
-      const hh = cScale < 0.25 ? Math.max(28, 12 / cScale) : NODE_H / 2;
+      const hw = organic ? Math.max(24, 16 / cScale) : (cScale < 0.25 ? Math.max(28, 12 / cScale) : NODE_W / 2);
+      const hh = organic ? Math.max(24, 16 / cScale) : (cScale < 0.25 ? Math.max(28, 12 / cScale) : NODE_H / 2);
       for (let dx = -1; dx <= 1; dx++) {
         for (let dy = -1; dy <= 1; dy++) {
           const bucket = spatialGrid.get(gridKey(cx + dx, cy + dy));
           if (!bucket) continue;
           for (let i = bucket.length - 1; i >= 0; i--) {
             const n = bucket[i];
-            if (Math.abs(wx - n.x) <= hw && Math.abs(wy - n.y) <= hh) return n;
+            if (hiddenByLeafFan.has(n.id)) continue;
+            if (n.cluster_id && collapsedClusters.has(n.cluster_id)) continue;
+            if (organic) {
+              if (Math.hypot(wx - n.x, wy - n.y) <= hw) return n;
+            } else if (Math.abs(wx - n.x) <= hw && Math.abs(wy - n.y) <= hh) {
+              return n;
+            }
           }
         }
       }
@@ -3038,6 +3209,7 @@ pub const STUDIO_JS: &str = r##"
       for (let i = 0; i < resolvedEdges.length; i++) {
         const { edge, s, t } = resolvedEdges[i];
         if (hiddenProtos.has(edge.protocol)) continue;
+        if (hiddenByLeafFan.has(s.id) || hiddenByLeafFan.has(t.id)) continue;
         const minX = Math.min(s.x, t.x) - tol, maxX = Math.max(s.x, t.x) + tol;
         const minY = Math.min(s.y, t.y) - tol, maxY = Math.max(s.y, t.y) + tol;
         if (wx < minX || wx > maxX || wy < minY || wy > maxY) continue;
@@ -3051,11 +3223,33 @@ pub const STUDIO_JS: &str = r##"
       return best;
     };
 
+    const clusterGatewayPortal = (a, b) => {
+      const dx = b.cx - a.cx, dy = b.cy - a.cy;
+      const d = Math.hypot(dx, dy) || 1;
+      const r = Math.min((a.radius || 60) * 0.86, d * 0.45);
+      return { x: a.cx + (dx / d) * r, y: a.cy + (dy / d) * r };
+    };
+
+    const traceSmoothHull = (hull) => {
+      const n = hull.length;
+      if (n < 3) return;
+      const sx = 0.5 * (hull[n - 1][0] + hull[0][0]);
+      const sy = 0.5 * (hull[n - 1][1] + hull[0][1]);
+      ctx.beginPath();
+      ctx.moveTo(sx, sy);
+      for (let i = 0; i < n; i++) {
+        const cur = hull[i], nxt = hull[(i + 1) % n];
+        ctx.quadraticCurveTo(cur[0], cur[1], 0.5 * (cur[0] + nxt[0]), 0.5 * (cur[1] + nxt[1]));
+      }
+      ctx.closePath();
+    };
+
     const draw = () => {
       rafPending = false;
       if (!canvasActive) return;
       const { w, h } = resizeCanvas();
       const isLight = document.documentElement.dataset.theme === 'light';
+      const organic = isOrganic();
       ctx.fillStyle = isLight ? '#f8fafc' : '#090e1a';
       ctx.fillRect(0, 0, w, h);
 
@@ -3068,17 +3262,80 @@ pub const STUDIO_JS: &str = r##"
       const focusPeers = focusNodeId ? adjMap.get(focusNodeId) : null;
       const focusEdgeObj = selectedEdgeId ? resolvedEdges.find((r) => r.edge.id === selectedEdgeId)
         : hoveredEdgeId ? resolvedEdges.find((r) => r.edge.id === hoveredEdgeId) : null;
-      const hasSpotlight = Boolean(focusPeers || focusEdgeObj);
+      const focusCluster = hoveredClusterId ? clusterMap.get(hoveredClusterId) : null;
+      const focusClusterSet = focusCluster ? new Set(focusCluster.member_ids || []) : null;
+      const hasSpotlight = Boolean(focusPeers || focusEdgeObj || focusClusterSet);
 
       ctx.save();
       ctx.translate(cTx, cTy);
       ctx.scale(cScale, cScale);
+      clusterHeaderBoxes.clear();
 
-      // 1. Pod Group Frames (when zoomed in enough to read)
-      if (cScale >= 0.35 && Array.isArray(graph.groups)) {
+      // 1. Cluster Hulls (Organic/Radial) or Pod Frames (Hierarchical)
+      if (organic && Array.isArray(currentGraph.clusters)) {
+        for (let ci = 0; ci < currentGraph.clusters.length; ci++) {
+          const cl = currentGraph.clusters[ci];
+          const pal = CLUSTER_COLORS[ci % CLUSTER_COLORS.length];
+          const isCollapsed = collapsedClusters.has(cl.id);
+          if (isCollapsed) {
+            ctx.save();
+            ctx.beginPath();
+            ctx.arc(cl.cx, cl.cy, 34, 0, Math.PI * 2);
+            ctx.fillStyle = isLight ? 'rgba(255,255,255,0.94)' : 'rgba(15,23,42,0.92)';
+            ctx.strokeStyle = pal.pill;
+            ctx.lineWidth = 2.4;
+            ctx.fill();
+            ctx.stroke();
+            ctx.fillStyle = isLight ? '#0f172a' : '#f8fafc';
+            ctx.font = '700 11px ui-sans-serif, system-ui, sans-serif';
+            ctx.textAlign = 'center';
+            ctx.textBaseline = 'middle';
+            ctx.fillText(`×${(cl.member_ids || []).length}`, cl.cx, cl.cy - 4);
+            ctx.font = '500 9.5px ui-monospace, monospace';
+            ctx.fillStyle = pal.pill;
+            const shortC = cl.label.length > 14 ? `${cl.label.slice(0, 13)}…` : cl.label;
+            ctx.fillText(shortC, cl.cx, cl.cy + 11);
+            clusterHeaderBoxes.set(cl.id, { x: cl.cx - 36, y: cl.cy - 36, w: 72, h: 72 });
+            ctx.restore();
+            continue;
+          }
+          if (!cl.hull || cl.hull.length < 3) continue;
+          let minY = Infinity;
+          for (const p of cl.hull) { if (p[1] < minY) minY = p[1]; }
+          traceSmoothHull(cl.hull);
+          ctx.fillStyle = isLight ? 'rgba(56,189,248,0.05)' : pal.fill;
+          ctx.strokeStyle = hoveredClusterId === cl.id ? pal.pill : pal.stroke;
+          ctx.lineWidth = (hoveredClusterId === cl.id ? 2.2 : 1.3) / Math.max(0.4, Math.min(1.5, cScale));
+          ctx.fill();
+          ctx.stroke();
+
+          // Cluster header pill (double-click to collapse/expand, drag to move cluster)
+          if (cScale >= 0.16) {
+            const count = (cl.member_ids || []).length;
+            const pillTxt = `${cl.label.length > 22 ? `${cl.label.slice(0, 21)}…` : cl.label} · ${count}`;
+            ctx.font = '600 10.5px ui-sans-serif, system-ui, sans-serif';
+            const pw = ctx.measureText(pillTxt).width + 18;
+            const ph = 20;
+            const px = cl.cx - pw / 2;
+            const py = minY - ph / 2 - 2;
+            clusterHeaderBoxes.set(cl.id, { x: px, y: py, w: pw, h: ph });
+            ctx.fillStyle = isLight ? 'rgba(255,255,255,0.92)' : 'rgba(15,23,42,0.9)';
+            ctx.strokeStyle = pal.stroke;
+            ctx.lineWidth = 1.1;
+            ctx.beginPath();
+            ctx.roundRect(px, py, pw, ph, 10);
+            ctx.fill();
+            ctx.stroke();
+            ctx.fillStyle = isLight ? '#0f172a' : '#e2e8f0';
+            ctx.textAlign = 'center';
+            ctx.textBaseline = 'middle';
+            ctx.fillText(pillTxt, cl.cx, py + ph / 2);
+          }
+        }
+      } else if (cScale >= 0.35 && Array.isArray(currentGraph.groups)) {
         ctx.lineWidth = 1.2 / cScale;
         ctx.setLineDash([6 / cScale, 4 / cScale]);
-        graph.groups.forEach((gr) => {
+        currentGraph.groups.forEach((gr) => {
           if (gr.kind !== 'pod' || !gr.member_ids?.length) return;
           let gx1 = Infinity, gy1 = Infinity, gx2 = -Infinity, gy2 = -Infinity;
           gr.member_ids.forEach((mid) => {
@@ -3097,50 +3354,186 @@ pub const STUDIO_JS: &str = r##"
         ctx.setLineDash([]);
       }
 
-      // 2. Frustum-culled Edges
+      // 2. Frustum-culled Edges (Hierarchical Cubic Bézier Bundling in Organic Mode)
+      const denseEdges = resolvedEdges.length > 80;
+      const endpointPos = (n) => {
+        if (n.cluster_id && collapsedClusters.has(n.cluster_id)) {
+          const cl = clusterMap.get(n.cluster_id);
+          if (cl) return { x: cl.cx, y: cl.cy };
+        }
+        return n;
+      };
+
       for (let i = 0; i < resolvedEdges.length; i++) {
         const { edge, s, t } = resolvedEdges[i];
         if (hiddenProtos.has(edge.protocol)) continue;
-        if (Math.max(s.x, t.x) < vMinX || Math.min(s.x, t.x) > vMaxX || Math.max(s.y, t.y) < vMinY || Math.min(s.y, t.y) > vMaxY) continue;
+        if (hiddenByLeafFan.has(s.id) || hiddenByLeafFan.has(t.id)) continue;
+        if (s.cluster_id && s.cluster_id === t.cluster_id && collapsedClusters.has(s.cluster_id)) continue;
+        const ps = endpointPos(s), pt = endpointPos(t);
+        if (Math.max(ps.x, pt.x) < vMinX || Math.min(ps.x, pt.x) > vMaxX || Math.max(ps.y, pt.y) < vMinY || Math.min(ps.y, pt.y) > vMaxY) continue;
+        const isProblem = edge.status === 'down' || edge.status === 'degraded' || edge.status === 'blocked';
         const lit = !hasSpotlight
           || (focusPeers && (edge.source === focusNodeId || edge.target === focusNodeId))
-          || (focusEdgeObj && focusEdgeObj.edge.id === edge.id);
-        ctx.globalAlpha = lit ? (cScale < 0.25 ? 0.55 : 0.85) : 0.08;
+          || (focusEdgeObj && focusEdgeObj.edge.id === edge.id)
+          || (focusClusterSet && (focusClusterSet.has(edge.source) || focusClusterSet.has(edge.target)));
+
+        if (lit && hasSpotlight) {
+          ctx.globalAlpha = 0.95;
+        } else if (!lit) {
+          ctx.globalAlpha = 0.05;
+        } else if (isProblem) {
+          ctx.globalAlpha = 0.92;
+        } else if (organic && denseEdges) {
+          ctx.globalAlpha = 0.18;
+        } else {
+          ctx.globalAlpha = cScale < 0.25 ? 0.5 : 0.78;
+        }
+
         ctx.strokeStyle = protoColor(edge.protocol, edge.status);
-        ctx.lineWidth = (lit && hasSpotlight ? 2.8 : (edge.bundle_count > 1 ? 2.0 : 1.3)) / Math.max(0.45, Math.min(1.5, cScale));
+        const baseW = isProblem ? 2.4 : (lit && hasSpotlight ? 2.6 : (edge.bundle_count > 1 ? 1.8 : 1.1));
+        ctx.lineWidth = baseW / Math.max(0.45, Math.min(1.5, cScale));
+        if (lit && hasSpotlight) {
+          ctx.setLineDash([7, 5]);
+          ctx.lineDashOffset = -dashOffset;
+        } else {
+          ctx.setLineDash([]);
+        }
+
         ctx.beginPath();
-        ctx.moveTo(s.x, s.y);
-        ctx.lineTo(t.x, t.y);
+        ctx.moveTo(ps.x, ps.y);
+        let labelX = (ps.x + pt.x) / 2, labelY = (ps.y + pt.y) / 2;
+        if (organic) {
+          const ca = s.cluster_id ? clusterMap.get(s.cluster_id) : null;
+          const cb = t.cluster_id ? clusterMap.get(t.cluster_id) : null;
+          if (ca && cb && ca.id !== cb.id && bundleBeta > 0.01) {
+            const g1 = clusterGatewayPortal(ca, cb);
+            const g2 = clusterGatewayPortal(cb, ca);
+            const p1x = ps.x + (g1.x - ps.x) * bundleBeta;
+            const p1y = ps.y + (g1.y - ps.y) * bundleBeta;
+            const p2x = pt.x + (g2.x - pt.x) * bundleBeta;
+            const p2y = pt.y + (g2.y - pt.y) * bundleBeta;
+            ctx.bezierCurveTo(p1x, p1y, p2x, p2y, pt.x, pt.y);
+            labelX = 0.125 * ps.x + 0.375 * p1x + 0.375 * p2x + 0.125 * pt.x;
+            labelY = 0.125 * ps.y + 0.375 * p1y + 0.375 * p2y + 0.125 * pt.y;
+          } else {
+            const dx = pt.x - ps.x, dy = pt.y - ps.y;
+            const qx = (ps.x + pt.x) / 2 - dy * 0.12;
+            const qy = (ps.y + pt.y) / 2 + dx * 0.12;
+            ctx.quadraticCurveTo(qx, qy, pt.x, pt.y);
+            labelX = 0.25 * ps.x + 0.5 * qx + 0.25 * pt.x;
+            labelY = 0.25 * ps.y + 0.5 * qy + 0.25 * pt.y;
+          }
+        } else {
+          ctx.lineTo(pt.x, pt.y);
+        }
         ctx.stroke();
+        ctx.setLineDash([]);
 
         // Edge labels at high zoom or spotlight
         if (lit && (cLabelsAll || cScale >= 0.9 || (hasSpotlight && cScale >= 0.45)) && edge.label) {
-          const mx = (s.x + t.x) / 2, my = (s.y + t.y) / 2;
           ctx.globalAlpha = 0.95;
           ctx.font = '600 10px ui-monospace, SFMono-Regular, monospace';
           const lbl = edge.bundle_count > 1 ? `${edge.label} ×${edge.bundle_count}` : edge.label;
           const tw = ctx.measureText(lbl).width + 10;
           ctx.fillStyle = isLight ? 'rgba(255,255,255,0.92)' : 'rgba(15,23,42,0.9)';
-          ctx.fillRect(mx - tw / 2, my - 8, tw, 16);
+          ctx.fillRect(labelX - tw / 2, labelY - 8, tw, 16);
           ctx.fillStyle = isLight ? '#0f172a' : '#e2e8f0';
           ctx.textAlign = 'center';
           ctx.textBaseline = 'middle';
-          ctx.fillText(lbl, mx, my);
+          ctx.fillText(lbl, labelX, labelY);
         }
       }
 
-      // 3. Frustum-culled Nodes with 3-tier Semantic LoD
-      for (let i = 0; i < graph.nodes.length; i++) {
-        const n = graph.nodes[i];
+      // 2b. Leaf Fan Satellite Badges (when Condense Leaf Fans is active)
+      for (const [, grp] of leafFanGroups.entries()) {
+        ctx.globalAlpha = 0.85;
+        for (const hid of grp.hubs) {
+          const hub = nodeMap.get(hid);
+          if (!hub) continue;
+          ctx.strokeStyle = '#38bdf8';
+          ctx.lineWidth = 2.0 / Math.max(0.5, Math.min(1.5, cScale));
+          ctx.beginPath();
+          ctx.moveTo(hub.x, hub.y);
+          ctx.lineTo(grp.x, grp.y);
+          ctx.stroke();
+        }
+        ctx.beginPath();
+        ctx.arc(grp.x, grp.y, 24, 0, Math.PI * 2);
+        ctx.fillStyle = isLight ? '#ffffff' : '#0f172a';
+        ctx.strokeStyle = '#2dd4bf';
+        ctx.lineWidth = 2.2;
+        ctx.fill();
+        ctx.stroke();
+        ctx.fillStyle = '#2dd4bf';
+        ctx.font = '700 10.5px ui-monospace, monospace';
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.fillText(`×${grp.members.length}`, grp.x, grp.y - 4);
+        ctx.font = '600 8.5px ui-sans-serif, system-ui, sans-serif';
+        ctx.fillStyle = isLight ? '#334155' : '#cbd5e1';
+        ctx.fillText('Access', grp.x, grp.y + 8);
+      }
+
+      // 3. Frustum-culled Nodes (Compact Circular Role Glyphs in Organic Mode, 3-Tier Cards in Hierarchical)
+      for (let i = 0; i < currentGraph.nodes.length; i++) {
+        const n = currentGraph.nodes[i];
+        if (hiddenByLeafFan.has(n.id)) continue;
+        if (n.cluster_id && collapsedClusters.has(n.cluster_id)) continue;
         if (n.x < vMinX || n.x > vMaxX || n.y < vMinY || n.y > vMaxY) continue;
         const lit = !hasSpotlight
           || (focusPeers && focusPeers.has(n.id))
-          || (focusEdgeObj && (focusEdgeObj.s.id === n.id || focusEdgeObj.t.id === n.id));
+          || (focusEdgeObj && (focusEdgeObj.s.id === n.id || focusEdgeObj.t.id === n.id))
+          || (focusClusterSet && focusClusterSet.has(n.id));
         const isSel = n.id === selectedNodeId || n.id === hoveredNodeId;
-        ctx.globalAlpha = lit ? 1 : 0.18;
+        ctx.globalAlpha = lit ? 1 : 0.16;
 
-        if (cScale < 0.25) {
-          // LoD 0: Crisp cluster dots for 1,000–4,600+ fleet overview at 60fps
+        if (organic) {
+          const r = n.kind === 'folded_cohort' ? 22 : (n.kind === 'shared_segment' ? 15 : 18);
+          const accent = roleAccent(n);
+          const halo = verdictColor(n.epistemic_verdict);
+          // Epistemic status halo ring
+          ctx.beginPath();
+          ctx.arc(n.x, n.y, r + 3.2, 0, Math.PI * 2);
+          ctx.strokeStyle = isSel ? '#38bdf8' : halo;
+          ctx.lineWidth = isSel ? 3.0 : 2.0;
+          ctx.stroke();
+          // Compact circular glyph body
+          ctx.beginPath();
+          ctx.arc(n.x, n.y, r, 0, Math.PI * 2);
+          ctx.fillStyle = isLight ? '#ffffff' : '#0f172a';
+          ctx.strokeStyle = isSel ? '#38bdf8' : accent;
+          ctx.lineWidth = isSel ? 2.4 : 1.6;
+          ctx.fill();
+          ctx.stroke();
+          // Role icon inside circle
+          if (cScale >= 0.22) {
+            ctx.fillStyle = accent;
+            ctx.font = '700 13px ui-sans-serif, system-ui, sans-serif';
+            ctx.textAlign = 'center';
+            ctx.textBaseline = 'middle';
+            ctx.fillText(roleGlyphChar(n), n.x, n.y + 0.5);
+          }
+          // Zoom-aware clean pill label below glyph
+          if (isSel || cScale >= 0.38 || (hasSpotlight && lit)) {
+            const shortLbl = n.label.length > 20 ? `${n.label.slice(0, 19)}…` : n.label;
+            ctx.font = '600 10px ui-monospace, SFMono-Regular, monospace';
+            const tw = ctx.measureText(shortLbl).width + 10;
+            const ly = n.y + r + 11;
+            ctx.fillStyle = isLight ? 'rgba(255,255,255,0.9)' : 'rgba(15,23,42,0.88)';
+            ctx.beginPath();
+            ctx.roundRect(n.x - tw / 2, ly - 7.5, tw, 15, 7);
+            ctx.fill();
+            ctx.fillStyle = isLight ? '#0f172a' : '#f1f5f9';
+            ctx.textAlign = 'center';
+            ctx.textBaseline = 'middle';
+            ctx.fillText(shortLbl, n.x, ly);
+            if ((isSel || cScale >= 0.8) && !cCompact && n.role) {
+              ctx.font = '500 9px ui-sans-serif, system-ui, sans-serif';
+              ctx.fillStyle = isLight ? '#475569' : '#94a3b8';
+              ctx.fillText([n.role, n.platform || ''].filter(Boolean).join(' · '), n.x, ly + 13);
+            }
+          }
+        } else if (cScale < 0.25) {
           const r = n.kind === 'folded_cohort' ? 24 : 14;
           ctx.beginPath();
           ctx.arc(n.x, n.y, r, 0, Math.PI * 2);
@@ -3148,7 +3541,6 @@ pub const STUDIO_JS: &str = r##"
           ctx.fill();
           if (isSel) { ctx.strokeStyle = '#ffffff'; ctx.lineWidth = 4; ctx.stroke(); }
         } else if (cScale < 0.65 || cCompact) {
-          // LoD 1: Compact pill cards + hostname label
           const bw = 172, bh = 36, bx = n.x - bw / 2, by = n.y - bh / 2;
           ctx.fillStyle = isLight ? '#ffffff' : '#111827';
           ctx.strokeStyle = isSel ? '#38bdf8' : (n.kind === 'folded_cohort' ? '#818cf8' : (isLight ? '#cbd5e1' : '#334155'));
@@ -3164,7 +3556,6 @@ pub const STUDIO_JS: &str = r##"
           const shortLbl = n.label.length > 22 ? `${n.label.slice(0, 21)}…` : n.label;
           ctx.fillText(shortLbl, bx + 11, n.y);
         } else {
-          // LoD 2: Full detailed device cards with role/platform/verdict
           const bx = n.x - NODE_W / 2, by = n.y - NODE_H / 2;
           ctx.fillStyle = isLight ? '#ffffff' : '#0f172a';
           ctx.strokeStyle = isSel ? '#38bdf8' : (n.is_snowflake ? '#f59e0b' : (n.kind === 'folded_cohort' ? '#818cf8' : (isLight ? '#cbd5e1' : '#334155')));
@@ -3186,6 +3577,11 @@ pub const STUDIO_JS: &str = r##"
         }
       }
       ctx.restore();
+
+      if (hasSpotlight && canvasActive) {
+        dashOffset = (dashOffset + 0.45) % 24;
+        scheduleDraw();
+      }
     };
 
     const scheduleDraw = () => {
@@ -3196,13 +3592,48 @@ pub const STUDIO_JS: &str = r##"
     };
     window.__hcCanvasRedraw = scheduleDraw;
 
+    // Velocity-Verlet local drag relaxation (60fps) for dragged node neighbors
+    const relaxLocalPhysics = (draggedNode) => {
+      if (!physicsLive || !draggedNode) return;
+      const peers = adjMap.get(draggedNode.id);
+      if (!peers) return;
+      const nbrs = Array.from(peers).filter((id) => id !== draggedNode.id).map((id) => nodeMap.get(id)).filter(Boolean);
+      const rest = 88;
+      for (const nb of nbrs) {
+        const dx = nb.x - draggedNode.x, dy = nb.y - draggedNode.y;
+        const d = Math.hypot(dx, dy) || 1;
+        const f = (rest - d) * 0.09;
+        nb._vx = ((nb._vx || 0) + (dx / d) * f) * 0.72;
+        nb._vy = ((nb._vy || 0) + (dy / d) * f) * 0.72;
+        nb.x += nb._vx;
+        nb.y += nb._vy;
+      }
+      // Gentle pairwise repulsion among immediate neighbors so they glide around each other
+      for (let i = 0; i < nbrs.length; i++) {
+        for (let j = i + 1; j < nbrs.length; j++) {
+          const a = nbrs[i], b = nbrs[j];
+          const dx = b.x - a.x, dy = b.y - a.y;
+          const d = Math.hypot(dx, dy) || 1;
+          if (d < 52) {
+            const push = (52 - d) * 0.18;
+            a.x -= (dx / d) * push; a.y -= (dy / d) * push;
+            b.x += (dx / d) * push; b.y += (dy / d) * push;
+          }
+        }
+      }
+      if (draggedNode.cluster_id) {
+        const cl = clusterMap.get(draggedNode.cluster_id);
+        if (cl) recomputeClusterGeometry(cl);
+      }
+    };
+
     const setCanvasMode = (enabled) => {
       canvasActive = enabled || !svg;
       stage.dataset.renderMode = canvasActive ? 'canvas' : 'svg';
       canvasEl.style.display = canvasActive ? 'block' : 'none';
       if (svgHost) svgHost.style.display = canvasActive ? 'none' : 'block';
       if (toggleBtn) toggleBtn.textContent = canvasActive ? 'Canvas (60fps)' : 'SVG / Canvas';
-      if (canvasActive) fitCanvas2D();
+      if (canvasActive) fitCanvas2D(true);
     };
 
     if (toggleBtn) {
@@ -3212,8 +3643,38 @@ pub const STUDIO_JS: &str = r##"
       });
     }
 
-    // Pan, Trackpad Pinch-Zoom, Hover & Click on <canvas>
+    // Wire new Phase 3 Canvas controls: Bundle Tightness (β), Physics Pin, Condense Leaf Fans
+    const betaSlider = $('viz-bundle-beta');
+    if (betaSlider) {
+      betaSlider.addEventListener('input', () => {
+        bundleBeta = Number(betaSlider.value) || 0;
+        scheduleDraw();
+      });
+    }
+    const physicsBtn = $('viz-physics-toggle');
+    if (physicsBtn) {
+      physicsBtn.addEventListener('click', () => {
+        physicsLive = !physicsLive;
+        physicsBtn.textContent = physicsLive ? 'Physics: Live' : 'Physics: Pinned';
+        physicsBtn.classList.toggle('is-active', !physicsLive);
+      });
+    }
+    const leafFansBtn = $('viz-leaf-fans-toggle');
+    if (leafFansBtn) {
+      leafFansBtn.addEventListener('click', () => {
+        condenseLeafFans = !condenseLeafFans;
+        expandedFanKeys.clear();
+        leafFansBtn.classList.toggle('is-active', condenseLeafFans);
+        leafFansBtn.textContent = condenseLeafFans ? 'Leaf Fans: Condensed' : 'Condense Leaf Fans';
+        rebuildLeafFans();
+        scheduleDraw();
+      });
+    }
+
+    // Pan, Trackpad Pinch-Zoom, Node/Cluster Drag Physics, Double-Click Cluster Collapse & Click
     let cPanning = false, cMoved = false, cStartX = 0, cStartY = 0, cBaseTx = 0, cBaseTy = 0;
+    let draggingNode = null, draggingCluster = null, dragLastW = { wx: 0, wy: 0 };
+
     canvasEl.addEventListener('wheel', (ev) => {
       if (!canvasActive) return;
       ev.preventDefault();
@@ -3229,44 +3690,221 @@ pub const STUDIO_JS: &str = r##"
 
     canvasEl.addEventListener('pointerdown', (ev) => {
       if (!canvasActive) return;
-      cPanning = true; cMoved = false;
+      const rect = canvasEl.getBoundingClientRect();
+      const { wx, wy } = screenToWorld(ev.clientX - rect.left, ev.clientY - rect.top);
+      cMoved = false;
+      cStartX = ev.clientX; cStartY = ev.clientY;
+      dragLastW = { wx, wy };
+
+      if (isOrganic()) {
+        const cid = hitTestClusterHeader(wx, wy);
+        if (cid) {
+          draggingCluster = clusterMap.get(cid) || null;
+          stage.classList.add('is-panning');
+          return;
+        }
+        const hitN = hitTestNode(wx, wy);
+        if (hitN) {
+          draggingNode = hitN;
+          stage.classList.add('is-panning');
+          return;
+        }
+      }
+      cPanning = true;
       stage.classList.add('is-panning');
-      cStartX = ev.clientX; cStartY = ev.clientY; cBaseTx = cTx; cBaseTy = cTy;
+      cBaseTx = cTx; cBaseTy = cTy;
     });
+
     window.addEventListener('pointermove', (ev) => {
       if (!canvasActive) return;
-      if (cPanning) {
+      const rect = canvasEl.getBoundingClientRect();
+      const { wx, wy } = screenToWorld(ev.clientX - rect.left, ev.clientY - rect.top);
+      if (draggingNode) {
+        if (Math.abs(ev.clientX - cStartX) > 3 || Math.abs(ev.clientY - cStartY) > 3) cMoved = true;
+        draggingNode.x = wx;
+        draggingNode.y = wy;
+        relaxLocalPhysics(draggingNode);
+        scheduleDraw();
+      } else if (draggingCluster) {
+        if (Math.abs(ev.clientX - cStartX) > 3 || Math.abs(ev.clientY - cStartY) > 3) cMoved = true;
+        const dwx = wx - dragLastW.wx, dwy = wy - dragLastW.wy;
+        dragLastW = { wx, wy };
+        draggingCluster.cx += dwx;
+        draggingCluster.cy += dwy;
+        for (const mid of (draggingCluster.member_ids || [])) {
+          const m = nodeMap.get(mid);
+          if (m) { m.x += dwx; m.y += dwy; }
+        }
+        if (Array.isArray(draggingCluster.hull)) {
+          draggingCluster.hull = draggingCluster.hull.map(([hx, hy]) => [hx + dwx, hy + dwy]);
+        }
+        scheduleDraw();
+      } else if (cPanning) {
         const dx = ev.clientX - cStartX, dy = ev.clientY - cStartY;
         if (Math.abs(dx) > 3 || Math.abs(dy) > 3) cMoved = true;
         cTx = cBaseTx + dx; cTy = cBaseTy + dy;
         scheduleDraw();
       } else if (ev.target === canvasEl) {
-        const rect = canvasEl.getBoundingClientRect();
-        const { wx, wy } = screenToWorld(ev.clientX - rect.left, ev.clientY - rect.top);
-        const n = hitTestNode(wx, wy);
-        const e = n ? null : hitTestEdge(wx, wy);
+        const cid = isOrganic() ? hitTestClusterHeader(wx, wy) : null;
+        const n = cid ? null : hitTestNode(wx, wy);
+        const e = (cid || n) ? null : hitTestEdge(wx, wy);
         const nextN = n ? n.id : null, nextE = e ? e.id : null;
-        if (nextN !== hoveredNodeId || nextE !== hoveredEdgeId) {
-          hoveredNodeId = nextN; hoveredEdgeId = nextE;
-          canvasEl.style.cursor = (nextN || nextE) ? 'pointer' : 'grab';
+        if (nextN !== hoveredNodeId || nextE !== hoveredEdgeId || cid !== hoveredClusterId) {
+          hoveredNodeId = nextN; hoveredEdgeId = nextE; hoveredClusterId = cid;
+          canvasEl.style.cursor = (nextN || nextE || cid) ? 'pointer' : 'grab';
           scheduleDraw();
         }
       }
     });
+
     window.addEventListener('pointerup', () => {
+      if (draggingNode || draggingCluster) {
+        rebuildSpatialGrid();
+        if (condenseLeafFans) rebuildLeafFans();
+        draggingNode = null;
+        draggingCluster = null;
+        stage.classList.remove('is-panning');
+        scheduleDraw();
+        return;
+      }
       if (!cPanning) return;
       cPanning = false;
       stage.classList.remove('is-panning');
     });
+
+    canvasEl.addEventListener('dblclick', (ev) => {
+      if (!canvasActive || !isOrganic()) return;
+      const rect = canvasEl.getBoundingClientRect();
+      const { wx, wy } = screenToWorld(ev.clientX - rect.left, ev.clientY - rect.top);
+      const cid = hitTestClusterHeader(wx, wy);
+      if (cid) {
+        if (collapsedClusters.has(cid)) collapsedClusters.delete(cid); else collapsedClusters.add(cid);
+        scheduleDraw();
+      }
+    });
+
     canvasEl.addEventListener('click', (ev) => {
       if (!canvasActive || cMoved) return;
       const rect = canvasEl.getBoundingClientRect();
       const { wx, wy } = screenToWorld(ev.clientX - rect.left, ev.clientY - rect.top);
+      const fanSig = hitTestLeafFan(wx, wy);
+      if (fanSig) {
+        expandedFanKeys.add(fanSig);
+        rebuildLeafFans();
+        scheduleDraw();
+        return;
+      }
       const n = hitTestNode(wx, wy);
       if (n) { openDeviceInspector(n.id); scheduleDraw(); return; }
       const e = hitTestEdge(wx, wy);
       if (e) { openEdgeInspector(e.id); scheduleDraw(); return; }
       closeDrawer();
+    });
+
+    // Phase 1.3: AJAX /graph?compact=true Transitions + history.pushState + 250ms Position Interpolation
+    const swapGraphAjax = async (params, pushHistory = true) => {
+      const snapId = params.get('snapshot') || meta?.snapshot;
+      if (!snapId) return false;
+      const apiParams = new URLSearchParams();
+      ['lens', 'group_by', 'layout', 'include_mgmt', 'fold', 'expand_cohort', 'node_regex', 'cohort_regex', 'expand_all', 'coi', 'coi_hops'].forEach((k) => {
+        const v = params.get(k);
+        if (v !== null && v !== '') apiParams.set(k, v);
+      });
+      apiParams.set('compact', 'true');
+      try {
+        const res = await fetch(`/api/v1/snapshots/${encodeURIComponent(snapId)}/graph?${apiParams.toString()}`);
+        if (!res.ok) return false;
+        const nextGraph = await res.json();
+        const prevPos = new Map();
+        (currentGraph.nodes || []).forEach((n) => prevPos.set(n.id, { x: n.x, y: n.y }));
+        const targets = new Map();
+        (nextGraph.nodes || []).forEach((n) => targets.set(n.id, { x: n.x, y: n.y }));
+
+        collapsedClusters.clear();
+        expandedFanKeys.clear();
+        indexGraph(nextGraph);
+        if (!canvasActive) setCanvasMode(true);
+
+        if (pushHistory && window.history?.pushState) {
+          const nextUrl = `/?${params.toString()}`;
+          window.history.pushState({ hcTopo: params.toString() }, '', nextUrl);
+        }
+        // Sync active lens pill & form hidden lens input
+        const nextLens = params.get('lens') || nextGraph.lens || 'l3_routing';
+        $$('[data-lens-pill]').forEach((el) => el.classList.toggle('active', el.getAttribute('data-lens-pill') === nextLens));
+        const form = $('topo-projection-form');
+        const lensInput = form?.querySelector('input[name="lens"]');
+        if (lensInput) lensInput.value = nextLens;
+
+        // Smooth 250ms ease-out cubic position interpolation
+        const startTime = performance.now();
+        const dur = 250;
+        const stepAnim = (now) => {
+          const rawT = Math.min(1, (now - startTime) / dur);
+          const ease = 1 - Math.pow(1 - rawT, 3);
+          for (const n of currentGraph.nodes) {
+            const p0 = prevPos.get(n.id);
+            const p1 = targets.get(n.id);
+            if (p0 && p1) {
+              n.x = p0.x + (p1.x - p0.x) * ease;
+              n.y = p0.y + (p1.y - p0.y) * ease;
+            }
+          }
+          if (rawT < 1) {
+            scheduleDraw();
+            requestAnimationFrame(stepAnim);
+          } else {
+            for (const n of currentGraph.nodes) {
+              const p1 = targets.get(n.id);
+              if (p1) { n.x = p1.x; n.y = p1.y; }
+            }
+            rebuildSpatialGrid();
+            fitCanvas2D();
+          }
+        };
+        if (prevPos.size > 0 && currentGraph.nodes.some((n) => prevPos.has(n.id))) {
+          requestAnimationFrame(stepAnim);
+        } else {
+          fitCanvas2D();
+        }
+        return true;
+      } catch {
+        return false;
+      }
+    };
+    window.__hcSwapGraphAjax = swapGraphAjax;
+
+    const projForm = $('topo-projection-form');
+    if (projForm) {
+      projForm.addEventListener('submit', async (ev) => {
+        if (!canvasActive) return;
+        ev.preventDefault();
+        const fd = new FormData(projForm);
+        const params = new URLSearchParams();
+        for (const [k, v] of fd.entries()) {
+          if (typeof v === 'string' && v.trim() !== '') params.set(k, v);
+        }
+        const ok = await swapGraphAjax(params, true);
+        if (!ok) projForm.submit();
+      });
+    }
+    $$('[data-lens-pill]').forEach((pill) => {
+      pill.addEventListener('click', async (ev) => {
+        if (!canvasActive || ev.metaKey || ev.ctrlKey || ev.shiftKey) return;
+        const href = pill.getAttribute('href');
+        if (!href) return;
+        ev.preventDefault();
+        const u = new URL(href, window.location.origin);
+        const ok = await swapGraphAjax(u.searchParams, true);
+        if (!ok) window.location.href = href;
+      });
+    });
+    window.addEventListener('popstate', () => {
+      if (!canvasActive) return;
+      const params = new URLSearchParams(window.location.search);
+      if (params.get('tab') === 'topology' || !params.get('tab')) {
+        void swapGraphAjax(params, false);
+      }
     });
 
     // Wire shared toolbar buttons & protocol chips when Canvas mode is active

@@ -42,7 +42,7 @@ use crate::service::{
     DeviceRemediationDto, FleetHealthResponse, FlowChangeDto, LazySnapshotStatsDto,
     QuestionRequest, QuestionResponse, SnapshotSummary, StageCreatedResponse, StageDiffResponse,
     StageRemediationResponse, TraceRequest, TranslateDeviceRequest, TranslateDeviceResponse,
-    parse_group_by_param, parse_lens_param, to_json_val,
+    parse_group_by_param, parse_layout_mode_param, parse_lens_param, to_json_val,
 };
 
 /// Request body for `POST /api/v1/datasets/load`.
@@ -67,11 +67,14 @@ pub struct LoadDirectoryRequest {
 
 /// Query parameters for `GET /api/v1/snapshots/{id}/graph`.
 #[derive(Debug, Clone, Default, Deserialize)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct GraphQuery {
     /// Semantic lens name (`l1_interfaces`, `l2_stp`, `l3_routing`, `vrf_evpn_multicast`, `security_nat`, `epistemic_trust`).
     pub lens: Option<String>,
     /// Swimlane grouping strategy (`architectural_layer`, `site_pod`, `bgp_asn`, `mlag_vpc`, `l2_domain`, `vrf`, `connected_component`; legacy `bgp_as_vrf`).
     pub group_by: Option<String>,
+    /// Optional spatial layout engine override (`auto`, `organic_clustered`, `hierarchical`, `radial_hub_spoke`).
+    pub layout: Option<String>,
     /// Include Management / OOB plane links and pure-OOB devices (default `false`).
     #[serde(default)]
     pub include_mgmt: bool,
@@ -93,6 +96,9 @@ pub struct GraphQuery {
     pub coi_hops: Option<usize>,
     /// Output format: `json` (default), `mermaid`, `dot`, or `svg`.
     pub format: Option<String>,
+    /// When `true`, returns a slim JSON payload omitting verbose `bundled_items` when `edges > 200`.
+    #[serde(default)]
+    pub compact: bool,
 }
 
 /// Optional pagination and search filter parameters for list endpoints.
@@ -946,6 +952,7 @@ async fn get_graph(
 ) -> Result<Response, ServerError> {
     let lens = parse_lens_param(query.lens.as_deref())?;
     let group_by = parse_group_by_param(query.group_by.as_deref())?;
+    let layout_mode = parse_layout_mode_param(query.layout.as_deref())?;
     let coi_nodes: Vec<String> = query.coi.as_deref().map_or_default(|s| {
         s.split(',')
             .map(str::trim)
@@ -956,6 +963,7 @@ async fn get_graph(
     let opts = GraphOptions {
         lens,
         group_by,
+        layout_mode,
         include_mgmt: query.include_mgmt,
         fold_symmetry: query.fold,
         expand_cohort: query.expand_cohort,
@@ -969,13 +977,15 @@ async fn get_graph(
     let svc = state.service();
     let graph = run_blocking(move || svc.get_graph(&principal, &id, &opts)).await?;
     let etag = format!(
-        "\"rev-{}-{}-{}-{}-{}-{}-{}-{}\"",
+        "\"rev-{}-{}-{}-{}-{}-{}-{}-{}-{}-{}\"",
         state.registry.revision(),
         lens.as_str(),
         group_by.as_str(),
+        layout_mode.map_or("auto", |m| m.as_str()),
         query.include_mgmt,
         query.fold,
         query.expand_all,
+        query.compact,
         query.node_regex.as_deref().unwrap_or(""),
         query.cohort_regex.as_deref().unwrap_or(""),
     );
@@ -996,7 +1006,14 @@ async fn get_graph(
             graph.to_svg(),
         )
             .into_response(),
-        _ => Json(graph).into_response(),
+        _ => {
+            let payload = if query.compact {
+                graph.into_compact()
+            } else {
+                graph
+            };
+            Json(payload).into_response()
+        }
     };
     if let Ok(val) = HeaderValue::from_str(&etag) {
         response.headers_mut().insert(header::ETAG, val);

@@ -82,6 +82,9 @@ pub struct StudioQuery {
     /// Swimlane grouping strategy (`architectural_layer`, `site_pod`, `bgp_asn`, `mlag_vpc`, `l2_domain`, `vrf`, `connected_component`; legacy `bgp_as_vrf`).
     #[serde(default)]
     pub group_by: Option<String>,
+    /// Optional spatial layout engine override (`auto`, `organic_clustered`, `hierarchical`, `radial_hub_spoke`).
+    #[serde(default)]
+    pub layout: Option<String>,
     /// Include Management / OOB plane links and pure-OOB devices (default `false`).
     #[serde(default, deserialize_with = "deserialize_opt_from_str")]
     pub include_mgmt: Option<bool>,
@@ -158,6 +161,14 @@ impl StudioQuery {
             .unwrap_or("architectural_layer")
     }
 
+    /// Returns the active spatial layout mode slug, defaulting to `"auto"`.
+    pub fn active_layout(&self) -> &str {
+        self.layout
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("auto")
+    }
+
     /// Returns `true` when a non-empty `CoI` root, expanded cohort, regex filter, or `expand_all` focus is active.
     pub fn has_focus(&self) -> bool {
         self.coi.as_deref().is_some_and(|s| !s.trim().is_empty())
@@ -210,6 +221,7 @@ impl StudioQuery {
             tab: Some("topology".to_string()),
             lens: Some(lens.to_string()),
             group_by: trimmed(&self.group_by),
+            layout: trimmed(&self.layout),
             include_mgmt: self.include_mgmt,
             fold: Some(fold),
             coi_hops: coi.as_ref().and(self.coi_hops),
@@ -225,7 +237,7 @@ impl StudioQuery {
 
     /// Encodes this query state into a deterministic URL query string (without leading `?`).
     pub fn to_query_string(&self) -> String {
-        let fields: [(&str, Option<String>); 23] = [
+        let fields: [(&str, Option<String>); 24] = [
             ("snapshot", self.snapshot.clone()),
             ("tab", self.tab.clone()),
             ("device", self.device.clone()),
@@ -239,6 +251,7 @@ impl StudioQuery {
             ("max_devices", self.max_devices.map(|v| v.to_string())),
             ("lens", self.lens.clone()),
             ("group_by", self.group_by.clone()),
+            ("layout", self.layout.clone()),
             ("include_mgmt", self.include_mgmt.map(|v| v.to_string())),
             ("fold", self.fold.map(|v| v.to_string())),
             ("expand_cohort", self.expand_cohort.clone()),

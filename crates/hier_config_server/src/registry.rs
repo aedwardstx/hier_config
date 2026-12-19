@@ -57,6 +57,8 @@ pub struct GraphCacheKey {
     pub lens: String,
     /// Swimlane grouping mode slug.
     pub group_by: String,
+    /// Optional explicit spatial layout engine slug (`organic_clustered`, `hierarchical`, `radial_hub_spoke`).
+    pub layout_mode: Option<String>,
     /// Whether Management/OOB plane links are included.
     pub include_mgmt: bool,
     /// Symmetry folding flag.

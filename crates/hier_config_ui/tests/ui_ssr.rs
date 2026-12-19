@@ -1772,3 +1772,29 @@ async fn ssr_expanded_cohort_preserves_hidden_input_auto_submits_group_by_and_cl
         &["<input type=\"hidden\" name=\"expand_cohort\""],
     );
 }
+
+#[tokio::test]
+async fn ssr_renders_layout_mode_selector_bundle_beta_physics_leaf_fans_and_ajax_hooks() {
+    let app = make_ui_app(false, true);
+    let html = get_ok(
+        &app,
+        "/?snapshot=scenario:bgp_session_mcdc&tab=topology&lens=l3_routing&layout=organic_clustered",
+    )
+    .await;
+    assert_contains_all(
+        &html,
+        &[
+            "data-testid=\"layout-mode-select\"",
+            "value=\"organic_clustered\"",
+            "value=\"hierarchical\"",
+            "value=\"radial_hub_spoke\"",
+            "data-testid=\"bundle-beta-slider\"",
+            "data-testid=\"physics-pin-toggle\"",
+            "data-testid=\"condense-leaf-fans-toggle\"",
+            "data-layout=\"organic_clustered\"",
+            "__hcSwapGraphAjax",
+            "history.pushState",
+            "compact', 'true'",
+        ],
+    );
+}

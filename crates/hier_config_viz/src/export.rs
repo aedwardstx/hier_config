@@ -5,7 +5,8 @@ use std::fmt::Write as _;
 
 use crate::builder::tier_explanation_for;
 use crate::model::{
-    EdgeStatus, GroupBy, Lens, NodeKind, VisualEdge, VisualGraph, VisualGroup, VisualNode,
+    EdgeStatus, GroupBy, Lens, NodeKind, VisualCluster, VisualEdge, VisualGraph, VisualGroup,
+    VisualNode,
 };
 
 /// Standard device/cohort/host/VIP card half-width (`188 / 2`).
@@ -288,7 +289,7 @@ impl VisualGraph {
         let mut out = String::new();
         let _ = writeln!(
             out,
-            "<svg xmlns=\"http://www.w3.org/2000/svg\" class=\"viz-svg\" data-lens=\"{}\" viewBox=\"0 0 {max_x:.0} {max_y:.0}\" width=\"100%\" height=\"{max_y:.0}\" role=\"img\" aria-label=\"{}\">\n\
+            "<svg xmlns=\"http://www.w3.org/2000/svg\" class=\"viz-svg\" data-lens=\"{}\" data-layout=\"{}\" viewBox=\"0 0 {max_x:.0} {max_y:.0}\" width=\"100%\" height=\"{max_y:.0}\" role=\"img\" aria-label=\"{}\">\n\
              \x20 <defs>\n\
              \x20   <pattern id=\"viz-grid\" width=\"24\" height=\"24\" patternUnits=\"userSpaceOnUse\">\n\
              \x20     <circle cx=\"1\" cy=\"1\" r=\"1\" fill=\"rgba(148,163,184,0.16)\"/>\n\
@@ -307,6 +308,7 @@ impl VisualGraph {
              \x20 <rect width=\"100%\" height=\"100%\" fill=\"url(#viz-grid)\" rx=\"10\"/>\n\
              \x20 <g class=\"viz-viewport\" id=\"viz-viewport\">",
             self.lens.as_str(),
+            self.layout_mode.as_str(),
             escape_xml(self.lens.label())
         );
         if self.nodes.is_empty() {
@@ -315,6 +317,18 @@ impl VisualGraph {
                 "    <text x=\"{:.1}\" y=\"{:.1}\" fill=\"#94a3b8\" font-family=\"{FONT_SANS}\" font-size=\"14\" text-anchor=\"middle\">No visible nodes in this projection</text>",
                 max_x / 2.0,
                 max_y / 2.0
+            );
+        } else if self.layout_mode.is_organic() {
+            write_svg_cluster_hulls(&mut out, &self.clusters);
+            write_svg_organic_edges(&mut out, &self.edges, &self.nodes, &self.clusters, 0.78);
+            let _ = writeln!(
+                out,
+                "    <g class=\"viz-flow-layer\" id=\"viz-flow-layer\"></g>"
+            );
+            write_svg_organic_nodes(&mut out, &self.nodes, self.lens);
+            let _ = writeln!(
+                out,
+                "    <g class=\"viz-hover-overlay\" id=\"viz-hover-overlay\" pointer-events=\"none\"></g>"
             );
         } else {
             write_svg_tier_lanes(&mut out, &tier_ys, max_x, self.group_by);
@@ -1289,4 +1303,233 @@ fn write_svg_node_badge(
         bx + badge_w / 2.0,
         ry + card_h - y_off
     );
+}
+
+const CLUSTER_ACCENT_PALETTE: &[(&str, &str)] = &[
+    ("rgba(56,189,248,0.06)", "rgba(56,189,248,0.26)"),
+    ("rgba(52,211,153,0.06)", "rgba(52,211,153,0.26)"),
+    ("rgba(167,139,250,0.06)", "rgba(167,139,250,0.26)"),
+    ("rgba(251,146,60,0.06)", "rgba(251,146,60,0.26)"),
+    ("rgba(244,114,182,0.06)", "rgba(244,114,182,0.26)"),
+    ("rgba(45,212,191,0.06)", "rgba(45,212,191,0.26)"),
+];
+
+fn smooth_closed_hull_svg_path(hull: &[[f64; 2]]) -> String {
+    let n = hull.len();
+    if n < 3 {
+        return String::new();
+    }
+    let mut d = String::with_capacity(n * 36);
+    let mid = |a: [f64; 2], b: [f64; 2]| -> (f64, f64) {
+        (f64::midpoint(a[0], b[0]), f64::midpoint(a[1], b[1]))
+    };
+    let (sx, sy) = mid(hull[n - 1], hull[0]);
+    let _ = write!(d, "M {sx:.1} {sy:.1}");
+    for i in 0..n {
+        let curr = hull[i];
+        let next = hull[(i + 1) % n];
+        let (mx, my) = mid(curr, next);
+        let _ = write!(d, " Q {:.1} {:.1} {mx:.1} {my:.1}", curr[0], curr[1]);
+    }
+    d.push_str(" Z");
+    d
+}
+
+fn write_svg_cluster_hulls(out: &mut String, clusters: &[VisualCluster]) {
+    if clusters.is_empty() {
+        return;
+    }
+    let _ = writeln!(
+        out,
+        "    <g class=\"viz-cluster-hulls\" id=\"viz-cluster-hulls-layer\">"
+    );
+    for (idx, cluster) in clusters.iter().enumerate() {
+        if cluster.hull.len() < 3 {
+            continue;
+        }
+        let (fill, stroke) = CLUSTER_ACCENT_PALETTE[idx % CLUSTER_ACCENT_PALETTE.len()];
+        let path_d = smooth_closed_hull_svg_path(&cluster.hull);
+        let min_y = cluster
+            .hull
+            .iter()
+            .map(|p| p[1])
+            .fold(f64::INFINITY, f64::min);
+        let pill_text = format!(
+            "{} · {} {}",
+            truncate_label(&cluster.label, 22),
+            cluster.member_ids.len(),
+            if cluster.member_ids.len() == 1 {
+                "device"
+            } else {
+                "devices"
+            }
+        );
+        #[allow(clippy::cast_precision_loss)]
+        let pill_w = (pill_text.chars().count() as f64) * 6.0 + 18.0;
+        let pill_x = cluster.cx - pill_w / 2.0;
+        let pill_y = min_y - 10.0;
+        let _ = writeln!(
+            out,
+            "      <g class=\"viz-cluster-hull\" data-cluster-id=\"{}\">\n\
+             \x20       <path d=\"{path_d}\" fill=\"{fill}\" stroke=\"{stroke}\" stroke-width=\"1.4\"/>\n\
+             \x20       <rect x=\"{pill_x:.1}\" y=\"{pill_y:.1}\" width=\"{pill_w:.1}\" height=\"18\" rx=\"9\" fill=\"rgba(15,23,42,0.88)\" stroke=\"{stroke}\" stroke-width=\"1\"/>\n\
+             \x20       <text x=\"{:.1}\" y=\"{:.1}\" fill=\"#e2e8f0\" font-family=\"{FONT_SANS}\" font-size=\"9.5\" font-weight=\"600\" text-anchor=\"middle\">{}</text>\n\
+             \x20     </g>",
+            escape_xml(&cluster.id),
+            cluster.cx,
+            pill_y + 12.2,
+            escape_xml(&pill_text)
+        );
+    }
+    let _ = writeln!(out, "    </g>");
+}
+
+fn cluster_gateway_portal(a: &VisualCluster, b: &VisualCluster) -> (f64, f64) {
+    let dx = b.cx - a.cx;
+    let dy = b.cy - a.cy;
+    let d = dx.hypot(dy).max(1.0);
+    let r = (a.radius * 0.88).min(d * 0.45);
+    (a.cx + (dx / d) * r, a.cy + (dy / d) * r)
+}
+
+fn write_svg_organic_edges(
+    out: &mut String,
+    edges: &[VisualEdge],
+    nodes: &[VisualNode],
+    clusters: &[VisualCluster],
+    beta: f64,
+) {
+    let by_id: BTreeMap<&str, &VisualNode> = nodes.iter().map(|n| (n.id.as_str(), n)).collect();
+    let cluster_by_id: BTreeMap<&str, &VisualCluster> =
+        clusters.iter().map(|c| (c.id.as_str(), c)).collect();
+    let dense = edges.len() > 80;
+
+    let _ = writeln!(out, "    <g class=\"viz-edges\" id=\"viz-edges-layer\">");
+    for edge in edges {
+        let (Some(src), Some(dst)) = (
+            by_id.get(edge.source.as_str()),
+            by_id.get(edge.target.as_str()),
+        ) else {
+            continue;
+        };
+        let color = studio_edge_color(edge);
+        let dash = studio_edge_dash(edge);
+        let is_problem = edge.status.is_problem();
+        let opacity = if is_problem {
+            0.92
+        } else if dense {
+            0.22
+        } else {
+            0.68
+        };
+        let width = if is_problem {
+            2.4
+        } else if edge.bundle_count > 1 {
+            1.9
+        } else {
+            1.2
+        };
+
+        let ca = src
+            .cluster_id
+            .as_deref()
+            .and_then(|cid| cluster_by_id.get(cid))
+            .copied();
+        let cb = dst
+            .cluster_id
+            .as_deref()
+            .and_then(|cid| cluster_by_id.get(cid))
+            .copied();
+
+        let path_d = match (ca, cb) {
+            (Some(c1), Some(c2)) if c1.id != c2.id => {
+                // Hierarchical cubic Bézier highway spine through cluster gateway portals.
+                let (g1x, g1y) = cluster_gateway_portal(c1, c2);
+                let (g2x, g2y) = cluster_gateway_portal(c2, c1);
+                let p1x = src.x + (g1x - src.x) * beta;
+                let p1y = src.y + (g1y - src.y) * beta;
+                let p2x = dst.x + (g2x - dst.x) * beta;
+                let p2y = dst.y + (g2y - dst.y) * beta;
+                format!(
+                    "M {:.1} {:.1} C {p1x:.1} {p1y:.1} {p2x:.1} {p2y:.1} {:.1} {:.1}",
+                    src.x, src.y, dst.x, dst.y
+                )
+            }
+            _ => {
+                // Gentle intra-cluster quadratic arc (curvature = 0.12).
+                let mx = f64::midpoint(src.x, dst.x);
+                let my = f64::midpoint(src.y, dst.y);
+                let dx = dst.x - src.x;
+                let dy = dst.y - src.y;
+                let cx = mx - dy * 0.12;
+                let cy = my + dx * 0.12;
+                format!(
+                    "M {:.1} {:.1} Q {cx:.1} {cy:.1} {:.1} {:.1}",
+                    src.x, src.y, dst.x, dst.y
+                )
+            }
+        };
+
+        let dash_attr = if dash.is_empty() {
+            String::new()
+        } else {
+            format!(" stroke-dasharray=\"{dash}\"")
+        };
+        let _ = writeln!(
+            out,
+            "      <g class=\"viz-edge\" data-edge-id=\"{}\" data-source=\"{}\" data-target=\"{}\" data-protocol=\"{}\" data-status=\"{:?}\">\n\
+             \x20       <path d=\"{path_d}\" fill=\"none\" stroke=\"{color}\" stroke-width=\"{width:.1}\" stroke-opacity=\"{opacity:.2}\" stroke-linecap=\"round\"{dash_attr}/>\n\
+             \x20     </g>",
+            escape_xml(&edge.id),
+            escape_xml(&edge.source),
+            escape_xml(&edge.target),
+            escape_xml(&edge.protocol),
+            edge.status,
+        );
+    }
+    let _ = writeln!(out, "    </g>");
+}
+
+fn write_svg_organic_nodes(out: &mut String, nodes: &[VisualNode], _lens: Lens) {
+    let _ = writeln!(out, "    <g class=\"viz-nodes\" id=\"viz-nodes-layer\">");
+    for node in nodes {
+        let r = match node.kind {
+            NodeKind::FoldedCohort => 22.0_f64,
+            NodeKind::SharedSegment => 15.0_f64,
+            _ => 18.0_f64,
+        };
+        let accent = role_accent_color(node);
+        let halo = epistemic_dot_color(&node.epistemic_verdict);
+        let glyph = role_glyph(node);
+        let short_lbl = truncate_label(&node.label, 20);
+        #[allow(clippy::cast_precision_loss)]
+        let pill_w = (short_lbl.chars().count() as f64) * 5.8 + 12.0;
+        let pill_x = node.x - pill_w / 2.0;
+        let pill_y = node.y + r + 4.0;
+        let _ = writeln!(
+            out,
+            "      <g class=\"viz-node viz-node-organic\" data-node-id=\"{}\" data-kind=\"{:?}\" data-role=\"{}\" data-tier=\"{}\" style=\"cursor:pointer;\">\n\
+             \x20       <circle cx=\"{:.1}\" cy=\"{:.1}\" r=\"{:.1}\" fill=\"none\" stroke=\"{halo}\" stroke-width=\"2.2\" stroke-opacity=\"0.85\"/>\n\
+             \x20       <circle cx=\"{:.1}\" cy=\"{:.1}\" r=\"{r:.1}\" fill=\"#0f172a\" stroke=\"{accent}\" stroke-width=\"1.8\" filter=\"url(#viz-shadow)\"/>\n\
+             \x20       <text x=\"{:.1}\" y=\"{:.1}\" fill=\"{accent}\" font-family=\"{FONT_SANS}\" font-size=\"13\" font-weight=\"700\" text-anchor=\"middle\" dominant-baseline=\"central\">{glyph}</text>\n\
+             \x20       <rect x=\"{pill_x:.1}\" y=\"{pill_y:.1}\" width=\"{pill_w:.1}\" height=\"15\" rx=\"7.5\" fill=\"rgba(15,23,42,0.86)\" stroke=\"rgba(148,163,184,0.22)\" stroke-width=\"0.8\"/>\n\
+             \x20       <text x=\"{:.1}\" y=\"{:.1}\" fill=\"#f1f5f9\" font-family=\"{FONT_MONO}\" font-size=\"9.5\" font-weight=\"600\" text-anchor=\"middle\">{}</text>\n\
+             \x20     </g>",
+            escape_xml(&node.id),
+            node.kind,
+            escape_xml(&node.role),
+            node.tier,
+            node.x,
+            node.y,
+            r + 3.0,
+            node.x,
+            node.y,
+            node.x,
+            node.y,
+            node.x,
+            pill_y + 10.6,
+            escape_xml(&short_lbl),
+        );
+    }
+    let _ = writeln!(out, "    </g>");
 }

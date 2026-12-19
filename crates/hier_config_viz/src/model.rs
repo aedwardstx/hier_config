@@ -13,6 +13,8 @@ pub enum VizError {
     UnknownLens(String),
     /// Unknown grouping mode name.
     UnknownGroupBy(String),
+    /// Unknown layout mode name.
+    UnknownLayoutMode(String),
     /// Underlying network hydration or question execution failed.
     SnapshotError(String),
 }
@@ -22,6 +24,7 @@ impl fmt::Display for VizError {
         match self {
             Self::UnknownLens(name) => write!(f, "unknown visualization lens '{name}'"),
             Self::UnknownGroupBy(name) => write!(f, "unknown topology group_by mode '{name}'"),
+            Self::UnknownLayoutMode(name) => write!(f, "unknown topology layout mode '{name}'"),
             Self::SnapshotError(msg) => write!(f, "snapshot visualization error: {msg}"),
         }
     }
@@ -198,6 +201,90 @@ impl FromStr for GroupBy {
     }
 }
 
+/// Node-count threshold above which automatic layout selection switches from
+/// [`LayoutMode::Hierarchical`] to [`LayoutMode::OrganicClustered`].
+pub const ORGANIC_LAYOUT_AUTO_THRESHOLD: usize = 30;
+
+/// Spatial layout engine used to position nodes and route edges on the topology canvas.
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum LayoutMode {
+    /// Two-level compound force-directed layout (`fCoSE`-style) with convex cluster hulls,
+    /// compact circular role glyphs, and curved cubic-Bézier highway edge bundling.
+    /// Automatically engaged by default for topologies with `> 30` nodes.
+    OrganicClustered,
+    /// Classic top-down architectural tier lanes (Sugiyama crossing minimization).
+    #[default]
+    Hierarchical,
+    /// Concentric radial hub-and-spoke layout radiating core -> distribution -> access pods.
+    RadialHubSpoke,
+}
+
+impl LayoutMode {
+    /// All canonical layout modes in UI selector order.
+    pub const ALL: [Self; 3] = [
+        Self::OrganicClustered,
+        Self::Hierarchical,
+        Self::RadialHubSpoke,
+    ];
+
+    /// Short machine-readable slug matching serde serialization.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::OrganicClustered => "organic_clustered",
+            Self::Hierarchical => "hierarchical",
+            Self::RadialHubSpoke => "radial_hub_spoke",
+        }
+    }
+
+    /// Human-readable display label for toolbar controls.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::OrganicClustered => "Organic Force",
+            Self::Hierarchical => "Hierarchical",
+            Self::RadialHubSpoke => "Radial Hub-Spoke",
+        }
+    }
+
+    /// Returns `true` when this mode uses compact circular glyphs, convex cluster hulls,
+    /// and curved gateway-bundled splines.
+    pub const fn is_organic(self) -> bool {
+        matches!(self, Self::OrganicClustered | Self::RadialHubSpoke)
+    }
+
+    /// Resolves an optional user override into a concrete [`LayoutMode`] for `node_count` nodes.
+    pub const fn resolve(explicit: Option<Self>, node_count: usize) -> Self {
+        match explicit {
+            Some(mode) => mode,
+            None if node_count > ORGANIC_LAYOUT_AUTO_THRESHOLD => Self::OrganicClustered,
+            None => Self::Hierarchical,
+        }
+    }
+}
+
+impl fmt::Display for LayoutMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for LayoutMode {
+    type Err = VizError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "organic" | "force" | "clustered" | "organic_clustered" | "fcose" => {
+                Ok(Self::OrganicClustered)
+            }
+            "hierarchical" | "tiers" | "sugiyama" | "layered" => Ok(Self::Hierarchical),
+            "radial" | "hub_spoke" | "radial_hub_spoke" => Ok(Self::RadialHubSpoke),
+            other => Err(VizError::UnknownLayoutMode(other.to_string())),
+        }
+    }
+}
+
 /// Visual classification of a node in a [`VisualGraph`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -290,6 +377,10 @@ pub struct VisualNode {
     /// Optional inferred site / pod clustering key (e.g., `"prod-shrd"`, `"an25"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub site_pod: Option<String>,
+    /// Assigned affinity cluster ID when laid out with [`LayoutMode::OrganicClustered`]
+    /// or [`LayoutMode::RadialHubSpoke`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cluster_id: Option<String>,
     /// Deterministic X coordinate for SVG / canvas rendering.
     pub x: f64,
     /// Deterministic Y coordinate for SVG / canvas rendering.
@@ -387,6 +478,29 @@ pub struct VisualGroup {
     pub member_ids: Vec<String>,
 }
 
+/// Spatial affinity cluster bubble with precomputed centroid, radius, and padded
+/// convex hull polygon vertices for organic force & radial layouts.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct VisualCluster {
+    /// Stable cluster identifier matching [`VisualNode::cluster_id`].
+    pub id: String,
+    /// Human-readable cluster title (e.g. `"West IDF"` or `"AS 65001"`).
+    pub label: String,
+    /// Cluster affinity kind (`"affinity"`, `"bgp_asn"`, `"l2_domain"`, `"site_pod"`, `"mlag_vpc"`, `"vrf"`, `"component"`).
+    pub kind: String,
+    /// Member [`VisualNode::id`] values belonging to this cluster.
+    pub member_ids: Vec<String>,
+    /// Cluster centroid X coordinate.
+    pub cx: f64,
+    /// Cluster centroid Y coordinate.
+    pub cy: f64,
+    /// Enclosing disc radius around `(cx, cy)`.
+    pub radius: f64,
+    /// Padded counter-clockwise convex hull vertices `[x, y]` computed via Andrew's monotone chain.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hull: Vec<[f64; 2]>,
+}
+
 /// Telemetry and viewport-budget counters for a [`VisualGraph`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VisualGraphStats {
@@ -451,6 +565,9 @@ pub struct VisualGraph {
     /// Swimlane grouping strategy used to organize nodes.
     #[serde(default)]
     pub group_by: GroupBy,
+    /// Resolved spatial layout engine used to compute `(x, y)` coordinates and cluster hulls.
+    #[serde(default)]
+    pub layout_mode: LayoutMode,
     /// Whether Management / OOB plane links and pure-OOB devices were included.
     #[serde(default)]
     pub include_mgmt: bool,
@@ -470,8 +587,26 @@ pub struct VisualGraph {
     /// Logical overlays (VRFs, cohorts, STP VLANs, zones).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub groups: Vec<VisualGroup>,
+    /// Spatial affinity clusters with precomputed convex hulls for organic/radial layouts.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub clusters: Vec<VisualCluster>,
     /// Viewport and compression statistics.
     pub stats: VisualGraphStats,
+}
+
+impl VisualGraph {
+    /// Returns a slim wire representation suitable for `compact=true` AJAX `/graph` swaps,
+    /// omitting verbose per-member `bundled_items` arrays when `edges.len() > 200` while
+    /// preserving `bundle_count`, `label`, `status`, and `protocol`.
+    #[must_use]
+    pub fn into_compact(mut self) -> Self {
+        if self.edges.len() > 200 {
+            for edge in &mut self.edges {
+                edge.bundled_items.clear();
+            }
+        }
+        self
+    }
 }
 
 /// Projection options controlling lens selection, grouping, OOB filtering,
@@ -483,6 +618,11 @@ pub struct GraphOptions {
     /// Swimlane grouping strategy (default [`GroupBy::ArchitecturalLayer`]).
     #[serde(default)]
     pub group_by: GroupBy,
+    /// Optional explicit spatial layout engine override. When `None`, automatically chooses
+    /// [`LayoutMode::OrganicClustered`] for `> 30` visible nodes and [`LayoutMode::Hierarchical`]
+    /// for `<= 30` nodes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layout_mode: Option<LayoutMode>,
     /// Include Management / OOB plane links and pure-OOB devices (default `false`).
     #[serde(default)]
     pub include_mgmt: bool,
@@ -514,6 +654,7 @@ impl Default for GraphOptions {
         Self {
             lens: Lens::L3Routing,
             group_by: GroupBy::ArchitecturalLayer,
+            layout_mode: None,
             include_mgmt: false,
             fold_symmetry: false,
             expand_cohort: None,

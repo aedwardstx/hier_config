@@ -6,6 +6,7 @@
 
 pub mod builder;
 pub mod export;
+pub mod force_layout;
 pub mod model;
 
 pub use builder::{
@@ -15,9 +16,9 @@ pub use builder::{
 };
 pub use model::{
     BundledLinkSummary, CANVAS_RENDER_NODE_THRESHOLD, EdgeStatus, GraphOptions, GroupBy,
-    LARGE_FLEET_FOLD_THRESHOLD, LARGE_GRAPH_FAST_LAYOUT_THRESHOLD, LazyDeviceSummary, Lens,
-    MAX_AUTO_FOLD_EDGES, MAX_AUTO_FOLD_NODES, NodeKind, VisualEdge, VisualGraph, VisualGraphStats,
-    VisualGroup, VisualNode, VizError,
+    LARGE_FLEET_FOLD_THRESHOLD, LARGE_GRAPH_FAST_LAYOUT_THRESHOLD, LayoutMode, LazyDeviceSummary,
+    Lens, MAX_AUTO_FOLD_EDGES, MAX_AUTO_FOLD_NODES, NodeKind, ORGANIC_LAYOUT_AUTO_THRESHOLD,
+    VisualCluster, VisualEdge, VisualGraph, VisualGraphStats, VisualGroup, VisualNode, VizError,
 };
 
 #[cfg(test)]
@@ -250,6 +251,7 @@ mod tests {
         let empty = VisualGraph {
             lens: Lens::L3Routing,
             group_by: GroupBy::ArchitecturalLayer,
+            layout_mode: LayoutMode::Hierarchical,
             include_mgmt: false,
             folded: false,
             auto_folded: false,
@@ -257,6 +259,7 @@ mod tests {
             nodes: Vec::new(),
             edges: Vec::new(),
             groups: Vec::new(),
+            clusters: Vec::new(),
             stats: VisualGraphStats::default(),
         };
         let svg = empty.to_svg();

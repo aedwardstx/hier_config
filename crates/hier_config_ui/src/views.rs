@@ -7,7 +7,7 @@ use hier_config_server::{
     Principal, QuestionResponse, SUPPORTED_QUESTIONS, SnapshotSummary, StageDiffResponse,
     StageRemediationResponse, TranslateDeviceResponse,
 };
-use hier_config_viz::{CANVAS_RENDER_NODE_THRESHOLD, GroupBy, Lens, VisualGraph};
+use hier_config_viz::{CANVAS_RENDER_NODE_THRESHOLD, GroupBy, LayoutMode, Lens, VisualGraph};
 use leptos::prelude::*;
 
 use crate::assets::{STUDIO_CSS, STUDIO_JS};
@@ -802,6 +802,7 @@ fn StudioApp(data: StudioPageData) -> impl IntoView {
                 "tab": active_tab,
                 "lens": data.query.active_lens(),
                 "groupBy": data.query.active_group_by(),
+                "layout": data.query.active_layout(),
                 "includeMgmt": data.query.include_mgmt.unwrap_or(false),
                 "nodeRegex": data.query.node_regex.as_deref().unwrap_or(""),
                 "cohortRegex": data.query.cohort_regex.as_deref().unwrap_or(""),
@@ -1134,6 +1135,7 @@ fn render_topology_section(data: &StudioPageData, can_mutate: bool) -> impl Into
     let snap_id = snap.id.clone();
     let active_lens = data.query.active_lens().to_string();
     let active_group_by = data.query.active_group_by().to_string();
+    let active_layout = data.query.active_layout().to_string();
     let include_mgmt = data.query.include_mgmt.unwrap_or(false);
     let coi = data.query.coi.clone().unwrap_or_default();
     let coi_hops = data.query.coi_hops.unwrap_or(2);
@@ -1204,7 +1206,7 @@ fn render_topology_section(data: &StudioPageData, can_mutate: bool) -> impl Into
     let show_all_href = show_all_q.topology_href(&snap_id, &active_lens, false, true);
     let snap_enc = url_encode(&snap_id);
     let mut api_graph_prefix = format!(
-        "/api/v1/snapshots/{snap_enc}/graph?lens={active_lens}&group_by={active_group_by}&include_mgmt={include_mgmt}&fold={effective_fold}"
+        "/api/v1/snapshots/{snap_enc}/graph?lens={active_lens}&group_by={active_group_by}&layout={active_layout}&include_mgmt={include_mgmt}&fold={effective_fold}"
     );
     if !node_regex.trim().is_empty() {
         api_graph_prefix.push_str("&node_regex=");
@@ -1232,11 +1234,19 @@ fn render_topology_section(data: &StudioPageData, can_mutate: bool) -> impl Into
             {expand_cohort.as_ref().map(|ec| view! {
                 <input type="hidden" name="expand_cohort" value=ec.clone()/>
             })}
-            <select name="group_by" aria-label="Group By" data-testid="group-by-select" data-auto-submit="true" title="Group swimlanes by">
+            <select name="group_by" aria-label="Group By" data-testid="group-by-select" data-auto-submit="true" title="Group swimlanes or affinity clusters by">
                 {GroupBy::ALL.iter().map(|gb| {
                     let slug = gb.as_str();
                     let lbl = format!("Group: {}", gb.label());
                     view! { <option value=slug selected=slug == active_group_by>{lbl}</option> }
+                }).collect_view()}
+            </select>
+            <select name="layout" aria-label="Layout Mode" data-testid="layout-mode-select" data-auto-submit="true" title="Spatial layout engine (Organic Force auto-engages above 30 nodes)">
+                <option value="auto" selected=active_layout == "auto">"Layout: Auto (Organic > 30)"</option>
+                {LayoutMode::ALL.iter().map(|lm| {
+                    let slug = lm.as_str();
+                    let lbl = format!("Layout: {}", lm.label());
+                    view! { <option value=slug selected=slug == active_layout>{lbl}</option> }
                 }).collect_view()}
             </select>
             <input type="text" name="node_regex" id="topo-node-regex" data-testid="node-regex-input" value=node_regex placeholder="Filter regex (e.g. ^ar-)" title="Filter devices by regex (renders all matched devices together on canvas)" style="width:175px;"/>
@@ -1279,6 +1289,12 @@ fn render_topology_section(data: &StudioPageData, can_mutate: bool) -> impl Into
                 </button>
                 <button type="button" id="viz-density-toggle" class="btn-ghost btn-sm" data-testid="density-toggle" title="Toggle Compact / Detailed Node & Interface Labels">"Detailed"</button>
                 <button type="button" id="viz-labels-toggle" class="btn-ghost btn-sm" data-testid="labels-toggle" title="Toggle Semantic-Zoom Auto / All Edge Labels">"Labels: Auto"</button>
+                <label class="pill" style="gap:4px;padding:2px 8px;font-size:11px;" title="Highway cubic-Bézier edge bundle tightness (β)">
+                    "β"
+                    <input type="range" id="viz-bundle-beta" data-testid="bundle-beta-slider" min="0" max="0.92" step="0.02" value="0.78" style="width:58px;margin:0;accent-color:var(--accent);"/>
+                </label>
+                <button type="button" id="viz-physics-toggle" class="btn-ghost btn-sm" data-testid="physics-pin-toggle" title="Toggle live drag physics relaxation vs. pinned/frozen positions">"Physics: Live"</button>
+                <button type="button" id="viz-leaf-fans-toggle" class="btn-ghost btn-sm" data-testid="condense-leaf-fans-toggle" title="Collapse groups of ≥ 6 degree-1/2 access switches sharing the same upstream distribution hub into a compact satellite badge">"Condense Leaf Fans"</button>
                 <button type="button" id="viz-zoom-out" class="btn-ghost btn-sm" title="Zoom Out (-)">"−"</button>
                 <span id="viz-zoom-pct" class="mono muted" style="font-size:11.5px;min-width:40px;text-align:center;">"100%"</span>
                 <button type="button" id="viz-zoom-in" class="btn-ghost btn-sm" title="Zoom In (+)">"+"</button>
@@ -1313,7 +1329,7 @@ fn render_topology_section(data: &StudioPageData, can_mutate: bool) -> impl Into
                         }).collect_view()}
                     </div>
                     <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
-                        <span class="pill mono">{stats_line}</span>
+                        <span class="pill mono" id="viz-stats-pill">{stats_line}</span>
                         {[("mermaid", "Mermaid"), ("dot", "DOT"), ("svg", "SVG")].into_iter().map(|(fmt, lbl)| {
                             view! { <a class="pill" href=format!("{api_graph_prefix}{fmt}")>{lbl}</a> }
                         }).collect_view()}

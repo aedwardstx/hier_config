@@ -1641,3 +1641,89 @@ async fn perf_regression_350_device_multi_vlan_bgp_cohort_expand_and_warm_group_
         "warm Group By switches must not hydrate additional devices"
     );
 }
+
+#[tokio::test]
+async fn graph_endpoint_supports_layout_mode_compact_and_sub_50ms_warm_300_device_swaps() {
+    let dir = std::env::temp_dir().join(format!(
+        "hc_graph_300_organic_compact_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos())
+    ));
+    std::fs::create_dir_all(&dir).expect("mkdir temp dir");
+    for i in 0..300_usize {
+        let pod = i / 20;
+        let name = format!("ar-pod{pod:02}-sw-{i:03}");
+        let oct2 = (i / 60) + 1;
+        let oct3 = (i % 60) + 1;
+        let cfg = format!(
+            "hostname {name}\n\
+             interface Loopback0\n\
+               ip address 10.250.{oct2}.{oct3} 255.255.255.255\n\
+             interface Vlan100\n\
+               ip address 10.{pod}.0.{} 255.255.255.0\n\
+             router bgp 650{pod:02}\n\
+               bgp router-id 10.250.{oct2}.{oct3}\n",
+            (i % 20) + 1
+        );
+        std::fs::write(dir.join(format!("{name}.cfg")), cfg).expect("write cfg");
+    }
+
+    let ds =
+        hier_config_server::load_config_dir("campus_300", &dir, Some("campus_300".to_string()))
+            .expect("load 300-device repo");
+    let registry = SnapshotRegistry::new(None, None);
+    registry.insert(ds);
+    let app = router_for(registry, false);
+
+    // 1. Cold request with node_regex=^ar- & compact=true auto-selects organic_clustered (> 30 nodes)
+    let resp = get_with_headers(
+        &app,
+        "/api/v1/snapshots/campus_300/graph?lens=l3_routing&node_regex=%5Ear-&compact=true",
+        &[],
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = body_json(resp).await;
+    assert_eq!(body["layout_mode"].as_str(), Some("organic_clustered"));
+    assert!(
+        body["clusters"].as_array().is_some_and(|a| !a.is_empty()),
+        "organic_clustered graph must emit spatial clusters with convex hulls"
+    );
+    assert!(
+        body["nodes"].as_array().is_some_and(|a| a.len() >= 300),
+        "all 300 devices (+ incident shared segments) must be present"
+    );
+
+    // 2. Warm cached /graph request must complete in < 50ms
+    let t_warm = std::time::Instant::now();
+    let warm_resp = get_with_headers(
+        &app,
+        "/api/v1/snapshots/campus_300/graph?lens=l3_routing&node_regex=%5Ear-&compact=true",
+        &[],
+    )
+    .await;
+    let warm_ms = t_warm.elapsed().as_millis();
+    assert_eq!(warm_resp.status(), StatusCode::OK);
+    let warm_body = body_json(warm_resp).await;
+    assert_eq!(warm_body["layout_mode"].as_str(), Some("organic_clustered"));
+    let warm_budget: u128 = if cfg!(debug_assertions) { 150 } else { 50 };
+    assert!(
+        warm_ms < warm_budget,
+        "warm 300-device /graph?compact=true took {warm_ms}ms (budget < {warm_budget}ms)"
+    );
+
+    // 3. Explicit layout=radial_hub_spoke override works cleanly
+    let rad_resp = get_with_headers(
+        &app,
+        "/api/v1/snapshots/campus_300/graph?lens=l3_routing&node_regex=%5Ear-&layout=radial_hub_spoke&compact=true",
+        &[],
+    )
+    .await;
+    assert_eq!(rad_resp.status(), StatusCode::OK);
+    let rad_body = body_json(rad_resp).await;
+    assert_eq!(rad_body["layout_mode"].as_str(), Some("radial_hub_spoke"));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

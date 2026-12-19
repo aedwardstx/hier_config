@@ -649,3 +649,343 @@ fn group_by_slugs_and_legacy_alias_round_trip() {
         assert_eq!(expected.as_str(), slug);
     }
 }
+
+#[test]
+fn node_regex_preserves_incident_shared_segment_bus_nodes() {
+    let mut cfgs: Vec<(String, (Platform, String))> = Vec::new();
+    // 6 Arsenal switches on a shared L3 subnet -> creates a SharedSegment bus node (`seg:...`)
+    for i in 1..=6_u8 {
+        cfgs.push((
+            format!("ar-campus-sw-{i:02}"),
+            (
+                Platform::CiscoIos,
+                format!(
+                    "hostname ar-campus-sw-{i:02}\ninterface Vlan100\n  ip address 10.100.0.{i} 255.255.255.0\n"
+                ),
+            ),
+        ));
+    }
+    // 6 unrelated NY switches on a separate shared L3 subnet
+    for i in 1..=6_u8 {
+        cfgs.push((
+            format!("ny-branch-sw-{i:02}"),
+            (
+                Platform::CiscoIos,
+                format!(
+                    "hostname ny-branch-sw-{i:02}\ninterface Vlan200\n  ip address 10.200.0.{i} 255.255.255.0\n"
+                ),
+            ),
+        ));
+    }
+
+    let net = Network::from_typed_configs(cfgs);
+    let graph = build_visual_graph(
+        &net,
+        &GraphOptions {
+            lens: Lens::L3Routing,
+            node_regex: Some("^ar-".to_string()),
+            ..GraphOptions::default()
+        },
+    )
+    .expect("regex filtered graph");
+
+    let ar_count = graph
+        .nodes
+        .iter()
+        .filter(|n| n.id.starts_with("ar-"))
+        .count();
+    let shared_count = graph
+        .nodes
+        .iter()
+        .filter(|n| n.kind == NodeKind::SharedSegment)
+        .count();
+    assert_eq!(ar_count, 6, "all 6 ar-* switches must be retained");
+    assert_eq!(
+        shared_count, 1,
+        "incident SharedSegment bus for 10.100.0.0/24 must be retained under node_regex='^ar-', while unrelated ny-* shared bus is dropped"
+    );
+    assert_eq!(
+        graph.edges.len(),
+        6,
+        "all 6 spokes to the shared segment must remain connected"
+    );
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn organic_clustered_layout_separates_cluster_hulls_keeps_mlag_twins_close_and_reduces_crossings() {
+    use hier_config_viz::LayoutMode;
+    use hier_config_viz::force_layout::{convex_hulls_overlap, count_edge_crossings};
+
+    // Build a 44-device multi-pod campus (Core pair + 6 pods × [2 MLAG dist twins + 5 access switches]).
+    let mut cfgs: Vec<(String, (Platform, String))> = Vec::new();
+    let mut core1 = String::from(
+        "hostname ar-core-01\ninterface Loopback0\n ip address 10.255.0.1 255.255.255.255\ninterface Ethernet1\n ip address 10.0.0.1 255.255.255.252\n",
+    );
+    let mut core2 = String::from(
+        "hostname ar-core-02\ninterface Loopback0\n ip address 10.255.0.2 255.255.255.255\ninterface Ethernet1\n ip address 10.0.0.2 255.255.255.252\n",
+    );
+    let mut core1_bgp = String::from("router bgp 65000\n");
+    let mut core2_bgp = String::from("router bgp 65000\n");
+
+    let mut twin_pairs: Vec<(String, String)> =
+        vec![("ar-core-01".to_string(), "ar-core-02".to_string())];
+
+    for pod in 1..=6_u8 {
+        let d1_name = format!("ar-pod{pod}-dsw-01");
+        let d2_name = format!("ar-pod{pod}-dsw-02");
+        twin_pairs.push((d1_name.clone(), d2_name.clone()));
+
+        let mut d1 = format!(
+            "hostname {d1_name}\n\
+             interface Ethernet1\n ip address 10.{pod}.0.2 255.255.255.252\n\
+             interface Ethernet2\n ip address 10.{pod}.1.1 255.255.255.252\n"
+        );
+        let mut d2 = format!(
+            "hostname {d2_name}\n\
+             interface Ethernet1\n ip address 10.{pod}.0.6 255.255.255.252\n\
+             interface Ethernet2\n ip address 10.{pod}.1.2 255.255.255.252\n"
+        );
+        let _ = writeln!(
+            core1,
+            "interface Ethernet{}\n ip address 10.{pod}.0.1 255.255.255.252",
+            pod + 1
+        );
+        let _ = writeln!(
+            core2,
+            "interface Ethernet{}\n ip address 10.{pod}.0.5 255.255.255.252",
+            pod + 1
+        );
+        let _ = writeln!(core1_bgp, " neighbor 10.{pod}.0.2 remote-as 650{pod:02}");
+        let _ = writeln!(core2_bgp, " neighbor 10.{pod}.0.6 remote-as 650{pod:02}");
+
+        for sw in 1..=5_u8 {
+            let sw_name = format!("ar-pod{pod}-idf-sw-{sw:02}");
+            let oct = 10 + sw;
+            let _ = writeln!(
+                d1,
+                "interface Ethernet{}\n ip address 10.{pod}.{oct}.1 255.255.255.252",
+                sw + 10
+            );
+            let _ = writeln!(
+                d2,
+                "interface Ethernet{}\n ip address 10.{pod}.{}.1 255.255.255.252",
+                sw + 10,
+                oct + 50
+            );
+            let sw_cfg = format!(
+                "hostname {sw_name}\n\
+                 interface Ethernet1\n ip address 10.{pod}.{oct}.2 255.255.255.252\n\
+                 interface Ethernet2\n ip address 10.{pod}.{}.2 255.255.255.252\n",
+                oct + 50
+            );
+            cfgs.push((sw_name, (Platform::CiscoIos, sw_cfg)));
+        }
+
+        let _ = writeln!(
+            d1,
+            "router bgp 650{pod:02}\n neighbor 10.{pod}.0.1 remote-as 65000"
+        );
+        let _ = writeln!(
+            d2,
+            "router bgp 650{pod:02}\n neighbor 10.{pod}.0.5 remote-as 65000"
+        );
+        cfgs.push((d1_name, (Platform::CiscoIos, d1)));
+        cfgs.push((d2_name, (Platform::CiscoIos, d2)));
+    }
+    core1.push_str(&core1_bgp);
+    core2.push_str(&core2_bgp);
+    cfgs.push(("ar-core-01".to_string(), (Platform::CiscoIos, core1)));
+    cfgs.push(("ar-core-02".to_string(), (Platform::CiscoIos, core2)));
+
+    let net = Network::from_typed_configs(cfgs);
+
+    // > 30 nodes auto-selects OrganicClustered!
+    let organic = build_visual_graph(
+        &net,
+        &GraphOptions {
+            lens: Lens::L3Routing,
+            ..GraphOptions::default()
+        },
+    )
+    .expect("organic graph");
+    assert_eq!(organic.layout_mode, LayoutMode::OrganicClustered);
+    assert!(
+        organic.clusters.len() >= 2,
+        "expected >= 2 spatial affinity clusters, got {}",
+        organic.clusters.len()
+    );
+
+    // Invariant 1: Zero overlapping convex cluster hulls!
+    for i in 0..organic.clusters.len() {
+        for j in (i + 1)..organic.clusters.len() {
+            assert!(
+                !convex_hulls_overlap(&organic.clusters[i].hull, &organic.clusters[j].hull),
+                "cluster hulls '{}' and '{}' must not overlap",
+                organic.clusters[i].id,
+                organic.clusters[j].id
+            );
+        }
+    }
+
+    // Invariant 2: MLAG / `-01`/`-02` twins stay tightly paired (<= 80px apart).
+    let by_id: std::collections::BTreeMap<&str, &hier_config_viz::VisualNode> =
+        organic.nodes.iter().map(|n| (n.id.as_str(), n)).collect();
+    for (u_id, v_id) in &twin_pairs {
+        let u = by_id[u_id.as_str()];
+        let v = by_id[v_id.as_str()];
+        let dist = (u.x - v.x).hypot(u.y - v.y);
+        assert!(
+            dist <= 80.0,
+            "twin pair ({u_id}, {v_id}) must stay <= 80px apart, got {dist:.1}px"
+        );
+    }
+
+    // Invariant 3: Organic clustered layout produces a valid SVG with cluster hulls & cubic Bézier paths,
+    // and strictly fewer crossings than a naive flat alphabetical grid.
+    let svg = organic.to_svg();
+    assert!(svg.contains("data-layout=\"organic_clustered\""));
+    assert!(svg.contains("viz-cluster-hull"));
+    assert!(svg.contains("viz-node-organic"));
+
+    let mut grid_nodes = organic.nodes.clone();
+    grid_nodes.sort_by(|a, b| a.id.cmp(&b.id));
+    for (idx, n) in grid_nodes.iter_mut().enumerate() {
+        #[allow(clippy::cast_precision_loss)]
+        {
+            n.x = ((idx % 7) as f64) * 240.0 + 120.0;
+            n.y = ((idx / 7) as f64) * 160.0 + 120.0;
+        }
+    }
+    let grid_crossings = count_edge_crossings(&grid_nodes, &organic.edges);
+    let organic_crossings = count_edge_crossings(&organic.nodes, &organic.edges);
+    assert!(
+        organic_crossings < grid_crossings,
+        "expected organic force layout crossings ({organic_crossings}) < naive grid crossings ({grid_crossings})"
+    );
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn organic_and_radial_layout_300_and_1500_device_scale_latency_and_compact() {
+    use hier_config_viz::force_layout::assign_compound_layout;
+    use hier_config_viz::{LayoutMode, VisualEdge, VisualNode};
+
+    let build_synthetic = |count: usize| -> (Vec<VisualNode>, Vec<VisualEdge>) {
+        let mut nodes = Vec::with_capacity(count);
+        let mut edges = Vec::new();
+        for i in 0..count {
+            let pod = i / 25;
+            let role = if i < 4 { "router" } else { "switch" };
+            let tier = if i < 4 {
+                2
+            } else if i % 25 < 2 {
+                3
+            } else {
+                4
+            };
+            nodes.push(VisualNode {
+                id: format!("ar-pod{pod:02}-sw-{i:04}"),
+                label: format!("ar-pod{pod:02}-sw-{i:04}"),
+                kind: NodeKind::Device,
+                platform: Some("ARISTA_EOS".to_string()),
+                role: role.to_string(),
+                tier,
+                tier_label: format!("Tier {tier}"),
+                tier_reason: "synthetic".to_string(),
+                site_pod: Some(format!("pod{pod:02}")),
+                cluster_id: None,
+                x: 0.0,
+                y: 0.0,
+                epistemic_verdict: "proven".to_string(),
+                unknown_count: 0,
+                folded_count: 1,
+                folded_members: Vec::new(),
+                is_snowflake: false,
+                snowflake_diffs: Vec::new(),
+                metadata: std::collections::BTreeMap::new(),
+            });
+            if i >= 4 {
+                let dist_base = pod * 25;
+                let target_idx = if i % 25 < 2 {
+                    i % 4
+                } else {
+                    dist_base.min(count - 1)
+                };
+                if target_idx != i {
+                    edges.push(VisualEdge {
+                        id: format!("e:{i}"),
+                        source: format!("ar-pod{pod:02}-sw-{i:04}"),
+                        target: format!("ar-pod{:02}-sw-{target_idx:04}", target_idx / 25),
+                        source_iface: Some("Ethernet1".to_string()),
+                        target_iface: Some("Ethernet2".to_string()),
+                        label: "L3".to_string(),
+                        protocol: "l3".to_string(),
+                        status: EdgeStatus::Up,
+                        bidirectional: true,
+                        bundle_count: 2,
+                        bundled_items: vec![hier_config_viz::BundledLinkSummary {
+                            source_iface: Some("Ethernet1".to_string()),
+                            target_iface: Some("Ethernet2".to_string()),
+                            label: "L3".to_string(),
+                            protocol: "l3".to_string(),
+                            status: EdgeStatus::Up,
+                            subnet_or_vlan: Some("10.0.0.0/30".to_string()),
+                            problem_reason: None,
+                        }],
+                        metadata: std::collections::BTreeMap::new(),
+                    });
+                }
+            }
+        }
+        (nodes, edges)
+    };
+
+    // 300-device OrganicClustered layout benchmark
+    let (mut n300, e300) = build_synthetic(300);
+    let t300 = std::time::Instant::now();
+    let c300 = assign_compound_layout(
+        LayoutMode::OrganicClustered,
+        GroupBy::ArchitecturalLayer,
+        &mut n300,
+        &e300,
+        &[],
+    );
+    let ms300 = t300.elapsed().as_millis();
+    assert_ne!(c300.len(), 0);
+    let budget_300: u128 = if cfg!(debug_assertions) { 600 } else { 50 };
+    assert!(
+        ms300 < budget_300,
+        "300-device OrganicClustered layout took {ms300}ms (budget < {budget_300}ms)"
+    );
+
+    // 1,500-device OrganicClustered layout benchmark (Barnes-Hut O(N log N))
+    let (mut n1500, e1500) = build_synthetic(1_500);
+    let t1500 = std::time::Instant::now();
+    let c1500 = assign_compound_layout(
+        LayoutMode::OrganicClustered,
+        GroupBy::ArchitecturalLayer,
+        &mut n1500,
+        &e1500,
+        &[],
+    );
+    let ms1500 = t1500.elapsed().as_millis();
+    assert_ne!(c1500.len(), 0);
+    let budget_1500: u128 = if cfg!(debug_assertions) { 2_500 } else { 250 };
+    assert!(
+        ms1500 < budget_1500,
+        "1,500-device OrganicClustered layout took {ms1500}ms (budget < {budget_1500}ms)"
+    );
+
+    // RadialHubSpoke layout check
+    let (mut n_rad, e_rad) = build_synthetic(60);
+    let c_rad = assign_compound_layout(
+        LayoutMode::RadialHubSpoke,
+        GroupBy::ArchitecturalLayer,
+        &mut n_rad,
+        &e_rad,
+        &[],
+    );
+    assert_ne!(c_rad.len(), 0);
+    assert!(n_rad.iter().all(|n| n.x.is_finite() && n.y.is_finite()));
+}

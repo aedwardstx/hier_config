@@ -26,11 +26,11 @@ pub use auth::{
 };
 pub use cli::{AuthModeArg, ServerCli, ServerCommand};
 pub use datasets::{
-    DatasetCatalogEntry, DatasetKind, LoadedDataset, NetworkHolder, PresetQuery,
-    ScenarioCheckRecord, build_inventory_for_dir, discover_examples, discover_repo_dirs,
-    discover_scenarios, load_config_dir, load_config_dir_with_inventory, load_example_dir,
-    load_repo_subdir, load_repo_subdir_with_inventory, load_scenario_by_stem, load_scenario_file,
-    load_snapshot_dir,
+    DatasetCatalogEntry, DatasetKind, DeviceGraphSummary, LoadedDataset, NetworkHolder,
+    PresetQuery, ScenarioCheckRecord, build_inventory_for_dir, discover_examples,
+    discover_repo_dirs, discover_scenarios, load_config_dir, load_config_dir_with_inventory,
+    load_example_dir, load_repo_subdir, load_repo_subdir_with_inventory, load_scenario_by_stem,
+    load_scenario_file, load_snapshot_dir,
 };
 pub use diagnostics::{
     AgentDiagnosticsBundle, ClearDiagnosticsResponse, ClientDiagnosticRequest,
@@ -57,5 +57,5 @@ pub use service::{
     DeviceRemediationDto, FleetHealthResponse, FlowChangeDto, LazySnapshotStatsDto,
     QuestionRequest, QuestionResponse, SnapshotSummary, StageCreatedResponse, StageDiffResponse,
     StageRemediationResponse, TraceReportDto, TraceRequest, TranslateDeviceRequest,
-    TranslateDeviceResponse, parse_group_by_param, parse_lens_param,
+    TranslateDeviceResponse, parse_group_by_param, parse_layout_mode_param, parse_lens_param,
 };

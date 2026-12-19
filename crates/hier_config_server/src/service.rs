@@ -12,8 +12,8 @@ use hier_config_questions::{
     ResiliencyScannerQuestion, SiteSymmetryQuestion, UnknownsLedger, UnknownsLedgerQuestion,
 };
 use hier_config_viz::{
-    GraphOptions, GroupBy, LARGE_FLEET_FOLD_THRESHOLD, Lens, VisualGraph, build_base_device_nodes,
-    build_lazy_overview_graph, build_visual_graph_from_cached,
+    GraphOptions, GroupBy, LARGE_FLEET_FOLD_THRESHOLD, LayoutMode, Lens, VisualGraph,
+    build_base_device_nodes, build_lazy_overview_graph, build_visual_graph_from_cached,
 };
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
@@ -867,6 +867,7 @@ impl ApplicationService {
             revision: rev,
             lens: opts.lens.as_str().to_string(),
             group_by: opts.group_by.as_str().to_string(),
+            layout_mode: opts.layout_mode.map(|m| m.as_str().to_string()),
             include_mgmt: opts.include_mgmt,
             fold: opts.fold_symmetry,
             expand_cohort: opts.expand_cohort.clone(),
@@ -893,7 +894,8 @@ impl ApplicationService {
             let entry =
                 self.scoped_snapshot_and_topology(&ds, snapshot_id, rev, &scope_key, || {
                     let matched = ds.match_devices_regex(pat);
-                    ds.build_scoped_snapshot(&matched).map(Arc::new)
+                    ds.build_scoped_snapshot_for_topology(&matched)
+                        .map(Arc::new)
                 })?;
             let expanded_opts = GraphOptions {
                 expand_all: true,
@@ -910,7 +912,8 @@ impl ApplicationService {
             let entry =
                 self.scoped_snapshot_and_topology(&ds, snapshot_id, rev, &scope_key, || {
                     let scoped_names = ds.expand_lazy_coi(&opts.coi_nodes, opts.coi_hops, 24);
-                    ds.build_scoped_snapshot(&scoped_names).map(Arc::new)
+                    ds.build_scoped_snapshot_for_topology(&scoped_names)
+                        .map(Arc::new)
                 })?;
             let mut g = build_visual_graph_from_cached(&entry.0, &entry.1, Some(&entry.2), opts);
             g.stats.total_devices = total_devices;
@@ -926,7 +929,8 @@ impl ApplicationService {
             let entry =
                 self.scoped_snapshot_and_topology(&ds, snapshot_id, rev, &scope_key, || {
                     let members = ds.cohort_members(cohort_id, opts.cohort_regex.as_deref(), None);
-                    ds.build_scoped_snapshot(&members).map(Arc::new)
+                    ds.build_scoped_snapshot_for_topology(&members)
+                        .map(Arc::new)
                 })?;
             let expanded_opts = GraphOptions {
                 expand_cohort: None,
@@ -1284,6 +1288,25 @@ pub fn parse_lens_param(raw: Option<&str>) -> Result<Lens, ServerError> {
 /// Returns [`ServerError::BadRequest`] if the `group_by` string is unknown.
 pub fn parse_group_by_param(raw: Option<&str>) -> Result<GroupBy, ServerError> {
     parse_param_or_default(raw, GroupBy::ArchitecturalLayer)
+}
+
+/// Parses an optional [`LayoutMode`] from a query string parameter.
+///
+/// Treats `None`, `""`, and `"auto"` as `Ok(None)` (auto-selecting `OrganicClustered` for `> 30`
+/// nodes and `Hierarchical` for `<= 30` nodes).
+///
+/// # Errors
+///
+/// Returns [`ServerError::BadRequest`] if the layout string is unknown.
+pub fn parse_layout_mode_param(raw: Option<&str>) -> Result<Option<LayoutMode>, ServerError> {
+    match raw.map(str::trim) {
+        None | Some("") => Ok(None),
+        Some(s) if s.eq_ignore_ascii_case("auto") => Ok(None),
+        Some(s) => s
+            .parse::<LayoutMode>()
+            .map(Some)
+            .map_err(|err| ServerError::BadRequest(err.to_string())),
+    }
 }
 
 fn build_lazy_fleet_health(
