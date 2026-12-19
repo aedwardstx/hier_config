@@ -84,21 +84,21 @@ fn ios_to_eos_closed_loop_dataplane_and_management_equivalence() {
     assert!(eos_relowered.residual.is_empty());
 
     // 1. Zero undefined references on translated EOS device.
-    let snap_eos = NetworkSnapshot::new().with_device("edge-01", eos_relowered);
-    let undef = UndefinedReferencesQuestion::new().execute(&snap_eos);
+    let target_snap = NetworkSnapshot::new().with_device("edge-01", eos_relowered);
+    let undef = UndefinedReferencesQuestion::new().execute(&target_snap);
     assert_eq!(undef.rows().len(), 0, "{:?}", undef.rows());
 
     // 2. Closed-loop BDD DifferentialReachabilityQuestion: zero packet disposition drift!
-    let snap_ios = NetworkSnapshot::new().with_device("edge-01", ios_device);
-    let dp_ios = Dataplane::from_snapshot(&snap_ios);
-    let dp_eos = Dataplane::from_snapshot(&snap_eos);
+    let src_snap = NetworkSnapshot::new().with_device("edge-01", ios_device);
+    let src_dp = Dataplane::from_snapshot(&src_snap);
+    let target_dp = Dataplane::from_snapshot(&target_snap);
     let diff = DifferentialReachabilityQuestion::new()
         .with_headers(
             HeaderConstraint::ipv4()
                 .with_src_ipv4(hs_v4(192, 0, 2, 10, 32))
                 .with_dst_ipv4(hs_v4(198, 51, 100, 10, 32)),
         )
-        .execute(&dp_ios, &dp_eos)
+        .execute(&src_dp, &target_dp)
         .expect("differential reachability");
     assert_eq!(diff.rows().len(), 0);
 
@@ -107,8 +107,8 @@ fn ios_to_eos_closed_loop_dataplane_and_management_equivalence() {
         nodes: vec![],
         failures_only: true,
     };
-    assert_eq!(mp_q.evaluate(&snap_ios).rows().len(), 0);
-    assert_eq!(mp_q.evaluate(&snap_eos).rows().len(), 0);
+    assert_eq!(mp_q.evaluate(&src_snap).rows().len(), 0);
+    assert_eq!(mp_q.evaluate(&target_snap).rows().len(), 0);
 }
 
 #[test]

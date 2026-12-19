@@ -3,10 +3,12 @@
 //! `area_ranges` summary & `not-advertise` filtering, Type-4 ASBR forwarder
 //! cost propagation, and IOS / EOS / NX-OS / Junos codec round-trips.
 
+use std::net::Ipv4Addr;
+
 use hier_config_core::Platform;
 use hier_config_dataplane::{FlowDisposition, RibNextHop, RouteProtocol};
 use hier_config_ir::vrf_leak::{OspfAreaRange, OspfVirtualLink};
-use hier_config_ir::{DEFAULT_VRF, NeutralDeviceConfig, OspfArea};
+use hier_config_ir::{DEFAULT_VRF, OspfArea};
 
 use crate::common::{
     assert_rib_proto, assert_rib_proto_metric, assert_trace_disp, assert_trace_hops,
@@ -258,128 +260,83 @@ fn ospf_abr_area_ranges_summary_and_not_advertise_suppression() {
     );
 }
 
-fn assert_ospf_advanced_roundtrip(platform: Platform, raw: &str) -> NeutralDeviceConfig {
+fn assert_ospf_advanced_roundtrip(
+    platform: Platform,
+    raw: &str,
+    proc_id: &str,
+    peer: Ipv4Addr,
+    ranges: &[(&str, bool)],
+) {
     let dev = parse_device(platform, raw);
     let relowered = parse_device(platform, &render_platform(&dev, platform));
     assert_eq!(
         dev.neutral.routing.ospf_processes,
         relowered.neutral.routing.ospf_processes
     );
-    dev
+    let adv = dev
+        .neutral
+        .ospf_advanced_for(DEFAULT_VRF, proc_id)
+        .expect("ospf adv");
+    assert!(!adv.is_empty());
+    assert_eq!(
+        adv.virtual_links,
+        vec![OspfVirtualLink {
+            transit_area: OspfArea {
+                id: 1,
+                stub: false,
+                nssa: false
+            },
+            peer_router_id: peer,
+        }]
+    );
+    let expected_ranges: Vec<_> = ranges
+        .iter()
+        .map(|&(p, na)| OspfAreaRange {
+            area_id: 1,
+            prefix: v4_pfx(p),
+            not_advertise: na,
+            cost: None,
+        })
+        .collect();
+    assert_eq!(adv.area_ranges, expected_ranges);
 }
 
 #[test]
 fn ospf_virtual_link_and_area_range_codecs_roundtrip_ios_eos_nxos() {
-    let ios_dev = assert_ospf_advanced_roundtrip(
-        Platform::CiscoIos,
-        "\
-hostname r_ios
-router ospf 1
- router-id 192.0.2.1
- area 1 virtual-link 192.0.2.2
- area 1 range 10.1.0.0 255.255.0.0
- area 1 range 10.2.0.0 255.255.0.0 not-advertise
-",
-    );
-    let ios_adv = ios_dev
-        .neutral
-        .ospf_advanced_for(DEFAULT_VRF, "1")
-        .expect("ios adv");
-    assert!(!ios_adv.is_empty());
-    assert_eq!(
-        ios_adv.virtual_links,
-        vec![OspfVirtualLink {
-            transit_area: OspfArea {
-                id: 1,
-                stub: false,
-                nssa: false
-            },
-            peer_router_id: v4a(192, 0, 2, 2),
-        }]
-    );
-    assert_eq!(
-        ios_adv.area_ranges,
-        vec![
-            OspfAreaRange {
-                area_id: 1,
-                prefix: v4_pfx("10.1.0.0/16"),
-                not_advertise: false,
-                cost: None
-            },
-            OspfAreaRange {
-                area_id: 1,
-                prefix: v4_pfx("10.2.0.0/16"),
-                not_advertise: true,
-                cost: None
-            },
-        ]
-    );
-
-    let eos_dev = assert_ospf_advanced_roundtrip(
-        Platform::AristaEos,
-        "\
-hostname r_eos
-router ospf 1
- router-id 192.0.2.3
- area 1 virtual-link 192.0.2.4
- area 1 range 10.10.0.0/16 not-advertise
-",
-    );
-    let eos_adv = eos_dev
-        .neutral
-        .ospf_advanced_for(DEFAULT_VRF, "1")
-        .expect("eos adv");
-    assert_eq!(eos_adv.virtual_links.len(), 1);
-    assert_eq!(eos_adv.area_ranges.len(), 1);
-    assert!(eos_adv.area_ranges[0].not_advertise);
-
-    let nxos_dev = assert_ospf_advanced_roundtrip(
-        Platform::CiscoNxos,
-        "\
-hostname r_nxos
-router ospf 1
- router-id 192.0.2.5
- area 0.0.0.1 virtual-link 192.0.2.6
- area 0.0.0.1 range 10.20.0.0/16 not-advertise
-",
-    );
-    let nxos_adv = nxos_dev
-        .neutral
-        .ospf_advanced_for(DEFAULT_VRF, "1")
-        .expect("nxos adv");
-    assert_eq!(nxos_adv.virtual_links.len(), 1);
-    assert_eq!(nxos_adv.virtual_links[0].transit_area.id, 1);
-    assert_eq!(nxos_adv.virtual_links[0].peer_router_id, v4a(192, 0, 2, 6));
-    assert_eq!(nxos_adv.area_ranges.len(), 1);
+    for (plat, raw, peer, ranges) in [
+        (
+            Platform::CiscoIos,
+            "hostname r_ios\nrouter ospf 1\n router-id 192.0.2.1\n area 1 virtual-link 192.0.2.2\n area 1 range 10.1.0.0 255.255.0.0\n area 1 range 10.2.0.0 255.255.0.0 not-advertise\n",
+            v4a(192, 0, 2, 2),
+            &[("10.1.0.0/16", false), ("10.2.0.0/16", true)][..],
+        ),
+        (
+            Platform::AristaEos,
+            "hostname r_eos\nrouter ospf 1\n router-id 192.0.2.3\n area 1 virtual-link 192.0.2.4\n area 1 range 10.10.0.0/16 not-advertise\n",
+            v4a(192, 0, 2, 4),
+            &[("10.10.0.0/16", true)][..],
+        ),
+        (
+            Platform::CiscoNxos,
+            "hostname r_nxos\nrouter ospf 1\n router-id 192.0.2.5\n area 0.0.0.1 virtual-link 192.0.2.6\n area 0.0.0.1 range 10.20.0.0/16 not-advertise\n",
+            v4a(192, 0, 2, 6),
+            &[("10.20.0.0/16", true)][..],
+        ),
+    ] {
+        assert_ospf_advanced_roundtrip(plat, raw, "1", peer, ranges);
+    }
 }
 
 #[test]
 fn ospf_virtual_link_and_area_range_codecs_roundtrip_junos() {
-    let junos_dev = assert_ospf_advanced_roundtrip(
+    assert_ospf_advanced_roundtrip(
         Platform::JuniperJunos,
-        "\
-set system host-name r_junos
-set protocols ospf area 0.0.0.1 virtual-link neighbor-id 192.0.2.8
-set protocols ospf area 0.0.0.1 area-range 10.30.0.0/16
-set protocols ospf area 0.0.0.1 area-range 10.31.0.0/16 restrict
-",
+        "set system host-name r_junos\n\
+         set protocols ospf area 0.0.0.1 virtual-link neighbor-id 192.0.2.8\n\
+         set protocols ospf area 0.0.0.1 area-range 10.30.0.0/16\n\
+         set protocols ospf area 0.0.0.1 area-range 10.31.0.0/16 restrict\n",
+        "default",
+        v4a(192, 0, 2, 8),
+        &[("10.30.0.0/16", false), ("10.31.0.0/16", true)],
     );
-    let junos_adv = junos_dev
-        .neutral
-        .ospf_advanced_for(DEFAULT_VRF, "default")
-        .expect("junos adv");
-    assert_eq!(
-        junos_adv.virtual_links,
-        vec![OspfVirtualLink {
-            transit_area: OspfArea {
-                id: 1,
-                stub: false,
-                nssa: false
-            },
-            peer_router_id: v4a(192, 0, 2, 8),
-        }]
-    );
-    assert_eq!(junos_adv.area_ranges.len(), 2);
-    assert!(!junos_adv.area_ranges[0].not_advertise);
-    assert!(junos_adv.area_ranges[1].not_advertise);
 }

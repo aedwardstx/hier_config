@@ -1,7 +1,11 @@
 //! Integration tests for [`IsisEdgesQuestion`],
 //! [`IsisSessionCompatibilityQuestion`], and IS-IS [`RoutesQuestion`] filtering.
 
-use crate::common::{parse_device, row_bool, row_str, row_u64, svec};
+use std::fmt::Write as _;
+
+use crate::common::{
+    assert_row_strs, find_row, find_row2, has_row, parse_device, row_bool, row_str, row_u64, svec,
+};
 use hier_config_core::Platform;
 use hier_config_dataplane::{Dataplane, RouteProtocol};
 use hier_config_questions::{
@@ -34,9 +38,10 @@ fn isis_session_compatibility_diagnoses_all_statuses() {
         (7, "198.51.100.25/30", ""),
         (8, "198.51.100.29/30", ""),
     ] {
-        r1.push_str(&format!(
+        let _ = write!(
+            r1,
             "interface Ethernet{idx}\n no switchport\n ip address {ip}\n isis enable CORE\n{extra}"
-        ));
+        );
     }
     r1.push_str("router isis CORE\n net 49.0001.0000.0000.0001.00\n is-type level-1-2\n");
 
@@ -86,9 +91,10 @@ fn isis_session_compatibility_diagnoses_all_statuses() {
             "hostname {name}\ninterface Ethernet1\n no switchport\n ip address {ip}\n{extra}"
         );
         if let Some((area, is_type)) = isis {
-            cfg.push_str(&format!(
+            let _ = write!(
+                cfg,
                 "router isis CORE\n net 49.{area}.0000.0000.000{idx}.00\n is-type {is_type}\n"
-            ));
+            );
         }
         snapshot = snapshot.with_device(name, parse_device(Platform::AristaEos, &cfg));
     }
@@ -119,12 +125,11 @@ fn isis_session_compatibility_diagnoses_all_statuses() {
         ("Loopback0", IsisSessionStatus::Passive),
         ("Ethernet8", IsisSessionStatus::Incompatible),
     ] {
-        let actual = table
-            .rows()
-            .iter()
-            .find(|r| row_str(r, "interface") == Some(iface))
-            .and_then(|r| row_str(r, "status"));
-        assert_eq!(actual, Some(expected.as_str()), "{iface}");
+        assert_eq!(
+            row_str(find_row(&table, "interface", iface), "status"),
+            Some(expected.as_str()),
+            "{iface}"
+        );
     }
 }
 
@@ -189,9 +194,10 @@ set protocols isis interface ge-0/0/0.0 level 2 metric 10
             .with_nodes(svec(&[node]))
             .with_protocols(vec![proto])
             .execute(&dp);
-        assert!(routes.rows().iter().any(|r| {
-            row_str(r, "network") == Some("192.0.2.1/32") && row_str(r, "protocol") == Some(p_str)
-        }));
+        assert!(has_row(
+            &routes,
+            &[("network", "192.0.2.1/32"), ("protocol", p_str)]
+        ));
     }
 }
 
@@ -213,11 +219,7 @@ fn isis_and_ospf_session_compatibility_expose_bfd_hold_time_dis_mtu_and_xr_route
             .with_device("j2", mk_j(2, 64)),
     );
     let table = IsisSessionCompatibilityQuestion::new().execute(&dp_isis);
-    let row_j1 = table
-        .rows()
-        .iter()
-        .find(|r| row_str(r, "node") == Some("j1") && row_str(r, "interface") == Some("ge-0/0/0.0"))
-        .expect("j1 row");
+    let row_j1 = find_row2(&table, "node", "j1", "interface", "ge-0/0/0.0");
     assert_eq!(row_str(row_j1, "status"), Some("UNIQUE_MATCH"));
     assert_eq!(row_bool(row_j1, "is_dis"), Some(true));
     assert_eq!(row_u64(row_j1, "hold_time"), Some(9));
@@ -225,11 +227,7 @@ fn isis_and_ospf_session_compatibility_expose_bfd_hold_time_dis_mtu_and_xr_route
     assert_eq!(row_bool(row_j1, "bfd_enabled"), Some(true));
     assert_eq!(row_bool(row_j1, "bfd_compatible"), Some(true));
 
-    let row_j2 = table
-        .rows()
-        .iter()
-        .find(|r| row_str(r, "node") == Some("j2") && row_str(r, "interface") == Some("ge-0/0/0.0"))
-        .expect("j2 row");
+    let row_j2 = find_row2(&table, "node", "j2", "interface", "ge-0/0/0.0");
     assert_eq!(row_bool(row_j2, "is_dis"), Some(false));
     assert_eq!(row_u64(row_j2, "hold_time"), Some(27));
 
@@ -275,11 +273,11 @@ router ospf 1
             .with_device("eos2", parse_device(Platform::AristaEos, eos2)),
     );
     let ospf_tbl = OspfSessionCompatibilityQuestion::new().execute(&dp_mtu);
-    let xr1_row = ospf_tbl
-        .rows()
-        .iter()
-        .find(|r| row_str(r, "node") == Some("xr1"))
-        .expect("xr1 ospf row");
-    assert_eq!(row_str(xr1_row, "status"), Some("INCOMPATIBLE"));
-    assert_eq!(row_str(xr1_row, "reason"), Some("OSPF IP MTU mismatch"));
+    assert_row_strs(
+        find_row(&ospf_tbl, "node", "xr1"),
+        &[
+            ("status", "INCOMPATIBLE"),
+            ("reason", "OSPF IP MTU mismatch"),
+        ],
+    );
 }

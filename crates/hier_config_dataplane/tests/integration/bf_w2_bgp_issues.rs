@@ -39,7 +39,7 @@ fn bgp_dev(
     )
 }
 
-fn leaf(n: &str, a: u32, r: u8, l: &str) -> NeutralDeviceConfig {
+fn node(n: &str, a: u32, r: u8, l: &str) -> NeutralDeviceConfig {
     bgp_node(n, a, r, l, None, false)
 }
 
@@ -47,12 +47,8 @@ fn src(n: &str, a: u32, r: u8, l: &str, lo: &str) -> NeutralDeviceConfig {
     bgp_node(n, a, r, l, Some(lo), false)
 }
 
-fn hub(n: &str, a: u32, r: u8, links: &str) -> NeutralDeviceConfig {
-    bgp_node(n, a, r, links, None, false)
-}
-
 fn r2_default_peer() -> NeutralDeviceConfig {
-    leaf("r2", 65002, 2, "10.0.12.2/30:10.0.12.1@65001")
+    node("r2", 65002, 2, "10.0.12.2/30:10.0.12.1@65001")
 }
 
 fn pl_match_policy(dev: &mut NeutralDeviceConfig, pl_name: &str, cidr: &str, policy_name: &str) {
@@ -76,7 +72,7 @@ fn bf_6147_10422_local_as_ingress_egress_no_prepend_and_readvertise() {
         n12.local_as = Some(65088);
         n12.local_as_replace_as = egress_replace_as;
 
-        let mut r2 = hub(
+        let mut r2 = node(
             "r2",
             65002,
             2,
@@ -86,7 +82,7 @@ fn bf_6147_10422_local_as_ingress_egress_no_prepend_and_readvertise() {
         n21.local_as = Some(65099);
         n21.local_as_no_prepend = ingress_no_prepend;
 
-        let r3 = leaf("r3", 65003, 3, "10.0.23.2/30:10.0.23.1@65002");
+        let r3 = node("r3", 65003, 3, "10.0.23.2/30:10.0.23.1@65002");
         let dp = dataplane_from_devices([("r1", r1), ("r2", r2), ("r3", r3)]);
         assert!(dp.report().converged);
         (
@@ -104,7 +100,7 @@ fn bf_6147_10422_local_as_ingress_egress_no_prepend_and_readvertise() {
 #[test]
 fn bf_10535_10544_deterministic_med_and_always_compare_med() {
     let run = |deterministic_med: bool, always_compare_med: bool| {
-        let mut dst = hub(
+        let mut dst = node(
             "dst",
             65000,
             9,
@@ -141,7 +137,7 @@ fn bf_10535_10544_deterministic_med_and_always_compare_med() {
 
 #[test]
 fn bf_10536_5586_multipath_tiebreak_and_seeded_determinism() {
-    let mut dst = hub(
+    let mut dst = node(
         "dst",
         65000,
         9,
@@ -192,7 +188,7 @@ fn bf_10482_peer_as_suppression_evaluated_post_remove_private() {
             "10.0.12.1/30:10.0.12.2@100",
             "198.51.100.1/24",
         );
-        let mut r2 = hub(
+        let mut r2 = node(
             "r2",
             100,
             2,
@@ -203,7 +199,7 @@ fn bf_10482_peer_as_suppression_evaluated_post_remove_private() {
         n23.remove_private_as = remove_private;
         n23.advertise_peer_as = advertise_peer_as;
 
-        let mut r3 = leaf("r3", 65003, 3, "10.0.23.2/30:10.0.23.1@100");
+        let mut r3 = node("r3", 65003, 3, "10.0.23.2/30:10.0.23.1@100");
         bgp_nbr_mut(&mut r3, ip4(10, 0, 23, 1)).allowas_in = Some(1);
         let dp = dataplane_from_devices([("r1", r1), ("r2", r2), ("r3", r3)]);
         bgp_route_opt(&dp, "r3", "198.51.100.0/24").map(|r| r.as_path.clone())
@@ -224,7 +220,7 @@ fn bf_10421_10420_confed_strip_on_local_as_exit_and_confed_id_loop_check() {
     );
     set_confed(&mut r1, 65000, &[65102]);
 
-    let mut r2 = hub(
+    let mut r2 = node(
         "r2",
         65102,
         2,
@@ -233,7 +229,7 @@ fn bf_10421_10420_confed_strip_on_local_as_exit_and_confed_id_loop_check() {
     set_confed(&mut r2, 65000, &[65101]);
     bgp_nbr_mut(&mut r2, ip4(10, 0, 23, 2)).local_as = Some(65000);
 
-    let r3 = leaf("r3", 65003, 3, "10.0.23.2/30:10.0.23.1@65000");
+    let r3 = node("r3", 65003, 3, "10.0.23.2/30:10.0.23.1@65000");
     let dp = dataplane_from_devices([("r1", r1), ("r2", r2), ("r3", r3)]);
     assert!(dp.report().converged);
     let r3_route = bgp_route(&dp, "r3", "198.51.100.0/24");
@@ -253,7 +249,7 @@ fn bf_10421_10420_confed_strip_on_local_as_exit_and_confed_id_loop_check() {
         s.set_as_path_prepend = vec![65000];
     });
 
-    let mut rx = leaf("rx", 65102, 2, "10.0.1.2/30:10.0.1.1@65003");
+    let mut rx = node("rx", 65102, 2, "10.0.1.2/30:10.0.1.1@65003");
     rx.neutral.routing.bgp_processes[0].confederation_id = Some(65000);
     bgp_nbr_mut(&mut rx, ip4(10, 0, 1, 1)).local_as = Some(65999);
 
@@ -403,7 +399,7 @@ fn bf_2926_rfc5549_ipv4_nlri_with_ipv6_next_hop() {
             "198.51.100.1/24",
         );
         bgp_nbr_mut(&mut r1, ip6_2).extended_nexthop = extended_nexthop;
-        let mut r2 = leaf("r2", 65002, 2, "2001:db8:0:1::2/64:2001:db8:0:1::1@65001");
+        let mut r2 = node("r2", 65002, 2, "2001:db8:0:1::2/64:2001:db8:0:1::1@65001");
         bgp_nbr_mut(&mut r2, ip6_1).extended_nexthop = extended_nexthop;
         let dp = dataplane_from_devices([("r1", r1), ("r2", r2)]);
         bgp_route_opt(&dp, "r2", "198.51.100.0/24").map(|r| r.next_hop)
@@ -714,7 +710,7 @@ fn bf_10557_rfc8326_graceful_shutdown_lowers_ebgp_local_pref_post_import() {
     );
     bgp_nbr_mut(&mut r_norm, ip4(10, 0, 23, 2)).send_community = true;
 
-    let mut r_rx = hub(
+    let mut r_rx = node(
         "r_rx",
         65003,
         3,

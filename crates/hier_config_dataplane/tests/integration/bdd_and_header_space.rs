@@ -8,7 +8,7 @@ use hier_config_dataplane::{
 };
 use proptest::prelude::*;
 
-use crate::common::{bdd_and_all, flow_v4 as make_v4_flow, flow_with};
+use crate::common::{bdd_and_all, eval_bdd, flow_v4 as make_v4_flow, flow_with};
 
 /// Small boolean expression AST over variables `0..4` for property-testing ROBDD laws.
 #[derive(Debug, Clone)]
@@ -42,17 +42,14 @@ impl Expr {
                 let id = e.to_bdd(arena);
                 arena.not(id).expect("limit")
             }
-            Self::And(a, b) => {
+            Self::And(a, b) | Self::Or(a, b) | Self::Xor(a, b) => {
                 let (l, r) = (a.to_bdd(arena), b.to_bdd(arena));
-                arena.and(l, r).expect("limit")
-            }
-            Self::Or(a, b) => {
-                let (l, r) = (a.to_bdd(arena), b.to_bdd(arena));
-                arena.or(l, r).expect("limit")
-            }
-            Self::Xor(a, b) => {
-                let (l, r) = (a.to_bdd(arena), b.to_bdd(arena));
-                arena.xor(l, r).expect("limit")
+                match self {
+                    Self::And(..) => arena.and(l, r),
+                    Self::Or(..) => arena.or(l, r),
+                    _ => arena.xor(l, r),
+                }
+                .expect("limit")
             }
         }
     }
@@ -149,35 +146,35 @@ fn max_bdd_nodes_budget_is_enforced() {
 
 #[test]
 fn header_validation_errors_and_display() {
-    let v4_err = Ipv4Prefix::new(Ipv4Addr::LOCALHOST, 33).unwrap_err();
-    assert_eq!(
-        v4_err,
-        HeaderError::InvalidPrefixLength {
-            prefix_len: 33,
-            max: 32
-        }
-    );
-    assert!(v4_err.to_string().contains("/33"));
-
-    let v6_err = Ipv6Prefix::new(Ipv6Addr::LOCALHOST, 129).unwrap_err();
-    assert_eq!(
-        v6_err,
-        HeaderError::InvalidPrefixLength {
-            prefix_len: 129,
-            max: 128
-        }
-    );
-    assert!(v6_err.to_string().contains("/129"));
-
-    let port_err = PortRange::new(443, 80).unwrap_err();
-    assert_eq!(
-        port_err,
-        HeaderError::InvalidPortRange {
-            start: 443,
-            end: 80
-        }
-    );
-    assert!(port_err.to_string().contains("443..=80"));
+    for (err, expected, needle) in [
+        (
+            Ipv4Prefix::new(Ipv4Addr::LOCALHOST, 33).unwrap_err(),
+            HeaderError::InvalidPrefixLength {
+                prefix_len: 33,
+                max: 32,
+            },
+            "/33",
+        ),
+        (
+            Ipv6Prefix::new(Ipv6Addr::LOCALHOST, 129).unwrap_err(),
+            HeaderError::InvalidPrefixLength {
+                prefix_len: 129,
+                max: 128,
+            },
+            "/129",
+        ),
+        (
+            PortRange::new(443, 80).unwrap_err(),
+            HeaderError::InvalidPortRange {
+                start: 443,
+                end: 80,
+            },
+            "443..=80",
+        ),
+    ] {
+        assert_eq!(err, expected);
+        assert!(err.to_string().contains(needle));
+    }
 }
 
 #[test]
@@ -262,6 +259,28 @@ fn acl_composite_predicate_witness_round_trip() {
     let singleton = HeaderSpace::encode_flow(&mut arena, witness).unwrap();
     assert_eq!(HeaderSpace::sat_flow(&arena, singleton), Some(witness));
     assert_eq!(arena.diff(singleton, bdd).unwrap(), BddId::FALSE);
+}
+
+fn check_prefix_pair_bdd(
+    src_prefix: IpPrefix,
+    dst_prefix: IpPrefix,
+    flow: Flow,
+) -> Result<(), TestCaseError> {
+    let mut arena = BddArena::new();
+    let src_bdd = HeaderSpace::encode_src_prefix(&mut arena, src_prefix).unwrap();
+    let dst_bdd = HeaderSpace::encode_dst_prefix(&mut arena, dst_prefix).unwrap();
+    let both = arena.and(src_bdd, dst_bdd).unwrap();
+    let (s_in, d_in) = (
+        src_prefix.contains(flow.src_ip),
+        dst_prefix.contains(flow.dst_ip),
+    );
+    prop_assert_eq!(eval_bdd(&arena, src_bdd, flow), s_in);
+    prop_assert_eq!(eval_bdd(&arena, dst_bdd, flow), d_in);
+    prop_assert_eq!(eval_bdd(&arena, both, flow), s_in && d_in);
+    let witness = HeaderSpace::sat_flow(&arena, both).unwrap();
+    prop_assert!(eval_bdd(&arena, both, witness));
+    prop_assert!(src_prefix.contains(witness.src_ip) && dst_prefix.contains(witness.dst_ip));
+    Ok(())
 }
 
 proptest! {
@@ -376,25 +395,12 @@ proptest! {
         src_bits in any::<u32>(),
         dst_bits in any::<u32>(),
     ) {
-        let mut arena = BddArena::new();
-        let src_bdd = HeaderSpace::encode_src_ipv4_prefix(&mut arena, src_prefix).unwrap();
-        let dst_bdd = HeaderSpace::encode_dst_ipv4_prefix(&mut arena, dst_prefix).unwrap();
-        let both = arena.and(src_bdd, dst_bdd).unwrap();
-
-        let (src_ip, dst_ip) = (Ipv4Addr::from_bits(src_bits), Ipv4Addr::from_bits(dst_bits));
-        let flow = Flow { src_port: 1234, dst_port: 80, ..make_v4_flow(src_ip, dst_ip, 6) };
-
-        prop_assert_eq!(HeaderSpace::eval_flow(&arena, src_bdd, flow), src_prefix.contains(src_ip));
-        prop_assert_eq!(HeaderSpace::eval_flow(&arena, dst_bdd, flow), dst_prefix.contains(dst_ip));
-        prop_assert_eq!(
-            HeaderSpace::eval_flow(&arena, both, flow),
-            src_prefix.contains(src_ip) && dst_prefix.contains(dst_ip)
-        );
-
-        let witness = HeaderSpace::sat_flow(&arena, both).unwrap();
-        prop_assert!(HeaderSpace::eval_flow(&arena, both, witness));
-        prop_assert!(IpPrefix::V4(src_prefix).contains(witness.src_ip));
-        prop_assert!(IpPrefix::V4(dst_prefix).contains(witness.dst_ip));
+        let flow = Flow {
+            src_port: 1234,
+            dst_port: 80,
+            ..make_v4_flow(Ipv4Addr::from_bits(src_bits), Ipv4Addr::from_bits(dst_bits), 6)
+        };
+        check_prefix_pair_bdd(IpPrefix::V4(src_prefix), IpPrefix::V4(dst_prefix), flow)?;
     }
 
     #[test]
@@ -404,28 +410,15 @@ proptest! {
         src_bits in any::<u128>(),
         dst_bits in any::<u128>(),
     ) {
-        let mut arena = BddArena::new();
-        let src_bdd = HeaderSpace::encode_src_ipv6_prefix(&mut arena, src_prefix).unwrap();
-        let dst_bdd = HeaderSpace::encode_dst_ipv6_prefix(&mut arena, dst_prefix).unwrap();
-        let both = arena.and(src_bdd, dst_bdd).unwrap();
-
-        let (src_ip, dst_ip) = (Ipv6Addr::from_bits(src_bits), Ipv6Addr::from_bits(dst_bits));
         let flow = Flow {
             icmp_type: 128,
-            ..flow_with(IpAddr::V6(src_ip), IpAddr::V6(dst_ip), 58, 0, 0, TcpFlags::NONE)
+            ..flow_with(
+                IpAddr::V6(Ipv6Addr::from_bits(src_bits)),
+                IpAddr::V6(Ipv6Addr::from_bits(dst_bits)),
+                58, 0, 0, TcpFlags::NONE,
+            )
         };
-
-        prop_assert_eq!(HeaderSpace::eval_flow(&arena, src_bdd, flow), src_prefix.contains(src_ip));
-        prop_assert_eq!(HeaderSpace::eval_flow(&arena, dst_bdd, flow), dst_prefix.contains(dst_ip));
-        prop_assert_eq!(
-            HeaderSpace::eval_flow(&arena, both, flow),
-            src_prefix.contains(src_ip) && dst_prefix.contains(dst_ip)
-        );
-
-        let witness = HeaderSpace::sat_flow(&arena, both).unwrap();
-        prop_assert!(HeaderSpace::eval_flow(&arena, both, witness));
-        prop_assert!(IpPrefix::V6(src_prefix).contains(witness.src_ip));
-        prop_assert!(IpPrefix::V6(dst_prefix).contains(witness.dst_ip));
+        check_prefix_pair_bdd(IpPrefix::V6(src_prefix), IpPrefix::V6(dst_prefix), flow)?;
     }
 
     #[test]

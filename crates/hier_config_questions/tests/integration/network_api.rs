@@ -295,7 +295,7 @@ fn scenario_driven_full_network_and_lazy_snapshot_surface() {
     let pkt_tcp = Packet::tcp("10.10.1.50", "198.51.100.20", 443).unwrap();
     let pkt_udp = Packet::udp("10.10.1.50", "198.51.100.20", 53).unwrap();
     let pkt_icmp = Packet::icmp("10.10.1.50", "198.51.100.20").unwrap();
-    assert!(leaf1.trace(pkt_tcp.clone()).is_ok());
+    assert!(leaf1.trace(pkt_tcp).is_ok());
     assert!(evpn_net.trace("leaf-1", pkt_udp).is_ok());
     assert!(
         evpn_net
@@ -323,76 +323,80 @@ fn scenario_driven_full_network_and_lazy_snapshot_surface() {
 
     // RoutingApi
     let r = evpn_net.routing();
-    assert!(r.routes("leaf-*").is_ok());
-    assert!(r.bgp_sessions("leaf-*").is_ok());
-    assert!(r.ospf_sessions("leaf-*").is_ok());
-    assert!(r.loops().is_ok());
-    assert!(r.multipath().is_ok());
-    assert!(r.evpn_rib(Some("leaf-1")).is_ok());
-    assert!(r.bgp_rib(Some("leaf-1"), None).is_ok());
-    assert!(r.eigrp_edges().is_ok());
-    assert!(r.prefix_tracer("10.10.1.0/24").is_ok());
-    assert!(
-        r.compare_route_policies("leaf-1", "RM_FABRIC", "RM_FABRIC")
-            .is_ok()
-    );
+    for res in [
+        r.routes("leaf-*"),
+        r.bgp_sessions("leaf-*"),
+        r.ospf_sessions("leaf-*"),
+        r.loops(),
+        r.multipath(),
+        r.evpn_rib(Some("leaf-1")),
+        r.bgp_rib(Some("leaf-1"), None),
+        r.eigrp_edges(),
+        r.prefix_tracer("10.10.1.0/24"),
+        r.compare_route_policies("leaf-1", "RM_FABRIC", "RM_FABRIC"),
+    ] {
+        assert!(res.is_ok());
+    }
 
     // SecurityApi
     let s = evpn_net.security();
-    assert!(s.shadowed_rules("leaf-*").is_ok());
-    assert!(
+    assert!(s.control_plane().is_ok());
+    for res in [
+        s.shadowed_rules("leaf-*"),
         s.test_filter(
             "leaf-1",
             Some("CORP_FILTER"),
-            Packet::tcp("10.10.1.50", "198.51.100.20", 443).unwrap()
-        )
-        .is_ok()
-    );
-    assert!(
+            Packet::tcp("10.10.1.50", "198.51.100.20", 443).unwrap(),
+        ),
         s.search_filters(
             "leaf-1",
             Some("CORP_FILTER"),
             AclAction::Permit,
-            traffic_tcp
-        )
-        .is_ok()
-    );
-    assert!(s.nat_rules("fw-forti").is_ok());
-    assert!(s.control_plane().is_ok());
-    assert!(s.zone_policies("fw-forti").is_ok());
-    assert!(
-        s.compare_filters("leaf-1", "CORP_FILTER", "CORP_FILTER")
-            .is_ok()
-    );
+            traffic_tcp,
+        ),
+        s.nat_rules("fw-forti"),
+        s.zone_policies("fw-forti"),
+        s.compare_filters("leaf-1", "CORP_FILTER", "CORP_FILTER"),
+    ] {
+        assert!(res.is_ok());
+    }
 
     // TopologyApi
     let t = evpn_net.topology();
-    assert!(t.layer3_edges("leaf-*").is_ok());
-    assert!(t.layer3_links(..).is_ok());
-    assert!(t.interfaces("leaf-*").is_ok());
-    assert!(t.stp("leaf-*").is_ok());
     assert!(t.site_symmetry().is_ok());
     assert!(t.resiliency().is_ok());
-    assert!(t.ip_owners("leaf-*").is_ok());
-    assert!(t.mlag("leaf-*").is_ok());
-    assert!(t.vrrp_hsrp("leaf-*").is_ok());
-    assert!(t.vxlan_edges().is_ok());
-    assert!(t.ipsec_edges("leaf-*").is_ok());
-    assert!(t.virtual_servers("leaf-*").is_ok());
-    assert!(t.sdwan_paths().is_ok());
+    for res in [
+        t.layer3_edges("leaf-*"),
+        t.layer3_links(..),
+        t.interfaces("leaf-*"),
+        t.stp("leaf-*"),
+        t.ip_owners("leaf-*"),
+        t.mlag("leaf-*"),
+        t.vrrp_hsrp("leaf-*"),
+        t.vxlan_edges(),
+        t.ipsec_edges("leaf-*"),
+        t.virtual_servers("leaf-*"),
+        t.sdwan_paths(),
+    ] {
+        assert!(res.is_ok());
+    }
 
     // HygieneApi
     let h = evpn_net.hygiene();
-    assert!(h.unused_structures("leaf-*").is_ok());
-    assert!(h.undefined_references("leaf-*").is_ok());
-    assert!(h.defined_structures("leaf-*").is_ok());
     assert!(h.unknowns("leaf-*").is_ok());
     assert!(h.unknowns_verdict("leaf-*").is_ok());
-    assert!(h.node_properties("leaf-*").is_ok());
-    assert!(h.outliers().is_ok());
-    assert!(h.management_posture("leaf-*", false).is_ok());
-    assert!(h.telemetry_and_flow("leaf-*").is_ok());
-    assert!(h.vendor_extensions("leaf-*").is_ok());
+    for res in [
+        h.unused_structures("leaf-*"),
+        h.undefined_references("leaf-*"),
+        h.defined_structures("leaf-*"),
+        h.node_properties("leaf-*"),
+        h.outliers(),
+        h.management_posture("leaf-*", false),
+        h.telemetry_and_flow("leaf-*"),
+        h.vendor_extensions("leaf-*"),
+    ] {
+        assert!(res.is_ok());
+    }
 
     // Preload & StagedNetwork diff_reachability + ensure_no_new_exposures
     assert!(evpn_net.preload().is_ok());
@@ -403,18 +407,26 @@ fn scenario_driven_full_network_and_lazy_snapshot_surface() {
     // 2. MPLS / IS-IS / TI-LFA scenario
     let mpls_net = load_scenario_network("mpls_sr_cspf_tilfa_mcdc.json");
     let mr = mpls_net.routing();
-    assert!(mr.isis_sessions(..).is_ok());
-    assert!(mr.isis_edges(..).is_ok());
-    assert!(mr.isis_process_config(..).is_ok());
-    assert!(mr.mpls_lfib(..).is_ok());
-    assert!(mr.ti_lfa_backups(..).is_ok());
-    assert!(mr.mpls_te_tunnels(..).is_ok());
+    for res in [
+        mr.isis_sessions(..),
+        mr.isis_edges(..),
+        mr.isis_process_config(..),
+        mr.mpls_lfib(..),
+        mr.ti_lfa_backups(..),
+        mr.mpls_te_tunnels(..),
+    ] {
+        assert!(res.is_ok());
+    }
 
     // 3. SRv6 uSID / L3VPN / TI-LFA scenario
     let srv6_net = load_scenario_network("srv6_usid_flexalgo_l3vpn_tilfa_mcdc.json");
     let sr = srv6_net.routing();
-    assert!(sr.srv6_locators(..).is_ok());
-    assert!(sr.srv6_sid_table(..).is_ok());
-    assert!(sr.srv6_te_policies(..).is_ok());
-    assert!(sr.srv6_ti_lfa_backups(..).is_ok());
+    for res in [
+        sr.srv6_locators(..),
+        sr.srv6_sid_table(..),
+        sr.srv6_te_policies(..),
+        sr.srv6_ti_lfa_backups(..),
+    ] {
+        assert!(res.is_ok());
+    }
 }

@@ -65,17 +65,18 @@ fn load_snapshot(dir: &Path) -> hier_config_topology::NetworkSnapshot {
         .map_or(4, std::num::NonZeroUsize::get)
         .min(entries.len().max(1));
     let chunk_size = entries.len().div_ceil(workers);
-    let devices: Vec<(String, hier_config_ir::NeutralDeviceConfig)> = std::thread::scope(|s| {
+    let devices: Vec<(String, hier_config_ir::NeutralDeviceConfig)> = std::thread::scope(|scope| {
+        #[allow(clippy::needless_collect)]
         let handles: Vec<_> = entries
             .chunks(chunk_size)
             .map(|chunk| {
-                s.spawn(move || {
+                scope.spawn(move || {
                     chunk
                         .iter()
                         .map(|path| {
                             let name = path
                                 .file_stem()
-                                .and_then(|s| s.to_str())
+                                .and_then(|stem| stem.to_str())
                                 .unwrap_or("device")
                                 .to_string();
                             let raw = fs::read_to_string(path).unwrap_or_else(|err| {

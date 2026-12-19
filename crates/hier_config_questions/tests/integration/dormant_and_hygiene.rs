@@ -2,7 +2,7 @@
 //! `UnknownsLedger` / parse warnings and `< 1 ms` structure hygiene equivalence
 //! between `LoweringMode::Full` and `LoweringMode::ActiveOnly`.
 
-use crate::common::{row_str, row_u64, snap_from_models};
+use crate::common::{add_ipv4_acl, has_row, row_str, row_u64, snap_from_models};
 use hier_config_codecs::codec_for_platform;
 use hier_config_core::{Platform, Tree};
 use hier_config_ir::{
@@ -57,9 +57,7 @@ fn has_lineage(ledger: &UnknownsLedger, needle: &str) -> bool {
 fn build_device_with_dormant_acl_residual(
     extra_interface_line: Option<&str>,
 ) -> NeutralDeviceConfig {
-    let extra_ln = extra_interface_line
-        .map(|e| format!(" {e}\n"))
-        .unwrap_or_default();
+    let extra_ln = extra_interface_line.map_or_default(|e| format!(" {e}\n"));
     let cfg = format!(
         "hostname edge-1\ninterface GigabitEthernet0/0\n ip address 192.0.2.1 255.255.255.0\n ip access-group ACTIVE_IN in\n no shutdown\n{extra_ln}ip access-list extended ACTIVE_IN\n permit tcp any any eq 443\n deny ip any any\nip access-list extended ORPHAN_ACL\n permit ip 198.51.100.0 0.0.0.255 any\n deny ip any any\n"
     );
@@ -218,18 +216,14 @@ fn unused_and_defined_structures_match_full_vs_active_only_with_and_without_resi
     let def_active_no_res = DefinedStructuresQuestion::new().execute(&snap_active_no_res);
     assert_eq!(def_active_res, def_full);
     assert_eq!(def_active_no_res, def_full);
-    assert!(
-        def_active_no_res
-            .rows()
-            .iter()
-            .any(|r| r.get("structure_name").and_then(|v| v.as_str()) == Some("ORPHAN_ACL"))
-    );
-    assert!(
-        def_active_no_res
-            .rows()
-            .iter()
-            .any(|r| r.get("structure_name").and_then(|v| v.as_str()) == Some("ACTIVE_IN"))
-    );
+    assert!(has_row(
+        &def_active_no_res,
+        &[("structure_name", "ORPHAN_ACL")]
+    ));
+    assert!(has_row(
+        &def_active_no_res,
+        &[("structure_name", "ACTIVE_IN")]
+    ));
 
     // 2. UnusedStructuresQuestion returns exact identical rows for ACLs across all three modes.
     let unused_acl_full = UnusedStructuresQuestion::new()
@@ -245,9 +239,7 @@ fn unused_and_defined_structures_match_full_vs_active_only_with_and_without_resi
     assert_eq!(unused_acl_active_no_res, unused_acl_full);
     assert_eq!(unused_acl_active_no_res.rows().len(), 1);
     assert_eq!(
-        unused_acl_active_no_res.rows()[0]
-            .get("structure_name")
-            .and_then(|v| v.as_str()),
+        row_str(&unused_acl_active_no_res.rows()[0], "structure_name"),
         Some("ORPHAN_ACL")
     );
 
@@ -323,7 +315,7 @@ fn all_eleven_new_structure_kinds_roundtrip_through_defined_and_unused_questions
 
 #[test]
 fn programmatic_neutral_config_structure_hygiene_via_derived_structure_graph() {
-    use hier_config_ir::{InterfaceConfig, IpAccessList};
+    use hier_config_ir::InterfaceConfig;
     use hier_config_questions::UndefinedReferencesQuestion;
 
     // 1. Purely programmatic NeutralConfig (no parser call): interface references "EDGE_IN".
@@ -341,13 +333,7 @@ fn programmatic_neutral_config_structure_hygiene_via_derived_structure_graph() {
     // 2. Define "EDGE_IN" plus an unreferenced "ORPHAN_ACL": UndefinedReferences clears and
     //    UnusedStructuresQuestion reports "ORPHAN_ACL".
     for name in ["EDGE_IN", "ORPHAN_ACL"] {
-        model.security_mut().ipv4_acls.insert(
-            name.to_string(),
-            IpAccessList {
-                name: name.to_string(),
-                lines: Vec::new(),
-            },
-        );
+        add_ipv4_acl(&mut model, name, Vec::new());
     }
     let snap_hygiene = snap_from_models([("prog-r1", model)]);
     assert_eq!(

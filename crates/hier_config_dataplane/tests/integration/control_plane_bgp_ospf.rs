@@ -15,30 +15,36 @@ use hier_config_ir::{DEFAULT_VRF, NeutralDeviceConfig};
 use hier_config_topology::NetworkSnapshot;
 
 use crate::common::{
-    assert_trace_hops, bgp_has, bgp_has_vrf, bgp_route, bgp_route_vrf, corpus_dir,
-    dataplane_from_configs, dataplane_from_devices, icmp_flow_v4, ios_bgp, ip_pfx, ip4, junos_set,
-    parse_device, rib_routes, v4a,
+    assert_rib_proto_ad, assert_trace_hops, bgp_has, bgp_has_vrf, bgp_route, bgp_route_vrf,
+    corpus_dir, dataplane_from_configs, dataplane_from_devices, icmp_flow_v4, ios_bgp, ios_ospf,
+    ip_pfx, ip4, junos_set, parse_device, rib_routes, v4a,
 };
 
-fn eos_cfg(host: &str, ifaces: &[(&str, &str, &str)], extra: &str) -> String {
+fn eos_cfg(host: &str, ifaces: &[(&str, &str)], extra: &str) -> String {
     let mut s = format!("hostname {host}\n");
-    for &(name, cidr, opts) in ifaces {
+    for &(name, rest) in ifaces {
+        let (cidr, opts) = rest.split_once(';').unwrap_or((rest, ""));
         let _ = writeln!(s, "interface {name}");
         if name.starts_with("Ethernet") {
             s.push_str(" no switchport\n");
         }
         let _ = writeln!(s, " ip address {cidr}");
-        s.push_str(opts);
+        for opt in opts.split(';').map(str::trim).filter(|o| !o.is_empty()) {
+            let _ = writeln!(s, " {opt}");
+        }
     }
     s.push_str(extra);
     s
 }
 
-fn ios_cfg(host: &str, ifaces: &[(&str, &str, &str)], extra: &str) -> String {
+fn ios_cfg(host: &str, ifaces: &[(&str, &str)], extra: &str) -> String {
     let mut s = format!("hostname {host}\n");
-    for &(name, ip_mask, opts) in ifaces {
+    for &(name, rest) in ifaces {
+        let (ip_mask, opts) = rest.split_once(';').unwrap_or((rest, ""));
         let _ = writeln!(s, "interface {name}\n ip address {ip_mask}");
-        s.push_str(opts);
+        for opt in opts.split(';').map(str::trim).filter(|o| !o.is_empty()) {
+            let _ = writeln!(s, " {opt}");
+        }
     }
     s.push_str(extra);
     s
@@ -46,24 +52,18 @@ fn ios_cfg(host: &str, ifaces: &[(&str, &str, &str)], extra: &str) -> String {
 
 #[test]
 fn multi_as_ios_eos_junos_ospf_and_bgp_converges_and_forwards_end_to_end() {
-    let r1_cfg = ios_cfg(
+    let r1_cfg = ios_ospf(
         "r1",
-        &[
-            ("Loopback0", "10.1.0.1 255.255.255.255", ""),
-            (
-                "GigabitEthernet0/0",
-                "10.0.12.1 255.255.255.252",
-                " ip ospf cost 10\n no shutdown\n",
-            ),
-        ],
-        "router ospf 1\n router-id 10.1.0.1\n passive-interface Loopback0\n network 10.1.0.1 0.0.0.0 area 1\n network 10.0.12.0 0.0.0.3 area 1\n",
+        "10.1.0.1",
+        "Lo0 10.1.0.1/32@1; Gi0/0 10.0.12.1/30:10@1",
+        " passive-interface Loopback0\n",
     );
     let r2_cfg = eos_cfg(
         "r2",
         &[
-            ("Loopback0", "10.1.0.2/32", ""),
-            ("Ethernet1", "10.0.12.2/30", " ip ospf cost 10\n"),
-            ("Ethernet2", "10.0.23.1/30", " ip ospf cost 10\n"),
+            ("Loopback0", "10.1.0.2/32"),
+            ("Ethernet1", "10.0.12.2/30;ip ospf cost 10"),
+            ("Ethernet2", "10.0.23.1/30;ip ospf cost 10"),
         ],
         concat!(
             "router ospf 1\n router-id 10.1.0.2\n passive-interface Loopback0\n",
@@ -71,24 +71,12 @@ fn multi_as_ios_eos_junos_ospf_and_bgp_converges_and_forwards_end_to_end() {
             "router bgp 65001\n router-id 10.1.0.2\n neighbor 10.1.0.3 remote-as 65001\n neighbor 10.1.0.3 update-source Loopback0\n",
         ),
     );
-    let r3_ios = ios_cfg(
+    let r3_ios = ios_ospf(
         "r3",
-        &[
-            ("Loopback0", "10.1.0.3 255.255.255.255", ""),
-            (
-                "GigabitEthernet0/0",
-                "10.0.23.2 255.255.255.252",
-                " ip ospf cost 10\n no shutdown\n",
-            ),
-            (
-                "GigabitEthernet0/1",
-                "10.0.34.1 255.255.255.252",
-                " no shutdown\n",
-            ),
-        ],
+        "10.1.0.3",
+        "Lo0 10.1.0.3/32@0; Gi0/0 10.0.23.2/30:10@0; Gi0/1 10.0.34.1/30",
         concat!(
-            "router ospf 1\n router-id 10.1.0.3\n passive-interface Loopback0\n",
-            " network 10.1.0.3 0.0.0.0 area 0\n network 10.0.23.0 0.0.0.3 area 0\n",
+            " passive-interface Loopback0\n",
             "router bgp 65001\n bgp router-id 10.1.0.3\n neighbor 10.1.0.2 remote-as 65001\n",
             " neighbor 10.1.0.2 update-source Loopback0\n neighbor 10.1.0.2 next-hop-self\n",
             " neighbor 10.0.34.2 remote-as 65002\n network 10.1.0.1 255.255.255.255\n",
@@ -118,8 +106,7 @@ fn multi_as_ios_eos_junos_ospf_and_bgp_converges_and_forwards_end_to_end() {
         ("r3", "198.51.100.0/24", RouteProtocol::Ebgp, 20),
         ("r2", "198.51.100.0/24", RouteProtocol::Ibgp, 200),
     ] {
-        let r = &rib_routes(&dp, node, pfx)[0];
-        assert_eq!((r.protocol, r.admin_distance), (proto, ad));
+        assert_rib_proto_ad(&dp, node, pfx, proto, ad);
     }
 
     let r2_bgp_ext = bgp_route(&dp, "r2", "198.51.100.0/24");
@@ -139,16 +126,8 @@ fn bgp_route_policy_local_pref_med_as_path_and_community_steering() {
     let cust_ios = ios_cfg(
         "r_cust",
         &[
-            (
-                "GigabitEthernet0/0",
-                "10.0.1.1 255.255.255.252",
-                " no shutdown\n",
-            ),
-            (
-                "GigabitEthernet0/1",
-                "10.0.2.1 255.255.255.252",
-                " no shutdown\n",
-            ),
+            ("GigabitEthernet0/0", "10.0.1.1 255.255.255.252;no shutdown"),
+            ("GigabitEthernet0/1", "10.0.2.1 255.255.255.252;no shutdown"),
         ],
         "ip prefix-list P_203 seq 10 permit 203.0.113.0/24\n\
          ip prefix-list P_198 seq 10 permit 198.18.0.0/24\n\
@@ -165,9 +144,9 @@ fn bgp_route_policy_local_pref_med_as_path_and_community_steering() {
         eos_cfg(
             host,
             &[
-                ("Ethernet1", &format!("10.0.{oct}.2/30"), ""),
-                ("Loopback0", &format!("203.0.113.{oct}/24"), ""),
-                ("Loopback1", &format!("198.18.0.{oct}/24"), ""),
+                ("Ethernet1", &format!("10.0.{oct}.2/30")),
+                ("Loopback0", &format!("203.0.113.{oct}/24")),
+                ("Loopback1", &format!("198.18.0.{oct}/24")),
             ],
             &format!(
                 "route-map TO_CUST permit 10\n{rm_extra}router bgp {asn}\n router-id 10.0.{oct}.2\n\
@@ -213,10 +192,10 @@ fn bgp_bad_gadget_oscillation_hits_iteration_cap_and_reports_non_convergent_node
     let r0 = eos_cfg(
         "r0",
         &[
-            ("Loopback0", "192.0.2.1/24", ""),
-            ("Ethernet1", "10.0.1.1/30", ""),
-            ("Ethernet2", "10.0.2.1/30", ""),
-            ("Ethernet3", "10.0.3.1/30", ""),
+            ("Loopback0", "192.0.2.1/24"),
+            ("Ethernet1", "10.0.1.1/30"),
+            ("Ethernet2", "10.0.2.1/30"),
+            ("Ethernet3", "10.0.3.1/30"),
         ],
         concat!(
             "router bgp 65000\n router-id 10.0.0.0\n",
@@ -252,9 +231,9 @@ fn bgp_bad_gadget_oscillation_hits_iteration_cap_and_reports_non_convergent_node
         let cfg = eos_cfg(
             &format!("r{idx}"),
             &[
-                ("Ethernet1", &format!("10.0.{idx}.2/30"), ""),
-                ("Ethernet2", e2, ""),
-                ("Ethernet3", e3, ""),
+                ("Ethernet1", &format!("10.0.{idx}.2/30")),
+                ("Ethernet2", e2),
+                ("Ethernet3", e3),
             ],
             &format!(
                 "route-map PREF_HIGH permit 10\n set local-preference 200\n\
@@ -294,9 +273,9 @@ fn bgp_ios_peer_group_route_reflector_acl_and_expanded_community_convergence() {
         ios_cfg(
             host,
             &[
-                ("Loopback0", &format!("{rid} 255.255.255.255"), ""),
-                (lan_iface, &format!("{lan_addr} 255.255.255.192"), ""),
-                (wan_iface, &format!("{wan_addr} 255.255.255.252"), ""),
+                ("Loopback0", &format!("{rid} 255.255.255.255")),
+                (lan_iface, &format!("{lan_addr} 255.255.255.192")),
+                (wan_iface, &format!("{wan_addr} 255.255.255.252")),
             ],
             &format!(
                 "router bgp {asn}\n bgp router-id {rid}\n neighbor as2 peer-group\n\
@@ -333,9 +312,9 @@ fn bgp_ios_peer_group_route_reflector_acl_and_expanded_community_convergence() {
     let as2border1 = ios_cfg(
         "as2border1",
         &[
-            ("Loopback0", "192.0.2.2 255.255.255.255", ""),
-            ("GigabitEthernet0/0", "198.51.100.2 255.255.255.252", ""),
-            ("GigabitEthernet1/0", "198.51.100.5 255.255.255.252", ""),
+            ("Loopback0", "192.0.2.2 255.255.255.255"),
+            ("GigabitEthernet0/0", "198.51.100.2 255.255.255.252"),
+            ("GigabitEthernet1/0", "198.51.100.5 255.255.255.252"),
         ],
         concat!(
             "router ospf 1\n router-id 192.0.2.2\n redistribute connected subnets\n",
@@ -356,9 +335,9 @@ fn bgp_ios_peer_group_route_reflector_acl_and_expanded_community_convergence() {
     let as2core1 = ios_cfg(
         "as2core1",
         &[
-            ("Loopback0", "192.0.2.3 255.255.255.255", ""),
-            ("GigabitEthernet0/0", "198.51.100.6 255.255.255.252", ""),
-            ("GigabitEthernet2/0", "198.51.100.9 255.255.255.252", ""),
+            ("Loopback0", "192.0.2.3 255.255.255.255"),
+            ("GigabitEthernet0/0", "198.51.100.6 255.255.255.252"),
+            ("GigabitEthernet2/0", "198.51.100.9 255.255.255.252"),
         ],
         concat!(
             "router ospf 1\n router-id 192.0.2.3\n network 192.0.2.0 0.0.0.255 area 1\n",
@@ -373,9 +352,9 @@ fn bgp_ios_peer_group_route_reflector_acl_and_expanded_community_convergence() {
     let as2dist1 = ios_cfg(
         "as2dist1",
         &[
-            ("Loopback0", "192.0.2.4 255.255.255.255", ""),
-            ("GigabitEthernet0/0", "198.51.100.10 255.255.255.252", ""),
-            ("GigabitEthernet2/0", "198.51.100.13 255.255.255.252", ""),
+            ("Loopback0", "192.0.2.4 255.255.255.255"),
+            ("GigabitEthernet0/0", "198.51.100.10 255.255.255.252"),
+            ("GigabitEthernet2/0", "198.51.100.13 255.255.255.252"),
         ],
         concat!(
             "router ospf 1\n router-id 192.0.2.4\n redistribute connected subnets\n",
@@ -444,8 +423,8 @@ fn bgp_confederation_preserves_intra_attrs_and_strips_on_external_export() {
     let r1 = eos_cfg(
         "r1",
         &[
-            ("Loopback0", "203.0.113.1/24", ""),
-            ("Ethernet1", "198.51.100.1/30", ""),
+            ("Loopback0", "203.0.113.1/24"),
+            ("Ethernet1", "198.51.100.1/30"),
         ],
         "route-map SET_LP permit 10\n set local-preference 250\n set metric 42\n\
          router bgp 65001\n router-id 192.0.2.1\n bgp confederation identifier 64510\n\
@@ -497,8 +476,8 @@ fn bgp_dynamic_listen_range_default_originate_local_as_allowas_in_and_remove_pri
     let r2 = ios_cfg(
         "r2",
         &[
-            ("GigabitEthernet0/0", "198.51.100.2 255.255.255.252", ""),
-            ("GigabitEthernet0/1", "198.51.100.5 255.255.255.252", ""),
+            ("GigabitEthernet0/0", "198.51.100.2 255.255.255.252"),
+            ("GigabitEthernet0/1", "198.51.100.5 255.255.255.252"),
         ],
         "route-map DENY_ALL deny 10\nroute-map PERMIT_ALL permit 10\n\
          router bgp 65002\n bgp router-id 192.0.2.2\n bgp listen range 198.51.100.0/30 peer-group DYN_PEERS\n\
@@ -529,8 +508,8 @@ fn bgp_weight_multipath_relax_backup_routes_and_add_path() {
         eos_cfg(
             &format!("p{idx}"),
             &[
-                ("Loopback0", &format!("203.0.113.{idx}/24"), ""),
-                ("Ethernet1", &format!("{eth_ip}/30"), ""),
+                ("Loopback0", &format!("203.0.113.{idx}/24")),
+                ("Ethernet1", &format!("{eth_ip}/30")),
             ],
             &format!(
                 "router bgp {asn}\n router-id 192.0.2.{idx}\n\
@@ -543,9 +522,9 @@ fn bgp_weight_multipath_relax_backup_routes_and_add_path() {
     let rr = eos_cfg(
         "rr",
         &[
-            ("Ethernet1", "198.51.100.2/30", ""),
-            ("Ethernet2", "198.51.100.6/30", ""),
-            ("Ethernet3", "198.51.100.9/30", ""),
+            ("Ethernet1", "198.51.100.2/30"),
+            ("Ethernet2", "198.51.100.6/30"),
+            ("Ethernet3", "198.51.100.9/30"),
         ],
         concat!(
             "router bgp 65000\n router-id 192.0.2.10\n bgp bestpath as-path multipath-relax\n",
@@ -557,7 +536,7 @@ fn bgp_weight_multipath_relax_backup_routes_and_add_path() {
     );
     let client = eos_cfg(
         "client",
-        &[("Ethernet1", "198.51.100.10/30", "")],
+        &[("Ethernet1", "198.51.100.10/30")],
         "router bgp 65000\n router-id 192.0.2.20\n neighbor 198.51.100.9 remote-as 65000\n neighbor 198.51.100.9 additional-paths receive\n",
     );
     let dp = dataplane_from_configs(
@@ -589,8 +568,8 @@ fn bgp_weight_multipath_relax_backup_routes_and_add_path() {
     let rr_weight = eos_cfg(
         "rr",
         &[
-            ("Ethernet1", "198.51.100.2/30", ""),
-            ("Ethernet2", "198.51.100.6/30", ""),
+            ("Ethernet1", "198.51.100.2/30"),
+            ("Ethernet2", "198.51.100.6/30"),
         ],
         concat!(
             "route-map HIGH_LP permit 10\n set local-preference 300\n",
@@ -618,13 +597,11 @@ fn bgp_distribute_list_routemap_continue_and_track_evaluator_failover() {
         &[
             (
                 "GigabitEthernet0/0",
-                "198.51.100.1 255.255.255.252",
-                " no shutdown\n",
+                "198.51.100.1 255.255.255.252;no shutdown",
             ),
             (
                 "GigabitEthernet0/1",
-                "198.51.100.5 255.255.255.252",
-                " no shutdown\n",
+                "198.51.100.5 255.255.255.252;no shutdown",
             ),
         ],
         "track 1 ip sla 10 reachability\ntrack 2 interface GigabitEthernet0/0 line-protocol\n\
@@ -709,21 +686,18 @@ fn conditional_default_originate_junos_policy_chain_and_all_track_kinds() {
     let orig = ios_cfg(
         "orig",
         &[
-            ("Loopback0", "192.0.2.1 255.255.255.255", ""),
+            ("Loopback0", "192.0.2.1 255.255.255.255"),
             (
                 "GigabitEthernet0/0",
-                "198.51.100.1 255.255.255.252",
-                " no shutdown\n",
+                "198.51.100.1 255.255.255.252;no shutdown",
             ),
             (
                 "GigabitEthernet0/1",
-                "198.51.100.5 255.255.255.252",
-                " no shutdown\n",
+                "198.51.100.5 255.255.255.252;no shutdown",
             ),
             (
                 "GigabitEthernet0/2",
-                "198.51.100.9 255.255.255.252",
-                " no shutdown\n",
+                "198.51.100.9 255.255.255.252;no shutdown",
             ),
         ],
         "ip route 203.0.113.10 255.255.255.255 Null0\n\
@@ -764,13 +738,11 @@ fn conditional_default_originate_junos_policy_chain_and_all_track_kinds() {
         &[
             (
                 "GigabitEthernet0/0",
-                "198.51.100.1 255.255.255.252",
-                " no shutdown\n",
+                "198.51.100.1 255.255.255.252;no shutdown",
             ),
             (
                 "GigabitEthernet0/1",
-                "198.51.100.5 255.255.255.252",
-                " shutdown\n",
+                "198.51.100.5 255.255.255.252;shutdown",
             ),
         ],
         "track 1 interface GigabitEthernet0/0 line-protocol\ntrack 2 interface GigabitEthernet0/1 line-protocol\n\

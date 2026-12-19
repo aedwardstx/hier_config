@@ -8,20 +8,18 @@ use hier_config_core::Platform;
 use hier_config_dataplane::{
     BddArena, Dataplane, EBGP_ADMIN_DISTANCE, Flow, FlowDisposition, HeaderSpace,
     IBGP_ADMIN_DISTANCE, OSPF_ADMIN_DISTANCE, RibNextHop, RouteProtocol, StartLocation,
-    SymbolicReachabilityEngine,
 };
 use hier_config_ir::{
     BgpIpv6Neighbor, BgpIpv6UnicastConfig, BgpProcess, DEFAULT_VRF, NeutralConfig,
     NeutralDeviceConfig, NeutralInterface, Ospfv3InterfaceConfig, Ospfv3Process, RoutePolicyAction,
-    StaticRouteNextHop,
 };
-use hier_config_topology::{Layer1Topology, NetworkSnapshot, NodeInterface};
+use hier_config_topology::NetworkSnapshot;
 
 use crate::common::{
-    add_pl, assert_empty_residual, assert_neutral_roundtrip, assert_trace_hops, bgp_route,
-    dataplane_from_configs, dataplane_from_devices, from_model, hs_v6, insert_policy,
-    make_bgp_neighbor, model_with_ifaces, parse_device, rib_has, rib_routes, rp_stmt, static_route,
-    tcp_flow_ip, v4a, v6_addr, v6_pfx,
+    add_pl, assert_empty_residual, assert_neutral_roundtrip, assert_rib_proto_ad,
+    assert_trace_hops, bgp_route, dataplane_from_configs, dataplane_from_devices, from_model,
+    hs_v6, insert_policy, l1_dp, make_bgp_neighbor, model_with_ifaces, parse_device, rib_has,
+    rib_routes, rp_stmt, static_discard, sym_reach, tcp_flow_ip, v4a, v6_addr, v6_pfx,
 };
 
 fn make_v6_flow(src: &str, dst: &str) -> Flow {
@@ -50,9 +48,7 @@ fn assert_sym_v6_accepted(dp: &Dataplane, start: &StartLocation, src_cidr: &str,
     )
     .expect("dst bdd");
     let query = arena.and(src_bdd, dst_bdd).expect("query bdd");
-    let sym = SymbolicReachabilityEngine::new(dp)
-        .reachability(&mut arena, start, query)
-        .expect("symbolic IPv6 reachability should succeed");
+    let sym = sym_reach(dp, &mut arena, start, query);
     assert!(
         sym.dispositions().contains_key(&FlowDisposition::Accepted),
         "expected Accepted in symbolic IPv6 reachability, got {:?}",
@@ -61,17 +57,10 @@ fn assert_sym_v6_accepted(dp: &Dataplane, start: &StartLocation, src_cidr: &str,
     assert_eq!(sym.dispositions().len(), 1);
 }
 
-fn r1_r2_r3_l1() -> Layer1Topology {
-    Layer1Topology::new()
-        .with_bidirectional_edge(
-            NodeInterface::new("r1", "GigabitEthernet0/0"),
-            NodeInterface::new("r2", "GigabitEthernet0/0"),
-        )
-        .with_bidirectional_edge(
-            NodeInterface::new("r2", "GigabitEthernet0/1"),
-            NodeInterface::new("r3", "GigabitEthernet0/0"),
-        )
-}
+const R1_R2_R3_EDGES: &[(&str, &str, &str, &str)] = &[
+    ("r1", "GigabitEthernet0/0", "r2", "GigabitEthernet0/0"),
+    ("r2", "GigabitEthernet0/1", "r3", "GigabitEthernet0/0"),
+];
 
 /// `spec`: semicolon-separated `"<if>=<cidr>@<area>/<cost>[!]"`. `!` = passive.
 fn ospfv3_dev(host: &str, rid: Ipv4Addr, spec: &str) -> NeutralDeviceConfig {
@@ -143,20 +132,17 @@ fn multi_router_ospfv3_convergence_with_link_local_and_symbolic_parity() {
         "GigabitEthernet0/0=2001:db8:23::2/64@1/10; Loopback0=2001:db8:30::1/64@1/1!",
     );
 
-    let snap = NetworkSnapshot::new()
-        .with_layer1(r1_r2_r3_l1())
-        .with_device("r1", r1)
-        .with_device("r2", r2)
-        .with_device("r3", r3);
-
-    let dp = Dataplane::from_snapshot(&snap);
+    let dp = l1_dp([("r1", r1), ("r2", r2), ("r3", r3)], R1_R2_R3_EDGES);
     assert!(dp.report().converged, "OSPFv3 should converge");
 
     let routes = rib_routes(&dp, "r1", "2001:db8:30::/64");
     assert_eq!(routes.len(), 1);
-    assert_eq!(
-        (routes[0].protocol, routes[0].admin_distance),
-        (RouteProtocol::OspfInterArea, OSPF_ADMIN_DISTANCE)
+    assert_rib_proto_ad(
+        &dp,
+        "r1",
+        "2001:db8:30::/64",
+        RouteProtocol::OspfInterArea,
+        OSPF_ADMIN_DISTANCE,
     );
     assert_eq!(
         routes[0].next_hop,
@@ -189,11 +175,10 @@ fn ospfv3_redistribute_static_installs_ospf_e2() {
         "GigabitEthernet0/0=2001:db8:12::1/64@0/5",
     );
     r1.neutral.routing.ospfv3_processes[0].redistribute_static = true;
-    r1.neutral.routing.static_routes.push(static_route(
-        DEFAULT_VRF,
-        "2001:db8:99::/48",
-        StaticRouteNextHop::Discard,
-    ));
+    r1.neutral
+        .routing
+        .static_routes
+        .push(static_discard(DEFAULT_VRF, "2001:db8:99::/48"));
     let r2 = ospfv3_dev(
         "r2",
         v4a(2, 2, 2, 2),
@@ -202,10 +187,12 @@ fn ospfv3_redistribute_static_installs_ospf_e2() {
 
     let dp = dataplane_from_devices([("r1", r1), ("r2", r2)]);
     assert!(dp.report().converged);
-    let routes = rib_routes(&dp, "r2", "2001:db8:99::/48");
-    assert_eq!(
-        (routes[0].protocol, routes[0].admin_distance),
-        (RouteProtocol::OspfE2, OSPF_ADMIN_DISTANCE)
+    assert_rib_proto_ad(
+        &dp,
+        "r2",
+        "2001:db8:99::/48",
+        RouteProtocol::OspfE2,
+        OSPF_ADMIN_DISTANCE,
     );
 }
 
@@ -268,18 +255,24 @@ fn multi_as_mp_bgp_ipv6_ebgp_ibgp_policy_and_link_local_next_hop() {
         &[("2001:db8:23::1", 65002)],
     );
 
-    let snap = NetworkSnapshot::new()
-        .with_layer1(r1_r2_r3_l1())
-        .with_device("r1", from_model(r1_model))
-        .with_device("r2", from_model(r2_model))
-        .with_device("r3", from_model(r3_model));
-
-    let dp = Dataplane::from_snapshot(&snap);
+    let dp = l1_dp(
+        [
+            ("r1", from_model(r1_model)),
+            ("r2", from_model(r2_model)),
+            ("r3", from_model(r3_model)),
+        ],
+        R1_R2_R3_EDGES,
+    );
     assert!(dp.report().converged, "MP-BGP IPv6 should converge");
 
     let r2_route = &rib_routes(&dp, "r2", "2001:db8:100::/48")[0];
-    assert_eq!(r2_route.protocol, RouteProtocol::Ebgp);
-    assert_eq!(r2_route.admin_distance, EBGP_ADMIN_DISTANCE);
+    assert_rib_proto_ad(
+        &dp,
+        "r2",
+        "2001:db8:100::/48",
+        RouteProtocol::Ebgp,
+        EBGP_ADMIN_DISTANCE,
+    );
     assert_eq!(
         r2_route.next_hop,
         RibNextHop::InterfaceAndIp {
@@ -298,10 +291,12 @@ fn multi_as_mp_bgp_ipv6_ebgp_ibgp_policy_and_link_local_next_hop() {
         (250, &[65001][..])
     );
 
-    let r3_route = &rib_routes(&dp, "r3", "2001:db8:100::/48")[0];
-    assert_eq!(
-        (r3_route.protocol, r3_route.admin_distance),
-        (RouteProtocol::Ibgp, IBGP_ADMIN_DISTANCE)
+    assert_rib_proto_ad(
+        &dp,
+        "r3",
+        "2001:db8:100::/48",
+        RouteProtocol::Ibgp,
+        IBGP_ADMIN_DISTANCE,
     );
     let r3_bgp = bgp_route(&dp, "r3", "2001:db8:100::/48");
     assert_eq!(

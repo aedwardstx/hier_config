@@ -11,7 +11,7 @@
 mod common;
 
 use common::{
-    add_v4, dp_from_ios, dp_from_models, flow, host_v4, hs_v4, iface_v4, ip_pfx, ipv4_line,
+    add_v4, dp_from_ios, dp_from_models, flow, host_v4, hs_v4, iface_v4, ip_pfx as pfx, ipv4_line,
     named_config, nat_rule, parse_device, parse_ios, snap_from_models, snapshot_from_ios,
     static_route_discard, static_route_ip, static_route_next_vrf, static_route_v4, svec,
     tcp_syn_flow, v4, v4_str, v6_str,
@@ -121,8 +121,8 @@ fn ip6(s: &str) -> Ipv6Addr {
     s.parse().expect("valid IPv6")
 }
 
-fn pfx(s: &str) -> IpPrefix {
-    s.parse().expect("valid IpPrefix")
+fn hs_v6_str(addr: &str, len: u8) -> HsIpv6Prefix {
+    HsIpv6Prefix::new(ip6(addr), len).expect("valid hs IPv6 prefix")
 }
 
 const fn v4_ip(a: u8, b: u8, c: u8, d: u8) -> IpAddr {
@@ -138,10 +138,93 @@ fn default_bgp_mut(dev: &mut NeutralDeviceConfig) -> &mut hier_config_ir::BgpPro
         .expect("default bgp process")
 }
 
+fn bgp_neighbor(peer: &str, remote_as: u32) -> hier_config_ir::BgpNeighbor {
+    let mut n = hier_config_ir::BgpNeighbor::new(ip(peer));
+    n.remote_as = Some(remote_as);
+    n
+}
+
+fn sample_bgp_path_attrs(
+    local_pref: u32,
+    med: u32,
+    is_ebgp: bool,
+    as_path: &[u32],
+) -> BgpPathAttrs {
+    BgpPathAttrs {
+        weight: 0,
+        local_pref,
+        med,
+        origin: BgpOrigin::Igp,
+        is_ebgp,
+        locally_originated: false,
+        tag: None,
+        as_path: Box::from(as_path),
+        confed_as_path: Box::from([]),
+        communities: Box::from([]),
+        ext_communities: Box::from([]),
+        aggregator: None,
+        color: None,
+        color2: None,
+    }
+}
+
+fn acl_line(seq: u32, name: &str, action: AclAction, proto: IpProtocol) -> hier_config_ir::AclLine {
+    hier_config_ir::AclLine {
+        name: Some(name.into()),
+        sequence: Some(seq),
+        ..ipv4_line(action, proto)
+    }
+}
+
+fn ipv4_acl(name: &str, lines: Vec<hier_config_ir::AclLine>) -> hier_config_ir::IpAccessList {
+    hier_config_ir::IpAccessList {
+        name: name.into(),
+        lines,
+    }
+}
+
 fn assert_non_empty_display<T: std::fmt::Display>(vals: impl IntoIterator<Item = T>) {
     for v in vals {
-        assert!(!v.to_string().is_empty());
+        assert_ne!(v.to_string(), "");
     }
+}
+
+macro_rules! touch_methods {
+    ($obj:expr => $($m:ident($($arg:expr),*)),* $(,)?) => {
+        $(let _ = $obj.$m($($arg),*);)*
+    };
+}
+
+macro_rules! assert_eqs {
+    ($($lhs:expr => $rhs:expr),+ $(,)?) => {
+        $(assert_eq!($lhs, $rhs);)+
+    };
+}
+
+fn col(name: &str, ty: AnswerColumnType) -> AnswerColumn {
+    AnswerColumn::new(name, ty)
+}
+
+fn loc(node: &str) -> StartLocation {
+    StartLocation::node_vrf(node, "default")
+}
+
+fn mr_sw(prefix: &str) -> MatchRule {
+    MatchRule::startswith(prefix)
+}
+
+fn drv(p: Platform) -> Driver {
+    Driver::for_platform(p)
+}
+
+fn hc_v4() -> HeaderConstraint {
+    HeaderConstraint::ipv4()
+}
+
+fn add_acl_iface(cfg: &mut NeutralConfig, ifn: &str, cidr: &str, acl_name: &str) {
+    let mut iface = iface_v4(ifn, cidr);
+    iface.security_mut().ingress_ipv4_acl = Some(acl_name.into());
+    cfg.interfaces.insert(ifn.into(), iface);
 }
 
 macro_rules! assert_display_eq_as_str {
@@ -152,63 +235,95 @@ macro_rules! assert_display_eq_as_str {
     };
 }
 
-fn minimal_snapshot_and_dataplane() -> (NetworkSnapshot, Dataplane) {
-    let ios_cfg = "hostname r1\ninterface GigabitEthernet0/0\n  ip address 10.0.12.1 255.255.255.252\ninterface Loopback0\n  ip address 10.1.1.1 255.255.255.255\n";
-    let tree = config_from_text(Platform::CiscoIos, ios_cfg).expect("parse ios");
-    let dev = lower_tree(&tree).expect("lower ios");
-    let snap = NetworkSnapshot::new().with_device("r1", dev);
-    let dp = Dataplane::from_snapshot(&snap);
-    (snap, dp)
+macro_rules! assert_trace_has {
+    ($traces:expr, $disp:expr $(, $($arg:tt)+)?) => {
+        assert!(
+            ($traces).iter().any(|t| t.disposition == $disp)
+            $(, $($arg)+)?
+        );
+    };
 }
 
-#[allow(clippy::cognitive_complexity)]
-#[allow(clippy::too_many_lines, clippy::cognitive_complexity)]
+fn append_ios_static_routes(cfg: &mut String, count: usize, nh: &str) {
+    use std::fmt::Write as _;
+    for i in 0..count {
+        let _ = writeln!(
+            cfg,
+            "ip route 172.{}.{}.0 255.255.255.0 {nh}",
+            16 + (i / 256) % 256,
+            i % 256
+        );
+    }
+}
+
+fn exercise_answer_table_lifecycle(
+    tbl: AnswerTable,
+    trunc_to: usize,
+    json_needle: Option<&str>,
+) -> AnswerRow {
+    let len = tbl.len();
+    let first_row = tbl.row_at(0).expect("row 0");
+    assert!(tbl.row_at(len / 2).is_some());
+    assert!(tbl.row_at(len - 1).is_some());
+    assert!(tbl.row_at(len + 10).is_none());
+
+    let iterated: Vec<AnswerRow> = tbl
+        .iter()
+        .take(5)
+        .map(std::borrow::Cow::into_owned)
+        .collect();
+    assert_eq!(iterated.len(), len.min(5));
+    assert_eq!(iterated[0], first_row);
+
+    assert_eq!(tbl, tbl.clone());
+    let mut sorted = tbl.clone();
+    sorted.sort_rows();
+    assert_eq!(sorted.len(), len);
+
+    let mut trunc = tbl;
+    trunc.truncate_rows(trunc_to);
+    assert_eq!(trunc.len(), trunc_to);
+    let json = trunc.to_json().expect("serialize table");
+    if let Some(needle) = json_needle {
+        assert!(json.contains(needle));
+    }
+    let _ = trunc.to_json_value().expect("to_json_value");
+
+    let row_table = AnswerTable::new(trunc.question(), trunc.columns().to_vec())
+        .with_rows(trunc.iter().map(std::borrow::Cow::into_owned).collect());
+    assert_eq!(trunc, row_table);
+    assert_eq!(row_table, trunc);
+
+    let mut pushed = trunc;
+    pushed.push_row(first_row.clone());
+    assert_eq!(pushed.len(), trunc_to + 1);
+    pushed.sort_rows();
+    assert_eq!(pushed.rows().len(), trunc_to + 1);
+    assert_eq!((&pushed).into_iter().count(), trunc_to + 1);
+    first_row
+}
+
+fn minimal_snapshot_and_dataplane() -> (NetworkSnapshot, Dataplane) {
+    dp_from_ios(&[(
+        "r1",
+        "hostname r1\ninterface GigabitEthernet0/0\n  ip address 10.0.12.1 255.255.255.252\ninterface Loopback0\n  ip address 10.1.1.1 255.255.255.255\n",
+    )])
+}
+
 fn run_answer_and_questions_invariants_check(
     scenario_name: &str,
     snapshot: &NetworkSnapshot,
     dataplane: &Dataplane,
-    p: &serde_json::Value,
+    route_count: usize,
 ) {
     use std::fmt::Write as _;
-    // 1. Build a bulk-route snapshot (> 2,048 rows) to exercise RoutesQuestion's
-    //    lazy segmented columnar path (PackedRoutesSegmentProvider, fmt_pfx_stack,
-    //    decode_nh, cmp_tie) and AnswerTable's LazySegmentedColumnar & Columnar storage.
-    let route_count = p
-        .get("bulk_routes")
-        .and_then(serde_json::Value::as_u64)
-        .and_then(|n| usize::try_from(n).ok())
-        .unwrap_or(2_150);
-
-    let mut cfg = String::from(concat!(
-        "hostname bulk-rtr\n",
-        "vrf definition cust-a\n",
-        " address-family ipv4\n",
-        " exit-address-family\n",
-        "!\n",
-        "interface GigabitEthernet0/0\n",
-        " ip address 10.250.0.1 255.255.255.0\n",
-        " ipv6 address 2001:db8:fa::1/64\n",
-        " no shutdown\n",
-        "!\n",
-        "interface GigabitEthernet0/1\n",
-        " vrf forwarding cust-a\n",
-        " ip address 10.251.0.1 255.255.255.0\n",
-        " no shutdown\n",
-        "!\n",
-    ));
-    // Add IPv4 static routes across default + cust-a VRFs, including ECMP ties,
-    // discard (Null0), interface+ip, interface-only, and IPv6 routes.
-    let v4_default = route_count.saturating_sub(150);
-    for i in 0..v4_default {
-        let a = (i / 256) % 256;
-        let b = i % 256;
-        let _ = writeln!(
-            cfg,
-            "ip route 172.{}.{b}.0 255.255.255.0 10.250.0.2",
-            16 + a
-        );
-    }
-    // ECMP tie-breakers (same prefix, different next-hops / metrics / tags / ADs)
+    // 1. Bulk-route snapshot (> 2,048 rows) for LazySegmentedColumnar & Columnar storage.
+    let mut cfg = String::from(
+        "hostname bulk-rtr\nvrf definition cust-a\n address-family ipv4\n exit-address-family\n!\n\
+         interface GigabitEthernet0/0\n ip address 10.250.0.1 255.255.255.0\n ipv6 address 2001:db8:fa::1/64\n no shutdown\n!\n\
+         interface GigabitEthernet0/1\n vrf forwarding cust-a\n ip address 10.251.0.1 255.255.255.0\n no shutdown\n!\n",
+    );
+    append_ios_static_routes(&mut cfg, route_count.saturating_sub(150), "10.250.0.2");
     cfg.push_str(
         "ip route 198.18.0.0 255.255.255.0 10.250.0.2 10\n\
          ip route 198.18.0.0 255.255.255.0 10.250.0.3 10\n\
@@ -234,114 +349,69 @@ fn run_answer_and_questions_invariants_check(
         lazy_table.len()
     );
     assert!(!lazy_table.is_empty());
+    for (idx, col_name) in [
+        (0, "network"),
+        (lazy_table.len() / 2, "node"),
+        (lazy_table.len() - 1, "vrf"),
+    ] {
+        assert!(
+            lazy_table
+                .row_at(idx)
+                .expect("lazy row")
+                .get(col_name)
+                .is_some()
+        );
+    }
     assert_eq!(lazy_table.question(), "routes");
     assert_ne!(lazy_table.columns().len(), 0);
+    let _ = exercise_answer_table_lifecycle(lazy_table, 25, Some("\"routes\""));
 
-    // Exercise LazySegmentedColumnar row_at, iter, clone, serialize, eq, sort, truncate, push_row.
-    let first_row = lazy_table.row_at(0).expect("lazy row 0");
-    let mid_row = lazy_table
-        .row_at(lazy_table.len() / 2)
-        .expect("lazy mid row");
-    let last_row = lazy_table
-        .row_at(lazy_table.len() - 1)
-        .expect("lazy last row");
-    assert!(lazy_table.row_at(lazy_table.len() + 10).is_none());
-    assert!(first_row.get("network").is_some());
-    assert!(mid_row.get("node").is_some());
-    assert!(last_row.get("vrf").is_some());
-
-    let iterated: Vec<AnswerRow> = lazy_table
-        .iter()
-        .take(5)
-        .map(std::borrow::Cow::into_owned)
-        .collect();
-    assert_eq!(iterated.len(), 5);
-    assert_eq!(iterated[0], first_row);
-
-    let lazy_clone = lazy_table.clone();
-    assert_eq!(lazy_table, lazy_clone);
-
-    let mut lazy_sorted = lazy_table.clone();
-    lazy_sorted.sort_rows();
-    assert_eq!(lazy_sorted.len(), lazy_table.len());
-
-    let mut lazy_trunc = lazy_table;
-    lazy_trunc.truncate_rows(25);
-    assert_eq!(lazy_trunc.len(), 25);
-    let lazy_trunc_json = lazy_trunc.to_json().expect("serialize lazy truncated");
-    assert!(lazy_trunc_json.contains("\"routes\""));
-    let _lazy_trunc_val = lazy_trunc.to_json_value().expect("to_json_value");
-
-    // Materialize into Row-based table and compare cross-storage equality.
-    let materialized_rows: Vec<AnswerRow> = lazy_trunc
-        .iter()
-        .map(std::borrow::Cow::into_owned)
-        .collect();
-    let row_table =
-        AnswerTable::new("routes", lazy_trunc.columns().to_vec()).with_rows(materialized_rows);
-    assert_eq!(lazy_trunc, row_table);
-    assert_eq!(row_table, lazy_trunc);
-
-    // Push a row onto a lazy table (forces materialization) and sort.
-    let mut lazy_pushed = lazy_trunc.clone();
-    lazy_pushed.push_row(first_row.clone());
-    assert_eq!(lazy_pushed.len(), 26);
-    lazy_pushed.sort_rows();
-    assert_eq!(lazy_pushed.rows().len(), 26);
-
-    // Exercise Columnar storage (<= 2048 rows) with limit, prefix, sort, truncate, push_row, eq, into_iter.
-    let limited_zero = RoutesQuestion::new().with_limit(0).execute(&bulk_dp);
-    assert!(limited_zero.is_empty());
-
+    // Columnar storage (<= 2048 rows) with limit & prefix filters.
+    assert!(
+        RoutesQuestion::new()
+            .with_limit(0)
+            .execute(&bulk_dp)
+            .is_empty()
+    );
     let limited_small = RoutesQuestion::new().with_limit(12).execute(&bulk_dp);
     assert_eq!(limited_small.len(), 12);
-    let mut col_copy = limited_small.clone();
-    assert_eq!(col_copy, limited_small);
-    col_copy.sort_rows();
-    col_copy.truncate_rows(6);
-    assert_eq!(col_copy.len(), 6);
-    assert!(col_copy.row_at(0).is_some());
-    assert!(col_copy.row_at(99).is_none());
-    let col_json = col_copy.to_json().expect("serialize columnar");
-    assert!(col_json.contains("\"routes\""));
-    let col_as_rows = AnswerTable::new("routes", col_copy.columns().to_vec())
-        .with_rows(col_copy.iter().map(std::borrow::Cow::into_owned).collect());
-    assert_eq!(col_copy, col_as_rows);
-    assert_eq!(col_as_rows, col_copy);
-    col_copy.push_row(first_row);
-    assert_eq!(col_copy.len(), 7);
-    assert_eq!((&col_copy).into_iter().count(), 7);
+    let _ = exercise_answer_table_lifecycle(limited_small, 6, Some("\"routes\""));
 
-    let pfx_found: IpPrefix = "198.18.0.0/24".parse().expect("valid prefix");
-    let found_tbl = RoutesQuestion::new()
-        .with_prefix(pfx_found)
-        .execute(&bulk_dp);
-    assert!(!found_tbl.is_empty());
-    let pfx_missing: IpPrefix = "203.0.113.0/24".parse().expect("valid missing prefix");
-    let missing_tbl = RoutesQuestion::new()
-        .with_prefix(pfx_missing)
-        .execute(&bulk_dp);
-    assert!(missing_tbl.is_empty());
+    assert!(
+        !RoutesQuestion::new()
+            .with_prefix(pfx("198.18.0.0/24"))
+            .execute(&bulk_dp)
+            .is_empty()
+    );
+    assert!(
+        RoutesQuestion::new()
+            .with_prefix(pfx("203.0.113.0/24"))
+            .execute(&bulk_dp)
+            .is_empty()
+    );
 
     // 2. AnswerRow & AnswerValue ordering/equality/mutation across all variants.
     let mut r_default = AnswerRow::default();
     assert!(r_default.is_empty());
-    r_default.insert("b", AnswerValue::from(true));
-    r_default.insert("a", AnswerValue::from(-5_i64));
-    r_default.insert("c", AnswerValue::from(10_u64));
-    r_default.insert("e", AnswerValue::from("hello"));
-    r_default.insert("f", AnswerValue::Null);
-    r_default.insert("g", AnswerValue::from(vec![AnswerValue::from(1_u8)]));
-    let mut m = BTreeMap::new();
-    m.insert("k".to_string(), AnswerValue::from("v"));
-    r_default.insert("h", AnswerValue::from(m));
-    assert_eq!(r_default.len(), 7);
-    assert_eq!(r_default.values().count(), 7);
+    for (k, v) in [
+        ("b", AnswerValue::from(true)),
+        ("a", AnswerValue::from(-5_i64)),
+        ("c", AnswerValue::from(10_u64)),
+        ("e", AnswerValue::from("hello")),
+        ("f", AnswerValue::Null),
+        ("g", AnswerValue::from(vec![AnswerValue::from(1_u8)])),
+        (
+            "h",
+            AnswerValue::from(BTreeMap::from([("k".to_string(), AnswerValue::from("v"))])),
+        ),
+    ] {
+        r_default.insert(k, v);
+    }
+    assert_eqs!(r_default.len() => 7, r_default.values().count() => 7);
     let mut r_other = r_default.clone();
     r_other.insert("e", AnswerValue::from("world"));
     assert_ne!(r_default, r_other);
-    assert!(r_default < r_other);
-    assert!(r_default.partial_cmp(&r_other).is_some());
+    assert!(r_default < r_other && r_default.partial_cmp(&r_other).is_some());
     let _ = serde_json::to_value(&r_default).expect("serialize AnswerRow");
 
     let vals = [
@@ -357,17 +427,15 @@ fn run_answer_and_questions_invariants_check(
     ];
     for a in &vals {
         for b in &vals {
-            let _ = a.cmp(b);
-            let _ = a == b;
+            let _ = (a.cmp(b), a == b);
         }
     }
 
-    // 3. HeaderConstraint FDD encoding (IPv4 + IPv6 + ICMP + TCP flags + dual-stack)
-    //    and QuestionError Display/source via max_bdd_nodes(1).
+    // 3. HeaderConstraint FDD/BDD encoding (IPv4 + IPv6 + dual-stack) and QuestionError Display/source.
     let mut fdd_arena = FddArena::new();
-    let hc_v4 = HeaderConstraint::ipv4()
-        .with_src_ipv4(HsIpv4Prefix::new(Ipv4Addr::new(10, 0, 0, 0), 24).expect("v4"))
-        .with_dst_ipv4(HsIpv4Prefix::new(Ipv4Addr::new(10, 1, 0, 0), 24).expect("v4"))
+    let hc_v4_full = hc_v4()
+        .with_src_ipv4(hs_v4(10, 0, 0, 0, 24))
+        .with_dst_ipv4(hs_v4(10, 1, 0, 0, 24))
         .with_ip_protocol(6)
         .with_src_port(HsPortRange::single(12345))
         .with_dst_port(HsPortRange::single(443))
@@ -377,30 +445,27 @@ fn run_answer_and_questions_invariants_check(
             TcpFlags::SYN | TcpFlags::ACK,
             TcpFlags::SYN,
         ));
-    assert!(hc_v4.encode_ipv4_fdd(&mut fdd_arena).is_some());
-    assert!(hc_v4.encode_ipv6_fdd(&mut fdd_arena).is_none());
-
     let hc_v6 = HeaderConstraint::ipv6()
-        .with_src_ipv6(HsIpv6Prefix::new("2001:db8:1::".parse().expect("v6"), 64).expect("v6 pfx"))
-        .with_dst_ipv6(HsIpv6Prefix::new("2001:db8:2::".parse().expect("v6"), 64).expect("v6 pfx"))
+        .with_src_ipv6(hs_v6_str("2001:db8:1::", 64))
+        .with_dst_ipv6(hs_v6_str("2001:db8:2::", 64))
         .with_ip_protocol(58)
         .with_icmp_type(128)
         .with_icmp_code(0)
         .with_tcp_flags(TcpFlagsMatch::new(TcpFlags::SYN, TcpFlags::SYN));
-    assert!(hc_v6.encode_ipv6_fdd(&mut fdd_arena).is_some());
-    assert!(hc_v6.encode_ipv4_fdd(&mut fdd_arena).is_none());
-
     let hc_any = HeaderConstraint::any();
-    assert!(hc_any.encode_ipv4_fdd(&mut fdd_arena).is_some());
-    assert!(hc_any.encode_ipv6_fdd(&mut fdd_arena).is_some());
     let mut bdd_arena = BddArena::new();
-    let _ = hc_v4.encode(&mut bdd_arena).expect("encode v4 bdd");
-    let _ = hc_v6.encode(&mut bdd_arena).expect("encode v6 bdd");
-    let _ = hc_any.encode(&mut bdd_arena).expect("encode any bdd");
+    for (hc, exp_v4, exp_v6) in [
+        (&hc_v4_full, true, false),
+        (&hc_v6, false, true),
+        (&hc_any, true, true),
+    ] {
+        assert_eq!(hc.encode_ipv4_fdd(&mut fdd_arena).is_some(), exp_v4);
+        assert_eq!(hc.encode_ipv6_fdd(&mut fdd_arena).is_some(), exp_v6);
+        let _ = hc.encode(&mut bdd_arena).expect("encode bdd");
+    }
 
-    // Trigger QuestionError::Bdd / QuestionError::Symbolic Display + std::error::Error::source.
     if let Err(err) = ReachabilityQuestion::new()
-        .with_headers(hc_v4)
+        .with_headers(hc_v4_full)
         .with_max_bdd_nodes(1)
         .execute(dataplane)
     {
@@ -408,10 +473,9 @@ fn run_answer_and_questions_invariants_check(
         assert!(std::error::Error::source(&err).is_some());
     }
 
-    // 4. DifferentialReachabilityQuestion builders + execute_snapshots,
-    //    BidirectionalTracerouteQuestion::with_max_hops, EdgesQuestion execute_with_topology/execute_topology.
-    let _diff_snaps = DifferentialReachabilityQuestion::new()
-        .with_headers(HeaderConstraint::ipv4())
+    // 4. DifferentialReachabilityQuestion, BidirectionalTracerouteQuestion, EdgesQuestion.
+    let _ = DifferentialReachabilityQuestion::new()
+        .with_headers(hc_v4())
         .with_target_dispositions(vec![FlowDisposition::Accepted, FlowDisposition::DeniedIn])
         .with_max_hops(16)
         .with_max_bdd_nodes(200_000)
@@ -420,13 +484,8 @@ fn run_answer_and_questions_invariants_check(
 
     if let Some((first_node, _)) = snapshot.devices().iter().next() {
         let _ = BidirectionalTracerouteQuestion::new(
-            StartLocation::node_vrf(first_node, "default"),
-            tcp_syn_flow(
-                Ipv4Addr::new(10, 0, 0, 1),
-                Ipv4Addr::new(10, 0, 0, 2),
-                40000,
-                443,
-            ),
+            loc(first_node),
+            tcp_syn_flow(ip4("10.0.0.1"), ip4("10.0.0.2"), 40000, 443),
         )
         .with_max_hops(12)
         .execute(dataplane);
@@ -446,22 +505,12 @@ fn run_answer_and_questions_invariants_check(
         .execute_dataplane(dataplane);
 }
 
-#[allow(clippy::too_many_lines, clippy::cognitive_complexity)]
 fn run_questions_deep_surface_invariants_check(
     scenario_name: &str,
     snapshot: &NetworkSnapshot,
     dataplane: &Dataplane,
-    _p: &serde_json::Value,
 ) {
-    use std::fmt::Write as _;
-
-    // ------------------------------------------------------------------
-    // A. Bulk 2-router topology (>= 4,096 FIB entries) to exercise
-    //    prune_loop_free_ipv4_intervals parallel Phase 1/2/3,
-    //    collect_shared_group_chunk, sweep_bucket_events,
-    //    collect_suspect_ipv6_prefixes, PackedRoutesSegmentProvider::fmt,
-    //    cmp_tie, decode_nh, and Columnar-backed AnswerRow mutations/Ord.
-    // ------------------------------------------------------------------
+    // A. Bulk 2-router topology (>= 4,096 FIB entries)
     let mut r1_cfg = String::from(
         "hostname bulk-r1\nvrf definition cust-a\n address-family ipv4\n exit-address-family\n!\n\
          interface Loopback0\n ip address 10.99.255.1 255.255.255.255\n ipv6 address 2001:db8:ff::1/128\n!\n\
@@ -472,43 +521,31 @@ fn run_questions_deep_surface_invariants_check(
          ip route 10.0.0.0 255.255.255.0 GigabitEthernet0/0 10.99.0.2\nip route 10.0.0.0 255.255.255.0 GigabitEthernet0/0\n\
          ip route 10.0.0.0 255.255.255.0 Null0\nipv6 route 2001:db8:dead::/48 2001:db8:99::2\nipv6 route 2001:db8:beef::/48 Null0\n",
     );
-    for i in 0..4_200usize {
-        let _ = writeln!(
-            r1_cfg,
-            "ip route 172.{}.{}.0 255.255.255.0 10.99.0.2",
-            16 + (i / 256) % 256,
-            i % 256
-        );
-    }
+    append_ios_static_routes(&mut r1_cfg, 4_200, "10.99.0.2");
     let r2_cfg = "hostname bulk-r2\ninterface Loopback0\n ip address 10.99.255.2 255.255.255.255\n ipv6 address 2001:db8:ff::2/128\n!\n\
                   interface GigabitEthernet0/0\n ip address 10.99.0.2 255.255.255.252\n ipv6 address 2001:db8:99::2/64\n no shutdown\n!\n\
                   ip route 198.51.100.0 255.255.255.0 10.99.0.1\nipv6 route 2001:db8:dead::/48 2001:db8:99::1\n";
-    let (bulk_snap, bulk_dp) = dp_from_ios(&[("bulk-r1", &r1_cfg), ("bulk-r2", r2_cfg)]);
-    let _ = &bulk_snap;
+    let (_, bulk_dp) = dp_from_ios(&[("bulk-r1", &r1_cfg), ("bulk-r2", r2_cfg)]);
 
-    let loops_tbl = DetectLoopsQuestion::new()
-        .execute(&bulk_dp)
-        .expect("detect loops on bulk 4200-route topology");
-    assert!(
-        !loops_tbl.is_empty(),
+    assert_ne!(
+        DetectLoopsQuestion::new()
+            .execute(&bulk_dp)
+            .expect("detect loops on bulk 4200-route topology")
+            .len(),
+        0,
         "scenario '{scenario_name}': expected forwarding loop on 198.51.100.0/24"
     );
     let _ = DetectLoopsQuestion::new()
-        .with_start_location(StartLocation::node_vrf("bulk-r1", "default"))
-        .with_headers(HeaderConstraint::ipv4())
+        .with_start_location(loc("bulk-r1"))
+        .with_headers(hc_v4())
         .with_max_hops(8)
         .with_max_bdd_nodes(200_000)
         .execute(&bulk_dp)
         .expect("scoped detect loops");
 
-    // Exercise RoutesQuestion lazy segmented table Debug, full materialization,
-    // cache hits, truncate edge cases, cross-storage PartialEq, and Columnar AnswerRow ops.
     let lazy_routes = RoutesQuestion::new().execute(&bulk_dp);
-    assert!(lazy_routes.len() > 4_096);
-    assert!(!format!("{lazy_routes:?}").is_empty());
+    assert!(lazy_routes.len() > 4_096 && !format!("{lazy_routes:?}").is_empty());
     let first_col_row = lazy_routes.row_at(0).expect("row 0");
-    let _ = first_col_row.cmp(&lazy_routes.row_at(1).expect("row 1"));
-    let _ = first_col_row.cmp(&lazy_routes.row_at(2_500).expect("row 2500"));
     let mut mutated_col_row = first_col_row.clone();
     mutated_col_row.insert("node", AnswerValue::from("mutated-node"));
     mutated_col_row.insert("extra_col", AnswerValue::from(42_u64));
@@ -516,22 +553,27 @@ fn run_questions_deep_surface_invariants_check(
         mutated_col_row.get("extra_col"),
         Some(&AnswerValue::UInt(42))
     );
-    let _ = (
-        first_col_row.cmp(&mutated_col_row),
-        mutated_col_row.cmp(&first_col_row),
-    );
-    // Multi-chunk LazySegmentedColumnar sort, serialize, iter, and cross-chunk truncate
+    for other in [
+        lazy_routes.row_at(1).expect("row 1"),
+        lazy_routes.row_at(2_500).expect("row 2500"),
+        mutated_col_row.clone(),
+    ] {
+        let _ = first_col_row.cmp(&other);
+    }
+    let _ = mutated_col_row.cmp(&first_col_row);
+
     let mut lazy_multi_sort = lazy_routes.clone();
     lazy_multi_sort.sort_rows();
     assert_eq!(lazy_multi_sort.iter().count(), lazy_routes.len());
     let mut lazy_multi_trunc = lazy_routes.clone();
     lazy_multi_trunc.truncate_rows(2_100);
-    assert_eq!(lazy_multi_trunc.len(), 2_100);
+    assert_eqs! {
+        lazy_multi_trunc.len() => 2_100,
+        lazy_routes.rows().len() => lazy_routes.len(),
+        lazy_routes.rows().len() => lazy_routes.len(),
+    }
     let _ = lazy_multi_trunc.to_json().expect("lazy multi json");
-    // Materialize all chunks + second call hits cached materialized rows
-    assert_eq!(lazy_routes.rows().len(), lazy_routes.len());
-    assert_eq!(lazy_routes.rows().len(), lazy_routes.len());
-    // Protocol-filtered lazy table exercises fallback select_nth_unstable_by + cmp_tie + decode_nh
+
     let static_lazy = RoutesQuestion::new()
         .with_protocols(vec![RouteProtocol::Static])
         .execute(&bulk_dp);
@@ -543,21 +585,17 @@ fn run_questions_deep_surface_invariants_check(
     for target in ["10.0.0.0/24", "198.51.100.0/24"] {
         let _ = PrefixTracerQuestion::new(pfx(target)).execute(&bulk_dp);
     }
-    let mut trunc_zero = lazy_routes.clone();
+    let (mut trunc_zero, mut trunc_noop) = (lazy_routes.clone(), lazy_routes.clone());
     trunc_zero.truncate_rows(0);
-    assert!(trunc_zero.is_empty());
-    let mut trunc_noop = lazy_routes.clone();
     trunc_noop.truncate_rows(lazy_routes.len() + 100);
-    assert_eq!(trunc_noop.len(), lazy_routes.len());
+    assert!(trunc_zero.is_empty() && trunc_noop.len() == lazy_routes.len());
     assert_ne!(
         lazy_routes,
         AnswerTable::new("other_question", lazy_routes.columns().to_vec())
     );
     assert_ne!(lazy_routes, trunc_zero);
 
-    // ------------------------------------------------------------------
-    // B. 4-router diamond ECMP topology (symmetric + asymmetric + IPv6)
-    // ------------------------------------------------------------------
+    // B. 4-router diamond ECMP topology
     let mk_mid = |idx: u8, in_oct: u8, out_oct: u8, acl: &str, in_acl: &str| {
         format!(
             "hostname ecmp-r{idx}\n{acl}interface GigabitEthernet0/0\n ip address 10.{in_oct}.0.2 255.255.255.252\n{in_acl} ipv6 address 2001:db8:{in_oct}::2/64\n no shutdown\n!\n\
@@ -594,32 +632,31 @@ fn run_questions_deep_surface_invariants_check(
         ("ecmp-r4", d_r4),
     ]);
 
-    assert!(
-        !MultipathConsistencyQuestion::new()
+    let ecmp_r1_loc = loc("ecmp-r1");
+    assert_ne!(
+        MultipathConsistencyQuestion::new()
             .execute(&ecmp_dp)
-            .expect("multipath consistency")
-            .is_empty()
+            .expect("multipath")
+            .len(),
+        0
     );
     let _ = MultipathConsistencyQuestion::new()
-        .with_start_location(StartLocation::node_vrf("ecmp-r1", "default"))
-        .with_headers(HeaderConstraint::ipv4())
+        .with_start_location(ecmp_r1_loc.clone())
+        .with_headers(hc_v4())
         .with_max_hops(16)
         .with_max_bdd_nodes(200_000)
         .execute(&ecmp_dp)
         .expect("scoped multipath");
     let _ = LoopbackMultipathConsistencyQuestion::new()
         .execute(&ecmp_dp)
-        .expect("loopback multipath");
+        .expect("loopback mp");
     let _ = SubnetMultipathConsistencyQuestion::new()
         .execute(&ecmp_dp)
-        .expect("subnet multipath");
-
-    // BidirectionalReachabilityQuestion + BidirectionalTracerouteQuestion
-    let ecmp_r1_loc = StartLocation::node_vrf("ecmp-r1", "default");
+        .expect("subnet mp");
     let _ = BidirectionalReachabilityQuestion::new()
         .with_start_location(ecmp_r1_loc.clone())
         .with_headers(
-            HeaderConstraint::ipv4()
+            hc_v4()
                 .with_src_ipv4(hs_v4(10, 1, 1, 1, 32))
                 .with_dst_ipv4(hs_v4(10, 4, 4, 4, 32)),
         )
@@ -630,13 +667,14 @@ fn run_questions_deep_surface_invariants_check(
         .expect("bidirectional reachability");
 
     let fwd_ok = tcp_syn_flow(ip4("10.1.1.1"), ip4("10.4.4.4"), 50000, 443);
-    assert!(
-        !BidirectionalTracerouteQuestion::new(ecmp_r1_loc.clone(), fwd_ok)
+    assert_ne!(
+        BidirectionalTracerouteQuestion::new(ecmp_r1_loc.clone(), fwd_ok)
             .execute(&ecmp_dp)
-            .is_empty()
+            .len(),
+        0
     );
     let _ = BidirectionalTracerouteQuestion::new(
-        ecmp_r1_loc,
+        ecmp_r1_loc.clone(),
         Flow {
             dst_ip: v4_ip(198, 51, 100, 99),
             ..fwd_ok
@@ -644,12 +682,7 @@ fn run_questions_deep_surface_invariants_check(
     )
     .execute(&ecmp_dp);
 
-    // ------------------------------------------------------------------
-    // C. SearchFiltersQuestion (IPv4 + IPv6 BDD fallback paths),
-    //    CompareFiltersQuestion (same-snapshot errors + differential),
-    //    FindMatchingFilterLinesQuestion builders, FilterTableQuestion,
-    //    ReachabilityQuestion::execute_with_epistemic (factored + parallel).
-    // ------------------------------------------------------------------
+    // C. SearchFilters, CompareFilters, FindMatchingFilterLines, TablePredicate, FilterTable, Reachability epistemic
     let acl_hdr = "hostname fw-a\ninterface GigabitEthernet0/0\n ip address 10.0.0.1 255.255.255.0\n ipv6 address 2001:db8:1::1/64\n ip access-group EDGE-V4 in\n";
     let acl_cfg_a = format!(
         "{acl_hdr} ipv6 traffic-filter EDGE-V6 in\n no shutdown\n!\n\
@@ -664,13 +697,8 @@ fn run_questions_deep_surface_invariants_check(
     let snap_acl_a = snapshot_from_ios(&[("fw-a", &acl_cfg_a)]);
     let snap_acl_b = snapshot_from_ios(&[("fw-a", &acl_cfg_b)]);
 
-    // SearchFiltersQuestion IPv4 & IPv6 BDD fallback: Permit after leading Deny,
-    // Deny hitting implicit deny after Permit, Deny unsat after Permit.
-    let v4_hdr = |a, b, c, d, l| HeaderConstraint::ipv4().with_dst_ipv4(hs_v4(a, b, c, d, l));
-    let v6_hdr = |ip: &str, len: u8| {
-        HeaderConstraint::ipv6()
-            .with_dst_ipv6(HsIpv6Prefix::new(ip.parse().expect("v6"), len).expect("v6 pfx"))
-    };
+    let v4_hdr = |a, b, c, d, l| hc_v4().with_dst_ipv4(hs_v4(a, b, c, d, l));
+    let v6_hdr = |a: &str, l: u8| HeaderConstraint::ipv6().with_dst_ipv6(hs_v6_str(a, l));
     for (action, hdr, filter, expected_len) in [
         (AclAction::Permit, v4_hdr(10, 0, 0, 0, 24), "EDGE-V4", 1),
         (AclAction::Deny, v4_hdr(10, 0, 0, 0, 23), "EDGE-V4", 1),
@@ -687,36 +715,30 @@ fn run_questions_deep_surface_invariants_check(
         assert_eq!(tbl.len(), expected_len);
     }
 
-    // CompareFiltersQuestion: error paths + same-snapshot + differential
+    let cf = CompareFiltersQuestion::new;
+    assert!(cf().execute_same_snapshot(&snap_acl_a).is_err());
     assert!(
-        CompareFiltersQuestion::new()
+        cf().with_reference_filter("EDGE-V4")
             .execute_same_snapshot(&snap_acl_a)
             .is_err()
     );
-    assert!(
-        CompareFiltersQuestion::new()
-            .with_reference_filter("EDGE-V4")
-            .execute_same_snapshot(&snap_acl_a)
-            .is_err()
-    );
-    assert!(
-        !CompareFiltersQuestion::new()
-            .with_reference_filter("EDGE-V4")
+    assert_ne!(
+        cf().with_reference_filter("EDGE-V4")
             .with_filters(svec(&["EDGE-V4-ALT"]))
             .with_max_bdd_nodes(100_000)
             .execute_same_snapshot(&snap_acl_a)
-            .expect("compare same snapshot")
-            .is_empty()
+            .expect("compare same")
+            .len(),
+        0
     );
-    let cmp_diff = CompareFiltersQuestion::new()
+    let cmp_diff = cf()
         .with_nodes(svec(&["fw-a"]))
         .with_filters(svec(&["EDGE-V4"]))
         .with_max_bdd_nodes(100_000)
         .execute_differential(&snap_acl_a, &snap_acl_b)
         .expect("compare differential");
-    assert!(!cmp_diff.is_empty());
+    assert_ne!(cmp_diff.len(), 0);
 
-    // FindMatchingFilterLinesQuestion builders
     for action in [AclAction::Permit, AclAction::Deny] {
         let _ = FindMatchingFilterLinesQuestion::new()
             .with_action(action)
@@ -725,70 +747,57 @@ fn run_questions_deep_surface_invariants_check(
             .expect("find matching");
     }
 
-    // TablePredicate & FilterTableQuestion (valid + error paths)
     for bad in ["no_operator_here", "== value_without_col"] {
         assert!(TablePredicate::parse(bad).is_err());
     }
     let pred_eq = TablePredicate::parse("Node == 'fw-a'").expect("pred eq");
     let pred_ne = TablePredicate::parse("Filter_Name != \"NONE\"").expect("pred ne");
     let pred_regex = TablePredicate::parse("Filter_Name ~= EDGE-.*").expect("pred re");
-    assert_eq!(
-        (pred_eq.op, pred_ne.op, pred_regex.op),
-        (
-            TableFilterOp::Equals,
-            TableFilterOp::NotEquals,
-            TableFilterOp::RegexMatch
-        )
-    );
-    assert!(
-        !FilterTableQuestion::new()
-            .with_columns(svec(&["Node", "Filter_Name"]))
+    assert_eqs! {
+        pred_eq.op => TableFilterOp::Equals,
+        pred_ne.op => TableFilterOp::NotEquals,
+        pred_regex.op => TableFilterOp::RegexMatch,
+    }
+    let ft = FilterTableQuestion::new;
+    assert_ne!(
+        ft().with_columns(svec(&["Node", "Filter_Name"]))
             .with_filter("Filter_Name ~= EDGE-V4")
             .with_predicate(pred_eq)
             .with_predicate(pred_ne)
             .execute(&cmp_diff)
             .expect("filterTable valid")
-            .is_empty()
+            .len(),
+        0
     );
     assert!(
-        FilterTableQuestion::new()
-            .with_columns(svec(&["does_not_exist"]))
+        ft().with_columns(svec(&["does_not_exist"]))
             .execute(&cmp_diff)
             .is_err()
     );
     assert!(
-        FilterTableQuestion::new()
-            .with_filter("Filter_Name ~= [unclosed")
+        ft().with_filter("Filter_Name ~= [unclosed")
             .execute(&cmp_diff)
             .is_err()
     );
 
-    // ReachabilityQuestion::execute_with_epistemic (factored single-start + parallel >=16 starts)
     let _ = ReachabilityQuestion::new()
-        .with_start_location(StartLocation::node_vrf("ecmp-r1", "default"))
+        .with_start_location(ecmp_r1_loc)
         .with_headers(HeaderConstraint::any())
         .with_actions(vec![FlowDisposition::Accepted])
         .execute_with_epistemic(&ecmp_dp)
         .expect("execute_with_epistemic factored");
 
     let nodes_4 = ["ecmp-r1", "ecmp-r2", "ecmp-r3", "ecmp-r4"];
-    let reach_par = (0..16usize).fold(
-        ReachabilityQuestion::new().with_headers(HeaderConstraint::ipv4()),
-        |q, i| q.with_start_location(StartLocation::node_vrf(nodes_4[i % 4], "default")),
-    );
+    let reach_par = (0..16usize).fold(ReachabilityQuestion::new().with_headers(hc_v4()), |q, i| {
+        q.with_start_location(loc(nodes_4[i % 4]))
+    });
     let _ = reach_par
         .execute_with_epistemic(&ecmp_dp)
         .expect("execute_with_epistemic parallel");
-
-    // EdgesQuestion::execute_with_topology across Layer3
     let _ =
         EdgesQuestion::new(EdgeType::Layer3).execute_with_topology(&ecmp_snap, ecmp_dp.topology());
 
-    // ------------------------------------------------------------------
-    // D. audit.rs: NetworkAuditSuite::evaluate_differential,
-    //    eval_no_regression (pass, regression fail, empty src/dst),
-    //    len/is_empty, CanReach/CannotReach/Multipath/OSPF/ISIS/All/Any fail paths.
-    // ------------------------------------------------------------------
+    // D. NetworkAuditSuite
     let mut cand_snap = ecmp_snap.clone();
     let blocked_r4 = "hostname ecmp-r4\nip access-list extended DENY-ALL\n deny ip any any\n!\n\
                       interface Loopback0\n ip address 10.4.4.4 255.255.255.255\n!\n\
@@ -801,88 +810,52 @@ fn run_questions_deep_surface_invariants_check(
     assert!(empty_suite.is_empty());
     assert_eq!(empty_suite.len(), 0);
 
+    let dev = EndpointSelector::device;
+    let net = |s: &str| EndpointSelector::parse_network(s).expect("v4");
+    let v4_h = Some(hc_v4());
+    let no_reg = |src, dst, h| NetworkAssertion::NoConnectivityRegression {
+        protected_flows: vec![(src, dst, h)],
+    };
+    let mp = |src, dst, headers| NetworkAssertion::MultipathConsistency { src, dst, headers };
+    let l3_adj = |a: &str, b: &str| NetworkAssertion::L3Adjacency {
+        device_a: a.into(),
+        device_b: b.into(),
+    };
+    let (er1, er4, gs, gd) = (
+        dev("ecmp-r1"),
+        dev("ecmp-r4"),
+        dev("ghost-src"),
+        dev("ghost-dst"),
+    );
+
     let diff_pass_suite = NetworkAuditSuite::new()
         .with_assertion(
             "no-regression-pass",
-            NetworkAssertion::NoConnectivityRegression {
-                protected_flows: vec![(
-                    EndpointSelector::device("ecmp-r1"),
-                    EndpointSelector::interface("ecmp-r4", "Loopback0"),
-                    Some(HeaderConstraint::ipv4()),
-                )],
-            },
+            no_reg(
+                er1.clone(),
+                EndpointSelector::interface("ecmp-r4", "Loopback0"),
+                v4_h.clone(),
+            ),
         )
-        .with_assertion(
-            "l3-adj",
-            NetworkAssertion::L3Adjacency {
-                device_a: "ecmp-r1".to_string(),
-                device_b: "ecmp-r2".to_string(),
-            },
-        );
-    assert!(!diff_pass_suite.is_empty());
-    assert_eq!(diff_pass_suite.len(), 2);
-    let pass_report = diff_pass_suite.evaluate_differential(&ecmp_dp, &ecmp_dp);
-    assert!(pass_report.all_passed());
+        .with_assertion("l3-adj", l3_adj("ecmp-r1", "ecmp-r2"));
+    assert!(!diff_pass_suite.is_empty() && diff_pass_suite.len() == 2);
+    assert!(
+        diff_pass_suite
+            .evaluate_differential(&ecmp_dp, &ecmp_dp)
+            .all_passed()
+    );
+    assert!(
+        !diff_pass_suite
+            .evaluate_differential(&ecmp_dp, &cand_dp)
+            .all_passed()
+    );
 
-    let fail_report = diff_pass_suite.evaluate_differential(&ecmp_dp, &cand_dp);
-    assert!(!fail_report.all_passed());
-
-    let dev = EndpointSelector::device;
-    let net = |s: &str| EndpointSelector::parse_network(s).expect("v4");
-    let v4_h = Some(HeaderConstraint::ipv4());
-    let edge_audit_suite = NetworkAuditSuite::new()
-        .with_assertion(
-            "no-reg-missing-src",
-            NetworkAssertion::NoConnectivityRegression {
-                protected_flows: vec![(dev("ghost-src"), dev("ecmp-r4"), None)],
-            },
-        )
-        .with_assertion(
-            "no-reg-missing-dst",
-            NetworkAssertion::NoConnectivityRegression {
-                protected_flows: vec![(dev("ecmp-r1"), dev("ghost-dst"), None)],
-            },
-        )
-        .assert_network_cannot_reach(
-            "cannot-reach-violated",
-            dev("ecmp-r1"),
-            dev("ecmp-r4"),
-            v4_h.clone(),
-        )
-        .assert_network_cannot_reach(
-            "cannot-reach-missing-src",
-            dev("ghost-src"),
-            dev("ecmp-r4"),
-            None,
-        )
-        .assert_network_can_reach(
-            "can-reach-all-fail",
-            dev("ecmp-r1"),
-            net("10.41.0.0/24"),
-            v4_h.clone(),
-            true,
-        )
-        .assert_network_can_reach(
-            "can-reach-any-fail",
-            dev("ecmp-r1"),
-            net("203.0.113.0/24"),
-            v4_h.clone(),
-            false,
-        )
-        .assert_network_can_reach(
-            "can-reach-missing-dst",
-            dev("ecmp-r1"),
-            dev("ghost-dst"),
-            None,
-            false,
-        )
+    let mut edge_audit = NetworkAuditSuite::new()
+        .with_assertion("no-reg-missing-src", no_reg(gs.clone(), er4.clone(), None))
+        .with_assertion("no-reg-missing-dst", no_reg(er1.clone(), gd.clone(), None))
         .with_assertion(
             "mp-fail",
-            NetworkAssertion::MultipathConsistency {
-                src: dev("ecmp-r1"),
-                dst: net("10.41.0.0/24"),
-                headers: v4_h.clone(),
-            },
+            mp(er1.clone(), net("10.41.0.0/24"), v4_h.clone()),
         )
         .assert_ospf_adjacency("ospf-missing", "ecmp-r1", "ecmp-r2", Some(0))
         .assert_isis_adjacency(
@@ -891,13 +864,42 @@ fn run_questions_deep_surface_invariants_check(
             "ecmp-r2",
             Some(IsisLevel::Level2),
         );
+    for (n, s, d, h) in [
+        (
+            "cannot-reach-violated",
+            er1.clone(),
+            er4.clone(),
+            v4_h.clone(),
+        ),
+        ("cannot-reach-missing-src", gs.clone(), er4, None),
+    ] {
+        edge_audit = edge_audit.assert_network_cannot_reach(n, s, d, h);
+    }
+    for (n, s, d, h, all) in [
+        (
+            "can-reach-all-fail",
+            er1.clone(),
+            net("10.41.0.0/24"),
+            v4_h.clone(),
+            true,
+        ),
+        (
+            "can-reach-any-fail",
+            er1.clone(),
+            net("203.0.113.0/24"),
+            v4_h.clone(),
+            false,
+        ),
+        ("can-reach-missing-dst", er1, gd.clone(), None, false),
+    ] {
+        edge_audit = edge_audit.assert_network_can_reach(n, s, d, h, all);
+    }
     assert!(
-        !edge_audit_suite
+        !edge_audit
             .evaluate_differential(&ecmp_dp, &ecmp_dp)
             .all_passed()
     );
 
-    // OSPF area-match pass & wrong-area fail on main scenario dataplane
     let ospf_audit = NetworkAuditSuite::new()
         .assert_ospf_adjacency("ospf-area-ok", "edge1", "core1", Some(0))
         .assert_ospf_adjacency("ospf-area-mismatch", "edge1", "core1", Some(99))
@@ -914,25 +916,10 @@ fn run_questions_deep_surface_invariants_check(
             net("198.51.100.0/24"),
             v4_h,
         )
-        .with_assertion(
-            "mp-missing-src",
-            NetworkAssertion::MultipathConsistency {
-                src: dev("ghost-src"),
-                dst: dev("core1"),
-                headers: None,
-            },
-        )
-        .with_assertion(
-            "mp-missing-dst",
-            NetworkAssertion::MultipathConsistency {
-                src: dev("edge1"),
-                dst: dev("ghost-dst"),
-                headers: None,
-            },
-        );
+        .with_assertion("mp-missing-src", mp(gs, dev("core1"), None))
+        .with_assertion("mp-missing-dst", mp(dev("edge1"), gd, None));
     assert!(!ospf_audit.evaluate(snapshot, dataplane).all_passed());
 
-    // IS-IS adjacency pass + level-mismatch fail
     let mk_isis = |i: u8| {
         format!(
             "hostname isis-r{i}\nrouter isis CORE\n net 49.0001.0000.0000.000{i}.00\n is-type level-2-only\n!\ninterface GigabitEthernet0/0\n ip address 10.77.0.{i} 255.255.255.252\n ip router isis CORE\n no shutdown\n"
@@ -950,36 +937,26 @@ fn run_questions_deep_surface_invariants_check(
         );
     assert!(!isis_audit.evaluate(&isis_snap, &isis_dp).all_passed());
 
-    // ------------------------------------------------------------------
-    // E. vrrp_and_compat_questions.rs: Layer3EdgesQuestion,
-    //    BgpEdgesQuestion::execute_snapshot, OspfEdgesQuestion::execute_snapshot,
-    //    TransferBddValidationQuestion::with_retain_all_paths.
-    // ------------------------------------------------------------------
-    let l3_all = Layer3EdgesQuestion::new().execute(&ecmp_snap);
-    assert!(!l3_all.is_empty());
-    let l3_filtered = Layer3EdgesQuestion::new()
-        .with_nodes(vec!["ecmp-r1".to_string()])
-        .with_remote_nodes(vec!["ecmp-r2".to_string()])
-        .with_limit(1)
-        .execute_dataplane(&ecmp_dp);
-    assert_eq!(l3_filtered.len(), 1);
-    let _bgp_e_snap = BgpEdgesQuestion::new().execute_snapshot(snapshot);
-    let _ospf_e_snap = OspfEdgesQuestion::new().execute_snapshot(snapshot);
-    let _tbdd = TransferBddValidationQuestion::new()
-        .with_retain_all_paths(true)
-        .execute(snapshot);
+    // E. Layer3Edges, BgpEdges, OspfEdges, TransferBddValidation
+    assert!(!Layer3EdgesQuestion::new().execute(&ecmp_snap).is_empty());
+    assert_eq!(
+        Layer3EdgesQuestion::new()
+            .with_nodes(svec(&["ecmp-r1"]))
+            .with_remote_nodes(svec(&["ecmp-r2"]))
+            .with_limit(1)
+            .execute_dataplane(&ecmp_dp)
+            .len(),
+        1
+    );
+    let _ = (
+        BgpEdgesQuestion::new().execute_snapshot(snapshot),
+        OspfEdgesQuestion::new().execute_snapshot(snapshot),
+        TransferBddValidationQuestion::new()
+            .with_retain_all_paths(true)
+            .execute(snapshot),
+    );
 
-    // ------------------------------------------------------------------
-    // F. introspection_questions.rs & unknowns.rs:
-    //    FileParseStatusQuestion (with_file_names, with_iptables_files, with_include_hosts),
-    //    InitIssuesQuestion (unknown L1 endpoint + residual + undefined ref),
-    //    ParseWarningQuestion, ViConversionWarningQuestion, MtuComparator,
-    //    InterfaceMtuQuestion::default + with_default_mtu, OutliersQuestion,
-    //    CompareSameNameQuestion::with_only_different, A10VirtualServerConfigurationQuestion,
-    //    UnknownsLedgerQuestion, UnknownsLedger::from_device/to_answer_table,
-    //    epistemic_verdict_for_devices, EpistemicVerdict/ResidualCategory Display,
-    //    FleetUnknownsSummaryQuestion, PrefixTracerQuestion.
-    // ------------------------------------------------------------------
+    // F. Introspection & Unknowns
     let mk_cohort = |idx: u8, acl: &str, pl: &str, mtu: u16, extra: &str| {
         format!(
             "hostname cohort-{idx}\nip access-list extended SHARED-ACL\n {acl}\n!\n\
@@ -1018,42 +995,41 @@ fn run_questions_deep_surface_invariants_check(
         ("cohort-2", &res_cfg_2),
         ("cohort-3", &res_cfg_3),
     ]);
-    let fgt_ndc = parse_device(Platform::FortinetFortios, fgt_runtime_unk);
     let mut f5_ndc = parse_device(Platform::Generic, "hostname f5-orphan\n");
     parse_f5_bigip_lb(f5_undef_pool, &mut f5_ndc.neutral);
     intro_snap.insert_devices([
-        ("fgt-unk".to_string(), fgt_ndc),
+        (
+            "fgt-unk".to_string(),
+            parse_device(Platform::FortinetFortios, fgt_runtime_unk),
+        ),
         ("f5-orphan".to_string(), f5_ndc),
     ]);
-    intro_snap = intro_snap.with_host(
-        HostEndpoint::new("web-host-1", "eth0")
-            .with_ipv4("10.50.0.10/24".parse().expect("host v4"))
-            .with_gateway_ipv4(Ipv4Addr::new(10, 50, 0, 1)),
-    );
     let mut raw_l1 = Layer1Topology::new();
     raw_l1.add_edge(Layer1Edge::new(
         NodeInterface::new("cohort-1", "GigabitEthernet0/0"),
         NodeInterface::new("nonexistent-node", "Ethernet99"),
     ));
-    intro_snap = intro_snap.with_layer1(raw_l1);
+    intro_snap = intro_snap
+        .with_host(host_v4("web-host-1", "eth0", "10.50.0.10/24", "10.50.0.1"))
+        .with_layer1(raw_l1);
 
     let fps_tbl = FileParseStatusQuestion::new()
         .with_file_names(BTreeMap::from([(
-            "cohort-1".to_string(),
-            "configs/cohort-1.cfg".to_string(),
+            "cohort-1".into(),
+            "configs/cohort-1.cfg".into(),
         )]))
         .with_iptables_files(BTreeMap::from([(
-            "web-host-1".to_string(),
-            "iptables/web-host-1.iptables".to_string(),
+            "web-host-1".into(),
+            "iptables/web-host-1.iptables".into(),
         )]))
         .with_include_hosts(true)
         .execute(&intro_snap);
     assert!(fps_tbl.len() >= 5);
-
-    let init_tbl = InitIssuesQuestion::new().execute(&intro_snap);
-    assert!(!init_tbl.is_empty());
-    let _pw_tbl = ParseWarningQuestion::new().execute(&intro_snap);
-    let _vi_warn = ViConversionWarningQuestion::new().execute(&intro_snap);
+    assert!(!InitIssuesQuestion::new().execute(&intro_snap).is_empty());
+    let _ = (
+        ParseWarningQuestion::new().execute(&intro_snap),
+        ViConversionWarningQuestion::new().execute(&intro_snap),
+    );
 
     for (raw, expected) in [
         ("<", MtuComparator::Lt),
@@ -1063,30 +1039,34 @@ fn run_questions_deep_surface_invariants_check(
         (">", MtuComparator::Gt),
     ] {
         let parsed = MtuComparator::parse(raw).expect("valid comparator");
-        assert_eq!(parsed, expected);
-        assert_eq!(parsed.as_str(), raw);
+        assert_eq!((parsed, parsed.as_str()), (expected, raw));
     }
     assert!(MtuComparator::parse("!=").is_err());
-    let mtu_tbl = InterfaceMtuQuestion::default()
-        .with_default_mtu(1500)
-        .execute(&intro_snap);
-    assert!(!mtu_tbl.is_empty());
+    assert!(
+        !InterfaceMtuQuestion::default()
+            .with_default_mtu(1500)
+            .execute(&intro_snap)
+            .is_empty()
+    );
+    let _ = (
+        OutliersQuestion::new()
+            .with_min_cohort_size(2)
+            .execute(&intro_snap),
+        CompareSameNameQuestion::new()
+            .with_only_different(true)
+            .execute(&intro_snap),
+        A10VirtualServerConfigurationQuestion::new()
+            .with_vips(vec![v4_ip(10, 200, 1, 1)])
+            .execute(dataplane),
+    );
 
-    let _outliers = OutliersQuestion::new()
-        .with_min_cohort_size(2)
-        .execute(&intro_snap);
-    let _cmp_same_name = CompareSameNameQuestion::new()
-        .with_only_different(true)
-        .execute(&intro_snap);
-    let _a10_vips = A10VirtualServerConfigurationQuestion::new()
-        .with_vips(vec![IpAddr::V4(Ipv4Addr::new(10, 200, 1, 1))])
-        .execute(dataplane);
-
-    // UnknownsLedger & UnknownsLedgerQuestion & Display impls
-    let dev_ledger = UnknownsLedger::from_device(&intro_snap, "cohort-1");
-    assert!(!dev_ledger.to_answer_table().is_empty());
-    let (verdict, _reasons) =
-        epistemic_verdict_for_devices(&intro_snap, &BTreeSet::from(["cohort-1".to_string()]));
+    assert!(
+        !UnknownsLedger::from_device(&intro_snap, "cohort-1")
+            .to_answer_table()
+            .is_empty()
+    );
+    let (verdict, _) =
+        epistemic_verdict_for_devices(&intro_snap, &BTreeSet::from(["cohort-1".into()]));
     assert_ne!(verdict.to_string(), "");
     assert_non_empty_display([
         EpistemicVerdict::Proven,
@@ -1102,28 +1082,25 @@ fn run_questions_deep_surface_invariants_check(
         ResidualCategory::SystemOrManagement,
         ResidualCategory::Other,
     ]);
-    let ulq_all = UnknownsLedgerQuestion::new()
-        .with_include_dormant(true)
-        .execute(&intro_snap);
-    assert!(!ulq_all.is_empty());
-    let _ulq_scoped = UnknownsLedgerQuestion::new()
-        .with_nodes(["cohort-1".to_string()])
-        .with_include_dormant(false)
-        .execute(&intro_snap);
-    let _fleet_unk = FleetUnknownsSummaryQuestion::new()
-        .with_include_benign(true)
-        .execute(&intro_snap);
+    assert!(
+        !UnknownsLedgerQuestion::new()
+            .with_include_dormant(true)
+            .execute(&intro_snap)
+            .is_empty()
+    );
+    let _ = (
+        UnknownsLedgerQuestion::new()
+            .with_nodes(["cohort-1".into()])
+            .with_include_dormant(false)
+            .execute(&intro_snap),
+        FleetUnknownsSummaryQuestion::new()
+            .with_include_benign(true)
+            .execute(&intro_snap),
+        PrefixTracerQuestion::new(pfx("10.200.1.1/32")).execute(dataplane),
+        PrefixTracerQuestion::new(pfx("10.200.3.3/32")).execute(dataplane),
+    );
 
-    // PrefixTracerQuestion on the main scenario dataplane (BGP + OSPF + route-maps)
-    let _pt_tbl =
-        PrefixTracerQuestion::new("10.200.1.1/32".parse().expect("v4 pfx")).execute(dataplane);
-    let _pt_tbl2 =
-        PrefixTracerQuestion::new("10.200.3.3/32".parse().expect("v4 pfx")).execute(dataplane);
-
-    // ------------------------------------------------------------------
-    // G. specifiers.rs: parser error paths, regex classes/quantifiers/escapes,
-    //    IP ranges (v4 + v6), interface/location/filter/node specifiers.
-    // ------------------------------------------------------------------
+    // G. specifiers.rs
     for bad in [
         "",
         "   ",
@@ -1166,65 +1143,57 @@ fn run_questions_deep_surface_invariants_check(
             "scenario '{scenario_name}': expected parse_specifier({good:?}) to succeed"
         );
     }
-    let _ = ResolveNodeSpecifierQuestion::new("/^cohort-[1-3]{1}$/").execute(&intro_snap);
-    let _ = ResolveNodeSpecifierQuestion::new("/(cohort-1|cohort-2)/").execute(&intro_snap);
-    let _ = ResolveInterfaceSpecifierQuestion::new("cohort-1[/GigabitEthernet0\\/[0-9]+/]")
-        .execute(&intro_snap);
-    let _ = ResolveInterfaceSpecifierQuestion::new("@vrf(default)").execute(&intro_snap);
-    let _ = ResolveIpSpecifierQuestion::new("10.50.0.1-10.50.0.5, 2001:db8::1-2001:db8::5")
-        .execute(&intro_snap);
-    let _ = ResolveIpSpecifierQuestion::new("cohort-1[GigabitEthernet0/0]").execute(&intro_snap);
-    let _ = ResolveIpSpecifierQuestion::new("10.50.0.0/24 & 10.50.0.0/25 \\ 10.50.0.1")
-        .execute(&intro_snap);
-    let _ = ResolveLocationSpecifierQuestion::new("@enter(cohort-1[GigabitEthernet0/0])")
-        .execute(&intro_snap);
-    let _ = ResolveIpsOfLocationSpecifierQuestion::new("cohort-1").execute(&intro_snap);
-    let _ = ResolveFilterSpecifierQuestion::new("cohort-1[/SHARED-.*/]").execute(&intro_snap);
+    for spec in ["/^cohort-[1-3]{1}$/", "/(cohort-1|cohort-2)/"] {
+        let _ = ResolveNodeSpecifierQuestion::new(spec).execute(&intro_snap);
+    }
+    for spec in ["cohort-1[/GigabitEthernet0\\/[0-9]+/]", "@vrf(default)"] {
+        let _ = ResolveInterfaceSpecifierQuestion::new(spec).execute(&intro_snap);
+    }
+    for spec in [
+        "10.50.0.1-10.50.0.5, 2001:db8::1-2001:db8::5",
+        "cohort-1[GigabitEthernet0/0]",
+        "10.50.0.0/24 & 10.50.0.0/25 \\ 10.50.0.1",
+    ] {
+        let _ = ResolveIpSpecifierQuestion::new(spec).execute(&intro_snap);
+    }
+    let _ = (
+        ResolveLocationSpecifierQuestion::new("@enter(cohort-1[GigabitEthernet0/0])")
+            .execute(&intro_snap),
+        ResolveIpsOfLocationSpecifierQuestion::new("cohort-1").execute(&intro_snap),
+        ResolveFilterSpecifierQuestion::new("cohort-1[/SHARED-.*/]").execute(&intro_snap),
+    );
 }
 
-#[allow(clippy::too_many_lines)]
 fn run_hier_config_core_remediation_check(scenario_name: &str, p: &serde_json::Value) {
-    let cases = p
-        .get("cases")
-        .and_then(serde_json::Value::as_array)
-        .expect("hier_config_core_remediation requires params.cases array");
+    let cases = p["cases"].as_array().expect("params.cases array");
     for (idx, case) in cases.iter().enumerate() {
-        let platform_str = case
-            .get("platform")
-            .and_then(serde_json::Value::as_str)
-            .expect("case.platform required");
-        let platform: Platform = platform_str.parse().expect("valid core Platform");
-        let running = case
-            .get("running")
-            .and_then(serde_json::Value::as_str)
-            .expect("case.running required");
-        let intended = case
-            .get("intended")
-            .and_then(serde_json::Value::as_str)
-            .expect("case.intended required");
+        let platform: Platform = case["platform"]
+            .as_str()
+            .expect("case.platform")
+            .parse()
+            .expect("valid core Platform");
+        let running = case["running"].as_str().expect("case.running");
+        let intended = case["intended"].as_str().expect("case.intended");
 
-        // Exercise WorkflowRemediation::from_strings, from_borrowed, new, mut accessors, tag rules, take_*.
         let mut wf = WorkflowRemediation::from_strings(platform, running, intended)
             .unwrap_or_else(|e| panic!("scenario '{scenario_name}' case {idx}: {e}"));
         let rem_text = wf.remediation_text(&[], &[]).expect("remediation_text");
-        let _rb_text = wf.rollback_text(&[], &[]).expect("rollback_text");
+        let _ = wf.rollback_text(&[], &[]).expect("rollback_text");
         let _ = wf.remediation_config().expect("remediation_config");
         let _ = wf.remediation_config_mut().expect("remediation_config_mut");
         let _ = wf.rollback_config().expect("rollback_config");
         let _ = wf.rollback_config_mut().expect("rollback_config_mut");
 
         let tag_rules = vec![TagRule {
-            match_rules: vec![MatchRule::startswith("interface ")],
+            match_rules: vec![mr_sw("interface ")],
             apply_tags: BTreeSet::from(["net".to_string()]),
         }];
         wf.apply_remediation_tag_rules(&tag_rules)
             .expect("apply_remediation_tag_rules");
-        let _ = wf.remediation_netconf_xml(None);
-        let _ = wf.remediation_gnmi(None);
+        let _ = (wf.remediation_netconf_xml(None), wf.remediation_gnmi(None));
         let rem_tree = wf.take_remediation().expect("take_remediation");
         let rb_tree = wf.take_rollback().expect("take_rollback");
 
-        // Exercise Tree::from_str, from_borrowed, config_to_get_to, future_with_report, difference, unified_diff.
         let run_tree = Tree::from_str(platform, running).expect("parse running");
         let int_tree = Tree::from_str(platform, intended).expect("parse intended");
         let wf_borrowed =
@@ -1239,11 +1208,7 @@ fn run_hier_config_core_remediation_check(scenario_name: &str, p: &serde_json::V
         let (future_tree, report) = remediation::future_with_report(&run_tree, &rem_tree, true)
             .expect("future_with_report");
         let diff_after = future_tree.unified_diff(&int_tree);
-        let verify_future = case
-            .get("verify_future")
-            .and_then(serde_json::Value::as_bool)
-            .unwrap_or(true);
-        if verify_future {
+        if case["verify_future"].as_bool().unwrap_or(true) {
             assert!(
                 diff_after.is_empty(),
                 "scenario '{scenario_name}' case {idx}: future(running, remediation) != intended; diff={diff_after:?}, report={report:?}"
@@ -1257,8 +1222,8 @@ fn run_hier_config_core_remediation_check(scenario_name: &str, p: &serde_json::V
             let _ = future_tree.future(&rb_tree, true).expect("rollback future");
         }
 
-        let _diff_tree = run_tree.difference(&int_tree).expect("Tree::difference");
-        let _direct_rem = run_tree
+        let _ = run_tree.difference(&int_tree).expect("Tree::difference");
+        let _ = run_tree
             .config_to_get_to(&int_tree)
             .expect("Tree::config_to_get_to");
         let mut target_rem = Tree::for_platform(platform);
@@ -1267,49 +1232,42 @@ fn run_hier_config_core_remediation_check(scenario_name: &str, p: &serde_json::V
         let _ = remediation::children_equal(&run_tree, run_tree.root, &int_tree, int_tree.root);
     }
 
-    // Exercise WorkflowError::PlatformMismatch Display & From conversions.
     let ios_t = Tree::from_str(Platform::CiscoIos, "hostname r1\n").expect("ios");
     let ios_root = ios_t.root;
     let eos_t = Tree::from_str(Platform::AristaEos, "hostname r1\n").expect("eos");
-    let mismatch = WorkflowRemediation::new(ios_t, eos_t).expect_err("platform mismatch");
-    assert_ne!(mismatch.to_string(), "");
-    let wf_err_tree: WorkflowError = TreeError::NodeNotFound(ios_root).into();
-    assert_ne!(wf_err_tree.to_string(), "");
-    for te in [
+    assert_non_empty_display([
+        WorkflowRemediation::new(ios_t, eos_t).expect_err("platform mismatch"),
+        TreeError::NodeNotFound(ios_root).into(),
+        FormatError::Invalid("bad".into()).into(),
+    ]);
+    assert_non_empty_display([
         TreeError::EmptyText,
-        TreeError::DuplicateChild(vec!["a".to_string()]),
+        TreeError::DuplicateChild(vec!["a".into()]),
         TreeError::NodeNotFound(ios_root),
         TreeError::InvalidParent(ios_root),
-        TreeError::UnterminatedBanner("^C".to_string()),
-        TreeError::InvalidRegex("bad".to_string()),
+        TreeError::UnterminatedBanner("^C".into()),
+        TreeError::InvalidRegex("bad".into()),
         TreeError::MaxDepthExceeded(64),
-    ] {
-        assert_ne!(te.to_string(), "");
-    }
-    let wf_err_fmt: WorkflowError = FormatError::Invalid("bad".to_string()).into();
-    assert_ne!(wf_err_fmt.to_string(), "");
+    ]);
 
-    // Exercise strip_acl_sequence_number + sectional_overwrite / sectional_overwrite_no_negate.
-    assert_eq!(
-        remediation::strip_acl_sequence_number("10 permit ip any any"),
-        "permit ip any any"
-    );
-    assert_eq!(
-        remediation::strip_acl_sequence_number("permit ip any any"),
-        "permit ip any any"
-    );
-    let mut ov_driver = Driver::for_platform(Platform::CiscoIos);
+    for (raw, expected) in [
+        ("10 permit ip any any", "permit ip any any"),
+        ("permit ip any any", "permit ip any any"),
+    ] {
+        assert_eq!(remediation::strip_acl_sequence_number(raw), expected);
+    }
+    let mut ov_driver = drv(Platform::CiscoIos);
     ov_driver
         .rules
         .sectional_overwrite
         .push(SectionalOverwriteRule {
-            match_rules: vec![MatchRule::startswith("route-map ")],
+            match_rules: vec![mr_sw("route-map ")],
         });
     ov_driver
         .rules
         .sectional_overwrite_no_negate
         .push(SectionalOverwriteNoNegateRule {
-            match_rules: vec![MatchRule::startswith("policy-map ")],
+            match_rules: vec![mr_sw("policy-map ")],
         });
     let mut ov_run = Tree::new(ov_driver.clone());
     load_from_str(
@@ -1329,105 +1287,109 @@ fn run_hier_config_core_remediation_check(scenario_name: &str, p: &serde_json::V
     assert!(ov_lines.iter().any(|l| l.contains("policy-map PM1")));
 }
 
-#[allow(clippy::too_many_lines, clippy::cognitive_complexity)]
 fn run_hier_config_core_formats_check(scenario_name: &str, p: &serde_json::Value) {
-    // 1. StructuredFormat / ConstructorError / FormatError Display & detection.
-    assert_eq!(StructuredFormat::Json.as_str(), "JSON");
-    assert_eq!(StructuredFormat::Xml.as_str(), "XML");
-    assert_eq!(StructuredFormat::Json.to_string(), "JSON");
-    assert_eq!(StructuredFormat::Xml.to_string(), "XML");
-    assert_eq!(
-        detect_structured_format("{\"a\":1}"),
-        Some(StructuredFormat::Json)
-    );
-    assert_eq!(
-        detect_structured_format("<config/>"),
-        Some(StructuredFormat::Xml)
-    );
-    assert_eq!(detect_structured_format("hostname r1\n"), None);
-    let rej = reject_structured_format("{\"a\":1}").expect_err("reject json");
-    assert_ne!(rej.to_string(), "");
+    assert_display_eq_as_str!([StructuredFormat::Json, StructuredFormat::Xml]);
+    for (input, exp) in [
+        ("{\"a\":1}", Some(StructuredFormat::Json)),
+        ("<config/>", Some(StructuredFormat::Xml)),
+        ("hostname r1\n", None),
+    ] {
+        assert_eq!(detect_structured_format(input), exp);
+    }
     let tmp_root = Tree::for_platform(Platform::Generic).root;
-    let ce_tree: ConstructorError = TreeError::NodeNotFound(tmp_root).into();
-    assert_ne!(ce_tree.to_string(), "");
-    let ce_fmt = ConstructorError::StructuredConfig(StructuredFormat::Xml);
-    assert_ne!(ce_fmt.to_string(), "");
+    assert_non_empty_display([
+        reject_structured_format("{\"a\":1}").expect_err("reject json"),
+        TreeError::NodeNotFound(tmp_root).into(),
+        ConstructorError::StructuredConfig(StructuredFormat::Xml),
+    ]);
 
-    // 2. XML round-trips (namespaces, attributes, escaping, comments, CDATA, PI, empty/mixed).
-    if let Some(xml_samples) = p.get("xml_samples").and_then(serde_json::Value::as_array) {
+    if let Some(xml_samples) = p["xml_samples"].as_array() {
         for (idx, val) in xml_samples.iter().enumerate() {
-            let xml = val.as_str().expect("xml sample string");
-            let driver = Driver::for_platform(Platform::Generic);
-            let tree = from_xml(driver, xml, None)
+            let xml = val.as_str().expect("xml sample");
+            let tree = from_xml(drv(Platform::Generic), xml, None)
                 .unwrap_or_else(|e| panic!("scenario '{scenario_name}' xml[{idx}]: {e}"));
-            let emitted = to_xml(&tree).expect("to_xml");
-            assert_ne!(emitted, "");
-            let tree2 = Tree::from_xml(Platform::Generic, xml, None).expect("Tree::from_xml");
-            assert_eq!(tree, tree2);
+            assert_ne!(to_xml(&tree).expect("to_xml"), "");
+            assert_eq!(
+                tree,
+                Tree::from_xml(Platform::Generic, xml, None).expect("Tree::from_xml")
+            );
         }
     }
-    let bad_xml = from_xml(Driver::for_platform(Platform::Generic), "<unclosed>", None)
-        .expect_err("invalid xml");
-    assert_ne!(bad_xml.to_string(), "");
+    assert_ne!(
+        from_xml(drv(Platform::Generic), "<unclosed>", None)
+            .expect_err("invalid xml")
+            .to_string(),
+        ""
+    );
 
-    // 3. JSON round-trips (objects, arrays, numbers, negative, floats, bools, null, escaped strings).
-    if let Some(json_samples) = p.get("json_samples").and_then(serde_json::Value::as_array) {
+    if let Some(json_samples) = p["json_samples"].as_array() {
         for (idx, val) in json_samples.iter().enumerate() {
-            let jstr = val.as_str().expect("json sample string");
-            let driver = Driver::for_platform(Platform::Generic);
+            let jstr = val.as_str().expect("json sample");
+            let driver = drv(Platform::Generic);
             let tree = from_json(driver.clone(), jstr, None)
                 .unwrap_or_else(|e| panic!("scenario '{scenario_name}' json[{idx}]: {e}"));
-            let emitted = to_json(&tree, Some(2));
-            assert_ne!(emitted, "");
-            let _compact = to_json(&tree, None);
+            assert_ne!(to_json(&tree, Some(2)), "");
+            let _ = to_json(&tree, None);
             let parsed_val: serde_json::Value = serde_json::from_str(jstr).expect("valid json");
-            let tree_val = from_json_value(driver, &parsed_val, None).expect("from_json_value");
-            assert_eq!(tree, tree_val);
-            let tree2 = Tree::from_json(Platform::Generic, jstr, None).expect("Tree::from_json");
-            assert_eq!(tree, tree2);
+            assert_eqs! {
+                tree => from_json_value(driver, &parsed_val, None).expect("from_json_value"),
+                tree => Tree::from_json(Platform::Generic, jstr, None).expect("Tree::from_json"),
+            }
         }
     }
-    let bad_json = from_json(Driver::for_platform(Platform::Generic), "{not json", None)
-        .expect_err("invalid json");
-    assert_ne!(bad_json.to_string(), "");
+    assert_ne!(
+        from_json(drv(Platform::Generic), "{not json", None)
+            .expect_err("invalid json")
+            .to_string(),
+        ""
+    );
 
-    // 4. NETCONF XML & gNMI JSON remediation with adds, updates, AND deletions.
-    let run_j = "{\"system\":{\"host-name\":\"old-rtr\",\"login\":{\"user\":[{\"name\":\"alice\",\"role\":\"admin\"},{\"name\":\"bob\",\"role\":\"read-only\"}]}}}";
-    let int_j = "{\"system\":{\"host-name\":\"new-rtr\",\"login\":{\"user\":[{\"name\":\"alice\",\"role\":\"super-user\"}]}}}";
-    let run_t = Tree::from_json(Platform::Generic, run_j, None).expect("run json");
-    let int_t = Tree::from_json(Platform::Generic, int_j, None).expect("int json");
+    let run_t = Tree::from_json(
+        Platform::Generic,
+        "{\"system\":{\"host-name\":\"old-rtr\",\"login\":{\"user\":[{\"name\":\"alice\",\"role\":\"admin\"},{\"name\":\"bob\",\"role\":\"read-only\"}]}}}",
+        None,
+    )
+    .expect("run json");
+    let int_t = Tree::from_json(
+        Platform::Generic,
+        "{\"system\":{\"host-name\":\"new-rtr\",\"login\":{\"user\":[{\"name\":\"alice\",\"role\":\"super-user\"}]}}}",
+        None,
+    )
+    .expect("int json");
     let rem_t = run_t.config_to_get_to(&int_t).expect("json rem");
     let netconf = to_netconf_xml(&rem_t, Some(&run_t), None).expect("to_netconf_xml");
     assert!(netconf.contains("operation=\"delete\"") || netconf.contains("new-rtr"));
     let gnmi = to_gnmi_json(&rem_t, Some(&run_t), None).expect("to_gnmi_json");
     assert!(!gnmi.delete.is_empty() || !gnmi.update.is_empty());
 
-    // 5. Set-command conversion (Juniper / VyOS curly braces).
-    if let Some(set_samples) = p.get("set_samples").and_then(serde_json::Value::as_array) {
+    if let Some(set_samples) = p["set_samples"].as_array() {
         for sample in set_samples {
-            let text = sample.as_str().expect("set sample string");
-            let converted = convert_to_set_commands(text);
-            assert_ne!(converted, "");
+            assert_ne!(
+                convert_to_set_commands(sample.as_str().expect("set sample")),
+                ""
+            );
         }
     }
 }
 
-#[allow(clippy::too_many_lines, clippy::cognitive_complexity)]
 fn run_hier_config_core_views_check(scenario_name: &str, p: &serde_json::Value) {
-    // Exercise view::models types (Display, as_str, from_config_word, From, netmask, network).
     macro_rules! check_str_enum {
         ($vals:expr) => {
             for v in $vals {
                 let s = v.as_str();
-                assert_eq!(v.to_string(), s);
-                assert_eq!(String::from(v), s);
+                assert_eq!(
+                    (v.to_string(), String::from(v)),
+                    (s.to_string(), s.to_string())
+                );
             }
         };
         ($vals:expr, $ty:ty, $bad:literal) => {
             for v in $vals {
                 let s = v.as_str();
-                assert_eq!(v.to_string(), s);
-                assert_eq!(String::from(v), s);
+                assert_eq!(
+                    (v.to_string(), String::from(v)),
+                    (s.to_string(), s.to_string())
+                );
                 assert_eq!(<$ty>::from_config_word(s), Some(v));
             }
             assert_eq!(<$ty>::from_config_word($bad), None);
@@ -1436,7 +1398,7 @@ fn run_hier_config_core_views_check(scenario_name: &str, p: &serde_json::Value) 
     check_str_enum!([
         InterfaceDot1qMode::Access,
         InterfaceDot1qMode::Tagged,
-        InterfaceDot1qMode::TaggedAll,
+        InterfaceDot1qMode::TaggedAll
     ]);
     check_str_enum!(
         [
@@ -1452,17 +1414,21 @@ fn run_hier_config_core_views_check(scenario_name: &str, p: &serde_json::Value) 
             NacHostMode::MultiAuth,
             NacHostMode::MultiDomain,
             NacHostMode::MultiHost,
-            NacHostMode::SingleHost,
+            NacHostMode::SingleHost
         ],
         NacHostMode,
         "invalid"
     );
 
     let ipv4_if = Ipv4Interface::new(ip4("10.1.2.3"), 24).expect("valid ipv4_if");
-    assert_eq!(ipv4_if.netmask(), ip4("255.255.255.0"));
-    assert_eq!(ipv4_if.network(), ip4("10.1.2.0"));
-    assert_eq!(ipv4_if.to_string(), "10.1.2.3/24");
-    assert_eq!(String::from(ipv4_if), "10.1.2.3/24");
+    assert_eq!(
+        (ipv4_if.netmask(), ipv4_if.network()),
+        (ip4("255.255.255.0"), ip4("10.1.2.0"))
+    );
+    assert_eq!(
+        (ipv4_if.to_string(), String::from(ipv4_if)),
+        ("10.1.2.3/24".into(), "10.1.2.3/24".into())
+    );
     assert!(Ipv4Interface::new(ip4("10.0.0.1"), 33).is_none());
     assert_eq!(
         Ipv4Interface::prefix_len_from_netmask(ip4("255.255.255.0")),
@@ -1473,7 +1439,6 @@ fn run_hier_config_core_views_check(scenario_name: &str, p: &serde_json::Value) 
         None
     );
 
-    // 2. Exercise view::helpers.
     for (native, tagged, all, exp) in [
         (Some(10), &[][..], false, Some(InterfaceDot1qMode::Access)),
         (
@@ -1511,52 +1476,33 @@ fn run_hier_config_core_views_check(scenario_name: &str, p: &serde_json::Value) 
     assert!(view_helpers::parse_ipv4_interface(&["10.0.0.1/24"]).is_some());
     assert!(view_helpers::parse_ipv4_interface(&["bad"]).is_none());
 
-    // 3. Exercise ConfigView and InterfaceView across every platform case in params.cases.
-    let cases = p
-        .get("cases")
-        .and_then(serde_json::Value::as_array)
-        .expect("hier_config_core_views requires params.cases");
-    for (idx, case) in cases.iter().enumerate() {
-        let platform_str = case
-            .get("platform")
-            .and_then(serde_json::Value::as_str)
-            .expect("case.platform required");
-        let platform: Platform = platform_str.parse().expect("valid core Platform");
-        let config = case
-            .get("config")
-            .and_then(serde_json::Value::as_str)
-            .expect("case.config required");
-
-        let tree = config_from_text(platform, config)
+    for (idx, case) in p["cases"]
+        .as_array()
+        .expect("params.cases")
+        .iter()
+        .enumerate()
+    {
+        let platform: Platform = case["platform"]
+            .as_str()
+            .expect("platform")
+            .parse()
+            .expect("valid Platform");
+        let tree = config_from_text(platform, case["config"].as_str().expect("config"))
             .unwrap_or_else(|e| panic!("scenario '{scenario_name}' view[{idx}]: {e}"));
         let view = config_view(&tree)
             .unwrap_or_else(|| panic!("scenario '{scenario_name}' view[{idx}] config_view: None"));
-
-        let _ = format!("{view:?}");
-        let _ = view.ops();
         let hostname = view.hostname();
-        if let Some(exp_hn) = case
-            .get("expected_hostname")
-            .and_then(serde_json::Value::as_str)
-        {
+        if let Some(exp_hn) = case["expected_hostname"].as_str() {
             assert_eq!(
                 hostname.as_deref(),
                 Some(exp_hn),
                 "scenario '{scenario_name}' view[{idx}]: hostname mismatch"
             );
         }
-        let _ = view.location();
-        let _ = view.ipv4_default_gw();
-        let _ = view.vlans();
-        let _ = view.default_vlans(true);
-        let _ = view.default_vlans(false);
-        let _ = view.vlan_ids();
-        let _ = view.interface_names();
-        let _ = view.interface_names_mentioned();
-        let _ = view.bundle_interface_views();
-        let _ = view.module_numbers();
-        let _ = view.stack_members();
-
+        let _ = format!("{view:?}");
+        touch_methods!(view => ops(), location(), ipv4_default_gw(), vlans(), default_vlans(true),
+            default_vlans(false), vlan_ids(), interface_names(), interface_names_mentioned(),
+            bundle_interface_views(), module_numbers(), stack_members());
         let ifaces = view.interface_views();
         assert!(
             !ifaces.is_empty(),
@@ -1566,189 +1512,145 @@ fn run_hier_config_core_views_check(scenario_name: &str, p: &serde_json::Value) 
             let _ = view.interface_view_by_name(first.name());
             assert!(view.interface_view_by_name("__nonexistent_if__").is_none());
         }
+        let mr_if = mr_sw("interface ");
         for iv in &ifaces {
             let _ = format!("{iv:?}");
-            let _ = iv.tree();
-            let _ = iv.node();
-            let _ = iv.ops();
-            let _ = iv.ops().bundle_prefix();
-            let _ = iv.ops().bundle_membership_prefix();
-            let _ = iv.ops().supports_vlan();
-            let _ = iv.ops().supports_nac();
-            let _ = iv.name();
-            let _ = iv.number();
-            let _ = iv.description();
-            let _ = iv.enabled();
-            let _ = iv.ipv4_interface();
-            let _ = iv.ipv4_interfaces();
-            let _ = iv.vrf();
-            let _ = iv.is_loopback();
-            let _ = iv.is_subinterface();
-            let _ = iv.is_svi();
-            let _ = iv.is_physical();
-            let _ = iv.parent_name();
-            let _ = iv.default_parent_name();
-            let _ = iv.port_number();
-            let _ = iv.subinterface_number();
-            let _ = iv.module_number();
-            let _ = iv.bundle_id();
-            let _ = iv.bundle_name();
-            let _ = iv.is_bundle();
-            let _ = iv.bundle_member_interfaces();
-            let _ = iv.default_bundle_member_interfaces();
-            let _ = iv.dot1q_mode();
-            let _ = iv.native_vlan();
-            let _ = iv.tagged_vlans();
-            let _ = iv.tagged_all();
-            let _ = iv.has_nac();
-            let _ = iv.nac_control_direction_in();
-            let _ = iv.nac_host_mode();
-            let _ = iv.nac_mab_first();
-            let _ = iv.nac_max_dot1x_clients();
-            let _ = iv.nac_max_mab_clients();
-            let _ = iv.duplex();
-            let _ = iv.poe();
-            let _ = iv.speed();
-            let _ = iv.siblings_text(&MatchRule::startswith("interface "));
-            let _ = iv.sibling_views(&MatchRule::startswith("interface "));
+            touch_methods!(iv.ops() => bundle_prefix(), bundle_membership_prefix(), supports_vlan(), supports_nac());
+            touch_methods!(iv => tree(), node(), ops(), name(), number(), description(), enabled(),
+                ipv4_interface(), ipv4_interfaces(), vrf(), is_loopback(), is_subinterface(),
+                is_svi(), is_physical(), parent_name(), default_parent_name(), port_number(),
+                subinterface_number(), module_number(), bundle_id(), bundle_name(), is_bundle(),
+                bundle_member_interfaces(), default_bundle_member_interfaces(), dot1q_mode(),
+                native_vlan(), tagged_vlans(), tagged_all(), has_nac(), nac_control_direction_in(),
+                nac_host_mode(), nac_mab_first(), nac_max_dot1x_clients(), nac_max_mab_clients(),
+                duplex(), poe(), speed(), siblings_text(&mr_if), sibling_views(&mr_if));
         }
     }
 }
 
-#[allow(clippy::too_many_lines, clippy::cognitive_complexity)]
-fn run_hier_config_core_tree_driver_check(scenario_name: &str, _p: &serde_json::Value) {
+fn run_hier_config_core_tree_driver_check() {
     assert_ne!(core_version(), "");
 
-    // 1. Arena & Children & Node direct operations.
+    // 1. Arena, Children, Node
     let mut arena: Arena<String> = Arena::default();
     assert!(arena.is_empty());
     let mut arena_cap: Arena<String> = Arena::with_capacity(8);
-    let id0 = arena_cap.insert("a".to_string());
-    let id1 = arena_cap.insert("b".to_string());
+    let (id0, id1) = (arena_cap.insert("a".into()), arena_cap.insert("b".into()));
     assert_eq!(arena_cap.get(id0).map(String::as_str), Some("a"));
     if let Some(s) = arena_cap.get_mut(id0) {
-        *s = "a2".to_string();
+        *s = "a2".into();
     }
     assert_eq!(arena_cap[id0], "a2");
-    arena_cap[id1] = "b2".to_string();
+    arena_cap[id1] = "b2".into();
     for (_, val) in arena_cap.iter_mut() {
         val.push('!');
     }
-    let removed = arena_cap.remove(id1);
-    assert_eq!(removed.as_deref(), Some("b2!"));
+    assert_eq!(arena_cap.remove(id1).as_deref(), Some("b2!"));
     assert!(arena_cap.remove(id1).is_none());
-    let _id2 = arena_cap.insert("c".to_string());
+    let _ = arena_cap.insert("c".into());
     arena_cap.clear();
     assert!(arena_cap.is_empty());
-    let _ = arena.insert("x".to_string());
+    let _ = arena.insert("x".into());
 
     let mut node_arena: Arena<Node> = Arena::new();
-    let n1 = node_arena.insert(Node::new("alpha", None));
-    let n2 = node_arena.insert(Node::new("beta", None));
+    let (n1, n2) = (
+        node_arena.insert(Node::new("alpha", None)),
+        node_arena.insert(Node::new("beta", None)),
+    );
     let mut ch = Children::new();
     ch.append(&Arc::clone(&node_arena[n1].text), n1, true);
     ch.append(&Arc::clone(&node_arena[n2].text), n2, true);
-    assert_eq!(ch.get_index(0), Some(n1));
-    assert_eq!(ch.index_of(n2), Some(1));
+    assert_eq!((ch.get_index(0), ch.index_of(n2)), (Some(n1), Some(1)));
     let _ = ch.set_index(0, n2, &node_arena);
     ch.rebuild_mapping(&node_arena);
-    let _keys: Vec<&str> = ch.keys().collect();
+    let _: Vec<&str> = ch.keys().collect();
     ch.delete_by_text("beta", &node_arena);
     ch.delete_by_id(n1, &node_arena);
     ch.clear();
 
     let mut node_a = Node::new("line 1", None);
-    let node_b = Node::new("line 1", None);
-    assert_eq!(node_a, node_b);
+    assert_eq!(node_a, Node::new("line 1", None));
     assert_eq!(node_a.instances(), []);
     assert!(node_a.facts().is_empty());
-    node_a.facts_mut().insert("k".to_string(), "v".to_string());
+    node_a.facts_mut().insert("k".into(), "v".into());
     assert_eq!(node_a.facts().get("k").map(String::as_str), Some("v"));
 
-    // 2. TextMatch, MatchRule, Platform::from_str/as_str/ops.
-    assert!(TextMatch::equals("abc", "abc"));
-    assert!(TextMatch::startswith("abcdef", "abc"));
-    assert!(TextMatch::endswith("abcdef", "def"));
-    assert!(TextMatch::contains("abcdef", "cde"));
+    // 2. TextMatch, MatchRule, Platform
+    assert!(TextMatch::equals("abc", "abc") && TextMatch::startswith("abcdef", "abc"));
+    assert!(TextMatch::endswith("abcdef", "def") && TextMatch::contains("abcdef", "cde"));
     assert!(TextMatch::contains_or_endswith("abcdef", "def"));
     assert!(TextMatch::re_search("ip address 10.0.0.1", r"\d+\.\d+").expect("re_search"));
-
-    let mr_new = MatchRule::new();
-    assert!(mr_new.is_match("anything"));
-    assert!(MatchRule::equals("foo").is_match("foo"));
-    assert!(MatchRule::endswith("bar").is_match("foobar"));
-    assert!(MatchRule::contains("ob").is_match("foobar"));
+    assert!(MatchRule::new().is_match("anything") && MatchRule::equals("foo").is_match("foo"));
+    assert!(
+        MatchRule::endswith("bar").is_match("foobar")
+            && MatchRule::contains("ob").is_match("foobar")
+    );
     assert!(!MatchRule::re_search("[invalid").is_match("foo"));
 
-    for p_name in [
-        "arista_eos",
-        "aruba_aoscx",
-        "cisco_ios",
-        "cisco_nxos",
-        "cisco_xr",
-        "fortinet_fortios",
-        "generic",
-        "hp_comware5",
-        "hp_procurve",
-        "huawei_vrp",
-        "juniper_junos",
-        "nokia_srl",
-        "ruckus_fastiron",
-        "vyos",
-        "ios",
-        "eos",
-        "nxos",
-        "iosxr",
-        "junos",
-    ] {
+    for p_name in "arista_eos aruba_aoscx cisco_ios cisco_nxos cisco_xr fortinet_fortios generic \
+         hp_comware5 hp_procurve huawei_vrp juniper_junos nokia_srl ruckus_fastiron vyos ios eos nxos iosxr junos"
+        .split_whitespace()
+    {
         let parsed: Platform = p_name.parse().expect("known platform");
         assert_ne!(parsed.as_str(), "");
         let _ = parsed.ops();
     }
     assert!("not_a_platform".parse::<Platform>().is_err());
 
-    // 3. regex_cache: Python syntax translation, python_replacement escapes, compile_uncached, rule_regex, CachedRegex.
-    let re_named = regex_cache::rule_regex(r"(?P<iface>Gi\d+/\d+)").expect("rule_regex");
-    assert!(re_named.is_match("Gi0/1"));
+    // 3. regex_cache
+    assert!(
+        regex_cache::rule_regex(r"(?P<iface>Gi\d+/\d+)")
+            .expect("rule_regex")
+            .is_match("Gi0/1")
+    );
     assert!(regex_cache::rule_regex("[unclosed").is_err());
-    let re_backref =
-        regex_cache::MatchRegex::cached(r"(?P<iface>Gi\d+/\d+) (?P=iface)").expect("fancy backref");
-    assert!(re_backref.is_match("Gi0/1 Gi0/1").expect("backref match"));
+    assert!(
+        regex_cache::MatchRegex::cached(r"(?P<iface>Gi\d+/\d+) (?P=iface)")
+            .expect("fancy")
+            .is_match("Gi0/1 Gi0/1")
+            .expect("m")
+    );
+    assert!(
+        regex_cache::MatchRegex::cached(r"^interface\s+\S+")
+            .expect("cached")
+            .is_match("interface Gi0/0")
+            .expect("m")
+    );
     let re_cap = regex_cache::compile_uncached(r"(?P<name>\w+)-(\d+)").expect("compile_uncached");
     for repl in [r"\1-\2", r"\g<1>-\g<name>", r"\n\t\r\\", r"\a\b\f\v\x41"] {
         let _ = regex_cache::python_replacement(&re_cap, repl);
     }
-    let cached_re = regex_cache::MatchRegex::cached(r"^interface\s+\S+").expect("cached");
-    assert!(cached_re.is_match("interface Gi0/0").expect("is_match"));
 
-    // 4. Driver rules: custom negation strategies, negate_with regex captures, idempotency_key (regex/prefix/suffix/contains), validate_regexes.
-    let default_drv = Driver::default();
-    assert_eq!(default_drv.rules.indentation, 2);
-    let mut custom_drv = Driver::for_platform(Platform::CiscoIos);
-    custom_drv.rules.negation.push(NegationRule {
-        strategy: NegationStrategy::Replace,
-        match_rules: vec![MatchRule::startswith("logging buffered ")],
-        use_cmd: "no logging buffered".to_string(),
-        search: String::new(),
-        replace: String::new(),
-    });
-    custom_drv.rules.negation.push(NegationRule {
-        strategy: NegationStrategy::Default,
-        match_rules: vec![MatchRule::startswith("speed ")],
-        use_cmd: String::new(),
-        search: String::new(),
-        replace: String::new(),
-    });
-    custom_drv.rules.negation.push(NegationRule {
-        strategy: NegationStrategy::RegexSub,
-        match_rules: vec![MatchRule::startswith("snmp-server host ")],
-        use_cmd: String::new(),
-        search: r"^(no snmp-server host \S+).*$".to_string(),
-        replace: r"\1".to_string(),
-    });
+    // 4. Driver rules
+    assert_eq!(Driver::default().rules.indentation, 2);
+    let mut custom_drv = drv(Platform::CiscoIos);
+    let neg_rule = |strategy, pat, use_cmd: &str, search: &str, replace: &str| NegationRule {
+        strategy,
+        match_rules: vec![mr_sw(pat)],
+        use_cmd: use_cmd.into(),
+        search: search.into(),
+        replace: replace.into(),
+    };
+    custom_drv.rules.negation.extend([
+        neg_rule(
+            NegationStrategy::Replace,
+            "logging buffered ",
+            "no logging buffered",
+            "",
+            "",
+        ),
+        neg_rule(NegationStrategy::Default, "speed ", "", "", ""),
+        neg_rule(
+            NegationStrategy::RegexSub,
+            "snmp-server host ",
+            "",
+            r"^(no snmp-server host \S+).*$",
+            r"\1",
+        ),
+    ]);
     custom_drv.rules.negate_with.push(NegationDefaultWithRule {
         match_rules: vec![MatchRule::re_search(r"^mtu (\d+)$")],
-        use_cmd: r"default mtu \1".to_string(),
+        use_cmd: r"default mtu \1".into(),
     });
     custom_drv
         .rules
@@ -1756,24 +1658,18 @@ fn run_hier_config_core_tree_driver_check(scenario_name: &str, _p: &serde_json::
         .push(NegationDefaultWhenRule {
             match_rules: vec![MatchRule::endswith("duplex auto")],
         });
-    custom_drv
-        .rules
-        .idempotent_commands
-        .push(IdempotentCommandsRule {
-            match_rules: vec![MatchRule::re_search(r"^description (.+)$")],
-        });
-    custom_drv
-        .rules
-        .idempotent_commands
-        .push(IdempotentCommandsRule {
-            match_rules: vec![MatchRule::endswith(" keepalive")],
-        });
-    custom_drv
-        .rules
-        .idempotent_commands
-        .push(IdempotentCommandsRule {
-            match_rules: vec![MatchRule::contains(" bandwidth ")],
-        });
+    for mr in [
+        MatchRule::re_search(r"^description (.+)$"),
+        MatchRule::endswith(" keepalive"),
+        MatchRule::contains(" bandwidth "),
+    ] {
+        custom_drv
+            .rules
+            .idempotent_commands
+            .push(IdempotentCommandsRule {
+                match_rules: vec![mr],
+            });
+    }
     custom_drv
         .rules
         .idempotent_commands_avoid
@@ -1781,125 +1677,89 @@ fn run_hier_config_core_tree_driver_check(scenario_name: &str, _p: &serde_json::
             match_rules: vec![MatchRule::equals("description keep-me")],
         });
     custom_drv.rules.full_text_sub.push(FullTextSubRule {
-        search: "OLD_TOKEN".to_string(),
-        replace: "NEW_TOKEN".to_string(),
+        search: "OLD_TOKEN".into(),
+        replace: "NEW_TOKEN".into(),
     });
     custom_drv
         .rules
         .sectional_exiting
         .push(SectionalExitingRule {
-            match_rules: vec![MatchRule::startswith("router ospf ")],
-            exit_text: "exit".to_string(),
+            match_rules: vec![mr_sw("router ospf ")],
+            exit_text: "exit".into(),
             exit_text_parent_level: true,
         });
     custom_drv.rules.unused_objects.push(UnusedObjectRule {
-        match_rules: vec![MatchRule::startswith("ip access-list extended ")],
-        name_re: r"^ip access-list extended (?P<name>\S+)$".to_string(),
+        match_rules: vec![mr_sw("ip access-list extended ")],
+        name_re: r"^ip access-list extended (?P<name>\S+)$".into(),
         reference_locations: vec![ReferenceLocation {
-            match_rules: vec![
-                MatchRule::startswith("interface "),
-                MatchRule::startswith("ip access-group "),
-            ],
-            reference_re: r"^ip access-group {name}\b".to_string(),
+            match_rules: vec![mr_sw("interface "), mr_sw("ip access-group ")],
+            reference_re: r"^ip access-group {name}\b".into(),
         }],
     });
     assert!(custom_drv.rules.validate_regexes().is_ok());
 
     let mut bad_rules = DriverRules::default();
     bad_rules.full_text_sub.push(FullTextSubRule {
-        search: "[bad".to_string(),
-        replace: "x".to_string(),
+        search: "[bad".into(),
+        replace: "x".into(),
     });
     assert!(bad_rules.validate_regexes().is_err());
 
-    let _ = custom_drv.swap_negation("no shutdown");
-    let _ = custom_drv.swap_negation("shutdown");
     let match_line = |line: &str| {
         let owned = line.to_string();
         move |rules: &[MatchRule]| rules.len() == 1 && rules[0].is_match(&owned)
     };
+    let _ = (
+        custom_drv.swap_negation("no shutdown"),
+        custom_drv.swap_negation("shutdown"),
+    );
     let _ =
         custom_drv.compute_negation("logging buffered 4096", match_line("logging buffered 4096"));
-    let _ = custom_drv.try_compute_negation("speed 1000", match_line("speed 1000"));
-    let _ = custom_drv.try_compute_negation(
-        "snmp-server host 10.0.0.1 public",
-        match_line("snmp-server host 10.0.0.1 public"),
-    );
-    let _ = custom_drv.try_compute_negation("mtu 9000", match_line("mtu 9000"));
+    for line in ["speed 1000", "snmp-server host 10.0.0.1 public", "mtu 9000"] {
+        let _ = custom_drv.try_compute_negation(line, match_line(line));
+    }
     let _ = custom_drv.sectional_exit(true, match_line("router ospf 1"));
-    let _ = custom_drv.try_idempotency_key(
-        &["description hello"],
-        &[MatchRule::re_search(r"^description (.+)$")],
-    );
-    let _ =
-        custom_drv.try_idempotency_key(&["link keepalive"], &[MatchRule::endswith(" keepalive")]);
-    let _ = custom_drv.try_idempotency_key(
-        &["set bandwidth 100"],
-        &[MatchRule::contains(" bandwidth ")],
-    );
+    for (line, rule) in [
+        (
+            "description hello",
+            MatchRule::re_search(r"^description (.+)$"),
+        ),
+        ("link keepalive", MatchRule::endswith(" keepalive")),
+        ("set bandwidth 100", MatchRule::contains(" bandwidth ")),
+    ] {
+        let _ = custom_drv.try_idempotency_key(&[line], &[rule]);
+    }
 
-    // 5. Tree deep operations, dump/load_from_dump, unused_objects, cisco_style_text, tags, callbacks, banners.
+    // 5. Tree deep operations, dump/reload, callbacks
     let mut t = Tree::new(custom_drv);
-    let banner_cfg = concat!(
-        "hostname OLD_TOKEN\r\n",
-        "banner motd ^C\r\n",
-        "Welcome line 1\r\n",
-        "Welcome line 2\r\n",
-        "^C\r\n",
-        "ip access-list extended USED_ACL\r\n",
-        " permit ip any any\r\n",
-        "ip access-list extended UNUSED_ACL\r\n",
-        " permit ip any any\r\n",
-        "interface GigabitEthernet0/0\r\n",
-        "\tdescription   multi   space\r\n",
-        " ip access-group USED_ACL in\r\n",
-        " mtu 9000\r\n",
-        "router ospf 1\r\n",
-        " router-id 1.1.1.1\r\n",
-    );
+    let banner_cfg = "hostname OLD_TOKEN\r\nbanner motd ^C\r\nWelcome line 1\r\nWelcome line 2\r\n^C\r\n\
+        ip access-list extended USED_ACL\r\n permit ip any any\r\nip access-list extended UNUSED_ACL\r\n permit ip any any\r\n\
+        interface GigabitEthernet0/0\r\n\tdescription   multi   space\r\n ip access-group USED_ACL in\r\n mtu 9000\r\n\
+        router ospf 1\r\n router-id 1.1.1.1\r\n";
     load_from_str(&mut t, banner_cfg).expect("load banner_cfg");
-    assert!(!t.is_empty());
-    assert!(t.len() > 5);
+    assert!(!t.is_empty() && t.len() > 5);
     t.apply_callback(|tr| {
         let _ = tr.node_count(tr.root);
     });
-    let _unused = t.try_unused_objects().expect("try_unused_objects");
-    let _is_ref = t
-        .try_is_object_referenced(
-            "USED_ACL",
-            &t.driver.rules.unused_objects[0].reference_locations,
-        )
-        .expect("try_is_object_referenced");
-    let _ = t.is_object_referenced(
-        "UNUSED_ACL",
-        &t.driver.rules.unused_objects[0].reference_locations,
-    );
+    let ref_locs = &t.driver.rules.unused_objects[0].reference_locations;
+    let _ = t.try_unused_objects().expect("try_unused_objects");
+    let _ = t
+        .try_is_object_referenced("USED_ACL", ref_locs)
+        .expect("ref");
+    let _ = t.is_object_referenced("UNUSED_ACL", ref_locs);
 
     let root = t.root;
-    let if_id = t
-        .get_child(root, &MatchRule::startswith("interface "))
-        .expect("if_id");
-    let _ = t.depth(if_id);
-    let _ = t.indentation(if_id);
-    let _ = t.all_children(root);
-    let _ = t.sorted_children(root);
-    let _ = t.all_children_sorted(root);
-    let _ = t.descendants(root).size_hint();
-    let _ = t.cisco_style_text(if_id, TextStyle::WithoutComments, None);
-    let _ = t.cisco_style_text(if_id, TextStyle::Merged, Some("tag1"));
-    let _ = t.cisco_style_text(if_id, TextStyle::WithComments, None);
-    let ospf_id = t
-        .get_child(root, &MatchRule::startswith("router ospf "))
-        .expect("ospf_id");
+    let if_id = t.get_child(root, &mr_sw("interface ")).expect("if_id");
+    let ospf_id = t.get_child(root, &mr_sw("router ospf ")).expect("ospf_id");
     assert!(t.sectional_exit_text_parent_level(ospf_id));
-    let _ = t.compute_negation(if_id);
-    let _ = t.try_compute_negation(if_id);
-    let _ = t.try_negate_with(if_id);
-    let _ = t.use_sectional_overwrite(if_id);
-
-    let mut tag_set = BTreeSet::new();
-    tag_set.insert("edge".to_string());
-    t.set_tags(if_id, tag_set);
+    touch_methods!(t => depth(if_id), indentation(if_id), all_children(root), sorted_children(root),
+        all_children_sorted(root), compute_negation(if_id), try_compute_negation(if_id),
+        try_negate_with(if_id), use_sectional_overwrite(if_id),
+        cisco_style_text(if_id, TextStyle::WithoutComments, None),
+        cisco_style_text(if_id, TextStyle::Merged, Some("tag1")),
+        cisco_style_text(if_id, TextStyle::WithComments, None));
+    let _ = t.descendants(root).size_hint();
+    t.set_tags(if_id, BTreeSet::from(["edge".into()]));
     assert!(t.tags(if_id).contains("edge"));
     let _ = t.all_children_sorted_by_tags(root, &["edge"], &[]);
 
@@ -1925,7 +1785,6 @@ fn run_hier_config_core_tree_driver_check(scenario_name: &str, _p: &serde_json::
     t.rebuild_children_mapping(root);
     t.delete_child(c1);
 
-    // Dump & reload round-trip.
     let dump = t.dump();
     let mut t_reloaded = Tree::for_platform(Platform::CiscoIos);
     t_reloaded.load_from_dump(&dump).expect("load_from_dump");
@@ -1933,63 +1792,52 @@ fn run_hier_config_core_tree_driver_check(scenario_name: &str, _p: &serde_json::
         t.lines(t.root, false),
         t_reloaded.lines(t_reloaded.root, false)
     );
-    let _t_from_dump =
-        from_dump(Driver::for_platform(Platform::CiscoIos), &dump).expect("from_dump");
+    let _ = from_dump(drv(Platform::CiscoIos), &dump).expect("from_dump");
 
-    // Fast-path callbacks.
     let fast_lines = ["hostname cb-rtr", "interface Gi0/0", " no shutdown"];
     let mut t_cb = Tree::for_platform(Platform::CiscoIos);
-    load_fast_with_callbacks(
-        &mut t_cb,
-        &fast_lines,
-        true,
-        [|tr: &mut Tree| {
-            assert!(!tr.is_empty());
-        }],
-    )
-    .expect("load_fast_with_callbacks");
-    let _ = parse_fast_with_callbacks(
-        Driver::for_platform(Platform::CiscoIos),
-        &fast_lines,
-        true,
-        [|tr: &mut Tree| {
-            assert!(!tr.is_empty());
-        }],
-    )
-    .expect("parse_fast_with_callbacks");
+    let cb = [|tr: &mut Tree| assert!(!tr.is_empty())];
+    load_fast_with_callbacks(&mut t_cb, &fast_lines, true, cb).expect("load_fast_cb");
+    let _ = parse_fast_with_callbacks(drv(Platform::CiscoIos), &fast_lines, true, cb)
+        .expect("parse_fast_cb");
 
-    // 6. Platform-specific post-load & negation hooks across all remaining platforms.
+    // 6. Platform post-load & negation hooks
     assert_eq!(
         expand_range("1-3,5,7-8").expect("expand_range"),
         vec![1, 2, 3, 5, 7, 8]
     );
     assert!(expand_range("5-2").is_err());
-
-    let hp_cfg = "hostname hp-sw\ndevice-profile name \"ap-prof\"\n untagged-vlan 10\n tagged-vlan 20,30\n exit\nvlan 10\n name \"USERS\"\n untagged 1-3,A1-A2\n tagged Trk1\n exit\naaa port-access authenticator 1-2\n";
-    let xr_cfg = "hostname xr-1\n!\ninterface GigabitEthernet0/0/0/0\n ! link comment\n ipv4 address 10.0.0.1 255.255.255.0\n!\n";
-    let ios_acl_cfg = "ip access-list extended V4\n remark test remark\n 10 permit ip any any\nipv6 access-list V6\n sequence 10 permit ipv6 any any\n";
-    let aoscx_cfg = "interface 1/1/1\n vlan trunk allowed 10,20-22\n";
-    let fg_cfg = "config system global\n set alias \"line1\nline2\"\n set hostname \"fg-1\"\nend\n";
     for (p, cfg) in [
-        (Platform::HpProcurve, hp_cfg),
-        (Platform::CiscoIos, ios_acl_cfg),
-        (Platform::ArubaAoscx, aoscx_cfg),
+        (
+            Platform::HpProcurve,
+            "hostname hp-sw\ndevice-profile name \"ap-prof\"\n untagged-vlan 10\n tagged-vlan 20,30\n exit\nvlan 10\n name \"USERS\"\n untagged 1-3,A1-A2\n tagged Trk1\n exit\naaa port-access authenticator 1-2\n",
+        ),
+        (
+            Platform::CiscoIos,
+            "ip access-list extended V4\n remark test remark\n 10 permit ip any any\nipv6 access-list V6\n sequence 10 permit ipv6 any any\n",
+        ),
+        (
+            Platform::ArubaAoscx,
+            "interface 1/1/1\n vlan trunk allowed 10,20-22\n",
+        ),
     ] {
         let _ = Tree::from_str(p, cfg).expect("platform post-load");
     }
-    let xr_tree = Tree::from_str(Platform::CiscoXr, xr_cfg).expect("cisco_xr post-load");
-    if let Some(hn_id) = xr_tree.get_child(xr_tree.root, &MatchRule::startswith("hostname ")) {
+    let xr_tree = Tree::from_str(Platform::CiscoXr, "hostname xr-1\n!\ninterface GigabitEthernet0/0/0/0\n ! link comment\n ipv4 address 10.0.0.1 255.255.255.0\n!\n").expect("cisco_xr");
+    if let Some(hn_id) = xr_tree.get_child(xr_tree.root, &mr_sw("hostname ")) {
         let _ = xr_tree.is_idempotent_command(hn_id, &xr_tree, &[hn_id]);
     }
-    let fg_tree = Tree::from_str(Platform::FortinetFortios, fg_cfg).expect("fortios multiline");
+    let fg_tree = Tree::from_str(
+        Platform::FortinetFortios,
+        "config system global\n set alias \"line1\nline2\"\n set hostname \"fg-1\"\nend\n",
+    )
+    .expect("fortios");
     let _ = (
         fg_tree.driver.swap_negation("set hostname \"fg-1\""),
         fg_tree.driver.swap_negation("unset hostname"),
     );
-
-    let vrp_drv = Driver::for_platform(Platform::HuaweiVrp);
-    assert_eq!(vrp_drv.swap_negation("shutdown"), "undo shutdown");
-    assert_eq!(vrp_drv.swap_negation("undo shutdown"), "shutdown");
+    let vrp_drv = drv(Platform::HuaweiVrp);
+    assert_eqs!(vrp_drv.swap_negation("shutdown") => "undo shutdown", vrp_drv.swap_negation("undo shutdown") => "shutdown");
     for (p, pos, neg) in [
         (
             Platform::NokiaSrl,
@@ -2007,11 +1855,9 @@ fn run_hier_config_core_tree_driver_check(scenario_name: &str, _p: &serde_json::
             "delete system host-name",
         ),
     ] {
-        let d = Driver::for_platform(p);
+        let d = drv(p);
         let _ = (d.swap_negation(pos), d.swap_negation(neg));
     }
-
-    let _ = scenario_name;
 }
 
 fn run_bgp_ir_and_nat_acl_deep_invariants_check(scenario_name: &str) {
@@ -2029,58 +1875,65 @@ fn run_bgp_ir_and_nat_acl_deep_invariants_check(scenario_name: &str) {
     };
     use hier_config_ir::firewall::{FilterInterfaceMatch, InterfaceFilterContext};
     use hier_config_ir::routing::{BgpConditionalAdvertisement, BgpConditionalInjection};
-    use hier_config_ir::{
-        NatDirection, NatKind, NatPool, NatRule, PbrEntry, PbrPolicy, StaticRoute,
-        StaticRouteNextHop,
-    };
+    use hier_config_ir::{NatDirection, NatKind, NatPool, NatRule, PbrEntry, PbrPolicy};
 
-    let mk_flow = flow;
-    let lower_ios = parse_ios;
-
-    // =========================================================================
-    // 1. control_plane.rs Wave 2 IR-only BGP/VRF paths:
-    //    - export_active_rib_routes (with distribute_list_out/in, filter_list_out/in,
-    //      connected + static routes, export/import policies)
-    //    - conditional_injections (copy_attributes true & false, missing exist_map)
-    //    - conditional_advertisements (exist-map & non-exist-map true/false)
-    //    - advertise_external (iBGP best path + eBGP backup advertised to iBGP peer)
-    //    - auto_summary (Class A /8 and Class C /24 classful origination)
-    //    - resolution_import_policy (permitted NH, denied NH, missing policy name)
-    //    - StaticRouteNextHop::NextVrf (inter-VRF static routing + FIB/traceroute)
-    //    - converge_bgp_with_seed (multi-seed determinism)
-    // =========================================================================
+    type BgpRouterSpec<'a> = (
+        &'a str,
+        &'a str,
+        &'a str,
+        &'a str,
+        u32,
+        &'a str,
+        &'a [&'a str],
+    );
+    type NatCase<'a> = (
+        &'a str,
+        Option<&'a str>,
+        NatDirection,
+        &'a str,
+        &'a str,
+        Option<(u16, u16, u16, bool)>,
+        &'a str,
+    );
 
     let ios_bgp = |name: &str,
                    extra: &str,
-                   ifaces: &[(&str, &str, &str)],
-                   null_nets: &[&str],
+                   ifaces: &str,
+                   null_nets: &str,
                    asn: u32,
                    rid: &str,
                    nbrs: &[&str]| {
         use std::fmt::Write as _;
         let mut s = format!("hostname {name}\n{extra}");
-        for &(ifn, addr, mask) in ifaces {
+        for tok in ifaces.split_whitespace() {
+            let (ifn, cidr) = tok.split_once('=').expect("ifn=cidr");
+            let (addr, mask) = match cidr.split_once('/').expect("cidr") {
+                (a, "32") => (a, "255.255.255.255"),
+                (a, "30") => (a, "255.255.255.252"),
+                (a, "24") => (a, "255.255.255.0"),
+                _ => panic!("unsupported prefix len in {cidr}"),
+            };
             let _ = write!(
                 s,
                 "interface {ifn}\n ip address {addr} {mask}\n no shutdown\n"
             );
         }
-        for &net in null_nets {
+        for net in null_nets.split_whitespace() {
             let _ = writeln!(s, "ip route {net} 255.255.255.0 Null0");
         }
         let _ = write!(s, "router bgp {asn}\n bgp router-id {rid}\n");
-        for &net in null_nets {
+        for net in null_nets.split_whitespace() {
             let _ = writeln!(s, " network {net} mask 255.255.255.0");
         }
         for &n in nbrs {
             let _ = writeln!(s, " neighbor {n}");
         }
-        lower_ios(&s)
+        parse_ios(&s)
     };
 
     // 1a. export_active_rib_routes + conditional_injections + auto_summary + NextVrf
     let dl_lines = " permit 198.51.100.0 0.0.0.255\n permit 10.10.1.0 0.0.0.255\n permit 172.16.0.0 0.0.255.255\n permit 10.0.0.0 0.255.255.255\n permit 192.168.55.0 0.0.0.255\n";
-    let mut r_junos = lower_ios(&format!(
+    let mut r_junos = parse_ios(&format!(
         "hostname r-junos\nvrf definition BLUE\n address-family ipv4\n exit-address-family\n\
          ip prefix-list PL-ACTIVE-OUT seq 10 permit 198.51.100.0/24\nip prefix-list PL-ACTIVE-OUT seq 20 permit 10.10.1.0/24\n\
          ip prefix-list PL-ACTIVE-OUT seq 30 permit 172.16.0.0/16 le 24\nip prefix-list PL-ACTIVE-OUT seq 40 permit 10.0.0.0/8\n\
@@ -2115,42 +1968,18 @@ fn run_bgp_ir_and_nat_acl_deep_invariants_check(scenario_name: &str) {
     .into_iter()
     .map(
         |(inject_map, exist_map, copy_attributes)| BgpConditionalInjection {
-            inject_map: inject_map.to_string(),
-            exist_map: exist_map.to_string(),
+            inject_map: inject_map.into(),
+            exist_map: exist_map.into(),
             copy_attributes,
         },
     )
     .collect();
-    r_junos
-        .neutral
-        .routing
-        .static_routes
-        .push(static_route_next_vrf("default", "10.99.0.0/24", "BLUE"));
-    let last_sr = r_junos.neutral.routing.static_routes.last_mut().unwrap();
-    last_sr.admin_distance = Some(5);
-    last_sr.tag = Some(99);
+    let mut sr_vrf = static_route_next_vrf("default", "10.99.0.0/24", "BLUE");
+    sr_vrf.admin_distance = Some(5);
+    sr_vrf.tag = Some(99);
+    r_junos.neutral.routing.static_routes.push(sr_vrf);
 
-    let r_peer = ios_bgp(
-        "r-peer",
-        &format!(
-            "ip access-list standard DL-IN\n{dl_lines}ip as-path access-list 20 permit .*\nroute-map RM-IN permit 10\n set local-preference 150\n"
-        ),
-        &[
-            ("GigabitEthernet0/0", "10.10.12.2", "255.255.255.252"),
-            ("Loopback0", "10.20.0.2", "255.255.255.255"),
-        ],
-        &[],
-        65200,
-        "10.20.0.2",
-        &[
-            "10.10.12.1 remote-as 65100",
-            "10.10.12.1 route-map RM-IN in",
-            "10.10.12.1 distribute-list DL-IN in",
-            "10.10.12.1 filter-list 20 in",
-        ],
-    );
-
-    // 1b. conditional_advertisements (exist-map & non-exist-map)
+    // 1b-1d. Build remaining BGP routers from a single table
     let mut cond_extra = String::new();
     for (name, net) in [
         ("COND-TRIGGER", "10.50.0.0/24"),
@@ -2166,25 +1995,43 @@ fn run_bgp_ir_and_nat_acl_deep_invariants_check(scenario_name: &str) {
             "ip prefix-list PL-{name} seq 10 permit {net}\nroute-map RM-{name} permit 10\n match ip address prefix-list PL-{name}\n"
         );
     }
-    let mut r_cond = ios_bgp(
-        "r-cond",
-        &cond_extra,
-        &[
-            ("GigabitEthernet0/0", "10.50.12.1", "255.255.255.252"),
-            ("Loopback0", "10.50.255.1", "255.255.255.255"),
-        ],
-        &[
-            "10.50.0.0",
-            "10.50.1.0",
-            "10.50.2.0",
-            "10.50.3.0",
-            "10.50.4.0",
-        ],
-        65150,
-        "10.50.255.1",
-        &["10.50.12.2 remote-as 65250"],
+    let peer_extra = format!(
+        "ip access-list standard DL-IN\n{dl_lines}ip as-path access-list 20 permit .*\nroute-map RM-IN permit 10\n set local-preference 150\n"
     );
-    if let Some(nbr) = default_bgp_mut(&mut r_cond)
+    let res_extra = "ip prefix-list PL-ALLOW-NH seq 10 permit 10.77.1.0/24\nroute-map RM-ALLOW-NH permit 10\n match ip address prefix-list PL-ALLOW-NH\n";
+    let bdr2_extra = "route-map RM-HIGH-LP permit 10\n set local-preference 200\n";
+
+    #[rustfmt::skip]
+    let specs: &[BgpRouterSpec<'_>] = &[
+        ("r-peer", &peer_extra, "GigabitEthernet0/0=10.10.12.2/30 Loopback0=10.20.0.2/32", "", 65200, "10.20.0.2",
+            &["10.10.12.1 remote-as 65100", "10.10.12.1 route-map RM-IN in", "10.10.12.1 distribute-list DL-IN in", "10.10.12.1 filter-list 20 in"]),
+        ("r-cond", &cond_extra, "GigabitEthernet0/0=10.50.12.1/30 Loopback0=10.50.255.1/32", "10.50.0.0 10.50.1.0 10.50.2.0 10.50.3.0 10.50.4.0", 65150, "10.50.255.1",
+            &["10.50.12.2 remote-as 65250"]),
+        ("r-cond-peer", "", "GigabitEthernet0/0=10.50.12.2/30 Loopback0=10.50.255.2/32", "", 65250, "10.50.255.2",
+            &["10.50.12.1 remote-as 65150"]),
+        ("r-ext", "", "GigabitEthernet0/0=10.60.1.1/30 GigabitEthernet0/1=10.60.2.1/30 Loopback0=192.0.2.1/32", "192.0.2.0", 65400, "192.0.2.1",
+            &["10.60.1.2 remote-as 65300", "10.60.2.2 remote-as 65300"]),
+        ("r-bdr1", "", "GigabitEthernet0/0=10.60.1.2/30 GigabitEthernet0/1=10.60.12.1/30 GigabitEthernet0/2=10.60.13.1/30 Loopback0=10.60.255.1/32", "", 65300, "10.60.255.1",
+            &["10.60.1.1 remote-as 65400", "10.60.12.2 remote-as 65300", "10.60.13.2 remote-as 65300", "10.60.13.2 next-hop-self"]),
+        ("r-bdr2", bdr2_extra, "GigabitEthernet0/0=10.60.2.2/30 GigabitEthernet0/1=10.60.12.2/30 Loopback0=10.60.255.2/32", "", 65300, "10.60.255.2",
+            &["10.60.2.1 remote-as 65400", "10.60.2.1 route-map RM-HIGH-LP in", "10.60.12.1 remote-as 65300", "10.60.12.1 next-hop-self"]),
+        ("r-core", "", "GigabitEthernet0/0=10.60.13.2/30 Loopback0=10.60.255.3/32", "", 65300, "10.60.255.3",
+            &["10.60.13.1 remote-as 65300"]),
+        ("r-res", res_extra, "GigabitEthernet0/0=10.77.1.1/24 GigabitEthernet0/1=10.77.2.1/24 Loopback0=10.77.255.1/32", "", 65700, "10.77.255.1",
+            &["10.77.1.2 remote-as 65701", "10.77.2.2 remote-as 65702"]),
+        ("r-res-p1", "", "GigabitEthernet0/0=10.77.1.2/24", "10.77.10.0", 65701, "10.77.1.2", &["10.77.1.1 remote-as 65700"]),
+        ("r-res-p2", "", "GigabitEthernet0/0=10.77.2.2/24", "10.77.20.0", 65702, "10.77.2.2", &["10.77.2.1 remote-as 65700"]),
+    ];
+    let mut devs: BTreeMap<String, NeutralDeviceConfig> = specs
+        .iter()
+        .map(|&(name, extra, ifaces, nets, asn, rid, nbrs)| {
+            (
+                name.to_string(),
+                ios_bgp(name, extra, ifaces, nets, asn, rid, nbrs),
+            )
+        })
+        .collect();
+    if let Some(nbr) = default_bgp_mut(devs.get_mut("r-cond").expect("r-cond"))
         .neighbors
         .get_mut(&v4_ip(10, 50, 12, 2))
     {
@@ -2196,145 +2043,25 @@ fn run_bgp_ir_and_nat_acl_deep_invariants_check(scenario_name: &str) {
             ("MISSING-ADV-MAP", "RM-COND-TRIGGER", true),
         ]
         .into_iter()
-        .map(
-            |(advertise_map, condition_map, advertise_when_exists)| BgpConditionalAdvertisement {
-                advertise_map: advertise_map.to_string(),
-                condition_map: condition_map.to_string(),
-                advertise_when_exists,
-            },
-        )
+        .map(|(a, c, e)| BgpConditionalAdvertisement {
+            advertise_map: a.into(),
+            condition_map: c.into(),
+            advertise_when_exists: e,
+        })
         .collect();
     }
-    let r_cond_peer = ios_bgp(
-        "r-cond-peer",
-        "",
-        &[
-            ("GigabitEthernet0/0", "10.50.12.2", "255.255.255.252"),
-            ("Loopback0", "10.50.255.2", "255.255.255.255"),
-        ],
-        &[],
-        65250,
-        "10.50.255.2",
-        &["10.50.12.1 remote-as 65150"],
-    );
-
-    // 1c. advertise_external (r-bdr1 prefers iBGP from r-bdr2 with LP 200, but still
-    //     advertises its eBGP backup from r-ext to iBGP peer r-core)
-    let r_ext = ios_bgp(
-        "r-ext",
-        "",
-        &[
-            ("GigabitEthernet0/0", "10.60.1.1", "255.255.255.252"),
-            ("GigabitEthernet0/1", "10.60.2.1", "255.255.255.252"),
-            ("Loopback0", "192.0.2.1", "255.255.255.255"),
-        ],
-        &["192.0.2.0"],
-        65400,
-        "192.0.2.1",
-        &["10.60.1.2 remote-as 65300", "10.60.2.2 remote-as 65300"],
-    );
-    let mut r_bdr1 = ios_bgp(
-        "r-bdr1",
-        "",
-        &[
-            ("GigabitEthernet0/0", "10.60.1.2", "255.255.255.252"),
-            ("GigabitEthernet0/1", "10.60.12.1", "255.255.255.252"),
-            ("GigabitEthernet0/2", "10.60.13.1", "255.255.255.252"),
-            ("Loopback0", "10.60.255.1", "255.255.255.255"),
-        ],
-        &[],
-        65300,
-        "10.60.255.1",
-        &[
-            "10.60.1.1 remote-as 65400",
-            "10.60.12.2 remote-as 65300",
-            "10.60.13.2 remote-as 65300",
-            "10.60.13.2 next-hop-self",
-        ],
-    );
-    if let Some(nbr) = default_bgp_mut(&mut r_bdr1)
+    if let Some(nbr) = default_bgp_mut(devs.get_mut("r-bdr1").expect("r-bdr1"))
         .neighbors
         .get_mut(&ip("10.60.13.2"))
     {
         nbr.advertise_external = true;
     }
-    let r_bdr2 = ios_bgp(
-        "r-bdr2",
-        "route-map RM-HIGH-LP permit 10\n set local-preference 200\n",
-        &[
-            ("GigabitEthernet0/0", "10.60.2.2", "255.255.255.252"),
-            ("GigabitEthernet0/1", "10.60.12.2", "255.255.255.252"),
-            ("Loopback0", "10.60.255.2", "255.255.255.255"),
-        ],
-        &[],
-        65300,
-        "10.60.255.2",
-        &[
-            "10.60.2.1 remote-as 65400",
-            "10.60.2.1 route-map RM-HIGH-LP in",
-            "10.60.12.1 remote-as 65300",
-            "10.60.12.1 next-hop-self",
-        ],
-    );
-    let r_core = ios_bgp(
-        "r-core",
-        "",
-        &[
-            ("GigabitEthernet0/0", "10.60.13.2", "255.255.255.252"),
-            ("Loopback0", "10.60.255.3", "255.255.255.255"),
-        ],
-        &[],
-        65300,
-        "10.60.255.3",
-        &["10.60.13.1 remote-as 65300"],
-    );
+    default_bgp_mut(devs.get_mut("r-res").expect("r-res")).resolution_import_policy =
+        Some("RM-ALLOW-NH".into());
+    let r_res_p1 = devs["r-res-p1"].clone();
 
-    // 1d. resolution_import_policy (permitted NH 10.77.1.2 vs denied NH 10.77.2.2)
-    let mut r_res = ios_bgp(
-        "r-res",
-        "ip prefix-list PL-ALLOW-NH seq 10 permit 10.77.1.0/24\nroute-map RM-ALLOW-NH permit 10\n match ip address prefix-list PL-ALLOW-NH\n",
-        &[
-            ("GigabitEthernet0/0", "10.77.1.1", "255.255.255.0"),
-            ("GigabitEthernet0/1", "10.77.2.1", "255.255.255.0"),
-            ("Loopback0", "10.77.255.1", "255.255.255.255"),
-        ],
-        &[],
-        65700,
-        "10.77.255.1",
-        &["10.77.1.2 remote-as 65701", "10.77.2.2 remote-as 65702"],
-    );
-    default_bgp_mut(&mut r_res).resolution_import_policy = Some("RM-ALLOW-NH".to_string());
-    let r_res_p1 = ios_bgp(
-        "r-res-p1",
-        "",
-        &[("GigabitEthernet0/0", "10.77.1.2", "255.255.255.0")],
-        &["10.77.10.0"],
-        65701,
-        "10.77.1.2",
-        &["10.77.1.1 remote-as 65700"],
-    );
-    let r_res_p2 = ios_bgp(
-        "r-res-p2",
-        "",
-        &[("GigabitEthernet0/0", "10.77.2.2", "255.255.255.0")],
-        &["10.77.20.0"],
-        65702,
-        "10.77.2.2",
-        &["10.77.2.1 remote-as 65700"],
-    );
-
-    let snap = NetworkSnapshot::new()
-        .with_device("r-junos", r_junos)
-        .with_device("r-peer", r_peer)
-        .with_device("r-cond", r_cond)
-        .with_device("r-cond-peer", r_cond_peer)
-        .with_device("r-ext", r_ext)
-        .with_device("r-bdr1", r_bdr1)
-        .with_device("r-bdr2", r_bdr2)
-        .with_device("r-core", r_core)
-        .with_device("r-res", r_res)
-        .with_device("r-res-p1", r_res_p1.clone())
-        .with_device("r-res-p2", r_res_p2);
+    let mut snap = NetworkSnapshot::new().with_device("r-junos", r_junos);
+    snap.insert_devices(devs);
 
     let topo = snap.synthesize();
     let seed_a = converge_bgp_with_seed(&snap, &topo, 64, 42);
@@ -2343,27 +2070,21 @@ fn run_bgp_ir_and_nat_acl_deep_invariants_check(scenario_name: &str) {
         seed_a.report.converged,
         "scenario '{scenario_name}': seeded BGP did not converge"
     );
-    assert_eq!(seed_a.bgp_ribs, seed_b.bgp_ribs);
-    assert_eq!(seed_a.bgp_multipath_ribs, seed_b.bgp_multipath_ribs);
-
-    // Assert export_active_rib_routes, conditional_injections, auto_summary,
-    // conditional_advertisements, advertise_external, and resolution_import_policy:
-    let bgp_rib = |dev: &str| {
-        seed_a
-            .bgp_ribs
-            .get(&(dev.to_string(), "default".to_string()))
-            .expect("bgp rib")
-    };
-    let r_peer_bgp = bgp_rib("r-peer");
     assert_eq!(
-        r_peer_bgp[&"198.51.100.0/24".parse().expect("pfx")].origin,
+        (&seed_a.bgp_ribs, &seed_a.bgp_multipath_ribs),
+        (&seed_b.bgp_ribs, &seed_b.bgp_multipath_ribs)
+    );
+
+    let bgp_rib = |dev: &str| &seed_a.bgp_ribs[&(dev.to_string(), "default".to_string())];
+    assert_eq!(
+        bgp_rib("r-peer")[&pfx("198.51.100.0/24")].origin,
         BgpOrigin::Incomplete
     );
     assert_eq!(
-        r_peer_bgp[&"10.10.1.0/24".parse().expect("pfx")].origin,
+        bgp_rib("r-peer")[&pfx("10.10.1.0/24")].origin,
         BgpOrigin::Igp
     );
-    for (dev, pfx, present) in [
+    for (dev, net, present) in [
         ("r-peer", "203.0.113.0/24", false),
         ("r-junos", "172.16.1.0/24", true),
         ("r-junos", "172.16.2.0/24", true),
@@ -2378,25 +2099,20 @@ fn run_bgp_ir_and_nat_acl_deep_invariants_check(scenario_name: &str) {
         ("r-res", "10.77.10.0/24", true),
         ("r-res", "10.77.20.0/24", false),
     ] {
-        assert_eq!(
-            bgp_rib(dev).contains_key(&pfx.parse().expect("pfx")),
-            present,
-            "{dev} {pfx}"
-        );
+        assert_eq!(bgp_rib(dev).contains_key(&pfx(net)), present, "{dev} {net}");
     }
 
-    // Also verify missing resolution_import_policy rejects routes:
     let mut r_res_missing = ios_bgp(
         "r-res-miss",
         "",
-        &[("GigabitEthernet0/0", "10.77.1.1", "255.255.255.0")],
-        &[],
+        "GigabitEthernet0/0=10.77.1.1/24",
+        "",
         65700,
         "10.77.255.9",
         &["10.77.1.2 remote-as 65701"],
     );
     default_bgp_mut(&mut r_res_missing).resolution_import_policy =
-        Some("NONEXISTENT-RES-POL".to_string());
+        Some("NONEXISTENT-RES-POL".into());
     let snap_miss = NetworkSnapshot::new()
         .with_device("r-res-miss", r_res_missing)
         .with_device("r-res-p1", r_res_p1);
@@ -2404,27 +2120,23 @@ fn run_bgp_ir_and_nat_acl_deep_invariants_check(scenario_name: &str) {
     assert!(
         !res_miss
             .bgp_ribs
-            .get(&("r-res-miss".to_string(), "default".to_string()))
+            .get(&("r-res-miss".into(), "default".into()))
             .is_some_and(|m| m.contains_key(&pfx("10.77.10.0/24")))
     );
 
-    // Assert StaticRouteNextHop::NextVrf installs in RIB/FIB and traceroute crosses VRF:
     let dp_wave2 = Dataplane::from_snapshot(&snap);
     let tr_vrf = TracerouteEngine::new(&dp_wave2).trace(
-        &StartLocation::node_vrf("r-junos", "default"),
-        mk_flow(v4_ip(10, 10, 0, 1), v4_ip(10, 99, 0, 1)),
+        &loc("r-junos"),
+        flow(v4_ip(10, 10, 0, 1), v4_ip(10, 99, 0, 1)),
     );
-    assert!(
-        tr_vrf
-            .iter()
-            .any(|t| t.disposition == FlowDisposition::Accepted),
+    assert_trace_has!(
+        tr_vrf,
+        FlowDisposition::Accepted,
         "scenario '{scenario_name}': expected NextVrf static route to reach 10.99.0.1 in BLUE"
     );
 
-    // =========================================================================
     // 2. nat_pbr.rs deep invariants
-    // =========================================================================
-    let mut nat_ndc = lower_ios(
+    let mut nat_ndc = parse_ios(
         "hostname nat-r1\nobject-group network OG-INSIDE\n 10.1.0.0 255.255.255.0\n\
          ip access-list extended ACL-SNAT-V4\n permit ip object-group OG-INSIDE any\n\
          ipv6 access-list ACL-NAT66\n permit ipv6 2001:db8:1::/64 any\n\
@@ -2436,144 +2148,93 @@ fn run_bgp_ir_and_nat_acl_deep_invariants_check(scenario_name: &str) {
     );
     let nat_cfg = &mut nat_ndc.neutral;
     nat_cfg.security_mut().nat_pools.insert(
-        "POOL-V4".to_string(),
+        "POOL-V4".into(),
         NatPool {
-            name: "POOL-V4".to_string(),
-            start_ip: Ipv4Addr::new(203, 0, 113, 10),
-            end_ip: Ipv4Addr::new(203, 0, 113, 20),
+            name: "POOL-V4".into(),
+            start_ip: ip4("203.0.113.10"),
+            end_ip: ip4("203.0.113.20"),
             prefix_len: 24,
         },
     );
-    let (src, dst) = (NatDirection::Source, NatDirection::Destination);
-    let (st, dyn_p) = (NatKind::Static, NatKind::DynamicPool);
-    nat_cfg.security_mut().nat_rules = vec![
-        // Rule 0: VRF-scoped rule skipped for "default"
+    let (src, dst, st, dyn_p) = (
+        NatDirection::Source,
+        NatDirection::Destination,
+        NatKind::Static,
+        NatKind::DynamicPool,
+    );
+    let (g0, g1) = ("GigabitEthernet0/0", "GigabitEthernet0/1");
+    let nr = |n, d, m, t| nat_rule(n, d, st, Some(m), Some(t));
+    let nat_iface = |name, ifn: &str, m| NatRule {
+        interface: Some(ifn.into()),
+        overload: true,
+        ..nat_rule(name, src, dyn_p, Some(m), None)
+    };
+    let nat_port = |n, d, m, t, mp, tp, ifn: Option<&str>| NatRule {
+        ip_protocol: Some(6),
+        match_port: Some(mp),
+        translated_port: Some(tp),
+        interface: ifn.map(str::to_string),
+        ..nr(n, d, m, t)
+    };
+    let mut rules = vec![
         NatRule {
-            vrf: Some("OTHER".to_string()),
-            ..nat_rule(
-                "other-vrf",
-                src,
-                st,
-                Some("10.1.0.0/24"),
-                Some("198.51.100.0/24"),
-            )
+            vrf: Some("OTHER".into()),
+            ..nr("other-vrf", src, "10.1.0.0/24", "198.51.100.0/24")
         },
-        // Rule 1: Empty match rule -> false in symbolic
         nat_rule("empty-match", src, st, None, Some("198.51.100.0/24")),
-        // Rule 2: IPv4 Static /24 SNAT with L4 port translation
+        nat_port(
+            "snat-v4-port",
+            src,
+            "10.2.0.0/24",
+            "198.51.100.0/24",
+            12345,
+            54321,
+            Some(g0),
+        ),
         NatRule {
-            ip_protocol: Some(6),
-            match_port: Some(12345),
-            translated_port: Some(54321),
-            interface: Some("GigabitEthernet0/0".to_string()),
-            ..nat_rule(
-                "snat-v4-port",
-                src,
-                st,
-                Some("10.2.0.0/24"),
-                Some("198.51.100.0/24"),
-            )
-        },
-        // Rule 3: IPv4 DynamicPool SNAT via ACL + object-group
-        NatRule {
-            match_acl: Some("ACL-SNAT-V4".to_string()),
-            pool_name: Some("POOL-V4".to_string()),
+            match_acl: Some("ACL-SNAT-V4".into()),
+            pool_name: Some("POOL-V4".into()),
             overload: true,
             ..nat_rule("snat-v4-pool", src, dyn_p, None, None)
         },
-        // Rule 4: IPv4 Static /0 identity SNAT
-        nat_rule(
-            "snat-v4-zero",
-            src,
-            st,
-            Some("10.3.0.0/24"),
-            Some("0.0.0.0/0"),
-        ),
-        // Rule 5: IPv4 interface-overload SNAT
-        NatRule {
-            interface: Some("GigabitEthernet0/0".to_string()),
-            overload: true,
-            ..nat_rule("snat-v4-iface", src, dyn_p, Some("10.4.0.0/24"), None)
-        },
-        // Rule 6: IPv4 DNAT port-forwarding (/32 host)
-        NatRule {
-            ip_protocol: Some(6),
-            match_port: Some(443),
-            translated_port: Some(8443),
-            ..nat_rule(
-                "dnat-v4-port",
-                dst,
-                st,
-                Some("198.51.100.50/32"),
-                Some("10.1.0.50/32"),
-            )
-        },
-        // Rule 7: NAT66 Static /64 prefix (NPTv6) + IPv6 ACL
-        NatRule {
-            match_acl: Some("ACL-NAT66".to_string()),
-            ..nat_rule(
-                "nat66-prefix",
-                src,
-                st,
-                Some("2001:db8:1::/64"),
-                Some("2001:db8:2::/64"),
-            )
-        },
-        // Rules 8-10: NAT66 host, /0 identity, interface IPv6
-        nat_rule(
-            "nat66-host",
-            src,
-            st,
-            Some("2001:db8:3::1/128"),
-            Some("2001:db8:4::9/128"),
-        ),
-        nat_rule("nat66-zero", src, st, Some("2001:db8:5::/64"), Some("::/0")),
-        NatRule {
-            interface: Some("GigabitEthernet0/1".to_string()),
-            overload: true,
-            ..nat_rule("nat66-iface", src, dyn_p, Some("2001:db8:6::/64"), None)
-        },
-        // Rules 11-12: NAT64 RFC 6052 prefix (/24) & host (/32)
-        nat_rule(
-            "nat64-prefix",
+        nat_iface("snat-v4-iface", g0, "10.4.0.0/24"),
+        nat_port(
+            "dnat-v4-port",
             dst,
-            st,
-            Some("64:ff9b::/96"),
-            Some("198.51.100.0/24"),
+            "198.51.100.50/32",
+            "10.1.0.50/32",
+            443,
+            8443,
+            None,
         ),
-        nat_rule(
-            "nat64-host",
-            dst,
-            st,
-            Some("2001:db8:64::1/128"),
-            Some("203.0.113.64/32"),
-        ),
-        // Rules 13-15: NAT46 RFC 6052 /96 prefix, /0 prefix, /128 host
-        nat_rule(
-            "nat46-prefix",
-            dst,
-            st,
-            Some("10.46.0.0/16"),
-            Some("64:ff9b::/96"),
-        ),
-        nat_rule("nat46-zero", dst, st, Some("10.47.0.0/24"), Some("::/0")),
-        nat_rule(
-            "nat46-host",
-            dst,
-            st,
-            Some("10.48.0.1/32"),
-            Some("2001:db8:46::1/128"),
-        ),
-        // Rule 16: Missing ACL guard
         NatRule {
-            match_acl: Some("NO-SUCH-ACL".to_string()),
+            match_acl: Some("ACL-NAT66".into()),
+            ..nr("nat66-prefix", src, "2001:db8:1::/64", "2001:db8:2::/64")
+        },
+        nat_iface("nat66-iface", g1, "2001:db8:6::/64"),
+        NatRule {
+            match_acl: Some("NO-SUCH-ACL".into()),
             ..nat_rule("missing-acl", src, st, None, Some("198.51.100.99/32"))
         },
     ];
+    rules.extend(
+        [
+            ("snat-v4-zero", src, "10.3.0.0/24", "0.0.0.0/0"),
+            ("nat66-host", src, "2001:db8:3::1/128", "2001:db8:4::9/128"),
+            ("nat66-zero", src, "2001:db8:5::/64", "::/0"),
+            ("nat64-prefix", dst, "64:ff9b::/96", "198.51.100.0/24"),
+            ("nat64-host", dst, "2001:db8:64::1/128", "203.0.113.64/32"),
+            ("nat46-prefix", dst, "10.46.0.0/16", "64:ff9b::/96"),
+            ("nat46-zero", dst, "10.47.0.0/24", "::/0"),
+            ("nat46-host", dst, "10.48.0.1/32", "2001:db8:46::1/128"),
+        ]
+        .into_iter()
+        .map(|(n, d, m, t)| nr(n, d, m, t)),
+    );
+    nat_cfg.security_mut().nat_rules = rules;
 
-    // Concrete NAT assertions (IPv4 SNAT/DNAT, NAT66, NAT64, NAT46):
     #[rustfmt::skip]
-    let nat_cases: &[(&str, Option<&str>, NatDirection, &str, &str, Option<(u16, u16, u16, bool)>, &str)] = &[
+    let nat_cases: &[NatCase<'_>] = &[
         ("snat-v4-port", Some("GigabitEthernet0/0"), src, "10.2.0.7", "8.8.8.8", Some((12345, 0, 54321, true)), "198.51.100.7"),
         ("snat-v4-pool", Some("GigabitEthernet0/0"), src, "10.1.0.5", "8.8.8.8", None, "203.0.113.10"),
         ("snat-v4-zero", None, src, "10.3.0.9", "8.8.8.8", None, "10.3.0.9"),
@@ -2590,50 +2251,37 @@ fn run_bgp_ir_and_nat_acl_deep_invariants_check(scenario_name: &str) {
         ("nat46-host", None, dst, "10.0.0.1", "10.48.0.1", None, "2001:db8:46::1"),
     ];
     for &(label, iface, dir, s_ip, d_ip, tcp_ports, expected_ip) in nat_cases {
-        let mut f = mk_flow(ip(s_ip), ip(d_ip));
+        let mut f = flow(ip(s_ip), ip(d_ip));
         if let Some((sp, dp, _, _)) = tcp_ports {
-            f.ip_protocol = 6;
-            f.src_port = sp;
-            f.dst_port = dp;
+            (f.ip_protocol, f.src_port, f.dst_port) = (6, sp, dp);
         }
         let res = apply_concrete_nat(nat_cfg, "default", iface, dir, f).expect(label);
         assert_eq!(res.translated_ip, ip(expected_ip), "{label}");
         if let Some((_, _, exp_port, check_src)) = tcp_ports {
-            let actual = if check_src {
-                res.flow.src_port
-            } else {
-                res.flow.dst_port
-            };
-            assert_eq!(actual, exp_port, "{label}");
+            assert_eq!(
+                if check_src {
+                    res.flow.src_port
+                } else {
+                    res.flow.dst_port
+                },
+                exp_port,
+                "{label}"
+            );
         }
     }
 
-    // Symbolic NAT partitioning + rewrite/preimage (IPv4 & IPv6):
     let mut arena = BddArena::new();
-    let (empty_parts, empty_rem) = partition_symbolic_nat(
-        &mut arena,
-        nat_cfg,
-        "default",
-        Some("GigabitEthernet0/0"),
-        NatDirection::Source,
-        BddId::FALSE,
-    )
-    .expect("empty sym nat");
-    assert_eq!(empty_parts.len(), 0);
-    assert!(empty_rem.is_false());
-
     let all_v4 = HeaderSpace::encode_ipv4_only(&mut arena).expect("v4 bdd");
-    let (snat_parts, snat_rem) = partition_symbolic_nat(
-        &mut arena,
-        nat_cfg,
-        "default",
-        Some("GigabitEthernet0/0"),
-        NatDirection::Source,
-        all_v4,
-    )
-    .expect("sym snat");
-    assert!(snat_parts.len() >= 3);
-    assert!(!snat_rem.is_false());
+    let mut sym_nat = |ifn, dir, bdd| {
+        partition_symbolic_nat(&mut arena, nat_cfg, "default", ifn, dir, bdd).expect("sym nat")
+    };
+    let (empty_parts, empty_rem) = sym_nat(Some("GigabitEthernet0/0"), src, BddId::FALSE);
+    assert!(empty_parts.is_empty() && empty_rem.is_false());
+    let (snat_parts, snat_rem) = sym_nat(Some("GigabitEthernet0/0"), src, all_v4);
+    assert!(snat_parts.len() >= 3 && !snat_rem.is_false());
+    let (dnat_parts, _) = sym_nat(None, dst, all_v4);
+    assert_eq!(dnat_parts.len(), 1);
+    drop(sym_nat);
     for part in &snat_parts {
         let pulled = symbolic_preimage_ipv4(
             &mut arena,
@@ -2646,39 +2294,22 @@ fn run_bgp_ir_and_nat_acl_deep_invariants_check(scenario_name: &str) {
         .expect("preimage v4");
         assert_eq!(pulled, part.matched);
     }
-    let (dnat_parts, _) = partition_symbolic_nat(
-        &mut arena,
-        nat_cfg,
-        "default",
-        None,
-        NatDirection::Destination,
-        all_v4,
-    )
-    .expect("sym dnat");
-    assert_eq!(dnat_parts.len(), 1);
-
-    let v4_rw = symbolic_rewrite_ipv4(
+    let rw4 = symbolic_rewrite_ipv4(
         &mut arena,
         dnat_parts[0].matched,
-        NatDirection::Destination,
-        "10.1.0.50/32".parse().expect("v4 pfx"),
+        dst,
+        v4_str("10.1.0.50/32"),
         32,
     )
     .expect("rw v4");
-    assert_eq!(v4_rw, dnat_parts[0].transformed);
+    assert_eq!(rw4, dnat_parts[0].transformed);
 
-    // IPv6 symbolic rewrite + preimage (Source /64 and Destination /128):
     for (dir, in_ip, target_cidr, len) in [
-        (NatDirection::Source, "2001:db8:1::", "2001:db8:2::/64", 64),
-        (
-            NatDirection::Destination,
-            "2001:db8:3::1",
-            "2001:db8:4::9/128",
-            128,
-        ),
+        (src, "2001:db8:1::", "2001:db8:2::/64", 64),
+        (dst, "2001:db8:3::1", "2001:db8:4::9/128", 128),
     ] {
-        let hs = HsIpv6Prefix::new(ip6(in_ip), len).expect("hs v6");
-        let bdd = if dir == NatDirection::Source {
+        let hs = hs_v6_str(in_ip, len);
+        let bdd = if dir == src {
             HeaderSpace::encode_src_ipv6_prefix(&mut arena, hs)
         } else {
             HeaderSpace::encode_dst_ipv6_prefix(&mut arena, hs)
@@ -2686,26 +2317,27 @@ fn run_bgp_ir_and_nat_acl_deep_invariants_check(scenario_name: &str) {
         .expect("v6 bdd");
         let tgt = v6_str(target_cidr);
         let rw = symbolic_rewrite_ipv6(&mut arena, bdd, dir, tgt, len).expect("v6 rw");
-        let pre = symbolic_preimage_ipv6(&mut arena, bdd, rw, dir, tgt, len).expect("v6 pre");
-        assert_eq!(pre, bdd);
+        assert_eq!(
+            symbolic_preimage_ipv6(&mut arena, bdd, rw, dir, tgt, len).expect("v6 pre"),
+            bdd
+        );
     }
 
-    // Populate PBR policy explicitly (covering NextHop, NextVrf, and Drop branches):
     nat_cfg.overlays_mut().pbr_policies.insert(
-        "RM-PBR".to_string(),
+        "RM-PBR".into(),
         PbrPolicy {
-            name: "RM-PBR".to_string(),
+            name: "RM-PBR".into(),
             entries: vec![
                 PbrEntry {
                     sequence: Some(10),
-                    match_acl: Some("ACL-PBR".to_string()),
-                    set_next_hop: Some(IpAddr::V4(Ipv4Addr::new(10, 9, 9, 2))),
+                    match_acl: Some("ACL-PBR".into()),
+                    set_next_hop: Some(v4_ip(10, 9, 9, 2)),
                     set_next_vrf: None,
                     drop: false,
                 },
                 PbrEntry {
                     sequence: Some(20),
-                    match_acl: Some("ACL-SNAT-V4".to_string()),
+                    match_acl: Some("ACL-SNAT-V4".into()),
                     set_next_hop: None,
                     set_next_vrf: None,
                     drop: true,
@@ -2714,155 +2346,149 @@ fn run_bgp_ir_and_nat_acl_deep_invariants_check(scenario_name: &str) {
         },
     );
     if let Some(iface) = nat_cfg.interfaces.get_mut("GigabitEthernet0/0") {
-        iface.security_mut().pbr_policy = Some("RM-PBR".to_string());
+        iface.security_mut().pbr_policy = Some("RM-PBR".into());
     }
-
-    let mut f_pbr = mk_flow(v4_ip(10, 5, 0, 10), v4_ip(8, 8, 8, 8));
-    f_pbr.ip_protocol = 6;
-    f_pbr.dst_port = 80;
-    let nat_pbr_nh = lower_ios(
-        "hostname nat-pbr-nh\ninterface GigabitEthernet0/0\n ip address 10.9.9.2 255.255.255.0\n no shutdown\n",
-    );
+    let f_pbr = Flow {
+        ip_protocol: 6,
+        dst_port: 80,
+        ..flow(v4_ip(10, 5, 0, 10), v4_ip(8, 8, 8, 8))
+    };
     let nat_snap = NetworkSnapshot::new()
-        .with_device("nat-r1", nat_ndc.clone())
-        .with_device("nat-pbr-nh", nat_pbr_nh);
+        .with_device("nat-r1", nat_ndc)
+        .with_device("nat-pbr-nh", parse_ios("hostname nat-pbr-nh\ninterface GigabitEthernet0/0\n ip address 10.9.9.2 255.255.255.0\n no shutdown\n"));
     let nat_dp = Dataplane::from_snapshot(&nat_snap);
     assert!(eval_concrete_pbr(&nat_dp, "nat-r1", "default", "GigabitEthernet0/0", f_pbr).is_some());
-    let (pbr_parts, _) = partition_symbolic_pbr(
-        &mut arena,
-        &nat_dp,
-        "nat-r1",
-        "default",
-        "GigabitEthernet0/0",
-        all_v4,
-    )
-    .expect("sym pbr");
-    assert_eq!(pbr_parts.len(), 2);
+    assert_eq!(
+        partition_symbolic_pbr(
+            &mut arena,
+            &nat_dp,
+            "nat-r1",
+            "default",
+            "GigabitEthernet0/0",
+            all_v4
+        )
+        .expect("sym pbr")
+        .0
+        .len(),
+        2
+    );
 
     // 3. acl.rs deep invariants
-    let acl_ndc = lower_ios(
+    let acl_ndc = parse_ios(
         "hostname acl-r1\nipv6 access-list FILTER-V6-IFACE\n permit tcp 2001:db8:1::/64 any eq 443\n \
          deny ipv6 2001:db8:1::/64 any\n permit ipv6 2001:db8:2::/64 any\n permit ipv6 2001:db8:3::/64 any\n\
          ip access-list extended FILTER-V4-IFACE\n permit tcp 10.1.0.0 0.0.0.255 any eq 443\n \
          deny ip 10.1.0.0 0.0.0.255 any\n permit ip 10.2.0.0 0.0.0.255 any\n",
     );
-    let acl6 = acl_ndc
-        .neutral
-        .ipv6_acls_or_empty()
-        .get("FILTER-V6-IFACE")
-        .expect("ipv6 acl");
-    let acl4 = acl_ndc
-        .neutral
-        .ipv4_acls_or_empty()
-        .get("FILTER-V4-IFACE")
-        .expect("ipv4 acl");
+    let acl6 = &acl_ndc.neutral.ipv6_acls_or_empty()["FILTER-V6-IFACE"];
+    let acl4 = &acl_ndc.neutral.ipv4_acls_or_empty()["FILTER-V4-IFACE"];
 
-    let iface_ctx = InterfaceFilterContext::new()
+    let fim = FilterInterfaceMatch::new;
+    let mut iface_ctx = InterfaceFilterContext::new()
         .with_interface_group("ge-0/0/0", 10)
-        .with_interface_group("ge-0/0/1", 20)
-        .with_line_match(
-            "FILTER-V6-IFACE",
-            0,
-            FilterInterfaceMatch::new().with_interface("ge-0/0/0"),
-        )
-        .with_line_match(
-            "FILTER-V6-IFACE",
-            1,
-            FilterInterfaceMatch::new().with_interface_group(10),
-        )
-        .with_line_match(
-            "FILTER-V6-IFACE",
-            2,
-            FilterInterfaceMatch::new().with_interface_group_except(20),
-        )
-        .with_line_match(
-            "FILTER-V4-IFACE",
-            0,
-            FilterInterfaceMatch::new().with_interface("ge-0/0/*"),
-        )
-        .with_line_match(
-            "FILTER-V4-IFACE",
-            1,
-            FilterInterfaceMatch::new().with_interface_group(10),
-        );
+        .with_interface_group("ge-0/0/1", 20);
+    for (acl_name, line, m) in [
+        ("FILTER-V6-IFACE", 0, fim().with_interface("ge-0/0/0")),
+        ("FILTER-V6-IFACE", 1, fim().with_interface_group(10)),
+        ("FILTER-V6-IFACE", 2, fim().with_interface_group_except(20)),
+        ("FILTER-V4-IFACE", 0, fim().with_interface("ge-0/0/*")),
+        ("FILTER-V4-IFACE", 1, fim().with_interface_group(10)),
+    ] {
+        iface_ctx = iface_ctx.with_line_match(acl_name, line, m);
+    }
 
-    // Concrete IPv6 interface-scoped filter evaluation matrix:
-    let mut f_v6_https = mk_flow(ip("2001:db8:1::10"), ip("2001:db8:99::1"));
-    f_v6_https.ip_protocol = 6;
-    f_v6_https.dst_port = 443;
-    for (fl, iface, exp_action, exp_line) in [
+    let f_v6_https = Flow {
+        ip_protocol: 6,
+        dst_port: 443,
+        ..flow(ip("2001:db8:1::10"), ip("2001:db8:99::1"))
+    };
+    let (d, p) = (AclAction::Deny, AclAction::Permit);
+    for (s_ip, d_ip, https, iface, exp_action, exp_line) in [
+        ("10.1.0.1", "10.2.0.1", false, "ge-0/0/0", d, None),
         (
-            mk_flow(ip("10.1.0.1"), ip("10.2.0.1")),
+            "2001:db8:1::10",
+            "2001:db8:99::1",
+            true,
             "ge-0/0/0",
-            AclAction::Deny,
+            p,
+            Some(0),
+        ),
+        (
+            "2001:db8:1::10",
+            "2001:db8:99::1",
+            true,
+            "ge-0/0/1",
+            d,
             None,
         ),
-        (f_v6_https, "ge-0/0/0", AclAction::Permit, Some(0)),
-        (f_v6_https, "ge-0/0/1", AclAction::Deny, None),
         (
-            mk_flow(ip("2001:db8:1::20"), ip("2001:db8:99::1")),
+            "2001:db8:1::20",
+            "2001:db8:99::1",
+            false,
             "ge-0/0/0",
-            AclAction::Deny,
+            d,
             Some(1),
         ),
         (
-            mk_flow(ip("2001:db8:2::5"), ip("2001:db8:99::1")),
+            "2001:db8:2::5",
+            "2001:db8:99::1",
+            false,
             "ge-0/0/0",
-            AclAction::Permit,
+            p,
             Some(2),
         ),
         (
-            mk_flow(ip("2001:db8:2::5"), ip("2001:db8:99::1")),
+            "2001:db8:2::5",
+            "2001:db8:99::1",
+            false,
             "ge-0/0/1",
-            AclAction::Deny,
+            d,
             None,
         ),
         (
-            mk_flow(ip("2001:db8:3::5"), ip("2001:db8:99::1")),
+            "2001:db8:3::5",
+            "2001:db8:99::1",
+            false,
             "ge-0/0/1",
-            AclAction::Permit,
+            p,
             Some(3),
         ),
     ] {
-        let res = test_ipv6_filter_on_interface(acl6, fl, iface, &iface_ctx);
+        let f = if https {
+            f_v6_https
+        } else {
+            flow(ip(s_ip), ip(d_ip))
+        };
+        let res = test_ipv6_filter_on_interface(acl6, f, iface, &iface_ctx);
         assert_eq!((res.action, res.matched_line), (exp_action, exp_line));
     }
 
-    // compile_ipv6_acl_to_bdds_for_interface equivalence check:
-    let comp_v6_g0 =
-        compile_ipv6_acl_to_bdds_for_interface(&mut arena, acl6, "ge-0/0/0", &iface_ctx)
-            .expect("compile v6 g0");
-    let comp_v6_g1 =
-        compile_ipv6_acl_to_bdds_for_interface(&mut arena, acl6, "ge-0/0/1", &iface_ctx)
-            .expect("compile v6 g1");
-    assert_ne!(comp_v6_g0.permit_bdd, BddId::FALSE);
-    assert_ne!(comp_v6_g1.permit_bdd, BddId::FALSE);
-    assert_ne!(comp_v6_g0.permit_bdd, comp_v6_g1.permit_bdd);
-    assert_eq!(comp_v6_g0.line_bdds.len(), 4);
-    assert!(comp_v6_g1.line_bdds[0].is_false());
-    assert!(comp_v6_g1.line_bdds[2].is_false());
+    let c6_g0 = compile_ipv6_acl_to_bdds_for_interface(&mut arena, acl6, "ge-0/0/0", &iface_ctx)
+        .expect("compile v6 g0");
+    let c6_g1 = compile_ipv6_acl_to_bdds_for_interface(&mut arena, acl6, "ge-0/0/1", &iface_ctx)
+        .expect("compile v6 g1");
+    assert!(c6_g0.permit_bdd != BddId::FALSE && c6_g1.permit_bdd != BddId::FALSE);
+    assert_ne!(c6_g0.permit_bdd, c6_g1.permit_bdd);
+    assert_eq!(c6_g0.line_bdds.len(), 4);
+    assert!(c6_g1.line_bdds[0].is_false() && c6_g1.line_bdds[2].is_false());
 
-    // IPv4 interface-scoped filter evaluation & BDD compilation:
-    let mut f_v4_https = mk_flow(
-        IpAddr::V4(Ipv4Addr::new(10, 1, 0, 10)),
-        IpAddr::V4(Ipv4Addr::new(10, 99, 0, 1)),
-    );
-    f_v4_https.ip_protocol = 6;
-    f_v4_https.dst_port = 443;
-    assert_eq!(
-        test_filter_on_interface(acl4, f_v4_https, "ge-0/0/0", &iface_ctx).action,
-        AclAction::Permit
-    );
-    assert_eq!(
-        test_filter_on_interface(acl4, f_v6_https, "ge-0/0/0", &iface_ctx).action,
-        AclAction::Deny
-    );
-    let comp_v4_g0 = compile_acl_to_bdds_for_interface(&mut arena, acl4, "ge-0/0/0", &iface_ctx)
-        .expect("compile v4 g0");
-    let comp_v4_g1 = compile_acl_to_bdds_for_interface(&mut arena, acl4, "ge-0/0/1", &iface_ctx)
-        .expect("compile v4 g1");
-    assert_ne!(comp_v4_g0.permit_bdd, BddId::FALSE);
-    assert_ne!(comp_v4_g1.permit_bdd, BddId::FALSE);
+    let f_v4_https = Flow {
+        ip_protocol: 6,
+        dst_port: 443,
+        ..flow(v4_ip(10, 1, 0, 10), v4_ip(10, 99, 0, 1))
+    };
+    assert_eqs! {
+        test_filter_on_interface(acl4, f_v4_https, "ge-0/0/0", &iface_ctx).action => p,
+        test_filter_on_interface(acl4, f_v6_https, "ge-0/0/0", &iface_ctx).action => d,
+    }
+    for ifn in ["ge-0/0/0", "ge-0/0/1"] {
+        assert_ne!(
+            compile_acl_to_bdds_for_interface(&mut arena, acl4, ifn, &iface_ctx)
+                .expect(ifn)
+                .permit_bdd,
+            BddId::FALSE
+        );
+    }
 }
 
 #[allow(clippy::too_many_lines, clippy::cognitive_complexity)]
@@ -2927,8 +2553,7 @@ fn run_openconfig_codec_suite_check(scenario_name: &str) {
     }
 }
 
-#[allow(clippy::too_many_lines, clippy::cognitive_complexity)]
-fn run_minesweeper_wave3_suite_check(_scenario_name: &str) {
+fn run_minesweeper_wave3_suite_check() {
     use hier_config_dataplane::minesweeper::{
         AUTO_AS_PLACEHOLDER, AsExpr, BgpSessionContext, PolicyEvalOptions, PolicyVendorSemantics,
         RoutePolicyDirection as MsDir, SearchRoutePolicyQuery, StatementExtension, Uint32Op,
@@ -2941,7 +2566,7 @@ fn run_minesweeper_wave3_suite_check(_scenario_name: &str) {
         cfg.policy_mut().route_policies.insert(
             name.into(),
             RoutePolicy {
-                name: name.to_string(),
+                name: name.into(),
                 statements: stmts,
             },
         );
@@ -2974,11 +2599,17 @@ fn run_minesweeper_wave3_suite_check(_scenario_name: &str) {
         }
         q.execute(cfg)
     };
+    let cmp_pol = |cfg: &NeutralConfig, a, b, c: &BgpRouteConstraints, o1, o2| {
+        compare_route_policies_with_options(cfg, a, b, c, o1, o2)
+    };
+    let c_any = BgpRouteConstraints::new();
+    let permit = || RoutePolicyStatement::new(RoutePolicyAction::Permit);
     let no_opts = PolicyEvalOptions::new();
+    let ext_opts = |pol, idx, ext| PolicyEvalOptions::new().with_statement_extension(pol, idx, ext);
 
     // #10108: AutoAs outbound, inbound peer-group remote_as, and fallback without BGP process
     let mut cfg = NeutralConfig::default();
-    let mut s_auto = RoutePolicyStatement::new(RoutePolicyAction::Permit);
+    let mut s_auto = permit();
     s_auto.set_as_path_prepend = vec![AUTO_AS_PLACEHOLDER];
     insert_pol(&mut cfg, "AUTO_PREPEND", vec![s_auto]);
 
@@ -2988,8 +2619,7 @@ fn run_minesweeper_wave3_suite_check(_scenario_name: &str) {
             .with_remote_as(65_200),
     );
     let out_c = BgpRouteConstraints::new().with_as_path_prefix(vec![65_010]);
-    let w_out =
-        search_pol(&cfg, "AUTO_PREPEND", Some(&out_c), &out_opts).expect("outbound AutoAs witness");
+    let w_out = search_pol(&cfg, "AUTO_PREPEND", Some(&out_c), &out_opts).expect("outbound AutoAs");
     assert_eq!(
         w_out.output_route.expect("out").as_path.first().copied(),
         Some(65_010)
@@ -3007,8 +2637,7 @@ fn run_minesweeper_wave3_suite_check(_scenario_name: &str) {
     }
     cfg.routing.bgp_processes.push(bgp);
 
-    let in_diff =
-        compare_peer_group_policies(&cfg, "PG_A", "PG_B", MsDir::In).expect("inbound diverge");
+    let in_diff = compare_peer_group_policies(&cfg, "PG_A", "PG_B", MsDir::In).expect("diverge");
     assert_eq!(
         in_diff
             .output_a
@@ -3029,86 +2658,85 @@ fn run_minesweeper_wave3_suite_check(_scenario_name: &str) {
         "PG_A",
         "PG_B",
         MsDir::Out,
-        &BgpRouteConstraints::new(),
+        &c_any,
         &PolicyEvalOptions::new().with_vendor_semantics(PolicyVendorSemantics::junos()),
     );
 
-    // #8853: PolicyVendorSemantics (junos ReadIntermediate vs cisco_ios ReadOriginalMatches vs ReadOriginalAll)
-    let mut t10 = RoutePolicyStatement::new(RoutePolicyAction::Permit);
-    t10.sequence = Some(10);
-    t10.add_communities = vec!["65000:100".into()];
-    t10.set_local_preference = Some(150);
-    t10.continue_seq = Some(20);
-    let mut t20 = RoutePolicyStatement::new(RoutePolicyAction::Permit);
-    t20.sequence = Some(20);
-    t20.match_communities = vec!["65000:100".into()];
-    t20.set_local_preference = Some(250);
-    let mut t30 = RoutePolicyStatement::new(RoutePolicyAction::Permit);
-    t30.sequence = Some(30);
-    insert_pol(&mut cfg, "RMW_POL", vec![t10, t20, t30]);
+    // #8853: PolicyVendorSemantics
+    let mk_stmt = |seq, add_c: Option<&str>, match_c: Option<&str>, lp, cont| {
+        let mut s = permit();
+        s.sequence = Some(seq);
+        if let Some(c) = add_c {
+            s.add_communities.push(c.into());
+        }
+        if let Some(c) = match_c {
+            s.match_communities.push(c.into());
+        }
+        s.set_local_preference = lp;
+        s.continue_seq = cont;
+        s
+    };
+    insert_pol(
+        &mut cfg,
+        "RMW_POL",
+        vec![
+            mk_stmt(10, Some("65000:100"), None, Some(150), Some(20)),
+            mk_stmt(20, None, Some("65000:100"), Some(250), None),
+            mk_stmt(30, None, None, None, None),
+        ],
+    );
 
     let junos_opts = PolicyEvalOptions::new().with_vendor_semantics(PolicyVendorSemantics::junos());
     let cisco_opts =
         PolicyEvalOptions::new().with_vendor_semantics(PolicyVendorSemantics::cisco_ios());
     let lp250 = BgpRouteConstraints::new().with_local_preference(250..=250);
     assert!(violated_query(&cfg, "RMW_POL", lp250.clone(), Some(junos_opts.clone())).is_none());
-    let cisco_cex = violated_query(&cfg, "RMW_POL", lp250, Some(cisco_opts.clone()))
-        .expect("cisco_ios counterexample");
-    assert_eq!(cisco_cex.output_route.expect("out").local_preference, 150);
-    assert!(
-        compare_route_policies_with_options(
-            &cfg,
-            "RMW_POL",
-            "RMW_POL",
-            &BgpRouteConstraints::new(),
-            &junos_opts,
-            &cisco_opts,
-        )
-        .is_some()
-    );
+    let cisco_out = violated_query(&cfg, "RMW_POL", lp250, Some(cisco_opts.clone()))
+        .expect("cex")
+        .output_route
+        .expect("out");
+    assert_eq!(cisco_out.local_preference, 150);
+    assert!(cmp_pol(&cfg, "RMW_POL", "RMW_POL", &c_any, &junos_opts, &cisco_opts).is_some());
 
-    let mut a10 = RoutePolicyStatement::new(RoutePolicyAction::Permit);
-    a10.sequence = Some(10);
-    a10.add_communities = vec!["65000:100".into()];
-    a10.continue_seq = Some(20);
-    let mut a20 = RoutePolicyStatement::new(RoutePolicyAction::Permit);
-    a20.sequence = Some(20);
-    a20.add_communities = vec!["65000:200".into()];
-    insert_pol(&mut cfg, "ADD_CHAIN", vec![a10, a20]);
-    let chain_base = PolicyEvalOptions::new()
-        .with_statement_extension(
-            "ADD_CHAIN",
-            0,
-            StatementExtension::new().with_med_op(Uint32Op::Add(20)),
-        )
-        .with_statement_extension(
-            "ADD_CHAIN",
-            1,
-            StatementExtension::new().with_med_op(Uint32Op::Add(30)),
-        );
-    assert!(
-        compare_route_policies_with_options(
-            &cfg,
-            "ADD_CHAIN",
-            "ADD_CHAIN",
-            &BgpRouteConstraints::new(),
-            &chain_base
-                .clone()
-                .with_vendor_semantics(PolicyVendorSemantics::ReadIntermediate),
-            &chain_base.with_vendor_semantics(PolicyVendorSemantics::ReadOriginalAll),
-        )
-        .is_some()
-    );
-
-    // #8173: as-path-prepend literal, AsExpr::LastAs, long regex prefix-stripping, upper-bound violation
-    let mut lit_s = RoutePolicyStatement::new(RoutePolicyAction::Permit);
-    lit_s.set_as_path_prepend = vec![65_001, 65_001];
-    insert_pol(&mut cfg, "PREPEND_2X", vec![lit_s]);
     insert_pol(
         &mut cfg,
-        "POL_LAST_AS",
-        vec![RoutePolicyStatement::new(RoutePolicyAction::Permit)],
+        "ADD_CHAIN",
+        vec![
+            mk_stmt(10, Some("65000:100"), None, None, Some(20)),
+            mk_stmt(20, Some("65000:200"), None, None, None),
+        ],
     );
+    let chain_base = ext_opts(
+        "ADD_CHAIN",
+        0,
+        StatementExtension::new().with_med_op(Uint32Op::Add(20)),
+    )
+    .with_statement_extension(
+        "ADD_CHAIN",
+        1,
+        StatementExtension::new().with_med_op(Uint32Op::Add(30)),
+    );
+    let chain_inter = chain_base
+        .clone()
+        .with_vendor_semantics(PolicyVendorSemantics::ReadIntermediate);
+    let chain_orig = chain_base.with_vendor_semantics(PolicyVendorSemantics::ReadOriginalAll);
+    assert!(
+        cmp_pol(
+            &cfg,
+            "ADD_CHAIN",
+            "ADD_CHAIN",
+            &c_any,
+            &chain_inter,
+            &chain_orig
+        )
+        .is_some()
+    );
+
+    // #8173: as-path-prepend literal, AsExpr::LastAs, long regex, upper-bound violation
+    let mut lit_s = permit();
+    lit_s.set_as_path_prepend = vec![65_001, 65_001];
+    insert_pol(&mut cfg, "PREPEND_2X", vec![lit_s]);
+    insert_pol(&mut cfg, "POL_LAST_AS", vec![permit()]);
     let long_re =
         BgpRouteConstraints::new().with_as_path_regex("^65001 65001 65002 65003 65004 65005$");
     let w_re = search_pol(&cfg, "PREPEND_2X", Some(&long_re), &no_opts).expect("long regex");
@@ -3116,50 +2744,48 @@ fn run_minesweeper_wave3_suite_check(_scenario_name: &str) {
         w_re.input_route.as_path,
         vec![65_002, 65_003, 65_004, 65_005]
     );
-    let len_cex = violated_query(
+    let len_out = violated_query(
         &cfg,
         "PREPEND_2X",
         BgpRouteConstraints::new().with_as_path_length(0..=5),
         None,
     )
-    .expect("length upper-bound violation");
-    assert!(len_cex.output_route.expect("out").as_path.len() >= 6);
+    .expect("len cex")
+    .output_route
+    .expect("out");
+    assert!(len_out.as_path.len() >= 6);
 
-    let opts_last = PolicyEvalOptions::new().with_statement_extension(
+    let opts_last = ext_opts(
         "POL_LAST_AS",
         0,
         StatementExtension::new().with_as_path_prepend(vec![AsExpr::LastAs, AsExpr::LastAs]),
     );
     assert!(
-        compare_route_policies_with_options(
+        cmp_pol(
             &cfg,
             "POL_LAST_AS",
             "PREPEND_2X",
-            &BgpRouteConstraints::new(),
+            &c_any,
             &opts_last,
-            &no_opts,
+            &no_opts
         )
         .is_some()
     );
     assert!(
-        compare_route_policies_with_options(
+        cmp_pol(
             &cfg,
             "POL_LAST_AS",
             "PREPEND_2X",
             &BgpRouteConstraints::new().with_as_path_regex("^65001$"),
             &opts_last,
-            &no_opts,
+            &no_opts
         )
         .is_none()
     );
 
-    // #8172: Relative Uint32Op Add/Subtract/Set on LP and MED
-    insert_pol(
-        &mut cfg,
-        "REL_ARITH",
-        vec![RoutePolicyStatement::new(RoutePolicyAction::Permit)],
-    );
-    let rel_opts = PolicyEvalOptions::new().with_statement_extension(
+    // #8172: Relative Uint32Op Add/Subtract on LP and MED
+    insert_pol(&mut cfg, "REL_ARITH", vec![permit()]);
+    let rel_opts = ext_opts(
         "REL_ARITH",
         0,
         StatementExtension::new()
@@ -3181,14 +2807,13 @@ fn run_minesweeper_wave3_suite_check(_scenario_name: &str) {
             &cfg,
             "REL_ARITH",
             Some(&BgpRouteConstraints::new().with_local_preference(0..=49)),
-            &rel_opts,
+            &rel_opts
         )
         .is_none()
     );
 }
 
-#[allow(clippy::too_many_lines, clippy::cognitive_complexity)]
-fn run_igp_wave2_suite_check(_scenario_name: &str) {
+fn run_igp_wave2_suite_check() {
     use hier_config_dataplane::eigrp_rip::{
         EigrpExternalRouteMatchRule, EigrpMetricMatch, EigrpRouteEntry, EigrpSourceProtocol,
         RipTables, compute_eigrp_adjacencies, compute_next_rip_tables_with_default_metric,
@@ -3201,9 +2826,8 @@ fn run_igp_wave2_suite_check(_scenario_name: &str) {
         effective_ospf_max_metric_hop_cost, negotiate_bfd_session, resolve_bfd_timers,
     };
     use hier_config_ir::{
-        DEFAULT_VRF, EigrpKValues, EigrpNetwork, EigrpProcess, NeutralInterface,
-        OspfAdvancedConfig, OspfArea, OspfNetwork, OspfProcess, RipProcess, StaticRoute,
-        StaticRouteNextHop, ospf_advanced_key,
+        DEFAULT_VRF, EigrpKValues, EigrpNetwork, EigrpProcess, OspfAdvancedConfig, OspfArea,
+        OspfNetwork, OspfProcess, RipProcess,
     };
 
     // #9736: BFD profile resolution & RFC 5880 negotiation
@@ -3227,62 +2851,48 @@ fn run_igp_wave2_suite_check(_scenario_name: &str) {
         Some("secret-key"),
     )
     .expect("compatible BFD");
-    assert_eq!(neg.tx_local_to_remote_ms, 100);
-    assert_eq!(neg.tx_remote_to_local_ms, 200);
-    assert_eq!(neg.local_detect_time_ms, 600);
-    assert_eq!(neg.remote_detect_time_ms, 500);
-    assert!(neg.echo_enabled);
-    for (lt, lp, lk, rt, rp, rk, expected) in [
+    assert_eq!(
         (
-            BfdTimers::new(0, 50, 3, false),
-            BfdProtocolBinding::Ospf,
-            None,
-            BfdTimers::default(),
-            BfdProtocolBinding::Ospf,
-            None,
-            BfdCompatibilityError::InvalidLocalTimers,
+            neg.tx_local_to_remote_ms,
+            neg.tx_remote_to_local_ms,
+            neg.local_detect_time_ms,
+            neg.remote_detect_time_ms,
+            neg.echo_enabled
         ),
-        (
-            BfdTimers::default(),
-            BfdProtocolBinding::Ospf,
-            None,
-            BfdTimers::new(50, 0, 3, false),
-            BfdProtocolBinding::Ospf,
-            None,
-            BfdCompatibilityError::InvalidRemoteTimers,
-        ),
-        (
-            BfdTimers::default(),
-            BfdProtocolBinding::Ospf,
-            None,
-            BfdTimers::default(),
-            BfdProtocolBinding::Eigrp,
-            None,
-            BfdCompatibilityError::ProtocolBindingMismatch,
-        ),
-        (
-            BfdTimers::default(),
-            BfdProtocolBinding::Isis,
-            Some("k1"),
-            BfdTimers::default(),
-            BfdProtocolBinding::Isis,
-            Some("k2"),
-            BfdCompatibilityError::AuthenticationMismatch,
-        ),
-    ] {
-        assert_eq!(negotiate_bfd_session(lt, lp, lk, rt, rp, rk), Err(expected));
+        (100, 200, 600, 500, true)
+    );
+
+    let def = BfdTimers::default();
+    let (ospf, eigrp, isis) = (
+        BfdProtocolBinding::Ospf,
+        BfdProtocolBinding::Eigrp,
+        BfdProtocolBinding::Isis,
+    );
+    let bt = BfdTimers::new;
+    {
+        use BfdCompatibilityError::*;
+        #[rustfmt::skip]
+        let cases = [
+            (bt(0, 50, 3, false), ospf, None, def, ospf, None, InvalidLocalTimers),
+            (def, ospf, None, bt(50, 0, 3, false), ospf, None, InvalidRemoteTimers),
+            (def, ospf, None, def, eigrp, None, ProtocolBindingMismatch),
+            (def, isis, Some("k1"), def, isis, Some("k2"), AuthenticationMismatch),
+        ];
+        for (lt, lp, lk, rt, rp, rk, expected) in cases {
+            assert_eq!(negotiate_bfd_session(lt, lp, lk, rt, rp, rk), Err(expected));
+        }
     }
 
-    // #2070: EIGRP metric match & source-protocol
+    // #2070 & #1946: EIGRP metric match, K1-K6 composite metrics & mismatch
     let ext_route = EigrpRouteEntry {
-        prefix: IpPrefix::V4("10.50.0.0/24".parse().expect("v4")),
+        prefix: pfx("10.50.0.0/24"),
         is_external: true,
         admin_distance: 170,
         min_bw_kbps: 100_000,
         total_delay_tens_usec: 100,
         metric: 51_200,
         egress_iface: Some("Gig0/0".into()),
-        next_hop_ip: Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 2))),
+        next_hop_ip: Some(v4_ip(192, 0, 2, 2)),
         advertiser_node: Some("r2".into()),
     };
     let int_route = EigrpRouteEntry {
@@ -3298,38 +2908,21 @@ fn run_igp_wave2_suite_check(_scenario_name: &str) {
     assert!(!rule.matches_route(&ext_route, EigrpSourceProtocol::Ospf));
     assert!(!rule.matches_route(&int_route, EigrpSourceProtocol::Bgp));
     let exact = EigrpMetricMatch::exact(51_200, false);
-    assert!(exact.matches(51_200, false));
-    assert!(!exact.matches(51_201, false));
+    assert!(exact.matches(51_200, false) && !exact.matches(51_201, false));
     let low_dev = EigrpMetricMatch::with_deviation(10, 50, false);
-    assert!(low_dev.matches(0, false));
-    assert!(!low_dev.matches(61, false));
+    assert!(low_dev.matches(0, false) && !low_dev.matches(61, false));
 
-    // #1946: EIGRP K1-K6 composite metrics & live neighbor K-value mismatch
-    assert_eq!(
-        eigrp_composite_metric(100_000, 100, EigrpKValues::default()),
-        51_200
-    );
+    let kdef = EigrpKValues::default();
+    assert_eq!(eigrp_composite_metric(100_000, 100, kdef), 51_200);
     assert_eq!(
         eigrp_composite_metric_full(100_000, 100, 128, 200, EigrpKValues::new(1, 1, 1, 1, 255)),
         64_768
     );
-    let w0 =
-        eigrp_wide_composite_metric(100_000, 1_000_000, 1, 255, 500, EigrpKValues::default(), 0);
-    let w2 =
-        eigrp_wide_composite_metric(100_000, 1_000_000, 1, 255, 500, EigrpKValues::default(), 2);
+    let w0 = eigrp_wide_composite_metric(100_000, 1_000_000, 1, 255, 500, kdef, 0);
+    let w2 = eigrp_wide_composite_metric(100_000, 1_000_000, 1, 255, 500, kdef, 2);
     assert_eq!(w2 - w0, 1_000);
-    assert!(eigrp_k_values_compatible(
-        EigrpKValues::default(),
-        0,
-        EigrpKValues::default(),
-        0
-    ));
-    assert!(!eigrp_k_values_compatible(
-        EigrpKValues::default(),
-        0,
-        EigrpKValues::default(),
-        1
-    ));
+    assert!(eigrp_k_values_compatible(kdef, 0, kdef, 0));
+    assert!(!eigrp_k_values_compatible(kdef, 0, kdef, 1));
 
     let mk_eigrp = |name: &str, cidr: &str, k_vals: Option<EigrpKValues>| {
         let mut r = named_config(name);
@@ -3386,11 +2979,11 @@ fn run_igp_wave2_suite_check(_scenario_name: &str) {
         );
     }
 
-    let mk_ospf = |name: &str, rid: &str, links: &[(&str, &str)], max_m: bool| {
+    let mk_ospf = |name: &str, rid: &str, links: &str, max_m: bool| {
         let mut dev = named_config(name);
-        let mut ospf = OspfProcess::new("1");
-        ospf.router_id = Some(ip4(rid));
-        ospf.areas.insert(
+        let mut o = OspfProcess::new("1");
+        o.router_id = Some(ip4(rid));
+        o.areas.insert(
             0,
             OspfArea {
                 id: 0,
@@ -3398,62 +2991,33 @@ fn run_igp_wave2_suite_check(_scenario_name: &str) {
                 nssa: false,
             },
         );
-        for &(ifn, cidr) in links {
+        for tok in links.split_whitespace() {
+            let (ifn, cidr) = tok.split_once('=').expect("ifn=cidr");
             add_v4(&mut dev, ifn, cidr);
-            ospf.networks.push(OspfNetwork {
+            o.networks.push(OspfNetwork {
                 prefix: v4_str(cidr),
                 area: 0,
             });
         }
         if max_m {
-            ospf.advanced = Some(Box::new(OspfAdvancedConfig {
+            o.advanced = Some(Box::new(OspfAdvancedConfig {
                 max_metric_router_lsa: true,
                 ..OspfAdvancedConfig::default()
             }));
         }
-        dev.routing.ospf_processes.push(ospf);
+        dev.routing.ospf_processes.push(o);
         dev
     };
+    #[rustfmt::skip]
     let (_, ospf_dp) = dp_from_models([
-        (
-            "r1",
-            mk_ospf("r1", "10.1.1.1", &[("Gig0/0", "192.0.2.1/30")], false),
-        ),
-        (
-            "r2",
-            mk_ospf(
-                "r2",
-                "10.2.2.2",
-                &[
-                    ("Loopback0", "10.2.2.2/32"),
-                    ("Gig0/0", "192.0.2.2/30"),
-                    ("Gig0/1", "192.0.2.5/30"),
-                ],
-                true,
-            ),
-        ),
-        (
-            "r3",
-            mk_ospf(
-                "r3",
-                "10.3.3.3",
-                &[("Gig0/0", "192.0.2.6/30"), ("Gig0/1", "192.0.2.9/30")],
-                true,
-            ),
-        ),
-        (
-            "r4",
-            mk_ospf(
-                "r4",
-                "10.4.4.4",
-                &[("Loopback0", "10.4.4.4/32"), ("Gig0/0", "192.0.2.10/30")],
-                false,
-            ),
-        ),
+        ("r1", mk_ospf("r1", "10.1.1.1", "Gig0/0=192.0.2.1/30", false)),
+        ("r2", mk_ospf("r2", "10.2.2.2", "Loopback0=10.2.2.2/32 Gig0/0=192.0.2.2/30 Gig0/1=192.0.2.5/30", true)),
+        ("r3", mk_ospf("r3", "10.3.3.3", "Gig0/0=192.0.2.6/30 Gig0/1=192.0.2.9/30", true)),
+        ("r4", mk_ospf("r4", "10.4.4.4", "Loopback0=10.4.4.4/32 Gig0/0=192.0.2.10/30", false)),
     ]);
     let r1_rib = ospf_dp.vrf_rib("r1", DEFAULT_VRF).expect("r1 rib");
-    assert!(r1_rib.routes()[&ip_pfx("10.2.2.2/32")][0].metric < OSPF_MAX_METRIC_COST);
-    assert!(r1_rib.routes()[&ip_pfx("10.4.4.4/32")][0].metric >= OSPF_MAX_METRIC_COST * 2);
+    assert!(r1_rib.routes()[&pfx("10.2.2.2/32")][0].metric < OSPF_MAX_METRIC_COST);
+    assert!(r1_rib.routes()[&pfx("10.4.4.4/32")][0].metric >= OSPF_MAX_METRIC_COST * 2);
 
     // #7280 & #936: RIP network matching & default-metric redistribution
     for (input, expected) in [
@@ -3464,7 +3028,6 @@ fn run_igp_wave2_suite_check(_scenario_name: &str) {
     ] {
         assert_eq!(rip_redistribution_seed_hops(input), expected);
     }
-
     let mut rip_r1 = named_config("r1");
     let mut g0 = iface_v4("Gig0/0", "10.1.12.1/30");
     g0.l3_mut().ipv4_addresses.push(v4_str("172.16.5.1/24"));
@@ -3492,16 +3055,17 @@ fn run_igp_wave2_suite_check(_scenario_name: &str) {
 
     let (rip_snap, rip_dp) = dp_from_models([("r1", rip_r1), ("r2", rip_r2)]);
     let rip_topo = rip_snap.synthesize();
-    let mut ribs = BTreeMap::new();
-    for dev in ["r1", "r2"] {
-        let mut by_vrf = BTreeMap::new();
-        if let Some(vr) = rip_dp.vrf_rib(dev, DEFAULT_VRF) {
-            by_vrf.insert(DEFAULT_VRF.to_string(), vr.clone());
-        }
-        ribs.insert(dev.to_string(), by_vrf);
-    }
-    let mut def_metrics = BTreeMap::new();
-    def_metrics.insert(("r1".to_string(), DEFAULT_VRF.to_string()), 5_u32);
+    let ribs: BTreeMap<_, _> = ["r1", "r2"]
+        .into_iter()
+        .map(|dev| {
+            let mut by_vrf = BTreeMap::new();
+            if let Some(vr) = rip_dp.vrf_rib(dev, DEFAULT_VRF) {
+                by_vrf.insert(DEFAULT_VRF.to_string(), vr.clone());
+            }
+            (dev.to_string(), by_vrf)
+        })
+        .collect();
+    let def_metrics = BTreeMap::from([(("r1".to_string(), DEFAULT_VRF.to_string()), 5_u32)]);
     let mut tables = RipTables::new();
     for _ in 0..3 {
         tables = compute_next_rip_tables_with_default_metric(
@@ -3512,15 +3076,13 @@ fn run_igp_wave2_suite_check(_scenario_name: &str) {
             Some(&def_metrics),
         );
     }
-    let peer_rip_table = &tables[&("r2".to_string(), DEFAULT_VRF.to_string())];
     assert_eq!(
-        peer_rip_table[&IpPrefix::V4("198.51.100.0/24".parse().expect("v4"))][0].hops,
+        tables[&("r2".into(), DEFAULT_VRF.into())][&pfx("198.51.100.0/24")][0].hops,
         5
     );
 }
 
-#[allow(clippy::too_many_lines, clippy::cognitive_complexity)]
-fn run_dataplane_wave2_security_suite_check(_scenario_name: &str) {
+fn run_dataplane_wave2_security_suite_check() {
     use hier_config_dataplane::acl::{compile_acl_to_bdds_for_interface, test_filter_on_interface};
     use hier_config_dataplane::firewall::{ZonePolicyBddCache, ZonePolicyIndex, build_return_flow};
     use hier_config_dataplane::header_space::HeaderSpace;
@@ -3530,47 +3092,32 @@ fn run_dataplane_wave2_security_suite_check(_scenario_name: &str) {
     use hier_config_dataplane::traceroute::{TraceHopStep, UrpfConfig, UrpfMode};
     use hier_config_ir::firewall::{FilterInterfaceMatch, InterfaceFilterContext};
     use hier_config_ir::{
-        AclLine, DEFAULT_VRF, IpAccessList, NatDirection, NatKind, NatRule, NeutralInterface,
-        SecurityZone, StaticRoute, StaticRouteNextHop, TcpFlags as IrTcpFlags, ZonePolicyRule,
+        AclLine, DEFAULT_VRF, NatDirection, NatKind, NatRule, SecurityZone, TcpFlags as IrTcpFlags,
+        ZonePolicyRule,
     };
-
-    let mk_if = iface_v4;
-    let tcp_syn = tcp_syn_flow;
 
     // 1. #8859 & #8904: Bidirectional trace with DNAT + SNAT and TCP SYN -> SYN-ACK/ACK established ACL
     let mut fw = NeutralConfig::new();
-    fw.interfaces
-        .insert("eth0".into(), mk_if("eth0", "10.0.1.1/24"));
-    let mut fw_e1 = mk_if("eth1", "192.168.10.1/24");
-    fw_e1.security_mut().ingress_ipv4_acl = Some("ESTABLISHED_ONLY".into());
-    fw.interfaces.insert("eth1".into(), fw_e1);
+    add_v4(&mut fw, "eth0", "10.0.1.1/24");
+    add_acl_iface(&mut fw, "eth1", "192.168.10.1/24", "ESTABLISHED_ONLY");
     fw.security_mut().ipv4_acls.insert(
         "ESTABLISHED_ONLY".into(),
-        IpAccessList {
-            name: "ESTABLISHED_ONLY".into(),
-            lines: vec![
+        ipv4_acl(
+            "ESTABLISHED_ONLY",
+            vec![
                 AclLine {
-                    name: Some("allow-syn-ack".into()),
-                    sequence: Some(10),
                     tcp_flags: Some(IrTcpFlags::require_all(IrTcpFlags::ACK)),
-                    ..ipv4_line(AclAction::Permit, IpProtocol::Tcp)
+                    ..acl_line(10, "allow-syn-ack", AclAction::Permit, IpProtocol::Tcp)
                 },
-                AclLine {
-                    name: Some("deny-rest".into()),
-                    sequence: Some(20),
-                    ..ipv4_line(AclAction::Deny, IpProtocol::Any)
-                },
+                acl_line(20, "deny-rest", AclAction::Deny, IpProtocol::Any),
             ],
-        },
+        ),
     );
-    fw.security_mut().security_zones.insert(
-        "trust".into(),
-        SecurityZone::new("trust").with_interface("eth0"),
-    );
-    fw.security_mut().security_zones.insert(
-        "dmz".into(),
-        SecurityZone::new("dmz").with_interface("eth1"),
-    );
+    for (z, ifn) in [("trust", "eth0"), ("dmz", "eth1")] {
+        fw.security_mut()
+            .security_zones
+            .insert(z.into(), SecurityZone::new(z).with_interface(ifn));
+    }
     fw.security_mut().zone_policies.push(Arc::new(
         ZonePolicyRule::new("allow-vip", AclAction::Permit)
             .with_src_zone("trust")
@@ -3615,89 +3162,49 @@ fn run_dataplane_wave2_security_suite_check(_scenario_name: &str) {
             "192.168.10.1",
         ));
     let nat_dp = Dataplane::from_snapshot(&nat_snap);
-    let nat_engine = TracerouteEngine::new(&nat_dp);
-    let syn_flow = tcp_syn(
-        Ipv4Addr::new(10, 0, 1, 10),
-        Ipv4Addr::new(203, 0, 113, 10),
-        50000,
-        443,
-    );
-    let bidir =
-        nat_engine.trace_bidirectional(&StartLocation::node_vrf("client", DEFAULT_VRF), syn_flow);
+    let syn_flow = tcp_syn_flow(ip4("10.0.1.10"), ip4("203.0.113.10"), 50000, 443);
+    let bidir = TracerouteEngine::new(&nat_dp).trace_bidirectional(&loc("client"), syn_flow);
     assert_eq!(bidir.len(), 1);
     assert_eq!(
         bidir[0].forward_trace.disposition,
         FlowDisposition::Accepted
     );
     assert!(bidir[0].reverse_flow.is_some());
-    assert!(
-        bidir[0]
-            .reverse_traces
-            .iter()
-            .any(|t| t.disposition == FlowDisposition::Accepted)
-    );
-    let ret = build_return_flow(syn_flow);
-    assert_eq!(ret.src_ip, syn_flow.dst_ip);
+    assert_trace_has!(bidir[0].reverse_traces, FlowDisposition::Accepted);
+    assert_eq!(build_return_flow(syn_flow).src_ip, syn_flow.dst_ip);
 
-    // 2. #8078 (Strict & Loose uRPF), #7884 (with_ignore_filters FilterSkipped), #2292 (trace_with_optional_src)
+    // 2. #8078 (uRPF), #7884 (with_ignore_filters), #2292 (trace_with_optional_src)
     let mut r1 = NeutralConfig::new();
-    let mut r1_e0 = mk_if("eth0", "10.0.1.1/24");
-    r1_e0.security_mut().ingress_ipv4_acl = Some("DENY_ALL".into());
-    r1.interfaces.insert("eth0".into(), r1_e0);
-    r1.interfaces
-        .insert("eth1".into(), mk_if("eth1", "10.0.2.1/24"));
-    r1.interfaces
-        .insert("Loopback0".into(), mk_if("Loopback0", "10.255.0.1/32"));
+    add_acl_iface(&mut r1, "eth0", "10.0.1.1/24", "DENY_ALL");
+    add_v4(&mut r1, "eth1", "10.0.2.1/24");
+    add_v4(&mut r1, "Loopback0", "10.255.0.1/32");
     r1.security_mut().ipv4_acls.insert(
         "DENY_ALL".into(),
-        IpAccessList {
-            name: "DENY_ALL".into(),
-            lines: vec![AclLine {
-                name: Some("deny".into()),
-                sequence: Some(10),
-                ..ipv4_line(AclAction::Deny, IpProtocol::Any)
-            }],
-        },
+        ipv4_acl(
+            "DENY_ALL",
+            vec![acl_line(10, "deny", AclAction::Deny, IpProtocol::Any)],
+        ),
     );
     r1.routing
         .static_routes
         .push(static_route_ip(DEFAULT_VRF, "198.51.100.0/24", "10.0.2.2"));
     let mut r2 = NeutralConfig::new();
-    r2.interfaces
-        .insert("eth0".into(), mk_if("eth0", "10.0.2.2/24"));
-    r2.interfaces
-        .insert("Loopback0".into(), mk_if("Loopback0", "198.51.100.50/24"));
-    let urpf_snap = NetworkSnapshot::new()
-        .with_device("r1", NeutralDeviceConfig::from_model(r1))
-        .with_device("r2", NeutralDeviceConfig::from_model(r2));
-    let urpf_dp = Dataplane::from_snapshot(&urpf_snap);
+    add_v4(&mut r2, "eth0", "10.0.2.2/24");
+    add_v4(&mut r2, "Loopback0", "198.51.100.50/24");
+    let (_, urpf_dp) = dp_from_models([("r1", r1), ("r2", r2)]);
     let strict_cfg = UrpfConfig::new().with_interface_mode("r1", "eth0", UrpfMode::Strict);
     let loose_cfg = UrpfConfig::new().with_interface_mode("r1", "eth0", UrpfMode::Loose);
     let spoof_start = StartLocation::interface("r1", "eth0");
-    let spoof_flow = tcp_syn(
-        Ipv4Addr::new(10, 0, 2, 99),
-        Ipv4Addr::new(198, 51, 100, 50),
-        40000,
-        443,
-    );
-    let strict_traces = TracerouteEngine::new(&urpf_dp)
-        .with_ignore_filters(true)
-        .with_urpf(&strict_cfg)
-        .trace(&spoof_start, spoof_flow);
-    assert!(
-        strict_traces
-            .iter()
-            .any(|t| t.disposition == FlowDisposition::DeniedIn)
-    );
-    let loose_traces = TracerouteEngine::new(&urpf_dp)
-        .with_ignore_filters(true)
-        .with_urpf(&loose_cfg)
-        .trace(&spoof_start, spoof_flow);
-    assert!(
-        loose_traces
-            .iter()
-            .any(|t| t.disposition == FlowDisposition::Accepted)
-    );
+    let spoof_flow = tcp_syn_flow(ip4("10.0.2.99"), ip4("198.51.100.50"), 40000, 443);
+    let trace_urpf = |cfg| {
+        TracerouteEngine::new(&urpf_dp)
+            .with_ignore_filters(true)
+            .with_urpf(cfg)
+            .trace(&spoof_start, spoof_flow)
+    };
+    assert_trace_has!(trace_urpf(&strict_cfg), FlowDisposition::DeniedIn);
+    let loose_traces = trace_urpf(&loose_cfg);
+    assert_trace_has!(loose_traces, FlowDisposition::Accepted);
     assert!(loose_traces.iter().any(|t| {
         t.hops.iter().any(|h| {
             h.steps
@@ -3705,62 +3212,47 @@ fn run_dataplane_wave2_security_suite_check(_scenario_name: &str) {
                 .any(|s| matches!(s, TraceHopStep::FilterSkipped { .. }))
         })
     }));
-    let mut arena = BddArena::new();
-    let sym_strict = SymbolicReachabilityEngine::new(&urpf_dp)
-        .with_ignore_filters(true)
-        .with_urpf(&strict_cfg)
-        .reachability(&mut arena, &spoof_start, BddArena::TRUE)
-        .expect("symbolic strict uRPF");
-    assert!(!sym_strict.bdd_for(FlowDisposition::DeniedIn).is_false());
-    let sym_loose = SymbolicReachabilityEngine::new(&urpf_dp)
-        .with_ignore_filters(true)
-        .with_urpf(&loose_cfg)
-        .reachability(&mut arena, &spoof_start, BddArena::TRUE)
-        .expect("symbolic loose uRPF");
-    assert!(!sym_loose.bdd_for(FlowDisposition::Accepted).is_false());
 
-    // #2292: trace_with_optional_src(None, ...) infers egress IP
+    let mut arena = BddArena::new();
+    for (cfg, disp) in [
+        (&strict_cfg, FlowDisposition::DeniedIn),
+        (&loose_cfg, FlowDisposition::Accepted),
+    ] {
+        let sym = SymbolicReachabilityEngine::new(&urpf_dp)
+            .with_ignore_filters(true)
+            .with_urpf(cfg)
+            .reachability(&mut arena, &spoof_start, BddArena::TRUE)
+            .expect("symbolic uRPF");
+        assert!(!sym.bdd_for(disp).is_false());
+    }
+
     let (resolved_src, opt_traces) = TracerouteEngine::new(&urpf_dp).trace_with_optional_src(
-        &StartLocation::node_vrf("r1", DEFAULT_VRF),
+        &loc("r1"),
         None,
-        IpAddr::V4(Ipv4Addr::new(198, 51, 100, 50)),
+        v4_ip(198, 51, 100, 50),
         6,
         40000,
         443,
     );
     assert!(resolved_src.is_some());
-    assert!(
-        opt_traces
-            .iter()
-            .any(|t| t.disposition == FlowDisposition::Accepted)
-    );
+    assert_trace_has!(opt_traces, FlowDisposition::Accepted);
 
     // 3. #6186: InterfaceFilterContext concrete & symbolic
     let mut jr = NeutralConfig::new();
-    let mut ge0 = mk_if("ge-0/0/0.0", "10.0.0.1/24");
-    ge0.security_mut().ingress_ipv4_acl = Some("PROTECT_RE".into());
-    let mut ge1 = mk_if("ge-0/0/1.0", "10.0.1.1/24");
-    ge1.security_mut().ingress_ipv4_acl = Some("PROTECT_RE".into());
-    jr.interfaces.insert("ge-0/0/0.0".into(), ge0);
-    jr.interfaces.insert("ge-0/0/1.0".into(), ge1);
-    jr.interfaces
-        .insert("lo0.0".into(), mk_if("lo0.0", "192.0.2.1/32"));
-    let protect_acl = IpAccessList {
-        name: "PROTECT_RE".into(),
-        lines: vec![
+    for (ifn, cidr) in [("ge-0/0/0.0", "10.0.0.1/24"), ("ge-0/0/1.0", "10.0.1.1/24")] {
+        add_acl_iface(&mut jr, ifn, cidr, "PROTECT_RE");
+    }
+    add_v4(&mut jr, "lo0.0", "192.0.2.1/32");
+    let protect_acl = ipv4_acl(
+        "PROTECT_RE",
+        vec![
             AclLine {
-                name: Some("allow-ssh".into()),
-                sequence: Some(10),
                 dst_ports: vec![PortRange::single(22)],
-                ..ipv4_line(AclAction::Permit, IpProtocol::Tcp)
+                ..acl_line(10, "allow-ssh", AclAction::Permit, IpProtocol::Tcp)
             },
-            AclLine {
-                name: Some("deny-all".into()),
-                sequence: Some(20),
-                ..ipv4_line(AclAction::Deny, IpProtocol::Any)
-            },
+            acl_line(20, "deny-all", AclAction::Deny, IpProtocol::Any),
         ],
-    };
+    );
     jr.security_mut()
         .ipv4_acls
         .insert("PROTECT_RE".into(), protect_acl.clone());
@@ -3772,12 +3264,7 @@ fn run_dataplane_wave2_security_suite_check(_scenario_name: &str) {
             0,
             FilterInterfaceMatch::new().with_interface_group(10),
         );
-    let ssh = tcp_syn(
-        Ipv4Addr::new(10, 0, 0, 2),
-        Ipv4Addr::new(192, 0, 2, 1),
-        45000,
-        22,
-    );
+    let ssh = tcp_syn_flow(ip4("10.0.0.2"), ip4("192.0.2.1"), 45000, 22);
     assert_eq!(
         test_filter_on_interface(&protect_acl, ssh, "ge-0/0/0.0", &if_ctx).action,
         AclAction::Permit
@@ -3788,15 +3275,12 @@ fn run_dataplane_wave2_security_suite_check(_scenario_name: &str) {
     );
     let _ = compile_acl_to_bdds_for_interface(&mut arena, &protect_acl, "ge-0/0/0.0", &if_ctx)
         .expect("compile_acl_to_bdds_for_interface");
-    let jr_snap = NetworkSnapshot::new().with_device("jr1", NeutralDeviceConfig::from_model(jr));
-    let jr_dp = Dataplane::from_snapshot(&jr_snap);
-    let jr_tr = TracerouteEngine::new(&jr_dp)
-        .with_interface_filter_context(&if_ctx)
-        .trace(&StartLocation::interface("jr1", "ge-0/0/0.0"), ssh);
-    assert!(
-        jr_tr
-            .iter()
-            .any(|t| t.disposition == FlowDisposition::Accepted)
+    let (_, jr_dp) = dp_from_models([("jr1", jr)]);
+    assert_trace_has!(
+        TracerouteEngine::new(&jr_dp)
+            .with_interface_filter_context(&if_ctx)
+            .trace(&StartLocation::interface("jr1", "ge-0/0/0.0"), ssh),
+        FlowDisposition::Accepted
     );
     let jr_sym = SymbolicReachabilityEngine::new(&jr_dp)
         .with_interface_filter_context(&if_ctx)
@@ -3809,45 +3293,41 @@ fn run_dataplane_wave2_security_suite_check(_scenario_name: &str) {
     assert!(!jr_sym.bdd_for(FlowDisposition::Accepted).is_false());
 
     // 4. #5233 (PathConstraints) & #7511 (apply_ordered_preferences + witness_with_preferences)
+    let client_loc = loc("client");
     let req_fw = PathConstraints::new().with_required_transit_node("fw");
     let forbid_fw = PathConstraints::new().with_forbidden_transit_node("fw");
     let sym_req = SymbolicReachabilityEngine::new(&nat_dp)
         .with_path_constraints(&req_fw)
-        .reachability(
-            &mut arena,
-            &StartLocation::node_vrf("client", DEFAULT_VRF),
-            BddArena::TRUE,
-        )
-        .expect("path constraints required");
+        .reachability(&mut arena, &client_loc, BddArena::TRUE)
+        .expect("req");
     assert!(!sym_req.bdd_for(FlowDisposition::Accepted).is_false());
     let sym_forbid = SymbolicReachabilityEngine::new(&nat_dp)
         .with_path_constraints(&forbid_fw)
-        .reachability(
-            &mut arena,
-            &StartLocation::node_vrf("client", DEFAULT_VRF),
-            BddArena::TRUE,
-        )
-        .expect("path constraints forbidden");
-    let dst_server = HeaderSpace::encode_dst_ipv4_prefix(
-        &mut arena,
-        HsIpv4Prefix::new(Ipv4Addr::new(192, 168, 10, 20), 32).expect("v4"),
-    )
-    .expect("dst");
-    let acc_forbid = arena
-        .and(sym_forbid.bdd_for(FlowDisposition::Accepted), dst_server)
-        .expect("and");
-    assert!(acc_forbid.is_false());
+        .reachability(&mut arena, &client_loc, BddArena::TRUE)
+        .expect("forbid");
+    let dst_server =
+        HeaderSpace::encode_dst_ipv4_prefix(&mut arena, hs_v4(192, 168, 10, 20, 32)).expect("dst");
+    assert!(
+        arena
+            .and(sym_forbid.bdd_for(FlowDisposition::Accepted), dst_server)
+            .expect("and")
+            .is_false()
+    );
 
     let pref_tcp = HeaderSpace::encode_ip_protocol(&mut arena, 6).expect("tcp");
     let pref_443 =
         HeaderSpace::encode_dst_port_range(&mut arena, HsPortRange::single(443)).expect("443");
-    let witness = sym_req
-        .witness_with_preferences(&mut arena, FlowDisposition::Accepted, &[pref_tcp, pref_443])
-        .expect("witness_with_preferences");
-    assert!(witness.is_some());
-    let v0 = arena.literal(0, true).expect("v0");
-    let v1 = arena.literal(1, false).expect("v1");
-    let v2 = arena.literal(2, true).expect("v2");
+    assert!(
+        sym_req
+            .witness_with_preferences(&mut arena, FlowDisposition::Accepted, &[pref_tcp, pref_443])
+            .expect("witness")
+            .is_some()
+    );
+    let (v0, v1, v2) = (
+        arena.literal(0, true).expect("v0"),
+        arena.literal(1, false).expect("v1"),
+        arena.literal(2, true).expect("v2"),
+    );
     let v0_v1 = arena.and(v0, v1).expect("and");
     let (refined, evaluated) = arena
         .apply_ordered_preferences(v0_v1, &[v0.negate(), v2, v1], 3)
@@ -3859,19 +3339,13 @@ fn run_dataplane_wave2_security_suite_check(_scenario_name: &str) {
         sym_req.bdd_for(FlowDisposition::Accepted),
         &[pref_tcp],
     )
-    .expect("select_representative_flow");
+    .expect("select_rep");
 
-    // 5. #8764: Large zone-count ZonePolicyIndex & ZonePolicyBddCache linear scaling
+    // 5. #8764: Large zone-count ZonePolicyIndex & ZonePolicyBddCache
     let mut big_fw = NeutralConfig::new();
     for i in 0..48_u16 {
-        let zname = format!("zone_{i}");
-        let ifname = format!("eth{i}");
-        let mut iface = NeutralInterface::new(&ifname);
-        iface
-            .l3_mut()
-            .ipv4_addresses
-            .push(format!("10.{}.0.1/24", i + 1).parse().expect("v4"));
-        big_fw.interfaces.insert(ifname.clone(), iface);
+        let (zname, ifname) = (format!("zone_{i}"), format!("eth{i}"));
+        add_v4(&mut big_fw, &ifname, &format!("10.{}.0.1/24", i + 1));
         big_fw.security_mut().security_zones.insert(
             zname.clone(),
             SecurityZone::new(&zname).with_interface(&ifname),
@@ -3887,25 +3361,26 @@ fn run_dataplane_wave2_security_suite_check(_scenario_name: &str) {
         }
     }
     let idx = ZonePolicyIndex::from_config(&big_fw);
-    assert_eq!(idx.interface_zone("eth0"), Some("zone_0"));
-    assert_eq!(idx.interface_zone("eth47"), Some("zone_47"));
+    assert_eq!(
+        (idx.interface_zone("eth0"), idx.interface_zone("eth47")),
+        (Some("zone_0"), Some("zone_47"))
+    );
     let mut cache = ZonePolicyBddCache::new();
-    let compiled = idx
-        .compile_zone_policy_cached(&mut arena, &big_fw, "zone_0", "zone_1", None, &mut cache)
-        .expect("zone cache compile");
-    assert!(!compiled.permit_bdd.is_false());
+    assert!(
+        !idx.compile_zone_policy_cached(&mut arena, &big_fw, "zone_0", "zone_1", None, &mut cache)
+            .expect("cache")
+            .permit_bdd
+            .is_false()
+    );
     let denied = idx
         .compile_zone_policy_cached(&mut arena, &big_fw, "zone_1", "zone_2", None, &mut cache)
-        .expect("zone cache default deny");
-    assert!(denied.permit_bdd.is_false());
-    assert!(denied.deny_bdd.is_true());
+        .expect("deny");
+    assert!(denied.permit_bdd.is_false() && denied.deny_bdd.is_true());
 }
 
-#[allow(clippy::too_many_lines, clippy::cognitive_complexity)]
-fn run_questions_wave3_suite_check(_scenario_name: &str) {
+fn run_questions_wave3_suite_check() {
     use hier_config_ir::{
-        AclLine, BgpNeighbor, BgpProcess, DEFAULT_VRF, IpAccessList, NeutralInterface,
-        ResidualConfig, StaticRoute, StaticRouteNextHop, StructureId, StructureRef, TunnelConfig,
+        AclLine, BgpProcess, DEFAULT_VRF, NeutralInterface, ResidualConfig, TunnelConfig,
     };
 
     let mut d_r1 = named_config("r1");
@@ -3915,46 +3390,43 @@ fn run_questions_wave3_suite_check(_scenario_name: &str) {
         .static_routes
         .push(static_route_v4(v4(10, 20, 0, 10, 32), ip4("10.0.0.2")));
     let mut d_r2 = named_config("r2");
-    let mut d_r2_g0 = iface_v4("GigabitEthernet0/0", "10.0.0.2/30");
-    d_r2_g0.security_mut().ingress_ipv4_acl = Some("PROTECT_APP".into());
-    d_r2.interfaces.insert("GigabitEthernet0/0".into(), d_r2_g0);
+    add_acl_iface(
+        &mut d_r2,
+        "GigabitEthernet0/0",
+        "10.0.0.2/30",
+        "PROTECT_APP",
+    );
     add_v4(&mut d_r2, "Loopback0", "10.20.0.10/32");
     d_r2.security_mut().ipv4_acls.insert(
         "PROTECT_APP".into(),
-        IpAccessList {
-            name: "PROTECT_APP".into(),
-            lines: vec![
+        ipv4_acl(
+            "PROTECT_APP",
+            vec![
                 AclLine {
-                    sequence: Some(10),
-                    name: Some("allow-https".into()),
                     src_prefix: Some(v4(10, 10, 0, 0, 24)),
                     dst_prefix: Some(v4(10, 20, 0, 10, 32)),
                     dst_ports: vec![PortRange::single(443)],
-                    ..ipv4_line(AclAction::Permit, IpProtocol::Tcp)
+                    ..acl_line(10, "allow-https", AclAction::Permit, IpProtocol::Tcp)
                 },
-                AclLine {
-                    sequence: Some(20),
-                    name: Some("deny-all".into()),
-                    ..ipv4_line(AclAction::Deny, IpProtocol::Any)
-                },
+                acl_line(20, "deny-all", AclAction::Deny, IpProtocol::Any),
             ],
-        },
+        ),
     );
     let (d_snap, d_dp) = dp_from_models([("r1", d_r1), ("r2", d_r2)]);
-    let target = HeaderConstraint::ipv4().with_dst_ipv4(hs_v4(10, 20, 0, 10, 32));
-    let allowed_https = HeaderConstraint::ipv4()
+    let target = hc_v4().with_dst_ipv4(hs_v4(10, 20, 0, 10, 32));
+    let allowed_https = hc_v4()
         .with_ip_protocol(6)
         .with_dst_port(HsPortRange::single(443))
         .with_src_ipv4(hs_v4(10, 10, 0, 0, 24))
         .with_dst_ipv4(hs_v4(10, 20, 0, 10, 32));
     let compliant_q = DestinationReachabilityQuestion::new(target.clone())
-        .with_start_location(StartLocation::node_vrf("r1", DEFAULT_VRF))
+        .with_start_location(loc("r1"))
         .with_allowed_flow(allowed_https);
     assert!(compliant_q.is_compliant(&d_dp).expect("compliant"));
     let violation_q = DestinationReachabilityQuestion::new(target)
-        .with_start_location(StartLocation::node_vrf("r1", DEFAULT_VRF))
+        .with_start_location(loc("r1"))
         .with_allowed_flow(
-            HeaderConstraint::ipv4()
+            hc_v4()
                 .with_ip_protocol(6)
                 .with_dst_port(HsPortRange::single(8443)),
         );
@@ -3968,77 +3440,73 @@ fn run_questions_wave3_suite_check(_scenario_name: &str) {
 
     // #5053: TestFiltersQuestion::validate() & execute_checked()
     let bad_flow = Flow {
-        src_ip: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),
-        dst_ip: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)),
-        ip_protocol: 0,
-        src_port: 0,
         dst_port: 443,
-        icmp_type: 0,
-        icmp_code: 0,
-        tcp_flags: TcpFlags::default(),
+        ..flow(v4_ip(10, 0, 0, 1), v4_ip(10, 0, 0, 2))
     };
     let bad_q = TestFiltersQuestion::new(bad_flow);
     assert!(matches!(
         bad_q.validate(),
         Err(QuestionError::InvalidParameter(_))
     ));
-    assert!(bad_q.execute_checked(&d_snap).is_err());
-    assert!(!bad_q.execute(&d_snap).is_empty());
+    assert!(bad_q.execute_checked(&d_snap).is_err() && !bad_q.execute(&d_snap).is_empty());
     for proto in [6_u8, 17_u8, 132_u8] {
-        let ok_q = TestFiltersQuestion::new(Flow {
-            ip_protocol: proto,
-            ..bad_flow
-        });
-        assert!(ok_q.execute_checked(&d_snap).is_ok());
+        assert!(
+            TestFiltersQuestion::new(Flow {
+                ip_protocol: proto,
+                ..bad_flow
+            })
+            .execute_checked(&d_snap)
+            .is_ok()
+        );
     }
 
-    // #2719: FileParseStatusQuestion with AWS/Azure/GCP cloud loaders & SnapshotFileParseStatus
-    let mut cloud_snap = NetworkSnapshot::new()
-        .with_device("r1", NeutralDeviceConfig::from_model(NeutralConfig::new()));
-    let _ = load_aws_json_into_snapshot(&mut cloud_snap, r#"{"vpcs":[]}"#);
-    let _ = load_azure_json_into_snapshot(&mut cloud_snap, r#"{"vnets":[]}"#);
-    let _ = load_gcp_json_into_snapshot(&mut cloud_snap, r#"{"vpcs":[]}"#);
+    // #2719: FileParseStatusQuestion with cloud loaders & SnapshotFileParseStatus
+    let mut cloud_snap = snap_from_models([("r1", NeutralConfig::new())]);
+    let _ = (
+        load_aws_json_into_snapshot(&mut cloud_snap, r#"{"vpcs":[]}"#),
+        load_azure_json_into_snapshot(&mut cloud_snap, r#"{"vnets":[]}"#),
+        load_gcp_json_into_snapshot(&mut cloud_snap, r#"{"vpcs":[]}"#),
+    );
     cloud_snap.record_file_parse_status(SnapshotFileParseStatus::passed(
         "aws/us-east-1/vpcs.json",
         "AWS",
-        vec!["vpc-1".into()],
+        svec(&["vpc-1"]),
     ));
     cloud_snap.record_file_parse_status(SnapshotFileParseStatus::failed(
         "azure/bad.json",
         "AZURE",
         "unexpected EOF",
     ));
-    let fps = FileParseStatusQuestion::new().execute(&cloud_snap);
-    assert!(fps.len() >= 3);
-    let fps_filtered = FileParseStatusQuestion::new()
-        .with_nodes(vec!["vpc-1".into()])
-        .execute(&cloud_snap);
-    assert_eq!(fps_filtered.len(), 1);
+    assert!(FileParseStatusQuestion::new().execute(&cloud_snap).len() >= 3);
+    assert_eq!(
+        FileParseStatusQuestion::new()
+            .with_nodes(svec(&["vpc-1"]))
+            .execute(&cloud_snap)
+            .len(),
+        1
+    );
 
     // #4187: BgpRibQuestion best_path indicator with ECMP
     let mut b_r1 = named_config("r1");
     add_v4(&mut b_r1, "Gig0/0", "10.0.12.1/30");
     add_v4(&mut b_r1, "Gig0/1", "10.0.13.1/30");
-    let mut bgp1 = BgpProcess::new(65001);
-    bgp1.router_id = Some(ip4("1.1.1.1"));
-    bgp1.maximum_paths = Some(2);
+    let mut bgp1 = BgpProcess::new(65001)
+        .with_router_id(ip4("1.1.1.1"))
+        .with_maximum_paths(2);
     for peer_ip in ["10.0.12.2", "10.0.13.2"] {
-        let mut n = BgpNeighbor::new(ip(peer_ip));
-        n.remote_as = Some(65002);
-        bgp1.neighbors.insert(n.peer_ip, n);
+        bgp1 = bgp1.with_neighbor(bgp_neighbor(peer_ip, 65002));
     }
     b_r1.routing.bgp_processes.push(bgp1);
     let mk_peer = |name: &str, cidr: &str, rid: &str, peer: &str| {
         let mut c = named_config(name);
         add_v4(&mut c, "Gig0/0", cidr);
         add_v4(&mut c, "Loopback0", "10.99.0.1/24");
-        let mut b = BgpProcess::new(65002);
-        b.router_id = Some(ip4(rid));
-        b.networks.push(ip_pfx("10.99.0.0/24"));
-        let mut n = BgpNeighbor::new(ip(peer));
-        n.remote_as = Some(65001);
-        b.neighbors.insert(n.peer_ip, n);
-        c.routing.bgp_processes.push(b);
+        c.routing.bgp_processes.push(
+            BgpProcess::new(65002)
+                .with_router_id(ip4(rid))
+                .with_network(pfx("10.99.0.0/24"))
+                .with_neighbor(bgp_neighbor(peer, 65001)),
+        );
         c
     };
     let (_, b_dp) = dp_from_models([
@@ -4047,27 +3515,20 @@ fn run_questions_wave3_suite_check(_scenario_name: &str) {
         ("r3", mk_peer("r3", "10.0.13.2/30", "3.3.3.3", "10.0.13.1")),
     ]);
     let b_rib = BgpRibQuestion::new()
-        .with_nodes(vec!["r1".into()])
-        .with_prefix(IpPrefix::V4(
-            Ipv4Prefix::new(Ipv4Addr::new(10, 99, 0, 0), 24).expect("v4"),
-        ))
+        .with_nodes(svec(&["r1"]))
+        .with_prefix(pfx("10.99.0.0/24"))
         .execute(&b_dp);
-    let best_true = b_rib
-        .rows()
-        .iter()
-        .filter(|r| r.get("best_path").and_then(AnswerValue::as_bool) == Some(true))
-        .count();
-    let best_false = b_rib
-        .rows()
-        .iter()
-        .filter(|r| r.get("best_path").and_then(AnswerValue::as_bool) == Some(false))
-        .count();
-    assert_eq!(best_true, 1);
-    assert_eq!(best_false, 1);
+    let count_best = |val: bool| {
+        b_rib
+            .rows()
+            .iter()
+            .filter(|r| r.get("best_path").and_then(AnswerValue::as_bool) == Some(val))
+            .count()
+    };
+    assert_eq!((count_best(true), count_best(false)), (1, 1));
 
-    // #5829 (InterfacePropertiesQuestion interface_type) & #2646 (BgpPeerConfigurationQuestion local_interface)
-    let mut sw = NeutralConfig::new();
-    sw.system.hostname = Some("sw1".into());
+    // #5829 & #2646: InterfacePropertiesQuestion & BgpPeerConfigurationQuestion
+    let mut sw = named_config("sw1");
     for name in [
         "GigabitEthernet0/0",
         "Port-Channel1",
@@ -4083,91 +3544,75 @@ fn run_questions_wave3_suite_check(_scenario_name: &str) {
     ] {
         let mut iface = NeutralInterface::new(name);
         if name == "Loopback0" {
-            iface
-                .l3_mut()
-                .ipv4_addresses
-                .push(Ipv4Prefix::new(Ipv4Addr::new(1, 1, 1, 1), 32).expect("v4"));
+            iface.l3_mut().ipv4_addresses.push(v4(1, 1, 1, 1, 32));
         } else if name == "GigabitEthernet0/0" {
-            iface
-                .l3_mut()
-                .ipv4_addresses
-                .push(Ipv4Prefix::new(Ipv4Addr::new(10, 0, 0, 1), 30).expect("v4"));
+            iface.l3_mut().ipv4_addresses.push(v4(10, 0, 0, 1, 30));
         } else if name == "Tunnel0" {
             iface.tunnel = Some(Box::new(TunnelConfig::default()));
         }
         sw.interfaces.insert(name.into(), iface);
     }
-    let mut sw_bgp = BgpProcess::new(65001);
-    let mut exp_n = BgpNeighbor::new(IpAddr::V4(Ipv4Addr::new(2, 2, 2, 2)));
-    exp_n.remote_as = Some(65001);
+    let mut exp_n = bgp_neighbor("2.2.2.2", 65001);
     exp_n.update_source = Some("Loopback0".into());
-    sw_bgp.neighbors.insert(exp_n.peer_ip, exp_n);
-    let mut inf_n = BgpNeighbor::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)));
-    inf_n.remote_as = Some(65002);
-    sw_bgp.neighbors.insert(inf_n.peer_ip, inf_n);
-    sw.routing.bgp_processes.push(sw_bgp);
-    let sw_snap = NetworkSnapshot::new().with_device("sw1", NeutralDeviceConfig::from_model(sw));
-    let if_props = InterfacePropertiesQuestion::new().execute(&sw_snap);
-    assert_eq!(if_props.len(), 11);
-    let bgp_peers = BgpPeerConfigurationQuestion::new().execute(&sw_snap);
-    assert_eq!(bgp_peers.len(), 2);
+    sw.routing.bgp_processes.push(
+        BgpProcess::new(65001)
+            .with_neighbor(exp_n)
+            .with_neighbor(bgp_neighbor("10.0.0.2", 65002)),
+    );
+    let sw_snap = snap_from_models([("sw1", sw)]);
+    assert_eq!(
+        InterfacePropertiesQuestion::new().execute(&sw_snap).len(),
+        11
+    );
+    assert_eq!(
+        BgpPeerConfigurationQuestion::new().execute(&sw_snap).len(),
+        2
+    );
 
     // #8653: Catalyst system-cpp-* CoPP ACLs
-    let mut cat = NeutralConfig::new();
-    cat.system.hostname = Some("cat9300".into());
+    let mut cat = named_config("cat9300");
     cat.management_mut().copp.host_protect_acl_v4 = Some("system-cpp-police-data".into());
     let mut gi1 = NeutralInterface::new("GigabitEthernet1/0/1");
     gi1.security_mut().ingress_ipv4_acl = Some("MISSING_CUSTOM_ACL".into());
     cat.interfaces.insert(gi1.name.clone(), gi1);
-    let cat_snap =
-        NetworkSnapshot::new().with_device("cat9300", NeutralDeviceConfig::from_model(cat));
-    let cat_undef = UndefinedReferencesQuestion::new().execute(&cat_snap);
-    assert_eq!(cat_undef.len(), 1);
-    let _ = ReferencedStructuresQuestion::new().execute(&cat_snap);
-    let _ = InitIssuesQuestion::new().execute(&cat_snap);
+    let cat_snap = snap_from_models([("cat9300", cat)]);
+    assert_eq!(
+        UndefinedReferencesQuestion::new().execute(&cat_snap).len(),
+        1
+    );
+    let _ = (
+        ReferencedStructuresQuestion::new().execute(&cat_snap),
+        InitIssuesQuestion::new().execute(&cat_snap),
+    );
 
     // #8926: F5 BIG-IP net trunk structure hygiene
     let mut tree = Tree::new(Driver::for_platform(Platform::Generic));
-    let t1 = tree
-        .add_child(tree.root, "net trunk /Common/trunk1 {", false, false)
-        .expect("t1");
-    let t1_if = tree
-        .add_child(t1, "interfaces {", false, false)
-        .expect("t1_if");
-    tree.add_child(t1_if, "1.1", false, false).expect("1.1");
-    let t2 = tree
-        .add_child(tree.root, "net trunk /Common/unused_trunk {", false, false)
-        .expect("t2");
-    let t2_if = tree
-        .add_child(t2, "interfaces {", false, false)
-        .expect("t2_if");
-    tree.add_child(t2_if, "1.3", false, false).expect("1.3");
-    let vlan = tree
-        .add_child(tree.root, "net vlan /Common/external {", false, false)
-        .expect("vlan");
-    let vlan_if = tree
-        .add_child(vlan, "interfaces {", false, false)
-        .expect("vlan_if");
-    tree.add_child(vlan_if, "/Common/trunk1 {", false, false)
-        .expect("ref t1");
-    tree.add_child(vlan_if, "/Common/ghost_trunk {", false, false)
-        .expect("ref ghost");
-    tree.add_child(vlan_if, "1.4 {", false, false)
-        .expect("phys 1.4");
-    let mut f5_model = NeutralConfig::new();
-    f5_model.system.hostname = Some("f5-lb1".into());
+    for (top, children) in [
+        ("net trunk /Common/trunk1 {", &["1.1"][..]),
+        ("net trunk /Common/unused_trunk {", &["1.3"][..]),
+        (
+            "net vlan /Common/external {",
+            &["/Common/trunk1 {", "/Common/ghost_trunk {", "1.4 {"][..],
+        ),
+    ] {
+        let p = tree.add_child(tree.root, top, false, false).expect("top");
+        let ifs = tree
+            .add_child(p, "interfaces {", false, false)
+            .expect("ifs");
+        for &c in children {
+            tree.add_child(ifs, c, false, false).expect("child");
+        }
+    }
     let f5_snap = NetworkSnapshot::new().with_device(
         "f5-lb1",
-        NeutralDeviceConfig {
-            neutral: f5_model,
-            vendor_ext: None,
-            residual: ResidualConfig {
+        NeutralDeviceConfig::new(
+            named_config("f5-lb1"),
+            ResidualConfig {
                 source_platform: Some(Platform::Generic),
                 tree: Box::new(tree),
                 dormant_roots: BTreeSet::new(),
             },
-            provenance: None,
-        },
+        ),
     );
     assert!(DefinedStructuresQuestion::new().execute(&f5_snap).len() >= 2);
     assert_eq!(UnusedStructuresQuestion::new().execute(&f5_snap).len(), 1);
@@ -4178,10 +3623,11 @@ fn run_questions_wave3_suite_check(_scenario_name: &str) {
     assert!(ReferencedStructuresQuestion::new().execute(&f5_snap).len() >= 2);
 }
 
-fn run_dataplane_fib_arena_bdd_invariants_check(_scenario_name: &str) {
+fn run_dataplane_fib_arena_bdd_invariants_check() {
     use hier_config_dataplane::fib::{
-        FibAction, SharedFibCache, VrfFib, compile_device_fibs, compile_device_fibs_shared,
-        compile_host_fibs, compile_host_fibs_shared,
+        FibAction, SharedFibCache, VrfFib, compile_device_fibs,
+        compile_device_fibs_from_packed_shared, compile_device_fibs_shared, compile_host_fibs,
+        compile_host_fibs_from_packed_shared, compile_host_fibs_shared,
     };
     use hier_config_dataplane::firewall::{
         FirewallSessionTable, ZonePolicyBddCache, ZonePolicyIndex, compile_zone_policy_to_bdds,
@@ -4206,31 +3652,26 @@ fn run_dataplane_fib_arena_bdd_invariants_check(_scenario_name: &str) {
     };
     use hier_config_topology::RuntimeResolutions;
 
-    // ------------------------------------------------------------------
-    // 1. VrfRib + VrfFib + SharedFibCache (IPv4 & IPv6, recursive, ECMP,
-    //    discard, inter-VRF, local IP, device & host FIB compilers)
-    // ------------------------------------------------------------------
+    // 1. VrfRib + VrfFib + SharedFibCache
     let empty_rib = VrfRib::new("empty");
-    assert!(empty_rib.is_empty());
-    assert_eq!(empty_rib, VrfRib::new("empty"));
-    let empty_fib = VrfFib::new("empty");
-    assert_eq!(empty_fib.vrf(), "empty");
-    assert!(!empty_fib.has_ecmp());
-    assert!(!empty_fib.has_ipv6_entries());
+    assert!(empty_rib.is_empty() && empty_rib == VrfRib::new("empty"));
+    let blank_fib = VrfFib::new("empty");
+    assert_eq!(blank_fib.vrf(), "empty");
+    assert!(!blank_fib.has_ecmp() && !blank_fib.has_ipv6_entries());
 
-    let rich_ios_cfg = "hostname fib-r1\nvrf definition TENANT_B\n address-family ipv4\n exit-address-family\n\
+    let rich_ndc = parse_ios(
+        "hostname fib-r1\nvrf definition TENANT_B\n address-family ipv4\n exit-address-family\n\
          interface GigabitEthernet0/0\n ip address 10.0.0.1 255.255.255.0\n ipv6 address 2001:db8:1::1/64\n no shutdown\n\
          interface GigabitEthernet0/1\n ip address 10.0.1.1 255.255.255.0\n ipv6 address 2001:db8:2::1/64\n no shutdown\n\
          ip route 10.10.0.0 255.255.0.0 10.0.0.2\nip route 198.51.100.0 255.255.255.0 10.10.0.5\n\
          ip route 203.0.113.0 255.255.255.0 192.168.250.1\nip route 172.16.0.0 255.255.0.0 GigabitEthernet0/0 10.0.0.2\n\
          ip route 172.16.0.0 255.255.0.0 GigabitEthernet0/1 10.0.1.2\nip route 192.0.2.0 255.255.255.0 Null0\n\
          ipv6 route 2001:db8:10::/48 2001:db8:1::2\nipv6 route 2001:db8:20::/48 2001:db8:10::5\n\
-         ipv6 route 2001:db8:30::/48 2001:db8:1::2\nipv6 route 2001:db8:30::/48 2001:db8:2::2\nipv6 route 2001:db8:dead::/48 Null0\n";
-    let rich_ndc = parse_ios(rich_ios_cfg);
+         ipv6 route 2001:db8:30::/48 2001:db8:1::2\nipv6 route 2001:db8:30::/48 2001:db8:2::2\nipv6 route 2001:db8:dead::/48 Null0\n",
+    );
     let dev_ribs = compute_device_ribs(&rich_ndc.neutral);
-    let rib = dev_ribs.get("default").expect("default vrf rib");
-    assert!(!rib.is_empty());
-    assert_ne!(*rib, empty_rib);
+    let rib = &dev_ribs["default"];
+    assert!(!rib.is_empty() && *rib != empty_rib);
 
     let (conn_v4, conn_v6, direct_v4, ecmp_v4) = (
         pfx("10.0.0.0/24"),
@@ -4238,11 +3679,35 @@ fn run_dataplane_fib_arena_bdd_invariants_check(_scenario_name: &str) {
         pfx("10.10.0.0/16"),
         pfx("172.16.0.0/16"),
     );
-
     assert!(rib.longest_prefix_match(v4_ip(198, 51, 100, 1)).is_some());
     assert!(rib.longest_prefix_match(ip("2001:db8:20::1")).is_some());
-    let mk_rib_route =
-        |prefix: &str, proto: RouteProtocol, ad: u8, metric: u32, nh: &str| RibRoute {
+    for (prefix, proto, ad, metric, nh, expect_fwd) in [
+        (
+            "198.51.100.0/24",
+            RouteProtocol::Ebgp,
+            20,
+            10,
+            "10.10.0.5",
+            true,
+        ),
+        (
+            "203.0.113.0/24",
+            RouteProtocol::Static,
+            1,
+            0,
+            "192.168.250.1",
+            false,
+        ),
+        (
+            "2001:db8:20::/48",
+            RouteProtocol::Ebgp,
+            20,
+            10,
+            "2001:db8:10::5",
+            true,
+        ),
+    ] {
+        let r = RibRoute {
             prefix: pfx(prefix),
             protocol: proto,
             admin_distance: ad,
@@ -4250,142 +3715,92 @@ fn run_dataplane_fib_arena_bdd_invariants_check(_scenario_name: &str) {
             next_hop: RibNextHop::Ip { address: ip(nh) },
             tag: None,
         };
-    let rec_route_v4 = mk_rib_route("198.51.100.0/24", RouteProtocol::Ebgp, 20, 10, "10.10.0.5");
-    let unres_route_v4 = mk_rib_route(
-        "203.0.113.0/24",
-        RouteProtocol::Static,
-        1,
-        0,
-        "192.168.250.1",
-    );
-    let rec_route_v6 = mk_rib_route(
-        "2001:db8:20::/48",
-        RouteProtocol::Ebgp,
-        20,
-        10,
-        "2001:db8:10::5",
-    );
-    assert!(
-        rib.resolve_route(&rec_route_v4)
-            .iter()
-            .any(|h| matches!(h, ResolvedNextHop::Forward { .. }))
-    );
-    assert!(rib.resolve_route(&unres_route_v4).is_empty());
-    assert!(
-        rib.resolve_route(&rec_route_v6)
-            .iter()
-            .any(|h| matches!(h, ResolvedNextHop::Forward { .. }))
-    );
+        assert_eq!(
+            rib.resolve_route(&r)
+                .iter()
+                .any(|h| matches!(h, ResolvedNextHop::Forward { .. })),
+            expect_fwd
+        );
+    }
 
-    let local_ips = BTreeSet::from([
-        IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),
-        IpAddr::V6("2001:db8:1::1".parse().expect("local v6")),
-    ]);
+    let local_ips = BTreeSet::from([v4_ip(10, 0, 0, 1), ip("2001:db8:1::1")]);
     let fib = VrfFib::from_rib(rib, &local_ips);
-    assert!(fib.has_ecmp());
-    assert!(fib.has_ipv6_entries());
-    let _ = fib.resolved_action_sets();
-    let _ = fib.local_v4_overlay_entries().count();
-    let _ = fib.local_v6_overlay_entries().count();
-    let _ = fib.device_binding();
+    assert!(fib.has_ecmp() && fib.has_ipv6_entries());
     let rel = fib.relative_fib();
-    let _ = rel.structure_hash();
-    let _ = rel.v4_entry_count();
-    let _ = rel.v6_entry_count();
-    let _ = rel.collect_v4_entries();
-    let _ = rel.collect_v6_entries();
-    rel.for_each_v4_entry(|_, _| {});
-    rel.for_each_v6_entry(|_, _| {});
-    let _ = rel.relative_action_sets();
-    fib.for_each_shared_v4_entry(|_, _| {});
-    fib.for_each_shared_v6_entry(|_, _| {});
-
-    let v4_entries = fib.ipv4_entries_most_specific_first();
-    let v6_entries = fib.ipv6_entries_most_specific_first();
-    assert!(!v4_entries.is_empty());
-    assert!(!v6_entries.is_empty());
-    let mut ecmp_v4_cnt = 0usize;
-    fib.for_each_ecmp_v4_entry(|_, actions| {
-        assert!(actions.len() > 1);
+    touch_methods!(fib => resolved_action_sets(), device_binding(),
+        for_each_shared_v4_entry(|_, _| {}), for_each_shared_v6_entry(|_, _| {}));
+    touch_methods!(rel => structure_hash(), v4_entry_count(), v6_entry_count(),
+        collect_v4_entries(), collect_v6_entries(), relative_action_sets(),
+        for_each_v4_entry(|_, _| {}), for_each_v6_entry(|_, _| {}));
+    let _ = (
+        fib.local_v4_overlay_entries().count(),
+        fib.local_v6_overlay_entries().count(),
+    );
+    assert!(
+        !fib.ipv4_entries_most_specific_first().is_empty()
+            && !fib.ipv6_entries_most_specific_first().is_empty()
+    );
+    let (mut ecmp_v4_cnt, mut ecmp_v6_cnt) = (0usize, 0usize);
+    fib.for_each_ecmp_v4_entry(|_, a| {
+        assert!(a.len() > 1);
         ecmp_v4_cnt += 1;
     });
-    let mut ecmp_v6_cnt = 0usize;
-    fib.for_each_ecmp_v6_entry(|_, actions| {
-        assert!(actions.len() > 1);
+    fib.for_each_ecmp_v6_entry(|_, a| {
+        assert!(a.len() > 1);
         ecmp_v6_cnt += 1;
     });
     assert!(ecmp_v4_cnt >= 1 && ecmp_v6_cnt >= 1);
     assert!(matches!(
-        fib.lookup(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1))),
+        fib.lookup(v4_ip(10, 0, 0, 1)),
         Some([FibAction::Accept])
     ));
     assert!(matches!(
-        fib.lookup(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 5))),
+        fib.lookup(v4_ip(192, 0, 2, 5)),
         Some([FibAction::DropNullRoute])
     ));
-    assert!(
-        fib.lookup(IpAddr::V6("2001:db8:20::1".parse().expect("v6 dst")))
-            .is_some()
-    );
+    assert!(fib.lookup(ip("2001:db8:20::1")).is_some());
 
     let mut fib_cache = SharedFibCache::new();
     let fib_shared_a = VrfFib::from_rib_shared(rib, &local_ips, &mut fib_cache);
     let fib_shared_b = VrfFib::from_rib_shared(rib, &local_ips, &mut fib_cache);
-    assert_eq!(fib_cache.unique_count(), 1);
+    assert_eqs! { fib_cache.unique_count() => 1, fib_shared_a.vrf() => fib_shared_b.vrf() }
     let _ = fib_cache.intern_arc(Arc::clone(fib_shared_a.relative_fib()));
-    assert_eq!(fib_shared_a.vrf(), fib_shared_b.vrf());
+    assert!(compile_device_fibs(&rich_ndc.neutral, &dev_ribs).contains_key("default"));
+    assert!(
+        compile_device_fibs_shared(&rich_ndc.neutral, &dev_ribs, &mut fib_cache)
+            .contains_key("default")
+    );
 
-    let compiled_dev = compile_device_fibs(&rich_ndc.neutral, &dev_ribs);
-    assert!(compiled_dev.contains_key("default"));
-    let compiled_dev_shared =
-        compile_device_fibs_shared(&rich_ndc.neutral, &dev_ribs, &mut fib_cache);
-    assert!(compiled_dev_shared.contains_key("default"));
-
-    let host = HostEndpoint::new("app-host-1", "eth0")
-        .with_ipv4("10.0.0.10/24".parse().expect("host v4"))
-        .with_ipv6("2001:db8:1::10/64".parse().expect("host v6"))
-        .with_gateway_ipv4(Ipv4Addr::new(10, 0, 0, 1))
-        .with_gateway_ipv6("2001:db8:1::1".parse().expect("host gw v6"));
+    let host = host_v4("app-host-1", "eth0", "10.0.0.10/24", "10.0.0.1")
+        .with_ipv6(v6_str("2001:db8:1::10/64"))
+        .with_gateway_ipv6(ip6("2001:db8:1::1"));
     let host_ribs = compute_host_ribs(&host);
-    let host_fibs = compile_host_fibs(&host, &host_ribs);
-    assert!(!host_fibs.is_empty());
-    let host_fibs_shared = compile_host_fibs_shared(&host, &host_ribs, &mut fib_cache);
-    assert!(!host_fibs_shared.is_empty());
+    assert!(!compile_host_fibs(&host, &host_ribs).is_empty());
+    assert!(!compile_host_fibs_shared(&host, &host_ribs, &mut fib_cache).is_empty());
 
-    let mut packed_fib_arena = RouteArena::new();
-    let packed_rib = rib.to_packed(&mut packed_fib_arena);
-    let _packed_fib = VrfFib::from_packed_rib(&packed_rib, &packed_fib_arena, &local_ips);
-    let _packed_fib_s =
-        VrfFib::from_packed_rib_shared(&packed_rib, &packed_fib_arena, &local_ips, &mut fib_cache);
-    let packed_dev_map = BTreeMap::from([("default".to_string(), packed_rib)]);
-    let _compiled_packed_dev = hier_config_dataplane::fib::compile_device_fibs_from_packed_shared(
-        &rich_ndc.neutral,
-        &packed_dev_map,
-        &packed_fib_arena,
-        &mut fib_cache,
-    );
-    let packed_host_map: BTreeMap<String, hier_config_dataplane::route_arena::PackedVrfRib> =
-        host_ribs
-            .iter()
-            .map(|(k, v)| (k.clone(), v.to_packed(&mut packed_fib_arena)))
-            .collect();
-    let _compiled_packed_host = hier_config_dataplane::fib::compile_host_fibs_from_packed_shared(
-        &host,
-        &packed_host_map,
-        &packed_fib_arena,
-        &mut fib_cache,
-    );
+    let mut pfa = RouteArena::new();
+    let packed_rib = rib.to_packed(&mut pfa);
+    let _ = VrfFib::from_packed_rib(&packed_rib, &pfa, &local_ips);
+    let _ = VrfFib::from_packed_rib_shared(&packed_rib, &pfa, &local_ips, &mut fib_cache);
+    let p_dev = BTreeMap::from([("default".into(), packed_rib)]);
+    let _ = compile_device_fibs_from_packed_shared(&rich_ndc.neutral, &p_dev, &pfa, &mut fib_cache);
+    let p_host: BTreeMap<String, _> = host_ribs
+        .iter()
+        .map(|(k, v)| (k.clone(), v.to_packed(&mut pfa)))
+        .collect();
+    let _ = compile_host_fibs_from_packed_shared(&host, &p_host, &pfa, &mut fib_cache);
 
     // HybridBitSet Sparse + Dense matrix
     let mut bs_sparse_a = HybridBitSet::empty(512);
-    assert!(bs_sparse_a.is_empty());
-    assert_eq!(bs_sparse_a.first_one(), None);
+    assert!(bs_sparse_a.is_empty() && bs_sparse_a.first_one().is_none());
     bs_sparse_a.set(1);
     bs_sparse_a.set(70);
     assert!(bs_sparse_a.contains(1) && bs_sparse_a.contains(70) && !bs_sparse_a.contains(2));
-    assert_eq!(bs_sparse_a.first_one(), Some(1));
-    assert_eq!(bs_sparse_a.count_ones(), 2);
-    assert_eq!(bs_sparse_a.iter_ones().collect::<Vec<_>>(), vec![1, 70]);
+    assert_eqs! {
+        bs_sparse_a.first_one() => Some(1),
+        bs_sparse_a.count_ones() => 2,
+        bs_sparse_a.iter_ones().collect::<Vec<_>>() => vec![1, 70],
+    }
     let mut bs_sparse_b = HybridBitSet::empty(512);
     bs_sparse_b.set(70);
     bs_sparse_b.set(200);
@@ -4402,16 +3817,17 @@ fn run_dataplane_fib_arena_bdd_invariants_check(_scenario_name: &str) {
         (&bs_sparse_a, &bs_dense_b, 1, 257, 1),
         (&bs_dense_b, &bs_sparse_a, 1, 257, 255),
     ] {
-        assert_eq!(lhs.and(rhs).count_ones(), and_n);
-        assert_eq!(lhs.or(rhs).count_ones(), or_n);
-        assert_eq!(lhs.diff(rhs).count_ones(), diff_n);
+        assert_eqs! {
+            lhs.and(rhs).count_ones() => and_n,
+            lhs.or(rhs).count_ones() => or_n,
+            lhs.diff(rhs).count_ones() => diff_n,
+        }
     }
-    let mut bs_u = bs_sparse_a.clone();
+    let mut bs_u = bs_sparse_a;
     bs_u.union_with(&bs_sparse_b);
     assert_eq!(bs_u.count_ones(), 3);
     bs_u.union_with(&bs_dense_b);
-    assert!(bs_u.count_ones() >= 256);
-    assert!(bs_u.heap_bytes() > 0);
+    assert!(bs_u.count_ones() >= 256 && bs_u.heap_bytes() > 0);
 
     let track_eval = TrackEvaluator::new()
         .with_override(1, false)
@@ -4419,97 +3835,85 @@ fn run_dataplane_fib_arena_bdd_invariants_check(_scenario_name: &str) {
     assert!(!track_eval.is_track_up(1, &rich_ndc.neutral, &dev_ribs));
     assert!(track_eval.is_track_up(2, &rich_ndc.neutral, &dev_ribs));
 
-    // ------------------------------------------------------------------
-    // 2. RouteArena, sub-arena forks, SharedRibCache, PackedVrfRib /
-    //    PackedBgpTable merged_sorted_iter PartialEq
-    // ------------------------------------------------------------------
-    let mut empty_arena = RouteArena::new();
-    let _empty_fork = empty_arena.fork();
+    // 2. RouteArena, sub-arena forks, SharedRibCache, PackedVrfRib / PackedBgpTable
+    let _ = RouteArena::new().fork();
     let mut pfx_arena = PrefixArena::new();
     assert!(pfx_arena.is_empty());
-    let _pfx_empty_fork = pfx_arena.fork();
-    let p1 = pfx_arena.intern(conn_v4);
-    let p2 = pfx_arena.intern(conn_v6);
-    assert_eq!(pfx_arena.len(), 2);
-    assert_eq!(pfx_arena.lookup(conn_v4), Some(p1));
-    assert!(pfx_arena.v4_len_mask() != 0);
-    assert!(pfx_arena.v6_len_mask().iter().any(|&w| w != 0));
-    assert!(pfx_arena.approx_bytes() > 0);
+    let _ = pfx_arena.fork();
+    let (p1, p2) = (pfx_arena.intern(conn_v4), pfx_arena.intern(conn_v6));
+    assert_eqs! { pfx_arena.len() => 2, pfx_arena.lookup(conn_v4) => Some(p1) }
+    assert!(
+        pfx_arena.v4_len_mask() != 0
+            && pfx_arena.v6_len_mask().iter().any(|&w| w != 0)
+            && pfx_arena.approx_bytes() > 0
+    );
     let mut pfx_child = pfx_arena.fork();
     let p3 = pfx_child.intern(direct_v4);
-    assert_eq!(pfx_child.get(p1), Some(conn_v4));
-    assert_eq!(pfx_child.get(p2), Some(conn_v6));
-    assert_eq!(pfx_child.get(p3), Some(direct_v4));
-    let pfx_grandchild = pfx_child.fork();
-    assert_eq!(pfx_grandchild.get(p3), Some(direct_v4));
+    assert_eqs! {
+        pfx_child.get(p1) => Some(conn_v4),
+        pfx_child.get(p2) => Some(conn_v6),
+        pfx_child.get(p3) => Some(direct_v4),
+        pfx_child.fork().get(p3) => Some(direct_v4),
+    }
 
     let mut attr_arena = BgpPathAttrArena::new();
     assert!(attr_arena.is_empty());
-    let _attr_empty_fork = attr_arena.fork();
+    let _ = attr_arena.fork();
     let ext1 = attr_arena.intern_ext_community("RT:65001:100");
-    assert_eq!(attr_arena.get_ext_community(ext1), Some("RT:65001:100"));
-    assert_eq!(attr_arena.ext_community_len(), 1);
-    let attrs_a = BgpPathAttrs {
-        weight: 0,
-        local_pref: 150,
-        med: 10,
-        origin: BgpOrigin::Igp,
-        is_ebgp: true,
-        locally_originated: false,
-        tag: None,
-        as_path: Box::from([65001u32, 65002u32]),
-        confed_as_path: Box::from([]),
-        communities: Box::from([pack_community("65001:100").expect("comm")]),
-        ext_communities: Box::from([ext1]),
-        aggregator: None,
-        color: None,
-        color2: None,
-    };
+    assert_eqs! {
+        attr_arena.get_ext_community(ext1) => Some("RT:65001:100"),
+        attr_arena.ext_community_len() => 1,
+    }
+    let mut attrs_a = sample_bgp_path_attrs(150, 10, true, &[65001, 65002]);
+    attrs_a.communities = Box::from([pack_community("65001:100").expect("comm")]);
+    attrs_a.ext_communities = Box::from([ext1]);
     let aid1 = attr_arena.intern(attrs_a.clone());
     assert_eq!(attr_arena.lookup(&attrs_a), Some(aid1));
     let mut attr_child = attr_arena.fork();
     let ext2 = attr_child.intern_ext_community("RT:65002:200");
-    assert_eq!(attr_child.get_ext_community(ext1), Some("RT:65001:100"));
-    assert_eq!(attr_child.get_ext_community(ext2), Some("RT:65002:200"));
-    let _attr_grandchild = attr_child.fork();
+    assert_eqs! {
+        attr_child.get_ext_community(ext1) => Some("RT:65001:100"),
+        attr_child.get_ext_community(ext2) => Some("RT:65002:200"),
+    }
+    let _ = attr_child.fork();
 
     let mut nhg_arena = NextHopGroupArena::new();
     assert!(nhg_arena.is_empty());
-    let _nhg_empty_fork = nhg_arena.fork();
+    let _ = nhg_arena.fork();
     let nh1 = nhg_arena.intern(vec![CompactNextHop::Connected {
         iface: IfaceOrdinal(0),
     }]);
     let mut nhg_child = nhg_arena.fork();
-    let nh2 = nhg_child.intern(vec![CompactNextHop::Discard]);
-    assert_ne!(nh1, nh2);
-    let _nhg_grandchild = nhg_child.fork();
+    assert_ne!(nh1, nhg_child.intern(vec![CompactNextHop::Discard]));
+    let _ = nhg_child.fork();
 
     let mut full_arena = RouteArena::new();
-    let fp1 = full_arena.prefixes.intern(conn_v4);
-    let fp2 = full_arena.prefixes.intern(direct_v4);
-    let _fa1 = full_arena.path_attrs.intern(attrs_a);
-    let _fnh1 = full_arena
+    let (fp1, fp2) = (
+        full_arena.prefixes.intern(conn_v4),
+        full_arena.prefixes.intern(direct_v4),
+    );
+    let _ = full_arena.path_attrs.intern(attrs_a);
+    let _ = full_arena
         .next_hop_groups
         .intern(vec![CompactNextHop::Discard]);
     let mut forked_arena = full_arena.fork();
     assert!(forked_arena.arena_bytes() > 0);
-    assert_eq!(forked_arena.prefixes.get(fp1), Some(conn_v4));
-    assert_eq!(forked_arena.prefixes.get(fp2), Some(direct_v4));
+    assert_eqs! {
+        forked_arena.prefixes.get(fp1) => Some(conn_v4),
+        forked_arena.prefixes.get(fp2) => Some(direct_v4),
+    }
 
     let mut rib_cache = SharedRibCache::new();
-    assert_eq!(rib_cache.unique_rib_count(), 0);
-    assert_eq!(rib_cache.unique_bgp_count(), 0);
-
+    assert_eqs! { rib_cache.unique_rib_count() => 0, rib_cache.unique_bgp_count() => 0 }
     let mut packed_a = rib.to_packed(&mut forked_arena);
     let packed_empty = empty_rib.to_packed(&mut forked_arena);
     rib_cache.intern_rib(&mut packed_a);
     assert_eq!(rib_cache.unique_rib_count(), 1);
-    assert!(packed_a.packed_bytes() > 0);
-    assert_ne!(packed_a, packed_empty);
+    assert!(packed_a.packed_bytes() > 0 && packed_a != packed_empty);
 
     let bgp_route_a = BgpRoute {
         prefix: direct_v4,
-        next_hop: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)),
+        next_hop: v4_ip(10, 0, 0, 2),
         is_ebgp: true,
         weight: 0,
         local_preference: 100,
@@ -4519,8 +3923,8 @@ fn run_dataplane_fib_arena_bdd_invariants_check(_scenario_name: &str) {
         med: 0,
         communities: BTreeSet::new(),
         tag: None,
-        origin_router_id: Ipv4Addr::new(10, 255, 0, 2),
-        peer_ip: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)),
+        origin_router_id: ip4("10.255.0.2"),
+        peer_ip: v4_ip(10, 0, 0, 2),
         locally_originated: false,
         aggregator: None,
         color: None,
@@ -4540,182 +3944,148 @@ fn run_dataplane_fib_arena_bdd_invariants_check(_scenario_name: &str) {
     );
     rib_cache.intern_bgp(&mut bgp_tbl_a);
     assert_eq!(rib_cache.unique_bgp_count(), 1);
-    assert!(bgp_tbl_a.packed_bytes() > 0);
-    assert_ne!(bgp_tbl_a, bgp_tbl_b);
+    assert!(bgp_tbl_a.packed_bytes() > 0 && bgp_tbl_a != bgp_tbl_b);
 
-    // ------------------------------------------------------------------
-    // 3. BddArena deep operations (default, max_nodes, xor, implies, ite,
-    //    restrict, exists_var, forall, is_tautology, eval)
-    // ------------------------------------------------------------------
+    // 3. BddArena deep operations
     let mut bdd = BddArena::default();
     let default_limit = bdd.max_nodes();
     bdd.set_max_nodes(default_limit);
     assert_eq!(bdd.max_nodes(), default_limit);
-    let v0 = bdd.var(0).expect("v0");
-    let v1 = bdd.var(1).expect("v1");
-    let v2 = bdd.var(2).expect("v2");
+    let (v0, v1, v2) = (
+        bdd.var(0).expect("v0"),
+        bdd.var(1).expect("v1"),
+        bdd.var(2).expect("v2"),
+    );
+    let not_v0 = bdd.not(v0).expect("not v0");
     let x01 = bdd.xor(v0, v1).expect("xor");
-    assert_eq!(bdd.xor(v0, v0).expect("xor self"), BddArena::FALSE);
-    assert_eq!(bdd.xor(v0, BddArena::FALSE).expect("xor false"), v0);
-    assert_eq!(
-        bdd.xor(v0, BddArena::TRUE).expect("xor true"),
-        bdd.not(v0).expect("not v0")
-    );
-    let imp = bdd.implies(v0, v1).expect("implies");
-    let imp_taut = bdd.implies(v0, v0).expect("implies taut");
-    assert!(bdd.is_tautology(imp_taut));
-    assert!(!bdd.is_tautology(imp));
+    assert_eqs! {
+        bdd.xor(v0, v0).expect("xor self") => BddArena::FALSE,
+        bdd.xor(v0, BddArena::FALSE).expect("xor false") => v0,
+        bdd.xor(v0, BddArena::TRUE).expect("xor true") => not_v0,
+    }
+    let imp_taut = bdd.implies(v0, v0).expect("taut");
+    let imp = bdd.implies(v0, v1).expect("imp");
+    assert!(bdd.is_tautology(imp_taut) && !bdd.is_tautology(imp));
     let ite_full = bdd.ite(v0, v1, v2).expect("ite full");
-    assert_eq!(bdd.ite(BddArena::TRUE, v1, v2).expect("ite true"), v1);
-    assert_eq!(bdd.ite(BddArena::FALSE, v1, v2).expect("ite false"), v2);
-    assert_eq!(bdd.ite(v0, v1, v1).expect("ite eq"), v1);
-    assert_eq!(
-        bdd.ite(v0, BddArena::TRUE, BddArena::FALSE)
-            .expect("ite id"),
-        v0
-    );
-    assert_eq!(
-        bdd.ite(v0, BddArena::FALSE, BddArena::TRUE)
-            .expect("ite not"),
-        bdd.not(v0).expect("not v0")
-    );
-    let restricted_t = bdd.restrict(ite_full, 0, true).expect("restrict t");
-    let restricted_f = bdd.restrict(ite_full, 0, false).expect("restrict f");
-    assert_eq!(restricted_t, v1);
-    assert_eq!(restricted_f, v2);
-    let ex = bdd.exists_var(ite_full, 0).expect("exists_var");
-    let fa = bdd.forall(ite_full, &[0]).expect("forall");
-    assert_eq!(ex, bdd.or(v1, v2).expect("or"));
-    assert_eq!(fa, bdd.and(v1, v2).expect("and"));
-    assert!(bdd.eval(x01, |v| v == 0));
-    assert!(!bdd.eval(x01, |v| v == 0 || v == 1));
+    for (c, t, e, exp) in [
+        (BddArena::TRUE, v1, v2, v1),
+        (BddArena::FALSE, v1, v2, v2),
+        (v0, v1, v1, v1),
+        (v0, BddArena::TRUE, BddArena::FALSE, v0),
+        (v0, BddArena::FALSE, BddArena::TRUE, not_v0),
+    ] {
+        assert_eq!(bdd.ite(c, t, e).expect("ite"), exp);
+    }
+    let or12 = bdd.or(v1, v2).expect("or");
+    let and12 = bdd.and(v1, v2).expect("and");
+    assert_eqs! {
+        bdd.restrict(ite_full, 0, true).expect("rt") => v1,
+        bdd.restrict(ite_full, 0, false).expect("rf") => v2,
+        bdd.exists_var(ite_full, 0).expect("ex") => or12,
+        bdd.forall(ite_full, &[0]).expect("fa") => and12,
+    }
+    assert!(bdd.eval(x01, |v| v == 0) && !bdd.eval(x01, |v| v == 0 || v == 1));
 
-    // ------------------------------------------------------------------
-    // 4. HeaderSpace: encode_flow, eval_flow, port ranges, TcpFlagsMatch,
-    //    contains, HeaderError Display
-    // ------------------------------------------------------------------
-    assert_eq!(
-        HeaderSpace::src_port_var(0),
-        HeaderSpace::src_port_vars()[0]
-    );
-    assert_eq!(
-        HeaderSpace::dst_port_var(0),
-        HeaderSpace::dst_port_vars()[0]
-    );
+    // 4. HeaderSpace
+    assert_eqs! {
+        HeaderSpace::src_port_var(0) => HeaderSpace::src_port_vars()[0],
+        HeaderSpace::dst_port_var(0) => HeaderSpace::dst_port_vars()[0],
+    }
     let pr_nonaligned = HsPort::new(1025, 4097).expect("nonaligned port range");
-    assert!(pr_nonaligned.contains(2048));
-    assert!(!pr_nonaligned.contains(80));
-    let _src_pr_bdd =
-        HeaderSpace::encode_src_port_range(&mut bdd, pr_nonaligned).expect("src port range");
+    assert!(pr_nonaligned.contains(2048) && !pr_nonaligned.contains(80));
+    let _ = HeaderSpace::encode_src_port_range(&mut bdd, pr_nonaligned).expect("src pr");
     let dst_pr_bdd =
-        HeaderSpace::encode_dst_port_range(&mut bdd, HsPort::new(80, 443).expect("dst range"))
-            .expect("dst port range");
-    let v4_flow = Flow {
-        src_ip: IpAddr::V4(Ipv4Addr::new(10, 1, 2, 3)),
-        dst_ip: IpAddr::V4(Ipv4Addr::new(198, 51, 100, 4)),
-        ip_protocol: 6,
-        src_port: 2048,
-        dst_port: 443,
-        icmp_type: 0,
-        icmp_code: 0,
-        tcp_flags: HsTcpFlags::from_bits(0x02),
-    };
+        HeaderSpace::encode_dst_port_range(&mut bdd, HsPort::new(80, 443).expect("dst"))
+            .expect("dst pr");
+    let v4_flow = tcp_syn_flow(ip4("10.1.2.3"), ip4("198.51.100.4"), 2048, 443);
     let v6_flow = Flow {
-        src_ip: IpAddr::V6("2001:db8:1::10".parse().expect("v6 src")),
-        dst_ip: IpAddr::V6("2001:db8:2::20".parse().expect("v6 dst")),
         ip_protocol: 58,
-        src_port: 0,
-        dst_port: 0,
         icmp_type: 128,
-        icmp_code: 0,
-        tcp_flags: HsTcpFlags::from_bits(0),
+        ..flow(ip("2001:db8:1::10"), ip("2001:db8:2::20"))
     };
     let v4_flow_bdd = HeaderSpace::encode_flow(&mut bdd, v4_flow).expect("encode v4 flow");
     let v6_flow_bdd = HeaderSpace::encode_flow(&mut bdd, v6_flow).expect("encode v6 flow");
-    assert!(HeaderSpace::eval_flow(&bdd, v4_flow_bdd, v4_flow));
-    assert!(!HeaderSpace::eval_flow(&bdd, v4_flow_bdd, v6_flow));
-    assert!(HeaderSpace::eval_flow(&bdd, v6_flow_bdd, v6_flow));
-    assert!(HeaderSpace::eval_flow(&bdd, dst_pr_bdd, v4_flow));
-
+    assert!(
+        HeaderSpace::eval_flow(&bdd, v4_flow_bdd, v4_flow)
+            && !HeaderSpace::eval_flow(&bdd, v4_flow_bdd, v6_flow)
+            && HeaderSpace::eval_flow(&bdd, v6_flow_bdd, v6_flow)
+            && HeaderSpace::eval_flow(&bdd, dst_pr_bdd, v4_flow)
+    );
     let exact_syn = HsTcpMatch::exact(HsTcpFlags::from_bits(0x02));
-    assert!(exact_syn.matches(HsTcpFlags::from_bits(0x02)));
-    assert!(!exact_syn.matches(HsTcpFlags::from_bits(0x12)));
-    let pfx_v4_hs = HsV4::new(Ipv4Addr::new(10, 1, 0, 0), 16).expect("hs v4");
-    assert!(pfx_v4_hs.contains(Ipv4Addr::new(10, 1, 2, 3)));
-    assert!(HsIpPrefix::V4(pfx_v4_hs).contains(v4_flow.src_ip));
-    assert!(!HsIpPrefix::V4(pfx_v4_hs).contains(v6_flow.src_ip));
-    assert!(!format!("{}", HsV4::new(Ipv4Addr::UNSPECIFIED, 33).unwrap_err()).is_empty());
-    assert!(!format!("{}", HsV6::new(Ipv6Addr::UNSPECIFIED, 129).unwrap_err()).is_empty());
-    assert!(!format!("{}", HsPort::new(500, 100).unwrap_err()).is_empty());
+    assert!(
+        exact_syn.matches(HsTcpFlags::from_bits(0x02))
+            && !exact_syn.matches(HsTcpFlags::from_bits(0x12))
+    );
+    let pfx_v4_hs = hs_v4(10, 1, 0, 0, 16);
+    assert!(
+        pfx_v4_hs.contains(ip4("10.1.2.3"))
+            && HsIpPrefix::V4(pfx_v4_hs).contains(v4_flow.src_ip)
+            && !HsIpPrefix::V4(pfx_v4_hs).contains(v6_flow.src_ip)
+    );
+    assert_non_empty_display([
+        HsV4::new(Ipv4Addr::UNSPECIFIED, 33).unwrap_err(),
+        HsV6::new(Ipv6Addr::UNSPECIFIED, 129).unwrap_err(),
+        HsPort::new(500, 100).unwrap_err(),
+    ]);
 
-    // ------------------------------------------------------------------
-    // 5. Firewall: ZonePolicyIndex, evaluate_transition, L7 webfilter,
-    //    session table return flow, zone_rule_matches_flow_with_groups,
-    //    compile_zone_policy_to_bdds, ZonePolicyBddCache
-    // ------------------------------------------------------------------
+    // 5. Firewall: ZonePolicyIndex, evaluate_transition, L7 webfilter, sessions, BDD cache
     let mut fw_cfg = NeutralConfig::new();
     fw_cfg.security_mut().firewall_sessions = FirewallSessionConfig {
         enabled: true,
         match_return_flows: true,
         ..Default::default()
     };
-    fw_cfg.security_mut().security_zones.insert(
-        "trust".to_string(),
-        SecurityZone {
-            name: "trust".to_string(),
-            interfaces: BTreeSet::from(["eth1".to_string()]),
-            intra_zone_action: AclAction::Permit,
-        },
-    );
-    fw_cfg.security_mut().security_zones.insert(
-        "untrust".to_string(),
-        SecurityZone {
-            name: "untrust".to_string(),
-            interfaces: BTreeSet::from(["eth2".to_string()]),
-            intra_zone_action: AclAction::Deny,
-        },
-    );
-    fw_cfg.security_mut().application_groups.insert(
-        "web-apps".to_string(),
-        ApplicationGroup {
-            name: "web-apps".to_string(),
-            members: vec!["https".to_string(), "nested-apps".to_string()],
-        },
-    );
-    fw_cfg.security_mut().application_groups.insert(
-        "nested-apps".to_string(),
-        ApplicationGroup {
-            name: "nested-apps".to_string(),
-            members: vec!["http".to_string(), "web-apps".to_string()],
-        },
-    );
+    for (z, ifn, intra) in [
+        ("trust", "eth1", AclAction::Permit),
+        ("untrust", "eth2", AclAction::Deny),
+    ] {
+        fw_cfg.security_mut().security_zones.insert(
+            z.into(),
+            SecurityZone {
+                name: z.into(),
+                interfaces: BTreeSet::from([ifn.into()]),
+                intra_zone_action: intra,
+            },
+        );
+    }
+    for (g, members) in [
+        ("web-apps", &["https", "nested-apps"][..]),
+        ("nested-apps", &["http", "web-apps"][..]),
+    ] {
+        fw_cfg.security_mut().application_groups.insert(
+            g.into(),
+            ApplicationGroup {
+                name: g.into(),
+                members: svec(members),
+            },
+        );
+    }
     fw_cfg.security_mut().webfilter_profiles.insert(
-        "corp-wf".to_string(),
+        "corp-wf".into(),
         WebfilterProfile {
-            name: "corp-wf".to_string(),
+            name: "corp-wf".into(),
             url_filter_id: Some(1),
             entries: vec![WebfilterUrlEntry {
-                url: "blocked.example.com".to_string(),
+                url: "blocked.example.com".into(),
                 match_type: WebfilterUrlMatchType::Simple,
                 action: WebfilterUrlAction::Block,
                 enabled: true,
             }],
         },
     );
-    let mut allow_rule = ZonePolicyRule::new("allow-web", AclAction::Permit);
-    allow_rule.src_zones = SharedStrSet::from_iter(["trust".to_string()]);
-    allow_rule.dst_zones = SharedStrSet::from_iter(["untrust".to_string()]);
-    allow_rule.src_prefixes = vec!["10.1.0.0/16".parse().expect("src pfx")];
-    allow_rule.dst_prefixes = vec!["198.51.100.0/24".parse().expect("dst pfx")];
-    allow_rule.ip_protocols = vec![IpProtocol::Tcp];
-    allow_rule.dst_ports = vec![PortRange::single(443)];
+    let mut allow_rule = ZonePolicyRule::new("allow-web", AclAction::Permit)
+        .with_src_zone("trust")
+        .with_dst_zone("untrust")
+        .with_ip_protocol(IpProtocol::Tcp)
+        .with_dst_port(PortRange::single(443))
+        .with_stateful(true);
+    allow_rule.src_prefixes = vec![pfx("10.1.0.0/16")];
+    allow_rule.dst_prefixes = vec![pfx("198.51.100.0/24")];
     allow_rule.applications = SharedStrSet::from_iter(["web-apps".to_string()]);
-    allow_rule.stateful = true;
-    allow_rule.webfilter_profile = Some("corp-wf".to_string());
-    let mut wild_deny_rule = ZonePolicyRule::new("wild-deny", AclAction::Deny);
-    wild_deny_rule.stateful = false;
+    allow_rule.webfilter_profile = Some("corp-wf".into());
+    let wild_deny_rule = ZonePolicyRule::new("wild-deny", AclAction::Deny).with_stateful(false);
     let negated_rule = ZonePolicyRule {
-        name: "negated-test".to_string(),
+        name: "negated-test".into(),
         negate_src_addresses: true,
         negate_dst_addresses: true,
         negate_services: true,
@@ -4728,84 +4098,67 @@ fn run_dataplane_fib_arena_bdd_invariants_check(_scenario_name: &str) {
     let mut literal_app_rule = allow_rule.clone();
     literal_app_rule.applications = SharedStrSet::from_iter(["https".to_string()]);
     assert!(zone_rule_matches_flow(&literal_app_rule, v4_flow));
+    let app_groups = &fw_cfg.security.as_deref().unwrap().application_groups;
     assert!(zone_rule_matches_flow_with_groups(
         &allow_rule,
         v4_flow,
-        &fw_cfg.security.as_deref().unwrap().application_groups,
+        app_groups
     ));
     assert!(!zone_rule_matches_flow_with_groups(
         &negated_rule,
         v4_flow,
-        &fw_cfg.security.as_deref().unwrap().application_groups,
+        app_groups
     ));
 
     let zpi = ZonePolicyIndex::from_config(&fw_cfg);
     let mut sessions = FirewallSessionTable::new();
     assert!(sessions.is_empty());
-    let sni_ctx = |sni: &str| L7FlowContext {
-        tls_sni: Some(sni.to_string()),
-        http_host: None,
-        http_url: None,
-    };
-    let fwd_dec = zpi
-        .evaluate_transition(
-            "fw1",
-            &fw_cfg,
-            Some("eth1"),
-            "eth2",
-            v4_flow,
-            Some(&mut sessions),
-            None,
-            Some(&sni_ctx("allowed.example.com")),
-        )
-        .expect("fwd dec");
+    let eval_tr =
+        |in_if, out_if, fl, sess: Option<&mut FirewallSessionTable>, sni: Option<&str>| {
+            let ctx = sni.map(|s| L7FlowContext {
+                tls_sni: Some(s.into()),
+                http_host: None,
+                http_url: None,
+            });
+            zpi.evaluate_transition(
+                "fw1",
+                &fw_cfg,
+                Some(in_if),
+                out_if,
+                fl,
+                sess,
+                None,
+                ctx.as_ref(),
+            )
+            .expect("eval_transition")
+        };
+    let fwd_dec = eval_tr(
+        "eth1",
+        "eth2",
+        v4_flow,
+        Some(&mut sessions),
+        Some("allowed.example.com"),
+    );
     assert_eq!(fwd_dec.action, AclAction::Permit);
-    assert!(!sessions.is_empty());
     assert_eq!(sessions.entries().len(), 1);
-
-    // L7 webfilter block
     assert_eq!(
-        zpi.evaluate_transition(
-            "fw1",
-            &fw_cfg,
-            Some("eth1"),
-            "eth2",
-            v4_flow,
-            None,
-            None,
-            Some(&sni_ctx("blocked.example.com")),
-        )
-        .expect("l7 blocked dec")
-        .action,
+        eval_tr("eth1", "eth2", v4_flow, None, Some("blocked.example.com")).action,
         AclAction::Deny
     );
-
-    // Return flow hits session table
     let ret_flow = hier_config_dataplane::firewall::build_return_flow(v4_flow);
-    let ret_dec = zpi
-        .evaluate_transition(
-            "fw1",
-            &fw_cfg,
-            Some("eth2"),
-            "eth1",
-            ret_flow,
-            Some(&mut sessions),
-            None,
-            None,
-        )
-        .expect("ret dec");
-    assert!(ret_dec.matched_session);
-    assert_eq!(ret_dec.action, AclAction::Permit);
-
-    let direct_dec = evaluate_zone_transition("fw1", &fw_cfg, Some("eth1"), "eth2", v4_flow, None)
-        .expect("direct dec");
-    assert_eq!(direct_dec.action, AclAction::Permit);
+    let ret_dec = eval_tr("eth2", "eth1", ret_flow, Some(&mut sessions), None);
+    assert!(ret_dec.matched_session && ret_dec.action == AclAction::Permit);
+    assert_eq!(
+        evaluate_zone_transition("fw1", &fw_cfg, Some("eth1"), "eth2", v4_flow, None)
+            .expect("direct")
+            .action,
+        AclAction::Permit
+    );
 
     let mut zp_cache = ZonePolicyBddCache::new();
-    let _compiled_zp =
-        compile_zone_policy_to_bdds(&mut bdd, &fw_cfg, "trust", "untrust").expect("compile zp");
     let res = RuntimeResolutions::new();
-    let _compiled_zp_res = compile_zone_policy_to_bdds_with_resolutions(
+    let _ = compile_zone_policy_to_bdds(&mut bdd, &fw_cfg, "trust", "untrust").expect("compile zp");
+    let _ = compile_zone_policy_to_bdds_with_resolutions(
         &mut bdd,
         &fw_cfg,
         "trust",
@@ -4813,7 +4166,7 @@ fn run_dataplane_fib_arena_bdd_invariants_check(_scenario_name: &str) {
         Some(&res),
     )
     .expect("compile zp res");
-    let _zp_shadow =
+    let _ =
         zone_policy_line_reachability(&mut bdd, &fw_cfg, "trust", "untrust").expect("zp shadow");
     let _ = zpi
         .compile_zone_policy_cached(
@@ -4831,7 +4184,7 @@ fn run_dataplane_fib_arena_bdd_invariants_check(_scenario_name: &str) {
     assert_eq!(roots.len(), 2);
 }
 
-fn run_topology_l2_snapshot_invariants_check(_scenario_name: &str) {
+fn run_topology_l2_snapshot_invariants_check() {
     use hier_config_ir::ResidualConfig;
     use hier_config_topology::advanced::{
         IpOwners, failed_ipsec_tunnel_interfaces, is_ipsec_tunnel_operationally_up,
@@ -4843,13 +4196,9 @@ fn run_topology_l2_snapshot_invariants_check(_scenario_name: &str) {
     };
     use hier_config_topology::{DeviceSource, SnapshotFileParseStatus};
 
-    // ------------------------------------------------------------------
-    // 1. Multi-switch L2 + LAG + SVI + L3 perimeter + IPsec tunnel snapshot
-    // ------------------------------------------------------------------
     let mk_sw_cfg = |name: &str, octet: u8, peer: u8, extra: &str| {
         format!(
-            "hostname {name}\n\
-vlan 10\n name USERS\nvlan 20\n name SERVERS\n\
+            "hostname {name}\nvlan 10\n name USERS\nvlan 20\n name SERVERS\n\
 interface Port-Channel1\n switchport mode trunk\n switchport trunk allowed vlan 10,20\n no shutdown\n\
 interface GigabitEthernet0/1\n channel-group 1 mode active\n no shutdown\n\
 interface GigabitEthernet0/2\n switchport mode access\n switchport access vlan 10\n no shutdown\n\
@@ -4857,14 +4206,11 @@ interface GigabitEthernet0/3\n no switchport\n ip address 10.100.0.{octet} 255.2
 interface Vlan10\n ip address 10.10.0.{octet} 255.255.255.0\n no shutdown\n\
 interface Loopback0\n ip address 192.0.2.{octet} 255.255.255.255\n no shutdown\n\
 crypto isakmp policy 10\n encr aes 256\n hash sha256\n authentication pre-share\n group 14\n\
-crypto isakmp key secret123 address 10.100.0.{peer}\n\
-crypto ipsec transform-set TS1 esp-aes 256 esp-sha256-hmac\n\
+crypto isakmp key secret123 address 10.100.0.{peer}\ncrypto ipsec transform-set TS1 esp-aes 256 esp-sha256-hmac\n\
 crypto ipsec profile PROF1\n set transform-set TS1\n\
 interface Tunnel0\n ip address 172.16.0.{octet} 255.255.255.252\n tunnel source 10.100.0.{octet}\n tunnel destination 10.100.0.{peer}\n tunnel mode ipsec ipv4\n tunnel protection ipsec profile PROF1\n no shutdown\n\
-ip access-list extended SHARED_V4\n permit ip 10.0.0.0 0.255.255.255 any\n\
-ipv6 access-list SHARED_V6\n permit ipv6 2001:db8::/32 any\n\
-ip prefix-list SHARED_PL seq 10 permit 10.10.0.0/24\n\
-route-map SHARED_RM permit 10\n match ip address prefix-list SHARED_PL\n set local-preference 200\n\
+ip access-list extended SHARED_V4\n permit ip 10.0.0.0 0.255.255.255 any\nipv6 access-list SHARED_V6\n permit ipv6 2001:db8::/32 any\n\
+ip prefix-list SHARED_PL seq 10 permit 10.10.0.0/24\nroute-map SHARED_RM permit 10\n match ip address prefix-list SHARED_PL\n set local-preference 200\n\
 ip route 192.0.2.{peer} 255.255.255.255 10.100.0.{peer}\n{extra}"
         )
     };
@@ -4872,41 +4218,33 @@ ip route 192.0.2.{peer} 255.255.255.255 10.100.0.{peer}\n{extra}"
         "sw1",
         1,
         2,
-        "vlan 30\n name ORPHAN\n\
-interface GigabitEthernet0/3.100\n encapsulation dot1Q 100\n ip address 10.100.1.1 255.255.255.252\n no shutdown\n\
+        "vlan 30\n name ORPHAN\ninterface GigabitEthernet0/3.100\n encapsulation dot1Q 100\n ip address 10.100.1.1 255.255.255.252\n no shutdown\n\
 interface Vlan30\n ip address 10.30.0.1 255.255.255.0\n no shutdown\n\
 interface Tunnel1\n ip address 172.16.1.1 255.255.255.252\n tunnel source 10.100.0.1\n tunnel destination 198.51.100.99\n tunnel mode ipsec ipv4\n tunnel protection ipsec profile PROF1\n no shutdown\n\
-object-group network CORP_NET\n 10.10.0.0 255.255.255.0\n\
-object-group service CORP_SVC\n tcp eq 443\n",
+object-group network CORP_NET\n 10.10.0.0 255.255.255.0\nobject-group service CORP_SVC\n tcp eq 443\n",
     );
     let sw2_cfg = mk_sw_cfg("sw2", 2, 1, "");
-
     let sw1_tree = Tree::from_str(Platform::CiscoIos, &sw1_cfg).expect("sw1 tree");
-    let sw2_tree = Tree::from_str(Platform::CiscoIos, &sw2_cfg).expect("sw2 tree");
     let sw1_ndc = lower_tree(&sw1_tree).expect("sw1 ndc");
-    let sw2_ndc = lower_tree(&sw2_tree).expect("sw2 ndc");
+    let sw2_ndc = parse_ios(&sw2_cfg);
 
     let mut l1 = Layer1Topology::new();
-    l1.add_edge(Layer1Edge::new(
-        NodeInterface::new("sw1", "GigabitEthernet0/1"),
-        NodeInterface::new("sw2", "GigabitEthernet0/1"),
-    ));
-    l1.add_edge(Layer1Edge::new(
-        NodeInterface::new("sw1", "GigabitEthernet0/3"),
-        NodeInterface::new("sw2", "GigabitEthernet0/3"),
-    ));
-
+    for ifn in ["GigabitEthernet0/1", "GigabitEthernet0/3"] {
+        l1.add_edge(Layer1Edge::new(
+            NodeInterface::new("sw1", ifn),
+            NodeInterface::new("sw2", ifn),
+        ));
+    }
     let mut snap = NetworkSnapshot::new()
         .with_device("sw1", sw1_ndc.clone())
         .with_device("sw2", sw2_ndc)
         .with_layer1(l1);
     snap.set_device_source("sw1", DeviceSource::new(Platform::CiscoIos, "sw1.cfg"));
-    assert!(snap.device_source("sw1").is_some());
-    assert_eq!(snap.device_sources().len(), 1);
+    assert!(snap.device_source("sw1").is_some() && snap.device_sources().len() == 1);
     snap.record_file_parse_status(SnapshotFileParseStatus::passed(
         "sw1.cfg",
         "CISCO_IOS",
-        vec!["sw1".to_string()],
+        svec(&["sw1"]),
     ));
     snap.record_file_parse_status(SnapshotFileParseStatus::failed(
         "bad.cfg",
@@ -4914,109 +4252,87 @@ object-group service CORP_SVC\n tcp eq 443\n",
         "parse error",
     ));
     assert_eq!(snap.file_parse_statuses().len(), 2);
-
-    let snap_clone = snap.clone();
-    assert_eq!(snap, snap_clone);
+    assert_eq!(snap, snap.clone());
     assert_ne!(snap, NetworkSnapshot::new());
 
-    // ACL & policy interning + stats
-    let acl_stats = snap.intern_device_acls();
-    assert!(acl_stats.total_bindings >= 4);
-    assert!(snap.interned_ipv4_acl("sw1", "SHARED_V4").is_some());
-    assert!(snap.interned_ipv6_acl("sw1", "SHARED_V6").is_some());
+    assert!(snap.intern_device_acls().total_bindings >= 4);
+    assert!(
+        snap.interned_ipv4_acl("sw1", "SHARED_V4").is_some()
+            && snap.interned_ipv6_acl("sw1", "SHARED_V6").is_some()
+    );
     assert!(snap.interned_ipv4_acl("sw1", "MISSING").is_none());
-    let pol_stats = snap.intern_device_policies();
-    let pol_stats_2 = snap.policy_memory_stats();
     assert_eq!(
-        pol_stats.total_service_group_bindings,
-        pol_stats_2.total_service_group_bindings
+        snap.intern_device_policies().total_service_group_bindings,
+        snap.policy_memory_stats().total_service_group_bindings
     );
 
-    // Interface dependencies, switchport settings, SVI operational state, Layer2 & Layer3
-    let deps = snap.interface_dependencies("sw1");
-    assert!(!deps.is_empty());
-    assert!(snap.interface_dependencies("missing").is_empty());
-
-    let gi01 = NodeInterface::new("sw1", "GigabitEthernet0/1");
-    let gi03 = NodeInterface::new("sw1", "GigabitEthernet0/3");
-    let vlan10 = NodeInterface::new("sw1", "Vlan10");
-    let vlan30 = NodeInterface::new("sw1", "Vlan30");
-    assert!(snap.effective_switchport_settings(&gi01).is_some());
-    assert!(effective_switchport_settings(&snap, &gi01).is_some());
+    assert!(
+        !snap.interface_dependencies("sw1").is_empty()
+            && snap.interface_dependencies("missing").is_empty()
+    );
+    let (gi01, gi03, vlan10, vlan30) = (
+        NodeInterface::new("sw1", "GigabitEthernet0/1"),
+        NodeInterface::new("sw1", "GigabitEthernet0/3"),
+        NodeInterface::new("sw1", "Vlan10"),
+        NodeInterface::new("sw1", "Vlan30"),
+    );
+    assert!(
+        snap.effective_switchport_settings(&gi01).is_some()
+            && effective_switchport_settings(&snap, &gi01).is_some()
+    );
     assert!(is_l3_boundary_interface(
-        snap.interface(&gi03).expect("gi03 iface")
+        snap.interface(&gi03).expect("gi03")
     ));
-    assert_eq!(parse_svi_vlan("Vlan10"), Some(10));
-    assert_eq!(parse_svi_vlan("GigabitEthernet0/1"), None);
+    assert_eqs! { parse_svi_vlan("Vlan10") => Some(10), parse_svi_vlan("GigabitEthernet0/1") => None }
 
     let l2 = snap.synthesize_layer2();
-    let l2_again = Layer2Topology::synthesize(&snap, snap.raw_layer1());
-    assert_eq!(l2, l2_again);
+    assert_eq!(l2, Layer2Topology::synthesize(&snap, snap.raw_layer1()));
     assert_ne!(l2, Layer2Topology::new());
-    assert!(l2.logical_interface(&gi01).is_some());
-    assert!(!l2.broadcast_domains().is_empty());
+    assert!(l2.logical_interface(&gi01).is_some() && !l2.broadcast_domains().is_empty());
     assert_eq!(l2.edges_iter().len(), l2.edges().len());
-    let _ = l2.stp();
-    let _ = l2.stp_arc();
-
-    let boundaries = l2.broadcast_domain_boundaries(&snap);
-    assert!(!boundaries.is_empty());
-    assert!(snap.is_svi_operationally_up(Some(&l2), &vlan10));
-    assert!(is_svi_operationally_up(&snap, Some(&l2), &vlan10));
+    let _ = (l2.stp(), l2.stp_arc());
+    assert_ne!(l2.broadcast_domain_boundaries(&snap).len(), 0);
+    assert!(
+        snap.is_svi_operationally_up(Some(&l2), &vlan10)
+            && is_svi_operationally_up(&snap, Some(&l2), &vlan10)
+    );
     assert!(!is_svi_operationally_up(&snap, Some(&l2), &vlan30));
 
     let l3 = snap.synthesize_layer3();
     assert!(!l3.is_empty());
-    let _cov = snap.modeling_coverage();
+    let _ = snap.modeling_coverage();
 
-    // Advanced: IpOwners, underlay reachability, IPsec operational state & tunnel synthesis
     let owners = IpOwners::synthesize(&snap, &l2);
-    assert!(
-        owners
-            .owners_of("default", IpAddr::V4(Ipv4Addr::new(10, 100, 0, 1)))
-            .is_some()
+    assert!(owners.owners_of("default", v4_ip(10, 100, 0, 1)).is_some());
+    let reach = |ip_a| is_underlay_ip_reachable_fast(&l3, &owners, "sw1", "default", ip_a);
+    assert!(reach(v4_ip(10, 100, 0, 2)) && !reach(v4_ip(198, 51, 100, 99)));
+    let tun_up = synthesize_tunnel_edges_with_reachability(&snap, &l3, &owners);
+    assert_ne!(tun_up.len(), 0);
+    assert_eq!(
+        synthesize_tunnel_edges_with_reachability(
+            &snap,
+            &hier_config_topology::Layer3Topology::new(),
+            &owners
+        ),
+        []
     );
-    assert!(is_underlay_ip_reachable_fast(
-        &l3,
-        &owners,
-        "sw1",
-        "default",
-        IpAddr::V4(Ipv4Addr::new(10, 100, 0, 2)),
-    ));
-    assert!(!is_underlay_ip_reachable_fast(
-        &l3,
-        &owners,
-        "sw1",
-        "default",
-        IpAddr::V4(Ipv4Addr::new(198, 51, 100, 99)),
-    ));
-    let tunnel_edges_up = synthesize_tunnel_edges_with_reachability(&snap, &l3, &owners);
-    assert!(!tunnel_edges_up.is_empty());
-    let empty_l3 = hier_config_topology::Layer3Topology::new();
-    let tunnel_edges_down = synthesize_tunnel_edges_with_reachability(&snap, &empty_l3, &owners);
-    assert!(tunnel_edges_down.is_empty());
-
-    let failed_tunnels = failed_ipsec_tunnel_interfaces(&snap, &tunnel_edges_up);
     assert!(
-        failed_tunnels
+        failed_ipsec_tunnel_interfaces(&snap, &tun_up)
             .iter()
-            .any(|ep| ep.node == "sw1" && ep.interface == "Tunnel1")
+            .any(|e| e.node == "sw1" && e.interface == "Tunnel1")
     );
     assert!(is_ipsec_tunnel_operationally_up(
         &snap,
-        &tunnel_edges_up,
-        &NodeInterface::new("sw1", "Tunnel0"),
+        &tun_up,
+        &NodeInterface::new("sw1", "Tunnel0")
     ));
     assert!(!is_ipsec_tunnel_operationally_up(
         &snap,
-        &tunnel_edges_up,
-        &NodeInterface::new("sw1", "Tunnel1"),
+        &tun_up,
+        &NodeInterface::new("sw1", "Tunnel1")
     ));
 
-    // ------------------------------------------------------------------
-    // 2. ActiveOnly hydration: merge_hydrated_model + merge_catalog_map
-    //    AND DeviceSource fallback path
-    // ------------------------------------------------------------------
+    // 2. ActiveOnly hydration + DeviceSource fallback
     let active_ndc = lower_tree_with_opts(
         &sw1_tree,
         LoweringOptions {
@@ -5024,56 +4340,56 @@ object-group service CORP_SVC\n tcp eq 443\n",
             retain_provenance: false,
         },
     )
-    .expect("active-only sw1");
+    .expect("active-only");
     let mut hyd_snap = NetworkSnapshot::new().with_device("sw1", active_ndc.clone());
-    let promoted_cnt = hyd_snap
-        .hydrate_device_from_residual_or_source::<_, _, String>(
-            "sw1",
-            |_dev| Ok(sw1_ndc.clone()),
-            |_src| unreachable!("residual path should run"),
-        )
-        .expect("hydrate from residual");
-    assert!(promoted_cnt > 0);
-    let noop_cnt = hyd_snap
-        .hydrate_device_from_residual_or_source::<_, _, String>(
-            "sw1",
-            |_| unreachable!(),
-            |_| unreachable!(),
-        )
-        .expect("noop hydrate");
-    assert_eq!(noop_cnt, 0);
+    assert!(
+        hyd_snap
+            .hydrate_device_from_residual_or_source::<_, _, String>(
+                "sw1",
+                |_| Ok(sw1_ndc.clone()),
+                |_| unreachable!("residual path")
+            )
+            .expect("hyd")
+            > 0
+    );
+    assert_eq!(
+        hyd_snap
+            .hydrate_device_from_residual_or_source::<_, _, String>(
+                "sw1",
+                |_| unreachable!(),
+                |_| unreachable!()
+            )
+            .expect("noop"),
+        0
+    );
 
-    // DeviceSource fallback path when residual is empty
     let mut active_no_res = active_ndc;
     active_no_res.residual = ResidualConfig::default();
     let mut src_snap = NetworkSnapshot::new().with_device("sw1", active_no_res);
     src_snap.set_device_source("sw1", DeviceSource::new(Platform::CiscoIos, "sw1.cfg"));
-    let src_promoted = src_snap
-        .hydrate_device_from_residual_or_source::<_, _, String>(
-            "sw1",
-            |_| unreachable!("source path should run"),
-            |_src| Ok(sw1_ndc),
-        )
-        .expect("hydrate from source");
-    assert!(src_promoted > 0);
-
+    assert!(
+        src_snap
+            .hydrate_device_from_residual_or_source::<_, _, String>(
+                "sw1",
+                |_| unreachable!("source path"),
+                |_| Ok(sw1_ndc)
+            )
+            .expect("src hyd")
+            > 0
+    );
     assert!(
         src_snap
             .hydrate_device_from_residual_or_source::<_, _, String>(
                 "nonexistent",
                 |_| unreachable!(),
-                |_| unreachable!(),
+                |_| unreachable!()
             )
             .is_err()
     );
 }
 
-fn run_core_ir_deep_invariants_check(
-    _scenario_name: &str,
-    snapshot: &NetworkSnapshot,
-    dataplane: &Dataplane,
-) {
-    use hier_config_core::Driver;
+fn run_core_ir_deep_invariants_check(snapshot: &NetworkSnapshot, dataplane: &Dataplane) {
+    use hier_config_codecs::{firewall_manager as fm, linux_codecs as lc};
     use hier_config_ir::firewall::{
         FilterInterfaceMatch, WebfilterProfile, WebfilterUrlAction, WebfilterUrlEntry,
         WebfilterUrlMatchType, ZonePolicyRule,
@@ -5084,96 +4400,71 @@ fn run_core_ir_deep_invariants_check(
     use hier_config_questions::disposition_name;
     use std::fmt::Write as _;
 
-    // ------------------------------------------------------------------
-    // 1. hier_config_core::Tree deep methods: node_eq, node_equals,
-    //    children_eq, from_str_with_callbacks, apply_callback, get_mut,
-    //    try_is_object_referenced, cisco_style_text, descendants_sorted
-    // ------------------------------------------------------------------
+    // 1. hier_config_core::Tree deep methods
     let cfg_a = "hostname core-r1\nip access-list extended ACL_REF\n permit ip any any\ninterface GigabitEthernet0/0\n description primary\n ip access-group ACL_REF in\n ip address 10.0.0.1 255.255.255.0\n";
-    let cfg_b = cfg_a.replace("primary", "secondary");
     let mut tree_a = Tree::from_str(Platform::CiscoIos, cfg_a).expect("tree_a");
     let tree_a2 = Tree::from_str(Platform::CiscoIos, cfg_a).expect("tree_a2");
-    let tree_b = Tree::from_str(Platform::CiscoIos, &cfg_b).expect("tree_b");
-
-    let root_a = tree_a.root;
-    let root_a2 = tree_a2.root;
-    let root_b = tree_b.root;
-    assert!(tree_a.node_eq(root_a, &tree_a2, root_a2));
-    assert!(tree_a.node_equals(root_a, &tree_a2, root_a2));
-    assert!(tree_a.children_eq(root_a, &tree_a2, root_a2));
-    assert!(!tree_a.node_eq(root_a, &tree_b, root_b));
-    assert!(!tree_a.node_equals(root_a, &tree_b, root_b));
-    assert!(!tree_a.children_eq(root_a, &tree_b, root_b));
+    let tree_b =
+        Tree::from_str(Platform::CiscoIos, &cfg_a.replace("primary", "secondary")).expect("tree_b");
+    let (root_a, root_a2, root_b) = (tree_a.root, tree_a2.root, tree_b.root);
+    assert!(
+        tree_a.node_eq(root_a, &tree_a2, root_a2)
+            && tree_a.node_equals(root_a, &tree_a2, root_a2)
+            && tree_a.children_eq(root_a, &tree_a2, root_a2)
+    );
+    assert!(
+        !tree_a.node_eq(root_a, &tree_b, root_b)
+            && !tree_a.node_equals(root_a, &tree_b, root_b)
+            && !tree_a.children_eq(root_a, &tree_b, root_b)
+    );
 
     let first_child = tree_a.all_children(root_a)[0];
     if let Some(node_mut) = tree_a.get_mut(first_child) {
-        node_mut.comments_mut().insert("checked".to_string());
+        node_mut.comments_mut().insert("checked".into());
     }
-    let _wc_txt = tree_a.cisco_style_text(first_child, TextStyle::WithComments, None);
-    let _wo_txt = tree_a.cisco_style_text(first_child, TextStyle::WithoutComments, None);
-    let _merged_txt = tree_a.cisco_style_text(first_child, TextStyle::Merged, None);
-    let _tagged_txt = tree_a.cisco_style_text(first_child, TextStyle::WithComments, Some("sec"));
-    let _neg_res = tree_a.try_compute_negation(first_child);
+    let _ = (
+        tree_a.cisco_style_text(first_child, TextStyle::WithComments, None),
+        tree_a.cisco_style_text(first_child, TextStyle::WithoutComments, None),
+        tree_a.cisco_style_text(first_child, TextStyle::Merged, None),
+        tree_a.cisco_style_text(first_child, TextStyle::WithComments, Some("sec")),
+        tree_a.try_compute_negation(first_child),
+    );
     let mut desc_iter = tree_a.descendants_sorted(root_a);
-    let (_lo, _hi) = desc_iter.size_hint();
+    let _ = desc_iter.size_hint();
     assert!(desc_iter.next().is_some());
 
     let ref_locs = vec![ReferenceLocation {
-        match_rules: vec![MatchRule {
-            equals: None,
-            startswith: Some(hier_config_core::StringPattern::Single(
-                "interface ".to_string(),
-            )),
-            endswith: None,
-            contains: None,
-            re_search: None,
-        }],
-        reference_re: r"ip access-group {name}\b".to_string(),
+        match_rules: vec![MatchRule::startswith("interface ")],
+        reference_re: r"ip access-group {name}\b".into(),
     }];
     assert!(
         tree_a
             .try_is_object_referenced("ACL_REF", &ref_locs)
-            .expect("ref check")
+            .expect("ref")
     );
     assert!(
         !tree_a
             .try_is_object_referenced("ACL_UNUSED", &ref_locs)
-            .expect("unref check")
+            .expect("unref")
     );
 
     let cb_called = std::cell::Cell::new(false);
-    let mut tree_cb = Tree::from_str_with_callbacks(
+    let mut cb_tree = Tree::from_str_with_callbacks(
         Platform::CiscoIos,
         cfg_a,
-        [|t: &mut Tree| {
-            cb_called.set(!t.is_empty());
-        }],
+        [|t: &mut Tree| cb_called.set(!t.is_empty())],
     )
     .expect("from_str_with_callbacks");
     assert!(cb_called.get());
     let mut apply_called = false;
-    tree_cb.apply_callback(|t| {
-        apply_called = !t.is_empty();
-    });
+    cb_tree.apply_callback(|t| apply_called = !t.is_empty());
     assert!(apply_called);
 
-    // ------------------------------------------------------------------
-    // 2. hier_config_core::formats::xml (valid + namespaces + entities +
-    //    malformed error arms)
-    // ------------------------------------------------------------------
+    // 2. hier_config_core::formats::xml
     let junos_drv = Driver::for_platform(Platform::JuniperJunos);
-    let valid_xml = concat!(
-        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>",
-        "<!-- comment -->",
-        "<configuration xmlns:nc=\"urn:ietf:params:xml:ns:netconf:base:1.0\">",
-        "<system><host-name>r1 &amp; r2 &lt;ok&gt; &quot;q&quot; &apos;a&apos; &#65; &#x42;</host-name></system>",
-        "<interfaces><interface nc:operation=\"merge\"><name>ge-0/0/0</name></interface></interfaces>",
-        "</configuration>"
-    );
+    let valid_xml = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><!-- comment --><configuration xmlns:nc=\"urn:ietf:params:xml:ns:netconf:base:1.0\"><system><host-name>r1 &amp; r2 &lt;ok&gt; &quot;q&quot; &apos;a&apos; &#65; &#x42;</host-name></system><interfaces><interface nc:operation=\"merge\"><name>ge-0/0/0</name></interface></interfaces></configuration>";
     let xml_tree = from_xml(junos_drv.clone(), valid_xml, None).expect("valid xml");
-    let _xml_out = to_xml(&xml_tree);
-    let _netconf_out = to_netconf_xml(&xml_tree, None, None);
-
+    let _ = (to_xml(&xml_tree), to_netconf_xml(&xml_tree, None, None));
     for bad_xml in [
         "",
         "<unclosed",
@@ -5191,50 +4482,54 @@ fn run_core_ir_deep_invariants_check(
         let _ = from_xml(junos_drv.clone(), bad_xml, None);
     }
 
-    // ------------------------------------------------------------------
-    // 3. hier_config_core::regex_cache & driver (Python syntax, replacement,
-    //    negation rules)
-    // ------------------------------------------------------------------
+    // 3. regex_cache & driver
     let py_re = regex_cache::regex(r"(?P<iface>GigabitEthernet\S+)\s+(?P<desc>.+)")
-        .expect("compile python named group");
+        .expect("python named group");
     assert!(py_re.is_match("GigabitEthernet0/0 uplink"));
-    assert!(regex_cache::python_replacement(&py_re, r"\g<iface>-\g<desc>").is_ok());
-    assert!(regex_cache::python_replacement(&py_re, r"\1-\2-\\-$1").is_ok());
-    assert!(regex_cache::python_replacement(&py_re, r"\g<1>").is_ok());
-    assert!(regex_cache::python_replacement(&py_re, r"\g<missing>").is_err());
-    assert!(regex_cache::python_replacement(&py_re, r"\9").is_err());
-    assert!(regex_cache::python_replacement(&py_re, r"trailing\").is_err());
+    for (pat, expect_ok) in [
+        (r"\g<iface>-\g<desc>", true),
+        (r"\1-\2-\\-$1", true),
+        (r"\g<1>", true),
+        (r"\g<missing>", false),
+        (r"\9", false),
+        (r"trailing\", false),
+    ] {
+        assert_eq!(
+            regex_cache::python_replacement(&py_re, pat).is_ok(),
+            expect_ok
+        );
+    }
+    let ios_d = drv(Platform::CiscoIos);
+    let _ = (
+        ios_d.swap_negation("no shutdown"),
+        ios_d.swap_negation("shutdown"),
+    );
 
-    let drv = Driver::for_platform(Platform::CiscoIos);
-    let _ = drv.swap_negation("no shutdown");
-    let _ = drv.swap_negation("shutdown");
-
-    // ------------------------------------------------------------------
-    // 4. hier_config_questions::answer (LazySegmented / Columnar / Rows:
-    //    row_at, rows, iter, sort_rows, truncate_rows, push_row, PartialEq,
-    //    to_json, to_json_value, AnswerValue accessors)
-    // ------------------------------------------------------------------
+    // 4. AnswerTable & AnswerValue accessors
     let mut routes_tbl = RoutesQuestion::new().execute(dataplane);
     assert!(!routes_tbl.is_empty());
     let first_row = routes_tbl.row_at(0).expect("row_at 0");
-    assert!(!first_row.is_empty());
-    assert!(first_row.len() >= 4);
-    assert_eq!(first_row.values().count(), first_row.len());
+    assert!(
+        !first_row.is_empty()
+            && first_row.len() >= 4
+            && first_row.values().count() == first_row.len()
+    );
     assert!(routes_tbl.row_at(routes_tbl.len() + 10).is_none());
-
-    let manual_rows: Vec<AnswerRow> = routes_tbl
-        .iter()
-        .map(std::borrow::Cow::into_owned)
-        .collect();
     let mut rows_tbl = AnswerTable::new(routes_tbl.question(), routes_tbl.columns().to_vec())
-        .with_rows(manual_rows);
+        .with_rows(
+            routes_tbl
+                .iter()
+                .map(std::borrow::Cow::into_owned)
+                .collect(),
+        );
     assert_eq!(routes_tbl, rows_tbl);
     assert_eq!(rows_tbl, routes_tbl);
-
     routes_tbl.sort_rows();
-    let _json_str = routes_tbl.to_json().expect("to_json");
-    let _json_val = routes_tbl.to_json_value().expect("to_json_value");
-    let _slice = routes_tbl.rows();
+    let _ = (
+        routes_tbl.to_json().expect("to_json"),
+        routes_tbl.to_json_value().expect("to_json_value"),
+        routes_tbl.rows(),
+    );
     if routes_tbl.len() > 1 {
         let mut trunc_tbl = RoutesQuestion::new().execute(dataplane);
         trunc_tbl.truncate_rows(1);
@@ -5248,33 +4543,17 @@ fn run_core_ir_deep_invariants_check(
     assert_eq!(rows_tbl.len(), 1);
 
     assert!(AnswerValue::Null.is_null());
-    assert_eq!(AnswerValue::Bool(true).as_bool(), Some(true));
-    assert_eq!(AnswerValue::UInt(42).as_u64(), Some(42));
-    assert_eq!(AnswerValue::Int(-7).as_i64(), Some(-7));
-    assert_eq!(AnswerValue::String("ok".to_string()).as_str(), Some("ok"));
-    assert_eq!(
-        AnswerValue::List(vec![AnswerValue::UInt(1)])
-            .as_list()
-            .map(<[_]>::len),
-        Some(1)
-    );
-    assert_eq!(
-        AnswerValue::Map(BTreeMap::from([(
-            "k".to_string(),
-            AnswerValue::Bool(false)
-        )]))
-        .as_map()
-        .map(BTreeMap::len),
-        Some(1)
-    );
+    assert_eqs! {
+        AnswerValue::Bool(true).as_bool() => Some(true),
+        AnswerValue::UInt(42).as_u64() => Some(42),
+        AnswerValue::Int(-7).as_i64() => Some(-7),
+        AnswerValue::String("ok".into()).as_str() => Some("ok"),
+        AnswerValue::List(vec![AnswerValue::UInt(1)]).as_list().map(<[_]>::len) => Some(1),
+        AnswerValue::Map(BTreeMap::from([("k".into(), AnswerValue::Bool(false))])).as_map().map(BTreeMap::len) => Some(1),
+    }
 
-    // ------------------------------------------------------------------
-    // 5. hier_config_questions::questions & analysis_questions deep surface:
-    //    disposition_name (all variants), TestFiltersQuestion::validate_header_constraint,
-    //    DestinationReachabilityQuestion builders, FilterTableQuestion + TablePredicate,
-    //    PrefixTracerQuestion, DetectLoopsQuestion, MultipathConsistencyQuestion
-    // ------------------------------------------------------------------
-    let all_dispositions = [
+    // 5. questions & analysis_questions deep surface
+    for d in [
         FlowDisposition::Accepted,
         FlowDisposition::DeniedIn,
         FlowDisposition::DeniedOut,
@@ -5285,42 +4564,33 @@ fn run_core_ir_deep_invariants_check(
         FlowDisposition::DeliveredToSubnet,
         FlowDisposition::ExitsNetwork,
         FlowDisposition::InsufficientInfo,
-    ];
-    for d in all_dispositions {
-        assert!(!disposition_name(d).is_empty());
+    ] {
+        assert_ne!(disposition_name(d), "");
     }
-
-    // TestFiltersQuestion::validate_header_constraint (all 4 branches)
-    assert!(TestFiltersQuestion::validate_header_constraint(&HeaderConstraint::default()).is_ok());
-    let ports_no_proto = HeaderConstraint {
-        dst_ports: vec![HsPortRange::single(443)],
+    let hc_p = |ports, protos| HeaderConstraint {
+        dst_ports: ports,
+        ip_protocols: protos,
         ..HeaderConstraint::default()
     };
-    assert!(TestFiltersQuestion::validate_header_constraint(&ports_no_proto).is_err());
-    let ports_icmp = HeaderConstraint {
-        dst_ports: vec![HsPortRange::single(443)],
-        ip_protocols: vec![1],
-        ..HeaderConstraint::default()
-    };
-    assert!(TestFiltersQuestion::validate_header_constraint(&ports_icmp).is_err());
-    let ports_tcp = HeaderConstraint {
-        dst_ports: vec![HsPortRange::single(443)],
-        ip_protocols: vec![6],
-        ..HeaderConstraint::default()
-    };
-    assert!(TestFiltersQuestion::validate_header_constraint(&ports_tcp).is_ok());
-
-    let _dest_q = DestinationReachabilityQuestion::new(HeaderConstraint::default())
+    for (hc, expect_ok) in [
+        (HeaderConstraint::default(), true),
+        (hc_p(vec![HsPortRange::single(443)], vec![]), false),
+        (hc_p(vec![HsPortRange::single(443)], vec![1]), false),
+        (hc_p(vec![HsPortRange::single(443)], vec![6]), true),
+    ] {
+        assert_eq!(
+            TestFiltersQuestion::validate_header_constraint(&hc).is_ok(),
+            expect_ok
+        );
+    }
+    let first_dev = snapshot
+        .devices()
+        .keys()
+        .next()
+        .map_or("r1", String::as_str);
+    let _ = DestinationReachabilityQuestion::new(HeaderConstraint::default())
         .with_allowed_flows(vec![HeaderConstraint::default()])
-        .with_start_locations(vec![StartLocation::NodeVrf {
-            node: snapshot
-                .devices()
-                .keys()
-                .next()
-                .cloned()
-                .unwrap_or_else(|| "r1".to_string()),
-            vrf: "default".to_string(),
-        }])
+        .with_start_locations(vec![loc(first_dev)])
         .with_success_dispositions(vec![FlowDisposition::Accepted])
         .with_max_hops(16)
         .with_max_bdd_nodes(50_000);
@@ -5336,122 +4606,104 @@ fn run_core_ir_deep_invariants_check(
         "Admin_Distance > 0",
     ] {
         if let Ok(pred) = TablePredicate::parse(expr) {
-            let _filtered = FilterTableQuestion::new()
+            let _ = FilterTableQuestion::new()
                 .with_predicate(pred)
                 .execute(&routes_tbl);
         }
     }
     assert!(TablePredicate::parse("invalid_no_op").is_err());
+    let _ = (
+        PrefixTracerQuestion::new(pfx("198.51.100.0/24")).execute(dataplane),
+        DetectLoopsQuestion::new().execute(dataplane),
+        MultipathConsistencyQuestion::new().execute(dataplane),
+        VrrpPropertiesQuestion::new().execute(snapshot),
+        ViModelQuestion::new().execute(snapshot),
+        Layer3EdgesQuestion::new().execute(snapshot),
+        OspfEdgesQuestion::new().execute(dataplane),
+        BgpEdgesQuestion::new().execute(dataplane),
+    );
 
-    let _pt =
-        PrefixTracerQuestion::new("198.51.100.0/24".parse().expect("pt pfx")).execute(dataplane);
-    let _loops = DetectLoopsQuestion::new().execute(dataplane);
-    let _mp = MultipathConsistencyQuestion::new().execute(dataplane);
-    let _vrrp = VrrpPropertiesQuestion::new().execute(snapshot);
-    let _vi = ViModelQuestion::new().execute(snapshot);
-    let _l3e = Layer3EdgesQuestion::new().execute(snapshot);
-    let _ospfe = OspfEdgesQuestion::new().execute(dataplane);
-    let _bgpe = BgpEdgesQuestion::new().execute(dataplane);
-
-    // ------------------------------------------------------------------
-    // 6. Multi-chunk LazySegmented AnswerTable (> 2,048 rows) exercising
-    //    lazy_get_chunk, is_segmented_sorted, materialize_segmented_rows,
-    //    SegmentedColumnarRowsSeqSerializer, PartialEq, truncate_rows, push_row
-    // ------------------------------------------------------------------
+    // 6. Multi-chunk LazySegmented AnswerTable (> 2,048 rows)
     let mut big_snap = NetworkSnapshot::new();
     for d in 0..4u8 {
         let mut cfg = format!(
             "hostname lazy-r{d}\ninterface GigabitEthernet0/0\n ip address 10.{d}.0.1 255.255.255.0\n no shutdown\n"
         );
         for i in 0..600u16 {
-            let b2 = i / 256;
-            let b3 = i % 256;
             let _ = writeln!(
                 cfg,
-                "ip route 172.{}.{b2}.{b3} 255.255.255.255 10.{d}.0.2",
-                16 + d
+                "ip route 172.{}.{}.{} 255.255.255.255 10.{d}.0.2",
+                16 + d,
+                i / 256,
+                i % 256
             );
         }
-        let t = Tree::from_str(Platform::CiscoIos, &cfg).expect("lazy tree");
-        let ndc = lower_tree(&t).expect("lazy ndc");
-        big_snap = big_snap.with_device(format!("lazy-r{d}"), ndc);
+        big_snap = big_snap.with_device(format!("lazy-r{d}"), parse_ios(&cfg));
     }
     let big_dp = Dataplane::from_snapshot(&big_snap);
-    let mut lazy_tbl = RoutesQuestion::new().execute(&big_dp);
+    let lazy_tbl = RoutesQuestion::new().execute(&big_dp);
     assert!(lazy_tbl.len() > 2_048);
-    let lazy_first = lazy_tbl.row_at(0).expect("lazy row 0");
-    let _lazy_mid = lazy_tbl.row_at(1_500).expect("lazy row 1500");
-    let _lazy_last = lazy_tbl.row_at(lazy_tbl.len() - 1).expect("lazy row last");
-    assert!(lazy_tbl.row_at(lazy_tbl.len() + 5).is_none());
+    assert!(lazy_tbl.row_at(1_500).is_some());
     assert_eq!(lazy_tbl.iter().count(), lazy_tbl.len());
-    let lazy_tbl_2 = RoutesQuestion::new().execute(&big_dp);
-    assert_eq!(lazy_tbl, lazy_tbl_2);
-    let _lazy_json = lazy_tbl.to_json().expect("lazy to_json");
-    let _lazy_json_val = lazy_tbl.to_json_value().expect("lazy to_json_value");
-    lazy_tbl.sort_rows();
-    let _lazy_mat = lazy_tbl.rows();
-    let mut lazy_trunc = RoutesQuestion::new().execute(&big_dp);
-    lazy_trunc.truncate_rows(500);
-    assert_eq!(lazy_trunc.len(), 500);
-    assert_ne!(lazy_trunc, lazy_tbl);
-    lazy_trunc.push_row(lazy_first);
-    assert_eq!(lazy_trunc.len(), 501);
+    assert_eq!(lazy_tbl, RoutesQuestion::new().execute(&big_dp));
+    let _ = exercise_answer_table_lifecycle(lazy_tbl, 500, None);
 
-    // ------------------------------------------------------------------
     // 7. hier_config_ir deep builders, Display, ResidualConfig, STP, SD-WAN
-    // ------------------------------------------------------------------
-
-    let fim_empty = FilterInterfaceMatch::default();
-    assert!(fim_empty.is_empty());
+    assert!(FilterInterfaceMatch::default().is_empty());
     let fim = FilterInterfaceMatch::default().with_interface_group_except(1);
     assert!(!fim.is_empty());
-    let grp_in = BTreeSet::from([1u8]);
-    let grp_other = BTreeSet::from([2u8]);
-    assert!(!fim.matches("eth0", Some(&grp_in)));
-    assert!(fim.matches("eth1", Some(&grp_other)));
-
-    let _zpr = ZonePolicyRule::new("r", AclAction::Permit)
-        .with_enabled(true)
-        .with_negate_services(true)
-        .with_negate_dst_addresses(true);
-    let _wf = WebfilterProfile::new("wf").with_entry(WebfilterUrlEntry {
-        url: "example.com".to_string(),
-        match_type: WebfilterUrlMatchType::Simple,
-        action: WebfilterUrlAction::Block,
-        enabled: true,
-    });
+    assert!(!fim.matches("eth0", Some(&BTreeSet::from([1u8]))));
+    assert!(fim.matches("eth1", Some(&BTreeSet::from([2u8]))));
+    let _ = (
+        ZonePolicyRule::new("r", AclAction::Permit)
+            .with_enabled(true)
+            .with_negate_services(true)
+            .with_negate_dst_addresses(true),
+        WebfilterProfile::new("wf").with_entry(WebfilterUrlEntry {
+            url: "example.com".into(),
+            match_type: WebfilterUrlMatchType::Simple,
+            action: WebfilterUrlAction::Block,
+            enabled: true,
+        }),
+        SdWanOverlayConfig::new(1, v4_ip(10, 0, 0, 1))
+            .with_topology_mode(SdWanTopologyMode::FullMesh)
+            .with_sla_class(SdWanSlaClass {
+                name: "voice".into(),
+                max_latency_ms: 50,
+                max_jitter_ms: 10,
+                max_loss_pct_x100: 100,
+            })
+            .with_path_policy(
+                SdWanPathPolicy::new("voice-pol", "voice")
+                    .with_match_dscp(46)
+                    .with_match_dst_prefix(pfx("10.10.0.0/16")),
+            ),
+        TransparentBridgeChain::new("fw", "eth0", "eth1")
+            .with_fail_open(true)
+            .with_rewrite_dscp(46),
+        StpConfig::default()
+            .with_bridge_priority(4096)
+            .with_vlan_priority(10, 8192),
+    );
     assert_eq!(
         PortRange::any(),
         PortRange::new(0, 65535).expect("any port range")
     );
-    assert!(!format!("{}", "not-a-prefix".parse::<IpPrefix>().unwrap_err()).is_empty());
-    assert!(!format!("{}", "10.0.0.1/33".parse::<Ipv4Prefix>().unwrap_err()).is_empty());
-    assert!(!format!("{}", "2001:db8::1/129".parse::<Ipv6Prefix>().unwrap_err()).is_empty());
-
+    assert_non_empty_display([
+        "not-a-prefix".parse::<IpPrefix>().unwrap_err().to_string(),
+        "10.0.0.1/33".parse::<Ipv4Prefix>().unwrap_err().to_string(),
+        "2001:db8::1/129"
+            .parse::<Ipv6Prefix>()
+            .unwrap_err()
+            .to_string(),
+    ]);
     let res_empty = ResidualConfig::empty_for_platform(Platform::CiscoIos);
-    assert_eq!(res_empty.len(), 0);
-    assert!(res_empty.leaf_lineages().is_empty());
-    assert!(res_empty.redacted_sample_lineages(5).is_empty());
-    let cn = ConsumedNodes::new();
-    assert_eq!(cn.consumed_count(), 0);
-
-    let _sdwan = SdWanOverlayConfig::new(1, "10.0.0.1".parse().expect("sys ip"))
-        .with_topology_mode(SdWanTopologyMode::FullMesh)
-        .with_sla_class(SdWanSlaClass {
-            name: "voice".to_string(),
-            max_latency_ms: 50,
-            max_jitter_ms: 10,
-            max_loss_pct_x100: 100,
-        })
-        .with_path_policy(
-            SdWanPathPolicy::new("voice-pol", "voice")
-                .with_match_dscp(46)
-                .with_match_dst_prefix("10.10.0.0/16".parse().expect("sdwan pfx")),
-        );
-    let _tbc = TransparentBridgeChain::new("fw", "eth0", "eth1")
-        .with_fail_open(true)
-        .with_rewrite_dscp(46);
-
+    assert!(
+        res_empty.is_empty()
+            && res_empty.leaf_lineages().is_empty()
+            && res_empty.redacted_sample_lineages(5).is_empty()
+    );
+    assert_eq!(ConsumedNodes::new().consumed_count(), 0);
     for role in [
         DeviceRole::Router,
         DeviceRole::L2Switch,
@@ -5462,99 +4714,68 @@ fn run_core_ir_deep_invariants_check(
         DeviceRole::LinuxHost,
         DeviceRole::NfvElement,
     ] {
-        assert!(!role.as_str().is_empty());
-        assert!(!format!("{role}").is_empty());
+        assert_ne!(role.as_str(), "");
+        assert_ne!(role.to_string(), "");
     }
-    for mode in [
+    assert_non_empty_display([
         StpMode::Pvst,
         StpMode::RapidPvst,
         StpMode::Mstp,
         StpMode::Disabled,
-    ] {
-        assert!(!format!("{mode}").is_empty());
-    }
-    let _stp_cfg = StpConfig::default()
-        .with_bridge_priority(4096)
-        .with_vlan_priority(10, 8192);
+    ]);
     assert!(StpInterfaceConfig::default().is_empty());
 
-    // ------------------------------------------------------------------
     // 8. Panorama HA / multi-vsys & Linux dual-stack ip6tables-save codecs
-    // ------------------------------------------------------------------
-    let pan_active_json = serde_json::json!({
+    let pan_active = parse_panorama_export_json(&serde_json::json!({
         "ha_role": "active",
         "device_groups": { "Shared": {
             "addresses": [{ "name": "corp-v4", "ip_netmask": "10.0.0.0/8" }],
             "pre_rules": [{ "name": "allow-https", "from_zones": ["trust"], "to_zones": ["untrust"], "source_addresses": ["corp-v4"], "destination_addresses": ["any"], "services": ["tcp/443"], "action": "allow" }]
         }},
         "devices": { "pa-ha-1": { "device_group": "Shared", "zones": ["trust", "untrust"], "vsys": { "vsys1": { "device_group": "Shared", "zones": ["trust", "untrust"] } } } }
-    });
-    let pan_passive_json = serde_json::json!({
+    }).to_string()).expect("parse active panorama");
+    let pan_passive = parse_panorama_export_json(&serde_json::json!({
         "ha_role": "passive",
         "device_groups": { "Shared": { "addresses": [{ "name": "backup-v4", "ip_netmask": "10.20.0.0/16" }] } },
         "devices": { "pa-ha-1": { "device_group": "Shared", "zones": ["trust", "untrust"] } }
-    });
-    let pan_active =
-        parse_panorama_export_json(&pan_active_json.to_string()).expect("parse active panorama");
-    let pan_passive =
-        parse_panorama_export_json(&pan_passive_json.to_string()).expect("parse passive panorama");
-    let vsys_ndc = hier_config_codecs::firewall_manager::flatten_panorama_device_vsys(
-        &pan_active,
-        "pa-ha-1",
-        "vsys1",
-    )
-    .expect("flatten vsys");
-    assert!(!vsys_ndc.neutral.zone_policies().is_empty());
+    }).to_string()).expect("parse passive panorama");
+    let vsys_ndc = fm::flatten_panorama_device_vsys(&pan_active, "pa-ha-1", "vsys1").expect("vsys");
+    assert_ne!(vsys_ndc.neutral.zone_policies(), []);
+    assert!(fm::flatten_panorama_device_vsys(&pan_active, "missing", "vsys1").is_err());
+    assert!(fm::merge_panorama_ha_exports(&[]).is_err());
     assert!(
-        hier_config_codecs::firewall_manager::flatten_panorama_device_vsys(
-            &pan_active,
-            "missing",
-            "vsys1",
-        )
-        .is_err()
+        fm::flatten_panorama_ha_pair(&[pan_passive, pan_active])
+            .expect("ha")
+            .contains_key("pa-ha-1")
     );
-    assert!(hier_config_codecs::firewall_manager::merge_panorama_ha_exports(&[]).is_err());
-    let ha_devices =
-        hier_config_codecs::firewall_manager::flatten_panorama_ha_pair(&[pan_passive, pan_active])
-            .expect("flatten ha pair");
-    assert!(ha_devices.contains_key("pa-ha-1"));
 
     let v4_ipt =
         "*filter\n:INPUT DROP [0:0]\n-A INPUT -s 10.0.0.0/8 -p tcp --dport 443 -j ACCEPT\nCOMMIT\n";
     let v6_ipt = "*filter\n:INPUT DROP [0:0]\n-A INPUT -s 2001:db8::/32 -p tcp --dport 443 -j ACCEPT\n-A INPUT -p icmpv6 --icmpv6-type 128 -j ACCEPT\nCOMMIT\n";
-    let dual_cfg =
-        hier_config_codecs::linux_codecs::parse_linux_dual_stack_iptables(v4_ipt, v6_ipt)
-            .expect("dual stack");
-    assert!(!dual_cfg.neutral.ipv4_acls_or_empty().is_empty());
-    assert!(!dual_cfg.neutral.ipv6_acls_or_empty().is_empty());
+    let dual_cfg = lc::parse_linux_dual_stack_iptables(v4_ipt, v6_ipt).expect("dual stack");
+    assert!(
+        !dual_cfg.neutral.ipv4_acls_or_empty().is_empty()
+            && !dual_cfg.neutral.ipv6_acls_or_empty().is_empty()
+    );
     let mut v6_only = NeutralDeviceConfig::from_model(NeutralConfig::new());
-    hier_config_codecs::linux_codecs::parse_ip6tables_save_into(v6_ipt, &mut v6_only)
-        .expect("ip6tables into");
+    lc::parse_ip6tables_save_into(v6_ipt, &mut v6_only).expect("ip6tables into");
     assert!(!v6_only.neutral.ipv6_acls_or_empty().is_empty());
 }
 
-/// Exercises cross-cutting engine invariants for `HybridBitSet` (all 3 chunk
-/// encodings + SIMD bitset ops), `RouteDistinguisher`/`RouteTarget`/`PackedVpnTable`,
-/// `CatalogMap` (`Owned` + `Overlay`) & `SharedStrSet`, `SecretValue` / secret
-/// redaction & codec error formatting, `AnswerValue` conversions, and all
-/// `Assertion` / `AssertionResult` passing and failing branches.
-#[allow(clippy::too_many_lines, clippy::cognitive_complexity)]
 fn verify_engine_invariants() {
-    // 1. HybridBitSet across Array, Runs, and Bitmap chunks (plus hier_config_simd bitset ops).
+    // 1. HybridBitSet across Array, Runs, and Bitmap chunks
     let mut array_set = HybridBitSet::empty(131_072);
     for idx in [1usize, 3, 5, 100, 65_537, 65_600] {
         array_set.set(idx);
     }
     let runs_set = HybridBitSet::all(70_000);
-    let mut bitmap_set = HybridBitSet::empty(131_072);
+    let (mut bitmap_set, mut bitmap_set2) =
+        (HybridBitSet::empty(131_072), HybridBitSet::empty(131_072));
     for i in 0..700usize {
         bitmap_set.set(i * 3);
-    }
-    bitmap_set.set(65_537);
-    let mut bitmap_set2 = HybridBitSet::empty(131_072);
-    for i in 0..700usize {
         bitmap_set2.set(i * 3 + 1);
     }
+    bitmap_set.set(65_537);
     bitmap_set2.set(0);
     bitmap_set2.set(3);
 
@@ -5569,11 +4790,8 @@ fn verify_engine_invariants() {
         (&bitmap_set, &runs_set),
         (&bitmap_set, &bitmap_set2),
     ] {
-        let inter = lhs.and(rhs);
-        let uni = lhs.or(rhs);
-        let difference = lhs.diff(rhs);
-        assert!(inter.count_ones() <= lhs.count_ones());
-        assert!(uni.count_ones() >= lhs.count_ones());
+        let (inter, uni, difference) = (lhs.and(rhs), lhs.or(rhs), lhs.diff(rhs));
+        assert!(inter.count_ones() <= lhs.count_ones() && uni.count_ones() >= lhs.count_ones());
         assert_eq!(
             difference.count_ones() + inter.count_ones(),
             lhs.count_ones()
@@ -5581,56 +4799,47 @@ fn verify_engine_invariants() {
         let mut in_place = lhs.clone();
         in_place.union_with(rhs);
         assert_eq!(in_place, uni);
-        let _ = inter.first_one();
-        let _ = inter.iter_ones().take(8).count();
-        let _ = uni.heap_bytes();
         let mut h = DefaultHasher::new();
         lhs.hash(&mut h);
-        let _ = h.finish();
+        let _ = (
+            inter.first_one(),
+            inter.iter_ones().take(8).count(),
+            uni.heap_bytes(),
+            h.finish(),
+        );
     }
-    assert!(bitmap_set.contains(0));
-    assert!(!bitmap_set.contains(1));
-    assert!(!array_set.is_empty());
+    assert!(bitmap_set.contains(0) && !bitmap_set.contains(1) && !array_set.is_empty());
 
-    // 2. RouteDistinguisher (Type 0/1/2) + RouteTarget + PackedVpnTable (VPNv4 & VPNv6).
-    let rd0 = RouteDistinguisher::parse("65000:100").expect("type 0 RD");
-    let rd1 = RouteDistinguisher::parse("10.255.0.1:42").expect("type 1 RD");
-    let rd2 = RouteDistinguisher::parse("4200000001:7").expect("type 2 RD");
-    assert_eq!(rd0.to_string(), "65000:100");
-    assert_eq!(rd1.to_string(), "10.255.0.1:42");
-    assert_eq!(rd2.to_string(), "4200000001:7");
-    assert_eq!(RouteDistinguisher::type0(65000, 100), rd0);
-    assert_eq!(
-        RouteDistinguisher::type1(Ipv4Addr::new(10, 255, 0, 1), 42),
-        rd1
+    // 2. RouteDistinguisher + RouteTarget + PackedVpnTable
+    let (rd0, rd1, rd2) = (
+        RouteDistinguisher::parse("65000:100").expect("rd0"),
+        RouteDistinguisher::parse("10.255.0.1:42").expect("rd1"),
+        RouteDistinguisher::parse("4200000001:7").expect("rd2"),
     );
-    assert_eq!(RouteDistinguisher::type2(4_200_000_001, 7), rd2);
+    assert_eqs! {
+        rd0.to_string() => "65000:100",
+        rd1.to_string() => "10.255.0.1:42",
+        rd2.to_string() => "4200000001:7",
+        RouteDistinguisher::type0(65000, 100) => rd0,
+        RouteDistinguisher::type1(ip4("10.255.0.1"), 42) => rd1,
+        RouteDistinguisher::type2(4_200_000_001, 7) => rd2,
+    }
     let rt1 = RouteTarget::parse("target:65000:100").expect("target RT");
-    let rt2 = RouteTarget::parse("rt:65000:100").expect("rt RT");
-    assert_eq!(rt1, rt2);
-    assert_eq!(rt1.to_string(), "65000:100");
+    assert_eqs! {
+        rt1 => RouteTarget::parse("rt:65000:100").expect("rt RT"),
+        rt1.to_string() => "65000:100",
+    }
 
     let mut vpn_arena = RouteArena::new();
-    let vpn_attr = vpn_arena.path_attrs.intern(BgpPathAttrs {
-        weight: 0,
-        local_pref: 100,
-        med: 0,
-        origin: BgpOrigin::Igp,
-        is_ebgp: false,
-        locally_originated: false,
-        tag: None,
-        as_path: Box::new([65001]),
-        confed_as_path: Box::new([]),
-        communities: Box::new([]),
-        ext_communities: Box::new([]),
-        aggregator: None,
-        color: None,
-        color2: None,
-    });
+    let vpn_attr = vpn_arena
+        .path_attrs
+        .intern(sample_bgp_path_attrs(100, 0, false, &[65001]));
     let mut vpn_table = PackedVpnTable::new();
-    let v4_pfx: IpPrefix = "10.1.0.0/24".parse().expect("v4 prefix");
-    let v6_pfx: IpPrefix = "2001:db8:1::/48".parse().expect("v6 prefix");
-    let peer_ip = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10));
+    let (v4_pfx, v6_pfx, peer_ip) = (
+        pfx("10.1.0.0/24"),
+        pfx("2001:db8:1::/48"),
+        v4_ip(192, 0, 2, 10),
+    );
     vpn_table.insert_route(
         rd0,
         v4_pfx,
@@ -5649,134 +4858,144 @@ fn verify_engine_invariants() {
         peer_ip,
         &mut vpn_arena,
     );
-    assert_eq!(vpn_table.len(), 2);
-    assert_eq!(vpn_table.unique_rd_count(), 2);
-    assert_eq!(vpn_table.lookup(rd0, v4_pfx, &vpn_arena).len(), 1);
-    assert_eq!(vpn_table.lookup(rd1, v6_pfx, &vpn_arena).len(), 1);
-    assert_eq!(
-        vpn_table.entry_peer_and_next_hop(0),
-        Some((peer_ip, peer_ip))
-    );
+    assert_eqs! {
+        vpn_table.len() => 2,
+        vpn_table.unique_rd_count() => 2,
+        vpn_table.lookup(rd0, v4_pfx, &vpn_arena).len() => 1,
+        vpn_table.lookup(rd1, v6_pfx, &vpn_arena).len() => 1,
+        vpn_table.entry_peer_and_next_hop(0) => Some((peer_ip, peer_ip)),
+    }
 
-    // 3. CatalogMap (Owned & Overlay) + SharedStrSet.
-    let mut base_map: BTreeMap<Arc<str>, Arc<u32>> = BTreeMap::new();
-    base_map.insert(Arc::from("a"), Arc::new(1));
-    base_map.insert(Arc::from("b"), Arc::new(2));
-    base_map.insert(Arc::from("c"), Arc::new(3));
+    // 3. CatalogMap (Owned & Overlay) + SharedStrSet
+    let base_map: BTreeMap<Arc<str>, Arc<u32>> = BTreeMap::from([
+        (Arc::from("a"), Arc::new(1)),
+        (Arc::from("b"), Arc::new(2)),
+        (Arc::from("c"), Arc::new(3)),
+    ]);
     let owned_cat = CatalogMap::from_owned(base_map.clone());
-    assert!(!owned_cat.is_overlay());
-    assert!(owned_cat.base_arc().is_none());
-    assert_eq!(owned_cat.override_count(), 0);
+    assert!(
+        !owned_cat.is_overlay()
+            && owned_cat.base_arc().is_none()
+            && owned_cat.override_count() == 0
+    );
     assert_eq!(owned_cat.len(), 3);
     assert!(owned_cat.contains_key("a"));
 
-    let mut overrides: BTreeMap<Arc<str>, Option<Arc<u32>>> = BTreeMap::new();
-    overrides.insert(Arc::from("b"), Some(Arc::new(20)));
-    overrides.insert(Arc::from("c"), None);
-    overrides.insert(Arc::from("d"), Some(Arc::new(4)));
+    let overrides: BTreeMap<Arc<str>, Option<Arc<u32>>> = BTreeMap::from([
+        (Arc::from("b"), Some(Arc::new(20))),
+        (Arc::from("c"), None),
+        (Arc::from("d"), Some(Arc::new(4))),
+    ]);
     let mut overlay_cat = CatalogMap::from_overlay(Arc::new(base_map), overrides);
-    assert!(overlay_cat.is_overlay());
-    assert!(overlay_cat.base_arc().is_some());
-    assert_eq!(overlay_cat.override_count(), 3);
-    assert_eq!(overlay_cat.len(), 3);
-    assert_eq!(overlay_cat.get("a").map(|v| **v), Some(1));
-    assert_eq!(overlay_cat.get("b").map(|v| **v), Some(20));
-    assert!(overlay_cat.get("c").is_none());
-    assert_eq!(overlay_cat.get("d").map(|v| **v), Some(4));
-    assert_eq!(overlay_cat.keys().count(), 3);
-    assert_eq!(overlay_cat.values().count(), 3);
+    assert!(overlay_cat.is_overlay() && overlay_cat.base_arc().is_some());
+    assert_eqs! {
+        overlay_cat.override_count() => 3,
+        overlay_cat.len() => 3,
+        overlay_cat.keys().count() => 3,
+        overlay_cat.values().count() => 3,
+        overlay_cat.get("a").map(|v| **v) => Some(1),
+        overlay_cat.get("b").map(|v| **v) => Some(20),
+        overlay_cat.get("c") => None,
+        overlay_cat.get("d").map(|v| **v) => Some(4),
+    }
     let _ = format!("{overlay_cat:?}");
     let cat_json = serde_json::to_string(&overlay_cat).expect("serialize CatalogMap");
-    let cat_back: CatalogMap<u32> =
-        serde_json::from_str(&cat_json).expect("deserialize CatalogMap");
-    assert_eq!(cat_back, overlay_cat);
+    assert_eq!(
+        serde_json::from_str::<CatalogMap<u32>>(&cat_json).expect("deser"),
+        overlay_cat
+    );
 
-    let prev = overlay_cat.insert("a", Arc::new(10));
-    assert_eq!(prev.map(|v| *v), Some(1));
+    assert_eq!(overlay_cat.insert("a", Arc::new(10)).map(|v| *v), Some(1));
     if let Some(slot) = overlay_cat.get_mut("b") {
         *slot = Arc::new(22);
     }
-    assert_eq!(overlay_cat.remove("d").map(|v| *v), Some(4));
-    assert_eq!(overlay_cat.remove("a").map(|v| *v), Some(10));
+    assert_eqs! {
+        overlay_cat.remove("d").map(|v| *v) => Some(4),
+        overlay_cat.remove("a").map(|v| *v) => Some(10),
+    }
     overlay_cat.entry("e").or_insert_with(|| Arc::new(5));
     overlay_cat.retain(|_, v| **v >= 5);
-    assert_eq!(overlay_cat.values_mut().count(), 2);
-    let materialized = overlay_cat.into_owned_map();
-    assert_eq!(materialized.len(), 2);
+    assert_eqs! { overlay_cat.values_mut().count() => 2, overlay_cat.into_owned_map().len() => 2 }
 
     let mut sset = SharedStrSet::new();
-    assert!(sset.is_empty());
-    assert!(sset.insert("trust"));
-    assert!(!sset.insert("trust"));
-    sset.extend_strings(vec!["untrust".to_string(), "dmz".to_string()]);
-    assert_eq!(sset.len(), 3);
-    assert!(sset.contains("dmz"));
-    assert_eq!(sset.iter().next_back(), Some("untrust"));
-    let sset2 = SharedStrSet::from_sorted_arcs(Arc::clone(sset.as_arc_slice()));
-    assert!(sset.ptr_eq(&sset2));
+    assert!(sset.is_empty() && sset.insert("trust") && !sset.insert("trust"));
+    sset.extend_strings(svec(&["untrust", "dmz"]));
+    assert_eqs! { sset.len() => 3, sset.contains("dmz") => true, sset.iter().next_back() => Some("untrust") }
+    assert!(sset.ptr_eq(&SharedStrSet::from_sorted_arcs(Arc::clone(
+        sset.as_arc_slice()
+    ))));
     let _ = format!("{sset:?}");
     let sset_json = serde_json::to_string(&sset).expect("serialize SharedStrSet");
-    let sset_rt: SharedStrSet = serde_json::from_str(&sset_json).expect("deserialize SharedStrSet");
-    assert_eq!(sset_rt, sset);
+    assert_eq!(
+        serde_json::from_str::<SharedStrSet>(&sset_json).expect("deser"),
+        sset
+    );
 
-    // 4. SecretValue, serialize_with_secrets, redact_secret_line, and LowerError/RenderError Display.
+    // 4. SecretValue, redaction, LowerError/RenderError Display
     let secret = SecretValue::new("s3cr3t-pass");
-    assert!(!secret.is_empty());
-    assert_eq!(secret.len(), 11);
-    assert_eq!(secret.reveal(), "s3cr3t-pass");
-    assert!(format!("{secret:?}").contains(REDACTION_PLACEHOLDER));
-    assert_eq!(format!("{secret}"), REDACTION_PLACEHOLDER);
-    let redacted_json = serialize_with_secrets(false, || {
-        serde_json::to_string(&secret).expect("redacted json")
-    });
-    assert!(redacted_json.contains(REDACTION_PLACEHOLDER));
-    let revealed_json = serialize_with_secrets(true, || {
-        serde_json::to_string(&secret).expect("revealed json")
-    });
-    assert!(revealed_json.contains("s3cr3t-pass"));
+    assert!(!secret.is_empty() && secret.len() == 11 && secret.reveal() == "s3cr3t-pass");
+    assert!(
+        format!("{secret:?}").contains(REDACTION_PLACEHOLDER)
+            && format!("{secret}") == REDACTION_PLACEHOLDER
+    );
+    assert!(
+        serialize_with_secrets(false, || serde_json::to_string(&secret).expect("json"))
+            .contains(REDACTION_PLACEHOLDER)
+    );
+    assert!(
+        serialize_with_secrets(true, || serde_json::to_string(&secret).expect("json"))
+            .contains("s3cr3t-pass")
+    );
     assert_eq!(secret.into_inner(), "s3cr3t-pass");
 
-    let scrubbed = redact_secret_line("enable secret 5 $1$abc$xyz");
-    assert!(scrubbed.contains(REDACTION_PLACEHOLDER));
-    let scrubbed_lin = redact_lineage(&[
-        "router bgp 65001".to_string(),
-        "neighbor 10.0.0.2 password \"my secret\"".to_string(),
-    ]);
-    assert!(scrubbed_lin[1].contains(REDACTION_PLACEHOLDER));
+    assert!(redact_secret_line("enable secret 5 $1$abc$xyz").contains(REDACTION_PLACEHOLDER));
+    assert!(
+        redact_lineage(&svec(&[
+            "router bgp 65001",
+            "neighbor 10.0.0.2 password \"my secret\""
+        ]))[1]
+            .contains(REDACTION_PLACEHOLDER)
+    );
     if let Some(ios_codec) = codec_for_platform(Platform::CiscoIos) {
         let _ = ios_codec.redact_secret_line("snmp-server community private RW");
     }
 
     let lower_err = LowerError::UnsupportedPlatform(Platform::Generic);
-    assert!(lower_err.to_string().contains("generic"));
-    assert!(std::error::Error::source(&lower_err).is_none());
-    let render_err = RenderError::UnmodeledVendorResiduals {
-        source_platform: Some(Platform::CiscoIos),
-        target_platform: Platform::AristaEos,
-        residual_count: 1,
-        sample_lineages: vec![vec!["banner motd".to_string()]],
-    };
-    assert!(render_err.to_string().contains("banner motd"));
-    let unsupported_feat = RenderError::UnsupportedFeature {
-        platform: Platform::Generic,
-        feature: "evpn".to_string(),
-    };
-    assert!(unsupported_feat.to_string().contains("evpn"));
+    assert!(
+        lower_err.to_string().contains("generic")
+            && std::error::Error::source(&lower_err).is_none()
+    );
+    assert!(
+        RenderError::UnmodeledVendorResiduals {
+            source_platform: Some(Platform::CiscoIos),
+            target_platform: Platform::AristaEos,
+            residual_count: 1,
+            sample_lineages: vec![svec(&["banner motd"])],
+        }
+        .to_string()
+        .contains("banner motd")
+    );
+    assert!(
+        RenderError::UnsupportedFeature {
+            platform: Platform::Generic,
+            feature: "evpn".into()
+        }
+        .to_string()
+        .contains("evpn")
+    );
 
-    // 5. AnswerValue From/Display + Assertion / AssertionResult (passing & failing branches).
+    // 5. AnswerValue From/Display + Assertion / AssertionResult
     let av_int = AnswerValue::from(-42_i64);
-    assert_eq!(av_int.as_i64(), Some(-42));
-    assert_eq!(av_int.as_u64(), None);
-    assert_eq!(av_int.to_string(), "-42");
-    let av_list = AnswerValue::from(vec![AnswerValue::from(1_u8), AnswerValue::from(2_u16)]);
-    assert_eq!(av_list.to_string(), "[1, 2]");
-    let mut av_map = BTreeMap::new();
-    av_map.insert("k".to_string(), AnswerValue::from(3_usize));
-    let av_map_val = AnswerValue::from(av_map);
-    assert_eq!(av_map_val.to_string(), "{k: 3}");
-    assert_eq!(AnswerValue::Null.to_string(), "null");
+    assert_eqs! {
+        av_int.as_i64() => Some(-42),
+        av_int.as_u64() => None,
+        av_int.to_string() => "-42",
+        AnswerValue::from(vec![AnswerValue::from(1_u8), AnswerValue::from(2_u16)]).to_string() => "[1, 2]",
+        AnswerValue::from(BTreeMap::from([("k".into(), AnswerValue::from(3_usize))])).to_string() => "{k: 3}",
+        AnswerValue::Null.to_string() => "null",
+    }
 
-    let cols = vec![AnswerColumn::new("disposition", AnswerColumnType::String)];
+    let cols = vec![col("disposition", AnswerColumnType::String)];
     let accepted_table = AnswerTable::new("reachability", cols.clone())
         .with_rows(vec![AnswerRow::new().with_value("disposition", "accepted")]);
     let denied_table = AnswerTable::new("reachability", cols.clone()).with_rows(vec![
@@ -5784,163 +5003,120 @@ fn verify_engine_invariants() {
     ]);
     let empty_table = AnswerTable::new("diff", cols);
 
-    let pass_res = Assertion::AllFlowsAccepted.evaluate(&accepted_table);
-    assert!(pass_res.is_passed());
-    assert!(!pass_res.is_failed());
-    assert!(pass_res.to_string().starts_with("[PASS]"));
-    assert!(pass_res.into_result().is_ok());
-
-    let fail_res = Assertion::AllFlowsAccepted.evaluate(&denied_table);
-    assert!(fail_res.is_failed());
-    assert!(fail_res.to_string().starts_with("[FAIL]"));
-    assert!(fail_res.into_result().is_err());
-
-    for (assertion, tbl, expect_pass) in [
-        (Assertion::NoFlowsAccepted, &denied_table, true),
-        (Assertion::NoFlowsAccepted, &accepted_table, false),
-        (
-            Assertion::DispositionEquals {
-                expected: FlowDisposition::Accepted,
-            },
-            &accepted_table,
-            true,
-        ),
-        (
-            Assertion::DispositionEquals {
-                expected: FlowDisposition::DeniedIn,
-            },
-            &accepted_table,
-            false,
-        ),
-        (Assertion::NoShadowedFilterLines, &empty_table, true),
-        (Assertion::NoShadowedFilterLines, &accepted_table, false),
-        (Assertion::ZeroUndefinedReferences, &empty_table, true),
-        (Assertion::ZeroUndefinedReferences, &accepted_table, false),
-        (Assertion::NoReachabilityDiff, &empty_table, true),
-        (Assertion::NoReachabilityDiff, &accepted_table, false),
-        (Assertion::RowCount { expected: 1 }, &accepted_table, true),
-        (Assertion::RowCount { expected: 2 }, &accepted_table, false),
-        (Assertion::RowCountAtLeast { min: 1 }, &accepted_table, true),
-        (
-            Assertion::RowCountAtLeast { min: 2 },
-            &accepted_table,
-            false,
-        ),
-        (Assertion::RowCountAtMost { max: 1 }, &accepted_table, true),
-        (Assertion::RowCountAtMost { max: 0 }, &accepted_table, false),
-        (
-            Assertion::RowCountAtLeast { min: 1 }.and(Assertion::RowCountAtMost { max: 2 }),
-            &accepted_table,
-            true,
-        ),
-        (
-            Assertion::RowCountAtLeast { min: 1 }.and(Assertion::RowCount { expected: 99 }),
-            &accepted_table,
-            false,
-        ),
-        (
-            Assertion::RowCount { expected: 99 }.or(Assertion::RowCount { expected: 1 }),
-            &accepted_table,
-            true,
-        ),
-        (
-            Assertion::RowCount { expected: 99 }.or(Assertion::RowCount { expected: 42 }),
-            &accepted_table,
-            false,
-        ),
-        (
-            Assertion::RowCount { expected: 99 }.negate(),
-            &accepted_table,
-            true,
-        ),
-        (
-            Assertion::RowCount { expected: 1 }.negate(),
-            &accepted_table,
-            false,
-        ),
-    ] {
-        assert_eq!(assertion.evaluate(tbl).is_passed(), expect_pass);
+    {
+        use Assertion::*;
+        let pass_res = AllFlowsAccepted.evaluate(&accepted_table);
+        assert!(
+            pass_res.is_passed()
+                && !pass_res.is_failed()
+                && pass_res.to_string().starts_with("[PASS]")
+                && pass_res.into_result().is_ok()
+        );
+        let fail_res = AllFlowsAccepted.evaluate(&denied_table);
+        assert!(
+            fail_res.is_failed()
+                && fail_res.to_string().starts_with("[FAIL]")
+                && fail_res.into_result().is_err()
+        );
+        let eq = |expected| DispositionEquals { expected };
+        let rc = |expected| RowCount { expected };
+        let ge = |min| RowCountAtLeast { min };
+        let le = |max| RowCountAtMost { max };
+        for (assertion, tbl, expect_pass) in [
+            (NoFlowsAccepted, &denied_table, true),
+            (NoFlowsAccepted, &accepted_table, false),
+            (eq(FlowDisposition::Accepted), &accepted_table, true),
+            (eq(FlowDisposition::DeniedIn), &accepted_table, false),
+            (NoShadowedFilterLines, &empty_table, true),
+            (NoShadowedFilterLines, &accepted_table, false),
+            (ZeroUndefinedReferences, &empty_table, true),
+            (ZeroUndefinedReferences, &accepted_table, false),
+            (NoReachabilityDiff, &empty_table, true),
+            (NoReachabilityDiff, &accepted_table, false),
+            (rc(1), &accepted_table, true),
+            (rc(2), &accepted_table, false),
+            (ge(1), &accepted_table, true),
+            (ge(2), &accepted_table, false),
+            (le(1), &accepted_table, true),
+            (le(0), &accepted_table, false),
+            (ge(1).and(le(2)), &accepted_table, true),
+            (ge(1).and(rc(99)), &accepted_table, false),
+            (rc(99).or(rc(1)), &accepted_table, true),
+            (rc(99).or(rc(42)), &accepted_table, false),
+            (rc(99).negate(), &accepted_table, true),
+            (rc(1).negate(), &accepted_table, false),
+        ] {
+            assert_eq!(assertion.evaluate(tbl).is_passed(), expect_pass);
+        }
     }
+    assert!(AssertionResult::fail("custom", "mismatch", vec![]).is_failed());
 
-    let manual = AssertionResult::fail("custom", "mismatch", vec![]);
-    assert!(manual.is_failed());
-
-    // 6. All 14 Platform drivers, parser fast-paths, codecs model-only lowering, and EndpointSelector.
+    // 6. Platform drivers, parser fast-paths, codecs model-only lowering, EndpointSelector
     for p in Platform::ALL {
-        let driver = Driver::for_platform(p);
-        assert!(driver.rules.validate_regexes().is_ok());
+        assert!(drv(p).rules.validate_regexes().is_ok());
         let _ = redact_line_for_platform(p, "enable secret 5 $1$abc$xyz");
     }
     let sample_ios = "hostname edge-1\ninterface GigabitEthernet0/0\n ip address 10.0.0.1 255.255.255.0\n no shutdown\n";
     let sample_lines: Vec<&str> = sample_ios.lines().collect();
-    let ios_driver = Driver::for_platform(Platform::CiscoIos);
+    let ios_driver = drv(Platform::CiscoIos);
     let _ = config_preprocessor(Platform::CiscoIos, sample_ios);
     let mut t1 = Tree::new(ios_driver.clone());
     load_from_str(&mut t1, sample_ios).expect("load_from_str");
     let mut t2 = Tree::new(ios_driver.clone());
     load_fast(&mut t2, &sample_lines, true).expect("load_fast");
     let t3 = parse_fast(ios_driver, &sample_lines, true).expect("parse_fast");
-    assert_eq!(t1.dump_simple(false), t2.dump_simple(false));
-    assert_eq!(t1.dump_simple(false), t3.dump_simple(false));
+    assert_eqs! {
+        t1.dump_simple(false) => t2.dump_simple(false),
+        t1.dump_simple(false) => t3.dump_simple(false),
+    }
 
     let full_ndc = lower_tree(&t1).expect("lower_tree");
-    let model_ref = lower_tree_model_only_ref(&t1).expect("lower_tree_model_only_ref");
-    let model_opts = lower_tree_model_only_ref_with_opts(&t1, LoweringOptions::active_only())
-        .expect("lower_tree_model_only_ref_with_opts");
-    let model_owned = lower_tree_model_only(t1).expect("lower_tree_model_only");
-    assert_eq!(model_ref.neutral, full_ndc.neutral);
-    assert_eq!(model_opts.neutral, full_ndc.neutral);
-    assert_eq!(model_owned.neutral, full_ndc.neutral);
+    assert_eqs! {
+        lower_tree_model_only_ref(&t1).expect("ref").neutral => full_ndc.neutral,
+        lower_tree_model_only_ref_with_opts(&t1, LoweringOptions::active_only()).expect("opts").neutral => full_ndc.neutral,
+        lower_tree_model_only(t1).expect("owned").neutral => full_ndc.neutral,
+    }
 
     let sel_net = EndpointSelector::parse_network("10.0.0.0/24").expect("network selector");
     let sel_dev = EndpointSelector::device("edge-1");
-    let sel_vrf = EndpointSelector::device_vrf("edge-1", "default");
-    let sel_if = EndpointSelector::interface("edge-1", "GigabitEthernet0/0");
     assert_eq!(sel_net.to_string(), "10.0.0.0/24");
-    assert_ne!(sel_dev.to_string(), "");
-    assert_ne!(sel_vrf.to_string(), "");
-    assert_ne!(sel_if.to_string(), "");
-    assert_eq!(sel_net.resolve_src_prefixes().len(), 1);
-    assert_eq!(sel_dev.resolve_src_prefixes().len(), 0);
+    assert_non_empty_display([
+        sel_dev.clone(),
+        EndpointSelector::device_vrf("edge-1", "default"),
+        EndpointSelector::interface("edge-1", "GigabitEthernet0/0"),
+    ]);
+    assert_eqs! { sel_net.resolve_src_prefixes().len() => 1, sel_dev.resolve_src_prefixes().len() => 0 }
 
-    // 7. Tree merge/move/set_text/query helpers + IR routing & community packing helpers.
+    // 7. Tree merge/move/set_text/query helpers + IR routing & community packing
     let mut tree_a = Tree::from_str(Platform::CiscoIos, sample_ios).expect("parse tree_a");
     let tree_b = Tree::from_str(
         Platform::CiscoIos,
         "interface Loopback0\n ip address 192.0.2.1 255.255.255.255\n",
     )
-    .expect("parse tree_b");
+    .expect("tree_b");
     tree_a.merge(&tree_b).expect("Tree::merge");
     let root_a = tree_a.root;
-    let ifaces = tree_a.get_children(root_a, &MatchRule::startswith("interface "));
-    assert_eq!(ifaces.len(), 2);
+    assert_eq!(tree_a.get_children(root_a, &mr_sw("interface ")).len(), 2);
     let first_if = tree_a
-        .get_child(root_a, &MatchRule::startswith("interface "))
+        .get_child(root_a, &mr_sw("interface "))
         .expect("get_child");
-    let deep = tree_a.get_children_deep(
-        root_a,
-        &[
-            MatchRule::startswith("interface "),
-            MatchRule::startswith("ip address "),
-        ],
-    );
+    let deep = tree_a.get_children_deep(root_a, &[mr_sw("interface "), mr_sw("ip address ")]);
     assert_eq!(deep.len(), 2);
     tree_a.set_text(first_if, "interface GigabitEthernet0/1");
-    let moved_leaf = deep[1];
-    tree_a.move_child(moved_leaf, first_if).expect("move_child");
+    tree_a.move_child(deep[1], first_if).expect("move_child");
     let _ = tree_a.dump_simple(true);
 
-    assert_eq!(format_as_path(&[65001, 65002]), "65001 65002");
-    assert_eq!(format_ospf_area_dotted(0), "0.0.0.0");
-    assert_eq!(parse_ospf_area("0.0.0.1"), Some(1));
-    assert!(is_private_as(65001));
-    assert!(!is_private_as(64496));
+    assert_eqs! {
+        format_as_path(&[65001, 65002]) => "65001 65002",
+        format_ospf_area_dotted(0) => "0.0.0.0",
+        parse_ospf_area("0.0.0.1") => Some(1),
+        unpack_community(pack_community("65001:100").expect("pack")) => "65001:100",
+    }
+    assert!(is_private_as(65001) && !is_private_as(64496));
     assert!(matches_as_path_regex("^65001_65002$", &[65001, 65002]));
-    let packed_comm = pack_community("65001:100").expect("pack_community");
-    assert_eq!(unpack_community(packed_comm), "65001:100");
 }
 
-const CORE_REMEDIATION_CASES_JSON: &str = r#####"[
+const CORE_REMEDIATION_CASES_JSON: &str = r#"[
   {
     "name": "core_remediation_formats_views_mcdc",
     "hier_config_core_remediation": {"cases":[{"platform":"cisco_ios","running":"hostname r1\ninterface GigabitEthernet0/0\n description old\n ip address 10.0.0.1 255.255.255.0\n shutdown\n","intended":"hostname r1\ninterface GigabitEthernet0/0\n description new\n ip address 10.0.0.1 255.255.255.0\n"},{"platform":"arista_eos","running":"hostname eos1\ninterface Ethernet1\n description old\n mtu 1500\n","intended":"hostname eos1\ninterface Ethernet1\n description uplink\n mtu 9000\n"},{"platform":"cisco_xr","running":"hostname xr1\ninterface GigabitEthernet0/0/0/0\n description old\n ipv4 address 10.0.0.1 255.255.255.0\n","intended":"hostname xr1\ninterface GigabitEthernet0/0/0/0\n description core\n ipv4 address 10.0.0.1 255.255.255.0\n"},{"platform":"juniper_junos","verify_future":false,"running":"set system host-name j1\nset interfaces ge-0/0/0 description old\n","intended":"set system host-name j1\nset interfaces ge-0/0/0 description uplink\n"},{"platform":"fortinet_fortios","running":"config system global\n set hostname \"fg1\"\n set timezone 04\nend\n","intended":"config system global\n set hostname \"fg1\"\n set timezone 05\nend\n"},{"platform":"huawei_vrp","running":"sysname vrp1\ninterface GigabitEthernet0/0/1\n description old\n shutdown\n","intended":"sysname vrp1\ninterface GigabitEthernet0/0/1\n description new\n"},{"platform":"vyos","verify_future":false,"running":"set system host-name v1\nset interfaces ethernet eth0 description old\n","intended":"set system host-name v1\nset interfaces ethernet eth0 description wan\n"}]},
@@ -5953,20 +5129,18 @@ const CORE_REMEDIATION_CASES_JSON: &str = r#####"[
     "hier_config_core_formats": {"xml_samples":["<root xmlns:xml=\"http://www.w3.org/XML/1998/namespace\" xmlns:h=\"http://www.w3.org/1999/xhtml\" xmlns:r=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\" xmlns:w=\"http://schemas.xmlsoap.org/wsdl/\" xmlns:x=\"http://www.w3.org/2001/XMLSchema\" xmlns:i=\"http://www.w3.org/2001/XMLSchema-instance\" xmlns:d=\"http://purl.org/dc/elements/1.1/\"><h:div r:about=\"x\" w:name=\"y\" x:type=\"string\" i:nil=\"false\" d:title=\"doc\">&#65;&#x42;&amp;&lt;&gt;</h:div></root>","<?xml version=\"1.0\"?><?pi target?><config><interfaces><interface><name>eth0</name><mtu>1500</mtu></interface><interface><name>eth1</name><mtu>9000</mtu></interface></interfaces></config>"],"json_samples":["{\"system\":{\"host-name\":\"caf\\u00e9-\\ud83d\\ude80\",\"note\":\"r\\u00e9sum\\u00e9 \\ud83d\\udd25 \\b\\f\\n\\r\\t\",\"nums\":[0,-42,3.14159],\"flags\":[true,false,null]}}"],"set_samples":["/* block comment */\nsystem {\n    # hash comment\n    host-name \"junos-core\";\n    ntp {\n        server [ 10.0.0.1 10.0.0.2 ];\n    }\n}\ninactive: interfaces {\n    ge-0/0/0 {\n        unit 0 {\n            family inet {\n                address 10.0.0.1/30;\n            }\n        }\n    }\n}\n"]},
     "hier_config_core_views": {"cases":[{"platform":"hp_procurve","expected_hostname":"hp-core-ranges","config":"hostname \"hp-core-ranges\"\nsnmp-server location \"DC-East\"\nip default-gateway 10.0.0.1\ntrunk 1/1-1/2 trk1 lacp\ntrunk 1/3-1/4 trk2 lacp\ntrunk 2/A1-2/A2 trk3 lacp\ninterface 1/1\n speed-duplex 10-full\n exit\ninterface 1/2\n speed-duplex 100-half\n exit\ninterface 1/3\n speed-duplex 1000-full\n exit\ninterface 1/4\n speed-duplex auto-10\n exit\ninterface 2/A1\n speed-duplex auto-100\n exit\ninterface 2/A2\n speed-duplex auto-10g\n exit\nvlan 10\n name \"TRK_VLAN\"\n untagged Trk1-Trk3\n tagged 1/1-1/4,2/A1-2/A4,2/B1-2/B2\n exit\ninterface 1/5\n speed-duplex auto-10-100\n exit\n"},{"platform":"cisco_nxos","expected_hostname":"nxos-leaf-1","config":"hostname nxos-leaf-1\nsnmp-server location \"Row3-Cab2\"\nvlan 10\n name APP\nvlan 20\n name DB\ninterface port-channel10\n description vpc-peer\n switchport mode trunk\n switchport trunk native vlan 10\n switchport trunk allowed vlan 10,20\n no shutdown\ninterface Ethernet1/1\n description lag-member\n channel-group 10 mode active\n speed 10000\n duplex full\n no shutdown\ninterface Ethernet1/2\n description access-port\n switchport mode access\n switchport access vlan 10\n no shutdown\ninterface Ethernet1/3.100\n encapsulation dot1q 100\n ip address 10.100.1.1/24\n no shutdown\ninterface Vlan10\n ip address 10.10.1.1/24\n no shutdown\ninterface loopback0\n ip address 192.0.2.99/32\n"},{"platform":"arista_eos","expected_hostname":"eos-agg-1","config":"hostname eos-agg-1\nvlan 10,20\ninterface Port-Channel10\n switchport mode trunk\n switchport trunk native vlan 10\n switchport trunk allowed vlan 10,20,99\n no shutdown\ninterface Ethernet1\n channel-group 10 mode active\n no shutdown\ninterface Ethernet2.100\n encapsulation dot1q vlan 100\n ip address 10.100.2.1/24\ninterface Vlan10\n ip address 10.10.2.1/24\ninterface Loopback0\n ip address 192.0.2.88/32\n"}]}
   }
-]"#####;
+]"#;
 
 #[test]
 fn test_answer_and_questions_invariants() {
     let (snap, dp) = minimal_snapshot_and_dataplane();
-    let params = serde_json::json!({ "bulk_routes": 2500 });
-    run_answer_and_questions_invariants_check("engine_and_api_invariants", &snap, &dp, &params);
+    run_answer_and_questions_invariants_check("engine_and_api_invariants", &snap, &dp, 2500);
 }
 
 #[test]
 fn test_questions_deep_surface_invariants() {
     let (snap, dp) = minimal_snapshot_and_dataplane();
-    let params = serde_json::json!({});
-    run_questions_deep_surface_invariants_check("engine_and_api_invariants", &snap, &dp, &params);
+    run_questions_deep_surface_invariants_check("engine_and_api_invariants", &snap, &dp);
 }
 
 #[test]
@@ -5978,7 +5152,7 @@ fn test_hier_config_core_remediation_formats_views_and_tree_driver() {
         run_hier_config_core_remediation_check(name, &suite["hier_config_core_remediation"]);
         run_hier_config_core_formats_check(name, &suite["hier_config_core_formats"]);
         run_hier_config_core_views_check(name, &suite["hier_config_core_views"]);
-        run_hier_config_core_tree_driver_check(name, &serde_json::json!({}));
+        run_hier_config_core_tree_driver_check();
     }
 }
 
@@ -5989,18 +5163,18 @@ fn test_bgp_ir_and_nat_acl_deep_invariants() {
 
 #[test]
 fn test_dataplane_fib_arena_bdd_invariants() {
-    run_dataplane_fib_arena_bdd_invariants_check("engine_and_api_invariants");
+    run_dataplane_fib_arena_bdd_invariants_check();
 }
 
 #[test]
 fn test_topology_l2_snapshot_invariants() {
-    run_topology_l2_snapshot_invariants_check("engine_and_api_invariants");
+    run_topology_l2_snapshot_invariants_check();
 }
 
 #[test]
 fn test_core_ir_deep_invariants() {
     let (snap, dp) = minimal_snapshot_and_dataplane();
-    run_core_ir_deep_invariants_check("engine_and_api_invariants", &snap, &dp);
+    run_core_ir_deep_invariants_check(&snap, &dp);
 }
 
 #[test]
@@ -6011,217 +5185,194 @@ fn test_engine_primitives_invariants() {
 #[test]
 fn test_wave2_wave3_wave4_rust_api_invariants() {
     run_openconfig_codec_suite_check("engine_and_api_invariants");
-    run_minesweeper_wave3_suite_check("engine_and_api_invariants");
-    run_igp_wave2_suite_check("engine_and_api_invariants");
-    run_dataplane_wave2_security_suite_check("engine_and_api_invariants");
-    run_questions_wave3_suite_check("engine_and_api_invariants");
+    run_minesweeper_wave3_suite_check();
+    run_igp_wave2_suite_check();
+    run_dataplane_wave2_security_suite_check();
+    run_questions_wave3_suite_check();
 }
 
 #[test]
 fn test_regex_cache_and_policy_fork_invariants() {
-    // Exercise L1 thread-local regex cache hit, miss, capacity eviction, and helper APIs.
     for i in 0..520 {
-        let pat = format!("^probe_regex_evict_{i}$");
-        assert!(regex_cache::regex(&pat).is_some());
+        assert!(regex_cache::regex(&format!("^probe_regex_evict_{i}$")).is_some());
     }
-    assert!(regex_cache::regex("^probe_regex_evict_0$").is_some());
-    assert!(regex_cache::regex("(unclosed").is_none());
-    assert!(regex_cache::rule_regex("^ok$").is_ok());
-    assert!(regex_cache::rule_regex("(unclosed").is_err());
+    assert!(
+        regex_cache::regex("^probe_regex_evict_0$").is_some()
+            && regex_cache::regex("(unclosed").is_none()
+    );
+    assert!(
+        regex_cache::rule_regex("^ok$").is_ok() && regex_cache::rule_regex("(unclosed").is_err()
+    );
     assert!(regex_cache::compile_uncached(r"^foo\Z").is_some());
-    let lin = regex_cache::MatchRegex::cached("^hello").expect("linear");
-    assert!(lin.is_match("hello world").expect("match"));
+    assert!(
+        regex_cache::MatchRegex::cached("^hello")
+            .expect("linear")
+            .is_match("hello world")
+            .expect("m")
+    );
     let bt = regex_cache::MatchRegex::cached(r"^foo(?!bar)").expect("backtracking");
-    assert!(bt.is_match("foobaz").expect("match"));
-    assert!(!bt.is_match("foobar").expect("no match"));
+    assert!(bt.is_match("foobaz").expect("m") && !bt.is_match("foobar").expect("nm"));
     assert!(regex_cache::MatchRegex::cached("(unclosed").is_err());
     let cap_re = regex_cache::regex(r"^(?P<head>\w+) (\d+)$").expect("cap");
-    assert!(regex_cache::python_replacement(&cap_re, r"\g<head>-\2-$1\n\t\\").is_ok());
-    assert!(regex_cache::python_replacement(&cap_re, r"\g<missing>").is_err());
-    assert!(regex_cache::python_replacement(&cap_re, r"\9").is_err());
-    assert!(regex_cache::python_replacement(&cap_re, r"\").is_err());
-    assert!(regex_cache::fancy(r"^foo(?!bar)").is_some());
-    assert!(regex_cache::regex_set(["^a", "^b"]).is_some());
+    for (pat, ok) in [
+        (r"\g<head>-\2-$1\n\t\\", true),
+        (r"\g<missing>", false),
+        (r"\9", false),
+        (r"\", false),
+    ] {
+        assert_eq!(regex_cache::python_replacement(&cap_re, pat).is_ok(), ok);
+    }
+    assert!(
+        regex_cache::fancy(r"^foo(?!bar)").is_some()
+            && regex_cache::regex_set(["^a", "^b"]).is_some()
+    );
     for platform in Platform::ALL {
-        let d = Driver::cached_for_platform(platform);
-        assert_eq!(d.platform, platform);
+        assert_eq!(Driver::cached_for_platform(platform).platform, platform);
     }
 
-    // Exercise CommunityList::matches across 0, 1, and 2+ communities.
     let cl = hier_config_ir::CommunityList {
-        name: "CL_EXP".to_string(),
+        name: "CL_EXP".into(),
         expanded: true,
         entries: vec![hier_config_ir::CommunityListEntry {
             action: AclAction::Permit,
-            communities: vec!["65001:.*".to_string()],
+            communities: svec(&["65001:.*"]),
         }],
     };
     assert!(!cl.matches(&BTreeSet::new()));
-    assert!(cl.matches(&BTreeSet::from(["65001:100".to_string()])));
-    assert!(cl.matches(&BTreeSet::from([
-        "65001:100".to_string(),
-        "65002:200".to_string()
-    ])));
+    assert!(cl.matches(&BTreeSet::from(["65001:100".into()])));
+    assert!(cl.matches(&BTreeSet::from(["65001:100".into(), "65002:200".into()])));
 
-    // Exercise Dataplane::shares_routing_inputs / fork_with_snapshot active policy closure.
-    let base_cfg = r#"hostname r1
-ip prefix-list PL_ACTIVE seq 10 permit 10.0.0.0/24
-ip community-list standard CL_ACT permit 65001:1
-ip as-path access-list 10 permit ^65002_
-route-map RM_ACT permit 10
-  match ip address prefix-list PL_ACTIVE
-  match community CL_ACT
-  match as-path 10
-interface Loopback0
-  ip address 10.0.0.1 255.255.255.255
-router bgp 65001
-  bgp router-id 10.0.0.1
-  neighbor 10.0.0.2 remote-as 65002
-  neighbor 10.0.0.2 route-map RM_ACT in
-"#;
-    let build = |cfg: &str| {
-        let tree = Tree::from_str(Platform::CiscoIos, cfg).expect("parse");
-        let nd = lower_tree(&tree).expect("lower");
-        NetworkSnapshot::new().with_device("r1", nd)
-    };
-    let s0 = build(base_cfg);
-    let dp0 = Dataplane::from_snapshot(&s0);
-    let s_dormant = build(&format!("{base_cfg}route-map RM_DORMANT permit 10\n"));
+    let base_cfg = "hostname r1\nip prefix-list PL_ACTIVE seq 10 permit 10.0.0.0/24\n\
+ip community-list standard CL_ACT permit 65001:1\nip as-path access-list 10 permit ^65002_\n\
+route-map RM_ACT permit 10\n  match ip address prefix-list PL_ACTIVE\n  match community CL_ACT\n  match as-path 10\n\
+interface Loopback0\n  ip address 10.0.0.1 255.255.255.255\n\
+router bgp 65001\n  bgp router-id 10.0.0.1\n  neighbor 10.0.0.2 remote-as 65002\n  neighbor 10.0.0.2 route-map RM_ACT in\n";
+    let (s0, dp0) = dp_from_ios(&[("r1", base_cfg)]);
+    let _ = &s0;
+    let s_dormant =
+        snapshot_from_ios(&[("r1", &format!("{base_cfg}route-map RM_DORMANT permit 10\n"))]);
     assert!(dp0.shares_routing_inputs(&s_dormant));
     let _ = dp0.fork_with_snapshot(&s_dormant);
-    for delta in [
-        base_cfg.replace("10.0.0.0/24", "10.0.1.0/24"),
-        base_cfg.replace("65001:1", "65001:2"),
-        base_cfg.replace("^65002_", "^65003_"),
-        base_cfg.replace("route-map RM_ACT permit 10", "route-map RM_ACT deny 10"),
+    for (from, to) in [
+        ("10.0.0.0/24", "10.0.1.0/24"),
+        ("65001:1", "65001:2"),
+        ("^65002_", "^65003_"),
+        ("route-map RM_ACT permit 10", "route-map RM_ACT deny 10"),
     ] {
-        let sd = build(&delta);
-        assert!(!dp0.shares_routing_inputs(&sd));
+        assert!(
+            !dp0.shares_routing_inputs(&snapshot_from_ios(&[("r1", &base_cfg.replace(from, to))]))
+        );
     }
 
-    // Exercise LazySegmented AnswerTable push_row, sort_rows, truncate_rows, row_at, and JSON paths.
-    let mut bulk_model = NeutralConfig::new();
-    for i in 0..4_200u32 {
-        let mut sr = static_route_discard(
-            "default",
-            &format!("10.{}.{}.0/24", (i >> 8) & 0xff, i & 0xff),
-        );
-        sr.admin_distance = Some(1);
-        bulk_model.routing.static_routes.push(sr);
-    }
-    let (_, bulk_dp) = dp_from_models([("r_bulk", bulk_model)]);
+    let mk_discard_model = |count: u32, split_vrf: Option<u32>| {
+        let mut m = NeutralConfig::new();
+        for i in 0..count {
+            let vrf = if split_vrf.is_some_and(|s| i >= s) {
+                "VRF_B"
+            } else {
+                "default"
+            };
+            let mut sr =
+                static_route_discard(vrf, &format!("10.{}.{}.0/24", (i >> 8) & 0xff, i & 0xff));
+            sr.admin_distance = Some(if split_vrf.is_some() && i % 2 == 1 {
+                5
+            } else {
+                1
+            });
+            m.routing.static_routes.push(sr);
+        }
+        m
+    };
+    let (_, bulk_dp) = dp_from_models([("r_bulk", mk_discard_model(4_200, None))]);
     let lazy_tbl = RoutesQuestion::new().execute(&bulk_dp);
-    assert!(lazy_tbl.len() >= 4_200);
+    assert!(lazy_tbl.len() >= 4_200 && lazy_tbl.row_at(lazy_tbl.len()).is_none());
     for idx in [0, 1, 2] {
         assert!(lazy_tbl.row_at(idx).is_some());
     }
-    assert!(lazy_tbl.row_at(lazy_tbl.len()).is_none());
     let mut lazy_push = lazy_tbl.clone();
     lazy_push.push_row(lazy_tbl.row_at(0).expect("row0"));
     assert_eq!(lazy_push.len(), lazy_tbl.len() + 1);
-    let mut lazy_sort = lazy_tbl.clone();
+    let mut lazy_sort = lazy_tbl;
     lazy_sort.sort_rows();
     lazy_sort.truncate_rows(2);
-    assert_eq!(lazy_sort.len(), 2);
-    assert!(lazy_sort.to_json_value().is_ok());
+    assert!(lazy_sort.len() == 2 && lazy_sort.to_json_value().is_ok());
 
-    // Exercise Columnar & Row AnswerTable deserialization, serde, and helper methods.
-    let small_json = lazy_sort.to_json().expect("to_json");
-    let roundtrip: AnswerTable = serde_json::from_str(&small_json).expect("from_str");
-    assert_eq!(roundtrip.len(), 2);
-    assert!(!roundtrip.is_empty());
-    assert_eq!(roundtrip.rows().len(), 2);
-    let mut row_tbl = roundtrip.clone();
+    let mut row_tbl: AnswerTable =
+        serde_json::from_str(&lazy_sort.to_json().expect("json")).expect("from_str");
+    assert_eqs! { row_tbl.len() => 2, row_tbl.is_empty() => false, row_tbl.rows().len() => 2 }
     row_tbl.sort_rows();
     row_tbl.truncate_rows(1);
     assert_eq!(row_tbl.len(), 1);
 
-    // Exercise TableStorage::Columnar (257..4095 rows) via RoutesQuestion: sort, permute_in_place, truncate, push_row.
-    let mut med_model = NeutralConfig::new();
-    for i in 0..300u32 {
-        let vrf = if i < 150 { "default" } else { "VRF_B" };
-        let mut sr =
-            static_route_discard(vrf, &format!("10.{}.{}.0/24", (i >> 8) & 0xff, i & 0xff));
-        sr.admin_distance = Some(if i % 2 == 0 { 1 } else { 5 });
-        med_model.routing.static_routes.push(sr);
-    }
-    let (_, med_dp) = dp_from_models([("r_med", med_model)]);
+    let (_, med_dp) = dp_from_models([("r_med", mk_discard_model(300, Some(150)))]);
     let mut col_tbl = RoutesQuestion::new().execute(&med_dp);
-    assert_eq!(col_tbl.len(), 300);
-    assert!(col_tbl.row_at(0).is_some());
-    assert!(col_tbl.row_at(299).is_some());
-    assert!(col_tbl.row_at(300).is_none());
+    assert!(
+        col_tbl.len() == 300
+            && col_tbl.row_at(0).is_some()
+            && col_tbl.row_at(299).is_some()
+            && col_tbl.row_at(300).is_none()
+    );
     col_tbl.sort_rows();
     col_tbl.truncate_rows(200);
-    assert_eq!(col_tbl.len(), 200);
+    assert_eqs! { col_tbl.len() => 200, col_tbl.rows().len() => 200 }
     assert!(col_tbl.to_json().is_ok());
-    assert_eq!(col_tbl.rows().len(), 200);
 
-    // Exercise DifferentialRoutesQuestion packed prefix/protocol filter paths.
-    let diff_q = DifferentialRoutesQuestion::new()
-        .with_prefix("10.0.0.0/24".parse().expect("pfx"))
-        .with_protocols(vec![RouteProtocol::Static]);
-    let _ = diff_q.execute(&bulk_dp, &med_dp);
     let _ = DifferentialRoutesQuestion::new()
-        .with_nodes(vec!["r_med".to_string()])
-        .with_vrfs(vec!["default".to_string()])
+        .with_prefix(pfx("10.0.0.0/24"))
+        .with_protocols(vec![RouteProtocol::Static])
+        .execute(&bulk_dp, &med_dp);
+    let _ = DifferentialRoutesQuestion::new()
+        .with_nodes(svec(&["r_med"]))
+        .with_vrfs(svec(&["default"]))
         .execute(&med_dp, &dp0);
 
-    // Exercise custom-driver non-stock parse_into_tree and load_fast paths in hier_config_core.
-    let mut custom_drv = Driver::for_platform(Platform::CiscoIos);
+    let mut custom_drv = drv(Platform::CiscoIos);
     custom_drv
         .rules
         .per_line_sub
         .push(hier_config_core::PerLineSubRule {
-            search: "FOO_TOKEN".to_string(),
-            replace: "BAR_TOKEN".to_string(),
+            search: "FOO_TOKEN".into(),
+            replace: "BAR_TOKEN".into(),
         });
     custom_drv
         .rules
         .indent_adjust
         .push(hier_config_core::IndentAdjustRule {
-            start_expression: "^interface ".to_string(),
-            end_expression: "^!$".to_string(),
+            start_expression: "^interface ".into(),
+            end_expression: "^!$".into(),
         });
     let custom_tree = hier_config_core::parse_tree(
         custom_drv.clone(),
         "hostname FOO_TOKEN\ninterface Gi0/0\n description hi\n!\n",
     )
-    .expect("custom parse_tree");
-    assert!(
-        custom_tree
-            .dump_simple(false)
-            .iter()
-            .any(|l| l.contains("BAR_TOKEN"))
-    );
+    .expect("parse_tree");
     let custom_fast = parse_fast(
         custom_drv,
         &["hostname FOO_TOKEN", "interface Gi0/0", "  description hi"],
         false,
     )
-    .expect("custom parse_fast");
-    assert!(
-        custom_fast
-            .dump_simple(false)
-            .iter()
-            .any(|l| l.contains("BAR_TOKEN"))
-    );
+    .expect("parse_fast");
+    for tr in [&custom_tree, &custom_fast] {
+        assert!(
+            tr.dump_simple(false)
+                .iter()
+                .any(|l| l.contains("BAR_TOKEN"))
+        );
+    }
 
-    // Exercise Columnar encoding/decoding across mixed AnswerValue variants (Null, Bool, UInt, Int, List, Map).
     let mix_cols = vec![
-        AnswerColumn::new("flag", AnswerColumnType::Boolean),
-        AnswerColumn::new("score", AnswerColumnType::String),
-        AnswerColumn::new("tags", AnswerColumnType::List),
-        AnswerColumn::new("meta", AnswerColumnType::Object),
+        col("flag", AnswerColumnType::Boolean),
+        col("score", AnswerColumnType::String),
+        col("tags", AnswerColumnType::List),
+        col("meta", AnswerColumnType::Object),
     ];
     let mix_rows: Vec<AnswerRow> = (0..300i64)
         .map(|i| {
-            let mut obj = BTreeMap::new();
-            obj.insert("k".to_string(), AnswerValue::Int(i));
+            let obj = BTreeMap::from([("k".into(), AnswerValue::Int(i))]);
             let val = match i % 5 {
                 0 => AnswerValue::Null,
                 1 => AnswerValue::Bool(i % 2 == 0),
-                2 => AnswerValue::UInt(i as u64),
+                2 => AnswerValue::UInt(i.cast_unsigned()),
                 3 => AnswerValue::List(vec![AnswerValue::String(format!("t{i}"))]),
                 _ => AnswerValue::Map(obj.clone()),
             };
@@ -6234,15 +5385,12 @@ router bgp 65001
         .collect();
     let mut mix_tbl = AnswerTable::new("mix_col", mix_cols).with_rows(mix_rows);
     mix_tbl.sort_rows();
-    assert_eq!(mix_tbl.len(), 300);
-    assert!(mix_tbl.row_at(0).is_some());
-    assert!(mix_tbl.to_json().is_ok());
+    assert!(mix_tbl.len() == 300 && mix_tbl.row_at(0).is_some() && mix_tbl.to_json().is_ok());
 
-    // Exercise Columnar Constant + RLE + Dictionary permute_in_place & truncate_in_place via sort_rows.
     let enc_cols = vec![
-        AnswerColumn::new("key", AnswerColumnType::Integer),
-        AnswerColumn::new("const_col", AnswerColumnType::String),
-        AnswerColumn::new("rle_col", AnswerColumnType::String),
+        col("key", AnswerColumnType::Integer),
+        col("const_col", AnswerColumnType::String),
+        col("rle_col", AnswerColumnType::String),
     ];
     let enc_rows: Vec<AnswerRow> = (0..400i64)
         .map(|i| {
@@ -6258,20 +5406,17 @@ router bgp 65001
     let mut enc_tbl = AnswerTable::new("enc_col", enc_cols).with_rows(enc_rows);
     enc_tbl.sort_rows();
     enc_tbl.truncate_rows(250);
-    assert_eq!(enc_tbl.len(), 250);
-    assert_eq!(enc_tbl.rows().len(), 250);
+    assert_eq!((enc_tbl.len(), enc_tbl.rows().len()), (250, 250));
 
-    // Exercise FleetPolicyStore word-level 128-bit hashing across object/service/zone rules.
     let mut fps = hier_config_topology::FleetPolicyStore::new();
     let mut dev_fp = NeutralConfig::new();
     let mut ng = hier_config_ir::NetworkObjectGroup::new("CORP_NETS");
-    ng.prefixes.push("10.0.0.0/24".parse().expect("v4 prefix"));
-    ng.ipv6_prefixes
-        .push("2001:db8::/32".parse().expect("v6 prefix"));
+    ng.prefixes.push(v4_str("10.0.0.0/24"));
+    ng.ipv6_prefixes.push(v6_str("2001:db8::/32"));
     dev_fp
         .security_mut()
         .network_object_groups
-        .insert("CORP_NETS".to_string(), Arc::new(ng));
+        .insert("CORP_NETS", Arc::new(ng));
     let mut sg = hier_config_ir::ServiceObjectGroup::new("WEB_SVC");
     sg.entries.push(hier_config_ir::ServiceObjectEntry {
         protocol: IpProtocol::Tcp,
@@ -6283,13 +5428,13 @@ router bgp 65001
     dev_fp
         .security_mut()
         .service_object_groups
-        .insert("WEB_SVC".to_string(), Arc::new(sg));
+        .insert("WEB_SVC", Arc::new(sg));
     let mut devs = BTreeMap::from([
         (
-            "fw1".to_string(),
+            "fw1".into(),
             NeutralDeviceConfig::from_model(dev_fp.clone()),
         ),
-        ("fw2".to_string(), NeutralDeviceConfig::from_model(dev_fp)),
+        ("fw2".into(), NeutralDeviceConfig::from_model(dev_fp)),
     ]);
     fps.intern_devices_in_place(&mut devs);
     assert_eq!(devs.len(), 2);
@@ -6297,16 +5442,16 @@ router bgp 65001
 
 #[test]
 fn test_policy_path_resiliency_symmetry_api_invariants() {
+    use hier_config_ir::VlanSet;
     use hier_config_questions::{
         ControlPlaneSecurityKind, FindingSeverity, PolicyFlowTuple, PolicyHopAction,
         ResiliencyIssueKind, RouteLeakScenario, SiteSymmetryQuestion, extract_config_signature,
         jaccard_similarity,
     };
 
-    // PolicyFlowTuple & PolicyHopAction formatting invariants.
     let tcp_tuple = PolicyFlowTuple {
-        src_ip: IpAddr::V4(Ipv4Addr::new(10, 1, 0, 10)),
-        dst_ip: IpAddr::V4(Ipv4Addr::new(172, 16, 10, 50)),
+        src_ip: v4_ip(10, 1, 0, 10),
+        dst_ip: v4_ip(172, 16, 10, 50),
         ip_protocol: 6,
         src_port: 50000,
         dst_port: 443,
@@ -6327,23 +5472,25 @@ fn test_policy_path_resiliency_symmetry_api_invariants() {
         dst_port: 0,
         ..tcp_tuple
     };
-    assert_eq!(tcp_tuple.format_src(), "10.1.0.10:50000");
-    assert_eq!(tcp_tuple.format_dst(), "172.16.10.50:443");
-    assert_eq!(udp_tuple.format_src(), "10.1.0.10:50000");
-    assert_eq!(icmp_tuple.format_src(), "10.1.0.10");
-    assert_eq!(icmp_tuple.format_dst(), "172.16.10.50");
+    assert_eqs! {
+        tcp_tuple.format_src() => "10.1.0.10:50000",
+        tcp_tuple.format_dst() => "172.16.10.50:443",
+        udp_tuple.format_src() => "10.1.0.10:50000",
+        icmp_tuple.format_src() => "10.1.0.10",
+        icmp_tuple.format_dst() => "172.16.10.50",
+    }
     assert_non_empty_display([tcp_tuple, udp_tuple, icmp_tuple, other_tuple]);
     assert_display_eq_as_str!([
         PolicyHopAction::Permit,
         PolicyHopAction::SessionPermit,
         PolicyHopAction::Deny,
-        PolicyHopAction::Skipped,
+        PolicyHopAction::Skipped
     ]);
     assert_display_eq_as_str!([
         FindingSeverity::Critical,
         FindingSeverity::High,
         FindingSeverity::Medium,
-        FindingSeverity::Low,
+        FindingSeverity::Low
     ]);
     assert_display_eq_as_str!([
         ResiliencyIssueKind::SinglePointOfFailure,
@@ -6366,31 +5513,33 @@ fn test_policy_path_resiliency_symmetry_api_invariants() {
         RouteLeakScenario::DefaultRouteLeak,
         RouteLeakScenario::rfc1918_default(),
         RouteLeakScenario::MoreSpecificHijack {
-            prefix: "10.0.0.0/25".parse().expect("pfx"),
+            prefix: pfx("10.0.0.0/25"),
         },
         RouteLeakScenario::CustomPrefixes {
-            prefixes: vec!["203.0.113.0/24".parse().expect("pfx")],
+            prefixes: vec![pfx("203.0.113.0/24")],
         },
     ] {
-        assert!(!sc.prefixes().is_empty());
+        assert_ne!(sc.prefixes(), []);
     }
 
-    // SiteSymmetry helpers: jaccard_similarity + extract_config_signature + empty snapshot.
     let empty_map: BTreeMap<String, usize> = BTreeMap::new();
     assert!((jaccard_similarity(&empty_map, &empty_map) - 1.0).abs() < f64::EPSILON);
-    let m1 = BTreeMap::from([("a".to_string(), 2usize), ("b".to_string(), 1)]);
-    let m2 = BTreeMap::from([("a".to_string(), 1usize), ("c".to_string(), 1)]);
-    assert!(jaccard_similarity(&m1, &m2) > 0.0 && jaccard_similarity(&m1, &m2) < 1.0);
-    let sig = extract_config_signature(&NeutralConfig::new());
-    assert!(!sig.fingerprint_hex.is_empty());
+    let m1 = BTreeMap::from([("a".into(), 2usize), ("b".into(), 1)]);
+    let m2 = BTreeMap::from([("a".into(), 1usize), ("c".into(), 1)]);
+    let sim = jaccard_similarity(&m1, &m2);
+    assert!(sim > 0.0 && sim < 1.0);
+    assert_ne!(
+        extract_config_signature(&NeutralConfig::new()).fingerprint_hex,
+        ""
+    );
     let empty_report = SiteSymmetryQuestion::new().execute(&NetworkSnapshot::new());
-    assert_eq!(empty_report.total_sites, 0);
-    assert_eq!(empty_report.canonical_cohort_count(), 0);
+    assert_eqs! {
+        empty_report.total_sites => 0,
+        empty_report.canonical_cohort_count() => 0,
+        empty_report.to_answer_table().len() => 0,
+    }
     assert!(empty_report.site_cohort("none").is_none());
-    let empty_table = empty_report.to_answer_table();
-    assert_eq!(empty_table.len(), 0);
 
-    // Exercise extract_device_signature and PolicyPathQuestion on a minimal snapshot.
     let mut model = NeutralConfig::new();
     let mut iface = hier_config_ir::NeutralInterface::new("GigabitEthernet0/0");
     iface.protocols_mut().stp = Some(hier_config_ir::StpInterfaceConfig {
@@ -6400,24 +5549,26 @@ fn test_policy_path_resiliency_symmetry_api_invariants() {
         loop_guard: true,
         ..hier_config_ir::StpInterfaceConfig::default()
     });
-    model
-        .interfaces
-        .insert("GigabitEthernet0/0".to_string(), iface);
+    model.interfaces.insert("GigabitEthernet0/0".into(), iface);
     model
         .routing
         .ospfv3_processes
         .push(hier_config_ir::Ospfv3Process::new("1"));
-    let snap = NetworkSnapshot::new().with_device("edge01", NeutralDeviceConfig::from_model(model));
-    let dev_sig =
-        hier_config_questions::extract_device_signature(snap.device("edge01").expect("edge01"));
-    assert!(!dev_sig.features.is_empty());
-    let no_delim_report = SiteSymmetryQuestion::new()
-        .with_site_delimiter("")
-        .execute(&snap);
-    assert_eq!(no_delim_report.total_sites, 1);
-    let dp = Dataplane::from_snapshot(&snap);
+    let (snap, dp) = dp_from_models([("edge01", model)]);
+    assert!(
+        !hier_config_questions::extract_device_signature(snap.device("edge01").expect("edge01"))
+            .features
+            .is_empty()
+    );
+    assert_eq!(
+        SiteSymmetryQuestion::new()
+            .with_site_delimiter("")
+            .execute(&snap)
+            .total_sites,
+        1
+    );
     let empty_pp = hier_config_questions::PolicyPathQuestion::new(
-        StartLocation::node_vrf("edge01", "default"),
+        loc("edge01"),
         tcp_syn_flow(ip4("10.0.0.1"), ip4("10.0.0.2"), 12345, 443),
     )
     .with_max_hops(4)
@@ -6426,12 +5577,11 @@ fn test_policy_path_resiliency_symmetry_api_invariants() {
     .execute(&dp);
     assert!(!empty_pp.to_answer_table().is_empty());
 
-    // Exercise Tier 0 scale optimizations: provenance elision by default,
-    // ResidualConfig::empty_for_platform zero-rules driver, parallel initial RIB
-    // streaming + parallel BGP AtomicUsize work-stealing (>= 64 devices).
-    let ref_dev = NeutralDeviceConfig::from_model(NeutralConfig::new());
-    assert!(ref_dev.provenance.is_none());
-
+    assert!(
+        NeutralDeviceConfig::from_model(NeutralConfig::new())
+            .provenance
+            .is_none()
+    );
     let mut par_snap = NetworkSnapshot::new();
     for idx in 0u8..68 {
         let mut m = NeutralConfig::new();
@@ -6442,18 +5592,15 @@ fn test_policy_path_resiliency_symmetry_api_invariants() {
             "GigabitEthernet0/0",
             &format!("10.201.0.{}/24", idx + 1),
         );
-        let mut bgp = hier_config_ir::BgpProcess::new(65000 + u32::from(idx));
-        bgp.networks.push(ip_pfx(&lo_cidr));
+        let mut bgp =
+            hier_config_ir::BgpProcess::new(65000 + u32::from(idx)).with_network(pfx(&lo_cidr));
         let peers: Vec<(u8, u32)> = if idx > 0 {
             vec![(1, 65000)]
         } else {
             (1u8..68).map(|p| (p + 1, 65000 + u32::from(p))).collect()
         };
         for (oct, ras) in peers {
-            let mut nbr =
-                hier_config_ir::BgpNeighbor::new(IpAddr::V4(Ipv4Addr::new(10, 201, 0, oct)));
-            nbr.remote_as = Some(ras);
-            bgp.neighbors.insert(nbr.peer_ip, nbr);
+            bgp = bgp.with_neighbor(bgp_neighbor(&format!("10.201.0.{oct}"), ras));
         }
         m.routing.bgp_processes.push(bgp);
         par_snap = par_snap.with_device(
@@ -6464,41 +5611,47 @@ fn test_policy_path_resiliency_symmetry_api_invariants() {
             ),
         );
     }
-    let par_dp = Dataplane::from_snapshot_lazy(&par_snap);
-    assert!(par_dp.ribs().contains_key("par-r0"));
+    assert!(
+        Dataplane::from_snapshot_lazy(&par_snap)
+            .ribs()
+            .contains_key("par-r0")
+    );
 
-    // Exercise Tier A wins: VlanSet inline/bitmap/serde/remove/clear + RoutePolicy::is_prefix_independent.
-    let mut vs = hier_config_ir::VlanSet::new();
+    let mut vs = VlanSet::new();
     assert!(vs.is_empty());
     for vid in [10u16, 20, 30, 40, 50] {
         assert!(vs.insert(vid));
     }
-    assert!(!vs.insert(50));
-    assert!(!vs.insert(5000));
-    assert!(!vs.contains(&5000));
-    assert!(vs.contains(&30));
-    assert_eq!(vs.len(), 5);
-    assert_eq!(vs, BTreeSet::from([10, 20, 30, 40, 50]));
-    assert_eq!(BTreeSet::from([10, 20, 30, 40, 50]), vs);
+    assert!(
+        !vs.insert(50)
+            && !vs.insert(5000)
+            && !vs.contains(&5000)
+            && vs.contains(&30)
+            && vs.len() == 5
+    );
+    let expected_bt = BTreeSet::from([10, 20, 30, 40, 50]);
+    assert_eqs! { vs => expected_bt, expected_bt => vs }
     let vs_json = serde_json::to_string(&vs).expect("vlan set json");
-    let vs_back: hier_config_ir::VlanSet = serde_json::from_str(&vs_json).expect("vlan set deser");
-    assert_eq!(vs_back, vs);
-    let mut hasher = DefaultHasher::new();
-    Hash::hash(&vs, &mut hasher);
-    assert!(vs.remove(&30));
-    assert!(!vs.remove(&30));
-    assert!(!vs.remove(&5000));
-    let mut small = hier_config_ir::VlanSet::from([2u16, 1]);
-    assert!(small.remove(&1));
-    assert!(!small.remove(&99));
+    assert_eq!(
+        serde_json::from_str::<VlanSet>(&vs_json).expect("deser"),
+        vs
+    );
+    Hash::hash(&vs, &mut DefaultHasher::new());
+    assert!(vs.remove(&30) && !vs.remove(&30) && !vs.remove(&5000));
+    let mut small = VlanSet::from([2u16, 1]);
+    assert!(small.remove(&1) && !small.remove(&99));
     let _ = format!("{small:?} {:?}", small.iter());
-    let from_bt = hier_config_ir::VlanSet::from(BTreeSet::from([7u16, 8]));
-    assert_eq!(from_bt.into_iter().collect::<Vec<_>>(), vec![7, 8]);
+    assert_eq!(
+        VlanSet::from(BTreeSet::from([7u16, 8]))
+            .into_iter()
+            .collect::<Vec<_>>(),
+        vec![7, 8]
+    );
     vs.clear();
     assert!(vs.is_empty());
 
     let mut indep_pol = hier_config_ir::RoutePolicy {
-        name: "SET_LP".to_string(),
+        name: "SET_LP".into(),
         statements: vec![hier_config_ir::RoutePolicyStatement::new(
             RoutePolicyAction::Permit,
         )],
@@ -6506,21 +5659,26 @@ fn test_policy_path_resiliency_symmetry_api_invariants() {
     assert!(indep_pol.is_prefix_independent());
     indep_pol.statements[0]
         .match_prefix_lists
-        .push("PL1".to_string());
+        .push("PL1".into());
     assert!(!indep_pol.is_prefix_independent());
 }
 
 #[test]
 fn test_neutral_v2_merge_diff_builders_and_cohesion_invariants() {
     use hier_config_ir::{
-        AclAction, AclEntry, AclLine, BgpIpv6Neighbor, BgpNeighbor, BgpProcess, DEFAULT_VRF,
-        DeviceRole, EigrpProcess, FhrpProtocol, FirstHopRedundancyGroup, InterfaceConfig,
-        InterfaceServicesConfig, IpPrefix, IpProtocol, Ipv4Prefix, Ipv6AclLine, Ipv6Prefix,
-        IsisProcess, MulticastConfig, NeutralConfig, NeutralVlan, NeutralVrf, OspfProcess,
-        Ospfv3Process, PimMode, RipProcess, SecretValue, StaticRoute, StaticRouteNextHop,
-        SwitchportMode, VrfMulticastConfig,
+        AclEntry, AclLine, BgpIpv6Neighbor, BgpNeighbor, BgpProcess, DEFAULT_VRF, DeviceRole,
+        EigrpProcess, FhrpProtocol, FirstHopRedundancyGroup, InterfaceConfig,
+        InterfaceServicesConfig, Ipv6AclLine, IsisProcess, MulticastConfig, NeutralVlan,
+        NeutralVrf, OspfProcess, Ospfv3Process, PimMode, RipProcess, StaticRoute,
+        StaticRouteNextHop, SwitchportMode, VrfMulticastConfig,
     };
-    use std::net::{IpAddr, Ipv4Addr};
+
+    let push_igps = |cfg: &mut NeutralConfig| {
+        cfg.routing.ospfv3_processes.push(Ospfv3Process::new("1"));
+        cfg.routing.isis_processes.push(IsisProcess::new("CORE"));
+        cfg.routing.eigrp_processes.push(EigrpProcess::new(100));
+        cfg.routing.rip_processes.push(RipProcess::new());
+    };
 
     let mut base_eth = InterfaceConfig::new("Ethernet1")
         .with_description("base")
@@ -6529,26 +5687,29 @@ fn test_neutral_v2_merge_diff_builders_and_cohesion_invariants() {
         .with_bandwidth_kbps(10_000_000)
         .with_bundle_id("Port-Channel1")
         .with_vrf("CORP")
-        .with_ipv4_address("10.1.0.1/31".parse().expect("v4"))
-        .with_ipv6_address("2001:db8::1/64".parse().expect("v6"))
+        .with_ipv4_address(v4_str("10.1.0.1/31"))
+        .with_ipv6_address(v6_str("2001:db8::1/64"))
         .with_switchport_mode(SwitchportMode::Trunk)
         .with_access_vlan(10)
         .with_native_vlan(1)
         .with_ingress_ipv4_acl("IN_V4")
         .with_egress_ipv4_acl("OUT_V4");
-    base_eth
-        .protocols_mut()
-        .fhrp_groups
-        .push(FirstHopRedundancyGroup {
-            protocol: FhrpProtocol::ActiveGateway,
-            group_id: 0,
-            virtual_ip: IpAddr::V4(Ipv4Addr::new(192, 0, 2, 254)),
-            priority: 100,
-            preempt: false,
-            virtual_mac: Some("00:00:5e:00:53:01".to_string()),
-            auth: Some(SecretValue::new("secret-key")),
-        });
-    base_eth.services_mut().speed = Some("10000".to_string());
+    let fhrp = |priority, preempt, mac: Option<&str>, auth: Option<&str>| FirstHopRedundancyGroup {
+        protocol: FhrpProtocol::ActiveGateway,
+        group_id: 0,
+        virtual_ip: v4_ip(192, 0, 2, 254),
+        priority,
+        preempt,
+        virtual_mac: mac.map(Into::into),
+        auth: auth.map(SecretValue::new),
+    };
+    base_eth.protocols_mut().fhrp_groups.push(fhrp(
+        100,
+        false,
+        Some("00:00:5e:00:53:01"),
+        Some("secret-key"),
+    ));
+    base_eth.services_mut().speed = Some("10000".into());
     base_eth.services_mut().loop_protect = true;
 
     let mut base = NeutralConfig::new()
@@ -6567,31 +5728,28 @@ fn test_neutral_v2_merge_diff_builders_and_cohesion_invariants() {
         .with_bgp_process(
             BgpProcess::new(65001)
                 .with_vrf("CORP")
-                .with_router_id(Ipv4Addr::new(10, 0, 0, 1))
-                .with_neighbor(BgpNeighbor::new(IpAddr::V4(Ipv4Addr::new(10, 1, 0, 0))))
-                .with_network(IpPrefix::V4("10.10.0.0/24".parse().expect("v4")))
+                .with_router_id(ip4("10.0.0.1"))
+                .with_neighbor(BgpNeighbor::new(v4_ip(10, 1, 0, 0)))
+                .with_network(pfx("10.10.0.0/24"))
                 .with_maximum_paths(4),
         )
         .with_ospf_process(OspfProcess::new("1"))
         .with_static_route(StaticRoute::new(
-            IpPrefix::V4("192.0.2.0/24".parse().expect("v4")),
+            pfx("192.0.2.0/24"),
             StaticRouteNextHop::Ip {
-                address: IpAddr::V4(Ipv4Addr::new(10, 1, 0, 0)),
+                address: v4_ip(10, 1, 0, 0),
             },
         ))
         .with_vlan(NeutralVlan {
             id: 100,
-            name: Some("OLD".to_string()),
+            name: Some("OLD".into()),
             active: Some(false),
             extensions: None,
         });
-    base.routing.ospfv3_processes.push(Ospfv3Process::new("1"));
-    base.routing.isis_processes.push(IsisProcess::new("CORE"));
-    base.routing.eigrp_processes.push(EigrpProcess::new(100));
-    base.routing.rip_processes.push(RipProcess::new());
+    push_igps(&mut base);
     let mut base_mc = MulticastConfig::default();
     base_mc.vrfs.insert(
-        DEFAULT_VRF.to_string(),
+        DEFAULT_VRF.into(),
         VrfMulticastConfig {
             enabled: true,
             ..VrfMulticastConfig::default()
@@ -6604,15 +5762,7 @@ fn test_neutral_v2_merge_diff_builders_and_cohesion_invariants() {
     ov_eth
         .protocols_mut()
         .fhrp_groups
-        .push(FirstHopRedundancyGroup {
-            protocol: FhrpProtocol::ActiveGateway,
-            group_id: 0,
-            virtual_ip: IpAddr::V4(Ipv4Addr::new(192, 0, 2, 254)),
-            priority: 120,
-            preempt: true,
-            virtual_mac: None,
-            auth: None,
-        });
+        .push(fhrp(120, true, None, None));
     ov_eth.services = Some(Box::new(InterfaceServicesConfig {
         voice_vlan: Some(200),
         poe_enabled: Some(true),
@@ -6620,13 +5770,13 @@ fn test_neutral_v2_merge_diff_builders_and_cohesion_invariants() {
         ipv6_redirects: Some(false),
         sflow_enabled: Some(true),
         cdp_enabled: Some(true),
-        udld_mode: Some("aggressive".to_string()),
-        service_policy_in: Some("QOS_IN".to_string()),
-        service_policy_out: Some("QOS_OUT".to_string()),
-        qos_trust: Some("dscp".to_string()),
-        loop_protect_vlans: Some("10-20".to_string()),
-        switchport_description: Some("sw".to_string()),
-        lacp_fallback_mode: Some("individual".to_string()),
+        udld_mode: Some("aggressive".into()),
+        service_policy_in: Some("QOS_IN".into()),
+        service_policy_out: Some("QOS_OUT".into()),
+        qos_trust: Some("dscp".into()),
+        loop_protect_vlans: Some("10-20".into()),
+        switchport_description: Some("sw".into()),
+        lacp_fallback_mode: Some("individual".into()),
         lacp_fallback_timeout: Some(90),
         ..InterfaceServicesConfig::default()
     }));
@@ -6636,105 +5786,93 @@ fn test_neutral_v2_merge_diff_builders_and_cohesion_invariants() {
         .with_bgp_process(
             BgpProcess::new(65001)
                 .with_vrf("CORP")
-                .with_neighbor(BgpNeighbor::new(IpAddr::V4(Ipv4Addr::new(10, 1, 0, 2)))),
+                .with_neighbor(BgpNeighbor::new(v4_ip(10, 1, 0, 2))),
         )
         .with_ospf_process(OspfProcess::new("1"))
         .with_vlan(NeutralVlan {
             id: 100,
-            name: Some("NEW".to_string()),
+            name: Some("NEW".into()),
             active: None,
             extensions: None,
         });
-    overlay
-        .routing
-        .ospfv3_processes
-        .push(Ospfv3Process::new("1"));
-    overlay
-        .routing
-        .isis_processes
-        .push(IsisProcess::new("CORE"));
-    overlay.routing.eigrp_processes.push(EigrpProcess::new(100));
-    overlay.routing.rip_processes.push(RipProcess::new());
+    push_igps(&mut overlay);
     let mut ov_mc = MulticastConfig::default();
     ov_mc.vrfs.insert(
-        DEFAULT_VRF.to_string(),
+        DEFAULT_VRF.into(),
         VrfMulticastConfig {
             ssm_enabled: true,
             ..VrfMulticastConfig::default()
         },
     );
     ov_mc.interface_mut("Ethernet1").igmp_enabled = true;
-    ov_mc.interface_mut("Ethernet1").pim_local_interface = Some("Loopback0".to_string());
+    ov_mc.interface_mut("Ethernet1").pim_local_interface = Some("Loopback0".into());
     overlay.routing.multicast = Some(Box::new(ov_mc));
 
     let merged = base.merge(&overlay);
     assert!(!merged.interfaces["Ethernet1"].is_enabled());
-    assert_eq!(merged.routing.bgp_processes.len(), 1);
-    assert_eq!(merged.routing.ospf_processes.len(), 1);
-    assert_eq!(merged.routing.ospfv3_processes.len(), 1);
-    assert_eq!(merged.routing.isis_processes.len(), 1);
-    assert_eq!(merged.routing.eigrp_processes.len(), 1);
-    assert_eq!(merged.routing.rip_processes.len(), 1);
-
-    let diff = base.semantic_diff(&merged);
-    assert!(!diff.is_empty());
-    assert!(base.semantic_diff(&base).is_empty());
-
-    let mut v4: AclEntry<Ipv4Prefix> = AclLine::new(AclAction::Permit);
-    v4.protocol = IpProtocol::Tcp;
-    let mut v6: AclEntry<Ipv6Prefix> = Ipv6AclLine::new(AclAction::Permit);
-    v6.protocol = IpProtocol::Tcp;
-    assert_eq!(v4.action, v6.action);
-
-    let mut v6_peer = BgpNeighbor::new("2001:db8::1".parse().expect("ip"));
-    v6_peer.route_reflector_client = true;
-    v6_peer.send_community = true;
-    let converted = BgpIpv6Neighbor::from_bgp_neighbor(&v6_peer).expect("ipv6 peer");
-    assert!(converted.route_reflector_client);
-
-    // Dataplane incremental seed + minesweeper per-statement TermFlow + cross-vendor translate.
-    let mut r1 = NeutralConfig::new().with_hostname("r1");
-    r1.interfaces.insert(
-        "Ethernet1".to_string(),
-        InterfaceConfig::new("Ethernet1").with_ipv4_address("10.0.12.1/30".parse().expect("pfx")),
+    let r = &merged.routing;
+    assert_eq!(
+        [
+            r.bgp_processes.len(),
+            r.ospf_processes.len(),
+            r.ospfv3_processes.len(),
+            r.isis_processes.len(),
+            r.eigrp_processes.len(),
+            r.rip_processes.len(),
+        ],
+        [1; 6]
     );
-    let mut r2 = NeutralConfig::new().with_hostname("r2");
-    r2.interfaces.insert(
-        "Ethernet1".to_string(),
-        InterfaceConfig::new("Ethernet1").with_ipv4_address("10.0.12.2/30".parse().expect("pfx")),
+    assert!(!base.semantic_diff(&merged).is_empty() && base.semantic_diff(&base).is_empty());
+
+    let mut v4_e: AclEntry<Ipv4Prefix> = AclLine::new(AclAction::Permit);
+    v4_e.protocol = IpProtocol::Tcp;
+    let mut v6_e: AclEntry<Ipv6Prefix> = Ipv6AclLine::new(AclAction::Permit);
+    v6_e.protocol = IpProtocol::Tcp;
+    assert_eq!(v4_e.action, v6_e.action);
+
+    let mut v6_peer = BgpNeighbor::new(ip("2001:db8::1"));
+    (v6_peer.route_reflector_client, v6_peer.send_community) = (true, true);
+    assert!(
+        BgpIpv6Neighbor::from_bgp_neighbor(&v6_peer)
+            .expect("ipv6 peer")
+            .route_reflector_client
     );
-    let snap1 = NetworkSnapshot::new()
-        .with_device("r1", NeutralDeviceConfig::from_model(r1.clone()))
-        .with_device("r2", NeutralDeviceConfig::from_model(r2));
+
+    let mut r1 = named_config("r1");
+    add_v4(&mut r1, "Ethernet1", "10.0.12.1/30");
+    let mut r2 = named_config("r2");
+    add_v4(&mut r2, "Ethernet1", "10.0.12.2/30");
+    let snap1 = snap_from_models([("r1", r1.clone()), ("r2", r2)]);
     let mut r1_mod = r1;
-    r1_mod.interfaces.insert(
-        "Loopback0".to_string(),
-        InterfaceConfig::new("Loopback0").with_ipv4_address("10.255.0.1/32".parse().expect("pfx")),
-    );
+    add_v4(&mut r1_mod, "Loopback0", "10.255.0.1/32");
     let snap2 = snap1.with_device("r1", NeutralDeviceConfig::from_model(r1_mod));
-    let dp2 = Dataplane::from_snapshot_with_seed(&snap2, 42);
-    assert!(dp2.report().converged);
+    assert!(
+        Dataplane::from_snapshot_with_seed(&snap2, 42)
+            .report()
+            .converged
+    );
 
-    let mut pol_cfg = NeutralConfig::new().with_hostname("pol1");
+    let mut pol_cfg = named_config("pol1");
     let mut stmt = hier_config_ir::RoutePolicyStatement::new(RoutePolicyAction::Permit);
-    stmt.set_local_preference = Some(250);
-    stmt.set_metric = Some(50);
-    stmt.add_communities.push("65001:100".to_string());
+    (stmt.set_local_preference, stmt.set_metric) = (Some(250), Some(50));
+    stmt.add_communities.push("65001:100".into());
     pol_cfg.policy_mut().route_policies.insert(
-        "P1".to_string(),
+        "P1".into(),
         hier_config_ir::RoutePolicy {
-            name: "P1".to_string(),
+            name: "P1".into(),
             statements: vec![stmt],
         },
     );
-    let ms = hier_config_dataplane::minesweeper::search_route_policy(
-        &pol_cfg,
-        "P1",
-        &BgpRouteConstraints::default(),
-        RoutePolicyAction::Permit,
-        None,
+    assert!(
+        hier_config_dataplane::minesweeper::search_route_policy(
+            &pol_cfg,
+            "P1",
+            &BgpRouteConstraints::default(),
+            RoutePolicyAction::Permit,
+            None
+        )
+        .is_some()
     );
-    assert!(ms.is_some());
 
     let eos_dev = hier_config_codecs::device_from_text(
         Platform::AristaEos,
@@ -6748,9 +5886,13 @@ fn test_neutral_v2_merge_diff_builders_and_cohesion_invariants() {
         RenderMode::AuditDropResidual,
     )
     .expect("translate");
-    assert!(!tr.rendered.lines(tr.rendered.root, false).is_empty());
+    assert_ne!(tr.rendered.lines(tr.rendered.root, false).len(), 0);
 
     let xml = r#"<config><devices><entry name="localhost.localdomain"><device-group><entry name="DG1"><pre-rulebase><security><rules><entry name="AllowWeb"><from><member>trust</member></from><to><member>untrust</member></to><source><member>any</member></source><destination><member>any</member></destination><service><member>any</member></service><action>allow</action></entry></rules></security></pre-rulebase></entry></device-group></entry></devices></config>"#;
-    let pan = hier_config_codecs::firewall_manager::parse_panorama_export_xml(xml).expect("pan");
-    assert!(!pan.device_groups.is_empty());
+    assert!(
+        !hier_config_codecs::firewall_manager::parse_panorama_export_xml(xml)
+            .expect("pan")
+            .device_groups
+            .is_empty()
+    );
 }

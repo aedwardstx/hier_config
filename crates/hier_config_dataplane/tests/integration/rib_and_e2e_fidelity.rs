@@ -20,6 +20,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::sync::Arc;
 
 use hier_config_dataplane::{
     BddArena, CONNECTED_ADMIN_DISTANCE, DEFAULT_STATIC_ADMIN_DISTANCE, Dataplane,
@@ -29,16 +30,16 @@ use hier_config_dataplane::{
 };
 use hier_config_ir::{
     AclAction, BgpOrigin, BgpProcess, DEFAULT_VRF, IpPrefix, NeutralConfig, NeutralDeviceConfig,
-    OspfNetwork, OspfProcess, Ospfv3InterfaceConfig, Ospfv3Process, RoutePolicyAction,
-    RoutePolicyStatement, StaticRoute, StaticRouteNextHop,
+    Ospfv3InterfaceConfig, Ospfv3Process, RoutePolicyAction, StaticRoute, StaticRouteNextHop,
 };
 use hier_config_topology::{HostEndpoint, NetworkSnapshot};
 
 use crate::common::{
-    assert_trace_disp, bdd_dst_v4, bgp_route, empty_acl_line, hs_v6, icmp_flow_v4 as icmp_v4_flow,
-    insert_acl, insert_policy, insert_prefix_list, insert_vrf, ip_pfx, ip4, make_bgp_neighbor_comm,
-    make_iface_dual as make_iface, pl_entry, rib_routes, rib_routes_vrf, static_route, tcp_flow_ip,
-    trace_default, trace_vrf, v4_addr, v4_pfx as v4, v4a, v6_addr, v6_pfx as v6,
+    add_pl, assert_rib_proto_ad, assert_trace_disp, assert_traces_disp, attach_acl, bdd_dst_v4,
+    bgp_route, empty_acl_line, hop_nodes, hs_v6, icmp_flow_v4 as icmp_v4_flow, insert_policy,
+    insert_vrf, ip_pfx, ip4, make_bgp_neighbor_comm, make_iface_dual as make_iface, make_ospf,
+    rib_routes, rib_routes_vrf, rp_stmt, static_route, sym_reach, tcp_flow_ip, trace_default,
+    trace_vrf, v4_addr, v4_pfx as v4, v4a, v6_addr, v6_pfx as v6,
 };
 
 fn add_if(
@@ -60,6 +61,14 @@ fn add_if(
         iface.l3_mut().vrf = Some(v.to_string());
     }
     cfg.interfaces.insert(name.to_string(), iface);
+}
+
+fn add_if4(cfg: &mut NeutralConfig, name: &str, cidr: &str) {
+    add_if(cfg, name, cidr, None, None, None);
+}
+
+fn add_dual(cfg: &mut NeutralConfig, name: &str, c4: &str, c6: &str, o3: Option<(u32, bool)>) {
+    add_if(cfg, name, c4, Some(c6), o3, None);
 }
 
 fn set_iface_enabled(snap: &mut NetworkSnapshot, node: &str, iface: &str, enabled: bool) {
@@ -113,99 +122,60 @@ fn build_spine(spine_idx: u8) -> NeutralDeviceConfig {
     cfg.system.hostname = Some(format!("spine{spine_idx}"));
 
     let lo_v4 = format!("10.0.0.{spine_idx}/32");
-    let v6_lo = format!("2001:db8:0::{spine_idx}/128");
+    let lo_v6 = format!("2001:db8:0::{spine_idx}/128");
+    add_dual(&mut cfg, "Loopback0", &lo_v4, &lo_v6, Some((1, true)));
     let e10_v4 = format!("10.0.100.{spine_idx}/30");
     let e10_v6 = format!("2001:db8:100::{spine_idx}/64");
-    add_if(
-        &mut cfg,
-        "Loopback0",
-        &lo_v4,
-        Some(&v6_lo),
-        Some((1, true)),
-        None,
-    );
-    add_if(
-        &mut cfg,
-        "Ethernet10",
-        &e10_v4,
-        Some(&e10_v6),
-        Some((10, false)),
-        None,
-    );
+    add_dual(&mut cfg, "Ethernet10", &e10_v4, &e10_v6, Some((10, false)));
     for leaf in 1u8..=6 {
-        let (n, c4, c6) = (
-            format!("Ethernet{leaf}"),
-            format!("10.{spine_idx}.{leaf}.2/30"),
-            format!("2001:db8:{spine_idx}0:{leaf}::2/64"),
-        );
-        add_if(&mut cfg, &n, &c4, Some(&c6), Some((10, false)), None);
+        let ifn = format!("Ethernet{leaf}");
+        let c4 = format!("10.{spine_idx}.{leaf}.2/30");
+        let c6 = format!("2001:db8:{spine_idx}0:{leaf}::2/64");
+        add_dual(&mut cfg, &ifn, &c4, &c6, Some((10, false)));
     }
-    add_if(
-        &mut cfg,
-        "Ethernet20",
-        &format!("10.3.{spine_idx}.1/30"),
-        Some(&format!("2001:db8:30:{spine_idx}::1/64")),
-        None,
-        None,
-    );
+    let e20_v4 = format!("10.3.{spine_idx}.1/30");
+    let e20_v6 = format!("2001:db8:30:{spine_idx}::1/64");
+    add_dual(&mut cfg, "Ethernet20", &e20_v4, &e20_v6, None);
 
+    let mut ospf_nets = vec![("10.0.100.0/30", 0)];
     if spine_idx == 1 {
         for (ifn, cidr) in [
             ("Loopback1", "192.0.2.1/32"),
             ("Loopback2", "192.0.2.129/25"),
             ("Loopback3", "198.51.100.129/32"),
         ] {
-            add_if(&mut cfg, ifn, cidr, None, None, None);
+            add_if4(&mut cfg, ifn, cidr);
         }
-    }
-
-    let mut ospf = OspfProcess::new("1");
-    ospf.router_id = Some(v4a(10, 0, 0, spine_idx));
-    ospf.networks.push(OspfNetwork {
-        prefix: v4("10.0.100.0/30"),
-        area: 0,
-    });
-    if spine_idx == 1 {
-        for pfx in ["10.1.1.0/30", "192.0.2.1/32", "198.51.100.129/32"] {
-            ospf.networks.push(OspfNetwork {
-                prefix: v4(pfx),
-                area: 0,
-            });
-        }
-    }
-    cfg.routing.ospf_processes.push(ospf);
-
-    let mut ospfv3 = Ospfv3Process::new("1");
-    ospfv3.router_id = Some(v4a(10, 0, 0, spine_idx));
-    cfg.routing.ospfv3_processes.push(ospfv3);
-
-    if spine_idx == 1 {
-        insert_prefix_list(
-            &mut cfg,
-            "PL_WAN_PREF",
-            vec![pl_entry(10, "198.51.100.0/24", None)],
-        );
+        ospf_nets.extend([
+            ("10.1.1.0/30", 0),
+            ("192.0.2.1/32", 0),
+            ("198.51.100.129/32", 0),
+        ]);
+        add_pl(&mut cfg, "PL_WAN_PREF", "198.51.100.0/24", None);
         insert_policy(
             &mut cfg,
             "FROM_WAN1",
             vec![
-                RoutePolicyStatement {
-                    sequence: Some(10),
-                    match_prefix_lists: vec!["PL_WAN_PREF".to_string()],
-                    set_local_preference: Some(250),
-                    set_tag: Some(77),
-                    ..RoutePolicyStatement::new(RoutePolicyAction::Permit)
-                },
-                RoutePolicyStatement {
-                    sequence: Some(20),
-                    ..RoutePolicyStatement::new(RoutePolicyAction::Permit)
-                },
+                rp_stmt(RoutePolicyAction::Permit, |s| {
+                    s.sequence = Some(10);
+                    s.match_prefix_lists = vec!["PL_WAN_PREF".into()];
+                    s.set_local_preference = Some(250);
+                    s.set_tag = Some(77);
+                }),
+                rp_stmt(RoutePolicyAction::Permit, |s| s.sequence = Some(20)),
             ],
         );
     }
+    let rid = v4a(10, 0, 0, spine_idx);
+    cfg.routing
+        .ospf_processes
+        .push(make_ospf(rid, &[], &ospf_nets));
+    let mut ospfv3 = Ospfv3Process::new("1");
+    ospfv3.router_id = Some(rid);
+    cfg.routing.ospfv3_processes.push(ospfv3);
 
     let mut bgp = BgpProcess::new(65_000);
-    bgp.router_id = Some(v4a(10, 0, 0, spine_idx));
+    bgp.router_id = Some(rid);
     bgp.maximum_paths = Some(2);
     bgp.networks.push(ip_pfx(&lo_v4));
     if spine_idx == 1 {
@@ -241,55 +211,37 @@ fn build_leaf(leaf_idx: u8) -> NeutralDeviceConfig {
     insert_vrf(&mut cfg, TENANT_VRF);
 
     let lo_v4 = format!("10.0.1.{leaf_idx}/32");
-    let v6_lo = format!("2001:db8:1::{leaf_idx}/128");
-    add_if(
-        &mut cfg,
-        "Loopback0",
-        &lo_v4,
-        Some(&v6_lo),
-        Some((1, true)),
-        None,
-    );
+    let lo_v6 = format!("2001:db8:1::{leaf_idx}/128");
+    add_dual(&mut cfg, "Loopback0", &lo_v4, &lo_v6, Some((1, true)));
     for s in 1u8..=2 {
-        add_if(
-            &mut cfg,
-            &format!("Ethernet{s}"),
-            &format!("10.{s}.{leaf_idx}.1/30"),
-            Some(&format!("2001:db8:{s}0:{leaf_idx}::1/64")),
-            Some((10, false)),
-            None,
-        );
+        let ifn = format!("Ethernet{s}");
+        let c4 = format!("10.{s}.{leaf_idx}.1/30");
+        let c6 = format!("2001:db8:{s}0:{leaf_idx}::1/64");
+        add_dual(&mut cfg, &ifn, &c4, &c6, Some((10, false)));
     }
-    add_if(
-        &mut cfg,
-        "Ethernet3",
-        &format!("10.10.{leaf_idx}.1/24"),
-        Some(&format!("2001:db8:100:{leaf_idx}::1/64")),
-        Some((5, true)),
-        None,
-    );
+    let e3_v4 = format!("10.10.{leaf_idx}.1/24");
+    let e3_v6 = format!("2001:db8:100:{leaf_idx}::1/64");
+    add_dual(&mut cfg, "Ethernet3", &e3_v4, &e3_v6, Some((5, true)));
+    let e4_v4 = format!("10.20.{leaf_idx}.1/24");
+    let e4_v6 = format!("2001:db8:200:{leaf_idx}::1/64");
     add_if(
         &mut cfg,
         "Ethernet4",
-        &format!("10.20.{leaf_idx}.1/24"),
-        Some(&format!("2001:db8:200:{leaf_idx}::1/64")),
+        &e4_v4,
+        Some(&e4_v6),
         None,
         Some(TENANT_VRF),
     );
 
+    let rid = v4a(10, 0, 1, leaf_idx);
     let mut ospfv3 = Ospfv3Process::new("1");
-    ospfv3.router_id = Some(v4a(10, 0, 1, leaf_idx));
+    ospfv3.router_id = Some(rid);
     cfg.routing.ospfv3_processes.push(ospfv3);
 
     if leaf_idx == 1 {
-        let mut ospf = OspfProcess::new("1");
-        ospf.router_id = Some(v4a(10, 0, 1, 1));
-        ospf.networks.push(OspfNetwork {
-            prefix: v4("10.1.1.0/30"),
-            area: 0,
-        });
-        cfg.routing.ospf_processes.push(ospf);
-
+        cfg.routing
+            .ospf_processes
+            .push(make_ospf(v4a(10, 0, 1, 1), &[], &[("10.1.1.0/30", 0)]));
         let disc = StaticRouteNextHop::Discard;
         let nh = |a, b, c, d| StaticRouteNextHop::Ip {
             address: ip4(a, b, c, d),
@@ -308,10 +260,10 @@ fn build_leaf(leaf_idx: u8) -> NeutralDeviceConfig {
     }
 
     let mut bgp = BgpProcess::new(65_100 + u32::from(leaf_idx));
-    bgp.router_id = Some(v4a(10, 0, 1, leaf_idx));
+    bgp.router_id = Some(rid);
     bgp.maximum_paths = Some(2);
-    bgp.networks.push(ip_pfx(&lo_v4));
-    bgp.networks.push(ip_pfx(&format!("10.10.{leaf_idx}.0/24")));
+    bgp.networks
+        .extend([ip_pfx(&lo_v4), ip_pfx(&format!("10.10.{leaf_idx}.0/24"))]);
     for spine_idx in 1u8..=2 {
         let spine_ip = ip4(10, spine_idx, leaf_idx, 2);
         bgp.neighbors
@@ -324,41 +276,33 @@ fn build_leaf(leaf_idx: u8) -> NeutralDeviceConfig {
 fn build_wan(wan_idx: u8) -> NeutralDeviceConfig {
     let mut cfg = NeutralConfig::new();
     cfg.system.hostname = Some(format!("wan{wan_idx}"));
-    let lo0 = format!("10.0.2.{wan_idx}/32");
-    let (e1_4, e1_6) = (
-        format!("10.3.{wan_idx}.2/30"),
-        format!("2001:db8:30:{wan_idx}::2/64"),
-    );
-    add_if(&mut cfg, "Loopback0", &lo0, None, None, None);
-    add_if(&mut cfg, "Ethernet1", &e1_4, Some(&e1_6), None, None);
-    add_if(&mut cfg, "Loopback1", "198.51.100.1/24", None, None, None);
+    add_if4(&mut cfg, "Loopback0", &format!("10.0.2.{wan_idx}/32"));
+    let e1_v4 = format!("10.3.{wan_idx}.2/30");
+    let e1_v6 = format!("2001:db8:30:{wan_idx}::2/64");
+    add_dual(&mut cfg, "Ethernet1", &e1_v4, &e1_v6, None);
+    add_if4(&mut cfg, "Loopback1", "198.51.100.1/24");
     if wan_idx == 1 {
-        add_if(&mut cfg, "Loopback2", "203.0.113.1/24", None, None, None);
+        add_if4(&mut cfg, "Loopback2", "203.0.113.1/24");
     }
 
     let policy_name = format!("TO_SPINE{wan_idx}");
-    let stmt = if wan_idx == 1 {
-        RoutePolicyStatement {
-            sequence: Some(10),
-            set_metric: Some(10),
-            set_origin: Some(BgpOrigin::Igp),
-            set_communities: vec![
+    let stmt = rp_stmt(RoutePolicyAction::Permit, |s| {
+        s.sequence = Some(10);
+        if wan_idx == 1 {
+            s.set_metric = Some(10);
+            s.set_origin = Some(BgpOrigin::Igp);
+            s.set_communities = vec![
                 "65001:100".into(),
                 "rt:65001:200".into(),
                 "65001:10:20".into(),
-            ],
-            ..RoutePolicyStatement::new(RoutePolicyAction::Permit)
+            ];
+        } else {
+            s.set_metric = Some(50);
+            s.set_origin = Some(BgpOrigin::Incomplete);
+            s.set_as_path_prepend = vec![65_202, 65_202];
+            s.set_communities = vec!["65202:999".into()];
         }
-    } else {
-        RoutePolicyStatement {
-            sequence: Some(10),
-            set_metric: Some(50),
-            set_origin: Some(BgpOrigin::Incomplete),
-            set_as_path_prepend: vec![65_202, 65_202],
-            set_communities: vec!["65202:999".into()],
-            ..RoutePolicyStatement::new(RoutePolicyAction::Permit)
-        }
-    };
+    });
     insert_policy(&mut cfg, &policy_name, vec![stmt]);
 
     let mut bgp = BgpProcess::new(65_200 + u32::from(wan_idx));
@@ -454,7 +398,7 @@ fn fabric_rib_precedence_bgp_attributes_static_and_vrf_leak() {
         if one {
             assert_eq!(r.len(), 1);
         }
-        assert_eq!((r[0].protocol, r[0].admin_distance), (pr, ad));
+        assert_rib_proto_ad(&dp, n, p, pr, ad);
         if tag.is_some() {
             assert_eq!(r[0].tag, tag);
         }
@@ -800,7 +744,7 @@ fn fabric_e2e_traceroute_symbolic_factored_and_failover_differential() {
     let mut spines_seen = BTreeSet::new();
     for t in &traces_v4 {
         assert_eq!(t.disposition, FlowDisposition::Accepted);
-        let hops: Vec<&str> = t.hops.iter().map(|h| h.node.as_str()).collect();
+        let hops = hop_nodes(t);
         assert_eq!(
             (hops[0], hops[1], hops[3], hops[4]),
             ("host1", "leaf1", "leaf4", "host4")
@@ -821,25 +765,16 @@ fn fabric_e2e_traceroute_symbolic_factored_and_failover_differential() {
         );
     }
 
-    let subnet_traces = tracer.trace(
-        &h1,
-        icmp_v4_flow(v4_addr("10.10.1.10"), v4_addr("10.10.4.99")),
+    assert_traces_disp(
+        &tracer.trace(
+            &h1,
+            icmp_v4_flow(v4_addr("10.10.1.10"), v4_addr("10.10.4.99")),
+        ),
+        2,
+        FlowDisposition::DeliveredToSubnet,
     );
-    assert_eq!(subnet_traces.len(), 2);
-    assert!(
-        subnet_traces
-            .iter()
-            .all(|t| t.disposition == FlowDisposition::DeliveredToSubnet)
-    );
-
     let flow_v6 = tcp_v6_flow(v6_addr("2001:db8:100:1::10"), v6_addr("2001:db8:100:4::10"));
-    let traces_v6 = tracer.trace(&h1, flow_v6);
-    assert_eq!(traces_v6.len(), 2);
-    assert!(
-        traces_v6
-            .iter()
-            .all(|t| t.disposition == FlowDisposition::Accepted)
-    );
+    assert_traces_disp(&tracer.trace(&h1, flow_v6), 2, FlowDisposition::Accepted);
 
     assert_trace_disp(
         &dp,
@@ -860,12 +795,7 @@ fn fabric_e2e_traceroute_symbolic_factored_and_failover_differential() {
         TENANT_VRF,
         icmp_v4_flow(v4_addr("10.20.1.1"), v4_addr("10.10.4.10")),
     );
-    assert_eq!(leak_traces.len(), 2);
-    assert!(
-        leak_traces
-            .iter()
-            .all(|t| t.disposition == FlowDisposition::Accepted)
-    );
+    assert_traces_disp(&leak_traces, 2, FlowDisposition::Accepted);
     assert_eq!(
         (
             leak_traces[0].hops[0].vrf.as_str(),
@@ -876,11 +806,7 @@ fn fabric_e2e_traceroute_symbolic_factored_and_failover_differential() {
 
     let mut arena = BddArena::new();
     let dst_h4_v4 = bdd_dst_v4(&mut arena, "10.10.4.10/32");
-    let sym = SymbolicReachabilityEngine::new(&dp);
-
-    let h1_to_h4 = sym
-        .reachability(&mut arena, &h1, dst_h4_v4)
-        .expect("sym h1->h4");
+    let h1_to_h4 = sym_reach(&dp, &mut arena, &h1, dst_h4_v4);
     assert!(
         h1_to_h4
             .dispositions()
@@ -888,13 +814,12 @@ fn fabric_e2e_traceroute_symbolic_factored_and_failover_differential() {
     );
     assert_eq!(h1_to_h4.dispositions().len(), 1);
 
-    let tenant_iso = sym
-        .reachability(
-            &mut arena,
-            &StartLocation::node_vrf("leaf2", TENANT_VRF),
-            dst_h4_v4,
-        )
-        .expect("sym iso");
+    let tenant_iso = sym_reach(
+        &dp,
+        &mut arena,
+        &StartLocation::node_vrf("leaf2", TENANT_VRF),
+        dst_h4_v4,
+    );
     assert!(
         tenant_iso
             .dispositions()
@@ -910,8 +835,7 @@ fn fabric_e2e_traceroute_symbolic_factored_and_failover_differential() {
         HeaderSpace::encode_dst_ipv6_prefix(&mut arena, hs_v6("2001:db8:100:4::10/128"))
             .expect("v6");
     assert!(
-        sym.reachability(&mut arena, &h1, dst_h4_v6)
-            .expect("sym v6")
+        sym_reach(&dp, &mut arena, &h1, dst_h4_v6)
             .dispositions()
             .contains_key(&FlowDisposition::Accepted)
     );
@@ -994,24 +918,29 @@ fn fork_with_snapshot_reuses_routing_state_on_acl_only_delta() {
     // Mutate only an interface packet-filter ACL on leaf1 Ethernet3 (host1-facing LAN).
     let mut delta = snap;
     let leaf1 = &mut delta.devices_mut().get_mut("leaf1").expect("leaf1").neutral;
-    let mut deny_h4 = empty_acl_line(AclAction::Deny);
-    deny_h4.sequence = Some(10);
-    deny_h4.dst_prefix = Some(v4("10.10.4.10/32"));
-    let mut permit_any = empty_acl_line(AclAction::Permit);
-    permit_any.sequence = Some(20);
-    insert_acl(leaf1, "BLOCK_HOST4", vec![deny_h4, permit_any]);
-    leaf1
-        .interfaces
-        .get_mut("Ethernet3")
-        .expect("leaf1 Ethernet3")
-        .security_mut()
-        .ingress_ipv4_acl = Some("BLOCK_HOST4".to_string());
+    attach_acl(
+        leaf1,
+        "Ethernet3",
+        "BLOCK_HOST4",
+        true,
+        vec![
+            hier_config_ir::AclLine {
+                sequence: Some(10),
+                dst_prefix: Some(v4("10.10.4.10/32")),
+                ..empty_acl_line(AclAction::Deny)
+            },
+            hier_config_ir::AclLine {
+                sequence: Some(20),
+                ..empty_acl_line(AclAction::Permit)
+            },
+        ],
+    );
 
     let forked = dp.fork_with_snapshot(&delta);
 
     // O(1) zero-reconvergence reuse: identical RouteArena Arc and no unpacked RIBs materialized.
     assert!(
-        std::sync::Arc::ptr_eq(dp.route_arena(), forked.route_arena()),
+        Arc::ptr_eq(dp.route_arena(), forked.route_arena()),
         "ACL-only delta must share RouteArena via Arc::ptr_eq"
     );
     assert!(
@@ -1067,7 +996,7 @@ fn fork_with_snapshot_reconverges_on_routing_delta() {
 
     // Must reconverge with a fresh RouteArena rather than reusing the stale routing state.
     assert!(
-        !std::sync::Arc::ptr_eq(dp.route_arena(), forked.route_arena()),
+        !Arc::ptr_eq(dp.route_arena(), forked.route_arena()),
         "routing delta must trigger full reconvergence"
     );
 

@@ -11,23 +11,20 @@ use hier_config_dataplane::{
     SymbolicReachabilityEngine, TcpFlags, TraceHopStep, TracerouteEngine,
 };
 use hier_config_ir::{
-    AclAction, AclLine, IpProtocol, LinkSlaMetrics, NeutralConfig, NeutralDeviceConfig,
-    NeutralInterface, PortRange, SdWanOverlayConfig, SdWanPathPolicy, SdWanSlaClass,
-    SdWanTopologyMode, TransparentBridgeChain,
+    AclAction, AclLine, LinkSlaMetrics, NeutralConfig, NeutralDeviceConfig, NeutralInterface,
+    SdWanOverlayConfig, SdWanPathPolicy, SdWanSlaClass, SdWanTopologyMode, TransparentBridgeChain,
 };
-use hier_config_topology::{Layer1Topology, NetworkSnapshot, NodeInterface};
+use hier_config_topology::NodeInterface;
 
 use crate::common::{
-    bdd_and, bdd_dst_v4, bdd_proto, dataplane_from_models, empty_acl_line, flow_with, from_model,
-    insert_acl, ip_pfx, ip4, router_v4, trace_default,
+    bdd_and, bdd_dst_v4, bdd_proto, dataplane_from_models, flow_with, from_model, hop_nodes,
+    insert_acl, ip_pfx, ip4, l1_dp, router_v4, tcp_port_line, trace_default,
 };
 
 fn tcp_acl(seq: u32, action: AclAction, dst_port: u16) -> AclLine {
     AclLine {
         sequence: Some(seq),
-        protocol: IpProtocol::Tcp,
-        dst_ports: vec![PortRange::single(dst_port)],
-        ..empty_acl_line(action)
+        ..tcp_port_line(action, dst_port)
     }
 }
 
@@ -77,22 +74,6 @@ const fn tcp_flow(src_port: u16, dst_port: u16) -> Flow {
     )
 }
 
-fn nfv_dp(
-    devs: impl IntoIterator<Item = (&'static str, NeutralDeviceConfig)>,
-    edges: &[(&str, &str, &str, &str)],
-) -> Dataplane {
-    let l1 = edges
-        .iter()
-        .fold(Layer1Topology::new(), |l1, &(a, ai, b, bi)| {
-            l1.with_bidirectional_edge(NodeInterface::new(a, ai), NodeInterface::new(b, bi))
-        });
-    let snap = devs
-        .into_iter()
-        .fold(NetworkSnapshot::new(), |s, (n, d)| s.with_device(n, d))
-        .with_layer1(l1);
-    Dataplane::from_snapshot(&snap)
-}
-
 fn build_inline_vfw_dataplane() -> Dataplane {
     let (r_a, r_z) = build_r_a_and_r_z();
     let vfw = make_transparent_nfv(
@@ -104,17 +85,13 @@ fn build_inline_vfw_dataplane() -> Dataplane {
             tcp_acl(20, AclAction::Deny, 22),
         ],
     );
-    nfv_dp(
+    l1_dp(
         [("r_a", r_a), ("vfw", vfw), ("r_z", r_z)],
         &[
             ("r_a", "Eth1", "vfw", "Eth1"),
             ("vfw", "Eth2", "r_z", "Eth1"),
         ],
     )
-}
-
-fn hop_nodes(trace: &hier_config_dataplane::Trace) -> Vec<&str> {
-    trace.hops.iter().map(|h| h.node.as_str()).collect()
 }
 
 #[test]
@@ -206,7 +183,7 @@ fn multi_hop_sfc_vfw_plus_ips_chaining_and_fail_open_behavior() {
         vec![tcp_acl(10, AclAction::Permit, 443)],
     );
 
-    let dp = nfv_dp(
+    let dp = l1_dp(
         [("r_a", r_a), ("vfw", vfw), ("ips", ips), ("r_z", r_z)],
         &[
             ("r_a", "Eth1", "vfw", "Eth1"),

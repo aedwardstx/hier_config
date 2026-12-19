@@ -193,9 +193,12 @@ fn from_dir_hydrates_lazily_across_all_four_tiers_with_eager_parity() {
     assert_eq!(lazy_trace.rows(), eager_trace.rows());
 
     let lazy_pp = lazy.policy_path("r1-a", flow).expect("lazy policy_path");
-    let eager_pp = PolicyPathQuestion::new(StartLocation::node_vrf("r1-a", DEFAULT_VRF), flow)
+    let eager_policy = PolicyPathQuestion::new(StartLocation::node_vrf("r1-a", DEFAULT_VRF), flow)
         .execute(&eager_dp);
-    assert_eq!(lazy_pp.forward_paths.len(), eager_pp.forward_paths.len());
+    assert_eq!(
+        lazy_pp.forward_paths.len(),
+        eager_policy.forward_paths.len()
+    );
     let s4 = lazy.stats();
     assert_eq!(s4.hydrated_devices, 3, "Site B must still remain unread");
     assert_eq!(s4.tier2_queries, 2);
@@ -299,9 +302,8 @@ fn verify_one_scenario_eager_vs_lazy(scenario_path: &std::path::Path) -> bool {
         .into_iter()
         .find(|n| n != DECOY_NAME)
         .expect("at least one scenario device");
-    let lazy_flr = lazy
-        .filter_line_reachability(&[first_dev.clone()])
-        .expect("lazy flr");
+    let first = [first_dev.clone()];
+    let lazy_flr = lazy.filter_line_reachability(&first).expect("lazy flr");
     let eager_flr = FilterLineReachabilityQuestion::new()
         .with_nodes(vec![first_dev.clone()])
         .execute(&eager_snap)
@@ -316,34 +318,32 @@ fn verify_one_scenario_eager_vs_lazy(scenario_path: &std::path::Path) -> bool {
     assert_eq!(lazy.stats().dataplane_builds, 0);
     assert!(!lazy.is_hydrated(DECOY_NAME));
 
-    let lazy_def = lazy
-        .defined_structures(&[first_dev.clone()])
-        .expect("lazy defined");
-    let eager_def = DefinedStructuresQuestion::new()
-        .with_nodes(vec![first_dev.clone()])
-        .execute(&eager_snap);
-    assert_eq!(lazy_def.rows(), eager_def.rows());
-
-    let lazy_unused = lazy
-        .unused_structures(&[first_dev.clone()])
-        .expect("lazy unused");
-    let eager_unused = UnusedStructuresQuestion::new()
-        .with_nodes(vec![first_dev.clone()])
-        .execute(&eager_snap);
-    assert_eq!(lazy_unused.rows(), eager_unused.rows());
+    assert_eq!(
+        lazy.defined_structures(&first)
+            .expect("lazy defined")
+            .rows(),
+        DefinedStructuresQuestion::new()
+            .with_nodes(vec![first_dev.clone()])
+            .execute(&eager_snap)
+            .rows()
+    );
+    assert_eq!(
+        lazy.unused_structures(&first).expect("lazy unused").rows(),
+        UnusedStructuresQuestion::new()
+            .with_nodes(vec![first_dev.clone()])
+            .execute(&eager_snap)
+            .rows()
+    );
     assert_eq!(lazy.stats().hydrated_devices, 1);
     assert!(!lazy.is_hydrated(DECOY_NAME));
 
     // Tier 1 parity on Layer 3 edges for first device: decoy must STILL stay unhydrated!
-    let lazy_l3 = lazy
-        .layer3_edges(&[first_dev.clone()])
-        .expect("lazy l3_edges");
-    let eager_l3 = Layer3EdgesQuestion::new()
-        .with_nodes(vec![first_dev])
-        .execute(&eager_snap);
     assert_eq!(
-        lazy_l3.rows(),
-        eager_l3.rows(),
+        lazy.layer3_edges(&first).expect("lazy l3_edges").rows(),
+        Layer3EdgesQuestion::new()
+            .with_nodes(vec![first_dev])
+            .execute(&eager_snap)
+            .rows(),
         "L3 edges mismatch on {}",
         scenario_path.display()
     );
@@ -656,10 +656,13 @@ fn adversarial_ipv6_only_and_dnat_vip_tier2_match_eager_without_touching_canary(
     let lazy_pp = lazy
         .policy_path("nat-edge", vip_flow)
         .expect("lazy vip policy_path");
-    let eager_pp =
+    let eager_policy =
         PolicyPathQuestion::new(StartLocation::node_vrf("nat-edge", DEFAULT_VRF), vip_flow)
             .execute(&eager_dp);
-    assert_eq!(lazy_pp.forward_paths.len(), eager_pp.forward_paths.len());
+    assert_eq!(
+        lazy_pp.forward_paths.len(),
+        eager_policy.forward_paths.len()
+    );
     assert_eq!(
         lazy.stats().hydrated_devices,
         4,
@@ -675,12 +678,11 @@ fn extract_str_list(params: &serde_json::Value, key: &str) -> Vec<String> {
     params
         .get(key)
         .and_then(|v| v.as_array())
-        .map(|arr| {
+        .map_or_else(Vec::new, |arr| {
             arr.iter()
                 .filter_map(|x| x.as_str().map(String::from))
                 .collect()
         })
-        .unwrap_or_default()
 }
 
 fn replay_scenario_checks_eager_vs_lazy(scenario_path: &std::path::Path) -> usize {

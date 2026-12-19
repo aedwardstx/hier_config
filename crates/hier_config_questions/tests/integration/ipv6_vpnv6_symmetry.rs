@@ -4,23 +4,23 @@
 //! - IPv6 PBR (`eval_concrete_pbr` and `partition_symbolic_pbr`),
 //! - IPv6 symbolic NAT66 (`symbolic_rewrite_ipv6` and `symbolic_preimage_ipv6`),
 //! - IPv6 route-policy ACL matching (`evaluate_route_policy_with_all_acls`) + VRF leak,
-//! - VPNv6 EVPN Type-5 export via `BgpIpv6UnicastConfig`.
+//! - `VPNv6` EVPN Type-5 export via `BgpIpv6UnicastConfig`.
 
 use std::collections::BTreeSet;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::Arc;
 
 use hier_config_dataplane::{
-    BddArena, Dataplane, Flow, HeaderSpace, Ipv6Prefix as HsIpv6Prefix, PortRange as HsPortRange,
-    ResolvedPbrAction, TcpFlags, eval_concrete_pbr, partition_symbolic_pbr, symbolic_preimage_ipv6,
+    BddArena, Dataplane, HeaderSpace, Ipv6Prefix as HsIpv6Prefix, PortRange as HsPortRange,
+    ResolvedPbrAction, eval_concrete_pbr, partition_symbolic_pbr, symbolic_preimage_ipv6,
     symbolic_rewrite_ipv6,
 };
 use hier_config_ir::{
-    AclAction, BgpIpv6UnicastConfig, BgpProcess, IpPrefix, IpProtocol, Ipv6AccessList, Ipv6AclLine,
-    Ipv6Prefix, NatDirection, NetworkObjectGroup, NeutralConfig, NeutralDeviceConfig,
-    NeutralInterface, NeutralVrf, PbrEntry, PbrPolicy, PortRange, RoutePolicy, RoutePolicyAction,
-    RoutePolicyContext, RoutePolicyStatement, ServiceObjectEntry, ServiceObjectGroup,
-    VxlanVniConfig, evaluate_route_policy_with_all_acls,
+    AclAction, BgpIpv6UnicastConfig, BgpProcess, IpPrefix, IpProtocol, Ipv6AclLine, Ipv6Prefix,
+    NatDirection, NetworkObjectGroup, NeutralConfig, NeutralDeviceConfig, NeutralInterface,
+    NeutralVrf, PbrEntry, PbrPolicy, PortRange, RoutePolicy, RoutePolicyAction, RoutePolicyContext,
+    RoutePolicyStatement, ServiceObjectEntry, ServiceObjectGroup, VxlanVniConfig,
+    evaluate_route_policy_with_all_acls,
 };
 use hier_config_questions::{
     EpistemicVerdict, FilterLineReachabilityQuestion, HeaderConstraint, RoutesQuestion,
@@ -28,20 +28,10 @@ use hier_config_questions::{
 };
 use hier_config_topology::NetworkSnapshot;
 
-use crate::common::{add_v4, ipv6_line, row_str, snap_from_models, static_route_ip};
-
-fn v6_tcp_flow(src: &str, dst: &str, src_port: u16, dst_port: u16) -> Flow {
-    Flow {
-        src_ip: IpAddr::V6(src.parse().expect("v6")),
-        dst_ip: IpAddr::V6(dst.parse().expect("v6")),
-        ip_protocol: 6,
-        src_port,
-        dst_port,
-        icmp_type: 0,
-        icmp_code: 0,
-        tcp_flags: TcpFlags::NONE,
-    }
-}
+use crate::common::{
+    add_ipv6_acl, add_v4, ipv6_line, row_str, snap_from_models, static_route_ip,
+    tcp_flow_str as v6_tcp_flow,
+};
 
 fn v6_line(
     action: AclAction,
@@ -106,13 +96,7 @@ fn ipv6_acl_object_groups_shadowing_search_and_unknowns_symmetry() {
 
     let line3 = v6_line(AclAction::Deny, IpProtocol::Any, None, None, None);
 
-    cfg.security_mut().ipv6_acls.insert(
-        "EDGE_V6_IN".to_string(),
-        Ipv6AccessList {
-            name: "EDGE_V6_IN".to_string(),
-            lines: vec![line0, line1, line2, line3],
-        },
-    );
+    add_ipv6_acl(&mut cfg, "EDGE_V6_IN", vec![line0, line1, line2, line3]);
 
     let snap = snap_from_models([("r1", cfg)]);
 
@@ -218,18 +202,16 @@ fn ipv6_pbr_concrete_and_symbolic_and_nat66_symbolic_symmetry() {
         .push("2001:db8:b::1/128".parse().expect("v6"));
     cfg.interfaces.insert(lo1.name.clone(), lo1);
 
-    cfg.security_mut().ipv6_acls.insert(
-        "MATCH_V6_WEB".to_string(),
-        Ipv6AccessList {
-            name: "MATCH_V6_WEB".to_string(),
-            lines: vec![v6_line(
-                AclAction::Permit,
-                IpProtocol::Tcp,
-                Some("2001:db8:a::/64"),
-                None,
-                Some(443),
-            )],
-        },
+    add_ipv6_acl(
+        &mut cfg,
+        "MATCH_V6_WEB",
+        vec![v6_line(
+            AclAction::Permit,
+            IpProtocol::Tcp,
+            Some("2001:db8:a::/64"),
+            None,
+            Some(443),
+        )],
     );
     cfg.overlays_mut().pbr_policies.insert(
         "PBR_V6".to_string(),
@@ -268,18 +250,16 @@ fn ipv6_pbr_concrete_and_symbolic_and_nat66_symbolic_symmetry() {
 fn ipv6_route_policy_acl_and_vpnv6_evpn_type5_export_symmetry() {
     // 1. Route-policy match ipv6 address <acl>
     let mut cfg = NeutralConfig::new();
-    cfg.security_mut().ipv6_acls.insert(
-        "ALLOW_V6_TENANT".to_string(),
-        Ipv6AccessList {
-            name: "ALLOW_V6_TENANT".to_string(),
-            lines: vec![v6_line(
-                AclAction::Permit,
-                IpProtocol::Any,
-                Some("2001:db8:100::/48"),
-                None,
-                None,
-            )],
-        },
+    add_ipv6_acl(
+        &mut cfg,
+        "ALLOW_V6_TENANT",
+        vec![v6_line(
+            AclAction::Permit,
+            IpProtocol::Any,
+            Some("2001:db8:100::/48"),
+            None,
+            None,
+        )],
     );
     let mut stmt = RoutePolicyStatement::new(RoutePolicyAction::Permit);
     stmt.sequence = Some(10);

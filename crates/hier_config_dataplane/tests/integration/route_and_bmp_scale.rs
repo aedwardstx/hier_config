@@ -23,30 +23,25 @@ use hier_config_ir::{
 use hier_config_topology::NetworkSnapshot;
 
 use crate::common::{
-    from_model, ip4, make_iface_dual, model_with_ifaces, static_route, v4_cidr as v4_prefix,
-    v6_addr, v6_cidr as v6_prefix,
+    from_model, ip4, make_iface_dual, model_with_ifaces, v4_cidr as v4_prefix, v6_addr,
+    v6_cidr as v6_prefix,
 };
 
 const _: () = assert!(size_of::<PackedRibEntry>() <= 12);
 const _: () = assert!(size_of::<PackedBgpEntry>() <= 12);
 
 fn static_if_ip(prefix: IpPrefix, iface: &str, address: IpAddr) -> StaticRoute {
-    let mut r = static_route(
-        DEFAULT_VRF,
-        "0.0.0.0/0",
+    StaticRoute::new(
+        prefix,
         StaticRouteNextHop::InterfaceAndIp {
             interface: iface.to_string(),
             address,
         },
-    );
-    r.prefix = prefix;
-    r
+    )
 }
 
 fn static_discard(prefix: IpPrefix) -> StaticRoute {
-    let mut r = static_route(DEFAULT_VRF, "0.0.0.0/0", StaticRouteNextHop::Discard);
-    r.prefix = prefix;
-    r
+    StaticRoute::new(prefix, StaticRouteNextHop::Discard)
 }
 
 fn sample_attrs(local_pref: u32, med: u32, as_path: &[u32]) -> BgpPathAttrs {

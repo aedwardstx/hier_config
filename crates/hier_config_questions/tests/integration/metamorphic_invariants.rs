@@ -10,8 +10,9 @@ use std::net::{IpAddr, Ipv4Addr};
 use std::sync::Arc;
 
 use crate::common::{
-    add_v4, dp_from_models, ipv4_line, ipv6_line, named_config, nat_rule, row_str, row_u64,
-    snapshot_from_configs as build_snapshot, static_route_ip,
+    add_ipv4_acl, add_ipv6_acl, add_v4, add_v4_many, add_zone, dp_from_models, ipv4_line,
+    ipv6_line, named_config, nat_rule, row_str, row_u64, snapshot_from_configs as build_snapshot,
+    static_route_ip,
 };
 use hier_config_codecs::{lower_tree, render_tree};
 use hier_config_core::Platform;
@@ -21,9 +22,8 @@ use hier_config_dataplane::{
     TracerouteEngine,
 };
 use hier_config_ir::{
-    AclAction, AclLine, DEFAULT_VRF, IpAccessList, IpProtocol, Ipv6AccessList, Ipv6AclLine,
-    NatDirection, NatKind, NatRule, NeutralInterface, PortRange as IrPortRange, RenderMode,
-    SecurityZone, ZonePolicyRule,
+    AclAction, AclLine, DEFAULT_VRF, IpProtocol, Ipv6AclLine, NatDirection, NatKind, NatRule,
+    NeutralInterface, PortRange as IrPortRange, RenderMode, ZonePolicyRule,
 };
 use hier_config_questions::{
     AnswerValue, EpistemicVerdict, HeaderConstraint, SearchFiltersQuestion, TestFiltersQuestion,
@@ -269,9 +269,9 @@ fn assert_all_symbolic_witnesses_replay_identically(
         !witnesses.is_empty(),
         "{label}: expected at least one symbolic witness"
     );
-    let tracer = TracerouteEngine::new(dp);
+    let engine = TracerouteEngine::new(dp);
     for (&expected_disp, &witness) in witnesses {
-        let traces = tracer.trace(start, witness);
+        let traces = engine.trace(start, witness);
         assert!(
             !traces.is_empty(),
             "{label}: traceroute produced no traces for {expected_disp:?} witness {witness:?}"
@@ -324,16 +324,12 @@ fn answer_value_to_flow(val: &AnswerValue) -> Flow {
 #[test]
 fn metamorphic_negated_zone_policy_symbolic_witnesses_replay_identically() {
     let mut fw1 = named_config("fw1");
-    add_v4(&mut fw1, "port1", "10.0.0.1/24");
-    add_v4(&mut fw1, "port2", "10.0.12.1/30");
-    fw1.security_mut().security_zones.insert(
-        "TRUST".into(),
-        SecurityZone::new("TRUST").with_interface("port1"),
+    add_v4_many(
+        &mut fw1,
+        &[("port1", "10.0.0.1/24"), ("port2", "10.0.12.1/30")],
     );
-    fw1.security_mut().security_zones.insert(
-        "UNTRUST".into(),
-        SecurityZone::new("UNTRUST").with_interface("port2"),
-    );
+    add_zone(&mut fw1, "TRUST", &["port1"]);
+    add_zone(&mut fw1, "UNTRUST", &["port2"]);
     fw1.security_mut().zone_policies.push(Arc::new(
         ZonePolicyRule::new("allow-negated", AclAction::Permit)
             .with_src_zone("TRUST")
@@ -351,13 +347,14 @@ fn metamorphic_negated_zone_policy_symbolic_witnesses_replay_identically() {
     ]);
 
     let mut r_dst = named_config("r_dst");
-    for (n, c) in [
-        ("eth0", "10.0.12.2/30"),
-        ("Loopback0", "192.0.2.1/32"),
-        ("Loopback1", "198.51.100.1/32"),
-    ] {
-        add_v4(&mut r_dst, n, c);
-    }
+    add_v4_many(
+        &mut r_dst,
+        &[
+            ("eth0", "10.0.12.2/30"),
+            ("Loopback0", "192.0.2.1/32"),
+            ("Loopback1", "198.51.100.1/32"),
+        ],
+    );
 
     let (_, dp) = dp_from_models([("fw1", fw1), ("r_dst", r_dst)]);
     let sym = SymbolicReachabilityEngine::new(&dp);
@@ -410,29 +407,35 @@ fn metamorphic_negated_zone_policy_symbolic_witnesses_replay_identically() {
             "negate_services",
         ),
     ] {
-        let s = HeaderSpace::encode_src_ipv4_prefix(
+        let src_bdd = HeaderSpace::encode_src_ipv4_prefix(
             &mut arena,
             Ipv4Prefix::new(src_ip, src_len).expect("src"),
         )
         .expect("src");
-        let d = HeaderSpace::encode_dst_ipv4_prefix(
+        let dst_bdd = HeaderSpace::encode_dst_ipv4_prefix(
             &mut arena,
             Ipv4Prefix::new(dst_ip, 32).expect("dst"),
         )
         .expect("dst");
-        let p = HeaderSpace::encode_dst_port_range(&mut arena, HsPortRange::single(port))
+        let port_bdd = HeaderSpace::encode_dst_port_range(&mut arena, HsPortRange::single(port))
             .expect("port");
-        let mut q = arena.and(ipv4, s).expect("and");
-        for term in [d, tcp, p] {
-            q = arena.and(q, term).expect("and");
+        let mut query = arena.and(ipv4, src_bdd).expect("and");
+        for term in [dst_bdd, tcp, port_bdd] {
+            query = arena.and(query, term).expect("and");
         }
-        let w = sym
-            .reachability(&mut arena, &start, q)
+        let witnesses = sym
+            .reachability(&mut arena, &start, query)
             .expect(label)
             .witnesses(&arena);
-        assert!(!w.contains_key(&FlowDisposition::Accepted), "{label}");
-        assert!(w.contains_key(&FlowDisposition::DeniedOut), "{label}");
-        assert_all_symbolic_witnesses_replay_identically(&dp, &start, &w, label);
+        assert!(
+            !witnesses.contains_key(&FlowDisposition::Accepted),
+            "{label}"
+        );
+        assert!(
+            witnesses.contains_key(&FlowDisposition::DeniedOut),
+            "{label}"
+        );
+        assert_all_symbolic_witnesses_replay_identically(&dp, &start, &witnesses, label);
     }
 }
 
@@ -479,26 +482,24 @@ fn metamorphic_dual_stack_ipv6_and_nat66_symbolic_witnesses_replay_identically()
             )
         },
     ]);
-    gw.security_mut().ipv6_acls.insert(
-        "POST_NAT66_OUT".to_string(),
-        Ipv6AccessList {
-            name: "POST_NAT66_OUT".to_string(),
-            lines: vec![
-                Ipv6AclLine {
-                    name: Some("ALLOW_NAT66_HTTPS".to_string()),
-                    sequence: Some(10),
-                    src_prefix: Some("2001:db8:99::/64".parse().expect("v6")),
-                    dst_prefix: Some("2001:db8:200::/64".parse().expect("v6")),
-                    dst_ports: vec![IrPortRange::single(443)],
-                    ..ipv6_line(AclAction::Permit, IpProtocol::Tcp)
-                },
-                Ipv6AclLine {
-                    name: Some("DENY_REST".to_string()),
-                    sequence: Some(20),
-                    ..ipv6_line(AclAction::Deny, IpProtocol::Any)
-                },
-            ],
-        },
+    add_ipv6_acl(
+        &mut gw,
+        "POST_NAT66_OUT",
+        vec![
+            Ipv6AclLine {
+                name: Some("ALLOW_NAT66_HTTPS".to_string()),
+                sequence: Some(10),
+                src_prefix: Some("2001:db8:99::/64".parse().expect("v6")),
+                dst_prefix: Some("2001:db8:200::/64".parse().expect("v6")),
+                dst_ports: vec![IrPortRange::single(443)],
+                ..ipv6_line(AclAction::Permit, IpProtocol::Tcp)
+            },
+            Ipv6AclLine {
+                name: Some("DENY_REST".to_string()),
+                sequence: Some(20),
+                ..ipv6_line(AclAction::Deny, IpProtocol::Any)
+            },
+        ],
     );
 
     let mut srv = named_config("srv");
@@ -578,24 +579,22 @@ fn metamorphic_junos_lo0_protect_re_symbolic_and_filter_witnesses_replay_identic
     lo0.security_mut().ingress_ipv4_acl = Some("PROTECT_RE".to_string());
     model.interfaces.insert("lo0.0".to_string(), lo0);
 
-    model.security_mut().ipv4_acls.insert(
-        "PROTECT_RE".to_string(),
-        IpAccessList {
-            name: "PROTECT_RE".to_string(),
-            lines: vec![
-                AclLine {
-                    name: Some("ALLOW_SSH".to_string()),
-                    sequence: Some(10),
-                    dst_ports: vec![IrPortRange::single(22)],
-                    ..ipv4_line(AclAction::Permit, IpProtocol::Tcp)
-                },
-                AclLine {
-                    name: Some("DENY_ALL".to_string()),
-                    sequence: Some(20),
-                    ..ipv4_line(AclAction::Deny, IpProtocol::Any)
-                },
-            ],
-        },
+    add_ipv4_acl(
+        &mut model,
+        "PROTECT_RE",
+        vec![
+            AclLine {
+                name: Some("ALLOW_SSH".to_string()),
+                sequence: Some(10),
+                dst_ports: vec![IrPortRange::single(22)],
+                ..ipv4_line(AclAction::Permit, IpProtocol::Tcp)
+            },
+            AclLine {
+                name: Some("DENY_ALL".to_string()),
+                sequence: Some(20),
+                ..ipv4_line(AclAction::Deny, IpProtocol::Any)
+            },
+        ],
     );
 
     let (snap, dp) = dp_from_models([("r1", model)]);
@@ -638,7 +637,7 @@ fn metamorphic_junos_lo0_protect_re_symbolic_and_filter_witnesses_replay_identic
     }
 
     // 2. SearchFiltersQuestion -> TestFiltersQuestion + TracerouteEngine cross-check on PROTECT_RE.
-    let tracer = TracerouteEngine::new(&dp);
+    let engine = TracerouteEngine::new(&dp);
     for (action, expected_action_str, expected_disp) in [
         (AclAction::Permit, "permit", FlowDisposition::Accepted),
         (AclAction::Deny, "deny", FlowDisposition::DeniedIn),
@@ -670,7 +669,7 @@ fn metamorphic_junos_lo0_protect_re_symbolic_and_filter_witnesses_replay_identic
             "TestFiltersQuestion must match SearchFiltersQuestion witness for {action:?}"
         );
 
-        let traces = tracer.trace(&start, witness);
+        let traces = engine.trace(&start, witness);
         assert_eq!(traces.len(), 1);
         assert_eq!(
             traces[0].disposition, expected_disp,

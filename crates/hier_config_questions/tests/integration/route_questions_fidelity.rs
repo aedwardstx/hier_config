@@ -17,9 +17,9 @@ use hier_config_dataplane::{
     OSPF_ADMIN_DISTANCE, RouteProtocol, StartLocation,
 };
 use hier_config_ir::{
-    AclAction, AclLine, BgpNeighbor, BgpOrigin, BgpProcess, DEFAULT_VRF, IpAccessList, IpProtocol,
-    NeutralVrf, OspfNetwork, OspfProcess, PrefixList, RoutePolicy, RoutePolicyAction,
-    RoutePolicyStatement, StaticRoute, StaticRouteNextHop,
+    AclAction, AclLine, BgpNeighbor, BgpOrigin, BgpProcess, DEFAULT_VRF, IpProtocol, NeutralVrf,
+    OspfNetwork, OspfProcess, PrefixList, RoutePolicy, RoutePolicyAction, RoutePolicyStatement,
+    StaticRoute, StaticRouteNextHop,
 };
 use hier_config_questions::{
     AnswerTable, AnswerValue, BgpRibQuestion, BgpSessionCompatibilityQuestion, BgpSessionStatus,
@@ -45,9 +45,10 @@ const EXPECTED_ROUTE_COLUMNS: &[&str] = &[
 ];
 
 use crate::common::{
-    add_v4, dp_from_models, iface_v4 as make_iface, ip_pfx, ipv4_line, named_config,
-    permit_pl as common_permit_pl, row_list, row_str, row_u64, snap_from_models, svec,
-    v4_str as v4,
+    add_bgp_peer as common_add_bgp_peer, add_ipv4_acl, add_v4, add_v4_many, assert_row_vals,
+    col_names, dp_from_models, find_row, find_row2, has_row, iface_v4 as make_iface, ip_pfx,
+    ipv4_line, named_config, permit_pl as common_permit_pl, row_list, row_str, row_u64,
+    snap_from_models, svec, v4_str as v4,
 };
 
 fn ospf_proc(rid: Ipv4Addr, nets: &[&str]) -> OspfProcess {
@@ -61,11 +62,9 @@ fn ospf_proc(rid: Ipv4Addr, nets: &[&str]) -> OspfProcess {
 }
 
 fn add_bgp_peer(bgp: &mut BgpProcess, ip: &str, remote_as: u32, export_policy: Option<&str>) {
-    let mut n = BgpNeighbor::new(ip.parse().expect("peer ip"));
-    n.remote_as = Some(remote_as);
+    let n = common_add_bgp_peer(bgp, ip, remote_as);
     n.send_community = true;
     n.export_policy = export_policy.map(str::to_string);
-    bgp.neighbors.insert(n.peer_ip, n);
 }
 
 fn make_static(
@@ -117,13 +116,14 @@ fn build_route_questions_snapshot(block_on_r3: bool) -> NetworkSnapshot {
             ..NeutralVrf::default()
         },
     );
-    for (n, cidr) in [
-        ("Loopback0", "192.0.2.1/32"),
-        ("Ethernet1", "10.0.12.1/30"),
-        ("Ethernet2", "10.0.13.1/30"),
-    ] {
-        add_v4(&mut r1, n, cidr);
-    }
+    add_v4_many(
+        &mut r1,
+        &[
+            ("Loopback0", "192.0.2.1/32"),
+            ("Ethernet1", "10.0.12.1/30"),
+            ("Ethernet2", "10.0.13.1/30"),
+        ],
+    );
     let mut r1_blue = make_iface("Ethernet3", "10.50.0.1/24");
     r1_blue.l3_mut().vrf = Some(BLUE_VRF.into());
     r1.interfaces.insert("Ethernet3".into(), r1_blue);
@@ -178,13 +178,14 @@ fn build_route_questions_snapshot(block_on_r3: bool) -> NetworkSnapshot {
 
     // --- r2 (AS 65002) ---
     let mut r2 = named_config("r2");
-    for (n, cidr) in [
-        ("Loopback0", "192.0.2.2/32"),
-        ("Ethernet1", "10.0.12.2/30"),
-        ("Ethernet2", "10.0.24.1/30"),
-    ] {
-        add_v4(&mut r2, n, cidr);
-    }
+    add_v4_many(
+        &mut r2,
+        &[
+            ("Loopback0", "192.0.2.2/32"),
+            ("Ethernet1", "10.0.12.2/30"),
+            ("Ethernet2", "10.0.24.1/30"),
+        ],
+    );
     r2.routing.ospf_processes.push(ospf_proc(
         Ipv4Addr::new(192, 0, 2, 2),
         &["192.0.2.2/32", "10.0.12.0/30"],
@@ -201,24 +202,22 @@ fn build_route_questions_snapshot(block_on_r3: bool) -> NetworkSnapshot {
     let mut r3_e1 = make_iface("Ethernet1", "10.0.13.2/30");
     if block_on_r3 {
         r3_e1.security_mut().ingress_ipv4_acl = Some("BLOCK_203".into());
-        r3.security_mut().ipv4_acls.insert(
-            "BLOCK_203".into(),
-            IpAccessList {
-                name: "BLOCK_203".into(),
-                lines: vec![
-                    AclLine {
-                        name: Some("deny-203".into()),
-                        sequence: Some(10),
-                        dst_prefix: Some(v4("203.0.113.0/24")),
-                        ..ipv4_line(AclAction::Deny, IpProtocol::Any)
-                    },
-                    AclLine {
-                        name: Some("permit-any".into()),
-                        sequence: Some(20),
-                        ..ipv4_line(AclAction::Permit, IpProtocol::Any)
-                    },
-                ],
-            },
+        add_ipv4_acl(
+            &mut r3,
+            "BLOCK_203",
+            vec![
+                AclLine {
+                    name: Some("deny-203".into()),
+                    sequence: Some(10),
+                    dst_prefix: Some(v4("203.0.113.0/24")),
+                    ..ipv4_line(AclAction::Deny, IpProtocol::Any)
+                },
+                AclLine {
+                    name: Some("permit-any".into()),
+                    sequence: Some(20),
+                    ..ipv4_line(AclAction::Permit, IpProtocol::Any)
+                },
+            ],
         );
     }
     r3.interfaces.insert("Ethernet1".into(), r3_e1);
@@ -235,14 +234,15 @@ fn build_route_questions_snapshot(block_on_r3: bool) -> NetworkSnapshot {
 
     // --- r4 (AS 65004) ---
     let mut r4 = named_config("r4");
-    for (n, cidr) in [
-        ("Ethernet1", "10.0.24.2/30"),
-        ("Ethernet2", "10.0.34.2/30"),
-        ("Loopback0", "203.0.113.4/24"),
-        ("Loopback1", "198.51.100.129/25"),
-    ] {
-        add_v4(&mut r4, n, cidr);
-    }
+    add_v4_many(
+        &mut r4,
+        &[
+            ("Ethernet1", "10.0.24.2/30"),
+            ("Ethernet2", "10.0.34.2/30"),
+            ("Loopback0", "203.0.113.4/24"),
+            ("Loopback1", "198.51.100.129/25"),
+        ],
+    );
 
     r4.policy_mut().prefix_lists.insert(
         "PL_BACKUP".to_string(),
@@ -328,8 +328,7 @@ fn routes_question_filters_sorting_all_11_columns_and_answer_table_accessors() {
     );
     assert_eq!(all.question(), "routes");
     assert!(!all.is_empty());
-    let col_names: Vec<&str> = all.columns().iter().map(|c| c.name.as_str()).collect();
-    assert_eq!(col_names, EXPECTED_ROUTE_COLUMNS);
+    assert_eq!(col_names(&all), EXPECTED_ROUTE_COLUMNS);
     assert_canonically_sorted(&all);
 
     // Verify streaming `.iter()` and `.row_at(i)` match `.rows()` before `.with_limit()`.
@@ -372,12 +371,7 @@ fn routes_question_filters_sorting_all_11_columns_and_answer_table_accessors() {
 
     // Verify all 11 columns on row 0 (connected) and row 1 (static NextVrf, tag 42).
     let (row0, row1) = (&r1_blue.rows()[0], &r1_blue.rows()[1]);
-    let check_row = |row: &hier_config_questions::AnswerRow, expected: &[(&str, AnswerValue)]| {
-        for (col, val) in expected {
-            assert_eq!(row.get(col), Some(val), "col {col}");
-        }
-    };
-    check_row(
+    assert_row_vals(
         row0,
         &[
             ("node", "r1".into()),
@@ -393,7 +387,7 @@ fn routes_question_filters_sorting_all_11_columns_and_answer_table_accessors() {
             ("tag", AnswerValue::Null),
         ],
     );
-    check_row(
+    assert_row_vals(
         row1,
         &[
             ("node", "r1".into()),
@@ -422,7 +416,7 @@ fn routes_question_filters_sorting_all_11_columns_and_answer_table_accessors() {
         .with_protocols(vec![RouteProtocol::Static])
         .execute(&dp);
     assert_eq!(null_route.len(), 1);
-    check_row(
+    assert_row_vals(
         &null_route.rows()[0],
         &[
             ("next_hop_type", "discard".into()),
@@ -533,11 +527,7 @@ fn lpm_bgp_rib_multipath_consistency_and_prefix_tracer_questions() {
     );
     assert_canonically_sorted(&bgp_with_backup);
 
-    let best_row = bgp_with_backup
-        .rows()
-        .iter()
-        .find(|r| row_str(r, "status") == Some("BEST"))
-        .expect("BEST row");
+    let best_row = find_row(&bgp_with_backup, "status", "BEST");
     assert_eq!(row_str(best_row, "next_hop_ip"), Some("10.0.12.2"));
     assert_eq!(row_str(best_row, "origin_type"), Some("igp"));
     assert_eq!(
@@ -545,11 +535,7 @@ fn lpm_bgp_rib_multipath_consistency_and_prefix_tracer_questions() {
         Some(&[AnswerValue::from("65004:100")][..])
     );
 
-    let backup_row = bgp_with_backup
-        .rows()
-        .iter()
-        .find(|r| row_str(r, "status") == Some("BACKUP"))
-        .expect("BACKUP row");
+    let backup_row = find_row(&bgp_with_backup, "status", "BACKUP");
     assert_eq!(row_str(backup_row, "next_hop_ip"), Some("10.0.13.2"));
     assert_eq!(row_str(backup_row, "origin_type"), Some("incomplete"));
     let backup_as_path = row_list(backup_row, "as_path").expect("as_path list");
@@ -597,23 +583,32 @@ fn lpm_bgp_rib_multipath_consistency_and_prefix_tracer_questions() {
     assert_eq!(pt.question(), "prefix_tracer");
     assert!(!pt.is_empty());
     assert_canonically_sorted(&pt);
-    assert!(pt.rows().iter().any(|r| {
-        row_str(r, "Node") == Some("r1")
-            && row_str(r, "Protocol") == Some("connected")
-            && row_str(r, "Decision") == Some("installed")
-    }));
-    assert!(pt.rows().iter().any(|r| {
-        row_str(r, "Node") == Some("r1")
-            && row_str(r, "Protocol") == Some("bgp_export")
-            && row_str(r, "Next_Hop") == Some("10.0.12.2")
-            && row_str(r, "Decision") == Some("permitted")
-    }));
-    assert!(pt.rows().iter().any(|r| {
-        row_str(r, "Node") == Some("r1")
-            && row_str(r, "Protocol") == Some("bgp_export")
-            && row_str(r, "Next_Hop") == Some("10.0.13.2")
-            && row_str(r, "Decision") == Some("denied")
-    }));
+    assert!(has_row(
+        &pt,
+        &[
+            ("Node", "r1"),
+            ("Protocol", "connected"),
+            ("Decision", "installed")
+        ]
+    ));
+    assert!(has_row(
+        &pt,
+        &[
+            ("Node", "r1"),
+            ("Protocol", "bgp_export"),
+            ("Next_Hop", "10.0.12.2"),
+            ("Decision", "permitted"),
+        ]
+    ));
+    assert!(has_row(
+        &pt,
+        &[
+            ("Node", "r1"),
+            ("Protocol", "bgp_export"),
+            ("Next_Hop", "10.0.13.2"),
+            ("Decision", "denied"),
+        ]
+    ));
 
     // Verify zero-unpack across all secondary route questions as well.
     assert!(
@@ -723,15 +718,6 @@ fn bgp_session_compatibility_does_not_unpack_vrf_ribs() {
     );
     assert_eq!(table.len(), 6);
 
-    let status_of = |node: &str, remote_ip: &str| {
-        table
-            .rows()
-            .iter()
-            .find(|r| {
-                row_str(r, "node") == Some(node) && row_str(r, "remote_ip") == Some(remote_ip)
-            })
-            .and_then(|r| row_str(r, "status"))
-    };
     let (ok, bad) = (
         Some(BgpSessionStatus::UniqueMatch.as_str()),
         Some(BgpSessionStatus::Incompatible.as_str()),
@@ -744,6 +730,10 @@ fn bgp_session_compatibility_does_not_unpack_vrf_ribs() {
         ("r1", "192.0.2.3", bad),
         ("r3", "192.0.2.1", bad),
     ] {
-        assert_eq!(status_of(node, peer), expected, "{node} -> {peer}");
+        assert_eq!(
+            row_str(find_row2(&table, "node", node, "remote_ip", peer), "status"),
+            expected,
+            "{node} -> {peer}"
+        );
     }
 }

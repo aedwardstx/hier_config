@@ -7,12 +7,12 @@ use std::net::{IpAddr, Ipv4Addr};
 use hier_config_dataplane::{MulticastDisposition, MulticastPhase, RpfOutcome, resolve_rpf};
 use hier_config_ir::{
     AclAction, AclLine, DEFAULT_VRF, IgmpSnoopingVlanConfig, Ipv4Prefix, MsdpPeer, MsdpVrfConfig,
-    MulticastActiveSource, MulticastGroupJoin, NeutralConfig, NeutralVrf, PimMode, StaticRpEntry,
+    MulticastActiveSource, MulticastGroupJoin, NeutralConfig, PimMode, StaticRpEntry,
 };
 
 use crate::common::{
     dataplane_from_models, insert_acl, ip_pfx, ip4 as v4, make_iface, model_with_ifaces, router_v4,
-    static_ip_addr, v4_pfx,
+    static_ip_addr, v4_pfx, vpn_vrf,
 };
 
 fn add_rp(cfg: &mut NeutralConfig, rp_addr: IpAddr) {
@@ -64,13 +64,10 @@ fn static_route_ad1(prefix: &str, nh: IpAddr) -> hier_config_ir::StaticRoute {
     r
 }
 
-fn vpn_vrf(name: &str, rd: &str, rt: &str) -> NeutralVrf {
-    NeutralVrf {
-        name: name.into(),
-        route_distinguisher: Some(rd.into()),
-        import_route_targets: [rt.into()].into(),
-        export_route_targets: [rt.into()].into(),
-        ..NeutralVrf::default()
+fn assert_delivered(receivers: &[(String, String)], expected: &[(&str, &str)]) {
+    assert_eq!(receivers.len(), expected.len());
+    for &(node, iface) in expected {
+        assert!(receivers.contains(&(node.into(), iface.into())));
     }
 }
 
@@ -139,13 +136,10 @@ fn native_pim_sm_one_to_two_replication_rpt_and_spt() {
         "unexpected failures: {:?}",
         dag.failure_reasons
     );
-    assert_eq!(dag.delivered_receivers.len(), 2);
-    for node in ["r3", "r4"] {
-        assert!(
-            dag.delivered_receivers
-                .contains(&(node.into(), "Ethernet0".into()))
-        );
-    }
+    assert_delivered(
+        &dag.delivered_receivers,
+        &[("r3", "Ethernet0"), ("r4", "Ethernet0")],
+    );
 }
 
 #[test]
@@ -363,14 +357,9 @@ fn ng_mvpn_types_1_to_7_umh_and_spmsi_switchover() {
         v4(239, 10, 1, 1),
         MulticastPhase::ShortestPathTree,
     );
-    assert_eq!(dag.delivered_receivers.len(), 2);
-    assert!(
-        dag.delivered_receivers
-            .contains(&("pe2".into(), "Ethernet0".into()))
-    );
-    assert!(
-        dag.delivered_receivers
-            .contains(&("pe3".into(), "Ethernet0".into()))
+    assert_delivered(
+        &dag.delivered_receivers,
+        &[("pe2", "Ethernet0"), ("pe3", "Ethernet0")],
     );
 }
 

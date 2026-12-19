@@ -7,9 +7,8 @@ use std::sync::Arc;
 
 use hier_config_core::Platform;
 use hier_config_dataplane::{
-    BddArena, Dataplane, FirewallSessionTable, Flow, FlowDisposition, StartLocation,
-    SymbolicReachabilityEngine, TcpFlags, TraceHopStep, TracerouteEngine, build_return_flow,
-    compile_zone_policy_to_bdds,
+    BddArena, Dataplane, FirewallSessionTable, Flow, FlowDisposition, StartLocation, TcpFlags,
+    TraceHopStep, TracerouteEngine, build_return_flow, compile_zone_policy_to_bdds,
 };
 use hier_config_ir::{
     AclAction, FirewallSessionConfig, IpProtocol, NeutralConfig, NeutralDeviceConfig, PortRange,
@@ -21,7 +20,7 @@ use crate::common::{
     add_zones, assert_empty_residual, assert_neutral_roundtrip, assert_trace_disp,
     assert_witnesses_reproduce, bdd_dst_v4, bdd_src_v4, flow_with, from_model, fw_two_hosts,
     host_v4, icmp_flow_v4 as icmp_echo, ip_pfx, make_iface, model_with_ifaces, parse_device,
-    render_platform, tcp_flow_v4 as tcp_flow, v4a, v6_addr,
+    render_platform, sym_reach, tcp_flow_v4 as tcp_flow, v4a, v6_addr,
 };
 
 fn build_firewall_snapshot(fw_model: NeutralConfig) -> NetworkSnapshot {
@@ -207,25 +206,20 @@ fn intra_zone_action_and_symbolic_zone_policy_bdd_parity() {
         Ipv4Addr::new(203, 0, 113, 1),
     );
     let dp = Dataplane::from_snapshot(&build_firewall_snapshot(fw).with_host(peer_trust));
-    let trace_engine = TracerouteEngine::new(&dp);
-    let sym_engine = SymbolicReachabilityEngine::new(&dp);
     let mut arena = BddArena::new();
     let client = StartLocation::node_vrf("client", "default");
 
-    // Intra-zone traffic denied because trust.intra_zone_action == Deny.
-    let intra = icmp_echo(Ipv4Addr::new(192, 0, 2, 10), Ipv4Addr::new(203, 0, 113, 10));
-    assert_eq!(
-        trace_engine.trace(&client, intra)[0].disposition,
-        FlowDisposition::DeniedOut
+    assert_trace_disp(
+        &dp,
+        "client",
+        icmp_echo(v4a(192, 0, 2, 10), v4a(203, 0, 113, 10)),
+        FlowDisposition::DeniedOut,
     );
 
-    // Symbolic reachability from client to server subnet (198.51.100.10/32):
     let src_bdd = bdd_src_v4(&mut arena, "192.0.2.10/32");
     let dst_bdd = bdd_dst_v4(&mut arena, "198.51.100.10/32");
     let query = arena.and(src_bdd, dst_bdd).expect("and");
-    let reach = sym_engine
-        .reachability(&mut arena, &client, query)
-        .expect("reachability");
+    let reach = sym_reach(&dp, &mut arena, &client, query);
 
     let accepted_witness = reach
         .witness_for(&arena, FlowDisposition::Accepted)

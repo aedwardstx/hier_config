@@ -5,29 +5,19 @@ use std::collections::BTreeSet;
 use std::net::{IpAddr, Ipv4Addr};
 
 use hier_config_dataplane::{
-    BgpRouteConstraints, PrefixSpaceConstraint, RoutePolicyDirection, SearchRoutePolicyQuery,
-    compare_peer_group_policies, compare_peer_group_policies_with_input, compare_route_policies,
+    PrefixSpaceConstraint, RoutePolicyDirection, compare_peer_group_policies,
+    compare_peer_group_policies_with_input, compare_route_policies,
 };
 use hier_config_ir::{
     AclAction, BgpOrigin, BgpPeerGroup, BgpProcess, CommunityList, CommunityListEntry,
-    NeutralConfig, RoutePolicyAction, RoutePolicyStatement, evaluate_route_policy_full,
+    NeutralConfig, RoutePolicyAction, RoutePolicyStatement,
 };
 
 use crate::common::{
-    add_as_path_list, add_pl, deny_rp, empty_acl_line, insert_acl, insert_community_list,
-    insert_permit_policy, insert_policy, ip_pfx as p4, ip_pfx as p6, permit_rp, rp_stmt,
-    v4_pfx as v4,
+    add_as_path_list, add_pl, brc, deny_rp, empty_acl_line, eval_rp, insert_acl,
+    insert_community_list, insert_permit_policy, insert_policy, ip_pfx as p4, ip_pfx as p6,
+    permit_rp, rp_stmt, v4_pfx as v4, violated_rp,
 };
-
-fn violated_out(
-    cfg: &NeutralConfig,
-    pol: &str,
-    desired: BgpRouteConstraints,
-) -> Option<hier_config_dataplane::RoutePolicyWitness> {
-    SearchRoutePolicyQuery::new(pol, BgpRouteConstraints::new(), RoutePolicyAction::Permit)
-        .with_violated_output(desired)
-        .execute(cfg)
-}
 
 #[test]
 fn finds_witness_prefix_slipping_through_overly_broad_permit() {
@@ -51,7 +41,7 @@ fn finds_witness_prefix_slipping_through_overly_broad_permit() {
     insert_policy(&mut cfg, "EDGE_IN", vec![deny_stmt, permit_stmt]);
 
     let psc = PrefixSpaceConstraint::with_range(p4("192.0.2.0/24"), 25..=32);
-    let input = BgpRouteConstraints::new().with_prefix(psc);
+    let input = brc().with_prefix(psc);
     let witness = permit_rp(&cfg, "EDGE_IN", &input, None).expect("upper half slips through");
     assert_eq!(witness.action, RoutePolicyAction::Permit);
     assert!(input.matches(&witness.input_route));
@@ -62,15 +52,7 @@ fn finds_witness_prefix_slipping_through_overly_broad_permit() {
     assert_eq!(witness.differences.len(), 1);
 
     let mut ctx = witness.input_route.to_policy_context();
-    assert!(evaluate_route_policy_full(
-        &cfg.policy.route_policies["EDGE_IN"],
-        &mut ctx,
-        &cfg.policy.prefix_lists,
-        &cfg.policy.community_lists,
-        &cfg.policy.as_path_lists,
-        cfg.ipv4_acls_or_empty(),
-        &cfg.policy.route_policies,
-    ));
+    assert!(eval_rp(&cfg, "EDGE_IN", &mut ctx));
 }
 
 #[test]
@@ -95,10 +77,9 @@ fn proves_unsat_when_deny_blocks_all_target_prefixes_and_communities() {
         ],
     );
 
-    let bogon_input = BgpRouteConstraints::new()
-        .with_prefix(PrefixSpaceConstraint::subtree(p4("198.51.100.0/24")));
+    let bogon_input = brc().with_prefix(PrefixSpaceConstraint::subtree(p4("198.51.100.0/24")));
     assert!(permit_rp(&cfg, "STRICT_IN", &bogon_input, None).is_none());
-    let bh_input = BgpRouteConstraints::new().with_required_community("65000:666");
+    let bh_input = brc().with_required_community("65000:666");
     assert!(permit_rp(&cfg, "STRICT_IN", &bh_input, None).is_none());
 
     let deny_w = deny_rp(&cfg, "STRICT_IN", &bogon_input).expect("bogon should be denied");
@@ -120,10 +101,10 @@ fn output_constraint_checking_finds_violation_and_proves_fix() {
     });
     insert_policy(&mut cfg, "BUGGY_LP_STRIP", vec![s1.clone(), s2]);
 
-    let desired = BgpRouteConstraints::new()
+    let desired = brc()
         .with_local_preference(200..=200)
         .with_forbidden_community("65000:666");
-    let leak = violated_out(&cfg, "BUGGY_LP_STRIP", desired.clone()).expect("must find leak");
+    let leak = violated_rp(&cfg, "BUGGY_LP_STRIP", brc(), desired.clone()).expect("must find leak");
     assert!(
         leak.output_route
             .as_ref()
@@ -137,7 +118,7 @@ fn output_constraint_checking_finds_violation_and_proves_fix() {
         s.delete_communities = vec!["65000:666".into()];
     });
     insert_policy(&mut cfg, "FIXED_LP_STRIP", vec![s1, s2_fixed]);
-    assert!(violated_out(&cfg, "FIXED_LP_STRIP", desired).is_none());
+    assert!(violated_rp(&cfg, "FIXED_LP_STRIP", brc(), desired).is_none());
 }
 
 #[test]
@@ -168,20 +149,14 @@ fn continue_seq_and_call_policy_chaining() {
         ],
     );
 
-    let out_c = BgpRouteConstraints::new()
+    let out_c = brc()
         .with_tag(777..=777)
         .with_med(40..=40)
         .with_origins(BTreeSet::from([BgpOrigin::Igp]))
         .with_required_community("65100:10")
         .with_as_path_length(3..=10);
 
-    let w = permit_rp(
-        &cfg,
-        "MAIN_CHAIN",
-        &BgpRouteConstraints::new(),
-        Some(&out_c),
-    )
-    .expect("chained witness");
+    let w = permit_rp(&cfg, "MAIN_CHAIN", &brc(), Some(&out_c)).expect("chained witness");
     let out = w.output_route.as_ref().expect("permitted");
     assert_eq!((out.tag, out.med, out.origin), (777, 40, BgpOrigin::Igp));
     assert!(out.communities.contains("65100:10"));
@@ -228,10 +203,7 @@ fn compare_route_policies_proves_equivalence_of_differently_structured_policies(
         ],
     );
 
-    assert!(
-        compare_route_policies(&cfg, "POL_SPLIT", "POL_MERGED", &BgpRouteConstraints::new())
-            .is_none()
-    );
+    assert!(compare_route_policies(&cfg, "POL_SPLIT", "POL_MERGED", &brc()).is_none());
 }
 
 #[test]
@@ -241,8 +213,8 @@ fn compare_route_policies_catches_subtle_metric_and_community_delete_divergences
         insert_permit_policy(&mut cfg, name, |s| s.set_metric = Some(med));
     }
 
-    let med_diff = compare_route_policies(&cfg, "MED_10", "MED_20", &BgpRouteConstraints::new())
-        .expect("must detect MED divergence");
+    let med_diff =
+        compare_route_policies(&cfg, "MED_10", "MED_20", &brc()).expect("must detect MED diff");
     assert_eq!(
         (med_diff.action_a, med_diff.action_b),
         (RoutePolicyAction::Permit, RoutePolicyAction::Permit)
@@ -257,9 +229,8 @@ fn compare_route_policies_catches_subtle_metric_and_community_delete_divergences
     });
     insert_permit_policy(&mut cfg, "COMM_KEEP", |_| {});
 
-    let comm_diff =
-        compare_route_policies(&cfg, "COMM_DEL", "COMM_KEEP", &BgpRouteConstraints::new())
-            .expect("must detect community-delete divergence");
+    let comm_diff = compare_route_policies(&cfg, "COMM_DEL", "COMM_KEEP", &brc())
+        .expect("must detect community-delete divergence");
     assert!(comm_diff.input_route.communities.contains("65000:999"));
     assert!(
         !comm_diff
@@ -287,7 +258,7 @@ fn compare_route_policies_catches_set_vs_add_community_via_sentinel() {
         s.add_communities = vec!["65001:100".into()];
     });
 
-    let diff = compare_route_policies(&cfg, "SET_COMM", "ADD_COMM", &BgpRouteConstraints::new())
+    let diff = compare_route_policies(&cfg, "SET_COMM", "ADD_COMM", &brc())
         .expect("set_communities vs add_communities diverges");
     assert_eq!(diff.output_a.as_ref().expect("a").communities.len(), 1);
     assert!(diff.output_b.as_ref().expect("b").communities.len() >= 2);
@@ -326,8 +297,7 @@ fn supports_acls_as_path_lists_negated_predicates_and_ipv6() {
         stmt.set_next_hop = Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)));
     });
 
-    let w = permit_rp(&cfg, "COMPLEX_V4", &BgpRouteConstraints::new(), None)
-        .expect("complex policy should be satisfiable");
+    let w = permit_rp(&cfg, "COMPLEX_V4", &brc(), None).expect("complex policy satisfiable");
     assert_eq!(w.input_route.prefix, p4("203.0.113.0/24"));
     assert_eq!(w.input_route.as_path.first(), Some(&65001));
     assert!(!w.input_route.as_path.contains(&65009));
@@ -346,7 +316,7 @@ fn supports_ipv6_prefix_space_and_match_not_prefix_lists() {
     });
 
     let psc = PrefixSpaceConstraint::with_range(p6("2001:db8::/32"), 48..=48);
-    let v6_input = BgpRouteConstraints::new().with_prefix(psc);
+    let v6_input = brc().with_prefix(psc);
     let v6_w = permit_rp(&cfg, "V6_POL", &v6_input, None).expect("v6 outside /48 permitted");
     assert_ne!(v6_w.input_route.prefix, p6("2001:db8:1::/48"));
 }
@@ -392,8 +362,7 @@ fn compare_peer_group_policies_checks_inbound_and_outbound() {
     .expect("outbound AS-path prepend divergence must be caught");
     assert!(out_diff.differences.iter().any(|d| d.contains("as_path")));
 
-    let restricted =
-        BgpRouteConstraints::new().with_prefix(PrefixSpaceConstraint::exact(p4("192.0.2.0/24")));
+    let restricted = brc().with_prefix(PrefixSpaceConstraint::exact(p4("192.0.2.0/24")));
     let out_diff_r = compare_peer_group_policies_with_input(
         &cfg,
         "TRANSIT_PRIMARY",

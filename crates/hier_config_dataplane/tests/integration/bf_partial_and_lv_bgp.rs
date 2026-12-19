@@ -15,27 +15,24 @@ use hier_config_codecs::{
 use hier_config_core::{Platform, Tree};
 use hier_config_dataplane::{
     BddArena, BgpOrigin, BgpRouteConstraints, FactoredReachabilityEngine, FddArena,
-    FlowDisposition, HeaderSpace, LOCAL_BGP_WEIGHT, RouteArena, StartLocation,
-    SymbolicReachabilityEngine, TcpFlags,
+    FlowDisposition, HeaderSpace, LOCAL_BGP_WEIGHT, RouteArena, StartLocation, TcpFlags,
 };
 use hier_config_ir::{
     BgpAggregator, DEFAULT_VRF, LoweringMode, LoweringOptions, NeutralConfig, NeutralDeviceConfig,
-    NeutralVrf, RoutePolicyAction, StructureId, StructureKind, VxlanVniConfig,
+    RoutePolicyAction, StructureId, StructureKind, VxlanVniConfig,
 };
 
 use crate::common::{
-    assert_trace_hops, bgp_has, bgp_route, dataplane_from_devices, flow_with, from_model, ip4,
-    junos_set, lower_and_roundtrip, make_iface, model_with_ifaces, permit_rp, static_ip, v4a,
+    assert_trace_hops, bgp_has, bgp_route, dataplane_from_devices, flow_with, from_model,
+    ios_bgp_rt, ip4, junos_set, lower_and_roundtrip, make_iface, model_with_ifaces, permit_rp,
+    static_ip, sym_reach, v4a, vpn_vrf,
 };
 
 fn junos_node(host: &str, rid: &str, asn: u32, ge0: &str, body: &str) -> NeutralDeviceConfig {
     let raw = format!(
-        "\
-set system host-name {host}
-set routing-options router-id {rid}
-set routing-options autonomous-system {asn}
-set interfaces ge-0/0/0 unit 0 family inet address {ge0}
-{body}"
+        "set system host-name {host}\nset routing-options router-id {rid}\n\
+         set routing-options autonomous-system {asn}\n\
+         set interfaces ge-0/0/0 unit 0 family inet address {ge0}\n{body}"
     );
     lower_and_roundtrip(Platform::JuniperJunos, &raw)
 }
@@ -46,36 +43,20 @@ fn junos_r1(body: &str) -> NeutralDeviceConfig {
 
 fn junos_r1_ebgp(export: &str, body: &str) -> NeutralDeviceConfig {
     junos_r1(&format!(
-        "{body}\
-set protocols bgp group EBGP type external
-set protocols bgp group EBGP export {export}
-set protocols bgp group EBGP neighbor 10.0.12.2 peer-as 65002
-"
+        "{body}set protocols bgp group EBGP type external\n\
+         set protocols bgp group EBGP export {export}\n\
+         set protocols bgp group EBGP neighbor 10.0.12.2 peer-as 65002\n"
     ))
 }
 
 fn junos_r2() -> NeutralDeviceConfig {
-    make_junos_peer("r2", "10.0.12.2/30", "10.0.12.1", 65002, 65001)
-}
-
-fn make_junos_peer(
-    hostname: &str,
-    iface_cidr: &str,
-    peer_ip: &str,
-    local_as: u32,
-    peer_as: u32,
-) -> NeutralDeviceConfig {
     junos_node(
-        hostname,
+        "r2",
         "192.0.2.250",
-        local_as,
-        iface_cidr,
-        &format!(
-            "\
-set protocols bgp group EBGP type external
-set protocols bgp group EBGP neighbor {peer_ip} peer-as {peer_as}
-"
-        ),
+        65002,
+        "10.0.12.2/30",
+        "set protocols bgp group EBGP type external\n\
+         set protocols bgp group EBGP neighbor 10.0.12.1 peer-as 65001\n",
     )
 }
 
@@ -97,28 +78,10 @@ fn frr_peer(spec: &str, lo_net: Option<(&str, &str)>) -> NeutralDeviceConfig {
     from_model(parse_frr_cumulus_sonic_config(&raw))
 }
 
-fn ios_bgp_rt(spec: &str, extra: &str) -> NeutralDeviceConfig {
-    let p: Vec<&str> = spec.split_whitespace().collect();
-    let (g0, rest) = p[3].split_once("->").expect("g0->peer@as");
-    let (peer, pas) = rest.split_once('@').expect("peer@as");
-    let raw = format!(
-        "hostname {}\ninterface GigabitEthernet0/0\n ip address {g0} 255.255.255.252\n\
-         router bgp {}\n bgp router-id {}\n neighbor {peer} remote-as {pas}\n{extra}",
-        p[0], p[1], p[2]
-    );
-    lower_and_roundtrip(Platform::CiscoIos, &raw)
-}
-
 fn configure_l3_vtep(cfg: &mut NeutralConfig, rd: &str, remote_lo: &str, nh: Ipv4Addr) {
     cfg.vrfs.insert(
         DEFAULT_VRF.to_string(),
-        NeutralVrf {
-            name: DEFAULT_VRF.to_string(),
-            route_distinguisher: Some(rd.to_string()),
-            import_route_targets: BTreeSet::from(["65001:50001".to_string()]),
-            export_route_targets: BTreeSet::from(["65001:50001".to_string()]),
-            ..NeutralVrf::default()
-        },
+        vpn_vrf(DEFAULT_VRF, rd, "65001:50001"),
     );
     let mut vni = VxlanVniConfig::l3(50001, DEFAULT_VRF);
     vni.source_interface = Some("lo0.0".to_string());
@@ -474,14 +437,8 @@ fn bf_2926_rfc8950_extended_nexthop_all_vendors_and_ipv4_over_ipv6_traceroute() 
 
     let mut bdd = BddArena::new();
     let header_bdd = HeaderSpace::encode_flow(&mut bdd, flow).expect("encode flow");
-    let sym = SymbolicReachabilityEngine::new(&dp)
-        .reachability(&mut bdd, &start, header_bdd)
-        .expect("symbolic reachability");
-    assert!(
-        sym.dispositions()
-            .get(&FlowDisposition::Accepted)
-            .is_some_and(|b| !b.is_false())
-    );
+    let sym = sym_reach(&dp, &mut bdd, &start, header_bdd);
+    assert!(!sym.bdd_for(FlowDisposition::Accepted).is_false());
 
     let ap_engine = FactoredReachabilityEngine::new(&dp);
     let mut fdd = FddArena::new();

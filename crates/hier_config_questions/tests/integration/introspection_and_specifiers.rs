@@ -12,11 +12,11 @@ use hier_config_core::Platform;
 use hier_config_dataplane::Dataplane;
 use hier_config_ir::{
     AaaLoginMethodList, AclAction, AclLine, BgpDynamicPeerRange, BgpNeighbor, BgpProcess,
-    DeviceRole, IpAccessList, IpPrefix, IpProtocol, Ipv6AccessList, Ipv6AclLine, LbAlgorithm,
-    LoadBalancerPool, NeutralConfig, NeutralDeviceConfig, NeutralInterface, NeutralVlan,
-    NeutralVrf, OspfArea, OspfNetwork, OspfProcess, PoolMember, PrefixList, PrefixListEntry,
-    RoutePolicy, RoutePolicyAction, RoutePolicyStatement, SecretValue, SnatMode, SnmpCommunity,
-    StpConfig, StpMode, SwitchportMode, TunnelConfig, VirtualServer, VxlanVniConfig,
+    DeviceRole, IpPrefix, IpProtocol, Ipv6AclLine, LbAlgorithm, LoadBalancerPool, NeutralConfig,
+    NeutralDeviceConfig, NeutralInterface, NeutralVlan, NeutralVrf, OspfArea, OspfNetwork,
+    OspfProcess, PoolMember, PrefixList, PrefixListEntry, RoutePolicy, RoutePolicyAction,
+    RoutePolicyStatement, SecretValue, SnatMode, SnmpCommunity, StpConfig, StpMode, SwitchportMode,
+    TunnelConfig, VirtualServer, VxlanVniConfig,
 };
 use hier_config_questions::{
     A10VirtualServerConfigurationQuestion, AaaAuthenticationLoginQuestion, AnswerValue,
@@ -38,13 +38,9 @@ use hier_config_topology::{
 };
 
 use crate::common::{
-    add_v4, col_strs, dp_from_models, find_row, ipv4_line, ipv6_line, residual_from_lines,
-    row_bool, row_str, row_u64, v4, v6_str as v6,
+    add_bgp_peer, add_ipv4_acl, add_ipv6_acl, add_v4, col_strs, dp_from_models, find_row, has_row,
+    ipv4_line, ipv6_line, residual_from_lines, row_bool, row_str, row_u64, svec, v4, v6_str as v6,
 };
-
-fn svec(xs: &[&str]) -> Vec<String> {
-    xs.iter().map(|s| (*s).to_string()).collect()
-}
 
 fn device_cfg(hostname: &str, role: DeviceRole, ip_fwd: bool, stp: StpMode) -> NeutralConfig {
     let mut cfg = NeutralConfig::new();
@@ -182,34 +178,24 @@ fn build_rich_snapshot() -> NetworkSnapshot {
     r1.overlays_mut().vxlan_vnis.insert(50100, l3_vni);
 
     // ACLs, prefix-list, route-policy
-    r1.security_mut().ipv4_acls.insert(
-        "EDGE_IN".into(),
-        IpAccessList {
-            name: "EDGE_IN".into(),
-            lines: vec![AclLine {
-                sequence: Some(10),
-                src_prefix: Some(v4(192, 0, 2, 0, 24)),
-                ..ipv4_line(AclAction::Permit, IpProtocol::Tcp)
-            }],
-        },
+    add_ipv4_acl(
+        &mut r1,
+        "EDGE_IN",
+        vec![AclLine {
+            sequence: Some(10),
+            src_prefix: Some(v4(192, 0, 2, 0, 24)),
+            ..ipv4_line(AclAction::Permit, IpProtocol::Tcp)
+        }],
     );
-    r1.security_mut().ipv4_acls.insert(
-        "EDGE_OUT".into(),
-        IpAccessList {
-            name: "EDGE_OUT".into(),
-            lines: Vec::new(),
-        },
-    );
-    r1.security_mut().ipv6_acls.insert(
-        "EDGE_V6_IN".into(),
-        Ipv6AccessList {
-            name: "EDGE_V6_IN".into(),
-            lines: vec![Ipv6AclLine {
-                sequence: Some(10),
-                src_prefix: Some(v6("2001:db8::/32")),
-                ..ipv6_line(AclAction::Permit, IpProtocol::Any)
-            }],
-        },
+    add_ipv4_acl(&mut r1, "EDGE_OUT", Vec::new());
+    add_ipv6_acl(
+        &mut r1,
+        "EDGE_V6_IN",
+        vec![Ipv6AclLine {
+            sequence: Some(10),
+            src_prefix: Some(v6("2001:db8::/32")),
+            ..ipv6_line(AclAction::Permit, IpProtocol::Any)
+        }],
     );
     r1.policy_mut()
         .prefix_lists
@@ -238,14 +224,12 @@ fn build_rich_snapshot() -> NetworkSnapshot {
         listen_range: IpPrefix::V4(v4(192, 0, 2, 0, 28)),
         peer_group: "EDGE_PEERS".into(),
     });
-    let mut nbr1 = BgpNeighbor::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 2)));
-    nbr1.remote_as = Some(65002);
+    let nbr1 = add_bgp_peer(&mut bgp1, "192.0.2.2", 65002);
     nbr1.import_policy = Some("RM_IN".into());
     nbr1.export_policy = Some("RM_EXPORT".into());
     nbr1.next_hop_self = true;
     nbr1.send_community = true;
     nbr1.password = Some(SecretValue::new("bgp-secret-key"));
-    bgp1.neighbors.insert(nbr1.peer_ip, nbr1);
     r1.routing.bgp_processes.push(bgp1);
 
     // OSPF on r1
@@ -332,13 +316,7 @@ fn build_rich_snapshot() -> NetworkSnapshot {
         v4(192, 0, 2, 2, 30),
     );
     add_mtu_v4(&mut r2, "Ethernet1", Some(1400), v4(203, 0, 113, 2, 30)).enabled = Some(false);
-    r2.security_mut().ipv4_acls.insert(
-        "EDGE_IN".into(),
-        IpAccessList {
-            name: "EDGE_IN".into(),
-            lines: Vec::new(),
-        },
-    );
+    add_ipv4_acl(&mut r2, "EDGE_IN", Vec::new());
     r2.policy_mut()
         .prefix_lists
         .insert("PL_CORP".into(), pl_corp());
@@ -347,10 +325,7 @@ fn build_rich_snapshot() -> NetworkSnapshot {
     let mut bgp2 = BgpProcess::new(65002);
     bgp2.router_id = Some(Ipv4Addr::new(203, 0, 113, 2));
     bgp2.multipath_relax = true;
-    let mut nbr2 = BgpNeighbor::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)));
-    nbr2.remote_as = Some(65001);
-    nbr2.password = Some(SecretValue::new("bgp-secret-key"));
-    bgp2.neighbors.insert(nbr2.peer_ip, nbr2);
+    add_bgp_peer(&mut bgp2, "192.0.2.1", 65001).password = Some(SecretValue::new("bgp-secret-key"));
     let nbr_bad = BgpNeighbor::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 99)));
     bgp2.neighbors.insert(nbr_bad.peer_ip, nbr_bad);
     r2.routing.bgp_processes.push(bgp2);
@@ -768,24 +743,30 @@ fn protocol_and_appliance_questions() {
 
     // 16. BgpSessionStatusQuestion
     let bgp_status = BgpSessionStatusQuestion::new().execute(&dp);
-    assert!(bgp_status.rows().iter().any(|r| {
-        row_str(r, "node") == Some("edge-r1")
-            && row_str(r, "established_status") == Some("ESTABLISHED")
-    }));
-    assert!(bgp_status.rows().iter().any(|r| {
-        row_str(r, "node") == Some("edge-r2")
-            && row_str(r, "established_status") == Some("NOT_COMPATIBLE")
-    }));
+    assert!(has_row(
+        &bgp_status,
+        &[("node", "edge-r1"), ("established_status", "ESTABLISHED")]
+    ));
+    assert!(has_row(
+        &bgp_status,
+        &[
+            ("node", "edge-r2"),
+            ("established_status", "NOT_COMPATIBLE")
+        ]
+    ));
 
     // 17-19. OSPF Process / Area / Interface Configuration
-    let ospf_proc = OspfProcessConfigurationQuestion::new().execute(&snap);
-    assert_eq!(ospf_proc.len(), 1);
+    assert_eq!(
+        OspfProcessConfigurationQuestion::new().execute(&snap).len(),
+        1
+    );
 
     let ospf_area = OspfAreaConfigurationQuestion::new().execute(&snap);
     assert_eq!(ospf_area.len(), 2);
-    assert!(ospf_area.rows().iter().any(|r| {
-        row_str(r, "area") == Some("0.0.0.10") && row_str(r, "area_type") == Some("STUB")
-    }));
+    assert!(has_row(
+        &ospf_area,
+        &[("area", "0.0.0.10"), ("area_type", "STUB")]
+    ));
 
     let ospf_iface = OspfInterfaceConfigurationQuestion::new().execute(&snap);
     assert_eq!(ospf_iface.len(), 2);
@@ -845,60 +826,47 @@ fn appliance_aaa_and_snmp_questions() {
 
 #[test]
 fn ipsec_session_status_established_mismatch_and_missing() {
-    let mut a = NeutralConfig::new();
-    add_v4(&mut a, "GigabitEthernet0/0", "192.0.2.1/30");
-    let mut a_tun0 = tunnel_iface(
-        "Tunnel0",
-        Some("192.0.2.1"),
-        Some("192.0.2.2"),
-        Some("PROF1"),
-        Some("shared-psk"),
+    let mk_gw = |link: Option<&str>, tunnels: &[(&str, &str, &str, &str, Option<&str>)]| {
+        let mut cfg = NeutralConfig::new();
+        if let Some(cidr) = link {
+            add_v4(&mut cfg, "GigabitEthernet0/0", cidr);
+        }
+        for &(name, src, dst, psk, tun_cidr) in tunnels {
+            let mut t = tunnel_iface(name, Some(src), Some(dst), Some("PROF1"), Some(psk));
+            if let Some(c) = tun_cidr {
+                t.l3_mut().ipv4_addresses.push(c.parse().expect("v4"));
+            }
+            cfg.interfaces.insert(name.into(), t);
+        }
+        cfg
+    };
+    let a = mk_gw(
+        Some("192.0.2.1/30"),
+        &[
+            (
+                "Tunnel0",
+                "192.0.2.1",
+                "192.0.2.2",
+                "shared-psk",
+                Some("198.51.100.1/30"),
+            ),
+            ("Tunnel1", "192.0.2.1", "203.0.113.99", "orphan-psk", None),
+            ("Tunnel2", "192.0.2.1", "192.0.2.6", "psk-alpha", None),
+        ],
     );
-    a_tun0.l3_mut().ipv4_addresses.push(v4(198, 51, 100, 1, 30));
-    a.interfaces.insert("Tunnel0".into(), a_tun0);
-    a.interfaces.insert(
-        "Tunnel1".into(),
-        tunnel_iface(
-            "Tunnel1",
-            Some("192.0.2.1"),
-            Some("203.0.113.99"),
-            Some("PROF1"),
-            Some("orphan-psk"),
-        ),
+    let b = mk_gw(
+        Some("192.0.2.2/30"),
+        &[(
+            "Tunnel0",
+            "192.0.2.2",
+            "192.0.2.1",
+            "shared-psk",
+            Some("198.51.100.2/30"),
+        )],
     );
-    a.interfaces.insert(
-        "Tunnel2".into(),
-        tunnel_iface(
-            "Tunnel2",
-            Some("192.0.2.1"),
-            Some("192.0.2.6"),
-            Some("PROF1"),
-            Some("psk-alpha"),
-        ),
-    );
-
-    let mut b = NeutralConfig::new();
-    add_v4(&mut b, "GigabitEthernet0/0", "192.0.2.2/30");
-    let mut b_tun0 = tunnel_iface(
-        "Tunnel0",
-        Some("192.0.2.2"),
-        Some("192.0.2.1"),
-        Some("PROF1"),
-        Some("shared-psk"),
-    );
-    b_tun0.l3_mut().ipv4_addresses.push(v4(198, 51, 100, 2, 30));
-    b.interfaces.insert("Tunnel0".into(), b_tun0);
-
-    let mut c = NeutralConfig::new();
-    c.interfaces.insert(
-        "Tunnel2".into(),
-        tunnel_iface(
-            "Tunnel2",
-            Some("192.0.2.6"),
-            Some("192.0.2.1"),
-            Some("PROF1"),
-            Some("psk-beta"),
-        ),
+    let c = mk_gw(
+        None,
+        &[("Tunnel2", "192.0.2.6", "192.0.2.1", "psk-beta", None)],
     );
 
     let (_, dp) = dp_from_models([("gw-a", a), ("gw-b", b), ("gw-c", c)]);
@@ -1124,22 +1092,14 @@ fn introspection_builder_filters_and_edge_branches() {
             .execute(&snap);
     }
 
-    // Warnings on extra-sw1: undefined_vrf + undefined_lb_pool + unmodeled_residual_line
+    // Builder filters across remaining questions
+    let extra_node = svec(&["extra-sw1"]);
     assert!(
         ViConversionWarningQuestion::new()
-            .with_nodes(svec(&["extra-sw1"]))
+            .with_nodes(extra_node.clone())
             .execute(&snap)
             .len()
             >= 3
-    );
-
-    // Builder filters across remaining questions
-    assert_eq!(
-        FileParseStatusQuestion::new()
-            .with_nodes(svec(&["extra-sw1"]))
-            .execute(&snap)
-            .len(),
-        1
     );
     assert!(
         !InitIssuesQuestion::new()
@@ -1147,65 +1107,52 @@ fn introspection_builder_filters_and_edge_branches() {
             .execute(&snap)
             .is_empty()
     );
-    assert_eq!(
-        ViConversionStatusQuestion::new()
-            .with_nodes(svec(&["extra-sw1"]))
-            .execute(&snap)
-            .len(),
-        1
-    );
-    assert_eq!(
-        SwitchedVlanPropertiesQuestion::new()
-            .with_nodes(svec(&["extra-sw1"]))
-            .execute(&snap)
-            .len(),
-        1
-    );
-    assert_eq!(
-        OspfAreaConfigurationQuestion::new()
-            .with_nodes(svec(&["extra-sw1"]))
-            .execute(&snap)
-            .len(),
-        1
-    );
     assert!(
         !BgpSessionStatusQuestion::new()
             .with_status(svec(&["ESTABLISHED"]))
             .execute(&dp)
             .is_empty()
     );
-    assert_eq!(
+    for len in [
+        FileParseStatusQuestion::new()
+            .with_nodes(extra_node.clone())
+            .execute(&snap)
+            .len(),
+        ViConversionStatusQuestion::new()
+            .with_nodes(extra_node.clone())
+            .execute(&snap)
+            .len(),
+        SwitchedVlanPropertiesQuestion::new()
+            .with_nodes(extra_node.clone())
+            .execute(&snap)
+            .len(),
+        OspfAreaConfigurationQuestion::new()
+            .with_nodes(extra_node.clone())
+            .execute(&snap)
+            .len(),
         A10VirtualServerConfigurationQuestion::new()
-            .with_nodes(svec(&["extra-sw1"]))
+            .with_nodes(extra_node.clone())
             .with_vips(vec![IpAddr::V4(Ipv4Addr::new(203, 0, 113, 60))])
             .execute(&dp)
             .len(),
-        1
-    );
-    assert_eq!(
         SnmpCommunityClientsQuestion::new()
-            .with_nodes(svec(&["extra-sw1"]))
+            .with_nodes(extra_node)
             .with_communities(svec(&["rw-comm"]))
             .execute(&snap)
             .len(),
-        1
-    );
-    assert_eq!(
         UserProvidedLayer1EdgesQuestion::new()
             .with_nodes(svec(&["edge-r3"]))
             .execute(&snap)
             .len(),
-        1
-    );
-    assert_eq!(
         CompareSameNameQuestion::new()
             .with_nodes(svec(&["edge-r1", "edge-r2"]))
             .with_structure_types(svec(&["ipv4_acl"]))
             .with_names(svec(&["EDGE_IN"]))
             .execute(&snap)
             .len(),
-        1
-    );
+    ] {
+        assert_eq!(len, 1);
+    }
 }
 
 #[test]

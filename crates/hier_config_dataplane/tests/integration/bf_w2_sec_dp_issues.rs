@@ -3,7 +3,6 @@
 //! - `#8859`, `#8078`, `#6186`, `#8764`, `#8904`, `#5233`, `#7511`, `#7884`, `#2292`, `#2837`,
 //!   `#5371`, `#8943`.
 
-use std::net::Ipv4Addr;
 use std::sync::Arc;
 
 use hier_config_dataplane::Dataplane;
@@ -23,17 +22,17 @@ use hier_config_dataplane::traceroute::{
 use hier_config_ir::firewall::{ApplicationGroup, FilterInterfaceMatch, InterfaceFilterContext};
 use hier_config_ir::{
     AclAction, AclLine, DEFAULT_VRF, IpAccessList, IpProtocol, NatDirection, NatKind,
-    NeutralConfig, NeutralDeviceConfig, NeutralInterface, PbrEntry, PbrPolicy, PortRange,
-    SecurityZone, ServiceObjectEntry, ServiceObjectGroup, TcpFlags as IrTcpFlags,
-    TransparentBridgeChain, ZonePolicyRule,
+    NeutralConfig, NeutralInterface, PbrPolicy, PortRange, SecurityZone, ServiceObjectEntry,
+    ServiceObjectGroup, TcpFlags as IrTcpFlags, TransparentBridgeChain, ZonePolicyRule,
 };
-use hier_config_topology::{Layer1Topology, NetworkSnapshot, NodeInterface};
+use hier_config_topology::NetworkSnapshot;
 
 use crate::common::{
     add_zones, assert_trace_disp, attach_acl, bdd_dst_port, bdd_dst_v4, dataplane_from_models,
-    empty_acl_line, fw_two_hosts, host_v4 as host_ep, insert_acl, ip4 as v4, make_iface,
-    make_nat_rule, model_with_ifaces, router_v4, static_discard, static_iface,
-    tcp_flow_ip as tcp_syn, udp_flow_ip, v4a,
+    eval_bdd, from_model, fw_two_hosts, host_v4 as host_ep, insert_acl, ip4 as v4, l1_dp,
+    make_iface, make_nat_rule, model_with_ifaces, pbr_entry, proto_port_line, router_v4,
+    static_discard, static_iface, sym_reach, tcp_flow_ip as tcp_syn, tcp_port_line, udp_flow_ip,
+    v4a,
 };
 
 fn acl_line(
@@ -43,20 +42,11 @@ fn acl_line(
     dst_port: Option<u16>,
     tcp_flags: Option<IrTcpFlags>,
 ) -> AclLine {
-    let mut line = empty_acl_line(action);
-    line.name = Some(name.to_string());
-    line.protocol = protocol;
-    line.dst_ports = dst_port.map_or_default(|p| vec![PortRange::single(p)]);
-    line.tcp_flags = tcp_flags;
-    line
-}
-
-fn eval_bdd(
-    arena: &BddArena,
-    bdd: hier_config_dataplane::bdd::BddId,
-    flow: hier_config_dataplane::Flow,
-) -> bool {
-    HeaderSpace::eval_flow(arena, bdd, flow)
+    AclLine {
+        name: Some(name.to_string()),
+        tcp_flags,
+        ..proto_port_line(action, protocol, dst_port)
+    }
 }
 
 // #8859: Bidirectional reachability with post-NAT dst IP & reverse NAT
@@ -507,25 +497,19 @@ fn issue_5233_required_and_forbidden_transit_nodes_in_symbolic_bdd() {
     insert_acl(
         &mut r1,
         "MATCH_HTTPS",
-        vec![acl_line(
-            "HTTPS",
-            AclAction::Permit,
-            IpProtocol::Tcp,
-            Some(443),
-            None,
-        )],
+        vec![tcp_port_line(AclAction::Permit, 443)],
     );
     r1.overlays_mut().pbr_policies.insert(
         "ROUTE_HTTPS_TO_FW".to_string(),
         PbrPolicy {
             name: "ROUTE_HTTPS_TO_FW".to_string(),
-            entries: vec![PbrEntry {
-                sequence: Some(10),
-                match_acl: Some("MATCH_HTTPS".to_string()),
-                set_next_hop: Some(v4(10, 0, 1, 2)),
-                set_next_vrf: None,
-                drop: false,
-            }],
+            entries: vec![pbr_entry(
+                10,
+                "MATCH_HTTPS",
+                Some(v4(10, 0, 1, 2)),
+                None,
+                false,
+            )],
         },
     );
     let fw1 = router_v4(
@@ -544,10 +528,10 @@ fn issue_5233_required_and_forbidden_transit_nodes_in_symbolic_bdd() {
         &[],
     );
     let snapshot = NetworkSnapshot::new()
-        .with_device("r1", NeutralDeviceConfig::from_model(r1))
-        .with_device("fw1", NeutralDeviceConfig::from_model(fw1))
-        .with_device("bypass", NeutralDeviceConfig::from_model(bypass))
-        .with_device("r2", NeutralDeviceConfig::from_model(r2))
+        .with_device("r1", from_model(r1))
+        .with_device("fw1", from_model(fw1))
+        .with_device("bypass", from_model(bypass))
+        .with_device("r2", from_model(r2))
         .with_host(host_ep("client", "10.0.0.10/24", v4a(10, 0, 0, 1)))
         .with_host(host_ep("server", "10.0.4.10/24", v4a(10, 0, 4, 1)));
     let dp = Dataplane::from_snapshot(&snapshot);
@@ -742,10 +726,8 @@ fn issue_2837_junos_custom_application_and_application_set_concrete_and_symbolic
                 name: name.to_string(),
                 entries: vec![ServiceObjectEntry {
                     protocol,
-                    src_ports: vec![],
                     dst_ports: vec![PortRange::single(port)],
-                    icmp_type: None,
-                    icmp_code: None,
+                    ..ServiceObjectEntry::default()
                 }],
                 nested_groups: vec![],
             }),
@@ -818,50 +800,40 @@ fn issue_5371_panos_virtual_wire_zone_policy_concrete_and_symbolic() {
             .with_dst_port(PortRange::single(443)),
     ));
 
-    let l1 = Layer1Topology::new()
-        .with_bidirectional_edge(
-            NodeInterface::new("r_a", "Eth1"),
-            NodeInterface::new("vfw", "ethernet1/1"),
-        )
-        .with_bidirectional_edge(
-            NodeInterface::new("vfw", "ethernet1/2"),
-            NodeInterface::new("r_z", "Eth1"),
-        );
-
-    let snap = NetworkSnapshot::new()
-        .with_device("r_a", NeutralDeviceConfig::from_model(r_a))
-        .with_device("vfw", NeutralDeviceConfig::from_model(vfw))
-        .with_device("r_z", NeutralDeviceConfig::from_model(r_z))
-        .with_layer1(l1);
-    let dp = Dataplane::from_snapshot(&snap);
+    let dp = l1_dp(
+        [
+            ("r_a", from_model(r_a)),
+            ("vfw", from_model(vfw)),
+            ("r_z", from_model(r_z)),
+        ],
+        &[
+            ("r_a", "Eth1", "vfw", "ethernet1/1"),
+            ("vfw", "ethernet1/2", "r_z", "Eth1"),
+        ],
+    );
 
     let start = StartLocation::node_vrf("r_a", DEFAULT_VRF);
     let https_flow = tcp_syn(v4(10, 0, 0, 1), v4(10, 0, 0, 2), 51000, 443);
     let ssh_flow = tcp_syn(v4(10, 0, 0, 1), v4(10, 0, 0, 2), 51001, 22);
 
-    let tracer = TracerouteEngine::new(&dp);
-    let https_traces = tracer.trace(&start, https_flow);
-    assert_eq!(https_traces.len(), 1);
-    assert_eq!(https_traces[0].disposition, FlowDisposition::Accepted);
-    let vfw_hop = https_traces[0]
+    let https_trace = assert_trace_disp(&dp, "r_a", https_flow, FlowDisposition::Accepted);
+    let vfw_hop = https_trace
         .hops
         .iter()
         .find(|h| h.node == "vfw")
-        .expect("vfw hop");
+        .expect("vfw");
     assert!(vfw_hop.steps.iter().any(|s| matches!(
         s,
         TraceHopStep::PermittedByZonePolicy { src_zone, dst_zone, rule_name, .. }
             if src_zone == "VW_TRUST" && dst_zone == "VW_UNTRUST" && rule_name.as_deref() == Some("allow-vw-https")
     )));
 
-    let ssh_traces = tracer.trace(&start, ssh_flow);
-    assert_eq!(ssh_traces.len(), 1);
-    assert_eq!(ssh_traces[0].disposition, FlowDisposition::DeniedIn);
-    let vfw_deny = ssh_traces[0]
+    let ssh_trace = assert_trace_disp(&dp, "r_a", ssh_flow, FlowDisposition::DeniedIn);
+    let vfw_deny = ssh_trace
         .hops
         .iter()
         .find(|h| h.node == "vfw")
-        .expect("vfw deny hop");
+        .expect("vfw deny");
     assert!(vfw_deny.steps.iter().any(|s| matches!(
         s,
         TraceHopStep::DeniedByZonePolicy { src_zone, dst_zone, .. }
@@ -870,9 +842,7 @@ fn issue_5371_panos_virtual_wire_zone_policy_concrete_and_symbolic() {
 
     let mut arena = BddArena::new();
     let dst_bdd = bdd_dst_v4(&mut arena, "10.0.0.2/32");
-    let sym = SymbolicReachabilityEngine::new(&dp)
-        .reachability(&mut arena, &start, dst_bdd)
-        .unwrap();
+    let sym = sym_reach(&dp, &mut arena, &start, dst_bdd);
     let (acc, den) = (
         sym.bdd_for(FlowDisposition::Accepted),
         sym.bdd_for(FlowDisposition::DeniedIn),
@@ -895,9 +865,9 @@ fn issue_8943_fortios_secondary_ip_subnet_traceroute_no_false_neighbor_unreachab
         .insert("mgmt".to_string(), NeutralInterface::new("mgmt"));
 
     let snap = NetworkSnapshot::new()
-        .with_device("fgt1", NeutralDeviceConfig::from_model(fgt))
-        .with_host(host_ep("host1", "10.1.0.10/24", Ipv4Addr::new(10, 1, 0, 1)))
-        .with_host(host_ep("host2", "10.2.0.20/24", Ipv4Addr::new(10, 2, 0, 1)));
+        .with_device("fgt1", from_model(fgt))
+        .with_host(host_ep("host1", "10.1.0.10/24", v4a(10, 1, 0, 1)))
+        .with_host(host_ep("host2", "10.2.0.20/24", v4a(10, 2, 0, 1)));
     let dp = Dataplane::from_snapshot(&snap);
     assert_trace_disp(
         &dp,
