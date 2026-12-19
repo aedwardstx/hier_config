@@ -18,7 +18,7 @@ l3_topology(active_ifaces_hash, l1_hash)  -> Layer3Topology
 - **Database as Persistent Cache, RAM as Working Set:** Query outputs are persisted in the SQLite/PostgreSQL blob store keyed by `(query_kind, input_blake3_hash)`. Active worker RAM holds only an LRU working set of hot results.
 - **Early-Cutoff Invalidation:** If a PR edits a device's banner, SNMP community, or interface description, `parsed_neutral` recomputes for that single device, produces an **identical** `routing_inputs_hash`, and cuts off invalidation immediately—zero topology, RIB, FIB, or BDD work runs.
 - **Cross-Branch Cache Reuse:** Two unrelated PR branches touching different pods automatically share 99.9% of their memoized query results through content addressing.
-- **Goal-Directed Backward Pull (Working in Reverse from the Question):** Rather than pushing an entire commit forward through parsing, topology synthesis, and convergence, every `Question` declares its **demand descriptor** (`NodeScope::Explicit(k)`, `NodeScope::OneHopNeighborhood(k)`, `NodeScope::FlowCone(src, dst)`, or `NodeScope::FleetDiff(base, target)`). Evaluating `answer(question, commit_ref)` pulls only the upstream Salsa queries required by that descriptor—fetching raw configs, `LLDP`/`ARP` fact slices, and inventory records from Git/S3 lazily on cache miss (see [Service Exposure Section 7](service-exposure.md#7-demand-driven-branch-commit-query-service-working-in-reverse)).
+- **Goal-Directed Backward Pull (Working in Reverse from the Question):** Rather than pushing an entire commit forward through parsing, topology synthesis, and convergence, every `Question` declares its **demand descriptor** (`NodeScope::Explicit(k)`, `NodeScope::OneHopNeighborhood(k)`, `NodeScope::FlowCone(src, dst)`, or `NodeScope::FleetDiff(base, target)`). Evaluating `answer(question, commit_ref)` pulls only the upstream Salsa queries required by that descriptor—fetching raw configs, `LLDP`/`ARP` fact slices, and inventory records from Git/S3 lazily on cache miss (see [Unified API, UI & MCP Section 9](service-ui-and-mcp.md#9-demand-driven-branch-commit-query-service-working-in-reverse)).
 - **Transparent Dormant-Structure Auto-Hydration:** Fast forwarding queries evaluate `parsed_neutral(blob_hash, LoweringMode::ActiveOnly)` by default; if an introspection or policy-comparison question (`UnusedStructuresQuestion`, `CompareFiltersQuestion`, `TestRoutePoliciesQuestion`) asks about an unbound ACL or route-map recorded in `dormant_structures`, Salsa transparently upgrades **only that single device** to `LoweringMode::Full` without invalidating its `routing_inputs_hash` or FIB.
 
 ---
@@ -39,7 +39,7 @@ GROUP BY device, vrf
 HAVING COUNT(DISTINCT next_hop_node) < 2;
 ```
 
-- **Zero-Copy Arrow Flight Integration:** Because FIBs and answers are already stored in Arrow format, [Programmatic Service Exposure](service-exposure.md) streams results over Arrow Flight into Polars, DuckDB, or Pandas with zero serialization overhead.
+- **Zero-Copy Arrow Flight Integration:** Because FIBs and answers are already stored in Arrow format, [Unified API, UI & MCP](service-ui-and-mcp.md) streams results over Arrow Flight into Polars, DuckDB, or Pandas with zero serialization overhead.
 
 ---
 

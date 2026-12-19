@@ -48,7 +48,7 @@ plugins:
         ideation/symbolic-engine-architecture.md: experimental/architecture/symbolic-engine-architecture.md
         ideation/query-engine-and-symmetry.md: experimental/roadmap/query-engine-and-symmetry.md
         ideation/branching-and-storage.md: experimental/roadmap/branching-and-storage.md
-        ideation/service-exposure.md: experimental/roadmap/service-exposure.md
+        ideation/service-exposure.md: experimental/roadmap/service-ui-and-mcp.md
         ideation/compiler-optimizer-and-ecosystem.md: experimental/roadmap/compiler-optimizer-and-ecosystem.md
         architecture/index.md: experimental/architecture/index.md
         architecture/memory-and-data-structures.md: experimental/architecture/memory-and-data-structures.md
@@ -57,7 +57,7 @@ plugins:
         architecture/million-device-scale.md: experimental/roadmap/million-device-scale.md
         architecture/query-engine-and-symmetry.md: experimental/roadmap/query-engine-and-symmetry.md
         architecture/branching-and-storage.md: experimental/roadmap/branching-and-storage.md
-        architecture/service-exposure.md: experimental/roadmap/service-exposure.md
+        architecture/service-exposure.md: experimental/roadmap/service-ui-and-mcp.md
         architecture/compiler-optimizer-and-ecosystem.md: experimental/roadmap/compiler-optimizer-and-ecosystem.md
         roadmap/index.md: experimental/roadmap/index.md
         roadmap/prioritized-master-backlog.md: experimental/roadmap/prioritized-master-backlog.md
@@ -66,7 +66,9 @@ plugins:
         roadmap/million-device-scale.md: experimental/roadmap/million-device-scale.md
         roadmap/query-engine-and-symmetry.md: experimental/roadmap/query-engine-and-symmetry.md
         roadmap/branching-and-storage.md: experimental/roadmap/branching-and-storage.md
-        roadmap/service-exposure.md: experimental/roadmap/service-exposure.md
+        roadmap/service-exposure.md: experimental/roadmap/service-ui-and-mcp.md
+        experimental/roadmap/service-exposure.md: experimental/roadmap/service-ui-and-mcp.md
+        experimental/roadmap/interactive-leptos-ui.md: experimental/roadmap/service-ui-and-mcp.md
         roadmap/compiler-optimizer-and-ecosystem.md: experimental/roadmap/compiler-optimizer-and-ecosystem.md
         roadmap/topology-visualization.md: experimental/roadmap/topology-visualization.md
         roadmap/roadmap-and-landscape.md: experimental/roadmap/roadmap-and-landscape.md
@@ -147,10 +149,9 @@ nav:
           - Scaling to 1,000,000 Devices: experimental/roadmap/million-device-scale.md
           - Query Engine & Fleet Symmetry: experimental/roadmap/query-engine-and-symmetry.md
           - Topology Branching & Storage: experimental/roadmap/branching-and-storage.md
-          - Programmatic Service Exposure: experimental/roadmap/service-exposure.md
+          - API, Interactive Leptos UI & MCP: experimental/roadmap/service-ui-and-mcp.md
           - Compiler, Optimizer & Ecosystem: experimental/roadmap/compiler-optimizer-and-ecosystem.md
           - Topology Visualization: experimental/roadmap/topology-visualization.md
-          - Interactive Leptos UI: experimental/roadmap/interactive-leptos-ui.md
           - Roadmap & Landscape: experimental/roadmap/roadmap-and-landscape.md
           - Remaining Batfish Parity Backlog: experimental/roadmap/batfish-remaining-parity-backlog.md
           - Batfish Open Issues Catalog: experimental/roadmap/batfish-open-issues.md
