@@ -1,7 +1,7 @@
-use hier_config_ir::{
-    DEFAULT_VRF, IpPrefix, Ipv4Prefix, Ipv6Prefix, NeutralConfig, NeutralDeviceConfig,
-    NeutralInterface, NeutralVlan, SwitchportMode,
+use crate::common::{
+    access_iface, device_with_interfaces, routed_iface, svi_iface, trunk_iface, v4, v6,
 };
+use hier_config_ir::{DEFAULT_VRF, IpPrefix, NeutralInterface, NeutralVlan};
 use hier_config_topology::layer2::parse_svi_vlan;
 use hier_config_topology::layer3::{is_valid_ipv4_peering_address, is_valid_ipv6_peering_address};
 use hier_config_topology::{
@@ -9,54 +9,6 @@ use hier_config_topology::{
 };
 use std::collections::BTreeSet;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
-
-fn v4(s: &str) -> Ipv4Prefix {
-    s.parse().expect("valid IPv4 prefix")
-}
-
-fn v6(s: &str) -> Ipv6Prefix {
-    s.parse().expect("valid IPv6 prefix")
-}
-
-fn routed_iface(name: &str, ipv4: &[&str]) -> NeutralInterface {
-    let mut iface = NeutralInterface::new(name);
-    iface.l2_mut().mode = Some(SwitchportMode::Routed);
-    iface.l3_mut().ipv4_addresses = ipv4.iter().map(|s| v4(s)).collect();
-    iface
-}
-
-fn access_iface(name: &str, vlan: u16) -> NeutralInterface {
-    let mut iface = NeutralInterface::new(name);
-    iface.l2_mut().mode = Some(SwitchportMode::Access);
-    iface.l2_mut().access_vlan = Some(vlan);
-    iface
-}
-
-fn trunk_iface(name: &str, native: Option<u16>, allowed: &[u16]) -> NeutralInterface {
-    let mut iface = NeutralInterface::new(name);
-    iface.l2_mut().mode = Some(SwitchportMode::Trunk);
-    iface.l2_mut().native_vlan = native;
-    iface.l2_mut().allowed_vlans = allowed.iter().copied().collect();
-    iface
-}
-
-fn svi_iface(name: &str, ipv4: &str) -> NeutralInterface {
-    let mut iface = NeutralInterface::new(name);
-    iface.l3_mut().ipv4_addresses.push(v4(ipv4));
-    iface
-}
-
-fn device_with_interfaces(
-    hostname: &str,
-    interfaces: impl IntoIterator<Item = NeutralInterface>,
-) -> NeutralDeviceConfig {
-    let mut cfg = NeutralConfig::new();
-    cfg.system.hostname = Some(hostname.to_string());
-    for iface in interfaces {
-        cfg.interfaces.insert(iface.name.clone(), iface);
-    }
-    NeutralDeviceConfig::from_model(cfg)
-}
 
 #[test]
 fn shutdown_interface_prunes_l1_l2_and_l3_edges() {

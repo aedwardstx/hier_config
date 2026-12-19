@@ -1,0 +1,163 @@
+#![allow(dead_code)]
+
+use hier_config_core::Platform;
+use hier_config_ir::{
+    FhrpProtocol, FirstHopRedundancyGroup, Ipv4Prefix, Ipv6Prefix, NeutralConfig,
+    NeutralDeviceConfig, NeutralInterface, NeutralVlan, ResidualConfig, SecretValue,
+    SwitchportMode, TunnelConfig,
+};
+use hier_config_topology::{Layer1Edge, Layer1Topology, NodeInterface};
+use std::net::{IpAddr, Ipv4Addr};
+
+pub(crate) fn v4(s: &str) -> Ipv4Prefix {
+    s.parse().expect("valid IPv4 prefix")
+}
+
+pub(crate) fn v6(s: &str) -> Ipv6Prefix {
+    s.parse().expect("valid IPv6 prefix")
+}
+
+pub(crate) fn ip4(a: u8, b: u8, c: u8, d: u8) -> IpAddr {
+    IpAddr::V4(Ipv4Addr::new(a, b, c, d))
+}
+
+pub(crate) fn ni(node: &str, iface: &str) -> NodeInterface {
+    NodeInterface::new(node, iface)
+}
+
+pub(crate) fn routed_iface(name: &str, ipv4: &[&str]) -> NeutralInterface {
+    let mut iface = NeutralInterface::new(name);
+    iface.l2_mut().mode = Some(SwitchportMode::Routed);
+    iface.l3_mut().ipv4_addresses = ipv4.iter().map(|s| v4(s)).collect();
+    iface
+}
+
+pub(crate) fn routed_iface1(name: &str, ipv4: &str) -> NeutralInterface {
+    routed_iface(name, &[ipv4])
+}
+
+pub(crate) fn access_iface(name: &str, vlan: u16) -> NeutralInterface {
+    let mut iface = NeutralInterface::new(name);
+    iface.l2_mut().mode = Some(SwitchportMode::Access);
+    iface.l2_mut().access_vlan = Some(vlan);
+    iface
+}
+
+pub(crate) fn trunk_iface(name: &str, native: Option<u16>, allowed: &[u16]) -> NeutralInterface {
+    let mut iface = NeutralInterface::new(name);
+    iface.l2_mut().mode = Some(SwitchportMode::Trunk);
+    iface.l2_mut().native_vlan = native;
+    iface.l2_mut().allowed_vlans = allowed.iter().copied().collect();
+    iface
+}
+
+pub(crate) fn svi_iface(name: &str, ipv4: &str) -> NeutralInterface {
+    let mut iface = NeutralInterface::new(name);
+    iface.l3_mut().ipv4_addresses.push(v4(ipv4));
+    iface
+}
+
+pub(crate) fn dot1q_subiface(name: &str, vlan: u16, ipv4: &str) -> NeutralInterface {
+    let mut iface = NeutralInterface::new(name);
+    iface.l2_mut().native_vlan = Some(vlan);
+    iface.l3_mut().ipv4_addresses.push(v4(ipv4));
+    iface
+}
+
+pub(crate) fn bundle_member_iface(name: &str, bundle_id: &str) -> NeutralInterface {
+    let mut iface = NeutralInterface::new(name);
+    iface.set_bundle_id(bundle_id.to_string());
+    iface
+}
+
+pub(crate) fn fhrp_v6_iface(
+    name: &str,
+    ipv6: &str,
+    protocol: FhrpProtocol,
+    group_id: u16,
+    virtual_ip: IpAddr,
+    priority: u16,
+) -> NeutralInterface {
+    let mut iface = NeutralInterface::new(name);
+    iface.l3_mut().ipv6_addresses.push(v6(ipv6));
+    iface
+        .protocols_mut()
+        .fhrp_groups
+        .push(FirstHopRedundancyGroup {
+            protocol,
+            group_id,
+            virtual_ip,
+            priority,
+            preempt: true,
+        });
+    iface
+}
+
+pub(crate) fn tunnel_iface(
+    name: &str,
+    ipv4: Option<&str>,
+    source_ip: IpAddr,
+    destination_ip: IpAddr,
+    ipsec: Option<(&str, &str)>,
+) -> NeutralInterface {
+    let mut iface = NeutralInterface::new(name);
+    if let Some(ip) = ipv4 {
+        iface.l3_mut().ipv4_addresses.push(v4(ip));
+    }
+    iface.tunnel = Some(Box::new(TunnelConfig {
+        source_ip: Some(source_ip),
+        destination_ip: Some(destination_ip),
+        tunnel_key: None,
+        ipsec_profile: ipsec.map(|(p, _)| p.to_string()),
+        pre_shared_key: ipsec.map(|(_, k)| SecretValue::new(k)),
+    }));
+    iface
+}
+
+pub(crate) fn model_with_interfaces(
+    hostname: Option<&str>,
+    vlans: &[u16],
+    interfaces: impl IntoIterator<Item = NeutralInterface>,
+) -> NeutralConfig {
+    let mut cfg = NeutralConfig::new();
+    cfg.system.hostname = hostname.map(str::to_string);
+    for &vid in vlans {
+        cfg.switching_mut().vlans.insert(vid, NeutralVlan::new(vid));
+    }
+    for iface in interfaces {
+        cfg.interfaces.insert(iface.name.clone(), iface);
+    }
+    cfg
+}
+
+pub(crate) fn device_with_interfaces(
+    hostname: &str,
+    interfaces: impl IntoIterator<Item = NeutralInterface>,
+) -> NeutralDeviceConfig {
+    NeutralDeviceConfig::from_model(model_with_interfaces(Some(hostname), &[], interfaces))
+}
+
+pub(crate) fn device_with_platform(
+    model: NeutralConfig,
+    platform: Platform,
+) -> NeutralDeviceConfig {
+    let mut residual = ResidualConfig::empty();
+    residual.source_platform = Some(platform);
+    NeutralDeviceConfig::new(model, residual)
+}
+
+pub(crate) fn l1_bidir(edges: &[(&str, &str, &str, &str)]) -> Layer1Topology {
+    let mut l1 = Layer1Topology::new();
+    for &(n1, i1, n2, i2) in edges {
+        l1.add_bidirectional_edge(ni(n1, i1), ni(n2, i2));
+    }
+    l1
+}
+
+pub(crate) fn l1_edges(edges: &[(&str, &str, &str, &str)]) -> Layer1Topology {
+    Layer1Topology::from_edges(
+        edges
+            .iter()
+            .map(|&(n1, i1, n2, i2)| Layer1Edge::new(ni(n1, i1), ni(n2, i2))),
+    )
+}

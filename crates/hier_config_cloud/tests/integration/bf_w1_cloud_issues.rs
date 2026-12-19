@@ -8,71 +8,16 @@
 
 use std::net::{IpAddr, Ipv4Addr};
 
+use crate::common::{make_onprem_bgp_router, tcp_ports as tcp};
 use hier_config_cloud::{
     load_aws_json_into_snapshot, load_aws_json_with_source_into_snapshot,
     load_azure_json_with_source_into_snapshot, load_gcp_json_with_source_into_snapshot,
 };
 use hier_config_dataplane::{
-    Dataplane, FibAction, Flow, FlowDisposition, StartLocation, TcpFlags, TraceHopStep,
-    TracerouteEngine,
+    Dataplane, FibAction, FlowDisposition, StartLocation, TraceHopStep, TracerouteEngine,
 };
-use hier_config_ir::{
-    BgpNeighbor, BgpProcess, DEFAULT_VRF, IpPrefix, Ipv4Prefix, NeutralConfig, NeutralDeviceConfig,
-    NeutralInterface, StaticRouteNextHop,
-};
+use hier_config_ir::{DEFAULT_VRF, IpPrefix, StaticRouteNextHop};
 use hier_config_topology::NetworkSnapshot;
-
-fn tcp(src: Ipv4Addr, dst: Ipv4Addr, src_port: u16, dst_port: u16) -> Flow {
-    Flow {
-        src_ip: IpAddr::V4(src),
-        dst_ip: IpAddr::V4(dst),
-        ip_protocol: 6,
-        src_port,
-        dst_port,
-        icmp_type: 0,
-        icmp_code: 0,
-        tcp_flags: TcpFlags::default(),
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn make_onprem_bgp_router(
-    name: &str,
-    asn: u32,
-    wan_iface: &str,
-    wan_ip: Ipv4Addr,
-    wan_plen: u8,
-    peer_ip: Ipv4Addr,
-    peer_asn: u32,
-    lan_ip: Ipv4Addr,
-    lan_plen: u8,
-) -> NeutralDeviceConfig {
-    let mut cfg = NeutralConfig::new();
-    cfg.system.hostname = Some(name.to_string());
-
-    let mut wan = NeutralInterface::new(wan_iface);
-    wan.l3_mut()
-        .ipv4_addresses
-        .push(Ipv4Prefix::new(wan_ip, wan_plen).expect("valid wan prefix"));
-    cfg.interfaces.insert(wan_iface.to_string(), wan);
-
-    let mut lan = NeutralInterface::new("Loopback0");
-    let lan_pfx = Ipv4Prefix::new(lan_ip, lan_plen).expect("valid lan prefix");
-    lan.l3_mut().ipv4_addresses.push(lan_pfx);
-    cfg.interfaces.insert("Loopback0".to_string(), lan);
-
-    let mut bgp = BgpProcess::new(asn);
-    bgp.router_id = Some(lan_ip);
-    bgp.networks.push(IpPrefix::V4(
-        Ipv4Prefix::new(lan_pfx.network(), lan_plen).expect("valid network prefix"),
-    ));
-    let mut nbr = BgpNeighbor::new(IpAddr::V4(peer_ip));
-    nbr.remote_as = Some(peer_asn);
-    bgp.neighbors.insert(IpAddr::V4(peer_ip), nbr);
-    cfg.routing.bgp_processes.push(bgp);
-
-    NeutralDeviceConfig::from_model(cfg)
-}
 
 #[test]
 fn issue_5673_aws_subnet_cidr_matches_full_vpc_cidr() {

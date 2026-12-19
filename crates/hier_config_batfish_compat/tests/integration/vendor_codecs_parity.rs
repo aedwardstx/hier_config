@@ -7,7 +7,7 @@
 //! - FRR / Cumulus Linux (NCLU + `frr.conf`) / `SONiC` (`config_db.json`)
 //! - Check Point (Gaia CLI + Management JSON)
 
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::Ipv4Addr;
 use std::path::Path;
 
 use hier_config_codecs::{
@@ -16,25 +16,12 @@ use hier_config_codecs::{
     parse_nokia_sros_config, parse_palo_alto_config,
 };
 use hier_config_core::{Platform, Tree};
-use hier_config_dataplane::{
-    Dataplane, Flow, FlowDisposition, StartLocation, TcpFlags, TracerouteEngine,
-};
+use hier_config_dataplane::{Dataplane, FlowDisposition, StartLocation, TracerouteEngine};
 use hier_config_ir::{AclAction, NeutralDeviceConfig};
 use hier_config_questions::{EpistemicVerdict, UnknownsLedger};
 use hier_config_topology::NetworkSnapshot;
 
-fn tcp_flow(src: Ipv4Addr, dst: Ipv4Addr, dst_port: u16) -> Flow {
-    Flow {
-        src_ip: IpAddr::V4(src),
-        dst_ip: IpAddr::V4(dst),
-        ip_protocol: 6,
-        src_port: 50_000,
-        dst_port,
-        icmp_type: 0,
-        icmp_code: 0,
-        tcp_flags: TcpFlags::default(),
-    }
-}
+use crate::common::tcp_flow;
 
 #[test]
 fn hp_procurve_end_to_end_svi_routing_acl_and_fixture_parity() {

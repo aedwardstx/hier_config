@@ -8,116 +8,33 @@
 //! Active tests verify every protocol and forwarding invariant with strict
 //! assertions across all 14 upstream testrigs.
 
-use std::fs;
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 
-use hier_config_batfish_compat::{BatfishSnapshotLoader, LoadedSnapshot};
+use hier_config_batfish_compat::LoadedSnapshot;
 use hier_config_dataplane::{
-    Dataplane, Flow, FlowDisposition, RouteProtocol, StartLocation, TcpFlags, TracerouteEngine,
-    TrackEvaluator,
+    Dataplane, FlowDisposition, RouteProtocol, StartLocation, TracerouteEngine, TrackEvaluator,
 };
-use hier_config_ir::{DEFAULT_VRF, IpPrefix};
+use hier_config_ir::DEFAULT_VRF;
 use hier_config_questions::{
     BgpRibQuestion, BgpSessionCompatibilityQuestion, BgpSessionStatusQuestion, DetectLoopsQuestion,
     EvpnL3VniPropertiesQuestion, EvpnRibQuestion, VxlanVniPropertiesQuestion,
 };
 
+use crate::common::{
+    find_corpus_with_subdir, has_rib_route, has_rib_route_with_protocol, icmp_flow,
+    load_and_converge as load_and_converge_rel,
+};
+
 const TESTRIGS_REL_PREFIX: &str =
     "projects/batfish/src/test/resources/org/batfish/dataplane/testrigs";
 
-fn is_readable_corpus(root: &Path) -> bool {
-    fs::read_dir(root.join(TESTRIGS_REL_PREFIX)).is_ok()
-}
-
 fn find_upstream_batfish_corpus() -> Option<PathBuf> {
-    if let Ok(env_path) = std::env::var("BATFISH_CORPUS_DIR") {
-        let p = PathBuf::from(env_path);
-        return is_readable_corpus(&p).then_some(p);
-    }
-    let workspace_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../..")
-        .canonicalize()
-        .ok()?;
-    let direct = workspace_root.join(".cache/batfish-corpus");
-    if is_readable_corpus(&direct) {
-        return Some(direct);
-    }
-    let dot_git = workspace_root.join(".git");
-    if dot_git.is_file()
-        && let Ok(content) = fs::read_to_string(&dot_git)
-        && let Some(gitdir) = content.trim().strip_prefix("gitdir:").map(str::trim)
-    {
-        let gitdir_path = PathBuf::from(gitdir);
-        if let Some(main_repo) = gitdir_path
-            .parent()
-            .and_then(Path::parent)
-            .and_then(Path::parent)
-        {
-            let candidate = main_repo.join(".cache/batfish-corpus");
-            if is_readable_corpus(&candidate) {
-                return Some(candidate);
-            }
-        }
-    }
-    None
+    find_corpus_with_subdir(Some(TESTRIGS_REL_PREFIX))
 }
 
 fn load_and_converge(corpus: &Path, rig: &str) -> (LoadedSnapshot, Dataplane) {
-    let dir = corpus.join(TESTRIGS_REL_PREFIX).join(rig);
-    assert!(
-        dir.is_dir(),
-        "expected upstream testrig directory at {}",
-        dir.display()
-    );
-    let loader = BatfishSnapshotLoader::new();
-    let snap = loader
-        .load(&dir)
-        .unwrap_or_else(|err| panic!("failed to load testrig '{rig}': {err}"));
-    assert!(
-        !snap.snapshot.devices().is_empty(),
-        "testrig '{rig}' loaded 0 devices"
-    );
-    let dp = Dataplane::from_snapshot(&snap.snapshot);
-    assert!(
-        dp.report().converged,
-        "testrig '{rig}' did not converge: {:?}",
-        dp.report()
-    );
-    (snap, dp)
-}
-
-fn has_rib_route(dp: &Dataplane, node: &str, vrf: &str, prefix_str: &str) -> bool {
-    let prefix: IpPrefix = prefix_str.parse().expect("valid prefix");
-    dp.vrf_rib(node, vrf)
-        .and_then(|rib| rib.routes_for_prefix(prefix))
-        .is_some_and(|routes| !routes.is_empty())
-}
-
-fn has_rib_route_with_protocol(
-    dp: &Dataplane,
-    node: &str,
-    vrf: &str,
-    prefix_str: &str,
-    proto: RouteProtocol,
-) -> bool {
-    let prefix: IpPrefix = prefix_str.parse().expect("valid prefix");
-    dp.vrf_rib(node, vrf)
-        .and_then(|rib| rib.routes_for_prefix(prefix))
-        .is_some_and(|routes| routes.iter().any(|r| r.protocol == proto))
-}
-
-fn icmp_flow(src: Ipv4Addr, dst: Ipv4Addr) -> Flow {
-    Flow {
-        src_ip: IpAddr::V4(src),
-        dst_ip: IpAddr::V4(dst),
-        ip_protocol: 1,
-        src_port: 0,
-        dst_port: 0,
-        icmp_type: 8,
-        icmp_code: 0,
-        tcp_flags: TcpFlags::default(),
-    }
+    load_and_converge_rel(corpus, &format!("{TESTRIGS_REL_PREFIX}/{rig}"))
 }
 
 // ---------------------------------------------------------------------------

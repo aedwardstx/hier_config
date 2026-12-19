@@ -8,94 +8,22 @@
 //! 3. All 17 Tier 2 upstream Batfish testrigs (including IS-IS, confederations,
 //!    route reflection, add-path, default-originate, multipath, and Junos policy).
 
-use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
-use hier_config_batfish_compat::{BatfishRefTestRunner, BatfishSnapshotLoader, LoadedSnapshot};
-use hier_config_dataplane::{Dataplane, RouteProtocol};
+use hier_config_batfish_compat::BatfishRefTestRunner;
+use hier_config_dataplane::RouteProtocol;
 use hier_config_ir::{DEFAULT_VRF, IpPrefix};
 use hier_config_questions::{
     BgpRibQuestion, BgpSessionCompatibilityQuestion, EdgeType, EdgesQuestion, IsisEdgesQuestion,
     OspfSessionCompatibilityQuestion, RoutesQuestion,
 };
 
+use crate::common::{
+    find_corpus_with_subdir, has_rib_route, has_rib_route_with_protocol, load_and_converge,
+};
+
 fn find_upstream_batfish_corpus() -> Option<PathBuf> {
-    if let Ok(env_path) = std::env::var("BATFISH_CORPUS_DIR") {
-        let p = PathBuf::from(env_path);
-        if p.is_dir() {
-            return Some(p);
-        }
-    }
-    let workspace_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../..")
-        .canonicalize()
-        .ok()?;
-    let direct = workspace_root.join(".cache/batfish-corpus");
-    if direct.is_dir() {
-        return Some(direct);
-    }
-    let dot_git = workspace_root.join(".git");
-    if dot_git.is_file()
-        && let Ok(content) = fs::read_to_string(&dot_git)
-        && let Some(gitdir) = content.trim().strip_prefix("gitdir:").map(str::trim)
-    {
-        let gitdir_path = PathBuf::from(gitdir);
-        if let Some(main_repo) = gitdir_path
-            .parent()
-            .and_then(Path::parent)
-            .and_then(Path::parent)
-        {
-            let candidate = main_repo.join(".cache/batfish-corpus");
-            if candidate.is_dir() {
-                return Some(candidate);
-            }
-        }
-    }
-    None
-}
-
-fn load_and_converge(corpus: &Path, rel_dir: &str) -> (LoadedSnapshot, Dataplane) {
-    let dir = corpus.join(rel_dir);
-    assert!(
-        dir.is_dir(),
-        "expected upstream testrig directory at {}",
-        dir.display()
-    );
-    let loader = BatfishSnapshotLoader::new();
-    let snap = loader
-        .load(&dir)
-        .unwrap_or_else(|err| panic!("failed to load testrig '{rel_dir}': {err}"));
-    assert!(
-        !snap.snapshot.devices().is_empty(),
-        "testrig '{rel_dir}' loaded 0 devices"
-    );
-    let dp = Dataplane::from_snapshot(&snap.snapshot);
-    assert!(
-        dp.report().converged,
-        "testrig '{rel_dir}' did not converge: {:?}",
-        dp.report()
-    );
-    (snap, dp)
-}
-
-fn has_rib_route(dp: &Dataplane, node: &str, vrf: &str, prefix_str: &str) -> bool {
-    let prefix: IpPrefix = prefix_str.parse().expect("valid prefix");
-    dp.vrf_rib(node, vrf)
-        .and_then(|rib| rib.routes_for_prefix(prefix))
-        .is_some_and(|routes| !routes.is_empty())
-}
-
-fn has_rib_route_with_protocol(
-    dp: &Dataplane,
-    node: &str,
-    vrf: &str,
-    prefix_str: &str,
-    proto: RouteProtocol,
-) -> bool {
-    let prefix: IpPrefix = prefix_str.parse().expect("valid prefix");
-    dp.vrf_rib(node, vrf)
-        .and_then(|rib| rib.routes_for_prefix(prefix))
-        .is_some_and(|routes| routes.iter().any(|r| r.protocol == proto))
+    find_corpus_with_subdir(None)
 }
 
 #[test]
