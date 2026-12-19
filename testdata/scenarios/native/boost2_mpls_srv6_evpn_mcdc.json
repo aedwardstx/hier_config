@@ -1,0 +1,271 @@
+{
+  "schema_version": 1,
+  "name": "boost2_mpls_srv6_evpn_mcdc",
+  "description": "High-leverage MC/DC scenario covering MPLS RSVP-TE 3-hop swap/pop/autoroute/CSPF bandwidth reservation, SR-TE explicit/dynamic/constrained/down policies, 5-node SRv6 uSID ring TI-LFA PQ-space repair & loop-free verification, SRv6 explicit/down policies & SR-OS codec, and EVPN L3 VNI RT import + VXLAN underlay egress ACL blocking.",
+  "provenance": {
+    "source": "native",
+    "license": "Apache-2.0"
+  },
+  "require_identical_neutral_emit": false,
+  "devices": [
+    {
+      "name": "mpls-pe1",
+      "platform": "CISCO_XR",
+      "config": "hostname mpls-pe1\ninterface Loopback0\n ipv4 address 10.255.0.1 255.255.255.255\ninterface GigabitEthernet0/0/0/0\n ipv4 address 10.0.12.1 255.255.255.252\n no shutdown\ninterface GigabitEthernet0/0/0/1\n ipv4 address 10.0.14.1 255.255.255.252\n no shutdown\nrsvp\n interface GigabitEthernet0/0/0/0\n  bandwidth 1000000\n interface GigabitEthernet0/0/0/1\n  bandwidth 1000000\nmpls traffic-eng\n interface GigabitEthernet0/0/0/0\n interface GigabitEthernet0/0/0/1\nsegment-routing\n global-block 16000 23999\n traffic-eng\n  segment-list name SL_EXPLICIT\n   index 10 mpls label 16002\n   index 20 mpls label 16003\n   index 30 mpls label 16004\n  policy SR_EXP_UP\n   color 100 end-point ipv4 10.255.0.4\n   candidate-paths\n    preference 200\n     explicit segment-list SL_EXPLICIT\n  policy SR_DYN_CONSTR\n   color 101 end-point ipv4 10.255.0.4\n   candidate-paths\n    preference 100\n     dynamic\n      metric\n       type te\n       margin relative 10\n      bounds cumulative type igp 1000\n     constraints\n      affinity\n       exclude-any\n        name RED\n  policy SR_DOWN\n   color 102 end-point ipv4 10.255.0.99\n   candidate-paths\n    preference 100\n     dynamic\n      metric\n       type igp\nexplicit-path name STRICT_3HOP\n index 10 next-address strict ipv4 unicast 10.0.12.2\n index 20 next-address strict ipv4 unicast 10.0.23.2\n index 30 next-address strict ipv4 unicast 10.0.34.2\ninterface tunnel-te10\n ipv4 unnumbered Loopback0\n destination 10.255.0.4\n autoroute announce\n signalled-bandwidth 10000\n priority 2 2\n path-option 10 explicit name STRICT_3HOP\ninterface tunnel-te20\n ipv4 unnumbered Loopback0\n destination 10.255.0.4\n autoroute announce\n signalled-bandwidth 5000\n priority 3 3\n path-option 10 dynamic\nmpls ldp\n router-id 10.255.0.1\n interface GigabitEthernet0/0/0/0\n interface GigabitEthernet0/0/0/1\nrouter isis CORE\n net 49.0001.0102.5500.0001.00\n address-family ipv4 unicast\n  metric-style wide\n  mpls traffic-eng level-2-only\n  segment-routing mpls\n interface Loopback0\n  passive\n  address-family ipv4 unicast\n   prefix-sid index 1\n interface GigabitEthernet0/0/0/0\n  point-to-point\n  address-family ipv4 unicast\n   metric 10\n   fast-reroute per-prefix\n   fast-reroute per-prefix ti-lfa\n interface GigabitEthernet0/0/0/1\n  point-to-point\n  address-family ipv4 unicast\n   metric 100\n   fast-reroute per-prefix\n   fast-reroute per-prefix ti-lfa\n",
+      "render_targets": [
+        "CISCO_XR",
+        "CISCO_IOS",
+        "ARISTA_EOS",
+        "JUNIPER_JUNOS"
+      ]
+    },
+    {
+      "name": "mpls-p2",
+      "platform": "CISCO_XR",
+      "config": "hostname mpls-p2\ninterface Loopback0\n ipv4 address 10.255.0.2 255.255.255.255\ninterface GigabitEthernet0/0/0/0\n ipv4 address 10.0.12.2 255.255.255.252\n no shutdown\ninterface GigabitEthernet0/0/0/1\n ipv4 address 10.0.23.1 255.255.255.252\n no shutdown\nrsvp\n interface GigabitEthernet0/0/0/0\n  bandwidth 1000000\n interface GigabitEthernet0/0/0/1\n  bandwidth 1000000\nmpls traffic-eng\n interface GigabitEthernet0/0/0/0\n interface GigabitEthernet0/0/0/1\nsegment-routing\n global-block 16000 23999\nmpls ldp\n router-id 10.255.0.2\n interface GigabitEthernet0/0/0/0\n interface GigabitEthernet0/0/0/1\nrouter isis CORE\n net 49.0001.0102.5500.0002.00\n address-family ipv4 unicast\n  metric-style wide\n  mpls traffic-eng level-2-only\n  segment-routing mpls\n interface Loopback0\n  passive\n  address-family ipv4 unicast\n   prefix-sid index 2\n interface GigabitEthernet0/0/0/0\n  point-to-point\n  address-family ipv4 unicast\n   metric 10\n interface GigabitEthernet0/0/0/1\n  point-to-point\n  address-family ipv4 unicast\n   metric 10\n"
+    },
+    {
+      "name": "mpls-p3",
+      "platform": "CISCO_IOS",
+      "config": "hostname mpls-p3\ninterface Loopback0\n ip address 10.255.0.3 255.255.255.255\n ip router isis CORE\ninterface GigabitEthernet0/1\n ip address 10.0.23.2 255.255.255.252\n ip router isis CORE\n isis network point-to-point\n isis metric 10\n mpls ip\n mpls traffic-eng tunnels\n ip rsvp bandwidth 1000000\n no shutdown\ninterface GigabitEthernet0/2\n ip address 10.0.34.1 255.255.255.252\n ip router isis CORE\n isis network point-to-point\n isis metric 10\n mpls ip\n mpls traffic-eng tunnels\n ip rsvp bandwidth 1000000\n no shutdown\nsegment-routing mpls\n global-block 16000 23999\n connected-prefix-sid-map\n  address-family ipv4\n   10.255.0.3/32 index 3\nrouter isis CORE\n net 49.0001.0102.5500.0003.00\n metric-style wide\n segment-routing mpls\n"
+    },
+    {
+      "name": "mpls-pe4",
+      "platform": "JUNIPER_JUNOS",
+      "config": "set system host-name mpls-pe4\nset interfaces lo0 unit 0 family inet address 10.255.0.4/32\nset interfaces lo0 unit 0 family iso address 49.0001.0102.5500.0004.00\nset interfaces ge-0/0/0 unit 0 family inet address 10.0.34.2/30\nset interfaces ge-0/0/1 unit 0 family inet address 10.0.14.2/30\nset protocols isis interface lo0.0 passive\nset protocols isis interface ge-0/0/0.0 point-to-point\nset protocols isis interface ge-0/0/0.0 level 2 metric 10\nset protocols isis interface ge-0/0/1.0 point-to-point\nset protocols isis interface ge-0/0/1.0 level 2 metric 100\nset protocols isis source-packet-routing srgb start-label 16000 index-range 8000\nset protocols isis source-packet-routing node-segment ipv4-index 4\nset protocols ldp interface ge-0/0/0.0\nset protocols ldp interface ge-0/0/1.0\nset protocols rsvp interface ge-0/0/0.0 bandwidth 1000m\nset protocols rsvp interface ge-0/0/1.0 bandwidth 1000m\n"
+    },
+    {
+      "name": "srv6-1",
+      "platform": "CISCO_XR",
+      "config": "hostname srv6-1\ninterface Loopback0\n ipv6 address fc00:0:1::1/128\ninterface GigabitEthernet0/0/0/0\n ipv6 address 2001:db8:12::1/64\n no shutdown\ninterface GigabitEthernet0/0/0/1\n ipv6 address 2001:db8:15::1/64\n no shutdown\nsegment-routing\n srv6\n  encapsulation\n   source-address fc00:0:1::1\n  locators\n   locator MAIN\n    micro-segment behavior unode psp-usd\n    prefix fc00:0:1::/48\n traffic-eng\n  srv6-segment-list SRV6_EXP\n   index 10 srv6 sid fc00:0:2::\n   index 20 srv6 sid fc00:0:3::\n  srv6-policy SRV6_EXP_UP\n   srv6 locator MAIN\n   binding-sid srv6 fc00:0:1:e001::\n   autoroute announce\n   color 200 end-point ipv6 fc00:0:3::1\n   candidate-paths\n    preference 200\n     explicit segment-list SRV6_EXP\n  srv6-policy SRV6_DYN_UP\n   srv6 locator MAIN\n   color 201 end-point ipv6 fc00:0:4::1\n   candidate-paths\n    preference 100\n     dynamic\n      metric\n       type igp\n  srv6-policy SRV6_DOWN\n   srv6 locator MAIN\n   color 202 end-point ipv6 fc00:0:99::1\n   candidate-paths\n    preference 100\n     dynamic\n      metric\n       type igp\nrouter isis SRV6CORE\n net 49.0002.0000.0000.0001.00\n address-family ipv6 unicast\n  metric-style wide\n  segment-routing srv6\n   locator MAIN\n interface Loopback0\n  passive\n  address-family ipv6 unicast\n interface GigabitEthernet0/0/0/0\n  point-to-point\n  address-family ipv6 unicast\n   metric 10\n   fast-reroute per-prefix\n   fast-reroute per-prefix ti-lfa\n interface GigabitEthernet0/0/0/1\n  point-to-point\n  address-family ipv6 unicast\n   metric 100\n   fast-reroute per-prefix\n   fast-reroute per-prefix ti-lfa\n",
+      "render_targets": [
+        "CISCO_XR"
+      ]
+    },
+    {
+      "name": "srv6-2",
+      "platform": "CISCO_XR",
+      "config": "hostname srv6-2\ninterface Loopback0\n ipv6 address fc00:0:2::1/128\ninterface GigabitEthernet0/0/0/0\n ipv6 address 2001:db8:12::2/64\n no shutdown\ninterface GigabitEthernet0/0/0/1\n ipv6 address 2001:db8:23::1/64\n no shutdown\nsegment-routing\n srv6\n  encapsulation\n   source-address fc00:0:2::1\n  locators\n   locator MAIN\n    micro-segment behavior unode psp-usd\n    prefix fc00:0:2::/48\nrouter isis SRV6CORE\n net 49.0002.0000.0000.0002.00\n address-family ipv6 unicast\n  metric-style wide\n  segment-routing srv6\n   locator MAIN\n interface Loopback0\n  passive\n  address-family ipv6 unicast\n interface GigabitEthernet0/0/0/0\n  point-to-point\n  address-family ipv6 unicast\n   metric 10\n   fast-reroute per-prefix\n   fast-reroute per-prefix ti-lfa\n interface GigabitEthernet0/0/0/1\n  point-to-point\n  address-family ipv6 unicast\n   metric 10\n   fast-reroute per-prefix\n   fast-reroute per-prefix ti-lfa\n"
+    },
+    {
+      "name": "srv6-3",
+      "platform": "CISCO_XR",
+      "config": "hostname srv6-3\ninterface Loopback0\n ipv6 address fc00:0:3::1/128\ninterface GigabitEthernet0/0/0/0\n ipv6 address 2001:db8:23::2/64\n no shutdown\ninterface GigabitEthernet0/0/0/1\n ipv6 address 2001:db8:34::1/64\n no shutdown\nsegment-routing\n srv6\n  encapsulation\n   source-address fc00:0:3::1\n  locators\n   locator MAIN\n    micro-segment behavior unode psp-usd\n    prefix fc00:0:3::/48\nrouter isis SRV6CORE\n net 49.0002.0000.0000.0003.00\n address-family ipv6 unicast\n  metric-style wide\n  segment-routing srv6\n   locator MAIN\n interface Loopback0\n  passive\n  address-family ipv6 unicast\n interface GigabitEthernet0/0/0/0\n  point-to-point\n  address-family ipv6 unicast\n   metric 10\n interface GigabitEthernet0/0/0/1\n  point-to-point\n  address-family ipv6 unicast\n   metric 10\n"
+    },
+    {
+      "name": "srv6-4",
+      "platform": "CISCO_XR",
+      "config": "hostname srv6-4\ninterface Loopback0\n ipv6 address fc00:0:4::1/128\ninterface GigabitEthernet0/0/0/0\n ipv6 address 2001:db8:34::2/64\n no shutdown\ninterface GigabitEthernet0/0/0/1\n ipv6 address 2001:db8:45::1/64\n no shutdown\nsegment-routing\n srv6\n  encapsulation\n   source-address fc00:0:4::1\n  locators\n   locator MAIN\n    micro-segment behavior unode psp-usd\n    prefix fc00:0:4::/48\nrouter isis SRV6CORE\n net 49.0002.0000.0000.0004.00\n address-family ipv6 unicast\n  metric-style wide\n  segment-routing srv6\n   locator MAIN\n interface Loopback0\n  passive\n  address-family ipv6 unicast\n interface GigabitEthernet0/0/0/0\n  point-to-point\n  address-family ipv6 unicast\n   metric 10\n interface GigabitEthernet0/0/0/1\n  point-to-point\n  address-family ipv6 unicast\n   metric 10\n"
+    },
+    {
+      "name": "srv6-5",
+      "platform": "CISCO_XR",
+      "config": "hostname srv6-5\ninterface Loopback0\n ipv6 address fc00:0:5::1/128\ninterface GigabitEthernet0/0/0/0\n ipv6 address 2001:db8:15::2/64\n no shutdown\ninterface GigabitEthernet0/0/0/1\n ipv6 address 2001:db8:45::2/64\n no shutdown\nsegment-routing\n srv6\n  encapsulation\n   source-address fc00:0:5::1\n  locators\n   locator MAIN\n    micro-segment behavior unode psp-usd\n    prefix fc00:0:5::/48\nrouter isis SRV6CORE\n net 49.0002.0000.0000.0005.00\n address-family ipv6 unicast\n  metric-style wide\n  segment-routing srv6\n   locator MAIN\n interface Loopback0\n  passive\n  address-family ipv6 unicast\n interface GigabitEthernet0/0/0/0\n  point-to-point\n  address-family ipv6 unicast\n   metric 100\n interface GigabitEthernet0/0/0/1\n  point-to-point\n  address-family ipv6 unicast\n   metric 10\n"
+    },
+    {
+      "name": "srv6-sros",
+      "platform": "NOKIA_SROS",
+      "config": "configure\n system\n  name \"srv6-sros\"\n router\n  segment-routing\n   segment-routing-v6\n    source-address fc00:0:6::1\n    locator \"MAIN\"\n     prefix fc00:0:6::/48\n"
+    },
+    {
+      "name": "evpn-leaf1",
+      "platform": "ARISTA_EOS",
+      "config": "hostname evpn-leaf1\nvrf instance TENANT1\nip routing\nip routing vrf TENANT1\nvlan 10\ninterface Loopback0\n ip address 10.100.0.1/32\ninterface Loopback1\n ip address 10.100.1.1/32\ninterface Ethernet1\n no switchport\n ip address 10.100.12.1/30\n no shutdown\ninterface Vlan10\n vrf TENANT1\n ip address 172.20.10.1/24\n no shutdown\ninterface Vxlan1\n vxlan source-interface Loopback1\n vxlan udp-port 4789\n vxlan vlan 10 vni 10010\n vxlan vrf TENANT1 vni 50001\nrouter bgp 65101\n router-id 10.100.0.1\n neighbor 10.100.12.2 remote-as 65100\n neighbor 10.100.0.2 remote-as 65102\n neighbor 10.100.0.2 update-source Loopback0\n neighbor 10.100.0.2 ebgp-multihop 3\n neighbor 10.100.0.2 send-community extended\n vlan 10\n  rd 65101:10010\n  route-target both 65100:10010\n  redistribute learned\n address-family evpn\n  neighbor 10.100.0.2 activate\n address-family ipv4\n  network 10.100.0.1/32\n  network 10.100.1.1/32\n vrf TENANT1\n  rd 65101:500\n  route-target import evpn 65100:500\n  route-target export evpn 65100:500\n  redistribute connected\n"
+    },
+    {
+      "name": "evpn-spine",
+      "platform": "ARISTA_EOS",
+      "config": "hostname evpn-spine\nip routing\nip access-list BLOCK_VXLAN_OUT\n 10 deny udp any any eq 4789\n 20 permit ip any any\ninterface Loopback0\n ip address 10.100.0.10/32\ninterface Ethernet1\n no switchport\n ip address 10.100.12.2/30\n no shutdown\ninterface Ethernet2\n no switchport\n ip address 10.100.23.1/30\n ip access-group BLOCK_VXLAN_OUT out\n no shutdown\nrouter bgp 65100\n router-id 10.100.0.10\n neighbor 10.100.12.1 remote-as 65101\n neighbor 10.100.23.2 remote-as 65102\n address-family ipv4\n  network 10.100.0.10/32\n"
+    },
+    {
+      "name": "evpn-leaf2",
+      "platform": "ARISTA_EOS",
+      "config": "hostname evpn-leaf2\nvrf instance TENANT1\nip routing\nip routing vrf TENANT1\nvlan 10\ninterface Loopback0\n ip address 10.100.0.2/32\ninterface Loopback1\n ip address 10.100.1.2/32\ninterface Ethernet1\n no switchport\n ip address 10.100.23.2/30\n no shutdown\ninterface Vlan10\n vrf TENANT1\n ip address 172.20.20.1/24\n no shutdown\ninterface Vxlan1\n vxlan source-interface Loopback1\n vxlan udp-port 4789\n vxlan vlan 10 vni 10010\n vxlan vrf TENANT1 vni 50002\nrouter bgp 65102\n router-id 10.100.0.2\n neighbor 10.100.23.1 remote-as 65100\n neighbor 10.100.0.1 remote-as 65101\n neighbor 10.100.0.1 update-source Loopback0\n neighbor 10.100.0.1 ebgp-multihop 3\n neighbor 10.100.0.1 send-community extended\n vlan 10\n  rd 65102:10010\n  route-target both 65100:10010\n  redistribute learned\n address-family evpn\n  neighbor 10.100.0.1 activate\n address-family ipv4\n  network 10.100.0.2/32\n  network 10.100.1.2/32\n vrf TENANT1\n  rd 65102:500\n  route-target import evpn 65100:500\n  route-target export evpn 65100:500\n  redistribute connected\n"
+    }
+  ],
+  "layer1_edges": [
+    {
+      "node1": "mpls-pe1",
+      "iface1": "GigabitEthernet0/0/0/0",
+      "node2": "mpls-p2",
+      "iface2": "GigabitEthernet0/0/0/0"
+    },
+    {
+      "node1": "mpls-p2",
+      "iface1": "GigabitEthernet0/0/0/1",
+      "node2": "mpls-p3",
+      "iface2": "GigabitEthernet0/1"
+    },
+    {
+      "node1": "mpls-p3",
+      "iface1": "GigabitEthernet0/2",
+      "node2": "mpls-pe4",
+      "iface2": "ge-0/0/0.0"
+    },
+    {
+      "node1": "mpls-pe1",
+      "iface1": "GigabitEthernet0/0/0/1",
+      "node2": "mpls-pe4",
+      "iface2": "ge-0/0/1.0"
+    },
+    {
+      "node1": "srv6-1",
+      "iface1": "GigabitEthernet0/0/0/0",
+      "node2": "srv6-2",
+      "iface2": "GigabitEthernet0/0/0/0"
+    },
+    {
+      "node1": "srv6-2",
+      "iface1": "GigabitEthernet0/0/0/1",
+      "node2": "srv6-3",
+      "iface2": "GigabitEthernet0/0/0/0"
+    },
+    {
+      "node1": "srv6-3",
+      "iface1": "GigabitEthernet0/0/0/1",
+      "node2": "srv6-4",
+      "iface2": "GigabitEthernet0/0/0/0"
+    },
+    {
+      "node1": "srv6-4",
+      "iface1": "GigabitEthernet0/0/0/1",
+      "node2": "srv6-5",
+      "iface2": "GigabitEthernet0/0/0/1"
+    },
+    {
+      "node1": "srv6-5",
+      "iface1": "GigabitEthernet0/0/0/0",
+      "node2": "srv6-1",
+      "iface2": "GigabitEthernet0/0/0/1"
+    },
+    {
+      "node1": "evpn-leaf1",
+      "iface1": "Ethernet1",
+      "node2": "evpn-spine",
+      "iface2": "Ethernet1"
+    },
+    {
+      "node1": "evpn-spine",
+      "iface1": "Ethernet2",
+      "node2": "evpn-leaf2",
+      "iface2": "Ethernet1"
+    }
+  ],
+  "checks": [
+    {
+      "question": "mpls_lfib",
+      "params": {
+        "nodes": ["mpls-pe1", "mpls-p2", "mpls-p3"]
+      },
+      "expect": {
+        "min_rows": 3
+      }
+    },
+    {
+      "question": "mpls_te_tunnels",
+      "params": {
+        "nodes": ["mpls-pe1"]
+      },
+      "expect": {
+        "min_rows": 4
+      }
+    },
+    {
+      "question": "ti_lfa_backups",
+      "params": {
+        "nodes": ["mpls-pe1"]
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "question": "srv6_locators",
+      "params": {},
+      "expect": {
+        "min_rows": 5
+      }
+    },
+    {
+      "question": "srv6_sid_table",
+      "params": {},
+      "expect": {
+        "min_rows": 5
+      }
+    },
+    {
+      "question": "srv6_te_policies",
+      "params": {
+        "nodes": ["srv6-1"]
+      },
+      "expect": {
+        "min_rows": 3
+      }
+    },
+    {
+      "question": "srv6_ti_lfa_backups",
+      "params": {
+        "nodes": ["srv6-1", "srv6-2"]
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "question": "evpn_rib",
+      "params": {
+        "route_type": "type3"
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "question": "evpn_rib",
+      "params": {
+        "route_type": "type5"
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "question": "evpn_rib",
+      "params": {
+        "route_type": "type2"
+      },
+      "expect": {
+        "min_rows": 0
+      }
+    },
+    {
+      "question": "vxlan_edges",
+      "params": {},
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "question": "vxlan_vni_properties",
+      "params": {},
+      "expect": {
+        "min_rows": 2
+      }
+    },
+    {
+      "question": "evpn_l3_vni_properties",
+      "params": {},
+      "expect": {
+        "min_rows": 2
+      }
+    },
+    {
+      "question": "vxlan_underlay_reachability",
+      "params": {},
+      "expect": {
+        "min_rows": 1
+      }
+    }
+  ],
+  "perturbations": []
+}
