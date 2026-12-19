@@ -42,6 +42,7 @@ def lint(*, fix: bool = False) -> None:
             _check_formats_corpus_command(),
             _check_pyo3_advisories_command(),
             _check_decision_hygiene_command(),
+            _check_neutral_schema_command(),
         ),
     )
 
@@ -67,8 +68,19 @@ def lint_and_test(*, fix: bool = False) -> None:
             _check_formats_corpus_command(),
             _check_pyo3_advisories_command(),
             _check_decision_hygiene_command(),
+            _check_neutral_schema_command(),
         ),
     )
+
+
+@app.command()
+def check_neutral_schema() -> None:
+    """Verify NeutralConfig JSON Schema and TypedDicts match Rust IR sources."""
+    _run(_check_neutral_schema_command())
+
+
+def _check_neutral_schema_command() -> str:
+    return f"{sys.executable} scripts/generate_neutral_schema.py --check"
 
 
 @app.command()
