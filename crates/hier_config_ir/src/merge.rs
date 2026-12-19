@@ -493,7 +493,7 @@ fn merge_bgp_process(b: &BgpProcess, o: &BgpProcess, p: ListMergePolicy) -> BgpP
             router_id, confederation_id, maximum_paths, maximum_paths_ebgp, maximum_paths_ibgp,
             maximum_paths_eibgp, distance_ebgp, distance_ibgp, distance_local, maxas_limit,
             default_local_preference, distance_aggregate, install_aggregate_discard_route,
-            default_local_weight, default_aggregate_origin, srv6_alloc_mode,
+            default_local_weight, default_aggregate_origin, srv6_alloc_mode, update_delay_seconds,
         ],
         opt_clone: [
             redistribute_connected_policy, redistribute_static_policy, redistribute_ospf_policy,
@@ -505,7 +505,7 @@ fn merge_bgp_process(b: &BgpProcess, o: &BgpProcess, p: ListMergePolicy) -> BgpP
             redistribute_connected, redistribute_static, redistribute_ospf, redistribute_rip,
             redistribute_eigrp, deterministic_med, always_compare_med, export_active_rib_routes,
             auto_summary, aggregate_from_main_rib, undefined_route_map_permits,
-            network_import_check_disabled,
+            network_import_check_disabled, update_wait_for_convergence, update_wait_install,
         ],
         vec: [confederation_peers, dynamic_peer_ranges, networks, aggregates, conditional_injections],
         set: [advertise_only_aggregates],

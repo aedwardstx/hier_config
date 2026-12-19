@@ -1041,10 +1041,7 @@ pub fn lower_platform_vendor_ext(
                     ctx.lower_nested(top_id, line, |t| {
                         matches!(
                             t,
-                            "no bgp default ipv4-unicast"
-                                | "graceful-restart"
-                                | "update wait-install"
-                                | "evpn multicast"
+                            "no bgp default ipv4-unicast" | "graceful-restart" | "evpn multicast"
                         ) || t.starts_with("graceful-restart restart-time ")
                             || (t.starts_with("neighbor ")
                                 && (t.ends_with(" bfd")

@@ -1261,6 +1261,17 @@
         },
         "srv6_alloc_mode": {
           "$ref": "#/$defs/Srv6BgpAllocMode"
+        },
+        "update_wait_for_convergence": {
+          "type": "boolean"
+        },
+        "update_wait_install": {
+          "type": "boolean"
+        },
+        "update_delay_seconds": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 4294967295
         }
       },
       "required": [

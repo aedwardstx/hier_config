@@ -562,6 +562,9 @@ class BgpProcessDict(TypedDict, total=False):
     interface_neighbors: dict[str, BgpInterfaceNeighborDict]
     srv6_locator: str
     srv6_alloc_mode: Srv6BgpAllocModeLiteral
+    update_wait_for_convergence: bool
+    update_wait_install: bool
+    update_delay_seconds: int
 
 
 class BierSubDomainConfigDict(TypedDict, total=False):

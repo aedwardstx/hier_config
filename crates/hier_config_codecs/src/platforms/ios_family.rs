@@ -2402,6 +2402,7 @@ pub(crate) fn emit_bgp_process_knobs(
     dialect: IosDialect,
 ) -> Result<(), RenderError> {
     let is_ios = dialect == IosDialect::CiscoIos;
+    let is_arista = dialect == IosDialect::AristaEos;
     let is_nxos = dialect == IosDialect::CiscoNxos;
     let mut e = Emitter::new(tree, is_ios);
     e.opt(
@@ -2461,6 +2462,11 @@ pub(crate) fn emit_bgp_process_knobs(
             (proc.deterministic_med, "bgp deterministic-med"),
             (proc.always_compare_med, "bgp always-compare-med"),
             (is_ios && proc.auto_summary, "auto-summary"),
+            (
+                is_arista && proc.update_wait_for_convergence,
+                "update wait-for-convergence",
+            ),
+            (is_arista && proc.update_wait_install, "update wait-install"),
         ],
     )?;
     if is_ios {
@@ -4116,6 +4122,14 @@ pub(crate) fn lower_bgp_child(
         }
         "bgp redistribute-internal" if dialect == IosDialect::CiscoIos => {
             proc.redistribute_internal = bool_val;
+            return true;
+        }
+        "update wait-for-convergence" if dialect == IosDialect::AristaEos => {
+            proc.update_wait_for_convergence = bool_val;
+            return true;
+        }
+        "update wait-install" if dialect == IosDialect::AristaEos => {
+            proc.update_wait_install = bool_val;
             return true;
         }
         _ => {}

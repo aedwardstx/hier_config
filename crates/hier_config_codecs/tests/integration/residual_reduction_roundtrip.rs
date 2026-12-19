@@ -2012,3 +2012,172 @@ line console
     }
     assert_has_stanzas(&lowered, &["line vty"]);
 }
+
+#[test]
+fn bgp_update_wait_convergence_and_install_eos_xr_roundtrip_and_cross_vendor() {
+    // 1. Arista EOS: global + per-VRF `update wait-for-convergence` & `update wait-install`.
+    let eos_raw = "\
+hostname eos-bgp-wait-01
+vrf instance TENANT
+router bgp 64700
+ router-id 10.255.0.1
+ update wait-for-convergence
+ update wait-install
+ neighbor 192.0.2.2 remote-as 64701
+ vrf TENANT
+  router-id 10.255.1.1
+  update wait-for-convergence
+  update wait-install
+  neighbor 198.51.100.2 remote-as 64702
+";
+    let eos = assert_zero_residual_and_lossless(Platform::AristaEos, eos_raw);
+    assert!(
+        eos.vendor_ext.is_none(),
+        "EOS BGP wait knobs must lower purely into Ring 1, got vendor_ext: {:?}",
+        eos.vendor_ext
+    );
+    let eos_default = eos
+        .neutral
+        .routing
+        .bgp_processes
+        .iter()
+        .find(|p| p.vrf == "default")
+        .expect("EOS default BGP process");
+    assert!(eos_default.update_wait_for_convergence);
+    assert!(eos_default.update_wait_install);
+    assert_eq!(eos_default.update_delay_seconds, None);
+
+    let eos_vrf = eos
+        .neutral
+        .routing
+        .bgp_processes
+        .iter()
+        .find(|p| p.vrf == "TENANT")
+        .expect("EOS TENANT BGP process");
+    assert!(eos_vrf.update_wait_for_convergence);
+    assert!(eos_vrf.update_wait_install);
+
+    // 2. Cisco IOS-XR: process-level `update wait-install`, `update wait-for-convergence`,
+    //    `bgp update-delay <seconds>`, plus AF-level `update wait-install` & per-VRF.
+    let xr_raw = "\
+hostname xr-bgp-wait-01
+vrf TENANT
+router bgp 64700
+ bgp router-id 10.255.0.1
+ bgp update-delay 120
+ update wait-for-convergence
+ update wait-install
+ address-family ipv4 unicast
+  network 10.0.0.0/24
+ neighbor 192.0.2.2
+  remote-as 64701
+ vrf TENANT
+  bgp router-id 10.255.1.1
+  update wait-install
+  address-family ipv6 unicast
+   update wait-install
+  neighbor 198.51.100.2
+   remote-as 64702
+";
+    let xr = assert_zero_residual_and_lossless(Platform::CiscoXr, xr_raw);
+    let xr_default = xr
+        .neutral
+        .routing
+        .bgp_processes
+        .iter()
+        .find(|p| p.vrf == "default")
+        .expect("XR default BGP process");
+    assert!(xr_default.update_wait_for_convergence);
+    assert!(xr_default.update_wait_install);
+    assert_eq!(xr_default.update_delay_seconds, Some(120));
+
+    let xr_vrf = xr
+        .neutral
+        .routing
+        .bgp_processes
+        .iter()
+        .find(|p| p.vrf == "TENANT")
+        .expect("XR TENANT BGP process");
+    assert!(!xr_vrf.update_wait_for_convergence);
+    assert!(xr_vrf.update_wait_install);
+
+    // Also verify XR AF-only `update wait-install` (under ipv4 unicast) lowers with zero residual.
+    let xr_af_raw = "\
+hostname xr-bgp-wait-af
+router bgp 64700
+ bgp router-id 10.255.0.2
+ address-family ipv4 unicast
+  update wait-install
+";
+    let xr_af = assert_zero_residual_and_lossless(Platform::CiscoXr, xr_af_raw);
+    let xr_af_bgp = &xr_af.neutral.routing.bgp_processes[0];
+    assert!(xr_af_bgp.update_wait_install);
+    assert!(!xr_af_bgp.update_wait_for_convergence);
+
+    // 3. Cross-vendor translation: EOS -> IOS-XR and IOS-XR -> EOS preserve Ring 1 wait knobs.
+    let eos_to_xr_text = render_config(&eos, Platform::CiscoXr, RenderMode::Strict)
+        .tree
+        .dump_simple(false)
+        .join("\n");
+    assert!(
+        eos_to_xr_text.contains("update wait-for-convergence"),
+        "EOS->XR missing update wait-for-convergence:\n{eos_to_xr_text}"
+    );
+    assert!(
+        eos_to_xr_text.contains("update wait-install"),
+        "EOS->XR missing update wait-install:\n{eos_to_xr_text}"
+    );
+    let relowered_xr = lower_raw(Platform::CiscoXr, &eos_to_xr_text);
+    assert!(relowered_xr.residual.is_empty());
+    let relowered_xr_def = relowered_xr
+        .neutral
+        .routing
+        .bgp_processes
+        .iter()
+        .find(|p| p.vrf == "default")
+        .expect("relowered XR default");
+    assert!(relowered_xr_def.update_wait_for_convergence);
+    assert!(relowered_xr_def.update_wait_install);
+    let relowered_xr_vrf = relowered_xr
+        .neutral
+        .routing
+        .bgp_processes
+        .iter()
+        .find(|p| p.vrf == "TENANT")
+        .expect("relowered XR TENANT");
+    assert!(relowered_xr_vrf.update_wait_for_convergence);
+    assert!(relowered_xr_vrf.update_wait_install);
+
+    let xr_to_eos_text = render_config(&xr, Platform::AristaEos, RenderMode::Strict)
+        .tree
+        .dump_simple(false)
+        .join("\n");
+    assert!(
+        xr_to_eos_text.contains("update wait-for-convergence"),
+        "XR->EOS missing update wait-for-convergence:\n{xr_to_eos_text}"
+    );
+    assert!(
+        xr_to_eos_text.contains("update wait-install"),
+        "XR->EOS missing update wait-install:\n{xr_to_eos_text}"
+    );
+    let relowered_eos = lower_raw(Platform::AristaEos, &xr_to_eos_text);
+    assert!(relowered_eos.residual.is_empty());
+    let relowered_eos_def = relowered_eos
+        .neutral
+        .routing
+        .bgp_processes
+        .iter()
+        .find(|p| p.vrf == "default")
+        .expect("relowered EOS default");
+    assert!(relowered_eos_def.update_wait_for_convergence);
+    assert!(relowered_eos_def.update_wait_install);
+    let relowered_eos_vrf = relowered_eos
+        .neutral
+        .routing
+        .bgp_processes
+        .iter()
+        .find(|p| p.vrf == "TENANT")
+        .expect("relowered EOS TENANT");
+    assert!(!relowered_eos_vrf.update_wait_for_convergence);
+    assert!(relowered_eos_vrf.update_wait_install);
+}

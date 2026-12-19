@@ -1759,6 +1759,27 @@ fn lower_xr_bgp_common_child(
         consumed.mark(cid);
         return Some(true);
     }
+    if let Some(secs) = ios_family::strip_parse::<u32>(line, "bgp update-delay ") {
+        proc.update_delay_seconds = Some(secs);
+        consumed.mark(cid);
+        return Some(true);
+    }
+    let (negated, base) = line
+        .strip_prefix("no ")
+        .map_or((false, line), |b| (true, b));
+    match base {
+        "update wait-for-convergence" => {
+            proc.update_wait_for_convergence = !negated;
+            consumed.mark(cid);
+            return Some(true);
+        }
+        "update wait-install" => {
+            proc.update_wait_install = !negated;
+            consumed.mark(cid);
+            return Some(true);
+        }
+        _ => {}
+    }
     let is_af = matches!(
         line,
         "address-family ipv4 unicast" | "address-family ipv6 unicast"
@@ -1936,6 +1957,18 @@ fn lower_xr_bgp_af(
             } else {
                 false
             }
+        } else if af_line == "update wait-install" {
+            proc.update_wait_install = true;
+            true
+        } else if af_line == "no update wait-install" {
+            proc.update_wait_install = false;
+            true
+        } else if af_line == "update wait-for-convergence" {
+            proc.update_wait_for_convergence = true;
+            true
+        } else if af_line == "no update wait-for-convergence" {
+            proc.update_wait_for_convergence = false;
+            true
         } else if af_line == "segment-routing srv6" {
             crate::srv6_codecs::lower_xr_bgp_srv6_block(
                 tree,
@@ -2216,6 +2249,17 @@ fn emit_xr_bgp_vrf_process(
     let mut e = ios_family::Emitter::new(tree, false);
     let vrf_id = e.line(bgp_id, &format!("vrf {}", proc.vrf))?;
     e.opt(vrf_id, proc.router_id, "bgp router-id")?;
+    e.opt(vrf_id, proc.update_delay_seconds, "bgp update-delay")?;
+    e.flags(
+        vrf_id,
+        &[
+            (
+                proc.update_wait_for_convergence,
+                "update wait-for-convergence",
+            ),
+            (proc.update_wait_install, "update wait-install"),
+        ],
+    )?;
     emit_xr_bgp_af_body(e.tree, vrf_id, proc, false)?;
     for pg in proc.peer_groups.values() {
         emit_xr_bgp_peer_group(e.tree, vrf_id, pg)?;
@@ -2233,6 +2277,17 @@ fn emit_xr_bgp_processes(tree: &mut Tree, procs: &[BgpProcess]) -> Result<(), Re
         let bgp_id = e.line(e.tree.root, &format!("router bgp {}", proc.local_as))?;
         bgp_nodes.insert(proc.local_as, bgp_id);
         e.opt(bgp_id, proc.router_id, "bgp router-id")?;
+        e.opt(bgp_id, proc.update_delay_seconds, "bgp update-delay")?;
+        e.flags(
+            bgp_id,
+            &[
+                (
+                    proc.update_wait_for_convergence,
+                    "update wait-for-convergence",
+                ),
+                (proc.update_wait_install, "update wait-install"),
+            ],
+        )?;
         e.opt(
             bgp_id,
             proc.confederation_id,
