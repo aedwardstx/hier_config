@@ -309,28 +309,18 @@ pub fn compute_bier_dataplane(
 
         // 2. For every BFR, compute BFS SPT to every BFER and aggregate F-BM per (out_iface, nbr_node).
         for (bfr_node, _local_id, bsl, _local_lbl) in routers {
-            // BFS from bfr_node -> track first-hop (out_iface, nbr_node) for every reachable node.
             let mut first_hop: BTreeMap<String, (String, String)> = BTreeMap::new();
-            let mut queue: VecDeque<String> = VecDeque::new();
-            let mut visited: BTreeSet<String> = BTreeSet::new();
-            visited.insert(bfr_node.clone());
-
-            if let Some(nbrs) = adj.get(bfr_node) {
-                for (iface, nbr) in nbrs {
-                    if visited.insert(nbr.clone()) {
-                        first_hop.insert(nbr.clone(), (iface.clone(), nbr.clone()));
-                        queue.push_back(nbr.clone());
-                    }
-                }
-            }
+            let mut queue: VecDeque<String> = VecDeque::from([bfr_node.clone()]);
+            let mut visited: BTreeSet<String> = BTreeSet::from([bfr_node.clone()]);
             while let Some(cur) = queue.pop_front() {
-                let Some(fh) = first_hop.get(&cur).cloned() else {
-                    continue;
-                };
+                let inherited = first_hop.get(&cur).cloned();
                 if let Some(nbrs) = adj.get(&cur) {
-                    for (_iface, next) in nbrs {
+                    for (iface, next) in nbrs {
                         if visited.insert(next.clone()) {
-                            first_hop.insert(next.clone(), fh.clone());
+                            let fh = inherited
+                                .clone()
+                                .unwrap_or_else(|| (iface.clone(), next.clone()));
+                            first_hop.insert(next.clone(), fh);
                             queue.push_back(next.clone());
                         }
                     }
