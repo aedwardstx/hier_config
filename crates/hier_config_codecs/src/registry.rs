@@ -28,6 +28,23 @@ pub enum PlatformId {
     Extended(Arc<str>),
 }
 
+const BUILTIN_PLATFORMS: &[(Platform, &str)] = &[
+    (Platform::AristaEos, "arista_eos"),
+    (Platform::ArubaAoscx, "aruba_aoscx"),
+    (Platform::CiscoIos, "cisco_ios"),
+    (Platform::CiscoNxos, "cisco_nxos"),
+    (Platform::CiscoXr, "cisco_xr"),
+    (Platform::FortinetFortios, "fortinet_fortios"),
+    (Platform::Generic, "generic"),
+    (Platform::HpComware5, "hp_comware5"),
+    (Platform::HpProcurve, "hp_procurve"),
+    (Platform::HuaweiVrp, "huawei_vrp"),
+    (Platform::JuniperJunos, "juniper_junos"),
+    (Platform::NokiaSrl, "nokia_srl"),
+    (Platform::RuckusFastiron, "ruckus_fastiron"),
+    (Platform::Vyos, "vyos"),
+];
+
 impl PlatformId {
     /// Parses a platform string case-insensitively into a [`PlatformId`].
     ///
@@ -37,21 +54,14 @@ impl PlatformId {
     #[must_use]
     pub fn parse(name: &str) -> Self {
         let norm = name.trim().to_ascii_lowercase().replace('-', "_");
+        if let Some(&(p, _)) = BUILTIN_PLATFORMS.iter().find(|&&(_, s)| s == norm) {
+            return Self::BuiltIn(p);
+        }
         match norm.as_str() {
-            "arista_eos" => Self::BuiltIn(Platform::AristaEos),
-            "aruba_aoscx" => Self::BuiltIn(Platform::ArubaAoscx),
-            "cisco_ios" => Self::BuiltIn(Platform::CiscoIos),
-            "cisco_nxos" => Self::BuiltIn(Platform::CiscoNxos),
-            "cisco_xr" => Self::BuiltIn(Platform::CiscoXr),
-            "fortinet_fortios" | "fortios" => Self::BuiltIn(Platform::FortinetFortios),
-            "generic" => Self::BuiltIn(Platform::Generic),
-            "hp_comware5" => Self::BuiltIn(Platform::HpComware5),
-            "hp_procurve" => Self::BuiltIn(Platform::HpProcurve),
-            "huawei_vrp" => Self::BuiltIn(Platform::HuaweiVrp),
-            "juniper_junos" | "junos" => Self::BuiltIn(Platform::JuniperJunos),
-            "nokia_srl" | "srl" => Self::BuiltIn(Platform::NokiaSrl),
-            "ruckus_fastiron" | "fastiron" => Self::BuiltIn(Platform::RuckusFastiron),
-            "vyos" => Self::BuiltIn(Platform::Vyos),
+            "fortios" => Self::BuiltIn(Platform::FortinetFortios),
+            "junos" => Self::BuiltIn(Platform::JuniperJunos),
+            "srl" => Self::BuiltIn(Platform::NokiaSrl),
+            "fastiron" => Self::BuiltIn(Platform::RuckusFastiron),
             "panos" | "paloalto" => Self::Extended(Arc::from("palo_alto")),
             "asa" => Self::Extended(Arc::from("cisco_asa")),
             "sros" => Self::Extended(Arc::from("nokia_sros")),
@@ -63,22 +73,10 @@ impl PlatformId {
     #[must_use]
     pub fn as_str(&self) -> &str {
         match self {
-            Self::BuiltIn(p) => match p {
-                Platform::AristaEos => "arista_eos",
-                Platform::ArubaAoscx => "aruba_aoscx",
-                Platform::CiscoIos => "cisco_ios",
-                Platform::CiscoNxos => "cisco_nxos",
-                Platform::CiscoXr => "cisco_xr",
-                Platform::FortinetFortios => "fortinet_fortios",
-                Platform::Generic => "generic",
-                Platform::HpComware5 => "hp_comware5",
-                Platform::HpProcurve => "hp_procurve",
-                Platform::HuaweiVrp => "huawei_vrp",
-                Platform::JuniperJunos => "juniper_junos",
-                Platform::NokiaSrl => "nokia_srl",
-                Platform::RuckusFastiron => "ruckus_fastiron",
-                Platform::Vyos => "vyos",
-            },
+            Self::BuiltIn(p) => BUILTIN_PLATFORMS
+                .iter()
+                .find(|&&(cand, _)| cand == *p)
+                .map_or("generic", |&(_, s)| s),
             Self::Extended(s) => s.as_ref(),
         }
     }
@@ -297,89 +295,48 @@ impl CodecRegistry {
     #[must_use]
     pub fn with_builtins() -> Self {
         let registry = Self::new();
-        for platform in [
-            Platform::AristaEos,
-            Platform::ArubaAoscx,
-            Platform::CiscoIos,
-            Platform::CiscoNxos,
-            Platform::CiscoXr,
-            Platform::FortinetFortios,
-            Platform::Generic,
-            Platform::HpComware5,
-            Platform::HpProcurve,
-            Platform::HuaweiVrp,
-            Platform::JuniperJunos,
-            Platform::NokiaSrl,
-            Platform::RuckusFastiron,
-            Platform::Vyos,
-        ] {
+        for &(platform, _) in BUILTIN_PLATFORMS {
             if let Some(codec) = codec_for_platform(platform) {
                 registry.register(Arc::new(BuiltInCodecAdapter { platform, codec }));
             }
         }
 
+        let parse_only = |name: &'static str, lower_fn: LowerFn| ExtendedCodecAdapter {
+            name,
+            lower_fn,
+            emit_fn: None,
+        };
+        let frr_lower: LowerFn = |text| Ok(wrap_neutral(parse_frr_cumulus_sonic_config(text)));
         let extended: [ExtendedCodecAdapter; 12] = [
             ExtendedCodecAdapter {
                 name: "palo_alto",
                 lower_fn: |text| Ok(wrap_neutral(parse_palo_alto_config(text))),
                 emit_fn: Some(|dev| Ok(emit_palo_alto_set(&dev.neutral))),
             },
-            ExtendedCodecAdapter {
-                name: "cisco_asa",
-                lower_fn: |text| Ok(wrap_neutral(parse_cisco_asa_config(text))),
-                emit_fn: None,
-            },
+            parse_only("cisco_asa", |t| Ok(wrap_neutral(parse_cisco_asa_config(t)))),
             ExtendedCodecAdapter {
                 name: "linux",
-                lower_fn: |text| {
-                    parse_linux_network_config(text).map_err(|e| CodecError::Lower(e.to_string()))
+                lower_fn: |t| {
+                    parse_linux_network_config(t).map_err(|e| CodecError::Lower(e.to_string()))
                 },
                 emit_fn: Some(|dev| Ok(emit_linux_network_config(dev))),
             },
-            ExtendedCodecAdapter {
-                name: "frr",
-                lower_fn: |text| Ok(wrap_neutral(parse_frr_cumulus_sonic_config(text))),
-                emit_fn: None,
-            },
-            ExtendedCodecAdapter {
-                name: "sonic",
-                lower_fn: |text| Ok(wrap_neutral(parse_frr_cumulus_sonic_config(text))),
-                emit_fn: None,
-            },
-            ExtendedCodecAdapter {
-                name: "cumulus",
-                lower_fn: |text| Ok(wrap_neutral(parse_frr_cumulus_sonic_config(text))),
-                emit_fn: None,
-            },
-            ExtendedCodecAdapter {
-                name: "checkpoint",
-                lower_fn: |text| Ok(wrap_neutral(parse_checkpoint_config(text))),
-                emit_fn: None,
-            },
-            ExtendedCodecAdapter {
-                name: "nokia_sros",
-                lower_fn: |text| Ok(wrap_neutral(parse_nokia_sros_config(text))),
-                emit_fn: None,
-            },
-            ExtendedCodecAdapter {
-                name: "fastpath",
-                lower_fn: |text| Ok(wrap_neutral(parse_fastpath_config(text))),
-                emit_fn: None,
-            },
-            ExtendedCodecAdapter {
-                name: "mrv",
-                lower_fn: |text| Ok(wrap_neutral(parse_mrv_config(text))),
-                emit_fn: None,
-            },
-            ExtendedCodecAdapter {
-                name: "f5_tmsh",
-                lower_fn: |text| Ok(wrap_neutral(parse_f5_tmsh_config(text))),
-                emit_fn: None,
-            },
+            parse_only("frr", frr_lower),
+            parse_only("sonic", frr_lower),
+            parse_only("cumulus", frr_lower),
+            parse_only("checkpoint", |t| {
+                Ok(wrap_neutral(parse_checkpoint_config(t)))
+            }),
+            parse_only("nokia_sros", |t| {
+                Ok(wrap_neutral(parse_nokia_sros_config(t)))
+            }),
+            parse_only("fastpath", |t| Ok(wrap_neutral(parse_fastpath_config(t)))),
+            parse_only("mrv", |t| Ok(wrap_neutral(parse_mrv_config(t)))),
+            parse_only("f5_tmsh", |t| Ok(wrap_neutral(parse_f5_tmsh_config(t)))),
             ExtendedCodecAdapter {
                 name: "openconfig",
-                lower_fn: |text| {
-                    parse_openconfig_json("", text)
+                lower_fn: |t| {
+                    parse_openconfig_json("", t)
                         .map(wrap_neutral)
                         .map_err(|e| CodecError::Lower(e.to_string()))
                 },

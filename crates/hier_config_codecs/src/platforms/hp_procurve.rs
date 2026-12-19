@@ -93,15 +93,7 @@ fn port_range_prefixes_match(p1: &str, p2: &str) -> bool {
 }
 
 fn unquote(raw: &str) -> String {
-    let trimmed = raw.trim();
-    if trimmed.len() >= 2
-        && ((trimmed.starts_with('"') && trimmed.ends_with('"'))
-            || (trimmed.starts_with('\'') && trimmed.ends_with('\'')))
-    {
-        trimmed[1..trimmed.len() - 1].to_string()
-    } else {
-        trimmed.to_string()
-    }
+    crate::codec_util::strip_quotes(raw).to_string()
 }
 
 fn parse_ipv4_prefix_tokens(tokens: &[&str]) -> Option<(Ipv4Prefix, usize)> {

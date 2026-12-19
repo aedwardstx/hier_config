@@ -583,11 +583,7 @@ fn junos_quote(s: &str) -> String {
     }
 }
 
-fn push_unique(vec: &mut Vec<String>, val: String) {
-    if !vec.contains(&val) {
-        vec.push(val);
-    }
-}
+use crate::codec_util::push_unique;
 
 fn push_kw<T: Display>(cmd: &mut String, key: &str, val: Option<T>) {
     if let Some(v) = val {
@@ -1357,6 +1353,33 @@ fn lower_cisco_snmp_server(tokens: &[&str], line: &str, ctx: &mut LowerCtx<'_>) 
     true
 }
 
+fn parse_key_tokens(toks: &[&str]) -> (Option<String>, SecretValue) {
+    if toks.len() >= 2 && (is_secret_type_tok(toks[0], false) || toks[0] == "6") {
+        (
+            Some(toks[0].to_string()),
+            SecretValue::new(strip_quotes(&toks[1..].join(" "))),
+        )
+    } else {
+        (None, SecretValue::new(strip_quotes(&toks.join(" "))))
+    }
+}
+
+fn format_key_clause(kw: &str, key_type: Option<&str>, key: &SecretValue) -> String {
+    match key_type {
+        Some("encrypted-key") => format!("encrypted-key \"{}\"", key.reveal()),
+        Some(kt) => format!("{kw} {kt} {}", key.reveal()),
+        None => format!("{kw} {}", key.reveal()),
+    }
+}
+
+fn host_af(host: &str) -> &'static str {
+    if host.parse::<std::net::Ipv6Addr>().is_ok() {
+        "ipv6"
+    } else {
+        "ipv4"
+    }
+}
+
 fn lower_cisco_branch_stanza(
     tree: &Tree,
     top_id: NodeId,
@@ -1460,10 +1483,23 @@ fn lower_cisco_branch_stanza(
         });
     }
 
-    // 2b. `tacacs server <name>` (IOS / IOS-XE named TACACS+ server stanza)
-    if tokens.len() == 3 && ci(tokens, &["tacacs", "server"]) {
-        let srv_name = tokens[2];
-        let gkey = format!("tacacs-server:{srv_name}");
+    // 2b/2c. `tacacs server <name>` / `radius server <name>` (IOS / IOS-XE named AAA server)
+    if tokens.len() >= 3
+        && ieq(tokens[1], "server")
+        && ((tokens.len() == 3 && ieq(tokens[0], "tacacs")) || ieq(tokens[0], "radius"))
+    {
+        let is_radius = ieq(tokens[0], "radius");
+        let (gkey, proto) = if is_radius {
+            (
+                format!("radius-server:{}", tokens[2]),
+                AaaGroupProtocol::Radius,
+            )
+        } else {
+            (
+                format!("tacacs-server:{}", tokens[2]),
+                AaaGroupProtocol::TacacsPlus,
+            )
+        };
         let mut member = AaaGroupMember::default();
         let ok = ctx.walk(tree, top_id, |_, _, _, ctoks| {
             if ctoks.len() >= 3
@@ -1471,79 +1507,37 @@ fn lower_cisco_branch_stanza(
                 && (ieq(ctoks[1], "ipv4") || ieq(ctoks[1], "ipv6"))
             {
                 member.host = ctoks[2].to_string();
-            } else if ctoks.len() >= 2 && ieq(ctoks[0], "key") {
-                if ctoks.len() >= 3 && (is_secret_type_tok(ctoks[1], false) || ctoks[1] == "6") {
-                    member.key_type = Some(ctoks[1].to_string());
-                    member.key = Some(SecretValue::new(strip_quotes(&ctoks[2..].join(" "))));
-                } else {
-                    member.key = Some(SecretValue::new(strip_quotes(&ctoks[1..].join(" "))));
+                if is_radius {
+                    let mut ti = 3;
+                    while ti < ctoks.len() {
+                        match (ctoks[ti].to_ascii_lowercase().as_str(), ctoks.get(ti + 1)) {
+                            ("auth-port", Some(p)) if p.parse::<u16>().is_ok() => {
+                                member.port = p.parse().ok();
+                                ti += 2;
+                            }
+                            ("acct-port", Some(p)) if p.parse::<u16>().is_ok() => {
+                                member.time_windows.push(format!("acct-port:{p}"));
+                                ti += 2;
+                            }
+                            _ => return false,
+                        }
+                    }
                 }
+            } else if ctoks.len() >= 2 && ieq(ctoks[0], "key") {
+                let (kt, k) = parse_key_tokens(&ctoks[1..]);
+                member.key_type = kt;
+                member.key = Some(k);
             } else if ctoks.len() == 2 && ieq(ctoks[0], "timeout") {
                 let Ok(t) = ctoks[1].parse::<u32>() else {
                     return false;
                 };
                 member.timeout_secs = Some(t);
-            } else if ctoks.len() == 2 && ieq(ctoks[0], "port") {
+            } else if !is_radius && ctoks.len() == 2 && ieq(ctoks[0], "port") {
                 let Ok(p) = ctoks[1].parse::<u16>() else {
                     return false;
                 };
                 member.port = Some(p);
-            } else {
-                return false;
-            }
-            true
-        });
-        if ok
-            || !member.host.is_empty()
-            || member.key.is_some()
-            || member.timeout_secs.is_some()
-            || member.port.is_some()
-        {
-            let grp = ctx.aaa_group(&gkey, AaaGroupProtocol::TacacsPlus);
-            grp.servers.clear();
-            grp.servers.push(member);
-        }
-        return ok;
-    }
-
-    // 2c. `radius server <name>` (IOS-XE named RADIUS server block)
-    if tokens.len() >= 3 && ci(tokens, &["radius", "server"]) {
-        let srv_name = tokens[2];
-        let gkey = format!("radius-server:{srv_name}");
-        let mut member = AaaGroupMember::default();
-        let ok = ctx.walk(tree, top_id, |_, _, _, ctoks| {
-            if ctoks.len() >= 3
-                && ieq(ctoks[0], "address")
-                && (ieq(ctoks[1], "ipv4") || ieq(ctoks[1], "ipv6"))
-            {
-                member.host = ctoks[2].to_string();
-                let mut ti = 3;
-                while ti < ctoks.len() {
-                    match (ctoks[ti].to_ascii_lowercase().as_str(), ctoks.get(ti + 1)) {
-                        ("auth-port", Some(p)) if p.parse::<u16>().is_ok() => {
-                            member.port = p.parse().ok();
-                            ti += 2;
-                        }
-                        ("acct-port", Some(p)) if p.parse::<u16>().is_ok() => {
-                            member.time_windows.push(format!("acct-port:{p}"));
-                            ti += 2;
-                        }
-                        _ => return false,
-                    }
-                }
-            } else if ctoks.len() >= 2 && ieq(ctoks[0], "key") {
-                if ctoks.len() >= 3 && (is_secret_type_tok(ctoks[1], false) || ctoks[1] == "6") {
-                    member.key_type = Some(ctoks[1].to_string());
-                    member.key = Some(SecretValue::new(strip_quotes(&ctoks[2..].join(" "))));
-                } else {
-                    member.key = Some(SecretValue::new(strip_quotes(&ctoks[1..].join(" "))));
-                }
-            } else if ctoks.len() == 2 && ieq(ctoks[0], "timeout") {
-                let Ok(t) = ctoks[1].parse::<u32>() else {
-                    return false;
-                };
-                member.timeout_secs = Some(t);
-            } else if ctoks.len() == 2 && ieq(ctoks[0], "retransmit") {
+            } else if is_radius && ctoks.len() == 2 && ieq(ctoks[0], "retransmit") {
                 let Ok(r) = ctoks[1].parse::<u32>() else {
                     return false;
                 };
@@ -1560,7 +1554,7 @@ fn lower_cisco_branch_stanza(
             || member.retransmit.is_some()
             || member.port.is_some()
         {
-            let grp = ctx.aaa_group(&gkey, AaaGroupProtocol::Radius);
+            let grp = ctx.aaa_group(&gkey, proto);
             grp.servers.clear();
             grp.servers.push(member);
         }
@@ -1585,16 +1579,9 @@ fn lower_cisco_branch_stanza(
                         m.time_windows.push(format!("vrf:{}", ctoks[ti + 1]));
                         ti += 2;
                     } else if ieq(ctoks[ti], "server-key") && ti + 1 < ctoks.len() {
-                        if ti + 2 < ctoks.len()
-                            && (is_secret_type_tok(ctoks[ti + 1], false) || ctoks[ti + 1] == "6")
-                        {
-                            m.key_type = Some(ctoks[ti + 1].to_string());
-                            m.key =
-                                Some(SecretValue::new(strip_quotes(&ctoks[ti + 2..].join(" "))));
-                        } else {
-                            m.key =
-                                Some(SecretValue::new(strip_quotes(&ctoks[ti + 1..].join(" "))));
-                        }
+                        let (kt, k) = parse_key_tokens(&ctoks[ti + 1..]);
+                        m.key_type = kt;
+                        m.key = Some(k);
                         ti = ctoks.len();
                     } else {
                         return false;
@@ -2085,11 +2072,11 @@ fn emit_cisco_style_management(
     em.ro("tacacs-server timeout", aaa.tacacs_timeout_secs)?;
     em.ro("tacacs-server deadtime", aaa.tacacs_deadtime_mins)?;
     if let Some(ref k) = aaa.tacacs_global_key {
-        match aaa.tacacs_global_key_type.as_deref() {
-            Some("encrypted-key") => rf!(em, "tacacs-server encrypted-key \"{}\"", k.reveal()),
-            Some(kt) => rf!(em, "tacacs-server key {kt} {}", k.reveal()),
-            None => rf!(em, "tacacs-server key {}", k.reveal()),
-        };
+        rf!(
+            em,
+            "tacacs-server {}",
+            format_key_clause("key", aaa.tacacs_global_key_type.as_deref(), k)
+        );
     }
     em.ro("radius-server timeout", aaa.radius_timeout_secs)?;
     em.ro("radius-server deadtime", aaa.radius_deadtime_mins)?;
@@ -2105,12 +2092,7 @@ fn emit_cisco_style_management(
             let sid = rf!(em, "radius server {srv_name}");
             for srv in &grp.servers {
                 if !srv.host.is_empty() {
-                    let af = if srv.host.parse::<std::net::Ipv6Addr>().is_ok() {
-                        "ipv6"
-                    } else {
-                        "ipv4"
-                    };
-                    let mut addr = format!("address {af} {}", srv.host);
+                    let mut addr = format!("address {} {}", host_af(&srv.host), srv.host);
                     push_kw(&mut addr, "auth-port", srv.port);
                     for tw in &srv.time_windows {
                         if let Some(ap) = tw.strip_prefix("acct-port:") {
@@ -2120,10 +2102,7 @@ fn emit_cisco_style_management(
                     em.c(sid, &addr)?;
                 }
                 if let Some(ref k) = srv.key {
-                    match srv.key_type.as_deref() {
-                        Some(kt) => cf!(em, sid, "key {kt} {}", k.reveal()),
-                        None => cf!(em, sid, "key {}", k.reveal()),
-                    };
+                    em.c(sid, &format_key_clause("key", srv.key_type.as_deref(), k))?;
                 }
                 em.co(sid, "timeout", srv.timeout_secs)?;
                 em.co(sid, "retransmit", srv.retransmit)?;
@@ -2139,10 +2118,8 @@ fn emit_cisco_style_management(
                         }
                     }
                     if let Some(ref k) = srv.key {
-                        match srv.key_type.as_deref() {
-                            Some(kt) => cmd.push_str(&format!(" server-key {kt} {}", k.reveal())),
-                            None => cmd.push_str(&format!(" server-key {}", k.reveal())),
-                        }
+                        cmd.push(' ');
+                        cmd.push_str(&format_key_clause("server-key", srv.key_type.as_deref(), k));
                     }
                     em.c(sid, &cmd)?;
                 }
@@ -2159,19 +2136,11 @@ fn emit_cisco_style_management(
             let sid = rf!(em, "tacacs server {srv_name}");
             for srv in &grp.servers {
                 if !srv.host.is_empty() {
-                    let af = if srv.host.parse::<std::net::Ipv6Addr>().is_ok() {
-                        "ipv6"
-                    } else {
-                        "ipv4"
-                    };
-                    cf!(em, sid, "address {af} {}", srv.host);
+                    cf!(em, sid, "address {} {}", host_af(&srv.host), srv.host);
                 }
                 em.co(sid, "port", srv.port)?;
                 if let Some(ref k) = srv.key {
-                    match srv.key_type.as_deref() {
-                        Some(kt) => cf!(em, sid, "key {kt} {}", k.reveal()),
-                        None => cf!(em, sid, "key {}", k.reveal()),
-                    };
+                    em.c(sid, &format_key_clause("key", srv.key_type.as_deref(), k))?;
                 }
                 em.co(sid, "timeout", srv.timeout_secs)?;
             }
@@ -2184,11 +2153,12 @@ fn emit_cisco_style_management(
             for srv in &grp.servers {
                 if platform == Platform::HpProcurve {
                     if let Some(ref k) = srv.key {
-                        if srv.key_type.as_deref() == Some("encrypted-key") {
-                            rf!(em, "{pfx} {} encrypted-key \"{}\"", srv.host, k.reveal());
-                        } else {
-                            rf!(em, "{pfx} {} key {}", srv.host, k.reveal());
-                        }
+                        rf!(
+                            em,
+                            "{pfx} {} {}",
+                            srv.host,
+                            format_key_clause("key", srv.key_type.as_deref(), k)
+                        );
                     }
                     if srv.dyn_authorization {
                         rf!(em, "{pfx} {} dyn-authorization", srv.host);
@@ -2207,13 +2177,8 @@ fn emit_cisco_style_management(
                     push_kw(&mut cmd, "vrf", grp.vrf.as_deref());
                     push_kw(&mut cmd, "auth-port", srv.port);
                     if let Some(ref k) = srv.key {
-                        match srv.key_type.as_deref() {
-                            Some("encrypted-key") => {
-                                cmd.push_str(&format!(" encrypted-key \"{}\"", k.reveal()));
-                            }
-                            Some(kt) => cmd.push_str(&format!(" key {kt} {}", k.reveal())),
-                            None => cmd.push_str(&format!(" key {}", k.reveal())),
-                        }
+                        cmd.push(' ');
+                        cmd.push_str(&format_key_clause("key", srv.key_type.as_deref(), k));
                     }
                     push_kw(&mut cmd, "timeout", srv.timeout_secs);
                     push_kw(&mut cmd, "retransmit", srv.retransmit);
@@ -3342,6 +3307,37 @@ fn emit_vrp_comware_management(
 // Family 4: Fortinet FortiOS
 // ---------------------------------------------------------------------------
 
+fn walk_forti_edits(
+    tree: &Tree,
+    top_id: NodeId,
+    ctx: &mut LowerCtx<'_>,
+    mut f: impl FnMut(&mut LowerCtx<'_>, String, Vec<(NodeId, Option<(&str, String)>)>) -> bool,
+) -> bool {
+    let mut all_top_ok = true;
+    for eid in tree.arena[top_id].children.iter() {
+        let Some(raw_name) = tree.arena[eid].text.trim().strip_prefix("edit ") else {
+            all_top_ok = false;
+            continue;
+        };
+        let sets = tree.arena[eid]
+            .children
+            .iter()
+            .map(|cid| {
+                let kv = (!tree.arena[cid].is_branch())
+                    .then(|| parse_forti_set(tree.arena[cid].text.trim()))
+                    .flatten();
+                (cid, kv)
+            })
+            .collect();
+        if f(ctx, strip_quotes(raw_name), sets) {
+            ctx.mark(eid);
+        } else {
+            all_top_ok = false;
+        }
+    }
+    all_top_ok
+}
+
 fn lower_fortios_management(tree: &Tree, ctx: &mut LowerCtx<'_>) {
     ctx.for_each_top(tree, |ctx, top_id, _, header| match header {
         "config system dns" => ctx.walk(tree, top_id, |ctx, _, _, c| {
@@ -3442,139 +3438,83 @@ fn lower_fortios_management(tree: &Tree, ctx: &mut LowerCtx<'_>) {
             });
             true
         }
-        "config system admin" => {
-            let mut all_top_ok = true;
-            for eid in tree.arena[top_id].children.iter() {
-                let et = tree.arena[eid].text.trim();
-                let Some(raw_name) = et.strip_prefix("edit ") else {
-                    all_top_ok = false;
-                    continue;
-                };
-                let uname = strip_quotes(raw_name);
-                let (mut role, mut secret) = (None, None);
-                let mut all_edit_ok = true;
-                for cid in tree.arena[eid].children.iter() {
-                    let st = tree.arena[cid].text.trim();
-                    let is_branch = tree.arena[cid].is_branch();
-                    if !is_branch {
-                        match parse_forti_set(st) {
-                            Some(("accprofile", v)) => {
-                                role = Some(v);
-                                ctx.mark(cid);
-                                continue;
-                            }
-                            Some(("password", v)) => {
-                                secret = Some(SecretValue::new(v));
-                                ctx.mark(cid);
-                                continue;
-                            }
-                            _ => {}
-                        }
+        "config system admin" => walk_forti_edits(tree, top_id, ctx, |ctx, uname, sets| {
+            let (mut role, mut secret) = (None, None);
+            let mut ok = true;
+            for (cid, kv) in sets {
+                match kv {
+                    Some(("accprofile", v)) => {
+                        role = Some(v);
+                        ctx.mark(cid);
                     }
-                    all_edit_ok = false;
+                    Some(("password", v)) => {
+                        secret = Some(SecretValue::new(v));
+                        ctx.mark(cid);
+                    }
+                    _ => ok = false,
                 }
+            }
+            ctx.m().aaa.local_users.insert(
+                uname.clone(),
+                LocalUser {
+                    username: uname,
+                    role,
+                    secret,
+                    ..LocalUser::default()
+                },
+            );
+            ok
+        }),
+        "config user local" => walk_forti_edits(tree, top_id, ctx, |ctx, uname, sets| {
+            let (mut utype, mut secret) = (None, None);
+            let mut ok = true;
+            for (cid, kv) in sets {
+                match kv {
+                    Some(("type", v)) if v == "password" => {
+                        utype = Some(v);
+                        ctx.mark(cid);
+                    }
+                    Some(("passwd", v)) => {
+                        secret = Some(SecretValue::new(v));
+                        ctx.mark(cid);
+                    }
+                    _ => ok = false,
+                }
+            }
+            if utype.is_some() || secret.is_some() {
                 ctx.m().aaa.local_users.insert(
                     uname.clone(),
                     LocalUser {
                         username: uname,
-                        role,
                         secret,
+                        password_kind: Some("user-local".to_string()),
                         ..LocalUser::default()
                     },
                 );
-                if all_edit_ok {
-                    ctx.mark(eid);
-                } else {
-                    all_top_ok = false;
-                }
             }
-            all_top_ok
-        }
-        "config user local" => {
-            let mut all_top_ok = true;
-            for eid in tree.arena[top_id].children.iter() {
-                let et = tree.arena[eid].text.trim();
-                let Some(raw_name) = et.strip_prefix("edit ") else {
-                    all_top_ok = false;
-                    continue;
-                };
-                let uname = strip_quotes(raw_name);
-                let (mut utype, mut secret) = (None, None);
-                let mut all_edit_ok = true;
-                for cid in tree.arena[eid].children.iter() {
-                    let st = tree.arena[cid].text.trim();
-                    if !tree.arena[cid].is_branch() {
-                        match parse_forti_set(st) {
-                            Some(("type", v)) if v == "password" => {
-                                utype = Some(v);
-                                ctx.mark(cid);
-                                continue;
-                            }
-                            Some(("passwd", v)) => {
-                                secret = Some(SecretValue::new(v));
-                                ctx.mark(cid);
-                                continue;
-                            }
-                            _ => {}
-                        }
-                    }
-                    all_edit_ok = false;
-                }
-                if utype.is_some() || secret.is_some() {
-                    ctx.m().aaa.local_users.insert(
-                        uname.clone(),
-                        LocalUser {
-                            username: uname,
-                            secret,
-                            password_kind: Some("user-local".to_string()),
-                            ..LocalUser::default()
-                        },
-                    );
-                }
-                if all_edit_ok {
-                    ctx.mark(eid);
-                } else {
-                    all_top_ok = false;
-                }
-            }
-            all_top_ok
-        }
+            ok
+        }),
         "config user tacacs+" | "config user radius" => {
-            let is_tacacs = header == "config user tacacs+";
-            let proto = if is_tacacs {
-                AaaGroupProtocol::TacacsPlus
+            let (proto, secret_kw) = if header == "config user tacacs+" {
+                (AaaGroupProtocol::TacacsPlus, "key")
             } else {
-                AaaGroupProtocol::Radius
+                (AaaGroupProtocol::Radius, "secret")
             };
-            let secret_kw = if is_tacacs { "key" } else { "secret" };
-            let mut all_top_ok = true;
-            for eid in tree.arena[top_id].children.iter() {
-                let et = tree.arena[eid].text.trim();
-                let Some(raw_name) = et.strip_prefix("edit ") else {
-                    all_top_ok = false;
-                    continue;
-                };
-                let gname = strip_quotes(raw_name);
+            walk_forti_edits(tree, top_id, ctx, |ctx, gname, sets| {
                 let (mut host, mut key) = (None, None);
-                let mut all_edit_ok = true;
-                for cid in tree.arena[eid].children.iter() {
-                    let st = tree.arena[cid].text.trim();
-                    if !tree.arena[cid].is_branch() {
-                        match parse_forti_set(st) {
-                            Some(("server", v)) => {
-                                host = Some(v);
-                                ctx.mark(cid);
-                                continue;
-                            }
-                            Some((k, v)) if k == secret_kw => {
-                                key = Some(SecretValue::new(v));
-                                ctx.mark(cid);
-                                continue;
-                            }
-                            _ => {}
+                let mut ok = true;
+                for (cid, kv) in sets {
+                    match kv {
+                        Some(("server", v)) => {
+                            host = Some(v);
+                            ctx.mark(cid);
                         }
+                        Some((k, v)) if k == secret_kw => {
+                            key = Some(SecretValue::new(v));
+                            ctx.mark(cid);
+                        }
+                        _ => ok = false,
                     }
-                    all_edit_ok = false;
                 }
                 if let Some(h) = host {
                     let grp = ctx.aaa_group(&gname, proto);
@@ -3587,13 +3527,8 @@ fn lower_fortios_management(tree: &Tree, ctx: &mut LowerCtx<'_>) {
                         },
                     );
                 }
-                if all_edit_ok {
-                    ctx.mark(eid);
-                } else {
-                    all_top_ok = false;
-                }
-            }
-            all_top_ok
+                ok
+            })
         }
         "config system netflow" | "config system sflow" => {
             let proto = if header == "config system sflow" {
@@ -3680,35 +3615,28 @@ fn emit_fortios_management(mgmt: &ManagementConfig, em: &mut Em<'_>) -> Result<(
             )?;
         }
     }
-    let tacacs_groups: Vec<_> = mgmt
-        .aaa
-        .server_groups
-        .values()
-        .filter(|g| g.protocol == AaaGroupProtocol::TacacsPlus && !g.servers.is_empty())
-        .collect();
-    if !tacacs_groups.is_empty() {
-        let tid = em.r("config user tacacs+")?;
-        for g in tacacs_groups {
-            if let Some(srv) = g.servers.first() {
-                let eid = cf!(em, tid, "edit \"{}\"", g.name);
-                cf!(em, eid, "set server \"{}\"", srv.host);
-                em.co(eid, "set key", sec_str(srv.key.as_ref()))?;
-            }
-        }
-    }
-    let radius_groups: Vec<_> = mgmt
-        .aaa
-        .server_groups
-        .values()
-        .filter(|g| g.protocol == AaaGroupProtocol::Radius && !g.servers.is_empty())
-        .collect();
-    if !radius_groups.is_empty() {
-        let rid = em.r("config user radius")?;
-        for g in radius_groups {
-            if let Some(srv) = g.servers.first() {
-                let eid = cf!(em, rid, "edit \"{}\"", g.name);
-                cf!(em, eid, "set server \"{}\"", srv.host);
-                em.co(eid, "set secret", sec_str(srv.key.as_ref()))?;
+    for (proto, hdr, sec_kw) in [
+        (
+            AaaGroupProtocol::TacacsPlus,
+            "config user tacacs+",
+            "set key",
+        ),
+        (AaaGroupProtocol::Radius, "config user radius", "set secret"),
+    ] {
+        let groups: Vec<_> = mgmt
+            .aaa
+            .server_groups
+            .values()
+            .filter(|g| g.protocol == proto && !g.servers.is_empty())
+            .collect();
+        if !groups.is_empty() {
+            let gid = em.r(hdr)?;
+            for g in groups {
+                if let Some(srv) = g.servers.first() {
+                    let eid = cf!(em, gid, "edit \"{}\"", g.name);
+                    cf!(em, eid, "set server \"{}\"", srv.host);
+                    em.co(eid, sec_kw, sec_str(srv.key.as_ref()))?;
+                }
             }
         }
     }

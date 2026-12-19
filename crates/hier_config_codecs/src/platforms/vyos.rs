@@ -260,25 +260,7 @@ fn infer_vyos_iface_kind(name: &str) -> (&'static str, &str, Option<&str>) {
     (kind, base, vif)
 }
 
-fn ensure_interface<'a>(
-    model: &'a mut NeutralConfig,
-    iface_name: &str,
-) -> &'a mut NeutralInterface {
-    model
-        .interfaces
-        .entry(iface_name.to_string())
-        .or_insert_with(|| NeutralInterface::new(iface_name))
-}
-
-fn ensure_vrf<'a>(model: &'a mut NeutralConfig, vrf_name: &str) -> &'a mut NeutralVrf {
-    model
-        .vrfs
-        .entry(vrf_name.to_string())
-        .or_insert_with(|| NeutralVrf {
-            name: vrf_name.to_string(),
-            ..NeutralVrf::default()
-        })
-}
+use crate::codec_util::{ensure_interface, ensure_vrf};
 
 fn lower_set_tokens(
     tokens: &[&str],

@@ -14,9 +14,7 @@ use hier_config_ir::policy_fwd::{NatDirection, NatKind, NatRule};
 use hier_config_ir::primitives::{IpPrefix, IpProtocol, Ipv4Prefix, Ipv6Prefix};
 use hier_config_ir::residual::ConsumedNodes;
 use hier_config_ir::routing::BgpProcess;
-use hier_config_ir::schema::{
-    AclAction, IpAccessList, NeutralConfig, NeutralVrf, StructureId, StructureKind,
-};
+use hier_config_ir::schema::{AclAction, IpAccessList, NeutralConfig, StructureId, StructureKind};
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::Ipv4Addr;
 
@@ -109,15 +107,7 @@ pub(crate) fn ensure_zone<'a>(model: &'a mut NeutralConfig, name: &str) -> &'a m
         .or_insert_with(|| SecurityZone::new(name))
 }
 
-pub(crate) fn ensure_vrf<'a>(model: &'a mut NeutralConfig, name: &str) -> &'a mut NeutralVrf {
-    model
-        .vrfs
-        .entry(name.to_string())
-        .or_insert_with(|| NeutralVrf {
-            name: name.to_string(),
-            ..NeutralVrf::default()
-        })
-}
+pub(crate) use crate::codec_util::ensure_vrf;
 
 pub(crate) fn ensure_app_group<'a>(
     model: &'a mut NeutralConfig,
@@ -204,13 +194,7 @@ pub(crate) fn parse_enable_disable(s: &str) -> Option<bool> {
     }
 }
 
-pub(crate) fn strip_quotes(s: &str) -> &str {
-    let trimmed = s.trim();
-    trimmed
-        .strip_prefix('"')
-        .and_then(|inner| inner.strip_suffix('"'))
-        .unwrap_or(trimmed)
-}
+pub(crate) use crate::codec_util::strip_quotes;
 
 /// Splits a whitespace-separated list of optionally double-quoted tokens
 /// (e.g. `"port1" "port2"` or `trust untrust`).

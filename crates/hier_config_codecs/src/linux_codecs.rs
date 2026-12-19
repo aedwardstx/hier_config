@@ -2800,13 +2800,7 @@ fn parse_port_range(token: &str) -> Option<PortRange> {
     }
 }
 
-fn format_port_range(range: PortRange) -> String {
-    if range.start() == range.end() {
-        range.start().to_string()
-    } else {
-        format!("{}-{}", range.start(), range.end())
-    }
-}
+use crate::codec_util::format_port_range;
 
 fn parse_delay_ms(token: &str) -> Option<u32> {
     let lower = token.trim().to_ascii_lowercase();

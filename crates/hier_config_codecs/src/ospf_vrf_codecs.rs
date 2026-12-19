@@ -213,15 +213,7 @@ fn ensure_vrf_leak<'a>(model: &'a mut NeutralConfig, vrf_name: &str) -> &'a mut 
     ensure_vrf(model, vrf_name).leak_policy_mut()
 }
 
-pub(crate) fn ensure_vrf<'a>(model: &'a mut NeutralConfig, vrf_name: &str) -> &'a mut NeutralVrf {
-    model
-        .vrfs
-        .entry(vrf_name.to_string())
-        .or_insert_with(|| NeutralVrf {
-            name: vrf_name.to_string(),
-            ..NeutralVrf::default()
-        })
-}
+pub(crate) use crate::codec_util::ensure_vrf;
 
 /// Lowers advanced OSPF child statements inside an IOS or EOS `router ospf` stanza.
 ///

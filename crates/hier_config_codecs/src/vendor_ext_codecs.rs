@@ -15,14 +15,7 @@
 use hier_config_core::{NodeId, Platform, Tree};
 use hier_config_ir::{ConsumedNodes, PlatformExtensionData, RenderError, VendorExtension};
 
-fn ext_data(
-    vendor_ext: &mut Option<Box<VendorExtension>>,
-    platform: Platform,
-) -> &mut PlatformExtensionData {
-    vendor_ext
-        .get_or_insert_with(|| Box::new(VendorExtension::for_platform(platform)))
-        .data_mut()
-}
+use crate::codec_util::vendor_ext_data as ext_data;
 
 fn add_root(tree: &mut Tree, text: &str) -> Result<NodeId, RenderError> {
     Ok(tree.add_child(tree.root, text, false, false)?)
@@ -1548,15 +1541,7 @@ pub fn lower_platform_vendor_ext(
                     }
                 } else if is_fortios_ring2_stanza(line) {
                     if node.is_branch() {
-                        lower_unconsumed_nested_stanza(
-                            tree,
-                            top_id,
-                            line,
-                            ctx.vendor_ext,
-                            platform,
-                            ctx.consumed,
-                            |_| true,
-                        );
+                        ctx.lower_nested(top_id, line, |_| true);
                     } else if !ctx.consumed.is_consumed(top_id) {
                         ctx.data().stanzas.entry(line.to_string()).or_default();
                         ctx.consumed.mark(top_id);
