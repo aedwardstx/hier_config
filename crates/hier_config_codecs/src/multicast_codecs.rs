@@ -38,72 +38,7 @@ use hier_config_ir::{
 // Shared Emitter, Tree Traversal, and Token/Parsing Primitives
 // ---------------------------------------------------------------------------
 
-struct Em<'a>(&'a mut Tree);
-
-impl Em<'_> {
-    fn r(&mut self, text: &str) -> Result<NodeId, RenderError> {
-        let root = self.0.root;
-        self.c(root, text)
-    }
-
-    fn c(&mut self, parent: NodeId, text: &str) -> Result<NodeId, RenderError> {
-        if let Some(existing) = self.0.get_child_by_text(parent, text) {
-            Ok(existing)
-        } else {
-            Ok(self.0.add_child(parent, text, false, false)?)
-        }
-    }
-
-    fn r_if(&mut self, cond: bool, text: &str) -> Result<(), RenderError> {
-        if cond {
-            self.r(text)?;
-        }
-        Ok(())
-    }
-
-    fn c_if(&mut self, parent: NodeId, cond: bool, text: &str) -> Result<(), RenderError> {
-        if cond {
-            self.c(parent, text)?;
-        }
-        Ok(())
-    }
-
-    fn c_opt<T: Display>(
-        &mut self,
-        parent: NodeId,
-        prefix: &str,
-        val: Option<T>,
-    ) -> Result<(), RenderError> {
-        if let Some(v) = val {
-            self.c(parent, &format!("{prefix}{v}"))?;
-        }
-        Ok(())
-    }
-
-    fn r_opt<T: Display>(&mut self, prefix: &str, val: Option<T>) -> Result<(), RenderError> {
-        let root = self.0.root;
-        self.c_opt(root, prefix, val)
-    }
-
-    fn vrf_node(&mut self, parent: NodeId, vrf_name: &str) -> Result<NodeId, RenderError> {
-        if vrf_name == DEFAULT_VRF {
-            Ok(parent)
-        } else {
-            self.c(parent, &format!("vrf {vrf_name}"))
-        }
-    }
-}
-
-fn walk_children(tree: &Tree, parent: NodeId, mut f: impl FnMut(NodeId, &[&str])) {
-    for cid in tree.arena[parent].children.iter() {
-        if let Some(node) = tree.get(cid) {
-            let toks: Vec<&str> = node.text.split_whitespace().collect();
-            if !toks.is_empty() {
-                f(cid, &toks);
-            }
-        }
-    }
-}
+use crate::codec_util::{TreeEm as Em, walk_children_tokens as walk_children};
 
 fn lower_set_lines(
     tree: &Tree,

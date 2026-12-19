@@ -757,6 +757,114 @@ async fn ssr_topology_lens_pills_projection_form_and_clear_focus_route_cleanly()
     assert_contains_none(&cleared_html, &["data-testid=\"clear-focus-btn\""]);
 }
 
+#[tokio::test]
+async fn ssr_switching_summarizes_stp_vlan_priorities_and_exposes_vlan_interface_drilldown() {
+    let repo_dir =
+        std::env::temp_dir().join(format!("hier_config_ui_vlan_stp_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&repo_dir);
+    std::fs::create_dir_all(&repo_dir).expect("mkdir");
+
+    let cfg = r"hostname dist-sw1
+!
+vlan 10
+ name USERS
+vlan 20
+ name VOICE
+vlan 100
+ name MGMT
+!
+spanning-tree mode rapid-pvst
+spanning-tree vlan 1-50,100-200 priority 4096
+spanning-tree vlan 51-99,201-4094 priority 32768
+!
+interface Vlan100
+ description MGMT SVI
+ ip address 10.100.0.1 255.255.255.0
+!
+interface GigabitEthernet0/1
+ switchport mode access
+ switchport access vlan 10
+ switchport voice vlan 20
+!
+interface GigabitEthernet0/2
+ switchport mode trunk
+ switchport trunk native vlan 100
+ switchport trunk allowed vlan 10,20,100
+!
+";
+    std::fs::write(repo_dir.join("dist-sw1.cfg"), cfg).expect("write cfg");
+
+    let ds = load_config_dir(
+        "repo:vlan_stp_demo",
+        &repo_dir,
+        Some("vlan_stp_demo".to_string()),
+    )
+    .expect("load dir");
+    let root = workspace_root();
+    let registry = Arc::new(SnapshotRegistry::new(
+        Some(root.join("examples")),
+        Some(root.join("testdata/scenarios/native")),
+    ));
+    registry.insert(ds);
+    let app = build_app_router(Arc::new(AppState::new(
+        registry,
+        AuthConfig::default(),
+        false,
+    )));
+
+    let html = get_ok(
+        &app,
+        "/?snapshot=repo:vlan_stp_demo&tab=explorer&device=dist-sw1&domain=switching",
+    )
+    .await;
+
+    // 1. SSR Switching / STP section summarizes 4,094 VLAN priorities compactly (no raw dump)
+    assert_contains_all(
+        &html,
+        &[
+            "data-testid=\"stp-vlan-priorities\"",
+            "Priority 4096 · Root",
+            "1\u{2013}50",
+            "100\u{2013}200",
+            "(151 VLANs)",
+            "Priority 32768 · Default",
+            "51\u{2013}99",
+            "201\u{2013}4094",
+            "(3,943 VLANs)",
+        ],
+    );
+    assert_contains_none(
+        &html,
+        &[
+            "<span class=\"kv-key\">4094</span>",
+            "<span class=\"kv-key\">2048</span>",
+        ],
+    );
+
+    // 2. Embedded interactive Studio JS exposes VLAN-to-interface categorized drill-down hooks
+    assert_contains_all(
+        &html,
+        &[
+            "collectVlanInterfaces",
+            "renderVlanAssociatedInterfacesHtml",
+            "vlanSetContains",
+            "isSviForVlan",
+            "formatVlanUsageBadges",
+            "renderStpVlanPriorities",
+            "compressVlanRanges",
+            "data-testid=\"vlan-associated-interfaces\"",
+            "SVI / L3 Interface",
+            "Access Ports",
+            "Voice VLAN Ports",
+            "Trunk Native VLAN Ports",
+            "Trunk Allowed VLAN Ports",
+            "Other / Tunnel / QinQ Ports",
+        ],
+    );
+
+    let _ = std::fs::remove_dir_all(&repo_dir);
+}
+
 fn create_synthetic_1500_repo(prefix: &str) -> PathBuf {
     let repo_dir = std::env::temp_dir().join(format!("{prefix}_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&repo_dir);

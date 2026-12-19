@@ -31,9 +31,10 @@ use std::io;
 use std::net::IpAddr;
 use std::sync::Arc;
 
+use crate::firewall_codecs::{ensure_app_group, ensure_zone};
 use crate::frr_cumulus_codecs::{make_static_route, parse_host_or_cidr, push_unique};
 use crate::mpls_codecs::ensure_iface;
-use hier_config_ir::firewall::{ApplicationGroup, SecurityZone, ZonePolicyRule};
+use hier_config_ir::firewall::ZonePolicyRule;
 use hier_config_ir::policy_fwd::{NetworkObjectGroup, ServiceObjectEntry, ServiceObjectGroup};
 use hier_config_ir::primitives::{IpPrefix, IpProtocol, Ipv4Prefix, PortRange};
 use hier_config_ir::schema::{
@@ -567,11 +568,7 @@ fn apply_panorama_dg_chain_to_model(
     // Populate device-group zones.
     for dg in &chain {
         for zone_name in &dg.zones {
-            model
-                .security_mut()
-                .security_zones
-                .entry(zone_name.clone())
-                .or_insert_with(|| SecurityZone::new(zone_name.clone()));
+            ensure_zone(model, zone_name);
         }
     }
 
@@ -908,8 +905,8 @@ fn expand_panorama_app_group<'a>(
         for member in members {
             if groups.contains_key(member) {
                 expand_panorama_app_group(member, groups, visited, out);
-            } else if !out.contains(member) {
-                out.push(member.clone());
+            } else {
+                push_unique(out, member.clone());
             }
         }
     }
@@ -920,15 +917,9 @@ fn populate_panorama_app_groups(
     app_groups: &BTreeMap<String, Vec<String>>,
 ) {
     for (name, members) in app_groups {
-        let grp = model
-            .security_mut()
-            .application_groups
-            .entry(name.clone())
-            .or_insert_with(|| ApplicationGroup::new(name.clone()));
+        let grp = ensure_app_group(model, name);
         for member in members {
-            if !grp.members.contains(member) {
-                grp.members.push(member.clone());
-            }
+            push_unique(&mut grp.members, member.clone());
         }
     }
 }
@@ -1074,13 +1065,11 @@ fn apply_panorama_service(
     }
     if let Some(svc) = svcs.get(svc_name) {
         let proto = parse_ip_protocol(&svc.protocol);
-        if proto != IpProtocol::Any && !rule.ip_protocols.contains(&proto) {
-            rule.ip_protocols.push(proto);
+        if proto != IpProtocol::Any {
+            push_unique(&mut rule.ip_protocols, proto);
         }
         for pr in parse_port_list(&svc.dst_ports) {
-            if !rule.dst_ports.contains(&pr) {
-                rule.dst_ports.push(pr);
-            }
+            push_unique(&mut rule.dst_ports, pr);
         }
         return;
     }
@@ -1202,12 +1191,12 @@ fn resolve_fmg_interface_refs(
         }
         if let Some(mapped) = device_dynamic_mappings.get(r) {
             for m in mapped {
-                if !m.eq_ignore_ascii_case("any") && !out.contains(m) {
-                    out.push(m.clone());
+                if !m.eq_ignore_ascii_case("any") {
+                    push_unique(&mut out, m.clone());
                 }
             }
-        } else if !out.contains(r) {
-            out.push(r.clone());
+        } else {
+            push_unique(&mut out, r.clone());
         }
     }
     out
@@ -1226,14 +1215,10 @@ fn resolve_fmg_addr_refs(
         if let Some(pfxs) = resolved_addrs.get(r) {
             group_refs.push(r.clone());
             for &pfx in pfxs {
-                if !prefixes.contains(&pfx) {
-                    prefixes.push(pfx);
-                }
+                push_unique(&mut prefixes, pfx);
             }
-        } else if let Some(pfx) = parse_host_or_cidr(r)
-            && !prefixes.contains(&pfx)
-        {
-            prefixes.push(pfx);
+        } else if let Some(pfx) = parse_host_or_cidr(r) {
+            push_unique(&mut prefixes, pfx);
         }
     }
     (prefixes, group_refs)
@@ -1250,23 +1235,16 @@ fn apply_device_network_basics(
     static_routes: &[ManagerStaticRoute],
 ) {
     for (zone_name, members) in zones {
-        let zone = model
-            .security_mut()
-            .security_zones
-            .entry(zone_name.clone())
-            .or_insert_with(|| SecurityZone::new(zone_name.clone()));
-        for m in members {
-            zone.interfaces.insert(m.clone());
-        }
+        ensure_zone(model, zone_name)
+            .interfaces
+            .extend(members.iter().cloned());
     }
 
     for (iface_name, cidrs) in interfaces {
         let iface = ensure_iface(model, iface_name);
         for cidr in cidrs {
-            if let Some(pfx) = parse_host_or_cidr(cidr)
-                && !iface.ipv4_addresses().contains(&pfx)
-            {
-                iface.l3_mut().ipv4_addresses.push(pfx);
+            if let Some(pfx) = parse_host_or_cidr(cidr) {
+                push_unique(&mut iface.l3_mut().ipv4_addresses, pfx);
             }
         }
     }
@@ -1380,14 +1358,11 @@ fn apply_well_known_service(service: &str, rule: &mut ZonePolicyRule) {
         "icmp" | "ping" | "all_icmp" => (IpProtocol::Icmp, None),
         _ => return,
     };
-    if !rule.ip_protocols.contains(&proto) {
-        rule.ip_protocols.push(proto);
-    }
+    push_unique(&mut rule.ip_protocols, proto);
     if let Some(p) = port
         && let Ok(pr) = PortRange::new(p, p)
-        && !rule.dst_ports.contains(&pr)
     {
-        rule.dst_ports.push(pr);
+        push_unique(&mut rule.dst_ports, pr);
     }
 }
 

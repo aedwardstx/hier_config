@@ -15,7 +15,7 @@ use crate::policy_fwd::{
 };
 use hier_config_core::{NodeId, Platform, Tree};
 use hier_config_ir::SecretValue;
-use hier_config_ir::codec::{LowerError, RenderError};
+use hier_config_ir::codec::RenderError;
 use hier_config_ir::isis::{IsisInterfaceConfig, IsisLevel, IsisNetworkType};
 use hier_config_ir::primitives::{
     IpPrefix, IpProtocol, Ipv4Prefix, Ipv6Prefix, PortRange, TcpFlags, format_dscp_value,
@@ -108,17 +108,7 @@ pub(crate) enum IosDialect {
 // Core primitives: masks, wildcards, VLAN lists, tree copying, IS-IS levels
 // ---------------------------------------------------------------------------
 
-/// Converts a contiguous IPv4 subnet mask to its prefix length (`0..=32`).
-pub(crate) fn mask_to_prefix_len(mask: Ipv4Addr) -> Option<u8> {
-    let bits = u32::from(mask);
-    let ones = bits.leading_ones();
-    let zeros = bits.trailing_zeros();
-    if ones + zeros == 32 {
-        u8::try_from(ones).ok()
-    } else {
-        None
-    }
-}
+pub(crate) use crate::codec_util::{copy_children_verbatim, mask_to_prefix_len};
 
 /// Converts a contiguous IPv4 wildcard mask to its prefix length (`0..=32`).
 pub(crate) fn wildcard_to_prefix_len(wildcard: Ipv4Addr) -> Option<u8> {
@@ -182,25 +172,6 @@ fn append_vlan_range(out: &mut String, start: u16, end: u16) {
     } else {
         let _ = write!(out, "{start}-{end}");
     }
-}
-
-/// Recursively copies all children of `src_parent` into `dst_parent`, trimming text.
-pub(crate) fn copy_children_verbatim(
-    source: &Tree,
-    src_parent: NodeId,
-    dest: &mut Tree,
-    dst_parent: NodeId,
-) -> Result<(), LowerError> {
-    for child_id in source.arena[src_parent].children.iter() {
-        let Some(node) = source.get(child_id) else {
-            continue;
-        };
-        let new_id = dest.add_child(dst_parent, node.text.trim(), false, false)?;
-        if node.is_branch() {
-            copy_children_verbatim(source, child_id, dest, new_id)?;
-        }
-    }
-    Ok(())
 }
 
 /// Parses an IS-IS level keyword (`level-1`, `level-2`, `level-2-only`, `level-1-2`).

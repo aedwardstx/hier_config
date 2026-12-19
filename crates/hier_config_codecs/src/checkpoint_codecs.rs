@@ -11,13 +11,16 @@ use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv4Addr};
 use std::sync::Arc;
 
-use crate::frr_cumulus_codecs::make_static_route;
+use crate::firewall_codecs::{
+    parse_ip_prefix_token as parse_gaia_prefix, set_bgp_redist_proto, strip_quotes,
+};
+use crate::frr_cumulus_codecs::{make_static_route, push_unique};
 use crate::mpls_codecs::ensure_iface;
 use serde_json::Value;
 
 use hier_config_ir::firewall::ZonePolicyRule;
 use hier_config_ir::policy_fwd::NetworkObjectGroup;
-use hier_config_ir::primitives::{IpPrefix, Ipv4Prefix, Ipv6Prefix};
+use hier_config_ir::primitives::{IpPrefix, Ipv4Prefix};
 use hier_config_ir::routing::{BgpNeighbor, BgpProcess, OspfArea, OspfProcess, parse_ospf_area};
 use hier_config_ir::schema::{
     AclAction, DEFAULT_VRF, NeutralConfig, NeutralInterface, PrefixList, PrefixListEntry,
@@ -98,9 +101,6 @@ impl GaiaParseState {
         &mut pol.statements[last]
     }
 
-    #[allow(clippy::unused_self, clippy::needless_pass_by_ref_mut)]
-    fn push_route_policy_ref(&mut self, _name: String, _context: String) {}
-
     fn apply_global_router_id(&mut self) {
         let Some(rid) = self.global_router_id else {
             return;
@@ -161,22 +161,6 @@ impl GaiaParseState {
     }
 }
 
-fn unquote_gaia(s: &str) -> String {
-    let t = s.trim();
-    if t.len() >= 2 && t.starts_with('"') && t.ends_with('"') {
-        t[1..t.len() - 1].to_string()
-    } else {
-        t.to_string()
-    }
-}
-
-fn parse_gaia_prefix(tok: &str) -> Option<IpPrefix> {
-    tok.parse::<Ipv4Prefix>()
-        .map(IpPrefix::V4)
-        .or_else(|_| tok.parse::<Ipv6Prefix>().map(IpPrefix::V6))
-        .ok()
-}
-
 fn parse_gaia_prefix_bounds(prefix: IpPrefix, rest: &[&str]) -> (Option<u8>, Option<u8>) {
     let max_len = match prefix {
         IpPrefix::V4(_) => 32,
@@ -206,10 +190,10 @@ fn parse_gaia_interface(state: &mut GaiaParseState, toks: &[&str]) {
             if let (Ok(ip), Ok(plen)) = (toks[3].parse::<Ipv4Addr>(), toks[5].parse::<u8>())
                 && let Ok(pfx) = Ipv4Prefix::new(ip, plen)
             {
-                let iface = state.ensure_interface(ifname);
-                if !iface.ipv4_addresses().contains(&pfx) {
-                    iface.l3_mut().ipv4_addresses.push(pfx);
-                }
+                push_unique(
+                    &mut state.ensure_interface(ifname).l3_mut().ipv4_addresses,
+                    pfx,
+                );
             }
         }
         "state" if toks.len() >= 4 => {
@@ -226,8 +210,9 @@ fn parse_gaia_interface(state: &mut GaiaParseState, toks: &[&str]) {
             }
         }
         "comments" if toks.len() >= 4 => {
-            let desc = unquote_gaia(&toks[3..].join(" "));
-            state.ensure_interface(ifname).set_description(desc);
+            state
+                .ensure_interface(ifname)
+                .set_description(strip_quotes(&toks[3..].join(" ")).to_string());
         }
         _ => {}
     }
@@ -277,9 +262,7 @@ fn parse_gaia_bgp(state: &mut GaiaParseState, toks: &[&str]) {
         }
         "internal" if toks.len() >= 4 && toks[2] == "peer" => {
             if let Ok(peer_ip) = toks[3].parse::<IpAddr>() {
-                if !state.ibgp_peers.contains(&peer_ip) {
-                    state.ibgp_peers.push(peer_ip);
-                }
+                push_unique(&mut state.ibgp_peers, peer_ip);
                 apply_gaia_bgp_peer_attrs(state, peer_ip, None, &toks[4..]);
             }
         }
@@ -291,7 +274,7 @@ fn parse_gaia_bgp(state: &mut GaiaParseState, toks: &[&str]) {
             } else {
                 &mut state.internal_export_policy
             };
-            *slot = Some(unquote_gaia(toks[3]));
+            *slot = Some(strip_quotes(toks[3]).to_string());
         }
         _ => {}
     }
@@ -305,14 +288,12 @@ fn parse_gaia_bgp_remote_as(state: &mut GaiaParseState, ras: u32, rest: &[&str])
             }
         }
         [dir @ ("import-routemap" | "export-routemap"), rm, ..] => {
-            let name = unquote_gaia(rm);
             let map = if *dir == "import-routemap" {
                 &mut state.remote_as_import_policy
             } else {
                 &mut state.remote_as_export_policy
             };
-            map.insert(ras, name.clone());
-            state.push_route_policy_ref(name, format!("checkpoint bgp remote-as {ras} {dir}"));
+            map.insert(ras, strip_quotes(rm).to_string());
         }
         _ => {
             let _ = state.ensure_bgp();
@@ -326,53 +307,44 @@ fn apply_gaia_bgp_peer_attrs(
     remote_as: Option<u32>,
     attrs: &[&str],
 ) {
-    let mut ref_policy: Option<(String, &str)> = None;
-    {
-        let proc = state.ensure_bgp();
-        let nbr = proc
-            .neighbors
-            .entry(peer_ip)
-            .or_insert_with(|| BgpNeighbor::new(peer_ip));
-        if let Some(ras) = remote_as {
-            nbr.remote_as = Some(ras);
-        }
-        match attrs {
-            ["on"] => nbr.enabled = Some(true),
-            ["off"] => nbr.enabled = Some(false),
-            ["description", desc @ ..] if !desc.is_empty() => {
-                nbr.description = Some(unquote_gaia(&desc.join(" ")));
-            }
-            ["local-address", ip_s, ..] => {
-                if let Ok(ip) = ip_s.parse::<IpAddr>() {
-                    nbr.local_address = Some(ip);
-                }
-            }
-            ["multihop", "on", ..] => {
-                if nbr.ebgp_multihop.is_none() {
-                    nbr.ebgp_multihop = Some(255);
-                }
-            }
-            ["ttl", ttl_s, ..] => {
-                if let Ok(ttl) = ttl_s.parse::<u8>() {
-                    nbr.ebgp_multihop = Some(ttl);
-                }
-            }
-            ["next-hop-self", "on", ..] => nbr.next_hop_self = true,
-            ["route-reflector-client", "on", ..] => nbr.route_reflector_client = true,
-            [dir @ ("import-routemap" | "export-routemap"), rm, ..] => {
-                let name = unquote_gaia(rm);
-                if *dir == "import-routemap" {
-                    nbr.import_policy = Some(name.clone());
-                } else {
-                    nbr.export_policy = Some(name.clone());
-                }
-                ref_policy = Some((name, *dir));
-            }
-            _ => {}
-        }
+    let nbr = state
+        .ensure_bgp()
+        .neighbors
+        .entry(peer_ip)
+        .or_insert_with(|| BgpNeighbor::new(peer_ip));
+    if let Some(ras) = remote_as {
+        nbr.remote_as = Some(ras);
     }
-    if let Some((name, dir)) = ref_policy {
-        state.push_route_policy_ref(name, format!("checkpoint bgp peer {peer_ip} {dir}"));
+    match attrs {
+        ["on"] => nbr.enabled = Some(true),
+        ["off"] => nbr.enabled = Some(false),
+        ["description", desc @ ..] if !desc.is_empty() => {
+            nbr.description = Some(strip_quotes(&desc.join(" ")).to_string());
+        }
+        ["local-address", ip_s, ..] => {
+            if let Ok(ip) = ip_s.parse::<IpAddr>() {
+                nbr.local_address = Some(ip);
+            }
+        }
+        ["multihop", "on", ..] => {
+            nbr.ebgp_multihop.get_or_insert(255);
+        }
+        ["ttl", ttl_s, ..] => {
+            if let Ok(ttl) = ttl_s.parse::<u8>() {
+                nbr.ebgp_multihop = Some(ttl);
+            }
+        }
+        ["next-hop-self", "on", ..] => nbr.next_hop_self = true,
+        ["route-reflector-client", "on", ..] => nbr.route_reflector_client = true,
+        [dir @ ("import-routemap" | "export-routemap"), rm, ..] => {
+            let slot = if *dir == "import-routemap" {
+                &mut nbr.import_policy
+            } else {
+                &mut nbr.export_policy
+            };
+            *slot = Some(strip_quotes(rm).to_string());
+        }
+        _ => {}
     }
 }
 
@@ -487,33 +459,10 @@ fn parse_gaia_route_redistribution(state: &mut GaiaParseState, toks: &[&str]) {
     let rm = toks
         .windows(2)
         .find(|w| w[0] == "routemap")
-        .map(|w| unquote_gaia(w[1]));
+        .map(|w| strip_quotes(w[1]).to_string());
 
     if toks.len() >= 4 && toks[1] == "to" && toks[2] == "bgp-as" {
-        let proc = state.ensure_bgp();
-        let (flag, slot) = match src_proto {
-            "interface" | "direct" | "connected" | "kernel" => (
-                &mut proc.redistribute_connected,
-                &mut proc.redistribute_connected_policy,
-            ),
-            "static-route" | "static" => (
-                &mut proc.redistribute_static,
-                &mut proc.redistribute_static_policy,
-            ),
-            "ospf2" | "ospf2ase" | "ospf" => (
-                &mut proc.redistribute_ospf,
-                &mut proc.redistribute_ospf_policy,
-            ),
-            "rip" => (
-                &mut proc.redistribute_rip,
-                &mut proc.redistribute_rip_policy,
-            ),
-            _ => return,
-        };
-        *flag = true;
-        if rm.is_some() {
-            *slot = rm;
-        }
+        set_bgp_redist_proto(state.ensure_bgp(), src_proto, rm);
     } else if toks.len() >= 3 && toks[1] == "to" && matches!(toks[2], "ospf2" | "ospf") {
         let inst = if toks.len() >= 5 && toks[3] == "instance" {
             toks[4]
@@ -561,9 +510,7 @@ fn push_gaia_prefix_list_match<'a>(
         max_prefix_len,
     });
     let stmt = state.ensure_route_policy_stmt(pol_name, stmt_seq);
-    if !stmt.match_prefix_lists.contains(&prefix_list_name) {
-        stmt.match_prefix_lists.push(prefix_list_name);
-    }
+    push_unique(&mut stmt.match_prefix_lists, prefix_list_name);
     stmt
 }
 
@@ -572,7 +519,7 @@ fn parse_gaia_routemap(state: &mut GaiaParseState, toks: &[&str]) {
     if toks.len() < 5 || toks[2] != "id" {
         return;
     }
-    let name = unquote_gaia(toks[1]);
+    let name = strip_quotes(toks[1]).to_string();
     let Ok(seq) = toks[3].parse::<u32>() else {
         return;
     };
@@ -595,13 +542,17 @@ fn parse_gaia_routemap(state: &mut GaiaParseState, toks: &[&str]) {
     match tail {
         ["allow", ..] => stmt.action = RoutePolicyAction::Permit,
         ["restrict", ..] => stmt.action = RoutePolicyAction::Deny,
-        ["match", "community", comm, ..] => stmt.match_communities.push(unquote_gaia(comm)),
-        ["match", "aspath-regex", regex, ..] => {
-            stmt.match_as_path_regex = Some(unquote_gaia(regex));
+        ["match", "community", comm, ..] => {
+            stmt.match_communities.push(strip_quotes(comm).to_string());
         }
-        ["match", "interface", ifname, ..] => stmt.match_interfaces.push(unquote_gaia(ifname)),
+        ["match", "aspath-regex", regex, ..] => {
+            stmt.match_as_path_regex = Some(strip_quotes(regex).to_string());
+        }
+        ["match", "interface", ifname, ..] => {
+            stmt.match_interfaces.push(strip_quotes(ifname).to_string());
+        }
         ["match", "protocol", proto, ..] => {
-            let sp = match unquote_gaia(proto).to_ascii_lowercase().as_str() {
+            let sp = match strip_quotes(proto).to_ascii_lowercase().as_str() {
                 "direct" | "connected" | "interface" | "local" => Some("connected"),
                 "static" | "static-route" => Some("static"),
                 "ospf2" | "ospf2ase" | "ospf" => Some("ospf"),
@@ -609,16 +560,16 @@ fn parse_gaia_routemap(state: &mut GaiaParseState, toks: &[&str]) {
                 "rip" => Some("rip"),
                 _ => None,
             };
-            if let Some(p) = sp
-                && !stmt.match_protocols.iter().any(|x| x == p)
-            {
-                stmt.match_protocols.push(p.to_string());
+            if let Some(p) = sp {
+                push_unique(&mut stmt.match_protocols, p.to_string());
             }
         }
         ["action", "localpref", val, ..] => stmt.set_local_preference = val.parse().ok(),
         ["action", "metric", val, ..] => stmt.set_metric = val.parse().ok(),
         ["action", "nexthop", "ip", ip_s, ..] => stmt.set_next_hop = ip_s.parse().ok(),
-        ["action", "community", comm, ..] => stmt.add_communities.push(unquote_gaia(comm)),
+        ["action", "community", comm, ..] => {
+            stmt.add_communities.push(strip_quotes(comm).to_string());
+        }
         _ => {}
     }
 }
@@ -636,12 +587,9 @@ fn parse_gaia_inbound_route_filter(state: &mut GaiaParseState, toks: &[&str]) {
     };
     let tail = &toks[3..];
     if let ["routemap", rm, ..] = tail {
-        let name = unquote_gaia(rm);
-        state.remote_as_import_policy.insert(asn, name.clone());
-        state.push_route_policy_ref(
-            name,
-            format!("checkpoint inbound-route-filter bgp-policy {asn}"),
-        );
+        state
+            .remote_as_import_policy
+            .insert(asn, strip_quotes(rm).to_string());
         return;
     }
 

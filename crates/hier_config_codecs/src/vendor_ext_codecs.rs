@@ -772,26 +772,163 @@ fn is_junos_safe_ext_cmd(line: &str) -> bool {
 
 /// Lowers Ring 2 vendor-extension stanzas from `tree` into `vendor_ext`,
 /// marking all consumed nodes in `consumed`.
+struct ExtCtx<'a> {
+    tree: &'a Tree,
+    vendor_ext: &'a mut Option<Box<VendorExtension>>,
+    platform: Platform,
+    consumed: &'a mut ConsumedNodes,
+}
+
+impl ExtCtx<'_> {
+    fn data(&mut self) -> &mut PlatformExtensionData {
+        ext_data(self.vendor_ext, self.platform)
+    }
+
+    fn mark_feat(&mut self, id: NodeId, feat: String) {
+        self.data().features.insert(feat);
+        self.consumed.mark(id);
+    }
+
+    fn mark_cmd(&mut self, id: NodeId, line: &str) {
+        self.mark_feat(id, format!("cmd:{line}"));
+    }
+
+    fn lower_stanza(&mut self, id: NodeId, line: &str) {
+        lower_stanza_into(
+            self.tree,
+            id,
+            line,
+            self.vendor_ext,
+            self.platform,
+            self.consumed,
+        );
+    }
+
+    fn lower_unconsumed(&mut self, id: NodeId, line: &str, pred: impl Fn(&str) -> bool) {
+        lower_unconsumed_stanza_children(
+            self.tree,
+            id,
+            line,
+            self.vendor_ext,
+            self.platform,
+            self.consumed,
+            pred,
+        );
+    }
+
+    fn lower_nested(&mut self, id: NodeId, line: &str, pred: impl Fn(&str) -> bool) {
+        lower_unconsumed_nested_stanza(
+            self.tree,
+            id,
+            line,
+            self.vendor_ext,
+            self.platform,
+            self.consumed,
+            pred,
+        );
+    }
+
+    fn is_clean_subtree(&self, id: NodeId) -> bool {
+        !subtree_has_secret_token(self.tree, id) && !subtree_has_malformed_token(self.tree, id)
+    }
+
+    fn try_tcam(&mut self, id: NodeId, line: &str, prefix: &str) -> bool {
+        if let Some(rest) = line.strip_prefix(prefix) {
+            self.data().tcam_profile = Some(rest.trim().to_string());
+            self.consumed.mark(id);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn try_jumbomtu(&mut self, id: NodeId, line: &str, prefix: &str) -> bool {
+        if let Some(mtu) = line
+            .strip_prefix(prefix)
+            .and_then(|s| s.trim().parse::<u32>().ok())
+        {
+            self.data().system_jumbomtu = Some(mtu);
+            self.consumed.mark(id);
+            true
+        } else {
+            false
+        }
+    }
+}
+
+fn lower_iface_extra_flags_and_kv(
+    ctx: &mut ExtCtx<'_>,
+    iface_name: &str,
+    top_id: NodeId,
+    exact_flags: &[&str],
+    kv_keys: &[&str],
+    allow_flow_monitor: bool,
+    check_clean_kv: bool,
+) {
+    let child_ids: Vec<NodeId> = ctx.tree.arena[top_id].children.iter().collect();
+    for cid in child_ids {
+        if ctx.consumed.is_consumed(cid) {
+            continue;
+        }
+        let Some(child) = ctx.tree.get(cid) else {
+            continue;
+        };
+        if !child.is_leaf() {
+            continue;
+        }
+        let text = child.text.trim();
+        let is_clean = !line_has_secret_token(text) && !line_has_malformed_token(text);
+        let is_flow_monitor = allow_flow_monitor && is_clean && {
+            let toks: Vec<&str> = text.split_whitespace().collect();
+            toks.len() == 5
+                && toks[0] == "ip"
+                && toks[1] == "flow"
+                && toks[2] == "monitor"
+                && matches!(toks[4], "input" | "output")
+        };
+        if is_flow_monitor || exact_flags.contains(&text) {
+            ctx.data()
+                .interface_extra_flags
+                .entry(iface_name.to_string())
+                .or_default()
+                .insert(text.to_string());
+            ctx.consumed.mark(cid);
+        } else if !check_clean_kv || is_clean {
+            for &key in kv_keys {
+                if let Some(rest) = text.strip_prefix(key).and_then(|r| r.strip_prefix(' '))
+                    && (!check_clean_kv || !rest.trim().is_empty())
+                {
+                    ctx.data()
+                        .interface_extra_kv
+                        .entry(iface_name.to_string())
+                        .or_default()
+                        .insert(key.to_string(), rest.trim().to_string());
+                    ctx.consumed.mark(cid);
+                    break;
+                }
+            }
+        }
+    }
+}
+
 pub fn lower_platform_vendor_ext(
     platform: Platform,
     tree: &Tree,
     vendor_ext: &mut Option<Box<VendorExtension>>,
     consumed: &mut ConsumedNodes,
 ) {
-    fn mark_feat(
-        vendor_ext: &mut Option<Box<VendorExtension>>,
-        platform: Platform,
-        consumed: &mut ConsumedNodes,
-        top_id: NodeId,
-        feat: String,
-    ) {
-        ext_data(vendor_ext, platform).features.insert(feat);
-        consumed.mark(top_id);
-    }
+    let mut ctx = ExtCtx {
+        tree,
+        vendor_ext,
+        platform,
+        consumed,
+    };
 
     let top_ids: Vec<NodeId> = tree.arena[tree.root].children.iter().collect();
     for top_id in top_ids {
-        if consumed.is_consumed(top_id) && !has_unconsumed_descendant(tree, top_id, consumed) {
+        if ctx.consumed.is_consumed(top_id)
+            && !has_unconsumed_descendant(tree, top_id, ctx.consumed)
+        {
             continue;
         }
         let Some(node) = tree.get(top_id) else {
@@ -809,229 +946,109 @@ pub fn lower_platform_vendor_ext(
                     && line.starts_with("interface ")
                     && line != "interface defaults"
                 {
-                    lower_unconsumed_stanza_children(
-                        tree,
-                        top_id,
-                        line,
-                        vendor_ext,
-                        platform,
-                        consumed,
-                        |t| t == "no autostate" || t.starts_with("switchport trunk group "),
-                    );
+                    ctx.lower_unconsumed(top_id, line, |t| {
+                        t == "no autostate" || t.starts_with("switchport trunk group ")
+                    });
                 } else if node.is_branch() && line.starts_with("route-map ") {
-                    lower_unconsumed_stanza_children(
-                        tree,
-                        top_id,
-                        line,
-                        vendor_ext,
-                        platform,
-                        consumed,
-                        |t| t.starts_with("description "),
-                    );
+                    ctx.lower_unconsumed(top_id, line, |t| t.starts_with("description "));
                 } else if node.is_branch() && line.starts_with("router bgp ") {
-                    lower_unconsumed_stanza_children(
-                        tree,
-                        top_id,
-                        line,
-                        vendor_ext,
-                        platform,
-                        consumed,
-                        |t| {
-                            matches!(t, "no bgp default ipv4-unicast" | "graceful-restart")
-                                || t.starts_with("graceful-restart restart-time ")
-                        },
-                    );
+                    ctx.lower_unconsumed(top_id, line, |t| {
+                        matches!(t, "no bgp default ipv4-unicast" | "graceful-restart")
+                            || t.starts_with("graceful-restart restart-time ")
+                    });
                 } else if node.is_branch() && line == "router multicast" {
-                    lower_unconsumed_nested_stanza(
-                        tree,
-                        top_id,
-                        line,
-                        vendor_ext,
-                        platform,
-                        consumed,
-                        |t| t.starts_with("software-forwarding "),
-                    );
+                    ctx.lower_nested(top_id, line, |t| t.starts_with("software-forwarding "));
                 } else if node.is_branch() && line == "router pim sparse-mode" {
-                    lower_unconsumed_nested_stanza(
-                        tree,
-                        top_id,
-                        line,
-                        vendor_ext,
-                        platform,
-                        consumed,
-                        |t| t == "bfd",
-                    );
-                } else if consumed.is_consumed(top_id) {
+                    ctx.lower_nested(top_id, line, |t| t == "bfd");
+                } else if ctx.consumed.is_consumed(top_id) {
                 } else if node.is_branch() && tokens.len() >= 2 && tokens[0] == "daemon" {
-                    let body = collect_joined_children(tree, top_id, consumed);
-                    ext_data(vendor_ext, platform)
-                        .daemons
-                        .insert(tokens[1].to_string(), body);
+                    let body = collect_joined_children(tree, top_id, ctx.consumed);
+                    ctx.data().daemons.insert(tokens[1].to_string(), body);
                 } else if node.is_branch() && line == "hardware tcam" {
                     let has_nested = tree.arena[top_id]
                         .children
                         .iter()
                         .any(|cid| !tree.arena[cid].children.is_empty());
                     if has_nested {
-                        lower_stanza_into(tree, top_id, line, vendor_ext, platform, consumed);
+                        ctx.lower_stanza(top_id, line);
                     } else {
                         for cid in tree.arena[top_id].children.iter() {
                             if let Some(prof) =
                                 tree.arena[cid].text.trim().strip_prefix("system profile ")
                             {
-                                ext_data(vendor_ext, platform).tcam_profile =
-                                    Some(prof.trim().to_string());
+                                ctx.data().tcam_profile = Some(prof.trim().to_string());
                             }
-                            consumed.mark(cid);
+                            ctx.consumed.mark(cid);
                         }
-                        consumed.mark(top_id);
+                        ctx.consumed.mark(top_id);
                     }
                 } else if node.is_branch()
                     && (line == "traffic-policies"
                         || line == "system l1"
-                        || ((line == "management ssh"
-                            || line == "router bfd"
-                            || line == "dhcp relay"
-                            || line == "queue-monitor"
-                            || line.starts_with("queue-monitor ")
+                        || ((matches!(
+                            line,
+                            "management ssh" | "router bfd" | "dhcp relay" | "queue-monitor"
+                        ) || line.starts_with("queue-monitor ")
                             || line.starts_with("monitor ")
                             || line.starts_with("ip access-list standard "))
-                            && !subtree_has_secret_token(tree, top_id)
-                            && !subtree_has_malformed_token(tree, top_id)))
+                            && ctx.is_clean_subtree(top_id)))
                 {
-                    lower_stanza_into(tree, top_id, line, vendor_ext, platform, consumed);
-                } else if let Some(mtu_str) = line.strip_prefix("system jumbomtu ")
-                    && let Ok(mtu) = mtu_str.trim().parse::<u32>()
-                {
-                    ext_data(vendor_ext, platform).system_jumbomtu = Some(mtu);
-                    consumed.mark(top_id);
+                    ctx.lower_stanza(top_id, line);
+                } else if ctx.try_jumbomtu(top_id, line, "system jumbomtu ") {
                 } else if !node.is_branch() && is_safe_os_cmd(platform, line) {
-                    mark_feat(
-                        vendor_ext,
-                        platform,
-                        consumed,
-                        top_id,
-                        format!("cmd:{line}"),
-                    );
+                    ctx.mark_cmd(top_id, line);
                 } else if node.is_branch() && tokens.len() >= 2 && tokens[0] == "event-handler" {
-                    let body = collect_joined_children(tree, top_id, consumed);
-                    ext_data(vendor_ext, platform)
-                        .event_scripts
-                        .insert(tokens[1].to_string(), body);
+                    let body = collect_joined_children(tree, top_id, ctx.consumed);
+                    ctx.data().event_scripts.insert(tokens[1].to_string(), body);
                 } else if let Some(rest) = line.strip_prefix("service routing protocols model ") {
-                    mark_feat(
-                        vendor_ext,
-                        platform,
-                        consumed,
-                        top_id,
-                        format!("routing-model:{}", rest.trim()),
-                    );
+                    ctx.mark_feat(top_id, format!("routing-model:{}", rest.trim()));
                 } else if tokens.len() >= 4 && tokens[0] == "hardware" && tokens[1] == "speed-group"
                 {
-                    ext_data(vendor_ext, platform)
+                    ctx.data()
                         .port_breakouts
                         .insert(tokens[2].to_string(), tokens[3..].join(" "));
-                    consumed.mark(top_id);
+                    ctx.consumed.mark(top_id);
                 }
             }
             Platform::CiscoNxos => {
                 if node.is_branch() && line.starts_with("interface ") {
-                    lower_unconsumed_stanza_children(
-                        tree,
-                        top_id,
-                        line,
-                        vendor_ext,
-                        platform,
-                        consumed,
-                        |t| {
-                            matches!(
-                                t,
-                                "no autostate"
-                                    | "no lacp suspend-individual"
-                                    | "no buffer-boost"
-                                    | "udld disable"
-                                    | "no lldp transmit"
-                                    | "no lldp receive"
-                                    | "hsrp use-bia"
-                            ) || t.starts_with("fec ")
-                                || t.starts_with("duplex ")
-                                || t.starts_with("flowcontrol ")
-                                || t.starts_with("no ip passive-interface eigrp ")
-                                || (t.starts_with("ip eigrp ") && t.ends_with(" bfd"))
-                        },
-                    );
+                    ctx.lower_unconsumed(top_id, line, |t| {
+                        matches!(
+                            t,
+                            "no autostate"
+                                | "no lacp suspend-individual"
+                                | "no buffer-boost"
+                                | "udld disable"
+                                | "no lldp transmit"
+                                | "no lldp receive"
+                                | "hsrp use-bia"
+                        ) || t.starts_with("fec ")
+                            || t.starts_with("duplex ")
+                            || t.starts_with("flowcontrol ")
+                            || t.starts_with("no ip passive-interface eigrp ")
+                            || (t.starts_with("ip eigrp ") && t.ends_with(" bfd"))
+                    });
                 } else if node.is_branch() && (line == "line vty" || line == "line console") {
-                    lower_unconsumed_stanza_children(
-                        tree,
-                        top_id,
-                        line,
-                        vendor_ext,
-                        platform,
-                        consumed,
-                        |t| t.starts_with("exec-timeout "),
-                    );
+                    ctx.lower_unconsumed(top_id, line, |t| t.starts_with("exec-timeout "));
                 } else if node.is_branch() && line.starts_with("vpc domain ") {
-                    lower_unconsumed_stanza_children(
-                        tree,
-                        top_id,
-                        line,
-                        vendor_ext,
-                        platform,
-                        consumed,
-                        |t| t.starts_with("delay restore "),
-                    );
+                    ctx.lower_unconsumed(top_id, line, |t| t.starts_with("delay restore "));
                 } else if node.is_branch() && line.starts_with("vlan configuration ") {
-                    lower_unconsumed_stanza_children(
-                        tree,
-                        top_id,
-                        line,
-                        vendor_ext,
-                        platform,
-                        consumed,
-                        |t| t.starts_with("ip igmp snooping "),
-                    );
+                    ctx.lower_unconsumed(top_id, line, |t| t.starts_with("ip igmp snooping "));
                 } else if node.is_branch() && line.starts_with("flow exporter ") {
-                    lower_unconsumed_stanza_children(
-                        tree,
-                        top_id,
-                        line,
-                        vendor_ext,
-                        platform,
-                        consumed,
-                        |t| t.starts_with("description "),
-                    );
+                    ctx.lower_unconsumed(top_id, line, |t| t.starts_with("description "));
                 } else if node.is_branch() && line.starts_with("vlan ") {
-                    lower_unconsumed_stanza_children(
-                        tree,
-                        top_id,
-                        line,
-                        vendor_ext,
-                        platform,
-                        consumed,
-                        |t| t.starts_with("fcoe vsan "),
-                    );
-                } else if consumed.is_consumed(top_id) {
+                    ctx.lower_unconsumed(top_id, line, |t| t.starts_with("fcoe vsan "));
+                } else if ctx.consumed.is_consumed(top_id) {
                 } else if let Some(feat) = line.strip_prefix("feature ") {
-                    mark_feat(
-                        vendor_ext,
-                        platform,
-                        consumed,
-                        top_id,
-                        feat.trim().to_string(),
-                    );
-                } else if let Some(mtu_str) = line.strip_prefix("system jumbomtu ")
-                    && let Ok(mtu) = mtu_str.trim().parse::<u32>()
+                    ctx.mark_feat(top_id, feat.trim().to_string());
+                } else if ctx.try_jumbomtu(top_id, line, "system jumbomtu ")
+                    || ctx.try_tcam(top_id, line, "hardware access-list tcam region ")
                 {
-                    ext_data(vendor_ext, platform).system_jumbomtu = Some(mtu);
-                    consumed.mark(top_id);
-                } else if let Some(rest) = line.strip_prefix("hardware access-list tcam region ") {
-                    ext_data(vendor_ext, platform).tcam_profile = Some(rest.trim().to_string());
-                    consumed.mark(top_id);
                 } else if let Some(rest) = line.strip_prefix("interface breakout ")
                     && let Some((k, v)) = split_kv(rest)
                 {
-                    ext_data(vendor_ext, platform).port_breakouts.insert(k, v);
-                    consumed.mark(top_id);
+                    ctx.data().port_breakouts.insert(k, v);
+                    ctx.consumed.mark(top_id);
                 } else if node.is_branch()
                     && (line == "vsan database"
                         || line.starts_with("vdc ")
@@ -1041,192 +1058,123 @@ pub fn lower_platform_vendor_ext(
                             || line.starts_with("flow monitor ")
                             || line.starts_with("flow record ")
                             || line.starts_with("configure "))
-                            && !subtree_has_secret_token(tree, top_id)
-                            && !subtree_has_malformed_token(tree, top_id)))
+                            && ctx.is_clean_subtree(top_id)))
                 {
-                    lower_stanza_into(tree, top_id, line, vendor_ext, platform, consumed);
+                    ctx.lower_stanza(top_id, line);
                 } else if !node.is_branch() && is_safe_os_cmd(platform, line) {
-                    mark_feat(
-                        vendor_ext,
-                        platform,
-                        consumed,
-                        top_id,
-                        format!("cmd:{line}"),
-                    );
+                    ctx.mark_cmd(top_id, line);
                 }
             }
             Platform::CiscoIos => {
                 if node.is_branch() && line.starts_with("interface ") {
-                    lower_unconsumed_stanza_children(
-                        tree,
-                        top_id,
-                        line,
-                        vendor_ext,
-                        platform,
-                        consumed,
-                        |t| {
-                            matches!(
-                                t,
-                                "device-tracking"
-                                    | "speed nonegotiate"
-                                    | "no ip proxy-arp"
-                                    | "switchport nonegotiate"
-                                    | "switchport protected"
-                                    | "no negotiation auto"
-                                    | "no ip route-cache"
-                            ) || t.starts_with("authentication control-direction ")
-                                || t.starts_with("ip flow monitor ")
-                        },
-                    );
-                } else if consumed.is_consumed(top_id) {
+                    ctx.lower_unconsumed(top_id, line, |t| {
+                        matches!(
+                            t,
+                            "device-tracking"
+                                | "speed nonegotiate"
+                                | "no ip proxy-arp"
+                                | "switchport nonegotiate"
+                                | "switchport protected"
+                                | "no negotiation auto"
+                                | "no ip route-cache"
+                        ) || t.starts_with("authentication control-direction ")
+                            || t.starts_with("ip flow monitor ")
+                    });
+                } else if ctx.consumed.is_consumed(top_id) {
                 } else if let Some(rest) = line.strip_prefix("service ") {
-                    mark_feat(
-                        vendor_ext,
-                        platform,
-                        consumed,
-                        top_id,
-                        rest.trim().to_string(),
-                    );
-                } else if let Some(rest) = line.strip_prefix("sdm prefer ") {
-                    ext_data(vendor_ext, platform).tcam_profile = Some(rest.trim().to_string());
-                    consumed.mark(top_id);
-                } else if let Some(mtu_str) = line
-                    .strip_prefix("system mtu jumbo ")
-                    .or_else(|| line.strip_prefix("system mtu "))
-                    && let Ok(mtu) = mtu_str.trim().parse::<u32>()
+                    ctx.mark_feat(top_id, rest.trim().to_string());
+                } else if ctx.try_tcam(top_id, line, "sdm prefer ")
+                    || ctx.try_jumbomtu(top_id, line, "system mtu jumbo ")
+                    || ctx.try_jumbomtu(top_id, line, "system mtu ")
                 {
-                    ext_data(vendor_ext, platform).system_jumbomtu = Some(mtu);
-                    consumed.mark(top_id);
                 } else if node.is_branch()
                     && tokens.len() >= 4
-                    && tokens[0] == "event"
-                    && tokens[1] == "manager"
-                    && tokens[2] == "applet"
+                    && tokens[..3] == ["event", "manager", "applet"]
                 {
-                    let body = collect_joined_children(tree, top_id, consumed);
-                    ext_data(vendor_ext, platform)
-                        .event_scripts
-                        .insert(tokens[3].to_string(), body);
+                    let body = collect_joined_children(tree, top_id, ctx.consumed);
+                    ctx.data().event_scripts.insert(tokens[3].to_string(), body);
                 } else if node.is_branch()
                     && (line.starts_with("wsma agent ")
-                        || ((line == "archive"
-                            || line == "redundancy"
-                            || line == "call-home"
-                            || line == "segment-routing mpls"
-                            || line.starts_with("wsma ")
+                        || ((matches!(
+                            line,
+                            "archive" | "redundancy" | "call-home" | "segment-routing mpls"
+                        ) || line.starts_with("wsma ")
                             || line.starts_with("transceiver type ")
                             || line.starts_with("crypto isakmp policy ")
                             || line.starts_with("crypto ipsec profile ")
                             || line.starts_with("crypto isakmp profile ")
                             || line.starts_with("ip explicit-path name ")
                             || line.starts_with("ip sla "))
-                            && !subtree_has_secret_token(tree, top_id)
-                            && !subtree_has_malformed_token(tree, top_id)))
+                            && ctx.is_clean_subtree(top_id)))
                 {
-                    lower_stanza_into(tree, top_id, line, vendor_ext, platform, consumed);
+                    ctx.lower_stanza(top_id, line);
                 } else if !node.is_branch() && is_safe_os_cmd(platform, line) {
-                    mark_feat(
-                        vendor_ext,
-                        platform,
-                        consumed,
-                        top_id,
-                        format!("cmd:{line}"),
-                    );
+                    ctx.mark_cmd(top_id, line);
                 }
             }
             Platform::CiscoXr => {
-                if consumed.is_consumed(top_id) {
+                if ctx.consumed.is_consumed(top_id) {
                     continue;
                 }
-                if let Some(rest) = line.strip_prefix("hw-module profile ") {
-                    ext_data(vendor_ext, platform).tcam_profile = Some(rest.trim().to_string());
-                    consumed.mark(top_id);
+                if ctx.try_tcam(top_id, line, "hw-module profile ") {
                 } else if let Some(rest) = line.strip_prefix("fpd auto-upgrade ") {
-                    mark_feat(
-                        vendor_ext,
-                        platform,
-                        consumed,
-                        top_id,
-                        format!("fpd-auto-upgrade:{}", rest.trim()),
-                    );
+                    ctx.mark_feat(top_id, format!("fpd-auto-upgrade:{}", rest.trim()));
                 } else if node.is_branch()
                     && (line.starts_with("flow exporter-map ")
                         || line.starts_with("flow monitor-map ")
                         || ((line.starts_with("class-map ")
                             || line.starts_with("router ospfv3 ")
                             || line == "router igmp")
-                            && !subtree_has_secret_token(tree, top_id)
-                            && !subtree_has_malformed_token(tree, top_id)))
+                            && ctx.is_clean_subtree(top_id)))
                 {
-                    lower_stanza_into(tree, top_id, line, vendor_ext, platform, consumed);
+                    ctx.lower_stanza(top_id, line);
                 } else if !node.is_branch() && is_safe_os_cmd(platform, line) {
-                    mark_feat(
-                        vendor_ext,
-                        platform,
-                        consumed,
-                        top_id,
-                        format!("cmd:{line}"),
-                    );
+                    ctx.mark_cmd(top_id, line);
                 }
             }
             Platform::JuniperJunos => {
-                if consumed.is_consumed(top_id) {
+                if ctx.consumed.is_consumed(top_id) {
                     continue;
                 }
                 let body = line.strip_prefix("set ").unwrap_or(line);
-                if let Some(rest) = body.strip_prefix("chassis ")
-                    && let Some((k, v)) = split_kv(rest)
+                if let Some((k, v)) = body.strip_prefix("chassis ").and_then(split_kv) {
+                    ctx.data().extra_attributes.insert(k, v);
+                    ctx.consumed.mark(top_id);
+                } else if let Some((k, v)) = body
+                    .strip_prefix("event-options policy ")
+                    .and_then(split_kv)
                 {
-                    ext_data(vendor_ext, platform).extra_attributes.insert(k, v);
-                    consumed.mark(top_id);
-                } else if let Some(rest) = body.strip_prefix("event-options policy ")
-                    && let Some((k, v)) = split_kv(rest)
-                {
-                    ext_data(vendor_ext, platform).event_scripts.insert(k, v);
-                    consumed.mark(top_id);
+                    ctx.data().event_scripts.insert(k, v);
+                    ctx.consumed.mark(top_id);
                 } else if !node.is_branch() && is_junos_safe_ext_cmd(line) {
-                    mark_feat(
-                        vendor_ext,
-                        platform,
-                        consumed,
-                        top_id,
-                        format!("cmd:{line}"),
-                    );
+                    ctx.mark_cmd(top_id, line);
                 }
             }
             Platform::NokiaSrl => {
-                if consumed.is_consumed(top_id) {
+                if ctx.consumed.is_consumed(top_id) {
                     continue;
                 }
                 let body = line
                     .strip_prefix("set / ")
                     .or_else(|| line.strip_prefix("set /"))
                     .unwrap_or(line);
-                if let Some(rest) = body.strip_prefix("platform ")
-                    && let Some((k, v)) = split_kv(rest)
-                {
-                    ext_data(vendor_ext, platform).extra_attributes.insert(k, v);
-                    consumed.mark(top_id);
+                if let Some((k, v)) = body.strip_prefix("platform ").and_then(split_kv) {
+                    ctx.data().extra_attributes.insert(k, v);
+                    ctx.consumed.mark(top_id);
                 } else if !node.is_branch()
                     && !line_has_secret_token(line)
                     && !line.contains("unknown")
                     && (line.starts_with("set / interface ")
                         || line.starts_with("set / system name "))
                 {
-                    mark_feat(
-                        vendor_ext,
-                        platform,
-                        consumed,
-                        top_id,
-                        format!("cmd:{line}"),
-                    );
+                    ctx.mark_cmd(top_id, line);
                 }
             }
             Platform::FortinetFortios => {
                 if node.is_branch() && line == "config system global" {
                     let mut all_ok = true;
                     for cid in tree.arena[top_id].children.iter() {
-                        if consumed.is_consumed(cid) {
+                        if ctx.consumed.is_consumed(cid) {
                             continue;
                         }
                         if let Some((k, v)) = tree.arena[cid]
@@ -1236,68 +1184,50 @@ pub fn lower_platform_vendor_ext(
                             .and_then(split_kv)
                             && k != "hostname"
                         {
-                            ext_data(vendor_ext, platform).extra_attributes.insert(k, v);
-                            consumed.mark(cid);
+                            ctx.data().extra_attributes.insert(k, v);
+                            ctx.consumed.mark(cid);
                             continue;
                         }
                         all_ok = false;
                     }
                     if all_ok {
-                        consumed.mark(top_id);
+                        ctx.consumed.mark(top_id);
                     }
                 }
             }
             Platform::HpProcurve => {
                 if node.is_branch() && line.starts_with("aaa authorization user-role name ") {
-                    lower_unconsumed_stanza_children(
-                        tree,
-                        top_id,
-                        line,
-                        vendor_ext,
-                        platform,
-                        consumed,
-                        |t| {
-                            t.starts_with("captive-portal-profile ")
-                                || t.starts_with("vlan-id-tagged ")
-                                || t.starts_with("logoff-period ")
-                                || t.starts_with("vlan-name ")
-                                || t.starts_with("vlan-name-tagged ")
-                                || t.starts_with("tunneled-node-server-redirect ")
-                        },
-                    );
+                    ctx.lower_unconsumed(top_id, line, |t| {
+                        [
+                            "captive-portal-profile ",
+                            "vlan-id-tagged ",
+                            "logoff-period ",
+                            "vlan-name ",
+                            "vlan-name-tagged ",
+                            "tunneled-node-server-redirect ",
+                        ]
+                        .iter()
+                        .any(|p| t.starts_with(p))
+                    });
                 } else if node.is_branch() && line.starts_with("interface ") {
-                    lower_unconsumed_stanza_children(
-                        tree,
-                        top_id,
-                        line,
-                        vendor_ext,
-                        platform,
-                        consumed,
-                        |t| t == "dhcp-snooping trust" || t.starts_with("speed-duplex "),
-                    );
+                    ctx.lower_unconsumed(top_id, line, |t| {
+                        t == "dhcp-snooping trust" || t.starts_with("speed-duplex ")
+                    });
                 } else if node.is_branch() && line.starts_with("vlan ") {
-                    lower_unconsumed_stanza_children(
-                        tree,
-                        top_id,
-                        line,
-                        vendor_ext,
-                        platform,
-                        consumed,
-                        |t| t == "ip address dhcp-bootp",
-                    );
-                } else if consumed.is_consumed(top_id) {
+                    ctx.lower_unconsumed(top_id, line, |t| t == "ip address dhcp-bootp");
+                } else if ctx.consumed.is_consumed(top_id) {
                 } else if node.is_branch() && is_procurve_safe_stanza(line) {
-                    lower_stanza_into(tree, top_id, line, vendor_ext, platform, consumed);
+                    ctx.lower_stanza(top_id, line);
                 } else if !node.is_branch() && is_safe_os_cmd(platform, line) {
-                    mark_feat(
-                        vendor_ext,
-                        platform,
-                        consumed,
-                        top_id,
-                        format!("cmd:{line}"),
-                    );
+                    ctx.mark_cmd(top_id, line);
                 } else {
-                    lower_common_profile_mtu_sysmax(line, top_id, vendor_ext, platform, consumed);
+                    lower_common_profile_mtu_sysmax(
+                        line,
+                        top_id,
+                        ctx.vendor_ext,
+                        platform,
+                        ctx.consumed,
+                    );
                 }
             }
             Platform::ArubaAoscx
@@ -1310,59 +1240,37 @@ pub fn lower_platform_vendor_ext(
                     && node.is_branch()
                     && line.starts_with("interface ")
                 {
-                    lower_unconsumed_stanza_children(
-                        tree,
-                        top_id,
-                        line,
-                        vendor_ext,
-                        platform,
-                        consumed,
-                        |t| t == "ip dhcp",
-                    );
-                } else if consumed.is_consumed(top_id) {
+                    ctx.lower_unconsumed(top_id, line, |t| t == "ip dhcp");
+                } else if ctx.consumed.is_consumed(top_id) {
                 } else if platform == Platform::ArubaAoscx
                     && node.is_branch()
                     && line.starts_with("system interface-group ")
                 {
-                    lower_stanza_into(tree, top_id, line, vendor_ext, platform, consumed);
+                    ctx.lower_stanza(top_id, line);
                 } else if platform == Platform::ArubaAoscx
                     && !node.is_branch()
                     && line == "ntp enable"
                 {
-                    mark_feat(
-                        vendor_ext,
-                        platform,
-                        consumed,
-                        top_id,
-                        format!("cmd:{line}"),
-                    );
+                    ctx.mark_cmd(top_id, line);
                 } else if lower_common_profile_mtu_sysmax(
-                    line, top_id, vendor_ext, platform, consumed,
+                    line,
+                    top_id,
+                    ctx.vendor_ext,
+                    platform,
+                    ctx.consumed,
                 ) {
                 } else if let Some(rest) = line.strip_prefix("set system sysctl parameter ") {
                     let parts: Vec<&str> = rest.split_whitespace().collect();
                     if parts.len() >= 3 {
-                        ext_data(vendor_ext, platform)
+                        ctx.data()
                             .extra_attributes
                             .insert(parts[0].to_string(), parts[2..].join(" "));
-                        consumed.mark(top_id);
+                        ctx.consumed.mark(top_id);
                     }
                 } else if let Some(rest) = line.strip_prefix("irf ") {
-                    mark_feat(
-                        vendor_ext,
-                        platform,
-                        consumed,
-                        top_id,
-                        format!("irf:{}", rest.trim()),
-                    );
+                    ctx.mark_feat(top_id, format!("irf:{}", rest.trim()));
                 } else if let Some(rest) = line.strip_prefix("sysname-profile ") {
-                    mark_feat(
-                        vendor_ext,
-                        platform,
-                        consumed,
-                        top_id,
-                        rest.trim().to_string(),
-                    );
+                    ctx.mark_feat(top_id, rest.trim().to_string());
                 }
             }
         }
@@ -1380,115 +1288,59 @@ pub fn lower_platform_vendor_ext(
             if raw_if.is_empty() {
                 continue;
             }
-            let iface_name = if platform == Platform::CiscoIos {
-                crate::platforms::cisco_ios::canonicalize_interface_name(raw_if)
+            if platform == Platform::CiscoIos {
+                let iface_name = crate::platforms::cisco_ios::canonicalize_interface_name(raw_if);
+                lower_iface_extra_flags_and_kv(
+                    &mut ctx,
+                    &iface_name,
+                    top_id,
+                    &[
+                        "switchport",
+                        "nmsp attachment suppress",
+                        "negotiation auto",
+                        "trust device cisco-phone",
+                        "auto qos voip cisco-phone",
+                        "ip nat inside",
+                        "ip nat outside",
+                        "switchport trunk encapsulation dot1q",
+                        "no ip address",
+                        "no ip unreachables",
+                        "tunnel path-mtu-discovery",
+                        "ntp disable",
+                        "keepalive",
+                        "no keepalive",
+                    ],
+                    &[
+                        "tunnel source",
+                        "tunnel vrf",
+                        "tunnel path-mtu-discovery",
+                        "tunnel tos",
+                        "tunnel ttl",
+                        "tunnel bandwidth",
+                        "ip mtu",
+                        "ip tcp adjust-mss",
+                        "keepalive",
+                    ],
+                    true,
+                    true,
+                );
             } else {
-                crate::platforms::cisco_nxos::canonicalize_nxos_interface_name(raw_if)
-            };
-            let child_ids: Vec<NodeId> = tree.arena[top_id].children.iter().collect();
-            for cid in child_ids {
-                if consumed.is_consumed(cid) {
-                    continue;
-                }
-                let Some(child) = tree.get(cid) else {
-                    continue;
-                };
-                if !child.is_leaf() {
-                    continue;
-                }
-                let text = child.text.trim();
-                if platform == Platform::CiscoIos {
-                    let is_flow_monitor = {
-                        let toks: Vec<&str> = text.split_whitespace().collect();
-                        toks.len() == 5
-                            && toks[0] == "ip"
-                            && toks[1] == "flow"
-                            && toks[2] == "monitor"
-                            && matches!(toks[4], "input" | "output")
-                            && !line_has_secret_token(text)
-                            && !line_has_malformed_token(text)
-                    };
-                    if is_flow_monitor
-                        || matches!(
-                            text,
-                            "switchport"
-                                | "nmsp attachment suppress"
-                                | "negotiation auto"
-                                | "trust device cisco-phone"
-                                | "auto qos voip cisco-phone"
-                                | "ip nat inside"
-                                | "ip nat outside"
-                                | "switchport trunk encapsulation dot1q"
-                                | "no ip address"
-                                | "no ip unreachables"
-                                | "tunnel path-mtu-discovery"
-                                | "ntp disable"
-                                | "keepalive"
-                                | "no keepalive"
-                        )
-                    {
-                        ext_data(vendor_ext, platform)
-                            .interface_extra_flags
-                            .entry(iface_name.clone())
-                            .or_default()
-                            .insert(text.to_string());
-                        consumed.mark(cid);
-                    } else if !line_has_secret_token(text) && !line_has_malformed_token(text) {
-                        for key in [
-                            "tunnel source",
-                            "tunnel vrf",
-                            "tunnel path-mtu-discovery",
-                            "tunnel tos",
-                            "tunnel ttl",
-                            "tunnel bandwidth",
-                            "ip mtu",
-                            "ip tcp adjust-mss",
-                            "keepalive",
-                        ] {
-                            if let Some(rest) =
-                                text.strip_prefix(key).and_then(|r| r.strip_prefix(' '))
-                                && !rest.trim().is_empty()
-                            {
-                                ext_data(vendor_ext, platform)
-                                    .interface_extra_kv
-                                    .entry(iface_name.clone())
-                                    .or_default()
-                                    .insert(key.to_string(), rest.trim().to_string());
-                                consumed.mark(cid);
-                                break;
-                            }
-                        }
-                    }
-                } else if platform == Platform::CiscoNxos {
-                    if matches!(
-                        text,
-                        "switchport mode fex-fabric"
-                            | "switchport trunk mode on"
-                            | "logging event port link-status"
-                            | "host-reachability protocol bgp"
-                    ) {
-                        ext_data(vendor_ext, platform)
-                            .interface_extra_flags
-                            .entry(iface_name.clone())
-                            .or_default()
-                            .insert(text.to_string());
-                        consumed.mark(cid);
-                    } else {
-                        for key in ["bind interface", "fex associate"] {
-                            if let Some(rest) =
-                                text.strip_prefix(key).and_then(|r| r.strip_prefix(' '))
-                            {
-                                ext_data(vendor_ext, platform)
-                                    .interface_extra_kv
-                                    .entry(iface_name.clone())
-                                    .or_default()
-                                    .insert(key.to_string(), rest.trim().to_string());
-                                consumed.mark(cid);
-                                break;
-                            }
-                        }
-                    }
-                }
+                let iface_name =
+                    crate::platforms::cisco_nxos::canonicalize_nxos_interface_name(raw_if);
+                lower_iface_extra_flags_and_kv(
+                    &mut ctx,
+                    &iface_name,
+                    top_id,
+                    &[
+                        "switchport mode fex-fabric",
+                        "switchport trunk mode on",
+                        "logging event port link-status",
+                        "host-reachability protocol bgp",
+                    ],
+                    &["bind interface", "fex associate"],
+                    false,
+                    false,
+                );
             }
         }
     }
@@ -1507,16 +1359,22 @@ pub fn lower_platform_vendor_ext(
             let header = node.text.trim();
             let mut lines = Vec::new();
             if collect_safe_unconsumed_lines(
-                platform, header, tree, top_id, 0, &mut lines, consumed,
+                platform,
+                header,
+                tree,
+                top_id,
+                0,
+                &mut lines,
+                ctx.consumed,
             ) {
                 if tree.arena[top_id]
                     .children
                     .iter()
-                    .all(|cid| consumed.is_consumed(cid))
+                    .all(|cid| ctx.consumed.is_consumed(cid))
                 {
-                    consumed.mark(top_id);
+                    ctx.consumed.mark(top_id);
                 }
-                ext_data(vendor_ext, platform)
+                ctx.data()
                     .stanzas
                     .entry(header.to_string())
                     .or_default()
@@ -1524,6 +1382,21 @@ pub fn lower_platform_vendor_ext(
             }
         }
     }
+}
+
+fn emit_features(
+    tree: &mut Tree,
+    features: &std::collections::BTreeSet<String>,
+    mut on_other: impl FnMut(&mut Tree, &str) -> Result<(), RenderError>,
+) -> Result<(), RenderError> {
+    for feat in features {
+        if let Some(cmd) = feat.strip_prefix("cmd:") {
+            add_root(tree, cmd)?;
+        } else {
+            on_other(tree, feat)?;
+        }
+    }
+    Ok(())
 }
 
 /// Emits Ring 2 vendor-extension stanzas from `model.vendor_ext` into `tree`.
@@ -1545,13 +1418,12 @@ pub fn emit_platform_vendor_ext(
 
     match platform {
         Platform::AristaEos => {
-            for feat in &data.features {
-                if let Some(cmd) = feat.strip_prefix("cmd:") {
-                    add_root(tree, cmd)?;
-                } else if let Some(m) = feat.strip_prefix("routing-model:") {
-                    add_root(tree, &format!("service routing protocols model {m}"))?;
+            emit_features(tree, &data.features, |t, feat| {
+                if let Some(m) = feat.strip_prefix("routing-model:") {
+                    add_root(t, &format!("service routing protocols model {m}"))?;
                 }
-            }
+                Ok(())
+            })?;
             if let Some(mtu) = data.system_jumbomtu {
                 add_root(tree, &format!("system jumbomtu {mtu}"))?;
             }
@@ -1570,16 +1442,10 @@ pub fn emit_platform_vendor_ext(
             }
         }
         Platform::CiscoNxos => {
-            for feat in &data.features {
-                if let Some(cmd) = feat.strip_prefix("cmd:") {
-                    add_root(tree, cmd)?;
-                } else {
-                    add_root(tree, &format!("feature {feat}"))?;
-                }
-            }
-            if let Some(mtu) = data.system_jumbomtu {
-                add_root(tree, &format!("system jumbomtu {mtu}"))?;
-            }
+            emit_features(tree, &data.features, |t, feat| {
+                add_root(t, &format!("feature {feat}"))?;
+                Ok(())
+            })?;
             if let Some(mtu) = data.system_jumbomtu {
                 add_root(tree, &format!("system jumbomtu {mtu}"))?;
             }
@@ -1591,13 +1457,10 @@ pub fn emit_platform_vendor_ext(
             }
         }
         Platform::CiscoIos => {
-            for feat in &data.features {
-                if let Some(cmd) = feat.strip_prefix("cmd:") {
-                    add_root(tree, cmd)?;
-                } else {
-                    add_root(tree, &format!("service {feat}"))?;
-                }
-            }
+            emit_features(tree, &data.features, |t, feat| {
+                add_root(t, &format!("service {feat}"))?;
+                Ok(())
+            })?;
             if let Some(ref prof) = data.tcam_profile {
                 add_root(tree, &format!("sdm prefer {prof}"))?;
             }
@@ -1615,20 +1478,15 @@ pub fn emit_platform_vendor_ext(
             if let Some(ref prof) = data.tcam_profile {
                 add_root(tree, &format!("hw-module profile {prof}"))?;
             }
-            for feat in &data.features {
-                if let Some(cmd) = feat.strip_prefix("cmd:") {
-                    add_root(tree, cmd)?;
-                } else if let Some(rest) = feat.strip_prefix("fpd-auto-upgrade:") {
-                    add_root(tree, &format!("fpd auto-upgrade {rest}"))?;
+            emit_features(tree, &data.features, |t, feat| {
+                if let Some(rest) = feat.strip_prefix("fpd-auto-upgrade:") {
+                    add_root(t, &format!("fpd auto-upgrade {rest}"))?;
                 }
-            }
+                Ok(())
+            })?;
         }
         Platform::JuniperJunos => {
-            for feat in &data.features {
-                if let Some(cmd) = feat.strip_prefix("cmd:") {
-                    add_root(tree, cmd)?;
-                }
-            }
+            emit_features(tree, &data.features, |_, _| Ok(()))?;
             for (k, v) in &data.extra_attributes {
                 add_root(tree, &format!("set chassis {k} {v}"))?;
             }
@@ -1637,23 +1495,17 @@ pub fn emit_platform_vendor_ext(
             }
         }
         Platform::NokiaSrl => {
-            for feat in &data.features {
-                if let Some(cmd) = feat.strip_prefix("cmd:") {
-                    add_root(tree, cmd)?;
-                }
-            }
+            emit_features(tree, &data.features, |_, _| Ok(()))?;
             for (k, v) in &data.extra_attributes {
                 add_root(tree, &format!("set / platform {k} {v}"))?;
             }
         }
         Platform::FortinetFortios => {
             if !data.extra_attributes.is_empty() {
-                let gid = match tree.get_child_by_text(tree.root, "config system global") {
-                    Some(existing) => existing,
-                    None => add_root(tree, "config system global")?,
-                };
+                let mut em = crate::codec_util::TreeEm(tree);
+                let gid = em.r("config system global")?;
                 for (k, v) in &data.extra_attributes {
-                    tree.add_child(gid, &format!("set {k} {v}"), false, false)?;
+                    em.c_new(gid, &format!("set {k} {v}"))?;
                 }
             }
         }
@@ -1670,15 +1522,15 @@ pub fn emit_platform_vendor_ext(
             if let Some(mtu) = data.system_jumbomtu {
                 add_root(tree, &format!("jumbo max-frame-size {mtu}"))?;
             }
-            for feat in &data.features {
-                if let Some(cmd) = feat.strip_prefix("cmd:") {
-                    add_root(tree, cmd)?;
-                } else if let Some(rest) = feat.strip_prefix("irf:") {
-                    add_root(tree, &format!("irf {rest}"))?;
+            emit_features(tree, &data.features, |t, feat| {
+                let line = if let Some(rest) = feat.strip_prefix("irf:") {
+                    format!("irf {rest}")
                 } else {
-                    add_root(tree, &format!("sysname-profile {feat}"))?;
-                }
-            }
+                    format!("sysname-profile {feat}")
+                };
+                add_root(t, &line)?;
+                Ok(())
+            })?;
             for (k, v) in &data.extra_attributes {
                 let line = if platform == Platform::Vyos {
                     format!("set system sysctl parameter {k} value {v}")
@@ -1698,24 +1550,17 @@ pub fn emit_platform_vendor_ext(
         }
     }
     if matches!(platform, Platform::CiscoIos | Platform::CiscoNxos) {
+        let mut em = crate::codec_util::TreeEm(tree);
         for (iface_name, kv) in &data.interface_extra_kv {
-            let hdr = format!("interface {iface_name}");
-            let parent = match tree.get_child_by_text(tree.root, &hdr) {
-                Some(existing) => existing,
-                None => add_root(tree, &hdr)?,
-            };
+            let parent = em.r(&format!("interface {iface_name}"))?;
             for (k, v) in kv {
-                tree.add_child(parent, &format!("{k} {v}"), false, false)?;
+                em.c_new(parent, &format!("{k} {v}"))?;
             }
         }
         for (iface_name, flags) in &data.interface_extra_flags {
-            let hdr = format!("interface {iface_name}");
-            let parent = match tree.get_child_by_text(tree.root, &hdr) {
-                Some(existing) => existing,
-                None => add_root(tree, &hdr)?,
-            };
+            let parent = em.r(&format!("interface {iface_name}"))?;
             for flag in flags {
-                tree.add_child(parent, flag, false, false)?;
+                em.c_new(parent, flag)?;
             }
         }
     }

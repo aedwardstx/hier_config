@@ -1157,33 +1157,21 @@ fn lower_interface_leaf(
 fn lower_nxos_stp_interface_line(text: &str, iface: &mut NeutralInterface) -> bool {
     let tokens: Vec<&str> = text.split_whitespace().collect();
     match tokens.as_slice() {
-        ["spanning-tree", "port", "type", "edge", "trunk"] => {
+        [
+            "spanning-tree",
+            "port",
+            "type",
+            "edge",
+            kind @ ("trunk" | "bpdufilter" | "bpduguard"),
+        ] => {
             let stp = iface
                 .protocols_mut()
                 .stp
                 .get_or_insert_with(StpInterfaceConfig::default);
             stp.portfast = true;
             stp.network_port = false;
-            true
-        }
-        ["spanning-tree", "port", "type", "edge", "bpdufilter"] => {
-            let stp = iface
-                .protocols_mut()
-                .stp
-                .get_or_insert_with(StpInterfaceConfig::default);
-            stp.portfast = true;
-            stp.bpdu_filter = true;
-            stp.network_port = false;
-            true
-        }
-        ["spanning-tree", "port", "type", "edge", "bpduguard"] => {
-            let stp = iface
-                .protocols_mut()
-                .stp
-                .get_or_insert_with(StpInterfaceConfig::default);
-            stp.portfast = true;
-            stp.bpdu_guard = true;
-            stp.network_port = false;
+            stp.bpdu_filter |= *kind == "bpdufilter";
+            stp.bpdu_guard |= *kind == "bpduguard";
             true
         }
         ["spanning-tree", "port", "type", "normal"] => {

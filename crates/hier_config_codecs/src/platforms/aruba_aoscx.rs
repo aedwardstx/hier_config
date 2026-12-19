@@ -321,88 +321,47 @@ fn lower_aoscx_vlan_stanza(
         .entry(vlan_id)
         .or_insert_with(|| NeutralVlan::new(vlan_id));
 
-    let children: Vec<NodeId> = tree.arena[node_id].children.iter().collect();
-    if children.is_empty() {
-        consumed.mark(node_id);
-        return;
-    }
-
-    let mut all_consumed = true;
     let mut igmp_snooping_enabled = false;
-    for cid in children {
-        let Some(child) = tree.get(cid) else {
-            continue;
-        };
-        if !child.is_leaf() {
-            all_consumed = false;
-            continue;
-        }
-        let text = child.text.trim();
+    lower_leaf_stanza(tree, node_id, consumed, |text| {
         if let Some(name) = text.strip_prefix("name ").map(str::trim) {
             if let Some(vlan) = model.switching_mut().vlans.get_mut(&vlan_id) {
                 vlan.name = Some(name.trim_matches('"').to_string());
             }
-            consumed.mark(cid);
         } else if text == "shutdown" || text == "disable" {
             if let Some(vlan) = model.switching_mut().vlans.get_mut(&vlan_id) {
                 vlan.active = Some(false);
             }
-            consumed.mark(cid);
         } else if text == "no shutdown" {
             if let Some(vlan) = model.switching_mut().vlans.get_mut(&vlan_id) {
                 vlan.active = None;
             }
-            consumed.mark(cid);
         } else if text == "vsx-sync" {
-            let mlag = model
-                .switching_mut()
-                .mlag
-                .get_or_insert_with(|| MlagDomain {
-                    domain_id: "vsx-sync".to_string(),
-                    ..MlagDomain::default()
-                });
-            if mlag.domain_id.is_empty() || mlag.domain_id == "vsx" {
+            let mlag = ensure_vsx_mlag(model, "vsx-sync");
+            if mlag.domain_id == "vsx" {
                 mlag.domain_id = "vsx-sync".to_string();
             }
-            consumed.mark(cid);
         } else if text == "ip igmp snooping enable" {
             igmp_snooping_enabled = true;
-            consumed.mark(cid);
         } else if let Some(prefix) = parse_ipv4_cmd(text) {
-            // ArubaOS-Switch SVI IP configured inside `vlan <id>`
-            let svi_name = format!("vlan {vlan_id}");
-            let svi = model
-                .interfaces
-                .entry(svi_name.clone())
-                .or_insert_with(|| NeutralInterface::new(&svi_name));
-            if !svi.ipv4_addresses().contains(&prefix) {
-                svi.l3_mut().ipv4_addresses.push(prefix);
-            }
-            consumed.mark(cid);
+            let svi = crate::codec_util::ensure_interface(model, &format!("vlan {vlan_id}"));
+            crate::codec_util::push_unique(&mut svi.l3_mut().ipv4_addresses, prefix);
         } else if let Some(ports_s) = text.strip_prefix("untagged ") {
             for port in expand_arubaos_switch_ports(ports_s) {
-                let p = model
-                    .interfaces
-                    .entry(port.clone())
-                    .or_insert_with(|| NeutralInterface::new(&port));
+                let p = crate::codec_util::ensure_interface(model, &port);
                 p.l2_mut().mode = Some(SwitchportMode::Access);
                 p.l2_mut().access_vlan = Some(vlan_id);
             }
-            consumed.mark(cid);
         } else if let Some(ports_s) = text.strip_prefix("tagged ") {
             for port in expand_arubaos_switch_ports(ports_s) {
-                let p = model
-                    .interfaces
-                    .entry(port.clone())
-                    .or_insert_with(|| NeutralInterface::new(&port));
+                let p = crate::codec_util::ensure_interface(model, &port);
                 p.l2_mut().mode = Some(SwitchportMode::Trunk);
                 p.l2_mut().allowed_vlans.insert(vlan_id);
             }
-            consumed.mark(cid);
         } else {
-            all_consumed = false;
+            return false;
         }
-    }
+        true
+    });
     if igmp_snooping_enabled {
         model
             .multicast_mut()
@@ -411,9 +370,20 @@ fn lower_aoscx_vlan_stanza(
             .or_default()
             .enabled = true;
     }
-    if all_consumed {
-        consumed.mark(node_id);
+}
+
+fn ensure_vsx_mlag<'a>(model: &'a mut NeutralConfig, default_domain: &str) -> &'a mut MlagDomain {
+    let mlag = model
+        .switching_mut()
+        .mlag
+        .get_or_insert_with(|| MlagDomain {
+            domain_id: default_domain.to_string(),
+            ..MlagDomain::default()
+        });
+    if mlag.domain_id.is_empty() {
+        mlag.domain_id = default_domain.to_string();
     }
+    mlag
 }
 
 fn lower_leaf_stanza(
@@ -450,16 +420,7 @@ fn lower_aoscx_vsx_stanza(
     model: &mut NeutralConfig,
     consumed: &mut ConsumedNodes,
 ) {
-    let mlag = model
-        .switching_mut()
-        .mlag
-        .get_or_insert_with(|| MlagDomain {
-            domain_id: "vsx".to_string(),
-            ..MlagDomain::default()
-        });
-    if mlag.domain_id.is_empty() {
-        mlag.domain_id = "vsx".to_string();
-    }
+    let mlag = ensure_vsx_mlag(model, "vsx");
     lower_leaf_stanza(tree, node_id, consumed, |text| {
         if let Some(link) = text.strip_prefix("inter-switch-link ").map(str::trim)
             && !link.is_empty()
@@ -573,64 +534,30 @@ fn lower_aoscx_interface_stanza(
     }
 
     let name = if let Some((lag_id, canonical_lag)) = parse_aoscx_mc_lag(trimmed) {
-        let mlag = model
-            .switching_mut()
-            .mlag
-            .get_or_insert_with(|| MlagDomain {
-                domain_id: "vsx".to_string(),
-                ..MlagDomain::default()
-            });
-        if mlag.domain_id.is_empty() {
-            mlag.domain_id = "vsx".to_string();
-        }
-        mlag.member_lags.insert(lag_id, canonical_lag.clone());
+        ensure_vsx_mlag(model, "vsx")
+            .member_lags
+            .insert(lag_id, canonical_lag.clone());
         canonical_lag
     } else {
         trimmed.to_string()
     };
 
-    let iface = model
-        .interfaces
-        .entry(name.clone())
-        .or_insert_with(|| NeutralInterface::new(&name));
-
-    let children: Vec<NodeId> = tree.arena[node_id].children.iter().collect();
-    if children.is_empty() {
-        consumed.mark(node_id);
-        return;
-    }
-
+    let iface = crate::codec_util::ensure_interface(model, &name);
     let mut refs: Vec<StructureRef> = Vec::new();
     let mut ospf_bindings: Vec<(String, Option<u32>, Option<u32>, bool)> = Vec::new();
-    let mut pim_sparse = false;
-    let mut igmp_enabled = false;
-    let mut all_consumed = true;
-    for cid in children {
-        let Some(child) = tree.get(cid) else {
-            continue;
-        };
-        if !child.is_leaf() {
-            all_consumed = false;
-            continue;
-        }
-        let text = child.text.trim();
+    let (mut pim_sparse, mut igmp_enabled) = (false, false);
+    lower_leaf_stanza(tree, node_id, consumed, |text| {
         if text == "ip pim-sparse enable" {
             pim_sparse = true;
-            consumed.mark(cid);
+            true
         } else if text == "ip igmp enable" {
             igmp_enabled = true;
-            consumed.mark(cid);
-        } else if lower_aoscx_interface_leaf(text, &name, iface, vendor_ext, &mut refs)
-            || lower_aoscx_interface_ospf_leaf(text, &mut ospf_bindings)
-        {
-            consumed.mark(cid);
+            true
         } else {
-            all_consumed = false;
+            lower_aoscx_interface_leaf(text, &name, iface, vendor_ext, &mut refs)
+                || lower_aoscx_interface_ospf_leaf(text, &mut ospf_bindings)
         }
-    }
-    if all_consumed {
-        consumed.mark(node_id);
-    }
+    });
     let iface_vrf = iface.vrf().unwrap_or(DEFAULT_VRF).to_string();
     apply_aoscx_interface_multicast(model, &name, pim_sparse, igmp_enabled);
     for (pid, area_opt, cost_opt, passive) in ospf_bindings {
@@ -708,6 +635,25 @@ fn lower_aoscx_interface_leaf(
         || lower_aoscx_interface_services_leaf(text, iface_name, iface, vendor_ext)
 }
 
+fn set_aoscx_extra_kv(
+    vendor_ext: &mut Option<Box<hier_config_ir::VendorExtension>>,
+    iface_name: &str,
+    key: &str,
+    val: &str,
+) {
+    vendor_ext
+        .get_or_insert_with(|| {
+            Box::new(hier_config_ir::VendorExtension::for_platform(
+                Platform::ArubaAoscx,
+            ))
+        })
+        .data_mut()
+        .interface_extra_kv
+        .entry(iface_name.to_string())
+        .or_default()
+        .insert(key.to_string(), val.to_string());
+}
+
 fn lower_aoscx_interface_services_leaf(
     text: &str,
     iface_name: &str,
@@ -717,39 +663,29 @@ fn lower_aoscx_interface_services_leaf(
     if let Some(ip_s) = text.strip_prefix("ip helper-address ")
         && let Ok(ip) = ip_s.trim().parse::<IpAddr>()
     {
-        let helper = hier_config_ir::DhcpHelperAddress {
-            address: ip,
-            source_interface: None,
-            vrf: None,
-        };
-        let helpers = &mut iface.services_mut().dhcp_helpers;
-        if !helpers.contains(&helper) {
-            helpers.push(helper);
-        }
+        crate::codec_util::push_unique(
+            &mut iface.services_mut().dhcp_helpers,
+            hier_config_ir::DhcpHelperAddress {
+                address: ip,
+                source_interface: None,
+                vrf: None,
+            },
+        );
         return true;
     }
     if let Some(mtu_s) = text.strip_prefix("ip mtu ")
         && mtu_s.trim().parse::<u32>().is_ok()
     {
-        vendor_ext
-            .get_or_insert_with(|| {
-                Box::new(hier_config_ir::VendorExtension::for_platform(
-                    Platform::ArubaAoscx,
-                ))
-            })
-            .data_mut()
-            .interface_extra_kv
-            .entry(iface_name.to_string())
-            .or_default()
-            .insert("ip mtu".to_string(), mtu_s.trim().to_string());
+        set_aoscx_extra_kv(vendor_ext, iface_name, "ip mtu", mtu_s.trim());
         return true;
     }
-    if let Some(mac_s) = text.strip_prefix("active-gateway ip mac ") {
-        let mac = mac_s.trim();
-        if !mac.is_empty() {
-            upsert_aoscx_active_gateway(iface, |g| g.virtual_mac = Some(mac.to_string()));
-            return true;
-        }
+    if let Some(mac) = text
+        .strip_prefix("active-gateway ip mac ")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        upsert_aoscx_active_gateway(iface, |g| g.virtual_mac = Some(mac.to_string()));
+        return true;
     }
     if let Some(ip_s) = text.strip_prefix("active-gateway ip ")
         && let Ok(ip) = ip_s.trim().parse::<Ipv4Addr>()
@@ -761,36 +697,29 @@ fn lower_aoscx_interface_services_leaf(
         iface.services_mut().loop_protect = true;
         return true;
     }
-    if let Some(vlans) = text.strip_prefix("loop-protect vlan ") {
-        let v = vlans.trim();
-        if !v.is_empty() {
-            iface.services_mut().loop_protect_vlans = Some(v.to_string());
-            return true;
-        }
+    if let Some(v) = text
+        .strip_prefix("loop-protect vlan ")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        iface.services_mut().loop_protect_vlans = Some(v.to_string());
+        return true;
     }
-    if let Some(trust) = text.strip_prefix("qos trust ") {
-        let m = trust.trim();
-        if !m.is_empty() {
-            iface.services_mut().qos_trust = Some(m.to_string());
-            return true;
-        }
+    if let Some(m) = text
+        .strip_prefix("qos trust ")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        iface.services_mut().qos_trust = Some(m.to_string());
+        return true;
     }
-    if let Some(rest) = text.strip_prefix("vsx-sync ") {
-        let v = rest.trim();
-        if !v.is_empty() {
-            vendor_ext
-                .get_or_insert_with(|| {
-                    Box::new(hier_config_ir::VendorExtension::for_platform(
-                        Platform::ArubaAoscx,
-                    ))
-                })
-                .data_mut()
-                .interface_extra_kv
-                .entry(iface_name.to_string())
-                .or_default()
-                .insert("vsx-sync".to_string(), v.to_string());
-            return true;
-        }
+    if let Some(v) = text
+        .strip_prefix("vsx-sync ")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        set_aoscx_extra_kv(vendor_ext, iface_name, "vsx-sync", v);
+        return true;
     }
     false
 }
@@ -1379,40 +1308,26 @@ fn emit_aoscx_stp_global(tree: &mut Tree, model: &NeutralConfig) -> Result<(), R
     let Some(stp) = model.stp() else {
         return Ok(());
     };
-    if stp.mode == StpMode::Disabled {
-        tree.add_child(tree.root, "no spanning-tree", false, false)?;
-        return Ok(());
-    }
-    match stp.mode {
-        StpMode::RapidPvst => {
-            tree.add_child(tree.root, "spanning-tree", false, false)?;
-        }
-        StpMode::Mstp => {
-            tree.add_child(tree.root, "spanning-tree mode mstp", false, false)?;
-        }
-        StpMode::Pvst => {
-            tree.add_child(tree.root, "spanning-tree mode pvst", false, false)?;
-        }
-        StpMode::Disabled => {}
-    }
-    if let Some(prio) = stp.bridge_priority {
-        ios_family::add_line_f(tree, tree.root, &format!("spanning-tree priority {prio}"))?;
-    }
+    let mut e = ios_family::Emitter::new(tree, false);
+    let root = e.tree.root;
+    let mode_line = match stp.mode {
+        StpMode::Disabled => return e.line(root, "no spanning-tree").map(|_| ()),
+        StpMode::RapidPvst => "spanning-tree",
+        StpMode::Mstp => "spanning-tree mode mstp",
+        StpMode::Pvst => "spanning-tree mode pvst",
+    };
+    e.line(root, mode_line)?;
+    e.opt(root, stp.bridge_priority, "spanning-tree priority")?;
     for (&vlan, &prio) in &stp.vlan_priorities {
         if prio == DEFAULT_STP_BRIDGE_PRIORITY {
-            ios_family::add_line_f(tree, tree.root, &format!("spanning-tree vlan {vlan}"))?;
+            e.line(root, &format!("spanning-tree vlan {vlan}"))?;
         } else {
-            ios_family::add_line_f(
-                tree,
-                tree.root,
-                &format!("spanning-tree vlan {vlan} priority {prio}"),
-            )?;
+            e.line(root, &format!("spanning-tree vlan {vlan} priority {prio}"))?;
         }
     }
     for (&vlan, &secs) in &stp.vlan_hello_times {
-        ios_family::add_line_f(
-            tree,
-            tree.root,
+        e.line(
+            root,
             &format!("spanning-tree vlan {vlan} hello-time {secs}"),
         )?;
     }
@@ -1423,37 +1338,22 @@ fn emit_aoscx_vsx(tree: &mut Tree, model: &NeutralConfig) -> Result<(), RenderEr
     let Some(mlag) = model.mlag() else {
         return Ok(());
     };
-    let is_standalone_sync = (mlag.domain_id == "vsx-sync"
-        || mlag.domain_id.starts_with("vsx-sync "))
-        && mlag.peer_link.is_none()
-        && mlag.peer_address.is_none()
-        && mlag.local_interface.is_none();
-
-    if is_standalone_sync {
-        ios_family::add_line_f(tree, tree.root, &mlag.domain_id)?;
+    let mut e = ios_family::Emitter::new(tree, false);
+    let root = e.tree.root;
+    let is_sync = mlag.domain_id == "vsx-sync" || mlag.domain_id.starts_with("vsx-sync ");
+    let no_peer_cfg =
+        mlag.peer_link.is_none() && mlag.peer_address.is_none() && mlag.local_interface.is_none();
+    if is_sync && no_peer_cfg {
+        e.line(root, &mlag.domain_id)?;
         return Ok(());
     }
-
-    let is_mc_lag_only = mlag.domain_id == "vsx"
-        && mlag.peer_link.is_none()
-        && mlag.peer_address.is_none()
-        && mlag.local_interface.is_none()
-        && !mlag.member_lags.is_empty();
-    if is_mc_lag_only {
+    if mlag.domain_id == "vsx" && no_peer_cfg && !mlag.member_lags.is_empty() {
         return Ok(());
     }
-
-    let vsx_node = ios_family::add_line_f(tree, tree.root, "vsx")?;
-    if let Some(peer_link) = &mlag.peer_link {
-        ios_family::add_line_f(tree, vsx_node, &format!("inter-switch-link {peer_link}"))?;
-    }
-    if let Some(peer_ip) = mlag.peer_address {
-        ios_family::add_line_f(tree, vsx_node, &format!("keepalive peer {peer_ip}"))?;
-    }
-    if mlag.domain_id == "vsx-sync" || mlag.domain_id.starts_with("vsx-sync ") {
-        ios_family::add_line_f(tree, vsx_node, &mlag.domain_id)?;
-    }
-    Ok(())
+    let vsx_node = e.line(root, "vsx")?;
+    e.opt_str(vsx_node, mlag.peer_link.as_deref(), "inter-switch-link")?;
+    e.opt(vsx_node, mlag.peer_address, "keepalive peer")?;
+    e.flag(vsx_node, is_sync, &mlag.domain_id)
 }
 
 fn emit_aoscx_interfaces(
@@ -1471,48 +1371,41 @@ fn emit_aoscx_interfaces(
         } else {
             format!("interface {}", iface.name)
         };
-        let node = ios_family::add_line_f(tree, tree.root, &header)?;
-        if let Some(desc) = &iface.description {
-            ios_family::add_line_f(tree, node, &format!("description {desc}"))?;
-        }
-        if let Some(vrf) = iface.vrf() {
-            ios_family::add_line_f(tree, node, &format!("vrf attach {vrf}"))?;
-        }
-        if let Some(mtu) = iface.mtu {
-            ios_family::add_line_f(tree, node, &format!("mtu {mtu}"))?;
-        }
-        emit_aoscx_interface_l2(tree, node, model, iface, vendor_ext)?;
+        let mut e = ios_family::Emitter::new(tree, false);
+        let node = e.line(e.tree.root, &header)?;
+        e.opt_str(node, iface.description.as_deref(), "description")?;
+        e.opt_str(node, iface.vrf(), "vrf attach")?;
+        e.opt(node, iface.mtu, "mtu")?;
+        emit_aoscx_interface_l2(e.tree, node, model, iface, vendor_ext)?;
         for addr in iface.ipv4_addresses() {
-            ios_family::add_line_f(tree, node, &format!("ip address {addr}"))?;
+            e.line(node, &format!("ip address {addr}"))?;
         }
         for addr in iface.ipv6_addresses() {
-            ios_family::add_line_f(tree, node, &format!("ipv6 address {addr}"))?;
+            e.line(node, &format!("ipv6 address {addr}"))?;
         }
-        emit_stp_interface_lines(tree, node, iface)?;
-        if let Some(acl) = iface.ingress_ipv4_acl() {
-            ios_family::add_line_f(tree, node, &format!("apply access-list ip {acl} in"))?;
-        }
-        if let Some(acl) = iface.egress_ipv4_acl() {
-            ios_family::add_line_f(tree, node, &format!("apply access-list ip {acl} out"))?;
-        }
+        emit_stp_interface_lines(e.tree, node, iface)?;
+        e.opt_fmt(node, iface.ingress_ipv4_acl(), |a| {
+            format!("apply access-list ip {a} in")
+        })?;
+        e.opt_fmt(node, iface.egress_ipv4_acl(), |a| {
+            format!("apply access-list ip {a} out")
+        })?;
         for ospf in &model.routing.ospf_processes {
-            if let Some(&area) = ospf.interface_areas.get(&iface.name) {
-                ios_family::add_line_f(
-                    tree,
-                    node,
-                    &format!("ip ospf {} area {area}", ospf.process_id),
-                )?;
-            }
-            if let Some(&cost) = ospf.interface_costs.get(&iface.name) {
-                ios_family::add_line_f(tree, node, &format!("ip ospf cost {cost}"))?;
-            }
-            if ospf.passive_interfaces.contains(&iface.name) {
-                tree.add_child(node, "ip ospf passive", false, false)?;
-            }
+            e.opt_fmt(node, ospf.interface_areas.get(&iface.name), |area| {
+                format!("ip ospf {} area {area}", ospf.process_id)
+            })?;
+            e.opt(
+                node,
+                ospf.interface_costs.get(&iface.name).copied(),
+                "ip ospf cost",
+            )?;
+            e.flag(
+                node,
+                ospf.passive_interfaces.contains(&iface.name),
+                "ip ospf passive",
+            )?;
         }
-        if !iface.is_enabled() {
-            ios_family::add_line_f(tree, node, "shutdown")?;
-        }
+        e.flag(node, !iface.is_enabled(), "shutdown")?;
     }
     Ok(())
 }
@@ -1906,18 +1799,11 @@ fn parse_aoscx_route_next_hop(tokens: &[&str], idx: &mut usize) -> Option<Static
 }
 
 fn parse_ipv4_cmd(text: &str) -> Option<Ipv4Prefix> {
-    let rest = text.strip_prefix("ip address ")?;
-    let tokens: Vec<&str> = rest.split_whitespace().collect();
-    match tokens.as_slice() {
-        [cidr] => cidr.parse::<Ipv4Prefix>().ok(),
-        [ip_s, mask_s] => {
-            let ip = ip_s.parse::<Ipv4Addr>().ok()?;
-            let mask = mask_s.parse::<Ipv4Addr>().ok()?;
-            let len = mask_to_prefix_len(mask)?;
-            Ipv4Prefix::new(ip, len).ok()
-        }
-        _ => None,
-    }
+    let tokens: Vec<&str> = text
+        .strip_prefix("ip address ")?
+        .split_whitespace()
+        .collect();
+    crate::codec_util::parse_ipv4_cmd(&tokens)
 }
 
 // ---------------------------------------------------------------------------
@@ -1989,67 +1875,39 @@ fn lower_aoscx_ospf_stanza(
         DEFAULT_VRF
     };
     let proc = ensure_aoscx_ospf(model, pid, vrf);
-    let children: Vec<NodeId> = tree.arena[node_id].children.iter().collect();
-    if children.is_empty() {
-        consumed.mark(node_id);
-        return;
-    }
-    let mut all_consumed = true;
-    for cid in children {
-        let Some(child) = tree.get(cid) else {
-            continue;
-        };
-        if !child.is_leaf() {
-            all_consumed = false;
-            continue;
-        }
-        let text = child.text.trim();
+    lower_leaf_stanza(tree, node_id, consumed, |text| {
         let ctoks: Vec<&str> = text.split_whitespace().collect();
         match ctoks.as_slice() {
-            ["router-id", rid_s] => {
-                if let Ok(rid) = rid_s.parse::<Ipv4Addr>() {
-                    proc.router_id = Some(rid);
-                    consumed.mark(cid);
-                } else {
-                    all_consumed = false;
-                }
-            }
-            ["area", area_s, ..] => {
-                if let Some(area) = parse_ospf_area(area_s) {
-                    let stub = ctoks.contains(&"stub");
-                    let nssa = ctoks.contains(&"nssa");
+            ["router-id", rid_s] => rid_s
+                .parse::<Ipv4Addr>()
+                .map(|rid| proc.router_id = Some(rid))
+                .is_ok(),
+            ["area", area_s, ..] => parse_ospf_area(area_s)
+                .map(|area| {
                     let entry = proc.areas.entry(area).or_insert(OspfArea {
                         id: area,
                         stub: false,
                         nssa: false,
                     });
-                    entry.stub |= stub;
-                    entry.nssa |= nssa;
-                    consumed.mark(cid);
-                } else {
-                    all_consumed = false;
-                }
-            }
+                    entry.stub |= ctoks.contains(&"stub");
+                    entry.nssa |= ctoks.contains(&"nssa");
+                })
+                .is_some(),
             ["passive-interface", "default"] => {
                 proc.passive_interface_default = true;
-                consumed.mark(cid);
+                true
             }
             ["redistribute", "connected", ..] => {
                 proc.redistribute_connected = true;
-                consumed.mark(cid);
+                true
             }
             ["redistribute", "static", ..] => {
                 proc.redistribute_static = true;
-                consumed.mark(cid);
+                true
             }
-            _ => {
-                all_consumed = false;
-            }
+            _ => false,
         }
-    }
-    if all_consumed {
-        consumed.mark(node_id);
-    }
+    });
 }
 
 fn lower_aoscx_ipv4_acl_stanza(
@@ -2070,30 +1928,11 @@ fn lower_aoscx_ipv4_acl_stanza(
             name: name.to_string(),
             lines: Vec::new(),
         });
-    let children: Vec<NodeId> = tree.arena[node_id].children.iter().collect();
-    if children.is_empty() {
-        consumed.mark(node_id);
-        return;
-    }
-    let mut all_consumed = true;
-    for cid in children {
-        let Some(child) = tree.get(cid) else {
-            continue;
-        };
-        if !child.is_leaf() {
-            all_consumed = false;
-            continue;
-        }
-        if let Some(line) = parse_aoscx_acl_line(child.text.trim()) {
-            acl.lines.push(line);
-            consumed.mark(cid);
-        } else {
-            all_consumed = false;
-        }
-    }
-    if all_consumed {
-        consumed.mark(node_id);
-    }
+    lower_leaf_stanza(tree, node_id, consumed, |text| {
+        parse_aoscx_acl_line(text)
+            .map(|line| acl.lines.push(line))
+            .is_some()
+    });
 }
 
 fn parse_aoscx_acl_line(text: &str) -> Option<AclLine> {
@@ -2275,34 +2114,33 @@ fn emit_aoscx_ipv4_acls(tree: &mut Tree, model: &NeutralConfig) -> Result<(), Re
 }
 
 fn emit_aoscx_ospf(tree: &mut Tree, model: &NeutralConfig) -> Result<(), RenderError> {
+    let mut e = ios_family::Emitter::new(tree, false);
     for proc in &model.routing.ospf_processes {
         let header = if proc.vrf == DEFAULT_VRF {
             format!("router ospf {}", proc.process_id)
         } else {
             format!("router ospf {} vrf {}", proc.process_id, proc.vrf)
         };
-        let node = ios_family::add_line_f(tree, tree.root, &header)?;
-        if let Some(rid) = proc.router_id {
-            ios_family::add_line_f(tree, node, &format!("router-id {rid}"))?;
-        }
+        let node = e.line(e.tree.root, &header)?;
+        e.opt(node, proc.router_id, "router-id")?;
         for area in proc.areas.values() {
-            let mut line = format!("area {}", area.id);
-            if area.stub {
-                line.push_str(" stub");
+            let suffix = if area.stub {
+                " stub"
             } else if area.nssa {
-                line.push_str(" nssa");
-            }
-            ios_family::add_line_f(tree, node, &line)?;
+                " nssa"
+            } else {
+                ""
+            };
+            e.line(node, &format!("area {}{suffix}", area.id))?;
         }
-        if proc.passive_interface_default {
-            tree.add_child(node, "passive-interface default", false, false)?;
-        }
-        if proc.redistribute_connected {
-            tree.add_child(node, "redistribute connected", false, false)?;
-        }
-        if proc.redistribute_static {
-            tree.add_child(node, "redistribute static", false, false)?;
-        }
+        e.flags(
+            node,
+            &[
+                (proc.passive_interface_default, "passive-interface default"),
+                (proc.redistribute_connected, "redistribute connected"),
+                (proc.redistribute_static, "redistribute static"),
+            ],
+        )?;
     }
     Ok(())
 }
