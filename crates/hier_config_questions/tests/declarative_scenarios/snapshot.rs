@@ -10,6 +10,7 @@ pub(crate) struct ResolvedDevice {
     pub(crate) transparent_bridges: Vec<TransparentBridgeChain>,
     pub(crate) sdwan_overlay: Option<SdWanOverlayConfig>,
     pub(crate) generated_static_routes: Vec<GeneratedStaticRoutesSpec>,
+    pub(crate) active_multicast_sources: Vec<ScenarioActiveMulticastSource>,
 }
 
 fn expect_scen<T, E: std::fmt::Display>(res: Result<T, E>, label: &str, ctx: &str) -> T {
@@ -88,6 +89,7 @@ pub(crate) fn resolve_device_configs(
                 transparent_bridges,
                 sdwan_overlay,
                 generated_static_routes: dev.generated_static_routes.clone(),
+                active_multicast_sources: dev.active_multicast_sources.clone(),
             }
         })
         .collect()
@@ -892,6 +894,20 @@ pub(crate) fn build_snapshot_with_cache(
             neutral.neutral.overlays_mut().sdwan_overlay = Some(sdwan.clone());
         }
         append_generated_static_routes(&mut neutral, &dev.generated_static_routes);
+        for src in &dev.active_multicast_sources {
+            let vrf_name = src.vrf.as_deref().unwrap_or(hier_config_ir::DEFAULT_VRF);
+            neutral
+                .neutral
+                .multicast_mut()
+                .vrf_mut(vrf_name)
+                .active_sources
+                .push(hier_config_ir::MulticastActiveSource {
+                    source: src.source,
+                    group: src.group,
+                    ingress_iface: src.ingress_iface.clone(),
+                    rate_kbps: src.rate_kbps,
+                });
+        }
         lowered_neutrals.push(neutral.clone());
         if collect_trees {
             parsed_trees.push(collected_tree);

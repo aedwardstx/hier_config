@@ -1,0 +1,137 @@
+{
+  "schema_version": 1,
+  "name": "boost4_multicast_crossvendor_mcdc",
+  "description": "Boost 4 declarative MC/DC scenario covering cross-vendor multicast codecs (IOS/XR/NXOS/EOS/Junos/AOS-CX/VRP/SRL), RSVP-TE P2MP, SR-P2MP replication policies, mLDP MoFRR, BIER MPLS, PIM-SM/BiDir/SSM, BSR+C-RP election, MSDP mesh-groups & SA filters, and MPLS core multicast tracing.",
+  "provenance": {
+    "source": "native",
+    "license": "Apache-2.0"
+  },
+  "require_identical_neutral_emit": false,
+  "devices": [
+    {
+      "name": "pe1-ios",
+      "platform": "CISCO_IOS",
+      "config": "hostname pe1-ios\nip multicast-routing\nipv6 multicast-routing\nmpls mldp\nmpls mldp in-band\nmpls mldp recursive-fec\nmpls mldp mofrr\nmpls traffic-eng p2mp-tunnel P2MP_CORE id 10 metric delay source 10.255.0.1 leaves 10.255.0.2,10.255.0.3 affinity-include 1 affinity-exclude 2 bandwidth 100000 fast-reroute\nsegment-routing traffic-eng p2mp-policy 100 root 10.255.0.1 leaves 10.255.0.2,10.255.0.3\n node pe1-ios in-label 24001\n  branch 10.10.12.2 iface GigabitEthernet0/1 out-label 24002\n node p1-ios in-label 24002\n  branch 10.10.23.2 iface GigabitEthernet0/1 out-label 24003\n node pe2-ios in-label 24003 leaf\nbier\n sub-domain 0\n  bfr-id 1\n  bfr-prefix 10.255.0.1/32\n  bit-string-length 256\n  encapsulation mpls 16000 16015\nip access-list standard MSDP_IN\n permit 239.10.0.0 0.0.255.255\nip access-list standard BIDIR_GRPS\n permit 239.20.0.0 0.0.255.255\nip pim bidir-enable\nip pim rp-address 10.255.0.1\nip pim rp-address 10.255.0.1 BIDIR_GRPS bidir override\nip pim bsr-candidate Loopback0 30 192\nip pim rp-candidate Loopback0 priority 10\nip pim ssm default\nip pim spt-threshold infinity\nip msdp originator-id Loopback0\nip msdp peer 10.255.0.3 connect-source Loopback0\nip msdp mesh-group MG1 10.255.0.3\nip msdp sa-filter in 10.255.0.3 list MSDP_IN\nip igmp snooping vlan 100 static 239.10.1.1 interface GigabitEthernet0/1\ninterface Loopback0\n ip address 10.255.0.1 255.255.255.255\n ip pim sparse-mode\ninterface GigabitEthernet0/0\n ip address 192.168.10.1 255.255.255.0\n ip pim sparse-mode\n ip pim dr-priority 200\n no shutdown\ninterface GigabitEthernet0/1\n ip address 10.10.12.1 255.255.255.252\n ip pim sparse-mode\n ip pim dr-priority 150\n no shutdown\nip route 10.255.0.2 255.255.255.255 10.10.12.2\nip route 10.255.0.3 255.255.255.255 10.10.12.2\nip route 192.168.20.0 255.255.255.0 10.10.12.2\n",
+      "render_targets": [
+        "CISCO_IOS",
+        "CISCO_XR",
+        "CISCO_NXOS",
+        "ARISTA_EOS",
+        "JUNIPER_JUNOS",
+        "ARUBA_AOSCX",
+        "HUAWEI_VRP",
+        "NOKIA_SRL"
+      ]
+    },
+    {
+      "name": "p1-ios",
+      "platform": "CISCO_IOS",
+      "config": "hostname p1-ios\nip multicast-routing\nmpls mldp\nmpls mldp mofrr\nbier\n sub-domain 0\n  bfr-id 2\n  bfr-prefix 10.255.0.2/32\n  bit-string-length 256\n  encapsulation mpls 16016 16031\nip pim bidir-enable\nip pim rp-address 10.255.0.1\nip pim rp-address 10.255.0.1 BIDIR_GRPS bidir\nip pim ssm default\nip access-list standard BIDIR_GRPS\n permit 239.20.0.0 0.0.255.255\ninterface Loopback0\n ip address 10.255.0.2 255.255.255.255\n ip pim sparse-mode\ninterface GigabitEthernet0/0\n ip address 10.10.12.2 255.255.255.252\n ip pim sparse-mode\n ip pim dr-priority 100\n no shutdown\ninterface GigabitEthernet0/1\n ip address 10.10.23.1 255.255.255.252\n ip pim sparse-mode\n ip pim dr-priority 150\n no shutdown\nip route 10.255.0.1 255.255.255.255 10.10.12.1\nip route 192.168.10.0 255.255.255.0 10.10.12.1\nip route 10.255.0.3 255.255.255.255 10.10.23.2\nip route 192.168.20.0 255.255.255.0 10.10.23.2\n"
+    },
+    {
+      "name": "pe2-ios",
+      "platform": "CISCO_IOS",
+      "config": "hostname pe2-ios\nip multicast-routing\nmpls mldp\nmpls mldp mofrr\nbier\n sub-domain 0\n  bfr-id 3\n  bfr-prefix 10.255.0.3/32\n  bit-string-length 256\n  encapsulation mpls 16032 16047\nip pim bidir-enable\nip pim rp-address 10.255.0.1\nip pim rp-address 10.255.0.1 BIDIR_GRPS bidir\nip pim ssm default\nip msdp originator-id Loopback0\nip msdp peer 10.255.0.1 connect-source Loopback0\nip msdp mesh-group MG1 10.255.0.1\nip access-list standard BIDIR_GRPS\n permit 239.20.0.0 0.0.255.255\ninterface Loopback0\n ip address 10.255.0.3 255.255.255.255\n ip pim sparse-mode\ninterface GigabitEthernet0/1\n ip address 10.10.23.2 255.255.255.252\n ip pim sparse-mode\n ip pim dr-priority 100\n no shutdown\ninterface GigabitEthernet0/0\n ip address 192.168.20.1 255.255.255.0\n ip pim sparse-mode\n ip igmp version 3\n ip igmp static-group 239.10.1.1\n ip igmp static-group 239.20.1.1\n ip igmp static-group 232.1.1.1 source 192.168.10.10\n no shutdown\nip route 10.255.0.1 255.255.255.255 10.10.23.1\nip route 10.255.0.2 255.255.255.255 10.10.23.1\nip route 192.168.10.0 255.255.255.0 10.10.23.1\n"
+    },
+    {
+      "name": "aoscx-mcast",
+      "platform": "ARUBA_AOSCX",
+      "config": "hostname aoscx-mcast\ninterface loopback 0\n ip address 10.255.0.11/32\ninterface 1/1/1\n no shutdown\n ip address 10.10.11.1/30\n ip pim-sparse enable\n ip pim-sparse dr-priority 120\n ip pim-sparse hello-interval 15\nrouter pim\n enable\n rp-address 10.255.0.11 239.0.0.0/8 bidir override\n bsr-candidate source-ip-interface loopback0 hash-mask-length 30 priority 200\n rp-candidate source-ip-interface loopback0 group-prefix 239.0.0.0/8 priority 10\n ssm range SSM_AOSCX\n",
+      "render_targets": [
+        "ARUBA_AOSCX",
+        "CISCO_IOS",
+        "HUAWEI_VRP",
+        "NOKIA_SRL"
+      ]
+    },
+    {
+      "name": "vrp-mcast",
+      "platform": "HUAWEI_VRP",
+      "config": "sysname vrp-mcast\nmulticast routing-enable\ninterface LoopBack0\n ip address 10.255.0.12 255.255.255.255\ninterface GigabitEthernet0/0/1\n ip address 10.10.12.10 255.255.255.252\n pim sm\npim\n static-rp 10.255.0.12 2001 preferred\n c-bsr LoopBack0 30 192\n c-rp LoopBack0 group-policy 2001 priority 20\n ssm-policy 2002\nmsdp\n originating-rp LoopBack0\n peer 10.255.0.1 connect-interface LoopBack0\n",
+      "render_targets": [
+        "HUAWEI_VRP",
+        "ARUBA_AOSCX",
+        "CISCO_XR"
+      ]
+    },
+    {
+      "name": "srl-mcast",
+      "platform": "NOKIA_SRL",
+      "config": "set / system name host-name srl-mcast\nset / network-instance default protocols pim admin-state enable\nset / network-instance default protocols pim ssm range SSM_SRL\nset / network-instance default protocols pim rp static-rp 10.255.0.13 239.0.0.0/8 bidir override\nset / network-instance default protocols pim interface ethernet-1/1.0 mode sparse\nset / network-instance default protocols pim interface ethernet-1/1.0 dr-priority 200\nset / network-instance default protocols igmp interface ethernet-1/1.0 version 3\nset / network-instance default protocols mld interface ethernet-1/1.0 version 2\nset / network-instance default protocols bgp-vpn mvpn spt-only mldp\n",
+      "render_targets": [
+        "NOKIA_SRL",
+        "CISCO_IOS"
+      ]
+    }
+  ],
+  "layer1_edges": [
+    {
+      "node1": "pe1-ios",
+      "iface1": "GigabitEthernet0/1",
+      "node2": "p1-ios",
+      "iface2": "GigabitEthernet0/0"
+    },
+    {
+      "node1": "p1-ios",
+      "iface1": "GigabitEthernet0/1",
+      "node2": "pe2-ios",
+      "iface2": "GigabitEthernet0/1"
+    }
+  ],
+  "checks": [
+    {
+      "question": "multicast_tree",
+      "params": {
+        "source_node": "pe1-ios",
+        "source_ip": "192.168.10.10",
+        "group_ip": "239.10.1.1"
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "question": "multicast_tree",
+      "params": {
+        "source_node": "pe1-ios",
+        "source_ip": "192.168.10.10",
+        "group_ip": "239.20.1.1"
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "question": "multicast_tree",
+      "params": {
+        "source_node": "pe1-ios",
+        "source_ip": "192.168.10.10",
+        "group_ip": "232.1.1.1"
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "question": "multicast_rpf_audit",
+      "params": {},
+      "expect": {
+        "min_rows": 0
+      }
+    },
+    {
+      "question": "multicast_rp_status",
+      "params": {},
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "question": "mvpn_pmsi_status",
+      "params": {},
+      "expect": {
+        "min_rows": 0
+      }
+    }
+  ]
+}

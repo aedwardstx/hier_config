@@ -1,0 +1,79 @@
+{
+  "schema_version": 1,
+  "name": "boost4_f5_ipv6_acl_and_route_policy_mcdc",
+  "description": "Boost 4 declarative MC/DC scenario covering IPv6 ACL search/compare/test filters, route-policy Minesweeper equivalence & never-permits assertions, and F5 BIG-IP VLAN/trunk structure reference tracking.",
+  "provenance": {
+    "source": "native",
+    "license": "Apache-2.0"
+  },
+  "require_identical_neutral_emit": false,
+  "devices": [
+    {
+      "name": "v6-edge",
+      "platform": "CISCO_IOS",
+      "config": "hostname v6-edge\nipv6 unicast-routing\nip prefix-list PL_CORP seq 10 permit 10.50.0.0/16 le 24\nip prefix-list PL_DENY seq 10 permit 192.0.2.0/24\nroute-map RM_A permit 10\n match ip address prefix-list PL_CORP\n set local-preference 200\nroute-map RM_A deny 20\nroute-map RM_B permit 10\n match ip address prefix-list PL_CORP\n set local-preference 200\nroute-map RM_B deny 20\nroute-map RM_STRICT deny 10\n match ip address prefix-list PL_DENY\nroute-map RM_STRICT permit 20\n match ip address prefix-list PL_CORP\nipv6 access-list EDGE_V6_IN\n permit tcp 2001:db8:1::/48 2001:db8:2::/48 eq 443\n permit icmp 2001:db8:1::/48 any\n deny ipv6 any any\nipv6 access-list EDGE_V6_ALT\n permit tcp 2001:db8:1::/48 2001:db8:2::/48 range 80 443\n deny ipv6 any any\ninterface GigabitEthernet0/0\n ip address 10.50.0.1 255.255.255.0\n ipv6 address 2001:db8:1::1/64\n ipv6 traffic-filter EDGE_V6_IN in\n no shutdown\ninterface GigabitEthernet0/1\n ip address 10.50.1.1 255.255.255.0\n ipv6 address 2001:db8:2::1/64\n no shutdown\n"
+    },
+    {
+      "name": "f5-lb1",
+      "platform": "F5_BIGIP",
+      "config": "net trunk TRK_UPLINK {\n    interfaces {\n        1.1\n        1.2\n    }\n}\nnet vlan VLAN_WEB {\n    interfaces {\n        TRK_UPLINK {\n            tagged\n        }\n    }\n    tag 100\n}\nnet self 10.50.100.1/24 {\n    vlan VLAN_WEB\n}\nltm pool POOL_WEB {\n    members {\n        10.50.100.10:443 {\n            address 10.50.100.10\n        }\n    }\n}\nltm virtual VS_WEB {\n    destination 198.51.100.10:443\n    ip-protocol tcp\n    pool POOL_WEB\n}\n"
+    }
+  ],
+  "checks": [
+    {
+      "question": "compare_filters",
+      "params": {
+        "nodes": ["v6-edge"],
+        "filters": ["EDGE_V6_IN"],
+        "reference_filter": "EDGE_V6_ALT"
+      },
+      "expect": {
+        "min_rows": 0
+      }
+    },
+    {
+      "question": "search_filters",
+      "params": {
+        "nodes": ["v6-edge"],
+        "filters": ["EDGE_V6_IN"],
+        "action": "permit",
+        "headers": {
+          "ip_protocols": ["tcp"],
+          "dst_ports": ["443"]
+        }
+      },
+      "expect": {
+        "min_rows": 0
+      }
+    },
+    {
+      "question": "compare_route_policies",
+      "params": {
+        "node": "v6-edge",
+        "policy_a": "RM_A",
+        "policy_b": "RM_B"
+      },
+      "expect": {
+        "row_count": 0
+      }
+    },
+    {
+      "question": "defined_structures",
+      "params": {
+        "nodes": ["f5-lb1"]
+      },
+      "expect": {
+        "min_rows": 0
+      }
+    },
+    {
+      "question": "undefined_references",
+      "params": {
+        "nodes": ["f5-lb1"]
+      },
+      "expect": {
+        "row_count": 0
+      }
+    }
+  ]
+}

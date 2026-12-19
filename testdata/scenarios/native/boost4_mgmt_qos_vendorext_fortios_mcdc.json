@@ -1,0 +1,122 @@
+{
+  "schema_version": 1,
+  "name": "boost4_mgmt_qos_vendorext_fortios_mcdc",
+  "description": "Boost 4 declarative MC/DC scenario covering QoS policy-maps (IOS/EOS/NXOS/XR), management codecs (IOS CoA dynamic-author, FortiOS TACACS+/RADIUS/sFlow/NetFlow, ProCurve manager/operator), vendor extensions (EOS MLAG heartbeat, sFlow sample, Comware IRF), MTU defaults across vendors, and FortiOS Wave 4 BGP neighbor-groups.",
+  "provenance": {
+    "source": "native",
+    "license": "Apache-2.0"
+  },
+  "require_identical_neutral_emit": false,
+  "devices": [
+    {
+      "name": "ios-qos-mgmt",
+      "platform": "CISCO_IOS",
+      "config": "hostname ios-qos-mgmt\nsystem mtu jumbo 9000\naaa new-model\naaa server radius dynamic-author\n client 192.0.2.10 vrf MGMT server-key 7 SYNTHETIC_COA_KEY\n port 3799\n auth-type any\nclass-map match-any VOICE\n match dscp ef\nclass-map match-all BULK\n match dscp af11\npolicy-map CHILD_QOS\n class VOICE\n  priority\n  set dscp ef\n  set cos 5\n  queue-limit 64 packets\n class BULK\n  bandwidth percent 20\n  police 10000000\npolicy-map PARENT_QOS\n class class-default\n  shape average 100 mbps\n  service-policy CHILD_QOS\npolicy-map type qos TYPED_QOS\n class type qos VOICE\n  priority level 1\n  police cir 500 kbps\ninterface Loopback0\n ip address 10.255.10.1 255.255.255.255\ninterface GigabitEthernet0/0\n mtu 9000\n ip address 10.10.1.1 255.255.255.252\n service-policy output PARENT_QOS\n no shutdown\ninterface GigabitEthernet0/0.100\n encapsulation dot1Q 100\n ip address 10.10.100.1 255.255.255.0\n no shutdown\ninterface Tunnel0\n ip address 10.10.200.1 255.255.255.252\n tunnel source Loopback0\n tunnel destination 10.255.10.2\n",
+      "render_targets": [
+        "CISCO_IOS",
+        "ARISTA_EOS",
+        "CISCO_NXOS",
+        "CISCO_XR"
+      ]
+    },
+    {
+      "name": "eos-mlag-mtu",
+      "platform": "ARISTA_EOS",
+      "config": "hostname eos-mlag-mtu\ninterface defaults\n mtu 9216\nsflow sample 4096\nsflow destination 192.0.2.50\nsflow run\nmlag configuration\n domain-id MLAG1\n local-interface Vlan4094\n peer-address 10.255.254.2\n peer-address heartbeat 192.0.2.2 vrf MGMT\n peer-link Port-Channel1\ninterface Ethernet1\n no switchport\n ip address 10.10.1.2/30\n no shutdown\nrouter bgp 65100\n router-id 10.255.10.2\n bgp convergence time 300\n bgp convergence slow-peer time 60\n neighbor 10.10.1.1 remote-as 65101\n",
+      "render_targets": [
+        "ARISTA_EOS",
+        "CISCO_IOS"
+      ]
+    },
+    {
+      "name": "xr-qos-bgp",
+      "platform": "CISCO_XR",
+      "config": "hostname xr-qos-bgp\npolicy-map XR_QOS\n class VOICE\n  priority level 1\n  police rate 10 mbps\n end-policy-map\ninterface Loopback0\n ipv4 address 10.255.10.3 255.255.255.255\ninterface GigabitEthernet0/0/0/0\n ipv4 address 10.10.2.1 255.255.255.252\n no shutdown\nrouter bgp 65200\n bgp router-id 10.255.10.3\n address-family ipv4 unicast\n  update wait-install\n",
+      "render_targets": [
+        "CISCO_XR",
+        "CISCO_IOS"
+      ]
+    },
+    {
+      "name": "nxos-jumbo",
+      "platform": "CISCO_NXOS",
+      "config": "hostname nxos-jumbo\nsystem jumbomtu 9216\nfeature pim\nfeature tacacs+\nfeature sflow\npolicy-map type qos NX_QOS\n class type qos VOICE\n  set dscp ef\n  police cir 1 gbps\ninterface Ethernet1/1\n no switchport\n ip address 10.10.3.1/30\n no shutdown\n",
+      "render_targets": [
+        "CISCO_NXOS",
+        "ARISTA_EOS"
+      ]
+    },
+    {
+      "name": "forti-w4",
+      "platform": "FORTINET_FORTIOS",
+      "config": "config system global\n set hostname \"forti-w4\"\nend\nconfig user tacacs+\n edit \"TAC_CORP\"\n  set server \"192.0.2.20\"\n  set key SYNTHETIC_TAC_KEY\n next\nend\nconfig user radius\n edit \"RAD_CORP\"\n  set server \"192.0.2.21\"\n  set secret SYNTHETIC_RAD_KEY\n next\nend\nconfig system sflow\n set collector-ip 192.0.2.50\n set collector-port 6343\nend\nconfig system netflow\n set collector-ip 192.0.2.51\n set collector-port 2055\nend\nconfig system interface\n edit \"port1\"\n  set ip 10.10.50.1 255.255.255.0\n  set vlanid 50\n next\nend\nconfig router bgp\n set as 65300\n set router-id 10.255.10.4\n config neighbor-group\n  edit \"EDGE_GRP\"\n   set remote-as 65301\n   set description \"Edge peer group\"\n   set update-source \"port1\"\n   set ebgp-enforce-multihop enable\n   set ebgp-multihop-ttl 4\n   set next-hop-self enable\n   set route-reflector-client enable\n   set send-community both\n   set soft-reconfiguration enable\n   set additional-path both\n   set default-originate enable\n   set default-originate-routemap \"RM_DEF\"\n   set password SYNTHETIC_BGP_PWD\n  next\n  edit \"SEND_GRP\"\n   set remote-as 65302\n   set additional-path send\n  next\n  edit \"RECV_GRP\"\n   set remote-as 65303\n   set additional-path receive\n  next\n  edit \"DIS_GRP\"\n   set remote-as 65304\n   set additional-path disable\n  next\n end\nend\n",
+      "render_targets": [
+        "FORTINET_FORTIOS",
+        "CISCO_IOS"
+      ]
+    },
+    {
+      "name": "procurve-mgmt",
+      "platform": "HP_PROCURVE",
+      "config": "hostname \"procurve-mgmt\"\npassword manager user-name \"netadmin\" plaintext \"SYNTHETIC_MGR_PWD\"\npassword operator user-name \"netops\" plaintext \"SYNTHETIC_OP_PWD\"\nvlan 10\n name \"JUMBO_VLAN\"\n jumbo\n ip address 10.10.10.1 255.255.255.0\n exit\n",
+      "render_targets": [
+        "HP_PROCURVE",
+        "ARUBA_AOSCX"
+      ]
+    },
+    {
+      "name": "comware-irf",
+      "platform": "HP_COMWARE5",
+      "config": "sysname comware-irf\nirf member 1 priority 32\ninterface GigabitEthernet1/0/1\n ip address 10.10.60.1 255.255.255.0\n",
+      "render_targets": [
+        "HP_COMWARE5"
+      ]
+    }
+  ],
+  "layer1_edges": [
+    {
+      "node1": "ios-qos-mgmt",
+      "iface1": "GigabitEthernet0/0",
+      "node2": "eos-mlag-mtu",
+      "iface2": "Ethernet1"
+    }
+  ],
+  "checks": [
+    {
+      "question": "management_posture",
+      "params": {
+        "nodes": ".*"
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "question": "telemetry_and_flow",
+      "params": {
+        "nodes": ".*"
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "question": "interface_properties",
+      "params": {
+        "nodes": ".*"
+      },
+      "expect": {
+        "min_rows": 5
+      }
+    },
+    {
+      "question": "vendor_extensions",
+      "params": {
+        "nodes": ".*"
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    }
+  ]
+}
