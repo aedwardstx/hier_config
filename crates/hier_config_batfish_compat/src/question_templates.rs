@@ -231,6 +231,7 @@ pub struct AllowedValueSpec {
 
 /// Variable declaration inside a Batfish question template's `instance.variables`.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct TemplateVariable {
     /// Batfish parameter type (e.g. `"nodeSpec"`, `"prefix"`, `"boolean"`).
     #[serde(rename = "type")]
@@ -239,7 +240,7 @@ pub struct TemplateVariable {
     #[serde(default)]
     pub description: String,
     /// Optional UI display name.
-    #[serde(rename = "displayName", default)]
+    #[serde(default)]
     pub display_name: Option<String>,
     /// Whether the variable is optional when instantiating the template.
     #[serde(default)]
@@ -251,10 +252,10 @@ pub struct TemplateVariable {
     #[serde(default)]
     pub values: Option<Vec<AllowedValueSpec>>,
     /// Optional minimum string length constraint.
-    #[serde(rename = "minLength", default)]
+    #[serde(default)]
     pub min_length: Option<usize>,
     /// Optional minimum collection element count constraint.
-    #[serde(rename = "minElements", default)]
+    #[serde(default)]
     pub min_elements: Option<usize>,
     /// Optional nested composite field definitions (e.g. `headerConstraint`).
     #[serde(default)]
@@ -263,18 +264,18 @@ pub struct TemplateVariable {
 
 /// `instance` metadata block inside a Batfish question template JSON file.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct TemplateInstance {
     /// Canonical instance name (matches the filename stem).
-    #[serde(rename = "instanceName")]
     pub instance_name: String,
     /// Short summary description.
     #[serde(default)]
     pub description: String,
     /// Optional long description.
-    #[serde(rename = "longDescription", default)]
+    #[serde(default)]
     pub long_description: Option<String>,
     /// Optional ordered list of variable names for UI rendering.
-    #[serde(rename = "orderedVariableNames", default)]
+    #[serde(default)]
     pub ordered_variable_names: Vec<String>,
     /// Categorization tags (e.g. `["dataplane", "routing"]`).
     #[serde(default)]
@@ -492,14 +493,11 @@ impl TemplateRegistry {
         dir: &Path,
         tier: TemplateTier,
     ) -> Result<usize, TemplateError> {
-        let mut paths = Vec::new();
-        for entry in fs::read_dir(dir).map_err(|err| TemplateError::io(dir, err))? {
-            let path = entry.map_err(|err| TemplateError::io(dir, err))?.path();
-            if path.extension().and_then(|ext| ext.to_str()) == Some("json") {
-                paths.push(path);
-            }
-        }
-        paths.sort();
+        let paths: Vec<PathBuf> = crate::sorted_dir_entries(dir)
+            .map_err(|err| TemplateError::io(dir, err))?
+            .into_iter()
+            .filter(|p| crate::has_ext(p, "json"))
+            .collect();
 
         let mut loaded = 0usize;
         for path in paths {

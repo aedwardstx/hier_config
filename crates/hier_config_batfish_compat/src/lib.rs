@@ -37,6 +37,23 @@ pub use runner::{
     CaseStatus, ParityReport, ParitySummary, RefTestError, SpecAssertion,
 };
 
+pub(crate) fn sorted_dir_entries(
+    dir: &std::path::Path,
+) -> std::io::Result<Vec<std::path::PathBuf>> {
+    let mut paths = Vec::new();
+    for entry in std::fs::read_dir(dir)? {
+        paths.push(entry?.path());
+    }
+    paths.sort();
+    Ok(paths)
+}
+
+pub(crate) fn has_ext(path: &std::path::Path, ext: &str) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case(ext))
+}
+
 #[cfg(test)]
 pub(crate) mod test_util {
     use std::fs;

@@ -102,19 +102,23 @@ pub fn resolve_allowed_directory(
         ));
     }
 
-    if req_path.is_absolute() {
-        let canon_target = std::fs::canonicalize(req_path).map_err(|err| {
-            ServerError::NotFound(format!(
-                "directory '{}' not found: {err}",
-                req_path.display()
-            ))
-        })?;
+    let ensure_dir = |canon_target: PathBuf| -> Result<PathBuf, ServerError> {
         if !canon_target.is_dir() {
             return Err(ServerError::BadRequest(format!(
                 "path '{}' is not a directory",
                 req_path.display()
             )));
         }
+        Ok(canon_target)
+    };
+
+    if req_path.is_absolute() {
+        let canon_target = ensure_dir(std::fs::canonicalize(req_path).map_err(|err| {
+            ServerError::NotFound(format!(
+                "directory '{}' not found: {err}",
+                req_path.display()
+            ))
+        })?)?;
         if canon_roots
             .iter()
             .any(|root| canon_target.starts_with(root))
@@ -130,21 +134,11 @@ pub fn resolve_allowed_directory(
     let mut last_err = None;
     for root in &canon_roots {
         match resolve_sandboxed_path(root, req_path) {
-            Ok(canon_target) => {
-                if !canon_target.is_dir() {
-                    return Err(ServerError::BadRequest(format!(
-                        "path '{}' is not a directory",
-                        req_path.display()
-                    )));
-                }
-                return Ok(canon_target);
-            }
+            Ok(canon_target) => return ensure_dir(canon_target),
             Err(ServerError::PathSandboxViolation(msg)) => {
                 return Err(ServerError::PathSandboxViolation(msg));
             }
-            Err(err) => {
-                last_err = Some(err);
-            }
+            Err(err) => last_err = Some(err),
         }
     }
 

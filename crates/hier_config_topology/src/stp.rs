@@ -237,12 +237,9 @@ fn stp_port_info_cached<'a>(
     cache: &mut StpPortCache<'a>,
 ) -> Option<StpPortInfo> {
     let key = (endpoint.node.as_str(), endpoint.interface.as_str());
-    if let Some(&cached) = cache.get(&key) {
-        return cached;
-    }
-    let info = compute_stp_port_info(snapshot, endpoint);
-    cache.insert(key, info);
-    info
+    *cache
+        .entry(key)
+        .or_insert_with(|| compute_stp_port_info(snapshot, endpoint))
 }
 
 fn compute_stp_port_info(
@@ -420,23 +417,12 @@ fn solve_component_stp<'a>(
 
     // Build directed adjacency list per dense switch index with precomputed port parameters.
     let mut adj: Vec<Vec<AdjEdge<'a>>> = (0..comp_len).map(|_| Vec::new()).collect();
-    for &(ep1, ep2, i1, i2) in comp_links {
-        let (c1, p1, rg1) = lookup_info(ep1);
-        let (c2, p2, rg2) = lookup_info(ep2);
-        for (
-            src,
-            local_ep,
-            remote_ep,
-            remote_idx,
-            local_cost,
-            local_prio,
-            remote_prio,
-            local_root_guard,
-        ) in [
-            (i1, ep1, ep2, i2, c1, p1, p2, rg1),
-            (i2, ep2, ep1, i1, c2, p2, p1, rg2),
-        ] {
-            adj[src].push(AdjEdge {
+    let link_infos: Vec<_> = comp_links
+        .iter()
+        .map(|&(ep1, ep2, i1, i2)| {
+            let ((c1, p1, rg1), (c2, p2, rg2)) = (lookup_info(ep1), lookup_info(ep2));
+            for (
+                src,
                 local_ep,
                 remote_ep,
                 remote_idx,
@@ -444,9 +430,23 @@ fn solve_component_stp<'a>(
                 local_prio,
                 remote_prio,
                 local_root_guard,
-            });
-        }
-    }
+            ) in [
+                (i1, ep1, ep2, i2, c1, p1, p2, rg1),
+                (i2, ep2, ep1, i1, c2, p2, p1, rg2),
+            ] {
+                adj[src].push(AdjEdge {
+                    local_ep,
+                    remote_ep,
+                    remote_idx,
+                    local_cost,
+                    local_prio,
+                    remote_prio,
+                    local_root_guard,
+                });
+            }
+            (ep1, ep2, i1, i2, c1, p1, c2, p2)
+        })
+        .collect();
 
     // 2. Bellman-Ford shortest-path relaxation from `root` with full IEEE 802.1D/802.1w tie-breakers.
     let mut root_cost: Vec<Option<u32>> = vec![None; comp_len];
@@ -489,16 +489,20 @@ fn solve_component_stp<'a>(
     }
 
     // 3. Assign Root / Designated / Blocked roles on every link segment.
-    for &(ep1, ep2, i1, i2) in comp_links {
-        let c1 = root_cost[i1].unwrap_or(u32::MAX);
-        let c2 = root_cost[i2].unwrap_or(u32::MAX);
-        let (pc1, p1, _) = lookup_info(ep1);
-        let (pc2, p2, _) = lookup_info(ep2);
-        let (b1_prio, b1_id) = comp_bids[i1];
-        let (b2_prio, b2_id) = comp_bids[i2];
-        let bpdu1: SegmentBpduRef<'_> = (c1, b1_prio, b1_id, p1, ep1.interface.as_str());
-        let bpdu2: SegmentBpduRef<'_> = (c2, b2_prio, b2_id, p2, ep2.interface.as_str());
-
+    for (ep1, ep2, i1, i2, pc1, p1, pc2, p2) in link_infos {
+        let (c1, c2) = (
+            root_cost[i1].unwrap_or(u32::MAX),
+            root_cost[i2].unwrap_or(u32::MAX),
+        );
+        let bpdu = |cost, idx: usize, prio, ep: &'a NodeInterface| -> SegmentBpduRef<'_> {
+            (
+                cost,
+                comp_bids[idx].0,
+                comp_bids[idx].1,
+                prio,
+                ep.interface.as_str(),
+            )
+        };
         let non_designated = |idx: usize, ep: &'a NodeInterface| {
             if root_port[idx] == Some(ep) {
                 StpPortRole::Root
@@ -506,7 +510,7 @@ fn solve_component_stp<'a>(
                 StpPortRole::Blocked
             }
         };
-        let (role1, role2) = if bpdu1 < bpdu2 {
+        let (role1, role2) = if bpdu(c1, i1, p1, ep1) < bpdu(c2, i2, p2, ep2) {
             (StpPortRole::Designated, non_designated(i2, ep2))
         } else {
             (non_designated(i1, ep1), StpPortRole::Designated)

@@ -243,24 +243,21 @@ fn apply_oper_status_overrides(
 ) {
     let mut down_targets: Vec<(String, String)> = Vec::new();
     for (raw_dev, facts) in &bundle.devices {
-        let Some(dev_name) = snapshot.resolve_device_name(raw_dev).map(str::to_string) else {
+        let Some(dev_name) = snapshot.resolve_device_name(raw_dev) else {
             report.interface_status_unresolved += facts.interface_status.len();
             continue;
         };
         for status in &facts.interface_status {
-            let Some(iface_name) = snapshot
-                .resolve_interface_name(&dev_name, &status.interface)
-                .map(str::to_string)
+            let Some(iface_name) = snapshot.resolve_interface_name(dev_name, &status.interface)
             else {
                 report.interface_status_unresolved += 1;
                 continue;
             };
             if !status.oper_up || !status.admin_up {
-                down_targets.push((dev_name.clone(), iface_name));
+                down_targets.push((dev_name.to_string(), iface_name.to_string()));
             }
         }
     }
-
     if down_targets.is_empty() {
         return;
     }
@@ -285,8 +282,10 @@ fn resolve_lldp_pair(
     let local_iface = snapshot.resolve_interface_name(local_dev, &nbr.interface)?;
     let remote_dev = snapshot.resolve_device_name(&nbr.neighbor_hostname)?;
     let remote_iface = snapshot.resolve_interface_name(remote_dev, &nbr.neighbor_interface)?;
-    let ep1 = NodeInterface::new(local_dev, local_iface);
-    let ep2 = NodeInterface::new(remote_dev, remote_iface);
+    let (ep1, ep2) = (
+        NodeInterface::new(local_dev, local_iface),
+        NodeInterface::new(remote_dev, remote_iface),
+    );
     (ep1 != ep2).then(|| if ep1 <= ep2 { (ep1, ep2) } else { (ep2, ep1) })
 }
 
@@ -297,12 +296,12 @@ fn apply_lldp_neighbors(
 ) {
     let mut resolved_pairs: BTreeSet<(NodeInterface, NodeInterface)> = BTreeSet::new();
     for (raw_dev, facts) in &bundle.devices {
-        let Some(local_dev) = snapshot.resolve_device_name(raw_dev).map(str::to_string) else {
+        let Some(local_dev) = snapshot.resolve_device_name(raw_dev) else {
             report.lldp_entries_unresolved += facts.lldp_neighbors.len();
             continue;
         };
         for nbr in &facts.lldp_neighbors {
-            if let Some(pair) = resolve_lldp_pair(snapshot, &local_dev, nbr) {
+            if let Some(pair) = resolve_lldp_pair(snapshot, local_dev, nbr) {
                 resolved_pairs.insert(pair);
             } else {
                 report.lldp_entries_unresolved += 1;

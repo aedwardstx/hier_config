@@ -1037,6 +1037,36 @@ impl NetworkSnapshot {
         self.resolve_enabled_endpoint(endpoint).is_some()
     }
 
+    /// Iterates over all enabled interfaces across all devices in this snapshot.
+    pub(crate) fn enabled_interfaces(
+        &self,
+    ) -> impl Iterator<Item = (&str, &NeutralDeviceConfig, &NeutralInterface)> {
+        self.devices().iter().flat_map(|(name, dev)| {
+            dev.neutral
+                .interfaces
+                .values()
+                .filter(|i| i.is_enabled())
+                .map(move |iface| (name.as_str(), dev, iface))
+        })
+    }
+
+    /// Returns `true` if any device has an enabled tunnel interface.
+    pub(crate) fn has_enabled_tunnels(&self) -> bool {
+        self.enabled_interfaces()
+            .any(|(_, _, i)| i.tunnel.is_some())
+    }
+
+    fn resolve_device_platform(
+        &self,
+        device_name: &str,
+        device: &NeutralDeviceConfig,
+    ) -> Option<Platform> {
+        device
+            .residual
+            .source_platform
+            .or_else(|| self.device_source(device_name).map(|src| src.platform))
+    }
+
     pub(crate) fn device_requires_explicit_vlan_definition(
         &self,
         device_name: &str,
@@ -1047,11 +1077,17 @@ impl NetworkSnapshot {
             .as_deref()
             .and_then(|ve| ve.data().vtp_mode)
             == Some(VtpMode::Transparent)
-            || device
-                .residual
-                .source_platform
-                .or_else(|| self.device_source(device_name).map(|src| src.platform))
-                == Some(Platform::JuniperJunos)
+            || self.resolve_device_platform(device_name, device) == Some(Platform::JuniperJunos)
+    }
+
+    pub(crate) fn device_and_explicit_vlans(
+        &self,
+        device_name: &str,
+    ) -> (Option<&NeutralDeviceConfig>, bool) {
+        let device = self.device(device_name);
+        let explicit =
+            device.is_some_and(|d| self.device_requires_explicit_vlan_definition(device_name, d));
+        (device, explicit)
     }
 
     /// Returns `true` when L2 VLAN forwarding on `device_name` is restricted to defined VLANs.
@@ -1160,14 +1196,9 @@ impl NetworkSnapshot {
     pub fn synthesize(&self) -> SynthesizedTopology {
         let layer1 = self.synthesize_layer1();
         let layer2 = Layer2Topology::synthesize(self, layer1.as_ref());
-        let (mut has_tunnels, mut has_vxlan, mut has_mlag, mut has_sdwan) =
-            (false, false, false, false);
+        let has_tunnels = self.has_enabled_tunnels();
+        let (mut has_vxlan, mut has_mlag, mut has_sdwan) = (false, false, false);
         for d in self.devices().values() {
-            has_tunnels |= d
-                .neutral
-                .interfaces
-                .values()
-                .any(|i| i.is_enabled() && i.tunnel.is_some());
             has_vxlan |= d.neutral.vxlan_vnis().is_some_and(|v| !v.is_empty());
             has_mlag |= d.neutral.mlag().is_some();
             has_sdwan |= d
@@ -1224,11 +1255,10 @@ impl NetworkSnapshot {
         let mut fleet_prefixes: BTreeMap<String, usize> = BTreeMap::new();
 
         for (device_name, device) in self.devices() {
-            let platform = device
-                .residual
-                .source_platform
-                .or_else(|| self.device_source(device_name).map(|src| src.platform))
-                .map_or_else(|| "GENERIC".to_string(), |p| p.as_str().to_string());
+            let platform = self
+                .resolve_device_platform(device_name, device)
+                .map_or("GENERIC", |p| p.as_str())
+                .to_string();
             let mut residual_lines = 0usize;
             let mut dev_prefixes: BTreeMap<String, usize> = BTreeMap::new();
 
@@ -1337,7 +1367,7 @@ fn compute_coverage_pct(modeled_lines: usize, total_lines: usize, residual_lines
 }
 
 fn estimate_interface_lines(iface: &NeutralInterface) -> usize {
-    let flags = [
+    1 + [
         iface.description.is_some(),
         !iface.is_enabled(),
         iface.vrf().is_some(),
@@ -1358,8 +1388,10 @@ fn estimate_interface_lines(iface: &NeutralInterface) -> usize {
         iface.stp().is_some(),
         iface.ospfv3().is_some(),
         iface.nac_policy().is_some(),
-    ];
-    1 + flags.into_iter().filter(|&b| b).count()
+    ]
+    .into_iter()
+    .filter(|&b| b)
+    .count()
         + iface.ipv4_addresses().len()
         + iface.ipv6_addresses().len()
         + iface.fhrp_groups().len()
@@ -1441,12 +1473,14 @@ fn merge_catalog_map<V>(
 }
 
 fn merge_hydrated_model(target: &mut NeutralConfig, promoted: NeutralConfig) {
+    macro_rules! merge_maps {
+        ($t:expr, $p:expr => $($f:ident),+ $(,)?) => {
+            $(merge_map(&mut $t.$f, $p.$f);)+
+        };
+    }
     if let Some(p_sec) = promoted.security {
         let t_sec = target.security_mut();
-        merge_map(&mut t_sec.ipv4_acls, p_sec.ipv4_acls);
-        merge_map(&mut t_sec.ipv6_acls, p_sec.ipv6_acls);
-        merge_map(&mut t_sec.nat_pools, p_sec.nat_pools);
-        merge_map(&mut t_sec.security_zones, p_sec.security_zones);
+        merge_maps!(t_sec, p_sec => ipv4_acls, ipv6_acls, nat_pools, security_zones);
         merge_catalog_map(
             &mut t_sec.network_object_groups,
             p_sec.network_object_groups,
@@ -1468,20 +1502,14 @@ fn merge_hydrated_model(target: &mut NeutralConfig, promoted: NeutralConfig) {
     }
     if !promoted.policy.is_empty() {
         let (p_pol, t_pol) = (Arc::unwrap_or_clone(promoted.policy), target.policy_mut());
-        merge_map(&mut t_pol.prefix_lists, p_pol.prefix_lists);
-        merge_map(&mut t_pol.community_lists, p_pol.community_lists);
-        merge_map(&mut t_pol.as_path_lists, p_pol.as_path_lists);
-        merge_map(&mut t_pol.route_policies, p_pol.route_policies);
-        merge_map(&mut t_pol.route_conditions, p_pol.route_conditions);
+        merge_maps!(t_pol, p_pol => prefix_lists, community_lists, as_path_lists, route_policies, route_conditions);
     }
     if let Some(p_ovl) = promoted.overlays {
         merge_map(&mut target.overlays_mut().pbr_policies, p_ovl.pbr_policies);
     }
     if let Some(p_svc) = promoted.services {
         let t_svc = target.services_mut();
-        merge_map(&mut t_svc.lb_pools, p_svc.lb_pools);
-        merge_map(&mut t_svc.virtual_servers, p_svc.virtual_servers);
-        merge_map(&mut t_svc.nac_user_roles, p_svc.nac_user_roles);
+        merge_maps!(t_svc, p_svc => lb_pools, virtual_servers, nac_user_roles);
     }
 }
 

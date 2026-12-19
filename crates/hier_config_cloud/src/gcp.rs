@@ -16,31 +16,26 @@
 //! `"projects/my-proj/global/networks/vpc-prod"`).
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::Ipv4Addr;
 
 use crate::cloud_common::{
     CloudLbSpec, EbgpPeerSpec, acl_named as implied_acl_line, acl_rule, add_ebgp_peer_iface,
-    add_p2p_iface as add_p2p_31, attach_host_endpoint, bgp_neighbor, build_cloud_lb_pair,
-    cloud_models, define_cloud_json_loaders, exchange_peering_prefixes, flush_l1_edges,
-    insert_ipv4_acl, insert_lb_pair, link_p2p_devices, link_peered_vpcs, new_cloud_router, nh_v4,
-    parse_cloud_proto as parse_gcp_proto, parse_lb_proto_num, parse_port_range_token, push_l1_edge,
-    push_unique_static_route, register_cloud_device, snat_overload_rule, static_route_v4_with_ad,
-    upsert_default_bgp_neighbor,
+    add_iface_v4, add_p2p_iface as add_p2p_31, apply_vpc_peering_pair, attach_host_endpoint,
+    build_cloud_lb_pair, cloud_models, define_cloud_json_loaders, fallback_internal_asn,
+    first_usable_ip, flush_l1_edges, insert_ipv4_acl, insert_lb_pair, link_internal_bgp_handoff,
+    link_p2p_devices, new_cloud_router, nh_v4, parse_cloud_proto as parse_gcp_proto,
+    parse_lb_proto_num, parse_port_range_token, push_l1_edge, push_unique_static_route,
+    register_all_devices, register_cloud_device, set_iface_acl, snat_overload_rule,
+    static_route_v4_with_ad,
 };
 use hier_config_ir::load_balancer::SnatMode;
 use hier_config_ir::primitives::{IpPrefix, Ipv4Prefix};
 use hier_config_ir::routing::BgpProcess;
-use hier_config_ir::schema::{
-    AclAction, AclLine, NeutralConfig, NeutralInterface, StaticRouteNextHop,
-};
+use hier_config_ir::schema::{AclAction, AclLine, NeutralConfig, StaticRouteNextHop};
 use hier_config_topology::{Layer1Edge, NetworkSnapshot};
 use serde::{Deserialize, Serialize};
 
-const fn default_firewall_priority() -> u32 {
-    1000
-}
-
-const fn default_route_priority() -> u32 {
+const fn default_gcp_priority() -> u32 {
     1000
 }
 
@@ -124,7 +119,7 @@ cloud_models! {
         /// Owning VPC network name or resource URL.
         pub network: String,
         /// Evaluation priority (`0..=65535`; lower evaluated first; defaults to `1000`).
-        #[serde(default = "default_firewall_priority")]
+        #[serde(default = "default_gcp_priority")]
         pub priority: u32,
         /// `"INGRESS"` or `"EGRESS"` (defaults to `"INGRESS"`).
         #[serde(default = "default_ingress_direction")]
@@ -154,7 +149,7 @@ cloud_models! {
         /// Destination IPv4 CIDR prefix.
         pub dest_range: String,
         /// Route priority (lower preferred; defaults to `1000`).
-        #[serde(default = "default_route_priority")]
+        #[serde(default = "default_gcp_priority")]
         pub priority: u32,
         /// Optional gateway URL or name (e.g. `"default-internet-gateway"`).
         pub next_hop_gateway: Option<String> = default,
@@ -376,7 +371,7 @@ pub fn lower_gcp_into_snapshot(snapshot: &mut NetworkSnapshot, gcp: &GcpSnapshot
             .gateway_address
             .as_deref()
             .and_then(|s| s.parse::<Ipv4Addr>().ok())
-            .unwrap_or_else(|| Ipv4Addr::from(u32::from(pfx.network()) + 1));
+            .unwrap_or_else(|| first_usable_ip(pfx));
         let Ok(gw_pfx) = Ipv4Prefix::new(gw_ip, pfx.prefix_len()) else {
             continue;
         };
@@ -385,24 +380,21 @@ pub fn lower_gcp_into_snapshot(snapshot: &mut NetworkSnapshot, gcp: &GcpSnapshot
             .entry(vpc_name.clone())
             .or_insert_with(|| new_cloud_router(&vpc_name));
 
-        let mut iface = NeutralInterface::new(sub_name.clone());
-        iface.l3_mut().ipv4_addresses.push(gw_pfx);
-        vpc_subnets.entry(vpc_name.clone()).or_default().push(pfx);
+        let iface = add_iface_v4(vpc, &sub_name, gw_pfx);
+        let sub_pfxs = vpc_subnets.entry(vpc_name.clone()).or_default();
+        sub_pfxs.push(pfx);
 
         for sec in &sub.secondary_ip_ranges {
             if let Ok(sec_pfx) = sec.ip_cidr_range.parse::<Ipv4Prefix>() {
-                let sec_gw = Ipv4Addr::from(u32::from(sec_pfx.network()) + 1);
-                if let Ok(sec_gw_pfx) = Ipv4Prefix::new(sec_gw, sec_pfx.prefix_len()) {
+                if let Ok(sec_gw_pfx) =
+                    Ipv4Prefix::new(first_usable_ip(sec_pfx), sec_pfx.prefix_len())
+                {
                     iface.l3_mut().ipv4_addresses.push(sec_gw_pfx);
                 }
-                vpc_subnets
-                    .entry(vpc_name.clone())
-                    .or_default()
-                    .push(sec_pfx);
+                sub_pfxs.push(sec_pfx);
             }
         }
 
-        vpc.interfaces.insert(sub_name.clone(), iface);
         subnet_info.insert(sub_name, (vpc_name, gw_ip, pfx.prefix_len(), pfx));
     }
 
@@ -503,35 +495,16 @@ pub fn lower_gcp_into_snapshot(snapshot: &mut NetworkSnapshot, gcp: &GcpSnapshot
         {
             continue;
         }
-        let a = short_name(&p.network).to_string();
-        let b = short_name(&p.peer_network).to_string();
-        if a.is_empty() || b.is_empty() || a == b {
-            continue;
-        }
-        if !vpc_models.contains_key(&a) || !vpc_models.contains_key(&b) {
-            continue;
-        }
-        let pair_key = if a < b {
-            (a.clone(), b.clone())
-        } else {
-            (b.clone(), a.clone())
-        };
-        if created_peering_pairs.insert(pair_key) {
-            let (ip_a, ip_b) = alloc_gcp_p2p(&mut p2p_idx);
-            link_peered_vpcs(
-                &mut vpc_models,
-                &a,
-                &b,
-                ip_a,
-                ip_b,
-                &mut peering_next_hop,
-                &mut extra_l1,
-            );
-        }
-
-        // Automatic subnet route exchange from b -> a (and a -> b if reciprocal).
-        exchange_peering_prefixes(&mut vpc_models, &vpc_subnets, &peering_next_hop, &a, &b);
-        exchange_peering_prefixes(&mut vpc_models, &vpc_subnets, &peering_next_hop, &b, &a);
+        apply_vpc_peering_pair(
+            &mut vpc_models,
+            &vpc_subnets,
+            short_name(&p.network),
+            short_name(&p.peer_network),
+            &mut created_peering_pairs,
+            &mut peering_next_hop,
+            &mut extra_l1,
+            || alloc_gcp_p2p(&mut p2p_idx),
+        );
     }
 
     // 7. Cloud VPN Tunnels -> P2P tunnel gateway (or VPC-to-VPC link) + traffic selector routes.
@@ -655,24 +628,11 @@ pub fn lower_gcp_into_snapshot(snapshot: &mut NetworkSnapshot, gcp: &GcpSnapshot
             );
         }
 
-        // Also run an internal eBGP/static handoff: VPC router learns dynamic routes
-        // from Cloud Router via BGP (using a synthetic private ASN 65534 on VPC) so
-        // prefixes advertised by on-prem peers automatically populate the VPC RIB!
-        if !router.bgp_peers.is_empty() {
-            let vpc_internal_asn = if router.asn == 65_534 { 65_533 } else { 65_534 };
-            bgp.neighbors.insert(
-                IpAddr::V4(vpc_ip),
-                bgp_neighbor(vpc_ip, vpc_internal_asn, true),
-            );
-            if let Some(vpc) = vpc_models.get_mut(&vpc_name) {
-                upsert_default_bgp_neighbor(
-                    vpc,
-                    vpc_internal_asn,
-                    vpc_ip,
-                    cr_ip,
-                    bgp_neighbor(cr_ip, router.asn, false),
-                );
-            }
+        if !router.bgp_peers.is_empty()
+            && let Some(vpc) = vpc_models.get_mut(&vpc_name)
+        {
+            let vpc_internal_asn = fallback_internal_asn(router.asn, 65_534);
+            link_internal_bgp_handoff(&mut bgp, router.asn, vpc, vpc_internal_asn, vpc_ip, cr_ip);
         }
 
         cr_model.routing.bgp_processes.push(bgp);
@@ -799,9 +759,7 @@ pub fn lower_gcp_into_snapshot(snapshot: &mut NetworkSnapshot, gcp: &GcpSnapshot
     }
 
     // Insert all VPC router devices into the snapshot.
-    for (vpc_name, model) in vpc_models {
-        register_cloud_device(snapshot, vpc_name, model);
-    }
+    register_all_devices(snapshot, vpc_models);
 
     // 11. Compute Engine VM Instances -> HostEndpoints wired to their Subnetwork interface.
     for inst in &gcp.instances {
@@ -921,13 +879,7 @@ fn lower_gcp_firewalls(
             lines.push(implied_acl_line(implied_name, 65_535, implied_action));
             let acl_name = format!("gcp-fw-{sub_name}-{suffix}");
             insert_ipv4_acl(vpc, acl_name.clone(), lines);
-            if let Some(iface) = vpc.interfaces.get_mut(sub_name) {
-                if is_egress {
-                    iface.security_mut().ingress_ipv4_acl = Some(acl_name);
-                } else {
-                    iface.security_mut().egress_ipv4_acl = Some(acl_name);
-                }
-            }
+            set_iface_acl(vpc, sub_name, !is_egress, acl_name);
         }
     }
 }

@@ -213,6 +213,25 @@ pub(crate) fn glob_matches(pattern: &str, text: &str) -> bool {
     pi == p.len()
 }
 
+/// Matches a single `*`/`?` glob token against `known`, falling back to case-insensitive matching
+/// if no exact-case match is found.
+pub(crate) fn match_glob_against(known: &[String], token: &str, matched: &mut BTreeSet<String>) {
+    let before = matched.len();
+    for name in known {
+        if glob_matches(token, name) {
+            matched.insert(name.clone());
+        }
+    }
+    if matched.len() == before {
+        let lower_tok = token.to_ascii_lowercase();
+        for name in known {
+            if glob_matches(&lower_tok, &name.to_ascii_lowercase()) {
+                matched.insert(name.clone());
+            }
+        }
+    }
+}
+
 /// Expands node filter patterns (globs like `leaf*`, `*core*`, `rtr-?`, comma-separated lists,
 /// or Batfish `NodeSpecifier` expressions) against `snapshot`'s known device names.
 #[must_use]
@@ -242,21 +261,7 @@ pub fn expand_node_patterns(snapshot: &NetworkSnapshot, raw_patterns: &[String])
 
         for token in trimmed.split(',').map(str::trim).filter(|s| !s.is_empty()) {
             if token.contains('*') || token.contains('?') {
-                let mut found_exact_case = false;
-                for name in &known {
-                    if glob_matches(token, name) {
-                        matched.insert(name.clone());
-                        found_exact_case = true;
-                    }
-                }
-                if !found_exact_case {
-                    let lower_tok = token.to_ascii_lowercase();
-                    for name in &known {
-                        if glob_matches(&lower_tok, &name.to_ascii_lowercase()) {
-                            matched.insert(name.clone());
-                        }
-                    }
-                }
+                match_glob_against(&known, token, &mut matched);
             } else if let Ok(expr) = parse_specifier(token)
                 && let Ok(resolved) = resolve_nodes(&expr, snapshot)
                 && !resolved.is_empty()
@@ -367,6 +372,24 @@ fn parse_route_protocol(s: &str) -> RouteProtocol {
         "rip" => RouteProtocol::Rip,
         _ => RouteProtocol::Static,
     }
+}
+
+fn parse_param_or<T>(p: &Value, key: &str, default: &str, label: &str) -> Result<T, ServerError>
+where
+    T: std::str::FromStr,
+    T::Err: std::fmt::Display,
+{
+    param_str(p, key)
+        .unwrap_or(default)
+        .parse::<T>()
+        .map_err(|err| ServerError::BadRequest(format!("invalid {label}: {err}")))
+}
+
+fn answer_cols(specs: &[(&str, AnswerColumnType)]) -> Vec<AnswerColumn> {
+    specs
+        .iter()
+        .map(|(name, ty)| AnswerColumn::new(*name, *ty))
+        .collect()
 }
 
 fn parse_acl_action(s: &str) -> AclAction {
@@ -531,25 +554,12 @@ fn parse_start_location(
 }
 
 fn parse_flow_from_params(p: &Value) -> Result<Flow, ServerError> {
-    let src_ip: IpAddr = param_str(p, "src_ip")
-        .unwrap_or("192.0.2.1")
-        .parse()
-        .map_err(|err| ServerError::BadRequest(format!("invalid src_ip: {err}")))?;
-    let dst_ip: IpAddr = param_str(p, "dst_ip")
-        .unwrap_or("198.51.100.1")
-        .parse()
-        .map_err(|err| ServerError::BadRequest(format!("invalid dst_ip: {err}")))?;
-    let ip_protocol = param_str(p, "ip_protocol")
-        .or_else(|| param_str(p, "protocol"))
-        .map_or(6, parse_proto_num);
-    let src_port = param_int(p, "src_port").unwrap_or(54_321);
-    let dst_port = param_int(p, "dst_port").unwrap_or(443);
     Ok(Flow {
-        src_ip,
-        dst_ip,
-        ip_protocol,
-        src_port,
-        dst_port,
+        src_ip: parse_param_or(p, "src_ip", "192.0.2.1", "src_ip")?,
+        dst_ip: parse_param_or(p, "dst_ip", "198.51.100.1", "dst_ip")?,
+        ip_protocol: param_str_or(p, "ip_protocol", "protocol").map_or(6, parse_proto_num),
+        src_port: param_int(p, "src_port").unwrap_or(54_321),
+        dst_port: param_int(p, "dst_port").unwrap_or(443),
         icmp_type: 0,
         icmp_code: 0,
         tcp_flags: TcpFlags::from_bits(TcpFlags::SYN),
@@ -632,6 +642,24 @@ macro_rules! exec_nodes {
         with_nonempty!(rq, with_nodes, $nodes);
         rq.execute($target)
     }};
+}
+
+macro_rules! with_opts {
+    ($init:expr $(, nonempty $nm:ident($nv:expr))* $(, some $sm:ident($sv:expr))*) => {{
+        let mut rq = $init;
+        $(with_nonempty!(rq, $nm, $nv);)*
+        $(with_some!(rq, $sm, $sv);)*
+        rq
+    }};
+}
+
+macro_rules! nodes_dispatch {
+    ($q:expr, $nodes:expr, $target:expr, { $($($pat:literal)|+ => $ty:ident),+ $(,)? }) => {
+        match $q.as_str() {
+            $($($pat)|+ => return Ok(exec_nodes!($ty::new(), $nodes, $target)),)+
+            _ => {}
+        }
+    };
 }
 
 fn default_audit_suite() -> NetworkAuditSuite {
@@ -762,13 +790,13 @@ fn lazy_inventory_answer_table(dataset: &LoadedDataset, q: &str) -> Option<Answe
     let summaries = dataset.lazy_device_summaries();
     match q {
         "node_properties" | "file_parse_status" | "vi_conversion_status" => {
-            let cols = vec![
-                AnswerColumn::new("node", AnswerColumnType::String),
-                AnswerColumn::new("platform", AnswerColumnType::String),
-                AnswerColumn::new("site", AnswerColumnType::String),
-                AnswerColumn::new("role", AnswerColumnType::String),
-                AnswerColumn::new("status", AnswerColumnType::String),
-            ];
+            let cols = answer_cols(&[
+                ("node", AnswerColumnType::String),
+                ("platform", AnswerColumnType::String),
+                ("site", AnswerColumnType::String),
+                ("role", AnswerColumnType::String),
+                ("status", AnswerColumnType::String),
+            ]);
             let rows = summaries
                 .into_iter()
                 .map(|s| {
@@ -787,11 +815,11 @@ fn lazy_inventory_answer_table(dataset: &LoadedDataset, q: &str) -> Option<Answe
         }
         "fleet_unknowns_summary" => {
             let stats = dataset.lazy_stats();
-            let cols = vec![
-                AnswerColumn::new("total_devices", AnswerColumnType::Integer),
-                AnswerColumn::new("hydrated_devices", AnswerColumnType::Integer),
-                AnswerColumn::new("mode", AnswerColumnType::String),
-            ];
+            let cols = answer_cols(&[
+                ("total_devices", AnswerColumnType::Integer),
+                ("hydrated_devices", AnswerColumnType::Integer),
+                ("mode", AnswerColumnType::String),
+            ]);
             let row = AnswerRow::new()
                 .with_value("total_devices", stats.total_devices as u64)
                 .with_value("hydrated_devices", stats.hydrated_devices as u64)
@@ -878,40 +906,38 @@ pub fn dispatch_question(
                 .map_err(bad_req)
         };
         ($ty:ident, $key:literal, $def:literal, with_nodes) => {{
-            let mut rq = $ty::new(param_str_or(params, $key, "specifier").unwrap_or($def));
-            with_some!(rq, with_nodes, param_str(params, "nodes"));
-            return rq.execute(&snapshot).map_err(bad_req);
+            return with_opts!(
+                $ty::new(param_str_or(params, $key, "specifier").unwrap_or($def)),
+                some with_nodes(param_str(params, "nodes"))
+            )
+            .execute(&snapshot)
+            .map_err(bad_req);
         }};
     }
     macro_rules! struct_types_q {
-        ($ty:ident) => {{
-            let mut rq = $ty::new();
-            with_nonempty!(rq, with_nodes, nodes);
-            with_nonempty!(rq, with_structure_types, structure_types);
-            with_nonempty!(rq, with_names, names);
-            return Ok(rq.execute(&snapshot));
-        }};
+        ($ty:ident) => {
+            return Ok(with_opts!(
+                $ty::new(),
+                nonempty with_nodes(nodes),
+                nonempty with_structure_types(structure_types),
+                nonempty with_names(names)
+            )
+            .execute(&snapshot))
+        };
     }
     macro_rules! struct_kinds_q {
-        ($ty:ident) => {{
-            let mut rq = $ty::new();
-            with_nonempty!(rq, with_nodes, nodes);
-            with_nonempty!(rq, with_structure_kinds, parse_structure_kinds(params));
-            return Ok(rq.execute(&snapshot));
-        }};
-    }
-
-    macro_rules! snap_nodes_dispatch {
-        ($($($pat:literal)|+ => $ty:ident),+ $(,)?) => {
-            match q.as_str() {
-                $($($pat)|+ => return Ok(exec_nodes!($ty::new(), nodes, &snapshot)),)+
-                _ => {}
-            }
+        ($ty:ident) => {
+            return Ok(with_opts!(
+                $ty::new(),
+                nonempty with_nodes(nodes),
+                nonempty with_structure_kinds(parse_structure_kinds(params))
+            )
+            .execute(&snapshot))
         };
     }
 
     // Snapshot-only questions (no Dataplane convergence needed)
-    snap_nodes_dispatch! {
+    nodes_dispatch!(q, nodes, &snapshot, {
         "node_properties" => NodePropertiesQuestion,
         "bgp_peer_configuration" => BgpPeerConfigurationQuestion,
         "bgp_process_configuration" => BgpProcessConfigurationQuestion,
@@ -929,7 +955,7 @@ pub fn dispatch_question(
         "user_provided_layer1_edges" => UserProvidedLayer1EdgesQuestion,
         "vi_model" => ViModelQuestion,
         "layer3_edges" | "l3_edges" => Layer3EdgesQuestion,
-    }
+    });
     match q.as_str() {
         "resolve_node_specifier" => resolve_q!(ResolveNodeSpecifierQuestion, "nodes", ".*"),
         "resolve_interface_specifier" => {
@@ -956,14 +982,14 @@ pub fn dispatch_question(
             resolve_q!(ResolveIpsOfLocationSpecifierQuestion, "locations", "/.*/");
         }
         "interface_properties" | "interfaces" => {
-            let mut rq = InterfacePropertiesQuestion::new();
-            with_nonempty!(rq, with_nodes, nodes);
-            with_nonempty!(rq, with_interfaces, param_str_list(params, "interfaces"));
-            with_nonempty!(rq, with_vrfs, vrfs);
-            if param_bool(params, "only_active") == Some(true) {
-                rq = rq.with_only_active(true);
-            }
-            return Ok(rq.execute(&snapshot));
+            return Ok(with_opts!(
+                InterfacePropertiesQuestion::new(),
+                nonempty with_nodes(nodes),
+                nonempty with_interfaces(param_str_list(params, "interfaces")),
+                nonempty with_vrfs(vrfs),
+                some with_only_active(param_bool(params, "only_active").filter(|&b| b))
+            )
+            .execute(&snapshot));
         }
         "interface_mtu" => {
             let mtu_bytes: u32 = param_int(params, "mtu_bytes").unwrap_or(1500);
@@ -976,197 +1002,175 @@ pub fn dispatch_question(
             ));
         }
         "switched_vlan_properties" | "vlan_properties" => {
-            let mut rq = SwitchedVlanPropertiesQuestion::new();
-            with_nonempty!(rq, with_nodes, nodes);
-            with_nonempty!(rq, with_vlans, param_int_list::<u16>(params, "vlans"));
-            return Ok(rq.execute(&snapshot));
+            return Ok(with_opts!(
+                SwitchedVlanPropertiesQuestion::new(),
+                nonempty with_nodes(nodes),
+                nonempty with_vlans(param_int_list::<u16>(params, "vlans"))
+            )
+            .execute(&snapshot));
         }
         "evpn_l3_vni_properties" => {
-            let mut rq = EvpnL3VniPropertiesQuestion::new();
-            with_nonempty!(rq, with_nodes, nodes);
-            with_nonempty!(rq, with_vnis, vnis);
-            return Ok(rq.execute(&snapshot));
+            return Ok(with_opts!(
+                EvpnL3VniPropertiesQuestion::new(),
+                nonempty with_nodes(nodes),
+                nonempty with_vnis(vnis)
+            )
+            .execute(&snapshot));
         }
         "vrrp_properties" => {
-            let mut rq = VrrpPropertiesQuestion::new();
-            with_nonempty!(rq, with_nodes, nodes);
-            with_nonempty!(rq, with_interfaces, param_str_list(params, "interfaces"));
-            with_nonempty!(
-                rq,
-                with_virtual_addresses,
-                param_ip_list(params, "virtual_addresses")
-            );
-            with_some!(
-                rq,
-                with_exclude_shut_interfaces,
-                param_bool(params, "exclude_shut_interfaces")
-            );
-            return Ok(rq.execute(&snapshot));
+            return Ok(with_opts!(
+                VrrpPropertiesQuestion::new(),
+                nonempty with_nodes(nodes),
+                nonempty with_interfaces(param_str_list(params, "interfaces")),
+                nonempty with_virtual_addresses(param_ip_list(params, "virtual_addresses")),
+                some with_exclude_shut_interfaces(param_bool(params, "exclude_shut_interfaces"))
+            )
+            .execute(&snapshot));
         }
         "filter_line_reachability" | "shadowed_rules" => {
-            let mut rq = FilterLineReachabilityQuestion::new();
-            with_nonempty!(rq, with_nodes, nodes);
-            with_nonempty!(rq, with_filters, param_str_list(params, "filters"));
-            with_some!(
-                rq,
-                with_max_bdd_nodes,
-                param_int::<usize>(params, "max_bdd_nodes")
-            );
-            return rq.execute(&snapshot).map_err(bad_req);
+            return with_opts!(
+                FilterLineReachabilityQuestion::new(),
+                nonempty with_nodes(nodes),
+                nonempty with_filters(param_str_list(params, "filters")),
+                some with_max_bdd_nodes(param_int::<usize>(params, "max_bdd_nodes"))
+            )
+            .execute(&snapshot)
+            .map_err(bad_req);
         }
         "search_filters" => {
             let action = parse_acl_action(param_str(params, "action").unwrap_or("permit"));
-            let mut rq =
-                SearchFiltersQuestion::new(action).with_headers(parse_header_constraint(params));
-            with_nonempty!(rq, with_nodes, nodes);
-            with_nonempty!(rq, with_filters, param_str_list(params, "filters"));
-            with_some!(
-                rq,
-                with_max_bdd_nodes,
-                param_int::<usize>(params, "max_bdd_nodes")
-            );
-            return rq.execute(&snapshot).map_err(bad_req);
+            return with_opts!(
+                SearchFiltersQuestion::new(action).with_headers(parse_header_constraint(params)),
+                nonempty with_nodes(nodes),
+                nonempty with_filters(param_str_list(params, "filters")),
+                some with_max_bdd_nodes(param_int::<usize>(params, "max_bdd_nodes"))
+            )
+            .execute(&snapshot)
+            .map_err(bad_req);
         }
         "compare_filters" => {
-            let mut rq = CompareFiltersQuestion::new();
-            with_nonempty!(rq, with_nodes, nodes);
-            with_nonempty!(rq, with_filters, param_str_list(params, "filters"));
-            with_some!(
-                rq,
-                with_reference_filter,
-                param_str(params, "reference_filter")
-            );
-            return rq.execute_same_snapshot(&snapshot).map_err(bad_req);
+            return with_opts!(
+                CompareFiltersQuestion::new(),
+                nonempty with_nodes(nodes),
+                nonempty with_filters(param_str_list(params, "filters")),
+                some with_reference_filter(param_str(params, "reference_filter"))
+            )
+            .execute_same_snapshot(&snapshot)
+            .map_err(bad_req);
         }
         "find_matching_filter_lines" => {
-            let mut rq = FindMatchingFilterLinesQuestion::new()
-                .with_headers(parse_header_constraint(params));
-            with_nonempty!(rq, with_nodes, nodes);
-            with_nonempty!(rq, with_filters, param_str_list(params, "filters"));
-            return rq.execute(&snapshot).map_err(bad_req);
+            return with_opts!(
+                FindMatchingFilterLinesQuestion::new()
+                    .with_headers(parse_header_constraint(params)),
+                nonempty with_nodes(nodes),
+                nonempty with_filters(param_str_list(params, "filters"))
+            )
+            .execute(&snapshot)
+            .map_err(bad_req);
         }
         "test_filters" | "test_filters_checked" => {
-            let mut rq = TestFiltersQuestion::new(parse_flow_from_params(params)?);
-            with_nonempty!(rq, with_nodes, nodes);
-            with_nonempty!(rq, with_filters, param_str_list(params, "filters"));
-            return Ok(rq.execute(&snapshot));
+            return Ok(with_opts!(
+                TestFiltersQuestion::new(parse_flow_from_params(params)?),
+                nonempty with_nodes(nodes),
+                nonempty with_filters(param_str_list(params, "filters"))
+            )
+            .execute(&snapshot));
         }
         "search_route_policies" => {
             let input =
                 parse_bgp_route_constraints(params, "input_constraints").unwrap_or_default();
             let action = parse_route_policy_action(param_str(params, "action").unwrap_or("permit"));
-            let mut rq = SearchRoutePoliciesQuestion::new(input, action);
-            with_nonempty!(rq, with_nodes, nodes);
-            with_nonempty!(rq, with_policies, param_str_list(params, "policies"));
-            with_some!(
-                rq,
-                with_output_constraints,
-                parse_bgp_route_constraints(params, "output_constraints")
-            );
-            with_some!(
-                rq,
-                with_violated_output_constraints,
-                parse_bgp_route_constraints(params, "violated_output_constraints")
-            );
-            return Ok(rq.execute(&snapshot));
+            return Ok(with_opts!(
+                SearchRoutePoliciesQuestion::new(input, action),
+                nonempty with_nodes(nodes),
+                nonempty with_policies(param_str_list(params, "policies")),
+                some with_output_constraints(parse_bgp_route_constraints(params, "output_constraints")),
+                some with_violated_output_constraints(parse_bgp_route_constraints(params, "violated_output_constraints"))
+            )
+            .execute(&snapshot));
         }
         "compare_route_policies" => {
-            let mut rq = CompareRoutePoliciesQuestion::new(
-                param_str(params, "policy_a").unwrap_or(""),
-                param_str(params, "policy_b").unwrap_or(""),
-            );
-            with_nonempty!(rq, with_nodes, nodes);
-            with_some!(
-                rq,
-                with_input_constraints,
-                parse_bgp_route_constraints(params, "input_constraints")
-            );
-            return Ok(rq.execute(&snapshot));
+            return Ok(with_opts!(
+                CompareRoutePoliciesQuestion::new(
+                    param_str(params, "policy_a").unwrap_or(""),
+                    param_str(params, "policy_b").unwrap_or(""),
+                ),
+                nonempty with_nodes(nodes),
+                some with_input_constraints(parse_bgp_route_constraints(params, "input_constraints"))
+            )
+            .execute(&snapshot));
         }
         "compare_peer_group_policies" => {
             let dir = parse_route_policy_direction(param_str(params, "direction").unwrap_or("in"));
-            let mut rq = ComparePeerGroupPoliciesQuestion::new(
-                param_str(params, "peer_group_a").unwrap_or(""),
-                param_str(params, "peer_group_b").unwrap_or(""),
-                dir,
-            );
-            with_nonempty!(rq, with_nodes, nodes);
-            with_some!(
-                rq,
-                with_input_constraints,
-                parse_bgp_route_constraints(params, "input_constraints")
-            );
-            return Ok(rq.execute(&snapshot));
+            return Ok(with_opts!(
+                ComparePeerGroupPoliciesQuestion::new(
+                    param_str(params, "peer_group_a").unwrap_or(""),
+                    param_str(params, "peer_group_b").unwrap_or(""),
+                    dir,
+                ),
+                nonempty with_nodes(nodes),
+                some with_input_constraints(parse_bgp_route_constraints(params, "input_constraints"))
+            )
+            .execute(&snapshot));
         }
         "test_route_policies" => {
             let dir = parse_route_policy_direction(param_str(params, "direction").unwrap_or("in"));
-            let mut rq = TestRoutePoliciesQuestion::new(parse_route_policy_context(params))
-                .with_direction(dir);
-            with_nonempty!(rq, with_nodes, nodes);
-            with_nonempty!(rq, with_policies, param_str_list(params, "policies"));
-            return Ok(rq.execute(&snapshot));
+            return Ok(with_opts!(
+                TestRoutePoliciesQuestion::new(parse_route_policy_context(params))
+                    .with_direction(dir),
+                nonempty with_nodes(nodes),
+                nonempty with_policies(param_str_list(params, "policies"))
+            )
+            .execute(&snapshot));
         }
         "transfer_bdd_validation" => {
-            let mut rq = TransferBddValidationQuestion::new();
-            with_nonempty!(rq, with_nodes, nodes);
-            with_nonempty!(rq, with_policies, param_str_list(params, "policies"));
-            with_some!(
-                rq,
-                with_retain_all_paths,
-                param_bool(params, "retain_all_paths")
-            );
-            with_some!(rq, with_seed, params.get("seed").and_then(Value::as_u64));
-            return Ok(rq.execute(&snapshot));
+            return Ok(with_opts!(
+                TransferBddValidationQuestion::new(),
+                nonempty with_nodes(nodes),
+                nonempty with_policies(param_str_list(params, "policies")),
+                some with_retain_all_paths(param_bool(params, "retain_all_paths")),
+                some with_seed(params.get("seed").and_then(Value::as_u64))
+            )
+            .execute(&snapshot));
         }
         "zone_policies" => {
-            let mut rq = ZonePoliciesQuestion::new();
-            with_some!(
-                rq,
-                with_node,
-                param_str(params, "node").or_else(|| nodes.first().map(String::as_str))
-            );
-            with_some!(rq, with_src_zone, param_str(params, "src_zone"));
-            with_some!(rq, with_dst_zone, param_str(params, "dst_zone"));
-            with_some!(
-                rq,
-                with_action,
-                param_str(params, "action").map(parse_acl_action)
-            );
-            return Ok(rq.execute(&snapshot));
+            return Ok(with_opts!(
+                ZonePoliciesQuestion::new(),
+                some with_node(param_str(params, "node").or_else(|| nodes.first().map(String::as_str))),
+                some with_src_zone(param_str(params, "src_zone")),
+                some with_dst_zone(param_str(params, "dst_zone")),
+                some with_action(param_str(params, "action").map(parse_acl_action))
+            )
+            .execute(&snapshot));
         }
         "control_plane_security" => {
-            let mut rq = ControlPlaneSecurityQuestion::new();
-            with_nonempty!(rq, with_nodes, nodes);
-            with_some!(
-                rq,
-                with_require_max_prefix_on_ibgp,
-                param_bool(params, "require_max_prefix_on_ibgp")
-            );
-            with_some!(
-                rq,
-                with_require_auth_on_ibgp,
-                param_bool(params, "require_auth_on_ibgp")
-            );
-            with_some!(rq, with_check_copp, param_bool(params, "check_copp"));
-            return Ok(rq.execute_table(&snapshot));
+            return Ok(with_opts!(
+                ControlPlaneSecurityQuestion::new(),
+                nonempty with_nodes(nodes),
+                some with_require_max_prefix_on_ibgp(param_bool(params, "require_max_prefix_on_ibgp")),
+                some with_require_auth_on_ibgp(param_bool(params, "require_auth_on_ibgp")),
+                some with_check_copp(param_bool(params, "check_copp"))
+            )
+            .execute_table(&snapshot));
         }
         "site_symmetry" => {
-            let mut rq = SiteSymmetryQuestion::new();
-            with_nonempty!(rq, with_nodes, nodes);
-            if let Some(map_obj) = params.get("site_map").and_then(Value::as_object) {
-                let map: BTreeMap<String, String> = map_obj
-                    .iter()
-                    .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string())))
-                    .collect();
-                rq = rq.with_site_map(map);
-            }
-            with_some!(rq, with_site_delimiter, param_str(params, "site_delimiter"));
-            with_some!(
-                rq,
-                with_snowflake_max_size,
-                param_int::<usize>(params, "snowflake_max_size")
-            );
-            return Ok(rq.execute(&snapshot).to_answer_table());
+            let site_map = params
+                .get("site_map")
+                .and_then(Value::as_object)
+                .map(|obj| {
+                    obj.iter()
+                        .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string())))
+                        .collect::<BTreeMap<_, _>>()
+                });
+            return Ok(with_opts!(
+                SiteSymmetryQuestion::new(),
+                nonempty with_nodes(nodes),
+                some with_site_map(site_map),
+                some with_site_delimiter(param_str(params, "site_delimiter")),
+                some with_snowflake_max_size(param_int::<usize>(params, "snowflake_max_size"))
+            )
+            .execute(&snapshot)
+            .to_answer_table());
         }
         "unused_structures" => struct_kinds_q!(UnusedStructuresQuestion),
         "undefined_references" => struct_kinds_q!(UndefinedReferencesQuestion),
@@ -1180,12 +1184,14 @@ pub fn dispatch_question(
                 .execute(&snapshot));
         }
         "outliers" => {
-            let mut rq = OutliersQuestion::new();
-            with_nonempty!(rq, with_nodes, nodes);
-            with_nonempty!(rq, with_properties, param_str_list(params, "properties"));
-            with_nonempty!(rq, with_structure_types, structure_types);
-            with_some!(rq, with_hypothesis, param_str(params, "hypothesis"));
-            return Ok(rq.execute(&snapshot));
+            return Ok(with_opts!(
+                OutliersQuestion::new(),
+                nonempty with_nodes(nodes),
+                nonempty with_properties(param_str_list(params, "properties")),
+                nonempty with_structure_types(structure_types),
+                some with_hypothesis(param_str(params, "hypothesis"))
+            )
+            .execute(&snapshot));
         }
         "management_posture" => {
             return Ok(ManagementPostureQuestion {
@@ -1197,21 +1203,23 @@ pub fn dispatch_question(
         "telemetry_and_flow" => return Ok(TelemetryAndFlowQuestion { nodes }.evaluate(&snapshot)),
         "vendor_extensions" => return Ok(VendorExtensionsQuestion { nodes }.evaluate(&snapshot)),
         "snmp_community_clients" => {
-            let mut rq = SnmpCommunityClientsQuestion::new();
-            with_nonempty!(rq, with_nodes, nodes);
-            with_nonempty!(rq, with_communities, param_str_list(params, "communities"));
-            return Ok(rq.execute(&snapshot));
+            return Ok(with_opts!(
+                SnmpCommunityClientsQuestion::new(),
+                nonempty with_nodes(nodes),
+                nonempty with_communities(param_str_list(params, "communities"))
+            )
+            .execute(&snapshot));
         }
         "modeling_coverage" => {
             let summary = snapshot.modeling_coverage();
-            let columns = vec![
-                AnswerColumn::new("device", AnswerColumnType::String),
-                AnswerColumn::new("platform", AnswerColumnType::String),
-                AnswerColumn::new("total_lines", AnswerColumnType::Integer),
-                AnswerColumn::new("residual_lines", AnswerColumnType::Integer),
-                AnswerColumn::new("modeled_lines", AnswerColumnType::Integer),
-                AnswerColumn::new("coverage_pct", AnswerColumnType::String),
-            ];
+            let columns = answer_cols(&[
+                ("device", AnswerColumnType::String),
+                ("platform", AnswerColumnType::String),
+                ("total_lines", AnswerColumnType::Integer),
+                ("residual_lines", AnswerColumnType::Integer),
+                ("modeled_lines", AnswerColumnType::Integer),
+                ("coverage_pct", AnswerColumnType::String),
+            ]);
             let rows = summary
                 .devices
                 .iter()
@@ -1236,74 +1244,32 @@ pub fn dispatch_question(
     } else {
         dataset.dataplane()?
     };
-    macro_rules! dp_with_vips {
-        ($ty:ident) => {{
-            let mut rq = $ty::new();
-            with_nonempty!(rq, with_nodes, nodes);
-            with_nonempty!(rq, with_vips, vips);
-            rq.execute(&dataplane)
-        }};
-    }
-    macro_rules! dp_with_vnis {
-        ($ty:ident) => {{
-            let mut rq = $ty::new();
-            with_nonempty!(rq, with_nodes, nodes);
-            with_nonempty!(rq, with_vnis, vnis);
-            rq.execute(&dataplane)
-        }};
-    }
-    macro_rules! dp_with_status {
-        ($ty:ident) => {{
-            let mut rq = $ty::new();
-            with_nonempty!(rq, with_nodes, nodes);
-            with_nonempty!(rq, with_status, param_str_list(params, "status"));
-            rq.execute(&dataplane)
-        }};
-    }
-    macro_rules! dp_with_remote {
-        ($ty:ident) => {{
-            let mut rq = $ty::new();
-            with_nonempty!(rq, with_nodes, nodes);
-            with_nonempty!(
-                rq,
-                with_remote_nodes,
-                expand_node_patterns(&snapshot, &param_str_list(params, "remote_nodes"))
-            );
-            rq.execute(&dataplane)
-        }};
+    macro_rules! dp_nodes_and {
+        ($ty:ident, $method:ident, $val:expr) => {
+            with_opts!($ty::new(), nonempty with_nodes(nodes), nonempty $method($val))
+                .execute(&dataplane)
+        };
     }
     macro_rules! dp_multipath {
         ($ty:ident) => {{
-            let mut rq = $ty::new();
-            if params.get("start_node").is_some() {
-                rq = rq.with_start_location(parse_start_location(params, first_node)?);
-            }
+            let start = params
+                .get("start_node")
+                .map(|_| parse_start_location(params, first_node))
+                .transpose()?;
             let targets = expand_node_patterns(&snapshot, &param_str_list(params, "target_nodes"));
-            with_nonempty!(
-                rq,
-                with_target_nodes,
-                if targets.is_empty() { nodes } else { targets }
-            );
-            with_some!(rq, with_max_hops, param_int::<usize>(params, "max_hops"));
-            with_some!(
-                rq,
-                with_max_bdd_nodes,
-                param_int::<usize>(params, "max_bdd_nodes")
-            );
-            rq.execute(&dataplane).map_err(bad_req)?
+            with_opts!(
+                $ty::new(),
+                nonempty with_target_nodes(if targets.is_empty() { nodes } else { targets }),
+                some with_start_location(start),
+                some with_max_hops(param_int::<usize>(params, "max_hops")),
+                some with_max_bdd_nodes(param_int::<usize>(params, "max_bdd_nodes"))
+            )
+            .execute(&dataplane)
+            .map_err(bad_req)?
         }};
     }
 
-    macro_rules! dp_nodes_dispatch {
-        ($($($pat:literal)|+ => $ty:ident),+ $(,)?) => {
-            match q.as_str() {
-                $($($pat)|+ => return Ok(exec_nodes!($ty::new(), nodes, &dataplane)),)+
-                _ => {}
-            }
-        };
-    }
-
-    dp_nodes_dispatch! {
+    nodes_dispatch!(q, nodes, &dataplane, {
         "bgp_session_compatibility" | "bgp_sessions" => BgpSessionCompatibilityQuestion,
         "ospf_session_compatibility" | "ospf_session_status" | "ospf_sessions" => OspfSessionCompatibilityQuestion,
         "isis_session_compatibility" | "isis_sessions" => IsisSessionCompatibilityQuestion,
@@ -1325,69 +1291,66 @@ pub fn dispatch_question(
         "vrrp_hsrp_properties" | "vrrp_hsrp" => VrrpHsrpPropertiesQuestion,
         "ipsec_edges" => IpsecEdgesQuestion,
         "nfv_chains" => NfvChainsQuestion,
-    }
+    });
 
     let table = match q.as_str() {
         "routes" => {
-            let mut rq = RoutesQuestion::new();
-            with_nonempty!(rq, with_nodes, nodes);
-            with_nonempty!(rq, with_vrfs, vrfs);
             let protos: Vec<RouteProtocol> = param_str_list(params, "protocols")
                 .iter()
                 .map(|s| parse_route_protocol(s))
                 .collect();
-            with_nonempty!(rq, with_protocols, protos);
-            if let Some(pfx) = param_str(params, "prefix") {
-                let parsed = pfx
-                    .parse()
-                    .map_err(|e| ServerError::BadRequest(format!("invalid prefix '{pfx}': {e}")))?;
-                rq = rq.with_prefix(parsed);
-            }
-            with_some!(rq, with_limit, param_int::<usize>(params, "limit"));
-            rq.execute(&dataplane)
+            let prefix = param_str(params, "prefix")
+                .map(|pfx| {
+                    pfx.parse()
+                        .map_err(|e| ServerError::BadRequest(format!("invalid prefix '{pfx}': {e}")))
+                })
+                .transpose()?;
+            with_opts!(
+                RoutesQuestion::new(),
+                nonempty with_nodes(nodes),
+                nonempty with_vrfs(vrfs),
+                nonempty with_protocols(protos),
+                some with_prefix(prefix),
+                some with_limit(param_int::<usize>(params, "limit"))
+            )
+            .execute(&dataplane)
         }
-        "lpm_routes" => {
-            let ip: IpAddr = param_str(params, "ip")
-                .unwrap_or("0.0.0.0")
-                .parse()
-                .map_err(|e| ServerError::BadRequest(format!("invalid ip: {e}")))?;
-            let mut rq = LpmRoutesQuestion::new(ip);
-            with_nonempty!(rq, with_nodes, nodes);
-            with_nonempty!(rq, with_vrfs, vrfs);
-            rq.execute(&dataplane)
-        }
-        "prefix_tracer" => {
-            let prefix: IpPrefix = param_str(params, "prefix")
-                .unwrap_or("0.0.0.0/0")
-                .parse()
-                .map_err(|e| ServerError::BadRequest(format!("invalid prefix: {e}")))?;
-            let mut rq = PrefixTracerQuestion::new(prefix);
-            with_nonempty!(rq, with_nodes, nodes);
-            with_nonempty!(rq, with_vrfs, vrfs);
-            rq.execute(&dataplane)
-        }
+        "lpm_routes" => with_opts!(
+            LpmRoutesQuestion::new(parse_param_or(params, "ip", "0.0.0.0", "ip")?),
+            nonempty with_nodes(nodes),
+            nonempty with_vrfs(vrfs)
+        )
+        .execute(&dataplane),
+        "prefix_tracer" => with_opts!(
+            PrefixTracerQuestion::new(parse_param_or(params, "prefix", "0.0.0.0/0", "prefix")?),
+            nonempty with_nodes(nodes),
+            nonempty with_vrfs(vrfs)
+        )
+        .execute(&dataplane),
         "bgp_rib" => {
-            let mut rq = BgpRibQuestion::new();
-            with_nonempty!(rq, with_nodes, rib_nodes_param(&snapshot, nodes, params));
             let mut rib_vrfs = vrfs;
             if rib_vrfs.is_empty()
                 && let Some(v) = param_str(params, "vrf")
             {
                 rib_vrfs.push(v.to_string());
             }
-            with_nonempty!(rq, with_vrfs, rib_vrfs);
-            rq.execute(&dataplane)
+            with_opts!(
+                BgpRibQuestion::new(),
+                nonempty with_nodes(rib_nodes_param(&snapshot, nodes, params)),
+                nonempty with_vrfs(rib_vrfs)
+            )
+            .execute(&dataplane)
         }
-        "evpn_rib" => {
-            let mut rq = EvpnRibQuestion::new();
-            with_nonempty!(rq, with_nodes, rib_nodes_param(&snapshot, nodes, params));
-            with_nonempty!(rq, with_vnis, vnis);
-            with_nonempty!(rq, with_route_types, param_str_list(params, "route_types"));
-            rq.execute(&dataplane)
-        }
-        "bgp_session_status" => dp_with_status!(BgpSessionStatusQuestion),
-        "bgp_edges" => dp_with_remote!(BgpEdgesQuestion),
-        "ospf_edges" => dp_with_remote!(OspfEdgesQuestion),
+        "evpn_rib" => with_opts!(
+            EvpnRibQuestion::new(),
+            nonempty with_nodes(rib_nodes_param(&snapshot, nodes, params)),
+            nonempty with_vnis(vnis),
+            nonempty with_route_types(param_str_list(params, "route_types"))
+        )
+        .execute(&dataplane),
+        "bgp_session_status" => dp_nodes_and!(BgpSessionStatusQuestion, with_status, param_str_list(params, "status")),
+        "bgp_edges" => dp_nodes_and!(BgpEdgesQuestion, with_remote_nodes, expand_node_patterns(&snapshot, &param_str_list(params, "remote_nodes"))),
+        "ospf_edges" => dp_nodes_and!(OspfEdgesQuestion, with_remote_nodes, expand_node_patterns(&snapshot, &param_str_list(params, "remote_nodes"))),
         "detect_loops" | "loops" => DetectLoopsQuestion::new()
             .execute(&dataplane)
             .map_err(bad_req)?,
@@ -1400,24 +1363,19 @@ pub fn dispatch_question(
             let start_node = param_str(params, "start_node")
                 .or(first_node)
                 .unwrap_or_default();
-            let source: IpAddr = param_str(params, "source")
-                .unwrap_or("0.0.0.0")
-                .parse()
-                .map_err(|e| ServerError::BadRequest(format!("invalid source IP: {e}")))?;
-            let group: IpAddr = param_str(params, "group")
-                .unwrap_or("239.0.0.1")
-                .parse()
-                .map_err(|e| ServerError::BadRequest(format!("invalid group IP: {e}")))?;
-            let mut rq = MulticastTreeQuestion::new(start_node, source, group);
-            with_some!(rq, with_vrf, param_str(params, "vrf"));
-            if let Some(phase_s) = param_str(params, "phase") {
-                rq = rq.with_phase(match phase_s {
-                    "rpt" | "shared" => MulticastPhase::SharedTree,
-                    "both" => MulticastPhase::Both,
-                    _ => MulticastPhase::ShortestPathTree,
-                });
-            }
-            rq.execute(&dataplane)
+            let source: IpAddr = parse_param_or(params, "source", "0.0.0.0", "source IP")?;
+            let group: IpAddr = parse_param_or(params, "group", "239.0.0.1", "group IP")?;
+            let phase = param_str(params, "phase").map(|phase_s| match phase_s {
+                "rpt" | "shared" => MulticastPhase::SharedTree,
+                "both" => MulticastPhase::Both,
+                _ => MulticastPhase::ShortestPathTree,
+            });
+            with_opts!(
+                MulticastTreeQuestion::new(start_node, source, group),
+                some with_vrf(param_str(params, "vrf")),
+                some with_phase(phase)
+            )
+            .execute(&dataplane)
         }
         "layer1_edges" | "layer2_edges" | "layer2_summary_edges" => {
             let edge_type = if q == "layer1_edges" {
@@ -1425,40 +1383,35 @@ pub fn dispatch_question(
             } else {
                 EdgeType::Layer2
             };
-            let mut rq = EdgesQuestion::new(edge_type);
-            if q == "layer2_summary_edges"
-                || (q == "layer2_edges" && param_bool(params, "summary") == Some(true))
-            {
-                rq = rq.with_summary(true);
-            }
-            with_nonempty!(rq, with_nodes, nodes);
-            with_some!(rq, with_limit, param_int::<usize>(params, "limit"));
-            rq.execute_dataplane(&dataplane)
+            let summary = q == "layer2_summary_edges"
+                || (q == "layer2_edges" && param_bool(params, "summary") == Some(true));
+            with_opts!(
+                EdgesQuestion::new(edge_type),
+                nonempty with_nodes(nodes),
+                some with_summary(summary.then_some(true)),
+                some with_limit(param_int::<usize>(params, "limit"))
+            )
+            .execute_dataplane(&dataplane)
         }
-        "stp_topology" | "stp" => {
-            let mut rq = StpTopologyQuestion::new();
-            with_nonempty!(rq, with_nodes, nodes);
-            with_nonempty!(rq, with_vlans, param_int_list::<u16>(params, "vlans"));
-            rq.execute_on_dataplane(&dataplane)
-        }
-        "ip_owners" => {
-            let mut rq = IpOwnersQuestion::new();
-            with_nonempty!(rq, with_nodes, nodes);
-            with_nonempty!(rq, with_vrfs, vrfs);
-            rq.execute(&dataplane)
-        }
-        "unique_ip_assignments" => {
-            let mut rq = UniqueIpAssignmentsQuestion::new();
-            with_nonempty!(rq, with_vrfs, vrfs);
-            with_nonempty!(rq, with_ips, param_ip_list(params, "ips"));
-            rq.execute(&dataplane)
-        }
-        "ipsec_session_status" => dp_with_status!(IpsecSessionStatusQuestion),
-        "virtual_servers" => dp_with_vips!(VirtualServersQuestion),
-        "f5_bigip_vip_configuration" => dp_with_vips!(F5BigipVipConfigurationQuestion),
-        "a10_virtual_server_configuration" => dp_with_vips!(A10VirtualServerConfigurationQuestion),
-        "vxlan_edges" => dp_with_vnis!(VxlanEdgesQuestion),
-        "vxlan_vni_properties" => dp_with_vnis!(VxlanVniPropertiesQuestion),
+        "stp_topology" | "stp" => with_opts!(
+            StpTopologyQuestion::new(),
+            nonempty with_nodes(nodes),
+            nonempty with_vlans(param_int_list::<u16>(params, "vlans"))
+        )
+        .execute_on_dataplane(&dataplane),
+        "ip_owners" => dp_nodes_and!(IpOwnersQuestion, with_vrfs, vrfs),
+        "unique_ip_assignments" => with_opts!(
+            UniqueIpAssignmentsQuestion::new(),
+            nonempty with_vrfs(vrfs),
+            nonempty with_ips(param_ip_list(params, "ips"))
+        )
+        .execute(&dataplane),
+        "ipsec_session_status" => dp_nodes_and!(IpsecSessionStatusQuestion, with_status, param_str_list(params, "status")),
+        "virtual_servers" => dp_nodes_and!(VirtualServersQuestion, with_vips, vips),
+        "f5_bigip_vip_configuration" => dp_nodes_and!(F5BigipVipConfigurationQuestion, with_vips, vips),
+        "a10_virtual_server_configuration" => dp_nodes_and!(A10VirtualServerConfigurationQuestion, with_vips, vips),
+        "vxlan_edges" => dp_nodes_and!(VxlanEdgesQuestion, with_vnis, vnis),
+        "vxlan_vni_properties" => dp_nodes_and!(VxlanVniPropertiesQuestion, with_vnis, vnis),
         "vxlan_underlay_reachability" => {
             let res = param_int::<u32>(params, "inner_mtu").map_or_else(
                 || verify_vxlan_underlay_reachability(&dataplane),
@@ -1466,15 +1419,15 @@ pub fn dispatch_question(
                     verify_vxlan_underlay_reachability_with_inner_mtu(&dataplane, inner_mtu)
                 },
             );
-            let columns = vec![
-                AnswerColumn::new("src_node", AnswerColumnType::String),
-                AnswerColumn::new("dst_node", AnswerColumnType::String),
-                AnswerColumn::new("src_vtep", AnswerColumnType::String),
-                AnswerColumn::new("dst_vtep", AnswerColumnType::String),
-                AnswerColumn::new("reachable", AnswerColumnType::Boolean),
-                AnswerColumn::new("mtu_ok", AnswerColumnType::Boolean),
-                AnswerColumn::new("encap_overhead_bytes", AnswerColumnType::Integer),
-            ];
+            let columns = answer_cols(&[
+                ("src_node", AnswerColumnType::String),
+                ("dst_node", AnswerColumnType::String),
+                ("src_vtep", AnswerColumnType::String),
+                ("dst_vtep", AnswerColumnType::String),
+                ("reachable", AnswerColumnType::Boolean),
+                ("mtu_ok", AnswerColumnType::Boolean),
+                ("encap_overhead_bytes", AnswerColumnType::Integer),
+            ]);
             let rows = res
                 .pairs
                 .iter()
@@ -1491,27 +1444,21 @@ pub fn dispatch_question(
                 .collect();
             AnswerTable::new("vxlan_underlay_reachability", columns).with_rows(rows)
         }
-        "sdwan_paths" => {
-            let mut rq = SdWanPathsQuestion::new();
-            with_nonempty!(
-                rq,
-                with_src_nodes,
-                expand_node_patterns(&snapshot, &param_str_list(params, "src_nodes"))
-            );
-            with_nonempty!(
-                rq,
-                with_dst_nodes,
-                expand_node_patterns(&snapshot, &param_str_list(params, "dst_nodes"))
-            );
-            rq.execute(&dataplane, &SlaEvaluator::default())
-        }
+        "sdwan_paths" => with_opts!(
+            SdWanPathsQuestion::new(),
+            nonempty with_src_nodes(expand_node_patterns(&snapshot, &param_str_list(params, "src_nodes"))),
+            nonempty with_dst_nodes(expand_node_patterns(&snapshot, &param_str_list(params, "dst_nodes")))
+        )
+        .execute(&dataplane, &SlaEvaluator::default()),
         "linux_tc_qos" => {
             let node = param_str(params, "node").or(first_node).unwrap_or("");
             let iface = param_str(params, "interface").unwrap_or("eth0");
-            let mut rq = LinuxTcQosQuestion::new(node, iface, parse_flow_from_params(params)?);
-            with_some!(rq, with_dscp, param_int::<u8>(params, "dscp"));
-            with_some!(rq, with_fwmark, param_int::<u32>(params, "fwmark"));
-            rq.execute(&dataplane)
+            with_opts!(
+                LinuxTcQosQuestion::new(node, iface, parse_flow_from_params(params)?),
+                some with_dscp(param_int::<u8>(params, "dscp")),
+                some with_fwmark(param_int::<u32>(params, "fwmark"))
+            )
+            .execute(&dataplane)
         }
         "reachability" | "reachability_epistemic" => {
             return execute_reachability_with_globbing(
@@ -1540,50 +1487,48 @@ pub fn dispatch_question(
             .with_headers(parse_header_constraint(params))
             .execute(&dataplane)
             .map_err(bad_req)?,
-        "traceroute" | "traceroute_question" => {
-            let mut rq = TracerouteQuestion::new(
+        "traceroute" | "traceroute_question" => with_opts!(
+            TracerouteQuestion::new(
                 parse_start_location(params, first_node)?,
                 parse_flow_from_params(params)?,
-            );
-            if param_bool(params, "ignore_filters") == Some(true) {
-                rq = rq.with_ignore_filters(true);
-            }
-            with_some!(rq, with_max_hops, param_int::<usize>(params, "max_hops"));
-            rq.execute(&dataplane)
-        }
-        "bidirectional_traceroute" => {
-            let mut rq = BidirectionalTracerouteQuestion::new(
+            ),
+            some with_ignore_filters(param_bool(params, "ignore_filters").filter(|&b| b)),
+            some with_max_hops(param_int::<usize>(params, "max_hops"))
+        )
+        .execute(&dataplane),
+        "bidirectional_traceroute" => with_opts!(
+            BidirectionalTracerouteQuestion::new(
                 parse_start_location(params, first_node)?,
                 parse_flow_from_params(params)?,
-            );
-            with_some!(rq, with_max_hops, param_int::<usize>(params, "max_hops"));
-            rq.execute(&dataplane)
-        }
-        "policy_path" => {
-            let mut rq = PolicyPathQuestion::new(
+            ),
+            some with_max_hops(param_int::<usize>(params, "max_hops"))
+        )
+        .execute(&dataplane),
+        "policy_path" => with_opts!(
+            PolicyPathQuestion::new(
                 parse_start_location(params, first_node)?,
                 parse_flow_from_params(params)?,
             )
             .with_bidirectional(param_bool(params, "bidirectional").unwrap_or(true))
-            .with_ignore_filters(param_bool(params, "ignore_filters").unwrap_or(false));
-            with_some!(rq, with_max_hops, param_int::<usize>(params, "max_hops"));
-            rq.execute(&dataplane).to_answer_table()
-        }
+            .with_ignore_filters(param_bool(params, "ignore_filters").unwrap_or(false)),
+            some with_max_hops(param_int::<usize>(params, "max_hops"))
+        )
+        .execute(&dataplane)
+        .to_answer_table(),
         "resiliency_issues" | "resiliency_scanner" => {
-            let mut rq = ResiliencyScannerQuestion::new();
-            with_nonempty!(rq, with_nodes, nodes.clone());
-            with_some!(
-                rq,
-                with_min_bandwidth_bps,
-                params.get("min_bandwidth_bps").and_then(Value::as_u64)
+            let mut rq = with_opts!(
+                ResiliencyScannerQuestion::new(),
+                nonempty with_nodes(nodes.clone()),
+                some with_min_bandwidth_bps(params.get("min_bandwidth_bps").and_then(Value::as_u64))
             );
             if let (Some(det), Some(rec)) = (
                 params.get("max_detection_ms").and_then(Value::as_u64),
                 params.get("max_recovery_ms").and_then(Value::as_u64),
             ) {
-                let mut slo = RecoverySloPolicy::new("scenario_slo", det, rec);
-                with_nonempty!(slo, with_nodes, nodes);
-                rq = rq.with_recovery_policy(slo);
+                rq = rq.with_recovery_policy(with_opts!(
+                    RecoverySloPolicy::new("scenario_slo", det, rec),
+                    nonempty with_nodes(nodes)
+                ));
             }
             if let Some(probes) = params.get("probe_flows").and_then(Value::as_array) {
                 for pv in probes {
@@ -1604,10 +1549,7 @@ pub fn dispatch_question(
             let scenario = match param_str(params, "scenario").unwrap_or("rfc1918") {
                 "default" | "default_route_leak" => RouteLeakScenario::DefaultRouteLeak,
                 "hijack" | "more_specific_hijack" => RouteLeakScenario::MoreSpecificHijack {
-                    prefix: param_str(params, "prefix")
-                        .unwrap_or("10.1.0.0/24")
-                        .parse()
-                        .map_err(|e| ServerError::BadRequest(format!("invalid prefix: {e}")))?,
+                    prefix: parse_param_or(params, "prefix", "10.1.0.0/24", "prefix")?,
                 },
                 "custom" | "custom_prefixes" => RouteLeakScenario::CustomPrefixes {
                     prefixes: param_str_list(params, "prefixes")
@@ -1624,40 +1566,31 @@ pub fn dispatch_question(
                     None => RouteLeakScenario::rfc1918_default(),
                 },
             };
-            let mut rq = RouteLeakSimulationQuestion::new(target, scenario);
-            with_some!(rq, with_vrf, param_str(params, "vrf"));
-            with_some!(rq, with_origin_as, param_int::<u32>(params, "origin_as"));
-            with_some!(
-                rq,
-                with_peer_ip,
-                param_str(params, "peer_ip").and_then(|s| s.parse().ok())
-            );
-            with_some!(
-                rq,
-                with_next_hop_ip,
-                param_str(params, "next_hop_ip").and_then(|s| s.parse().ok())
-            );
-            let comms = param_str_list(params, "communities");
-            if !comms.is_empty() {
-                rq = rq.with_communities(comms.into_iter().collect());
-            }
-            let q_nodes = param_str_list(params, "quarantine_nodes");
-            if !q_nodes.is_empty() {
-                rq = rq.with_quarantine_nodes(q_nodes.into_iter().collect());
-            }
-            rq.execute_table(&dataplane)
+            let comms: BTreeSet<_> = param_str_list(params, "communities").into_iter().collect();
+            let q_nodes: BTreeSet<_> = param_str_list(params, "quarantine_nodes")
+                .into_iter()
+                .collect();
+            with_opts!(
+                RouteLeakSimulationQuestion::new(target, scenario),
+                nonempty with_communities(comms),
+                nonempty with_quarantine_nodes(q_nodes),
+                some with_vrf(param_str(params, "vrf")),
+                some with_origin_as(param_int::<u32>(params, "origin_as")),
+                some with_peer_ip(param_str(params, "peer_ip").and_then(|s| s.parse().ok())),
+                some with_next_hop_ip(param_str(params, "next_hop_ip").and_then(|s| s.parse().ok()))
+            )
+            .execute_table(&dataplane)
         }
         "filter_table" => {
             let source_q = param_str(params, "source_question").unwrap_or("node_properties");
             let source_table = dispatch_question(dataset, source_q, req_nodes, &Value::Null)?;
-            let mut rq = FilterTableQuestion::new();
-            with_nonempty!(rq, with_columns, param_str_list(params, "columns"));
-            with_some!(
-                rq,
-                with_filter,
-                param_str_or(params, "filter", "filter_expr")
-            );
-            rq.execute(&source_table).map_err(bad_req)?
+            with_opts!(
+                FilterTableQuestion::new(),
+                nonempty with_columns(param_str_list(params, "columns")),
+                some with_filter(param_str_or(params, "filter", "filter_expr"))
+            )
+            .execute(&source_table)
+            .map_err(bad_req)?
         }
         "assertions" | "audit_suite" => {
             let suite = if params.is_object() && params.get("assertions").is_some() {
@@ -1667,11 +1600,11 @@ pub fn dispatch_question(
                 default_audit_suite()
             };
             let report = suite.evaluate(&snapshot, &dataplane);
-            let columns = vec![
-                AnswerColumn::new("name", AnswerColumnType::String),
-                AnswerColumn::new("passed", AnswerColumnType::Boolean),
-                AnswerColumn::new("summary", AnswerColumnType::String),
-            ];
+            let columns = answer_cols(&[
+                ("name", AnswerColumnType::String),
+                ("passed", AnswerColumnType::Boolean),
+                ("summary", AnswerColumnType::String),
+            ]);
             let rows = report
                 .findings
                 .into_iter()

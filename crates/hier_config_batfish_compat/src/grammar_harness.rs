@@ -415,34 +415,25 @@ pub fn classify_corpus_file(rel_path: &Path) -> CorpusFileKind {
         .filter_map(|c| c.as_os_str().to_str())
         .collect();
     if components.contains(&"configs") {
-        return CorpusFileKind::DeviceConfig;
+        CorpusFileKind::DeviceConfig
+    } else if components.contains(&"iptables") || crate::has_ext(rel_path, "iptables") {
+        CorpusFileKind::Iptables
+    } else if crate::has_ext(rel_path, "json") {
+        if components.contains(&"hosts") {
+            CorpusFileKind::HostJson
+        } else {
+            CorpusFileKind::StructuredJson
+        }
+    } else {
+        CorpusFileKind::Other
     }
-    if components.contains(&"iptables")
-        || rel_path.extension().and_then(|e| e.to_str()) == Some("iptables")
-    {
-        return CorpusFileKind::Iptables;
-    }
-    if components.contains(&"hosts")
-        && rel_path.extension().and_then(|e| e.to_str()) == Some("json")
-    {
-        return CorpusFileKind::HostJson;
-    }
-    if rel_path.extension().and_then(|e| e.to_str()) == Some("json") {
-        return CorpusFileKind::StructuredJson;
-    }
-    CorpusFileKind::Other
 }
 
 fn collect_files_sorted(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), GrammarHarnessError> {
-    let io_err = |err: std::io::Error| GrammarHarnessError::Io {
+    let children = crate::sorted_dir_entries(dir).map_err(|err| GrammarHarnessError::Io {
         path: dir.to_path_buf(),
         message: err.to_string(),
-    };
-    let mut children = Vec::new();
-    for entry in fs::read_dir(dir).map_err(io_err)? {
-        children.push(entry.map_err(io_err)?.path());
-    }
-    children.sort();
+    })?;
     for path in children {
         if path.is_dir() {
             collect_files_sorted(&path, out)?;

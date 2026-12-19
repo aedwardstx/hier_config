@@ -252,24 +252,7 @@ impl LoadedDataset {
                 .filter(|s| !s.is_empty())
             {
                 if token.contains('*') || token.contains('?') {
-                    let mut found_exact = false;
-                    for name in &known {
-                        if crate::questions::glob_matches(token, name) {
-                            matched.insert(name.clone());
-                            found_exact = true;
-                        }
-                    }
-                    if !found_exact {
-                        let lower_tok = token.to_ascii_lowercase();
-                        for name in &known {
-                            if crate::questions::glob_matches(
-                                &lower_tok,
-                                &name.to_ascii_lowercase(),
-                            ) {
-                                matched.insert(name.clone());
-                            }
-                        }
-                    }
+                    crate::questions::match_glob_against(&known, token, &mut matched);
                 } else if known.iter().any(|n| n == token) {
                     matched.insert(token.to_string());
                 } else {
@@ -337,39 +320,27 @@ impl LoadedDataset {
     /// Returns lightweight [`LazyDeviceSummary`] records for all devices without hydrating configs.
     #[must_use]
     pub fn lazy_device_summaries(&self) -> Vec<LazyDeviceSummary> {
-        if !self.lazy_files.is_empty() {
-            let mut out: Vec<LazyDeviceSummary> = self
-                .lazy_files
-                .iter()
-                .map(|(id, entry)| LazyDeviceSummary {
-                    id: id.clone(),
-                    platform: Some(format!("{:?}", entry.platform)),
-                    site: entry.site.clone(),
-                    role: entry.role.to_string(),
-                })
-                .collect();
-            for name in self.network.device_names() {
-                if !self.lazy_files.contains_key(&name) {
-                    out.push(LazyDeviceSummary {
-                        site: infer_site_hint(&name, None),
-                        role: infer_role_hint(&name).to_string(),
-                        platform: None,
-                        id: name,
-                    });
-                }
-            }
-            return out;
-        }
-        self.network
-            .device_names()
-            .into_iter()
-            .map(|id| LazyDeviceSummary {
-                site: infer_site_hint(&id, None),
-                role: infer_role_hint(&id).to_string(),
-                platform: None,
-                id,
+        let mut out: Vec<LazyDeviceSummary> = self
+            .lazy_files
+            .iter()
+            .map(|(id, entry)| LazyDeviceSummary {
+                id: id.clone(),
+                platform: Some(format!("{:?}", entry.platform)),
+                site: entry.site.clone(),
+                role: entry.role.to_string(),
             })
-            .collect()
+            .collect();
+        for name in self.network.device_names() {
+            if !self.lazy_files.contains_key(&name) {
+                out.push(LazyDeviceSummary {
+                    site: infer_site_hint(&name, None),
+                    role: infer_role_hint(&name).to_string(),
+                    platform: None,
+                    id: name,
+                });
+            }
+        }
+        out
     }
 
     /// Reads raw CLI source text for a single device without hydrating the rest of the fleet.
@@ -703,11 +674,7 @@ pub fn load_snapshot_dir(id: impl Into<String>, dir: &Path) -> Result<LoadedData
     })?;
     let started = Instant::now();
     let network = Network::open(&canon).map_err(|err| ServerError::BadRequest(err.to_string()))?;
-    let name = canon
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or(&id)
-        .to_string();
+    let name = path_name_or(&canon, &id).to_string();
     let load_duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
 
     let mut ds = LoadedDataset::new(
@@ -722,11 +689,30 @@ pub fn load_snapshot_dir(id: impl Into<String>, dir: &Path) -> Result<LoadedData
     Ok(ds)
 }
 
+fn path_ext(path: &Path) -> Option<&str> {
+    path.extension().and_then(|s| s.to_str())
+}
+
+fn path_name_or<'a>(path: &'a Path, fallback: &'a str) -> &'a str {
+    path.file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(fallback)
+}
+
+fn read_text_internal(path: &Path) -> Result<String, ServerError> {
+    fs::read_to_string(path)
+        .map_err(|err| ServerError::Internal(format!("failed to read '{}': {err}", path.display())))
+}
+
+fn find_layer1_sidecar(dir: &Path) -> Option<PathBuf> {
+    ["layer1_topology.json", "topology.json"]
+        .into_iter()
+        .map(|name| dir.join(name))
+        .find(|p| p.is_file())
+}
+
 fn is_config_cli_ext(path: &Path) -> bool {
-    matches!(
-        path.extension().and_then(|s| s.to_str()),
-        Some("cfg" | "conf" | "txt")
-    )
+    matches!(path_ext(path), Some("cfg" | "conf" | "txt"))
 }
 
 fn is_metadata_json(path: &Path) -> bool {
@@ -753,9 +739,7 @@ fn parse_layer1_file(path: &Path) -> Result<Layer1Topology, ServerError> {
         edges: Vec<RawEdge>,
     }
 
-    let text = fs::read_to_string(path).map_err(|err| {
-        ServerError::Internal(format!("failed to read '{}': {err}", path.display()))
-    })?;
+    let text = read_text_internal(path)?;
     let doc: RawL1Doc = serde_json::from_str(&text).map_err(|err| {
         ServerError::BadRequest(format!(
             "invalid layer1 topology JSON '{}': {err}",
@@ -781,17 +765,15 @@ fn scan_example_config_files(dir: &Path) -> Vec<PathBuf> {
     let Ok(entries) = fs::read_dir(&scan_root) else {
         return Vec::new();
     };
-    let mut files = Vec::new();
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if !path.is_file() || is_metadata_json(&path) {
-            continue;
-        }
-        let is_json = path.extension().and_then(|s| s.to_str()) == Some("json");
-        if is_config_cli_ext(&path) || is_json {
-            files.push(path);
-        }
-    }
+    let mut files: Vec<PathBuf> = entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|path| {
+            path.is_file()
+                && !is_metadata_json(path)
+                && (is_config_cli_ext(path) || path_ext(path) == Some("json"))
+        })
+        .collect();
     files.sort();
     files
 }
@@ -875,10 +857,8 @@ pub fn load_example_dir(
         let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
             continue;
         };
-        let text = fs::read_to_string(&path).map_err(|err| {
-            ServerError::Internal(format!("failed to read '{}': {err}", path.display()))
-        })?;
-        if path.extension().and_then(|s| s.to_str()) == Some("json") {
+        let text = read_text_internal(&path)?;
+        if path_ext(&path) == Some("json") {
             let dev_cfg = parse_neutral_json(&text, stem)?;
             raw_sources.insert(stem.to_string(), (None, text));
             neutral_overrides.insert(stem.to_string(), dev_cfg);
@@ -889,13 +869,8 @@ pub fn load_example_dir(
     }
 
     let mut net = Network::from_configs(cli_configs);
-    for l1_name in ["layer1_topology.json", "topology.json"] {
-        let candidate = dir.join(l1_name);
-        if candidate.is_file() {
-            let l1 = parse_layer1_file(&candidate)?;
-            net = net.with_layer1(l1);
-            break;
-        }
+    if let Some(l1_path) = find_layer1_sidecar(&dir) {
+        net = net.with_layer1(parse_layer1_file(&l1_path)?);
     }
 
     let holder = NetworkHolder::from_overrides(net, neutral_overrides)?;
@@ -959,7 +934,7 @@ struct DeclarativeScenarioDoc {
     #[serde(default)]
     operational_facts: Option<OperationalFactBundle>,
     #[serde(default)]
-    checks: Vec<ScenarioCheckDoc>,
+    checks: Vec<ScenarioCheckRecord>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1020,17 +995,6 @@ struct ScenarioFirewallManagerDoc {
     fortimanager_json: Option<serde_json::Value>,
 }
 
-#[derive(Debug, Deserialize)]
-struct ScenarioCheckDoc {
-    #[serde(default)]
-    id: Option<String>,
-    question: String,
-    #[serde(default)]
-    params: serde_json::Value,
-    #[serde(default)]
-    expect: serde_json::Value,
-}
-
 fn parse_standard_platform(raw: &str) -> Option<Platform> {
     let norm = raw.trim().to_ascii_uppercase().replace('-', "_");
     match norm.as_str() {
@@ -1053,27 +1017,29 @@ fn parse_standalone_codec(
     text: &str,
 ) -> Result<NeutralDeviceConfig, ServerError> {
     let norm = platform_raw.trim().to_ascii_uppercase().replace('-', "_");
+    let neutral_fn: Option<fn(&str) -> NeutralConfig> = match norm.as_str() {
+        "CISCO_ASA" | "ASA" => Some(parse_cisco_asa_config),
+        "PALO_ALTO" | "PANOS" | "PALOALTO" => Some(parse_palo_alto_config),
+        "CHECKPOINT" => Some(parse_checkpoint_config),
+        "FRR" | "FRR_CUMULUS_SONIC" | "CUMULUS" | "SONIC" => Some(parse_frr_cumulus_sonic_config),
+        "NOKIA_SROS" | "SROS" => Some(parse_nokia_sros_config),
+        "F5_TMSH" => Some(parse_f5_tmsh_config),
+        "FASTPATH" => Some(parse_fastpath_config),
+        "MRV" => Some(parse_mrv_config),
+        _ => None,
+    };
+    if let Some(f) = neutral_fn {
+        return Ok(DeviceConfig::from_neutral(f(text)));
+    }
     match norm.as_str() {
         "LINUX" => parse_linux_network_config(text)
             .map_err(|err| ServerError::BadRequest(format!("linux parse error: {err}"))),
-        "CISCO_ASA" | "ASA" => Ok(DeviceConfig::from_neutral(parse_cisco_asa_config(text))),
-        "PALO_ALTO" | "PANOS" | "PALOALTO" => {
-            Ok(DeviceConfig::from_neutral(parse_palo_alto_config(text)))
-        }
-        "CHECKPOINT" => Ok(DeviceConfig::from_neutral(parse_checkpoint_config(text))),
-        "FRR" | "FRR_CUMULUS_SONIC" | "CUMULUS" | "SONIC" => Ok(DeviceConfig::from_neutral(
-            parse_frr_cumulus_sonic_config(text),
-        )),
         "OPENCONFIG" => parse_openconfig_json(dev_name, text)
             .map(DeviceConfig::from_neutral)
             .map_err(|err| ServerError::BadRequest(format!("openconfig parse error: {err}"))),
-        "NOKIA_SROS" | "SROS" => Ok(DeviceConfig::from_neutral(parse_nokia_sros_config(text))),
-        "F5_TMSH" => Ok(DeviceConfig::from_neutral(parse_f5_tmsh_config(text))),
         "F5_BIGIP" | "BIGIP" => Ok(parse_lb_codec(text, parse_f5_bigip_lb)),
         "A10_SLB" | "A10_ACOS" | "A10" | "ACOS" => Ok(parse_lb_codec(text, parse_a10_slb)),
         "HAPROXY" => Ok(parse_lb_codec(text, parse_haproxy_lb)),
-        "FASTPATH" => Ok(DeviceConfig::from_neutral(parse_fastpath_config(text))),
-        "MRV" => Ok(DeviceConfig::from_neutral(parse_mrv_config(text))),
         "NEUTRAL_JSON" | "JSON" => parse_neutral_json(text, dev_name),
         other => Err(ServerError::BadRequest(format!(
             "unsupported scenario platform '{other}'"
@@ -1096,7 +1062,7 @@ pub fn discover_scenarios(scenarios_root: &Path) -> Result<Vec<DatasetCatalogEnt
     let mut catalog = Vec::new();
     for entry in entries.flatten() {
         let path = entry.path();
-        if !path.is_file() || path.extension().and_then(|s| s.to_str()) != Some("json") {
+        if !path.is_file() || path_ext(&path) != Some("json") {
             continue;
         }
         let Some(file_name) = path.file_name().and_then(|s| s.to_str()) else {
@@ -1256,9 +1222,7 @@ pub fn load_scenario_file(path: &Path) -> Result<LoadedDataset, ServerError> {
         .unwrap_or("scenario")
         .to_string();
 
-    let text = fs::read_to_string(&canon).map_err(|err| {
-        ServerError::Internal(format!("failed to read '{}': {err}", canon.display()))
-    })?;
+    let text = read_text_internal(&canon)?;
     let doc: DeclarativeScenarioDoc = serde_json::from_str(&text).map_err(|err| {
         ServerError::BadRequest(format!(
             "invalid declarative scenario JSON '{}': {err}",
@@ -1350,26 +1314,21 @@ pub fn load_scenario_file(path: &Path) -> Result<LoadedDataset, ServerError> {
         })
         .collect();
 
-    let mut preset_queries = Vec::with_capacity(doc.checks.len());
-    let mut scenario_checks = Vec::with_capacity(doc.checks.len());
-    for (idx, check) in doc.checks.into_iter().enumerate() {
-        let label = check
-            .id
-            .clone()
-            .unwrap_or_else(|| format!("Check #{}: {}", idx + 1, check.question));
-        preset_queries.push(PresetQuery {
-            name: label,
+    let preset_queries: Vec<PresetQuery> = doc
+        .checks
+        .iter()
+        .enumerate()
+        .map(|(idx, check)| PresetQuery {
+            name: check
+                .id
+                .clone()
+                .unwrap_or_else(|| format!("Check #{}: {}", idx + 1, check.question)),
             question: check.question.clone(),
             params: check.params.clone(),
             description: Some(format!("Preset from scenario '{}'", doc.name)),
-        });
-        scenario_checks.push(ScenarioCheckRecord {
-            id: check.id,
-            question: check.question,
-            params: check.params,
-            expect: check.expect,
-        });
-    }
+        })
+        .collect();
+    let scenario_checks = doc.checks;
 
     let mut ds = LoadedDataset::new(
         format!("scenario:{stem}"),
@@ -1535,18 +1494,14 @@ fn is_known_non_config_file(path: &Path) -> bool {
     {
         return true;
     }
-    path.extension()
-        .and_then(|s| s.to_str())
-        .is_some_and(|ext| is_non_config_extension(&ext.to_ascii_lowercase()))
+    path_ext(path).is_some_and(|ext| is_non_config_extension(&ext.to_ascii_lowercase()))
 }
 
 fn is_preferred_config_ext(path: &Path) -> bool {
     const EXTS: &[&str] = &[
         "cfg", "conf", "txt", "set", "ios", "eos", "nxos", "xr", "junos", "cli", "config",
     ];
-    path.extension()
-        .and_then(|s| s.to_str())
-        .is_some_and(|e| EXTS.contains(&e.to_ascii_lowercase().as_str()))
+    path_ext(path).is_some_and(|e| EXTS.contains(&e.to_ascii_lowercase().as_str()))
 }
 
 fn looks_like_non_config_sample(sample: &str) -> bool {
@@ -1592,10 +1547,7 @@ fn is_candidate_config_file(path: &Path, check_contents: bool) -> bool {
     }
     let known_or_extless = is_preferred_config_ext(path)
         || path.extension().is_none()
-        || path
-            .extension()
-            .and_then(|s| s.to_str())
-            .is_some_and(|e| e.eq_ignore_ascii_case("json"));
+        || path_ext(path).is_some_and(|e| e.eq_ignore_ascii_case("json"));
     if known_or_extless {
         !check_contents || read_sniff_sample(path).is_some()
     } else {
@@ -1769,24 +1721,11 @@ fn normalize_rel_path(path: &Path) -> String {
 /// - `<dir>/<device>.cfg` -> `<device>` (when unique)
 /// - Collisions disambiguated via `<parent>/<device>` -> `<rel_without_ext>` -> `<rel_path>`.
 fn compute_device_names(scan_root: &Path, files: &[PathBuf]) -> Vec<String> {
-    struct Candidates {
-        primary: String,
-        secondary: String,
-        tertiary: String,
-        quaternary: String,
-    }
-
-    let mut entries = Vec::with_capacity(files.len());
-    let mut primary_counts: BTreeMap<String, usize> = BTreeMap::new();
-    let mut secondary_counts: BTreeMap<String, usize> = BTreeMap::new();
-    let mut tertiary_counts: BTreeMap<String, usize> = BTreeMap::new();
+    let mut entries: Vec<[String; 4]> = Vec::with_capacity(files.len());
+    let mut counts: [BTreeMap<String, usize>; 3] = Default::default();
 
     for path in files {
-        let stem = path
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("device")
-            .to_string();
+        let stem = path_stem_or(path, "device").to_string();
         let rel = path.strip_prefix(scan_root).unwrap_or(path);
         let rel_no_ext = normalize_rel_path(&rel.with_extension(""));
         let rel_full = normalize_rel_path(rel);
@@ -1805,57 +1744,46 @@ fn compute_device_names(scan_root: &Path, files: &[PathBuf]) -> Vec<String> {
             (stem, rel_no_ext.clone())
         };
 
-        *primary_counts.entry(primary.clone()).or_insert(0) += 1;
-        *secondary_counts.entry(secondary.clone()).or_insert(0) += 1;
-        *tertiary_counts.entry(rel_no_ext.clone()).or_insert(0) += 1;
-
-        entries.push(Candidates {
-            primary,
-            secondary,
-            tertiary: rel_no_ext,
-            quaternary: rel_full,
-        });
+        let cands = [primary, secondary, rel_no_ext, rel_full];
+        for i in 0..3 {
+            *counts[i].entry(cands[i].clone()).or_insert(0) += 1;
+        }
+        entries.push(cands);
     }
 
     entries
         .into_iter()
-        .map(|c| {
-            if primary_counts.get(&c.primary).copied().unwrap_or(0) == 1 {
-                c.primary
-            } else if secondary_counts.get(&c.secondary).copied().unwrap_or(0) == 1 {
-                c.secondary
-            } else if tertiary_counts.get(&c.tertiary).copied().unwrap_or(0) == 1 {
-                c.tertiary
-            } else {
-                c.quaternary
-            }
+        .map(|cands| {
+            let idx = (0..3)
+                .find(|&i| counts[i].get(&cands[i]).copied() == Some(1))
+                .unwrap_or(3);
+            cands.into_iter().nth(idx).unwrap_or_default()
         })
         .collect()
 }
 
+const NEUTRAL_JSON_KEYS: &[&str] = &[
+    "neutral",
+    "vendor_ext",
+    "residual",
+    "provenance",
+    "system",
+    "vrfs",
+    "interfaces",
+    "routing",
+    "policy",
+    "switching",
+    "security",
+    "overlays",
+    "services",
+    "management",
+    "custom",
+    "secrets",
+    "dormant_structures",
+];
+
 fn is_known_neutral_json_object(map: &serde_json::Map<String, serde_json::Value>) -> bool {
-    const KNOWN_KEYS: &[&str] = &[
-        // DeviceConfig
-        "neutral",
-        "vendor_ext",
-        "residual",
-        "provenance",
-        // NeutralConfig
-        "system",
-        "vrfs",
-        "interfaces",
-        "routing",
-        "policy",
-        "switching",
-        "security",
-        "overlays",
-        "services",
-        "management",
-        "custom",
-        "secrets",
-        "dormant_structures",
-    ];
-    map.keys().any(|k| KNOWN_KEYS.contains(&k.as_str()))
+    map.keys().any(|k| NEUTRAL_JSON_KEYS.contains(&k.as_str()))
 }
 
 fn is_known_openconfig_json_object(map: &serde_json::Map<String, serde_json::Value>) -> bool {
@@ -1912,21 +1840,14 @@ const STANDALONE_PAIRS: &[(&str, &str, &str)] = &[
 #[allow(clippy::too_many_lines, clippy::cognitive_complexity)]
 fn detect_config_kind(path: &Path, text: &str) -> DetectedConfigKind {
     let trimmed = text.trim_start_matches('\u{feff}').trim_start();
-    if path
-        .extension()
-        .and_then(|s| s.to_str())
-        .is_some_and(|e| e.eq_ignore_ascii_case("json"))
+    if path_ext(path).is_some_and(|e| e.eq_ignore_ascii_case("json"))
         || trimmed.starts_with('{')
         || trimmed.starts_with('[')
     {
         return DetectedConfigKind::Json;
     }
 
-    let lower_name = path
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("")
-        .to_ascii_lowercase();
+    let lower_name = path_name_or(path, "").to_ascii_lowercase();
     let sample = if text.len() > 8192 {
         let mut end = 8192;
         while !text.is_char_boundary(end) && end > 0 {
@@ -2034,21 +1955,15 @@ fn infer_site_hint(dev_name: &str, rel_parent: Option<&str>) -> String {
         && !parent.eq_ignore_ascii_case("configs")
         && parent != dev_name
     {
-        if let Some((first, _)) = parent.split_once('/') {
-            return first.to_string();
-        }
-        return parent.to_string();
+        return parent
+            .split_once('/')
+            .map_or(parent, |(first, _)| first)
+            .to_string();
     }
-    if let Some((dir, _)) = dev_name.split_once('/') {
-        return dir.to_string();
-    }
-    if let Some((prefix, _)) = dev_name.split_once('-') {
-        return prefix.to_string();
-    }
-    if let Some((prefix, _)) = dev_name.split_once('_') {
-        return prefix.to_string();
-    }
-    "fleet".to_string()
+    ['/', '-', '_']
+        .into_iter()
+        .find_map(|sep| dev_name.split_once(sep).map(|(p, _)| p.to_string()))
+        .unwrap_or_else(|| "fleet".to_string())
 }
 
 fn read_sniff_sample(path: &Path) -> Option<String> {
@@ -2096,24 +2011,11 @@ enum SniffedFileResult {
 }
 
 fn sample_might_be_neutral_or_openconfig_json(sample: &str) -> bool {
-    const HINTS: &[&str] = &[
-        "\"neutral\"",
-        "\"vendor_ext\"",
-        "\"residual\"",
-        "\"system\"",
-        "\"vrfs\"",
-        "\"interfaces\"",
-        "\"routing\"",
-        "\"policy\"",
-        "\"switching\"",
-        "\"security\"",
-        "\"overlays\"",
-        "\"services\"",
-        "\"management\"",
-        "\"openconfig-",
-        "\"network-instances\"",
-    ];
-    HINTS.iter().any(|k| sample.contains(k))
+    NEUTRAL_JSON_KEYS
+        .iter()
+        .any(|k| sample.contains(&format!("\"{k}\"")))
+        || sample.contains("\"openconfig-")
+        || sample.contains("\"network-instances\"")
 }
 
 fn path_stem_or<'a>(path: &'a Path, fallback: &'a str) -> &'a str {
@@ -2208,19 +2110,17 @@ fn sniff_candidates_parallel(
 }
 
 fn read_dir_sidecars(canon: &Path) -> (Option<Layer1Topology>, Option<OperationalFactBundle>) {
-    let mut l1_opt = None;
-    for l1_name in ["layer1_topology.json", "topology.json"] {
-        let candidate = canon.join(l1_name);
-        if candidate.is_file() {
-            match parse_layer1_file(&candidate) {
-                Ok(l1) => {
-                    l1_opt = Some(l1);
-                    break;
-                }
-                Err(err) => log_skipped_file(&candidate, l1_name, &err.to_string()),
-            }
-        }
-    }
+    let l1_opt = find_layer1_sidecar(canon).and_then(|candidate| {
+        parse_layer1_file(&candidate)
+            .map_err(|err| {
+                log_skipped_file(
+                    &candidate,
+                    path_name_or(&candidate, "layer1_topology.json"),
+                    &err.to_string(),
+                );
+            })
+            .ok()
+    });
     let facts_path = canon.join("facts.json");
     let facts_opt = if facts_path.is_file()
         && let Ok(facts_text) = fs::read_to_string(&facts_path)
@@ -2341,13 +2241,6 @@ pub fn load_config_dir(
         );
     }
 
-    if lazy_files.is_empty() && neutral_overrides.is_empty() {
-        return Err(ServerError::BadRequest(format!(
-            "directory '{}' contained no parseable configuration files",
-            canon.display()
-        )));
-    }
-
     let (layer1_topology, operational_facts) = read_dir_sidecars(&canon);
     let mut net = Network::from_typed_configs(BTreeMap::<String, (Platform, String)>::new());
     if let Some(l1) = &layer1_topology {
@@ -2358,13 +2251,7 @@ pub fn load_config_dir(
     }
     let holder = NetworkHolder::from_overrides(net, neutral_overrides)?;
 
-    let name = name_override.unwrap_or_else(|| {
-        canon
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or(&id)
-            .to_string()
-    });
+    let name = name_override.unwrap_or_else(|| path_name_or(&canon, &id).to_string());
     let load_duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
 
     let mut ds = LoadedDataset::new(id, DatasetKind::SnapshotDir, name, holder);

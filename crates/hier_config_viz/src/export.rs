@@ -17,6 +17,9 @@ pub const SEGMENT_HALF_W: f64 = 68.0;
 /// Compact shared broadcast segment bus pill half-height (`32 / 2`).
 pub const SEGMENT_HALF_H: f64 = 16.0;
 
+const FONT_SANS: &str = "ui-sans-serif,system-ui,sans-serif";
+const FONT_MONO: &str = "ui-monospace,SFMono-Regular,Menlo,monospace";
+
 const fn node_half_size(kind: NodeKind) -> (f64, f64) {
     match kind {
         NodeKind::SharedSegment => (SEGMENT_HALF_W, SEGMENT_HALF_H),
@@ -285,13 +288,8 @@ impl VisualGraph {
         let mut out = String::new();
         let _ = writeln!(
             out,
-            "<svg xmlns=\"http://www.w3.org/2000/svg\" class=\"viz-svg\" data-lens=\"{}\" viewBox=\"0 0 {max_x:.0} {max_y:.0}\" width=\"100%\" height=\"{max_y:.0}\" role=\"img\" aria-label=\"{}\">",
-            self.lens.as_str(),
-            escape_xml(self.lens.label())
-        );
-        let _ = writeln!(
-            out,
-            "  <defs>\n\
+            "<svg xmlns=\"http://www.w3.org/2000/svg\" class=\"viz-svg\" data-lens=\"{}\" viewBox=\"0 0 {max_x:.0} {max_y:.0}\" width=\"100%\" height=\"{max_y:.0}\" role=\"img\" aria-label=\"{}\">\n\
+             \x20 <defs>\n\
              \x20   <pattern id=\"viz-grid\" width=\"24\" height=\"24\" patternUnits=\"userSpaceOnUse\">\n\
              \x20     <circle cx=\"1\" cy=\"1\" r=\"1\" fill=\"rgba(148,163,184,0.16)\"/>\n\
              \x20   </pattern>\n\
@@ -304,22 +302,17 @@ impl VisualGraph {
              \x20   <marker id=\"viz-arrow-flow\" viewBox=\"0 0 10 10\" refX=\"8\" refY=\"5\" markerWidth=\"7\" markerHeight=\"7\" orient=\"auto\">\n\
              \x20     <path d=\"M 0 1 L 9 5 L 0 9 z\" fill=\"#38bdf8\"/>\n\
              \x20   </marker>\n\
-             \x20 </defs>"
+             \x20 </defs>\n\
+             \x20 <rect class=\"viz-bg\" width=\"100%\" height=\"100%\" fill=\"#090e1a\" rx=\"10\"/>\n\
+             \x20 <rect width=\"100%\" height=\"100%\" fill=\"url(#viz-grid)\" rx=\"10\"/>\n\
+             \x20 <g class=\"viz-viewport\" id=\"viz-viewport\">",
+            self.lens.as_str(),
+            escape_xml(self.lens.label())
         );
-        let _ = writeln!(
-            out,
-            "  <rect class=\"viz-bg\" width=\"100%\" height=\"100%\" fill=\"#090e1a\" rx=\"10\"/>"
-        );
-        let _ = writeln!(
-            out,
-            "  <rect width=\"100%\" height=\"100%\" fill=\"url(#viz-grid)\" rx=\"10\"/>"
-        );
-
-        let _ = writeln!(out, "  <g class=\"viz-viewport\" id=\"viz-viewport\">");
         if self.nodes.is_empty() {
             let _ = writeln!(
                 out,
-                "    <text x=\"{:.1}\" y=\"{:.1}\" fill=\"#94a3b8\" font-family=\"ui-sans-serif,system-ui,sans-serif\" font-size=\"14\" text-anchor=\"middle\">No visible nodes in this projection</text>",
+                "    <text x=\"{:.1}\" y=\"{:.1}\" fill=\"#94a3b8\" font-family=\"{FONT_SANS}\" font-size=\"14\" text-anchor=\"middle\">No visible nodes in this projection</text>",
                 max_x / 2.0,
                 max_y / 2.0
             );
@@ -337,8 +330,7 @@ impl VisualGraph {
                 "    <g class=\"viz-hover-overlay\" id=\"viz-hover-overlay\" pointer-events=\"none\"></g>"
             );
         }
-        let _ = writeln!(out, "  </g>");
-        let _ = writeln!(out, "</svg>");
+        out.push_str("  </g>\n</svg>\n");
         out
     }
 }
@@ -418,12 +410,9 @@ fn write_svg_tier_lanes(out: &mut String, tier_ys: &TierBoundsMap, max_x: f64, g
             let text_y = band_y + 17.0;
             let _ = writeln!(
                 out,
-                "      <text class=\"viz-tier-label\" x=\"22\" y=\"{text_y:.1}\" fill=\"rgba(148,163,184,0.78)\" font-family=\"ui-sans-serif,system-ui,sans-serif\" font-size=\"10\" font-weight=\"600\" letter-spacing=\"0.06em\">{}</text>",
-                escape_xml(&header_text)
-            );
-            let _ = writeln!(
-                out,
-                "      <g class=\"viz-tier-info\" data-tier-label=\"{}\" data-tier-info=\"{}\" tabindex=\"0\" style=\"cursor:pointer;\"><title>{}</title><circle cx=\"{info_x:.1}\" cy=\"{:.1}\" r=\"7\" fill=\"rgba(56,189,248,0.14)\" stroke=\"rgba(56,189,248,0.55)\" stroke-width=\"0.9\"/><text x=\"{info_x:.1}\" y=\"{:.1}\" fill=\"#7dd3fc\" font-family=\"ui-sans-serif,system-ui,sans-serif\" font-size=\"9\" font-weight=\"700\" text-anchor=\"middle\">ⓘ</text></g>",
+                "      <text class=\"viz-tier-label\" x=\"22\" y=\"{text_y:.1}\" fill=\"rgba(148,163,184,0.78)\" font-family=\"{FONT_SANS}\" font-size=\"10\" font-weight=\"600\" letter-spacing=\"0.06em\">{}</text>\n\
+                 \x20     <g class=\"viz-tier-info\" data-tier-label=\"{}\" data-tier-info=\"{}\" tabindex=\"0\" style=\"cursor:pointer;\"><title>{}</title><circle cx=\"{info_x:.1}\" cy=\"{:.1}\" r=\"7\" fill=\"rgba(56,189,248,0.14)\" stroke=\"rgba(56,189,248,0.55)\" stroke-width=\"0.9\"/><text x=\"{info_x:.1}\" y=\"{:.1}\" fill=\"#7dd3fc\" font-family=\"{FONT_SANS}\" font-size=\"9\" font-weight=\"700\" text-anchor=\"middle\">ⓘ</text></g>",
+                escape_xml(&header_text),
                 escape_xml(label),
                 escape_xml(&explain),
                 escape_xml(&explain),
@@ -470,21 +459,15 @@ fn write_svg_pod_groups(out: &mut String, groups: &[VisualGroup], nodes: &[Visua
         let fh = (max_y - min_y) + 36.0;
         let _ = writeln!(
             out,
-            "      <g class=\"viz-pod-frame\" data-pod-id=\"{}\">",
-            escape_xml(&group.id)
-        );
-        let _ = writeln!(
-            out,
-            "        <rect x=\"{fx:.1}\" y=\"{fy:.1}\" width=\"{fw:.1}\" height=\"{fh:.1}\" rx=\"12\" fill=\"rgba(56,189,248,0.035)\" stroke=\"rgba(56,189,248,0.28)\" stroke-width=\"1.1\" stroke-dasharray=\"5,4\"/>"
-        );
-        let _ = writeln!(
-            out,
-            "        <text x=\"{:.1}\" y=\"{:.1}\" fill=\"rgba(125,211,252,0.78)\" font-family=\"ui-monospace,SFMono-Regular,Menlo,monospace\" font-size=\"9\" font-weight=\"600\">{}</text>",
+            "      <g class=\"viz-pod-frame\" data-pod-id=\"{}\">\n\
+             \x20       <rect x=\"{fx:.1}\" y=\"{fy:.1}\" width=\"{fw:.1}\" height=\"{fh:.1}\" rx=\"12\" fill=\"rgba(56,189,248,0.035)\" stroke=\"rgba(56,189,248,0.28)\" stroke-width=\"1.1\" stroke-dasharray=\"5,4\"/>\n\
+             \x20       <text x=\"{:.1}\" y=\"{:.1}\" fill=\"rgba(125,211,252,0.78)\" font-family=\"{FONT_MONO}\" font-size=\"9\" font-weight=\"600\">{}</text>\n\
+             \x20     </g>",
+            escape_xml(&group.id),
             fx + 10.0,
             fy + 13.0,
             escape_xml(&group.label)
         );
-        let _ = writeln!(out, "      </g>");
     }
     let _ = writeln!(out, "    </g>");
 }
@@ -573,6 +556,24 @@ enum PortSide {
     Right,
 }
 
+impl PortSide {
+    const fn sort_key(self, peer: &VisualNode) -> f64 {
+        match self {
+            Self::Top | Self::Bottom => peer.x,
+            Self::Left | Self::Right => peer.y,
+        }
+    }
+
+    fn anchor(self, node: &VisualNode, hw: f64, hh: f64, frac: f64) -> (f64, f64) {
+        match self {
+            Self::Top => (node.x + frac * hw * 0.68, node.y - hh),
+            Self::Bottom => (node.x + frac * hw * 0.68, node.y + hh),
+            Self::Left => (node.x - hw, node.y + frac * hh * 0.55),
+            Self::Right => (node.x + hw, node.y + frac * hh * 0.55),
+        }
+    }
+}
+
 /// Computes deterministic port-anchored, obstacle-avoiding polylines for all edges in `graph`.
 #[allow(clippy::cognitive_complexity, clippy::too_many_lines)]
 pub fn compute_edge_routes(nodes: &[VisualNode], edges: &[VisualEdge]) -> Vec<RoutedEdge> {
@@ -637,22 +638,14 @@ pub fn compute_edge_routes(nodes: &[VisualNode], edges: &[VisualEdge]) -> Vec<Ro
         };
         edge_sides.push((src_side, dst_side, is_same_row_hop));
 
-        let src_sort_key = match src_side {
-            PortSide::Top | PortSide::Bottom => v.x,
-            PortSide::Left | PortSide::Right => v.y,
-        };
-        let dst_sort_key = match dst_side {
-            PortSide::Top | PortSide::Bottom => u.x,
-            PortSide::Left | PortSide::Right => u.y,
-        };
         port_lists
             .entry((u.id.as_str(), src_side))
             .or_default()
-            .push((e_idx, src_sort_key));
+            .push((e_idx, src_side.sort_key(v)));
         port_lists
             .entry((v.id.as_str(), dst_side))
             .or_default()
-            .push((e_idx, dst_sort_key));
+            .push((e_idx, dst_side.sort_key(u)));
     }
 
     // Step 2: Sort incident edges along each card border by peer coordinate and assign evenly spaced slots.
@@ -671,14 +664,10 @@ pub fn compute_edge_routes(nodes: &[VisualNode], edges: &[VisualEdge]) -> Vec<Ro
             } else {
                 ((slot as f64) / ((n_ports - 1) as f64)) * 2.0 - 1.0
             };
-            let pt = match side {
-                PortSide::Top => (node.x + frac * hw * 0.68, node.y - hh),
-                PortSide::Bottom => (node.x + frac * hw * 0.68, node.y + hh),
-                PortSide::Left => (node.x - hw, node.y + frac * hh * 0.55),
-                PortSide::Right => (node.x + hw, node.y + frac * hh * 0.55),
-            };
-            let is_source = edges[e_idx].source == node_id;
-            port_coords.insert((e_idx, is_source), pt);
+            port_coords.insert(
+                (e_idx, edges[e_idx].source == node_id),
+                side.anchor(node, hw, hh, frac),
+            );
         }
     }
 
@@ -855,7 +844,7 @@ fn write_svg_iface_badge_at(out: &mut String, iface: &str, pt: (f64, f64), strok
     let w = ((lbl.chars().count() as f64) * 5.2 + 10.0).clamp(32.0, 84.0);
     let _ = writeln!(
         out,
-        "        <g class=\"viz-detail-only viz-iface-badge\"><rect x=\"{:.1}\" y=\"{:.1}\" width=\"{w:.1}\" height=\"14\" rx=\"4\" fill=\"#0b1220\" fill-opacity=\"0.9\" stroke=\"{stroke}\" stroke-opacity=\"0.45\" stroke-width=\"0.8\"/><text x=\"{bx:.1}\" y=\"{:.1}\" fill=\"#cbd5e1\" font-family=\"ui-monospace,SFMono-Regular,Menlo,monospace\" font-size=\"8.5\" text-anchor=\"middle\">{}</text></g>",
+        "        <g class=\"viz-detail-only viz-iface-badge\"><rect x=\"{:.1}\" y=\"{:.1}\" width=\"{w:.1}\" height=\"14\" rx=\"4\" fill=\"#0b1220\" fill-opacity=\"0.9\" stroke=\"{stroke}\" stroke-opacity=\"0.45\" stroke-width=\"0.8\"/><text x=\"{bx:.1}\" y=\"{:.1}\" fill=\"#cbd5e1\" font-family=\"{FONT_MONO}\" font-size=\"8.5\" text-anchor=\"middle\">{}</text></g>",
         bx - w / 2.0,
         by - 7.0,
         by + 3.0,
@@ -926,21 +915,18 @@ fn write_svg_edge_pill(
         "#0f172a"
     };
     let pill_stroke_op = if is_priority { "0.95" } else { "0.55" };
-    let _ = writeln!(out, "        <g class=\"{pill_tier_cls}\">");
     let _ = writeln!(
         out,
-        "          <rect class=\"viz-edge-pill\" x=\"{:.1}\" y=\"{:.1}\" width=\"{pill_w:.1}\" height=\"18\" rx=\"9\" fill=\"{pill_fill}\" fill-opacity=\"0.94\" stroke=\"{stroke}\" stroke-opacity=\"{pill_stroke_op}\" stroke-width=\"1.1\"/>",
+        "        <g class=\"{pill_tier_cls}\">\n\
+         \x20         <rect class=\"viz-edge-pill\" x=\"{:.1}\" y=\"{:.1}\" width=\"{pill_w:.1}\" height=\"18\" rx=\"9\" fill=\"{pill_fill}\" fill-opacity=\"0.94\" stroke=\"{stroke}\" stroke-opacity=\"{pill_stroke_op}\" stroke-width=\"1.1\"/>\n\
+         \x20         <text class=\"viz-edge-label\" x=\"{lx:.1}\" y=\"{:.1}\" fill=\"{}\" font-family=\"{FONT_MONO}\" font-size=\"9.5\" font-weight=\"600\" text-anchor=\"middle\">{}</text>\n\
+         \x20       </g>",
         lx - pill_w / 2.0,
-        ly - 9.5
-    );
-    let _ = writeln!(
-        out,
-        "          <text class=\"viz-edge-label\" x=\"{lx:.1}\" y=\"{:.1}\" fill=\"{}\" font-family=\"ui-monospace,SFMono-Regular,Menlo,monospace\" font-size=\"9.5\" font-weight=\"600\" text-anchor=\"middle\">{}</text>",
+        ly - 9.5,
         ly + 3.0,
         if is_problem { "#fecaca" } else { "#e2e8f0" },
         escape_xml(&short_lbl)
     );
-    let _ = writeln!(out, "        </g>");
 }
 
 #[allow(clippy::cognitive_complexity, clippy::too_many_arguments)]
@@ -1009,7 +995,9 @@ fn write_svg_single_edge(
 
     let _ = writeln!(
         out,
-        "      <g class=\"viz-edge{problem_cls}{bundle_cls}\" data-edge-id=\"{}\" data-source=\"{}\" data-target=\"{}\" data-protocol=\"{}\" data-status=\"{:?}\" data-origin=\"{}\" data-problem=\"{}\" data-bundle-count=\"{}\">",
+        "      <g class=\"viz-edge{problem_cls}{bundle_cls}\" data-edge-id=\"{}\" data-source=\"{}\" data-target=\"{}\" data-protocol=\"{}\" data-status=\"{:?}\" data-origin=\"{}\" data-problem=\"{}\" data-bundle-count=\"{}\">\n\
+         \x20       <path class=\"viz-edge-hit\" d=\"{path_d}\" fill=\"none\" stroke=\"transparent\" stroke-width=\"16\"/>\n\
+         \x20       <path class=\"viz-edge-path\" d=\"{path_d}\" fill=\"none\" stroke=\"{stroke}\" stroke-width=\"{stroke_w}\" stroke-linecap=\"round\"{dash_attr}{marker_attr}/>",
         escape_xml(&edge.id),
         escape_xml(&edge.source),
         escape_xml(&edge.target),
@@ -1018,14 +1006,6 @@ fn write_svg_single_edge(
         escape_xml(origin),
         is_problem,
         edge.bundle_count
-    );
-    let _ = writeln!(
-        out,
-        "        <path class=\"viz-edge-hit\" d=\"{path_d}\" fill=\"none\" stroke=\"transparent\" stroke-width=\"16\"/>"
-    );
-    let _ = writeln!(
-        out,
-        "        <path class=\"viz-edge-path\" d=\"{path_d}\" fill=\"none\" stroke=\"{stroke}\" stroke-width=\"{stroke_w}\" stroke-linecap=\"round\"{dash_attr}{marker_attr}/>"
     );
 
     let first = points[0];
@@ -1097,7 +1077,7 @@ fn write_svg_node_details(out: &mut String, node: &VisualNode, rx: f64, ry: f64,
     if !detail_line.is_empty() {
         let _ = writeln!(
             out,
-            "        <text class=\"viz-detail-only viz-node-meta\" x=\"{:.1}\" y=\"{:.1}\" fill=\"#7dd3fc\" font-family=\"ui-monospace,SFMono-Regular,Menlo,monospace\" font-size=\"8.6\">{}</text>",
+            "        <text class=\"viz-detail-only viz-node-meta\" x=\"{:.1}\" y=\"{:.1}\" fill=\"#7dd3fc\" font-family=\"{FONT_MONO}\" font-size=\"8.6\">{}</text>",
             rx + 12.0,
             ry + 54.0,
             escape_xml(&truncate_label(&detail_line, 29))
@@ -1108,7 +1088,7 @@ fn write_svg_node_details(out: &mut String, node: &VisualNode, rx: f64, ry: f64,
     {
         let _ = writeln!(
             out,
-            "        <text class=\"viz-detail-only viz-node-proto\" x=\"{:.1}\" y=\"{:.1}\" fill=\"#a5b4fc\" font-family=\"ui-monospace,SFMono-Regular,Menlo,monospace\" font-size=\"8.2\">{}</text>",
+            "        <text class=\"viz-detail-only viz-node-proto\" x=\"{:.1}\" y=\"{:.1}\" fill=\"#a5b4fc\" font-family=\"{FONT_MONO}\" font-size=\"8.2\">{}</text>",
             rx + 12.0,
             ry + 66.5,
             escape_xml(&truncate_label(protos, 26))
@@ -1140,17 +1120,11 @@ fn write_svg_epistemic_pill(
     let epi_y = ry + 7.0;
     let _ = writeln!(
         out,
-        "        <rect class=\"viz-epi-pill\" x=\"{epi_x:.1}\" y=\"{epi_y:.1}\" width=\"{epi_w:.1}\" height=\"15\" rx=\"7.5\" fill=\"#0b1220\" stroke=\"{dot}\" stroke-opacity=\"0.65\" stroke-width=\"1\"/>"
-    );
-    let _ = writeln!(
-        out,
-        "        <circle cx=\"{:.1}\" cy=\"{:.1}\" r=\"3.2\" fill=\"{dot}\"/>",
+        "        <rect class=\"viz-epi-pill\" x=\"{epi_x:.1}\" y=\"{epi_y:.1}\" width=\"{epi_w:.1}\" height=\"15\" rx=\"7.5\" fill=\"#0b1220\" stroke=\"{dot}\" stroke-opacity=\"0.65\" stroke-width=\"1\"/>\n\
+         \x20       <circle cx=\"{:.1}\" cy=\"{:.1}\" r=\"3.2\" fill=\"{dot}\"/>\n\
+         \x20       <text x=\"{:.1}\" y=\"{:.1}\" fill=\"#e2e8f0\" font-family=\"{FONT_MONO}\" font-size=\"8.3\" font-weight=\"600\">{}</text>",
         epi_x + 7.5,
-        epi_y + 7.5
-    );
-    let _ = writeln!(
-        out,
-        "        <text x=\"{:.1}\" y=\"{:.1}\" fill=\"#e2e8f0\" font-family=\"ui-monospace,SFMono-Regular,Menlo,monospace\" font-size=\"8.3\" font-weight=\"600\">{}</text>",
+        epi_y + 7.5,
         epi_x + 13.5,
         epi_y + 10.5,
         escape_xml(&epi_lbl)
@@ -1158,28 +1132,20 @@ fn write_svg_epistemic_pill(
 }
 
 fn write_svg_shared_segment_node(out: &mut String, node: &VisualNode) {
-    let seg_w = SEGMENT_HALF_W * 2.0;
-    let seg_h = SEGMENT_HALF_H * 2.0;
-    let rx = node.x - SEGMENT_HALF_W;
-    let ry = node.y - SEGMENT_HALF_H;
+    let (seg_w, seg_h) = (SEGMENT_HALF_W * 2.0, SEGMENT_HALF_H * 2.0);
+    let (rx, ry) = (node.x - SEGMENT_HALF_W, node.y - SEGMENT_HALF_H);
     let _ = writeln!(
         out,
-        "      <g class=\"viz-node viz-node-segment\" data-node-id=\"{}\" data-role=\"shared_segment\" data-verdict=\"{}\" data-kind=\"SharedSegment\" tabindex=\"0\">",
+        "      <g class=\"viz-node viz-node-segment\" data-node-id=\"{}\" data-role=\"shared_segment\" data-verdict=\"{}\" data-kind=\"SharedSegment\" tabindex=\"0\">\n\
+         \x20       <rect class=\"viz-node-card\" x=\"{rx:.1}\" y=\"{ry:.1}\" width=\"{seg_w:.0}\" height=\"{seg_h:.0}\" rx=\"16\" fill=\"#0c2233\" stroke=\"#22d3ee\" stroke-width=\"1.6\" filter=\"url(#viz-shadow)\"/>\n\
+         \x20       <text class=\"viz-node-title\" x=\"{:.1}\" y=\"{:.1}\" fill=\"#cffafe\" font-family=\"{FONT_MONO}\" font-size=\"9.5\" font-weight=\"650\" text-anchor=\"middle\">⇌ {}</text>\n\
+         \x20     </g>",
         escape_xml(&node.id),
         escape_xml(&node.epistemic_verdict),
-    );
-    let _ = writeln!(
-        out,
-        "        <rect class=\"viz-node-card\" x=\"{rx:.1}\" y=\"{ry:.1}\" width=\"{seg_w:.0}\" height=\"{seg_h:.0}\" rx=\"16\" fill=\"#0c2233\" stroke=\"#22d3ee\" stroke-width=\"1.6\" filter=\"url(#viz-shadow)\"/>"
-    );
-    let _ = writeln!(
-        out,
-        "        <text class=\"viz-node-title\" x=\"{:.1}\" y=\"{:.1}\" fill=\"#cffafe\" font-family=\"ui-monospace,SFMono-Regular,Menlo,monospace\" font-size=\"9.5\" font-weight=\"650\" text-anchor=\"middle\">⇌ {}</text>",
         node.x,
         node.y + 3.5,
         escape_xml(&truncate_label(&node.label, 20))
     );
-    let _ = writeln!(out, "      </g>");
 }
 
 fn write_svg_nodes(out: &mut String, nodes: &[VisualNode], lens: Lens) {
@@ -1214,6 +1180,16 @@ fn write_svg_nodes(out: &mut String, nodes: &[VisualNode], lens: Lens) {
             "1.4"
         };
 
+        let title = truncate_label(&node.label, 17);
+        let sub = if node.is_snowflake {
+            format!("SNOWFLAKE · {}", node.role)
+        } else if node.folded_count > 1 {
+            format!("cohort ×{} · click to expand", node.folded_count)
+        } else if let Some(plat) = &node.platform {
+            format!("{plat} · {}", node.role)
+        } else {
+            format!("{} · {}", node.role, node.epistemic_verdict)
+        };
         let _ = writeln!(
             out,
             "      <g class=\"viz-node\" data-node-id=\"{}\" data-role=\"{}\" data-verdict=\"{}\" data-kind=\"{:?}\" tabindex=\"0\">",
@@ -1232,40 +1208,18 @@ fn write_svg_nodes(out: &mut String, nodes: &[VisualNode], lens: Lens) {
         }
         let _ = writeln!(
             out,
-            "        <rect class=\"viz-node-card\" x=\"{rx:.1}\" y=\"{ry:.1}\" width=\"{card_w:.0}\" height=\"{card_h:.0}\" rx=\"10\" fill=\"{card_fill}\" stroke=\"{accent}\" stroke-width=\"{stroke_w}\" filter=\"url(#viz-shadow)\"/>"
-        );
-        let _ = writeln!(
-            out,
-            "        <rect x=\"{rx:.1}\" y=\"{:.1}\" width=\"4\" height=\"{:.1}\" rx=\"2\" fill=\"{accent}\"/>",
+            "        <rect class=\"viz-node-card\" x=\"{rx:.1}\" y=\"{ry:.1}\" width=\"{card_w:.0}\" height=\"{card_h:.0}\" rx=\"10\" fill=\"{card_fill}\" stroke=\"{accent}\" stroke-width=\"{stroke_w}\" filter=\"url(#viz-shadow)\"/>\n\
+             \x20       <rect x=\"{rx:.1}\" y=\"{:.1}\" width=\"4\" height=\"{:.1}\" rx=\"2\" fill=\"{accent}\"/>\n\
+             \x20       <text x=\"{:.1}\" y=\"{:.1}\" fill=\"{accent}\" font-family=\"{FONT_SANS}\" font-size=\"13.5\" text-anchor=\"middle\">{glyph}</text>\n\
+             \x20       <text class=\"viz-node-title\" x=\"{:.1}\" y=\"{:.1}\" fill=\"#f8fafc\" font-family=\"{FONT_SANS}\" font-size=\"12\" font-weight=\"650\">{}</text>\n\
+             \x20       <text class=\"viz-node-sub\" x=\"{:.1}\" y=\"{:.1}\" fill=\"#94a3b8\" font-family=\"{FONT_MONO}\" font-size=\"9.2\">{}</text>",
             ry + 8.0,
-            card_h - 16.0
-        );
-        let _ = writeln!(
-            out,
-            "        <text x=\"{:.1}\" y=\"{:.1}\" fill=\"{accent}\" font-family=\"ui-sans-serif,system-ui,sans-serif\" font-size=\"13.5\" text-anchor=\"middle\">{glyph}</text>",
+            card_h - 16.0,
             rx + 18.0,
-            ry + 23.0
-        );
-        let title = truncate_label(&node.label, 17);
-        let _ = writeln!(
-            out,
-            "        <text class=\"viz-node-title\" x=\"{:.1}\" y=\"{:.1}\" fill=\"#f8fafc\" font-family=\"ui-sans-serif,system-ui,sans-serif\" font-size=\"12\" font-weight=\"650\">{}</text>",
+            ry + 23.0,
             rx + 30.0,
             ry + 22.0,
-            escape_xml(&title)
-        );
-        let sub = if node.is_snowflake {
-            format!("SNOWFLAKE · {}", node.role)
-        } else if node.folded_count > 1 {
-            format!("cohort ×{} · click to expand", node.folded_count)
-        } else if let Some(plat) = &node.platform {
-            format!("{plat} · {}", node.role)
-        } else {
-            format!("{} · {}", node.role, node.epistemic_verdict)
-        };
-        let _ = writeln!(
-            out,
-            "        <text class=\"viz-node-sub\" x=\"{:.1}\" y=\"{:.1}\" fill=\"#94a3b8\" font-family=\"ui-monospace,SFMono-Regular,Menlo,monospace\" font-size=\"9.2\">{}</text>",
+            escape_xml(&title),
             rx + 30.0,
             ry + 37.5,
             escape_xml(&truncate_label(&sub, 25))
@@ -1330,11 +1284,8 @@ fn write_svg_node_badge(
     let by = ry + card_h - 20.0;
     let _ = writeln!(
         out,
-        "        <rect x=\"{bx:.1}\" y=\"{by:.1}\" width=\"{badge_w:.0}\" height=\"16\" rx=\"8\" fill=\"{fill}\"/>"
-    );
-    let _ = writeln!(
-        out,
-        "        <text x=\"{:.1}\" y=\"{:.1}\" fill=\"#ffffff\" font-family=\"{font}\" font-size=\"{size}\" font-weight=\"700\" text-anchor=\"middle\">{text}</text>",
+        "        <rect x=\"{bx:.1}\" y=\"{by:.1}\" width=\"{badge_w:.0}\" height=\"16\" rx=\"8\" fill=\"{fill}\"/>\n\
+         \x20       <text x=\"{:.1}\" y=\"{:.1}\" fill=\"#ffffff\" font-family=\"{font}\" font-size=\"{size}\" font-weight=\"700\" text-anchor=\"middle\">{text}</text>",
         bx + badge_w / 2.0,
         ry + card_h - y_off
     );

@@ -54,15 +54,7 @@ fn bitmap_or_impl<S: Simd>(
     b: &[u64; BITMAP_WORDS],
     out: &mut [u64; BITMAP_WORDS],
 ) {
-    for ((ca, cb), co) in a
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .zip(b.as_chunks::<4>().0.iter())
-        .zip(out.as_chunks_mut::<4>().0.iter_mut())
-    {
-        (u64x4::load_array_ref(simd, ca) | u64x4::load_array_ref(simd, cb)).store_array(co);
-    }
+    let _ = bitmap_binop_nonzero(simd, a, b, out, |va, vb| va | vb);
 }
 
 #[inline(always)]
@@ -92,13 +84,63 @@ fn bitmap_union_with_impl<S: Simd>(
 }
 
 #[inline(always)]
-fn array_intersect_u16_impl<S: Simd>(simd: S, a: &[u16], b: &[u16], out: &mut Vec<u16>) {
-    let mut idx_a = 0usize;
-    let mut idx_b = 0usize;
+fn array_tail_merge_u16<const EMIT_A: bool, const EMIT_B: bool, const EMIT_EQ: bool>(
+    a: &[u16],
+    b: &[u16],
+    mut idx_a: usize,
+    mut idx_b: usize,
+    out: &mut Vec<u16>,
+) {
+    while idx_a < a.len() && idx_b < b.len() {
+        if idx_a + 8 <= a.len() && a[idx_a + 7] < b[idx_b] {
+            if EMIT_A {
+                out.extend_from_slice(&a[idx_a..idx_a + 8]);
+            }
+            idx_a += 8;
+            continue;
+        }
+        if idx_b + 8 <= b.len() && b[idx_b + 7] < a[idx_a] {
+            if EMIT_B {
+                out.extend_from_slice(&b[idx_b..idx_b + 8]);
+            }
+            idx_b += 8;
+            continue;
+        }
+        match a[idx_a].cmp(&b[idx_b]) {
+            std::cmp::Ordering::Less => {
+                if EMIT_A {
+                    out.push(a[idx_a]);
+                }
+                idx_a += 1;
+            }
+            std::cmp::Ordering::Greater => {
+                if EMIT_B {
+                    out.push(b[idx_b]);
+                }
+                idx_b += 1;
+            }
+            std::cmp::Ordering::Equal => {
+                if EMIT_EQ {
+                    out.push(a[idx_a]);
+                }
+                idx_a += 1;
+                idx_b += 1;
+            }
+        }
+    }
+    if EMIT_A && idx_a < a.len() {
+        out.extend_from_slice(&a[idx_a..]);
+    }
+    if EMIT_B && idx_b < b.len() {
+        out.extend_from_slice(&b[idx_b..]);
+    }
+}
 
+#[inline(always)]
+fn array_intersect_u16_impl<S: Simd>(simd: S, a: &[u16], b: &[u16], out: &mut Vec<u16>) {
+    let (mut idx_a, mut idx_b) = (0usize, 0usize);
     while idx_a + 8 <= a.len() && idx_b + 8 <= b.len() {
-        let a_max = a[idx_a + 7];
-        let b_max = b[idx_b + 7];
+        let (a_max, b_max) = (a[idx_a + 7], b[idx_b + 7]);
         if a_max < b[idx_b] {
             idx_a += 8;
             continue;
@@ -107,88 +149,55 @@ fn array_intersect_u16_impl<S: Simd>(simd: S, a: &[u16], b: &[u16], out: &mut Ve
             idx_b += 8;
             continue;
         }
-
         let vb = u16x8::from_slice(simd, &b[idx_b..idx_b + 8]);
         for &val in &a[idx_a..idx_a + 8] {
             if u16x8::splat(simd, val).simd_eq(vb).to_bitmask() != 0 {
                 out.push(val);
             }
         }
-
-        match a_max.cmp(&b_max) {
-            std::cmp::Ordering::Less => idx_a += 8,
-            std::cmp::Ordering::Greater => idx_b += 8,
-            std::cmp::Ordering::Equal => {
-                idx_a += 8;
-                idx_b += 8;
-            }
+        if a_max <= b_max {
+            idx_a += 8;
+        }
+        if b_max <= a_max {
+            idx_b += 8;
         }
     }
+    array_tail_merge_u16::<false, false, true>(a, b, idx_a, idx_b, out);
+}
 
-    while idx_a < a.len() && idx_b < b.len() {
-        if idx_a + 8 <= a.len() && a[idx_a + 7] < b[idx_b] {
+#[inline(always)]
+fn array_diff_u16_impl<S: Simd>(simd: S, a: &[u16], b: &[u16], out: &mut Vec<u16>) {
+    let (mut idx_a, mut idx_b) = (0usize, 0usize);
+    while idx_a + 8 <= a.len() && idx_b + 8 <= b.len() {
+        let (a_max, b_max) = (a[idx_a + 7], b[idx_b + 7]);
+        if a_max < b[idx_b] {
+            out.extend_from_slice(&a[idx_a..idx_a + 8]);
             idx_a += 8;
             continue;
         }
-        if idx_b + 8 <= b.len() && b[idx_b + 7] < a[idx_a] {
+        if b_max < a[idx_a] {
             idx_b += 8;
             continue;
         }
-        match a[idx_a].cmp(&b[idx_b]) {
-            std::cmp::Ordering::Less => idx_a += 1,
-            std::cmp::Ordering::Greater => idx_b += 1,
-            std::cmp::Ordering::Equal => {
-                out.push(a[idx_a]);
-                idx_a += 1;
-                idx_b += 1;
+        let vb = u16x8::from_slice(simd, &b[idx_b..idx_b + 8]);
+        let limit = a_max.min(b_max);
+        while idx_a < a.len() && a[idx_a] <= limit {
+            let val = a[idx_a];
+            if u16x8::splat(simd, val).simd_eq(vb).to_bitmask() == 0 {
+                out.push(val);
             }
+            idx_a += 1;
+        }
+        if b_max <= limit {
+            idx_b += 8;
         }
     }
+    array_tail_merge_u16::<true, false, false>(a, b, idx_a, idx_b, out);
 }
 
-define_simd_pair! {
-    /// Computes `out[i] = a[i] & b[i]` across all 1024 words, returning `true` if any bit in `out` is set.
-    pub fn bitmap_and_simd / bitmap_and_simd_with_level(
-        a: &[u64; BITMAP_WORDS],
-        b: &[u64; BITMAP_WORDS],
-        out: &mut [u64; BITMAP_WORDS],
-    ) -> bool => bitmap_and_impl(a, b, out);
-}
-
-define_simd_pair! {
-    /// Computes `out[i] = a[i] | b[i]` across all 1024 words.
-    pub fn bitmap_or_simd / bitmap_or_simd_with_level(
-        a: &[u64; BITMAP_WORDS],
-        b: &[u64; BITMAP_WORDS],
-        out: &mut [u64; BITMAP_WORDS],
-    ) => bitmap_or_impl(a, b, out);
-}
-
-define_simd_pair! {
-    /// Computes `out[i] = a[i] & !b[i]` across all 1024 words, returning `true` if any bit in `out` is set.
-    pub fn bitmap_diff_simd / bitmap_diff_simd_with_level(
-        a: &[u64; BITMAP_WORDS],
-        b: &[u64; BITMAP_WORDS],
-        out: &mut [u64; BITMAP_WORDS],
-    ) -> bool => bitmap_diff_impl(a, b, out);
-}
-
-define_simd_pair! {
-    /// Computes in-place `dst[i] |= src[i]` across all 1024 words.
-    pub fn bitmap_union_with_simd / bitmap_union_with_simd_with_level(
-        dst: &mut [u64; BITMAP_WORDS],
-        src: &[u64; BITMAP_WORDS],
-    ) => bitmap_union_with_impl(dst, src);
-}
-
-define_simd_pair! {
-    /// Appends the intersection of two sorted, deduplicated `u16` slices into `out`
-    /// using 8-wide SIMD block comparison.
-    pub fn array_intersect_u16_simd / array_intersect_u16_simd_with_level(
-        a: &[u16],
-        b: &[u16],
-        out: &mut Vec<u16>,
-    ) => array_intersect_u16_impl(a, b, out);
+#[inline(always)]
+fn array_union_u16_impl<S: Simd>(_simd: S, a: &[u16], b: &[u16], out: &mut Vec<u16>) {
+    array_tail_merge_u16::<true, true, true>(a, b, 0, 0, out);
 }
 
 #[inline(always)]
@@ -213,19 +222,14 @@ fn bitmap_popcnt_impl<S: Simd>(simd: S, bits: &[u64; BITMAP_WORDS]) -> usize {
     total
 }
 
-define_simd_pair! {
-    /// Counts set bits across all 1024 `u64` words using 4-lane `u64x4` SWAR SIMD popcount.
-    pub fn bitmap_popcnt_simd / bitmap_popcnt_simd_with_level(
-        bits: &[u64; BITMAP_WORDS],
-    ) -> usize => bitmap_popcnt_impl(bits);
-}
-
 #[inline(always)]
 fn bitmap_first_nonzero_impl<S: Simd>(simd: S, bits: &[u64; BITMAP_WORDS]) -> Option<usize> {
     let zero = u64x4::splat(simd, 0);
     for (chunk_idx, chunk) in bits.as_chunks::<4>().0.iter().enumerate() {
-        let v = u64x4::load_array_ref(simd, chunk);
-        let mask = v.simd_ne(zero).to_bitmask() & 0xF;
+        let mask = u64x4::load_array_ref(simd, chunk)
+            .simd_ne(zero)
+            .to_bitmask()
+            & 0xF;
         if mask != 0 {
             return Some(chunk_idx * 4 + mask.trailing_zeros() as usize);
         }
@@ -234,130 +238,52 @@ fn bitmap_first_nonzero_impl<S: Simd>(simd: S, bits: &[u64; BITMAP_WORDS]) -> Op
 }
 
 define_simd_pair! {
+    /// Computes `out[i] = a[i] & b[i]` across all 1024 words, returning `true` if any bit in `out` is set.
+    pub fn bitmap_and_simd / bitmap_and_simd_with_level(
+        a: &[u64; BITMAP_WORDS], b: &[u64; BITMAP_WORDS], out: &mut [u64; BITMAP_WORDS],
+    ) -> bool => bitmap_and_impl(a, b, out);
+
+    /// Computes `out[i] = a[i] | b[i]` across all 1024 words.
+    pub fn bitmap_or_simd / bitmap_or_simd_with_level(
+        a: &[u64; BITMAP_WORDS], b: &[u64; BITMAP_WORDS], out: &mut [u64; BITMAP_WORDS],
+    ) => bitmap_or_impl(a, b, out);
+
+    /// Computes `out[i] = a[i] & !b[i]` across all 1024 words, returning `true` if any bit in `out` is set.
+    pub fn bitmap_diff_simd / bitmap_diff_simd_with_level(
+        a: &[u64; BITMAP_WORDS], b: &[u64; BITMAP_WORDS], out: &mut [u64; BITMAP_WORDS],
+    ) -> bool => bitmap_diff_impl(a, b, out);
+
+    /// Computes in-place `dst[i] |= src[i]` across all 1024 words.
+    pub fn bitmap_union_with_simd / bitmap_union_with_simd_with_level(
+        dst: &mut [u64; BITMAP_WORDS], src: &[u64; BITMAP_WORDS],
+    ) => bitmap_union_with_impl(dst, src);
+
+    /// Counts set bits across all 1024 `u64` words using 4-lane `u64x4` SWAR SIMD popcount.
+    pub fn bitmap_popcnt_simd / bitmap_popcnt_simd_with_level(
+        bits: &[u64; BITMAP_WORDS],
+    ) -> usize => bitmap_popcnt_impl(bits);
+
     /// Returns the index of the first non-zero `u64` word in `bits` using 4-lane `u64x4` SIMD,
     /// or `None` if all 1024 words are zero.
     pub fn bitmap_first_nonzero_simd / bitmap_first_nonzero_simd_with_level(
         bits: &[u64; BITMAP_WORDS],
     ) -> Option<usize> => bitmap_first_nonzero_impl(bits);
-}
 
-#[inline(always)]
-fn array_diff_u16_impl<S: Simd>(simd: S, a: &[u16], b: &[u16], out: &mut Vec<u16>) {
-    let mut idx_a = 0usize;
-    let mut idx_b = 0usize;
+    /// Appends the intersection of two sorted, deduplicated `u16` slices into `out`
+    /// using 8-wide SIMD block comparison.
+    pub fn array_intersect_u16_simd / array_intersect_u16_simd_with_level(
+        a: &[u16], b: &[u16], out: &mut Vec<u16>,
+    ) => array_intersect_u16_impl(a, b, out);
 
-    while idx_a + 8 <= a.len() && idx_b + 8 <= b.len() {
-        let a_max = a[idx_a + 7];
-        let b_max = b[idx_b + 7];
-        if a_max < b[idx_b] {
-            out.extend_from_slice(&a[idx_a..idx_a + 8]);
-            idx_a += 8;
-            continue;
-        }
-        if b_max < a[idx_a] {
-            idx_b += 8;
-            continue;
-        }
-
-        // Overlapping 8-element blocks: advance whichever block ends earlier after
-        // filtering elements from `a` up to `min(a_max, b_max)`.
-        let vb = u16x8::from_slice(simd, &b[idx_b..idx_b + 8]);
-        let limit = a_max.min(b_max);
-        while idx_a < a.len() && a[idx_a] <= limit {
-            let val = a[idx_a];
-            if u16x8::splat(simd, val).simd_eq(vb).to_bitmask() == 0 {
-                out.push(val);
-            }
-            idx_a += 1;
-        }
-        if b_max <= limit {
-            idx_b += 8;
-        }
-    }
-
-    while idx_a < a.len() && idx_b < b.len() {
-        if idx_a + 8 <= a.len() && a[idx_a + 7] < b[idx_b] {
-            out.extend_from_slice(&a[idx_a..idx_a + 8]);
-            idx_a += 8;
-            continue;
-        }
-        if idx_b + 8 <= b.len() && b[idx_b + 7] < a[idx_a] {
-            idx_b += 8;
-            continue;
-        }
-        match a[idx_a].cmp(&b[idx_b]) {
-            std::cmp::Ordering::Less => {
-                out.push(a[idx_a]);
-                idx_a += 1;
-            }
-            std::cmp::Ordering::Greater => idx_b += 1,
-            std::cmp::Ordering::Equal => {
-                idx_a += 1;
-                idx_b += 1;
-            }
-        }
-    }
-    if idx_a < a.len() {
-        out.extend_from_slice(&a[idx_a..]);
-    }
-}
-
-define_simd_pair! {
     /// Appends the set difference `a \ b` of two sorted, deduplicated `u16` slices into `out`
     /// using 8-wide `u16x8` SIMD block-skipping and comparison.
     pub fn array_diff_u16_simd / array_diff_u16_simd_with_level(
-        a: &[u16],
-        b: &[u16],
-        out: &mut Vec<u16>,
+        a: &[u16], b: &[u16], out: &mut Vec<u16>,
     ) => array_diff_u16_impl(a, b, out);
-}
 
-#[inline(always)]
-fn array_union_u16_impl<S: Simd>(_simd: S, a: &[u16], b: &[u16], out: &mut Vec<u16>) {
-    let mut idx_a = 0usize;
-    let mut idx_b = 0usize;
-
-    while idx_a < a.len() && idx_b < b.len() {
-        if idx_a + 8 <= a.len() && a[idx_a + 7] < b[idx_b] {
-            out.extend_from_slice(&a[idx_a..idx_a + 8]);
-            idx_a += 8;
-            continue;
-        }
-        if idx_b + 8 <= b.len() && b[idx_b + 7] < a[idx_a] {
-            out.extend_from_slice(&b[idx_b..idx_b + 8]);
-            idx_b += 8;
-            continue;
-        }
-        match a[idx_a].cmp(&b[idx_b]) {
-            std::cmp::Ordering::Less => {
-                out.push(a[idx_a]);
-                idx_a += 1;
-            }
-            std::cmp::Ordering::Greater => {
-                out.push(b[idx_b]);
-                idx_b += 1;
-            }
-            std::cmp::Ordering::Equal => {
-                out.push(a[idx_a]);
-                idx_a += 1;
-                idx_b += 1;
-            }
-        }
-    }
-    if idx_a < a.len() {
-        out.extend_from_slice(&a[idx_a..]);
-    }
-    if idx_b < b.len() {
-        out.extend_from_slice(&b[idx_b..]);
-    }
-}
-
-define_simd_pair! {
     /// Appends the sorted deduplicated union `a | b` of two sorted `u16` slices into `out`
     /// using 8-wide block-skipping fast copy.
     pub fn array_union_u16_simd / array_union_u16_simd_with_level(
-        a: &[u16],
-        b: &[u16],
-        out: &mut Vec<u16>,
+        a: &[u16], b: &[u16], out: &mut Vec<u16>,
     ) => array_union_u16_impl(a, b, out);
 }

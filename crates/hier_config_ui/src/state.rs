@@ -138,39 +138,25 @@ impl StudioQuery {
         fold: bool,
         preserve_focus: bool,
     ) -> String {
-        let coi = preserve_focus
-            .then(|| {
-                self.coi
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(ToString::to_string)
-            })
-            .flatten();
+        let trimmed = |opt: &Option<String>| {
+            opt.as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+        };
+        let coi = preserve_focus.then(|| trimmed(&self.coi)).flatten();
         let expand_cohort = preserve_focus
-            .then(|| {
-                self.expand_cohort
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(ToString::to_string)
-            })
+            .then(|| trimmed(&self.expand_cohort))
             .flatten();
-        let coi_hops = if coi.is_some() { self.coi_hops } else { None };
         let q = Self {
             snapshot: Some(snapshot_id.to_string()),
             tab: Some("topology".to_string()),
             lens: Some(lens.to_string()),
-            group_by: self
-                .group_by
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(ToString::to_string),
+            group_by: trimmed(&self.group_by),
             include_mgmt: self.include_mgmt,
             fold: Some(fold),
+            coi_hops: coi.as_ref().and(self.coi_hops),
             coi,
-            coi_hops,
             expand_cohort,
             ..Self::default()
         };

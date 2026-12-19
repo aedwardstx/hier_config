@@ -79,13 +79,7 @@ impl Layer3Topology {
     /// Synthesizes Layer 3 adjacencies for `snapshot`, scoped by `layer2` when explicit L1 exists.
     pub fn synthesize(snapshot: &NetworkSnapshot, layer2: &Layer2Topology) -> Self {
         let active_l1 = snapshot.synthesize_layer1();
-        let has_tunnels = snapshot.devices().values().any(|d| {
-            d.neutral
-                .interfaces
-                .values()
-                .any(|i| i.is_enabled() && i.tunnel.is_some())
-        });
-        let tunnel_edges = if has_tunnels {
+        let tunnel_edges = if snapshot.has_enabled_tunnels() {
             synthesize_tunnel_edges(snapshot)
         } else {
             Vec::new()
@@ -210,44 +204,35 @@ fn collect_subnet_buckets(snapshot: &NetworkSnapshot) -> HashMap<IpPrefix, Vec<L
 
     for (device_name, device) in snapshot.devices() {
         let explicit_vlans = snapshot.device_requires_explicit_vlan_definition(device_name, device);
-        for iface in device.neutral.interfaces.values() {
-            let has_ip = !iface.ipv4_addresses().is_empty() || !iface.ipv6_addresses().is_empty();
-            if !iface.is_enabled()
-                || !has_ip
-                || iface.bundle_id.is_some()
-                || iface.tunnel.is_some()
-                || is_switchport_l2(iface)
+        for iface in device.neutral.interfaces.values().filter(|i| {
+            i.is_enabled()
+                && i.bundle_id.is_none()
+                && i.tunnel.is_none()
+                && !is_switchport_l2(i)
+                && (!i.ipv4_addresses().is_empty() || !i.ipv6_addresses().is_empty())
+        }) {
+            if parse_svi_vlan(&iface.name)
+                .is_some_and(|v| !device_vlan_is_active(device, explicit_vlans, v))
             {
                 continue;
             }
-            if let Some(svi_vlan) = parse_svi_vlan(&iface.name)
-                && !device_vlan_is_active(device, explicit_vlans, svi_vlan)
-            {
-                continue;
-            }
-
-            let vrf = iface.vrf().unwrap_or(DEFAULT_VRF);
             insert_interface_prefixes(
                 &mut buckets,
-                device_name.as_str(),
-                iface.name.as_str(),
-                vrf,
+                device_name,
+                &iface.name,
+                iface.vrf().unwrap_or(DEFAULT_VRF),
                 iface.ipv4_addresses(),
                 iface.ipv6_addresses(),
             );
         }
     }
 
-    for host in snapshot.hosts().values() {
-        if !host.enabled {
-            continue;
-        }
-        let vrf = host.effective_vrf();
+    for host in snapshot.hosts().values().filter(|h| h.enabled) {
         insert_interface_prefixes(
             &mut buckets,
-            host.name.as_str(),
-            host.interface.as_str(),
-            vrf,
+            &host.name,
+            &host.interface,
+            host.effective_vrf(),
             &host.ipv4_addresses,
             &host.ipv6_addresses,
         );
@@ -396,22 +381,16 @@ fn insert_bidir_l3(
     a: (&NodeInterface, IpAddr, IpPrefix, &str),
     b: (&NodeInterface, IpAddr, IpPrefix, &str),
 ) {
-    edges.insert(Layer3Edge::new(
-        a.0.clone(),
-        b.0.clone(),
-        a.1,
-        b.1,
-        a.2,
-        a.3.to_string(),
-    ));
-    edges.insert(Layer3Edge::new(
-        b.0.clone(),
-        a.0.clone(),
-        b.1,
-        a.1,
-        b.2,
-        b.3.to_string(),
-    ));
+    for (s, d) in [(a, b), (b, a)] {
+        edges.insert(Layer3Edge::new(
+            s.0.clone(),
+            d.0.clone(),
+            s.1,
+            d.1,
+            s.2,
+            s.3.to_string(),
+        ));
+    }
 }
 
 fn insert_l3_edge_pair(

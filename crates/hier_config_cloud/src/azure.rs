@@ -5,22 +5,22 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, Ipv4Addr};
 
 use crate::cloud_common::{
-    CloudLbSpec, EbgpPeerSpec, acl_any, acl_rule, add_ebgp_peer_iface,
-    add_p2p_iface as add_azure_p2p_iface, attach_host_endpoint, bgp_neighbor, build_cloud_lb_pair,
-    cloud_models, define_cloud_json_loaders, exchange_peering_prefixes, flush_l1_edges,
-    insert_ipv4_acl, insert_lb_pair, link_p2p_devices, link_peered_vpcs, new_cloud_router, nh_v4,
-    parse_cloud_proto, parse_lb_proto_num, parse_opt_v4_prefix, parse_port_range_token,
-    push_default_route_v4, push_l1_edge, push_route_v4,
-    push_unique_static_route as push_unique_azure_route, register_cloud_device,
-    upsert_default_bgp_neighbor,
+    CloudLbSpec, EbgpPeerSpec, acl_any, acl_rule, add_ebgp_peer_iface, add_iface_v4,
+    add_p2p_iface as add_azure_p2p_iface, apply_vpc_peering_pair, attach_host_endpoint,
+    build_cloud_lb_pair, cloud_models, define_cloud_json_loaders, fallback_internal_asn,
+    first_usable_ip, flush_l1_edges, insert_acl_list, insert_ipv4_acl, insert_lb_pair,
+    insert_pbr_policy, link_internal_bgp_handoff, link_p2p_devices, new_cloud_router, nh_v4,
+    parse_allow_action, parse_cloud_proto, parse_lb_proto_num, parse_opt_v4_prefix,
+    parse_port_range_token, push_default_route_v4, push_l1_edge, push_route_v4,
+    push_unique_static_route as push_unique_azure_route, register_all_devices,
+    register_cloud_device,
 };
 use hier_config_ir::load_balancer::SnatMode;
-use hier_config_ir::policy_fwd::{PbrEntry, PbrPolicy};
+use hier_config_ir::policy_fwd::PbrEntry;
 use hier_config_ir::primitives::{IpPrefix, Ipv4Prefix};
 use hier_config_ir::routing::BgpProcess;
 use hier_config_ir::schema::{
-    AclAction, AclLine, DEFAULT_VRF, IpAccessList, NeutralConfig, NeutralInterface,
-    StaticRouteNextHop,
+    AclAction, AclLine, DEFAULT_VRF, IpAccessList, NeutralConfig, StaticRouteNextHop,
 };
 use hier_config_topology::{Layer1Edge, NetworkSnapshot};
 use serde::{Deserialize, Serialize};
@@ -278,34 +278,27 @@ pub fn lower_azure_into_snapshot(snapshot: &mut NetworkSnapshot, az: &AzureSnaps
             if vnet.address_prefixes.is_empty() {
                 prefixes.push(pfx);
             }
-            let gw_ip = Ipv4Addr::from(u32::from(pfx.network()) + 1);
+            let gw_ip = first_usable_ip(pfx);
             let Ok(gw_pfx) = Ipv4Prefix::new(gw_ip, pfx.prefix_len()) else {
                 continue;
             };
-            let mut iface = NeutralInterface::new(sub.name.clone());
-            iface.l3_mut().ipv4_addresses.push(gw_pfx);
-
+            let (mut in_name, mut out_name) = (None, None);
             if let Some(nsg_name) = &sub.nsg_name
                 && let Some(nsg) = nsg_by_name.get(nsg_name.as_str())
             {
                 let (in_acl, out_acl) = lower_nsg(nsg);
                 if !in_acl.lines.is_empty() {
-                    iface.security_mut().ingress_ipv4_acl = Some(in_acl.name.clone());
-                    model
-                        .security_mut()
-                        .ipv4_acls
-                        .insert(in_acl.name.clone(), in_acl);
+                    in_name = Some(in_acl.name.clone());
+                    insert_acl_list(&mut model, in_acl);
                 }
                 if !out_acl.lines.is_empty() {
-                    iface.security_mut().egress_ipv4_acl = Some(out_acl.name.clone());
-                    model
-                        .security_mut()
-                        .ipv4_acls
-                        .insert(out_acl.name.clone(), out_acl);
+                    out_name = Some(out_acl.name.clone());
+                    insert_acl_list(&mut model, out_acl);
                 }
             }
-
-            model.interfaces.insert(sub.name.clone(), iface);
+            let iface = add_iface_v4(&mut model, &sub.name, gw_pfx);
+            iface.security_mut().ingress_ipv4_acl = in_name;
+            iface.security_mut().egress_ipv4_acl = out_name;
             subnet_gw.insert(
                 (vnet.name.clone(), sub.name.clone()),
                 (gw_ip, pfx.prefix_len()),
@@ -348,19 +341,14 @@ pub fn lower_azure_into_snapshot(snapshot: &mut NetworkSnapshot, az: &AzureSnaps
         let policy_acl = lower_azure_firewall_acl(fw);
         let acl_name_opt = (!policy_acl.lines.is_empty()).then(|| {
             let name = policy_acl.name.clone();
-            fw_m.security_mut()
-                .ipv4_acls
-                .insert(name.clone(), policy_acl);
+            insert_acl_list(&mut fw_m, policy_acl);
             name
         });
 
-        let mut iface = NeutralInterface::new(fw.subnet_name.clone());
-        iface.l3_mut().ipv4_addresses.push(fw_pfx);
-        iface
+        add_iface_v4(&mut fw_m, &fw.subnet_name, fw_pfx)
             .security_mut()
             .ingress_ipv4_acl
             .clone_from(&acl_name_opt);
-        fw_m.interfaces.insert(fw.subnet_name.clone(), iface);
 
         push_default_route_v4(&mut fw_m, nh_v4(gw_ip));
 
@@ -475,13 +463,7 @@ pub fn lower_azure_into_snapshot(snapshot: &mut NetworkSnapshot, az: &AzureSnaps
                 && let Some(model) = vnet_models.get_mut(&vnet.name)
             {
                 let pbr_name = format!("pbr-udr-{}-{}", vnet.name, sub.name);
-                model.overlays_mut().pbr_policies.insert(
-                    pbr_name.clone(),
-                    PbrPolicy {
-                        name: pbr_name.clone(),
-                        entries: same_vnet_pbr_entries,
-                    },
-                );
+                insert_pbr_policy(model, &pbr_name, same_vnet_pbr_entries);
                 if let Some(iface) = model.interfaces.get_mut(&sub.name) {
                     iface.security_mut().pbr_policy = Some(pbr_name);
                 }
@@ -521,12 +503,8 @@ pub fn lower_azure_into_snapshot(snapshot: &mut NetworkSnapshot, az: &AzureSnaps
         &mut extra_l1,
     );
 
-    for (name, model) in vnet_models {
-        register_cloud_device(snapshot, name, model);
-    }
-    for (name, model) in fw_models {
-        register_cloud_device(snapshot, name, model);
-    }
+    register_all_devices(snapshot, vnet_models);
+    register_all_devices(snapshot, fw_models);
 
     for vm in &az.vms {
         if let Some(&(gw_ip, plen)) = subnet_gw.get(&(vm.vnet_name.clone(), vm.subnet_name.clone()))
@@ -575,11 +553,7 @@ fn lower_azure_express_route_circuits(
         let mut gw_m = new_cloud_router(&gw_name);
 
         let mut bgp = BgpProcess::new(circuit.gateway_asn);
-        let default_vnet_asn = if circuit.gateway_asn == 65_534 {
-            65_533
-        } else {
-            65_534
-        };
+        let default_vnet_asn = fallback_internal_asn(circuit.gateway_asn, 65_534);
 
         let (vnet_ip, gw_ip) = alloc_azure_p2p(p2p_idx);
         bgp.router_id = Some(gw_ip);
@@ -607,17 +581,13 @@ fn lower_azure_express_route_circuits(
                 }
             }
 
-            // Internal eBGP handoff so dynamically learned on-prem BGP routes populate the VNet RIB.
-            bgp.neighbors.insert(
-                IpAddr::V4(vnet_ip),
-                bgp_neighbor(vnet_ip, effective_vnet_asn, true),
-            );
-            upsert_default_bgp_neighbor(
+            link_internal_bgp_handoff(
+                &mut bgp,
+                circuit.gateway_asn,
                 vnet,
                 effective_vnet_asn,
                 vnet_ip,
                 gw_ip,
-                bgp_neighbor(gw_ip, circuit.gateway_asn, false),
             );
         }
 
@@ -672,38 +642,18 @@ fn lower_azure_vnet_peerings(
         }) {
             continue;
         }
-        let a = p.local_vnet_name.clone();
-        let b = p.remote_vnet_name.clone();
-        if a.is_empty() || b.is_empty() || a == b {
-            continue;
+        if apply_vpc_peering_pair(
+            vnet_models,
+            vnet_prefixes,
+            &p.local_vnet_name,
+            &p.remote_vnet_name,
+            &mut created_pairs,
+            &mut peering_next_hop,
+            extra_l1,
+            || alloc_azure_p2p(p2p_idx),
+        ) {
+            active_peerings.push(p);
         }
-        if !vnet_models.contains_key(&a) || !vnet_models.contains_key(&b) {
-            continue;
-        }
-
-        let pair_key = if a < b {
-            (a.clone(), b.clone())
-        } else {
-            (b.clone(), a.clone())
-        };
-        if created_pairs.insert(pair_key) {
-            let (ip_a, ip_b) = alloc_azure_p2p(p2p_idx);
-            link_peered_vpcs(
-                vnet_models,
-                &a,
-                &b,
-                ip_a,
-                ip_b,
-                &mut peering_next_hop,
-                extra_l1,
-            );
-        }
-
-        // Direct (non-transitive) address-prefix exchange between peered VNets.
-        exchange_peering_prefixes(vnet_models, vnet_prefixes, &peering_next_hop, &a, &b);
-        exchange_peering_prefixes(vnet_models, vnet_prefixes, &peering_next_hop, &b, &a);
-
-        active_peerings.push(p);
     }
 
     apply_azure_gateway_transit(
@@ -772,10 +722,7 @@ fn lower_azure_firewall_acl(fw: &AzureFirewall) -> IpAccessList {
 
     let mut lines = Vec::new();
     for rule in rules {
-        let action = match rule.action.trim().to_ascii_lowercase().as_str() {
-            "allow" | "permit" => AclAction::Permit,
-            _ => AclAction::Deny,
-        };
+        let action = parse_allow_action(&rule.action);
         let protocol = parse_cloud_proto(&rule.protocol);
         let mut dst_ports = Vec::new();
         for port_spec in &rule.destination_ports {
@@ -830,11 +777,7 @@ fn lower_nsg(nsg: &AzureNsg) -> (IpAccessList, IpAccessList) {
 }
 
 fn lower_nsg_rule(rule: &AzureNsgRule) -> AclLine {
-    let action = if rule.access.eq_ignore_ascii_case("Allow") {
-        AclAction::Permit
-    } else {
-        AclAction::Deny
-    };
+    let action = parse_allow_action(&rule.access);
     let protocol = parse_cloud_proto(&rule.protocol);
     let src_prefix = parse_opt_v4_prefix(&rule.source_address_prefix);
     let dst_prefix = parse_opt_v4_prefix(&rule.destination_address_prefix);

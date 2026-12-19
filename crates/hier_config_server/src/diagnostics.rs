@@ -458,32 +458,28 @@ impl DiagnosticsSink {
         }
 
         let mut ctx = serde_json::Map::new();
-        if let Some(kind) = &req.kind {
-            ctx.insert("kind".to_string(), serde_json::Value::String(kind.clone()));
-        }
-        if let Some(src) = &req.source {
-            ctx.insert(
-                "source".to_string(),
-                serde_json::Value::String(truncate_str(src, MAX_SNIPPET_LEN)),
-            );
-        }
-        if let Some(line) = req.line {
-            ctx.insert("line".to_string(), serde_json::json!(line));
-        }
-        if let Some(col) = req.column {
-            ctx.insert("column".to_string(), serde_json::json!(col));
-        }
-        if let Some(status) = req.status {
-            ctx.insert("status".to_string(), serde_json::json!(status));
-        }
-        if let Some(stack) = &req.stack {
-            ctx.insert(
-                "stack".to_string(),
-                serde_json::Value::String(truncate_str(stack, MAX_SNIPPET_LEN)),
-            );
-        }
-        if let Some(extra) = &req.context {
-            ctx.insert("extra".to_string(), extra.clone());
+        for (k, v) in [
+            ("kind", req.kind.as_deref().map(|s| serde_json::json!(s))),
+            (
+                "source",
+                req.source
+                    .as_deref()
+                    .map(|s| serde_json::json!(truncate_str(s, MAX_SNIPPET_LEN))),
+            ),
+            ("line", req.line.map(|v| serde_json::json!(v))),
+            ("column", req.column.map(|v| serde_json::json!(v))),
+            ("status", req.status.map(|v| serde_json::json!(v))),
+            (
+                "stack",
+                req.stack
+                    .as_deref()
+                    .map(|s| serde_json::json!(truncate_str(s, MAX_SNIPPET_LEN))),
+            ),
+            ("extra", req.context.clone()),
+        ] {
+            if let Some(val) = v {
+                ctx.insert(k.to_string(), val);
+            }
         }
 
         let fingerprint = self.record(
@@ -503,6 +499,13 @@ impl DiagnosticsSink {
         }
     }
 
+    fn log_path_string(&self) -> Option<String> {
+        self.config
+            .log_path
+            .as_ref()
+            .map(|p| p.display().to_string())
+    }
+
     /// Clears the in-memory ring buffer for a fresh capture session.
     pub fn clear(&self) -> ClearDiagnosticsResponse {
         let cleared = self.ring.lock().map_or(0, |mut guard| {
@@ -513,11 +516,7 @@ impl DiagnosticsSink {
         });
         ClearDiagnosticsResponse {
             cleared,
-            log_path: self
-                .config
-                .log_path
-                .as_ref()
-                .map(|p| p.display().to_string()),
+            log_path: self.log_path_string(),
         }
     }
 
@@ -561,11 +560,7 @@ impl DiagnosticsSink {
             group.rank = idx + 1;
         }
 
-        let log_path = self
-            .config
-            .log_path
-            .as_ref()
-            .map(|p| p.display().to_string());
+        let log_path = self.log_path_string();
         let markdown = render_bundle_markdown(
             self.config.enabled,
             log_path.as_deref(),
@@ -800,12 +795,10 @@ fn redact_auth_headers(line: &str) -> String {
             let end_offset = rest
                 .find([',', ';', '\r', '\n', '"', '}'])
                 .unwrap_or(rest.len());
-            let mut rebuilt = String::with_capacity(current.len());
-            rebuilt.push_str(&current[..value_start]);
-            rebuilt.push(' ');
-            rebuilt.push_str(REDACTED);
-            rebuilt.push_str(&rest[end_offset..]);
-            current = rebuilt;
+            current.replace_range(
+                value_start..value_start + end_offset,
+                &format!(" {REDACTED}"),
+            );
         }
     }
 
@@ -817,8 +810,7 @@ fn redact_auth_headers(line: &str) -> String {
             };
             let val_start = idx + scheme.len();
             let rest = &current[val_start..];
-            let trimmed_ws = rest.len() - rest.trim_start().len();
-            let tok_start = val_start + trimmed_ws;
+            let tok_start = val_start + (rest.len() - rest.trim_start().len());
             let tok_rest = &current[tok_start..];
             if tok_rest.starts_with(REDACTED) {
                 break;
@@ -831,11 +823,7 @@ fn redact_auth_headers(line: &str) -> String {
             if tok_len == 0 {
                 break;
             }
-            let mut rebuilt = String::with_capacity(current.len());
-            rebuilt.push_str(&current[..tok_start]);
-            rebuilt.push_str(REDACTED);
-            rebuilt.push_str(&current[tok_start + tok_len..]);
-            current = rebuilt;
+            current.replace_range(tok_start..tok_start + tok_len, REDACTED);
         }
     }
 
@@ -883,11 +871,7 @@ fn redact_kv_secrets(line: &str) -> String {
 
             if let Some((val_start, val_end)) = find_kv_value_span(&current, after_key) {
                 if &current[val_start..val_end] != REDACTED {
-                    let mut rebuilt = String::with_capacity(current.len());
-                    rebuilt.push_str(&current[..val_start]);
-                    rebuilt.push_str(REDACTED);
-                    rebuilt.push_str(&current[val_end..]);
-                    current = rebuilt;
+                    current.replace_range(val_start..val_end, REDACTED);
                     search_from = val_start + REDACTED.len();
                     continue;
                 }
@@ -982,51 +966,56 @@ fn suggest_fix_entrypoints(
 ) -> Vec<String> {
     let route_str = route.unwrap_or("");
     let lower_msg = message.to_ascii_lowercase();
-    let mut files = Vec::new();
-
-    match category {
+    let mut files: Vec<&'static str> = match category {
         DiagnosticCategory::HttpError => {
-            if route_str.starts_with("/api/v1/") {
-                files.push("crates/hier_config_server/src/http.rs".to_string());
-                files.push("crates/hier_config_server/src/service.rs".to_string());
+            let mut v = if route_str.starts_with("/api/v1/") {
+                vec![
+                    "crates/hier_config_server/src/http.rs",
+                    "crates/hier_config_server/src/service.rs",
+                ]
             } else {
-                files.push("crates/hier_config_ui/src/router.rs".to_string());
-                files.push("crates/hier_config_ui/src/views.rs".to_string());
-            }
+                vec![
+                    "crates/hier_config_ui/src/router.rs",
+                    "crates/hier_config_ui/src/views.rs",
+                ]
+            };
             if lower_msg.contains("auth") || lower_msg.contains("forbidden") {
-                files.push("crates/hier_config_server/src/auth.rs".to_string());
+                v.push("crates/hier_config_server/src/auth.rs");
             }
+            v
         }
         DiagnosticCategory::SlowRequest => {
-            files.push("crates/hier_config_server/src/service.rs".to_string());
-            files.push("crates/hier_config_server/src/registry.rs".to_string());
+            let mut v = vec![
+                "crates/hier_config_server/src/service.rs",
+                "crates/hier_config_server/src/registry.rs",
+            ];
             if route_str.contains("/graph") {
-                files.push("crates/hier_config_viz/src/".to_string());
+                v.push("crates/hier_config_viz/src/");
             }
+            v
         }
-        DiagnosticCategory::ParseWarning => {
-            files.push("crates/hier_config_server/src/datasets.rs".to_string());
-            files.push("crates/hier_config_codecs/src/platforms/".to_string());
-        }
-        DiagnosticCategory::ResidualHotspot => {
-            files.push("crates/hier_config_codecs/src/platforms/".to_string());
-            files.push(".claude/skills/hier-config-codec-gap-audit/SKILL.md".to_string());
-        }
-        DiagnosticCategory::QuestionError => {
-            files.push("crates/hier_config_server/src/questions.rs".to_string());
-            files.push("crates/hier_config_questions/src/".to_string());
-        }
-        DiagnosticCategory::ClientJsError => {
-            files.push("crates/hier_config_ui/src/assets.rs".to_string());
-            files.push("crates/hier_config_ui/src/views.rs".to_string());
-        }
-        DiagnosticCategory::ServerWarning => {
-            files.push("crates/hier_config_server/src/service.rs".to_string());
-            files.push("crates/hier_config_server/src/http.rs".to_string());
-        }
-    }
-
-    files
+        DiagnosticCategory::ParseWarning => vec![
+            "crates/hier_config_server/src/datasets.rs",
+            "crates/hier_config_codecs/src/platforms/",
+        ],
+        DiagnosticCategory::ResidualHotspot => vec![
+            "crates/hier_config_codecs/src/platforms/",
+            ".claude/skills/hier-config-codec-gap-audit/SKILL.md",
+        ],
+        DiagnosticCategory::QuestionError => vec![
+            "crates/hier_config_server/src/questions.rs",
+            "crates/hier_config_questions/src/",
+        ],
+        DiagnosticCategory::ClientJsError => vec![
+            "crates/hier_config_ui/src/assets.rs",
+            "crates/hier_config_ui/src/views.rs",
+        ],
+        DiagnosticCategory::ServerWarning => vec![
+            "crates/hier_config_server/src/service.rs",
+            "crates/hier_config_server/src/http.rs",
+        ],
+    };
+    files.drain(..).map(str::to_string).collect()
 }
 
 fn render_bundle_markdown(
@@ -1101,20 +1090,12 @@ fn render_bundle_markdown(
         );
     }
 
-    let _ = writeln!(md);
-    let _ = writeln!(md, "## Next Steps for AI Coding Agent");
-    let _ = writeln!(md);
-    let _ = writeln!(
+    let _ = write!(
         md,
-        "1. Follow `.claude/skills/hier-config-ui-diag-triage/SKILL.md` to triage Rank #1 first."
-    );
-    let _ = writeln!(
-        md,
-        "2. Reproduce with a failing unit/integration test, fix minimally, and run `cargo test --locked -p hier_config_server -p hier_config_ui`."
-    );
-    let _ = writeln!(
-        md,
-        "3. Reset the buffer via `POST /api/v1/diagnostics/clear` and re-verify zero recurring fingerprints."
+        "\n## Next Steps for AI Coding Agent\n\n\
+         1. Follow `.claude/skills/hier-config-ui-diag-triage/SKILL.md` to triage Rank #1 first.\n\
+         2. Reproduce with a failing unit/integration test, fix minimally, and run `cargo test --locked -p hier_config_server -p hier_config_ui`.\n\
+         3. Reset the buffer via `POST /api/v1/diagnostics/clear` and re-verify zero recurring fingerprints.\n"
     );
 
     md

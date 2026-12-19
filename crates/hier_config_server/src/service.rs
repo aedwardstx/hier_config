@@ -474,8 +474,7 @@ impl ApplicationService {
         offset: usize,
         limit: Option<usize>,
     ) -> Result<Vec<String>, ServerError> {
-        principal.require(Capability::ReadOnly)?;
-        let ds = self.registry.get(id)?;
+        let ds = self.read_dataset(principal, id)?;
         let needle = q
             .map(str::trim)
             .filter(|s| !s.is_empty())
@@ -509,8 +508,7 @@ impl ApplicationService {
         snapshot_id: &str,
         device_name: &str,
     ) -> Result<DeviceModelResponse, ServerError> {
-        principal.require(Capability::ReadOnly)?;
-        let ds = self.registry.get(snapshot_id)?;
+        let ds = self.read_dataset(principal, snapshot_id)?;
         let dev = ds.hydrate_single_device(device_name)?;
 
         // Always serialize with `include_secrets = false` so SecretValue is `"<REDACTED>"`.
@@ -566,9 +564,8 @@ impl ApplicationService {
         device_name: &str,
         req: &TranslateDeviceRequest,
     ) -> Result<TranslateDeviceResponse, ServerError> {
-        principal.require(Capability::ReadOnly)?;
+        let ds = self.read_dataset(principal, snapshot_id)?;
         let target = parse_platform_name(&req.target_platform)?;
-        let ds = self.registry.get(snapshot_id)?;
         let dev = ds.hydrate_single_device(device_name)?;
         let rendered = render_tree(&dev, target, RenderMode::AuditDropResidual)
             .map_err(|err| ServerError::BadRequest(format!("translation failed: {err}")))?;
@@ -600,8 +597,7 @@ impl ApplicationService {
         snapshot_id: &str,
         req: &QuestionRequest,
     ) -> Result<QuestionResponse, ServerError> {
-        principal.require(Capability::ReadOnly)?;
-        let ds = self.registry.get(snapshot_id)?;
+        let ds = self.read_dataset(principal, snapshot_id)?;
         let net = &*ds.network;
         let table = dispatch_question(&ds, &req.question, &req.nodes, &req.params)?;
         let row_count = table.rows().len();
@@ -660,8 +656,7 @@ impl ApplicationService {
         custom_suite: Option<&serde_json::Value>,
         scope_nodes: &[String],
     ) -> Result<AssertionsResponse, ServerError> {
-        principal.require(Capability::ReadOnly)?;
-        let ds = self.registry.get(snapshot_id)?;
+        let ds = self.read_dataset(principal, snapshot_id)?;
         let rev = self.registry.revision();
         let cacheable = custom_suite.is_none() && scope_nodes.is_empty();
         if cacheable && let Some(cached) = self.registry.get_cached_assertions(snapshot_id, rev) {
@@ -705,8 +700,7 @@ impl ApplicationService {
         snapshot_id: &str,
         query: Option<&str>,
     ) -> Result<RelationshipsResponse, ServerError> {
-        principal.require(Capability::ReadOnly)?;
-        let ds = self.registry.get(snapshot_id)?;
+        let ds = self.read_dataset(principal, snapshot_id)?;
         let rev = self.registry.revision();
         let cacheable = query.is_none_or(|q| q.trim().is_empty());
         if cacheable && let Some(cached) = self.registry.get_cached_relationships(snapshot_id, rev)
@@ -724,6 +718,16 @@ impl ApplicationService {
         Ok(resp)
     }
 
+    fn prepare_trace(
+        &self,
+        principal: &Principal,
+        snapshot_id: &str,
+        req: &TraceRequest,
+    ) -> Result<(Arc<crate::datasets::LoadedDataset>, NodeTarget, Packet), ServerError> {
+        let ds = self.read_dataset(principal, snapshot_id)?;
+        Ok((ds, build_node_target(req), build_packet(req)?))
+    }
+
     /// Traces a concrete packet through snapshot `snapshot_id`.
     ///
     /// # Errors
@@ -735,10 +739,7 @@ impl ApplicationService {
         snapshot_id: &str,
         req: &TraceRequest,
     ) -> Result<TraceReportDto, ServerError> {
-        principal.require(Capability::ReadOnly)?;
-        let ds = self.registry.get(snapshot_id)?;
-        let target = build_node_target(req);
-        let packet = build_packet(req)?;
+        let (ds, target, packet) = self.prepare_trace(principal, snapshot_id, req)?;
         let report = ds
             .network
             .trace(target, packet)
@@ -764,10 +765,7 @@ impl ApplicationService {
         snapshot_id: &str,
         req: &TraceRequest,
     ) -> Result<PolicyPathReport, ServerError> {
-        principal.require(Capability::ReadOnly)?;
-        let ds = self.registry.get(snapshot_id)?;
-        let target = build_node_target(req);
-        let packet = build_packet(req)?;
+        let (ds, target, packet) = self.prepare_trace(principal, snapshot_id, req)?;
         ds.network
             .policy_path(target, packet)
             .map_err(|err| ServerError::BadRequest(err.to_string()))
@@ -785,8 +783,7 @@ impl ApplicationService {
         snapshot_id: &str,
         suite_json: &str,
     ) -> Result<AuditSuiteResponse, ServerError> {
-        principal.require(Capability::ReadOnly)?;
-        let ds = self.registry.get(snapshot_id)?;
+        let ds = self.read_dataset(principal, snapshot_id)?;
         let suite = NetworkAuditSuite::from_json(suite_json)
             .map_err(|err| ServerError::BadRequest(format!("invalid audit suite JSON: {err}")))?;
         let report: AuditReport = ds
@@ -794,8 +791,7 @@ impl ApplicationService {
             .audit(&suite)
             .map_err(|err| ServerError::BadRequest(err.to_string()))?;
         let sarif = audit_report_to_sarif(snapshot_id, &report);
-        let report_val =
-            serde_json::to_value(&report).map_err(|err| ServerError::Internal(err.to_string()))?;
+        let report_val = to_json_val(&report)?;
 
         Ok(AuditSuiteResponse {
             snapshot_id: snapshot_id.to_string(),
@@ -821,8 +817,7 @@ impl ApplicationService {
         snapshot_id: &str,
         opts: &GraphOptions,
     ) -> Result<VisualGraph, ServerError> {
-        principal.require(Capability::ReadOnly)?;
-        let ds = self.registry.get(snapshot_id)?;
+        let ds = self.read_dataset(principal, snapshot_id)?;
         let rev = self.registry.revision();
         let cache_key = GraphCacheKey {
             snapshot_id: snapshot_id.to_string(),
@@ -887,8 +882,7 @@ impl ApplicationService {
         principal: &Principal,
         snapshot_id: &str,
     ) -> Result<FleetHealthResponse, ServerError> {
-        principal.require(Capability::ReadOnly)?;
-        let ds = self.registry.get(snapshot_id)?;
+        let ds = self.read_dataset(principal, snapshot_id)?;
         let rev = self.registry.revision();
         if let Some(cached) = self.registry.get_cached_fleet_health(snapshot_id, rev) {
             return Ok((*cached).clone());
@@ -1114,7 +1108,7 @@ impl ApplicationService {
     }
 }
 
-fn to_json_val<T: Serialize>(val: &T) -> Result<serde_json::Value, ServerError> {
+pub(crate) fn to_json_val<T: Serialize>(val: &T) -> Result<serde_json::Value, ServerError> {
     serde_json::to_value(val).map_err(|err| ServerError::Internal(err.to_string()))
 }
 
@@ -1167,18 +1161,26 @@ fn parse_platform_name(raw: &str) -> Result<Platform, ServerError> {
     })
 }
 
+fn parse_param_or_default<T>(raw: Option<&str>, default: T) -> Result<T, ServerError>
+where
+    T: std::str::FromStr,
+    T::Err: std::fmt::Display,
+{
+    match raw {
+        None | Some("") => Ok(default),
+        Some(s) => s
+            .parse::<T>()
+            .map_err(|err| ServerError::BadRequest(err.to_string())),
+    }
+}
+
 /// Parses a `Lens` from an optional query string parameter (defaulting to `Lens::L3Routing`).
 ///
 /// # Errors
 ///
 /// Returns [`ServerError::BadRequest`] if the lens string is unknown.
 pub fn parse_lens_param(raw: Option<&str>) -> Result<Lens, ServerError> {
-    match raw {
-        None | Some("") => Ok(Lens::L3Routing),
-        Some(s) => s
-            .parse::<Lens>()
-            .map_err(|err| ServerError::BadRequest(err.to_string())),
-    }
+    parse_param_or_default(raw, Lens::L3Routing)
 }
 
 /// Parses a `GroupBy` from an optional query string parameter (defaulting to `GroupBy::ArchitecturalLayer`).
@@ -1187,12 +1189,7 @@ pub fn parse_lens_param(raw: Option<&str>) -> Result<Lens, ServerError> {
 ///
 /// Returns [`ServerError::BadRequest`] if the `group_by` string is unknown.
 pub fn parse_group_by_param(raw: Option<&str>) -> Result<GroupBy, ServerError> {
-    match raw {
-        None | Some("") => Ok(GroupBy::ArchitecturalLayer),
-        Some(s) => s
-            .parse::<GroupBy>()
-            .map_err(|err| ServerError::BadRequest(err.to_string())),
-    }
+    parse_param_or_default(raw, GroupBy::ArchitecturalLayer)
 }
 
 fn build_lazy_fleet_health(

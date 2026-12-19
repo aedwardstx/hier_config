@@ -628,10 +628,7 @@ impl BatfishRefTestRunner {
                         continue;
                     };
                     let (loaded, dataplane) = entry.as_ref();
-                    let differential = params
-                        .get("differential")
-                        .and_then(Value::as_bool)
-                        .unwrap_or(false);
+                    let differential = param_bool(&params, "differential");
                     let ref_payload =
                         self.load_optional_ref(&canonical_root, &canonical_root.join(&ref_rel))?;
                     let expected_rows =
@@ -669,15 +666,11 @@ impl BatfishRefTestRunner {
         }
         let confined_qdir = self.loader.confine_path(&loaded.root, &questions_dir)?;
 
-        let mut question_files: Vec<PathBuf> = read_dir_paths(&confined_qdir)?
+        let question_files: Vec<PathBuf> = crate::sorted_dir_entries(&confined_qdir)
+            .map_err(|err| RefTestError::io(&confined_qdir, err))?
             .into_iter()
-            .filter(|path| {
-                path.extension()
-                    .and_then(|ext| ext.to_str())
-                    .is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
-            })
+            .filter(|path| crate::has_ext(path, "json"))
             .collect();
-        question_files.sort();
 
         let mut cases = Vec::with_capacity(question_files.len());
         for q_path in question_files {
@@ -690,15 +683,9 @@ impl BatfishRefTestRunner {
                 ));
             };
 
-            let raw_class = q_obj
-                .get("class")
-                .and_then(Value::as_str)
-                .unwrap_or("unknown");
+            let raw_class = param_str(q_obj, "class").unwrap_or("unknown");
             let question_kind = map_question_class(raw_class);
-            let differential = q_obj
-                .get("differential")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
+            let differential = param_bool(q_obj, "differential");
 
             let ref_payload =
                 self.load_optional_ref(&loaded.root, &confined_q.with_extension("ref"))?;
@@ -747,14 +734,6 @@ fn read_json_file<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T, RefT
     serde_json::from_str(&raw).map_err(|err| RefTestError::json(path, err))
 }
 
-fn read_dir_paths(dir: &Path) -> Result<Vec<PathBuf>, RefTestError> {
-    let mut paths = Vec::new();
-    for entry in fs::read_dir(dir).map_err(|err| RefTestError::io(dir, err))? {
-        paths.push(entry.map_err(|err| RefTestError::io(dir, err))?.path());
-    }
-    Ok(paths)
-}
-
 fn discover_testrigs(canonical_root: &Path) -> Result<Vec<PathBuf>, RefTestError> {
     let mut found = Vec::new();
     let mut stack = vec![canonical_root.to_path_buf()];
@@ -764,7 +743,7 @@ fn discover_testrigs(canonical_root: &Path) -> Result<Vec<PathBuf>, RefTestError
             found.push(dir);
             continue;
         }
-        for path in read_dir_paths(&dir)? {
+        for path in crate::sorted_dir_entries(&dir).map_err(|err| RefTestError::io(&dir, err))? {
             if path.is_dir() {
                 stack.push(path);
             }
@@ -963,6 +942,10 @@ fn param_str<'a>(params: &'a Map<String, Value>, key: &str) -> Option<&'a str> {
     params.get(key).and_then(Value::as_str)
 }
 
+fn param_bool(params: &Map<String, Value>, key: &str) -> bool {
+    params.get(key).and_then(Value::as_bool).unwrap_or(false)
+}
+
 fn param_list(params: &Map<String, Value>, key: &str) -> Vec<String> {
     parse_filter_list(params.get(key))
 }
@@ -1054,9 +1037,7 @@ fn run_edges_case(
     expected_rows: &[Map<String, Value>],
     dataplane: &Dataplane,
 ) -> Result<(), String> {
-    let edge_type = match params
-        .get("edgeType")
-        .and_then(Value::as_str)
+    let edge_type = match param_str(params, "edgeType")
         .unwrap_or("LAYER3")
         .to_ascii_uppercase()
         .as_str()
@@ -1067,19 +1048,16 @@ fn run_edges_case(
         other => return Err(format!("unsupported edgeType '{other}'")),
     };
 
-    let nodes = parse_filter_list(params.get("nodes"));
     let table = EdgesQuestion::new(edge_type)
-        .with_nodes(nodes)
+        .with_nodes(param_list(params, "nodes"))
         .execute_dataplane(dataplane);
 
     if expected_rows.is_empty() {
         return Ok(());
     }
-
     if edge_type != EdgeType::Layer3 {
         return check_row_count("edges count mismatch", expected_rows.len(), table.len());
     }
-
     compare_layer3_edges(&table, expected_rows)
 }
 
@@ -1147,8 +1125,8 @@ fn run_routes_case(
     dataplane: &Dataplane,
 ) -> Result<(), String> {
     let mut question = RoutesQuestion::new()
-        .with_nodes(parse_filter_list(params.get("nodes")))
-        .with_vrfs(parse_filter_list(params.get("vrfs")));
+        .with_nodes(param_list(params, "nodes"))
+        .with_vrfs(param_list(params, "vrfs"));
 
     let protocols = parse_route_protocols(params.get("protocols"))?;
     if !protocols.is_empty() {
@@ -1454,8 +1432,8 @@ fn run_test_filters_case(
         .and_then(Value::as_object)
         .ok_or_else(|| "missing headers object in testFilters question".to_string())?;
     let flow = parse_concrete_flow_with_snapshot(headers, None, snapshot, 6, 80)?;
-    let node_patterns = parse_filter_list(params.get("nodes"));
-    let filter_patterns = parse_filter_list(params.get("filters"));
+    let node_patterns = param_list(params, "nodes");
+    let filter_patterns = param_list(params, "filters");
 
     let device_table = TestFiltersQuestion::new(flow).execute(snapshot);
     let mut actual_rows: Vec<(String, String, String)> = Vec::new();
@@ -1504,12 +1482,9 @@ fn run_test_filters_case(
         }
     }
 
-    if expected_rows.is_empty() {
-        return Ok(());
-    }
-    check_row_count(
+    check_nonempty_expected_count(
         "testFilters row count mismatch",
-        expected_rows.len(),
+        expected_rows,
         actual_rows.len(),
     )?;
 
@@ -1535,8 +1510,8 @@ fn run_bgp_session_status_case(
     expected_rows: &[Map<String, Value>],
     dataplane: &Dataplane,
 ) -> Result<(), String> {
-    let node_patterns = parse_filter_list(params.get("nodes"));
-    let remote_patterns = parse_filter_list(params.get("remoteNodes"));
+    let node_patterns = param_list(params, "nodes");
+    let remote_patterns = param_list(params, "remoteNodes");
     let table = BgpSessionCompatibilityQuestion::new().execute(dataplane);
 
     let actual_rows: Vec<&AnswerRow> = table
@@ -1550,12 +1525,9 @@ fn run_bgp_session_status_case(
         })
         .collect();
 
-    if expected_rows.is_empty() {
-        return Ok(());
-    }
-    check_row_count(
+    check_nonempty_expected_count(
         "bgpSessionStatus row count mismatch",
-        expected_rows.len(),
+        expected_rows,
         actual_rows.len(),
     )?;
 
@@ -1600,17 +1572,14 @@ fn run_filter_line_reachability_case(
     snapshot: &NetworkSnapshot,
 ) -> Result<(), String> {
     let table = FilterLineReachabilityQuestion::new()
-        .with_nodes(parse_filter_list(params.get("nodes")))
-        .with_filters(parse_filter_list(params.get("filters")))
+        .with_nodes(param_list(params, "nodes"))
+        .with_filters(param_list(params, "filters"))
         .execute(snapshot)
         .map_err(|err| format!("filterLineReachability error: {err}"))?;
 
-    if expected_rows.is_empty() {
-        return Ok(());
-    }
-    check_row_count(
+    check_nonempty_expected_count(
         "filterLineReachability row count mismatch",
-        expected_rows.len(),
+        expected_rows,
         table.len(),
     )?;
 
@@ -1805,9 +1774,9 @@ fn run_ospf_status_case(
     ref_payload: Option<&Value>,
     dataplane: &Dataplane,
 ) -> Result<(), String> {
-    let node_patterns = parse_filter_list(params.get("nodes"));
-    let iface_patterns = parse_filter_list(params.get("interfaces"));
-    let status_patterns = parse_filter_list(params.get("status"));
+    let node_patterns = param_list(params, "nodes");
+    let iface_patterns = param_list(params, "interfaces");
+    let status_patterns = param_list(params, "status");
 
     let mut actual: BTreeSet<(String, String, String)> = BTreeSet::new();
     for (node, dev) in dataplane.snapshot().devices() {
@@ -1937,8 +1906,8 @@ fn run_differential_routes_case(
     reference_dp: &Dataplane,
 ) -> Result<(), String> {
     let mut question = DifferentialRoutesQuestion::new()
-        .with_nodes(parse_filter_list(params.get("nodes")))
-        .with_vrfs(parse_filter_list(params.get("vrfs")));
+        .with_nodes(param_list(params, "nodes"))
+        .with_vrfs(param_list(params, "vrfs"));
     let protocols = parse_route_protocols(params.get("protocols"))?;
     if !protocols.is_empty() {
         question = question.with_protocols(protocols);
@@ -1989,14 +1958,10 @@ fn run_ip_owners_case(
     expected_rows: &[Map<String, Value>],
     dataplane: &Dataplane,
 ) -> Result<(), String> {
-    let duplicates_only = params
-        .get("duplicatesOnly")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
     let table = IpOwnersQuestion::new()
         .with_nodes(param_list(params, "nodes"))
         .with_vrfs(param_list(params, "vrfs"))
-        .with_duplicates_only(duplicates_only)
+        .with_duplicates_only(param_bool(params, "duplicatesOnly"))
         .execute(dataplane);
     for exp in expected_rows {
         let (n, v, iface, ip) = (
@@ -2025,16 +1990,14 @@ fn run_lpm_routes_case(
     expected_rows: &[Map<String, Value>],
     dataplane: &Dataplane,
 ) -> Result<(), String> {
-    let ip_raw = params
-        .get("ip")
-        .and_then(Value::as_str)
+    let ip_raw = param_str(params, "ip")
         .ok_or_else(|| "missing ip parameter in lpmRoutes question".to_string())?;
     let ip: IpAddr = ip_raw
         .parse()
         .map_err(|err| format!("invalid lpmRoutes ip '{ip_raw}': {err}"))?;
     let table = LpmRoutesQuestion::new(ip)
-        .with_nodes(parse_filter_list(params.get("nodes")))
-        .with_vrfs(parse_filter_list(params.get("vrfs")))
+        .with_nodes(param_list(params, "nodes"))
+        .with_vrfs(param_list(params, "vrfs"))
         .execute(dataplane);
     compare_node_vrf_network_rows("lpmRoutes", &table, expected_rows)
 }
@@ -2045,8 +2008,8 @@ fn run_bgp_rib_case(
     dataplane: &Dataplane,
 ) -> Result<(), String> {
     let mut question = BgpRibQuestion::new()
-        .with_nodes(parse_filter_list(params.get("nodes")))
-        .with_vrfs(parse_filter_list(params.get("vrfs")));
+        .with_nodes(param_list(params, "nodes"))
+        .with_vrfs(param_list(params, "vrfs"));
     if let Some(parsed) = parse_optional_prefix(params, "bgpRib")? {
         question = question.with_prefix(parsed);
     }
@@ -2059,9 +2022,7 @@ fn run_test_route_policies_case(
     expected_rows: &[Map<String, Value>],
     snapshot: &NetworkSnapshot,
 ) -> Result<(), String> {
-    let direction = match params
-        .get("direction")
-        .and_then(Value::as_str)
+    let direction = match param_str(params, "direction")
         .unwrap_or("IN")
         .to_ascii_uppercase()
         .as_str()
@@ -2077,8 +2038,7 @@ fn run_test_route_policies_case(
         .unwrap_or_default();
     let first_route = input_routes.first().and_then(Value::as_object);
     let prefix_str = first_route
-        .and_then(|r| r.get("network"))
-        .and_then(Value::as_str)
+        .and_then(|r| param_str(r, "network"))
         .unwrap_or("192.0.2.0/24");
     let prefix: IrIpPrefix = prefix_str
         .parse()
@@ -2092,17 +2052,15 @@ fn run_test_route_policies_case(
             ctx.metric = u32::try_from(med).unwrap_or(u32::MAX);
         }
         if let Some(comms) = r.get("communities").and_then(Value::as_array) {
-            for c in comms {
-                if let Some(s) = c.as_str() {
-                    ctx.communities.insert(s.to_string());
-                }
+            for c in comms.iter().filter_map(Value::as_str) {
+                ctx.communities.insert(c.to_string());
             }
         }
     }
 
     let table = TestRoutePoliciesQuestion::new(ctx)
-        .with_nodes(parse_filter_list(params.get("nodes")))
-        .with_policies(parse_filter_list(params.get("policies")))
+        .with_nodes(param_list(params, "nodes"))
+        .with_policies(param_list(params, "policies"))
         .with_direction(direction)
         .execute(snapshot);
     for exp in expected_rows {
@@ -2130,9 +2088,7 @@ fn run_search_filters_case(
     expected_rows: &[Map<String, Value>],
     snapshot: &NetworkSnapshot,
 ) -> Result<(), String> {
-    let action = match params
-        .get("action")
-        .and_then(Value::as_str)
+    let action = match param_str(params, "action")
         .unwrap_or("PERMIT")
         .to_ascii_uppercase()
         .as_str()
@@ -2141,22 +2097,15 @@ fn run_search_filters_case(
         _ => AclAction::Permit,
     };
     let mut question = SearchFiltersQuestion::new(action)
-        .with_nodes(parse_filter_list(params.get("nodes")))
-        .with_filters(parse_filter_list(params.get("filters")));
+        .with_nodes(param_list(params, "nodes"))
+        .with_filters(param_list(params, "filters"));
     if let Some(headers) = params.get("headers").and_then(Value::as_object) {
         question = question.with_headers(parse_header_constraint(headers)?);
     }
     let table = question
         .execute(snapshot)
         .map_err(|err| format!("searchFilters error: {err}"))?;
-    if expected_rows.is_empty() {
-        return Ok(());
-    }
-    check_row_count(
-        "searchFilters count mismatch",
-        expected_rows.len(),
-        table.len(),
-    )
+    check_nonempty_expected_count("searchFilters count mismatch", expected_rows, table.len())
 }
 
 fn run_bidirectional_traceroute_case(
@@ -2959,22 +2908,23 @@ mod tests {
         assert!(extract_string_array(Some(&json!(42))).is_empty());
     }
 
-    fn empty_loaded(snapshot: NetworkSnapshot) -> LoadedSnapshot {
-        LoadedSnapshot {
-            snapshot,
+    fn empty_ctx() -> (LoadedSnapshot, Dataplane) {
+        let snap = NetworkSnapshot::new();
+        let dp = Dataplane::from_snapshot(&snap);
+        let loaded = LoadedSnapshot {
+            snapshot: snap,
             root: PathBuf::new(),
             device_platforms: BTreeMap::new(),
             host_extra_filters: BTreeMap::new(),
             files_loaded: 0,
             bytes_loaded: 0,
-        }
+        };
+        (loaded, dp)
     }
 
     #[test]
     fn comparators_and_error_branches() {
-        let snap = NetworkSnapshot::new();
-        let loaded = empty_loaded(snap.clone());
-        let dp = Dataplane::from_snapshot(&snap);
+        let (loaded, dp) = empty_ctx();
 
         check_cases!(&loaded, &dp, None;
             "edges", false, json!({"edgeType": "LAYER1"}), [] => true;
@@ -3057,9 +3007,7 @@ mod tests {
             jrows(json!({"Traces": [{"disposition": "ACCEPTED", "hops": [{"node": "r1"}]}]}));
         assert!(compare_trace_rows(&one_trace, &exp_trace, "hops").is_err());
 
-        let snap = NetworkSnapshot::new();
-        let loaded = empty_loaded(snap.clone());
-        let dp = Dataplane::from_snapshot(&snap);
+        let (loaded, dp) = empty_ctx();
         check_cases!(&loaded, &dp, None;
             "test_filters", false, json!({"headers": {"dstIps": "192.0.2.1"}}), [] => true;
             "test_filters", false, json!({"headers": {"dstIps": "192.0.2.1"}}), [json!({})] => false;
@@ -3117,9 +3065,7 @@ mod tests {
 
     #[test]
     fn traceroute_reachability_and_filter_edge_cases() {
-        let snap = NetworkSnapshot::new();
-        let empty = empty_loaded(snap.clone());
-        let dp = Dataplane::from_snapshot(&snap);
+        let (empty, dp) = empty_ctx();
 
         check_cases!(&empty, &dp, None;
             "traceroute", false, json!({}), [] => false;

@@ -71,16 +71,20 @@ where
         .map_err(|err| ServerError::Internal(format!("blocking task failed: {err}")))?
 }
 
+fn service_with_diag(state: &AppState) -> ApplicationService {
+    ApplicationService::with_diagnostics(
+        Arc::clone(&state.registry),
+        Arc::clone(&state.diagnostics),
+    )
+}
+
 async fn studio_page_handler(
     State(state): State<Arc<AppState>>,
     Extension(principal): Extension<Principal>,
     Query(query): Query<StudioQuery>,
 ) -> Result<Html<String>, ServerError> {
     let html = run_blocking(move || {
-        let svc = ApplicationService::with_diagnostics(
-            Arc::clone(&state.registry),
-            Arc::clone(&state.diagnostics),
-        );
+        let svc = service_with_diag(&state);
         let data = build_page_data(&svc, &principal, state.auth.read_only, query, None, None)?;
         Ok(render_studio_html(data))
     })
@@ -117,10 +121,7 @@ async fn stage_form_handler(
     Form(form): Form<StageForm>,
 ) -> Result<Html<String>, ServerError> {
     let html = run_blocking(move || {
-        let svc = ApplicationService::with_diagnostics(
-            Arc::clone(&state.registry),
-            Arc::clone(&state.diagnostics),
-        );
+        let svc = service_with_diag(&state);
         let mut cli_patches = BTreeMap::new();
         cli_patches.insert(form.device, form.cli_patch);
         let created = svc.create_stage(

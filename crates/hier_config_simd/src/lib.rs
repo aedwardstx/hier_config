@@ -69,34 +69,54 @@ pub fn simd_level() -> Level {
     *SIMD_LEVEL.get_or_init(Level::new)
 }
 
-/// Generates a paired `(explicit-level, runtime-dispatched)` SIMD wrapper around
-/// a generic `fn<S: Simd>(simd: S, ...)` kernel.
+/// Splits a 128-bit integer into `(high_64, low_64)`.
+#[allow(clippy::cast_possible_truncation)]
+#[inline]
+pub(crate) const fn split_u128(value: u128) -> (u64, u64) {
+    ((value >> 64) as u64, value as u64)
+}
+
+/// Calls `f(bit_index)` for each set bit in `mask`, from least to most significant.
+#[inline]
+pub(crate) fn for_each_set_bit(mut mask: u64, mut f: impl FnMut(usize)) {
+    while mask != 0 {
+        f(mask.trailing_zeros() as usize);
+        mask &= mask - 1;
+    }
+}
+
+/// Generates paired `(explicit-level, runtime-dispatched)` SIMD wrappers around
+/// generic `fn<S: Simd>(simd: S, ...)` kernels.
 #[macro_export]
 #[doc(hidden)]
 macro_rules! __define_simd_pair {
     (
-        $(#[$meta:meta])*
-        pub fn $simd_fn:ident / $level_fn:ident $(<$($gen:ident),+>)? (
-            $($arg:ident : $ty:ty),* $(,)?
-        ) $(-> $ret:ty)?
-        => $kernel:ident ( $($karg:expr),* $(,)? );
+        $(
+            $(#[$meta:meta])*
+            pub fn $simd_fn:ident / $level_fn:ident $(<$($gen:ident),+>)? (
+                $($arg:ident : $ty:ty),* $(,)?
+            ) $(-> $ret:ty)?
+            => $kernel:ident ( $($karg:expr),* $(,)? );
+        )*
     ) => {
-        $(#[$meta])*
-        #[inline]
-        pub fn $level_fn $(<$($gen),+>)? (
-            level: fearless_simd::Level,
-            $($arg : $ty),*
-        ) $(-> $ret)? {
-            fearless_simd::dispatch!(level, simd => $kernel(simd, $($karg),*))
-        }
+        $(
+            $(#[$meta])*
+            #[inline]
+            pub fn $level_fn $(<$($gen),+>)? (
+                level: fearless_simd::Level,
+                $($arg : $ty),*
+            ) $(-> $ret)? {
+                fearless_simd::dispatch!(level, simd => $kernel(simd, $($karg),*))
+            }
 
-        $(#[$meta])*
-        #[inline]
-        pub fn $simd_fn $(<$($gen),+>)? (
-            $($arg : $ty),*
-        ) $(-> $ret)? {
-            $level_fn($crate::simd_level(), $($arg),*)
-        }
+            $(#[$meta])*
+            #[inline]
+            pub fn $simd_fn $(<$($gen),+>)? (
+                $($arg : $ty),*
+            ) $(-> $ret)? {
+                $level_fn($crate::simd_level(), $($arg),*)
+            }
+        )*
     };
 }
 pub(crate) use __define_simd_pair as define_simd_pair;

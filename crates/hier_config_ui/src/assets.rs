@@ -222,36 +222,17 @@ tbody tr:hover { background: var(--accent-soft); }
 .empty-ok { display: flex; align-items: center; gap: 8px; padding: 12px 14px; border-radius: var(--radius-md); background: var(--ok-soft); border: 1px solid rgba(34, 197, 94, 0.35); color: var(--ok); font-weight: 600; font-size: 12.5px; }
 @media (max-width: 1120px) { .grid-3, .grid-3-explorer { grid-template-columns: 1fr; } }
 /* Structured Value Renderer & Drill-Down UI */
-.sv-root { display: flex; flex-direction: column; gap: 6px; }
+.sv-root, .sv-list { display: flex; flex-direction: column; gap: 6px; }
 .sv-chips { display: flex; flex-wrap: wrap; gap: 4px; align-items: center; }
-.sv-list { display: flex; flex-direction: column; gap: 6px; }
-.sv-item {
-  padding: 6px 8px; border-radius: var(--radius-sm);
-  background: rgba(148, 163, 184, 0.06); border: 1px solid var(--border);
-  display: flex; flex-direction: column; gap: 4px;
-}
+.sv-item { padding: 6px 8px; border-radius: var(--radius-sm); background: rgba(148, 163, 184, 0.06); border: 1px solid var(--border); display: flex; flex-direction: column; gap: 4px; }
 .sv-item-head { display: flex; flex-wrap: wrap; align-items: center; gap: 5px; }
-.sv-subcard {
-  padding: 7px 9px; border-radius: var(--radius-sm);
-  background: var(--surface-2); border: 1px solid var(--border);
-  display: flex; flex-direction: column; gap: 5px;
-}
-.sv-subcard-head {
-  display: flex; align-items: center; justify-content: space-between; gap: 6px;
-  font-size: 12px; padding-bottom: 3px; border-bottom: 1px solid var(--border);
-}
+.sv-subcard { padding: 7px 9px; border-radius: var(--radius-sm); background: var(--surface-2); border: 1px solid var(--border); display: flex; flex-direction: column; gap: 5px; }
+.sv-subcard-head { display: flex; align-items: center; justify-content: space-between; gap: 6px; font-size: 12px; padding-bottom: 3px; border-bottom: 1px solid var(--border); }
 .sv-kv { display: grid; grid-template-columns: auto 1fr; gap: 4px 10px; font-size: 11.5px; }
-.sv-source-line {
-  font-size: 10.5px; color: var(--muted); padding: 3px 6px; border-radius: 4px;
-  background: rgba(15, 23, 42, 0.35); border: 1px solid var(--border); word-break: break-all;
-}
+.sv-source-line { font-size: 10.5px; color: var(--muted); padding: 3px 6px; border-radius: 4px; background: rgba(15, 23, 42, 0.35); border: 1px solid var(--border); word-break: break-all; }
 [data-theme="light"] .sv-source-line { background: rgba(15, 23, 42, 0.05); }
 .sv-raw-toggle { margin-top: 4px; }
-.drill-chip {
-  cursor: pointer; border: 1px solid var(--border-strong); background: var(--surface-2);
-  color: var(--text); transition: border-color 140ms ease, background 140ms ease, transform 120ms ease;
-  font-size: 11px; padding: 2px 7px; border-radius: 999px; display: inline-flex; align-items: center; gap: 4px;
-}
+.drill-chip { cursor: pointer; border: 1px solid var(--border-strong); background: var(--surface-2); color: var(--text); transition: border-color 140ms ease, background 140ms ease, transform 120ms ease; font-size: 11px; padding: 2px 7px; border-radius: 999px; display: inline-flex; align-items: center; gap: 4px; }
 .drill-chip:hover { border-color: var(--accent); background: rgba(56, 189, 248, 0.14); color: var(--text); }
 .policy-chip-in { border-color: rgba(56, 189, 248, 0.45); color: var(--accent); }
 .policy-chip-out { border-color: rgba(168, 85, 247, 0.45); color: #c084fc; }
@@ -260,14 +241,8 @@ tbody tr:hover { background: var(--accent-soft); }
 .policy-undef { border-color: rgba(245, 158, 11, 0.55); background: rgba(245, 158, 11, 0.12); color: var(--warn); }
 tr.drill-row { cursor: pointer; transition: background 120ms ease; }
 tr.drill-row:hover { background: rgba(56, 189, 248, 0.08); }
-.drill-breadcrumbs {
-  display: flex; flex-wrap: wrap; align-items: center; gap: 4px;
-  font-size: 11px; color: var(--muted); margin-bottom: 4px;
-}
-.drill-crumb {
-  background: none; border: none; padding: 1px 4px; color: var(--accent);
-  cursor: pointer; font-size: 11px; border-radius: 4px;
-}
+.drill-breadcrumbs { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; font-size: 11px; color: var(--muted); margin-bottom: 4px; }
+.drill-crumb { background: none; border: none; padding: 1px 4px; color: var(--accent); cursor: pointer; font-size: 11px; border-radius: 4px; }
 .drill-crumb:hover { background: rgba(56, 189, 248, 0.12); text-decoration: underline; }
 .bgp-nbr-table th:first-child, .bgp-nbr-table td:first-child { white-space: nowrap; min-width: 118px; }
 @media (max-width: 900px) { .grid-2 { grid-template-columns: 1fr; } .canvas-stage { height: 50vh; min-height: 360px; } }
@@ -475,6 +450,18 @@ pub const STUDIO_JS: &str = r##"
     ).join('') + `</div>`;
   };
 
+  const rawJsonToggle = (label, val, maxH = 220, marginTop = 6) => {
+    const raw = typeof val === 'string' ? val : JSON.stringify(val, null, 2);
+    return `<details class="sv-raw-toggle" style="margin-top:${marginTop}px;"><summary class="muted" style="cursor:pointer;font-size:11.5px;margin-top:6px;">Raw JSON: ${escapeHtml(label)}</summary>` +
+      `<pre style="max-height:${maxH}px;margin-top:6px;">${escapeHtml(raw)}</pre></details>`;
+  };
+  const kvEntriesFrom = (obj, skip = null) =>
+    Object.entries(obj || {})
+      .filter(([k, v]) => (!skip || !skip.has(k)) && v !== null && v !== undefined && v !== '' && !(Array.isArray(v) && !v.length))
+      .map(([k, v]) => [k.replace(/_/g, ' '), v]);
+  const chipsCard = (title, chips, badgeCls = 'pill-accent') =>
+    chips.length ? `<div class="nm-card"><div class="nm-card-title"><span>${title}</span><span class="pill ${badgeCls} mono">${chips.length}</span></div><div class="sv-chips">${chips.join('')}</div></div>` : '';
+
   const renderJsonOrTextDetails = (raw, rawLabel = 'details', dev = '') => {
     const str = typeof raw === 'string' ? raw.trim() : '';
     let parsed = null;
@@ -483,10 +470,8 @@ pub const STUDIO_JS: &str = r##"
       try { parsed = JSON.parse(str); } catch {}
     }
     if (parsed !== null) {
-      const rawPretty = typeof raw === 'string' ? raw : JSON.stringify(parsed, null, 2);
       return `<div class="sv-root">${renderStructuredValue(parsed, { device: dev })}</div>` +
-        `<details class="sv-raw-toggle"><summary class="muted" style="cursor:pointer;font-size:11.5px;margin-top:6px;">Raw JSON: ${escapeHtml(rawLabel)}</summary>` +
-        `<pre style="max-height:220px;margin-top:6px;">${escapeHtml(rawPretty)}</pre></details>`;
+        rawJsonToggle(rawLabel, typeof raw === 'string' ? raw : parsed, 220, 4);
     }
     return str
       ? `<div class="mono" style="font-size:12px;white-space:pre-wrap;">${formatRedacted(str)}</div>`
@@ -510,51 +495,45 @@ pub const STUDIO_JS: &str = r##"
     `<div class="table-wrap" style="max-height:${maxH}px;"><table${tableCls ? ` class="${tableCls}"` : ''}><thead><tr>${headers.map((h) => `<th>${h}</th>`).join('')}</tr></thead><tbody>${bodyHtml}</tbody></table></div>`;
 
   const collectInterfacePolicies = (iface, dev = '') => {
-    const chips = [];
-    const sec = iface?.security || {};
-    const svc = iface?.services || {};
-    const add = (kind, name, prefix, cls) => { if (name) chips.push(drillChip(kind, name, `${prefix}${name}`, cls, dev)); };
-    add('ipv4_acl', sec.ingress_ipv4_acl || sec.inbound_acl, 'in: ', 'policy-chip-in');
-    add('ipv4_acl', sec.egress_ipv4_acl || sec.outbound_acl, 'out: ', 'policy-chip-out');
-    add('ipv6_acl', sec.ingress_ipv6_acl || sec.ipv6_inbound_acl, 'in6: ', 'policy-chip-in');
-    add('ipv6_acl', sec.egress_ipv6_acl || sec.ipv6_outbound_acl, 'out6: ', 'policy-chip-out');
-    add('pbr_policy', sec.pbr_policy || sec.policy_route_map, 'pbr: ', 'policy-chip-pbr');
-    add('qos_policy', svc.service_policy_in, 'qos-in: ', 'policy-chip-qos');
-    add('qos_policy', svc.service_policy_out, 'qos-out: ', 'policy-chip-qos');
-    return chips;
+    const sec = iface?.security || {}, svc = iface?.services || {};
+    return [
+      ['ipv4_acl', sec.ingress_ipv4_acl || sec.inbound_acl, 'in: ', 'policy-chip-in'],
+      ['ipv4_acl', sec.egress_ipv4_acl || sec.outbound_acl, 'out: ', 'policy-chip-out'],
+      ['ipv6_acl', sec.ingress_ipv6_acl || sec.ipv6_inbound_acl, 'in6: ', 'policy-chip-in'],
+      ['ipv6_acl', sec.egress_ipv6_acl || sec.ipv6_outbound_acl, 'out6: ', 'policy-chip-out'],
+      ['pbr_policy', sec.pbr_policy || sec.policy_route_map, 'pbr: ', 'policy-chip-pbr'],
+      ['qos_policy', svc.service_policy_in, 'qos-in: ', 'policy-chip-qos'],
+      ['qos_policy', svc.service_policy_out, 'qos-out: ', 'policy-chip-qos'],
+    ].filter(([, name]) => Boolean(name)).map(([kind, name, prefix, cls]) => drillChip(kind, name, `${prefix}${name}`, cls, dev));
   };
 
   const collectBgpNeighborPolicies = (n, pgObj, dev = '') => {
-    const chips = [];
-    const seen = new Set();
+    const chips = [], seen = new Set();
     const add = (kind, name, prefix, cls, inherited = false) => {
       if (!name) return;
       const sig = `${kind}:${prefix}:${name}`;
-      if (seen.has(sig)) return;
-      seen.add(sig);
-      chips.push(drillChip(kind, name, `${prefix}${name}${inherited ? ' (pg)' : ''}`, cls, dev));
+      if (!seen.has(sig)) { seen.add(sig); chips.push(drillChip(kind, name, `${prefix}${name}${inherited ? ' (pg)' : ''}`, cls, dev)); }
     };
     const scanObj = (obj, inherited, afTag = '') => {
       if (!obj || typeof obj !== 'object') return;
       const t = afTag ? `[${afTag}] ` : '';
-      add('route_policy', obj.import_policy || obj.route_map_in, `${t}in: `, 'policy-chip-in', inherited);
-      add('route_policy', obj.export_policy || obj.route_map_out, `${t}out: `, 'policy-chip-out', inherited);
+      for (const [kind, val, pfx, cls] of [
+        ['route_policy', obj.import_policy || obj.route_map_in, 'in: ', 'policy-chip-in'],
+        ['route_policy', obj.export_policy || obj.route_map_out, 'out: ', 'policy-chip-out'],
+        ['prefix_list', obj.prefix_list_in, 'pl-in: ', 'policy-chip-in'],
+        ['prefix_list', obj.prefix_list_out, 'pl-out: ', 'policy-chip-out'],
+        ['ipv4_acl', obj.distribute_list_in, 'dl-in: ', 'policy-chip-in'],
+        ['ipv4_acl', obj.distribute_list_out, 'dl-out: ', 'policy-chip-out'],
+        ['as_path_list', obj.filter_list_in, 'fl-in: ', 'policy-chip-in'],
+        ['as_path_list', obj.filter_list_out, 'fl-out: ', 'policy-chip-out'],
+        ['route_policy', obj.default_originate_route_map, 'def-orig: ', 'policy-chip-out'],
+      ]) add(kind, val, `${t}${pfx}`, cls, inherited);
       (obj.import_policy_chain || []).forEach((p) => add('route_policy', p, `${t}in: `, 'policy-chip-in', inherited));
       (obj.export_policy_chain || []).forEach((p) => add('route_policy', p, `${t}out: `, 'policy-chip-out', inherited));
-      add('prefix_list', obj.prefix_list_in, `${t}pl-in: `, 'policy-chip-in', inherited);
-      add('prefix_list', obj.prefix_list_out, `${t}pl-out: `, 'policy-chip-out', inherited);
-      add('ipv4_acl', obj.distribute_list_in, `${t}dl-in: `, 'policy-chip-in', inherited);
-      add('ipv4_acl', obj.distribute_list_out, `${t}dl-out: `, 'policy-chip-out', inherited);
-      add('as_path_list', obj.filter_list_in, `${t}fl-in: `, 'policy-chip-in', inherited);
-      add('as_path_list', obj.filter_list_out, `${t}fl-out: `, 'policy-chip-out', inherited);
-      add('route_policy', obj.default_originate_route_map, `${t}def-orig: `, 'policy-chip-out', inherited);
     };
     scanObj(n, false);
-    if (n?.af_settings && typeof n.af_settings === 'object') {
-      Object.entries(n.af_settings).forEach(([af, cfg]) => scanObj(cfg, false, af));
-    }
-    if (n?.address_families && typeof n.address_families === 'object') {
-      Object.entries(n.address_families).forEach(([af, cfg]) => scanObj(cfg, false, af));
+    for (const afMap of [n?.af_settings, n?.address_families]) {
+      if (afMap && typeof afMap === 'object') Object.entries(afMap).forEach(([af, cfg]) => scanObj(cfg, false, af));
     }
     if (pgObj) scanObj(pgObj, true);
     return chips;
@@ -586,6 +565,19 @@ pub const STUDIO_JS: &str = r##"
     return html;
   };
 
+  const vrfCell = (vrf, dev) => (vrf && vrf !== 'default') ? drillChip('vrf', vrf, vrf, '', dev) : '<span class="mono muted">default</span>';
+  const drillRow = (kind, name, dev, cells, extra = '') =>
+    `<tr class="drill-row" data-drill-kind="${kind}" data-drill-name="${escapeHtml(name)}" data-drill-device="${escapeHtml(dev)}"${extra ? ` data-drill-extra="${escapeHtml(extra)}"` : ''} title="Click to inspect ${kind.replace(/_/g, ' ')} ${escapeHtml(name)}">${cells}</tr>`;
+  const statusPill = (st) => {
+    const s = String(st || 'up').toLowerCase();
+    return pill(s, s === 'down' ? 'pill-err' : (s === 'degraded' || s === 'blocked') ? 'pill-warn' : 'pill-ok');
+  };
+  const copyText = async (text) => {
+    if (navigator.clipboard?.writeText) { await navigator.clipboard.writeText(text); return; }
+    const ta = document.createElement('textarea');
+    ta.value = text; document.body.appendChild(ta); ta.select(); document.execCommand('copy'); ta.remove();
+  };
+
   const renderNeutralDomainHtml = (neutral, domain, deviceName) => {
     const dev = deviceName || '';
     const data = neutral && neutral[domain];
@@ -594,7 +586,7 @@ pub const STUDIO_JS: &str = r##"
     }
 
     if (domain === 'system') {
-      return renderKvCard('System Identity', Object.entries(data).map(([k, v]) => [k.replace(/_/g, ' '), v]), '<span class="pill pill-accent">Ring 1</span>', dev);
+      return renderKvCard('System Identity', kvEntriesFrom(data), '<span class="pill pill-accent">Ring 1</span>', dev);
     }
 
     if (domain === 'vrfs') {
@@ -603,21 +595,19 @@ pub const STUDIO_JS: &str = r##"
         const imp = Array.isArray(v?.import_route_targets) && v.import_route_targets.length ? renderStructuredValue(v.import_route_targets, { device: dev }) : '<span class="muted">—</span>';
         const exp = Array.isArray(v?.export_route_targets) && v.export_route_targets.length ? renderStructuredValue(v.export_route_targets, { device: dev }) : '<span class="muted">—</span>';
         const extra = v?.description || (v?.leak_policy ? 'leak-policy' : '—');
-        return `<tr class="drill-row" data-drill-kind="vrf" data-drill-name="${escapeHtml(name)}" data-drill-device="${escapeHtml(dev)}" title="Click to inspect VRF ${escapeHtml(name)}"><td class="mono"><strong>${escapeHtml(name)}</strong></td><td class="mono">${escapeHtml(rd)}</td><td>${imp}</td><td>${exp}</td><td class="muted">${escapeHtml(extra)}</td></tr>`;
+        return drillRow('vrf', name, dev, `<td class="mono"><strong>${escapeHtml(name)}</strong></td><td class="mono">${escapeHtml(rd)}</td><td>${imp}</td><td>${exp}</td><td class="muted">${escapeHtml(extra)}</td>`);
       }).join(''), 360);
     }
 
     if (domain === 'interfaces') {
       return renderTable(['Interface', 'Admin', 'VRF', 'IPv4 / IPv6', 'VLAN / Trunk', 'MTU', 'Policies & ACLs', 'Description'], Object.entries(data).map(([name, iface]) => {
         const stPill = iface?.enabled !== false ? '<span class="pill pill-ok">up</span>' : '<span class="pill pill-err">down</span>';
-        const vrfName = iface?.l3?.vrf || 'default';
-        const vrfCell = vrfName !== 'default' ? drillChip('vrf', vrfName, vrfName, '', dev) : `<span class="mono muted">default</span>`;
         const ips = [...(iface?.l3?.ipv4_addresses || []), ...(iface?.l3?.ipv6_addresses || [])].join(', ') || '—';
         const l2 = iface?.l2 || {};
         const vlan = [l2.mode, l2.access_vlan && `vlan ${l2.access_vlan}`, l2.native_vlan && `native ${l2.native_vlan}`].filter(Boolean).join(' · ') || '—';
         const polChips = collectInterfacePolicies(iface, dev);
         const polCell = polChips.length ? `<div class="sv-chips">${polChips.join('')}</div>` : '<span class="muted">—</span>';
-        return `<tr class="drill-row" data-drill-kind="interface" data-drill-name="${escapeHtml(name)}" data-drill-device="${escapeHtml(dev)}" title="Click to inspect interface ${escapeHtml(name)}"><td class="mono"><strong>${escapeHtml(name)}</strong></td><td>${stPill}</td><td>${vrfCell}</td><td class="mono">${escapeHtml(ips)}</td><td class="mono">${escapeHtml(vlan)}</td><td class="mono">${escapeHtml(iface?.mtu ?? '—')}</td><td>${polCell}</td><td class="muted">${escapeHtml(iface?.description || '—')}</td></tr>`;
+        return drillRow('interface', name, dev, `<td class="mono"><strong>${escapeHtml(name)}</strong></td><td>${stPill}</td><td>${vrfCell(iface?.l3?.vrf, dev)}</td><td class="mono">${escapeHtml(ips)}</td><td class="mono">${escapeHtml(vlan)}</td><td class="mono">${escapeHtml(iface?.mtu ?? '—')}</td><td>${polCell}</td><td class="muted">${escapeHtml(iface?.description || '—')}</td>`);
       }).join(''), 400);
     }
 
@@ -632,10 +622,8 @@ pub const STUDIO_JS: &str = r##"
           const auth = (n.md5_password || n.password || pgObj?.password) ? '<span class="secret-badge">🔒 REDACTED</span>' : '';
           const polChips = collectBgpNeighborPolicies(n, pgObj, dev);
           if (n.peer_group) polChips.unshift(drillChip('bgp_peer_group', n.peer_group, `pg: ${n.peer_group}`, '', dev, String(pIdx)));
-          const polCell = (polChips.length || auth)
-            ? `<div class="sv-chips">${polChips.join('')}${auth}</div>`
-            : '<span class="muted">—</span>';
-          return `<tr class="drill-row" data-drill-kind="bgp_neighbor" data-drill-name="${escapeHtml(peerIp)}" data-drill-device="${escapeHtml(dev)}" data-drill-extra="${pIdx}:${nIdx}" title="Click to inspect BGP neighbor ${escapeHtml(peerIp)}"><td class="mono"><strong>${escapeHtml(peerIp)}</strong></td><td class="mono">${escapeHtml(n.remote_as ?? pgObj?.remote_as ?? '—')}</td><td class="muted">${escapeHtml(n.description || '—')}</td><td>${polCell}</td></tr>`;
+          const polCell = (polChips.length || auth) ? `<div class="sv-chips">${polChips.join('')}${auth}</div>` : '<span class="muted">—</span>';
+          return drillRow('bgp_neighbor', peerIp, dev, `<td class="mono"><strong>${escapeHtml(peerIp)}</strong></td><td class="mono">${escapeHtml(n.remote_as ?? pgObj?.remote_as ?? '—')}</td><td class="muted">${escapeHtml(n.description || '—')}</td><td>${polCell}</td>`, `${pIdx}:${nIdx}`);
         }).join(''), 260, 'bgp-nbr-table') : '';
         html += `<div class="nm-card"><div class="nm-card-title"><span>BGP Process · AS ${escapeHtml(p.local_as)}</span><span class="pill pill-accent mono">${nbrs.length} neighbor(s)</span></div>` +
           kvGrid([['Router ID', p.router_id || '—'], ['VRF', p.vrf || 'default']], 'margin-bottom:8px;', dev) + nbrTbl + `</div>`;
@@ -661,9 +649,7 @@ pub const STUDIO_JS: &str = r##"
             const nh = r.next_hop && typeof r.next_hop === 'object'
               ? [r.next_hop.type, r.next_hop.address, r.next_hop.interface, r.next_hop.vrf].filter(Boolean).join(' ')
               : (r.next_hop || r.next_hop_ip || r.next_hop_interface || '—');
-            const vrfName = r.vrf || 'default';
-            const vrfCell = vrfName !== 'default' ? drillChip('vrf', vrfName, vrfName, '', dev) : '<span class="mono muted">default</span>';
-            return `<tr><td class="mono">${escapeHtml(r.prefix || r.network || '—')}</td><td class="mono">${escapeHtml(nh)}</td><td>${vrfCell}</td><td class="mono">${escapeHtml(r.admin_distance ?? r.preference ?? '—')}</td></tr>`;
+            return `<tr><td class="mono">${escapeHtml(r.prefix || r.network || '—')}</td><td class="mono">${escapeHtml(nh)}</td><td>${vrfCell(r.vrf, dev)}</td><td class="mono">${escapeHtml(r.admin_distance ?? r.preference ?? '—')}</td></tr>`;
           }).join(''), 200) + `</div>`;
       }
       if (!html) html = Object.entries(data).map(([k, v]) => renderKvCard(k.replace(/_/g, ' '), [[k, v]], '', dev)).join('');
@@ -684,11 +670,11 @@ pub const STUDIO_JS: &str = r##"
       if (vlans.length) {
         html += `<div class="nm-card"><div class="nm-card-title"><span>VLANs</span><span class="pill pill-accent mono">${vlans.length}</span></div>` +
           renderTable(['VLAN ID', 'Name', 'State'], vlans.map(([id, v]) =>
-            `<tr class="drill-row" data-drill-kind="vlan" data-drill-name="${escapeHtml(id)}" data-drill-device="${escapeHtml(dev)}" title="Click to inspect VLAN ${escapeHtml(id)}"><td class="mono"><strong>${escapeHtml(id)}</strong></td><td class="mono">${escapeHtml(v?.name || '—')}</td><td><span class="pill pill-ok">${escapeHtml(v?.state || 'active')}</span></td></tr>`
+            drillRow('vlan', id, dev, `<td class="mono"><strong>${escapeHtml(id)}</strong></td><td class="mono">${escapeHtml(v?.name || '—')}</td><td><span class="pill pill-ok">${escapeHtml(v?.state || 'active')}</span></td>`)
           ).join(''), 200) + `</div>`;
       }
-      if (data.stp) html += renderKvCard('Spanning Tree (STP)', Object.entries(data.stp).map(([k, v]) => [k.replace(/_/g, ' '), v]), '<span class="pill pill-warn">STP</span>', dev);
-      if (data.mlag) html += renderKvCard('MLAG / vPC', Object.entries(data.mlag).map(([k, v]) => [k.replace(/_/g, ' '), v]), '<span class="pill pill-accent">MLAG</span>', dev);
+      if (data.stp) html += renderKvCard('Spanning Tree (STP)', kvEntriesFrom(data.stp), '<span class="pill pill-warn">STP</span>', dev);
+      if (data.mlag) html += renderKvCard('MLAG / vPC', kvEntriesFrom(data.mlag), '<span class="pill pill-accent">MLAG</span>', dev);
       return html || `<div class="nm-empty">No switching configuration modeled.</div>`;
     }
 
@@ -731,8 +717,7 @@ pub const STUDIO_JS: &str = r##"
           return `<button type="button" class="nm-tab${slug === activeDom ? ' active' : ''}" data-nm-modal-tab="${slug}">${escapeHtml(label)} <span class="${cnt > 0 ? 'pill pill-accent mono' : 'pill mono'}" style="padding:1px 6px;font-size:10px;">${cnt}</span></button>`;
         }).join('') + `</div>` +
         `<div>${renderNeutralDomainHtml(neutral, activeDom, deviceModel.device)}</div>` +
-        `<details style="margin-top:12px;"><summary class="muted" style="cursor:pointer;font-size:12px;font-weight:600;">Raw JSON: ${escapeHtml(activeDom)}</summary>` +
-        `<pre style="max-height:280px;margin-top:6px;">${escapeHtml(formatDomainRaw(neutral, activeDom, deviceModel.device))}</pre></details>` +
+        rawJsonToggle(activeDom, formatDomainRaw(neutral, activeDom, deviceModel.device), 280, 12) +
         (deviceModel.residual_lines?.length
           ? `<details style="margin-top:10px;"><summary class="muted" style="cursor:pointer;font-size:12px;font-weight:600;">ResidualConfig (${deviceModel.residual_lines.length} unmodeled lines)</summary><pre style="max-height:200px;margin-top:6px;">${escapeHtml(deviceModel.residual_lines.join('\n'))}</pre></details>`
           : '');
@@ -880,9 +865,7 @@ pub const STUDIO_JS: &str = r##"
     } else if (!metaEntries.length) {
       html += renderStructuredValue(def, { device: dev });
     }
-    html += `<details class="sv-raw-toggle" style="margin-top:10px;"><summary class="muted" style="cursor:pointer;font-size:12px;font-weight:600;">Raw JSON: ${escapeHtml(kind)}</summary>` +
-      `<pre style="max-height:240px;margin-top:6px;">${escapeHtml(JSON.stringify(def, null, 2))}</pre></details>`;
-    return html;
+    return html + rawJsonToggle(kind, def, 240, 10);
   };
 
   const renderDrillContent = async (entry) => {
@@ -975,12 +958,10 @@ pub const STUDIO_JS: &str = r##"
         auth,
         peerMatch ? drillChip('device', peerMatch.id, `Jump to ${peerMatch.id} ↗`, 'pill-ok', peerMatch.id) : '',
       ].filter(Boolean).join(' ');
-      const skip = new Set(['peer_ip', 'password', 'md5_password']);
-      const rows = Object.entries(nbr).filter(([k, v]) => !skip.has(k) && v !== null && v !== undefined && v !== '' && !(Array.isArray(v) && !v.length));
-      drillBody.innerHTML =
-        (polChips.length ? `<div class="nm-card"><div class="nm-card-title"><span>Applied Policies</span><span class="pill pill-accent mono">${polChips.length}</span></div><div class="sv-chips">${polChips.join('')}</div></div>` : '') +
-        renderKvCard('Neighbor Attributes', rows.map(([k, v]) => [k.replace(/_/g, ' '), v]), '', activeDev) +
-        `<details class="sv-raw-toggle" style="margin-top:10px;"><summary class="muted" style="cursor:pointer;font-size:12px;">Raw JSON: bgp_neighbor</summary><pre style="max-height:220px;margin-top:6px;">${escapeHtml(JSON.stringify(nbr, null, 2))}</pre></details>`;
+      const rows = kvEntriesFrom(nbr, new Set(['peer_ip', 'password', 'md5_password']));
+      drillBody.innerHTML = chipsCard('Applied Policies', polChips) +
+        renderKvCard('Neighbor Attributes', rows, '', activeDev) +
+        rawJsonToggle('bgp_neighbor', nbr, 220, 10);
       return;
     }
 
@@ -991,9 +972,8 @@ pub const STUDIO_JS: &str = r##"
       if (!pg) { drillBody.innerHTML = `<div class="nm-empty">Peer group <span class="mono">${escapeHtml(name)}</span> not defined.</div>`; return; }
       const members = (Array.isArray(proc.neighbors) ? proc.neighbors : Object.values(proc.neighbors || {})).filter((n) => n.peer_group === name);
       drillTitle.textContent = `BGP Peer Group ${name}`;
-      drillBody.innerHTML =
-        renderKvCard('Peer Group Settings', Object.entries(pg).map(([k, v]) => [k.replace(/_/g, ' '), v]), '', activeDev) +
-        (members.length ? `<div class="nm-card"><div class="nm-card-title"><span>Member Neighbors</span><span class="pill mono">${members.length}</span></div><div class="sv-chips">${members.map((m) => drillChip('bgp_neighbor', m.peer_ip || m.ip || '', m.peer_ip || m.ip || '', '', activeDev)).join('')}</div></div>` : '');
+      drillBody.innerHTML = renderKvCard('Peer Group Settings', kvEntriesFrom(pg), '', activeDev) +
+        chipsCard('Member Neighbors', members.map((m) => drillChip('bgp_neighbor', m.peer_ip || m.ip || '', m.peer_ip || m.ip || '', '', activeDev)), '');
       return;
     }
 
@@ -1004,50 +984,34 @@ pub const STUDIO_JS: &str = r##"
       const polChips = collectInterfacePolicies(iface, activeDev);
       drillTitle.textContent = `Interface ${name}`;
       drillSub.innerHTML = `${up ? pill('up', 'pill-ok') : pill('down', 'pill-err')} ${iface.l3?.vrf ? drillChip('vrf', iface.l3.vrf, `VRF ${iface.l3.vrf}`, '', activeDev) : pill('VRF default', 'mono')} ${activeDev ? drillChip('device', activeDev, activeDev, '', activeDev) : ''}`;
-      const rows = Object.entries(iface).filter(([k, v]) => k !== 'name' && v !== null && v !== undefined && v !== '');
-      drillBody.innerHTML =
-        (polChips.length ? `<div class="nm-card"><div class="nm-card-title"><span>Applied Policies & ACLs</span><span class="pill pill-accent mono">${polChips.length}</span></div><div class="sv-chips">${polChips.join('')}</div></div>` : '') +
-        renderKvCard('Interface Configuration', rows.map(([k, v]) => [k.replace(/_/g, ' '), v]), '', activeDev) +
-        `<details class="sv-raw-toggle" style="margin-top:10px;"><summary class="muted" style="cursor:pointer;font-size:12px;">Raw JSON: interface</summary><pre style="max-height:220px;margin-top:6px;">${escapeHtml(JSON.stringify(iface, null, 2))}</pre></details>`;
+      drillBody.innerHTML = chipsCard('Applied Policies & ACLs', polChips) +
+        renderKvCard('Interface Configuration', kvEntriesFrom(iface, new Set(['name'])), '', activeDev) +
+        rawJsonToggle('interface', iface, 220, 10);
       return;
     }
 
-    if (kind === 'vrf') {
-      const vrf = neutral?.vrfs?.[name];
-      const memberIfaces = Object.entries(neutral?.interfaces || {}).filter(([, i]) => i?.l3?.vrf === name).map(([n]) => n);
-      drillTitle.textContent = `VRF ${name}`;
+    if (kind === 'vrf' || kind === 'vlan') {
+      const isVrf = kind === 'vrf';
+      const def = isVrf ? neutral?.vrfs?.[name] : neutral?.switching?.vlans?.[name];
+      const memberIfaces = Object.entries(neutral?.interfaces || {})
+        .filter(([, i]) => isVrf ? i?.l3?.vrf === name : (String(i?.l2?.access_vlan) === String(name) || String(i?.l2?.native_vlan) === String(name)))
+        .map(([n]) => drillChip('interface', n, n, '', activeDev));
+      drillTitle.textContent = `${isVrf ? 'VRF' : 'VLAN'} ${name}`;
       drillBody.innerHTML =
-        (vrf ? renderKvCard('VRF Definition', Object.entries(vrf).map(([k, v]) => [k.replace(/_/g, ' '), v]), '', activeDev) : `<div class="nm-empty">VRF <span class="mono">${escapeHtml(name)}</span> has no explicit VRF stanza.</div>`) +
-        (memberIfaces.length ? `<div class="nm-card"><div class="nm-card-title"><span>Member Interfaces</span><span class="pill pill-accent mono">${memberIfaces.length}</span></div><div class="sv-chips">${memberIfaces.map((i) => drillChip('interface', i, i, '', activeDev)).join('')}</div></div>` : '');
+        (def ? renderKvCard(`${isVrf ? 'VRF' : 'VLAN'} Definition`, kvEntriesFrom(def), '', activeDev) : (isVrf ? `<div class="nm-empty">VRF <span class="mono">${escapeHtml(name)}</span> has no explicit VRF stanza.</div>` : '')) +
+        (chipsCard('Member Interfaces', memberIfaces) || (isVrf ? '' : '<div class="nm-empty">No member interfaces found.</div>'));
       return;
     }
 
-    if (kind === 'vlan') {
-      const vlan = neutral?.switching?.vlans?.[name];
-      const memberIfaces = Object.entries(neutral?.interfaces || {}).filter(([, i]) => String(i?.l2?.access_vlan) === String(name) || String(i?.l2?.native_vlan) === String(name)).map(([n]) => n);
-      drillTitle.textContent = `VLAN ${name}`;
-      drillBody.innerHTML =
-        (vlan ? renderKvCard('VLAN Definition', Object.entries(vlan).map(([k, v]) => [k.replace(/_/g, ' '), v]), '', activeDev) : '') +
-        (memberIfaces.length ? `<div class="nm-card"><div class="nm-card-title"><span>Member Interfaces</span><span class="pill pill-accent mono">${memberIfaces.length}</span></div><div class="sv-chips">${memberIfaces.map((i) => drillChip('interface', i, i, '', activeDev)).join('')}</div></div>` : '<div class="nm-empty">No member interfaces found.</div>');
-      return;
-    }
-
-    if (kind === 'ospf_process' || kind === 'isis_process') {
-      const list = kind === 'ospf_process' ? (neutral?.routing?.ospf_processes || []) : (neutral?.routing?.isis_processes || []);
-      const obj = list[Number(extra)] || list[0];
-      drillTitle.textContent = `${kind === 'ospf_process' ? 'OSPF' : 'IS-IS'} Process ${name}`;
+    if (kind === 'ospf_process' || kind === 'isis_process' || kind === 'aaa_server_group') {
+      const isAaa = kind === 'aaa_server_group';
+      const obj = isAaa
+        ? neutral?.management?.aaa?.server_groups?.[name]
+        : ((kind === 'ospf_process' ? neutral?.routing?.ospf_processes : neutral?.routing?.isis_processes) || [])[Number(extra)] || ((kind === 'ospf_process' ? neutral?.routing?.ospf_processes : neutral?.routing?.isis_processes) || [])[0];
+      drillTitle.textContent = isAaa ? `AAA Server Group ${name}` : `${kind === 'ospf_process' ? 'OSPF' : 'IS-IS'} Process ${name}`;
       drillBody.innerHTML = obj
-        ? renderKvCard('Process Details', Object.entries(obj).map(([k, v]) => [k.replace(/_/g, ' '), v]), '', activeDev)
-        : `<div class="nm-empty">Process not found.</div>`;
-      return;
-    }
-
-    if (kind === 'aaa_server_group') {
-      const sg = neutral?.management?.aaa?.server_groups?.[name];
-      drillTitle.textContent = `AAA Server Group ${name}`;
-      drillBody.innerHTML = sg
-        ? renderKvCard('Server Group Details', Object.entries(sg).map(([k, v]) => [k.replace(/_/g, ' '), v]), '', activeDev)
-        : `<div class="nm-empty">AAA server group not found.</div>`;
+        ? renderKvCard(isAaa ? 'Server Group Details' : 'Process Details', kvEntriesFrom(obj), '', activeDev)
+        : `<div class="nm-empty">${isAaa ? 'AAA server group' : 'Process'} not found.</div>`;
       return;
     }
 
@@ -1418,14 +1382,8 @@ pub const STUDIO_JS: &str = r##"
 
       if ((edge.bundle_count || 1) > 1 && Array.isArray(edge.bundled_items) && edge.bundled_items.length) {
         const rowsHtml = edge.bundled_items.map((item) => {
-          const st = String(item.status || 'up').toLowerCase();
-          const stCls = st === 'down' ? 'pill-err' : (st === 'degraded' || st === 'blocked') ? 'pill-warn' : 'pill-ok';
           const pairStr = `${item.source_iface || '—'} ↔ ${item.target_iface || '—'}`;
-          return `<tr>` +
-            `<td class="mono">${escapeHtml(pairStr)}</td>` +
-            `<td class="mono">${escapeHtml(item.subnet_or_vlan || item.label || '—')}</td>` +
-            `<td><span class="pill ${stCls}">${escapeHtml(st)}</span></td>` +
-            `</tr>`;
+          return `<tr><td class="mono">${escapeHtml(pairStr)}</td><td class="mono">${escapeHtml(item.subnet_or_vlan || item.label || '—')}</td><td>${statusPill(item.status)}</td></tr>`;
         }).join('');
         html += section(`Bundled Links (×${edge.bundle_count})`,
           `<div class="table-wrap" style="max-height:240px;" data-testid="bundled-links-table">` +
@@ -1854,7 +1812,7 @@ pub const STUDIO_JS: &str = r##"
       const el = $(btn.getAttribute('data-copy-target') || '');
       if (!el) return;
       try {
-        await navigator.clipboard.writeText(el.textContent || '');
+        await copyText(el.textContent || '');
         const prev = btn.textContent; btn.textContent = '✓ Copied';
         setTimeout(() => { btn.textContent = prev; }, 1400);
       } catch {}
@@ -1959,82 +1917,42 @@ pub const STUDIO_JS: &str = r##"
   /* Diagnostics Capture Mode: browser error beacon + Diag (N) drawer + Copy Agent Prompt */
   if (meta.diagEnabled) {
     const rawFetch = window.fetch.bind(window);
-    const diagTrigger = $('studio-diag-trigger');
-    const diagDrawer = $('studio-diag-drawer');
-    const diagBody = $('diag-drawer-body');
-    const diagPathEl = $('diag-log-path');
-    const diagCopyStatus = $('diag-copy-status');
+    const diagTrigger = $('studio-diag-trigger'), diagDrawer = $('studio-diag-drawer'),
+      diagBody = $('diag-drawer-body'), diagPathEl = $('diag-log-path'), diagCopyStatus = $('diag-copy-status');
     let latestBundle = null;
-
-    const updateDiagPill = (count) => {
-      if (diagTrigger) diagTrigger.textContent = `Diag (${count})`;
-    };
-
+    const updateDiagPill = (count) => { if (diagTrigger) diagTrigger.textContent = `Diag (${count})`; };
     const sendClientDiag = (payload) => {
       try {
         rawFetch('/api/v1/diagnostics/client', {
-          method: 'POST',
-          headers: { 'content-type': 'application/json' },
-          body: JSON.stringify({
-            route: location.pathname + location.search,
-            snapshot_id: meta.snapshot || null,
-            ...payload,
-          }),
-          keepalive: true,
-        })
-          .then((r) => (r.ok ? r.json() : null))
-          .then((data) => { if (data && typeof data.total_events === 'number') updateDiagPill(data.total_events); })
-          .catch(() => {});
+          method: 'POST', headers: { 'content-type': 'application/json' }, keepalive: true,
+          body: JSON.stringify({ route: location.pathname + location.search, snapshot_id: meta.snapshot || null, ...payload }),
+        }).then((r) => (r.ok ? r.json() : null))
+          .then((d) => { if (d && typeof d.total_events === 'number') updateDiagPill(d.total_events); }).catch(() => {});
       } catch {}
     };
 
-    window.addEventListener('error', (ev) => {
-      sendClientDiag({
-        level: 'error',
-        kind: 'window_error',
-        message: ev.message || 'Uncaught window error',
-        source: ev.filename || null,
-        line: ev.lineno || null,
-        column: ev.colno || null,
-        stack: ev.error?.stack ? String(ev.error.stack).slice(0, 512) : null,
-      });
-    });
-
+    window.addEventListener('error', (ev) => sendClientDiag({
+      level: 'error', kind: 'window_error', message: ev.message || 'Uncaught window error',
+      source: ev.filename || null, line: ev.lineno || null, column: ev.colno || null,
+      stack: ev.error?.stack ? String(ev.error.stack).slice(0, 512) : null,
+    }));
     window.addEventListener('unhandledrejection', (ev) => {
-      const reason = ev.reason;
-      const msg = reason instanceof Error ? reason.message : String(reason || 'Unhandled promise rejection');
+      const r = ev.reason;
       sendClientDiag({
-        level: 'error',
-        kind: 'unhandledrejection',
-        message: msg,
-        stack: reason instanceof Error && reason.stack ? String(reason.stack).slice(0, 512) : null,
+        level: 'error', kind: 'unhandledrejection',
+        message: r instanceof Error ? r.message : String(r || 'Unhandled promise rejection'),
+        stack: r instanceof Error && r.stack ? String(r.stack).slice(0, 512) : null,
       });
     });
-
     window.fetch = async (...args) => {
       const reqUrl = typeof args[0] === 'string' ? args[0] : (args[0]?.url || '');
-      const isDiagBeacon = reqUrl.includes('/api/v1/diagnostics/client');
+      const isDiag = reqUrl.includes('/api/v1/diagnostics/client');
       try {
         const res = await rawFetch(...args);
-        if (!isDiagBeacon && !res.ok) {
-          sendClientDiag({
-            level: res.status >= 500 ? 'error' : 'warn',
-            kind: 'fetch_error',
-            route: reqUrl,
-            status: res.status,
-            message: `fetch ${reqUrl} failed with HTTP ${res.status}`,
-          });
-        }
+        if (!isDiag && !res.ok) sendClientDiag({ level: res.status >= 500 ? 'error' : 'warn', kind: 'fetch_error', route: reqUrl, status: res.status, message: `fetch ${reqUrl} failed with HTTP ${res.status}` });
         return res;
       } catch (err) {
-        if (!isDiagBeacon) {
-          sendClientDiag({
-            level: 'error',
-            kind: 'fetch_error',
-            route: reqUrl,
-            message: `fetch ${reqUrl} network error: ${err?.message || err}`,
-          });
-        }
+        if (!isDiag) sendClientDiag({ level: 'error', kind: 'fetch_error', route: reqUrl, message: `fetch ${reqUrl} network error: ${err?.message || err}` });
         throw err;
       }
     };
@@ -2044,63 +1962,31 @@ pub const STUDIO_JS: &str = r##"
       updateDiagPill(bundle.total_events || 0);
       if (diagPathEl && bundle.log_path) diagPathEl.textContent = bundle.log_path;
       if (!diagBody) return;
-      const cats = Object.entries(bundle.category_counts || {})
-        .map(([k, v]) => pill(`${k}: ${v}`, 'mono')).join(' ');
+      const cats = Object.entries(bundle.category_counts || {}).map(([k, v]) => pill(`${k}: ${v}`, 'mono')).join(' ');
       const groups = Array.isArray(bundle.groups) ? bundle.groups : [];
-      if (!groups.length) {
-        diagBody.innerHTML = `<div class="empty-ok">No warnings or errors captured in this session.</div>`;
-        return;
-      }
+      if (!groups.length) { diagBody.innerHTML = `<div class="empty-ok">No warnings or errors captured in this session.</div>`; return; }
       const rowsHtml = groups.map((g) => {
-        const lvlCls = g.level === 'error' ? 'pill-err' : 'pill-warn';
         const eps = (g.suggested_entrypoints || []).map((p) => `<code>${escapeHtml(p)}</code>`).join(', ');
-        return `<div class="nm-card"><div class="nm-card-title">` +
-          `<span>#${g.rank} ${pill(`${g.count}×`, 'mono')} ${pill(g.level, lvlCls)} ${pill(g.category, 'mono')}</span>` +
-          `</div><div class="mono" style="font-size:11.5px;margin-bottom:4px;word-break:break-word;">${escapeHtml(g.sample_message)}</div>` +
+        return `<div class="nm-card"><div class="nm-card-title"><span>#${g.rank} ${pill(`${g.count}×`, 'mono')} ${pill(g.level, g.level === 'error' ? 'pill-err' : 'pill-warn')} ${pill(g.category, 'mono')}</span></div>` +
+          `<div class="mono" style="font-size:11.5px;margin-bottom:4px;word-break:break-word;">${escapeHtml(g.sample_message)}</div>` +
           `<div class="muted" style="font-size:11px;">Route: <code>${escapeHtml(g.sample_route || '-')}</code>${eps ? ` • Fix: ${eps}` : ''}</div></div>`;
       }).join('');
-      diagBody.innerHTML =
-        (cats ? `<div style="display:flex;flex-wrap:wrap;gap:6px;margin-bottom:12px;">${cats}</div>` : '') +
-        rowsHtml;
+      diagBody.innerHTML = (cats ? `<div style="display:flex;flex-wrap:wrap;gap:6px;margin-bottom:12px;">${cats}</div>` : '') + rowsHtml;
     };
 
     const refreshDiagBundle = async () => {
-      try {
-        const res = await rawFetch('/api/v1/diagnostics/bundle');
-        if (!res.ok) return;
-        renderDiagBundle(await res.json());
-      } catch {}
+      try { const res = await rawFetch('/api/v1/diagnostics/bundle'); if (res.ok) renderDiagBundle(await res.json()); } catch {}
     };
-
-    onClick('studio-diag-trigger', () => {
-      if (diagDrawer) {
-        diagDrawer.classList.add('is-open');
-        refreshDiagBundle();
-      }
-    });
+    onClick('studio-diag-trigger', () => { if (diagDrawer) { diagDrawer.classList.add('is-open'); refreshDiagBundle(); } });
     onClick('diag-close', () => diagDrawer?.classList.remove('is-open'));
     onClick('diag-refresh-btn', refreshDiagBundle);
     onClick('diag-clear-btn', async () => {
-      try {
-        await rawFetch('/api/v1/diagnostics/clear', { method: 'POST' });
-        if (diagCopyStatus) diagCopyStatus.textContent = 'Diagnostics buffer cleared.';
-        refreshDiagBundle();
-      } catch {}
+      try { await rawFetch('/api/v1/diagnostics/clear', { method: 'POST' }); if (diagCopyStatus) diagCopyStatus.textContent = 'Diagnostics buffer cleared.'; refreshDiagBundle(); } catch {}
     });
     onClick('diag-copy-prompt-btn', async () => {
       if (!latestBundle) await refreshDiagBundle();
-      const promptText = latestBundle?.markdown || 'No diagnostics captured.';
       try {
-        if (navigator.clipboard?.writeText) {
-          await navigator.clipboard.writeText(promptText);
-        } else {
-          const ta = document.createElement('textarea');
-          ta.value = promptText;
-          document.body.appendChild(ta);
-          ta.select();
-          document.execCommand('copy');
-          ta.remove();
-        }
+        await copyText(latestBundle?.markdown || 'No diagnostics captured.');
         if (diagCopyStatus) diagCopyStatus.textContent = 'Copied sanitized Agent Prompt (Markdown + JSONL path) to clipboard.';
       } catch {
         if (diagCopyStatus) diagCopyStatus.textContent = 'Clipboard unavailable — fetch GET /api/v1/diagnostics/bundle directly.';

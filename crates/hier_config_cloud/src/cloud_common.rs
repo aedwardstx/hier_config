@@ -1,12 +1,12 @@
 //! Shared cloud-lowering primitives used across AWS, Azure, and GCP modules.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, Ipv4Addr};
 
 use hier_config_ir::load_balancer::{
     LbAlgorithm, LoadBalancerPool, PoolMember, SnatMode, VirtualServer,
 };
-use hier_config_ir::policy_fwd::{NatDirection, NatKind, NatRule};
+use hier_config_ir::policy_fwd::{NatDirection, NatKind, NatRule, PbrEntry, PbrPolicy};
 use hier_config_ir::{
     AclAction, AclLine, BgpNeighbor, BgpProcess, DEFAULT_VRF, IpAccessList, IpPrefix, IpProtocol,
     Ipv4Prefix, NeutralConfig, NeutralDeviceConfig, NeutralInterface, NeutralVrf, PortRange,
@@ -99,6 +99,50 @@ pub(crate) fn register_cloud_device(
     snapshot
         .devices_mut()
         .insert(name.into(), NeutralDeviceConfig::from_model(model));
+}
+
+/// Registers every `(name, model)` entry in `models` into `snapshot`.
+pub(crate) fn register_all_devices(
+    snapshot: &mut NetworkSnapshot,
+    models: BTreeMap<String, NeutralConfig>,
+) {
+    for (name, model) in models {
+        register_cloud_device(snapshot, name, model);
+    }
+}
+
+/// Returns the first usable host IPv4 address (`network + 1`) for `pfx`.
+pub(crate) fn first_usable_ip(pfx: Ipv4Prefix) -> Ipv4Addr {
+    Ipv4Addr::from(u32::from(pfx.network()) + 1)
+}
+
+/// Returns `network` for `/31`–`/32` prefixes, or `network + 1` otherwise.
+pub(crate) fn host_or_first_usable_ip(pfx: Ipv4Prefix) -> Ipv4Addr {
+    if pfx.prefix_len() >= 31 {
+        pfx.network()
+    } else {
+        first_usable_ip(pfx)
+    }
+}
+
+/// Parses `"allow"` / `"permit"` / `"pass"` (case-insensitive) as `Permit`, else `Deny`.
+pub(crate) fn parse_allow_action(raw: &str) -> AclAction {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "allow" | "permit" | "pass" => AclAction::Permit,
+        _ => AclAction::Deny,
+    }
+}
+
+/// Inserts an interface with a single IPv4 prefix and returns a mutable reference to it.
+pub(crate) fn add_iface_v4(
+    model: &mut NeutralConfig,
+    name: impl Into<String>,
+    pfx: Ipv4Prefix,
+) -> &mut NeutralInterface {
+    let name = name.into();
+    let mut iface = NeutralInterface::new(name.clone());
+    iface.l3_mut().ipv4_addresses.push(pfx);
+    model.interfaces.entry(name).insert_entry(iface).into_mut()
 }
 
 /// Returns [`StaticRouteNextHop::Ip`] for an IPv4 address.
@@ -260,10 +304,70 @@ pub(crate) fn insert_ipv4_acl(
     lines: Vec<AclLine>,
 ) {
     let name = name.into();
+    insert_acl_list(model, IpAccessList { name, lines });
+}
+
+/// Inserts an [`IpAccessList`] into `model.security_mut().ipv4_acls`.
+pub(crate) fn insert_acl_list(model: &mut NeutralConfig, acl: IpAccessList) {
+    model.security_mut().ipv4_acls.insert(acl.name.clone(), acl);
+}
+
+/// Attaches `acl_name` to `iface_name`'s ingress (`!is_egress`) or egress (`is_egress`) slot.
+pub(crate) fn set_iface_acl(
+    model: &mut NeutralConfig,
+    iface_name: &str,
+    is_egress: bool,
+    acl_name: String,
+) {
+    if let Some(iface) = model.interfaces.get_mut(iface_name) {
+        let sec = iface.security_mut();
+        if is_egress {
+            sec.egress_ipv4_acl = Some(acl_name);
+        } else {
+            sec.ingress_ipv4_acl = Some(acl_name);
+        }
+    }
+}
+
+/// Inserts `acl` and attaches it as `ingress_ipv4_acl` on every interface of `model`.
+pub(crate) fn insert_and_attach_all_ingress_acl(model: &mut NeutralConfig, acl: IpAccessList) {
+    let acl_name = acl.name.clone();
+    insert_acl_list(model, acl);
+    for iface in model.interfaces.values_mut() {
+        iface.security_mut().ingress_ipv4_acl = Some(acl_name.clone());
+    }
+}
+
+/// Inserts a [`PbrPolicy`] into `model.overlays_mut().pbr_policies`.
+pub(crate) fn insert_pbr_policy(
+    model: &mut NeutralConfig,
+    name: impl Into<String>,
+    entries: Vec<PbrEntry>,
+) {
+    let name = name.into();
     model
-        .security_mut()
-        .ipv4_acls
-        .insert(name.clone(), IpAccessList { name, lines });
+        .overlays_mut()
+        .pbr_policies
+        .insert(name.clone(), PbrPolicy { name, entries });
+}
+
+/// Appends an IP-any [`AclLine`] with optional `src_prefix` and `dst_prefix`, advancing `seq`.
+pub(crate) fn push_acl_prefixes(
+    lines: &mut Vec<AclLine>,
+    seq: &mut u32,
+    action: AclAction,
+    src_prefix: Option<Ipv4Prefix>,
+    dst_prefix: Option<Ipv4Prefix>,
+) {
+    push_acl_seq(
+        lines,
+        seq,
+        AclLine {
+            src_prefix,
+            dst_prefix,
+            ..AclLine::new(action)
+        },
+    );
 }
 
 /// Adds `prefix` to `bgp.networks` if not already present.
@@ -450,6 +554,67 @@ pub(crate) fn link_peered_vpcs(
     peering_next_hop.insert((a.to_string(), b.to_string()), ip_b);
     peering_next_hop.insert((b.to_string(), a.to_string()), ip_a);
     push_l1_edge(extra_l1, a, iface_a, b, iface_b);
+}
+
+/// Returns `preferred - 1` if `gw_asn == preferred`, otherwise `preferred`.
+pub(crate) const fn fallback_internal_asn(gw_asn: u32, preferred: u32) -> u32 {
+    if gw_asn == preferred {
+        preferred - 1
+    } else {
+        preferred
+    }
+}
+
+/// Wires an internal eBGP handoff between a cloud gateway's [`BgpProcess`] and its VPC/VNet router.
+pub(crate) fn link_internal_bgp_handoff(
+    gw_bgp: &mut BgpProcess,
+    gw_asn: u32,
+    vpc: &mut NeutralConfig,
+    vpc_asn: u32,
+    vpc_ip: Ipv4Addr,
+    gw_ip: Ipv4Addr,
+) {
+    gw_bgp
+        .neighbors
+        .insert(IpAddr::V4(vpc_ip), bgp_neighbor(vpc_ip, vpc_asn, true));
+    upsert_default_bgp_neighbor(
+        vpc,
+        vpc_asn,
+        vpc_ip,
+        gw_ip,
+        bgp_neighbor(gw_ip, gw_asn, false),
+    );
+}
+
+/// Deduplicates, links, and exchanges direct prefixes for a `(a, b)` VPC/VNet peering pair.
+/// Returns `true` if both endpoints existed and were distinct.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn apply_vpc_peering_pair(
+    models: &mut BTreeMap<String, NeutralConfig>,
+    prefixes: &BTreeMap<String, Vec<Ipv4Prefix>>,
+    a: &str,
+    b: &str,
+    created_pairs: &mut BTreeSet<(String, String)>,
+    peering_next_hop: &mut BTreeMap<(String, String), Ipv4Addr>,
+    extra_l1: &mut Vec<Layer1Edge>,
+    alloc_p2p: impl FnOnce() -> (Ipv4Addr, Ipv4Addr),
+) -> bool {
+    if a.is_empty() || b.is_empty() || a == b || !models.contains_key(a) || !models.contains_key(b)
+    {
+        return false;
+    }
+    let pair_key = if a < b {
+        (a.to_string(), b.to_string())
+    } else {
+        (b.to_string(), a.to_string())
+    };
+    if created_pairs.insert(pair_key) {
+        let (ip_a, ip_b) = alloc_p2p();
+        link_peered_vpcs(models, a, b, ip_a, ip_b, peering_next_hop, extra_l1);
+    }
+    exchange_peering_prefixes(models, prefixes, peering_next_hop, a, b);
+    exchange_peering_prefixes(models, prefixes, peering_next_hop, b, a);
+    true
 }
 
 /// Installs unique static routes on `local` for every prefix in `remote` via their peering next-hop.
