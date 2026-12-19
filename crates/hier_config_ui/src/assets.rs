@@ -271,6 +271,22 @@ tr.drill-row:hover { background: rgba(56, 189, 248, 0.08); }
 .vlan-role-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 6px; font-size: 11.5px; font-weight: 600; color: var(--text-2); }
 .vlan-svi-row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; padding: 5px 8px; border-radius: var(--radius-sm); background: var(--surface); border: 1px solid var(--border); margin-bottom: 4px; }
 .vlan-svi-row:last-child { margin-bottom: 0; }
+.nq-controls { display: flex; flex-wrap: wrap; gap: 10px 14px; align-items: flex-end; padding: 10px 12px; border-radius: var(--radius-sm); background: rgba(148, 163, 184, 0.05); border: 1px solid var(--border); }
+.nq-field { display: flex; flex-direction: column; gap: 4px; min-width: 220px; flex: 1 1 260px; }
+.nq-field-path { flex: 2 1 340px; }
+.nq-field label { font-size: 11.5px; font-weight: 600; color: var(--text-2); }
+.nq-label-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.nq-hint { font-size: 11px; color: var(--muted); }
+.nq-check { display: inline-flex; align-items: center; gap: 6px; font-size: 12.5px; color: var(--text); cursor: pointer; padding: 6px 10px; border-radius: var(--radius-sm); border: 1px solid var(--border); background: var(--surface); white-space: nowrap; }
+.nq-check input[type="checkbox"] { width: auto; margin: 0; accent-color: var(--accent); }
+.nq-examples-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(250px, 1fr)); gap: 8px; }
+.nq-chip { text-align: left; display: flex; flex-direction: column; gap: 4px; padding: 9px 11px; border-radius: var(--radius-sm); border: 1px solid var(--border); background: var(--surface-2); color: var(--text); cursor: pointer; transition: border-color 140ms ease, background 140ms ease, box-shadow 140ms ease; }
+.nq-chip:hover { border-color: var(--accent); background: rgba(56, 189, 248, 0.08); }
+.nq-chip.active { border-color: var(--accent); background: rgba(56, 189, 248, 0.14); box-shadow: 0 0 0 1px var(--accent); }
+.nq-chip-top { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
+.nq-chip-cat { font-size: 10.5px; }
+.nq-chip-title { font-size: 12.5px; font-weight: 600; color: var(--text); }
+.nq-chip-path { font-size: 11px; color: var(--muted); word-break: break-all; }
 @media (max-width: 900px) { .grid-2 { grid-template-columns: 1fr; } .canvas-stage { height: 50vh; min-height: 360px; } }
 "#;
 
@@ -3516,7 +3532,7 @@ pub const STUDIO_JS: &str = r##"
       },
     }));
     if (meta.snapshot) {
-      ['routes', 'bgp_session_compatibility', 'ospf_session_compatibility', 'interfaces', 'site_symmetry', 'unknowns'].forEach((q) => out.push({
+      ['neutral_query', 'routes', 'bgp_session_compatibility', 'ospf_session_compatibility', 'interfaces', 'site_symmetry', 'unknowns'].forEach((q) => out.push({
         type: 'Question', title: q, sub: 'Run in Question Workbench',
         action: () => { window.location.href = `/?snapshot=${snapEnc}&tab=workbench&question=${enc(q)}`; },
       }));
@@ -3748,6 +3764,174 @@ pub const STUDIO_JS: &str = r##"
       } catch (err) { setStatus('var(--err)', `Evaluation failed: ${err.message || err}`); }
     });
   }
+
+  // 9b. Question Workbench — Fleet Model Query (neutral_query) & Example Queries Gallery
+  const wbForm = $('workbench-form');
+  const wbSelect = $('wb-question-select');
+  const nqControls = $('nq-controls');
+  const nqPath = $('nq-path');
+  const nqFilter = $('nq-filter');
+  const nqDistinct = $('nq-distinct');
+  const wbNodeFilter = $('wb-node-filter');
+  const wbErrorBanner = $('wb-error-banner');
+  const wbVerdictPill = $('wb-verdict-pill');
+  const wbTableTitle = $('wb-table-title');
+  const wbCsvLink = $('wb-csv-link');
+  const wbTable = $('workbench-table');
+  const wbSnippet = $('rust-snippet-pre');
+
+  const syncNqControls = () => {
+    if (!nqControls || !wbSelect) return;
+    nqControls.style.display = wbSelect.value === 'neutral_query' ? '' : 'none';
+  };
+  wbSelect?.addEventListener('change', syncNqControls);
+  syncNqControls();
+
+  const nqChips = $$('[data-nq-example]');
+  const setActiveNqChip = (activeEl) => {
+    nqChips.forEach((el) => el.classList.toggle('active', el === activeEl));
+  };
+  nqChips.forEach((chip) => {
+    chip.addEventListener('click', () => {
+      if (wbSelect) wbSelect.value = 'neutral_query';
+      syncNqControls();
+      if (nqPath) nqPath.value = chip.getAttribute('data-nq-path') || '';
+      if (nqFilter) nqFilter.value = chip.getAttribute('data-nq-filter') || '';
+      if (nqDistinct) nqDistinct.checked = chip.getAttribute('data-nq-distinct') === 'true';
+      setActiveNqChip(chip);
+      if (wbErrorBanner) wbErrorBanner.style.display = 'none';
+      nqPath?.focus();
+    });
+  });
+
+  const renderSampleNodesHtml = (raw) => {
+    const trimmed = String(raw || '').trim();
+    if (!trimmed) return '';
+    const idx = trimmed.indexOf(' (+');
+    const nodesPart = idx >= 0 ? trimmed.slice(0, idx) : trimmed;
+    const suffix = idx >= 0 ? trimmed.slice(idx).trim() : '';
+    const chips = nodesPart.split(',').map((s) => s.trim()).filter(Boolean)
+      .map((n) => `<button type="button" class="pill mono drill-chip" data-drill-kind="device" data-drill-name="${escapeHtml(n)}">${escapeHtml(n)}</button>`)
+      .join(' ');
+    return suffix ? `${chips} <span class="muted" style="font-size:11.5px;">${escapeHtml(suffix)}</span>` : chips;
+  };
+
+  const renderWbCell = (colLower, val) => {
+    if (val === null || val === undefined) return '<td class="mono"></td>';
+    if (typeof val === 'string') {
+      const lower = val.toLowerCase();
+      if (['unique_match', 'compatible', 'permit', 'accepted', 'deny', 'dropped', 'incompatible', 'no_route', 'proven', 'conditional', 'unverifiable'].includes(lower)) {
+        const cls = ['unique_match', 'compatible', 'permit', 'accepted', 'proven'].includes(lower) ? 'pill pill-ok'
+          : (['conditional'].includes(lower) ? 'pill pill-warn' : 'pill pill-err');
+        return `<td><span class="${cls}">${escapeHtml(val)}</span></td>`;
+      }
+      if (['node', 'device', 'hostname', 'local_node', 'remote_node'].includes(colLower) && val) {
+        return `<td class="mono"><button type="button" class="pill mono drill-chip" data-drill-kind="device" data-drill-name="${escapeHtml(val)}">${escapeHtml(val)}</button></td>`;
+      }
+      if (['samplenodes', 'sample_nodes'].includes(colLower) && val) {
+        return `<td class="mono">${renderSampleNodesHtml(val)}</td>`;
+      }
+      return `<td class="mono">${escapeHtml(val)}</td>`;
+    }
+    if (typeof val === 'number' || typeof val === 'boolean') {
+      return `<td class="mono">${escapeHtml(String(val))}</td>`;
+    }
+    return `<td class="mono">${escapeHtml(JSON.stringify(val))}</td>`;
+  };
+
+  wbForm?.addEventListener('submit', async (ev) => {
+    if (!meta.snapshot || !wbSelect || !wbTable) return;
+    ev.preventDefault();
+    const q = wbSelect.value || 'routes';
+    const nodeFilter = (wbNodeFilter?.value || '').trim();
+    const pathVal = (nqPath?.value || '').trim();
+    const filterVal = (nqFilter?.value || '').trim();
+    const distinctVal = Boolean(nqDistinct?.checked);
+
+    const params = q === 'neutral_query'
+      ? {
+          path: pathVal,
+          ...(filterVal ? { value_filter: filterVal } : {}),
+          distinct: distinctVal,
+        }
+      : {};
+    const payload = {
+      question: q,
+      nodes: nodeFilter ? [nodeFilter] : [],
+      params,
+    };
+
+    const urlParams = new URLSearchParams({
+      snapshot: meta.snapshot,
+      tab: 'workbench',
+      question: q,
+    });
+    if (nodeFilter) urlParams.set('node_filter', nodeFilter);
+    if (q === 'neutral_query') {
+      if (pathVal) urlParams.set('path', pathVal);
+      if (filterVal) urlParams.set('value_filter', filterVal);
+      if (distinctVal) urlParams.set('distinct', 'true');
+    }
+    try { history.replaceState(null, '', `/?${urlParams.toString()}`); } catch {}
+
+    if (wbErrorBanner) { wbErrorBanner.style.display = 'none'; wbErrorBanner.textContent = ''; }
+    if (wbVerdictPill) wbVerdictPill.textContent = 'Running...';
+
+    try {
+      const res = await postJson(snapApi('/questions'), payload);
+      if (!res.ok) {
+        let msg = `HTTP ${res.status}`;
+        try {
+          const errJson = await res.json();
+          msg = errJson?.error || errJson?.message || msg;
+        } catch {
+          const txt = await res.text();
+          if (txt) msg = txt;
+        }
+        if (wbErrorBanner) { wbErrorBanner.textContent = msg; wbErrorBanner.style.display = ''; }
+        if (wbVerdictPill) wbVerdictPill.textContent = 'Error';
+        return;
+      }
+      const data = await res.json();
+      const tbl = data?.table || {};
+      const cols = Array.isArray(tbl.columns) ? tbl.columns.map((c) => (typeof c === 'string' ? c : (c?.name || ''))) : [];
+      const rows = Array.isArray(tbl.rows) ? tbl.rows : [];
+      const totalRows = typeof data?.row_count === 'number' ? data.row_count : rows.length;
+      const verdict = data?.epistemic_verdict || 'proven';
+
+      if (wbVerdictPill) {
+        wbVerdictPill.className = verdict === 'proven' ? 'pill pill-ok' : (verdict === 'conditional' ? 'pill pill-warn' : 'pill pill-err');
+        wbVerdictPill.textContent = `Verdict: ${verdict} · ${totalRows} rows`;
+      }
+      if (wbTableTitle) wbTableTitle.textContent = `AnswerTable: ${q}`;
+      if (wbCsvLink) {
+        const csvP = new URLSearchParams({ snapshot: meta.snapshot, question: q, node_filter: nodeFilter });
+        if (q === 'neutral_query') {
+          csvP.set('path', pathVal);
+          csvP.set('value_filter', filterVal);
+          csvP.set('distinct', String(distinctVal));
+        }
+        wbCsvLink.href = `/ui/export.csv?${csvP.toString()}`;
+      }
+      if (wbSnippet && q === 'neutral_query') {
+        wbSnippet.textContent = `curl -X POST /api/v1/snapshots/${enc(meta.snapshot)}/questions \\\n  -H 'content-type: application/json' \\\n  -d '${JSON.stringify(payload)}'`;
+      }
+
+      const thead = wbTable.querySelector('thead');
+      const tbody = wbTable.querySelector('tbody');
+      if (thead) thead.innerHTML = `<tr>${cols.map((c) => `<th>${escapeHtml(c)}</th>`).join('')}</tr>`;
+      if (tbody) {
+        const colsLower = cols.map((c) => c.toLowerCase());
+        tbody.innerHTML = rows.slice(0, 250).map((row) => {
+          const vals = Array.isArray(row) ? row : cols.map((c) => row?.values?.[c] ?? row?.[c]);
+          return `<tr>${vals.map((v, ci) => renderWbCell(colsLower[ci] || '', v)).join('')}</tr>`;
+        }).join('');
+      }
+    } catch (err) {
+      if (wbErrorBanner) { wbErrorBanner.textContent = String(err?.message || err); wbErrorBanner.style.display = ''; }
+      if (wbVerdictPill) wbVerdictPill.textContent = 'Error';
+    }
+  });
 
   /* Diagnostics Capture Mode: browser error beacon + Diag (N) drawer + Copy Agent Prompt */
   if (meta.diagEnabled) {

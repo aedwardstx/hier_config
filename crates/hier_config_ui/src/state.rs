@@ -22,6 +22,24 @@ where
     }
 }
 
+fn deserialize_opt_bool_flexible<'de, D>(deserializer: D) -> Result<Option<bool>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let opt = Option::<String>::deserialize(deserializer)?;
+    match opt {
+        None => Ok(None),
+        Some(s) if s.trim().is_empty() => Ok(None),
+        Some(s) => match s.trim().to_ascii_lowercase().as_str() {
+            "true" | "1" | "yes" | "on" => Ok(Some(true)),
+            "false" | "0" | "no" | "off" => Ok(Some(false)),
+            other => Err(serde::de::Error::custom(format!(
+                "invalid boolean value '{other}'"
+            ))),
+        },
+    }
+}
+
 /// Query parameters driving the single-page URL-addressable Studio UI (`/?snapshot=...&tab=...`).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StudioQuery {
@@ -46,6 +64,18 @@ pub struct StudioQuery {
     /// Optional node filter pattern in the Question Workbench.
     #[serde(default)]
     pub node_filter: Option<String>,
+    /// Optional `neutral_query` dot/wildcard field path.
+    #[serde(default)]
+    pub path: Option<String>,
+    /// Optional `neutral_query` value filter (exact, substring, or regex).
+    #[serde(default)]
+    pub value_filter: Option<String>,
+    /// Whether `neutral_query` groups and counts distinct values across the fleet.
+    #[serde(default, deserialize_with = "deserialize_opt_bool_flexible")]
+    pub distinct: Option<bool>,
+    /// Optional max device cap for `neutral_query` on large lazy repos.
+    #[serde(default, deserialize_with = "deserialize_opt_from_str")]
+    pub max_devices: Option<usize>,
     /// Selected `VisualGraph` semantic lens slug.
     #[serde(default)]
     pub lens: Option<String>,
@@ -195,7 +225,7 @@ impl StudioQuery {
 
     /// Encodes this query state into a deterministic URL query string (without leading `?`).
     pub fn to_query_string(&self) -> String {
-        let fields: [(&str, Option<String>); 19] = [
+        let fields: [(&str, Option<String>); 23] = [
             ("snapshot", self.snapshot.clone()),
             ("tab", self.tab.clone()),
             ("device", self.device.clone()),
@@ -203,6 +233,10 @@ impl StudioQuery {
             ("translate_to", self.translate_to.clone()),
             ("question", self.question.clone()),
             ("node_filter", self.node_filter.clone()),
+            ("path", self.path.clone()),
+            ("value_filter", self.value_filter.clone()),
+            ("distinct", self.distinct.map(|v| v.to_string())),
+            ("max_devices", self.max_devices.map(|v| v.to_string())),
             ("lens", self.lens.clone()),
             ("group_by", self.group_by.clone()),
             ("include_mgmt", self.include_mgmt.map(|v| v.to_string())),

@@ -1220,3 +1220,282 @@ async fn perf_regression_1500_device_relationships_and_load_within_budget() {
         "warm scoped GET /relationships took {rel_warm_ms}ms (budget < 50ms)"
     );
 }
+
+#[tokio::test]
+async fn neutral_query_wildcards_filters_distinct_nodes_and_secret_redaction() {
+    let dir =
+        std::env::temp_dir().join(format!("hier_config_neutral_query_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("mkdir");
+
+    let cfg_ar1 = r"hostname ar-01
+ntp server 172.17.19.19
+ntp server 172.17.19.20
+snmp-server community SUPER_SECRET_COMM_XYZ ro
+!
+interface Ethernet1
+   mtu 9216
+   ip address 10.0.0.1/31
+!
+interface Ethernet2
+   mtu 1500
+   ip address 10.0.0.3/31
+!
+router bgp 65001
+   neighbor 10.0.0.0 remote-as 65000
+";
+
+    let cfg_ar2 = r"hostname ar-02
+ntp server 172.17.19.19
+ntp server 10.99.99.99
+snmp-server community ANOTHER_SECRET_COMM_999 ro
+!
+interface Ethernet1
+   mtu 9000
+   ip address 10.0.1.1/31
+!
+router bgp 65002
+   neighbor 10.0.1.0 remote-as 65000
+";
+
+    let cfg_sw1 = r"hostname sw-01
+ntp server 172.17.19.20
+!
+interface Ethernet1
+   mtu 1500
+!
+";
+
+    std::fs::write(dir.join("ar-01.cfg"), cfg_ar1).expect("write ar-01");
+    std::fs::write(dir.join("ar-02.cfg"), cfg_ar2).expect("write ar-02");
+    std::fs::write(dir.join("sw-01.cfg"), cfg_sw1).expect("write sw-01");
+
+    let registry = SnapshotRegistry::new(None, None).with_allowed_roots(vec![dir.clone()]);
+    let ds = hier_config_server::load_config_dir("nq_fleet", &dir, Some("NQ Fleet".to_string()))
+        .expect("load");
+    registry.insert(ds);
+    let app = router_for(registry, false);
+
+    // 1. Map wildcard `*` + regex value_filter `^9\d{3}$` + concrete resolved paths
+    let jumbo = post_ok_json(
+        &app,
+        "/api/v1/snapshots/nq_fleet/questions",
+        &json!({
+            "question": "neutral_query",
+            "params": {
+                "path": "interfaces.*.mtu",
+                "value_filter": "^9\\d{3}$"
+            }
+        }),
+    )
+    .await;
+    assert_eq!(jumbo["row_count"], 2);
+    let cols: Vec<&str> = jumbo["table"]["columns"]
+        .as_array()
+        .expect("columns")
+        .iter()
+        .map(|c| c["name"].as_str().expect("col name"))
+        .collect();
+    assert_eq!(cols, vec!["Node", "Path", "Value"]);
+    let rows = jumbo["table"]["rows"].as_array().expect("rows");
+    assert_eq!(rows[0]["values"]["Node"], "ar-01");
+    assert_eq!(rows[0]["values"]["Path"], "interfaces.Ethernet1.mtu");
+    assert_eq!(rows[0]["values"]["Value"], "9216");
+    assert_eq!(rows[1]["values"]["Node"], "ar-02");
+    assert_eq!(rows[1]["values"]["Path"], "interfaces.Ethernet1.mtu");
+    assert_eq!(rows[1]["values"]["Value"], "9000");
+
+    // 2. Array wildcard `[*]` + distinct aggregation sorted descending by DeviceCount then ascending by Value
+    let ntp_distinct = post_ok_json(
+        &app,
+        "/api/v1/snapshots/nq_fleet/questions",
+        &json!({
+            "question": "neutral_query",
+            "params": {
+                "path": "management.time_and_naming.ntp_servers[*].address",
+                "distinct": true
+            }
+        }),
+    )
+    .await;
+    let dcols: Vec<&str> = ntp_distinct["table"]["columns"]
+        .as_array()
+        .expect("columns")
+        .iter()
+        .map(|c| c["name"].as_str().expect("col name"))
+        .collect();
+    assert_eq!(
+        dcols,
+        vec!["Value", "DeviceCount", "MatchCount", "SampleNodes"]
+    );
+    let drows = ntp_distinct["table"]["rows"].as_array().expect("rows");
+    assert_eq!(drows.len(), 3);
+    assert_eq!(drows[0]["values"]["Value"], "172.17.19.19");
+    assert_eq!(drows[0]["values"]["DeviceCount"], 2);
+    assert_eq!(drows[0]["values"]["MatchCount"], 2);
+    assert_eq!(drows[0]["values"]["SampleNodes"], "ar-01, ar-02");
+    assert_eq!(drows[1]["values"]["Value"], "172.17.19.20");
+    assert_eq!(drows[1]["values"]["DeviceCount"], 2);
+    assert_eq!(drows[2]["values"]["Value"], "10.99.99.99");
+    assert_eq!(drows[2]["values"]["DeviceCount"], 1);
+
+    // 3. Exact value_filter + numeric array index `[0]` + nodes glob scoping (`ar-*`)
+    let ntp_idx0 = post_ok_json(
+        &app,
+        "/api/v1/snapshots/nq_fleet/questions",
+        &json!({
+            "question": "neutral_query",
+            "nodes": ["ar-*"],
+            "params": {
+                "path": "management.time_and_naming.ntp_servers[0].address",
+                "value_filter": "172.17.19.19"
+            }
+        }),
+    )
+    .await;
+    assert_eq!(ntp_idx0["row_count"], 2);
+    assert_eq!(
+        ntp_idx0["table"]["rows"][0]["values"]["Path"],
+        "management.time_and_naming.ntp_servers[0].address"
+    );
+
+    // 4. `[*]` works over BTreeMap objects (`routing.bgp_processes[*].neighbors[*].remote_as`)
+    let bgp_remote = post_ok_json(
+        &app,
+        "/api/v1/snapshots/nq_fleet/questions",
+        &json!({
+            "question": "neutral_query",
+            "params": {
+                "path": "routing.bgp_processes[*].neighbors[*].remote_as",
+                "distinct": true
+            }
+        }),
+    )
+    .await;
+    assert_eq!(bgp_remote["row_count"], 1);
+    assert_eq!(bgp_remote["table"]["rows"][0]["values"]["Value"], "65000");
+    assert_eq!(bgp_remote["table"]["rows"][0]["values"]["DeviceCount"], 2);
+
+    // 5. Secret redaction: SecretValue fields MUST return `<REDACTED>` and never expose raw secrets
+    let snmp_sec = post_ok_json(
+        &app,
+        "/api/v1/snapshots/nq_fleet/questions",
+        &json!({
+            "question": "neutral_query",
+            "params": {
+                "path": "management.observability.snmp.communities[*].community"
+            }
+        }),
+    )
+    .await;
+    let snmp_text = snmp_sec.to_string();
+    assert!(!snmp_text.contains("SUPER_SECRET_COMM_XYZ"));
+    assert!(!snmp_text.contains("ANOTHER_SECRET_COMM_999"));
+    assert_eq!(snmp_sec["row_count"], 2);
+    assert_eq!(
+        snmp_sec["table"]["rows"][0]["values"]["Value"],
+        "<REDACTED>"
+    );
+
+    // 6. Missing path returns 400 BadRequest
+    let bad = post_json_resp(
+        &app,
+        "/api/v1/snapshots/nq_fleet/questions",
+        &json!({
+            "question": "neutral_query",
+            "params": {}
+        }),
+    )
+    .await;
+    assert_eq!(bad.status(), StatusCode::BAD_REQUEST);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn neutral_query_large_lazy_fleet_safety() {
+    let dir = std::env::temp_dir().join(format!("hier_config_nq_lazy_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let repo = dir.join("lazy_fleet");
+    std::fs::create_dir_all(&repo).expect("mkdir");
+
+    for i in 0..140usize {
+        let prefix = if i < 5 { "ar" } else { "sw" };
+        let name = format!("{prefix}-{i:03}");
+        let cfg = format!("hostname {name}\nntp server 172.17.19.19\n");
+        std::fs::write(repo.join(format!("{name}.cfg")), cfg).expect("write");
+    }
+
+    let registry = SnapshotRegistry::new(None, None)
+        .with_repos_dirs(vec![repo.clone()])
+        .with_allowed_roots(vec![dir.clone()]);
+    let app = router_for(registry, false);
+
+    let _ = post_ok_json(
+        &app,
+        "/api/v1/datasets/load",
+        &json!({ "id": "repo:lazy_fleet" }),
+    )
+    .await;
+
+    // Unscoped neutral_query without max_devices returns fast actionable 400 BadRequest
+    let unscoped = post_json_resp(
+        &app,
+        "/api/v1/snapshots/repo:lazy_fleet/questions",
+        &json!({
+            "question": "neutral_query",
+            "params": {
+                "path": "management.time_and_naming.ntp_servers[*].address",
+                "distinct": true
+            }
+        }),
+    )
+    .await;
+    assert_eq!(unscoped.status(), StatusCode::BAD_REQUEST);
+    let err_body = body_text(unscoped).await;
+    assert!(
+        err_body.contains("nodes") && err_body.contains("max_devices"),
+        "expected actionable hint mentioning nodes and max_devices, got: {err_body}"
+    );
+
+    // Scoped with nodes glob hydrates only matched devices in parallel
+    let scoped = post_ok_json(
+        &app,
+        "/api/v1/snapshots/repo:lazy_fleet/questions",
+        &json!({
+            "question": "neutral_query",
+            "nodes": ["ar-*"],
+            "params": {
+                "path": "management.time_and_naming.ntp_servers[*].address",
+                "distinct": true
+            }
+        }),
+    )
+    .await;
+    assert_eq!(scoped["row_count"], 1);
+    assert_eq!(scoped["table"]["rows"][0]["values"]["DeviceCount"], 5);
+    assert!(
+        scoped["stats"]["hydrated_devices"].as_u64().unwrap_or(999) <= 5,
+        "must only hydrate matched ar-* devices: {}",
+        scoped["stats"]
+    );
+
+    // Explicit max_devices allows bounded unscoped fleet sampling
+    let bounded = post_ok_json(
+        &app,
+        "/api/v1/snapshots/repo:lazy_fleet/questions",
+        &json!({
+            "question": "neutral_query",
+            "params": {
+                "path": "management.time_and_naming.ntp_servers[*].address",
+                "distinct": true,
+                "max_devices": 8
+            }
+        }),
+    )
+    .await;
+    assert_eq!(bounded["row_count"], 1);
+    assert_eq!(bounded["table"]["rows"][0]["values"]["DeviceCount"], 8);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

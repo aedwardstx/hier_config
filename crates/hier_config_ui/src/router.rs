@@ -40,6 +40,14 @@ struct CsvExportQuery {
     question: String,
     #[serde(default)]
     node_filter: Option<String>,
+    #[serde(default)]
+    path: Option<String>,
+    #[serde(default)]
+    value_filter: Option<String>,
+    #[serde(default)]
+    distinct: Option<String>,
+    #[serde(default)]
+    max_devices: Option<String>,
 }
 
 /// Builds only the UI routes (`/`, `/ui/load-dataset`, `/ui/stage`, `/ui/export.csv`).
@@ -163,12 +171,45 @@ fn opt_single_vec(opt: Option<String>) -> Vec<String> {
         .map_or_else(Vec::new, |s| vec![s])
 }
 
-fn run_question_simple(
+fn build_question_params(
+    question: &str,
+    path: Option<&str>,
+    value_filter: Option<&str>,
+    distinct: Option<bool>,
+    max_devices: Option<usize>,
+) -> serde_json::Value {
+    if !question.eq_ignore_ascii_case("neutral_query") {
+        return serde_json::Value::Null;
+    }
+    let mut map = serde_json::Map::new();
+    if let Some(p) = opt_non_empty(path) {
+        map.insert("path".to_string(), serde_json::Value::String(p.to_string()));
+    }
+    if let Some(vf) = opt_non_empty(value_filter) {
+        map.insert(
+            "value_filter".to_string(),
+            serde_json::Value::String(vf.to_string()),
+        );
+    }
+    if let Some(d) = distinct {
+        map.insert("distinct".to_string(), serde_json::Value::Bool(d));
+    }
+    if let Some(cap) = max_devices {
+        map.insert(
+            "max_devices".to_string(),
+            serde_json::Value::Number(serde_json::Number::from(cap)),
+        );
+    }
+    serde_json::Value::Object(map)
+}
+
+fn run_question_with_params(
     svc: &ApplicationService,
     principal: &Principal,
     snapshot_id: &str,
     question: String,
     nodes: Vec<String>,
+    params: serde_json::Value,
 ) -> Result<hier_config_server::QuestionResponse, ServerError> {
     svc.run_question(
         principal,
@@ -176,7 +217,7 @@ fn run_question_simple(
         &QuestionRequest {
             question,
             nodes,
-            params: serde_json::Value::Null,
+            params,
         },
     )
 }
@@ -188,12 +229,30 @@ async fn export_csv_handler(
 ) -> Result<Response, ServerError> {
     let csv = run_blocking(move || {
         let svc = ApplicationService::new(Arc::clone(&state.registry));
-        let resp = run_question_simple(
+        let distinct = q.distinct.as_deref().map(|s| {
+            matches!(
+                s.trim().to_ascii_lowercase().as_str(),
+                "true" | "1" | "yes" | "on"
+            )
+        });
+        let max_devices = q
+            .max_devices
+            .as_deref()
+            .and_then(|s| s.trim().parse::<usize>().ok());
+        let params = build_question_params(
+            &q.question,
+            q.path.as_deref(),
+            q.value_filter.as_deref(),
+            distinct,
+            max_devices,
+        );
+        let resp = run_question_with_params(
             &svc,
             &principal,
             &q.snapshot,
             q.question,
             opt_single_vec(q.node_filter),
+            params,
         )?;
         Ok(answer_table_to_csv(&resp.table))
     })
@@ -278,22 +337,35 @@ fn build_page_data(
             "workbench" => {
                 let is_large_fleet = snap.devices.len() > 200;
                 let has_explicit_query = opt_non_empty(query.question.as_deref()).is_some()
-                    || opt_non_empty(query.node_filter.as_deref()).is_some();
+                    || opt_non_empty(query.node_filter.as_deref()).is_some()
+                    || opt_non_empty(query.path.as_deref()).is_some();
                 if !is_large_fleet || has_explicit_query {
                     let qname = query
                         .question
                         .clone()
                         .unwrap_or_else(|| "routes".to_string());
-                    question_result = capture(
-                        run_question_simple(
-                            svc,
-                            principal,
-                            &snap.id,
-                            qname,
-                            opt_single_vec(query.node_filter.clone()),
-                        ),
-                        &mut banner,
-                    );
+                    let skip_empty_nq = qname.eq_ignore_ascii_case("neutral_query")
+                        && opt_non_empty(query.path.as_deref()).is_none();
+                    if !skip_empty_nq {
+                        let params = build_question_params(
+                            &qname,
+                            query.path.as_deref(),
+                            query.value_filter.as_deref(),
+                            query.distinct,
+                            query.max_devices,
+                        );
+                        question_result = capture(
+                            run_question_with_params(
+                                svc,
+                                principal,
+                                &snap.id,
+                                qname,
+                                opt_single_vec(query.node_filter.clone()),
+                                params,
+                            ),
+                            &mut banner,
+                        );
+                    }
                 }
             }
             "assertions" => {

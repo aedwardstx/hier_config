@@ -1624,3 +1624,85 @@ fn studio_js_passes_node_syntax_check() {
         String::from_utf8_lossy(&check.stderr)
     );
 }
+
+#[tokio::test]
+async fn workbench_neutral_query_controls_examples_and_ssr_execution() {
+    let dir = std::env::temp_dir().join(format!("hier_config_ui_nq_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("mkdir");
+
+    std::fs::write(
+        dir.join("r1.cfg"),
+        "hostname r1\nntp server 172.17.19.19\ninterface Ethernet1\n   mtu 9216\n",
+    )
+    .expect("write r1");
+    std::fs::write(
+        dir.join("r2.cfg"),
+        "hostname r2\nntp server 172.17.19.19\ninterface Ethernet1\n   mtu 1500\n",
+    )
+    .expect("write r2");
+
+    let registry = Arc::new(SnapshotRegistry::new(None, None));
+    let ds = load_config_dir("nq_ui", &dir, Some("NQ UI".to_string())).expect("load");
+    registry.insert(ds);
+    let app = build_app_router(Arc::new(AppState::new(
+        registry,
+        AuthConfig::default(),
+        false,
+    )));
+
+    // 1. SSR form submit with distinct=true
+    let html_distinct = get_ok(
+        &app,
+        "/?snapshot=nq_ui&tab=workbench&question=neutral_query&path=management.time_and_naming.ntp_servers%5B*%5D.address&distinct=true",
+    )
+    .await;
+    assert_contains_all(
+        &html_distinct,
+        &[
+            "id=\"nq-path\"",
+            "name=\"path\"",
+            "id=\"nq-filter\"",
+            "name=\"value_filter\"",
+            "id=\"nq-distinct\"",
+            "name=\"distinct\"",
+            "a.b · map.* · list[*]",
+            "Group &amp; Count Distinct",
+            "Distinct NTP servers across fleet",
+            "Devices using a specific NTP server",
+            "BGP local ASNs",
+            "BGP peer remote ASNs",
+            "Interfaces with jumbo MTU",
+            "Inbound interface ACLs",
+            "VXLAN VNIs deployed",
+            "MLAG / vPC domain IDs",
+            "AAA / TACACS server groups",
+            "Syslog collectors",
+            "Static route next-hops",
+            "Dormant / unused structures",
+            "172.17.19.19",
+            "data-drill-kind=\"device\"",
+            "data-drill-name=\"r1\"",
+            "data-drill-name=\"r2\"",
+        ],
+    );
+    assert_eq!(
+        html_distinct.matches("data-nq-example=\"true\"").count(),
+        12,
+        "expected exactly 12 example query chips in the gallery"
+    );
+
+    // 2. SSR form submit with value_filter regex and distinct=false
+    let html_filtered = get_ok(
+        &app,
+        "/?snapshot=nq_ui&tab=workbench&question=neutral_query&path=interfaces.*.mtu&value_filter=%5E9%5Cd%7B3%7D%24",
+    )
+    .await;
+    assert_contains_all(
+        &html_filtered,
+        &["interfaces.Ethernet1.mtu", "9216", "data-drill-name=\"r1\""],
+    );
+    assert_contains_none(&html_filtered, &["1500"]);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

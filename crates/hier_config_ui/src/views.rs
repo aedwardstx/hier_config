@@ -2556,6 +2556,130 @@ fn render_explorer_section(data: &StudioPageData) -> impl IntoView {
     .into_any()
 }
 
+struct NeutralQueryExample {
+    category: &'static str,
+    title: &'static str,
+    path: &'static str,
+    value_filter: &'static str,
+    distinct: bool,
+}
+
+const NEUTRAL_QUERY_EXAMPLES: &[NeutralQueryExample] = &[
+    NeutralQueryExample {
+        category: "Management",
+        title: "Distinct NTP servers across fleet",
+        path: "management.time_and_naming.ntp_servers[*].address",
+        value_filter: "",
+        distinct: true,
+    },
+    NeutralQueryExample {
+        category: "Management",
+        title: "Devices using a specific NTP server",
+        path: "management.time_and_naming.ntp_servers[*].address",
+        value_filter: "172.17.19.19",
+        distinct: false,
+    },
+    NeutralQueryExample {
+        category: "Routing / BGP",
+        title: "BGP local ASNs",
+        path: "routing.bgp_processes[*].local_as",
+        value_filter: "",
+        distinct: true,
+    },
+    NeutralQueryExample {
+        category: "Routing / BGP",
+        title: "BGP peer remote ASNs",
+        path: "routing.bgp_processes[*].neighbors[*].remote_as",
+        value_filter: "",
+        distinct: true,
+    },
+    NeutralQueryExample {
+        category: "Interfaces",
+        title: "Interfaces with jumbo MTU",
+        path: "interfaces.*.mtu",
+        value_filter: r"^9\d{3}$",
+        distinct: false,
+    },
+    NeutralQueryExample {
+        category: "Security / ACLs",
+        title: "Inbound interface ACLs",
+        path: "interfaces.*.security.ingress_ipv4_acl",
+        value_filter: "",
+        distinct: true,
+    },
+    NeutralQueryExample {
+        category: "Overlays / VXLAN",
+        title: "VXLAN VNIs deployed",
+        path: "overlays.vxlan_vnis.*.vni",
+        value_filter: "",
+        distinct: true,
+    },
+    NeutralQueryExample {
+        category: "Switching / MLAG",
+        title: "MLAG / vPC domain IDs",
+        path: "switching.mlag.domain_id",
+        value_filter: "",
+        distinct: true,
+    },
+    NeutralQueryExample {
+        category: "Management",
+        title: "AAA / TACACS server groups",
+        path: "management.aaa.server_groups.*.protocol",
+        value_filter: "",
+        distinct: true,
+    },
+    NeutralQueryExample {
+        category: "Management",
+        title: "Syslog collectors",
+        path: "management.observability.syslog_hosts[*].host",
+        value_filter: "",
+        distinct: true,
+    },
+    NeutralQueryExample {
+        category: "Static Routes",
+        title: "Static route next-hops",
+        path: "routing.static_routes[*].next_hop",
+        value_filter: "",
+        distinct: true,
+    },
+    NeutralQueryExample {
+        category: "Dormant Structures",
+        title: "Dormant / unused structures",
+        path: "dormant_structures[*].name",
+        value_filter: "",
+        distinct: true,
+    },
+];
+
+fn render_sample_nodes_cell(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let (nodes_part, suffix) = trimmed
+        .find(" (+")
+        .map_or((trimmed, ""), |pos| (&trimmed[..pos], &trimmed[pos..]));
+    let mut out = String::new();
+    for node in nodes_part
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let esc = escape_html(node);
+        out.push_str("<button type=\"button\" class=\"pill mono drill-chip\" data-drill-kind=\"device\" data-drill-name=\"");
+        out.push_str(&esc);
+        out.push_str("\">");
+        out.push_str(&esc);
+        out.push_str("</button> ");
+    }
+    if !suffix.is_empty() {
+        out.push_str("<span class=\"muted\" style=\"font-size:11.5px;\">");
+        out.push_str(&escape_html(suffix.trim()));
+        out.push_str("</span>");
+    }
+    out
+}
+
 #[allow(clippy::too_many_lines)]
 fn render_workbench_section(data: &StudioPageData) -> impl IntoView {
     let Some(snap) = &data.active_snapshot else {
@@ -2573,7 +2697,11 @@ fn render_workbench_section(data: &StudioPageData) -> impl IntoView {
         .question
         .clone()
         .unwrap_or_else(|| "routes".to_string());
+    let is_nq = active_q.eq_ignore_ascii_case("neutral_query");
     let node_filter = data.query.node_filter.clone().unwrap_or_default();
+    let nq_path = data.query.path.clone().unwrap_or_default();
+    let nq_filter = data.query.value_filter.clone().unwrap_or_default();
+    let nq_distinct = data.query.distinct.unwrap_or(false);
     let (devices, _, _) = paginate_devices(
         &snap.devices,
         data.query.device_q.as_deref(),
@@ -2581,43 +2709,159 @@ fn render_workbench_section(data: &StudioPageData) -> impl IntoView {
     );
     let presets = snap.preset_queries.clone();
 
-    let rust_snippet = format!(
-        "let net = Network::open(\"<snapshot_dir>\")?;\nlet table = net.routing().routes(\"{node_filter}\")?; // question: {active_q}"
-    );
-    let csv_href = format!(
+    let rust_snippet = if is_nq {
+        let mut params = serde_json::Map::new();
+        params.insert(
+            "path".to_string(),
+            serde_json::Value::String(nq_path.clone()),
+        );
+        if !nq_filter.trim().is_empty() {
+            params.insert(
+                "value_filter".to_string(),
+                serde_json::Value::String(nq_filter.clone()),
+            );
+        }
+        if nq_distinct {
+            params.insert("distinct".to_string(), serde_json::Value::Bool(true));
+        }
+        let payload = serde_json::json!({
+            "question": "neutral_query",
+            "nodes": if node_filter.trim().is_empty() { Vec::<String>::new() } else { vec![node_filter.clone()] },
+            "params": params,
+        });
+        format!(
+            "curl -X POST /api/v1/snapshots/{}/questions \\\n  -H 'content-type: application/json' \\\n  -d '{}'",
+            url_encode(&snap_id),
+            payload
+        )
+    } else {
+        format!(
+            "let net = Network::open(\"<snapshot_dir>\")?;\nlet table = net.routing().routes(\"{node_filter}\")?; // question: {active_q}"
+        )
+    };
+    let mut csv_href = format!(
         "/ui/export.csv?snapshot={}&question={}&node_filter={}",
         url_encode(&snap_id),
         url_encode(&active_q),
         url_encode(&node_filter)
     );
+    if is_nq {
+        use std::fmt::Write as _;
+        let _ = write!(
+            csv_href,
+            "&path={}&value_filter={}&distinct={}",
+            url_encode(&nq_path),
+            url_encode(&nq_filter),
+            nq_distinct
+        );
+    }
 
     let (columns, rows, total_rows, verdict_str) =
         extract_answer_table_values(data.question_result.as_ref());
     let verdict_cls = verdict_pill_class(&verdict_str);
     let col_names_for_rows = columns.clone();
+    let nq_controls_style = if is_nq { "" } else { "display:none;" };
 
     view! {
         <div class="card">
             <div class="card-header">
                 <h2>"Schema-Driven Question Workbench"</h2>
-                <span class=verdict_cls>{format!("Verdict: {verdict_str} · {total_rows} rows")}</span>
+                <span id="wb-verdict-pill" class=verdict_cls>{format!("Verdict: {verdict_str} · {total_rows} rows")}</span>
             </div>
-            <form method="get" action="/" style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
-                <input type="hidden" name="snapshot" value=snap_id.clone()/>
-                <input type="hidden" name="tab" value="workbench"/>
-                <select name="question">
-                    {SUPPORTED_QUESTIONS.iter().map(|q| {
-                        let sel = *q == active_q;
-                        view! { <option value=*q selected=sel>{*q}</option> }
-                    }).collect_view()}
-                </select>
-                <input type="text" name="node_filter" list="studio-nodes" value=node_filter placeholder="Node glob (optional)"/>
-                <datalist id="studio-nodes">
-                    {devices.into_iter().map(|d| view! { <option value=d/> }).collect_view()}
-                </datalist>
-                <button type="submit" class="btn-sm">"▶ Run Question"</button>
-                <a class="btn btn-ghost btn-sm" href=csv_href>"Export CSV"</a>
+            <form id="workbench-form" method="get" action="/" style="display:flex;flex-direction:column;gap:10px;">
+                <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
+                    <input type="hidden" name="snapshot" value=snap_id.clone()/>
+                    <input type="hidden" name="tab" value="workbench"/>
+                    <select id="wb-question-select" name="question">
+                        {SUPPORTED_QUESTIONS.iter().map(|q| {
+                            let sel = *q == active_q;
+                            view! { <option value=*q selected=sel>{*q}</option> }
+                        }).collect_view()}
+                    </select>
+                    <input type="text" id="wb-node-filter" name="node_filter" list="studio-nodes" value=node_filter placeholder="Node glob / regex (optional)"/>
+                    <datalist id="studio-nodes">
+                        {devices.into_iter().map(|d| view! { <option value=d/> }).collect_view()}
+                    </datalist>
+                    <button type="submit" id="wb-run-btn" class="btn-sm">"▶ Run Question"</button>
+                    <a id="wb-csv-link" class="btn btn-ghost btn-sm" href=csv_href>"Export CSV"</a>
+                </div>
+                <div id="nq-controls" class="nq-controls" style=nq_controls_style>
+                    <div class="nq-field nq-field-path">
+                        <div class="nq-label-row">
+                            <label for="nq-path">"Field Path"</label>
+                            <span class="nq-hint mono">"a.b · map.* · list[*]"</span>
+                        </div>
+                        <input
+                            type="text"
+                            id="nq-path"
+                            name="path"
+                            class="mono"
+                            value=nq_path.clone()
+                            placeholder="e.g. management.time_and_naming.ntp_servers[*].address"
+                        />
+                    </div>
+                    <div class="nq-field nq-field-filter">
+                        <label for="nq-filter">"Value Filter"</label>
+                        <input
+                            type="text"
+                            id="nq-filter"
+                            name="value_filter"
+                            class="mono"
+                            value=nq_filter.clone()
+                            placeholder=r"optional exact, substring, or regex e.g. 172.17.19.19 or ^9\d{3}$"
+                        />
+                    </div>
+                    <label class="nq-check" for="nq-distinct">
+                        <input
+                            type="checkbox"
+                            id="nq-distinct"
+                            name="distinct"
+                            value="true"
+                            checked=nq_distinct
+                        />
+                        <span>"Group & Count Distinct"</span>
+                    </label>
+                </div>
             </form>
+            <div id="wb-error-banner" class="banner banner-err" style="display:none;margin-top:10px;"></div>
+        </div>
+
+        <div class="card" id="nq-examples-card">
+            <div class="card-header">
+                <h3>"Example Queries (Fleet Model Query)"</h3>
+                <span class="pill pill-accent">{format!("{} examples · click to load & edit", NEUTRAL_QUERY_EXAMPLES.len())}</span>
+            </div>
+            <div class="nq-examples-grid">
+                {NEUTRAL_QUERY_EXAMPLES.iter().map(|ex| {
+                    let is_active = is_nq
+                        && nq_path.trim() == ex.path
+                        && nq_filter.trim() == ex.value_filter
+                        && nq_distinct == ex.distinct;
+                    let cls = if is_active { "nq-chip active" } else { "nq-chip" };
+                    let distinct_attr = if ex.distinct { "true" } else { "false" };
+                    view! {
+                        <button
+                            type="button"
+                            class=cls
+                            data-nq-example="true"
+                            data-nq-path=ex.path
+                            data-nq-filter=ex.value_filter
+                            data-nq-distinct=distinct_attr
+                        >
+                            <div class="nq-chip-top">
+                                <span class="pill nq-chip-cat">{ex.category}</span>
+                                {if ex.distinct {
+                                    Some(view! { <span class="pill pill-accent">"distinct"</span> })
+                                } else {
+                                    None
+                                }}
+                            </div>
+                            <div class="nq-chip-title">{ex.title}</div>
+                            <div class="nq-chip-path mono">{ex.path}</div>
+                        </button>
+                    }
+                }).collect_view()}
+            </div>
         </div>
 
         {if presets.is_empty() {
@@ -2648,7 +2892,7 @@ fn render_workbench_section(data: &StudioPageData) -> impl IntoView {
 
         <div class="card">
             <div class="card-header">
-                <h3>{format!("AnswerTable: {active_q}")}</h3>
+                <h3 id="wb-table-title">{format!("AnswerTable: {active_q}")}</h3>
                 <input type="text" data-table-filter="workbench-table" placeholder="Filter rows..." style="width:220px;"/>
             </div>
             <div class="table-wrap">
@@ -2679,6 +2923,10 @@ fn render_workbench_section(data: &StudioPageData) -> impl IntoView {
                                                         <button type="button" class="pill mono drill-chip" data-drill-kind="device" data-drill-name=name_attr>{name}</button>
                                                     </td>
                                                 }.into_any();
+                                            }
+                                            if matches!(col_lower.as_str(), "samplenodes" | "sample_nodes") && !s.is_empty() {
+                                                let html = render_sample_nodes_cell(s);
+                                                return view! { <td class="mono" inner_html=html></td> }.into_any();
                                             }
                                             return view! { <td class="mono">{s.to_string()}</td> }.into_any();
                                         }

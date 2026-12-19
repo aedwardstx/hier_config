@@ -121,6 +121,7 @@ pub const SUPPORTED_QUESTIONS: &[&str] = &[
     "mvpn_pmsi_status",
     "named_structures",
     "nat_rules",
+    "neutral_query",
     "nfv_chains",
     "node_properties",
     "ospf_area_configuration",
@@ -785,6 +786,434 @@ fn execute_reachability_with_globbing(
 }
 
 const MAX_SCOPED_QUESTION_DEVICES: usize = 60;
+const DEFAULT_LAZY_NEUTRAL_QUERY_MAX_DEVICES: usize = 500;
+const NEUTRAL_QUERY_SAMPLE_NODES_LIMIT: usize = 5;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PathSegment {
+    Key(String),
+    Wildcard,
+    Index(usize),
+}
+
+fn parse_neutral_path(raw: &str) -> Result<Vec<PathSegment>, ServerError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(ServerError::BadRequest(
+            "neutral_query requires a non-empty 'path' parameter (e.g. 'management.time_and_naming.ntp_servers[*].address')".to_string(),
+        ));
+    }
+
+    let mut segments = Vec::new();
+    for part in trimmed.split('.') {
+        if part.is_empty() {
+            return Err(ServerError::BadRequest(format!(
+                "invalid neutral_query path '{trimmed}': empty segment"
+            )));
+        }
+        if part == "*" {
+            segments.push(PathSegment::Wildcard);
+            continue;
+        }
+        let mut rest = part;
+        if let Some(bracket_pos) = rest.find('[') {
+            let prefix = &rest[..bracket_pos];
+            if !prefix.is_empty() {
+                if prefix == "*" {
+                    segments.push(PathSegment::Wildcard);
+                } else {
+                    segments.push(PathSegment::Key(prefix.to_string()));
+                }
+            }
+            rest = &rest[bracket_pos..];
+            while !rest.is_empty() {
+                let Some(after_open) = rest.strip_prefix('[') else {
+                    return Err(ServerError::BadRequest(format!(
+                        "invalid neutral_query path '{trimmed}': unexpected token '{rest}'"
+                    )));
+                };
+                let Some(close_pos) = after_open.find(']') else {
+                    return Err(ServerError::BadRequest(format!(
+                        "invalid neutral_query path '{trimmed}': unclosed '['"
+                    )));
+                };
+                let inner = after_open[..close_pos].trim();
+                if inner == "*" {
+                    segments.push(PathSegment::Wildcard);
+                } else {
+                    let idx = inner.parse::<usize>().map_err(|_| {
+                        ServerError::BadRequest(format!(
+                            "invalid neutral_query path '{trimmed}': expected '*' or non-negative integer inside '[...]', got '{inner}'"
+                        ))
+                    })?;
+                    segments.push(PathSegment::Index(idx));
+                }
+                rest = &after_open[close_pos + 1..];
+            }
+        } else {
+            segments.push(PathSegment::Key(part.to_string()));
+        }
+    }
+
+    if segments.is_empty() {
+        return Err(ServerError::BadRequest(
+            "neutral_query requires a non-empty 'path' parameter".to_string(),
+        ));
+    }
+    Ok(segments)
+}
+
+fn is_secret_key(key: &str) -> bool {
+    let lower = key.to_ascii_lowercase();
+    lower == "secrets"
+        || lower == "secret"
+        || lower == "password"
+        || lower == "psk"
+        || lower == "passphrase"
+        || lower == "private_key"
+        || lower == "pre_shared_key"
+        || lower.ends_with("_secret")
+        || lower.ends_with("_password")
+        || lower.ends_with("_psk")
+        || lower.ends_with("_passphrase")
+}
+
+fn append_key_path(base: &str, key: &str) -> String {
+    if base.is_empty() {
+        key.to_string()
+    } else {
+        format!("{base}.{key}")
+    }
+}
+
+fn append_index_path(base: &str, idx: usize) -> String {
+    format!("{base}[{idx}]")
+}
+
+fn format_leaf_value(val: &Value, redacted: bool) -> Option<String> {
+    if redacted {
+        return match val {
+            Value::Null => None,
+            _ => Some("<REDACTED>".to_string()),
+        };
+    }
+    match val {
+        Value::Null => None,
+        Value::String(s) => Some(s.clone()),
+        Value::Number(n) => Some(n.to_string()),
+        Value::Bool(b) => Some(b.to_string()),
+        Value::Array(_) | Value::Object(_) => serde_json::to_string(val).ok(),
+    }
+}
+
+fn collect_neutral_matches(
+    current: &Value,
+    segments: &[PathSegment],
+    resolved_path: &str,
+    redacted: bool,
+    out: &mut Vec<(String, String)>,
+) {
+    let Some((head, tail)) = segments.split_first() else {
+        if let Some(rendered) = format_leaf_value(current, redacted) {
+            out.push((resolved_path.to_string(), rendered));
+        }
+        return;
+    };
+
+    match head {
+        PathSegment::Key(key) => {
+            if let Value::Object(map) = current
+                && let Some(next) = map.get(key)
+            {
+                let next_path = append_key_path(resolved_path, key);
+                let next_redacted = redacted || is_secret_key(key);
+                collect_neutral_matches(next, tail, &next_path, next_redacted, out);
+            }
+        }
+        PathSegment::Wildcard => match current {
+            Value::Object(map) => {
+                for (k, v) in map {
+                    let next_path = append_key_path(resolved_path, k);
+                    let next_redacted = redacted || is_secret_key(k);
+                    collect_neutral_matches(v, tail, &next_path, next_redacted, out);
+                }
+            }
+            Value::Array(arr) => {
+                for (idx, v) in arr.iter().enumerate() {
+                    let next_path = append_index_path(resolved_path, idx);
+                    collect_neutral_matches(v, tail, &next_path, redacted, out);
+                }
+            }
+            _ => {}
+        },
+        PathSegment::Index(idx) => {
+            if let Value::Array(arr) = current
+                && let Some(v) = arr.get(*idx)
+            {
+                let next_path = append_index_path(resolved_path, *idx);
+                collect_neutral_matches(v, tail, &next_path, redacted, out);
+            }
+        }
+    }
+}
+
+enum ValueFilter {
+    Regex(String),
+    Substring(String),
+}
+
+impl ValueFilter {
+    fn compile(raw: Option<&str>) -> Option<Self> {
+        let trimmed = raw?.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        if hier_config_core::regex_cache::regex(trimmed).is_some() {
+            Some(Self::Regex(trimmed.to_string()))
+        } else {
+            Some(Self::Substring(trimmed.to_ascii_lowercase()))
+        }
+    }
+
+    fn matches(&self, candidate: &str) -> bool {
+        match self {
+            Self::Regex(pat) => {
+                hier_config_core::regex_cache::regex(pat).is_some_and(|re| re.is_match(candidate))
+            }
+            Self::Substring(needle) => candidate.to_ascii_lowercase().contains(needle),
+        }
+    }
+}
+
+fn param_bool_flexible(p: &Value, key: &str) -> bool {
+    match p.get(key) {
+        Some(Value::Bool(b)) => *b,
+        Some(Value::String(s)) => matches!(
+            s.trim().to_ascii_lowercase().as_str(),
+            "true" | "1" | "yes" | "on"
+        ),
+        Some(Value::Number(n)) => n.as_u64().is_some_and(|v| v != 0),
+        _ => false,
+    }
+}
+
+fn param_usize_flexible(p: &Value, key: &str) -> Option<usize> {
+    match p.get(key) {
+        Some(Value::Number(n)) => n.as_u64().and_then(|v| usize::try_from(v).ok()),
+        Some(Value::String(s)) => s.trim().parse::<usize>().ok(),
+        _ => None,
+    }
+}
+
+fn match_regex_against(known: &[String], pattern: &str, matched: &mut BTreeSet<String>) {
+    if let Some(re) = hier_config_core::regex_cache::regex(pattern) {
+        for name in known {
+            if re.is_match(name) {
+                matched.insert(name.clone());
+            }
+        }
+    }
+}
+
+fn match_single_node_token(known: &[String], token: &str, matched: &mut BTreeSet<String>) {
+    let before = matched.len();
+    if let Some(inner) = token
+        .strip_prefix('/')
+        .and_then(|s| s.strip_suffix('/'))
+        .filter(|s| !s.is_empty())
+    {
+        match_regex_against(known, inner, matched);
+        return;
+    }
+    if token.contains('*') || token.contains('?') {
+        match_glob_against(known, token, matched);
+    } else if known.iter().any(|n| n == token) {
+        matched.insert(token.to_string());
+    } else {
+        for name in known {
+            if name.eq_ignore_ascii_case(token) {
+                matched.insert(name.clone());
+            }
+        }
+    }
+    if matched.len() == before {
+        match_regex_against(known, token, matched);
+    }
+}
+
+fn match_neutral_query_nodes(known: &[String], raw_patterns: &[String]) -> Vec<String> {
+    let mut matched = BTreeSet::new();
+    for entry in raw_patterns {
+        for token in entry
+            .trim()
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            match_single_node_token(known, token, &mut matched);
+        }
+    }
+    matched.into_iter().collect()
+}
+
+fn build_neutral_distinct_table(raw_matches: Vec<(String, String, String)>) -> AnswerTable {
+    let mut grouped: BTreeMap<String, (BTreeSet<String>, u64)> = BTreeMap::new();
+    for (node, _path, val) in raw_matches {
+        let entry = grouped.entry(val).or_default();
+        entry.0.insert(node);
+        entry.1 += 1;
+    }
+
+    let mut ranked: Vec<(String, BTreeSet<String>, u64)> = grouped
+        .into_iter()
+        .map(|(val, (devs, count))| (val, devs, count))
+        .collect();
+    ranked.sort_by(|a, b| b.1.len().cmp(&a.1.len()).then_with(|| a.0.cmp(&b.0)));
+
+    let columns = answer_cols(&[
+        ("Value", AnswerColumnType::String),
+        ("DeviceCount", AnswerColumnType::Integer),
+        ("MatchCount", AnswerColumnType::Integer),
+        ("SampleNodes", AnswerColumnType::String),
+    ]);
+    let mut table = AnswerTable::new("neutral_query", columns);
+    for (val, devs, match_count) in ranked {
+        let dev_count = devs.len();
+        let sample: Vec<&String> = devs.iter().take(NEUTRAL_QUERY_SAMPLE_NODES_LIMIT).collect();
+        let mut sample_str = sample
+            .iter()
+            .map(|s| s.as_str())
+            .collect::<Vec<_>>()
+            .join(", ");
+        if dev_count > NEUTRAL_QUERY_SAMPLE_NODES_LIMIT {
+            use std::fmt::Write as _;
+            let _ = write!(
+                sample_str,
+                " (+{} more)",
+                dev_count - NEUTRAL_QUERY_SAMPLE_NODES_LIMIT
+            );
+        }
+        table.push_row(
+            AnswerRow::new()
+                .with_value("Value", val)
+                .with_value("DeviceCount", dev_count as u64)
+                .with_value("MatchCount", match_count)
+                .with_value("SampleNodes", sample_str),
+        );
+    }
+    table
+}
+
+fn execute_neutral_query(
+    dataset: &LoadedDataset,
+    raw_nodes: &[String],
+    params: &Value,
+) -> Result<AnswerTable, ServerError> {
+    let path_str = param_str(params, "path").unwrap_or("");
+    let segments = parse_neutral_path(path_str)?;
+    let value_filter = ValueFilter::compile(param_str(params, "value_filter"));
+    let distinct = param_bool_flexible(params, "distinct");
+    let max_devices = param_usize_flexible(params, "max_devices");
+
+    let (snapshot, target_nodes): (Arc<NetworkSnapshot>, Vec<String>) = if dataset
+        .is_large_lazy_fleet()
+    {
+        let known = dataset.device_names();
+        if raw_nodes.is_empty() {
+            let Some(cap) = max_devices.filter(|&c| c > 0) else {
+                return Err(ServerError::BadRequest(format!(
+                    "snapshot '{}' has {} lazy devices; specify 'nodes' (e.g. 'ar-*' or a regex) or explicit 'max_devices' (e.g. 200) to run 'neutral_query' without hydrating the full fleet",
+                    dataset.id,
+                    dataset.device_count()
+                )));
+            };
+            let selected: Vec<String> = known.into_iter().take(cap).collect();
+            let scoped = dataset.build_scoped_snapshot(&selected)?;
+            (Arc::new(scoped), selected)
+        } else {
+            let cap = max_devices
+                .filter(|&c| c > 0)
+                .unwrap_or(DEFAULT_LAZY_NEUTRAL_QUERY_MAX_DEVICES);
+            let mut matched = match_neutral_query_nodes(&known, raw_nodes);
+            matched.truncate(cap);
+            if matched.is_empty() {
+                return Ok(empty_neutral_query_table(distinct));
+            }
+            let scoped = dataset.build_scoped_snapshot(&matched)?;
+            (Arc::new(scoped), matched)
+        }
+    } else {
+        let snap = dataset.snapshot()?;
+        let known: Vec<String> = snap.devices().keys().cloned().collect();
+        let mut selected = if raw_nodes.is_empty() {
+            known
+        } else {
+            match_neutral_query_nodes(&known, raw_nodes)
+        };
+        if let Some(cap) = max_devices.filter(|&c| c > 0) {
+            selected.truncate(cap);
+        }
+        (snap, selected)
+    };
+
+    let mut raw_matches: Vec<(String, String, String)> = Vec::new();
+    for node_name in &target_nodes {
+        let Some(dev) = snapshot.device(node_name) else {
+            continue;
+        };
+        let neutral_val = serde_json::to_value(&dev.neutral).map_err(|err| {
+            ServerError::Internal(format!("neutral config serialization failed: {err}"))
+        })?;
+        let mut device_matches = Vec::new();
+        collect_neutral_matches(&neutral_val, &segments, "", false, &mut device_matches);
+        for (resolved_path, rendered_val) in device_matches {
+            if value_filter
+                .as_ref()
+                .is_none_or(|flt| flt.matches(&rendered_val))
+            {
+                raw_matches.push((node_name.clone(), resolved_path, rendered_val));
+            }
+        }
+    }
+
+    if distinct {
+        return Ok(build_neutral_distinct_table(raw_matches));
+    }
+
+    let columns = answer_cols(&[
+        ("Node", AnswerColumnType::String),
+        ("Path", AnswerColumnType::String),
+        ("Value", AnswerColumnType::String),
+    ]);
+    let rows = raw_matches
+        .into_iter()
+        .map(|(node, path, val)| {
+            AnswerRow::new()
+                .with_value("Node", node)
+                .with_value("Path", path)
+                .with_value("Value", val)
+        })
+        .collect();
+    Ok(AnswerTable::new("neutral_query", columns).with_rows(rows))
+}
+
+fn empty_neutral_query_table(distinct: bool) -> AnswerTable {
+    let columns = if distinct {
+        answer_cols(&[
+            ("Value", AnswerColumnType::String),
+            ("DeviceCount", AnswerColumnType::Integer),
+            ("MatchCount", AnswerColumnType::Integer),
+            ("SampleNodes", AnswerColumnType::String),
+        ])
+    } else {
+        answer_cols(&[
+            ("Node", AnswerColumnType::String),
+            ("Path", AnswerColumnType::String),
+            ("Value", AnswerColumnType::String),
+        ])
+    };
+    AnswerTable::new("neutral_query", columns)
+}
 
 fn lazy_inventory_answer_table(dataset: &LoadedDataset, q: &str) -> Option<AnswerTable> {
     let summaries = dataset.lazy_device_summaries();
@@ -855,6 +1284,10 @@ pub fn dispatch_question(
     } else {
         req_nodes.to_vec()
     };
+
+    if q == "neutral_query" {
+        return execute_neutral_query(dataset, &raw_nodes, params);
+    }
 
     let mut scope_candidates = raw_nodes.clone();
     if scope_candidates.is_empty() {
