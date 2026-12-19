@@ -23,6 +23,113 @@ const MAX_COHORT_SAMPLE_MEMBERS: usize = 40;
 
 type CohortKey = (String, String, String);
 
+const TIER_PATTERNS: &[(&[&str], u8)] = &[
+    (&["inet", "isp", "cloud", "aws", "azure", "gcp", "ext-"], 0),
+    (
+        &[
+            "fw", "asa", "pan", "fgt", "forti", "srx", "border", "wan-edge", "edge", "dmz", "lb",
+            "f5", "haproxy",
+        ],
+        1,
+    ),
+    (&["spine", "core", "backbone", "hub", "-rr"], 2),
+    (&["access", "sw", "campus", "closet"], 4),
+];
+
+fn make_node(
+    id: String,
+    label: String,
+    kind: NodeKind,
+    role: impl Into<String>,
+    tier: u8,
+    epistemic_verdict: impl Into<String>,
+    metadata: BTreeMap<String, String>,
+) -> VisualNode {
+    VisualNode {
+        id,
+        label,
+        kind,
+        platform: None,
+        role: role.into(),
+        tier,
+        tier_label: tier_label_for(tier).to_string(),
+        x: 0.0,
+        y: 0.0,
+        epistemic_verdict: epistemic_verdict.into(),
+        unknown_count: 0,
+        folded_count: 1,
+        folded_members: Vec::new(),
+        is_snowflake: false,
+        snowflake_diffs: Vec::new(),
+        metadata,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn make_cohort_node(
+    id: String,
+    label: String,
+    platform: Option<String>,
+    role: impl Into<String>,
+    tier: u8,
+    unknown_count: usize,
+    verdict: Option<&str>,
+    folded_count: usize,
+    folded_members: Vec<String>,
+    metadata: BTreeMap<String, String>,
+) -> VisualNode {
+    let verdict_s = verdict.unwrap_or(if unknown_count == 0 {
+        "proven"
+    } else {
+        "conditional"
+    });
+    let mut node = make_node(
+        id,
+        label,
+        NodeKind::FoldedCohort,
+        role,
+        tier,
+        verdict_s,
+        metadata,
+    );
+    node.platform = platform;
+    node.unknown_count = unknown_count;
+    node.folded_count = folded_count;
+    node.folded_members = folded_members;
+    node
+}
+
+#[allow(clippy::too_many_arguments)]
+fn make_edge(
+    id: String,
+    source: String,
+    target: String,
+    source_iface: Option<String>,
+    target_iface: Option<String>,
+    label: String,
+    protocol: &str,
+    status: EdgeStatus,
+    bidirectional: bool,
+    metadata: BTreeMap<String, String>,
+) -> VisualEdge {
+    VisualEdge {
+        id,
+        source,
+        target,
+        source_iface,
+        target_iface,
+        label,
+        protocol: protocol.to_string(),
+        status,
+        bidirectional,
+        metadata,
+    }
+}
+
+fn kv_map(pairs: impl IntoIterator<Item = (&'static str, String)>) -> BTreeMap<String, String> {
+    pairs.into_iter().map(|(k, v)| (k.to_string(), v)).collect()
+}
+
 /// Projects a [`Network`] into a deterministic [`VisualGraph`].
 ///
 /// # Errors
@@ -171,32 +278,26 @@ pub fn build_lazy_overview_graph(
             .take(MAX_COHORT_SAMPLE_MEMBERS)
             .map(|m| m.id.clone())
             .collect();
-        let mut metadata = BTreeMap::new();
-        metadata.insert("cohort_id".to_string(), cohort_id.clone());
-        metadata.insert("site".to_string(), site.clone());
-        metadata.insert("role".to_string(), role.clone());
-        metadata.insert("platform".to_string(), plat_key.clone());
-        metadata.insert("member_count".to_string(), count.to_string());
-        metadata.insert("hydration".to_string(), "lazy".to_string());
-
-        nodes.push(VisualNode {
-            id: format!("cohort:{cohort_id}"),
-            label: format!("{site} {role} (×{count})"),
-            kind: NodeKind::FoldedCohort,
-            platform: members.first().and_then(|m| m.platform.clone()),
-            role: role.clone(),
+        let metadata = kv_map([
+            ("cohort_id", cohort_id.clone()),
+            ("site", site.clone()),
+            ("role", role.clone()),
+            ("platform", plat_key.clone()),
+            ("member_count", count.to_string()),
+            ("hydration", "lazy".to_string()),
+        ]);
+        nodes.push(make_cohort_node(
+            format!("cohort:{cohort_id}"),
+            format!("{site} {role} (×{count})"),
+            members.first().and_then(|m| m.platform.clone()),
+            role.clone(),
             tier,
-            tier_label: tier_label_for(tier).to_string(),
-            x: 0.0,
-            y: 0.0,
-            epistemic_verdict: "conditional".to_string(),
-            unknown_count: 0,
-            folded_count: count,
-            folded_members: sample_members,
-            is_snowflake: false,
-            snowflake_diffs: Vec::new(),
+            0,
+            Some("conditional"),
+            count,
+            sample_members,
             metadata,
-        });
+        ));
     }
 
     if truncated {
@@ -210,28 +311,23 @@ pub fn build_lazy_overview_graph(
                 }
             }
         }
-        let mut metadata = BTreeMap::new();
-        metadata.insert("cohort_id".to_string(), "other_fleet".to_string());
-        metadata.insert("member_count".to_string(), tail_count.to_string());
-        metadata.insert("hydration".to_string(), "lazy".to_string());
-        nodes.push(VisualNode {
-            id: "cohort:other_fleet".to_string(),
-            label: format!("Other Sites (×{tail_count})"),
-            kind: NodeKind::FoldedCohort,
-            platform: None,
-            role: "cohort".to_string(),
-            tier: 3,
-            tier_label: tier_label_for(3).to_string(),
-            x: 0.0,
-            y: 0.0,
-            epistemic_verdict: "conditional".to_string(),
-            unknown_count: 0,
-            folded_count: tail_count,
-            folded_members: tail_samples,
-            is_snowflake: false,
-            snowflake_diffs: Vec::new(),
+        let metadata = kv_map([
+            ("cohort_id", "other_fleet".to_string()),
+            ("member_count", tail_count.to_string()),
+            ("hydration", "lazy".to_string()),
+        ]);
+        nodes.push(make_cohort_node(
+            "cohort:other_fleet".to_string(),
+            format!("Other Sites (×{tail_count})"),
+            None,
+            "cohort",
+            3,
+            0,
+            Some("conditional"),
+            tail_count,
+            tail_samples,
             metadata,
-        });
+        ));
     }
 
     nodes.sort_by(|a, b| a.id.cmp(&b.id));
@@ -318,52 +414,20 @@ fn infer_device_tier(name: &str, role: &str, kind: NodeKind) -> u8 {
         NodeKind::Device => {}
     }
     let lower = name.to_ascii_lowercase();
-    if lower.contains("inet")
-        || lower.contains("isp")
-        || lower.contains("cloud")
-        || lower.contains("aws")
-        || lower.contains("azure")
-        || lower.contains("gcp")
-        || lower.contains("ext-")
-        || lower.starts_with("ext")
-    {
+    if lower.starts_with("ext") || TIER_PATTERNS[0].0.iter().any(|p| lower.contains(p)) {
         return 0;
     }
-    if role == "firewall"
-        || role == "load_balancer"
-        || lower.contains("fw")
-        || lower.contains("asa")
-        || lower.contains("pan")
-        || lower.contains("fgt")
-        || lower.contains("forti")
-        || lower.contains("srx")
-        || lower.contains("border")
-        || lower.contains("wan-edge")
-        || lower.contains("edge")
-        || lower.contains("dmz")
-        || lower.contains("lb")
-        || lower.contains("f5")
-        || lower.contains("haproxy")
+    if matches!(role, "firewall" | "load_balancer")
+        || TIER_PATTERNS[1].0.iter().any(|p| lower.contains(p))
     {
         return 1;
     }
-    if lower.contains("spine")
-        || lower.contains("core")
-        || lower.contains("backbone")
-        || lower.contains("hub")
-        || lower.starts_with("rr")
-        || lower.contains("-rr")
-        || lower.starts_with("pe")
-        || lower.starts_with("cr")
+    if ["rr", "pe", "cr"].iter().any(|p| lower.starts_with(p))
+        || TIER_PATTERNS[2].0.iter().any(|p| lower.contains(p))
     {
         return 2;
     }
-    if role == "switch"
-        || lower.contains("access")
-        || lower.contains("sw")
-        || lower.contains("campus")
-        || lower.contains("closet")
-    {
+    if role == "switch" || TIER_PATTERNS[3].0.iter().any(|p| lower.contains(p)) {
         return 4;
     }
     3
@@ -532,53 +596,39 @@ fn build_base_nodes(
         let snowflake_diffs = find_snowflake_diffs(name, &snowflake_by_site);
         let is_snowflake = !snowflake_diffs.is_empty();
 
-        nodes.push(VisualNode {
-            id: name.clone(),
-            label: name.clone(),
-            kind: NodeKind::Device,
-            platform: dev
-                .vendor_ext
-                .as_deref()
-                .map(|ext| ext.platform_name().to_string()),
+        let mut node = make_node(
+            name.clone(),
+            name.clone(),
+            NodeKind::Device,
             role,
             tier,
-            tier_label: tier_label_for(tier).to_string(),
-            x: 0.0,
-            y: 0.0,
-            epistemic_verdict: verdict,
-            unknown_count,
-            folded_count: 1,
-            folded_members: Vec::new(),
-            is_snowflake,
-            snowflake_diffs,
+            verdict,
             metadata,
-        });
+        );
+        node.platform = dev
+            .vendor_ext
+            .as_deref()
+            .map(|ext| ext.platform_name().to_string());
+        node.unknown_count = unknown_count;
+        node.is_snowflake = is_snowflake;
+        node.snowflake_diffs = snowflake_diffs;
+        nodes.push(node);
     }
 
     for (host_name, host) in snapshot.hosts() {
-        let mut metadata = BTreeMap::new();
-        metadata.insert("interface".to_string(), host.interface.clone());
+        let mut metadata = kv_map([("interface", host.interface.clone())]);
         if let Some(gw) = host.gateway_ipv4 {
             metadata.insert("gateway_ipv4".to_string(), gw.to_string());
         }
-        nodes.push(VisualNode {
-            id: host_name.clone(),
-            label: host_name.clone(),
-            kind: NodeKind::Host,
-            platform: None,
-            role: "host".to_string(),
-            tier: 5,
-            tier_label: tier_label_for(5).to_string(),
-            x: 0.0,
-            y: 0.0,
-            epistemic_verdict: "proven".to_string(),
-            unknown_count: 0,
-            folded_count: 1,
-            folded_members: Vec::new(),
-            is_snowflake: false,
-            snowflake_diffs: Vec::new(),
+        nodes.push(make_node(
+            host_name.clone(),
+            host_name.clone(),
+            NodeKind::Host,
+            "host",
+            5,
+            "proven",
             metadata,
-        });
+        ));
     }
 
     nodes
@@ -624,85 +674,78 @@ fn undirected_key(a: &str, ai: &str, b: &str, bi: &str) -> (String, String, Stri
     }
 }
 
+fn append_iface_edges<'a>(
+    snapshot: &NetworkSnapshot,
+    raw_edges: impl IntoIterator<Item = (&'a str, &'a str, &'a str, &'a str)>,
+    protocol: &str,
+    origin: &str,
+    label_fn: impl Fn(&str, &str) -> String,
+    edges: &mut Vec<VisualEdge>,
+) {
+    let mut seen = BTreeSet::new();
+    for (n1, i1, n2, i2) in raw_edges {
+        let key = undirected_key(n1, i1, n2, i2);
+        if !seen.insert(key.clone()) {
+            continue;
+        }
+        let mut metadata = kv_map([("link_origin", origin.to_string())]);
+        let status =
+            enrich_interface_edge_metadata(snapshot, &key.0, &key.1, &key.2, &key.3, &mut metadata);
+        let label = label_fn(&key.1, &key.3);
+        edges.push(make_edge(
+            format!("{protocol}:{}:{}-{}:{}", key.0, key.1, key.2, key.3),
+            key.0,
+            key.2,
+            Some(key.1),
+            Some(key.3),
+            label,
+            protocol,
+            status,
+            true,
+            metadata,
+        ));
+    }
+}
+
 fn build_l1_lens(
     snapshot: &NetworkSnapshot,
     topology: &SynthesizedTopology,
 ) -> (Vec<VisualEdge>, Vec<VisualGroup>) {
     let mut edges = Vec::new();
-    let mut seen = BTreeSet::new();
-
     if let Some(l1) = &topology.layer1 {
-        for edge in l1.edges() {
-            let key = undirected_key(
-                &edge.node1.node,
-                &edge.node1.interface,
-                &edge.node2.node,
-                &edge.node2.interface,
-            );
-            if !seen.insert(key.clone()) {
-                continue;
-            }
-            let mut metadata = BTreeMap::new();
-            metadata.insert("link_origin".to_string(), "explicit_l1".to_string());
-            let status = enrich_interface_edge_metadata(
-                snapshot,
-                &key.0,
-                &key.1,
-                &key.2,
-                &key.3,
-                &mut metadata,
-            );
-            edges.push(VisualEdge {
-                id: format!("l1:{}:{}-{}:{}", key.0, key.1, key.2, key.3),
-                source: key.0,
-                target: key.2,
-                source_iface: Some(key.1.clone()),
-                target_iface: Some(key.3.clone()),
-                label: format!("{} ↔ {}", key.1, key.3),
-                protocol: "l1".to_string(),
-                status,
-                bidirectional: true,
-                metadata,
-            });
-        }
+        append_iface_edges(
+            snapshot,
+            l1.edges().iter().map(|e| {
+                (
+                    e.node1.node.as_str(),
+                    e.node1.interface.as_str(),
+                    e.node2.node.as_str(),
+                    e.node2.interface.as_str(),
+                )
+            }),
+            "l1",
+            "explicit_l1",
+            |i1, i2| format!("{i1} ↔ {i2}"),
+            &mut edges,
+        );
     }
-
     if edges.is_empty() {
-        for edge in topology.layer3.edges() {
-            let key = undirected_key(
-                &edge.node1.node,
-                &edge.node1.interface,
-                &edge.node2.node,
-                &edge.node2.interface,
-            );
-            if !seen.insert(key.clone()) {
-                continue;
-            }
-            let mut metadata = BTreeMap::new();
-            metadata.insert("link_origin".to_string(), "inferred_l3".to_string());
-            let status = enrich_interface_edge_metadata(
-                snapshot,
-                &key.0,
-                &key.1,
-                &key.2,
-                &key.3,
-                &mut metadata,
-            );
-            edges.push(VisualEdge {
-                id: format!("l1_inferred:{}:{}-{}:{}", key.0, key.1, key.2, key.3),
-                source: key.0,
-                target: key.2,
-                source_iface: Some(key.1.clone()),
-                target_iface: Some(key.3.clone()),
-                label: format!("{} ↔ {}", key.1, key.3),
-                protocol: "l1_inferred".to_string(),
-                status,
-                bidirectional: true,
-                metadata,
-            });
-        }
+        append_iface_edges(
+            snapshot,
+            topology.layer3.edges().iter().map(|e| {
+                (
+                    e.node1.node.as_str(),
+                    e.node1.interface.as_str(),
+                    e.node2.node.as_str(),
+                    e.node2.interface.as_str(),
+                )
+            }),
+            "l1_inferred",
+            "inferred_l3",
+            |i1, i2| format!("{i1} ↔ {i2}"),
+            &mut edges,
+        );
     }
-
     (edges, Vec::new())
 }
 
@@ -889,43 +932,42 @@ fn build_l3_routing_lens(
     topology: &SynthesizedTopology,
 ) -> (Vec<VisualEdge>, Vec<VisualGroup>) {
     let mut edges = Vec::new();
-    let mut seen_l3 = BTreeSet::new();
-    for edge in topology.layer3.edges() {
-        let key = undirected_key(
-            &edge.node1.node,
-            &edge.node1.interface,
-            &edge.node2.node,
-            &edge.node2.interface,
-        );
-        if !seen_l3.insert(key.clone()) {
-            continue;
-        }
-        let mut metadata = BTreeMap::new();
-        metadata.insert("link_origin".to_string(), "inferred_l3".to_string());
-        let status =
-            enrich_interface_edge_metadata(snapshot, &key.0, &key.1, &key.2, &key.3, &mut metadata);
-        edges.push(VisualEdge {
-            id: format!("l3:{}:{}-{}:{}", key.0, key.1, key.2, key.3),
-            source: key.0,
-            target: key.2,
-            source_iface: Some(key.1.clone()),
-            target_iface: Some(key.3.clone()),
-            label: format!("L3 {} / {}", key.1, key.3),
-            protocol: "l3".to_string(),
-            status,
-            bidirectional: true,
-            metadata,
-        });
-    }
+    append_iface_edges(
+        snapshot,
+        topology.layer3.edges().iter().map(|e| {
+            (
+                e.node1.node.as_str(),
+                e.node1.interface.as_str(),
+                e.node2.node.as_str(),
+                e.node2.interface.as_str(),
+            )
+        }),
+        "l3",
+        "inferred_l3",
+        |i1, i2| format!("L3 {i1} / {i2}"),
+        &mut edges,
+    );
 
     let mut seen_proto = BTreeSet::new();
     let dp = Dataplane::from_snapshot(snapshot);
-    let bgp = BgpSessionCompatibilityQuestion::new().execute(&dp);
-    append_session_edges(&bgp, "bgp", &mut edges, &mut seen_proto);
-    let ospf = OspfSessionCompatibilityQuestion::new().execute(&dp);
-    append_session_edges(&ospf, "ospf", &mut edges, &mut seen_proto);
-    let isis = IsisSessionCompatibilityQuestion::new().execute(&dp);
-    append_session_edges(&isis, "isis", &mut edges, &mut seen_proto);
+    append_session_edges(
+        &BgpSessionCompatibilityQuestion::new().execute(&dp),
+        "bgp",
+        &mut edges,
+        &mut seen_proto,
+    );
+    append_session_edges(
+        &OspfSessionCompatibilityQuestion::new().execute(&dp),
+        "ospf",
+        &mut edges,
+        &mut seen_proto,
+    );
+    append_session_edges(
+        &IsisSessionCompatibilityQuestion::new().execute(&dp),
+        "isis",
+        &mut edges,
+        &mut seen_proto,
+    );
 
     (edges, Vec::new())
 }
@@ -1077,39 +1119,28 @@ fn build_security_nat_lens(
                 let port_str = vip
                     .vip_port
                     .map_or_else(|| "any".to_string(), |p| p.to_string());
-                let mut meta = BTreeMap::new();
-                meta.insert("vip_ip".to_string(), vip.vip.to_string());
-                meta.insert("port".to_string(), port_str.clone());
-                extra_nodes.push(VisualNode {
-                    id: vip_id.clone(),
-                    label: format!("VIP {vip_name} ({}:{port_str})", vip.vip),
-                    kind: NodeKind::VirtualServer,
-                    platform: None,
-                    role: "vip".to_string(),
-                    tier: 5,
-                    tier_label: tier_label_for(5).to_string(),
-                    x: 0.0,
-                    y: 0.0,
-                    epistemic_verdict: "proven".to_string(),
-                    unknown_count: 0,
-                    folded_count: 1,
-                    folded_members: Vec::new(),
-                    is_snowflake: false,
-                    snowflake_diffs: Vec::new(),
-                    metadata: meta,
-                });
-                edges.push(VisualEdge {
-                    id: format!("vip_edge:{name}-{vip_id}"),
-                    source: name.clone(),
-                    target: vip_id,
-                    source_iface: None,
-                    target_iface: None,
-                    label: format!("VIP :{port_str}"),
-                    protocol: "load_balancer".to_string(),
-                    status: EdgeStatus::Up,
-                    bidirectional: false,
-                    metadata: BTreeMap::new(),
-                });
+                let meta = kv_map([("vip_ip", vip.vip.to_string()), ("port", port_str.clone())]);
+                extra_nodes.push(make_node(
+                    vip_id.clone(),
+                    format!("VIP {vip_name} ({}:{port_str})", vip.vip),
+                    NodeKind::VirtualServer,
+                    "vip",
+                    5,
+                    "proven",
+                    meta,
+                ));
+                edges.push(make_edge(
+                    format!("vip_edge:{name}-{vip_id}"),
+                    name.clone(),
+                    vip_id,
+                    None,
+                    None,
+                    format!("VIP :{port_str}"),
+                    "load_balancer",
+                    EdgeStatus::Up,
+                    false,
+                    BTreeMap::new(),
+                ));
             }
         }
     }
@@ -1145,31 +1176,20 @@ fn build_epistemic_lens(
         }
     }
 
-    let mut groups = Vec::new();
-    if !proven.is_empty() {
-        groups.push(VisualGroup {
-            id: "trust:proven".to_string(),
-            label: "Proven".to_string(),
-            kind: "epistemic".to_string(),
-            member_ids: proven,
-        });
-    }
-    if !conditional.is_empty() {
-        groups.push(VisualGroup {
-            id: "trust:conditional".to_string(),
-            label: "Conditional".to_string(),
-            kind: "epistemic".to_string(),
-            member_ids: conditional,
-        });
-    }
-    if !unverifiable.is_empty() {
-        groups.push(VisualGroup {
-            id: "trust:unverifiable".to_string(),
-            label: "Unverifiable".to_string(),
-            kind: "epistemic".to_string(),
-            member_ids: unverifiable,
-        });
-    }
+    let groups = [
+        ("trust:proven", "Proven", proven),
+        ("trust:conditional", "Conditional", conditional),
+        ("trust:unverifiable", "Unverifiable", unverifiable),
+    ]
+    .into_iter()
+    .filter(|(_, _, members)| !members.is_empty())
+    .map(|(id, label, member_ids)| VisualGroup {
+        id: id.to_string(),
+        label: label.to_string(),
+        kind: "epistemic".to_string(),
+        member_ids,
+    })
+    .collect();
     (edges, groups)
 }
 
@@ -1264,34 +1284,24 @@ fn apply_symmetry_folding(
             .filter(|n| remap.get(&n.id) == Some(&cohort_node_id))
             .map(|n| n.unknown_count)
             .sum();
-        let mut metadata = BTreeMap::new();
-        metadata.insert("cohort_id".to_string(), cohort.cohort_id.clone());
-        metadata.insert("canonical_site".to_string(), cohort.canonical_site.clone());
-        metadata.insert("member_sites".to_string(), cohort.members.join(", "));
-        metadata.insert("fingerprint".to_string(), cohort.fingerprint_hex.clone());
-
-        folded_nodes.push(VisualNode {
-            id: cohort_node_id,
-            label: format!("{} (×{})", cohort.canonical_site, cohort.members.len()),
-            kind: NodeKind::FoldedCohort,
-            platform: None,
-            role: "cohort".to_string(),
-            tier: 3,
-            tier_label: tier_label_for(3).to_string(),
-            x: 0.0,
-            y: 0.0,
-            epistemic_verdict: if total_unknowns == 0 {
-                "proven".to_string()
-            } else {
-                "conditional".to_string()
-            },
-            unknown_count: total_unknowns,
-            folded_count: cohort.members.len(),
-            folded_members: matched_devices,
-            is_snowflake: false,
-            snowflake_diffs: Vec::new(),
+        let metadata = kv_map([
+            ("cohort_id", cohort.cohort_id.clone()),
+            ("canonical_site", cohort.canonical_site.clone()),
+            ("member_sites", cohort.members.join(", ")),
+            ("fingerprint", cohort.fingerprint_hex.clone()),
+        ]);
+        folded_nodes.push(make_cohort_node(
+            cohort_node_id,
+            format!("{} (×{})", cohort.canonical_site, cohort.members.len()),
+            None,
+            "cohort",
+            3,
+            total_unknowns,
+            None,
+            cohort.members.len(),
+            matched_devices,
             metadata,
-        });
+        ));
     }
 
     if folded_count == 0 {
@@ -1419,35 +1429,25 @@ fn apply_large_fleet_auto_folding(
             remap.insert(n.id.clone(), cohort_node_id.clone());
         }
 
-        let mut metadata = BTreeMap::new();
-        metadata.insert("cohort_id".to_string(), cohort_id);
-        metadata.insert("site".to_string(), site.clone());
-        metadata.insert("role".to_string(), role.clone());
-        metadata.insert("platform".to_string(), plat.clone());
-        metadata.insert("member_count".to_string(), count.to_string());
-
-        folded_nodes.push(VisualNode {
-            id: cohort_node_id,
-            label: format!("{site} {role} (×{count})"),
-            kind: NodeKind::FoldedCohort,
+        let metadata = kv_map([
+            ("cohort_id", cohort_id),
+            ("site", site.clone()),
+            ("role", role.clone()),
+            ("platform", plat.clone()),
+            ("member_count", count.to_string()),
+        ]);
+        folded_nodes.push(make_cohort_node(
+            cohort_node_id,
+            format!("{site} {role} (×{count})"),
             platform,
-            role: role.clone(),
+            role.clone(),
             tier,
-            tier_label: tier_label_for(tier).to_string(),
-            x: 0.0,
-            y: 0.0,
-            epistemic_verdict: if total_unknowns == 0 {
-                "proven".to_string()
-            } else {
-                "conditional".to_string()
-            },
-            unknown_count: total_unknowns,
-            folded_count: count,
-            folded_members: sample_members,
-            is_snowflake: false,
-            snowflake_diffs: Vec::new(),
+            total_unknowns,
+            None,
+            count,
+            sample_members,
             metadata,
-        });
+        ));
         folded_count += 1;
     }
 
@@ -1467,31 +1467,22 @@ fn apply_large_fleet_auto_folding(
                 remap.insert(n.id.clone(), other_id.clone());
             }
         }
-        let mut metadata = BTreeMap::new();
-        metadata.insert("cohort_id".to_string(), "other_fleet".to_string());
-        metadata.insert("member_count".to_string(), tail_count.to_string());
-        folded_nodes.push(VisualNode {
-            id: other_id,
-            label: format!("Other Sites (×{tail_count})"),
-            kind: NodeKind::FoldedCohort,
-            platform: None,
-            role: "cohort".to_string(),
-            tier: 3,
-            tier_label: tier_label_for(3).to_string(),
-            x: 0.0,
-            y: 0.0,
-            epistemic_verdict: if tail_unknowns == 0 {
-                "proven".to_string()
-            } else {
-                "conditional".to_string()
-            },
-            unknown_count: tail_unknowns,
-            folded_count: tail_count,
-            folded_members: tail_samples,
-            is_snowflake: false,
-            snowflake_diffs: Vec::new(),
+        let metadata = kv_map([
+            ("cohort_id", "other_fleet".to_string()),
+            ("member_count", tail_count.to_string()),
+        ]);
+        folded_nodes.push(make_cohort_node(
+            other_id,
+            format!("Other Sites (×{tail_count})"),
+            None,
+            "cohort",
+            3,
+            tail_unknowns,
+            None,
+            tail_count,
+            tail_samples,
             metadata,
-        });
+        ));
         folded_count += 1;
     }
 
