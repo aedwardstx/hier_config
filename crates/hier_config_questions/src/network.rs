@@ -368,36 +368,6 @@ impl From<String> for NodeSelector {
     }
 }
 
-impl From<&[&str]> for NodeSelector {
-    fn from(patterns: &[&str]) -> Self {
-        if patterns.is_empty() {
-            Self::All
-        } else {
-            Self::Patterns(patterns.iter().map(|s| (*s).to_string()).collect())
-        }
-    }
-}
-
-impl<const N: usize> From<[&str; N]> for NodeSelector {
-    fn from(patterns: [&str; N]) -> Self {
-        if patterns.is_empty() {
-            Self::All
-        } else {
-            Self::Patterns(patterns.into_iter().map(str::to_string).collect())
-        }
-    }
-}
-
-impl From<&[String]> for NodeSelector {
-    fn from(patterns: &[String]) -> Self {
-        if patterns.is_empty() {
-            Self::All
-        } else {
-            Self::Patterns(patterns.to_vec())
-        }
-    }
-}
-
 impl From<Vec<String>> for NodeSelector {
     fn from(patterns: Vec<String>) -> Self {
         if patterns.is_empty() {
@@ -405,6 +375,29 @@ impl From<Vec<String>> for NodeSelector {
         } else {
             Self::Patterns(patterns)
         }
+    }
+}
+
+impl From<&[&str]> for NodeSelector {
+    fn from(patterns: &[&str]) -> Self {
+        Self::from(
+            patterns
+                .iter()
+                .map(|s| (*s).to_string())
+                .collect::<Vec<_>>(),
+        )
+    }
+}
+
+impl<const N: usize> From<[&str; N]> for NodeSelector {
+    fn from(patterns: [&str; N]) -> Self {
+        Self::from(patterns.as_slice())
+    }
+}
+
+impl From<&[String]> for NodeSelector {
+    fn from(patterns: &[String]) -> Self {
+        Self::from(patterns.to_vec())
     }
 }
 
@@ -461,11 +454,7 @@ impl NodeTarget {
 
 impl From<&str> for NodeTarget {
     fn from(node: &str) -> Self {
-        Self {
-            node: node.to_string(),
-            vrf: DEFAULT_VRF.to_string(),
-            interface: None,
-        }
+        Self::from(node.to_string())
     }
 }
 
@@ -547,6 +536,20 @@ impl ReachabilityDiff {
         self.added_count > 0
     }
 
+    fn format_preview(records: &[FlowChangeRecord]) -> String {
+        records
+            .iter()
+            .take(3)
+            .map(|r| {
+                format!(
+                    "{} [{}]: {} -> {}",
+                    r.start_location, r.flow, r.reference_disposition, r.candidate_disposition
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("; ")
+    }
+
     /// Returns `Err(QuestionError::InvalidParameter)` with concrete broken flow
     /// details when any flow regressed from accepted to dropped.
     ///
@@ -555,22 +558,11 @@ impl ReachabilityDiff {
     /// Returns [`QuestionError::InvalidParameter`] if `self.has_regressions()`.
     pub fn ensure_no_regressions(&self) -> Result<(), QuestionError> {
         if self.has_regressions() {
-            let preview: Vec<String> = self
-                .regressions
-                .iter()
-                .take(3)
-                .map(|r| {
-                    format!(
-                        "{} [{}]: {} -> {}",
-                        r.start_location, r.flow, r.reference_disposition, r.candidate_disposition
-                    )
-                })
-                .collect();
             return Err(QuestionError::InvalidParameter(format!(
                 "staged network introduced {} reachability regression(s) ({} total changed flow classes): {}",
                 self.dropped_count,
                 self.changed_flow_count,
-                preview.join("; ")
+                Self::format_preview(&self.regressions)
             )));
         }
         Ok(())
@@ -584,21 +576,10 @@ impl ReachabilityDiff {
     /// Returns [`QuestionError::InvalidParameter`] if `self.has_new_exposures()`.
     pub fn ensure_no_new_exposures(&self) -> Result<(), QuestionError> {
         if self.has_new_exposures() {
-            let preview: Vec<String> = self
-                .exposures
-                .iter()
-                .take(3)
-                .map(|r| {
-                    format!(
-                        "{} [{}]: {} -> {}",
-                        r.start_location, r.flow, r.reference_disposition, r.candidate_disposition
-                    )
-                })
-                .collect();
             return Err(QuestionError::InvalidParameter(format!(
                 "staged network introduced {} newly exposed flow class(es): {}",
                 self.added_count,
-                preview.join("; ")
+                Self::format_preview(&self.exposures)
             )));
         }
         Ok(())
@@ -682,43 +663,32 @@ impl Network {
         }
     }
 
-    /// Attaches an explicit [`Layer1Topology`].
-    #[must_use]
-    pub fn with_layer1(self, topology: Layer1Topology) -> Self {
+    fn map_lazy(self, f: impl FnOnce(LazySnapshot) -> LazySnapshot) -> Self {
         let lazy = self
             .lazy
             .into_inner()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .with_layer1_topology(topology);
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         Self {
-            lazy: Mutex::new(lazy),
+            lazy: Mutex::new(f(lazy)),
         }
+    }
+
+    /// Attaches an explicit [`Layer1Topology`].
+    #[must_use]
+    pub fn with_layer1(self, topology: Layer1Topology) -> Self {
+        self.map_lazy(|l| l.with_layer1_topology(topology))
     }
 
     /// Attaches an explicit [`OperationalFactBundle`].
     #[must_use]
     pub fn with_facts(self, facts: OperationalFactBundle) -> Self {
-        let lazy = self
-            .lazy
-            .into_inner()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .with_facts(facts);
-        Self {
-            lazy: Mutex::new(lazy),
-        }
+        self.map_lazy(|l| l.with_facts(facts))
     }
 
     /// Sets the default [`LoweringMode`] used when hydrating devices.
     #[must_use]
     pub fn with_lowering_mode(self, mode: LoweringMode) -> Self {
-        let lazy = self
-            .lazy
-            .into_inner()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .with_lowering_mode(mode);
-        Self {
-            lazy: Mutex::new(lazy),
-        }
+        self.map_lazy(|l| l.with_lowering_mode(mode))
     }
 
     /// Eagerly hydrates all devices in this network into memory.

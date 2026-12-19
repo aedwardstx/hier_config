@@ -175,63 +175,52 @@ pub fn assert_stateful_bidirectional_reachability(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::{add_v4_iface, ip_pfx, tcp_flow, v4_pfx};
     use hier_config_dataplane::TcpFlags;
     use hier_config_ir::{
-        IpPrefix, IpProtocol, Ipv4Prefix, NeutralConfig, NeutralDeviceConfig, NeutralInterface,
-        PortRange, SecurityZone, ZonePolicyRule,
+        IpProtocol, NeutralConfig, NeutralDeviceConfig, PortRange, SecurityZone, ZonePolicyRule,
     };
     use hier_config_topology::HostEndpoint;
-    use std::net::{IpAddr, Ipv4Addr};
-
-    fn v4(a: u8, b: u8, c: u8, d: u8, len: u8) -> Ipv4Prefix {
-        Ipv4Prefix::new(Ipv4Addr::new(a, b, c, d), len).expect("prefix")
-    }
+    use std::net::Ipv4Addr;
 
     fn build_snapshot() -> NetworkSnapshot {
         let mut fw = NeutralConfig::new();
-        let mut p1 = NeutralInterface::new("port1");
-        p1.l3_mut().ipv4_addresses.push(v4(192, 0, 2, 1, 24));
-        fw.interfaces.insert("port1".to_string(), p1);
-
-        let mut p2 = NeutralInterface::new("port2");
-        p2.l3_mut().ipv4_addresses.push(v4(198, 51, 100, 1, 24));
-        fw.interfaces.insert("port2".to_string(), p2);
-
-        fw.security_mut().security_zones.insert(
-            "trust".to_string(),
-            SecurityZone::new("trust").with_interface("port1"),
-        );
-        fw.security_mut().security_zones.insert(
-            "untrust".to_string(),
-            SecurityZone::new("untrust").with_interface("port2"),
-        );
-        fw.security_mut().zone_policies.push(std::sync::Arc::new(
-            ZonePolicyRule::new("allow-https", AclAction::Permit)
-                .with_src_zone("trust")
-                .with_dst_zone("untrust")
-                .with_src_prefix(IpPrefix::V4(v4(192, 0, 2, 0, 24)))
-                .with_dst_prefix(IpPrefix::V4(v4(198, 51, 100, 0, 24)))
-                .with_ip_protocol(IpProtocol::Tcp)
-                .with_dst_port(PortRange::single(443))
-                .with_application("HTTPS")
-                .with_log(true),
-        ));
-        fw.security_mut().zone_policies.push(std::sync::Arc::new(
-            ZonePolicyRule::new("deny-all", AclAction::Deny)
-                .with_src_zone("untrust")
-                .with_dst_zone("trust"),
-        ));
+        add_v4_iface(&mut fw, "port1", "192.0.2.1/24");
+        add_v4_iface(&mut fw, "port2", "198.51.100.1/24");
+        for (z, iface) in [("trust", "port1"), ("untrust", "port2")] {
+            fw.security_mut()
+                .security_zones
+                .insert(z.to_string(), SecurityZone::new(z).with_interface(iface));
+        }
+        fw.security_mut().zone_policies.extend([
+            std::sync::Arc::new(
+                ZonePolicyRule::new("allow-https", AclAction::Permit)
+                    .with_src_zone("trust")
+                    .with_dst_zone("untrust")
+                    .with_src_prefix(ip_pfx("192.0.2.0/24"))
+                    .with_dst_prefix(ip_pfx("198.51.100.0/24"))
+                    .with_ip_protocol(IpProtocol::Tcp)
+                    .with_dst_port(PortRange::single(443))
+                    .with_application("HTTPS")
+                    .with_log(true),
+            ),
+            std::sync::Arc::new(
+                ZonePolicyRule::new("deny-all", AclAction::Deny)
+                    .with_src_zone("untrust")
+                    .with_dst_zone("trust"),
+            ),
+        ]);
 
         NetworkSnapshot::new()
             .with_device("fw1", NeutralDeviceConfig::from_model(fw))
             .with_host(
                 HostEndpoint::new("client", "eth0")
-                    .with_ipv4(v4(192, 0, 2, 10, 24))
+                    .with_ipv4(v4_pfx("192.0.2.10/24"))
                     .with_gateway_ipv4(Ipv4Addr::new(192, 0, 2, 1)),
             )
             .with_host(
                 HostEndpoint::new("server", "eth0")
-                    .with_ipv4(v4(198, 51, 100, 10, 24))
+                    .with_ipv4(v4_pfx("198.51.100.10/24"))
                     .with_gateway_ipv4(Ipv4Addr::new(198, 51, 100, 1)),
             )
     }
@@ -266,41 +255,19 @@ mod tests {
 
     #[test]
     fn assert_stateful_bidirectional_reachability_passes_and_fails() {
-        let snap = build_snapshot();
-        let dp = Dataplane::from_snapshot(&snap);
-
-        let https = Flow {
-            src_ip: IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10)),
-            dst_ip: IpAddr::V4(Ipv4Addr::new(198, 51, 100, 10)),
-            ip_protocol: 6,
-            src_port: 50000,
-            dst_port: 443,
-            icmp_type: 0,
-            icmp_code: 0,
-            tcp_flags: TcpFlags::from_bits(TcpFlags::SYN),
-        };
+        let dp = Dataplane::from_snapshot(&build_snapshot());
+        let syn = TcpFlags::from_bits(TcpFlags::SYN);
         let pass = assert_stateful_bidirectional_reachability(
             &dp,
             &StartLocation::node_vrf("client", "default"),
-            https,
+            tcp_flow("192.0.2.10", "198.51.100.10", 50000, 443, syn),
         );
         assert!(pass.is_passed(), "expected pass: {pass}");
 
-        // Unsolicited from server -> client fails forward direction.
-        let unsolicited = Flow {
-            src_ip: IpAddr::V4(Ipv4Addr::new(198, 51, 100, 10)),
-            dst_ip: IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10)),
-            ip_protocol: 6,
-            src_port: 50001,
-            dst_port: 443,
-            icmp_type: 0,
-            icmp_code: 0,
-            tcp_flags: TcpFlags::from_bits(TcpFlags::SYN),
-        };
         let fail = assert_stateful_bidirectional_reachability(
             &dp,
             &StartLocation::node_vrf("server", "default"),
-            unsolicited,
+            tcp_flow("198.51.100.10", "192.0.2.10", 50001, 443, syn),
         );
         assert!(fail.is_failed(), "expected fail: {fail}");
         assert_eq!(fail.failing_rows.len(), 1);

@@ -208,213 +208,147 @@ impl TraceReport {
 
 /// Generates repetitive tiered question-dispatch methods on [`LazySnapshot`].
 macro_rules! lazy_dispatch {
-    (
-        $(
-            tier0_snap $( #[doc = $d0:literal] )*
-            $m0:ident ( dormant = $dorm0:expr ) => $q0:path;
-        )*
-        $(
-            tier0_snap_res $( #[doc = $d0r:literal] )*
-            $m0r:ident ( dormant = $dorm0r:expr ) => $q0r:path;
-        )*
-        $(
-            tier0_dp $( #[doc = $d0d:literal] )*
-            $m0d:ident => $q0d:path;
-        )*
-        $(
-            tier1_snap $( #[doc = $d1s:literal] )*
-            $m1s:ident => $q1s:path;
-        )*
-        $(
-            tier1_dp $( #[doc = $d1d:literal] )*
-            $m1d:ident => $q1d:path;
-        )*
-        $(
-            tier1_dp_all $( #[doc = $d1a:literal] )*
-            $m1a:ident => $q1a:path;
-        )*
-        $(
-            tier3_dp_nodes $( #[doc = $d3n:literal] )*
-            $m3n:ident => $q3n:path;
-        )*
-        $(
-            tier3_dp_unit $( #[doc = $d3u:literal] )*
-            $m3u:ident => $q3u:path, $r3u:ty;
-        )*
-        $(
-            tier3_dp_res $( #[doc = $d3r:literal] )*
-            $m3r:ident => $q3r:path;
-        )*
-        $(
-            tier3_snap_unit $( #[doc = $d3s:literal] )*
-            $m3s:ident => $q3s:path, $r3s:ty;
-        )*
-        $(
-            multicast_dp $( #[doc = $dmc:literal] )*
-            $mmc:ident => $qmc:path;
-        )*
-    ) => {
-        $(
-            $( #[doc = $d0] )*
-            ///
-            /// # Errors
-            ///
-            /// Returns [`QuestionError`] if hydration fails.
-            pub fn $m0(&mut self, nodes: &[String]) -> Result<AnswerTable, QuestionError> {
-                let scoped = self.prepare_node_local(nodes, $dorm0)?;
-                let mut q = <$q0>::new();
-                if !nodes.is_empty() {
-                    q = q.with_nodes(nodes.to_vec());
-                }
-                Ok(q.execute(&scoped))
-            }
-        )*
-        $(
-            $( #[doc = $d0r] )*
-            ///
-            /// # Errors
-            ///
-            /// Returns [`QuestionError`] if hydration or evaluation fails.
-            pub fn $m0r(&mut self, nodes: &[String]) -> Result<AnswerTable, QuestionError> {
-                let scoped = self.prepare_node_local(nodes, $dorm0r)?;
-                let mut q = <$q0r>::new();
-                if !nodes.is_empty() {
-                    q = q.with_nodes(nodes.to_vec());
-                }
-                q.execute(&scoped)
-            }
-        )*
-        $(
-            $( #[doc = $d0d] )*
-            ///
-            /// # Errors
-            ///
-            /// Returns [`QuestionError`] if hydration fails.
-            pub fn $m0d(&mut self, nodes: &[String]) -> Result<AnswerTable, QuestionError> {
-                let scoped = self.prepare_node_local(nodes, false)?;
-                let dp = self.build_dataplane(&scoped);
-                let mut q = <$q0d>::new();
-                if !nodes.is_empty() {
-                    q = q.with_nodes(nodes.to_vec());
-                }
-                Ok(q.execute(&dp))
-            }
-        )*
-        $(
-            $( #[doc = $d1s] )*
-            ///
-            /// # Errors
-            ///
-            /// Returns [`QuestionError`] if hydration fails.
-            pub fn $m1s(&mut self, nodes: &[String]) -> Result<AnswerTable, QuestionError> {
-                let scoped = self.prepare_neighborhood(nodes)?;
-                let mut q = <$q1s>::new();
-                if !nodes.is_empty() {
-                    q = q.with_nodes(nodes.to_vec());
-                }
-                Ok(q.execute(&scoped))
-            }
-        )*
-        $(
-            $( #[doc = $d1d] )*
-            ///
-            /// # Errors
-            ///
-            /// Returns [`QuestionError`] if hydration fails.
-            pub fn $m1d(&mut self, nodes: &[String]) -> Result<AnswerTable, QuestionError> {
-                let scoped = self.prepare_neighborhood(nodes)?;
-                let dp = self.build_dataplane(&scoped);
-                let mut q = <$q1d>::new();
-                if !nodes.is_empty() {
-                    q = q.with_nodes(nodes.to_vec());
-                }
-                Ok(q.execute(&dp))
-            }
-        )*
-        $(
-            $( #[doc = $d1a] )*
-            ///
-            /// # Errors
-            ///
-            /// Returns [`QuestionError`] if hydration fails.
-            pub fn $m1a(&mut self, nodes: &[String]) -> Result<AnswerTable, QuestionError> {
-                let scoped = self.prepare_neighborhood(nodes)?;
-                let dp = self.build_dataplane(&scoped);
-                Ok(<$q1a>::new().execute(&dp))
-            }
-        )*
-        $(
-            $( #[doc = $d3n] )*
-            ///
-            /// # Errors
-            ///
-            /// Returns [`QuestionError`] if hydration fails.
-            pub fn $m3n(&mut self, nodes: &[String]) -> Result<AnswerTable, QuestionError> {
-                self.stats.tier3_queries += 1;
-                let full = self.materialize()?;
-                let dp = self.build_dataplane(&full);
-                let mut q = <$q3n>::new();
-                if !nodes.is_empty() {
-                    q = q.with_nodes(nodes.to_vec());
-                }
-                Ok(q.execute(&dp))
-            }
-        )*
-        $(
-            $( #[doc = $d3u] )*
-            ///
-            /// # Errors
-            ///
-            /// Returns [`QuestionError`] if hydration fails.
-            pub fn $m3u(&mut self) -> Result<$r3u, QuestionError> {
-                self.stats.tier3_queries += 1;
-                let full = self.materialize()?;
-                let dp = self.build_dataplane(&full);
-                Ok(<$q3u>::new().execute(&dp))
-            }
-        )*
-        $(
-            $( #[doc = $d3r] )*
-            ///
-            /// # Errors
-            ///
-            /// Returns [`QuestionError`] if hydration or evaluation fails.
-            pub fn $m3r(&mut self) -> Result<AnswerTable, QuestionError> {
-                self.stats.tier3_queries += 1;
-                let full = self.materialize()?;
-                let dp = self.build_dataplane(&full);
-                <$q3r>::new().execute(&dp)
-            }
-        )*
-        $(
-            $( #[doc = $d3s] )*
-            ///
-            /// # Errors
-            ///
-            /// Returns [`QuestionError`] if hydration fails.
-            pub fn $m3s(&mut self) -> Result<$r3s, QuestionError> {
-                self.stats.tier3_queries += 1;
-                let full = self.materialize()?;
-                Ok(<$q3s>::new().execute(&full))
-            }
-        )*
-        $(
-            $( #[doc = $dmc] )*
-            ///
-            /// # Errors
-            ///
-            /// Returns [`QuestionError`] if hydration fails.
-            pub fn $mmc(&mut self, nodes: &[String]) -> Result<AnswerTable, QuestionError> {
-                self.stats.tier3_queries += 1;
-                let scoped = self.multicast_scoped_snapshot()?;
-                let dp = self.build_dataplane(&scoped);
-                let mut q = <$qmc>::new();
-                if !nodes.is_empty() {
-                    q = q.with_nodes(nodes.to_vec());
-                }
-                Ok(q.execute(&dp))
-            }
-        )*
+    () => {};
+    (tier0_snap $( #[doc = $d:literal] )* $m:ident ( dormant = $dorm:expr ) => $q:path; $($rest:tt)*) => {
+        $( #[doc = $d] )*
+        ///
+        /// # Errors
+        /// Returns [`QuestionError`] if hydration fails.
+        pub fn $m(&mut self, nodes: &[String]) -> Result<AnswerTable, QuestionError> {
+            let scoped = self.prepare_node_local(nodes, $dorm)?;
+            let mut q = <$q>::new();
+            if !nodes.is_empty() { q = q.with_nodes(nodes.to_vec()); }
+            Ok(q.execute(&scoped))
+        }
+        lazy_dispatch! { $($rest)* }
+    };
+    (tier0_snap_res $( #[doc = $d:literal] )* $m:ident ( dormant = $dorm:expr ) => $q:path; $($rest:tt)*) => {
+        $( #[doc = $d] )*
+        ///
+        /// # Errors
+        /// Returns [`QuestionError`] if hydration or evaluation fails.
+        pub fn $m(&mut self, nodes: &[String]) -> Result<AnswerTable, QuestionError> {
+            let scoped = self.prepare_node_local(nodes, $dorm)?;
+            let mut q = <$q>::new();
+            if !nodes.is_empty() { q = q.with_nodes(nodes.to_vec()); }
+            q.execute(&scoped)
+        }
+        lazy_dispatch! { $($rest)* }
+    };
+    (tier0_dp $( #[doc = $d:literal] )* $m:ident => $q:path; $($rest:tt)*) => {
+        $( #[doc = $d] )*
+        ///
+        /// # Errors
+        /// Returns [`QuestionError`] if hydration fails.
+        pub fn $m(&mut self, nodes: &[String]) -> Result<AnswerTable, QuestionError> {
+            let scoped = self.prepare_node_local(nodes, false)?;
+            let dp = self.build_dataplane(&scoped);
+            let mut q = <$q>::new();
+            if !nodes.is_empty() { q = q.with_nodes(nodes.to_vec()); }
+            Ok(q.execute(&dp))
+        }
+        lazy_dispatch! { $($rest)* }
+    };
+    (tier1_snap $( #[doc = $d:literal] )* $m:ident => $q:path; $($rest:tt)*) => {
+        $( #[doc = $d] )*
+        ///
+        /// # Errors
+        /// Returns [`QuestionError`] if hydration fails.
+        pub fn $m(&mut self, nodes: &[String]) -> Result<AnswerTable, QuestionError> {
+            let scoped = self.prepare_neighborhood(nodes)?;
+            let mut q = <$q>::new();
+            if !nodes.is_empty() { q = q.with_nodes(nodes.to_vec()); }
+            Ok(q.execute(&scoped))
+        }
+        lazy_dispatch! { $($rest)* }
+    };
+    (tier1_dp $( #[doc = $d:literal] )* $m:ident => $q:path; $($rest:tt)*) => {
+        $( #[doc = $d] )*
+        ///
+        /// # Errors
+        /// Returns [`QuestionError`] if hydration fails.
+        pub fn $m(&mut self, nodes: &[String]) -> Result<AnswerTable, QuestionError> {
+            let scoped = self.prepare_neighborhood(nodes)?;
+            let dp = self.build_dataplane(&scoped);
+            let mut q = <$q>::new();
+            if !nodes.is_empty() { q = q.with_nodes(nodes.to_vec()); }
+            Ok(q.execute(&dp))
+        }
+        lazy_dispatch! { $($rest)* }
+    };
+    (tier1_dp_all $( #[doc = $d:literal] )* $m:ident => $q:path; $($rest:tt)*) => {
+        $( #[doc = $d] )*
+        ///
+        /// # Errors
+        /// Returns [`QuestionError`] if hydration fails.
+        pub fn $m(&mut self, nodes: &[String]) -> Result<AnswerTable, QuestionError> {
+            let scoped = self.prepare_neighborhood(nodes)?;
+            let dp = self.build_dataplane(&scoped);
+            Ok(<$q>::new().execute(&dp))
+        }
+        lazy_dispatch! { $($rest)* }
+    };
+    (tier3_dp_nodes $( #[doc = $d:literal] )* $m:ident => $q:path; $($rest:tt)*) => {
+        $( #[doc = $d] )*
+        ///
+        /// # Errors
+        /// Returns [`QuestionError`] if hydration fails.
+        pub fn $m(&mut self, nodes: &[String]) -> Result<AnswerTable, QuestionError> {
+            let dp = self.prepare_tier3_dataplane()?;
+            let mut q = <$q>::new();
+            if !nodes.is_empty() { q = q.with_nodes(nodes.to_vec()); }
+            Ok(q.execute(&dp))
+        }
+        lazy_dispatch! { $($rest)* }
+    };
+    (tier3_dp_unit $( #[doc = $d:literal] )* $m:ident => $q:path, $r:ty; $($rest:tt)*) => {
+        $( #[doc = $d] )*
+        ///
+        /// # Errors
+        /// Returns [`QuestionError`] if hydration fails.
+        pub fn $m(&mut self) -> Result<$r, QuestionError> {
+            let dp = self.prepare_tier3_dataplane()?;
+            Ok(<$q>::new().execute(&dp))
+        }
+        lazy_dispatch! { $($rest)* }
+    };
+    (tier3_dp_res $( #[doc = $d:literal] )* $m:ident => $q:path; $($rest:tt)*) => {
+        $( #[doc = $d] )*
+        ///
+        /// # Errors
+        /// Returns [`QuestionError`] if hydration or evaluation fails.
+        pub fn $m(&mut self) -> Result<AnswerTable, QuestionError> {
+            let dp = self.prepare_tier3_dataplane()?;
+            <$q>::new().execute(&dp)
+        }
+        lazy_dispatch! { $($rest)* }
+    };
+    (tier3_snap_unit $( #[doc = $d:literal] )* $m:ident => $q:path, $r:ty; $($rest:tt)*) => {
+        $( #[doc = $d] )*
+        ///
+        /// # Errors
+        /// Returns [`QuestionError`] if hydration fails.
+        pub fn $m(&mut self) -> Result<$r, QuestionError> {
+            self.stats.tier3_queries += 1;
+            let full = self.materialize()?;
+            Ok(<$q>::new().execute(&full))
+        }
+        lazy_dispatch! { $($rest)* }
+    };
+    (multicast_dp $( #[doc = $d:literal] )* $m:ident => $q:path; $($rest:tt)*) => {
+        $( #[doc = $d] )*
+        ///
+        /// # Errors
+        /// Returns [`QuestionError`] if hydration fails.
+        pub fn $m(&mut self, nodes: &[String]) -> Result<AnswerTable, QuestionError> {
+            self.stats.tier3_queries += 1;
+            let scoped = self.multicast_scoped_snapshot()?;
+            let dp = self.build_dataplane(&scoped);
+            let mut q = <$q>::new();
+            if !nodes.is_empty() { q = q.with_nodes(nodes.to_vec()); }
+            Ok(q.execute(&dp))
+        }
+        lazy_dispatch! { $($rest)* }
     };
 }
 
@@ -480,9 +414,16 @@ impl LazySnapshot {
 
         let layer1_path = find_optional_json(dir, "layer1_topology.json");
         let facts_path = find_optional_json(dir, "facts.json");
-        let total_devices = sources.len();
+        Ok(Self::from_sources(sources, layer1_path, facts_path))
+    }
 
-        Ok(Self {
+    fn from_sources(
+        sources: BTreeMap<String, LazyDeviceSource>,
+        layer1_path: Option<PathBuf>,
+        facts_path: Option<PathBuf>,
+    ) -> Self {
+        let total_devices = sources.len();
+        Self {
             sources,
             hydrated: BTreeMap::new(),
             layer1_path,
@@ -495,7 +436,7 @@ impl LazySnapshot {
                 total_devices,
                 ..LazySnapshotStats::default()
             },
-        })
+        }
     }
 
     /// Registers an explicit list of config file paths without reading or
@@ -521,46 +462,18 @@ impl LazySnapshot {
                 },
             );
         }
-        let total_devices = sources.len();
-        Ok(Self {
-            sources,
-            hydrated: BTreeMap::new(),
-            layer1_path: None,
-            layer1_topology: None,
-            facts_path: None,
-            facts: None,
-            ip_index: None,
-            default_lowering_mode: LoweringMode::Full,
-            stats: LazySnapshotStats {
-                total_devices,
-                ..LazySnapshotStats::default()
-            },
-        })
+        Ok(Self::from_sources(sources, None, None))
     }
 
     /// Registers in-memory device config texts (with optional explicit platform)
     /// without parsing them upfront.
     #[must_use]
     pub fn from_map(configs: BTreeMap<String, (Option<Platform>, String)>) -> Self {
-        let mut sources = BTreeMap::new();
-        for (name, (platform, text)) in configs {
-            sources.insert(name, LazyDeviceSource::Inline { text, platform });
-        }
-        let total_devices = sources.len();
-        Self {
-            sources,
-            hydrated: BTreeMap::new(),
-            layer1_path: None,
-            layer1_topology: None,
-            facts_path: None,
-            facts: None,
-            ip_index: None,
-            default_lowering_mode: LoweringMode::Full,
-            stats: LazySnapshotStats {
-                total_devices,
-                ..LazySnapshotStats::default()
-            },
-        }
+        let sources = configs
+            .into_iter()
+            .map(|(name, (platform, text))| (name, LazyDeviceSource::Inline { text, platform }))
+            .collect();
+        Self::from_sources(sources, None, None)
     }
 
     /// Attaches an explicit [`Layer1Topology`] for Tier 1/2/3 queries.
@@ -644,21 +557,11 @@ impl LazySnapshot {
         Ok((platform, text))
     }
 
-    /// Creates a lazy Copy-on-Write fork overlaying `overrides` on top of this
-    /// snapshot **without reading any unchanged device files from disk**.
-    ///
-    /// Already-hydrated unchanged devices are reused directly without re-parsing.
-    #[must_use]
-    pub fn fork_with_overrides(
+    fn fork_from_parts(
         &self,
-        overrides: BTreeMap<String, (Option<Platform>, String)>,
+        sources: BTreeMap<String, LazyDeviceSource>,
+        hydrated: BTreeMap<String, (NeutralDeviceConfig, LoweringMode)>,
     ) -> Self {
-        let mut sources = self.sources.clone();
-        let mut hydrated = self.hydrated.clone();
-        for (name, (platform, text)) in overrides {
-            hydrated.remove(&name);
-            sources.insert(name, LazyDeviceSource::Inline { text, platform });
-        }
         let total_devices = sources.len();
         let hydrated_devices = hydrated.len();
         Self {
@@ -676,6 +579,24 @@ impl LazySnapshot {
                 ..LazySnapshotStats::default()
             },
         }
+    }
+
+    /// Creates a lazy Copy-on-Write fork overlaying `overrides` on top of this
+    /// snapshot **without reading any unchanged device files from disk**.
+    ///
+    /// Already-hydrated unchanged devices are reused directly without re-parsing.
+    #[must_use]
+    pub fn fork_with_overrides(
+        &self,
+        overrides: BTreeMap<String, (Option<Platform>, String)>,
+    ) -> Self {
+        let mut sources = self.sources.clone();
+        let mut hydrated = self.hydrated.clone();
+        for (name, (platform, text)) in overrides {
+            hydrated.remove(&name);
+            sources.insert(name, LazyDeviceSource::Inline { text, platform });
+        }
+        self.fork_from_parts(sources, hydrated)
     }
 
     /// Creates a lazy Copy-on-Write fork overlaying pre-lowered
@@ -699,23 +620,7 @@ impl LazySnapshot {
             );
             hydrated.insert(name, (dev, LoweringMode::Full));
         }
-        let total_devices = sources.len();
-        let hydrated_devices = hydrated.len();
-        Self {
-            sources,
-            hydrated,
-            layer1_path: self.layer1_path.clone(),
-            layer1_topology: self.layer1_topology.clone(),
-            facts_path: self.facts_path.clone(),
-            facts: self.facts.clone(),
-            ip_index: None,
-            default_lowering_mode: self.default_lowering_mode,
-            stats: LazySnapshotStats {
-                total_devices,
-                hydrated_devices,
-                ..LazySnapshotStats::default()
-            },
-        }
+        self.fork_from_parts(sources, hydrated)
     }
 
     /// Hydrates all remaining unread devices (reusing any already-hydrated
@@ -1431,15 +1336,19 @@ impl LazySnapshot {
         Ok(q.execute(&dp))
     }
 
+    fn prepare_tier3_dataplane(&mut self) -> Result<Dataplane, QuestionError> {
+        self.stats.tier3_queries += 1;
+        let full = self.materialize()?;
+        Ok(self.build_dataplane(&full))
+    }
+
     /// Returns converged EVPN Type-2/3/5 RIB routes (Tier 3).
     ///
     /// # Errors
     ///
     /// Returns [`QuestionError`] if hydration fails.
     pub fn evpn_rib(&mut self, node: Option<&str>) -> Result<AnswerTable, QuestionError> {
-        self.stats.tier3_queries += 1;
-        let full = self.materialize()?;
-        let dp = self.build_dataplane(&full);
+        let dp = self.prepare_tier3_dataplane()?;
         let mut q = EvpnRibQuestion::new();
         if let Some(n) = node {
             q = q.with_nodes(vec![n.to_string()]);
@@ -1457,9 +1366,7 @@ impl LazySnapshot {
         node: Option<&str>,
         vrf: Option<&str>,
     ) -> Result<AnswerTable, QuestionError> {
-        self.stats.tier3_queries += 1;
-        let full = self.materialize()?;
-        let dp = self.build_dataplane(&full);
+        let dp = self.prepare_tier3_dataplane()?;
         let mut q = BgpRibQuestion::new();
         if let Some(n) = node {
             q = q.with_nodes(vec![n.to_string()]);
@@ -1476,11 +1383,8 @@ impl LazySnapshot {
     ///
     /// Returns [`QuestionError`] if hydration fails.
     pub fn sdwan_paths(&mut self) -> Result<AnswerTable, QuestionError> {
-        self.stats.tier3_queries += 1;
-        let full = self.materialize()?;
-        let dp = self.build_dataplane(&full);
-        let evaluator = SlaEvaluator::new();
-        Ok(SdWanPathsQuestion::new().execute(&dp, &evaluator))
+        let dp = self.prepare_tier3_dataplane()?;
+        Ok(SdWanPathsQuestion::new().execute(&dp, &SlaEvaluator::new()))
     }
 
     /// Traces routing installation and BGP propagation decisions for `prefix` (Tier 3).
@@ -1492,9 +1396,7 @@ impl LazySnapshot {
         let parsed: IpPrefix = prefix.parse().map_err(|err| {
             QuestionError::InvalidParameter(format!("invalid IP prefix '{prefix}': {err}"))
         })?;
-        self.stats.tier3_queries += 1;
-        let full = self.materialize()?;
-        let dp = self.build_dataplane(&full);
+        let dp = self.prepare_tier3_dataplane()?;
         Ok(PrefixTracerQuestion::new(parsed).execute(&dp))
     }
 
@@ -1721,35 +1623,8 @@ impl LazySnapshot {
     }
 
     fn ensure_aux_files_loaded(&mut self) -> Result<(), QuestionError> {
-        if self.layer1_topology.is_none()
-            && let Some(path) = &self.layer1_path
-        {
-            let text = fs::read_to_string(path).map_err(|err| {
-                QuestionError::InvalidParameter(format!("failed to read {}: {err}", path.display()))
-            })?;
-            let topo: Layer1Topology = serde_json::from_str(&text).map_err(|err| {
-                QuestionError::InvalidParameter(format!(
-                    "failed to parse {}: {err}",
-                    path.display()
-                ))
-            })?;
-            self.layer1_topology = Some(topo);
-        }
-        if self.facts.is_none()
-            && let Some(path) = &self.facts_path
-        {
-            let text = fs::read_to_string(path).map_err(|err| {
-                QuestionError::InvalidParameter(format!("failed to read {}: {err}", path.display()))
-            })?;
-            let bundle: OperationalFactBundle = serde_json::from_str(&text).map_err(|err| {
-                QuestionError::InvalidParameter(format!(
-                    "failed to parse {}: {err}",
-                    path.display()
-                ))
-            })?;
-            self.facts = Some(bundle);
-        }
-        Ok(())
+        load_optional_json(self.layer1_path.as_ref(), &mut self.layer1_topology)?;
+        load_optional_json(self.facts_path.as_ref(), &mut self.facts)
     }
 
     fn ensure_ip_index(&mut self) -> Result<(), QuestionError> {
@@ -1788,30 +1663,54 @@ impl LazySnapshot {
     }
 }
 
+fn load_optional_json<T: serde::de::DeserializeOwned>(
+    path: Option<&PathBuf>,
+    slot: &mut Option<T>,
+) -> Result<(), QuestionError> {
+    if slot.is_none()
+        && let Some(p) = path
+    {
+        let text = fs::read_to_string(p).map_err(|err| {
+            QuestionError::InvalidParameter(format!("failed to read {}: {err}", p.display()))
+        })?;
+        *slot = Some(serde_json::from_str(&text).map_err(|err| {
+            QuestionError::InvalidParameter(format!("failed to parse {}: {err}", p.display()))
+        })?);
+    }
+    Ok(())
+}
+
+fn extend_index_peers<K: Ord>(
+    device: &str,
+    by_dev: &BTreeMap<String, Vec<K>>,
+    by_key: &BTreeMap<K, BTreeSet<String>>,
+    peers: &mut BTreeSet<String>,
+) {
+    if let Some(keys) = by_dev.get(device) {
+        for key in keys {
+            if let Some(owners) = by_key.get(key) {
+                peers.extend(owners.iter().filter(|o| o.as_str() != device).cloned());
+            }
+        }
+    }
+}
+
 impl LazyIpIndex {
     fn direct_neighbors_of(&self, device: &str) -> BTreeSet<String> {
         let mut peers = BTreeSet::new();
-        if let Some(subnets) = self.device_v4_subnets.get(device) {
-            for subnet in subnets {
-                if let Some(owners) = self.v4_subnet_to_devices.get(subnet) {
-                    peers.extend(owners.iter().filter(|o| o.as_str() != device).cloned());
-                }
-            }
-        }
-        if let Some(subnets) = self.device_v6_subnets.get(device) {
-            for subnet in subnets {
-                if let Some(owners) = self.v6_subnet_to_devices.get(subnet) {
-                    peers.extend(owners.iter().filter(|o| o.as_str() != device).cloned());
-                }
-            }
-        }
-        if let Some(ips) = self.device_ips.get(device) {
-            for ip in ips {
-                if let Some(owners) = self.ip_to_devices.get(ip) {
-                    peers.extend(owners.iter().filter(|o| o.as_str() != device).cloned());
-                }
-            }
-        }
+        extend_index_peers(
+            device,
+            &self.device_v4_subnets,
+            &self.v4_subnet_to_devices,
+            &mut peers,
+        );
+        extend_index_peers(
+            device,
+            &self.device_v6_subnets,
+            &self.v6_subnet_to_devices,
+            &mut peers,
+        );
+        extend_index_peers(device, &self.device_ips, &self.ip_to_devices, &mut peers);
         peers
     }
 

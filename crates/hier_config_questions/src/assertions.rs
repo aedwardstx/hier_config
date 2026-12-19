@@ -125,6 +125,59 @@ pub enum Assertion {
     },
 }
 
+fn assert_table_cond(
+    name: &str,
+    table: &AnswerTable,
+    ok: bool,
+    pass_msg: impl Into<String>,
+    fail_msg: impl Into<String>,
+) -> AssertionResult {
+    if ok {
+        AssertionResult::pass(name, pass_msg)
+    } else {
+        AssertionResult::fail(name, fail_msg, table.rows().to_vec())
+    }
+}
+
+fn assert_every_flow_disposition(
+    name: &str,
+    table: &AnswerTable,
+    expected: FlowDisposition,
+    pass_verb: &str,
+    fail_verb: &str,
+) -> AssertionResult {
+    let exp = disposition_name(expected);
+    if table.is_empty() {
+        return AssertionResult::fail(
+            name,
+            format!("expected at least one flow row with disposition '{exp}', found 0 rows"),
+            Vec::new(),
+        );
+    }
+    let failing: Vec<AnswerRow> = table
+        .rows()
+        .iter()
+        .filter(|row| row_disposition(row) != Some(exp))
+        .cloned()
+        .collect();
+    if failing.is_empty() {
+        AssertionResult::pass(
+            name,
+            format!("all {} flow row(s) {pass_verb} '{exp}'", table.len()),
+        )
+    } else {
+        AssertionResult::fail(
+            name,
+            format!(
+                "{} of {} flow row(s) {fail_verb} '{exp}'",
+                failing.len(),
+                table.len()
+            ),
+            failing,
+        )
+    }
+}
+
 impl Assertion {
     /// Evaluates this [`Assertion`] against `table`.
     pub fn evaluate(&self, table: &AnswerTable) -> AssertionResult {
@@ -134,65 +187,39 @@ impl Assertion {
             Self::DispositionEquals { expected } => assert_disposition_equals(table, *expected),
             Self::NoShadowedFilterLines => assert_no_shadowed_filter_lines(table),
             Self::ZeroUndefinedReferences => assert_zero_undefined_references(table),
-            Self::NoReachabilityDiff => {
-                if table.is_empty() {
-                    AssertionResult::pass(
-                        "assert_no_reachability_diff",
-                        "no reachability differences detected",
-                    )
-                } else {
-                    AssertionResult::fail(
-                        "assert_no_reachability_diff",
-                        format!("expected 0 reachability differences, found {}", table.len()),
-                        table.rows().to_vec(),
-                    )
-                }
-            }
+            Self::NoReachabilityDiff => assert_table_cond(
+                "assert_no_reachability_diff",
+                table,
+                table.is_empty(),
+                "no reachability differences detected",
+                format!("expected 0 reachability differences, found {}", table.len()),
+            ),
             Self::RowCount { expected } => assert_row_count(table, *expected),
-            Self::RowCountAtLeast { min } => {
-                if table.len() >= *min {
-                    AssertionResult::pass(
-                        "assert_row_count_at_least",
-                        format!("row count {} >= {min}", table.len()),
-                    )
-                } else {
-                    AssertionResult::fail(
-                        "assert_row_count_at_least",
-                        format!("expected at least {min} rows, found {}", table.len()),
-                        table.rows().to_vec(),
-                    )
-                }
-            }
-            Self::RowCountAtMost { max } => {
-                if table.len() <= *max {
-                    AssertionResult::pass(
-                        "assert_row_count_at_most",
-                        format!("row count {} <= {max}", table.len()),
-                    )
-                } else {
-                    AssertionResult::fail(
-                        "assert_row_count_at_most",
-                        format!("expected at most {max} rows, found {}", table.len()),
-                        table.rows().to_vec(),
-                    )
-                }
-            }
+            Self::RowCountAtLeast { min } => assert_table_cond(
+                "assert_row_count_at_least",
+                table,
+                table.len() >= *min,
+                format!("row count {} >= {min}", table.len()),
+                format!("expected at least {min} rows, found {}", table.len()),
+            ),
+            Self::RowCountAtMost { max } => assert_table_cond(
+                "assert_row_count_at_most",
+                table,
+                table.len() <= *max,
+                format!("row count {} <= {max}", table.len()),
+                format!("expected at most {max} rows, found {}", table.len()),
+            ),
             Self::AllOf { assertions } => evaluate_all_of(assertions, table),
             Self::AnyOf { assertions } => evaluate_any_of(assertions, table),
             Self::Not { assertion } => {
                 let inner = assertion.evaluate(table);
-                if inner.passed {
-                    AssertionResult::fail(
-                        "assert_not",
-                        format!("negated assertion unexpectedly passed: {}", inner.message),
-                        table.rows().to_vec(),
-                    )
-                } else {
-                    AssertionResult::pass(
-                        "assert_not",
-                        format!("negated assertion failed as expected: {}", inner.message),
-                    )
-                }
+                assert_table_cond(
+                    "assert_not",
+                    table,
+                    !inner.passed,
+                    format!("negated assertion failed as expected: {}", inner.message),
+                    format!("negated assertion unexpectedly passed: {}", inner.message),
+                )
             }
         }
     }
@@ -300,39 +327,13 @@ fn row_disposition(row: &AnswerRow) -> Option<&str> {
 
 /// Asserts that `table` is non-empty and every flow row has disposition `accepted`.
 pub fn assert_all_flows_accepted(table: &AnswerTable) -> AssertionResult {
-    if table.is_empty() {
-        return AssertionResult::fail(
-            "assert_all_flows_accepted",
-            "expected at least one flow row with disposition 'accepted', found 0 rows",
-            Vec::new(),
-        );
-    }
-    let accepted = disposition_name(FlowDisposition::Accepted);
-    let failing: Vec<AnswerRow> = table
-        .rows()
-        .iter()
-        .filter(|row| row_disposition(row) != Some(accepted))
-        .cloned()
-        .collect();
-    if failing.is_empty() {
-        AssertionResult::pass(
-            "assert_all_flows_accepted",
-            format!(
-                "all {} flow row(s) have disposition '{accepted}'",
-                table.len()
-            ),
-        )
-    } else {
-        AssertionResult::fail(
-            "assert_all_flows_accepted",
-            format!(
-                "{} of {} flow row(s) were not '{accepted}'",
-                failing.len(),
-                table.len()
-            ),
-            failing,
-        )
-    }
+    assert_every_flow_disposition(
+        "assert_all_flows_accepted",
+        table,
+        FlowDisposition::Accepted,
+        "have disposition",
+        "were not",
+    )
 }
 
 /// Asserts that zero rows in `table` have disposition `accepted`.
@@ -366,106 +367,61 @@ pub fn assert_disposition_equals(
     table: &AnswerTable,
     expected: FlowDisposition,
 ) -> AssertionResult {
-    let expected_str = disposition_name(expected);
-    if table.is_empty() {
-        return AssertionResult::fail(
-            "assert_disposition_equals",
-            format!(
-                "expected at least one flow row with disposition '{expected_str}', found 0 rows"
-            ),
-            Vec::new(),
-        );
-    }
-    let failing: Vec<AnswerRow> = table
-        .rows()
-        .iter()
-        .filter(|row| row_disposition(row) != Some(expected_str))
-        .cloned()
-        .collect();
-    if failing.is_empty() {
-        AssertionResult::pass(
-            "assert_disposition_equals",
-            format!(
-                "all {} flow row(s) matched disposition '{expected_str}'",
-                table.len()
-            ),
-        )
-    } else {
-        AssertionResult::fail(
-            "assert_disposition_equals",
-            format!(
-                "{} of {} flow row(s) did not match disposition '{expected_str}'",
-                failing.len(),
-                table.len()
-            ),
-            failing,
-        )
-    }
+    assert_every_flow_disposition(
+        "assert_disposition_equals",
+        table,
+        expected,
+        "matched disposition",
+        "did not match disposition",
+    )
 }
 
 /// Asserts that a `FilterLineReachabilityQuestion` answer table contains zero shadowed lines.
 pub fn assert_no_shadowed_filter_lines(table: &AnswerTable) -> AssertionResult {
-    if table.is_empty() {
-        AssertionResult::pass(
-            "assert_no_shadowed_filter_lines",
-            "0 shadowed or unreachable ACL lines detected",
-        )
-    } else {
-        AssertionResult::fail(
-            "assert_no_shadowed_filter_lines",
-            format!("expected 0 shadowed ACL lines, found {}", table.len()),
-            table.rows().to_vec(),
-        )
-    }
+    assert_table_cond(
+        "assert_no_shadowed_filter_lines",
+        table,
+        table.is_empty(),
+        "0 shadowed or unreachable ACL lines detected",
+        format!("expected 0 shadowed ACL lines, found {}", table.len()),
+    )
 }
 
 /// Asserts that an `UndefinedReferencesQuestion` answer table contains zero undefined references.
 pub fn assert_zero_undefined_references(table: &AnswerTable) -> AssertionResult {
-    if table.is_empty() {
-        AssertionResult::pass(
-            "assert_zero_undefined_references",
-            "0 undefined structure references detected",
-        )
-    } else {
-        AssertionResult::fail(
-            "assert_zero_undefined_references",
-            format!(
-                "expected 0 undefined structure references, found {}",
-                table.len()
-            ),
-            table.rows().to_vec(),
-        )
-    }
+    assert_table_cond(
+        "assert_zero_undefined_references",
+        table,
+        table.is_empty(),
+        "0 undefined structure references detected",
+        format!(
+            "expected 0 undefined structure references, found {}",
+            table.len()
+        ),
+    )
 }
 
 /// Asserts that `table` contains exactly `expected` rows.
 pub fn assert_row_count(table: &AnswerTable, expected: usize) -> AssertionResult {
-    if table.len() == expected {
-        AssertionResult::pass(
-            "assert_row_count",
-            format!("table contains exactly {expected} row(s)"),
-        )
-    } else {
-        AssertionResult::fail(
-            "assert_row_count",
-            format!("expected {expected} row(s), found {}", table.len()),
-            table.rows().to_vec(),
-        )
-    }
+    assert_table_cond(
+        "assert_row_count",
+        table,
+        table.len() == expected,
+        format!("table contains exactly {expected} row(s)"),
+        format!("expected {expected} row(s), found {}", table.len()),
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::answer::{AnswerColumn, AnswerColumnType};
 
     fn sample_flow_table(dispositions: &[&str]) -> AnswerTable {
-        let cols = vec![AnswerColumn::new("disposition", AnswerColumnType::String)];
         let rows = dispositions
             .iter()
-            .map(|&d| AnswerRow::new().with_value("disposition", d))
+            .map(|&d| answer_row! { "disposition" => d })
             .collect();
-        AnswerTable::new("reachability", cols).with_rows(rows)
+        AnswerTable::new("reachability", answer_columns! { "disposition": Str }).with_rows(rows)
     }
 
     #[test]
@@ -486,19 +442,28 @@ mod tests {
 
     #[test]
     fn assertion_empty_tables_and_combinators() {
-        let accepted = sample_flow_table(&["accepted", "accepted"]);
-        let denied = sample_flow_table(&["denied_in"]);
-        let empty = sample_flow_table(&[]);
+        let (accepted, denied, empty) = (
+            sample_flow_table(&["accepted", "accepted"]),
+            sample_flow_table(&["denied_in"]),
+            sample_flow_table(&[]),
+        );
+        for (res, exp) in [
+            (assert_all_flows_accepted(&empty), false),
+            (assert_no_flows_accepted(&empty), true),
+            (
+                assert_disposition_equals(&empty, FlowDisposition::Accepted),
+                false,
+            ),
+            (assert_no_shadowed_filter_lines(&empty), true),
+            (assert_zero_undefined_references(&empty), true),
+            (Assertion::NoReachabilityDiff.evaluate(&empty), true),
+        ] {
+            assert_eq!(res.is_passed(), exp);
+        }
 
-        assert!(assert_all_flows_accepted(&empty).is_failed());
-        assert!(assert_no_flows_accepted(&empty).is_passed());
-        assert!(assert_disposition_equals(&empty, FlowDisposition::Accepted).is_failed());
-        assert!(assert_no_shadowed_filter_lines(&empty).is_passed());
-        assert!(assert_zero_undefined_references(&empty).is_passed());
-        assert!(Assertion::NoReachabilityDiff.evaluate(&empty).is_passed());
-
-        let combo = Assertion::AllFlowsAccepted.and(Assertion::RowCount { expected: 2 });
-        let res = combo.evaluate(&accepted);
+        let res = Assertion::AllFlowsAccepted
+            .and(Assertion::RowCount { expected: 2 })
+            .evaluate(&accepted);
         assert!(res.is_passed());
         assert!(res.to_string().starts_with("[PASS]"));
         assert!(res.into_result().is_ok());
@@ -516,38 +481,27 @@ mod tests {
     #[test]
     fn assertion_row_bounds_and_failure_diagnostics() {
         let two_rows = sample_flow_table(&["accepted", "denied_in"]);
+        for (assertion, exp_pass) in [
+            (Assertion::RowCountAtLeast { min: 3 }, false),
+            (Assertion::RowCountAtMost { max: 2 }, true),
+            (Assertion::RowCountAtMost { max: 1 }, false),
+            (Assertion::NoFlowsAccepted, false),
+            (Assertion::NoShadowedFilterLines, false),
+            (Assertion::ZeroUndefinedReferences, false),
+            (
+                Assertion::AnyOf {
+                    assertions: Vec::new(),
+                },
+                false,
+            ),
+        ] {
+            assert_eq!(assertion.evaluate(&two_rows).is_passed(), exp_pass);
+        }
 
-        assert!(
-            Assertion::RowCountAtLeast { min: 3 }
-                .evaluate(&two_rows)
-                .is_failed()
-        );
-        assert!(
-            Assertion::RowCountAtMost { max: 2 }
-                .evaluate(&two_rows)
-                .is_passed()
-        );
-        assert!(
-            Assertion::RowCountAtMost { max: 1 }
-                .evaluate(&two_rows)
-                .is_failed()
-        );
-        assert!(Assertion::NoFlowsAccepted.evaluate(&two_rows).is_failed());
-        assert!(
-            Assertion::NoShadowedFilterLines
-                .evaluate(&two_rows)
-                .is_failed()
-        );
-        assert!(
-            Assertion::ZeroUndefinedReferences
-                .evaluate(&two_rows)
-                .is_failed()
-        );
-
-        let chained_all = Assertion::RowCount { expected: 2 }
+        let all_res = Assertion::RowCount { expected: 2 }
             .and(Assertion::RowCountAtLeast { min: 1 })
-            .and(Assertion::AllFlowsAccepted);
-        let all_res = chained_all.evaluate(&two_rows);
+            .and(Assertion::AllFlowsAccepted)
+            .evaluate(&two_rows);
         assert!(all_res.is_failed());
         assert!(all_res.to_string().starts_with("[FAIL]"));
         assert!(all_res.into_result().is_err());
@@ -556,12 +510,5 @@ mod tests {
             .or(Assertion::NoFlowsAccepted)
             .or(Assertion::NoReachabilityDiff);
         assert!(chained_any.evaluate(&two_rows).is_failed());
-        assert!(
-            Assertion::AnyOf {
-                assertions: Vec::new()
-            }
-            .evaluate(&two_rows)
-            .is_failed()
-        );
     }
 }

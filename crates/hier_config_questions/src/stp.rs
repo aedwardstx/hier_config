@@ -13,21 +13,16 @@ use hier_config_topology::{NetworkSnapshot, StpPortRole, StpTopology};
 use crate::answer::{AnswerRow, AnswerTable, AnswerValue};
 use crate::assertions::AssertionResult;
 
-/// Batfish-analogous STP topology question reporting per-VLAN root bridge
-/// election, switchport roles (`root`, `designated`, `blocked`), and root path costs.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct StpTopologyQuestion {
-    /// Optional VLAN ID filter (empty inspects all STP-participating VLANs).
-    pub vlans: Vec<u16>,
-    /// Optional switch node name filter (empty inspects all switches).
-    pub nodes: Vec<String>,
+define_question! {
+    /// Batfish-analogous STP topology question reporting per-VLAN root bridge
+    /// election, switchport roles (`root`, `designated`, `blocked`), and root path costs.
+    pub struct StpTopologyQuestion {
+        /// Optional VLAN ID filter (empty inspects all STP-participating VLANs).
+        vlans: Vec<u16> => set with_vlans,
+        /// Optional switch node name filter (empty inspects all switches).
+        nodes: Vec<String> => set with_nodes,
+    }
 }
-
-impl_question_builders!(StpTopologyQuestion {
-    new_default,
-    set vlans: Vec<u16> => with_vlans,
-    set nodes: Vec<String> => with_nodes,
-});
 
 impl StpTopologyQuestion {
     /// Executes the STP topology query directly against `snapshot`.

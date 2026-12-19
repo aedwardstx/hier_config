@@ -15,7 +15,7 @@ use hier_config_dataplane::{
 use hier_config_ir::{
     BgpNeighbor, BgpProcess, DEFAULT_OSPF_HELLO_INTERVAL_SECS, DEFAULT_OSPF_PRIORITY, DEFAULT_VRF,
     IpPrefix, Ipv4Prefix, Ipv6Prefix, NeutralConfig, NeutralInterface, OspfAdvancedConfig,
-    OspfNetworkType, OspfProcess, SecretValue, SwitchportMode, is_loopback_interface_name,
+    OspfNetworkType, OspfProcess, SwitchportMode, is_loopback_interface_name,
 };
 use hier_config_topology::NodeInterface;
 use serde::{Deserialize, Serialize};
@@ -78,17 +78,10 @@ impl OspfSessionStatus {
     }
 }
 
-/// Batfish-analogous `bgpSessionCompatibility` question.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct BgpSessionCompatibilityQuestion {
-    /// Optional device name filter (empty inspects all devices).
-    pub nodes: Vec<String>,
+define_question! {
+    /// Batfish-analogous `bgpSessionCompatibility` question.
+    pub struct BgpSessionCompatibilityQuestion(nodes);
 }
-
-impl_question_builders!(BgpSessionCompatibilityQuestion {
-    new_default,
-    set nodes: Vec<String> => with_nodes,
-});
 
 impl BgpSessionCompatibilityQuestion {
     /// Evaluates BGP session compatibility across `dataplane` and returns a sorted [`AnswerTable`].
@@ -154,15 +147,26 @@ fn evaluate_bgp_neighbor(
         .get(&(session_vrf.to_string(), nbr.peer_ip))
         .cloned();
 
-    let Some(remote_as) = nbr.remote_as else {
-        return make_bgp_row(
+    let row = |lip, rnode, remote_as, session_type, status, reason| {
+        make_bgp_row(
             device_name,
             &bgp.vrf,
             bgp.local_as,
+            lip,
+            rnode,
+            remote_as,
+            nbr.peer_ip,
+            session_type,
+            status,
+            reason,
+        )
+    };
+
+    let Some(remote_as) = nbr.remote_as else {
+        return row(
             local_ip,
             remote_node,
             None,
-            nbr.peer_ip,
             "unknown",
             BgpSessionStatus::NoRemoteAs,
             "neighbor missing remote-as",
@@ -177,52 +181,34 @@ fn evaluate_bgp_neighbor(
     } else {
         "ebgp"
     };
-
-    if !nbr.enabled {
-        return make_bgp_row(
-            device_name,
-            &bgp.vrf,
-            bgp.local_as,
-            local_ip,
-            remote_node,
+    let incompat = |lip, rnode, reason| {
+        row(
+            lip,
+            rnode,
             Some(remote_as),
-            nbr.peer_ip,
             session_type,
             BgpSessionStatus::Incompatible,
+            reason,
+        )
+    };
+
+    if !nbr.enabled {
+        return incompat(
+            local_ip,
+            remote_node,
             "local neighbor is administratively shutdown",
         );
     }
-
     let Some(peer_node_name) = remote_node else {
-        return make_bgp_row(
-            device_name,
-            &bgp.vrf,
-            bgp.local_as,
-            local_ip,
-            None,
-            Some(remote_as),
-            nbr.peer_ip,
-            session_type,
-            BgpSessionStatus::Incompatible,
-            "peer IP not found on any device in VRF",
-        );
+        return incompat(local_ip, None, "peer IP not found on any device in VRF");
     };
-
     let Some(peer_dev) = dataplane.snapshot().devices().get(&peer_node_name) else {
-        return make_bgp_row(
-            device_name,
-            &bgp.vrf,
-            bgp.local_as,
+        return incompat(
             local_ip,
             Some(peer_node_name),
-            Some(remote_as),
-            nbr.peer_ip,
-            session_type,
-            BgpSessionStatus::Incompatible,
             "remote device not found in snapshot",
         );
     };
-
     let Some(peer_bgp) = peer_dev
         .neutral
         .routing
@@ -230,61 +216,26 @@ fn evaluate_bgp_neighbor(
         .iter()
         .find(|p| p.vrf == bgp.vrf)
     else {
-        return make_bgp_row(
-            device_name,
-            &bgp.vrf,
-            bgp.local_as,
+        return incompat(
             local_ip,
             Some(peer_node_name),
-            Some(remote_as),
-            nbr.peer_ip,
-            session_type,
-            BgpSessionStatus::Incompatible,
             "remote device has no BGP process in VRF",
         );
     };
-
     if peer_bgp.local_as != remote_as {
-        return make_bgp_row(
-            device_name,
-            &bgp.vrf,
-            bgp.local_as,
-            local_ip,
-            Some(peer_node_name),
-            Some(remote_as),
-            nbr.peer_ip,
-            session_type,
-            BgpSessionStatus::Incompatible,
-            "remote AS mismatch",
-        );
+        return incompat(local_ip, Some(peer_node_name), "remote AS mismatch");
     }
-
     let Some(src_ip) = local_ip else {
-        return make_bgp_row(
-            device_name,
-            &bgp.vrf,
-            bgp.local_as,
+        return incompat(
             None,
             Some(peer_node_name),
-            Some(remote_as),
-            nbr.peer_ip,
-            session_type,
-            BgpSessionStatus::Incompatible,
             "unable to resolve local BGP source IP",
         );
     };
-
     let Some(peer_nbr) = peer_bgp.neighbors.get(&src_ip) else {
-        return make_bgp_row(
-            device_name,
-            &bgp.vrf,
-            bgp.local_as,
+        return incompat(
             Some(src_ip),
             Some(peer_node_name),
-            Some(remote_as),
-            nbr.peer_ip,
-            session_type,
-            BgpSessionStatus::Incompatible,
             "remote peer missing reciprocal neighbor configuration",
         );
     };
@@ -304,31 +255,17 @@ fn evaluate_bgp_neighbor(
         direct_l3,
     );
 
-    make_bgp_row(
-        device_name,
-        &bgp.vrf,
-        bgp.local_as,
+    row(
         Some(src_ip),
         Some(peer_node_name),
         Some(remote_as),
-        nbr.peer_ip,
         session_type,
         status,
         reason,
     )
 }
 
-fn effective_bgp_password<'a>(
-    bgp: &'a BgpProcess,
-    nbr: &'a BgpNeighbor,
-) -> Option<&'a SecretValue> {
-    nbr.password.as_ref().or_else(|| {
-        nbr.peer_group
-            .as_deref()
-            .and_then(|pg| bgp.peer_groups.get(pg))
-            .and_then(|g| g.password.as_ref())
-    })
-}
+use crate::dsl::effective_bgp_password;
 
 #[allow(clippy::too_many_arguments)]
 fn check_reciprocal_bgp_compatibility(
@@ -423,17 +360,10 @@ fn make_bgp_row(
     }
 }
 
-/// Batfish-analogous `ospfSessionCompatibility` question.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct OspfSessionCompatibilityQuestion {
-    /// Optional device name filter (empty inspects all devices).
-    pub nodes: Vec<String>,
+define_question! {
+    /// Batfish-analogous `ospfSessionCompatibility` question.
+    pub struct OspfSessionCompatibilityQuestion(nodes);
 }
-
-impl_question_builders!(OspfSessionCompatibilityQuestion {
-    new_default,
-    set nodes: Vec<String> => with_nodes,
-});
 
 impl OspfSessionCompatibilityQuestion {
     /// Evaluates OSPF interface adjacencies across `dataplane` and returns a sorted [`AnswerTable`].
