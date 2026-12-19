@@ -1745,6 +1745,7 @@ fn lower_bgp_stanza(
     default_proc.undefined_route_map_permits = true;
     default_proc.aggregate_from_main_rib = true;
     let mut vrf_procs: BTreeMap<String, BgpProcess> = BTreeMap::new();
+    let mut evpn_activated_pgs: Vec<String> = Vec::new();
 
     for cid in tree.arena[node_id].children.iter() {
         let Some(child) = tree.get(cid) else {
@@ -1766,26 +1767,13 @@ fn lower_bgp_stanza(
             continue;
         }
         if child_text == "address-family evpn" {
-            let mut all_ok = true;
-            for af_cid in tree.arena[cid].children.iter() {
-                let af_text = tree.arena[af_cid].text.trim();
-                let toks: Vec<&str> = af_text.split_whitespace().collect();
-                if let ["neighbor", peer_s, "activate"] = toks.as_slice()
-                    && let Ok(ip) = peer_s.parse::<IpAddr>()
-                {
-                    default_proc
-                        .neighbors
-                        .entry(ip)
-                        .or_insert_with(|| hier_config_ir::BgpNeighbor::new(ip))
-                        .activated = Some(true);
-                    consumed.mark(af_cid);
-                } else {
-                    all_ok = false;
-                }
-            }
-            if all_ok {
-                consumed.mark(cid);
-            }
+            lower_eos_bgp_evpn_af(
+                tree,
+                cid,
+                &mut default_proc,
+                &mut evpn_activated_pgs,
+                consumed,
+            );
             continue;
         }
         if matches!(
@@ -1822,11 +1810,54 @@ fn lower_bgp_stanza(
         }
     }
 
+    for pg_name in &evpn_activated_pgs {
+        for nbr in default_proc.neighbors.values_mut() {
+            if nbr.peer_group.as_deref() == Some(pg_name.as_str()) && nbr.activated.is_none() {
+                nbr.activated = Some(true);
+            }
+        }
+    }
     default_proc.resolve_peer_group_inheritance();
     resolve_eos_vrf_bgp_peer_groups(&default_proc, &mut vrf_procs);
 
     model.routing.bgp_processes.push(default_proc);
     model.routing.bgp_processes.extend(vrf_procs.into_values());
+}
+
+fn lower_eos_bgp_evpn_af(
+    tree: &Tree,
+    af_id: NodeId,
+    default_proc: &mut BgpProcess,
+    evpn_activated_pgs: &mut Vec<String>,
+    consumed: &mut ConsumedNodes,
+) {
+    let mut all_ok = true;
+    for af_cid in tree.arena[af_id].children.iter() {
+        let af_text = tree.arena[af_cid].text.trim();
+        let toks: Vec<&str> = af_text.split_whitespace().collect();
+        if let ["neighbor", peer_s, "activate"] = toks.as_slice() {
+            if let Ok(ip) = peer_s.parse::<IpAddr>() {
+                default_proc
+                    .neighbors
+                    .entry(ip)
+                    .or_insert_with(|| hier_config_ir::BgpNeighbor::new(ip))
+                    .activated = Some(true);
+                consumed.mark(af_cid);
+            } else {
+                default_proc
+                    .peer_groups
+                    .entry((*peer_s).to_string())
+                    .or_insert_with(|| BgpPeerGroup::new(*peer_s));
+                evpn_activated_pgs.push((*peer_s).to_string());
+                all_ok = false;
+            }
+        } else {
+            all_ok = false;
+        }
+    }
+    if all_ok {
+        consumed.mark(af_id);
+    }
 }
 
 #[allow(clippy::too_many_arguments)]

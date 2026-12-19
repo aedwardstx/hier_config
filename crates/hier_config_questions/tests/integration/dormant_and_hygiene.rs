@@ -363,3 +363,94 @@ fn programmatic_neutral_config_structure_hygiene_via_derived_structure_graph() {
         Some("ORPHAN_ACL")
     );
 }
+
+#[test]
+fn arista_eos_evpn_vxlan_ebgp_leaf_verifies_proven_and_converges_dataplane() {
+    let raw = "\
+hostname eos-evpn-leaf-01
+ip dhcp relay information option
+sflow interface egress enable default
+interface defaults
+ mtu 9214
+ ethernet
+  shutdown
+banner login
+Authorized users only.
+EOF
+vlan 10
+ name CORP_DATA
+vrf instance TENANT
+ip routing vrf TENANT
+ip prefix-list PL-UNDERLAY
+ seq 10 permit 198.51.100.0/24 le 32
+route-map RM-EVPN-IN permit 10
+ match ip address prefix-list PL-UNDERLAY
+interface Loopback0
+ ip address 198.51.100.1/32
+interface Loopback1
+ ip address 198.51.100.2/32
+interface Port-Channel1
+ bfd per-link
+ switchport mode trunk
+ switchport trunk allowed vlan 10
+interface Vlan10
+ vrf TENANT
+ ip address virtual 192.0.2.1/24
+interface Vxlan1
+ description LEAF01_VTEP
+ vxlan source-interface Loopback0
+ vxlan mlag source-interface Loopback1
+ vxlan virtual-router encapsulation mac-address mlag-system-id
+ vxlan udp-port 4789
+ vxlan vlan 10 vni 10010
+ vxlan vrf TENANT vni 50001
+ vxlan vrf TENANT multicast group 239.1.2.1
+router bgp 65101
+ router-id 198.51.100.1
+ update wait-install
+ neighbor EVPN-OVERLAY peer group
+ neighbor EVPN-OVERLAY remote-as 65100
+ neighbor EVPN-OVERLAY update-source Loopback0
+ neighbor EVPN-OVERLAY next-hop-unchanged
+ neighbor EVPN-OVERLAY bfd
+ neighbor EVPN-OVERLAY maximum-routes 0 warning-limit 12000
+ neighbor 198.51.100.254 peer group EVPN-OVERLAY
+ neighbor 203.0.113.2 remote-as 65200
+ neighbor 203.0.113.2 bfd
+ neighbor 203.0.113.2 route-map RM-EVPN-IN in
+ neighbor 203.0.113.2 maximum-routes 5 warning-limit 80 percent
+ address-family evpn
+  neighbor EVPN-OVERLAY activate
+ address-family ipv4
+  no neighbor EVPN-OVERLAY activate
+ vrf TENANT
+  rd 198.51.100.1:50001
+  route-target import evpn 65101:50001
+  route-target export evpn 65101:50001
+  evpn multicast
+  update wait-install
+  redistribute connected
+";
+    let pre = hier_config_codecs::preprocess_config_text(Platform::AristaEos, raw);
+    let tree = Tree::from_str(Platform::AristaEos, &pre).expect("parse EOS leaf");
+    let dev = hier_config_codecs::lower_tree_with_opts(&tree, LoweringOptions::full())
+        .expect("lower EOS leaf");
+    assert!(
+        dev.residual.is_empty(),
+        "expected zero residual on synthetic EOS leaf"
+    );
+
+    let snap = NetworkSnapshot::new().with_device("eos-evpn-leaf-01".to_string(), dev);
+    let ledger = UnknownsLedger::for_snapshot(&snap);
+    assert_eq!(ledger.verdict, EpistemicVerdict::Proven);
+    assert_eq!(ledger.benign_count, 0);
+    assert_eq!(ledger.affecting_count, 0);
+    assert_eq!(ledger.critical_count, 0);
+
+    let dp = hier_config_dataplane::Dataplane::from_snapshot(&snap);
+    assert!(
+        dp.vrf_rib("eos-evpn-leaf-01", "TENANT")
+            .is_some_and(|rib| !rib.is_empty()),
+        "expected converged TENANT VRF RIB on EOS EVPN leaf"
+    );
+}
