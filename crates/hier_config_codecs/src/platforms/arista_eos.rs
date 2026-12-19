@@ -949,10 +949,14 @@ fn lower_vrf_stanza(
             vrf.route_distinguisher = Some(rd.trim().to_string());
             consumed.mark(child_id);
         } else if let Some(rt) = text.strip_prefix("route-target import ") {
-            vrf.import_route_targets.insert(rt.trim().to_string());
+            let rt_s = rt.trim().to_string();
+            vrf.import_route_targets.insert(rt_s.clone());
+            vrf.leak_policy_mut().import_route_targets.insert(rt_s);
             consumed.mark(child_id);
         } else if let Some(rt) = text.strip_prefix("route-target export ") {
-            vrf.export_route_targets.insert(rt.trim().to_string());
+            let rt_s = rt.trim().to_string();
+            vrf.export_route_targets.insert(rt_s.clone());
+            vrf.leak_policy_mut().export_route_targets.insert(rt_s);
             consumed.mark(child_id);
         }
     }
