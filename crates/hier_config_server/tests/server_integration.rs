@@ -1593,8 +1593,15 @@ async fn perf_regression_350_device_multi_vlan_bgp_cohort_expand_and_warm_group_
         .lazy_stats(&principal, "cohort_350")
         .expect("lazy_stats");
     assert_eq!(
-        stats_after_cold.hydrated_devices, 350,
-        "only the 350 ar-* cohort members should be hydrated (dc-* untouched)"
+        stats_after_cold.hydrated_devices,
+        hier_config_server::MAX_HYDRATED_DEVICES_CACHE_ENTRIES,
+        "hydrated_lazy LRU cap (64) must bound full AST retention even on 350-device cohort"
+    );
+    let loaded_ds = registry.get("cohort_350").expect("cohort_350 loaded");
+    assert_eq!(
+        loaded_ds.cached_summary_count(),
+        350,
+        "only the 350 ar-* cohort members should be parsed/summarized (dc-* untouched)"
     );
     let cold_budget_ms: u128 = if cfg!(debug_assertions) {
         15_000
@@ -1637,8 +1644,13 @@ async fn perf_regression_350_device_multi_vlan_bgp_cohort_expand_and_warm_group_
         .lazy_stats(&principal, "cohort_350")
         .expect("lazy_stats");
     assert_eq!(
-        stats_after_warm.hydrated_devices, 350,
+        stats_after_warm.hydrated_devices, stats_after_cold.hydrated_devices,
         "warm Group By switches must not hydrate additional devices"
+    );
+    assert_eq!(
+        loaded_ds.cached_summary_count(),
+        350,
+        "warm Group By switches must not touch dc-* devices"
     );
 }
 
@@ -1724,6 +1736,241 @@ async fn graph_endpoint_supports_layout_mode_compact_and_sub_50ms_warm_300_devic
     assert_eq!(rad_resp.status(), StatusCode::OK);
     let rad_body = body_json(rad_resp).await;
     assert_eq!(rad_body["layout_mode"].as_str(), Some("radial_hub_spoke"));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn memory_budget_lru_caps_weak_dataplane_ring_stripping_and_diagnostics_endpoints() {
+    use hier_config_server::{
+        ApplicationService, MAX_DEVICE_MODEL_CACHE_ENTRIES, MAX_GRAPH_CACHE_ENTRIES,
+        MAX_HYDRATED_DEVICES_CACHE_ENTRIES, MAX_RELATIONSHIPS_CACHE_ENTRIES,
+        MAX_SCOPED_TOPOLOGY_CACHE_ENTRIES, Principal,
+    };
+    use hier_config_viz::{GraphOptions, Lens};
+
+    let dir = std::env::temp_dir().join(format!(
+        "hc_mem_budget_1500_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos())
+    ));
+    std::fs::create_dir_all(&dir).expect("mkdir temp dir");
+
+    // Create a 1,500-device synthetic repo with unmodeled residual lines to verify Ring 2/3 stripping.
+    for i in 0..1_500_usize {
+        let pod = i / 50;
+        let name = format!("ar-pod{pod:02}-leaf-{i:04}");
+        let oct2 = (i / 250) + 1;
+        let oct3 = (i % 250) + 1;
+        let cfg = format!(
+            "hostname {name}\n\
+             interface Loopback0\n\
+               ip address 10.250.{oct2}.{oct3} 255.255.255.255\n\
+             interface Ethernet1\n\
+               no switchport\n\
+               ip address 10.{pod}.{}.1 255.255.255.252\n\
+             router bgp 650{pod:02}\n\
+               bgp router-id 10.250.{oct2}.{oct3}\n\
+             vendor-proprietary-unmodeled-knob value-{i}\n",
+            (i % 50) + 1
+        );
+        std::fs::write(dir.join(format!("{name}.cfg")), cfg).expect("write cfg");
+    }
+
+    let ds =
+        hier_config_server::load_config_dir("fleet_1500", &dir, Some("fleet_1500".to_string()))
+            .expect("load 1500-device lazy repo");
+    assert_eq!(ds.device_count(), 1_500);
+
+    // 1. Verify Weak<Dataplane> releases immediately when callers drop their Arc<Dataplane>.
+    let small_dir = dir.join("_small_dp_check");
+    std::fs::create_dir_all(&small_dir).expect("mkdir small");
+    std::fs::write(
+        small_dir.join("r1.cfg"),
+        "hostname r1\ninterface Loopback0\n ip address 10.0.0.1 255.255.255.255\n",
+    )
+    .expect("write r1");
+    let small_ds =
+        hier_config_server::load_config_dir("small_dp", &small_dir, Some("small_dp".to_string()))
+            .expect("load small_dp");
+    assert!(!small_ds.has_live_dataplane());
+    {
+        let dp1 = small_ds.dataplane().expect("synthesize dataplane");
+        assert!(small_ds.has_live_dataplane());
+        let dp2 = small_ds.dataplane().expect("reuse live weak dataplane");
+        assert!(Arc::ptr_eq(&dp1, &dp2));
+        drop(dp2);
+        assert!(small_ds.has_live_dataplane());
+        drop(dp1);
+    }
+    assert!(
+        !small_ds.has_live_dataplane(),
+        "Weak<Dataplane> must release immediately once active callers drop Arc<Dataplane>"
+    );
+
+    // 2. Verify build_scoped_snapshot_for_topology strips Ring 2/3 & provenance while
+    //    preserving Ring 1 NeutralConfig and DeviceGraphSummary, and keeps hydrated_lazy <= 64.
+    let pod0_names: Vec<String> = (0..100_usize)
+        .map(|i| format!("ar-pod{:02}-leaf-{i:04}", i / 50))
+        .collect();
+    let topo_snap = ds
+        .build_scoped_snapshot_for_topology(&pod0_names)
+        .expect("build_scoped_snapshot_for_topology");
+    assert_eq!(topo_snap.devices().len(), 100);
+    for name in &pod0_names {
+        let dev = topo_snap.device(name).expect("device in topo snap");
+        assert!(
+            dev.vendor_ext.is_none(),
+            "topology snapshot must not clone Ring 2 VendorExtension"
+        );
+        assert!(
+            dev.residual.is_empty(),
+            "topology snapshot must not clone Ring 3 ResidualConfig AST"
+        );
+        assert!(
+            dev.provenance.is_none(),
+            "topology snapshot must not clone CLI provenance"
+        );
+        assert!(
+            !dev.neutral.interfaces.is_empty(),
+            "topology snapshot must preserve Ring 1 NeutralConfig interfaces"
+        );
+    }
+    assert_eq!(
+        ds.hydrated_device_cache_len(),
+        MAX_HYDRATED_DEVICES_CACHE_ENTRIES,
+        "hydrated_lazy must be strictly capped at 64 entries"
+    );
+    assert_eq!(
+        ds.cached_summary_count(),
+        100,
+        "lightweight DeviceGraphSummary must be retained for all 100 parsed devices"
+    );
+
+    // 3. Register dataset in SnapshotRegistry and hammer all heavy caches past their LRU caps.
+    let registry = Arc::new(SnapshotRegistry::new(None, None));
+    registry.insert(ds);
+    let svc = ApplicationService::new(Arc::clone(&registry));
+    let principal = Principal::local_default(false);
+
+    // 3a. Device model cache (> 16 unique devices -> strictly <= 16)
+    for i in 0..24_usize {
+        let dev_name = format!("ar-pod00-leaf-{i:04}");
+        let _ = svc
+            .get_device_model(&principal, "fleet_1500", &dev_name)
+            .expect("get_device_model");
+    }
+
+    // 3b. Relationships cache (> 16 unique scope queries -> strictly <= 16)
+    for i in 0..20_usize {
+        let q = format!("ar-pod00-leaf-{i:04}");
+        let _ = svc
+            .get_relationships_scoped(&principal, "fleet_1500", Some(&q))
+            .expect("get_relationships_scoped");
+    }
+
+    // 3c. Graph cache (> 12 unique keys) & scoped_topology_cache (> 4 unique scopes)
+    for pod in 0..8_usize {
+        for lens in [Lens::L3Routing, Lens::L1Interfaces] {
+            let opts = GraphOptions {
+                lens,
+                node_regex: Some(format!("^ar-pod{pod:02}-leaf-")),
+                ..GraphOptions::default()
+            };
+            let _ = svc
+                .get_graph(&principal, "fleet_1500", &opts)
+                .expect("get_graph pod slice");
+        }
+    }
+
+    let counts = registry.cache_counts();
+    assert!(
+        counts.hydrated_devices <= MAX_HYDRATED_DEVICES_CACHE_ENTRIES,
+        "hydrated_devices {} exceeded cap {}",
+        counts.hydrated_devices,
+        MAX_HYDRATED_DEVICES_CACHE_ENTRIES
+    );
+    assert_eq!(counts.device_model_cache, MAX_DEVICE_MODEL_CACHE_ENTRIES);
+    assert_eq!(counts.relationships_cache, MAX_RELATIONSHIPS_CACHE_ENTRIES);
+    assert_eq!(counts.graph_cache, MAX_GRAPH_CACHE_ENTRIES);
+    assert_eq!(
+        counts.scoped_topology_cache,
+        MAX_SCOPED_TOPOLOGY_CACHE_ENTRIES
+    );
+
+    // 4. Verify GET /api/v1/diagnostics/memory and POST /api/v1/diagnostics/trim-caches
+    //    (including under --read-only mode).
+    let state = Arc::new(AppState::new(
+        Arc::clone(&registry),
+        AuthConfig {
+            read_only: true,
+            ..AuthConfig::default()
+        },
+        false,
+    ));
+    let app = build_router(state);
+
+    let mem_resp = get_with_headers(&app, "/api/v1/diagnostics/memory", &[]).await;
+    assert_eq!(mem_resp.status(), StatusCode::OK);
+    let mem_body = body_json(mem_resp).await;
+    assert!(mem_body["pid"].as_u64().unwrap_or(0) > 0);
+    if let Some(rss) = mem_body["rss_bytes"].as_u64() {
+        assert!(rss > 0, "expected positive process RSS bytes when readable");
+        assert!(
+            mem_body["rss_mib"].as_f64().is_some_and(|v| v > 0.0),
+            "expected positive rss_mib when rss_bytes is present"
+        );
+    } else if cfg!(target_os = "linux") {
+        panic!("expected non-zero process RSS bytes via /proc/self on Linux");
+    }
+    assert_eq!(mem_body["caches"]["snapshots"].as_u64(), Some(1));
+    assert_eq!(
+        mem_body["caches"]["hydrated_devices"].as_u64(),
+        Some(MAX_HYDRATED_DEVICES_CACHE_ENTRIES as u64)
+    );
+    assert_eq!(
+        mem_body["caches"]["graph_cache"].as_u64(),
+        Some(MAX_GRAPH_CACHE_ENTRIES as u64)
+    );
+    assert_eq!(
+        mem_body["caches"]["scoped_topology_cache"].as_u64(),
+        Some(MAX_SCOPED_TOPOLOGY_CACHE_ENTRIES as u64)
+    );
+    assert_eq!(
+        mem_body["caches"]["device_model_cache"].as_u64(),
+        Some(MAX_DEVICE_MODEL_CACHE_ENTRIES as u64)
+    );
+    assert_eq!(
+        mem_body["caches"]["relationships_cache"].as_u64(),
+        Some(MAX_RELATIONSHIPS_CACHE_ENTRIES as u64)
+    );
+    assert_eq!(
+        mem_body["limits"]["hydrated_devices_per_dataset"].as_u64(),
+        Some(64)
+    );
+
+    let trim_req = Request::builder()
+        .method("POST")
+        .uri("/api/v1/diagnostics/trim-caches")
+        .body(Body::empty())
+        .expect("trim request");
+    let trim_resp = app.clone().oneshot(trim_req).await.expect("trim response");
+    assert_eq!(trim_resp.status(), StatusCode::OK);
+    let trim_body = body_json(trim_resp).await;
+    assert!(trim_body["dropped_entries"].as_u64().unwrap_or(0) >= 100);
+    assert_eq!(trim_body["after"]["snapshots"].as_u64(), Some(1));
+    assert_eq!(trim_body["after"]["hydrated_devices"].as_u64(), Some(0));
+    assert_eq!(trim_body["after"]["graph_cache"].as_u64(), Some(0));
+    assert_eq!(
+        trim_body["after"]["scoped_topology_cache"].as_u64(),
+        Some(0)
+    );
+    assert_eq!(trim_body["after"]["device_model_cache"].as_u64(), Some(0));
+    assert_eq!(trim_body["after"]["relationships_cache"].as_u64(), Some(0));
+    assert_eq!(trim_body["after"]["assertions_cache"].as_u64(), Some(0));
+    assert_eq!(trim_body["after"]["fleet_health_cache"].as_u64(), Some(0));
 
     let _ = std::fs::remove_dir_all(&dir);
 }

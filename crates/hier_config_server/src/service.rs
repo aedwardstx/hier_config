@@ -831,10 +831,22 @@ impl ApplicationService {
         {
             return Ok(cached);
         }
-        let _ = ds;
         let snap = build_snap()?;
         let topo = Arc::new(snap.synthesize());
-        let base_nodes = Arc::new(build_base_device_nodes(&snap));
+        let mut base_nodes_vec = build_base_device_nodes(&snap);
+        for node in &mut base_nodes_vec {
+            if node.platform.is_none() {
+                node.platform = ds
+                    .device_graph_summary(&node.id)
+                    .and_then(|s| s.platform.clone())
+                    .or_else(|| {
+                        ds.lazy_files
+                            .get(&node.id)
+                            .map(|e| format!("{:?}", e.platform))
+                    });
+            }
+        }
+        let base_nodes = Arc::new(base_nodes_vec);
         let entry = Arc::new((snap, topo, base_nodes));
         self.registry.put_cached_scoped_topology(
             snapshot_id.to_string(),

@@ -10,7 +10,7 @@ use std::io::Read;
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock, RwLock};
+use std::sync::{Arc, RwLock, Weak};
 use std::time::Instant;
 
 use hier_config_cloud::{
@@ -43,7 +43,13 @@ use crate::inventory::{
     DeviceInventory, InventoryBuildResponse, InventoryDeviceEntry, classify_device_for_inventory,
     platform_canonical_name,
 };
+use crate::registry::BoundedLru;
 use crate::sandbox::resolve_sandboxed_path;
+
+/// Hard per-dataset LRU upper bound on full hydrated `DeviceConfig` ASTs (Ring 1 + Ring 2 + Ring 3).
+/// Evicted devices re-parse on demand in ~5 ms while lightweight [`DeviceGraphSummary`] records
+/// remain cached for the entire fleet.
+pub const MAX_HYDRATED_DEVICES_CACHE_ENTRIES: usize = 64;
 
 /// Source category of a loaded or discoverable dataset.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
@@ -242,14 +248,15 @@ pub struct LoadedDataset {
     pub load_duration_ms: u64,
     /// Canonical source path on disk, if loaded from disk.
     pub source_path: Option<PathBuf>,
-    /// On-demand hydrated device cache for lazy file-backed devices.
-    hydrated_lazy: Arc<RwLock<BTreeMap<String, NeutralDeviceConfig>>>,
+    /// Bounded LRU on-demand hydrated device cache for lazy file-backed devices (`<= 64` entries).
+    hydrated_lazy: Arc<RwLock<BoundedLru<String, NeutralDeviceConfig>>>,
     /// Lightweight per-device topology summary cache populated alongside lazy hydration.
     device_graph_summaries: Arc<RwLock<BTreeMap<String, Arc<DeviceGraphSummary>>>>,
-    /// Lazily materialized full [`NetworkSnapshot`] cache for repeated queries.
-    snapshot_cache: Arc<OnceLock<Arc<NetworkSnapshot>>>,
-    /// Lazily converged [`Dataplane`] cache for repeated queries.
-    dataplane_cache: Arc<OnceLock<Arc<Dataplane>>>,
+    /// Lazily materialized full [`NetworkSnapshot`] cache for repeated queries (trimmable).
+    snapshot_cache: Arc<RwLock<Option<Arc<NetworkSnapshot>>>>,
+    /// Weak-reference [`Dataplane`] cache so multi-GB dataplanes are freed immediately
+    /// once active requests complete.
+    dataplane_cache: Arc<RwLock<Weak<Dataplane>>>,
 }
 
 impl LoadedDataset {
@@ -269,10 +276,12 @@ impl LoadedDataset {
             operational_facts: None,
             load_duration_ms: 0,
             source_path: None,
-            hydrated_lazy: Arc::new(RwLock::new(BTreeMap::new())),
+            hydrated_lazy: Arc::new(RwLock::new(BoundedLru::new(
+                MAX_HYDRATED_DEVICES_CACHE_ENTRIES,
+            ))),
             device_graph_summaries: Arc::new(RwLock::new(BTreeMap::new())),
-            snapshot_cache: Arc::new(OnceLock::new()),
-            dataplane_cache: Arc::new(OnceLock::new()),
+            snapshot_cache: Arc::new(RwLock::new(None)),
+            dataplane_cache: Arc::new(RwLock::new(Weak::new())),
         }
     }
 
@@ -296,8 +305,52 @@ impl LoadedDataset {
     #[must_use]
     pub fn is_large_lazy_fleet(&self) -> bool {
         !self.lazy_files.is_empty()
-            && self.snapshot_cache.get().is_none()
+            && !self.has_cached_snapshot()
             && self.device_count() > LARGE_FLEET_FOLD_THRESHOLD
+    }
+
+    /// Returns the number of full `DeviceConfig` ASTs currently retained in the bounded
+    /// `hydrated_lazy` LRU cache (`<= MAX_HYDRATED_DEVICES_CACHE_ENTRIES`).
+    #[must_use]
+    pub fn hydrated_device_cache_len(&self) -> usize {
+        self.hydrated_lazy.read().map_or(0, |g| g.len())
+    }
+
+    /// Returns `true` when a full materialized [`NetworkSnapshot`] is cached.
+    #[must_use]
+    pub fn has_cached_snapshot(&self) -> bool {
+        self.snapshot_cache.read().is_ok_and(|g| g.is_some())
+    }
+
+    /// Returns `true` when a [`Dataplane`] is currently live via the weak cache reference.
+    #[must_use]
+    pub fn has_live_dataplane(&self) -> bool {
+        self.dataplane_cache
+            .read()
+            .ok()
+            .and_then(|w| w.upgrade())
+            .is_some()
+    }
+
+    /// Drops all heavy derived caches on this dataset (`hydrated_lazy`, `snapshot_cache`,
+    /// `dataplane_cache`) while preserving lightweight `lazy_files` and `device_graph_summaries`.
+    pub fn trim_caches(&self) -> usize {
+        let mut dropped = 0usize;
+        if let Ok(mut g) = self.hydrated_lazy.write() {
+            dropped += g.clear();
+        }
+        if let Ok(mut g) = self.snapshot_cache.write()
+            && g.take().is_some()
+        {
+            dropped += 1;
+        }
+        if let Ok(mut g) = self.dataplane_cache.write() {
+            if g.upgrade().is_some() {
+                dropped += 1;
+            }
+            *g = Weak::new();
+        }
+        dropped
     }
 
     /// Expands exact names, comma-separated lists, and `*`/`?` globs against known device
@@ -424,7 +477,8 @@ impl LoadedDataset {
             .map(|tree| tree.dump_simple(false).join("\n"))
     }
 
-    /// Hydrates ONLY a single device on demand, caching the lowered [`NeutralDeviceConfig`].
+    /// Hydrates ONLY a single device on demand, caching the lowered [`NeutralDeviceConfig`]
+    /// in the bounded LRU `hydrated_lazy` cache (`<= 64` entries).
     ///
     /// # Errors
     ///
@@ -434,18 +488,28 @@ impl LoadedDataset {
         &self,
         device_name: &str,
     ) -> Result<NeutralDeviceConfig, ServerError> {
-        if let Some(snap) = self.snapshot_cache.get()
+        if let Ok(guard) = self.snapshot_cache.read()
+            && let Some(snap) = guard.as_ref()
             && let Some(dev) = snap.device(device_name)
         {
             return Ok(dev.clone());
         }
-        if let Ok(guard) = self.hydrated_lazy.read()
-            && let Some(dev) = guard.get(device_name)
+        if let Ok(mut guard) = self.hydrated_lazy.write()
+            && let Some(dev) = guard.get(&device_name.to_string())
         {
             return Ok(dev.clone());
         }
         if let Some(entry) = self.lazy_files.get(device_name) {
             let dev = hydrate_lazy_file_entry(device_name, entry, false)?;
+            if let Ok(mut sum_guard) = self.device_graph_summaries.write() {
+                sum_guard.insert(
+                    device_name.to_string(),
+                    Arc::new(DeviceGraphSummary::from_neutral(
+                        device_name.to_string(),
+                        &dev,
+                    )),
+                );
+            }
             if let Ok(mut guard) = self.hydrated_lazy.write() {
                 guard.insert(device_name.to_string(), dev.clone());
             }
@@ -645,10 +709,15 @@ impl LoadedDataset {
         let mut need_network = false;
 
         {
-            let guard = self.hydrated_lazy.read().ok();
+            let mut guard = self.hydrated_lazy.write().ok();
             for name in device_names {
-                if let Some(dev) = guard.as_ref().and_then(|g| g.get(name)) {
-                    snap = snap.with_device(name.clone(), dev.clone());
+                if let Some(dev) = guard.as_mut().and_then(|g| g.get(name)) {
+                    let entry_dev = if fast_topology {
+                        strip_for_topology_ref(dev)
+                    } else {
+                        dev.clone()
+                    };
+                    snap = snap.with_device(name.clone(), entry_dev);
                 } else if let Some(entry) = self.lazy_files.get(name) {
                     to_parse.push((name.clone(), entry.clone()));
                 } else {
@@ -659,11 +728,6 @@ impl LoadedDataset {
 
         if !to_parse.is_empty() {
             let parsed = hydrate_lazy_batch_parallel(&to_parse, fast_topology);
-            if let Ok(mut guard) = self.hydrated_lazy.write() {
-                for (name, dev) in &parsed {
-                    guard.insert(name.clone(), dev.clone());
-                }
-            }
             if let Ok(mut sum_guard) = self.device_graph_summaries.write() {
                 for (name, dev) in &parsed {
                     sum_guard.insert(
@@ -672,8 +736,23 @@ impl LoadedDataset {
                     );
                 }
             }
+            // Only clone the trailing `MAX_HYDRATED_DEVICES_CACHE_ENTRIES` into the bounded
+            // LRU cache so large cohort parses avoid wasted clones that would immediately evict.
+            let keep_start = parsed
+                .len()
+                .saturating_sub(MAX_HYDRATED_DEVICES_CACHE_ENTRIES);
+            if let Ok(mut guard) = self.hydrated_lazy.write() {
+                for (name, dev) in &parsed[keep_start..] {
+                    guard.insert(name.clone(), dev.clone());
+                }
+            }
             for (name, dev) in parsed {
-                snap = snap.with_device(name, dev);
+                let entry_dev = if fast_topology {
+                    strip_for_topology(dev)
+                } else {
+                    dev
+                };
+                snap = snap.with_device(name, entry_dev);
             }
         }
 
@@ -684,7 +763,12 @@ impl LoadedDataset {
                 .map_err(|err| ServerError::Internal(err.to_string()))?;
             for name in device_names {
                 if let Some(dev) = net_snap.device(name) {
-                    snap = snap.with_device(name.clone(), dev.clone());
+                    let entry_dev = if fast_topology {
+                        strip_for_topology_ref(dev)
+                    } else {
+                        dev.clone()
+                    };
+                    snap = snap.with_device(name.clone(), entry_dev);
                 }
             }
         }
@@ -708,7 +792,9 @@ impl LoadedDataset {
     ///
     /// Returns [`ServerError::Internal`] if hydrating the underlying [`Network`] fails.
     pub fn snapshot(&self) -> Result<Arc<NetworkSnapshot>, ServerError> {
-        if let Some(snap) = self.snapshot_cache.get() {
+        if let Ok(guard) = self.snapshot_cache.read()
+            && let Some(snap) = guard.as_ref()
+        {
             return Ok(Arc::clone(snap));
         }
         let mut snap = if self.lazy_files.is_empty() {
@@ -725,24 +811,43 @@ impl LoadedDataset {
             }
         }
         let arc = Arc::new(snap);
-        let _ = self.snapshot_cache.set(Arc::clone(&arc));
+        if let Ok(mut guard) = self.snapshot_cache.write() {
+            *guard = Some(Arc::clone(&arc));
+        }
         Ok(arc)
     }
 
-    /// Returns the cached converged [`Dataplane`], synthesizing once on first call.
+    /// Returns a converged [`Dataplane`], sharing an active instance via a weak reference
+    /// (`Weak<Dataplane>`) so multi-GB allocations are freed immediately once callers drop it.
     ///
     /// # Errors
     ///
     /// Returns [`ServerError::Internal`] if snapshot hydration fails.
     pub fn dataplane(&self) -> Result<Arc<Dataplane>, ServerError> {
-        if let Some(dp) = self.dataplane_cache.get() {
-            return Ok(Arc::clone(dp));
+        if let Ok(guard) = self.dataplane_cache.read()
+            && let Some(dp) = guard.upgrade()
+        {
+            return Ok(dp);
         }
         let snap = self.snapshot()?;
         let dp = Arc::new(Dataplane::from_snapshot(&snap));
-        let _ = self.dataplane_cache.set(Arc::clone(&dp));
+        if let Ok(mut guard) = self.dataplane_cache.write() {
+            *guard = Arc::downgrade(&dp);
+        }
         Ok(dp)
     }
+}
+
+/// Strips Ring 2 (`VendorExtension`), Ring 3 (`ResidualConfig` AST), and raw CLI provenance
+/// from an owned `NeutralDeviceConfig`, retaining only Ring 1 `NeutralConfig` topology fields.
+fn strip_for_topology(dev: NeutralDeviceConfig) -> NeutralDeviceConfig {
+    NeutralDeviceConfig::from_neutral(dev.neutral)
+}
+
+/// Clones ONLY Ring 1 `NeutralConfig` topology fields without deep-cloning Ring 2
+/// (`VendorExtension`), Ring 3 (`ResidualConfig` AST), or CLI provenance.
+fn strip_for_topology_ref(dev: &NeutralDeviceConfig) -> NeutralDeviceConfig {
+    NeutralDeviceConfig::from_neutral(dev.neutral.clone())
 }
 
 fn matches_cohort_id(cohort_id: &str, site: &str, role: &str, platform: Option<Platform>) -> bool {
