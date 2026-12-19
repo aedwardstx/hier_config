@@ -27,17 +27,9 @@ from hier_config.platforms.driver_base import HConfigDriverBase
 
 
 def _set_match_rule(lineage: dict[str, Any]) -> MatchRule | None:
-    if startswith := lineage.get("startswith"):
-        return MatchRule(startswith=startswith)
-    if endswith := lineage.get("endswith"):
-        return MatchRule(endswith=endswith)
-    if contains := lineage.get("contains"):
-        return MatchRule(contains=contains)
-    if equals := lineage.get("equals"):
-        return MatchRule(equals=equals)
-    if re_search := lineage.get("re_search"):
-        return MatchRule(re_search=re_search)
-
+    for field in ("startswith", "endswith", "contains", "equals", "re_search"):
+        if value := lineage.get(field):
+            return MatchRule(**{field: value})
     return None
 
 
@@ -131,19 +123,14 @@ def _process_custom_rules(options: dict[str, Any], driver: HConfigDriverBase) ->
             ),
         )
 
-    for rule in options.get("full_text_sub", ()):
-        driver.rules.full_text_sub.append(
-            FullTextSubRule(
-                search=rule.get("search", ""), replace=rule.get("replace", "")
-            )
-        )
-
-    for rule in options.get("per_line_sub", ()):
-        driver.rules.per_line_sub.append(
-            PerLineSubRule(
-                search=rule.get("search", ""), replace=rule.get("replace", "")
-            )
-        )
+    driver.rules.full_text_sub.extend(
+        FullTextSubRule(search=rule.get("search", ""), replace=rule.get("replace", ""))
+        for rule in options.get("full_text_sub", ())
+    )
+    driver.rules.per_line_sub.extend(
+        PerLineSubRule(search=rule.get("search", ""), replace=rule.get("replace", ""))
+        for rule in options.get("per_line_sub", ())
+    )
 
     for rule in options.get("negation_negate_with", ()):
         match_rules = _collect_match_rules(rule.get("lineage", []))

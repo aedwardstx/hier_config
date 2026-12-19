@@ -341,17 +341,12 @@ class RemediationReporter:  # ruff:ignore[too-many-public-methods]
             include_tags=include_tags,
             exclude_tags=exclude_tags,
         )
-
-        filtered_changes: list[HConfigChild] = []
-        for child in all_changes:
-            instance_count = len(child.instances)
-            if instance_count >= min_devices and (
-                max_devices is None or instance_count <= max_devices
-            ):
-                filtered_changes.append(child)
-
-        result: tuple[HConfigChild, ...] = tuple(filtered_changes)
-        return result
+        return tuple(
+            child
+            for child in all_changes
+            if len(child.instances) >= min_devices
+            and (max_devices is None or len(child.instances) <= max_devices)
+        )
 
     def get_top_changes(
         self,
@@ -437,25 +432,14 @@ class RemediationReporter:  # ruff:ignore[too-many-public-methods]
 
         """
         all_changes = self.get_all_changes()
-
-        # Get most common changes
-        changes_with_counts = [
-            (child.text, len(child.instances)) for child in all_changes
-        ]
-        changes_with_counts.sort(key=operator.itemgetter(1), reverse=True)
-        most_common = tuple(changes_with_counts[:10])
-
-        # Count changes by tag
-        tag_counter: Counter[str] = Counter()
-        for child in all_changes:
-            for tag in child.tags:
-                tag_counter[tag] += 1
-
+        most_common = tuple(
+            (child.text, count) for child, count in self.get_top_changes(10)
+        )
         return ReportSummary(
             total_devices=self.device_count,
             total_unique_changes=len(all_changes),
             most_common_changes=most_common,
-            changes_by_tag=dict(tag_counter),
+            changes_by_tag=self.get_tag_distribution(),
         )
 
     def summary_by_tags(
@@ -505,8 +489,10 @@ class RemediationReporter:  # ruff:ignore[too-many-public-methods]
                 "changes": [child.text for child in tagged_changes],
             }
 
-        final_result: dict[str, dict[str, Any]] = result
-        return final_result
+        return result
+
+    def _device_percentage(self, count: int) -> float:
+        return (count / self.device_count * 100) if self.device_count else 0.0
 
     def summary_text(self, *, top_n: int = 10) -> str:
         """Generate a human-readable text summary.
@@ -535,9 +521,7 @@ class RemediationReporter:  # ruff:ignore[too-many-public-methods]
         ]
 
         for i, (line, count) in enumerate(summary.most_common_changes[:top_n], 1):
-            percentage = (
-                (count / summary.total_devices * 100) if summary.total_devices else 0
-            )
+            percentage = self._device_percentage(count)
             lines.extend((f"{i}. {line}", f"   {count} devices ({percentage:.1f}%)"))
 
         if summary.changes_by_tag:
@@ -625,13 +609,9 @@ class RemediationReporter:  # ruff:ignore[too-many-public-methods]
             ```
 
         """
-        tag_counter: Counter[str] = Counter()
-
-        for child in self.get_all_changes():
-            for tag in child.tags:
-                tag_counter[tag] += 1
-
-        return dict(tag_counter)
+        return dict(
+            Counter(tag for child in self.get_all_changes() for tag in child.tags)
+        )
 
     def to_text(
         self,
@@ -764,9 +744,7 @@ class RemediationReporter:  # ruff:ignore[too-many-public-methods]
 
             for child in changes:
                 device_count = len(child.instances)
-                percentage = (
-                    (device_count / self.device_count * 100) if self.device_count else 0
-                )
+                percentage = self._device_percentage(device_count)
                 tags = ",".join(sorted(child.tags))
                 comments = " | ".join(sorted(child.comments))
                 device_ids = ",".join(str(instance.id) for instance in child.instances)
@@ -832,9 +810,7 @@ class RemediationReporter:  # ruff:ignore[too-many-public-methods]
 
         for i, child in enumerate(sorted_changes[:top_n], 1):
             device_count = len(child.instances)
-            percentage = (
-                (device_count / self.device_count * 100) if self.device_count else 0
-            )
+            percentage = self._device_percentage(device_count)
             lines.append(
                 f"| {i} | `{child.text}` | {device_count} | {percentage:.1f}% |"
             )
@@ -888,34 +864,17 @@ class RemediationReporter:  # ruff:ignore[too-many-public-methods]
         """
         output_path = Path(output_dir)
         output_path.mkdir(parents=True, exist_ok=True)
-
-        # Map format names to file extensions
-        ext_map = {"json": "json", "csv": "csv", "markdown": "md", "text": "txt"}
-
+        exporters = {
+            "json": ("json", self.to_json),
+            "csv": ("csv", self.to_csv),
+            "markdown": ("md", self.to_markdown),
+            "text": ("txt", self.to_text),
+        }
         for fmt in formats:
-            file_ext = ext_map.get(fmt, fmt)
-            file_path_str = str(output_path / f"remediation_report.{file_ext}")
-            if fmt == "json":
-                self.to_json(
-                    file_path_str,
-                    include_tags=include_tags,
-                    exclude_tags=exclude_tags,
-                )
-            elif fmt == "csv":
-                self.to_csv(
-                    file_path_str,
-                    include_tags=include_tags,
-                    exclude_tags=exclude_tags,
-                )
-            elif fmt == "markdown":
-                self.to_markdown(
-                    file_path_str,
-                    include_tags=include_tags,
-                    exclude_tags=exclude_tags,
-                )
-            elif fmt == "text":
-                self.to_text(
-                    file_path_str,
+            if entry := exporters.get(fmt):
+                file_ext, exporter = entry
+                exporter(
+                    str(output_path / f"remediation_report.{file_ext}"),
                     include_tags=include_tags,
                     exclude_tags=exclude_tags,
                 )

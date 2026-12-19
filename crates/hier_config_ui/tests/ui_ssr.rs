@@ -542,3 +542,130 @@ async fn ssr_large_1500_device_repo_every_tab_responds_sub_second_with_bounded_h
 
     let _ = std::fs::remove_dir_all(&repo_dir);
 }
+
+#[tokio::test]
+async fn ssr_renders_structured_values_without_raw_json_leaks() {
+    let app = make_ui_app(false, true);
+
+    // Explorer routing domain renders structured SSR markup (not a placeholder or raw JSON string)
+    let exp_html = get_ok(
+        &app,
+        "/?snapshot=scenario:bgp_session_mcdc&tab=explorer&device=wan-edge-1&domain=routing",
+    )
+    .await;
+    assert_contains_all(
+        &exp_html,
+        &[
+            "class=\"sv-root\"",
+            "Raw JSON: routing",
+            "renderStructuredValue",
+            "renderJsonOrTextDetails",
+        ],
+    );
+    assert_contains_none(
+        &exp_html,
+        &[
+            "typeof v === 'object' ? JSON.stringify(v) : v",
+            "typeof x === 'object' ? JSON.stringify(x) : x",
+        ],
+    );
+
+    // Assertions tab renders structured witness + collapsed Raw JSON toggle instead of bare <pre>
+    let assert_html = get_ok(&app, "/?snapshot=scenario:bgp_session_mcdc&tab=assertions").await;
+    assert_contains_all(&assert_html, &["class=\"sv-root\"", "Raw JSON: witness"]);
+
+    // Health tab preserves explicit Raw Symmetry JSON toggle and uses structured findings
+    let health_html = get_ok(&app, "/?snapshot=scenario:bgp_session_mcdc&tab=health").await;
+    assert_contains_all(&health_html, &["Raw Symmetry JSON"]);
+}
+
+#[tokio::test]
+async fn ssr_renders_clickable_policies_and_drilldown_modal_with_breadcrumbs() {
+    let app = make_ui_app(false, true);
+
+    let wb_html = get_ok(
+        &app,
+        "/?snapshot=scenario:bgp_session_mcdc&tab=workbench&question=bgp_session_compatibility",
+    )
+    .await;
+    assert_contains_all(
+        &wb_html,
+        &[
+            "data-testid=\"drilldown-modal\"",
+            "data-testid=\"drilldown-breadcrumbs\"",
+            "id=\"drill-back\"",
+            "collectInterfacePolicies",
+            "collectBgpNeighborPolicies",
+            "lookupPolicyDefinition",
+            "renderPolicyStatementsHtml",
+            "openDrillDown",
+            "bgp-nbr-table",
+            "Undefined reference",
+            "data-drill-kind=\"device\"",
+        ],
+    );
+}
+
+#[tokio::test]
+async fn ssr_topology_lens_pills_projection_form_and_clear_focus_route_cleanly() {
+    let app = make_ui_app(false, true);
+
+    // Every single one of the 6 semantic lenses returns 200 OK and preserves snapshot
+    for lens in [
+        "l1_interfaces",
+        "l2_stp",
+        "l3_routing",
+        "vrf_evpn_multicast",
+        "security_nat",
+        "epistemic_trust",
+    ] {
+        let html = get_ok(
+            &app,
+            &format!("/?snapshot=scenario:bgp_session_mcdc&tab=topology&lens={lens}&fold=true"),
+        )
+        .await;
+        assert_contains_all(
+            &html,
+            &[
+                "data-testid=\"topology-lens-bar\"",
+                "data-testid=\"topology-projection-form\"",
+                "class=\"lens-pill active\"",
+                &format!("data-lens-pill=\"{lens}\""),
+                "snapshot=scenario:bgp_session_mcdc",
+            ],
+        );
+    }
+
+    // Apply Projection with CoI focus shows Clear Focus and preserves CoI across lens pill links
+    let focused_html = get_ok(
+        &app,
+        "/?snapshot=scenario:bgp_session_mcdc&tab=topology&lens=l3_routing&fold=true&coi=wan-edge-1&coi_hops=2",
+    )
+    .await;
+    assert_contains_all(
+        &focused_html,
+        &[
+            "data-testid=\"clear-focus-btn\"",
+            "coi=wan-edge-1",
+            "coi_hops=2",
+            "lens=vrf_evpn_multicast",
+        ],
+    );
+
+    // Raw form submission with empty coi / coi_hops / fold must NOT 400 and must NOT show Clear Focus
+    let empty_proj_html = get_ok(
+        &app,
+        "/?snapshot=scenario:bgp_session_mcdc&tab=topology&lens=l3_routing&coi=&coi_hops=&fold=",
+    )
+    .await;
+    assert_contains_all(&empty_proj_html, &["data-testid=\"topology-lens-bar\""]);
+    assert_contains_none(&empty_proj_html, &["data-testid=\"clear-focus-btn\""]);
+
+    // Clear Focus route returns 200 OK with preserved snapshot & lens and cleared focus
+    let cleared_html = get_ok(
+        &app,
+        "/?snapshot=scenario:bgp_session_mcdc&tab=topology&lens=l3_routing&fold=true",
+    )
+    .await;
+    assert_contains_none(&cleared_html, &["data-testid=\"clear-focus-btn\""]);
+}
