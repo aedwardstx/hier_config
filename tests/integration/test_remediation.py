@@ -14,76 +14,56 @@ from hier_config import (
 from hier_config.models import Platform
 
 
-def test_remediation(platform_a: Platform) -> None:
-    running_config_hier = HConfig.from_text(platform_a)
-    interface = running_config_hier.add_child("interface Vlan2")
-    interface.add_child("ip address 192.168.1.1/24")
-    generated_config_hier = HConfig.from_text(platform_a)
-    generated_config_hier.add_child("interface Vlan3")
-    remediation_config_hier = running_config_hier.remediation(
-        generated_config_hier,
-    )
-    assert len(tuple(remediation_config_hier.all_children())) == 2
+def test_remediation_basics(platform_a: Platform) -> None:
+    running = HConfig.from_text(platform_a)
+    running.add_child("interface Vlan2").add_child("ip address 192.168.1.1/24")
+    generated = HConfig.from_text(platform_a)
+    generated.add_child("interface Vlan3")
+    assert len(tuple(running.remediation(generated).all_children())) == 2
 
-
-def test_remediation2(platform_a: Platform) -> None:
-    running_config_hier = HConfig.from_text(platform_a)
-    running_config_hier.add_child("do not add me")
-    generated_config_hier = HConfig.from_text(platform_a)
-    generated_config_hier.add_child("do not add me")
-    generated_config_hier.add_child("add me")
+    running2 = HConfig.from_text(platform_a)
+    running2.add_child("do not add me")
+    generated2 = HConfig.from_text(platform_a)
+    generated2.add_child("do not add me")
+    generated2.add_child("add me")
     delta = HConfig.from_text(platform_a)
-    running_config_hier.remediation(
-        generated_config_hier,
-        delta,
-    )
+    running2.remediation(generated2, delta)
     assert "do not add me" not in delta.children
     assert "add me" in delta.children
 
 
 def test_future_config(platform_a: Platform) -> None:
-    running_config = HConfig.from_text(platform_a)
-    running_config.add_children_deep(("a", "aa", "aaa", "aaaa"))
-    running_config.add_children_deep(("a", "ab", "aba", "abaa"))
-    config = HConfig.from_text(platform_a)
-    config.add_children_deep(("a", "ac"))
-    config.add_children_deep(("a", "no ab"))
-    config.add_children_deep(("a", "no az"))
+    running = HConfig.from_text(platform_a)
+    running.add_children_deep(("a", "aa", "aaa", "aaaa"))
+    running.add_children_deep(("a", "ab", "aba", "abaa"))
+    change = HConfig.from_text(platform_a)
+    for path in (("a", "ac"), ("a", "no ab"), ("a", "no az")):
+        change.add_children_deep(path)
 
-    future_config = running_config.future(config)
-    assert tuple(c.indented_text() for c in future_config.all_children()) == (
+    assert tuple(c.indented_text() for c in running.future(change).all_children()) == (
         "a",
-        "  ac",  # config lines are added first
+        "  ac",
         "  no az",
-        "  aa",  # self lines not in config are added last
+        "  aa",
         "    aaa",
         "      aaaa",
     )
 
 
 def test_future_preserves_bgp_neighbor_description() -> None:
-    """Validate Arista BGP neighbors keep untouched descriptions across future/rollback.
-
-    This regression asserts that applying a candidate config via ``future()`` retains
-    existing neighbor descriptions and the subsequent ``remediation`` rollback only
-    negates the new commands.
-    """
-    platform = Platform.ARISTA_EOS
-    running_raw = """router bgp 1
-  neighbor 2.2.2.2 description neighbor2
-  neighbor 2.2.2.2 remote-as 2
-  !
-"""
-    change_raw = """router bgp 1
-  neighbor 3.3.3.3 description neighbor3
-  neighbor 3.3.3.3 remote-as 3
-"""
-
-    running_config = HConfig.from_text(platform, running_raw)
-    change_config = HConfig.from_text(platform, change_raw)
-
-    future_config = running_config.future(change_config)
-    expected_future = (
+    """Arista BGP neighbors keep untouched descriptions across future/rollback."""
+    running = HConfig.from_text(
+        Platform.ARISTA_EOS,
+        "router bgp 1\n  neighbor 2.2.2.2 description neighbor2\n"
+        "  neighbor 2.2.2.2 remote-as 2\n  !\n",
+    )
+    change = HConfig.from_text(
+        Platform.ARISTA_EOS,
+        "router bgp 1\n  neighbor 3.3.3.3 description neighbor3\n"
+        "  neighbor 3.3.3.3 remote-as 3\n",
+    )
+    future = running.future(change)
+    assert future.to_lines(sectional_exiting=True) == (
         "router bgp 1",
         "  neighbor 3.3.3.3 description neighbor3",
         "  neighbor 3.3.3.3 remote-as 3",
@@ -91,738 +71,496 @@ def test_future_preserves_bgp_neighbor_description() -> None:
         "  neighbor 2.2.2.2 remote-as 2",
         "  exit",
     )
-    assert future_config.to_lines(sectional_exiting=True) == expected_future
-
-    rollback_config = future_config.remediation(running_config)
-    expected_rollback = (
+    assert future.remediation(running).to_lines(sectional_exiting=True) == (
         "router bgp 1",
         "  no neighbor 3.3.3.3 description neighbor3",
         "  no neighbor 3.3.3.3 remote-as 3",
         "  exit",
     )
-    assert rollback_config.to_lines(sectional_exiting=True) == expected_rollback
 
 
-def test_idempotent_commands() -> None:
-    platform = Platform.HP_PROCURVE
+@pytest.mark.parametrize(
+    ("platform", "old_line", "new_line"),
+    (
+        (Platform.HP_PROCURVE, "untagged vlan 1", "untagged vlan 2"),
+        (
+            Platform.CISCO_IOS,
+            "authentication host-mode multi-auth",
+            "authentication host-mode multi-domain",
+        ),
+    ),
+)
+def test_idempotent_commands(platform: Platform, old_line: str, new_line: str) -> None:
     config_a = HConfig.from_text(platform)
     config_b = HConfig.from_text(platform)
-    interface_name = "interface 1/1"
-    config_a.add_children_deep((interface_name, "untagged vlan 1"))
-    config_b.add_children_deep((interface_name, "untagged vlan 2"))
-    interface = config_a.remediation(config_b).get_child(equals=interface_name)
+    config_a.add_children_deep(("interface 1/1", old_line))
+    config_b.add_children_deep(("interface 1/1", new_line))
+    interface = config_a.remediation(config_b).get_child(equals="interface 1/1")
     assert interface is not None
-    assert interface.get_child(equals="untagged vlan 2")
-    assert len(interface.children) == 1
-
-
-def test_idempotent_commands2() -> None:
-    platform = Platform.CISCO_IOS
-    config_a = HConfig.from_text(platform)
-    config_b = HConfig.from_text(platform)
-    interface_name = "interface 1/1"
-    config_a.add_children_deep((interface_name, "authentication host-mode multi-auth"))
-    config_b.add_children_deep(
-        (interface_name, "authentication host-mode multi-domain"),
-    )
-    interface = config_a.remediation(config_b).get_child(equals=interface_name)
-    assert interface is not None
-    assert interface.get_child(equals="authentication host-mode multi-domain")
+    assert interface.get_child(equals=new_line)
     assert len(interface.children) == 1
 
 
 def test_future_config_no_command_in_source() -> None:
     platform = Platform.HP_PROCURVE
-    running_config = HConfig.from_text(platform)
-    generated_config = HConfig.from_text(platform)
-    generated_config.add_child("no service dhcp")
+    running = HConfig.from_text(platform)
+    generated = HConfig.from_text(platform)
+    generated.add_child("no service dhcp")
 
-    remediation_config = running_config.remediation(generated_config)
-    future_config = running_config.future(remediation_config)
-    assert len(future_config.children) == 1
-    assert future_config.get_child(equals="no service dhcp")
-    assert not tuple(future_config.unified_diff(generated_config))
-    rollback_config = future_config.remediation(running_config)
-    assert len(rollback_config.children) == 1
-    assert rollback_config.get_child(equals="service dhcp")
-    calculated_running_config = future_config.future(rollback_config)
-    assert not calculated_running_config.children
-    assert not tuple(calculated_running_config.unified_diff(running_config))
+    remediation = running.remediation(generated)
+    future = running.future(remediation)
+    assert len(future.children) == 1
+    assert future.get_child(equals="no service dhcp")
+    assert not tuple(future.unified_diff(generated))
+
+    rollback = future.remediation(running)
+    assert len(rollback.children) == 1
+    assert rollback.get_child(equals="service dhcp")
+    restored = future.future(rollback)
+    assert not restored.children
+    assert not tuple(restored.unified_diff(running))
 
 
-def test_sectional_overwrite() -> None:
+@pytest.mark.parametrize(
+    ("running_raw", "generated_raw", "expected_raw"),
+    (
+        (
+            "template test\n  a\n  b",
+            "template test\n  a",
+            "no template test\ntemplate test\n  a",
+        ),
+        (
+            "as-path-set test\n  a\n  b",
+            "as-path-set test\n  a",
+            "as-path-set test\n  a",
+        ),
+        (
+            "route-policy test\n  duplicate\n  not_duplicate1\n  duplicate\n  not_duplicate2",
+            "route-policy test\n  duplicate\n  not_duplicate1",
+            "route-policy test\n  duplicate\n  not_duplicate1",
+        ),
+    ),
+)
+def test_sectional_overwrite_rules(
+    running_raw: str, generated_raw: str, expected_raw: str
+) -> None:
     platform = Platform.CISCO_XR
-    # There is a sectional_overwrite rules in the CISCO_XR driver for "template".
-    running_config = HConfig.from_lines(platform, "template test\n  a\n  b")
-    generated_config = HConfig.from_lines(platform, "template test\n  a")
-    expected_remediation_config = HConfig.from_lines(
-        platform, "no template test\ntemplate test\n  a"
+    workflow = WorkflowRemediation(
+        HConfig.from_lines(platform, running_raw),
+        HConfig.from_lines(platform, generated_raw),
     )
-    workflow_remediation = WorkflowRemediation(running_config, generated_config)
-    remediation_config = workflow_remediation.remediation_config
-    assert remediation_config == expected_remediation_config
+    assert workflow.remediation_config == HConfig.from_lines(platform, expected_raw)
 
 
-def test_sectional_overwrite_no_negate() -> None:
+@pytest.mark.parametrize(
+    ("running_raw", "generated_raw", "expected_raw", "negate"),
+    (
+        (
+            "route-policy test\n  duplicate\n  not_duplicate\n  duplicate",
+            "route-policy test\n  duplicate\n  not_duplicate",
+            "no route-policy test\nroute-policy test\n  duplicate\n  not_duplicate",
+            True,
+        ),
+        (
+            "route-policy test\n  duplicate\n  not-duplicate\n  duplicate\n  duplicate",
+            "route-policy test\n  duplicate\n  not-duplicate\n  duplicate",
+            "route-policy test\n  duplicate\n  not-duplicate\n  duplicate",
+            False,
+        ),
+    ),
+)
+def test_overwrite_with(
+    running_raw: str, generated_raw: str, expected_raw: str, *, negate: bool
+) -> None:
     platform = Platform.CISCO_XR
-    running_config = HConfig.from_lines(platform, "as-path-set test\n  a\n  b")
-    generated_config = HConfig.from_lines(platform, "as-path-set test\n  a")
-    expected_remediation_config = HConfig.from_lines(platform, "as-path-set test\n  a")
-    workflow_remediation = WorkflowRemediation(running_config, generated_config)
-    remediation_config = workflow_remediation.remediation_config
-    assert remediation_config == expected_remediation_config
-
-
-def test_sectional_overwrite_no_negate2() -> None:
-    platform = Platform.CISCO_XR
-    running_config = HConfig.from_lines(
-        platform,
-        "route-policy test\n  duplicate\n  not_duplicate1\n  duplicate\n  not_duplicate2",
+    running = HConfig.from_lines(platform, running_raw)
+    generated = HConfig.from_lines(platform, generated_raw)
+    delta = HConfig.from_text(platform)
+    running.children["route-policy test"].overwrite_with(
+        generated.children["route-policy test"], delta, negate=negate
     )
-    generated_config = HConfig.from_lines(
-        platform, "route-policy test\n  duplicate\n  not_duplicate1"
-    )
-    expected_remediation_config = HConfig.from_lines(
-        platform, "route-policy test\n  duplicate\n  not_duplicate1"
-    )
-    workflow_remediation = WorkflowRemediation(running_config, generated_config)
-    remediation_config = workflow_remediation.remediation_config
-    assert remediation_config == expected_remediation_config
-
-
-def test_overwrite_with_negate() -> None:
-    platform = Platform.CISCO_XR
-    running_config = HConfig.from_lines(
-        platform, "route-policy test\n  duplicate\n  not_duplicate\n  duplicate"
-    )
-    generated_config = HConfig.from_lines(
-        platform, "route-policy test\n  duplicate\n  not_duplicate"
-    )
-    expected_config = HConfig.from_lines(
-        platform,
-        "no route-policy test\nroute-policy test\n  duplicate\n  not_duplicate",
-    )
-    delta_config = HConfig.from_text(platform)
-    running_config.children["route-policy test"].overwrite_with(
-        generated_config.children["route-policy test"], delta_config
-    )
-    assert delta_config == expected_config
-
-
-def test_overwrite_with_no_negate() -> None:
-    platform = Platform.CISCO_XR
-    running_config = HConfig.from_lines(
-        platform,
-        "route-policy test\n  duplicate\n  not-duplicate\n  duplicate\n  duplicate",
-    )
-    generated_config = HConfig.from_lines(
-        platform, "route-policy test\n  duplicate\n  not-duplicate\n  duplicate"
-    )
-    expected_config = HConfig.from_lines(
-        platform,
-        "route-policy test\n  duplicate\n  not-duplicate\n  duplicate",
-    )
-    delta_config = HConfig.from_text(platform)
-    running_config.children["route-policy test"].overwrite_with(
-        generated_config.children["route-policy test"], delta_config, negate=False
-    )
-    assert delta_config == expected_config
+    assert delta == HConfig.from_lines(platform, expected_raw)
 
 
 def test_remediation_parent_identity() -> None:
-    interface_vlan2 = "interface Vlan2"
-    platform = Platform.CISCO_IOS
-    running_config_hier = HConfig.from_text(platform)
-    running_config_hier.add_children_deep(
-        (interface_vlan2, "ip address 192.168.1.1/24")
+    running = HConfig.from_text(Platform.CISCO_IOS)
+    running.add_children_deep(("interface Vlan2", "ip address 192.168.1.1/24"))
+    generated = HConfig.from_text(Platform.CISCO_IOS)
+    generated.add_child("interface Vlan2")
+    rem = running.remediation(generated)
+    iface = rem.get_child(equals="interface Vlan2")
+    assert iface
+    assert id(iface.parent) == id(rem)
+    assert id(iface.root) == id(rem)
+
+
+def test_difference_variants(platform_a: Platform) -> None:
+    rc = "a\n a1\n a2\n a3\nb"
+    step = "a\n a1\n a2\n a3\n a4\n a5\nb\nc\nd\n d1"
+    for plat in (platform_a, Platform.CISCO_IOS):
+        diff = HConfig.from_text(get_hconfig_driver(plat), step).difference(
+            HConfig.from_text(get_hconfig_driver(plat), rc)
+        )
+        assert len(tuple(c.indented_text() for c in diff.all_children_sorted())) == 6
+        if plat == platform_a:
+            assert "c" in diff.children
+            assert "d" in diff.children
+            diff_a = diff.get_child(equals="a")
+            assert isinstance(diff_a, HConfigChild)
+            assert "a4" in diff_a.children
+            assert "a5" in diff_a.children
+            diff_d = diff.get_child(equals="d")
+            assert isinstance(diff_d, HConfigChild)
+            assert "d1" in diff_d.children
+
+    acl_rc = HConfig.from_text(
+        Platform.CISCO_IOS, "ip access-list extended test\n 10 a\n 20 b"
     )
-    generated_config_hier = HConfig.from_text(platform)
-    generated_config_hier.add_child(interface_vlan2)
-    remediation_config_hier = running_config_hier.remediation(
-        generated_config_hier,
+    acl_step = HConfig.from_text(
+        Platform.CISCO_IOS, "ip access-list extended test\n 10 a\n 20 b\n 30 c"
     )
-    remediation_config_interface = remediation_config_hier.get_child(
-        equals=interface_vlan2
+    assert tuple(
+        c.indented_text() for c in acl_step.difference(acl_rc).all_children_sorted()
+    ) == ("ip access-list extended test", "  30 c")
+
+    acl_only = HConfig.from_text(
+        Platform.CISCO_IOS, "ip access-list extended test\n 10 permit ip any any"
     )
-    assert remediation_config_interface
-    assert id(remediation_config_interface.parent) == id(remediation_config_hier)
-    assert id(remediation_config_interface.root) == id(remediation_config_hier)
-
-
-def test_difference1(platform_a: Platform) -> None:
-    rc = ("a", " a1", " a2", " a3", "b")
-    step = ("a", " a1", " a2", " a3", " a4", " a5", "b", "c", "d", " d1")
-    rc_hier = HConfig.from_text(get_hconfig_driver(platform_a), "\n".join(rc))
-
-    difference = HConfig.from_text(
-        get_hconfig_driver(platform_a), "\n".join(step)
-    ).difference(rc_hier)
-    difference_children = tuple(
-        c.indented_text() for c in difference.all_children_sorted()
+    assert (
+        acl_only.difference(HConfig.from_text(Platform.CISCO_IOS)).get_child(
+            equals="ip access-list extended test"
+        )
+        is not None
     )
 
-    assert len(difference_children) == 6
-    assert "c" in difference.children
-    assert "d" in difference.children
-    difference_a = difference.get_child(equals="a")
-    assert isinstance(difference_a, HConfigChild)
-    assert "a4" in difference_a.children
-    assert "a5" in difference_a.children
-    difference_d = difference.get_child(equals="d")
-    assert isinstance(difference_d, HConfigChild)
-    assert "d1" in difference_d.children
-
-
-def test_difference2() -> None:
-    platform = Platform.CISCO_IOS
-    rc = ("a", " a1", " a2", " a3", "b")
-    step = ("a", " a1", " a2", " a3", " a4", " a5", "b", "c", "d", " d1")
-    rc_hier = HConfig.from_text(get_hconfig_driver(platform), "\n".join(rc))
-    step_hier = HConfig.from_text(get_hconfig_driver(platform), "\n".join(step))
-
-    difference_children = tuple(
-        c.indented_text() for c in step_hier.difference(rc_hier).all_children_sorted()
+    running = HConfig.from_text(
+        Platform.CISCO_IOS,
+        "interface GigabitEthernet0/0\nlogging console\n"
+        "default interface GigabitEthernet0/1",
     )
-    assert len(difference_children) == 6
+    target = HConfig.from_text(Platform.CISCO_IOS, "interface GigabitEthernet0/0")
+    diff2 = running.difference(target)
+    assert diff2.get_child(equals="logging console") is not None
+    assert diff2.get_child(startswith="default") is None
 
 
-def test_difference3() -> None:
-    platform = Platform.CISCO_IOS
-    rc = ("ip access-list extended test", " 10 a", " 20 b")
-    step = ("ip access-list extended test", " 10 a", " 20 b", " 30 c")
-    rc_hier = HConfig.from_text(get_hconfig_driver(platform), "\n".join(rc))
-    step_hier = HConfig.from_text(get_hconfig_driver(platform), "\n".join(step))
-
-    difference_children = tuple(
-        c.indented_text() for c in step_hier.difference(rc_hier).all_children_sorted()
+@pytest.mark.parametrize(
+    ("platform", "running_text", "change_text", "present", "absent"),
+    (
+        (
+            Platform.CISCO_IOS,
+            "interface GigabitEthernet0/0",
+            "no interface GigabitEthernet0/0",
+            (),
+            ("interface GigabitEthernet0/0",),
+        ),
+        (
+            Platform.CISCO_IOS,
+            "no logging console",
+            "logging console",
+            ("logging console",),
+            ("no logging console",),
+        ),
+        (
+            Platform.CISCO_IOS,
+            "no ip routing",
+            "ip routing",
+            (),
+            ("ip routing", "no ip routing"),
+        ),
+        (
+            Platform.CISCO_IOS,
+            "hostname router1\ninterface GigabitEthernet0/0",
+            "hostname router2",
+            ("hostname router2", "interface GigabitEthernet0/0"),
+            (),
+        ),
+    ),
+)
+def test_future_negation_and_preservation(
+    platform: Platform,
+    running_text: str,
+    change_text: str,
+    present: tuple[str, ...],
+    absent: tuple[str, ...],
+) -> None:
+    future = HConfig.from_text(platform, running_text).future(
+        HConfig.from_text(platform, change_text)
     )
-    assert difference_children == ("ip access-list extended test", "  30 c")
-
-
-def test_difference_with_acl_none_target() -> None:
-    """Test _difference with ACL when target_acl_children is None."""
-    platform = Platform.CISCO_IOS
-    running_config = HConfig.from_text(platform)
-
-    acl = running_config.add_child("ip access-list extended test")
-    acl.add_child("10 permit ip any any")
-    target_config = HConfig.from_text(platform)
-    difference = running_config.difference(target_config)
-
-    assert difference.get_child(equals="ip access-list extended test") is not None
-
-
-def test_difference_with_negation() -> None:
-    """Test _difference with negation prefix."""
-    platform = Platform.CISCO_IOS
-    running_config = HConfig.from_text(platform)
-    running_config.add_child("interface GigabitEthernet0/0")
-    running_config.add_child("logging console")
-    generated_config = HConfig.from_text(platform)
-    generated_config.add_child("interface GigabitEthernet0/0")
-    difference = running_config.difference(generated_config)
-
-    assert difference.get_child(equals="logging console") is not None
-
-
-def test_difference_with_default_prefix() -> None:
-    """Test _difference skips lines with 'default' prefix."""
-    platform = Platform.CISCO_IOS
-    running_config = HConfig.from_text(platform)
-    running_config.add_child("interface GigabitEthernet0/0")
-    running_config.add_child("default interface GigabitEthernet0/1")
-    generated_config = HConfig.from_text(platform)
-    generated_config.add_child("interface GigabitEthernet0/0")
-    difference = running_config.difference(generated_config)
-
-    assert difference.get_child(startswith="default") is None
-
-
-def test_future_with_negated_command_in_config() -> None:
-    """Test _future with negated command."""
-    platform = Platform.CISCO_IOS
-    running_config = HConfig.from_text(platform)
-    running_config.add_child("interface GigabitEthernet0/0")
-    remediation_config = HConfig.from_text(platform)
-    remediation_config.add_child("no interface GigabitEthernet0/0")
-    future_config = running_config.future(remediation_config)
-
-    assert future_config.get_child(equals="interface GigabitEthernet0/0") is None
-
-
-def test_future_with_negation_prefix_match() -> None:
-    """Test _future when negated form exists."""
-    platform = Platform.CISCO_IOS
-    running_config = HConfig.from_text(platform)
-    running_config.add_child("no logging console")
-    remediation_config = HConfig.from_text(platform)
-    remediation_config.add_child("logging console")
-    future_config = running_config.future(remediation_config)
-
-    assert future_config.get_child(equals="logging console") is not None
-    assert future_config.get_child(equals="no logging console") is None
-
-
-def test_future_with_negation_prefix() -> None:
-    """Test _future with negation prefix in self."""
-    platform = Platform.CISCO_IOS
-    running_config = HConfig.from_text(platform)
-    running_config.add_child("no ip routing")
-    remediation_config = HConfig.from_text(platform)
-    remediation_config.add_child("ip routing")
-    future_config = running_config.future(remediation_config)
-
-    assert future_config.get_child(equals="ip routing") is None
-    assert future_config.get_child(equals="no ip routing") is None
-
-
-def test_future_self_child_not_in_negated_or_recursed() -> None:
-    """Test _future when self_child is not in negated_or_recursed."""
-    platform = Platform.CISCO_IOS
-    running_config = HConfig.from_text(platform)
-    running_config.add_child("hostname router1")
-    running_config.add_child("interface GigabitEthernet0/0")
-    remediation_config = HConfig.from_text(platform)
-    remediation_config.add_child("hostname router2")
-    future_config = running_config.future(remediation_config)
-
-    assert future_config.get_child(equals="hostname router2") is not None
-    assert future_config.get_child(equals="interface GigabitEthernet0/0") is not None
+    for line in present:
+        assert future.get_child(equals=line) is not None
+    for line in absent:
+        assert future.get_child(equals=line) is None
 
 
 def test_future_with_idempotent_command() -> None:
-    """Test _future with idempotent command."""
-    platform = Platform.HP_PROCURVE
-    running_config = HConfig.from_text(platform)
-    interface = running_config.add_child("interface 1/1")
-    interface.add_child("untagged vlan 1")
-    remediation_config = HConfig.from_text(platform)
-    remediation_interface = remediation_config.add_child("interface 1/1")
-    remediation_interface.add_child("untagged vlan 2")
-    future_config = running_config.future(remediation_config)
-    future_interface = future_config.get_child(equals="interface 1/1")
-
-    assert future_interface is not None
-    assert future_interface.get_child(equals="untagged vlan 2") is not None
+    running = HConfig.from_text(
+        Platform.HP_PROCURVE, "interface 1/1\n  untagged vlan 1"
+    )
+    change = HConfig.from_text(Platform.HP_PROCURVE, "interface 1/1\n  untagged vlan 2")
+    future_if = running.future(change).get_child(equals="interface 1/1")
+    assert future_if is not None
+    assert future_if.get_child(equals="untagged vlan 2") is not None
 
 
-def test_sectional_exit_text_parent_level_cisco_xr() -> None:
-    """Test sectional_exit_text_parent_level returns True for Cisco XR configs with parent-level exit text."""
-    platform = Platform.CISCO_XR
+@pytest.mark.parametrize(
+    ("platform", "lines", "expected"),
+    (
+        (
+            Platform.CISCO_XR,
+            (
+                "route-policy TEST",
+                "prefix-set TEST",
+                "policy-map TEST",
+                "class-map TEST",
+                "community-set TEST",
+                "extcommunity-set TEST",
+                "template TEST",
+            ),
+            True,
+        ),
+        (
+            Platform.CISCO_XR,
+            ("interface GigabitEthernet0/0/0/0", "router bgp 65000"),
+            False,
+        ),
+        (
+            Platform.CISCO_IOS,
+            (
+                "interface GigabitEthernet0/0",
+                "router ospf 1",
+                "line vty 0 4",
+                "hostname TEST",
+                "ntp server 10.0.0.1",
+            ),
+            False,
+        ),
+        (Platform.GENERIC, ("section test",), False),
+    ),
+)
+def test_sectional_exit_text_parent_level(
+    platform: Platform, lines: tuple[str, ...], *, expected: bool
+) -> None:
     config = HConfig.from_text(platform)
-
-    # Test route-policy which has exit_text_parent_level=True
-    route_policy = config.add_child("route-policy TEST")
-    assert route_policy.sectional_exit_text_parent_level is True
-
-    # Test prefix-set which has exit_text_parent_level=True
-    prefix_set = config.add_child("prefix-set TEST")
-    assert prefix_set.sectional_exit_text_parent_level is True
-
-    # Test policy-map which has exit_text_parent_level=True
-    policy_map = config.add_child("policy-map TEST")
-    assert policy_map.sectional_exit_text_parent_level is True
-
-    # Test class-map which has exit_text_parent_level=True
-    class_map = config.add_child("class-map TEST")
-    assert class_map.sectional_exit_text_parent_level is True
-
-    # Test community-set which has exit_text_parent_level=True
-    community_set = config.add_child("community-set TEST")
-    assert community_set.sectional_exit_text_parent_level is True
-
-    # Test extcommunity-set which has exit_text_parent_level=True
-    extcommunity_set = config.add_child("extcommunity-set TEST")
-    assert extcommunity_set.sectional_exit_text_parent_level is True
-
-    # Test template which has exit_text_parent_level=True
-    template = config.add_child("template TEST")
-    assert template.sectional_exit_text_parent_level is True
+    for line in lines:
+        assert config.add_child(line).sectional_exit_text_parent_level is expected
 
 
-def test_sectional_exit_text_parent_level_cisco_xr_false() -> None:
-    """Test sectional_exit_text_parent_level returns False for Cisco XR configs without parent-level exit text."""
-    platform = Platform.CISCO_XR
-    config = HConfig.from_text(platform)
+def test_sectional_exit_text_parent_level_nested_and_indentation() -> None:
+    config = HConfig.from_text(Platform.CISCO_XR)
+    rp = config.add_child("route-policy TEST")
+    nested = rp.add_child("if destination in (192.0.2.0/24) then")
+    assert rp.sectional_exit_text_parent_level is True
+    assert nested.sectional_exit_text_parent_level is False
 
-    # Test interface which has exit_text_parent_level=False (default)
-    interface = config.add_child("interface GigabitEthernet0/0/0/0")
-    assert interface.sectional_exit_text_parent_level is False
-
-    # Test router bgp which has exit_text_parent_level=False (default)
-    router_bgp = config.add_child("router bgp 65000")
-    assert router_bgp.sectional_exit_text_parent_level is False
-
-
-def test_sectional_exit_text_parent_level_cisco_ios() -> None:
-    """Test sectional_exit_text_parent_level returns False for standard Cisco IOS configs."""
-    platform = Platform.CISCO_IOS
-    config = HConfig.from_text(platform)
-
-    # Cisco IOS interfaces don't have exit_text_parent_level=True
-    interface = config.add_child("interface GigabitEthernet0/0")
-    assert interface.sectional_exit_text_parent_level is False
-
-    # Cisco IOS router configurations don't have exit_text_parent_level=True
-    router = config.add_child("router ospf 1")
-    assert router.sectional_exit_text_parent_level is False
-
-    # Standard configuration sections
-    line = config.add_child("line vty 0 4")
-    assert line.sectional_exit_text_parent_level is False
-
-
-def test_sectional_exit_text_parent_level_no_match() -> None:
-    """Test sectional_exit_text_parent_level returns False when no rules match."""
-    platform = Platform.CISCO_IOS
-    config = HConfig.from_text(platform)
-
-    # A child that doesn't match any sectional_exiting rules
-    hostname = config.add_child("hostname TEST")
-    assert hostname.sectional_exit_text_parent_level is False
-
-    # A simple config line without children
-    ntp = config.add_child("ntp server 10.0.0.1")
-    assert ntp.sectional_exit_text_parent_level is False
-
-
-def test_sectional_exit_text_parent_level_with_nested_children() -> None:
-    """Test sectional_exit_text_parent_level with nested child configurations."""
-    platform = Platform.CISCO_XR
-    config = HConfig.from_text(platform)
-
-    # Create a route-policy with nested children
-    route_policy = config.add_child("route-policy TEST")
-    if_statement = route_policy.add_child("if destination in (192.0.2.0/24) then")
-
-    # Parent (route-policy) should have exit_text_parent_level=True
-    assert route_policy.sectional_exit_text_parent_level is True
-
-    # Nested child should not match the sectional_exiting rule for route-policy
-    assert if_statement.sectional_exit_text_parent_level is False
-
-
-def test_sectional_exit_text_parent_level_indentation_in_lines() -> None:
-    """Test that sectional_exit_text_parent_level affects indentation in lines output."""
-    platform = Platform.CISCO_XR
-    config = HConfig.from_text(platform)
-
-    # Create a route-policy with children - exit text should be at parent level (depth - 1)
-    route_policy = config.add_child("route-policy TEST")
-    route_policy.add_child("set local-preference 200")
-    route_policy.add_child("pass")
-
-    # Get lines with sectional_exiting=True
-    lines = list(config.lines(sectional_exiting=True))
-
-    # The last line should be "end-policy" at depth 0 (parent level)
-    # route-policy is at depth 1, so exit text at depth 0 means no indentation
+    rp2 = HConfig.from_text(Platform.CISCO_XR)
+    sec = rp2.add_child("route-policy TEST")
+    sec.add_child("set local-preference 200")
+    sec.add_child("pass")
+    lines = list(rp2.lines(sectional_exiting=True))
     assert lines[-1] == "end-policy"
     assert not lines[-1].startswith(" ")
 
 
-def test_sectional_exit_text_parent_level_generic_platform() -> None:
-    """Test sectional_exit_text_parent_level with generic platform."""
-    platform = Platform.GENERIC
-    config = HConfig.from_text(platform)
-
-    # Generic platform has no specific sectional_exiting rules with parent_level=True
-    section = config.add_child("section test")
-    assert section.sectional_exit_text_parent_level is False
-
-
 def test_remediation_does_not_mutate_inputs() -> None:
     """remediation() must not modify the running or generated configs (#224)."""
-    running_text = (
-        "hostname old\ninterface GigabitEthernet0/0\n description keep\n shutdown\n"
+    running = HConfig.from_text(
+        Platform.CISCO_IOS,
+        "hostname old\ninterface GigabitEthernet0/0\n description keep\n shutdown\n",
     )
-    generated_text = (
-        "hostname new\n"
-        "interface GigabitEthernet0/0\n"
-        " description keep\n"
-        " ip address 10.0.0.1 255.255.255.0\n"
+    generated = HConfig.from_text(
+        Platform.CISCO_IOS,
+        "hostname new\ninterface GigabitEthernet0/0\n description keep\n"
+        " ip address 10.0.0.1 255.255.255.0\n",
     )
-    running_config = HConfig.from_text(Platform.CISCO_IOS, running_text)
-    generated_config = HConfig.from_text(Platform.CISCO_IOS, generated_text)
-    running_before = running_config.to_lines()
-    generated_before = generated_config.to_lines()
-
-    running_config.remediation(generated_config)
-
-    assert running_config.to_lines() == running_before
-    assert generated_config.to_lines() == generated_before
+    running_before, generated_before = running.to_lines(), generated.to_lines()
+    running.remediation(generated)
+    assert running.to_lines() == running_before
+    assert generated.to_lines() == generated_before
 
 
-def test_future_value_carrying_negation_on_idempotent_line() -> None:
-    """A negation matching an existing line removes it and does not survive (#269)."""
-    running_config = HConfig.from_text(
+@pytest.mark.parametrize(
+    ("platform", "running_text", "change_text", "prune", "expected"),
+    (
+        (
+            Platform.ARISTA_EOS,
+            (
+                "router bgp 65000\n   neighbor 10.0.0.1 peer group PEERS\n"
+                "   neighbor 10.0.0.1 description spine1\n"
+            ),
+            (
+                "router bgp 65000\n no neighbor 10.0.0.1 peer group PEERS\n"
+                " no neighbor 10.0.0.1 description spine1\n"
+            ),
+            False,
+            ("router bgp 65000",),
+        ),
+        (
+            Platform.ARISTA_EOS,
+            "router bgp 65000\n   neighbor 10.0.0.1 description spine1\n",
+            "router bgp 65000\n no neighbor 10.0.0.1 description stale-value\n",
+            False,
+            ("router bgp 65000", "  no neighbor 10.0.0.1 description stale-value"),
+        ),
+        (
+            Platform.ARISTA_EOS,
+            "interface Ethernet1\n   description foo\n   switchport access vlan 10\n",
+            "interface Ethernet1\n no description\n",
+            False,
+            ("interface Ethernet1", "  switchport access vlan 10"),
+        ),
+        (
+            Platform.ARISTA_EOS,
+            "interface Ethernet1\n   switchport access vlan 10\n",
+            "interface Ethernet1\n no description\n",
+            False,
+            ("interface Ethernet1", "  no description", "  switchport access vlan 10"),
+        ),
+        (
+            Platform.CISCO_XR,
+            "router static\n address-family ipv4 unicast\n  192.0.2.0/24 Null0\n",
+            "router static\n address-family ipv4 unicast\n  no 192.0.2.0/24 Null0\n",
+            True,
+            (),
+        ),
+        (
+            Platform.CISCO_XR,
+            "router static\n address-family ipv4 unicast\n  192.0.2.0/24 Null0\n",
+            "router static\n address-family ipv4 unicast\n  no 192.0.2.0/24 Null0\n",
+            False,
+            ("router static", "  address-family ipv4 unicast"),
+        ),
+        (
+            Platform.CISCO_XR,
+            "interface GigabitEthernet0/0/0/0\n",
+            "hostname r1\n",
+            True,
+            ("hostname r1", "interface GigabitEthernet0/0/0/0"),
+        ),
+    ),
+)
+def test_future_edge_cases_and_pruning(
+    platform: Platform,
+    running_text: str,
+    change_text: str,
+    *,
+    prune: bool,
+    expected: tuple[str, ...],
+) -> None:
+    """Verify future() value/shorthand negations and branch pruning (#269)."""
+    future = HConfig.from_text(platform, running_text).future(
+        HConfig.from_text(platform, change_text), prune_empty_branches=prune
+    )
+    assert future.to_lines() == expected
+
+
+def test_future_with_report_scenarios() -> None:
+    """Verify FutureReport unresolved negations, idempotency replacements, and pruning (#285)."""
+    # Unresolved negation + survives pruning
+    for prune in (False, True):
+        running = HConfig.from_text(
+            Platform.ARISTA_EOS, "interface Ethernet1\n   switchport access vlan 10\n"
+        )
+        change = HConfig.from_text(
+            Platform.ARISTA_EOS, "interface Ethernet1\n no description\n"
+        )
+        future, report = running.future_with_report(change, prune_empty_branches=prune)
+        assert len(report.unresolved_negations) == 1
+        assert tuple(report.unresolved_negations[0].path()) == (
+            "interface Ethernet1",
+            "no description",
+        )
+        iface = future.get_child(equals="interface Ethernet1")
+        assert iface is not None
+        assert report.unresolved_negations[0] is iface.get_child(
+            equals="no description"
+        )
+        assert not report.idempotency_replacements
+
+    # Clean change produces empty report
+    _, clean_report = HConfig.from_text(
         Platform.ARISTA_EOS,
-        "router bgp 65000\n"
-        "   neighbor 10.0.0.1 peer group PEERS\n"
-        "   neighbor 10.0.0.1 description spine1\n",
-    )
-    change = HConfig.from_text(
-        Platform.ARISTA_EOS,
-        "router bgp 65000\n"
-        " no neighbor 10.0.0.1 peer group PEERS\n"
-        " no neighbor 10.0.0.1 description spine1\n",
-    )
-    future_config = running_config.future(change)
-
-    assert future_config.to_lines() == ("router bgp 65000",)
-
-
-def test_future_value_differing_negation_replaces_via_idempotency() -> None:
-    """A stale-valued negation displaces the tracked line but stays visible.
-
-    Idempotency rules declare interchangeable forms of one setting, so the
-    negation replaces the matched line; keeping it in the render preserves
-    the did-not-apply-cleanly signal (#269).
-    """
-    running_config = HConfig.from_text(
-        Platform.ARISTA_EOS,
-        "router bgp 65000\n   neighbor 10.0.0.1 description spine1\n",
-    )
-    change = HConfig.from_text(
-        Platform.ARISTA_EOS,
-        "router bgp 65000\n no neighbor 10.0.0.1 description stale-value\n",
-    )
-    future_config = running_config.future(change)
-
-    assert future_config.to_lines() == (
-        "router bgp 65000",
-        "  no neighbor 10.0.0.1 description stale-value",
-    )
-
-
-def test_future_bare_shorthand_negation_removes_valued_line() -> None:
-    """`no description` removes `description foo` as devices do (#269)."""
-    running_config = HConfig.from_text(
-        Platform.ARISTA_EOS,
+        "router bgp 65000\n   neighbor 10.0.0.1 peer group PEERS\n"
         "interface Ethernet1\n   description foo\n   switchport access vlan 10\n",
+    ).future_with_report(
+        HConfig.from_text(
+            Platform.ARISTA_EOS,
+            "router bgp 65000\n no neighbor 10.0.0.1 peer group PEERS\n"
+            "interface Ethernet1\n no description\n",
+        )
     )
-    change = HConfig.from_text(
-        Platform.ARISTA_EOS, "interface Ethernet1\n no description\n"
-    )
-    future_config = running_config.future(change)
+    assert not clean_report.unresolved_negations
+    assert not clean_report.idempotency_replacements
 
-    assert future_config.to_lines() == (
-        "interface Ethernet1",
-        "  switchport access vlan 10",
-    )
-
-
-def test_future_unmatched_negation_is_kept_as_signal() -> None:
-    """A negation matching nothing still surfaces in the render (#269)."""
-    running_config = HConfig.from_text(
-        Platform.ARISTA_EOS, "interface Ethernet1\n   switchport access vlan 10\n"
-    )
-    change = HConfig.from_text(
-        Platform.ARISTA_EOS, "interface Ethernet1\n no description\n"
-    )
-    future_config = running_config.future(change)
-
-    assert future_config.to_lines() == (
-        "interface Ethernet1",
-        "  no description",
-        "  switchport access vlan 10",
-    )
-
-
-def test_future_prune_emptied_parents() -> None:
-    """Removing the last child can prune the emptied ancestors (#269)."""
-    running_config = HConfig.from_text(
-        Platform.CISCO_XR,
-        "router static\n address-family ipv4 unicast\n  192.0.2.0/24 Null0\n",
-    )
-    change = HConfig.from_text(
-        Platform.CISCO_XR,
-        "router static\n address-family ipv4 unicast\n  no 192.0.2.0/24 Null0\n",
-    )
-
-    assert not running_config.future(change, prune_empty_branches=True).to_lines()
-    # Default keeps the emptied parents (spurious-diff behavior is opt-out only).
-    assert running_config.future(change).to_lines() == (
-        "router static",
-        "  address-family ipv4 unicast",
-    )
-
-
-def test_future_prune_keeps_originally_empty_parents() -> None:
-    """Pruning only removes parents that had children in the running config (#269)."""
-    running_config = HConfig.from_text(
-        Platform.CISCO_XR, "interface GigabitEthernet0/0/0/0\n"
-    )
-    change = HConfig.from_text(Platform.CISCO_XR, "hostname r1\n")
-    future_config = running_config.future(change, prune_empty_branches=True)
-
-    assert future_config.to_lines() == (
-        "hostname r1",
-        "interface GigabitEthernet0/0/0/0",
-    )
-
-
-def test_future_with_report_flags_unresolved_negation() -> None:
-    """A negation matching nothing is reported as unresolved (#285)."""
-    running_config = HConfig.from_text(
-        Platform.ARISTA_EOS, "interface Ethernet1\n   switchport access vlan 10\n"
-    )
-    change = HConfig.from_text(
-        Platform.ARISTA_EOS, "interface Ethernet1\n no description\n"
-    )
-    future_config, report = running_config.future_with_report(change)
-
-    assert future_config.to_lines() == (
-        "interface Ethernet1",
-        "  no description",
-        "  switchport access vlan 10",
-    )
-    assert len(report.unresolved_negations) == 1
-    assert tuple(report.unresolved_negations[0].path()) == (
-        "interface Ethernet1",
-        "no description",
-    )
-    assert not report.idempotency_replacements
-
-
-def test_future_with_report_clean_change_is_empty() -> None:
-    """Exact-match and shorthand negations resolve without report entries (#285)."""
-    running_config = HConfig.from_text(
-        Platform.ARISTA_EOS,
-        "router bgp 65000\n"
-        "   neighbor 10.0.0.1 peer group PEERS\n"
-        "interface Ethernet1\n"
-        "   description foo\n"
-        "   switchport access vlan 10\n",
-    )
-    change = HConfig.from_text(
-        Platform.ARISTA_EOS,
-        "router bgp 65000\n"
-        " no neighbor 10.0.0.1 peer group PEERS\n"
-        "interface Ethernet1\n"
-        " no description\n",
-    )
-    _, report = running_config.future_with_report(change)
-
-    assert not report.unresolved_negations
-    assert not report.idempotency_replacements
-
-
-def test_future_with_report_records_idempotency_replacement() -> None:
-    """A stale-valued negation that persists via idempotency is reported (#285)."""
-    running_config = HConfig.from_text(
+    # Stale-valued negation records idempotency replacement; positive update does not
+    future_rep, rep_report = HConfig.from_text(
         Platform.ARISTA_EOS,
         "router bgp 65000\n   neighbor 10.0.0.1 description spine1\n",
+    ).future_with_report(
+        HConfig.from_text(
+            Platform.ARISTA_EOS,
+            "router bgp 65000\n no neighbor 10.0.0.1 description stale-value\n",
+        )
     )
-    change = HConfig.from_text(
-        Platform.ARISTA_EOS,
-        "router bgp 65000\n no neighbor 10.0.0.1 description stale-value\n",
-    )
-    future_config, report = running_config.future_with_report(change)
-
-    bgp = future_config.get_child(equals="router bgp 65000")
+    bgp = future_rep.get_child(equals="router bgp 65000")
     assert bgp is not None
     rendered = bgp.get_child(equals="no neighbor 10.0.0.1 description stale-value")
     assert rendered is not None
-    assert len(report.idempotency_replacements) == 1
-    assert report.idempotency_replacements[0] is rendered
-    assert not report.unresolved_negations
+    assert rep_report.idempotency_replacements == (rendered,)
+    assert not rep_report.unresolved_negations
 
-
-def test_future_with_report_ignores_positive_idempotent_replacement() -> None:
-    """A positive-form idempotent value update is not a signal (#285)."""
-    running_config = HConfig.from_text(
+    future_pos, pos_report = HConfig.from_text(
         Platform.ARISTA_EOS,
         "router bgp 65000\n   neighbor 10.0.0.1 description spine1\n",
+    ).future_with_report(
+        HConfig.from_text(
+            Platform.ARISTA_EOS,
+            "router bgp 65000\n neighbor 10.0.0.1 description new-value\n",
+        )
     )
-    change = HConfig.from_text(
-        Platform.ARISTA_EOS,
-        "router bgp 65000\n neighbor 10.0.0.1 description new-value\n",
-    )
-    future_config, report = running_config.future_with_report(change)
-
-    assert future_config.to_lines() == (
+    assert future_pos.to_lines() == (
         "router bgp 65000",
         "  neighbor 10.0.0.1 description new-value",
     )
-    assert not report.unresolved_negations
-    assert not report.idempotency_replacements
+    assert not pos_report.unresolved_negations
+    assert not pos_report.idempotency_replacements
 
 
-def test_future_with_report_accumulates_across_sections() -> None:
-    """Unresolved negations are collected across recursed sections (#285)."""
-    running_config = HConfig.from_text(
+def test_future_with_report_accumulation_parity_and_immutability() -> None:
+    """Verify multi-section accumulation, future() parity, and frozen report (#285)."""
+    # Accumulates across sections
+    _, multi_report = HConfig.from_text(
         Platform.ARISTA_EOS,
-        "interface Ethernet1\n"
-        "   switchport access vlan 10\n"
-        "interface Ethernet2\n"
-        "   switchport access vlan 20\n",
+        "interface Ethernet1\n   switchport access vlan 10\n"
+        "interface Ethernet2\n   switchport access vlan 20\n",
+    ).future_with_report(
+        HConfig.from_text(
+            Platform.ARISTA_EOS,
+            "interface Ethernet1\n no description\ninterface Ethernet2\n no shutdown\n",
+        )
     )
-    change = HConfig.from_text(
-        Platform.ARISTA_EOS,
-        "interface Ethernet1\n no description\ninterface Ethernet2\n no shutdown\n",
-    )
-    _, report = running_config.future_with_report(change)
-
-    assert tuple(
-        tuple(negation.path()) for negation in report.unresolved_negations
-    ) == (
+    assert tuple(tuple(n.path()) for n in multi_report.unresolved_negations) == (
         ("interface Ethernet1", "no description"),
         ("interface Ethernet2", "no shutdown"),
     )
 
-
-def test_future_with_report_survives_pruning() -> None:
-    """Reported nodes remain live in the pruned future tree (#285)."""
-    running_config = HConfig.from_text(
-        Platform.ARISTA_EOS, "interface Ethernet1\n   switchport access vlan 10\n"
-    )
-    change = HConfig.from_text(
-        Platform.ARISTA_EOS, "interface Ethernet1\n no description\n"
-    )
-    future_config, report = running_config.future_with_report(
-        change, prune_empty_branches=True
-    )
-
-    assert len(report.unresolved_negations) == 1
-    interface = future_config.get_child(equals="interface Ethernet1")
-    assert interface is not None
-    assert report.unresolved_negations[0] is interface.get_child(
-        equals="no description"
-    )
-
-
-def test_future_with_report_output_matches_future() -> None:
-    """future_with_report() renders identically to future() (#285)."""
+    # Output matches future() and FutureReport is frozen
     running_text = (
-        "router bgp 65000\n"
-        "   neighbor 10.0.0.1 peer group PEERS\n"
-        "   neighbor 10.0.0.1 description spine1\n"
-        "interface Ethernet1\n"
-        "   description foo\n"
+        "router bgp 65000\n   neighbor 10.0.0.1 peer group PEERS\n"
+        "   neighbor 10.0.0.1 description spine1\ninterface Ethernet1\n   description foo\n"
     )
     change_text = (
-        "router bgp 65000\n"
-        " no neighbor 10.0.0.1 peer group PEERS\n"
+        "router bgp 65000\n no neighbor 10.0.0.1 peer group PEERS\n"
         " no neighbor 10.0.0.1 description stale-value\n"
-        "interface Ethernet1\n"
-        " no description\n"
-        " no shutdown\n"
+        "interface Ethernet1\n no description\n no shutdown\n"
     )
     for prune in (False, True):
-        running_config = HConfig.from_text(Platform.ARISTA_EOS, running_text)
-        change = HConfig.from_text(Platform.ARISTA_EOS, change_text)
-        expected = running_config.future(change, prune_empty_branches=prune).to_lines()
-        future_config, _ = running_config.future_with_report(
-            change, prune_empty_branches=prune
-        )
+        r = HConfig.from_text(Platform.ARISTA_EOS, running_text)
+        c = HConfig.from_text(Platform.ARISTA_EOS, change_text)
+        expected = r.future(c, prune_empty_branches=prune).to_lines()
+        fut, _ = r.future_with_report(c, prune_empty_branches=prune)
+        assert fut.to_lines() == expected
 
-        assert future_config.to_lines() == expected
-
-
-def test_future_report_is_frozen() -> None:
-    """FutureReport is immutable once built (#285)."""
-    report = FutureReport(unresolved_negations=(), idempotency_replacements=())
-
+    frozen = FutureReport(unresolved_negations=(), idempotency_replacements=())
     with pytest.raises(FrozenInstanceError):
-        report.unresolved_negations = ()  # type: ignore[misc]
+        frozen.unresolved_negations = ()  # type: ignore[misc]

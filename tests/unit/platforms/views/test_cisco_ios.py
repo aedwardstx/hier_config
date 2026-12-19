@@ -1,634 +1,368 @@
 """Tests for Cisco IOS view.py ConfigViewInterfaceCiscoIOS and HConfigViewCiscoIOS classes."""
 
+from collections.abc import Callable
 from ipaddress import IPv4Address
+
+import pytest
 
 from hier_config import HConfig, Platform, get_hconfig_view
 from hier_config.platforms.cisco_ios.view import ConfigViewInterfaceCiscoIOS
 from hier_config.platforms.models import InterfaceDuplex, NACHostMode, StackMember
+from hier_config.platforms.view_base import HConfigViewBase
 
 
-def test_bundle_id() -> None:
-    """Test bundle_id returns channel-group ID (covers lines 25, 29)."""
-    config = HConfig.from_text(Platform.CISCO_IOS)
-    interface = config.add_child("interface GigabitEthernet0/0")
-    interface.add_child("channel-group 10 mode active")
-
-    view = get_hconfig_view(config)
-    interface_view = view.interface_view_by_name("GigabitEthernet0/0")
-    assert isinstance(interface_view, ConfigViewInterfaceCiscoIOS)
-    assert interface_view.bundle_id == "10"
+def _view(text: str = "") -> HConfigViewBase:
+    return get_hconfig_view(HConfig.from_text(Platform.CISCO_IOS, text))
 
 
-def test_bundle_id_none() -> None:
-    """Test bundle_id returns None (covers line 25)."""
-    config = HConfig.from_text(Platform.CISCO_IOS)
-    config.add_child("interface GigabitEthernet0/0")
-
-    view = get_hconfig_view(config)
-    interface_view = view.interface_view_by_name("GigabitEthernet0/0")
-    assert isinstance(interface_view, ConfigViewInterfaceCiscoIOS)
-    assert interface_view.bundle_id is None
+def _iface_view(
+    text: str, name: str = "GigabitEthernet0/0"
+) -> ConfigViewInterfaceCiscoIOS:
+    iv = _view(text).interface_view_by_name(name)
+    assert isinstance(iv, ConfigViewInterfaceCiscoIOS)
+    return iv
 
 
-def test_bundle_member_interfaces() -> None:
-    """Test bundle_member_interfaces yields the bundle's member interfaces."""
-    config = HConfig.from_text(Platform.CISCO_IOS)
-    config.add_child("interface Port-channel10")
-    config.add_children_deep(
-        ("interface GigabitEthernet0/0", "channel-group 10 mode active")
-    )
-    config.add_children_deep(
-        ("interface GigabitEthernet0/1", "channel-group 10 mode active")
-    )
-    config.add_children_deep(
-        ("interface GigabitEthernet0/2", "channel-group 20 mode active")
-    )
-
-    view = get_hconfig_view(config)
-    interface_view = view.interface_view_by_name("Port-channel10")
-    assert isinstance(interface_view, ConfigViewInterfaceCiscoIOS)
-
-    assert list(interface_view.bundle_member_interfaces) == [
+_IFACE_CASES: tuple[
+    tuple[str, str, Callable[[ConfigViewInterfaceCiscoIOS], object], object], ...
+] = (
+    (
+        "interface GigabitEthernet0/0\n  channel-group 10 mode active",
         "GigabitEthernet0/0",
-        "GigabitEthernet0/1",
-    ]
-
-
-def test_bundle_member_interfaces_not_a_bundle() -> None:
-    """Test bundle_member_interfaces yields nothing for a non-bundle interface."""
-    config = HConfig.from_text(Platform.CISCO_IOS)
-    config.add_child("interface GigabitEthernet0/0")
-
-    view = get_hconfig_view(config)
-    interface_view = view.interface_view_by_name("GigabitEthernet0/0")
-    assert isinstance(interface_view, ConfigViewInterfaceCiscoIOS)
-
-    assert not list(interface_view.bundle_member_interfaces)
-
-
-def test_is_bundle() -> None:
-    """Test is_bundle matches Port-channel interfaces case-insensitively."""
-    config = HConfig.from_text(Platform.CISCO_IOS)
-    config.add_child("interface Port-channel10")
-    config.add_child("interface GigabitEthernet0/0")
-
-    view = get_hconfig_view(config)
-    port_channel = view.interface_view_by_name("Port-channel10")
-    assert isinstance(port_channel, ConfigViewInterfaceCiscoIOS)
-    assert port_channel.is_bundle is True
-
-    ethernet = view.interface_view_by_name("GigabitEthernet0/0")
-    assert isinstance(ethernet, ConfigViewInterfaceCiscoIOS)
-    assert ethernet.is_bundle is False
-
-    assert [iv.name for iv in view.bundle_interface_views] == ["Port-channel10"]
-
-
-def test_bundle_name() -> None:
-    """Test bundle_name returns formatted name (covers lines 35, 39-41)."""
-    config = HConfig.from_text(Platform.CISCO_IOS)
-    interface = config.add_child("interface GigabitEthernet0/0")
-    interface.add_child("channel-group 5 mode active")
-
-    view = get_hconfig_view(config)
-    interface_view = view.interface_view_by_name("GigabitEthernet0/0")
-    assert isinstance(interface_view, ConfigViewInterfaceCiscoIOS)
-    assert interface_view.bundle_name == "Port-channel5"
-
-
-def test_bundle_name_none() -> None:
-    """Test bundle_name returns None (covers line 35)."""
-    config = HConfig.from_text(Platform.CISCO_IOS)
-    config.add_child("interface GigabitEthernet0/0")
-
-    view = get_hconfig_view(config)
-    interface_view = view.interface_view_by_name("GigabitEthernet0/0")
-    assert isinstance(interface_view, ConfigViewInterfaceCiscoIOS)
-    assert interface_view.bundle_name is None
-
-
-def test_description() -> None:
-    """Test description returns description text (covers lines 45-47)."""
-    config = HConfig.from_text(Platform.CISCO_IOS)
-    interface = config.add_child("interface GigabitEthernet0/0")
-    interface.add_child("description Uplink to Core")
-
-    view = get_hconfig_view(config)
-    interface_view = view.interface_view_by_name("GigabitEthernet0/0")
-    assert isinstance(interface_view, ConfigViewInterfaceCiscoIOS)
-    assert interface_view.description == "Uplink to Core"
-
-
-def test_description_empty() -> None:
-    """Test description returns empty string (covers line 47)."""
-    config = HConfig.from_text(Platform.CISCO_IOS)
-    config.add_child("interface GigabitEthernet0/0")
-
-    view = get_hconfig_view(config)
-    interface_view = view.interface_view_by_name("GigabitEthernet0/0")
-    assert isinstance(interface_view, ConfigViewInterfaceCiscoIOS)
-    assert not interface_view.description
-
-
-def test_duplex_auto() -> None:
-    """Test duplex returns auto (covers line 51)."""
-    config = HConfig.from_text(Platform.CISCO_IOS)
-    config.add_child("interface GigabitEthernet0/0")
-
-    view = get_hconfig_view(config)
-    interface_view = view.interface_view_by_name("GigabitEthernet0/0")
-    assert isinstance(interface_view, ConfigViewInterfaceCiscoIOS)
-    assert interface_view.duplex == InterfaceDuplex.AUTO
-
-
-def test_enabled_true() -> None:
-    """Test enabled returns True (covers line 55)."""
-    config = HConfig.from_text(Platform.CISCO_IOS)
-    config.add_child("interface GigabitEthernet0/0")
-
-    view = get_hconfig_view(config)
-    interface_view = view.interface_view_by_name("GigabitEthernet0/0")
-    assert isinstance(interface_view, ConfigViewInterfaceCiscoIOS)
-    assert interface_view.enabled is True
-
-
-def test_enabled_false() -> None:
-    """Test enabled returns False when shutdown (covers line 55)."""
-    config = HConfig.from_text(Platform.CISCO_IOS)
-    interface = config.add_child("interface GigabitEthernet0/0")
-    interface.add_child("shutdown")
-
-    view = get_hconfig_view(config)
-    interface_view = view.interface_view_by_name("GigabitEthernet0/0")
-    assert isinstance(interface_view, ConfigViewInterfaceCiscoIOS)
-    assert interface_view.enabled is False
-
-
-def test_has_nac_port_control() -> None:
-    """Test has_nac with port-control (covers line 70)."""
-    config = HConfig.from_text(Platform.CISCO_IOS)
-    interface = config.add_child("interface GigabitEthernet0/0")
-    interface.add_child("authentication port-control auto")
-
-    view = get_hconfig_view(config)
-    interface_view = view.interface_view_by_name("GigabitEthernet0/0")
-    assert isinstance(interface_view, ConfigViewInterfaceCiscoIOS)
-    assert interface_view.has_nac is True
-
-
-def test_has_nac_mab() -> None:
-    """Test has_nac with mab (covers line 70)."""
-    config = HConfig.from_text(Platform.CISCO_IOS)
-    interface = config.add_child("interface GigabitEthernet0/0")
-    interface.add_child("mab")
-
-    view = get_hconfig_view(config)
-    interface_view = view.interface_view_by_name("GigabitEthernet0/0")
-    assert isinstance(interface_view, ConfigViewInterfaceCiscoIOS)
-    assert interface_view.has_nac is True
-
-
-def test_has_nac_false() -> None:
-    """Test has_nac returns False (covers lines 70-74)."""
-    config = HConfig.from_text(Platform.CISCO_IOS)
-    config.add_child("interface GigabitEthernet0/0")
-
-    view = get_hconfig_view(config)
-    interface_view = view.interface_view_by_name("GigabitEthernet0/0")
-    assert isinstance(interface_view, ConfigViewInterfaceCiscoIOS)
-    assert interface_view.has_nac is False
-
-
-def test_ipv4_interface_none() -> None:
-    """Test ipv4_interface returns None (covers line 78)."""
-    config = HConfig.from_text(Platform.CISCO_IOS)
-    config.add_child("interface GigabitEthernet0/0")
-
-    view = get_hconfig_view(config)
-    interface_view = view.interface_view_by_name("GigabitEthernet0/0")
-    assert isinstance(interface_view, ConfigViewInterfaceCiscoIOS)
-    assert interface_view.ipv4_interface is None
-
-
-def test_nac_control_direction_in_true() -> None:
-    """Test nac_control_direction_in returns True (covers line 102)."""
-    config = HConfig.from_text(Platform.CISCO_IOS)
-    interface = config.add_child("interface GigabitEthernet0/0")
-    interface.add_child("authentication control-direction in")
-
-    view = get_hconfig_view(config)
-    interface_view = view.interface_view_by_name("GigabitEthernet0/0")
-    assert isinstance(interface_view, ConfigViewInterfaceCiscoIOS)
-    assert interface_view.nac_control_direction_in is True
-
-
-def test_nac_control_direction_in_false() -> None:
-    """Test nac_control_direction_in returns False (covers line 102)."""
-    config = HConfig.from_text(Platform.CISCO_IOS)
-    config.add_child("interface GigabitEthernet0/0")
-
-    view = get_hconfig_view(config)
-    interface_view = view.interface_view_by_name("GigabitEthernet0/0")
-    assert isinstance(interface_view, ConfigViewInterfaceCiscoIOS)
-    assert interface_view.nac_control_direction_in is False
-
-
-def test_nac_host_mode_multi_auth() -> None:
-    """Test nac_host_mode returns MULTI_AUTH (covers lines 107-122)."""
-    config = HConfig.from_text(Platform.CISCO_IOS)
-    interface = config.add_child("interface GigabitEthernet0/0")
-    interface.add_child("authentication host-mode multi-auth")
-
-    view = get_hconfig_view(config)
-    interface_view = view.interface_view_by_name("GigabitEthernet0/0")
-    assert isinstance(interface_view, ConfigViewInterfaceCiscoIOS)
-    assert interface_view.nac_host_mode == NACHostMode.MULTI_AUTH
-
-
-def test_nac_host_mode_multi_domain() -> None:
-    """Test nac_host_mode returns MULTI_DOMAIN (covers lines 107-122)."""
-    config = HConfig.from_text(Platform.CISCO_IOS)
-    interface = config.add_child("interface GigabitEthernet0/0")
-    interface.add_child("authentication host-mode multi-domain")
-
-    view = get_hconfig_view(config)
-    interface_view = view.interface_view_by_name("GigabitEthernet0/0")
-    assert isinstance(interface_view, ConfigViewInterfaceCiscoIOS)
-    assert interface_view.nac_host_mode == NACHostMode.MULTI_DOMAIN
-
-
-def test_nac_host_mode_multi_host() -> None:
-    """Test nac_host_mode returns MULTI_HOST (covers lines 107-122)."""
-    config = HConfig.from_text(Platform.CISCO_IOS)
-    interface = config.add_child("interface GigabitEthernet0/0")
-    interface.add_child("authentication host-mode multi-host")
-
-    view = get_hconfig_view(config)
-    interface_view = view.interface_view_by_name("GigabitEthernet0/0")
-    assert isinstance(interface_view, ConfigViewInterfaceCiscoIOS)
-    assert interface_view.nac_host_mode == NACHostMode.MULTI_HOST
-
-
-def test_nac_host_mode_single_host() -> None:
-    """Test nac_host_mode returns SINGLE_HOST (covers lines 107-122)."""
-    config = HConfig.from_text(Platform.CISCO_IOS)
-    interface = config.add_child("interface GigabitEthernet0/0")
-    interface.add_child("authentication host-mode single-host")
-
-    view = get_hconfig_view(config)
-    interface_view = view.interface_view_by_name("GigabitEthernet0/0")
-    assert isinstance(interface_view, ConfigViewInterfaceCiscoIOS)
-    assert interface_view.nac_host_mode == NACHostMode.SINGLE_HOST
-
-
-def test_nac_host_mode_none() -> None:
-    """Test nac_host_mode returns None (covers lines 107-122)."""
-    config = HConfig.from_text(Platform.CISCO_IOS)
-    config.add_child("interface GigabitEthernet0/0")
-
-    view = get_hconfig_view(config)
-    interface_view = view.interface_view_by_name("GigabitEthernet0/0")
-    assert isinstance(interface_view, ConfigViewInterfaceCiscoIOS)
-    assert interface_view.nac_host_mode is None
-
-
-def test_nac_mab_first_true() -> None:
-    """Test nac_mab_first returns True (covers line 127)."""
-    config = HConfig.from_text(Platform.CISCO_IOS)
-    interface = config.add_child("interface GigabitEthernet0/0")
-    interface.add_child("authentication order mab dot1x")
-
-    view = get_hconfig_view(config)
-    interface_view = view.interface_view_by_name("GigabitEthernet0/0")
-    assert isinstance(interface_view, ConfigViewInterfaceCiscoIOS)
-    assert interface_view.nac_mab_first is True
-
-
-def test_nac_mab_first_false() -> None:
-    """Test nac_mab_first returns False (covers line 127)."""
-    config = HConfig.from_text(Platform.CISCO_IOS)
-    config.add_child("interface GigabitEthernet0/0")
-
-    view = get_hconfig_view(config)
-    interface_view = view.interface_view_by_name("GigabitEthernet0/0")
-    assert isinstance(interface_view, ConfigViewInterfaceCiscoIOS)
-    assert interface_view.nac_mab_first is False
-
-
-def test_nac_max_dot1x_clients_unset_is_none() -> None:
-    """IOS does not express a per-port client limit, so it reads as None."""
-    config = HConfig.from_text(Platform.CISCO_IOS)
-    config.add_child("interface GigabitEthernet0/0")
-
-    view = get_hconfig_view(config)
-    interface_view = view.interface_view_by_name("GigabitEthernet0/0")
-    assert isinstance(interface_view, ConfigViewInterfaceCiscoIOS)
-
-    assert interface_view.nac_max_dot1x_clients is None
-
-
-def test_nac_max_mab_clients_unset_is_none() -> None:
-    """IOS does not express a per-port client limit, so it reads as None."""
-    config = HConfig.from_text(Platform.CISCO_IOS)
-    config.add_child("interface GigabitEthernet0/0")
-
-    view = get_hconfig_view(config)
-    interface_view = view.interface_view_by_name("GigabitEthernet0/0")
-    assert isinstance(interface_view, ConfigViewInterfaceCiscoIOS)
-
-    assert interface_view.nac_max_mab_clients is None
-
-
-def test_native_vlan_subinterface() -> None:
-    """Test native_vlan from subinterface encapsulation (covers lines 149, 162-167)."""
-    config = HConfig.from_text(Platform.CISCO_IOS)
-    interface = config.add_child("interface GigabitEthernet0/0.100")
-    interface.add_child("encapsulation dot1Q 50")
-
-    view = get_hconfig_view(config)
-    interface_view = view.interface_view_by_name("GigabitEthernet0/0.100")
-    assert isinstance(interface_view, ConfigViewInterfaceCiscoIOS)
-    assert interface_view.native_vlan == 50
-
-
-def test_native_vlan_no_switchport() -> None:
-    """Test native_vlan returns None for routed port (covers lines 149, 162-167)."""
-    config = HConfig.from_text(Platform.CISCO_IOS)
-    interface = config.add_child("interface GigabitEthernet0/0")
-    interface.add_child("no switchport")
-
-    view = get_hconfig_view(config)
-    interface_view = view.interface_view_by_name("GigabitEthernet0/0")
-    assert isinstance(interface_view, ConfigViewInterfaceCiscoIOS)
-    assert interface_view.native_vlan is None
-
-
-def test_native_vlan_trunk() -> None:
-    """Test native_vlan on trunk port (covers lines 171, 182-184)."""
-    config = HConfig.from_text(Platform.CISCO_IOS)
-    interface = config.add_child("interface GigabitEthernet0/0")
-    interface.add_child("switchport mode trunk")
-    interface.add_child("switchport trunk native vlan 999")
-
-    view = get_hconfig_view(config)
-    interface_view = view.interface_view_by_name("GigabitEthernet0/0")
-    assert isinstance(interface_view, ConfigViewInterfaceCiscoIOS)
-    assert interface_view.native_vlan == 999
-
-
-def test_native_vlan_trunk_default() -> None:
-    """Test native_vlan on trunk without explicit native (covers lines 171, 182-184)."""
-    config = HConfig.from_text(Platform.CISCO_IOS)
-    interface = config.add_child("interface GigabitEthernet0/0")
-    interface.add_child("switchport mode trunk")
-
-    view = get_hconfig_view(config)
-    interface_view = view.interface_view_by_name("GigabitEthernet0/0")
-    assert isinstance(interface_view, ConfigViewInterfaceCiscoIOS)
-    assert interface_view.native_vlan is None
-
-
-def test_native_vlan_access() -> None:
-    """Test native_vlan on access port (covers line 188)."""
-    config = HConfig.from_text(Platform.CISCO_IOS)
-    interface = config.add_child("interface GigabitEthernet0/0")
-    interface.add_child("switchport access vlan 50")
-
-    view = get_hconfig_view(config)
-    interface_view = view.interface_view_by_name("GigabitEthernet0/0")
-    assert isinstance(interface_view, ConfigViewInterfaceCiscoIOS)
-    assert interface_view.native_vlan == 50
-
-
-def test_native_vlan_default() -> None:
-    """Test native_vlan defaults to 1 (covers line 192)."""
-    config = HConfig.from_text(Platform.CISCO_IOS)
-    config.add_child("interface GigabitEthernet0/0")
-
-    view = get_hconfig_view(config)
-    interface_view = view.interface_view_by_name("GigabitEthernet0/0")
-    assert isinstance(interface_view, ConfigViewInterfaceCiscoIOS)
-    assert interface_view.native_vlan == 1
-
-
-def test_poe_true() -> None:
-    """Test poe returns True (covers line 196)."""
-    config = HConfig.from_text(Platform.CISCO_IOS)
-    config.add_child("interface GigabitEthernet0/0")
-
-    view = get_hconfig_view(config)
-    interface_view = view.interface_view_by_name("GigabitEthernet0/0")
-    assert isinstance(interface_view, ConfigViewInterfaceCiscoIOS)
-    assert interface_view.poe is True
-
-
-def test_poe_false() -> None:
-    """Test poe returns False (covers lines 196-200)."""
-    config = HConfig.from_text(Platform.CISCO_IOS)
-    interface = config.add_child("interface GigabitEthernet0/0")
-    interface.add_child("power inline never")
-
-    view = get_hconfig_view(config)
-    interface_view = view.interface_view_by_name("GigabitEthernet0/0")
-    assert isinstance(interface_view, ConfigViewInterfaceCiscoIOS)
-    assert interface_view.poe is False
-
-
-def test_speed() -> None:
-    """Test speed returns speed value (covers line 204)."""
-    config = HConfig.from_text(Platform.CISCO_IOS)
-    interface = config.add_child("interface GigabitEthernet0/0")
-    interface.add_child("speed 1000")
-
-    view = get_hconfig_view(config)
-    interface_view = view.interface_view_by_name("GigabitEthernet0/0")
-    assert isinstance(interface_view, ConfigViewInterfaceCiscoIOS)
-    assert interface_view.speed == (1000,)
-
-
-def test_tagged_all_true() -> None:
-    """Test tagged_all returns True (covers line 223)."""
-    config = HConfig.from_text(Platform.CISCO_IOS)
-    interface = config.add_child("interface GigabitEthernet0/0")
-    interface.add_child("switchport mode trunk")
-
-    view = get_hconfig_view(config)
-    interface_view = view.interface_view_by_name("GigabitEthernet0/0")
-    assert isinstance(interface_view, ConfigViewInterfaceCiscoIOS)
-    assert interface_view.tagged_all is True
-
-
-def test_tagged_all_false() -> None:
-    """Test tagged_all returns False (covers lines 223-225)."""
-    config = HConfig.from_text(Platform.CISCO_IOS)
-    config.add_child("interface GigabitEthernet0/0")
-
-    view = get_hconfig_view(config)
-    interface_view = view.interface_view_by_name("GigabitEthernet0/0")
-    assert isinstance(interface_view, ConfigViewInterfaceCiscoIOS)
-    assert interface_view.tagged_all is False
-
-
-def test_tagged_vlans() -> None:
-    """Test tagged_vlans returns VLAN list (covers line 240)."""
-    config = HConfig.from_text(Platform.CISCO_IOS)
-    interface = config.add_child("interface GigabitEthernet0/0")
-    interface.add_child("switchport trunk allowed vlan 10,20,30-35")
-
-    view = get_hconfig_view(config)
-    interface_view = view.interface_view_by_name("GigabitEthernet0/0")
-    assert isinstance(interface_view, ConfigViewInterfaceCiscoIOS)
-    assert interface_view.tagged_vlans == (10, 20, 30, 31, 32, 33, 34, 35)
-
-
-def test_tagged_vlans_empty() -> None:
-    """Test tagged_vlans returns empty tuple (covers lines 240, 244-246)."""
-    config = HConfig.from_text(Platform.CISCO_IOS)
-    config.add_child("interface GigabitEthernet0/0")
-
-    view = get_hconfig_view(config)
-    interface_view = view.interface_view_by_name("GigabitEthernet0/0")
-    assert isinstance(interface_view, ConfigViewInterfaceCiscoIOS)
-    assert interface_view.tagged_vlans == ()
-
-
-def test_vrf() -> None:
-    """Test vrf returns VRF name (covers line 251)."""
-    config = HConfig.from_text(Platform.CISCO_IOS)
-    interface = config.add_child("interface GigabitEthernet0/0")
-    interface.add_child("ip vrf forwarding MGMT")
-
-    view = get_hconfig_view(config)
-    interface_view = view.interface_view_by_name("GigabitEthernet0/0")
-    assert isinstance(interface_view, ConfigViewInterfaceCiscoIOS)
-    assert interface_view.vrf == "MGMT"
-
-
-def test_vrf_empty() -> None:
-    """Test vrf returns empty string (covers line 251)."""
-    config = HConfig.from_text(Platform.CISCO_IOS)
-    config.add_child("interface GigabitEthernet0/0")
-
-    view = get_hconfig_view(config)
-    interface_view = view.interface_view_by_name("GigabitEthernet0/0")
-    assert isinstance(interface_view, ConfigViewInterfaceCiscoIOS)
-    assert not interface_view.vrf
-
-
-def test_hostname() -> None:
-    """Test hostname returns hostname (covers lines 270-272)."""
-    config = HConfig.from_text(Platform.CISCO_IOS)
-    config.add_child("hostname ROUTER-01")
-
-    view = get_hconfig_view(config)
-    assert view.hostname == "router-01"
-
-
-def test_hostname_none() -> None:
-    """Test hostname returns None (covers line 272)."""
-    config = HConfig.from_text(Platform.CISCO_IOS)
-
-    view = get_hconfig_view(config)
-    assert view.hostname is None
-
-
-def test_interface_names_mentioned() -> None:
-    """Test interface_names_mentioned returns interface names (covers line 283)."""
-    config = HConfig.from_text(Platform.CISCO_IOS)
-    config.add_child("interface GigabitEthernet0/0")
-    config.add_child("interface GigabitEthernet0/1")
-
-    view = get_hconfig_view(config)
-    names = view.interface_names_mentioned
-
-    assert "GigabitEthernet0/0" in names
-    assert "GigabitEthernet0/1" in names
-
-
-def test_ipv4_default_gw() -> None:
-    """Test ipv4_default_gw returns gateway IP (covers lines 283-286)."""
-    config = HConfig.from_text(Platform.CISCO_IOS)
-    config.add_child("ip default-gateway 192.168.1.1")
-
-    view = get_hconfig_view(config)
-    assert view.ipv4_default_gw == IPv4Address("192.168.1.1")
-
-
-def test_ipv4_default_gw_none() -> None:
-    """Test ipv4_default_gw returns None (covers line 286)."""
-    config = HConfig.from_text(Platform.CISCO_IOS)
-
-    view = get_hconfig_view(config)
-    assert view.ipv4_default_gw is None
-
-
-def test_location() -> None:
-    """Test location returns location string (covers lines 301-302)."""
-    config = HConfig.from_text(Platform.CISCO_IOS)
-    config.add_child('snmp-server location "Building A, Floor 2"')
-
-    view = get_hconfig_view(config)
-    assert view.location == "Building A, Floor 2"
-
-
-def test_location_empty() -> None:
-    """Test location returns empty string (covers line 302)."""
-    config = HConfig.from_text(Platform.CISCO_IOS)
-
-    view = get_hconfig_view(config)
-    assert not view.location
-
-
-def test_stack_members() -> None:
-    """Test stack_members yields stack members (covers lines 312-316)."""
-    config = HConfig.from_text(Platform.CISCO_IOS)
-    config.add_child("switch 1 provision ws-c3850-24p")
-    config.add_child("switch 2 provision ws-c3850-24p")
-
-    view = get_hconfig_view(config)
-    members = list(view.stack_members)
-
-    assert len(members) == 2
-    assert members[0] == StackMember(
-        id=1, priority=255, mac_address=None, model="ws-c3850-24p"
-    )
-    assert members[1] == StackMember(
-        id=2, priority=254, mac_address=None, model="ws-c3850-24p"
-    )
-
-
-def test_vlans_explicit() -> None:
-    """Test vlans yields explicitly defined VLANs (covers lines 264-266)."""
-    config = HConfig.from_text(Platform.CISCO_IOS)
-    vlan10 = config.add_child("vlan 10")
-    vlan10.add_child("name Data")
-    vlan20 = config.add_child("vlan 20")
-    vlan20.add_child("name Voice")
-
-    view = get_hconfig_view(config)
-    vlans = list(view.vlans)
-
-    assert len(vlans) >= 2
-    assert any(v.id == 10 and v.name == "Data" for v in vlans)
-    assert any(v.id == 20 and v.name == "Voice" for v in vlans)
-
-
-def test_vlans_from_interfaces() -> None:
-    """Test vlans includes VLANs from interfaces (covers lines 264-266)."""
-    config = HConfig.from_text(Platform.CISCO_IOS)
-    interface = config.add_child("interface GigabitEthernet0/0")
-    interface.add_child("switchport access vlan 100")
-
-    view = get_hconfig_view(config)
-    vlans = list(view.vlans)
-
-    assert any(v.id == 100 for v in vlans)
-
-
-def test_port_number_on_bundle_interface() -> None:
-    """port_number must not crash on slash-less names like Port-channel10 (#278 review)."""
-    config = HConfig.from_text(Platform.CISCO_IOS, "interface Port-channel10\n")
-    view = get_hconfig_view(config)
-    interface_view = view.interface_view_by_name("Port-channel10")
-    assert interface_view is not None
-    assert interface_view.port_number == 10
+        lambda iv: iv.bundle_id,
+        "10",
+    ),
+    (
+        "interface GigabitEthernet0/0",
+        "GigabitEthernet0/0",
+        lambda iv: iv.bundle_id,
+        None,
+    ),
+    (
+        (
+            "interface Port-channel10\n"
+            "interface GigabitEthernet0/0\n  channel-group 10 mode active\n"
+            "interface GigabitEthernet0/1\n  channel-group 10 mode active\n"
+            "interface GigabitEthernet0/2\n  channel-group 20 mode active"
+        ),
+        "Port-channel10",
+        lambda iv: list(iv.bundle_member_interfaces),
+        ["GigabitEthernet0/0", "GigabitEthernet0/1"],
+    ),
+    (
+        "interface GigabitEthernet0/0",
+        "GigabitEthernet0/0",
+        lambda iv: list(iv.bundle_member_interfaces),
+        [],
+    ),
+    (
+        "interface Port-channel10",
+        "Port-channel10",
+        lambda iv: iv.is_bundle,
+        True,
+    ),
+    (
+        "interface GigabitEthernet0/0",
+        "GigabitEthernet0/0",
+        lambda iv: iv.is_bundle,
+        False,
+    ),
+    (
+        "interface GigabitEthernet0/0\n  channel-group 5 mode active",
+        "GigabitEthernet0/0",
+        lambda iv: iv.bundle_name,
+        "Port-channel5",
+    ),
+    (
+        "interface GigabitEthernet0/0",
+        "GigabitEthernet0/0",
+        lambda iv: iv.bundle_name,
+        None,
+    ),
+    (
+        "interface GigabitEthernet0/0\n  description Uplink to Core",
+        "GigabitEthernet0/0",
+        lambda iv: iv.description,
+        "Uplink to Core",
+    ),
+    (
+        "interface GigabitEthernet0/0",
+        "GigabitEthernet0/0",
+        lambda iv: iv.description,
+        "",
+    ),
+    (
+        "interface GigabitEthernet0/0",
+        "GigabitEthernet0/0",
+        lambda iv: iv.duplex,
+        InterfaceDuplex.AUTO,
+    ),
+    (
+        "interface GigabitEthernet0/0",
+        "GigabitEthernet0/0",
+        lambda iv: iv.enabled,
+        True,
+    ),
+    (
+        "interface GigabitEthernet0/0\n  shutdown",
+        "GigabitEthernet0/0",
+        lambda iv: iv.enabled,
+        False,
+    ),
+    (
+        "interface GigabitEthernet0/0\n  authentication port-control auto",
+        "GigabitEthernet0/0",
+        lambda iv: iv.has_nac,
+        True,
+    ),
+    (
+        "interface GigabitEthernet0/0\n  mab",
+        "GigabitEthernet0/0",
+        lambda iv: iv.has_nac,
+        True,
+    ),
+    (
+        "interface GigabitEthernet0/0",
+        "GigabitEthernet0/0",
+        lambda iv: iv.has_nac,
+        False,
+    ),
+    (
+        "interface GigabitEthernet0/0",
+        "GigabitEthernet0/0",
+        lambda iv: iv.ipv4_interface,
+        None,
+    ),
+    (
+        "interface GigabitEthernet0/0\n  authentication control-direction in",
+        "GigabitEthernet0/0",
+        lambda iv: iv.nac_control_direction_in,
+        True,
+    ),
+    (
+        "interface GigabitEthernet0/0",
+        "GigabitEthernet0/0",
+        lambda iv: iv.nac_control_direction_in,
+        False,
+    ),
+    (
+        "interface GigabitEthernet0/0\n  authentication host-mode multi-auth",
+        "GigabitEthernet0/0",
+        lambda iv: iv.nac_host_mode,
+        NACHostMode.MULTI_AUTH,
+    ),
+    (
+        "interface GigabitEthernet0/0\n  authentication host-mode multi-domain",
+        "GigabitEthernet0/0",
+        lambda iv: iv.nac_host_mode,
+        NACHostMode.MULTI_DOMAIN,
+    ),
+    (
+        "interface GigabitEthernet0/0\n  authentication host-mode multi-host",
+        "GigabitEthernet0/0",
+        lambda iv: iv.nac_host_mode,
+        NACHostMode.MULTI_HOST,
+    ),
+    (
+        "interface GigabitEthernet0/0\n  authentication host-mode single-host",
+        "GigabitEthernet0/0",
+        lambda iv: iv.nac_host_mode,
+        NACHostMode.SINGLE_HOST,
+    ),
+    (
+        "interface GigabitEthernet0/0",
+        "GigabitEthernet0/0",
+        lambda iv: iv.nac_host_mode,
+        None,
+    ),
+    (
+        "interface GigabitEthernet0/0\n  authentication order mab dot1x",
+        "GigabitEthernet0/0",
+        lambda iv: iv.nac_mab_first,
+        True,
+    ),
+    (
+        "interface GigabitEthernet0/0",
+        "GigabitEthernet0/0",
+        lambda iv: iv.nac_mab_first,
+        False,
+    ),
+    (
+        "interface GigabitEthernet0/0",
+        "GigabitEthernet0/0",
+        lambda iv: iv.nac_max_dot1x_clients,
+        None,
+    ),
+    (
+        "interface GigabitEthernet0/0",
+        "GigabitEthernet0/0",
+        lambda iv: iv.nac_max_mab_clients,
+        None,
+    ),
+    (
+        "interface GigabitEthernet0/0.100\n  encapsulation dot1Q 50",
+        "GigabitEthernet0/0.100",
+        lambda iv: iv.native_vlan,
+        50,
+    ),
+    (
+        "interface GigabitEthernet0/0\n  no switchport",
+        "GigabitEthernet0/0",
+        lambda iv: iv.native_vlan,
+        None,
+    ),
+    (
+        (
+            "interface GigabitEthernet0/0\n  switchport mode trunk\n"
+            "  switchport trunk native vlan 999"
+        ),
+        "GigabitEthernet0/0",
+        lambda iv: iv.native_vlan,
+        999,
+    ),
+    (
+        "interface GigabitEthernet0/0\n  switchport mode trunk",
+        "GigabitEthernet0/0",
+        lambda iv: iv.native_vlan,
+        None,
+    ),
+    (
+        "interface GigabitEthernet0/0\n  switchport access vlan 50",
+        "GigabitEthernet0/0",
+        lambda iv: iv.native_vlan,
+        50,
+    ),
+    (
+        "interface GigabitEthernet0/0",
+        "GigabitEthernet0/0",
+        lambda iv: iv.native_vlan,
+        1,
+    ),
+    ("interface GigabitEthernet0/0", "GigabitEthernet0/0", lambda iv: iv.poe, True),
+    (
+        "interface GigabitEthernet0/0\n  power inline never",
+        "GigabitEthernet0/0",
+        lambda iv: iv.poe,
+        False,
+    ),
+    (
+        "interface GigabitEthernet0/0\n  speed 1000",
+        "GigabitEthernet0/0",
+        lambda iv: iv.speed,
+        (1000,),
+    ),
+    (
+        "interface GigabitEthernet0/0\n  switchport mode trunk",
+        "GigabitEthernet0/0",
+        lambda iv: iv.tagged_all,
+        True,
+    ),
+    (
+        "interface GigabitEthernet0/0",
+        "GigabitEthernet0/0",
+        lambda iv: iv.tagged_all,
+        False,
+    ),
+    (
+        "interface GigabitEthernet0/0\n  switchport trunk allowed vlan 10,20,30-35",
+        "GigabitEthernet0/0",
+        lambda iv: iv.tagged_vlans,
+        (10, 20, 30, 31, 32, 33, 34, 35),
+    ),
+    (
+        "interface GigabitEthernet0/0",
+        "GigabitEthernet0/0",
+        lambda iv: iv.tagged_vlans,
+        (),
+    ),
+    (
+        "interface GigabitEthernet0/0\n  ip vrf forwarding MGMT",
+        "GigabitEthernet0/0",
+        lambda iv: iv.vrf,
+        "MGMT",
+    ),
+    ("interface GigabitEthernet0/0", "GigabitEthernet0/0", lambda iv: iv.vrf, ""),
+    (
+        "interface Port-channel10\n",
+        "Port-channel10",
+        lambda iv: iv.port_number,
+        10,
+    ),
+)
+
+
+@pytest.mark.parametrize(("text", "name", "getter", "expected"), _IFACE_CASES)
+def test_interface_view_properties(
+    text: str,
+    name: str,
+    getter: Callable[[ConfigViewInterfaceCiscoIOS], object],
+    expected: object,
+) -> None:
+    """Verify ConfigViewInterfaceCiscoIOS properties across config variants."""
+    assert getter(_iface_view(text, name)) == expected
+
+
+_DEVICE_CASES: tuple[tuple[str, Callable[[HConfigViewBase], object], object], ...] = (
+    (
+        "interface Port-channel10\ninterface GigabitEthernet0/0",
+        lambda v: [iv.name for iv in v.bundle_interface_views],
+        ["Port-channel10"],
+    ),
+    ("hostname ROUTER-01", lambda v: v.hostname, "router-01"),
+    ("", lambda v: v.hostname, None),
+    (
+        "interface GigabitEthernet0/0\ninterface GigabitEthernet0/1",
+        lambda v: (
+            {"GigabitEthernet0/0", "GigabitEthernet0/1"}
+            <= set(v.interface_names_mentioned)
+        ),
+        True,
+    ),
+    (
+        "ip default-gateway 192.168.1.1",
+        lambda v: v.ipv4_default_gw,
+        IPv4Address("192.168.1.1"),
+    ),
+    ("", lambda v: v.ipv4_default_gw, None),
+    (
+        'snmp-server location "Building A, Floor 2"',
+        lambda v: v.location,
+        "Building A, Floor 2",
+    ),
+    ("", lambda v: v.location, ""),
+    (
+        "switch 1 provision ws-c3850-24p\nswitch 2 provision ws-c3850-24p",
+        lambda v: list(v.stack_members),
+        [
+            StackMember(id=1, priority=255, mac_address=None, model="ws-c3850-24p"),
+            StackMember(id=2, priority=254, mac_address=None, model="ws-c3850-24p"),
+        ],
+    ),
+)
+
+
+@pytest.mark.parametrize(("text", "getter", "expected"), _DEVICE_CASES)
+def test_device_view_properties(
+    text: str,
+    getter: Callable[[HConfigViewBase], object],
+    expected: object,
+) -> None:
+    """Verify HConfigViewCiscoIOS device-level properties."""
+    assert getter(_view(text)) == expected
+
+
+@pytest.mark.parametrize(
+    ("text", "expected_vlans"),
+    (
+        ("vlan 10\n  name Data\nvlan 20\n  name Voice", {(10, "Data"), (20, "Voice")}),
+        ("interface GigabitEthernet0/0\n  switchport access vlan 100", {(100, None)}),
+    ),
+)
+def test_vlans(text: str, expected_vlans: set[tuple[int, str | None]]) -> None:
+    """Test vlans yields explicit and interface-referenced VLANs."""
+    vlans = list(_view(text).vlans)
+    for vid, vname in expected_vlans:
+        if vname is None:
+            assert any(v.id == vid for v in vlans)
+        else:
+            assert any(v.id == vid and v.name == vname for v in vlans)
