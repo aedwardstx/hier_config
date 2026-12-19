@@ -9,7 +9,7 @@
 
 use crate::common::{
     assert_all, assert_eqs, assert_full_reversibility, assert_zero_residual_and_lossless,
-    render_lines, residual_lines, v6_pfx,
+    render_lines, v6_pfx,
 };
 use hier_config_core::Platform;
 use hier_config_ir::SwitchportMode;
@@ -185,10 +185,19 @@ interface Ethernet1
         "interface defaults must never create a bogus NeutralInterface"
     );
     assert!(lowered.neutral.interfaces.contains_key("Ethernet1"));
+    assert!(lowered.residual.is_empty());
 
-    let res = residual_lines(&lowered);
-    for expected in ["interface defaults", "mtu 9214", "shutdown"] {
-        assert!(res.iter().any(|l| l.trim() == expected), "{expected}");
+    let defaults_ext = &lowered
+        .vendor_ext
+        .as_ref()
+        .expect("vendor_ext")
+        .data()
+        .stanzas["interface defaults"];
+    for expected in ["mtu 9214", "shutdown"] {
+        assert!(
+            defaults_ext.iter().any(|l| l.trim() == expected),
+            "{expected}"
+        );
     }
 }
 

@@ -693,11 +693,17 @@ fn lower_cisco_style_management(tree: &Tree, ctx: &mut LowerCtx<'_>) {
             ctx.m().identity.timezone = Some(r.trim().to_string());
             return true;
         }
-        if let Some(r) = line.strip_prefix("banner login ") {
+        if let Some(r) = line
+            .strip_prefix("banner login ")
+            .or_else(|| line.strip_prefix("banner login\n"))
+        {
             ctx.m().identity.login_banner = Some(r.trim().to_string());
             return true;
         }
-        if let Some(r) = line.strip_prefix("banner motd ") {
+        if let Some(r) = line
+            .strip_prefix("banner motd ")
+            .or_else(|| line.strip_prefix("banner motd\n"))
+        {
             ctx.m().identity.motd_banner = Some(r.trim().to_string());
             return true;
         }
@@ -1805,10 +1811,23 @@ fn emit_cisco_style_management(
     em.ros(&[
         (dom_kw, id.domain_name.as_deref()),
         ("clock timezone", id.timezone.as_deref()),
-        ("banner login", id.login_banner.as_deref()),
-        ("banner motd", id.motd_banner.as_deref()),
         ("ntp source", tn.ntp_source_iface.as_deref()),
     ])?;
+    for (kw, banner) in [
+        ("banner login", id.login_banner.as_deref()),
+        ("banner motd", id.motd_banner.as_deref()),
+    ] {
+        if let Some(val) = banner {
+            if platform == Platform::AristaEos
+                && val.contains('\n')
+                && val.trim_end().ends_with("EOF")
+            {
+                em.r(&format!("{kw}\n{val}"))?;
+            } else {
+                em.r(&format!("{kw} {val}"))?;
+            }
+        }
+    }
     for dom in &id.domain_search {
         rf!(em, "{list_kw} {dom}");
     }

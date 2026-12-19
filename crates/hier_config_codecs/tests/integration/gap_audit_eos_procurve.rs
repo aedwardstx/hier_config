@@ -8,8 +8,9 @@
 
 use crate::common::{
     assert_all, assert_eqs, assert_full_reversibility, assert_lines_contain_all,
-    assert_zero_residual_and_lossless, ip4, ipv4_acl, ipv6_acl, residual_lines, svc,
+    assert_zero_residual_and_lossless, ip4, ipv4_acl, ipv6_acl, svc,
 };
+use hier_config_codecs::preprocess_config_text;
 use hier_config_core::Platform;
 use hier_config_ir::{AclAction, IpPrefix, IpProtocol, StpMode};
 
@@ -103,16 +104,18 @@ router bgp 65001
         assert!(nbr.send_community && nbr.next_hop_self);
     }
 
-    // Unmodeled BGP knobs (`update wait-install`, `bfd`, `maximum-routes`) are
-    // preserved losslessly in residual rather than silently dropped.
-    assert_lines_contain_all(
-        &residual_lines(&lowered),
-        &[
-            "update wait-install",
-            "neighbor SPINE bfd",
-            "neighbor SPINE maximum-routes 12000",
-        ],
-    );
+    // BGP `maximum-routes` is modeled in Ring 1 (`BgpMaximumPrefix`), while EOS
+    // `update wait-install` and `neighbor <pg> bfd` are captured in Ring 2
+    // `VendorExtension` stanzas with zero residual.
+    assert_eq!(pg.maximum_prefix.map(|m| m.limit), Some(12000));
+    assert!(lowered.residual.is_empty());
+    let bgp_ext = &lowered
+        .vendor_ext
+        .as_ref()
+        .expect("vendor_ext")
+        .data()
+        .stanzas["router bgp 65001"];
+    assert_lines_contain_all(bgp_ext, &["update wait-install", "neighbor SPINE bfd"]);
 }
 
 #[test]
@@ -133,9 +136,14 @@ interface Ethernet1
         "interface defaults must not create a bogus NeutralInterface"
     );
     assert!(lowered.neutral.interfaces.contains_key("Ethernet1"));
-    let res = residual_lines(&lowered);
-    assert!(res.iter().any(|l| l.trim() == "interface defaults"));
-    assert!(res.iter().any(|l| l.trim() == "shutdown"));
+    assert!(lowered.residual.is_empty());
+    let defaults_ext = &lowered
+        .vendor_ext
+        .as_ref()
+        .expect("vendor_ext")
+        .data()
+        .stanzas["interface defaults"];
+    assert!(defaults_ext.iter().any(|l| l.trim() == "shutdown"));
 }
 
 #[test]
@@ -236,4 +244,159 @@ vlan 10
         v6_acl.lines[0].dst_ports[0].start() => 443; v6_acl.lines[1].protocol => IpProtocol::Icmpv6;
         lowered.neutral.interfaces["Vlan10"].ingress_ipv6_acl() => Some("V6_EDGE");
     );
+}
+
+#[test]
+fn arista_eos_evpn_vxlan_ebgp_multicast_banner_and_defaults_zero_residual() {
+    let raw = "\
+hostname eos-synth-leaf
+ip dhcp relay information option
+sflow interface egress enable default
+interface defaults
+ mtu 9214
+ ethernet
+  shutdown
+banner login
+####################################
+Authorized access only.
+####################################
+EOF
+vlan 10
+ name CORP_DATA
+vlan 20
+ name TENANT_A
+vrf instance TENANT
+ip routing vrf TENANT
+ip prefix-list PL-UNDERLAY
+ seq 10 permit 198.51.100.0/24 le 32
+ip community-list regexp CL-TENANT permit 65100:[0-9]+
+route-map RM-EVPN-IN permit 10
+ match ip address prefix-list PL-UNDERLAY
+ set local-preference 200
+interface Loopback0
+ ip address 198.51.100.1/32
+interface Loopback1
+ ip address 198.51.100.2/32
+interface Port-Channel1
+ bfd per-link
+ switchport mode trunk
+ switchport trunk allowed vlan 10,20
+interface Vlan10
+ vrf TENANT
+ ip address virtual 192.0.2.1/24
+interface Vxlan1
+ description SYNTH_LEAF_VTEP
+ vxlan source-interface Loopback0
+ vxlan mlag source-interface Loopback1
+ vxlan virtual-router encapsulation mac-address mlag-system-id
+ vxlan udp-port 4789
+ vxlan vlan 10 vni 10010
+ vxlan vlan 10 multicast group 239.1.1.10
+ vxlan vrf TENANT vni 50001
+ vxlan vrf TENANT multicast group 239.1.2.1
+router bgp 65101
+ router-id 198.51.100.1
+ update wait-install
+ neighbor EVPN-OVERLAY peer group
+ neighbor EVPN-OVERLAY remote-as 65100
+ neighbor EVPN-OVERLAY update-source Loopback0
+ neighbor EVPN-OVERLAY next-hop-unchanged
+ neighbor EVPN-OVERLAY bfd
+ neighbor EVPN-OVERLAY maximum-routes 0 warning-limit 12000
+ neighbor UNDERLAY peer group
+ neighbor UNDERLAY remote-as 65100
+ neighbor UNDERLAY maximum-routes 256000
+ neighbor 198.51.100.254 peer group EVPN-OVERLAY
+ neighbor 203.0.113.2 peer group UNDERLAY
+ neighbor 203.0.113.6 remote-as 65200
+ neighbor 203.0.113.6 bfd
+ neighbor 203.0.113.6 route-map RM-EVPN-IN in
+ neighbor 203.0.113.6 maximum-routes 5 warning-limit 80 percent
+ address-family evpn
+  neighbor EVPN-OVERLAY activate
+ address-family ipv4
+  no neighbor EVPN-OVERLAY activate
+ vrf TENANT
+  rd 198.51.100.1:50001
+  route-target import evpn 65101:50001
+  route-target export evpn 65101:50001
+  evpn multicast
+  update wait-install
+  redistribute connected
+";
+    let preprocessed = preprocess_config_text(Platform::AristaEos, raw);
+    assert!(
+        !preprocessed.contains("^C"),
+        "EOS EOF-terminated banner must not emit a stray ^C"
+    );
+    let lowered = assert_zero_residual_and_lossless(Platform::AristaEos, &preprocessed);
+
+    // Banner lowered cleanly into management identity.
+    let login_banner = lowered
+        .neutral
+        .management
+        .as_ref()
+        .and_then(|m| m.identity.login_banner.as_deref())
+        .expect("login banner");
+    assert!(login_banner.contains("Authorized access only."));
+    assert!(login_banner.ends_with("EOF"));
+
+    // VXLAN L2 & L3 VNIs including underlay multicast groups.
+    let vnis = lowered.neutral.vxlan_vnis().expect("vxlan vnis");
+    assert_eq!(vnis[&10010].vlan, Some(10));
+    assert_eq!(vnis[&10010].multicast_group, Some(ip4(239, 1, 1, 10)));
+    assert!(vnis[&50001].is_l3);
+    assert_eq!(vnis[&50001].vrf.as_deref(), Some("TENANT"));
+    assert_eq!(vnis[&50001].multicast_group, Some(ip4(239, 1, 2, 1)));
+
+    // BGP maximum-routes, EVPN peer-group activation, and policy references.
+    let default_bgp = lowered
+        .neutral
+        .routing
+        .bgp_processes
+        .iter()
+        .find(|p| p.vrf == "default")
+        .expect("default bgp");
+    assert_eq!(
+        default_bgp.peer_groups["EVPN-OVERLAY"]
+            .maximum_prefix
+            .map(|m| m.limit),
+        Some(0)
+    );
+    assert_eq!(
+        default_bgp.peer_groups["UNDERLAY"]
+            .maximum_prefix
+            .map(|m| m.limit),
+        Some(256_000)
+    );
+    let edge_nbr = &default_bgp.neighbors[&ip4(203, 0, 113, 6)];
+    let edge_mp = edge_nbr.maximum_prefix.expect("edge maximum-routes");
+    assert_eq!(edge_mp.limit, 5);
+    assert_eq!(edge_mp.threshold_pct, Some(80));
+    assert_eq!(
+        default_bgp.neighbors[&ip4(198, 51, 100, 254)].activated,
+        Some(true)
+    );
+    assert!(
+        lowered
+            .neutral
+            .policy
+            .prefix_lists
+            .contains_key("PL-UNDERLAY")
+    );
+    assert!(
+        lowered
+            .neutral
+            .policy
+            .community_lists
+            .contains_key("CL-TENANT")
+    );
+    assert!(
+        lowered
+            .neutral
+            .policy
+            .route_policies
+            .contains_key("RM-EVPN-IN")
+    );
+    assert!(lowered.neutral.vlans().expect("vlans").contains_key(&10));
 }

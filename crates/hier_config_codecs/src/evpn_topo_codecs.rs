@@ -356,6 +356,8 @@ struct EosVxlanAccum {
     udp_port: u16,
     global_flood_vteps: BTreeSet<IpAddr>,
     per_vlan_flood: Vec<(u16, Vec<IpAddr>)>,
+    per_vrf_mcast: Vec<(String, IpAddr)>,
+    per_vlan_mcast: Vec<(u16, IpAddr)>,
     created_vnis: Vec<u32>,
 }
 
@@ -414,6 +416,18 @@ fn lower_eos_vxlan_leaf(text: &str, model: &mut NeutralConfig, acc: &mut EosVxla
                 }
             }
         }
+        ["vxlan", "vrf", vrf_name, "multicast", "group", ip_s] => {
+            if let Ok(ip) = ip_s.parse::<IpAddr>() {
+                acc.per_vrf_mcast.push(((*vrf_name).to_string(), ip));
+                return true;
+            }
+        }
+        ["vxlan", "vlan", vlan_s, "multicast", "group", ip_s] => {
+            if let (Ok(vlan), Ok(ip)) = (vlan_s.parse::<u16>(), ip_s.parse::<IpAddr>()) {
+                acc.per_vlan_mcast.push((vlan, ip));
+                return true;
+            }
+        }
         _ => {}
     }
     false
@@ -456,6 +470,22 @@ pub fn lower_eos_vxlan_stanza(
         }
     }
 
+    for (vrf_name, mcast_ip) in acc.per_vrf_mcast {
+        for cfg in model.overlays_mut().vxlan_vnis.values_mut() {
+            if cfg.is_l3 && cfg.vrf.as_deref() == Some(vrf_name.as_str()) {
+                cfg.multicast_group = Some(mcast_ip);
+            }
+        }
+    }
+
+    for (vlan, mcast_ip) in acc.per_vlan_mcast {
+        for cfg in model.overlays_mut().vxlan_vnis.values_mut() {
+            if !cfg.is_l3 && cfg.vlan == Some(vlan) {
+                cfg.multicast_group = Some(mcast_ip);
+            }
+        }
+    }
+
     mark_if_empty(tree, node_id, consumed);
 }
 
@@ -489,9 +519,23 @@ pub fn emit_eos_vxlan(tree: &mut Tree, model: &NeutralConfig) -> Result<(), Rend
         if cfg.is_l3 {
             if let Some(vrf) = &cfg.vrf {
                 add_line(tree, parent, &format!("vxlan vrf {vrf} vni {}", cfg.vni))?;
+                if let Some(mcast) = cfg.multicast_group {
+                    add_line(
+                        tree,
+                        parent,
+                        &format!("vxlan vrf {vrf} multicast group {mcast}"),
+                    )?;
+                }
             }
         } else if let Some(vlan) = cfg.vlan {
             add_line(tree, parent, &format!("vxlan vlan {vlan} vni {}", cfg.vni))?;
+            if let Some(mcast) = cfg.multicast_group {
+                add_line(
+                    tree,
+                    parent,
+                    &format!("vxlan vlan {vlan} multicast group {mcast}"),
+                )?;
+            }
             if !cfg.flood_vteps.is_empty() {
                 let vteps: Vec<String> = cfg.flood_vteps.iter().map(ToString::to_string).collect();
                 add_line(

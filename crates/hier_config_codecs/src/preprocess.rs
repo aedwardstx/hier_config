@@ -416,6 +416,7 @@ impl BannerTracker {
     fn feed_line(&mut self, raw_line: &str) {
         let trimmed = raw_line.trim();
         if trimmed.starts_with('^')
+            || (self.raw_delim.is_empty() && trimmed == "EOF")
             || self.end_lines.contains(trimmed)
             || self.end_contains.iter().any(|c| trimmed.contains(c))
         {

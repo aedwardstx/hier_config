@@ -8478,6 +8478,9 @@
             "type": "string"
           }
         },
+        "multicast_group": {
+          "type": "string"
+        },
         "route_distinguisher": {
           "type": "string"
         },
