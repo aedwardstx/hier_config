@@ -1352,6 +1352,16 @@ fn emit_interfaces(tree: &mut Tree, model: &NeutralConfig) -> Result<(), RenderE
         let parent = ios_family::add_line_f(tree, tree.root, &format!("interface {}", iface.name))?;
         emit_interface_l2_and_general(tree, parent, iface)?;
         ios_family::emit_interface_l3_and_acls(tree, parent, iface, IosDialect::AristaEos)?;
+        if let Some(donor) = iface.unnumbered_donor() {
+            ios_family::add_line_f(tree, parent, &format!("ip address unnumbered {donor}"))?;
+        }
+        if iface
+            .l3
+            .as_deref()
+            .is_some_and(|l3| l3.ipv4_forwarding_enabled)
+        {
+            ios_family::add_line_f(tree, parent, "ipv6 enable")?;
+        }
         for ospf in &model.routing.ospf_processes {
             if let Some(&area) = ospf.interface_areas.get(&iface.name) {
                 ios_family::add_line_f(tree, parent, &format!("ip ospf area {area}"))?;
@@ -1710,6 +1720,29 @@ fn lower_bgp_stanza(
                 consumed,
                 false,
             );
+            continue;
+        }
+        if child_text == "address-family evpn" {
+            let mut all_ok = true;
+            for af_cid in tree.arena[cid].children.iter() {
+                let af_text = tree.arena[af_cid].text.trim();
+                let toks: Vec<&str> = af_text.split_whitespace().collect();
+                if let ["neighbor", peer_s, "activate"] = toks.as_slice()
+                    && let Ok(ip) = peer_s.parse::<IpAddr>()
+                {
+                    default_proc
+                        .neighbors
+                        .entry(ip)
+                        .or_insert_with(|| hier_config_ir::BgpNeighbor::new(ip))
+                        .activated = Some(true);
+                    consumed.mark(af_cid);
+                } else {
+                    all_ok = false;
+                }
+            }
+            if all_ok {
+                consumed.mark(cid);
+            }
             continue;
         }
         if matches!(

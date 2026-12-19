@@ -132,6 +132,7 @@ impl PlatformCodec for CiscoNxosCodec {
             &model.policy.community_lists,
             IosDialect::CiscoNxos,
         )?;
+        ios_family::emit_as_path_lists(&mut tree, &model.policy.as_path_lists, false)?;
         ios_family::emit_route_policies(
             &mut tree,
             &model.policy.route_policies,
@@ -637,6 +638,12 @@ fn lower_nxos_routing_root(
         consumed.mark(child_id);
         return;
     }
+    if text.starts_with("ip as-path access-list ") {
+        if is_leaf && ios_family::lower_as_path_list_line(text, model) {
+            consumed.mark(child_id);
+        }
+        return;
+    }
     if text.starts_with("ip prefix-list ") {
         if is_leaf && ios_family::lower_prefix_list_line(text, model) {
             consumed.mark(child_id);
@@ -906,7 +913,8 @@ fn lower_interface_stanza(
         let text = child.text.trim();
         if !child.is_leaf() {
             if let Some(group_s) = text.strip_prefix("hsrp ")
-                && let Ok(group_id) = group_s.trim().parse::<u16>()
+                && let Some(id_tok) = group_s.split_whitespace().next()
+                && let Ok(group_id) = id_tok.parse::<u16>()
             {
                 lower_nxos_hsrp_stanza(tree, child_id, group_id, iface, consumed);
             }

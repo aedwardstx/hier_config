@@ -694,6 +694,8 @@ fn lower_fortios_policy_leaf(
                 rule.webfilter_profile = Some(profile.to_string());
             }
         }
+        "nat" | "ippool" => return matches!(rest.trim(), "enable" | "disable"),
+        "poolname" | "comments" => return !strip_quotes(rest).is_empty(),
         _ => return lower_fortios_policy_flags(key, rest.trim(), rule),
     }
     true

@@ -270,6 +270,9 @@ fn lower_network_object_group(
                 if let Ok(prefix) = cidr.parse::<Ipv4Prefix>() {
                     group.prefixes.push(prefix);
                     consumed.mark(cid);
+                } else if let Ok(v6) = cidr.parse::<hier_config_ir::Ipv6Prefix>() {
+                    group.ipv6_prefixes.push(v6);
+                    consumed.mark(cid);
                 }
             }
             [ip_s, mask_s] => {
@@ -640,6 +643,9 @@ fn emit_network_object_groups(tree: &mut Tree, model: &NeutralConfig) -> Result<
                 format!("{} {}", prefix.addr(), prefix.mask())
             };
             add_line(tree, parent, &line)?;
+        }
+        for prefix in &group.ipv6_prefixes {
+            add_line(tree, parent, &prefix.to_string())?;
         }
         for nested in &group.nested_groups {
             add_line(tree, parent, &format!("group-object {nested}"))?;

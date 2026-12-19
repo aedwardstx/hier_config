@@ -681,17 +681,35 @@ fn lower_xr_sr_dynamic_block(
     max_metric: &mut Option<u64>,
     consumed: &mut ConsumedNodes,
 ) -> bool {
-    lower_leaf_block(tree, dyn_id, consumed, |toks| match toks {
-        ["metric", "type", mt] | ["metric", mt] => TeMetricType::parse_token(mt).is_some_and(|p| {
-            *metric_type = p;
-            true
-        }),
-        ["metric", "margin", ..] => true,
-        ["bounds", "cumulative", "type", _, v_s] => v_s.parse::<u64>().is_ok_and(|v| {
-            *max_metric = Some(v);
-            true
-        }),
-        _ => false,
+    lower_block(tree, dyn_id, consumed, |cid, text, c| {
+        let toks: Vec<&str> = text.split_whitespace().collect();
+        match toks.as_slice() {
+            ["metric", "type", mt] | ["metric", mt] => {
+                TeMetricType::parse_token(mt).is_some_and(|p| {
+                    *metric_type = p;
+                    c.mark(cid);
+                    true
+                })
+            }
+            ["metric"] => lower_leaf_block(tree, cid, c, |mtoks| match mtoks {
+                ["type", mt] => TeMetricType::parse_token(mt).is_some_and(|p| {
+                    *metric_type = p;
+                    true
+                }),
+                ["margin", ..] => true,
+                _ => false,
+            }),
+            ["metric", "margin", ..] => {
+                c.mark(cid);
+                true
+            }
+            ["bounds", "cumulative", "type", _, v_s] => v_s.parse::<u64>().is_ok_and(|v| {
+                *max_metric = Some(v);
+                c.mark(cid);
+                true
+            }),
+            _ => false,
+        }
     })
 }
 

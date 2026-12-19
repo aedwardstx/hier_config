@@ -2316,7 +2316,9 @@ fn lower_bgp_process(
             }
             continue;
         }
-        if lower_bgp_child(child_text, &mut default_proc, &mut Vec::new()) {
+        if child_text == "exit-address-family"
+            || lower_bgp_child(child_text, &mut default_proc, &mut Vec::new())
+        {
             consumed.mark(child_id);
         }
     }
@@ -2880,11 +2882,12 @@ fn lower_top_routing_and_secrets(
         }
         return;
     }
-    if text.starts_with("ip prefix-list ") {
+    if text.starts_with("ip prefix-list ") || text.starts_with("ipv6 prefix-list ") {
         if ios_family::lower_prefix_list_line(text, model) {
             consumed.mark(top_id);
             if let Some(pl_name) = text
                 .strip_prefix("ip prefix-list ")
+                .or_else(|| text.strip_prefix("ipv6 prefix-list "))
                 .and_then(|r| r.split_whitespace().next())
             {
                 consumed.record_definition(
@@ -3087,7 +3090,7 @@ fn lower_isis_process(
 
     for child_id in tree.arena[isis_id].children.iter() {
         let child = tree.arena[child_id].text.trim();
-        if lower_isis_child(child, &mut proc, model, consumed) {
+        if child == "exit-address-family" || lower_isis_child(child, &mut proc, model, consumed) {
             consumed.mark(child_id);
         } else if child == "address-family ipv6" || child == "address-family ipv6 unicast" {
             proc.ipv6_enabled = true;
