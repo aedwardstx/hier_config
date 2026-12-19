@@ -1,7 +1,7 @@
 //! Regression tests for Batfish P1 High-Ease Cisco IOS/XR/ASA & Arista EOS codec issues:
 //! #5462, #8610, #8232, #6322, #8265, #7137, #8645, #8644, #6007, #9015, #8083, #5984, #5223.
 
-use crate::common::{has_def, ip4, lower_raw, render_and_relower};
+use crate::common::{has_def, has_ref, ip4, ipv4_acl, lower_raw, render_and_relower, svc_group};
 use hier_config_codecs::parse_cisco_asa_config;
 use hier_config_core::Platform;
 use hier_config_ir::{
@@ -122,11 +122,7 @@ ip access-list EDGE_IN
    40 deny ip any any ttl range 1 10 tracked log
 ";
     let ir = lower_raw(Platform::AristaEos, cfg);
-    let acl = ir
-        .neutral
-        .ipv4_acls()
-        .and_then(|m| m.get("EDGE_IN"))
-        .expect("EDGE_IN ACL");
+    let acl = ipv4_acl(&ir.neutral, "EDGE_IN");
     assert_eq!(
         acl.lines.len(),
         4,
@@ -211,28 +207,14 @@ router isis CORE
  fast-reroute per-prefix level-2 route-map RM_FRR
 ";
     let ir = lower_raw(Platform::CiscoIos, cfg);
-    let referenced_rms: Vec<&str> = ir
-        .neutral
-        .structure_references
-        .iter()
-        .flat_map(|v| v.iter())
-        .filter(|r| r.target.kind == StructureKind::RoutePolicy)
-        .map(|r| r.target.name.as_str())
-        .collect();
-
-    assert!(
-        referenced_rms.contains(&"RM_CONN"),
-        "redistribute connected route-map must be tracked"
-    );
-    assert!(
-        referenced_rms.contains(&"RM_BGP"),
-        "redistribute bgp route-map must be tracked"
-    );
-    assert!(
-        referenced_rms.contains(&"RM_FRR"),
-        "fast-reroute per-prefix route-map must be tracked"
-    );
-    assert!(!referenced_rms.contains(&"RM_UNUSED"));
+    for rm in ["RM_CONN", "RM_BGP", "RM_FRR"] {
+        assert!(has_ref(&ir.neutral, StructureKind::RoutePolicy, rm), "{rm}");
+    }
+    assert!(!has_ref(
+        &ir.neutral,
+        StructureKind::RoutePolicy,
+        "RM_UNUSED"
+    ));
 }
 
 #[test]
@@ -260,11 +242,7 @@ ip nat inside source route-map NAT_RM pool PUB_POOL vrf CUST reversible
     assert_eq!(r1.vrf.as_deref(), Some("CUST"));
 
     assert!(
-        ir.neutral
-            .structure_references
-            .iter()
-            .flat_map(|v| v.iter())
-            .any(|r| { r.target == StructureId::new(StructureKind::RoutePolicy, "NAT_RM") }),
+        has_ref(&ir.neutral, StructureKind::RoutePolicy, "NAT_RM"),
         "NAT route-map reference must be recorded"
     );
 }
@@ -418,10 +396,7 @@ object-group service WEB_PORTS tcp
 access-list outside_in extended permit tcp any4 host 192.0.2.10 object-group WEB_PORTS
 ";
     let model = parse_cisco_asa_config(cfg);
-    let acl = model
-        .ipv4_acls()
-        .and_then(|m| m.get("outside_in"))
-        .expect("outside_in ACL");
+    let acl = ipv4_acl(&model, "outside_in");
     assert_eq!(acl.lines.len(), 1);
     let line = &acl.lines[0];
     assert_eq!(line.protocol, IpProtocol::Tcp);
@@ -490,10 +465,7 @@ object-group protocol TCP_UDP_ICMP
 access-list outside_in extended permit object-group TCP_UDP_ICMP any4 host 192.0.2.53 eq domain
 ";
     let model = parse_cisco_asa_config(cfg);
-    let acl = model
-        .ipv4_acls()
-        .and_then(|m| m.get("outside_in"))
-        .expect("outside_in ACL");
+    let acl = ipv4_acl(&model, "outside_in");
     assert_eq!(
         acl.lines.len(),
         3,
@@ -525,13 +497,7 @@ access-list vpn_in extended permit object ip any4 any4
 ";
     let model = parse_cisco_asa_config(cfg);
     for builtin in ["icmp", "tcp", "udp", "ip", "esp", "ah", "gre"] {
-        assert!(
-            model
-                .security
-                .as_deref()
-                .is_some_and(|s| s.service_object_groups.contains_key(builtin)),
-            "built-in ASA service object '{builtin}' must be pre-populated"
-        );
+        let _ = svc_group(&model, builtin);
         assert!(
             has_def(&model, StructureKind::ServiceObjectGroup, builtin),
             "built-in ASA service object '{builtin}' must be in defined_structures"
@@ -556,10 +522,7 @@ access-list vpn_in extended permit object ip any4 any4
         "built-in service object references must not be flagged undefined: {undefined:?}"
     );
 
-    let acl = model
-        .ipv4_acls()
-        .and_then(|m| m.get("vpn_in"))
-        .expect("vpn_in ACL");
+    let acl = ipv4_acl(&model, "vpn_in");
     let protos: Vec<IpProtocol> = acl.lines.iter().map(|l| l.protocol).collect();
     assert_eq!(
         protos,

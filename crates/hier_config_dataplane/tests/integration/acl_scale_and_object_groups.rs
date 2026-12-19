@@ -25,6 +25,10 @@ use crate::common::{
 const _: () = assert!(size_of::<PackedIpv4AclLine>() <= 32);
 const _: () = assert!(size_of::<PackedIpv6AclLine>() <= 56);
 
+const fn v4a(a: u8, b: u8, c: u8, d: u8) -> Ipv4Addr {
+    Ipv4Addr::new(a, b, c, d)
+}
+
 const fn udp_flow(src: Ipv4Addr, dst: Ipv4Addr, dst_port: u16) -> hier_config_dataplane::Flow {
     udp_flow_v4(src, dst, 50000, dst_port)
 }
@@ -281,46 +285,13 @@ fn non_expanding_3d_object_group_100m_combinations_fdd_and_concrete_agreement() 
     );
 
     let probe_flows = [
-        tcp_flow(
-            Ipv4Addr::new(10, 10, 1, 200),
-            Ipv4Addr::new(10, 20, 2, 100),
-            54321,
-            8025,
-        ),
-        udp_flow(
-            Ipv4Addr::new(10, 10, 3, 231),
-            Ipv4Addr::new(10, 20, 3, 231),
-            9049,
-        ),
-        tcp_flow(
-            Ipv4Addr::new(10, 10, 0, 5),
-            Ipv4Addr::new(10, 20, 0, 5),
-            40000,
-            8005,
-        ),
-        tcp_flow(
-            Ipv4Addr::new(10, 10, 3, 232),
-            Ipv4Addr::new(10, 20, 0, 1),
-            40000,
-            8000,
-        ),
-        tcp_flow(
-            Ipv4Addr::new(10, 10, 0, 1),
-            Ipv4Addr::new(10, 20, 3, 232),
-            40000,
-            8000,
-        ),
-        tcp_flow(
-            Ipv4Addr::new(10, 10, 0, 1),
-            Ipv4Addr::new(10, 20, 0, 1),
-            40000,
-            8050,
-        ),
-        udp_flow(
-            Ipv4Addr::new(10, 10, 0, 1),
-            Ipv4Addr::new(10, 20, 0, 1),
-            8000,
-        ),
+        tcp_flow(v4a(10, 10, 1, 200), v4a(10, 20, 2, 100), 54321, 8025),
+        udp_flow(v4a(10, 10, 3, 231), v4a(10, 20, 3, 231), 9049),
+        tcp_flow(v4a(10, 10, 0, 5), v4a(10, 20, 0, 5), 40000, 8005),
+        tcp_flow(v4a(10, 10, 3, 232), v4a(10, 20, 0, 1), 40000, 8000),
+        tcp_flow(v4a(10, 10, 0, 1), v4a(10, 20, 3, 232), 40000, 8000),
+        tcp_flow(v4a(10, 10, 0, 1), v4a(10, 20, 0, 1), 40000, 8050),
+        udp_flow(v4a(10, 10, 0, 1), v4a(10, 20, 0, 1), 8000),
     ];
 
     for flow in probe_flows {
@@ -403,23 +374,9 @@ fn cyclic_object_group_guard_fdd_bdd_and_concrete_agree() {
     assert!(bdd_compiled.effective_line_bdds[0].is_false());
 
     let flows = [
-        tcp_flow(
-            Ipv4Addr::new(192, 0, 2, 10),
-            Ipv4Addr::new(203, 0, 113, 5),
-            44444,
-            443,
-        ),
-        udp_flow(
-            Ipv4Addr::new(198, 51, 100, 20),
-            Ipv4Addr::new(203, 0, 113, 5),
-            53,
-        ),
-        tcp_flow(
-            Ipv4Addr::new(198, 51, 100, 20),
-            Ipv4Addr::new(203, 0, 113, 5),
-            44444,
-            22,
-        ),
+        tcp_flow(v4a(192, 0, 2, 10), v4a(203, 0, 113, 5), 44444, 443),
+        udp_flow(v4a(198, 51, 100, 20), v4a(203, 0, 113, 5), 53),
+        tcp_flow(v4a(198, 51, 100, 20), v4a(203, 0, 113, 5), 44444, 22),
     ];
 
     for flow in flows {

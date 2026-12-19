@@ -8,19 +8,19 @@ use std::net::{IpAddr, Ipv4Addr};
 
 use hier_config_dataplane::{Dataplane, RouteProtocol};
 use hier_config_ir::{
-    AclAction, AsPathAccessList, AsPathAccessListEntry, BgpAggregate, BgpNeighbor, BgpOrigin,
-    BgpPeerGroup, BgpProcess, CommunityList, CommunityListEntry, DEFAULT_VRF, EigrpProcess,
-    EigrpRedistributeEntry, EigrpSeedMetric, NeutralDeviceConfig, OspfAdvancedConfig,
-    OspfExternalMetricType, OspfRedistributePolicy, OspfRedistributeSource, RoutePolicy,
-    RoutePolicyAction, RoutePolicyContext, RoutePolicyStatement, StaticRouteNextHop,
-    evaluate_route_policy,
+    AclAction, BgpAggregate, BgpNeighbor, BgpOrigin, BgpPeerGroup, BgpProcess, CommunityList,
+    CommunityListEntry, DEFAULT_VRF, EigrpProcess, EigrpRedistributeEntry, EigrpSeedMetric,
+    NeutralDeviceConfig, OspfAdvancedConfig, OspfExternalMetricType, OspfRedistributePolicy,
+    OspfRedistributeSource, RoutePolicy, RoutePolicyAction, RoutePolicyContext,
+    RoutePolicyStatement, StaticRouteNextHop, evaluate_route_policy,
 };
 use hier_config_topology::{ExternalBgpAnnouncement, NetworkSnapshot};
 
 use crate::common::{
-    add_iface, add_vrf, add_vrf_iface, dataplane_from_devices, insert_policy, insert_prefix_list,
-    ip_pfx, ip4, make_bgp_device, make_bgp_neighbor_comm, make_device, make_eigrp, make_ospf,
-    make_policy, pl_entry, static_ip, static_route,
+    add_as_path_list, add_iface, add_vrf, add_vrf_iface, bgp_has, bgp_has_vrf, bgp_nbr_mut,
+    bgp_route, dataplane_from_devices, insert_policy, insert_prefix_list, ip_pfx, ip4,
+    make_bgp_device, make_bgp_neighbor_comm, make_device, make_eigrp, make_ospf, make_policy,
+    pl_entry, rib_has, rib_routes, static_ip, static_route,
 };
 
 fn bgp_dev(
@@ -32,6 +32,49 @@ fn bgp_dev(
     neighbors: &[(IpAddr, u32)],
 ) -> NeutralDeviceConfig {
     make_bgp_device(name, ifaces, asn, rid, networks, neighbors, true)
+}
+
+fn bgp_dev_rid(
+    name: &str,
+    ifaces: &[(&str, &str)],
+    asn: u32,
+    rid: u8,
+    networks: &[&str],
+    neighbors: &[(IpAddr, u32)],
+) -> NeutralDeviceConfig {
+    bgp_dev(
+        name,
+        ifaces,
+        asn,
+        Ipv4Addr::new(rid, rid, rid, rid),
+        networks,
+        neighbors,
+    )
+}
+
+fn bgp_leaf(
+    name: &str,
+    link: &str,
+    lo_net: Option<(&str, &str)>,
+    asn: u32,
+    rid: u8,
+    peer: (IpAddr, u32),
+) -> NeutralDeviceConfig {
+    let mut ifaces = vec![("GigabitEthernet0/0", link)];
+    let mut nets = Vec::new();
+    if let Some((lo, net)) = lo_net {
+        ifaces.push(("Loopback0", lo));
+        if !net.is_empty() {
+            nets.push(net);
+        }
+    }
+    bgp_dev_rid(name, &ifaces, asn, rid, &nets, &[peer])
+}
+
+fn set_confed(dev: &mut NeutralDeviceConfig, id: u32, peers: &[u32]) {
+    let b = &mut dev.neutral.routing.bgp_processes[0];
+    b.confederation_id = Some(id);
+    b.confederation_peers = peers.to_vec();
 }
 
 fn ext_bgp_ann(
@@ -57,17 +100,41 @@ fn ext_bgp_ann(
     }
 }
 
-fn add_as_path_list(dev: &mut NeutralDeviceConfig, name: &str, regex: &str) {
-    dev.neutral.policy_mut().as_path_lists.insert(
-        name.to_string(),
-        AsPathAccessList {
-            name: name.to_string(),
-            entries: vec![AsPathAccessListEntry {
-                action: AclAction::Permit,
-                regex: regex.to_string(),
-            }],
-        },
+fn eigrp_leaf(name: &str, link: &str, lo: &str, asn: u32, nets: &[&str]) -> NeutralDeviceConfig {
+    let mut d = make_device(name);
+    add_iface(&mut d, "GigabitEthernet0/0", link);
+    add_iface(&mut d, "Loopback0", lo);
+    d.neutral
+        .routing
+        .eigrp_processes
+        .push(make_eigrp(asn, nets));
+    d
+}
+
+fn ebgp_ibgp_pair() -> (NeutralDeviceConfig, NeutralDeviceConfig) {
+    let r_ext = bgp_dev(
+        "r_ext",
+        &[
+            ("GigabitEthernet0/0", "10.0.1.2/30"),
+            ("Loopback0", "198.51.100.1/24"),
+        ],
+        65_002,
+        Ipv4Addr::new(10, 0, 0, 1),
+        &["198.51.100.0/24"],
+        &[(ip4(10, 0, 1, 1), 65_001)],
     );
+    let r_ibgp = bgp_dev(
+        "r_ibgp",
+        &[
+            ("GigabitEthernet0/0", "10.0.2.2/30"),
+            ("Loopback0", "198.51.101.1/24"),
+        ],
+        65_001,
+        Ipv4Addr::new(10, 0, 0, 2),
+        &["198.51.101.0/24"],
+        &[(ip4(10, 0, 2, 1), 65_001)],
+    );
+    (r_ext, r_ibgp)
 }
 
 // ---------------------------------------------------------------------------
@@ -76,23 +143,16 @@ fn add_as_path_list(dev: &mut NeutralDeviceConfig, name: &str, regex: &str) {
 
 #[test]
 fn bgp_rejects_routes_whose_next_hop_is_local_active_interface_ip() {
-    let mut r1 = bgp_dev(
+    let mut r1 = bgp_leaf(
         "r1",
-        &[
-            ("GigabitEthernet0/0", "10.0.12.1/30"),
-            ("Loopback0", "192.0.2.1/32"),
-        ],
+        "10.0.12.1/30",
+        Some(("192.0.2.1/32", "192.0.2.1/32")),
         65_001,
-        Ipv4Addr::new(1, 1, 1, 1),
-        &["192.0.2.1/32"],
-        &[(ip4(10, 0, 12, 2), 65_002)],
+        1,
+        (ip4(10, 0, 12, 2), 65_002),
     );
     // Export policy rewrites next-hop to r2's own active Loopback0 IP (2.2.2.2)
-    r1.neutral.routing.bgp_processes[0]
-        .neighbors
-        .get_mut(&ip4(10, 0, 12, 2))
-        .expect("n12")
-        .export_policy = Some("SET_NH_TO_R2".to_string());
+    bgp_nbr_mut(&mut r1, ip4(10, 0, 12, 2)).export_policy = Some("SET_NH_TO_R2".to_string());
     insert_policy(
         &mut r1.neutral,
         "SET_NH_TO_R2",
@@ -102,16 +162,13 @@ fn bgp_rejects_routes_whose_next_hop_is_local_active_interface_ip() {
         }],
     );
 
-    let r2 = bgp_dev(
+    let r2 = bgp_leaf(
         "r2",
-        &[
-            ("GigabitEthernet0/0", "10.0.12.2/30"),
-            ("Loopback0", "2.2.2.2/32"),
-        ],
+        "10.0.12.2/30",
+        Some(("2.2.2.2/32", "")),
         65_002,
-        Ipv4Addr::new(2, 2, 2, 2),
-        &[],
-        &[(ip4(10, 0, 12, 1), 65_001)],
+        2,
+        (ip4(10, 0, 12, 1), 65_001),
     );
 
     let snap = NetworkSnapshot::new()
@@ -126,13 +183,12 @@ fn bgp_rejects_routes_whose_next_hop_is_local_active_interface_ip() {
         ));
 
     let dp = Dataplane::from_snapshot(&snap);
-    let r2_bgp = dp.bgp_routes("r2", DEFAULT_VRF);
     assert!(
-        r2_bgp.is_none_or(|t| !t.contains_key(&ip_pfx("192.0.2.1/32"))),
+        !bgp_has(&dp, "r2", "192.0.2.1/32"),
         "route with NEXT_HOP matching r2's local Loopback0 IP must be rejected"
     );
     assert!(
-        r2_bgp.is_none_or(|t| !t.contains_key(&ip_pfx("198.51.100.0/24"))),
+        !bgp_has(&dp, "r2", "198.51.100.0/24"),
         "external announcement with NEXT_HOP matching r2's local interface IP must be rejected"
     );
 }
@@ -216,26 +272,30 @@ fn bgp_next_hop_local_ip_rejection_is_strictly_vrf_scoped() {
         ));
 
     let dp = Dataplane::from_snapshot(&snap);
-    let r2_bgp = dp.bgp_routes("r2", "VRF_A").expect("r2 VRF_A bgp rib");
-
-    // (a) Same-VRF local active interface IP NEXT_HOP must be rejected.
-    assert!(
-        !r2_bgp.contains_key(&ip_pfx("198.51.101.0/24")),
-        "peer route with NEXT_HOP matching same-VRF Loopback10 IP must be rejected"
-    );
-    assert!(
-        !r2_bgp.contains_key(&ip_pfx("198.51.103.0/24")),
-        "external announcement with NEXT_HOP matching same-VRF Loopback10 IP must be rejected"
-    );
-    // (b) Different-VRF interface with the same IP must NOT reject the BGP route in VRF_A.
-    assert!(
-        r2_bgp.contains_key(&ip_pfx("198.51.100.0/24")),
-        "peer route with NEXT_HOP overlapping only VRF_B Loopback20 IP must be accepted in VRF_A"
-    );
-    assert!(
-        r2_bgp.contains_key(&ip_pfx("198.51.102.0/24")),
-        "external announcement with NEXT_HOP overlapping only VRF_B Loopback21 IP must be accepted in VRF_A"
-    );
+    for (pfx, want, msg) in [
+        (
+            "198.51.101.0/24",
+            false,
+            "peer route with same-VRF Loopback10 IP must be rejected",
+        ),
+        (
+            "198.51.103.0/24",
+            false,
+            "external announcement with same-VRF Loopback10 IP must be rejected",
+        ),
+        (
+            "198.51.100.0/24",
+            true,
+            "peer route overlapping only VRF_B Loopback20 IP must be accepted",
+        ),
+        (
+            "198.51.102.0/24",
+            true,
+            "external announcement overlapping only VRF_B Loopback21 IP must be accepted",
+        ),
+    ] {
+        assert_eq!(bgp_has_vrf(&dp, "r2", "VRF_A", pfx), want, "{msg}");
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -281,41 +341,38 @@ fn bgp_enforces_rfc1997_well_known_community_suppression() {
         })
         .collect(),
     );
+    set_confed(&mut r_src, 65_000, &[65_002]);
     let bgp_src = &mut r_src.neutral.routing.bgp_processes[0];
-    bgp_src.confederation_id = Some(65_000);
-    bgp_src.confederation_peers = vec![65_002];
     bgp_src.redistribute_connected = true;
     bgp_src.redistribute_connected_policy = Some("TAG_COMM".to_string());
 
-    let mut r_ibgp = bgp_dev(
+    let mut r_ibgp = bgp_leaf(
         "r_ibgp",
-        &[("GigabitEthernet0/0", "10.0.12.2/30")],
+        "10.0.12.2/30",
+        None,
         65_001,
-        Ipv4Addr::new(2, 2, 2, 2),
-        &[],
-        &[(ip4(10, 0, 12, 1), 65_001)],
+        2,
+        (ip4(10, 0, 12, 1), 65_001),
     );
-    r_ibgp.neutral.routing.bgp_processes[0].confederation_id = Some(65_000);
-    r_ibgp.neutral.routing.bgp_processes[0].confederation_peers = vec![65_002];
+    set_confed(&mut r_ibgp, 65_000, &[65_002]);
 
-    let mut r_confed = bgp_dev(
+    let mut r_confed = bgp_leaf(
         "r_confed",
-        &[("GigabitEthernet0/0", "10.0.13.2/30")],
+        "10.0.13.2/30",
+        None,
         65_002,
-        Ipv4Addr::new(3, 3, 3, 3),
-        &[],
-        &[(ip4(10, 0, 13, 1), 65_001)],
+        3,
+        (ip4(10, 0, 13, 1), 65_001),
     );
-    r_confed.neutral.routing.bgp_processes[0].confederation_id = Some(65_000);
-    r_confed.neutral.routing.bgp_processes[0].confederation_peers = vec![65_001];
+    set_confed(&mut r_confed, 65_000, &[65_001]);
 
-    let r_ext = bgp_dev(
+    let r_ext = bgp_leaf(
         "r_ext",
-        &[("GigabitEthernet0/0", "10.0.14.2/30")],
+        "10.0.14.2/30",
+        None,
         65_100,
-        Ipv4Addr::new(4, 4, 4, 4),
-        &[],
-        &[(ip4(10, 0, 14, 1), 65_000)],
+        4,
+        (ip4(10, 0, 14, 1), 65_000),
     );
 
     let dp = dataplane_from_devices([
@@ -353,71 +410,52 @@ fn bgp_enforces_rfc1997_well_known_community_suppression() {
 
 #[test]
 fn bgp_confederation_routes_classified_as_internal_ibgp() {
-    let mut r1 = bgp_dev(
+    let mut r1 = bgp_leaf(
         "r1",
-        &[
-            ("GigabitEthernet0/0", "10.0.12.1/30"),
-            ("Loopback0", "192.0.2.1/32"),
-        ],
+        "10.0.12.1/30",
+        Some(("192.0.2.1/32", "192.0.2.1/32")),
         65_001,
-        Ipv4Addr::new(1, 1, 1, 1),
-        &["192.0.2.1/32"],
-        &[(ip4(10, 0, 12, 2), 65_002)],
+        1,
+        (ip4(10, 0, 12, 2), 65_002),
     );
-    let b1 = &mut r1.neutral.routing.bgp_processes[0];
-    b1.confederation_id = Some(65_000);
-    b1.confederation_peers = vec![65_002];
-    b1.neighbors
-        .get_mut(&ip4(10, 0, 12, 2))
-        .expect("n12")
-        .default_originate = true;
+    set_confed(&mut r1, 65_000, &[65_002]);
+    bgp_nbr_mut(&mut r1, ip4(10, 0, 12, 2)).default_originate = true;
 
-    let mut r2 = bgp_dev(
+    let mut r2 = bgp_dev_rid(
         "r2",
         &[
             ("GigabitEthernet0/0", "10.0.12.2/30"),
             ("GigabitEthernet0/1", "10.0.23.1/30"),
         ],
         65_002,
-        Ipv4Addr::new(2, 2, 2, 2),
+        2,
         &[],
         &[(ip4(10, 0, 12, 1), 65_001), (ip4(10, 0, 23, 2), 65_002)],
     );
-    let b2 = &mut r2.neutral.routing.bgp_processes[0];
-    b2.confederation_id = Some(65_000);
-    b2.confederation_peers = vec![65_001];
-    b2.neighbors
-        .get_mut(&ip4(10, 0, 23, 2))
-        .expect("n23")
-        .next_hop_self = true;
+    set_confed(&mut r2, 65_000, &[65_001]);
+    bgp_nbr_mut(&mut r2, ip4(10, 0, 23, 2)).next_hop_self = true;
 
-    let mut r3 = bgp_dev(
+    let mut r3 = bgp_leaf(
         "r3",
-        &[("GigabitEthernet0/0", "10.0.23.2/30")],
+        "10.0.23.2/30",
+        None,
         65_002,
-        Ipv4Addr::new(3, 3, 3, 3),
-        &[],
-        &[(ip4(10, 0, 23, 1), 65_002)],
+        3,
+        (ip4(10, 0, 23, 1), 65_002),
     );
-    r3.neutral.routing.bgp_processes[0].confederation_id = Some(65_000);
-    r3.neutral.routing.bgp_processes[0].confederation_peers = vec![65_001];
+    set_confed(&mut r3, 65_000, &[65_001]);
 
     let dp = dataplane_from_devices([("r1", r1), ("r2", r2), ("r3", r3)]);
 
-    let r2_rib = dp.vrf_rib("r2", DEFAULT_VRF).expect("r2 rib");
     for pfx in ["192.0.2.1/32", "0.0.0.0/0"] {
-        let routes = r2_rib.routes_for_prefix(ip_pfx(pfx)).expect("r2 route");
+        let routes = rib_routes(&dp, "r2", pfx);
         assert_eq!(routes.len(), 1);
         assert_eq!(routes[0].protocol, RouteProtocol::Ibgp);
         assert_eq!(routes[0].admin_distance, 200);
     }
 
     // r2 must re-advertise confederation-learned route to its own sub-AS iBGP peer r3
-    let r3_host = dp
-        .vrf_rib("r3", DEFAULT_VRF)
-        .expect("r3 rib")
-        .routes_for_prefix(ip_pfx("192.0.2.1/32"))
-        .expect("r3 host route");
+    let r3_host = rib_routes(&dp, "r3", "192.0.2.1/32");
     assert_eq!(r3_host.len(), 1);
     assert_eq!(r3_host[0].protocol, RouteProtocol::Ibgp);
 }
@@ -458,7 +496,7 @@ fn bgp_ebgp_and_ibgp_multipath_limits_are_independent() {
                 "10.0.1.2/30",
                 ip4(10, 0, 1, 1),
                 65_002,
-                Ipv4Addr::new(2, 2, 2, 2),
+                2u8,
                 "198.51.100.1/24",
             ),
             (
@@ -466,7 +504,7 @@ fn bgp_ebgp_and_ibgp_multipath_limits_are_independent() {
                 "10.0.2.2/30",
                 ip4(10, 0, 2, 1),
                 65_003,
-                Ipv4Addr::new(3, 3, 3, 3),
+                3,
                 "198.51.100.2/24",
             ),
             (
@@ -474,7 +512,7 @@ fn bgp_ebgp_and_ibgp_multipath_limits_are_independent() {
                 "10.0.3.2/30",
                 ip4(10, 0, 3, 1),
                 65_001,
-                Ipv4Addr::new(4, 4, 4, 4),
+                4,
                 "198.51.101.1/24",
             ),
             (
@@ -482,7 +520,7 @@ fn bgp_ebgp_and_ibgp_multipath_limits_are_independent() {
                 "10.0.4.2/30",
                 ip4(10, 0, 4, 1),
                 65_001,
-                Ipv4Addr::new(5, 5, 5, 5),
+                5,
                 "198.51.101.2/24",
             ),
         ];
@@ -490,14 +528,7 @@ fn bgp_ebgp_and_ibgp_multipath_limits_are_independent() {
         for (name, link, peer_ip, asn, rid, net) in peers {
             devs.push((
                 name,
-                bgp_dev(
-                    name,
-                    &[("GigabitEthernet0/0", link), ("Loopback0", net)],
-                    asn,
-                    rid,
-                    &[net],
-                    &[(peer_ip, 65_001)],
-                ),
+                bgp_leaf(name, link, Some((net, net)), asn, rid, (peer_ip, 65_001)),
             ));
         }
         dataplane_from_devices(devs)
@@ -505,19 +536,8 @@ fn bgp_ebgp_and_ibgp_multipath_limits_are_independent() {
 
     for (mp_ebgp, mp_ibgp, want_ebgp, want_ibgp) in [(None, Some(2), 1, 2), (Some(2), None, 2, 1)] {
         let dp = build(mp_ebgp, mp_ibgp);
-        let rib = dp.vrf_rib("r_dst", DEFAULT_VRF).expect("rib");
-        assert_eq!(
-            rib.routes_for_prefix(ip_pfx("198.51.100.0/24"))
-                .expect("ebgp")
-                .len(),
-            want_ebgp
-        );
-        assert_eq!(
-            rib.routes_for_prefix(ip_pfx("198.51.101.0/24"))
-                .expect("ibgp")
-                .len(),
-            want_ibgp
-        );
+        assert_eq!(rib_routes(&dp, "r_dst", "198.51.100.0/24").len(), want_ebgp);
+        assert_eq!(rib_routes(&dp, "r_dst", "198.51.101.0/24").len(), want_ibgp);
     }
 }
 
@@ -550,27 +570,21 @@ fn bgp_custom_admin_distances_applied_in_main_rib() {
         attribute_policy: None,
     });
 
-    let r2 = bgp_dev(
+    let r2 = bgp_leaf(
         "r2",
-        &[
-            ("GigabitEthernet0/0", "10.0.12.2/30"),
-            ("Loopback0", "198.51.100.1/24"),
-        ],
+        "10.0.12.2/30",
+        Some(("198.51.100.1/24", "198.51.100.0/24")),
         65_002,
-        Ipv4Addr::new(2, 2, 2, 2),
-        &["198.51.100.0/24"],
-        &[(ip4(10, 0, 12, 1), 65_001)],
+        2,
+        (ip4(10, 0, 12, 1), 65_001),
     );
-    let r3 = bgp_dev(
+    let r3 = bgp_leaf(
         "r3",
-        &[
-            ("GigabitEthernet0/0", "10.0.13.2/30"),
-            ("Loopback0", "198.51.101.1/24"),
-        ],
+        "10.0.13.2/30",
+        Some(("198.51.101.1/24", "198.51.101.0/24")),
         65_001,
-        Ipv4Addr::new(3, 3, 3, 3),
-        &["198.51.101.0/24"],
-        &[(ip4(10, 0, 13, 1), 65_001)],
+        3,
+        (ip4(10, 0, 13, 1), 65_001),
     );
 
     let dp = dataplane_from_devices([("r1", r1), ("r2", r2), ("r3", r3)]);
@@ -624,24 +638,23 @@ fn bgp_maxas_limit_rejects_excessive_as_path_length() {
     r1.neutral.routing.bgp_processes[0].redistribute_connected_policy =
         Some("PREPEND_LONG".to_string());
 
-    let mut r2 = bgp_dev(
+    let mut r2 = bgp_leaf(
         "r2",
-        &[("GigabitEthernet0/0", "10.0.12.2/30")],
+        "10.0.12.2/30",
+        None,
         65_002,
-        Ipv4Addr::new(2, 2, 2, 2),
-        &[],
-        &[(ip4(10, 0, 12, 1), 65_001)],
+        2,
+        (ip4(10, 0, 12, 1), 65_001),
     );
     r2.neutral.routing.bgp_processes[0].maxas_limit = Some(2);
 
     let dp = dataplane_from_devices([("r1", r1), ("r2", r2)]);
-    let bgp_rib = dp.bgp_routes("r2", DEFAULT_VRF).expect("r2 bgp rib");
     assert!(
-        !bgp_rib.contains_key(&ip_pfx("198.51.100.0/24")),
+        !bgp_has(&dp, "r2", "198.51.100.0/24"),
         "AS_PATH len 4 must be rejected by maxas_limit 2"
     );
     assert!(
-        bgp_rib.contains_key(&ip_pfx("198.51.101.0/24")),
+        bgp_has(&dp, "r2", "198.51.101.0/24"),
         "AS_PATH len 1 must be accepted by maxas_limit 2"
     );
 }
@@ -666,27 +679,21 @@ fn bgp_bestpath_med_missing_as_worst_prefers_explicit_med_over_missing() {
         );
         r_dst.neutral.routing.bgp_processes[0].bestpath_med_missing_as_worst = missing_as_worst;
 
-        let p1 = bgp_dev(
+        let p1 = bgp_leaf(
             "p1",
-            &[
-                ("GigabitEthernet0/0", "10.0.1.2/30"),
-                ("Loopback0", "198.51.100.1/24"),
-            ],
+            "10.0.1.2/30",
+            Some(("198.51.100.1/24", "198.51.100.0/24")),
             65_002,
-            Ipv4Addr::new(2, 2, 2, 2),
-            &["198.51.100.0/24"],
-            &[(ip4(10, 0, 1, 1), 65_001)],
+            2,
+            (ip4(10, 0, 1, 1), 65_001),
         );
-        let mut p2 = bgp_dev(
+        let mut p2 = bgp_leaf(
             "p2",
-            &[
-                ("GigabitEthernet0/0", "10.0.2.2/30"),
-                ("Loopback0", "198.51.100.2/24"),
-            ],
+            "10.0.2.2/30",
+            Some(("198.51.100.2/24", "198.51.100.0/24")),
             65_002,
-            Ipv4Addr::new(3, 3, 3, 3),
-            &["198.51.100.0/24"],
-            &[(ip4(10, 0, 2, 1), 65_001)],
+            3,
+            (ip4(10, 0, 2, 1), 65_001),
         );
         insert_policy(
             &mut p2.neutral,
@@ -696,18 +703,10 @@ fn bgp_bestpath_med_missing_as_worst_prefers_explicit_med_over_missing() {
                 ..RoutePolicyStatement::new(RoutePolicyAction::Permit)
             }],
         );
-        p2.neutral.routing.bgp_processes[0]
-            .neighbors
-            .get_mut(&ip4(10, 0, 2, 1))
-            .expect("n2")
-            .export_policy = Some("SET_MED_50".to_string());
+        bgp_nbr_mut(&mut p2, ip4(10, 0, 2, 1)).export_policy = Some("SET_MED_50".to_string());
 
         let dp = dataplane_from_devices([("r_dst", r_dst), ("p1", p1), ("p2", p2)]);
-        dp.bgp_routes("r_dst", DEFAULT_VRF)
-            .expect("bgp rib")
-            .get(&ip_pfx("198.51.100.0/24"))
-            .expect("route")
-            .next_hop
+        bgp_route(&dp, "r_dst", "198.51.100.0/24").next_hop
     };
 
     assert_eq!(
@@ -741,54 +740,44 @@ fn bgp_final_tie_breakers_lowest_router_id_then_lowest_peer_ip() {
         &[],
         &[(ip4(10, 0, 1, 2), 65_002), (ip4(10, 0, 2, 2), 65_003)],
     );
-    let p_high = bgp_dev(
+    let p_high = bgp_leaf(
         "p_high_rid",
-        &[
-            ("GigabitEthernet0/0", "10.0.1.2/30"),
-            ("Loopback0", "198.51.100.1/24"),
-        ],
+        "10.0.1.2/30",
+        Some(("198.51.100.1/24", "198.51.100.0/24")),
         65_002,
-        Ipv4Addr::new(9, 9, 9, 9),
-        &["198.51.100.0/24"],
-        &[(ip4(10, 0, 1, 1), 65_001)],
+        9,
+        (ip4(10, 0, 1, 1), 65_001),
     );
-    let p_low = bgp_dev(
+    let p_low = bgp_leaf(
         "p_low_rid",
-        &[
-            ("GigabitEthernet0/0", "10.0.2.2/30"),
-            ("Loopback0", "198.51.100.2/24"),
-        ],
+        "10.0.2.2/30",
+        Some(("198.51.100.2/24", "198.51.100.0/24")),
         65_003,
-        Ipv4Addr::new(2, 2, 2, 2),
-        &["198.51.100.0/24"],
-        &[(ip4(10, 0, 2, 1), 65_001)],
+        2,
+        (ip4(10, 0, 2, 1), 65_001),
     );
     let dp = dataplane_from_devices([
         ("r_dst", r_dst),
         ("p_high_rid", p_high),
         ("p_low_rid", p_low),
     ]);
-    let best = dp
-        .bgp_routes("r_dst", DEFAULT_VRF)
-        .expect("bgp rib")
-        .get(&ip_pfx("198.51.100.0/24"))
-        .expect("route");
+    let best = bgp_route(&dp, "r_dst", "198.51.100.0/24");
     assert_eq!(best.origin_router_id, Ipv4Addr::new(2, 2, 2, 2));
     assert_eq!(best.peer_ip, ip4(10, 0, 2, 2));
 
     // Part B: Parallel sessions to the SAME router (identical router-ID 5.5.5.5) -> lowest peer IP wins.
-    let r_a = bgp_dev(
+    let r_a = bgp_dev_rid(
         "r_a",
         &[
             ("GigabitEthernet0/0", "10.1.1.1/30"),
             ("GigabitEthernet0/1", "10.1.2.1/30"),
         ],
         65_001,
-        Ipv4Addr::new(1, 1, 1, 1),
+        1,
         &[],
         &[(ip4(10, 1, 1, 2), 65_002), (ip4(10, 1, 2, 2), 65_002)],
     );
-    let r_b = bgp_dev(
+    let r_b = bgp_dev_rid(
         "r_b",
         &[
             ("GigabitEthernet0/0", "10.1.1.2/30"),
@@ -796,16 +785,12 @@ fn bgp_final_tie_breakers_lowest_router_id_then_lowest_peer_ip() {
             ("Loopback0", "198.51.102.1/24"),
         ],
         65_002,
-        Ipv4Addr::new(5, 5, 5, 5),
+        5,
         &["198.51.102.0/24"],
         &[(ip4(10, 1, 1, 1), 65_001), (ip4(10, 1, 2, 1), 65_001)],
     );
     let dp2 = dataplane_from_devices([("r_a", r_a), ("r_b", r_b)]);
-    let best2 = dp2
-        .bgp_routes("r_a", DEFAULT_VRF)
-        .expect("bgp rib")
-        .get(&ip_pfx("198.51.102.0/24"))
-        .expect("route");
+    let best2 = bgp_route(&dp2, "r_a", "198.51.102.0/24");
     assert_eq!(best2.origin_router_id, Ipv4Addr::new(5, 5, 5, 5));
     assert_eq!(best2.peer_ip, ip4(10, 1, 1, 2));
 }
@@ -817,28 +802,7 @@ fn bgp_final_tie_breakers_lowest_router_id_then_lowest_peer_ip() {
 #[test]
 fn bgp_redistribute_internal_gates_ibgp_to_eigrp_and_eigrp_to_bgp_advertises_to_ibgp() {
     let run = |redistribute_internal: bool| {
-        let r_ext = bgp_dev(
-            "r_ext",
-            &[
-                ("GigabitEthernet0/0", "10.0.1.2/30"),
-                ("Loopback0", "198.51.100.1/24"),
-            ],
-            65_002,
-            Ipv4Addr::new(10, 0, 0, 1),
-            &["198.51.100.0/24"],
-            &[(ip4(10, 0, 1, 1), 65_001)],
-        );
-        let r_ibgp = bgp_dev(
-            "r_ibgp",
-            &[
-                ("GigabitEthernet0/0", "10.0.2.2/30"),
-                ("Loopback0", "198.51.101.1/24"),
-            ],
-            65_001,
-            Ipv4Addr::new(10, 0, 0, 2),
-            &["198.51.101.0/24"],
-            &[(ip4(10, 0, 2, 1), 65_001)],
-        );
+        let (r_ext, r_ibgp) = ebgp_ibgp_pair();
         let mut r_mid = bgp_dev(
             "r_mid",
             &[
@@ -867,14 +831,13 @@ fn bgp_redistribute_internal_gates_ibgp_to_eigrp_and_eigrp_to_bgp_advertises_to_
         e_mid.redistribute_bgp = true;
         r_mid.neutral.routing.eigrp_processes.push(e_mid);
 
-        let mut r_eigrp = make_device("r_eigrp");
-        add_iface(&mut r_eigrp, "GigabitEthernet0/0", "10.0.3.2/30");
-        add_iface(&mut r_eigrp, "Loopback0", "172.16.50.1/24");
-        r_eigrp
-            .neutral
-            .routing
-            .eigrp_processes
-            .push(make_eigrp(100, &["10.0.3.0/30", "172.16.50.0/24"]));
+        let r_eigrp = eigrp_leaf(
+            "r_eigrp",
+            "10.0.3.2/30",
+            "172.16.50.1/24",
+            100,
+            &["10.0.3.0/30", "172.16.50.0/24"],
+        );
 
         dataplane_from_devices([
             ("r_ext", r_ext),
@@ -886,38 +849,21 @@ fn bgp_redistribute_internal_gates_ibgp_to_eigrp_and_eigrp_to_bgp_advertises_to_
 
     // Without redistribute_internal: eBGP route reaches r_eigrp, iBGP route does NOT.
     let dp_off = run(false);
-    let eigrp_rib_off = dp_off.vrf_rib("r_eigrp", DEFAULT_VRF).expect("r_eigrp rib");
     assert!(
-        eigrp_rib_off
-            .routes_for_prefix(ip_pfx("198.51.100.0/24"))
-            .is_some_and(|r| !r.is_empty()),
+        rib_has(&dp_off, "r_eigrp", "198.51.100.0/24"),
         "eBGP route should redistribute into EIGRP"
     );
     assert!(
-        eigrp_rib_off
-            .routes_for_prefix(ip_pfx("198.51.101.0/24"))
-            .is_none_or(<[_]>::is_empty),
+        !rib_has(&dp_off, "r_eigrp", "198.51.101.0/24"),
         "iBGP route must NOT redistribute into EIGRP when redistribute_internal is false"
     );
     // EIGRP route 172.16.50.0/24 redistributed into BGP on r_mid must advertise to iBGP peer r_ibgp with MED 77
-    assert_eq!(
-        dp_off
-            .bgp_routes("r_ibgp", DEFAULT_VRF)
-            .expect("r_ibgp bgp rib")
-            .get(&ip_pfx("172.16.50.0/24"))
-            .expect("EIGRP-to-BGP route advertised to iBGP peer")
-            .med,
-        77
-    );
+    assert_eq!(bgp_route(&dp_off, "r_ibgp", "172.16.50.0/24").med, 77);
 
     // With redistribute_internal: BOTH eBGP and iBGP routes reach r_eigrp.
     let dp_on = run(true);
     assert!(
-        dp_on
-            .vrf_rib("r_eigrp", DEFAULT_VRF)
-            .expect("r_eigrp rib")
-            .routes_for_prefix(ip_pfx("198.51.101.0/24"))
-            .is_some_and(|r| !r.is_empty()),
+        rib_has(&dp_on, "r_eigrp", "198.51.101.0/24"),
         "iBGP route must redistribute into EIGRP when redistribute_internal is true"
     );
 }
@@ -1018,13 +964,13 @@ fn bgp_redistributes_all_ospf_route_types_and_connected_static_with_as_path_prep
     b_bgp.redistribute_static = true;
     b_bgp.redistribute_static_policy = Some("PREPEND_65001".to_string());
 
-    let r_peer = bgp_dev(
+    let r_peer = bgp_leaf(
         "r_peer",
-        &[("GigabitEthernet0/0", "10.0.3.2/30")],
+        "10.0.3.2/30",
+        None,
         65_002,
-        Ipv4Addr::new(4, 4, 4, 4),
-        &[],
-        &[(ip4(10, 0, 3, 1), 65_001)],
+        4,
+        (ip4(10, 0, 3, 1), 65_001),
     );
 
     let dp = dataplane_from_devices([
@@ -1110,16 +1056,13 @@ fn expanded_community_list_evaluates_space_separated_terms_as_conjunction() {
 
 #[test]
 fn bgp_remove_private_as_all_and_replace_as() {
-    let mut r_orig = bgp_dev(
+    let mut r_orig = bgp_leaf(
         "r_orig",
-        &[
-            ("GigabitEthernet0/0", "10.0.1.1/30"),
-            ("Loopback0", "198.51.100.1/24"),
-        ],
+        "10.0.1.1/30",
+        Some(("198.51.100.1/24", "198.51.100.0/24")),
         65_001,
-        Ipv4Addr::new(1, 1, 1, 1),
-        &["198.51.100.0/24"],
-        &[(ip4(10, 0, 1, 2), 100)],
+        1,
+        (ip4(10, 0, 1, 2), 100),
     );
     insert_policy(
         &mut r_orig.neutral,
@@ -1129,11 +1072,7 @@ fn bgp_remove_private_as_all_and_replace_as() {
             ..RoutePolicyStatement::new(RoutePolicyAction::Permit)
         }],
     );
-    r_orig.neutral.routing.bgp_processes[0]
-        .neighbors
-        .get_mut(&ip4(10, 0, 1, 2))
-        .expect("n_orig")
-        .export_policy = Some("PREPEND_PUB".to_string());
+    bgp_nbr_mut(&mut r_orig, ip4(10, 0, 1, 2)).export_policy = Some("PREPEND_PUB".to_string());
 
     let mut r_mid = bgp_dev(
         "r_mid",
@@ -1164,21 +1103,21 @@ fn bgp_remove_private_as_all_and_replace_as() {
     n_rep.remove_private_as_all = true;
     n_rep.remove_private_as_replace_as = true;
 
-    let r_dst_all = bgp_dev(
+    let r_dst_all = bgp_leaf(
         "r_dst_all",
-        &[("GigabitEthernet0/0", "10.0.2.2/30")],
+        "10.0.2.2/30",
+        None,
         200,
-        Ipv4Addr::new(3, 3, 3, 3),
-        &[],
-        &[(ip4(10, 0, 2, 1), 100)],
+        3,
+        (ip4(10, 0, 2, 1), 100),
     );
-    let r_dst_rep = bgp_dev(
+    let r_dst_rep = bgp_leaf(
         "r_dst_rep",
-        &[("GigabitEthernet0/0", "10.0.3.2/30")],
+        "10.0.3.2/30",
+        None,
         300,
-        Ipv4Addr::new(4, 4, 4, 4),
-        &[],
-        &[(ip4(10, 0, 3, 1), 100)],
+        4,
+        (ip4(10, 0, 3, 1), 100),
     );
 
     let dp = dataplane_from_devices([
@@ -1189,20 +1128,12 @@ fn bgp_remove_private_as_all_and_replace_as() {
     ]);
 
     assert_eq!(
-        dp.bgp_routes("r_dst_all", DEFAULT_VRF)
-            .expect("r_dst_all bgp")
-            .get(&ip_pfx("198.51.100.0/24"))
-            .expect("route")
-            .as_path,
+        bgp_route(&dp, "r_dst_all", "198.51.100.0/24").as_path,
         vec![100, 400],
         "remove_private_as_all strips private AS 65001 even when mixed with public AS 400"
     );
     assert_eq!(
-        dp.bgp_routes("r_dst_rep", DEFAULT_VRF)
-            .expect("r_dst_rep bgp")
-            .get(&ip_pfx("198.51.100.0/24"))
-            .expect("route")
-            .as_path,
+        bgp_route(&dp, "r_dst_rep", "198.51.100.0/24").as_path,
         vec![100, 100, 400],
         "remove_private_as_replace_as replaces private AS 65001 with sender AS 100"
     );
@@ -1230,42 +1161,32 @@ fn bgp_filter_list_default_lp_replace_all_and_match_interfaces() {
             ..RoutePolicyStatement::new(RoutePolicyAction::Permit)
         }],
     );
-    add_as_path_list(&mut r1, "LOCAL_ONLY", "^$");
+    add_as_path_list(&mut r1.neutral, "LOCAL_ONLY", "^$");
     let b1 = &mut r1.neutral.routing.bgp_processes[0];
     b1.redistribute_connected = true;
     b1.redistribute_connected_policy = Some("ONLY_LO1".to_string());
-    b1.neighbors
-        .get_mut(&ip4(10, 0, 12, 2))
-        .expect("n12")
-        .filter_list_out = Some("LOCAL_ONLY".to_string());
+    bgp_nbr_mut(&mut r1, ip4(10, 0, 12, 2)).filter_list_out = Some("LOCAL_ONLY".to_string());
 
-    let mut r2 = bgp_dev(
+    let mut r2 = bgp_leaf(
         "r2",
-        &[("GigabitEthernet0/0", "10.0.12.2/30")],
+        "10.0.12.2/30",
+        None,
         65_002,
-        Ipv4Addr::new(2, 2, 2, 2),
-        &[],
-        &[(ip4(10, 0, 12, 1), 65_001)],
+        2,
+        (ip4(10, 0, 12, 1), 65_001),
     );
-    add_as_path_list(&mut r2, "FROM_65001", "^65001$");
-    let b2 = &mut r2.neutral.routing.bgp_processes[0];
-    b2.default_local_preference = Some(150);
-    b2.neighbors
-        .get_mut(&ip4(10, 0, 12, 1))
-        .expect("n21")
-        .filter_list_in = Some("FROM_65001".to_string());
+    add_as_path_list(&mut r2.neutral, "FROM_65001", "^65001$");
+    r2.neutral.routing.bgp_processes[0].default_local_preference = Some(150);
+    bgp_nbr_mut(&mut r2, ip4(10, 0, 12, 1)).filter_list_in = Some("FROM_65001".to_string());
 
     let dp = dataplane_from_devices([("r1", r1), ("r2", r2)]);
-    let r2_bgp = dp.bgp_routes("r2", DEFAULT_VRF).expect("r2 bgp rib");
-    let lo1 = r2_bgp
-        .get(&ip_pfx("198.51.100.0/24"))
-        .expect("Loopback1 matched match_interfaces and filter_list_in/out");
     assert_eq!(
-        lo1.local_preference, 150,
+        bgp_route(&dp, "r2", "198.51.100.0/24").local_preference,
+        150,
         "default_local_preference applied"
     );
     assert!(
-        !r2_bgp.contains_key(&ip_pfx("198.51.101.0/24")),
+        !bgp_has(&dp, "r2", "198.51.101.0/24"),
         "Loopback2 filtered out by match_interfaces"
     );
 
@@ -1328,53 +1249,22 @@ fn new_ir_fields_are_serde_backward_compatible() {
 #[test]
 fn eigrp_combined_multi_asn_redistribute_eigrp_and_redistribute_bgp() {
     let run = |redistribute_internal: bool| {
-        let r_ext = bgp_dev(
-            "r_ext",
-            &[
-                ("GigabitEthernet0/0", "10.0.1.2/30"),
-                ("Loopback0", "198.51.100.1/24"),
-            ],
-            65_002,
-            Ipv4Addr::new(10, 0, 0, 1),
-            &["198.51.100.0/24"],
-            &[(ip4(10, 0, 1, 1), 65_001)],
-        );
-        let r_ibgp = bgp_dev(
-            "r_ibgp",
-            &[
-                ("GigabitEthernet0/0", "10.0.2.2/30"),
-                ("Loopback0", "198.51.101.1/24"),
-            ],
-            65_001,
-            Ipv4Addr::new(10, 0, 0, 2),
-            &["198.51.101.0/24"],
-            &[(ip4(10, 0, 2, 1), 65_001)],
-        );
-        let mk_eigrp_leaf = |name: &str, link: &str, lo: &str, asn: u32, nets: &[&str]| {
-            let mut d = make_device(name);
-            add_iface(&mut d, "GigabitEthernet0/0", link);
-            add_iface(&mut d, "Loopback0", lo);
-            d.neutral
-                .routing
-                .eigrp_processes
-                .push(make_eigrp(asn, nets));
-            d
-        };
-        let r_as10 = mk_eigrp_leaf(
+        let (r_ext, r_ibgp) = ebgp_ibgp_pair();
+        let r_as10 = eigrp_leaf(
             "r_as10",
             "10.0.10.2/30",
             "172.16.10.1/24",
             10,
             &["10.0.10.0/30", "172.16.10.0/24"],
         );
-        let r_as20 = mk_eigrp_leaf(
+        let r_as20 = eigrp_leaf(
             "r_as20",
             "10.0.20.2/30",
             "172.16.20.1/24",
             20,
             &["10.0.20.0/30", "172.16.20.0/24"],
         );
-        let r_eigrp = mk_eigrp_leaf(
+        let r_eigrp = eigrp_leaf(
             "r_eigrp",
             "10.0.3.2/30",
             "172.16.100.1/24",
@@ -1468,7 +1358,6 @@ fn eigrp_combined_multi_asn_redistribute_eigrp_and_redistribute_bgp() {
 
     // Case 1: bgp.redistribute_internal = false
     let dp_off = run(false);
-    let mid_rib_off = dp_off.vrf_rib("r_mid", DEFAULT_VRF).expect("r_mid rib");
     for expected in [
         "172.16.10.0/24",
         "172.16.20.0/24",
@@ -1477,33 +1366,23 @@ fn eigrp_combined_multi_asn_redistribute_eigrp_and_redistribute_bgp() {
         "198.51.101.0/24",
     ] {
         assert!(
-            mid_rib_off
-                .routes_for_prefix(ip_pfx(expected))
-                .is_some_and(|r| !r.is_empty()),
+            rib_has(&dp_off, "r_mid", expected),
             "r_mid must install {expected} without clobbering sibling EIGRP/BGP routes"
         );
     }
 
-    let leaf_rib_off = dp_off.vrf_rib("r_eigrp", DEFAULT_VRF).expect("r_eigrp rib");
-    let ebgp_ext = leaf_rib_off
-        .routes_for_prefix(ip_pfx("198.51.100.0/24"))
-        .expect("eBGP route redistributed into EIGRP 100");
+    let ebgp_ext = rib_routes(&dp_off, "r_eigrp", "198.51.100.0/24");
     assert_eq!(ebgp_ext[0].protocol, RouteProtocol::EigrpExternal);
     assert_eq!(ebgp_ext[0].admin_distance, 170);
     assert!(
-        leaf_rib_off
-            .routes_for_prefix(ip_pfx("198.51.101.0/24"))
-            .is_none_or(<[_]>::is_empty),
+        !rib_has(&dp_off, "r_eigrp", "198.51.101.0/24"),
         "iBGP route must stay blocked when bgp.redistribute_internal is false"
     );
 
     // Case 2: bgp.redistribute_internal = true
     let dp_on = run(true);
-    let leaf_rib_on = dp_on.vrf_rib("r_eigrp", DEFAULT_VRF).expect("r_eigrp rib");
     for pfx in ["198.51.100.0/24", "198.51.101.0/24"] {
-        let routes = leaf_rib_on
-            .routes_for_prefix(ip_pfx(pfx))
-            .expect("BGP route redistributed into EIGRP 100");
+        let routes = rib_routes(&dp_on, "r_eigrp", pfx);
         assert_eq!(routes[0].protocol, RouteProtocol::EigrpExternal);
         assert_eq!(routes[0].admin_distance, 170);
     }

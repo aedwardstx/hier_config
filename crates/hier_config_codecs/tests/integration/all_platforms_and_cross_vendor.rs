@@ -5,15 +5,14 @@
 use crate::common::{
     ALL_PLATFORMS, assert_config_view_base_parity, assert_default_gw_parity,
     assert_lossless_roundtrip as assert_lossless_same_vendor_roundtrip,
-    assert_next_vrf_static_route_unsupported, lower_raw, repo_root, v4_pfx,
+    assert_next_vrf_static_route_unsupported, assert_zero_residual, ipv4_acl, ipv6_acl, lower_raw,
+    render_and_relower, repo_root, v4_pfx,
 };
 use hier_config_codecs::platforms::cisco_nxos::canonicalize_nxos_interface_name;
 use hier_config_codecs::platforms::cisco_xr::canonicalize_xr_interface_name;
-use hier_config_codecs::{codec_for_platform, lower_tree, render_tree};
+use hier_config_codecs::{codec_for_platform, lower_tree};
 use hier_config_core::{Platform, Tree, config_view};
-use hier_config_ir::{
-    AclAction, IpProtocol, NeutralConfig, RenderMode, StaticRouteNextHop, SwitchportMode,
-};
+use hier_config_ir::{AclAction, IpProtocol, NeutralConfig, StaticRouteNextHop, SwitchportMode};
 use std::collections::BTreeSet;
 use std::net::Ipv4Addr;
 
@@ -115,24 +114,11 @@ fn tier1_all_six_ordered_cross_vendor_translation_pairs() {
 fn assert_tier1_translation_pair(src_platform: Platform, dst_platform: Platform) {
     let raw = sample_tier1_config(src_platform);
     let lowered = lower_raw(src_platform, raw);
-    assert!(
-        lowered.residual.is_empty(),
-        "expected residual-free Tier-1 config for {src_platform:?}, got: {:?}",
-        lowered.residual.leaf_lineages()
-    );
+    assert_zero_residual(&lowered, &format!("{src_platform:?} Tier-1"));
 
-    let rendered = render_tree(&lowered, dst_platform, RenderMode::Strict)
-        .unwrap_or_else(|e| panic!("translation {src_platform:?} -> {dst_platform:?} failed: {e}"));
-    assert_eq!(rendered.tree.driver.platform, dst_platform);
-    assert!(rendered.dropped_residual.is_none());
-
-    let relowered = lower_tree(&rendered.tree)
-        .unwrap_or_else(|e| panic!("re-lower on {dst_platform:?} failed: {e}"));
-    assert!(
-        relowered.residual.is_empty(),
-        "re-lowered {src_platform:?} -> {dst_platform:?} had residuals: {:?}",
-        relowered.residual.leaf_lineages()
-    );
+    let (rendered_tree, relowered) = render_and_relower(&lowered, dst_platform);
+    assert_eq!(rendered_tree.driver.platform, dst_platform);
+    assert_zero_residual(&relowered, &format!("{src_platform:?} -> {dst_platform:?}"));
 
     assert_tier1_model_preserved(&lowered.neutral, &relowered.neutral);
 }
@@ -156,24 +142,17 @@ fn assert_tier1_model_preserved(expected: &NeutralConfig, actual: &NeutralConfig
         actual.routing.static_routes.len(),
         expected.routing.static_routes.len()
     );
-    assert_eq!(actual.ipv4_acls().unwrap()["EDGE_IN"].lines.len(), 2);
+    let acl = ipv4_acl(actual, "EDGE_IN");
+    assert_eq!(acl.lines.len(), 2);
     assert_eq!(
-        actual.ipv4_acls().unwrap()["EDGE_IN"].lines[0].action,
-        AclAction::Permit
+        (
+            acl.lines[0].action,
+            acl.lines[0].protocol,
+            acl.lines[0].log,
+            acl.lines[1].action
+        ),
+        (AclAction::Permit, IpProtocol::Tcp, true, AclAction::Deny)
     );
-    assert_eq!(
-        actual.ipv4_acls().unwrap()["EDGE_IN"].lines[0].protocol,
-        IpProtocol::Tcp
-    );
-    assert!(actual.ipv4_acls().unwrap()["EDGE_IN"].lines[0].log);
-    assert_eq!(
-        actual.ipv4_acls().unwrap()["EDGE_IN"].lines[1].action,
-        AclAction::Deny
-    );
-    assert_tier1_interfaces_preserved(actual);
-}
-
-fn assert_tier1_interfaces_preserved(actual: &NeutralConfig) {
     assert!(
         actual
             .interfaces
@@ -446,11 +425,15 @@ fn integration_fixtures_lossless_roundtrip_across_platforms() {
 
 #[test]
 fn cisco_nxos_interface_name_canonicalization() {
-    assert_eq!(canonicalize_nxos_interface_name("Eth1/1"), "Ethernet1/1");
-    assert_eq!(canonicalize_nxos_interface_name("Po10"), "port-channel10");
-    assert_eq!(canonicalize_nxos_interface_name("Lo0"), "loopback0");
-    assert_eq!(canonicalize_nxos_interface_name("Vl100"), "Vlan100");
-    assert_eq!(canonicalize_nxos_interface_name("mgmt0"), "mgmt0");
+    for (input, expected) in [
+        ("Eth1/1", "Ethernet1/1"),
+        ("Po10", "port-channel10"),
+        ("Lo0", "loopback0"),
+        ("Vl100", "Vlan100"),
+        ("mgmt0", "mgmt0"),
+    ] {
+        assert_eq!(canonicalize_nxos_interface_name(input), expected, "{input}");
+    }
 }
 
 #[test]
@@ -508,58 +491,41 @@ ip route 172.16.0.0/16 Eth1/1 192.0.2.2
 ipv6 route ::/0 Eth1/1
 ";
     let lowered = assert_lossless_same_vendor_roundtrip(Platform::CiscoNxos, raw);
+    let m = &lowered.neutral;
+    assert_eq!(m.vlans().expect("vlans").len(), 2);
+    assert!(!m.vlans().unwrap()[&20].active);
     assert_eq!(
-        lowered
-            .neutral
-            .vlans()
-            .map_or(0, std::collections::BTreeMap::len),
-        2
-    );
-    assert!(!lowered.neutral.vlans().unwrap()[&20].active);
-    assert_eq!(
-        lowered.neutral.vrfs["CUST_A"]
-            .route_distinguisher
-            .as_deref(),
+        m.vrfs["CUST_A"].route_distinguisher.as_deref(),
         Some("65001:100")
     );
-    assert_eq!(lowered.neutral.interfaces["Ethernet1/1"].mtu, Some(9216));
+    assert_eq!(m.interfaces["Ethernet1/1"].mtu, Some(9216));
+    assert_eq!(m.interfaces["Ethernet1/1"].ipv4_addresses().len(), 2);
     assert_eq!(
-        lowered.neutral.interfaces["Ethernet1/1"]
-            .ipv4_addresses()
-            .len(),
-        2
-    );
-    assert_eq!(
-        lowered.neutral.interfaces["Ethernet1/2"].bundle_id(),
+        m.interfaces["Ethernet1/2"].bundle_id(),
         Some("port-channel1")
     );
     assert_eq!(
-        lowered.neutral.interfaces["port-channel1"]
+        m.interfaces["port-channel1"]
             .allowed_vlans()
             .map(|v| v.iter().collect::<BTreeSet<_>>()),
         Some(BTreeSet::from([10, 20, 30, 31, 32]))
     );
-    assert_eq!(lowered.neutral.ipv4_acls().unwrap()["IN_V4"].lines.len(), 5);
-    assert_eq!(lowered.neutral.ipv6_acls().unwrap()["IN_V6"].lines.len(), 2);
-    assert_eq!(lowered.neutral.routing.static_routes.len(), 6);
+    assert_eq!(ipv4_acl(m, "IN_V4").lines.len(), 5);
+    assert_eq!(ipv6_acl(m, "IN_V6").lines.len(), 2);
+    assert_eq!(m.routing.static_routes.len(), 6);
 }
 
 #[test]
 fn cisco_xr_full_feature_roundtrip_and_canonicalization() {
-    assert_eq!(
-        canonicalize_xr_interface_name("Gi0/0/0/0"),
-        "GigabitEthernet0/0/0/0"
-    );
-    assert_eq!(
-        canonicalize_xr_interface_name("Te0/0/0/1"),
-        "TenGigE0/0/0/1"
-    );
-    assert_eq!(
-        canonicalize_xr_interface_name("Hu0/0/0/0"),
-        "HundredGigE0/0/0/0"
-    );
-    assert_eq!(canonicalize_xr_interface_name("BE10"), "Bundle-Ether10");
-    assert_eq!(canonicalize_xr_interface_name("Lo0"), "Loopback0");
+    for (input, expected) in [
+        ("Gi0/0/0/0", "GigabitEthernet0/0/0/0"),
+        ("Te0/0/0/1", "TenGigE0/0/0/1"),
+        ("Hu0/0/0/0", "HundredGigE0/0/0/0"),
+        ("BE10", "Bundle-Ether10"),
+        ("Lo0", "Loopback0"),
+    ] {
+        assert_eq!(canonicalize_xr_interface_name(input), expected, "{input}");
+    }
 
     let raw = "\
 hostname xr-core
@@ -612,36 +578,29 @@ router static
    2001:db8:20::/48 2001:db8:1::2
 ";
     let lowered = assert_lossless_same_vendor_roundtrip(Platform::CiscoXr, raw);
+    let m = &lowered.neutral;
     assert_eq!(
-        lowered.neutral.vrfs["TENANT_A"].description.as_deref(),
+        m.vrfs["TENANT_A"].description.as_deref(),
         Some("Tenant A VRF")
     );
     assert_eq!(
-        lowered.neutral.interfaces["GigabitEthernet0/0/0/0"]
+        m.interfaces["GigabitEthernet0/0/0/0"]
             .ipv4_addresses()
             .len(),
         2
     );
     assert_eq!(
-        lowered.neutral.interfaces["GigabitEthernet0/0/0/1.100"].native_vlan(),
+        m.interfaces["GigabitEthernet0/0/0/1.100"].native_vlan(),
         Some(100)
     );
     assert_eq!(
-        lowered.neutral.interfaces["TenGigE0/0/0/2"]
-            .bundle_id
-            .as_deref(),
+        m.interfaces["TenGigE0/0/0/2"].bundle_id(),
         Some("Bundle-Ether10")
     );
-    assert!(!lowered.neutral.interfaces["Bundle-Ether10"].enabled);
-    assert_eq!(lowered.neutral.routing.static_routes.len(), 6);
-    assert_eq!(
-        lowered.neutral.ipv4_acls().unwrap()["EDGE_V4"].lines.len(),
-        5
-    );
-    assert_eq!(
-        lowered.neutral.ipv6_acls().unwrap()["EDGE_V6"].lines.len(),
-        2
-    );
+    assert!(!m.interfaces["Bundle-Ether10"].enabled);
+    assert_eq!(m.routing.static_routes.len(), 6);
+    assert_eq!(ipv4_acl(m, "EDGE_V4").lines.len(), 5);
+    assert_eq!(ipv6_acl(m, "EDGE_V6").lines.len(), 2);
 }
 
 #[test]
@@ -684,31 +643,15 @@ set system ntp server 10.0.0.1
 set system conntrack table-size 262144
 ";
     let lowered = assert_lossless_same_vendor_roundtrip(Platform::Vyos, raw);
-    assert_eq!(
-        lowered.neutral.system.hostname.as_deref(),
-        Some("vyos-edge")
-    );
-    assert_eq!(
-        lowered.neutral.vrfs["CUST"].description.as_deref(),
-        Some("Customer VRF")
-    );
-    assert_eq!(lowered.neutral.interfaces["eth0"].mtu, Some(9000));
-    assert_eq!(
-        lowered.neutral.interfaces["eth0.100"]
-            .ipv4_addresses()
-            .len(),
-        1
-    );
-    assert!(!lowered.neutral.interfaces["bond0"].enabled);
-    assert_eq!(lowered.neutral.routing.static_routes.len(), 5);
-    assert_eq!(
-        lowered.neutral.ipv4_acls().unwrap()["EDGE_V4"].lines.len(),
-        2
-    );
-    assert_eq!(
-        lowered.neutral.ipv6_acls().unwrap()["EDGE_V6"].lines.len(),
-        2
-    );
+    let m = &lowered.neutral;
+    assert_eq!(m.system.hostname.as_deref(), Some("vyos-edge"));
+    assert_eq!(m.vrfs["CUST"].description.as_deref(), Some("Customer VRF"));
+    assert_eq!(m.interfaces["eth0"].mtu, Some(9000));
+    assert_eq!(m.interfaces["eth0.100"].ipv4_addresses().len(), 1);
+    assert!(!m.interfaces["bond0"].enabled);
+    assert_eq!(m.routing.static_routes.len(), 5);
+    assert_eq!(ipv4_acl(m, "EDGE_V4").lines.len(), 2);
+    assert_eq!(ipv6_acl(m, "EDGE_V6").lines.len(), 2);
     assert_eq!(lowered.residual.leaf_lineages().len(), 1);
 }
 

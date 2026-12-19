@@ -6,8 +6,9 @@
 //! - Differential parity against `hier_config_core::config_view`
 
 use crate::common::{
-    assert_config_view_base_parity, assert_lossless_tree_roundtrip, has_def, has_ref, ip4,
-    repo_root, tree_lines,
+    assert_config_view_base_parity, assert_lossless_roundtrip, assert_lossless_tree_roundtrip,
+    assert_password_redacted, assert_zero_residual, has_def, has_ref, ip_pfx, ip4, ipv4_acl,
+    ipv6_acl, repo_root, tree_lines, v4_pfx, v6_pfx,
 };
 use hier_config_codecs::platforms::cisco_ios::{canonicalize_interface_name, canonicalize_l4_port};
 use hier_config_codecs::{CISCO_IOS_CODEC, codec_for_platform, lower_tree, render_tree};
@@ -15,9 +16,8 @@ use hier_config_core::{InterfaceDot1qMode, Platform, Tree, config_view};
 use hier_config_ir::{
     AclAction, AclLine, DEFAULT_VRF, IpAccessList, IpPrefix, IpProtocol, Ipv4Prefix,
     Ipv6AccessList, Ipv6AclLine, Ipv6Prefix, NeutralConfig, NeutralDeviceConfig, NeutralInterface,
-    NeutralVlan, NeutralVrf, PlatformCodec, PortRange, REDACTION_PLACEHOLDER, RenderError,
-    RenderMode, SecretValue, StaticRoute, StaticRouteNextHop, StructureId, StructureKind,
-    SwitchportMode, TcpFlags,
+    NeutralVlan, NeutralVrf, PlatformCodec, PortRange, RenderError, RenderMode, SecretValue,
+    StaticRoute, StaticRouteNextHop, StructureId, StructureKind, SwitchportMode, TcpFlags,
 };
 use proptest::prelude::*;
 use std::collections::BTreeSet;
@@ -118,8 +118,7 @@ interface Gi0/1
  no shutdown
 !
 ";
-    let source = Tree::from_str(Platform::CiscoIos, raw).expect("parse IOS config");
-    let lowered = assert_lossless_ios_roundtrip(&source);
+    let lowered = assert_lossless_roundtrip(Platform::CiscoIos, raw);
 
     assert_eq!(lowered.neutral.system.hostname.as_deref(), Some("edge-r1"));
     assert!(
@@ -167,15 +166,12 @@ fn fixture_static_l3_r1_ios_roundtrips_losslessly() {
 
     assert_eq!(lowered.neutral.system.hostname.as_deref(), Some("r1-ios"));
     assert_eq!(lowered.neutral.interfaces.len(), 3);
-    assert!(lowered.residual.is_empty(), "all lines in r1-ios modeled");
+    assert_zero_residual(&lowered, "r1-ios");
 
     let g0 = &lowered.neutral.interfaces["GigabitEthernet0/0"];
     assert_eq!(g0.description.as_deref(), Some("Access segment to host1"));
-    assert_eq!(g0.ipv4_addresses(), vec!["192.0.2.1/26".parse().unwrap()]);
-    assert_eq!(
-        g0.ipv6_addresses(),
-        vec!["2001:db8:1::1/64".parse().unwrap()]
-    );
+    assert_eq!(g0.ipv4_addresses(), vec![v4_pfx("192.0.2.1/26")]);
+    assert_eq!(g0.ipv6_addresses(), vec![v6_pfx("2001:db8:1::1/64")]);
     assert!(g0.enabled);
 
     assert_eq!(lowered.neutral.routing.static_routes.len(), 4);
@@ -194,16 +190,13 @@ fn fixture_acl_shadowing_fw1_ios_roundtrips_losslessly() {
 }
 
 fn assert_fw1_acls(model: &NeutralConfig) {
-    let std_mgmt = &model.ipv4_acls().unwrap()["STD_MGMT"];
+    let std_mgmt = ipv4_acl(model, "STD_MGMT");
     assert_eq!(std_mgmt.lines.len(), 3);
     assert_eq!(std_mgmt.lines[0].action, AclAction::Permit);
-    assert_eq!(
-        std_mgmt.lines[1].src_prefix,
-        Some("192.0.2.10/32".parse().unwrap())
-    );
+    assert_eq!(std_mgmt.lines[1].src_prefix, Some(v4_pfx("192.0.2.10/32")));
     assert_eq!(std_mgmt.lines[2].src_prefix, None);
 
-    let ext = &model.ipv4_acls().unwrap()["EXT_EDGE_IN"];
+    let ext = ipv4_acl(model, "EXT_EDGE_IN");
     assert_eq!(ext.lines.len(), 5);
     assert_eq!(ext.lines[0].dst_ports, vec![PortRange::single(443)]);
     assert_eq!(
@@ -212,7 +205,7 @@ fn assert_fw1_acls(model: &NeutralConfig) {
     );
     assert_eq!(ext.lines[3].protocol, IpProtocol::Icmp);
 
-    let v6 = &model.ipv6_acls().unwrap()["V6_EDGE_IN"];
+    let v6 = ipv6_acl(model, "V6_EDGE_IN");
     assert_eq!(v6.lines.len(), 3);
     assert_eq!(v6.lines[0].dst_ports, vec![PortRange::single(443)]);
 }
@@ -326,22 +319,12 @@ ipv6 route 2001:db8:dead::/48 Null0
 ipv6 route 2001:db8:aa::/48 Gi0/1 2001:db8:1::3
 ipv6 route 2001:db8:bb::/48 Tu0
 ";
-    let source = Tree::from_str(Platform::CiscoIos, raw).expect("parse comprehensive IOS");
-    let lowered = assert_lossless_ios_roundtrip(&source);
+    let lowered = assert_lossless_roundtrip(Platform::CiscoIos, raw);
 
-    assert!(lowered.residual.is_empty());
-    assert_comprehensive_secrets(&lowered);
+    assert_zero_residual(&lowered, "comprehensive IOS");
+    assert_password_redacted(&lowered, "$1$abc$hashed");
+    assert_password_redacted(&lowered, "0822455D0A16");
     assert_comprehensive_vrf_vlan_and_acl(&lowered.neutral);
-}
-
-fn assert_comprehensive_secrets(lowered: &NeutralDeviceConfig) {
-    let redacted_json = lowered.to_json(false).expect("redacted json");
-    assert!(!redacted_json.contains("$1$abc$hashed"));
-    assert!(!redacted_json.contains("0822455D0A16"));
-    assert!(redacted_json.contains(REDACTION_PLACEHOLDER));
-
-    let revealed_json = lowered.to_json(true).expect("revealed json");
-    assert!(revealed_json.contains("$1$abc$hashed"));
 }
 
 fn assert_comprehensive_vrf_vlan_and_acl(model: &NeutralConfig) {
@@ -380,7 +363,7 @@ fn emit_rejects_unsupported_next_vrf_static_route() {
     let mut model = NeutralConfig::new();
     model.routing.static_routes.push(StaticRoute {
         vrf: DEFAULT_VRF.to_string(),
-        prefix: "10.0.0.0/8".parse().unwrap(),
+        prefix: ip_pfx("10.0.0.0/8"),
         next_hop: StaticRouteNextHop::NextVrf {
             vrf: "OTHER".to_string(),
         },

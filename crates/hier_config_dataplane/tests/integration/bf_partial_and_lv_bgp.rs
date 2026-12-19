@@ -16,7 +16,7 @@ use hier_config_core::{Platform, Tree};
 use hier_config_dataplane::{
     BddArena, BgpOrigin, BgpRouteConstraints, FactoredReachabilityEngine, FddArena,
     FlowDisposition, HeaderSpace, LOCAL_BGP_WEIGHT, RouteArena, StartLocation,
-    SymbolicReachabilityEngine, TcpFlags, TracerouteEngine, search_route_policy,
+    SymbolicReachabilityEngine, TcpFlags, search_route_policy,
 };
 use hier_config_ir::{
     BgpAggregator, DEFAULT_VRF, LoweringMode, LoweringOptions, NeutralConfig, NeutralDeviceConfig,
@@ -24,9 +24,39 @@ use hier_config_ir::{
 };
 
 use crate::common::{
-    dataplane_from_devices, flow_with, from_model, ip_pfx as pfx, ip4, lower_and_roundtrip,
-    make_iface, model_with_ifaces, static_ip,
+    assert_trace_disp, bgp_has, bgp_route, dataplane_from_devices, flow_with, from_model, ip4,
+    lower_and_roundtrip, make_iface, model_with_ifaces, static_ip,
 };
+
+fn junos_node(host: &str, rid: &str, asn: u32, ge0: &str, body: &str) -> NeutralDeviceConfig {
+    let raw = format!(
+        "\
+set system host-name {host}
+set routing-options router-id {rid}
+set routing-options autonomous-system {asn}
+set interfaces ge-0/0/0 unit 0 family inet address {ge0}
+{body}"
+    );
+    lower_and_roundtrip(Platform::JuniperJunos, &raw)
+}
+
+fn junos_r1(body: &str) -> NeutralDeviceConfig {
+    junos_node("r1", "192.0.2.1", 65001, "10.0.12.1/30", body)
+}
+
+fn junos_r1_ebgp(export: &str, body: &str) -> NeutralDeviceConfig {
+    junos_r1(&format!(
+        "{body}\
+set protocols bgp group EBGP type external
+set protocols bgp group EBGP export {export}
+set protocols bgp group EBGP neighbor 10.0.12.2 peer-as 65002
+"
+    ))
+}
+
+fn junos_r2() -> NeutralDeviceConfig {
+    make_junos_peer("r2", "10.0.12.2/30", "10.0.12.1", 65002, 65001)
+}
 
 fn make_junos_peer(
     hostname: &str,
@@ -35,17 +65,18 @@ fn make_junos_peer(
     local_as: u32,
     peer_as: u32,
 ) -> NeutralDeviceConfig {
-    let raw = format!(
-        "\
-set system host-name {hostname}
-set routing-options router-id 192.0.2.250
-set routing-options autonomous-system {local_as}
-set interfaces ge-0/0/0 unit 0 family inet address {iface_cidr}
+    junos_node(
+        hostname,
+        "192.0.2.250",
+        local_as,
+        iface_cidr,
+        &format!(
+            "\
 set protocols bgp group EBGP type external
 set protocols bgp group EBGP neighbor {peer_ip} peer-as {peer_as}
 "
-    );
-    lower_and_roundtrip(Platform::JuniperJunos, &raw)
+        ),
+    )
 }
 
 fn make_frr_peer(
@@ -117,11 +148,9 @@ fn configure_l3_vtep(cfg: &mut NeutralConfig, rd: &str, remote_lo: &str, nh: Ipv
 
 #[test]
 fn bf_7001_junos_static_route_as_path_export_and_redistribution() {
-    let r1_cfg = "\
-set system host-name r1
-set routing-options router-id 192.0.2.1
-set routing-options autonomous-system 65001
-set interfaces ge-0/0/0 unit 0 family inet address 10.0.12.1/30
+    let r1 = junos_r1_ebgp(
+        "EXP_STATIC",
+        "\
 set interfaces ge-0/0/1 unit 0 family inet address 10.0.13.1/30
 set routing-options static route 198.51.100.0/24 next-hop 10.0.13.2
 set routing-options static route 198.51.100.0/24 as-path path \"65100 65200\"
@@ -132,23 +161,17 @@ set policy-options policy-statement EXP_STATIC term T1 from protocol static
 set policy-options policy-statement EXP_STATIC term T1 from as-path AP_65100
 set policy-options policy-statement EXP_STATIC term T1 then accept
 set policy-options policy-statement EXP_STATIC term T2 then reject
-set protocols bgp group EBGP type external
-set protocols bgp group EBGP export EXP_STATIC
-set protocols bgp group EBGP neighbor 10.0.12.2 peer-as 65002
-";
-    let r1 = lower_and_roundtrip(Platform::JuniperJunos, r1_cfg);
-    let r2 = make_junos_peer("r2", "10.0.12.2/30", "10.0.12.1", 65002, 65001);
+",
+    );
     let r3 = from_model(model_with_ifaces("r3", &[("eth0", "10.0.13.2/30")]));
+    let dp = dataplane_from_devices([("r1", r1.clone()), ("r2", junos_r2()), ("r3", r3.clone())]);
 
-    let dp = dataplane_from_devices([("r1", r1.clone()), ("r2", r2), ("r3", r3.clone())]);
-
-    let r2_bgp = dp.bgp_routes("r2", DEFAULT_VRF).expect("r2 bgp rib");
-    let learned = r2_bgp
-        .get(&pfx("198.51.100.0/24"))
-        .expect("198.51.100.0/24 exported with matching static AS-path");
-    assert_eq!(learned.as_path, vec![65001, 65100, 65200]);
+    assert_eq!(
+        bgp_route(&dp, "r2", "198.51.100.0/24").as_path,
+        vec![65001, 65100, 65200]
+    );
     assert!(
-        !r2_bgp.contains_key(&pfx("203.0.113.0/24")),
+        !bgp_has(&dp, "r2", "203.0.113.0/24"),
         "static route with non-matching AS-path 65999 must be rejected by EXP_STATIC"
     );
 
@@ -156,12 +179,9 @@ set protocols bgp group EBGP neighbor 10.0.12.2 peer-as 65002
     let mut r_redist = r1;
     r_redist.neutral.routing.bgp_processes[0].redistribute_static = true;
     let dp2 = dataplane_from_devices([("r1", r_redist), ("r3", r3)]);
-    let r1_loc = dp2.bgp_routes("r1", DEFAULT_VRF).expect("r1 loc rib");
     assert_eq!(
-        r1_loc
-            .get(&pfx("198.51.100.0/24"))
-            .map(|r| r.as_path.as_slice()),
-        Some(&[65100, 65200][..])
+        bgp_route(&dp2, "r1", "198.51.100.0/24").as_path,
+        vec![65100, 65200]
     );
 }
 
@@ -171,11 +191,9 @@ set protocols bgp group EBGP neighbor 10.0.12.2 peer-as 65002
 
 #[test]
 fn bf_1238_junos_aggregate_route_aggregator_and_attribute_policy() {
-    let r1_cfg = "\
-set system host-name r1
-set routing-options router-id 192.0.2.1
-set routing-options autonomous-system 65001
-set interfaces ge-0/0/0 unit 0 family inet address 10.0.12.1/30
+    let r1 = junos_r1_ebgp(
+        "EXP_AGG",
+        "\
 set interfaces lo0 unit 0 family inet address 10.20.1.1/24
 set policy-options community C_AGG members 65001:999
 set policy-options policy-statement AGG_POL term T1 then community add C_AGG
@@ -186,34 +204,20 @@ set routing-options aggregate route 10.20.0.0/16 as-path aggregator 65001 192.0.
 set policy-options policy-statement EXP_AGG term T1 from protocol aggregate
 set policy-options policy-statement EXP_AGG term T1 then accept
 set policy-options policy-statement EXP_AGG term T2 then reject
-set protocols bgp group EBGP type external
-set protocols bgp group EBGP export EXP_AGG
-set protocols bgp group EBGP neighbor 10.0.12.2 peer-as 65002
-";
-    let dp = dataplane_from_devices([
-        ("r1", lower_and_roundtrip(Platform::JuniperJunos, r1_cfg)),
-        (
-            "r2",
-            make_junos_peer("r2", "10.0.12.2/30", "10.0.12.1", 65002, 65001),
-        ),
-    ]);
+",
+    );
+    let dp = dataplane_from_devices([("r1", r1), ("r2", junos_r2())]);
 
     let expected_agg = BgpAggregator {
         asn: 65001,
         router_id: Ipv4Addr::new(192, 0, 2, 1),
     };
-    let r1_agg = dp
-        .bgp_routes("r1", DEFAULT_VRF)
-        .and_then(|m| m.get(&pfx("10.20.0.0/16")))
-        .expect("r1 originated aggregate");
+    let r1_agg = bgp_route(&dp, "r1", "10.20.0.0/16");
     assert_eq!(r1_agg.aggregator, Some(expected_agg));
     assert_eq!(r1_agg.local_preference, 220);
     assert!(r1_agg.communities.contains("65001:999"));
 
-    let r2_agg = dp
-        .bgp_routes("r2", DEFAULT_VRF)
-        .and_then(|m| m.get(&pfx("10.20.0.0/16")))
-        .expect("r2 received aggregate");
+    let r2_agg = bgp_route(&dp, "r2", "10.20.0.0/16");
     assert_eq!(r2_agg.aggregator, Some(expected_agg));
     assert!(r2_agg.communities.contains("65001:999"));
 }
@@ -224,11 +228,8 @@ set protocols bgp group EBGP neighbor 10.0.12.2 peer-as 65002
 
 #[test]
 fn bf_10488_junos_route_color_and_color2_match_set_and_propagation() {
-    let r1_cfg = "\
-set system host-name r1
-set routing-options router-id 192.0.2.1
-set routing-options autonomous-system 65001
-set interfaces ge-0/0/0 unit 0 family inet address 10.0.12.1/30
+    let r1 = junos_r1(
+        "\
 set interfaces ge-0/0/1 unit 0 family inet address 10.0.13.1/30
 set routing-options static route 198.51.100.0/24 next-hop 10.0.13.2
 set routing-options static route 198.51.100.0/24 color 100
@@ -248,12 +249,14 @@ set protocols bgp group EBGP type external
 set protocols bgp group EBGP export MUTATE_COLOR
 set protocols bgp group EBGP export EXP_COLOR
 set protocols bgp group EBGP neighbor 10.0.12.2 peer-as 65002
-";
-    let r2_cfg = "\
-set system host-name r2
-set routing-options router-id 192.0.2.2
-set routing-options autonomous-system 65002
-set interfaces ge-0/0/0 unit 0 family inet address 10.0.12.2/30
+",
+    );
+    let r2 = junos_node(
+        "r2",
+        "192.0.2.2",
+        65002,
+        "10.0.12.2/30",
+        "\
 set policy-options policy-statement IMP_COLOR term REJECT_WIRE_LEAK from color 300
 set policy-options policy-statement IMP_COLOR term REJECT_WIRE_LEAK then reject
 set policy-options policy-statement IMP_COLOR term T1 then color 500
@@ -263,24 +266,22 @@ set policy-options policy-statement IMP_COLOR term T1 then accept
 set protocols bgp group EBGP type external
 set protocols bgp group EBGP import IMP_COLOR
 set protocols bgp group EBGP neighbor 10.0.12.1 peer-as 65001
-";
+",
+    );
     let dp = dataplane_from_devices([
-        ("r1", lower_and_roundtrip(Platform::JuniperJunos, r1_cfg)),
-        ("r2", lower_and_roundtrip(Platform::JuniperJunos, r2_cfg)),
+        ("r1", r1),
+        ("r2", r2),
         (
             "r3",
             from_model(model_with_ifaces("r3", &[("eth0", "10.0.13.2/30")])),
         ),
     ]);
 
-    let r2_bgp = dp.bgp_routes("r2", DEFAULT_VRF).expect("r2 bgp");
-    let route = r2_bgp.get(&pfx("198.51.100.0/24")).expect(
-        "198.51.100.0/24 mutated to 300/400 across r1 export chain and stayed node-local on wire",
-    );
+    let route = bgp_route(&dp, "r2", "198.51.100.0/24");
     assert_eq!(route.color, Some(500));
     assert_eq!(route.color2, Some(600));
     assert_eq!(route.local_preference, 250);
-    assert!(!r2_bgp.contains_key(&pfx("203.0.113.0/24")));
+    assert!(!bgp_has(&dp, "r2", "203.0.113.0/24"));
 }
 
 // ===========================================================================
@@ -289,11 +290,8 @@ set protocols bgp group EBGP neighbor 10.0.12.1 peer-as 65001
 
 #[test]
 fn bf_10576_junos_default_action_and_subroutine_from_policy() {
-    let r1_cfg = "\
-set system host-name r1
-set routing-options router-id 192.0.2.1
-set routing-options autonomous-system 65001
-set interfaces ge-0/0/0 unit 0 family inet address 10.0.12.1/30
+    let r1 = junos_r1(
+        "\
 set interfaces lo0 unit 0 family inet address 10.88.0.1/24
 set interfaces lo0 unit 0 family inet address 10.99.0.1/24
 set interfaces lo0 unit 0 family inet address 10.77.0.1/24
@@ -319,20 +317,13 @@ set protocols bgp group EBGP type external
 set protocols bgp group EBGP export OUTER_1
 set protocols bgp group EBGP export OUTER_2
 set protocols bgp group EBGP neighbor 10.0.12.2 peer-as 65002
-";
-    let r1 = lower_and_roundtrip(Platform::JuniperJunos, r1_cfg);
-    let dp = dataplane_from_devices([
-        ("r1", r1.clone()),
-        (
-            "r2",
-            make_junos_peer("r2", "10.0.12.2/30", "10.0.12.1", 65002, 65001),
-        ),
-    ]);
+",
+    );
+    let dp = dataplane_from_devices([("r1", r1.clone()), ("r2", junos_r2())]);
 
-    let r2_bgp = dp.bgp_routes("r2", DEFAULT_VRF).expect("r2 bgp");
-    assert_eq!(r2_bgp.get(&pfx("10.88.0.0/24")).map(|r| r.med), Some(111));
-    assert_eq!(r2_bgp.get(&pfx("10.99.0.0/24")).map(|r| r.med), Some(222));
-    assert!(!r2_bgp.contains_key(&pfx("10.77.0.0/24")));
+    assert_eq!(bgp_route(&dp, "r2", "10.88.0.0/24").med, 111);
+    assert_eq!(bgp_route(&dp, "r2", "10.99.0.0/24").med, 222);
+    assert!(!bgp_has(&dp, "r2", "10.77.0.0/24"));
 
     let witness = search_route_policy(
         &r1.neutral,
@@ -397,11 +388,7 @@ route-map RM_EOS permit 20
     let dp = dataplane_from_devices([("r1", r1.clone()), ("r2", r2)]);
 
     // Originated MED 0 -> RM_OUT (+50) = 50 -> RM_IN (-15) = 35.
-    let r2_route = dp
-        .bgp_routes("r2", DEFAULT_VRF)
-        .and_then(|m| m.get(&pfx("198.51.100.0/24")))
-        .expect("r2 learned 198.51.100.0/24");
-    assert_eq!(r2_route.med, 35);
+    assert_eq!(bgp_route(&dp, "r2", "198.51.100.0/24").med, 35);
 
     let out_c = BgpRouteConstraints::new().with_med(150..=150);
     let witness = search_route_policy(
@@ -472,14 +459,10 @@ set protocols bgp group EBGP neighbor 10.0.12.2 peer-as 65002
         dev
     };
 
-    let r2 = make_junos_peer("r2", "10.0.12.2/30", "10.0.12.1", 65002, 65001);
+    let r2 = junos_r2();
     for (present, expected) in [(true, true), (false, false)] {
         let dp = dataplane_from_devices([("r1", build_r1(present)), ("r2", r2.clone())]);
-        assert_eq!(
-            dp.bgp_routes("r2", DEFAULT_VRF)
-                .is_some_and(|m| m.contains_key(&pfx("203.0.113.0/24"))),
-            expected
-        );
+        assert_eq!(bgp_has(&dp, "r2", "203.0.113.0/24"), expected);
     }
 }
 
@@ -583,12 +566,8 @@ router bgp 65010
     );
 
     let dp = dataplane_from_devices([("r1", r1), ("r2", r2)]);
-    let r1_route = dp
-        .bgp_routes("r1", DEFAULT_VRF)
-        .and_then(|m| m.get(&pfx("198.51.100.0/24")))
-        .expect("r1 must learn IPv4 198.51.100.0/24 over IPv6 next-hop");
     assert_eq!(
-        r1_route.next_hop,
+        bgp_route(&dp, "r1", "198.51.100.0/24").next_hop,
         "2001:db8:12::2".parse::<IpAddr>().expect("v6")
     );
 
@@ -600,12 +579,10 @@ router bgp 65010
         443,
         TcpFlags::NONE,
     );
+    let trace = assert_trace_disp(&dp, "r1", flow, FlowDisposition::Accepted);
+    assert_eq!(trace.hops.len(), 2);
+    assert_eq!(trace.hops[1].node, "r2");
     let start = StartLocation::node_vrf("r1", DEFAULT_VRF);
-    let traces = TracerouteEngine::new(&dp).trace(&start, flow);
-    assert_eq!(traces.len(), 1);
-    assert_eq!(traces[0].disposition, FlowDisposition::Accepted);
-    assert_eq!(traces[0].hops.len(), 2);
-    assert_eq!(traces[0].hops[1].node, "r2");
 
     let mut bdd = BddArena::new();
     let header_bdd = HeaderSpace::encode_flow(&mut bdd, flow).expect("encode flow");
@@ -636,11 +613,9 @@ router bgp 65010
 
 #[test]
 fn bf_6398_junos_from_instance_master_and_vrf_matching() {
-    let r1_cfg = "\
-set system host-name r1
-set routing-options router-id 192.0.2.1
-set routing-options autonomous-system 65001
-set interfaces ge-0/0/0 unit 0 family inet address 10.0.12.1/30
+    let r1 = junos_r1_ebgp(
+        "ONLY_MASTER",
+        "\
 set interfaces lo0 unit 0 family inet address 10.63.0.1/24
 set interfaces ge-0/0/2 unit 0 family inet address 10.64.0.1/24
 set routing-instances CUST_A instance-type vrf
@@ -651,21 +626,12 @@ set policy-options policy-statement ONLY_MASTER term T1 from instance master
 set policy-options policy-statement ONLY_MASTER term T1 from protocol direct
 set policy-options policy-statement ONLY_MASTER term T1 then accept
 set policy-options policy-statement ONLY_MASTER term T2 then reject
-set protocols bgp group EBGP type external
-set protocols bgp group EBGP export ONLY_MASTER
-set protocols bgp group EBGP neighbor 10.0.12.2 peer-as 65002
-";
-    let dp = dataplane_from_devices([
-        ("r1", lower_and_roundtrip(Platform::JuniperJunos, r1_cfg)),
-        (
-            "r2",
-            make_junos_peer("r2", "10.0.12.2/30", "10.0.12.1", 65002, 65001),
-        ),
-    ]);
+",
+    );
+    let dp = dataplane_from_devices([("r1", r1), ("r2", junos_r2())]);
 
-    let r2_bgp = dp.bgp_routes("r2", DEFAULT_VRF).expect("r2 bgp");
-    assert!(r2_bgp.contains_key(&pfx("10.63.0.0/24")));
-    assert!(!r2_bgp.contains_key(&pfx("10.64.0.0/24")));
+    assert!(bgp_has(&dp, "r2", "10.63.0.0/24"));
+    assert!(!bgp_has(&dp, "r2", "10.64.0.0/24"));
 }
 
 // ===========================================================================
@@ -789,46 +755,27 @@ router bgp 400
         ("r-las-peer", from_model(r_las_peer)),
     ]);
 
-    let rep_only_bgp = dp.bgp_routes("r-rep-only", DEFAULT_VRF).expect("rep-only");
     assert_eq!(
-        rep_only_bgp
-            .get(&pfx("198.51.100.0/24"))
-            .map(|r| r.as_path.as_slice()),
-        Some(&[65000, 65001, 200][..])
+        bgp_route(&dp, "r-rep-only", "198.51.100.0/24").as_path,
+        vec![65000, 65001, 200]
     );
     assert_eq!(
-        rep_only_bgp
-            .get(&pfx("203.0.113.0/24"))
-            .map(|r| r.as_path.as_slice()),
-        Some(&[65000, 65000][..])
-    );
-
-    let all_rep_bgp = dp.bgp_routes("r-all-rep", DEFAULT_VRF).expect("all-rep");
-    assert_eq!(
-        all_rep_bgp
-            .get(&pfx("198.51.100.0/24"))
-            .map(|r| r.as_path.as_slice()),
-        Some(&[65000, 65000, 200][..])
-    );
-
-    assert!(dp.bgp_routes("r-loop-peer", DEFAULT_VRF).is_none_or(|m| {
-        !m.contains_key(&pfx("198.51.100.0/24")) && !m.contains_key(&pfx("203.0.113.0/24"))
-    }));
-
-    assert_eq!(
-        dp.bgp_routes("r-las-peer", DEFAULT_VRF)
-            .expect("las-peer")
-            .get(&pfx("203.0.113.0/24"))
-            .map(|r| r.as_path.as_slice()),
-        Some(&[65100, 65001][..])
+        bgp_route(&dp, "r-rep-only", "203.0.113.0/24").as_path,
+        vec![65000, 65000]
     );
     assert_eq!(
-        dp.bgp_routes("r-hub", DEFAULT_VRF)
-            .expect("hub")
-            .get(&pfx("192.0.2.200/32"))
-            .map(|r| r.as_path.as_slice()),
-        Some(&[400][..])
+        bgp_route(&dp, "r-all-rep", "198.51.100.0/24").as_path,
+        vec![65000, 65000, 200]
     );
+    assert!(
+        !bgp_has(&dp, "r-loop-peer", "198.51.100.0/24")
+            && !bgp_has(&dp, "r-loop-peer", "203.0.113.0/24")
+    );
+    assert_eq!(
+        bgp_route(&dp, "r-las-peer", "203.0.113.0/24").as_path,
+        vec![65100, 65001]
+    );
+    assert_eq!(bgp_route(&dp, "r-hub", "192.0.2.200/32").as_path, vec![400]);
 }
 
 // ===========================================================================
@@ -837,23 +784,26 @@ router bgp 400
 
 #[test]
 fn lv_189_junos_next_hop_self_export_rewrites_import_is_noop() {
-    let e1_cfg = "\
-set system host-name e1
-set routing-options router-id 192.0.2.10
-set routing-options autonomous-system 65001
-set interfaces ge-0/0/0 unit 0 family inet address 10.0.0.1/24
+    let e1 = junos_node(
+        "e1",
+        "192.0.2.10",
+        65001,
+        "10.0.0.1/24",
+        "\
 set interfaces lo0 unit 0 family inet address 198.51.100.1/24
 set policy-options policy-statement EXP term T1 from protocol direct
 set policy-options policy-statement EXP term T1 then accept
 set protocols bgp group EBGP type external
 set protocols bgp group EBGP export EXP
 set protocols bgp group EBGP neighbor 10.0.0.2 peer-as 65002
-";
-    let r1_cfg = "\
-set system host-name r1
-set routing-options router-id 192.0.2.1
-set routing-options autonomous-system 65002
-set interfaces ge-0/0/0 unit 0 family inet address 10.0.0.2/24
+",
+    );
+    let r1 = junos_node(
+        "r1",
+        "192.0.2.1",
+        65002,
+        "10.0.0.2/24",
+        "\
 set interfaces ge-0/0/1 unit 0 family inet address 10.0.12.1/30
 set interfaces ge-0/0/2 unit 0 family inet address 10.0.13.1/30
 set policy-options policy-statement NHS_EXP term T1 then next-hop self
@@ -867,21 +817,25 @@ set protocols bgp group IBGP_NHS neighbor 10.0.12.2 peer-as 65002
 set protocols bgp group IBGP_RAW type internal
 set protocols bgp group IBGP_RAW local-address 10.0.13.1
 set protocols bgp group IBGP_RAW neighbor 10.0.13.2 peer-as 65002
-";
-    let r2_cfg = "\
-set system host-name r2
-set routing-options router-id 192.0.2.2
-set routing-options autonomous-system 65002
-set interfaces ge-0/0/0 unit 0 family inet address 10.0.12.2/30
+",
+    );
+    let r2 = junos_node(
+        "r2",
+        "192.0.2.2",
+        65002,
+        "10.0.12.2/30",
+        "\
 set protocols bgp group IBGP type internal
 set protocols bgp group IBGP local-address 10.0.12.2
 set protocols bgp group IBGP neighbor 10.0.12.1 peer-as 65002
-";
-    let r3_cfg = "\
-set system host-name r3
-set routing-options router-id 192.0.2.3
-set routing-options autonomous-system 65002
-set interfaces ge-0/0/0 unit 0 family inet address 10.0.13.2/30
+",
+    );
+    let r3 = junos_node(
+        "r3",
+        "192.0.2.3",
+        65002,
+        "10.0.13.2/30",
+        "\
 set routing-options static route 10.0.0.0/24 next-hop 10.0.13.1
 set policy-options policy-statement NHS_IMP term T1 then next-hop self
 set policy-options policy-statement NHS_IMP term T1 then accept
@@ -889,23 +843,17 @@ set protocols bgp group IBGP type internal
 set protocols bgp group IBGP local-address 10.0.13.2
 set protocols bgp group IBGP import NHS_IMP
 set protocols bgp group IBGP neighbor 10.0.13.1 peer-as 65002
-";
-    let dp = dataplane_from_devices([
-        ("e1", lower_and_roundtrip(Platform::JuniperJunos, e1_cfg)),
-        ("r1", lower_and_roundtrip(Platform::JuniperJunos, r1_cfg)),
-        ("r2", lower_and_roundtrip(Platform::JuniperJunos, r2_cfg)),
-        ("r3", lower_and_roundtrip(Platform::JuniperJunos, r3_cfg)),
-    ]);
+",
+    );
+    let dp = dataplane_from_devices([("e1", e1), ("r1", r1), ("r2", r2), ("r3", r3)]);
 
-    let nh_of = |node| {
-        dp.bgp_routes(node, DEFAULT_VRF)
-            .and_then(|m| m.get(&pfx("198.51.100.0/24")))
-            .map(|r| r.next_hop)
-    };
-    assert_eq!(nh_of("r2"), Some(ip4(10, 0, 12, 1)));
     assert_eq!(
-        nh_of("r3"),
-        Some(ip4(10, 0, 0, 1)),
+        bgp_route(&dp, "r2", "198.51.100.0/24").next_hop,
+        ip4(10, 0, 12, 1)
+    );
+    assert_eq!(
+        bgp_route(&dp, "r3", "198.51.100.0/24").next_hop,
+        ip4(10, 0, 0, 1),
         "Junos `then next-hop self` in import policy must NOT overwrite next-hop"
     );
 }
@@ -916,11 +864,8 @@ set protocols bgp group IBGP neighbor 10.0.13.1 peer-as 65002
 
 #[test]
 fn lv_188_185_184_183_44_junos_policy_communities_fallthrough_metric_and_loops() {
-    let r1_cfg = "\
-set system host-name r1
-set routing-options router-id 192.0.2.1
-set routing-options autonomous-system 65001
-set interfaces ge-0/0/0 unit 0 family inet address 10.0.12.1/30
+    let r1 = junos_r1(
+        "\
 set interfaces lo0 unit 0 family inet address 10.1.0.1/24
 set interfaces lo0 unit 0 family inet address 10.2.0.1/24
 set policy-options prefix-list PL_1 10.1.0.0/24
@@ -949,18 +894,19 @@ set protocols bgp group EBGP type external
 set protocols bgp group EBGP advertise-peer-as
 set protocols bgp group EBGP export EXP_COMPLEX
 set protocols bgp group EBGP neighbor 10.0.12.2 peer-as 65002
-";
-    let r2_cfg = "\
-set system host-name r2
-set routing-options router-id 192.0.2.2
-set routing-options autonomous-system 65002
-set interfaces ge-0/0/0 unit 0 family inet address 10.0.12.2/30
+",
+    );
+    let r2 = junos_node(
+        "r2",
+        "192.0.2.2",
+        65002,
+        "10.0.12.2/30",
+        "\
 set protocols bgp group EBGP type external
 set protocols bgp group EBGP loops 2
 set protocols bgp group EBGP neighbor 10.0.12.1 peer-as 65001
-";
-    let r1 = lower_and_roundtrip(Platform::JuniperJunos, r1_cfg);
-    let r2 = lower_and_roundtrip(Platform::JuniperJunos, r2_cfg);
+",
+    );
     assert_eq!(
         r2.neutral.routing.bgp_processes[0]
             .neighbors
@@ -971,12 +917,9 @@ set protocols bgp group EBGP neighbor 10.0.12.1 peer-as 65001
     );
 
     let dp = dataplane_from_devices([("r1", r1), ("r2", r2)]);
-    let r2_bgp = dp.bgp_routes("r2", DEFAULT_VRF).expect("r2 bgp");
-    assert!(!r2_bgp.contains_key(&pfx("10.2.0.0/24")));
+    assert!(!bgp_has(&dp, "r2", "10.2.0.0/24"));
 
-    let route = r2_bgp
-        .get(&pfx("10.1.0.0/24"))
-        .expect("10.1.0.0/24 must be accepted via loops 2");
+    let route = bgp_route(&dp, "r2", "10.1.0.0/24");
     assert_eq!(route.med, 280);
     assert_eq!(route.as_path, vec![65001, 65002]);
     assert_eq!(
@@ -991,22 +934,17 @@ set protocols bgp group EBGP neighbor 10.0.12.1 peer-as 65001
 
 #[test]
 fn lv_129_116_junos_from_protocol_local_and_evpn_type5_export() {
-    let r1_cfg = "\
-set system host-name r1
-set routing-options router-id 192.0.2.1
-set routing-options autonomous-system 65001
-set interfaces ge-0/0/0 unit 0 family inet address 10.0.12.1/30
+    let mut r1 = junos_r1_ebgp(
+        "EXP_LOCAL_EVPN",
+        "\
 set interfaces ge-0/0/1 unit 0 family inet address 10.55.0.1/24
 set policy-options policy-statement EXP_LOCAL_EVPN term T1 from protocol local
 set policy-options policy-statement EXP_LOCAL_EVPN term T1 then accept
 set policy-options policy-statement EXP_LOCAL_EVPN term T2 from protocol evpn
 set policy-options policy-statement EXP_LOCAL_EVPN term T2 then accept
 set policy-options policy-statement EXP_LOCAL_EVPN term T3 then reject
-set protocols bgp group EBGP type external
-set protocols bgp group EBGP export EXP_LOCAL_EVPN
-set protocols bgp group EBGP neighbor 10.0.12.2 peer-as 65002
-";
-    let mut r1 = lower_and_roundtrip(Platform::JuniperJunos, r1_cfg);
+",
+    );
     r1.neutral
         .interfaces
         .insert("lo0.0".to_string(), make_iface("lo0.0", &["192.0.2.1/32"]));
@@ -1039,16 +977,12 @@ set protocols bgp group EBGP neighbor 10.0.12.2 peer-as 65002
     let dp = dataplane_from_devices([
         ("r1", r1),
         ("r-vtep", from_model(r_vtep)),
-        (
-            "r2",
-            make_junos_peer("r2", "10.0.12.2/30", "10.0.12.1", 65002, 65001),
-        ),
+        ("r2", junos_r2()),
     ]);
 
-    let r2_bgp = dp.bgp_routes("r2", DEFAULT_VRF).expect("r2 bgp");
-    assert!(r2_bgp.contains_key(&pfx("10.55.0.1/32")));
-    assert!(!r2_bgp.contains_key(&pfx("10.55.0.0/24")));
-    assert!(r2_bgp.contains_key(&pfx("172.30.0.0/24")));
+    assert!(bgp_has(&dp, "r2", "10.55.0.1/32"));
+    assert!(!bgp_has(&dp, "r2", "10.55.0.0/24"));
+    assert!(bgp_has(&dp, "r2", "172.30.0.0/24"));
 }
 
 // ===========================================================================
@@ -1102,27 +1036,20 @@ router bgp 65002
         ),
     ]);
 
-    let r1_bgp = dp.bgp_routes("r1", DEFAULT_VRF).expect("r1 bgp");
-    let r50 = r1_bgp.get(&pfx("10.50.0.0/24")).expect("10.50.0.0/24");
+    let r50 = bgp_route(&dp, "r1", "10.50.0.0/24");
     assert!(!r50.locally_originated);
     assert_eq!(r50.local_preference, 200);
     assert_eq!(r50.as_path, vec![65002]);
 
-    let r60 = r1_bgp.get(&pfx("10.60.1.0/24")).expect("10.60.1.0/24");
+    let r60 = bgp_route(&dp, "r1", "10.60.1.0/24");
     assert_eq!(r60.weight, 500);
     assert!(r60.communities.contains("65001:60"));
 
     assert_eq!(
-        r1_bgp.get(&pfx("10.60.0.0/16")).expect("eos agg").origin,
+        bgp_route(&dp, "r1", "10.60.0.0/16").origin,
         BgpOrigin::Incomplete
     );
-    assert_eq!(
-        dp.bgp_routes("r2", DEFAULT_VRF)
-            .and_then(|m| m.get(&pfx("10.50.0.0/16")))
-            .expect("ios agg")
-            .origin,
-        BgpOrigin::Igp
-    );
+    assert_eq!(bgp_route(&dp, "r2", "10.50.0.0/16").origin, BgpOrigin::Igp);
 }
 
 // ===========================================================================
@@ -1197,22 +1124,16 @@ router bgp 65099
         ),
     ]);
 
-    let e1_bgp = dp.bgp_routes("r-e1", DEFAULT_VRF).expect("e1 bgp");
     assert_eq!(
-        e1_bgp
-            .get(&pfx("198.51.100.0/24"))
-            .map(|r| r.as_path.as_slice()),
-        Some(&[65000][..])
+        bgp_route(&dp, "r-e1", "198.51.100.0/24").as_path,
+        vec![65000]
     );
-    let e2_bgp = dp.bgp_routes("r-e2", DEFAULT_VRF).expect("e2 bgp");
     assert_eq!(
-        e2_bgp
-            .get(&pfx("198.51.100.0/24"))
-            .map(|r| r.as_path.as_slice()),
-        Some(&[65000, 65099][..])
+        bgp_route(&dp, "r-e2", "198.51.100.0/24").as_path,
+        vec![65000, 65099]
     );
-    assert!(e1_bgp.contains_key(&pfx("10.77.0.0/24")));
-    assert!(e1_bgp.contains_key(&pfx("10.88.0.0/24")));
+    assert!(bgp_has(&dp, "r-e1", "10.77.0.0/24"));
+    assert!(bgp_has(&dp, "r-e1", "10.88.0.0/24"));
 }
 
 // ===========================================================================
@@ -1283,10 +1204,7 @@ router bgp 65003
         ("r3", lower_and_roundtrip(Platform::AristaEos, eos_r3)),
     ]);
 
-    let r3_route = dp
-        .bgp_routes("r3", DEFAULT_VRF)
-        .and_then(|m| m.get(&pfx("198.51.100.0/24")))
-        .expect("r3 matched expanded extcommunity regex and permitted route");
+    let r3_route = bgp_route(&dp, "r3", "198.51.100.0/24");
     assert_eq!(r3_route.local_preference, 333);
     for comm in ["65001:10", "rt:65001:100", "soo:65001:200", "rt:65002:300"] {
         assert!(r3_route.communities.contains(comm));
@@ -1324,20 +1242,18 @@ router bgp 65001
 
     assert!(size_of::<hier_config_dataplane::PackedRibEntry>() <= 12);
     assert!(size_of::<hier_config_dataplane::PackedBgpEntry>() <= 12);
-    let r1_loc = dp.bgp_routes("r1", DEFAULT_VRF).expect("r1 bgp");
     assert_eq!(
-        r1_loc.get(&pfx("10.19.0.0/24")).map(|r| r.weight),
-        Some(LOCAL_BGP_WEIGHT)
+        bgp_route(&dp, "r1", "10.19.0.0/24").weight,
+        LOCAL_BGP_WEIGHT
     );
     let _ = RouteArena::new();
 
-    let r2_bgp = dp.bgp_routes("r2", DEFAULT_VRF).expect("r2 bgp");
     assert!(
-        r2_bgp.contains_key(&pfx("10.19.0.0/24")),
+        bgp_has(&dp, "r2", "10.19.0.0/24"),
         "EIGRP-participating connected subnet 10.19.0.0/24 must be redistributed into BGP"
     );
     assert!(
-        !r2_bgp.contains_key(&pfx("10.29.0.0/24")),
+        !bgp_has(&dp, "r2", "10.29.0.0/24"),
         "non-EIGRP connected subnet 10.29.0.0/24 must NOT be redistributed"
     );
 }

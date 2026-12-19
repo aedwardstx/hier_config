@@ -4,11 +4,10 @@
 //! - Fortinet `FortiOS` `config firewall vip` (DNAT / port-forward VIP) & `config firewall ippool` (SNAT)
 //! - Application-ID groups (PAN-OS `application-group`, `FortiOS` `service group` / `application-list`)
 
-use crate::common::{ip4, v4_pfx};
+use crate::common::{app_group, ip4, lower_raw, v4_pfx};
 use hier_config_codecs::cisco_asa_codecs::parse_cisco_asa_config;
-use hier_config_codecs::lower_tree_model_only_ref;
 use hier_config_codecs::palo_alto_codecs::parse_palo_alto_config;
-use hier_config_core::{Platform, Tree};
+use hier_config_core::Platform;
 use hier_config_ir::firewall::resolve_firewall_application;
 use hier_config_ir::policy_fwd::{NatDirection, NatKind};
 use hier_config_ir::primitives::{IpProtocol, PortRange};
@@ -57,49 +56,47 @@ fn asa_twice_nat_respects_three_section_ordering() {
     // [1] Section 1 destination (198.51.100.50/32 -> 172.16.50.50/32)
     // [2] Section 2 object auto-NAT (10.10.0.20/32 -> 203.0.113.20/32)
     // [3] Section 3 after-auto (10.10.0.0/24 -> 203.0.113.30/32)
-    assert_eq!(model.nat_rules().len(), 4);
+    let r = model.nat_rules();
+    assert_eq!(r.len(), 4);
 
-    assert!(model.nat_rules()[0].name.starts_with("asa-nat-s1-"));
-    assert_eq!(model.nat_rules()[0].direction, NatDirection::Source);
-    assert_eq!(model.nat_rules()[0].kind, NatKind::Static);
+    assert!(r[0].name.starts_with("asa-nat-s1-"));
     assert_eq!(
-        model.nat_rules()[0].match_ipv4_prefix(),
-        Some(v4_pfx("10.10.0.0/24"))
+        (r[0].direction, r[0].kind),
+        (NatDirection::Source, NatKind::Static)
     );
+    assert_eq!(r[0].match_ipv4_prefix(), Some(v4_pfx("10.10.0.0/24")));
     assert_eq!(
-        model.nat_rules()[0].translated_ipv4_prefix(),
+        r[0].translated_ipv4_prefix(),
         Some(v4_pfx("203.0.113.10/32"))
     );
 
-    assert!(model.nat_rules()[1].name.ends_with("-dst"));
-    assert_eq!(model.nat_rules()[1].direction, NatDirection::Destination);
+    assert!(r[1].name.ends_with("-dst"));
+    assert_eq!(r[1].direction, NatDirection::Destination);
+    assert_eq!(r[1].match_ipv4_prefix(), Some(v4_pfx("198.51.100.50/32")));
     assert_eq!(
-        model.nat_rules()[1].match_ipv4_prefix(),
-        Some(v4_pfx("198.51.100.50/32"))
-    );
-    assert_eq!(
-        model.nat_rules()[1].translated_ipv4_prefix(),
+        r[1].translated_ipv4_prefix(),
         Some(v4_pfx("172.16.50.50/32"))
     );
 
-    assert_eq!(model.nat_rules()[2].name, "asa-nat-s2-AUTO_HOST");
-    assert_eq!(model.nat_rules()[2].direction, NatDirection::Source);
-    assert_eq!(model.nat_rules()[2].kind, NatKind::Static);
+    assert_eq!(r[2].name, "asa-nat-s2-AUTO_HOST");
     assert_eq!(
-        model.nat_rules()[2].match_ipv4_prefix(),
-        Some(v4_pfx("10.10.0.20/32"))
+        (r[2].direction, r[2].kind),
+        (NatDirection::Source, NatKind::Static)
     );
+    assert_eq!(r[2].match_ipv4_prefix(), Some(v4_pfx("10.10.0.20/32")));
     assert_eq!(
-        model.nat_rules()[2].translated_ipv4_prefix(),
+        r[2].translated_ipv4_prefix(),
         Some(v4_pfx("203.0.113.20/32"))
     );
 
-    assert!(model.nat_rules()[3].name.starts_with("asa-nat-s3-"));
-    assert_eq!(model.nat_rules()[3].direction, NatDirection::Source);
-    assert_eq!(model.nat_rules()[3].kind, NatKind::DynamicPool);
-    assert_eq!(model.nat_rules()[3].pool_name.as_deref(), Some("MAPPED_S3"));
+    assert!(r[3].name.starts_with("asa-nat-s3-"));
     assert_eq!(
-        model.nat_rules()[3].translated_ipv4_prefix(),
+        (r[3].direction, r[3].kind),
+        (NatDirection::Source, NatKind::DynamicPool)
+    );
+    assert_eq!(r[3].pool_name.as_deref(), Some("MAPPED_S3"));
+    assert_eq!(
+        r[3].translated_ipv4_prefix(),
         Some(v4_pfx("203.0.113.30/32"))
     );
 }
@@ -123,30 +120,12 @@ fn junos_srx_multi_pool_source_and_destination_nat() {
         "set security nat destination rule-set UNTRUST_DNAT rule WEB_VIP then destination-nat pool WEB_POOL\n",
     );
 
-    let tree = Tree::from_str(Platform::JuniperJunos, cfg).expect("parse junos");
-    let model = lower_tree_model_only_ref(&tree)
-        .expect("lower junos")
-        .neutral;
-
-    assert_eq!(
-        model.nat_pools().map_or(0, std::collections::BTreeMap::len),
-        3
-    );
-    assert!(
-        model
-            .nat_pools()
-            .is_some_and(|m| m.contains_key("CORP_POOL"))
-    );
-    assert!(
-        model
-            .nat_pools()
-            .is_some_and(|m| m.contains_key("GUEST_POOL"))
-    );
-    assert!(
-        model
-            .nat_pools()
-            .is_some_and(|m| m.contains_key("WEB_POOL"))
-    );
+    let model = lower_raw(Platform::JuniperJunos, cfg).neutral;
+    let pools = model.nat_pools().expect("nat pools");
+    assert_eq!(pools.len(), 3);
+    for pool in ["CORP_POOL", "GUEST_POOL", "WEB_POOL"] {
+        assert!(pools.contains_key(pool), "{pool}");
+    }
 
     assert_eq!(model.nat_rules().len(), 3);
 
@@ -234,10 +213,7 @@ fn fortios_vip_portforward_dnat_ippool_snat_and_service_groups() {
         "end\n",
     );
 
-    let tree = Tree::from_str(Platform::FortinetFortios, cfg).expect("parse fortios");
-    let mut model = lower_tree_model_only_ref(&tree)
-        .expect("lower fortios")
-        .neutral;
+    let mut model = lower_raw(Platform::FortinetFortios, cfg).neutral;
 
     // DNAT NatRule + VirtualServer for port-forwarding VIP
     let vip_rule = model
@@ -296,24 +272,17 @@ fn fortios_vip_portforward_dnat_ippool_snat_and_service_groups() {
 
     // Application groups lowered & bound on policy
     assert_eq!(
-        model.security.as_deref().unwrap().application_groups["WEB_SVC_GRP"].members,
-        vec!["HTTP".to_string(), "HTTPS".to_string()]
+        app_group(&model, "WEB_SVC_GRP").members,
+        vec!["HTTP", "HTTPS"]
     );
     assert_eq!(
-        model.security.as_deref().unwrap().application_groups["CORP_APP_LIST"].members,
-        vec!["ssl".to_string(), "dns".to_string()]
+        app_group(&model, "CORP_APP_LIST").members,
+        vec!["ssl", "dns"]
     );
     assert_eq!(model.zone_policies().len(), 1);
-    assert!(
-        model.zone_policies()[0]
-            .applications
-            .contains("WEB_SVC_GRP")
-    );
-    assert!(
-        model.zone_policies()[0]
-            .applications
-            .contains("CORP_APP_LIST")
-    );
+    for app in ["WEB_SVC_GRP", "CORP_APP_LIST"] {
+        assert!(model.zone_policies()[0].applications.contains(app), "{app}");
+    }
 
     model.shrink_to_fit();
     let json = serde_json::to_string(&model).expect("serialize");
@@ -347,34 +316,26 @@ fn panos_application_group_lowering_and_signature_resolution() {
         2
     );
     assert_eq!(
-        model.security.as_deref().unwrap().application_groups["WEB_LEAF"].members,
-        vec!["web-browsing".to_string(), "ssl".to_string()]
+        app_group(&model, "WEB_LEAF").members,
+        vec!["web-browsing", "ssl"]
     );
     assert_eq!(
-        model.security.as_deref().unwrap().application_groups["CORP_APPS"].members,
-        vec![
-            "WEB_LEAF".to_string(),
-            "dns".to_string(),
-            "tcp/8443".to_string()
-        ]
+        app_group(&model, "CORP_APPS").members,
+        vec!["WEB_LEAF", "dns", "tcp/8443"]
     );
     assert_eq!(model.zone_policies().len(), 1);
     assert!(model.zone_policies()[0].applications.contains("CORP_APPS"));
 
-    assert_eq!(
-        resolve_firewall_application("web-browsing"),
-        Some((IpProtocol::Tcp, Some(PortRange::single(80))))
-    );
-    assert_eq!(
-        resolve_firewall_application("ssl"),
-        Some((IpProtocol::Tcp, Some(PortRange::single(443))))
-    );
-    assert_eq!(
-        resolve_firewall_application("tcp/8443"),
-        Some((IpProtocol::Tcp, Some(PortRange::single(8443))))
-    );
-    assert_eq!(
-        resolve_firewall_application("udp/500"),
-        Some((IpProtocol::Udp, Some(PortRange::single(500))))
-    );
+    for (app, proto, port) in [
+        ("web-browsing", IpProtocol::Tcp, 80),
+        ("ssl", IpProtocol::Tcp, 443),
+        ("tcp/8443", IpProtocol::Tcp, 8443),
+        ("udp/500", IpProtocol::Udp, 500),
+    ] {
+        assert_eq!(
+            resolve_firewall_application(app),
+            Some((proto, Some(PortRange::single(port)))),
+            "{app}"
+        );
+    }
 }

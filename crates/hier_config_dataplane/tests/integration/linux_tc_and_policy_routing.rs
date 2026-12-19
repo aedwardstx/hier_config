@@ -21,7 +21,7 @@ use hier_config_topology::NetworkSnapshot;
 
 use crate::common::{ip4, tcp_flow_v4 as tcp_flow, udp_flow_v4 as udp_flow};
 
-fn linux_dp(devices: Vec<(&str, NeutralDeviceConfig)>) -> Dataplane {
+fn linux_dp(devices: impl IntoIterator<Item = (&'static str, NeutralDeviceConfig)>) -> Dataplane {
     let mut snap = NetworkSnapshot::new();
     for (name, mut dev) in devices {
         dev.neutral.system.hostname = Some(name.to_string());
@@ -32,6 +32,14 @@ fn linux_dp(devices: Vec<(&str, NeutralDeviceConfig)>) -> Dataplane {
 
 fn linux_ext(dev: &NeutralDeviceConfig) -> &hier_config_ir::PlatformExtensionData {
     dev.vendor_ext.as_deref().expect("linux ext").data()
+}
+
+fn hop0_has(traces: &[hier_config_dataplane::Trace], pred: impl Fn(&TraceHopStep) -> bool) -> bool {
+    traces[0].hops[0].steps.iter().any(pred)
+}
+
+const fn v4(a: u8, b: u8, c: u8, d: u8) -> Ipv4Addr {
+    Ipv4Addr::new(a, b, c, d)
 }
 
 fn build_multi_table_dataplane() -> (NeutralDeviceConfig, Dataplane) {
@@ -70,7 +78,7 @@ COMMIT
     )
     .expect("isp2");
 
-    let dp = linux_dp(vec![("r1", r1.clone()), ("isp1", isp1), ("isp2", isp2)]);
+    let dp = linux_dp([("r1", r1.clone()), ("isp1", isp1), ("isp2", isp2)]);
     (r1, dp)
 }
 
@@ -93,20 +101,15 @@ fn iptables_mangle_mark_and_ip_rule_roundtrip_and_routing() {
     assert_eq!(linux_ext(&reparsed).linux_policy_rules.len(), 4);
 
     // HTTPS flow -> marked 0x10 -> lookup wan2 -> isp2 + SNAT.
-    let https = tcp_flow(
-        Ipv4Addr::new(192, 0, 2, 10),
-        Ipv4Addr::new(198, 51, 100, 100),
-        50000,
-        443,
-    );
+    let https = tcp_flow(v4(192, 0, 2, 10), v4(198, 51, 100, 100), 50000, 443);
     let traces = dp.traceroute(&StartLocation::interface("r1", "eth0"), https);
     assert_eq!(traces[0].disposition, FlowDisposition::Accepted);
     assert_eq!(traces[0].hops[1].node, "isp2");
-    assert!(traces[0].hops[0].steps.iter().any(|s| matches!(
+    assert!(hop0_has(&traces, |s| matches!(
         s,
         TraceHopStep::LinuxPolicyRuleMatched { priority: 100, table: Some(t) } if t == "wan2"
     )));
-    assert!(traces[0].hops[0].steps.iter().any(|s| matches!(
+    assert!(hop0_has(&traces, |s| matches!(
         s,
         TraceHopStep::Transformed {
             direction: NatDirection::Source,
@@ -119,12 +122,9 @@ fn iptables_mangle_mark_and_ip_rule_roundtrip_and_routing() {
 fn ip_rule_fallback_blackhole_and_unreachable() {
     let (_, dp) = build_multi_table_dataplane();
     let start = StartLocation::interface("r1", "eth0");
-    let dst = Ipv4Addr::new(198, 51, 100, 100);
+    let dst = v4(198, 51, 100, 100);
 
-    let http_traces = dp.traceroute(
-        &start,
-        tcp_flow(Ipv4Addr::new(192, 0, 2, 10), dst, 50001, 80),
-    );
+    let http_traces = dp.traceroute(&start, tcp_flow(v4(192, 0, 2, 10), dst, 50001, 80));
     assert_eq!(http_traces[0].disposition, FlowDisposition::Accepted);
     assert_eq!(http_traces[0].hops[1].node, "isp1");
 
@@ -132,10 +132,7 @@ fn ip_rule_fallback_blackhole_and_unreachable() {
         (250u8, 50002u16, FlowDisposition::NullRouted),
         (251, 50003, FlowDisposition::NoRoute),
     ] {
-        let traces = dp.traceroute(
-            &start,
-            tcp_flow(Ipv4Addr::new(192, 0, 2, src_last), dst, sport, 443),
-        );
+        let traces = dp.traceroute(&start, tcp_flow(v4(192, 0, 2, src_last), dst, sport, 443));
         assert_eq!(traces[0].disposition, expected);
     }
 }
@@ -163,7 +160,7 @@ tc filter add dev eth0 ingress protocol ip pref 40 flower ip_proto tcp dst_port 
     )
     .expect("peer2");
 
-    let dp = linux_dp(vec![("r1", r1.clone()), ("peer2", peer2)]);
+    let dp = linux_dp([("r1", r1.clone()), ("peer2", peer2)]);
     (r1, dp)
 }
 
@@ -186,15 +183,10 @@ fn tc_flower_drop_and_mirred_redirect() {
     let start = StartLocation::interface("r1", "eth0");
     let drop_traces = dp.traceroute(
         &start,
-        tcp_flow(
-            Ipv4Addr::new(192, 0, 2, 10),
-            Ipv4Addr::new(198, 51, 100, 10),
-            40000,
-            23,
-        ),
+        tcp_flow(v4(192, 0, 2, 10), v4(198, 51, 100, 10), 40000, 23),
     );
     assert_eq!(drop_traces[0].disposition, FlowDisposition::DeniedIn);
-    assert!(drop_traces[0].hops[0].steps.iter().any(|s| matches!(
+    assert!(hop0_has(&drop_traces, |s| matches!(
         s,
         TraceHopStep::TcDropped {
             direction: TcDirection::Ingress,
@@ -205,16 +197,11 @@ fn tc_flower_drop_and_mirred_redirect() {
 
     let redir_traces = dp.traceroute(
         &start,
-        udp_flow(
-            Ipv4Addr::new(192, 0, 2, 10),
-            Ipv4Addr::new(198, 51, 100, 77),
-            50514,
-            514,
-        ),
+        udp_flow(v4(192, 0, 2, 10), v4(198, 51, 100, 77), 50514, 514),
     );
     assert_eq!(redir_traces[0].disposition, FlowDisposition::Accepted);
     assert_eq!(redir_traces[0].hops[1].node, "peer2");
-    assert!(redir_traces[0].hops[0].steps.iter().any(|s| matches!(
+    assert!(hop0_has(&redir_traces, |s| matches!(
         s,
         TraceHopStep::TcRedirected { target_iface, .. } if target_iface == "eth2"
     )));
@@ -227,16 +214,11 @@ fn tc_flower_nat_and_skbedit_mark() {
 
     let nat_traces = dp.traceroute(
         &start,
-        tcp_flow(
-            Ipv4Addr::new(192, 0, 2, 10),
-            Ipv4Addr::new(198, 51, 100, 50),
-            40001,
-            8080,
-        ),
+        tcp_flow(v4(192, 0, 2, 10), v4(198, 51, 100, 50), 40001, 8080),
     );
     assert_eq!(nat_traces[0].disposition, FlowDisposition::Accepted);
     assert_eq!(nat_traces[0].hops[1].node, "peer2");
-    assert!(nat_traces[0].hops[0].steps.iter().any(|s| matches!(
+    assert!(hop0_has(&nat_traces, |s| matches!(
         s,
         TraceHopStep::Transformed { direction: NatDirection::Destination, translated_ip, .. }
             if *translated_ip == ip4(203, 0, 113, 20)
@@ -244,16 +226,11 @@ fn tc_flower_nat_and_skbedit_mark() {
 
     let mark_traces = dp.traceroute(
         &start,
-        tcp_flow(
-            Ipv4Addr::new(192, 0, 2, 10),
-            Ipv4Addr::new(198, 51, 100, 99),
-            40002,
-            8443,
-        ),
+        tcp_flow(v4(192, 0, 2, 10), v4(198, 51, 100, 99), 40002, 8443),
     );
     assert_eq!(mark_traces[0].disposition, FlowDisposition::Accepted);
     assert_eq!(mark_traces[0].hops[1].node, "peer2");
-    assert!(mark_traces[0].hops[0].steps.iter().any(|s| matches!(
+    assert!(hop0_has(&mark_traces, |s| matches!(
         s,
         TraceHopStep::LinuxPolicyRuleMatched { priority: 100, table: Some(t) } if t == "alt_vrf"
     )));
@@ -275,12 +252,7 @@ tc filter add dev eth1 parent 1: protocol ip pref 20 u32 match ip dport 22 0xfff
 ";
     let model = parse_linux_network_config(cfg).expect("valid htb+fq_codel config");
 
-    let voip = udp_flow(
-        Ipv4Addr::new(192, 0, 2, 10),
-        Ipv4Addr::new(198, 51, 100, 20),
-        16384,
-        16384,
-    );
+    let voip = udp_flow(v4(192, 0, 2, 10), v4(198, 51, 100, 20), 16384, 16384);
     let ef_dscp = parse_dscp_value("ef").expect("EF = 46");
     let qos_ef = classify_tc_qos(&model, "eth1", voip, ef_dscp, 0).expect("qos classified");
     assert_eq!(qos_ef.qdisc, "htb");
@@ -289,23 +261,18 @@ tc filter add dev eth1 parent 1: protocol ip pref 20 u32 match ip dport 22 0xfff
     assert_eq!(qos_ef.rate_bps, Some(100_000_000));
     assert_eq!(qos_ef.priority, Some(1));
 
-    let bulk = tcp_flow(
-        Ipv4Addr::new(192, 0, 2, 10),
-        Ipv4Addr::new(198, 51, 100, 20),
-        51000,
-        80,
-    );
+    let bulk = tcp_flow(v4(192, 0, 2, 10), v4(198, 51, 100, 20), 51000, 80);
     let qos_be = classify_tc_qos(&model, "eth1", bulk, 0, 0).expect("default class");
     assert_eq!(qos_be.class_handle.as_deref(), Some("1:30"));
 
-    let dp = linux_dp(vec![("r1", model)]);
+    let dp = linux_dp([("r1", model)]);
     let traces = TracerouteEngine::new(&dp).trace_with_dscp(
         &StartLocation::interface("r1", "eth0"),
         voip,
         ef_dscp,
     );
     assert_eq!(traces[0].disposition, FlowDisposition::DeliveredToSubnet);
-    assert!(traces[0].hops[0].steps.iter().any(|s| matches!(
+    assert!(hop0_has(&traces, |s| matches!(
         s,
         TraceHopStep::TcClassified { interface, class_handle }
             if interface == "eth1" && class_handle == "1:10"
@@ -396,15 +363,12 @@ tc filter add dev eth1 egress protocol ip pref 10 flower ip_proto tcp dst_port 9
 tc filter add dev eth1 egress protocol ip pref 20 flower ip_proto udp dst_port 5000 action set_dscp ef action nat egress 192.0.2.0/24 198.51.100.99
 tc filter add dev eth1 egress protocol ip pref 30 flower ip_proto tcp dst_port 7000 action mirred egress redirect dev eth2
 ";
-    let dp = linux_dp(vec![(
+    let dp = linux_dp([(
         "r1",
         parse_linux_network_config(cfg).expect("valid egress tc"),
     )]);
     let start = StartLocation::interface("r1", "eth0");
-    let (src, dst) = (
-        Ipv4Addr::new(192, 0, 2, 10),
-        Ipv4Addr::new(198, 51, 100, 20),
-    );
+    let (src, dst) = (v4(192, 0, 2, 10), v4(198, 51, 100, 20));
 
     assert_eq!(
         dp.traceroute(&start, tcp_flow(src, dst, 40000, 9999))[0].disposition,
@@ -416,7 +380,7 @@ tc filter add dev eth1 egress protocol ip pref 30 flower ip_proto tcp dst_port 7
         nat_traces[0].disposition,
         FlowDisposition::DeliveredToSubnet
     );
-    assert!(nat_traces[0].hops[0].steps.iter().any(|s| matches!(
+    assert!(hop0_has(&nat_traces, |s| matches!(
         s,
         TraceHopStep::Transformed {
             direction: NatDirection::Source,
@@ -425,7 +389,7 @@ tc filter add dev eth1 egress protocol ip pref 30 flower ip_proto tcp dst_port 7
     )));
 
     let redir_traces = dp.traceroute(&start, tcp_flow(src, dst, 40002, 7000));
-    assert!(redir_traces[0].hops[0].steps.iter().any(|s| matches!(
+    assert!(hop0_has(&redir_traces, |s| matches!(
         s,
         TraceHopStep::TcRedirected { target_iface, .. } if target_iface == "eth2"
     )));

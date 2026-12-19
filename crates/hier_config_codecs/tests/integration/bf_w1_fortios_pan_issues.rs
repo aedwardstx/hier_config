@@ -18,18 +18,19 @@
 //! - P2 Medium: `#7698` (Panorama application & application-group across shared and device-group)
 //! - P2 Medium: `#5910` (Per-vsys Panorama device-group assignments on the same firewall)
 
-use crate::common::{ip4, lower_raw, render_and_relower};
-use std::net::IpAddr;
+use crate::common::{
+    app_group, assert_render_dump_contains, ip_pfx, ip4, lower_raw, render_and_relower, sec_zone,
+    svc_group, v4_pfx,
+};
 
 use hier_config_codecs::firewall_manager::{
     flatten_panorama_device, flatten_panorama_device_vsys, flatten_panorama_ha_pair,
     merge_panorama_ha_exports, parse_panorama_export_json,
 };
-use hier_config_codecs::{emit_palo_alto_set, lower_tree, parse_palo_alto_config, render_tree};
-use hier_config_core::{Platform, Tree};
+use hier_config_codecs::{emit_palo_alto_set, parse_palo_alto_config};
+use hier_config_core::Platform;
 use hier_config_ir::{
-    AclAction, IpPrefix, IpProtocol, RenderMode, RoutePolicyAction, StaticRouteNextHop,
-    SwitchportMode,
+    AclAction, IpProtocol, RoutePolicyAction, StaticRouteNextHop, SwitchportMode,
 };
 
 // [P0] #10558: FortiOS prefix-list + route-map match-ip-address + BGP
@@ -91,8 +92,7 @@ config router bgp
 end
 "#;
 
-    let tree = Tree::from_str(Platform::FortinetFortios, raw).expect("parse fortios");
-    let lowered = lower_tree(&tree).expect("lower fortios");
+    let lowered = lower_raw(Platform::FortinetFortios, raw);
 
     let pl = &lowered.neutral.policy.prefix_lists["PL_CORP"];
     assert_eq!(pl.entries.len(), 2);
@@ -113,8 +113,10 @@ end
     assert_eq!(rm_in.statements[1].action, RoutePolicyAction::Deny);
 
     let bgp = &lowered.neutral.routing.bgp_processes[0];
-    let peer_ip: IpAddr = "198.51.100.2".parse().expect("peer ip");
-    let nbr = bgp.neighbors.get(&peer_ip).expect("bgp neighbor");
+    let nbr = bgp
+        .neighbors
+        .get(&ip4(198, 51, 100, 2))
+        .expect("bgp neighbor");
     assert!(nbr.next_hop_self);
     assert_eq!(nbr.import_policy.as_deref(), Some("RM_IN"));
     assert_eq!(nbr.export_policy.as_deref(), Some("RM_OUT"));
@@ -166,8 +168,7 @@ config vpn ipsec phase2-interface
 end
 "#;
 
-    let tree = Tree::from_str(Platform::FortinetFortios, raw).expect("parse fortios vpn");
-    let lowered = lower_tree(&tree).expect("lower fortios vpn");
+    let lowered = lower_raw(Platform::FortinetFortios, raw);
 
     let vpn_if = &lowered.neutral.interfaces["vpn-branch"];
     assert_eq!(vpn_if.bundle_id(), Some("port1"));
@@ -177,11 +178,14 @@ end
     assert_eq!(tunnel.ipsec_profile.as_deref(), Some("aes256-sha256"));
     assert!(tunnel.is_ipsec());
 
-    let rendered =
-        render_tree(&lowered, Platform::FortinetFortios, RenderMode::Strict).expect("render");
-    let text = rendered.tree.dump_simple(false).join("\n");
-    assert!(text.contains("set localid-type fqdn"));
-    assert!(text.contains("set dst-subnet 10.2.0.0 255.255.0.0"));
+    assert_render_dump_contains(
+        &lowered,
+        Platform::FortinetFortios,
+        &[
+            "set localid-type fqdn",
+            "set dst-subnet 10.2.0.0 255.255.0.0",
+        ],
+    );
 }
 
 // [P1] #7874: FortiOS full multi-VDOM scoping (policies, routing, objects)
@@ -277,85 +281,35 @@ end
 "#;
 
     let lowered = lower_raw(Platform::FortinetFortios, raw);
+    let m = &lowered.neutral;
+    assert_eq!(m.routing.static_routes.len(), 2);
+    assert_eq!(m.routing.bgp_processes.len(), 2);
+    for vdom in ["vdom-red", "vdom-blue"] {
+        assert!(m.vrfs.contains_key(vdom));
+        assert!(m.routing.static_routes.iter().any(|r| r.vrf == vdom));
+        let zone = format!("{vdom}::inside");
+        assert!(m.security_zones().is_some_and(|z| z.contains_key(&zone)));
+        assert!(
+            m.zone_policies()
+                .iter()
+                .any(|p| p.name == format!("{vdom}::policy-1") && p.src_zones.contains(&zone))
+        );
+    }
 
-    assert!(lowered.neutral.vrfs.contains_key("vdom-red"));
-    assert!(lowered.neutral.vrfs.contains_key("vdom-blue"));
-
-    // Static routes scoped to each VDOM VRF
-    assert_eq!(lowered.neutral.routing.static_routes.len(), 2);
-    assert!(
-        lowered
-            .neutral
-            .routing
-            .static_routes
-            .iter()
-            .any(|r| r.vrf == "vdom-red")
-    );
-    assert!(
-        lowered
-            .neutral
-            .routing
-            .static_routes
-            .iter()
-            .any(|r| r.vrf == "vdom-blue")
-    );
-
-    // BGP processes scoped to each VDOM VRF, with VDOM-scoped route-map reference
-    assert_eq!(lowered.neutral.routing.bgp_processes.len(), 2);
-    let red_bgp = lowered
-        .neutral
+    let red_bgp = m
         .routing
         .bgp_processes
         .iter()
         .find(|b| b.vrf == "vdom-red")
         .expect("vdom-red bgp");
-    let red_peer: IpAddr = "192.0.2.2".parse().expect("ip");
     assert_eq!(
-        red_bgp.neighbors[&red_peer].export_policy.as_deref(),
+        red_bgp.neighbors[&ip4(192, 0, 2, 2)]
+            .export_policy
+            .as_deref(),
         Some("vdom-red::RM_EXPORT")
     );
-    assert!(
-        lowered
-            .neutral
-            .policy
-            .prefix_lists
-            .contains_key("vdom-red::PL_EXPORT")
-    );
-    assert!(
-        lowered
-            .neutral
-            .policy
-            .route_policies
-            .contains_key("vdom-red::RM_EXPORT")
-    );
-
-    // Zones & unnamed policies scoped per VDOM without collision
-    assert!(
-        lowered
-            .neutral
-            .security_zones()
-            .is_some_and(|m| m.contains_key("vdom-red::inside"))
-    );
-    assert!(
-        lowered
-            .neutral
-            .security_zones()
-            .is_some_and(|m| m.contains_key("vdom-blue::inside"))
-    );
-    assert!(
-        lowered
-            .neutral
-            .zone_policies()
-            .iter()
-            .any(|p| p.name == "vdom-red::policy-1" && p.src_zones.contains("vdom-red::inside"))
-    );
-    assert!(
-        lowered
-            .neutral
-            .zone_policies()
-            .iter()
-            .any(|p| p.name == "vdom-blue::policy-1" && p.src_zones.contains("vdom-blue::inside"))
-    );
+    assert!(m.policy.prefix_lists.contains_key("vdom-red::PL_EXPORT"));
+    assert!(m.policy.route_policies.contains_key("vdom-red::RM_EXPORT"));
 }
 
 // [P2 High] #10592 & #10591: PAN-OS BGP import/export enable no + top-to-bottom order
@@ -455,7 +409,7 @@ fn issue_10219_panos_9_uuid_tokens_in_braces_format() {
     assert_eq!(model.nat_rules()[0].name, "snat-corp");
     assert_eq!(
         model.nat_rules()[0].translated_prefix,
-        Some(IpPrefix::V4("198.51.100.10/32".parse().expect("pfx")))
+        Some(ip_pfx("198.51.100.10/32"))
     );
 }
 
@@ -570,20 +524,11 @@ end
 
     let lowered = lower_raw(Platform::FortinetFortios, raw);
 
-    let sdwan_zone = lowered
-        .neutral
-        .security_zones()
-        .and_then(|m| m.get("virtual-wan-link"))
-        .expect("sdwan zone");
+    let sdwan_zone = sec_zone(&lowered.neutral, "virtual-wan-link");
     assert!(sdwan_zone.interfaces.contains("wan1"));
     assert!(sdwan_zone.interfaces.contains("wan2"));
 
-    let svc = lowered
-        .neutral
-        .security
-        .as_deref()
-        .and_then(|s| s.service_object_groups.get("APP_8443"))
-        .expect("custom service APP_8443");
+    let svc = svc_group(&lowered.neutral, "APP_8443");
     assert_eq!(svc.entries.len(), 2);
     assert_eq!(svc.entries[0].protocol, IpProtocol::Tcp);
 
@@ -734,16 +679,12 @@ fn issue_8943_fortios_interface_secondary_ip_and_subnet_modeling() {
 end
 "#;
 
-    let tree = Tree::from_str(Platform::FortinetFortios, raw).expect("parse fortios");
-    let lowered = lower_tree(&tree).expect("lower fortios");
+    let lowered = lower_raw(Platform::FortinetFortios, raw);
 
     let port1 = &lowered.neutral.interfaces["port1"];
     assert_eq!(
         port1.ipv4_addresses(),
-        vec![
-            "10.1.0.1/24".parse().expect("primary"),
-            "10.2.0.1/24".parse().expect("secondary"),
-        ]
+        vec![v4_pfx("10.1.0.1/24"), v4_pfx("10.2.0.1/24")]
     );
     assert_eq!(lowered.neutral.interfaces["mgmt"].ipv4_addresses().len(), 0);
 
@@ -775,28 +716,27 @@ fn issue_5371_panos_virtual_wire_transparent_firewall() {
         model.interfaces["ethernet1/1"].switchport_mode(),
         Some(SwitchportMode::Trunk)
     );
-    assert_eq!(
-        model
-            .switching
-            .as_deref()
-            .map_or(0, |s| s.transparent_bridges.len()),
-        1
-    );
-    let vw = &model.switching.as_deref().unwrap().transparent_bridges[0];
+    let bridges = &model
+        .switching
+        .as_deref()
+        .expect("switching")
+        .transparent_bridges;
+    assert_eq!(bridges.len(), 1);
+    let vw = &bridges[0];
     assert_eq!(vw.name, "vw-inline");
     assert_eq!(vw.ingress_iface, "ethernet1/1");
     assert_eq!(vw.egress_iface, "ethernet1/2");
-    assert!(vw.vlan_filter.contains(&100));
-    assert!(vw.vlan_filter.contains(&101));
-    assert!(vw.vlan_filter.contains(&102));
+    for vlan in [100, 101, 102] {
+        assert!(vw.vlan_filter.contains(&vlan));
+    }
 
     assert!(
-        model.security_zones().unwrap()["VW_TRUST"]
+        sec_zone(&model, "VW_TRUST")
             .interfaces
             .contains("ethernet1/1")
     );
     assert!(
-        model.security_zones().unwrap()["VW_UNTRUST"]
+        sec_zone(&model, "VW_UNTRUST")
             .interfaces
             .contains("ethernet1/2")
     );
@@ -824,10 +764,10 @@ fn issue_4921_panos_hybrid_address_group_vsys_local_and_shared() {
     assert_eq!(model.zone_policies().len(), 1);
     let src_pfxs = &model.zone_policies()[0].src_prefixes;
     assert_eq!(src_pfxs.len(), 3);
-    assert!(src_pfxs.contains(&IpPrefix::V4("10.20.0.1/32".parse().expect("local"))));
-    assert!(src_pfxs.contains(&IpPrefix::V4("10.10.0.1/32".parse().expect("shared"))));
-    // Local OVERRIDE_ME shadows shared OVERRIDE_ME
-    assert!(src_pfxs.contains(&IpPrefix::V4("10.20.0.99/32".parse().expect("override"))));
+    // Local OVERRIDE_ME (10.20.0.99/32) shadows shared OVERRIDE_ME
+    for pfx in ["10.20.0.1/32", "10.10.0.1/32", "10.20.0.99/32"] {
+        assert!(src_pfxs.contains(&ip_pfx(pfx)), "{pfx}");
+    }
 }
 
 // [P2 Medium] #8620: Panorama active/passive HA config pairs
@@ -871,24 +811,15 @@ fn issue_7698_panorama_app_groups_across_shared_and_device_group() {
     let export = parse_panorama_export_json(json).expect("parse panorama");
     let lowered = flatten_panorama_device(&export, "fw-branch-1").expect("flatten");
 
-    let branch_apps = lowered
-        .neutral
-        .security
-        .as_deref()
-        .and_then(|s| s.application_groups.get("BRANCH_APPS"))
-        .expect("BRANCH_APPS");
-    assert!(branch_apps.members.contains(&"web-browsing".to_string()));
-    assert!(branch_apps.members.contains(&"ssl".to_string()));
-    assert!(branch_apps.members.contains(&"ssh".to_string()));
+    let branch_apps = app_group(&lowered.neutral, "BRANCH_APPS");
+    for member in ["web-browsing", "ssl", "ssh"] {
+        assert!(branch_apps.members.iter().any(|m| m == member), "{member}");
+    }
 
-    let corp_apps = lowered
-        .neutral
-        .security
-        .as_deref()
-        .and_then(|s| s.application_groups.get("CORP_APPS"))
-        .expect("CORP_APPS");
-    assert!(corp_apps.members.contains(&"custom-erp".to_string()));
-    assert!(corp_apps.members.contains(&"ssl".to_string()));
+    let corp_apps = app_group(&lowered.neutral, "CORP_APPS");
+    for member in ["custom-erp", "ssl"] {
+        assert!(corp_apps.members.iter().any(|m| m == member), "{member}");
+    }
 }
 
 // [P2 Medium] #5910: Per-vsys Panorama device-group assignments
@@ -924,25 +855,10 @@ fn issue_5910_panorama_per_vsys_device_group_assignments() {
     // Individual vsys flatten resolves only that vsys's assigned device group
     let vsys1 = flatten_panorama_device_vsys(&export, "fw-multi-vsys", "vsys1").expect("vsys1");
     let vsys2 = flatten_panorama_device_vsys(&export, "fw-multi-vsys", "vsys2").expect("vsys2");
-    assert!(
-        vsys1
-            .neutral
-            .zone_policies()
-            .iter()
-            .any(|r| r.name == "corp-allow")
-    );
-    assert!(
-        !vsys1
-            .neutral
-            .zone_policies()
-            .iter()
-            .any(|r| r.name == "dmz-deny")
-    );
-    assert!(
-        vsys2
-            .neutral
-            .zone_policies()
-            .iter()
-            .any(|r| r.name == "dmz-deny")
-    );
+    let has_pol = |dev: &hier_config_ir::NeutralDeviceConfig, name: &str| {
+        dev.neutral.zone_policies().iter().any(|r| r.name == name)
+    };
+    assert!(has_pol(&vsys1, "corp-allow"));
+    assert!(!has_pol(&vsys1, "dmz-deny"));
+    assert!(has_pol(&vsys2, "dmz-deny"));
 }

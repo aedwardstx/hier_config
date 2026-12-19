@@ -13,9 +13,7 @@ macro_rules! opt_set {
 macro_rules! exec_nodes {
     ($q:expr, $nodes:expr, $target:expr) => {{
         let mut q = $q;
-        if !$nodes.is_empty() {
-            q = q.with_nodes($nodes);
-        }
+        opt_list!(q, $nodes, with_nodes);
         q.execute($target)
     }};
 }
@@ -27,6 +25,58 @@ macro_rules! opt_list {
             $q = $q.$setter(vals);
         }
     }};
+}
+
+macro_rules! exec_nodes_list {
+    ($q:expr, $nodes:expr, $list:expr, $setter:ident, $target:expr) => {{
+        let mut q = $q;
+        opt_list!(q, $nodes, with_nodes);
+        opt_list!(q, $list, $setter);
+        q.execute($target)
+    }};
+}
+
+macro_rules! exec_struct_q {
+    ($q:expr, $nodes:expr, $types:expr, $names:expr, $snap:expr) => {{
+        let mut q = $q;
+        opt_list!(q, $nodes, with_nodes);
+        opt_list!(q, $types, with_structure_types);
+        opt_list!(q, $names, with_names);
+        q.execute($snap)
+    }};
+}
+
+macro_rules! exec_multipath_q {
+    ($q:expr, $p:expr, $nodes:expr, $dp:expr, $err:literal) => {{
+        let mut q = $q;
+        if $p.get("start_node").is_some() {
+            q = q.with_start_location(parse_start_location($p));
+        }
+        let t = param_str_list($p, "target_nodes");
+        opt_list!(q, if t.is_empty() { $nodes } else { t }, with_target_nodes);
+        opt_set!(q, param_usize($p, "max_hops"), with_max_hops);
+        opt_set!(q, param_usize($p, "max_bdd_nodes"), with_max_bdd_nodes);
+        q.execute($dp).expect($err)
+    }};
+}
+
+fn param_str_or<'a>(p: &'a serde_json::Value, primary: &str, fallback: &str) -> Option<&'a str> {
+    p.get(primary)
+        .or_else(|| p.get(fallback))
+        .and_then(serde_json::Value::as_str)
+}
+
+fn build_linux_tc_qos_question(p: &serde_json::Value, ctx: &str) -> LinuxTcQosQuestion {
+    let node = param_str(p, "node").unwrap_or_else(|| panic!("{ctx} requires node"));
+    let interface = param_str(p, "interface").unwrap_or_else(|| panic!("{ctx} requires interface"));
+    let mut q = LinuxTcQosQuestion::new(node, interface, parse_flow_from_params(p));
+    opt_set!(
+        q,
+        param_u32(p, "dscp").and_then(|n| u8::try_from(n).ok()),
+        with_dscp
+    );
+    opt_set!(q, param_u32(p, "fwmark"), with_fwmark);
+    q
 }
 
 #[allow(
@@ -53,22 +103,25 @@ pub(crate) fn run_overlay_security_check(
             q.execute(dataplane)
         }
         "vxlan_edges" => {
-            let mut q = VxlanEdgesQuestion::new();
-            opt_list!(q, nodes, with_nodes);
-            opt_list!(q, vnis, with_vnis);
-            q.execute(dataplane)
+            exec_nodes_list!(VxlanEdgesQuestion::new(), nodes, vnis, with_vnis, dataplane)
         }
         "vxlan_vni_properties" => {
-            let mut q = VxlanVniPropertiesQuestion::new();
-            opt_list!(q, nodes, with_nodes);
-            opt_list!(q, vnis, with_vnis);
-            q.execute(dataplane)
+            exec_nodes_list!(
+                VxlanVniPropertiesQuestion::new(),
+                nodes,
+                vnis,
+                with_vnis,
+                dataplane
+            )
         }
         "evpn_l3_vni_properties" => {
-            let mut q = EvpnL3VniPropertiesQuestion::new();
-            opt_list!(q, nodes, with_nodes);
-            opt_list!(q, vnis, with_vnis);
-            q.execute(snapshot)
+            exec_nodes_list!(
+                EvpnL3VniPropertiesQuestion::new(),
+                nodes,
+                vnis,
+                with_vnis,
+                snapshot
+            )
         }
         "mlag_properties" => exec_nodes!(MlagPropertiesQuestion::new(), nodes, dataplane),
         "vrrp_hsrp_properties" => exec_nodes!(VrrpHsrpPropertiesQuestion::new(), nodes, dataplane),
@@ -269,46 +322,36 @@ pub(crate) fn run_overlay_security_check(
             report.to_answer_table()
         }
         "virtual_servers" => {
-            let mut q = VirtualServersQuestion::new();
-            opt_list!(q, nodes, with_nodes);
-            opt_list!(q, vips, with_vips);
-            q.execute(dataplane)
+            exec_nodes_list!(
+                VirtualServersQuestion::new(),
+                nodes,
+                vips,
+                with_vips,
+                dataplane
+            )
         }
-        "f5_bigip_vip_configuration" => {
-            let mut q = F5BigipVipConfigurationQuestion::new();
-            opt_list!(q, nodes, with_nodes);
-            opt_list!(q, vips, with_vips);
-            q.execute(dataplane)
-        }
-        "a10_virtual_server_configuration" => {
-            let mut q = A10VirtualServerConfigurationQuestion::new();
-            opt_list!(q, nodes, with_nodes);
-            opt_list!(q, vips, with_vips);
-            q.execute(dataplane)
-        }
+        "f5_bigip_vip_configuration" => exec_nodes_list!(
+            F5BigipVipConfigurationQuestion::new(),
+            nodes,
+            vips,
+            with_vips,
+            dataplane
+        ),
+        "a10_virtual_server_configuration" => exec_nodes_list!(
+            A10VirtualServerConfigurationQuestion::new(),
+            nodes,
+            vips,
+            with_vips,
+            dataplane
+        ),
         "nfv_chains" => exec_nodes!(NfvChainsQuestion::new(), nodes, dataplane),
         "sdwan_paths" => {
             let mut q = SdWanPathsQuestion::new();
             opt_list!(q, param_str_list(p, "src_nodes"), with_src_nodes);
             opt_list!(q, param_str_list(p, "dst_nodes"), with_dst_nodes);
-            let evaluator = parse_sla_evaluator(p);
-            q.execute(dataplane, &evaluator)
+            q.execute(dataplane, &parse_sla_evaluator(p))
         }
-        "linux_tc_qos" => {
-            let node = param_str(p, "node").expect("linux_tc_qos requires node");
-            let interface = param_str(p, "interface").expect("linux_tc_qos requires interface");
-            let flow = parse_flow_from_params(p);
-            let mut q = LinuxTcQosQuestion::new(node, interface, flow);
-            if let Some(dscp) = p
-                .get("dscp")
-                .and_then(serde_json::Value::as_u64)
-                .and_then(|n| u8::try_from(n).ok())
-            {
-                q = q.with_dscp(dscp);
-            }
-            opt_set!(q, param_u32(p, "fwmark"), with_fwmark);
-            q.execute(dataplane)
-        }
+        "linux_tc_qos" => build_linux_tc_qos_question(p, "linux_tc_qos").execute(dataplane),
         "compare_filters" => {
             let mut q = CompareFiltersQuestion::new();
             opt_list!(q, nodes, with_nodes);
@@ -318,72 +361,40 @@ pub(crate) fn run_overlay_security_check(
                 .expect("compare_filters execute")
         }
         "find_matching_filter_lines" => {
-            let headers = parse_header_constraint(p);
-            let mut q = FindMatchingFilterLinesQuestion::new().with_headers(headers);
+            let mut q =
+                FindMatchingFilterLinesQuestion::new().with_headers(parse_header_constraint(p));
             opt_list!(q, nodes, with_nodes);
             opt_list!(q, param_str_list(p, "filters"), with_filters);
             q.execute(snapshot)
                 .expect("find_matching_filter_lines execute")
         }
         "bidirectional_traceroute" => {
-            let start = parse_start_location(p);
-            let flow = parse_flow_from_params(p);
-            let mut q = BidirectionalTracerouteQuestion::new(start, flow);
-            let max_hops_opt = param_usize(p, "max_hops");
-            if let Some(max_hops) = max_hops_opt {
-                q = q.with_max_hops(max_hops);
-            }
+            let mut q = BidirectionalTracerouteQuestion::new(
+                parse_start_location(p),
+                parse_flow_from_params(p),
+            );
+            opt_set!(q, param_usize(p, "max_hops"), with_max_hops);
             q.execute(dataplane)
         }
-        "bidirectional_reachability" => {
-            let start = parse_start_location(p);
-            let headers = parse_header_constraint(p);
-            BidirectionalReachabilityQuestion::new()
-                .with_start_location(start)
-                .with_headers(headers)
-                .execute(dataplane)
-                .expect("bidirectional_reachability execute")
-        }
-        "loopback_multipath_consistency" => {
-            let mut q = LoopbackMultipathConsistencyQuestion::new();
-            if p.get("start_node").is_some() {
-                q = q.with_start_location(parse_start_location(p));
-            }
-            let target_nodes = {
-                let t = param_str_list(p, "target_nodes");
-                if t.is_empty() { nodes } else { t }
-            };
-            if !target_nodes.is_empty() {
-                q = q.with_target_nodes(target_nodes);
-            }
-            let max_hops_opt = param_usize(p, "max_hops");
-            if let Some(max_hops) = max_hops_opt {
-                q = q.with_max_hops(max_hops);
-            }
-            opt_set!(q, param_usize(p, "max_bdd_nodes"), with_max_bdd_nodes);
-            q.execute(dataplane)
-                .expect("loopback_multipath_consistency execute")
-        }
-        "subnet_multipath_consistency" => {
-            let mut q = SubnetMultipathConsistencyQuestion::new();
-            if p.get("start_node").is_some() {
-                q = q.with_start_location(parse_start_location(p));
-            }
-            let target_nodes = {
-                let t = param_str_list(p, "target_nodes");
-                if t.is_empty() { nodes } else { t }
-            };
-            if !target_nodes.is_empty() {
-                q = q.with_target_nodes(target_nodes);
-            }
-            let max_hops_opt = param_usize(p, "max_hops");
-            if let Some(max_hops) = max_hops_opt {
-                q = q.with_max_hops(max_hops);
-            }
-            opt_set!(q, param_usize(p, "max_bdd_nodes"), with_max_bdd_nodes);
-            q.execute(dataplane)
-                .expect("subnet_multipath_consistency execute")
-        }
+        "bidirectional_reachability" => BidirectionalReachabilityQuestion::new()
+            .with_start_location(parse_start_location(p))
+            .with_headers(parse_header_constraint(p))
+            .execute(dataplane)
+            .expect("bidirectional_reachability execute"),
+        "loopback_multipath_consistency" => exec_multipath_q!(
+            LoopbackMultipathConsistencyQuestion::new(),
+            p,
+            nodes,
+            dataplane,
+            "loopback_multipath_consistency execute"
+        ),
+        "subnet_multipath_consistency" => exec_multipath_q!(
+            SubnetMultipathConsistencyQuestion::new(),
+            p,
+            nodes,
+            dataplane,
+            "subnet_multipath_consistency execute"
+        ),
         _ => return false,
     };
     assert_table_expectation(scenario_name, &check.question, &table, &check.expect);
@@ -681,78 +692,58 @@ pub(crate) fn run_audit_suite_check(
         })
         .collect();
 
+    let mut push_extra = |name: &str, passed: bool, summary: String| {
+        if passed {
+            passed_count += 1;
+        } else {
+            failed_count += 1;
+        }
+        rows.push(
+            AnswerRow::new()
+                .with_value("name", name)
+                .with_value("passed", passed)
+                .with_value("summary", summary),
+        );
+    };
+    let count_incompat = |tbl: &AnswerTable, col: &str| {
+        tbl.rows()
+            .iter()
+            .filter(|r| {
+                r.get(col)
+                    .and_then(AnswerValue::as_str)
+                    .is_some_and(|s| s != "UNIQUE_MATCH")
+            })
+            .count()
+    };
+
     if check_unused_structures {
         let unused = UnusedStructuresQuestion::new().execute(snapshot);
-        let unused_passed = unused.is_empty();
-        if unused_passed {
-            passed_count += 1;
-        } else {
-            failed_count += 1;
-        }
-        rows.push(
-            AnswerRow::new()
-                .with_value("name", "no_unused_structures")
-                .with_value("passed", unused_passed)
-                .with_value(
-                    "summary",
-                    format!("{} unused structures found", unused.len()),
-                ),
+        push_extra(
+            "no_unused_structures",
+            unused.is_empty(),
+            format!("{} unused structures found", unused.len()),
         );
     }
-
     if check_bgp_sessions_compatible {
-        let bgp_compat = BgpSessionCompatibilityQuestion::new().execute(dataplane);
-        let incompatible = bgp_compat
-            .rows()
-            .iter()
-            .filter(|r| {
-                r.get("configured_status")
-                    .and_then(AnswerValue::as_str)
-                    .is_some_and(|s| s != "UNIQUE_MATCH")
-            })
-            .count();
-        let bgp_passed = incompatible == 0;
-        if bgp_passed {
-            passed_count += 1;
-        } else {
-            failed_count += 1;
-        }
-        rows.push(
-            AnswerRow::new()
-                .with_value("name", "bgp_sessions_compatible")
-                .with_value("passed", bgp_passed)
-                .with_value(
-                    "summary",
-                    format!("{incompatible} incompatible BGP sessions found"),
-                ),
+        let n = count_incompat(
+            &BgpSessionCompatibilityQuestion::new().execute(dataplane),
+            "configured_status",
+        );
+        push_extra(
+            "bgp_sessions_compatible",
+            n == 0,
+            format!("{n} incompatible BGP sessions found"),
         );
     }
-
     if check_ospf_sessions_compatible {
-        let ospf_compat = OspfSessionCompatibilityQuestion::new().execute(dataplane);
-        let incompatible = ospf_compat
-            .rows()
-            .iter()
-            .filter(|r| {
-                r.get("session_status")
-                    .and_then(AnswerValue::as_str)
-                    .is_some_and(|s| s != "UNIQUE_MATCH")
-            })
-            .count();
-        let ospf_passed = incompatible == 0;
-        if ospf_passed {
-            passed_count += 1;
-        } else {
-            failed_count += 1;
-        }
-        rows.push(
-            AnswerRow::new()
-                .with_value("name", "ospf_sessions_compatible")
-                .with_value("passed", ospf_passed)
-                .with_value(
-                    "summary",
-                    format!("{incompatible} incompatible OSPF sessions found"),
-                ),
+        let n = count_incompat(
+            &OspfSessionCompatibilityQuestion::new().execute(dataplane),
+            "session_status",
+        );
+        push_extra(
+            "ospf_sessions_compatible",
+            n == 0,
+            format!("{n} incompatible OSPF sessions found"),
         );
     }
 
@@ -824,144 +815,106 @@ pub(crate) fn run_introspection_audit_check(
             opt_list!(q, nodes, with_nodes);
             q.execute(snapshot)
         }
-        "switched_vlan_properties" => {
-            let mut q = SwitchedVlanPropertiesQuestion::new();
-            opt_list!(q, nodes, with_nodes);
-            opt_list!(q, param_u16_list(p, "vlans"), with_vlans);
-            q.execute(snapshot)
-        }
+        "switched_vlan_properties" => exec_nodes_list!(
+            SwitchedVlanPropertiesQuestion::new(),
+            nodes,
+            param_u16_list(p, "vlans"),
+            with_vlans,
+            snapshot
+        ),
         "defined_structures" => {
-            let mut q = DefinedStructuresQuestion::new();
-            opt_list!(q, nodes, with_nodes);
-            if !structure_types.is_empty() {
-                q = q.with_structure_types(structure_types);
-            }
-            if !names.is_empty() {
-                q = q.with_names(names);
-            }
-            q.execute(snapshot)
+            exec_struct_q!(
+                DefinedStructuresQuestion::new(),
+                nodes,
+                structure_types,
+                names,
+                snapshot
+            )
         }
-        "referenced_structures" => {
-            let mut q = ReferencedStructuresQuestion::new();
-            opt_list!(q, nodes, with_nodes);
-            if !structure_types.is_empty() {
-                q = q.with_structure_types(structure_types);
-            }
-            if !names.is_empty() {
-                q = q.with_names(names);
-            }
-            q.execute(snapshot)
-        }
+        "referenced_structures" => exec_struct_q!(
+            ReferencedStructuresQuestion::new(),
+            nodes,
+            structure_types,
+            names,
+            snapshot
+        ),
         "named_structures" => {
-            let mut q = NamedStructuresQuestion::new();
-            opt_list!(q, nodes, with_nodes);
-            if !structure_types.is_empty() {
-                q = q.with_structure_types(structure_types);
-            }
-            if !names.is_empty() {
-                q = q.with_names(names);
-            }
-            q.execute(snapshot)
+            exec_struct_q!(
+                NamedStructuresQuestion::new(),
+                nodes,
+                structure_types,
+                names,
+                snapshot
+            )
         }
         "file_parse_status" => exec_nodes!(FileParseStatusQuestion::new(), nodes, snapshot),
         "outliers" => {
             let mut q = OutliersQuestion::new();
             opt_list!(q, nodes, with_nodes);
             opt_list!(q, param_str_list(p, "properties"), with_properties);
-            if !structure_types.is_empty() {
-                q = q.with_structure_types(structure_types);
-            }
+            opt_list!(q, structure_types, with_structure_types);
             opt_set!(q, param_str(p, "hypothesis"), with_hypothesis);
             q.execute(snapshot)
         }
         "compare_same_name" => {
-            let mut q = CompareSameNameQuestion::new();
-            opt_list!(q, nodes, with_nodes);
-            if !structure_types.is_empty() {
-                q = q.with_structure_types(structure_types);
-            }
-            if !names.is_empty() {
-                q = q.with_names(names);
-            }
-            q.execute(snapshot)
+            exec_struct_q!(
+                CompareSameNameQuestion::new(),
+                nodes,
+                structure_types,
+                names,
+                snapshot
+            )
         }
         "aaa_authentication_login" => {
             exec_nodes!(AaaAuthenticationLoginQuestion::new(), nodes, snapshot)
         }
-        "snmp_community_clients" => {
-            let mut q = SnmpCommunityClientsQuestion::new();
-            opt_list!(q, nodes, with_nodes);
-            opt_list!(q, param_str_list(p, "communities"), with_communities);
-            q.execute(snapshot)
-        }
-        "fleet_unknowns_summary" => {
-            let include_benign = param_bool(p, "include_benign").unwrap_or(false);
-            FleetUnknownsSummaryQuestion::new()
-                .with_include_benign(include_benign)
-                .execute(snapshot)
-        }
+        "snmp_community_clients" => exec_nodes_list!(
+            SnmpCommunityClientsQuestion::new(),
+            nodes,
+            param_str_list(p, "communities"),
+            with_communities,
+            snapshot
+        ),
+        "fleet_unknowns_summary" => FleetUnknownsSummaryQuestion::new()
+            .with_include_benign(param_bool(p, "include_benign").unwrap_or(false))
+            .execute(snapshot),
         "resolve_node_specifier" => {
-            let spec = p
-                .get("nodes")
-                .or_else(|| p.get("specifier"))
-                .and_then(|v| v.as_str())
-                .unwrap_or(".*");
-            ResolveNodeSpecifierQuestion::new(spec)
+            ResolveNodeSpecifierQuestion::new(param_str_or(p, "nodes", "specifier").unwrap_or(".*"))
                 .execute(snapshot)
                 .expect("resolve_node_specifier execute")
         }
         "resolve_interface_specifier" => {
-            let spec = p
-                .get("interfaces")
-                .or_else(|| p.get("specifier"))
-                .and_then(|v| v.as_str())
-                .unwrap_or(".*");
-            let mut q = ResolveInterfaceSpecifierQuestion::new(spec);
+            let mut q = ResolveInterfaceSpecifierQuestion::new(
+                param_str_or(p, "interfaces", "specifier").unwrap_or(".*"),
+            );
             opt_set!(q, param_str(p, "nodes"), with_nodes);
             q.execute(snapshot)
                 .expect("resolve_interface_specifier execute")
         }
-        "resolve_ip_specifier" => {
-            let spec = p
-                .get("ips")
-                .or_else(|| p.get("specifier"))
-                .and_then(|v| v.as_str())
-                .expect("resolve_ip_specifier requires ips or specifier");
-            ResolveIpSpecifierQuestion::new(spec)
-                .execute(snapshot)
-                .expect("resolve_ip_specifier execute")
-        }
+        "resolve_ip_specifier" => ResolveIpSpecifierQuestion::new(
+            param_str_or(p, "ips", "specifier")
+                .expect("resolve_ip_specifier requires ips or specifier"),
+        )
+        .execute(snapshot)
+        .expect("resolve_ip_specifier execute"),
         "resolve_filter_specifier" => {
-            let spec = p
-                .get("filters")
-                .or_else(|| p.get("specifier"))
-                .and_then(|v| v.as_str())
-                .unwrap_or("/.*/");
-            let mut q = ResolveFilterSpecifierQuestion::new(spec);
+            let mut q = ResolveFilterSpecifierQuestion::new(
+                param_str_or(p, "filters", "specifier").unwrap_or("/.*/"),
+            );
             opt_set!(q, param_str(p, "nodes"), with_nodes);
             q.execute(snapshot)
                 .expect("resolve_filter_specifier execute")
         }
-        "resolve_location_specifier" => {
-            let spec = p
-                .get("locations")
-                .or_else(|| p.get("specifier"))
-                .and_then(|v| v.as_str())
-                .unwrap_or("/.*/");
-            ResolveLocationSpecifierQuestion::new(spec)
-                .execute(snapshot)
-                .expect("resolve_location_specifier execute")
-        }
-        "resolve_ips_of_location_specifier" => {
-            let spec = p
-                .get("locations")
-                .or_else(|| p.get("specifier"))
-                .and_then(|v| v.as_str())
-                .unwrap_or("/.*/");
-            ResolveIpsOfLocationSpecifierQuestion::new(spec)
-                .execute(snapshot)
-                .expect("resolve_ips_of_location_specifier execute")
-        }
+        "resolve_location_specifier" => ResolveLocationSpecifierQuestion::new(
+            param_str_or(p, "locations", "specifier").unwrap_or("/.*/"),
+        )
+        .execute(snapshot)
+        .expect("resolve_location_specifier execute"),
+        "resolve_ips_of_location_specifier" => ResolveIpsOfLocationSpecifierQuestion::new(
+            param_str_or(p, "locations", "specifier").unwrap_or("/.*/"),
+        )
+        .execute(snapshot)
+        .expect("resolve_ips_of_location_specifier execute"),
         "init_issues" => exec_nodes!(InitIssuesQuestion::new(), nodes, snapshot),
         "parse_warning" => exec_nodes!(ParseWarningQuestion::new(), nodes, snapshot),
         "vi_conversion_status" => exec_nodes!(ViConversionStatusQuestion::new(), nodes, snapshot),
@@ -1107,26 +1060,15 @@ pub(crate) fn run_assertion_check(
             assert_vip_reaches_backends(dataplane, &start, flow, &expected_backends)
         }
         "qos_class" => {
-            let node = param_str(p, "node").expect("qos_class requires node");
-            let interface = param_str(p, "interface").expect("qos_class requires interface");
-            let flow = parse_flow_from_params(p);
-            let mut q = LinuxTcQosQuestion::new(node, interface, flow);
-            if let Some(dscp) = p
-                .get("dscp")
-                .and_then(serde_json::Value::as_u64)
-                .and_then(|n| u8::try_from(n).ok())
-            {
-                q = q.with_dscp(dscp);
-            }
-            opt_set!(q, param_u32(p, "fwmark"), with_fwmark);
-            let table = q.execute(dataplane);
-            let expected_class = param_str(p, "expected_class");
-            let max_priority = param_u32(p, "max_priority");
-            let min_rate_bps = p
-                .get("min_rate_bps")
-                .and_then(serde_json::Value::as_u64)
-                .unwrap_or(0);
-            assert_qos_class(&table, expected_class, max_priority, min_rate_bps)
+            let table = build_linux_tc_qos_question(p, "qos_class").execute(dataplane);
+            assert_qos_class(
+                &table,
+                param_str(p, "expected_class"),
+                param_u32(p, "max_priority"),
+                p.get("min_rate_bps")
+                    .and_then(serde_json::Value::as_u64)
+                    .unwrap_or(0),
+            )
         }
         other => panic!("scenario '{scenario_name}' [assertions]: unsupported kind '{other}'"),
     };
@@ -1212,69 +1154,63 @@ pub(crate) fn run_vxlan_underlay_reachability_check(
     // 2. Full 5-case EVPN VXLAN underlay matrix (clean IPv4, UDP 4789 ACL block,
     //    50B IPv4 MTU violation + 1450 pass, 70B IPv6 MTU violation + 1490 pass, NoRoute).
     if param_bool(p, "run_full_matrix").unwrap_or(false) {
+        let mk_static = |pfx: &str, nh: &str| StaticRoute {
+            vrf: DEFAULT_VRF.into(),
+            prefix: pfx.parse().expect("pfx"),
+            next_hop: StaticRouteNextHop::Ip {
+                address: nh.parse().expect("nh"),
+            },
+            admin_distance: None,
+            tag: None,
+            track_id: None,
+            as_path: Vec::new(),
+            color: None,
+            color2: None,
+            no_resolve: false,
+        };
+        let mk_if = |name: &str, v4_c: Option<&str>, v6_c: Option<&str>, mtu: Option<u32>| {
+            let mut i = NeutralInterface::new(name);
+            if let Some(c) = v4_c {
+                i.l3_mut().ipv4_addresses.push(c.parse().expect("v4"));
+            }
+            if let Some(c) = v6_c {
+                i.l3_mut().ipv6_addresses.push(c.parse().expect("v6"));
+            }
+            i.mtu = mtu;
+            i
+        };
+        let mk_leaf = |lo: (&str, bool),
+                       e1: (&str, bool),
+                       mtu: u32,
+                       route: Option<(&str, &str)>,
+                       vni: (u32, u16)| {
+            let mut l = NeutralConfig::new();
+            let (lo_v4, lo_v6) = if lo.1 {
+                (None, Some(lo.0))
+            } else {
+                (Some(lo.0), None)
+            };
+            let (e1_v4, e1_v6) = if e1.1 {
+                (None, Some(e1.0))
+            } else {
+                (Some(e1.0), None)
+            };
+            l.interfaces
+                .insert("Loopback0".into(), mk_if("Loopback0", lo_v4, lo_v6, None));
+            l.interfaces.insert(
+                "Ethernet1".into(),
+                mk_if("Ethernet1", e1_v4, e1_v6, Some(mtu)),
+            );
+            if let Some((pfx, nh)) = route {
+                l.routing.static_routes.push(mk_static(pfx, nh));
+            }
+            let mut v = VxlanVniConfig::l2(vni.0, vni.1);
+            v.source_interface = Some("Loopback0".into());
+            l.overlays_mut().vxlan_vnis.insert(vni.0, v);
+            NeutralDeviceConfig::from_model(l)
+        };
         let build_v4_snap =
             |spine_acl: Option<IpAccessList>, spine_mtu: Option<u32>, include_routes: bool| {
-                let mut leaf1 = NeutralConfig::new();
-                let mut l1_lo = NeutralInterface::new("Loopback0");
-                l1_lo
-                    .l3_mut()
-                    .ipv4_addresses
-                    .push("10.255.0.1/32".parse().expect("v4"));
-                leaf1.interfaces.insert("Loopback0".into(), l1_lo);
-                let mut l1_e1 = NeutralInterface::new("Ethernet1");
-                l1_e1
-                    .l3_mut()
-                    .ipv4_addresses
-                    .push("10.0.1.1/30".parse().expect("v4"));
-                l1_e1.mtu = Some(9000);
-                leaf1.interfaces.insert("Ethernet1".into(), l1_e1);
-                if include_routes {
-                    leaf1.routing.static_routes.push(StaticRoute {
-                        vrf: DEFAULT_VRF.into(),
-                        prefix: IpPrefix::V4("10.255.0.2/32".parse().expect("v4")),
-                        next_hop: StaticRouteNextHop::Ip {
-                            address: IpAddr::V4(Ipv4Addr::new(10, 0, 1, 2)),
-                        },
-                        admin_distance: None,
-                        tag: None,
-                        track_id: None,
-                        as_path: Vec::new(),
-                        color: None,
-                        color2: None,
-                        no_resolve: false,
-                    });
-                }
-                let mut vni1 = VxlanVniConfig::l2(10_010, 10);
-                vni1.source_interface = Some("Loopback0".into());
-                leaf1.overlays_mut().vxlan_vnis.insert(10_010, vni1);
-
-                let mk_static = |pfx: &str, nh: &str| StaticRoute {
-                    vrf: DEFAULT_VRF.into(),
-                    prefix: pfx.parse().expect("pfx"),
-                    next_hop: StaticRouteNextHop::Ip {
-                        address: nh.parse().expect("nh"),
-                    },
-                    admin_distance: None,
-                    tag: None,
-                    track_id: None,
-                    as_path: Vec::new(),
-                    color: None,
-                    color2: None,
-                    no_resolve: false,
-                };
-                let mk_if =
-                    |name: &str, v4_cidr: Option<&str>, v6_cidr: Option<&str>, mtu: Option<u32>| {
-                        let mut i = NeutralInterface::new(name);
-                        if let Some(c) = v4_cidr {
-                            i.l3_mut().ipv4_addresses.push(c.parse().expect("v4"));
-                        }
-                        if let Some(c) = v6_cidr {
-                            i.l3_mut().ipv6_addresses.push(c.parse().expect("v6"));
-                        }
-                        i.mtu = mtu;
-                        i
-                    };
-
                 let mut spine = NeutralConfig::new();
                 let mut sp_e1 = mk_if("Ethernet1", Some("10.0.1.2/30"), None, spine_mtu);
                 if let Some(acl) = spine_acl {
@@ -1290,30 +1226,28 @@ pub(crate) fn run_vxlan_underlay_reachability_check(
                     mk_static("10.255.0.1/32", "10.0.1.1"),
                     mk_static("10.255.0.2/32", "10.0.2.2"),
                 ]);
-
-                let mut leaf2 = NeutralConfig::new();
-                leaf2.interfaces.insert(
-                    "Loopback0".into(),
-                    mk_if("Loopback0", Some("10.255.0.2/32"), None, None),
-                );
-                leaf2.interfaces.insert(
-                    "Ethernet1".into(),
-                    mk_if("Ethernet1", Some("10.0.2.2/30"), None, Some(9000)),
-                );
-                if include_routes {
-                    leaf2
-                        .routing
-                        .static_routes
-                        .push(mk_static("10.255.0.1/32", "10.0.2.1"));
-                }
-                let mut vni2 = VxlanVniConfig::l2(10_010, 10);
-                vni2.source_interface = Some("Loopback0".into());
-                leaf2.overlays_mut().vxlan_vnis.insert(10_010, vni2);
-
                 NetworkSnapshot::new()
-                    .with_device("leaf1", NeutralDeviceConfig::from_model(leaf1))
+                    .with_device(
+                        "leaf1",
+                        mk_leaf(
+                            ("10.255.0.1/32", false),
+                            ("10.0.1.1/30", false),
+                            9000,
+                            include_routes.then_some(("10.255.0.2/32", "10.0.1.2")),
+                            (10_010, 10),
+                        ),
+                    )
                     .with_device("spine", NeutralDeviceConfig::from_model(spine))
-                    .with_device("leaf2", NeutralDeviceConfig::from_model(leaf2))
+                    .with_device(
+                        "leaf2",
+                        mk_leaf(
+                            ("10.255.0.2/32", false),
+                            ("10.0.2.2/30", false),
+                            9000,
+                            include_routes.then_some(("10.255.0.1/32", "10.0.2.1")),
+                            (10_010, 10),
+                        ),
+                    )
             };
 
         // Case A: Clean IPv4 jumbo underlay
@@ -1385,51 +1319,25 @@ pub(crate) fn run_vxlan_underlay_reachability_check(
         );
 
         // Case E: IPv6 70B MTU violation (1500 + 70 = 1570 > 1560) + inner MTU 1490 pass
-        let mk_v6_leaf = |lo: &str, e1: &str, dst: &str, nh: &str| {
-            let mut l = NeutralConfig::new();
-            let mut lo_if = NeutralInterface::new("Loopback0");
-            lo_if.l3_mut().ipv6_addresses.push(lo.parse().expect("v6"));
-            l.interfaces.insert("Loopback0".into(), lo_if);
-            let mut e1_if = NeutralInterface::new("Ethernet1");
-            e1_if.l3_mut().ipv6_addresses.push(e1.parse().expect("v6"));
-            e1_if.mtu = Some(1560);
-            l.interfaces.insert("Ethernet1".into(), e1_if);
-            l.routing.static_routes.push(StaticRoute {
-                vrf: DEFAULT_VRF.into(),
-                prefix: IpPrefix::V6(dst.parse().expect("v6")),
-                next_hop: StaticRouteNextHop::Ip {
-                    address: IpAddr::V6(nh.parse::<Ipv6Addr>().expect("v6")),
-                },
-                admin_distance: None,
-                tag: None,
-                track_id: None,
-                as_path: Vec::new(),
-                color: None,
-                color2: None,
-                no_resolve: false,
-            });
-            let mut vni = VxlanVniConfig::l2(20_020, 20);
-            vni.source_interface = Some("Loopback0".into());
-            l.overlays_mut().vxlan_vnis.insert(20_020, vni);
-            NeutralDeviceConfig::from_model(l)
-        };
         let snap_v6 = NetworkSnapshot::new()
             .with_device(
                 "leaf1",
-                mk_v6_leaf(
-                    "2001:db8:ffff::1/128",
-                    "2001:db8:1::1/64",
-                    "2001:db8:ffff::2/128",
-                    "2001:db8:1::2",
+                mk_leaf(
+                    ("2001:db8:ffff::1/128", true),
+                    ("2001:db8:1::1/64", true),
+                    1560,
+                    Some(("2001:db8:ffff::2/128", "2001:db8:1::2")),
+                    (20_020, 20),
                 ),
             )
             .with_device(
                 "leaf2",
-                mk_v6_leaf(
-                    "2001:db8:ffff::2/128",
-                    "2001:db8:1::2/64",
-                    "2001:db8:ffff::1/128",
-                    "2001:db8:1::1",
+                mk_leaf(
+                    ("2001:db8:ffff::2/128", true),
+                    ("2001:db8:1::2/64", true),
+                    1560,
+                    Some(("2001:db8:ffff::1/128", "2001:db8:1::1")),
+                    (20_020, 20),
                 ),
             );
         let dp_v6 = Dataplane::from_snapshot(&snap_v6);

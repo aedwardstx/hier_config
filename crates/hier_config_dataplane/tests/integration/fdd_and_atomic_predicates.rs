@@ -23,9 +23,9 @@ use hier_config_ir::{
 use proptest::prelude::*;
 
 use crate::common::{
-    bdd_and_all, bdd_dst_port, bdd_dst_v4, bdd_proto, bdd_src_v4, dataplane_from_devices,
-    empty_acl_line, empty_ipv6_acl_line, flow_with, hs_v6, parse_device, v4_addr, v4_pfx, v6_addr,
-    v6_pfx,
+    bdd_and_all, bdd_dst_port, bdd_dst_v4, bdd_proto, bdd_src_v4, dataplane_from_configs,
+    dataplane_from_devices, empty_acl_line, empty_ipv6_acl_line, flow_with, hs_v6, parse_device,
+    v4_addr, v4_pfx, v6_addr, v6_pfx,
 };
 
 #[test]
@@ -197,10 +197,7 @@ router ospf 1
  network 172.20.1.0 0.0.0.255 area 0
 ";
 
-    let dp = dataplane_from_devices([
-        ("r1", parse_device(Platform::CiscoIos, r1_cfg)),
-        ("r2", parse_device(Platform::CiscoIos, r2_cfg)),
-    ]);
+    let dp = dataplane_from_configs(Platform::CiscoIos, [("r1", r1_cfg), ("r2", r2_cfg)]);
     assert!(FactoredReachabilityEngine::is_eligible(&dp));
     assert!(DecTable::from_dataplane(&dp).len() >= 4);
 
@@ -449,38 +446,20 @@ fn dec_table_v6_handles_default_max_u128_and_subnet_boundaries() {
     .collect();
 
     let table = DecTableV6::from_prefixes(prefixes);
-    assert_eq!((table.interval(0).lo, table.interval(0).hi), (0, 0));
-    assert_eq!(
-        (
-            table.interval(table.len() - 1).lo,
-            table.interval(table.len() - 1).hi
-        ),
-        (u128::MAX, u128::MAX)
-    );
-    assert_eq!(
-        (
-            table.interval(table.len() - 2).lo,
-            table.interval(table.len() - 2).hi
-        ),
-        (u128::MAX - 1, u128::MAX - 1)
-    );
+    let iv = |idx: usize| (table.interval(idx).lo, table.interval(idx).hi);
+    assert_eq!(iv(0), (0, 0));
+    assert_eq!(iv(table.len() - 1), (u128::MAX, u128::MAX));
+    assert_eq!(iv(table.len() - 2), (u128::MAX - 1, u128::MAX - 1));
 
     for i in 0..table.len() - 1 {
-        assert_eq!(
-            table.interval(i).hi.checked_add(1),
-            Some(table.interval(i + 1).lo)
-        );
+        assert_eq!(iv(i).1.checked_add(1), Some(iv(i + 1).0));
     }
 
     let db8_lo = v6_addr("2001:db8::").to_bits();
     let db8_hi = v6_addr("2001:db8::ffff:ffff:ffff:ffff").to_bits();
     let bits = table.bitset_for_bounds(db8_lo, db8_hi);
     assert_eq!(bits.count_ones(), 1);
-    let dec_id = bits.first_one().expect("db8 dec");
-    assert_eq!(
-        (table.interval(dec_id).lo, table.interval(dec_id).hi),
-        (db8_lo, db8_hi)
-    );
+    assert_eq!(iv(bits.first_one().expect("db8 dec")), (db8_lo, db8_hi));
 }
 
 fn build_v6_acl_dataplane() -> Dataplane {

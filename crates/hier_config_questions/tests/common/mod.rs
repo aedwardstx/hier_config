@@ -18,8 +18,8 @@ use hier_config_ir::{
     NatDirection, NatKind, NatRule, NeutralConfig, NeutralDeviceConfig, NeutralInterface,
     PrefixList, PrefixListEntry, ResidualConfig, StaticRoute, StaticRouteNextHop, SwitchportMode,
 };
-use hier_config_questions::{AnswerRow, AnswerValue};
-use hier_config_topology::NetworkSnapshot;
+use hier_config_questions::{AnswerRow, AnswerTable, AnswerValue};
+use hier_config_topology::{HostEndpoint, NetworkSnapshot};
 
 static NEXT_TEMP_DIR_ID: AtomicU64 = AtomicU64::new(0);
 
@@ -405,6 +405,70 @@ pub(crate) fn row_list<'a, R: RowLookup + ?Sized>(
     col: &str,
 ) -> Option<&'a [AnswerValue]> {
     row.lookup(col).and_then(AnswerValue::as_list)
+}
+
+pub(crate) fn static_route_discard(vrf: &str, prefix: &str) -> StaticRoute {
+    StaticRoute {
+        vrf: vrf.to_string(),
+        prefix: ip_pfx(prefix),
+        next_hop: StaticRouteNextHop::Discard,
+        admin_distance: None,
+        tag: None,
+        track_id: None,
+        as_path: Vec::new(),
+        color: None,
+        color2: None,
+        no_resolve: false,
+    }
+}
+
+pub(crate) fn static_route_next_vrf(vrf: &str, prefix: &str, next_vrf: &str) -> StaticRoute {
+    StaticRoute {
+        next_hop: StaticRouteNextHop::NextVrf {
+            vrf: next_vrf.to_string(),
+        },
+        ..static_route_discard(vrf, prefix)
+    }
+}
+
+pub(crate) fn snap_from_models(
+    models: impl IntoIterator<Item = (&'static str, NeutralConfig)>,
+) -> NetworkSnapshot {
+    let mut snap = NetworkSnapshot::new();
+    for (name, model) in models {
+        snap = snap.with_device(name, NeutralDeviceConfig::from_model(model));
+    }
+    snap
+}
+
+pub(crate) fn dp_from_models(
+    models: impl IntoIterator<Item = (&'static str, NeutralConfig)>,
+) -> (NetworkSnapshot, Dataplane) {
+    let snap = snap_from_models(models);
+    let dp = Dataplane::from_snapshot(&snap);
+    (snap, dp)
+}
+
+pub(crate) fn host_v4(name: &str, iface: &str, cidr: &str, gw: &str) -> HostEndpoint {
+    HostEndpoint::new(name, iface)
+        .with_ipv4(v4_str(cidr))
+        .with_gateway_ipv4(gw.parse().expect("valid gateway IPv4"))
+}
+
+pub(crate) fn col_strs<'a>(table: &'a AnswerTable, col: &str) -> Vec<&'a str> {
+    table
+        .rows()
+        .iter()
+        .filter_map(|r| row_str(r, col))
+        .collect()
+}
+
+pub(crate) fn find_row<'a>(table: &'a AnswerTable, col: &str, val: &str) -> &'a AnswerRow {
+    table
+        .rows()
+        .iter()
+        .find(|r| row_str(r, col) == Some(val))
+        .unwrap_or_else(|| panic!("expected row with {col} == {val:?}"))
 }
 
 pub(crate) fn add_v4(cfg: &mut NeutralConfig, name: &str, cidr: &str) {

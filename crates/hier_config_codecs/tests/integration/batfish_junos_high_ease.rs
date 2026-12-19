@@ -4,13 +4,12 @@
 //! #5869, #6399, #6398, #6579, and #7001.
 
 use crate::common::{
-    assert_lines_contain_exact, has_def, has_ref, ip4, lower_junos, tree_lines, v4_pfx,
+    assert_render_lines_contain, assert_render_lines_exact, has_def, has_ref, ip_pfx, ip4,
+    lower_junos, render_lines, v4_pfx,
 };
-use hier_config_codecs::render_tree;
 use hier_config_core::Platform;
 use hier_config_ir::{
-    AclAction, DEFAULT_VRF, IpPrefix, RenderMode, StaticRouteNextHop, StructureId, StructureKind,
-    SwitchportMode,
+    AclAction, DEFAULT_VRF, StaticRouteNextHop, StructureId, StructureKind, SwitchportMode,
 };
 use std::collections::BTreeSet;
 
@@ -55,26 +54,17 @@ set security policies global policy GLOBAL_WEB then log session-init
     assert!(global_rule.src_zones.is_empty());
     assert!(global_rule.dst_zones.is_empty());
     assert!(global_rule.log);
-    assert_eq!(
-        global_rule.dst_prefixes,
-        vec![IpPrefix::V4(v4_pfx("10.10.0.0/24"))]
-    );
+    assert_eq!(global_rule.dst_prefixes, vec![ip_pfx("10.10.0.0/24")]);
     assert!(global_rule.applications.contains("junos-http"));
 
     // Lossless round-trip must preserve `no-services-offload` and `then count` (no silent drop).
-    let rendered =
-        render_tree(&lowered, Platform::JuniperJunos, RenderMode::Strict).expect("render");
-    let lines = tree_lines(&rendered.tree);
+    let lines = render_lines(&lowered, Platform::JuniperJunos);
     assert!(
         lines
             .iter()
-            .any(|l| l.contains("permit no-services-offload")),
-        "SRX `permit no-services-offload` must not be silently dropped on round-trip"
+            .any(|l| l.contains("permit no-services-offload"))
     );
-    assert!(
-        lines.iter().any(|l| l.ends_with("then count")),
-        "SRX `then count` must not be silently dropped on round-trip"
-    );
+    assert!(lines.iter().any(|l| l.ends_with("then count")));
 }
 
 #[test]
@@ -97,27 +87,17 @@ set security policies from-zone trust to-zone untrust policy EXCLUDE_RULE then p
         .find(|r| r.name == "EXCLUDE_RULE")
         .expect("policy EXCLUDE_RULE");
     assert_eq!(rule.action, AclAction::Permit);
-    assert_eq!(rule.src_prefixes, vec![IpPrefix::V4(v4_pfx("10.0.0.0/8"))]);
-    assert_eq!(
-        rule.dst_prefixes,
-        vec![IpPrefix::V4(v4_pfx("203.0.113.0/24"))]
-    );
+    assert_eq!(rule.src_prefixes, vec![ip_pfx("10.0.0.0/8")]);
+    assert_eq!(rule.dst_prefixes, vec![ip_pfx("203.0.113.0/24")]);
 
     // Address-excluded lines are preserved losslessly in residual until IR negation fields land.
-    let rendered =
-        render_tree(&lowered, Platform::JuniperJunos, RenderMode::Strict).expect("strict render");
-    let lines = tree_lines(&rendered.tree);
-    assert!(
-        lines
-            .iter()
-            .any(|l| l.contains("match source-address-excluded")),
-        "source-address-excluded must not be dropped: {lines:?}"
-    );
-    assert!(
-        lines
-            .iter()
-            .any(|l| l.contains("match destination-address-excluded")),
-        "destination-address-excluded must not be dropped: {lines:?}"
+    assert_render_lines_contain(
+        &lowered,
+        Platform::JuniperJunos,
+        &[
+            "match source-address-excluded",
+            "match destination-address-excluded",
+        ],
     );
 }
 
@@ -186,11 +166,9 @@ set interfaces gr-0/0/0 unit 0 family inet address 10.255.0.1/30
     assert_eq!(tun.tunnel_key, Some(42));
     assert_eq!(gr0.ipv4_addresses(), vec![v4_pfx("10.255.0.1/30")]);
 
-    let rendered =
-        render_tree(&lowered, Platform::JuniperJunos, RenderMode::Strict).expect("strict render");
-    let lines = tree_lines(&rendered.tree);
-    assert_lines_contain_exact(
-        &lines,
+    assert_render_lines_exact(
+        &lowered,
+        Platform::JuniperJunos,
         &[
             "set interfaces gr-0/0/0 unit 0 tunnel source 192.0.2.1",
             "set interfaces gr-0/0/0 unit 0 tunnel destination 192.0.2.2",
@@ -218,26 +196,12 @@ set interfaces irb unit 300 family inet address 10.30.0.1/24
             .is_some_and(|m| m.contains_key(&10100))
     );
 
-    let referenced_vlans: BTreeSet<&str> = lowered
-        .neutral
-        .structure_references
-        .iter()
-        .flat_map(|v| v.iter())
-        .filter(|r| r.target.kind == StructureKind::Vlan)
-        .map(|r| r.target.name.as_str())
-        .collect();
-    assert!(
-        referenced_vlans.contains("100"),
-        "VXLAN VNI VLAN 100 must be referenced"
-    );
-    assert!(
-        referenced_vlans.contains("200"),
-        "vlan-bridge VLAN 200 must be referenced"
-    );
-    assert!(
-        referenced_vlans.contains("300"),
-        "IRB VLAN 300 must be referenced"
-    );
+    for vlan in ["100", "200", "300"] {
+        assert!(
+            has_ref(&lowered.neutral, StructureKind::Vlan, vlan),
+            "{vlan}"
+        );
+    }
 
     let unused: BTreeSet<&StructureId> = lowered
         .neutral
@@ -306,20 +270,13 @@ set interfaces ae0 unit 0 family ethernet-switching interface-mode trunk
     assert_eq!(esi.all_active, Some(true));
     assert!(has_def(&lowered.neutral, StructureKind::Interface, "ae0"));
 
-    let rendered =
-        render_tree(&lowered, Platform::JuniperJunos, RenderMode::Strict).expect("strict render");
-    let lines = tree_lines(&rendered.tree);
-    assert!(
-        lines
-            .iter()
-            .any(|l| l == "set interfaces ae0 esi 00:11:22:33:44:55:66:77:88:99"),
-        "EVPN ESI line must be preserved losslessly: {lines:?}"
-    );
-    assert!(
-        lines
-            .iter()
-            .any(|l| l == "set interfaces ae0 esi all-active"),
-        "EVPN ESI mode line must be preserved losslessly: {lines:?}"
+    assert_render_lines_exact(
+        &lowered,
+        Platform::JuniperJunos,
+        &[
+            "set interfaces ae0 esi 00:11:22:33:44:55:66:77:88:99",
+            "set interfaces ae0 esi all-active",
+        ],
     );
 }
 
@@ -469,7 +426,7 @@ set routing-options static route 10.200.0.0/16 as-path origin igp
     let lowered = lower_junos(cfg);
     assert_eq!(lowered.neutral.routing.static_routes.len(), 1);
     let route = &lowered.neutral.routing.static_routes[0];
-    assert_eq!(route.prefix, IpPrefix::V4(v4_pfx("10.200.0.0/16")));
+    assert_eq!(route.prefix, ip_pfx("10.200.0.0/16"));
     assert_eq!(
         route.next_hop,
         StaticRouteNextHop::Ip {
@@ -477,13 +434,9 @@ set routing-options static route 10.200.0.0/16 as-path origin igp
         }
     );
 
-    let rendered =
-        render_tree(&lowered, Platform::JuniperJunos, RenderMode::Strict).expect("strict render");
-    let lines = tree_lines(&rendered.tree);
-    assert!(
-        lines
-            .iter()
-            .any(|l| l.contains("as-path path \"65001 65002\"")),
-        "static route as-path must not be lost: {lines:?}"
+    assert_render_lines_contain(
+        &lowered,
+        Platform::JuniperJunos,
+        &["as-path path \"65001 65002\""],
     );
 }

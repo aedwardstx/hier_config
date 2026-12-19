@@ -13,12 +13,12 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 
-use hier_config_cloud::load_aws_json_into_snapshot;
+use crate::common::{aws_dataplane, icmp_echo as icmp_flow};
 use hier_config_dataplane::{
-    Dataplane, Flow, FlowDisposition, RouteProtocol, StartLocation, TcpFlags, TracerouteEngine,
+    Dataplane, FlowDisposition, RouteProtocol, StartLocation, TracerouteEngine,
 };
 use hier_config_ir::{DEFAULT_VRF, IpPrefix};
 use hier_config_topology::NetworkSnapshot;
@@ -143,29 +143,13 @@ fn find_upstream_batfish_corpus() -> Option<PathBuf> {
 }
 
 fn build_example_aws_snapshot() -> (NetworkSnapshot, Dataplane) {
-    let mut snap = NetworkSnapshot::new();
-    load_aws_json_into_snapshot(&mut snap, EXAMPLE_AWS_FIXTURE_JSON)
-        .expect("load example-aws JSON into NetworkSnapshot");
-    let dp = Dataplane::from_snapshot(&snap);
+    let (snap, dp) = aws_dataplane(EXAMPLE_AWS_FIXTURE_JSON);
     assert!(
         dp.report().converged,
         "example-aws dataplane did not converge: {:?}",
         dp.report()
     );
     (snap, dp)
-}
-
-fn icmp_flow(src: Ipv4Addr, dst: Ipv4Addr) -> Flow {
-    Flow {
-        src_ip: IpAddr::V4(src),
-        dst_ip: IpAddr::V4(dst),
-        ip_protocol: 1,
-        src_port: 0,
-        dst_port: 0,
-        icmp_type: 8,
-        icmp_code: 0,
-        tcp_flags: TcpFlags::default(),
-    }
 }
 
 fn has_rib_route_with_protocol(
@@ -451,34 +435,18 @@ fn test_aws_example_dataplane_forwarding_and_reachability() {
     );
 
     // 3. Connected subnet routes are installed on every VPC.
-    assert!(has_rib_route_with_protocol(
-        &dp,
-        "vpc-925131f4",
-        "10.0.0.0/24",
-        RouteProtocol::Connected
-    ));
-    assert!(has_rib_route_with_protocol(
-        &dp,
-        "vpc-925131f4",
-        "10.0.1.0/24",
-        RouteProtocol::Connected
-    ));
-    assert!(has_rib_route_with_protocol(
-        &dp,
-        "vpc-f8fad69d",
-        "172.31.0.0/20",
-        RouteProtocol::Connected
-    ));
-    assert!(has_rib_route_with_protocol(
-        &dp,
-        "vpc-f8fad69d",
-        "172.31.16.0/20",
-        RouteProtocol::Connected
-    ));
-    assert!(has_rib_route_with_protocol(
-        &dp,
-        "vpc-f8fad69d",
-        "172.31.32.0/20",
-        RouteProtocol::Connected
-    ));
+    for (vpc, pfx) in [
+        ("vpc-925131f4", "10.0.0.0/24"),
+        ("vpc-925131f4", "10.0.1.0/24"),
+        ("vpc-f8fad69d", "172.31.0.0/20"),
+        ("vpc-f8fad69d", "172.31.16.0/20"),
+        ("vpc-f8fad69d", "172.31.32.0/20"),
+    ] {
+        assert!(has_rib_route_with_protocol(
+            &dp,
+            vpc,
+            pfx,
+            RouteProtocol::Connected
+        ));
+    }
 }

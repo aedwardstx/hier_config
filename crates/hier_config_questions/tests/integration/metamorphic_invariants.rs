@@ -10,8 +10,8 @@ use std::net::{IpAddr, Ipv4Addr};
 use std::sync::Arc;
 
 use crate::common::{
-    ipv4_line, ipv6_line, nat_rule, row_str, row_u64, snapshot_from_configs as build_snapshot,
-    static_route_ip,
+    add_v4, dp_from_models, ipv4_line, ipv6_line, named_config, nat_rule, row_str, row_u64,
+    snapshot_from_configs as build_snapshot, static_route_ip,
 };
 use hier_config_codecs::{lower_tree, render_tree};
 use hier_config_core::Platform;
@@ -21,11 +21,9 @@ use hier_config_dataplane::{
     TracerouteEngine,
 };
 use hier_config_ir::{
-    AclAction, AclLine, DEFAULT_VRF, IpAccessList, IpPrefix as IrIpPrefix, IpProtocol,
-    Ipv4Prefix as IrIpv4Prefix, Ipv6AccessList, Ipv6AclLine, Ipv6Prefix as IrIpv6Prefix,
-    NatDirection, NatKind, NatRule, NeutralConfig, NeutralDeviceConfig, NeutralInterface,
-    PortRange as IrPortRange, RenderMode, SecurityZone, StaticRoute, StaticRouteNextHop,
-    ZonePolicyRule,
+    AclAction, AclLine, DEFAULT_VRF, IpAccessList, IpProtocol, Ipv6AccessList, Ipv6AclLine,
+    NatDirection, NatKind, NatRule, NeutralInterface, PortRange as IrPortRange, RenderMode,
+    SecurityZone, ZonePolicyRule,
 };
 use hier_config_questions::{
     AnswerValue, EpistemicVerdict, HeaderConstraint, SearchFiltersQuestion, TestFiltersQuestion,
@@ -452,35 +450,17 @@ fn answer_value_to_flow(val: &AnswerValue) -> Flow {
 
 #[test]
 fn metamorphic_negated_zone_policy_symbolic_witnesses_replay_identically() {
-    let mut fw1 = NeutralConfig::new();
-    fw1.system.hostname = Some("fw1".to_string());
-    let mut port1 = NeutralInterface::new("port1");
-    port1
-        .l3_mut()
-        .ipv4_addresses
-        .push("10.0.0.1/24".parse::<IrIpv4Prefix>().expect("cidr"));
-    fw1.interfaces.insert("port1".to_string(), port1);
-
-    let mut port2 = NeutralInterface::new("port2");
-    port2
-        .l3_mut()
-        .ipv4_addresses
-        .push("10.0.12.1/30".parse::<IrIpv4Prefix>().expect("cidr"));
-    fw1.interfaces.insert("port2".to_string(), port2);
-
+    let mut fw1 = named_config("fw1");
+    add_v4(&mut fw1, "port1", "10.0.0.1/24");
+    add_v4(&mut fw1, "port2", "10.0.12.1/30");
     fw1.security_mut().security_zones.insert(
-        "TRUST".to_string(),
+        "TRUST".into(),
         SecurityZone::new("TRUST").with_interface("port1"),
     );
     fw1.security_mut().security_zones.insert(
-        "UNTRUST".to_string(),
+        "UNTRUST".into(),
         SecurityZone::new("UNTRUST").with_interface("port2"),
     );
-
-    // Permit traffic where:
-    //   src NOT in 10.0.1.0/24
-    //   dst NOT in 198.51.100.0/24
-    //   service NOT HTTPS (tcp/443)
     fw1.security_mut().zone_policies.push(Arc::new(
         ZonePolicyRule::new("allow-negated", AclAction::Permit)
             .with_src_zone("TRUST")
@@ -492,62 +472,25 @@ fn metamorphic_negated_zone_policy_symbolic_witnesses_replay_identically() {
             .with_application("HTTPS")
             .with_negate_services(true),
     ));
-    fw1.routing.static_routes.push(StaticRoute {
-        vrf: DEFAULT_VRF.to_string(),
-        prefix: IrIpPrefix::V4("192.0.2.0/24".parse().expect("pfx")),
-        next_hop: StaticRouteNextHop::Ip {
-            address: IpAddr::V4(Ipv4Addr::new(10, 0, 12, 2)),
-        },
-        admin_distance: None,
-        tag: None,
-        track_id: None,
-        as_path: Vec::new(),
-        color: None,
-        color2: None,
-        no_resolve: false,
-    });
-    fw1.routing.static_routes.push(StaticRoute {
-        vrf: DEFAULT_VRF.to_string(),
-        prefix: IrIpPrefix::V4("198.51.100.0/24".parse().expect("pfx")),
-        next_hop: StaticRouteNextHop::Ip {
-            address: IpAddr::V4(Ipv4Addr::new(10, 0, 12, 2)),
-        },
-        admin_distance: None,
-        tag: None,
-        track_id: None,
-        as_path: Vec::new(),
-        color: None,
-        color2: None,
-        no_resolve: false,
-    });
+    fw1.routing.static_routes.extend([
+        static_route_ip(DEFAULT_VRF, "192.0.2.0/24", "10.0.12.2"),
+        static_route_ip(DEFAULT_VRF, "198.51.100.0/24", "10.0.12.2"),
+    ]);
 
-    let mut r_dst = NeutralConfig::new();
-    r_dst.system.hostname = Some("r_dst".to_string());
-    let mut eth0 = NeutralInterface::new("eth0");
-    eth0.l3_mut()
-        .ipv4_addresses
-        .push("10.0.12.2/30".parse::<IrIpv4Prefix>().expect("cidr"));
-    r_dst.interfaces.insert("eth0".to_string(), eth0);
-    let mut lo0 = NeutralInterface::new("Loopback0");
-    lo0.l3_mut()
-        .ipv4_addresses
-        .push("192.0.2.1/32".parse::<IrIpv4Prefix>().expect("cidr"));
-    r_dst.interfaces.insert("Loopback0".to_string(), lo0);
-    let mut lo1 = NeutralInterface::new("Loopback1");
-    lo1.l3_mut()
-        .ipv4_addresses
-        .push("198.51.100.1/32".parse::<IrIpv4Prefix>().expect("cidr"));
-    r_dst.interfaces.insert("Loopback1".to_string(), lo1);
+    let mut r_dst = named_config("r_dst");
+    for (n, c) in [
+        ("eth0", "10.0.12.2/30"),
+        ("Loopback0", "192.0.2.1/32"),
+        ("Loopback1", "198.51.100.1/32"),
+    ] {
+        add_v4(&mut r_dst, n, c);
+    }
 
-    let snap = NetworkSnapshot::new()
-        .with_device("fw1", NeutralDeviceConfig::from_model(fw1))
-        .with_device("r_dst", NeutralDeviceConfig::from_model(r_dst));
-    let dp = Dataplane::from_snapshot(&snap);
+    let (_, dp) = dp_from_models([("fw1", fw1), ("r_dst", r_dst)]);
     let sym = SymbolicReachabilityEngine::new(&dp);
     let start = StartLocation::interface("fw1", "port1");
 
     // 1. General traffic toward 192.0.2.1/32 splits across Accepted (non-negated) & DeniedOut
-    //    (matching negated src 10.0.1.0/24 or negated service tcp/443).
     let mut arena = BddArena::new();
     let ipv4 = HeaderSpace::encode_ipv4_only(&mut arena).expect("ipv4");
     let dst_ok = HeaderSpace::encode_dst_ipv4_prefix(
@@ -556,18 +499,12 @@ fn metamorphic_negated_zone_policy_symbolic_witnesses_replay_identically() {
     )
     .expect("dst");
     let base_ok = arena.and(ipv4, dst_ok).expect("and");
-    let res_ok = sym
+    let w_ok = sym
         .reachability(&mut arena, &start, base_ok)
-        .expect("reachability ok");
-    let w_ok = res_ok.witnesses(&arena);
-    assert!(
-        w_ok.contains_key(&FlowDisposition::Accepted),
-        "non-negated traffic must have Accepted witness"
-    );
-    assert!(
-        w_ok.contains_key(&FlowDisposition::DeniedOut),
-        "negated src/service traffic must have DeniedOut witness"
-    );
+        .expect("reachability ok")
+        .witnesses(&arena);
+    assert!(w_ok.contains_key(&FlowDisposition::Accepted));
+    assert!(w_ok.contains_key(&FlowDisposition::DeniedOut));
     assert_all_symbolic_witnesses_replay_identically(
         &dp,
         &start,
@@ -575,109 +512,78 @@ fn metamorphic_negated_zone_policy_symbolic_witnesses_replay_identically() {
         "negated zone policy (general dst 192.0.2.1)",
     );
 
-    // 2. Isolate negated src (10.0.1.0/24 -> 192.0.2.1, TCP/80): must be DeniedOut only.
-    let src_neg = HeaderSpace::encode_src_ipv4_prefix(
-        &mut arena,
-        Ipv4Prefix::new(Ipv4Addr::new(10, 0, 1, 0), 24).expect("src"),
-    )
-    .expect("src_neg");
+    // 2-4. Isolate negated src, negated dst, and negated service -> each must be DeniedOut only.
     let tcp = HeaderSpace::encode_ip_protocol(&mut arena, 6).expect("tcp");
-    let port80 =
-        HeaderSpace::encode_dst_port_range(&mut arena, HsPortRange::single(80)).expect("p80");
-    let q_src_neg = arena.and(base_ok, src_neg).expect("and");
-    let q_src_neg = arena.and(q_src_neg, tcp).expect("and");
-    let q_src_neg = arena.and(q_src_neg, port80).expect("and");
-    let res_src_neg = sym
-        .reachability(&mut arena, &start, q_src_neg)
-        .expect("reachability src_neg");
-    let w_src_neg = res_src_neg.witnesses(&arena);
-    assert!(!w_src_neg.contains_key(&FlowDisposition::Accepted));
-    assert!(w_src_neg.contains_key(&FlowDisposition::DeniedOut));
-    assert_all_symbolic_witnesses_replay_identically(
-        &dp,
-        &start,
-        &w_src_neg,
-        "negated zone policy (negate_src_addresses)",
-    );
-
-    // 3. Isolate negated dst (10.0.2.0/24 -> 198.51.100.1, TCP/80): must be DeniedOut only.
-    let src_ok = HeaderSpace::encode_src_ipv4_prefix(
-        &mut arena,
-        Ipv4Prefix::new(Ipv4Addr::new(10, 0, 2, 0), 24).expect("src"),
-    )
-    .expect("src_ok");
-    let dst_neg = HeaderSpace::encode_dst_ipv4_prefix(
-        &mut arena,
-        Ipv4Prefix::new(Ipv4Addr::new(198, 51, 100, 1), 32).expect("dst"),
-    )
-    .expect("dst_neg");
-    let q_dst_neg = arena.and(ipv4, src_ok).expect("and");
-    let q_dst_neg = arena.and(q_dst_neg, dst_neg).expect("and");
-    let q_dst_neg = arena.and(q_dst_neg, tcp).expect("and");
-    let q_dst_neg = arena.and(q_dst_neg, port80).expect("and");
-    let res_dst_neg = sym
-        .reachability(&mut arena, &start, q_dst_neg)
-        .expect("reachability dst_neg");
-    let w_dst_neg = res_dst_neg.witnesses(&arena);
-    assert!(!w_dst_neg.contains_key(&FlowDisposition::Accepted));
-    assert!(w_dst_neg.contains_key(&FlowDisposition::DeniedOut));
-    assert_all_symbolic_witnesses_replay_identically(
-        &dp,
-        &start,
-        &w_dst_neg,
-        "negated zone policy (negate_dst_addresses)",
-    );
-
-    // 4. Isolate negated service (10.0.2.0/24 -> 192.0.2.1, TCP/443 HTTPS): must be DeniedOut only.
-    let port443 =
-        HeaderSpace::encode_dst_port_range(&mut arena, HsPortRange::single(443)).expect("p443");
-    let q_svc_neg = arena.and(base_ok, src_ok).expect("and");
-    let q_svc_neg = arena.and(q_svc_neg, tcp).expect("and");
-    let q_svc_neg = arena.and(q_svc_neg, port443).expect("and");
-    let res_svc_neg = sym
-        .reachability(&mut arena, &start, q_svc_neg)
-        .expect("reachability svc_neg");
-    let w_svc_neg = res_svc_neg.witnesses(&arena);
-    assert!(!w_svc_neg.contains_key(&FlowDisposition::Accepted));
-    assert!(w_svc_neg.contains_key(&FlowDisposition::DeniedOut));
-    assert_all_symbolic_witnesses_replay_identically(
-        &dp,
-        &start,
-        &w_svc_neg,
-        "negated zone policy (negate_services)",
-    );
+    for (src_ip, src_len, dst_ip, port, label) in [
+        (
+            Ipv4Addr::new(10, 0, 1, 0),
+            24,
+            Ipv4Addr::new(192, 0, 2, 1),
+            80,
+            "negate_src_addresses",
+        ),
+        (
+            Ipv4Addr::new(10, 0, 2, 0),
+            24,
+            Ipv4Addr::new(198, 51, 100, 1),
+            80,
+            "negate_dst_addresses",
+        ),
+        (
+            Ipv4Addr::new(10, 0, 2, 0),
+            24,
+            Ipv4Addr::new(192, 0, 2, 1),
+            443,
+            "negate_services",
+        ),
+    ] {
+        let s = HeaderSpace::encode_src_ipv4_prefix(
+            &mut arena,
+            Ipv4Prefix::new(src_ip, src_len).expect("src"),
+        )
+        .expect("src");
+        let d = HeaderSpace::encode_dst_ipv4_prefix(
+            &mut arena,
+            Ipv4Prefix::new(dst_ip, 32).expect("dst"),
+        )
+        .expect("dst");
+        let p = HeaderSpace::encode_dst_port_range(&mut arena, HsPortRange::single(port))
+            .expect("port");
+        let mut q = arena.and(ipv4, s).expect("and");
+        for term in [d, tcp, p] {
+            q = arena.and(q, term).expect("and");
+        }
+        let w = sym
+            .reachability(&mut arena, &start, q)
+            .expect(label)
+            .witnesses(&arena);
+        assert!(!w.contains_key(&FlowDisposition::Accepted), "{label}");
+        assert!(w.contains_key(&FlowDisposition::DeniedOut), "{label}");
+        assert_all_symbolic_witnesses_replay_identically(&dp, &start, &w, label);
+    }
 }
 
 #[test]
 fn metamorphic_dual_stack_ipv6_and_nat66_symbolic_witnesses_replay_identically() {
-    let mut gw = NeutralConfig::new();
-    gw.system.hostname = Some("gw".to_string());
-    let mut eth0 = NeutralInterface::new("eth0");
-    eth0.l3_mut()
-        .ipv4_addresses
-        .push("10.0.0.1/24".parse::<IrIpv4Prefix>().expect("v4"));
-    eth0.l3_mut()
-        .ipv6_addresses
-        .push("2001:db8:1::1/64".parse::<IrIpv6Prefix>().expect("v6"));
-    gw.interfaces.insert("eth0".to_string(), eth0);
-
-    let mut eth1 = NeutralInterface::new("eth1");
-    eth1.l3_mut()
-        .ipv4_addresses
-        .push("10.0.12.1/30".parse::<IrIpv4Prefix>().expect("v4"));
-    eth1.l3_mut()
-        .ipv6_addresses
-        .push("2001:db8:12::1/64".parse::<IrIpv6Prefix>().expect("v6"));
+    let mk_dual = |name: &str, v4_c: &str, v6_c: &str| {
+        let mut i = NeutralInterface::new(name);
+        i.l3_mut().ipv4_addresses.push(v4_c.parse().expect("v4"));
+        i.l3_mut().ipv6_addresses.push(v6_c.parse().expect("v6"));
+        i
+    };
+    let mut gw = named_config("gw");
+    gw.interfaces.insert(
+        "eth0".into(),
+        mk_dual("eth0", "10.0.0.1/24", "2001:db8:1::1/64"),
+    );
+    let mut eth1 = mk_dual("eth1", "10.0.12.1/30", "2001:db8:12::1/64");
     eth1.security_mut().egress_ipv6_acl = Some("POST_NAT66_OUT".to_string());
-    gw.interfaces.insert("eth1".to_string(), eth1);
+    gw.interfaces.insert("eth1".into(), eth1);
 
-    // Static dual-stack routes to srv.
     gw.routing.static_routes.extend([
         static_route_ip(DEFAULT_VRF, "198.51.100.0/24", "10.0.12.2"),
         static_route_ip(DEFAULT_VRF, "2001:db8:200::/64", "2001:db8:12::2"),
     ]);
-
-    // DNAT66 on ingress eth0 & SNAT66 on egress eth1
     gw.security_mut().nat_rules.extend([
         NatRule {
             interface: Some("eth0".to_string()),
@@ -700,8 +606,6 @@ fn metamorphic_dual_stack_ipv6_and_nat66_symbolic_witnesses_replay_identically()
             )
         },
     ]);
-
-    // Post-SNAT66 / post-DNAT66 egress IPv6 ACL: permit translated src+dst on TCP/443, deny all else.
     gw.security_mut().ipv6_acls.insert(
         "POST_NAT66_OUT".to_string(),
         Ipv6AccessList {
@@ -724,33 +628,17 @@ fn metamorphic_dual_stack_ipv6_and_nat66_symbolic_witnesses_replay_identically()
         },
     );
 
-    let mut srv = NeutralConfig::new();
-    srv.system.hostname = Some("srv".to_string());
-    let mut srv_eth0 = NeutralInterface::new("eth0");
-    srv_eth0
-        .l3_mut()
-        .ipv4_addresses
-        .push("10.0.12.2/30".parse::<IrIpv4Prefix>().expect("v4"));
-    srv_eth0
-        .l3_mut()
-        .ipv6_addresses
-        .push("2001:db8:12::2/64".parse::<IrIpv6Prefix>().expect("v6"));
-    srv.interfaces.insert("eth0".to_string(), srv_eth0);
-    let mut srv_lo0 = NeutralInterface::new("Loopback0");
-    srv_lo0
-        .l3_mut()
-        .ipv4_addresses
-        .push("198.51.100.1/32".parse::<IrIpv4Prefix>().expect("v4"));
-    srv_lo0
-        .l3_mut()
-        .ipv6_addresses
-        .push("2001:db8:200::1/128".parse::<IrIpv6Prefix>().expect("v6"));
-    srv.interfaces.insert("Loopback0".to_string(), srv_lo0);
+    let mut srv = named_config("srv");
+    srv.interfaces.insert(
+        "eth0".into(),
+        mk_dual("eth0", "10.0.12.2/30", "2001:db8:12::2/64"),
+    );
+    srv.interfaces.insert(
+        "Loopback0".into(),
+        mk_dual("Loopback0", "198.51.100.1/32", "2001:db8:200::1/128"),
+    );
 
-    let snap = NetworkSnapshot::new()
-        .with_device("gw", NeutralDeviceConfig::from_model(gw))
-        .with_device("srv", NeutralDeviceConfig::from_model(srv));
-    let dp = Dataplane::from_snapshot(&snap);
+    let (_, dp) = dp_from_models([("gw", gw), ("srv", srv)]);
     let sym = SymbolicReachabilityEngine::new(&dp);
     let start = StartLocation::interface("gw", "eth0");
 
@@ -811,18 +699,9 @@ fn metamorphic_dual_stack_ipv6_and_nat66_symbolic_witnesses_replay_identically()
 
 #[test]
 fn metamorphic_junos_lo0_protect_re_symbolic_and_filter_witnesses_replay_identically() {
-    let mut model = NeutralConfig::new();
-    model.system.hostname = Some("r1".to_string());
-    let mut ge0 = NeutralInterface::new("ge-0/0/0.0");
-    ge0.l3_mut()
-        .ipv4_addresses
-        .push("10.0.0.1/30".parse::<IrIpv4Prefix>().expect("cidr"));
-    model.interfaces.insert("ge-0/0/0.0".to_string(), ge0);
-
-    let mut lo0 = NeutralInterface::new("lo0.0");
-    lo0.l3_mut()
-        .ipv4_addresses
-        .push("192.0.2.1/32".parse::<IrIpv4Prefix>().expect("cidr"));
+    let mut model = named_config("r1");
+    add_v4(&mut model, "ge-0/0/0.0", "10.0.0.1/30");
+    let mut lo0 = crate::common::iface_v4("lo0.0", "192.0.2.1/32");
     lo0.security_mut().ingress_ipv4_acl = Some("PROTECT_RE".to_string());
     model.interfaces.insert("lo0.0".to_string(), lo0);
 
@@ -846,8 +725,7 @@ fn metamorphic_junos_lo0_protect_re_symbolic_and_filter_witnesses_replay_identic
         },
     );
 
-    let snap = NetworkSnapshot::new().with_device("r1", NeutralDeviceConfig::from_model(model));
-    let dp = Dataplane::from_snapshot(&snap);
+    let (snap, dp) = dp_from_models([("r1", model)]);
     let sym = SymbolicReachabilityEngine::new(&dp);
     let start = StartLocation::interface("r1", "ge-0/0/0.0");
 

@@ -20,19 +20,14 @@ use hier_config_topology::{Layer1Topology, NetworkSnapshot, NodeInterface};
 
 use crate::common::{
     bdd_dst_v4, bdd_proto, dataplane_from_models, empty_acl_line, flow_with, from_model,
-    insert_acl, ip_pfx, ip4, model_with_ifaces, static_ip,
+    insert_acl, ip_pfx, ip4, model_with_ifaces, static_ip, trace_default,
 };
 
-fn make_acl_line(
-    seq: u32,
-    action: AclAction,
-    protocol: IpProtocol,
-    dst_port: Option<u16>,
-) -> AclLine {
+fn tcp_acl(seq: u32, action: AclAction, dst_port: u16) -> AclLine {
     AclLine {
         sequence: Some(seq),
-        protocol,
-        dst_ports: dst_port.map(PortRange::single).into_iter().collect(),
+        protocol: IpProtocol::Tcp,
+        dst_ports: vec![PortRange::single(dst_port)],
         ..empty_acl_line(action)
     }
 }
@@ -92,12 +87,20 @@ const fn tcp_flow(src_port: u16, dst_port: u16) -> Flow {
     )
 }
 
-fn build_l1_bi(edges: &[(&str, &str, &str, &str)]) -> Layer1Topology {
-    edges
+fn nfv_dp(
+    devs: impl IntoIterator<Item = (&'static str, NeutralDeviceConfig)>,
+    edges: &[(&str, &str, &str, &str)],
+) -> Dataplane {
+    let l1 = edges
         .iter()
         .fold(Layer1Topology::new(), |l1, &(a, ai, b, bi)| {
             l1.with_bidirectional_edge(NodeInterface::new(a, ai), NodeInterface::new(b, bi))
-        })
+        });
+    let snap = devs
+        .into_iter()
+        .fold(NetworkSnapshot::new(), |s, (n, d)| s.with_device(n, d))
+        .with_layer1(l1);
+    Dataplane::from_snapshot(&snap)
 }
 
 fn build_inline_vfw_dataplane() -> Dataplane {
@@ -107,20 +110,17 @@ fn build_inline_vfw_dataplane() -> Dataplane {
         "vfw-vwire-1",
         Some(46),
         vec![
-            make_acl_line(10, AclAction::Permit, IpProtocol::Tcp, Some(443)),
-            make_acl_line(20, AclAction::Deny, IpProtocol::Tcp, Some(22)),
+            tcp_acl(10, AclAction::Permit, 443),
+            tcp_acl(20, AclAction::Deny, 22),
         ],
     );
-    let l1 = build_l1_bi(&[
-        ("r_a", "Eth1", "vfw", "Eth1"),
-        ("vfw", "Eth2", "r_z", "Eth1"),
-    ]);
-    let snapshot = NetworkSnapshot::new()
-        .with_device("r_a", r_a)
-        .with_device("vfw", vfw)
-        .with_device("r_z", r_z)
-        .with_layer1(l1);
-    Dataplane::from_snapshot(&snapshot)
+    nfv_dp(
+        [("r_a", r_a), ("vfw", vfw), ("r_z", r_z)],
+        &[
+            ("r_a", "Eth1", "vfw", "Eth1"),
+            ("vfw", "Eth2", "r_z", "Eth1"),
+        ],
+    )
 }
 
 fn hop_nodes(trace: &hier_config_dataplane::Trace) -> Vec<&str> {
@@ -141,11 +141,8 @@ fn transparent_inline_vfw_permits_https_and_drops_ssh_without_l3_ips() {
     assert_eq!(l3_neighbors[0].inline_nfv_chain.len(), 1);
     assert_eq!(l3_neighbors[0].inline_nfv_chain[0].node, "vfw");
 
-    let start = StartLocation::node_vrf("r_a", "default");
-    let tracer = TracerouteEngine::new(&dp);
-
     // Permitted HTTPS flow reaches r_z and records transparent NFV hop on vfw.
-    let https_traces = tracer.trace(&start, tcp_flow(51000, 443));
+    let https_traces = trace_default(&dp, "r_a", tcp_flow(51000, 443));
     assert_eq!(https_traces.len(), 1);
     assert_eq!(https_traces[0].disposition, FlowDisposition::Accepted);
     assert_eq!(hop_nodes(&https_traces[0]), vec!["r_a", "vfw", "r_z"]);
@@ -159,7 +156,7 @@ fn transparent_inline_vfw_permits_https_and_drops_ssh_without_l3_ips() {
     )));
 
     // Denied SSH flow drops with DeniedIn at vfw before reaching r_z.
-    let ssh_traces = tracer.trace(&start, tcp_flow(51001, 22));
+    let ssh_traces = trace_default(&dp, "r_a", tcp_flow(51001, 22));
     assert_eq!(ssh_traces.len(), 1);
     assert_eq!(ssh_traces[0].disposition, FlowDisposition::DeniedIn);
     assert_eq!(hop_nodes(&ssh_traces[0]), vec!["r_a", "vfw"]);
@@ -208,50 +205,45 @@ fn multi_hop_sfc_vfw_plus_ips_chaining_and_fail_open_behavior() {
         "vfw-chain",
         None,
         vec![
-            make_acl_line(10, AclAction::Permit, IpProtocol::Tcp, Some(443)),
-            make_acl_line(20, AclAction::Permit, IpProtocol::Tcp, Some(80)),
+            tcp_acl(10, AclAction::Permit, 443),
+            tcp_acl(20, AclAction::Permit, 80),
         ],
     );
     let ips = make_transparent_nfv(
         "IPS_ACL",
         "ips-chain",
         None,
-        vec![make_acl_line(
-            10,
-            AclAction::Permit,
-            IpProtocol::Tcp,
-            Some(443),
-        )],
+        vec![tcp_acl(10, AclAction::Permit, 443)],
     );
 
-    let l1 = build_l1_bi(&[
-        ("r_a", "Eth1", "vfw", "Eth1"),
-        ("vfw", "Eth2", "ips", "Eth1"),
-        ("ips", "Eth2", "r_z", "Eth1"),
-    ]);
-    let snapshot = NetworkSnapshot::new()
-        .with_device("r_a", r_a)
-        .with_device("vfw", vfw)
-        .with_device("ips", ips)
-        .with_device("r_z", r_z)
-        .with_layer1(l1);
-
-    let dp = Dataplane::from_snapshot(&snapshot);
-    let start = StartLocation::node_vrf("r_a", "default");
-    let tracer = TracerouteEngine::new(&dp);
-
-    // HTTPS passes both vfw and ips -> Accepted at r_z.
-    let permitted_traces = tracer.trace(&start, tcp_flow(40000, 443));
-    assert_eq!(permitted_traces[0].disposition, FlowDisposition::Accepted);
-    assert_eq!(
-        hop_nodes(&permitted_traces[0]),
-        vec!["r_a", "vfw", "ips", "r_z"]
+    let dp = nfv_dp(
+        [("r_a", r_a), ("vfw", vfw), ("ips", ips), ("r_z", r_z)],
+        &[
+            ("r_a", "Eth1", "vfw", "Eth1"),
+            ("vfw", "Eth2", "ips", "Eth1"),
+            ("ips", "Eth2", "r_z", "Eth1"),
+        ],
     );
 
-    // HTTP passes vfw, then is dropped at ips -> DeniedIn.
-    let dropped_traces = tracer.trace(&start, tcp_flow(40001, 80));
-    assert_eq!(dropped_traces[0].disposition, FlowDisposition::DeniedIn);
-    assert_eq!(hop_nodes(&dropped_traces[0]), vec!["r_a", "vfw", "ips"]);
+    // HTTPS passes both vfw and ips -> Accepted at r_z; HTTP is dropped at ips -> DeniedIn.
+    for (src_p, dst_p, disp, hops) in [
+        (
+            40000,
+            443,
+            FlowDisposition::Accepted,
+            vec!["r_a", "vfw", "ips", "r_z"],
+        ),
+        (
+            40001,
+            80,
+            FlowDisposition::DeniedIn,
+            vec!["r_a", "vfw", "ips"],
+        ),
+    ] {
+        let tr = trace_default(&dp, "r_a", tcp_flow(src_p, dst_p));
+        assert_eq!(tr[0].disposition, disp);
+        assert_eq!(hop_nodes(&tr[0]), hops);
+    }
 }
 
 #[test]
@@ -295,47 +287,53 @@ fn sdwan_sla_degradation_triggers_failover_across_overlay_tunnels() {
     assert_eq!(dp.topology().sdwan_overlay_edges.len(), 6);
 
     let dst_ip = ip4(203, 0, 113, 42);
+    let set = |ev: SlaEvaluator, color, l, j, p| {
+        ev.with_edge_metrics("branch1", "hub_dc", color, LinkSlaMetrics::new(l, j, p))
+    };
+    let sel = |ev: &SlaEvaluator| {
+        ev.select_path(&dp, "branch1", "hub_dc", dst_ip, Some(46))
+            .expect("path")
+    };
 
     // 1. Healthy MPLS -> preferred color "mpls" selected.
-    let healthy = SlaEvaluator::new()
-        .with_edge_metrics("branch1", "hub_dc", "mpls", LinkSlaMetrics::new(20, 10, 4))
-        .with_edge_metrics(
-            "branch1",
-            "hub_dc",
+    let healthy = set(
+        set(
+            set(SlaEvaluator::new(), "mpls", 20, 10, 4),
             "biz-internet",
-            LinkSlaMetrics::new(35, 25, 8),
-        )
-        .with_edge_metrics("branch1", "hub_dc", "lte", LinkSlaMetrics::new(80, 50, 20));
-
-    let sel_healthy = healthy
-        .select_path(&dp, "branch1", "hub_dc", dst_ip, Some(46))
-        .expect("path");
-    assert_eq!(sel_healthy.selected_color, "mpls");
-    assert_eq!(sel_healthy.selected_iface, "Gig0/0");
-    assert!(sel_healthy.sla_compliant);
-    assert!(!sel_healthy.used_backup);
+            35,
+            25,
+            8,
+        ),
+        "lte",
+        80,
+        50,
+        20,
+    );
+    let sel_healthy = sel(&healthy);
+    assert_eq!(
+        (
+            sel_healthy.selected_color.as_str(),
+            sel_healthy.selected_iface.as_str()
+        ),
+        ("mpls", "Gig0/0")
+    );
+    assert!(sel_healthy.sla_compliant && !sel_healthy.used_backup);
 
     // 2. MPLS degrades (latency 95ms > 50ms) -> fails over to backup "biz-internet".
-    let mpls_degraded =
-        healthy.with_edge_metrics("branch1", "hub_dc", "mpls", LinkSlaMetrics::new(95, 10, 4));
-    let sel_failover = mpls_degraded
-        .select_path(&dp, "branch1", "hub_dc", dst_ip, Some(46))
-        .expect("path");
-    assert_eq!(sel_failover.selected_color, "biz-internet");
-    assert_eq!(sel_failover.selected_iface, "Gig0/1");
-    assert!(sel_failover.sla_compliant);
-    assert!(sel_failover.used_backup);
+    let mpls_degraded = set(healthy, "mpls", 95, 10, 4);
+    let sel_failover = sel(&mpls_degraded);
+    assert_eq!(
+        (
+            sel_failover.selected_color.as_str(),
+            sel_failover.selected_iface.as_str()
+        ),
+        ("biz-internet", "Gig0/1")
+    );
+    assert!(sel_failover.sla_compliant && sel_failover.used_backup);
 
     // 3. Both MPLS and biz-internet degrade -> best-effort fallback marks sla_compliant = false.
-    let all_degraded = mpls_degraded.with_edge_metrics(
-        "branch1",
-        "hub_dc",
-        "biz-internet",
-        LinkSlaMetrics::new(30, 250, 8),
-    );
-    let sel_degraded = all_degraded
-        .select_path(&dp, "branch1", "hub_dc", dst_ip, Some(46))
-        .expect("path");
+    let all_degraded = set(mpls_degraded, "biz-internet", 30, 250, 8);
+    let sel_degraded = sel(&all_degraded);
     assert!(!sel_degraded.sla_compliant);
     assert_eq!(sel_degraded.selected_color, "mpls");
 }

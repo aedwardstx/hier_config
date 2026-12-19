@@ -1883,32 +1883,20 @@ ntp server 192.0.2.11
     );
 
     // Exercise extended CodecRegistry adapters (OpenConfig, Palo Alto, Linux) lower + emit.
-    let oc_pid = PlatformId::parse("openconfig");
-    let oc_json = registry
-        .emit_text(&oc_pid, &base_dev, RenderMode::AuditDropResidual)
-        .expect("emit OpenConfig JSON via registry");
-    let oc_dev = registry
-        .lower_text(&oc_pid, &oc_json, LoweringOptions::default())
-        .expect("lower OpenConfig JSON via registry");
-    assert_eq!(oc_dev.neutral.hostname(), Some("leaf-base"));
-
-    let pan_pid = PlatformId::parse("palo_alto");
-    let pan_set = registry
-        .emit_text(&pan_pid, &base_dev, RenderMode::AuditDropResidual)
-        .expect("emit Palo Alto set via registry");
-    let pan_dev = registry
-        .lower_text(&pan_pid, &pan_set, LoweringOptions::default())
-        .expect("lower Palo Alto set via registry");
-    assert!(!pan_dev.neutral.interfaces.is_empty());
-
-    let linux_pid = PlatformId::parse("linux");
-    let linux_cfg = registry
-        .emit_text(&linux_pid, &base_dev, RenderMode::AuditDropResidual)
-        .expect("emit Linux config via registry");
-    let linux_dev = registry
-        .lower_text(&linux_pid, &linux_cfg, LoweringOptions::default())
-        .expect("lower Linux config via registry");
-    assert!(!linux_dev.neutral.interfaces.is_empty());
+    for (id, check_hostname) in [("openconfig", true), ("palo_alto", false), ("linux", false)] {
+        let pid = PlatformId::parse(id);
+        let text = registry
+            .emit_text(&pid, &base_dev, RenderMode::AuditDropResidual)
+            .expect(id);
+        let dev = registry
+            .lower_text(&pid, &text, LoweringOptions::default())
+            .expect(id);
+        if check_hostname {
+            assert_eq!(dev.neutral.hostname(), Some("leaf-base"));
+        } else {
+            assert!(!dev.neutral.interfaces.is_empty());
+        }
+    }
 
     // Extended parse-only codec returns UnsupportedOperation on emit_text.
     let asa_pid = PlatformId::parse("cisco_asa");
