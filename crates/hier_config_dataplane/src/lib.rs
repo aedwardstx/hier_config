@@ -35,6 +35,7 @@ pub mod fdd;
 pub mod fib;
 pub mod firewall;
 pub mod header_space;
+pub(crate) mod ip_family;
 pub mod ipv6_routing;
 pub mod isis;
 pub mod linux_tc;

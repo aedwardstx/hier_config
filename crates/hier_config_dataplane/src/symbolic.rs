@@ -12,7 +12,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::Arc;
 
 use hier_config_ir::firewall::InterfaceFilterContext;
-use hier_config_ir::{AclAction, DEFAULT_VRF, IpAccessList, Ipv6AccessList, NatDirection};
+use hier_config_ir::{AclAction, IpAccessList, Ipv6AccessList, NatDirection};
 use hier_config_topology::{Layer3Edge, NodeInterface};
 use rustc_hash::FxHashMap;
 
@@ -30,6 +30,7 @@ use crate::header_space::{
     VAR_DSCP_BASE, VAR_DST_IP_BASE, VAR_DST_PORT_BASE, VAR_IP_PROTOCOL_BASE, VAR_IP_VERSION,
     VAR_SRC_IP_BASE, VAR_SRC_PORT_BASE,
 };
+use crate::ip_family::{IpFamily, Ipv4, Ipv6};
 use crate::load_balancer::{partition_symbolic_lb, symbolic_lb_pullback};
 use crate::nat_pbr::{
     NatRuleCacheKey, PbrEntryCacheKey, ResolvedPbrAction, SymbolicAnyNatMatch,
@@ -40,7 +41,9 @@ use crate::nat_pbr::{
 use crate::nfv_sdwan::apply_symbolic_inline_nfv_chain;
 use crate::traceroute::{
     FlowDisposition, MAX_TRACEROUTE_HOPS, StartLocation, StaticArpResolution, UrpfConfig, UrpfMode,
-    local_proxy_arp_edges, resolve_effective_urpf, resolve_static_arp_target, urpf_actions_pass,
+    find_junos_protect_re_iface, local_proxy_arp_edges, lookup_interface_vrf, lookup_ipv4_acl,
+    lookup_ipv6_acl, resolve_effective_urpf, resolve_start_location, resolve_static_arp_target,
+    urpf_actions_pass,
 };
 
 type VisitKey = (String, String, Option<String>);
@@ -59,16 +62,10 @@ enum ConstrainedFibPlan {
     FallbackFull,
 }
 
-struct RelativeFibBddPartitionV4 {
+struct RelativeFibBddPartition<F: IpFamily> {
     by_action_set: Vec<(u32, BddId)>,
     no_route: BddId,
-    sorted_entries: Vec<(u32, u8, u32)>,
-}
-
-struct RelativeFibBddPartitionV6 {
-    by_action_set: Vec<(u32, BddId)>,
-    no_route: BddId,
-    sorted_entries: Vec<(u128, u8, u32)>,
+    sorted_entries: Vec<(F::Bits, u8, u32)>,
 }
 
 struct SummaryTracker {
@@ -124,8 +121,8 @@ struct SymbolicCaches {
     fib_v6: FxHashMap<VrfKey, FibPartition>,
     constrained_fib_v4: FxHashMap<(VrfKey, HsIpv4Prefix), ConstrainedFibPlan>,
     constrained_fib_v6: FxHashMap<(VrfKey, HsIpv6Prefix), ConstrainedFibPlan>,
-    relative_fib_v4: FxHashMap<usize, Arc<RelativeFibBddPartitionV4>>,
-    relative_fib_v6: FxHashMap<usize, Arc<RelativeFibBddPartitionV6>>,
+    relative_fib_v4: FxHashMap<usize, Arc<RelativeFibBddPartition<Ipv4>>>,
+    relative_fib_v6: FxHashMap<usize, Arc<RelativeFibBddPartition<Ipv6>>>,
     exact_vrf_summaries: FxHashMap<(VrfKey, BddId), Arc<VrfSummary>>,
     tracker: Option<SummaryTracker>,
     only_loops: bool,
@@ -1071,33 +1068,11 @@ impl<'a> SymbolicReachabilityEngine<'a> {
     }
 
     fn resolve_start(&self, start: &StartLocation) -> Option<(String, String, Option<String>)> {
-        match start {
-            StartLocation::NodeVrf { node, vrf } => {
-                self.dataplane.vrf_fib(node, vrf)?;
-                Some((node.clone(), vrf.clone(), None))
-            }
-            StartLocation::Interface { node, interface } => {
-                let endpoint = NodeInterface::new(node.clone(), interface.clone());
-                if !self.dataplane.snapshot().is_interface_enabled(&endpoint) {
-                    return None;
-                }
-                let vrf = self.interface_vrf(node, interface)?;
-                Some((node.clone(), vrf, Some(interface.clone())))
-            }
-        }
+        resolve_start_location(self.dataplane, start)
     }
 
     fn interface_vrf(&self, node: &str, interface: &str) -> Option<String> {
-        if let Some(device) = self.dataplane.snapshot().device(node) {
-            let iface = device.neutral.interfaces.get(interface)?;
-            return Some(iface.vrf().unwrap_or(DEFAULT_VRF).to_string());
-        }
-        if let Some(host) = self.dataplane.snapshot().host(node)
-            && host.interface == interface
-        {
-            return Some(host.effective_vrf().to_string());
-        }
-        None
+        lookup_interface_vrf(self.dataplane, node, interface)
     }
 
     fn record_terminal(
@@ -1629,7 +1604,7 @@ impl<'a> SymbolicReachabilityEngine<'a> {
             split_ipv4_ipv6(arena, after_lb, caches.ipv4_only, caches.ipv6_only)?;
 
         if !v4_flows.is_false() {
-            self.route_ipv4_fib(
+            self.route_fib_family::<Ipv4>(
                 arena,
                 node,
                 vrf,
@@ -1643,7 +1618,7 @@ impl<'a> SymbolicReachabilityEngine<'a> {
             )?;
         }
         if !v6_flows.is_false() {
-            self.route_ipv6_fib(
+            self.route_fib_family::<Ipv6>(
                 arena,
                 node,
                 vrf,
@@ -1725,7 +1700,7 @@ impl<'a> SymbolicReachabilityEngine<'a> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn route_ipv4_fib(
+    fn route_fib_family<F: SymbolicFamily>(
         &self,
         arena: &mut BddArena,
         node: &str,
@@ -1740,40 +1715,34 @@ impl<'a> SymbolicReachabilityEngine<'a> {
     ) -> Result<(), BddLimitError> {
         let key = (node.to_string(), vrf.to_string());
 
-        // Fast-path for destination-constrained IPv4 flows (e.g. single host /32 or subnet /24):
-        // avoids compiling the full 11k+ prefix FIB when `remaining` fixes a leading dst_ip prefix.
-        if let Some(query_prefix) = dst_ipv4_prefix(arena, remaining) {
-            if query_prefix.prefix_len() == 32 {
+        if let Some(query_prefix) = F::dst_prefix_from_bdd(arena, remaining) {
+            if F::prefix_len(query_prefix) == F::BITS {
                 return self.execute_uniform_fib_actions(
                     arena,
                     node,
                     vrf,
                     ingress_iface,
-                    fib.lookup(IpAddr::V4(query_prefix.addr())),
+                    fib.lookup(F::wrap_addr(F::prefix_addr(query_prefix))),
                     remaining,
-                    false,
+                    F::IS_V6,
                     depth,
                     visited,
                     caches,
                     result,
                 );
             }
-            if !caches.fib_v4.contains_key(&key) {
+            if !F::fib_cache(caches).contains_key(&key) {
                 let plan_key = (key.clone(), query_prefix);
-                let plan = if let Some(cached) = caches.constrained_fib_v4.get(&plan_key) {
+                let plan = if let Some(cached) = F::constrained_cache(caches).get(&plan_key) {
                     cached.clone()
                 } else {
-                    let built = build_constrained_v4_plan(arena, fib, query_prefix, caches)?;
-                    caches.constrained_fib_v4.insert(plan_key, built.clone());
+                    let built = F::build_constrained_plan(arena, fib, query_prefix)?;
+                    F::constrained_cache(caches).insert(plan_key, built.clone());
                     built
                 };
                 match plan {
                     ConstrainedFibPlan::Uniform(actions) => {
-                        let slice = if actions.is_empty() {
-                            None
-                        } else {
-                            Some(actions.as_ref())
-                        };
+                        let slice = (!actions.is_empty()).then_some(actions.as_ref());
                         return self.execute_uniform_fib_actions(
                             arena,
                             node,
@@ -1781,7 +1750,7 @@ impl<'a> SymbolicReachabilityEngine<'a> {
                             ingress_iface,
                             slice,
                             remaining,
-                            false,
+                            F::IS_V6,
                             depth,
                             visited,
                             caches,
@@ -1796,7 +1765,7 @@ impl<'a> SymbolicReachabilityEngine<'a> {
                             ingress_iface,
                             &partition,
                             remaining,
-                            false,
+                            F::IS_V6,
                             depth,
                             visited,
                             caches,
@@ -1808,17 +1777,17 @@ impl<'a> SymbolicReachabilityEngine<'a> {
             }
         }
 
-        let partition = if let Some(cached) = caches.fib_v4.get(&key) {
+        let partition = if let Some(cached) = F::fib_cache(caches).get(&key) {
             Arc::clone(cached)
         } else {
             let built = if Arc::strong_count(fib.relative_fib()) > 1
-                && fib.relative_fib().v4_entry_count() > 0
+                && F::relative_entry_count(fib.relative_fib()) > 0
             {
-                compile_v4_partition_from_shared_relative(arena, fib, caches)?
+                compile_partition_from_shared_relative::<F>(arena, fib, caches)?
             } else {
-                Arc::new(fib.compile_ipv4_bdd_partition(arena)?)
+                Arc::new(F::compile_full_bdd_partition(fib, arena)?)
             };
-            caches.fib_v4.insert(key, Arc::clone(&built));
+            F::fib_cache(caches).insert(key, Arc::clone(&built));
             built
         };
 
@@ -1829,118 +1798,7 @@ impl<'a> SymbolicReachabilityEngine<'a> {
             ingress_iface,
             &partition,
             remaining,
-            false,
-            depth,
-            visited,
-            caches,
-            result,
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn route_ipv6_fib(
-        &self,
-        arena: &mut BddArena,
-        node: &str,
-        vrf: &str,
-        ingress_iface: Option<&str>,
-        fib: &VrfFib,
-        remaining: BddId,
-        depth: usize,
-        visited: &mut Vec<VisitKey>,
-        caches: &mut SymbolicCaches,
-        result: &mut ReachabilityResult,
-    ) -> Result<(), BddLimitError> {
-        let key = (node.to_string(), vrf.to_string());
-
-        if let Some(query_prefix) = dst_ipv6_prefix(arena, remaining) {
-            if query_prefix.prefix_len() == 128 {
-                return self.execute_uniform_fib_actions(
-                    arena,
-                    node,
-                    vrf,
-                    ingress_iface,
-                    fib.lookup(IpAddr::V6(query_prefix.addr())),
-                    remaining,
-                    true,
-                    depth,
-                    visited,
-                    caches,
-                    result,
-                );
-            }
-            if !caches.fib_v6.contains_key(&key) {
-                let plan_key = (key.clone(), query_prefix);
-                let plan = if let Some(cached) = caches.constrained_fib_v6.get(&plan_key) {
-                    cached.clone()
-                } else {
-                    let built = build_constrained_v6_plan(arena, fib, query_prefix, caches)?;
-                    caches.constrained_fib_v6.insert(plan_key, built.clone());
-                    built
-                };
-                match plan {
-                    ConstrainedFibPlan::Uniform(actions) => {
-                        let slice = if actions.is_empty() {
-                            None
-                        } else {
-                            Some(actions.as_ref())
-                        };
-                        return self.execute_uniform_fib_actions(
-                            arena,
-                            node,
-                            vrf,
-                            ingress_iface,
-                            slice,
-                            remaining,
-                            true,
-                            depth,
-                            visited,
-                            caches,
-                            result,
-                        );
-                    }
-                    ConstrainedFibPlan::Partition(partition) => {
-                        return self.execute_fib_partition(
-                            arena,
-                            node,
-                            vrf,
-                            ingress_iface,
-                            &partition,
-                            remaining,
-                            true,
-                            depth,
-                            visited,
-                            caches,
-                            result,
-                        );
-                    }
-                    ConstrainedFibPlan::FallbackFull => {}
-                }
-            }
-        }
-
-        let partition = if let Some(cached) = caches.fib_v6.get(&key) {
-            Arc::clone(cached)
-        } else {
-            let built = if Arc::strong_count(fib.relative_fib()) > 1
-                && fib.relative_fib().v6_entry_count() > 0
-            {
-                compile_v6_partition_from_shared_relative(arena, fib, caches)?
-            } else {
-                Arc::new(fib.compile_ipv6_bdd_partition(arena)?)
-            };
-            caches.fib_v6.insert(key, Arc::clone(&built));
-            built
-        };
-
-        self.execute_fib_partition(
-            arena,
-            node,
-            vrf,
-            ingress_iface,
-            &partition,
-            remaining,
-            true,
+            F::IS_V6,
             depth,
             visited,
             caches,
@@ -2615,28 +2473,9 @@ impl<'a> SymbolicReachabilityEngine<'a> {
         if flows.is_false() {
             return Ok(());
         }
-        let protect_re_iface = self.dataplane.snapshot().device(node).and_then(|device| {
-            device
-                .neutral
-                .interfaces
-                .values()
-                .find(|iface| {
-                    let is_lo0 = iface.name == "lo0" || iface.name.starts_with("lo0.");
-                    let same_vrf = iface.vrf().unwrap_or(DEFAULT_VRF) == vrf;
-                    let has_acl = if is_v6 {
-                        iface.ingress_ipv6_acl().is_some()
-                    } else {
-                        iface.ingress_ipv4_acl().is_some()
-                    };
-                    iface.enabled
-                        && is_lo0
-                        && ingress_iface != Some(iface.name.as_str())
-                        && same_vrf
-                        && has_acl
-                })
-                .map(|iface| iface.name.as_str())
-        });
-        if let Some(lo_name) = protect_re_iface {
+        if let Some(lo_name) =
+            find_junos_protect_re_iface(self.dataplane, node, vrf, ingress_iface, is_v6)
+        {
             let (permitted, denied) =
                 self.apply_interface_acl(arena, node, lo_name, true, flows, ingress_iface, caches)?;
             self.record_terminal(arena, caches, result, FlowDisposition::DeniedIn, denied)?;
@@ -3056,7 +2895,7 @@ impl<'a> SymbolicReachabilityEngine<'a> {
         let (v4_perm, v4_deny) = if v4_in.is_false() {
             (BddId::FALSE, BddId::FALSE)
         } else if let Some(acl) = v4_acl {
-            self.eval_ipv4_interface_acl(
+            self.eval_interface_acl_family::<Ipv4>(
                 arena,
                 node,
                 iface,
@@ -3074,7 +2913,7 @@ impl<'a> SymbolicReachabilityEngine<'a> {
         let (v6_perm, v6_deny) = if v6_in.is_false() {
             (BddId::FALSE, BddId::FALSE)
         } else if let Some(acl) = v6_acl {
-            self.eval_ipv6_interface_acl(
+            self.eval_interface_acl_family::<Ipv6>(
                 arena,
                 node,
                 iface,
@@ -3095,37 +2934,39 @@ impl<'a> SymbolicReachabilityEngine<'a> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn eval_ipv4_interface_acl(
+    fn eval_interface_acl_family<F: SymbolicFamily>(
         &self,
         arena: &mut BddArena,
         node: &str,
         iface: &str,
         ingress: bool,
-        acl: &IpAccessList,
-        v4_in: BddId,
+        acl: &F::Acl,
+        flows_in: BddId,
         match_iface: Option<&str>,
         use_restricted: bool,
         acl_cache: &mut FxHashMap<AclCacheKey, CompiledAcl>,
-    ) -> Result<(BddId, BddId), BddLimitError> {
+    ) -> Result<(BddId, BddId), BddLimitError>
+    where
+        F::Acl: ToOwned<Owned: std::borrow::Borrow<F::Acl>>,
+    {
         let effective_iface = match_iface.unwrap_or(iface);
+        let device_cfg = self.dataplane.snapshot().device(node).map(|d| &d.neutral);
         if !use_restricted {
             let key = (
                 node.to_string(),
                 iface.to_string(),
                 effective_iface.to_string(),
                 ingress,
-                false,
+                F::IS_V6,
             );
             if let Some(cached) = acl_cache.get(&key) {
                 return Ok((
-                    arena.and(v4_in, cached.permit_bdd)?,
-                    arena.and(v4_in, cached.deny_bdd)?,
+                    arena.and(flows_in, cached.permit_bdd)?,
+                    arena.and(flows_in, cached.deny_bdd)?,
                 ));
             }
-            let device_cfg = self.dataplane.snapshot().device(node).map(|d| &d.neutral);
-            let has_line_im = acl.lines.iter().any(|l| l.interface_match.is_some());
-            if self.interface_filter_ctx.is_some() || has_line_im {
-                let compiled = compile_acl_to_bdds_with_config_for_interface(
+            if self.interface_filter_ctx.is_some() || F::acl_has_interface_match(acl) {
+                let compiled = F::compile_acl_for_interface(
                     arena,
                     device_cfg,
                     acl,
@@ -3133,147 +2974,35 @@ impl<'a> SymbolicReachabilityEngine<'a> {
                     self.interface_filter_ctx,
                 )?;
                 let res = (
-                    arena.and(v4_in, compiled.permit_bdd)?,
-                    arena.and(v4_in, compiled.deny_bdd)?,
+                    arena.and(flows_in, compiled.permit_bdd)?,
+                    arena.and(flows_in, compiled.deny_bdd)?,
                 );
                 acl_cache.insert(key, compiled);
                 return Ok(res);
             }
-            let expanded = if let Some(cfg) = device_cfg {
-                expand_object_groups_cow(cfg, acl)
-            } else {
-                std::borrow::Cow::Borrowed(acl)
-            };
-            if expanded.lines.len() <= 64 {
-                let compiled = compile_acl_to_bdds(arena, &expanded)?;
+            let expanded = F::expand_acl_cow(device_cfg, acl);
+            let lines = F::acl_lines(expanded.as_ref());
+            if lines.len() <= 64 {
+                let compiled = F::compile_acl_bdds(arena, expanded.as_ref())?;
                 let res = (
-                    arena.and(v4_in, compiled.permit_bdd)?,
-                    arena.and(v4_in, compiled.deny_bdd)?,
+                    arena.and(flows_in, compiled.permit_bdd)?,
+                    arena.and(flows_in, compiled.deny_bdd)?,
                 );
                 acl_cache.insert(key, compiled);
                 return Ok(res);
             }
-            return eval_ipv4_acl_restricted(arena, &expanded.lines, v4_in);
+            return eval_acl_restricted::<F>(arena, lines, flows_in);
         }
-        let expanded = if let Some(device) = self.dataplane.snapshot().device(node) {
-            expand_object_groups_cow(&device.neutral, acl)
-        } else {
-            std::borrow::Cow::Borrowed(acl)
-        };
-        eval_ipv4_acl_restricted(arena, &expanded.lines, v4_in)
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn eval_ipv6_interface_acl(
-        &self,
-        arena: &mut BddArena,
-        node: &str,
-        iface: &str,
-        ingress: bool,
-        acl: &Ipv6AccessList,
-        v6_in: BddId,
-        match_iface: Option<&str>,
-        use_restricted: bool,
-        acl_cache: &mut FxHashMap<AclCacheKey, CompiledAcl>,
-    ) -> Result<(BddId, BddId), BddLimitError> {
-        let effective_iface = match_iface.unwrap_or(iface);
-        if !use_restricted {
-            let key = (
-                node.to_string(),
-                iface.to_string(),
-                effective_iface.to_string(),
-                ingress,
-                true,
-            );
-            if let Some(cached) = acl_cache.get(&key) {
-                return Ok((
-                    arena.and(v6_in, cached.permit_bdd)?,
-                    arena.and(v6_in, cached.deny_bdd)?,
-                ));
-            }
-            let device_cfg = self.dataplane.snapshot().device(node).map(|d| &d.neutral);
-            let has_line_im = acl.lines.iter().any(|l| l.interface_match.is_some());
-            if self.interface_filter_ctx.is_some() || has_line_im {
-                let compiled = compile_ipv6_acl_to_bdds_with_config_for_interface(
-                    arena,
-                    device_cfg,
-                    acl,
-                    effective_iface,
-                    self.interface_filter_ctx,
-                )?;
-                let res = (
-                    arena.and(v6_in, compiled.permit_bdd)?,
-                    arena.and(v6_in, compiled.deny_bdd)?,
-                );
-                acl_cache.insert(key, compiled);
-                return Ok(res);
-            }
-            let expanded = if let Some(cfg) = device_cfg {
-                expand_ipv6_object_groups_cow(cfg, acl)
-            } else {
-                std::borrow::Cow::Borrowed(acl)
-            };
-            if expanded.lines.len() <= 64 {
-                let compiled = compile_ipv6_acl_to_bdds(arena, &expanded)?;
-                let res = (
-                    arena.and(v6_in, compiled.permit_bdd)?,
-                    arena.and(v6_in, compiled.deny_bdd)?,
-                );
-                acl_cache.insert(key, compiled);
-                return Ok(res);
-            }
-            return eval_ipv6_acl_restricted(arena, &expanded.lines, v6_in);
-        }
-        let expanded = if let Some(device) = self.dataplane.snapshot().device(node) {
-            expand_ipv6_object_groups_cow(&device.neutral, acl)
-        } else {
-            std::borrow::Cow::Borrowed(acl)
-        };
-        eval_ipv6_acl_restricted(arena, &expanded.lines, v6_in)
+        let expanded = F::expand_acl_cow(device_cfg, acl);
+        eval_acl_restricted::<F>(arena, F::acl_lines(expanded.as_ref()), flows_in)
     }
 
     fn lookup_ipv4_acl(&self, node: &str, iface: &str, ingress: bool) -> Option<&IpAccessList> {
-        if let Some(device) = self.dataplane.snapshot().device(node) {
-            let iface_cfg = device.neutral.interfaces.get(iface)?;
-            let name = if ingress {
-                iface_cfg.ingress_ipv4_acl()?
-            } else {
-                iface_cfg.egress_ipv4_acl()?
-            };
-            return device.neutral.ipv4_acls().and_then(|m| m.get(name));
-        }
-        if let Some(host) = self.dataplane.snapshot().host(node)
-            && host.interface == iface
-        {
-            return if ingress {
-                host.ingress_ipv4_acl.as_ref()
-            } else {
-                host.egress_ipv4_acl.as_ref()
-            };
-        }
-        None
+        lookup_ipv4_acl(self.dataplane, node, iface, ingress)
     }
 
     fn lookup_ipv6_acl(&self, node: &str, iface: &str, ingress: bool) -> Option<&Ipv6AccessList> {
-        if let Some(device) = self.dataplane.snapshot().device(node) {
-            let iface_cfg = device.neutral.interfaces.get(iface)?;
-            let name = if ingress {
-                iface_cfg.ingress_ipv6_acl()?
-            } else {
-                iface_cfg.egress_ipv6_acl()?
-            };
-            return device.neutral.ipv6_acls().and_then(|m| m.get(name));
-        }
-        if let Some(host) = self.dataplane.snapshot().host(node)
-            && host.interface == iface
-        {
-            return if ingress {
-                host.ingress_ipv6_acl.as_ref()
-            } else {
-                host.egress_ipv6_acl.as_ref()
-            };
-        }
-        None
+        lookup_ipv6_acl(self.dataplane, node, iface, ingress)
     }
 }
 
@@ -3356,14 +3085,26 @@ fn split_ipv4_ipv6(
     Ok((arena.and(flows, ipv4_only)?, arena.and(flows, ipv6_only)?))
 }
 
-#[derive(Default)]
-struct SpineConstraintsV4 {
-    dst_bits: u32,
+struct SpineConstraints<F: IpFamily> {
+    dst_bits: F::Bits,
     dst_len: u8,
     proto: Option<u8>,
     dst_port: Option<u16>,
-    src_bits: u32,
+    src_bits: F::Bits,
     src_len: u8,
+}
+
+impl<F: IpFamily> SpineConstraints<F> {
+    fn empty() -> Self {
+        Self {
+            dst_bits: F::zero_bits(),
+            dst_len: 0,
+            proto: None,
+            dst_port: None,
+            src_bits: F::zero_bits(),
+            src_len: 0,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -3410,18 +3151,29 @@ impl SpineL4Acc {
     }
 }
 
-fn extract_spine_v4(arena: &BddArena, v4_in: BddId) -> SpineConstraintsV4 {
-    let mut out = SpineConstraintsV4::default();
-    let Some((root_var, root_low, root_high)) = arena.node(v4_in) else {
+fn extract_spine<F: IpFamily>(arena: &BddArena, flows_in: BddId) -> SpineConstraints<F> {
+    let mut out = SpineConstraints::<F>::empty();
+    let Some((root_var, root_low, root_high)) = arena.node(flows_in) else {
         return out;
     };
-    if root_var != VAR_IP_VERSION || !root_high.is_false() {
+    if root_var != VAR_IP_VERSION {
         return out;
     }
-    let mut curr = root_low;
+    let mut curr = if F::IS_V6 {
+        if !root_low.is_false() {
+            return out;
+        }
+        root_high
+    } else {
+        if !root_high.is_false() {
+            return out;
+        }
+        root_low
+    };
     let mut dst_contiguous = true;
     let mut src_contiguous = true;
     let mut l4 = SpineL4Acc::default();
+    let width = u16::from(F::BITS);
 
     while let Some((var, low, high)) = arena.node(curr) {
         let bit_val = if low.is_false() {
@@ -3433,20 +3185,24 @@ fn extract_spine_v4(arena: &BddArena, v4_in: BddId) -> SpineConstraintsV4 {
         } else {
             break;
         };
-        if var < VAR_DST_IP_BASE + 32 {
+        if var < VAR_DST_IP_BASE + width {
             #[allow(clippy::cast_possible_truncation)]
             let bit = (var - VAR_DST_IP_BASE) as u8;
             if dst_contiguous && bit == out.dst_len {
-                out.dst_bits |= u32::from(bit_val) << (31 - bit);
+                if bit_val {
+                    out.dst_bits = F::set_bit(out.dst_bits, bit);
+                }
                 out.dst_len += 1;
             } else {
                 dst_contiguous = false;
             }
-        } else if (VAR_SRC_IP_BASE..VAR_SRC_IP_BASE + 32).contains(&var) {
+        } else if (VAR_SRC_IP_BASE..VAR_SRC_IP_BASE + width).contains(&var) {
             #[allow(clippy::cast_possible_truncation)]
             let bit = (var - VAR_SRC_IP_BASE) as u8;
             if src_contiguous && bit == out.src_len {
-                out.src_bits |= u32::from(bit_val) << (31 - bit);
+                if bit_val {
+                    out.src_bits = F::set_bit(out.src_bits, bit);
+                }
                 out.src_len += 1;
             } else {
                 src_contiguous = false;
@@ -3462,201 +3218,65 @@ fn extract_spine_v4(arena: &BddArena, v4_in: BddId) -> SpineConstraintsV4 {
     out
 }
 
-fn ipv4_line_disjoint_from_spine(
-    line: &hier_config_ir::AclLine,
-    spine: &SpineConstraintsV4,
-) -> bool {
-    if let (Some(fp), Some(lp)) = (spine.proto, line.protocol.to_number())
+fn line_disjoint_from_spine<F: IpFamily>(line: &F::AclLine, spine: &SpineConstraints<F>) -> bool {
+    if let (Some(fp), Some(lp)) = (spine.proto, F::line_protocol(line).to_number())
         && fp != lp
     {
         return true;
     }
+    let dst_ports = F::line_dst_ports(line);
     if let Some(fdp) = spine.dst_port
-        && !line.dst_ports.is_empty()
-        && !line.dst_ports.iter().any(|r| r.contains(fdp))
+        && !dst_ports.is_empty()
+        && !dst_ports.iter().any(|r| r.contains(fdp))
     {
         return true;
     }
-    if let Some(lp) = line.dst_prefix
+    if let Some(lp) = F::line_dst_prefix(line)
         && spine.dst_len > 0
+        && !F::prefixes_overlap(
+            spine.dst_bits,
+            spine.dst_len,
+            F::ir_prefix_to_bits(lp),
+            F::ir_prefix_len(lp),
+        )
     {
-        let common = spine.dst_len.min(lp.prefix_len());
-        if common > 0 {
-            let mask = u32::MAX << (32 - common);
-            if (spine.dst_bits & mask) != (lp.network().to_bits() & mask) {
-                return true;
-            }
-        }
+        return true;
     }
-    if let Some(lp) = line.src_prefix
+    if let Some(lp) = F::line_src_prefix(line)
         && spine.src_len > 0
+        && !F::prefixes_overlap(
+            spine.src_bits,
+            spine.src_len,
+            F::ir_prefix_to_bits(lp),
+            F::ir_prefix_len(lp),
+        )
     {
-        let common = spine.src_len.min(lp.prefix_len());
-        if common > 0 {
-            let mask = u32::MAX << (32 - common);
-            if (spine.src_bits & mask) != (lp.network().to_bits() & mask) {
-                return true;
-            }
-        }
+        return true;
     }
     false
 }
 
-fn eval_ipv4_acl_restricted(
+fn eval_acl_restricted<F: SymbolicFamily>(
     arena: &mut BddArena,
-    lines: &[hier_config_ir::AclLine],
-    v4_in: BddId,
+    lines: &[F::AclLine],
+    flows_in: BddId,
 ) -> Result<(BddId, BddId), BddLimitError> {
-    let spine = extract_spine_v4(arena, v4_in);
-    let mut remaining = v4_in;
+    let spine = extract_spine::<F>(arena, flows_in);
+    let mut remaining = flows_in;
     let mut perm = BddId::FALSE;
     let mut deny = BddId::FALSE;
     for line in lines {
         if remaining.is_false() {
             break;
         }
-        if ipv4_line_disjoint_from_spine(line, &spine) {
+        if line_disjoint_from_spine::<F>(line, &spine) {
             continue;
         }
-        let line_bdd = encode_ipv4_acl_line(arena, line)?;
+        let line_bdd = F::encode_acl_line(arena, line)?;
         let hit = arena.and(line_bdd, remaining)?;
         if !hit.is_false() {
             remaining = arena.diff(remaining, hit)?;
-            match line.action {
-                AclAction::Permit => perm = arena.or(perm, hit)?,
-                AclAction::Deny => deny = arena.or(deny, hit)?,
-            }
-        }
-    }
-    if !remaining.is_false() {
-        deny = arena.or(deny, remaining)?;
-    }
-    Ok((perm, deny))
-}
-
-#[derive(Default)]
-struct SpineConstraintsV6 {
-    dst_bits: u128,
-    dst_len: u8,
-    proto: Option<u8>,
-    dst_port: Option<u16>,
-    src_bits: u128,
-    src_len: u8,
-}
-
-fn extract_spine_v6(arena: &BddArena, v6_in: BddId) -> SpineConstraintsV6 {
-    let mut out = SpineConstraintsV6::default();
-    let Some((root_var, root_low, root_high)) = arena.node(v6_in) else {
-        return out;
-    };
-    if root_var != VAR_IP_VERSION || !root_low.is_false() {
-        return out;
-    }
-    let mut curr = root_high;
-    let mut dst_contiguous = true;
-    let mut src_contiguous = true;
-    let mut l4 = SpineL4Acc::default();
-
-    while let Some((var, low, high)) = arena.node(curr) {
-        let bit_val = if low.is_false() {
-            curr = high;
-            true
-        } else if high.is_false() {
-            curr = low;
-            false
-        } else {
-            break;
-        };
-        if var < VAR_DST_IP_BASE + 128 {
-            #[allow(clippy::cast_possible_truncation)]
-            let bit = (var - VAR_DST_IP_BASE) as u8;
-            if dst_contiguous && bit == out.dst_len {
-                out.dst_bits |= u128::from(bit_val) << (127 - bit);
-                out.dst_len += 1;
-            } else {
-                dst_contiguous = false;
-            }
-        } else if (VAR_SRC_IP_BASE..VAR_SRC_IP_BASE + 128).contains(&var) {
-            #[allow(clippy::cast_possible_truncation)]
-            let bit = (var - VAR_SRC_IP_BASE) as u8;
-            if src_contiguous && bit == out.src_len {
-                out.src_bits |= u128::from(bit_val) << (127 - bit);
-                out.src_len += 1;
-            } else {
-                src_contiguous = false;
-            }
-        } else if var >= VAR_SRC_PORT_BASE {
-            break;
-        } else {
-            l4.record(var, bit_val);
-        }
-    }
-    out.proto = l4.proto();
-    out.dst_port = l4.dst_port();
-    out
-}
-
-fn ipv6_line_disjoint_from_spine(
-    line: &hier_config_ir::Ipv6AclLine,
-    spine: &SpineConstraintsV6,
-) -> bool {
-    if let (Some(fp), Some(lp)) = (spine.proto, line.protocol.to_number())
-        && fp != lp
-    {
-        return true;
-    }
-    if let Some(fdp) = spine.dst_port
-        && !line.dst_ports.is_empty()
-        && !line.dst_ports.iter().any(|r| r.contains(fdp))
-    {
-        return true;
-    }
-    if let Some(lp) = line.dst_prefix
-        && spine.dst_len > 0
-    {
-        let common = spine.dst_len.min(lp.prefix_len());
-        if common > 0 {
-            let mask = u128::MAX << (128 - common);
-            if (spine.dst_bits & mask) != (lp.network().to_bits() & mask) {
-                return true;
-            }
-        }
-    }
-    if let Some(lp) = line.src_prefix
-        && spine.src_len > 0
-    {
-        let common = spine.src_len.min(lp.prefix_len());
-        if common > 0 {
-            let mask = u128::MAX << (128 - common);
-            if (spine.src_bits & mask) != (lp.network().to_bits() & mask) {
-                return true;
-            }
-        }
-    }
-    false
-}
-
-fn eval_ipv6_acl_restricted(
-    arena: &mut BddArena,
-    lines: &[hier_config_ir::Ipv6AclLine],
-    v6_in: BddId,
-) -> Result<(BddId, BddId), BddLimitError> {
-    let spine = extract_spine_v6(arena, v6_in);
-    let mut remaining = v6_in;
-    let mut perm = BddId::FALSE;
-    let mut deny = BddId::FALSE;
-    for line in lines {
-        if remaining.is_false() {
-            break;
-        }
-        if ipv6_line_disjoint_from_spine(line, &spine) {
-            continue;
-        }
-        let line_bdd = encode_ipv6_acl_line(arena, line)?;
-        let hit = arena.and(line_bdd, remaining)?;
-        if !hit.is_false() {
-            remaining = arena.diff(remaining, hit)?;
-            match line.action {
+            match F::line_action(line) {
                 AclAction::Permit => perm = arena.or(perm, hit)?,
                 AclAction::Deny => deny = arena.or(deny, hit)?,
             }
@@ -3895,32 +3515,29 @@ fn intern_action_set<'a>(action_sets: &mut Vec<&'a [FibAction]>, acts: &'a [FibA
     id
 }
 
-fn build_constrained_v4_plan(
+fn finish_constrained_plan<F: IpFamily>(
     arena: &mut BddArena,
-    fib: &VrfFib,
-    query_prefix: HsIpv4Prefix,
-    _caches: &mut SymbolicCaches,
+    query_prefix: F::Prefix,
+    more_specific: Vec<(F::IrPrefix, &[FibAction])>,
+    fallback: Option<&[FibAction]>,
 ) -> Result<ConstrainedFibPlan, BddLimitError> {
-    let Some((more_specific, fallback)) = fib.query_v4_constrained(
-        query_prefix.addr(),
-        query_prefix.prefix_len(),
-        CONSTRAINED_LINEAR_THRESHOLD,
-    ) else {
-        return Ok(ConstrainedFibPlan::FallbackFull);
-    };
-
     let fb_slice = fallback.unwrap_or(&[]);
     if more_specific.is_empty() || more_specific.iter().all(|(_, acts)| *acts == fb_slice) {
         return Ok(ConstrainedFibPlan::Uniform(Arc::from(fb_slice)));
     }
 
     let mut action_sets: Vec<&[FibAction]> = Vec::new();
-    let mut trie = RelPrefixTrie::with_capacity(more_specific.len().saturating_mul(8).max(32));
+    let cap = if F::IS_V6 {
+        more_specific.len().saturating_mul(16).max(64)
+    } else {
+        more_specific.len().saturating_mul(8).max(32)
+    };
+    let mut trie = RelPrefixTrie::with_capacity(cap);
     if let Some(fb) = fallback {
         let fb_id = intern_action_set(&mut action_sets, fb);
-        trie.insert_v4(
-            query_prefix.addr().to_bits(),
-            query_prefix.prefix_len(),
+        trie.insert::<F>(
+            F::addr_to_bits(F::prefix_addr(query_prefix)),
+            F::prefix_len(query_prefix),
             fb_id,
         );
     }
@@ -3928,10 +3545,10 @@ fn build_constrained_v4_plan(
     // more-specific prefixes win in the trie.
     for (pfx, actions) in more_specific.into_iter().rev() {
         let set_id = intern_action_set(&mut action_sets, actions);
-        trie.insert_v4(pfx.network().to_bits(), pfx.prefix_len(), set_id);
+        trie.insert::<F>(F::ir_prefix_to_bits(pfx), F::ir_prefix_len(pfx), set_id);
     }
 
-    let (by_set, no_route) = trie.compile_partition(false, arena)?;
+    let (by_set, no_route) = trie.compile_partition(F::IS_V6, arena)?;
     let mut by_action: BTreeMap<FibAction, BddId> = BTreeMap::new();
     for (set_id, bdd) in by_set {
         for action in action_sets[set_id as usize] {
@@ -3947,11 +3564,25 @@ fn build_constrained_v4_plan(
     ))))
 }
 
+fn build_constrained_v4_plan(
+    arena: &mut BddArena,
+    fib: &VrfFib,
+    query_prefix: HsIpv4Prefix,
+) -> Result<ConstrainedFibPlan, BddLimitError> {
+    let Some((more_specific, fallback)) = fib.query_v4_constrained(
+        query_prefix.addr(),
+        query_prefix.prefix_len(),
+        CONSTRAINED_LINEAR_THRESHOLD,
+    ) else {
+        return Ok(ConstrainedFibPlan::FallbackFull);
+    };
+    finish_constrained_plan::<Ipv4>(arena, query_prefix, more_specific, fallback)
+}
+
 fn build_constrained_v6_plan(
     arena: &mut BddArena,
     fib: &VrfFib,
     query_prefix: HsIpv6Prefix,
-    _caches: &mut SymbolicCaches,
 ) -> Result<ConstrainedFibPlan, BddLimitError> {
     let entries = fib.ipv6_entries_most_specific_first();
     let q_len = query_prefix.prefix_len();
@@ -3973,41 +3604,7 @@ fn build_constrained_v6_plan(
             break;
         }
     }
-
-    let fb_slice = fallback.unwrap_or(&[]);
-    if more_specific.is_empty() || more_specific.iter().all(|(_, acts)| *acts == fb_slice) {
-        return Ok(ConstrainedFibPlan::Uniform(Arc::from(fb_slice)));
-    }
-
-    let mut action_sets: Vec<&[FibAction]> = Vec::new();
-    let mut trie = RelPrefixTrie::with_capacity(more_specific.len().saturating_mul(16).max(64));
-    if let Some(fb) = fallback {
-        let fb_id = intern_action_set(&mut action_sets, fb);
-        trie.insert_v6(
-            query_prefix.addr().to_bits(),
-            query_prefix.prefix_len(),
-            fb_id,
-        );
-    }
-    for (pfx, actions) in more_specific.into_iter().rev() {
-        let set_id = intern_action_set(&mut action_sets, actions);
-        trie.insert_v6(pfx.network().to_bits(), pfx.prefix_len(), set_id);
-    }
-
-    let (by_set, no_route) = trie.compile_partition(true, arena)?;
-    let mut by_action: BTreeMap<FibAction, BddId> = BTreeMap::new();
-    for (set_id, bdd) in by_set {
-        for action in action_sets[set_id as usize] {
-            let prev = by_action.get(action).copied().unwrap_or(BddId::FALSE);
-            let combined = arena.or(prev, bdd)?;
-            by_action.insert(action.clone(), combined);
-        }
-    }
-
-    Ok(ConstrainedFibPlan::Partition(Arc::new((
-        by_action.into_iter().collect(),
-        no_route,
-    ))))
+    finish_constrained_plan::<Ipv6>(arena, query_prefix, more_specific, fallback)
 }
 
 const REL_NO_CHILD: u32 = u32::MAX;
@@ -4038,32 +3635,12 @@ impl RelPrefixTrie {
         Self { nodes }
     }
 
-    fn insert_v4(&mut self, bits: u32, prefix_len: u8, value: u32) {
-        let len = prefix_len.min(32);
+    #[inline]
+    fn insert<F: IpFamily>(&mut self, bits: F::Bits, prefix_len: u8, value: u32) {
+        let len = prefix_len.min(F::BITS);
         let mut idx = 0usize;
         for bit_pos in 0..len {
-            let shift = u32::from(31 - bit_pos);
-            let bit = usize::from(((bits >> shift) & 1) != 0);
-            let next = self.nodes[idx].children[bit];
-            if next == REL_NO_CHILD {
-                let next_idx = self.nodes.len();
-                self.nodes.push(RelTrieNode::empty());
-                self.nodes[idx].children[bit] =
-                    u32::try_from(next_idx).unwrap_or_else(|_| unreachable!());
-                idx = next_idx;
-            } else {
-                idx = next as usize;
-            }
-        }
-        self.nodes[idx].value = value;
-    }
-
-    fn insert_v6(&mut self, bits: u128, prefix_len: u8, value: u32) {
-        let len = prefix_len.min(128);
-        let mut idx = 0usize;
-        for bit_pos in 0..len {
-            let shift = u32::from(127 - bit_pos);
-            let bit = usize::from(((bits >> shift) & 1) != 0);
+            let bit = usize::from(F::bit_at(bits, bit_pos));
             let next = self.nodes[idx].children[bit];
             if next == REL_NO_CHILD {
                 let next_idx = self.nodes.len();
@@ -4258,61 +3835,263 @@ fn resolve_relative_sets(fib: &VrfFib) -> Vec<Vec<FibAction>> {
         .collect()
 }
 
-fn get_or_compile_relative_v4(
-    arena: &mut BddArena,
-    relative: &Arc<RelativeVrfFib>,
-    caches: &mut SymbolicCaches,
-) -> Result<Arc<RelativeFibBddPartitionV4>, BddLimitError> {
-    let ptr_key = Arc::as_ptr(relative) as usize;
-    if let Some(cached) = caches.relative_fib_v4.get(&ptr_key) {
-        return Ok(Arc::clone(cached));
-    }
-    let entries = relative.collect_v4_entries();
-    let mut trie = RelPrefixTrie::with_capacity(entries.len().saturating_mul(2));
-    let mut sorted_entries: Vec<(u32, u8, u32)> = Vec::with_capacity(entries.len());
-    for (pfx, set_id) in entries {
-        let net = pfx.network().to_bits();
-        let plen = pfx.prefix_len();
-        trie.insert_v4(net, plen, set_id);
-        sorted_entries.push((net, plen, set_id));
-    }
-    sorted_entries.sort_unstable_by_key(|&(net, plen, _)| (net, plen));
-    let (by_action_set, no_route) = trie.compile_partition(false, arena)?;
-    let built = Arc::new(RelativeFibBddPartitionV4 {
-        by_action_set,
-        no_route,
-        sorted_entries,
-    });
-    caches.relative_fib_v4.insert(ptr_key, Arc::clone(&built));
-    Ok(built)
+trait SymbolicFamily: IpFamily {
+    fn wrap_addr(addr: Self::Addr) -> IpAddr;
+    fn dst_prefix_from_bdd(arena: &BddArena, flows: BddId) -> Option<Self::Prefix>;
+    fn fib_cache(caches: &mut SymbolicCaches) -> &mut FxHashMap<VrfKey, FibPartition>;
+    fn constrained_cache(
+        caches: &mut SymbolicCaches,
+    ) -> &mut FxHashMap<(VrfKey, Self::Prefix), ConstrainedFibPlan>;
+    fn relative_cache(
+        caches: &mut SymbolicCaches,
+    ) -> &mut FxHashMap<usize, Arc<RelativeFibBddPartition<Self>>>;
+    fn dst_prefix_bdd(
+        caches: &mut SymbolicCaches,
+        arena: &mut BddArena,
+        prefix: Self::Prefix,
+    ) -> Result<BddId, BddLimitError>;
+    fn relative_entry_count(relative: &RelativeVrfFib) -> usize;
+    fn collect_relative_entries(relative: &RelativeVrfFib) -> Vec<(Self::IrPrefix, u32)>;
+    fn local_overlay_entries_sorted(fib: &VrfFib) -> Vec<(Self::IrPrefix, &[FibAction])>;
+    fn compile_full_bdd_partition(
+        fib: &VrfFib,
+        arena: &mut BddArena,
+    ) -> Result<(Vec<(FibAction, BddId)>, BddId), BddLimitError>;
+    fn build_constrained_plan(
+        arena: &mut BddArena,
+        fib: &VrfFib,
+        query_prefix: Self::Prefix,
+    ) -> Result<ConstrainedFibPlan, BddLimitError>;
+    fn acl_has_interface_match(acl: &Self::Acl) -> bool;
+    fn expand_acl_cow<'a>(
+        cfg: Option<&hier_config_ir::NeutralConfig>,
+        acl: &'a Self::Acl,
+    ) -> std::borrow::Cow<'a, Self::Acl>
+    where
+        Self::Acl: ToOwned;
+    fn compile_acl_for_interface(
+        arena: &mut BddArena,
+        cfg: Option<&hier_config_ir::NeutralConfig>,
+        acl: &Self::Acl,
+        iface: &str,
+        ctx: Option<&InterfaceFilterContext>,
+    ) -> Result<CompiledAcl, BddLimitError>;
+    fn compile_acl_bdds(
+        arena: &mut BddArena,
+        acl: &Self::Acl,
+    ) -> Result<CompiledAcl, BddLimitError>;
+    fn encode_acl_line(arena: &mut BddArena, line: &Self::AclLine) -> Result<BddId, BddLimitError>;
 }
 
-fn get_or_compile_relative_v6(
+macro_rules! impl_symbolic_family {
+    (
+        $marker:ident,
+        variant: $variant:ident,
+        addr: $addr:ty,
+        hs_pfx: $hs_pfx:ty,
+        ir_pfx: $ir_pfx:ty,
+        acl: $acl:ty,
+        line: $line:ty,
+        dst_fn: $dst_fn:ident,
+        fib_field: $fib_field:ident,
+        constrained_field: $constrained_field:ident,
+        rel_field: $rel_field:ident,
+        dst_cache_fn: $dst_cache_fn:ident,
+        rel_count: $rel_count:ident,
+        rel_collect: $rel_collect:ident,
+        overlay_fn: $overlay_fn:expr,
+        compile_full: $compile_full:ident,
+        build_constrained: $build_constrained:ident,
+        expand_cow: $expand_cow:ident,
+        compile_iface: $compile_iface:ident,
+        compile_bdds: $compile_bdds:ident,
+        encode_line: $encode_line:ident
+    ) => {
+        impl SymbolicFamily for $marker {
+            #[inline]
+            fn wrap_addr(addr: $addr) -> IpAddr {
+                IpAddr::$variant(addr)
+            }
+            #[inline]
+            fn dst_prefix_from_bdd(arena: &BddArena, flows: BddId) -> Option<$hs_pfx> {
+                $dst_fn(arena, flows)
+            }
+            #[inline]
+            fn fib_cache(caches: &mut SymbolicCaches) -> &mut FxHashMap<VrfKey, FibPartition> {
+                &mut caches.$fib_field
+            }
+            #[inline]
+            fn constrained_cache(
+                caches: &mut SymbolicCaches,
+            ) -> &mut FxHashMap<(VrfKey, $hs_pfx), ConstrainedFibPlan> {
+                &mut caches.$constrained_field
+            }
+            #[inline]
+            fn relative_cache(
+                caches: &mut SymbolicCaches,
+            ) -> &mut FxHashMap<usize, Arc<RelativeFibBddPartition<Self>>> {
+                &mut caches.$rel_field
+            }
+            #[inline]
+            fn dst_prefix_bdd(
+                caches: &mut SymbolicCaches,
+                arena: &mut BddArena,
+                prefix: $hs_pfx,
+            ) -> Result<BddId, BddLimitError> {
+                caches.$dst_cache_fn(arena, prefix)
+            }
+            #[inline]
+            fn relative_entry_count(relative: &RelativeVrfFib) -> usize {
+                relative.$rel_count()
+            }
+            #[inline]
+            fn collect_relative_entries(relative: &RelativeVrfFib) -> Vec<($ir_pfx, u32)> {
+                relative.$rel_collect()
+            }
+            #[inline]
+            fn local_overlay_entries_sorted(fib: &VrfFib) -> Vec<($ir_pfx, &[FibAction])> {
+                ($overlay_fn)(fib)
+            }
+            #[inline]
+            fn compile_full_bdd_partition(
+                fib: &VrfFib,
+                arena: &mut BddArena,
+            ) -> Result<(Vec<(FibAction, BddId)>, BddId), BddLimitError> {
+                fib.$compile_full(arena)
+            }
+            #[inline]
+            fn build_constrained_plan(
+                arena: &mut BddArena,
+                fib: &VrfFib,
+                query_prefix: $hs_pfx,
+            ) -> Result<ConstrainedFibPlan, BddLimitError> {
+                $build_constrained(arena, fib, query_prefix)
+            }
+            #[inline]
+            fn acl_has_interface_match(acl: &$acl) -> bool {
+                acl.lines.iter().any(|l| l.interface_match.is_some())
+            }
+            #[inline]
+            fn expand_acl_cow<'a>(
+                cfg: Option<&hier_config_ir::NeutralConfig>,
+                acl: &'a $acl,
+            ) -> std::borrow::Cow<'a, $acl> {
+                match cfg {
+                    Some(c) => $expand_cow(c, acl),
+                    None => std::borrow::Cow::Borrowed(acl),
+                }
+            }
+            #[inline]
+            fn compile_acl_for_interface(
+                arena: &mut BddArena,
+                cfg: Option<&hier_config_ir::NeutralConfig>,
+                acl: &$acl,
+                iface: &str,
+                ctx: Option<&InterfaceFilterContext>,
+            ) -> Result<CompiledAcl, BddLimitError> {
+                $compile_iface(arena, cfg, acl, iface, ctx)
+            }
+            #[inline]
+            fn compile_acl_bdds(
+                arena: &mut BddArena,
+                acl: &$acl,
+            ) -> Result<CompiledAcl, BddLimitError> {
+                $compile_bdds(arena, acl)
+            }
+            #[inline]
+            fn encode_acl_line(arena: &mut BddArena, line: &$line) -> Result<BddId, BddLimitError> {
+                $encode_line(arena, line)
+            }
+        }
+    };
+}
+
+fn v4_local_overlay_entries_sorted(
+    fib: &VrfFib,
+) -> Vec<(hier_config_ir::Ipv4Prefix, &[FibAction])> {
+    let mut entries: Vec<_> = fib.local_v4_overlay_entries().collect();
+    entries.sort_by(|(a, _), (b, _)| {
+        b.prefix_len()
+            .cmp(&a.prefix_len())
+            .then_with(|| a.addr().cmp(&b.addr()))
+    });
+    entries
+}
+
+impl_symbolic_family!(
+    Ipv4,
+    variant: V4,
+    addr: Ipv4Addr,
+    hs_pfx: HsIpv4Prefix,
+    ir_pfx: hier_config_ir::Ipv4Prefix,
+    acl: IpAccessList,
+    line: hier_config_ir::AclLine,
+    dst_fn: dst_ipv4_prefix,
+    fib_field: fib_v4,
+    constrained_field: constrained_fib_v4,
+    rel_field: relative_fib_v4,
+    dst_cache_fn: dst_v4_prefix,
+    rel_count: v4_entry_count,
+    rel_collect: collect_v4_entries,
+    overlay_fn: v4_local_overlay_entries_sorted,
+    compile_full: compile_ipv4_bdd_partition,
+    build_constrained: build_constrained_v4_plan,
+    expand_cow: expand_object_groups_cow,
+    compile_iface: compile_acl_to_bdds_with_config_for_interface,
+    compile_bdds: compile_acl_to_bdds,
+    encode_line: encode_ipv4_acl_line
+);
+
+impl_symbolic_family!(
+    Ipv6,
+    variant: V6,
+    addr: Ipv6Addr,
+    hs_pfx: HsIpv6Prefix,
+    ir_pfx: hier_config_ir::Ipv6Prefix,
+    acl: Ipv6AccessList,
+    line: hier_config_ir::Ipv6AclLine,
+    dst_fn: dst_ipv6_prefix,
+    fib_field: fib_v6,
+    constrained_field: constrained_fib_v6,
+    rel_field: relative_fib_v6,
+    dst_cache_fn: dst_v6_prefix,
+    rel_count: v6_entry_count,
+    rel_collect: collect_v6_entries,
+    overlay_fn: VrfFib::ipv6_entries_most_specific_first,
+    compile_full: compile_ipv6_bdd_partition,
+    build_constrained: build_constrained_v6_plan,
+    expand_cow: expand_ipv6_object_groups_cow,
+    compile_iface: compile_ipv6_acl_to_bdds_with_config_for_interface,
+    compile_bdds: compile_ipv6_acl_to_bdds,
+    encode_line: encode_ipv6_acl_line
+);
+
+fn get_or_compile_relative<F: SymbolicFamily>(
     arena: &mut BddArena,
     relative: &Arc<RelativeVrfFib>,
     caches: &mut SymbolicCaches,
-) -> Result<Arc<RelativeFibBddPartitionV6>, BddLimitError> {
+) -> Result<Arc<RelativeFibBddPartition<F>>, BddLimitError> {
     let ptr_key = Arc::as_ptr(relative) as usize;
-    if let Some(cached) = caches.relative_fib_v6.get(&ptr_key) {
+    if let Some(cached) = F::relative_cache(caches).get(&ptr_key) {
         return Ok(Arc::clone(cached));
     }
-    let entries = relative.collect_v6_entries();
+    let entries = F::collect_relative_entries(relative);
     let mut trie = RelPrefixTrie::with_capacity(entries.len().saturating_mul(2));
-    let mut sorted_entries: Vec<(u128, u8, u32)> = Vec::with_capacity(entries.len());
+    let mut sorted_entries: Vec<(F::Bits, u8, u32)> = Vec::with_capacity(entries.len());
     for (pfx, set_id) in entries {
-        let net = pfx.network().to_bits();
-        let plen = pfx.prefix_len();
-        trie.insert_v6(net, plen, set_id);
+        let net = F::ir_prefix_to_bits(pfx);
+        let plen = F::ir_prefix_len(pfx);
+        trie.insert::<F>(net, plen, set_id);
         sorted_entries.push((net, plen, set_id));
     }
     sorted_entries.sort_unstable_by_key(|&(net, plen, _)| (net, plen));
-    let (by_action_set, no_route) = trie.compile_partition(true, arena)?;
-    let built = Arc::new(RelativeFibBddPartitionV6 {
+    let (by_action_set, no_route) = trie.compile_partition(F::IS_V6, arena)?;
+    let built = Arc::new(RelativeFibBddPartition {
         by_action_set,
         no_route,
         sorted_entries,
     });
-    caches.relative_fib_v6.insert(ptr_key, Arc::clone(&built));
+    F::relative_cache(caches).insert(ptr_key, Arc::clone(&built));
     Ok(built)
 }
 
@@ -4347,31 +4126,27 @@ fn merge_relative_into_partition(
     }
 }
 
-fn subtract_more_specific_rel_v4(
+fn subtract_more_specific_rel<F: SymbolicFamily>(
     arena: &mut BddArena,
-    sorted_entries: &[(u32, u8, u32)],
-    net: u32,
+    sorted_entries: &[(F::Bits, u8, u32)],
+    net: F::Bits,
     plen: u8,
     mut eff: BddId,
     caches: &mut SymbolicCaches,
 ) -> Result<BddId, BddLimitError> {
-    if plen >= 32 {
+    if plen >= F::BITS {
         return Ok(eff);
     }
-    let end = if plen == 0 {
-        u32::MAX
-    } else {
-        net | (!0u32 >> plen)
-    };
+    let end = F::prefix_hi_bits(net, plen);
     let start_idx = sorted_entries.partition_point(|e| e.0 < net);
     for &(r_net, r_len, _) in &sorted_entries[start_idx..] {
         if r_net > end {
             break;
         }
         if r_len > plen {
-            let r_hs = HsIpv4Prefix::new(Ipv4Addr::from_bits(r_net), r_len)
-                .unwrap_or_else(|_| unreachable!());
-            let r_bdd = caches.dst_v4_prefix(arena, r_hs)?;
+            let r_hs =
+                F::prefix_new(F::bits_to_addr(r_net), r_len).unwrap_or_else(|_| unreachable!());
+            let r_bdd = F::dst_prefix_bdd(caches, arena, r_hs)?;
             eff = arena.diff(eff, r_bdd)?;
             if eff.is_false() {
                 break;
@@ -4381,60 +4156,20 @@ fn subtract_more_specific_rel_v4(
     Ok(eff)
 }
 
-fn subtract_more_specific_rel_v6(
-    arena: &mut BddArena,
-    sorted_entries: &[(u128, u8, u32)],
-    net: u128,
-    plen: u8,
-    mut eff: BddId,
-    caches: &mut SymbolicCaches,
-) -> Result<BddId, BddLimitError> {
-    if plen >= 128 {
-        return Ok(eff);
-    }
-    let end = if plen == 0 {
-        u128::MAX
-    } else {
-        net | (!0u128 >> plen)
-    };
-    let start_idx = sorted_entries.partition_point(|e| e.0 < net);
-    for &(r_net, r_len, _) in &sorted_entries[start_idx..] {
-        if r_net > end {
-            break;
-        }
-        if r_len > plen {
-            let r_hs = HsIpv6Prefix::new(Ipv6Addr::from_bits(r_net), r_len)
-                .unwrap_or_else(|_| unreachable!());
-            let r_bdd = caches.dst_v6_prefix(arena, r_hs)?;
-            eff = arena.diff(eff, r_bdd)?;
-            if eff.is_false() {
-                break;
-            }
-        }
-    }
-    Ok(eff)
-}
-
-fn compile_v4_partition_from_shared_relative(
+fn compile_partition_from_shared_relative<F: SymbolicFamily>(
     arena: &mut BddArena,
     fib: &VrfFib,
     caches: &mut SymbolicCaches,
 ) -> Result<FibPartition, BddLimitError> {
-    let rel_part = get_or_compile_relative_v4(arena, fib.relative_fib(), caches)?;
+    let rel_part = get_or_compile_relative::<F>(arena, fib.relative_fib(), caches)?;
     let resolved_rel_actions = resolve_relative_sets(fib);
 
-    let mut local_entries: Vec<(hier_config_ir::Ipv4Prefix, &[FibAction])> =
-        fib.local_v4_overlay_entries().collect();
-    local_entries.sort_by(|(a, _), (b, _)| {
-        b.prefix_len()
-            .cmp(&a.prefix_len())
-            .then_with(|| a.addr().cmp(&b.addr()))
-    });
+    let local_entries = F::local_overlay_entries_sorted(fib);
     let mut local_claimed = BddId::FALSE;
     let mut by_action: BTreeMap<FibAction, BddId> = BTreeMap::new();
     for (pfx, actions) in local_entries {
-        let net = pfx.network().to_bits();
-        let plen = pfx.prefix_len();
+        let net = F::ir_prefix_to_bits(pfx);
+        let plen = F::ir_prefix_len(pfx);
         let matches_rel = rel_part
             .sorted_entries
             .binary_search_by_key(&(net, plen), |&(r_net, r_len, _)| (r_net, r_len))
@@ -4445,67 +4180,10 @@ fn compile_v4_partition_from_shared_relative(
         if matches_rel {
             continue;
         }
-        let hs_pfx = HsIpv4Prefix::new(pfx.network(), plen).unwrap_or_else(|_| unreachable!());
-        let raw_eff = caches.dst_v4_prefix(arena, hs_pfx)?;
-        let masked_rel = subtract_more_specific_rel_v4(
-            arena,
-            &rel_part.sorted_entries,
-            net,
-            plen,
-            raw_eff,
-            caches,
-        )?;
-        let eff = arena.diff(masked_rel, local_claimed)?;
-        if eff.is_false() {
-            continue;
-        }
-        local_claimed = arena.or(local_claimed, eff)?;
-        for action in actions {
-            let prev = by_action.get(action).copied().unwrap_or(BddId::FALSE);
-            let combined = arena.or(prev, eff)?;
-            by_action.insert(action.clone(), combined);
-        }
-    }
-
-    let no_route = merge_relative_into_partition(
-        arena,
-        &rel_part.by_action_set,
-        rel_part.no_route,
-        &resolved_rel_actions,
-        local_claimed,
-        &mut by_action,
-    )?;
-
-    Ok(Arc::new((by_action.into_iter().collect(), no_route)))
-}
-
-fn compile_v6_partition_from_shared_relative(
-    arena: &mut BddArena,
-    fib: &VrfFib,
-    caches: &mut SymbolicCaches,
-) -> Result<FibPartition, BddLimitError> {
-    let rel_part = get_or_compile_relative_v6(arena, fib.relative_fib(), caches)?;
-    let resolved_rel_actions = resolve_relative_sets(fib);
-
-    let all_entries = fib.ipv6_entries_most_specific_first();
-    let mut local_claimed = BddId::FALSE;
-    let mut by_action: BTreeMap<FibAction, BddId> = BTreeMap::new();
-    for (pfx, actions) in all_entries {
-        let net = pfx.network().to_bits();
-        let plen = pfx.prefix_len();
-        let matches_rel = rel_part
-            .sorted_entries
-            .binary_search_by_key(&(net, plen), |&(r_net, r_len, _)| (r_net, r_len))
-            .is_ok_and(|idx| {
-                let set_id = rel_part.sorted_entries[idx].2;
-                resolved_rel_actions[set_id as usize].as_slice() == actions
-            });
-        if matches_rel {
-            continue;
-        }
-        let hs_pfx = HsIpv6Prefix::new(pfx.network(), plen).unwrap_or_else(|_| unreachable!());
-        let raw_eff = caches.dst_v6_prefix(arena, hs_pfx)?;
-        let masked_rel = subtract_more_specific_rel_v6(
+        let hs_pfx =
+            F::prefix_new(F::ir_prefix_network(pfx), plen).unwrap_or_else(|_| unreachable!());
+        let raw_eff = F::dst_prefix_bdd(caches, arena, hs_pfx)?;
+        let masked_rel = subtract_more_specific_rel::<F>(
             arena,
             &rel_part.sorted_entries,
             net,
@@ -4542,6 +4220,7 @@ mod tests {
     use super::*;
     use crate::fib::SharedFibCache;
     use crate::rib::{RibNextHop, RibRoute, RouteProtocol, VrfRib};
+    use hier_config_ir::DEFAULT_VRF;
     use hier_config_ir::{IpPrefix, Ipv4Prefix, Ipv6Prefix};
 
     fn v4_pfx(a: u8, b: u8, c: u8, d: u8, len: u8) -> IpPrefix {
@@ -4582,9 +4261,9 @@ mod tests {
         }
         let expected_no_route = arena.and(full_no_route, query_bdd).expect("and");
 
-        let mut caches = SymbolicCaches::new(arena, query_bdd).expect("caches");
+        let _caches = SymbolicCaches::new(arena, query_bdd).expect("caches");
         let nodes_before = arena.node_count();
-        let plan = build_constrained_v4_plan(arena, fib, query, &mut caches).expect("plan");
+        let plan = build_constrained_v4_plan(arena, fib, query).expect("plan");
 
         let mut actual_actions: BTreeMap<FibAction, BddId> = BTreeMap::new();
         let actual_no_route = match plan {
@@ -4718,8 +4397,8 @@ mod tests {
         }
         let exp_v6_nr = arena.and(full_v6_nr, q6_bdd).expect("and");
 
-        let mut caches = SymbolicCaches::new(&mut arena, q6_bdd).expect("caches");
-        let plan6 = build_constrained_v6_plan(&mut arena, &fib, q6, &mut caches).expect("plan6");
+        let _caches = SymbolicCaches::new(&mut arena, q6_bdd).expect("caches");
+        let plan6 = build_constrained_v6_plan(&mut arena, &fib, q6).expect("plan6");
         let ConstrainedFibPlan::Partition(part6) = plan6 else {
             panic!("expected Partition for v6 /48 with overrides");
         };
@@ -4820,8 +4499,9 @@ mod tests {
         let mut caches = SymbolicCaches::new(&mut arena, BddId::TRUE).expect("caches");
 
         for (idx, fib) in fibs.iter().enumerate() {
-            let shared_v4 = compile_v4_partition_from_shared_relative(&mut arena, fib, &mut caches)
-                .expect("shared v4");
+            let shared_v4 =
+                compile_partition_from_shared_relative::<Ipv4>(&mut arena, fib, &mut caches)
+                    .expect("shared v4");
             let direct_v4 = fib
                 .compile_ipv4_bdd_partition(&mut arena)
                 .expect("direct v4");
@@ -4831,8 +4511,9 @@ mod tests {
                 "IPv4 shared partition mismatch on leaf {idx}"
             );
 
-            let shared_v6 = compile_v6_partition_from_shared_relative(&mut arena, fib, &mut caches)
-                .expect("shared v6");
+            let shared_v6 =
+                compile_partition_from_shared_relative::<Ipv6>(&mut arena, fib, &mut caches)
+                    .expect("shared v6");
             let direct_v6 = fib
                 .compile_ipv6_bdd_partition(&mut arena)
                 .expect("direct v6");

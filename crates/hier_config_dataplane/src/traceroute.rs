@@ -1747,33 +1747,11 @@ impl<'a> TracerouteEngine<'a> {
     }
 
     fn resolve_start(&self, start: &StartLocation) -> Option<(String, String, Option<String>)> {
-        match start {
-            StartLocation::NodeVrf { node, vrf } => {
-                self.dataplane.vrf_fib(node, vrf)?;
-                Some((node.clone(), vrf.clone(), None))
-            }
-            StartLocation::Interface { node, interface } => {
-                let endpoint = NodeInterface::new(node.clone(), interface.clone());
-                if !self.dataplane.snapshot().is_interface_enabled(&endpoint) {
-                    return None;
-                }
-                let vrf = self.interface_vrf(node, interface)?;
-                Some((node.clone(), vrf, Some(interface.clone())))
-            }
-        }
+        resolve_start_location(self.dataplane, start)
     }
 
     fn interface_vrf(&self, node: &str, interface: &str) -> Option<String> {
-        if let Some(device) = self.dataplane.snapshot().device(node) {
-            let iface = device.neutral.interfaces.get(interface)?;
-            return Some(iface.vrf().unwrap_or(DEFAULT_VRF).to_string());
-        }
-        if let Some(host) = self.dataplane.snapshot().host(node)
-            && host.interface == interface
-        {
-            return Some(host.effective_vrf().to_string());
-        }
-        None
+        lookup_interface_vrf(self.dataplane, node, interface)
     }
 
     #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
@@ -3322,49 +3300,15 @@ impl<'a> TracerouteEngine<'a> {
             Some(self.dataplane.snapshot().resolutions()),
             self.l7_context,
         );
-        if decision.action == AclAction::Deny {
-            if policy_flow != flow
-                && device.neutral.firewall_sessions().enabled
-                && device.neutral.firewall_sessions().match_return_flows
-                && let Some(ret) = sessions.as_deref().and_then(|s| {
-                    s.find_return_session(node, flow, &decision.src_zone, &decision.dst_zone)
-                })
-            {
-                steps.push(TraceHopStep::PermittedByZonePolicy {
-                    src_zone: decision.src_zone,
-                    dst_zone: decision.dst_zone,
-                    rule_name: Some(ret.rule_name.clone()),
-                    matched_session: true,
-                });
-                return true;
-            }
-            steps.push(TraceHopStep::DeniedByZonePolicy {
-                src_zone: decision.src_zone,
-                dst_zone: decision.dst_zone,
-                rule_name: decision.rule_name,
-            });
-            return false;
-        }
-        if policy_flow != flow
-            && !decision.matched_session
-            && device.neutral.firewall_sessions().enabled
-            && let Some(table) = sessions
-        {
-            table.insert_forward_session(
-                node,
-                flow,
-                &decision.src_zone,
-                &decision.dst_zone,
-                decision.rule_name.as_deref().unwrap_or(""),
-            );
-        }
-        steps.push(TraceHopStep::PermittedByZonePolicy {
-            src_zone: decision.src_zone,
-            dst_zone: decision.dst_zone,
-            rule_name: decision.rule_name,
-            matched_session: decision.matched_session,
-        });
-        true
+        record_zone_decision(
+            node,
+            &device.neutral,
+            flow,
+            policy_flow,
+            decision,
+            sessions,
+            steps,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3417,49 +3361,15 @@ impl<'a> TracerouteEngine<'a> {
         ) else {
             return true;
         };
-        if decision.action == AclAction::Deny {
-            if policy_flow != flow
-                && device.neutral.firewall_sessions().enabled
-                && device.neutral.firewall_sessions().match_return_flows
-                && let Some(ret) = sessions.as_deref().and_then(|s| {
-                    s.find_return_session(node, flow, &decision.src_zone, &decision.dst_zone)
-                })
-            {
-                steps.push(TraceHopStep::PermittedByZonePolicy {
-                    src_zone: decision.src_zone,
-                    dst_zone: decision.dst_zone,
-                    rule_name: Some(ret.rule_name.clone()),
-                    matched_session: true,
-                });
-                return true;
-            }
-            steps.push(TraceHopStep::DeniedByZonePolicy {
-                src_zone: decision.src_zone,
-                dst_zone: decision.dst_zone,
-                rule_name: decision.rule_name,
-            });
-            return false;
-        }
-        if policy_flow != flow
-            && !decision.matched_session
-            && device.neutral.firewall_sessions().enabled
-            && let Some(table) = sessions
-        {
-            table.insert_forward_session(
-                node,
-                flow,
-                &decision.src_zone,
-                &decision.dst_zone,
-                decision.rule_name.as_deref().unwrap_or(""),
-            );
-        }
-        steps.push(TraceHopStep::PermittedByZonePolicy {
-            src_zone: decision.src_zone,
-            dst_zone: decision.dst_zone,
-            rule_name: decision.rule_name,
-            matched_session: decision.matched_session,
-        });
-        true
+        record_zone_decision(
+            node,
+            &device.neutral,
+            flow,
+            policy_flow,
+            decision,
+            sessions,
+            steps,
+        )
     }
 
     fn check_egress_acl(
@@ -3605,22 +3515,8 @@ impl<'a> TracerouteEngine<'a> {
         ingress_iface: Option<&str>,
         is_v6: bool,
     ) -> Option<String> {
-        let device = self.dataplane.snapshot().device(node)?;
-        let lo_iface = device.neutral.interfaces.values().find(|iface| {
-            let is_lo0 = iface.name == "lo0" || iface.name.starts_with("lo0.");
-            let same_vrf = iface.vrf().unwrap_or(DEFAULT_VRF) == vrf;
-            let has_acl = if is_v6 {
-                iface.ingress_ipv6_acl().is_some()
-            } else {
-                iface.ingress_ipv4_acl().is_some()
-            };
-            iface.enabled
-                && is_lo0
-                && ingress_iface != Some(iface.name.as_str())
-                && same_vrf
-                && has_acl
-        })?;
-        self.lookup_acl_name(node, &lo_iface.name, true, is_v6)
+        let lo_name = find_junos_protect_re_iface(self.dataplane, node, vrf, ingress_iface, is_v6)?;
+        self.lookup_acl_name(node, lo_name, true, is_v6)
     }
 
     /// Evaluates Junos `lo0` / `lo0.<unit>` input firewall filter (protect-RE) for
@@ -3633,27 +3529,14 @@ impl<'a> TracerouteEngine<'a> {
         flow: Flow,
         meta: PacketMeta,
     ) -> Option<(String, FilterResult)> {
-        let device = self.dataplane.snapshot().device(node)?;
-        let lo_iface = device.neutral.interfaces.values().find(|iface| {
-            if !iface.enabled {
-                return false;
-            }
-            if iface.name != "lo0" && !iface.name.starts_with("lo0.") {
-                return false;
-            }
-            if ingress_iface == Some(iface.name.as_str()) {
-                return false;
-            }
-            if iface.vrf().unwrap_or(DEFAULT_VRF) != vrf {
-                return false;
-            }
-            if flow.dst_ip.is_ipv4() {
-                iface.ingress_ipv4_acl().is_some()
-            } else {
-                iface.ingress_ipv6_acl().is_some()
-            }
-        })?;
-        self.eval_interface_acl(node, &lo_iface.name, true, flow, meta, ingress_iface)
+        let lo_name = find_junos_protect_re_iface(
+            self.dataplane,
+            node,
+            vrf,
+            ingress_iface,
+            flow.dst_ip.is_ipv6(),
+        )?;
+        self.eval_interface_acl(node, lo_name, true, flow, meta, ingress_iface)
     }
 
     fn eval_interface_acl(
@@ -3693,48 +3576,186 @@ impl<'a> TracerouteEngine<'a> {
     }
 
     fn lookup_ipv4_acl(&self, node: &str, iface: &str, ingress: bool) -> Option<&IpAccessList> {
-        if let Some(device) = self.dataplane.snapshot().device(node) {
-            let iface_cfg = device.neutral.interfaces.get(iface)?;
-            let name = if ingress {
-                iface_cfg.ingress_ipv4_acl()?
-            } else {
-                iface_cfg.egress_ipv4_acl()?
-            };
-            return device.neutral.ipv4_acls().and_then(|m| m.get(name));
-        }
-        if let Some(host) = self.dataplane.snapshot().host(node)
-            && host.interface == iface
-        {
-            return if ingress {
-                host.ingress_ipv4_acl.as_ref()
-            } else {
-                host.egress_ipv4_acl.as_ref()
-            };
-        }
-        None
+        lookup_ipv4_acl(self.dataplane, node, iface, ingress)
     }
 
     fn lookup_ipv6_acl(&self, node: &str, iface: &str, ingress: bool) -> Option<&Ipv6AccessList> {
-        if let Some(device) = self.dataplane.snapshot().device(node) {
-            let iface_cfg = device.neutral.interfaces.get(iface)?;
-            let name = if ingress {
-                iface_cfg.ingress_ipv6_acl()?
-            } else {
-                iface_cfg.egress_ipv6_acl()?
-            };
-            return device.neutral.ipv6_acls().and_then(|m| m.get(name));
-        }
-        if let Some(host) = self.dataplane.snapshot().host(node)
-            && host.interface == iface
-        {
-            return if ingress {
-                host.ingress_ipv6_acl.as_ref()
-            } else {
-                host.egress_ipv6_acl.as_ref()
-            };
-        }
-        None
+        lookup_ipv6_acl(self.dataplane, node, iface, ingress)
     }
+}
+
+pub(crate) fn resolve_start_location(
+    dataplane: &Dataplane,
+    start: &StartLocation,
+) -> Option<(String, String, Option<String>)> {
+    match start {
+        StartLocation::NodeVrf { node, vrf } => {
+            dataplane.vrf_fib(node, vrf)?;
+            Some((node.clone(), vrf.clone(), None))
+        }
+        StartLocation::Interface { node, interface } => {
+            let endpoint = NodeInterface::new(node.clone(), interface.clone());
+            if !dataplane.snapshot().is_interface_enabled(&endpoint) {
+                return None;
+            }
+            let vrf = lookup_interface_vrf(dataplane, node, interface)?;
+            Some((node.clone(), vrf, Some(interface.clone())))
+        }
+    }
+}
+
+pub(crate) fn lookup_interface_vrf(
+    dataplane: &Dataplane,
+    node: &str,
+    interface: &str,
+) -> Option<String> {
+    if let Some(device) = dataplane.snapshot().device(node) {
+        let iface = device.neutral.interfaces.get(interface)?;
+        return Some(iface.vrf().unwrap_or(DEFAULT_VRF).to_string());
+    }
+    if let Some(host) = dataplane.snapshot().host(node)
+        && host.interface == interface
+    {
+        return Some(host.effective_vrf().to_string());
+    }
+    None
+}
+
+pub(crate) fn find_junos_protect_re_iface<'a>(
+    dataplane: &'a Dataplane,
+    node: &str,
+    vrf: &str,
+    ingress_iface: Option<&str>,
+    is_v6: bool,
+) -> Option<&'a str> {
+    let device = dataplane.snapshot().device(node)?;
+    device
+        .neutral
+        .interfaces
+        .values()
+        .find(|iface| {
+            let is_lo0 = iface.name == "lo0" || iface.name.starts_with("lo0.");
+            let same_vrf = iface.vrf().unwrap_or(DEFAULT_VRF) == vrf;
+            let has_acl = if is_v6 {
+                iface.ingress_ipv6_acl().is_some()
+            } else {
+                iface.ingress_ipv4_acl().is_some()
+            };
+            iface.enabled
+                && is_lo0
+                && ingress_iface != Some(iface.name.as_str())
+                && same_vrf
+                && has_acl
+        })
+        .map(|iface| iface.name.as_str())
+}
+
+pub(crate) fn lookup_ipv4_acl<'a>(
+    dataplane: &'a Dataplane,
+    node: &str,
+    iface: &str,
+    ingress: bool,
+) -> Option<&'a IpAccessList> {
+    if let Some(device) = dataplane.snapshot().device(node) {
+        let iface_cfg = device.neutral.interfaces.get(iface)?;
+        let name = if ingress {
+            iface_cfg.ingress_ipv4_acl()?
+        } else {
+            iface_cfg.egress_ipv4_acl()?
+        };
+        return device.neutral.ipv4_acls().and_then(|m| m.get(name));
+    }
+    if let Some(host) = dataplane.snapshot().host(node)
+        && host.interface == iface
+    {
+        return if ingress {
+            host.ingress_ipv4_acl.as_ref()
+        } else {
+            host.egress_ipv4_acl.as_ref()
+        };
+    }
+    None
+}
+
+pub(crate) fn lookup_ipv6_acl<'a>(
+    dataplane: &'a Dataplane,
+    node: &str,
+    iface: &str,
+    ingress: bool,
+) -> Option<&'a Ipv6AccessList> {
+    if let Some(device) = dataplane.snapshot().device(node) {
+        let iface_cfg = device.neutral.interfaces.get(iface)?;
+        let name = if ingress {
+            iface_cfg.ingress_ipv6_acl()?
+        } else {
+            iface_cfg.egress_ipv6_acl()?
+        };
+        return device.neutral.ipv6_acls().and_then(|m| m.get(name));
+    }
+    if let Some(host) = dataplane.snapshot().host(node)
+        && host.interface == iface
+    {
+        return if ingress {
+            host.ingress_ipv6_acl.as_ref()
+        } else {
+            host.egress_ipv6_acl.as_ref()
+        };
+    }
+    None
+}
+
+fn record_zone_decision(
+    node: &str,
+    config: &hier_config_ir::NeutralConfig,
+    flow: Flow,
+    policy_flow: Flow,
+    decision: crate::firewall::ZonePolicyDecision,
+    sessions: Option<&mut FirewallSessionTable>,
+    steps: &mut Vec<TraceHopStep>,
+) -> bool {
+    if decision.action == AclAction::Deny {
+        if policy_flow != flow
+            && config.firewall_sessions().enabled
+            && config.firewall_sessions().match_return_flows
+            && let Some(ret) = sessions.as_deref().and_then(|s| {
+                s.find_return_session(node, flow, &decision.src_zone, &decision.dst_zone)
+            })
+        {
+            steps.push(TraceHopStep::PermittedByZonePolicy {
+                src_zone: decision.src_zone,
+                dst_zone: decision.dst_zone,
+                rule_name: Some(ret.rule_name.clone()),
+                matched_session: true,
+            });
+            return true;
+        }
+        steps.push(TraceHopStep::DeniedByZonePolicy {
+            src_zone: decision.src_zone,
+            dst_zone: decision.dst_zone,
+            rule_name: decision.rule_name,
+        });
+        return false;
+    }
+    if policy_flow != flow
+        && !decision.matched_session
+        && config.firewall_sessions().enabled
+        && let Some(table) = sessions
+    {
+        table.insert_forward_session(
+            node,
+            flow,
+            &decision.src_zone,
+            &decision.dst_zone,
+            decision.rule_name.as_deref().unwrap_or(""),
+        );
+    }
+    steps.push(TraceHopStep::PermittedByZonePolicy {
+        src_zone: decision.src_zone,
+        dst_zone: decision.dst_zone,
+        rule_name: decision.rule_name,
+        matched_session: decision.matched_session,
+    });
+    true
 }
 
 /// Reconstructs the effective post-NAT [`Flow`] that arrived at the final hop of `trace`
