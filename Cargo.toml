@@ -190,43 +190,12 @@ split-debuginfo = "unpacked"
 [profile.dev.package."*"]
 opt-level = 2
 
+# Keep `opt-level = 2` in dev/test only for the 7 CPU-bound verification and SIMD crates;
+# the remaining workspace crates compile at `opt-level = 0` for faster incremental builds.
 [profile.dev.package.hier_config_simd]
 opt-level = 2
 
-[profile.dev.package.hier_config_core]
-opt-level = 2
-
-[profile.dev.package.hier_config_credentials]
-opt-level = 2
-
-[profile.dev.package.hier_config_ir]
-opt-level = 2
-
 [profile.dev.package.hier_config_symbolic]
-opt-level = 2
-
-[profile.dev.package.hier_config_topology]
-opt-level = 2
-
-[profile.dev.package.hier_config_codec_common]
-opt-level = 2
-
-[profile.dev.package.hier_config_codecs_ios]
-opt-level = 2
-
-[profile.dev.package.hier_config_codecs_junos]
-opt-level = 2
-
-[profile.dev.package.hier_config_codecs_firewalls]
-opt-level = 2
-
-[profile.dev.package.hier_config_codecs_campus]
-opt-level = 2
-
-[profile.dev.package.hier_config_codecs]
-opt-level = 2
-
-[profile.dev.package.hier_config_cloud]
 opt-level = 2
 
 [profile.dev.package.hier_config_minesweeper]
@@ -244,30 +213,6 @@ opt-level = 2
 [profile.dev.package.hier_config_dataplane]
 opt-level = 2
 
-[profile.dev.package.hier_config_questions_core]
-opt-level = 2
-
-[profile.dev.package.hier_config_auditors]
-opt-level = 2
-
-[profile.dev.package.hier_config_compliance]
-opt-level = 2
-
-[profile.dev.package.hier_config_questions]
-opt-level = 2
-
-[profile.dev.package.hier_config_viz]
-opt-level = 2
-
-[profile.dev.package.hier_config_server]
-opt-level = 2
-
-[profile.dev.package.hier_config_ui]
-opt-level = 2
-
-[profile.dev.package.hier_config_cli]
-opt-level = 2
-
 # Fast incremental release-like profile for iterative local `maturin develop --profile dev-release`
 # rebuilds without paying fat-LTO single-CGU link latency. Shipped wheels and benchmarks continue
 # to use `[profile.release]`.
@@ -276,6 +221,14 @@ inherits = "release"
 lto = false
 codegen-units = 16
 incremental = true
+
+# Fast release profile for non-wheel CI builds (lint/test) that need release-level runtime speed
+# without paying fat-LTO single-CGU link latency. Shipped wheels and benchmarks continue to use
+# `[profile.release]`.
+[profile.release-fast]
+inherits = "release"
+lto = "thin"
+codegen-units = 16
 
 [profile.release]
 lto = "fat"          # inline across hier_config_core -> hier_config_py and regex
