@@ -363,7 +363,7 @@ def _render_summary_section(suite: BenchmarkSuite) -> str:
 
     return f"""# `hier_config` v4 vs. Batfish - Performance & Memory Benchmarks
 
-This document records the empirical latency, throughput, CPU instruction retirement, and OS kernel memory footprint comparing the **current iteration of `hier_config` v4** against **Batfish (`{bf.batfish_version}` JVM, recorded `{bf.recorded_date}`)** on identical hardware and identical snapshots.
+This document records the empirical latency, throughput, CPU instruction retirement, and OS kernel memory footprint comparing the **current iteration of `hier_config` v4** (refreshed `{datetime.datetime.now(tz=datetime.UTC).date().isoformat()}`) against **Batfish (`{bf.batfish_version}` JVM, recorded `{bf.recorded_date}`)** on identical hardware and identical snapshots.
 
 *Generated procedurally via `uv run --no-sync python scripts/refresh_benchmarks.py` with strict `extra="forbid"` Pydantic schema validation (zero silent defaults).*
 
