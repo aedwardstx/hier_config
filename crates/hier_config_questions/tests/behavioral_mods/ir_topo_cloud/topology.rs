@@ -405,7 +405,7 @@ fn topo_fact_bundle_and_isp_modeling() {
     let mut nbr = BgpNeighbor::new(peer);
     nbr.remote_as = Some(65100);
     bgp.neighbors.insert(peer, nbr);
-    r1.routing.bgp_processes.push(bgp);
+    r1.routing_mut().bgp_processes.push(bgp);
 
     let mut r2 = NeutralConfig::new();
     r2.system.hostname = Some("r2".to_string());

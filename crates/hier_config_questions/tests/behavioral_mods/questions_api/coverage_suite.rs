@@ -834,8 +834,8 @@ interface GigabitEthernet0/1
         IpAddr::V4(Ipv4Addr::new(10, 0, 34, 1)),
         BgpNeighbor::new(IpAddr::V4(Ipv4Addr::new(10, 0, 34, 1))),
     );
-    nc.routing.bgp_processes.push(bgp);
-    nc.routing.static_routes.push(StaticRoute::new(
+    nc.routing_mut().bgp_processes.push(bgp);
+    nc.routing_mut().static_routes.push(StaticRoute::new(
         IpPrefix::V4("0.0.0.0/0".parse().expect("def")),
         StaticRouteNextHop::Ip {
             address: IpAddr::V4(Ipv4Addr::new(10, 0, 34, 1)),

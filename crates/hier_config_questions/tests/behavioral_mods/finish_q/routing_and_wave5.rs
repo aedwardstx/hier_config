@@ -97,7 +97,7 @@ fn b90_finish_routing_sessions_specifiers_audit() {
         .ospf_non_broadcast_interfaces
         .insert("Loopback0".into());
     ospf_a.advanced = Some(Box::new(adv_a));
-    a.routing.ospf_processes.push(ospf_a);
+    a.routing_mut().ospf_processes.push(ospf_a);
 
     let mut ospf_b = OspfProcess::new("1");
     ospf_b.router_id = Some(Ipv4Addr::new(10, 90, 255, 2));
@@ -108,7 +108,7 @@ fn b90_finish_routing_sessions_specifiers_audit() {
     let mut adv_b = OspfAdvancedConfig::default();
     adv_b.ospf_priority.insert("Ethernet3".into(), 0);
     ospf_b.advanced = Some(Box::new(adv_b));
-    b.routing.ospf_processes.push(ospf_b);
+    b.routing_mut().ospf_processes.push(ospf_b);
 
     // BGP sessions covering: local shutdown, remote shutdown, missing remote_as,
     // missing reciprocal neighbor, password presence mismatch, password value mismatch,
@@ -139,7 +139,7 @@ fn b90_finish_routing_sessions_specifiers_audit() {
     let mut na_unreach = BgpNeighbor::new(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 55)));
     na_unreach.remote_as = Some(65399);
     bgp_a.neighbors.insert(na_unreach.peer_ip, na_unreach);
-    a.routing.bgp_processes.push(bgp_a);
+    a.routing_mut().bgp_processes.push(bgp_a);
 
     let mut bgp_b = BgpProcess::new(65302);
     bgp_b.router_id = Some(Ipv4Addr::new(10, 90, 255, 2));
@@ -154,7 +154,7 @@ fn b90_finish_routing_sessions_specifiers_audit() {
     nb_shut.remote_as = Some(65301);
     nb_shut.enabled = Some(false);
     bgp_b.neighbors.insert(nb_shut.peer_ip, nb_shut);
-    b.routing.bgp_processes.push(bgp_b);
+    b.routing_mut().bgp_processes.push(bgp_b);
 
     let mut h_spec = HostEndpoint::new("h_spec", "eth0");
     h_spec
@@ -339,7 +339,7 @@ fn b90_finish_35_device_shared_ecmp_and_lazy_routes() {
         area: 0,
     });
     // Lexicographically smallest prefix `1.0.0.0/24` with 2 ECMP next-hops on leaves -> triggers cmp_tie at local_idx == 0!
-    ext1.routing.static_routes.push(make_static(
+    ext1.routing_mut().static_routes.push(make_static(
         IpPrefix::V4("1.0.0.0/24".parse().expect("first pfx")),
         StaticRouteNextHop::Discard,
         1,
@@ -352,7 +352,7 @@ fn b90_finish_35_device_shared_ecmp_and_lazy_routes() {
     for i in 0..400_u32 {
         let b2 = (i / 256) as u8;
         let b3 = (i % 256) as u8;
-        ext1.routing.static_routes.push(make_static(
+        ext1.routing_mut().static_routes.push(make_static(
             IpPrefix::V4(
                 format!("172.{}.{}.0/24", 30 + b2, b3)
                     .parse()
@@ -365,7 +365,7 @@ fn b90_finish_35_device_shared_ecmp_and_lazy_routes() {
             None,
         ));
     }
-    ext1.routing.ospf_processes.push(ext_ospf);
+    ext1.routing_mut().ospf_processes.push(ext_ospf);
 
     sp1.interfaces.insert(
         "Ethernet99".into(),
@@ -380,7 +380,7 @@ fn b90_finish_35_device_shared_ecmp_and_lazy_routes() {
 
     // Asymmetric prefix: sp1 and sp2 both advertise 198.51.100.0/24 to leaves,
     // but sp1 forwards to ext1 while sp2 discards -> asymmetric ECMP!
-    sp1.routing.static_routes.push(make_static(
+    sp1.routing_mut().static_routes.push(make_static(
         IpPrefix::V4("198.51.100.0/24".parse().expect("asym")),
         StaticRouteNextHop::Ip {
             address: IpAddr::V4(Ipv4Addr::new(10, 200, 1, 2)),
@@ -390,7 +390,7 @@ fn b90_finish_35_device_shared_ecmp_and_lazy_routes() {
         "default",
         None,
     ));
-    sp2.routing.static_routes.push(make_static(
+    sp2.routing_mut().static_routes.push(make_static(
         IpPrefix::V4("198.51.100.0/24".parse().expect("asym2")),
         StaticRouteNextHop::Discard,
         1,
@@ -435,12 +435,12 @@ fn b90_finish_35_device_shared_ecmp_and_lazy_routes() {
             prefix: "10.0.0.0/8".parse().expect("l net"),
             area: 0,
         });
-        leaf.routing.ospf_processes.push(l_ospf);
+        leaf.routing_mut().ospf_processes.push(l_ospf);
 
         // Give l01 3 local shadowed overrides on the shared OSPF prefixes
         if idx == 1 {
             for j in 0..3_u8 {
-                leaf.routing.static_routes.push(make_static(
+                leaf.routing_mut().static_routes.push(make_static(
                     IpPrefix::V4(format!("172.30.{j}.0/24").parse().expect("sh")),
                     StaticRouteNextHop::Discard,
                     1,
@@ -453,8 +453,8 @@ fn b90_finish_35_device_shared_ecmp_and_lazy_routes() {
         snap = snap.with_device(leaf_name, make_dev(leaf));
     }
 
-    sp1.routing.ospf_processes.push(sp1_ospf);
-    sp2.routing.ospf_processes.push(sp2_ospf);
+    sp1.routing_mut().ospf_processes.push(sp1_ospf);
+    sp2.routing_mut().ospf_processes.push(sp2_ospf);
     snap = snap
         .with_device("sp1", make_dev(sp1))
         .with_device("sp2", make_dev(sp2))
@@ -519,7 +519,7 @@ fn b90_finish_factored_v6_bidir_carve_greedy_hitting_and_minesweeper() {
             .with_ipv4_address("10.210.0.1/30".parse().expect("ca v4"))
             .with_ipv6_address("2001:db8:210::1/64".parse().expect("ca v6")),
     );
-    ca.routing.static_routes.push(make_static(
+    ca.routing_mut().static_routes.push(make_static(
         IpPrefix::V4("10.210.99.0/24".parse().expect("ca sr4")),
         StaticRouteNextHop::Ip {
             address: IpAddr::V4(Ipv4Addr::new(10, 210, 0, 2)),
@@ -529,7 +529,7 @@ fn b90_finish_factored_v6_bidir_carve_greedy_hitting_and_minesweeper() {
         "default",
         None,
     ));
-    ca.routing.static_routes.push(make_static(
+    ca.routing_mut().static_routes.push(make_static(
         IpPrefix::V6("2001:db8:2199::/64".parse().expect("ca sr6")),
         StaticRouteNextHop::Ip {
             address: IpAddr::V6("2001:db8:210::2".parse().expect("nh6")),
@@ -615,7 +615,7 @@ fn b90_finish_factored_v6_bidir_carve_greedy_hitting_and_minesweeper() {
             NeutralInterface::new(&src_if)
                 .with_ipv4_address(format!("10.221.{i}.1/30").parse().expect("ws if")),
         );
-        w_src.routing.static_routes.push(make_static(
+        w_src.routing_mut().static_routes.push(make_static(
             IpPrefix::V4("10.220.99.0/24".parse().expect("w pfx")),
             StaticRouteNextHop::Ip {
                 address: IpAddr::V4(Ipv4Addr::new(10, 221, i, 2)),
@@ -647,7 +647,7 @@ fn b90_finish_factored_v6_bidir_carve_greedy_hitting_and_minesweeper() {
                 lines: vec![AclEntry::new(AclAction::Permit)],
             },
         );
-        t.routing.static_routes.push(make_static(
+        t.routing_mut().static_routes.push(make_static(
             IpPrefix::V4("10.220.99.0/24".parse().expect("t pfx")),
             StaticRouteNextHop::Ip {
                 address: IpAddr::V4(Ipv4Addr::new(10, 222, i, 2)),
@@ -753,7 +753,7 @@ fn b90_finish_factored_v6_bidir_carve_greedy_hitting_and_minesweeper() {
         NeutralInterface::new("Ethernet0")
             .with_ipv4_address("10.230.0.1/30".parse().expect("rec e0")),
     );
-    rec_a.routing.static_routes.push(make_static(
+    rec_a.routing_mut().static_routes.push(make_static(
         IpPrefix::V4("10.230.50.0/24".parse().expect("hop1")),
         StaticRouteNextHop::Ip {
             address: IpAddr::V4(Ipv4Addr::new(10, 230, 0, 2)),
@@ -763,7 +763,7 @@ fn b90_finish_factored_v6_bidir_carve_greedy_hitting_and_minesweeper() {
         "default",
         None,
     ));
-    rec_a.routing.static_routes.push(make_static(
+    rec_a.routing_mut().static_routes.push(make_static(
         IpPrefix::V4("10.230.99.1/32".parse().expect("hop2")),
         StaticRouteNextHop::Ip {
             address: IpAddr::V4(Ipv4Addr::new(10, 230, 50, 1)),
@@ -777,7 +777,7 @@ fn b90_finish_factored_v6_bidir_carve_greedy_hitting_and_minesweeper() {
     let mut rec_nbr = BgpNeighbor::new(IpAddr::V4(Ipv4Addr::new(10, 230, 99, 1)));
     rec_nbr.remote_as = Some(65402);
     rec_bgp.neighbors.insert(rec_nbr.peer_ip, rec_nbr);
-    rec_a.routing.bgp_processes.push(rec_bgp);
+    rec_a.routing_mut().bgp_processes.push(rec_bgp);
 
     let mut rec_b = NeutralConfig::new().with_hostname("rec_b");
     rec_b.interfaces.insert(
@@ -818,9 +818,9 @@ fn b90_finish_factored_v6_bidir_carve_greedy_hitting_and_minesweeper() {
                 .with_ipv4_address("10.1.1.1/32".parse().expect("lo")),
         );
         if has_bgp {
-            c.routing.bgp_processes.push(BgpProcess::new(65500));
+            c.routing_mut().bgp_processes.push(BgpProcess::new(65500));
         } else {
-            c.routing.ospf_processes.push(OspfProcess::new("1"));
+            c.routing_mut().ospf_processes.push(OspfProcess::new("1"));
         }
         snap_sym = snap_sym.with_device(name, make_dev(c));
     }
@@ -829,8 +829,12 @@ fn b90_finish_factored_v6_bidir_carve_greedy_hitting_and_minesweeper() {
         "Loopback0".into(),
         NeutralInterface::new("Loopback0").with_ipv4_address("10.1.1.1/32".parse().expect("lo")),
     );
-    snow.routing.bgp_processes.push(BgpProcess::new(65500));
-    snow.routing.ospf_processes.push(OspfProcess::new("1"));
+    snow.routing_mut()
+        .bgp_processes
+        .push(BgpProcess::new(65500));
+    snow.routing_mut()
+        .ospf_processes
+        .push(OspfProcess::new("1"));
     snap_sym = snap_sym.with_device("site5-r1", make_dev(snow));
     let _sym = hier_config_auditors::SiteSymmetryQuestion::new().execute(&snap_sym);
 }
@@ -856,12 +860,12 @@ fn b90_finish_wave5_isis_mgmt_fw_qos_policy_path() {
     let mut isis_a = IsisProcess::new("CORE");
     isis_a.net_address = IsisNetAddress::parse("49.0001.0100.0000.0001.00");
     isis_a.level = IsisLevel::Level1_2;
-    ia.routing.isis_processes.push(isis_a);
+    ia.routing_mut().isis_processes.push(isis_a);
 
     let mut isis_b = IsisProcess::new("CORE");
     isis_b.net_address = IsisNetAddress::parse("49.0001.0100.0000.0002.00");
     isis_b.level = IsisLevel::Level1_2;
-    ib.routing.isis_processes.push(isis_b);
+    ib.routing_mut().isis_processes.push(isis_b);
 
     // Link 0: local passive, remote no IS-IS -> Passive
     let mut ia0 =
@@ -990,8 +994,12 @@ fn b90_finish_wave5_isis_mgmt_fw_qos_policy_path() {
     // Missing NET address pair (ic <-> id) -> isis.rs L210-L213
     let mut ic = NeutralConfig::new().with_hostname("ic");
     let mut id = NeutralConfig::new().with_hostname("id");
-    ic.routing.isis_processes.push(IsisProcess::new("NONET"));
-    id.routing.isis_processes.push(IsisProcess::new("NONET"));
+    ic.routing_mut()
+        .isis_processes
+        .push(IsisProcess::new("NONET"));
+    id.routing_mut()
+        .isis_processes
+        .push(IsisProcess::new("NONET"));
     let mut ic0 =
         NeutralInterface::new("Ethernet0").with_ipv4_address("10.241.0.1/30".parse().expect("ic0"));
     ic0.protocols_mut().isis = Some(IsisInterfaceConfig {
@@ -1060,7 +1068,7 @@ fn b90_finish_wave5_isis_mgmt_fw_qos_policy_path() {
         NeutralInterface::new("Ethernet0")
             .with_ipv4_address("10.245.1.1/30".parse().expect("cli e0")),
     );
-    cli.routing.static_routes.push(make_static(
+    cli.routing_mut().static_routes.push(make_static(
         IpPrefix::V4("10.245.0.0/16".parse().expect("cli r")),
         StaticRouteNextHop::Ip {
             address: IpAddr::V4(Ipv4Addr::new(10, 245, 1, 2)),
@@ -1123,7 +1131,7 @@ fn b90_finish_wave5_isis_mgmt_fw_qos_policy_path() {
             .with_ipv4_address("10.245.99.1/32".parse().expect("srv lo")),
     );
     // Intentionally NO route back to cli so return fails for firewall.rs L149-L153!
-    fw.routing.static_routes.push(make_static(
+    fw.routing_mut().static_routes.push(make_static(
         IpPrefix::V4("10.245.99.0/24".parse().expect("fw r")),
         StaticRouteNextHop::Ip {
             address: IpAddr::V4(Ipv4Addr::new(10, 245, 2, 2)),

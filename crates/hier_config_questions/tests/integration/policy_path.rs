@@ -44,7 +44,7 @@ fn multihop_zone_firewall_and_nat_boundary_tracks_pre_and_post_nat_tuples() {
     add_v4(&mut fw_edge, "eth1", "10.10.0.1/24");
     add_zone(&mut fw_edge, "untrust", &["eth0"]);
     add_zone(&mut fw_edge, "dmz", &["eth1"]);
-    fw_edge.routing.static_routes.push(static_route_v4(
+    fw_edge.routing_mut().static_routes.push(static_route_v4(
         v4(198, 51, 100, 0, 24),
         Ipv4Addr::new(10, 10, 0, 2),
     ));
@@ -88,7 +88,7 @@ fn multihop_zone_firewall_and_nat_boundary_tracks_pre_and_post_nat_tuples() {
     add_v4(&mut fw_app, "eth1", "198.51.100.1/24");
     add_zone(&mut fw_app, "dmz", &["eth0"]);
     add_zone(&mut fw_app, "app", &["eth1"]);
-    fw_app.routing.static_routes.push(static_route_v4(
+    fw_app.routing_mut().static_routes.push(static_route_v4(
         v4(10, 99, 0, 0, 24),
         Ipv4Addr::new(10, 10, 0, 1),
     ));
@@ -193,7 +193,7 @@ fn build_ecmp_diamond(edge_is_firewall: bool, asymmetric_return: bool) -> Networ
             ("eth2", "10.2.0.1/24"),
         ],
     );
-    r_edge.routing.static_routes.extend([
+    r_edge.routing_mut().static_routes.extend([
         static_route_v4(v4(198, 51, 100, 0, 24), Ipv4Addr::new(10, 1, 0, 2)),
         static_route_v4(v4(198, 51, 100, 0, 24), Ipv4Addr::new(10, 2, 0, 2)),
     ]);
@@ -215,7 +215,7 @@ fn build_ecmp_diamond(edge_is_firewall: bool, asymmetric_return: bool) -> Networ
         add_v4(&mut fw, "eth1", &format!("10.{right}.0.1/24"));
         add_zone(&mut fw, "trust", &["eth0"]);
         add_zone(&mut fw, "untrust", &["eth1"]);
-        fw.routing.static_routes.extend([
+        fw.routing_mut().static_routes.extend([
             static_route_v4(v4(198, 51, 100, 0, 24), Ipv4Addr::new(10, right, 0, 2)),
             static_route_v4(v4(192, 0, 2, 0, 24), Ipv4Addr::new(10, left, 0, 1)),
         ]);
@@ -243,18 +243,18 @@ fn build_ecmp_diamond(edge_is_firewall: bool, asymmetric_return: bool) -> Networ
         ],
     );
     if asymmetric_return {
-        r_core.routing.static_routes.push(static_route_v4(
+        r_core.routing_mut().static_routes.push(static_route_v4(
             v4(192, 0, 2, 0, 24),
             Ipv4Addr::new(10, 12, 0, 1),
         ));
     } else {
-        r_edge.routing.static_routes.retain(|r| {
+        r_edge.routing_mut().static_routes.retain(|r| {
             r.next_hop
                 != StaticRouteNextHop::Ip {
                     address: IpAddr::V4(Ipv4Addr::new(10, 2, 0, 2)),
                 }
         });
-        r_core.routing.static_routes.push(static_route_v4(
+        r_core.routing_mut().static_routes.push(static_route_v4(
             v4(192, 0, 2, 0, 24),
             Ipv4Addr::new(10, 11, 0, 1),
         ));

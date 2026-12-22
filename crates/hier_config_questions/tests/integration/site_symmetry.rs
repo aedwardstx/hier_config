@@ -84,7 +84,7 @@ fn build_standard_branch_router(site_idx: u8, asn: u32) -> NeutralDeviceConfig {
         prefix: v4_str(&format!("10.{site_idx}.0.0/16")),
         area: 0,
     });
-    model.routing.ospf_processes.push(ospf);
+    model.routing_mut().ospf_processes.push(ospf);
 
     let mut bgp = BgpProcess::new(asn);
     bgp.router_id = Some(Ipv4Addr::new(10, 255, site_idx, 1));
@@ -98,10 +98,10 @@ fn build_standard_branch_router(site_idx: u8, asn: u32) -> NeutralDeviceConfig {
     let nbr = add_bgp_peer(&mut bgp, &peer_ip, 65000);
     nbr.import_policy = Some("RM-HUB-IN".to_string());
     nbr.export_policy = Some("RM-HUB-OUT".to_string());
-    model.routing.bgp_processes.push(bgp);
+    model.routing_mut().bgp_processes.push(bgp);
 
     model
-        .routing
+        .routing_mut()
         .static_routes
         .push(static_route_ip(DEFAULT_VRF, "0.0.0.0/0", &peer_ip));
 
@@ -238,7 +238,7 @@ fn drifted_snowflake_site_flagged_with_exact_delta_and_nearest_cohort() {
     let mut drifted = build_standard_branch_router(6, 65106);
     drifted.neutral.vrfs.remove("GUEST");
     add_ipv4_acl(&mut drifted.neutral, "TEMP-BYPASS", Vec::new());
-    if let Some(bgp) = drifted.neutral.routing.bgp_processes.first_mut()
+    if let Some(bgp) = drifted.neutral.routing_mut().bgp_processes.first_mut()
         && let Some(pg) = bgp.peer_groups.get_mut("HUB-WAN")
     {
         pg.export_policy = Some("RM-CUSTOM-OUT".to_string());
@@ -300,7 +300,7 @@ fn explicit_site_map_vs_automatic_prefix_and_deterministic_answer_table() {
     let mut chi_rtr = build_standard_branch_router(4, 65204);
     chi_rtr
         .neutral
-        .routing
+        .routing_mut()
         .static_routes
         .push(static_route_discard("CORP", "10.99.0.0/16"));
     snapshot = snapshot

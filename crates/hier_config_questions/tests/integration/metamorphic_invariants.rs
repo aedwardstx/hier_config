@@ -342,7 +342,7 @@ fn metamorphic_negated_zone_policy_symbolic_witnesses_replay_identically() {
             .with_application("HTTPS")
             .with_negate_services(true),
     ));
-    fw1.routing.static_routes.extend([
+    fw1.routing_mut().static_routes.extend([
         static_route_ip(DEFAULT_VRF, "192.0.2.0/24", "10.0.12.2"),
         static_route_ip(DEFAULT_VRF, "198.51.100.0/24", "10.0.12.2"),
     ]);
@@ -457,7 +457,7 @@ fn metamorphic_dual_stack_ipv6_and_nat66_symbolic_witnesses_replay_identically()
     eth1.security_mut().egress_ipv6_acl = Some("POST_NAT66_OUT".to_string());
     gw.interfaces.insert("eth1".into(), eth1);
 
-    gw.routing.static_routes.extend([
+    gw.routing_mut().static_routes.extend([
         static_route_ip(DEFAULT_VRF, "198.51.100.0/24", "10.0.12.2"),
         static_route_ip(DEFAULT_VRF, "2001:db8:200::/64", "2001:db8:12::2"),
     ]);

@@ -1319,7 +1319,7 @@ mod tests {
             rule.dst_ports.push(PortRange::single(443));
             rule.stateful = true;
             sec.zone_policies.push(Arc::new(rule));
-            cfg.security = Some(Box::new(sec));
+            cfg.security = Some(Arc::new(sec));
 
             let mut dev = NeutralDeviceConfig::new(cfg, ResidualConfig::default());
             if let Some(group) = ha_group {
@@ -1346,7 +1346,7 @@ mod tests {
                     NeutralInterface::new(if2)
                         .with_ipv4_address(ip2.parse::<Ipv4Prefix>().expect("v4")),
                 );
-                cfg.routing.static_routes.push(StaticRoute {
+                cfg.routing_mut().static_routes.push(StaticRoute {
                     vrf: "default".to_string(),
                     prefix: route_pfx.parse::<IpPrefix>().expect("pfx"),
                     next_hop: StaticRouteNextHop::Ip {

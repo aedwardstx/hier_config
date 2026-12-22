@@ -38,7 +38,7 @@ fn b91_audit_and_batch_planner_comprehensive() {
     let mut c1_sw = NeutralInterface::new("Ethernet3");
     c1_sw.l2_mut().mode = Some(SwitchportMode::Access);
     c1.interfaces.insert("Ethernet3".into(), c1_sw);
-    c1.routing.static_routes.push(make_static(
+    c1.routing_mut().static_routes.push(make_static(
         IpPrefix::V4("10.10.2.0/24".parse().expect("r v4")),
         StaticRouteNextHop::Ip {
             address: IpAddr::V4(Ipv4Addr::new(10, 10, 12, 2)),
@@ -48,7 +48,7 @@ fn b91_audit_and_batch_planner_comprehensive() {
         "default",
         None,
     ));
-    c1.routing.static_routes.push(make_static(
+    c1.routing_mut().static_routes.push(make_static(
         IpPrefix::V6("2001:db8:2::/64".parse().expect("r v6")),
         StaticRouteNextHop::Ip {
             address: IpAddr::V6("2001:db8:12::2".parse().expect("nh v6")),
@@ -72,7 +72,7 @@ fn b91_audit_and_batch_planner_comprehensive() {
             .with_ipv4_address("10.10.2.1/24".parse().expect("c2 e1 v4"))
             .with_ipv6_address("2001:db8:2::1/64".parse().expect("c2 e1 v6")),
     );
-    c2.routing.static_routes.push(make_static(
+    c2.routing_mut().static_routes.push(make_static(
         IpPrefix::V4("10.10.1.0/24".parse().expect("c2 r v4")),
         StaticRouteNextHop::Ip {
             address: IpAddr::V4(Ipv4Addr::new(10, 10, 12, 1)),
@@ -82,7 +82,7 @@ fn b91_audit_and_batch_planner_comprehensive() {
         "default",
         None,
     ));
-    c2.routing.static_routes.push(make_static(
+    c2.routing_mut().static_routes.push(make_static(
         IpPrefix::V6("2001:db8:1::/64".parse().expect("c2 r v6")),
         StaticRouteNextHop::Ip {
             address: IpAddr::V6("2001:db8:12::1".parse().expect("c2 nh v6")),
@@ -281,7 +281,7 @@ fn b91_audit_and_batch_planner_comprehensive() {
         NeutralInterface::new("Loopback0").with_ipv4_address("10.1.0.1/32".parse().expect("lo")),
     );
     // ECMP to 10.2.0.0/24 via fw (10.1.12.2) and bypass r3 (10.1.13.2)
-    r1.routing.static_routes.push(make_static(
+    r1.routing_mut().static_routes.push(make_static(
         IpPrefix::V4("10.2.0.0/24".parse().expect("dst")),
         StaticRouteNextHop::Ip {
             address: IpAddr::V4(Ipv4Addr::new(10, 1, 12, 2)),
@@ -291,7 +291,7 @@ fn b91_audit_and_batch_planner_comprehensive() {
         "default",
         None,
     ));
-    r1.routing.static_routes.push(make_static(
+    r1.routing_mut().static_routes.push(make_static(
         IpPrefix::V4("10.2.0.0/24".parse().expect("dst")),
         StaticRouteNextHop::Ip {
             address: IpAddr::V4(Ipv4Addr::new(10, 1, 13, 2)),
@@ -302,7 +302,7 @@ fn b91_audit_and_batch_planner_comprehensive() {
         None,
     ));
     // Single path to 10.2.99.0/24 strictly through fw
-    r1.routing.static_routes.push(make_static(
+    r1.routing_mut().static_routes.push(make_static(
         IpPrefix::V4("10.2.99.0/24".parse().expect("dst99")),
         StaticRouteNextHop::Ip {
             address: IpAddr::V4(Ipv4Addr::new(10, 1, 12, 2)),
@@ -317,18 +317,18 @@ fn b91_audit_and_batch_planner_comprehensive() {
     let mut nbr1 = BgpNeighbor::new(IpAddr::V4(Ipv4Addr::new(10, 1, 12, 2)));
     nbr1.remote_as = Some(65002);
     bgp1.neighbors.insert(nbr1.peer_ip, nbr1);
-    r1.routing.bgp_processes.push(bgp1);
+    r1.routing_mut().bgp_processes.push(bgp1);
     let mut ospf1 = OspfProcess::new("1");
     ospf1.router_id = Some(Ipv4Addr::new(10, 1, 0, 1));
     ospf1.networks.push(OspfNetwork {
         prefix: "10.1.12.0/30".parse().expect("on"),
         area: 0,
     });
-    r1.routing.ospf_processes.push(ospf1);
+    r1.routing_mut().ospf_processes.push(ospf1);
     let mut isis1 = IsisProcess::new("CORE");
     isis1.net_address = IsisNetAddress::parse("49.0001.0100.0000.0001.00");
     isis1.level = IsisLevel::Level2;
-    r1.routing.isis_processes.push(isis1);
+    r1.routing_mut().isis_processes.push(isis1);
     r1.interfaces
         .get_mut("Ethernet0")
         .expect("e0")
@@ -387,7 +387,7 @@ fn b91_audit_and_batch_planner_comprehensive() {
     zp.dst_ports.push(PortRange::single(443));
     zp.stateful = true;
     fw.security_mut().zone_policies.push(zp.into());
-    fw.routing.static_routes.push(make_static(
+    fw.routing_mut().static_routes.push(make_static(
         IpPrefix::V4("10.2.0.0/16".parse().expect("fw dst")),
         StaticRouteNextHop::Ip {
             address: IpAddr::V4(Ipv4Addr::new(10, 1, 24, 2)),
@@ -397,7 +397,7 @@ fn b91_audit_and_batch_planner_comprehensive() {
         "default",
         None,
     ));
-    fw.routing.static_routes.push(make_static(
+    fw.routing_mut().static_routes.push(make_static(
         IpPrefix::V4("10.1.0.0/24".parse().expect("fw ret")),
         StaticRouteNextHop::Ip {
             address: IpAddr::V4(Ipv4Addr::new(10, 1, 12, 1)),
@@ -411,18 +411,18 @@ fn b91_audit_and_batch_planner_comprehensive() {
     let mut nbr_fw = BgpNeighbor::new(IpAddr::V4(Ipv4Addr::new(10, 1, 12, 1)));
     nbr_fw.remote_as = Some(65001);
     bgp_fw.neighbors.insert(nbr_fw.peer_ip, nbr_fw);
-    fw.routing.bgp_processes.push(bgp_fw);
+    fw.routing_mut().bgp_processes.push(bgp_fw);
     let mut ospf_fw = OspfProcess::new("1");
     ospf_fw.router_id = Some(Ipv4Addr::new(10, 1, 0, 2));
     ospf_fw.networks.push(OspfNetwork {
         prefix: "10.1.12.0/30".parse().expect("on"),
         area: 0,
     });
-    fw.routing.ospf_processes.push(ospf_fw);
+    fw.routing_mut().ospf_processes.push(ospf_fw);
     let mut isis_fw = IsisProcess::new("CORE");
     isis_fw.net_address = IsisNetAddress::parse("49.0001.0100.0000.0002.00");
     isis_fw.level = IsisLevel::Level2;
-    fw.routing.isis_processes.push(isis_fw);
+    fw.routing_mut().isis_processes.push(isis_fw);
     fw.interfaces
         .get_mut("Ethernet0")
         .expect("fw0")
@@ -442,7 +442,7 @@ fn b91_audit_and_batch_planner_comprehensive() {
         "Ethernet1".into(),
         NeutralInterface::new("Ethernet1").with_ipv4_address("10.1.34.1/30".parse().expect("r31")),
     );
-    r3.routing.static_routes.push(make_static(
+    r3.routing_mut().static_routes.push(make_static(
         IpPrefix::V4("10.2.0.0/24".parse().expect("r3 dst")),
         StaticRouteNextHop::Ip {
             address: IpAddr::V4(Ipv4Addr::new(10, 1, 34, 2)),
@@ -471,7 +471,7 @@ fn b91_audit_and_batch_planner_comprehensive() {
         NeutralInterface::new("Loopback99")
             .with_ipv4_address("10.2.99.1/24".parse().expect("r2lo99")),
     );
-    r2.routing.static_routes.push(make_static(
+    r2.routing_mut().static_routes.push(make_static(
         IpPrefix::V4("10.1.0.0/16".parse().expect("r2 ret")),
         StaticRouteNextHop::Ip {
             address: IpAddr::V4(Ipv4Addr::new(10, 1, 24, 1)),
@@ -764,7 +764,7 @@ fn b91_audit_and_batch_planner_comprehensive() {
 
     // Exercise evaluate_differential (NoConnectivityRegression detects dropped route!)
     let mut r1_broken = r1;
-    r1_broken.routing.static_routes.clear();
+    r1_broken.routing_mut().static_routes.clear();
     let snap_broken = NetworkSnapshot::new()
         .with_device("r1", make_dev(r1_broken))
         .with_device("fw", snap_rich.device("fw").expect("fw").clone())
@@ -1000,7 +1000,7 @@ fn b91_analysis_questions_overlays_filters_and_prefix_tracer() {
         let pfx: Ipv4Prefix = format!("172.{}.{}.0/24", 16 + (i / 256), i % 256)
             .parse()
             .expect("pfx");
-        r_col.routing.static_routes.push(make_static(
+        r_col.routing_mut().static_routes.push(make_static(
             IpPrefix::V4(pfx),
             StaticRouteNextHop::InterfaceAndIp {
                 interface: "Ethernet0".into(),
@@ -1066,7 +1066,7 @@ fn b91_questions_answer_and_citations_coverage() {
             .with_ipv4_address("10.70.12.1/30".parse().expect("d1 e0"))
             .with_ipv6_address("2001:db8:70::1/64".parse().expect("d1 e0 v6")),
     );
-    d1_ref.routing.static_routes.push(make_static(
+    d1_ref.routing_mut().static_routes.push(make_static(
         IpPrefix::V4("10.70.100.0/24".parse().expect("p100")),
         StaticRouteNextHop::Ip {
             address: IpAddr::V4(Ipv4Addr::new(10, 70, 12, 2)),
@@ -1076,7 +1076,7 @@ fn b91_questions_answer_and_citations_coverage() {
         "default",
         None,
     ));
-    d1_ref.routing.static_routes.push(make_static(
+    d1_ref.routing_mut().static_routes.push(make_static(
         IpPrefix::V6("2001:db8:100::/64".parse().expect("p100v6")),
         StaticRouteNextHop::Ip {
             address: IpAddr::V6("2001:db8:70::2".parse().expect("nh6")),
@@ -1087,8 +1087,8 @@ fn b91_questions_answer_and_citations_coverage() {
         None,
     ));
     let mut d1_cand = d1_ref.clone();
-    d1_cand.routing.static_routes.clear();
-    d1_cand.routing.static_routes.push(make_static(
+    d1_cand.routing_mut().static_routes.clear();
+    d1_cand.routing_mut().static_routes.push(make_static(
         IpPrefix::V4("10.70.200.0/24".parse().expect("p200")),
         StaticRouteNextHop::Ip {
             address: IpAddr::V4(Ipv4Addr::new(10, 70, 12, 2)),
@@ -1098,7 +1098,7 @@ fn b91_questions_answer_and_citations_coverage() {
         "default",
         None,
     ));
-    d1_cand.routing.static_routes.push(make_static(
+    d1_cand.routing_mut().static_routes.push(make_static(
         IpPrefix::V6("2001:db8:200::/64".parse().expect("p200v6")),
         StaticRouteNextHop::Ip {
             address: IpAddr::V6("2001:db8:70::2".parse().expect("nh6")),
@@ -1135,7 +1135,7 @@ fn b91_questions_answer_and_citations_coverage() {
             .with_vrf("VRF_X")
             .with_ipv4_address("10.70.9.1/32".parse().expect("lo9")),
     );
-    d2.routing.static_routes.push(make_static(
+    d2.routing_mut().static_routes.push(make_static(
         IpPrefix::V4("10.71.1.0/24".parse().expect("s1")),
         StaticRouteNextHop::Interface {
             interface: "Ethernet0".into(),
@@ -1145,7 +1145,7 @@ fn b91_questions_answer_and_citations_coverage() {
         "default",
         None,
     ));
-    d2.routing.static_routes.push(make_static(
+    d2.routing_mut().static_routes.push(make_static(
         IpPrefix::V4("10.71.2.0/24".parse().expect("s2")),
         StaticRouteNextHop::InterfaceAndIp {
             interface: "Ethernet0".into(),
@@ -1156,7 +1156,7 @@ fn b91_questions_answer_and_citations_coverage() {
         "default",
         None,
     ));
-    d2.routing.static_routes.push(make_static(
+    d2.routing_mut().static_routes.push(make_static(
         IpPrefix::V4("10.71.3.0/24".parse().expect("s3")),
         StaticRouteNextHop::Discard,
         1,
@@ -1164,7 +1164,7 @@ fn b91_questions_answer_and_citations_coverage() {
         "default",
         None,
     ));
-    d2.routing.static_routes.push(make_static(
+    d2.routing_mut().static_routes.push(make_static(
         IpPrefix::V4("10.71.4.0/24".parse().expect("s4")),
         StaticRouteNextHop::NextVrf {
             vrf: "VRF_X".into(),
@@ -1581,7 +1581,7 @@ fn b92_wave2_deep_coverage() {
             .with_ipv4_address("10.91.12.1/30".parse().expect("f1 e0"))
             .with_ipv6_address("2001:db8:91::1/64".parse().expect("f1 e0 v6")),
     );
-    f1.routing.static_routes.push(make_static(
+    f1.routing_mut().static_routes.push(make_static(
         IpPrefix::V4("10.91.2.0/24".parse().expect("f1 r4")),
         StaticRouteNextHop::Ip {
             address: IpAddr::V4(Ipv4Addr::new(10, 91, 12, 2)),
@@ -1591,7 +1591,7 @@ fn b92_wave2_deep_coverage() {
         "default",
         None,
     ));
-    f1.routing.static_routes.push(make_static(
+    f1.routing_mut().static_routes.push(make_static(
         IpPrefix::V6("2001:db8:92::/64".parse().expect("f1 r6")),
         StaticRouteNextHop::Ip {
             address: IpAddr::V6("2001:db8:91::2".parse().expect("f1 nh6")),
@@ -1799,12 +1799,12 @@ fn b92_wave2_deep_coverage() {
             prefix: "10.93.0.0/16".parse().expect("on"),
             area: 0,
         });
-        c.routing.ospf_processes.push(ospf);
+        c.routing_mut().ospf_processes.push(ospf);
 
         let mut isis = IsisProcess::new("CORE");
         isis.net_address = IsisNetAddress::parse(&format!("49.0001.0100.0000.000{id}.00"));
         isis.level = IsisLevel::Level2;
-        c.routing.isis_processes.push(isis);
+        c.routing_mut().isis_processes.push(isis);
 
         c.overlays_mut().mpls = Some(Box::new(MplsConfig {
             ldp: Some(LdpConfig {
@@ -1842,7 +1842,7 @@ fn b92_wave2_deep_coverage() {
         let mut nbr = BgpNeighbor::new(IpAddr::V4(Ipv4Addr::new(10, 93, 12, peer_id)));
         nbr.remote_as = Some(65093);
         bgp.neighbors.insert(nbr.peer_ip, nbr);
-        c.routing.bgp_processes.push(bgp);
+        c.routing_mut().bgp_processes.push(bgp);
         c
     };
     add_l1_bidirectional(&mut l1_ov, "ov1", "Ethernet0", "ov2", "Ethernet0");

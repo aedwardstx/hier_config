@@ -881,7 +881,7 @@ fn reachability_and_differential_questions_dispatch_multi_start_and_dst_prefix_t
         .push(Ipv4Prefix::new(Ipv4Addr::new(10, 12, 0, 1), 30).expect("v4"));
     r1.interfaces.insert(r1_g0.name.clone(), r1_g0);
     r1.interfaces.insert(r1_g1.name.clone(), r1_g1);
-    r1.routing.static_routes.push(StaticRoute {
+    r1.routing_mut().static_routes.push(StaticRoute {
         vrf: DEFAULT_VRF.to_string(),
         prefix: IpPrefix::V4(Ipv4Prefix::new(Ipv4Addr::new(10, 2, 0, 0), 24).expect("v4")),
         next_hop: StaticRouteNextHop::InterfaceAndIp {

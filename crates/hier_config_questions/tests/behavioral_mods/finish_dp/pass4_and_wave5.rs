@@ -75,7 +75,7 @@ fn finish_dp_pass4_ospf_cost_fallback_lag_and_standalone() {
     adv1.ospf_cost_fallback
         .insert("eth4".into(), (800, Some(1000)));
     o1.advanced = Some(Box::new(adv1));
-    r1.routing.ospf_processes.push(o1);
+    r1.routing_mut().ospf_processes.push(o1);
 
     let mut o2 = OspfProcess::new("1");
     o2.router_id = Some(Ipv4Addr::new(2, 2, 2, 2));
@@ -87,7 +87,7 @@ fn finish_dp_pass4_ospf_cost_fallback_lag_and_standalone() {
         prefix: v4p("10.255.0.2/32"),
         area: 0,
     });
-    r2.routing.ospf_processes.push(o2);
+    r2.routing_mut().ospf_processes.push(o2);
 
     let mut l1 = Layer1Topology::new();
     for ifn in ["Port-Channel1", "Port-Channel2", "eth4"] {
@@ -144,20 +144,20 @@ fn finish_dp_pass4_mcast_rpf_mbgp_policy_recursive_bidir_active_src_and_spt_infi
 
     // Recursive static route on r2 for 10.1.0.0/24 -> 10.90.0.2 -> InterfaceAndIp eth0 10.0.12.1
     // (hits `resolve_nh_recursive` in multicast/rpf.rs L540-587!)
-    r2.routing.static_routes.push(StaticRoute::new(
+    r2.routing_mut().static_routes.push(StaticRoute::new(
         ipp("10.90.0.0/24"),
         StaticRouteNextHop::InterfaceAndIp {
             interface: "eth0".into(),
             address: "10.0.12.1".parse().expect("ip"),
         },
     ));
-    r2.routing.static_routes.push(StaticRoute::new(
+    r2.routing_mut().static_routes.push(StaticRoute::new(
         ipp("10.1.0.0/24"),
         StaticRouteNextHop::Ip {
             address: "10.90.0.2".parse().expect("ip"),
         },
     ));
-    r1.routing.static_routes.push(StaticRoute::new(
+    r1.routing_mut().static_routes.push(StaticRoute::new(
         ipp("10.255.0.2/32"),
         StaticRouteNextHop::Ip {
             address: "10.0.12.2".parse().expect("ip"),
@@ -183,14 +183,14 @@ fn finish_dp_pass4_mcast_rpf_mbgp_policy_recursive_bidir_active_src_and_spt_infi
     let mut n1 = BgpNeighbor::new(IpAddr::V4(Ipv4Addr::new(10, 0, 12, 2)));
     n1.remote_as = Some(65002);
     b1.neighbors.insert(n1.peer_ip, n1);
-    r1.routing.bgp_processes.push(b1);
+    r1.routing_mut().bgp_processes.push(b1);
 
     let mut b2 = BgpProcess::new(65002);
     b2.router_id = Some(Ipv4Addr::new(10, 0, 12, 2));
     let mut n2 = BgpNeighbor::new(IpAddr::V4(Ipv4Addr::new(10, 0, 12, 1)));
     n2.remote_as = Some(65001);
     b2.neighbors.insert(n2.peer_ip, n2);
-    r2.routing.bgp_processes.push(b2);
+    r2.routing_mut().bgp_processes.push(b2);
 
     r1.multicast_mut()
         .mbgp
@@ -369,23 +369,23 @@ fn finish_dp_pass4_fib_shared_cache_relativize_all_actions() {
         make_iface("eth1", Some("10.0.2.1/24"), None, None),
     );
     // ECMP forward, Discard, and NextVrf
-    cfg.routing.static_routes.push(StaticRoute::new(
+    cfg.routing_mut().static_routes.push(StaticRoute::new(
         ipp("192.168.1.0/24"),
         StaticRouteNextHop::Ip {
             address: "10.0.1.2".parse().expect("ip"),
         },
     ));
-    cfg.routing.static_routes.push(StaticRoute::new(
+    cfg.routing_mut().static_routes.push(StaticRoute::new(
         ipp("192.168.1.0/24"),
         StaticRouteNextHop::Ip {
             address: "10.0.2.2".parse().expect("ip"),
         },
     ));
-    cfg.routing.static_routes.push(StaticRoute::new(
+    cfg.routing_mut().static_routes.push(StaticRoute::new(
         ipp("192.168.2.0/24"),
         StaticRouteNextHop::Discard,
     ));
-    cfg.routing.static_routes.push(StaticRoute::new(
+    cfg.routing_mut().static_routes.push(StaticRoute::new(
         ipp("192.168.3.0/24"),
         StaticRouteNextHop::NextVrf { vrf: "V2".into() },
     ));
@@ -828,11 +828,11 @@ fn finish_dp_wave5_clos_pod_relative_fib_bdd_and_lazy_forks() {
         for r in 1u8..=4 {
             let pfx = format!("198.51.{r}.0/24");
             bgp.networks.push(ipp(&pfx));
-            sc.routing
+            sc.routing_mut()
                 .static_routes
                 .push(StaticRoute::new(ipp(&pfx), StaticRouteNextHop::Discard));
         }
-        sc.routing.bgp_processes.push(bgp);
+        sc.routing_mut().bgp_processes.push(bgp);
         snap = snap.with_device(&s_name, NeutralDeviceConfig::from_model(sc));
     }
 
@@ -887,13 +887,13 @@ fn finish_dp_wave5_clos_pod_relative_fib_bdd_and_lazy_forks() {
             ),
         );
         // Shared IPv6 static routes via Eth1/Eth2 so IPv6 RelativeVrfFib & BDD partitions are populated
-        lc.routing.static_routes.push(StaticRoute::new(
+        lc.routing_mut().static_routes.push(StaticRoute::new(
             ipp("2001:db8:99::/48"),
             StaticRouteNextHop::Ip {
                 address: format!("2001:db8:1:{l}::1").parse().expect("v6"),
             },
         ));
-        lc.routing.static_routes.push(make_vrf_static(
+        lc.routing_mut().static_routes.push(make_vrf_static(
             "192.0.2.0/24",
             StaticRouteNextHop::Discard,
             "VRF_A",
@@ -908,7 +908,7 @@ fn finish_dp_wave5_clos_pod_relative_fib_bdd_and_lazy_forks() {
             nbr.remote_as = Some(65000);
             bgp.neighbors.insert(IpAddr::V4(peer_ip), nbr);
         }
-        lc.routing.bgp_processes.push(bgp);
+        lc.routing_mut().bgp_processes.push(bgp);
         snap = snap.with_device(&l_name, NeutralDeviceConfig::from_model(lc));
     }
     snap = snap.with_layer1(l1);

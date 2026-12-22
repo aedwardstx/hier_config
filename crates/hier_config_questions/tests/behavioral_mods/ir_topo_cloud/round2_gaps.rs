@@ -211,7 +211,7 @@ fn round2_ir_routing_exprs_extcomm_merge_overrides_multicast_and_acl() {
     nbr.send_extended_community = true;
     nbr.default_originate = true;
     bgp.neighbors.insert(peer, nbr);
-    cfg.routing.bgp_processes.push(bgp);
+    cfg.routing_mut().bgp_processes.push(bgp);
 
     let opts = MergeOptions::default()
         .with_bool_override("interfaces.Eth1.l3.ipv4_forwarding_enabled", false)
@@ -407,8 +407,8 @@ fn round2_topology_subif_unnumbered_fhrp_tracks_and_cloud_multi_account() {
             enabled: Some(true),
         },
     );
-    r1.routing.bgp_processes.push(bgp1);
-    r1.routing.ospf_processes.push(OspfProcess::new("1"));
+    r1.routing_mut().bgp_processes.push(bgp1);
+    r1.routing_mut().ospf_processes.push(OspfProcess::new("1"));
 
     let mut r2 = NeutralConfig::new();
     r2.system.hostname = Some("r2".to_string());
@@ -452,7 +452,7 @@ fn round2_topology_subif_unnumbered_fhrp_tracks_and_cloud_multi_account() {
             enabled: Some(true),
         },
     );
-    r2.routing.bgp_processes.push(bgp2);
+    r2.routing_mut().bgp_processes.push(bgp2);
 
     // Attach residual tree with comments + FHRP track line & vendor_ext FHRP track stanza
     let driver = Driver {

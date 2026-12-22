@@ -290,7 +290,7 @@ mod tests {
             .push("198.51.100.5/30".parse().unwrap());
         r1.interfaces.insert(gi2.name.clone(), gi2);
 
-        r1.routing.track_objects.insert(
+        r1.routing_mut().track_objects.insert(
             10,
             TrackObject::new(
                 10,
@@ -300,7 +300,7 @@ mod tests {
                 },
             ),
         );
-        r1.routing.track_objects.insert(
+        r1.routing_mut().track_objects.insert(
             20,
             TrackObject::new(
                 20,

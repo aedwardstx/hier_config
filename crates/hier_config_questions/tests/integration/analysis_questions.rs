@@ -37,7 +37,7 @@ use crate::common::{
 fn build_loop_snapshot(create_loop: bool) -> NetworkSnapshot {
     let mut r1 = NeutralConfig::new();
     add_v4(&mut r1, "GigabitEthernet0/0", "192.0.2.1/30");
-    r1.routing.static_routes.push(static_route_v4(
+    r1.routing_mut().static_routes.push(static_route_v4(
         v4(203, 0, 113, 0, 24),
         Ipv4Addr::new(192, 0, 2, 2),
     ));
@@ -45,7 +45,7 @@ fn build_loop_snapshot(create_loop: bool) -> NetworkSnapshot {
     let mut r2 = NeutralConfig::new();
     add_v4(&mut r2, "GigabitEthernet0/0", "192.0.2.2/30");
     if create_loop {
-        r2.routing.static_routes.push(static_route_v4(
+        r2.routing_mut().static_routes.push(static_route_v4(
             v4(203, 0, 113, 0, 24),
             Ipv4Addr::new(192, 0, 2, 1),
         ));
@@ -118,7 +118,9 @@ fn build_diamond_ecmp_snapshot(block_on_r3: bool) -> NetworkSnapshot {
         add_v4_many(&mut cfg, ifaces);
         for &dst in &dsts {
             for &nh in nhs {
-                cfg.routing.static_routes.push(static_route_v4(dst, nh));
+                cfg.routing_mut()
+                    .static_routes
+                    .push(static_route_v4(dst, nh));
             }
         }
         cfg
@@ -647,7 +649,7 @@ fn build_bgp_r1_config(target: IpPrefix) -> NeutralConfig {
     ] {
         add_bgp_peer(&mut bgp1, peer_ip, ras).export_policy = Some(pol.to_string());
     }
-    r1.routing.bgp_processes.push(bgp1);
+    r1.routing_mut().bgp_processes.push(bgp1);
     r1
 }
 
@@ -670,18 +672,18 @@ fn build_bgp_prefix_tracer_snapshot() -> NetworkSnapshot {
     let mut bgp2 = BgpProcess::new(65_002);
     bgp2.router_id = Some(Ipv4Addr::new(192, 0, 2, 2));
     add_bgp_peer(&mut bgp2, "192.0.2.1", 65_001).import_policy = Some("IMPORT_ALL".to_string());
-    r2.routing.bgp_processes.push(bgp2);
+    r2.routing_mut().bgp_processes.push(bgp2);
 
     let mut r3 = NeutralConfig::new();
     add_v4(&mut r3, "GigabitEthernet0/0", "192.0.2.6/30");
-    r3.routing.static_routes.push(static_route_v4(
+    r3.routing_mut().static_routes.push(static_route_v4(
         v4(203, 0, 113, 0, 24),
         Ipv4Addr::new(198, 51, 100, 254),
     ));
     let mut bgp3 = BgpProcess::new(65_003);
     bgp3.router_id = Some(Ipv4Addr::new(192, 0, 2, 6));
     add_bgp_peer(&mut bgp3, "192.0.2.5", 65_001);
-    r3.routing.bgp_processes.push(bgp3);
+    r3.routing_mut().bgp_processes.push(bgp3);
 
     snap_from_models([("r1", r1), ("r2", r2), ("r3", r3)])
 }

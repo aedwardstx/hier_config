@@ -3189,7 +3189,7 @@ ip route 10.20.0.50 255.255.255.255 Null0
         let mut m2 = crate::test_support::cfg("r2");
         crate::test_support::add_v4_iface(&mut m2, "Ethernet1", "10.0.0.2/30");
         for pfx in ["198.51.100.10/32", "10.10.0.10/32", "10.20.0.50/32"] {
-            m2.routing
+            m2.routing_mut()
                 .static_routes
                 .push(crate::test_support::static_route(
                     pfx,
@@ -3468,12 +3468,12 @@ snmp-server community RO_STR RO
             .vrfs
             .insert("CORP".to_string(), NeutralVrf::default());
         crate::test_support::add_v4_iface(&mut ios_neutral, "GigabitEthernet0/1", "10.0.1.1/24");
-        ios_neutral.routing.bgp_processes.push(BgpProcess {
+        ios_neutral.routing_mut().bgp_processes.push(BgpProcess {
             local_as: 65001,
             ..BgpProcess::default()
         });
         ios_neutral
-            .routing
+            .routing_mut()
             .ospf_processes
             .push(OspfProcess::default());
         crate::test_support::push_static_ip(&mut ios_neutral, "172.16.0.0/16", "10.0.1.2");
@@ -3481,7 +3481,7 @@ snmp-server community RO_STR RO
         ios_sec
             .ipv4_acls
             .insert("EDGE_IN".to_string(), Arc::new(IpAccessList::default()));
-        ios_neutral.security = Some(Box::new(ios_sec));
+        ios_neutral.security = Some(Arc::new(ios_sec));
         let mut ios_pol = PolicyCatalog::default();
         ios_pol
             .prefix_lists
@@ -3569,7 +3569,7 @@ router bgp 65100
 ";
         let mut eos_neutral = crate::test_support::cfg("eos-leaf-1");
         crate::test_support::add_v4_iface(&mut eos_neutral, "Ethernet1", "10.10.0.1/30");
-        eos_neutral.routing.bgp_processes.push(BgpProcess {
+        eos_neutral.routing_mut().bgp_processes.push(BgpProcess {
             local_as: 65100,
             ..BgpProcess::default()
         });
@@ -3626,7 +3626,7 @@ set snmp community public authorization read-only
         junos_neutral
             .vrfs
             .insert("PROD".to_string(), NeutralVrf::default());
-        junos_neutral.routing.bgp_processes.push(BgpProcess {
+        junos_neutral.routing_mut().bgp_processes.push(BgpProcess {
             local_as: 65001,
             ..BgpProcess::default()
         });
@@ -3634,7 +3634,7 @@ set snmp community public authorization read-only
         junos_sec
             .ipv4_acls
             .insert("EDGE_FILTER".to_string(), Arc::new(IpAccessList::default()));
-        junos_neutral.security = Some(Box::new(junos_sec));
+        junos_neutral.security = Some(Arc::new(junos_sec));
         let mut junos_mgmt = ManagementConfig::default();
         junos_mgmt.identity.timezone = Some("UTC".to_string());
         junos_neutral.management = Some(Arc::new(junos_mgmt));

@@ -47,7 +47,7 @@ fn ospf_router(ifaces: &[(&str, &str, Option<u32>)], redist_conn: bool) -> Neutr
         }
     }
     ospf.redistribute_connected = redist_conn;
-    r.routing.ospf_processes.push(ospf);
+    r.routing_mut().ospf_processes.push(ospf);
     r
 }
 
@@ -72,7 +72,7 @@ fn build_two_router_ospf_snapshot(
         if !adv.is_empty() {
             ospf.advanced = Some(Box::new(adv));
         }
-        r.routing.ospf_processes.push(ospf);
+        r.routing_mut().ospf_processes.push(ospf);
         NeutralDeviceConfig::from_model(r)
     };
     NetworkSnapshot::new()
@@ -183,7 +183,7 @@ fn ospf_default_metric_applies_to_redistribute_connected_with_default_20() {
             );
         }
         if !adv1.is_empty() {
-            r1.routing.ospf_processes[0].advanced = Some(Box::new(adv1));
+            r1.routing_mut().ospf_processes[0].advanced = Some(Box::new(adv1));
         }
         let r2 = ospf_router(&[("GigabitEthernet0/0", "10.0.12.2/30", Some(0))], false);
         snap_from_models([("r1", r1), ("r2", r2)])
@@ -226,7 +226,7 @@ fn ospf_admin_distance_and_external_admin_distance_overrides() {
     assert_eq!(round_trip, adv2);
     assert_eq!(round_trip.effective_internal_ad(), 95);
     assert_eq!(round_trip.effective_external_ad(), 150);
-    r2.routing.ospf_processes[0].advanced = Some(Box::new(adv2));
+    r2.routing_mut().ospf_processes[0].advanced = Some(Box::new(adv2));
 
     let (snap, dp) = dp_from_models([("r1", r1), ("r2", r2)]);
     let mut ribs: BTreeMap<String, BTreeMap<String, _>> = BTreeMap::new();
@@ -288,9 +288,9 @@ fn ospf_area_range_override_metric_sets_type3_summary_cost() {
         }
         .with_override_metric(42),
     );
-    r2.routing.ospf_processes[0].advanced = Some(Box::new(adv2));
+    r2.routing_mut().ospf_processes[0].advanced = Some(Box::new(adv2));
     let mut r3 = ospf_router(&[("GigabitEthernet0/0", "10.0.23.2/30", Some(0))], false);
-    r3.routing.ospf_processes[0]
+    r3.routing_mut().ospf_processes[0]
         .interface_costs
         .insert("GigabitEthernet0/0".to_string(), 5);
     let (_, dp) = dp_from_models([("r1", r1), ("r2", r2), ("r3", r3)]);
@@ -322,7 +322,7 @@ fn ospf_default_information_originate_always_blocks_peer_default_route() {
         }))
     };
     let mut r1 = ospf_router(&[("GigabitEthernet0/0", "10.0.12.1/30", Some(0))], false);
-    r1.routing.ospf_processes[0].advanced = orig(1);
+    r1.routing_mut().ospf_processes[0].advanced = orig(1);
     let mut r2 = ospf_router(
         &[
             ("GigabitEthernet0/0", "10.0.12.2/30", Some(0)),
@@ -330,7 +330,7 @@ fn ospf_default_information_originate_always_blocks_peer_default_route() {
         ],
         false,
     );
-    r2.routing.ospf_processes[0].advanced = orig(10);
+    r2.routing_mut().ospf_processes[0].advanced = orig(10);
     let r3 = ospf_router(&[("GigabitEthernet0/0", "10.0.23.2/30", Some(0))], false);
     let (_, dp) = dp_from_models([("r1", r1), ("r2", r2), ("r3", r3)]);
     let default_pfx = IpPrefix::V4(v4("0.0.0.0/0"));
@@ -370,7 +370,7 @@ fn ospf_automatic_router_id_inference_highest_loopback_else_highest_non_loopback
         infer_ospf_router_id(&d1, &ospf1),
         Some(Ipv4Addr::new(10, 0, 0, 9))
     );
-    d1.routing.ospf_processes.push(ospf1);
+    d1.routing_mut().ospf_processes.push(ospf1);
 
     // Device 2: no active loopbacks -> highest active L3 non-loopback IPv4 wins (ignoring switchports).
     let mut d2 = NeutralConfig::new();
@@ -384,7 +384,7 @@ fn ospf_automatic_router_id_inference_highest_loopback_else_highest_non_loopback
         infer_ospf_router_id(&d2, &ospf2),
         Some(Ipv4Addr::new(172, 16, 9, 1))
     );
-    d2.routing.ospf_processes.push(ospf2);
+    d2.routing_mut().ospf_processes.push(ospf2);
 
     let snap = snap_from_models([("xr1", d1), ("xr2", d2)]);
     let table = OspfProcessConfigurationQuestion::new().execute(&snap);
@@ -406,7 +406,7 @@ fn eigrp_redistribute_without_explicit_metric_and_multiple_distinct_asns() {
     add_v4(&mut r1, "GigabitEthernet0/1", "192.0.2.1/24");
     let mut sr = static_route_discard(DEFAULT_VRF, "203.0.113.0/24");
     sr.admin_distance = Some(1);
-    r1.routing.static_routes.push(sr);
+    r1.routing_mut().static_routes.push(sr);
     let mut eigrp1 = EigrpProcess::new(100);
     eigrp1.networks.push(EigrpNetwork::new(v4("10.0.12.0/30")));
     eigrp1.redistribute_connected = true;
@@ -433,13 +433,13 @@ fn eigrp_redistribute_without_explicit_metric_and_multiple_distinct_asns() {
         eigrp1.effective_seed_metric(None),
         EigrpSeedMetric::default()
     );
-    r1.routing.eigrp_processes.push(eigrp1);
+    r1.routing_mut().eigrp_processes.push(eigrp1);
 
     let mut r2 = NeutralConfig::new();
     add_v4(&mut r2, "GigabitEthernet0/0", "10.0.12.2/30");
     let mut eigrp2 = EigrpProcess::new(100);
     eigrp2.networks.push(EigrpNetwork::new(v4("10.0.12.0/30")));
-    r2.routing.eigrp_processes.push(eigrp2);
+    r2.routing_mut().eigrp_processes.push(eigrp2);
 
     let (_, dp) = dp_from_models([("r1", r1), ("r2", r2)]);
     let r2_rib = dp.vrf_rib("r2", DEFAULT_VRF).expect("r2 rib");
@@ -619,7 +619,7 @@ fn bgp_peer_configuration_reports_enabled_address_families() {
         activated_neighbors: vec![BgpIpv6Neighbor::new(peer_v6_addr)],
         ..BgpIpv6UnicastConfig::default()
     });
-    model.routing.bgp_processes.push(bgp);
+    model.routing_mut().bgp_processes.push(bgp);
 
     let snap = snap_from_models([("leaf1", model)]);
 
@@ -651,13 +651,13 @@ fn bgp_session_compatibility_checks_md5_password_direct_and_peer_group() {
         } else {
             add_bgp_peer(&mut bgp1, "10.0.12.2", 65002).password = pw1.map(SecretValue::from);
         }
-        r1.routing.bgp_processes.push(bgp1);
+        r1.routing_mut().bgp_processes.push(bgp1);
 
         let mut r2 = NeutralConfig::new();
         add_v4(&mut r2, "Ethernet1", "10.0.12.2/30");
         let mut bgp2 = BgpProcess::new(65002);
         add_bgp_peer(&mut bgp2, "10.0.12.1", 65001).password = pw2.map(SecretValue::from);
-        r2.routing.bgp_processes.push(bgp2);
+        r2.routing_mut().bgp_processes.push(bgp2);
 
         snap_from_models([("r1", r1), ("r2", r2)])
     };

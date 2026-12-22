@@ -163,7 +163,7 @@ mod tests {
         pool.algorithm = LbAlgorithm::LeastConnections;
         pool.health_monitor = Some("http".to_string());
         for (id, ip) in [(1_u32, "198.51.100.11"), (2, "198.51.100.12")] {
-            lb.routing.track_objects.insert(
+            lb.routing_mut().track_objects.insert(
                 id,
                 TrackObject {
                     id,

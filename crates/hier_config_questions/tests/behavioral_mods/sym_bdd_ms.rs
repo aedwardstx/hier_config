@@ -899,23 +899,23 @@ fn b90_atomic_predicates_v4_v6_overlay_and_delegation() {
         .insert("EGRESS_V6".to_string(), acl_v6);
 
     // Static routes on r1: to r2's LAN, to Null0 blackhole, and to loop prefix
-    r1.routing.static_routes.push(StaticRoute::new(
+    r1.routing_mut().static_routes.push(StaticRoute::new(
         IrIpPrefix::V4(IrIpv4Prefix::new(Ipv4Addr::new(10, 2, 0, 0), 24).expect("p")),
         StaticRouteNextHop::Ip {
             address: IpAddr::V4(Ipv4Addr::new(10, 0, 12, 2)),
         },
     ));
-    r1.routing.static_routes.push(StaticRoute::new(
+    r1.routing_mut().static_routes.push(StaticRoute::new(
         IrIpPrefix::V4(IrIpv4Prefix::new(Ipv4Addr::new(198, 51, 100, 0), 24).expect("p")),
         StaticRouteNextHop::Discard,
     ));
-    r1.routing.static_routes.push(StaticRoute::new(
+    r1.routing_mut().static_routes.push(StaticRoute::new(
         IrIpPrefix::V4(IrIpv4Prefix::new(Ipv4Addr::new(203, 0, 113, 0), 24).expect("p")),
         StaticRouteNextHop::Ip {
             address: IpAddr::V4(Ipv4Addr::new(10, 0, 12, 2)),
         },
     ));
-    r1.routing.static_routes.push(StaticRoute::new(
+    r1.routing_mut().static_routes.push(StaticRoute::new(
         IrIpPrefix::V6(
             IrIpv6Prefix::new("2001:db8:2::".parse::<Ipv6Addr>().expect("v6"), 48).expect("p"),
         ),
@@ -923,7 +923,7 @@ fn b90_atomic_predicates_v4_v6_overlay_and_delegation() {
             address: IpAddr::V6("2001:db8:12::2".parse::<Ipv6Addr>().expect("v6")),
         },
     ));
-    r1.routing.static_routes.push(StaticRoute::new(
+    r1.routing_mut().static_routes.push(StaticRoute::new(
         IrIpPrefix::V6(
             IrIpv6Prefix::new("2001:db8:dead::".parse::<Ipv6Addr>().expect("v6"), 48).expect("p"),
         ),
@@ -955,7 +955,7 @@ fn b90_atomic_predicates_v4_v6_overlay_and_delegation() {
         .push(IrIpv6Prefix::new("2001:db8:2::1".parse::<Ipv6Addr>().expect("v6"), 64).expect("p"));
     r2.interfaces.insert("eth1".to_string(), r2_lan);
 
-    r2.routing.static_routes.push(StaticRoute::new(
+    r2.routing_mut().static_routes.push(StaticRoute::new(
         IrIpPrefix::V4(IrIpv4Prefix::new(Ipv4Addr::new(203, 0, 113, 0), 24).expect("p")),
         StaticRouteNextHop::Ip {
             address: IpAddr::V4(Ipv4Addr::new(10, 0, 12, 1)),
@@ -1392,7 +1392,7 @@ fn b90_minesweeper_full_symbolic_search_compare_v4_v6_and_vendor_semantics() {
     pg_b.export_policy = Some("POL_MAIN_V4".to_string());
     bgp.peer_groups.insert("PG_A".to_string(), pg_a);
     bgp.peer_groups.insert("PG_B".to_string(), pg_b);
-    cfg.routing.bgp_processes.push(bgp);
+    cfg.routing_mut().bgp_processes.push(bgp);
 
     // 1. search_route_policy (IPv4, Permit, with rich input & output constraints)
     let input_v4 = BgpRouteConstraints::default()
@@ -1601,25 +1601,25 @@ fn b90_symbolic_reachability_urpf_failure_diff_nat_zones_arp_and_ipv6() {
     };
 
     let mut r1 = make_router(Ipv4Addr::new(10, 0, 12, 1), "2001:db8:12::1", None, None);
-    r1.routing.static_routes.push(StaticRoute::new(
+    r1.routing_mut().static_routes.push(StaticRoute::new(
         IrIpPrefix::V4(IrIpv4Prefix::new(Ipv4Addr::new(10, 0, 23, 0), 30).expect("p")),
         StaticRouteNextHop::Ip {
             address: IpAddr::V4(Ipv4Addr::new(10, 0, 12, 2)),
         },
     ));
-    r1.routing.static_routes.push(StaticRoute::new(
+    r1.routing_mut().static_routes.push(StaticRoute::new(
         IrIpPrefix::V4(IrIpv4Prefix::new(Ipv4Addr::new(10, 3, 0, 0), 24).expect("p")),
         StaticRouteNextHop::Ip {
             address: IpAddr::V4(Ipv4Addr::new(10, 0, 12, 2)),
         },
     ));
-    r1.routing.static_routes.push(StaticRoute::new(
+    r1.routing_mut().static_routes.push(StaticRoute::new(
         IrIpPrefix::V4(IrIpv4Prefix::new(Ipv4Addr::new(10, 4, 0, 0), 24).expect("p")),
         StaticRouteNextHop::Ip {
             address: IpAddr::V4(Ipv4Addr::new(10, 0, 12, 2)),
         },
     ));
-    r1.routing.static_routes.push(StaticRoute::new(
+    r1.routing_mut().static_routes.push(StaticRoute::new(
         IrIpPrefix::V6(
             IrIpv6Prefix::new("2001:db8:3::".parse::<Ipv6Addr>().expect("v6"), 48).expect("p"),
         ),
@@ -1648,13 +1648,13 @@ fn b90_symbolic_reachability_urpf_failure_diff_nat_zones_arp_and_ipv6() {
     });
     r2.interfaces.insert("eth2".to_string(), r2_lan);
 
-    r2.routing.static_routes.push(StaticRoute::new(
+    r2.routing_mut().static_routes.push(StaticRoute::new(
         IrIpPrefix::V4(IrIpv4Prefix::new(Ipv4Addr::new(10, 3, 0, 0), 24).expect("p")),
         StaticRouteNextHop::Ip {
             address: IpAddr::V4(Ipv4Addr::new(10, 0, 23, 2)),
         },
     ));
-    r2.routing.static_routes.push(StaticRoute::new(
+    r2.routing_mut().static_routes.push(StaticRoute::new(
         IrIpPrefix::V6(
             IrIpv6Prefix::new("2001:db8:3::".parse::<Ipv6Addr>().expect("v6"), 48).expect("p"),
         ),
@@ -2133,7 +2133,7 @@ fn b90_minesweeper_deep_chains_acls_term_flow_and_all_attribute_divergences() {
     pg2.export_policy_chain = vec!["DIV_MED".to_string()];
     bgp.peer_groups.insert("CHAIN_A".to_string(), pg1);
     bgp.peer_groups.insert("CHAIN_B".to_string(), pg2);
-    cfg.routing.bgp_processes.push(bgp);
+    cfg.routing_mut().bgp_processes.push(bgp);
 
     // Search POL_CHAIN_1 under both default and ReadOriginalAll options
     let w_chain = search_route_policy(
@@ -2274,20 +2274,20 @@ fn b90_symbolic_deep_lb_ipv6_shared_fib_nat6_zones_and_multi_start() {
                 n,
             )
         }) {
-            cfg.routing.static_routes.push(StaticRoute::new(
+            cfg.routing_mut().static_routes.push(StaticRoute::new(
                 IrIpPrefix::V6(pfx6),
                 StaticRouteNextHop::Ip {
                     address: IpAddr::V6(nh6.parse::<Ipv6Addr>().expect("v6")),
                 },
             ));
         }
-        cfg.routing.static_routes.push(StaticRoute::new(
+        cfg.routing_mut().static_routes.push(StaticRoute::new(
             IrIpPrefix::V4(IrIpv4Prefix::new(Ipv4Addr::new(10, 100, 0, 0), 16).expect("p")),
             StaticRouteNextHop::Ip {
                 address: IpAddr::V4(Ipv4Addr::new(10, 60, 0, 10)),
             },
         ));
-        cfg.routing.static_routes.push(StaticRoute::new(
+        cfg.routing_mut().static_routes.push(StaticRoute::new(
             IrIpPrefix::V4(IrIpv4Prefix::new(Ipv4Addr::new(10, 100, 1, 0), 24).expect("p")),
             StaticRouteNextHop::Discard,
         ));
@@ -2994,7 +2994,7 @@ fn b91_minesweeper_as_path_dfa_intersections_transducers_and_budgets() {
     n2.peer_group = Some("PG_REP".to_string());
     bgp.neighbors.insert(n1_ip, n1);
     bgp.neighbors.insert(n2_ip, n2);
-    cfg.routing.bgp_processes.push(bgp);
+    cfg.routing_mut().bgp_processes.push(bgp);
 
     // 1. Multi-regex intersection + output AS-path regex + LastAs prepend
     let opts_last = PolicyEvalOptions::new()
@@ -3278,7 +3278,7 @@ fn b91_minesweeper_cache_search_all_scalars_conditions_and_15term_diamond() {
     n2.weight = Some(100);
     bgp.neighbors.insert(nb1, n1);
     bgp.neighbors.insert(nb2, n2);
-    cfg.routing.bgp_processes.push(bgp);
+    cfg.routing_mut().bgp_processes.push(bgp);
 
     // 1. Rich input + output constraints: med_plus_igp, igp_metric, color/color2, weight,
     // next_hop_self, next_hop_prefix, next_hop_interface, protocol, source_protocol,
@@ -3469,13 +3469,13 @@ fn b91_atomic_predicates_snapshot_index_overlay_fork_fallback_and_summaries() {
             .ipv6_acls
             .insert("EGR_V6".to_string(), acl6);
 
-        r1.routing.static_routes.push(StaticRoute::new(
+        r1.routing_mut().static_routes.push(StaticRoute::new(
             IrIpPrefix::V4(IrIpv4Prefix::new(Ipv4Addr::new(10, 20, 0, 0), 24).expect("p")),
             StaticRouteNextHop::Ip {
                 address: IpAddr::V4(Ipv4Addr::new(10, 1, 12, 2)),
             },
         ));
-        r1.routing.static_routes.push(StaticRoute::new(
+        r1.routing_mut().static_routes.push(StaticRoute::new(
             IrIpPrefix::V6(
                 IrIpv6Prefix::new("2001:db8:20::".parse::<Ipv6Addr>().expect("v6"), 48).expect("p"),
             ),
@@ -3835,13 +3835,13 @@ fn b91_fdd_schema_extensions_gc_limits_non_cartesian_and_symbolic_bidir() {
             .push(IrIpv4Prefix::new(Ipv4Addr::new(10, name_idx, 2, 1), 30).expect("p"));
         fw.interfaces.insert("eth0".to_string(), e0);
         fw.interfaces.insert("eth1".to_string(), e1);
-        fw.routing.static_routes.push(StaticRoute::new(
+        fw.routing_mut().static_routes.push(StaticRoute::new(
             IrIpPrefix::V4(IrIpv4Prefix::new(Ipv4Addr::new(10, 200, 0, 0), 24).expect("p")),
             StaticRouteNextHop::Ip {
                 address: IpAddr::V4(Ipv4Addr::new(10, name_idx, 2, 2)),
             },
         ));
-        fw.routing.static_routes.push(StaticRoute::new(
+        fw.routing_mut().static_routes.push(StaticRoute::new(
             IrIpPrefix::V4(IrIpv4Prefix::new(Ipv4Addr::new(10, 100, 0, 0), 24).expect("p")),
             StaticRouteNextHop::Ip {
                 address: IpAddr::V4(Ipv4Addr::new(10, name_idx, 1, 1)),
@@ -3888,7 +3888,7 @@ fn b91_fdd_schema_extensions_gc_limits_non_cartesian_and_symbolic_bidir() {
         .push(IrIpv4Prefix::new(Ipv4Addr::new(10, 1, 1, 1), 30).expect("p"));
     src_sym.interfaces.insert("lo0".to_string(), s_lo);
     src_sym.interfaces.insert("eth0".to_string(), s_e0);
-    src_sym.routing.static_routes.push(StaticRoute::new(
+    src_sym.routing_mut().static_routes.push(StaticRoute::new(
         IrIpPrefix::V4(IrIpv4Prefix::new(Ipv4Addr::new(10, 200, 0, 0), 24).expect("p")),
         StaticRouteNextHop::Ip {
             address: IpAddr::V4(Ipv4Addr::new(10, 1, 1, 2)),
@@ -3909,7 +3909,7 @@ fn b91_fdd_schema_extensions_gc_limits_non_cartesian_and_symbolic_bidir() {
         .push(IrIpv4Prefix::new(Ipv4Addr::new(10, 1, 2, 2), 30).expect("p"));
     dst_sym.interfaces.insert("lo0".to_string(), d_lo);
     dst_sym.interfaces.insert("eth0".to_string(), d_e0);
-    dst_sym.routing.static_routes.push(StaticRoute::new(
+    dst_sym.routing_mut().static_routes.push(StaticRoute::new(
         IrIpPrefix::V4(IrIpv4Prefix::new(Ipv4Addr::new(10, 100, 0, 0), 24).expect("p")),
         StaticRouteNextHop::Ip {
             address: IpAddr::V4(Ipv4Addr::new(10, 1, 2, 1)),
@@ -3974,7 +3974,7 @@ fn b91_fdd_schema_extensions_gc_limits_non_cartesian_and_symbolic_bidir() {
         .ipv4_addresses
         .push(IrIpv4Prefix::new(Ipv4Addr::new(10, 2, 1, 1), 30).expect("p"));
     src_asym.interfaces.insert("eth1".to_string(), s_e1);
-    src_asym.routing.static_routes.push(StaticRoute::new(
+    src_asym.routing_mut().static_routes.push(StaticRoute::new(
         IrIpPrefix::V4(IrIpv4Prefix::new(Ipv4Addr::new(10, 200, 0, 0), 24).expect("p")),
         StaticRouteNextHop::Ip {
             address: IpAddr::V4(Ipv4Addr::new(10, 2, 1, 2)),
@@ -3987,7 +3987,7 @@ fn b91_fdd_schema_extensions_gc_limits_non_cartesian_and_symbolic_bidir() {
         .ipv4_addresses
         .push(IrIpv4Prefix::new(Ipv4Addr::new(10, 2, 2, 2), 30).expect("p"));
     dst_asym.interfaces.insert("eth1".to_string(), d_e1);
-    dst_asym.routing.static_routes.push(StaticRoute::new(
+    dst_asym.routing_mut().static_routes.push(StaticRoute::new(
         IrIpPrefix::V4(IrIpv4Prefix::new(Ipv4Addr::new(10, 100, 0, 0), 24).expect("p")),
         StaticRouteNextHop::Ip {
             address: IpAddr::V4(Ipv4Addr::new(10, 2, 2, 1)),

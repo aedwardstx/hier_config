@@ -317,7 +317,7 @@ fn ipv6_route_policy_acl_and_vpnv6_evpn_type5_export_symmetry() {
         };
         let mut sr = static_route_ip("default", &format!("{peer_ip}/32"), nh);
         sr.admin_distance = Some(1);
-        m.routing.static_routes.push(sr);
+        m.routing_mut().static_routes.push(sr);
 
         let mut vrf_bgp = BgpProcess::new(65000);
         vrf_bgp.vrf = "TENANT_A".to_string();
@@ -325,7 +325,7 @@ fn ipv6_route_policy_acl_and_vpnv6_evpn_type5_export_symmetry() {
             redistribute_connected: true,
             ..BgpIpv6UnicastConfig::default()
         });
-        m.routing.bgp_processes.push(vrf_bgp);
+        m.routing_mut().bgp_processes.push(vrf_bgp);
 
         let mut l3vni = VxlanVniConfig::l3(50100, "TENANT_A");
         l3vni.source_interface = Some("Loopback0".to_string());

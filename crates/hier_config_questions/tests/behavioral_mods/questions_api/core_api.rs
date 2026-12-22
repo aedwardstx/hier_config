@@ -716,10 +716,12 @@ fn b90_questions_and_analysis_deep() {
     let r1_dev = devices.get_mut("r1").expect("r1");
     for i in 0u8..70u8 {
         let pfx: hier_config_ir::IpPrefix = format!("198.18.{i}.0/24").parse().expect("pfx");
-        r1_dev.neutral.routing.bgp_processes[0].networks.push(pfx);
+        r1_dev.neutral.routing_mut().bgp_processes[0]
+            .networks
+            .push(pfx);
         r1_dev
             .neutral
-            .routing
+            .routing_mut()
             .static_routes
             .push(StaticRoute::new(pfx, StaticRouteNextHop::Discard));
     }
@@ -778,7 +780,7 @@ fn b90_questions_and_analysis_deep() {
         .get_mut("r2")
         .expect("r2")
         .neutral
-        .routing
+        .routing_mut()
         .static_routes
         .push(StaticRoute::new(
             "198.51.100.0/24".parse().expect("loop pfx"),
@@ -790,7 +792,7 @@ fn b90_questions_and_analysis_deep() {
         .get_mut("r3")
         .expect("r3")
         .neutral
-        .routing
+        .routing_mut()
         .static_routes
         .push(StaticRoute::new(
             "198.51.100.0/24".parse().expect("loop pfx"),
@@ -825,7 +827,7 @@ fn b90_questions_and_analysis_deep() {
         .get_mut("r1")
         .expect("r1")
         .neutral
-        .routing
+        .routing_mut()
         .static_routes
         .push(StaticRoute::new(
             "2001:db8:dead::/48".parse().expect("v6 loop"),
@@ -837,7 +839,7 @@ fn b90_questions_and_analysis_deep() {
         .get_mut("r2")
         .expect("r2")
         .neutral
-        .routing
+        .routing_mut()
         .static_routes
         .push(StaticRoute::new(
             "2001:db8:dead::/48".parse().expect("v6 loop"),
@@ -1388,7 +1390,7 @@ fn b90_routing_batfish_policy_mgmt_minesweeper_compat() {
         .get_mut("r3")
         .expect("r3")
         .neutral
-        .routing
+        .routing_mut()
         .bgp_processes
         .push(bgp3);
 
@@ -1404,7 +1406,7 @@ fn b90_routing_batfish_policy_mgmt_minesweeper_compat() {
         .get_mut("r3")
         .expect("r3")
         .neutral
-        .routing
+        .routing_mut()
         .static_routes
         .push(StaticRoute::new(
             "203.0.113.0/24".parse().expect("pfx"),
@@ -1540,24 +1542,24 @@ fn b90_scale_parallel_loops_lazy_routes_and_columnar_widening() {
         let b2 = (i & 0xFF) as u8;
         let pfx: hier_config_ir::IpPrefix =
             format!("172.{}.{b2}.0/24", 16 + b1).parse().expect("pfx");
-        s1.routing
+        s1.routing_mut()
             .static_routes
             .push(StaticRoute::new(pfx, nh_s2.clone()));
     }
     // IPv4 loop + IPv6 loop between s1 and s2
-    s2.routing.static_routes.push(StaticRoute::new(
+    s2.routing_mut().static_routes.push(StaticRoute::new(
         "172.16.0.0/24".parse().expect("loop v4"),
         StaticRouteNextHop::Ip {
             address: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),
         },
     ));
-    s1.routing.static_routes.push(StaticRoute::new(
+    s1.routing_mut().static_routes.push(StaticRoute::new(
         "2001:db8:dead::/48".parse().expect("loop v6"),
         StaticRouteNextHop::Ip {
             address: IpAddr::V6("2001:db8:ff::2".parse().expect("v6")),
         },
     ));
-    s2.routing.static_routes.push(StaticRoute::new(
+    s2.routing_mut().static_routes.push(StaticRoute::new(
         "2001:db8:dead::/48".parse().expect("loop v6"),
         StaticRouteNextHop::Ip {
             address: IpAddr::V6("2001:db8:ff::1".parse().expect("v6")),
@@ -1576,11 +1578,11 @@ fn b90_scale_parallel_loops_lazy_routes_and_columnar_widening() {
             .parse()
             .expect("bgp pfx");
         bgp1.networks.push(pfx);
-        s1.routing
+        s1.routing_mut()
             .static_routes
             .push(StaticRoute::new(pfx, StaticRouteNextHop::Discard));
     }
-    s1.routing.bgp_processes.push(bgp1);
+    s1.routing_mut().bgp_processes.push(bgp1);
 
     let mut bgp2 = BgpProcess::new(65102);
     bgp2.router_id = Some(Ipv4Addr::new(10, 0, 0, 2));
@@ -1588,7 +1590,7 @@ fn b90_scale_parallel_loops_lazy_routes_and_columnar_widening() {
     n2.remote_as = Some(65101);
     bgp2.neighbors
         .insert(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)), n2);
-    s2.routing.bgp_processes.push(bgp2);
+    s2.routing_mut().bgp_processes.push(bgp2);
 
     let mut l1 = Layer1Topology::new();
     l1.add_bidirectional_edge(
@@ -1707,7 +1709,7 @@ fn b90_ecmp_diamond_bidir_witness_and_fdd_encoding() {
         NeutralInterface::new("Vlan40").with_ipv4_address("10.40.0.1/24".parse().expect("ip")),
     );
     d_src
-        .routing
+        .routing_mut()
         .ospf_processes
         .push(make_ospf(Ipv4Addr::new(10, 0, 0, 1)));
 
@@ -1721,7 +1723,7 @@ fn b90_ecmp_diamond_bidir_witness_and_fdd_encoding() {
         NeutralInterface::new("Ethernet1").with_ipv4_address("10.0.3.1/30".parse().expect("ip")),
     );
     d_mid1
-        .routing
+        .routing_mut()
         .ospf_processes
         .push(make_ospf(Ipv4Addr::new(10, 0, 0, 2)));
 
@@ -1745,7 +1747,7 @@ fn b90_ecmp_diamond_bidir_witness_and_fdd_encoding() {
         ),
     );
     d_mid2
-        .routing
+        .routing_mut()
         .ospf_processes
         .push(make_ospf(Ipv4Addr::new(10, 0, 0, 3)));
 
@@ -1772,7 +1774,7 @@ fn b90_ecmp_diamond_bidir_witness_and_fdd_encoding() {
         build_acl("RET_FILTER", vec![block_ret_443, build_permit_any_line()]),
     );
     d_dst
-        .routing
+        .routing_mut()
         .ospf_processes
         .push(make_ospf(Ipv4Addr::new(10, 0, 0, 4)));
 

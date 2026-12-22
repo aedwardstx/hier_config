@@ -42,14 +42,14 @@ fn finish_dp_rib_leaked_connected_pinning_resolution_policy_and_next_hops() {
         ),
     );
     // Static routes in DST_VRF with IP next-hops inside SRC_VRF's leaked connected subnets
-    r1.routing.static_routes.push(make_vrf_static(
+    r1.routing_mut().static_routes.push(make_vrf_static(
         "192.168.100.0/24",
         StaticRouteNextHop::Ip {
             address: "10.10.1.2".parse().expect("ip"),
         },
         "DST_VRF",
     ));
-    r1.routing.static_routes.push(make_vrf_static(
+    r1.routing_mut().static_routes.push(make_vrf_static(
         "2001:db8:100::/48",
         StaticRouteNextHop::Ip {
             address: "2001:db8:10::2".parse().expect("ip6"),
@@ -62,7 +62,7 @@ fn finish_dp_rib_leaked_connected_pinning_resolution_policy_and_next_hops() {
         "eth_chain".into(),
         make_iface("eth_chain", Some("10.30.1.1/24"), None, Some("CHAIN_VRF")),
     );
-    r1.routing.static_routes.push(make_vrf_static(
+    r1.routing_mut().static_routes.push(make_vrf_static(
         "10.31.0.0/24",
         StaticRouteNextHop::InterfaceAndIp {
             interface: "eth_chain".into(),
@@ -70,33 +70,33 @@ fn finish_dp_rib_leaked_connected_pinning_resolution_policy_and_next_hops() {
         },
         "CHAIN_VRF",
     ));
-    r1.routing.static_routes.push(make_vrf_static(
+    r1.routing_mut().static_routes.push(make_vrf_static(
         "10.31.10.0/24",
         StaticRouteNextHop::Ip {
             address: "10.31.0.5".parse().expect("ip"),
         },
         "CHAIN_VRF",
     ));
-    r1.routing.static_routes.push(make_vrf_static(
+    r1.routing_mut().static_routes.push(make_vrf_static(
         "10.32.0.0/24",
         StaticRouteNextHop::Discard,
         "CHAIN_VRF",
     ));
-    r1.routing.static_routes.push(make_vrf_static(
+    r1.routing_mut().static_routes.push(make_vrf_static(
         "10.32.10.0/24",
         StaticRouteNextHop::Ip {
             address: "10.32.0.5".parse().expect("ip"),
         },
         "CHAIN_VRF",
     ));
-    r1.routing.static_routes.push(make_vrf_static(
+    r1.routing_mut().static_routes.push(make_vrf_static(
         "10.33.0.0/24",
         StaticRouteNextHop::NextVrf {
             vrf: "SRC_VRF".into(),
         },
         "CHAIN_VRF",
     ));
-    r1.routing.static_routes.push(make_vrf_static(
+    r1.routing_mut().static_routes.push(make_vrf_static(
         "10.33.10.0/24",
         StaticRouteNextHop::Ip {
             address: "10.33.0.5".parse().expect("ip"),
@@ -148,7 +148,7 @@ fn finish_dp_rib_leaked_connected_pinning_resolution_policy_and_next_hops() {
         prefix: v4p("10.0.12.0/30"),
         area: 0,
     });
-    r1.routing.ospf_processes.push(ospf1);
+    r1.routing_mut().ospf_processes.push(ospf1);
 
     let mut ospf2 = OspfProcess::new("1");
     ospf2.router_id = Some(Ipv4Addr::new(10, 255, 0, 2));
@@ -160,15 +160,15 @@ fn finish_dp_rib_leaked_connected_pinning_resolution_policy_and_next_hops() {
         prefix: v4p("10.255.0.2/32"),
         area: 0,
     });
-    r2.routing.ospf_processes.push(ospf2);
+    r2.routing_mut().ospf_processes.push(ospf2);
 
     // IS-IS between r1 & r2 (advertises 10.255.1.2/32)
     let mut isis1 = IsisProcess::new("CORE");
     isis1.net_address = IsisNetAddress::parse("49.0001.0000.0000.0001.00");
-    r1.routing.isis_processes.push(isis1);
+    r1.routing_mut().isis_processes.push(isis1);
     let mut isis2 = IsisProcess::new("CORE");
     isis2.net_address = IsisNetAddress::parse("49.0001.0000.0000.0002.00");
-    r2.routing.isis_processes.push(isis2);
+    r2.routing_mut().isis_processes.push(isis2);
     r2.interfaces
         .get_mut("Loopback1")
         .expect("lo1")
@@ -182,22 +182,22 @@ fn finish_dp_rib_leaked_connected_pinning_resolution_policy_and_next_hops() {
     // EIGRP between r1 & r2 (advertises 10.255.2.2/32)
     let mut eigrp1 = EigrpProcess::new(100);
     eigrp1.networks.push(EigrpNetwork::new(v4p("10.0.12.0/30")));
-    r1.routing.eigrp_processes.push(eigrp1);
+    r1.routing_mut().eigrp_processes.push(eigrp1);
     let mut eigrp2 = EigrpProcess::new(100);
     eigrp2.networks.push(EigrpNetwork::new(v4p("10.0.12.0/30")));
     eigrp2
         .networks
         .push(EigrpNetwork::new(v4p("10.255.2.2/32")));
-    r2.routing.eigrp_processes.push(eigrp2);
+    r2.routing_mut().eigrp_processes.push(eigrp2);
 
     // RIP between r1 & r2 (advertises 10.255.3.2/32)
     let mut rip1 = RipProcess::default();
     rip1.networks.push(v4p("10.0.12.0/30"));
-    r1.routing.rip_processes.push(rip1);
+    r1.routing_mut().rip_processes.push(rip1);
     let mut rip2 = RipProcess::default();
     rip2.networks.push(v4p("10.0.12.0/30"));
     rip2.networks.push(v4p("10.255.3.2/32"));
-    r2.routing.rip_processes.push(rip2);
+    r2.routing_mut().rip_processes.push(rip2);
 
     // Resolution import policy on r1 default VRF BGP
     {
@@ -234,7 +234,7 @@ fn finish_dp_rib_leaked_connected_pinning_resolution_policy_and_next_hops() {
     n1.update_source = Some("Loopback0".into());
     n1.ebgp_multihop = Some(2);
     bgp1.neighbors.insert(n1.peer_ip, n1);
-    r1.routing.bgp_processes.push(bgp1);
+    r1.routing_mut().bgp_processes.push(bgp1);
 
     let mut bgp2 = BgpProcess::new(65002);
     bgp2.router_id = Some(Ipv4Addr::new(10, 255, 0, 2));
@@ -244,12 +244,12 @@ fn finish_dp_rib_leaked_connected_pinning_resolution_policy_and_next_hops() {
     n2.update_source = Some("Loopback0".into());
     n2.ebgp_multihop = Some(2);
     bgp2.neighbors.insert(n2.peer_ip, n2);
-    r2.routing.bgp_processes.push(bgp2);
+    r2.routing_mut().bgp_processes.push(bgp2);
     r2.interfaces.insert(
         "lo_adv".into(),
         make_iface("lo_adv", Some("172.16.200.1/24"), None, None),
     );
-    r2.routing.static_routes.push(StaticRoute::new(
+    r2.routing_mut().static_routes.push(StaticRoute::new(
         ipp("10.255.0.1/32"),
         StaticRouteNextHop::Ip {
             address: "10.0.12.1".parse().expect("ip"),
@@ -257,25 +257,25 @@ fn finish_dp_rib_leaked_connected_pinning_resolution_policy_and_next_hops() {
     ));
 
     // Recursive static routes on r1 resolving via OSPF, IS-IS, EIGRP, RIP
-    r1.routing.static_routes.push(StaticRoute::new(
+    r1.routing_mut().static_routes.push(StaticRoute::new(
         ipp("198.51.100.0/24"),
         StaticRouteNextHop::Ip {
             address: "10.255.0.2".parse().expect("ip"),
         },
     ));
-    r1.routing.static_routes.push(StaticRoute::new(
+    r1.routing_mut().static_routes.push(StaticRoute::new(
         ipp("198.51.101.0/24"),
         StaticRouteNextHop::Ip {
             address: "10.255.1.2".parse().expect("ip"),
         },
     ));
-    r1.routing.static_routes.push(StaticRoute::new(
+    r1.routing_mut().static_routes.push(StaticRoute::new(
         ipp("198.51.102.0/24"),
         StaticRouteNextHop::Ip {
             address: "10.255.2.2".parse().expect("ip"),
         },
     ));
-    r1.routing.static_routes.push(StaticRoute::new(
+    r1.routing_mut().static_routes.push(StaticRoute::new(
         ipp("198.51.103.0/24"),
         StaticRouteNextHop::Ip {
             address: "10.255.3.2".parse().expect("ip"),
@@ -289,15 +289,15 @@ fn finish_dp_rib_leaked_connected_pinning_resolution_policy_and_next_hops() {
     );
     let mut bgp_rm = BgpProcess::new(65001).with_vrf("RES_MISS");
     bgp_rm.resolution_import_policy = Some("NO_SUCH_POL".into());
-    r1.routing.bgp_processes.push(bgp_rm);
-    r1.routing.static_routes.push(make_vrf_static(
+    r1.routing_mut().bgp_processes.push(bgp_rm);
+    r1.routing_mut().static_routes.push(make_vrf_static(
         "10.41.0.0/24",
         StaticRouteNextHop::Ip {
             address: "10.40.1.2".parse().expect("ip"),
         },
         "RES_MISS",
     ));
-    r1.routing.static_routes.push(make_vrf_static(
+    r1.routing_mut().static_routes.push(make_vrf_static(
         "10.42.0.0/24",
         StaticRouteNextHop::Ip {
             address: "10.41.0.5".parse().expect("ip"),
@@ -387,7 +387,7 @@ fn finish_dp_evpn_type5_dynamic_rib_vrf_rts_asymmetric_vni_and_parallel_unpack()
             prefix: v4p(lo_ip),
             area: 0,
         });
-        cfg.routing.ospf_processes.push(ospf);
+        cfg.routing_mut().ospf_processes.push(ospf);
 
         let mut bgp = BgpProcess::new(as_num);
         bgp.router_id = Some(lo_ip.split('/').next().expect("ip").parse().expect("v4"));
@@ -396,11 +396,11 @@ fn finish_dp_evpn_type5_dynamic_rib_vrf_rts_asymmetric_vni_and_parallel_unpack()
         nbr.update_source = Some("Loopback0".into());
         nbr.ebgp_multihop = Some(2);
         bgp.neighbors.insert(nbr.peer_ip, nbr);
-        cfg.routing.bgp_processes.push(bgp);
+        cfg.routing_mut().bgp_processes.push(bgp);
 
         let mut vrf_bgp = BgpProcess::new(as_num).with_vrf(vrf_name);
         vrf_bgp.redistribute_connected = true;
-        cfg.routing.bgp_processes.push(vrf_bgp);
+        cfg.routing_mut().bgp_processes.push(vrf_bgp);
         cfg
     };
 
@@ -556,7 +556,7 @@ fn finish_dp_multicast_trace_rp_rpf_acl_ttl_boundary_and_bier_errors() {
         prefix: v4p("10.1.0.0/24"),
         area: 0,
     });
-    r1_b.routing.ospf_processes.push(ospf1);
+    r1_b.routing_mut().ospf_processes.push(ospf1);
     let mut ospf2 = OspfProcess::new("1");
     ospf2.networks.push(OspfNetwork {
         prefix: v4p("10.0.12.0/30"),
@@ -566,7 +566,7 @@ fn finish_dp_multicast_trace_rp_rpf_acl_ttl_boundary_and_bier_errors() {
         prefix: v4p("10.2.0.0/24"),
         area: 0,
     });
-    r2_b.routing.ospf_processes.push(ospf2);
+    r2_b.routing_mut().ospf_processes.push(ospf2);
 
     for cfg in [&mut r1_b, &mut r2_b] {
         let vrf_mc = cfg
@@ -764,7 +764,7 @@ fn finish_dp_multicast_trace_rp_rpf_acl_ttl_boundary_and_bier_errors() {
 
         let mut isis = IsisProcess::new("CORE");
         isis.net_address = IsisNetAddress::parse(&format!("49.0001.0000.0000.{idx:04}.00"));
-        cfg.routing.isis_processes.push(isis);
+        cfg.routing_mut().isis_processes.push(isis);
         cfg.mpls_mut().srgb = Some(LabelBlock {
             start: 16000,
             end: 23999,
@@ -989,49 +989,49 @@ fn finish_dp_convergence_half_ecmp_bgp_and_nat_lb_corrupted_5tuple() {
         );
 
         // Equal-cost static routes on r1, t1, t2, r2
-        r1.routing.static_routes.push(StaticRoute::new(
+        r1.routing_mut().static_routes.push(StaticRoute::new(
             ipp("10.255.0.2/32"),
             StaticRouteNextHop::Ip {
                 address: "10.0.1.2".parse().expect("ip"),
             },
         ));
-        r1.routing.static_routes.push(StaticRoute::new(
+        r1.routing_mut().static_routes.push(StaticRoute::new(
             ipp("10.255.0.2/32"),
             StaticRouteNextHop::Ip {
                 address: "10.0.2.2".parse().expect("ip"),
             },
         ));
-        r2.routing.static_routes.push(StaticRoute::new(
+        r2.routing_mut().static_routes.push(StaticRoute::new(
             ipp("10.255.0.1/32"),
             StaticRouteNextHop::Ip {
                 address: "10.0.3.1".parse().expect("ip"),
             },
         ));
-        r2.routing.static_routes.push(StaticRoute::new(
+        r2.routing_mut().static_routes.push(StaticRoute::new(
             ipp("10.255.0.1/32"),
             StaticRouteNextHop::Ip {
                 address: "10.0.4.1".parse().expect("ip"),
             },
         ));
-        t1.routing.static_routes.push(StaticRoute::new(
+        t1.routing_mut().static_routes.push(StaticRoute::new(
             ipp("10.255.0.2/32"),
             StaticRouteNextHop::Ip {
                 address: "10.0.3.2".parse().expect("ip"),
             },
         ));
-        t1.routing.static_routes.push(StaticRoute::new(
+        t1.routing_mut().static_routes.push(StaticRoute::new(
             ipp("10.255.0.1/32"),
             StaticRouteNextHop::Ip {
                 address: "10.0.1.1".parse().expect("ip"),
             },
         ));
-        t2.routing.static_routes.push(StaticRoute::new(
+        t2.routing_mut().static_routes.push(StaticRoute::new(
             ipp("10.255.0.2/32"),
             StaticRouteNextHop::Ip {
                 address: "10.0.4.2".parse().expect("ip"),
             },
         ));
-        t2.routing.static_routes.push(StaticRoute::new(
+        t2.routing_mut().static_routes.push(StaticRoute::new(
             ipp("10.255.0.1/32"),
             StaticRouteNextHop::Ip {
                 address: "10.0.2.1".parse().expect("ip"),
@@ -1080,7 +1080,7 @@ fn finish_dp_convergence_half_ecmp_bgp_and_nat_lb_corrupted_5tuple() {
         n1.update_source = Some("Loopback0".into());
         n1.ebgp_multihop = Some(4);
         bgp1.neighbors.insert(n1.peer_ip, n1);
-        r1.routing.bgp_processes.push(bgp1);
+        r1.routing_mut().bgp_processes.push(bgp1);
 
         let mut bgp2 = BgpProcess::new(65002);
         bgp2.router_id = Some(Ipv4Addr::new(10, 255, 0, 2));
@@ -1089,7 +1089,7 @@ fn finish_dp_convergence_half_ecmp_bgp_and_nat_lb_corrupted_5tuple() {
         n2.update_source = Some("Loopback0".into());
         n2.ebgp_multihop = Some(4);
         bgp2.neighbors.insert(n2.peer_ip, n2);
-        r2.routing.bgp_processes.push(bgp2);
+        r2.routing_mut().bgp_processes.push(bgp2);
 
         let mut l1 = Layer1Topology::new();
         l1.add_edge(Layer1Edge::new(
@@ -1155,25 +1155,25 @@ fn finish_dp_convergence_half_ecmp_bgp_and_nat_lb_corrupted_5tuple() {
             make_iface("eth0", Some("10.0.2.2/30"), None, None),
         );
 
-        r1.routing.static_routes.push(StaticRoute::new(
+        r1.routing_mut().static_routes.push(StaticRoute::new(
             ipp("10.255.0.2/32"),
             StaticRouteNextHop::Ip {
                 address: "10.0.1.2".parse().expect("ip"),
             },
         ));
-        r2.routing.static_routes.push(StaticRoute::new(
+        r2.routing_mut().static_routes.push(StaticRoute::new(
             ipp("10.255.0.1/32"),
             StaticRouteNextHop::Ip {
                 address: "10.0.2.1".parse().expect("ip"),
             },
         ));
-        mb.routing.static_routes.push(StaticRoute::new(
+        mb.routing_mut().static_routes.push(StaticRoute::new(
             ipp("10.255.0.1/32"),
             StaticRouteNextHop::Ip {
                 address: "10.0.1.1".parse().expect("ip"),
             },
         ));
-        mb.routing.static_routes.push(StaticRoute::new(
+        mb.routing_mut().static_routes.push(StaticRoute::new(
             ipp("10.255.0.2/32"),
             StaticRouteNextHop::Ip {
                 address: "10.0.2.2".parse().expect("ip"),
@@ -1251,7 +1251,7 @@ fn finish_dp_convergence_half_ecmp_bgp_and_nat_lb_corrupted_5tuple() {
         n1.update_source = Some("Loopback0".into());
         n1.ebgp_multihop = Some(4);
         bgp1.neighbors.insert(n1.peer_ip, n1);
-        r1.routing.bgp_processes.push(bgp1);
+        r1.routing_mut().bgp_processes.push(bgp1);
 
         let mut bgp2 = BgpProcess::new(65002);
         bgp2.router_id = Some(Ipv4Addr::new(10, 255, 0, 2));
@@ -1260,7 +1260,7 @@ fn finish_dp_convergence_half_ecmp_bgp_and_nat_lb_corrupted_5tuple() {
         n2.update_source = Some("Loopback0".into());
         n2.ebgp_multihop = Some(4);
         bgp2.neighbors.insert(n2.peer_ip, n2);
-        r2.routing.bgp_processes.push(bgp2);
+        r2.routing_mut().bgp_processes.push(bgp2);
 
         let mut l1 = Layer1Topology::new();
         l1.add_edge(Layer1Edge::new(
@@ -1395,19 +1395,19 @@ fn finish_dp_convergence_tunnels_recurdown_node2_ipsec_rev_parent_down_vlink_sdw
         .ingress_ipv4_acl = Some("BLOCK_REV_IPSEC".into());
 
     // Underlay static routes + recursive /32 on r2 via Tunnel0
-    r1.routing.static_routes.push(StaticRoute::new(
+    r1.routing_mut().static_routes.push(StaticRoute::new(
         ipp("10.2.2.0/24"),
         StaticRouteNextHop::Ip {
             address: "10.0.12.2".parse().expect("ip"),
         },
     ));
-    r2.routing.static_routes.push(StaticRoute::new(
+    r2.routing_mut().static_routes.push(StaticRoute::new(
         ipp("10.1.1.0/24"),
         StaticRouteNextHop::Ip {
             address: "10.0.12.1".parse().expect("ip"),
         },
     ));
-    r2.routing.static_routes.push(StaticRoute::new(
+    r2.routing_mut().static_routes.push(StaticRoute::new(
         ipp("10.1.1.1/32"),
         StaticRouteNextHop::Interface {
             interface: "Tunnel0".into(),
@@ -1428,7 +1428,7 @@ fn finish_dp_convergence_tunnels_recurdown_node2_ipsec_rev_parent_down_vlink_sdw
     let mut n_ll = BgpNeighbor::new("fe80::2".parse().expect("v6"));
     n_ll.remote_as = Some(65002);
     bgp1.neighbors.insert(n_ll.peer_ip, n_ll);
-    r1.routing.bgp_processes.push(bgp1);
+    r1.routing_mut().bgp_processes.push(bgp1);
 
     let mut bgp2 = BgpProcess::new(65002);
     bgp2.router_id = Some(Ipv4Addr::new(10, 2, 2, 2));
@@ -1438,7 +1438,7 @@ fn finish_dp_convergence_tunnels_recurdown_node2_ipsec_rev_parent_down_vlink_sdw
     let mut n2_ll = BgpNeighbor::new("fe80::1".parse().expect("v6"));
     n2_ll.remote_as = Some(65001);
     bgp2.neighbors.insert(n2_ll.peer_ip, n2_ll);
-    r2.routing.bgp_processes.push(bgp2);
+    r2.routing_mut().bgp_processes.push(bgp2);
 
     // MPLS LDP on r1 & r2 with mismatched `ldp_password`
     r1.mpls_mut().ldp = Some(LdpConfig {
@@ -1533,7 +1533,7 @@ fn finish_dp_convergence_tunnels_recurdown_node2_ipsec_rev_parent_down_vlink_sdw
         peer_router_id: Ipv4Addr::new(3, 3, 3, 3),
     });
     o1.advanced = Some(Box::new(adv1));
-    v1.routing.ospf_processes.push(o1);
+    v1.routing_mut().ospf_processes.push(o1);
 
     let mut o2 = OspfProcess::new("1");
     o2.router_id = Some(Ipv4Addr::new(2, 2, 2, 2));
@@ -1545,7 +1545,7 @@ fn finish_dp_convergence_tunnels_recurdown_node2_ipsec_rev_parent_down_vlink_sdw
         prefix: v4p("10.1.23.0/30"),
         area: 1,
     });
-    v2.routing.ospf_processes.push(o2);
+    v2.routing_mut().ospf_processes.push(o2);
 
     let mut o3 = OspfProcess::new("1");
     o3.router_id = Some(Ipv4Addr::new(3, 3, 3, 3));
@@ -1566,7 +1566,7 @@ fn finish_dp_convergence_tunnels_recurdown_node2_ipsec_rev_parent_down_vlink_sdw
         peer_router_id: Ipv4Addr::new(1, 1, 1, 1),
     });
     o3.advanced = Some(Box::new(adv3));
-    v3.routing.ospf_processes.push(o3);
+    v3.routing_mut().ospf_processes.push(o3);
 
     // Block unicast OSPF proto 89 between v1 and v3 on v2 eth0 (while allowing multicast 224.0.0.5!)
     let mut deny_vlink = AclLine::new(AclAction::Deny);
@@ -1641,7 +1641,7 @@ fn finish_dp_traceroute_mpls_failed_explicit_null_label_stack_cbac_and_fw_nat_re
         let mut isis = IsisProcess::new("CORE");
         isis.net_address = IsisNetAddress::parse(&format!("49.0001.0000.0000.{idx:04}.00"));
         isis.sr_mpls_enabled = true;
-        cfg.routing.isis_processes.push(isis);
+        cfg.routing_mut().isis_processes.push(isis);
         cfg.mpls_mut().srgb = Some(LabelBlock {
             start: 16000,
             end: 23999,
@@ -1677,7 +1677,7 @@ fn finish_dp_traceroute_mpls_failed_explicit_null_label_stack_cbac_and_fw_nat_re
         "eth_ext".into(),
         make_iface("eth_ext", Some("198.51.100.1/24"), None, None),
     );
-    pe2.routing.static_routes.push(StaticRoute::new(
+    pe2.routing_mut().static_routes.push(StaticRoute::new(
         ipp("203.0.113.0/24"),
         StaticRouteNextHop::Interface {
             interface: "eth_ext".into(),
@@ -1779,13 +1779,13 @@ fn finish_dp_traceroute_mpls_failed_explicit_null_label_stack_cbac_and_fw_nat_re
         "eth0".into(),
         make_iface("eth0", Some("10.2.0.10/24"), None, None),
     );
-    h_in.routing.static_routes.push(StaticRoute::new(
+    h_in.routing_mut().static_routes.push(StaticRoute::new(
         ipp("0.0.0.0/0"),
         StaticRouteNextHop::Ip {
             address: "10.1.0.1".parse().expect("ip"),
         },
     ));
-    h_out.routing.static_routes.push(StaticRoute::new(
+    h_out.routing_mut().static_routes.push(StaticRoute::new(
         ipp("0.0.0.0/0"),
         StaticRouteNextHop::Ip {
             address: "10.2.0.1".parse().expect("ip"),
@@ -1950,7 +1950,7 @@ fn finish_dp_control_plane_junos_local_export_import_check_default_orig_and_stub
     n1.default_originate = true;
     n1.default_originate_route_map = Some("DEF_ORIG_POL".into());
     bgp1.neighbors.insert(n1.peer_ip, n1);
-    r1.routing.bgp_processes.push(bgp1);
+    r1.routing_mut().bgp_processes.push(bgp1);
 
     // Empty VRF with `network_import_check_disabled = true` and `networks` (L3190-3210!)
     r1.vrfs
@@ -1959,14 +1959,14 @@ fn finish_dp_control_plane_junos_local_export_import_check_default_orig_and_stub
     bgp_empty.router_id = Some(Ipv4Addr::new(10, 0, 12, 1));
     bgp_empty.network_import_check_disabled = true;
     bgp_empty.networks.push(ipp("203.0.113.0/24"));
-    r1.routing.bgp_processes.push(bgp_empty);
+    r1.routing_mut().bgp_processes.push(bgp_empty);
 
     let mut bgp2 = BgpProcess::new(65002);
     bgp2.router_id = Some(Ipv4Addr::new(10, 0, 12, 2));
     let mut n2 = BgpNeighbor::new(IpAddr::V4(Ipv4Addr::new(10, 0, 12, 1)));
     n2.remote_as = Some(65001);
     bgp2.neighbors.insert(n2.peer_ip, n2);
-    r2.routing.bgp_processes.push(bgp2);
+    r2.routing_mut().bgp_processes.push(bgp2);
 
     let mut l1 = Layer1Topology::new();
     l1.add_edge(Layer1Edge::new(
@@ -2043,7 +2043,7 @@ fn finish_dp_control_plane_junos_local_export_import_check_default_orig_and_stub
             prefix: v4p(&lan_pfx),
             area: 0,
         });
-        sp.routing.ospf_processes.push(sp_ospf);
+        sp.routing_mut().ospf_processes.push(sp_ospf);
 
         let mut sp_bgp = BgpProcess::new(spoke_as);
         sp_bgp.router_id = Some(Ipv4Addr::new(10, 100, i as u8, 2));
@@ -2051,7 +2051,7 @@ fn finish_dp_control_plane_junos_local_export_import_check_default_orig_and_stub
         let mut sn = BgpNeighbor::new(IpAddr::V4(Ipv4Addr::new(10, 100, i as u8, 1)));
         sn.remote_as = Some(65000);
         sp_bgp.neighbors.insert(sn.peer_ip, sn);
-        sp.routing.bgp_processes.push(sp_bgp);
+        sp.routing_mut().bgp_processes.push(sp_bgp);
 
         l1_hs.add_edge(Layer1Edge::new(
             NodeInterface::new("hub", &hub_if),
@@ -2060,8 +2060,8 @@ fn finish_dp_control_plane_junos_local_export_import_check_default_orig_and_stub
         snap_hs = snap_hs.with_device(&spoke_name, NeutralDeviceConfig::from_model(sp));
     }
 
-    hub.routing.ospf_processes.push(hub_ospf);
-    hub.routing.bgp_processes.push(hub_bgp);
+    hub.routing_mut().ospf_processes.push(hub_ospf);
+    hub.routing_mut().bgp_processes.push(hub_bgp);
     snap_hs = snap_hs
         .with_device("hub", NeutralDeviceConfig::from_model(hub))
         .with_layer1(l1_hs);

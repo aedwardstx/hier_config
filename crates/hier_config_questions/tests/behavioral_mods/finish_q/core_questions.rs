@@ -32,7 +32,7 @@ fn b90_finish_answer_and_routes_columnar_lazy_segmented() {
         let pfx: Ipv4Prefix = format!("172.{}.{}.0/24", 16 + b2, b3)
             .parse()
             .expect("static pfx");
-        r_big.routing.static_routes.push(make_static(
+        r_big.routing_mut().static_routes.push(make_static(
             IpPrefix::V4(pfx),
             StaticRouteNextHop::InterfaceAndIp {
                 interface: "Ethernet0".into(),
@@ -50,7 +50,7 @@ fn b90_finish_answer_and_routes_columnar_lazy_segmented() {
         ("Ethernet1", Ipv4Addr::new(10, 0, 0, 6), 200_u32),
         ("Ethernet0", Ipv4Addr::new(10, 0, 0, 2), 100_u32),
     ] {
-        r_big.routing.static_routes.push(make_static(
+        r_big.routing_mut().static_routes.push(make_static(
             IpPrefix::V4(ecmp_pfx),
             StaticRouteNextHop::InterfaceAndIp {
                 interface: iface.into(),
@@ -116,7 +116,7 @@ fn b90_finish_answer_and_routes_columnar_lazy_segmented() {
             let pfx: Ipv4Prefix = format!("172.{}.{}.0/24", 20 + b2, b3)
                 .parse()
                 .expect("dev static");
-            dev.routing.static_routes.push(make_static(
+            dev.routing_mut().static_routes.push(make_static(
                 IpPrefix::V4(pfx),
                 StaticRouteNextHop::InterfaceAndIp {
                     interface: "Ethernet0".into(),
@@ -129,7 +129,7 @@ fn b90_finish_answer_and_routes_columnar_lazy_segmented() {
             ));
         }
         // Duplicate prefix with 2 next-hops to exercise cmp_tie in non-shared row_at
-        dev.routing.static_routes.push(make_static(
+        dev.routing_mut().static_routes.push(make_static(
             IpPrefix::V4("172.20.0.0/24".parse().expect("dup")),
             StaticRouteNextHop::InterfaceAndIp {
                 interface: "Ethernet1".into(),
@@ -305,7 +305,7 @@ fn b90_finish_questions_errors_headers_filters_edges_structures() {
         .nac_user_roles
         .insert("ROLE_GUEST".into(), role_guest);
 
-    r1.routing.bfd_profiles.insert(
+    r1.routing_mut().bfd_profiles.insert(
         "FAST_BFD".into(),
         hier_config_ir::BfdProfile {
             name: "FAST_BFD".into(),
@@ -318,7 +318,7 @@ fn b90_finish_questions_errors_headers_filters_edges_structures() {
             authentication_key: None,
         },
     );
-    r1.routing.static_routes.push(make_static(
+    r1.routing_mut().static_routes.push(make_static(
         IpPrefix::V4("10.2.2.0/24".parse().expect("r1 v4")),
         StaticRouteNextHop::Ip {
             address: IpAddr::V4(Ipv4Addr::new(10, 1, 12, 2)),
@@ -328,7 +328,7 @@ fn b90_finish_questions_errors_headers_filters_edges_structures() {
         "default",
         None,
     ));
-    r1.routing.static_routes.push(make_static(
+    r1.routing_mut().static_routes.push(make_static(
         IpPrefix::V6("2001:db8:2::/64".parse().expect("r1 v6")),
         StaticRouteNextHop::Ip {
             address: IpAddr::V6("2001:db8:12::2".parse().expect("nh v6")),
@@ -342,7 +342,7 @@ fn b90_finish_questions_errors_headers_filters_edges_structures() {
     eigrp1.networks.push(EigrpNetwork {
         prefix: "10.1.12.0/30".parse().expect("en"),
     });
-    r1.routing.eigrp_processes.push(eigrp1);
+    r1.routing_mut().eigrp_processes.push(eigrp1);
 
     let mut r2 = NeutralConfig::new().with_hostname("r2");
     r2.interfaces.insert(
@@ -365,7 +365,7 @@ fn b90_finish_questions_errors_headers_filters_edges_structures() {
     eigrp2.networks.push(EigrpNetwork {
         prefix: "10.1.12.0/30".parse().expect("en2"),
     });
-    r2.routing.eigrp_processes.push(eigrp2);
+    r2.routing_mut().eigrp_processes.push(eigrp2);
 
     add_l1_bidirectional(&mut l1, "r1", "Ethernet0", "r2", "Ethernet0");
     add_l1_bidirectional(&mut l1, "r1", "Ethernet2", "r2", "Ethernet2");
@@ -557,7 +557,7 @@ fn b90_finish_analysis_questions_loops_ecmp_bidir_prefix_filter() {
     la.interfaces.insert("Loopback10".into(), la_vrf);
     // ECMP loop: la -> lb and la -> lc for 198.51.100.0/24; lb -> la and lc -> la
     for nh in [Ipv4Addr::new(10, 0, 1, 2), Ipv4Addr::new(10, 0, 2, 2)] {
-        la.routing.static_routes.push(make_static(
+        la.routing_mut().static_routes.push(make_static(
             IpPrefix::V4("198.51.100.0/24".parse().expect("lp")),
             StaticRouteNextHop::Ip {
                 address: IpAddr::V4(nh),
@@ -569,7 +569,7 @@ fn b90_finish_analysis_questions_loops_ecmp_bidir_prefix_filter() {
         ));
     }
     // IPv6 NextVrf loop: default -> VRF_A -> default
-    la.routing.static_routes.push(make_static(
+    la.routing_mut().static_routes.push(make_static(
         IpPrefix::V6("2001:db8:dead::/48".parse().expect("v6 lp")),
         StaticRouteNextHop::NextVrf {
             vrf: "VRF_A".into(),
@@ -579,7 +579,7 @@ fn b90_finish_analysis_questions_loops_ecmp_bidir_prefix_filter() {
         "default",
         None,
     ));
-    la.routing.static_routes.push(make_static(
+    la.routing_mut().static_routes.push(make_static(
         IpPrefix::V6("2001:db8:dead::/48".parse().expect("v6 lp2")),
         StaticRouteNextHop::NextVrf {
             vrf: "default".into(),
@@ -595,7 +595,7 @@ fn b90_finish_analysis_questions_loops_ecmp_bidir_prefix_filter() {
         "Ethernet0".into(),
         NeutralInterface::new("Ethernet0").with_ipv4_address("10.0.1.2/30".parse().expect("lb0")),
     );
-    lb.routing.static_routes.push(make_static(
+    lb.routing_mut().static_routes.push(make_static(
         IpPrefix::V4("198.51.100.0/24".parse().expect("lp")),
         StaticRouteNextHop::Ip {
             address: IpAddr::V4(Ipv4Addr::new(10, 0, 1, 1)),
@@ -611,7 +611,7 @@ fn b90_finish_analysis_questions_loops_ecmp_bidir_prefix_filter() {
         "Ethernet0".into(),
         NeutralInterface::new("Ethernet0").with_ipv4_address("10.0.2.2/30".parse().expect("lc0")),
     );
-    lc.routing.static_routes.push(make_static(
+    lc.routing_mut().static_routes.push(make_static(
         IpPrefix::V4("198.51.100.0/24".parse().expect("lp")),
         StaticRouteNextHop::Ip {
             address: IpAddr::V4(Ipv4Addr::new(10, 0, 2, 1)),
@@ -676,7 +676,7 @@ fn b90_finish_analysis_questions_loops_ecmp_bidir_prefix_filter() {
             prefix: "10.0.0.0/8".parse().expect("ospf net"),
             area: 0,
         });
-        c.routing.ospf_processes.push(ospf);
+        c.routing_mut().ospf_processes.push(ospf);
         c
     };
     let leaf1 = make_ospf_node(
@@ -866,7 +866,7 @@ fn b90_finish_analysis_questions_loops_ecmp_bidir_prefix_filter() {
             "default",
         ),
     ] {
-        pt_dev.routing.static_routes.push(make_static(
+        pt_dev.routing_mut().static_routes.push(make_static(
             IpPrefix::V4(target_pfx),
             nh,
             250,
@@ -929,17 +929,17 @@ fn b90_finish_analysis_questions_loops_ecmp_bidir_prefix_filter() {
     n4.remote_as = Some(65005);
     n4.enabled = Some(false);
     bgp.neighbors.insert(n4.peer_ip, n4);
-    pt_dev.routing.bgp_processes.push(bgp);
+    pt_dev.routing_mut().bgp_processes.push(bgp);
 
     // EIGRP + RIP process
     let mut eigrp_pt = EigrpProcess::new(1);
     eigrp_pt.networks.push(EigrpNetwork {
         prefix: "10.5.5.0/30".parse().expect("en"),
     });
-    pt_dev.routing.eigrp_processes.push(eigrp_pt);
+    pt_dev.routing_mut().eigrp_processes.push(eigrp_pt);
     let mut rip_pt = RipProcess::new();
     rip_pt.networks.push("10.5.5.0/30".parse().expect("rn"));
-    pt_dev.routing.rip_processes.push(rip_pt);
+    pt_dev.routing_mut().rip_processes.push(rip_pt);
 
     let snap_pt = NetworkSnapshot::new().with_device("pt1", make_dev(pt_dev));
     let dp_pt = Dataplane::from_snapshot(&snap_pt);
@@ -1058,7 +1058,7 @@ fn b90_finish_resiliency_security_deep() {
     );
 
     // BFD profile + interface owning BGP peer subnet -> resolve_model_bgp_bfd_detection_ms
-    sw1.routing.bfd_profiles.insert(
+    sw1.routing_mut().bfd_profiles.insert(
         "BFD_FAST".into(),
         BfdProfile {
             name: "BFD_FAST".into(),
@@ -1104,11 +1104,13 @@ fn b90_finish_resiliency_security_deep() {
     let mut ospf_adv = OspfAdvancedConfig::default();
     ospf_adv.ospf_dead_interval.insert("Ethernet0".into(), 12);
     ospf1.advanced = Some(Box::new(ospf_adv));
-    sw1.routing.ospf_processes.push(ospf1);
-    sw1.routing.isis_processes.push(IsisProcess::new("CORE"));
+    sw1.routing_mut().ospf_processes.push(ospf1);
+    sw1.routing_mut()
+        .isis_processes
+        .push(IsisProcess::new("CORE"));
 
     // Static route with track_id (skipped by untracked static check)
-    sw1.routing.static_routes.push(make_static(
+    sw1.routing_mut().static_routes.push(make_static(
         IpPrefix::V4("192.0.2.0/24".parse().expect("trk")),
         StaticRouteNextHop::Ip {
             address: IpAddr::V4(Ipv4Addr::new(10, 50, 0, 2)),
@@ -1130,7 +1132,7 @@ fn b90_finish_resiliency_security_deep() {
     nbr_dis.remote_as = Some(65199);
     nbr_dis.enabled = Some(false);
     bgp1.neighbors.insert(nbr_dis.peer_ip, nbr_dis);
-    sw1.routing.bgp_processes.push(bgp1);
+    sw1.routing_mut().bgp_processes.push(bgp1);
 
     // sw2: BGP peer with different password (triggers MismatchedBgpAuth!)
     let mut sw2 = NeutralConfig::new().with_hostname("sw2");
@@ -1145,14 +1147,14 @@ fn b90_finish_resiliency_security_deep() {
         prefix: "10.50.0.0/30".parse().expect("o2"),
         area: 0,
     });
-    sw2.routing.ospf_processes.push(ospf2);
+    sw2.routing_mut().ospf_processes.push(ospf2);
     let mut bgp2 = BgpProcess::new(65102);
     bgp2.router_id = Some(Ipv4Addr::new(10, 255, 2, 2));
     let mut nbr2 = BgpNeighbor::new(IpAddr::V4(Ipv4Addr::new(10, 50, 0, 1)));
     nbr2.remote_as = Some(65101);
     nbr2.password = Some("different_secret".into());
     bgp2.neighbors.insert(nbr2.peer_ip, nbr2);
-    sw2.routing.bgp_processes.push(bgp2);
+    sw2.routing_mut().bgp_processes.push(bgp2);
 
     add_l1_bidirectional(&mut l1, "sw1", "Ethernet0", "sw2", "Ethernet0");
     let mut dis_host = HostEndpoint::new("h_disabled", "eth0");
@@ -1213,7 +1215,7 @@ fn b90_finish_resiliency_security_deep() {
     let mut ibgp_nbr = BgpNeighbor::new(IpAddr::V4(Ipv4Addr::new(10, 60, 0, 2)));
     ibgp_nbr.remote_as = Some(65200);
     ibgp_proc.neighbors.insert(ibgp_nbr.peer_ip, ibgp_nbr);
-    ibgp_only.routing.bgp_processes.push(ibgp_proc);
+    ibgp_only.routing_mut().bgp_processes.push(ibgp_proc);
     let no_bgp = NeutralConfig::new().with_hostname("nobgp1");
     let snap_leak = NetworkSnapshot::new()
         .with_device("ibgp1", make_dev(ibgp_only))
@@ -1277,7 +1279,7 @@ fn b90_finish_resiliency_security_deep() {
             .with_ipv4_address("10.70.0.1/32".parse().expect("src lo0")),
     );
     // Primary via fw1 (AD 1), backup via fw2 (AD 10)
-    src_r.routing.static_routes.push(make_static(
+    src_r.routing_mut().static_routes.push(make_static(
         IpPrefix::V4("10.70.99.0/24".parse().expect("dst")),
         StaticRouteNextHop::Ip {
             address: IpAddr::V4(Ipv4Addr::new(10, 70, 1, 2)),
@@ -1287,7 +1289,7 @@ fn b90_finish_resiliency_security_deep() {
         "default",
         None,
     ));
-    src_r.routing.static_routes.push(make_static(
+    src_r.routing_mut().static_routes.push(make_static(
         IpPrefix::V4("10.70.99.0/24".parse().expect("dst")),
         StaticRouteNextHop::Ip {
             address: IpAddr::V4(Ipv4Addr::new(10, 70, 2, 2)),
@@ -1299,7 +1301,7 @@ fn b90_finish_resiliency_security_deep() {
     ));
 
     let mut fw1 = make_fw("fw1", "10.70.1.2/30", "10.70.11.1/30");
-    fw1.routing.static_routes.push(make_static(
+    fw1.routing_mut().static_routes.push(make_static(
         IpPrefix::V4("10.70.99.0/24".parse().expect("dst")),
         StaticRouteNextHop::Ip {
             address: IpAddr::V4(Ipv4Addr::new(10, 70, 11, 2)),
@@ -1309,7 +1311,7 @@ fn b90_finish_resiliency_security_deep() {
         "default",
         None,
     ));
-    fw1.routing.static_routes.push(make_static(
+    fw1.routing_mut().static_routes.push(make_static(
         IpPrefix::V4("10.70.0.0/24".parse().expect("src")),
         StaticRouteNextHop::Ip {
             address: IpAddr::V4(Ipv4Addr::new(10, 70, 1, 1)),
@@ -1321,7 +1323,7 @@ fn b90_finish_resiliency_security_deep() {
     ));
 
     let mut fw2 = make_fw("fw2", "10.70.2.2/30", "10.70.12.1/30");
-    fw2.routing.static_routes.push(make_static(
+    fw2.routing_mut().static_routes.push(make_static(
         IpPrefix::V4("10.70.99.0/24".parse().expect("dst")),
         StaticRouteNextHop::Ip {
             address: IpAddr::V4(Ipv4Addr::new(10, 70, 12, 2)),
@@ -1331,7 +1333,7 @@ fn b90_finish_resiliency_security_deep() {
         "default",
         None,
     ));
-    fw2.routing.static_routes.push(make_static(
+    fw2.routing_mut().static_routes.push(make_static(
         IpPrefix::V4("10.70.0.0/24".parse().expect("src")),
         StaticRouteNextHop::Ip {
             address: IpAddr::V4(Ipv4Addr::new(10, 70, 2, 1)),
@@ -1359,7 +1361,7 @@ fn b90_finish_resiliency_security_deep() {
             .with_ipv4_address("10.70.99.1/32".parse().expect("dst lo0")),
     );
     // dst_r ALWAYS prefers fw1 for return traffic (no failover to fw2 when src_r<->fw1 fails!)
-    dst_r.routing.static_routes.push(make_static(
+    dst_r.routing_mut().static_routes.push(make_static(
         IpPrefix::V4("10.70.0.0/24".parse().expect("src")),
         StaticRouteNextHop::Ip {
             address: IpAddr::V4(Ipv4Addr::new(10, 70, 11, 1)),
@@ -1420,7 +1422,7 @@ fn b90_finish_lazy_snapshot_and_policy_path() {
             .with_ipv4_address("10.80.0.1/30".parse().expect("r1 e0"))
             .with_ipv6_address("2001:db8:80::1/64".parse().expect("r1 e0 v6")),
     );
-    r1.routing.static_routes.push(make_static(
+    r1.routing_mut().static_routes.push(make_static(
         IpPrefix::V4("10.80.99.0/24".parse().expect("sr")),
         StaticRouteNextHop::Ip {
             address: IpAddr::V4(Ipv4Addr::new(10, 80, 0, 2)),

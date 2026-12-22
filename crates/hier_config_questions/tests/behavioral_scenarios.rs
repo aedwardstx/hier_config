@@ -708,7 +708,7 @@ fn symbolic_bdd_concrete_traceroute_equivalence_property_test() {
         "eth0".into(),
         NeutralInterface::new("eth0").with_ipv4_address("10.2.0.2/24".parse().expect("v4")),
     );
-    srv.routing.static_routes.push(StaticRoute::new(
+    srv.routing_mut().static_routes.push(StaticRoute::new(
         "198.51.100.0/24".parse().expect("pfx"),
         StaticRouteNextHop::Ip {
             address: IpAddr::V4(Ipv4Addr::new(10, 2, 0, 1)),
@@ -861,7 +861,7 @@ fn lazy_snapshot_500_device_transit_cone_under_500ms() {
             );
             link(&cname, "Ethernet20", &wname, "Ethernet0");
         }
-        cfg.routing.ospf_processes.push(ospf);
+        cfg.routing_mut().ospf_processes.push(ospf);
         catalog.insert(cname, NeutralDeviceConfig::from_model(cfg));
     }
 
@@ -903,7 +903,7 @@ fn lazy_snapshot_500_device_transit_cone_under_500ms() {
             );
             link(&dname, &if_d, &lname, "Ethernet0");
         }
-        cfg.routing.ospf_processes.push(ospf);
+        cfg.routing_mut().ospf_processes.push(ospf);
         catalog.insert(dname, NeutralDeviceConfig::from_model(cfg));
     }
 
@@ -928,7 +928,7 @@ fn lazy_snapshot_500_device_transit_cone_under_500ms() {
             prefix: "10.0.0.0/8".parse().expect("pfx"),
             area: 0,
         });
-        cfg.routing.ospf_processes.push(ospf);
+        cfg.routing_mut().ospf_processes.push(ospf);
         catalog.insert(lname, NeutralDeviceConfig::from_model(cfg));
     }
 
@@ -959,7 +959,7 @@ fn lazy_snapshot_500_device_transit_cone_under_500ms() {
                 ..OspfRedistributePolicy::default()
             },
         );
-        wcfg.routing.ospf_processes.push(ospf);
+        wcfg.routing_mut().ospf_processes.push(ospf);
         let mut wbgp = BgpProcess::new(65000);
         wbgp.router_id = Some(Ipv4Addr::new(10, 255, 2, w + 1));
         wbgp.redistribute_ospf = true;
@@ -967,7 +967,7 @@ fn lazy_snapshot_500_device_transit_cone_under_500ms() {
         let mut wnbr = BgpNeighbor::new(peer_ip);
         wnbr.remote_as = Some(65100 + u32::from(w));
         wbgp.neighbors.insert(peer_ip, wnbr);
-        wcfg.routing.bgp_processes.push(wbgp);
+        wcfg.routing_mut().bgp_processes.push(wbgp);
         catalog.insert(wname.clone(), NeutralDeviceConfig::from_model(wcfg));
 
         let mut bcfg = NeutralConfig::new().with_hostname(&bname);
@@ -989,7 +989,7 @@ fn lazy_snapshot_500_device_transit_cone_under_500ms() {
         let mut bnbr = BgpNeighbor::new(hub_ip);
         bnbr.remote_as = Some(65000);
         bbgp.neighbors.insert(hub_ip, bnbr);
-        bcfg.routing.bgp_processes.push(bbgp);
+        bcfg.routing_mut().bgp_processes.push(bbgp);
         catalog.insert(bname.clone(), NeutralDeviceConfig::from_model(bcfg));
         link(&wname, "Ethernet1", &bname, "Ethernet0");
     }
@@ -1141,25 +1141,5 @@ fn lazy_snapshot_500_device_transit_cone_under_500ms() {
     assert_eq!(diff.changed_flow_count, 0);
 }
 
-#[path = "behavioral_mods/citations_cov.rs"]
-mod citations_cov;
-#[path = "behavioral_mods/cp_conv/mod.rs"]
-mod cp_conv;
-#[path = "behavioral_mods/crypto_posture_cov.rs"]
-mod crypto_posture_cov;
-#[path = "behavioral_mods/finish_dp/mod.rs"]
-mod finish_dp;
-#[path = "behavioral_mods/finish_q/mod.rs"]
-mod finish_q;
-#[path = "behavioral_mods/ir_topo_cloud.rs"]
-mod ir_topo_cloud;
-#[path = "behavioral_mods/questions_api/mod.rs"]
-mod questions_api;
-#[path = "behavioral_mods/residual_bundle_cov.rs"]
-mod residual_bundle_cov;
 #[path = "behavioral_mods/sym_bdd_ms.rs"]
 mod sym_bdd_ms;
-#[path = "behavioral_mods/topology_gaps_cov.rs"]
-mod topology_gaps_cov;
-#[path = "behavioral_mods/trace_sec_mcast/mod.rs"]
-mod trace_sec_mcast;

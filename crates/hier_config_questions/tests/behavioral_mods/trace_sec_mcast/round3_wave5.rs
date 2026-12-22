@@ -148,7 +148,7 @@ fn b90_round3_mcast_both_ttl_and_mpls_p2mp_dyn_sr_te() {
         let mut isis = IsisProcess::new("CORE");
         isis.net_address = IsisNetAddress::parse(&format!("49.0001.0000.0000.{idx:04}.00"));
         isis.sr_mpls_enabled = true;
-        cfg.routing.isis_processes.push(isis);
+        cfg.routing_mut().isis_processes.push(isis);
 
         {
             let mpls = cfg.mpls_mut();
@@ -404,7 +404,7 @@ fn b90_round3_traceroute_linux_lb_copp_and_nat64() {
         "eth0".into(),
         NeutralInterface::new("eth0").with_ipv4_address("10.2.0.10/24".parse().expect("v4")),
     );
-    srv.routing.static_routes.push(StaticRoute::new(
+    srv.routing_mut().static_routes.push(StaticRoute::new(
         "10.1.0.0/24".parse().expect("v4"),
         StaticRouteNextHop::Ip {
             address: IpAddr::V4(Ipv4Addr::new(10, 2, 0, 1)),
@@ -522,7 +522,7 @@ fn b90_wave5_envelope_trace_dag_session_checkpoint_mpls_ttl_and_frag() {
         isis.level = IsisLevel::Level2;
         isis.net_address =
             Some(IsisNetAddress::parse(&format!("49.0001.0000.0000.000{idx}.00")).expect("net"));
-        cfg.routing.isis_processes.push(isis);
+        cfg.routing_mut().isis_processes.push(isis);
         let mpls = cfg.mpls_mut();
         mpls.ldp = Some(LdpConfig {
             enabled: true,
@@ -545,25 +545,25 @@ fn b90_wave5_envelope_trace_dag_session_checkpoint_mpls_ttl_and_frag() {
             ("eth1", "10.10.2.1/30", None),
         ],
     );
-    r1.routing.static_routes.push(StaticRoute::new(
+    r1.routing_mut().static_routes.push(StaticRoute::new(
         "10.255.10.4/32".parse().expect("pfx"),
         StaticRouteNextHop::Ip {
             address: IpAddr::V4(Ipv4Addr::new(10, 10, 1, 2)),
         },
     ));
-    r1.routing.static_routes.push(StaticRoute::new(
+    r1.routing_mut().static_routes.push(StaticRoute::new(
         "10.255.10.4/32".parse().expect("pfx"),
         StaticRouteNextHop::Ip {
             address: IpAddr::V4(Ipv4Addr::new(10, 10, 2, 2)),
         },
     ));
-    r1.routing.static_routes.push(StaticRoute::new(
+    r1.routing_mut().static_routes.push(StaticRoute::new(
         "10.99.0.0/24".parse().expect("pfx"),
         StaticRouteNextHop::Ip {
             address: IpAddr::V4(Ipv4Addr::new(10, 10, 1, 2)),
         },
     ));
-    r1.routing.static_routes.push(StaticRoute::new(
+    r1.routing_mut().static_routes.push(StaticRoute::new(
         "10.99.0.0/24".parse().expect("pfx"),
         StaticRouteNextHop::Ip {
             address: IpAddr::V4(Ipv4Addr::new(10, 10, 2, 2)),
@@ -579,13 +579,13 @@ fn b90_wave5_envelope_trace_dag_session_checkpoint_mpls_ttl_and_frag() {
             ("eth1", "10.10.3.1/30", Some(1400)),
         ],
     );
-    p1.routing.static_routes.push(StaticRoute::new(
+    p1.routing_mut().static_routes.push(StaticRoute::new(
         "10.255.10.4/32".parse().expect("pfx"),
         StaticRouteNextHop::Ip {
             address: IpAddr::V4(Ipv4Addr::new(10, 10, 3, 2)),
         },
     ));
-    p1.routing.static_routes.push(StaticRoute::new(
+    p1.routing_mut().static_routes.push(StaticRoute::new(
         "10.99.0.0/24".parse().expect("pfx"),
         StaticRouteNextHop::Ip {
             address: IpAddr::V4(Ipv4Addr::new(10, 10, 3, 2)),
@@ -614,13 +614,13 @@ fn b90_wave5_envelope_trace_dag_session_checkpoint_mpls_ttl_and_frag() {
             ("eth1", "10.10.4.1/30", None),
         ],
     );
-    p2.routing.static_routes.push(StaticRoute::new(
+    p2.routing_mut().static_routes.push(StaticRoute::new(
         "10.255.10.4/32".parse().expect("pfx"),
         StaticRouteNextHop::Ip {
             address: IpAddr::V4(Ipv4Addr::new(10, 10, 4, 2)),
         },
     ));
-    p2.routing.static_routes.push(StaticRoute::new(
+    p2.routing_mut().static_routes.push(StaticRoute::new(
         "10.99.0.0/24".parse().expect("pfx"),
         StaticRouteNextHop::Ip {
             address: IpAddr::V4(Ipv4Addr::new(10, 10, 4, 2)),
@@ -830,7 +830,7 @@ fn b90_wave5_srv6_end_dx_end_x_ub6_encaps_and_ti_lfa_frr() {
         isis.level = IsisLevel::Level2;
         isis.net_address =
             Some(IsisNetAddress::parse(&format!("49.0001.0000.0000.000{idx}.00")).expect("net"));
-        cfg.routing.isis_processes.push(isis);
+        cfg.routing_mut().isis_processes.push(isis);
 
         let srv6 = cfg.srv6_mut();
         srv6.enabled = true;
@@ -1456,7 +1456,7 @@ fn b90_wave5_firewall_simd_zone_index_l7_and_multicast_failure_mask() {
                 );
             }
         }
-        cfg.routing.ospf_processes.push(ospf);
+        cfg.routing_mut().ospf_processes.push(ospf);
         let mut def_mc = VrfMulticastConfig {
             enabled: true,
             ..VrfMulticastConfig::default()
@@ -1516,13 +1516,13 @@ fn b90_wave5_firewall_simd_zone_index_l7_and_multicast_failure_mask() {
         ],
         1,
     );
-    m1.routing.static_routes.push(StaticRoute::new(
+    m1.routing_mut().static_routes.push(StaticRoute::new(
         "10.255.30.2/32".parse().expect("p"),
         StaticRouteNextHop::Ip {
             address: IpAddr::V4(Ipv4Addr::new(10, 30, 12, 2)),
         },
     ));
-    m1.routing.static_routes.push(StaticRoute::new(
+    m1.routing_mut().static_routes.push(StaticRoute::new(
         "10.255.30.3/32".parse().expect("p"),
         StaticRouteNextHop::Ip {
             address: IpAddr::V4(Ipv4Addr::new(10, 30, 13, 2)),
@@ -1538,13 +1538,13 @@ fn b90_wave5_firewall_simd_zone_index_l7_and_multicast_failure_mask() {
         ],
         2,
     );
-    m2.routing.static_routes.push(StaticRoute::new(
+    m2.routing_mut().static_routes.push(StaticRoute::new(
         "10.255.30.1/32".parse().expect("p"),
         StaticRouteNextHop::Ip {
             address: IpAddr::V4(Ipv4Addr::new(10, 30, 12, 1)),
         },
     ));
-    m2.routing.static_routes.push(StaticRoute::new(
+    m2.routing_mut().static_routes.push(StaticRoute::new(
         "10.255.30.3/32".parse().expect("p"),
         StaticRouteNextHop::Ip {
             address: IpAddr::V4(Ipv4Addr::new(10, 30, 23, 2)),
@@ -1560,7 +1560,7 @@ fn b90_wave5_firewall_simd_zone_index_l7_and_multicast_failure_mask() {
         ],
         3,
     );
-    m3.routing.static_routes.push(StaticRoute::new(
+    m3.routing_mut().static_routes.push(StaticRoute::new(
         "10.255.30.1/32".parse().expect("p"),
         StaticRouteNextHop::Ip {
             address: IpAddr::V4(Ipv4Addr::new(10, 30, 13, 1)),

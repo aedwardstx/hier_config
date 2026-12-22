@@ -264,7 +264,7 @@ mod ir_cov_tests {
 
         // Routing: all keyed vecs + BTreeMap<String> + BTreeMap<u32> + static_routes.
         {
-            let r = &mut before.routing;
+            let r = before.routing_mut();
             r.bfd_profiles.insert(
                 "FAST".to_string(),
                 BfdProfile {
@@ -426,7 +426,7 @@ mod ir_cov_tests {
 
         // Routing mutations: add/remove/modify across keyed vecs and maps.
         {
-            let r = &mut after.routing;
+            let r = after.routing_mut();
             r.bfd_profiles.remove("OLD");
             r.bfd_profiles.insert(
                 "NEW_BFD".to_string(),

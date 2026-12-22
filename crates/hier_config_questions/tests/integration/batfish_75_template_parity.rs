@@ -138,7 +138,7 @@ fn build_multi_protocol_snapshot() -> NetworkSnapshot {
                 area,
             });
         }
-        cfg.routing.ospf_processes.push(ospf);
+        cfg.routing_mut().ospf_processes.push(ospf);
         let mut bgp = BgpProcess::new(asn);
         for &(peer, ras, imp, enabled) in nbrs {
             let mut n = BgpNeighbor::new(peer.parse().expect("peer"));
@@ -147,7 +147,7 @@ fn build_multi_protocol_snapshot() -> NetworkSnapshot {
             n.enabled = (!enabled).then_some(false);
             bgp.neighbors.insert(n.peer_ip, n);
         }
-        cfg.routing.bgp_processes.push(bgp);
+        cfg.routing_mut().bgp_processes.push(bgp);
         cfg
     };
 
@@ -200,9 +200,11 @@ fn build_multi_protocol_snapshot() -> NetworkSnapshot {
             statements: vec![stmt10, stmt20],
         },
     );
-    r1.routing
-        .static_routes
-        .push(static_route_ip(DEFAULT_VRF, "198.51.100.0/24", "10.0.12.2"));
+    r1.routing_mut().static_routes.push(static_route_ip(
+        DEFAULT_VRF,
+        "198.51.100.0/24",
+        "10.0.12.2",
+    ));
 
     let r2 = mk_node(
         "r2",

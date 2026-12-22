@@ -72,13 +72,13 @@ fn finish_dp_pass2_convergence_down_tunnel_remote_sdwan_egress_acl_mtu_null_eigr
         .security_mut()
         .ingress_ipv4_acl = Some("BLOCK_TUN_SDWAN".into());
 
-    r1.routing.static_routes.push(StaticRoute::new(
+    r1.routing_mut().static_routes.push(StaticRoute::new(
         ipp("10.2.2.2/32"),
         StaticRouteNextHop::Ip {
             address: "10.0.12.2".parse().expect("ip"),
         },
     ));
-    r2.routing.static_routes.push(StaticRoute::new(
+    r2.routing_mut().static_routes.push(StaticRoute::new(
         ipp("10.1.1.1/32"),
         StaticRouteNextHop::Ip {
             address: "10.0.12.1".parse().expect("ip"),
@@ -100,7 +100,7 @@ fn finish_dp_pass2_convergence_down_tunnel_remote_sdwan_egress_acl_mtu_null_eigr
     n_with_recip.update_source = Some("Loopback0".into());
     n_with_recip.ebgp_multihop = Some(2);
     bgp1.neighbors.insert(n_with_recip.peer_ip, n_with_recip);
-    r1.routing.bgp_processes.push(bgp1);
+    r1.routing_mut().bgp_processes.push(bgp1);
 
     let mut bgp2 = BgpProcess::new(65002);
     bgp2.router_id = Some(Ipv4Addr::new(10, 2, 2, 2));
@@ -109,7 +109,7 @@ fn finish_dp_pass2_convergence_down_tunnel_remote_sdwan_egress_acl_mtu_null_eigr
     n2_recip.update_source = Some("Tunnel1".into());
     n2_recip.ebgp_multihop = Some(2);
     bgp2.neighbors.insert(n2_recip.peer_ip, n2_recip);
-    r2.routing.bgp_processes.push(bgp2);
+    r2.routing_mut().bgp_processes.push(bgp2);
 
     // SD-WAN color on r1 & r2 (r1 -> r2 blocked by BLOCK_TUN_SDWAN on r2!)
     r1.overlays_mut().sdwan_overlay = Some(
@@ -124,10 +124,10 @@ fn finish_dp_pass2_convergence_down_tunnel_remote_sdwan_egress_acl_mtu_null_eigr
     // EIGRP on r1 & r2 with mismatched `eigrp_auth_keychain`
     let mut e1 = EigrpProcess::new(100);
     e1.networks.push(EigrpNetwork::new(v4p("10.0.12.0/30")));
-    r1.routing.eigrp_processes.push(e1);
+    r1.routing_mut().eigrp_processes.push(e1);
     let mut e2 = EigrpProcess::new(100);
     e2.networks.push(EigrpNetwork::new(v4p("10.0.12.0/30")));
-    r2.routing.eigrp_processes.push(e2);
+    r2.routing_mut().eigrp_processes.push(e2);
 
     let mut d1 = NeutralDeviceConfig::from_model(r1);
     d1.vendor_ext_mut(Platform::Generic)
@@ -191,7 +191,7 @@ fn finish_dp_pass2_convergence_down_tunnel_remote_sdwan_egress_acl_mtu_null_eigr
             make_iface("eth0", Some("10.0.2.2/30"), None, None),
         );
 
-        a.routing.static_routes.push(StaticRoute::new(
+        a.routing_mut().static_routes.push(StaticRoute::new(
             ipp("10.255.0.2/32"),
             if mode == 1 {
                 StaticRouteNextHop::Discard
@@ -201,19 +201,19 @@ fn finish_dp_pass2_convergence_down_tunnel_remote_sdwan_egress_acl_mtu_null_eigr
                 }
             },
         ));
-        m.routing.static_routes.push(StaticRoute::new(
+        m.routing_mut().static_routes.push(StaticRoute::new(
             ipp("10.255.0.2/32"),
             StaticRouteNextHop::Ip {
                 address: "10.0.2.2".parse().expect("ip"),
             },
         ));
-        m.routing.static_routes.push(StaticRoute::new(
+        m.routing_mut().static_routes.push(StaticRoute::new(
             ipp("10.255.0.1/32"),
             StaticRouteNextHop::Ip {
                 address: "10.0.1.1".parse().expect("ip"),
             },
         ));
-        b.routing.static_routes.push(StaticRoute::new(
+        b.routing_mut().static_routes.push(StaticRoute::new(
             ipp("10.255.0.1/32"),
             StaticRouteNextHop::Ip {
                 address: "10.0.2.1".parse().expect("ip"),
@@ -254,7 +254,7 @@ fn finish_dp_pass2_convergence_down_tunnel_remote_sdwan_egress_acl_mtu_null_eigr
         na.update_source = Some("Loopback0".into());
         na.ebgp_multihop = Some(4);
         ba.neighbors.insert(na.peer_ip, na);
-        a.routing.bgp_processes.push(ba);
+        a.routing_mut().bgp_processes.push(ba);
 
         let mut bb = BgpProcess::new(65002);
         bb.router_id = Some(Ipv4Addr::new(10, 255, 0, 2));
@@ -263,7 +263,7 @@ fn finish_dp_pass2_convergence_down_tunnel_remote_sdwan_egress_acl_mtu_null_eigr
         nb.update_source = Some("Loopback0".into());
         nb.ebgp_multihop = Some(4);
         bb.neighbors.insert(nb.peer_ip, nb);
-        b.routing.bgp_processes.push(bb);
+        b.routing_mut().bgp_processes.push(bb);
 
         let mut l1_m = Layer1Topology::new();
         l1_m.add_edge(Layer1Edge::new(
@@ -318,12 +318,12 @@ fn finish_dp_pass2_convergence_down_tunnel_remote_sdwan_egress_acl_mtu_null_eigr
     let mut nu1 = BgpNeighbor::new(IpAddr::V4(Ipv4Addr::new(10, 77, 0, 2)));
     nu1.remote_as = Some(65002);
     bu1.neighbors.insert(nu1.peer_ip, nu1);
-    u1.routing.bgp_processes.push(bu1);
+    u1.routing_mut().bgp_processes.push(bu1);
     let mut bu2 = BgpProcess::new(65002);
     let mut nu2 = BgpNeighbor::new(IpAddr::V4(Ipv4Addr::new(10, 77, 0, 1)));
     nu2.remote_as = Some(65001);
     bu2.neighbors.insert(nu2.peer_ip, nu2);
-    u2.routing.bgp_processes.push(bu2);
+    u2.routing_mut().bgp_processes.push(bu2);
     let snap_u = NetworkSnapshot::new()
         .with_device("u1", NeutralDeviceConfig::from_model(u1))
         .with_device("u2", NeutralDeviceConfig::from_model(u2));
@@ -413,7 +413,7 @@ fn finish_dp_pass2_traceroute_ipv6_nd_source_ip_srv6_enddt_endx_and_tunnel_edge(
         ..TunnelConfig::default()
     }));
     r2.interfaces.insert("Tunnel0".into(), t2);
-    r1.routing.static_routes.push(StaticRoute::new(
+    r1.routing_mut().static_routes.push(StaticRoute::new(
         ipp("192.168.50.0/24"),
         StaticRouteNextHop::Interface {
             interface: "Tunnel0".into(),
@@ -492,7 +492,7 @@ fn finish_dp_pass2_traceroute_ipv6_nd_source_ip_srv6_enddt_endx_and_tunnel_edge(
         }
         let mut isis = IsisProcess::new("CORE");
         isis.net_address = IsisNetAddress::parse(&format!("49.0001.0000.0000.{idx:04}.00"));
-        cfg.routing.isis_processes.push(isis);
+        cfg.routing_mut().isis_processes.push(isis);
         let srv6 = cfg.srv6_mut();
         srv6.enabled = true;
         srv6.locators.insert(
@@ -539,19 +539,19 @@ fn finish_dp_pass2_traceroute_ipv6_nd_source_ip_srv6_enddt_endx_and_tunnel_edge(
         next_hop: None,
         egress_iface: None,
     });
-    s1.routing.static_routes.push(StaticRoute::new(
+    s1.routing_mut().static_routes.push(StaticRoute::new(
         ipp("fc00:0:2::/48"),
         StaticRouteNextHop::Ip {
             address: "2001:db8:12::2".parse().expect("v6"),
         },
     ));
-    s1.routing.static_routes.push(StaticRoute::new(
+    s1.routing_mut().static_routes.push(StaticRoute::new(
         ipp("fc00:0:3::/48"),
         StaticRouteNextHop::Ip {
             address: "2001:db8:12::2".parse().expect("v6"),
         },
     ));
-    s2.routing.static_routes.push(StaticRoute::new(
+    s2.routing_mut().static_routes.push(StaticRoute::new(
         ipp("fc00:0:3::/48"),
         StaticRouteNextHop::Ip {
             address: "2001:db8:23::2".parse().expect("v6"),
@@ -648,7 +648,7 @@ fn finish_dp_pass2_control_plane_cond_cross_vrf_adv_ext_9peer_tie_norib_and_stub
     let mut n1_v6 = BgpNeighbor::new("2001:db8:12::2".parse().expect("v6"));
     n1_v6.remote_as = Some(65002);
     b1.neighbors.insert(n1_v6.peer_ip, n1_v6);
-    r1.routing.bgp_processes.push(b1);
+    r1.routing_mut().bgp_processes.push(b1);
 
     // NO_RIB_VRF is deliberately NOT in r1.vrfs and has no interfaces -> local_rib is None!
     let mut b_norib = BgpProcess::new(65001).with_vrf("NO_RIB_VRF");
@@ -658,7 +658,7 @@ fn finish_dp_pass2_control_plane_cond_cross_vrf_adv_ext_9peer_tie_norib_and_stub
     let mut n_norib = BgpNeighbor::new(IpAddr::V4(Ipv4Addr::new(10, 0, 12, 2)));
     n_norib.remote_as = Some(65002);
     b_norib.neighbors.insert(n_norib.peer_ip, n_norib);
-    r1.routing.bgp_processes.push(b_norib);
+    r1.routing_mut().bgp_processes.push(b_norib);
 
     let mut b2 = BgpProcess::new(65002).with_vrf("VRF_B");
     b2.router_id = Some(Ipv4Addr::new(10, 0, 12, 2));
@@ -668,7 +668,7 @@ fn finish_dp_pass2_control_plane_cond_cross_vrf_adv_ext_9peer_tie_norib_and_stub
     let mut n2_v6 = BgpNeighbor::new("2001:db8:12::1".parse().expect("v6"));
     n2_v6.remote_as = Some(65001);
     b2.neighbors.insert(n2_v6.peer_ip, n2_v6);
-    r2.routing.bgp_processes.push(b2);
+    r2.routing_mut().bgp_processes.push(b2);
 
     let mut l1 = Layer1Topology::new();
     l1.add_edge(Layer1Edge::new(
@@ -715,7 +715,7 @@ fn finish_dp_pass2_control_plane_cond_cross_vrf_adv_ext_9peer_tie_norib_and_stub
         let mut pn = BgpNeighbor::new(IpAddr::V4(Ipv4Addr::new(10, 50, p, 1)));
         pn.remote_as = Some(65000);
         pb.neighbors.insert(pn.peer_ip, pn);
-        peer.routing.bgp_processes.push(pb);
+        peer.routing_mut().bgp_processes.push(pb);
 
         l1_9.add_edge(Layer1Edge::new(
             NodeInterface::new("rx", &rx_if),
@@ -723,7 +723,7 @@ fn finish_dp_pass2_control_plane_cond_cross_vrf_adv_ext_9peer_tie_norib_and_stub
         ));
         snap_9 = snap_9.with_device(&pname, NeutralDeviceConfig::from_model(peer));
     }
-    rx.routing.bgp_processes.push(rx_bgp);
+    rx.routing_mut().bgp_processes.push(rx_bgp);
     snap_9 = snap_9
         .with_device("rx", NeutralDeviceConfig::from_model(rx))
         .with_layer1(l1_9);
@@ -751,7 +751,7 @@ fn finish_dp_pass2_control_plane_cond_cross_vrf_adv_ext_9peer_tie_norib_and_stub
     hub_bgp.router_id = Some(Ipv4Addr::new(10, 255, 0, 1));
     for p in 1u8..=70 {
         let pfx = format!("198.18.{p}.0/24");
-        hub.routing.static_routes.push(StaticRoute::new(
+        hub.routing_mut().static_routes.push(StaticRoute::new(
             ipp(&pfx),
             StaticRouteNextHop::Interface {
                 interface: "Loopback0".into(),
@@ -790,7 +790,7 @@ fn finish_dp_pass2_control_plane_cond_cross_vrf_adv_ext_9peer_tie_norib_and_stub
             prefix: v4p("10.0.0.0/8"),
             area: 0,
         });
-        sp.routing.ospf_processes.push(so);
+        sp.routing_mut().ospf_processes.push(so);
 
         let mut sb = BgpProcess::new(sas);
         sb.router_id = Some(Ipv4Addr::new(10, 200, i, 1));
@@ -798,7 +798,7 @@ fn finish_dp_pass2_control_plane_cond_cross_vrf_adv_ext_9peer_tie_norib_and_stub
         let mut sn = BgpNeighbor::new(IpAddr::V4(Ipv4Addr::new(10, 100, i, 1)));
         sn.remote_as = Some(65000);
         sb.neighbors.insert(sn.peer_ip, sn);
-        sp.routing.bgp_processes.push(sb);
+        sp.routing_mut().bgp_processes.push(sb);
 
         l1_hs.add_edge(Layer1Edge::new(
             NodeInterface::new("hub", &hif),
@@ -806,8 +806,8 @@ fn finish_dp_pass2_control_plane_cond_cross_vrf_adv_ext_9peer_tie_norib_and_stub
         ));
         snap_hs = snap_hs.with_device(&sname, NeutralDeviceConfig::from_model(sp));
     }
-    hub.routing.ospf_processes.push(hub_ospf);
-    hub.routing.bgp_processes.push(hub_bgp);
+    hub.routing_mut().ospf_processes.push(hub_ospf);
+    hub.routing_mut().bgp_processes.push(hub_bgp);
     snap_hs = snap_hs
         .with_device("hub", NeutralDeviceConfig::from_model(hub))
         .with_layer1(l1_hs);
@@ -913,7 +913,7 @@ fn finish_dp_pass2_multicast_trace_snooping_rpf_and_no_pim() {
             make_iface("eth_rx", Some("10.2.0.1/24"), None, None),
         );
         // r2 unicast route to 10.1.0.0/24 goes via eth1 (10.0.2.1), while PIM join/mcast arrives on eth0!
-        r2.routing.static_routes.push(StaticRoute::new(
+        r2.routing_mut().static_routes.push(StaticRoute::new(
             ipp("10.1.0.0/24"),
             StaticRouteNextHop::Ip {
                 address: "10.0.2.1".parse().expect("ip"),
@@ -1039,19 +1039,19 @@ fn finish_dp_pass3_convergence_fib_deliver_to_subnet_and_remote_down_tunnel_no_r
         make_iface("eth0", Some("10.0.23.2/30"), None, None),
     );
 
-    r1.routing.static_routes.push(StaticRoute::new(
+    r1.routing_mut().static_routes.push(StaticRoute::new(
         ipp("10.0.23.0/30"),
         StaticRouteNextHop::Ip {
             address: "10.0.12.2".parse().expect("ip"),
         },
     ));
-    r2.routing.static_routes.push(StaticRoute::new(
+    r2.routing_mut().static_routes.push(StaticRoute::new(
         ipp("10.255.0.1/32"),
         StaticRouteNextHop::Ip {
             address: "10.0.12.1".parse().expect("ip"),
         },
     ));
-    r3.routing.static_routes.push(StaticRoute::new(
+    r3.routing_mut().static_routes.push(StaticRoute::new(
         ipp("10.255.0.1/32"),
         StaticRouteNextHop::Ip {
             address: "10.0.23.1".parse().expect("ip"),
@@ -1065,7 +1065,7 @@ fn finish_dp_pass3_convergence_fib_deliver_to_subnet_and_remote_down_tunnel_no_r
     n1.update_source = Some("Loopback0".into());
     n1.ebgp_multihop = Some(3);
     b1.neighbors.insert(n1.peer_ip, n1);
-    r1.routing.bgp_processes.push(b1);
+    r1.routing_mut().bgp_processes.push(b1);
 
     let mut b3 = BgpProcess::new(65003);
     b3.router_id = Some(Ipv4Addr::new(10, 0, 23, 2));
@@ -1073,7 +1073,7 @@ fn finish_dp_pass3_convergence_fib_deliver_to_subnet_and_remote_down_tunnel_no_r
     n3.remote_as = Some(65001);
     n3.ebgp_multihop = Some(3);
     b3.neighbors.insert(n3.peer_ip, n3);
-    r3.routing.bgp_processes.push(b3);
+    r3.routing_mut().bgp_processes.push(b3);
 
     let mut l1 = Layer1Topology::new();
     l1.add_edge(Layer1Edge::new(
@@ -1129,7 +1129,7 @@ fn finish_dp_pass3_convergence_fib_deliver_to_subnet_and_remote_down_tunnel_no_r
     n_down.remote_as = Some(65002);
     n_down.update_source = Some("Loopback0".into());
     n_down.ebgp_multihop = Some(2);
-    r1.routing.bgp_processes[0]
+    r1.routing_mut().bgp_processes[0]
         .neighbors
         .insert(n_down.peer_ip, n_down);
 
@@ -1184,7 +1184,7 @@ fn finish_dp_pass3_traceroute_4node_mpls_transit_fail_explicit_null_missing_lfib
         let mut isis = IsisProcess::new("CORE");
         isis.net_address = IsisNetAddress::parse(&format!("49.0001.0000.0000.{idx:04}.00"));
         isis.sr_mpls_enabled = true;
-        cfg.routing.isis_processes.push(isis);
+        cfg.routing_mut().isis_processes.push(isis);
         cfg.mpls_mut().srgb = Some(LabelBlock {
             start: 16000,
             end: 23999,
@@ -1291,7 +1291,7 @@ fn finish_dp_pass3_traceroute_4node_mpls_transit_fail_explicit_null_missing_lfib
         }
         let mut isis = IsisProcess::new("CORE");
         isis.net_address = IsisNetAddress::parse(&format!("49.0001.0000.0000.{idx:04}.00"));
-        cfg.routing.isis_processes.push(isis);
+        cfg.routing_mut().isis_processes.push(isis);
         let srv6 = cfg.srv6_mut();
         srv6.enabled = true;
         srv6.encap_source_address = Some(format!("fc00:0:{idx:x}::1").parse().expect("v6"));
@@ -1361,19 +1361,19 @@ fn finish_dp_pass3_traceroute_4node_mpls_transit_fail_explicit_null_missing_lfib
             },
         }],
     });
-    s1.routing.static_routes.push(StaticRoute::new(
+    s1.routing_mut().static_routes.push(StaticRoute::new(
         ipp("fc00:0:2::/48"),
         StaticRouteNextHop::Ip {
             address: "2001:db8:12::2".parse().expect("v6"),
         },
     ));
-    s1.routing.static_routes.push(StaticRoute::new(
+    s1.routing_mut().static_routes.push(StaticRoute::new(
         ipp("fc00:0:3::/48"),
         StaticRouteNextHop::Ip {
             address: "2001:db8:12::2".parse().expect("v6"),
         },
     ));
-    s2.routing.static_routes.push(StaticRoute::new(
+    s2.routing_mut().static_routes.push(StaticRoute::new(
         ipp("fc00:0:3::/48"),
         StaticRouteNextHop::Ip {
             address: "2001:db8:23::2".parse().expect("v6"),
@@ -1452,7 +1452,7 @@ fn finish_dp_pass3_control_plane_advertise_external_ibgp_best_ebgp_backup() {
         "eth0".into(),
         make_iface("eth0", Some("10.0.3.2/30"), None, None),
     );
-    r2.routing.static_routes.push(StaticRoute::new(
+    r2.routing_mut().static_routes.push(StaticRoute::new(
         ipp("10.0.1.0/30"),
         StaticRouteNextHop::Ip {
             address: "10.0.3.1".parse().expect("ip"),
@@ -1479,7 +1479,7 @@ fn finish_dp_pass3_control_plane_advertise_external_ibgp_best_ebgp_backup() {
     let mut n_e = BgpNeighbor::new(IpAddr::V4(Ipv4Addr::new(10, 0, 1, 2)));
     n_e.remote_as = Some(65001);
     b_ext.neighbors.insert(n_e.peer_ip, n_e);
-    ext.routing.bgp_processes.push(b_ext);
+    ext.routing_mut().bgp_processes.push(b_ext);
 
     let mut b_isrc = BgpProcess::new(65001);
     b_isrc.router_id = Some(Ipv4Addr::new(10, 0, 2, 1));
@@ -1488,7 +1488,7 @@ fn finish_dp_pass3_control_plane_advertise_external_ibgp_best_ebgp_backup() {
     n_is.remote_as = Some(65001);
     n_is.export_policy = Some("SET_LP_200".into());
     b_isrc.neighbors.insert(n_is.peer_ip, n_is);
-    ibgp_src.routing.bgp_processes.push(b_isrc);
+    ibgp_src.routing_mut().bgp_processes.push(b_isrc);
 
     let mut b_r1 = BgpProcess::new(65001);
     b_r1.router_id = Some(Ipv4Addr::new(10, 0, 3, 1));
@@ -1503,14 +1503,14 @@ fn finish_dp_pass3_control_plane_advertise_external_ibgp_best_ebgp_backup() {
     n1_r2.advertise_external = true;
     n1_r2.next_hop_self = true;
     b_r1.neighbors.insert(n1_r2.peer_ip, n1_r2);
-    r1.routing.bgp_processes.push(b_r1);
+    r1.routing_mut().bgp_processes.push(b_r1);
 
     let mut b_r2 = BgpProcess::new(65001);
     b_r2.router_id = Some(Ipv4Addr::new(10, 0, 3, 2));
     let mut n2_r1 = BgpNeighbor::new(IpAddr::V4(Ipv4Addr::new(10, 0, 3, 1)));
     n2_r1.remote_as = Some(65001);
     b_r2.neighbors.insert(n2_r1.peer_ip, n2_r1);
-    r2.routing.bgp_processes.push(b_r2);
+    r2.routing_mut().bgp_processes.push(b_r2);
 
     let mut l1 = Layer1Topology::new();
     l1.add_edge(Layer1Edge::new(

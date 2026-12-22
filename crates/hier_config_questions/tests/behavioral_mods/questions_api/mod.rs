@@ -95,7 +95,7 @@ fn build_neutral_fleet() -> (BTreeMap<String, NeutralDeviceConfig>, Layer1Topolo
         prefix: "10.0.0.0/8".parse().expect("ospf net"),
         area: 0,
     });
-    r1.routing.ospf_processes.push(ospf1);
+    r1.routing_mut().ospf_processes.push(ospf1);
 
     let mut bgp1 = BgpProcess::new(65001);
     bgp1.router_id = Some(Ipv4Addr::new(10, 1, 1, 1));
@@ -104,7 +104,7 @@ fn build_neutral_fleet() -> (BTreeMap<String, NeutralDeviceConfig>, Layer1Topolo
     nbr1.remote_as = Some(65002);
     bgp1.neighbors
         .insert(IpAddr::V4(Ipv4Addr::new(10, 0, 12, 2)), nbr1);
-    r1.routing.bgp_processes.push(bgp1);
+    r1.routing_mut().bgp_processes.push(bgp1);
 
     r1.security_mut().ipv4_acls.insert(
         "EDGE_OUT",
@@ -173,14 +173,14 @@ fn build_neutral_fleet() -> (BTreeMap<String, NeutralDeviceConfig>, Layer1Topolo
         prefix: "10.0.0.0/8".parse().expect("ospf net"),
         area: 0,
     });
-    r2.routing.ospf_processes.push(ospf2);
+    r2.routing_mut().ospf_processes.push(ospf2);
     let mut bgp2 = BgpProcess::new(65002);
     bgp2.router_id = Some(Ipv4Addr::new(10, 2, 2, 2));
     let mut nbr2 = BgpNeighbor::new(IpAddr::V4(Ipv4Addr::new(10, 0, 12, 1)));
     nbr2.remote_as = Some(65001);
     bgp2.neighbors
         .insert(IpAddr::V4(Ipv4Addr::new(10, 0, 12, 1)), nbr2);
-    r2.routing.bgp_processes.push(bgp2);
+    r2.routing_mut().bgp_processes.push(bgp2);
     devices.insert("r2".into(), NeutralDeviceConfig::from_model(r2));
 
     // r3: destination router
@@ -206,8 +206,8 @@ fn build_neutral_fleet() -> (BTreeMap<String, NeutralDeviceConfig>, Layer1Topolo
         prefix: "10.0.0.0/8".parse().expect("ospf net"),
         area: 0,
     });
-    r3.routing.ospf_processes.push(ospf3);
-    r3.routing.static_routes.push(StaticRoute::new(
+    r3.routing_mut().ospf_processes.push(ospf3);
+    r3.routing_mut().static_routes.push(StaticRoute::new(
         "192.0.2.0/24".parse().expect("static pfx"),
         StaticRouteNextHop::Ip {
             address: IpAddr::V4(Ipv4Addr::new(10, 0, 23, 1)),

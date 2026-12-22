@@ -131,13 +131,13 @@ fn build_route_questions_snapshot(block_on_r3: bool) -> NetworkSnapshot {
     r1_blue.l3_mut().vrf = Some(BLUE_VRF.into());
     r1.interfaces.insert("Ethernet3".into(), r1_blue);
 
-    r1.routing.static_routes.push(make_static(
+    r1.routing_mut().static_routes.push(make_static(
         DEFAULT_VRF,
         "198.51.100.0/25",
         StaticRouteNextHop::Discard,
         Some(666),
     ));
-    r1.routing.static_routes.push(make_static(
+    r1.routing_mut().static_routes.push(make_static(
         BLUE_VRF,
         "203.0.113.0/24",
         StaticRouteNextHop::NextVrf {
@@ -146,7 +146,7 @@ fn build_route_questions_snapshot(block_on_r3: bool) -> NetworkSnapshot {
         Some(42),
     ));
 
-    r1.routing.ospf_processes.push(ospf_proc(
+    r1.routing_mut().ospf_processes.push(ospf_proc(
         Ipv4Addr::new(192, 0, 2, 1),
         &["10.0.12.0/30", "10.0.13.0/30"],
     ));
@@ -177,7 +177,7 @@ fn build_route_questions_snapshot(block_on_r3: bool) -> NetworkSnapshot {
     bgp1.networks.push(ip_pfx("192.0.2.1/32"));
     add_bgp_peer(&mut bgp1, "10.0.12.2", 65_002, Some("EXP_TO_R2"));
     add_bgp_peer(&mut bgp1, "10.0.13.2", 65_002, Some("EXP_TO_R3"));
-    r1.routing.bgp_processes.push(bgp1);
+    r1.routing_mut().bgp_processes.push(bgp1);
 
     // --- r2 (AS 65002) ---
     let mut r2 = named_config("r2");
@@ -189,7 +189,7 @@ fn build_route_questions_snapshot(block_on_r3: bool) -> NetworkSnapshot {
             ("Ethernet2", "10.0.24.1/30"),
         ],
     );
-    r2.routing.ospf_processes.push(ospf_proc(
+    r2.routing_mut().ospf_processes.push(ospf_proc(
         Ipv4Addr::new(192, 0, 2, 2),
         &["192.0.2.2/32", "10.0.12.0/30"],
     ));
@@ -197,7 +197,7 @@ fn build_route_questions_snapshot(block_on_r3: bool) -> NetworkSnapshot {
     bgp2.router_id = Some(Ipv4Addr::new(192, 0, 2, 2));
     add_bgp_peer(&mut bgp2, "10.0.12.1", 65_001, None);
     add_bgp_peer(&mut bgp2, "10.0.24.2", 65_004, None);
-    r2.routing.bgp_processes.push(bgp2);
+    r2.routing_mut().bgp_processes.push(bgp2);
 
     // --- r3 (AS 65002) ---
     let mut r3 = named_config("r3");
@@ -225,7 +225,7 @@ fn build_route_questions_snapshot(block_on_r3: bool) -> NetworkSnapshot {
     }
     r3.interfaces.insert("Ethernet1".into(), r3_e1);
     add_v4(&mut r3, "Ethernet2", "10.0.34.1/30");
-    r3.routing.ospf_processes.push(ospf_proc(
+    r3.routing_mut().ospf_processes.push(ospf_proc(
         Ipv4Addr::new(192, 0, 2, 3),
         &["192.0.2.3/32", "10.0.13.0/30"],
     ));
@@ -233,7 +233,7 @@ fn build_route_questions_snapshot(block_on_r3: bool) -> NetworkSnapshot {
     bgp3.router_id = Some(Ipv4Addr::new(192, 0, 2, 3));
     add_bgp_peer(&mut bgp3, "10.0.13.1", 65_001, None);
     add_bgp_peer(&mut bgp3, "10.0.34.2", 65_004, None);
-    r3.routing.bgp_processes.push(bgp3);
+    r3.routing_mut().bgp_processes.push(bgp3);
 
     // --- r4 (AS 65004) ---
     let mut r4 = named_config("r4");
@@ -300,7 +300,7 @@ fn build_route_questions_snapshot(block_on_r3: bool) -> NetworkSnapshot {
 
     add_bgp_peer(&mut bgp4, "10.0.24.1", 65_002, Some("TO_R2"));
     add_bgp_peer(&mut bgp4, "10.0.34.1", 65_002, Some("TO_R3"));
-    r4.routing.bgp_processes.push(bgp4);
+    r4.routing_mut().bgp_processes.push(bgp4);
 
     snap_from_models([("r1", r1), ("r2", r2), ("r3", r3), ("r4", r4)])
 }
@@ -645,7 +645,9 @@ fn bgp_session_compatibility_does_not_unpack_vrf_ribs() {
             add_v4(&mut cfg, ifn, cidr);
         }
         if !ospf_nets.is_empty() {
-            cfg.routing.ospf_processes.push(ospf_proc(rid, ospf_nets));
+            cfg.routing_mut()
+                .ospf_processes
+                .push(ospf_proc(rid, ospf_nets));
         }
         let mut bgp = BgpProcess::new(asn);
         bgp.router_id = Some(rid);
@@ -656,7 +658,7 @@ fn bgp_session_compatibility_does_not_unpack_vrf_ribs() {
             n.ebgp_multihop = mhop;
             bgp.neighbors.insert(n.peer_ip, n);
         }
-        cfg.routing.bgp_processes.push(bgp);
+        cfg.routing_mut().bgp_processes.push(bgp);
         cfg
     };
 
@@ -674,7 +676,7 @@ fn bgp_session_compatibility_does_not_unpack_vrf_ribs() {
             ("192.0.2.3", 65_002, Some("Loopback0"), Some(2)),
         ],
     );
-    r1.routing.static_routes.push(make_static(
+    r1.routing_mut().static_routes.push(make_static(
         DEFAULT_VRF,
         "192.0.2.3/32",
         StaticRouteNextHop::Discard,

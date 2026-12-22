@@ -63,7 +63,7 @@ fn build_fabric_snapshot() -> NetworkSnapshot {
             pre_shared_key: Some(SecretValue::new("top-secret-psk")),
         }));
         leaf.interfaces.insert("Tunnel0".into(), tun);
-        leaf.routing.static_routes.push(static_route_ip(
+        leaf.routing_mut().static_routes.push(static_route_ip(
             DEFAULT_VRF,
             &format!("192.0.2.{peer_lo}/32"),
             &format!("198.51.100.{peer_eth}"),

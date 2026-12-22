@@ -27,7 +27,7 @@ fn b90_rib_tracks_ecmp_recursive_and_host_ribs() {
         .insert("TENANT_A".into(), VrfConfig::new("TENANT_A"));
 
     // Tracks: interface line-protocol (up & down), route reachability (exact, LPM, missing VRF), IP SLA
-    cfg.routing.track_objects.insert(
+    cfg.routing_mut().track_objects.insert(
         1,
         TrackObject {
             id: 1,
@@ -37,7 +37,7 @@ fn b90_rib_tracks_ecmp_recursive_and_host_ribs() {
             default_up: true,
         },
     );
-    cfg.routing.track_objects.insert(
+    cfg.routing_mut().track_objects.insert(
         2,
         TrackObject {
             id: 2,
@@ -47,7 +47,7 @@ fn b90_rib_tracks_ecmp_recursive_and_host_ribs() {
             default_up: true,
         },
     );
-    cfg.routing.track_objects.insert(
+    cfg.routing_mut().track_objects.insert(
         3,
         TrackObject {
             id: 3,
@@ -58,7 +58,7 @@ fn b90_rib_tracks_ecmp_recursive_and_host_ribs() {
             default_up: true,
         },
     );
-    cfg.routing.track_objects.insert(
+    cfg.routing_mut().track_objects.insert(
         4,
         TrackObject {
             id: 4,
@@ -69,7 +69,7 @@ fn b90_rib_tracks_ecmp_recursive_and_host_ribs() {
             default_up: true,
         },
     );
-    cfg.routing.track_objects.insert(
+    cfg.routing_mut().track_objects.insert(
         5,
         TrackObject {
             id: 5,
@@ -80,7 +80,7 @@ fn b90_rib_tracks_ecmp_recursive_and_host_ribs() {
             default_up: true,
         },
     );
-    cfg.routing.track_objects.insert(
+    cfg.routing_mut().track_objects.insert(
         6,
         TrackObject {
             id: 6,
@@ -102,7 +102,7 @@ fn b90_rib_tracks_ecmp_recursive_and_host_ribs() {
     sr1.admin_distance = Some(1);
     sr1.tag = Some(100);
     sr1.track_id = Some(1);
-    cfg.routing.static_routes.push(sr1);
+    cfg.routing_mut().static_routes.push(sr1);
 
     let mut sr2 = make_static(
         "192.0.2.0/24",
@@ -112,7 +112,7 @@ fn b90_rib_tracks_ecmp_recursive_and_host_ribs() {
     );
     sr2.admin_distance = Some(1);
     sr2.tag = Some(100);
-    cfg.routing.static_routes.push(sr2);
+    cfg.routing_mut().static_routes.push(sr2);
 
     let mut sr_backup = make_static(
         "192.0.2.0/24",
@@ -121,34 +121,34 @@ fn b90_rib_tracks_ecmp_recursive_and_host_ribs() {
         },
     );
     sr_backup.admin_distance = Some(200);
-    cfg.routing.static_routes.push(sr_backup);
+    cfg.routing_mut().static_routes.push(sr_backup);
 
-    cfg.routing.static_routes.push(make_static(
+    cfg.routing_mut().static_routes.push(make_static(
         "198.51.100.0/24",
         StaticRouteNextHop::Ip {
             address: IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)),
         },
     ));
-    cfg.routing.static_routes.push(make_static(
+    cfg.routing_mut().static_routes.push(make_static(
         "203.0.113.0/24",
         StaticRouteNextHop::Ip {
             address: IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1)),
         },
     ));
     // Unresolvable recursive loop
-    cfg.routing.static_routes.push(make_static(
+    cfg.routing_mut().static_routes.push(make_static(
         "172.16.1.0/24",
         StaticRouteNextHop::Ip {
             address: IpAddr::V4(Ipv4Addr::new(172, 16, 2, 1)),
         },
     ));
-    cfg.routing.static_routes.push(make_static(
+    cfg.routing_mut().static_routes.push(make_static(
         "172.16.2.0/24",
         StaticRouteNextHop::Ip {
             address: IpAddr::V4(Ipv4Addr::new(172, 16, 1, 1)),
         },
     ));
-    cfg.routing
+    cfg.routing_mut()
         .static_routes
         .push(make_static("192.168.99.0/24", StaticRouteNextHop::Discard));
 
@@ -159,7 +159,7 @@ fn b90_rib_tracks_ecmp_recursive_and_host_ribs() {
         },
     );
     sr_down.track_id = Some(2);
-    cfg.routing.static_routes.push(sr_down);
+    cfg.routing_mut().static_routes.push(sr_down);
 
     let mut sr_vrf = make_static(
         "192.0.2.0/24",
@@ -168,15 +168,15 @@ fn b90_rib_tracks_ecmp_recursive_and_host_ribs() {
         },
     );
     sr_vrf.vrf = "TENANT_A".into();
-    cfg.routing.static_routes.push(sr_vrf);
+    cfg.routing_mut().static_routes.push(sr_vrf);
 
-    cfg.routing.static_routes.push(make_static(
+    cfg.routing_mut().static_routes.push(make_static(
         "2001:db8:100::/48",
         StaticRouteNextHop::Ip {
             address: IpAddr::V6("2001:db8:1::2".parse().expect("v6")),
         },
     ));
-    cfg.routing.static_routes.push(make_static(
+    cfg.routing_mut().static_routes.push(make_static(
         "2001:db8:200::/48",
         StaticRouteNextHop::Ip {
             address: IpAddr::V6("2001:db8:100::1".parse().expect("v6")),
@@ -366,13 +366,13 @@ fn b90_route_arena_packing_forking_and_shared_rib_cache_masking() {
             } else {
                 IpAddr::V4(Ipv4Addr::new(192, 0, 2, 2))
             };
-            cfg.routing
+            cfg.routing_mut()
                 .static_routes
                 .push(StaticRoute::new(p, StaticRouteNextHop::Ip { address: nh }));
         }
         if diff {
             // Extra prefix only in b -> local_overrides
-            cfg.routing.static_routes.push(StaticRoute::new(
+            cfg.routing_mut().static_routes.push(StaticRoute::new(
                 ipp("10.51.1.0/24"),
                 StaticRouteNextHop::Ip {
                     address: IpAddr::V4(Ipv4Addr::new(198, 51, 100, 2)),
@@ -610,10 +610,12 @@ fn b90_isis_bfd_dis_l2_to_l1_leak_summaries_and_inter_process_redist() {
         timers: BfdTimers::new(50, 50, 3, false),
         authentication_key: Some("secret1".into()),
     };
-    r1.routing
+    r1.routing_mut()
         .bfd_profiles
         .insert("FAST".into(), bfd_prof.clone());
-    r2.routing.bfd_profiles.insert("FAST".into(), bfd_prof);
+    r2.routing_mut()
+        .bfd_profiles
+        .insert("FAST".into(), bfd_prof);
 
     let mut r1_e0 = make_iface(
         "Eth0",
@@ -651,7 +653,7 @@ fn b90_isis_bfd_dis_l2_to_l1_leak_summaries_and_inter_process_redist() {
     });
     r1.interfaces.insert("Loopback0".into(), r1_lo);
 
-    r1.routing.static_routes.push(make_static(
+    r1.routing_mut().static_routes.push(make_static(
         "172.16.10.0/24",
         StaticRouteNextHop::Interface {
             interface: "Loopback0".into(),
@@ -697,7 +699,7 @@ fn b90_isis_bfd_dis_l2_to_l1_leak_summaries_and_inter_process_redist() {
         acl: None,
         address_family: IsisAddressFamily::Both,
     });
-    r1.routing.isis_processes.push(proc1);
+    r1.routing_mut().isis_processes.push(proc1);
 
     let mut r2_e0 = make_iface(
         "Eth0",
@@ -730,7 +732,7 @@ fn b90_isis_bfd_dis_l2_to_l1_leak_summaries_and_inter_process_redist() {
     let mut proc2 = IsisProcess::new("CORE");
     proc2.net_address = IsisNetAddress::parse("49.0001.0100.0200.2002.00");
     proc2.level = IsisLevel::Level1_2;
-    r2.routing.isis_processes.push(proc2);
+    r2.routing_mut().isis_processes.push(proc2);
 
     let b1 = resolve_isis_interface_binding(&r1, "Eth0").expect("r1 Eth0 isis");
     let b2 = resolve_isis_interface_binding(&r2, "Eth0").expect("r2 Eth0 isis");
@@ -806,9 +808,9 @@ fn b90_ipv6_ospfv3_and_bgp_v6_direct_tables() {
     ospf3_1.router_id = Some(Ipv4Addr::new(1, 1, 1, 1));
     ospf3_1.redistribute_connected = true;
     ospf3_1.redistribute_static = true;
-    r1.routing.ospfv3_processes.push(ospf3_1);
+    r1.routing_mut().ospfv3_processes.push(ospf3_1);
 
-    r1.routing.static_routes.push(make_static(
+    r1.routing_mut().static_routes.push(make_static(
         "2001:db8:100::/48",
         StaticRouteNextHop::Interface {
             interface: "Loopback0".into(),
@@ -826,7 +828,7 @@ fn b90_ipv6_ospfv3_and_bgp_v6_direct_tables() {
     v6_n1.next_hop_self = true;
     v6_af1.activated_neighbors.push(v6_n1);
     bgp1.ipv6_unicast = Some(v6_af1);
-    r1.routing.bgp_processes.push(bgp1);
+    r1.routing_mut().bgp_processes.push(bgp1);
 
     let mut r2_e0 = make_iface("Eth0", None, Some("2001:db8:12::2/64"), None);
     let mut o3_if2 = Ospfv3InterfaceConfig::new("1", 0);
@@ -839,7 +841,7 @@ fn b90_ipv6_ospfv3_and_bgp_v6_direct_tables() {
     );
     let mut ospf3_2 = Ospfv3Process::new("1");
     ospf3_2.router_id = Some(Ipv4Addr::new(2, 2, 2, 2));
-    r2.routing.ospfv3_processes.push(ospf3_2);
+    r2.routing_mut().ospfv3_processes.push(ospf3_2);
 
     let mut bgp2 = BgpProcess::new(65002);
     bgp2.router_id = Some(Ipv4Addr::new(2, 2, 2, 2));
@@ -852,7 +854,7 @@ fn b90_ipv6_ospfv3_and_bgp_v6_direct_tables() {
     let v6_n2 = BgpIpv6Neighbor::new(peer1_v6);
     v6_af2.activated_neighbors.push(v6_n2);
     bgp2.ipv6_unicast = Some(v6_af2);
-    r2.routing.bgp_processes.push(bgp2);
+    r2.routing_mut().bgp_processes.push(bgp2);
 
     assert!(is_ipv6_link_local("fe80::1".parse().expect("ll")));
     assert!(!is_ipv6_link_local("2001:db8::1".parse().expect("gua")));
@@ -940,7 +942,7 @@ fn b90_eigrp_and_rip_direct_tables_and_k_values() {
         "Loopback0".into(),
         make_iface("Loopback0", Some("172.20.1.1/24"), None, None),
     );
-    r1.routing.static_routes.push(make_static(
+    r1.routing_mut().static_routes.push(make_static(
         "198.51.100.0/24",
         StaticRouteNextHop::Interface {
             interface: "Loopback0".into(),
@@ -963,23 +965,23 @@ fn b90_eigrp_and_rip_direct_tables_and_k_values() {
     e1.auto_summary = true;
     e1.redistribute_static = true;
     e1.redistribute_static_policy = Some("EIGRP_REDIST".into());
-    r1.routing.eigrp_processes.push(e1);
+    r1.routing_mut().eigrp_processes.push(e1);
 
     let mut rip1 = RipProcess::new();
     rip1.networks.push(v4p("10.0.12.0/24"));
     rip1.networks.push(v4p("172.20.1.0/24"));
     rip1.redistribute_static = true;
     rip1.default_metric = Some(2);
-    r1.routing.rip_processes.push(rip1);
+    r1.routing_mut().rip_processes.push(rip1);
 
     let r2_e0 = make_iface("Eth0", Some("10.0.12.2/24"), None, None).with_bandwidth_kbps(100_000);
     r2.interfaces.insert("Eth0".into(), r2_e0);
     let mut e2 = EigrpProcess::new(100);
     e2.networks.push(EigrpNetwork::new(v4p("10.0.12.0/24")));
-    r2.routing.eigrp_processes.push(e2);
+    r2.routing_mut().eigrp_processes.push(e2);
     let mut rip2 = RipProcess::new();
     rip2.networks.push(v4p("10.0.12.0/24"));
-    r2.routing.rip_processes.push(rip2);
+    r2.routing_mut().rip_processes.push(rip2);
 
     assert!(!rip_matching_interfaces(&r1, &r1.routing.rip_processes[0]).is_empty());
 
@@ -1104,7 +1106,7 @@ fn b90_ospf_virtual_links_max_metric_nssa_and_default_originate() {
         }),
         ..OspfAdvancedConfig::default()
     }));
-    r0.routing.ospf_processes.push(o0);
+    r0.routing_mut().ospf_processes.push(o0);
 
     // r1: Area 0 + Area 1, virtual link to r2 (3.3.3.3) across transit Area 1
     let mut r1 = NeutralConfig::new().with_hostname("r1");
@@ -1141,7 +1143,7 @@ fn b90_ospf_virtual_links_max_metric_nssa_and_default_originate() {
         cost: Some(25),
     });
     o1.advanced = Some(Box::new(adv1));
-    r1.routing.ospf_processes.push(o1);
+    r1.routing_mut().ospf_processes.push(o1);
 
     // r2: Area 1 + Area 2 (NSSA), virtual link to r1 (2.2.2.2) across Area 1 -> promoted to ABR!
     let mut r2 = NeutralConfig::new().with_hostname("r2");
@@ -1176,7 +1178,7 @@ fn b90_ospf_virtual_links_max_metric_nssa_and_default_originate() {
         peer_router_id: Ipv4Addr::new(2, 2, 2, 2),
     });
     o2.advanced = Some(Box::new(adv2));
-    r2.routing.ospf_processes.push(o2);
+    r2.routing_mut().ospf_processes.push(o2);
 
     // r3: Area 2 (NSSA), redistributes static route with route-map
     let mut r3 = NeutralConfig::new().with_hostname("r3");
@@ -1188,7 +1190,7 @@ fn b90_ospf_virtual_links_max_metric_nssa_and_default_originate() {
         "Loopback0".into(),
         make_iface("Loopback0", Some("10.3.3.3/32"), None, None),
     );
-    r3.routing.static_routes.push(make_static(
+    r3.routing_mut().static_routes.push(make_static(
         "198.51.100.0/24",
         StaticRouteNextHop::Interface {
             interface: "Loopback0".into(),
@@ -1223,7 +1225,7 @@ fn b90_ospf_virtual_links_max_metric_nssa_and_default_originate() {
         },
     );
     o3.advanced = Some(Box::new(adv3));
-    r3.routing.ospf_processes.push(o3);
+    r3.routing_mut().ospf_processes.push(o3);
 
     let mut l1 = Layer1Topology::new();
     l1.add_edge(make_l1_edge("r0", "Eth0", "r1", "Eth0"));
@@ -1288,7 +1290,7 @@ fn b90_control_plane_34_device_stub_template_and_shared_fib() {
     // Advertise 80 shared BGP prefixes from hub (>= 64 threshold for `try_build_vrf_fib_from_remote_base`!)
     for p in 1u8..=80 {
         let pfx = format!("198.18.{p}.0/24");
-        hub.routing.static_routes.push(make_static(
+        hub.routing_mut().static_routes.push(make_static(
             &pfx,
             StaticRouteNextHop::Interface {
                 interface: "Loopback0".into(),
@@ -1329,7 +1331,7 @@ fn b90_control_plane_34_device_stub_template_and_shared_fib() {
             prefix: v4p("10.0.0.0/8"),
             area: 0,
         });
-        leaf.routing.ospf_processes.push(l_ospf);
+        leaf.routing_mut().ospf_processes.push(l_ospf);
 
         let mut l_bgp = BgpProcess::new(65000);
         l_bgp.router_id = Some(Ipv4Addr::new(10, 200, i, 1));
@@ -1338,14 +1340,14 @@ fn b90_control_plane_34_device_stub_template_and_shared_fib() {
         l_bgp
             .neighbors
             .insert(IpAddr::V4(Ipv4Addr::new(10, 100, i, 1)), l_nbr);
-        leaf.routing.bgp_processes.push(l_bgp);
+        leaf.routing_mut().bgp_processes.push(l_bgp);
 
         l1.add_edge(make_l1_edge("hub", &hub_if, &lname, "Eth0"));
         snap = snap.with_device(lname, NeutralDeviceConfig::from_model(leaf));
     }
 
-    hub.routing.ospf_processes.push(hub_ospf);
-    hub.routing.bgp_processes.push(hub_bgp);
+    hub.routing_mut().ospf_processes.push(hub_ospf);
+    hub.routing_mut().bgp_processes.push(hub_bgp);
     snap = snap
         .with_device("hub", NeutralDeviceConfig::from_model(hub))
         .with_layer1(l1);
@@ -1395,7 +1397,7 @@ fn b90_control_plane_bgp_deep_features_and_seeded_convergence() {
         "198.51.100.0/24",
         "203.0.113.0/24",
     ] {
-        r1.routing.static_routes.push(make_static(
+        r1.routing_mut().static_routes.push(make_static(
             sub,
             StaticRouteNextHop::Interface {
                 interface: "Loopback0".into(),
@@ -1503,7 +1505,7 @@ fn b90_control_plane_bgp_deep_features_and_seeded_convergence() {
     n12_b.export_policy = Some("EXP_ACTIVE".into());
     b1.neighbors
         .insert(IpAddr::V4(Ipv4Addr::new(10, 0, 13, 2)), n12_b);
-    r1.routing.bgp_processes.push(b1);
+    r1.routing_mut().bgp_processes.push(b1);
 
     // r2: confed 65000 member 65200, dynamic peer range, multipath, deterministic_med, always_compare_med
     let mut r2 = NeutralConfig::new().with_hostname("r2");
@@ -1544,7 +1546,7 @@ fn b90_control_plane_bgp_deep_features_and_seeded_convergence() {
     n23.remove_private_as = true;
     b2.neighbors
         .insert(IpAddr::V4(Ipv4Addr::new(10, 0, 23, 2)), n23);
-    r2.routing.bgp_processes.push(b2);
+    r2.routing_mut().bgp_processes.push(b2);
 
     // r3: external AS 65300
     let mut r3 = NeutralConfig::new().with_hostname("r3");
@@ -1559,7 +1561,7 @@ fn b90_control_plane_bgp_deep_features_and_seeded_convergence() {
     n32.allowas_in = Some(2);
     b3.neighbors
         .insert(IpAddr::V4(Ipv4Addr::new(10, 0, 23, 1)), n32);
-    r3.routing.bgp_processes.push(b3);
+    r3.routing_mut().bgp_processes.push(b3);
 
     let mut l1 = Layer1Topology::new();
     l1.add_edge(make_l1_edge("r1", "Eth0", "r2", "Eth0"));

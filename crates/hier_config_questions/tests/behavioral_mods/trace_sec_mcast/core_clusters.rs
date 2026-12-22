@@ -394,7 +394,7 @@ fn b90_trace_extensions_full_matrix() {
             }],
         },
     );
-    r1.routing.static_routes.push(StaticRoute::new(
+    r1.routing_mut().static_routes.push(StaticRoute::new(
         "2001:db8:2::/64".parse().expect("v6"),
         StaticRouteNextHop::Ip {
             address: "2001:db8:12::2".parse().expect("v6"),
@@ -410,7 +410,7 @@ fn b90_trace_extensions_full_matrix() {
         "eth1".into(),
         NeutralInterface::new("eth1").with_ipv6_address("2001:db8:2::1/64".parse().expect("v6")),
     );
-    r2.routing.static_routes.push(StaticRoute::new(
+    r2.routing_mut().static_routes.push(StaticRoute::new(
         "2001:db8:1::/64".parse().expect("v6"),
         StaticRouteNextHop::Ip {
             address: "2001:db8:12::1".parse().expect("v6"),
@@ -486,7 +486,7 @@ fn b90_linux_tc_mangle_policy_and_qos() {
         },
     );
     sr.vrf = "T100".into();
-    cfg.routing.static_routes.push(sr);
+    cfg.routing_mut().static_routes.push(sr);
 
     let mut dev = NeutralDeviceConfig::from_model(cfg);
     {
@@ -1168,7 +1168,7 @@ fn b90_dataplane_lib_constructors_parallel_and_failure_overlay() {
         let mut nbr = BgpNeighbor::new(p_ip);
         nbr.remote_as = Some(peer_as);
         bgp.neighbors.insert(p_ip, nbr);
-        cfg.routing.bgp_processes.push(bgp);
+        cfg.routing_mut().bgp_processes.push(bgp);
         NeutralDeviceConfig::from_model(cfg)
     };
 
@@ -1881,7 +1881,7 @@ fn b90_nat_pbr_reversible_routemap_object_groups_and_symbolic() {
     assert!(!rw6.is_false());
 
     // PBR policy: bypass, drop, next-vrf, set-interface, default-next-hop, packet_length, IPv6
-    cfg.routing.static_routes.push(StaticRoute::new(
+    cfg.routing_mut().static_routes.push(StaticRoute::new(
         "172.16.0.0/16".parse().expect("v4"),
         StaticRouteNextHop::Ip {
             address: IpAddr::V4(Ipv4Addr::new(198, 51, 100, 2)),

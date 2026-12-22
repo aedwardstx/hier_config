@@ -222,7 +222,7 @@ fn routes_question_segmented_rle_matches_row_table_bit_for_bit() {
                 u8::try_from(r / 256).expect("b2"),
                 u8::try_from(r % 256).expect("b3"),
             );
-            cfg.routing.static_routes.push(static_route(
+            cfg.routing_mut().static_routes.push(static_route(
                 &format!("192.168.{b2}.{b3}/32"),
                 StaticRouteNextHop::Ip {
                     address: IpAddr::V4(Ipv4Addr::new(10, 0, dev_idx, 254)),
@@ -292,7 +292,7 @@ fn routes_question_lazy_segmented_filters_limit_and_json_parity() {
             let mut sr = static_route(&format!("198.51.{b2}.{b3}/32"), nh);
             sr.admin_distance = Some(if r % 2 == 0 { 1 } else { 5 });
             sr.tag = (r % 5 == 0).then_some(u32::from(r) + 100);
-            cfg.routing.static_routes.push(sr);
+            cfg.routing_mut().static_routes.push(sr);
         }
         snapshot =
             snapshot.with_device(format!("r{dev_idx}"), NeutralDeviceConfig::from_model(cfg));

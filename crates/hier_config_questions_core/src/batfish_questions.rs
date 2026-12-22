@@ -1448,7 +1448,7 @@ mod tests {
         let mut r1_cand = r1_base.clone();
         let mut sr = static_route("203.0.113.128/25", StaticRouteNextHop::Discard);
         sr.tag = Some(42);
-        r1_cand.routing.static_routes.push(sr);
+        r1_cand.routing_mut().static_routes.push(sr);
 
         let base_dp = Dataplane::from_snapshot(
             &NetworkSnapshot::new().with_device("r1", NeutralDeviceConfig::from_model(r1_base)),
@@ -1524,7 +1524,7 @@ mod tests {
             n.import_policy = imp.map(str::to_string);
             bgp1.neighbors.insert(n.peer_ip, n);
         }
-        r1.routing.bgp_processes.push(bgp1);
+        r1.routing_mut().bgp_processes.push(bgp1);
 
         let make_adv = |name: &str, eth: &str, lo: &str, asn: u32, rid: u8, peer: &str| {
             let mut m = cfg(name);
@@ -1536,7 +1536,7 @@ mod tests {
             let mut n = BgpNeighbor::new(v4_ip(peer));
             n.remote_as = Some(65001);
             bgp.neighbors.insert(n.peer_ip, n);
-            m.routing.bgp_processes.push(bgp);
+            m.routing_mut().bgp_processes.push(bgp);
             NeutralDeviceConfig::from_model(m)
         };
 
@@ -1664,7 +1664,7 @@ mod tests {
         add_v4_iface(&mut r1_base, "Ethernet2", "192.0.2.5/30");
         push_static_ip(&mut r1_base, "0.0.0.0/0", "192.0.2.2");
         push_static_ip(&mut r1_base, "10.50.0.0/16", "192.0.2.2");
-        r1_base.routing.static_routes.push(static_route(
+        r1_base.routing_mut().static_routes.push(static_route(
             "2001:db8:dead::/48",
             StaticRouteNextHop::Ip {
                 address: "2001:db8:1::2".parse().expect("v6 nh"),
@@ -1675,7 +1675,7 @@ mod tests {
         // Add second ECMP static next-hop for 10.50.0.0/16 (changes route).
         push_static_ip(&mut r1_cand, "10.50.0.0/16", "192.0.2.6");
         // Add more specific IPv6 /64 route.
-        r1_cand.routing.static_routes.push(static_route(
+        r1_cand.routing_mut().static_routes.push(static_route(
             "2001:db8:dead:beef::/64",
             StaticRouteNextHop::Discard,
         ));
@@ -1686,7 +1686,7 @@ mod tests {
         );
         let mut vrf_sr = static_route("172.16.99.0/24", StaticRouteNextHop::Discard);
         vrf_sr.vrf = "CUST_A".to_string();
-        r1_cand.routing.static_routes.push(vrf_sr);
+        r1_cand.routing_mut().static_routes.push(vrf_sr);
 
         let base_dp = Dataplane::from_snapshot(
             &NetworkSnapshot::new().with_device("r1", NeutralDeviceConfig::from_model(r1_base)),

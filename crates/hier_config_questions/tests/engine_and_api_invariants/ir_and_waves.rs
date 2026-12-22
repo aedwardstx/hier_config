@@ -117,7 +117,7 @@ pub(super) fn run_bgp_ir_and_nat_acl_deep_invariants_check(scenario_name: &str) 
     let mut sr_vrf = static_route_next_vrf("default", "10.99.0.0/24", "BLUE");
     sr_vrf.admin_distance = Some(5);
     sr_vrf.tag = Some(99);
-    r_junos.neutral.routing.static_routes.push(sr_vrf);
+    r_junos.neutral.routing_mut().static_routes.push(sr_vrf);
 
     // 1b-1d. Build remaining BGP routers from a single table
     let mut cond_extra = String::new();
@@ -773,7 +773,7 @@ pub(super) fn run_minesweeper_wave3_suite_check() {
         pg.export_policy = Some("AUTO_PREPEND".into());
         bgp.peer_groups.insert(name.into(), pg);
     }
-    cfg.routing.bgp_processes.push(bgp);
+    cfg.routing_mut().bgp_processes.push(bgp);
 
     let in_diff = compare_peer_group_policies(&cfg, "PG_A", "PG_B", MsDir::In).expect("diverge");
     assert_eq!(
@@ -1075,7 +1075,7 @@ pub(super) fn run_igp_wave2_suite_check() {
             e.k_values = kv;
         }
         e.networks.push(EigrpNetwork::new(v4_str("192.0.2.0/30")));
-        r.routing.eigrp_processes.push(e);
+        r.routing_mut().eigrp_processes.push(e);
         r
     };
     let e_snap = snap_from_models([
@@ -1148,7 +1148,7 @@ pub(super) fn run_igp_wave2_suite_check() {
                 ..OspfAdvancedConfig::default()
             }));
         }
-        dev.routing.ospf_processes.push(o);
+        dev.routing_mut().ospf_processes.push(o);
         dev
     };
     #[rustfmt::skip]
@@ -1177,14 +1177,14 @@ pub(super) fn run_igp_wave2_suite_check() {
     rip_r1.interfaces.insert("Gig0/0".into(), g0);
     add_v4(&mut rip_r1, "Loopback0", "10.9.9.1/32");
     rip_r1
-        .routing
+        .routing_mut()
         .static_routes
         .push(static_route_discard(DEFAULT_VRF, "198.51.100.0/24"));
     let mut rip1 = RipProcess::new();
     rip1.networks.push(v4_str("10.0.0.0/8"));
     rip1.passive_interfaces.insert("Loopback0".into());
     rip1.redistribute_static = true;
-    rip_r1.routing.rip_processes.push(rip1.clone());
+    rip_r1.routing_mut().rip_processes.push(rip1.clone());
     assert_eq!(
         rip_matching_interfaces(&rip_r1, &rip1),
         vec!["Gig0/0", "Loopback0"]
@@ -1194,7 +1194,7 @@ pub(super) fn run_igp_wave2_suite_check() {
     add_v4(&mut rip_r2, "Gig0/0", "10.1.12.2/30");
     let mut rip2 = RipProcess::new();
     rip2.networks.push(v4_str("10.1.12.0/24"));
-    rip_r2.routing.rip_processes.push(rip2);
+    rip_r2.routing_mut().rip_processes.push(rip2);
 
     let (rip_snap, rip_dp) = dp_from_models([("r1", rip_r1), ("r2", rip_r2)]);
     let rip_topo = rip_snap.synthesize();
@@ -1332,9 +1332,11 @@ pub(super) fn run_dataplane_wave2_security_suite_check() {
             vec![acl_line(10, "deny", AclAction::Deny, IpProtocol::Any)],
         ),
     );
-    r1.routing
-        .static_routes
-        .push(static_route_ip(DEFAULT_VRF, "198.51.100.0/24", "10.0.2.2"));
+    r1.routing_mut().static_routes.push(static_route_ip(
+        DEFAULT_VRF,
+        "198.51.100.0/24",
+        "10.0.2.2",
+    ));
     let mut r2 = NeutralConfig::new();
     add_v4(&mut r2, "eth0", "10.0.2.2/24");
     add_v4(&mut r2, "Loopback0", "198.51.100.50/24");
@@ -1533,7 +1535,7 @@ pub(super) fn run_questions_wave3_suite_check() {
     let mut d_r1 = named_config("r1");
     add_v4(&mut d_r1, "GigabitEthernet0/0", "10.0.0.1/30");
     add_v4(&mut d_r1, "Loopback0", "10.10.0.1/24");
-    d_r1.routing
+    d_r1.routing_mut()
         .static_routes
         .push(static_route_v4(v4(10, 20, 0, 10, 32), ip4("10.0.0.2")));
     let mut d_r2 = named_config("r2");
@@ -1643,12 +1645,12 @@ pub(super) fn run_questions_wave3_suite_check() {
     for peer_ip in ["10.0.12.2", "10.0.13.2"] {
         bgp1 = bgp1.with_neighbor(bgp_neighbor(peer_ip, 65002));
     }
-    b_r1.routing.bgp_processes.push(bgp1);
+    b_r1.routing_mut().bgp_processes.push(bgp1);
     let mk_peer = |name: &str, cidr: &str, rid: &str, peer: &str| {
         let mut c = named_config(name);
         add_v4(&mut c, "Gig0/0", cidr);
         add_v4(&mut c, "Loopback0", "10.99.0.1/24");
-        c.routing.bgp_processes.push(
+        c.routing_mut().bgp_processes.push(
             BgpProcess::new(65002)
                 .with_router_id(ip4(rid))
                 .with_network(pfx("10.99.0.0/24"))
@@ -1701,7 +1703,7 @@ pub(super) fn run_questions_wave3_suite_check() {
     }
     let mut exp_n = bgp_neighbor("2.2.2.2", 65001);
     exp_n.update_source = Some("Loopback0".into());
-    sw.routing.bgp_processes.push(
+    sw.routing_mut().bgp_processes.push(
         BgpProcess::new(65001)
             .with_neighbor(exp_n)
             .with_neighbor(bgp_neighbor("10.0.0.2", 65002)),

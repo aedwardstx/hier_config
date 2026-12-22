@@ -59,7 +59,7 @@ fn bf_5147_destination_reachability_allowlist_complement() {
     let mut r1 = named_config("r1");
     add_v4(&mut r1, "GigabitEthernet0/0", "10.0.0.1/30");
     add_v4(&mut r1, "Loopback0", "10.10.0.1/24");
-    r1.routing.static_routes.push(static_route_v4(
+    r1.routing_mut().static_routes.push(static_route_v4(
         v4(10, 20, 0, 10, 32),
         Ipv4Addr::new(10, 0, 0, 2),
     ));
@@ -375,7 +375,7 @@ fn bf_4187_bgp_rib_best_path_indicator_with_ecmp() {
     for ip_oct in [12, 13] {
         add_bgp_peer(&mut bgp1, &format!("10.0.{ip_oct}.2"), 65002);
     }
-    r1.routing.bgp_processes.push(bgp1);
+    r1.routing_mut().bgp_processes.push(bgp1);
 
     let make_peer = |name: &str, link_cidr: &str, rid: Ipv4Addr, peer_ip: &str| {
         let mut cfg = named_config(name);
@@ -385,7 +385,7 @@ fn bf_4187_bgp_rib_best_path_indicator_with_ecmp() {
         bgp.router_id = Some(rid);
         bgp.networks.push(IrIpPrefix::V4(v4(10, 99, 0, 0, 24)));
         add_bgp_peer(&mut bgp, peer_ip, 65001);
-        cfg.routing.bgp_processes.push(bgp);
+        cfg.routing_mut().bgp_processes.push(bgp);
         cfg
     };
 
@@ -556,7 +556,7 @@ fn bf_2646_bgp_peer_configuration_local_interface_only_when_explicit() {
     add_bgp_peer(&mut bgp, "2.2.2.2", 65001).update_source = Some("Loopback0".to_string());
     add_bgp_peer(&mut bgp, "10.0.0.2", 65002);
 
-    model.routing.bgp_processes.push(bgp);
+    model.routing_mut().bgp_processes.push(bgp);
     let snap = snap_from_models([("r1", model)]);
 
     let table = BgpPeerConfigurationQuestion::new().execute(&snap);

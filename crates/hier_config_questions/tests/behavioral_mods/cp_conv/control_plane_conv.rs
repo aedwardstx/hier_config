@@ -145,7 +145,7 @@ fn b90_convergence_direct_link_acls_mtu_bfd_fhrp_and_enum_codes() {
             ..InterfaceMulticastConfig::default()
         },
     );
-    r1.routing.multicast = Some(Box::new(mc1));
+    r1.routing_mut().multicast = Some(Box::new(mc1));
 
     let mut r1_e1 = make_iface(
         "Eth1",
@@ -169,25 +169,25 @@ fn b90_convergence_direct_link_acls_mtu_bfd_fhrp_and_enum_codes() {
         prefix: v4p("10.0.12.0/24"),
         area: 0,
     });
-    r1.routing.ospf_processes.push(o1);
+    r1.routing_mut().ospf_processes.push(o1);
     let mut e1 = EigrpProcess::new(100);
     e1.networks.push(EigrpNetwork::new(v4p("10.0.12.0/24")));
-    r1.routing.eigrp_processes.push(e1);
+    r1.routing_mut().eigrp_processes.push(e1);
     let mut rip1 = RipProcess::new();
     rip1.networks.push(v4p("10.0.12.0/24"));
-    r1.routing.rip_processes.push(rip1);
+    r1.routing_mut().rip_processes.push(rip1);
     let mut isis1 = IsisProcess::new("CORE");
     isis1.net_address = IsisNetAddress::parse("49.0001.0100.0100.1001.00");
-    r1.routing.isis_processes.push(isis1);
+    r1.routing_mut().isis_processes.push(isis1);
     let mut o3_1 = Ospfv3Process::new("1");
     o3_1.router_id = Some(Ipv4Addr::new(1, 1, 1, 1));
-    r1.routing.ospfv3_processes.push(o3_1);
+    r1.routing_mut().ospfv3_processes.push(o3_1);
     let mut b1 = BgpProcess::new(65001);
     let mut n12 = BgpNeighbor::new(IpAddr::V4(Ipv4Addr::new(10, 0, 12, 2)));
     n12.remote_as = Some(65002);
     b1.neighbors
         .insert(IpAddr::V4(Ipv4Addr::new(10, 0, 12, 2)), n12);
-    r1.routing.bgp_processes.push(b1);
+    r1.routing_mut().bgp_processes.push(b1);
 
     // r2: matching protocols + ingress deny-all IPv4 ACL on Eth0
     let mut r2_e0 =
@@ -229,7 +229,7 @@ fn b90_convergence_direct_link_acls_mtu_bfd_fhrp_and_enum_codes() {
             ..InterfaceMulticastConfig::default()
         },
     );
-    r2.routing.multicast = Some(Box::new(mc2));
+    r2.routing_mut().multicast = Some(Box::new(mc2));
     let mut sec2 = SecurityConfig::default();
     sec2.ipv4_acls.insert(
         "DENY_CTRL",
@@ -239,26 +239,26 @@ fn b90_convergence_direct_link_acls_mtu_bfd_fhrp_and_enum_codes() {
             ..IpAccessList::default()
         },
     );
-    r2.security = Some(Box::new(sec2));
+    r2.security = Some(Arc::new(sec2));
     let mut o2 = OspfProcess::new("1");
     o2.router_id = Some(Ipv4Addr::new(2, 2, 2, 2));
     o2.networks.push(OspfNetwork {
         prefix: v4p("10.0.12.0/24"),
         area: 0,
     });
-    r2.routing.ospf_processes.push(o2);
+    r2.routing_mut().ospf_processes.push(o2);
     let mut e2 = EigrpProcess::new(100);
     e2.networks.push(EigrpNetwork::new(v4p("10.0.12.0/24")));
-    r2.routing.eigrp_processes.push(e2);
+    r2.routing_mut().eigrp_processes.push(e2);
     let mut rip2 = RipProcess::new();
     rip2.networks.push(v4p("10.0.12.0/24"));
-    r2.routing.rip_processes.push(rip2);
+    r2.routing_mut().rip_processes.push(rip2);
     let mut b2 = BgpProcess::new(65002);
     let mut n21 = BgpNeighbor::new(IpAddr::V4(Ipv4Addr::new(10, 0, 12, 1)));
     n21.remote_as = Some(65001);
     b2.neighbors
         .insert(IpAddr::V4(Ipv4Addr::new(10, 0, 12, 1)), n21);
-    r2.routing.bgp_processes.push(b2);
+    r2.routing_mut().bgp_processes.push(b2);
 
     // r3: MTU 1400 on Eth0 (IS-IS MTU mismatch!) + IPv6 deny-all ACL blocking OSPFv3
     let mut r3_e0 = make_iface(
@@ -286,13 +286,13 @@ fn b90_convergence_direct_link_acls_mtu_bfd_fhrp_and_enum_codes() {
             ..Ipv6AccessList::default()
         },
     );
-    r3.security = Some(Box::new(sec3));
+    r3.security = Some(Arc::new(sec3));
     let mut isis3 = IsisProcess::new("CORE");
     isis3.net_address = IsisNetAddress::parse("49.0001.0300.0300.3003.00");
-    r3.routing.isis_processes.push(isis3);
+    r3.routing_mut().isis_processes.push(isis3);
     let mut o3_3 = Ospfv3Process::new("1");
     o3_3.router_id = Some(Ipv4Addr::new(3, 3, 3, 3));
-    r3.routing.ospfv3_processes.push(o3_3);
+    r3.routing_mut().ospfv3_processes.push(o3_3);
 
     let mut l1 = Layer1Topology::new();
     l1.add_edge(make_l1_edge("r1", "Eth0", "r2", "Eth0"));
@@ -329,7 +329,7 @@ fn b90_convergence_bgp_multihop_ttl_gtsm_passive_auth_and_verify_api() {
         "Eth0".into(),
         make_iface("Eth0", Some("10.0.12.1/30"), None, None),
     );
-    r1.routing.static_routes.push(make_static(
+    r1.routing_mut().static_routes.push(make_static(
         "10.3.3.0/24",
         StaticRouteNextHop::Ip {
             address: IpAddr::V4(Ipv4Addr::new(10, 0, 12, 2)),
@@ -358,7 +358,7 @@ fn b90_convergence_bgp_multihop_ttl_gtsm_passive_auth_and_verify_api() {
     n_unreach.ebgp_multihop = Some(4);
     b1.neighbors
         .insert(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 99)), n_unreach);
-    r1.routing.bgp_processes.push(b1);
+    r1.routing_mut().bgp_processes.push(b1);
 
     // r2: transit router
     let mut r2 = NeutralConfig::new().with_hostname("r2");
@@ -370,13 +370,13 @@ fn b90_convergence_bgp_multihop_ttl_gtsm_passive_auth_and_verify_api() {
         "Eth1".into(),
         make_iface("Eth1", Some("10.0.23.1/30"), None, None),
     );
-    r2.routing.static_routes.push(make_static(
+    r2.routing_mut().static_routes.push(make_static(
         "10.1.1.0/24",
         StaticRouteNextHop::Ip {
             address: IpAddr::V4(Ipv4Addr::new(10, 0, 12, 1)),
         },
     ));
-    r2.routing.static_routes.push(make_static(
+    r2.routing_mut().static_routes.push(make_static(
         "10.3.3.0/24",
         StaticRouteNextHop::Ip {
             address: IpAddr::V4(Ipv4Addr::new(10, 0, 23, 2)),
@@ -397,7 +397,7 @@ fn b90_convergence_bgp_multihop_ttl_gtsm_passive_auth_and_verify_api() {
         "Eth0".into(),
         make_iface("Eth0", Some("10.0.23.2/30"), None, None),
     );
-    r3.routing.static_routes.push(make_static(
+    r3.routing_mut().static_routes.push(make_static(
         "10.1.1.0/24",
         StaticRouteNextHop::Ip {
             address: IpAddr::V4(Ipv4Addr::new(10, 0, 23, 1)),
@@ -419,7 +419,7 @@ fn b90_convergence_bgp_multihop_ttl_gtsm_passive_auth_and_verify_api() {
     n31_pass.password = Some("secret_b".into());
     b3.neighbors
         .insert(IpAddr::V4(Ipv4Addr::new(10, 1, 1, 2)), n31_pass);
-    r3.routing.bgp_processes.push(b3);
+    r3.routing_mut().bgp_processes.push(b3);
 
     let mut l1 = Layer1Topology::new();
     l1.add_edge(make_l1_edge("r1", "Eth0", "r2", "Eth0"));
@@ -483,7 +483,7 @@ fn b90_convergence_stage2_tunnels_mpls_ldp_rsvp_msdp_and_mlag() {
         ..TunnelConfig::default()
     }));
     r1.interfaces.insert("Tunnel0".into(), tun1);
-    r1.routing.static_routes.push(make_static(
+    r1.routing_mut().static_routes.push(make_static(
         "10.3.3.0/24",
         StaticRouteNextHop::Ip {
             address: IpAddr::V4(Ipv4Addr::new(10, 0, 12, 2)),
@@ -495,13 +495,13 @@ fn b90_convergence_stage2_tunnels_mpls_ldp_rsvp_msdp_and_mlag() {
         prefix: v4p("172.16.0.0/30"),
         area: 0,
     });
-    r1.routing.ospf_processes.push(o1);
+    r1.routing_mut().ospf_processes.push(o1);
     let mut b1 = BgpProcess::new(65001);
     let mut nb1 = BgpNeighbor::new(IpAddr::V4(Ipv4Addr::new(172, 16, 0, 2)));
     nb1.remote_as = Some(65003);
     b1.neighbors
         .insert(IpAddr::V4(Ipv4Addr::new(172, 16, 0, 2)), nb1);
-    r1.routing.bgp_processes.push(b1);
+    r1.routing_mut().bgp_processes.push(b1);
 
     // MPLS LDP + RSVP-TE + MSDP + MLAG on r1
     let mut mpls1 = MplsConfig::default();
@@ -538,7 +538,7 @@ fn b90_convergence_stage2_tunnels_mpls_ldp_rsvp_msdp_and_mlag() {
         ..MsdpVrfConfig::default()
     });
     mc1.vrfs.insert("default".into(), vmc1);
-    r1.routing.multicast = Some(Box::new(mc1));
+    r1.routing_mut().multicast = Some(Box::new(mc1));
 
     let mut sw1 = SwitchingConfig::default();
     sw1.mlag = Some(MlagDomain {
@@ -564,13 +564,13 @@ fn b90_convergence_stage2_tunnels_mpls_ldp_rsvp_msdp_and_mlag() {
         "Eth1".into(),
         make_iface("Eth1", Some("10.0.23.1/30"), None, None),
     );
-    r2.routing.static_routes.push(make_static(
+    r2.routing_mut().static_routes.push(make_static(
         "10.1.1.0/24",
         StaticRouteNextHop::Ip {
             address: IpAddr::V4(Ipv4Addr::new(10, 0, 12, 1)),
         },
     ));
-    r2.routing.static_routes.push(make_static(
+    r2.routing_mut().static_routes.push(make_static(
         "10.3.3.0/24",
         StaticRouteNextHop::Ip {
             address: IpAddr::V4(Ipv4Addr::new(10, 0, 23, 2)),
@@ -585,7 +585,7 @@ fn b90_convergence_stage2_tunnels_mpls_ldp_rsvp_msdp_and_mlag() {
             ..IpAccessList::default()
         },
     );
-    r2.security = Some(Box::new(sec2));
+    r2.security = Some(Arc::new(sec2));
     let mut mpls2 = MplsConfig::default();
     mpls2.ldp = Some(LdpConfig {
         enabled: true,
@@ -614,7 +614,7 @@ fn b90_convergence_stage2_tunnels_mpls_ldp_rsvp_msdp_and_mlag() {
         ..TunnelConfig::default()
     }));
     r3.interfaces.insert("Tunnel0".into(), tun3);
-    r3.routing.static_routes.push(make_static(
+    r3.routing_mut().static_routes.push(make_static(
         "10.1.1.0/24",
         StaticRouteNextHop::Ip {
             address: IpAddr::V4(Ipv4Addr::new(10, 0, 23, 1)),
@@ -626,13 +626,13 @@ fn b90_convergence_stage2_tunnels_mpls_ldp_rsvp_msdp_and_mlag() {
         prefix: v4p("172.16.0.0/30"),
         area: 0,
     });
-    r3.routing.ospf_processes.push(o3);
+    r3.routing_mut().ospf_processes.push(o3);
     let mut b3 = BgpProcess::new(65003);
     let mut nb3 = BgpNeighbor::new(IpAddr::V4(Ipv4Addr::new(172, 16, 0, 1)));
     nb3.remote_as = Some(65001);
     b3.neighbors
         .insert(IpAddr::V4(Ipv4Addr::new(172, 16, 0, 1)), nb3);
-    r3.routing.bgp_processes.push(b3);
+    r3.routing_mut().bgp_processes.push(b3);
 
     let mut mpls3 = MplsConfig::default();
     mpls3.ldp = Some(LdpConfig {
@@ -661,7 +661,7 @@ fn b90_convergence_stage2_tunnels_mpls_ldp_rsvp_msdp_and_mlag() {
         ..MsdpVrfConfig::default()
     });
     mc3.vrfs.insert("default".into(), vmc3);
-    r3.routing.multicast = Some(Box::new(mc3));
+    r3.routing_mut().multicast = Some(Box::new(mc3));
 
     let mut sw3 = SwitchingConfig::default();
     sw3.mlag = Some(MlagDomain {
@@ -715,7 +715,7 @@ fn b90_control_plane_bgp_8peer_simd_bestpath_inject_and_redist() {
         "Eth99".into(),
         make_iface("Eth99", Some("172.30.1.1/24"), None, None),
     );
-    core.routing.static_routes.push(make_static(
+    core.routing_mut().static_routes.push(make_static(
         "172.31.1.0/24",
         StaticRouteNextHop::Interface {
             interface: "Loopback0".into(),
@@ -782,17 +782,17 @@ fn b90_control_plane_bgp_8peer_simd_bestpath_inject_and_redist() {
     // EIGRP, RIP, OSPF on core so BGP redistributes all of them!
     let mut eigrp = EigrpProcess::new(100);
     eigrp.networks.push(EigrpNetwork::new(v4p("172.30.1.0/24")));
-    core.routing.eigrp_processes.push(eigrp);
+    core.routing_mut().eigrp_processes.push(eigrp);
     let mut rip = RipProcess::new();
     rip.networks.push(v4p("172.30.1.0/24"));
-    core.routing.rip_processes.push(rip);
+    core.routing_mut().rip_processes.push(rip);
     let mut ospf = OspfProcess::new("1");
     ospf.router_id = Some(Ipv4Addr::new(10, 255, 0, 1));
     ospf.networks.push(OspfNetwork {
         prefix: v4p("172.30.1.0/24"),
         area: 0,
     });
-    core.routing.ospf_processes.push(ospf);
+    core.routing_mut().ospf_processes.push(ospf);
 
     let mut cbgp = BgpProcess::new(65000);
     cbgp.router_id = Some(Ipv4Addr::new(10, 255, 0, 1));
@@ -845,7 +845,7 @@ fn b90_control_plane_bgp_8peer_simd_bestpath_inject_and_redist() {
             "Loopback0".into(),
             make_iface("Loopback0", Some(&format!("10.20.{i}.1/32")), None, None),
         );
-        peer.routing.static_routes.push(make_static(
+        peer.routing_mut().static_routes.push(make_static(
             "198.18.0.0/24",
             StaticRouteNextHop::Interface {
                 interface: "Loopback0".into(),
@@ -875,13 +875,13 @@ fn b90_control_plane_bgp_8peer_simd_bestpath_inject_and_redist() {
         pn.export_policy = Some("OUT".into());
         pbgp.neighbors
             .insert(IpAddr::V4(Ipv4Addr::new(10, 10, i, 1)), pn);
-        peer.routing.bgp_processes.push(pbgp);
+        peer.routing_mut().bgp_processes.push(pbgp);
 
         l1.add_edge(make_l1_edge("core", &cif, &pname, "Eth0"));
         snap = snap.with_device(pname, NeutralDeviceConfig::from_model(peer));
     }
 
-    core.routing.bgp_processes.push(cbgp);
+    core.routing_mut().bgp_processes.push(cbgp);
     snap = snap
         .with_device("core", NeutralDeviceConfig::from_model(core))
         .with_layer1(l1);
@@ -916,7 +916,7 @@ fn b90_convergence_direct_prefilter_clean_acl_and_vendor_ext_bgp_sham() {
             ..IpAccessList::default()
         },
     );
-    a2.security = Some(Box::new(sec_a2));
+    a2.security = Some(Arc::new(sec_a2));
 
     for (cfg, rid, asn, peer_ip, peer_as) in [
         (
@@ -940,18 +940,18 @@ fn b90_convergence_direct_prefilter_clean_acl_and_vendor_ext_bgp_sham() {
             prefix: v4p("10.50.0.0/30"),
             area: 0,
         });
-        cfg.routing.ospf_processes.push(o);
+        cfg.routing_mut().ospf_processes.push(o);
         let mut e = EigrpProcess::new(10);
         e.networks.push(EigrpNetwork::new(v4p("10.50.0.0/30")));
-        cfg.routing.eigrp_processes.push(e);
+        cfg.routing_mut().eigrp_processes.push(e);
         let mut r = RipProcess::new();
         r.networks.push(v4p("10.50.0.0/30"));
-        cfg.routing.rip_processes.push(r);
+        cfg.routing_mut().rip_processes.push(r);
         let mut b = BgpProcess::new(asn);
         let mut n = BgpNeighbor::new(IpAddr::V4(peer_ip));
         n.remote_as = Some(peer_as);
         b.neighbors.insert(IpAddr::V4(peer_ip), n);
-        cfg.routing.bgp_processes.push(b);
+        cfg.routing_mut().bgp_processes.push(b);
     }
 
     let mut l1_a = Layer1Topology::new();
@@ -987,7 +987,7 @@ fn b90_convergence_direct_prefilter_clean_acl_and_vendor_ext_bgp_sham() {
         ..IsisInterfaceConfig::default()
     });
     r1.interfaces.insert("Eth0".into(), r1_e0);
-    r1.routing.static_routes.push(make_static(
+    r1.routing_mut().static_routes.push(make_static(
         "10.3.3.0/24",
         StaticRouteNextHop::Ip {
             address: IpAddr::V4(Ipv4Addr::new(10, 0, 12, 2)),
@@ -995,14 +995,14 @@ fn b90_convergence_direct_prefilter_clean_acl_and_vendor_ext_bgp_sham() {
     ));
     let mut is1 = IsisProcess::new("CORE");
     is1.net_address = IsisNetAddress::parse("49.0001.0100.0100.1001.00");
-    r1.routing.isis_processes.push(is1);
+    r1.routing_mut().isis_processes.push(is1);
     let mut o1 = OspfProcess::new("1");
     o1.router_id = Some(Ipv4Addr::new(1, 1, 1, 1));
     o1.networks.push(OspfNetwork {
         prefix: v4p("10.1.1.1/32"),
         area: 0,
     });
-    r1.routing.ospf_processes.push(o1);
+    r1.routing_mut().ospf_processes.push(o1);
     let mut b1 = BgpProcess::new(65001);
     let mut n1_gtsm = BgpNeighbor::new(IpAddr::V4(Ipv4Addr::new(10, 3, 3, 3)));
     n1_gtsm.remote_as = Some(65003);
@@ -1016,7 +1016,7 @@ fn b90_convergence_direct_prefilter_clean_acl_and_vendor_ext_bgp_sham() {
     n1_pas.ebgp_multihop = Some(4);
     b1.neighbors
         .insert(IpAddr::V4(Ipv4Addr::new(10, 3, 3, 4)), n1_pas);
-    r1.routing.bgp_processes.push(b1);
+    r1.routing_mut().bgp_processes.push(b1);
 
     let mut ve1 = VendorExtension::for_platform(hier_config_core::Platform::Generic);
     ve1.data_mut()
@@ -1055,13 +1055,13 @@ fn b90_convergence_direct_prefilter_clean_acl_and_vendor_ext_bgp_sham() {
         "Eth1".into(),
         make_iface("Eth1", Some("10.0.23.1/30"), None, None),
     );
-    r2.routing.static_routes.push(make_static(
+    r2.routing_mut().static_routes.push(make_static(
         "10.1.1.0/24",
         StaticRouteNextHop::Ip {
             address: IpAddr::V4(Ipv4Addr::new(10, 0, 12, 1)),
         },
     ));
-    r2.routing.static_routes.push(make_static(
+    r2.routing_mut().static_routes.push(make_static(
         "10.3.3.0/24",
         StaticRouteNextHop::Ip {
             address: IpAddr::V4(Ipv4Addr::new(10, 0, 23, 2)),
@@ -1069,7 +1069,7 @@ fn b90_convergence_direct_prefilter_clean_acl_and_vendor_ext_bgp_sham() {
     ));
     let mut is2 = IsisProcess::new("CORE");
     is2.net_address = IsisNetAddress::parse("49.0001.0200.0200.2002.00");
-    r2.routing.isis_processes.push(is2);
+    r2.routing_mut().isis_processes.push(is2);
     let mut ve2 = VendorExtension::for_platform(hier_config_core::Platform::Generic);
     ve2.data_mut()
         .interface_extra_kv
@@ -1093,7 +1093,7 @@ fn b90_convergence_direct_prefilter_clean_acl_and_vendor_ext_bgp_sham() {
         "Eth0".into(),
         make_iface("Eth0", Some("10.0.23.2/30"), None, None),
     );
-    r3.routing.static_routes.push(make_static(
+    r3.routing_mut().static_routes.push(make_static(
         "10.1.1.0/24",
         StaticRouteNextHop::Ip {
             address: IpAddr::V4(Ipv4Addr::new(10, 0, 23, 1)),
@@ -1105,7 +1105,7 @@ fn b90_convergence_direct_prefilter_clean_acl_and_vendor_ext_bgp_sham() {
         prefix: v4p("10.3.3.3/32"),
         area: 0,
     });
-    r3.routing.ospf_processes.push(o3);
+    r3.routing_mut().ospf_processes.push(o3);
     let mut b3 = BgpProcess::new(65003);
     let mut n3_gtsm = BgpNeighbor::new(IpAddr::V4(Ipv4Addr::new(10, 1, 1, 1)));
     n3_gtsm.remote_as = Some(65001);
@@ -1119,7 +1119,7 @@ fn b90_convergence_direct_prefilter_clean_acl_and_vendor_ext_bgp_sham() {
     n3_pas.ebgp_multihop = Some(4);
     b3.neighbors
         .insert(IpAddr::V4(Ipv4Addr::new(10, 1, 1, 2)), n3_pas);
-    r3.routing.bgp_processes.push(b3);
+    r3.routing_mut().bgp_processes.push(b3);
 
     let mut ve3 = VendorExtension::for_platform(hier_config_core::Platform::Generic);
     ve3.data_mut()
@@ -1206,7 +1206,7 @@ fn b90_evpn_vxlan_type2_type5_unpack_and_underlay_acl_block() {
         n.update_source = Some("Loopback0".into());
         n.ebgp_multihop = Some(4);
         bgp.neighbors.insert(peer_ip, n);
-        cfg.routing.bgp_processes.push(bgp);
+        cfg.routing_mut().bgp_processes.push(bgp);
         cfg
     };
 
@@ -1219,7 +1219,7 @@ fn b90_evpn_vxlan_type2_type5_unpack_and_underlay_acl_block() {
         65001,
         65002,
     );
-    leaf1.routing.static_routes.push(make_static(
+    leaf1.routing_mut().static_routes.push(make_static(
         "10.255.0.2/32",
         StaticRouteNextHop::Ip {
             address: IpAddr::V4(Ipv4Addr::new(10, 0, 1, 1)),
@@ -1234,7 +1234,7 @@ fn b90_evpn_vxlan_type2_type5_unpack_and_underlay_acl_block() {
         65002,
         65001,
     );
-    leaf2.routing.static_routes.push(make_static(
+    leaf2.routing_mut().static_routes.push(make_static(
         "10.255.0.1/32",
         StaticRouteNextHop::Ip {
             address: IpAddr::V4(Ipv4Addr::new(10, 0, 2, 1)),
@@ -1250,13 +1250,13 @@ fn b90_evpn_vxlan_type2_type5_unpack_and_underlay_acl_block() {
         "Eth1".into(),
         make_iface("Eth1", Some("10.0.2.1/30"), None, None),
     );
-    spine.routing.static_routes.push(make_static(
+    spine.routing_mut().static_routes.push(make_static(
         "10.255.0.1/32",
         StaticRouteNextHop::Ip {
             address: IpAddr::V4(Ipv4Addr::new(10, 0, 1, 2)),
         },
     ));
-    spine.routing.static_routes.push(make_static(
+    spine.routing_mut().static_routes.push(make_static(
         "10.255.0.2/32",
         StaticRouteNextHop::Ip {
             address: IpAddr::V4(Ipv4Addr::new(10, 0, 2, 2)),
@@ -1292,7 +1292,7 @@ fn b90_evpn_vxlan_type2_type5_unpack_and_underlay_acl_block() {
             ..IpAccessList::default()
         },
     );
-    spine_blk.security = Some(Box::new(sec));
+    spine_blk.security = Some(Arc::new(sec));
 
     let snap_blk = NetworkSnapshot::default()
         .with_device("leaf1", NeutralDeviceConfig::from_model(leaf1))
@@ -1346,7 +1346,7 @@ fn b90_isis_inter_process_redist_and_rib_resolution_policy_ecmp_cap() {
     let mut pa = IsisProcess::new("PROC_A");
     pa.net_address = IsisNetAddress::parse("49.0001.0100.0100.1001.00");
     pa.level = IsisLevel::Level2;
-    r1.routing.isis_processes.push(pa);
+    r1.routing_mut().isis_processes.push(pa);
 
     let mut pb = IsisProcess::new("PROC_B");
     pb.net_address = IsisNetAddress::parse("49.0002.0100.0100.1001.00");
@@ -1365,7 +1365,7 @@ fn b90_isis_inter_process_redist_and_rib_resolution_policy_ecmp_cap() {
         acl: None,
         address_family: IsisAddressFamily::Ipv4,
     });
-    r1.routing.isis_processes.push(pb);
+    r1.routing_mut().isis_processes.push(pb);
 
     let mut r2_e0 = make_iface("Eth0", Some("10.1.13.2/30"), None, None);
     r2_e0.protocols_mut().isis = Some(IsisInterfaceConfig {
@@ -1378,7 +1378,7 @@ fn b90_isis_inter_process_redist_and_rib_resolution_policy_ecmp_cap() {
     let mut pb2 = IsisProcess::new("PROC_B");
     pb2.net_address = IsisNetAddress::parse("49.0002.0200.0200.2002.00");
     pb2.level = IsisLevel::Level1;
-    r2.routing.isis_processes.push(pb2);
+    r2.routing_mut().isis_processes.push(pb2);
 
     // Part B: VRF with max_ecmp_paths=Some(1), leaked static route whose next-hop is connected in source VRF,
     // and BgpProcess::resolution_import_policy
@@ -1414,8 +1414,8 @@ fn b90_isis_inter_process_redist_and_rib_resolution_policy_ecmp_cap() {
         },
     );
     s2.vrf = "SRC".into();
-    r1.routing.static_routes.push(s1);
-    r1.routing.static_routes.push(s2);
+    r1.routing_mut().static_routes.push(s1);
+    r1.routing_mut().static_routes.push(s2);
 
     let r1_pol2 = Arc::make_mut(&mut r1.policy);
     r1_pol2.route_policies.insert(
@@ -1428,7 +1428,7 @@ fn b90_isis_inter_process_redist_and_rib_resolution_policy_ecmp_cap() {
     let mut b_res = BgpProcess::new(65001);
     b_res.vrf = "SRC".into();
     b_res.resolution_import_policy = Some("RES_POL".into());
-    r1.routing.bgp_processes.push(b_res);
+    r1.routing_mut().bgp_processes.push(b_res);
 
     let mut l1 = Layer1Topology::new();
     l1.add_edge(make_l1_edge("r1", "Eth1", "r2", "Eth0"));

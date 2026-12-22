@@ -229,7 +229,7 @@ fn build_rich_snapshot() -> NetworkSnapshot {
     nbr1.next_hop_self = true;
     nbr1.send_community = true;
     nbr1.password = Some(SecretValue::new("bgp-secret-key"));
-    r1.routing.bgp_processes.push(bgp1);
+    r1.routing_mut().bgp_processes.push(bgp1);
 
     // OSPF on r1
     let mut ospf1 = OspfProcess::new("1");
@@ -260,7 +260,7 @@ fn build_rich_snapshot() -> NetworkSnapshot {
         .interface_costs
         .insert("GigabitEthernet0/0".into(), 20);
     ospf1.redistribute_connected = true;
-    r1.routing.ospf_processes.push(ospf1);
+    r1.routing_mut().ospf_processes.push(ospf1);
 
     // Load balancer VIP + pool on r1
     let mut pool = LoadBalancerPool::new("web-pool");
@@ -325,7 +325,7 @@ fn build_rich_snapshot() -> NetworkSnapshot {
     add_bgp_peer(&mut bgp2, "192.0.2.1", 65001).password = Some(SecretValue::new("bgp-secret-key"));
     let nbr_bad = BgpNeighbor::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 99)));
     bgp2.neighbors.insert(nbr_bad.peer_ip, nbr_bad);
-    r2.routing.bgp_processes.push(bgp2);
+    r2.routing_mut().bgp_processes.push(bgp2);
 
     // Device 3: core-fw1 (firewall, Junos, outlier on ip_forwarding & stp_mode)
     let mut fw1 = device_cfg("core-fw1", DeviceRole::Firewall, false, StpMode::Mstp);
@@ -1056,7 +1056,7 @@ fn introspection_builder_filters_and_edge_branches() {
             nssa: true,
         },
     );
-    extra.routing.ospf_processes.push(ospf);
+    extra.routing_mut().ospf_processes.push(ospf);
 
     for (name, ip, proto, snat) in [
         (

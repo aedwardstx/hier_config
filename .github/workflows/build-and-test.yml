@@ -158,6 +158,11 @@ jobs:
         cargo llvm-cov --no-report --locked
         --package hier_config_questions
         --test behavioral_scenarios
+        --test behavioral_routing
+        --test behavioral_dataplane
+        --test behavioral_security
+        --test behavioral_questions
+        --test behavioral_cloud_mgmt
     - name: Enforce neutral behavioral scenario coverage floors (>=90.5% aggregate + per-crate) across the 5 neutral crates
       run: |
         cargo llvm-cov report \

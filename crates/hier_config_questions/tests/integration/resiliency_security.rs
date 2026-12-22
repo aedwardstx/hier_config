@@ -156,7 +156,7 @@ ip route 198.51.100.0/24 192.0.2.2
     );
 
     // Remediate: attach track_id = Some(1)
-    for r in &mut dev.neutral.routing.static_routes {
+    for r in &mut dev.neutral.routing_mut().static_routes {
         r.track_id = Some(1);
     }
     let snap_fixed = NetworkSnapshot::new().with_device("edge1", dev);
@@ -253,7 +253,7 @@ fn asymmetric_stateful_failover_detected_across_dual_firewalls() {
             ("Ethernet2", "10.1.2.1/30"),
         ],
     );
-    r_left.neutral.routing.static_routes.extend([
+    r_left.neutral.routing_mut().static_routes.extend([
         tracked_route(ipv4(198, 51, 100, 0, 24), Ipv4Addr::new(10, 1, 1, 2), 10, 1),
         tracked_route(ipv4(198, 51, 100, 0, 24), Ipv4Addr::new(10, 1, 2, 2), 20, 2),
     ]);
@@ -275,7 +275,7 @@ fn asymmetric_stateful_failover_detected_across_dual_firewalls() {
                 .security_mut()
                 .zone_policies
                 .push(Arc::clone(&allow_trust_to_untrust));
-            fw.neutral.routing.static_routes.extend(routes);
+            fw.neutral.routing_mut().static_routes.extend(routes);
             fw
         };
     let fw_a = mk_fw(
@@ -311,7 +311,7 @@ fn asymmetric_stateful_failover_detected_across_dual_firewalls() {
             ("Ethernet3", "10.2.3.2/30"),
         ],
     );
-    r_right.neutral.routing.static_routes.extend([
+    r_right.neutral.routing_mut().static_routes.extend([
         tracked_route(ipv4(192, 0, 2, 0, 24), Ipv4Addr::new(10, 2, 3, 1), 10, 1),
         tracked_route(ipv4(192, 0, 2, 0, 24), Ipv4Addr::new(10, 2, 2, 1), 20, 2),
     ]);
@@ -397,7 +397,7 @@ fn post_failover_capacity_violation_detects_10g_to_100m_backup_failover() {
         mk_bw_if("FastEthernet0/1", "10.0.2.1/30", 100_000),
     );
     add_v4(&mut r1.neutral, "Ethernet0", "192.0.2.1/24");
-    r1.neutral.routing.static_routes.extend([
+    r1.neutral.routing_mut().static_routes.extend([
         tracked_route(ipv4(198, 51, 100, 0, 24), Ipv4Addr::new(10, 0, 1, 2), 10, 1),
         tracked_route(ipv4(198, 51, 100, 0, 24), Ipv4Addr::new(10, 0, 2, 2), 20, 2),
     ]);

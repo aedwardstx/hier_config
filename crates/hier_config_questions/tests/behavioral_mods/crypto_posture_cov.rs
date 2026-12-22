@@ -440,20 +440,20 @@ fn b90_crypto_posture_routing_fhrp_and_x509_certificates() {
         .insert(nbr_ibgp_noauth.peer_ip, nbr_ibgp_noauth);
     bgp.neighbors.insert(nbr_md5.peer_ip, nbr_md5);
     bgp.neighbors.insert(nbr_ao.peer_ip, nbr_ao);
-    dev_r1.neutral.routing.bgp_processes.push(bgp);
+    dev_r1.neutral.routing_mut().bgp_processes.push(bgp);
     dev_r1
         .neutral
-        .routing
+        .routing_mut()
         .ospf_processes
         .push(OspfProcess::new("1"));
     dev_r1
         .neutral
-        .routing
+        .routing_mut()
         .isis_processes
         .push(IsisProcess::new("CORE"));
     dev_r1
         .neutral
-        .routing
+        .routing_mut()
         .eigrp_processes
         .push(EigrpProcess::new(100));
 
@@ -515,17 +515,17 @@ interface Ethernet0
     let mut dev_r2 = new_dev("r2");
     dev_r2
         .neutral
-        .routing
+        .routing_mut()
         .ospf_processes
         .push(OspfProcess::new("2"));
     dev_r2
         .neutral
-        .routing
+        .routing_mut()
         .isis_processes
         .push(IsisProcess::new("EDGE"));
     dev_r2
         .neutral
-        .routing
+        .routing_mut()
         .eigrp_processes
         .push(EigrpProcess::new(200));
 
@@ -708,17 +708,17 @@ fn add_full_weak_domains(
     nbr.remote_as = Some(peer_as);
     nbr.password = Some(SecretValue::new("weak-md5-secret"));
     bgp.neighbors.insert(IpAddr::V4(peer_ip), nbr);
-    dev.neutral.routing.bgp_processes.push(bgp);
+    dev.neutral.routing_mut().bgp_processes.push(bgp);
     dev.neutral
-        .routing
+        .routing_mut()
         .ospf_processes
         .push(OspfProcess::new("1"));
     dev.neutral
-        .routing
+        .routing_mut()
         .isis_processes
         .push(IsisProcess::new("CORE"));
     dev.neutral
-        .routing
+        .routing_mut()
         .eigrp_processes
         .push(EigrpProcess::new(100));
 

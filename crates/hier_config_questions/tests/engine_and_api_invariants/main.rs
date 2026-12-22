@@ -142,7 +142,7 @@ const fn v4_ip(a: u8, b: u8, c: u8, d: u8) -> IpAddr {
 
 fn default_bgp_mut(dev: &mut NeutralDeviceConfig) -> &mut hier_config_ir::BgpProcess {
     dev.neutral
-        .routing
+        .routing_mut()
         .bgp_processes
         .iter_mut()
         .find(|p| p.vrf == "default")

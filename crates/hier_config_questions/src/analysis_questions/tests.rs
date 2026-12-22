@@ -303,14 +303,14 @@ fn detect_loops_finds_gre_tunnel_overlay_loop() {
         cfg.interfaces.insert("Tunnel0".to_string(), tun);
 
         // Underlay reachability to remote tunnel endpoint.
-        cfg.routing.static_routes.push(StaticRoute::new(
+        cfg.routing_mut().static_routes.push(StaticRoute::new(
             format!("{tun_dst}/32").parse().expect("underlay route"),
             StaticRouteNextHop::Ip {
                 address: peer_underlay.parse().expect("peer underlay"),
             },
         ));
         // Overlay loop over Tunnel0 for 198.51.100.0/24.
-        cfg.routing.static_routes.push(StaticRoute::new(
+        cfg.routing_mut().static_routes.push(StaticRoute::new(
             "198.51.100.0/24".parse().expect("overlay pfx"),
             StaticRouteNextHop::Ip {
                 address: peer_tun_ip.parse().expect("peer tun ip"),
@@ -369,7 +369,7 @@ fn multipath_consistency_detects_slash16_ecmp_when_slash24_covers_base_address()
     }
     // ECMP /16 via r2 (succeeds) and r3 (blackholes), while 10.50.0.0/24 is locally connected!
     for nh in ["10.0.1.2", "10.0.2.2"] {
-        r1.routing.static_routes.push(StaticRoute::new(
+        r1.routing_mut().static_routes.push(StaticRoute::new(
             "10.50.0.0/16".parse().expect("slash16"),
             StaticRouteNextHop::Ip {
                 address: nh.parse().expect("nh"),

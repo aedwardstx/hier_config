@@ -38,7 +38,7 @@ fn eigrp_edges_question_and_edges_question_edge_type_eigrp() {
     let mut r1 = router_with_ifaces("r1", &[("GigabitEthernet0/1", "192.0.2.1/30")]);
     let mut e1 = EigrpProcess::new(100);
     e1.networks.push(EigrpNetwork::new(v4_str("192.0.2.0/24")));
-    r1.routing.eigrp_processes.push(e1);
+    r1.routing_mut().eigrp_processes.push(e1);
 
     let mut r2 = router_with_ifaces(
         "r2",
@@ -51,7 +51,7 @@ fn eigrp_edges_question_and_edges_question_edge_type_eigrp() {
     for p in ["192.0.2.0/24", "203.0.113.2/32"] {
         e2.networks.push(EigrpNetwork::new(v4_str(p)));
     }
-    r2.routing.eigrp_processes.push(e2);
+    r2.routing_mut().eigrp_processes.push(e2);
 
     let snap = two_router_l1_snap(r1, r2);
     let dp = Dataplane::from_snapshot(&snap);
@@ -110,7 +110,7 @@ fn routes_question_reports_rip_protocol() {
     let mut r1 = router_with_ifaces("r1", &[("GigabitEthernet0/1", "192.0.2.1/30")]);
     let mut rip1 = RipProcess::new();
     rip1.networks.push(v4_str("192.0.2.0/24"));
-    r1.routing.rip_processes.push(rip1);
+    r1.routing_mut().rip_processes.push(rip1);
 
     let mut r2 = router_with_ifaces(
         "r2",
@@ -123,7 +123,7 @@ fn routes_question_reports_rip_protocol() {
     for p in ["192.0.2.0/24", "198.51.100.0/24"] {
         rip2.networks.push(v4_str(p));
     }
-    r2.routing.rip_processes.push(rip2);
+    r2.routing_mut().rip_processes.push(rip2);
 
     let dp = Dataplane::from_snapshot(&two_router_l1_snap(r1, r2));
     let routes_tbl = RoutesQuestion::new()

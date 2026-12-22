@@ -1588,7 +1588,7 @@ router bgp 65001\n  bgp router-id 10.0.0.1\n  neighbor 10.0.0.2 remote-as 65002\
             } else {
                 1
             });
-            m.routing.static_routes.push(sr);
+            m.routing_mut().static_routes.push(sr);
         }
         m
     };
@@ -1860,7 +1860,7 @@ fn test_policy_path_resiliency_symmetry_api_invariants() {
     });
     model.interfaces.insert("GigabitEthernet0/0".into(), iface);
     model
-        .routing
+        .routing_mut()
         .ospfv3_processes
         .push(hier_config_ir::Ospfv3Process::new("1"));
     let (snap, dp) = dp_from_models([("edge01", model)]);
@@ -1911,7 +1911,7 @@ fn test_policy_path_resiliency_symmetry_api_invariants() {
         for (oct, ras) in peers {
             bgp = bgp.with_neighbor(bgp_neighbor(&format!("10.201.0.{oct}"), ras));
         }
-        m.routing.bgp_processes.push(bgp);
+        m.routing_mut().bgp_processes.push(bgp);
         par_snap = par_snap.with_device(
             format!("par-r{idx}"),
             NeutralDeviceConfig::new(
@@ -1983,10 +1983,16 @@ fn test_neutral_v2_merge_diff_builders_and_cohesion_invariants() {
     };
 
     let push_igps = |cfg: &mut NeutralConfig| {
-        cfg.routing.ospfv3_processes.push(Ospfv3Process::new("1"));
-        cfg.routing.isis_processes.push(IsisProcess::new("CORE"));
-        cfg.routing.eigrp_processes.push(EigrpProcess::new(100));
-        cfg.routing.rip_processes.push(RipProcess::new());
+        cfg.routing_mut()
+            .ospfv3_processes
+            .push(Ospfv3Process::new("1"));
+        cfg.routing_mut()
+            .isis_processes
+            .push(IsisProcess::new("CORE"));
+        cfg.routing_mut()
+            .eigrp_processes
+            .push(EigrpProcess::new(100));
+        cfg.routing_mut().rip_processes.push(RipProcess::new());
     };
 
     let mut base_eth = InterfaceConfig::new("Ethernet1")
@@ -2065,7 +2071,7 @@ fn test_neutral_v2_merge_diff_builders_and_cohesion_invariants() {
         },
     );
     base_mc.interface_mut("Ethernet1").pim_mode = Some(PimMode::Sparse);
-    base.routing.multicast = Some(Box::new(base_mc));
+    base.routing_mut().multicast = Some(Box::new(base_mc));
 
     let mut ov_eth = InterfaceConfig::new("Ethernet1").with_description("overlay");
     ov_eth
@@ -2115,7 +2121,7 @@ fn test_neutral_v2_merge_diff_builders_and_cohesion_invariants() {
     );
     ov_mc.interface_mut("Ethernet1").igmp_enabled = true;
     ov_mc.interface_mut("Ethernet1").pim_local_interface = Some("Loopback0".into());
-    overlay.routing.multicast = Some(Box::new(ov_mc));
+    overlay.routing_mut().multicast = Some(Box::new(ov_mc));
 
     let merged = base.merge(&overlay);
     assert!(!merged.interfaces["Ethernet1"].is_enabled());

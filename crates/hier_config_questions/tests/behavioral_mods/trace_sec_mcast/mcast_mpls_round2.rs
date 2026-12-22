@@ -36,13 +36,13 @@ fn b90_traceroute_urpf_mtu_ttl_asym_fw_static_arp_and_v6_extensions() {
         l2_interface: Some("eth1".into()),
     });
     r1.interfaces.insert("eth1".into(), r1_e1);
-    r1.routing.static_routes.push(StaticRoute::new(
+    r1.routing_mut().static_routes.push(StaticRoute::new(
         "10.2.0.0/24".parse().expect("v4"),
         StaticRouteNextHop::Ip {
             address: IpAddr::V4(Ipv4Addr::new(10, 12, 0, 2)),
         },
     ));
-    r1.routing.static_routes.push(StaticRoute::new(
+    r1.routing_mut().static_routes.push(StaticRoute::new(
         "2001:db8:2::/64".parse().expect("v6"),
         StaticRouteNextHop::Ip {
             address: "2001:db8:12::2".parse().expect("v6"),
@@ -63,13 +63,13 @@ fn b90_traceroute_urpf_mtu_ttl_asym_fw_static_arp_and_v6_extensions() {
             .with_ipv4_address("10.2.0.1/24".parse().expect("v4"))
             .with_ipv6_address("2001:db8:2::1/64".parse().expect("v6")),
     );
-    r2.routing.static_routes.push(StaticRoute::new(
+    r2.routing_mut().static_routes.push(StaticRoute::new(
         "10.1.0.0/24".parse().expect("v4"),
         StaticRouteNextHop::Ip {
             address: IpAddr::V4(Ipv4Addr::new(10, 12, 0, 1)),
         },
     ));
-    r2.routing.static_routes.push(StaticRoute::new(
+    r2.routing_mut().static_routes.push(StaticRoute::new(
         "2001:db8:1::/64".parse().expect("v6"),
         StaticRouteNextHop::Ip {
             address: "2001:db8:12::1".parse().expect("v6"),
@@ -220,13 +220,13 @@ fn b90_traceroute_urpf_mtu_ttl_asym_fw_static_arp_and_v6_extensions() {
                 .with_ip_protocol(IpProtocol::Tcp)
                 .with_dst_port(PortRange::single(443)),
         ));
-        cfg.routing.static_routes.push(StaticRoute::new(
+        cfg.routing_mut().static_routes.push(StaticRoute::new(
             "10.10.0.0/24".parse().expect("v4"),
             StaticRouteNextHop::Ip {
                 address: IpAddr::V4(Ipv4Addr::new(10, 1, 0, 1)),
             },
         ));
-        cfg.routing.static_routes.push(StaticRoute::new(
+        cfg.routing_mut().static_routes.push(StaticRoute::new(
             "10.20.0.0/24".parse().expect("v4"),
             StaticRouteNextHop::Ip {
                 address: IpAddr::V4(Ipv4Addr::new(10, 2, 0, 1)),
@@ -252,7 +252,7 @@ fn b90_traceroute_urpf_mtu_ttl_asym_fw_static_arp_and_v6_extensions() {
         NeutralInterface::new("eth1").with_ipv4_address("10.1.0.1/24".parse().expect("v4")),
     );
     // Forward goes via fw1 (10.1.0.2)
-    left_r.routing.static_routes.push(StaticRoute::new(
+    left_r.routing_mut().static_routes.push(StaticRoute::new(
         "10.20.0.0/24".parse().expect("v4"),
         StaticRouteNextHop::Ip {
             address: IpAddr::V4(Ipv4Addr::new(10, 1, 0, 2)),
@@ -269,7 +269,7 @@ fn b90_traceroute_urpf_mtu_ttl_asym_fw_static_arp_and_v6_extensions() {
         NeutralInterface::new("eth1").with_ipv4_address("10.2.0.1/24".parse().expect("v4")),
     );
     // Return goes via fw2 (10.2.0.3) -> asymmetric!
-    right_r.routing.static_routes.push(StaticRoute::new(
+    right_r.routing_mut().static_routes.push(StaticRoute::new(
         "10.10.0.0/24".parse().expect("v4"),
         StaticRouteNextHop::Ip {
             address: IpAddr::V4(Ipv4Addr::new(10, 2, 0, 3)),
@@ -459,13 +459,13 @@ fn b90_multicast_bidir_acl_rpf_mvpn_and_trace() {
             }],
         },
     );
-    r1.routing.static_routes.push(StaticRoute::new(
+    r1.routing_mut().static_routes.push(StaticRoute::new(
         "10.255.0.2/32".parse().expect("v4"),
         StaticRouteNextHop::Ip {
             address: IpAddr::V4(Ipv4Addr::new(10, 12, 0, 2)),
         },
     ));
-    r1.routing.static_routes.push(StaticRoute::new(
+    r1.routing_mut().static_routes.push(StaticRoute::new(
         "2001:db8:ff::2/128".parse().expect("v6"),
         StaticRouteNextHop::Ip {
             address: "2001:db8:12::2".parse().expect("v6"),
@@ -534,13 +534,13 @@ fn b90_multicast_bidir_acl_rpf_mvpn_and_trace() {
             .with_ipv4_address("10.255.0.2/32".parse().expect("v4"))
             .with_ipv6_address("2001:db8:ff::2/128".parse().expect("v6")),
     );
-    r2.routing.static_routes.push(StaticRoute::new(
+    r2.routing_mut().static_routes.push(StaticRoute::new(
         "10.1.0.0/24".parse().expect("v4"),
         StaticRouteNextHop::Ip {
             address: IpAddr::V4(Ipv4Addr::new(10, 12, 0, 1)),
         },
     ));
-    r2.routing.static_routes.push(StaticRoute::new(
+    r2.routing_mut().static_routes.push(StaticRoute::new(
         "2001:db8:1::/64".parse().expect("v6"),
         StaticRouteNextHop::Ip {
             address: "2001:db8:12::1".parse().expect("v6"),
@@ -752,7 +752,7 @@ fn b90_mpls_cspf_bier_sr_te_and_srv6_matrix() {
         let mut isis = IsisProcess::new("CORE");
         isis.net_address = IsisNetAddress::parse(&format!("49.0001.0000.0000.{idx:04}.00"));
         isis.sr_mpls_enabled = true;
-        cfg.routing.isis_processes.push(isis);
+        cfg.routing_mut().isis_processes.push(isis);
 
         {
             let mpls = cfg.mpls_mut();
@@ -994,7 +994,7 @@ fn b90_round2_traceroute_mpls_srv6_ti_lfa_and_tunnels() {
         ..TunnelConfig::default()
     }));
     t1.interfaces.insert("Tunnel0".into(), gre1);
-    t1.routing.static_routes.push(StaticRoute::new(
+    t1.routing_mut().static_routes.push(StaticRoute::new(
         "10.255.1.2/32".parse().expect("v4"),
         StaticRouteNextHop::Ip {
             address: IpAddr::V4(Ipv4Addr::new(10, 0, 12, 2)),
@@ -1019,7 +1019,7 @@ fn b90_round2_traceroute_mpls_srv6_ti_lfa_and_tunnels() {
         ..TunnelConfig::default()
     }));
     t2.interfaces.insert("Tunnel0".into(), gre2);
-    t2.routing.static_routes.push(StaticRoute::new(
+    t2.routing_mut().static_routes.push(StaticRoute::new(
         "10.255.1.1/32".parse().expect("v4"),
         StaticRouteNextHop::Ip {
             address: IpAddr::V4(Ipv4Addr::new(10, 0, 12, 1)),
@@ -1101,7 +1101,7 @@ fn b90_round2_traceroute_mpls_srv6_ti_lfa_and_tunnels() {
         let mut isis = IsisProcess::new("CORE");
         isis.net_address = IsisNetAddress::parse(&format!("49.0001.0000.0000.{idx:04}.00"));
         isis.sr_mpls_enabled = true;
-        cfg.routing.isis_processes.push(isis);
+        cfg.routing_mut().isis_processes.push(isis);
 
         {
             let mpls = cfg.mpls_mut();

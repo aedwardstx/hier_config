@@ -73,7 +73,7 @@ fn build_test_snapshot() -> NetworkSnapshot {
         pg.export_policy = Some(exp.to_string());
         bgp.peer_groups.insert(name.to_string(), pg);
     }
-    cfg.routing.bgp_processes.push(bgp);
+    cfg.routing_mut().bgp_processes.push(bgp);
 
     snap_from_models([("edge-r1", cfg)])
 }
@@ -281,7 +281,7 @@ fn policy_transfer_cache_500_device_fleet_high_hit_rate_and_fast() {
         pg_b.import_policy = Some("FLEET_IN_B".to_string());
         bgp.peer_groups.insert("PG_A".to_string(), pg_a);
         bgp.peer_groups.insert("PG_B".to_string(), pg_b);
-        cfg.routing.bgp_processes.push(bgp);
+        cfg.routing_mut().bgp_processes.push(bgp);
         snap = snap.with_device(name, hier_config_ir::NeutralDeviceConfig::from_model(cfg));
     }
 

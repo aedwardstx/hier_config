@@ -72,7 +72,7 @@ fn b90_batfish_diff_routes_management_and_routing_sessions() {
             });
 
         // Add BFD profile + interface BFD on r1 Ethernet0 for resiliency_security.rs L1837-1858
-        r1.routing.bfd_profiles.insert(
+        r1.routing_mut().bfd_profiles.insert(
             "FAST".into(),
             BfdProfile {
                 name: "FAST".into(),
@@ -96,7 +96,7 @@ fn b90_batfish_diff_routes_management_and_routing_sessions() {
         // to trigger resolve_egress_iface_packed in routing_sessions.rs!
         let mut mh_nbr = BgpNeighbor::new(IpAddr::V4(Ipv4Addr::new(10, 3, 3, 3)));
         mh_nbr.remote_as = Some(65003);
-        r1.routing.bgp_processes[0]
+        r1.routing_mut().bgp_processes[0]
             .neighbors
             .insert(IpAddr::V4(Ipv4Addr::new(10, 3, 3, 3)), mh_nbr);
     }
@@ -104,24 +104,24 @@ fn b90_batfish_diff_routes_management_and_routing_sessions() {
     // Add diverse static route next-hop types on r1 for DifferentialRoutesQuestion unpack_packed_prefix_routes
     {
         let r1 = &mut devices.get_mut("r1").expect("r1").neutral;
-        r1.routing.static_routes.push(StaticRoute::new(
+        r1.routing_mut().static_routes.push(StaticRoute::new(
             "203.0.113.1/32".parse().expect("p"),
             StaticRouteNextHop::Interface {
                 interface: "Ethernet0".into(),
             },
         ));
-        r1.routing.static_routes.push(StaticRoute::new(
+        r1.routing_mut().static_routes.push(StaticRoute::new(
             "203.0.113.2/32".parse().expect("p"),
             StaticRouteNextHop::InterfaceAndIp {
                 interface: "Ethernet0".into(),
                 address: IpAddr::V4(Ipv4Addr::new(10, 0, 12, 2)),
             },
         ));
-        r1.routing.static_routes.push(StaticRoute::new(
+        r1.routing_mut().static_routes.push(StaticRoute::new(
             "203.0.113.3/32".parse().expect("p"),
             StaticRouteNextHop::Discard,
         ));
-        r1.routing.static_routes.push(StaticRoute::new(
+        r1.routing_mut().static_routes.push(StaticRoute::new(
             "203.0.113.4/32".parse().expect("p"),
             StaticRouteNextHop::NextVrf {
                 vrf: "default".into(),
@@ -147,7 +147,7 @@ fn b90_batfish_diff_routes_management_and_routing_sessions() {
         .get_mut("r1")
         .expect("r1")
         .neutral
-        .routing
+        .routing_mut()
         .static_routes
         .clear();
     let mut snap2 = NetworkSnapshot::new().with_layer1(l1);
@@ -238,7 +238,7 @@ fn b90_bidir_return_guided_policy_free_ecmp_and_resiliency_lag() {
         NeutralInterface::new("Vlan40").with_ipv4_address("10.40.0.1/24".parse().expect("ip")),
     );
     p_src
-        .routing
+        .routing_mut()
         .ospf_processes
         .push(make_ospf(Ipv4Addr::new(10, 0, 0, 1)));
 
@@ -253,7 +253,7 @@ fn b90_bidir_return_guided_policy_free_ecmp_and_resiliency_lag() {
         NeutralInterface::new("TenGigabitEthernet0/1")
             .with_ipv4_address("10.0.3.1/30".parse().expect("ip")),
     );
-    p_m1.routing
+    p_m1.routing_mut()
         .ospf_processes
         .push(make_ospf(Ipv4Addr::new(10, 0, 0, 2)));
 
@@ -268,7 +268,7 @@ fn b90_bidir_return_guided_policy_free_ecmp_and_resiliency_lag() {
         NeutralInterface::new("TenGigabitEthernet0/1")
             .with_ipv4_address("10.0.4.1/30".parse().expect("ip")),
     );
-    p_m2.routing
+    p_m2.routing_mut()
         .ospf_processes
         .push(make_ospf(Ipv4Addr::new(10, 0, 0, 3)));
 
@@ -288,7 +288,7 @@ fn b90_bidir_return_guided_policy_free_ecmp_and_resiliency_lag() {
         NeutralInterface::new("Vlan50").with_ipv4_address("10.50.0.1/24".parse().expect("ip")),
     );
     p_dst
-        .routing
+        .routing_mut()
         .ospf_processes
         .push(make_ospf(Ipv4Addr::new(10, 0, 0, 4)));
 
@@ -878,7 +878,7 @@ fn audit_taxonomy_and_operator_assertions_behavioral() {
         .interfaces
         .insert("eth0".into(), mk_if("eth0", "10.10.1.10/24"));
     client
-        .routing
+        .routing_mut()
         .static_routes
         .push(mk_static("0.0.0.0/0", "10.10.1.1", Some(1)));
 
@@ -918,7 +918,7 @@ fn audit_taxonomy_and_operator_assertions_behavioral() {
         .interfaces
         .insert("Ethernet3".into(), mk_if("Ethernet3", "10.0.2.1/30"));
     r_ing
-        .routing
+        .routing_mut()
         .static_routes
         .push(mk_static("10.20.2.0/24", "10.0.2.2", Some(1)));
 
@@ -958,10 +958,10 @@ fn audit_taxonomy_and_operator_assertions_behavioral() {
         std::sync::Arc::new(deny_rest),
         std::sync::Arc::new(deny_unsolicited),
     ]);
-    fw1.routing
+    fw1.routing_mut()
         .static_routes
         .push(mk_static("10.10.1.0/24", "10.0.1.1", Some(1)));
-    fw1.routing
+    fw1.routing_mut()
         .static_routes
         .push(mk_static("10.20.2.0/24", "10.0.3.2", Some(1)));
 
@@ -974,11 +974,11 @@ fn audit_taxonomy_and_operator_assertions_behavioral() {
         .interfaces
         .insert("Ethernet2".into(), mk_if("Ethernet2", "10.0.4.1/30"));
     r_bypass
-        .routing
+        .routing_mut()
         .static_routes
         .push(mk_static("10.10.1.0/24", "10.0.2.1", None));
     r_bypass
-        .routing
+        .routing_mut()
         .static_routes
         .push(mk_static("10.20.2.0/24", "10.0.4.2", None));
 
@@ -1017,7 +1017,7 @@ fn audit_taxonomy_and_operator_assertions_behavioral() {
         .interfaces
         .insert("lo".into(), mk_if("lo", "10.20.2.10/32"));
     server
-        .routing
+        .routing_mut()
         .static_routes
         .push(mk_static("10.10.1.0/24", "10.0.3.1", Some(1)));
 
@@ -1079,7 +1079,7 @@ fn audit_taxonomy_and_operator_assertions_behavioral() {
     nbr_c.remote_as = Some(64555);
     nbr_c.import_policy = Some("FILTER_BOGONS_IN".into());
     bgp_c.neighbors.insert(nbr_c.peer_ip, nbr_c);
-    edge_clean.routing.bgp_processes.push(bgp_c);
+    edge_clean.routing_mut().bgp_processes.push(bgp_c);
 
     let mut edge_vrf = NeutralConfig::new().with_hostname("edge_vrf");
     edge_vrf.vrfs.insert("CORP".into(), VrfConfig::new("CORP"));
@@ -1098,7 +1098,7 @@ fn audit_taxonomy_and_operator_assertions_behavioral() {
     nbr_v.remote_as = Some(64555);
     nbr_v.import_policy = Some("FILTER_BOGONS_IN".into());
     bgp_v.neighbors.insert(nbr_v.peer_ip, nbr_v);
-    edge_vrf.routing.bgp_processes.push(bgp_v);
+    edge_vrf.routing_mut().bgp_processes.push(bgp_v);
 
     let mut edge_open = NeutralConfig::new().with_hostname("edge_open");
     edge_open
@@ -1108,7 +1108,7 @@ fn audit_taxonomy_and_operator_assertions_behavioral() {
     let mut nbr_o = BgpNeighbor::new("203.0.113.6".parse().expect("ip"));
     nbr_o.remote_as = Some(64555);
     bgp_o.neighbors.insert(nbr_o.peer_ip, nbr_o);
-    edge_open.routing.bgp_processes.push(bgp_o);
+    edge_open.routing_mut().bgp_processes.push(bgp_o);
 
     let mut l1 = Layer1Topology::new();
     for ((n1, i1), (n2, i2)) in [

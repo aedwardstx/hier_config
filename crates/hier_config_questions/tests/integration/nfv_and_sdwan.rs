@@ -24,7 +24,7 @@ fn assert_traffic_traverses_nfv_verifies_network_a_to_z_inline_inspection() {
         &mut r_a,
         &[("Loopback0", "198.51.100.1/32"), ("Eth1", "192.0.2.1/30")],
     );
-    r_a.routing.static_routes.push(static_route_v4(
+    r_a.routing_mut().static_routes.push(static_route_v4(
         v4(203, 0, 113, 0, 24),
         Ipv4Addr::new(192, 0, 2, 2),
     ));

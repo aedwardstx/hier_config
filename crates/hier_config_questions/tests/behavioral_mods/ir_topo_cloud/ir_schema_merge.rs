@@ -95,19 +95,19 @@ fn ir_schema_closure_pruning_builders_and_bandwidth() {
     cfg.switching_mut().transparent_bridges.push(br);
 
     // Static routes & track objects
-    cfg.routing.static_routes.push(StaticRoute::new(
+    cfg.routing_mut().static_routes.push(StaticRoute::new(
         "10.0.0.0/8".parse().expect("pfx"),
         StaticRouteNextHop::Interface {
             interface: "Eth1".to_string(),
         },
     ));
-    cfg.routing.static_routes.push(StaticRoute::new(
+    cfg.routing_mut().static_routes.push(StaticRoute::new(
         "10.1.0.0/16".parse().expect("pfx"),
         StaticRouteNextHop::NextVrf {
             vrf: "BLUE".to_string(),
         },
     ));
-    cfg.routing.track_objects.insert(
+    cfg.routing_mut().track_objects.insert(
         1,
         TrackObject {
             id: 1,
@@ -117,7 +117,7 @@ fn ir_schema_closure_pruning_builders_and_bandwidth() {
             default_up: true,
         },
     );
-    cfg.routing.track_objects.insert(
+    cfg.routing_mut().track_objects.insert(
         2,
         TrackObject {
             id: 2,
@@ -155,17 +155,17 @@ fn ir_schema_closure_pruning_builders_and_bandwidth() {
     let mut ospf = OspfProcess::new("1");
     ospf.interface_areas.insert("Eth1".to_string(), 0);
     ospf.advanced = Some(Box::new(ospf_adv));
-    cfg.routing.ospf_processes.push(ospf);
+    cfg.routing_mut().ospf_processes.push(ospf);
 
     let mut ospfv3 = Ospfv3Process::new("1");
     ospfv3
         .interfaces
         .insert("Eth1".to_string(), Ospfv3InterfaceConfig::new("1", 0));
-    cfg.routing.ospfv3_processes.push(ospfv3);
+    cfg.routing_mut().ospfv3_processes.push(ospfv3);
 
     let mut isis = IsisProcess::new("CORE");
     isis.active_interfaces.insert("Eth1".to_string());
-    cfg.routing.isis_processes.push(isis);
+    cfg.routing_mut().isis_processes.push(isis);
 
     let mut eigrp = EigrpProcess::new(100);
     eigrp.active_interfaces.insert("Eth1".to_string());
@@ -177,11 +177,11 @@ fn ir_schema_closure_pruning_builders_and_bandwidth() {
             ..EigrpRedistributeEntry::default()
         },
     );
-    cfg.routing.eigrp_processes.push(eigrp);
+    cfg.routing_mut().eigrp_processes.push(eigrp);
 
     let mut rip = RipProcess::new();
     rip.active_interfaces.insert("Eth1".to_string());
-    cfg.routing.rip_processes.push(rip);
+    cfg.routing_mut().rip_processes.push(rip);
 
     let mut bgp = BgpProcess::new(65001);
     bgp.redistribute_connected_policy = Some("RP_USED".to_string());
@@ -209,7 +209,7 @@ fn ir_schema_closure_pruning_builders_and_bandwidth() {
         activated_neighbors: vec![v6_nbr],
         ..BgpIpv6UnicastConfig::default()
     });
-    cfg.routing.bgp_processes.push(bgp);
+    cfg.routing_mut().bgp_processes.push(bgp);
 
     // Security: ACLs, object groups, NAT, zone policies (enabled + disabled), dormant objects
     let mut acl_v4 = IpAccessList {
@@ -492,7 +492,7 @@ fn ir_schema_closure_pruning_builders_and_bandwidth() {
         .pbr_policies
         .insert("PBR_DORMANT".to_string(), PbrPolicy::new("PBR_DORMANT"));
 
-    cfg.routing.bfd_profiles.insert(
+    cfg.routing_mut().bfd_profiles.insert(
         "BFD_USED".to_string(),
         BfdProfile {
             name: "BFD_USED".to_string(),
@@ -500,7 +500,7 @@ fn ir_schema_closure_pruning_builders_and_bandwidth() {
             authentication_key: None,
         },
     );
-    cfg.routing.bfd_profiles.insert(
+    cfg.routing_mut().bfd_profiles.insert(
         "BFD_DORMANT".to_string(),
         BfdProfile {
             name: "BFD_DORMANT".to_string(),
@@ -607,7 +607,7 @@ fn ir_merge_semantic_diff_validate_and_structure_graph() {
             enabled: Some(true),
         },
     );
-    base.routing.bgp_processes.push(bgp_base);
+    base.routing_mut().bgp_processes.push(bgp_base);
     let mut ospf_base = OspfProcess::new("1");
     ospf_base.areas.insert(
         0,
@@ -617,9 +617,13 @@ fn ir_merge_semantic_diff_validate_and_structure_graph() {
             nssa: false,
         },
     );
-    base.routing.ospf_processes.push(ospf_base);
-    base.routing.ospfv3_processes.push(Ospfv3Process::new("1"));
-    base.routing.isis_processes.push(IsisProcess::new("CORE"));
+    base.routing_mut().ospf_processes.push(ospf_base);
+    base.routing_mut()
+        .ospfv3_processes
+        .push(Ospfv3Process::new("1"));
+    base.routing_mut()
+        .isis_processes
+        .push(IsisProcess::new("CORE"));
     base.secrets_mut()
         .insert("api_key".to_string(), SecretValue::from("old_secret"));
 
@@ -645,7 +649,7 @@ fn ir_merge_semantic_diff_validate_and_structure_graph() {
             enabled: None,
         },
     );
-    overlay.routing.bgp_processes.push(bgp_ov);
+    overlay.routing_mut().bgp_processes.push(bgp_ov);
     let mut ospf_ov = OspfProcess::new("1");
     ospf_ov.areas.insert(
         0,
@@ -655,13 +659,13 @@ fn ir_merge_semantic_diff_validate_and_structure_graph() {
             nssa: false,
         },
     );
-    overlay.routing.ospf_processes.push(ospf_ov);
+    overlay.routing_mut().ospf_processes.push(ospf_ov);
     overlay
-        .routing
+        .routing_mut()
         .ospfv3_processes
         .push(Ospfv3Process::new("1"));
     overlay
-        .routing
+        .routing_mut()
         .isis_processes
         .push(IsisProcess::new("CORE"));
     overlay
@@ -742,14 +746,14 @@ fn ir_merge_semantic_diff_validate_and_structure_graph() {
             nssa: true,
         },
     );
-    bad.routing.ospf_processes.push(bad_ospf);
+    bad.routing_mut().ospf_processes.push(bad_ospf);
 
     let mut bad_bgp = BgpProcess::new(65001);
     let missing_as_ip = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 9));
     bad_bgp
         .neighbors
         .insert(missing_as_ip, BgpNeighbor::new(missing_as_ip));
-    bad.routing.bgp_processes.push(bad_bgp);
+    bad.routing_mut().bgp_processes.push(bad_bgp);
 
     let diags = bad.validate();
     assert!(diags.iter().any(|d| d.code == "invalid_vlan_id"));
