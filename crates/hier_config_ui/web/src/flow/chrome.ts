@@ -170,7 +170,7 @@ export function initResizablePanels(): void {
   document.querySelectorAll<HTMLElement>("[data-split-key]").forEach((grid) => {
     const key = grid.getAttribute("data-split-key") || "";
     const savedTracks = readStore(sizeKey(key));
-    if (savedTracks) grid.style.gridTemplateColumns = savedTracks;
+    if (savedTracks) grid.style.setProperty("--split-tracks", savedTracks);
     grid.querySelectorAll<HTMLElement>(".panel-resize-col[data-resize-grid]").forEach((handle) => {
       const colIdx = Number(handle.getAttribute("data-resize-col") || 0);
       handle.addEventListener("dblclick", (ev) => {
@@ -180,7 +180,7 @@ export function initResizablePanels(): void {
         } catch {
           /* ignore */
         }
-        grid.style.gridTemplateColumns = "";
+        grid.style.removeProperty("--split-tracks");
       });
       handle.addEventListener("pointerdown", (ev) => {
         ev.preventDefault();
@@ -204,13 +204,13 @@ export function initResizablePanels(): void {
           next[colIdx + 1] = pairTotal - leftW;
           const totalW = next.reduce((a, b) => a + b, 0) || 1;
           const frs = next.map((w) => `${((w / totalW) * next.length).toFixed(3)}fr`);
-          grid.style.gridTemplateColumns = frs.join(" 8px ");
+          grid.style.setProperty("--split-tracks", frs.join(" 8px "));
         };
         const onUp = () => {
           handle.classList.remove("is-dragging");
           document.body.classList.remove("is-resizing");
-          if (key && grid.style.gridTemplateColumns)
-            writeStore(sizeKey(key), grid.style.gridTemplateColumns);
+          const tracks = grid.style.getPropertyValue("--split-tracks");
+          if (key && tracks) writeStore(sizeKey(key), tracks);
           window.removeEventListener("pointermove", onMove);
           window.removeEventListener("pointerup", onUp);
         };
