@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use hier_config_server::{
+use hier_config_runtime::{
     CANONICAL_ASSERTION_PILLARS, CANONICAL_PERSONA_TAGS, CANONICAL_TECHNICAL_TAGS,
     canonicalize_category_and_tags, format_assertion_pillar_label, format_assertion_tag_label,
 };

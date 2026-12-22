@@ -2,8 +2,6 @@
 //! trial-load fallback, user/sidecar `inventory.json` precedence, CLI
 //! `--build-inventory`, and `/api/v1/snapshots/{id}/inventory` REST routes.
 
-#![forbid(unsafe_code)]
-
 use std::collections::BTreeMap;
 use std::fs;
 use std::sync::Arc;
@@ -12,10 +10,11 @@ use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use clap::Parser;
 use hier_config_core::Platform;
-use hier_config_server::{
-    AuthConfig, DeviceInventory, InventoryBuildResponse, InventoryDeviceEntry, InventoryRule,
-    ServerCli, SnapshotRegistry, build_router, load_config_dir_with_inventory,
+use hier_config_runtime::{
+    DeviceInventory, InventoryBuildResponse, InventoryDeviceEntry, InventoryRule,
+    load_config_dir_with_inventory,
 };
+use hier_config_server::{AuthConfig, ServerCli, SnapshotRegistry, build_router};
 use http_body_util::BodyExt as _;
 use tower::ServiceExt as _;
 

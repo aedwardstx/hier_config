@@ -1,8 +1,6 @@
 //! Tests for bidirectional ECMP flow overlays, MPLS/SRv6/NAT64/MTU/CoPP inline badges,
 //! and transit-cone unfolding on folded topologies (`hier_config_viz`).
 
-#![forbid(unsafe_code)]
-
 use hier_config_core::Platform;
 use hier_config_questions::Network;
 use hier_config_topology::{Layer1Edge, Layer1Topology, NodeInterface};

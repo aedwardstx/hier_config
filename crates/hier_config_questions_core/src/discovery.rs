@@ -498,11 +498,13 @@ pub struct DiscoveryReport {
     pub rejected_sandbox_entries: usize,
 }
 
-fn path_ext(path: &Path) -> Option<&str> {
+/// Returns the UTF-8 file extension of `path`, if any.
+pub fn path_ext(path: &Path) -> Option<&str> {
     path.extension().and_then(|s| s.to_str())
 }
 
-fn path_name_or<'a>(path: &'a Path, fallback: &'a str) -> &'a str {
+/// Returns the UTF-8 file name of `path`, falling back to `fallback`.
+pub fn path_name_or<'a>(path: &'a Path, fallback: &'a str) -> &'a str {
     path.file_name()
         .and_then(|s| s.to_str())
         .unwrap_or(fallback)
@@ -514,11 +516,13 @@ fn path_stem_or<'a>(path: &'a Path, fallback: &'a str) -> &'a str {
         .unwrap_or(fallback)
 }
 
-fn normalize_rel_path(path: &Path) -> String {
+/// Normalizes a relative path to forward-slash separators.
+pub fn normalize_rel_path(path: &Path) -> String {
     path.to_string_lossy().replace('\\', "/")
 }
 
-fn is_skipped_dir_name(name: &str) -> bool {
+/// Returns `true` when `name` is a hidden or build/dependency directory skipped during scanning.
+pub fn is_skipped_dir_name(name: &str) -> bool {
     const SKIP_DIRS: &[&str] = &[
         "node_modules",
         "target",
@@ -532,7 +536,8 @@ fn is_skipped_dir_name(name: &str) -> bool {
     name.starts_with('.') || SKIP_DIRS.contains(&name)
 }
 
-fn is_metadata_json(path: &Path) -> bool {
+/// Returns `true` when `path` is a known metadata or override JSON sidecar.
+pub fn is_metadata_json(path: &Path) -> bool {
     const METADATA_JSON_FILES: &[&str] = &[
         "inventory.json",
         "topology.json",
@@ -548,7 +553,8 @@ fn is_metadata_json(path: &Path) -> bool {
     METADATA_JSON_FILES.contains(&lower.as_str()) || lower.ends_with(".override.json")
 }
 
-fn is_known_operational_fact_name(stem_lower: &str) -> bool {
+/// Returns `true` when a lowercase file stem matches a known operational-fact dump name.
+pub fn is_known_operational_fact_name(stem_lower: &str) -> bool {
     const FACT_NAMES: &[&str] = &[
         "interface_status",
         "interfaces_status",
@@ -613,7 +619,8 @@ fn is_known_operational_fact_name(stem_lower: &str) -> bool {
     FACT_NAMES.contains(&norm.as_str())
 }
 
-fn is_non_config_extension(ext_lower: &str) -> bool {
+/// Returns `true` when a lowercase extension is known to be non-config.
+pub fn is_non_config_extension(ext_lower: &str) -> bool {
     const NON_CONFIG_EXTS: &[&str] = &[
         "yml", "yaml", "toml", "xml", "html", "htm", "xhtml", "css", "scss", "less", "md",
         "markdown", "rst", "adoc", "tex", "log", "csv", "tsv", "xls", "xlsx", "pkl", "pickle",
@@ -746,7 +753,8 @@ pub fn compute_device_names(scan_root: &Path, files: &[PathBuf]) -> Vec<String> 
         .collect()
 }
 
-fn infer_role_hint(name: &str) -> &'static str {
+/// Infers a coarse device role hint from a hostname or filename.
+pub fn infer_role_hint(name: &str) -> &'static str {
     const ROLES: &[(&[&str], &str)] = &[
         (&["fw", "asa", "pan", "fgt", "forti", "srx"], "firewall"),
         (&["lb", "f5", "haproxy"], "load_balancer"),
@@ -765,7 +773,8 @@ fn infer_role_hint(name: &str) -> &'static str {
         .unwrap_or("device")
 }
 
-fn infer_site_hint(dev_name: &str, rel_parent: Option<&str>) -> String {
+/// Infers a coarse site hint from a device name and optional relative parent directory.
+pub fn infer_site_hint(dev_name: &str, rel_parent: Option<&str>) -> String {
     if let Some(parent) = rel_parent
         && !parent.is_empty()
         && !parent.eq_ignore_ascii_case("configs")
@@ -810,7 +819,8 @@ fn sample_might_be_neutral_or_openconfig_json(sample: &str) -> bool {
         || sample.contains("\"network-instances\"")
 }
 
-fn looks_like_non_config_sample(sample: &str) -> bool {
+/// Returns `true` when a sniffed text sample looks like YAML, markup, or script content rather than device config.
+pub fn looks_like_non_config_sample(sample: &str) -> bool {
     const YAML_TOKENS: &[&str] = &[
         "!!python/",
         "__dict__:",
@@ -847,14 +857,21 @@ fn looks_like_non_config_sample(sample: &str) -> bool {
     MARKUP_PREFIXES.iter().any(|p| lower_prefix.starts_with(p))
 }
 
-struct SniffSample {
-    text: String,
-    byte_len: u64,
-    mtime_secs: u64,
-    mtime_nanos: u32,
+/// Sniffed prefix and file metadata returned by [`read_sniff_sample`].
+#[derive(Debug, Clone)]
+pub struct SniffSample {
+    /// UTF-8 prefix sample of the file.
+    pub text: String,
+    /// Total file size in bytes.
+    pub byte_len: u64,
+    /// File modification timestamp (whole seconds since Unix epoch).
+    pub mtime_secs: u64,
+    /// Sub-second nanoseconds of file modification timestamp.
+    pub mtime_nanos: u32,
 }
 
-fn read_sniff_sample(path: &Path) -> Option<SniffSample> {
+/// Reads and validates a UTF-8 sniff prefix from `path`, returning `None` for empty, oversized, binary, or non-config files.
+pub fn read_sniff_sample(path: &Path) -> Option<SniffSample> {
     let mut file = fs::File::open(path).ok()?;
     let meta = file.metadata().ok()?;
     if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_CONFIG_FILE_BYTES {
@@ -1192,7 +1209,8 @@ pub fn discover_config_dir(
     })
 }
 
-fn parse_lb_codec(text: &str, f: fn(&str, &mut NeutralConfig)) -> NeutralDeviceConfig {
+/// Parses a load-balancer configuration using an in-place neutral-config callback.
+pub fn parse_lb_codec(text: &str, f: fn(&str, &mut NeutralConfig)) -> NeutralDeviceConfig {
     let mut neutral = NeutralConfig::default();
     f(text, &mut neutral);
     DeviceConfig::from_neutral(neutral)

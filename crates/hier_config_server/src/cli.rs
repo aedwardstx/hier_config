@@ -7,13 +7,15 @@ use std::sync::Arc;
 
 use clap::{Parser, Subcommand, ValueEnum};
 
-use crate::auth::{AuthConfig, AuthMode, Capability, hash_bearer_token};
-use crate::datasets::{
+use hier_config_runtime::config::{AssertionSuiteCatalog, ServerConfigFile, SourceKind};
+use hier_config_runtime::datasets::{
     build_inventory_for_dir, load_config_dir_with_inventory, load_scenario_file, load_snapshot_dir,
 };
+use hier_config_runtime::inventory::{DeviceInventory, InventoryBuildResponse};
+use hier_config_runtime::{Capability, ServerError};
+
+use crate::auth::{AuthConfig, AuthMode, hash_bearer_token};
 use crate::diagnostics::{DEFAULT_SLOW_REQUEST_MS, DiagnosticsConfig, DiagnosticsSink};
-use crate::error::ServerError;
-use crate::inventory::{DeviceInventory, InventoryBuildResponse};
 use crate::registry::{AppState, SnapshotRegistry};
 
 /// Built-in authentication mode selector for CLI flags.
@@ -202,7 +204,7 @@ impl ServerCli {
         };
 
         let cfg_file = match &self.config {
-            Some(p) => Some(crate::config::ServerConfigFile::from_file(p)?),
+            Some(p) => Some(ServerConfigFile::from_file(p)?),
             None => None,
         };
         let effective_read_only = self.read_only
@@ -241,11 +243,11 @@ impl ServerCli {
         let mut allowed_roots = self.allow_roots.clone();
         allowed_roots.extend(self.config_dirs.iter().cloned());
 
-        let assertion_suites = Arc::new(crate::config::AssertionSuiteCatalog::new());
+        let assertion_suites = Arc::new(AssertionSuiteCatalog::new());
         if let Some(cfg) = &cfg_file {
             assertion_suites.add_global(cfg.assertions.files.clone(), cfg.assertions.dirs.clone());
             for src in &cfg.sources {
-                if src.kind == crate::config::SourceKind::Repo {
+                if src.kind == SourceKind::Repo {
                     repos_dirs.push(src.path.clone());
                     let repo_id = src.id.clone().unwrap_or_else(|| {
                         let name = src
@@ -294,8 +296,8 @@ impl ServerCli {
                     None => user_inventory.clone(),
                 };
                 match src.kind {
-                    crate::config::SourceKind::Repo => {}
-                    crate::config::SourceKind::ConfigDir => {
+                    SourceKind::Repo => {}
+                    SourceKind::ConfigDir => {
                         let label = src
                             .path
                             .file_name()
@@ -315,7 +317,7 @@ impl ServerCli {
                             src.assertions_dirs.clone(),
                         );
                     }
-                    crate::config::SourceKind::Snapshot => {
+                    SourceKind::Snapshot => {
                         let id = src
                             .id
                             .clone()
@@ -328,7 +330,7 @@ impl ServerCli {
                             src.assertions_dirs.clone(),
                         );
                     }
-                    crate::config::SourceKind::Scenario => {
+                    SourceKind::Scenario => {
                         let ds = load_scenario_file(&src.path)?;
                         let id = src.id.clone().unwrap_or_else(|| ds.id.clone());
                         registry.insert(ds);
@@ -481,7 +483,7 @@ impl ServerCli {
     /// Returns [`ServerError`] on invalid configuration or I/O failure.
     pub fn run_mcp_blocking(&self) -> Result<(), ServerError> {
         let state = self.build_app_state()?;
-        let principal = crate::auth::Principal::local_default(state.auth.read_only);
+        let principal = hier_config_runtime::Principal::local_default(state.auth.read_only);
         crate::mcp::run_mcp_stdio(&state, &principal)
             .map_err(|err| ServerError::Internal(format!("mcp-stdio failed: {err}")))
     }
@@ -531,7 +533,7 @@ pub async fn run_cli_binary(
 
     match cli.command.unwrap_or(ServerCommand::Serve) {
         ServerCommand::McpStdio => {
-            let principal = crate::auth::Principal::local_default(state.auth.read_only);
+            let principal = hier_config_runtime::Principal::local_default(state.auth.read_only);
             if let Err(err) = crate::mcp::run_mcp_stdio(&state, &principal) {
                 tracing::error!("mcp-stdio failed: {err}");
                 std::process::exit(1);

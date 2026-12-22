@@ -136,7 +136,7 @@ pub fn render_audit_report(
     match format.resolve_for_stdout() {
         OutputFormat::Json => Ok(serde_json::to_string_pretty(report)?),
         OutputFormat::Sarif => {
-            let sarif = hier_config_server::sarif::audit_report_to_sarif(snapshot_id, report);
+            let sarif = hier_config_runtime::sarif::audit_report_to_sarif(snapshot_id, report);
             Ok(serde_json::to_string_pretty(&sarif)?)
         }
         OutputFormat::Junit => Ok(render_audit_junit(report, snapshot_id)),

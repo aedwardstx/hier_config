@@ -12,12 +12,13 @@ use hier_config_viz::GraphOptions;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::auth::{Capability, Principal};
-use crate::error::ServerError;
-use crate::reachability::{
+use hier_config_runtime::credentials::{ScanCredentialsRequest, scan_credentials};
+use hier_config_runtime::reachability::{
     ReachabilityAnalyzeRequest, ReachabilityPathConstraintsDto, ReachabilityWhatIfDto,
     ResolveEndpointRequest,
 };
+use hier_config_runtime::{Capability, Principal, ServerError};
+
 use crate::registry::AppState;
 use crate::service::{
     ApplicationService, CreateStageRequest, QuestionRequest, TraceRequest, parse_lens_param,
@@ -773,13 +774,11 @@ fn execute_mcp_tool(
         }
         "scan_credentials" => {
             let plain_svc = hier_config_credentials::CredentialService::new_plain();
-            let req = crate::credentials::ScanCredentialsRequest {
+            let req = ScanCredentialsRequest {
                 platform: opt_str(args, "platform").map(ToString::to_string),
                 config_text: required_str(args, "config_text")?.to_string(),
             };
-            to_pretty_json(&crate::credentials::scan_credentials(
-                &plain_svc, principal, &req,
-            )?)
+            to_pretty_json(&scan_credentials(&plain_svc, principal, &req)?)
         }
         "analyze_compliance" => {
             let allowed_domains = arg_str_list(args, "allowed_domains");
@@ -839,5 +838,93 @@ fn execute_mcp_tool(
         other => Err(ServerError::BadRequest(format!(
             "unknown MCP tool '{other}'"
         ))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+
+    use super::*;
+    use crate::registry::SnapshotRegistry;
+
+    fn assert_valid_tool_schema(tool: &Value) -> String {
+        let name = tool
+            .get("name")
+            .and_then(Value::as_str)
+            .expect("tool must have string name");
+        assert!(!name.is_empty(), "tool name must not be empty");
+
+        let desc = tool
+            .get("description")
+            .and_then(Value::as_str)
+            .expect("tool must have string description");
+        assert!(!desc.is_empty(), "MCP tool '{name}' has empty description");
+
+        let schema = tool
+            .get("inputSchema")
+            .and_then(Value::as_object)
+            .expect("tool must have inputSchema object");
+        assert_eq!(
+            schema.get("type").and_then(Value::as_str),
+            Some("object"),
+            "MCP tool '{name}' inputSchema.type must be 'object'"
+        );
+        let props = schema
+            .get("properties")
+            .and_then(Value::as_object)
+            .expect("inputSchema must have properties object");
+        if let Some(required) = schema.get("required").and_then(Value::as_array) {
+            for req_field in required {
+                let key = req_field.as_str().expect("required entry must be string");
+                assert!(
+                    props.contains_key(key),
+                    "MCP tool '{name}' requires '{key}' which is missing from properties"
+                );
+            }
+        }
+        name.to_string()
+    }
+
+    #[test]
+    fn mcp_tools_schema_and_dispatch_parity() {
+        let admin = Principal::local_default(false);
+        let readonly = Principal::local_default(true);
+        let admin_tools = list_mcp_tools(&admin);
+        let readonly_tools = list_mcp_tools(&readonly);
+
+        assert!(
+            admin_tools.len() > readonly_tools.len(),
+            "admin capability should expose mutation tools beyond read-only tools"
+        );
+
+        let registry = Arc::new(SnapshotRegistry::new(None, None));
+        let svc = ApplicationService::new(registry);
+        let mut names = BTreeSet::new();
+
+        for tool in &admin_tools {
+            let name = assert_valid_tool_schema(tool);
+            assert!(names.insert(name.clone()), "duplicate MCP tool '{name}'");
+
+            // Prove every listed tool is handled by `execute_mcp_tool` (no silent drift).
+            let res = execute_mcp_tool(&svc, &admin, &name, &json!({}));
+            if let Err(ServerError::BadRequest(msg)) = res {
+                assert!(
+                    !msg.contains("unknown MCP tool"),
+                    "MCP tool '{name}' listed in tools/list fell through execute_mcp_tool: {msg}"
+                );
+            }
+        }
+
+        assert!(
+            names.contains("query_topology_and_ribs"),
+            "query_topology_and_ribs tool must be registered"
+        );
+        let unknown_err = execute_mcp_tool(&svc, &admin, "__nonexistent_mcp_tool__", &json!({}))
+            .expect_err("unknown MCP tool must return BadRequest");
+        assert!(
+            matches!(unknown_err, ServerError::BadRequest(ref m) if m.contains("unknown MCP tool")),
+            "expected unknown MCP tool error, got: {unknown_err:?}"
+        );
     }
 }

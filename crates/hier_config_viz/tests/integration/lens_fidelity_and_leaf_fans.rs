@@ -443,7 +443,7 @@ fn security_nat_lens_surfaces_zone_policy_down_ipsec_and_inline_nfv_chain() {
             .with_dst_zone("untrust")
             .into(),
     );
-    fw.neutral.security = Some(Box::new(sec));
+    fw.neutral.security = Some(std::sync::Arc::new(sec));
 
     fw.neutral
         .switching_mut()
@@ -536,7 +536,9 @@ fn l3_routing_lens_surfaces_bgp_rfc5549_interface_neighbors() {
             enabled: Some(true),
         },
     );
-    spine.neutral.routing.bgp_processes.push(s_bgp);
+    std::sync::Arc::make_mut(&mut spine.neutral.routing)
+        .bgp_processes
+        .push(s_bgp);
 
     let mut l_bgp = BgpProcess {
         local_as: 65101,
@@ -554,7 +556,9 @@ fn l3_routing_lens_surfaces_bgp_rfc5549_interface_neighbors() {
             enabled: Some(true),
         },
     );
-    leaf.neutral.routing.bgp_processes.push(l_bgp);
+    std::sync::Arc::make_mut(&mut leaf.neutral.routing)
+        .bgp_processes
+        .push(l_bgp);
 
     let mut l1 = Layer1Topology::new();
     connect_l1(&mut l1, "spine-1", "Ethernet1", "leaf-1", "Ethernet1");

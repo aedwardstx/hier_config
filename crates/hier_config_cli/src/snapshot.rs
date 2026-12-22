@@ -4,7 +4,7 @@
 use std::path::Path;
 use std::time::Instant;
 
-use hier_config_server::datasets::{
+use hier_config_runtime::datasets::{
     LoadedDataset, load_config_dir, load_scenario_file, load_snapshot_dir,
 };
 
@@ -79,7 +79,11 @@ pub fn load_dataset(path: &Path, eager: bool, stats: bool) -> CliResult<LoadedDa
                 astats.unique_acls,
                 pstats.unique_object_groups,
                 pstats.unique_service_groups,
-                pstats.interned_policy_bytes as f64 / (1024.0 * 1024.0),
+                {
+                    #[allow(clippy::cast_precision_loss)]
+                    let mib = pstats.interned_policy_bytes as f64 / (1024.0 * 1024.0);
+                    mib
+                },
             );
         }
     }

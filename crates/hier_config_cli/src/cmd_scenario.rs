@@ -13,8 +13,8 @@ use hier_config_questions_core::{
     AnswerColumn, AnswerColumnType, AnswerRow, AnswerTable, AnswerValue,
     InterfacePropertiesQuestion, RoutesQuestion,
 };
-use hier_config_server::assertions::evaluate_assertions;
-use hier_config_server::datasets::{LoadedDataset, load_scenario_file};
+use hier_config_runtime::assertions::evaluate_assertions;
+use hier_config_runtime::datasets::{LoadedDataset, load_scenario_file};
 
 use crate::error::{CliError, CliResult};
 use crate::output::{OutputFormat, render_answer_table};

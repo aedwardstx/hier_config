@@ -2,22 +2,18 @@
 //! (`DiagnosticsSink`, secret redaction, HTTP middleware, REST bundle/client/clear
 //! endpoints, CLI flags, and MCP `get_diagnostics_bundle`).
 
-#![forbid(unsafe_code)]
-
-mod common;
-
 use std::fs;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use crate::common::{body_json, get_resp, post_json_resp, workspace_root};
 use axum::Router;
 use axum::http::StatusCode;
 use clap::Parser as _;
-use common::{body_json, get_resp, post_json_resp, workspace_root};
+use hier_config_runtime::load_scenario_file;
 use hier_config_server::{
     AppState, AuthConfig, DiagnosticCategory, DiagnosticEvent, DiagnosticLevel, DiagnosticsConfig,
-    DiagnosticsSink, ServerCli, SnapshotRegistry, build_router, load_scenario_file,
-    redact_json_value, redact_text,
+    DiagnosticsSink, ServerCli, SnapshotRegistry, build_router, redact_json_value, redact_text,
 };
 use serde_json::{Value, json};
 use tempfile::tempdir;

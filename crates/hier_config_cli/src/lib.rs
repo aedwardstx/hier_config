@@ -13,6 +13,7 @@ pub mod cmd_model;
 pub mod cmd_query;
 pub mod cmd_residuals;
 pub mod cmd_scenario;
+#[cfg(feature = "server")]
 pub mod cmd_server;
 pub mod commands;
 pub mod error;

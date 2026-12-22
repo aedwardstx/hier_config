@@ -1,5 +1,5 @@
 //! Universal Question Catalog command (`query` / `q`) backed by
-//! `hier_config_server::questions::{SUPPORTED_QUESTIONS, dispatch_question}`.
+//! `hier_config_runtime::questions::{SUPPORTED_QUESTIONS, dispatch_question}`.
 
 use std::path::PathBuf;
 
@@ -7,7 +7,7 @@ use clap::Args;
 use hier_config_questions_core::{
     AnswerColumn, AnswerColumnType, AnswerRow, AnswerTable, AnswerValue,
 };
-use hier_config_server::questions::{SUPPORTED_QUESTIONS, dispatch_question};
+use hier_config_runtime::questions::{SUPPORTED_QUESTIONS, dispatch_question};
 use serde_json::{Map, Value};
 
 use crate::error::{CliError, CliResult};

@@ -279,7 +279,7 @@ fn build_by_platform_table(by_plat: BTreeMap<String, (usize, usize)>) -> AnswerT
 }
 
 fn stream_fleet_residuals(
-    dataset: &hier_config_server::datasets::LoadedDataset,
+    dataset: &hier_config_runtime::datasets::LoadedDataset,
     by_platform: bool,
 ) -> CliResult<(AnswerTable, EpistemicVerdict, usize)> {
     const STREAM_BATCH_SIZE: usize = 64;

@@ -1,6 +1,7 @@
 //! Schema-Driven Question Workbench tab SSR renderer.
 
-use hier_config_server::{QuestionResponse, SUPPORTED_QUESTIONS};
+use hier_config_runtime::SUPPORTED_QUESTIONS;
+use hier_config_server::QuestionResponse;
 
 use crate::html::{SafeHtml, escape_html};
 use crate::state::{StudioQuery, url_encode};
@@ -641,7 +642,8 @@ pub(super) fn push_workbench_section(out: &mut SafeHtml, data: &StudioPageData) 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use hier_config_server::{DatasetKind, LazySnapshotStatsDto, Principal, SnapshotSummary};
+    use hier_config_runtime::{DatasetKind, Principal};
+    use hier_config_server::{LazySnapshotStatsDto, SnapshotSummary};
 
     #[test]
     fn workbench_table_paginates_524_rows_at_100_without_250_row_cutoff() {

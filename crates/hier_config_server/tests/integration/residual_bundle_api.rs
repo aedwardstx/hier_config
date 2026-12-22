@@ -3,19 +3,16 @@
 //! `GET /api/v1/snapshots/{id}/diagnostics/residual-bundle`, and MCP
 //! `export_residual_agent_bundle`).
 
-#![forbid(unsafe_code)]
-
-mod common;
-
 use std::fs;
 use std::sync::Arc;
 
+use crate::common::{body_json, get_resp, post_json_resp};
 use axum::Router;
 use axum::http::StatusCode;
-use common::{body_json, get_resp, post_json_resp};
+use hier_config_runtime::{SUPPORTED_QUESTIONS, load_config_dir};
 use hier_config_server::{
     AppState, AuthConfig, DiagnosticCategory, DiagnosticLevel, DiagnosticsConfig, DiagnosticsSink,
-    SUPPORTED_QUESTIONS, SnapshotRegistry, build_router, load_config_dir,
+    SnapshotRegistry, build_router,
 };
 use serde_json::{Value, json};
 use tempfile::tempdir;

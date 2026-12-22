@@ -14,18 +14,18 @@ use hier_config_questions::{AuditFinding, ManagementPostureQuestion, NetworkAudi
 use hier_config_questions_core::{
     UndefinedReferencesQuestion, UnknownsLedgerQuestion, UnusedStructuresQuestion,
 };
+use hier_config_runtime::assertions::{
+    AssertionBlameLocation, AssertionFailureDiagnosis, AssertionItem, AssertionRuleDto,
+    AssertionsResponse, canonicalize_category_and_tags,
+};
+use hier_config_runtime::datasets::LoadedDataset;
+use hier_config_runtime::error::ServerError;
 use hier_config_topology::NetworkSnapshot;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 #[cfg(feature = "openapi")]
 use utoipa::ToSchema;
 
-use crate::assertions::{
-    AssertionBlameLocation, AssertionFailureDiagnosis, AssertionItem, AssertionRuleDto,
-    AssertionsResponse, canonicalize_category_and_tags,
-};
-use crate::datasets::LoadedDataset;
-use crate::error::ServerError;
 use crate::registry::SnapshotRegistry;
 use crate::service::{FleetHealthResponse, build_lazy_fleet_health};
 

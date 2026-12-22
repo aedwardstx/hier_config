@@ -24,20 +24,22 @@ use serde::{Deserialize, Serialize};
 #[cfg(feature = "openapi")]
 use utoipa::ToSchema;
 
-use crate::assertions::{AssertionsResponse, evaluate_assertions_scoped, run_assertions_explicit};
-use crate::auth::{Capability, Principal};
-use crate::datasets::{DatasetCatalogEntry, DatasetKind, PresetQuery};
-use crate::diagnostics::DiagnosticsSink;
-use crate::error::ServerError;
-use crate::questions::{dispatch_question, expand_node_patterns};
-use crate::reachability::{
-    ReachabilityAnalyzeRequest, ReachabilityAnalyzeResponse, ResolveEndpointRequest,
+use hier_config_runtime::assertions::{
+    AssertionsResponse, ConfigCitationDto, evaluate_assertions_scoped, run_assertions_explicit,
+};
+use hier_config_runtime::datasets::{DatasetCatalogEntry, DatasetKind, LoadedDataset, PresetQuery};
+use hier_config_runtime::questions::{dispatch_question, expand_node_patterns};
+use hier_config_runtime::reachability::{
+    FlowChangeDto, ReachabilityAnalyzeRequest, ReachabilityAnalyzeResponse, ResolveEndpointRequest,
     ResolveEndpointResponse, analyze_reachability as run_reachability_engine,
     resolve_endpoint_spec,
 };
+use hier_config_runtime::relationships::{RelationshipsResponse, build_relationships_scoped};
+use hier_config_runtime::sarif::audit_report_to_sarif;
+use hier_config_runtime::{Capability, Principal, ServerError};
+
+use crate::diagnostics::DiagnosticsSink;
 use crate::registry::{GraphCacheKey, LensCoreCacheKey, SnapshotRegistry};
-use crate::relationships::{RelationshipsResponse, build_relationships_scoped};
-use crate::sarif::audit_report_to_sarif;
 
 /// Summary of a loaded snapshot returned by `list_snapshots` and `snapshot_summary`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -158,7 +160,7 @@ pub struct DeviceModelResponse {
     /// Source-configuration line citations keyed by `NeutralConfig` domain or named object
     /// (e.g. `"interfaces"`, `"interfaces:GigabitEthernet0/1"`, `"management:ntp"`).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub section_citations: BTreeMap<String, Vec<crate::assertions::ConfigCitationDto>>,
+    pub section_citations: BTreeMap<String, Vec<ConfigCitationDto>>,
     /// Monotonic revision.
     pub revision: u64,
 }
@@ -346,20 +348,6 @@ pub struct StageDiffResponse {
     pub exposures: Vec<FlowChangeDto>,
 }
 
-/// Serializable DTO for a changed flow equivalence class.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[cfg_attr(feature = "openapi", derive(ToSchema))]
-pub struct FlowChangeDto {
-    /// Originating location.
-    pub start_location: String,
-    /// Concrete witness flow description.
-    pub flow: String,
-    /// Baseline disposition.
-    pub reference_disposition: String,
-    /// Staged candidate disposition.
-    pub candidate_disposition: String,
-}
-
 /// Closed-loop vendor CLI remediation + rollback plan for one staged device.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(ToSchema))]
@@ -484,7 +472,7 @@ impl ApplicationService {
         &self,
         principal: &Principal,
         id: &str,
-    ) -> Result<Arc<crate::datasets::LoadedDataset>, ServerError> {
+    ) -> Result<Arc<LoadedDataset>, ServerError> {
         principal.require(Capability::ReadOnly)?;
         self.registry.get(id)
     }
@@ -662,26 +650,25 @@ impl ApplicationService {
                 BTreeMap::new()
             }
         };
-        let section_citations: BTreeMap<String, Vec<crate::assertions::ConfigCitationDto>> =
-            raw_citations
-                .into_iter()
-                .map(|(k, v)| {
-                    let dtos = v
-                        .into_iter()
-                        .map(|c| {
-                            let mut dto = crate::assertions::ConfigCitationDto::from(c);
-                            dto.stanza = dto
-                                .stanza
-                                .lines()
-                                .map(redact_secret_line)
-                                .collect::<Vec<_>>()
-                                .join("\n");
-                            dto
-                        })
-                        .collect();
-                    (k, dtos)
-                })
-                .collect();
+        let section_citations: BTreeMap<String, Vec<ConfigCitationDto>> = raw_citations
+            .into_iter()
+            .map(|(k, v)| {
+                let dtos = v
+                    .into_iter()
+                    .map(|c| {
+                        let mut dto = ConfigCitationDto::from(c);
+                        dto.stanza = dto
+                            .stanza
+                            .lines()
+                            .map(redact_secret_line)
+                            .collect::<Vec<_>>()
+                            .join("\n");
+                        dto
+                    })
+                    .collect();
+                (k, dtos)
+            })
+            .collect();
 
         let resp = DeviceModelResponse {
             snapshot_id: snapshot_id.to_string(),
@@ -914,7 +901,7 @@ impl ApplicationService {
         req: &ReachabilityAnalyzeRequest,
     ) -> Result<ReachabilityAnalyzeResponse, ServerError> {
         let ds = self.read_dataset(principal, snapshot_id)?;
-        run_reachability_engine(&self.registry, &ds, snapshot_id, req)
+        run_reachability_engine(self.registry.as_ref(), &ds, snapshot_id, req)
     }
 
     /// Returns rich relationship details (L3, BGP, OSPF, IS-IS, L2, STP, VLANs, LAG,
@@ -968,7 +955,7 @@ impl ApplicationService {
         principal: &Principal,
         snapshot_id: &str,
         req: &TraceRequest,
-    ) -> Result<(Arc<crate::datasets::LoadedDataset>, NodeTarget, Packet), ServerError> {
+    ) -> Result<(Arc<LoadedDataset>, NodeTarget, Packet), ServerError> {
         let ds = self.read_dataset(principal, snapshot_id)?;
         Ok((ds, build_node_target(req), build_packet(req)?))
     }
@@ -1041,7 +1028,7 @@ impl ApplicationService {
 
     fn scoped_snapshot_and_topology(
         &self,
-        ds: &crate::datasets::LoadedDataset,
+        ds: &LoadedDataset,
         snapshot_id: &str,
         rev: u64,
         scope_key: &str,
@@ -1512,7 +1499,7 @@ impl ApplicationService {
         self.registry.remove_stage(snapshot_id, stage_id)
     }
 
-    fn build_summary(&self, ds: &crate::datasets::LoadedDataset) -> SnapshotSummary {
+    fn build_summary(&self, ds: &LoadedDataset) -> SnapshotSummary {
         SnapshotSummary {
             id: ds.id.clone(),
             kind: ds.kind,
@@ -1636,7 +1623,7 @@ pub fn parse_layout_mode_param(raw: Option<&str>) -> Result<Option<LayoutMode>, 
 
 pub(crate) fn build_lazy_fleet_health(
     snapshot_id: &str,
-    ds: &crate::datasets::LoadedDataset,
+    ds: &LoadedDataset,
     revision: u64,
 ) -> FleetHealthResponse {
     const MAX_OVERVIEW_COHORTS: usize = 60;
@@ -1781,33 +1768,33 @@ fn build_device_structure_usage(dev: &hier_config_ir::DeviceConfig) -> DeviceStr
 
 fn format_protocol_mask(mask: u32) -> (&'static str, String) {
     let mut labels = Vec::new();
-    if (mask & crate::skeleton::PROTO_L1) != 0 {
+    if (mask & hier_config_questions_core::skeleton::PROTO_L1) != 0 {
         labels.push("L1");
     }
-    if (mask & crate::skeleton::PROTO_L2) != 0 {
+    if (mask & hier_config_questions_core::skeleton::PROTO_L2) != 0 {
         labels.push("L2");
     }
-    if (mask & crate::skeleton::PROTO_L3) != 0 {
+    if (mask & hier_config_questions_core::skeleton::PROTO_L3) != 0 {
         labels.push("L3");
     }
-    if (mask & crate::skeleton::PROTO_BGP) != 0 {
+    if (mask & hier_config_questions_core::skeleton::PROTO_BGP) != 0 {
         labels.push("BGP");
     }
-    if (mask & crate::skeleton::PROTO_VXLAN) != 0 {
+    if (mask & hier_config_questions_core::skeleton::PROTO_VXLAN) != 0 {
         labels.push("VXLAN");
     }
-    if (mask & crate::skeleton::PROTO_TUNNEL) != 0 {
+    if (mask & hier_config_questions_core::skeleton::PROTO_TUNNEL) != 0 {
         labels.push("Tunnel");
     }
-    let primary = if (mask & crate::skeleton::PROTO_BGP) != 0 {
+    let primary = if (mask & hier_config_questions_core::skeleton::PROTO_BGP) != 0 {
         "bgp"
-    } else if (mask & crate::skeleton::PROTO_VXLAN) != 0 {
+    } else if (mask & hier_config_questions_core::skeleton::PROTO_VXLAN) != 0 {
         "vxlan"
-    } else if (mask & crate::skeleton::PROTO_L3) != 0 {
+    } else if (mask & hier_config_questions_core::skeleton::PROTO_L3) != 0 {
         "l3"
-    } else if (mask & crate::skeleton::PROTO_TUNNEL) != 0 {
+    } else if (mask & hier_config_questions_core::skeleton::PROTO_TUNNEL) != 0 {
         "tunnel"
-    } else if (mask & crate::skeleton::PROTO_L2) != 0 {
+    } else if (mask & hier_config_questions_core::skeleton::PROTO_L2) != 0 {
         "l2"
     } else {
         "l1"
@@ -1821,7 +1808,7 @@ fn format_protocol_mask(mask: u32) -> (&'static str, String) {
 }
 
 fn attach_skeleton_inter_cohort_edges(
-    ds: &crate::datasets::LoadedDataset,
+    ds: &LoadedDataset,
     summaries: &[hier_config_viz::LazyDeviceSummary],
     opts: &GraphOptions,
     graph: &mut VisualGraph,

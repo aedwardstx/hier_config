@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use hier_config_server::assertions::ConfigCitationDto;
+use hier_config_runtime::assertions::ConfigCitationDto;
 
 use crate::html::SafeHtml;
 use crate::state::{NEUTRAL_DOMAINS, StudioQuery};

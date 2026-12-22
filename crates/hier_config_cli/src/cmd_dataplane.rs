@@ -8,7 +8,7 @@ use hier_config_questions::LazySnapshot;
 use hier_config_questions_core::{
     DifferentialReachabilityQuestion, DifferentialRoutesQuestion, HeaderConstraint,
 };
-use hier_config_server::questions::dispatch_question;
+use hier_config_runtime::questions::dispatch_question;
 use serde_json::{Map, Value, json};
 
 use crate::error::{CliError, CliResult};

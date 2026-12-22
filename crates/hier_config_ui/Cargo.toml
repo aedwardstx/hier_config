@@ -21,6 +21,7 @@ axum = { version = "0.8", optional = true }
 clap = { version = "4", default-features = false, features = ["std", "derive", "env", "help", "usage"], optional = true }
 hier_config_core.workspace = true
 hier_config_ir.workspace = true
+hier_config_runtime.workspace = true
 hier_config_server = { workspace = true, default-features = false }
 hier_config_viz.workspace = true
 serde.workspace = true

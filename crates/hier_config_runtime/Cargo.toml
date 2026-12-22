@@ -1,0 +1,44 @@
+[package]
+name = "hier_config_runtime"
+description = "Transport-agnostic sync runtime for hier_config datasets, verification questions, reachability, assertions, credentials, inventory, and SARIF"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+default = []
+openapi = ["dep:utoipa"]
+
+[dependencies]
+hier_config_auditors.workspace = true
+hier_config_cloud.workspace = true
+hier_config_codecs.workspace = true
+hier_config_compliance.workspace = true
+hier_config_control_plane.workspace = true
+hier_config_core.workspace = true
+hier_config_credentials.workspace = true
+hier_config_dataplane.workspace = true
+hier_config_forwarding.workspace = true
+hier_config_ir.workspace = true
+hier_config_minesweeper.workspace = true
+hier_config_questions.workspace = true
+hier_config_questions_core.workspace = true
+hier_config_route_arena.workspace = true
+hier_config_symbolic.workspace = true
+hier_config_topology.workspace = true
+hier_config_viz.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tracing = "0.1"
+utoipa = { version = "5", optional = true }
+
+[dev-dependencies]
+tempfile = "3"
+
+[lib]
+doctest = false

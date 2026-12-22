@@ -36,16 +36,20 @@ use hier_config_topology::{Layer1Edge, Layer1Topology, NetworkSnapshot, NodeInte
 use serde_json::{Value, json};
 
 use super::{
-    CohortMatrixCellDto, DualStackSummaryDto, HeaderCubeSummaryDto, ReachabilityAnalyzeRequest,
-    ReachabilityAnalyzeResponse, ReachabilityWhatIfDto, ResolveEndpointRequest,
-    ResolveEndpointResponse, RichTraceBranchDto, RichTraceHopDto, SessionCheckReportDto,
-    SessionChecklistRowDto, WhatIfDiffDto, resolve_endpoint_spec,
+    CohortMatrixCellDto, DualStackSummaryDto, FlowChangeDto, HeaderCubeSummaryDto,
+    ReachabilityAnalyzeRequest, ReachabilityAnalyzeResponse, ReachabilityWhatIfDto,
+    ResolveEndpointRequest, ResolveEndpointResponse, RichTraceBranchDto, RichTraceHopDto,
+    SessionCheckReportDto, SessionChecklistRowDto, StageLookup, WhatIfDiffDto,
+    resolve_endpoint_spec,
 };
 use crate::datasets::LoadedDataset;
 use crate::error::ServerError;
 use crate::questions::expand_node_patterns;
-use crate::registry::SnapshotRegistry;
-use crate::service::{FlowChangeDto, to_json_val};
+
+fn to_json_val<T: serde::Serialize>(val: &T) -> Result<Value, ServerError> {
+    serde_json::to_value(val)
+        .map_err(|err| ServerError::Internal(format!("serialization error: {err}")))
+}
 
 /// Executes unified reachability, trace, cohort-matrix, or control-plane session
 /// analysis over `dataset`, automatically hydrating the complete transit cone on
@@ -56,7 +60,7 @@ use crate::service::{FlowChangeDto, to_json_val};
 /// Returns [`ServerError::BadRequest`] on invalid parameters or missing stage IDs.
 #[allow(clippy::too_many_lines)]
 pub fn analyze_reachability(
-    registry: &SnapshotRegistry,
+    stage_lookup: &dyn StageLookup,
     dataset: &LoadedDataset,
     snapshot_id: &str,
     req: &ReachabilityAnalyzeRequest,
@@ -73,7 +77,7 @@ pub fn analyze_reachability(
         req.what_if.as_ref()
         && has_what_if
     {
-        build_what_if_dataplane(registry, dataset, snapshot_id, &base_snap, &base_dp, wi)?
+        build_what_if_dataplane(stage_lookup, dataset, snapshot_id, &base_snap, &base_dp, wi)?
     } else {
         (
             Arc::clone(&base_snap),
@@ -367,7 +371,7 @@ type WhatIfDataplaneBundle = (
 
 #[allow(clippy::too_many_lines, clippy::cognitive_complexity)]
 fn build_what_if_dataplane(
-    registry: &SnapshotRegistry,
+    stage_lookup: &dyn StageLookup,
     dataset: &LoadedDataset,
     snapshot_id: &str,
     base_snap: &NetworkSnapshot,
@@ -380,7 +384,7 @@ fn build_what_if_dataplane(
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        let session = registry.get_stage(snapshot_id, stage_id)?;
+        let session = stage_lookup.get_stage_overlay(snapshot_id, stage_id)?;
         let base_nodes: Vec<String> = base_snap.devices().keys().cloned().collect();
         let mut union_nodes: BTreeSet<String> = base_nodes.iter().cloned().collect();
         let extra_scope: Vec<String> = session

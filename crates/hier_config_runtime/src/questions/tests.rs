@@ -489,4 +489,56 @@ mod inferred_tables_tests {
         });
         assert_eq!(parse_header_constraint(&p4).ttl_range, Some((64, 64)));
     }
+
+    #[test]
+    fn supported_questions_catalog_matches_dispatch_exhaustively() {
+        use crate::error::ServerError;
+
+        let mut seen = BTreeSet::new();
+        for window in SUPPORTED_QUESTIONS.windows(2) {
+            assert!(
+                window[0] < window[1],
+                "SUPPORTED_QUESTIONS must be strictly sorted and deduplicated: '{}' vs '{}'",
+                window[0],
+                window[1]
+            );
+        }
+        for &q in SUPPORTED_QUESTIONS {
+            assert!(
+                seen.insert(q),
+                "duplicate question '{q}' in SUPPORTED_QUESTIONS"
+            );
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(
+            dir.path().join("r1.cfg"),
+            "hostname r1\ninterface Loopback0\n ip address 10.0.0.1 255.255.255.255\n!\n",
+        )
+        .expect("write cfg");
+        let ds = crate::datasets::load_config_dir("catalog_test", dir.path(), None)
+            .expect("load_config_dir");
+
+        for &q in SUPPORTED_QUESTIONS {
+            match dispatch_question(&ds, q, &[], &Value::Null) {
+                Ok(_) => {}
+                Err(ServerError::BadRequest(msg)) => {
+                    assert!(
+                        !msg.contains("unsupported question"),
+                        "question '{q}' is in SUPPORTED_QUESTIONS but fell through dispatch_question: {msg}"
+                    );
+                }
+                Err(other) => {
+                    panic!("unexpected error dispatching catalog question '{q}': {other}");
+                }
+            }
+        }
+
+        let err = dispatch_question(&ds, "__nonexistent_question_slug__", &[], &Value::Null)
+            .expect_err("unknown question slug must fail");
+        assert!(
+            matches!(err, ServerError::BadRequest(ref msg) if msg.contains("unsupported question")),
+            "expected BadRequest('unsupported question'), got: {err:?}"
+        );
+    }
 }

@@ -12,19 +12,15 @@
 //! 5. Ephemeral streaming scans leave zero residual `snapshot_cache` / `live_dataplanes`
 //!    and do not bloat `device_graph_summaries`.
 
-#![forbid(unsafe_code)]
-
 use std::fs;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
-use hier_config_server::datasets::{
+use hier_config_runtime::datasets::{
     MAX_DEVICE_GRAPH_SUMMARIES_PER_DATASET, SECONDARY_NETWORK_CACHE_MAX_BYTES,
 };
-use hier_config_server::{
-    ApplicationService, MAX_SCOPED_TOPOLOGY_CACHE_ENTRIES, Principal, SnapshotRegistry,
-    load_config_dir_with_inventory,
-};
+use hier_config_runtime::{Principal, load_config_dir_with_inventory};
+use hier_config_server::{ApplicationService, MAX_SCOPED_TOPOLOGY_CACHE_ENTRIES, SnapshotRegistry};
 use hier_config_viz::{GraphOptions, Lens};
 
 fn write_synthetic_fleet(root: &std::path::Path, prefix: &str, count: usize) {

@@ -150,7 +150,7 @@ pub(super) fn execute_neutral_query(
 
         // Small explicitly-scoped queries (<= 64 devices) reuse the scoped cache;
         // unscoped or >64-device queries stream in memory-bounded 64-device ephemeral batches.
-        if !raw_nodes.is_empty() && target_nodes.len() <= crate::streaming::STREAMING_BATCH_SIZE {
+        if !raw_nodes.is_empty() && target_nodes.len() <= crate::STREAMING_BATCH_SIZE {
             let scoped = dataset.build_scoped_snapshot(&target_nodes)?;
             let _ =
                 collector.collect_snapshot(&scoped, &target_nodes, &plan, value_filter.as_ref())?;
@@ -159,7 +159,7 @@ pub(super) fn execute_neutral_query(
             let mut batch_err: Option<ServerError> = None;
             dataset.stream_ephemeral_batches(
                 &target_nodes,
-                crate::streaming::STREAMING_BATCH_SIZE,
+                crate::STREAMING_BATCH_SIZE,
                 &cancel,
                 |snap, _len| {
                     if batch_err.is_some() {
@@ -266,7 +266,7 @@ pub(super) fn try_stream_unscoped_large_fleet_question(
 
     dataset.stream_ephemeral_batches(
         &device_names,
-        crate::streaming::STREAMING_BATCH_SIZE,
+        crate::STREAMING_BATCH_SIZE,
         &cancel,
         |snap, _len| {
             let batch_tbl = match q {

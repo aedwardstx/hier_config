@@ -12,7 +12,7 @@ workspace = true
 
 [features]
 default = ["openapi"]
-openapi = ["dep:utoipa"]
+openapi = ["dep:utoipa", "hier_config_runtime/openapi"]
 compression = ["tower-http/compression-gzip"]
 
 [dependencies]
@@ -34,6 +34,7 @@ hier_config_credentials.workspace = true
 hier_config_dataplane.workspace = true
 hier_config_ir.workspace = true
 hier_config_questions.workspace = true
+hier_config_runtime.workspace = true
 hier_config_topology.workspace = true
 hier_config_viz.workspace = true
 serde.workspace = true

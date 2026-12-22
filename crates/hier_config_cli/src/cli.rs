@@ -21,6 +21,7 @@ use crate::cmd_model::{ModelCommand, run_model};
 use crate::cmd_query::{QueryArgs, run_query};
 use crate::cmd_residuals::{ResidualsArgs, run_residuals};
 use crate::cmd_scenario::{ScenarioArgs, run_scenario};
+#[cfg(feature = "server")]
 use crate::cmd_server::{McpArgs, ServeArgs, run_mcp, run_serve};
 use crate::commands::compliance::{ComplianceArgs, run_compliance};
 use crate::commands::prune::{PruneArgs, run_prune};
@@ -114,8 +115,10 @@ pub enum Command {
     /// Generate shell completion scripts (`bash`, `zsh`, `fish`, `elvish`, `powershell`).
     Completions(CompletionsArgs),
     /// Start the local HTTP REST/OpenAPI/Studio server (`hier_config_server`).
+    #[cfg(feature = "server")]
     Serve(ServeArgs),
     /// Start the local stdio Model Context Protocol (MCP) server (`hier_config_server`).
+    #[cfg(feature = "server")]
     Mcp(McpArgs),
 }
 
@@ -150,7 +153,9 @@ pub fn dispatch(cli: &Cli) -> CliResult<()> {
         Command::Topology(args) => run_topology(args),
         Command::Scenario(args) => run_scenario(args),
         Command::Completions(args) => run_completions(args),
+        #[cfg(feature = "server")]
         Command::Serve(args) => run_serve(args),
+        #[cfg(feature = "server")]
         Command::Mcp(args) => run_mcp(args),
     }
 }

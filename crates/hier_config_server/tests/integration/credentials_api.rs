@@ -6,9 +6,10 @@ use std::sync::Arc;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use hier_config_credentials::{CredentialService, KeyMaterial, LocalKeyedProvider};
+use hier_config_runtime::{Capability, Principal};
 use hier_config_server::{
-    AppState, ApplicationService, AuthConfig, Capability, JsonRpcRequest, Principal,
-    SnapshotRegistry, build_router, handle_mcp_request,
+    AppState, ApplicationService, AuthConfig, JsonRpcRequest, SnapshotRegistry, build_router,
+    handle_mcp_request,
 };
 use http_body_util::BodyExt as _;
 use serde_json::{Value, json};

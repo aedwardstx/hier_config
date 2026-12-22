@@ -12,12 +12,12 @@ use hier_config_compliance::{
 };
 use hier_config_ir::SemanticDiff;
 use hier_config_questions_core::EpistemicVerdict;
+use hier_config_runtime::{Capability, Principal, ServerError};
 use serde::{Deserialize, Serialize};
 #[cfg(feature = "openapi")]
 use utoipa::ToSchema;
 
-use crate::auth::{Capability, Principal};
-use crate::error::ServerError;
+use crate::error::HttpError;
 
 /// Optional tag-confinement contract attached to a compliance analysis request.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -177,14 +177,14 @@ pub fn analyze_compliance(
     request_body = ComplianceAnalyzeRequest,
     responses(
         (status = 200, description = "Semantic Compliance Diamond, trajectory, and safe reordering report", body = ComplianceAnalyzeResponse),
-        (status = 400, description = "Invalid platform or configuration text", body = crate::error::ErrorBody),
+        (status = 400, description = "Invalid platform or configuration text", body = hier_config_runtime::ErrorBody),
     ),
     tag = "Compliance"
 ))]
 pub async fn post_compliance_analyze(
     Extension(principal): Extension<Principal>,
     Json(req): Json<ComplianceAnalyzeRequest>,
-) -> Result<Json<ComplianceAnalyzeResponse>, ServerError> {
+) -> Result<Json<ComplianceAnalyzeResponse>, HttpError> {
     Ok(Json(analyze_compliance(&principal, &req)?))
 }
 

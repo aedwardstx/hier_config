@@ -296,9 +296,8 @@ pub(super) fn push_health_section(out: &mut SafeHtml, data: &StudioPageData) {
 mod tests {
     use super::*;
     use crate::state::StudioQuery;
-    use hier_config_server::{
-        DatasetKind, FleetHealthResponse, LazySnapshotStatsDto, Principal, SnapshotSummary,
-    };
+    use hier_config_runtime::{DatasetKind, Principal};
+    use hier_config_server::{FleetHealthResponse, LazySnapshotStatsDto, SnapshotSummary};
 
     fn dummy_page_data(health: FleetHealthResponse) -> StudioPageData {
         StudioPageData {

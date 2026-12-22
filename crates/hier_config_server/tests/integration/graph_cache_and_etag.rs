@@ -4,18 +4,15 @@
 //!   accelerating `group_by` and `layout_mode` toggles + eviction on snapshot reload
 //! - Scoped snapshot assembly pruning `Layer1Topology` and `hosts` to the scoped device cone
 
-#![forbid(unsafe_code)]
-
-mod common;
-
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
+use crate::common::{body_text, get_resp, get_with_headers};
 use axum::http::{StatusCode, header};
-use common::{body_text, get_resp, get_with_headers};
+use hier_config_runtime::Principal;
 use hier_config_server::registry::MAX_LENS_CORE_CACHE_ENTRIES;
 use hier_config_server::{
-    AppState, ApplicationService, AuthConfig, MAX_GRAPH_CACHE_ENTRIES, Principal, SnapshotRegistry,
+    AppState, ApplicationService, AuthConfig, MAX_GRAPH_CACHE_ENTRIES, SnapshotRegistry,
     build_router,
 };
 use hier_config_topology::{HostEndpoint, Layer1Edge, Layer1Topology, NodeInterface};
@@ -30,7 +27,7 @@ fn load_small_dataset(reg: &SnapshotRegistry, id: &str) -> tempfile::TempDir {
     std::fs::write(dir.path().join("r2.cfg"), r2).expect("write r2");
     std::fs::write(dir.path().join("r3.cfg"), r3).expect("write r3");
 
-    let mut ds = hier_config_server::load_config_dir(id.to_string(), dir.path(), None)
+    let mut ds = hier_config_runtime::load_config_dir(id.to_string(), dir.path(), None)
         .expect("load_config_dir");
     let mut l1 = Layer1Topology::new();
     l1.add_edge(Layer1Edge::new(

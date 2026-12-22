@@ -9,10 +9,11 @@ use axum::extract::{Extension, Form, Query, State};
 use axum::http::header;
 use axum::response::{Html, IntoResponse, Redirect, Response};
 use axum::routing::{get, post};
+use hier_config_runtime::{Principal, ServerError};
 use hier_config_server::{
-    AppState, ApplicationService, CreateStageRequest, Principal, QuestionRequest, ServerError,
-    TraceRequest, TranslateDeviceRequest, build_router_with_ui, parse_group_by_param,
-    parse_layout_mode_param, parse_lens_param,
+    AppState, ApplicationService, CreateStageRequest, HttpError, QuestionRequest, TraceRequest,
+    TranslateDeviceRequest, build_router_with_ui, parse_group_by_param, parse_layout_mode_param,
+    parse_lens_param,
 };
 use hier_config_viz::GraphOptions;
 use serde::Deserialize;
@@ -106,7 +107,7 @@ async fn studio_page_handler(
     State(state): State<Arc<AppState>>,
     Extension(principal): Extension<Principal>,
     Query(query): Query<StudioQuery>,
-) -> Result<Html<String>, ServerError> {
+) -> Result<Html<String>, HttpError> {
     let html = run_blocking(move || {
         let svc = service_with_diag(&state);
         let data = build_page_data(&svc, &principal, state.auth.read_only, query, None, None)?;
@@ -120,7 +121,7 @@ async fn load_dataset_form_handler(
     State(state): State<Arc<AppState>>,
     Extension(principal): Extension<Principal>,
     Form(form): Form<LoadDatasetForm>,
-) -> Result<Redirect, ServerError> {
+) -> Result<Redirect, HttpError> {
     let tab = form.tab.unwrap_or_else(|| "topology".to_string());
     if form.dataset_id.trim().is_empty() {
         return Ok(Redirect::to(&format!("/?tab={tab}")));
@@ -143,7 +144,7 @@ async fn stage_form_handler(
     State(state): State<Arc<AppState>>,
     Extension(principal): Extension<Principal>,
     Form(form): Form<StageForm>,
-) -> Result<Html<String>, ServerError> {
+) -> Result<Html<String>, HttpError> {
     let html = run_blocking(move || {
         let svc = service_with_diag(&state);
         let mut cli_patches = BTreeMap::new();
@@ -242,7 +243,7 @@ async fn export_csv_handler(
     State(state): State<Arc<AppState>>,
     Extension(principal): Extension<Principal>,
     Query(q): Query<CsvExportQuery>,
-) -> Result<Response, ServerError> {
+) -> Result<Response, HttpError> {
     let csv = run_blocking(move || {
         let svc = ApplicationService::new(Arc::clone(&state.registry));
         let distinct = q.distinct.as_deref().map(|s| {

@@ -10,9 +10,10 @@ mod structured;
 mod topology;
 mod workbench;
 
+use hier_config_runtime::{DatasetCatalogEntry, Principal};
 use hier_config_server::{
-    DatasetCatalogEntry, DeviceModelResponse, FleetHealthResponse, Principal, QuestionResponse,
-    SnapshotSummary, StageDiffResponse, StageRemediationResponse, TranslateDeviceResponse,
+    DeviceModelResponse, FleetHealthResponse, QuestionResponse, SnapshotSummary, StageDiffResponse,
+    StageRemediationResponse, TranslateDeviceResponse,
 };
 use hier_config_viz::VisualGraph;
 

@@ -14,17 +14,72 @@ mod engine;
 mod resolver;
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use hier_config_dataplane::StartLocation;
+use hier_config_questions::StagedNetwork;
 use hier_config_questions_core::HeaderConstraint;
 use serde::{Deserialize, Serialize};
 #[cfg(feature = "openapi")]
 use utoipa::ToSchema;
 
-use crate::service::FlowChangeDto;
+use crate::error::ServerError;
 
 pub use engine::{analyze_reachability, enrich_trace_branch, enrich_trace_hops};
 pub use resolver::resolve_endpoint_spec;
+
+/// Serializable DTO for a changed flow equivalence class.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+pub struct FlowChangeDto {
+    /// Originating location.
+    pub start_location: String,
+    /// Concrete witness flow description.
+    pub flow: String,
+    /// Baseline disposition.
+    pub reference_disposition: String,
+    /// Staged candidate disposition.
+    pub candidate_disposition: String,
+}
+
+/// Resolved staged candidate overlay returned by [`StageLookup`].
+#[derive(Debug, Clone)]
+pub struct StagedOverlay {
+    /// Live Copy-on-Write staged overlay.
+    pub staged: Arc<StagedNetwork>,
+    /// Devices modified in this stage.
+    pub scope_nodes: Vec<String>,
+}
+
+/// Transport-agnostic lookup trait for resolving a staged what-if session.
+pub trait StageLookup {
+    /// Resolves `(snapshot_id, stage_id)` into a [`StagedOverlay`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ServerError::NotFound`] if the stage does not exist or has expired.
+    fn get_stage_overlay(
+        &self,
+        snapshot_id: &str,
+        stage_id: &str,
+    ) -> Result<StagedOverlay, ServerError>;
+}
+
+/// No-op [`StageLookup`] implementation for callers without staged sessions.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct NoStages;
+
+impl StageLookup for NoStages {
+    fn get_stage_overlay(
+        &self,
+        snapshot_id: &str,
+        stage_id: &str,
+    ) -> Result<StagedOverlay, ServerError> {
+        Err(ServerError::NotFound(format!(
+            "stage '{stage_id}' not found for snapshot '{snapshot_id}'"
+        )))
+    }
+}
 
 fn default_analyze_mode() -> String {
     "trace".to_string()

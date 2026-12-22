@@ -1,22 +1,19 @@
 //! Integration tests for `hier_config_server` using `tower::ServiceExt::oneshot`.
 
-#![forbid(unsafe_code)]
-
-mod common;
-
 use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use axum::body::Body;
-use axum::http::{Request, StatusCode, header};
-use common::{
+use crate::common::{
     body_json, body_text, cached_readonly_fixture_dir, get_ok_json, get_resp, get_with_headers,
     make_state, post_json_resp, post_ok_json, router_for, workspace_root,
 };
+use axum::body::Body;
+use axum::http::{Request, StatusCode, header};
+use hier_config_runtime::Capability;
 use hier_config_server::{
-    AppState, AuthConfig, AuthMode, Capability, SnapshotRegistry, build_router, hash_bearer_token,
+    AppState, AuthConfig, AuthMode, SnapshotRegistry, build_router, hash_bearer_token,
     validate_bind_addr,
 };
 use serde_json::{Value, json};
@@ -380,11 +377,11 @@ async fn loads_f5_tmsh_and_every_native_scenario_platform_cleanly() {
 
     // Verify EVERY single testdata/scenarios/native/*.json loads with zero unsupported platform errors
     let scenarios_dir = workspace_root().join("testdata/scenarios/native");
-    let entries = hier_config_server::discover_scenarios(&scenarios_dir).expect("discover");
+    let entries = hier_config_runtime::discover_scenarios(&scenarios_dir).expect("discover");
     assert_ne!(entries.len(), 0);
     for entry in &entries {
         let stem = entry.id.strip_prefix("scenario:").expect("scenario prefix");
-        let res = hier_config_server::load_scenario_by_stem(&scenarios_dir, stem);
+        let res = hier_config_runtime::load_scenario_by_stem(&scenarios_dir, stem);
         assert!(
             res.is_ok(),
             "scenario '{}' failed to load: {:?}",
@@ -1167,7 +1164,7 @@ interface Ethernet1
     std::fs::write(dir.join("sw-01.cfg"), cfg_sw1).expect("write sw-01");
 
     let registry = SnapshotRegistry::new(None, None).with_allowed_roots(vec![dir.clone()]);
-    let ds = hier_config_server::load_config_dir("nq_fleet", &dir, Some("NQ Fleet".to_string()))
+    let ds = hier_config_runtime::load_config_dir("nq_fleet", &dir, Some("NQ Fleet".to_string()))
         .expect("load");
     registry.insert(ds);
     let app = router_for(registry, false);
@@ -1432,7 +1429,8 @@ async fn neutral_query_large_lazy_fleet_safety() {
 #[tokio::test]
 #[allow(clippy::too_many_lines)]
 async fn perf_regression_350_device_multi_vlan_bgp_cohort_expand_and_warm_group_by_switch() {
-    use hier_config_server::{ApplicationService, Principal};
+    use hier_config_runtime::Principal;
+    use hier_config_server::ApplicationService;
     use hier_config_viz::{GraphOptions, GroupBy, Lens};
 
     let repo_dir = cached_readonly_fixture_dir("server_cohort_350", "cohort_350", |repo_dir| {
@@ -1615,7 +1613,7 @@ async fn graph_endpoint_supports_layout_mode_compact_and_sub_50ms_warm_300_devic
     });
 
     let ds =
-        hier_config_server::load_config_dir("campus_300", &dir, Some("campus_300".to_string()))
+        hier_config_runtime::load_config_dir("campus_300", &dir, Some("campus_300".to_string()))
             .expect("load 300-device repo");
     let registry = SnapshotRegistry::new(None, None);
     registry.insert(ds);
@@ -1673,10 +1671,10 @@ async fn graph_endpoint_supports_layout_mode_compact_and_sub_50ms_warm_300_devic
 #[tokio::test]
 #[allow(clippy::too_many_lines)]
 async fn memory_budget_lru_caps_weak_dataplane_ring_stripping_and_diagnostics_endpoints() {
+    use hier_config_runtime::{MAX_HYDRATED_DEVICES_CACHE_ENTRIES, Principal};
     use hier_config_server::{
         ApplicationService, MAX_DEVICE_MODEL_CACHE_ENTRIES, MAX_GRAPH_CACHE_ENTRIES,
-        MAX_HYDRATED_DEVICES_CACHE_ENTRIES, MAX_RELATIONSHIPS_CACHE_ENTRIES,
-        MAX_SCOPED_TOPOLOGY_CACHE_ENTRIES, Principal,
+        MAX_RELATIONSHIPS_CACHE_ENTRIES, MAX_SCOPED_TOPOLOGY_CACHE_ENTRIES,
     };
     use hier_config_viz::{GraphOptions, Lens};
 
@@ -1704,7 +1702,7 @@ async fn memory_budget_lru_caps_weak_dataplane_ring_stripping_and_diagnostics_en
     });
 
     let ds =
-        hier_config_server::load_config_dir("fleet_1500", &dir, Some("fleet_1500".to_string()))
+        hier_config_runtime::load_config_dir("fleet_1500", &dir, Some("fleet_1500".to_string()))
             .expect("load 1500-device lazy repo");
     assert_eq!(ds.device_count(), 1_500);
 
@@ -1718,7 +1716,7 @@ async fn memory_budget_lru_caps_weak_dataplane_ring_stripping_and_diagnostics_en
     )
     .expect("write r1");
     let small_ds =
-        hier_config_server::load_config_dir("small_dp", &small_dir, Some("small_dp".to_string()))
+        hier_config_runtime::load_config_dir("small_dp", &small_dir, Some("small_dp".to_string()))
             .expect("load small_dp");
     assert!(!small_ds.has_live_dataplane());
     {
@@ -1783,7 +1781,7 @@ async fn memory_budget_lru_caps_weak_dataplane_ring_stripping_and_diagnostics_en
 
     // 2b. Verify tight byte-budget S3-FIFO eviction on the same 100 devices.
     let tight_budget = 64 * 1024;
-    let tight_ds = hier_config_server::load_config_dir_with_budget(
+    let tight_ds = hier_config_runtime::load_config_dir_with_budget(
         "fleet_1500_tight",
         &dir,
         Some("fleet_1500_tight".to_string()),
@@ -2118,9 +2116,9 @@ router bgp 65001
     )
     .expect("write server.json");
     let loaded_cfg =
-        hier_config_server::ServerConfigFile::from_file(&cfg_path).expect("load server.json");
+        hier_config_runtime::ServerConfigFile::from_file(&cfg_path).expect("load server.json");
     assert_eq!(loaded_cfg.sources.len(), 1);
-    let catalog = Arc::new(hier_config_server::AssertionSuiteCatalog::new());
+    let catalog = Arc::new(hier_config_runtime::AssertionSuiteCatalog::new());
     catalog.add_for_source(
         "usage_snap".to_string(),
         loaded_cfg.sources[0].assertions.clone(),
@@ -2135,7 +2133,7 @@ router bgp 65001
 
 #[test]
 fn canonicalize_category_and_tags_maps_legacy_and_audit_types() {
-    let (cat_rib, tags_rib) = hier_config_server::canonicalize_category_and_tags(
+    let (cat_rib, tags_rib) = hier_config_runtime::canonicalize_category_and_tags(
         Some("rib_convergence"),
         "bgp_rib",
         &["enterprise".to_string()],
@@ -2145,12 +2143,12 @@ fn canonicalize_category_and_tags_maps_legacy_and_audit_types() {
     assert!(tags_rib.contains(&"bgp_peering".to_string()));
 
     let (cat_sp, tags_sp) =
-        hier_config_server::canonicalize_category_and_tags(Some("sp_l3vpn"), "routes", &[]);
+        hier_config_runtime::canonicalize_category_and_tags(Some("sp_l3vpn"), "routes", &[]);
     assert_eq!(cat_sp, "fabric_overlay");
     assert!(tags_sp.contains(&"service_provider".to_string()));
     assert!(tags_sp.contains(&"mpls_sr_srv6".to_string()));
 
-    let (cat_zt, tags_zt) = hier_config_server::canonicalize_category_and_tags(
+    let (cat_zt, tags_zt) = hier_config_runtime::canonicalize_category_and_tags(
         None,
         "network_cannot_reach",
         &["zero_trust".to_string()],
@@ -2274,7 +2272,7 @@ fn acquire_shared_tri_domain() -> Arc<SharedTriDomain> {
     } else {
         let tri_path = workspace_root()
             .join("testdata/scenarios/behavioral/tri_domain_reference_network.json");
-        let tri_ds = hier_config_server::load_scenario_file(&tri_path)
+        let tri_ds = hier_config_runtime::load_scenario_file(&tri_path)
             .expect("load tri_domain_reference_network.json");
         let keep_dp = tri_ds.dataplane().expect("converge tri_domain dataplane");
         let tri_id = tri_ds.id.clone();
@@ -2318,7 +2316,7 @@ async fn tri_domain_reference_network_populates_all_seven_pillars_and_personas_c
     assert_eq!(tri_resp["passed"], true);
 
     let tri_items = tri_resp["assertions"].as_array().expect("tri assertions");
-    let canonical_set: BTreeSet<&str> = hier_config_server::CANONICAL_ASSERTION_PILLARS
+    let canonical_set: BTreeSet<&str> = hier_config_runtime::CANONICAL_ASSERTION_PILLARS
         .iter()
         .map(|&(s, _)| s)
         .collect();
@@ -2337,13 +2335,13 @@ async fn tri_domain_reference_network_populates_all_seven_pillars_and_personas_c
             }
         }
     }
-    for &(pillar, _) in hier_config_server::CANONICAL_ASSERTION_PILLARS {
+    for &(pillar, _) in hier_config_runtime::CANONICAL_ASSERTION_PILLARS {
         assert!(
             observed_pillars.contains(pillar),
             "missing canonical pillar {pillar:?} on tri_domain_reference_network (got {observed_pillars:?})"
         );
     }
-    for &(persona, _) in hier_config_server::CANONICAL_PERSONA_TAGS {
+    for &(persona, _) in hier_config_runtime::CANONICAL_PERSONA_TAGS {
         assert!(
             observed_tags.contains(persona),
             "missing persona tag {persona:?} on tri_domain_reference_network (got {observed_tags:?})"
@@ -2488,11 +2486,11 @@ async fn destination_reachability_respects_src_nodes_and_session_compat_reads_st
 #[tokio::test]
 #[allow(clippy::too_many_lines)]
 async fn lazy_config_dir_and_batfish_configs_support_staging_what_if_trace_policy_path_and_audit() {
-    use hier_config_server::{
-        ApplicationService, CreateStageRequest, Principal, ReachabilityAnalyzeRequest,
-        ReachabilityWhatIfDto, TraceRequest, analyze_reachability, load_config_dir,
-        load_snapshot_dir,
+    use hier_config_runtime::{
+        Principal, ReachabilityAnalyzeRequest, ReachabilityWhatIfDto, analyze_reachability,
+        load_config_dir, load_snapshot_dir,
     };
+    use hier_config_server::{ApplicationService, CreateStageRequest, TraceRequest};
     use hier_config_viz::GraphOptions;
 
     let tmp = tempfile::tempdir().expect("tempdir");
@@ -2652,7 +2650,7 @@ async fn lazy_config_dir_and_batfish_configs_support_staging_what_if_trace_polic
             ..ReachabilityAnalyzeRequest::default()
         };
         let ds = registry.get(snap_id).expect("ds");
-        let wi_resp = analyze_reachability(&registry, &ds, snap_id, &wi_req)
+        let wi_resp = analyze_reachability(registry.as_ref(), &ds, snap_id, &wi_req)
             .unwrap_or_else(|e| panic!("what_if reachability failed on {snap_id}: {e}"));
         assert!(wi_resp.what_if_diff.is_some());
         let hydrated_after_wi = ds.lazy_stats().hydrated_devices;
@@ -2698,7 +2696,8 @@ async fn lazy_config_dir_and_batfish_configs_support_staging_what_if_trace_polic
 
 #[tokio::test]
 async fn registry_assertions_and_fleet_health_caches_are_bounded_to_8_entries() {
-    use hier_config_server::{ApplicationService, Principal};
+    use hier_config_runtime::Principal;
+    use hier_config_server::ApplicationService;
     let tmp = tempfile::tempdir().expect("tempdir");
     let registry = Arc::new(SnapshotRegistry::new(None, None));
     let svc = ApplicationService::new(Arc::clone(&registry));
@@ -2713,7 +2712,7 @@ async fn registry_assertions_and_fleet_health_caches_are_bounded_to_8_entries() 
         )
         .expect("write");
         let id = format!("bounded_snap_{i}");
-        let ds = hier_config_server::load_config_dir(&id, &dir, None).expect("load");
+        let ds = hier_config_runtime::load_config_dir(&id, &dir, None).expect("load");
         registry.insert(ds);
         let _ = svc
             .evaluate_assertions(&principal, &id, None)
@@ -2770,7 +2769,7 @@ router bgp 65001
   bgp router-id 192.0.2.1
 ";
     std::fs::write(tmp.path().join("r-ms.cfg"), cfg).expect("write cfg");
-    let ds = hier_config_server::load_config_dir("ms_snap", tmp.path(), None).expect("load");
+    let ds = hier_config_runtime::load_config_dir("ms_snap", tmp.path(), None).expect("load");
     let registry = SnapshotRegistry::new(None, None);
     registry.insert(ds);
     (tmp, router_for(registry, false))

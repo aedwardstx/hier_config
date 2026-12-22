@@ -8,9 +8,8 @@ use std::sync::Arc;
 use axum::Router;
 use axum::body::Body;
 use axum::http::{Method, Request, StatusCode, header};
-use hier_config_server::{
-    AppState, AuthConfig, SnapshotRegistry, load_config_dir, load_scenario_file,
-};
+use hier_config_runtime::{load_config_dir, load_scenario_file};
+use hier_config_server::{AppState, AuthConfig, SnapshotRegistry};
 use hier_config_ui::{StudioQuery, build_app_router};
 use http_body_util::BodyExt as _;
 use tower::ServiceExt as _;
@@ -1384,9 +1383,8 @@ fn synthetic_full_neutral_config() -> serde_json::Value {
 }
 
 fn render_synthetic_domain(domain: &str) -> String {
-    use hier_config_server::{
-        DatasetKind, DeviceModelResponse, LazySnapshotStatsDto, Principal, SnapshotSummary,
-    };
+    use hier_config_runtime::{DatasetKind, Principal};
+    use hier_config_server::{DeviceModelResponse, LazySnapshotStatsDto, SnapshotSummary};
     use hier_config_ui::{StudioPageData, render_studio_html};
 
     let snap = SnapshotSummary {
@@ -2144,7 +2142,8 @@ fn sample_diagnosed_assertions() -> Vec<hier_config_ui::AssertionItem> {
 
 #[test]
 fn ssr_assertion_failure_diagnosis_renders_blame_zero_row_and_replay_witness() {
-    use hier_config_server::{DatasetKind, LazySnapshotStatsDto, Principal, SnapshotSummary};
+    use hier_config_runtime::{DatasetKind, Principal};
+    use hier_config_server::{LazySnapshotStatsDto, SnapshotSummary};
     use hier_config_ui::{StudioPageData, render_studio_html};
 
     let snap = SnapshotSummary {
@@ -2303,9 +2302,8 @@ async fn ssr_tri_domain_assertions_tab_populates_all_seven_pillars_and_passes_ht
 }
 
 fn render_custom_neutral_domain(neutral: serde_json::Value, domain: &str) -> String {
-    use hier_config_server::{
-        DatasetKind, DeviceModelResponse, LazySnapshotStatsDto, Principal, SnapshotSummary,
-    };
+    use hier_config_runtime::{DatasetKind, Principal};
+    use hier_config_server::{DeviceModelResponse, LazySnapshotStatsDto, SnapshotSummary};
     use hier_config_ui::{StudioPageData, render_studio_html};
 
     let snap = SnapshotSummary {

@@ -10,6 +10,10 @@ repository.workspace = true
 [lints]
 workspace = true
 
+[features]
+default = ["server"]
+server = ["dep:hier_config_server"]
+
 [dependencies]
 hier_config_auditors.workspace = true
 hier_config_compliance.workspace = true
@@ -22,7 +26,8 @@ hier_config_credentials.workspace = true
 hier_config_dataplane.workspace = true
 hier_config_ir.workspace = true
 hier_config_questions.workspace = true
-hier_config_server.workspace = true
+hier_config_runtime.workspace = true
+hier_config_server = { workspace = true, optional = true }
 hier_config_topology.workspace = true
 serde.workspace = true
 serde_json.workspace = true

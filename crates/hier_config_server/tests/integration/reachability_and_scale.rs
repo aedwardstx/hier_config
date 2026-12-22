@@ -4,16 +4,12 @@
 //! and 5 MCP reachability tools), and Phase 5.1 (`NEUTRAL` inline JSON & subdirectory
 //! scenario discovery).
 
-#![forbid(unsafe_code)]
-
-mod common;
-
 use std::fmt::Write as _;
 use std::fs;
 use std::sync::Arc;
 
+use crate::common::{cached_readonly_fixture_dir, get_json, post_json};
 use axum::http::StatusCode;
-use common::{cached_readonly_fixture_dir, get_json, post_json};
 use hier_config_questions::NetworkAuditSuite;
 use hier_config_server::{AppState, AuthConfig, SnapshotRegistry, build_router};
 use serde_json::json;
@@ -924,7 +920,7 @@ fn phase6_enrich_trace_branch_uses_exact_lpm_provenance_without_unpacking_ribs()
         DEFAULT_VRF, IpPrefix, Ipv4Prefix, NeutralConfig, NeutralDeviceConfig, NeutralInterface,
         OspfNetwork, OspfProcess, ResidualConfig, StaticRoute, StaticRouteNextHop,
     };
-    use hier_config_server::enrich_trace_branch;
+    use hier_config_runtime::enrich_trace_branch;
     use hier_config_symbolic::{Flow, TcpFlags};
     use hier_config_topology::NetworkSnapshot;
 

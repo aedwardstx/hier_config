@@ -23,24 +23,48 @@ use tower_http::cors::{Any, CorsLayer};
 #[cfg(feature = "openapi")]
 use utoipa::{OpenApi, ToSchema};
 
-use crate::assertions::AssertionsResponse;
 #[cfg(feature = "openapi")]
-use crate::assertions::{
+use hier_config_runtime::ErrorBody;
+use hier_config_runtime::assertions::AssertionsResponse;
+#[cfg(feature = "openapi")]
+use hier_config_runtime::assertions::{
     AssertionBlameLocation, AssertionFailureDiagnosis, AssertionItem, AssertionRuleDto,
     AssertionWitnessDto, ConfigCitationDto, RunAssertionsRequest, ZeroRowStageDiagnosis,
 };
-use crate::auth::{Capability, Principal, auth_and_audit_middleware, extract_snapshot_from_path};
-use crate::credentials::{
+use hier_config_runtime::config::{AttachedSuiteInfo, evaluate_attached_suite_files};
+use hier_config_runtime::credentials::{
     DecryptCredentialsRequest, DecryptCredentialsResponse, EncryptCredentialsRequest,
     EncryptCredentialsResponse, RedactRequest, RedactResponse, ScanCredentialsRequest,
     ScanCredentialsResponse, decrypt_credentials, encrypt_credentials, redact_credentials,
     scan_credentials,
 };
 #[cfg(feature = "openapi")]
-use crate::credentials::{PlaceholderMatchDto, RedactMode, SecretFindingDto};
-use crate::datasets::DatasetCatalogEntry;
+use hier_config_runtime::credentials::{PlaceholderMatchDto, RedactMode, SecretFindingDto};
+use hier_config_runtime::datasets::DatasetCatalogEntry;
 #[cfg(feature = "openapi")]
-use crate::datasets::{DatasetKind, PresetQuery};
+use hier_config_runtime::datasets::{DatasetKind, PresetQuery};
+use hier_config_runtime::inventory::{
+    BuildInventoryRequest, DEFAULT_INVENTORY_FILENAME, DeviceInventory, InventoryBuildResponse,
+};
+#[cfg(feature = "openapi")]
+use hier_config_runtime::inventory::{InventoryDeviceEntry, InventoryRule};
+#[cfg(feature = "openapi")]
+use hier_config_runtime::reachability::{
+    CohortMatrixCellDto, DualStackSummaryDto, FlowChangeDto, HeaderCubeSummaryDto,
+    ReachabilityPathConstraintsDto, ReachabilityWhatIfDto, ResolvedEndpointAnchor,
+    RichTraceBranchDto, RichTraceHopDto, SessionCheckReportDto, SessionChecklistRowDto,
+    WhatIfDiffDto,
+};
+use hier_config_runtime::reachability::{
+    ReachabilityAnalyzeRequest, ReachabilityAnalyzeResponse, ResolveEndpointRequest,
+    ResolveEndpointResponse,
+};
+use hier_config_runtime::relationships::RelationshipsResponse;
+#[cfg(feature = "openapi")]
+use hier_config_runtime::relationships::{RelationshipDetail, RelationshipSecurityDto};
+use hier_config_runtime::{Capability, Principal, ServerError};
+
+use crate::auth::{auth_and_audit_middleware, extract_snapshot_from_path};
 use crate::diagnostics::{
     AgentDiagnosticsBundle, ClearDiagnosticsResponse, ClientDiagnosticRequest,
     ClientDiagnosticResponse, DiagnosticCategory, DiagnosticLevel, DiagnosticsSink,
@@ -48,29 +72,9 @@ use crate::diagnostics::{
 };
 #[cfg(feature = "openapi")]
 use crate::diagnostics::{CacheCounts, CacheLimits, DiagnosticGroup};
-#[cfg(feature = "openapi")]
-use crate::error::ErrorBody;
-use crate::error::ServerError;
-use crate::inventory::{
-    BuildInventoryRequest, DEFAULT_INVENTORY_FILENAME, DeviceInventory, InventoryBuildResponse,
-};
-#[cfg(feature = "openapi")]
-use crate::inventory::{InventoryDeviceEntry, InventoryRule};
+use crate::error::HttpError;
 use crate::mcp::mcp_http_handler;
-#[cfg(feature = "openapi")]
-use crate::reachability::{
-    CohortMatrixCellDto, DualStackSummaryDto, HeaderCubeSummaryDto, ReachabilityPathConstraintsDto,
-    ReachabilityWhatIfDto, ResolvedEndpointAnchor, RichTraceBranchDto, RichTraceHopDto,
-    SessionCheckReportDto, SessionChecklistRowDto, WhatIfDiffDto,
-};
-use crate::reachability::{
-    ReachabilityAnalyzeRequest, ReachabilityAnalyzeResponse, ResolveEndpointRequest,
-    ResolveEndpointResponse,
-};
 use crate::registry::{AppState, ModelEvent};
-use crate::relationships::RelationshipsResponse;
-#[cfg(feature = "openapi")]
-use crate::relationships::{RelationshipDetail, RelationshipSecurityDto};
 use crate::service::{
     ApplicationService, CreateStageRequest, DeviceModelResponse, FleetHealthResponse,
     LazySnapshotStatsDto, QuestionRequest, QuestionResponse, ReloadSnapshotResponse,
@@ -79,9 +83,7 @@ use crate::service::{
     parse_layout_mode_param, parse_lens_param, to_json_val,
 };
 #[cfg(feature = "openapi")]
-use crate::service::{
-    AuditSuiteResponse, DeviceRemediationDto, DeviceStructureUsage, FlowChangeDto,
-};
+use crate::service::{AuditSuiteResponse, DeviceRemediationDto, DeviceStructureUsage};
 
 /// Request body for `POST /api/v1/datasets/load`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -605,7 +607,7 @@ where
         .map_err(|err| ServerError::Internal(format!("blocking task failed: {err}")))?
 }
 
-async fn blocking_json<T, F>(state: &Arc<AppState>, f: F) -> Result<Json<T>, ServerError>
+async fn blocking_json<T, F>(state: &Arc<AppState>, f: F) -> Result<Json<T>, HttpError>
 where
     T: Send + 'static,
     F: FnOnce(ApplicationService) -> Result<T, ServerError> + Send + 'static,
@@ -622,7 +624,7 @@ fn finish_load_with_diag(
     field_key: &str,
     field_val: &str,
     res: Result<SnapshotSummary, ServerError>,
-) -> Result<Json<SnapshotSummary>, ServerError> {
+) -> Result<Json<SnapshotSummary>, HttpError> {
     match res {
         Ok(summary) => {
             if summary.devices.is_empty() {
@@ -656,7 +658,7 @@ fn finish_load_with_diag(
                 ),
                 &serde_json::json!({ field_key: field_val, "code": err.code() }),
             );
-            Err(err)
+            Err(HttpError(err))
         }
     }
 }
@@ -669,7 +671,7 @@ fn finish_load_with_diag(
 async fn list_datasets(
     State(state): State<Arc<AppState>>,
     Extension(principal): Extension<Principal>,
-) -> Result<Json<Vec<DatasetCatalogEntry>>, ServerError> {
+) -> Result<Json<Vec<DatasetCatalogEntry>>, HttpError> {
     Ok(Json(state.service().list_datasets(&principal)?))
 }
 
@@ -683,7 +685,7 @@ async fn load_dataset(
     State(state): State<Arc<AppState>>,
     Extension(principal): Extension<Principal>,
     Json(req): Json<LoadDatasetRequest>,
-) -> Result<Json<SnapshotSummary>, ServerError> {
+) -> Result<Json<SnapshotSummary>, HttpError> {
     let svc = state.service();
     let dataset_id = req.id.clone();
     let res = run_blocking(move || svc.load_dataset(&principal, &req.id)).await;
@@ -708,7 +710,7 @@ async fn load_directory(
     State(state): State<Arc<AppState>>,
     Extension(principal): Extension<Principal>,
     Json(req): Json<LoadDirectoryRequest>,
-) -> Result<Json<SnapshotSummary>, ServerError> {
+) -> Result<Json<SnapshotSummary>, HttpError> {
     let svc = state.service();
     let req_path = req.path.clone();
     let res =
@@ -732,7 +734,7 @@ async fn load_directory(
 async fn list_snapshots(
     State(state): State<Arc<AppState>>,
     Extension(principal): Extension<Principal>,
-) -> Result<Json<Vec<SnapshotSummary>>, ServerError> {
+) -> Result<Json<Vec<SnapshotSummary>>, HttpError> {
     Ok(Json(state.service().list_snapshots(&principal)?))
 }
 
@@ -746,7 +748,7 @@ async fn get_snapshot_summary(
     State(state): State<Arc<AppState>>,
     Extension(principal): Extension<Principal>,
     Path(id): Path<String>,
-) -> Result<Json<SnapshotSummary>, ServerError> {
+) -> Result<Json<SnapshotSummary>, HttpError> {
     Ok(Json(state.service().snapshot_summary(&principal, &id)?))
 }
 
@@ -760,7 +762,7 @@ async fn reload_snapshot(
     State(state): State<Arc<AppState>>,
     Extension(principal): Extension<Principal>,
     Path(id): Path<String>,
-) -> Result<Json<ReloadSnapshotResponse>, ServerError> {
+) -> Result<Json<ReloadSnapshotResponse>, HttpError> {
     let svc = state.service();
     let res = run_blocking(move || svc.reload_snapshot(&principal, &id)).await?;
     Ok(Json(res))
@@ -776,7 +778,7 @@ async fn get_snapshot_stats(
     State(state): State<Arc<AppState>>,
     Extension(principal): Extension<Principal>,
     Path(id): Path<String>,
-) -> Result<Json<LazySnapshotStatsDto>, ServerError> {
+) -> Result<Json<LazySnapshotStatsDto>, HttpError> {
     Ok(Json(state.service().lazy_stats(&principal, &id)?))
 }
 
@@ -784,7 +786,7 @@ async fn snapshot_events_sse(
     State(state): State<Arc<AppState>>,
     Extension(principal): Extension<Principal>,
     Path(id): Path<String>,
-) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, ServerError> {
+) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, HttpError> {
     principal.require(Capability::ReadOnly)?;
     let _ = state.registry.get(&id)?;
     let rx = state.registry.subscribe();
@@ -817,7 +819,7 @@ async fn list_devices(
     Extension(principal): Extension<Principal>,
     Path(id): Path<String>,
     Query(page): Query<PaginationQuery>,
-) -> Result<Json<Vec<String>>, ServerError> {
+) -> Result<Json<Vec<String>>, HttpError> {
     let svc = state.service();
     if page.is_active() {
         Ok(Json(svc.list_devices_filtered(
@@ -845,7 +847,7 @@ async fn get_device_model(
     State(state): State<Arc<AppState>>,
     Extension(principal): Extension<Principal>,
     Path((id, node)): Path<(String, String)>,
-) -> Result<Json<DeviceModelResponse>, ServerError> {
+) -> Result<Json<DeviceModelResponse>, HttpError> {
     let svc = state.service();
     let diag_id = id.clone();
     let diag_node = node.clone();
@@ -893,7 +895,7 @@ async fn translate_device(
     Extension(principal): Extension<Principal>,
     Path((id, node)): Path<(String, String)>,
     Json(req): Json<TranslateDeviceRequest>,
-) -> Result<Json<TranslateDeviceResponse>, ServerError> {
+) -> Result<Json<TranslateDeviceResponse>, HttpError> {
     let svc = state.service();
     let diag_id = id.clone();
     let diag_node = node.clone();
@@ -915,7 +917,7 @@ async fn translate_device(
                     "code": err.code(),
                 }),
             );
-            Err(err)
+            Err(HttpError(err))
         }
     }
 }
@@ -932,7 +934,7 @@ async fn run_question(
     Extension(principal): Extension<Principal>,
     Path(id): Path<String>,
     Json(req): Json<QuestionRequest>,
-) -> Result<Json<QuestionResponse>, ServerError> {
+) -> Result<Json<QuestionResponse>, HttpError> {
     let svc = state.service();
     let diag_id = id.clone();
     let q_name = req.question.clone();
@@ -952,7 +954,7 @@ async fn run_question(
                     "code": err.code(),
                 }),
             );
-            Err(err)
+            Err(HttpError(err))
         }
     }
 }
@@ -969,7 +971,7 @@ async fn resolve_reachability_endpoint(
     Extension(principal): Extension<Principal>,
     Path(id): Path<String>,
     Json(req): Json<ResolveEndpointRequest>,
-) -> Result<Json<ResolveEndpointResponse>, ServerError> {
+) -> Result<Json<ResolveEndpointResponse>, HttpError> {
     blocking_json(&state, move |svc| {
         svc.resolve_endpoint(&principal, &id, &req)
     })
@@ -988,7 +990,7 @@ async fn analyze_reachability_handler(
     Extension(principal): Extension<Principal>,
     Path(id): Path<String>,
     Json(req): Json<ReachabilityAnalyzeRequest>,
-) -> Result<Json<ReachabilityAnalyzeResponse>, ServerError> {
+) -> Result<Json<ReachabilityAnalyzeResponse>, HttpError> {
     blocking_json(&state, move |svc| {
         svc.analyze_reachability(&principal, &id, &req)
     })
@@ -1007,7 +1009,7 @@ async fn trace_flow(
     Extension(principal): Extension<Principal>,
     Path(id): Path<String>,
     Json(req): Json<TraceRequest>,
-) -> Result<Json<serde_json::Value>, ServerError> {
+) -> Result<Json<serde_json::Value>, HttpError> {
     blocking_json(&state, move |svc| {
         to_json_val(&svc.trace_flow(&principal, &id, &req)?)
     })
@@ -1026,7 +1028,7 @@ async fn policy_path(
     Extension(principal): Extension<Principal>,
     Path(id): Path<String>,
     Json(req): Json<TraceRequest>,
-) -> Result<Json<serde_json::Value>, ServerError> {
+) -> Result<Json<serde_json::Value>, HttpError> {
     blocking_json(&state, move |svc| {
         to_json_val(&svc.policy_path(&principal, &id, &req)?)
     })
@@ -1046,7 +1048,7 @@ async fn run_audit_suite(
     Query(query): Query<AuditQuery>,
     headers: HeaderMap,
     body: String,
-) -> Result<Response, ServerError> {
+) -> Result<Response, HttpError> {
     let svc = state.service();
     let resp = run_blocking(move || svc.run_audit_suite(&principal, &id, &body)).await?;
     let wants_sarif = query.format.as_deref() == Some("sarif")
@@ -1075,7 +1077,7 @@ async fn get_assertions(
     Extension(principal): Extension<Principal>,
     Path(id): Path<String>,
     Query(page): Query<PaginationQuery>,
-) -> Result<Json<AssertionsResponse>, ServerError> {
+) -> Result<Json<AssertionsResponse>, HttpError> {
     let svc = state.service();
     let mut resp = run_blocking(move || svc.evaluate_assertions(&principal, &id, None)).await?;
     resp.assertions = page.apply(resp.assertions, |item, n| {
@@ -1098,7 +1100,7 @@ async fn run_assertions(
     Extension(principal): Extension<Principal>,
     Path(id): Path<String>,
     body: String,
-) -> Result<Json<AssertionsResponse>, ServerError> {
+) -> Result<Json<AssertionsResponse>, HttpError> {
     let trimmed = body.trim();
     let (custom_suite, scope_nodes) = if trimmed.is_empty() || trimmed == "{}" {
         (None, Vec::new())
@@ -1128,7 +1130,7 @@ async fn run_assertions(
                 let ds = registry.get(&id)?;
                 let rev = registry.revision();
                 let paths = suites.resolve_suite_paths(&id, &sid)?;
-                crate::config::evaluate_attached_suite_files(&ds, &paths, &nodes, rev)
+                evaluate_attached_suite_files(&ds, &paths, &nodes, rev)
             })
             .await;
         }
@@ -1149,7 +1151,7 @@ async fn list_assertion_suites(
     State(state): State<Arc<AppState>>,
     Extension(principal): Extension<Principal>,
     Path(id): Path<String>,
-) -> Result<Json<Vec<crate::config::AttachedSuiteInfo>>, ServerError> {
+) -> Result<Json<Vec<AttachedSuiteInfo>>, HttpError> {
     principal.require(Capability::ReadOnly)?;
     Ok(Json(state.assertion_suites.list_for_snapshot(&id)))
 }
@@ -1165,7 +1167,7 @@ async fn get_relationships(
     Extension(principal): Extension<Principal>,
     Path(id): Path<String>,
     Query(page): Query<PaginationQuery>,
-) -> Result<Json<RelationshipsResponse>, ServerError> {
+) -> Result<Json<RelationshipsResponse>, HttpError> {
     let svc = state.service();
     let scope_q = page.q.clone();
     let mut resp =
@@ -1192,7 +1194,7 @@ async fn get_graph(
     Path(id): Path<String>,
     headers: HeaderMap,
     Query(query): Query<GraphQuery>,
-) -> Result<Response, ServerError> {
+) -> Result<Response, HttpError> {
     principal.require(Capability::ReadOnly)?;
     let _ = state.registry.get(&id)?;
     let lens = parse_lens_param(query.lens.as_deref())?;
@@ -1373,7 +1375,7 @@ async fn fleet_health(
     State(state): State<Arc<AppState>>,
     Extension(principal): Extension<Principal>,
     Path(id): Path<String>,
-) -> Result<Json<FleetHealthResponse>, ServerError> {
+) -> Result<Json<FleetHealthResponse>, HttpError> {
     blocking_json(&state, move |svc| svc.fleet_health(&principal, &id)).await
 }
 
@@ -1381,7 +1383,7 @@ async fn start_fleet_scan(
     State(state): State<Arc<AppState>>,
     Extension(principal): Extension<Principal>,
     Path((id, kind_raw)): Path<(String, String)>,
-) -> Result<Json<crate::streaming::ScanJobSnapshot>, ServerError> {
+) -> Result<Json<crate::streaming::ScanJobSnapshot>, HttpError> {
     principal.require(Capability::ReadOnly)?;
     let kind = crate::streaming::FleetScanKind::parse(&kind_raw)?;
     let ds = state.registry.get(&id)?;
@@ -1396,7 +1398,7 @@ async fn get_fleet_scan(
     State(state): State<Arc<AppState>>,
     Extension(principal): Extension<Principal>,
     Path((id, job_id)): Path<(String, String)>,
-) -> Result<Json<crate::streaming::ScanJobSnapshot>, ServerError> {
+) -> Result<Json<crate::streaming::ScanJobSnapshot>, HttpError> {
     principal.require(Capability::ReadOnly)?;
     Ok(Json(state.scans.get_job(&id, &job_id)?))
 }
@@ -1405,7 +1407,7 @@ async fn cancel_fleet_scan(
     State(state): State<Arc<AppState>>,
     Extension(principal): Extension<Principal>,
     Path((id, job_id)): Path<(String, String)>,
-) -> Result<Json<crate::streaming::ScanJobSnapshot>, ServerError> {
+) -> Result<Json<crate::streaming::ScanJobSnapshot>, HttpError> {
     principal.require(Capability::ReadOnly)?;
     Ok(Json(state.scans.cancel_job(&id, &job_id)?))
 }
@@ -1420,7 +1422,7 @@ async fn get_snapshot_inventory(
     State(state): State<Arc<AppState>>,
     Extension(principal): Extension<Principal>,
     Path(id): Path<String>,
-) -> Result<Json<DeviceInventory>, ServerError> {
+) -> Result<Json<DeviceInventory>, HttpError> {
     let registry = Arc::clone(&state.registry);
     blocking_json(&state, move |_svc| {
         principal.require(Capability::ReadOnly)?;
@@ -1442,7 +1444,7 @@ async fn build_snapshot_inventory(
     Extension(principal): Extension<Principal>,
     Path(id): Path<String>,
     body: Option<Json<BuildInventoryRequest>>,
-) -> Result<Json<InventoryBuildResponse>, ServerError> {
+) -> Result<Json<InventoryBuildResponse>, HttpError> {
     let req = body.map_or_else(BuildInventoryRequest::default, |Json(r)| r);
     let read_only = state.auth.read_only;
     let registry = Arc::clone(&state.registry);
@@ -1486,7 +1488,7 @@ async fn create_stage(
     Extension(principal): Extension<Principal>,
     Path(id): Path<String>,
     Json(req): Json<CreateStageRequest>,
-) -> Result<(StatusCode, Json<StageCreatedResponse>), ServerError> {
+) -> Result<(StatusCode, Json<StageCreatedResponse>), HttpError> {
     let created = blocking_json(&state, move |svc| svc.create_stage(&principal, &id, &req)).await?;
     Ok((StatusCode::CREATED, created))
 }
@@ -1504,7 +1506,7 @@ async fn stage_diff(
     State(state): State<Arc<AppState>>,
     Extension(principal): Extension<Principal>,
     Path((id, stage_id)): Path<(String, String)>,
-) -> Result<Json<StageDiffResponse>, ServerError> {
+) -> Result<Json<StageDiffResponse>, HttpError> {
     blocking_json(&state, move |svc| {
         svc.stage_diff_reachability(&principal, &id, &stage_id)
     })
@@ -1524,7 +1526,7 @@ async fn stage_remediation(
     State(state): State<Arc<AppState>>,
     Extension(principal): Extension<Principal>,
     Path((id, stage_id)): Path<(String, String)>,
-) -> Result<Json<StageRemediationResponse>, ServerError> {
+) -> Result<Json<StageRemediationResponse>, HttpError> {
     blocking_json(&state, move |svc| {
         svc.stage_remediation(&principal, &id, &stage_id)
     })
@@ -1544,7 +1546,7 @@ async fn delete_stage(
     State(state): State<Arc<AppState>>,
     Extension(principal): Extension<Principal>,
     Path((id, stage_id)): Path<(String, String)>,
-) -> Result<StatusCode, ServerError> {
+) -> Result<StatusCode, HttpError> {
     state.service().delete_stage(&principal, &id, &stage_id)?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -1572,7 +1574,7 @@ async fn get_snapshot_residual_bundle(
     Extension(principal): Extension<Principal>,
     Path(id): Path<String>,
     Query(query): Query<ResidualBundleQuery>,
-) -> Result<Json<serde_json::Value>, ServerError> {
+) -> Result<Json<serde_json::Value>, HttpError> {
     blocking_json(&state, move |svc| {
         to_json_val(&svc.residual_agent_bundle(
             &principal,
@@ -1594,7 +1596,7 @@ async fn record_client_diagnostic(
     State(state): State<Arc<AppState>>,
     Extension(principal): Extension<Principal>,
     Json(req): Json<ClientDiagnosticRequest>,
-) -> Result<Json<ClientDiagnosticResponse>, ServerError> {
+) -> Result<Json<ClientDiagnosticResponse>, HttpError> {
     principal.require(Capability::ReadOnly)?;
     Ok(Json(state.diagnostics.record_client(&req)))
 }
@@ -1607,7 +1609,7 @@ async fn record_client_diagnostic(
 async fn get_diagnostics_bundle(
     State(state): State<Arc<AppState>>,
     Extension(principal): Extension<Principal>,
-) -> Result<Json<AgentDiagnosticsBundle>, ServerError> {
+) -> Result<Json<AgentDiagnosticsBundle>, HttpError> {
     principal.require(Capability::ReadOnly)?;
     Ok(Json(state.diagnostics.agent_bundle()))
 }
@@ -1620,7 +1622,7 @@ async fn get_diagnostics_bundle(
 async fn clear_diagnostics(
     State(state): State<Arc<AppState>>,
     Extension(principal): Extension<Principal>,
-) -> Result<Json<ClearDiagnosticsResponse>, ServerError> {
+) -> Result<Json<ClearDiagnosticsResponse>, HttpError> {
     principal.require(Capability::ReadOnly)?;
     Ok(Json(state.diagnostics.clear()))
 }
@@ -1633,7 +1635,7 @@ async fn clear_diagnostics(
 async fn get_diagnostics_memory(
     State(state): State<Arc<AppState>>,
     Extension(principal): Extension<Principal>,
-) -> Result<Json<MemoryDiagnosticsResponse>, ServerError> {
+) -> Result<Json<MemoryDiagnosticsResponse>, HttpError> {
     principal.require(Capability::ReadOnly)?;
     Ok(Json(state.registry.memory_diagnostics()))
 }
@@ -1646,7 +1648,7 @@ async fn get_diagnostics_memory(
 async fn trim_diagnostics_caches(
     State(state): State<Arc<AppState>>,
     Extension(principal): Extension<Principal>,
-) -> Result<Json<TrimCachesResponse>, ServerError> {
+) -> Result<Json<TrimCachesResponse>, HttpError> {
     principal.require(Capability::ReadOnly)?;
     Ok(Json(state.registry.trim_caches()))
 }
@@ -1665,7 +1667,7 @@ async fn post_credentials_redact(
     State(state): State<Arc<AppState>>,
     Extension(principal): Extension<Principal>,
     Json(req): Json<RedactRequest>,
-) -> Result<Json<RedactResponse>, ServerError> {
+) -> Result<Json<RedactResponse>, HttpError> {
     let resp = redact_credentials(&state.credentials, &principal, &req)?;
     Ok(Json(resp))
 }
@@ -1683,7 +1685,7 @@ async fn post_credentials_scan(
     State(state): State<Arc<AppState>>,
     Extension(principal): Extension<Principal>,
     Json(req): Json<ScanCredentialsRequest>,
-) -> Result<Json<ScanCredentialsResponse>, ServerError> {
+) -> Result<Json<ScanCredentialsResponse>, HttpError> {
     let resp = scan_credentials(&state.credentials, &principal, &req)?;
     Ok(Json(resp))
 }
@@ -1702,7 +1704,7 @@ async fn post_credentials_encrypt(
     State(state): State<Arc<AppState>>,
     Extension(principal): Extension<Principal>,
     Json(req): Json<EncryptCredentialsRequest>,
-) -> Result<Json<EncryptCredentialsResponse>, ServerError> {
+) -> Result<Json<EncryptCredentialsResponse>, HttpError> {
     let resp = encrypt_credentials(&state.credentials, &principal, &req)?;
     Ok(Json(resp))
 }
@@ -1721,7 +1723,7 @@ async fn post_credentials_decrypt(
     State(state): State<Arc<AppState>>,
     Extension(principal): Extension<Principal>,
     Json(req): Json<DecryptCredentialsRequest>,
-) -> Result<Json<DecryptCredentialsResponse>, ServerError> {
+) -> Result<Json<DecryptCredentialsResponse>, HttpError> {
     let resp = decrypt_credentials(&state.credentials, &principal, &req)?;
     Ok(Json(resp))
 }

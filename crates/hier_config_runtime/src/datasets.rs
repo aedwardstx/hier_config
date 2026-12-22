@@ -6,7 +6,6 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs;
-use std::io::Read;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
@@ -35,12 +34,15 @@ use hier_config_questions::{
     AuditReport, LazySnapshot, LazySnapshotStats, Network, NetworkAuditSuite, NodeTarget, Packet,
     PolicyPathReport, StagedNetwork, TraceReport,
 };
+use hier_config_questions_core::discovery::{
+    DetectedSourceKind, InventorySpec, LazyDeviceSource, discover_config_dir,
+    hydrate_device_source_arc, infer_role_hint, infer_site_hint, is_known_non_config_file,
+    is_metadata_json, is_skipped_dir_name, normalize_rel_path, parse_lb_codec, path_ext,
+    path_name_or, read_sniff_sample,
+};
+use hier_config_questions_core::skeleton::DeviceGraphSummary;
 use hier_config_questions_core::{
     cache::DEFAULT_HYDRATED_CACHE_MAX_BYTES, cache::approx_device_heap_bytes,
-};
-use hier_config_questions_core::{
-    discovery::DetectedSourceKind, discovery::InventorySpec, discovery::LazyDeviceSource,
-    discovery::discover_config_dir, discovery::hydrate_device_source_arc,
 };
 use hier_config_symbolic::Flow;
 use hier_config_topology::{
@@ -60,7 +62,6 @@ use crate::inventory::{
     platform_canonical_name,
 };
 use crate::sandbox::resolve_sandboxed_path;
-pub use crate::skeleton::DeviceGraphSummary;
 
 /// Legacy per-dataset count cap constant retained for backward compatibility and `OpenAPI`
 /// wire contracts. Actual hydration caching is byte-bounded via [`hier_config_questions_core::cache::SegmentedWeightCache`]
@@ -267,10 +268,10 @@ pub struct LoadedDataset {
     /// Canonical source path on disk, if loaded from disk.
     pub source_path: Option<PathBuf>,
     /// Bounded LRU cache of lightweight per-device topology summaries populated alongside lazy hydration.
-    device_graph_summaries:
-        Arc<RwLock<crate::registry::BoundedLru<String, Arc<DeviceGraphSummary>>>>,
+    device_graph_summaries: Arc<RwLock<crate::cache::BoundedLru<String, Arc<DeviceGraphSummary>>>>,
     /// Lazily built compact fleet routing/subnet/VIP/BGP/overlay skeleton for transit cones.
-    routing_skeleton: Arc<RwLock<Option<Arc<crate::skeleton::FleetRoutingSkeleton>>>>,
+    routing_skeleton:
+        Arc<RwLock<Option<Arc<hier_config_questions_core::skeleton::FleetRoutingSkeleton>>>>,
     /// Lazily materialized full [`NetworkSnapshot`] cache for repeated queries (trimmable).
     snapshot_cache: Arc<RwLock<Option<Arc<NetworkSnapshot>>>>,
     /// Weak-reference [`Dataplane`] cache so multi-GB dataplanes are freed immediately
@@ -303,7 +304,7 @@ impl LoadedDataset {
             operational_facts: None,
             load_duration_ms: 0,
             source_path: None,
-            device_graph_summaries: Arc::new(RwLock::new(crate::registry::BoundedLru::new(
+            device_graph_summaries: Arc::new(RwLock::new(crate::cache::BoundedLru::new(
                 MAX_DEVICE_GRAPH_SUMMARIES_PER_DATASET,
             ))),
             routing_skeleton: Arc::new(RwLock::new(None)),
@@ -360,7 +361,7 @@ impl LoadedDataset {
             .is_some()
     }
 
-    /// Returns `true` when a [`crate::skeleton::FleetRoutingSkeleton`] is currently materialized.
+    /// Returns `true` when a [`hier_config_questions_core::skeleton::FleetRoutingSkeleton`] is currently materialized.
     #[must_use]
     pub fn has_routing_skeleton(&self) -> bool {
         self.routing_skeleton.read().is_ok_and(|g| g.is_some())
@@ -755,23 +756,26 @@ impl LoadedDataset {
         selected.into_iter().collect()
     }
 
-    /// Returns (and lazily caches) the compact [`crate::skeleton::FleetRoutingSkeleton`] v2
+    /// Returns (and lazily caches) the compact [`hier_config_questions_core::skeleton::FleetRoutingSkeleton`] v2
     /// indexing IPs, connected subnets, VIPs, VRF route targets, EVPN VNIs, BGP/tunnel peers,
     /// and L1/L2/L3/overlay adjacency.
     #[must_use]
-    pub fn routing_skeleton(&self) -> Arc<crate::skeleton::FleetRoutingSkeleton> {
+    pub fn routing_skeleton(
+        &self,
+    ) -> Arc<hier_config_questions_core::skeleton::FleetRoutingSkeleton> {
         if let Ok(guard) = self.routing_skeleton.read()
             && let Some(skel) = guard.as_ref()
         {
             return Arc::clone(skel);
         }
         let built = if let Some(lazy) = &self.lazy_snapshot {
-            lazy.skeleton()
-                .unwrap_or_else(|_| Arc::new(crate::skeleton::FleetRoutingSkeleton::default()))
+            lazy.skeleton().unwrap_or_else(|_| {
+                Arc::new(hier_config_questions_core::skeleton::FleetRoutingSkeleton::default())
+            })
         } else {
-            self.network
-                .skeleton()
-                .unwrap_or_else(|_| Arc::new(crate::skeleton::FleetRoutingSkeleton::default()))
+            self.network.skeleton().unwrap_or_else(|_| {
+                Arc::new(hier_config_questions_core::skeleton::FleetRoutingSkeleton::default())
+            })
         };
         if let Ok(mut guard) = self.routing_skeleton.write() {
             *guard = Some(Arc::clone(&built));
@@ -1388,16 +1392,6 @@ pub fn load_snapshot_dir(id: impl Into<String>, dir: &Path) -> Result<LoadedData
     )
 }
 
-fn path_ext(path: &Path) -> Option<&str> {
-    path.extension().and_then(|s| s.to_str())
-}
-
-fn path_name_or<'a>(path: &'a Path, fallback: &'a str) -> &'a str {
-    path.file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or(fallback)
-}
-
 fn read_text_internal(path: &Path) -> Result<String, ServerError> {
     fs::read_to_string(path)
         .map_err(|err| ServerError::Internal(format!("failed to read '{}': {err}", path.display())))
@@ -1412,19 +1406,6 @@ fn find_layer1_sidecar(dir: &Path) -> Option<PathBuf> {
 
 fn is_config_cli_ext(path: &Path) -> bool {
     matches!(path_ext(path), Some("cfg" | "conf" | "txt"))
-}
-
-fn is_metadata_json(path: &Path) -> bool {
-    matches!(
-        path.file_name().and_then(|s| s.to_str()),
-        Some(
-            "layer1_topology.json"
-                | "topology.json"
-                | "facts.json"
-                | "manifest.json"
-                | "inventory.json",
-        )
-    )
 }
 
 fn parse_layer1_file(path: &Path) -> Result<Layer1Topology, ServerError> {
@@ -1837,12 +1818,6 @@ fn parse_standard_platform(raw: &str) -> Option<Platform> {
         "SRLINUX" => Some(Platform::NokiaSrl),
         _ => norm.parse::<Platform>().ok(),
     }
-}
-
-fn parse_lb_codec(text: &str, f: fn(&str, &mut NeutralConfig)) -> NeutralDeviceConfig {
-    let mut neutral = NeutralConfig::default();
-    f(text, &mut neutral);
-    DeviceConfig::from_neutral(neutral)
 }
 
 fn parse_standalone_codec(
@@ -2491,196 +2466,13 @@ fn apply_device_doc_extras(
 // Generic Config-Directory & Single Giant Repository Loader
 // ---------------------------------------------------------------------------
 
-const MAX_CONFIG_FILE_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_SCAN_DEPTH: usize = 12;
-const SNIFF_BYTES: usize = 4096;
-
-fn is_skipped_dir_name(name: &str) -> bool {
-    const SKIP_DIRS: &[&str] = &[
-        "node_modules",
-        "target",
-        "__pycache__",
-        ".git",
-        ".venv",
-        "venv",
-        "dist",
-        "build",
-    ];
-    name.starts_with('.') || SKIP_DIRS.contains(&name)
-}
-
-fn is_known_operational_fact_name(stem_lower: &str) -> bool {
-    const FACT_NAMES: &[&str] = &[
-        "interface_status",
-        "interfaces_status",
-        "show_interface_status",
-        "show_interfaces_status",
-        "lldp",
-        "lldp_neighbors",
-        "lldp_neighbor",
-        "show_lldp",
-        "show_lldp_neighbors",
-        "cdp",
-        "cdp_neighbors",
-        "cdp_neighbor",
-        "show_cdp",
-        "show_cdp_neighbors",
-        "arp",
-        "arp_table",
-        "ip_arp",
-        "show_arp",
-        "show_ip_arp",
-        "mac_table",
-        "mac_address_table",
-        "show_mac",
-        "show_mac_address_table",
-        "bgp_summary",
-        "bgp_neighbors",
-        "bgp_table",
-        "show_bgp",
-        "show_ip_bgp",
-        "ospf_neighbors",
-        "ospf_database",
-        "show_ospf",
-        "show_ip_ospf",
-        "isis_neighbors",
-        "isis_adjacencies",
-        "route_table",
-        "routing_table",
-        "show_ip_route",
-        "inventory",
-        "ansible_inventory",
-        "metadata",
-        "meta",
-        "facts",
-        "device_facts",
-        "network_facts",
-        "collectors",
-        "collector_metadata",
-        "snapshot_metadata",
-        "show_version",
-        "transceivers",
-        "optics",
-        "environment",
-        "sensors",
-        "syslog",
-        "tech_support",
-        "show_tech",
-        "layer1_topology",
-        "topology",
-        "manifest",
-    ];
-    let norm = stem_lower.replace('-', "_");
-    FACT_NAMES.contains(&norm.as_str())
-}
-
-fn is_non_config_extension(ext_lower: &str) -> bool {
-    const NON_CONFIG_EXTS: &[&str] = &[
-        "yml", "yaml", "toml", "xml", "html", "htm", "xhtml", "css", "scss", "less", "md",
-        "markdown", "rst", "adoc", "tex", "log", "csv", "tsv", "xls", "xlsx", "pkl", "pickle",
-        "msgpack", "avro", "parquet", "db", "sqlite", "sqlite3", "sql", "ndjson", "jsonl", "png",
-        "jpg", "jpeg", "gif", "svg", "ico", "webp", "bmp", "pdf", "zip", "tar", "gz", "tgz", "bz2",
-        "xz", "7z", "rar", "zst", "lz4", "pyc", "pyo", "so", "dylib", "dll", "exe", "bin", "o",
-        "a", "rlib", "wasm", "pcap", "pcapng", "dat", "lock", "sum", "py", "pyi", "rs", "js",
-        "mjs", "cjs", "ts", "tsx", "jsx", "go", "c", "h", "cpp", "hpp", "cc", "java", "kt", "rb",
-        "php", "pl", "sh", "bash", "zsh", "fish", "ps1", "bat", "cmd", "mk", "cmake", "gradle",
-        "tf", "tfvars", "hcl", "j2", "jinja", "jinja2", "pem", "key", "crt", "cer", "der", "p12",
-        "pfx", "pub", "bak", "orig", "swp", "swo", "tmp", "diff", "patch",
-    ];
-    NON_CONFIG_EXTS.contains(&ext_lower)
-}
-
-fn is_known_non_config_file(path: &Path) -> bool {
-    const DOC_PREFIXES: &[&str] = &[
-        "readme",
-        "license",
-        "changelog",
-        "contributing",
-        "copying",
-        "notice",
-    ];
-    const BUILD_FILES: &[&str] = &[
-        "cargo.toml",
-        "cargo.lock",
-        "pyproject.toml",
-        "package.json",
-        "package-lock.json",
-        "poetry.lock",
-        "uv.lock",
-        "makefile",
-        "dockerfile",
-        "jenkinsfile",
-        "vagrantfile",
-        "procfile",
-        "gemfile",
-        "codeowners",
-        "requirements.txt",
-        "constraints.txt",
-    ];
-    if is_metadata_json(path) {
-        return true;
-    }
-    if let Some(name) = path.file_name().and_then(|s| s.to_str()) {
-        if name.starts_with('.') {
-            return true;
-        }
-        let lower = name.to_ascii_lowercase();
-        if DOC_PREFIXES.iter().any(|p| lower.starts_with(p))
-            || BUILD_FILES.contains(&lower.as_str())
-        {
-            return true;
-        }
-    }
-    if let Some(stem) = path.file_stem().and_then(|s| s.to_str())
-        && is_known_operational_fact_name(&stem.to_ascii_lowercase())
-    {
-        return true;
-    }
-    path_ext(path).is_some_and(|ext| is_non_config_extension(&ext.to_ascii_lowercase()))
-}
 
 fn is_preferred_config_ext(path: &Path) -> bool {
     const EXTS: &[&str] = &[
         "cfg", "conf", "txt", "set", "ios", "eos", "nxos", "xr", "junos", "cli", "config",
     ];
     path_ext(path).is_some_and(|e| EXTS.contains(&e.to_ascii_lowercase().as_str()))
-}
-
-fn looks_like_non_config_sample(sample: &str) -> bool {
-    const YAML_TOKENS: &[&str] = &[
-        "!!python/",
-        "__dict__:",
-        "__state__:",
-        "!!binary",
-        "!!omap",
-        "!!set",
-    ];
-    const FRONTMATTER: &[&str] = &["---\n", "---\r", "--- ", "%YAML "];
-    const MARKUP_PREFIXES: &[&str] =
-        &["<?xml", "<!doctype html", "<html", "<head", "<body", "<!--"];
-
-    let trimmed = sample.trim_start_matches('\u{feff}').trim_start();
-    if trimmed.is_empty()
-        || YAML_TOKENS.iter().any(|t| trimmed.contains(t))
-        || trimmed == "---"
-        || FRONTMATTER.iter().any(|p| trimmed.starts_with(p))
-        || trimmed.starts_with("#!/")
-    {
-        return true;
-    }
-    if trimmed.starts_with("- ")
-        && [": ", ":\n", ":\r", "!!"]
-            .iter()
-            .any(|t| trimmed.contains(t))
-    {
-        return true;
-    }
-    let lower_prefix: String = trimmed
-        .chars()
-        .take(32)
-        .map(|c| c.to_ascii_lowercase())
-        .collect();
-    MARKUP_PREFIXES.iter().any(|p| lower_prefix.starts_with(p))
 }
 
 fn is_candidate_config_path(path: &Path, check_contents: bool) -> bool {
@@ -2816,7 +2608,7 @@ fn assign_repo_root_keys(repos_roots: &[PathBuf]) -> Vec<(String, PathBuf)> {
     out
 }
 
-pub(crate) fn discover_repo_dirs_with_files(
+pub fn discover_repo_dirs_with_files(
     repos_roots: &[PathBuf],
 ) -> (Vec<DatasetCatalogEntry>, BTreeMap<PathBuf, Vec<PathBuf>>) {
     let mut catalog = Vec::new();
@@ -2904,7 +2696,13 @@ pub(crate) fn load_repo_subdir_with_cache(
     )
 }
 
-pub(crate) fn load_repo_subdir_with_cache_and_budget(
+/// Loads a repository subdirectory with optional pre-discovered file cache and explicit hydration byte budget.
+///
+/// # Errors
+///
+/// Returns [`ServerError::NotFound`] or [`ServerError::PathSandboxViolation`] if `rel_path`
+/// cannot be resolved within `repos_roots`, or [`ServerError::Internal`] on I/O failure.
+pub fn load_repo_subdir_with_cache_and_budget(
     repos_roots: &[PathBuf],
     rel_path: &str,
     cached_files: Option<&BTreeMap<PathBuf, Vec<PathBuf>>>,
@@ -2959,43 +2757,6 @@ pub(crate) fn load_repo_subdir_with_cache_and_budget(
     }))
 }
 
-fn normalize_rel_path(path: &Path) -> String {
-    path.to_string_lossy().replace('\\', "/")
-}
-
-fn read_sniff_sample(path: &Path) -> Option<String> {
-    let mut file = fs::File::open(path).ok()?;
-    let mut buf = [0u8; SNIFF_BYTES];
-    let n = file.read(&mut buf).ok()?;
-    if n == 0 {
-        return None;
-    }
-    if n == SNIFF_BYTES {
-        let meta = file.metadata().ok()?;
-        if !meta.is_file() || meta.len() > MAX_CONFIG_FILE_BYTES {
-            return None;
-        }
-    }
-    let sample = &buf[..n];
-    if sample
-        .iter()
-        .any(|&b| b == 0 || (b < 0x20 && !matches!(b, b'\t' | b'\n' | b'\r' | 0x0c)))
-    {
-        return None;
-    }
-    let text = match std::str::from_utf8(sample) {
-        Ok(s) => s,
-        Err(err) if err.error_len().is_none() => {
-            std::str::from_utf8(&sample[..err.valid_up_to()]).unwrap_or("")
-        }
-        Err(_) => return None,
-    };
-    if looks_like_non_config_sample(text) {
-        return None;
-    }
-    Some(text.to_string())
-}
-
 fn log_skipped_file(path: &Path, dev_name: &str, reason: &str) {
     tracing::warn!(
         path = %path.display(),
@@ -3003,42 +2764,6 @@ fn log_skipped_file(path: &Path, dev_name: &str, reason: &str) {
         reason,
         "skipping non-config or unparseable file during directory load"
     );
-}
-
-fn infer_role_hint(name: &str) -> &'static str {
-    const ROLES: &[(&[&str], &str)] = &[
-        (&["fw", "asa", "pan", "fgt", "forti", "srx"], "firewall"),
-        (&["lb", "f5", "haproxy"], "load_balancer"),
-        (&["sw", "access", "leaf", "tor"], "switch"),
-        (
-            &[
-                "rtr", "router", "spine", "core", "edge", "border", "pe", "cr",
-            ],
-            "router",
-        ),
-    ];
-    let lower = name.to_ascii_lowercase();
-    ROLES
-        .iter()
-        .find_map(|(keys, role)| keys.iter().any(|k| lower.contains(k)).then_some(*role))
-        .unwrap_or("device")
-}
-
-fn infer_site_hint(dev_name: &str, rel_parent: Option<&str>) -> String {
-    if let Some(parent) = rel_parent
-        && !parent.is_empty()
-        && !parent.eq_ignore_ascii_case("configs")
-        && parent != dev_name
-    {
-        return parent
-            .split_once('/')
-            .map_or(parent, |(first, _)| first)
-            .to_string();
-    }
-    ['/', '-', '_']
-        .into_iter()
-        .find_map(|sep| dev_name.split_once(sep).map(|(p, _)| p.to_string()))
-        .unwrap_or_else(|| "fleet".to_string())
 }
 
 fn read_dir_sidecars(canon: &Path) -> (Option<Layer1Topology>, Option<OperationalFactBundle>) {

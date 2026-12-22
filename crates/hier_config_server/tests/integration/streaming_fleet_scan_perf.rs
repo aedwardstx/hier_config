@@ -2,16 +2,15 @@
 //! and Assertions (including attached `embedded_audit_suite` node-scope filtering
 //! and >500 finding retention).
 
-#![forbid(unsafe_code)]
-
 use std::fs;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use hier_config_runtime::load_config_dir_with_inventory;
+use hier_config_server::SnapshotRegistry;
 use hier_config_server::streaming::{
     FleetScanKind, MAX_STREAMED_FINDING_ROWS, StreamingScanManager,
 };
-use hier_config_server::{SnapshotRegistry, load_config_dir_with_inventory};
 use serde_json::json;
 
 fn write_1024_device_fleet(root: &std::path::Path) {

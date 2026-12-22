@@ -17,22 +17,27 @@ use tokio::sync::broadcast;
 #[cfg(feature = "openapi")]
 use utoipa::ToSchema;
 
-use crate::assertions::AssertionsResponse;
-use crate::auth::AuthConfig;
-use crate::datasets::{
+use hier_config_runtime::ServerError;
+use hier_config_runtime::assertions::AssertionsResponse;
+use hier_config_runtime::cache::BoundedLru;
+use hier_config_runtime::config::AssertionSuiteCatalog;
+use hier_config_runtime::datasets::{
     DatasetCatalogEntry, LoadedDataset, MAX_DEVICE_GRAPH_SUMMARIES_PER_DATASET,
-    MAX_HYDRATED_DEVICES_CACHE_ENTRIES, SECONDARY_NETWORK_CACHE_MAX_BYTES, discover_examples,
-    discover_repo_dirs_with_files, discover_scenarios, load_config_dir_with_budget,
-    load_example_dir, load_repo_subdir_with_cache_and_budget, load_scenario_by_stem,
+    MAX_HYDRATED_DEVICES_CACHE_ENTRIES, SECONDARY_NETWORK_CACHE_MAX_BYTES,
+    configured_hydrated_cache_max_bytes, discover_examples, discover_repo_dirs_with_files,
+    discover_scenarios, load_config_dir_with_budget, load_example_dir,
+    load_repo_subdir_with_cache_and_budget, load_scenario_by_stem,
 };
+use hier_config_runtime::inventory::DeviceInventory;
+use hier_config_runtime::reachability::{StageLookup, StagedOverlay};
+use hier_config_runtime::relationships::RelationshipsResponse;
+use hier_config_runtime::sandbox::resolve_allowed_directory;
+
+use crate::auth::AuthConfig;
 use crate::diagnostics::{
     CacheCounts, CacheLimits, DiagnosticsSink, MemoryDiagnosticsResponse, TrimCachesResponse,
     bytes_to_mib, read_process_rss_bytes,
 };
-use crate::error::ServerError;
-use crate::inventory::DeviceInventory;
-use crate::relationships::RelationshipsResponse;
-use crate::sandbox::resolve_allowed_directory;
 use crate::service::{DeviceModelResponse, FleetHealthResponse};
 
 /// Hard LRU upper bound for cached [`VisualGraph`] projections.
@@ -51,99 +56,6 @@ pub const MAX_ASSERTIONS_CACHE_ENTRIES: usize = 8;
 /// Hard LRU upper bound for cached [`FleetHealthResponse`] payloads.
 pub const MAX_FLEET_HEALTH_CACHE_ENTRIES: usize = 8;
 const CATALOG_CACHE_TTL: Duration = Duration::from_secs(300);
-
-/// Zero-dependency, `#![forbid(unsafe_code)]` bounded LRU cache backed by two `BTreeMap`s
-/// (`O(log N)` lookup, touch, and eviction).
-#[derive(Debug)]
-pub(crate) struct BoundedLru<K, V> {
-    max_entries: usize,
-    next_tick: u64,
-    entries: BTreeMap<K, (u64, V)>,
-    order: BTreeMap<u64, K>,
-}
-
-impl<K: Ord + Clone, V> BoundedLru<K, V> {
-    pub(crate) const fn new(max_entries: usize) -> Self {
-        Self {
-            max_entries,
-            next_tick: 0,
-            entries: BTreeMap::new(),
-            order: BTreeMap::new(),
-        }
-    }
-
-    pub(crate) fn len(&self) -> usize {
-        self.entries.len()
-    }
-
-    const fn alloc_tick(&mut self) -> u64 {
-        self.next_tick = self.next_tick.wrapping_add(1);
-        self.next_tick
-    }
-
-    /// Looks up `key`, promoting it to most-recently-used on hit.
-    pub(crate) fn get(&mut self, key: &K) -> Option<&V> {
-        let new_tick = self.alloc_tick();
-        if let Some((old_tick, _)) = self.entries.get_mut(key) {
-            let prev = *old_tick;
-            *old_tick = new_tick;
-            self.order.remove(&prev);
-            self.order.insert(new_tick, key.clone());
-            self.entries.get(key).map(|(_, v)| v)
-        } else {
-            None
-        }
-    }
-
-    /// Inserts or updates `key`, evicting the least-recently-used entry when at capacity.
-    pub(crate) fn insert(&mut self, key: K, value: V) {
-        if self.max_entries == 0 {
-            return;
-        }
-        let new_tick = self.alloc_tick();
-        if let Some((old_tick, old_val)) = self.entries.get_mut(&key) {
-            let prev = *old_tick;
-            *old_tick = new_tick;
-            *old_val = value;
-            self.order.remove(&prev);
-            self.order.insert(new_tick, key);
-            return;
-        }
-        while self.entries.len() >= self.max_entries {
-            let Some((_, oldest_key)) = self.order.pop_first() else {
-                break;
-            };
-            self.entries.remove(&oldest_key);
-        }
-        self.order.insert(new_tick, key.clone());
-        self.entries.insert(key, (new_tick, value));
-    }
-
-    /// Retains only entries matching `pred`, keeping the LRU order index synchronized.
-    pub(crate) fn retain(&mut self, mut pred: impl FnMut(&K, &V) -> bool) {
-        let order = &mut self.order;
-        self.entries.retain(|k, (tick, v)| {
-            let keep = pred(k, v);
-            if !keep {
-                order.remove(tick);
-            }
-            keep
-        });
-    }
-
-    /// Iterates over all currently cached values without changing LRU recency.
-    pub(crate) fn values(&self) -> impl Iterator<Item = &V> {
-        self.entries.values().map(|(_, v)| v)
-    }
-
-    /// Drops all entries from the cache and returns the number of removed items.
-    pub(crate) fn clear(&mut self) -> usize {
-        let n = self.entries.len();
-        self.entries.clear();
-        self.order.clear();
-        n
-    }
-}
 
 /// Cached `(NetworkSnapshot, SynthesizedTopology, base_nodes)` tuple for a scoped projection
 /// (e.g. expanded cohort, regex filter, or `CoI`) so `Group By` / lens / mgmt switches
@@ -336,7 +248,7 @@ impl SnapshotRegistry {
             allowed_roots,
             inventory: None,
             index_cache_dir: None,
-            hydrated_cache_max_bytes: crate::datasets::configured_hydrated_cache_max_bytes(),
+            hydrated_cache_max_bytes: configured_hydrated_cache_max_bytes(),
             stage_ttl: DEFAULT_STAGE_TTL,
             revision: AtomicU64::new(1),
             stage_seq: AtomicU64::new(1),
@@ -1149,7 +1061,7 @@ pub struct AppState {
     /// Background streaming full-fleet scan job manager (`fleet-health`, `assertions`).
     pub scans: Arc<crate::streaming::StreamingScanManager>,
     /// Per-source and global attached JSON assertion suite catalog (`--config`).
-    pub assertion_suites: Arc<crate::config::AssertionSuiteCatalog>,
+    pub assertion_suites: Arc<AssertionSuiteCatalog>,
     /// Credential redaction, scanning, and optional key-gated AEAD encryption service.
     pub credentials: Arc<hier_config_credentials::CredentialService>,
 }
@@ -1164,7 +1076,7 @@ impl AppState {
             max_body_bytes: 4 * 1024 * 1024,
             diagnostics: Arc::new(DiagnosticsSink::disabled()),
             scans: Arc::new(crate::streaming::StreamingScanManager::new()),
-            assertion_suites: Arc::new(crate::config::AssertionSuiteCatalog::new()),
+            assertion_suites: Arc::new(AssertionSuiteCatalog::new()),
             credentials: Arc::new(hier_config_credentials::CredentialService::new_plain()),
         }
     }
@@ -1180,12 +1092,9 @@ impl AppState {
         self
     }
 
-    /// Attaches a configured [`crate::config::AssertionSuiteCatalog`] to this [`AppState`].
+    /// Attaches a configured [`AssertionSuiteCatalog`] to this [`AppState`].
     #[must_use]
-    pub fn with_assertion_suites(
-        mut self,
-        assertion_suites: Arc<crate::config::AssertionSuiteCatalog>,
-    ) -> Self {
+    pub fn with_assertion_suites(mut self, assertion_suites: Arc<AssertionSuiteCatalog>) -> Self {
         self.assertion_suites = assertion_suites;
         self
     }
@@ -1202,5 +1111,19 @@ impl AppState {
             Arc::clone(&self.registry),
             Arc::clone(&self.diagnostics),
         )
+    }
+}
+
+impl StageLookup for SnapshotRegistry {
+    fn get_stage_overlay(
+        &self,
+        snapshot_id: &str,
+        stage_id: &str,
+    ) -> Result<StagedOverlay, ServerError> {
+        let session = self.get_stage(snapshot_id, stage_id)?;
+        Ok(StagedOverlay {
+            staged: session.staged,
+            scope_nodes: session.scope_nodes,
+        })
     }
 }

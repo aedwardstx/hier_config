@@ -13,10 +13,10 @@ use std::fs;
 use std::sync::Arc;
 use std::time::Instant;
 
-use hier_config_server::{
-    ApplicationService, Principal, QuestionRequest, ReachabilityAnalyzeRequest,
-    ResolveEndpointRequest, SnapshotRegistry, load_config_dir_with_inventory,
+use hier_config_runtime::{
+    Principal, ReachabilityAnalyzeRequest, ResolveEndpointRequest, load_config_dir_with_inventory,
 };
+use hier_config_server::{ApplicationService, QuestionRequest, SnapshotRegistry};
 use hier_config_viz::{GraphOptions, GroupBy, LayoutMode};
 use serde_json::json;
 

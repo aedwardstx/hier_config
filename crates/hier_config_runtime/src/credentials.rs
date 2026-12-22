@@ -27,9 +27,9 @@ use serde::{Deserialize, Serialize};
 #[cfg(feature = "openapi")]
 use utoipa::ToSchema;
 
-use crate::auth::{Capability, Principal};
 use crate::error::ServerError;
 use crate::inventory::parse_inventory_platform;
+use crate::principal::{Capability, Principal};
 
 /// Redaction mode for `POST /api/v1/credentials/redact`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]

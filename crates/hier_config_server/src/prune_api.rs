@@ -6,12 +6,12 @@ use std::sync::Arc;
 use axum::Json;
 use axum::extract::{Extension, Path, State};
 use hier_config_compliance::{PruneCategory, SafePruneOptions, SafePruneReport, run_safe_prune};
+use hier_config_runtime::{Principal, ServerError};
 use serde::{Deserialize, Serialize};
 #[cfg(feature = "openapi")]
 use utoipa::ToSchema;
 
-use crate::auth::Principal;
-use crate::error::ServerError;
+use crate::error::HttpError;
 use crate::registry::AppState;
 use crate::service::ApplicationService;
 
@@ -87,7 +87,7 @@ pub async fn post_safe_prune(
     Extension(principal): Extension<Principal>,
     Path(id): Path<String>,
     body: Option<Json<SafePruneRequest>>,
-) -> Result<Json<SafePruneReport>, ServerError> {
+) -> Result<Json<SafePruneReport>, HttpError> {
     let req = body.map_or_else(SafePruneRequest::default, |Json(r)| r);
     let report = run_safe_prune_for_snapshot(&state.service(), &principal, &id, &req)?;
     Ok(Json(report))
@@ -101,11 +101,12 @@ mod tests {
     use hier_config_compliance::PruneSafetyVerdict;
     use tower::ServiceExt as _;
 
+    use hier_config_runtime::datasets::load_snapshot_dir;
+    use hier_config_runtime::questions::dispatch_question;
+
     use crate::auth::AuthConfig;
-    use crate::datasets::load_snapshot_dir;
     use crate::http::build_router;
     use crate::mcp::{JsonRpcRequest, handle_mcp_request};
-    use crate::questions::dispatch_question;
     use crate::registry::SnapshotRegistry;
 
     fn test_app_state() -> (Arc<AppState>, tempfile::TempDir) {

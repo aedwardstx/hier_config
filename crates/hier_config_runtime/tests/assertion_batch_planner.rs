@@ -4,11 +4,11 @@
 //! `(passed, severity_rank, original_idx)` ordering, and Stage 2 zero-row blame attribution.
 
 use hier_config_questions_core::{AnswerColumn, AnswerColumnType, AnswerTable};
-use hier_config_server::assertions::{
+use hier_config_runtime::assertions::{
     MAX_LAZY_BATCH_DEVICES, diagnose_table_assertion_failure, evaluate_assertions_with_metrics,
     run_assertions_explicit_with_metrics,
 };
-use hier_config_server::datasets::{LoadedDataset, load_snapshot_dir};
+use hier_config_runtime::datasets::{LoadedDataset, load_snapshot_dir};
 use serde_json::json;
 
 fn build_two_router_dataset(id: &str, mismatch_bgp_as: bool) -> (tempfile::TempDir, LoadedDataset) {

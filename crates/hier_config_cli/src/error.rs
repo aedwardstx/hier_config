@@ -131,8 +131,8 @@ impl From<hier_config_questions_core::QuestionError> for CliError {
     }
 }
 
-impl From<hier_config_server::error::ServerError> for CliError {
-    fn from(err: hier_config_server::error::ServerError) -> Self {
+impl From<hier_config_runtime::error::ServerError> for CliError {
+    fn from(err: hier_config_runtime::error::ServerError) -> Self {
         Self::operational(format!("{err}"))
     }
 }

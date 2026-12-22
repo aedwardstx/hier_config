@@ -1,6 +1,6 @@
 //! Top-level HTML5 document shell, header, navigation, drawers, modals, and embedded scripts.
 
-use hier_config_server::{Capability, DatasetCatalogEntry, DatasetKind};
+use hier_config_runtime::{Capability, DatasetCatalogEntry, DatasetKind};
 
 use crate::assets::{STUDIO_CSS, STUDIO_JS};
 use crate::html::{SafeHtml, escape_script_raw, safe_script_json};
