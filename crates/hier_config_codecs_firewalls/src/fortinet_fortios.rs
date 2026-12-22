@@ -1149,8 +1149,8 @@ fn lower_router_static(tree: &Tree, node_id: NodeId, is_v6: bool, ctx: &mut Lowe
 
 fn push_fqdn_unique(group: &mut NetworkObjectGroup, raw: &str) {
     let fqdn = strip_quotes(raw);
-    if !fqdn.is_empty() && !group.fqdns.iter().any(|f| f.eq_ignore_ascii_case(fqdn)) {
-        group.fqdns.push(fqdn.to_string());
+    if !fqdn.is_empty() && !group.fqdns().iter().any(|f| f.eq_ignore_ascii_case(fqdn)) {
+        group.extra_mut().fqdns.push(fqdn.into());
     }
 }
 
@@ -1181,7 +1181,7 @@ fn lower_firewall_address(tree: &Tree, node_id: NodeId, ctx: &mut LowerCtx<'_>) 
             match k {
                 "subnet" => {
                     if let Some(pfx) = parse_fortios_ipv4_val(v) {
-                        group.prefixes.push(pfx);
+                        group.push_prefix(pfx);
                         consumed.mark(child_id);
                     }
                 }
@@ -1196,7 +1196,7 @@ fn lower_firewall_address(tree: &Tree, node_id: NodeId, ctx: &mut LowerCtx<'_>) 
             }
         }
         if let (Some(s), Some(e)) = (start_ip, end_ip) {
-            group.prefixes.extend(ipv4_range_to_prefixes(s, e));
+            group.extend_prefixes(ipv4_range_to_prefixes(s, e));
             mark_all(consumed, &range_ids);
         }
     });
@@ -1206,7 +1206,7 @@ fn lower_firewall_address6(tree: &Tree, node_id: NodeId, ctx: &mut LowerCtx<'_>)
     for_each_net_group_edit(tree, node_id, ctx, |edit_id, group, consumed| {
         mark_set_leaves(tree, edit_id, consumed, |k, v| match k {
             "ip6" => strip_quotes(v).parse::<Ipv6Prefix>().is_ok_and(|pfx| {
-                group.ipv6_prefixes.push(pfx);
+                group.extra_mut().ipv6_prefixes.push(pfx);
                 true
             }),
             "comment" => true,
@@ -1231,12 +1231,12 @@ fn lower_firewall_addrgrp(tree: &Tree, node_id: NodeId, ctx: &mut LowerCtx<'_>) 
     for_each_net_group_edit(tree, node_id, ctx, |edit_id, group, consumed| {
         mark_set_leaves(tree, edit_id, consumed, |k, v| {
             k == "member" && {
-                let members: Vec<String> = split_quoted_tokens(v)
+                let members: Vec<hier_config_ir::SharedStr> = split_quoted_tokens(v)
                     .into_iter()
-                    .map(|m| scope_vdom_name(vdom, &m))
+                    .map(|m| scope_vdom_name(vdom, &m).into())
                     .collect();
                 !members.is_empty() && {
-                    group.nested_groups.extend(members);
+                    group.extra_mut().nested_groups.extend(members);
                     true
                 }
             }
@@ -2305,10 +2305,10 @@ fn emit_interfaces(
 }
 
 fn is_wildcard_fqdn_group(g: &NetworkObjectGroup) -> bool {
-    g.prefixes.is_empty()
-        && g.nested_groups.is_empty()
-        && !g.fqdns.is_empty()
-        && g.fqdns.iter().all(|f| f.starts_with("*."))
+    !g.has_prefixes()
+        && g.nested_groups().is_empty()
+        && !g.fqdns().is_empty()
+        && g.fqdns().iter().all(|f| f.starts_with("*."))
 }
 
 fn emit_firewall_object_groups(
@@ -2319,34 +2319,34 @@ fn emit_firewall_object_groups(
     let addr: Vec<_> = vals()
         .filter(|g| {
             !is_wildcard_fqdn_group(g)
-                && (!g.prefixes.is_empty()
-                    || !g.fqdns.is_empty()
-                    || (g.ipv6_prefixes.is_empty() && g.nested_groups.is_empty()))
+                && (g.has_prefixes()
+                    || !g.fqdns().is_empty()
+                    || (g.ipv6_prefixes().is_empty() && g.nested_groups().is_empty()))
         })
         .collect();
     if !addr.is_empty() {
         let s = e.sec("config firewall address")?;
         for g in addr {
             let ed = e.ed(s, &g.name)?;
-            if !g.prefixes.is_empty() {
+            if g.has_prefixes() {
                 e.ln(ed, "set type ipmask")?;
-                for &pfx in &g.prefixes {
+                for pfx in g.prefixes() {
                     e.v4(ed, "subnet", pfx)?;
                 }
-            } else if !g.fqdns.is_empty() {
+            } else if !g.fqdns().is_empty() {
                 e.ln(ed, "set type fqdn")?;
-                for fqdn in &g.fqdns {
+                for fqdn in g.fqdns() {
                     e.setq(ed, "fqdn", fqdn)?;
                 }
             }
         }
     }
-    let addr6: Vec<_> = vals().filter(|g| !g.ipv6_prefixes.is_empty()).collect();
+    let addr6: Vec<_> = vals().filter(|g| !g.ipv6_prefixes().is_empty()).collect();
     if !addr6.is_empty() {
         let s = e.sec("config firewall address6")?;
         for g in addr6 {
             let ed = e.ed(s, &g.name)?;
-            for &pfx in &g.ipv6_prefixes {
+            for &pfx in g.ipv6_prefixes() {
                 e.set(ed, "ip6", pfx)?;
             }
         }
@@ -2356,17 +2356,23 @@ fn emit_firewall_object_groups(
         let s = e.sec("config firewall wildcard-fqdn custom")?;
         for g in wfqdn {
             let ed = e.ed(s, &g.name)?;
-            for fqdn in &g.fqdns {
+            for fqdn in g.fqdns() {
                 e.setq(ed, "wildcard-fqdn", fqdn)?;
             }
         }
     }
-    let nested: Vec<_> = vals().filter(|g| !g.nested_groups.is_empty()).collect();
+    let nested: Vec<_> = vals().filter(|g| !g.nested_groups().is_empty()).collect();
     if !nested.is_empty() {
         let s = e.sec("config firewall addrgrp")?;
         for g in nested {
             let ed = e.ed(s, &g.name)?;
-            e.qlist(ed, "member", g.nested_groups.iter().map(String::as_str))?;
+            e.qlist(
+                ed,
+                "member",
+                g.nested_groups()
+                    .iter()
+                    .map(hier_config_ir::SharedStr::as_str),
+            )?;
         }
     }
     Ok(())

@@ -147,7 +147,7 @@ pub(crate) fn model_with_interfaces(
         cfg.switching_mut().vlans.insert(vid, NeutralVlan::new(vid));
     }
     for iface in interfaces {
-        cfg.interfaces.insert(iface.name.clone(), iface);
+        cfg.interfaces.insert(iface.name.to_string(), iface);
     }
     cfg
 }

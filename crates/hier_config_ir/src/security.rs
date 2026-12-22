@@ -133,19 +133,8 @@ impl SecurityConfig {
                 line.dscps.shrink_to_fit();
             }
         });
-        self.network_object_groups.shrink_unshared(|g| {
-            g.name.shrink_to_fit();
-            g.prefixes.shrink_to_fit();
-            g.ipv6_prefixes.shrink_to_fit();
-            g.fqdns.shrink_to_fit();
-            for s in &mut g.fqdns {
-                s.shrink_to_fit();
-            }
-            g.nested_groups.shrink_to_fit();
-            for s in &mut g.nested_groups {
-                s.shrink_to_fit();
-            }
-        });
+        self.network_object_groups
+            .shrink_unshared(NetworkObjectGroup::shrink_to_fit);
         self.service_object_groups.shrink_unshared(|g| {
             g.entries.shrink_to_fit();
             for entry in &mut g.entries {
@@ -161,13 +150,7 @@ impl SecurityConfig {
         self.zone_policies.shrink_to_fit();
         for rule_arc in &mut self.zone_policies {
             if let Some(rule) = Arc::get_mut(rule_arc) {
-                rule.name.shrink_to_fit();
-                rule.src_prefixes.shrink_to_fit();
-                rule.dst_prefixes.shrink_to_fit();
-                rule.ip_protocols.shrink_to_fit();
-                rule.dst_ports.shrink_to_fit();
-                rule.match_ipv4_acls.shrink_to_fit();
-                rule.match_ipv6_acls.shrink_to_fit();
+                rule.shrink_to_fit();
             }
         }
     }

@@ -65,7 +65,7 @@ define_table_question! {
                     if binds_v4 || binds_v6 {
                         let vrf = iface.vrf().unwrap_or(DEFAULT_VRF).to_string();
                         let slot = vrf_bindings.entry(vrf).or_default();
-                        slot.0.push(iface.name.clone());
+                        slot.0.push(iface.name.to_string());
                         if binds_v4 {
                             slot.1.insert("ipv4");
                         }

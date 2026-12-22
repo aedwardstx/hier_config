@@ -1599,7 +1599,10 @@ fn estimate_structure_tcam_lines(neutral: &NeutralConfig, id: &StructureId) -> u
             .as_deref()
             .and_then(|s| s.network_object_groups.get(&id.name))
             .map_or(1, |g| {
-                g.prefixes.len() + g.ipv6_prefixes.len() + g.fqdns.len() + g.nested_groups.len()
+                g.prefix_count()
+                    + g.ipv6_prefixes().len()
+                    + g.fqdns().len()
+                    + g.nested_groups().len()
             }),
         StructureKind::ServiceObjectGroup => neutral
             .security

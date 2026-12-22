@@ -190,7 +190,7 @@ impl SrosParseState {
             return;
         }
         if let Some(mut iface) = self.neutral.interfaces.remove(raw_name) {
-            iface.name.clone_from(&new_key);
+            iface.name = new_key.as_str().into();
             self.neutral.interfaces.insert(new_key.clone(), iface);
         }
         rekey_map(&mut self.pending_ipv4_addr, raw_name, &new_key);
@@ -571,7 +571,7 @@ fn handle_sros_interface_line(state: &mut SrosParseState, ifname: &str, toks: &[
                     pfx6,
                 );
             } else if let Ok(ip4) = addr_tok.parse::<Ipv4Addr>() {
-                let key = state.ensure_interface(ifname, vrf_opt).name.clone();
+                let key = state.ensure_interface(ifname, vrf_opt).name.to_string();
                 if let Some(plen) = tok_after(toks, "prefix-length").and_then(|s| s.parse().ok()) {
                     state.pending_ipv4_plen.insert(key.clone(), plen);
                 }
@@ -581,7 +581,7 @@ fn handle_sros_interface_line(state: &mut SrosParseState, ifname: &str, toks: &[
         }
         "prefix-length" if toks.len() >= 2 => {
             if let Ok(plen) = toks[1].parse::<u8>() {
-                let key = state.ensure_interface(ifname, vrf_opt).name.clone();
+                let key = state.ensure_interface(ifname, vrf_opt).name.to_string();
                 state.pending_ipv4_plen.insert(key.clone(), plen);
                 state.try_commit_split_ipv4(&key);
             }
@@ -599,7 +599,7 @@ fn handle_sros_interface_line(state: &mut SrosParseState, ifname: &str, toks: &[
         }
         "sap" | "port" if toks.len() >= 2 => {
             let (port, vlan) = parse_sap_port_and_vlan(toks[1]);
-            let key = state.ensure_interface(ifname, vrf_opt).name.clone();
+            let key = state.ensure_interface(ifname, vrf_opt).name.to_string();
             if let Some(vid) = vlan {
                 state.ensure_vlan(vid);
                 if let Some(iface) = state.neutral.interfaces.get_mut(&key) {
@@ -617,7 +617,7 @@ fn handle_sros_interface_line(state: &mut SrosParseState, ifname: &str, toks: &[
             }
         }
         "vpls" if toks.len() >= 2 => {
-            let key = state.ensure_interface(ifname, vrf_opt).name.clone();
+            let key = state.ensure_interface(ifname, vrf_opt).name.to_string();
             state.routed_vpls_bindings.push((key, unquote(toks[1])));
         }
         "admin-state" if toks.len() >= 2 => {
@@ -753,13 +753,16 @@ fn handle_sros_isis_line(
                 .isis_processes
                 .get(isis_idx)
                 .map(|p| p.tag.clone());
-            if let Some(iface) = state.neutral.interfaces.get_mut(&key) {
+            if let Some(iface) = state.neutral.interfaces.get_mut(key.as_str()) {
                 iface
                     .protocols_mut()
                     .isis
                     .get_or_insert_with(|| IsisInterfaceConfig::new(tag));
             }
-            state.push_if(opens_block, SrosBlock::IsisInterface(isis_idx, key));
+            state.push_if(
+                opens_block,
+                SrosBlock::IsisInterface(isis_idx, key.to_string()),
+            );
         }
         _ => state.push_generic_if(opens_block),
     }
@@ -1168,7 +1171,7 @@ fn handle_sros_ospf_area_line(
             let key = state
                 .ensure_interface(&unquote(toks[1]), vrf_opt)
                 .name
-                .clone();
+                .to_string();
             if let Some(proc) = state.ospf_mut(ospf_idx) {
                 proc.interface_areas.insert(key.clone(), area_id);
             }
@@ -1251,7 +1254,7 @@ fn handle_sros_router_or_vprn_interface(
     let key = state
         .ensure_interface(&unquote(toks[1]), vrf_opt)
         .name
-        .clone();
+        .to_string();
     if opens_block {
         state.stack.push(SrosBlock::Interface(key));
     } else if toks.len() >= 3 && toks[2] != "create" {

@@ -74,12 +74,12 @@ impl ZonePoliciesQuestion {
                 let dst_zones: Vec<AnswerValue> =
                     rule.dst_zones.iter().map(AnswerValue::from).collect();
                 let src_prefixes: Vec<AnswerValue> = rule
-                    .src_prefixes
+                    .src_prefixes()
                     .iter()
                     .map(|p| AnswerValue::from(p.to_string()))
                     .collect();
                 let dst_prefixes: Vec<AnswerValue> = rule
-                    .dst_prefixes
+                    .dst_prefixes()
                     .iter()
                     .map(|p| AnswerValue::from(p.to_string()))
                     .collect();
@@ -88,7 +88,7 @@ impl ZonePoliciesQuestion {
 
                 rows.push(answer_row! {
                     "node" => node_name.clone(), "rule_index" => idx,
-                    "rule_name" => rule.name.clone(),
+                    "rule_name" => rule.name.as_str(),
                     "src_zones" => AnswerValue::List(src_zones),
                     "dst_zones" => AnswerValue::List(dst_zones),
                     "src_prefixes" => AnswerValue::List(src_prefixes),

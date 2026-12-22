@@ -962,7 +962,7 @@ pub fn find_connected_iface_in_vrf(
                 .any(|p| prefix_contains(IpPrefix::V6(p.canonical()), IpAddr::V6(v6))),
         };
         if owns {
-            return Some(iface.name.clone());
+            return Some(iface.name.to_string());
         }
     }
     None

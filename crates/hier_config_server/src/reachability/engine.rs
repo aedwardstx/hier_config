@@ -429,7 +429,7 @@ fn build_what_if_dataplane(
                 }
             } else {
                 for iface in d.neutral.interfaces.values_mut() {
-                    if failed_edge_set.contains(&(dev_name.clone(), iface.name.clone())) {
+                    if failed_edge_set.contains(&(dev_name.clone(), iface.name.to_string())) {
                         iface.enabled = Some(false);
                     }
                 }
@@ -533,7 +533,7 @@ fn inject_wan_default_routes(dev: &mut hier_config_ir::DeviceConfig) {
             .push(StaticRoute::new(
                 p4,
                 StaticRouteNextHop::Interface {
-                    interface: if_name.clone(),
+                    interface: if_name.to_string(),
                 },
             ));
     }
@@ -543,7 +543,9 @@ fn inject_wan_default_routes(dev: &mut hier_config_ir::DeviceConfig) {
             .static_routes
             .push(StaticRoute::new(
                 p6,
-                StaticRouteNextHop::Interface { interface: if_name },
+                StaticRouteNextHop::Interface {
+                    interface: if_name.to_string(),
+                },
             ));
     }
 }

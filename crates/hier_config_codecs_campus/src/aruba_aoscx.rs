@@ -1286,17 +1286,19 @@ fn emit_aoscx_interfaces(
             format!("apply access-list ip {a} out")
         })?;
         for ospf in &model.routing.ospf_processes {
-            e.opt_fmt(node, ospf.interface_areas.get(&iface.name), |area| {
-                format!("ip ospf {} area {area}", ospf.process_id)
-            })?;
+            e.opt_fmt(
+                node,
+                ospf.interface_areas.get(iface.name.as_str()),
+                |area| format!("ip ospf {} area {area}", ospf.process_id),
+            )?;
             e.opt(
                 node,
-                ospf.interface_costs.get(&iface.name).copied(),
+                ospf.interface_costs.get(iface.name.as_str()).copied(),
                 "ip ospf cost",
             )?;
             e.flag(
                 node,
-                ospf.passive_interfaces.contains(&iface.name),
+                ospf.passive_interfaces.contains(iface.name.as_str()),
                 "ip ospf passive",
             )?;
         }
@@ -1366,7 +1368,7 @@ fn emit_aoscx_interface_mcast_and_ag(
     let mut e = ios_family::Emitter::new(tree, false);
     if let Some(mc_if) = model
         .multicast()
-        .and_then(|mc| mc.interfaces.get(&iface.name))
+        .and_then(|mc| mc.interfaces.get(iface.name.as_str()))
     {
         e.flags(
             node,
@@ -1413,7 +1415,9 @@ fn emit_aoscx_interface_services(
         e.opt_str(node, svc.loop_protect_vlans.as_deref(), "loop-protect vlan")?;
         e.opt_str(node, svc.qos_trust.as_deref(), "qos trust")?;
     }
-    if let Some(kv) = vendor_ext.and_then(|ve| ve.data().interface_extra_kv.get(&iface.name)) {
+    if let Some(kv) =
+        vendor_ext.and_then(|ve| ve.data().interface_extra_kv.get(iface.name.as_str()))
+    {
         for (k, v) in kv {
             e.line(node, &format!("{k} {v}"))?;
         }

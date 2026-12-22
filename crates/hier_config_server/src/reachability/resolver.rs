@@ -385,7 +385,7 @@ fn resolve_link_local(
                         .iter()
                         .any(|p| is_ipv6_link_local(p.addr())))
             {
-                matches.push((dev_name.clone(), iface.name.clone(), vrf, ll_ip));
+                matches.push((dev_name.clone(), iface.name.to_string(), vrf, ll_ip));
             }
         }
     }
@@ -551,12 +551,12 @@ fn resolve_concrete_ip(
             exact_vrf_hits
                 .entry(vrf.clone())
                 .or_default()
-                .push((dev_name.clone(), iface.name.clone()));
+                .push((dev_name.clone(), iface.name.to_string()));
             let zone = iface_zone(snap, dev_name, &iface.name);
             resp.resolved.push(anchor_for_ip(
                 dev_name.clone(),
                 Some(vrf.clone()),
-                Some(iface.name.clone()),
+                Some(iface.name.to_string()),
                 ip,
                 zone,
                 "ip_owner",
@@ -619,7 +619,7 @@ fn resolve_concrete_ip(
                                 p.prefix_len(),
                                 (
                                     dev_name.clone(),
-                                    iface.name.clone(),
+                                    iface.name.to_string(),
                                     vrf.clone(),
                                     IpPrefix::V4(*p),
                                 ),
@@ -636,7 +636,7 @@ fn resolve_concrete_ip(
                                 p.prefix_len(),
                                 (
                                     dev_name.clone(),
-                                    iface.name.clone(),
+                                    iface.name.to_string(),
                                     vrf.clone(),
                                     IpPrefix::V6(*p),
                                 ),
@@ -795,7 +795,7 @@ fn resolve_cidr_prefix(
                 resp.resolved.push(ResolvedEndpointAnchor {
                     node: dev_name.clone(),
                     vrf: Some(vrf),
-                    interface: Some(iface.name.clone()),
+                    interface: Some(iface.name.to_string()),
                     ipv4: v4,
                     ipv6: v6,
                     zone,

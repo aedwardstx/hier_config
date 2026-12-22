@@ -297,6 +297,34 @@ pub struct InterfaceServicesConfig {
 }
 
 impl InterfaceServicesConfig {
+    /// Returns `true` when no interface service fields are configured.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.dhcp_helpers.is_empty()
+            && self.voice_vlan.is_none()
+            && self.voice_forwarding_class.is_none()
+            && !self.deactivated
+            && self.poe_enabled.is_none()
+            && self.speed.is_none()
+            && self.ip_redirects.is_none()
+            && self.ipv6_redirects.is_none()
+            && self.sflow_enabled.is_none()
+            && !self.loop_protect
+            && self.loop_protect_vlans.is_none()
+            && self.qos_trust.is_none()
+            && !self.ipv6_enabled
+            && self.ipv6_dhcp_mode.is_none()
+            && self.switchport_description.is_none()
+            && self.udld_mode.is_none()
+            && self.cdp_enabled.is_none()
+            && self.flow_monitors.is_empty()
+            && self.service_policy_in.is_none()
+            && self.service_policy_out.is_none()
+            && self.lacp_fallback_mode.is_none()
+            && self.lacp_fallback_timeout.is_none()
+            && self.storm_control.is_empty()
+    }
+
     /// Shrinks internal collection and string capacities to fit.
     pub fn shrink_to_fit(&mut self) {
         self.dhcp_helpers.shrink_to_fit();
@@ -1089,7 +1117,7 @@ impl NeutralConfig {
     /// Inserts or replaces an interface definition keyed by `iface.name` (fluent builder).
     #[must_use]
     pub fn with_interface(mut self, iface: InterfaceConfig) -> Self {
-        self.interfaces.insert(iface.name.clone(), iface);
+        self.interfaces.insert(iface.name.to_string(), iface);
         self
     }
 
@@ -1839,11 +1867,11 @@ impl NeutralConfig {
                 wl.push_many(StructureKind::ServiceObjectGroup, rule.applications.iter());
                 wl.push_many(
                     StructureKind::Ipv4Acl,
-                    rule.match_ipv4_acls.iter().map(String::as_str),
+                    rule.match_ipv4_acls().iter().map(String::as_str),
                 );
                 wl.push_many(
                     StructureKind::Ipv6Acl,
-                    rule.match_ipv6_acls.iter().map(String::as_str),
+                    rule.match_ipv6_acls().iter().map(String::as_str),
                 );
             }
         }
@@ -1884,7 +1912,7 @@ impl NeutralConfig {
                 {
                     wl.push_many(
                         StructureKind::NetworkObjectGroup,
-                        group.nested_groups.iter().map(String::as_str),
+                        group.nested_groups().iter().map(crate::SharedStr::as_str),
                     );
                 }
             }

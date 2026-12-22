@@ -182,8 +182,10 @@ fn lower_vrp_security_rule(
     let all_consumed = lower_leaf_children(tree, rule_id, consumed, |t| {
         apply_vrp_security_rule_leaf(t, &mut rule)
     });
-    rule.ip_protocols.sort();
-    rule.dst_ports.sort();
+    if let Some(ex) = &mut rule.extras {
+        ex.ip_protocols.sort();
+        ex.dst_ports.sort();
+    }
     model.security_mut().zone_policies.push(Arc::new(rule));
     all_consumed
 }
@@ -206,10 +208,20 @@ fn apply_vrp_security_rule_leaf(text: &str, rule: &mut ZonePolicyRule) -> bool {
         return true;
     }
     if let Some(rest) = text.strip_prefix("source-address ") {
-        return apply_vrp_policy_address(rest, &mut rule.src_prefixes, &mut rule.src_object_groups);
+        let mut tmp = Vec::new();
+        let ok = apply_vrp_policy_address(rest, &mut tmp, &mut rule.src_object_groups);
+        if !tmp.is_empty() {
+            rule.extras_mut().src_prefixes.extend(tmp);
+        }
+        return ok;
     }
     if let Some(rest) = text.strip_prefix("destination-address ") {
-        return apply_vrp_policy_address(rest, &mut rule.dst_prefixes, &mut rule.dst_object_groups);
+        let mut tmp = Vec::new();
+        let ok = apply_vrp_policy_address(rest, &mut tmp, &mut rule.dst_object_groups);
+        if !tmp.is_empty() {
+            rule.extras_mut().dst_prefixes.extend(tmp);
+        }
+        return ok;
     }
     if let Some(svc) = text.strip_prefix("service ").map(str::trim)
         && !svc.is_empty()
@@ -299,13 +311,14 @@ fn apply_vrp_well_known_service(svc: &str, rule: &mut ZonePolicyRule) {
         "icmp" => (IpProtocol::Icmp, None),
         _ => return,
     };
-    if !rule.ip_protocols.contains(&proto) {
-        rule.ip_protocols.push(proto);
+    let ex = rule.extras_mut();
+    if !ex.ip_protocols.contains(&proto) {
+        ex.ip_protocols.push(proto);
     }
     if let Some(p) = port {
         let pr = PortRange::single(p);
-        if !rule.dst_ports.contains(&pr) {
-            rule.dst_ports.push(pr);
+        if !ex.dst_ports.contains(&pr) {
+            ex.dst_ports.push(pr);
         }
     }
 }
@@ -656,12 +669,12 @@ fn emit_vrp_security_policy(tree: &mut Tree, model: &NeutralConfig) -> Result<()
         for (kw, prefixes, groups) in [
             (
                 "source-address",
-                &rule.src_prefixes,
+                rule.src_prefixes(),
                 &rule.src_object_groups,
             ),
             (
                 "destination-address",
-                &rule.dst_prefixes,
+                rule.dst_prefixes(),
                 &rule.dst_object_groups,
             ),
         ] {

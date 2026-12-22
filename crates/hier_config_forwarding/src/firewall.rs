@@ -1063,7 +1063,7 @@ fn finalize_zone_decision<'a>(
     if let Some(rule) = find_rule() {
         let mut effective_action = rule.action;
         if effective_action == AclAction::Permit
-            && let (Some(profile_name), Some(l7_ctx)) = (&rule.webfilter_profile, l7)
+            && let (Some(profile_name), Some(l7_ctx)) = (rule.webfilter_profile(), l7)
             && let Some(profile) = config
                 .security
                 .as_deref()
@@ -1086,7 +1086,7 @@ fn finalize_zone_decision<'a>(
             src_zone: src_zone.to_string(),
             dst_zone: dst_zone.to_string(),
             action: effective_action,
-            rule_name: Some(rule.name.clone()),
+            rule_name: Some(rule.name.to_string()),
             matched_session: false,
             stateful: rule.stateful,
         };
@@ -1134,7 +1134,7 @@ fn eval_zone_rules_with_l7_mode(
             if zone_rule_matches_flow_with_meta(rule, flow, meta, config, resolutions) {
                 let mut effective_action = rule.action;
                 if effective_action == AclAction::Permit
-                    && let (Some(profile_name), Some(l7_ctx)) = (&rule.webfilter_profile, l7)
+                    && let (Some(profile_name), Some(l7_ctx)) = (rule.webfilter_profile(), l7)
                     && let Some(profile) = config
                         .security
                         .as_deref()
@@ -1158,7 +1158,7 @@ fn eval_zone_rules_with_l7_mode(
                         src_zone: src_zone.to_string(),
                         dst_zone: dst_zone.to_string(),
                         action: effective_action,
-                        rule_name: Some(rule.name.clone()),
+                        rule_name: Some(rule.name.to_string()),
                         matched_session: false,
                         stateful: rule.stateful,
                     },
@@ -1173,7 +1173,7 @@ fn eval_zone_rules_with_l7_mode(
         }
         let assumed_permit = mode == L7AssumptionMode::Optimistic;
         let cond_step = TraceHopStep::ConditionalL7Match {
-            rule_name: rule.name.clone(),
+            rule_name: rule.name.to_string(),
             predicates: preds,
             assumed_permit,
         };
@@ -1190,7 +1190,7 @@ fn eval_zone_rules_with_l7_mode(
                         src_zone: src_zone.to_string(),
                         dst_zone: dst_zone.to_string(),
                         action: AclAction::Permit,
-                        rule_name: Some(rule.name.clone()),
+                        rule_name: Some(rule.name.to_string()),
                         matched_session: false,
                         stateful: rule.stateful,
                     },
@@ -1203,7 +1203,7 @@ fn eval_zone_rules_with_l7_mode(
                         src_zone: src_zone.to_string(),
                         dst_zone: dst_zone.to_string(),
                         action: AclAction::Deny,
-                        rule_name: Some(rule.name.clone()),
+                        rule_name: Some(rule.name.to_string()),
                         matched_session: false,
                         stateful: rule.stateful,
                     },
@@ -1455,7 +1455,7 @@ fn eval_zone_rules_with_l7_mode_indexed(
             if zone_rule_matches_flow_with_meta(rule, flow, meta, config, resolutions) {
                 let mut effective_action = rule.action;
                 if effective_action == AclAction::Permit
-                    && let (Some(profile_name), Some(l7_ctx)) = (&rule.webfilter_profile, l7)
+                    && let (Some(profile_name), Some(l7_ctx)) = (rule.webfilter_profile(), l7)
                     && let Some(profile) = config
                         .security
                         .as_deref()
@@ -1479,7 +1479,7 @@ fn eval_zone_rules_with_l7_mode_indexed(
                         src_zone: src_zone.to_string(),
                         dst_zone: dst_zone.to_string(),
                         action: effective_action,
-                        rule_name: Some(rule.name.clone()),
+                        rule_name: Some(rule.name.to_string()),
                         matched_session: false,
                         stateful: rule.stateful,
                     },
@@ -1494,7 +1494,7 @@ fn eval_zone_rules_with_l7_mode_indexed(
         }
         let assumed_permit = mode == L7AssumptionMode::Optimistic;
         let cond_step = TraceHopStep::ConditionalL7Match {
-            rule_name: rule.name.clone(),
+            rule_name: rule.name.to_string(),
             predicates: preds,
             assumed_permit,
         };
@@ -1511,7 +1511,7 @@ fn eval_zone_rules_with_l7_mode_indexed(
                         src_zone: src_zone.to_string(),
                         dst_zone: dst_zone.to_string(),
                         action: AclAction::Permit,
-                        rule_name: Some(rule.name.clone()),
+                        rule_name: Some(rule.name.to_string()),
                         matched_session: false,
                         stateful: rule.stateful,
                     },
@@ -1524,7 +1524,7 @@ fn eval_zone_rules_with_l7_mode_indexed(
                         src_zone: src_zone.to_string(),
                         dst_zone: dst_zone.to_string(),
                         action: AclAction::Deny,
-                        rule_name: Some(rule.name.clone()),
+                        rule_name: Some(rule.name.to_string()),
                         matched_session: false,
                         stateful: rule.stateful,
                     },
@@ -1626,10 +1626,10 @@ fn zone_rule_static_l3_l4_matches(
                 .as_deref()
                 .and_then(|s| s.network_object_groups.get(g))
                 .is_some_and(|grp| {
-                    grp.prefixes.is_empty()
-                        && !grp.fqdns.is_empty()
+                    !grp.has_prefixes()
+                        && !grp.fqdns().is_empty()
                         && grp
-                            .fqdns
+                            .fqdns()
                             .iter()
                             .all(|fq| resolutions.and_then(|r| r.resolve_fqdn(fq)).is_none())
                 })
@@ -1640,12 +1640,12 @@ fn zone_rule_static_l3_l4_matches(
         zone_addr_matches_flow(prefixes, ogs, negate, ip, config, resolutions)
     };
     if !addr_ok(
-        &rule.src_prefixes,
+        rule.src_prefixes(),
         &rule.src_object_groups,
         rule.negate_src_addresses,
         flow.src_ip,
     ) || !addr_ok(
-        &rule.dst_prefixes,
+        rule.dst_prefixes(),
         &rule.dst_object_groups,
         rule.negate_dst_addresses,
         flow.dst_ip,
@@ -1777,28 +1777,28 @@ fn is_simd_ipv4_zone_rule(rule: &ZonePolicyRule, flow_is_tcp_or_udp: bool) -> bo
     !rule.negate_src_addresses
         && !rule.negate_dst_addresses
         && !rule.negate_services
-        && rule.match_ipv4_acls.is_empty()
-        && rule.match_ipv6_acls.is_empty()
+        && rule.match_ipv4_acls().is_empty()
+        && rule.match_ipv6_acls().is_empty()
         && rule.applications.is_empty()
         && rule.src_object_groups.is_empty()
         && rule.dst_object_groups.is_empty()
-        && rule.internet_services.is_empty()
-        && rule.src_prefixes.len() <= 1
+        && rule.internet_services().is_empty()
+        && rule.src_prefixes().len() <= 1
         && rule
-            .src_prefixes
+            .src_prefixes()
             .first()
             .is_none_or(|p| matches!(p, IpPrefix::V4(_)))
-        && rule.dst_prefixes.len() <= 1
+        && rule.dst_prefixes().len() <= 1
         && rule
-            .dst_prefixes
+            .dst_prefixes()
             .first()
             .is_none_or(|p| matches!(p, IpPrefix::V4(_)))
-        && rule.ip_protocols.len() <= 1
+        && rule.ip_protocols().len() <= 1
         && rule
-            .ip_protocols
+            .ip_protocols()
             .first()
             .is_none_or(|p| p.to_number() != Some(0))
-        && (rule.dst_ports.is_empty() || (rule.dst_ports.len() == 1 && flow_is_tcp_or_udp))
+        && (rule.dst_ports().is_empty() || (rule.dst_ports().len() == 1 && flow_is_tcp_or_udp))
 }
 
 fn match_zone_batch_simd(
@@ -1818,18 +1818,18 @@ fn match_zone_batch_simd(
     let mut dst_port_hi = [u16::MAX; 8];
 
     for (i, rule) in batch.iter().enumerate() {
-        if let Some(IpPrefix::V4(p)) = rule.src_prefixes.first() {
+        if let Some(IpPrefix::V4(p)) = rule.src_prefixes().first() {
             src_nets[i] = p.network().to_bits();
             src_masks[i] = p.mask_bits();
         }
-        if let Some(IpPrefix::V4(p)) = rule.dst_prefixes.first() {
+        if let Some(IpPrefix::V4(p)) = rule.dst_prefixes().first() {
             dst_nets[i] = p.network().to_bits();
             dst_masks[i] = p.mask_bits();
         }
-        if let Some(proto) = rule.ip_protocols.first() {
+        if let Some(proto) = rule.ip_protocols().first() {
             protos[i] = proto.to_number().unwrap_or(0);
         }
-        if let Some(r) = rule.dst_ports.first() {
+        if let Some(r) = rule.dst_ports().first() {
             dst_port_lo[i] = r.start();
             dst_port_hi[i] = r.end();
         }
@@ -1978,14 +1978,14 @@ fn zone_rule_matches_flow_with_meta(
     resolutions: Option<&RuntimeResolutions>,
 ) -> bool {
     if !zone_addr_matches_flow(
-        &rule.src_prefixes,
+        rule.src_prefixes(),
         &rule.src_object_groups,
         rule.negate_src_addresses,
         flow.src_ip,
         config,
         resolutions,
     ) || !zone_addr_matches_flow(
-        &rule.dst_prefixes,
+        rule.dst_prefixes(),
         &rule.dst_object_groups,
         rule.negate_dst_addresses,
         flow.dst_ip,
@@ -1995,9 +1995,9 @@ fn zone_rule_matches_flow_with_meta(
         return false;
     }
 
-    if !rule.internet_services.is_empty() {
+    if !rule.internet_services().is_empty() {
         let isdb_match = resolutions.is_some_and(|res| {
-            rule.internet_services.iter().any(|svc| {
+            rule.internet_services().iter().any(|svc| {
                 res.resolve_isdb(svc)
                     .is_some_and(|eps| eps.iter().any(|ep| isdb_endpoint_matches_flow(ep, flow)))
             })
@@ -2007,9 +2007,9 @@ fn zone_rule_matches_flow_with_meta(
         }
     }
 
-    let has_acls = !rule.match_ipv4_acls.is_empty() || !rule.match_ipv6_acls.is_empty();
-    let has_svc = !rule.ip_protocols.is_empty()
-        || !rule.dst_ports.is_empty()
+    let has_acls = !rule.match_ipv4_acls().is_empty() || !rule.match_ipv6_acls().is_empty();
+    let has_svc = !rule.ip_protocols().is_empty()
+        || !rule.dst_ports().is_empty()
         || !rule.applications.is_empty();
 
     let groups = config.security.as_deref().map(|s| &s.application_groups);
@@ -2090,9 +2090,9 @@ fn zone_rule_acls_match_flow(
         }
     };
     let (active, other) = if flow.dst_ip.is_ipv6() {
-        (&rule.match_ipv6_acls, &rule.match_ipv4_acls)
+        (rule.match_ipv6_acls(), rule.match_ipv4_acls())
     } else {
-        (&rule.match_ipv4_acls, &rule.match_ipv6_acls)
+        (rule.match_ipv4_acls(), rule.match_ipv6_acls())
     };
     if rule.match_all_selectors {
         other.is_empty() && active.iter().all(eval)
@@ -2102,14 +2102,14 @@ fn zone_rule_acls_match_flow(
 }
 
 fn zone_rule_proto_ports_match(rule: &ZonePolicyRule, flow: Flow) -> bool {
-    let proto_ok = rule.ip_protocols.is_empty()
+    let proto_ok = rule.ip_protocols().is_empty()
         || rule
-            .ip_protocols
+            .ip_protocols()
             .iter()
             .any(|proto| protocol_matches(*proto, flow.ip_protocol));
-    let port_ok = rule.dst_ports.is_empty()
+    let port_ok = rule.dst_ports().is_empty()
         || (matches!(flow.ip_protocol, 6 | 17)
-            && rule.dst_ports.iter().any(|r| r.contains(flow.dst_port)));
+            && rule.dst_ports().iter().any(|r| r.contains(flow.dst_port)));
     proto_ok && port_ok
 }
 
@@ -2138,13 +2138,13 @@ pub fn zone_rule_matches_flow_with_groups(
 ) -> bool {
     for (prefixes, ogs, negate, ip) in [
         (
-            &rule.src_prefixes,
+            rule.src_prefixes(),
             &rule.src_object_groups,
             rule.negate_src_addresses,
             flow.src_ip,
         ),
         (
-            &rule.dst_prefixes,
+            rule.dst_prefixes(),
             &rule.dst_object_groups,
             rule.negate_dst_addresses,
             flow.dst_ip,
@@ -2414,7 +2414,7 @@ pub fn zone_policy_line_reachability_with_resolutions(
         if !arena.is_sat(rule_bdd) {
             shadowed.push(ShadowedLine {
                 line_index: idx,
-                line_name: Some(rule.name.clone()),
+                line_name: Some(rule.name.to_string()),
                 blocking_lines: Vec::new(),
                 independently_unmatchable: true,
             });
@@ -2434,7 +2434,7 @@ pub fn zone_policy_line_reachability_with_resolutions(
             }
             shadowed.push(ShadowedLine {
                 line_index: idx,
-                line_name: Some(rule.name.clone()),
+                line_name: Some(rule.name.to_string()),
                 blocking_lines,
                 independently_unmatchable: false,
             });
@@ -2483,13 +2483,13 @@ fn encode_zone_rule_bdd(
     let mut acc = BddId::TRUE;
     for (prefixes, ogs, negate, is_src) in [
         (
-            &rule.src_prefixes,
+            rule.src_prefixes(),
             &rule.src_object_groups,
             rule.negate_src_addresses,
             true,
         ),
         (
-            &rule.dst_prefixes,
+            rule.dst_prefixes(),
             &rule.dst_object_groups,
             rule.negate_dst_addresses,
             false,
@@ -2503,14 +2503,14 @@ fn encode_zone_rule_bdd(
         acc = arena.and(acc, addr_bdd)?;
     }
 
-    if !rule.internet_services.is_empty() {
-        let disj = encode_zone_isdb_services(arena, &rule.internet_services, resolutions)?;
+    if !rule.internet_services().is_empty() {
+        let disj = encode_zone_isdb_services(arena, rule.internet_services(), resolutions)?;
         acc = arena.and(acc, disj)?;
     }
 
-    let has_acls = !rule.match_ipv4_acls.is_empty() || !rule.match_ipv6_acls.is_empty();
-    let has_svc = !rule.ip_protocols.is_empty()
-        || !rule.dst_ports.is_empty()
+    let has_acls = !rule.match_ipv4_acls().is_empty() || !rule.match_ipv6_acls().is_empty();
+    let has_svc = !rule.ip_protocols().is_empty()
+        || !rule.dst_ports().is_empty()
         || !rule.applications.is_empty();
 
     let service_bdd = encode_zone_rule_service_bdd(arena, rule, config)?;
@@ -2542,20 +2542,20 @@ fn encode_zone_rule_service_bdd(
     config: &NeutralConfig,
 ) -> Result<BddId, BddLimitError> {
     let mut service_bdd = BddId::TRUE;
-    if !rule.ip_protocols.is_empty() {
+    if !rule.ip_protocols().is_empty() {
         let mut disj = BddId::FALSE;
-        for &proto in &rule.ip_protocols {
+        for &proto in rule.ip_protocols() {
             let bdd = encode_ip_protocol(arena, proto)?;
             disj = arena.or(disj, bdd)?;
         }
         service_bdd = arena.and(service_bdd, disj)?;
     }
 
-    if !rule.dst_ports.is_empty() {
+    if !rule.dst_ports().is_empty() {
         let l4 = encode_tcp_or_udp(arena)?;
         service_bdd = arena.and(service_bdd, l4)?;
         let mut disj = BddId::FALSE;
-        for &range in &rule.dst_ports {
+        for &range in rule.dst_ports() {
             let bdd = encode_dst_ir_port_range(arena, range)?;
             disj = arena.or(disj, bdd)?;
         }
@@ -2596,13 +2596,13 @@ fn encode_zone_rule_acls_bdd(
     config: &NeutralConfig,
 ) -> Result<BddId, BddLimitError> {
     let all = rule.match_all_selectors;
-    if all && !rule.match_ipv4_acls.is_empty() && !rule.match_ipv6_acls.is_empty() {
+    if all && !rule.match_ipv4_acls().is_empty() && !rule.match_ipv6_acls().is_empty() {
         return Ok(BddId::FALSE);
     }
     let mut acc = if all { BddId::TRUE } else { BddId::FALSE };
     for (acls, is_v6) in [
-        (&rule.match_ipv4_acls, false),
-        (&rule.match_ipv6_acls, true),
+        (rule.match_ipv4_acls(), false),
+        (rule.match_ipv6_acls(), true),
     ] {
         for acl_name in acls {
             let Some(bdd) =

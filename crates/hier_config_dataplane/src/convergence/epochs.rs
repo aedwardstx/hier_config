@@ -1537,12 +1537,12 @@ pub(super) fn pre_filter_direct_links(
                 p.vrf == edge.vrf
                     && p.area_for_interface(&if1.name, if1.ipv4_addresses())
                         .is_some()
-                    && !p.passive_interfaces.contains(&if1.name)
+                    && !p.passive_interfaces.contains(if1.name.as_str())
             }) && dev2.neutral.routing.ospf_processes.iter().any(|p| {
                 p.vrf == edge.vrf
                     && p.area_for_interface(&if2.name, if2.ipv4_addresses())
                         .is_some()
-                    && !p.passive_interfaces.contains(&if2.name)
+                    && !p.passive_interfaces.contains(if2.name.as_str())
             });
             if ospf_both && check_proto(89, 0, 0, TcpFlags::default()) {
                 mark_igp_blocked(filters, edge);

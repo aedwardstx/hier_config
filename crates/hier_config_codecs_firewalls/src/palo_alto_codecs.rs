@@ -204,13 +204,13 @@ fn emit_panos_policies(model: &NeutralConfig, lines: &mut Vec<String>) {
             lines,
             &base,
             "source",
-            rule.src_prefixes.iter().map(ToString::to_string),
+            rule.src_prefixes().iter().map(ToString::to_string),
         );
         emit_panos_list(
             lines,
             &base,
             "destination",
-            rule.dst_prefixes.iter().map(ToString::to_string),
+            rule.dst_prefixes().iter().map(ToString::to_string),
         );
         emit_panos_list(lines, &base, "application", rule.applications.iter());
         let act = if rule.action == AclAction::Permit {
@@ -746,8 +746,8 @@ fn insert_model_net_group(model: &mut NeutralConfig, name: &str, prefixes: &[IpP
     );
     for &pfx in prefixes {
         match pfx {
-            IpPrefix::V4(v4) => push_unique(&mut grp.prefixes, v4),
-            IpPrefix::V6(v6) => push_unique(&mut grp.ipv6_prefixes, v6),
+            IpPrefix::V4(v4) => grp.push_prefix_unique(v4),
+            IpPrefix::V6(v6) => push_unique(&mut grp.extra_mut().ipv6_prefixes, v6),
         }
     }
 }
@@ -1702,7 +1702,7 @@ fn parse_panos_nat_translation(rest: &[String], nat: &mut PendingNatRule, is_src
     j
 }
 
-#[allow(clippy::too_many_lines)]
+#[allow(clippy::too_many_lines, clippy::cognitive_complexity)]
 fn finalize_panos_model(mut state: PanosParseState) -> NeutralConfig {
     state
         .neutral
@@ -1815,12 +1815,18 @@ fn finalize_panos_model(mut state: PanosParseState) -> NeutralConfig {
         let mut policy = ZonePolicyRule::new(name, pending.action.unwrap_or(AclAction::Deny));
         policy.src_zones = pending.src_zones.into_iter().collect();
         policy.dst_zones = pending.dst_zones.into_iter().collect();
-        policy.src_prefixes = state
+        let src_pfxs = state
             .addr_book
             .resolve_ip_refs(vsys_ref, &pending.src_addrs);
-        policy.dst_prefixes = state
+        if !src_pfxs.is_empty() {
+            policy.extras_mut().src_prefixes = src_pfxs;
+        }
+        let dst_pfxs = state
             .addr_book
             .resolve_ip_refs(vsys_ref, &pending.dst_addrs);
+        if !dst_pfxs.is_empty() {
+            policy.extras_mut().dst_prefixes = dst_pfxs;
+        }
         policy.applications = pending.applications.into_iter().collect();
         for svc in &pending.services {
             apply_panos_service(svc, &mut policy);
@@ -2214,8 +2220,14 @@ fn parse_scm_terraform_plan_json(root: &serde_json::Value) -> NeutralConfig {
                     .map(IpPrefix::V4)
                     .collect()
             };
-            rule.src_prefixes = resolve("source");
-            rule.dst_prefixes = resolve("destination");
+            let src_pfxs: Vec<IpPrefix> = resolve("source");
+            if !src_pfxs.is_empty() {
+                rule.extras_mut().src_prefixes = src_pfxs;
+            }
+            let dst_pfxs: Vec<IpPrefix> = resolve("destination");
+            if !dst_pfxs.is_empty() {
+                rule.extras_mut().dst_prefixes = dst_pfxs;
+            }
             rule.applications = json_str_list(vals.get("application")).into_iter().collect();
             for svc in &json_str_list(vals.get("service")) {
                 apply_panos_service(svc, &mut rule);
@@ -2250,9 +2262,9 @@ fn apply_panos_service(service: &str, rule: &mut ZonePolicyRule) {
         "service-https" => 443,
         _ => return,
     };
-    rule.ip_protocols.push(IpProtocol::Tcp);
+    rule.extras_mut().ip_protocols.push(IpProtocol::Tcp);
     if let Ok(r) = PortRange::new(port, port) {
-        rule.dst_ports.push(r);
+        rule.extras_mut().dst_ports.push(r);
     }
 }
 
@@ -2494,7 +2506,7 @@ fn emit_panos_pbf_rules(model: &NeutralConfig, lines: &mut Vec<String>) {
             .interfaces
             .values()
             .filter(|i| i.pbr_policy() == Some(pol_name.as_str()))
-            .map(|i| i.name.clone())
+            .map(|i| i.name.to_string())
             .collect();
 
         for (idx, entry) in pol.entries.iter().enumerate() {

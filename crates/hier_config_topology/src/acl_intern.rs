@@ -9,13 +9,14 @@ use hier_config_ir::firewall::ApplicationGroup;
 use hier_config_ir::{
     AclAction, AclEntry, AclStore, AsPathAccessList, AsPathAccessListEntry, BgpOrigin,
     CanonicalIpv4Acl, CanonicalIpv6Acl, CatalogMap, CommunityList, CommunityListEntry,
-    FilterInterfaceMatch, InterfaceProtocols, IpAccessList, IpPrefix, IpProtocol, Ipv4Prefix,
-    Ipv6AccessList, Ipv6Prefix, ManagementConfig, MetricOp, NetworkObjectGroup,
-    NeutralDeviceConfig, PolicyCatalog, PortRange, PrefixList, PrefixListEntry,
-    RouteExistenceCondition, RouteMetricMatch, RoutePolicy, RoutePolicyAction,
+    FilterInterfaceMatch, InterfaceProtocols, InterfaceSecurityConfig, InterfaceServicesConfig,
+    IpAccessList, IpPrefix, IpProtocol, Ipv4Prefix, Ipv6AccessList, Ipv6Prefix, ManagementConfig,
+    MetricOp, NetworkObjectGroup, NeutralDeviceConfig, PolicyCatalog, PortRange, PrefixList,
+    PrefixListEntry, RouteExistenceCondition, RouteMetricMatch, RoutePolicy, RoutePolicyAction,
     RoutePolicyStatement, RouteSourceProtocol, RoutingConfig, SecurityConfig, ServiceConfig,
-    ServiceObjectEntry, ServiceObjectGroup, SharedStrSet, SwitchingConfig, SwitchportConfig,
-    SwitchportMode, TcpFlags, TermFlow, TtlMatch, VendorExtension, ZonePolicyRule,
+    ServiceObjectEntry, ServiceObjectGroup, SharedStr, SharedStrSet, SwitchingConfig,
+    SwitchportConfig, SwitchportMode, TcpFlags, TermFlow, TtlMatch, VendorExtension,
+    ZonePolicyRule,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
@@ -497,20 +498,16 @@ impl Fnv1a128 {
 }
 
 fn hash_network_object_group(group: &NetworkObjectGroup) -> u128 {
-    let NetworkObjectGroup {
-        name,
-        prefixes,
-        ipv6_prefixes,
-        fqdns,
-        nested_groups,
-    } = group;
     let mut h = Fnv1a128::new();
     h.mix_u64(0x4e4f_4701); // domain tag: NetworkObjectGroup
-    h.write_str(name);
-    h.write_slice(prefixes, |h, &p| h.write_ipv4_prefix(p));
-    h.write_slice(ipv6_prefixes, |h, &p| h.write_ipv6_prefix(p));
-    h.write_slice(fqdns, |h, s| h.write_str(s));
-    h.write_slice(nested_groups, |h, s| h.write_str(s));
+    h.write_str(&group.name);
+    h.mix_u64(group.prefix_count() as u64);
+    for p in group.prefixes() {
+        h.write_ipv4_prefix(p);
+    }
+    h.write_slice(group.ipv6_prefixes(), |h, &p| h.write_ipv6_prefix(p));
+    h.write_slice(group.fqdns(), |h, s| h.write_str(s));
+    h.write_slice(group.nested_groups(), |h, s| h.write_str(s));
     h.finish()
 }
 
@@ -546,15 +543,10 @@ fn hash_zone_policy_rule(rule: &ZonePolicyRule) -> u128 {
         name,
         src_zones,
         dst_zones,
-        src_prefixes,
-        dst_prefixes,
-        ip_protocols,
-        dst_ports,
         applications,
         src_object_groups,
         dst_object_groups,
-        internet_services,
-        webfilter_profile,
+        extras,
         negate_src_addresses,
         negate_dst_addresses,
         negate_services,
@@ -562,8 +554,6 @@ fn hash_zone_policy_rule(rule: &ZonePolicyRule) -> u128 {
         enabled,
         stateful,
         log,
-        match_ipv4_acls,
-        match_ipv6_acls,
         match_all_selectors,
     } = rule;
     let mut h = Fnv1a128::new();
@@ -571,15 +561,27 @@ fn hash_zone_policy_rule(rule: &ZonePolicyRule) -> u128 {
     h.write_str(name);
     h.write_str_set(src_zones);
     h.write_str_set(dst_zones);
-    h.write_slice(src_prefixes, |h, &p| h.write_ip_prefix(p));
-    h.write_slice(dst_prefixes, |h, &p| h.write_ip_prefix(p));
-    h.write_slice(ip_protocols, |h, &p| h.write_opt_u8(p.to_number()));
-    h.write_slice(dst_ports, |h, &p| h.write_port_range(p));
+    if let Some(ex) = extras.as_deref() {
+        h.write_slice(&ex.src_prefixes, |h, &p| h.write_ip_prefix(p));
+        h.write_slice(&ex.dst_prefixes, |h, &p| h.write_ip_prefix(p));
+        h.write_slice(&ex.ip_protocols, |h, &p| h.write_opt_u8(p.to_number()));
+        h.write_slice(&ex.dst_ports, |h, &p| h.write_port_range(p));
+    } else {
+        h.mix_u64(0);
+        h.mix_u64(0);
+        h.mix_u64(0);
+        h.mix_u64(0);
+    }
     h.write_str_set(applications);
     h.write_str_set(src_object_groups);
     h.write_str_set(dst_object_groups);
-    h.write_str_set(internet_services);
-    h.write_opt_str(webfilter_profile.as_deref());
+    if let Some(ex) = extras.as_deref() {
+        h.write_str_set(&ex.internet_services);
+        h.write_opt_str(ex.webfilter_profile.as_deref());
+    } else {
+        h.mix_u64(0);
+        h.mix_u64(0);
+    }
     h.write_bool(*negate_src_addresses);
     h.write_bool(*negate_dst_addresses);
     h.write_bool(*negate_services);
@@ -587,8 +589,13 @@ fn hash_zone_policy_rule(rule: &ZonePolicyRule) -> u128 {
     h.write_bool(*enabled);
     h.write_bool(*stateful);
     h.write_bool(*log);
-    h.write_slice(match_ipv4_acls, |h, s| h.write_str(s));
-    h.write_slice(match_ipv6_acls, |h, s| h.write_str(s));
+    if let Some(ex) = extras.as_deref() {
+        h.write_slice(&ex.match_ipv4_acls, |h, s| h.write_str(s));
+        h.write_slice(&ex.match_ipv6_acls, |h, s| h.write_str(s));
+    } else {
+        h.mix_u64(0);
+        h.mix_u64(0);
+    }
     h.write_bool(*match_all_selectors);
     h.finish()
 }
@@ -1337,6 +1344,22 @@ fn hash_switchport_config(l2: &SwitchportConfig) -> u128 {
     hash128_serialize(0x4c32_5358, l2)
 }
 
+fn hash_interface_security(sec: &InterfaceSecurityConfig) -> u128 {
+    let mut h = Fnv1a128::new();
+    h.mix_u64(0x4946_5345);
+    h.write_opt_str(sec.ingress_ipv4_acl.as_deref());
+    h.write_opt_str(sec.egress_ipv4_acl.as_deref());
+    h.write_opt_str(sec.ingress_ipv6_acl.as_deref());
+    h.write_opt_str(sec.egress_ipv6_acl.as_deref());
+    h.write_opt_str(sec.pbr_policy.as_deref());
+    h.write_opt_str(sec.ipv6_pbr_policy.as_deref());
+    h.finish()
+}
+
+fn shared_str_slice_bytes(slice: &[SharedStr]) -> usize {
+    slice.iter().map(|s| size_of::<SharedStr>() + s.len()).sum()
+}
+
 fn string_vec_bytes(vec: &[String]) -> usize {
     vec.iter().map(|s| size_of::<String>() + s.len()).sum()
 }
@@ -1346,12 +1369,14 @@ fn string_set_bytes(set: &SharedStrSet) -> usize {
 }
 
 fn network_object_group_bytes(group: &NetworkObjectGroup) -> usize {
-    size_of::<NetworkObjectGroup>()
-        + group.name.len()
-        + group.prefixes.len() * size_of::<Ipv4Prefix>()
-        + group.ipv6_prefixes.len() * size_of::<Ipv6Prefix>()
-        + string_vec_bytes(&group.fqdns)
-        + string_vec_bytes(&group.nested_groups)
+    let extra_bytes = group.extra.as_deref().map_or(0, |ex| {
+        size_of::<hier_config_ir::NetworkObjectGroupExtra>()
+            + ex.extra_prefixes.len() * size_of::<Ipv4Prefix>()
+            + ex.ipv6_prefixes.len() * size_of::<Ipv6Prefix>()
+            + shared_str_slice_bytes(&ex.fqdns)
+            + shared_str_slice_bytes(&ex.nested_groups)
+    });
+    size_of::<NetworkObjectGroup>() + group.name.len() + extra_bytes
 }
 
 fn service_object_group_bytes(group: &ServiceObjectGroup) -> usize {
@@ -1369,6 +1394,16 @@ fn service_object_group_bytes(group: &ServiceObjectGroup) -> usize {
 }
 
 fn zone_policy_rule_bytes(rule: &ZonePolicyRule) -> usize {
+    let extras_bytes = rule.extras.as_deref().map_or(0, |ex| {
+        size_of::<hier_config_ir::ZonePolicyRuleExtras>()
+            + string_set_bytes(&ex.internet_services)
+            + ex.webfilter_profile.as_deref().map_or(0, str::len)
+            + (ex.src_prefixes.len() + ex.dst_prefixes.len()) * size_of::<IpPrefix>()
+            + ex.ip_protocols.len() * size_of::<IpProtocol>()
+            + ex.dst_ports.len() * size_of::<PortRange>()
+            + string_vec_bytes(&ex.match_ipv4_acls)
+            + string_vec_bytes(&ex.match_ipv6_acls)
+    });
     size_of::<ZonePolicyRule>()
         + rule.name.len()
         + [
@@ -1377,17 +1412,11 @@ fn zone_policy_rule_bytes(rule: &ZonePolicyRule) -> usize {
             &rule.applications,
             &rule.src_object_groups,
             &rule.dst_object_groups,
-            &rule.internet_services,
         ]
         .into_iter()
         .map(string_set_bytes)
         .sum::<usize>()
-        + rule.webfilter_profile.as_ref().map_or(0, String::len)
-        + (rule.src_prefixes.len() + rule.dst_prefixes.len()) * size_of::<IpPrefix>()
-        + rule.ip_protocols.len() * size_of::<IpProtocol>()
-        + rule.dst_ports.len() * size_of::<PortRange>()
-        + string_vec_bytes(&rule.match_ipv4_acls)
-        + string_vec_bytes(&rule.match_ipv6_acls)
+        + extras_bytes
 }
 
 fn application_group_bytes(group: &ApplicationGroup) -> usize {
@@ -1530,8 +1559,8 @@ const OBJECT_GROUP_COHORT_MIN_ENTRIES: usize = 64;
 /// Minimum number of entries in a routing policy or ACL catalog before cohort
 /// base+overlay compression is attempted.
 const POLICY_ACL_COHORT_MIN_ENTRIES: usize = 8;
-/// Maximum number of distinct cohort base maps retained per catalog type.
-const MAX_COHORT_BASES: usize = 32;
+/// Maximum number of distinct cohort base maps retained per catalog type during bulk loading.
+const MAX_COHORT_BASES: usize = 64;
 
 #[derive(Debug, Clone, Copy, Default)]
 struct DeviceBindingCounts {
@@ -1543,12 +1572,13 @@ struct DeviceBindingCounts {
     community_lists: usize,
 }
 
-/// Inline single-entry bucket avoiding a `Vec` heap allocation for the 99.9%+
-/// non-colliding 128-bit hash buckets in [`FleetPolicyStore`].
+/// Inline single-entry bucket (`16 B`) avoiding a `Vec` heap allocation for the
+/// 99.9%+ non-colliding 128-bit hash buckets in [`FleetPolicyStore`].
 #[derive(Debug, Clone)]
+#[allow(clippy::box_collection)]
 enum InternBucket<T> {
     One(Arc<T>),
-    Many(Vec<Arc<T>>),
+    Many(Box<Vec<Arc<T>>>),
 }
 
 impl<T: PartialEq> InternBucket<T> {
@@ -1567,7 +1597,7 @@ impl<T: PartialEq> InternBucket<T> {
         match self {
             Self::One(existing) => {
                 let first = Arc::clone(existing);
-                *self = Self::Many(vec![first, value]);
+                *self = Self::Many(Box::new(vec![first, value]));
             }
             Self::Many(vec) => vec.push(value),
         }
@@ -1575,9 +1605,10 @@ impl<T: PartialEq> InternBucket<T> {
 }
 
 #[derive(Debug, Clone)]
+#[allow(clippy::box_collection)]
 enum StrSetBucket {
     One(SharedStrSet),
-    Many(Vec<SharedStrSet>),
+    Many(Box<Vec<SharedStrSet>>),
 }
 
 impl StrSetBucket {
@@ -1592,7 +1623,7 @@ impl StrSetBucket {
         match self {
             Self::One(existing) => {
                 let first = existing.clone();
-                *self = Self::Many(vec![first, set]);
+                *self = Self::Many(Box::new(vec![first, set]));
             }
             Self::Many(vec) => vec.push(set),
         }
@@ -1624,6 +1655,8 @@ pub struct FleetPolicyStore {
     switching_configs: FxHashMap<u128, InternBucket<SwitchingConfig>>,
     service_configs: FxHashMap<u128, InternBucket<ServiceConfig>>,
     switchport_configs: FxHashMap<u128, InternBucket<SwitchportConfig>>,
+    interface_security: FxHashMap<u128, InternBucket<InterfaceSecurityConfig>>,
+    interface_services: FxHashMap<u128, InternBucket<InterfaceServicesConfig>>,
     interface_protocols: FxHashMap<u128, InternBucket<InterfaceProtocols>>,
     object_group_cohorts: Vec<Arc<BTreeMap<Arc<str>, Arc<NetworkObjectGroup>>>>,
     service_group_cohorts: Vec<Arc<BTreeMap<Arc<str>, Arc<ServiceObjectGroup>>>>,
@@ -1670,23 +1703,33 @@ fn compress_catalog_against_cohorts<V>(
     if map.len() < min_entries {
         return CatalogMap::from_owned(map);
     }
-    for base in cohorts.iter() {
+    let mut best: Option<(usize, usize)> = None; // (cohort_idx, overrides_len)
+    for (idx, base) in cohorts.iter().enumerate() {
         let shared = map
             .iter()
             .filter(|(k, v)| base.get(k.as_ref()).is_some_and(|bv| Arc::ptr_eq(bv, v)))
             .count();
-        let union_len = map.len() + base.len() - shared;
-        if union_len > 0 && shared * 10 >= union_len * 7 {
-            let mut overrides: BTreeMap<Arc<str>, Option<Arc<V>>> = map
-                .iter()
-                .filter(|(k, v)| base.get(k.as_ref()).is_none_or(|bv| !Arc::ptr_eq(bv, v)))
-                .map(|(k, v)| (Arc::clone(k), Some(Arc::clone(v))))
-                .collect();
-            for bk in base.keys().filter(|bk| !map.contains_key(bk.as_ref())) {
-                overrides.insert(Arc::clone(bk), None);
+        let overrides_len = (map.len() - shared) + (base.len() - shared);
+        if overrides_len * 4 < map.len() * 3
+            && best.is_none_or(|(_, best_ov)| overrides_len < best_ov)
+        {
+            best = Some((idx, overrides_len));
+            if overrides_len == 0 {
+                break;
             }
-            return CatalogMap::from_overlay(Arc::clone(base), overrides);
         }
+    }
+    if let Some((idx, _)) = best {
+        let base = &cohorts[idx];
+        let mut overrides: BTreeMap<Arc<str>, Option<Arc<V>>> = map
+            .iter()
+            .filter(|(k, v)| base.get(k.as_ref()).is_none_or(|bv| !Arc::ptr_eq(bv, v)))
+            .map(|(k, v)| (Arc::clone(k), Some(Arc::clone(v))))
+            .collect();
+        for bk in base.keys().filter(|bk| !map.contains_key(bk.as_ref())) {
+            overrides.insert(Arc::clone(bk), None);
+        }
+        return CatalogMap::from_overlay(Arc::clone(base), overrides);
     }
     if cohorts.len() < MAX_COHORT_BASES {
         let base = Arc::new(map);
@@ -1746,56 +1789,58 @@ fn intern_counted_arc<T: PartialEq>(
     arc
 }
 
-fn shrink_network_object_group_arc(group: &Arc<NetworkObjectGroup>) -> Arc<NetworkObjectGroup> {
-    let needs_shrink = group.name.capacity() > group.name.len()
-        || group.prefixes.capacity() > group.prefixes.len()
-        || group.ipv6_prefixes.capacity() > group.ipv6_prefixes.len()
-        || group.fqdns.capacity() > group.fqdns.len()
-        || group.fqdns.iter().any(|s| s.capacity() > s.len())
-        || group.nested_groups.capacity() > group.nested_groups.len()
-        || group.nested_groups.iter().any(|s| s.capacity() > s.len());
+fn shrink_and_intern_network_object_group_arc(
+    strings: &mut FxHashSet<Arc<str>>,
+    group: &Arc<NetworkObjectGroup>,
+) -> Arc<NetworkObjectGroup> {
     let mut fresh = Arc::clone(group);
-    if needs_shrink {
+    let interned_name = SharedStr::from_arc(intern_str_in(strings, &group.name));
+    let name_changed = !interned_name.ptr_eq(&group.name);
+    let extra_needs_work = group.extra.as_deref().is_some_and(|ex| {
+        ex.is_empty()
+            || ex.extra_prefixes.capacity() > ex.extra_prefixes.len()
+            || ex.ipv6_prefixes.capacity() > ex.ipv6_prefixes.len()
+            || ex.fqdns.capacity() > ex.fqdns.len()
+            || ex.nested_groups.capacity() > ex.nested_groups.len()
+            || !ex.fqdns.is_empty()
+            || !ex.nested_groups.is_empty()
+    });
+    if name_changed || extra_needs_work {
         let g = Arc::make_mut(&mut fresh);
-        g.name.shrink_to_fit();
-        g.prefixes.shrink_to_fit();
-        g.ipv6_prefixes.shrink_to_fit();
-        g.fqdns.shrink_to_fit();
-        for s in &mut g.fqdns {
-            s.shrink_to_fit();
+        if name_changed {
+            g.name = interned_name;
         }
-        g.nested_groups.shrink_to_fit();
-        for s in &mut g.nested_groups {
-            s.shrink_to_fit();
+        if let Some(ex) = &mut g.extra {
+            for s in &mut ex.fqdns {
+                let is = SharedStr::from_arc(intern_str_in(strings, s));
+                if !is.ptr_eq(s) {
+                    *s = is;
+                }
+            }
+            for s in &mut ex.nested_groups {
+                let is = SharedStr::from_arc(intern_str_in(strings, s));
+                if !is.ptr_eq(s) {
+                    *s = is;
+                }
+            }
         }
+        g.shrink_to_fit();
     }
     fresh
 }
 
 fn shrink_zone_policy_rule_arc(rule: &mut Arc<ZonePolicyRule>) {
-    let needs_shrink = rule.name.capacity() > rule.name.len()
-        || rule.src_prefixes.capacity() > rule.src_prefixes.len()
-        || rule.dst_prefixes.capacity() > rule.dst_prefixes.len()
-        || rule.ip_protocols.capacity() > rule.ip_protocols.len()
-        || rule.dst_ports.capacity() > rule.dst_ports.len()
-        || rule.match_ipv4_acls.capacity() > rule.match_ipv4_acls.len()
-        || rule.match_ipv6_acls.capacity() > rule.match_ipv6_acls.len()
-        || rule
-            .webfilter_profile
-            .as_ref()
-            .is_some_and(|s| s.capacity() > s.len());
+    let needs_shrink = rule.extras.as_deref().is_some_and(|ex| {
+        ex.is_empty()
+            || ex.src_prefixes.capacity() > ex.src_prefixes.len()
+            || ex.dst_prefixes.capacity() > ex.dst_prefixes.len()
+            || ex.ip_protocols.capacity() > ex.ip_protocols.len()
+            || ex.dst_ports.capacity() > ex.dst_ports.len()
+            || ex.match_ipv4_acls.capacity() > ex.match_ipv4_acls.len()
+            || ex.match_ipv6_acls.capacity() > ex.match_ipv6_acls.len()
+    });
     if needs_shrink {
-        let r = Arc::make_mut(rule);
-        r.name.shrink_to_fit();
-        r.src_prefixes.shrink_to_fit();
-        r.dst_prefixes.shrink_to_fit();
-        r.ip_protocols.shrink_to_fit();
-        r.dst_ports.shrink_to_fit();
-        r.match_ipv4_acls.shrink_to_fit();
-        r.match_ipv6_acls.shrink_to_fit();
-        if let Some(wf) = &mut r.webfilter_profile {
-            wf.shrink_to_fit();
-        }
+        Arc::make_mut(rule).shrink_to_fit();
     }
 }
 
@@ -1860,6 +1905,8 @@ impl FleetPolicyStore {
         self.switching_configs = FxHashMap::default();
         self.service_configs = FxHashMap::default();
         self.switchport_configs = FxHashMap::default();
+        self.interface_security = FxHashMap::default();
+        self.interface_services = FxHashMap::default();
         self.interface_protocols = FxHashMap::default();
 
         self.object_group_cohorts.clear();
@@ -1912,7 +1959,8 @@ impl FleetPolicyStore {
     }
 
     /// Interns an `Arc<NetworkObjectGroup>` and returns the canonical shared [`Arc`],
-    /// shrinking internal `Vec`/`String` capacities before storing new canonical entries.
+    /// interning `SharedStr` fields and shrinking overflow capacities before storing
+    /// new canonical entries.
     pub fn intern_object_group_arc(
         &mut self,
         group: &Arc<NetworkObjectGroup>,
@@ -1921,7 +1969,7 @@ impl FleetPolicyStore {
         if let Some(existing) = self.object_groups.get(&hash).and_then(|b| b.find(group)) {
             return Arc::clone(existing);
         }
-        let fresh = shrink_network_object_group_arc(group);
+        let fresh = shrink_and_intern_network_object_group_arc(&mut self.strings, group);
         self.unique_object_groups += 1;
         self.interned_policy_bytes += network_object_group_bytes(&fresh);
         match self.object_groups.entry(hash) {
@@ -2065,8 +2113,8 @@ impl FleetPolicyStore {
         )
     }
 
-    /// Interns an individual `Arc<ZonePolicyRule>` and its [`SharedStrSet`] fields,
-    /// shrinking internal `Vec`/`String` capacities before storing new canonical entries.
+    /// Interns an individual `Arc<ZonePolicyRule>`, its `name`, and its [`SharedStrSet`]
+    /// fields, shrinking internal capacities before storing new canonical entries.
     pub fn intern_zone_policy_rule_arc(
         &mut self,
         rule: &Arc<ZonePolicyRule>,
@@ -2077,6 +2125,10 @@ impl FleetPolicyStore {
         }
 
         let mut fresh = Arc::clone(rule);
+        let interned_name = SharedStr::from_arc(self.intern_str(&rule.name));
+        if !interned_name.ptr_eq(&rule.name) {
+            Arc::make_mut(&mut fresh).name = interned_name;
+        }
         macro_rules! intern_fields {
             ($($field:ident),+) => {
                 $(
@@ -2092,9 +2144,29 @@ impl FleetPolicyStore {
             dst_zones,
             applications,
             src_object_groups,
-            dst_object_groups,
-            internet_services
+            dst_object_groups
         );
+        if let Some(ex) = rule.extras.as_deref() {
+            let interned_isdb = self.intern_str_set(&ex.internet_services);
+            let isdb_changed = !interned_isdb.ptr_eq(&ex.internet_services);
+            let interned_wf = ex
+                .webfilter_profile
+                .as_ref()
+                .map(|w| SharedStr::from_arc(self.intern_str(w)));
+            let wf_changed = match (&ex.webfilter_profile, &interned_wf) {
+                (Some(a), Some(b)) => !a.ptr_eq(b),
+                _ => false,
+            };
+            if isdb_changed || wf_changed {
+                let target_ex = Arc::make_mut(&mut fresh).extras_mut();
+                if isdb_changed {
+                    target_ex.internet_services = interned_isdb;
+                }
+                if wf_changed {
+                    target_ex.webfilter_profile = interned_wf;
+                }
+            }
+        }
         shrink_zone_policy_rule_arc(&mut fresh);
 
         self.unique_zone_policy_sets += 1;
@@ -2238,6 +2310,32 @@ impl FleetPolicyStore {
         intern_arc_in_bucket(&mut self.switchport_configs, hash_switchport_config(l2), l2).0
     }
 
+    /// Interns an [`Arc<InterfaceSecurityConfig>`] by 128-bit content hash, returning a shared handle.
+    pub fn intern_interface_security_arc(
+        &mut self,
+        sec: &Arc<InterfaceSecurityConfig>,
+    ) -> Arc<InterfaceSecurityConfig> {
+        intern_arc_in_bucket(
+            &mut self.interface_security,
+            hash_interface_security(sec),
+            sec,
+        )
+        .0
+    }
+
+    /// Interns an [`Arc<InterfaceServicesConfig>`] by 128-bit content hash, returning a shared handle.
+    pub fn intern_interface_services_arc(
+        &mut self,
+        svc: &Arc<InterfaceServicesConfig>,
+    ) -> Arc<InterfaceServicesConfig> {
+        intern_arc_in_bucket(
+            &mut self.interface_services,
+            hash128_serialize(0x4946_5356, svc.as_ref()),
+            svc,
+        )
+        .0
+    }
+
     /// Interns an [`Arc<InterfaceProtocols>`] by 128-bit content hash, returning a shared handle.
     pub fn intern_interface_protocols_arc(
         &mut self,
@@ -2355,11 +2453,21 @@ impl FleetPolicyStore {
         device.neutral.routing = self.intern_routing_config_arc(&device.neutral.routing);
         for iface in device.neutral.interfaces.values_mut() {
             iface.shrink_to_fit();
+            iface.name = SharedStr::from_arc(self.intern_str(&iface.name));
+            if let Some(desc) = &mut iface.description {
+                *desc = SharedStr::from_arc(self.intern_str(desc));
+            }
             if let Some(l2) = &mut iface.l2 {
                 *l2 = self.intern_switchport_config_arc(l2);
             }
+            if let Some(sec) = &mut iface.security {
+                *sec = self.intern_interface_security_arc(sec);
+            }
             if let Some(protocols) = &mut iface.protocols {
                 *protocols = self.intern_interface_protocols_arc(protocols);
+            }
+            if let Some(svc) = &mut iface.services {
+                *svc = self.intern_interface_services_arc(svc);
             }
         }
 
@@ -2439,10 +2547,8 @@ mod tests {
     use std::net::Ipv4Addr;
 
     fn make_net_group(name: impl Into<String>, ip: [u8; 4], len: u8) -> NetworkObjectGroup {
-        let mut g = NetworkObjectGroup::new(name);
-        g.prefixes
-            .push(Ipv4Prefix::new(Ipv4Addr::from(ip), len).expect("valid prefix"));
-        g
+        NetworkObjectGroup::new(name.into())
+            .with_prefix(Ipv4Prefix::new(Ipv4Addr::from(ip), len).expect("valid prefix"))
     }
 
     fn sec<'a>(
@@ -2752,11 +2858,13 @@ mod tests {
     fn hash_network_object_group_and_zone_policy_rule_cover_all_fields() {
         let base_grp = make_net_group("NET_GRP", [10, 0, 0, 0], 24);
         assert_hash_changes(&base_grp, hash_network_object_group, "ipv6_prefixes", |g| {
-            g.ipv6_prefixes.push("2001:db8::/48".parse().unwrap());
+            g.extra_mut()
+                .ipv6_prefixes
+                .push("2001:db8::/48".parse().unwrap());
             assert!(network_object_group_bytes(g) > network_object_group_bytes(&base_grp));
         });
         assert_hash_changes(&base_grp, hash_network_object_group, "fqdns", |g| {
-            g.fqdns.push("api.example.com".to_string());
+            g.extra_mut().fqdns.push("api.example.com".into());
             assert!(network_object_group_bytes(g) > network_object_group_bytes(&base_grp));
         });
 
@@ -2766,7 +2874,9 @@ mod tests {
             hash_zone_policy_rule,
             "internet_services",
             |r| {
-                r.internet_services.insert("Microsoft-Office365");
+                r.extras_mut()
+                    .internet_services
+                    .insert("Microsoft-Office365");
             },
         );
         assert_hash_changes(
@@ -2774,7 +2884,7 @@ mod tests {
             hash_zone_policy_rule,
             "webfilter_profile",
             |r| {
-                r.webfilter_profile = Some("corp-web".to_string());
+                r.extras_mut().webfilter_profile = Some("corp-web".into());
             },
         );
         assert_hash_changes(
@@ -2793,10 +2903,10 @@ mod tests {
             r.negate_services = true;
         });
         assert_hash_changes(&base_rule, hash_zone_policy_rule, "match_ipv4_acls", |r| {
-            r.match_ipv4_acls.push("ACL_V4".to_string());
+            r.extras_mut().match_ipv4_acls.push("ACL_V4".to_string());
         });
         assert_hash_changes(&base_rule, hash_zone_policy_rule, "match_ipv6_acls", |r| {
-            r.match_ipv6_acls.push("ACL_V6".to_string());
+            r.extras_mut().match_ipv6_acls.push("ACL_V6".to_string());
         });
         assert_hash_changes(
             &base_rule,
@@ -3123,7 +3233,7 @@ mod tests {
                     bpdu_guard: true,
                     ..StpInterfaceConfig::default()
                 });
-                model.interfaces.insert(iface.name.clone(), iface);
+                model.interfaces.insert(iface.name.to_string(), iface);
             }
             let mut dev = NeutralDeviceConfig::from_model(model);
             let mut ext = PlatformExtensionData::default();
@@ -3145,7 +3255,7 @@ mod tests {
         diff_iface.protocols_mut().snmp_trap_link_status = Some(false);
         diff_model
             .interfaces
-            .insert(diff_iface.name.clone(), diff_iface);
+            .insert(diff_iface.name.to_string(), diff_iface);
         let mut diff_dev = NeutralDeviceConfig::from_model(diff_model);
         let diff_ext = PlatformExtensionData {
             system_jumbomtu: Some(1500),
@@ -3232,7 +3342,7 @@ mod tests {
                 let iface = InterfaceConfig::new("Ethernet1")
                     .with_switchport_mode(SwitchportMode::Access)
                     .with_access_vlan(10);
-                model.interfaces.insert(iface.name.clone(), iface);
+                model.interfaces.insert(iface.name.to_string(), iface);
                 let sec = model.security_mut();
                 sec.ipv4_acls.insert_val("EDGE_IN", acl.clone());
                 sec.network_object_groups
@@ -3341,16 +3451,14 @@ mod tests {
 
     #[test]
     fn pass3_interns_routing_security_and_shrinks_before_canonical_store() {
-        let mut og = NetworkObjectGroup::new(String::with_capacity(64));
-        og.name.push_str("CORP");
-        og.prefixes.reserve(32);
-        og.prefixes
-            .push(Ipv4Prefix::new(Ipv4Addr::new(10, 1, 0, 0), 16).unwrap());
+        let mut og = NetworkObjectGroup::new("CORP");
+        og.push_prefix(Ipv4Prefix::new(Ipv4Addr::new(10, 1, 0, 0), 16).unwrap());
+        og.extra_mut().extra_prefixes.reserve(32);
+        og.push_prefix(Ipv4Prefix::new(Ipv4Addr::new(10, 2, 0, 0), 16).unwrap());
 
-        let mut rule = ZonePolicyRule::new(String::with_capacity(64), AclAction::Permit);
-        rule.name.push_str("ALLOW_CORP");
-        rule.src_prefixes.reserve(16);
-        rule.src_prefixes.push(IpPrefix::V4(
+        let mut rule = ZonePolicyRule::new("ALLOW_CORP", AclAction::Permit);
+        rule.extras_mut().src_prefixes.reserve(16);
+        rule.extras_mut().src_prefixes.push(IpPrefix::V4(
             Ipv4Prefix::new(Ipv4Addr::new(10, 1, 0, 0), 16).unwrap(),
         ));
 
@@ -3358,6 +3466,11 @@ mod tests {
             4,
             |i| format!("sw-{i}"),
             |_, model| {
+                let mut iface = hier_config_ir::InterfaceConfig::new("GigabitEthernet0/1")
+                    .with_description("Uplink")
+                    .with_ingress_ipv4_acl("EDGE_IN");
+                iface.services_mut().voice_vlan = Some(100);
+                model.interfaces.insert(iface.name.to_string(), iface);
                 let s = model.security_mut();
                 s.network_object_groups
                     .insert("CORP".to_owned(), Arc::new(og.clone()));
@@ -3374,15 +3487,37 @@ mod tests {
             devices["sw-0"].neutral.security.as_ref().unwrap(),
             devices["sw-3"].neutral.security.as_ref().unwrap(),
         ));
+        // Interface name, description, security, and services are pointer-shared across devices.
+        let if0 = &devices["sw-0"].neutral.interfaces["GigabitEthernet0/1"];
+        let if3 = &devices["sw-3"].neutral.interfaces["GigabitEthernet0/1"];
+        assert!(if0.name.ptr_eq(&if3.name));
+        assert!(
+            if0.description
+                .as_ref()
+                .unwrap()
+                .ptr_eq(if3.description.as_ref().unwrap())
+        );
+        assert!(Arc::ptr_eq(
+            if0.security.as_ref().unwrap(),
+            if3.security.as_ref().unwrap()
+        ));
+        assert!(Arc::ptr_eq(
+            if0.services.as_ref().unwrap(),
+            if3.services.as_ref().unwrap()
+        ));
+
         // Canonical NetworkObjectGroup and ZonePolicyRule had excess capacity shrunk before storing.
         let stored_og = &sec(&devices, "sw-0").network_object_groups["CORP"];
-        assert_eq!(stored_og.name.capacity(), stored_og.name.len());
-        assert_eq!(stored_og.prefixes.capacity(), stored_og.prefixes.len());
-        let stored_rule = &devices["sw-0"].neutral.zone_policies()[0];
-        assert_eq!(stored_rule.name.capacity(), stored_rule.name.len());
+        let og_extra = stored_og.extra.as_deref().unwrap();
         assert_eq!(
-            stored_rule.src_prefixes.capacity(),
-            stored_rule.src_prefixes.len()
+            og_extra.extra_prefixes.capacity(),
+            og_extra.extra_prefixes.len()
+        );
+        let stored_rule = &devices["sw-0"].neutral.zone_policies()[0];
+        let rule_extras = stored_rule.extras.as_deref().unwrap();
+        assert_eq!(
+            rule_extras.src_prefixes.capacity(),
+            rule_extras.src_prefixes.len()
         );
 
         // Copy-on-write mutation via security_mut() isolates sw-0 from sw-3.

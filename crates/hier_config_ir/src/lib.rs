@@ -63,7 +63,8 @@ pub use canonical_acl::{
     PackedIpv6AclLine, SoaIpv4AclMatcher,
 };
 pub use catalog::{
-    CatalogMap, CatalogMapIter, CatalogMapKeys, CatalogMapValues, SharedStrSet, SharedStrSetIter,
+    CatalogMap, CatalogMapIter, CatalogMapKeys, CatalogMapValues, SharedStr, SharedStrSet,
+    SharedStrSetIter,
 };
 pub use codec::{
     LowerError, LoweringMode, LoweringOptions, MAX_ERROR_SAMPLE_LINEAGES, PlatformCodec,
@@ -88,7 +89,8 @@ pub use evpn::{
 pub use firewall::{
     CbacInspectGroup, FilterInterfaceMatch, FirewallSessionConfig, InterfaceFilterContext,
     IsdbServiceEndpoint, RuntimeResolutions, SecurityZone, WebfilterProfile, WebfilterUrlAction,
-    WebfilterUrlEntry, WebfilterUrlMatchType, ZonePolicyRule, resolve_firewall_application,
+    WebfilterUrlEntry, WebfilterUrlMatchType, ZonePolicyRule, ZonePolicyRuleExtras,
+    resolve_firewall_application,
 };
 pub use interface::{
     EvpnEsiConfig, InterfaceConfig, InterfaceProtocols, InterfaceSecurityConfig,
@@ -154,8 +156,9 @@ pub use nfv_sdwan::{
 };
 pub use overlays::OverlayTeConfig;
 pub use policy_fwd::{
-    NatDirection, NatKind, NatPool, NatRule, NetworkObjectGroup, PbrEntry, PbrNextHop, PbrPolicy,
-    ServiceObjectEntry, ServiceObjectGroup,
+    NatDirection, NatKind, NatPool, NatRule, NetworkObjectGroup, NetworkObjectGroupExtra,
+    NetworkObjectGroupPrefixesIter, PbrEntry, PbrNextHop, PbrPolicy, ServiceObjectEntry,
+    ServiceObjectGroup,
 };
 pub use primitives::{
     IpPrefix, IpProtocol, Ipv4Prefix, Ipv6Prefix, KeyedEntity, PortRange, PortRangeError,

@@ -2218,7 +2218,7 @@ fn emit_nxos_interface_ospf(
         if proc.vrf != iface_vrf {
             continue;
         }
-        if let Some(&area_id) = proc.interface_areas.get(&iface.name) {
+        if let Some(&area_id) = proc.interface_areas.get(iface.name.as_str()) {
             let area_str = Ipv4Addr::from(area_id);
             ios_family::add_line_f(
                 tree,
@@ -2226,12 +2226,12 @@ fn emit_nxos_interface_ospf(
                 &format!("ip router ospf {} area {area_str}", proc.process_id),
             )?;
         }
-        if let Some(&cost) = proc.interface_costs.get(&iface.name) {
+        if let Some(&cost) = proc.interface_costs.get(iface.name.as_str()) {
             ios_family::add_line_f(tree, node, &format!("ip ospf cost {cost}"))?;
         }
-        if proc.passive_interfaces.contains(&iface.name) {
+        if proc.passive_interfaces.contains(iface.name.as_str()) {
             tree.add_child(node, "ip ospf passive-interface", false, false)?;
-        } else if proc.active_interfaces.contains(&iface.name) {
+        } else if proc.active_interfaces.contains(iface.name.as_str()) {
             tree.add_child(node, "no ip ospf passive-interface", false, false)?;
         }
     }

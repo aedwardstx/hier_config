@@ -358,19 +358,12 @@ fn security_config_acls_catalog_overlays_and_optional_states_match_oracle() {
         let g = format!("NET_{i:02}");
         net_base.insert(
             Arc::<str>::from(g.as_str()),
-            Arc::new(NetworkObjectGroup {
-                name: g,
-                prefixes: vec![v4(172, 16, i, 0, 24)],
-                ..NetworkObjectGroup::default()
-            }),
+            Arc::new(NetworkObjectGroup::new(g).with_prefix(v4(172, 16, i, 0, 24))),
         );
         let s = format!("SVC_{i:02}");
         svc_base.insert(
             Arc::<str>::from(s.as_str()),
-            Arc::new(ServiceObjectGroup {
-                name: s,
-                ..ServiceObjectGroup::default()
-            }),
+            Arc::new(ServiceObjectGroup::new(s)),
         );
     }
     let net_base = Arc::new(net_base);
@@ -433,20 +426,12 @@ fn security_config_acls_catalog_overlays_and_optional_states_match_oracle() {
             .insert("ACL_IN".to_string(), sample_ipv4_acl("ACL_IN", 99));
         sec.network_object_groups.insert(
             "NET_10",
-            Arc::new(NetworkObjectGroup {
-                name: "NET_10".to_string(),
-                prefixes: vec![v4(192, 0, 2, 0, 24)],
-                ..NetworkObjectGroup::default()
-            }),
+            Arc::new(NetworkObjectGroup::new("NET_10").with_prefix(v4(192, 0, 2, 0, 24))),
         );
         sec.network_object_groups.remove("NET_05");
         sec.network_object_groups.insert(
             "NET_ZZ",
-            Arc::new(NetworkObjectGroup {
-                name: "NET_ZZ".to_string(),
-                prefixes: vec![v4(203, 0, 113, 0, 24)],
-                ..NetworkObjectGroup::default()
-            }),
+            Arc::new(NetworkObjectGroup::new("NET_ZZ").with_prefix(v4(203, 0, 113, 0, 24))),
         );
         sec.firewall_sessions = FirewallSessionConfig {
             enabled: true,

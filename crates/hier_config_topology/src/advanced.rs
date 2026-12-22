@@ -1600,7 +1600,7 @@ mod convergence_helper_tests {
         wan.l3_mut()
             .ipv4_addresses
             .push("203.0.113.2/30".parse().expect("v4"));
-        cfg.interfaces.insert(wan.name.clone(), wan);
+        cfg.interfaces.insert(wan.name.to_string(), wan);
 
         let mut tun0 = NeutralInterface::new("Tunnel0");
         tun0.l3_mut().vrf = Some("CORP".to_string());
@@ -1613,7 +1613,7 @@ mod convergence_helper_tests {
             mode: Some(TunnelMode::GreIp),
             ..TunnelConfig::default()
         }));
-        cfg.interfaces.insert(tun0.name.clone(), tun0);
+        cfg.interfaces.insert(tun0.name.to_string(), tun0);
 
         let mut dev = NeutralDeviceConfig::from_model(cfg);
         let mut ext = PlatformExtensionData::default();
@@ -1679,7 +1679,7 @@ mod convergence_helper_tests {
                     preempt: true,
                     auth: None,
                 });
-            cfg.interfaces.insert(vlan10.name.clone(), vlan10);
+            cfg.interfaces.insert(vlan10.name.to_string(), vlan10);
             let mut dev = NeutralDeviceConfig::from_model(cfg);
             if with_track {
                 let mut ext = PlatformExtensionData::default();

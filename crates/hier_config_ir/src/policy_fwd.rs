@@ -2,61 +2,338 @@
 //! object-groups, static & dynamic NAT rules/pools, and Policy-Based Routing
 //! (PBR) policies.
 
+use crate::catalog::SharedStr;
 use crate::primitives::{IpPrefix, IpProtocol, Ipv4Prefix, Ipv6Prefix, PortRange};
-use serde::{Deserialize, Serialize};
+use serde::ser::SerializeStruct;
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::net::{IpAddr, Ipv4Addr};
+
+const NO_INLINE_PREFIX: u8 = u8::MAX;
+
+/// Cold-boxed overflow storage for [`NetworkObjectGroup`] when a group contains
+/// more than one IPv4 prefix, or any IPv6 prefix, FQDN, or nested group reference.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct NetworkObjectGroupExtra {
+    /// Additional IPv4 prefixes beyond the inline first prefix.
+    pub extra_prefixes: Vec<Ipv4Prefix>,
+    /// Directly configured IPv6 prefixes and `/128` host entries.
+    pub ipv6_prefixes: Vec<Ipv6Prefix>,
+    /// Directly configured FQDN or wildcard-FQDN hostnames (e.g. `api.example.com`, `*.example.com`).
+    pub fqdns: Vec<SharedStr>,
+    /// Names of nested [`NetworkObjectGroup`]s included via `group-object`.
+    pub nested_groups: Vec<SharedStr>,
+}
+
+impl NetworkObjectGroupExtra {
+    /// Returns `true` when all overflow fields are empty.
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.extra_prefixes.is_empty()
+            && self.ipv6_prefixes.is_empty()
+            && self.fqdns.is_empty()
+            && self.nested_groups.is_empty()
+    }
+
+    /// Shrinks internal vector capacities to fit.
+    pub fn shrink_to_fit(&mut self) {
+        self.extra_prefixes.shrink_to_fit();
+        self.ipv6_prefixes.shrink_to_fit();
+        self.fqdns.shrink_to_fit();
+        self.nested_groups.shrink_to_fit();
+    }
+}
+
+/// Borrowing iterator over the IPv4 prefixes of a [`NetworkObjectGroup`].
+#[derive(Debug, Clone)]
+pub struct NetworkObjectGroupPrefixesIter<'a> {
+    first: Option<Ipv4Prefix>,
+    rest: std::slice::Iter<'a, Ipv4Prefix>,
+}
+
+impl Iterator for NetworkObjectGroupPrefixesIter<'_> {
+    type Item = Ipv4Prefix;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if let Some(first) = self.first.take() {
+            return Some(first);
+        }
+        self.rest.next().copied()
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let len = usize::from(self.first.is_some()) + self.rest.len();
+        (len, Some(len))
+    }
+}
+
+impl ExactSizeIterator for NetworkObjectGroupPrefixesIter<'_> {
+    fn len(&self) -> usize {
+        usize::from(self.first.is_some()) + self.rest.len()
+    }
+}
+
+impl std::iter::FusedIterator for NetworkObjectGroupPrefixesIter<'_> {}
 
 /// Named IPv4/IPv6/FQDN network object-group (`object-group network <name>`,
 /// `object-group ipv6`, `config firewall address`, `config firewall addrgrp`).
 ///
-/// Holds IPv4 and IPv6 CIDR prefixes, FQDN/wildcard-FQDN hostnames
-/// (e.g. `api.example.com`, `*.example.com`) resolved via an external
-/// point-in-time resolution table on `NetworkSnapshot`, and optional references
-/// to nested [`NetworkObjectGroup`] names.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+/// Compact `32 B` inline representation: stores `name` as an intern-friendly
+/// [`SharedStr`] and a single IPv4 prefix inline with zero heap allocation,
+/// cold-boxing overflow IPv4 prefixes, IPv6 prefixes, FQDNs, and nested groups.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NetworkObjectGroup {
+    /// Canonical object-group name (intern-friendly `SharedStr`).
+    pub name: SharedStr,
+    /// Cold-boxed overflow storage (`None` for 0- or 1-IPv4-prefix groups).
+    pub extra: Option<Box<NetworkObjectGroupExtra>>,
+    /// Raw IPv4 bits for the inline first prefix (valid when `first_prefix_len <= 32`).
+    first_prefix_bits: u32,
+    /// Prefix length for the inline first IPv4 prefix (`u8::MAX` = absent).
+    first_prefix_len: u8,
+}
+
+impl Default for NetworkObjectGroup {
+    fn default() -> Self {
+        Self {
+            name: SharedStr::new(),
+            extra: None,
+            first_prefix_bits: 0,
+            first_prefix_len: NO_INLINE_PREFIX,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NetworkObjectGroupWire {
     /// Canonical object-group name.
     #[serde(default)]
-    pub name: String,
+    name: SharedStr,
     /// Directly configured IPv4 prefixes and `/32` host entries.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub prefixes: Vec<Ipv4Prefix>,
+    #[serde(default)]
+    prefixes: Vec<Ipv4Prefix>,
     /// Directly configured IPv6 prefixes and `/128` host entries.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub ipv6_prefixes: Vec<Ipv6Prefix>,
+    #[serde(default)]
+    ipv6_prefixes: Vec<Ipv6Prefix>,
     /// Directly configured FQDN or wildcard-FQDN hostnames (e.g. `api.example.com`, `*.example.com`).
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub fqdns: Vec<String>,
+    #[serde(default)]
+    fqdns: Vec<SharedStr>,
     /// Names of nested [`NetworkObjectGroup`]s included via `group-object`.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub nested_groups: Vec<String>,
+    #[serde(default)]
+    nested_groups: Vec<SharedStr>,
+}
+
+struct PrefixesSeq<'a>(&'a NetworkObjectGroup);
+
+impl Serialize for PrefixesSeq<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_seq(self.0.prefixes())
+    }
+}
+
+impl Serialize for NetworkObjectGroup {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut st = serializer.serialize_struct("NetworkObjectGroup", 5)?;
+        st.serialize_field("name", &self.name)?;
+        if self.has_prefixes() {
+            st.serialize_field("prefixes", &PrefixesSeq(self))?;
+        }
+        if let Some(ex) = self.extra.as_deref() {
+            if !ex.ipv6_prefixes.is_empty() {
+                st.serialize_field("ipv6_prefixes", &ex.ipv6_prefixes)?;
+            }
+            if !ex.fqdns.is_empty() {
+                st.serialize_field("fqdns", &ex.fqdns)?;
+            }
+            if !ex.nested_groups.is_empty() {
+                st.serialize_field("nested_groups", &ex.nested_groups)?;
+            }
+        }
+        st.end()
+    }
+}
+
+impl<'de> Deserialize<'de> for NetworkObjectGroup {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let w = NetworkObjectGroupWire::deserialize(deserializer)?;
+        let mut group = Self::new(w.name);
+        let mut pfx_iter = w.prefixes.into_iter();
+        if let Some(first) = pfx_iter.next() {
+            group.first_prefix_bits = first.addr().to_bits();
+            group.first_prefix_len = first.prefix_len();
+        }
+        let extra = NetworkObjectGroupExtra {
+            extra_prefixes: pfx_iter.collect(),
+            ipv6_prefixes: w.ipv6_prefixes,
+            fqdns: w.fqdns,
+            nested_groups: w.nested_groups,
+        };
+        if !extra.is_empty() {
+            group.extra = Some(Box::new(extra));
+        }
+        Ok(group)
+    }
 }
 
 impl NetworkObjectGroup {
     /// Creates an empty [`NetworkObjectGroup`] with the given name.
-    pub fn new(name: impl Into<String>) -> Self {
+    pub fn new(name: impl Into<SharedStr>) -> Self {
         Self {
             name: name.into(),
-            prefixes: Vec::new(),
-            ipv6_prefixes: Vec::new(),
-            fqdns: Vec::new(),
-            nested_groups: Vec::new(),
+            extra: None,
+            first_prefix_bits: 0,
+            first_prefix_len: NO_INLINE_PREFIX,
         }
     }
 
-    /// Appends an IPv6 prefix to this object-group.
+    /// Returns a mutable reference to [`NetworkObjectGroupExtra`], allocating on demand.
+    pub fn extra_mut(&mut self) -> &mut NetworkObjectGroupExtra {
+        self.extra
+            .get_or_insert_with(|| Box::new(NetworkObjectGroupExtra::default()))
+    }
+
+    /// Returns the inline first IPv4 prefix, if present.
     #[must_use]
-    pub fn with_ipv6_prefix(mut self, prefix: Ipv6Prefix) -> Self {
-        self.ipv6_prefixes.push(prefix);
+    pub const fn first_prefix(&self) -> Option<Ipv4Prefix> {
+        if self.first_prefix_len == NO_INLINE_PREFIX {
+            None
+        } else {
+            match Ipv4Prefix::new(
+                Ipv4Addr::from_bits(self.first_prefix_bits),
+                self.first_prefix_len,
+            ) {
+                Ok(p) => Some(p),
+                Err(_) => None,
+            }
+        }
+    }
+
+    /// Returns `true` when at least one IPv4 prefix is configured.
+    #[must_use]
+    pub const fn has_prefixes(&self) -> bool {
+        self.first_prefix_len != NO_INLINE_PREFIX
+    }
+
+    /// Returns the total number of directly configured IPv4 prefixes.
+    #[must_use]
+    pub fn prefix_count(&self) -> usize {
+        if self.first_prefix_len == NO_INLINE_PREFIX {
+            0
+        } else {
+            1 + self.extra.as_deref().map_or(0, |e| e.extra_prefixes.len())
+        }
+    }
+
+    /// Returns an iterator over all directly configured IPv4 prefixes in order.
+    pub fn prefixes(&self) -> NetworkObjectGroupPrefixesIter<'_> {
+        NetworkObjectGroupPrefixesIter {
+            first: self.first_prefix(),
+            rest: self
+                .extra
+                .as_deref()
+                .map_or_else(|| [].iter(), |e| e.extra_prefixes.iter()),
+        }
+    }
+
+    /// Collects all directly configured IPv4 prefixes into a `Vec<Ipv4Prefix>`.
+    #[must_use]
+    pub fn prefixes_vec(&self) -> Vec<Ipv4Prefix> {
+        self.prefixes().collect()
+    }
+
+    /// Appends an IPv4 prefix to this object-group.
+    pub fn push_prefix(&mut self, prefix: Ipv4Prefix) {
+        if self.first_prefix_len == NO_INLINE_PREFIX {
+            self.first_prefix_bits = prefix.addr().to_bits();
+            self.first_prefix_len = prefix.prefix_len();
+        } else {
+            self.extra_mut().extra_prefixes.push(prefix);
+        }
+    }
+
+    /// Appends an IPv4 prefix only if it is not already present.
+    pub fn push_prefix_unique(&mut self, prefix: Ipv4Prefix) {
+        if !self.prefixes().any(|p| p == prefix) {
+            self.push_prefix(prefix);
+        }
+    }
+
+    /// Appends multiple IPv4 prefixes to this object-group.
+    pub fn extend_prefixes(&mut self, iter: impl IntoIterator<Item = Ipv4Prefix>) {
+        for p in iter {
+            self.push_prefix(p);
+        }
+    }
+
+    /// Replaces all directly configured IPv4 prefixes.
+    pub fn set_prefixes(&mut self, prefixes: impl IntoIterator<Item = Ipv4Prefix>) {
+        self.first_prefix_bits = 0;
+        self.first_prefix_len = NO_INLINE_PREFIX;
+        if let Some(ex) = &mut self.extra {
+            ex.extra_prefixes.clear();
+        }
+        self.extend_prefixes(prefixes);
+    }
+
+    /// Appends an IPv4 prefix (fluent builder).
+    #[must_use]
+    pub fn with_prefix(mut self, prefix: Ipv4Prefix) -> Self {
+        self.push_prefix(prefix);
         self
     }
 
-    /// Appends an FQDN or wildcard-FQDN hostname to this object-group.
+    /// Returns the directly configured IPv6 prefixes.
     #[must_use]
-    pub fn with_fqdn(mut self, fqdn: impl Into<String>) -> Self {
-        self.fqdns.push(fqdn.into());
+    pub fn ipv6_prefixes(&self) -> &[Ipv6Prefix] {
+        self.extra
+            .as_deref()
+            .map_or(&[], |e| e.ipv6_prefixes.as_slice())
+    }
+
+    /// Returns the directly configured FQDN / wildcard-FQDN hostnames.
+    #[must_use]
+    pub fn fqdns(&self) -> &[SharedStr] {
+        self.extra.as_deref().map_or(&[], |e| e.fqdns.as_slice())
+    }
+
+    /// Returns the names of nested [`NetworkObjectGroup`]s.
+    #[must_use]
+    pub fn nested_groups(&self) -> &[SharedStr] {
+        self.extra
+            .as_deref()
+            .map_or(&[], |e| e.nested_groups.as_slice())
+    }
+
+    /// Appends an IPv6 prefix to this object-group (fluent builder).
+    #[must_use]
+    pub fn with_ipv6_prefix(mut self, prefix: Ipv6Prefix) -> Self {
+        self.extra_mut().ipv6_prefixes.push(prefix);
         self
+    }
+
+    /// Appends an FQDN or wildcard-FQDN hostname to this object-group (fluent builder).
+    #[must_use]
+    pub fn with_fqdn(mut self, fqdn: impl Into<SharedStr>) -> Self {
+        self.extra_mut().fqdns.push(fqdn.into());
+        self
+    }
+
+    /// Appends a nested object-group name (fluent builder).
+    #[must_use]
+    pub fn with_nested_group(mut self, nested: impl Into<SharedStr>) -> Self {
+        self.extra_mut().nested_groups.push(nested.into());
+        self
+    }
+
+    /// Drops empty overflow storage and shrinks internal vector capacities.
+    pub fn shrink_to_fit(&mut self) {
+        if let Some(ex) = &mut self.extra {
+            if ex.is_empty() {
+                self.extra = None;
+            } else {
+                ex.shrink_to_fit();
+            }
+        }
     }
 }
 
@@ -100,9 +377,9 @@ impl Default for ServiceObjectEntry {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ServiceObjectGroup {
-    /// Canonical object-group name.
+    /// Canonical object-group name (intern-friendly `SharedStr`).
     #[serde(default)]
-    pub name: String,
+    pub name: SharedStr,
     /// Directly configured protocol/port/ICMP entries.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub entries: Vec<ServiceObjectEntry>,
@@ -113,7 +390,7 @@ pub struct ServiceObjectGroup {
 
 impl ServiceObjectGroup {
     /// Creates an empty [`ServiceObjectGroup`] with the given name.
-    pub fn new(name: impl Into<String>) -> Self {
+    pub fn new(name: impl Into<SharedStr>) -> Self {
         Self {
             name: name.into(),
             entries: Vec::new(),

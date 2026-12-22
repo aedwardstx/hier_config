@@ -1838,7 +1838,7 @@ mod tests {
             model.switching_mut().vlans.insert(v, NeutralVlan::new(v));
             let mut svi = NeutralInterface::new(format!("Vlan{v}"));
             svi.l2_mut().mode = Some(SwitchportMode::Routed);
-            model.interfaces.insert(svi.name.clone(), svi);
+            model.interfaces.insert(svi.name.to_string(), svi);
         }
         model.switching_mut().stp = Some(stp);
         for port in ["Ethernet1", "Ethernet2"] {
@@ -1847,12 +1847,12 @@ mod tests {
             l2.mode = Some(SwitchportMode::Trunk);
             l2.native_vlan = Some(1);
             l2.allowed_vlans = vlans.iter().copied().collect();
-            model.interfaces.insert(trunk.name.clone(), trunk);
+            model.interfaces.insert(trunk.name.to_string(), trunk);
         }
         let mut access = NeutralInterface::new("Ethernet3");
         access.l2_mut().mode = Some(SwitchportMode::Access);
         access.l2_mut().access_vlan = Some(vlans[0]);
-        model.interfaces.insert(access.name.clone(), access);
+        model.interfaces.insert(access.name.to_string(), access);
         NeutralDeviceConfig::from_model(model)
     }
 

@@ -689,8 +689,8 @@ fn rewrite_structures(
         StructureKind::FirewallPolicy => {
             if let Some(sec) = model.security.as_mut().map(Arc::make_mut) {
                 for rule_arc in &mut sec.zone_policies {
-                    if map.contains_key(rule_arc.name.as_str()) {
-                        map_in_place(&mut Arc::make_mut(rule_arc).name, map);
+                    if let Some(new_name) = map.get(rule_arc.name.as_str()) {
+                        Arc::make_mut(rule_arc).name = new_name.as_str().into();
                     }
                 }
             }
@@ -724,11 +724,14 @@ fn rewrite_ipv4_acls(model: &mut NeutralConfig, map: &BTreeMap<String, String>) 
         rekey_named_catalog_map(&mut sec.ipv4_acls, map, |acl, n| acl.name = n.to_string());
         for rule_arc in &mut sec.zone_policies {
             if rule_arc
-                .match_ipv4_acls
+                .match_ipv4_acls()
                 .iter()
                 .any(|a| map.contains_key(a.as_str()))
             {
-                map_vec(&mut Arc::make_mut(rule_arc).match_ipv4_acls, map);
+                map_vec(
+                    &mut Arc::make_mut(rule_arc).extras_mut().match_ipv4_acls,
+                    map,
+                );
             }
         }
         for rule in &mut sec.nat_rules {
@@ -736,7 +739,8 @@ fn rewrite_ipv4_acls(model: &mut NeutralConfig, map: &BTreeMap<String, String>) 
         }
     }
     for iface in model.interfaces.values_mut() {
-        if let Some(sec) = iface.security.as_deref_mut() {
+        if let Some(sec_arc) = iface.security.as_mut() {
+            let sec = Arc::make_mut(sec_arc);
             map_opt_name(&mut sec.ingress_ipv4_acl, map);
             map_opt_name(&mut sec.egress_ipv4_acl, map);
         }
@@ -859,11 +863,14 @@ fn rewrite_ipv6_acls(model: &mut NeutralConfig, map: &BTreeMap<String, String>) 
         rekey_named_catalog_map(&mut sec.ipv6_acls, map, |acl, n| acl.name = n.to_string());
         for rule_arc in &mut sec.zone_policies {
             if rule_arc
-                .match_ipv6_acls
+                .match_ipv6_acls()
                 .iter()
                 .any(|a| map.contains_key(a.as_str()))
             {
-                map_vec(&mut Arc::make_mut(rule_arc).match_ipv6_acls, map);
+                map_vec(
+                    &mut Arc::make_mut(rule_arc).extras_mut().match_ipv6_acls,
+                    map,
+                );
             }
         }
         for rule in &mut sec.nat_rules {
@@ -871,7 +878,8 @@ fn rewrite_ipv6_acls(model: &mut NeutralConfig, map: &BTreeMap<String, String>) 
         }
     }
     for iface in model.interfaces.values_mut() {
-        if let Some(sec) = iface.security.as_deref_mut() {
+        if let Some(sec_arc) = iface.security.as_mut() {
+            let sec = Arc::make_mut(sec_arc);
             map_opt_name(&mut sec.ingress_ipv6_acl, map);
             map_opt_name(&mut sec.egress_ipv6_acl, map);
         }
@@ -1166,15 +1174,19 @@ fn rewrite_network_object_groups(model: &mut NeutralConfig, map: &BTreeMap<Strin
         return;
     };
     rekey_named_catalog_map(&mut sec.network_object_groups, map, |og, n| {
-        og.name = n.to_string();
+        og.name = n.into();
     });
     for og_arc in sec.network_object_groups.values_mut() {
         if og_arc
-            .nested_groups
+            .nested_groups()
             .iter()
             .any(|g| map.contains_key(g.as_str()))
         {
-            map_vec(&mut Arc::make_mut(og_arc).nested_groups, map);
+            for item in &mut Arc::make_mut(og_arc).extra_mut().nested_groups {
+                if let Some(new_name) = map.get(item.as_str()) {
+                    *item = new_name.as_str().into();
+                }
+            }
         }
     }
     for acl in sec.ipv4_acls.values_mut().chain(sec.l2_acls.values_mut()) {
@@ -1208,7 +1220,7 @@ fn rewrite_service_object_groups(model: &mut NeutralConfig, map: &BTreeMap<Strin
         return;
     };
     rekey_named_catalog_map(&mut sec.service_object_groups, map, |sog, n| {
-        sog.name = n.to_string();
+        sog.name = n.into();
     });
     for sog_arc in sec.service_object_groups.values_mut() {
         if sog_arc
@@ -1279,7 +1291,8 @@ fn rewrite_pbr_policies(model: &mut NeutralConfig, map: &BTreeMap<String, String
         });
     }
     for iface in model.interfaces.values_mut() {
-        if let Some(sec) = iface.security.as_deref_mut() {
+        if let Some(sec_arc) = iface.security.as_mut() {
+            let sec = Arc::make_mut(sec_arc);
             map_opt_name(&mut sec.pbr_policy, map);
             map_opt_name(&mut sec.ipv6_pbr_policy, map);
         }
@@ -1327,7 +1340,8 @@ fn rewrite_qos_policy_maps(model: &mut NeutralConfig, map: &BTreeMap<String, Str
         }
     }
     for iface in model.interfaces.values_mut() {
-        if let Some(svc) = iface.services.as_deref_mut() {
+        if let Some(svc_arc) = iface.services.as_mut() {
+            let svc = Arc::make_mut(svc_arc);
             map_opt_name(&mut svc.service_policy_in, map);
             map_opt_name(&mut svc.service_policy_out, map);
         }
@@ -1369,7 +1383,7 @@ fn rewrite_interfaces(model: &mut NeutralConfig, map: &BTreeMap<String, String>)
     let old_ifaces = std::mem::take(&mut model.interfaces);
     for (k, mut iface) in old_ifaces {
         let new_k = map_name(&k, map);
-        iface.name.clone_from(&new_k);
+        iface.name = new_k.as_str().into();
         if let Some(bundle) = iface.bundle_id()
             && let Some(new_name) = map.get(bundle)
         {
@@ -1381,8 +1395,8 @@ fn rewrite_interfaces(model: &mut NeutralConfig, map: &BTreeMap<String, String>)
                 map_opt_name(&mut arp.l2_interface, map);
             }
         }
-        if let Some(svc) = iface.services.as_deref_mut() {
-            for helper in &mut svc.dhcp_helpers {
+        if let Some(svc_arc) = iface.services.as_mut() {
+            for helper in &mut Arc::make_mut(svc_arc).dhcp_helpers {
                 map_opt_name(&mut helper.source_interface, map);
             }
         }
@@ -1569,8 +1583,8 @@ fn rewrite_vrfs(model: &mut NeutralConfig, map: &BTreeMap<String, String>) {
         if let Some(l3) = iface.l3.as_deref_mut() {
             map_opt_name(&mut l3.vrf, map);
         }
-        if let Some(svc) = iface.services.as_deref_mut() {
-            for helper in &mut svc.dhcp_helpers {
+        if let Some(svc_arc) = iface.services.as_mut() {
+            for helper in &mut Arc::make_mut(svc_arc).dhcp_helpers {
                 map_opt_name(&mut helper.vrf, map);
             }
         }

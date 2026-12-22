@@ -1041,69 +1041,80 @@ impl LoadedDataset {
         if let Some(lazy) = &self.lazy_snapshot {
             let stream_large_fleet = device_names.len() > 512 && !self.lazy_sources.is_empty();
             if stream_large_fleet {
-                // Stream large full-fleet hydration in bounded 16-device chunks with <= 4
-                // concurrent parsing threads directly into `NetworkSnapshot::insert_devices` so
-                // `FleetPolicyStore` interns each chunk before the next chunk is parsed and at
-                // most 4 large vendor config `Tree` ASTs exist in memory simultaneously.
-                const STREAM_CHUNK_SIZE: usize = 16;
+                // Stream large full-fleet hydration through a bounded pipelined channel with
+                // <= 4 concurrent parsing threads directly into `NetworkSnapshot::insert_devices`.
+                // Each device is interned and its duplicate heap allocations freed as soon as a
+                // worker finishes it, capping un-interned devices in flight to <= 2 * workers
+                // while overlapping parsing and interning with zero chunk-barrier stalls.
                 const STREAM_MAX_WORKERS: usize = 4;
                 let opts = LoweringOptions {
                     mode: LoweringMode::ActiveOnly,
                     retain_provenance: false,
                     retain_residual: false,
                 };
+                let all_sources: Vec<(&str, &LazyDeviceSource)> = device_names
+                    .iter()
+                    .filter_map(|name| self.lazy_sources.get(name).map(|src| (name.as_str(), src)))
+                    .collect();
                 let max_workers = std::thread::available_parallelism()
                     .map_or(STREAM_MAX_WORKERS, std::num::NonZeroUsize::get)
-                    .clamp(1, STREAM_MAX_WORKERS);
-                let parse_slice = |sub: &[(String, &LazyDeviceSource)]| {
-                    let mut local = Vec::with_capacity(sub.len());
-                    for (name, src) in sub {
-                        let file_source = match (&src.kind, &src.path) {
-                            (DetectedSourceKind::CoreCli(plat), Some(p)) => {
-                                Some((*plat, p.clone()))
+                    .clamp(1, STREAM_MAX_WORKERS)
+                    .min(all_sources.len().max(1));
+                let source_root = self.source_path.as_deref();
+                let next_idx = std::sync::atomic::AtomicUsize::new(0);
+                let (tx, rx) = std::sync::mpsc::sync_channel::<(
+                    String,
+                    NeutralDeviceConfig,
+                    Option<(Platform, PathBuf)>,
+                )>(max_workers);
+                std::thread::scope(|scope| {
+                    for _ in 0..max_workers {
+                        let tx = tx.clone();
+                        let next_idx = &next_idx;
+                        let all_sources = &all_sources;
+                        scope.spawn(move || {
+                            loop {
+                                let idx =
+                                    next_idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                let Some(&(name, src)) = all_sources.get(idx) else {
+                                    break;
+                                };
+                                let file_source = match (&src.kind, &src.path) {
+                                    (DetectedSourceKind::CoreCli(plat), Some(p)) => {
+                                        Some((*plat, p.clone()))
+                                    }
+                                    _ => None,
+                                };
+                                match hydrate_device_source_arc(src, source_root, opts) {
+                                    Ok(dev_arc) => {
+                                        let mut owned = if fast_topology {
+                                            strip_for_topology_ref(&dev_arc)
+                                        } else {
+                                            Arc::try_unwrap(dev_arc)
+                                                .unwrap_or_else(|a| (*a).clone())
+                                        };
+                                        // On large disk-backed fleets (where `DeviceSource` is
+                                        // registered for on-demand single-device hydration), drop
+                                        // Ring 2 `VendorExtension` alongside Ring 3 `ResidualConfig`
+                                        // to eliminate ~500+ MiB of unique vendor-stanza strings.
+                                        owned.vendor_ext = None;
+                                        if tx.send((name.to_owned(), owned, file_source)).is_err() {
+                                            break;
+                                        }
+                                    }
+                                    Err(err) => {
+                                        tracing::debug!(
+                                            device = %name,
+                                            error = %err,
+                                            "skipping unparseable device during streamed hydration"
+                                        );
+                                    }
+                                }
                             }
-                            _ => None,
-                        };
-                        match hydrate_device_source_arc(src, self.source_path.as_deref(), opts) {
-                            Ok(dev) => local.push((name.clone(), dev, file_source)),
-                            Err(err) => {
-                                tracing::debug!(
-                                    device = %name,
-                                    error = %err,
-                                    "skipping unparseable device during streamed hydration"
-                                );
-                            }
-                        }
+                        });
                     }
-                    local
-                };
-                for name_chunk in device_names.chunks(STREAM_CHUNK_SIZE) {
-                    let chunk_sources: Vec<(String, &LazyDeviceSource)> = name_chunk
-                        .iter()
-                        .filter_map(|name| {
-                            self.lazy_sources.get(name).map(|src| (name.clone(), src))
-                        })
-                        .collect();
-                    let workers = max_workers.min(chunk_sources.len());
-                    let parsed: Vec<_> = if workers <= 1 {
-                        parse_slice(&chunk_sources)
-                    } else {
-                        let slice_len = chunk_sources.len().div_ceil(workers);
-                        std::thread::scope(|scope| {
-                            let mut handles = Vec::with_capacity(workers);
-                            for sub in chunk_sources.chunks(slice_len) {
-                                handles.push(scope.spawn(|| parse_slice(sub)));
-                            }
-                            handles
-                                .into_iter()
-                                .filter_map(|h| h.join().ok())
-                                .flatten()
-                                .collect()
-                        })
-                    };
-
-                    let mut batch_devices = Vec::with_capacity(parsed.len());
-                    for (name, dev_arc, file_source) in parsed {
+                    drop(tx);
+                    for (name, owned, file_source) in rx {
                         if let Some((plat, p)) = file_source {
                             snap.set_device_source(
                                 name.clone(),
@@ -1113,20 +1124,9 @@ impl LoadedDataset {
                                 ),
                             );
                         }
-                        let mut owned = if fast_topology {
-                            strip_for_topology_ref(&dev_arc)
-                        } else {
-                            Arc::try_unwrap(dev_arc).unwrap_or_else(|a| (*a).clone())
-                        };
-                        // On large disk-backed fleets (where `DeviceSource` is registered for
-                        // on-demand single-device hydration), drop Ring 2 `VendorExtension`
-                        // alongside Ring 3 `ResidualConfig` to eliminate ~500+ MiB of unique
-                        // vendor-stanza strings that are unused by topology/dataplane queries.
-                        owned.vendor_ext = None;
-                        batch_devices.push((name, owned));
+                        snap.insert_devices(std::iter::once((name, owned)));
                     }
-                    snap.insert_devices(batch_devices);
-                }
+                });
             } else if cache_hydrated {
                 let hydrated: Vec<(String, Arc<NeutralDeviceConfig>)> =
                     run_parallel_chunks(device_names, |chunk| {

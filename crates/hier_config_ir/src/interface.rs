@@ -6,6 +6,7 @@
 //! for unused layers.
 
 use crate::bfd::InterfaceBfdConfig;
+use crate::catalog::SharedStr;
 use crate::eigrp_rip::EigrpInterfaceConfig;
 use crate::evpn::{FirstHopRedundancyGroup, TunnelConfig, VlanRewrite};
 use crate::ipv6_routing::Ospfv3InterfaceConfig;
@@ -305,12 +306,12 @@ impl InterfaceProtocols {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct InterfaceConfig {
-    /// Canonical interface name (e.g. `GigabitEthernet0/1`, `Ethernet1`, `ge-0/0/0.0`).
+    /// Canonical interface name (e.g. `GigabitEthernet0/1`, `Ethernet1`, `ge-0/0/0.0`), intern-friendly.
     #[serde(default)]
-    pub name: String,
-    /// Optional interface description.
+    pub name: SharedStr,
+    /// Optional interface description (intern-friendly `SharedStr`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub description: Option<Box<str>>,
+    pub description: Option<SharedStr>,
     /// Administrative status (`None` = inherit / default up, `Some(true)` = up, `Some(false)` = shutdown).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub enabled: Option<bool>,
@@ -329,18 +330,18 @@ pub struct InterfaceConfig {
     /// Layer 3 addressing, VRF, uRPF, and ARP capability (`8 B` when absent).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub l3: Option<Box<Layer3InterfaceConfig>>,
-    /// Per-interface ACL and PBR bindings (`8 B` when absent).
+    /// Per-interface ACL and PBR bindings (`8 B` when absent, `Arc`-deduplicated).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub security: Option<Box<InterfaceSecurityConfig>>,
+    pub security: Option<Arc<InterfaceSecurityConfig>>,
     /// Per-interface routing, FHRP, STP, NAC, EVPN-ESI, and BFD bindings (`8 B` when absent, `Arc`-deduplicated).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub protocols: Option<Arc<InterfaceProtocols>>,
     /// Optional GRE/IPsec tunnel configuration (`8 B` when absent).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tunnel: Option<Box<TunnelConfig>>,
-    /// Optional per-interface physical/L2/QoS/DHCP services (`8 B` when absent).
+    /// Optional per-interface physical/L2/QoS/DHCP services (`8 B` when absent, `Arc`-deduplicated).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub services: Option<Box<crate::schema::InterfaceServicesConfig>>,
+    pub services: Option<Arc<crate::schema::InterfaceServicesConfig>>,
 }
 
 /// Compatibility alias for [`InterfaceConfig`].
@@ -348,7 +349,7 @@ pub type NeutralInterface = InterfaceConfig;
 
 impl InterfaceConfig {
     /// Creates an interface with the given canonical name (`enabled: None`, defaulting to up).
-    pub fn new(name: impl Into<String>) -> Self {
+    pub fn new(name: impl Into<SharedStr>) -> Self {
         Self {
             name: name.into(),
             description: None,
@@ -380,8 +381,8 @@ impl InterfaceConfig {
     }
 
     /// Sets the interface description.
-    pub fn set_description(&mut self, desc: impl Into<String>) {
-        self.description = Some(desc.into().into_boxed_str());
+    pub fn set_description(&mut self, desc: impl Into<SharedStr>) {
+        self.description = Some(desc.into());
     }
 
     /// Returns the parent LAG/bundle interface name as `&str`, if set.
@@ -397,7 +398,7 @@ impl InterfaceConfig {
 
     /// Sets the interface description (fluent builder).
     #[must_use]
-    pub fn with_description(mut self, desc: impl Into<String>) -> Self {
+    pub fn with_description(mut self, desc: impl Into<SharedStr>) -> Self {
         self.set_description(desc);
         self
     }
@@ -503,9 +504,25 @@ impl InterfaceConfig {
         Arc::make_mut(arc)
     }
 
+    /// Returns a mutable reference to [`InterfaceSecurityConfig`], allocating or copy-on-write cloning the `Arc` on demand.
+    pub fn security_mut(&mut self) -> &mut InterfaceSecurityConfig {
+        let arc = self
+            .security
+            .get_or_insert_with(|| Arc::new(InterfaceSecurityConfig::default()));
+        Arc::make_mut(arc)
+    }
+
+    /// Returns a mutable reference to this interface's [`crate::schema::InterfaceServicesConfig`],
+    /// allocating or copy-on-write cloning the `Arc` on demand.
+    pub fn services_mut(&mut self) -> &mut crate::schema::InterfaceServicesConfig {
+        let arc = self
+            .services
+            .get_or_insert_with(|| Arc::new(crate::schema::InterfaceServicesConfig::default()));
+        Arc::make_mut(arc)
+    }
+
     /// Drops empty cold-boxed sub-structs and shrinks internal vector capacities.
     pub fn shrink_to_fit(&mut self) {
-        self.name.shrink_to_fit();
         if let Some(bundle) = &mut self.bundle_id {
             bundle.shrink_to_fit();
         }
@@ -522,8 +539,8 @@ impl InterfaceConfig {
         if let Some(sec) = &mut self.security {
             if sec.is_empty() {
                 self.security = None;
-            } else {
-                sec.shrink_to_fit();
+            } else if let Some(s) = Arc::get_mut(sec) {
+                s.shrink_to_fit();
             }
         }
         if let Some(protocols) = &mut self.protocols {
@@ -534,7 +551,11 @@ impl InterfaceConfig {
             }
         }
         if let Some(services) = &mut self.services {
-            services.shrink_to_fit();
+            if services.is_empty() {
+                self.services = None;
+            } else if let Some(svc) = Arc::get_mut(services) {
+                svc.shrink_to_fit();
+            }
         }
     }
 }
@@ -586,10 +607,6 @@ macro_rules! impl_iface_getters {
 impl_iface_box_mut! {
     /// Returns a mutable reference to [`Layer3InterfaceConfig`], allocating on demand.
     l3_mut(l3: Layer3InterfaceConfig);
-    /// Returns a mutable reference to [`InterfaceSecurityConfig`], allocating on demand.
-    security_mut(security: InterfaceSecurityConfig);
-    /// Returns a mutable reference to this interface's [`crate::schema::InterfaceServicesConfig`], allocating on demand.
-    services_mut(services: crate::schema::InterfaceServicesConfig);
 }
 
 impl_iface_getters! {

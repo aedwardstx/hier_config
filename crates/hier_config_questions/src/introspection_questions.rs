@@ -464,7 +464,7 @@ fn collect_all_defined_structures(model: &NeutralConfig) -> BTreeSet<(String, St
         insert_key_names(&mut set, "nat_pool", &sec.nat_pools);
         insert_key_names(&mut set, "security_zone", &sec.security_zones);
         for rule in &sec.zone_policies {
-            set.insert(("firewall_policy".to_string(), rule.name.clone()));
+            set.insert(("firewall_policy".to_string(), rule.name.to_string()));
         }
     }
     if let Some(svc) = model.services.as_deref() {

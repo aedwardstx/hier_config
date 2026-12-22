@@ -2145,13 +2145,16 @@ fn merge_hydrated_model(target: &mut NeutralConfig, promoted: NeutralConfig) {
                 application_groups,
         );
         if !p_sec.zone_policies.is_empty() {
-            let existing: BTreeSet<String> =
-                t_sec.zone_policies.iter().map(|r| r.name.clone()).collect();
+            let existing: BTreeSet<String> = t_sec
+                .zone_policies
+                .iter()
+                .map(|r| r.name.to_string())
+                .collect();
             t_sec.zone_policies.extend(
                 p_sec
                     .zone_policies
                     .into_iter()
-                    .filter(|r| !existing.contains(&r.name)),
+                    .filter(|r| !existing.contains(r.name.as_str())),
             );
         }
     }
@@ -2178,10 +2181,10 @@ mod tests {
     use hier_config_ir::{NetworkObjectGroup, StructureId, StructureKind};
 
     fn make_net_group(name: &str, ip: [u8; 4], len: u8) -> Arc<NetworkObjectGroup> {
-        let mut grp = NetworkObjectGroup::new(name);
-        grp.prefixes
-            .push(Ipv4Prefix::new(Ipv4Addr::from(ip), len).expect("valid prefix"));
-        Arc::new(grp)
+        Arc::new(
+            NetworkObjectGroup::new(name)
+                .with_prefix(Ipv4Prefix::new(Ipv4Addr::from(ip), len).expect("valid prefix")),
+        )
     }
 
     fn device_with_net_group(name: &str, grp: Arc<NetworkObjectGroup>) -> NeutralDeviceConfig {

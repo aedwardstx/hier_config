@@ -1399,7 +1399,7 @@ fn seed_ospf_eigrp_connected_routes(
                         continue;
                     }
                     let nh = RibNextHop::Connected {
-                        interface: iface.name.clone(),
+                        interface: iface.name.to_string(),
                     };
                     push_ospf_seeded_external(
                         prefix,

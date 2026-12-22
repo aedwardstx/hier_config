@@ -1,12 +1,15 @@
 //! Vendor-neutral Security Zone, Zone Policy Rule, and Stateful Firewall Session
 //! configuration primitives.
 
-use crate::catalog::SharedStrSet;
+use crate::catalog::{SharedStr, SharedStrSet};
 use crate::primitives::{IpPrefix, IpProtocol, PortRange};
 use crate::schema::AclAction;
-use serde::{Deserialize, Serialize};
+use serde::ser::SerializeStruct;
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::sync::{Arc, OnceLock, RwLock};
+use std::sync::{Arc, LazyLock, OnceLock, RwLock};
+
+static EMPTY_SHARED_STR_SET: LazyLock<SharedStrSet> = LazyLock::new(SharedStrSet::new);
 
 const fn default_true() -> bool {
     true
@@ -56,103 +59,299 @@ impl SecurityZone {
     }
 }
 
-/// Ordered zone-to-zone firewall policy rule.
+/// Cold/rare selector fields of a [`ZonePolicyRule`], heap-boxed (`8 B` when absent)
+/// so the 90%+ of enterprise firewall rules that match only zones, object groups, and
+/// named applications pay `<= 128 B` total.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ZonePolicyRuleExtras {
+    /// Source IP prefixes matched by this rule (empty matches any source IP).
+    pub src_prefixes: Vec<IpPrefix>,
+    /// Destination IP prefixes matched by this rule (empty matches any destination IP).
+    pub dst_prefixes: Vec<IpPrefix>,
+    /// IP protocols matched by this rule (empty matches any protocol).
+    pub ip_protocols: Vec<IpProtocol>,
+    /// Destination L4 port ranges matched by this rule (empty matches any destination port).
+    pub dst_ports: Vec<PortRange>,
+    /// Optional Internet Service Database (ISDB) / `SaaS` service names referenced
+    /// by this rule (e.g. `FortiOS` `set internet-service-name "Microsoft-Office365"`).
+    pub internet_services: SharedStrSet,
+    /// Optional L7 webfilter / URL-filter profile attached to this rule
+    /// (e.g. `FortiOS` `set webfilter-profile "corporate-web"`).
+    pub webfilter_profile: Option<SharedStr>,
+    /// Ordered IPv4 ACL names attached to this rule (e.g. IOS ZBFW `match access-group [name] <acl>`, #1260).
+    pub match_ipv4_acls: Vec<String>,
+    /// Ordered IPv6 ACL names attached to this rule (`match ipv6 access-group <acl>`, #1260).
+    pub match_ipv6_acls: Vec<String>,
+}
+
+impl ZonePolicyRuleExtras {
+    /// Returns `true` when all cold selector fields are empty/unset.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.src_prefixes.is_empty()
+            && self.dst_prefixes.is_empty()
+            && self.ip_protocols.is_empty()
+            && self.dst_ports.is_empty()
+            && self.internet_services.is_empty()
+            && self.webfilter_profile.is_none()
+            && self.match_ipv4_acls.is_empty()
+            && self.match_ipv6_acls.is_empty()
+    }
+
+    /// Shrinks internal vector and string capacities to fit.
+    pub fn shrink_to_fit(&mut self) {
+        self.src_prefixes.shrink_to_fit();
+        self.dst_prefixes.shrink_to_fit();
+        self.ip_protocols.shrink_to_fit();
+        self.dst_ports.shrink_to_fit();
+        self.match_ipv4_acls.shrink_to_fit();
+        for acl in &mut self.match_ipv4_acls {
+            acl.shrink_to_fit();
+        }
+        self.match_ipv6_acls.shrink_to_fit();
+        for acl in &mut self.match_ipv6_acls {
+            acl.shrink_to_fit();
+        }
+    }
+}
+
+/// Ordered zone-to-zone firewall policy rule (`<= 112 B` inline stack footprint).
 ///
 /// Empty selector collections (`src_zones`, `dst_zones`, `src_prefixes`, `dst_prefixes`,
 /// `ip_protocols`, `dst_ports`, `applications`) act as wildcards matching any value
 /// for that dimension.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 #[expect(clippy::struct_excessive_bools)]
-#[serde(deny_unknown_fields)]
 pub struct ZonePolicyRule {
-    /// Policy rule identifier or name.
-    pub name: String,
+    /// Policy rule identifier or name (intern-friendly `SharedStr`).
+    pub name: SharedStr,
     /// Source security zones matched by this rule (empty or `"any"` matches any source zone).
-    #[serde(default, skip_serializing_if = "SharedStrSet::is_empty")]
     pub src_zones: SharedStrSet,
     /// Destination security zones matched by this rule (empty or `"any"` matches any destination zone).
-    #[serde(default, skip_serializing_if = "SharedStrSet::is_empty")]
     pub dst_zones: SharedStrSet,
-    /// Source IP prefixes matched by this rule (empty matches any source IP).
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub src_prefixes: Vec<IpPrefix>,
-    /// Destination IP prefixes matched by this rule (empty matches any destination IP).
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub dst_prefixes: Vec<IpPrefix>,
-    /// IP protocols matched by this rule (empty matches any protocol).
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub ip_protocols: Vec<IpProtocol>,
-    /// Destination L4 port ranges matched by this rule (empty matches any destination port).
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub dst_ports: Vec<PortRange>,
     /// Named vendor service/application selectors (e.g. `HTTPS`, `junos-ssh`, `ALL`).
-    #[serde(default, skip_serializing_if = "SharedStrSet::is_empty")]
     pub applications: SharedStrSet,
     /// Optional source network object-group names referenced by this rule.
-    #[serde(default, skip_serializing_if = "SharedStrSet::is_empty")]
     pub src_object_groups: SharedStrSet,
     /// Optional destination network object-group names referenced by this rule.
-    #[serde(default, skip_serializing_if = "SharedStrSet::is_empty")]
     pub dst_object_groups: SharedStrSet,
-    /// Optional Internet Service Database (ISDB) / `SaaS` service names referenced
-    /// by this rule (e.g. `FortiOS` `set internet-service-name "Microsoft-Office365"`).
-    #[serde(default, skip_serializing_if = "SharedStrSet::is_empty")]
-    pub internet_services: SharedStrSet,
-    /// Optional L7 webfilter / URL-filter profile attached to this rule
-    /// (e.g. `FortiOS` `set webfilter-profile "corporate-web"`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub webfilter_profile: Option<String>,
+    /// Cold-boxed rare selectors (`src_prefixes`, `dst_prefixes`, `ip_protocols`, `dst_ports`,
+    /// `internet_services`, `webfilter_profile`, `match_ipv4_acls`, `match_ipv6_acls`).
+    pub extras: Option<Box<ZonePolicyRuleExtras>>,
     /// Whether the source address selector (`src_prefixes` / `src_object_groups`) is negated
     /// (e.g. `FortiOS` `set srcaddr-negate enable`).
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub negate_src_addresses: bool,
     /// Whether the destination address selector (`dst_prefixes` / `dst_object_groups`) is negated
     /// (e.g. `FortiOS` `set dstaddr-negate enable`).
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub negate_dst_addresses: bool,
     /// Whether the service/application selector (`ip_protocols`, `dst_ports`, `applications`)
     /// is negated (e.g. `FortiOS` `set service-negate enable`).
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub negate_services: bool,
     /// Permit or deny decision when this rule matches.
     pub action: AclAction,
     /// Administrative status (`true` = enabled, `false` = disabled e.g. `set status disable`).
-    #[serde(default = "default_true")]
     pub enabled: bool,
     /// Whether a forward permit creates a stateful firewall session entry.
-    #[serde(default = "default_true")]
     pub stateful: bool,
     /// Whether matches on this rule are logged.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub log: bool,
-    /// Ordered IPv4 ACL names attached to this rule (e.g. IOS ZBFW `match access-group [name] <acl>`, #1260).
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub match_ipv4_acls: Vec<String>,
-    /// Ordered IPv6 ACL names attached to this rule (`match ipv6 access-group <acl>`, #1260).
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub match_ipv6_acls: Vec<String>,
     /// When `true` (`class-map type inspect match-all`), requires both protocol/application
     /// selectors AND attached ACL selectors to permit the packet (#1260).
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub match_all_selectors: bool,
+}
+
+#[derive(Deserialize)]
+#[expect(clippy::struct_excessive_bools)]
+#[serde(deny_unknown_fields)]
+struct ZonePolicyRuleWire {
+    /// Policy rule identifier or name.
+    name: SharedStr,
+    /// Source security zones matched by this rule (empty or `"any"` matches any source zone).
+    #[serde(default)]
+    src_zones: SharedStrSet,
+    /// Destination security zones matched by this rule (empty or `"any"` matches any destination zone).
+    #[serde(default)]
+    dst_zones: SharedStrSet,
+    /// Source IP prefixes matched by this rule (empty matches any source IP).
+    #[serde(default)]
+    src_prefixes: Vec<IpPrefix>,
+    /// Destination IP prefixes matched by this rule (empty matches any destination IP).
+    #[serde(default)]
+    dst_prefixes: Vec<IpPrefix>,
+    /// IP protocols matched by this rule (empty matches any protocol).
+    #[serde(default)]
+    ip_protocols: Vec<IpProtocol>,
+    /// Destination L4 port ranges matched by this rule (empty matches any destination port).
+    #[serde(default)]
+    dst_ports: Vec<PortRange>,
+    /// Named vendor service/application selectors (e.g. `HTTPS`, `junos-ssh`, `ALL`).
+    #[serde(default)]
+    applications: SharedStrSet,
+    /// Optional source network object-group names referenced by this rule.
+    #[serde(default)]
+    src_object_groups: SharedStrSet,
+    /// Optional destination network object-group names referenced by this rule.
+    #[serde(default)]
+    dst_object_groups: SharedStrSet,
+    /// Optional Internet Service Database (ISDB) / `SaaS` service names referenced
+    /// by this rule (e.g. `FortiOS` `set internet-service-name "Microsoft-Office365"`).
+    #[serde(default)]
+    internet_services: SharedStrSet,
+    /// Optional L7 webfilter / URL-filter profile attached to this rule
+    /// (e.g. `FortiOS` `set webfilter-profile "corporate-web"`).
+    #[serde(default)]
+    webfilter_profile: Option<SharedStr>,
+    /// Whether the source address selector (`src_prefixes` / `src_object_groups`) is negated
+    /// (e.g. `FortiOS` `set srcaddr-negate enable`).
+    #[serde(default)]
+    negate_src_addresses: bool,
+    /// Whether the destination address selector (`dst_prefixes` / `dst_object_groups`) is negated
+    /// (e.g. `FortiOS` `set dstaddr-negate enable`).
+    #[serde(default)]
+    negate_dst_addresses: bool,
+    /// Whether the service/application selector (`ip_protocols`, `dst_ports`, `applications`)
+    /// is negated (e.g. `FortiOS` `set service-negate enable`).
+    #[serde(default)]
+    negate_services: bool,
+    /// Permit or deny decision when this rule matches.
+    action: AclAction,
+    /// Administrative status (`true` = enabled, `false` = disabled e.g. `set status disable`).
+    #[serde(default = "default_true")]
+    enabled: bool,
+    /// Whether a forward permit creates a stateful firewall session entry.
+    #[serde(default = "default_true")]
+    stateful: bool,
+    /// Whether matches on this rule are logged.
+    #[serde(default)]
+    log: bool,
+    /// Ordered IPv4 ACL names attached to this rule (e.g. IOS ZBFW `match access-group [name] <acl>`, #1260).
+    #[serde(default)]
+    match_ipv4_acls: Vec<String>,
+    /// Ordered IPv6 ACL names attached to this rule (`match ipv6 access-group <acl>`, #1260).
+    #[serde(default)]
+    match_ipv6_acls: Vec<String>,
+    /// When `true` (`class-map type inspect match-all`), requires both protocol/application
+    /// selectors AND attached ACL selectors to permit the packet (#1260).
+    #[serde(default)]
+    match_all_selectors: bool,
+}
+
+impl Serialize for ZonePolicyRule {
+    #[allow(clippy::cognitive_complexity)]
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut st = serializer.serialize_struct("ZonePolicyRule", 22)?;
+        st.serialize_field("name", &self.name)?;
+        if !self.src_zones.is_empty() {
+            st.serialize_field("src_zones", &self.src_zones)?;
+        }
+        if !self.dst_zones.is_empty() {
+            st.serialize_field("dst_zones", &self.dst_zones)?;
+        }
+        if let Some(ex) = self.extras.as_deref() {
+            if !ex.src_prefixes.is_empty() {
+                st.serialize_field("src_prefixes", &ex.src_prefixes)?;
+            }
+            if !ex.dst_prefixes.is_empty() {
+                st.serialize_field("dst_prefixes", &ex.dst_prefixes)?;
+            }
+            if !ex.ip_protocols.is_empty() {
+                st.serialize_field("ip_protocols", &ex.ip_protocols)?;
+            }
+            if !ex.dst_ports.is_empty() {
+                st.serialize_field("dst_ports", &ex.dst_ports)?;
+            }
+        }
+        if !self.applications.is_empty() {
+            st.serialize_field("applications", &self.applications)?;
+        }
+        if !self.src_object_groups.is_empty() {
+            st.serialize_field("src_object_groups", &self.src_object_groups)?;
+        }
+        if !self.dst_object_groups.is_empty() {
+            st.serialize_field("dst_object_groups", &self.dst_object_groups)?;
+        }
+        if let Some(ex) = self.extras.as_deref() {
+            if !ex.internet_services.is_empty() {
+                st.serialize_field("internet_services", &ex.internet_services)?;
+            }
+            if let Some(wf) = &ex.webfilter_profile {
+                st.serialize_field("webfilter_profile", wf)?;
+            }
+        }
+        if self.negate_src_addresses {
+            st.serialize_field("negate_src_addresses", &self.negate_src_addresses)?;
+        }
+        if self.negate_dst_addresses {
+            st.serialize_field("negate_dst_addresses", &self.negate_dst_addresses)?;
+        }
+        if self.negate_services {
+            st.serialize_field("negate_services", &self.negate_services)?;
+        }
+        st.serialize_field("action", &self.action)?;
+        st.serialize_field("enabled", &self.enabled)?;
+        st.serialize_field("stateful", &self.stateful)?;
+        if self.log {
+            st.serialize_field("log", &self.log)?;
+        }
+        if let Some(ex) = self.extras.as_deref() {
+            if !ex.match_ipv4_acls.is_empty() {
+                st.serialize_field("match_ipv4_acls", &ex.match_ipv4_acls)?;
+            }
+            if !ex.match_ipv6_acls.is_empty() {
+                st.serialize_field("match_ipv6_acls", &ex.match_ipv6_acls)?;
+            }
+        }
+        if self.match_all_selectors {
+            st.serialize_field("match_all_selectors", &self.match_all_selectors)?;
+        }
+        st.end()
+    }
+}
+
+impl<'de> Deserialize<'de> for ZonePolicyRule {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let w = ZonePolicyRuleWire::deserialize(deserializer)?;
+        let extras = ZonePolicyRuleExtras {
+            src_prefixes: w.src_prefixes,
+            dst_prefixes: w.dst_prefixes,
+            ip_protocols: w.ip_protocols,
+            dst_ports: w.dst_ports,
+            internet_services: w.internet_services,
+            webfilter_profile: w.webfilter_profile,
+            match_ipv4_acls: w.match_ipv4_acls,
+            match_ipv6_acls: w.match_ipv6_acls,
+        };
+        Ok(Self {
+            name: w.name,
+            src_zones: w.src_zones,
+            dst_zones: w.dst_zones,
+            applications: w.applications,
+            src_object_groups: w.src_object_groups,
+            dst_object_groups: w.dst_object_groups,
+            extras: (!extras.is_empty()).then(|| Box::new(extras)),
+            negate_src_addresses: w.negate_src_addresses,
+            negate_dst_addresses: w.negate_dst_addresses,
+            negate_services: w.negate_services,
+            action: w.action,
+            enabled: w.enabled,
+            stateful: w.stateful,
+            log: w.log,
+            match_all_selectors: w.match_all_selectors,
+        })
+    }
 }
 
 impl ZonePolicyRule {
     /// Creates a new stateful [`ZonePolicyRule`] with the given name and action.
-    pub fn new(name: impl Into<String>, action: AclAction) -> Self {
+    pub fn new(name: impl Into<SharedStr>, action: AclAction) -> Self {
         Self {
             name: name.into(),
             src_zones: SharedStrSet::new(),
             dst_zones: SharedStrSet::new(),
-            src_prefixes: Vec::new(),
-            dst_prefixes: Vec::new(),
-            ip_protocols: Vec::new(),
-            dst_ports: Vec::new(),
             applications: SharedStrSet::new(),
             src_object_groups: SharedStrSet::new(),
             dst_object_groups: SharedStrSet::new(),
-            internet_services: SharedStrSet::new(),
-            webfilter_profile: None,
+            extras: None,
             negate_src_addresses: false,
             negate_dst_addresses: false,
             negate_services: false,
@@ -160,9 +359,88 @@ impl ZonePolicyRule {
             enabled: true,
             stateful: true,
             log: false,
-            match_ipv4_acls: Vec::new(),
-            match_ipv6_acls: Vec::new(),
             match_all_selectors: false,
+        }
+    }
+
+    /// Returns a mutable reference to [`ZonePolicyRuleExtras`], allocating on demand.
+    pub fn extras_mut(&mut self) -> &mut ZonePolicyRuleExtras {
+        self.extras
+            .get_or_insert_with(|| Box::new(ZonePolicyRuleExtras::default()))
+    }
+
+    /// Returns the source IP prefixes matched by this rule.
+    #[must_use]
+    pub fn src_prefixes(&self) -> &[IpPrefix] {
+        self.extras
+            .as_deref()
+            .map_or(&[], |e| e.src_prefixes.as_slice())
+    }
+
+    /// Returns the destination IP prefixes matched by this rule.
+    #[must_use]
+    pub fn dst_prefixes(&self) -> &[IpPrefix] {
+        self.extras
+            .as_deref()
+            .map_or(&[], |e| e.dst_prefixes.as_slice())
+    }
+
+    /// Returns the IP protocols matched by this rule.
+    #[must_use]
+    pub fn ip_protocols(&self) -> &[IpProtocol] {
+        self.extras
+            .as_deref()
+            .map_or(&[], |e| e.ip_protocols.as_slice())
+    }
+
+    /// Returns the destination L4 port ranges matched by this rule.
+    #[must_use]
+    pub fn dst_ports(&self) -> &[PortRange] {
+        self.extras
+            .as_deref()
+            .map_or(&[], |e| e.dst_ports.as_slice())
+    }
+
+    /// Returns the Internet Service Database (ISDB) selectors matched by this rule.
+    #[must_use]
+    pub fn internet_services(&self) -> &SharedStrSet {
+        self.extras
+            .as_deref()
+            .map_or(&*EMPTY_SHARED_STR_SET, |e| &e.internet_services)
+    }
+
+    /// Returns the optional L7 webfilter / URL-filter profile name attached to this rule.
+    #[must_use]
+    pub fn webfilter_profile(&self) -> Option<&str> {
+        self.extras
+            .as_deref()
+            .and_then(|e| e.webfilter_profile.as_deref())
+    }
+
+    /// Returns the ordered IPv4 ACL names attached to this rule.
+    #[must_use]
+    pub fn match_ipv4_acls(&self) -> &[String] {
+        self.extras
+            .as_deref()
+            .map_or(&[], |e| e.match_ipv4_acls.as_slice())
+    }
+
+    /// Returns the ordered IPv6 ACL names attached to this rule.
+    #[must_use]
+    pub fn match_ipv6_acls(&self) -> &[String] {
+        self.extras
+            .as_deref()
+            .map_or(&[], |e| e.match_ipv6_acls.as_slice())
+    }
+
+    /// Drops empty cold-boxed `extras` and shrinks internal vector capacities.
+    pub fn shrink_to_fit(&mut self) {
+        if let Some(ex) = &mut self.extras {
+            if ex.is_empty() {
+                self.extras = None;
+            } else {
+                ex.shrink_to_fit();
+            }
         }
     }
 
@@ -177,27 +455,56 @@ impl ZonePolicyRule {
         with_src_object_group => src_object_groups,
         /// Adds a destination network object-group reference.
         with_dst_object_group => dst_object_groups,
-        /// Adds an Internet Service Database (ISDB) selector.
-        with_internet_service => internet_services,
     );
 
-    impl_ir_builders!(push_val:
-        /// Adds a source IP prefix selector.
-        with_src_prefix => src_prefixes: IpPrefix,
-        /// Adds a destination IP prefix selector.
-        with_dst_prefix => dst_prefixes: IpPrefix,
-        /// Adds an IP protocol selector.
-        with_ip_protocol => ip_protocols: IpProtocol,
-        /// Adds a destination port range selector.
-        with_dst_port => dst_ports: PortRange,
-    );
+    /// Adds an Internet Service Database (ISDB) selector.
+    #[must_use]
+    pub fn with_internet_service(mut self, service: impl Into<String>) -> Self {
+        self.extras_mut().internet_services.insert(service);
+        self
+    }
 
-    impl_ir_builders!(push_str:
-        /// Attaches an IPv4 ACL name (`match access-group [name] <acl>`) to this rule (#1260).
-        with_match_ipv4_acl => match_ipv4_acls,
-        /// Attaches an IPv6 ACL name (`match ipv6 access-group <acl>`) to this rule (#1260).
-        with_match_ipv6_acl => match_ipv6_acls,
-    );
+    /// Adds a source IP prefix selector.
+    #[must_use]
+    pub fn with_src_prefix(mut self, prefix: IpPrefix) -> Self {
+        self.extras_mut().src_prefixes.push(prefix);
+        self
+    }
+
+    /// Adds a destination IP prefix selector.
+    #[must_use]
+    pub fn with_dst_prefix(mut self, prefix: IpPrefix) -> Self {
+        self.extras_mut().dst_prefixes.push(prefix);
+        self
+    }
+
+    /// Adds an IP protocol selector.
+    #[must_use]
+    pub fn with_ip_protocol(mut self, proto: IpProtocol) -> Self {
+        self.extras_mut().ip_protocols.push(proto);
+        self
+    }
+
+    /// Adds a destination port range selector.
+    #[must_use]
+    pub fn with_dst_port(mut self, port: PortRange) -> Self {
+        self.extras_mut().dst_ports.push(port);
+        self
+    }
+
+    /// Attaches an IPv4 ACL name (`match access-group [name] <acl>`) to this rule (#1260).
+    #[must_use]
+    pub fn with_match_ipv4_acl(mut self, acl: impl Into<String>) -> Self {
+        self.extras_mut().match_ipv4_acls.push(acl.into());
+        self
+    }
+
+    /// Attaches an IPv6 ACL name (`match ipv6 access-group <acl>`) to this rule (#1260).
+    #[must_use]
+    pub fn with_match_ipv6_acl(mut self, acl: impl Into<String>) -> Self {
+        self.extras_mut().match_ipv6_acls.push(acl.into());
+        self
+    }
 
     impl_ir_builders!(set_bool:
         /// Sets whether the source address selector is negated (`srcaddr-negate`).
@@ -218,8 +525,8 @@ impl ZonePolicyRule {
 
     /// Attaches an L7 webfilter / URL-filter profile name to this rule.
     #[must_use]
-    pub fn with_webfilter_profile(mut self, profile: impl Into<String>) -> Self {
-        self.webfilter_profile = Some(profile.into());
+    pub fn with_webfilter_profile(mut self, profile: impl Into<SharedStr>) -> Self {
+        self.extras_mut().webfilter_profile = Some(profile.into());
         self
     }
 

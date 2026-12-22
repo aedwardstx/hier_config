@@ -588,7 +588,7 @@ fn apply_panorama_dg_chain_to_model(
             let mut lowered =
                 lower_panorama_rule(rule, &resolved_addrs, &resolved_groups, &resolved_svcs);
             if let Some(vsys) = vsys_prefix {
-                lowered.name = format!("{vsys}::{}", lowered.name);
+                lowered.name = format!("{vsys}::{}", lowered.name).into();
             }
             model.security_mut().zone_policies.push(Arc::new(lowered));
         }
@@ -732,7 +732,7 @@ pub fn flatten_fortimanager_device_with_base(
     // Populate network_object_groups with resolved per-device prefixes.
     for (name, prefixes) in &resolved_addrs {
         let mut grp = NetworkObjectGroup::new(name.clone());
-        grp.prefixes.clone_from(prefixes);
+        grp.extend_prefixes(prefixes.iter().copied());
         insert_net_group(&mut model, name.clone(), grp);
     }
 
@@ -933,7 +933,7 @@ fn populate_panorama_object_groups(
     for (name, addr) in addrs {
         let mut grp = NetworkObjectGroup::new(name.clone());
         if let Some(pfx) = parse_host_or_cidr(&addr.ip_netmask) {
-            grp.prefixes.push(pfx);
+            grp.push_prefix(pfx);
         }
         insert_net_group(model, name.clone(), grp);
     }
@@ -941,12 +941,14 @@ fn populate_panorama_object_groups(
     for (name, group) in groups {
         let mut grp = NetworkObjectGroup::new(name.clone());
         let mut visited = BTreeSet::from([name.as_str()]);
+        let mut expanded = Vec::new();
         for member in &group.members {
             if groups.contains_key(member) {
-                grp.nested_groups.push(member.clone());
+                grp.extra_mut().nested_groups.push(member.clone().into());
             }
-            expand_panorama_addr_member(member, addrs, groups, &mut visited, &mut grp.prefixes);
+            expand_panorama_addr_member(member, addrs, groups, &mut visited, &mut expanded);
         }
+        grp.extend_prefixes(expanded);
         insert_net_group(model, name.clone(), grp);
     }
 
@@ -1000,8 +1002,12 @@ fn assign_rule_addrs(
     src: (Vec<Ipv4Prefix>, Vec<String>),
     dst: (Vec<Ipv4Prefix>, Vec<String>),
 ) {
-    zp.src_prefixes = src.0.into_iter().map(IpPrefix::V4).collect();
-    zp.dst_prefixes = dst.0.into_iter().map(IpPrefix::V4).collect();
+    if !src.0.is_empty() {
+        zp.extras_mut().src_prefixes = src.0.into_iter().map(IpPrefix::V4).collect();
+    }
+    if !dst.0.is_empty() {
+        zp.extras_mut().dst_prefixes = dst.0.into_iter().map(IpPrefix::V4).collect();
+    }
     zp.src_object_groups = src.1.into_iter().collect();
     zp.dst_object_groups = dst.1.into_iter().collect();
 }
@@ -1066,10 +1072,10 @@ fn apply_panorama_service(
     if let Some(svc) = svcs.get(svc_name) {
         let proto = parse_ip_protocol(&svc.protocol);
         if proto != IpProtocol::Any {
-            push_unique(&mut rule.ip_protocols, proto);
+            push_unique(&mut rule.extras_mut().ip_protocols, proto);
         }
         for pr in parse_port_list(&svc.dst_ports) {
-            push_unique(&mut rule.dst_ports, pr);
+            push_unique(&mut rule.extras_mut().dst_ports, pr);
         }
         return;
     }
@@ -1358,11 +1364,11 @@ fn apply_well_known_service(service: &str, rule: &mut ZonePolicyRule) {
         "icmp" | "ping" | "all_icmp" => (IpProtocol::Icmp, None),
         _ => return,
     };
-    push_unique(&mut rule.ip_protocols, proto);
+    push_unique(&mut rule.extras_mut().ip_protocols, proto);
     if let Some(p) = port
         && let Ok(pr) = PortRange::new(p, p)
     {
-        push_unique(&mut rule.dst_ports, pr);
+        push_unique(&mut rule.extras_mut().dst_ports, pr);
     }
 }
 

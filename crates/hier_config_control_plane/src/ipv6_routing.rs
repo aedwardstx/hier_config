@@ -269,7 +269,7 @@ fn find_ospfv3_af_iface_cfg<'a>(
     for proc in &model.routing.ospfv3_processes {
         if proc.vrf == vrf
             && proc.address_family == af
-            && let Some(cfg) = proc.interfaces.get(&iface.name)
+            && let Some(cfg) = proc.interfaces.get(iface.name.as_str())
         {
             return Some((cfg, cfg.passive || proc.is_interface_passive(&iface.name)));
         }

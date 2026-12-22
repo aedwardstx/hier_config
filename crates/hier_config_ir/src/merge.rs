@@ -298,7 +298,7 @@ macro_rules! merge_struct {
         $ty {
             $($($cp: $o.$cp,)*)?
             $($($cl: $o.$cl.clone(),)*)?
-            $($($sn: non_empty_str(&$b.$sn, &$o.$sn),)*)?
+            $($($sn: non_empty_str(&$b.$sn, &$o.$sn).into(),)*)?
             $($($op: $o.$op.or($b.$op),)*)?
             $($($oc: opt_or($b.$oc.as_ref(), $o.$oc.as_ref()),)*)?
             $($($bo: $b.$bo || $o.$bo,)*)?
@@ -726,9 +726,9 @@ fn merge_interface(
         custom: {
             l2: merge_opt_arc(b.l2.as_ref(), o.l2.as_ref(), merge_l2),
             l3: merge_opt_box(b.l3.as_deref(), o.l3.as_deref(), |x, y| merge_l3(x, y, p)),
-            security: merge_opt_box(b.security.as_deref(), o.security.as_deref(), merge_iface_security),
+            security: merge_opt_arc(b.security.as_ref(), o.security.as_ref(), merge_iface_security),
             protocols: merge_opt_arc(b.protocols.as_ref(), o.protocols.as_ref(), |x, y| merge_iface_protocols(x, y, p)),
-            services: merge_opt_box(b.services.as_deref(), o.services.as_deref(), |x, y| merge_interface_services(x, y, p)),
+            services: merge_opt_arc(b.services.as_ref(), o.services.as_ref(), |x, y| merge_interface_services(x, y, p)),
         },
     )
 }
@@ -1093,11 +1093,12 @@ fn apply_bool_override(cfg: &mut NeutralConfig, path: &str, val: bool) {
             }
         }
         ["interfaces", iface, "services", field] => {
-            if let Some(svc) = cfg
+            if let Some(svc_arc) = cfg
                 .interfaces
                 .get_mut(*iface)
-                .and_then(|i| i.services.as_deref_mut())
+                .and_then(|i| i.services.as_mut())
             {
+                let svc = Arc::make_mut(svc_arc);
                 match *field {
                     "loop_protect" => svc.loop_protect = val,
                     "ipv6_enabled" => svc.ipv6_enabled = val,

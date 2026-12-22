@@ -119,7 +119,7 @@ fn bf_8569_svi_operational_status_consistent_for_standard_and_extended_vlans() {
             &format!("Vlan{vid}"),
             &format!("10.{}.{}.1/24", vid / 256, vid % 256),
         );
-        sw.interfaces.insert(svi.name.clone(), svi);
+        sw.interfaces.insert(svi.name.to_string(), svi);
     }
     sw.switching_mut()
         .vlans

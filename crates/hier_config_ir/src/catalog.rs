@@ -11,16 +11,222 @@
 
 use serde::de::{MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use std::borrow::Borrow;
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
 use std::collections::btree_map::{self, Entry};
 use std::fmt;
 use std::iter::Peekable;
 use std::marker::PhantomData;
-use std::ops::Index;
+use std::ops::{Deref, Index};
 use std::sync::{Arc, LazyLock};
 
+static EMPTY_STR: LazyLock<Arc<str>> = LazyLock::new(|| Arc::from(""));
 static EMPTY_STR_SLICE: LazyLock<Arc<[Arc<str>]>> = LazyLock::new(|| Arc::from([]));
+
+/// Intern-friendly immutable UTF-8 string backed by `Arc<str>` (`16 B` inline,
+/// `16 B` inside `Option<SharedStr>` via pointer-niche optimization).
+///
+/// Serializes and deserializes identically to `String`. Empty strings share a
+/// single static `Arc<str>` with zero heap allocations.
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct SharedStr(Arc<str>);
+
+impl Default for SharedStr {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SharedStr {
+    /// Creates an empty [`SharedStr`] backed by the shared static empty slice.
+    pub fn new() -> Self {
+        Self(Arc::clone(&EMPTY_STR))
+    }
+
+    /// Wraps an already-allocated (or interned) `Arc<str>`, normalizing empty
+    /// strings to the shared static empty slice.
+    pub fn from_arc(arc: Arc<str>) -> Self {
+        if arc.is_empty() {
+            Self::new()
+        } else {
+            Self(arc)
+        }
+    }
+
+    /// Returns the string contents as a `&str`.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    /// Returns a reference to the underlying `Arc<str>`.
+    pub const fn as_arc(&self) -> &Arc<str> {
+        &self.0
+    }
+
+    /// Returns `true` if `self` and `other` share the same `Arc<str>` allocation.
+    pub fn ptr_eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Deref for SharedStr {
+    type Target = str;
+
+    fn deref(&self) -> &str {
+        &self.0
+    }
+}
+
+impl AsRef<str> for SharedStr {
+    fn as_ref(&self) -> &str {
+        &self.0
+    }
+}
+
+impl Borrow<str> for SharedStr {
+    fn borrow(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Debug for SharedStr {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(&*self.0, f)
+    }
+}
+
+impl fmt::Display for SharedStr {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(&*self.0, f)
+    }
+}
+
+impl PartialEq<str> for SharedStr {
+    fn eq(&self, other: &str) -> bool {
+        &*self.0 == other
+    }
+}
+
+impl PartialEq<&str> for SharedStr {
+    fn eq(&self, other: &&str) -> bool {
+        &*self.0 == *other
+    }
+}
+
+impl PartialEq<String> for SharedStr {
+    fn eq(&self, other: &String) -> bool {
+        &*self.0 == other.as_str()
+    }
+}
+
+impl PartialEq<SharedStr> for str {
+    fn eq(&self, other: &SharedStr) -> bool {
+        self == &*other.0
+    }
+}
+
+impl PartialEq<SharedStr> for &str {
+    fn eq(&self, other: &SharedStr) -> bool {
+        *self == &*other.0
+    }
+}
+
+impl PartialEq<SharedStr> for String {
+    fn eq(&self, other: &SharedStr) -> bool {
+        self.as_str() == &*other.0
+    }
+}
+
+impl From<&str> for SharedStr {
+    fn from(s: &str) -> Self {
+        if s.is_empty() {
+            Self::new()
+        } else {
+            Self(Arc::from(s))
+        }
+    }
+}
+
+impl From<String> for SharedStr {
+    fn from(s: String) -> Self {
+        if s.is_empty() {
+            Self::new()
+        } else {
+            Self(Arc::from(s))
+        }
+    }
+}
+
+impl From<&String> for SharedStr {
+    fn from(s: &String) -> Self {
+        Self::from(s.as_str())
+    }
+}
+
+impl From<Box<str>> for SharedStr {
+    fn from(s: Box<str>) -> Self {
+        if s.is_empty() {
+            Self::new()
+        } else {
+            Self(Arc::from(s))
+        }
+    }
+}
+
+impl From<Arc<str>> for SharedStr {
+    fn from(arc: Arc<str>) -> Self {
+        Self::from_arc(arc)
+    }
+}
+
+impl From<SharedStr> for String {
+    fn from(s: SharedStr) -> Self {
+        s.0.to_string()
+    }
+}
+
+impl From<&SharedStr> for String {
+    fn from(s: &SharedStr) -> Self {
+        s.0.to_string()
+    }
+}
+
+impl From<SharedStr> for Arc<str> {
+    fn from(s: SharedStr) -> Self {
+        s.0
+    }
+}
+
+impl Serialize for SharedStr {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&self.0)
+    }
+}
+
+impl<'de> Deserialize<'de> for SharedStr {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct SharedStrVisitor;
+
+        impl Visitor<'_> for SharedStrVisitor {
+            type Value = SharedStr;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a string")
+            }
+
+            fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(SharedStr::from(v))
+            }
+
+            fn visit_string<E: serde::de::Error>(self, v: String) -> Result<Self::Value, E> {
+                Ok(SharedStr::from(v))
+            }
+        }
+
+        deserializer.deserialize_str(SharedStrVisitor)
+    }
+}
 
 /// Sorted, deduplicated string set backed by a shared `Arc<[Arc<str>]>` slice.
 ///

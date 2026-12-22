@@ -1240,10 +1240,10 @@ fn emit_interfaces(tree: &mut Tree, model: &NeutralConfig) -> Result<(), RenderE
             ios_family::add_line_f(tree, parent, "ipv6 enable")?;
         }
         for ospf in &model.routing.ospf_processes {
-            if let Some(&area) = ospf.interface_areas.get(&iface.name) {
+            if let Some(&area) = ospf.interface_areas.get(iface.name.as_str()) {
                 ios_family::add_line_f(tree, parent, &format!("ip ospf area {area}"))?;
             }
-            if let Some(&cost) = ospf.interface_costs.get(&iface.name) {
+            if let Some(&cost) = ospf.interface_costs.get(iface.name.as_str()) {
                 ios_family::add_line_f(tree, parent, &format!("ip ospf cost {cost}"))?;
             }
         }
@@ -1261,7 +1261,7 @@ fn emit_interfaces(tree: &mut Tree, model: &NeutralConfig) -> Result<(), RenderE
         crate::ipv6_routing_codecs::emit_ios_eos_interface_ospfv3(tree, parent, iface, false)?;
         if let Some(li) = model
             .multicast()
-            .and_then(|mc| mc.interfaces.get(&iface.name))
+            .and_then(|mc| mc.interfaces.get(iface.name.as_str()))
             .and_then(|i| i.pim_local_interface.as_deref())
         {
             ios_family::add_line_f(tree, parent, &format!("pim ipv4 local-interface {li}"))?;

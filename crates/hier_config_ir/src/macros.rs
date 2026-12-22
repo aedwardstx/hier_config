@@ -31,16 +31,6 @@ macro_rules! impl_ir_builders {
             }
         )*
     };
-    (push_str: $($(#[$m:meta])* $fn_name:ident => $field:ident),* $(,)?) => {
-        $(
-            $(#[$m])*
-            #[must_use]
-            pub fn $fn_name(mut self, val: impl Into<String>) -> Self {
-                self.$field.push(val.into());
-                self
-            }
-        )*
-    };
     (push_val: $($(#[$m:meta])* $fn_name:ident => $field:ident : $ty:ty),* $(,)?) => {
         $(
             $(#[$m])*

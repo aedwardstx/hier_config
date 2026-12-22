@@ -69,6 +69,7 @@ PRIMITIVE_JSON_TYPES: dict[str, dict[str, object]] = {
         "type": "array",
         "items": {"type": "integer", "minimum": 1, "maximum": 4094},
     },
+    "SharedStr": {"type": "string"},
     "SharedStrSet": {"type": "array", "items": {"type": "string"}},
     "Value": {"type": "object", "additionalProperties": True},
 }
@@ -96,6 +97,7 @@ PRIMITIVE_PY_TYPES: dict[str, str] = {
     "IpPrefix": "str",
     "SecretValue": "str",
     "VlanSet": "list[int]",
+    "SharedStr": "str",
     "SharedStrSet": "list[str]",
     "Value": "object",
 }
@@ -445,15 +447,21 @@ def parse_ir_sources(src_dir: Path = IR_SRC_DIR) -> IrCatalog:
                 alias_m.group(2).split(),
             )
 
-        # Parse pub struct & pub enum declarations.
+        # Parse pub struct & pub enum declarations (plus private `<Name>Wire` serde helpers).
         decl_pat = re.compile(
             r"((?:^\s*(?:///[^\n]*|#\[[^\]]*\])\n)*)"
-            r"^\s*pub (struct|enum) (\w+)(?:<([^>]+)>)?\s*\{",
+            r"^\s*(?:pub\s+)?(struct|enum) (\w+)(?:<([^>]+)>)?\s*\{",
             flags=re.MULTILINE,
         )
         for m in decl_pat.finditer(text):
             attrs, kind, name, generics = m.groups()
-            if "Deserialize" not in attrs and name != "NeutralConfig":
+            is_pub = bool(re.search(r"^\s*pub\s+", m.group(0), flags=re.MULTILINE))
+            if not is_pub:
+                if kind == "struct" and name.endswith("Wire") and "Deserialize" in attrs:
+                    name = name[: -len("Wire")]
+                else:
+                    continue
+            elif "Deserialize" not in attrs and name != "NeutralConfig":
                 continue
             body_start = m.end()
             body_end = _find_matching_brace(text, body_start - 1)

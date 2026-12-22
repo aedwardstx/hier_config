@@ -654,10 +654,10 @@ fn evaluate_ospf_link_compatibility(
     let local_mtu = hier_config_ir::effective_mtu(local_dev, &local_iface.name).mtu;
     let remote_mtu = hier_config_ir::effective_mtu(remote.device, &remote.iface.name).mtu;
     let local_ignores_mtu =
-        local_adv.is_some_and(|a| a.ospf_mtu_ignore.contains(&local_iface.name));
+        local_adv.is_some_and(|a| a.ospf_mtu_ignore.contains(local_iface.name.as_str()));
     let remote_ignores_mtu = remote
         .adv
-        .is_some_and(|a| a.ospf_mtu_ignore.contains(&remote.iface.name));
+        .is_some_and(|a| a.ospf_mtu_ignore.contains(remote.iface.name.as_str()));
     if (remote_mtu > local_mtu && !local_ignores_mtu)
         || (local_mtu > remote_mtu && !remote_ignores_mtu)
     {

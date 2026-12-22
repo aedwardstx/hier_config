@@ -1258,13 +1258,9 @@ mod tests {
     }
 
     fn make_net_group(name: &str, octet: u8) -> NetworkObjectGroup {
-        NetworkObjectGroup {
-            name: name.to_string(),
-            prefixes: vec![
-                Ipv4Prefix::new(Ipv4Addr::new(172, 16, octet, 0), 24).expect("valid prefix"),
-            ],
-            ..NetworkObjectGroup::default()
-        }
+        NetworkObjectGroup::new(name).with_prefix(
+            Ipv4Prefix::new(Ipv4Addr::new(172, 16, octet, 0), 24).expect("valid prefix"),
+        )
     }
 
     #[test]

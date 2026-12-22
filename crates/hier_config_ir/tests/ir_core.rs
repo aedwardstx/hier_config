@@ -176,7 +176,7 @@ impl PlatformCodec for MockIosCodec {
                     }
                 }
                 if any_modeled {
-                    model.interfaces.insert(iface.name.clone(), iface);
+                    model.interfaces.insert(iface.name.to_string(), iface);
                 }
             }
         }
@@ -580,7 +580,7 @@ fn sample_full_neutral_config() -> NeutralConfig {
         .with_ingress_ipv4_acl("EDGE_IN");
     gi01.l2_mut().mode = Some(SwitchportMode::Routed);
     gi01.l3_mut().ipv6_addresses.push(v6("2001:db8::1/64"));
-    model.interfaces.insert(gi01.name.clone(), gi01);
+    model.interfaces.insert(gi01.name.to_string(), gi01);
 
     model.security_mut().ipv4_acls.insert(
         "EDGE_IN".to_string(),
@@ -915,7 +915,7 @@ fn build_overallocated_neutral_config() -> NeutralConfig {
     let mut iface = NeutralInterface::new("GigabitEthernet0/1");
     iface.l3_mut().ipv4_addresses = Vec::with_capacity(64);
     iface.l3_mut().ipv4_addresses.push(v4("10.0.0.1/24"));
-    cfg.interfaces.insert(iface.name.clone(), iface);
+    cfg.interfaces.insert(iface.name.to_string(), iface);
 
     let mut acl = IpAccessList {
         name: "EDGE_IN".to_string(),
@@ -932,17 +932,14 @@ fn build_overallocated_neutral_config() -> NeutralConfig {
     acl.lines.push(line);
     cfg.security_mut().ipv4_acls.insert(acl.name.clone(), acl);
 
-    let mut og = NetworkObjectGroup {
-        name: "RFC1918".to_string(),
-        prefixes: Vec::with_capacity(64),
-        ipv6_prefixes: Vec::new(),
-        fqdns: Vec::new(),
-        nested_groups: Vec::with_capacity(16),
-    };
-    og.prefixes.push(v4("10.0.0.0/8"));
+    let mut og = NetworkObjectGroup::new("RFC1918");
+    og.push_prefix(v4("10.0.0.0/8"));
+    og.extra_mut().extra_prefixes = Vec::with_capacity(64);
+    og.push_prefix(v4("10.1.0.0/16"));
+    og.extra_mut().nested_groups = Vec::with_capacity(16);
     cfg.security_mut()
         .network_object_groups
-        .insert(og.name.clone(), Arc::new(og));
+        .insert(og.name.to_string(), Arc::new(og));
 
     let mut rp = RoutePolicy {
         name: "RM_IN".to_string(),
@@ -980,7 +977,7 @@ fn build_overallocated_neutral_config() -> NeutralConfig {
 
     let mut zp = Vec::with_capacity(64);
     let mut zrule = ZonePolicyRule::new("r1", AclAction::Permit);
-    zrule.src_prefixes = Vec::with_capacity(32);
+    zrule.extras_mut().src_prefixes = Vec::with_capacity(32);
     zp.push(Arc::new(zrule));
     cfg.security_mut().zone_policies = zp;
 
@@ -1008,7 +1005,12 @@ fn neutral_config_shrink_to_fit_reduces_vec_capacities_preserving_equality() {
         sec.ipv4_acls["EDGE_IN"].lines.capacity(),
         sec.ipv4_acls["EDGE_IN"].lines[0].dst_ports.capacity(),
         sec.ipv4_acls["EDGE_IN"].lines[0].src_ports.capacity(),
-        sec.network_object_groups["RFC1918"].prefixes.capacity(),
+        sec.network_object_groups["RFC1918"]
+            .extra
+            .as_deref()
+            .expect("extra")
+            .extra_prefixes
+            .capacity(),
         cfg.policy.route_policies["RM_IN"].statements.capacity(),
         cfg.policy.route_policies["RM_IN"].statements[0]
             .match_prefix_lists
@@ -1019,7 +1021,7 @@ fn neutral_config_shrink_to_fit_reduces_vec_capacities_preserving_equality() {
         cfg.routing.ospf_processes.capacity(),
         cfg.routing.ospf_processes[0].networks.capacity(),
         sec.zone_policies.capacity(),
-        sec.zone_policies[0].src_prefixes.capacity(),
+        usize::from(sec.zone_policies[0].extras.is_some()),
     ];
     assert_eq!(capacities, [1, 1, 1, 0, 1, 1, 1, 1, 1, 0, 1, 0, 1, 0]);
 }
@@ -1073,11 +1075,12 @@ fn build_mixed_active_and_orphan_config() -> NeutralConfig {
         dot1x_enabled: true,
         ..SwitchportNacPolicy::default()
     });
-    cfg.interfaces.insert(gi0.name.clone(), gi0);
+    cfg.interfaces.insert(gi0.name.to_string(), gi0);
 
     let mut shut_iface = NeutralInterface::new("GigabitEthernet0/1").with_enabled(false);
     shut_iface.security_mut().ingress_ipv6_acl = Some("SHUT_V6_ACL".to_string());
-    cfg.interfaces.insert(shut_iface.name.clone(), shut_iface);
+    cfg.interfaces
+        .insert(shut_iface.name.to_string(), shut_iface);
 
     // Active & orphan ACLs + object groups.
     let sec = cfg.security_mut();
@@ -1112,8 +1115,7 @@ fn build_mixed_active_and_orphan_config() -> NeutralConfig {
         sec.ipv6_acls.insert(name.to_string(), empty_v6_acl(name));
     }
 
-    let mut net_parent = NetworkObjectGroup::new("NET_PARENT");
-    net_parent.nested_groups.push("NET_CHILD".to_string());
+    let net_parent = NetworkObjectGroup::new("NET_PARENT").with_nested_group("NET_CHILD");
     sec.network_object_groups
         .insert("NET_PARENT".to_string(), Arc::new(net_parent));
     for name in [
@@ -1394,8 +1396,7 @@ fn active_structure_closure_handles_cycles_in_nested_groups_and_route_policies()
     );
     // Mutual cycle: G_A -> G_B -> G_A
     for (name, child) in [("G_A", "G_B"), ("G_B", "G_A")] {
-        let mut g = NetworkObjectGroup::new(name);
-        g.nested_groups.push(child.to_string());
+        let g = NetworkObjectGroup::new(name).with_nested_group(child);
         sec.network_object_groups
             .insert(name.to_string(), Arc::new(g));
     }
@@ -1529,7 +1530,7 @@ impl PlatformCodec for MockPolicyCodec {
                     }
                 }
                 consumed.mark(top_id);
-                model.interfaces.insert(iface.name.clone(), iface);
+                model.interfaces.insert(iface.name.to_string(), iface);
             } else if let Some(acl_name) = text.strip_prefix("ip access-list extended ") {
                 let acl_name = acl_name.trim().to_string();
                 let mut acl = IpAccessList {
@@ -2025,7 +2026,7 @@ fn wave_a_tristate_merge_and_identity_keyed_protocols_and_keyed_semantic_diff() 
         120,
         true,
     ));
-    ov_eth1.services = Some(Box::new(InterfaceServicesConfig {
+    ov_eth1.services = Some(Arc::new(InterfaceServicesConfig {
         voice_vlan: Some(200),
         ..InterfaceServicesConfig::default()
     }));
@@ -2802,7 +2803,7 @@ fn milestone_c_qos_policy_map_structure_graph_and_validation() {
     let mut cfg = NeutralConfig::new();
     let mut iface = InterfaceConfig::new("GigabitEthernet0/0");
     iface.services_mut().service_policy_out = Some("MISSING_PMAP".to_string());
-    cfg.interfaces.insert(iface.name.clone(), iface);
+    cfg.interfaces.insert(iface.name.to_string(), iface);
 
     let mut unused_pm = QosPolicyMap::new("UNUSED_PMAP");
     let mut cls = QosPolicyClass::new("VOICE");

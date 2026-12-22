@@ -133,7 +133,7 @@ pub(super) fn emit_unit_l3_and_filters(
     j.opt(
         &base,
         &format!("{fam} filter group"),
-        vendor_ext.and_then(|e| e.data().interface_filter_groups.get(&iface.name)),
+        vendor_ext.and_then(|e| e.data().interface_filter_groups.get(iface.name.as_str())),
     )?;
     match iface.urpf_mode() {
         Some(UrpfMode::Strict) => jf!(j, "{base} {fam} rpf-check")?,

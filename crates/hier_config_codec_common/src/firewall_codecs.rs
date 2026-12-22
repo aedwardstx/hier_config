@@ -244,18 +244,18 @@ fn format_zone_policy_services(rule: &ZonePolicyRule) -> Vec<String> {
     if !rule.applications.is_empty() {
         return rule.applications.iter().map(str::to_owned).collect();
     }
-    if rule.ip_protocols.is_empty() && rule.dst_ports.is_empty() {
+    if rule.ip_protocols().is_empty() && rule.dst_ports().is_empty() {
         return vec!["ALL".to_string()];
     }
     let mut out = Vec::new();
-    for proto in &rule.ip_protocols {
+    for proto in rule.ip_protocols() {
         match proto {
             IpProtocol::Tcp | IpProtocol::Udp => {
                 let is_tcp = matches!(proto, IpProtocol::Tcp);
-                if rule.dst_ports.is_empty() {
+                if rule.dst_ports().is_empty() {
                     out.push(if is_tcp { "TCP" } else { "UDP" }.to_string());
                 } else {
-                    for port in &rule.dst_ports {
+                    for port in rule.dst_ports() {
                         out.push(port_to_service_name(is_tcp, port.start(), port.end()));
                     }
                 }
@@ -733,25 +733,37 @@ fn lower_fortios_policy_leaf(
         "name" => {
             let name = strip_quotes(rest);
             if !name.is_empty() {
-                rule.name = name.to_string();
+                rule.name = name.into();
             }
         }
         "srcintf" => collect_fortios_policy_zones(rest, vdom, model, &mut rule.src_zones),
         "dstintf" => collect_fortios_policy_zones(rest, vdom, model, &mut rule.dst_zones),
-        "srcaddr" | "srcaddr6" => collect_fortios_policy_addrs(
-            rest,
-            vdom,
-            address_book,
-            &mut rule.src_prefixes,
-            &mut rule.src_object_groups,
-        ),
-        "dstaddr" | "dstaddr6" => collect_fortios_policy_addrs(
-            rest,
-            vdom,
-            address_book,
-            &mut rule.dst_prefixes,
-            &mut rule.dst_object_groups,
-        ),
+        "srcaddr" | "srcaddr6" => {
+            let mut tmp_prefixes = Vec::new();
+            collect_fortios_policy_addrs(
+                rest,
+                vdom,
+                address_book,
+                &mut tmp_prefixes,
+                &mut rule.src_object_groups,
+            );
+            if !tmp_prefixes.is_empty() {
+                rule.extras_mut().src_prefixes.extend(tmp_prefixes);
+            }
+        }
+        "dstaddr" | "dstaddr6" => {
+            let mut tmp_prefixes = Vec::new();
+            collect_fortios_policy_addrs(
+                rest,
+                vdom,
+                address_book,
+                &mut tmp_prefixes,
+                &mut rule.dst_object_groups,
+            );
+            if !tmp_prefixes.is_empty() {
+                rule.extras_mut().dst_prefixes.extend(tmp_prefixes);
+            }
+        }
         "service" => {
             for svc in split_quoted_tokens(rest) {
                 if !svc.eq_ignore_ascii_case("ALL") {
@@ -771,16 +783,18 @@ fn lower_fortios_policy_leaf(
         }
         "internet-service" => return matches!(rest.trim(), "enable" | "disable"),
         "internet-service-name" => {
-            rule.internet_services.extend(
-                split_quoted_tokens(rest)
-                    .into_iter()
-                    .filter(|s| !s.is_empty()),
-            );
+            let items: Vec<String> = split_quoted_tokens(rest)
+                .into_iter()
+                .filter(|s| !s.is_empty())
+                .collect();
+            if !items.is_empty() {
+                rule.extras_mut().internet_services.extend(items);
+            }
         }
         "webfilter-profile" => {
             let profile = strip_quotes(rest);
             if !profile.is_empty() {
-                rule.webfilter_profile = Some(profile.to_string());
+                rule.extras_mut().webfilter_profile = Some(profile.into());
             }
         }
         "nat" | "ippool" => return matches!(rest.trim(), "enable" | "disable"),
@@ -970,13 +984,13 @@ fn emit_fortios_policy_rule(
         (
             "srcaddr",
             &rule.src_object_groups,
-            &rule.src_prefixes,
+            rule.src_prefixes(),
             rule.negate_src_addresses,
         ),
         (
             "dstaddr",
             &rule.dst_object_groups,
-            &rule.dst_prefixes,
+            rule.dst_prefixes(),
             rule.negate_dst_addresses,
         ),
     ] {
@@ -1003,17 +1017,17 @@ fn emit_fortios_policy_rule(
     if rule.negate_services {
         em.c_new(edit, "set service-negate enable")?;
     }
-    if !rule.internet_services.is_empty() {
+    if !rule.internet_services().is_empty() {
         em.c_new(edit, "set internet-service enable")?;
         em.c_new(
             edit,
             &format!(
                 "set internet-service-name {}",
-                format_quoted_list(rule.internet_services.iter())
+                format_quoted_list(rule.internet_services().iter())
             ),
         )?;
     }
-    if let Some(profile) = &rule.webfilter_profile {
+    if let Some(profile) = rule.webfilter_profile() {
         em.c_new(edit, &format!("set webfilter-profile \"{profile}\""))?;
     }
     let act = match rule.action {
@@ -1279,15 +1293,19 @@ fn populate_single_permit_acl_summary(rule: &mut ZonePolicyRule, acl: &IpAccessL
         return;
     }
     if let Some(sp) = ace.src_prefix {
-        rule.src_prefixes.push(IpPrefix::V4(sp));
+        rule.extras_mut().src_prefixes.push(IpPrefix::V4(sp));
     }
     if let Some(dp) = ace.dst_prefix {
-        rule.dst_prefixes.push(IpPrefix::V4(dp));
+        rule.extras_mut().dst_prefixes.push(IpPrefix::V4(dp));
     }
     if ace.protocol != IpProtocol::Any {
-        rule.ip_protocols.push(ace.protocol);
+        rule.extras_mut().ip_protocols.push(ace.protocol);
     }
-    rule.dst_ports.extend_from_slice(&ace.dst_ports);
+    if !ace.dst_ports.is_empty() {
+        rule.extras_mut()
+            .dst_ports
+            .extend_from_slice(&ace.dst_ports);
+    }
 }
 
 fn synthesize_ios_zone_policies(
@@ -1321,8 +1339,16 @@ fn synthesize_ios_zone_policies(
                 if let Some(cls) = inspect_classes.get(&entry.class_name) {
                     rule.match_all_selectors = cls.match_all;
                     rule.applications.extend(cls.protocols.iter().cloned());
-                    rule.match_ipv4_acls.extend(cls.ipv4_acls.iter().cloned());
-                    rule.match_ipv6_acls.extend(cls.ipv6_acls.iter().cloned());
+                    if !cls.ipv4_acls.is_empty() {
+                        rule.extras_mut()
+                            .match_ipv4_acls
+                            .extend(cls.ipv4_acls.iter().cloned());
+                    }
+                    if !cls.ipv6_acls.is_empty() {
+                        rule.extras_mut()
+                            .match_ipv6_acls
+                            .extend(cls.ipv6_acls.iter().cloned());
+                    }
                     if cls.protocols.is_empty()
                         && cls.ipv4_acls.len() == 1
                         && cls.ipv6_acls.is_empty()
@@ -1440,8 +1466,8 @@ pub fn emit_ios_zbfw(tree: &mut Tree, model: &NeutralConfig) -> Result<(), Rende
         let class_name = format!("{}-class", rule.name);
         let pmap_name = format!("{}-pmap", rule.name);
         let has_class_selectors = !rule.applications.is_empty()
-            || !rule.match_ipv4_acls.is_empty()
-            || !rule.match_ipv6_acls.is_empty();
+            || !rule.match_ipv4_acls().is_empty()
+            || !rule.match_ipv6_acls().is_empty();
         if has_class_selectors {
             let mode = if rule.match_all_selectors {
                 "match-all"
@@ -1449,10 +1475,10 @@ pub fn emit_ios_zbfw(tree: &mut Tree, model: &NeutralConfig) -> Result<(), Rende
                 "match-any"
             };
             let cmap_id = em.r(&format!("class-map type inspect {mode} {class_name}"))?;
-            for acl in &rule.match_ipv4_acls {
+            for acl in rule.match_ipv4_acls() {
                 em.c(cmap_id, &format!("match access-group name {acl}"))?;
             }
-            for acl in &rule.match_ipv6_acls {
+            for acl in rule.match_ipv6_acls() {
                 em.c(cmap_id, &format!("match ipv6 access-group {acl}"))?;
             }
             for app in &rule.applications {
@@ -1637,18 +1663,26 @@ pub fn finalize_junos_firewall(state: JunosFirewallLowerState, model: &mut Neutr
             rule.dst_zones.insert(dst_zone.clone());
         }
 
+        let mut src_pfx = Vec::new();
         resolve_junos_addrs(
             &state.address_book,
             &src_zone,
             &builder.src_addrs,
-            &mut rule.src_prefixes,
+            &mut src_pfx,
         );
+        if !src_pfx.is_empty() {
+            rule.extras_mut().src_prefixes.extend(src_pfx);
+        }
+        let mut dst_pfx = Vec::new();
         resolve_junos_addrs(
             &state.address_book,
             &dst_zone,
             &builder.dst_addrs,
-            &mut rule.dst_prefixes,
+            &mut dst_pfx,
         );
+        if !dst_pfx.is_empty() {
+            rule.extras_mut().dst_prefixes.extend(dst_pfx);
+        }
 
         rule.applications = builder.applications.iter().cloned().collect();
         push_zone_policy(model, rule);
@@ -1689,8 +1723,8 @@ fn emit_junos_srx_policy_rule(
                 "set security policies from-zone {src} to-zone {dst} policy {}",
                 rule.name
             );
-            emit_junos_srx_match_values(em, &prefix, "source-address", &rule.src_prefixes)?;
-            emit_junos_srx_match_values(em, &prefix, "destination-address", &rule.dst_prefixes)?;
+            emit_junos_srx_match_values(em, &prefix, "source-address", rule.src_prefixes())?;
+            emit_junos_srx_match_values(em, &prefix, "destination-address", rule.dst_prefixes())?;
             let apps: Vec<&str> = rule.applications.iter().collect();
             emit_junos_srx_match_values(em, &prefix, "application", &apps)?;
 

@@ -495,23 +495,23 @@ fn lower_network_object_group(
         let slice = strip_leading_sequence(&tokens);
         match slice {
             ["group-object", nested] => {
-                group.nested_groups.push((*nested).to_string());
+                group.extra_mut().nested_groups.push((*nested).into());
                 consumed.mark(cid);
             }
             ["host", ip_s] => {
                 if let Ok(ip) = ip_s.parse::<Ipv4Addr>()
                     && let Ok(prefix) = Ipv4Prefix::new(ip, 32)
                 {
-                    group.prefixes.push(prefix);
+                    group.push_prefix(prefix);
                     consumed.mark(cid);
                 }
             }
             [cidr] => {
                 if let Ok(prefix) = cidr.parse::<Ipv4Prefix>() {
-                    group.prefixes.push(prefix);
+                    group.push_prefix(prefix);
                     consumed.mark(cid);
                 } else if let Ok(v6) = cidr.parse::<hier_config_ir::Ipv6Prefix>() {
-                    group.ipv6_prefixes.push(v6);
+                    group.extra_mut().ipv6_prefixes.push(v6);
                     consumed.mark(cid);
                 }
             }
@@ -520,7 +520,7 @@ fn lower_network_object_group(
                     && let Some(len) = mask_bits_to_plen(mask.to_bits())
                     && let Ok(prefix) = Ipv4Prefix::new(ip, len)
                 {
-                    group.prefixes.push(prefix);
+                    group.push_prefix(prefix);
                     consumed.mark(cid);
                 }
             }
@@ -857,7 +857,7 @@ fn emit_network_object_groups(tree: &mut Tree, model: &NeutralConfig) -> Result<
             tree.root,
             &format!("object-group network {}", group.name),
         )?;
-        for prefix in &group.prefixes {
+        for prefix in group.prefixes() {
             let line = if prefix.prefix_len() == 32 {
                 format!("host {}", prefix.addr())
             } else {
@@ -865,10 +865,10 @@ fn emit_network_object_groups(tree: &mut Tree, model: &NeutralConfig) -> Result<
             };
             add_line(tree, parent, &line)?;
         }
-        for prefix in &group.ipv6_prefixes {
+        for prefix in group.ipv6_prefixes() {
             add_line(tree, parent, &prefix.to_string())?;
         }
-        for nested in &group.nested_groups {
+        for nested in group.nested_groups() {
             add_line(tree, parent, &format!("group-object {nested}"))?;
         }
     }

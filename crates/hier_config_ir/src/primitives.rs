@@ -727,9 +727,13 @@ pub fn format_junos_dscp_value(val: u8) -> String {
 /// inner identifier (`name` / `id` / `vni`) can be auto-hydrated from the enclosing
 /// map key during deserialization while rejecting explicit mismatches.
 pub trait KeyedEntity<K> {
-    /// Returns the entity's explicitly populated inner key, or `None` when omitted
-    /// (default empty string / zero).
-    fn entity_key(&self) -> Option<&K>;
+    /// Checks the entity's explicitly populated inner key against `expected`:
+    /// - `None` when omitted (default empty string / zero),
+    /// - `Some(Ok(()))` when present and equal to `expected`,
+    /// - `Some(Err(actual))` when present and different from `expected`.
+    fn check_entity_key(&self, expected: &K) -> Option<Result<(), String>>;
+    /// Returns `true` when the entity has no explicit inner key set.
+    fn is_entity_key_empty(&self) -> bool;
     /// Populates the entity's inner key from the enclosing map key.
     fn set_entity_key(&mut self, key: K);
 }
@@ -753,13 +757,13 @@ where
     let raw = std::collections::BTreeMap::<K, V>::deserialize(deserializer)?;
     let mut out = std::collections::BTreeMap::new();
     for (key, mut val) in raw {
-        match val.entity_key() {
-            Some(inner) if inner != &key => {
+        match val.check_entity_key(&key) {
+            Some(Err(inner)) => {
                 return Err(serde::de::Error::custom(format!(
                     "map key '{key}' does not match inner key '{inner}'"
                 )));
             }
-            Some(_) => {}
+            Some(Ok(())) => {}
             None => val.set_entity_key(key.clone()),
         }
         out.insert(key, val);
@@ -796,7 +800,7 @@ pub(crate) fn hydrate_keyed_btree_map<K: Clone, V: KeyedEntity<K>>(
     map: &mut std::collections::BTreeMap<K, V>,
 ) {
     for (key, val) in map.iter_mut() {
-        if val.entity_key().is_none() {
+        if val.is_entity_key_empty() {
             val.set_entity_key(key.clone());
         }
     }
@@ -808,7 +812,7 @@ pub(crate) fn hydrate_keyed_catalog_map<V: Clone + KeyedEntity<String>>(
 ) {
     let keys_to_fix: Vec<String> = map
         .iter()
-        .filter(|(_, v)| v.entity_key().is_none())
+        .filter(|(_, v)| v.is_entity_key_empty())
         .map(|(k, _)| k.to_string())
         .collect();
     for key in keys_to_fix {
@@ -820,22 +824,29 @@ pub(crate) fn hydrate_keyed_catalog_map<V: Clone + KeyedEntity<String>>(
     }
 }
 
-/// Implements [`KeyedEntity<String>`] for structs with a `pub name: String` field.
+/// Implements [`KeyedEntity<String>`] for structs with a `pub name: String` or
+/// `pub name: SharedStr` field.
 #[macro_export]
 macro_rules! impl_keyed_entity_name {
     ($($ty:ty),+ $(,)?) => {
         $(
             impl $crate::primitives::KeyedEntity<String> for $ty {
-                fn entity_key(&self) -> Option<&String> {
+                fn check_entity_key(&self, expected: &String) -> Option<Result<(), String>> {
                     if self.name.is_empty() {
                         None
+                    } else if self.name.as_str() == expected.as_str() {
+                        Some(Ok(()))
                     } else {
-                        Some(&self.name)
+                        Some(Err(self.name.to_string()))
                     }
                 }
 
+                fn is_entity_key_empty(&self) -> bool {
+                    self.name.is_empty()
+                }
+
                 fn set_entity_key(&mut self, key: String) {
-                    self.name = key;
+                    self.name = key.into();
                 }
             }
         )+
@@ -847,12 +858,18 @@ macro_rules! impl_keyed_entity_name {
 macro_rules! impl_keyed_entity_num {
     ($ty:ty, $field:ident, $key_ty:ty) => {
         impl $crate::primitives::KeyedEntity<$key_ty> for $ty {
-            fn entity_key(&self) -> Option<&$key_ty> {
+            fn check_entity_key(&self, expected: &$key_ty) -> Option<Result<(), String>> {
                 if self.$field == 0 {
                     None
+                } else if self.$field == *expected {
+                    Some(Ok(()))
                 } else {
-                    Some(&self.$field)
+                    Some(Err(self.$field.to_string()))
                 }
+            }
+
+            fn is_entity_key_empty(&self) -> bool {
+                self.$field == 0
             }
 
             fn set_entity_key(&mut self, key: $key_ty) {

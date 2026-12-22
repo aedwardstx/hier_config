@@ -539,7 +539,7 @@ impl ResiliencyScannerQuestion {
                     ResiliencyIssueKind::MlagOrphanPort,
                     FindingSeverity::High,
                     node_name,
-                    Some(iface.name.clone()),
+                    Some(iface.name.to_string()),
                     1,
                     format!(
                         "MLAG orphan port {node_name}[{}] (MLAG domain '{}'): single-homed L2 \

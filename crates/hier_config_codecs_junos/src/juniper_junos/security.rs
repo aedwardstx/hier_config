@@ -425,8 +425,14 @@ pub(super) fn finalize_junos_global_policies(state: &JunosLowerState, model: &mu
             .with_log(builder.log);
         rule.src_zones.extend(builder.src_zones.iter().cloned());
         rule.dst_zones.extend(builder.dst_zones.iter().cloned());
-        rule.src_prefixes = resolve_addrs(&builder.src_addrs);
-        rule.dst_prefixes = resolve_addrs(&builder.dst_addrs);
+        let src_pfxs = resolve_addrs(&builder.src_addrs);
+        if !src_pfxs.is_empty() {
+            rule.extras_mut().src_prefixes = src_pfxs;
+        }
+        let dst_pfxs = resolve_addrs(&builder.dst_addrs);
+        if !dst_pfxs.is_empty() {
+            rule.extras_mut().dst_prefixes = dst_pfxs;
+        }
         rule.applications = builder.applications.iter().cloned().collect();
         rule.negate_src_addresses = builder.negate_src_addresses;
         rule.negate_dst_addresses = builder.negate_dst_addresses;

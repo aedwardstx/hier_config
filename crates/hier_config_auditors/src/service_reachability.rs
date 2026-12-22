@@ -567,7 +567,7 @@ fn resolve_relay_giaddr(
                 src_iface.name
             ));
         };
-        Ok((ip, src_iface.name.clone()))
+        Ok((ip, src_iface.name.to_string()))
     } else {
         let Some(ip) = primary_ip_for_interface(dev, relay_iface, want_v6) else {
             return Err(format!(
@@ -575,7 +575,7 @@ fn resolve_relay_giaddr(
                 relay_iface.name
             ));
         };
-        Ok((ip, relay_iface.name.clone()))
+        Ok((ip, relay_iface.name.to_string()))
     }
 }
 
@@ -606,7 +606,7 @@ fn resolve_service_source(
                 ),
             ));
         };
-        return Ok((src_iface.name.clone(), ip));
+        return Ok((src_iface.name.to_string(), ip));
     }
 
     // Standard device fallback: select primary IP of the outgoing FIB interface for server_ip.
@@ -662,7 +662,7 @@ fn lookup_outgoing_interface_ip(
                     if let Some(cfg) = find_interface(dev, iface)
                         && let Some(ip) = primary_ip_for_interface(dev, cfg, want_v6)
                     {
-                        return Some((cfg.name.clone(), ip));
+                        return Some((cfg.name.to_string(), ip));
                     }
                 }
                 FibAction::Accept => {
@@ -699,10 +699,10 @@ fn fallback_vrf_source_ip(
         if iface.name.to_ascii_lowercase().starts_with("loopback")
             || iface.name.to_ascii_lowercase().starts_with("lo")
         {
-            return Some((iface.name.clone(), ip));
+            return Some((iface.name.to_string(), ip));
         }
         if best_non_loopback.is_none() {
-            best_non_loopback = Some((iface.name.clone(), ip));
+            best_non_loopback = Some((iface.name.to_string(), ip));
         }
     }
     best_non_loopback

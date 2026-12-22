@@ -1579,8 +1579,10 @@ fn parse_ipset_command(
             };
             if ipset_types.get(name).is_some_and(|kind| kind == "list:set") {
                 push_unique(
-                    &mut ensure_network_object_group(model, name).nested_groups,
-                    entry.to_string(),
+                    &mut ensure_network_object_group(model, name)
+                        .extra_mut()
+                        .nested_groups,
+                    entry.into(),
                 );
                 return Ok(());
             }
@@ -1647,8 +1649,8 @@ fn ensure_network_object_group<'a>(
 fn add_prefix_to_object_group(model: &mut NeutralConfig, name: &str, prefix: IpPrefix) {
     let group = ensure_network_object_group(model, name);
     match prefix {
-        IpPrefix::V4(v4) => push_unique(&mut group.prefixes, v4),
-        IpPrefix::V6(v6) => push_unique(&mut group.ipv6_prefixes, v6),
+        IpPrefix::V4(v4) => group.push_prefix_unique(v4),
+        IpPrefix::V6(v6) => push_unique(&mut group.extra_mut().ipv6_prefixes, v6),
     }
 }
 

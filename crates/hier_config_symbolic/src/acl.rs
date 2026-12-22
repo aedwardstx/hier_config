@@ -1457,11 +1457,11 @@ fn line_matches_with_config<F: IpFamily>(
     )
 }
 
-fn visit_object_group<'a, G: 'a>(
+fn visit_object_group<'a, G: 'a, S: AsRef<str> + 'a>(
     name: &'a str,
     visited: &mut FxHashSet<&'a str>,
     lookup: &impl Fn(&'a str) -> Option<&'a G>,
-    nested_of: &impl Fn(&'a G) -> &'a [String],
+    nested_of: &impl Fn(&'a G) -> &'a [S],
     visit: &mut impl FnMut(&'a G) -> bool,
 ) -> bool {
     if !visited.insert(name) {
@@ -1475,7 +1475,7 @@ fn visit_object_group<'a, G: 'a>(
     }
     nested_of(group)
         .iter()
-        .any(|nested| visit_object_group(nested, visited, lookup, nested_of, visit))
+        .any(|nested| visit_object_group(nested.as_ref(), visited, lookup, nested_of, visit))
 }
 
 fn network_og_contains_family<'a, F: IpFamily>(
@@ -1494,15 +1494,15 @@ fn network_og_contains_family<'a, F: IpFamily>(
                 .as_deref()
                 .and_then(|s| s.network_object_groups.get(n))
         },
-        &|g| &g.nested_groups,
+        &|g| g.nested_groups(),
         &mut |g| {
             let prefix_hit = if F::IS_V6 {
-                g.ipv6_prefixes.iter().any(|&p| {
+                g.ipv6_prefixes().iter().any(|&p| {
                     F::unwrap_ir_ip_prefix(hier_config_ir::IpPrefix::V6(p))
                         .is_some_and(|fp| F::ir_prefix_contains(fp, ip))
                 })
             } else {
-                g.prefixes.iter().any(|&p| {
+                g.prefixes().any(|p| {
                     F::unwrap_ir_ip_prefix(hier_config_ir::IpPrefix::V4(p))
                         .is_some_and(|fp| F::ir_prefix_contains(fp, ip))
                 })
@@ -1511,7 +1511,7 @@ fn network_og_contains_family<'a, F: IpFamily>(
                 return true;
             }
             resolutions.is_some_and(|res| {
-                g.fqdns.iter().any(|fqdn| {
+                g.fqdns().iter().any(|fqdn| {
                     res.resolve_fqdn(fqdn).is_some_and(|pfxs| {
                         pfxs.iter().any(|&pfx| {
                             F::unwrap_ir_ip_prefix(pfx)
@@ -1742,23 +1742,23 @@ pub fn collect_network_og_prefixes_family<'a, F: IpFamily>(
                 .as_deref()
                 .and_then(|s| s.network_object_groups.get(n))
         },
-        &|g| &g.nested_groups,
+        &|g| g.nested_groups(),
         &mut |g| {
             if F::IS_V6 {
-                for &p in &g.ipv6_prefixes {
+                for &p in g.ipv6_prefixes() {
                     if let Some(fp) = F::unwrap_ir_ip_prefix(hier_config_ir::IpPrefix::V6(p)) {
                         out.push(fp);
                     }
                 }
             } else {
-                for &p in &g.prefixes {
+                for p in g.prefixes() {
                     if let Some(fp) = F::unwrap_ir_ip_prefix(hier_config_ir::IpPrefix::V4(p)) {
                         out.push(fp);
                     }
                 }
             }
             if let Some(res) = resolutions {
-                for fqdn in &g.fqdns {
+                for fqdn in g.fqdns() {
                     for &pfx in res.resolve_fqdn(fqdn).into_iter().flatten() {
                         if let Some(fp) = F::unwrap_ir_ip_prefix(pfx) {
                             out.push(fp);

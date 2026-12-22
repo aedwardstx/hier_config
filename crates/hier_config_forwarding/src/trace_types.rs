@@ -1125,7 +1125,7 @@ pub fn extract_unverified_l7_predicates(
         }
     }
 
-    for isdb in &rule.internet_services {
+    for isdb in rule.internet_services() {
         let resolved = resolutions
             .and_then(|r| r.resolve_isdb(isdb))
             .is_some_and(|eps| !eps.is_empty());
@@ -1144,7 +1144,7 @@ pub fn extract_unverified_l7_predicates(
             .as_deref()
             .and_then(|s| s.network_object_groups.get(grp_name))
         {
-            for fqdn in &grp.fqdns {
+            for fqdn in grp.fqdns() {
                 let resolved = resolutions
                     .and_then(|r| r.resolve_fqdn(fqdn))
                     .is_some_and(|pfxs| !pfxs.is_empty());
@@ -1162,7 +1162,7 @@ pub fn extract_unverified_l7_predicates(
         }
     }
 
-    if let Some(wf) = &rule.webfilter_profile
+    if let Some(wf) = rule.webfilter_profile()
         && l7_context
             .and_then(|ctx| ctx.effective_host().or(ctx.http_url.as_deref()))
             .is_none()

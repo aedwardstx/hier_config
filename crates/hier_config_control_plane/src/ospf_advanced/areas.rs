@@ -382,7 +382,7 @@ pub fn resolve_ospf_bfd_endpoint<'a>(
     iface: &'a NeutralInterface,
 ) -> Option<(BfdTimers, Option<&'a str>)> {
     let adv_cfg = adv?;
-    let ospf_if_bfd = adv_cfg.bfd_interfaces.get(&iface.name);
+    let ospf_if_bfd = adv_cfg.bfd_interfaces.get(iface.name.as_str());
     let enabled = ospf_if_bfd.map_or(adv_cfg.bfd_all_interfaces, |b| b.enabled);
     enabled.then(|| crate::isis::resolve_protocol_bfd_endpoint(config, iface, ospf_if_bfd))
 }

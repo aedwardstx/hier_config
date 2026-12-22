@@ -502,7 +502,7 @@ fn eval_direct_link_ingress_acl(
                     ObstructionCause::BlockedByAcl,
                     Some(ObstructionBlame {
                         device: dst_node.to_string(),
-                        interface: Some(dst_if.name.clone()),
+                        interface: Some(dst_if.name.to_string()),
                         vrf: Some(vrf.to_string()),
                         rule_name: Some(acl_name.to_string()),
                         matched_line: res.matched_line,
@@ -523,7 +523,7 @@ fn eval_direct_link_ingress_acl(
                 ObstructionCause::BlockedByAcl,
                 Some(ObstructionBlame {
                     device: dst_node.to_string(),
-                    interface: Some(dst_if.name.clone()),
+                    interface: Some(dst_if.name.to_string()),
                     vrf: Some(vrf.to_string()),
                     rule_name: Some(acl_name.to_string()),
                     matched_line: res.matched_line,

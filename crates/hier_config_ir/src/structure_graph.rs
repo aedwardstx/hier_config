@@ -783,7 +783,7 @@ impl RefCollector {
         for (og_name, og) in &sec.network_object_groups {
             self.many(
                 StructureKind::NetworkObjectGroup,
-                og.nested_groups.iter().map(String::as_str),
+                og.nested_groups().iter().map(crate::SharedStr::as_str),
                 &format!("network_object_group:{og_name}:nested"),
             );
         }
@@ -838,12 +838,12 @@ impl RefCollector {
             );
             self.many(
                 StructureKind::Ipv4Acl,
-                rule.match_ipv4_acls.iter().map(String::as_str),
+                rule.match_ipv4_acls().iter().map(String::as_str),
                 &ctx,
             );
             self.many(
                 StructureKind::Ipv6Acl,
-                rule.match_ipv6_acls.iter().map(String::as_str),
+                rule.match_ipv6_acls().iter().map(String::as_str),
                 &ctx,
             );
         }

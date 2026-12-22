@@ -655,16 +655,16 @@ fn collect_unresolved_group_fqdns<'a>(
         .as_deref()
         .and_then(|s| s.network_object_groups.get(group_name))
     {
-        for fqdn in &group.fqdns {
+        for fqdn in group.fqdns() {
             if resolutions.resolve_fqdn(fqdn).is_none() {
                 out.insert(vec![
                     "unresolved_fqdn".to_string(),
                     group_name.to_string(),
-                    fqdn.clone(),
+                    fqdn.to_string(),
                 ]);
             }
         }
-        for nested in &group.nested_groups {
+        for nested in group.nested_groups() {
             collect_unresolved_group_fqdns(model, nested, resolutions, visiting, out);
         }
     }
@@ -688,22 +688,22 @@ fn collect_policy_runtime_unknowns(
             let mut visiting = BTreeSet::new();
             collect_unresolved_group_fqdns(model, group_name, resolutions, &mut visiting, &mut out);
         }
-        for svc in &rule.internet_services {
+        for svc in rule.internet_services() {
             if resolutions.resolve_isdb(svc).is_none() {
                 out.insert(vec![
                     "unresolved_isdb".to_string(),
-                    rule.name.clone(),
+                    rule.name.to_string(),
                     svc.to_string(),
                 ]);
             }
         }
         if rule.action == hier_config_ir::AclAction::Permit
-            && let Some(profile) = &rule.webfilter_profile
+            && let Some(profile) = rule.webfilter_profile()
         {
             out.insert(vec![
                 "l7_webfilter_profile".to_string(),
-                rule.name.clone(),
-                profile.clone(),
+                rule.name.to_string(),
+                profile.to_string(),
             ]);
         }
     }

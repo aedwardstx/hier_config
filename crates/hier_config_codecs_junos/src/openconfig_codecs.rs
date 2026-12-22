@@ -527,7 +527,7 @@ fn parse_single_interface(obj: &Obj, model: &mut NeutralConfig) -> Result<(), Op
     }
 
     for item in std::iter::once(iface).chain(subifs) {
-        model.interfaces.insert(item.name.clone(), item);
+        model.interfaces.insert(item.name.to_string(), item);
     }
     Ok(())
 }

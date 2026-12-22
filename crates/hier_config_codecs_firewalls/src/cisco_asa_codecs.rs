@@ -382,23 +382,23 @@ pub fn parse_cisco_asa_config(input: &str) -> NeutralConfig {
                     match toks.as_slice() {
                         ["host", ip_s, ..] | ["network-object", "host", ip_s, ..] => {
                             if let Some(pfx) = parse_host_v4(ip_s) {
-                                grp.prefixes.push(pfx);
+                                grp.push_prefix(pfx);
                             }
                         }
                         ["subnet", ip_s, mask_s, ..] => {
                             if let Some(pfx) = parse_ip_mask_prefix(ip_s, mask_s) {
-                                grp.prefixes.push(pfx);
+                                grp.push_prefix(pfx);
                             }
                         }
                         ["network-object", a, b, ..] => {
                             if a.eq_ignore_ascii_case("host") {
                                 if let Some(pfx) = parse_host_v4(b) {
-                                    grp.prefixes.push(pfx);
+                                    grp.push_prefix(pfx);
                                 }
                             } else if a.eq_ignore_ascii_case("object") {
-                                grp.nested_groups.push((*b).to_string());
+                                grp.extra_mut().nested_groups.push((*b).into());
                             } else if let Some(pfx) = parse_ip_mask_prefix(a, b) {
-                                grp.prefixes.push(pfx);
+                                grp.push_prefix(pfx);
                             }
                         }
                         ["range", s_ip, e_ip, ..] => {
@@ -406,7 +406,7 @@ pub fn parse_cisco_asa_config(input: &str) -> NeutralConfig {
                                 (s_ip.parse::<Ipv4Addr>(), e_ip.parse::<Ipv4Addr>())
                             {
                                 if let Ok(pfx) = Ipv4Prefix::new(start_ip, 32) {
-                                    grp.prefixes.push(pfx);
+                                    grp.push_prefix(pfx);
                                 }
                                 model.security_mut().nat_pools.insert(
                                     gname.clone(),
@@ -419,7 +419,9 @@ pub fn parse_cisco_asa_config(input: &str) -> NeutralConfig {
                                 );
                             }
                         }
-                        ["group-object", name, ..] => grp.nested_groups.push((*name).to_string()),
+                        ["group-object", name, ..] => {
+                            grp.extra_mut().nested_groups.push((*name).into());
+                        }
                         _ => {}
                     }
                 }
@@ -1292,7 +1294,7 @@ fn resolve_asa_nat_token(
         .security
         .as_deref()
         .and_then(|s| s.network_object_groups.get(tok))
-        .and_then(|g| g.prefixes.first().copied())
+        .and_then(|g| g.first_prefix())
 }
 
 fn resolve_asa_iface(nameif: &str, nameif_to_iface: &BTreeMap<String, String>) -> Option<String> {

@@ -1195,13 +1195,13 @@ pub(super) fn verify_stage1_link_protocols(
                 p.vrf == edge.vrf
                     && p.area_for_interface(&if1.name, if1.ipv4_addresses())
                         .is_some()
-                    && !p.passive_interfaces.contains(&if1.name)
+                    && !p.passive_interfaces.contains(if1.name.as_str())
             });
             let ospf2 = dev2.neutral.routing.ospf_processes.iter().find(|p| {
                 p.vrf == edge.vrf
                     && p.area_for_interface(&if2.name, if2.ipv4_addresses())
                         .is_some()
-                    && !p.passive_interfaces.contains(&if2.name)
+                    && !p.passive_interfaces.contains(if2.name.as_str())
             });
             if let (Some(p1), Some(p2)) = (ospf1, ospf2) {
                 let a1 = p1
@@ -1268,10 +1268,14 @@ pub(super) fn verify_stage1_link_protocols(
                 } else if let Some((ref blame, ref det, ref fl, ref trs)) = link_bfd_failed
                     && (p1.advanced.as_deref().is_some_and(|a| {
                         a.bfd_all_interfaces
-                            || a.bfd_interfaces.get(&if1.name).is_some_and(|b| b.enabled)
+                            || a.bfd_interfaces
+                                .get(if1.name.as_str())
+                                .is_some_and(|b| b.enabled)
                     }) || p2.advanced.as_deref().is_some_and(|a| {
                         a.bfd_all_interfaces
-                            || a.bfd_interfaces.get(&if2.name).is_some_and(|b| b.enabled)
+                            || a.bfd_interfaces
+                                .get(if2.name.as_str())
+                                .is_some_and(|b| b.enabled)
                     }))
                 {
                     mark_igp_blocked(filters, edge);
@@ -1384,7 +1388,7 @@ pub(super) fn verify_stage1_link_protocols(
                 iface.eigrp().is_some_and(|e| !e.passive)
                     || dev.neutral.routing.eigrp_processes.iter().any(|p| {
                         p.vrf == edge.vrf
-                            && !p.passive_interfaces.contains(&iface.name)
+                            && !p.passive_interfaces.contains(iface.name.as_str())
                             && iface
                                 .ipv4_addresses()
                                 .iter()
@@ -1454,7 +1458,7 @@ pub(super) fn verify_stage1_link_protocols(
             let rip_on = |dev: &NeutralDeviceConfig, iface: &NeutralInterface| {
                 dev.neutral.routing.rip_processes.iter().any(|p| {
                     p.vrf == edge.vrf
-                        && !p.passive_interfaces.contains(&iface.name)
+                        && !p.passive_interfaces.contains(iface.name.as_str())
                         && iface
                             .ipv4_addresses()
                             .iter()

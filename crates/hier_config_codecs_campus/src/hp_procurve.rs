@@ -1522,7 +1522,7 @@ fn emit_interfaces(
         .collect();
 
     for iface in model.interfaces.values() {
-        if emitted_svis.contains(&iface.name) {
+        if emitted_svis.contains(iface.name.as_str()) {
             continue;
         }
         let ih = ios_family::add_line_f(tree, root, &format!("interface {}", iface.name))?;

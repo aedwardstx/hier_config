@@ -299,20 +299,20 @@ fn collect_network_group_ip<'a>(
                 out.push(p);
             }
         };
-        for &prefix in &group.prefixes {
+        for prefix in group.prefixes() {
             push(IrIpPrefix::V4(prefix.canonical()));
         }
-        for &prefix in &group.ipv6_prefixes {
+        for &prefix in group.ipv6_prefixes() {
             push(IrIpPrefix::V6(prefix.canonical()));
         }
         if let Some(res) = resolutions {
-            for fqdn in &group.fqdns {
+            for fqdn in group.fqdns() {
                 for &pfx in res.resolve_fqdn(fqdn).into_iter().flatten() {
                     push(pfx);
                 }
             }
         }
-        for nested in &group.nested_groups {
+        for nested in group.nested_groups() {
             collect_network_group_ip(config, nested, resolutions, visiting, seen, out);
         }
     }

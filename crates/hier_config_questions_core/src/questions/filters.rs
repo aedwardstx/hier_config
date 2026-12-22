@@ -406,13 +406,13 @@ fn resolve_zone_policy_key(
         }
         let (has_src_constraint, src_prefixes) = resolve_zone_prefixes(
             config,
-            &rule.src_prefixes,
+            rule.src_prefixes(),
             &rule.src_object_groups,
             resolutions,
         );
         let (has_dst_constraint, dst_prefixes) = resolve_zone_prefixes(
             config,
-            &rule.dst_prefixes,
+            rule.dst_prefixes(),
             &rule.dst_object_groups,
             resolutions,
         );
@@ -441,14 +441,18 @@ fn resolve_zone_policy_key(
 
         key.push(ResolvedZoneRuleKey {
             rule_index: idx,
-            name: rule.name.clone(),
+            name: rule.name.to_string(),
             has_src_constraint,
             src_prefixes,
             has_dst_constraint,
             dst_prefixes,
-            internet_services: rule.internet_services.iter().map(str::to_string).collect(),
-            ip_protocols: rule.ip_protocols.clone(),
-            dst_ports: rule.dst_ports.clone(),
+            internet_services: rule
+                .internet_services()
+                .iter()
+                .map(str::to_string)
+                .collect(),
+            ip_protocols: rule.ip_protocols().to_vec(),
+            dst_ports: rule.dst_ports().to_vec(),
             has_app_constraint,
             expanded_apps,
             resolved_services,

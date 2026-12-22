@@ -716,8 +716,7 @@ fn parse_checkpoint_management_json(root: &Value) -> NeutralConfig {
                             .entry(name.to_string())
                             .or_insert_with(|| Arc::new(NetworkObjectGroup::new(name))),
                     )
-                    .prefixes
-                    .push(prefix);
+                    .push_prefix(prefix);
                 }
             }
         }
@@ -734,17 +733,24 @@ fn parse_checkpoint_management_json(root: &Value) -> NeutralConfig {
                 AclAction::Deny
             };
             let mut zp = ZonePolicyRule::new(name, action);
-            for (field, target) in [
-                ("source", &mut zp.src_prefixes),
-                ("destination", &mut zp.dst_prefixes),
-            ] {
-                if let Some(items) = rule.get(field).and_then(Value::as_array) {
-                    target.extend(
-                        items
-                            .iter()
-                            .filter_map(Value::as_str)
-                            .filter_map(|s| obj_prefixes.get(s).copied().map(IpPrefix::V4)),
-                    );
+            if let Some(items) = rule.get("source").and_then(Value::as_array) {
+                let pfxs: Vec<IpPrefix> = items
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .filter_map(|s| obj_prefixes.get(s).copied().map(IpPrefix::V4))
+                    .collect();
+                if !pfxs.is_empty() {
+                    zp.extras_mut().src_prefixes.extend(pfxs);
+                }
+            }
+            if let Some(items) = rule.get("destination").and_then(Value::as_array) {
+                let pfxs: Vec<IpPrefix> = items
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .filter_map(|s| obj_prefixes.get(s).copied().map(IpPrefix::V4))
+                    .collect();
+                if !pfxs.is_empty() {
+                    zp.extras_mut().dst_prefixes.extend(pfxs);
                 }
             }
             model.security_mut().zone_policies.push(Arc::new(zp));

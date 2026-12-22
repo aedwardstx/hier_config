@@ -206,6 +206,8 @@ mod tests {
         let iface_bytes = size_of::<InterfaceConfig>();
         let neutral_bytes = size_of::<NeutralConfig>();
         let device_bytes = size_of::<DeviceConfig>();
+        let zpr_bytes = size_of::<crate::firewall::ZonePolicyRule>();
+        let nog_bytes = size_of::<crate::policy_fwd::NetworkObjectGroup>();
         assert!(
             iface_bytes <= 128,
             "InterfaceConfig exceeded budget: {iface_bytes} B > 128 B"
@@ -217,6 +219,14 @@ mod tests {
         assert!(
             device_bytes <= 336,
             "DeviceConfig exceeded budget: {device_bytes} B > 336 B"
+        );
+        assert!(
+            zpr_bytes <= 112,
+            "ZonePolicyRule exceeded budget: {zpr_bytes} B > 112 B"
+        );
+        assert!(
+            nog_bytes <= 32,
+            "NetworkObjectGroup exceeded budget: {nog_bytes} B > 32 B"
         );
     }
 
