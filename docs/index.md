@@ -35,7 +35,11 @@ for line in workflow.remediation_config.all_children_sorted():
 
 ### I want to generate remediation → [User Guide](user/getting-started.md)
 
-Install the library, walk through your first diff, and learn the everyday workflows: [loading configurations](user/loading-configs.md) from text, JSON, or XML; [remediation and rollback](user/remediation-workflows.md); [tag-based filtering](user/tags.md); [future-state prediction](user/future-config.md); [multi-device reporting](user/remediation-reporting.md); and [typed config views](user/config-views.md).
+Install the library, walk through your first diff, and learn the everyday workflows: [loading configurations](user/loading-configs.md) from text, JSON, or XML; [remediation and rollback](user/remediation-workflows.md); [tag-based filtering](user/tags.md); [future-state prediction](user/future-config.md); [multi-device reporting](user/remediation-reporting.md); [typed config views](user/config-views.md); and the standalone [Pure-Rust CLI (`hcfg` / `hier-config`)](user/cli.md).
+
+### I want topology verification, compliance & Studio UI *(Experimental)* → [Experimental Guide](experimental/index.md)
+
+Explore the offline, pure-Rust `hier_config.experimental` engine: [Three-Ring Vendor-Neutral Configs](experimental/vendor-neutral-configs.md) with source-CLI provenance, [multi-device topology & dataplane verification](experimental/network-analysis.md), [Use Cases & Cookbook](experimental/use-cases.md), [Semantic Compliance & Safe Prune](experimental/roadmap/neutral-compliance-workflows.md), offline credential redaction & AEAD encryption ([CLI Reference](user/cli.md)), and the [Interactive Studio UI, REST/OpenAPI & MCP Server](experimental/service-ui-and-mcp.md).
 
 ### I need to tune platform behavior → [Administrator Guide](admin/platforms.md)
 

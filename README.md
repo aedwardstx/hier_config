@@ -91,3 +91,43 @@ print(workflow.remediation_config)
 ```
 
 This guide gets you started with Hier Config in minutes! For more details, visit [Hier Config Documentation Site](https://hier-config.readthedocs.io/en/latest/).
+
+## Experimental: Vendor-Neutral Topology, Verification, Compliance & Studio UI
+
+> **Experimental:** The capabilities below live under the `hier_config.experimental` Python namespace and its backing pure-Rust crates (`hcfg` / `hier-config` CLI, REST/OpenAPI + MCP server, and Studio UI). APIs, schemas, and query columns are actively evolving and may change between minor releases.
+
+Beyond single-device remediation, `hier_config` v4 includes an offline, pure-Rust network modeling, verification, and compliance engine so you can analyze what a configuration change will do to routing, firewall enforcement, NAT, and end-to-end reachability across an entire fleet before deploying it:
+
+- **Three-Ring Vendor-Neutral IR & Multi-Vendor Codecs:** Lower raw vendor configurations into a lossless bidirectional IR (`NeutralConfig`, `VendorExtension`, `ResidualConfig`) across 14+ built-in platforms, extended vendor/firewall/load-balancer codecs, and public cloud (`AWS`, `Azure`, `GCP`) — supporting exact same-vendor round-tripping, semantic diffs, layered intent merges, and fail-closed cross-vendor rendering.
+- **Automated Topology Synthesis & Dataplane Verification:** Synthesize L1/L2/STP, LAG/MLAG, HSRP/VRRP, L3, VXLAN/EVPN, MPLS (`LDP`, `SR-MPLS`, `RSVP-TE`, `TI-LFA`), SRv6 (`uSID`), Multicast (`PIM`, `NG-MVPN`, `BIER`), NAT, and PBR topologies. Verify forwarding with concrete hop-by-hop ECMP traceroute, a 336-bit ROBDD/FDD symbolic all-packets reachability engine, and pure-Rust symbolic route-policy analysis.
+- **120+ Verification Questions, Policy-as-Code Assertions & Auditors:** Run tabular queries and declarative `NetworkAuditSuite` assertions (exportable to JSON, SARIF v2.1.0, and JUnit XML) backed by demand-driven `LazySnapshot` hydration and content-addressed `.hier_index` sidecars for 5,000+ device fleets. Includes Neutral Model ↔ Source CLI provenance citations, DHCP and management-service reachability checks, cryptographic posture & X.509 certificate auditing, and privacy-safe `ResidualAgentBundle` diagnostics.
+- **Closed-Loop Compliance & Safe Prune:** Verify changes end-to-end with the Semantic Compliance Diamond (`running`, `future`, `intended`, `post_rollback`), stepwise `S_0..S_k` intermediate trajectory hazard checks, tag-domain confinement contracts, and topological safe reordering (`hcfg compliance`). Decommission dead configuration (unused structures, shadowed ACL rules, orphan VLANs) with equivalence-proven **Safe Prune** (`hcfg prune`) that emits minimal vendor remediation and rollback CLI.
+- **Offline Credential Redaction & Keyed AEAD Encryption:** Protect sensitive configs before sharing, indexing, or running AI workflows with equality-preserving `$HC_HMAC$` redaction, authenticated `$HC_ENC$` encryption/decryption, and CI secret scanning (`hcfg redact`, `hcfg encrypt`, `hcfg decrypt`, `hcfg scan-secrets`) consistently across the CLI, REST API, MCP server, and Python `hier_config.experimental`.
+- **Pure-Rust CLI (`hcfg` / `hier-config`), REST/OpenAPI + MCP Server & Interactive Studio UI:** Run zero-Python-runtime workflows from the terminal, expose OpenAPI 3.1 REST and Model Context Protocol (MCP) tools for CI and AI agents, or explore topologies, provenance, and reachability visually in the embedded Studio UI.
+
+### Experimental Quick Start (CLI, Server & Studio UI)
+
+```shell
+# Build the pure-Rust CLI (produces `hcfg` and `hier-config`)
+cargo build --release --locked -p hier_config_cli
+
+# Run semantic compliance, equivalence-proven Safe Prune, or dataplane verification
+hcfg compliance --running running.cfg --intended intended.cfg -p cisco_ios --stepwise --reorder
+hcfg prune ./snapshots/fabric --categories unused_structures,shadowed_rules --emit-remediation
+hcfg trace -s ./snapshots/fabric --src leaf1:Ethernet1 --dst 10.20.30.40 --dport 443 --proto tcp
+
+# Start the embedded REST/OpenAPI + MCP server (or stdio MCP for local IDEs)
+hcfg serve --snapshot ./snapshots/fabric --listen 127.0.0.1:8080 --enable-mcp
+hcfg mcp --snapshot ./snapshots/fabric --read-only
+
+# Launch the interactive Studio UI (Reachability Studio, Topology Canvas, 3-Pane Provenance Explorer)
+cargo run --profile dev-release --locked -p hier_config_ui --bin hier-config-ui -- \
+  --examples-dir examples --scenarios-dir testdata/scenarios --enable-mcp
+```
+
+Explore the full experimental documentation:
+
+- [Experimental Overview](https://hier-config.readthedocs.io/en/latest/experimental/)
+- [Pure-Rust CLI Reference (`hcfg` / `hier-config`)](https://hier-config.readthedocs.io/en/latest/user/cli/)
+- [Use Cases & Cookbook](https://hier-config.readthedocs.io/en/latest/experimental/use-cases/)
+- [Service, Studio UI & MCP](https://hier-config.readthedocs.io/en/latest/experimental/service-ui-and-mcp/)

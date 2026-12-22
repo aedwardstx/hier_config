@@ -2,7 +2,7 @@
 
 `hier_config` v4 ships a standalone, zero-Python-runtime Rust CLI (`crates/hier_config_cli`) providing two identical binaries: **`hier-config`** and the short alias **`hcfg`**.
 
-It starts in milliseconds, defaults to `LazySnapshot` demand-driven hydration for multi-device fleets, redacts secrets by default, and emits deterministic CI exit codes across remediation, Three-Ring IR workflows, credential hygiene, dataplane verification, Policy-as-Code auditing, declarative scenario testing, and embedded Studio/MCP servers.
+It starts in milliseconds, defaults to `LazySnapshot` demand-driven hydration (with optional `.hier_index` sidecars) for multi-device fleets, redacts secrets by default, and emits deterministic CI exit codes across remediation, semantic compliance, equivalence-proven Safe Prune, Three-Ring IR workflows, credential hygiene, dataplane verification, Policy-as-Code auditing, declarative scenario testing, and embedded Studio/MCP servers.
 
 ---
 
@@ -71,6 +71,31 @@ Key flags:
 - `--format <cli|netconf-xml|gnmi-json>` — Output format (default `cli`)
 - `--include-tags <TAGS>` / `--exclude-tags <TAGS>` — Comma-separated tag filters
 - `--check` — Exit with code `2` if remediation is non-empty
+
+#### `compliance`
+
+Run the **Semantic Compliance Diamond** (`running`, `future`, `intended`, `post_rollback`), optional tag-domain confinement checks, stepwise `S_0 -> S_1 -> ... -> S_k` intermediate trajectory hazard verification, and topological safe reordering.
+
+```bash
+# Run full Semantic Compliance Diamond with stepwise trajectory and safe reordering
+hcfg compliance --running edge1_running.cfg --intended edge1_intended.cfg -p cisco_ios --stepwise --reorder
+
+# Verify that a tag-filtered change only mutates allowed NeutralConfig domains
+hcfg compliance --running edge1_running.cfg --intended edge1_intended.cfg -p cisco_ios \
+  --include-tags ntp --tag ntp --allowed-domains management --format table
+```
+
+Key flags:
+
+- `--running <PATH>` — Path to the running configuration file (`S_0`)
+- `--intended <PATH>` — Path to the intended target configuration file
+- `-p, --platform <PLATFORM>` — Vendor platform slug (e.g., `cisco_ios`, `arista_eos`, `juniper_junos`)
+- `--include-tags <TAGS>` / `--exclude-tags <TAGS>` — Comma-separated tag filters for remediation
+- `--stepwise` — Evaluate intermediate trajectory states `S_0 -> S_1 -> ... -> S_k` for transient hazards
+- `--reorder` — Run topological safe reordering when transient hazards exist
+- `--allowed-domains <DOMAINS>` / `--forbidden-domains <DOMAINS>` — Comma-separated `NeutralConfig` domains for tag-confinement verification
+- `--tag <LABEL>` — Logical tag label used in the confinement report (default `default`)
+- `--format <json|table>` — Output format (default `json`)
 
 #### `future`
 
@@ -182,6 +207,31 @@ Key flags:
 - `--agent-bundle` — Invoke `ResidualAgentBundleQuestion` and emit a privacy-audited JSON `ResidualAgentBundle` (scrubs customer IPs, hostnames, descriptions, and secrets/tokens)
 - `--require-proven` — Exit with code `3` if the epistemic verdict is not `Proven`
 
+#### `prune`
+
+Run the **Automated Dead-Config & Technical-Debt Decommissioner (`Safe Prune`)** against a snapshot directory, flat config directory, single config file, or declarative scenario JSON file. Candidates are proven behaviorally equivalent before emitting minimal vendor CLI remediation and exact rollback commands.
+
+```bash
+# Inspect dead-config candidates across a fleet snapshot
+hcfg prune ./snapshots/fabric --categories unused_structures,shadowed_rules,orphan_vlans
+
+# Prune specific devices and emit minimal vendor remediation and rollback CLI
+hcfg prune ./snapshots/fabric --nodes "leaf-*" --categories unused_structures --emit-remediation --emit-rollback
+
+# Emit machine-readable SafePruneReport JSON for a single config
+hcfg prune edge01.cfg --format json
+```
+
+Key flags:
+
+- `<TARGET>` — Snapshot directory, flat config directory, single config file, or scenario JSON file
+- `--nodes <GLOBS>` (alias `--node`) — Filter target devices by comma-separated or repeatable globs (e.g., `leaf-*`)
+- `--categories <CATS>` (alias `--category`) — Filter prune categories (`unused_structures`, `shadowed_rules`, `orphan_vlans`)
+- `--emit-remediation` — Emit minimal vendor CLI remediation commands per device
+- `--emit-rollback` — Emit exact vendor CLI rollback commands per device
+- `--format <table|json>` (alias `--output`) — Output format (default `table`)
+- `--eager` / `--stats` — Force full-fleet eager hydration or print hydration metrics to `stderr`
+
 ---
 
 ### 5. Dataplane & Policy Verification (`trace`, `reach`, `diff`, `multicast`, `acl`, `policy`)
@@ -231,7 +281,7 @@ hcfg q mpls-lfib -s ./sp-core --param vrf=CUSTOMER_A --output json
 
 ---
 
-### 7. Policy-as-Code Auditing, Topology & Scenario Runner (`audit`, `topology`, `scenario`)
+### 7. Policy-as-Code Auditing, Sidecar Index, Topology & Scenario Runner (`audit`, `index`, `topology`, `scenario`)
 
 #### `audit`
 
@@ -241,6 +291,24 @@ Evaluate a `NetworkAuditSuite` JSON policy file against a snapshot.
 hcfg audit -s ./fabric --policy audits/prod_invariants.json --require-proven --output sarif
 hcfg audit -s ./fabric --policy audits/prod_invariants.json --output junit
 ```
+
+#### `index`
+
+Build, verify, and inspect content-addressed `HCIDX001` `.hier_index` sidecars for instant `LazySnapshot` startup on multi-thousand-device fleets.
+
+```bash
+# Build a .hier_index sidecar (in-place or in an external cache directory)
+hcfg index build ./snapshots/fleet
+hcfg index build ./snapshots/fleet --cache-dir ~/.cache/hier_config/indices --json
+
+# Verify BLAKE3 trailer MAC, inventory fingerprint, and optional full file hashes
+hcfg index verify ./snapshots/fleet --verify-hashes
+
+# Inspect header metadata, CSR graph stats, and platform breakdown
+hcfg index inspect ./snapshots/fleet
+```
+
+Key flags: `-o/--output` and `--cache-dir` (`build`), `--index` and `--verify-hashes` (`verify`), `--inventory` (`build`, `verify`), `--json` (all subcommands).
 
 #### `topology`
 
