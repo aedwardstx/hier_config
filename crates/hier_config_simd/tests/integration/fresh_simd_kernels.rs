@@ -1,0 +1,242 @@
+use hier_config_simd::{
+    BITMAP_WORDS, Level, array_diff_u16_simd, array_diff_u16_simd_with_level, array_union_u16_simd,
+    array_union_u16_simd_with_level, bitmap_first_nonzero_simd,
+    bitmap_first_nonzero_simd_with_level, bitmap_popcnt_simd, bitmap_popcnt_simd_with_level,
+    count_lf_lines_ascii_fast_simd, count_lf_lines_ascii_fast_with_level,
+    find_line_boundary_candidate_simd, find_line_boundary_candidate_with_level,
+    first_matching_ipv4_prefix_rule_simd, first_matching_ipv4_prefix_rule_simd_at,
+    first_matching_ipv4_route_acl_simd, first_matching_ipv4_route_acl_simd_at,
+    first_matching_ipv6_rule_simd, first_matching_ipv6_rule_simd_at, for_each_eq_u16_key_simd,
+    for_each_eq_u16_key_with_level, for_each_ne_u16_key_simd, for_each_ne_u16_key_with_level,
+    hash_and_minhash_entries_simd, hash_and_minhash_entries_with_level, leading_ascii_spaces_simd,
+    leading_ascii_spaces_with_level,
+};
+
+#[test]
+fn hash_and_minhash_entries_matches_fallback_across_lengths() {
+    let salts = [
+        0x9E37_79B9_7F4A_7C15,
+        0xBF58_476D_1CE4_E5B9,
+        0x94D0_49BB_1331_11EB,
+        0x517C_C1B7_2722_0A95,
+    ];
+    for len in [0usize, 1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 63, 64, 129] {
+        let entries: Vec<(u32, u64, u64)> = (0..len)
+            .map(|i| {
+                let p = u32::try_from(i * 37 + 11).unwrap();
+                let a = (u64::from(p) << 32) | (i as u64).wrapping_mul(0x1234_5678);
+                let b = (i as u64).wrapping_mul(0x9E37_79B9);
+                (p, a, b)
+            })
+            .collect();
+        for collect in [false, true] {
+            let native = hash_and_minhash_entries_simd(&entries, collect, salts, |&e| e);
+            let fb = hash_and_minhash_entries_with_level(
+                Level::fallback(),
+                &entries,
+                collect,
+                salts,
+                |&e| e,
+            );
+            assert_eq!(native, fb, "mismatch for len={len}, collect={collect}");
+            if !collect || len == 0 {
+                assert_eq!(native.1, [None; 4]);
+            } else {
+                assert!(native.1.iter().all(Option::is_some));
+            }
+        }
+    }
+}
+
+#[test]
+fn line_boundary_and_leading_spaces_match_fallback_and_scalar() {
+    let cases: &[&[u8]] = &[
+        b"",
+        b"pure ascii line with no newline",
+        b"0123456789abcdef0123456789abcdef0123456789abcdef",
+        b"interface Ethernet1\n  ip address 10.0.0.1/30\n",
+        b"line1\r\nline2\rline3\x0bline4\x0cline5\x1cline6",
+        "   indented line with utf8 café\n".as_bytes(),
+        b"    \tindented with tab",
+        b"                                   35 leading spaces then text",
+        b"                                    ",
+    ];
+    for &bytes in cases {
+        let scalar_cand = bytes.iter().position(|&b| b <= 0x1E || b >= 0x80);
+        assert_simd2!(
+            scalar_cand,
+            find_line_boundary_candidate_with_level,
+            find_line_boundary_candidate_simd,
+            (bytes)
+        );
+        assert_eq!(
+            count_lf_lines_ascii_fast_simd(bytes),
+            count_lf_lines_ascii_fast_with_level(Level::fallback(), bytes)
+        );
+        assert_eq!(
+            leading_ascii_spaces_simd(bytes),
+            leading_ascii_spaces_with_level(Level::fallback(), bytes)
+        );
+    }
+
+    assert_eq!(count_lf_lines_ascii_fast_simd(b"a\nb\nc\n"), Some(3));
+    assert_eq!(count_lf_lines_ascii_fast_simd(b"a\nb\nc"), Some(3));
+    assert_eq!(count_lf_lines_ascii_fast_simd(b"a\tb\nc\n"), Some(2));
+    assert_eq!(count_lf_lines_ascii_fast_simd(b"a\r\nb\n"), None);
+    assert_eq!(leading_ascii_spaces_simd(b"    hello"), Some(4));
+    assert_eq!(leading_ascii_spaces_simd(b"  \thello"), None);
+}
+
+#[test]
+fn prefix_list_and_route_acl_simd_match_fallback_and_scalar() {
+    let mut nets = Vec::new();
+    let mut masks = Vec::new();
+    let mut min_lens = Vec::new();
+    let mut max_lens = Vec::new();
+    for i in 0..25u32 {
+        nets.push(0x0A00_0000 | (i << 16));
+        masks.push(0xFFFF_0000);
+        min_lens.push(16);
+        max_lens.push(24);
+    }
+    let queries = [
+        (0x0A00_0100, 24u8),
+        (0x0A00_0100, 25u8),
+        (0x0A12_3400, 20u8),
+        (0x0A18_0000, 16u8),
+        (0xC0A8_0100, 24u8),
+    ];
+    for (cand_net, cand_len) in queries {
+        let scalar = (0..nets.len()).find(|&i| {
+            ((cand_net ^ nets[i]) & masks[i]) == 0
+                && cand_len >= min_lens[i]
+                && cand_len <= max_lens[i]
+        });
+        assert_simd2!(
+            scalar,
+            first_matching_ipv4_prefix_rule_simd_at,
+            first_matching_ipv4_prefix_rule_simd,
+            (&nets, &masks, &min_lens, &max_lens, cand_net, cand_len)
+        );
+    }
+
+    let dst_nets = vec![0xFFFF_FF00u32; 25];
+    let dst_masks = vec![0xFFFF_FFFFu32; 25];
+    for (rnet, rmask) in [
+        (0x0A07_0100, 0xFFFF_FF00),
+        (0x0A07_0100, 0xFFFF_0000),
+        (0x0A18_0200, 0xFFFF_FF00),
+    ] {
+        let scalar = (0..nets.len()).find(|&i| {
+            ((rnet ^ nets[i]) & masks[i]) == 0 && ((rmask ^ dst_nets[i]) & dst_masks[i]) == 0
+        });
+        assert_simd2!(
+            scalar,
+            first_matching_ipv4_route_acl_simd_at,
+            first_matching_ipv4_route_acl_simd,
+            (&nets, &masks, &dst_nets, &dst_masks, rnet, rmask)
+        );
+    }
+}
+
+#[test]
+fn u16_key_scans_match_fallback_and_scalar() {
+    let entries: Vec<u16> = (0..75u16).map(|i| i % 4).collect();
+    let collect_scalar = |pred: fn(u16) -> bool| -> Vec<usize> {
+        entries
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &v)| pred(v).then_some(i))
+            .collect()
+    };
+    let (mut ne_n, mut ne_f, mut eq_n, mut eq_f) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    for_each_ne_u16_key_simd(&entries, 0, |&v| v, |idx| ne_n.push(idx));
+    for_each_ne_u16_key_with_level(Level::fallback(), &entries, 0, |&v| v, |idx| ne_f.push(idx));
+    assert_eq!((&ne_n, &ne_n), (&ne_f, &collect_scalar(|v| v != 0)));
+
+    for_each_eq_u16_key_simd(&entries, 2, |&v| v, |idx| eq_n.push(idx));
+    for_each_eq_u16_key_with_level(Level::fallback(), &entries, 2, |&v| v, |idx| eq_f.push(idx));
+    assert_eq!((&eq_n, &eq_n), (&eq_f, &collect_scalar(|v| v == 2)));
+}
+
+#[test]
+fn ipv6_rule_simd_matches_fallback_and_scalar() {
+    let n = 13usize;
+    let src_nets: Vec<u128> = (0..n)
+        .map(|i| 0x2001_0DB8_0000_0000_0000_0000_0000_0000u128 | ((i as u128) << 64))
+        .collect();
+    let src_masks = vec![u128::MAX << 64; n];
+    let dst_nets = vec![0x2001_0DB8_FFFF_0000_0000_0000_0000_0000u128; n];
+    let dst_masks = vec![u128::MAX << 80; n];
+    let protos: Vec<u8> = (0..n).map(|i| if i % 3 == 0 { 0 } else { 6 }).collect();
+    let (sp_lo, sp_hi, dp_lo, dp_hi) = (
+        vec![0u16; n],
+        vec![u16::MAX; n],
+        vec![443u16; n],
+        vec![443u16; n],
+    );
+    for hit in [0u128, 5, 12, 99] {
+        let src_ip = 0x2001_0DB8_0000_0000_0000_0000_0000_0001u128 | (hit << 64);
+        let dst_ip = 0x2001_0DB8_FFFF_0000_0000_0000_0000_0002u128;
+        let expected = usize::try_from(hit).ok().filter(|&i| i < n);
+        assert_simd2!(
+            expected,
+            first_matching_ipv6_rule_simd_at,
+            first_matching_ipv6_rule_simd,
+            (
+                &src_nets, &src_masks, &dst_nets, &dst_masks, &protos, &sp_lo, &sp_hi, &dp_lo,
+                &dp_hi, src_ip, dst_ip, 6, 12345, 443
+            )
+        );
+    }
+}
+
+#[test]
+fn bitset_popcnt_first_nonzero_diff_and_union_match_fallback() {
+    let mut bits = [0u64; BITMAP_WORDS];
+    assert_eq!(bitmap_popcnt_simd(&bits), 0);
+    assert_eq!(bitmap_first_nonzero_simd(&bits), None);
+
+    bits[517] = 0x8000_0000_0000_0001;
+    bits[1023] = u64::MAX;
+    bits[700] = 0x0123_4567_89AB_CDEF;
+    let scalar_pop: usize = bits.iter().map(|w| w.count_ones() as usize).sum();
+    assert_simd2!(
+        scalar_pop,
+        bitmap_popcnt_simd_with_level,
+        bitmap_popcnt_simd,
+        (&bits)
+    );
+    assert_simd2!(
+        Some(517),
+        bitmap_first_nonzero_simd_with_level,
+        bitmap_first_nonzero_simd,
+        (&bits)
+    );
+
+    let a: Vec<u16> = (0..100).map(|i| i * 3).collect();
+    let b: Vec<u16> = (0..80).map(|i| i * 4 + 12).collect();
+
+    let diff_scalar: Vec<u16> = a
+        .iter()
+        .copied()
+        .filter(|v| b.binary_search(v).is_err())
+        .collect();
+    assert_simd_vec2!(
+        diff_scalar,
+        array_diff_u16_simd_with_level,
+        array_diff_u16_simd,
+        (&a, &b)
+    );
+
+    let mut union_scalar = a.clone();
+    union_scalar.extend_from_slice(&b);
+    union_scalar.sort_unstable();
+    union_scalar.dedup();
+    assert_simd_vec2!(
+        union_scalar,
+        array_union_u16_simd_with_level,
+        array_union_u16_simd,
+        (&a, &b)
+    );
+}

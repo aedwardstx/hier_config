@@ -7,10 +7,13 @@
 //!
 //! Each engine retains at most 512 entries, including failed compilations.
 
-use std::collections::HashMap;
+use std::cell::RefCell;
 use std::sync::{Arc, OnceLock, RwLock};
 
-type Cache<T> = RwLock<HashMap<Box<str>, Option<Arc<T>>>>;
+use rustc_hash::FxHashMap;
+
+type Cache<T> = RwLock<FxHashMap<Box<str>, Option<Arc<T>>>>;
+type LocalCache<T> = RefCell<FxHashMap<Box<str>, Option<Arc<T>>>>;
 const CACHE_CAPACITY: usize = 512;
 
 /// Translates Python-only regex syntax the Rust engines reject.
@@ -64,11 +67,39 @@ where
     compiled
 }
 
+fn lookup_with_local<T, F>(
+    local: &'static std::thread::LocalKey<LocalCache<T>>,
+    global: &Cache<T>,
+    pattern: &str,
+    compile: F,
+) -> Option<Arc<T>>
+where
+    F: FnOnce(&str) -> Option<T>,
+{
+    if let Some(hit) = local.with(|cell| cell.borrow().get(pattern).cloned()) {
+        return hit;
+    }
+    let result = lookup(global, pattern, compile);
+    local.with(|cell| {
+        let mut map = cell.borrow_mut();
+        if map.len() >= CACHE_CAPACITY
+            && let Some(key) = map.keys().next().cloned()
+        {
+            map.remove(&key);
+        }
+        map.insert(pattern.into(), result.clone());
+    });
+    result
+}
+
 /// Returns a compiled [`regex::Regex`], or `None` when the pattern is invalid.
 pub fn regex(pattern: &str) -> Option<Arc<regex::Regex>> {
     static CACHE: OnceLock<Cache<regex::Regex>> = OnceLock::new();
-    let cache = CACHE.get_or_init(|| RwLock::new(HashMap::new()));
-    lookup(cache, pattern, |p| {
+    thread_local! {
+        static LOCAL: LocalCache<regex::Regex> = RefCell::new(FxHashMap::default());
+    }
+    let cache = CACHE.get_or_init(|| RwLock::new(FxHashMap::default()));
+    lookup_with_local(&LOCAL, cache, pattern, |p| {
         regex::Regex::new(&translate_python_syntax(p)).ok()
     })
 }
@@ -257,10 +288,15 @@ where
     I: IntoIterator<Item = &'a str>,
 {
     static CACHE: OnceLock<Cache<regex::RegexSet>> = OnceLock::new();
-    let cache = CACHE.get_or_init(|| RwLock::new(HashMap::new()));
+    thread_local! {
+        static LOCAL: LocalCache<regex::RegexSet> = RefCell::new(FxHashMap::default());
+    }
+    let cache = CACHE.get_or_init(|| RwLock::new(FxHashMap::default()));
     let patterns: Vec<_> = patterns.into_iter().collect();
     let key = serde_json::to_string(&patterns).expect("strings are JSON serializable");
-    lookup(cache, &key, |_| regex::RegexSet::new(&patterns).ok())
+    lookup_with_local(&LOCAL, cache, &key, |_| {
+        regex::RegexSet::new(&patterns).ok()
+    })
 }
 
 /// Returns a compiled [`fancy_regex::Regex`], or `None` when the pattern is invalid.
@@ -278,8 +314,11 @@ pub fn fancy(pattern: &str) -> Option<Arc<fancy_regex::Regex>> {
     const BACKTRACK_LIMIT: usize = 100_000;
 
     static CACHE: OnceLock<Cache<fancy_regex::Regex>> = OnceLock::new();
-    let cache = CACHE.get_or_init(|| RwLock::new(HashMap::new()));
-    lookup(cache, pattern, |p| {
+    thread_local! {
+        static LOCAL: LocalCache<fancy_regex::Regex> = RefCell::new(FxHashMap::default());
+    }
+    let cache = CACHE.get_or_init(|| RwLock::new(FxHashMap::default()));
+    lookup_with_local(&LOCAL, cache, pattern, |p| {
         fancy_regex::RegexBuilder::new(&translate_python_syntax(p))
             .backtrack_limit(BACKTRACK_LIMIT)
             .build()
@@ -326,7 +365,7 @@ mod tests {
 
     #[test]
     fn cache_bounds_successes_and_failures_without_invalidating_live_references() {
-        let cache = RwLock::new(HashMap::new());
+        let cache = RwLock::new(FxHashMap::default());
         let retained = lookup(&cache, "original", |_| Some(42)).unwrap();
         for i in 0..CACHE_CAPACITY * 3 {
             lookup(&cache, &format!("pattern-{i}"), |_| {

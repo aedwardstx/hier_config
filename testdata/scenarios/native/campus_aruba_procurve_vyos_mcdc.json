@@ -1,0 +1,227 @@
+{
+  "schema_version": 1,
+  "name": "campus_aruba_procurve_vyos_mcdc",
+  "description": "Three-device campus-to-WAN topology combining Aruba AOS-CX (VLANs, SVIs, LAG, VSX, VRF, STP, static routes, BGP), HP ProCurve (VLANs, tagged/untagged port ranges, LAG trunk, SVIs, static routes, OSPF, RIP, IPv4/IPv6 ACLs with port ranges), and VyOS (set-style interfaces, VIF, VRF, static routes, IPv4/IPv6 firewall rules) with 2 single-flip MC/DC perturbations.",
+  "provenance": {
+    "source": "native",
+    "license": "Apache-2.0"
+  },
+  "require_identical_neutral_emit": true,
+  "devices": [
+    {
+      "name": "aruba-core",
+      "platform": "ARUBA_AOSCX",
+      "config": "vlan 10\n  name USERS\nvlan 20\n  name SERVERS\nvlan 30\n  name TRANSIT\nvlan 99\n  name BLACKHOLE\n  shutdown\nhostname aruba-core\nvrf MGMT\n  description Out-of-band management\n  rd 65100:99\nspanning-tree\nspanning-tree priority 4096\nspanning-tree vlan 10 priority 4096\nvsx\n  inter-switch-link lag 256\n  keepalive peer 10.255.255.2\n  vsx-sync\ninterface 1/1/1\n  description Uplink to procurve-acc\n  no routing\n  vlan trunk native 10\n  vlan trunk allowed all\n  spanning-tree guard root\ninterface 1/1/2\n  description WAN link to vyos-wan\n  mtu 9000\n  ip address 10.10.30.1/30\n  ipv6 address 2001:db8:30::1/64\ninterface 1/1/3\n  no routing\n  lag 256\n  spanning-tree portfast\n  spanning-tree bpduguard enable\ninterface 1/1/4\n  vrf attach MGMT\n  ip address 192.168.99.1/24\ninterface lag 256\n  no routing\n  vlan trunk native 10\n  vlan trunk allowed all\ninterface loopback 0\n  ip address 10.255.0.1/32\ninterface vlan10\n  ip address 10.10.10.1/24\n  ipv6 address 2001:db8:10::1/64\ninterface vlan20\n  ip address 10.10.20.1/24\nip route 10.20.0.0/16 10.10.30.2 distance 10\nip route 10.99.0.0/16 blackhole\nip route 192.168.100.0/24 192.168.99.254 vrf MGMT\nipv6 route 2001:db8:20::/48 2001:db8:30::2\nrouter bgp 65100\n  bgp router-id 10.255.0.1\n  neighbor 10.10.30.2 remote-as 65200\n  neighbor 10.10.30.2 description vyos-wan\n  address-family ipv4 unicast\n    neighbor 10.10.30.2 activate\n    neighbor 10.10.30.2 next-hop-self\n    neighbor 10.10.30.2 send-community\n    network 10.10.10.0/24\n    aggregate-address 10.10.0.0/16 summary-only\n    maximum-paths 2\n    redistribute connected\n  vrf MGMT\n    neighbor 192.168.99.254 remote-as 65199\n    address-family ipv4 unicast\n      neighbor 192.168.99.254 activate\n"
+    },
+    {
+      "name": "procurve-acc",
+      "platform": "HP_PROCURVE",
+      "config": "hostname \"procurve-acc\"\nip routing\nspanning-tree\nspanning-tree force-version rstp-operation\nspanning-tree priority 8\nspanning-tree 2 admin-edge-port\nspanning-tree 2 bpdu-protection\nip access-list extended \"CAMPUS-IN\"\n  10 permit tcp 10.10.10.0 255.255.255.0 10.20.0.0 255.255.0.0 eq 443\n  20 permit tcp 10.10.10.0 255.255.255.0 10.20.0.0 255.255.0.0 range 8000 8080\n  30 permit icmp any any\n  40 deny ip any any log\nipv6 access-list \"CAMPUS-V6-IN\"\n  10 permit tcp 2001:db8:10::/64 2001:db8:20::/48 eq 443\n  20 deny ipv6 any any\nvlan 10\n  name \"USERS\"\n  ip address 10.10.10.2 255.255.255.0\n  ipv6 enable\n  ipv6 address 2001:db8:10::2/64\n  ip access-group \"CAMPUS-IN\" in\n  ipv6 access-group \"CAMPUS-V6-IN\" in\nvlan 20\n  name \"SERVERS\"\n  ip address 10.10.20.2 255.255.255.0\nvlan 30\n  name \"TRANSIT\"\ninterface 1\n  name \"UPLINK-TO-ARUBA\"\n  untagged vlan 10\n  tagged vlan 20\n  tagged vlan 30\ninterface 2\n  name \"USER-ACCESS\"\n  untagged vlan 10\ninterface 7\n  name \"SPARE\"\n  disable\nip route 0.0.0.0 0.0.0.0 10.10.10.1\nip route 10.250.0.0 255.255.0.0 reject distance 200\nrouter ospf\n  area 0\n  router-id 10.255.0.2\n  enable\nrouter rip\n  network 10.10.20.0/24\n  enable\n"
+    },
+    {
+      "name": "vyos-wan",
+      "platform": "VYOS",
+      "config": "set system host-name vyos-wan\nset vrf name WAN-MGMT description \"Out-of-band management\"\nset interfaces ethernet eth0 address 10.10.30.2/30\nset interfaces ethernet eth0 address 2001:db8:30::2/64\nset interfaces ethernet eth0 description \"Link to aruba-core\"\nset interfaces ethernet eth0 mtu 9000\nset interfaces ethernet eth0 firewall in name WAN-IN\nset interfaces ethernet eth0 firewall in ipv6-name WAN-V6-IN\nset interfaces ethernet eth1 address 10.20.1.1/24\nset interfaces ethernet eth1 address 2001:db8:20::1/64\nset interfaces ethernet eth1 description \"WAN LAN segment\"\nset interfaces ethernet eth1 vif 100 address 10.20.100.1/24\nset interfaces ethernet eth2 address 192.168.100.1/24\nset interfaces ethernet eth2 vrf WAN-MGMT\nset interfaces ethernet eth3 disable\nset interfaces loopback lo address 10.255.0.3/32\nset protocols static route 10.10.0.0/16 next-hop 10.10.30.1\nset protocols static route 10.10.10.0/24 next-hop 10.10.30.1 distance 5\nset protocols static route 10.254.0.0/16 blackhole distance 250\nset protocols static route6 2001:db8:10::/64 next-hop 2001:db8:30::1\nset vrf name WAN-MGMT protocols static route 192.168.99.0/24 next-hop 192.168.100.254\nset firewall name WAN-IN rule 10 action accept\nset firewall name WAN-IN rule 10 protocol tcp\nset firewall name WAN-IN rule 10 source address 10.10.10.0/24\nset firewall name WAN-IN rule 10 destination address 10.20.1.0/24\nset firewall name WAN-IN rule 10 destination port 443\nset firewall name WAN-IN rule 20 action accept\nset firewall name WAN-IN rule 20 protocol tcp\nset firewall name WAN-IN rule 20 source address 10.10.10.0/24\nset firewall name WAN-IN rule 20 destination address 10.20.1.0/24\nset firewall name WAN-IN rule 20 destination port 8000-8080\nset firewall name WAN-IN rule 30 action drop\nset firewall name WAN-IN rule 30 log enable\nset firewall ipv6-name WAN-V6-IN rule 10 action accept\nset firewall ipv6-name WAN-V6-IN rule 10 protocol tcp\nset firewall ipv6-name WAN-V6-IN rule 10 source address 2001:db8:10::/64\nset firewall ipv6-name WAN-V6-IN rule 10 destination address 2001:db8:20::/64\nset firewall ipv6-name WAN-V6-IN rule 10 destination port 443\nset firewall ipv6-name WAN-V6-IN rule 20 action drop\n"
+    }
+  ],
+  "layer1_edges": [
+    {
+      "node1": "aruba-core",
+      "iface1": "1/1/1",
+      "node2": "procurve-acc",
+      "iface2": "1"
+    },
+    {
+      "node1": "aruba-core",
+      "iface1": "1/1/2",
+      "node2": "vyos-wan",
+      "iface2": "eth0"
+    }
+  ],
+  "checks": [
+    {
+      "question": "node_properties",
+      "params": {},
+      "expect": {
+        "row_count": 3,
+        "rows": [
+          { "node": "aruba-core" },
+          { "node": "procurve-acc" },
+          { "node": "vyos-wan" }
+        ]
+      }
+    },
+    {
+      "question": "interface_properties",
+      "params": { "nodes": ["aruba-core", "procurve-acc", "vyos-wan"] },
+      "expect": {
+        "min_rows": 10
+      }
+    },
+    {
+      "question": "switched_vlan_properties",
+      "params": {},
+      "expect": {
+        "min_rows": 4
+      }
+    },
+    {
+      "question": "layer3_edges",
+      "params": {},
+      "expect": {
+        "min_rows": 2,
+        "rows": [
+          {
+            "node1": "aruba-core",
+            "interface1": "1/1/2",
+            "node2": "vyos-wan",
+            "interface2": "eth0"
+          }
+        ]
+      }
+    },
+    {
+      "question": "routes",
+      "params": { "nodes": ["aruba-core"], "vrf": "default" },
+      "expect": {
+        "min_rows": 4,
+        "rows": [
+          { "node": "aruba-core", "network": "10.20.0.0/16", "protocol": "static" }
+        ]
+      }
+    },
+    {
+      "question": "routes",
+      "params": { "nodes": ["vyos-wan"], "vrf": "default" },
+      "expect": {
+        "min_rows": 4,
+        "rows": [
+          { "node": "vyos-wan", "network": "10.10.10.0/24", "protocol": "static" }
+        ]
+      }
+    },
+    {
+      "question": "traceroute",
+      "params": {
+        "start_node": "procurve-acc",
+        "start_vrf": "default",
+        "src_ip": "10.10.10.2",
+        "dst_ip": "10.20.1.1",
+        "ip_protocol": "tcp",
+        "dst_port": 443
+      },
+      "expect": {
+        "disposition": "accepted"
+      }
+    },
+    {
+      "question": "traceroute",
+      "params": {
+        "start_node": "procurve-acc",
+        "start_vrf": "default",
+        "src_ip": "10.10.10.2",
+        "dst_ip": "10.20.1.1",
+        "ip_protocol": "tcp",
+        "dst_port": 22
+      },
+      "expect": {
+        "disposition": "denied_in"
+      }
+    },
+    {
+      "question": "reachability",
+      "params": {
+        "start_node": "procurve-acc",
+        "start_vrf": "default",
+        "src_ip": "10.10.10.2/32",
+        "dst_ip": "10.20.1.1/32",
+        "ip_protocol": "tcp",
+        "dst_port": 8080
+      },
+      "expect": {
+        "min_rows": 1,
+        "rows": [
+          { "disposition": "accepted" }
+        ]
+      }
+    },
+    {
+      "question": "audit_suite",
+      "params": {
+        "checks": ["no_loops", "no_undefined_references", "no_shadowed_filters"]
+      },
+      "expect": {
+        "passed": true
+      }
+    }
+  ],
+  "perturbations": [
+    {
+      "id": "flip_vyos_firewall_drop_https",
+      "condition": "vyos_wan_in_rule10_accept_https",
+      "replace_cli": {
+        "device": "vyos-wan",
+        "target": "set firewall name WAN-IN rule 10 action accept",
+        "replacement": "set firewall name WAN-IN rule 10 action drop"
+      },
+      "checks": [
+        {
+          "question": "traceroute",
+          "params": {
+            "start_node": "procurve-acc",
+            "start_vrf": "default",
+            "src_ip": "10.10.10.2",
+            "dst_ip": "10.20.1.1",
+            "ip_protocol": "tcp",
+            "dst_port": 443
+          },
+          "expect": {
+            "disposition": "denied_in"
+          }
+        },
+        {
+          "question": "reachability",
+          "params": {
+            "start_node": "procurve-acc",
+            "start_vrf": "default",
+            "src_ip": "10.10.10.2/32",
+            "dst_ip": "10.20.1.1/32",
+            "ip_protocol": "tcp",
+            "dst_port": 443
+          },
+          "expect": {
+            "min_rows": 1,
+            "rows": [
+              { "disposition": "denied_in" }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "flip_aruba_wan_static_route_blackhole",
+      "condition": "aruba_wan_route_via_vyos_next_hop",
+      "replace_cli": {
+        "device": "aruba-core",
+        "target": "ip route 10.20.0.0/16 10.10.30.2 distance 10",
+        "replacement": "ip route 10.20.0.0/16 blackhole distance 10"
+      },
+      "checks": [
+        {
+          "question": "traceroute",
+          "params": {
+            "start_node": "procurve-acc",
+            "start_vrf": "default",
+            "src_ip": "10.10.10.2",
+            "dst_ip": "10.20.1.1",
+            "ip_protocol": "tcp",
+            "dst_port": 443
+          },
+          "expect": {
+            "disposition": "null_routed"
+          }
+        }
+      ]
+    }
+  ]
+}

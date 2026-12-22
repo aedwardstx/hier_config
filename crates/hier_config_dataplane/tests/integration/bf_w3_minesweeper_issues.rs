@@ -1,0 +1,417 @@
+//! Regression tests for Wave 3 Batfish Minesweeper P1 Medium issues:
+//! `#10108`, `#8853`, `#8173`, `#8172`.
+
+use std::collections::BTreeMap;
+
+use hier_config_ir::{BgpPeerGroup, BgpProcess, NeutralConfig, RoutePolicyAction};
+use hier_config_minesweeper::{
+    AUTO_AS_PLACEHOLDER, AsExpr, BgpRouteConstraints, BgpSessionContext, PolicyEvalOptions,
+    PolicyVendorSemantics, RoutePolicyDirection, SearchRoutePolicyQuery, StatementExtension,
+    Uint32Op, compare_peer_group_policies, compare_route_policies_with_options,
+    search_route_policy_with_options,
+};
+
+use crate::common::{brc, insert_permit_policy, insert_policy, rp_stmt};
+
+fn search_permit(
+    cfg: &NeutralConfig,
+    policy: &str,
+    out: Option<&BgpRouteConstraints>,
+    opts: &PolicyEvalOptions,
+) -> Option<hier_config_minesweeper::RoutePolicyWitness> {
+    search_route_policy_with_options(cfg, policy, &brc(), RoutePolicyAction::Permit, out, opts)
+}
+
+fn find_violation(
+    cfg: &NeutralConfig,
+    policy: &str,
+    input: BgpRouteConstraints,
+    out: BgpRouteConstraints,
+    opts: Option<PolicyEvalOptions>,
+) -> Option<hier_config_minesweeper::RoutePolicyWitness> {
+    let mut q = SearchRoutePolicyQuery::new(policy, input, RoutePolicyAction::Permit)
+        .with_violated_output(out);
+    if let Some(o) = opts {
+        q = q.with_eval_options(o);
+    }
+    q.execute(cfg)
+}
+
+fn cmp_opts(
+    cfg: &NeutralConfig,
+    a: &str,
+    b: &str,
+    input: &BgpRouteConstraints,
+    oa: &PolicyEvalOptions,
+    ob: &PolicyEvalOptions,
+) -> Option<hier_config_minesweeper::RoutePolicyDiffWitness> {
+    compare_route_policies_with_options(cfg, a, b, input, oa, ob)
+}
+
+fn prepend_cfg(policy: &str, asns: Vec<u32>) -> NeutralConfig {
+    let mut cfg = NeutralConfig::default();
+    insert_permit_policy(&mut cfg, policy, |s| s.set_as_path_prepend = asns);
+    cfg
+}
+
+// Issue #10108: AutoAs & Peer-AS Context Preservation
+
+#[test]
+fn issue_10108_auto_as_outbound_resolves_local_as_and_proves_output_prefix() {
+    let cfg = prepend_cfg("OUT_PREPEND_AUTO", vec![AUTO_AS_PLACEHOLDER]);
+    let opts = PolicyEvalOptions::new().with_session_context(
+        BgpSessionContext::new(RoutePolicyDirection::Out)
+            .with_local_as(65_010)
+            .with_remote_as(65_200),
+    );
+    let any = brc();
+    let out_c = brc().with_as_path_prefix(vec![65_010]);
+    let w = search_permit(&cfg, "OUT_PREPEND_AUTO", Some(&out_c), &opts).expect("local_as 65010");
+    assert_eq!(
+        w.output_route.expect("out").as_path.first().copied(),
+        Some(65_010)
+    );
+    assert!(find_violation(&cfg, "OUT_PREPEND_AUTO", any, out_c, Some(opts)).is_none());
+}
+
+#[test]
+fn issue_10108_auto_as_inbound_preserves_peer_group_remote_as_context() {
+    let mut cfg = prepend_cfg("PREPEND_AUTO", vec![AUTO_AS_PLACEHOLDER]);
+
+    let mut bgp = BgpProcess::new(65_001);
+    for (name, remote_as) in [("PG_A", 65_100), ("PG_B", 65_200)] {
+        let mut pg = BgpPeerGroup::new(name);
+        pg.remote_as = Some(remote_as);
+        pg.import_policy = Some("PREPEND_AUTO".to_string());
+        pg.export_policy = Some("PREPEND_AUTO".to_string());
+        bgp.peer_groups.insert(name.to_string(), pg);
+    }
+    cfg.routing.bgp_processes.push(bgp);
+
+    let first_as = |r: Option<&hier_config_minesweeper::SymbolicBgpRoute>| {
+        r.and_then(|x| x.as_path.first().copied())
+    };
+    let in_diff = compare_peer_group_policies(&cfg, "PG_A", "PG_B", RoutePolicyDirection::In)
+        .expect("inbound AutoAs must preserve per-peer-group remote_as context");
+    assert_eq!(first_as(in_diff.output_a.as_ref()), Some(65_100));
+    assert_eq!(first_as(in_diff.output_b.as_ref()), Some(65_200));
+
+    assert!(compare_peer_group_policies(&cfg, "PG_A", "PG_B", RoutePolicyDirection::Out).is_none());
+
+    cfg.routing.bgp_processes[0]
+        .peer_groups
+        .get_mut("PG_A")
+        .expect("PG_A")
+        .local_as = Some(65_099);
+    let out_diff = compare_peer_group_policies(&cfg, "PG_A", "PG_B", RoutePolicyDirection::Out)
+        .expect("outbound AutoAs must respect peer-group local-as override");
+    assert_eq!(first_as(out_diff.output_a.as_ref()), Some(65_099));
+    assert_eq!(first_as(out_diff.output_b.as_ref()), Some(65_001));
+}
+
+#[test]
+fn issue_10108_auto_as_without_bgp_process_falls_back_cleanly() {
+    let cfg = prepend_cfg("AUTO_FALLBACK", vec![AUTO_AS_PLACEHOLDER]);
+    let w = search_permit(&cfg, "AUTO_FALLBACK", None, &PolicyEvalOptions::new())
+        .expect("AutoAs without BGP process must fall back cleanly");
+    let out = w.output_route.expect("out");
+    assert_eq!(out.as_path.len(), w.input_route.as_path.len() + 1);
+    assert_ne!(out.as_path[0], AUTO_AS_PLACEHOLDER);
+}
+
+// Issue #8853: Per-Vendor Read-Modify-Write Semantics
+
+#[test]
+fn issue_8853_junos_read_intermediate_vs_cisco_ios_read_original_matches() {
+    let mut cfg = NeutralConfig::default();
+    insert_policy(
+        &mut cfg,
+        "RMW_CONTINUE",
+        vec![
+            rp_stmt(RoutePolicyAction::Permit, |s| {
+                s.sequence = Some(10);
+                s.add_communities = vec!["65000:100".into()];
+                s.set_local_preference = Some(150);
+                s.continue_seq = Some(20);
+            }),
+            rp_stmt(RoutePolicyAction::Permit, |s| {
+                s.sequence = Some(20);
+                s.match_communities = vec!["65000:100".into()];
+                s.set_local_preference = Some(250);
+            }),
+            rp_stmt(RoutePolicyAction::Permit, |s| s.sequence = Some(30)),
+        ],
+    );
+
+    let junos_opts = PolicyEvalOptions::new().with_vendor_semantics(PolicyVendorSemantics::junos());
+    let cisco_opts =
+        PolicyEvalOptions::new().with_vendor_semantics(PolicyVendorSemantics::cisco_ios());
+    let any = brc();
+    let lp_250 = brc().with_local_preference(250..=250);
+
+    assert!(
+        find_violation(
+            &cfg,
+            "RMW_CONTINUE",
+            any.clone(),
+            lp_250.clone(),
+            Some(junos_opts.clone())
+        )
+        .is_none()
+    );
+    let cisco_v = find_violation(
+        &cfg,
+        "RMW_CONTINUE",
+        any.clone(),
+        lp_250,
+        Some(cisco_opts.clone()),
+    )
+    .expect("Cisco IOS ReadOriginalMatches counterexample");
+    assert!(!cisco_v.input_route.communities.contains("65000:100"));
+    assert_eq!(
+        cisco_v.output_route.as_ref().map(|r| r.local_preference),
+        Some(150)
+    );
+
+    let diff = cmp_opts(
+        &cfg,
+        "RMW_CONTINUE",
+        "RMW_CONTINUE",
+        &any,
+        &junos_opts,
+        &cisco_opts,
+    )
+    .expect("Junos vs Cisco IOS must diverge");
+    assert_eq!(
+        diff.output_a.as_ref().map(|r| r.local_preference),
+        Some(250)
+    );
+    assert_eq!(
+        diff.output_b.as_ref().map(|r| r.local_preference),
+        Some(150)
+    );
+}
+
+#[test]
+fn issue_8853_read_original_all_vs_read_intermediate_additive_communities_and_med() {
+    let mut cfg = NeutralConfig::default();
+    insert_policy(
+        &mut cfg,
+        "ADD_CHAIN",
+        vec![
+            rp_stmt(RoutePolicyAction::Permit, |s| {
+                s.sequence = Some(10);
+                s.add_communities = vec!["65000:100".into()];
+                s.continue_seq = Some(20);
+            }),
+            rp_stmt(RoutePolicyAction::Permit, |s| {
+                s.sequence = Some(20);
+                s.add_communities = vec!["65000:200".into()];
+            }),
+        ],
+    );
+
+    let base_opts = PolicyEvalOptions::new()
+        .with_statement_extension(
+            "ADD_CHAIN",
+            0,
+            StatementExtension::new().with_med_op(Uint32Op::Add(20)),
+        )
+        .with_statement_extension(
+            "ADD_CHAIN",
+            1,
+            StatementExtension::new().with_med_op(Uint32Op::Add(30)),
+        );
+    let inter_opts = base_opts
+        .clone()
+        .with_vendor_semantics(PolicyVendorSemantics::ReadIntermediate);
+    let orig_opts = base_opts.with_vendor_semantics(PolicyVendorSemantics::ReadOriginalAll);
+    let input = brc()
+        .with_med(10..=10)
+        .with_forbidden_community("65000:100");
+
+    let diff = cmp_opts(
+        &cfg,
+        "ADD_CHAIN",
+        "ADD_CHAIN",
+        &input,
+        &inter_opts,
+        &orig_opts,
+    )
+    .expect("ReadIntermediate vs ReadOriginalAll must diverge");
+    let out_inter = diff.output_a.expect("inter");
+    let out_orig = diff.output_b.expect("orig");
+    assert_eq!((out_inter.med, out_orig.med), (60, 40));
+    assert!(
+        out_inter.communities.contains("65000:100") && out_inter.communities.contains("65000:200")
+    );
+    assert!(
+        !out_orig.communities.contains("65000:100") && out_orig.communities.contains("65000:200")
+    );
+}
+
+// Issue #8173: as-path-prepend Symbolic Output Constraints & Comparison
+
+#[test]
+fn issue_8173_as_path_prepend_long_regex_prefix_and_upper_bound_violation() {
+    let cfg = prepend_cfg("PREPEND_2X", vec![65_001, 65_001]);
+
+    let out_re = brc().with_as_path_regex("^65001 65001 65002 65003 65004 65005$");
+    let w_re = search_permit(&cfg, "PREPEND_2X", Some(&out_re), &PolicyEvalOptions::new())
+        .expect("must synthesize 4-ASN suffix");
+    assert_eq!(
+        w_re.input_route.as_path,
+        vec![65_002, 65_003, 65_004, 65_005]
+    );
+    assert_eq!(
+        w_re.output_route.expect("out").as_path,
+        vec![65_001, 65_001, 65_002, 65_003, 65_004, 65_005]
+    );
+
+    let any = brc();
+    let pfx = brc().with_as_path_prefix(vec![65_001, 65_001]);
+    assert!(find_violation(&cfg, "PREPEND_2X", any.clone(), pfx, None).is_none());
+
+    let len_c = brc().with_as_path_length(0..=5);
+    let len_v = find_violation(&cfg, "PREPEND_2X", any, len_c, None).expect("len >= 4");
+    assert!(len_v.output_route.expect("out").as_path.len() >= 6);
+}
+
+#[test]
+fn issue_8173_as_path_prepend_last_as_vs_literal_and_replace_all() {
+    let mut cfg = NeutralConfig::default();
+    insert_permit_policy(&mut cfg, "POL_LAST_AS", |_| {});
+    insert_permit_policy(&mut cfg, "POL_LIT", |s| {
+        s.set_as_path_prepend = vec![65_001, 65_001];
+    });
+
+    let opts_last = PolicyEvalOptions::new().with_statement_extension(
+        "POL_LAST_AS",
+        0,
+        StatementExtension::new().with_as_path_prepend(vec![AsExpr::LastAs, AsExpr::LastAs]),
+    );
+    let opts_lit = PolicyEvalOptions::new();
+
+    let any = brc();
+    let diff = cmp_opts(&cfg, "POL_LAST_AS", "POL_LIT", &any, &opts_last, &opts_lit)
+        .expect("last-as prepend must diverge");
+    assert_ne!(
+        diff.output_a.expect("a").as_path,
+        diff.output_b.expect("b").as_path
+    );
+
+    let constrained = brc().with_as_path_regex("^65001$");
+    assert!(
+        cmp_opts(
+            &cfg,
+            "POL_LAST_AS",
+            "POL_LIT",
+            &constrained,
+            &opts_last,
+            &opts_lit
+        )
+        .is_none()
+    );
+}
+
+// Issue #8172: Relative Integer Arithmetic Updates (LP & MED Add/Subtract)
+
+#[test]
+fn issue_8172_relative_local_pref_and_med_preimage_and_unsat() {
+    let mut cfg = NeutralConfig::default();
+    insert_permit_policy(&mut cfg, "REL_ARITH", |_| {});
+
+    let opts = PolicyEvalOptions::new().with_statement_extension(
+        "REL_ARITH",
+        0,
+        StatementExtension::new()
+            .with_local_preference_op(Uint32Op::Add(50))
+            .with_med_op(Uint32Op::Subtract(20)),
+    );
+
+    let out_target = brc().with_local_preference(200..=210).with_med(30..=40);
+    let w = search_permit(&cfg, "REL_ARITH", Some(&out_target), &opts)
+        .expect("must synthesize input LP/MED");
+    let out = w.output_route.expect("out");
+    assert_eq!(out.local_preference, w.input_route.local_preference + 50);
+    assert_eq!(out.med, w.input_route.med - 20);
+    assert!((200..=210).contains(&out.local_preference) && (30..=40).contains(&out.med));
+
+    let impossible = brc().with_local_preference(0..=49);
+    assert!(search_permit(&cfg, "REL_ARITH", Some(&impossible), &opts).is_none());
+
+    assert!(
+        find_violation(
+            &cfg,
+            "REL_ARITH",
+            brc().with_local_preference(100..=200),
+            brc().with_local_preference(150..=250),
+            Some(opts),
+        )
+        .is_none()
+    );
+}
+
+#[test]
+fn issue_8172_relative_arithmetic_composition_and_saturation_boundary() {
+    let mut cfg = NeutralConfig::default();
+    let s1 = rp_stmt(RoutePolicyAction::Permit, |s| {
+        s.sequence = Some(10);
+        s.continue_seq = Some(20);
+    });
+    let s2 = rp_stmt(RoutePolicyAction::Permit, |s| s.sequence = Some(20));
+
+    insert_policy(&mut cfg, "TWO_STEP", vec![s1.clone(), s2.clone()]);
+    insert_permit_policy(&mut cfg, "ONE_STEP", |_| {});
+    insert_policy(&mut cfg, "ADD_SUB", vec![s1, s2]);
+
+    let med_op = |op| StatementExtension::new().with_med_op(op);
+    let opts_sum = PolicyEvalOptions {
+        vendor_semantics: PolicyVendorSemantics::ReadIntermediate,
+        session_context: None,
+        statement_extensions: BTreeMap::from([
+            (("TWO_STEP".to_string(), 0), med_op(Uint32Op::Add(10))),
+            (("TWO_STEP".to_string(), 1), med_op(Uint32Op::Add(20))),
+            (("ONE_STEP".to_string(), 0), med_op(Uint32Op::Add(30))),
+        ]),
+    };
+    let any = brc();
+    assert!(cmp_opts(&cfg, "TWO_STEP", "ONE_STEP", &any, &opts_sum, &opts_sum).is_none());
+
+    let opts_add_sub = PolicyEvalOptions::new()
+        .with_statement_extension("ADD_SUB", 0, med_op(Uint32Op::Add(10)))
+        .with_statement_extension("ADD_SUB", 1, med_op(Uint32Op::Subtract(5)));
+    let opts_add_5 =
+        PolicyEvalOptions::new().with_statement_extension("ONE_STEP", 0, med_op(Uint32Op::Add(5)));
+
+    let safe = brc().with_med(0..=1_000);
+    assert!(
+        cmp_opts(
+            &cfg,
+            "ADD_SUB",
+            "ONE_STEP",
+            &safe,
+            &opts_add_sub,
+            &opts_add_5
+        )
+        .is_none()
+    );
+
+    let sat = cmp_opts(
+        &cfg,
+        "ADD_SUB",
+        "ONE_STEP",
+        &any,
+        &opts_add_sub,
+        &opts_add_5,
+    )
+    .expect("must diverge at u32::MAX saturation boundary");
+    let med_a = sat.output_a.expect("a").med;
+    let med_b = sat.output_b.expect("b").med;
+    assert_ne!(med_a, med_b);
+    assert_eq!(
+        med_a,
+        sat.input_route.med.saturating_add(10).saturating_sub(5)
+    );
+    assert_eq!(med_b, sat.input_route.med.saturating_add(5));
+}

@@ -1,0 +1,16 @@
+{
+  "edges": [
+    {"node1": {"node": "sitea-rtr1", "interface": "GigabitEthernet0/1"}, "node2": {"node": "isp-core1", "interface": "Ethernet1"}},
+    {"node1": {"node": "isp-core1", "interface": "Ethernet1"}, "node2": {"node": "sitea-rtr1", "interface": "GigabitEthernet0/1"}},
+    {"node1": {"node": "sitea-rtr2", "interface": "GigabitEthernet0/1"}, "node2": {"node": "isp-core2", "interface": "Ethernet1"}},
+    {"node1": {"node": "isp-core2", "interface": "Ethernet1"}, "node2": {"node": "sitea-rtr2", "interface": "GigabitEthernet0/1"}},
+    {"node1": {"node": "siteb-rtr1", "interface": "GigabitEthernet0/1"}, "node2": {"node": "isp-core1", "interface": "Ethernet2"}},
+    {"node1": {"node": "isp-core1", "interface": "Ethernet2"}, "node2": {"node": "siteb-rtr1", "interface": "GigabitEthernet0/1"}},
+    {"node1": {"node": "siteb-rtr2", "interface": "GigabitEthernet0/1"}, "node2": {"node": "isp-core2", "interface": "Ethernet2"}},
+    {"node1": {"node": "isp-core2", "interface": "Ethernet2"}, "node2": {"node": "siteb-rtr2", "interface": "GigabitEthernet0/1"}},
+    {"node1": {"node": "sitec-rtr1", "interface": "GigabitEthernet0/1"}, "node2": {"node": "isp-core1", "interface": "Ethernet3"}},
+    {"node1": {"node": "isp-core1", "interface": "Ethernet3"}, "node2": {"node": "sitec-rtr1", "interface": "GigabitEthernet0/1"}},
+    {"node1": {"node": "isp-core1", "interface": "Ethernet4"}, "node2": {"node": "isp-core2", "interface": "Ethernet4"}},
+    {"node1": {"node": "isp-core2", "interface": "Ethernet4"}, "node2": {"node": "isp-core1", "interface": "Ethernet4"}}
+  ]
+}

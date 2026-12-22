@@ -1,0 +1,129 @@
+{
+  "schema_version": 1,
+  "name": "arista_eos_exhaustive_mcdc",
+  "description": "Exhaustive 2-device Arista EOS scenario (eos-spine1, eos-leaf2) exercising canonicalization, lowering, and self-emission across interfaces, VLANs, switchport ranges, static routes v4/v6 with track/tag/AD/split-iface, track objects, ACLs v4/v6 with port aliases/host/wildcard/TCP flags/ICMP/TTL, PBR, prefix-lists (block & inline), community-lists (standard & regexp), route-maps, OSPF (default & VRF, passive/active, stub/nssa, wildcard network, interface cost), BGP (listen range, multipath-relax, ibgp/eibgp max-paths, aggregates, redistribution with/without route-map, peer-groups & neighbors with all flags, EVPN asymmetric RTs, ipv4/ipv6 AFs), and IS-IS (default & VRF, circuit-type, metrics, broadcast, auth key, passive/active, AF redistribute) plus 2 MC/DC perturbations.",
+  "provenance": {
+    "source": "native",
+    "license": "Apache-2.0"
+  },
+  "require_identical_neutral_emit": false,
+  "devices": [
+    {
+      "name": "eos-spine1",
+      "platform": "ARISTA_EOS",
+      "render_targets": [
+        "ARISTA_EOS"
+      ],
+      "config": "hostname eos-spine1\ninterface defaults\nvlan 10\n  name TENANT_A\n  state active\nvlan 20\n  name SUSPENDED_VLAN\n  state suspend\nvlan 30\n  name TENANT_B\n  state active\nvlan 4094\n  name MLAG_PEER\nspanning-tree mode rapid-pvst\nspanning-tree vlan 10 priority 4096\nvrf instance TENANT_A\n  rd 10.255.0.1:50001\n  route-target import 65001:50001\n  route-target export 65001:50001\nvrf instance TENANT_B\n  rd 10.255.0.1:50002\nvrf instance MGMT_NO_ROUTE\nip routing vrf TENANT_A\nip routing vrf IMPLIED_VRF\nno ip routing vrf MGMT_NO_ROUTE\nip virtual-router mac-address 00:1c:73:00:00:99\ntrack 1 interface Ethernet1 line-protocol\ntrack 2 ip route 10.255.0.2/32 reachability\ntrack 3 ip sla 10 reachability\nip access-list EOS_ACL_DEEP\n  10 permit tcp host 10.10.10.1 host 10.20.20.1 eq https syn ack log\n  20 permit tcp 10.10.0.0 0.0.255.255 any range www https fin rst psh urg\n  30 permit udp any any neq domain\n  40 permit icmp any any echo\n  50 permit icmp any any echo-reply\n  60 permit icmp any any 3 4\n  70 permit ip any any ttl range 1 64\n  80 permit ip any any\nipv6 access-list EOS_V6_DEEP\n  10 permit tcp host 2001:db8:1::1 host 2001:db8:2::1 eq https syn ack log\n  20 permit ipv6 any any\nip prefix-list EOS_BLK_PFX\n  10 permit 10.10.0.0/16 eq 24\n  seq 20 deny 10.20.0.0/16 ge 24 le 28\nip prefix-list EOS_PFX_ALL seq 10 permit 10.0.0.0/8 ge 16 le 32\nip community-list standard EOS_STD_CL deny 65001:999\nip community-list regexp EOS_REGEXP_CL permit ^65001:.*$\nip community-list EOS_GOLD permit 65001:100\nip as-path access-list EOS_AS_PEER permit ^65002$\nroute-map EOS_RM_IN permit 10\n  match ip address prefix-list EOS_PFX_ALL\n  match community EOS_GOLD\n  match as-path EOS_AS_PEER\n  set local-preference 200\n  set metric 40\n  set community 65001:200 additive\n  set origin egp\nroute-map EOS_RM_IN permit 20\n  set community community-list EOS_STD_CL delete\n  set origin incomplete\nroute-map EOS_RM_OUT permit 10\n  set origin igp\n  set tag 100\nroute-map EOS_PBR_RM permit 10\n  match ip address EOS_ACL_DEEP\n  set ip next-hop 10.0.12.2\ninterface Et1\n  no switchport\n  ip address 10.0.12.1 255.255.255.252\n  ipv6 address 2001:db8:0:12::1/64\n  ip access-group EOS_ACL_DEEP in\n  ipv6 access-group EOS_V6_DEEP out\n  ip policy route-map EOS_PBR_RM\n  ip ospf area 0\n  ip ospf cost 50\n  ipv6 ospf 1 area 0\n  isis enable CORE\n  isis circuit-type level-1-2\n  isis metric 20\n  isis network point-to-point\n  isis authentication key 0 isissecret\ninterface Et2\n  switchport\n  switchport mode trunk\n  switchport trunk allowed vlan 10-12,20,30,4094\ninterface Et3\n  switchport\ninterface Et4\n  no switchport\n  ip address 10.0.14.1/30\n  isis enable CORE\n  isis circuit-type level-1\n  isis metric 15 level-1\n  isis metric 25 level-2\n  isis network broadcast\ninterface Po10\n  switchport mode access\n  switchport access vlan 10\n  mlag 10\ninterface Vlan10\n  vrf TENANT_A\n  ip address 10.10.10.1 255.255.255.0\n  ip address virtual 10.10.10.254/24\n  ip address virtual 10.10.10.253/24 secondary\n  vrrp 10 ip 10.10.10.252\n  vrrp 10 priority 120\n  vrrp 10 preempt\ninterface Vlan4094\n  ip address 10.255.255.1/30\ninterface Lo0\n  ip address 10.255.0.1/32\n  ipv6 address 2001:db8:ff::1/128\n  ip ospf area 0\n  ipv6 ospf 1 area 0\n  isis enable CORE\n  isis circuit-type level-2\n  isis passive\ninterface Vxlan1\n  vxlan source-interface Loopback0\n  vxlan udp-port 4789\n  vxlan vlan 10 vni 10010\n  vxlan vrf TENANT_A vni 50001\nmlag configuration\n  domain-id EOS-MLAG\n  local-interface Vlan4094\n  peer-address 10.255.255.2\n  peer-link Ethernet2\nip route 10.90.0.0 255.255.255.0 10.0.12.2 110 tag 500 track 1 name BACKUP\nip route vrf TENANT_A 10.91.0.0 255.255.255.0 Et1 10.0.12.2\nip route 10.92.0.0/24 Ethernet 1 10.0.12.2\nipv6 route vrf TENANT_A 2001:db8:91::/48 Ethernet1 2001:db8:0:12::2\nipv6 route 2001:db8:92::/48 Ethernet1\nipv6 route 2001:db8:93::/48 2001:db8:0:12::2 120 tag 600 track 2\nrouter ospf 1\n  router-id 10.255.0.1\n  passive-interface default\n  passive-interface Loopback0\n  no passive-interface Et1\n  network 10.0.12.0 0.0.0.3 area 0\n  area 0.0.0.1 stub\n  area 0.0.0.2 nssa\n  redistribute connected\n  redistribute static\nrouter ospf 2 vrf TENANT_A\n  router-id 10.10.10.1\nipv6 router ospf 1\n  router-id 10.255.0.1\nrouter isis CORE\n  net 49.0001.0102.5500.0001.00\n  is-type level-1-2\n  passive-interface default\n  passive-interface Loopback0\n  no passive-interface Ethernet1\n  address-family ipv4 unicast\n    redistribute connected\n    redistribute static\nrouter isis VRF_ISIS vrf TENANT_A\n  net 49.0002.0102.5500.0001.00\n  is-type level-1\nrouter isis VRF_ISIS2\n  vrf TENANT_B\n  net 49.0003.0102.5500.0001.00\n  is-type level-2\nrouter bgp 65001\n  router-id 10.255.0.1\n  bgp listen range 10.99.0.0/16 peer-group DYN_PG remote-as 65099\n  bgp bestpath as-path multipath-relax\n  bgp default local-preference 150\n  maximum-paths 4\n  maximum-paths ibgp 4\n  maximum-paths eibgp 4\n  aggregate-address 10.50.0.0/16\n  aggregate-address 10.51.0.0/16 summary-only\n  network 10.10.10.0 mask 255.255.255.0\n  network 10.255.0.1/32\n  redistribute connected route-map EOS_RM_IN\n  redistribute static route-map EOS_RM_IN\n  redistribute ospf route-map EOS_RM_IN\n  redistribute rip route-map EOS_RM_IN\n  neighbor PG_FULL peer group\n  neighbor PG_FULL description FULL_PG\n  neighbor PG_FULL remote-as 65002\n  neighbor PG_FULL update-source Loopback 0\n  neighbor PG_FULL ebgp-multihop 4\n  neighbor PG_FULL password 0 secret1\n  neighbor PG_FULL route-map EOS_RM_IN in\n  neighbor PG_FULL route-map EOS_RM_OUT out\n  neighbor PG_FULL next-hop-self\n  neighbor PG_FULL route-reflector-client\n  neighbor PG_FULL send-community\n  neighbor PG_FULL default-originate route-map EOS_RM_OUT\n  neighbor PG_FULL additional-paths send receive\n  neighbor PG_FULL local-as 65100 no-prepend replace-as\n  neighbor PG_FULL allowas-in 2\n  neighbor PG_FULL remove-private-as\n  neighbor PG_FULL weight 500\n  neighbor PG_FULL distribute-list EOS_ACL_DEEP in\n  neighbor PG_FULL distribute-list EOS_ACL_DEEP out\n  neighbor PG_ALT peer group\n  neighbor PG_ALT update-source Loopback0\n  neighbor PG_ALT ebgp-multihop\n  neighbor PG_ALT password 7 012345\n  neighbor PG_ALT default-originate\n  neighbor PG_ALT additional-paths send\n  neighbor PG_ALT allowas-in\n  neighbor PG_ALT shutdown\n  neighbor PG_RECV peer group\n  neighbor PG_RECV password plainpw\n  neighbor PG_RECV additional-paths receive\n  neighbor 10.0.12.2 remote-as 65002\n  neighbor 10.0.12.2 description PEER_LEAF2\n  neighbor 10.0.12.2 update-source Loopback 0\n  neighbor 10.0.12.2 ebgp-multihop 3\n  neighbor 10.0.12.2 password 0 nbrpw0\n  neighbor 10.0.12.2 next-hop-self\n  neighbor 10.0.12.2 send-community standard extended\n  neighbor 10.0.12.2 default-originate route-map EOS_RM_OUT\n  neighbor 10.0.12.2 additional-paths send receive\n  neighbor 10.0.12.2 local-as 65101 no-prepend replace-as\n  neighbor 10.0.12.2 allowas-in 2\n  neighbor 10.0.12.2 remove-private-as\n  neighbor 10.0.12.2 weight 300\n  neighbor 10.0.12.2 distribute-list EOS_ACL_DEEP in\n  neighbor 10.0.12.2 distribute-list EOS_ACL_DEEP out\n  neighbor 10.0.13.2 remote-as 65003\n  neighbor 10.0.13.2 ebgp-multihop\n  neighbor 10.0.13.2 password 7 987654\n  neighbor 10.0.13.2 default-originate\n  neighbor 10.0.13.2 additional-paths send\n  neighbor 10.0.13.2 allowas-in\n  neighbor 10.0.13.2 shutdown\n  neighbor 10.0.14.2 remote-as 65004\n  neighbor 10.0.14.2 additional-paths receive\n  address-family ipv4 unicast\n    neighbor 10.0.12.2 activate\n    network 10.10.20.0/24\n  vlan 10\n    rd 10.255.0.1:10010\n    route-target import 65001:10011\n    route-target export 65001:10012\n    redistribute learned\n"
+    },
+    {
+      "name": "eos-leaf2",
+      "platform": "ARISTA_EOS",
+      "render_targets": [
+        "ARISTA_EOS"
+      ],
+      "config": "hostname eos-leaf2\nvlan 10\n  name TENANT_A\nvlan 4094\n  name MLAG_PEER\ninterface Ethernet1\n  no switchport\n  ip address 10.0.12.2/30\n  ipv6 address 2001:db8:0:12::2/64\n  ip ospf area 0\n  ipv6 ospf 1 area 0\n  isis enable CORE\n  isis network point-to-point\ninterface Ethernet2\n  switchport mode trunk\n  switchport trunk allowed vlan 10,4094\ninterface Vlan4094\n  ip address 10.255.255.2/30\ninterface Loopback0\n  ip address 10.255.0.2/32\n  ipv6 address 2001:db8:ff::2/128\n  ip ospf area 0\n  ipv6 ospf 1 area 0\n  isis enable CORE\n  isis passive\nmlag configuration\n  domain-id EOS-MLAG\n  local-interface Vlan4094\n  peer-address 10.255.255.1\n  peer-link Ethernet2\nrouter ospf 1\n  router-id 10.255.0.2\nrouter isis CORE\n  net 49.0001.0102.5500.0002.00\n  is-type level-2\nrouter bgp 65002\n  router-id 10.255.0.2\n  no bgp bestpath as-path multipath-relax\n  no bgp bestpath med missing-as-worst\n  redistribute connected\n  redistribute static\n  redistribute ospf\n  redistribute rip\n  neighbor 10.0.12.1 remote-as 65001\n  neighbor 10.0.12.1 update-source Ethernet1\n  network 10.255.0.2/32\n"
+    }
+  ],
+  "layer1_edges": [
+    {
+      "node1": "eos-spine1",
+      "iface1": "Ethernet1",
+      "node2": "eos-leaf2",
+      "iface2": "Ethernet1"
+    },
+    {
+      "node1": "eos-spine1",
+      "iface1": "Ethernet2",
+      "node2": "eos-leaf2",
+      "iface2": "Ethernet2"
+    }
+  ],
+  "checks": [
+    {
+      "question": "routes",
+      "params": {
+        "nodes": ["eos-spine1"],
+        "vrfs": ["default"]
+      },
+      "expect": {
+        "min_rows": 4,
+        "rows": [
+          {
+            "node": "eos-spine1",
+            "network": "10.255.0.2/32"
+          },
+          {
+            "node": "eos-spine1",
+            "network": "10.90.0.0/24"
+          }
+        ]
+      }
+    },
+    {
+      "question": "routes",
+      "params": {
+        "nodes": ["eos-leaf2"],
+        "vrfs": ["default"]
+      },
+      "expect": {
+        "min_rows": 3,
+        "rows": [
+          {
+            "node": "eos-leaf2",
+            "network": "10.255.0.1/32"
+          }
+        ]
+      }
+    }
+  ],
+  "perturbations": [
+    {
+      "id": "shutdown_p2p_link_loses_ospf_and_bgp_route",
+      "condition": "eos_spine1_eth1_up",
+      "replace_cli": {
+        "device": "eos-spine1",
+        "target": "interface Et1\n  no switchport",
+        "replacement": "interface Et1\n  shutdown\n  no switchport"
+      },
+      "checks": [
+        {
+          "question": "routes",
+          "params": {
+            "nodes": ["eos-spine1"],
+            "vrfs": ["default"]
+          },
+          "expect": {
+            "absent_rows": [
+              {
+                "node": "eos-spine1",
+                "network": "10.255.0.2/32"
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "replace_acl_blocks_https_on_eth1",
+      "condition": "eos_acl_deep_permits_https",
+      "replace_cli": {
+        "device": "eos-spine1",
+        "target": "  10 permit tcp host 10.10.10.1 host 10.20.20.1 eq https syn ack log",
+        "replacement": "  10 deny tcp host 10.10.10.1 host 10.20.20.1 eq https log"
+      },
+      "checks": [
+        {
+          "question": "routes",
+          "params": {
+            "nodes": ["eos-spine1"],
+            "vrfs": ["default"]
+          },
+          "expect": {
+            "min_rows": 4
+          }
+        }
+      ]
+    }
+  ]
+}

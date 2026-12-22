@@ -1,0 +1,295 @@
+{
+  "schema_version": 1,
+  "name": "nfv_sdwan_and_facts_mcdc",
+  "description": "Enterprise WAN topology combining OperationalFactBundle (LLDP/CDP L1 synthesis, live interface oper_up/admin_up status overrides, ARP + MAC endpoint correlation across Cisco/IEEE MAC formats), external_bgp_announcements, hosts, layer1_edges, and checks for routes, layer3_edges, nfv_chains, sdwan_paths, ip_owners, lpm_routes, traceroute, reachability, modeling_coverage, plus a single-flip MC/DC perturbation.",
+  "provenance": {
+    "source": "native",
+    "license": "Apache-2.0"
+  },
+  "require_identical_neutral_emit": false,
+  "devices": [
+    {
+      "name": "hq-core",
+      "platform": "CISCO_IOS",
+      "config": "hostname hq-core\ninterface Loopback0\n  ip address 192.0.2.1 255.255.255.255\ninterface GigabitEthernet0/0\n  ip address 10.0.12.1 255.255.255.252\ninterface GigabitEthernet0/1\n  ip address 10.0.13.1 255.255.255.252\ninterface GigabitEthernet0/2\n  ip address 10.100.1.1 255.255.255.0\ninterface Vlan10\n  ip address 10.100.10.1 255.255.255.0\nrouter bgp 65001\n  bgp router-id 192.0.2.1\n  neighbor 10.0.12.2 remote-as 65002\n  neighbor 10.0.13.2 remote-as 65002\n  network 10.100.1.0 mask 255.255.255.0\n  network 10.100.10.0 mask 255.255.255.0\n"
+    },
+    {
+      "name": "branch-edge",
+      "platform": "CISCO_IOS",
+      "config": "hostname branch-edge\ninterface Loopback0\n  ip address 192.0.2.2 255.255.255.255\ninterface GigabitEthernet0/0\n  ip address 10.0.12.2 255.255.255.252\ninterface GigabitEthernet0/1\n  ip address 10.0.13.2 255.255.255.252\ninterface GigabitEthernet0/2\n  ip address 10.200.1.1 255.255.255.0\ninterface GigabitEthernet0/3\n  ip address 198.51.100.2 255.255.255.252\nrouter bgp 65002\n  bgp router-id 192.0.2.2\n  neighbor 10.0.12.1 remote-as 65001\n  neighbor 10.0.13.1 remote-as 65001\n  neighbor 198.51.100.1 remote-as 64500\n  network 10.200.1.0 mask 255.255.255.0\n"
+    },
+    {
+      "name": "hq-sw1",
+      "platform": "CISCO_IOS",
+      "config": "hostname hq-sw1\nvlan 10\n  name USERS\ninterface GigabitEthernet0/1\n  switchport mode trunk\ninterface GigabitEthernet0/2\n  switchport mode access\n  switchport access vlan 10\n"
+    }
+  ],
+  "layer1_edges": [
+    {
+      "node1": "hq-app",
+      "iface1": "eth0",
+      "node2": "hq-core",
+      "iface2": "GigabitEthernet0/2"
+    },
+    {
+      "node1": "branch-user",
+      "iface1": "eth0",
+      "node2": "branch-edge",
+      "iface2": "GigabitEthernet0/2"
+    }
+  ],
+  "hosts": [
+    {
+      "name": "hq-app",
+      "interface": "eth0",
+      "ipv4_addresses": ["10.100.1.10/24"],
+      "gateway_ipv4": "10.100.1.1"
+    },
+    {
+      "name": "branch-user",
+      "interface": "eth0",
+      "ipv4_addresses": ["10.200.1.10/24"],
+      "gateway_ipv4": "10.200.1.1"
+    }
+  ],
+  "external_bgp_announcements": [
+    {
+      "dst_node": "branch-edge",
+      "dst_vrf": "default",
+      "network": "203.0.113.0/24",
+      "next_hop_ip": "198.51.100.1",
+      "src_ip": "198.51.100.1",
+      "is_ebgp": true,
+      "local_preference": 150,
+      "med": 10,
+      "as_path": [64500, 64501]
+    }
+  ],
+  "operational_facts": {
+    "apply_oper_status": true,
+    "devices": {
+      "hq-core": {
+        "lldp_neighbors": [
+          {
+            "interface": "Gi0/0",
+            "neighbor_hostname": "branch-edge.corp.local",
+            "neighbor_interface": "Gi0/0",
+            "neighbor_chassis_id": "00:11:22:33:44:55",
+            "protocol": "lldp"
+          },
+          {
+            "interface": "Gi0/1",
+            "neighbor_hostname": "branch-edge",
+            "neighbor_interface": "Gi0/1",
+            "protocol": "cdp"
+          },
+          {
+            "interface": "Gi0/9",
+            "neighbor_hostname": "unknown-peer",
+            "neighbor_interface": "Eth1",
+            "protocol": "lldp"
+          }
+        ],
+        "interface_status": [
+          {
+            "interface": "Gi0/0",
+            "oper_up": true,
+            "admin_up": true,
+            "speed_mbps": 1000
+          },
+          {
+            "interface": "Gi0/1",
+            "oper_up": false,
+            "admin_up": true,
+            "speed_mbps": 1000
+          },
+          {
+            "interface": "Gi0/99",
+            "oper_up": false,
+            "admin_up": true
+          }
+        ],
+        "arp_table": [
+          {
+            "ip": "10.100.10.50",
+            "mac": "aabb.ccdd.eeff",
+            "interface": "Vlan10"
+          },
+          {
+            "ip": "10.100.1.10",
+            "mac": "AA-BB-CC-DD-EE-01",
+            "interface": "GigabitEthernet0/2"
+          }
+        ]
+      },
+      "hq-sw1": {
+        "mac_table": [
+          {
+            "mac": "aa:bb:cc:dd:ee:ff",
+            "vlan": 10,
+            "interface": "GigabitEthernet0/2"
+          }
+        ]
+      },
+      "branch-edge": {
+        "interface_status": [
+          {
+            "interface": "Gi0/1",
+            "oper_up": false,
+            "admin_up": false
+          }
+        ]
+      }
+    }
+  },
+  "checks": [
+    {
+      "question": "routes",
+      "params": { "nodes": ["hq-core"] },
+      "expect": {
+        "mode": "subset",
+        "rows": [
+          { "node": "hq-core", "network": "10.0.12.0/30", "protocol": "connected" },
+          { "node": "hq-core", "network": "10.200.1.0/24", "protocol": "ebgp" },
+          { "node": "hq-core", "network": "203.0.113.0/24", "protocol": "ebgp" }
+        ]
+      }
+    },
+    {
+      "question": "routes",
+      "params": { "nodes": ["branch-edge"] },
+      "expect": {
+        "mode": "subset",
+        "rows": [
+          { "node": "branch-edge", "network": "10.100.1.0/24", "protocol": "ebgp" },
+          { "node": "branch-edge", "network": "203.0.113.0/24", "protocol": "ebgp" }
+        ]
+      }
+    },
+    {
+      "question": "layer3_edges",
+      "params": {},
+      "expect": {
+        "mode": "subset",
+        "min_rows": 2,
+        "rows": [
+          {
+            "node1": "hq-core",
+            "interface1": "GigabitEthernet0/0",
+            "node2": "branch-edge",
+            "interface2": "GigabitEthernet0/0"
+          }
+        ]
+      }
+    },
+    {
+      "question": "nfv_chains",
+      "params": {},
+      "expect": {
+        "row_count": 0
+      }
+    },
+    {
+      "question": "sdwan_paths",
+      "params": {
+        "edge_metrics": [
+          {
+            "src_node": "hq-core",
+            "dst_node": "branch-edge",
+            "color": "mpls",
+            "latency_ms": 15,
+            "loss_pct_x100": 0,
+            "jitter_ms": 2
+          }
+        ]
+      },
+      "expect": {
+        "row_count": 0
+      }
+    },
+    {
+      "question": "ip_owners",
+      "params": {},
+      "expect": {
+        "mode": "subset",
+        "rows": [
+          { "node": "hq-core", "interface": "GigabitEthernet0/0", "ip": "10.0.12.1" },
+          { "node": "branch-edge", "interface": "GigabitEthernet0/0", "ip": "10.0.12.2" },
+          { "node": "branch-edge", "interface": "GigabitEthernet0/3", "ip": "198.51.100.2" }
+        ]
+      }
+    },
+    {
+      "question": "lpm_routes",
+      "params": { "nodes": ["hq-core"], "ip": "203.0.113.42" },
+      "expect": {
+        "mode": "subset",
+        "row_count": 1,
+        "rows": [
+          { "node": "hq-core", "network": "203.0.113.0/24", "protocol": "ebgp" }
+        ]
+      }
+    },
+    {
+      "question": "traceroute",
+      "params": {
+        "start_node": "branch-user",
+        "src_ip": "10.200.1.10",
+        "dst_ip": "10.100.1.10",
+        "ip_protocol": "tcp",
+        "dst_port": 443
+      },
+      "expect": {
+        "disposition": "accepted"
+      }
+    },
+    {
+      "question": "reachability",
+      "params": {
+        "start_node": "branch-user",
+        "src_ips": ["10.200.1.10/32"],
+        "dst_ips": ["10.100.1.10/32"],
+        "ip_protocols": ["tcp"],
+        "dst_ports": [[443, 443]]
+      },
+      "expect": {
+        "mode": "subset",
+        "rows": [{ "disposition": "accepted" }]
+      }
+    },
+    {
+      "question": "modeling_coverage",
+      "params": {},
+      "expect": {
+        "min_fleet_coverage_pct": 90.0,
+        "max_residual_lines": 5
+      }
+    }
+  ],
+  "perturbations": [
+    {
+      "id": "block_branch_to_hq_https",
+      "condition": "Apply inbound deny TCP/443 ACL on branch-edge Gi0/2 -> branch-user to hq-app flips to denied_in",
+      "replace_cli": {
+        "device": "branch-edge",
+        "target": "interface GigabitEthernet0/2\n  ip address 10.200.1.1 255.255.255.0\n",
+        "replacement": "ip access-list extended BRANCH_IN\n  deny tcp 10.200.1.0 0.0.0.255 10.100.1.0 0.0.0.255 eq 443\n  permit ip any any\ninterface GigabitEthernet0/2\n  ip address 10.200.1.1 255.255.255.0\n  ip access-group BRANCH_IN in\n"
+      },
+      "checks": [
+        {
+          "question": "traceroute",
+          "params": {
+            "start_node": "branch-user",
+            "src_ip": "10.200.1.10",
+            "dst_ip": "10.100.1.10",
+            "ip_protocol": "tcp",
+            "dst_port": 443
+          },
+          "expect": {
+            "disposition": "denied_in"
+          }
+        }
+      ]
+    }
+  ]
+}

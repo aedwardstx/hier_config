@@ -1,0 +1,23 @@
+[package]
+name = "hier_config_symbolic"
+description = "Safe-Rust BDD/FDD symbolic boolean algebra, packet header space, and ACL filter compiler for hier_config"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+hier_config_ir.workspace = true
+hier_config_simd.workspace = true
+rustc-hash.workspace = true
+serde.workspace = true
+
+[dev-dependencies]
+proptest = "1.5"
+
+[lib]
+doctest = false

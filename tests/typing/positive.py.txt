@@ -5,18 +5,51 @@ from ipaddress import IPv4Address, IPv4Interface
 from typing_extensions import assert_type
 
 from _hier_config_rust import HConfig as LegacyHConfig
-from hier_config import HConfig, HConfigChild, Platform, RemediationPlugin
-from hier_config import WorkflowRemediation
+from hier_config import (
+    HConfig,
+    HConfigChild,
+    Platform,
+    RemediationPlugin,
+    WorkflowRemediation,
+)
 from hier_config._hier_config_rust import HConfig as NativeHConfig
 from hier_config.base import HConfigBase
 from hier_config.child import HConfigChild as ChildFacade
 from hier_config.children import HConfigChildren
+from hier_config.experimental import (
+    AnswerTable,
+    AssertionResult,
+    AuditFinding,
+    AuditReport,
+    Flow,
+    HierConfigExperimentalWarning,
+    NetworkAuditSuite,
+    NetworkSnapshot,
+    NeutralConfig,
+    Trace,
+    UnmodeledResidualError,
+    assert_all_flows_accepted,
+    assert_no_flows_accepted,
+    assert_no_shadowed_filter_lines,
+    assert_zero_undefined_references,
+)
+from hier_config.experimental.neutral import NeutralConfig as NeutralFacade
+from hier_config.experimental.questions import AnswerTable as QuestionsAnswerTable
+from hier_config.experimental.questions import AssertionResult as QuestionsAssertionResult
+from hier_config.experimental.questions import AuditFinding as QuestionsAuditFinding
+from hier_config.experimental.questions import AuditReport as QuestionsAuditReport
+from hier_config.experimental.questions import Flow as QuestionsFlow
+from hier_config.experimental.questions import NetworkAuditSuite as QuestionsNetworkAuditSuite
+from hier_config.experimental.questions import Trace as QuestionsTrace
+from hier_config.experimental.topology import NetworkSnapshot as TopologyNetworkSnapshot
 from hier_config.platforms.models import Vlan
 from hier_config.platforms.view_base import ConfigViewInterfaceBase, HConfigViewBase
 from hier_config.registry import get_hconfig_driver
 from hier_config.root import HConfig as RootFacade
 from hier_config.workflows import RemediationTransform
 from hier_config.workflows import WorkflowRemediation as WorkflowFacade
+
+_experimental_warn: type[FutureWarning] = HierConfigExperimentalWarning
 
 config = HConfig.from_lines(Platform.CISCO_IOS, ("hostname router",))
 assert_type(config, HConfig)
@@ -61,3 +94,213 @@ def check_plugins(plugin: RemediationPlugin) -> None:
     assert_type(workflow.plugins[0](config), None)
     assert_type(workflow.remediation_config, HConfig)
     assert_type(workflow.rollback_config, HConfig)
+
+
+neutral = NeutralConfig.from_hconfig(config)
+assert_type(neutral, NeutralFacade)
+assert_type(NeutralConfig.from_linux_text("ip addr add 192.0.2.1/24 dev eth0"), NeutralConfig)
+assert_type(NeutralConfig.from_json(neutral.to_json()), NeutralConfig)
+assert_type(neutral.hostname, str | None)
+assert_type(neutral.source_platform, Platform | None)
+assert_type(neutral.has_residuals, bool)
+assert_type(neutral.residual_config, HConfig)
+assert_type(neutral.to_hconfig(Platform.CISCO_IOS), HConfig)
+assert_type(neutral.to_hconfig("arista_eos", strict=False), HConfig)
+assert_type(neutral.to_hconfig_with_audit(Platform.ARISTA_EOS), tuple[HConfig, HConfig | None])
+assert_type(neutral.to_json(), str)
+assert_type(neutral.to_json(include_secrets=True), str)
+_residual_err: type[UnmodeledResidualError] = UnmodeledResidualError
+
+snap = NetworkSnapshot()
+assert_type(snap, TopologyNetworkSnapshot)
+snap.add_device("r1", neutral)
+snap.add_hconfig("r2", config)
+snap.add_layer1_edge("r1", "GigabitEthernet0/0", "r2", "GigabitEthernet0/0")
+snap.add_host("h1", ipv4_addresses=["192.0.2.10/24"], gateway_ipv4="192.0.2.1")
+assert_type(snap.device_names(), list[str])
+assert_type(snap.host_names(), list[str])
+assert_type(snap.layer1_edges(), list[tuple[str, str, str, str]])
+assert_type(snap.layer2_edges(), list[tuple[str, str, int | None, str, str, int | None]])
+assert_type(snap.layer3_edges(), list[tuple[str, str, str, str, str, str, str, str]])
+
+flow = Flow("10.0.0.1", "10.0.0.2", ip_protocol=6, src_port=1024, dst_port=443)
+assert_type(flow, QuestionsFlow)
+assert_type(flow.src_ip, str)
+assert_type(flow.dst_ip, str)
+assert_type(flow.ip_protocol, int)
+assert_type(flow.src_port, int)
+assert_type(flow.dst_port, int)
+assert_type(flow.icmp_type, int)
+assert_type(flow.icmp_code, int)
+assert_type(flow.tcp_flags, int)
+
+traces = snap.traceroute("r1", flow)
+assert_type(traces, list[QuestionsTrace])
+if traces:
+    assert_type(traces[0].disposition, str)
+    assert_type(traces[0].hops, list[str])
+    assert_type(traces[0].hop_count, int)
+    assert_type(traces[0].is_accepted, bool)
+    assert_type(traces[0].is_successful, bool)
+    assert_type(traces[0].to_json(), str)
+
+tr_table = snap.traceroute_table("r1", flow)
+assert_type(snap.bidirectional_traceroute("r1", flow), AnswerTable)
+assert_type(tr_table, QuestionsAnswerTable)
+assert_type(tr_table.question, str)
+assert_type(tr_table.columns(), list[str])
+assert_type(tr_table.rows(), list[dict[str, object]])
+assert_type(tr_table.to_json(), str)
+assert_type(snap.reachability(start_node="r1"), AnswerTable)
+assert_type(snap.differential_reachability(snap), AnswerTable)
+assert_type(snap.test_filters(flow), AnswerTable)
+assert_type(snap.filter_line_reachability(), AnswerTable)
+assert_type(snap.routes(), AnswerTable)
+assert_type(snap.edges("layer3"), AnswerTable)
+assert_type(snap.undefined_references(), AnswerTable)
+assert_type(snap.unused_structures(), AnswerTable)
+assert_type(snap.bgp_session_compatibility(), AnswerTable)
+assert_type(snap.ospf_session_compatibility(), AnswerTable)
+assert_type(snap.isis_edges(), AnswerTable)
+assert_type(snap.isis_session_compatibility(), AnswerTable)
+assert_type(snap.ip_owners(), AnswerTable)
+assert_type(snap.lpm_routes("192.0.2.1"), AnswerTable)
+assert_type(snap.lpm_routes("192.0.2.1", node="r1", vrf="default"), AnswerTable)
+assert_type(snap.bgp_rib(), AnswerTable)
+assert_type(snap.bgp_rib(node="r1", vrf="default"), AnswerTable)
+assert_type(snap.vxlan_edges(), AnswerTable)
+assert_type(snap.evpn_rib(), AnswerTable)
+assert_type(snap.evpn_rib(node="r1"), AnswerTable)
+assert_type(snap.vxlan_vni_properties(), AnswerTable)
+assert_type(snap.mlag_properties(), AnswerTable)
+assert_type(snap.vrrp_hsrp_properties(), AnswerTable)
+assert_type(snap.ipsec_edges(), AnswerTable)
+assert_type(snap.stp_topology(), AnswerTable)
+assert_type(snap.stp_topology(vlans=[10], nodes=["r1"]), AnswerTable)
+assert_type(snap.zone_policies(), AnswerTable)
+assert_type(snap.zone_policies(nodes=["r1"], src_zones=["trust"], dst_zones=["untrust"]), AnswerTable)
+assert_type(snap.virtual_servers(), AnswerTable)
+assert_type(snap.virtual_servers(nodes=["r1"], vips=["203.0.113.10"]), AnswerTable)
+assert_type(snap.nfv_chains(), AnswerTable)
+assert_type(snap.nfv_chains(nodes=["vfw1"]), AnswerTable)
+assert_type(snap.sdwan_paths(), AnswerTable)
+assert_type(snap.sdwan_paths(src_nodes=["r1"], dst_nodes=["r2"], dst_ip="198.51.100.1", dscp=46), AnswerTable)
+assert_type(
+    snap.linux_tc_qos(
+        "r1",
+        "eth0",
+        "192.0.2.10",
+        "198.51.100.10",
+        protocol="tcp",
+        src_port=50000,
+        dst_port=443,
+        dscp=46,
+    ),
+    AnswerTable,
+)
+assert_type(snap.eigrp_edges(), AnswerTable)
+assert_type(snap.detect_loops(), AnswerTable)
+assert_type(snap.multipath_consistency(), AnswerTable)
+assert_type(snap.compare_filters("r1", "ACL_A", "ACL_B"), AnswerTable)
+assert_type(
+    snap.find_matching_filter_lines(
+        node="r1",
+        filter_name="ACL_A",
+        dst_ips=["198.51.100.0/24"],
+        ip_protocols=[6],
+        dst_ports=[443],
+        action="permit",
+    ),
+    AnswerTable,
+)
+assert_type(snap.prefix_tracer("198.51.100.0/24"), AnswerTable)
+assert_type(
+    snap.search_route_policies(
+        "POL_IN",
+        action="permit",
+        prefix="192.0.2.0/24",
+        min_prefix_len=24,
+        max_prefix_len=25,
+        node="r1",
+    ),
+    AnswerTable,
+)
+assert_type(
+    snap.compare_route_policies("r1", "POL_A", "POL_B", prefix="192.0.2.0/24"),
+    AnswerTable,
+)
+assert_type(snap.file_parse_status(), AnswerTable)
+assert_type(snap.node_properties(), AnswerTable)
+assert_type(snap.defined_structures(), AnswerTable)
+assert_type(snap.referenced_structures(), AnswerTable)
+assert_type(snap.outliers(), AnswerTable)
+assert_type(snap.compare_same_name(), AnswerTable)
+assert_type(snap.resolve_node_specifier("/r.*/"), AnswerTable)
+assert_type(snap.resolve_interface_specifier("r1[/Gi.*/]"), AnswerTable)
+
+suite = NetworkAuditSuite()
+assert_type(suite, QuestionsNetworkAuditSuite)
+assert_type(
+    suite.assert_network_can_reach("a_to_z", "192.0.2.0/24", "198.51.100.0/24"),
+    NetworkAuditSuite,
+)
+assert_type(
+    suite.assert_network_cannot_reach("a_no_x", "192.0.2.0/24", "203.0.113.0/24"),
+    NetworkAuditSuite,
+)
+assert_type(
+    suite.assert_bgp_adjacency("bgp", "r1", "r2", expected_as_pair=(65001, 65002)),
+    NetworkAuditSuite,
+)
+assert_type(
+    suite.assert_ospf_adjacency("ospf", "r1", "r2", expected_area=0),
+    NetworkAuditSuite,
+)
+assert_type(
+    suite.assert_isis_adjacency("isis", "r1", "r2", expected_level="level_1_2"),
+    NetworkAuditSuite,
+)
+assert_type(suite.assert_l3_adjacency("l3", "r1", "r2"), NetworkAuditSuite)
+assert_type(
+    suite.assert_no_protocol_adjacency("no_bgp", "bgp", "r1", "r2"),
+    NetworkAuditSuite,
+)
+assert_type(suite.assert_no_forwarding_loops("no_loops"), NetworkAuditSuite)
+assert_type(
+    suite.assert_multipath_consistency("ecmp", "192.0.2.0/24", "198.51.100.0/24"),
+    NetworkAuditSuite,
+)
+assert_type(suite.assert_no_shadowed_acls("no_shadowed"), NetworkAuditSuite)
+assert_type(suite.assert_zero_undefined_references("no_undef"), NetworkAuditSuite)
+assert_type(
+    suite.assert_no_connectivity_regression("no_reg", [("192.0.2.0/24", "198.51.100.0/24")]),
+    NetworkAuditSuite,
+)
+audit_report = suite.evaluate(snap)
+assert_type(audit_report, QuestionsAuditReport)
+assert_type(audit_report.passed_count, int)
+assert_type(audit_report.failed_count, int)
+assert_type(audit_report.all_passed, bool)
+assert_type(audit_report.findings, list[QuestionsAuditFinding])
+assert_type(audit_report.finding("a_to_z"), AuditFinding | None)
+assert_type(audit_report.to_json(), str)
+assert_type(suite.evaluate_differential(snap, snap), AuditReport)
+if audit_report.findings:
+    f0 = audit_report.findings[0]
+    assert_type(f0.name, str)
+    assert_type(f0.passed, bool)
+    assert_type(f0.summary, str)
+    assert_type(f0.witness_flow, Flow | None)
+    assert_type(f0.witness_trace, Trace | None)
+    assert_type(f0.to_json(), str)
+
+res_all = assert_all_flows_accepted(tr_table)
+assert_type(res_all, QuestionsAssertionResult)
+assert_type(res_all.passed, bool)
+assert_type(res_all.assertion, str)
+assert_type(res_all.message, str)
+assert_type(res_all.failing_rows(), list[dict[str, object]])
+assert_type(assert_no_flows_accepted(tr_table), AssertionResult)
+assert_type(assert_no_shadowed_filter_lines(tr_table), AssertionResult)
+assert_type(assert_zero_undefined_references(tr_table), AssertionResult)
+assert_type(WorkflowRemediation(config, config).differential_reachability(), AnswerTable)

@@ -1,0 +1,470 @@
+{
+  "schema_version": 1,
+  "name": "pbr_multivendor_fallback_and_fbf_mcdc",
+  "description": "Multi-vendor Policy-Based Routing (PBR) and Filter-Based Forwarding (FBF) scenario exercising Cisco IOS (route-map deny bypass, multi-ACL OR, verify-availability tracked next-hop failover, default next-hop vs explicit FIB route, set interface GRE Tunnel0, dual-stack IPv6 PBR), Arista EOS (IPv6 policy route-map + GRE endpoint), Cisco IOS-XR (policy-map type pbr + class-map type traffic redirect/transmit/drop), Juniper Junos FBF (firewall family inet filter then routing-instance + instance-type forwarding + rib-groups), pbr_policies introspection, and positive/negative reachability & MC/DC failover assertions.",
+  "provenance": {
+    "source": "native",
+    "license": "Apache-2.0"
+  },
+  "require_identical_neutral_emit": false,
+  "devices": [
+    {
+      "name": "ios-pbr-edge",
+      "platform": "CISCO_IOS",
+      "config": "hostname ios-pbr-edge\nipv6 unicast-routing\nip access-list extended ACL_CORP_BYPASS\n 10 permit tcp 10.10.1.0 0.0.0.255 any eq 8080\nip access-list extended ACL_TRACK_APP1\n 10 permit tcp 10.10.1.0 0.0.0.255 any eq 80\nip access-list extended ACL_TRACK_APP2\n 10 permit tcp 10.10.1.0 0.0.0.255 any eq 8080\nip access-list extended ACL_DEFAULT_NH\n 10 permit tcp 10.10.1.0 0.0.0.255 any eq 443\nip access-list extended ACL_DORMANT_AUDIT\n 10 permit ip 192.0.2.0 0.0.0.255 any\nip prefix-list PL_PARTNER seq 10 permit 198.18.10.0/24 le 32\nipv6 access-list ACL6_STEER\n permit tcp 2001:db8:10::/64 any eq 443\ntrack 10 interface GigabitEthernet0/1 line-protocol\ntrack 20 interface GigabitEthernet0/2 line-protocol\nroute-map PBR_EDGE_V4 deny 10\n match ip address ACL_CORP_BYPASS\nroute-map PBR_EDGE_V4 permit 20\n match ip address ACL_TRACK_APP1 ACL_TRACK_APP2\n set ip next-hop verify-availability 198.51.100.2 10 track 10\n set ip next-hop verify-availability 198.51.100.6 20 track 20\nroute-map PBR_EDGE_V4 permit 30\n match ip address prefix-list PL_PARTNER\n set interface Tunnel0\nroute-map PBR_EDGE_V4 permit 40\n match ip address ACL_DEFAULT_NH\n set ip default next-hop 198.51.100.2\nroute-map PBR_EDGE_V6 permit 10\n match ipv6 address ACL6_STEER\n set ipv6 default next-hop 2001:db8:100::2\ninterface Tunnel0\n ip address 10.255.0.1 255.255.255.252\n tunnel source 198.51.100.1\n tunnel destination 198.51.100.2\ninterface GigabitEthernet0/0\n ip address 10.10.1.1 255.255.255.0\n ipv6 address 2001:db8:10::1/64\n ip policy route-map PBR_EDGE_V4\n ipv6 policy route-map PBR_EDGE_V6\ninterface GigabitEthernet0/1\n ip address 198.51.100.1 255.255.255.252\n ipv6 address 2001:db8:100::1/64\ninterface GigabitEthernet0/2\n ip address 198.51.100.5 255.255.255.252\ninterface GigabitEthernet0/3\n ip address 198.51.100.9 255.255.255.252\n ipv6 address 2001:db8:103::1/64\nip route 203.0.113.0 255.255.255.0 198.51.100.10\nip route 0.0.0.0 0.0.0.0 198.51.100.10\nipv6 route 2001:db8:213::/48 2001:db8:103::2\nipv6 route ::/0 2001:db8:103::2\n"
+    },
+    {
+      "name": "eos-isp1",
+      "platform": "ARISTA_EOS",
+      "config": "hostname eos-isp1\nipv6 unicast-routing\nipv6 access-list ACL6_EOS_RET\n 10 permit ipv6 any 2001:db8:10::/64\nroute-map EOS_PBR_V6 permit 10\n match ipv6 address ACL6_EOS_RET\n set ipv6 next-hop 2001:db8:100::1\ninterface Loopback0\n ip address 198.18.10.10/32\ninterface Tunnel0\n ip address 10.255.0.2/30\n tunnel mode gre\n tunnel source 198.51.100.2\n tunnel destination 198.51.100.1\ninterface Ethernet1\n no switchport\n ip address 198.51.100.2/30\n ipv6 address 2001:db8:100::2/64\ninterface Ethernet2\n no switchport\n ip address 203.0.114.1/24\n ipv6 address 2001:db8:214::1/64\n ipv6 policy route-map EOS_PBR_V6\ninterface Ethernet3\n no switchport\n ip address 198.51.100.14/30\ninterface Ethernet4\n no switchport\n ip address 198.51.100.18/30\nip route 10.10.1.0/24 198.51.100.1\nip route 10.10.1.0/24 198.51.100.13 200\nip route 203.0.113.0/24 198.51.100.17\nipv6 route 2001:db8:10::/64 2001:db8:100::1\n"
+    },
+    {
+      "name": "xr-isp2",
+      "platform": "CISCO_XR",
+      "config": "hostname xr-isp2\nipv4 access-list XR_TELNET_ACL\n 10 permit tcp any any eq 23\nipv4 access-list XR_APP_ACL\n 10 permit tcp 10.10.1.0/24 any eq 80\nclass-map type traffic match-all CM_DROP_TELNET\n match access-group ipv4 XR_TELNET_ACL\n end-class-map\nclass-map type traffic match-all CM_BYPASS_ICMP\n match protocol icmp\n end-class-map\nclass-map type traffic match-all CM_STEER_APP\n match access-group ipv4 XR_APP_ACL\n end-class-map\npolicy-map type pbr XR_PBR_IN\n class type traffic CM_DROP_TELNET\n  drop\n class type traffic CM_BYPASS_ICMP\n  transmit\n class type traffic CM_STEER_APP\n  redirect ipv4 nexthop 198.51.100.14\n end-policy-map\ninterface GigabitEthernet0/0/0/0\n ipv4 address 198.51.100.6/30\n service-policy type pbr input XR_PBR_IN\ninterface GigabitEthernet0/0/0/1\n ipv4 address 198.51.100.13/30\nrouter static\n address-family ipv4 unicast\n  10.10.1.0/24 198.51.100.5\n  203.0.114.0/24 198.51.100.14\n"
+    },
+    {
+      "name": "junos-fbf-core",
+      "platform": "JUNIPER_JUNOS",
+      "config": "set system host-name junos-fbf-core\nset routing-options rib-groups FBF_RG import-rib [ inet.0 FBF_ALT.inet.0 ]\nset routing-options interface-routes rib-group inet FBF_RG\nset routing-options static route 10.10.1.0/24 next-hop 198.51.100.9\nset routing-options rib inet6.0 static route 2001:db8:10::/64 next-hop 2001:db8:103::1\nset routing-instances FBF_ALT instance-type forwarding\nset routing-instances FBF_ALT routing-options static route 0.0.0.0/0 next-hop 198.51.100.18\nset firewall family inet filter FBF_CORE_IN term BYPASS_CORP from destination-address 203.0.113.0/24\nset firewall family inet filter FBF_CORE_IN term BYPASS_CORP then accept\nset firewall family inet filter FBF_CORE_IN term STEER_ALT from protocol tcp\nset firewall family inet filter FBF_CORE_IN term STEER_ALT from destination-port 8443\nset firewall family inet filter FBF_CORE_IN term STEER_ALT then routing-instance FBF_ALT\nset firewall family inet filter FBF_CORE_IN term DROP_LEGACY from protocol tcp\nset firewall family inet filter FBF_CORE_IN term DROP_LEGACY from destination-port 23\nset firewall family inet filter FBF_CORE_IN term DROP_LEGACY then discard\nset firewall family inet filter FBF_CORE_IN term DEFAULT_ACCEPT then accept\nset interfaces ge-0/0/0 unit 0 family inet address 198.51.100.10/30\nset interfaces ge-0/0/0 unit 0 family inet filter input FBF_CORE_IN\nset interfaces ge-0/0/0 unit 0 family inet6 address 2001:db8:103::2/64\nset interfaces ge-0/0/1 unit 0 family inet address 203.0.113.1/24\nset interfaces ge-0/0/1 unit 0 family inet6 address 2001:db8:213::1/64\nset interfaces ge-0/0/2 unit 0 family inet address 198.51.100.17/30\n"
+    }
+  ],
+  "hosts": [
+    {
+      "name": "lan-host",
+      "interface": "eth0",
+      "ipv4_addresses": [
+        "10.10.1.10/24"
+      ],
+      "ipv6_addresses": [
+        "2001:db8:10::10/64"
+      ],
+      "gateway_ipv4": "10.10.1.1",
+      "gateway_ipv6": "2001:db8:10::1"
+    },
+    {
+      "name": "corp-srv",
+      "interface": "eth0",
+      "ipv4_addresses": [
+        "203.0.113.10/24"
+      ],
+      "ipv6_addresses": [
+        "2001:db8:213::10/64"
+      ],
+      "gateway_ipv4": "203.0.113.1",
+      "gateway_ipv6": "2001:db8:213::1"
+    },
+    {
+      "name": "isp1-app-srv",
+      "interface": "eth0",
+      "ipv4_addresses": [
+        "203.0.114.10/24"
+      ],
+      "ipv6_addresses": [
+        "2001:db8:214::10/64"
+      ],
+      "gateway_ipv4": "203.0.114.1",
+      "gateway_ipv6": "2001:db8:214::1"
+    }
+  ],
+  "layer1_edges": [
+    {
+      "node1": "lan-host",
+      "iface1": "eth0",
+      "node2": "ios-pbr-edge",
+      "iface2": "GigabitEthernet0/0"
+    },
+    {
+      "node1": "ios-pbr-edge",
+      "iface1": "GigabitEthernet0/1",
+      "node2": "eos-isp1",
+      "iface2": "Ethernet1"
+    },
+    {
+      "node1": "ios-pbr-edge",
+      "iface1": "GigabitEthernet0/2",
+      "node2": "xr-isp2",
+      "iface2": "GigabitEthernet0/0/0/0"
+    },
+    {
+      "node1": "ios-pbr-edge",
+      "iface1": "GigabitEthernet0/3",
+      "node2": "junos-fbf-core",
+      "iface2": "ge-0/0/0.0"
+    },
+    {
+      "node1": "xr-isp2",
+      "iface1": "GigabitEthernet0/0/0/1",
+      "node2": "eos-isp1",
+      "iface2": "Ethernet3"
+    },
+    {
+      "node1": "junos-fbf-core",
+      "iface1": "ge-0/0/2.0",
+      "node2": "eos-isp1",
+      "iface2": "Ethernet4"
+    },
+    {
+      "node1": "junos-fbf-core",
+      "iface1": "ge-0/0/1.0",
+      "node2": "corp-srv",
+      "iface2": "eth0"
+    },
+    {
+      "node1": "eos-isp1",
+      "iface1": "Ethernet2",
+      "node2": "isp1-app-srv",
+      "iface2": "eth0"
+    }
+  ],
+  "checks": [
+    {
+      "question": "pbr_policies",
+      "params": {
+        "nodes": [
+          "ios-pbr-edge",
+          "eos-isp1",
+          "xr-isp2",
+          "junos-fbf-core"
+        ]
+      },
+      "expect": {
+        "row_count": 13,
+        "mode": "subset",
+        "rows": [
+          {
+            "node": "ios-pbr-edge",
+            "policy_name": "PBR_EDGE_V4",
+            "sequence": 10,
+            "action": "bypass",
+            "status": "bypass"
+          },
+          {
+            "node": "ios-pbr-edge",
+            "policy_name": "PBR_EDGE_V4",
+            "sequence": 20,
+            "action": "next-hop",
+            "active_target": "198.51.100.2",
+            "failover": false,
+            "status": "active"
+          },
+          {
+            "node": "ios-pbr-edge",
+            "policy_name": "PBR_EDGE_V4",
+            "sequence": 30,
+            "action": "interface",
+            "active_target": "Tunnel0",
+            "status": "active"
+          },
+          {
+            "node": "ios-pbr-edge",
+            "policy_name": "PBR_EDGE_V4",
+            "sequence": 40,
+            "action": "default-next-hop",
+            "active_target": "198.51.100.2",
+            "status": "active"
+          },
+          {
+            "node": "xr-isp2",
+            "policy_name": "XR_PBR_IN",
+            "entry_name": "CM_STEER_APP",
+            "action": "next-hop",
+            "active_target": "198.51.100.14",
+            "status": "active"
+          },
+          {
+            "node": "junos-fbf-core",
+            "policy_name": "FBF_CORE_IN",
+            "entry_name": "STEER_ALT",
+            "action": "vrf",
+            "active_target": "FBF_ALT",
+            "status": "active"
+          }
+        ]
+      }
+    },
+    {
+      "question": "traceroute",
+      "params": {
+        "start_node": "lan-host",
+        "src_ip": "10.10.1.10",
+        "dst_ip": "203.0.113.10",
+        "ip_protocol": "tcp",
+        "src_port": 50001,
+        "dst_port": 8080
+      },
+      "expect": {
+        "disposition": "accepted"
+      }
+    },
+    {
+      "question": "traceroute",
+      "params": {
+        "start_node": "lan-host",
+        "src_ip": "10.10.1.10",
+        "dst_ip": "203.0.114.10",
+        "ip_protocol": "tcp",
+        "src_port": 50002,
+        "dst_port": 80
+      },
+      "expect": {
+        "disposition": "accepted"
+      }
+    },
+    {
+      "question": "traceroute",
+      "params": {
+        "start_node": "lan-host",
+        "src_ip": "10.10.1.10",
+        "dst_ip": "198.18.10.10",
+        "ip_protocol": "tcp",
+        "src_port": 50003,
+        "dst_port": 443
+      },
+      "expect": {
+        "disposition": "accepted"
+      }
+    },
+    {
+      "question": "traceroute",
+      "params": {
+        "start_node": "lan-host",
+        "src_ip": "10.10.1.10",
+        "dst_ip": "203.0.113.10",
+        "ip_protocol": "tcp",
+        "src_port": 50004,
+        "dst_port": 443
+      },
+      "expect": {
+        "disposition": "accepted"
+      }
+    },
+    {
+      "question": "traceroute",
+      "params": {
+        "start_node": "lan-host",
+        "src_ip": "10.10.1.10",
+        "dst_ip": "203.0.114.10",
+        "ip_protocol": "tcp",
+        "src_port": 50005,
+        "dst_port": 443
+      },
+      "expect": {
+        "disposition": "accepted"
+      }
+    },
+    {
+      "question": "traceroute",
+      "params": {
+        "start_node": "lan-host",
+        "src_ip": "10.10.1.10",
+        "dst_ip": "203.0.114.10",
+        "ip_protocol": "tcp",
+        "src_port": 50006,
+        "dst_port": 8443
+      },
+      "expect": {
+        "disposition": "accepted"
+      }
+    },
+    {
+      "question": "traceroute",
+      "params": {
+        "start_node": "lan-host",
+        "src_ip": "10.10.1.10",
+        "dst_ip": "203.0.114.10",
+        "ip_protocol": "tcp",
+        "src_port": 50007,
+        "dst_port": 23
+      },
+      "expect": {
+        "disposition": "null_routed"
+      }
+    },
+    {
+      "question": "traceroute",
+      "params": {
+        "start_node": "lan-host",
+        "src_ip": "2001:db8:10::10",
+        "dst_ip": "2001:db8:214::10",
+        "ip_protocol": "tcp",
+        "src_port": 50008,
+        "dst_port": 443
+      },
+      "expect": {
+        "disposition": "accepted"
+      }
+    },
+    {
+      "question": "traceroute",
+      "params": {
+        "start_node": "lan-host",
+        "src_ip": "2001:db8:10::10",
+        "dst_ip": "2001:db8:213::10",
+        "ip_protocol": "tcp",
+        "src_port": 50009,
+        "dst_port": 443
+      },
+      "expect": {
+        "disposition": "accepted"
+      }
+    },
+    {
+      "question": "assertions",
+      "params": {
+        "kind": "all_flows_accepted",
+        "start_node": "lan-host",
+        "src_ip": "10.10.1.10/32",
+        "dst_ip": "203.0.114.10/32",
+        "ip_protocol": "tcp",
+        "dst_port": 443
+      },
+      "expect": {
+        "passed": true
+      }
+    },
+    {
+      "question": "assertions",
+      "params": {
+        "kind": "no_flows_accepted",
+        "start_node": "lan-host",
+        "src_ip": "10.10.1.10/32",
+        "dst_ip": "203.0.114.10/32",
+        "ip_protocol": "tcp",
+        "dst_port": 23
+      },
+      "expect": {
+        "passed": true
+      }
+    },
+    {
+      "question": "assertions",
+      "params": {
+        "kind": "all_flows_accepted",
+        "start_node": "lan-host",
+        "src_ip": "10.10.1.10/32",
+        "dst_ip": "203.0.114.10/32",
+        "ip_protocol": "tcp",
+        "dst_port": 23
+      },
+      "expect": {
+        "passed": false
+      }
+    },
+    {
+      "question": "assertions",
+      "params": {
+        "kind": "zero_undefined_references"
+      },
+      "expect": {
+        "passed": true
+      }
+    }
+  ],
+  "perturbations": [
+    {
+      "id": "mcdc_primary_uplink_down_tracked_failover_to_xr",
+      "condition": "Shut down GigabitEthernet0/1 on ios-pbr-edge so track 10 goes down and seq 20 fails over to 198.51.100.6 (xr-isp2), while default next-hop seq 40 falls back to normal FIB (junos-fbf-core)",
+      "replace_cli": {
+        "device": "ios-pbr-edge",
+        "target": "interface GigabitEthernet0/1\n ip address 198.51.100.1 255.255.255.252\n ipv6 address 2001:db8:100::1/64",
+        "replacement": "interface GigabitEthernet0/1\n ip address 198.51.100.1 255.255.255.252\n ipv6 address 2001:db8:100::1/64\n shutdown"
+      },
+      "checks": [
+        {
+          "question": "pbr_policies",
+          "params": {
+            "nodes": ["ios-pbr-edge"],
+            "policies": ["PBR_EDGE_V4"]
+          },
+          "expect": {
+            "mode": "subset",
+            "rows": [
+              {
+                "node": "ios-pbr-edge",
+                "policy_name": "PBR_EDGE_V4",
+                "sequence": 20,
+                "active_target": "198.51.100.6",
+                "failover": true,
+                "status": "failover"
+              },
+              {
+                "node": "ios-pbr-edge",
+                "policy_name": "PBR_EDGE_V4",
+                "sequence": 40,
+                "status": "fallback_to_fib"
+              }
+            ]
+          }
+        },
+        {
+          "question": "traceroute",
+          "params": {
+            "start_node": "lan-host",
+            "src_ip": "10.10.1.10",
+            "dst_ip": "203.0.114.10",
+            "ip_protocol": "tcp",
+            "src_port": 50010,
+            "dst_port": 80
+          },
+          "expect": {
+            "disposition": "accepted"
+          }
+        },
+        {
+          "question": "assertions",
+          "params": {
+            "kind": "all_flows_accepted",
+            "start_node": "lan-host",
+            "src_ip": "10.10.1.10/32",
+            "dst_ip": "203.0.114.10/32",
+            "ip_protocol": "tcp",
+            "dst_port": 80
+          },
+          "expect": {
+            "passed": true
+          }
+        }
+      ]
+    },
+    {
+      "id": "mcdc_remove_deny_bypass_steers_8080_to_isp1_breaking_203_0_113_on_no_route",
+      "condition": "Flip route-map PBR_EDGE_V4 deny 10 to drop (Null0) to verify deny-bypass MC/DC independence on TCP 8080",
+      "replace_cli": {
+        "device": "ios-pbr-edge",
+        "target": "route-map PBR_EDGE_V4 deny 10\n match ip address ACL_CORP_BYPASS",
+        "replacement": "route-map PBR_EDGE_V4 permit 10\n match ip address ACL_CORP_BYPASS\n set interface Null0"
+      },
+      "checks": [
+        {
+          "question": "traceroute",
+          "params": {
+            "start_node": "lan-host",
+            "src_ip": "10.10.1.10",
+            "dst_ip": "203.0.113.10",
+            "ip_protocol": "tcp",
+            "src_port": 50001,
+            "dst_port": 8080
+          },
+          "expect": {
+            "disposition": "null_routed"
+          }
+        },
+        {
+          "question": "assertions",
+          "params": {
+            "kind": "no_flows_accepted",
+            "start_node": "lan-host",
+            "src_ip": "10.10.1.10/32",
+            "dst_ip": "203.0.113.10/32",
+            "ip_protocol": "tcp",
+            "dst_port": 8080
+          },
+          "expect": {
+            "passed": true
+          }
+        }
+      ]
+    }
+  ]
+}

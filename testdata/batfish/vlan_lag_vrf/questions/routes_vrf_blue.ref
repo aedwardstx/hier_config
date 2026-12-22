@@ -1,0 +1,71 @@
+{
+  "answerElements": [
+    {
+      "class": "org.batfish.datamodel.table.TableAnswerElement",
+      "metadata": {
+        "columnMetadata": [
+          {
+            "description": "Node name",
+            "isKey": true,
+            "isValue": false,
+            "name": "Node",
+            "schema": "Node"
+          },
+          {
+            "description": "VRF name",
+            "isKey": true,
+            "isValue": false,
+            "name": "VRF",
+            "schema": "String"
+          },
+          {
+            "description": "Destination prefix",
+            "isKey": true,
+            "isValue": false,
+            "name": "Network",
+            "schema": "Prefix"
+          },
+          {
+            "description": "Next hop IP",
+            "isKey": false,
+            "isValue": true,
+            "name": "Next_Hop_IP",
+            "schema": "String"
+          },
+          {
+            "description": "Next hop interface",
+            "isKey": false,
+            "isValue": true,
+            "name": "Next_Hop_Interface",
+            "schema": "String"
+          },
+          {
+            "description": "Routing protocol",
+            "isKey": false,
+            "isValue": true,
+            "name": "Protocol",
+            "schema": "String"
+          }
+        ]
+      },
+      "rows": [
+        {
+          "Network": "192.0.2.0/24",
+          "Next_Hop_IP": "AUTO/NONE(-1l)",
+          "Next_Hop_Interface": "GigabitEthernet0/0",
+          "Node": "r2-ios",
+          "Protocol": "connected",
+          "VRF": "BLUE"
+        },
+        {
+          "Network": "203.0.113.10/32",
+          "Next_Hop_IP": "192.0.2.3",
+          "Next_Hop_Interface": "dynamic",
+          "Node": "r2-ios",
+          "Protocol": "static",
+          "VRF": "BLUE"
+        }
+      ]
+    }
+  ]
+}

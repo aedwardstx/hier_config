@@ -1,0 +1,739 @@
+{
+  "schema_version": 1,
+  "name": "firewall_manager_panorama_fortimgr_mcdc",
+  "description": "Central firewall manager inheritance flattening combining multi-level Palo Alto Panorama DeviceGroup chains (Shared -> Region-US -> Branch-East/Branch-West with pre_rules, local_rules, post_rules, disabled rule skipping, object shadowing, nested address groups, and custom/well-known services) and Fortinet FortiManager ADOM inheritance (header_policies, parent->child policy packages, footer_policies, per-device dynamic address and interface/zone mappings) paired with an on-prem Cisco IOS core router and 1 MC/DC perturbation.",
+  "provenance": {
+    "source": "native",
+    "license": "Apache-2.0"
+  },
+  "require_identical_neutral_emit": false,
+  "devices": [
+    {
+      "name": "ios-core",
+      "platform": "CISCO_IOS",
+      "config": "hostname ios-core\nip access-list extended CORE_EDGE_IN\n  10 permit tcp 10.10.1.0 0.0.0.255 10.50.0.0 0.0.0.255 eq 443\n  20 permit tcp 10.10.1.0 0.0.0.255 10.50.0.0 0.0.0.255 range 8000 8080\n  30 permit udp 10.10.1.0 0.0.0.255 10.50.0.0 0.0.0.255 eq 53\n  40 deny tcp any any eq 23 log\n  50 permit ip any any\ninterface GigabitEthernet0/0\n  description Link to pan-east-fw1 untrust\n  ip address 10.100.1.1 255.255.255.252\n  ip access-group CORE_EDGE_IN in\n  no shutdown\ninterface GigabitEthernet0/1\n  description Link to fgt-branch1 wan\n  ip address 10.100.2.1 255.255.255.252\n  no shutdown\ninterface GigabitEthernet0/2\n  description On-prem DC server subnet\n  ip address 10.50.0.1 255.255.255.0\n  no shutdown\ninterface Loopback0\n  ip address 10.255.0.1 255.255.255.255\nip route 10.10.1.0 255.255.255.0 10.100.1.2\nip route 10.10.2.0 255.255.255.0 10.100.1.2\nip route 10.30.1.0 255.255.255.0 10.100.2.2\nip route 10.30.2.0 255.255.255.0 10.100.2.2\n"
+    }
+  ],
+  "firewall_manager": {
+    "panorama_json": {
+      "device_groups": {
+        "Shared": {
+          "zones": ["trust", "untrust", "dmz"],
+          "addresses": [
+            {
+              "name": "corp-app",
+              "ip_netmask": "10.50.0.0/24",
+              "description": "Shared corporate DC app subnet"
+            },
+            {
+              "name": "branch-lan",
+              "ip_netmask": "10.10.0.0/16",
+              "description": "Default branch summary overridden per child DG"
+            },
+            {
+              "name": "bad-actor",
+              "ip_netmask": "198.51.100.99"
+            }
+          ],
+          "address_groups": [
+            {
+              "name": "dc-targets",
+              "members": ["corp-app", "10.50.1.0/24"],
+              "description": "All corporate DC targets"
+            },
+            {
+              "name": "all-corp-dest",
+              "members": ["dc-targets", "10.255.0.1/32"]
+            }
+          ],
+          "services": [
+            {
+              "name": "svc-app-alt",
+              "protocol": "tcp",
+              "dst_ports": ["8000-8080"],
+              "src_ports": ["1024-65535"]
+            },
+            {
+              "name": "svc-telnet",
+              "protocol": "tcp",
+              "dst_ports": ["23"]
+            }
+          ],
+          "pre_rules": [
+            {
+              "name": "shared-pre-block-bad-actor",
+              "src_zones": ["any"],
+              "dst_zones": ["any"],
+              "src_addresses": ["bad-actor"],
+              "dst_addresses": ["any"],
+              "services": ["any"],
+              "applications": ["any"],
+              "action": "deny",
+              "log": true
+            },
+            {
+              "name": "shared-pre-disabled-rule",
+              "src_zones": ["trust"],
+              "dst_zones": ["untrust"],
+              "src_addresses": ["any"],
+              "dst_addresses": ["any"],
+              "services": ["any"],
+              "action": "deny",
+              "disabled": true
+            }
+          ],
+          "post_rules": [
+            {
+              "name": "shared-post-default-deny",
+              "src_zones": ["any"],
+              "dst_zones": ["any"],
+              "src_addresses": ["any"],
+              "dst_addresses": ["any"],
+              "services": ["any"],
+              "action": "deny",
+              "log": true
+            }
+          ]
+        },
+        "Region-US": {
+          "parent": "Shared",
+          "zones": ["trust", "untrust"],
+          "addresses": {
+            "branch-lan": {
+              "ip_netmask": "10.10.0.0/20",
+              "description": "US region summary"
+            },
+            "us-dns": "10.50.0.53"
+          },
+          "pre_rules": [
+            {
+              "name": "us-pre-allow-dns",
+              "src_zones": ["trust"],
+              "dst_zones": ["untrust"],
+              "src_addresses": ["branch-lan"],
+              "dst_addresses": ["us-dns"],
+              "services": ["service-dns"],
+              "applications": ["dns"],
+              "action": "allow",
+              "log": true
+            }
+          ],
+          "post_rules": [
+            {
+              "name": "us-post-block-telnet",
+              "src_zones": ["trust"],
+              "dst_zones": ["untrust"],
+              "src_addresses": ["any"],
+              "dst_addresses": ["any"],
+              "services": ["svc-telnet"],
+              "action": "deny",
+              "log": true
+            }
+          ]
+        },
+        "Branch-East": {
+          "parent": "Region-US",
+          "addresses": [
+            {
+              "name": "branch-lan",
+              "ip_netmask": "10.10.1.0/24",
+              "description": "East branch LAN override"
+            }
+          ],
+          "pre_rules": [
+            {
+              "name": "east-pre-allow-https",
+              "src_zones": ["trust"],
+              "dst_zones": ["untrust"],
+              "src_addresses": ["branch-lan"],
+              "dst_addresses": ["all-corp-dest"],
+              "services": ["service-https"],
+              "applications": ["ssl", "web-browsing"],
+              "action": "allow",
+              "log": true
+            }
+          ],
+          "post_rules": [
+            {
+              "name": "east-post-allow-icmp",
+              "src_zones": ["trust"],
+              "dst_zones": ["untrust"],
+              "src_addresses": ["branch-lan"],
+              "dst_addresses": ["corp-app"],
+              "services": ["icmp"],
+              "action": "allow"
+            }
+          ]
+        },
+        "Branch-West": {
+          "parent": "Region-US",
+          "addresses": [
+            {
+              "name": "branch-lan",
+              "ip_netmask": "10.10.2.0/24",
+              "description": "West branch LAN override"
+            }
+          ],
+          "pre_rules": [
+            {
+              "name": "west-pre-allow-ssh",
+              "src_zones": ["trust"],
+              "dst_zones": ["untrust"],
+              "src_addresses": ["branch-lan"],
+              "dst_addresses": ["corp-app"],
+              "services": ["service-ssh"],
+              "applications": ["ssh"],
+              "action": "allow"
+            }
+          ]
+        }
+      },
+      "devices": {
+        "pan-east-fw1": {
+          "device_group": "Branch-East",
+          "template_stack": ["US-Base-Stack", "East-Branch-Stack"],
+          "local_addresses": [
+            {
+              "name": "east-local-mgmt",
+              "ip_netmask": "10.10.1.250/32"
+            }
+          ],
+          "local_address_groups": [
+            {
+              "name": "east-mgmt-grp",
+              "members": ["east-local-mgmt"]
+            }
+          ],
+          "local_services": [
+            {
+              "name": "svc-local-api",
+              "protocol": "tcp",
+              "dst_ports": ["8443"]
+            }
+          ],
+          "local_rules": [
+            {
+              "name": "east-local-allow-app-alt",
+              "src_zones": ["trust"],
+              "dst_zones": ["untrust"],
+              "src_addresses": ["branch-lan"],
+              "dst_addresses": ["corp-app"],
+              "services": ["svc-app-alt", "svc-local-api"],
+              "action": "allow",
+              "log": true
+            }
+          ],
+          "zones": {
+            "trust": ["ethernet1/1"],
+            "untrust": ["ethernet1/2"],
+            "dmz": ["ethernet1/3"]
+          },
+          "interfaces": {
+            "ethernet1/1": ["10.10.1.1/24"],
+            "ethernet1/2": ["10.100.1.2/30"],
+            "ethernet1/3": ["10.10.99.1/24"]
+          },
+          "static_routes": [
+            {
+              "prefix": "0.0.0.0/0",
+              "next_hop": "10.100.1.1",
+              "interface": "ethernet1/2",
+              "admin_distance": 10
+            },
+            {
+              "prefix": "10.50.0.0/24",
+              "next_hop": "10.100.1.1",
+              "admin_distance": 5
+            },
+            {
+              "prefix": "192.0.2.0/24",
+              "next_hop": "discard",
+              "admin_distance": 250
+            }
+          ]
+        },
+        "pan-west-fw1": {
+          "device_group": "Branch-West",
+          "template_stack": ["US-Base-Stack", "West-Branch-Stack"],
+          "zones": {
+            "trust": ["ethernet1/1"],
+            "untrust": ["ethernet1/2"]
+          },
+          "interfaces": {
+            "ethernet1/1": ["10.10.2.1/24"],
+            "ethernet1/2": ["10.100.11.2/30"]
+          },
+          "static_routes": [
+            {
+              "prefix": "0.0.0.0/0",
+              "next_hop": "10.100.11.1",
+              "admin_distance": 10
+            }
+          ]
+        }
+      }
+    },
+    "fortimanager_json": {
+      "name": "corp-adom",
+      "addresses": [
+        {
+          "name": "LAN_NET",
+          "default_prefixes": ["10.30.0.0/16"],
+          "dynamic_mappings": {
+            "fgt-branch1": ["10.30.1.0/24"],
+            "fgt-branch2": ["10.30.2.0/24"]
+          }
+        },
+        {
+          "name": "DC_SERVERS",
+          "default_prefixes": ["10.50.0.0/24"]
+        },
+        {
+          "name": "BLOCKLIST_NET",
+          "default_prefixes": ["203.0.113.0/24"]
+        }
+      ],
+      "header_policies": [
+        {
+          "id": 1001,
+          "name": "adom-header-block-bad",
+          "src_interfaces": ["any"],
+          "dst_interfaces": ["any"],
+          "src_addresses": ["BLOCKLIST_NET"],
+          "dst_addresses": ["all"],
+          "services": ["ALL"],
+          "action": "deny",
+          "enabled": true,
+          "log": true
+        },
+        {
+          "id": 1002,
+          "name": "adom-header-disabled",
+          "src_interfaces": ["any"],
+          "dst_interfaces": ["any"],
+          "src_addresses": ["all"],
+          "dst_addresses": ["all"],
+          "services": ["ALL"],
+          "action": "deny",
+          "enabled": false
+        }
+      ],
+      "policy_packages": {
+        "BasePkg": {
+          "addresses": [
+            {
+              "name": "NTP_SERVERS",
+              "default_prefixes": ["10.50.0.123/32"]
+            }
+          ],
+          "policies": [
+            {
+              "id": 2001,
+              "name": "base-allow-ntp",
+              "src_interfaces": ["DYN_LAN"],
+              "dst_interfaces": ["DYN_WAN"],
+              "src_addresses": ["LAN_NET"],
+              "dst_addresses": ["NTP_SERVERS"],
+              "services": ["NTP"],
+              "action": "accept",
+              "enabled": true
+            }
+          ]
+        },
+        "BranchPkg": {
+          "parent": "BasePkg",
+          "policies": [
+            {
+              "id": 3001,
+              "name": "branch-allow-https-dc",
+              "src_interfaces": ["DYN_LAN"],
+              "dst_interfaces": ["DYN_WAN"],
+              "src_addresses": ["LAN_NET"],
+              "dst_addresses": ["DC_SERVERS"],
+              "services": ["HTTPS", "HTTP"],
+              "action": "accept",
+              "enabled": true,
+              "log": true
+            },
+            {
+              "id": 3002,
+              "name": "branch-allow-mgmt-ssh",
+              "src_interfaces": ["DYN_LAN"],
+              "dst_interfaces": ["DYN_WAN"],
+              "src_addresses": ["LOCAL_MGMT"],
+              "dst_addresses": ["DC_SERVERS"],
+              "services": ["SSH"],
+              "action": "accept",
+              "enabled": true
+            }
+          ]
+        }
+      },
+      "footer_policies": [
+        {
+          "id": 9999,
+          "name": "adom-footer-implicit-deny",
+          "src_interfaces": ["any"],
+          "dst_interfaces": ["any"],
+          "src_addresses": ["all"],
+          "dst_addresses": ["all"],
+          "services": ["ALL"],
+          "action": "deny",
+          "enabled": true,
+          "log": true
+        }
+      ],
+      "devices": {
+        "fgt-branch1": {
+          "policy_package": "BranchPkg",
+          "dynamic_mappings": {
+            "DYN_LAN": ["lan"],
+            "DYN_WAN": ["wan"],
+            "LOCAL_MGMT": ["10.30.1.250/32"]
+          },
+          "zones": {
+            "lan": ["port1"],
+            "wan": ["port2"]
+          },
+          "interfaces": {
+            "port1": ["10.30.1.1/24"],
+            "port2": ["10.100.2.2/30"]
+          },
+          "static_routes": [
+            {
+              "prefix": "0.0.0.0/0",
+              "next_hop": "10.100.2.1",
+              "interface": "port2",
+              "admin_distance": 10
+            },
+            {
+              "prefix": "10.50.0.0/24",
+              "next_hop": "10.100.2.1",
+              "admin_distance": 5
+            }
+          ]
+        },
+        "fgt-branch2": {
+          "policy_package": "BranchPkg",
+          "dynamic_mappings": {
+            "DYN_LAN": ["lan"],
+            "DYN_WAN": ["wan"],
+            "LOCAL_MGMT": ["10.30.2.250/32"]
+          },
+          "zones": {
+            "lan": ["port1"],
+            "wan": ["port2"]
+          },
+          "interfaces": {
+            "port1": ["10.30.2.1/24"],
+            "port2": ["10.100.22.2/30"]
+          },
+          "static_routes": [
+            {
+              "prefix": "0.0.0.0/0",
+              "next_hop": "10.100.22.1",
+              "admin_distance": 10
+            }
+          ]
+        }
+      }
+    }
+  },
+  "layer1_edges": [
+    {
+      "node1": "ios-core",
+      "iface1": "GigabitEthernet0/0",
+      "node2": "pan-east-fw1",
+      "iface2": "ethernet1/2"
+    },
+    {
+      "node1": "ios-core",
+      "iface1": "GigabitEthernet0/1",
+      "node2": "fgt-branch1",
+      "iface2": "port2"
+    }
+  ],
+  "checks": [
+    {
+      "question": "node_properties",
+      "params": {},
+      "expect": {
+        "row_count": 5,
+        "rows": [
+          { "node": "ios-core" },
+          { "node": "pan-east-fw1" },
+          { "node": "pan-west-fw1" },
+          { "node": "fgt-branch1" },
+          { "node": "fgt-branch2" }
+        ]
+      }
+    },
+    {
+      "question": "zone_policies",
+      "params": {
+        "node": "pan-east-fw1"
+      },
+      "expect": {
+        "row_count": 7,
+        "rows": [
+          { "node": "pan-east-fw1", "rule_name": "shared-pre-block-bad-actor", "action": "deny" },
+          { "node": "pan-east-fw1", "rule_name": "us-pre-allow-dns", "action": "permit" },
+          { "node": "pan-east-fw1", "rule_name": "east-pre-allow-https", "action": "permit" },
+          { "node": "pan-east-fw1", "rule_name": "east-local-allow-app-alt", "action": "permit" },
+          { "node": "pan-east-fw1", "rule_name": "east-post-allow-icmp", "action": "permit" },
+          { "node": "pan-east-fw1", "rule_name": "us-post-block-telnet", "action": "deny" },
+          { "node": "pan-east-fw1", "rule_name": "shared-post-default-deny", "action": "deny" }
+        ]
+      }
+    },
+    {
+      "question": "zone_policies",
+      "params": {
+        "node": "pan-west-fw1"
+      },
+      "expect": {
+        "row_count": 5,
+        "rows": [
+          { "node": "pan-west-fw1", "rule_name": "west-pre-allow-ssh", "action": "permit" },
+          { "node": "pan-west-fw1", "rule_name": "shared-post-default-deny", "action": "deny" }
+        ]
+      }
+    },
+    {
+      "question": "zone_policies",
+      "params": {
+        "node": "fgt-branch1"
+      },
+      "expect": {
+        "row_count": 5,
+        "rows": [
+          { "node": "fgt-branch1", "rule_name": "adom-header-block-bad", "action": "deny" },
+          { "node": "fgt-branch1", "rule_name": "base-allow-ntp", "action": "permit" },
+          { "node": "fgt-branch1", "rule_name": "branch-allow-https-dc", "action": "permit" },
+          { "node": "fgt-branch1", "rule_name": "branch-allow-mgmt-ssh", "action": "permit" },
+          { "node": "fgt-branch1", "rule_name": "adom-footer-implicit-deny", "action": "deny" }
+        ]
+      }
+    },
+    {
+      "question": "routes",
+      "params": {
+        "nodes": ["ios-core"],
+        "vrf": "default"
+      },
+      "expect": {
+        "min_rows": 6,
+        "rows": [
+          { "node": "ios-core", "network": "10.10.1.0/24", "protocol": "static" },
+          { "node": "ios-core", "network": "10.30.1.0/24", "protocol": "static" }
+        ]
+      }
+    },
+    {
+      "question": "routes",
+      "params": {
+        "nodes": ["pan-east-fw1"],
+        "vrf": "default"
+      },
+      "expect": {
+        "min_rows": 4,
+        "rows": [
+          { "node": "pan-east-fw1", "network": "10.50.0.0/24", "protocol": "static" },
+          { "node": "pan-east-fw1", "network": "0.0.0.0/0", "protocol": "static" }
+        ]
+      }
+    },
+    {
+      "question": "routes",
+      "params": {
+        "nodes": ["fgt-branch1"],
+        "vrf": "default"
+      },
+      "expect": {
+        "min_rows": 3,
+        "rows": [
+          { "node": "fgt-branch1", "network": "10.50.0.0/24", "protocol": "static" },
+          { "node": "fgt-branch1", "network": "0.0.0.0/0", "protocol": "static" }
+        ]
+      }
+    },
+    {
+      "question": "filter_line_reachability",
+      "params": {
+        "nodes": ["ios-core"]
+      },
+      "expect": {
+        "row_count": 0
+      }
+    },
+    {
+      "question": "test_filters",
+      "params": {
+        "nodes": ["ios-core"],
+        "filters": ["CORE_EDGE_IN"],
+        "src_ip": "10.10.1.10",
+        "dst_ip": "10.50.0.1",
+        "ip_protocol": "tcp",
+        "dst_port": 443
+      },
+      "expect": {
+        "row_count": 1,
+        "rows": [
+          {
+            "node": "ios-core",
+            "filter_name": "CORE_EDGE_IN",
+            "action": "permit"
+          }
+        ]
+      }
+    },
+    {
+      "question": "test_filters",
+      "params": {
+        "nodes": ["ios-core"],
+        "filters": ["CORE_EDGE_IN"],
+        "src_ip": "10.10.1.10",
+        "dst_ip": "10.50.0.1",
+        "ip_protocol": "tcp",
+        "dst_port": 23
+      },
+      "expect": {
+        "row_count": 1,
+        "rows": [
+          {
+            "node": "ios-core",
+            "filter_name": "CORE_EDGE_IN",
+            "action": "deny"
+          }
+        ]
+      }
+    },
+    {
+      "question": "traceroute",
+      "params": {
+        "start_node": "pan-east-fw1",
+        "start_vrf": "default",
+        "src_ip": "10.10.1.10",
+        "dst_ip": "10.50.0.1",
+        "ip_protocol": "tcp",
+        "dst_port": 443
+      },
+      "expect": {
+        "disposition": "accepted"
+      }
+    },
+    {
+      "question": "traceroute",
+      "params": {
+        "start_node": "fgt-branch1",
+        "start_vrf": "default",
+        "src_ip": "10.30.1.10",
+        "dst_ip": "10.50.0.1",
+        "ip_protocol": "tcp",
+        "dst_port": 443
+      },
+      "expect": {
+        "disposition": "accepted"
+      }
+    },
+    {
+      "question": "reachability",
+      "params": {
+        "start_node": "pan-east-fw1",
+        "start_vrf": "default",
+        "src_ip": "10.10.1.10/32",
+        "dst_ip": "10.50.0.1/32",
+        "ip_protocol": "tcp",
+        "dst_port": 443
+      },
+      "expect": {
+        "min_rows": 1,
+        "rows": [
+          { "disposition": "accepted" }
+        ]
+      }
+    },
+    {
+      "question": "reachability",
+      "params": {
+        "start_node": "fgt-branch1",
+        "start_vrf": "default",
+        "src_ip": "10.30.1.10/32",
+        "dst_ip": "10.50.0.1/32",
+        "ip_protocol": "tcp",
+        "dst_port": 443
+      },
+      "expect": {
+        "min_rows": 1,
+        "rows": [
+          { "disposition": "accepted" }
+        ]
+      }
+    }
+  ],
+  "perturbations": [
+    {
+      "id": "flip_ios_core_deny_east_https",
+      "condition": "ios_core_edge_in_rule10_permit_https",
+      "replace_cli": {
+        "device": "ios-core",
+        "target": "  10 permit tcp 10.10.1.0 0.0.0.255 10.50.0.0 0.0.0.255 eq 443",
+        "replacement": "  10 deny tcp 10.10.1.0 0.0.0.255 10.50.0.0 0.0.0.255 eq 443"
+      },
+      "checks": [
+        {
+          "question": "test_filters",
+          "params": {
+            "nodes": ["ios-core"],
+            "filters": ["CORE_EDGE_IN"],
+            "src_ip": "10.10.1.10",
+            "dst_ip": "10.50.0.1",
+            "ip_protocol": "tcp",
+            "dst_port": 443
+          },
+          "expect": {
+            "row_count": 1,
+            "rows": [
+              {
+                "node": "ios-core",
+                "filter_name": "CORE_EDGE_IN",
+                "action": "deny"
+              }
+            ]
+          }
+        },
+        {
+          "question": "traceroute",
+          "params": {
+            "start_node": "pan-east-fw1",
+            "start_vrf": "default",
+            "src_ip": "10.10.1.10",
+            "dst_ip": "10.50.0.1",
+            "ip_protocol": "tcp",
+            "dst_port": 443
+          },
+          "expect": {
+            "disposition": "denied_in"
+          }
+        },
+        {
+          "question": "reachability",
+          "params": {
+            "start_node": "pan-east-fw1",
+            "start_vrf": "default",
+            "src_ip": "10.10.1.10/32",
+            "dst_ip": "10.50.0.1/32",
+            "ip_protocol": "tcp",
+            "dst_port": 443
+          },
+          "expect": {
+            "min_rows": 1,
+            "rows": [
+              { "disposition": "denied_in" }
+            ]
+          }
+        }
+      ]
+    }
+  ]
+}

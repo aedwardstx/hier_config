@@ -1,0 +1,84 @@
+{
+  "edges": [
+    {
+      "node1": {
+        "hostname": "sw1-eos",
+        "interfaceName": "Ethernet1"
+      },
+      "node2": {
+        "hostname": "r1-ios",
+        "interfaceName": "GigabitEthernet0/1"
+      }
+    },
+    {
+      "node1": {
+        "hostname": "r1-ios",
+        "interfaceName": "GigabitEthernet0/1"
+      },
+      "node2": {
+        "hostname": "sw1-eos",
+        "interfaceName": "Ethernet1"
+      }
+    },
+    {
+      "node1": {
+        "hostname": "sw1-eos",
+        "interfaceName": "Ethernet2"
+      },
+      "node2": {
+        "hostname": "r1-ios",
+        "interfaceName": "GigabitEthernet0/2"
+      }
+    },
+    {
+      "node1": {
+        "hostname": "r1-ios",
+        "interfaceName": "GigabitEthernet0/2"
+      },
+      "node2": {
+        "hostname": "sw1-eos",
+        "interfaceName": "Ethernet2"
+      }
+    },
+    {
+      "node1": {
+        "hostname": "sw1-eos",
+        "interfaceName": "Ethernet3"
+      },
+      "node2": {
+        "hostname": "r2-ios",
+        "interfaceName": "GigabitEthernet0/0"
+      }
+    },
+    {
+      "node1": {
+        "hostname": "r2-ios",
+        "interfaceName": "GigabitEthernet0/0"
+      },
+      "node2": {
+        "hostname": "sw1-eos",
+        "interfaceName": "Ethernet3"
+      }
+    },
+    {
+      "node1": {
+        "hostname": "sw1-eos",
+        "interfaceName": "Ethernet4"
+      },
+      "node2": {
+        "hostname": "r2-ios",
+        "interfaceName": "GigabitEthernet0/1"
+      }
+    },
+    {
+      "node1": {
+        "hostname": "r2-ios",
+        "interfaceName": "GigabitEthernet0/1"
+      },
+      "node2": {
+        "hostname": "sw1-eos",
+        "interfaceName": "Ethernet4"
+      }
+    }
+  ]
+}

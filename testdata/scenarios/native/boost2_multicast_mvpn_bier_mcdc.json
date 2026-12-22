@@ -1,0 +1,315 @@
+{
+  "schema_version": 1,
+  "name": "boost2_multicast_mvpn_bier_mcdc",
+  "description": "High-leverage MC/DC scenario covering multicast codecs (IOS/XR/NXOS/EOS/Junos/SRL/SROS), IPv4+IPv6 PIM-SM/SSM/Embedded-RP, boundary ACL & TTL-threshold drops, RPF failures, Inter-AS NG-MVPN Type-1/2, mLDP MoFRR disjoint backup, BIER BSL mismatch, and EVPN Type-6 SMET/OISM pruning.",
+  "provenance": {
+    "source": "native",
+    "license": "Apache-2.0"
+  },
+  "require_identical_neutral_emit": false,
+  "devices": [
+    {
+      "name": "src-ios",
+      "platform": "CISCO_IOS",
+      "config": "hostname src-ios\nip multicast-routing\nipv6 multicast-routing\nmpls mldp mofrr recursive-fec\nip access-list standard MCAST_BOUND\n deny 239.99.1.0 0.0.0.255\n permit any\nip access-list standard SSM_MAP_ACL\n permit 232.10.0.0 0.0.255.255\nip pim rp-address 10.255.1.1\nip pim ssm default\nipv6 pim rp-address 2001:db8:ff::1\nipv6 pim embedded-rp\nip mroute 192.168.10.0 255.255.255.0 10.1.12.2 10\nipv6 mroute 2001:db8:10::/64 2001:db8:12::2\nip msdp originator-id Loopback0\nip msdp peer 10.255.1.2 connect-source Loopback0\nip msdp password peer 10.255.1.2 SYNTHETIC_BOOST2_PWD\nip igmp snooping vlan 100 static 239.10.1.1 interface GigabitEthernet0/1\ninterface Loopback0\n ip address 10.255.1.1 255.255.255.255\n ipv6 address 2001:db8:ff::1/128\n ip pim sparse-mode\n ipv6 pim sparse-mode\ninterface GigabitEthernet0/0\n ip address 192.168.10.1 255.255.255.0\n ipv6 address 2001:db8:10::1/64\n ip pim sparse-mode\n ipv6 pim sparse-mode\n no shutdown\ninterface GigabitEthernet0/1\n ip address 10.1.12.1 255.255.255.252\n ipv6 address 2001:db8:12::1/64\n ip pim sparse-mode\n ipv6 pim sparse-mode\n ip multicast boundary MCAST_BOUND\n no shutdown\ninterface GigabitEthernet0/2\n ip address 10.1.13.1 255.255.255.252\n ip pim sparse-mode\n ip multicast ttl-threshold 128\n ip igmp join-group 239.10.1.1\n ip igmp ssm-map static SSM_MAP_ACL 192.168.10.10\n ipv6 mld version 2\n ipv6 mld join-group ff3e::1 source 2001:db8:10::10\n no shutdown\ninterface GigabitEthernet0/3\n ip address 10.1.14.1 255.255.255.252\n ip pim sparse-mode\n no shutdown\nrouter bgp 65001\n bgp router-id 10.255.1.1\n neighbor 10.255.1.2 remote-as 65001\n address-family ipv4 multicast\n  network 192.168.10.0/24\n  neighbor 10.255.1.2 activate\n exit-address-family\n address-family ipv6 multicast\n  network 2001:db8:10::/64\n  neighbor 2001:db8:ff::2 activate\n exit-address-family\n",
+      "render_targets": [
+        "CISCO_IOS",
+        "CISCO_XR",
+        "CISCO_NXOS",
+        "ARISTA_EOS",
+        "JUNIPER_JUNOS",
+        "NOKIA_SRL"
+      ]
+    },
+    {
+      "name": "rx-ios",
+      "platform": "CISCO_IOS",
+      "config": "hostname rx-ios\nip multicast-routing\nipv6 multicast-routing\nip pim rp-address 10.255.1.1\nip pim ssm default\nipv6 pim rp-address 2001:db8:ff::1\ninterface Loopback0\n ip address 10.255.1.2 255.255.255.255\n ipv6 address 2001:db8:ff::2/128\n ip pim sparse-mode\n ipv6 pim sparse-mode\ninterface GigabitEthernet0/1\n ip address 10.1.12.2 255.255.255.252\n ipv6 address 2001:db8:12::2/64\n ip pim sparse-mode\n ipv6 pim sparse-mode\n no shutdown\ninterface GigabitEthernet0/0\n ip address 192.168.20.1 255.255.255.0\n ipv6 address 2001:db8:20::1/64\n ip pim sparse-mode\n ipv6 pim sparse-mode\n ip igmp version 3\n ip igmp static-group 239.10.1.1\n ip igmp static-group 239.99.1.1\n ip igmp static-group 232.10.1.1 source 192.168.10.10\n ipv6 mld version 2\n ipv6 mld static-group ff3e::1 source 2001:db8:10::10\n no shutdown\nip route 10.255.1.1 255.255.255.255 10.1.12.1\nip route 192.168.10.0 255.255.255.0 10.1.12.1\nipv6 route 2001:db8:ff::1/128 2001:db8:12::1\nipv6 route 2001:db8:10::/64 2001:db8:12::1\n"
+    },
+    {
+      "name": "ttl-ios",
+      "platform": "CISCO_IOS",
+      "config": "hostname ttl-ios\nip multicast-routing\nip pim rp-address 10.255.1.1\nip pim ssm default\ninterface GigabitEthernet0/1\n ip address 10.1.13.2 255.255.255.252\n ip pim sparse-mode\n no shutdown\ninterface GigabitEthernet0/0\n ip address 192.168.30.1 255.255.255.0\n ip pim sparse-mode\n ip igmp version 3\n ip igmp static-group 239.20.1.1\n no shutdown\nip route 10.255.1.1 255.255.255.255 10.1.13.1\nip route 192.168.10.0 255.255.255.0 10.1.13.1\n"
+    },
+    {
+      "name": "nopim-ios",
+      "platform": "CISCO_IOS",
+      "config": "hostname nopim-ios\nip multicast-routing\nip pim rp-address 10.255.1.1\nip pim ssm default\ninterface GigabitEthernet0/1\n ip address 10.1.14.2 255.255.255.252\n no shutdown\ninterface GigabitEthernet0/0\n ip address 192.168.40.1 255.255.255.0\n ip pim sparse-mode\n ip igmp version 3\n ip igmp static-group 239.30.1.1\n ip igmp static-group 232.30.1.1 source 192.168.10.10\n no shutdown\nip route 10.255.1.1 255.255.255.255 10.1.14.1\nip route 192.168.10.0 255.255.255.0 10.1.14.1\n"
+    },
+    {
+      "name": "pe1-xr",
+      "platform": "CISCO_XR",
+      "config": "hostname pe1-xr\nvrf CUST_MVPN\n address-family ipv4 unicast\n  import route-target\n   65001:100\n  export route-target\n   65001:100\ninterface Loopback0\n ipv4 address 10.200.0.1 255.255.255.255\ninterface GigabitEthernet0/0/0/0\n ipv4 address 10.200.12.1 255.255.255.252\n no shutdown\ninterface GigabitEthernet0/0/0/1\n ipv4 address 10.200.13.1 255.255.255.252\n no shutdown\nmulticast-routing\n address-family ipv4\n  interface all enable\n address-family ipv6\n vrf CUST_MVPN\n  address-family ipv4\n   mdt default mpls mldp\n   mdt overlay use-bgp\nmpls ldp\n mldp\n  mofrr\nbier\n sub-domain 0\n  bfr-id 1\n  bfr-prefix 10.200.0.1/32\n  bit-string-length 256\n  encapsulation mpls 16000 16015\nrouter bgp 65001\n bgp router-id 10.200.0.1\n vrf CUST_MVPN\n  rd 65001:100\n",
+      "render_targets": [
+        "CISCO_XR",
+        "CISCO_IOS"
+      ]
+    },
+    {
+      "name": "p-xr",
+      "platform": "CISCO_XR",
+      "config": "hostname p-xr\ninterface Loopback0\n ipv4 address 10.200.0.3 255.255.255.255\ninterface GigabitEthernet0/0/0/0\n ipv4 address 10.200.13.2 255.255.255.252\n no shutdown\ninterface GigabitEthernet0/0/0/1\n ipv4 address 10.200.23.1 255.255.255.252\n no shutdown\nmpls ldp\n mldp\n  mofrr\n"
+    },
+    {
+      "name": "pe2-xr",
+      "platform": "CISCO_XR",
+      "config": "hostname pe2-xr\nvrf CUST_MVPN\n address-family ipv4 unicast\n  import route-target\n   65001:100\n  export route-target\n   65001:100\ninterface Loopback0\n ipv4 address 10.200.0.2 255.255.255.255\ninterface GigabitEthernet0/0/0/0\n ipv4 address 10.200.12.2 255.255.255.252\n no shutdown\ninterface GigabitEthernet0/0/0/1\n ipv4 address 10.200.23.2 255.255.255.252\n no shutdown\ninterface GigabitEthernet0/0/0/2\n vrf CUST_MVPN\n ipv4 address 172.16.20.1 255.255.255.0\n no shutdown\nmulticast-routing\n address-family ipv4\n  interface all enable\n vrf CUST_MVPN\n  address-family ipv4\n   mdt default mpls mldp\n   mdt overlay use-bgp\nrouter igmp\n vrf CUST_MVPN\n  interface GigabitEthernet0/0/0/2\n   version 3\n   static-group 239.88.1.1\nmpls ldp\n mldp\n  mofrr\nbier\n sub-domain 0\n  bfr-id 2\n  bfr-prefix 10.200.0.2/32\n  bit-string-length 128\n  encapsulation mpls 16016 16031\nrouter bgp 65002\n bgp router-id 10.200.0.2\n vrf CUST_MVPN\n  rd 65002:100\n"
+    },
+    {
+      "name": "vtep1-nxos",
+      "platform": "CISCO_NXOS",
+      "config": "hostname vtep1-nxos\nfeature pim\nfeature ngmvpn\nfeature nv overlay\nnv overlay evpn\nvlan 100\n vn-segment 10100\nevpn\n igmp-snooping proxy smet\n oism\ninterface loopback0\n ip address 10.250.0.1/32\ninterface nve1\n no shutdown\n source-interface loopback0\n host-reachability protocol bgp\n member vni 10100\n  ingress-replication protocol bgp\ninterface Vlan100\n no shutdown\n ip address 10.50.100.1/24\n ip pim sparse-mode\n ip igmp static-group 239.50.1.1\n",
+      "render_targets": [
+        "CISCO_NXOS"
+      ]
+    },
+    {
+      "name": "vtep2-nxos",
+      "platform": "CISCO_NXOS",
+      "config": "hostname vtep2-nxos\nfeature pim\nfeature nv overlay\nnv overlay evpn\nvlan 100\n vn-segment 10100\nevpn\n igmp-snooping proxy smet\ninterface loopback0\n ip address 10.250.0.2/32\ninterface nve1\n no shutdown\n source-interface loopback0\n host-reachability protocol bgp\n member vni 10100\n  ingress-replication protocol bgp\ninterface Vlan100\n no shutdown\n ip address 10.50.100.2/24\n ip pim sparse-mode\n ip igmp static-group 239.50.1.1\n"
+    },
+    {
+      "name": "vtep3-nxos",
+      "platform": "CISCO_NXOS",
+      "config": "hostname vtep3-nxos\nfeature nv overlay\nnv overlay evpn\nvlan 100\n vn-segment 10100\ninterface loopback0\n ip address 10.250.0.3/32\ninterface nve1\n no shutdown\n source-interface loopback0\n host-reachability protocol bgp\n member vni 10100\n  ingress-replication protocol bgp\n"
+    },
+    {
+      "name": "srl-mcast",
+      "platform": "NOKIA_SRL",
+      "config": "network-instance default\n protocols pim\n",
+      "render_targets": [
+        "NOKIA_SRL"
+      ]
+    },
+    {
+      "name": "sros-mcast",
+      "platform": "NOKIA_SROS",
+      "config": "configure\n system\n  name \"sros-mcast\"\n router\n  pim\n   address 10.255.1.1\n  exit\n service\n  vprn 100\n   pim\n    address 10.255.1.1\n   exit\n   mvpn\n    mldp\n    rsvp-p2mp P2MP_BOOST2\n   exit\n"
+    }
+  ],
+  "layer1_edges": [
+    {
+      "node1": "src-ios",
+      "iface1": "GigabitEthernet0/1",
+      "node2": "rx-ios",
+      "iface2": "GigabitEthernet0/1"
+    },
+    {
+      "node1": "src-ios",
+      "iface1": "GigabitEthernet0/2",
+      "node2": "ttl-ios",
+      "iface2": "GigabitEthernet0/1"
+    },
+    {
+      "node1": "src-ios",
+      "iface1": "GigabitEthernet0/3",
+      "node2": "nopim-ios",
+      "iface2": "GigabitEthernet0/1"
+    },
+    {
+      "node1": "pe1-xr",
+      "iface1": "GigabitEthernet0/0/0/0",
+      "node2": "pe2-xr",
+      "iface2": "GigabitEthernet0/0/0/0"
+    },
+    {
+      "node1": "pe1-xr",
+      "iface1": "GigabitEthernet0/0/0/1",
+      "node2": "p-xr",
+      "iface2": "GigabitEthernet0/0/0/0"
+    },
+    {
+      "node1": "p-xr",
+      "iface1": "GigabitEthernet0/0/0/1",
+      "node2": "pe2-xr",
+      "iface2": "GigabitEthernet0/0/0/1"
+    }
+  ],
+  "checks": [
+    {
+      "question": "multicast_tree",
+      "params": {
+        "start_node": "src-ios",
+        "source": "192.168.10.10",
+        "group": "239.10.1.1",
+        "vrf": "default",
+        "phase": "both"
+      },
+      "expect": {
+        "min_rows": 2
+      }
+    },
+    {
+      "question": "multicast_tree",
+      "params": {
+        "start_node": "src-ios",
+        "source": "192.168.10.10",
+        "group": "239.99.1.1",
+        "vrf": "default",
+        "phase": "spt"
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "question": "multicast_tree",
+      "params": {
+        "start_node": "src-ios",
+        "source": "192.168.10.10",
+        "group": "239.20.1.1",
+        "vrf": "default",
+        "phase": "spt"
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "question": "multicast_tree",
+      "params": {
+        "start_node": "src-ios",
+        "source": "192.168.10.10",
+        "group": "239.30.1.1",
+        "vrf": "default",
+        "phase": "spt"
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "question": "multicast_tree",
+      "params": {
+        "start_node": "src-ios",
+        "source": "192.168.10.10",
+        "group": "239.250.250.1",
+        "vrf": "default",
+        "phase": "spt"
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "question": "multicast_tree",
+      "params": {
+        "start_node": "src-ios",
+        "source": "2001:db8:10::10",
+        "group": "ff3e::1",
+        "vrf": "default",
+        "phase": "spt"
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "question": "multicast_tree",
+      "params": {
+        "start_node": "vtep1-nxos",
+        "source": "10.50.100.10",
+        "group": "239.50.1.1",
+        "vrf": "default",
+        "phase": "spt"
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "question": "multicast_rpf_audit",
+      "params": {},
+      "expect": {
+        "min_rows": 2,
+        "rows": [
+          {
+            "issue_kind": "bier_bsl_mismatch"
+          },
+          {
+            "node": "nopim-ios",
+            "issue_kind": "no_pim_on_rpf_interface"
+          }
+        ]
+      }
+    },
+    {
+      "question": "multicast_rp_status",
+      "params": {},
+      "expect": {
+        "min_rows": 2
+      }
+    },
+    {
+      "question": "mvpn_pmsi_status",
+      "params": {
+        "nodes": ["pe1-xr"]
+      },
+      "expect": {
+        "min_rows": 1,
+        "rows": [
+          {
+            "ingress_pe": "pe1-xr",
+            "vrf": "CUST_MVPN",
+            "binding_kind": "i_pmsi",
+            "tunnel_kind": "mldp_p2mp",
+            "leaf_pes": "pe2-xr"
+          }
+        ]
+      }
+    },
+    {
+      "question": "evpn_multicast_smet",
+      "params": {
+        "nodes": ["vtep1-nxos"]
+      },
+      "expect": {
+        "min_rows": 1,
+        "rows": [
+          {
+            "node": "vtep1-nxos",
+            "vni": 10100,
+            "group": "239.50.1.1",
+            "smet_pruned_vteps": "vtep2-nxos",
+            "pruned_count": 1
+          }
+        ]
+      }
+    }
+  ],
+  "perturbations": [
+    {
+      "id": "rpf_no_route_on_rx_ios",
+      "condition": "MC/DC: removing static route to source on rx-ios triggers RPF no_route failure",
+      "replace_cli": {
+        "device": "rx-ios",
+        "target": "ip route 192.168.10.0 255.255.255.0 10.1.12.1\n",
+        "replacement": ""
+      },
+      "checks": [
+        {
+          "question": "multicast_rpf_audit",
+          "params": {
+            "nodes": ["rx-ios"]
+          },
+          "expect": {
+            "min_rows": 1
+          }
+        },
+        {
+          "question": "multicast_tree",
+          "params": {
+            "start_node": "src-ios",
+            "source": "192.168.10.10",
+            "group": "232.10.1.1",
+            "vrf": "default",
+            "phase": "spt"
+          },
+          "expect": {
+            "min_rows": 1
+          }
+        }
+      ]
+    }
+  ]
+}

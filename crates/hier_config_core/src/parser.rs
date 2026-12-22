@@ -6,7 +6,7 @@ use crate::tree::{Tree, TreeError};
 use regex::Regex;
 use rustc_hash::FxHashSet as HashSet;
 use std::borrow::Cow;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 /// Substitution rules resolved to compiled regexes once, ahead of the line loop.
 ///
@@ -76,6 +76,57 @@ impl PreparedSubs {
         }
         owned.map_or(Cow::Borrowed(line), Cow::Owned)
     }
+}
+
+struct PreparedStockDriver {
+    per_line_subs: PreparedSubs,
+    indent_rules: Vec<(MatchRegex, MatchRegex)>,
+}
+
+fn stock_prepared_driver(platform: Platform) -> &'static PreparedStockDriver {
+    static CACHE: [OnceLock<PreparedStockDriver>; 14] = [
+        OnceLock::new(),
+        OnceLock::new(),
+        OnceLock::new(),
+        OnceLock::new(),
+        OnceLock::new(),
+        OnceLock::new(),
+        OnceLock::new(),
+        OnceLock::new(),
+        OnceLock::new(),
+        OnceLock::new(),
+        OnceLock::new(),
+        OnceLock::new(),
+        OnceLock::new(),
+        OnceLock::new(),
+    ];
+    let idx = Driver::platform_index(platform);
+    CACHE[idx].get_or_init(|| {
+        let stock = Driver::cached_for_platform(platform);
+        stock
+            .rules
+            .validate_regexes()
+            .expect("embedded stock driver rules must have valid regexes");
+        let per_line_subs = PreparedSubs::new(&stock.rules.per_line_sub)
+            .expect("embedded stock driver per_line_sub rules must compile");
+        let indent_rules = stock
+            .rules
+            .indent_adjust
+            .iter()
+            .map(|expression| {
+                (
+                    MatchRegex::cached(&expression.start_expression)
+                        .expect("embedded stock driver indent_adjust start regex must compile"),
+                    MatchRegex::cached(&expression.end_expression)
+                        .expect("embedded stock driver indent_adjust end regex must compile"),
+                )
+            })
+            .collect();
+        PreparedStockDriver {
+            per_line_subs,
+            indent_rules,
+        }
+    })
 }
 
 /// Converts a Juniper / `VyOS` / Nokia style config string into a list of set commands.
@@ -261,28 +312,11 @@ pub fn load_from_str(tree: &mut Tree, config_raw: &str) -> Result<(), TreeError>
 /// would otherwise produce.
 ///
 /// The overwhelming majority of real configuration lines are already normalized, so a
-/// single non-allocating scan lets the parser borrow the input line instead of
-/// rebuilding it word by word. Any non-ASCII byte takes the slow path, because
-/// `split_whitespace` is Unicode-aware and this scan is not.
-fn is_already_normalized(rest: &[u8]) -> bool {
-    let mut prev_space = false;
-    for &b in rest {
-        if !b.is_ascii() {
-            return false;
-        }
-        if b == b' ' {
-            if prev_space {
-                return false;
-            }
-            prev_space = true;
-        } else {
-            if b.is_ascii_whitespace() {
-                return false;
-            }
-            prev_space = false;
-        }
-    }
-    !prev_space
+/// single non-allocating SIMD scan lets the parser borrow the input line instead of
+/// rebuilding it word by word. Any non-ASCII or control byte takes the slow path,
+/// because `split_whitespace` is Unicode-aware and this scan is not.
+fn is_already_normalized(rest: &str) -> bool {
+    hier_config_simd::text::is_already_normalized_simd(rest)
 }
 
 /// Byte length of the leading whitespace run in `line`.
@@ -292,7 +326,8 @@ fn is_already_normalized(rest: &[u8]) -> bool {
 /// bytes (not characters) keeps the result usable as a slice index and matches the
 /// number of spaces `normalize_whitespace` re-emits.
 pub(crate) fn leading_whitespace_len(line: &str) -> usize {
-    line.len() - line.trim_start().len()
+    hier_config_simd::text::leading_ascii_spaces_simd(line.as_bytes())
+        .unwrap_or_else(|| line.len() - line.trim_start().len())
 }
 
 /// Returns `true` for the characters Python's `str.splitlines()` treats as line
@@ -323,18 +358,49 @@ impl<'a> Iterator for SplitLines<'a> {
 
     fn next(&mut self) -> Option<&'a str> {
         let rest = self.rest?;
-        let Some((index, character)) = rest.char_indices().find(|(_, c)| is_line_boundary(*c))
-        else {
-            self.rest = None;
-            return (!rest.is_empty()).then_some(rest);
-        };
-        let line = &rest[..index];
-        let mut next_start = index + character.len_utf8();
-        if character == '\r' && rest[next_start..].starts_with('\n') {
-            next_start += 1;
+        let bytes = rest.as_bytes();
+        let mut scan = 0usize;
+        while let Some(rel) =
+            hier_config_simd::text::find_line_boundary_candidate_simd(&bytes[scan..])
+        {
+            let index = scan + rel;
+            let b = bytes[index];
+            if b == b'\n' {
+                let line = &rest[..index];
+                self.rest = Some(&rest[index + 1..]);
+                return Some(line);
+            }
+            if b == b'\r' {
+                let line = &rest[..index];
+                let mut next_start = index + 1;
+                if bytes.get(next_start) == Some(&b'\n') {
+                    next_start += 1;
+                }
+                self.rest = Some(&rest[next_start..]);
+                return Some(line);
+            }
+            if b < 0x80 {
+                if matches!(b, 0x0B | 0x0C | 0x1C | 0x1D | 0x1E) {
+                    let line = &rest[..index];
+                    self.rest = Some(&rest[index + 1..]);
+                    return Some(line);
+                }
+                scan = index + 1;
+                continue;
+            }
+            let Some(character) = rest[index..].chars().next() else {
+                break;
+            };
+            let char_len = character.len_utf8();
+            if is_line_boundary(character) {
+                let line = &rest[..index];
+                self.rest = Some(&rest[index + char_len..]);
+                return Some(line);
+            }
+            scan = index + char_len;
         }
-        self.rest = Some(&rest[next_start..]);
-        Some(line)
+        self.rest = None;
+        (!rest.is_empty()).then_some(rest)
     }
 }
 
@@ -350,7 +416,7 @@ pub const fn splitlines(text: &str) -> SplitLines<'_> {
 
 fn normalize_whitespace<'a>(raw_line: &'a str, buffer: &'a mut String) -> &'a str {
     let leading_spaces = leading_whitespace_len(raw_line);
-    if is_already_normalized(&raw_line.as_bytes()[leading_spaces..]) {
+    if is_already_normalized(&raw_line[leading_spaces..]) {
         raw_line
     } else {
         buffer.clear();
@@ -515,34 +581,45 @@ impl ParserState {
 /// Returns [`TreeError`] if a parsed line cannot be inserted, most commonly
 /// [`TreeError::DuplicateChild`].
 pub fn parse_into_tree(tree: &mut Tree, config_raw: &str) -> Result<(), TreeError> {
-    tree.driver
-        .rules
-        .validate_regexes()
-        .map_err(TreeError::InvalidRegex)?;
+    let stock_driver = Driver::cached_for_platform(tree.driver.platform);
+    let is_stock = tree.driver.rules == stock_driver.rules;
+    let custom_prepared;
+    let (per_line_subs, indent_rules): (&PreparedSubs, &[(MatchRegex, MatchRegex)]) = if is_stock {
+        let prepared = stock_prepared_driver(tree.driver.platform);
+        (&prepared.per_line_subs, &prepared.indent_rules)
+    } else {
+        tree.driver
+            .rules
+            .validate_regexes()
+            .map_err(TreeError::InvalidRegex)?;
+        let subs = PreparedSubs::new(&tree.driver.rules.per_line_sub)?;
+        let indents: Vec<(MatchRegex, MatchRegex)> = tree
+            .driver
+            .rules
+            .indent_adjust
+            .iter()
+            .map(|expression| {
+                Ok((
+                    MatchRegex::cached(&expression.start_expression)?,
+                    MatchRegex::cached(&expression.end_expression)?,
+                ))
+            })
+            .collect::<Result<_, String>>()
+            .map_err(TreeError::InvalidRegex)?;
+        custom_prepared = (subs, indents);
+        (&custom_prepared.0, &custom_prepared.1)
+    };
     let config_text = apply_full_text_subs(&tree.driver, Cow::Borrowed(config_raw))?;
     let config_text = config_preprocessor(tree.driver.platform, &config_text);
-
-    // Resolve every regex used inside the line loop up front.
-    let per_line_subs = PreparedSubs::new(&tree.driver.rules.per_line_sub)?;
-    let indent_rules: Vec<(MatchRegex, MatchRegex)> = tree
-        .driver
-        .rules
-        .indent_adjust
-        .iter()
-        .map(|expression| {
-            Ok((
-                MatchRegex::cached(&expression.start_expression)?,
-                MatchRegex::cached(&expression.end_expression)?,
-            ))
-        })
-        .collect::<Result<_, String>>()
-        .map_err(TreeError::InvalidRegex)?;
 
     let mut state = ParserState::new(tree.root);
 
     // Most lines become a node, so sizing the arena up front avoids repeatedly
     // reallocating and copying the node table while parsing a large configuration.
-    tree.arena.reserve(splitlines(&config_text).count());
+    let estimated_lines =
+        hier_config_simd::text::count_lf_lines_ascii_fast_simd(config_text.as_bytes())
+            .unwrap_or_else(|| splitlines(&config_text).count());
+    tree.arena.reserve(estimated_lines);
 
     for raw_line in splitlines(&config_text) {
         if state.banner.in_banner {
@@ -567,7 +644,7 @@ pub fn parse_into_tree(tree: &mut Tree, config_raw: &str) -> Result<(), TreeErro
 
         state.cursor.record_line(tree, this_indent, line_content)?;
 
-        state.indent.update(&indent_rules, line_content)?;
+        state.indent.update(indent_rules, line_content)?;
     }
 
     if state.banner.in_banner {
@@ -596,13 +673,19 @@ pub fn parse_into_tree(tree: &mut Tree, config_raw: &str) -> Result<(), TreeErro
 ///
 /// Returns [`TreeError`] if a line cannot be inserted into the tree.
 pub fn load_fast(tree: &mut Tree, lines: &[&str], run_post_load: bool) -> Result<(), TreeError> {
-    tree.driver
-        .rules
-        .validate_regexes()
-        .map_err(TreeError::InvalidRegex)?;
+    let stock_driver = Driver::cached_for_platform(tree.driver.platform);
+    let custom_subs;
+    let per_line_subs: &PreparedSubs = if tree.driver.rules == stock_driver.rules {
+        &stock_prepared_driver(tree.driver.platform).per_line_subs
+    } else {
+        tree.driver
+            .rules
+            .validate_regexes()
+            .map_err(TreeError::InvalidRegex)?;
+        custom_subs = PreparedSubs::new(&tree.driver.rules.per_line_sub)?;
+        &custom_subs
+    };
     let mut cursor = ParserCursor::new(tree.root);
-
-    let per_line_subs = PreparedSubs::new(&tree.driver.rules.per_line_sub)?;
     // Reused across lines so the slow path allocates at most once for the whole parse.
     let mut normalized = String::with_capacity(256);
 
@@ -628,7 +711,7 @@ pub fn load_fast(tree: &mut Tree, lines: &[&str], run_post_load: bool) -> Result
         // Mirrors the full parser: lines that already have single-space separators and
         // no trailing whitespace — nearly all of them — are borrowed as-is instead of
         // being rebuilt word by word.
-        let normalized_line: &str = if is_already_normalized(processed_trimmed.as_bytes()) {
+        let normalized_line: &str = if is_already_normalized(processed_trimmed) {
             processed_trimmed
         } else {
             normalized.clear();

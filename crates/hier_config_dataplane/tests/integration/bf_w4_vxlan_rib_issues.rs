@@ -1,0 +1,412 @@
+//! Batfish Wave 4 regression tests for:
+//! - `#9190`: VXLAN outer VTEP-to-VTEP underlay reachability verification
+//!   (UDP 4789, underlay ACLs, and 50-byte IPv4 / 70-byte IPv6 MTU overhead).
+//! - `#3050`: Junos non-default RIB tables (`inet.2`, `VRF.inet.123`, etc.) and
+//!   `rib-groups` cross-table route leaking with `import-policy`.
+
+use std::collections::BTreeSet;
+use std::net::IpAddr;
+
+use hier_config_codecs::platforms::juniper_junos::is_junos_non_default_rib_name;
+use hier_config_core::Platform;
+use hier_config_dataplane::evpn::{
+    VXLAN_IPV4_ENCAP_OVERHEAD_BYTES, VXLAN_IPV6_ENCAP_OVERHEAD_BYTES,
+    verify_vxlan_underlay_reachability, verify_vxlan_underlay_reachability_with_inner_mtu,
+};
+use hier_config_dataplane::{Dataplane, FlowDisposition};
+use hier_config_ir::{
+    AclAction, AclLine, DEFAULT_VRF, IpAccessList, IpProtocol, NeutralConfig, StaticRouteNextHop,
+    VxlanVniConfig,
+};
+use hier_config_route_arena::RibNextHop;
+use hier_config_symbolic::{Flow, TcpFlags};
+
+use crate::common::{
+    dataplane_from_devices, dataplane_from_models, empty_acl_line, flow_with, ip_pfx, ip4,
+    model_with_ifaces, parse_device, proto_port_line, render_platform, rib_has_vrf, rib_routes_vrf,
+    router_v4, static_ip_addr, trace_vrf, v6_addr,
+};
+
+fn add_l2_vni(cfg: &mut NeutralConfig, vni: u32, vlan: u16) {
+    let mut v = VxlanVniConfig::l2(vni, vlan);
+    v.source_interface = Some("Loopback0".into());
+    cfg.overlays_mut().vxlan_vnis.insert(vni, v);
+}
+
+fn build_ipv4_leaf_spine_vxlan_dp(
+    spine_ingress_acl: Option<IpAccessList>,
+    spine_link_mtu: Option<u32>,
+    include_remote_vtep_route_on_leaf1: bool,
+) -> Dataplane {
+    let l1_sr: &[(&str, &str)] = if include_remote_vtep_route_on_leaf1 {
+        &[("10.0.0.2/32", "10.1.0.2")]
+    } else {
+        &[]
+    };
+    let mut leaf1 = router_v4(
+        "leaf1",
+        "Loopback0=10.0.0.1/32; Ethernet1=10.1.0.1/30",
+        l1_sr,
+    );
+    leaf1.interfaces.get_mut("Ethernet1").expect("eth1").mtu = Some(9000);
+    add_l2_vni(&mut leaf1, 10_010, 10);
+
+    let sp_sr = [("10.0.0.1/32", "10.1.0.1"), ("10.0.0.2/32", "10.2.0.2")];
+    let mut spine = router_v4(
+        "spine",
+        "Ethernet1=10.1.0.2/30; Ethernet2=10.2.0.1/30",
+        &sp_sr,
+    );
+    for if_name in ["Ethernet1", "Ethernet2"] {
+        spine.interfaces.get_mut(if_name).expect("if").mtu = spine_link_mtu;
+    }
+    if let Some(acl) = spine_ingress_acl {
+        spine
+            .interfaces
+            .get_mut("Ethernet1")
+            .expect("eth1")
+            .security_mut()
+            .ingress_ipv4_acl = Some(acl.name.clone());
+        spine.security_mut().ipv4_acls.insert(acl.name.clone(), acl);
+    }
+
+    let mut leaf2 = router_v4(
+        "leaf2",
+        "Loopback0=10.0.0.2/32; Ethernet1=10.2.0.2/30",
+        &[("10.0.0.1/32", "10.2.0.1")],
+    );
+    leaf2.interfaces.get_mut("Ethernet1").expect("eth1").mtu = Some(9000);
+    add_l2_vni(&mut leaf2, 10_010, 10);
+
+    dataplane_from_models([("leaf1", leaf1), ("spine", spine), ("leaf2", leaf2)])
+}
+
+#[test]
+fn test_vxlan_9190_underlay_reachable_ipv4_clean() {
+    let dp = build_ipv4_leaf_spine_vxlan_dp(None, Some(9000), true);
+    let result = verify_vxlan_underlay_reachability(&dp);
+
+    assert_eq!(result.inner_mtu, 1500);
+    assert_eq!(result.pairs.len(), 2);
+    assert!(
+        result.all_reachable(),
+        "clean jumbo IPv4 underlay must be reachable: {:#?}",
+        result.pairs
+    );
+    assert_eq!(result.unreachable_pairs().len(), 0);
+    assert_eq!(result.acl_blocked_pairs().len(), 0);
+    assert_eq!(result.mtu_violating_pairs().len(), 0);
+
+    for pair in &result.pairs {
+        assert_eq!(pair.vni, 10_010);
+        assert_eq!(pair.udp_port, 4789);
+        assert_eq!(pair.encap_overhead_bytes, VXLAN_IPV4_ENCAP_OVERHEAD_BYTES);
+        assert_eq!(pair.required_outer_mtu, 1550);
+        assert_eq!(
+            pair.dispositions,
+            BTreeSet::from([FlowDisposition::Accepted])
+        );
+        assert_eq!(
+            pair.symbolic_dispositions,
+            BTreeSet::from([FlowDisposition::Accepted])
+        );
+    }
+}
+
+#[test]
+fn test_vxlan_9190_underlay_blocked_by_udp_4789_acl() {
+    let acl = IpAccessList {
+        name: "BLOCK_VXLAN".into(),
+        lines: vec![
+            AclLine {
+                sequence: Some(10),
+                ..proto_port_line(AclAction::Deny, IpProtocol::Udp, Some(4789))
+            },
+            AclLine {
+                sequence: Some(20),
+                ..empty_acl_line(AclAction::Permit)
+            },
+        ],
+    };
+
+    let dp = build_ipv4_leaf_spine_vxlan_dp(Some(acl), Some(9000), true);
+    let result = verify_vxlan_underlay_reachability(&dp);
+
+    assert!(!result.all_reachable());
+    let blocked = result.acl_blocked_pairs();
+    assert_eq!(blocked.len(), 1);
+    let pair = blocked[0];
+    assert_eq!(pair.src_node, "leaf1");
+    assert_eq!(pair.dst_node, "leaf2");
+    assert!(!pair.reachable);
+    assert!(pair.dispositions.contains(&FlowDisposition::DeniedIn));
+    assert!(
+        pair.symbolic_dispositions
+            .contains(&FlowDisposition::DeniedIn)
+    );
+    assert_eq!(pair.blocked_by_acls.len(), 1);
+    assert_eq!(pair.blocked_by_acls[0].node, "spine");
+    assert_eq!(pair.blocked_by_acls[0].acl_name, "BLOCK_VXLAN");
+    assert_eq!(pair.blocked_by_acls[0].direction, "ingress");
+    assert_eq!(
+        pair.blocked_by_acls[0].interface.as_deref(),
+        Some("Ethernet1")
+    );
+    assert_eq!(pair.blocked_by_acls[0].matched_line, Some(0));
+}
+
+#[test]
+fn test_vxlan_9190_underlay_ipv4_mtu_violation_50_byte_overhead() {
+    let dp = build_ipv4_leaf_spine_vxlan_dp(None, Some(1500), true);
+
+    // 1500 inner + 50 outer IPv4 VXLAN overhead = 1550 > 1500 configured on spine.
+    let default_check = verify_vxlan_underlay_reachability(&dp);
+    assert!(!default_check.all_reachable());
+    assert_eq!(default_check.mtu_violating_pairs().len(), 2);
+    for pair in &default_check.pairs {
+        assert!(!pair.reachable);
+        assert!(
+            pair.mtu_violations.iter().any(|v| {
+                v.node == "spine" && v.configured_mtu == 1500 && v.required_mtu == 1550
+            })
+        );
+    }
+
+    // With inner MTU reduced to 1450: 1450 + 50 = 1500 <= 1500 -> clean!
+    let tuned_check = verify_vxlan_underlay_reachability_with_inner_mtu(&dp, 1450);
+    assert!(tuned_check.all_reachable());
+    assert_eq!(tuned_check.mtu_violating_pairs().len(), 0);
+}
+
+#[test]
+fn test_vxlan_9190_underlay_ipv6_70_byte_overhead_and_mtu_check() {
+    let make_v6_leaf = |name, lo, eth, remote_lo, nh| {
+        let mut cfg = model_with_ifaces(name, &[("Loopback0", lo), ("Ethernet1", eth)]);
+        cfg.interfaces.get_mut("Ethernet1").expect("eth1").mtu = Some(1560);
+        cfg.routing.static_routes.push(static_ip_addr(
+            DEFAULT_VRF,
+            remote_lo,
+            IpAddr::V6(v6_addr(nh)),
+        ));
+        add_l2_vni(&mut cfg, 20_020, 20);
+        cfg
+    };
+
+    let leaf1 = make_v6_leaf(
+        "leaf1",
+        "2001:db8:ffff::1/128",
+        "2001:db8:1::1/64",
+        "2001:db8:ffff::2/128",
+        "2001:db8:1::2",
+    );
+    let leaf2 = make_v6_leaf(
+        "leaf2",
+        "2001:db8:ffff::2/128",
+        "2001:db8:1::2/64",
+        "2001:db8:ffff::1/128",
+        "2001:db8:1::1",
+    );
+    let dp = dataplane_from_models([("leaf1", leaf1), ("leaf2", leaf2)]);
+
+    // 1500 inner + 70 IPv6 VXLAN overhead = 1570 > 1560 configured.
+    let res = verify_vxlan_underlay_reachability(&dp);
+    assert_eq!(res.pairs.len(), 2);
+    assert!(!res.all_reachable());
+    for pair in &res.pairs {
+        assert_eq!(pair.encap_overhead_bytes, VXLAN_IPV6_ENCAP_OVERHEAD_BYTES);
+        assert_eq!(pair.required_outer_mtu, 1570);
+        assert_ne!(pair.mtu_violations.len(), 0);
+    }
+
+    // 1490 inner + 70 = 1560 <= 1560 -> reachable!
+    let ok = verify_vxlan_underlay_reachability_with_inner_mtu(&dp, 1490);
+    assert!(ok.all_reachable());
+}
+
+#[test]
+fn test_vxlan_9190_underlay_missing_vtep_route_reports_no_route() {
+    let dp = build_ipv4_leaf_spine_vxlan_dp(None, Some(9000), false);
+    let result = verify_vxlan_underlay_reachability(&dp);
+
+    assert!(!result.all_reachable());
+    let l1_to_l2 = result
+        .pairs
+        .iter()
+        .find(|p| p.src_node == "leaf1" && p.dst_node == "leaf2")
+        .expect("leaf1 -> leaf2 pair");
+    assert!(!l1_to_l2.reachable);
+    assert!(l1_to_l2.dispositions.contains(&FlowDisposition::NoRoute));
+}
+
+#[test]
+fn test_junos_3050_non_default_rib_name_classifier() {
+    for name in ["inet.2", "inet6.2", "VRF_A.inet.123", "VRF_A.inet6.123"] {
+        assert!(is_junos_non_default_rib_name(name));
+    }
+    for name in ["inet.0", "VRF_A.inet.0", "VRF_A"] {
+        assert!(!is_junos_non_default_rib_name(name));
+    }
+}
+
+#[test]
+fn test_junos_3050_non_default_rib_tables_static_routes_and_roundtrip() {
+    let cfg = "\
+set routing-instances VRF_A instance-type virtual-router
+set routing-options rib inet.2 static route 10.2.0.0/24 next-hop 192.0.2.2
+set routing-options rib inet.2 static rib-group LEAK_INET2
+set routing-options rib VRF_A.inet.123 static route 10.123.0.0/24 next-hop 192.0.2.123
+set routing-options rib VRF_A.inet.123 static route 10.123.0.0/24 preference 15
+set routing-instances VRF_A routing-options rib inet.456 static route 10.45.0.0/24 discard
+";
+    let lowered = parse_device(Platform::JuniperJunos, cfg);
+
+    for vrf in ["VRF_A", "inet.2", "VRF_A.inet.123", "VRF_A.inet.456"] {
+        assert!(lowered.neutral.vrfs.contains_key(vrf));
+    }
+
+    assert_eq!(lowered.neutral.routing.static_routes.len(), 3);
+    assert!(
+        lowered
+            .neutral
+            .routing
+            .static_routes
+            .iter()
+            .any(|r| { r.vrf == "inet.2" && r.prefix == ip_pfx("10.2.0.0/24") })
+    );
+    assert!(lowered.neutral.routing.static_routes.iter().any(|r| {
+        r.vrf == "VRF_A.inet.123"
+            && r.prefix == ip_pfx("10.123.0.0/24")
+            && r.admin_distance == Some(15)
+    }));
+    assert!(lowered.neutral.routing.static_routes.iter().any(|r| {
+        r.vrf == "VRF_A.inet.456"
+            && r.prefix == ip_pfx("10.45.0.0/24")
+            && r.next_hop == StaticRouteNextHop::Discard
+    }));
+
+    let rendered = render_platform(&lowered, Platform::JuniperJunos);
+    let lines: Vec<&str> = rendered.lines().collect();
+    for expected in [
+        "set routing-options rib inet.2 static route 10.2.0.0/24 next-hop 192.0.2.2",
+        "set routing-options rib VRF_A.inet.123 static route 10.123.0.0/24 next-hop 192.0.2.123",
+        "set routing-options rib inet.2 static rib-group LEAK_INET2",
+    ] {
+        assert!(
+            lines.contains(&expected),
+            "expected `{expected}` in rendered lines: {lines:#?}"
+        );
+    }
+    assert!(
+        !lines
+            .iter()
+            .any(|l| l.contains("routing-instances inet.2 instance-type")),
+        "non-default RIB table must not be emitted as a virtual-router instance: {lines:#?}"
+    );
+}
+
+fn assert_leaked_and_filtered_traceroute(dp: &Dataplane) {
+    let allowed_flow = flow_with(
+        ip4(192, 0, 2, 1),
+        ip4(10, 10, 0, 1),
+        6,
+        12345,
+        443,
+        TcpFlags::NONE,
+    );
+    let traces_allowed = trace_vrf(dp, "r1", "VRF_A.inet.123", allowed_flow);
+    assert!(
+        traces_allowed
+            .iter()
+            .any(|t| t.disposition == FlowDisposition::NeighborUnreachable
+                || t.disposition.is_successful()),
+        "leaked 10.10.0.1 must resolve via default VRF next-hop (not NoRoute): {traces_allowed:#?}"
+    );
+
+    let denied_flow = Flow {
+        dst_ip: ip4(10, 99, 0, 1),
+        ..allowed_flow
+    };
+    let traces_denied = trace_vrf(dp, "r1", "VRF_A.inet.123", denied_flow);
+    assert!(
+        traces_denied
+            .iter()
+            .all(|t| t.disposition == FlowDisposition::NoRoute),
+        "filtered 10.99.0.1 must be NoRoute in VRF_A.inet.123: {traces_denied:#?}"
+    );
+}
+
+#[test]
+fn test_junos_3050_rib_groups_cross_table_leaking_with_import_policy_dataplane() {
+    let cfg = "\
+set interfaces ge-0/0/0 unit 0 family inet address 192.0.2.1/24
+set routing-instances VRF_A instance-type virtual-router
+set policy-options policy-statement ONLY_TEN_TEN term ALLOW from route-filter 10.10.0.0/24 exact
+set policy-options policy-statement ONLY_TEN_TEN term ALLOW then accept
+set policy-options policy-statement ONLY_TEN_TEN term DENY then reject
+set routing-options static route 10.10.0.0/24 next-hop 192.0.2.2
+set routing-options static route 10.99.0.0/24 next-hop 192.0.2.2
+set routing-options rib VRF_A.inet.123 static route 10.123.0.0/24 discard
+set routing-options rib-groups LEAK_TO_123 import-rib [ inet.0 VRF_A.inet.123 ]
+set routing-options rib-groups LEAK_TO_123 import-policy ONLY_TEN_TEN
+set routing-options rib-groups LEAK_123_TO_INET2 export-rib VRF_A.inet.123
+set routing-options rib-groups LEAK_123_TO_INET2 import-rib [ VRF_A.inet.123 inet.2 ]
+";
+    let lowered = parse_device(Platform::JuniperJunos, cfg);
+
+    // Verify rib-group lowering preserved non-default RIB names without mangling.
+    let rib_groups = &lowered
+        .vendor_ext
+        .as_deref()
+        .expect("vendor ext")
+        .data()
+        .rib_groups;
+    let rg1 = rib_groups.get("LEAK_TO_123").expect("LEAK_TO_123");
+    assert_eq!(rg1.source_vrf(), Some(DEFAULT_VRF));
+    assert_eq!(rg1.target_vrfs(), vec!["VRF_A.inet.123"]);
+    assert_eq!(rg1.import_policy.as_deref(), Some("ONLY_TEN_TEN"));
+
+    let rg2 = rib_groups
+        .get("LEAK_123_TO_INET2")
+        .expect("LEAK_123_TO_INET2");
+    assert_eq!(rg2.source_vrf(), Some("VRF_A.inet.123"));
+    assert_eq!(rg2.target_vrfs(), vec!["inet.2"]);
+
+    // Verify round-trip renders non-default RIB names cleanly (not VRF_A.inet.123.inet.0).
+    let rendered = render_platform(&lowered, Platform::JuniperJunos);
+    let lines: Vec<&str> = rendered.lines().collect();
+    for expected in [
+        "set routing-options rib-groups LEAK_TO_123 import-rib VRF_A.inet.123",
+        "set routing-options rib-groups LEAK_123_TO_INET2 import-rib inet.2",
+    ] {
+        assert!(
+            lines.contains(&expected),
+            "expected `{expected}` in rib-groups emission: {lines:#?}"
+        );
+    }
+
+    // Verify end-to-end dataplane RIB leaking and traceroute across non-default RIB tables.
+    let dp = dataplane_from_devices([("r1", lowered)]);
+    assert!(dp.report().converged);
+
+    let leaked_10_10 = rib_routes_vrf(&dp, "r1", "VRF_A.inet.123", "10.10.0.0/24");
+    assert!(
+        leaked_10_10
+            .iter()
+            .any(|r| matches!(&r.next_hop, RibNextHop::NextVrf { vrf } if vrf == DEFAULT_VRF))
+    );
+    assert!(
+        !rib_has_vrf(&dp, "r1", "VRF_A.inet.123", "10.99.0.0/24"),
+        "10.99.0.0/24 must be filtered by import-policy ONLY_TEN_TEN"
+    );
+    assert!(
+        rib_has_vrf(&dp, "r1", "VRF_A.inet.123", "10.123.0.0/24"),
+        "10.123.0.0/24 local static route must exist in VRF_A.inet.123"
+    );
+
+    let leaked_123 = rib_routes_vrf(&dp, "r1", "inet.2", "10.123.0.0/24");
+    assert!(leaked_123.iter().any(|r| {
+        matches!(&r.next_hop, RibNextHop::NextVrf { vrf } if vrf == "VRF_A.inet.123")
+    }));
+
+    assert_leaked_and_filtered_traceroute(&dp);
+}

@@ -1,0 +1,354 @@
+{
+  "schema_version": 1,
+  "name": "boost2_bgp_ospf_v6_eigrp_mcdc",
+  "description": "High-leverage MC/DC scenario targeting uncovered branches in control_plane (Junos BGP from-protocol-local /32 synthesis, IOS BGP network route-map, auto-summary, no bgp network import-check), hier_config_ir/routing (boolean policy expressions tokenize/eval/short-circuit skip, expanded extcommunity-list RT/SoO matching), ospf_advanced (XR cost-fallback on bundle & physical interface, NSSA, totally-stub, area-range), ipv6_routing (OSPFv3 IPv4+IPv6 unicast AF with redistribute connected/static), and eigrp_rip (EIGRP inter-AS redistribution with route-map + metric, RIP v2 classful auto-summary).",
+  "provenance": {
+    "source": "native",
+    "license": "Apache-2.0"
+  },
+  "require_identical_neutral_emit": false,
+  "devices": [
+    {
+      "name": "r-junos-bgp1",
+      "platform": "JUNIPER_JUNOS",
+      "config": "set system host-name r-junos-bgp1\nset interfaces lo0 unit 0 family inet address 10.1.0.1/32\nset interfaces ge-0/0/0 unit 0 family inet address 10.1.12.1/30\nset interfaces ge-0/0/1 unit 0 family inet address 10.1.100.1/24\nset routing-options router-id 10.1.0.1\nset routing-options autonomous-system 65100\nset policy-options prefix-list PL_A 10.50.1.0/24\nset policy-options prefix-list PL_B 10.50.2.0/24\nset policy-options prefix-list PL_C 10.50.3.0/24\nset policy-options policy-statement SUB_A term t1 from prefix-list PL_A\nset policy-options policy-statement SUB_A term t1 then accept\nset policy-options policy-statement SUB_A term def then reject\nset policy-options policy-statement SUB_B term t1 from prefix-list PL_B\nset policy-options policy-statement SUB_B term t1 then accept\nset policy-options policy-statement SUB_B term def then reject\nset policy-options policy-statement SUB_C term t1 from prefix-list PL_C\nset policy-options policy-statement SUB_C term t1 then accept\nset policy-options policy-statement SUB_C term def then reject\nset policy-options policy-statement SUB_FALSE term def then reject\nset policy-options policy-statement BOOL_EXP term t1 from policy ( ( SUB_A || SUB_B ) && !SUB_C )\nset policy-options policy-statement BOOL_EXP term t1 then local-preference 250\nset policy-options policy-statement BOOL_EXP term t1 then accept\nset policy-options policy-statement BOOL_EXP term def then reject\nset policy-options policy-statement BOOL_EXP2 term t1 from policy ( ( SUB_FALSE && ( SUB_A || !SUB_B ) ) || SUB_C )\nset policy-options policy-statement BOOL_EXP2 term t1 then local-preference 260\nset policy-options policy-statement BOOL_EXP2 term t1 then accept\nset policy-options policy-statement BOOL_EXP2 term def then reject\nset policy-options policy-statement EXP_LOCAL term t1 from protocol local\nset policy-options policy-statement EXP_LOCAL term t1 then accept\nset policy-options policy-statement EXP_LOCAL term t2 from protocol direct\nset policy-options policy-statement EXP_LOCAL term t2 then accept\nset protocols bgp group EBGP_IOS type external\nset protocols bgp group EBGP_IOS peer-as 65200\nset protocols bgp group EBGP_IOS export EXP_LOCAL\nset protocols bgp group EBGP_IOS import BOOL_EXP\nset protocols bgp group EBGP_IOS neighbor 10.1.12.2\n"
+    },
+    {
+      "name": "r-ios-bgp2",
+      "platform": "CISCO_IOS",
+      "config": "hostname r-ios-bgp2\nip prefix-list PL_NET_172 seq 10 permit 172.16.10.0/24\nip extcommunity-list expanded ECL_RT permit RT:65200:100\nip extcommunity-list expanded ECL_SOO permit SoO:65200:200\nroute-map RM_NET_POL permit 10\n  match ip address prefix-list PL_NET_172\n  set local-preference 220\n  set metric 33\n  set community 65200:100\n  set tag 555\n  set origin igp\n  set weight 40000\nroute-map RM_EXTCOMM_CHECK permit 10\n  match extcommunity ECL_RT\n  set local-preference 230\nroute-map RM_EXTCOMM_CHECK permit 20\n  match extcommunity ECL_SOO\n  set local-preference 240\ninterface Loopback0\n  ip address 10.2.0.2 255.255.255.255\ninterface GigabitEthernet0/0\n  ip address 10.1.12.2 255.255.255.252\ninterface GigabitEthernet0/1\n  ip address 10.2.23.1 255.255.255.252\ninterface GigabitEthernet0/2\n  ip address 172.16.10.1 255.255.255.0\ninterface GigabitEthernet0/3\n  ip address 10.50.1.1 255.255.255.0\nrouter bgp 65200\n  bgp router-id 10.2.0.2\n  auto-summary\n  network 10.0.0.0\n  network 10.50.1.0 mask 255.255.255.0\n  network 172.16.10.0 mask 255.255.255.0 route-map RM_NET_POL\n  neighbor 10.1.12.1 remote-as 65100\n  neighbor 10.2.23.2 remote-as 65300\n"
+    },
+    {
+      "name": "r-ios-bgp3",
+      "platform": "CISCO_IOS",
+      "config": "hostname r-ios-bgp3\nip prefix-list PL_NOCHECK seq 10 permit 198.18.0.0/24\nroute-map RM_NET_NOCHECK permit 10\n  match ip address prefix-list PL_NOCHECK\n  set local-preference 190\n  set metric 44\n  set community 65300:10\ninterface Loopback0\n  ip address 10.3.0.3 255.255.255.255\ninterface GigabitEthernet0/0\n  ip address 10.2.23.2 255.255.255.252\nrouter bgp 65300\n  bgp router-id 10.3.0.3\n  no bgp network import-check\n  network 198.18.0.0 mask 255.255.255.0 route-map RM_NET_NOCHECK\n  neighbor 10.2.23.1 remote-as 65200\n"
+    },
+    {
+      "name": "r-xr-ospf1",
+      "platform": "CISCO_XR",
+      "config": "hostname r-xr-ospf1\ninterface Loopback0\n  ipv4 address 10.10.0.1 255.255.255.255\ninterface Bundle-Ether1\n  ipv4 address 10.10.12.1 255.255.255.252\ninterface GigabitEthernet0/0/0/0\n  bundle id 1 mode active\ninterface GigabitEthernet0/0/0/1\n  bundle id 1 mode active\n  shutdown\ninterface GigabitEthernet0/0/0/2\n  ipv4 address 10.10.13.1 255.255.255.252\n  bandwidth 100000\ninterface GigabitEthernet0/0/0/3\n  ipv4 address 10.10.14.1 255.255.255.252\nrouter ospf 1\n  router-id 10.10.0.1\n  area 0\n    interface Loopback0\n    interface Bundle-Ether1\n      cost 10\n      cost-fallback 500 threshold-bandwidth 2000\n    interface GigabitEthernet0/0/0/2\n      cost 20\n      cost-fallback 400 threshold-bandwidth 200\n  area 1\n    nssa default-information-originate\n    range 10.80.0.0/16\n    interface GigabitEthernet0/0/0/3\n"
+    },
+    {
+      "name": "r-xr-ospf2",
+      "platform": "CISCO_XR",
+      "config": "hostname r-xr-ospf2\ninterface Loopback0\n  ipv4 address 10.10.0.2 255.255.255.255\ninterface Bundle-Ether1\n  ipv4 address 10.10.12.2 255.255.255.252\ninterface GigabitEthernet0/0/0/0\n  bundle id 1 mode active\ninterface GigabitEthernet0/0/0/1\n  bundle id 1 mode active\ninterface GigabitEthernet0/0/0/2\n  ipv4 address 10.10.13.2 255.255.255.252\nrouter ospf 1\n  router-id 10.10.0.2\n  area 0\n    interface Loopback0\n    interface Bundle-Ether1\n      cost 10\n    interface GigabitEthernet0/0/0/2\n      cost 20\n"
+    },
+    {
+      "name": "r-ios-ospf-nssa",
+      "platform": "CISCO_IOS",
+      "config": "hostname r-ios-ospf-nssa\ninterface Loopback0\n  ip address 10.80.1.1 255.255.255.255\ninterface GigabitEthernet0/0\n  ip address 10.10.14.2 255.255.255.252\nip route 10.88.0.0 255.255.255.0 Null0\nrouter ospf 1\n  router-id 10.80.1.1\n  area 1 nssa\n  redistribute static subnets\n  network 10.10.14.0 0.0.0.3 area 1\n  network 10.80.1.1 0.0.0.0 area 1\n"
+    },
+    {
+      "name": "r-junos-v3a",
+      "platform": "JUNIPER_JUNOS",
+      "config": "set system host-name r-junos-v3a\nset routing-options router-id 10.20.0.1\nset interfaces lo0 unit 0 family inet address 10.20.0.1/32\nset interfaces lo0 unit 0 family inet6 address 2001:db8:20::1/128\nset interfaces ge-0/0/0 unit 0 family inet address 10.20.12.1/30\nset interfaces ge-0/0/0 unit 0 family inet6 address 2001:db8:20:12::1/64\nset interfaces ge-0/0/1 unit 0 family inet address 10.20.100.1/24\nset interfaces ge-0/0/1 unit 0 family inet6 address 2001:db8:20:100::1/64\nset routing-options static route 10.20.200.0/24 discard\nset routing-options rib inet6.0 static route 2001:db8:20:200::/64 discard\nset protocols ospf3 realm ipv4-unicast area 0.0.0.0 interface ge-0/0/0.0\nset protocols ospf3 realm ipv4-unicast area 0.0.0.0 interface lo0.0 passive\nset protocols ospf3 realm ipv4-unicast area 0.0.0.0 interface ge-0/0/1.0 passive\nset protocols ospf3 area 0.0.0.0 interface ge-0/0/0.0\nset protocols ospf3 area 0.0.0.0 interface lo0.0 passive\nset protocols ospf3 area 0.0.0.0 interface ge-0/0/1.0 passive\n"
+    },
+    {
+      "name": "r-junos-v3b",
+      "platform": "JUNIPER_JUNOS",
+      "config": "set system host-name r-junos-v3b\nset routing-options router-id 10.20.0.2\nset interfaces lo0 unit 0 family inet address 10.20.0.2/32\nset interfaces lo0 unit 0 family inet6 address 2001:db8:20::2/128\nset interfaces ge-0/0/0 unit 0 family inet address 10.20.12.2/30\nset interfaces ge-0/0/0 unit 0 family inet6 address 2001:db8:20:12::2/64\nset protocols ospf3 realm ipv4-unicast area 0.0.0.0 interface ge-0/0/0.0\nset protocols ospf3 realm ipv4-unicast area 0.0.0.0 interface lo0.0 passive\nset protocols ospf3 area 0.0.0.0 interface ge-0/0/0.0\nset protocols ospf3 area 0.0.0.0 interface lo0.0 passive\n"
+    },
+    {
+      "name": "r-ios-eigrp1",
+      "platform": "CISCO_IOS",
+      "config": "hostname r-ios-eigrp1\ninterface Loopback0\n  ip address 10.30.1.1 255.255.255.0\ninterface GigabitEthernet0/0\n  ip address 10.30.12.1 255.255.255.252\n  bandwidth 100000\nrouter eigrp 10\n  no auto-summary\n  network 10.30.0.0 0.0.255.255\n"
+    },
+    {
+      "name": "r-ios-eigrp-asbr",
+      "platform": "CISCO_IOS",
+      "config": "hostname r-ios-eigrp-asbr\nip prefix-list PL_EIGRP_10 seq 10 permit 10.30.0.0/16 le 32\nroute-map RM_EIGRP_10_TO_20 permit 10\n  match ip address prefix-list PL_EIGRP_10\n  set metric 15000\ninterface Loopback0\n  ip address 10.30.0.2 255.255.255.255\ninterface GigabitEthernet0/0\n  ip address 10.30.12.2 255.255.255.252\n  bandwidth 100000\ninterface GigabitEthernet0/1\n  ip address 10.31.23.1 255.255.255.252\n  bandwidth 50000\nrouter eigrp 10\n  no auto-summary\n  network 10.30.0.0 0.0.255.255\nrouter eigrp 20\n  no auto-summary\n  network 10.31.0.0 0.0.255.255\n  redistribute eigrp 10 metric 10000 100 255 1 1500 route-map RM_EIGRP_10_TO_20\n"
+    },
+    {
+      "name": "r-ios-eigrp2",
+      "platform": "CISCO_IOS",
+      "config": "hostname r-ios-eigrp2\ninterface Loopback0\n  ip address 10.31.3.1 255.255.255.0\ninterface GigabitEthernet0/0\n  ip address 10.31.23.2 255.255.255.252\n  bandwidth 50000\nrouter eigrp 20\n  no auto-summary\n  network 10.31.0.0 0.0.255.255\n"
+    },
+    {
+      "name": "r-ios-rip1",
+      "platform": "CISCO_IOS",
+      "config": "hostname r-ios-rip1\ninterface Loopback0\n  ip address 10.41.1.1 255.255.255.0\ninterface Loopback1\n  ip address 172.18.1.1 255.255.255.0\ninterface Loopback2\n  ip address 192.168.41.1 255.255.255.240\ninterface GigabitEthernet0/0\n  ip address 192.168.99.1 255.255.255.252\nrouter rip\n  version 2\n  auto-summary\n  network 10.0.0.0\n  network 172.18.0.0\n  network 192.168.41.0\n  network 192.168.99.0\n"
+    },
+    {
+      "name": "r-ios-rip2",
+      "platform": "CISCO_IOS",
+      "config": "hostname r-ios-rip2\ninterface GigabitEthernet0/0\n  ip address 192.168.99.2 255.255.255.252\nrouter rip\n  version 2\n  auto-summary\n  network 192.168.99.0\n"
+    }
+  ],
+  "layer1_edges": [
+    {
+      "node1": "r-junos-bgp1",
+      "iface1": "ge-0/0/0",
+      "node2": "r-ios-bgp2",
+      "iface2": "GigabitEthernet0/0"
+    },
+    {
+      "node1": "r-ios-bgp2",
+      "iface1": "GigabitEthernet0/1",
+      "node2": "r-ios-bgp3",
+      "iface2": "GigabitEthernet0/0"
+    },
+    {
+      "node1": "r-xr-ospf1",
+      "iface1": "GigabitEthernet0/0/0/0",
+      "node2": "r-xr-ospf2",
+      "iface2": "GigabitEthernet0/0/0/0"
+    },
+    {
+      "node1": "r-xr-ospf1",
+      "iface1": "GigabitEthernet0/0/0/1",
+      "node2": "r-xr-ospf2",
+      "iface2": "GigabitEthernet0/0/0/1"
+    },
+    {
+      "node1": "r-xr-ospf1",
+      "iface1": "GigabitEthernet0/0/0/2",
+      "node2": "r-xr-ospf2",
+      "iface2": "GigabitEthernet0/0/0/2"
+    },
+    {
+      "node1": "r-xr-ospf1",
+      "iface1": "GigabitEthernet0/0/0/3",
+      "node2": "r-ios-ospf-nssa",
+      "iface2": "GigabitEthernet0/0"
+    },
+    {
+      "node1": "r-junos-v3a",
+      "iface1": "ge-0/0/0",
+      "node2": "r-junos-v3b",
+      "iface2": "ge-0/0/0"
+    },
+    {
+      "node1": "r-ios-eigrp1",
+      "iface1": "GigabitEthernet0/0",
+      "node2": "r-ios-eigrp-asbr",
+      "iface2": "GigabitEthernet0/0"
+    },
+    {
+      "node1": "r-ios-eigrp-asbr",
+      "iface1": "GigabitEthernet0/1",
+      "node2": "r-ios-eigrp2",
+      "iface2": "GigabitEthernet0/0"
+    },
+    {
+      "node1": "r-ios-rip1",
+      "iface1": "GigabitEthernet0/0",
+      "node2": "r-ios-rip2",
+      "iface2": "GigabitEthernet0/0"
+    }
+  ],
+  "checks": [
+    {
+      "question": "bgp_rib",
+      "params": {
+        "nodes": ["r-ios-bgp2"]
+      },
+      "expect": {
+        "min_rows": 2
+      }
+    },
+    {
+      "question": "bgp_rib",
+      "params": {
+        "nodes": ["r-ios-bgp3"]
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "question": "test_route_policies",
+      "params": {
+        "nodes": ["r-junos-bgp1"],
+        "policies": ["BOOL_EXP"],
+        "prefix": "10.50.1.0/24"
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "question": "test_route_policies",
+      "params": {
+        "nodes": ["r-junos-bgp1"],
+        "policies": ["BOOL_EXP"],
+        "prefix": "10.50.2.0/24"
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "question": "test_route_policies",
+      "params": {
+        "nodes": ["r-junos-bgp1"],
+        "policies": ["BOOL_EXP"],
+        "prefix": "10.50.3.0/24"
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "question": "test_route_policies",
+      "params": {
+        "nodes": ["r-junos-bgp1"],
+        "policies": ["BOOL_EXP2"],
+        "prefix": "10.50.3.0/24"
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "question": "test_route_policies",
+      "params": {
+        "nodes": ["r-ios-bgp2"],
+        "policies": ["RM_EXTCOMM_CHECK"],
+        "prefix": "10.50.1.0/24",
+        "communities": ["rt:65200:100"]
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "question": "test_route_policies",
+      "params": {
+        "nodes": ["r-ios-bgp2"],
+        "policies": ["RM_EXTCOMM_CHECK"],
+        "prefix": "10.50.1.0/24",
+        "communities": ["soo:65200:200"]
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "question": "routes",
+      "params": {
+        "nodes": ["r-xr-ospf1", "r-xr-ospf2", "r-ios-ospf-nssa"]
+      },
+      "expect": {
+        "min_rows": 3
+      }
+    },
+    {
+      "question": "routes",
+      "params": {
+        "nodes": ["r-junos-v3b"]
+      },
+      "expect": {
+        "min_rows": 4
+      }
+    },
+    {
+      "question": "routes",
+      "params": {
+        "nodes": ["r-ios-eigrp2"]
+      },
+      "expect": {
+        "min_rows": 2
+      }
+    },
+    {
+      "question": "eigrp_edges",
+      "params": {},
+      "expect": {
+        "min_rows": 2
+      }
+    },
+    {
+      "question": "routes",
+      "params": {
+        "nodes": ["r-ios-rip2"]
+      },
+      "expect": {
+        "min_rows": 2
+      }
+    },
+    {
+      "question": "ospf_edges",
+      "params": {},
+      "expect": {
+        "min_rows": 2
+      }
+    },
+    {
+      "question": "bgp_edges",
+      "params": {},
+      "expect": {
+        "min_rows": 2
+      }
+    },
+    {
+      "question": "traceroute",
+      "params": {
+        "start_node": "r-junos-v3b",
+        "src_ip": "10.20.0.2",
+        "dst_ip": "10.20.100.1",
+        "ip_protocol": "icmp"
+      },
+      "expect": {
+        "disposition": "accepted"
+      }
+    },
+    {
+      "question": "traceroute",
+      "params": {
+        "start_node": "r-junos-v3b",
+        "src_ip": "2001:db8:20::2",
+        "dst_ip": "2001:db8:20:100::1",
+        "ip_protocol": "icmpv6"
+      },
+      "expect": {
+        "disposition": "accepted"
+      }
+    },
+    {
+      "question": "traceroute",
+      "params": {
+        "start_node": "r-ios-eigrp2",
+        "src_ip": "10.31.3.1",
+        "dst_ip": "10.30.1.1",
+        "ip_protocol": "icmp"
+      },
+      "expect": {
+        "disposition": "accepted"
+      }
+    },
+    {
+      "question": "traceroute",
+      "params": {
+        "start_node": "r-ios-rip2",
+        "src_ip": "192.168.99.2",
+        "dst_ip": "10.41.1.1",
+        "ip_protocol": "icmp"
+      },
+      "expect": {
+        "disposition": "accepted"
+      }
+    }
+  ],
+  "perturbations": [
+    {
+      "id": "xr-ospf-unshut-bundle-member",
+      "condition": "Unshut second Bundle-Ether1 member on r-xr-ospf1 to deactivate OSPF cost-fallback",
+      "replace_cli": {
+        "device": "r-xr-ospf1",
+        "target": "interface GigabitEthernet0/0/0/1\n  bundle id 1 mode active\n  shutdown",
+        "replacement": "interface GigabitEthernet0/0/0/1\n  bundle id 1 mode active"
+      },
+      "checks": [
+        {
+          "question": "routes",
+          "params": {
+            "nodes": ["r-xr-ospf1"]
+          },
+          "expect": {
+            "min_rows": 2
+          }
+        }
+      ]
+    }
+  ]
+}

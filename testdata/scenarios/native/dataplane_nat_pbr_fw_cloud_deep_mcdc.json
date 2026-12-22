@@ -1,0 +1,1319 @@
+{
+  "schema_version": 1,
+  "name": "dataplane_nat_pbr_fw_cloud_deep_mcdc",
+  "description": "Multi-layer NAT44/NAT66/Twice-NAT/PBR (v4+v6)/Large-ACL/SIMD-10-rule-Zone-Firewall/L7-Webfilter + Deep AWS/Azure/GCP hybrid topology exercising symbolic NAT/NAT66 pullback, IPv6 object-group expansion, large ACL fast path, 8-wide SIMD zone rule batching, service-object BDD encoding, AWS PrivateLink TargetVpcId + TGW blackhole + DXGW + Client VPN, Azure same-VNet FW PBR + Gateway Transit + port ranges, GCP VPN peerNetwork + all custom route next-hop types + protocol/port-range firewalls, and 3 differential MC/DC perturbations.",
+  "provenance": {
+    "source": "native",
+    "license": "Apache-2.0"
+  },
+  "require_identical_neutral_emit": false,
+  "devices": [
+    {
+      "name": "nat-pbr-gw",
+      "platform": "CISCO_IOS",
+      "config": "hostname nat-pbr-gw\nipv6 unicast-routing\nvrf definition ALT_VRF\n  rd 65001:500\nobject-group network OG_V4_LAN\n  172.16.1.0 255.255.255.0\nobject-group network OG_V6_LAN\n  2001:db8:1::/48\nobject-group service OG_V6_SVC\n  tcp eq 443\n  udp eq 53\nip access-list extended ACL_LARGE_V4\n  10 permit tcp 172.16.1.0 0.0.0.255 any eq 8101\n  20 permit tcp 172.16.1.0 0.0.0.255 any eq 8102\n  30 permit tcp 172.16.1.0 0.0.0.255 any eq 8103\n  40 permit tcp 172.16.1.0 0.0.0.255 any eq 8104\n  50 permit tcp 172.16.1.0 0.0.0.255 any eq 8105\n  60 permit tcp 172.16.1.0 0.0.0.255 any eq 8106\n  70 permit tcp 172.16.1.0 0.0.0.255 any eq 8107\n  80 permit tcp 172.16.1.0 0.0.0.255 any eq 8108\n  90 permit tcp 172.16.1.0 0.0.0.255 any eq 8109\n  100 permit tcp 172.16.1.0 0.0.0.255 any eq 8110\n  110 permit tcp 172.16.1.0 0.0.0.255 any eq 8111\n  120 permit tcp 172.16.1.0 0.0.0.255 any eq 8112\n  130 permit tcp 172.16.1.0 0.0.0.255 any eq 8113\n  140 permit tcp 172.16.1.0 0.0.0.255 any eq 8114\n  150 permit tcp 172.16.1.0 0.0.0.255 any eq 8115\n  160 permit tcp 172.16.1.0 0.0.0.255 any eq 8116\n  170 permit tcp 172.16.1.0 0.0.0.255 any eq 8117\n  180 permit tcp object-group OG_V4_LAN any eq 443\n  190 permit tcp object-group OG_V4_LAN any eq 80\n  200 permit tcp object-group OG_V4_LAN any eq 8080\n  210 permit udp object-group OG_V4_LAN any eq 53\n  220 permit icmp any any\n  230 deny tcp any any eq 23\n  240 permit ip any any\nip access-list extended ACL_NAT_POOL\n  10 permit ip 172.16.1.128 0.0.0.127 any\nip access-list extended ACL_NAT_IFACE\n  10 permit ip 172.16.1.64 0.0.0.63 any\nip access-list extended ACL_PBR_NH\n  10 permit tcp 172.16.1.0 0.0.0.255 any eq 8080\nip access-list extended ACL_PBR_VRF\n  10 permit tcp 172.16.1.0 0.0.0.255 any eq 8081\nip access-list extended ACL_PBR_DROP\n  10 permit tcp 172.16.1.0 0.0.0.255 any eq 6666\nipv6 access-list ACL_V6_IN\n  permit object-group OG_V6_SVC 2001:db8:1::/48 any\n  permit tcp 2001:db8:1::/48 any eq 443\n  permit udp 2001:db8:1::/48 any eq 53\n  permit icmp any any\n  deny ipv6 any any\nipv6 access-list ACL_V6_NAT\n  permit ipv6 2001:db8:1::/48 any\nipv6 access-list ACL_PBR_V6\n  permit tcp 2001:db8:1::/48 any eq 8443\nroute-map PBR_V4 permit 10\n  match ip address ACL_PBR_NH\n  set ip next-hop 10.50.0.2\nroute-map PBR_V4 permit 20\n  match ip address ACL_PBR_VRF\n  set vrf ALT_VRF\nroute-map PBR_V4 permit 30\n  match ip address ACL_PBR_DROP\n  set interface Null0\nroute-map PBR_V6 permit 10\n  match ipv6 address ACL_PBR_V6\n  set ipv6 next-hop 2001:db8:50::2\ninterface GigabitEthernet0/0\n  ip address 172.16.1.1 255.255.255.0\n  ipv6 address 2001:db8:1::1/64\n  ip access-group ACL_LARGE_V4 in\n  ipv6 traffic-filter ACL_V6_IN in\n  ip policy route-map PBR_V4\n  ipv6 policy route-map PBR_V6\ninterface GigabitEthernet0/1\n  ip address 10.50.0.1 255.255.255.252\n  ipv6 address 2001:db8:50::1/64\ninterface GigabitEthernet0/2\n  ip address 172.16.99.1 255.255.255.0\ninterface GigabitEthernet0/3\n  vrf forwarding ALT_VRF\n  ip address 172.30.1.1 255.255.255.0\ninterface GigabitEthernet0/4\n  ipv6 address 2001:db8:200::1/64\nip nat pool NAT_POOL_V4 198.51.100.10 198.51.100.20 netmask 255.255.255.0\nip nat inside source static 172.16.1.10 198.51.100.10\nip nat inside source static tcp 172.16.1.20 8443 198.51.100.20 443\nip nat inside source list ACL_NAT_POOL pool NAT_POOL_V4 overload\nip nat inside source list ACL_NAT_IFACE interface GigabitEthernet0/1 overload\nip nat inside source list ACL_V6_NAT interface GigabitEthernet0/4 overload\nip nat outside source static 203.0.113.10 203.0.113.200\nip route 172.16.99.0 255.255.255.0 GigabitEthernet0/2\nip route 0.0.0.0 0.0.0.0 10.50.0.2\nipv6 route ::/0 2001:db8:50::2\n"
+    },
+    {
+      "name": "fw-forti",
+      "platform": "FORTINET_FORTIOS",
+      "config": "config system global\n    set hostname \"fw-forti\"\nend\nconfig system interface\n    edit \"port1\"\n        set ip 10.50.0.2 255.255.255.252\n        set status up\n        config ipv6\n            set ip6-address 2001:db8:50::2/64\n        end\n    next\n    edit \"port2\"\n        set ip 10.50.1.1 255.255.255.252\n        set status up\n        config ipv6\n            set ip6-address 2001:db8:51::1/64\n        end\n    next\nend\nconfig system zone\n    edit \"TRUST\"\n        set interface \"port1\"\n    next\n    edit \"UNTRUST\"\n        set interface \"port2\"\n    next\nend\nconfig firewall address\n    edit \"all-v4\"\n        set subnet 0.0.0.0 0.0.0.0\n    next\n    edit \"corp-v4\"\n        set subnet 172.16.1.0 255.255.255.0\n    next\n    edit \"nat-v4\"\n        set subnet 198.51.100.0 255.255.255.0\n    next\n    edit \"simd-net-1\"\n        set subnet 10.91.1.0 255.255.255.0\n    next\n    edit \"simd-net-2\"\n        set subnet 10.91.2.0 255.255.255.0\n    next\n    edit \"simd-net-3\"\n        set subnet 10.91.3.0 255.255.255.0\n    next\n    edit \"simd-net-4\"\n        set subnet 10.91.4.0 255.255.255.0\n    next\n    edit \"simd-net-5\"\n        set subnet 10.91.5.0 255.255.255.0\n    next\n    edit \"simd-net-6\"\n        set subnet 10.91.6.0 255.255.255.0\n    next\n    edit \"simd-net-7\"\n        set subnet 10.91.7.0 255.255.255.0\n    next\n    edit \"simd-net-8\"\n        set subnet 10.91.8.0 255.255.255.0\n    next\n    edit \"simd-net-9\"\n        set subnet 10.91.9.0 255.255.255.0\n    next\nend\nconfig firewall address6\n    edit \"all-v6\"\n        set ip6 2001:db8::/32\n    next\nend\nconfig firewall service group\n    edit \"GRP-CORP-APPS\"\n        set member \"HTTPS\" \"HTTP\" \"DNS\" \"ALL_ICMP\"\n    next\nend\nconfig webfilter urlfilter\n    edit 1\n        set name \"CORP-URLFILTER\"\n        config entries\n            edit 1\n                set url \"*.blocked.example.com\"\n                set type wildcard\n                set action block\n            next\n            edit 2\n                set url \"api.example.com/v1\"\n                set type simple\n                set action allow\n            next\n        end\n    next\nend\nconfig webfilter profile\n    edit \"CORP-WF\"\n        config web\n            set urlfilter-table 1\n        end\n    next\nend\nconfig firewall policy\n    edit 1\n        set name \"simd-allow-1\"\n        set srcintf \"TRUST\"\n        set dstintf \"UNTRUST\"\n        set srcaddr \"simd-net-1\"\n        set dstaddr \"all-v4\"\n        set service \"SSH\"\n        set action accept\n    next\n    edit 2\n        set name \"simd-allow-2\"\n        set srcintf \"TRUST\"\n        set dstintf \"UNTRUST\"\n        set srcaddr \"simd-net-2\"\n        set dstaddr \"all-v4\"\n        set service \"HTTP\"\n        set action accept\n    next\n    edit 3\n        set name \"simd-allow-3\"\n        set srcintf \"TRUST\"\n        set dstintf \"UNTRUST\"\n        set srcaddr \"simd-net-3\"\n        set dstaddr \"all-v4\"\n        set service \"DNS\"\n        set action accept\n    next\n    edit 4\n        set name \"simd-allow-4\"\n        set srcintf \"TRUST\"\n        set dstintf \"UNTRUST\"\n        set srcaddr \"simd-net-4\"\n        set dstaddr \"all-v4\"\n        set service \"SMTP\"\n        set action accept\n    next\n    edit 5\n        set name \"simd-allow-5\"\n        set srcintf \"TRUST\"\n        set dstintf \"UNTRUST\"\n        set srcaddr \"simd-net-5\"\n        set dstaddr \"all-v4\"\n        set service \"NTP\"\n        set action accept\n    next\n    edit 6\n        set name \"simd-allow-6\"\n        set srcintf \"TRUST\"\n        set dstintf \"UNTRUST\"\n        set srcaddr \"simd-net-6\"\n        set dstaddr \"all-v4\"\n        set service \"FTP\"\n        set action accept\n    next\n    edit 7\n        set name \"simd-allow-7\"\n        set srcintf \"TRUST\"\n        set dstintf \"UNTRUST\"\n        set srcaddr \"simd-net-7\"\n        set dstaddr \"all-v4\"\n        set service \"SNMP\"\n        set action accept\n    next\n    edit 8\n        set name \"simd-allow-8\"\n        set srcintf \"TRUST\"\n        set dstintf \"UNTRUST\"\n        set srcaddr \"simd-net-8\"\n        set dstaddr \"all-v4\"\n        set service \"TELNET\"\n        set action accept\n    next\n    edit 9\n        set name \"simd-allow-9\"\n        set srcintf \"TRUST\"\n        set dstintf \"UNTRUST\"\n        set srcaddr \"simd-net-9\"\n        set dstaddr \"all-v4\"\n        set service \"HTTPS\"\n        set action accept\n    next\n    edit 10\n        set name \"allow-corp-webfilter\"\n        set srcintf \"TRUST\"\n        set dstintf \"UNTRUST\"\n        set srcaddr \"all-v4\"\n        set dstaddr \"all-v4\"\n        set service \"GRP-CORP-APPS\"\n        set action accept\n        set webfilter-profile \"CORP-WF\"\n    next\n    edit 11\n        set name \"shadowed-https\"\n        set srcintf \"TRUST\"\n        set dstintf \"UNTRUST\"\n        set srcaddr \"corp-v4\"\n        set dstaddr \"all-v4\"\n        set service \"HTTPS\"\n        set action accept\n    next\n    edit 12\n        set name \"allow-v6-all\"\n        set srcintf \"TRUST\"\n        set dstintf \"UNTRUST\"\n        set srcaddr \"all-v6\"\n        set dstaddr \"all-v6\"\n        set service \"HTTPS\"\n        set action accept\n    next\n    edit 13\n        set name \"allow-return-untrust-trust\"\n        set srcintf \"UNTRUST\"\n        set dstintf \"TRUST\"\n        set srcaddr \"all-v4\"\n        set dstaddr \"all-v4\"\n        set service \"HTTPS\"\n        set action accept\n    next\nend\nconfig router static\n    edit 1\n        set dst 0.0.0.0 0.0.0.0\n        set gateway 10.50.1.2\n        set device \"port2\"\n    next\n    edit 2\n        set dst 172.16.1.0 255.255.255.0\n        set gateway 10.50.0.1\n        set device \"port1\"\n    next\n    edit 3\n        set dst 198.51.100.0 255.255.255.0\n        set gateway 10.50.0.1\n        set device \"port1\"\n    next\nend\nconfig router static6\n    edit 1\n        set dst ::/0\n        set gateway 2001:db8:51::2\n        set device \"port2\"\n    next\n    edit 2\n        set dst 2001:db8:1::/48\n        set gateway 2001:db8:50::1\n        set device \"port1\"\n    next\nend\n"
+    },
+    {
+      "name": "wan-edge",
+      "platform": "CISCO_IOS",
+      "config": "hostname wan-edge\nipv6 unicast-routing\ninterface GigabitEthernet0/0\n  ip address 10.50.1.2 255.255.255.252\n  ipv6 address 2001:db8:51::2/64\ninterface GigabitEthernet0/1\n  ip address 169.254.10.2 255.255.255.252\ninterface GigabitEthernet0/2\n  ip address 169.254.20.2 255.255.255.252\ninterface GigabitEthernet0/3\n  ip address 169.254.30.2 255.255.255.252\ninterface GigabitEthernet0/4\n  ip address 203.0.113.1 255.255.255.0\n  ipv6 address 2001:db8:300::1/64\nip route 172.16.1.0 255.255.255.0 10.50.1.1\nip route 198.51.100.0 255.255.255.0 10.50.1.1\nipv6 route 2001:db8:1::/48 2001:db8:51::1\nipv6 route 2001:db8:200::/48 2001:db8:51::1\nrouter bgp 65001\n  bgp router-id 10.50.1.2\n  neighbor 169.254.10.1 remote-as 64512\n  neighbor 169.254.20.1 remote-as 65515\n  neighbor 169.254.30.1 remote-as 64513\n  network 172.16.1.0 mask 255.255.255.0\n  network 198.51.100.0 mask 255.255.255.0\n  network 203.0.113.0 mask 255.255.255.0\n"
+    }
+  ],
+  "hosts": [
+    {
+      "name": "lan-client",
+      "interface": "eth0",
+      "ipv4_addresses": [
+        "172.16.1.10/24"
+      ],
+      "ipv6_addresses": [
+        "2001:db8:1::10/64"
+      ],
+      "gateway_ipv4": "172.16.1.1",
+      "gateway_ipv6": "2001:db8:1::1"
+    },
+    {
+      "name": "wan-server",
+      "interface": "eth0",
+      "ipv4_addresses": [
+        "203.0.113.10/24"
+      ],
+      "ipv6_addresses": [
+        "2001:db8:300::10/64"
+      ],
+      "gateway_ipv4": "203.0.113.1",
+      "gateway_ipv6": "2001:db8:300::1"
+    },
+    {
+      "name": "vpn-user",
+      "interface": "eth0",
+      "ipv4_addresses": [
+        "172.31.0.10/22"
+      ],
+      "gateway_ipv4": "172.31.0.1"
+    }
+  ],
+  "layer1_edges": [
+    {
+      "node1": "lan-client",
+      "iface1": "eth0",
+      "node2": "nat-pbr-gw",
+      "iface2": "GigabitEthernet0/0"
+    },
+    {
+      "node1": "nat-pbr-gw",
+      "iface1": "GigabitEthernet0/1",
+      "node2": "fw-forti",
+      "iface2": "port1"
+    },
+    {
+      "node1": "fw-forti",
+      "iface1": "port2",
+      "node2": "wan-edge",
+      "iface2": "GigabitEthernet0/0"
+    },
+    {
+      "node1": "wan-edge",
+      "iface1": "GigabitEthernet0/4",
+      "node2": "wan-server",
+      "iface2": "eth0"
+    },
+    {
+      "node1": "vpn-user",
+      "iface1": "eth0",
+      "node2": "cvpn-eng",
+      "iface2": "client-pool"
+    }
+  ],
+  "cloud": {
+    "aws_json": {
+      "Vpcs": [
+        {
+          "VpcId": "vpc-prod",
+          "CidrBlock": "10.10.0.0/16"
+        },
+        {
+          "VpcId": "vpc-provider",
+          "CidrBlock": "10.11.0.0/16"
+        },
+        {
+          "VpcId": "vpc-isolated",
+          "CidrBlock": "10.12.0.0/16"
+        },
+        {
+          "VpcId": "vpc-peered",
+          "CidrBlock": "10.13.0.0/16"
+        }
+      ],
+      "Subnets": [
+        {
+          "SubnetId": "sub-app",
+          "VpcId": "vpc-prod",
+          "CidrBlock": "10.10.1.0/24"
+        },
+        {
+          "SubnetId": "sub-fw",
+          "VpcId": "vpc-prod",
+          "CidrBlock": "10.10.2.0/24"
+        },
+        {
+          "SubnetId": "sub-db",
+          "VpcId": "vpc-prod",
+          "CidrBlock": "10.10.3.0/24"
+        },
+        {
+          "SubnetId": "sub-provider",
+          "VpcId": "vpc-provider",
+          "CidrBlock": "10.11.1.0/24"
+        },
+        {
+          "SubnetId": "sub-isolated",
+          "VpcId": "vpc-isolated",
+          "CidrBlock": "10.12.1.0/24"
+        },
+        {
+          "SubnetId": "sub-peered",
+          "VpcId": "vpc-peered",
+          "CidrBlock": "10.13.1.0/24"
+        }
+      ],
+      "InternetGateways": [
+        {
+          "InternetGatewayId": "igw-prod",
+          "VpcIds": [
+            "vpc-prod"
+          ]
+        }
+      ],
+      "TransitGateways": [
+        {
+          "TransitGatewayId": "tgw-core",
+          "AttachedVpcIds": [
+            "vpc-prod",
+            "vpc-provider",
+            "vpc-isolated"
+          ]
+        }
+      ],
+      "TransitGatewayRouteTables": [
+        {
+          "TransitGatewayRouteTableId": "tgw-rtb-prod",
+          "TransitGatewayId": "tgw-core",
+          "AssociatedVpcIds": [
+            "vpc-prod"
+          ],
+          "Routes": [
+            {
+              "DestinationCidrBlock": "10.11.0.0/16",
+              "TargetVpcId": "vpc-provider"
+            },
+            {
+              "DestinationCidrBlock": "10.12.0.0/16",
+              "Blackhole": true
+            }
+          ]
+        },
+        {
+          "TransitGatewayRouteTableId": "tgw-rtb-provider",
+          "TransitGatewayId": "tgw-core",
+          "AssociatedVpcIds": [
+            "vpc-provider"
+          ],
+          "Routes": [
+            {
+              "DestinationCidrBlock": "10.10.0.0/16",
+              "TargetVpcId": "vpc-prod"
+            }
+          ]
+        }
+      ],
+      "VpcPeerings": [
+        {
+          "VpcPeeringConnectionId": "pcx-prov-peered",
+          "RequesterVpcId": "vpc-provider",
+          "AccepterVpcId": "vpc-peered"
+        }
+      ],
+      "VpcEndpoints": [
+        {
+          "VpcEndpointId": "vpce-privatelink",
+          "VpcId": "vpc-prod",
+          "SubnetIds": [],
+          "ServiceName": "com.amazonaws.vpce.us-east-1.vpce-svc-1234",
+          "EndpointType": "Interface",
+          "PrivateIp": "10.10.1.50",
+          "TargetVpcId": "vpc-provider",
+          "TargetServiceCidrs": [
+            "10.11.50.0/24"
+          ]
+        }
+      ],
+      "DirectConnectGateways": [
+        {
+          "DirectConnectGatewayId": "dxgw-core",
+          "AmazonSideAsn": 64512,
+          "TransitGatewayAssociations": [
+            {
+              "TransitGatewayId": "tgw-core",
+              "AllowedPrefixes": [
+                "10.10.0.0/16",
+                "10.11.0.0/16"
+              ]
+            }
+          ],
+          "VirtualInterfaces": [
+            {
+              "VirtualInterfaceId": "dxvif-1",
+              "LocalIp": "169.254.10.1",
+              "PeerIp": "169.254.10.2",
+              "PeerAsn": 65001,
+              "RemoteDevice": "wan-edge",
+              "RemoteInterface": "GigabitEthernet0/1"
+            }
+          ]
+        }
+      ],
+      "ClientVpnEndpoints": [
+        {
+          "ClientVpnEndpointId": "cvpn-eng",
+          "VpcId": "vpc-prod",
+          "ClientCidrBlock": "172.31.0.0/22",
+          "AssociatedSubnetIds": [
+            "sub-app"
+          ],
+          "AuthorizationRules": [
+            {
+              "TargetNetworkCidr": "10.10.1.0/24",
+              "AuthorizeAllGroups": true
+            },
+            {
+              "TargetNetworkCidr": "10.10.3.0/24",
+              "AuthorizeAllGroups": false
+            }
+          ],
+          "Routes": [
+            {
+              "DestinationCidrBlock": "10.10.0.0/16",
+              "TargetSubnetId": "sub-app"
+            }
+          ],
+          "SplitTunnel": true
+        }
+      ],
+      "RouteTables": [
+        {
+          "RouteTableId": "rtb-prod",
+          "VpcId": "vpc-prod",
+          "Associations": [
+            {
+              "SubnetId": "sub-app"
+            },
+            {
+              "SubnetId": "sub-db"
+            }
+          ],
+          "Routes": [
+            {
+              "DestinationCidrBlock": "10.10.0.0/16",
+              "GatewayId": "local"
+            },
+            {
+              "DestinationCidrBlock": "10.11.0.0/16",
+              "TransitGatewayId": "tgw-core"
+            },
+            {
+              "DestinationCidrBlock": "10.12.0.0/16",
+              "TransitGatewayId": "tgw-core"
+            },
+            {
+              "DestinationCidrBlock": "10.13.0.0/16",
+              "TransitGatewayId": "tgw-core"
+            },
+            {
+              "DestinationCidrBlock": "172.16.1.0/24",
+              "TransitGatewayId": "tgw-core"
+            },
+            {
+              "DestinationCidrBlock": "0.0.0.0/0",
+              "GatewayId": "igw-prod"
+            }
+          ]
+        },
+        {
+          "RouteTableId": "rtb-provider",
+          "VpcId": "vpc-provider",
+          "Associations": [
+            {
+              "SubnetId": "sub-provider"
+            }
+          ],
+          "Routes": [
+            {
+              "DestinationCidrBlock": "10.11.0.0/16",
+              "GatewayId": "local"
+            },
+            {
+              "DestinationCidrBlock": "10.10.0.0/16",
+              "TransitGatewayId": "tgw-core"
+            },
+            {
+              "DestinationCidrBlock": "10.13.0.0/16",
+              "VpcPeeringConnectionId": "pcx-prov-peered"
+            }
+          ]
+        }
+      ],
+      "Instances": [
+        {
+          "InstanceId": "i-aws-app",
+          "SubnetId": "sub-app",
+          "PrivateIp": "10.10.1.10"
+        },
+        {
+          "InstanceId": "i-aws-prov",
+          "SubnetId": "sub-provider",
+          "PrivateIp": "10.11.1.10"
+        },
+        {
+          "InstanceId": "i-aws-iso",
+          "SubnetId": "sub-isolated",
+          "PrivateIp": "10.12.1.10"
+        },
+        {
+          "InstanceId": "i-aws-peered",
+          "SubnetId": "sub-peered",
+          "PrivateIp": "10.13.1.10"
+        }
+      ]
+    },
+    "azure_json": {
+      "vnets": [
+        {
+          "name": "vnet-hub",
+          "addressPrefixes": [
+            "10.20.0.0/16"
+          ],
+          "subnets": [
+            {
+              "name": "AzureFirewallSubnet",
+              "addressPrefix": "10.20.1.0/24"
+            },
+            {
+              "name": "sub-hub-app",
+              "addressPrefix": "10.20.2.0/24",
+              "routeTableName": "rt-same-vnet-fw",
+              "nsgName": "nsg-hub-app"
+            },
+            {
+              "name": "sub-hub-db",
+              "addressPrefix": "10.20.3.0/24"
+            }
+          ]
+        },
+        {
+          "name": "vnet-spoke-a",
+          "addressPrefixes": [
+            "10.21.0.0/16"
+          ],
+          "subnets": [
+            {
+              "name": "sub-spoke-a",
+              "addressPrefix": "10.21.1.0/24",
+              "nsgName": "nsg-hub-app"
+            }
+          ]
+        },
+        {
+          "name": "vnet-spoke-b",
+          "addressPrefixes": [
+            "10.22.0.0/16"
+          ],
+          "subnets": [
+            {
+              "name": "sub-spoke-b",
+              "addressPrefix": "10.22.1.0/24"
+            }
+          ]
+        }
+      ],
+      "vnetPeerings": [
+        {
+          "name": "hub-to-a",
+          "localVnetName": "vnet-hub",
+          "remoteVnetName": "vnet-spoke-a",
+          "allowForwardedTraffic": true,
+          "allowGatewayTransit": true,
+          "peeringState": "Connected"
+        },
+        {
+          "name": "a-to-hub",
+          "localVnetName": "vnet-spoke-a",
+          "remoteVnetName": "vnet-hub",
+          "allowForwardedTraffic": true,
+          "useRemoteGateways": true,
+          "peeringState": "Connected"
+        },
+        {
+          "name": "hub-to-b",
+          "localVnetName": "vnet-hub",
+          "remoteVnetName": "vnet-spoke-b",
+          "allowForwardedTraffic": true,
+          "allowGatewayTransit": true,
+          "peeringState": "Connected"
+        },
+        {
+          "name": "b-to-hub",
+          "localVnetName": "vnet-spoke-b",
+          "remoteVnetName": "vnet-hub",
+          "allowForwardedTraffic": true,
+          "useRemoteGateways": true,
+          "peeringState": "Connected"
+        }
+      ],
+      "routeTables": [
+        {
+          "name": "rt-same-vnet-fw",
+          "routes": [
+            {
+              "addressPrefix": "10.20.3.0/24",
+              "nextHopType": "VirtualAppliance",
+              "nextHopIpAddress": "10.20.1.4"
+            }
+          ]
+        }
+      ],
+      "nsgs": [
+        {
+          "name": "nsg-hub-app",
+          "securityRules": [
+            {
+              "name": "allow-range-in",
+              "priority": 100,
+              "direction": "Inbound",
+              "access": "Allow",
+              "protocol": "Tcp",
+              "sourceAddressPrefix": "*",
+              "destinationAddressPrefix": "*",
+              "destinationPortRange": "10000-10100"
+            },
+            {
+              "name": "allow-app-8000-in",
+              "priority": 105,
+              "direction": "Inbound",
+              "access": "Allow",
+              "protocol": "Tcp",
+              "sourceAddressPrefix": "*",
+              "destinationAddressPrefix": "*",
+              "destinationPortRange": "8000-8080"
+            },
+            {
+              "name": "allow-https-in",
+              "priority": 110,
+              "direction": "Inbound",
+              "access": "Allow",
+              "protocol": "Tcp",
+              "sourceAddressPrefix": "*",
+              "destinationAddressPrefix": "*",
+              "destinationPortRange": "443"
+            },
+            {
+              "name": "allow-all-out",
+              "priority": 100,
+              "direction": "Outbound",
+              "access": "Allow",
+              "protocol": "*",
+              "sourceAddressPrefix": "*",
+              "destinationAddressPrefix": "*",
+              "destinationPortRange": "*"
+            }
+          ]
+        }
+      ],
+      "firewalls": [
+        {
+          "name": "azfw-hub",
+          "vnetName": "vnet-hub",
+          "subnetName": "AzureFirewallSubnet",
+          "privateIp": "10.20.1.4",
+          "rules": [
+            {
+              "name": "allow-app-range",
+              "priority": 100,
+              "action": "Allow",
+              "protocol": "Tcp",
+              "sourceAddresses": [
+                "10.20.2.0/24"
+              ],
+              "destinationAddresses": [
+                "10.20.3.0/24"
+              ],
+              "destinationPorts": [
+                "8000-8080",
+                "443"
+              ]
+            },
+            {
+              "name": "allow-any-port",
+              "priority": 150,
+              "action": "Allow",
+              "protocol": "Udp",
+              "sourceAddresses": [
+                "10.20.2.0/24"
+              ],
+              "destinationAddresses": [
+                "10.20.3.0/24"
+              ],
+              "destinationPorts": [
+                "*"
+              ]
+            },
+            {
+              "name": "deny-ssh",
+              "priority": 200,
+              "action": "Deny",
+              "protocol": "Tcp",
+              "sourceAddresses": [
+                "*"
+              ],
+              "destinationAddresses": [
+                "*"
+              ],
+              "destinationPorts": [
+                "22"
+              ]
+            }
+          ]
+        }
+      ],
+      "applicationGateways": [
+        {
+          "name": "appgw-web",
+          "vnetName": "vnet-spoke-b",
+          "frontendIp": "10.22.1.100",
+          "frontendPort": 443,
+          "protocol": "Https",
+          "backendIps": [
+            "10.22.1.10"
+          ],
+          "backendPort": 8443
+        }
+      ],
+      "expressRouteCircuits": [
+        {
+          "name": "er-prod",
+          "vnetName": "vnet-hub",
+          "localIp": "169.254.20.1",
+          "peerIp": "169.254.20.2",
+          "peerAsn": 65001,
+          "remoteDevice": "wan-edge",
+          "remoteInterface": "GigabitEthernet0/2"
+        }
+      ],
+      "vms": [
+        {
+          "name": "vm-hub-app",
+          "vnetName": "vnet-hub",
+          "subnetName": "sub-hub-app",
+          "privateIp": "10.20.2.10"
+        },
+        {
+          "name": "vm-hub-db",
+          "vnetName": "vnet-hub",
+          "subnetName": "sub-hub-db",
+          "privateIp": "10.20.3.10"
+        },
+        {
+          "name": "vm-spoke-a",
+          "vnetName": "vnet-spoke-a",
+          "subnetName": "sub-spoke-a",
+          "privateIp": "10.21.1.10"
+        },
+        {
+          "name": "vm-spoke-b",
+          "vnetName": "vnet-spoke-b",
+          "subnetName": "sub-spoke-b",
+          "privateIp": "10.22.1.10"
+        }
+      ]
+    },
+    "gcp_json": {
+      "networks": [
+        {
+          "name": "vpc-gcp-a",
+          "routingMode": "GLOBAL"
+        },
+        {
+          "name": "vpc-gcp-b",
+          "routingMode": "GLOBAL"
+        }
+      ],
+      "subnetworks": [
+        {
+          "name": "sub-gcp-a",
+          "network": "vpc-gcp-a",
+          "region": "us-central1",
+          "ipCidrRange": "10.30.1.0/24",
+          "secondaryIpRanges": [
+            {
+              "rangeName": "pods",
+              "ipCidrRange": "10.30.128.0/20"
+            }
+          ]
+        },
+        {
+          "name": "sub-gcp-b",
+          "network": "vpc-gcp-b",
+          "region": "us-central1",
+          "ipCidrRange": "10.31.1.0/24"
+        }
+      ],
+      "vpnTunnels": [
+        {
+          "name": "vpn-a-to-b",
+          "network": "vpc-gcp-a",
+          "region": "us-central1",
+          "peerIp": "198.51.100.88",
+          "peerNetwork": "vpc-gcp-b",
+          "remoteTrafficSelectors": [
+            "10.31.1.0/24"
+          ]
+        },
+        {
+          "name": "vpn-b-to-a",
+          "network": "vpc-gcp-b",
+          "region": "us-central1",
+          "peerIp": "198.51.100.89",
+          "peerNetwork": "vpc-gcp-a",
+          "remoteTrafficSelectors": [
+            "10.30.1.0/24"
+          ]
+        }
+      ],
+      "forwardingRules": [
+        {
+          "name": "ilb-gcp-svc",
+          "network": "vpc-gcp-a",
+          "IPAddress": "10.30.1.200",
+          "IPProtocol": "UDP",
+          "ports": [
+            "8443"
+          ],
+          "backendTargets": [
+            "10.30.1.10"
+          ],
+          "targetPort": 8443,
+          "loadBalancingScheme": "INTERNAL"
+        }
+      ],
+      "routes": [
+        {
+          "name": "rt-via-ip",
+          "network": "vpc-gcp-a",
+          "destRange": "10.32.1.0/24",
+          "priority": 100,
+          "nextHopIp": "10.30.1.10"
+        },
+        {
+          "name": "rt-via-inst",
+          "network": "vpc-gcp-a",
+          "destRange": "10.32.2.0/24",
+          "priority": 100,
+          "nextHopInstance": "inst-gcp-a"
+        },
+        {
+          "name": "rt-via-vpn",
+          "network": "vpc-gcp-a",
+          "destRange": "10.31.0.0/16",
+          "priority": 100,
+          "nextHopVpnTunnel": "vpn-a-to-b"
+        },
+        {
+          "name": "rt-via-ilb-name",
+          "network": "vpc-gcp-a",
+          "destRange": "10.32.3.0/24",
+          "priority": 100,
+          "nextHopIlb": "ilb-gcp-svc"
+        },
+        {
+          "name": "rt-via-ilb-ip",
+          "network": "vpc-gcp-a",
+          "destRange": "10.32.4.0/24",
+          "priority": 100,
+          "nextHopIlb": "10.30.1.200"
+        },
+        {
+          "name": "rt-b-to-a",
+          "network": "vpc-gcp-b",
+          "destRange": "10.30.0.0/16",
+          "priority": 100,
+          "nextHopVpnTunnel": "vpn-b-to-a"
+        }
+      ],
+      "routers": [
+        {
+          "name": "cr-gcp-a",
+          "network": "vpc-gcp-a",
+          "region": "us-central1",
+          "asn": 64513,
+          "bgpPeers": [
+            {
+              "name": "ic-onprem",
+              "ipAddress": "169.254.30.1",
+              "peerIpAddress": "169.254.30.2",
+              "peerAsn": 65001,
+              "prefixLen": 30,
+              "remoteDevice": "wan-edge",
+              "remoteInterface": "GigabitEthernet0/3"
+            }
+          ],
+          "nats": [
+            {
+              "name": "nat-gcp-a",
+              "natIps": [
+                "203.0.113.77"
+              ],
+              "subnetworks": [
+                "sub-gcp-a"
+              ]
+            }
+          ]
+        }
+      ],
+      "firewalls": [
+        {
+          "name": "allow-udp-range",
+          "network": "vpc-gcp-a",
+          "priority": 900,
+          "direction": "INGRESS",
+          "sourceRanges": [
+            "0.0.0.0/0"
+          ],
+          "targetTags": [
+            "web"
+          ],
+          "allowed": [
+            {
+              "ipProtocol": "udp",
+              "ports": [
+                "8000-8080"
+              ]
+            }
+          ]
+        },
+        {
+          "name": "allow-icmp",
+          "network": "vpc-gcp-a",
+          "priority": 910,
+          "direction": "INGRESS",
+          "sourceRanges": [
+            "0.0.0.0/0"
+          ],
+          "targetTags": [
+            "web"
+          ],
+          "allowed": [
+            {
+              "ipProtocol": "icmp"
+            }
+          ]
+        },
+        {
+          "name": "allow-sctp",
+          "network": "vpc-gcp-a",
+          "priority": 920,
+          "direction": "INGRESS",
+          "sourceRanges": [
+            "10.31.0.0/16"
+          ],
+          "targetTags": [
+            "web"
+          ],
+          "allowed": [
+            {
+              "ipProtocol": "132"
+            }
+          ]
+        },
+        {
+          "name": "deny-all-low",
+          "network": "vpc-gcp-a",
+          "priority": 2000,
+          "direction": "INGRESS",
+          "sourceRanges": [
+            "192.0.2.0/24"
+          ],
+          "denied": [
+            {
+              "ipProtocol": "all"
+            }
+          ]
+        }
+      ],
+      "instances": [
+        {
+          "name": "inst-gcp-a",
+          "subnetwork": "sub-gcp-a",
+          "networkIp": "10.30.1.10",
+          "tags": [
+            "web"
+          ]
+        },
+        {
+          "name": "inst-gcp-b",
+          "subnetwork": "sub-gcp-b",
+          "networkIp": "10.31.1.10",
+          "tags": [
+            "peer"
+          ]
+        }
+      ]
+    }
+  },
+  "checks": [
+    {
+      "question": "nat_rules",
+      "params": {
+        "nodes": [
+          "nat-pbr-gw"
+        ]
+      },
+      "expect": {
+        "min_rows": 5
+      }
+    },
+    {
+      "question": "zone_policies",
+      "params": {
+        "nodes": [
+          "fw-forti"
+        ]
+      },
+      "expect": {
+        "min_rows": 10
+      }
+    },
+    {
+      "question": "filter_line_reachability",
+      "params": {
+        "nodes": [
+          "fw-forti"
+        ]
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "question": "search_filters",
+      "params": {
+        "nodes": [
+          "nat-pbr-gw"
+        ],
+        "filters": [
+          "ACL_LARGE_V4"
+        ],
+        "action": "permit",
+        "ip_protocol": "tcp",
+        "dst_port": 443
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "question": "test_filters",
+      "params": {
+        "nodes": [
+          "nat-pbr-gw"
+        ],
+        "filters": [
+          "ACL_LARGE_V4"
+        ],
+        "src_ip": "172.16.1.10",
+        "dst_ip": "203.0.113.10",
+        "ip_protocol": "tcp",
+        "dst_port": 443
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "question": "traceroute",
+      "params": {
+        "start_node": "lan-client",
+        "src_ip": "172.16.1.10",
+        "dst_ip": "203.0.113.10",
+        "ip_protocol": "tcp",
+        "src_port": 40000,
+        "dst_port": 443,
+        "l7": {
+          "http_url": "api.example.com/v1"
+        }
+      },
+      "expect": {
+        "disposition": "accepted"
+      }
+    },
+    {
+      "question": "traceroute",
+      "params": {
+        "start_node": "lan-client",
+        "src_ip": "172.16.1.10",
+        "dst_ip": "203.0.113.10",
+        "ip_protocol": "tcp",
+        "src_port": 40001,
+        "dst_port": 443,
+        "l7": {
+          "http_host": "evil.blocked.example.com"
+        }
+      },
+      "expect": {
+        "disposition": "denied_out"
+      }
+    },
+    {
+      "question": "traceroute",
+      "params": {
+        "start_node": "nat-pbr-gw",
+        "start_interface": "GigabitEthernet0/0",
+        "src_ip": "172.16.1.10",
+        "dst_ip": "203.0.113.10",
+        "ip_protocol": "udp",
+        "src_port": 40002,
+        "dst_port": 53
+      },
+      "expect": {
+        "disposition": "accepted"
+      }
+    },
+    {
+      "question": "traceroute",
+      "params": {
+        "start_node": "nat-pbr-gw",
+        "start_interface": "GigabitEthernet0/0",
+        "src_ip": "172.16.1.10",
+        "dst_ip": "203.0.113.10",
+        "ip_protocol": "tcp",
+        "dst_port": 6666
+      },
+      "expect": {
+        "disposition": "null_routed"
+      }
+    },
+    {
+      "question": "traceroute",
+      "params": {
+        "start_node": "lan-client",
+        "src_ip": "2001:db8:1::10",
+        "dst_ip": "2001:db8:300::10",
+        "ip_protocol": "tcp",
+        "src_port": 41000,
+        "dst_port": 443
+      },
+      "expect": {
+        "dispositions": [
+          "accepted"
+        ],
+        "forbidden_dispositions": [
+          "denied_in",
+          "denied_out",
+          "no_route",
+          "null_routed",
+          "loop",
+          "neighbor_unreachable"
+        ]
+      }
+    },
+    {
+      "question": "bidirectional_traceroute",
+      "params": {
+        "start_node": "lan-client",
+        "src_ip": "172.16.1.10",
+        "dst_ip": "203.0.113.10",
+        "ip_protocol": "tcp",
+        "src_port": 42000,
+        "dst_port": 443
+      },
+      "expect": {
+        "min_rows": 1,
+        "dispositions": [
+          "accepted"
+        ],
+        "forbidden_dispositions": [
+          "denied_in",
+          "denied_out",
+          "no_route",
+          "null_routed",
+          "loop",
+          "neighbor_unreachable"
+        ]
+      }
+    },
+    {
+      "question": "assertions",
+      "params": {
+        "kind": "stateful_bidirectional_reachability",
+        "start_node": "nat-pbr-gw",
+        "start_interface": "GigabitEthernet0/0",
+        "src_ip": "172.16.1.50",
+        "dst_ip": "203.0.113.10",
+        "ip_protocol": "tcp",
+        "src_port": 42001,
+        "dst_port": 443
+      },
+      "expect": {
+        "passed": true
+      }
+    },
+    {
+      "question": "reachability",
+      "params": {
+        "start_node": "nat-pbr-gw",
+        "start_interface": "GigabitEthernet0/0",
+        "src_ips": "172.16.1.0/24",
+        "dst_ips": "203.0.113.0/24",
+        "ip_protocol": "tcp",
+        "dst_port": 443
+      },
+      "expect": {
+        "min_rows": 1,
+        "dispositions": [
+          "accepted",
+          "delivered_to_subnet"
+        ],
+        "forbidden_dispositions": [
+          "denied_in",
+          "denied_out",
+          "no_route",
+          "null_routed",
+          "loop",
+          "neighbor_unreachable"
+        ]
+      }
+    },
+    {
+      "question": "reachability",
+      "params": {
+        "start_node": "nat-pbr-gw",
+        "start_interface": "GigabitEthernet0/0",
+        "src_ips": "2001:db8:1::/48",
+        "dst_ips": "2001:db8:300::/64",
+        "ip_protocol": "tcp",
+        "dst_port": 443
+      },
+      "expect": {
+        "min_rows": 1,
+        "dispositions": [
+          "accepted",
+          "delivered_to_subnet"
+        ],
+        "forbidden_dispositions": [
+          "denied_in",
+          "denied_out",
+          "no_route",
+          "null_routed",
+          "loop",
+          "neighbor_unreachable"
+        ]
+      }
+    },
+    {
+      "question": "reachability",
+      "params": {
+        "start_node": "nat-pbr-gw",
+        "dst_ips": "172.16.99.0/24"
+      },
+      "expect": {
+        "min_rows": 1,
+        "dispositions": [
+          "accepted",
+          "delivered_to_subnet"
+        ],
+        "forbidden_dispositions": [
+          "denied_in",
+          "denied_out",
+          "no_route",
+          "null_routed",
+          "loop",
+          "neighbor_unreachable"
+        ]
+      }
+    },
+    {
+      "question": "traceroute",
+      "params": {
+        "start_node": "i-aws-app",
+        "src_ip": "10.10.1.10",
+        "dst_ip": "10.12.1.10",
+        "ip_protocol": "tcp",
+        "dst_port": 443
+      },
+      "expect": {
+        "disposition": "null_routed"
+      }
+    },
+    {
+      "question": "traceroute",
+      "params": {
+        "start_node": "i-aws-app",
+        "src_ip": "10.10.1.10",
+        "dst_ip": "10.11.1.10",
+        "ip_protocol": "tcp",
+        "dst_port": 443
+      },
+      "expect": {
+        "disposition": "accepted"
+      }
+    },
+    {
+      "question": "traceroute",
+      "params": {
+        "start_node": "vpn-user",
+        "src_ip": "172.31.0.10",
+        "dst_ip": "10.10.1.10",
+        "ip_protocol": "tcp",
+        "dst_port": 443
+      },
+      "expect": {
+        "disposition": "accepted"
+      }
+    },
+    {
+      "question": "traceroute_question",
+      "params": {
+        "start_node": "vm-hub-app",
+        "src_ip": "10.20.2.10",
+        "dst_ip": "10.20.3.10",
+        "ip_protocol": "tcp",
+        "dst_port": 8050
+      },
+      "expect": {
+        "min_rows": 1,
+        "mode": "subset",
+        "rows": [
+          {
+            "disposition": "accepted"
+          }
+        ]
+      }
+    },
+    {
+      "question": "traceroute",
+      "params": {
+        "start_node": "vm-hub-app",
+        "src_ip": "10.20.2.10",
+        "dst_ip": "10.20.3.10",
+        "ip_protocol": "tcp",
+        "dst_port": 22
+      },
+      "expect": {
+        "disposition": "denied_in"
+      }
+    },
+    {
+      "question": "traceroute_question",
+      "params": {
+        "start_node": "vm-spoke-a",
+        "src_ip": "10.21.1.10",
+        "dst_ip": "10.22.1.10",
+        "ip_protocol": "tcp",
+        "dst_port": 443
+      },
+      "expect": {
+        "min_rows": 1,
+        "mode": "subset",
+        "rows": [
+          {
+            "disposition": "accepted"
+          }
+        ]
+      }
+    },
+    {
+      "question": "traceroute_question",
+      "params": {
+        "start_node": "inst-gcp-b",
+        "src_ip": "10.31.1.10",
+        "dst_ip": "10.30.1.10",
+        "ip_protocol": "udp",
+        "dst_port": 8050
+      },
+      "expect": {
+        "min_rows": 1,
+        "mode": "subset",
+        "rows": [
+          {
+            "disposition": "accepted"
+          }
+        ]
+      }
+    }
+  ],
+  "perturbations": [
+    {
+      "id": "flip_acl_block_https",
+      "condition": "Flip ACL_LARGE_V4 permit 443 to deny 443 to exercise differential reachability and bdd::xor on NAT+ACL.",
+      "replace_cli": {
+        "device": "nat-pbr-gw",
+        "target": "  180 permit tcp object-group OG_V4_LAN any eq 443",
+        "replacement": "  180 deny tcp object-group OG_V4_LAN any eq 443"
+      },
+      "checks": [
+        {
+          "question": "reachability",
+          "params": {
+            "start_node": "nat-pbr-gw",
+            "start_interface": "GigabitEthernet0/0",
+            "src_ips": "172.16.1.0/24",
+            "dst_ips": "203.0.113.0/24",
+            "ip_protocol": "tcp",
+            "dst_port": 443
+          },
+          "expect": {
+            "min_rows": 0,
+            "dispositions": [
+              "denied_in"
+            ],
+            "forbidden_dispositions": [
+              "accepted",
+              "delivered_to_subnet",
+              "exits_network"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "flip_pbr_drop_to_forward",
+      "condition": "Change PBR_V4 seq 30 from Null0 drop to next-hop 10.50.0.2 to exercise differential PBR reachability.",
+      "replace_cli": {
+        "device": "nat-pbr-gw",
+        "target": "route-map PBR_V4 permit 30\n  match ip address ACL_PBR_DROP\n  set interface Null0",
+        "replacement": "route-map PBR_V4 permit 30\n  match ip address ACL_PBR_DROP\n  set ip next-hop 10.50.0.2"
+      },
+      "checks": [
+        {
+          "question": "reachability",
+          "params": {
+            "start_node": "nat-pbr-gw",
+            "start_interface": "GigabitEthernet0/0",
+            "src_ips": "172.16.1.0/24",
+            "dst_ips": "203.0.113.0/24",
+            "ip_protocol": "tcp",
+            "dst_port": 6666
+          },
+          "expect": {
+            "min_rows": 0,
+            "dispositions": [
+              "denied_out"
+            ],
+            "forbidden_dispositions": [
+              "accepted",
+              "delivered_to_subnet",
+              "exits_network"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "flip_fw_deny_v6",
+      "condition": "Flip FortiOS IPv6 zone policy from accept to deny to exercise IPv6 differential reachability across NAT66 + zone FW.",
+      "replace_cli": {
+        "device": "fw-forti",
+        "target": "    edit 12\n        set name \"allow-v6-all\"\n        set srcintf \"TRUST\"\n        set dstintf \"UNTRUST\"\n        set srcaddr \"all-v6\"\n        set dstaddr \"all-v6\"\n        set service \"HTTPS\"\n        set action accept",
+        "replacement": "    edit 12\n        set name \"allow-v6-all\"\n        set srcintf \"TRUST\"\n        set dstintf \"UNTRUST\"\n        set srcaddr \"all-v6\"\n        set dstaddr \"all-v6\"\n        set service \"HTTPS\"\n        set action deny"
+      },
+      "checks": [
+        {
+          "question": "reachability",
+          "params": {
+            "start_node": "nat-pbr-gw",
+            "start_interface": "GigabitEthernet0/0",
+            "src_ips": "2001:db8:1::/48",
+            "dst_ips": "2001:db8:300::/64",
+            "ip_protocol": "tcp",
+            "dst_port": 443
+          },
+          "expect": {
+            "min_rows": 0,
+            "dispositions": [
+              "denied_out"
+            ],
+            "forbidden_dispositions": [
+              "accepted",
+              "delivered_to_subnet",
+              "exits_network"
+            ]
+          }
+        }
+      ]
+    }
+  ]
+}

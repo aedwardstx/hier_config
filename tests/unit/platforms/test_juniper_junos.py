@@ -6,20 +6,17 @@ from hier_config.models import Platform
 from hier_config.platforms.juniper_junos.driver import HConfigDriverJuniperJUNOS
 
 
-def test_negation_delete_to_set() -> None:
-    """Negating a `delete` command yields the matching `set` command."""
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    (
+        ("delete vlans test_vlan vlan-id 100", "set vlans test_vlan vlan-id 100"),
+        ("set vlans test_vlan vlan-id 100", "delete vlans test_vlan vlan-id 100"),
+    ),
+)
+def test_negation_swaps_prefixes(raw: str, expected: str) -> None:
+    """Negating swaps `set` and `delete` command prefixes."""
     root = HConfig.from_text(Platform.JUNIPER_JUNOS)
-    child = HConfigChild(root, "delete vlans test_vlan vlan-id 100")
-
-    assert child.negate().text == "set vlans test_vlan vlan-id 100"
-
-
-def test_negation_set_to_delete() -> None:
-    """Negating a `set` command yields the matching `delete` command."""
-    root = HConfig.from_text(Platform.JUNIPER_JUNOS)
-    child = HConfigChild(root, "set vlans test_vlan vlan-id 100")
-
-    assert child.negate().text == "delete vlans test_vlan vlan-id 100"
+    assert HConfigChild(root, raw).negate().text == expected
 
 
 def test_negation_without_a_prefix_is_an_error() -> None:

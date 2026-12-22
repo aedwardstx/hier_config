@@ -1,0 +1,741 @@
+{
+  "schema_version": 1,
+  "name": "topology_ir_core_w3_mcdc",
+  "description": "Wave 3 MC/DC scenario targeting uncovered branches in hier_config_topology (cohort interning, L1 canonicalization, L2/L3 parent subinterface resolution, open trunks, NFV vlan_filter, ISP multihop, LLDP fact resolution), hier_config_ir (RPL negated matches, IPv6 ACL route matching, expanded communities, firewall app resolution, webfilter regex), and hier_config_core (all platforms remediation/views, XML well-known namespaces, JSON non-ASCII/astral escaping, HP ProCurve Trk/module ranges, parser unicode/whitespace, ACL difference).",
+  "require_identical_neutral_emit": false,
+  "devices": [
+    {
+      "name": "rtr-ios-a",
+      "platform": "CISCO_IOS",
+      "config": "hostname rtr-ios-a\nvrf definition cust-vrf\n rd 65001:10\n address-family ipv4\n exit-address-family\n!\ninterface Loopback0\n ip address 192.0.2.1 255.255.255.255\n ipv6 address 2001:db8:0:1::1/128\n no shutdown\n!\ninterface HundredGigE0/0\n description link-to-xr\n ip address 10.1.0.1 255.255.255.252\n ipv6 address 2001:db8:1::1/64\n no shutdown\n!\ninterface FortyGigabitEthernet0/0\n ip address 10.2.0.1 255.255.255.252\n no shutdown\n!\ninterface TwentyFiveGigE0/0\n ip address 10.3.0.1 255.255.255.252\n no shutdown\n!\ninterface TenGigabitEthernet0/0\n description isp-and-fw\n ip address 198.51.100.1 255.255.255.252\n ip access-group EDGE_ACL in\n no shutdown\n!\ninterface FiveGigabitEthernet0/0\n ip address 10.4.0.1 255.255.255.252\n no shutdown\n!\ninterface TwoGigabitEthernet0/0\n ip address 10.5.0.1 255.255.255.252\n no shutdown\n!\ninterface FastEthernet0/0\n ip address 10.6.0.1 255.255.255.252\n no shutdown\n!\ninterface Management0\n ip address 10.254.0.1 255.255.255.0\n no shutdown\n!\ninterface Serial0/0\n ip address 10.7.0.1 255.255.255.252\n no shutdown\n!\ninterface AppGigabitEthernet0/0\n ip address 10.8.0.1 255.255.255.252\n no shutdown\n!\ninterface GigabitEthernet0/0.100\n encapsulation dot1Q 100\n ip address 10.100.0.1 255.255.255.252\n no shutdown\n!\nobject-group network NET_GRP_00\n 10.200.0.0 255.255.255.0\n!\nobject-group network NET_GRP_01\n 10.200.1.0 255.255.255.0\n!\nobject-group network NET_GRP_02\n 10.200.2.0 255.255.255.0\n!\nobject-group network NET_GRP_03\n 10.200.3.0 255.255.255.0\n!\nobject-group network NET_GRP_04\n 10.200.4.0 255.255.255.0\n!\nobject-group network NET_GRP_05\n 10.200.5.0 255.255.255.0\n!\nobject-group network NET_GRP_06\n 10.200.6.0 255.255.255.0\n!\nobject-group network NET_GRP_07\n 10.200.7.0 255.255.255.0\n!\nobject-group network NET_GRP_08\n 10.200.8.0 255.255.255.0\n!\nobject-group network NET_GRP_09\n 10.200.9.0 255.255.255.0\n!\nobject-group network NET_GRP_10\n 10.200.10.0 255.255.255.0\n!\nobject-group network NET_GRP_11\n 10.200.11.0 255.255.255.0\n!\nobject-group network NET_GRP_12\n 10.200.12.0 255.255.255.0\n!\nobject-group network NET_GRP_13\n 10.200.13.0 255.255.255.0\n!\nobject-group network NET_GRP_14\n 10.200.14.0 255.255.255.0\n!\nobject-group network NET_GRP_15\n 10.200.15.0 255.255.255.0\n!\nobject-group network NET_GRP_16\n 10.200.16.0 255.255.255.0\n!\nobject-group network NET_GRP_17\n 10.200.17.0 255.255.255.0\n!\nobject-group network NET_GRP_18\n 10.200.18.0 255.255.255.0\n!\nobject-group network NET_GRP_19\n 10.200.19.0 255.255.255.0\n!\nobject-group network NET_GRP_20\n 10.200.20.0 255.255.255.0\n!\nobject-group network NET_GRP_21\n 10.200.21.0 255.255.255.0\n!\nobject-group network NET_GRP_22\n 10.200.22.0 255.255.255.0\n!\nobject-group network NET_GRP_23\n 10.200.23.0 255.255.255.0\n!\nobject-group network NET_GRP_24\n 10.200.24.0 255.255.255.0\n!\nobject-group network NET_GRP_25\n 10.200.25.0 255.255.255.0\n!\nobject-group network NET_GRP_26\n 10.200.26.0 255.255.255.0\n!\nobject-group network NET_GRP_27\n 10.200.27.0 255.255.255.0\n!\nobject-group network NET_GRP_28\n 10.200.28.0 255.255.255.0\n!\nobject-group network NET_GRP_29\n 10.200.29.0 255.255.255.0\n!\nobject-group network NET_GRP_30\n 10.200.30.0 255.255.255.0\n!\nobject-group network NET_GRP_31\n 10.200.31.0 255.255.255.0\n!\nobject-group network NET_GRP_32\n 10.200.32.0 255.255.255.0\n!\nobject-group network NET_GRP_33\n 10.200.33.0 255.255.255.0\n!\nobject-group network NET_GRP_34\n 10.200.34.0 255.255.255.0\n!\nobject-group network NET_GRP_35\n 10.200.35.0 255.255.255.0\n!\nobject-group network NET_GRP_36\n 10.200.36.0 255.255.255.0\n!\nobject-group network NET_GRP_37\n 10.200.37.0 255.255.255.0\n!\nobject-group network NET_GRP_38\n 10.200.38.0 255.255.255.0\n!\nobject-group network NET_GRP_39\n 10.200.39.0 255.255.255.0\n!\nobject-group network NET_GRP_40\n 10.200.40.0 255.255.255.0\n!\nobject-group network NET_GRP_41\n 10.200.41.0 255.255.255.0\n!\nobject-group network NET_GRP_42\n 10.200.42.0 255.255.255.0\n!\nobject-group network NET_GRP_43\n 10.200.43.0 255.255.255.0\n!\nobject-group network NET_GRP_44\n 10.200.44.0 255.255.255.0\n!\nobject-group network NET_GRP_45\n 10.200.45.0 255.255.255.0\n!\nobject-group network NET_GRP_46\n 10.200.46.0 255.255.255.0\n!\nobject-group network NET_GRP_47\n 10.200.47.0 255.255.255.0\n!\nobject-group network NET_GRP_48\n 10.200.48.0 255.255.255.0\n!\nobject-group network NET_GRP_49\n 10.200.49.0 255.255.255.0\n!\nobject-group network NET_GRP_50\n 10.200.50.0 255.255.255.0\n!\nobject-group network NET_GRP_51\n 10.200.51.0 255.255.255.0\n!\nobject-group network NET_GRP_52\n 10.200.52.0 255.255.255.0\n!\nobject-group network NET_GRP_53\n 10.200.53.0 255.255.255.0\n!\nobject-group network NET_GRP_54\n 10.200.54.0 255.255.255.0\n!\nobject-group network NET_GRP_55\n 10.200.55.0 255.255.255.0\n!\nobject-group network NET_GRP_56\n 10.200.56.0 255.255.255.0\n!\nobject-group network NET_GRP_57\n 10.200.57.0 255.255.255.0\n!\nobject-group network NET_GRP_58\n 10.200.58.0 255.255.255.0\n!\nobject-group network NET_GRP_59\n 10.200.59.0 255.255.255.0\n!\nobject-group network NET_GRP_60\n 10.200.60.0 255.255.255.0\n!\nobject-group network NET_GRP_61\n 10.200.61.0 255.255.255.0\n!\nobject-group network NET_GRP_62\n 10.200.62.0 255.255.255.0\n!\nobject-group network NET_GRP_63\n 10.200.63.0 255.255.255.0\n!\nobject-group network NET_GRP_64\n 10.200.64.0 255.255.255.0\n!\nobject-group network NET_GRP_65\n 10.200.65.0 255.255.255.0\n!\nobject-group service SVC_GRP_00\n tcp eq 8000\n!\nobject-group service SVC_GRP_01\n tcp eq 8001\n!\nobject-group service SVC_GRP_02\n tcp eq 8002\n!\nobject-group service SVC_GRP_03\n tcp eq 8003\n!\nobject-group service SVC_GRP_04\n tcp eq 8004\n!\nobject-group service SVC_GRP_05\n tcp eq 8005\n!\nobject-group service SVC_GRP_06\n tcp eq 8006\n!\nobject-group service SVC_GRP_07\n tcp eq 8007\n!\nobject-group service SVC_GRP_08\n tcp eq 8008\n!\nobject-group service SVC_GRP_09\n tcp eq 8009\n!\nobject-group service SVC_GRP_10\n tcp eq 8010\n!\nobject-group service SVC_GRP_11\n tcp eq 8011\n!\nobject-group service SVC_GRP_12\n tcp eq 8012\n!\nobject-group service SVC_GRP_13\n tcp eq 8013\n!\nobject-group service SVC_GRP_14\n tcp eq 8014\n!\nobject-group service SVC_GRP_15\n tcp eq 8015\n!\nobject-group service SVC_GRP_16\n tcp eq 8016\n!\nobject-group service SVC_GRP_17\n tcp eq 8017\n!\nobject-group service SVC_GRP_18\n tcp eq 8018\n!\nobject-group service SVC_GRP_19\n tcp eq 8019\n!\nobject-group service SVC_GRP_20\n tcp eq 8020\n!\nobject-group service SVC_GRP_21\n tcp eq 8021\n!\nobject-group service SVC_GRP_22\n tcp eq 8022\n!\nobject-group service SVC_GRP_23\n tcp eq 8023\n!\nobject-group service SVC_GRP_24\n tcp eq 8024\n!\nobject-group service SVC_GRP_25\n tcp eq 8025\n!\nobject-group service SVC_GRP_26\n tcp eq 8026\n!\nobject-group service SVC_GRP_27\n tcp eq 8027\n!\nobject-group service SVC_GRP_28\n tcp eq 8028\n!\nobject-group service SVC_GRP_29\n tcp eq 8029\n!\nobject-group service SVC_GRP_30\n tcp eq 8030\n!\nobject-group service SVC_GRP_31\n tcp eq 8031\n!\nobject-group service SVC_GRP_32\n tcp eq 8032\n!\nobject-group service SVC_GRP_33\n tcp eq 8033\n!\nobject-group service SVC_GRP_34\n tcp eq 8034\n!\nobject-group service SVC_GRP_35\n tcp eq 8035\n!\nobject-group service SVC_GRP_36\n tcp eq 8036\n!\nobject-group service SVC_GRP_37\n tcp eq 8037\n!\nobject-group service SVC_GRP_38\n tcp eq 8038\n!\nobject-group service SVC_GRP_39\n tcp eq 8039\n!\nobject-group service SVC_GRP_40\n tcp eq 8040\n!\nobject-group service SVC_GRP_41\n tcp eq 8041\n!\nobject-group service SVC_GRP_42\n tcp eq 8042\n!\nobject-group service SVC_GRP_43\n tcp eq 8043\n!\nobject-group service SVC_GRP_44\n tcp eq 8044\n!\nobject-group service SVC_GRP_45\n tcp eq 8045\n!\nobject-group service SVC_GRP_46\n tcp eq 8046\n!\nobject-group service SVC_GRP_47\n tcp eq 8047\n!\nobject-group service SVC_GRP_48\n tcp eq 8048\n!\nobject-group service SVC_GRP_49\n tcp eq 8049\n!\nobject-group service SVC_GRP_50\n tcp eq 8050\n!\nobject-group service SVC_GRP_51\n tcp eq 8051\n!\nobject-group service SVC_GRP_52\n tcp eq 8052\n!\nobject-group service SVC_GRP_53\n tcp eq 8053\n!\nobject-group service SVC_GRP_54\n tcp eq 8054\n!\nobject-group service SVC_GRP_55\n tcp eq 8055\n!\nobject-group service SVC_GRP_56\n tcp eq 8056\n!\nobject-group service SVC_GRP_57\n tcp eq 8057\n!\nobject-group service SVC_GRP_58\n tcp eq 8058\n!\nobject-group service SVC_GRP_59\n tcp eq 8059\n!\nobject-group service SVC_GRP_60\n tcp eq 8060\n!\nobject-group service SVC_GRP_61\n tcp eq 8061\n!\nobject-group service SVC_GRP_62\n tcp eq 8062\n!\nobject-group service SVC_GRP_63\n tcp eq 8063\n!\nobject-group service SVC_GRP_64\n tcp eq 8064\n!\nobject-group service SVC_GRP_65\n tcp eq 8065\n!\nip access-list extended EDGE_ACL\n 10 permit object-group SVC_GRP_00 object-group NET_GRP_00 object-group NET_GRP_01\n 20 permit ip any any\n!\nip access-list extended RM_V4_ACL\n permit ip 172.16.0.0 0.0.255.255 any\n!\nip access-list extended BRIDGE_ACL\n permit ip any any\n!\nipv6 access-list BRIDGE_ACL\n permit ipv6 any any\n!\nipv6 access-list RM_V6_ACL\n permit ipv6 2001:db8:200::/48 any\n deny ipv6 2001:db8:300::/48 any\n!\nip prefix-list PFX_LONG seq 10 permit 10.10.0.0/16 ge 24 le 28\nip prefix-list PFX_LONG seq 20 deny 10.20.0.0/16 le 24\nip prefix-list PFX_LONG seq 30 permit 10.30.0.0/16 ge 20\nip prefix-list PFX_LONG seq 40 permit 10.40.0.0/24\nip prefix-list PFX_LONG seq 50 permit 172.16.0.0/16 le 24\nip prefix-list PFX_LONG seq 60 permit 198.18.0.0/15 ge 24\n!\nipv6 prefix-list PFX6_LONG seq 10 permit 2001:db8:10::/48 le 64\nipv6 prefix-list PFX6_LONG seq 20 deny 2001:db8:20::/48\nipv6 prefix-list PFX6_LONG seq 30 permit 2001:db8:30::/48 ge 56\nipv6 prefix-list PFX6_LONG seq 40 permit 2001:db8:40::/48 ge 56 le 64\nipv6 prefix-list PFX6_LONG seq 50 permit 2001:db8:200::/48\n!\nip community-list expanded EXP_COMM permit 65001:[0-9]+\\:100 65002:200\nip community-list standard STD_COMM permit 65002:100\n!\nip as-path access-list 10 permit _65002_\nip as-path access-list 10 permit ^$\nip as-path access-list 11 permit .*\n!\nroute-map RM_DEEP_V4 permit 10\n match ip address PFX_LONG\n match community EXP_COMM\n match as-path 10\n set local-preference 200\n!\nroute-map RM_DEEP_V4 permit 20\n match ip address RM_V4_ACL\n match interface GigabitEthernet0/0.100\n set metric 50\n!\nroute-map RM_DEEP_V4 permit 30\n match ip address prefix-list PFX_LONG\n!\nroute-map RM_DEEP_V6 permit 10\n match ip address RM_V6_ACL\n set local-preference 180\n!\nroute-map RM_DEEP_V6 permit 20\n match ipv6 address prefix-list PFX6_LONG\n!\nrouter bgp 65001\n bgp router-id 192.0.2.1\n neighbor 10.1.0.2 remote-as 65002\n neighbor 2001:db8:1::2 remote-as 65002\n neighbor 198.51.100.254 remote-as 65500\n neighbor 198.51.100.254 ebgp-multihop 2\n neighbor 10.8.0.2 remote-as 65004\n address-family ipv4\n  network 10.10.1.0 mask 255.255.255.0\n  network 192.0.2.1 mask 255.255.255.255\n  neighbor 10.1.0.2 activate\n  neighbor 10.1.0.2 route-map RM_DEEP_V4 in\n  neighbor 198.51.100.254 activate\n  neighbor 10.8.0.2 activate\n exit-address-family\n address-family ipv6\n  network 2001:db8:0:1::1/128\n  neighbor 2001:db8:1::2 activate\n  neighbor 2001:db8:1::2 route-map RM_DEEP_V6 in\n exit-address-family\n!\nip route 198.51.100.254 255.255.255.255 198.51.100.2\nip route 10.50.0.0 255.255.255.0 198.51.100.2\ninterface GigabitEthernet0/9.200\n encapsulation dot1Q 200\n ip address 10.200.200.1 255.255.255.252\n no shutdown\n!\n",
+      "render_targets": [
+        "ARISTA_EOS"
+      ]
+    },
+    {
+      "name": "rtr-ios-b",
+      "platform": "CISCO_IOS",
+      "config": "hostname rtr-ios-b\ninterface Loopback0\n ip address 192.0.2.2 255.255.255.255\n no shutdown\n!\ninterface GigabitEthernet0/0.100\n encapsulation dot1Q 100\n ip address 10.100.0.2 255.255.255.252\n no shutdown\n!\ninterface GigabitEthernet0/1\n switchport mode access\n switchport access vlan 10\n no shutdown\n!\ninterface GigabitEthernet0/2\n switchport mode trunk\n switchport trunk native vlan 10\n switchport trunk allowed vlan 10,20\n no shutdown\n!\nobject-group network NET_GRP_00\n 10.200.0.0 255.255.255.0\n!\nobject-group network NET_GRP_01\n 10.200.1.0 255.255.255.0\n!\nobject-group network NET_GRP_02\n 10.200.2.0 255.255.255.0\n!\nobject-group network NET_GRP_03\n 10.200.3.0 255.255.255.0\n!\nobject-group network NET_GRP_04\n 10.200.4.0 255.255.255.0\n!\nobject-group network NET_GRP_05\n 10.200.5.0 255.255.255.0\n!\nobject-group network NET_GRP_06\n 10.200.6.0 255.255.255.0\n!\nobject-group network NET_GRP_07\n 10.200.7.0 255.255.255.0\n!\nobject-group network NET_GRP_08\n 10.200.8.0 255.255.255.0\n!\nobject-group network NET_GRP_09\n 10.200.9.0 255.255.255.0\n!\nobject-group network NET_GRP_10\n 10.200.10.0 255.255.255.0\n!\nobject-group network NET_GRP_11\n 10.200.11.0 255.255.255.0\n!\nobject-group network NET_GRP_12\n 10.200.12.0 255.255.255.0\n!\nobject-group network NET_GRP_13\n 10.200.13.0 255.255.255.0\n!\nobject-group network NET_GRP_14\n 10.200.14.0 255.255.255.0\n!\nobject-group network NET_GRP_15\n 10.200.15.0 255.255.255.0\n!\nobject-group network NET_GRP_16\n 10.200.16.0 255.255.255.0\n!\nobject-group network NET_GRP_17\n 10.200.17.0 255.255.255.0\n!\nobject-group network NET_GRP_18\n 10.200.18.0 255.255.255.0\n!\nobject-group network NET_GRP_19\n 10.200.19.0 255.255.255.0\n!\nobject-group network NET_GRP_20\n 10.200.20.0 255.255.255.0\n!\nobject-group network NET_GRP_21\n 10.200.21.0 255.255.255.0\n!\nobject-group network NET_GRP_22\n 10.200.22.0 255.255.255.0\n!\nobject-group network NET_GRP_23\n 10.200.23.0 255.255.255.0\n!\nobject-group network NET_GRP_24\n 10.200.24.0 255.255.255.0\n!\nobject-group network NET_GRP_25\n 10.200.25.0 255.255.255.0\n!\nobject-group network NET_GRP_26\n 10.200.26.0 255.255.255.0\n!\nobject-group network NET_GRP_27\n 10.200.27.0 255.255.255.0\n!\nobject-group network NET_GRP_28\n 10.200.28.0 255.255.255.0\n!\nobject-group network NET_GRP_29\n 10.200.29.0 255.255.255.0\n!\nobject-group network NET_GRP_30\n 10.200.30.0 255.255.255.0\n!\nobject-group network NET_GRP_31\n 10.200.31.0 255.255.255.0\n!\nobject-group network NET_GRP_32\n 10.200.32.0 255.255.255.0\n!\nobject-group network NET_GRP_33\n 10.200.33.0 255.255.255.0\n!\nobject-group network NET_GRP_34\n 10.200.34.0 255.255.255.0\n!\nobject-group network NET_GRP_35\n 10.200.35.0 255.255.255.0\n!\nobject-group network NET_GRP_36\n 10.200.36.0 255.255.255.0\n!\nobject-group network NET_GRP_37\n 10.200.37.0 255.255.255.0\n!\nobject-group network NET_GRP_38\n 10.200.38.0 255.255.255.0\n!\nobject-group network NET_GRP_39\n 10.200.39.0 255.255.255.0\n!\nobject-group network NET_GRP_40\n 10.200.40.0 255.255.255.0\n!\nobject-group network NET_GRP_41\n 10.200.41.0 255.255.255.0\n!\nobject-group network NET_GRP_42\n 10.200.42.0 255.255.255.0\n!\nobject-group network NET_GRP_43\n 10.200.43.0 255.255.255.0\n!\nobject-group network NET_GRP_44\n 10.200.44.0 255.255.255.0\n!\nobject-group network NET_GRP_45\n 10.200.45.0 255.255.255.0\n!\nobject-group network NET_GRP_46\n 10.200.46.0 255.255.255.0\n!\nobject-group network NET_GRP_47\n 10.200.47.0 255.255.255.0\n!\nobject-group network NET_GRP_48\n 10.200.48.0 255.255.255.0\n!\nobject-group network NET_GRP_49\n 10.200.49.0 255.255.255.0\n!\nobject-group network NET_GRP_50\n 10.200.50.0 255.255.255.0\n!\nobject-group network NET_GRP_51\n 10.200.51.0 255.255.255.0\n!\nobject-group network NET_GRP_52\n 10.200.52.0 255.255.255.0\n!\nobject-group network NET_GRP_53\n 10.200.53.0 255.255.255.0\n!\nobject-group network NET_GRP_54\n 10.200.54.0 255.255.255.0\n!\nobject-group network NET_GRP_55\n 10.200.55.0 255.255.255.0\n!\nobject-group network NET_GRP_56\n 10.200.56.0 255.255.255.0\n!\nobject-group network NET_GRP_57\n 10.200.57.0 255.255.255.0\n!\nobject-group network NET_GRP_58\n 10.200.58.0 255.255.255.0\n!\nobject-group network NET_GRP_59\n 10.200.59.0 255.255.255.0\n!\nobject-group network NET_GRP_60\n 10.200.60.0 255.255.255.0\n!\nobject-group network NET_GRP_61\n 10.200.61.0 255.255.255.0\n!\nobject-group network NET_GRP_62\n 10.200.62.0 255.255.255.0\n!\nobject-group network NET_GRP_63\n 10.200.63.0 255.255.255.0\n!\nobject-group network NET_GRP_64\n 10.201.64.0 255.255.255.0\n!\nobject-group network NET_GRP_66\n 10.202.66.0 255.255.255.0\n!\nobject-group service SVC_GRP_00\n tcp eq 8000\n!\nobject-group service SVC_GRP_01\n tcp eq 8001\n!\nobject-group service SVC_GRP_02\n tcp eq 8002\n!\nobject-group service SVC_GRP_03\n tcp eq 8003\n!\nobject-group service SVC_GRP_04\n tcp eq 8004\n!\nobject-group service SVC_GRP_05\n tcp eq 8005\n!\nobject-group service SVC_GRP_06\n tcp eq 8006\n!\nobject-group service SVC_GRP_07\n tcp eq 8007\n!\nobject-group service SVC_GRP_08\n tcp eq 8008\n!\nobject-group service SVC_GRP_09\n tcp eq 8009\n!\nobject-group service SVC_GRP_10\n tcp eq 8010\n!\nobject-group service SVC_GRP_11\n tcp eq 8011\n!\nobject-group service SVC_GRP_12\n tcp eq 8012\n!\nobject-group service SVC_GRP_13\n tcp eq 8013\n!\nobject-group service SVC_GRP_14\n tcp eq 8014\n!\nobject-group service SVC_GRP_15\n tcp eq 8015\n!\nobject-group service SVC_GRP_16\n tcp eq 8016\n!\nobject-group service SVC_GRP_17\n tcp eq 8017\n!\nobject-group service SVC_GRP_18\n tcp eq 8018\n!\nobject-group service SVC_GRP_19\n tcp eq 8019\n!\nobject-group service SVC_GRP_20\n tcp eq 8020\n!\nobject-group service SVC_GRP_21\n tcp eq 8021\n!\nobject-group service SVC_GRP_22\n tcp eq 8022\n!\nobject-group service SVC_GRP_23\n tcp eq 8023\n!\nobject-group service SVC_GRP_24\n tcp eq 8024\n!\nobject-group service SVC_GRP_25\n tcp eq 8025\n!\nobject-group service SVC_GRP_26\n tcp eq 8026\n!\nobject-group service SVC_GRP_27\n tcp eq 8027\n!\nobject-group service SVC_GRP_28\n tcp eq 8028\n!\nobject-group service SVC_GRP_29\n tcp eq 8029\n!\nobject-group service SVC_GRP_30\n tcp eq 8030\n!\nobject-group service SVC_GRP_31\n tcp eq 8031\n!\nobject-group service SVC_GRP_32\n tcp eq 8032\n!\nobject-group service SVC_GRP_33\n tcp eq 8033\n!\nobject-group service SVC_GRP_34\n tcp eq 8034\n!\nobject-group service SVC_GRP_35\n tcp eq 8035\n!\nobject-group service SVC_GRP_36\n tcp eq 8036\n!\nobject-group service SVC_GRP_37\n tcp eq 8037\n!\nobject-group service SVC_GRP_38\n tcp eq 8038\n!\nobject-group service SVC_GRP_39\n tcp eq 8039\n!\nobject-group service SVC_GRP_40\n tcp eq 8040\n!\nobject-group service SVC_GRP_41\n tcp eq 8041\n!\nobject-group service SVC_GRP_42\n tcp eq 8042\n!\nobject-group service SVC_GRP_43\n tcp eq 8043\n!\nobject-group service SVC_GRP_44\n tcp eq 8044\n!\nobject-group service SVC_GRP_45\n tcp eq 8045\n!\nobject-group service SVC_GRP_46\n tcp eq 8046\n!\nobject-group service SVC_GRP_47\n tcp eq 8047\n!\nobject-group service SVC_GRP_48\n tcp eq 8048\n!\nobject-group service SVC_GRP_49\n tcp eq 8049\n!\nobject-group service SVC_GRP_50\n tcp eq 8050\n!\nobject-group service SVC_GRP_51\n tcp eq 8051\n!\nobject-group service SVC_GRP_52\n tcp eq 8052\n!\nobject-group service SVC_GRP_53\n tcp eq 8053\n!\nobject-group service SVC_GRP_54\n tcp eq 8054\n!\nobject-group service SVC_GRP_55\n tcp eq 8055\n!\nobject-group service SVC_GRP_56\n tcp eq 8056\n!\nobject-group service SVC_GRP_57\n tcp eq 8057\n!\nobject-group service SVC_GRP_58\n tcp eq 8058\n!\nobject-group service SVC_GRP_59\n tcp eq 8059\n!\nobject-group service SVC_GRP_60\n tcp eq 8060\n!\nobject-group service SVC_GRP_61\n tcp eq 8061\n!\nobject-group service SVC_GRP_62\n tcp eq 8062\n!\nobject-group service SVC_GRP_63\n tcp eq 8063\n!\nobject-group service SVC_GRP_64\n tcp eq 9064\n!\nobject-group service SVC_GRP_66\n tcp eq 9066\n!\nip access-list extended BRIDGE_ACL\n permit ip any any\n!\nipv6 access-list BRIDGE_ACL\n permit ipv6 any any\n!\nip route 192.0.2.1 255.255.255.255 10.100.0.1\ninterface GigabitEthernet0/9.200\n encapsulation dot1Q 200\n ip address 10.200.200.2 255.255.255.252\n no shutdown\n!\n",
+      "transparent_bridges": [
+        {
+          "name": "inline-vlan-bridge",
+          "ingress_iface": "GigabitEthernet0/1",
+          "egress_iface": "GigabitEthernet0/2",
+          "inline_acl": "BRIDGE_ACL",
+          "vlan_filter": [
+            10,
+            20
+          ],
+          "fail_open": false
+        }
+      ]
+    },
+    {
+      "name": "rtr-xr-b",
+      "platform": "CISCO_XR",
+      "config": "hostname rtr-xr-b\ninterface Loopback0\n ipv4 address 192.0.2.3 255.255.255.255\n ipv6 address 2001:db8:0:3::1/128\n!\ninterface HundredGigE0/0/0/0\n ipv4 address 10.1.0.2 255.255.255.252\n ipv6 address 2001:db8:1::2/64\n!\nprefix-set BLOCKED_PFX\n  203.0.113.0/24\nend-set\n!\ncommunity-set BLOCKED_COMM\n  65001:666\nend-set\n!\nas-path-set ALLOWED_AS\n  ios-regex '_65001_'\nend-set\n!\nas-path-set DENIED_AS\n  ios-regex '_65999_'\nend-set\n!\nroute-policy RPL_NEGATED_MATCH\n  if not destination in BLOCKED_PFX and not community matches-any BLOCKED_COMM and as-path passes-through '65001' and not as-path passes-through '65999' and as-path length ge 1 and as-path length le 4 then\n    set local-preference 150\n    pass\n  else\n    drop\n  endif\nend-policy\n!\nroute-policy PASS_ALL\n  pass\nend-policy\n!\nrouter bgp 65002\n bgp router-id 192.0.2.3\n address-family ipv4 unicast\n  network 172.16.10.0/24\n  network 10.10.10.0/24\n !\n address-family ipv6 unicast\n  network 2001:db8:200::/48\n  network 2001:db8:300::/48\n !\n neighbor 10.1.0.1\n  remote-as 65001\n  address-family ipv4 unicast\n   route-policy RPL_NEGATED_MATCH in\n   route-policy PASS_ALL out\n  !\n !\n neighbor 2001:db8:1::1\n  remote-as 65001\n  address-family ipv6 unicast\n   route-policy PASS_ALL in\n   route-policy PASS_ALL out\n  !\n !\n!\n"
+    },
+    {
+      "name": "sw-l2-a",
+      "platform": "CISCO_IOS",
+      "config": "hostname sw-l2-a\nvlan 10\n name DATA\n!\nvlan 20\n name VOICE\n!\nvlan 30\n name MGMT\n!\ninterface FastEthernet0/0\n switchport mode trunk\n switchport trunk native vlan 10\n switchport vlan mapping 10 20\n no shutdown\n!\ninterface GigabitEthernet0/1\n switchport mode access\n switchport access vlan 10\n no shutdown\n!\ninterface Vlan10\n ip address 10.10.10.1 255.255.255.0\n no shutdown\n!\ninterface GigabitEthernet0/2\n ip address 10.2.0.2 255.255.255.252\n no shutdown\n!\nvlan 100\n name SUBIF\n!\ninterface GigabitEthernet0/3\n switchport mode access\n switchport access vlan 100\n no shutdown\n!\ninterface GigabitEthernet0/4\n switchport mode dot1q-tunnel\n switchport access vlan 30\n no shutdown\n!\n"
+    },
+    {
+      "name": "sw-l2-b",
+      "platform": "CISCO_IOS",
+      "config": "hostname sw-l2-b\nvlan 10\n name DATA\n!\nvlan 20\n name VOICE\n!\nvlan 30\n name MGMT\n!\ninterface FastEthernet0/0\n switchport mode trunk\n switchport trunk native vlan 10\n no shutdown\n!\ninterface GigabitEthernet0/1\n switchport mode access\n switchport access vlan 20\n no shutdown\n!\ninterface Vlan10\n ip address 10.10.10.2 255.255.255.0\n no shutdown\n!\nvlan 100\n name SUBIF\n!\ninterface GigabitEthernet0/3\n switchport mode access\n switchport access vlan 100\n no shutdown\n!\ninterface GigabitEthernet0/4\n switchport mode dot1q-tunnel\n switchport access vlan 30\n no shutdown\n!\n"
+    },
+    {
+      "name": "fw-forti",
+      "platform": "FORTINET_FORTIOS",
+      "config": "config system global\n    set hostname \"fw-forti\"\nend\nconfig system interface\n    edit \"port1\"\n        set ip 198.51.100.2 255.255.255.252\n    next\n    edit \"port2\"\n        set ip 10.50.0.1 255.255.255.0\n    next\nend\nconfig webfilter urlfilter\n    edit 1\n        set name \"wf-regex\"\n        config entries\n            edit 1\n                set url \"^https?://.*\\.evil\\.example(/.*)?$\"\n                set type regex\n                set action block\n            next\n            edit 2\n                set url \"*.allowed.example\"\n                set type wildcard\n                set action allow\n            next\n            edit 3\n                set url \"portal.corp.example\"\n                set type simple\n                set action allow\n            next\n        end\n    next\nend\nconfig webfilter profile\n    edit \"wf-prof-1\"\n        config web\n            set urlfilter-table 1\n        end\n    next\nend\nconfig firewall policy\n    edit 1\n        set name \"allow-all-known-services\"\n        set srcintf \"port1\"\n        set dstintf \"port2\"\n        set srcaddr \"all\"\n        set dstaddr \"all\"\n        set action accept\n        set service \"TCP\" \"UDP\" \"ICMP\" \"ICMPV6\" \"HTTP\" \"HTTPS\" \"SSH\" \"TELNET\" \"SMTP\" \"DNS\" \"junos-dns-tcp\" \"NTP\" \"SNMP\" \"BGP\" \"SYSLOG\" \"FTP\" \"RDP\" \"tcp/8080\" \"udp/5000-5010\"\n        set webfilter-profile \"wf-prof-1\"\n    next\nend\n"
+    },
+    {
+      "name": "rtr-nxos-1",
+      "platform": "CISCO_NXOS",
+      "config": "hostname rtr-nxos-1\nfeature bgp\ninterface Ethernet1/1\n no switchport\n ip address 10.6.0.2/30\n no shutdown\n!\nroute-map RM_NX_IFACE permit 10\n match interface Ethernet1/1\n set metric 77\n!\nrouter bgp 65003\n router-id 192.0.2.4\n address-family ipv4 unicast\n  network 10.33.0.0/24\n neighbor 10.6.0.1\n  remote-as 65001\n  address-family ipv4 unicast\n   route-map RM_NX_IFACE in\n"
+    },
+    {
+      "name": "rtr-junos-1",
+      "platform": "JUNIPER_JUNOS",
+      "config": "set system host-name rtr-junos-1\nset interfaces ge-0/0/0 unit 0 family inet address 10.8.0.2/30\nset interfaces lo0 unit 0 family inet address 192.0.2.5/32\nset routing-options autonomous-system 65004\nset routing-options router-id 192.0.2.5\nset policy-options policy-statement POL_FALLTHROUGH term t1 from route-filter 198.18.99.0/24 exact\nset policy-options policy-statement POL_FALLTHROUGH term t1 then reject\nset policy-options policy-statement POL_ACCEPT term t1 then accept\nset policy-options policy-statement POL_DENY term t1 then reject\nset protocols bgp group EBGP type external\nset protocols bgp group EBGP import POL_FALLTHROUGH\nset protocols bgp group EBGP import POL_ACCEPT\nset protocols bgp group EBGP export POL_FALLTHROUGH\nset protocols bgp group EBGP export POL_ACCEPT\nset protocols bgp group EBGP peer-as 65001\nset protocols bgp group EBGP neighbor 10.8.0.1\n"
+    }
+  ],
+  "layer1_edges": [
+    {
+      "node1": "rtr-ios-a",
+      "iface1": "HundredGigE0/0",
+      "node2": "rtr-xr-b",
+      "iface2": "HundredGigE0/0/0/0"
+    },
+    {
+      "node1": "rtr-ios-a",
+      "iface1": "TenGigabitEthernet0/0",
+      "node2": "fw-forti",
+      "iface2": "port1"
+    },
+    {
+      "node1": "sw-l2-a",
+      "iface1": "FastEthernet0/0",
+      "node2": "sw-l2-b",
+      "iface2": "FastEthernet0/0"
+    },
+    {
+      "node1": "rtr-ios-a",
+      "iface1": "FortyGigabitEthernet0/0",
+      "node2": "rtr-ios-b",
+      "iface2": "GigabitEthernet0/1"
+    },
+    {
+      "node1": "rtr-ios-a",
+      "iface1": "TwentyFiveGigE0/0",
+      "node2": "sw-l2-a",
+      "iface2": "GigabitEthernet0/1"
+    },
+    {
+      "node1": "rtr-ios-a",
+      "iface1": "FiveGigabitEthernet0/0",
+      "node2": "sw-l2-b",
+      "iface2": "GigabitEthernet0/1"
+    },
+    {
+      "node1": "rtr-ios-a",
+      "iface1": "TwoGigabitEthernet0/0",
+      "node2": "fw-forti",
+      "iface2": "port2"
+    },
+    {
+      "node1": "rtr-ios-a",
+      "iface1": "Management0",
+      "node2": "rtr-ios-b",
+      "iface2": "Loopback0"
+    },
+    {
+      "node1": "rtr-ios-a",
+      "iface1": "Serial0/0",
+      "node2": "rtr-xr-b",
+      "iface2": "Loopback0"
+    },
+    {
+      "node1": "rtr-ios-b",
+      "iface1": "GigabitEthernet0/2",
+      "node2": "sw-l2-a",
+      "iface2": "GigabitEthernet0/2"
+    },
+    {
+      "node1": "rtr-ios-a",
+      "iface1": "GigabitEthernet0/0",
+      "node2": "sw-l2-a",
+      "iface2": "GigabitEthernet0/3"
+    },
+    {
+      "node1": "rtr-ios-b",
+      "iface1": "GigabitEthernet0/0",
+      "node2": "sw-l2-b",
+      "iface2": "GigabitEthernet0/3"
+    },
+    {
+      "node1": "rtr-ios-a",
+      "iface1": "GigabitEthernet0/9",
+      "node2": "rtr-ios-b",
+      "iface2": "GigabitEthernet0/9"
+    },
+    {
+      "node1": "rtr-ios-a",
+      "iface1": "FastEthernet0/0",
+      "node2": "rtr-nxos-1",
+      "iface2": "Ethernet1/1"
+    },
+    {
+      "node1": "sw-l2-a",
+      "iface1": "GigabitEthernet0/4",
+      "node2": "sw-l2-b",
+      "iface2": "GigabitEthernet0/4"
+    },
+    {
+      "node1": "sw-l2-a",
+      "iface1": "GigabitEthernet0/4",
+      "node2": "h-qinq",
+      "iface2": "eth0"
+    },
+    {
+      "node1": "rtr-ios-a",
+      "iface1": "AppGigabitEthernet0/0",
+      "node2": "rtr-junos-1",
+      "iface2": "ge-0/0/0.0"
+    }
+  ],
+  "isp_configuration": {
+    "bgpPeers": [
+      {
+        "hostname": "rtr-ios-a",
+        "peerAddress": "198.51.100.254",
+        "ispAttachment": {
+          "interface": "TenGigabitEthernet0/0"
+        }
+      },
+      {
+        "hostname": "missing-border-node",
+        "peerAddress": "198.51.100.250"
+      },
+      {
+        "hostname": "rtr-ios-a",
+        "peerAddress": "198.51.100.249"
+      }
+    ],
+    "filter": {
+      "onlyRemoteAsns": [
+        65500
+      ],
+      "onlyRemoteIps": [
+        "198.51.100.254"
+      ]
+    }
+  },
+  "operational_facts": {
+    "apply_oper_status": true,
+    "devices": {
+      "ghost-device": {
+        "lldp_neighbors": [
+          {
+            "interface": "GigabitEthernet0/0",
+            "neighbor_hostname": "rtr-ios-a",
+            "neighbor_interface": "FastEthernet0/0"
+          }
+        ]
+      },
+      "rtr-ios-a": {
+        "lldp_neighbors": [
+          {
+            "interface": "GigabitEthernet9/9",
+            "neighbor_hostname": "rtr-ios-b",
+            "neighbor_interface": "GigabitEthernet0/1"
+          },
+          {
+            "interface": "FastEthernet0/0",
+            "neighbor_hostname": "ghost-peer",
+            "neighbor_interface": "GigabitEthernet0/0"
+          },
+          {
+            "interface": "FastEthernet0/0",
+            "neighbor_hostname": "rtr-ios-b",
+            "neighbor_interface": "GigabitEthernet8/8"
+          },
+          {
+            "interface": "FastEthernet0/0",
+            "neighbor_hostname": "rtr-ios-a",
+            "neighbor_interface": "FastEthernet0/0"
+          },
+          {
+            "interface": "FastEthernet0/0",
+            "neighbor_hostname": "sw-l2-a",
+            "neighbor_interface": "FastEthernet0/0"
+          }
+        ]
+      }
+    }
+  },
+  "checks": [
+    {
+      "question": "layer1_edges",
+      "params": {},
+      "expect": {
+        "min_rows": 4
+      }
+    },
+    {
+      "question": "layer2_edges",
+      "params": {},
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "question": "layer3_edges",
+      "params": {},
+      "expect": {
+        "min_rows": 2
+      }
+    },
+    {
+      "question": "bgp_edges",
+      "params": {},
+      "expect": {
+        "min_rows": 2
+      }
+    },
+    {
+      "question": "bgp_rib",
+      "params": {},
+      "expect": {
+        "min_rows": 2
+      }
+    },
+    {
+      "question": "routes",
+      "params": {},
+      "expect": {
+        "min_rows": 4
+      }
+    },
+    {
+      "question": "nfv_chains",
+      "params": {},
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "question": "zone_policies",
+      "params": {
+        "nodes": [
+          "fw-forti"
+        ]
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "question": "named_structures",
+      "params": {
+        "nodes": [
+          "rtr-ios-a",
+          "rtr-ios-b"
+        ]
+      },
+      "expect": {
+        "min_rows": 10
+      }
+    },
+    {
+      "question": "defined_structures",
+      "params": {
+        "nodes": [
+          "rtr-ios-a",
+          "rtr-ios-b"
+        ]
+      },
+      "expect": {
+        "min_rows": 10
+      }
+    },
+    {
+      "question": "modeling_coverage",
+      "params": {},
+      "expect": {
+        "min_fleet_coverage_pct": 50.0
+      }
+    },
+    {
+      "question": "test_route_policies",
+      "params": {
+        "nodes": [
+          "rtr-ios-a"
+        ],
+        "policies": [
+          "RM_DEEP_V4"
+        ],
+        "direction": "in",
+        "prefix": "10.10.1.0/24",
+        "as_path": [
+          65002
+        ],
+        "communities": [
+          "65001:9:100",
+          "65002:200"
+        ]
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "question": "test_route_policies",
+      "params": {
+        "nodes": [
+          "rtr-ios-a"
+        ],
+        "policies": [
+          "RM_DEEP_V6"
+        ],
+        "direction": "in",
+        "prefix": "2001:db8:200::/48",
+        "as_path": [
+          65002
+        ]
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "question": "test_route_policies",
+      "params": {
+        "nodes": [
+          "rtr-xr-b"
+        ],
+        "policies": [
+          "RPL_NEGATED_MATCH"
+        ],
+        "direction": "in",
+        "prefix": "10.10.1.0/24",
+        "as_path": [
+          65001
+        ],
+        "communities": [
+          "65001:100"
+        ]
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "question": "test_route_policies",
+      "params": {
+        "nodes": [
+          "rtr-xr-b"
+        ],
+        "policies": [
+          "RPL_NEGATED_MATCH"
+        ],
+        "direction": "in",
+        "prefix": "203.0.113.0/24",
+        "as_path": [
+          65001
+        ],
+        "communities": [
+          "65001:666"
+        ]
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "question": "traceroute",
+      "params": {
+        "start_node": "rtr-ios-a",
+        "src_ip": "198.51.100.1",
+        "dst_ip": "10.50.0.10",
+        "ip_protocol": "tcp",
+        "dst_port": 443,
+        "l7": {
+          "url": "https://bad.evil.example/payload",
+          "http_host": "bad.evil.example"
+        }
+      },
+      "expect": {
+        "dispositions": [
+          "denied_out"
+        ],
+        "forbidden_dispositions": [
+          "accepted",
+          "delivered_to_subnet",
+          "exits_network"
+        ]
+      }
+    },
+    {
+      "question": "traceroute",
+      "params": {
+        "start_node": "rtr-ios-a",
+        "src_ip": "198.51.100.1",
+        "dst_ip": "10.50.0.10",
+        "ip_protocol": "tcp",
+        "dst_port": 443,
+        "l7": {
+          "url": "https://app.allowed.example/home",
+          "http_host": "app.allowed.example"
+        }
+      },
+      "expect": {
+        "dispositions": [
+          "delivered_to_subnet"
+        ],
+        "forbidden_dispositions": [
+          "denied_in",
+          "denied_out",
+          "no_route",
+          "null_routed",
+          "loop",
+          "neighbor_unreachable"
+        ]
+      }
+    },
+    {
+      "question": "test_route_policies",
+      "params": {
+        "nodes": [
+          "rtr-xr-b"
+        ],
+        "policies": [
+          "RPL_NEGATED_MATCH"
+        ],
+        "direction": "in",
+        "prefix": "10.10.1.0/24",
+        "as_path": [
+          65001
+        ],
+        "communities": [
+          "65001:666"
+        ]
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "question": "test_route_policies",
+      "params": {
+        "nodes": [
+          "rtr-xr-b"
+        ],
+        "policies": [
+          "RPL_NEGATED_MATCH"
+        ],
+        "direction": "in",
+        "prefix": "10.10.1.0/24",
+        "as_path": [
+          65002
+        ],
+        "communities": [
+          "65001:100"
+        ]
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "question": "test_route_policies",
+      "params": {
+        "nodes": [
+          "rtr-xr-b"
+        ],
+        "policies": [
+          "RPL_NEGATED_MATCH"
+        ],
+        "direction": "in",
+        "prefix": "10.10.1.0/24",
+        "as_path": [
+          65001,
+          65999
+        ],
+        "communities": [
+          "65001:100"
+        ]
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "question": "test_route_policies",
+      "params": {
+        "nodes": [
+          "rtr-xr-b"
+        ],
+        "policies": [
+          "RPL_NEGATED_MATCH"
+        ],
+        "direction": "in",
+        "prefix": "10.10.1.0/24",
+        "as_path": [],
+        "communities": [
+          "65001:100"
+        ]
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "question": "test_route_policies",
+      "params": {
+        "nodes": [
+          "rtr-xr-b"
+        ],
+        "policies": [
+          "RPL_NEGATED_MATCH"
+        ],
+        "direction": "in",
+        "prefix": "10.10.1.0/24",
+        "as_path": [
+          65001,
+          65002,
+          65003,
+          65004,
+          65005
+        ],
+        "communities": [
+          "65001:100"
+        ]
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "question": "test_route_policies",
+      "params": {
+        "nodes": [
+          "rtr-ios-a"
+        ],
+        "policies": [
+          "RM_DEEP_V6"
+        ],
+        "direction": "in",
+        "prefix": "2001:db8:300::/48",
+        "as_path": [
+          65002
+        ]
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "question": "test_route_policies",
+      "params": {
+        "nodes": [
+          "rtr-ios-a"
+        ],
+        "policies": [
+          "RM_DEEP_V6"
+        ],
+        "direction": "in",
+        "prefix": "2001:db8:999::/48",
+        "as_path": [
+          65002
+        ]
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "question": "test_route_policies",
+      "params": {
+        "nodes": [
+          "rtr-nxos-1"
+        ],
+        "policies": [
+          "RM_NX_IFACE"
+        ],
+        "direction": "in",
+        "prefix": "10.10.1.0/24",
+        "as_path": [
+          65001
+        ]
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "question": "search_route_policies",
+      "params": {
+        "nodes": [
+          "rtr-ios-a"
+        ],
+        "policies": [
+          "RM_DEEP_V6"
+        ],
+        "action": "permit",
+        "input_constraints": {
+          "prefixes": [
+            {
+              "prefix": "2001:db8:200::/48"
+            },
+            {
+              "prefix": "2001:db8:300::/48"
+            },
+            {
+              "prefix": "2001:db8:999::/48"
+            }
+          ]
+        }
+      },
+      "expect": {}
+    },
+    {
+      "question": "search_route_policies",
+      "params": {
+        "nodes": [
+          "rtr-ios-a"
+        ],
+        "policies": [
+          "RM_DEEP_V6"
+        ],
+        "action": "deny",
+        "input_constraints": {
+          "prefixes": [
+            {
+              "prefix": "2001:db8:200::/48"
+            },
+            {
+              "prefix": "2001:db8:300::/48"
+            },
+            {
+              "prefix": "2001:db8:999::/48"
+            }
+          ]
+        }
+      },
+      "expect": {}
+    }
+  ],
+  "perturbations": [
+    {
+      "id": "drop_l1_subiface_parent_link",
+      "condition": "Removing parent L1 edge between rtr-ios-a and rtr-ios-b",
+      "remove_layer1_edges": [
+        {
+          "node1": "rtr-ios-a",
+          "iface1": "GigabitEthernet0/9",
+          "node2": "rtr-ios-b",
+          "iface2": "GigabitEthernet0/9"
+        }
+      ],
+      "checks": [
+        {
+          "question": "layer1_edges",
+          "params": {},
+          "expect": {
+            "min_rows": 3
+          }
+        }
+      ]
+    },
+    {
+      "id": "flip_rm_deep_v4_lp",
+      "condition": "Perturbing local-preference in RM_DEEP_V4",
+      "replace_cli": {
+        "device": "rtr-ios-a",
+        "target": " set local-preference 200",
+        "replacement": " set local-preference 250"
+      },
+      "checks": [
+        {
+          "question": "bgp_rib",
+          "params": {},
+          "expect": {
+            "min_rows": 2
+          }
+        }
+      ]
+    }
+  ],
+  "hosts": [
+    {
+      "name": "h-qinq",
+      "interface": "eth0",
+      "ipv4_addresses": [
+        "10.30.0.10/24"
+      ],
+      "gateway_ipv4": "10.30.0.1"
+    }
+  ]
+}

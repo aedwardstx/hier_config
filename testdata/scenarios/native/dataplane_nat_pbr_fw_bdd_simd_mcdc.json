@@ -1,0 +1,816 @@
+{
+  "schema_version": 1,
+  "name": "dataplane_nat_pbr_fw_bdd_simd_mcdc",
+  "description": "Comprehensive dataplane coverage scenario for NAT44/NAT66, IPv4+IPv6 PBR (next-hop, NextVrf, Null0, unreachable NH), 27-line SIMD+remainder ACL, 11-entry SIMD prefix-list and route-ACL, IPv6 object-group ACLs, 10-rule SIMD-eligible FortiOS zone policy batching + negated/multi-protocol service-group zone policies, egress ACL DeniedOut, ExitsNetwork, and differential reachability MC/DC perturbations.",
+  "provenance": {
+    "source": "native",
+    "license": "Apache-2.0"
+  },
+  "require_identical_neutral_emit": false,
+  "devices": [
+    {
+      "name": "edge-nat-pbr",
+      "platform": "CISCO_IOS",
+      "config": "hostname edge-nat-pbr\nipv6 unicast-routing\nvrf definition PBR_ALT\n  rd 65001:200\nobject-group network OG_V4_LAN\n  172.20.1.0 255.255.255.0\nobject-group network OG_V4_DST\n  203.0.113.0 255.255.255.0\nobject-group network OG_V6_LAN\n  2001:db8:10::/48\n  2001:db8:11::/48\nobject-group network OG_V6_DST\n  2001:db8:300::/48\nobject-group service OG_V6_SVC\n  tcp eq 443\n  tcp range 8080 8090\n  udp eq 53\nobject-group service OG_V4_SVC\n  tcp eq 443\n  udp eq 53\nip access-list extended ACL_SIMD_27\n  10 permit tcp 172.20.1.0 0.0.0.255 any eq 9001\n  20 permit tcp 172.20.1.0 0.0.0.255 any eq 9002\n  30 permit tcp 172.20.1.0 0.0.0.255 any eq 9003\n  40 permit tcp 172.20.1.0 0.0.0.255 any eq 9004\n  50 permit tcp 172.20.1.0 0.0.0.255 any eq 9005\n  60 permit tcp 172.20.1.0 0.0.0.255 any eq 9006\n  70 permit tcp 172.20.1.0 0.0.0.255 any eq 9007\n  80 permit tcp 172.20.1.0 0.0.0.255 any eq 9008\n  90 permit tcp 172.20.1.0 0.0.0.255 any eq 9009\n  100 permit tcp 172.20.1.0 0.0.0.255 any eq 9010\n  110 permit tcp 172.20.1.0 0.0.0.255 any eq 9011\n  120 permit tcp 172.20.1.0 0.0.0.255 any eq 9012\n  130 permit tcp 172.20.1.0 0.0.0.255 any eq 9013\n  140 permit tcp 172.20.1.0 0.0.0.255 any eq 9014\n  150 permit tcp 172.20.1.0 0.0.0.255 any eq 9015\n  160 permit tcp 172.20.1.0 0.0.0.255 any eq 9016\n  170 permit tcp 172.20.1.0 0.0.0.255 any eq 9017\n  180 permit tcp 172.20.1.0 0.0.0.255 any eq 9018\n  190 permit tcp host 172.20.1.10 any eq 9001\n  200 permit object-group OG_V4_SVC object-group OG_V4_LAN object-group OG_V4_DST\n  210 permit tcp any any eq 443 established\n  220 permit tcp any any eq 8080\n  230 permit tcp any any eq 8081\n  240 permit tcp any any eq 8082\n  250 permit tcp any any eq 8083\n  260 permit icmp any any\n  270 permit gre any any\n  280 permit esp any any\n  290 deny tcp any any eq 23\n  300 permit ip any any\nip access-list extended ACL_V4_EGRESS\n  10 deny tcp any any eq 25\n  20 permit ip any any\nip access-list extended ACL_V4_CMP\n  10 permit tcp 172.20.1.0 0.0.0.255 any eq 443\n  20 permit tcp 172.20.1.0 0.0.0.255 any eq 9018\n  30 permit udp 172.20.1.0 0.0.0.255 any eq 53\n  40 deny ip any any\nip access-list extended ACL_NAT_POOL\n  10 permit ip 172.20.1.128 0.0.0.127 any\nip access-list extended ACL_PBR_NH\n  10 permit tcp 172.20.1.0 0.0.0.255 any eq 8080\nip access-list extended ACL_PBR_VRF\n  10 permit tcp 172.20.1.0 0.0.0.255 any eq 8081\nip access-list extended ACL_PBR_NULL\n  10 permit tcp 172.20.1.0 0.0.0.255 any eq 8082\nip access-list extended ACL_PBR_DEAD\n  10 permit tcp 172.20.1.0 0.0.0.255 any eq 8083\nip access-list standard ACL_ROUTE_SIMD_11\n  permit 10.101.0.0 0.0.0.255\n  permit 10.102.0.0 0.0.0.255\n  permit 10.103.0.0 0.0.0.255\n  permit 10.104.0.0 0.0.0.255\n  permit 10.105.0.0 0.0.0.255\n  permit 10.106.0.0 0.0.0.255\n  permit 10.107.0.0 0.0.0.255\n  permit 10.108.0.0 0.0.0.255\n  permit 10.109.0.0 0.0.0.255\n  permit 10.110.0.0 0.0.0.255\n  permit 10.111.0.0 0.0.0.255\nip prefix-list PL_SIMD_11 seq 5 permit 10.201.0.0/24\nip prefix-list PL_SIMD_11 seq 10 permit 10.202.0.0/24\nip prefix-list PL_SIMD_11 seq 15 permit 10.203.0.0/24\nip prefix-list PL_SIMD_11 seq 20 permit 10.204.0.0/24\nip prefix-list PL_SIMD_11 seq 25 permit 10.205.0.0/24\nip prefix-list PL_SIMD_11 seq 30 permit 10.206.0.0/24\nip prefix-list PL_SIMD_11 seq 35 permit 10.207.0.0/24\nip prefix-list PL_SIMD_11 seq 40 permit 10.208.0.0/24\nip prefix-list PL_SIMD_11 seq 45 permit 10.209.0.0/24\nip prefix-list PL_SIMD_11 seq 50 permit 10.210.0.0/24\nip prefix-list PL_SIMD_11 seq 55 permit 10.211.0.0/24\nipv6 access-list ACL_V6_OG\n  permit object-group OG_V6_SVC object-group OG_V6_LAN object-group OG_V6_DST\n  permit tcp 2001:db8:10::/48 any eq 443\n  permit tcp host 2001:db8:10::10 any eq 443\n  permit tcp 2001:db8:10::/48 any eq 8443\n  permit icmp any any\n  deny ipv6 any any\nipv6 access-list ACL_V6_EGRESS\n  deny tcp any any eq 25\n  permit ipv6 any any\nipv6 access-list ACL_V6_NAT66\n  permit ipv6 object-group OG_V6_LAN any\nipv6 access-list ACL_PBR_V6\n  permit tcp object-group OG_V6_LAN any eq 8443\nroute-map PBR_V4_ALL permit 10\n  match ip address ACL_PBR_NH\n  set ip next-hop 10.60.0.2\nroute-map PBR_V4_ALL permit 20\n  match ip address ACL_PBR_VRF\n  set vrf PBR_ALT\nroute-map PBR_V4_ALL permit 30\n  match ip address ACL_PBR_NULL\n  set interface Null0\nroute-map PBR_V4_ALL permit 40\n  match ip address ACL_PBR_DEAD\n  set ip next-hop 192.0.2.254\nroute-map PBR_V6_ALL permit 10\n  match ipv6 address ACL_PBR_V6\n  set ipv6 next-hop 2001:db8:200::2\nroute-map RM_PL_SIMD permit 10\n  match ip address prefix-list PL_SIMD_11\n  set local-preference 200\nroute-map RM_ACL_SIMD permit 10\n  match ip address ACL_ROUTE_SIMD_11\n  set local-preference 180\ninterface GigabitEthernet0/0\n  ip address 172.20.1.1 255.255.255.0\n  ipv6 address 2001:db8:10::1/64\n  ip access-group ACL_SIMD_27 in\n  ipv6 traffic-filter ACL_V6_OG in\n  ip policy route-map PBR_V4_ALL\n  ipv6 policy route-map PBR_V6_ALL\ninterface GigabitEthernet0/1\n  ip address 10.60.0.1 255.255.255.252\n  ip access-group ACL_V4_EGRESS out\ninterface GigabitEthernet0/2\n  ip address 10.60.1.1 255.255.255.252\n  ip access-group ACL_V4_CMP out\ninterface GigabitEthernet0/3\n  vrf forwarding PBR_ALT\n  ip address 10.200.1.1 255.255.255.0\ninterface GigabitEthernet0/4\n  ipv6 address 2001:db8:200::1/64\n  ipv6 traffic-filter ACL_V6_EGRESS out\nip nat pool NAT_POOL_V4 198.51.100.10 198.51.100.20 netmask 255.255.255.0\nip nat inside source static 172.20.1.10 198.51.100.10\nip nat inside source static tcp 172.20.1.20 8443 198.51.100.20 443\nip nat inside source list ACL_NAT_POOL pool NAT_POOL_V4 overload\nip nat inside source list ACL_V6_NAT66 interface GigabitEthernet0/4 overload\nip nat outside source static 203.0.113.10 203.0.113.200\nip route 0.0.0.0 0.0.0.0 10.60.0.2\nip route vrf PBR_ALT 203.0.113.0 255.255.255.0 GigabitEthernet0/3\nipv6 route 2001:db8:300::/48 2001:db8:200::2\nrouter bgp 65001\n  bgp router-id 10.60.0.1\n  neighbor 10.60.1.2 remote-as 65002\n  neighbor 10.60.1.2 route-map RM_PL_SIMD in\n  neighbor 10.60.1.2 route-map RM_ACL_SIMD out\n"
+    },
+    {
+      "name": "fw-simd-zone",
+      "platform": "FORTINET_FORTIOS",
+      "config": "config system global\n    set hostname \"fw-simd-zone\"\nend\nconfig system interface\n    edit \"port1\"\n        set ip 10.60.0.2 255.255.255.252\n        set status up\n    next\n    edit \"port2\"\n        set ip 10.60.2.1 255.255.255.252\n        set status up\n        config ipv6\n            set ip6-address 2001:db8:201::1/64\n        end\n    next\n    edit \"port3\"\n        set status up\n        config ipv6\n            set ip6-address 2001:db8:200::2/64\n        end\n    next\nend\nconfig system zone\n    edit \"TRUST\"\n        set interface \"port1\" \"port3\"\n    next\n    edit \"UNTRUST\"\n        set interface \"port2\"\n    next\nend\nconfig firewall address\n    edit \"all-v4\"\n        set subnet 0.0.0.0 0.0.0.0\n    next\n    edit \"snet-1\"\n        set subnet 10.95.1.0 255.255.255.0\n    next\n    edit \"snet-2\"\n        set subnet 10.95.2.0 255.255.255.0\n    next\n    edit \"snet-3\"\n        set subnet 10.95.3.0 255.255.255.0\n    next\n    edit \"snet-4\"\n        set subnet 10.95.4.0 255.255.255.0\n    next\n    edit \"snet-5\"\n        set subnet 10.95.5.0 255.255.255.0\n    next\n    edit \"snet-6\"\n        set subnet 10.95.6.0 255.255.255.0\n    next\n    edit \"snet-7\"\n        set subnet 10.95.7.0 255.255.255.0\n    next\n    edit \"snet-8\"\n        set subnet 10.95.8.0 255.255.255.0\n    next\n    edit \"snet-9\"\n        set subnet 198.51.100.0 255.255.255.0\n    next\n    edit \"blocked-src\"\n        set subnet 172.20.1.99 255.255.255.255\n    next\n    edit \"blocked-dst\"\n        set subnet 203.0.113.99 255.255.255.255\n    next\n    edit \"wan-net\"\n        set subnet 203.0.113.0 255.255.255.0\n    next\nend\nconfig firewall address6\n    edit \"all-v6\"\n        set ip6 2001:db8::/32\n    next\nend\nconfig firewall service group\n    edit \"GRP-MULTI-PROTO\"\n        set member \"HTTPS\" \"DNS\" \"ALL_ICMP\" \"NTP\" \"tcp/8080-8090\" \"udp/500\"\n    next\nend\nconfig firewall policy\n    edit 1\n        set name \"simd-rule-1\"\n        set srcintf \"TRUST\"\n        set dstintf \"UNTRUST\"\n        set srcaddr \"snet-1\"\n        set dstaddr \"all-v4\"\n        set service \"ALL\"\n        set action accept\n    next\n    edit 2\n        set name \"simd-rule-2\"\n        set srcintf \"TRUST\"\n        set dstintf \"UNTRUST\"\n        set srcaddr \"snet-2\"\n        set dstaddr \"all-v4\"\n        set service \"ALL\"\n        set action accept\n    next\n    edit 3\n        set name \"simd-rule-3\"\n        set srcintf \"TRUST\"\n        set dstintf \"UNTRUST\"\n        set srcaddr \"snet-3\"\n        set dstaddr \"all-v4\"\n        set service \"ALL\"\n        set action accept\n    next\n    edit 4\n        set name \"simd-rule-4\"\n        set srcintf \"TRUST\"\n        set dstintf \"UNTRUST\"\n        set srcaddr \"snet-4\"\n        set dstaddr \"all-v4\"\n        set service \"ALL\"\n        set action accept\n    next\n    edit 5\n        set name \"simd-rule-5\"\n        set srcintf \"TRUST\"\n        set dstintf \"UNTRUST\"\n        set srcaddr \"snet-5\"\n        set dstaddr \"all-v4\"\n        set service \"ALL\"\n        set action accept\n    next\n    edit 6\n        set name \"simd-rule-6\"\n        set srcintf \"TRUST\"\n        set dstintf \"UNTRUST\"\n        set srcaddr \"snet-6\"\n        set dstaddr \"all-v4\"\n        set service \"ALL\"\n        set action accept\n    next\n    edit 7\n        set name \"simd-rule-7\"\n        set srcintf \"TRUST\"\n        set dstintf \"UNTRUST\"\n        set srcaddr \"snet-7\"\n        set dstaddr \"all-v4\"\n        set service \"ALL\"\n        set action accept\n    next\n    edit 8\n        set name \"simd-rule-8\"\n        set srcintf \"TRUST\"\n        set dstintf \"UNTRUST\"\n        set srcaddr \"snet-8\"\n        set dstaddr \"all-v4\"\n        set service \"ALL\"\n        set action accept\n    next\n    edit 9\n        set name \"simd-rule-9-nat\"\n        set srcintf \"TRUST\"\n        set dstintf \"UNTRUST\"\n        set srcaddr \"snet-9\"\n        set dstaddr \"all-v4\"\n        set service \"ALL\"\n        set action accept\n    next\n    edit 10\n        set name \"negate-both-multi-proto\"\n        set srcintf \"TRUST\"\n        set dstintf \"UNTRUST\"\n        set srcaddr \"blocked-src\"\n        set srcaddr-negate enable\n        set dstaddr \"blocked-dst\"\n        set dstaddr-negate enable\n        set service \"GRP-MULTI-PROTO\"\n        set action accept\n    next\n    edit 11\n        set name \"allow-v6-transit\"\n        set srcintf \"TRUST\"\n        set dstintf \"UNTRUST\"\n        set srcaddr \"all\"\n        set dstaddr \"all\"\n        set service \"ALL\"\n        set action accept\n    next\n    edit 12\n        set name \"return-untrust-trust\"\n        set srcintf \"UNTRUST\"\n        set dstintf \"TRUST\"\n        set srcaddr \"all-v4\"\n        set dstaddr \"all-v4\"\n        set service \"ALL\"\n        set action accept\n    next\nend\nconfig router static\n    edit 1\n        set dst 0.0.0.0 0.0.0.0\n        set gateway 10.60.2.2\n        set device \"port2\"\n    next\n    edit 2\n        set dst 172.20.1.0 255.255.255.0\n        set gateway 10.60.0.1\n        set device \"port1\"\n    next\n    edit 3\n        set dst 198.51.100.0 255.255.255.0\n        set gateway 10.60.0.1\n        set device \"port1\"\n    next\nend\nconfig router static6\n    edit 1\n        set dst ::/0\n        set gateway 2001:db8:201::2\n        set device \"port2\"\n    next\n    edit 2\n        set dst 2001:db8:10::/48\n        set gateway 2001:db8:200::1\n        set device \"port3\"\n    next\n    edit 3\n        set dst 2001:db8:200::/48\n        set gateway 2001:db8:200::1\n        set device \"port3\"\n    next\nend\n"
+    },
+    {
+      "name": "core-bgp",
+      "platform": "ARISTA_EOS",
+      "config": "hostname core-bgp\ninterface Ethernet1\n  no switchport\n  ip address 10.60.2.2/30\n  ipv6 address 2001:db8:201::2/64\ninterface Ethernet2\n  no switchport\n  ip address 10.60.1.2/30\ninterface Ethernet3\n  no switchport\n  ip address 203.0.113.1/24\n  ipv6 address 2001:db8:300::1/64\ninterface Ethernet4\n  no switchport\n  ip address 198.18.0.1/24\ninterface Ethernet5\n  no switchport\n  ip address 10.60.5.1/30\nip route 172.20.1.0/24 10.60.2.1\nip route 198.51.100.0/24 10.60.2.1\nip route 198.19.0.0/24 Ethernet4\nip route 203.0.115.0/24 10.60.5.2\nipv6 route 2001:db8:10::/48 2001:db8:201::1\nipv6 route 2001:db8:200::/48 2001:db8:201::1\nrouter bgp 65002\n  router-id 10.60.2.2\n  neighbor 10.60.1.1 remote-as 65001\n  network 10.201.0.0/24\n  network 10.209.0.0/24\n  network 10.250.0.0/24\n  network 10.101.0.0/24\n  network 10.110.0.0/24\n"
+    },
+    {
+      "name": "pa-simd-fw",
+      "platform": "PALO_ALTO",
+      "config": "set deviceconfig system hostname pa-simd-fw\nset network interface ethernet ethernet1/1 layer3 ip 10.60.5.2/30\nset network interface ethernet ethernet1/2 layer3 ip 203.0.115.1/24\nset vsys vsys1 zone TRUST network layer3 [ ethernet1/1 ]\nset vsys vsys1 zone DMZ network layer3 [ ethernet1/2 ]\nset vsys vsys1 rulebase security rules r1 from [ TRUST ]\nset vsys vsys1 rulebase security rules r1 to [ DMZ ]\nset vsys vsys1 rulebase security rules r1 source [ 10.95.1.0/24 ]\nset vsys vsys1 rulebase security rules r1 destination [ 203.0.115.0/24 ]\nset vsys vsys1 rulebase security rules r1 service [ any ]\nset vsys vsys1 rulebase security rules r1 action allow\nset vsys vsys1 rulebase security rules r2 from [ TRUST ]\nset vsys vsys1 rulebase security rules r2 to [ DMZ ]\nset vsys vsys1 rulebase security rules r2 source [ 10.95.2.0/24 ]\nset vsys vsys1 rulebase security rules r2 destination [ 203.0.115.0/24 ]\nset vsys vsys1 rulebase security rules r2 service [ any ]\nset vsys vsys1 rulebase security rules r2 action allow\nset vsys vsys1 rulebase security rules r3 from [ TRUST ]\nset vsys vsys1 rulebase security rules r3 to [ DMZ ]\nset vsys vsys1 rulebase security rules r3 source [ 10.95.3.0/24 ]\nset vsys vsys1 rulebase security rules r3 destination [ 203.0.115.0/24 ]\nset vsys vsys1 rulebase security rules r3 service [ any ]\nset vsys vsys1 rulebase security rules r3 action allow\nset vsys vsys1 rulebase security rules r4 from [ TRUST ]\nset vsys vsys1 rulebase security rules r4 to [ DMZ ]\nset vsys vsys1 rulebase security rules r4 source [ 10.95.4.0/24 ]\nset vsys vsys1 rulebase security rules r4 destination [ 203.0.115.0/24 ]\nset vsys vsys1 rulebase security rules r4 service [ any ]\nset vsys vsys1 rulebase security rules r4 action allow\nset vsys vsys1 rulebase security rules r5 from [ TRUST ]\nset vsys vsys1 rulebase security rules r5 to [ DMZ ]\nset vsys vsys1 rulebase security rules r5 source [ 10.95.5.0/24 ]\nset vsys vsys1 rulebase security rules r5 destination [ 203.0.115.0/24 ]\nset vsys vsys1 rulebase security rules r5 service [ any ]\nset vsys vsys1 rulebase security rules r5 action allow\nset vsys vsys1 rulebase security rules r6 from [ TRUST ]\nset vsys vsys1 rulebase security rules r6 to [ DMZ ]\nset vsys vsys1 rulebase security rules r6 source [ 10.95.6.0/24 ]\nset vsys vsys1 rulebase security rules r6 destination [ 203.0.115.0/24 ]\nset vsys vsys1 rulebase security rules r6 service [ any ]\nset vsys vsys1 rulebase security rules r6 action allow\nset vsys vsys1 rulebase security rules r7 from [ TRUST ]\nset vsys vsys1 rulebase security rules r7 to [ DMZ ]\nset vsys vsys1 rulebase security rules r7 source [ 10.95.7.0/24 ]\nset vsys vsys1 rulebase security rules r7 destination [ 203.0.115.0/24 ]\nset vsys vsys1 rulebase security rules r7 service [ any ]\nset vsys vsys1 rulebase security rules r7 action allow\nset vsys vsys1 rulebase security rules r8 from [ TRUST ]\nset vsys vsys1 rulebase security rules r8 to [ DMZ ]\nset vsys vsys1 rulebase security rules r8 source [ 10.95.8.0/24 ]\nset vsys vsys1 rulebase security rules r8 destination [ 203.0.115.0/24 ]\nset vsys vsys1 rulebase security rules r8 service [ any ]\nset vsys vsys1 rulebase security rules r8 action allow\nset vsys vsys1 rulebase security rules r9 from [ TRUST ]\nset vsys vsys1 rulebase security rules r9 to [ DMZ ]\nset vsys vsys1 rulebase security rules r9 source [ 198.51.100.0/24 ]\nset vsys vsys1 rulebase security rules r9 destination [ 203.0.115.0/24 ]\nset vsys vsys1 rulebase security rules r9 service [ any ]\nset vsys vsys1 rulebase security rules r9 action allow\nset vsys vsys1 rulebase security rules r10 from [ TRUST ]\nset vsys vsys1 rulebase security rules r10 to [ DMZ ]\nset vsys vsys1 rulebase security rules r10 source [ 172.20.1.0/24 ]\nset vsys vsys1 rulebase security rules r10 destination [ 203.0.115.0/24 ]\nset vsys vsys1 rulebase security rules r10 service [ service-https ]\nset vsys vsys1 rulebase security rules r10 action allow\nset network virtual-router default routing-table ip static-route default destination 0.0.0.0/0\nset network virtual-router default routing-table ip static-route default nexthop ip-address 10.60.5.1\n"
+    }
+  ],
+  "hosts": [
+    {
+      "name": "lan-client",
+      "interface": "eth0",
+      "ipv4_addresses": [
+        "172.20.1.10/24"
+      ],
+      "ipv6_addresses": [
+        "2001:db8:10::10/64"
+      ],
+      "gateway_ipv4": "172.20.1.1",
+      "gateway_ipv6": "2001:db8:10::1"
+    },
+    {
+      "name": "lan-pool-client",
+      "interface": "eth0",
+      "ipv4_addresses": [
+        "172.20.1.130/24"
+      ],
+      "gateway_ipv4": "172.20.1.1"
+    },
+    {
+      "name": "wan-server",
+      "interface": "eth0",
+      "ipv4_addresses": [
+        "203.0.113.10/24"
+      ],
+      "ipv6_addresses": [
+        "2001:db8:300::10/64"
+      ],
+      "gateway_ipv4": "203.0.113.1",
+      "gateway_ipv6": "2001:db8:300::1"
+    },
+    {
+      "name": "pa-server",
+      "interface": "eth0",
+      "ipv4_addresses": [
+        "203.0.115.10/24"
+      ],
+      "gateway_ipv4": "203.0.115.1"
+    }
+  ],
+  "layer1_edges": [
+    {
+      "node1": "lan-client",
+      "iface1": "eth0",
+      "node2": "edge-nat-pbr",
+      "iface2": "GigabitEthernet0/0"
+    },
+    {
+      "node1": "lan-pool-client",
+      "iface1": "eth0",
+      "node2": "edge-nat-pbr",
+      "iface2": "GigabitEthernet0/0"
+    },
+    {
+      "node1": "edge-nat-pbr",
+      "iface1": "GigabitEthernet0/1",
+      "node2": "fw-simd-zone",
+      "iface2": "port1"
+    },
+    {
+      "node1": "edge-nat-pbr",
+      "iface1": "GigabitEthernet0/4",
+      "node2": "fw-simd-zone",
+      "iface2": "port3"
+    },
+    {
+      "node1": "edge-nat-pbr",
+      "iface1": "GigabitEthernet0/2",
+      "node2": "core-bgp",
+      "iface2": "Ethernet2"
+    },
+    {
+      "node1": "fw-simd-zone",
+      "iface1": "port2",
+      "node2": "core-bgp",
+      "iface2": "Ethernet1"
+    },
+    {
+      "node1": "core-bgp",
+      "iface1": "Ethernet3",
+      "node2": "wan-server",
+      "iface2": "eth0"
+    },
+    {
+      "node1": "core-bgp",
+      "iface1": "Ethernet5",
+      "node2": "pa-simd-fw",
+      "iface2": "ethernet1/1"
+    },
+    {
+      "node1": "pa-simd-fw",
+      "iface1": "ethernet1/2",
+      "node2": "pa-server",
+      "iface2": "eth0"
+    }
+  ],
+  "checks": [
+    {
+      "question": "traceroute",
+      "params": {
+        "start_node": "lan-client",
+        "src_ip": "172.20.1.10",
+        "dst_ip": "203.0.113.10",
+        "ip_protocol": "tcp",
+        "src_port": 51000,
+        "dst_port": 443
+      },
+      "expect": {
+        "disposition": "accepted"
+      }
+    },
+    {
+      "question": "traceroute",
+      "params": {
+        "start_node": "lan-pool-client",
+        "src_ip": "172.20.1.130",
+        "dst_ip": "203.0.113.10",
+        "ip_protocol": "tcp",
+        "src_port": 51001,
+        "dst_port": 9018
+      },
+      "expect": {
+        "disposition": "accepted"
+      }
+    },
+    {
+      "question": "traceroute",
+      "params": {
+        "start_node": "lan-client",
+        "src_ip": "172.20.1.10",
+        "dst_ip": "203.0.113.10",
+        "ip_protocol": "tcp",
+        "src_port": 51002,
+        "dst_port": 8080
+      },
+      "expect": {
+        "disposition": "accepted"
+      }
+    },
+    {
+      "question": "traceroute",
+      "params": {
+        "start_node": "lan-client",
+        "src_ip": "172.20.1.10",
+        "dst_ip": "203.0.113.10",
+        "ip_protocol": "tcp",
+        "src_port": 51003,
+        "dst_port": 8081
+      },
+      "expect": {
+        "disposition": "exits_network"
+      }
+    },
+    {
+      "question": "traceroute",
+      "params": {
+        "start_node": "lan-client",
+        "src_ip": "172.20.1.10",
+        "dst_ip": "203.0.113.10",
+        "ip_protocol": "tcp",
+        "src_port": 51004,
+        "dst_port": 8082
+      },
+      "expect": {
+        "disposition": "null_routed"
+      }
+    },
+    {
+      "question": "traceroute",
+      "params": {
+        "start_node": "lan-client",
+        "src_ip": "172.20.1.10",
+        "dst_ip": "198.19.0.10",
+        "ip_protocol": "tcp",
+        "src_port": 51005,
+        "dst_port": 8081
+      },
+      "expect": {
+        "disposition": "no_route"
+      }
+    },
+    {
+      "question": "traceroute",
+      "params": {
+        "start_node": "lan-client",
+        "src_ip": "172.20.1.10",
+        "dst_ip": "203.0.113.10",
+        "ip_protocol": "tcp",
+        "src_port": 51005,
+        "dst_port": 8083
+      },
+      "expect": {
+        "disposition": "accepted"
+      }
+    },
+    {
+      "question": "traceroute",
+      "params": {
+        "start_node": "lan-client",
+        "src_ip": "172.20.1.10",
+        "dst_ip": "203.0.113.10",
+        "ip_protocol": "tcp",
+        "src_port": 51006,
+        "dst_port": 25
+      },
+      "expect": {
+        "disposition": "denied_out"
+      }
+    },
+    {
+      "question": "traceroute",
+      "params": {
+        "start_node": "lan-client",
+        "src_ip": "172.20.1.10",
+        "dst_ip": "203.0.113.10",
+        "ip_protocol": "tcp",
+        "src_port": 51007,
+        "dst_port": 23
+      },
+      "expect": {
+        "disposition": "denied_in"
+      }
+    },
+    {
+      "question": "traceroute",
+      "params": {
+        "start_node": "lan-client",
+        "src_ip": "172.20.1.10",
+        "dst_ip": "198.19.0.10",
+        "ip_protocol": "tcp",
+        "src_port": 51008,
+        "dst_port": 443
+      },
+      "expect": {
+        "disposition": "exits_network"
+      }
+    },
+    {
+      "question": "traceroute",
+      "params": {
+        "start_node": "edge-nat-pbr",
+        "start_interface": "GigabitEthernet0/0",
+        "src_ip": "10.95.3.10",
+        "dst_ip": "203.0.113.10",
+        "ip_protocol": "tcp",
+        "src_port": 51009,
+        "dst_port": 443
+      },
+      "expect": {
+        "disposition": "accepted"
+      }
+    },
+    {
+      "question": "traceroute",
+      "params": {
+        "start_node": "edge-nat-pbr",
+        "start_interface": "GigabitEthernet0/0",
+        "src_ip": "172.20.1.50",
+        "dst_ip": "203.0.113.10",
+        "ip_protocol": "udp",
+        "src_port": 51050,
+        "dst_port": 53
+      },
+      "expect": {
+        "disposition": "accepted"
+      }
+    },
+    {
+      "question": "traceroute",
+      "params": {
+        "start_node": "edge-nat-pbr",
+        "start_interface": "GigabitEthernet0/0",
+        "src_ip": "172.20.1.50",
+        "dst_ip": "203.0.113.10",
+        "ip_protocol": "udp",
+        "src_port": 51051,
+        "dst_port": 500
+      },
+      "expect": {
+        "disposition": "accepted"
+      }
+    },
+    {
+      "question": "traceroute",
+      "params": {
+        "start_node": "lan-client",
+        "src_ip": "2001:db8:10::10",
+        "dst_ip": "2001:db8:300::10",
+        "ip_protocol": "tcp",
+        "src_port": 51010,
+        "dst_port": 443
+      },
+      "expect": {
+        "disposition": "accepted"
+      }
+    },
+    {
+      "question": "traceroute",
+      "params": {
+        "start_node": "lan-client",
+        "src_ip": "2001:db8:10::10",
+        "dst_ip": "2001:db8:300::10",
+        "ip_protocol": "tcp",
+        "src_port": 51011,
+        "dst_port": 8443
+      },
+      "expect": {
+        "disposition": "accepted"
+      }
+    },
+    {
+      "question": "traceroute",
+      "params": {
+        "start_node": "core-bgp",
+        "src_ip": "10.95.3.10",
+        "dst_ip": "203.0.115.10",
+        "ip_protocol": "tcp",
+        "src_port": 51090,
+        "dst_port": 443
+      },
+      "expect": {
+        "disposition": "accepted"
+      }
+    },
+    {
+      "question": "traceroute",
+      "params": {
+        "start_node": "core-bgp",
+        "src_ip": "198.51.100.10",
+        "dst_ip": "203.0.115.10",
+        "ip_protocol": "tcp",
+        "src_port": 51091,
+        "dst_port": 443
+      },
+      "expect": {
+        "disposition": "accepted"
+      }
+    },
+    {
+      "question": "bidirectional_traceroute",
+      "params": {
+        "start_node": "lan-client",
+        "src_ip": "172.20.1.10",
+        "dst_ip": "203.0.113.10",
+        "ip_protocol": "tcp",
+        "src_port": 52000,
+        "dst_port": 443
+      },
+      "expect": {
+        "min_rows": 1,
+        "dispositions": [
+          "accepted"
+        ],
+        "forbidden_dispositions": [
+          "denied_in",
+          "denied_out",
+          "no_route",
+          "null_routed",
+          "loop",
+          "neighbor_unreachable"
+        ]
+      }
+    },
+    {
+      "question": "reachability",
+      "params": {
+        "start_node": "edge-nat-pbr",
+        "start_interface": "GigabitEthernet0/0",
+        "src_ips": "172.20.1.0/24",
+        "dst_ips": "203.0.113.0/24",
+        "ip_protocol": "tcp",
+        "dst_port": 443
+      },
+      "expect": {
+        "min_rows": 1,
+        "disposition": "accepted"
+      }
+    },
+    {
+      "question": "reachability",
+      "params": {
+        "start_node": "edge-nat-pbr",
+        "start_interface": "GigabitEthernet0/0",
+        "src_ips": "172.20.1.0/24",
+        "dst_ips": "203.0.113.0/24",
+        "ip_protocol": "tcp",
+        "dst_port": 8081
+      },
+      "expect": {
+        "min_rows": 1,
+        "dispositions": [
+          "exits_network"
+        ],
+        "forbidden_dispositions": [
+          "denied_in",
+          "denied_out",
+          "no_route",
+          "null_routed",
+          "loop",
+          "neighbor_unreachable"
+        ]
+      }
+    },
+    {
+      "question": "reachability",
+      "params": {
+        "start_node": "edge-nat-pbr",
+        "start_interface": "GigabitEthernet0/0",
+        "src_ips": "172.20.1.0/24",
+        "dst_ips": "203.0.113.0/24",
+        "ip_protocol": "tcp",
+        "dst_port": 25
+      },
+      "expect": {
+        "min_rows": 1,
+        "dispositions": [
+          "denied_out"
+        ],
+        "forbidden_dispositions": [
+          "accepted",
+          "delivered_to_subnet",
+          "exits_network"
+        ]
+      }
+    },
+    {
+      "question": "reachability",
+      "params": {
+        "start_node": "edge-nat-pbr",
+        "start_interface": "GigabitEthernet0/0",
+        "family": "ipv6",
+        "src_ipv6": "2001:db8:10::/48",
+        "dst_ipv6": "2001:db8:300::/48",
+        "ip_protocol": "tcp",
+        "dst_port": 443
+      },
+      "expect": {
+        "min_rows": 1,
+        "disposition": "accepted"
+      }
+    },
+    {
+      "question": "reachability",
+      "params": {
+        "start_node": "edge-nat-pbr",
+        "start_interface": "GigabitEthernet0/0",
+        "family": "ipv6",
+        "src_ipv6": "2001:db8:10::/48",
+        "dst_ipv6": "2001:db8:300::/48",
+        "ip_protocol": "tcp",
+        "dst_port": 8443
+      },
+      "expect": {
+        "min_rows": 1,
+        "disposition": "accepted"
+      }
+    },
+    {
+      "question": "bidirectional_reachability",
+      "params": {
+        "start_node": "lan-client",
+        "src_ips": "172.20.1.10/32",
+        "dst_ips": "203.0.113.10/32",
+        "ip_protocol": "tcp",
+        "dst_port": 443
+      },
+      "expect": {
+        "min_rows": 1,
+        "dispositions": [
+          "accepted"
+        ],
+        "forbidden_dispositions": [
+          "denied_in",
+          "denied_out",
+          "no_route",
+          "null_routed",
+          "loop",
+          "neighbor_unreachable"
+        ],
+        "contains_rows": [
+          {
+            "Bidirectional_Success": true
+          }
+        ]
+      }
+    },
+    {
+      "question": "search_filters",
+      "params": {
+        "nodes": [
+          "edge-nat-pbr"
+        ],
+        "filters": [
+          "ACL_SIMD_27"
+        ],
+        "action": "permit",
+        "ip_protocol": "tcp",
+        "dst_port": 9018
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "question": "search_filters",
+      "params": {
+        "nodes": [
+          "edge-nat-pbr"
+        ],
+        "filters": [
+          "ACL_V6_OG"
+        ],
+        "family": "ipv6",
+        "action": "permit",
+        "src_ipv6": "2001:db8:10::/48",
+        "ip_protocol": "tcp",
+        "dst_port": 443
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "question": "test_filters",
+      "params": {
+        "nodes": [
+          "edge-nat-pbr"
+        ],
+        "filters": [
+          "ACL_SIMD_27"
+        ],
+        "src_ip": "172.20.1.10",
+        "dst_ip": "203.0.113.10",
+        "ip_protocol": "tcp",
+        "src_port": 51000,
+        "dst_port": 9018
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "question": "compare_filters",
+      "params": {
+        "nodes": [
+          "edge-nat-pbr"
+        ],
+        "filters": [
+          "ACL_SIMD_27"
+        ],
+        "reference_filter": "ACL_V4_CMP"
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "question": "filter_line_reachability",
+      "params": {
+        "nodes": [
+          "edge-nat-pbr"
+        ]
+      },
+      "expect": {
+        "min_rows": 2
+      }
+    },
+    {
+      "question": "test_route_policies",
+      "params": {
+        "nodes": [
+          "edge-nat-pbr"
+        ],
+        "policies": [
+          "RM_PL_SIMD"
+        ],
+        "prefix": "10.203.0.0/24"
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "question": "test_route_policies",
+      "params": {
+        "nodes": [
+          "edge-nat-pbr"
+        ],
+        "policies": [
+          "RM_PL_SIMD"
+        ],
+        "prefix": "10.210.0.0/24"
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "question": "test_route_policies",
+      "params": {
+        "nodes": [
+          "edge-nat-pbr"
+        ],
+        "policies": [
+          "RM_PL_SIMD"
+        ],
+        "prefix": "10.250.0.0/24"
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "question": "test_route_policies",
+      "params": {
+        "nodes": [
+          "edge-nat-pbr"
+        ],
+        "policies": [
+          "RM_ACL_SIMD"
+        ],
+        "prefix": "10.103.0.0/24"
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "question": "test_route_policies",
+      "params": {
+        "nodes": [
+          "edge-nat-pbr"
+        ],
+        "policies": [
+          "RM_ACL_SIMD"
+        ],
+        "prefix": "10.110.0.0/24"
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "question": "nat_rules",
+      "params": {
+        "nodes": [
+          "edge-nat-pbr"
+        ]
+      },
+      "expect": {
+        "min_rows": 4
+      }
+    },
+    {
+      "question": "zone_policies",
+      "params": {
+        "nodes": [
+          "fw-simd-zone"
+        ]
+      },
+      "expect": {
+        "min_rows": 10
+      }
+    },
+    {
+      "question": "detect_loops",
+      "params": {},
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "question": "multipath_consistency",
+      "params": {},
+      "expect": {
+        "row_count": 0
+      }
+    }
+  ],
+  "perturbations": [
+    {
+      "id": "mcdc_flip_egress_acl_diff_reach",
+      "condition": "Permit TCP 25 and deny TCP 443 on egress ACL to trigger both increased and decreased differential reachability",
+      "replace_cli": {
+        "device": "edge-nat-pbr",
+        "target": "ip access-list extended ACL_V4_EGRESS\n  10 deny tcp any any eq 25\n  20 permit ip any any",
+        "replacement": "ip access-list extended ACL_V4_EGRESS\n  10 deny tcp any any eq 443\n  20 permit ip any any"
+      },
+      "checks": [
+        {
+          "question": "reachability",
+          "params": {
+            "start_node": "edge-nat-pbr",
+            "start_interface": "GigabitEthernet0/0",
+            "src_ips": "172.20.1.0/24",
+            "dst_ips": "203.0.113.0/24",
+            "ip_protocol": "tcp"
+          },
+          "expect": {
+            "min_rows": 1,
+            "disposition": "accepted"
+          }
+        },
+        {
+          "question": "traceroute",
+          "params": {
+            "start_node": "lan-client",
+            "src_ip": "172.20.1.10",
+            "dst_ip": "203.0.113.10",
+            "ip_protocol": "tcp",
+            "src_port": 51006,
+            "dst_port": 25
+          },
+          "expect": {
+            "disposition": "accepted"
+          }
+        },
+        {
+          "question": "traceroute",
+          "params": {
+            "start_node": "lan-client",
+            "src_ip": "172.20.1.10",
+            "dst_ip": "203.0.113.10",
+            "ip_protocol": "tcp",
+            "src_port": 51000,
+            "dst_port": 443
+          },
+          "expect": {
+            "disposition": "denied_out"
+          }
+        }
+      ]
+    },
+    {
+      "id": "mcdc_flip_v6_egress_acl",
+      "condition": "Deny TCP 443 on IPv6 egress ACL to exercise IPv6 DeniedOut and differential reachability",
+      "replace_cli": {
+        "device": "edge-nat-pbr",
+        "target": "ipv6 access-list ACL_V6_EGRESS\n  deny tcp any any eq 25\n  permit ipv6 any any",
+        "replacement": "ipv6 access-list ACL_V6_EGRESS\n  deny tcp any any eq 443\n  permit ipv6 any any"
+      },
+      "checks": [
+        {
+          "question": "reachability",
+          "params": {
+            "start_node": "edge-nat-pbr",
+            "start_interface": "GigabitEthernet0/0",
+            "family": "ipv6",
+            "src_ipv6": "2001:db8:10::/48",
+            "dst_ipv6": "2001:db8:300::/48",
+            "ip_protocol": "tcp",
+            "dst_port": 443
+          },
+          "expect": {
+            "min_rows": 1,
+            "dispositions": [
+              "denied_out"
+            ],
+            "forbidden_dispositions": [
+              "accepted",
+              "delivered_to_subnet",
+              "exits_network"
+            ]
+          }
+        },
+        {
+          "question": "traceroute",
+          "params": {
+            "start_node": "lan-client",
+            "src_ip": "2001:db8:10::10",
+            "dst_ip": "2001:db8:300::10",
+            "ip_protocol": "tcp",
+            "src_port": 51010,
+            "dst_port": 443
+          },
+          "expect": {
+            "disposition": "denied_out"
+          }
+        }
+      ]
+    }
+  ]
+}

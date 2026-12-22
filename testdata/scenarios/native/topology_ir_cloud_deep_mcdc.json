@@ -1,0 +1,587 @@
+{
+  "schema_version": 1,
+  "name": "topology_ir_cloud_deep_mcdc",
+  "description": "Deep L2 switching (LACP port-channels, MLAG, STP root/priorities, native/allowed/all-active VLAN trunks, access ports, routed perimeter, operational_facts), IR routing policy fast-paths (8-chunk SIMD prefix-list and IPv4 ACL matching, IPv6 ACL route-map matching, bracketed expanded community regex, match interface), and multi-cloud AWS (VpcPeeringConnections, TGW+DXGW association, ENI targets with implicit main route table, Client VPN 0.0.0.0/0, UDP/ICMP SGs), Azure (embedded VNet peerings, gateway transit, Azure Firewall ICMP/any/port-ranges/empty-addrs, UDP/ICMP NSGs and LBs), and GCP (default firewall priority, INACTIVE peering, implicit VPC subnetwork, NIC-less instance, Cloud Router, Forwarding Rules), with MC/DC perturbations.",
+  "provenance": {
+    "source": "native",
+    "license": "Apache-2.0"
+  },
+  "require_identical_neutral_emit": false,
+  "devices": [
+    {
+      "name": "leaf-sw1",
+      "platform": "ARISTA_EOS",
+      "config": "hostname leaf-sw1\nvlan 10\n  name USERS\nvlan 20\n  name SERVERS\nvlan 30\n  name VOICE\nvlan 4094\n  name MLAG_PEER\nspanning-tree mode rapid-pvst\nspanning-tree vlan 10 priority 4096\nspanning-tree vlan 20 priority 4096\ninterface Ethernet1\n  channel-group 1 mode active\ninterface Ethernet2\n  channel-group 1 mode active\ninterface Ethernet3\n  switchport mode trunk\n  switchport trunk native vlan 10\ninterface Ethernet4\n  switchport mode trunk\n  switchport trunk allowed vlan 10,20,30,4094\ninterface Ethernet5\n  no switchport\n  ip address 10.200.1.1/30\ninterface Port-Channel1\n  switchport mode trunk\n  switchport trunk native vlan 10\n  switchport trunk allowed vlan 10,20,30\ninterface Vlan10\n  ip address 10.10.10.1/24\ninterface Vlan20\n  ip address 10.10.20.1/24\ninterface Vlan4094\n  ip address 10.255.254.1/30\nmlag configuration\n  domain-id DC-LEAF\n  local-interface Vlan4094\n  peer-address 10.255.254.2\n  peer-link Ethernet4\n"
+    },
+    {
+      "name": "leaf-sw2",
+      "platform": "ARISTA_EOS",
+      "config": "hostname leaf-sw2\nvlan 10\n  name USERS\nvlan 20\n  name SERVERS\nvlan 30\n  name VOICE\nvlan 4094\n  name MLAG_PEER\nspanning-tree mode rapid-pvst\nspanning-tree vlan 10 priority 8192\nspanning-tree vlan 20 priority 8192\ninterface Ethernet1\n  switchport mode trunk\n  switchport trunk native vlan 10\n  switchport trunk allowed vlan 10,20,30\ninterface Ethernet3\n  switchport mode trunk\n  switchport trunk native vlan 10\ninterface Ethernet4\n  switchport mode trunk\n  switchport trunk allowed vlan 10,20,30,4094\ninterface Vlan10\n  ip address 10.10.10.2/24\ninterface Vlan20\n  ip address 10.10.20.2/24\ninterface Vlan4094\n  ip address 10.255.254.2/30\nmlag configuration\n  domain-id DC-LEAF\n  local-interface Vlan4094\n  peer-address 10.255.254.1\n  peer-link Ethernet4\n"
+    },
+    {
+      "name": "access-sw1",
+      "platform": "CISCO_IOS",
+      "config": "hostname access-sw1\nvlan 10\n  name USERS\nvlan 20\n  name SERVERS\nvlan 30\n  name VOICE\nspanning-tree mode rapid-pvst\nspanning-tree vlan 10 priority 32768\nspanning-tree extend system-id\ninterface GigabitEthernet0/1\n  channel-group 1 mode active\ninterface GigabitEthernet0/2\n  channel-group 1 mode active\ninterface GigabitEthernet0/3\n  switchport mode trunk\n  switchport trunk native vlan 10\n  switchport trunk allowed vlan 10,20,30\ninterface GigabitEthernet0/4\n  switchport mode access\n  switchport access vlan 10\n  spanning-tree bpduguard enable\ninterface Port-Channel1\n  switchport mode trunk\n  switchport trunk native vlan 10\n  switchport trunk allowed vlan 10,20,30\ninterface Vlan10\n  ip address 10.10.10.3 255.255.255.0\n"
+    },
+    {
+      "name": "wan-core",
+      "platform": "CISCO_IOS",
+      "config": "hostname wan-core\nip prefix-list PL_LARGE_10 seq 10 permit 10.100.1.0/24\nip prefix-list PL_LARGE_10 seq 20 permit 10.100.2.0/24\nip prefix-list PL_LARGE_10 seq 30 permit 10.100.3.0/24\nip prefix-list PL_LARGE_10 seq 40 permit 10.100.4.0/24\nip prefix-list PL_LARGE_10 seq 50 deny 10.100.5.0/24\nip prefix-list PL_LARGE_10 seq 60 permit 10.100.6.0/24\nip prefix-list PL_LARGE_10 seq 70 permit 10.100.7.0/24\nip prefix-list PL_LARGE_10 seq 80 permit 10.100.8.0/24\nip prefix-list PL_LARGE_10 seq 90 permit 10.100.9.0/24\nip prefix-list PL_LARGE_10 seq 100 permit 10.100.10.0/24\nip access-list standard ACL_LARGE_10\n  10 permit 10.101.1.0 0.0.0.255\n  20 permit 10.101.2.0 0.0.0.255\n  30 permit 10.101.3.0 0.0.0.255\n  40 permit 10.101.4.0 0.0.0.255\n  50 deny 10.101.5.0 0.0.0.255\n  60 permit 10.101.6.0 0.0.0.255\n  70 permit 10.101.7.0 0.0.0.255\n  80 permit 10.101.8.0 0.0.0.255\n  90 permit 10.101.9.0 0.0.0.255\n  100 permit 10.101.10.0 0.0.0.255\nipv6 access-list ACL_V6_ROUTE\n  permit ipv6 2001:db8:100::/48 any\n  deny ipv6 2001:db8:200::/48 any\nip community-list expanded EXP_BRACKET permit 65001:[1-9][0-9]*\nroute-map RM_SIMD_PL permit 10\n  match ip address prefix-list PL_LARGE_10\n  set local-preference 200\nroute-map RM_SIMD_ACL permit 10\n  match ip address ACL_LARGE_10\n  set metric 50\nroute-map RM_V6_ACL permit 10\n  match ipv6 address ACL_V6_ROUTE\n  set local-preference 250\nroute-map RM_EXP_COMM permit 10\n  match community EXP_BRACKET\n  set local-preference 300\nroute-map RM_IFACE permit 10\n  match interface GigabitEthernet0/0\n  set metric 10\ninterface GigabitEthernet0/0\n  ip address 10.200.1.2 255.255.255.252\n  ipv6 address 2001:db8:200::2/64\ninterface GigabitEthernet0/1\n  ip address 169.254.50.2 255.255.255.252\ninterface GigabitEthernet0/2\n  ip address 169.254.60.2 255.255.255.252\ninterface GigabitEthernet0/3\n  ip address 169.254.70.2 255.255.255.252\ninterface Loopback0\n  ip address 10.255.0.10 255.255.255.255\nrouter bgp 65001\n  bgp router-id 10.255.0.10\n  neighbor 169.254.50.1 remote-as 64512\n  neighbor 169.254.50.1 route-map RM_SIMD_PL in\n  neighbor 169.254.50.1 route-map RM_SIMD_ACL out\n  neighbor 169.254.60.1 remote-as 65515\n  neighbor 169.254.60.1 route-map RM_EXP_COMM in\n  neighbor 169.254.60.1 route-map RM_V6_ACL out\n  neighbor 169.254.70.1 remote-as 64513\n  neighbor 169.254.70.1 route-map RM_IFACE in\n  network 10.100.1.0 mask 255.255.255.0\n  network 10.100.9.0 mask 255.255.255.0\n"
+    }
+  ],
+  "layer1_edges": [
+    { "node1": "leaf-sw1", "iface1": "Ethernet1", "node2": "access-sw1", "iface2": "GigabitEthernet0/1" },
+    { "node1": "leaf-sw1", "iface1": "Ethernet2", "node2": "access-sw1", "iface2": "GigabitEthernet0/2" },
+    { "node1": "leaf-sw1", "iface1": "Ethernet3", "node2": "leaf-sw2", "iface2": "Ethernet3" },
+    { "node1": "leaf-sw1", "iface1": "Ethernet4", "node2": "leaf-sw2", "iface2": "Ethernet4" },
+    { "node1": "leaf-sw2", "iface1": "Ethernet1", "node2": "access-sw1", "iface2": "GigabitEthernet0/3" },
+    { "node1": "leaf-sw1", "iface1": "Ethernet5", "node2": "wan-core", "iface2": "GigabitEthernet0/0" },
+    { "node1": "user-pc", "iface1": "eth0", "node2": "access-sw1", "iface2": "GigabitEthernet0/4" }
+  ],
+  "hosts": [
+    {
+      "name": "user-pc",
+      "interface": "eth0",
+      "ipv4_addresses": ["10.10.10.50/24"],
+      "gateway_ipv4": "10.10.10.1"
+    }
+  ],
+  "operational_facts": {
+    "apply_oper_status": false,
+    "devices": {
+      "leaf-sw1": {
+        "lldp_neighbors": [
+          {
+            "interface": "Ethernet5",
+            "neighbor_hostname": "wan-core",
+            "neighbor_interface": "GigabitEthernet0/0",
+            "neighbor_chassis_id": "aa:bb:cc:dd:ee:01",
+            "protocol": "lldp"
+          }
+        ],
+        "interface_status": [
+          { "interface": "Ethernet1", "oper_up": true, "admin_up": true, "speed_mbps": 10000 },
+          { "interface": "Ethernet5", "oper_up": true, "admin_up": true, "speed_mbps": 10000 }
+        ],
+        "arp_table": [
+          { "ip": "10.10.10.50", "mac": "00:50:56:00:00:50", "interface": "Vlan10", "vrf": "default" }
+        ]
+      }
+    }
+  },
+  "cloud": {
+    "aws_json": {
+      "Vpcs": [
+        { "VpcId": "vpc-hub", "CidrBlock": "10.20.0.0/16" },
+        { "VpcId": "vpc-spoke-a", "CidrBlock": "10.21.0.0/16" },
+        { "VpcId": "vpc-spoke-b", "CidrBlock": "10.22.0.0/16" }
+      ],
+      "Subnets": [
+        { "SubnetId": "sub-hub-app", "VpcId": "vpc-hub", "CidrBlock": "10.20.1.0/24" },
+        { "SubnetId": "sub-hub-nva", "VpcId": "vpc-hub", "CidrBlock": "10.20.2.0/24" },
+        { "SubnetId": "sub-hub-pub", "VpcId": "vpc-hub", "CidrBlock": "10.20.3.0/24" },
+        { "SubnetId": "sub-spoke-a", "VpcId": "vpc-spoke-a", "CidrBlock": "10.21.1.0/24" },
+        { "SubnetId": "sub-spoke-b", "VpcId": "vpc-spoke-b", "CidrBlock": "10.22.1.0/24" },
+        { "SubnetId": "sub-implicit", "VpcId": "vpc-implicit", "CidrBlock": "10.23.1.0/24" }
+      ],
+      "InternetGateways": [
+        { "InternetGatewayId": "igw-hub", "VpcIds": ["vpc-hub"] }
+      ],
+      "TransitGateways": [
+        {
+          "TransitGatewayId": "tgw-main",
+          "AttachedVpcIds": ["vpc-hub", "vpc-spoke-a"]
+        }
+      ],
+      "TransitGatewayRouteTables": [
+        {
+          "TransitGatewayRouteTableId": "tgw-rtb-hub",
+          "TransitGatewayId": "tgw-main",
+          "AssociatedVpcIds": ["vpc-hub"],
+          "Routes": [
+            { "DestinationCidrBlock": "10.21.0.0/16", "TargetVpcId": "vpc-spoke-a" }
+          ]
+        },
+        {
+          "TransitGatewayRouteTableId": "tgw-rtb-spoke-a",
+          "TransitGatewayId": "tgw-main",
+          "AssociatedVpcIds": ["vpc-spoke-a"],
+          "Routes": [
+            { "DestinationCidrBlock": "10.20.0.0/16", "TargetVpcId": "vpc-hub" }
+          ]
+        }
+      ],
+      "VpcPeeringConnections": [
+        {
+          "VpcPeeringConnectionId": "pcx-a-b",
+          "RequesterVpcId": "vpc-spoke-a",
+          "AccepterVpcId": "vpc-spoke-b"
+        }
+      ],
+      "VpcEndpoints": [
+        {
+          "VpcEndpointId": "vpce-s3-gw",
+          "VpcId": "vpc-hub",
+          "ServiceName": "com.amazonaws.us-east-1.s3",
+          "EndpointType": "Gateway",
+          "TargetServiceCidrs": ["52.216.0.0/16"]
+        }
+      ],
+      "DirectConnectGateways": [
+        {
+          "DirectConnectGatewayId": "dxgw-main",
+          "AmazonSideAsn": 64512,
+          "BgpPeers": [
+            {
+              "LocalIp": "169.254.50.1",
+              "PeerIp": "169.254.50.2",
+              "PeerAsn": 65001,
+              "RemoteDevice": "wan-core",
+              "RemoteInterface": "GigabitEthernet0/1"
+            }
+          ]
+        }
+      ],
+      "DirectConnectGatewayAssociations": [
+        {
+          "DirectConnectGatewayId": "dxgw-main",
+          "AssociatedGatewayId": "tgw-main",
+          "AllowedPrefixes": ["10.20.0.0/16", "10.21.0.0/16"]
+        }
+      ],
+      "ClientVpnEndpoints": [
+        {
+          "ClientVpnEndpointId": "cvpn-hub",
+          "VpcId": "vpc-hub",
+          "ClientCidrBlock": "172.30.0.0/22",
+          "AssociatedSubnetIds": ["sub-hub-app"],
+          "AuthorizationRules": [
+            { "TargetNetworkCidr": "0.0.0.0/0", "AuthorizeAllGroups": true }
+          ]
+        }
+      ],
+      "NetworkInterfaces": [
+        {
+          "NetworkInterfaceId": "eni-nva-1",
+          "SubnetId": "sub-hub-nva",
+          "VpcId": "vpc-hub",
+          "PrivateIp": "10.20.2.10"
+        },
+        {
+          "NetworkInterfaceId": "eni-mismatch",
+          "SubnetId": "sub-hub-nva",
+          "VpcId": "vpc-spoke-a",
+          "PrivateIp": "10.20.2.99"
+        }
+      ],
+      "RouteTables": [
+        {
+          "RouteTableId": "rtb-hub-main",
+          "VpcId": "vpc-hub",
+          "SubnetIds": [],
+          "Routes": [
+            { "DestinationCidrBlock": "10.20.0.0/16", "GatewayId": "local" },
+            { "DestinationCidrBlock": "10.99.0.0/16", "NetworkInterfaceId": "eni-nva-1" },
+            { "DestinationCidrBlock": "10.21.0.0/16", "TransitGatewayId": "tgw-main" },
+            { "DestinationCidrBlock": "0.0.0.0/0", "GatewayId": "igw-hub" }
+          ]
+        },
+        {
+          "RouteTableId": "rtb-spoke-a",
+          "VpcId": "vpc-spoke-a",
+          "SubnetIds": ["sub-spoke-a"],
+          "Routes": [
+            { "DestinationCidrBlock": "10.22.0.0/16", "VpcPeeringConnectionId": "pcx-a-b" },
+            { "DestinationCidrBlock": "10.20.0.0/16", "TransitGatewayId": "tgw-main" }
+          ]
+        },
+        {
+          "RouteTableId": "rtb-spoke-b",
+          "VpcId": "vpc-spoke-b",
+          "SubnetIds": ["sub-spoke-b"],
+          "Routes": [
+            { "DestinationCidrBlock": "10.21.0.0/16", "VpcPeeringConnectionId": "pcx-a-b" }
+          ]
+        }
+      ],
+      "SecurityGroups": [
+        {
+          "GroupId": "sg-multi-proto",
+          "VpcId": "vpc-spoke-a",
+          "IngressRules": [
+            { "Protocol": "tcp", "FromPort": 443, "ToPort": 443, "CidrIp": "10.20.0.0/16" },
+            { "Protocol": "udp", "FromPort": 53, "ToPort": 53, "CidrIp": "10.22.0.0/16" },
+            { "Protocol": "icmp", "CidrIp": "10.0.0.0/8" }
+          ],
+          "EgressRules": [
+            { "Protocol": "-1", "CidrIp": "0.0.0.0/0" }
+          ]
+        }
+      ],
+      "Instances": [
+        {
+          "InstanceId": "i-spoke-a-1",
+          "SubnetId": "sub-spoke-a",
+          "PrivateIp": "10.21.1.10",
+          "NetworkInterfaceId": "eni-inst-a1",
+          "SecurityGroupIds": ["sg-multi-proto"]
+        },
+        {
+          "InstanceId": "i-spoke-b-1",
+          "SubnetId": "sub-spoke-b",
+          "PrivateIp": "10.22.1.10"
+        }
+      ]
+    },
+    "azure_json": {
+      "vnets": [
+        {
+          "name": "vnet-az-hub",
+          "addressPrefixes": ["10.30.0.0/16"],
+          "subnets": [
+            { "name": "AzureFirewallSubnet", "addressPrefix": "10.30.1.0/24" },
+            { "name": "sub-az-hub-app", "addressPrefix": "10.30.2.0/24", "nsgName": "nsg-az-multi" }
+          ],
+          "peerings": [
+            {
+              "name": "peer-hub-to-spoke",
+              "localVnetName": "",
+              "remoteVnetName": "vnet-az-spoke",
+              "allowForwardedTraffic": true,
+              "allowGatewayTransit": true,
+              "peeringState": "Connected"
+            }
+          ]
+        },
+        {
+          "name": "vnet-az-spoke",
+          "addressPrefixes": ["10.31.0.0/16"],
+          "subnets": [
+            { "name": "sub-az-spoke-app", "addressPrefix": "10.31.1.0/24", "routeTableName": "udr-spoke", "nsgName": "nsg-az-multi" }
+          ],
+          "peerings": [
+            {
+              "name": "peer-spoke-to-hub",
+              "localVnetName": "",
+              "remoteVnetName": "vnet-az-hub",
+              "allowForwardedTraffic": true,
+              "useRemoteGateways": true,
+              "peeringState": "Connected"
+            }
+          ]
+        }
+      ],
+      "routeTables": [
+        {
+          "name": "udr-spoke",
+          "routes": [
+            { "name": "to-hub-fw", "addressPrefix": "10.30.2.0/24", "nextHopType": "VirtualAppliance", "nextHopIpAddress": "10.30.1.4" }
+          ]
+        }
+      ],
+      "nsgs": [
+        {
+          "name": "nsg-az-multi",
+          "rules": [
+            { "name": "allow-https", "priority": 100, "direction": "Inbound", "access": "Allow", "protocol": "tcp", "sourceAddressPrefix": "10.30.0.0/15", "destinationAddressPrefix": "*", "destinationPortRange": "443" },
+            { "name": "allow-dns", "priority": 110, "direction": "Inbound", "access": "Allow", "protocol": "udp", "sourceAddressPrefix": "10.30.0.0/15", "destinationAddressPrefix": "*", "destinationPortRange": "53" },
+            { "name": "allow-icmp", "priority": 120, "direction": "Inbound", "access": "Allow", "protocol": "icmp", "sourceAddressPrefix": "10.30.0.0/15", "destinationAddressPrefix": "*", "destinationPortRange": "*" },
+            { "name": "allow-out", "priority": 100, "direction": "Outbound", "access": "Allow", "protocol": "*", "sourceAddressPrefix": "*", "destinationAddressPrefix": "*", "destinationPortRange": "*" }
+          ]
+        }
+      ],
+      "firewalls": [
+        {
+          "name": "azfw-hub",
+          "vnetName": "vnet-az-hub",
+          "subnetName": "AzureFirewallSubnet",
+          "privateIp": "10.30.1.4",
+          "rules": [
+            { "name": "allow-app-range", "priority": 100, "action": "Allow", "protocol": "tcp", "sourceAddresses": ["10.31.1.0/24"], "destinationAddresses": ["10.30.2.0/24"], "destinationPorts": ["443", "8000-8080"] },
+            { "name": "allow-icmp-all", "priority": 110, "action": "Allow", "protocol": "icmp", "sourceAddresses": [], "destinationAddresses": [], "destinationPorts": ["*"] },
+            { "name": "deny-any-fallback", "priority": 900, "action": "Deny", "protocol": "any", "sourceAddresses": ["*"], "destinationAddresses": ["*"], "destinationPorts": ["any"] }
+          ]
+        }
+      ],
+      "applicationGateways": [
+        {
+          "name": "appgw-az-udp",
+          "vnetName": "vnet-az-hub",
+          "frontendIp": "10.30.2.50",
+          "frontendPort": 53,
+          "protocol": "udp",
+          "backendIps": ["10.30.2.10"],
+          "backendPort": 53
+        }
+      ],
+      "vms": [
+        { "name": "vm-az-hub", "vnetName": "vnet-az-hub", "subnetName": "sub-az-hub-app", "privateIp": "10.30.2.10" },
+        { "name": "vm-az-spoke", "vnetName": "vnet-az-spoke", "subnetName": "sub-az-spoke-app", "privateIp": "10.31.1.10" }
+      ]
+    },
+    "gcp_json": {
+      "networks": [
+        {
+          "name": "gcp-vpc-a",
+          "routingMode": "GLOBAL",
+          "peerings": [
+            { "name": "peer-a-b", "peerNetwork": "gcp-vpc-b", "state": "ACTIVE" },
+            { "name": "peer-inactive", "peerNetwork": "gcp-vpc-implicit", "state": "INACTIVE" }
+          ]
+        },
+        {
+          "name": "gcp-vpc-b",
+          "routingMode": "GLOBAL",
+          "peerings": [
+            { "name": "peer-b-a", "peerNetwork": "gcp-vpc-a", "state": "ACTIVE" }
+          ]
+        }
+      ],
+      "subnetworks": [
+        { "name": "sub-gcp-a", "network": "gcp-vpc-a", "region": "us-central1", "ipCidrRange": "10.40.1.0/24" },
+        { "name": "sub-gcp-b", "network": "gcp-vpc-b", "region": "us-central1", "ipCidrRange": "10.41.1.0/24" },
+        { "name": "sub-gcp-imp", "network": "gcp-vpc-implicit", "region": "us-central1", "ipCidrRange": "10.42.1.0/24" }
+      ],
+      "firewalls": [
+        {
+          "name": "fw-default-prio",
+          "network": "gcp-vpc-a",
+          "direction": "INGRESS",
+          "sourceRanges": ["10.41.1.0/24"],
+          "allowed": [
+            { "ipProtocol": "tcp", "ports": ["80", "8000-8080"] },
+            { "ipProtocol": "udp", "ports": ["53"] },
+            { "ipProtocol": "icmp" }
+          ]
+        }
+      ],
+      "forwardingRules": [
+        {
+          "name": "fr-gcp-web",
+          "network": "gcp-vpc-a",
+          "IPAddress": "10.40.1.50",
+          "IPProtocol": "TCP",
+          "portRange": "80-80",
+          "backendTargets": ["10.40.1.10"],
+          "targetPort": 80,
+          "loadBalancingScheme": "INTERNAL"
+        }
+      ],
+      "instances": [
+        {
+          "name": "gce-a1",
+          "networkInterfaces": [
+            { "network": "gcp-vpc-a", "subnetwork": "sub-gcp-a", "networkIP": "10.40.1.10" }
+          ]
+        },
+        {
+          "name": "gce-b1",
+          "networkInterfaces": [
+            { "network": "gcp-vpc-b", "subnetwork": "sub-gcp-b", "networkIP": "10.41.1.10" }
+          ]
+        },
+        {
+          "name": "gce-no-nic",
+          "networkInterfaces": []
+        }
+      ]
+    }
+  },
+  "checks": [
+    {
+      "question": "assertions",
+      "params": { "kind": "stp_root_bridge", "vlan": 10, "expected_root": "leaf-sw1" },
+      "expect": { "passed": true }
+    },
+    {
+      "question": "stp_topology",
+      "params": { "vlan": 10 },
+      "expect": { "min_rows": 3 }
+    },
+    {
+      "question": "mlag_properties",
+      "params": {},
+      "expect": { "min_rows": 2 }
+    },
+    {
+      "question": "switched_vlan_properties",
+      "params": {},
+      "expect": { "min_rows": 3 }
+    },
+    {
+      "question": "layer2_edges",
+      "params": {},
+      "expect": { "min_rows": 4 }
+    },
+    {
+      "question": "layer2_summary_edges",
+      "params": {},
+      "expect": { "min_rows": 2 }
+    },
+    {
+      "question": "layer3_edges",
+      "params": {},
+      "expect": {
+        "min_rows": 4,
+        "rows": [
+          { "node1": "leaf-sw1", "interface1": "Vlan10", "node2": "leaf-sw2", "interface2": "Vlan10" },
+          { "node1": "leaf-sw1", "interface1": "Ethernet5", "node2": "wan-core", "interface2": "GigabitEthernet0/0" }
+        ]
+      }
+    },
+    {
+      "question": "modeling_coverage",
+      "params": {},
+      "expect": { "min_fleet_coverage_pct": 80.0 }
+    },
+    {
+      "question": "test_route_policies",
+      "params": {
+        "nodes": ["wan-core"],
+        "policies": ["RM_SIMD_PL"],
+        "prefix": "10.100.9.0/24",
+        "direction": "in"
+      },
+      "expect": {
+        "min_rows": 1,
+        "rows": [{ "node": "wan-core", "policy_name": "RM_SIMD_PL", "action": "PERMIT" }]
+      }
+    },
+    {
+      "question": "test_route_policies",
+      "params": {
+        "nodes": ["wan-core"],
+        "policies": ["RM_SIMD_PL"],
+        "prefix": "10.100.5.0/24",
+        "direction": "in"
+      },
+      "expect": {
+        "min_rows": 1,
+        "rows": [{ "node": "wan-core", "policy_name": "RM_SIMD_PL", "action": "DENY" }]
+      }
+    },
+    {
+      "question": "test_route_policies",
+      "params": {
+        "nodes": ["wan-core"],
+        "policies": ["RM_SIMD_ACL"],
+        "prefix": "10.101.9.0/24",
+        "direction": "in"
+      },
+      "expect": {
+        "min_rows": 1,
+        "rows": [{ "node": "wan-core", "policy_name": "RM_SIMD_ACL", "action": "PERMIT" }]
+      }
+    },
+    {
+      "question": "test_route_policies",
+      "params": {
+        "nodes": ["wan-core"],
+        "policies": ["RM_V6_ACL"],
+        "prefix": "2001:db8:100::/48",
+        "direction": "in"
+      },
+      "expect": {
+        "min_rows": 1,
+        "rows": [{ "node": "wan-core", "policy_name": "RM_V6_ACL", "action": "PERMIT" }]
+      }
+    },
+    {
+      "question": "test_route_policies",
+      "params": {
+        "nodes": ["wan-core"],
+        "policies": ["RM_EXP_COMM"],
+        "prefix": "10.100.1.0/24",
+        "communities": ["65001:42"],
+        "direction": "in"
+      },
+      "expect": {
+        "min_rows": 1,
+        "rows": [{ "node": "wan-core", "policy_name": "RM_EXP_COMM", "action": "PERMIT" }]
+      }
+    },
+    {
+      "question": "reachability",
+      "params": {
+        "start_node": "i-spoke-a-1",
+        "start_vrf": "default",
+        "dst_ip": "10.22.1.10/32",
+        "ip_protocol": "udp",
+        "dst_port": 53
+      },
+      "expect": {
+        "min_rows": 1,
+        "rows": [{ "disposition": "accepted" }]
+      }
+    },
+    {
+      "question": "reachability",
+      "params": {
+        "start_node": "vm-az-spoke",
+        "start_vrf": "default",
+        "dst_ip": "10.30.2.10/32",
+        "ip_protocol": "tcp",
+        "dst_port": 443
+      },
+      "expect": {
+        "min_rows": 1,
+        "rows": [{ "disposition": "accepted" }]
+      }
+    },
+    {
+      "question": "reachability",
+      "params": {
+        "start_node": "gce-b1",
+        "start_vrf": "default",
+        "dst_ip": "10.40.1.10/32",
+        "ip_protocol": "tcp",
+        "dst_port": 80
+      },
+      "expect": {
+        "min_rows": 1,
+        "rows": [{ "disposition": "accepted" }]
+      }
+    }
+  ],
+  "perturbations": [
+    {
+      "id": "flip_stp_root_to_leaf_sw2",
+      "condition": "stp_vlan10_root_priority",
+      "replace_cli": {
+        "device": "leaf-sw1",
+        "target": "spanning-tree vlan 10 priority 4096",
+        "replacement": "spanning-tree vlan 10 priority 16384"
+      },
+      "checks": [
+        {
+          "question": "assertions",
+          "params": { "kind": "stp_root_bridge", "vlan": 10, "expected_root": "leaf-sw2" },
+          "expect": { "passed": true }
+        }
+      ]
+    },
+    {
+      "id": "flip_access_uplink_shutdown",
+      "condition": "access_trunk_admin_up",
+      "replace_cli": {
+        "device": "access-sw1",
+        "target": "interface GigabitEthernet0/3\n  switchport mode trunk\n  switchport trunk native vlan 10\n  switchport trunk allowed vlan 10,20,30",
+        "replacement": "interface GigabitEthernet0/3\n  switchport mode trunk\n  switchport trunk native vlan 10\n  switchport trunk allowed vlan 10,20,30\n  shutdown"
+      },
+      "checks": [
+        {
+          "question": "reachability",
+          "params": {
+            "start_node": "user-pc",
+            "start_vrf": "default",
+            "dst_ip": "10.10.10.1/32"
+          },
+          "expect": {
+            "min_rows": 1,
+            "rows": [{ "disposition": "accepted" }]
+          }
+        }
+      ]
+    }
+  ]
+}

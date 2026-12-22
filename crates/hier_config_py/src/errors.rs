@@ -2,6 +2,7 @@
 
 use hier_config_core::formats::FormatError;
 use hier_config_core::tree::TreeError;
+use hier_config_ir::{LowerError, RenderError};
 use pyo3::exceptions::{PyException, PyRecursionError, PyValueError};
 use pyo3::prelude::*;
 use pyo3_stub_gen::create_exception;
@@ -23,6 +24,18 @@ create_exception!(
     InvalidConfigError,
     HierConfigError,
     "The supplied configuration is malformed."
+);
+create_exception!(
+    hier_config._hier_config_rust,
+    UnmodeledResidualError,
+    HierConfigError,
+    "Cross-vendor rendering failed because unmodeled vendor-specific residual commands remain."
+);
+create_exception!(
+    hier_config._hier_config_rust,
+    CredentialDeployError,
+    HierConfigError,
+    "Configuration contains credential placeholder tokens and cannot be deployed."
 );
 
 /// Converts a core [`TreeError`] into the matching Python exception.
@@ -50,6 +63,28 @@ pub(crate) fn format_err(err: &FormatError) -> PyErr {
     match err {
         FormatError::Invalid(message) => InvalidConfigError::new_err(message.clone()),
         FormatError::Tree(error) => to_py_err(error.clone()),
+    }
+}
+
+/// Converts a [`LowerError`] into the matching Python exception.
+pub(crate) fn lower_err_to_py(err: LowerError) -> PyErr {
+    let message = err.to_string();
+    match err {
+        LowerError::UnsupportedPlatform(_) => PyValueError::new_err(message),
+        LowerError::InvalidConfig { .. } => InvalidConfigError::new_err(message),
+        LowerError::TreeError(tree_err) => to_py_err(tree_err),
+    }
+}
+
+/// Converts a [`RenderError`] into the matching Python exception.
+pub(crate) fn render_err_to_py(err: RenderError) -> PyErr {
+    let message = err.to_string();
+    match err {
+        RenderError::UnmodeledVendorResiduals { .. } => UnmodeledResidualError::new_err(message),
+        RenderError::UnsupportedPlatform(_) | RenderError::UnsupportedFeature { .. } => {
+            PyValueError::new_err(message)
+        }
+        RenderError::TreeError(tree_err) => to_py_err(tree_err),
     }
 }
 

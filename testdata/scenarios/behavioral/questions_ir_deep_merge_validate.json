@@ -1,0 +1,1532 @@
+{
+  "schema_version": 1,
+  "name": "questions_ir_deep_merge_validate",
+  "description": "Deep vendor-neutral behavioral scenario exercising hier_config_ir validation anomalies, comprehensive merge_neutrals across all IR domains, routing policy expressions, incompatible BGP/OSPF/IS-IS sessions, adjacency obstructions, duplicate IPs, NFV/SD-WAN/Linux-TC/LB/Zone/IPsec/EIGRP/Multicast/MPLS/SRv6/EVPN questions, and remaining assertions/specifiers/filter_table/audit_suite branches.",
+  "builtin_hygiene_checks": false,
+  "devices": [
+    {
+      "name": "ir-val",
+      "platform": "NEUTRAL",
+      "neutral": {
+        "system": {
+          "hostname": "ir-val",
+          "ip_forwarding": true,
+          "device_role": "router"
+        },
+        "interfaces": {
+          "Port-Channel1": {
+            "name": "Port-Channel1",
+            "mtu": 9000
+          },
+          "Ethernet0": {
+            "name": "Ethernet0",
+            "mtu": 1500,
+            "bundle_id": "Port-Channel1",
+            "l2": {
+              "mode": "access",
+              "access_vlan": 50,
+              "native_vlan": 5000
+            },
+            "l3": {
+              "ipv4_addresses": [
+                "10.200.1.1/24"
+              ],
+              "ipv6_addresses": [
+                "2001:db8:200:1::1/64"
+              ]
+            },
+            "services": {
+              "voice_vlan": 0
+            }
+          },
+          "Ethernet1": {
+            "name": "Ethernet1",
+            "bundle_id": "Ethernet1",
+            "l3": {
+              "ipv4_addresses": [
+                "10.200.1.2/24"
+              ],
+              "ipv6_addresses": [
+                "2001:db8:200:1::2/64"
+              ]
+            }
+          },
+          "Ethernet2": {
+            "name": "Ethernet2",
+            "enabled": false,
+            "bundle_id": "Port-Channel999",
+            "l3": {
+              "ipv4_addresses": [
+                "10.200.1.3/24"
+              ],
+              "ipv6_addresses": [
+                "2001:db8:200:1::3/64"
+              ]
+            }
+          },
+          "Loopback10": {
+            "name": "Loopback10",
+            "l3": {
+              "unnumbered_donor": "Loopback11"
+            }
+          },
+          "Loopback11": {
+            "name": "Loopback11",
+            "l3": {
+              "unnumbered_donor": "Loopback10"
+            }
+          }
+        },
+        "routing": {
+          "ospf_processes": [
+            {
+              "process_id": "1",
+              "router_id": "10.200.0.1",
+              "areas": {
+                "10": {
+                  "id": 10,
+                  "stub": true,
+                  "nssa": true
+                }
+              }
+            }
+          ],
+          "bgp_processes": [
+            {
+              "local_as": 65200,
+              "router_id": "10.200.0.1",
+              "neighbors": {
+                "10.200.1.99": {
+                  "peer_ip": "10.200.1.99"
+                }
+              }
+            }
+          ]
+        },
+        "switching": {
+          "vlans": {
+            "0": {
+              "id": 0,
+              "name": "BAD_ZERO"
+            },
+            "50": {
+              "id": 50,
+              "name": "SUSPENDED",
+              "active": false
+            },
+            "4095": {
+              "id": 4095,
+              "name": "BAD_HIGH"
+            }
+          }
+        },
+        "security": {
+          "ipv4_acls": {
+            "BAD_DSCP_V4": {
+              "name": "BAD_DSCP_V4",
+              "lines": [
+                {
+                  "sequence": 10,
+                  "action": "permit",
+                  "protocol": "any",
+                  "dscps": [
+                    70
+                  ]
+                }
+              ]
+            }
+          },
+          "ipv6_acls": {
+            "BAD_DSCP_V6": {
+              "name": "BAD_DSCP_V6",
+              "lines": [
+                {
+                  "sequence": 10,
+                  "action": "permit",
+                  "protocol": "any",
+                  "dscps": [
+                    64
+                  ]
+                }
+              ]
+            }
+          }
+        },
+        "services": {
+          "qos_class_maps": {
+            "BAD_CM": {
+              "name": "BAD_CM",
+              "clauses": [
+                {
+                  "criterion": {
+                    "type": "dscp",
+                    "value": [
+                      77
+                    ]
+                  }
+                }
+              ]
+            }
+          },
+          "qos_policy_maps": {
+            "BAD_PM": {
+              "name": "BAD_PM",
+              "classes": [
+                {
+                  "class_name": "BAD_CM",
+                  "set_dscp": 88,
+                  "set_cos": 9
+                }
+              ]
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "ir-r1",
+      "platform": "NEUTRAL",
+      "transparent_bridges": [
+        {
+          "name": "NFV_CHAIN_1",
+          "ingress_iface": "Ethernet5",
+          "egress_iface": "Ethernet6"
+        }
+      ],
+      "sdwan_overlay": {
+        "site_id": 101,
+        "system_ip": "10.30.0.1",
+        "topology_mode": {
+          "mode": "hub_and_spoke",
+          "hubs": [
+            "ir-r1"
+          ]
+        },
+        "tunnel_colors": {
+          "Ethernet0": "mpls"
+        },
+        "sla_classes": {
+          "voice": {
+            "name": "voice",
+            "max_latency_ms": 50,
+            "max_loss_pct_x100": 50,
+            "max_jitter_ms": 10
+          }
+        },
+        "path_policies": [
+          {
+            "name": "STEER_VOICE",
+            "match_dscp": 46,
+            "sla_class": "voice",
+            "preferred_colors": [
+              "mpls"
+            ]
+          }
+        ]
+      },
+      "neutral": {
+        "system": {
+          "hostname": "ir-r1",
+          "ip_forwarding": true,
+          "device_role": "router"
+        },
+        "vrfs": {
+          "CUST1": {
+            "name": "CUST1",
+            "route_distinguisher": "65301:1"
+          }
+        },
+        "interfaces": {
+          "Loopback0": {
+            "name": "Loopback0",
+            "l3": {
+              "ipv4_addresses": [
+                "10.30.0.1/32"
+              ],
+              "ipv6_addresses": [
+                "2001:db8:30::1/128"
+              ]
+            }
+          },
+          "Ethernet0": {
+            "name": "Ethernet0",
+            "mtu": 1500,
+            "l3": {
+              "ipv4_addresses": [
+                "10.30.12.1/30"
+              ],
+              "ipv6_addresses": [
+                "2001:db8:30:12::1/64"
+              ]
+            },
+            "security": {
+              "ingress_ipv4_acl": "BLOCK_BGP"
+            },
+            "protocols": {
+              "isis": {
+                "process_tag": "P1",
+                "network_type": "point_to_point",
+                "metric_l2": 10
+              },
+              "fhrp_groups": [
+                {
+                  "protocol": "vrrp",
+                  "group_id": 1,
+                  "virtual_ip": "10.30.12.254",
+                  "priority": 120,
+                  "preempt": true
+                }
+              ]
+            }
+          },
+          "Ethernet1": {
+            "name": "Ethernet1",
+            "mtu": 1500,
+            "l3": {
+              "ipv4_addresses": [
+                "10.30.13.1/30"
+              ],
+              "ipv6_addresses": [
+                "2001:db8:30:13::1/64"
+              ]
+            }
+          },
+          "Ethernet2": {
+            "name": "Ethernet2",
+            "mtu": 1500,
+            "l3": {
+              "ipv4_addresses": [
+                "10.30.99.1/24"
+              ]
+            }
+          },
+          "Ethernet3": {
+            "name": "Ethernet3",
+            "enabled": false,
+            "l3": {
+              "ipv4_addresses": [
+                "10.30.88.1/24"
+              ]
+            },
+            "protocols": {
+              "fhrp_groups": [
+                {
+                  "protocol": "vrrp",
+                  "group_id": 2,
+                  "virtual_ip": "10.30.88.254",
+                  "priority": 100,
+                  "preempt": false
+                }
+              ]
+            }
+          },
+          "Ethernet5": {
+            "name": "Ethernet5",
+            "l3": {
+              "ipv4_addresses": [
+                "10.30.50.1/24"
+              ]
+            }
+          },
+          "Ethernet6": {
+            "name": "Ethernet6",
+            "l3": {
+              "ipv4_addresses": [
+                "10.30.60.1/24"
+              ]
+            }
+          }
+        },
+        "routing": {
+          "static_routes": [
+            {
+              "prefix": "10.30.0.2/32",
+              "next_hop": {
+                "type": "ip",
+                "address": "10.30.12.2"
+              }
+            },
+            {
+              "prefix": "10.30.77.0/24",
+              "next_hop": {
+                "type": "discard"
+              }
+            }
+          ],
+          "ospf_processes": [
+            {
+              "process_id": "1",
+              "router_id": "10.30.0.1",
+              "networks": [
+                {
+                  "prefix": "10.30.12.0/30",
+                  "area": 0
+                },
+                {
+                  "prefix": "10.30.13.0/30",
+                  "area": 1
+                }
+              ]
+            }
+          ],
+          "isis_processes": [
+            {
+              "tag": "P1",
+              "net_address": {
+                "raw": "49.0001.0100.0000.0001.00",
+                "area_id": "49.0001",
+                "system_id": "0100.0000.0001",
+                "nsel": "00"
+              },
+              "level": "level1"
+            }
+          ],
+          "eigrp_processes": [
+            {
+              "asn": 10,
+              "router_id": "10.30.0.1",
+              "networks": [
+                {
+                  "prefix": "10.30.12.0/30"
+                }
+              ]
+            }
+          ],
+          "bgp_processes": [
+            {
+              "local_as": 65301,
+              "router_id": "10.30.0.1",
+              "networks": [
+                "10.30.0.1/32"
+              ],
+              "neighbors": {
+                "10.30.12.2": {
+                  "peer_ip": "10.30.12.2",
+                  "remote_as": 65302
+                },
+                "10.30.13.2": {
+                  "peer_ip": "10.30.13.2",
+                  "remote_as": 65999
+                },
+                "10.30.99.99": {
+                  "peer_ip": "10.30.99.99",
+                  "remote_as": 65305
+                }
+              }
+            }
+          ]
+        },
+        "policy": {
+          "prefix_lists": {
+            "PL_A": {
+              "name": "PL_A",
+              "entries": [
+                {
+                  "sequence": 10,
+                  "action": "permit",
+                  "prefix": "10.30.0.0/16",
+                  "min_prefix_len": 16,
+                  "max_prefix_len": 32
+                }
+              ]
+            }
+          },
+          "route_policies": {
+            "RP_A": {
+              "name": "RP_A",
+              "statements": [
+                {
+                  "sequence": 10,
+                  "action": "permit",
+                  "match_prefix_lists": [
+                    "PL_A"
+                  ]
+                }
+              ]
+            },
+            "RP_B": {
+              "name": "RP_B",
+              "statements": [
+                {
+                  "sequence": 10,
+                  "action": "permit",
+                  "set_local_preference": 300
+                }
+              ]
+            },
+            "RP_EXPR": {
+              "name": "RP_EXPR",
+              "statements": [
+                {
+                  "sequence": 10,
+                  "action": "permit",
+                  "match_policies": [
+                    "RP_A and RP_B"
+                  ],
+                  "set_tag": 77,
+                  "set_color": 100,
+                  "set_color2": 200,
+                  "clear_communities": true
+                }
+              ]
+            }
+          }
+        },
+        "security": {
+          "ipv4_acls": {
+            "BLOCK_BGP": {
+              "name": "BLOCK_BGP",
+              "lines": [
+                {
+                  "sequence": 10,
+                  "action": "deny",
+                  "protocol": "tcp",
+                  "dst_ports": [
+                    {
+                      "start": 179,
+                      "end": 179
+                    }
+                  ]
+                },
+                {
+                  "sequence": 20,
+                  "action": "permit",
+                  "protocol": "any"
+                }
+              ]
+            }
+          },
+          "security_zones": {
+            "TRUST": {
+              "name": "TRUST",
+              "interfaces": [
+                "Ethernet0"
+              ]
+            },
+            "UNTRUST": {
+              "name": "UNTRUST",
+              "interfaces": [
+                "Ethernet1"
+              ]
+            }
+          },
+          "zone_policies": [
+            {
+              "name": "ALLOW_HTTPS",
+              "action": "permit",
+              "src_zones": [
+                "TRUST"
+              ],
+              "dst_zones": [
+                "UNTRUST"
+              ],
+              "ip_protocols": [
+                "tcp"
+              ],
+              "dst_ports": [
+                {
+                  "start": 443,
+                  "end": 443
+                }
+              ]
+            },
+            {
+              "name": "DENY_ALL",
+              "action": "deny",
+              "src_zones": [
+                "UNTRUST"
+              ],
+              "dst_zones": [
+                "TRUST"
+              ]
+            }
+          ]
+        },
+        "services": {
+          "lb_pools": {
+            "POOL_VIP": {
+              "name": "POOL_VIP",
+              "algorithm": "least_connections",
+              "members": [
+                {
+                  "address": "10.30.12.2",
+                  "port": 8080,
+                  "enabled": true
+                }
+              ]
+            }
+          },
+          "virtual_servers": {
+            "VS_IR": {
+              "name": "VS_IR",
+              "vip": "10.30.0.100",
+              "vip_port": 80,
+              "protocol": 6,
+              "pool_name": "POOL_VIP"
+            }
+          }
+        },
+        "management": {
+          "observability": {
+            "snmp": {
+              "v3_enabled": true,
+              "v3_groups": [
+                {
+                  "name": "G1",
+                  "security_level": "auth_priv"
+                }
+              ]
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "ir-r2",
+      "platform": "NEUTRAL",
+      "neutral": {
+        "system": {
+          "hostname": "ir-r2",
+          "ip_forwarding": true,
+          "device_role": "router"
+        },
+        "interfaces": {
+          "Loopback0": {
+            "name": "Loopback0",
+            "l3": {
+              "ipv4_addresses": [
+                "10.30.0.2/32"
+              ],
+              "ipv6_addresses": [
+                "2001:db8:30::2/128"
+              ]
+            }
+          },
+          "Ethernet0": {
+            "name": "Ethernet0",
+            "mtu": 1400,
+            "l3": {
+              "ipv4_addresses": [
+                "10.30.12.2/30"
+              ],
+              "ipv6_addresses": [
+                "2001:db8:30:12::2/64"
+              ]
+            },
+            "protocols": {
+              "isis": {
+                "process_tag": "P2",
+                "network_type": "point_to_point",
+                "metric_l2": 10
+              }
+            }
+          },
+          "Ethernet1": {
+            "name": "Ethernet1",
+            "mtu": 1500,
+            "l3": {
+              "ipv4_addresses": [
+                "10.30.13.2/30"
+              ],
+              "ipv6_addresses": [
+                "2001:db8:30:13::2/64"
+              ]
+            }
+          },
+          "Ethernet2": {
+            "name": "Ethernet2",
+            "l3": {
+              "ipv4_addresses": [
+                "10.30.99.1/24"
+              ]
+            }
+          }
+        },
+        "routing": {
+          "static_routes": [
+            {
+              "prefix": "10.30.0.1/32",
+              "next_hop": {
+                "type": "ip",
+                "address": "10.30.12.1"
+              }
+            },
+            {
+              "prefix": "10.30.0.100/32",
+              "next_hop": {
+                "type": "ip",
+                "address": "10.30.12.1"
+              }
+            }
+          ],
+          "ospf_processes": [
+            {
+              "process_id": "1",
+              "router_id": "10.30.0.2",
+              "networks": [
+                {
+                  "prefix": "10.30.12.0/30",
+                  "area": 0
+                },
+                {
+                  "prefix": "10.30.13.0/30",
+                  "area": 2
+                }
+              ]
+            }
+          ],
+          "isis_processes": [
+            {
+              "tag": "P2",
+              "net_address": {
+                "raw": "49.0002.0100.0000.0002.00",
+                "area_id": "49.0002",
+                "system_id": "0100.0000.0002",
+                "nsel": "00"
+              },
+              "level": "level2"
+            }
+          ],
+          "eigrp_processes": [
+            {
+              "asn": 10,
+              "router_id": "10.30.0.2",
+              "networks": [
+                {
+                  "prefix": "10.30.12.0/30"
+                }
+              ]
+            }
+          ],
+          "bgp_processes": [
+            {
+              "local_as": 65302,
+              "router_id": "10.30.0.2",
+              "networks": [
+                "10.30.0.2/32"
+              ],
+              "neighbors": {
+                "10.30.12.1": {
+                  "peer_ip": "10.30.12.1",
+                  "remote_as": 65301
+                },
+                "10.30.13.1": {
+                  "peer_ip": "10.30.13.1",
+                  "remote_as": 65301
+                }
+              }
+            }
+          ]
+        }
+      }
+    }
+  ],
+  "layer1_edges": [
+    {
+      "node1": "ir-r1",
+      "iface1": "Ethernet0",
+      "node2": "ir-r2",
+      "iface2": "Ethernet0"
+    },
+    {
+      "node1": "ir-r1",
+      "iface1": "Ethernet1",
+      "node2": "ir-r2",
+      "iface2": "Ethernet1"
+    }
+  ],
+  "checks": [
+    {
+      "id": "IR-BGP-COMPAT",
+      "category": "routing",
+      "severity": "high",
+      "description": "BGP session compatibility detects ASN mismatch and unconfigured peer",
+      "question": "bgp_session_compatibility",
+      "params": {},
+      "expect": {
+        "min_rows": 2
+      }
+    },
+    {
+      "id": "IR-OSPF-COMPAT",
+      "category": "routing",
+      "severity": "high",
+      "description": "OSPF session compatibility detects area and MTU mismatches",
+      "question": "ospf_session_compatibility",
+      "params": {},
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "id": "IR-ISIS-COMPAT",
+      "category": "routing",
+      "severity": "high",
+      "description": "IS-IS session compatibility detects level/area mismatch",
+      "question": "isis_session_compatibility",
+      "params": {},
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "id": "IR-ADJ-OBS",
+      "category": "routing",
+      "severity": "high",
+      "description": "Adjacency obstructions detects TCP/179 ACL blocking BGP",
+      "question": "adjacency_obstructions",
+      "params": {
+        "nodes": [
+          "ir-r1",
+          "ir-r2"
+        ],
+        "protocols": [
+          "bgp",
+          "ospf",
+          "isis"
+        ]
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "id": "IR-EIGRP-EDGES",
+      "category": "routing",
+      "severity": "medium",
+      "description": "EIGRP edges between ir-r1 and ir-r2",
+      "question": "eigrp_edges",
+      "params": {},
+      "expect": {
+        "min_rows": 0
+      }
+    },
+    {
+      "id": "IR-DUP-IPS",
+      "category": "inventory",
+      "severity": "high",
+      "description": "Unique IP assignments detects duplicate 10.30.99.1",
+      "question": "unique_ip_assignments",
+      "params": {
+        "ips": [
+          "10.30.99.1"
+        ]
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "id": "IR-ZONES-ALL",
+      "category": "security",
+      "severity": "medium",
+      "description": "Zone policies filtered by node/zones/action",
+      "question": "zone_policies",
+      "params": {
+        "node": "ir-r1",
+        "src_zone": "TRUST",
+        "dst_zone": "UNTRUST",
+        "action": "permit"
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "id": "IR-NFV-CHAINS",
+      "category": "overlay",
+      "severity": "medium",
+      "description": "NFV chains on ir-r1",
+      "question": "nfv_chains",
+      "params": {
+        "nodes": [
+          "ir-r1"
+        ]
+      },
+      "expect": {
+        "min_rows": 0
+      }
+    },
+    {
+      "id": "IR-SDWAN-PATHS",
+      "category": "overlay",
+      "severity": "medium",
+      "description": "SD-WAN paths from ir-r1 to ir-r2",
+      "question": "sdwan_paths",
+      "params": {
+        "src_nodes": [
+          "ir-r1"
+        ],
+        "dst_nodes": [
+          "ir-r2"
+        ]
+      },
+      "expect": {
+        "min_rows": 0
+      }
+    },
+    {
+      "id": "IR-VRRP-FILT",
+      "category": "switching",
+      "severity": "medium",
+      "description": "VRRP properties with interface, virtual_addresses, exclude_shut_interfaces",
+      "question": "vrrp_properties",
+      "params": {
+        "nodes": [
+          "ir-r1"
+        ],
+        "interfaces": [
+          "Ethernet0"
+        ],
+        "virtual_addresses": [
+          "10.30.12.254"
+        ],
+        "exclude_shut_interfaces": true
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "id": "IR-RP-EXPR",
+      "category": "policy",
+      "severity": "medium",
+      "description": "Evaluate route policy with boolean policy expression",
+      "question": "test_route_policies",
+      "params": {
+        "nodes": [
+          "ir-r1"
+        ],
+        "policies": [
+          "RP_EXPR"
+        ],
+        "direction": "in",
+        "prefix": "10.30.1.0/24"
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "id": "IR-ROUTES-FILT",
+      "category": "routing",
+      "severity": "info",
+      "description": "Routes with vrfs, protocols, prefix, limit",
+      "question": "routes",
+      "params": {
+        "nodes": [
+          "ir-r1"
+        ],
+        "vrfs": [
+          "default"
+        ],
+        "protocols": [
+          "static",
+          "connected"
+        ],
+        "prefix": "10.30.0.2/32",
+        "limit": 5
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "id": "IR-LPM-V6",
+      "category": "routing",
+      "severity": "info",
+      "description": "LPM route lookup for IPv6 address",
+      "question": "lpm_routes",
+      "params": {
+        "nodes": [
+          "ir-r1"
+        ],
+        "vrfs": [
+          "default"
+        ],
+        "ip": "2001:db8:30:12::2"
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "id": "IR-BGP-STATUS-FILT",
+      "category": "routing",
+      "severity": "info",
+      "description": "BGP session status filtered by status",
+      "question": "bgp_session_status",
+      "params": {
+        "nodes": [
+          "ir-r1"
+        ],
+        "status": [
+          "ESTABLISHED",
+          "NOT_ESTABLISHED"
+        ]
+      },
+      "expect": {
+        "min_rows": 0
+      }
+    },
+    {
+      "id": "IR-L1-LIMIT",
+      "category": "topology",
+      "severity": "info",
+      "description": "Layer 1 edges with nodes and limit",
+      "question": "layer1_edges",
+      "params": {
+        "nodes": [
+          "ir-r1"
+        ],
+        "limit": 2
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "id": "IR-L2-NOSUM",
+      "category": "topology",
+      "severity": "info",
+      "description": "Layer 2 edges with summary=false",
+      "question": "layer2_edges",
+      "params": {
+        "summary": false
+      },
+      "expect": {
+        "min_rows": 0
+      }
+    },
+    {
+      "id": "IR-REACH-MULTI-V6",
+      "category": "forwarding",
+      "severity": "medium",
+      "description": "Reachability IPv6 with multiple start_nodes and max_bdd_nodes",
+      "question": "reachability",
+      "params": {
+        "start_nodes": [
+          "ir-r1",
+          "ir-r2"
+        ],
+        "dst_ips": [
+          "2001:db8:30:12::2/128"
+        ],
+        "max_bdd_nodes": 100000
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "id": "IR-SPEC-ROLE",
+      "category": "specifiers",
+      "severity": "info",
+      "description": "Resolve node specifier with @role(router)",
+      "question": "resolve_node_specifier",
+      "params": {
+        "specifier": "@role(router)"
+      },
+      "expect": {
+        "min_rows": 3
+      }
+    },
+    {
+      "id": "IR-SPEC-ALT",
+      "category": "specifiers",
+      "severity": "info",
+      "description": "Resolve node specifier with regex alternation and negated char class",
+      "question": "resolve_node_specifier",
+      "params": {
+        "specifier": "/^(ir-r[12]|ir-[^0-9]+)$/"
+      },
+      "expect": {
+        "min_rows": 3
+      }
+    },
+    {
+      "id": "IR-SPEC-IF-REGEX",
+      "category": "specifiers",
+      "severity": "info",
+      "description": "Resolve interface specifier by regex",
+      "question": "resolve_interface_specifier",
+      "params": {
+        "specifier": "ir-r1[/Ethernet[0-3]/]"
+      },
+      "expect": {
+        "min_rows": 3
+      }
+    },
+    {
+      "id": "IR-SPEC-IF-VRF",
+      "category": "specifiers",
+      "severity": "info",
+      "description": "Resolve interface specifier by @vrf",
+      "question": "resolve_interface_specifier",
+      "params": {
+        "specifier": "@vrf(default)",
+        "nodes": "ir-r1"
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "id": "IR-ASSRT-ALL-ACC-FAIL",
+      "category": "assertions",
+      "severity": "high",
+      "description": "assert_all_flows_accepted fail on discarded prefix",
+      "question": "assertions",
+      "params": {
+        "kind": "all_flows_accepted",
+        "start_node": "ir-r1",
+        "dst_ips": [
+          "10.30.77.1/32"
+        ]
+      },
+      "expect": {
+        "passed": false
+      }
+    },
+    {
+      "id": "IR-ASSRT-NO-ACC-PASS",
+      "category": "assertions",
+      "severity": "high",
+      "description": "assert_no_flows_accepted pass on discarded prefix",
+      "question": "assertions",
+      "params": {
+        "kind": "no_flows_accepted",
+        "start_node": "ir-r1",
+        "dst_ips": [
+          "10.30.77.1/32"
+        ]
+      },
+      "expect": {
+        "passed": true
+      }
+    },
+    {
+      "id": "IR-ASSRT-ALL-SUCC-FAIL",
+      "category": "assertions",
+      "severity": "high",
+      "description": "assert_all_flows_succeeded fail on discarded prefix",
+      "question": "assertions",
+      "params": {
+        "kind": "all_flows_succeeded",
+        "start_node": "ir-r1",
+        "dst_ips": [
+          "10.30.77.1/32"
+        ]
+      },
+      "expect": {
+        "passed": false
+      }
+    },
+    {
+      "id": "IR-ASSRT-NO-SUCC-PASS",
+      "category": "assertions",
+      "severity": "high",
+      "description": "assert_no_flows_succeeded pass on discarded prefix",
+      "question": "assertions",
+      "params": {
+        "kind": "no_flows_succeeded",
+        "start_node": "ir-r1",
+        "dst_ips": [
+          "10.30.77.1/32"
+        ]
+      },
+      "expect": {
+        "passed": true
+      }
+    },
+    {
+      "id": "IR-ASSRT-DISP-IN-FAIL",
+      "category": "assertions",
+      "severity": "high",
+      "description": "assert_disposition_in fail",
+      "question": "assertions",
+      "params": {
+        "kind": "disposition_in",
+        "start_node": "ir-r1",
+        "dst_ips": [
+          "10.30.77.1/32"
+        ],
+        "allowed_dispositions": [
+          "ACCEPTED"
+        ]
+      },
+      "expect": {
+        "passed": false
+      }
+    },
+    {
+      "id": "IR-ASSRT-NO-DISP-IN-FAIL",
+      "category": "assertions",
+      "severity": "high",
+      "description": "assert_no_disposition_in fail",
+      "question": "assertions",
+      "params": {
+        "kind": "no_disposition_in",
+        "start_node": "ir-r1",
+        "dst_ips": [
+          "10.30.77.1/32"
+        ],
+        "forbidden_dispositions": [
+          "NULL_ROUTED"
+        ]
+      },
+      "expect": {
+        "passed": false
+      }
+    },
+    {
+      "id": "IR-ASSRT-BIDIR-FAIL",
+      "category": "assertions",
+      "severity": "high",
+      "description": "assert_bidirectional_success fail on null-routed target",
+      "question": "assertions",
+      "params": {
+        "kind": "bidirectional_success",
+        "start_node": "ir-r1",
+        "src_ips": [
+          "10.30.0.1/32"
+        ],
+        "dst_ips": [
+          "10.30.77.1/32"
+        ],
+        "expected_bidirectional": true
+      },
+      "expect": {
+        "passed": false
+      }
+    },
+    {
+      "id": "IR-ASSRT-STATEFUL-FAIL",
+      "category": "assertions",
+      "severity": "high",
+      "description": "assert_stateful_bidirectional_reachability fail",
+      "question": "assertions",
+      "params": {
+        "kind": "stateful_bidirectional_reachability",
+        "start_node": "ir-r1",
+        "src_ip": "10.30.0.1",
+        "dst_ip": "10.30.77.1",
+        "protocol": "tcp",
+        "dst_port": 443
+      },
+      "expect": {
+        "passed": false
+      }
+    },
+    {
+      "id": "IR-ASSRT-TRACE-SRC",
+      "category": "assertions",
+      "severity": "medium",
+      "description": "assertions with source_question=traceroute",
+      "question": "assertions",
+      "params": {
+        "kind": "disposition_equals",
+        "source_question": "traceroute",
+        "start_node": "ir-r1",
+        "src_ip": "10.30.0.1",
+        "dst_ip": "10.30.0.2",
+        "protocol": "tcp",
+        "dst_port": 443,
+        "expected_disposition": "ACCEPTED"
+      },
+      "expect": {
+        "passed": true
+      }
+    },
+    {
+      "id": "IR-ASSRT-VIP-PASS",
+      "category": "assertions",
+      "severity": "high",
+      "description": "assert_vip_reaches_backends pass",
+      "question": "assertions",
+      "params": {
+        "kind": "vip_reaches_backends",
+        "start_node": "ir-r2",
+        "src_ip": "10.30.0.2",
+        "dst_ip": "10.30.0.100",
+        "protocol": "tcp",
+        "dst_port": 80,
+        "expected_backends": [
+          "10.30.12.2"
+        ]
+      },
+      "expect": {
+        "passed": true
+      }
+    },
+    {
+      "id": "IR-ASSRT-VIP-FAIL",
+      "category": "assertions",
+      "severity": "high",
+      "description": "assert_vip_reaches_backends fail for wrong backend",
+      "question": "assertions",
+      "params": {
+        "kind": "vip_reaches_backends",
+        "start_node": "ir-r2",
+        "src_ip": "10.30.0.2",
+        "dst_ip": "10.30.0.100",
+        "protocol": "tcp",
+        "dst_port": 80,
+        "expected_backends": [
+          "10.99.99.99"
+        ]
+      },
+      "expect": {
+        "passed": false
+      }
+    },
+    {
+      "id": "IR-ASSRT-ZERO-UNDEF-FAIL",
+      "category": "assertions",
+      "severity": "medium",
+      "description": "assert_zero_undefined_references detects ir-val anomalies",
+      "question": "assertions",
+      "params": {
+        "kind": "zero_undefined_references"
+      },
+      "expect": {
+        "passed": false
+      }
+    },
+    {
+      "id": "IR-FT-OPS-1",
+      "category": "answer",
+      "severity": "info",
+      "description": "FilterTable with !=",
+      "question": "filter_table",
+      "params": {
+        "source_question": "interface_properties",
+        "columns": [
+          "node",
+          "interface",
+          "mtu"
+        ],
+        "filter": "node != ir-val"
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "id": "IR-FT-OPS-2",
+      "category": "answer",
+      "severity": "info",
+      "description": "FilterTable with ==",
+      "question": "filter_table",
+      "params": {
+        "source_question": "interface_properties",
+        "columns": [
+          "node",
+          "interface",
+          "mtu"
+        ],
+        "filter": "mtu == 1500"
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "id": "IR-FT-OPS-3",
+      "category": "answer",
+      "severity": "info",
+      "description": "FilterTable with regex ~=",
+      "question": "filter_table",
+      "params": {
+        "source_question": "interface_properties",
+        "columns": [
+          "node",
+          "interface",
+          "mtu"
+        ],
+        "filter": "node ~= ^ir-r[12]$"
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "id": "IR-AUDIT-ADV",
+      "category": "audit",
+      "severity": "high",
+      "description": "Audit suite with headers, max_hops, max_bdd_nodes, and protocol non-adjacencies",
+      "question": "audit_suite",
+      "params": {
+        "max_hops": 16,
+        "max_bdd_nodes": 100000,
+        "assertions": [
+          {
+            "type": "network_can_reach",
+            "name": "https_reach",
+            "src": {
+              "device": "ir-r1",
+              "vrf": "default"
+            },
+            "dst": "10.30.0.2/32",
+            "headers": {
+              "protocol": "tcp",
+              "dst_port": 443
+            },
+            "require_all_headers": false
+          },
+          {
+            "type": "no_protocol_adjacency",
+            "name": "no_ospf_val",
+            "protocol": "ospf",
+            "device_a": "ir-r1",
+            "device_b": "ir-val"
+          },
+          {
+            "type": "no_protocol_adjacency",
+            "name": "no_isis_val",
+            "protocol": "isis",
+            "device_a": "ir-r1",
+            "device_b": "ir-val"
+          },
+          {
+            "type": "no_protocol_adjacency",
+            "name": "no_l3_val",
+            "protocol": "l3",
+            "device_a": "ir-r1",
+            "device_b": "ir-val"
+          }
+        ]
+      },
+      "expect": {
+        "passed": true
+      }
+    },
+    {
+      "id": "IR-OUTLIERS-PROPS",
+      "category": "hygiene",
+      "severity": "info",
+      "description": "Outliers with explicit properties and structure_types",
+      "question": "outliers",
+      "params": {
+        "nodes": [
+          "ir-r1",
+          "ir-r2",
+          "ir-val"
+        ],
+        "properties": [
+          "ip_forwarding"
+        ],
+        "structure_types": [
+          "ipv4_acl"
+        ]
+      },
+      "expect": {
+        "min_rows": 0
+      }
+    }
+  ],
+  "perturbations": [
+    {
+      "id": "pert-deep-merge-bools",
+      "merge_neutrals": {
+        "ir-r1": {
+          "system": {
+            "hostname": "ir-r1",
+            "ip_forwarding": false
+          },
+          "interfaces": {
+            "Ethernet0": {
+              "name": "Ethernet0",
+              "enabled": false,
+              "protocols": {
+                "fhrp_groups": [
+                  {
+                    "protocol": "vrrp",
+                    "group_id": 1,
+                    "virtual_ip": "10.30.12.254",
+                    "priority": 140,
+                    "preempt": false
+                  }
+                ]
+              }
+            },
+            "Ethernet3": {
+              "name": "Ethernet3",
+              "enabled": true
+            }
+          },
+          "security": {
+            "security_zones": {
+              "TRUST": {
+                "name": "TRUST",
+                "interfaces": [
+                  "Ethernet2"
+                ]
+              }
+            },
+            "zone_policies": [
+              {
+                "name": "ALLOW_DNS",
+                "action": "permit",
+                "src_zones": [
+                  "TRUST"
+                ],
+                "dst_zones": [
+                  "UNTRUST"
+                ],
+                "ip_protocols": [
+                  "udp"
+                ],
+                "dst_ports": [
+                  {
+                    "start": 53,
+                    "end": 53
+                  }
+                ]
+              }
+            ]
+          },
+          "services": {
+            "lb_pools": {
+              "POOL_VIP": {
+                "name": "POOL_VIP",
+                "members": [
+                  {
+                    "address": "10.30.13.2",
+                    "port": 8080,
+                    "enabled": true
+                  }
+                ]
+              }
+            }
+          },
+          "management": {
+            "observability": {
+              "snmp": {
+                "v3_enabled": true,
+                "v3_only": true
+              }
+            }
+          }
+        }
+      },
+      "checks": [
+        {
+          "id": "IR-PERT-NODE",
+          "category": "inventory",
+          "severity": "info",
+          "description": "Verify ir-r1 survives deep merge_neutrals with bool overrides",
+          "question": "node_properties",
+          "params": {
+            "nodes": [
+              "ir-r1"
+            ]
+          },
+          "expect": {
+            "row_count": 1
+          }
+        }
+      ]
+    }
+  ]
+}

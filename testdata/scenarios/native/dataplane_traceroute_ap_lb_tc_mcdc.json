@@ -1,0 +1,836 @@
+{
+  "schema_version": 1,
+  "name": "dataplane_traceroute_ap_lb_tc_mcdc",
+  "description": "Comprehensive dataplane coverage scenario for Linux TC ingress/egress actions (mirred redirect, police 0bit drop, nat ingress/egress, skbedit mark, set_dscp, all IP protocols + IPv6 flower), F5 TMSH & A10 Load Balancers (port rewrite, unrouted member, all-members-down pool, IPv6 VIP), IPv6 transparent NFV bridge (inline v6 ACL + fail_open missing ACL), SD-WAN SLA fallbacks (no-policy, backup-violating-SLA, no-configured-color, IPv6 prefix policy), and atomic-predicates IPv6 reachability.",
+  "provenance": {
+    "source": "native",
+    "license": "Apache-2.0"
+  },
+  "require_identical_neutral_emit": false,
+  "devices": [
+    {
+      "name": "linux-tc-gw",
+      "platform": "LINUX",
+      "config": "ip link set dev eth0 up\nip link set dev eth1 up\nip link set dev eth2 up\nip link set dev eth3 up\nip addr add 10.70.1.1/24 dev eth0\nip addr add 2001:db8:70::1/64 dev eth0\nip addr add 10.70.2.1/24 dev eth1\nip addr add 2001:db8:71::1/64 dev eth3\nip addr add 10.70.3.1/24 dev eth2\nip route add 203.0.114.0/24 via 10.70.2.2 dev eth1\nip route add 10.70.4.0/24 via 10.70.2.2 dev eth1\nip route add 10.70.9.0/24 via 10.70.2.2 dev eth1\nip -6 route add 2001:db8:114::/48 via 2001:db8:71::2 dev eth3\nip -6 route add 2001:db8:74::/48 via 2001:db8:71::2 dev eth3\ntc qdisc add dev eth0 clsact\ntc qdisc add dev eth1 clsact\ntc qdisc add dev eth1 root handle 1: htb default 30\ntc class add dev eth1 parent 1: classid 1:1 htb rate 1gbit ceil 1gbit\ntc class add dev eth1 parent 1:1 classid 1:10 htb rate 100mbit ceil 200mbit prio 1\ntc class add dev eth1 parent 1:1 classid 1:20 htb rate 200mbit ceil 500mbit prio 2\ntc class add dev eth1 parent 1:1 classid 1:30 htb rate 20mbit ceil 1gbit prio 3\ntc filter add dev eth0 ingress protocol ip pref 10 flower dst_ip 10.70.3.10 action mirred egress redirect dev eth2\ntc filter add dev eth0 ingress protocol ip pref 20 flower dst_ip 10.70.9.20 action police rate 0bit burst 1k drop\ntc filter add dev eth0 ingress protocol ip pref 30 flower dst_ip 10.70.9.30 action nat ingress 10.70.9.30 10.70.2.10\ntc filter add dev eth0 ingress protocol ip pref 40 flower ip_proto tcp dst_port 443 action skbedit mark 0x20 action set_dscp ef\ntc filter add dev eth1 egress protocol ip pref 10 flower src_ip 10.70.1.50 action nat egress 10.70.1.50 198.51.100.50\ntc filter add dev eth1 egress protocol ip pref 2 flower ip_proto icmp dst_ip 10.70.4.10 action police rate 0bit burst 1k drop\ntc filter add dev eth1 parent 1: protocol ip pref 5 flower ip_proto icmp flowid 1:10\ntc filter add dev eth1 parent 1: protocol ip pref 6 flower ip_proto igmp flowid 1:10\ntc filter add dev eth1 parent 1: protocol ip pref 7 flower ip_proto gre flowid 1:20\ntc filter add dev eth1 parent 1: protocol ip pref 8 flower ip_proto esp flowid 1:20\ntc filter add dev eth1 parent 1: protocol ip pref 9 flower ip_proto ah flowid 1:20\ntc filter add dev eth1 parent 1: protocol ip pref 10 flower ip_proto ospf flowid 1:10\ntc filter add dev eth1 parent 1: protocol ipv6 pref 11 flower ip_proto icmpv6 dst_ip 2001:db8:71::/64 flowid 1:10\ntc filter add dev eth1 parent 1: protocol ip pref 12 flower ip_proto 132 flowid 1:20\n"
+    },
+    {
+      "name": "f5-lb-deep",
+      "platform": "F5_TMSH",
+      "config": "sys global-settings {\n    hostname f5-lb-deep\n}\nnet self /Common/self-ext {\n    address 10.70.2.2/24\n}\nnet self /Common/self-ext-v6 {\n    address 2001:db8:71::2/64\n}\nnet self /Common/self-int {\n    address 10.70.4.1/24\n}\nnet self /Common/self-int-v6 {\n    address 2001:db8:74::1/64\n}\nnet route /Common/default-gw {\n    network default\n    gw 10.70.2.1\n}\nltm monitor http /Common/mon_http {\n}\nltm pool /Common/pool_web {\n    load-balancing-mode round-robin\n    monitor /Common/mon_http\n    members {\n        /Common/10.70.4.10:8443 {\n            address 10.70.4.10\n        }\n        /Common/10.70.4.11:8443 {\n            address 10.70.4.11\n        }\n    }\n}\nltm pool /Common/pool_unrouted {\n    load-balancing-mode round-robin\n    members {\n        /Common/10.70.99.10:8443 {\n            address 10.70.99.10\n        }\n    }\n}\nltm pool /Common/pool_down {\n    load-balancing-mode round-robin\n    members {\n        /Common/10.70.4.20:8443 {\n            address 10.70.4.20\n            state user-down\n            session user-disabled\n        }\n    }\n}\nltm pool /Common/pool_v6 {\n    load-balancing-mode round-robin\n    members {\n        /Common/2001:db8:74::10.8443 {\n            address 2001:db8:74::10\n        }\n    }\n}\nltm virtual /Common/vs_web {\n    destination /Common/203.0.114.10:443\n    ip-protocol tcp\n    pool /Common/pool_web\n    source-address-translation {\n        type automap\n    }\n}\nltm virtual /Common/vs_unrouted {\n    destination /Common/203.0.114.11:443\n    ip-protocol tcp\n    pool /Common/pool_unrouted\n}\nltm virtual /Common/vs_down {\n    destination /Common/203.0.114.12:443\n    ip-protocol tcp\n    pool /Common/pool_down\n}\nltm virtual /Common/vs_v6_web {\n    destination /Common/2001:db8:114::10.443\n    ip-protocol tcp\n    pool /Common/pool_v6\n}\n"
+    },
+    {
+      "name": "a10-lb-deep",
+      "platform": "A10_ACOS",
+      "config": "slb server srv1 10.70.4.10\nslb server srv2 10.70.4.11\nslb service-group api-sg tcp\n    method weighted-rr\n    member srv1 8443\n        weight 3\n    member srv2 8443\n        disable\nslb virtual-server api-vs 203.0.114.20\n    port 443 tcp\n        service-group api-sg\n        source-nat pool 192.0.2.99\n"
+    },
+    {
+      "name": "nfv-r1",
+      "platform": "CISCO_IOS",
+      "config": "hostname nfv-r1\nipv6 unicast-routing\ninterface GigabitEthernet0/0\n  ip address 10.80.1.1 255.255.255.252\n  ipv6 address 2001:db8:80::1/64\ninterface GigabitEthernet0/1\n  ip address 10.80.10.1 255.255.255.0\n  ipv6 address 2001:db8:81::1/64\ninterface GigabitEthernet0/2\n  ip address 10.80.2.1 255.255.255.252\n  ipv6 address 2001:db8:82::1/64\nip route 10.80.20.0 255.255.255.0 10.80.1.2\nipv6 route 2001:db8:89::/64 2001:db8:80::2\nipv6 route 2001:db8:90::/64 2001:db8:82::2\n"
+    },
+    {
+      "name": "nfv-v6-inline",
+      "platform": "CISCO_IOS",
+      "config": "hostname nfv-v6-inline\nipv6 unicast-routing\ninterface Loopback0\n  ipv6 address 2001:db8:fe::1/128\n  ipv6 traffic-filter V6_NFV_ACL in\ninterface GigabitEthernet0/1\n  no shutdown\ninterface GigabitEthernet0/2\n  no shutdown\ninterface GigabitEthernet0/3\n  no shutdown\ninterface GigabitEthernet0/4\n  no shutdown\nipv6 access-list V6_NFV_ACL\n  permit tcp any any eq 443\n  permit icmp any any\n  deny tcp any any eq 23\n  deny ipv6 any any\n",
+      "transparent_bridges": [
+        {
+          "name": "v6-inline-wire",
+          "ingress_iface": "GigabitEthernet0/1",
+          "egress_iface": "GigabitEthernet0/2",
+          "inline_acl": "V6_NFV_ACL",
+          "rewrite_dscp": 46,
+          "fail_open": false
+        },
+        {
+          "name": "v6-open-missing-acl",
+          "ingress_iface": "GigabitEthernet0/3",
+          "egress_iface": "GigabitEthernet0/4",
+          "inline_acl": "MISSING_V6_ACL",
+          "fail_open": true
+        }
+      ]
+    },
+    {
+      "name": "nfv-r2",
+      "platform": "CISCO_IOS",
+      "config": "hostname nfv-r2\nipv6 unicast-routing\ninterface GigabitEthernet0/0\n  ip address 10.80.1.2 255.255.255.252\n  ipv6 address 2001:db8:80::2/64\ninterface GigabitEthernet0/1\n  ip address 10.80.20.1 255.255.255.0\n  ipv6 address 2001:db8:89::1/64\ninterface GigabitEthernet0/2\n  ip address 10.80.2.2 255.255.255.252\n  ipv6 address 2001:db8:82::2/64\ninterface GigabitEthernet0/3\n  ipv6 address 2001:db8:90::1/64\nip route 10.80.10.0 255.255.255.0 10.80.1.1\nipv6 route 2001:db8:81::/64 2001:db8:80::1\n"
+    },
+    {
+      "name": "sdwan-r1",
+      "platform": "CISCO_IOS",
+      "config": "hostname sdwan-r1\ninterface Loopback0\n  ip address 192.0.2.51 255.255.255.255\ninterface GigabitEthernet0/0\n  ip address 172.25.1.1 255.255.255.252\ninterface GigabitEthernet0/1\n  ip address 172.25.2.1 255.255.255.252\n",
+      "sdwan_overlay": {
+        "site_id": 10,
+        "system_ip": "192.0.2.51",
+        "topology_mode": {
+          "mode": "full_mesh"
+        },
+        "tunnel_colors": {
+          "GigabitEthernet0/0": "mpls",
+          "GigabitEthernet0/1": "biz-internet"
+        },
+        "sla_classes": {
+          "strict-sla": {
+            "name": "strict-sla",
+            "max_latency_ms": 20,
+            "max_loss_pct_x100": 50,
+            "max_jitter_ms": 5
+          }
+        },
+        "path_policies": [
+          {
+            "name": "v6-policy",
+            "match_dst_prefix": "2001:db8:89::/64",
+            "sla_class": "strict-sla",
+            "preferred_colors": [
+              "mpls"
+            ],
+            "backup_colors": [
+              "biz-internet"
+            ]
+          },
+          {
+            "name": "backup-fallback-policy",
+            "match_dscp": 34,
+            "sla_class": "strict-sla",
+            "preferred_colors": [
+              "lte"
+            ],
+            "backup_colors": [
+              "biz-internet"
+            ]
+          },
+          {
+            "name": "any-fallback-policy",
+            "match_dscp": 18,
+            "sla_class": "strict-sla",
+            "preferred_colors": [
+              "lte"
+            ],
+            "backup_colors": [
+              "satellite"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "name": "sdwan-r2",
+      "platform": "CISCO_IOS",
+      "config": "hostname sdwan-r2\ninterface Loopback0\n  ip address 192.0.2.52 255.255.255.255\ninterface GigabitEthernet0/0\n  ip address 172.25.1.2 255.255.255.252\ninterface GigabitEthernet0/1\n  ip address 172.25.2.2 255.255.255.252\n",
+      "sdwan_overlay": {
+        "site_id": 20,
+        "system_ip": "192.0.2.52",
+        "topology_mode": {
+          "mode": "full_mesh"
+        },
+        "tunnel_colors": {
+          "GigabitEthernet0/0": "mpls",
+          "GigabitEthernet0/1": "biz-internet"
+        }
+      }
+    }
+  ],
+  "hosts": [
+    {
+      "name": "tc-client",
+      "interface": "eth0",
+      "ipv4_addresses": [
+        "10.70.1.10/24",
+        "10.70.1.50/24"
+      ],
+      "ipv6_addresses": [
+        "2001:db8:70::10/64"
+      ],
+      "gateway_ipv4": "10.70.1.1",
+      "gateway_ipv6": "2001:db8:70::1"
+    },
+    {
+      "name": "redirect-target",
+      "interface": "eth0",
+      "ipv4_addresses": [
+        "10.70.3.10/24"
+      ],
+      "gateway_ipv4": "10.70.3.1"
+    },
+    {
+      "name": "lb-backend1",
+      "interface": "eth0",
+      "ipv4_addresses": [
+        "10.70.4.10/24"
+      ],
+      "gateway_ipv4": "10.70.4.1"
+    },
+    {
+      "name": "lb-backend-v6",
+      "interface": "eth0",
+      "ipv6_addresses": [
+        "2001:db8:74::10/64"
+      ],
+      "gateway_ipv6": "2001:db8:74::1"
+    },
+    {
+      "name": "nfv-client",
+      "interface": "eth0",
+      "ipv4_addresses": [
+        "10.80.10.10/24"
+      ],
+      "ipv6_addresses": [
+        "2001:db8:81::10/64"
+      ],
+      "gateway_ipv4": "10.80.10.1",
+      "gateway_ipv6": "2001:db8:81::1"
+    },
+    {
+      "name": "nfv-server",
+      "interface": "eth0",
+      "ipv4_addresses": [
+        "10.80.20.10/24"
+      ],
+      "ipv6_addresses": [
+        "2001:db8:89::10/64"
+      ],
+      "gateway_ipv4": "10.80.20.1",
+      "gateway_ipv6": "2001:db8:89::1"
+    },
+    {
+      "name": "nfv-server-open",
+      "interface": "eth0",
+      "ipv6_addresses": [
+        "2001:db8:90::10/64"
+      ],
+      "gateway_ipv6": "2001:db8:90::1"
+    }
+  ],
+  "layer1_edges": [
+    {
+      "node1": "tc-client",
+      "iface1": "eth0",
+      "node2": "linux-tc-gw",
+      "iface2": "eth0"
+    },
+    {
+      "node1": "linux-tc-gw",
+      "iface1": "eth1",
+      "node2": "f5-lb-deep",
+      "iface2": "self-ext"
+    },
+    {
+      "node1": "linux-tc-gw",
+      "iface1": "eth3",
+      "node2": "f5-lb-deep",
+      "iface2": "self-ext-v6"
+    },
+    {
+      "node1": "linux-tc-gw",
+      "iface1": "eth2",
+      "node2": "redirect-target",
+      "iface2": "eth0"
+    },
+    {
+      "node1": "f5-lb-deep",
+      "iface1": "self-int",
+      "node2": "lb-backend1",
+      "iface2": "eth0"
+    },
+    {
+      "node1": "f5-lb-deep",
+      "iface1": "self-int-v6",
+      "node2": "lb-backend-v6",
+      "iface2": "eth0"
+    },
+    {
+      "node1": "nfv-client",
+      "iface1": "eth0",
+      "node2": "nfv-r1",
+      "iface2": "GigabitEthernet0/1"
+    },
+    {
+      "node1": "nfv-r1",
+      "iface1": "GigabitEthernet0/0",
+      "node2": "nfv-v6-inline",
+      "iface2": "GigabitEthernet0/1"
+    },
+    {
+      "node1": "nfv-v6-inline",
+      "iface1": "GigabitEthernet0/2",
+      "node2": "nfv-r2",
+      "iface2": "GigabitEthernet0/0"
+    },
+    {
+      "node1": "nfv-r1",
+      "iface1": "GigabitEthernet0/2",
+      "node2": "nfv-v6-inline",
+      "iface2": "GigabitEthernet0/3"
+    },
+    {
+      "node1": "nfv-v6-inline",
+      "iface1": "GigabitEthernet0/4",
+      "node2": "nfv-r2",
+      "iface2": "GigabitEthernet0/2"
+    },
+    {
+      "node1": "nfv-r2",
+      "iface1": "GigabitEthernet0/1",
+      "node2": "nfv-server",
+      "iface2": "eth0"
+    },
+    {
+      "node1": "nfv-r2",
+      "iface1": "GigabitEthernet0/3",
+      "node2": "nfv-server-open",
+      "iface2": "eth0"
+    },
+    {
+      "node1": "sdwan-r1",
+      "iface1": "GigabitEthernet0/0",
+      "node2": "sdwan-r2",
+      "iface2": "GigabitEthernet0/0"
+    },
+    {
+      "node1": "sdwan-r1",
+      "iface1": "GigabitEthernet0/1",
+      "node2": "sdwan-r2",
+      "iface2": "GigabitEthernet0/1"
+    }
+  ],
+  "checks": [
+    {
+      "question": "traceroute",
+      "params": {
+        "start_node": "tc-client",
+        "src_ip": "10.70.1.10",
+        "dst_ip": "10.70.3.10",
+        "ip_protocol": "tcp",
+        "src_port": 51000,
+        "dst_port": 80
+      },
+      "expect": {
+        "disposition": "accepted"
+      }
+    },
+    {
+      "question": "traceroute",
+      "params": {
+        "start_node": "tc-client",
+        "src_ip": "10.70.1.10",
+        "dst_ip": "10.70.9.20",
+        "ip_protocol": "tcp",
+        "src_port": 51001,
+        "dst_port": 80
+      },
+      "expect": {
+        "disposition": "denied_in"
+      }
+    },
+    {
+      "question": "traceroute",
+      "params": {
+        "start_node": "tc-client",
+        "src_ip": "10.70.1.10",
+        "dst_ip": "10.70.9.30",
+        "ip_protocol": "tcp",
+        "src_port": 51002,
+        "dst_port": 80
+      },
+      "expect": {
+        "disposition": "delivered_to_subnet"
+      }
+    },
+    {
+      "question": "traceroute",
+      "params": {
+        "start_node": "tc-client",
+        "src_ip": "10.70.1.50",
+        "dst_ip": "203.0.114.10",
+        "ip_protocol": "tcp",
+        "src_port": 51003,
+        "dst_port": 443
+      },
+      "expect": {
+        "disposition": "accepted"
+      }
+    },
+    {
+      "question": "traceroute",
+      "params": {
+        "start_node": "tc-client",
+        "src_ip": "10.70.1.10",
+        "dst_ip": "10.70.4.10",
+        "ip_protocol": "icmp",
+        "src_port": 0,
+        "dst_port": 0
+      },
+      "expect": {
+        "disposition": "denied_out"
+      }
+    },
+    {
+      "question": "traceroute",
+      "params": {
+        "start_node": "tc-client",
+        "src_ip": "10.70.1.10",
+        "dst_ip": "203.0.114.11",
+        "ip_protocol": "tcp",
+        "src_port": 51004,
+        "dst_port": 443
+      },
+      "expect": {
+        "disposition": "no_route"
+      }
+    },
+    {
+      "question": "traceroute",
+      "params": {
+        "start_node": "tc-client",
+        "src_ip": "10.70.1.10",
+        "dst_ip": "203.0.114.12",
+        "ip_protocol": "tcp",
+        "src_port": 51005,
+        "dst_port": 443
+      },
+      "expect": {
+        "disposition": "no_route"
+      }
+    },
+    {
+      "question": "traceroute",
+      "params": {
+        "start_node": "tc-client",
+        "src_ip": "2001:db8:70::10",
+        "dst_ip": "2001:db8:114::10",
+        "ip_protocol": "tcp",
+        "src_port": 51006,
+        "dst_port": 443
+      },
+      "expect": {
+        "disposition": "accepted"
+      }
+    },
+    {
+      "question": "reachability",
+      "params": {
+        "start_node": "f5-lb-deep",
+        "src_ips": "10.70.1.0/24",
+        "dst_ips": "203.0.114.0/24",
+        "ip_protocol": "tcp",
+        "dst_port": 443
+      },
+      "expect": {
+        "min_rows": 4,
+        "dispositions": [
+          "accepted",
+          "delivered_to_subnet",
+          "no_route",
+          "loop"
+        ],
+        "forbidden_dispositions": [
+          "denied_in",
+          "denied_out",
+          "null_routed"
+        ]
+      }
+    },
+    {
+      "question": "reachability",
+      "params": {
+        "start_node": "f5-lb-deep",
+        "family": "ipv6",
+        "src_ipv6": "2001:db8:70::/64",
+        "dst_ipv6": "2001:db8:114::10/128",
+        "ip_protocol": "tcp",
+        "dst_port": 443
+      },
+      "expect": {
+        "min_rows": 1,
+        "dispositions": [
+          "accepted"
+        ],
+        "forbidden_dispositions": [
+          "denied_in",
+          "denied_out",
+          "no_route",
+          "null_routed",
+          "loop",
+          "neighbor_unreachable"
+        ]
+      }
+    },
+    {
+      "question": "virtual_servers",
+      "params": {},
+      "expect": {
+        "min_rows": 4
+      }
+    },
+    {
+      "question": "f5_bigip_vip_configuration",
+      "params": {
+        "nodes": [
+          "f5-lb-deep"
+        ]
+      },
+      "expect": {
+        "min_rows": 4
+      }
+    },
+    {
+      "question": "a10_virtual_server_configuration",
+      "params": {
+        "nodes": [
+          "a10-lb-deep"
+        ]
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "question": "linux_tc_qos",
+      "params": {
+        "node": "linux-tc-gw",
+        "interface": "eth1",
+        "src_ip": "10.70.1.10",
+        "dst_ip": "10.70.4.99",
+        "ip_protocol": "icmp",
+        "src_port": 0,
+        "dst_port": 0
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "question": "linux_tc_qos",
+      "params": {
+        "node": "linux-tc-gw",
+        "interface": "eth1",
+        "src_ip": "10.70.1.10",
+        "dst_ip": "10.70.4.10",
+        "ip_protocol": "2",
+        "src_port": 0,
+        "dst_port": 0
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "question": "linux_tc_qos",
+      "params": {
+        "node": "linux-tc-gw",
+        "interface": "eth1",
+        "src_ip": "10.70.1.10",
+        "dst_ip": "10.70.4.10",
+        "ip_protocol": "47",
+        "src_port": 0,
+        "dst_port": 0
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "question": "linux_tc_qos",
+      "params": {
+        "node": "linux-tc-gw",
+        "interface": "eth1",
+        "src_ip": "10.70.1.10",
+        "dst_ip": "10.70.4.10",
+        "ip_protocol": "50",
+        "src_port": 0,
+        "dst_port": 0
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "question": "linux_tc_qos",
+      "params": {
+        "node": "linux-tc-gw",
+        "interface": "eth1",
+        "src_ip": "10.70.1.10",
+        "dst_ip": "10.70.4.10",
+        "ip_protocol": "51",
+        "src_port": 0,
+        "dst_port": 0
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "question": "linux_tc_qos",
+      "params": {
+        "node": "linux-tc-gw",
+        "interface": "eth1",
+        "src_ip": "10.70.1.10",
+        "dst_ip": "10.70.4.10",
+        "ip_protocol": "89",
+        "src_port": 0,
+        "dst_port": 0
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "question": "linux_tc_qos",
+      "params": {
+        "node": "linux-tc-gw",
+        "interface": "eth1",
+        "src_ip": "10.70.1.10",
+        "dst_ip": "10.70.4.10",
+        "ip_protocol": "132",
+        "src_port": 0,
+        "dst_port": 0
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "question": "linux_tc_qos",
+      "params": {
+        "node": "linux-tc-gw",
+        "interface": "eth1",
+        "src_ip": "2001:db8:70::10",
+        "dst_ip": "2001:db8:71::2",
+        "ip_protocol": "58",
+        "src_port": 0,
+        "dst_port": 0
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "question": "traceroute",
+      "params": {
+        "start_node": "nfv-client",
+        "src_ip": "2001:db8:81::10",
+        "dst_ip": "2001:db8:89::10",
+        "ip_protocol": "tcp",
+        "src_port": 51010,
+        "dst_port": 443
+      },
+      "expect": {
+        "disposition": "accepted"
+      }
+    },
+    {
+      "question": "traceroute",
+      "params": {
+        "start_node": "nfv-client",
+        "src_ip": "2001:db8:81::10",
+        "dst_ip": "2001:db8:89::10",
+        "ip_protocol": "tcp",
+        "src_port": 51011,
+        "dst_port": 23
+      },
+      "expect": {
+        "disposition": "denied_in"
+      }
+    },
+    {
+      "question": "traceroute",
+      "params": {
+        "start_node": "nfv-client",
+        "src_ip": "2001:db8:81::10",
+        "dst_ip": "2001:db8:90::10",
+        "ip_protocol": "tcp",
+        "src_port": 51012,
+        "dst_port": 443
+      },
+      "expect": {
+        "disposition": "accepted"
+      }
+    },
+    {
+      "question": "reachability",
+      "params": {
+        "start_node": "nfv-r1",
+        "start_interface": "GigabitEthernet0/1",
+        "family": "ipv6",
+        "src_ipv6": "2001:db8:81::/64",
+        "dst_ipv6": "2001:db8:89::/64",
+        "ip_protocol": "tcp"
+      },
+      "expect": {
+        "min_rows": 3,
+        "dispositions": [
+          "accepted",
+          "delivered_to_subnet",
+          "denied_in"
+        ],
+        "forbidden_dispositions": [
+          "denied_out",
+          "no_route",
+          "null_routed",
+          "loop",
+          "neighbor_unreachable"
+        ]
+      }
+    },
+    {
+      "question": "reachability",
+      "params": {
+        "start_node": "nfv-r1",
+        "start_interface": "GigabitEthernet0/1",
+        "family": "ipv6",
+        "src_ipv6": "2001:db8:81::/64",
+        "dst_ipv6": "2001:db8:90::/64",
+        "ip_protocol": "tcp",
+        "dst_port": 443
+      },
+      "expect": {
+        "min_rows": 1,
+        "dispositions": [
+          "accepted",
+          "delivered_to_subnet"
+        ],
+        "forbidden_dispositions": [
+          "denied_in",
+          "denied_out",
+          "no_route",
+          "null_routed",
+          "loop",
+          "neighbor_unreachable"
+        ]
+      }
+    },
+    {
+      "question": "nfv_chains",
+      "params": {},
+      "expect": {
+        "min_rows": 2
+      }
+    },
+    {
+      "question": "sdwan_paths",
+      "params": {
+        "src_nodes": [
+          "sdwan-r1"
+        ],
+        "dst_nodes": [
+          "sdwan-r2"
+        ],
+        "edge_metrics": [
+          {
+            "src_node": "sdwan-r1",
+            "dst_node": "sdwan-r2",
+            "color": "mpls",
+            "latency_ms": 100,
+            "loss_pct_x100": 500,
+            "jitter_ms": 40
+          },
+          {
+            "src_node": "sdwan-r1",
+            "dst_node": "sdwan-r2",
+            "color": "biz-internet",
+            "latency_ms": 120,
+            "loss_pct_x100": 600,
+            "jitter_ms": 50
+          }
+        ]
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "question": "policy_path",
+      "params": {
+        "start_node": "tc-client",
+        "src_ip": "10.70.1.10",
+        "dst_ip": "10.70.9.20",
+        "ip_protocol": "tcp",
+        "src_port": 51001,
+        "dst_port": 80,
+        "bidirectional": false
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "question": "policy_path",
+      "params": {
+        "start_node": "tc-client",
+        "src_ip": "10.70.1.50",
+        "dst_ip": "203.0.114.10",
+        "ip_protocol": "tcp",
+        "src_port": 51003,
+        "dst_port": 443,
+        "bidirectional": true
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "question": "resiliency_issues",
+      "params": {
+        "min_bandwidth_bps": 10000000000
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    }
+  ],
+  "perturbations": [
+    {
+      "id": "mcdc_nfv_v6_permit_23",
+      "condition": "Permit TCP 23 on inline IPv6 NFV ACL to flip DeniedIn to Accepted",
+      "replace_cli": {
+        "device": "nfv-v6-inline",
+        "target": "deny tcp any any eq 23",
+        "replacement": "permit tcp any any eq 23"
+      },
+      "checks": [
+        {
+          "question": "traceroute",
+          "params": {
+            "start_node": "nfv-client",
+            "src_ip": "2001:db8:81::10",
+            "dst_ip": "2001:db8:89::10",
+            "ip_protocol": "tcp",
+            "src_port": 51011,
+            "dst_port": 23
+          },
+          "expect": {
+            "disposition": "accepted"
+          }
+        },
+        {
+          "question": "reachability",
+          "params": {
+            "start_node": "nfv-r1",
+            "start_interface": "GigabitEthernet0/1",
+            "family": "ipv6",
+            "src_ipv6": "2001:db8:81::/64",
+            "dst_ipv6": "2001:db8:89::/64",
+            "ip_protocol": "tcp",
+            "dst_port": 23
+          },
+          "expect": {
+            "min_rows": 1,
+            "dispositions": [
+              "accepted",
+              "delivered_to_subnet"
+            ],
+            "forbidden_dispositions": [
+              "denied_in",
+              "denied_out",
+              "no_route",
+              "null_routed",
+              "loop",
+              "neighbor_unreachable"
+            ]
+          }
+        }
+      ]
+    }
+  ]
+}

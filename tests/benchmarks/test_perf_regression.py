@@ -19,10 +19,12 @@ on the actual CI runner. They can detect regressions such as:
 * work being redone per-call that used to be hoisted or cached,
 * Python objects being materialised where the Rust side used to stay native.
 
-The ceilings below are existing policy budgets, not automatically calibrated
-limits or measurements from GitHub-hosted runners. Keep them unchanged when
-collecting new evidence; report failures rather than increasing a threshold to
-make a run pass. Local success does not establish CI calibration.
+The ceilings come from 10 CI runs on `ubuntu-latest` (ubuntu-26.04) in #311.
+A ceiling that one of those runs exceeded is the highest observed cost times
+1.10, rounded up to two significant figures. The other ceilings did not change.
+Do not raise a threshold only to make one run pass. Recalibrate from a new set
+of CI runs, and record the evidence in the pull request. Local success does
+not establish CI calibration.
 
 The one thing this cannot normalise away is a Python release that changes
 interpreter throughput without changing native throughput (or vice versa),
@@ -46,30 +48,50 @@ pytestmark = pytest.mark.benchmark
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
-# Operation -> maximum acceptable cost, expressed in calibration units.
-#
-# Historical comments quoted observations above some of these budgets and
-# incorrectly described uniform 1.5x/1.75x headroom. No such margin is assumed.
-# CI calibration requires measurements on the release build and runner in use.
 MAX_COST_UNITS = {
     "parse": 0.27,
-    "fast_load": 0.24,
-    "deepcopy": 0.03,
-    "dump": 0.45,
-    "iteration": 0.06,
-    "remediation": 0.19,
+    "fast_load": 0.27,
+    "deepcopy": 0.041,
+    "dump": 0.53,
+    "iteration": 0.067,
+    "remediation": 0.22,
+    "neutral_lower": 3.0,
+    "neutral_merge": 0.06,
+    "neutral_render": 0.50,
+    "neutral_from_dict": 0.05,
 }
+"""Maximum acceptable cost of each operation, in calibration units."""
+
+CALLS_PER_SAMPLE = {
+    "deepcopy": 25,
+    "iteration": 15,
+    "neutral_merge": 25,
+    "neutral_from_dict": 15,
+}
+"""Calls timed together in one sample for an operation too fast to time alone.
+
+An operation that is not listed here takes one call for each sample.
+"""
+
+SAMPLES_PER_ROUND = 9
+MEASUREMENT_ROUNDS = 3
+"""Rounds that alternate the operation and the calibration workload.
+
+A short machine stall then affects the two measurements equally.
+"""
 
 _WORKER = r"""
 import copy, json, sys, time
 sys.path.insert(0, %(root)r)
 
 from hier_config import get_hconfig, get_hconfig_fast_load
+from hier_config.experimental import NeutralConfig
 from hier_config.models import Platform
 from tests.benchmarks.test_benchmarks import _generate_large_ios_config
 
 op = sys.argv[1]
 reps = int(sys.argv[2])
+batch = int(sys.argv[3])
 
 
 def calibration():
@@ -96,6 +118,29 @@ if op == "remediation":
     target = get_hconfig(
         Platform.CISCO_IOS, _generate_large_ios_config(num_interfaces=420)
     )
+elif op in {"neutral_merge", "neutral_render", "neutral_from_dict"}:
+    neutral_base = NeutralConfig.from_hconfig(config, retain_residual=False)
+    neutral_overlay = NeutralConfig(
+        hostname="leaf-overlay",
+        interfaces={
+            "Loopback99": {
+                "name": "Loopback99",
+                "l3": {"ipv4_addresses": ["10.255.99.1/32"]},
+            },
+        },
+    )
+    neutral_dict = {
+        "system": {"hostname": "leaf-dict"},
+        "vrfs": {"CORP": {"name": "CORP", "route_distinguisher": "65001:10"}},
+        "interfaces": {
+            f"Ethernet{i}": {
+                "name": f"Ethernet{i}",
+                "mtu": 9214,
+                "l3": {"vrf": "CORP", "ipv4_addresses": [f"10.1.{i}.1/31"]},
+            }
+            for i in range(1, 33)
+        },
+    }
 
 
 def run():
@@ -111,35 +156,45 @@ def run():
         list(config.all_children_sorted())
     elif op == "remediation":
         config.config_to_get_to(target)
+    elif op == "neutral_lower":
+        NeutralConfig.from_hconfig(config, retain_residual=False)
+    elif op == "neutral_merge":
+        neutral_base.merge(neutral_overlay)
+    elif op == "neutral_render":
+        neutral_base.to_hconfig(Platform.CISCO_IOS, strict=False)
+    elif op == "neutral_from_dict":
+        NeutralConfig.from_dict(neutral_dict)
     else:
         raise SystemExit("unknown op " + op)
 
 
-def best_of(fn, count):
-    fn()  # warm caches so the first timed rep is not an outlier
+def best_of(fn, count, calls):
+    fn()
     timings = []
     for _ in range(count):
         start = time.perf_counter()
-        fn()
-        timings.append(time.perf_counter() - start)
+        for _ in range(calls):
+            fn()
+        timings.append((time.perf_counter() - start) / calls)
     return min(timings)
 
 
-# Interleave the two measurements so a transient machine stall biases both
-# together rather than skewing the ratio in one direction.
-op_time = best_of(run, reps)
-unit = best_of(calibration, reps)
-op_time = min(op_time, best_of(run, reps))
+op_time = float("inf")
+unit = float("inf")
+for _ in range(%(rounds)d):
+    op_time = min(op_time, best_of(run, reps, batch))
+    unit = min(unit, best_of(calibration, reps, 1))
 
 print(json.dumps({"op": op_time, "unit": unit}))
 """
 
 
-def _measure(op: str, reps: int) -> tuple[float, float]:
-    """Return (best op wall time, best calibration wall time) for `op`."""
-    script = _WORKER % {"root": str(REPO_ROOT)}
+def _measure(op: str) -> tuple[float, float]:
+    """Return (best op wall time per call, best calibration wall time) for `op`."""
+    script = _WORKER % {"root": str(REPO_ROOT), "rounds": MEASUREMENT_ROUNDS}
+    calls = CALLS_PER_SAMPLE.get(op, 1)
     proc = subprocess.run(
-        [sys.executable, "-c", script, op, str(reps)],
+        [sys.executable, "-c", script, op, str(SAMPLES_PER_ROUND), str(calls)],
         capture_output=True,
         text=True,
         cwd=REPO_ROOT,
@@ -154,9 +209,7 @@ def _measure(op: str, reps: int) -> tuple[float, float]:
 
 @pytest.mark.parametrize(("op", "ceiling"), sorted(MAX_COST_UNITS.items()))
 def test_native_backend_cost_ceiling(op: str, ceiling: float) -> None:
-    reps = 5 if op == "deepcopy" else 9
-
-    op_time, unit = _measure(op, reps)
+    op_time, unit = _measure(op)
     cost = op_time / unit
 
     print(

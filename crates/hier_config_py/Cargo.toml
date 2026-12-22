@@ -19,7 +19,19 @@ crate-type = ["cdylib", "rlib"]
 workspace = true
 
 [dependencies]
+hier_config_auditors.workspace = true
+hier_config_minesweeper.workspace = true
+hier_config_questions_core.workspace = true
+hier_config_route_arena.workspace = true
+hier_config_symbolic.workspace = true
+hier_config_codecs.workspace = true
 hier_config_core.workspace = true
+hier_config_credentials.workspace = true
+hier_config_dataplane.workspace = true
+hier_config_ir.workspace = true
+hier_config_questions.workspace = true
+hier_config_topology.workspace = true
+hier_config_cloud.workspace = true
 mimalloc = "0.1.52"
 pyo3.workspace = true
 pyo3-stub-gen = { version = "=0.23.0", default-features = false, features = ["infer_signature"] }

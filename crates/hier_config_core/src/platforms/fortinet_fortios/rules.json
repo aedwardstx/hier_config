@@ -5,7 +5,78 @@
   "rules": {
     "parent_allows_duplicate_child": [
       {
+        "match_rules": []
+      },
+      {
         "match_rules": [
+          {
+            "startswith": "config"
+          }
+        ]
+      },
+      {
+        "match_rules": [
+          {
+            "startswith": "config"
+          },
+          {
+            "startswith": "config"
+          }
+        ]
+      },
+      {
+        "match_rules": [
+          {
+            "startswith": "config"
+          },
+          {
+            "startswith": "edit"
+          }
+        ]
+      },
+      {
+        "match_rules": [
+          {
+            "startswith": "config"
+          },
+          {
+            "startswith": "edit"
+          },
+          {
+            "startswith": "config"
+          }
+        ]
+      },
+      {
+        "match_rules": [
+          {
+            "startswith": "config"
+          },
+          {
+            "startswith": "edit"
+          },
+          {
+            "startswith": "config"
+          },
+          {
+            "startswith": "edit"
+          }
+        ]
+      },
+      {
+        "match_rules": [
+          {
+            "startswith": "config"
+          },
+          {
+            "startswith": "edit"
+          },
+          {
+            "startswith": "config"
+          },
+          {
+            "startswith": "edit"
+          },
           {
             "startswith": "config"
           }

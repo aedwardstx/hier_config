@@ -21,6 +21,10 @@ modules = (
     "hier_config.child",
     "hier_config.children",
     "hier_config.exceptions",
+    "hier_config.experimental",
+    "hier_config.experimental.neutral",
+    "hier_config.experimental.questions",
+    "hier_config.experimental.topology",
     "hier_config.platforms.view_base",
     "hier_config.workflows",
 )
@@ -64,3 +68,83 @@ assert config.to_lines() == ("hostname wheel-consumer",)
 assert config.children[0] is not None
 assert config.children["hostname wheel-consumer"].text == "hostname wheel-consumer"
 assert len(config.children[:]) == 1
+
+import hier_config.experimental as experimental
+
+assert experimental.NeutralConfig is native.NeutralConfig
+assert experimental.UnmodeledResidualError is native.UnmodeledResidualError
+neutral = experimental.NeutralConfig.from_hconfig(config)
+assert neutral.hostname == "wheel-consumer"
+assert neutral.source_platform is Platform.CISCO_IOS
+assert neutral.has_residuals is False
+
+assert experimental.NetworkSnapshot is native.NetworkSnapshot
+assert experimental.Flow is native.Flow
+assert experimental.Trace is native.Trace
+assert experimental.AnswerTable is native.AnswerTable
+assert experimental.AssertionResult is native.AssertionResult
+assert experimental.NetworkAuditSuite is native.NetworkAuditSuite
+assert experimental.AuditReport is native.AuditReport
+assert experimental.AuditFinding is native.AuditFinding
+snap = experimental.NetworkSnapshot()
+snap.add_device("r1", neutral)
+assert snap.device_names() == ["r1"]
+flow = experimental.Flow("10.0.0.1", "10.0.0.2")
+assert flow.src_ip == "10.0.0.1"
+routes = snap.routes()
+assert routes.question == "routes"
+assert snap.ip_owners().question == "ip_owners"
+assert snap.lpm_routes("192.0.2.1", node="r1", vrf="default").question == "lpm_routes"
+assert snap.bgp_rib(node="r1", vrf="default").question == "bgp_rib"
+assert snap.vxlan_edges().question == "vxlan_edges"
+assert snap.evpn_rib(node="r1").question == "evpn_rib"
+assert snap.vxlan_vni_properties().question == "vxlan_vni_properties"
+assert snap.mlag_properties().question == "mlag_properties"
+assert snap.vrrp_hsrp_properties().question == "vrrp_hsrp_properties"
+assert snap.ipsec_edges().question == "ipsec_edges"
+assert snap.stp_topology().question == "stp_topology"
+assert snap.zone_policies().question == "zone_policies"
+assert snap.virtual_servers().question == "virtual_servers"
+assert snap.nfv_chains().question == "nfv_chains"
+assert snap.sdwan_paths().question == "sdwan_paths"
+assert (
+    snap.linux_tc_qos("r1", "eth0", "192.0.2.10", "198.51.100.10").question
+    == "linux_tc_qos"
+)
+assert snap.eigrp_edges().question == "eigrp_edges"
+assert snap.detect_loops().question == "detect_loops"
+assert snap.multipath_consistency().question == "multipath_consistency"
+assert snap.compare_filters("r1", "ACL_A", "ACL_B").question == "compare_filters"
+assert (
+    snap.find_matching_filter_lines(node="r1").question
+    == "find_matching_filter_lines"
+)
+assert snap.prefix_tracer("198.51.100.0/24").question == "prefix_tracer"
+assert snap.search_route_policies("POL_IN").question == "search_route_policies"
+assert (
+    snap.compare_route_policies("r1", "POL_A", "POL_B").question
+    == "compare_route_policies"
+)
+assert snap.file_parse_status().question == "file_parse_status"
+assert snap.node_properties().question == "node_properties"
+assert snap.defined_structures().question == "defined_structures"
+assert snap.referenced_structures().question == "referenced_structures"
+assert snap.outliers().question == "outliers"
+assert snap.compare_same_name().question == "compare_same_name"
+assert snap.resolve_node_specifier("/r.*/").question == "resolve_node_specifier"
+assert (
+    snap.resolve_interface_specifier("r1[/Gi.*/]").question
+    == "resolve_interface_specifier"
+)
+linux_neutral = hier_config.NeutralConfig.from_linux_text(
+    "ip addr add 192.0.2.1/24 dev eth0"
+)
+assert isinstance(linux_neutral, hier_config.NeutralConfig)
+assert snap.bidirectional_traceroute("r1", flow).question == "bidirectional_traceroute"
+assert isinstance(
+    hier_config.NeutralConfig.from_json(neutral.to_json()),
+    hier_config.NeutralConfig,
+)
+assert hier_config.assert_zero_undefined_references(snap.undefined_references()).passed is True
+audit_report = hier_config.NetworkAuditSuite().assert_zero_undefined_references("clean").evaluate(snap)
+assert audit_report.all_passed is True

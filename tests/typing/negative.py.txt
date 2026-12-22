@@ -1,6 +1,18 @@
 """Each marked misuse must produce the matching diagnostic on that exact line."""
 
-from hier_config import HConfig, HConfigChild, Platform, WorkflowRemediation
+from hier_config import (
+    HConfig,
+    HConfigChild,
+    Platform,
+    WorkflowRemediation,
+)
+from hier_config.experimental import (
+    Flow,
+    NetworkAuditSuite,
+    NetworkSnapshot,
+    NeutralConfig,
+    assert_all_flows_accepted,
+)
 from hier_config.platforms.models import Vlan
 from hier_config.platforms.view_base import HConfigViewBase
 from hier_config.workflows import RemediationTransform
@@ -38,3 +50,27 @@ WorkflowRemediation(config, config, plugins=(wrong_return,))  # error: mypy=arg-
 workflow = WorkflowRemediation(config, config)
 bad_plugins: tuple[str, ...] = workflow.plugins  # error: mypy=assignment pyright=reportAssignmentType
 workflow.plugins[0]("not a config")  # error: mypy=arg-type pyright=reportArgumentType
+
+neutral = NeutralConfig.from_hconfig(config)
+NeutralConfig.from_hconfig("not a config")  # error: mypy=arg-type pyright=reportArgumentType
+neutral.to_hconfig(42)  # error: mypy=arg-type pyright=reportArgumentType
+neutral.to_hconfig(Platform.ARISTA_EOS, strict="yes")  # error: mypy=arg-type pyright=reportArgumentType
+bad_has_residuals: str = neutral.has_residuals  # error: mypy=assignment pyright=reportAssignmentType
+bad_residual_cfg: str = neutral.residual_config  # error: mypy=assignment pyright=reportAssignmentType
+bad_audit: HConfig = neutral.to_hconfig_with_audit(Platform.ARISTA_EOS)  # error: mypy=assignment pyright=reportAssignmentType
+
+snap = NetworkSnapshot()
+snap.add_device("r1", "not a neutral")  # error: mypy=arg-type pyright=reportArgumentType
+snap.add_hconfig("r1", "not an hconfig")  # error: mypy=arg-type pyright=reportArgumentType
+bad_names: tuple[str, ...] = snap.device_names()  # error: mypy=assignment pyright=reportAssignmentType
+flow = Flow("10.0.0.1", "10.0.0.2")
+bad_port: str = flow.dst_port  # error: mypy=assignment pyright=reportAssignmentType
+table = snap.routes()
+bad_rows: str = table.rows()  # error: mypy=assignment pyright=reportAssignmentType
+assert_all_flows_accepted("not a table")  # error: mypy=arg-type pyright=reportArgumentType
+bad_passed: str = assert_all_flows_accepted(table).passed  # error: mypy=assignment pyright=reportAssignmentType
+
+suite = NetworkAuditSuite()
+suite.evaluate("not a snapshot")  # error: mypy=arg-type pyright=reportArgumentType
+suite.assert_bgp_adjacency("bgp", "r1", "r2", expected_as_pair="65001")  # error: mypy=arg-type pyright=reportArgumentType
+bad_report_flag: str = suite.evaluate(snap).all_passed  # error: mypy=assignment pyright=reportAssignmentType

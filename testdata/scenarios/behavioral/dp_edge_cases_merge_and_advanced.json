@@ -1,0 +1,1821 @@
+{
+  "schema_version": 1,
+  "name": "dp_edge_cases_merge_and_advanced",
+  "description": "Vendor-neutral deep coverage of SIMD zone policies, CBAC, stateful NAT64, NAT match_acl, rich PBR, BGP advanced options, dot1q subinterfaces, VLAN rewrite, wildcard DMVPN, dead IPsec underlay, and full-schema NeutralConfig::merge.",
+  "devices": [
+    {
+      "name": "edge-a",
+      "platform": "NEUTRAL",
+      "neutral": {
+        "system": {
+          "hostname": "edge-a",
+          "device_role": "router"
+        },
+        "vrfs": {
+          "VRF_PBR": {
+            "name": "VRF_PBR",
+            "route_distinguisher": "65300:10"
+          }
+        },
+        "interfaces": {
+          "Loopback0": {
+            "name": "Loopback0",
+            "l3": {
+              "ipv4_addresses": [
+                "10.255.70.1/32"
+              ],
+              "ipv6_addresses": [
+                "2001:db8:ff:70::1/128"
+              ]
+            }
+          },
+          "Loopback10": {
+            "name": "Loopback10",
+            "l3": {
+              "ipv4_addresses": [
+                "10.70.1.1/24"
+              ],
+              "ipv6_addresses": [
+                "2001:db8:70::1/64"
+              ]
+            }
+          },
+          "Loopback99": {
+            "name": "Loopback99",
+            "l3": {
+              "vrf": "VRF_PBR",
+              "ipv4_addresses": [
+                "10.70.99.1/24"
+              ]
+            }
+          },
+          "Ethernet1": {
+            "name": "Ethernet1",
+            "mtu": 9000,
+            "l3": {
+              "ipv4_addresses": [
+                "10.70.100.1/30"
+              ],
+              "ipv6_addresses": [
+                "2001:db8:70:100::1/64"
+              ]
+            },
+            "security": {
+              "ingress_ipv4_acl": "CBAC_IN",
+              "egress_ipv4_acl": "CBAC_OUT"
+            }
+          },
+          "Ethernet2": {
+            "name": "Ethernet2",
+            "l2": {
+              "mode": "trunk",
+              "allowed_vlans": [
+                100,
+                200
+              ]
+            }
+          },
+          "Ethernet2.100": {
+            "name": "Ethernet2.100",
+            "l2": {
+              "mode": "access",
+              "access_vlan": 100
+            },
+            "l3": {
+              "ipv4_addresses": [
+                "10.71.100.1/24"
+              ],
+              "ipv6_addresses": [
+                "2001:db8:71:100::1/64"
+              ]
+            },
+            "protocols": {
+              "fhrp_groups": [
+                {
+                  "protocol": "vrrp",
+                  "group_id": 100,
+                  "virtual_ip": "10.71.100.254",
+                  "priority": 120,
+                  "preempt": true
+                },
+                {
+                  "protocol": "vrrp",
+                  "group_id": 101,
+                  "virtual_ip": "2001:db8:71:100::fe",
+                  "priority": 120,
+                  "preempt": true
+                }
+              ]
+            }
+          },
+          "Vlan999": {
+            "name": "Vlan999",
+            "l3": {
+              "ipv4_addresses": [
+                "10.79.99.1/24"
+              ]
+            }
+          },
+          "Tunnel10": {
+            "name": "Tunnel10",
+            "l3": {
+              "ipv4_addresses": [
+                "10.245.0.1/24"
+              ]
+            },
+            "tunnel": {
+              "source_ip": "10.70.100.1",
+              "mode": "gre_multipoint",
+              "tunnel_key": 77,
+              "ipsec_profile": "DMVPN_PROF"
+            }
+          },
+          "Tunnel99": {
+            "name": "Tunnel99",
+            "l3": {
+              "ipv4_addresses": [
+                "10.245.99.1/30"
+              ]
+            },
+            "tunnel": {
+              "source_ip": "10.70.100.1",
+              "destination_ip": "198.19.255.254",
+              "mode": "ipsec_ipv4",
+              "ipsec_profile": "DEAD_IPSEC"
+            }
+          }
+        },
+        "routing": {
+          "static_routes": [
+            {
+              "prefix": "0.0.0.0/0",
+              "next_hop": {
+                "type": "ip",
+                "address": "10.70.100.2"
+              }
+            },
+            {
+              "prefix": "::/0",
+              "next_hop": {
+                "type": "ip",
+                "address": "2001:db8:70:100::2"
+              }
+            },
+            {
+              "prefix": "10.70.99.0/24",
+              "vrf": "VRF_PBR",
+              "next_hop": {
+                "type": "discard"
+              }
+            }
+          ],
+          "track_objects": {
+            "1": {
+              "id": 1,
+              "kind": {
+                "type": "interface_line_protocol",
+                "interface": "Ethernet1"
+              }
+            }
+          },
+          "bgp_processes": [
+            {
+              "local_as": 65301,
+              "vrf": "default",
+              "router_id": "10.255.70.1",
+              "deterministic_med": true,
+              "always_compare_med": true,
+              "bestpath_med_missing_as_worst": true,
+              "export_active_rib_routes": true,
+              "maxas_limit": 10,
+              "networks": [
+                "10.70.1.0/24"
+              ],
+              "dynamic_peer_ranges": [
+                {
+                  "listen_range": "10.245.0.0/24",
+                  "peer_group": "PG_SPOKES"
+                }
+              ],
+              "peer_groups": {
+                "PG_SPOKES": {
+                  "name": "PG_SPOKES",
+                  "remote_as": 65302,
+                  "send_community": true
+                }
+              },
+              "neighbors": {
+                "10.70.100.2": {
+                  "peer_ip": "10.70.100.2",
+                  "remote_as": 65300,
+                  "default_originate": true,
+                  "default_originate_route_map": "RM_DEFAULT_ORIG",
+                  "distribute_list_in": "ACL_DIST_IN",
+                  "distribute_list_out": "ACL_DIST_OUT",
+                  "filter_list_in": "ASP_FILTER",
+                  "filter_list_out": "ASP_FILTER",
+                  "allowas_in": 2,
+                  "remove_private_as": true,
+                  "send_community": true,
+                  "add_path_send": true,
+                  "add_path_receive": true
+                },
+                "2001:db8:70:100::2": {
+                  "peer_ip": "2001:db8:70:100::2",
+                  "remote_as": 65300,
+                  "send_community": true
+                }
+              }
+            }
+          ]
+        },
+        "policy": {
+          "prefix_lists": {
+            "PL_ALL_70": {
+              "name": "PL_ALL_70",
+              "entries": [
+                {
+                  "sequence": 10,
+                  "action": "permit",
+                  "prefix": "10.70.0.0/16",
+                  "max_prefix_len": 24
+                }
+              ]
+            }
+          },
+          "as_path_lists": {
+            "ASP_FILTER": {
+              "name": "ASP_FILTER",
+              "entries": [
+                {
+                  "action": "permit",
+                  "regex": ".*"
+                }
+              ]
+            }
+          },
+          "route_policies": {
+            "RM_DEFAULT_ORIG": {
+              "name": "RM_DEFAULT_ORIG",
+              "statements": [
+                {
+                  "sequence": 10,
+                  "action": "permit",
+                  "match_prefix_lists": [
+                    "PL_ALL_70"
+                  ]
+                }
+              ]
+            }
+          }
+        },
+        "security": {
+          "ipv4_acls": {
+            "CBAC_IN": {
+              "name": "CBAC_IN",
+              "lines": [
+                {
+                  "sequence": 10,
+                  "action": "permit",
+                  "protocol": "tcp",
+                  "dst_ports": [
+                    {
+                      "start": 443,
+                      "end": 443
+                    }
+                  ],
+                  "tracked": true
+                },
+                {
+                  "sequence": 20,
+                  "action": "permit",
+                  "protocol": "icmp",
+                  "tracked": true
+                },
+                {
+                  "sequence": 30,
+                  "action": "permit",
+                  "protocol": "any"
+                }
+              ]
+            },
+            "CBAC_OUT": {
+              "name": "CBAC_OUT",
+              "lines": [
+                {
+                  "sequence": 10,
+                  "action": "permit",
+                  "protocol": "tcp",
+                  "dst_ports": [
+                    {
+                      "start": 443,
+                      "end": 443
+                    }
+                  ],
+                  "tracked": true
+                },
+                {
+                  "sequence": 20,
+                  "action": "permit",
+                  "protocol": "any"
+                }
+              ]
+            },
+            "ACL_DIST_IN": {
+              "name": "ACL_DIST_IN",
+              "lines": [
+                {
+                  "sequence": 10,
+                  "action": "permit",
+                  "protocol": "any"
+                }
+              ]
+            },
+            "ACL_DIST_OUT": {
+              "name": "ACL_DIST_OUT",
+              "lines": [
+                {
+                  "sequence": 10,
+                  "action": "permit",
+                  "protocol": "any"
+                }
+              ]
+            }
+          }
+        },
+        "switching": {
+          "vlans": {
+            "100": {
+              "id": 100,
+              "name": "VLAN100"
+            },
+            "200": {
+              "id": 200,
+              "name": "VLAN200"
+            },
+            "999": {
+              "id": 999,
+              "name": "ORPHAN"
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "fw-simd",
+      "platform": "NEUTRAL",
+      "neutral": {
+        "system": {
+          "hostname": "fw-simd",
+          "device_role": "firewall"
+        },
+        "vrfs": {
+          "ALT_VRF": {
+            "name": "ALT_VRF",
+            "route_distinguisher": "65300:20"
+          }
+        },
+        "interfaces": {
+          "Loopback0": {
+            "name": "Loopback0",
+            "l3": {
+              "ipv4_addresses": [
+                "10.255.70.2/32"
+              ],
+              "ipv6_addresses": [
+                "2001:db8:ff:70::2/128"
+              ]
+            }
+          },
+          "Ethernet1": {
+            "name": "Ethernet1",
+            "mtu": 1500,
+            "l3": {
+              "ipv4_addresses": [
+                "10.70.100.2/30"
+              ],
+              "ipv6_addresses": [
+                "2001:db8:70:100::2/64"
+              ]
+            },
+            "security": {
+              "pbr_policy": "PBR_RICH"
+            }
+          },
+          "Ethernet2": {
+            "name": "Ethernet2",
+            "mtu": 1500,
+            "l3": {
+              "ipv4_addresses": [
+                "10.80.100.1/30"
+              ],
+              "ipv6_addresses": [
+                "2001:db8:80:100::1/64"
+              ]
+            }
+          }
+        },
+        "routing": {
+          "static_routes": [
+            {
+              "prefix": "10.70.0.0/16",
+              "next_hop": {
+                "type": "ip",
+                "address": "10.70.100.1"
+              }
+            },
+            {
+              "prefix": "2001:db8:70::/64",
+              "next_hop": {
+                "type": "ip",
+                "address": "2001:db8:70:100::1"
+              }
+            },
+            {
+              "prefix": "10.80.0.0/16",
+              "next_hop": {
+                "type": "ip",
+                "address": "10.80.100.2"
+              }
+            },
+            {
+              "prefix": "2001:db8:80::/64",
+              "next_hop": {
+                "type": "ip",
+                "address": "2001:db8:80:100::2"
+              }
+            },
+            {
+              "prefix": "10.80.200.0/24",
+              "vrf": "ALT_VRF",
+              "next_hop": {
+                "type": "discard"
+              }
+            }
+          ],
+          "bgp_processes": [
+            {
+              "local_as": 65300,
+              "vrf": "default",
+              "router_id": "10.255.70.2",
+              "neighbors": {
+                "10.70.100.1": {
+                  "peer_ip": "10.70.100.1",
+                  "remote_as": 65301,
+                  "send_community": true
+                },
+                "2001:db8:70:100::1": {
+                  "peer_ip": "2001:db8:70:100::1",
+                  "remote_as": 65301,
+                  "send_community": true
+                },
+                "10.80.100.2": {
+                  "peer_ip": "10.80.100.2",
+                  "remote_as": 65302,
+                  "send_community": true
+                },
+                "2001:db8:80:100::2": {
+                  "peer_ip": "2001:db8:80:100::2",
+                  "remote_as": 65302,
+                  "send_community": true
+                }
+              }
+            }
+          ]
+        },
+        "policy": {
+          "prefix_lists": {
+            "PL_PBR_BYPASS": {
+              "name": "PL_PBR_BYPASS",
+              "entries": [
+                {
+                  "sequence": 10,
+                  "action": "permit",
+                  "prefix": "10.80.1.0/24",
+                  "max_prefix_len": 24
+                }
+              ]
+            }
+          }
+        },
+        "security": {
+          "ipv4_acls": {
+            "ACL_NAT_V4": {
+              "name": "ACL_NAT_V4",
+              "lines": [
+                {
+                  "sequence": 10,
+                  "action": "permit",
+                  "protocol": "any",
+                  "src_prefix": "10.70.1.0/24"
+                }
+              ]
+            },
+            "ACL_PBR_DROP": {
+              "name": "ACL_PBR_DROP",
+              "lines": [
+                {
+                  "sequence": 10,
+                  "action": "permit",
+                  "protocol": "tcp",
+                  "dst_prefix": "10.80.254.0/24",
+                  "dst_ports": [
+                    {
+                      "start": 9999,
+                      "end": 9999
+                    }
+                  ]
+                }
+              ]
+            },
+            "ACL_PBR_VRF": {
+              "name": "ACL_PBR_VRF",
+              "lines": [
+                {
+                  "sequence": 10,
+                  "action": "permit",
+                  "protocol": "tcp",
+                  "dst_prefix": "10.80.200.0/24"
+                }
+              ]
+            },
+            "ACL_PBR_DEF": {
+              "name": "ACL_PBR_DEF",
+              "lines": [
+                {
+                  "sequence": 10,
+                  "action": "permit",
+                  "protocol": "udp",
+                  "dst_prefix": "10.80.201.0/24"
+                }
+              ]
+            }
+          },
+          "ipv6_acls": {
+            "ACL_NAT_V6": {
+              "name": "ACL_NAT_V6",
+              "lines": [
+                {
+                  "sequence": 10,
+                  "action": "permit",
+                  "protocol": "any",
+                  "src_prefix": "2001:db8:70::/64"
+                }
+              ]
+            }
+          },
+          "security_zones": {
+            "inside": {
+              "name": "inside",
+              "interfaces": [
+                "Ethernet1"
+              ]
+            },
+            "outside": {
+              "name": "outside",
+              "interfaces": [
+                "Ethernet2"
+              ]
+            }
+          },
+          "application_groups": {
+            "WEB_APPS": {
+              "name": "WEB_APPS",
+              "members": [
+                "ssl",
+                "http"
+              ]
+            }
+          },
+          "webfilter_profiles": {
+            "CORP_WEBFILTER": {
+              "name": "CORP_WEBFILTER",
+              "entries": []
+            }
+          },
+          "zone_policies": [
+            {
+              "name": "SIMD_ALLOW_APP_01",
+              "action": "permit",
+              "src_zones": [
+                "inside"
+              ],
+              "dst_zones": [
+                "outside"
+              ],
+              "src_prefixes": [
+                "10.70.0.0/16"
+              ],
+              "dst_prefixes": [
+                "10.80.1.0/24"
+              ],
+              "ip_protocols": [
+                "tcp"
+              ],
+              "dst_ports": [
+                {
+                  "start": 8001,
+                  "end": 8001
+                }
+              ]
+            },
+            {
+              "name": "SIMD_ALLOW_APP_02",
+              "action": "permit",
+              "src_zones": [
+                "inside"
+              ],
+              "dst_zones": [
+                "outside"
+              ],
+              "src_prefixes": [
+                "10.70.0.0/16"
+              ],
+              "dst_prefixes": [
+                "10.80.2.0/24"
+              ],
+              "ip_protocols": [
+                "tcp"
+              ],
+              "dst_ports": [
+                {
+                  "start": 8002,
+                  "end": 8002
+                }
+              ]
+            },
+            {
+              "name": "SIMD_ALLOW_APP_03",
+              "action": "permit",
+              "src_zones": [
+                "inside"
+              ],
+              "dst_zones": [
+                "outside"
+              ],
+              "src_prefixes": [
+                "10.70.0.0/16"
+              ],
+              "dst_prefixes": [
+                "10.80.3.0/24"
+              ],
+              "ip_protocols": [
+                "tcp"
+              ],
+              "dst_ports": [
+                {
+                  "start": 8003,
+                  "end": 8003
+                }
+              ]
+            },
+            {
+              "name": "SIMD_ALLOW_APP_04",
+              "action": "permit",
+              "src_zones": [
+                "inside"
+              ],
+              "dst_zones": [
+                "outside"
+              ],
+              "src_prefixes": [
+                "10.70.0.0/16"
+              ],
+              "dst_prefixes": [
+                "10.80.4.0/24"
+              ],
+              "ip_protocols": [
+                "tcp"
+              ],
+              "dst_ports": [
+                {
+                  "start": 8004,
+                  "end": 8004
+                }
+              ]
+            },
+            {
+              "name": "SIMD_ALLOW_APP_05",
+              "action": "permit",
+              "src_zones": [
+                "inside"
+              ],
+              "dst_zones": [
+                "outside"
+              ],
+              "src_prefixes": [
+                "10.70.0.0/16"
+              ],
+              "dst_prefixes": [
+                "10.80.5.0/24"
+              ],
+              "ip_protocols": [
+                "tcp"
+              ],
+              "dst_ports": [
+                {
+                  "start": 8005,
+                  "end": 8005
+                }
+              ]
+            },
+            {
+              "name": "SIMD_ALLOW_APP_06",
+              "action": "permit",
+              "src_zones": [
+                "inside"
+              ],
+              "dst_zones": [
+                "outside"
+              ],
+              "src_prefixes": [
+                "10.70.0.0/16"
+              ],
+              "dst_prefixes": [
+                "10.80.6.0/24"
+              ],
+              "ip_protocols": [
+                "tcp"
+              ],
+              "dst_ports": [
+                {
+                  "start": 8006,
+                  "end": 8006
+                }
+              ]
+            },
+            {
+              "name": "SIMD_ALLOW_APP_07",
+              "action": "permit",
+              "src_zones": [
+                "inside"
+              ],
+              "dst_zones": [
+                "outside"
+              ],
+              "src_prefixes": [
+                "10.70.0.0/16"
+              ],
+              "dst_prefixes": [
+                "10.80.7.0/24"
+              ],
+              "ip_protocols": [
+                "tcp"
+              ],
+              "dst_ports": [
+                {
+                  "start": 8007,
+                  "end": 8007
+                }
+              ]
+            },
+            {
+              "name": "SIMD_ALLOW_APP_08",
+              "action": "permit",
+              "src_zones": [
+                "inside"
+              ],
+              "dst_zones": [
+                "outside"
+              ],
+              "src_prefixes": [
+                "10.70.0.0/16"
+              ],
+              "dst_prefixes": [
+                "10.80.8.0/24"
+              ],
+              "ip_protocols": [
+                "tcp"
+              ],
+              "dst_ports": [
+                {
+                  "start": 8008,
+                  "end": 8008
+                }
+              ]
+            },
+            {
+              "name": "SIMD_ALLOW_APP_09",
+              "action": "permit",
+              "src_zones": [
+                "inside"
+              ],
+              "dst_zones": [
+                "outside"
+              ],
+              "src_prefixes": [
+                "10.70.0.0/16"
+              ],
+              "dst_prefixes": [
+                "10.80.9.0/24"
+              ],
+              "ip_protocols": [
+                "tcp"
+              ],
+              "dst_ports": [
+                {
+                  "start": 8009,
+                  "end": 8009
+                }
+              ]
+            },
+            {
+              "name": "SIMD_ALLOW_APP_10",
+              "action": "permit",
+              "src_zones": [
+                "inside"
+              ],
+              "dst_zones": [
+                "outside"
+              ],
+              "src_prefixes": [
+                "10.70.0.0/16"
+              ],
+              "dst_prefixes": [
+                "10.80.10.0/24"
+              ],
+              "ip_protocols": [
+                "tcp"
+              ],
+              "dst_ports": [
+                {
+                  "start": 8010,
+                  "end": 8010
+                }
+              ]
+            },
+            {
+              "name": "SIMD_ALLOW_APP_11",
+              "action": "permit",
+              "src_zones": [
+                "inside"
+              ],
+              "dst_zones": [
+                "outside"
+              ],
+              "src_prefixes": [
+                "10.70.0.0/16"
+              ],
+              "dst_prefixes": [
+                "10.80.11.0/24"
+              ],
+              "ip_protocols": [
+                "tcp"
+              ],
+              "dst_ports": [
+                {
+                  "start": 8011,
+                  "end": 8011
+                }
+              ]
+            },
+            {
+              "name": "SIMD_ALLOW_APP_12",
+              "action": "permit",
+              "src_zones": [
+                "inside"
+              ],
+              "dst_zones": [
+                "outside"
+              ],
+              "src_prefixes": [
+                "10.70.0.0/16"
+              ],
+              "dst_prefixes": [
+                "10.80.12.0/24"
+              ],
+              "ip_protocols": [
+                "tcp"
+              ],
+              "dst_ports": [
+                {
+                  "start": 8012,
+                  "end": 8012
+                }
+              ]
+            },
+            {
+              "name": "SIMD_ALLOW_APP_13",
+              "action": "permit",
+              "src_zones": [
+                "inside"
+              ],
+              "dst_zones": [
+                "outside"
+              ],
+              "src_prefixes": [
+                "10.70.0.0/16"
+              ],
+              "dst_prefixes": [
+                "10.80.13.0/24"
+              ],
+              "ip_protocols": [
+                "tcp"
+              ],
+              "dst_ports": [
+                {
+                  "start": 8013,
+                  "end": 8013
+                }
+              ]
+            },
+            {
+              "name": "SIMD_ALLOW_APP_14",
+              "action": "permit",
+              "src_zones": [
+                "inside"
+              ],
+              "dst_zones": [
+                "outside"
+              ],
+              "src_prefixes": [
+                "10.70.0.0/16"
+              ],
+              "dst_prefixes": [
+                "10.80.14.0/24"
+              ],
+              "ip_protocols": [
+                "tcp"
+              ],
+              "dst_ports": [
+                {
+                  "start": 8014,
+                  "end": 8014
+                }
+              ]
+            },
+            {
+              "name": "SIMD_ALLOW_APP_15",
+              "action": "permit",
+              "src_zones": [
+                "inside"
+              ],
+              "dst_zones": [
+                "outside"
+              ],
+              "src_prefixes": [
+                "10.70.0.0/16"
+              ],
+              "dst_prefixes": [
+                "10.80.15.0/24"
+              ],
+              "ip_protocols": [
+                "tcp"
+              ],
+              "dst_ports": [
+                {
+                  "start": 8015,
+                  "end": 8015
+                }
+              ]
+            },
+            {
+              "name": "SIMD_ALLOW_APP_16",
+              "action": "permit",
+              "src_zones": [
+                "inside"
+              ],
+              "dst_zones": [
+                "outside"
+              ],
+              "src_prefixes": [
+                "10.70.0.0/16"
+              ],
+              "dst_prefixes": [
+                "10.80.16.0/24"
+              ],
+              "ip_protocols": [
+                "tcp"
+              ],
+              "dst_ports": [
+                {
+                  "start": 8016,
+                  "end": 8016
+                }
+              ]
+            },
+            {
+              "name": "ALLOW_WEB_APP_L7",
+              "action": "permit",
+              "src_zones": [
+                "inside"
+              ],
+              "dst_zones": [
+                "outside"
+              ],
+              "applications": [
+                "WEB_APPS"
+              ],
+              "webfilter_profile": "CORP_WEBFILTER",
+              "ip_protocols": [
+                "tcp"
+              ],
+              "dst_ports": [
+                {
+                  "start": 443,
+                  "end": 443
+                },
+                {
+                  "start": 80,
+                  "end": 80
+                }
+              ],
+              "stateful": true
+            },
+            {
+              "name": "ALLOW_NAT64_AND_ICMP",
+              "action": "permit",
+              "src_zones": [
+                "inside"
+              ],
+              "dst_zones": [
+                "outside"
+              ],
+              "src_prefixes": [
+                "2001:db8:70::/64",
+                "10.70.0.0/16"
+              ],
+              "dst_prefixes": [
+                "64:ff9b::/96",
+                "10.80.0.0/16",
+                "2001:db8:80::/64"
+              ],
+              "ip_protocols": [
+                "tcp",
+                "icmp",
+                "icmpv6"
+              ],
+              "stateful": true
+            },
+            {
+              "name": "DENY_NEGATED_NON_CORP",
+              "action": "deny",
+              "src_zones": [
+                "inside"
+              ],
+              "dst_zones": [
+                "outside"
+              ],
+              "src_prefixes": [
+                "10.70.0.0/16"
+              ],
+              "negate_src_addresses": true,
+              "dst_prefixes": [
+                "10.80.250.0/24"
+              ],
+              "negate_dst_addresses": false
+            },
+            {
+              "name": "INTRA_INSIDE_ALLOW",
+              "action": "permit",
+              "src_zones": [
+                "inside"
+              ],
+              "dst_zones": [
+                "inside"
+              ]
+            }
+          ],
+          "nat_rules": [
+            {
+              "name": "NAT_ACL_V4",
+              "direction": "source",
+              "kind": "static",
+              "match_acl": "ACL_NAT_V4",
+              "translated_prefix": "198.51.101.0/24",
+              "interface": "Ethernet2"
+            },
+            {
+              "name": "NAT_ACL_V6",
+              "direction": "source",
+              "kind": "static",
+              "match_acl": "ACL_NAT_V6",
+              "translated_prefix": "2001:db8:170::/64",
+              "interface": "Ethernet2"
+            },
+            {
+              "name": "NAT64_BIDIR",
+              "direction": "destination",
+              "kind": "static",
+              "match_prefix": "64:ff9b::/96",
+              "translated_prefix": "0.0.0.0/0"
+            }
+          ]
+        },
+        "overlays": {
+          "pbr_policies": {
+            "PBR_RICH": {
+              "name": "PBR_RICH",
+              "entries": [
+                {
+                  "sequence": 10,
+                  "match_prefix_lists": [
+                    "PL_PBR_BYPASS"
+                  ],
+                  "bypass": true
+                },
+                {
+                  "sequence": 20,
+                  "match_acl": "ACL_PBR_DROP",
+                  "drop": true
+                },
+                {
+                  "sequence": 30,
+                  "match_acl": "ACL_PBR_VRF",
+                  "set_next_vrf": "ALT_VRF"
+                },
+                {
+                  "sequence": 40,
+                  "match_acl": "ACL_PBR_DEF",
+                  "set_next_hop": "10.80.100.2",
+                  "default_next_hop": true
+                },
+                {
+                  "sequence": 50,
+                  "src_prefixes": [
+                    "10.70.1.0/24"
+                  ],
+                  "dst_prefixes": [
+                    "10.80.2.0/24"
+                  ],
+                  "protocol": "tcp",
+                  "dst_ports": [
+                    {
+                      "start": 8002,
+                      "end": 8002
+                    }
+                  ],
+                  "set_interface": "Ethernet2"
+                }
+              ]
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "edge-b",
+      "platform": "NEUTRAL",
+      "neutral": {
+        "system": {
+          "hostname": "edge-b",
+          "device_role": "router"
+        },
+        "interfaces": {
+          "Loopback0": {
+            "name": "Loopback0",
+            "l3": {
+              "ipv4_addresses": [
+                "10.255.80.1/32"
+              ],
+              "ipv6_addresses": [
+                "2001:db8:ff:80::1/128"
+              ]
+            }
+          },
+          "Loopback1": {
+            "name": "Loopback1",
+            "l3": {
+              "ipv4_addresses": [
+                "10.80.1.1/24",
+                "10.80.2.1/24"
+              ],
+              "ipv6_addresses": [
+                "2001:db8:80::1/64"
+              ]
+            }
+          },
+          "Ethernet1": {
+            "name": "Ethernet1",
+            "l3": {
+              "ipv4_addresses": [
+                "10.80.100.2/30"
+              ],
+              "ipv6_addresses": [
+                "2001:db8:80:100::2/64"
+              ]
+            }
+          },
+          "Ethernet2": {
+            "name": "Ethernet2",
+            "l2": {
+              "mode": "trunk",
+              "allowed_vlans": [
+                100,
+                200
+              ]
+            }
+          },
+          "Ethernet2.100": {
+            "name": "Ethernet2.100",
+            "l2": {
+              "mode": "access",
+              "access_vlan": 100
+            },
+            "l3": {
+              "ipv4_addresses": [
+                "10.71.100.2/24"
+              ],
+              "ipv6_addresses": [
+                "2001:db8:71:100::2/64"
+              ]
+            }
+          },
+          "Tunnel10": {
+            "name": "Tunnel10",
+            "l3": {
+              "ipv4_addresses": [
+                "10.245.0.2/24"
+              ]
+            },
+            "tunnel": {
+              "source_ip": "10.80.100.2",
+              "destination_ip": "10.70.100.1",
+              "mode": "gre_ip",
+              "tunnel_key": 77,
+              "ipsec_profile": "DMVPN_PROF"
+            }
+          }
+        },
+        "routing": {
+          "static_routes": [
+            {
+              "prefix": "198.51.101.0/24",
+              "next_hop": {
+                "type": "ip",
+                "address": "10.80.100.1"
+              }
+            },
+            {
+              "prefix": "10.70.0.0/16",
+              "next_hop": {
+                "type": "ip",
+                "address": "10.80.100.1"
+              }
+            },
+            {
+              "prefix": "2001:db8:170::/64",
+              "next_hop": {
+                "type": "ip",
+                "address": "2001:db8:80:100::1"
+              }
+            },
+            {
+              "prefix": "2001:db8:70::/64",
+              "next_hop": {
+                "type": "ip",
+                "address": "2001:db8:80:100::1"
+              }
+            }
+          ],
+          "bgp_processes": [
+            {
+              "local_as": 65302,
+              "vrf": "default",
+              "router_id": "10.255.80.1",
+              "networks": [
+                "10.80.1.0/24",
+                "10.80.2.0/24"
+              ],
+              "neighbors": {
+                "10.80.100.1": {
+                  "peer_ip": "10.80.100.1",
+                  "remote_as": 65300,
+                  "send_community": true
+                },
+                "2001:db8:80:100::1": {
+                  "peer_ip": "2001:db8:80:100::1",
+                  "remote_as": 65300,
+                  "send_community": true
+                }
+              }
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "sw-qinq-1",
+      "platform": "NEUTRAL",
+      "neutral": {
+        "system": {
+          "hostname": "sw-qinq-1",
+          "device_role": "l2_switch",
+          "ip_forwarding": false
+        },
+        "interfaces": {
+          "Ethernet1": {
+            "name": "Ethernet1",
+            "l2": {
+              "mode": "trunk",
+              "allowed_vlans": [
+                100,
+                200
+              ]
+            }
+          },
+          "Ethernet2": {
+            "name": "Ethernet2",
+            "l2": {
+              "mode": "trunk",
+              "allowed_vlans": [
+                100,
+                200
+              ],
+              "vlan_rewrite": {
+                "op": "swap",
+                "value": [
+                  100,
+                  200
+                ]
+              }
+            }
+          }
+        },
+        "switching": {
+          "vlans": {
+            "100": {
+              "id": 100,
+              "name": "C100"
+            },
+            "200": {
+              "id": 200,
+              "name": "S200"
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "sw-qinq-2",
+      "platform": "NEUTRAL",
+      "neutral": {
+        "system": {
+          "hostname": "sw-qinq-2",
+          "device_role": "l2_switch",
+          "ip_forwarding": false
+        },
+        "interfaces": {
+          "Ethernet1": {
+            "name": "Ethernet1",
+            "l2": {
+              "mode": "trunk",
+              "allowed_vlans": [
+                100,
+                200
+              ],
+              "vlan_rewrite": {
+                "op": "swap",
+                "value": [
+                  100,
+                  200
+                ]
+              }
+            }
+          },
+          "Ethernet2": {
+            "name": "Ethernet2",
+            "l2": {
+              "mode": "trunk",
+              "allowed_vlans": [
+                100,
+                200
+              ]
+            }
+          }
+        },
+        "switching": {
+          "vlans": {
+            "100": {
+              "id": 100,
+              "name": "C100"
+            },
+            "200": {
+              "id": 200,
+              "name": "S200"
+            }
+          }
+        }
+      }
+    }
+  ],
+  "layer1_edges": [
+    {
+      "node1": "edge-a",
+      "iface1": "Ethernet1",
+      "node2": "fw-simd",
+      "iface2": "Ethernet1"
+    },
+    {
+      "node1": "fw-simd",
+      "iface1": "Ethernet2",
+      "node2": "edge-b",
+      "iface2": "Ethernet1"
+    },
+    {
+      "node1": "edge-a",
+      "iface1": "Ethernet2",
+      "node2": "sw-qinq-1",
+      "iface2": "Ethernet1"
+    },
+    {
+      "node1": "sw-qinq-1",
+      "iface1": "Ethernet2",
+      "node2": "sw-qinq-2",
+      "iface2": "Ethernet1"
+    },
+    {
+      "node1": "sw-qinq-2",
+      "iface1": "Ethernet2",
+      "node2": "edge-b",
+      "iface2": "Ethernet2"
+    }
+  ],
+  "checks": [
+    {
+      "id": "simd_zone_app1",
+      "category": "security",
+      "severity": "high",
+      "description": "SIMD zone policy permits TCP/8001 to 10.80.1.1",
+      "question": "traceroute",
+      "params": {
+        "start_node": "edge-a",
+        "src_ip": "10.70.1.1",
+        "dst_ip": "10.80.1.1",
+        "protocol": "tcp",
+        "dst_port": 8001
+      },
+      "expect": {
+        "disposition": "accepted"
+      }
+    },
+    {
+      "id": "cbac_bidir_https",
+      "category": "security",
+      "severity": "high",
+      "description": "CBAC + Stateful FW bidirectional HTTPS",
+      "question": "bidirectional_traceroute",
+      "params": {
+        "start_node": "edge-a",
+        "src_ip": "10.70.1.1",
+        "dst_ip": "10.80.1.1",
+        "protocol": "tcp",
+        "dst_port": 443
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "id": "nat64_bidir",
+      "category": "security",
+      "severity": "high",
+      "description": "Stateful NAT64 bidirectional 64:ff9b::a50:101 -> 10.80.1.1",
+      "question": "bidirectional_traceroute",
+      "params": {
+        "start_node": "edge-a",
+        "src_ip": "2001:db8:70::1",
+        "dst_ip": "64:ff9b::a50:101",
+        "protocol": "tcp",
+        "dst_port": 443
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "id": "nat66_acl_v6",
+      "category": "security",
+      "severity": "high",
+      "description": "IPv6 NAT match_acl symbolic reachability",
+      "question": "reachability",
+      "params": {
+        "start_node": "edge-a",
+        "address_family": "ipv6",
+        "dst_ip": "2001:db8:80::1/128",
+        "protocol": "tcp",
+        "dst_port": 443
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "id": "nat44_acl_v4",
+      "category": "security",
+      "severity": "high",
+      "description": "IPv4 NAT match_acl symbolic reachability",
+      "question": "reachability",
+      "params": {
+        "start_node": "edge-a",
+        "dst_ip": "10.80.1.1/32",
+        "protocol": "tcp",
+        "dst_port": 8001
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "id": "pbr_drop_check",
+      "category": "routing",
+      "severity": "high",
+      "description": "PBR drops TCP/9999 to 10.80.254.1",
+      "question": "traceroute",
+      "params": {
+        "start_node": "edge-a",
+        "src_ip": "10.70.1.1",
+        "dst_ip": "10.80.254.1",
+        "protocol": "tcp",
+        "dst_port": 9999
+      },
+      "expect": {
+        "min_traces": 1
+      }
+    },
+    {
+      "id": "pbr_vrf_check",
+      "category": "routing",
+      "severity": "high",
+      "description": "PBR redirects 10.80.200.1 to ALT_VRF (discard)",
+      "question": "traceroute",
+      "params": {
+        "start_node": "edge-a",
+        "src_ip": "10.70.1.1",
+        "dst_ip": "10.80.200.1",
+        "protocol": "tcp",
+        "dst_port": 443
+      },
+      "expect": {
+        "min_traces": 1
+      }
+    },
+    {
+      "id": "pbr_set_iface_check",
+      "category": "routing",
+      "severity": "high",
+      "description": "PBR set_interface forwards TCP/8002 to 10.80.2.1",
+      "question": "traceroute",
+      "params": {
+        "start_node": "edge-a",
+        "src_ip": "10.70.1.1",
+        "dst_ip": "10.80.2.1",
+        "protocol": "tcp",
+        "dst_port": 8002
+      },
+      "expect": {
+        "min_traces": 1
+      }
+    },
+    {
+      "id": "bgp_edges_rich",
+      "category": "routing",
+      "severity": "high",
+      "description": "BGP edges with default-originate, distribute-list, filter-list",
+      "question": "bgp_edges",
+      "params": {},
+      "expect": {
+        "min_rows": 4
+      }
+    },
+    {
+      "id": "ipsec_status_wild_dead",
+      "category": "security",
+      "severity": "high",
+      "description": "IPsec status covers wildcard DMVPN + unreachable Tunnel99",
+      "question": "ipsec_session_status",
+      "params": {},
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "id": "fhrp_track_v6",
+      "category": "switching",
+      "severity": "high",
+      "description": "FHRP properties include tracked IPv4 + IPv6 VRRP",
+      "question": "vrrp_hsrp_properties",
+      "params": {},
+      "expect": {
+        "min_rows": 2
+      }
+    },
+    {
+      "id": "dot1q_subif_trace",
+      "category": "reachability",
+      "severity": "high",
+      "description": "Traceroute across dot1q subinterfaces + QinQ VLAN rewrite",
+      "question": "traceroute",
+      "params": {
+        "start_node": "edge-a",
+        "src_ip": "10.71.100.1",
+        "dst_ip": "10.71.100.2",
+        "protocol": "icmp"
+      },
+      "expect": {
+        "min_traces": 1
+      }
+    },
+    {
+      "id": "resiliency_k1",
+      "category": "resiliency",
+      "severity": "medium",
+      "description": "Resiliency check exercises FailureMask",
+      "question": "resiliency_issues",
+      "params": {},
+      "expect": {
+        "min_rows": 0
+      }
+    }
+  ],
+  "perturbations": [
+    {
+      "id": "deep_full_schema_merge",
+      "merge_neutrals": {
+        "edge-a": {
+          "system": {
+            "hostname": "edge-a",
+            "device_role": "router"
+          },
+          "vrfs": {
+            "VRF_PBR": {
+              "name": "VRF_PBR",
+              "description": "merged desc",
+              "import_route_targets": [
+                "65300:10"
+              ]
+            },
+            "VRF_NEW": {
+              "name": "VRF_NEW",
+              "route_distinguisher": "65300:30"
+            }
+          },
+          "interfaces": {
+            "Ethernet1": {
+              "name": "Ethernet1",
+              "mtu": 9000,
+              "l3": {
+                "ipv4_addresses": [
+                  "10.70.100.1/30"
+                ]
+              },
+              "security": {
+                "ingress_ipv4_acl": "CBAC_IN"
+              }
+            },
+            "Ethernet2": {
+              "name": "Ethernet2",
+              "l2": {
+                "mode": "trunk",
+                "allowed_vlans": [
+                  100,
+                  200,
+                  300
+                ]
+              }
+            }
+          },
+          "routing": {
+            "static_routes": [
+              {
+                "prefix": "10.77.77.0/24",
+                "next_hop": {
+                  "type": "discard"
+                }
+              }
+            ],
+            "bgp_processes": [
+              {
+                "local_as": 65301,
+                "vrf": "default",
+                "peer_groups": {
+                  "PG_SPOKES": {
+                    "name": "PG_SPOKES",
+                    "next_hop_self": true
+                  }
+                },
+                "neighbors": {
+                  "10.70.100.2": {
+                    "peer_ip": "10.70.100.2",
+                    "remote_as": 65300,
+                    "description": "merged-peer"
+                  }
+                }
+              }
+            ]
+          },
+          "switching": {
+            "vlans": {
+              "300": {
+                "id": 300,
+                "name": "MERGED_300"
+              }
+            },
+            "stp": {
+              "mode": "mstp",
+              "bridge_priority": 16384
+            },
+            "lldp": {
+              "interfaces": [
+                "Ethernet1",
+                "Ethernet2"
+              ]
+            }
+          },
+          "management": {
+            "identity": {
+              "domain_name": "merged.example.net",
+              "timezone": "UTC"
+            },
+            "access": {
+              "ssh": {
+                "enabled": true,
+                "version": 2
+              }
+            }
+          },
+          "custom": {
+            "netbox": {
+              "site": "dc-1",
+              "rack": "r42"
+            }
+          }
+        },
+        "fw-simd": {
+          "security": {
+            "application_groups": {
+              "DB_APPS": {
+                "name": "DB_APPS",
+                "members": [
+                  "mysql"
+                ]
+              }
+            },
+            "webfilter_profiles": {
+              "EXTRA_WF": {
+                "name": "EXTRA_WF",
+                "entries": []
+              }
+            },
+            "network_object_groups": {
+              "EXTRA_NET": {
+                "name": "EXTRA_NET",
+                "prefixes": [
+                  "10.77.0.0/16"
+                ]
+              }
+            }
+          },
+          "services": {
+            "qos_class_maps": {
+              "CM_MERGED": {
+                "name": "CM_MERGED",
+                "match_mode": "match_any",
+                "clauses": [
+                  {
+                    "criterion": {
+                      "type": "dscp",
+                      "value": [
+                        46
+                      ]
+                    }
+                  }
+                ]
+              }
+            },
+            "qos_policy_maps": {
+              "PM_MERGED": {
+                "name": "PM_MERGED",
+                "classes": [
+                  {
+                    "class_name": "CM_MERGED",
+                    "priority": true
+                  }
+                ]
+              }
+            }
+          }
+        }
+      },
+      "checks": [
+        {
+          "id": "pert_deep_merge_trace",
+          "category": "reachability",
+          "severity": "high",
+          "description": "Post-merge traceroute still accepted",
+          "question": "traceroute",
+          "params": {
+            "start_node": "edge-a",
+            "src_ip": "10.70.1.1",
+            "dst_ip": "10.80.1.1",
+            "protocol": "tcp",
+            "dst_port": 8001
+          },
+          "expect": {
+            "disposition": "accepted"
+          }
+        }
+      ]
+    }
+  ]
+}

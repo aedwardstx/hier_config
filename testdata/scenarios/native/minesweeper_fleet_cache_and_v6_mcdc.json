@@ -1,0 +1,217 @@
+{
+  "schema_version": 1,
+  "name": "minesweeper_fleet_cache_and_v6_mcdc",
+  "description": "Synthetic multi-vendor BGP route-policy scenario exercising fleet PolicyTransferCache memoization across identical spine/leaf peers, IPv4+IPv6 ACL route-map parity, rich REST/MCP BgpRouteConstraints (prefixes, local_preference, med, tag, origins, as_path_regex, as_path_length, as_path_prefix, next_hop_prefixes), and exhaustive TransferBddValidation across IPv4 and IPv6 equivalence classes.",
+  "provenance": {
+    "source": "native",
+    "license": "Apache-2.0"
+  },
+  "require_identical_neutral_emit": false,
+  "devices": [
+    {
+      "name": "leaf-01",
+      "platform": "CISCO_IOS",
+      "config": "hostname leaf-01\nip prefix-list PL_V4_CUST seq 10 permit 192.0.2.0/24 le 28\nip prefix-list PL_V4_BOGON seq 10 permit 198.51.100.0/24\nipv6 access-list ACL_V6_CUST\n  permit ipv6 2001:db8:100::/48 any\nip community-list standard CL_KEEP permit 65100:100\nip community-list standard CL_DROP permit 65100:666\nip as-path access-list 10 permit ^65100_\nroute-map RM_DUALSTACK_IN deny 10\n  match ip address prefix-list PL_V4_BOGON\nroute-map RM_DUALSTACK_IN permit 20\n  match ip address prefix-list PL_V4_CUST\n  match as-path 10\n  set local-preference 200\n  set metric 40\n  set tag 77\n  set origin igp\n  set ip next-hop 203.0.113.1\n  set comm-list CL_DROP delete\n  set community 65001:200 additive\nroute-map RM_DUALSTACK_IN permit 30\n  match ipv6 address ACL_V6_CUST\n  set local-preference 220\n  set metric 20\nroute-map RM_DUALSTACK_ALT permit 10\n  match ip address prefix-list PL_V4_CUST\n  match as-path 10\n  set local-preference 200\n  set metric 40\n  set tag 77\n  set origin igp\n  set ip next-hop 203.0.113.1\n  set comm-list CL_DROP delete\n  set community 65001:200 additive\nroute-map RM_DUALSTACK_ALT permit 20\n  match ipv6 address ACL_V6_CUST\n  set local-preference 220\n  set metric 20\nroute-map RM_DUALSTACK_DIFF permit 10\n  match ip address prefix-list PL_V4_CUST\n  match as-path 10\n  set local-preference 150\n  set metric 40\n  set tag 77\ninterface Loopback0\n  ip address 192.0.2.1 255.255.255.255\n  ipv6 address 2001:db8:ff::1/128\nrouter bgp 65001\n  bgp router-id 192.0.2.1\n  neighbor PG_A peer-group\n  neighbor PG_A remote-as 65100\n  neighbor PG_A route-map RM_DUALSTACK_IN in\n  neighbor PG_B peer-group\n  neighbor PG_B remote-as 65100\n  neighbor PG_B route-map RM_DUALSTACK_ALT in\n  neighbor PG_C peer-group\n  neighbor PG_C remote-as 65100\n  neighbor PG_C route-map RM_DUALSTACK_DIFF in\n"
+    },
+    {
+      "name": "leaf-02",
+      "platform": "CISCO_IOS",
+      "config": "hostname leaf-02\nip prefix-list PL_V4_CUST seq 10 permit 192.0.2.0/24 le 28\nip prefix-list PL_V4_BOGON seq 10 permit 198.51.100.0/24\nipv6 access-list ACL_V6_CUST\n  permit ipv6 2001:db8:100::/48 any\nip community-list standard CL_KEEP permit 65100:100\nip community-list standard CL_DROP permit 65100:666\nip as-path access-list 10 permit ^65100_\nroute-map RM_DUALSTACK_IN deny 10\n  match ip address prefix-list PL_V4_BOGON\nroute-map RM_DUALSTACK_IN permit 20\n  match ip address prefix-list PL_V4_CUST\n  match as-path 10\n  set local-preference 200\n  set metric 40\n  set tag 77\n  set origin igp\n  set ip next-hop 203.0.113.1\n  set comm-list CL_DROP delete\n  set community 65001:200 additive\nroute-map RM_DUALSTACK_IN permit 30\n  match ipv6 address ACL_V6_CUST\n  set local-preference 220\n  set metric 20\nroute-map RM_DUALSTACK_ALT permit 10\n  match ip address prefix-list PL_V4_CUST\n  match as-path 10\n  set local-preference 200\n  set metric 40\n  set tag 77\n  set origin igp\n  set ip next-hop 203.0.113.1\n  set comm-list CL_DROP delete\n  set community 65001:200 additive\nroute-map RM_DUALSTACK_ALT permit 20\n  match ipv6 address ACL_V6_CUST\n  set local-preference 220\n  set metric 20\nroute-map RM_DUALSTACK_DIFF permit 10\n  match ip address prefix-list PL_V4_CUST\n  match as-path 10\n  set local-preference 150\n  set metric 40\n  set tag 77\ninterface Loopback0\n  ip address 192.0.2.2 255.255.255.255\n  ipv6 address 2001:db8:ff::2/128\nrouter bgp 65001\n  bgp router-id 192.0.2.2\n  neighbor PG_A peer-group\n  neighbor PG_A remote-as 65100\n  neighbor PG_A route-map RM_DUALSTACK_IN in\n  neighbor PG_B peer-group\n  neighbor PG_B remote-as 65100\n  neighbor PG_B route-map RM_DUALSTACK_ALT in\n  neighbor PG_C peer-group\n  neighbor PG_C remote-as 65100\n  neighbor PG_C route-map RM_DUALSTACK_DIFF in\n"
+    },
+    {
+      "name": "leaf-03",
+      "platform": "CISCO_IOS",
+      "config": "hostname leaf-03\nip prefix-list PL_V4_CUST seq 10 permit 192.0.2.0/24 le 28\nip prefix-list PL_V4_BOGON seq 10 permit 198.51.100.0/24\nipv6 access-list ACL_V6_CUST\n  permit ipv6 2001:db8:100::/48 any\nip community-list standard CL_KEEP permit 65100:100\nip community-list standard CL_DROP permit 65100:666\nip as-path access-list 10 permit ^65100_\nroute-map RM_DUALSTACK_IN deny 10\n  match ip address prefix-list PL_V4_BOGON\nroute-map RM_DUALSTACK_IN permit 20\n  match ip address prefix-list PL_V4_CUST\n  match as-path 10\n  set local-preference 200\n  set metric 40\n  set tag 77\n  set origin igp\n  set ip next-hop 203.0.113.1\n  set comm-list CL_DROP delete\n  set community 65001:200 additive\nroute-map RM_DUALSTACK_IN permit 30\n  match ipv6 address ACL_V6_CUST\n  set local-preference 220\n  set metric 20\nroute-map RM_DUALSTACK_ALT permit 10\n  match ip address prefix-list PL_V4_CUST\n  match as-path 10\n  set local-preference 200\n  set metric 40\n  set tag 77\n  set origin igp\n  set ip next-hop 203.0.113.1\n  set comm-list CL_DROP delete\n  set community 65001:200 additive\nroute-map RM_DUALSTACK_ALT permit 20\n  match ipv6 address ACL_V6_CUST\n  set local-preference 220\n  set metric 20\nroute-map RM_DUALSTACK_DIFF permit 10\n  match ip address prefix-list PL_V4_CUST\n  match as-path 10\n  set local-preference 150\n  set metric 40\n  set tag 77\ninterface Loopback0\n  ip address 192.0.2.3 255.255.255.255\n  ipv6 address 2001:db8:ff::3/128\nrouter bgp 65001\n  bgp router-id 192.0.2.3\n  neighbor PG_A peer-group\n  neighbor PG_A remote-as 65100\n  neighbor PG_A route-map RM_DUALSTACK_IN in\n  neighbor PG_B peer-group\n  neighbor PG_B remote-as 65100\n  neighbor PG_B route-map RM_DUALSTACK_ALT in\n  neighbor PG_C peer-group\n  neighbor PG_C remote-as 65100\n  neighbor PG_C route-map RM_DUALSTACK_DIFF in\n"
+    }
+  ],
+  "questions": [
+    {
+      "question": "search_route_policies",
+      "params": {
+        "policies": [
+          "RM_DUALSTACK_IN"
+        ],
+        "action": "permit",
+        "input_constraints": {
+          "prefixes": [
+            {
+              "prefix": "192.0.2.0/24",
+              "min_len": 24,
+              "max_len": 28
+            }
+          ],
+          "as_path_regex": "^65100_",
+          "as_path_length": [
+            2,
+            3
+          ],
+          "as_path_prefix": [
+            65100
+          ],
+          "local_preference": [
+            100,
+            120
+          ],
+          "med": [
+            0,
+            10
+          ],
+          "origins": [
+            "igp"
+          ]
+        },
+        "output_constraints": {
+          "local_preference": [
+            200,
+            200
+          ],
+          "med": [
+            40,
+            40
+          ],
+          "tag": [
+            77,
+            77
+          ],
+          "required_communities": [
+            "65001:200"
+          ],
+          "forbidden_communities": [
+            "65100:666"
+          ]
+        }
+      },
+      "expect": {
+        "row_count": 3
+      }
+    },
+    {
+      "question": "search_route_policies",
+      "params": {
+        "policies": [
+          "RM_DUALSTACK_IN"
+        ],
+        "action": "permit",
+        "input_constraints": {
+          "prefixes": [
+            {
+              "prefix": "198.51.100.0/24",
+              "min_len": 24,
+              "max_len": 24
+            }
+          ]
+        }
+      },
+      "expect": {
+        "row_count": 0
+      }
+    },
+    {
+      "question": "search_route_policies",
+      "params": {
+        "policies": [
+          "RM_DUALSTACK_IN"
+        ],
+        "action": "permit",
+        "input_constraints": {
+          "prefixes": [
+            {
+              "prefix": "2001:db8:100::/48",
+              "min_len": 48,
+              "max_len": 64
+            }
+          ]
+        },
+        "output_constraints": {
+          "local_preference": [
+            220,
+            220
+          ],
+          "med": [
+            20,
+            20
+          ]
+        }
+      },
+      "expect": {
+        "row_count": 3
+      }
+    },
+    {
+      "question": "compare_route_policies",
+      "params": {
+        "policy_a": "RM_DUALSTACK_IN",
+        "policy_b": "RM_DUALSTACK_ALT"
+      },
+      "expect": {
+        "row_count": 0
+      }
+    },
+    {
+      "question": "compare_route_policies",
+      "params": {
+        "policy_a": "RM_DUALSTACK_IN",
+        "policy_b": "RM_DUALSTACK_DIFF",
+        "input_constraints": {
+          "prefixes": [
+            {
+              "prefix": "192.0.2.0/24",
+              "min_len": 24,
+              "max_len": 28
+            }
+          ]
+        }
+      },
+      "expect": {
+        "row_count": 3
+      }
+    },
+    {
+      "question": "compare_peer_group_policies",
+      "params": {
+        "peer_group_a": "PG_A",
+        "peer_group_b": "PG_B",
+        "direction": "in"
+      },
+      "expect": {
+        "row_count": 0
+      }
+    },
+    {
+      "question": "compare_peer_group_policies",
+      "params": {
+        "peer_group_a": "PG_A",
+        "peer_group_b": "PG_C",
+        "direction": "in"
+      },
+      "expect": {
+        "row_count": 3
+      }
+    },
+    {
+      "question": "test_route_policies",
+      "params": {
+        "nodes": [
+          "leaf-01"
+        ],
+        "policies": [
+          "RM_DUALSTACK_IN"
+        ],
+        "prefix": "2001:db8:100:1::/64",
+        "direction": "in"
+      },
+      "expect": {
+        "row_count": 1
+      }
+    },
+    {
+      "question": "transfer_bdd_validation",
+      "params": {
+        "retain_all_paths": true
+      },
+      "expect": {
+        "row_count": 0
+      }
+    }
+  ]
+}

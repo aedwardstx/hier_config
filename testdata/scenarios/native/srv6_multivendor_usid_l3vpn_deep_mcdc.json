@@ -1,0 +1,77 @@
+{
+  "schema_version": 1,
+  "name": "srv6_multivendor_usid_l3vpn_deep_mcdc",
+  "description": "Multi-vendor SRv6 uSID F3216/F3232 fabric (Cisco IOS-XR + Arista EOS + Juniper Junos) exercising locators, Local SID tables, SRv6 TE policies, BGP L3VPN uDT46, and SRv6 TI-LFA backups.",
+  "provenance": {
+    "source": "native",
+    "license": "Apache-2.0"
+  },
+  "require_identical_neutral_emit": false,
+  "devices": [
+    {
+      "name": "xr-pe1",
+      "platform": "CISCO_XR",
+      "config": "hostname xr-pe1\nvrf CUST_A\n address-family ipv4 unicast\n  import route-target\n   65001:100\n  export route-target\n   65001:100\ninterface Loopback0\n ipv6 address fc00:0:1::1/128\ninterface GigabitEthernet0/0/0/0\n ipv6 address 2001:db8:12::1/64\n no shutdown\ninterface GigabitEthernet0/0/0/1\n ipv6 address 2001:db8:13::1/64\n no shutdown\ninterface GigabitEthernet0/0/0/2\n vrf CUST_A\n ipv4 address 192.0.2.1 255.255.255.0\n no shutdown\nsegment-routing\n srv6\n  encapsulation\n   source-address fc00:0:1::1\n  locators\n   locator MAIN\n    micro-segment behavior unode psp-usd\n    prefix fc00:0:1::/48\n   locator ALGO128\n    micro-segment behavior unode psp-usd\n    prefix fc00:0:101::/48\n    algorithm 128\n traffic-eng\n  policy SRV6_TO_PE2\n   srv6\n    locator MAIN binding-sid dynamic behavior ub6-insert-reduced\n   color 200 end-point ipv6 fc00:0:2::1\n   candidate-paths\n    preference 100\n     dynamic\n      metric\n       type igp\nrouter isis CORE\n net 49.0001.0000.0000.0001.00\n address-family ipv6 unicast\n  metric-style wide\n  segment-routing srv6\n   locator MAIN\n   locator ALGO128\n interface GigabitEthernet0/0/0/0\n  point-to-point\n  address-family ipv6 unicast\n   metric 10\n   fast-reroute per-prefix\n   fast-reroute per-prefix ti-lfa\n interface GigabitEthernet0/0/0/1\n  point-to-point\n  address-family ipv6 unicast\n   metric 20\n   fast-reroute per-prefix\n   fast-reroute per-prefix ti-lfa\nrouter bgp 65001\n bgp router-id 10.255.0.1\n address-family vpnv4 unicast\n neighbor fc00:0:2::1\n  remote-as 65001\n  update-source Loopback0\n  address-family vpnv4 unicast\n vrf CUST_A\n  rd 65001:100\n  address-family ipv4 unicast\n   segment-routing srv6\n    locator MAIN\n    alloc mode per-vrf\n"
+    },
+    {
+      "name": "eos-p1",
+      "platform": "ARISTA_EOS",
+      "config": "hostname eos-p1\ninterface Loopback0\n ipv6 address fc00:0:2::1/128\n isis enable CORE\n isis passive\ninterface Ethernet1\n no switchport\n ipv6 address 2001:db8:12::2/64\n isis enable CORE\n isis network point-to-point\n isis metric 10\n no shutdown\ninterface Ethernet2\n no switchport\n ipv6 address 2001:db8:23::1/64\n isis enable CORE\n isis network point-to-point\n isis metric 10\n no shutdown\nrouter isis CORE\n net 49.0001.0000.0000.0002.00\n address-family ipv6 unicast\n"
+    },
+    {
+      "name": "junos-p2",
+      "platform": "JUNIPER_JUNOS",
+      "config": "set system host-name junos-p2\nset interfaces lo0 unit 0 family inet6 address fc00:0:3::1/128\nset interfaces ge-0/0/0 unit 0 family inet6 address 2001:db8:13::2/64\nset interfaces ge-0/0/1 unit 0 family inet6 address 2001:db8:23::2/64\nset protocols isis interface lo0.0 passive\nset protocols isis interface ge-0/0/0.0 point-to-point\nset protocols isis interface ge-0/0/1.0 point-to-point\n"
+    }
+  ],
+  "layer1_edges": [
+    {
+      "node1": "xr-pe1",
+      "iface1": "GigabitEthernet0/0/0/0",
+      "node2": "eos-p1",
+      "iface2": "Ethernet1"
+    },
+    {
+      "node1": "xr-pe1",
+      "iface1": "GigabitEthernet0/0/0/1",
+      "node2": "junos-p2",
+      "iface2": "ge-0/0/0.0"
+    },
+    {
+      "node1": "eos-p1",
+      "iface1": "Ethernet2",
+      "node2": "junos-p2",
+      "iface2": "ge-0/0/1.0"
+    }
+  ],
+  "checks": [
+    {
+      "question": "srv6_locators",
+      "params": {
+        "nodes": ["xr-pe1"]
+      },
+      "expect": {
+        "min_rows": 2
+      }
+    },
+    {
+      "question": "srv6_sid_table",
+      "params": {
+        "nodes": ["xr-pe1"]
+      },
+      "expect": {
+        "min_rows": 2
+      }
+    },
+    {
+      "question": "srv6_te_policies",
+      "params": {
+        "nodes": ["xr-pe1"]
+      },
+      "expect": {
+        "min_rows": 0
+      }
+    }
+  ],
+  "perturbations": []
+}

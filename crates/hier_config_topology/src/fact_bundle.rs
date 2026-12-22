@@ -1,0 +1,439 @@
+//! Canonical, vendor-neutral operational state fact bundle (`LLDP/CDP`,
+//! interface operational status, ARP/ND, and MAC address tables) and snapshot
+//! ingestion.
+//!
+//! External collectors or vendor-specific parsers translate their captures into
+//! [`OperationalFactBundle`] JSON (`OperationalFactBundle::from_json`), which
+//! [`NetworkSnapshot::apply_fact_bundle`] then resolves against snapshot devices
+//! using canonical interface-name normalization.
+
+use crate::layer1::canonicalize_interface_name;
+use crate::layer2::parse_svi_vlan;
+use crate::snapshot::{NetworkSnapshot, NodeInterface, default_true};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
+use std::net::IpAddr;
+
+/// Canonical LLDP/CDP neighbor observation reported by a network device.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct LldpNeighborEntry {
+    /// Local interface name on the reporting device.
+    pub interface: String,
+    /// Remote neighbor system hostname (short name or FQDN).
+    pub neighbor_hostname: String,
+    /// Remote neighbor interface/port identifier.
+    pub neighbor_interface: String,
+    /// Optional remote neighbor chassis identifier (e.g., MAC address).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub neighbor_chassis_id: Option<String>,
+    /// Discovery protocol name (e.g., `"lldp"`, `"cdp"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protocol: Option<String>,
+}
+
+/// Canonical operational and administrative status of a device interface.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct InterfaceOperStatus {
+    /// Interface name on the reporting device.
+    pub interface: String,
+    /// Live operational link state (`true` = up, `false` = down).
+    pub oper_up: bool,
+    /// Live administrative state (`true` = up, `false` = shutdown).
+    #[serde(default = "default_true")]
+    pub admin_up: bool,
+    /// Optional negotiated link speed in Mbps.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speed_mbps: Option<u64>,
+}
+
+/// Canonical ARP / IPv6 Neighbor Discovery table entry.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct ArpEntry {
+    /// Resolved IPv4 or IPv6 address.
+    pub ip: IpAddr,
+    /// MAC address string in any standard vendor format.
+    pub mac: String,
+    /// Outgoing routed or SVI interface where the neighbor was learned.
+    pub interface: String,
+    /// Optional VRF name (`None` denotes the default VRF).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vrf: Option<String>,
+}
+
+/// Canonical Layer 2 MAC address table (FDB) entry.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct MacTableEntry {
+    /// Learned MAC address string in any standard vendor format.
+    pub mac: String,
+    /// 802.1Q VLAN ID in which the MAC was learned.
+    pub vlan: u16,
+    /// Switchport or LAG interface on which the MAC was learned.
+    pub interface: String,
+}
+
+/// Per-device collection of canonical operational facts.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeviceFactBundle {
+    /// Observed LLDP/CDP neighbors on this device.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lldp_neighbors: Vec<LldpNeighborEntry>,
+    /// Observed live interface operational and administrative status.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub interface_status: Vec<InterfaceOperStatus>,
+    /// Observed ARP / ND entries on this device.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub arp_table: Vec<ArpEntry>,
+    /// Observed Layer 2 MAC address table entries on this device.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mac_table: Vec<MacTableEntry>,
+}
+
+/// Correlated end-host attachment point derived from ARP + MAC tables.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct EndpointLocation {
+    /// Host IP address learned from ARP/ND.
+    pub ip: IpAddr,
+    /// Normalized lowercase colon-separated MAC address (`aa:bb:cc:dd:ee:ff`).
+    pub mac: String,
+    /// 802.1Q VLAN ID where the MAC was observed (when known).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vlan: Option<u16>,
+    /// Snapshot device name where the endpoint is attached.
+    pub device: String,
+    /// Canonical switchport or routed interface name on `device`.
+    pub interface: String,
+}
+
+/// Vendor-neutral operational fact bundle applied to a [`NetworkSnapshot`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OperationalFactBundle {
+    /// Per-device operational facts keyed by device hostname.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub devices: BTreeMap<String, DeviceFactBundle>,
+    /// When `true` (default), interfaces with `oper_up == false` or
+    /// `admin_up == false` override `NeutralInterface.enabled = false`.
+    #[serde(default = "default_true")]
+    pub apply_oper_status: bool,
+}
+
+impl Default for OperationalFactBundle {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl OperationalFactBundle {
+    /// Creates an empty [`OperationalFactBundle`] with `apply_oper_status = true`.
+    pub const fn new() -> Self {
+        Self {
+            devices: BTreeMap::new(),
+            apply_oper_status: true,
+        }
+    }
+
+    /// Sets whether live `oper_up == false` / `admin_up == false` status
+    /// overrides `NeutralInterface.enabled = false` in the snapshot.
+    #[must_use]
+    pub const fn with_apply_oper_status(mut self, apply: bool) -> Self {
+        self.apply_oper_status = apply;
+        self
+    }
+
+    /// Attaches a [`DeviceFactBundle`] for `device`.
+    #[must_use]
+    pub fn with_device(mut self, device: impl Into<String>, facts: DeviceFactBundle) -> Self {
+        self.devices.insert(device.into(), facts);
+        self
+    }
+
+    /// Returns mutable access to the [`DeviceFactBundle`] for `device`, creating
+    /// an empty entry if not yet present.
+    pub fn device_mut(&mut self, device: impl Into<String>) -> &mut DeviceFactBundle {
+        self.devices.entry(device.into()).or_default()
+    }
+
+    /// Parses a canonical [`OperationalFactBundle`] from JSON.
+    ///
+    /// # Errors
+    /// Returns [`serde_json::Error`] if `json` is malformed or invalid.
+    pub fn from_json(json: &str) -> Result<Self, serde_json::Error> {
+        serde_json::from_str(json)
+    }
+
+    /// Serializes this [`OperationalFactBundle`] to compact canonical JSON.
+    ///
+    /// # Errors
+    /// Returns [`serde_json::Error`] if serialization fails.
+    pub fn to_json(&self) -> Result<String, serde_json::Error> {
+        serde_json::to_string(self)
+    }
+
+    /// Serializes this [`OperationalFactBundle`] to pretty-printed canonical JSON.
+    ///
+    /// # Errors
+    /// Returns [`serde_json::Error`] if serialization fails.
+    pub fn to_json_pretty(&self) -> Result<String, serde_json::Error> {
+        serde_json::to_string_pretty(self)
+    }
+}
+
+/// Summary report returned by [`NetworkSnapshot::apply_fact_bundle`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FactBundleReport {
+    /// Number of unique undirected Layer 1 links synthesized from LLDP/CDP neighbors.
+    pub lldp_links_added: usize,
+    /// Number of LLDP/CDP entries skipped because a device or interface could not be resolved.
+    pub lldp_entries_unresolved: usize,
+    /// Number of interfaces disabled via `oper_up == false` or `admin_up == false` overrides.
+    pub interfaces_marked_down: usize,
+    /// Number of interface status entries skipped because the device or interface was not found.
+    pub interface_status_unresolved: usize,
+    /// Correlated `(ip, mac, vlan, device, interface)` endpoint locations from ARP + MAC tables.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub endpoint_locations: Vec<EndpointLocation>,
+}
+
+/// Normalizes a MAC address into lowercase colon-separated `xx:xx:xx:xx:xx:xx` form.
+#[must_use]
+pub fn canonicalize_mac_address(mac: &str) -> String {
+    let trimmed = mac.trim();
+    let hex: String = trimmed
+        .chars()
+        .filter(|c| !matches!(c, ':' | '-' | '.' | ' ' | '\t'))
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    if hex.len() == 12 && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        (0..6)
+            .map(|i| &hex[i * 2..i * 2 + 2])
+            .collect::<Vec<_>>()
+            .join(":")
+    } else {
+        trimmed.to_ascii_lowercase()
+    }
+}
+
+#[derive(Debug, Clone)]
+struct ResolvedMacEntry {
+    device: String,
+    interface: String,
+    vlan: u16,
+    is_uplink: bool,
+}
+
+/// Applies `bundle` (oper status, LLDP L1 links, ARP+MAC correlation) to `snapshot`.
+pub(crate) fn apply_fact_bundle_to_snapshot(
+    snapshot: &mut NetworkSnapshot,
+    bundle: &OperationalFactBundle,
+) -> FactBundleReport {
+    let mut report = FactBundleReport::default();
+
+    if bundle.apply_oper_status {
+        apply_oper_status_overrides(snapshot, bundle, &mut report);
+    }
+    apply_lldp_neighbors(snapshot, bundle, &mut report);
+    correlate_arp_and_mac(snapshot, bundle, &mut report);
+
+    report
+}
+
+fn apply_oper_status_overrides(
+    snapshot: &mut NetworkSnapshot,
+    bundle: &OperationalFactBundle,
+    report: &mut FactBundleReport,
+) {
+    let mut down_targets: Vec<(String, String)> = Vec::new();
+    for (raw_dev, facts) in &bundle.devices {
+        let Some(dev_name) = snapshot.resolve_device_name(raw_dev) else {
+            report.interface_status_unresolved += facts.interface_status.len();
+            continue;
+        };
+        for status in &facts.interface_status {
+            let Some(iface_name) = snapshot.resolve_interface_name(dev_name, &status.interface)
+            else {
+                report.interface_status_unresolved += 1;
+                continue;
+            };
+            if !status.oper_up || !status.admin_up {
+                down_targets.push((dev_name.to_string(), iface_name.to_string()));
+            }
+        }
+    }
+    if down_targets.is_empty() {
+        return;
+    }
+    let devices = snapshot.devices_mut();
+    for (dev_name, iface_name) in down_targets {
+        if let Some(iface) = devices
+            .get_mut(&dev_name)
+            .and_then(|dev| dev.neutral.interfaces.get_mut(&iface_name))
+            .filter(|i| i.is_enabled())
+        {
+            iface.enabled = Some(false);
+            report.interfaces_marked_down += 1;
+        }
+    }
+}
+
+fn resolve_lldp_pair(
+    snapshot: &NetworkSnapshot,
+    local_dev: &str,
+    nbr: &LldpNeighborEntry,
+) -> Option<(NodeInterface, NodeInterface)> {
+    let local_iface = snapshot.resolve_interface_name(local_dev, &nbr.interface)?;
+    let remote_dev = snapshot.resolve_device_name(&nbr.neighbor_hostname)?;
+    let remote_iface = snapshot.resolve_interface_name(remote_dev, &nbr.neighbor_interface)?;
+    let (ep1, ep2) = (
+        NodeInterface::new(local_dev, local_iface),
+        NodeInterface::new(remote_dev, remote_iface),
+    );
+    (ep1 != ep2).then(|| if ep1 <= ep2 { (ep1, ep2) } else { (ep2, ep1) })
+}
+
+fn apply_lldp_neighbors(
+    snapshot: &mut NetworkSnapshot,
+    bundle: &OperationalFactBundle,
+    report: &mut FactBundleReport,
+) {
+    let mut resolved_pairs: BTreeSet<(NodeInterface, NodeInterface)> = BTreeSet::new();
+    for (raw_dev, facts) in &bundle.devices {
+        let Some(local_dev) = snapshot.resolve_device_name(raw_dev) else {
+            report.lldp_entries_unresolved += facts.lldp_neighbors.len();
+            continue;
+        };
+        for nbr in &facts.lldp_neighbors {
+            if let Some(pair) = resolve_lldp_pair(snapshot, local_dev, nbr) {
+                resolved_pairs.insert(pair);
+            } else {
+                report.lldp_entries_unresolved += 1;
+            }
+        }
+    }
+    if resolved_pairs.is_empty() {
+        return;
+    }
+    let mut l1 = snapshot.raw_layer1().cloned().unwrap_or_default();
+    for (ep1, ep2) in &resolved_pairs {
+        l1.add_bidirectional_edge(ep1.clone(), ep2.clone());
+    }
+    snapshot.set_layer1(l1);
+    report.lldp_links_added = resolved_pairs.len();
+}
+
+fn resolve_device_or_raw(snapshot: &NetworkSnapshot, raw: &str) -> String {
+    snapshot.resolve_device_name(raw).unwrap_or(raw).to_string()
+}
+
+fn resolve_iface_or_raw(snapshot: &NetworkSnapshot, dev: &str, raw: &str) -> String {
+    snapshot
+        .resolve_interface_name(dev, raw)
+        .unwrap_or(raw)
+        .to_string()
+}
+
+fn build_uplink_set(snapshot: &NetworkSnapshot) -> BTreeSet<(String, String)> {
+    let mut uplinks = BTreeSet::new();
+    let Some(l1) = snapshot.raw_layer1() else {
+        return uplinks;
+    };
+    for edge in l1.edges() {
+        if snapshot.device(&edge.node1.node).is_some()
+            && snapshot.device(&edge.node2.node).is_some()
+        {
+            for ep in [&edge.node1, &edge.node2] {
+                uplinks.insert((ep.node.clone(), canonicalize_interface_name(&ep.interface)));
+            }
+        }
+    }
+    uplinks
+}
+
+fn index_mac_table(
+    snapshot: &NetworkSnapshot,
+    bundle: &OperationalFactBundle,
+) -> BTreeMap<String, Vec<ResolvedMacEntry>> {
+    let uplinks = build_uplink_set(snapshot);
+    let mut by_mac: BTreeMap<String, Vec<ResolvedMacEntry>> = BTreeMap::new();
+
+    for (raw_dev, facts) in &bundle.devices {
+        let dev_name = resolve_device_or_raw(snapshot, raw_dev);
+        for entry in &facts.mac_table {
+            let iface_name = resolve_iface_or_raw(snapshot, &dev_name, &entry.interface);
+            let is_uplink =
+                uplinks.contains(&(dev_name.clone(), canonicalize_interface_name(&iface_name)));
+            let mac = canonicalize_mac_address(&entry.mac);
+            by_mac.entry(mac).or_default().push(ResolvedMacEntry {
+                device: dev_name.clone(),
+                interface: iface_name,
+                vlan: entry.vlan,
+                is_uplink,
+            });
+        }
+    }
+
+    by_mac
+}
+
+fn prefer_subset(
+    entries: Vec<&ResolvedMacEntry>,
+    pred: impl Fn(&ResolvedMacEntry) -> bool,
+) -> Vec<&ResolvedMacEntry> {
+    let matched: Vec<_> = entries.iter().copied().filter(|e| pred(e)).collect();
+    if matched.is_empty() { entries } else { matched }
+}
+
+fn select_mac_candidates(
+    entries: &[ResolvedMacEntry],
+    arp_vlan: Option<u16>,
+) -> Vec<&ResolvedMacEntry> {
+    let mut candidates: Vec<&ResolvedMacEntry> = entries.iter().collect();
+    if let Some(v) = arp_vlan {
+        candidates = prefer_subset(candidates, |e| e.vlan == v);
+    }
+    prefer_subset(candidates, |e| !e.is_uplink)
+}
+
+fn correlate_arp_and_mac(
+    snapshot: &mut NetworkSnapshot,
+    bundle: &OperationalFactBundle,
+    report: &mut FactBundleReport,
+) {
+    let mac_index = index_mac_table(snapshot, bundle);
+    let mut locations: BTreeSet<EndpointLocation> = BTreeSet::new();
+
+    for (raw_dev, facts) in &bundle.devices {
+        let arp_dev = resolve_device_or_raw(snapshot, raw_dev);
+        for arp in &facts.arp_table {
+            let mac = canonicalize_mac_address(&arp.mac);
+            let arp_vlan = parse_svi_vlan(&arp.interface);
+
+            if let Some(entries) = mac_index.get(&mac) {
+                for candidate in select_mac_candidates(entries, arp_vlan) {
+                    locations.insert(EndpointLocation {
+                        ip: arp.ip,
+                        mac: mac.clone(),
+                        vlan: Some(candidate.vlan),
+                        device: candidate.device.clone(),
+                        interface: candidate.interface.clone(),
+                    });
+                }
+            } else {
+                let arp_iface = resolve_iface_or_raw(snapshot, &arp_dev, &arp.interface);
+                locations.insert(EndpointLocation {
+                    ip: arp.ip,
+                    mac,
+                    vlan: arp_vlan,
+                    device: arp_dev.clone(),
+                    interface: arp_iface,
+                });
+            }
+        }
+    }
+
+    if locations.is_empty() {
+        return;
+    }
+
+    let resolved: Vec<EndpointLocation> = locations.into_iter().collect();
+    snapshot.merge_endpoint_locations(&resolved);
+    report.endpoint_locations = resolved;
+}

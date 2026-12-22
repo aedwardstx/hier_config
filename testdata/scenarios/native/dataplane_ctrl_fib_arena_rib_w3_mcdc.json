@@ -1,0 +1,914 @@
+{
+  "schema_version": 1,
+  "name": "dataplane_ctrl_fib_arena_rib_w3_mcdc",
+  "description": "37-device multi-vendor (Cisco IOS, NX-OS, IOS-XR, Juniper JunOS) scale fabric targeting uncovered control_plane, fib, route_arena, rib, minesweeper, and ospf_advanced branches: stub remote template BGP+OSPF sharing (>=70 BGP routes from iter 2 + OSPF fallback + eBGP masked-base overrides + multi-tag static buckets + extra VRF), parallel peer export cache (>=4 keys, RR reflection, summary-only, no-export, distribute-list), cross-VRF direct eBGP (ip_in_same_subnet v4/v6), NX-OS NextVrf & multi-hop recursive static routes, confederation/allowas-in/remove-private-as/local-as, external BGP announcement filters, OSPF NSSA dual-ABR + virtual-link + default-originate, dual-stack ECMP, and Minesweeper JunOS policy chains, call/continue, IPv6 prefix/ACL, not-prefix-list, and AS-path bounds.",
+  "provenance": {
+    "source": "native",
+    "license": "Apache-2.0"
+  },
+  "require_identical_neutral_emit": false,
+  "devices": [
+    {
+      "name": "hub-1",
+      "platform": "CISCO_IOS",
+      "config": "hostname hub-1\nip prefix-list PL_OSPF_OVERLAP seq 10 permit 198.18.1.0/24\nip prefix-list PL_OSPF_OVERLAP seq 20 permit 198.18.2.0/24\nip prefix-list PL_COND_OK seq 10 permit 198.18.1.0/24\nip prefix-list PL_COND_FAIL seq 10 permit 198.19.99.0/24\nip prefix-list PL_DL_OUT seq 10 deny 198.18.70.0/24\nip prefix-list PL_DL_OUT seq 20 permit 0.0.0.0/0 le 32\nroute-map RM_OSPF_OVERLAP permit 10\n  match ip address prefix-list PL_OSPF_OVERLAP\nroute-map RM_COND_OK permit 10\n  match ip address prefix-list PL_COND_OK\nroute-map RM_COND_FAIL permit 10\n  match ip address prefix-list PL_COND_FAIL\nroute-map RM_EXP_1 permit 10\n  set metric 15\n  set community 65001:100 additive\nroute-map RM_EXP_2 permit 10\n  set metric 25\n  set community 65001:200 additive\ninterface Loopback0\n  ip address 10.255.0.1 255.255.255.255\n  ipv6 address 2001:db8:ff::1/128\ninterface GigabitEthernet0/1\n  ip address 10.10.0.1 255.255.255.252\n  ipv6 address 2001:db8:10:0::1/64\ninterface GigabitEthernet0/6\n  ip address 10.10.13.1 255.255.255.252\n  ipv6 address 2001:db8:10:13::1/64\ninterface GigabitEthernet0/2\n  ip address 10.10.1.1 255.255.255.252\n  ipv6 address 2001:db8:10:1::1/64\ninterface GigabitEthernet0/3\n  ip address 10.10.2.1 255.255.255.252\n  ipv6 address 2001:db8:10:2::1/64\ninterface GigabitEthernet0/4\n  ip address 10.10.3.1 255.255.255.252\n  ipv6 address 2001:db8:10:3::1/64\ninterface GigabitEthernet0/5\n  ip address 10.10.4.1 255.255.255.252\n  ipv6 address 2001:db8:10:4::1/64\ninterface GigabitEthernet1/1\n  ip address 10.200.1.1 255.255.255.252\ninterface GigabitEthernet1/2\n  ip address 10.200.2.1 255.255.255.252\ninterface GigabitEthernet1/3\n  ip address 10.200.3.1 255.255.255.252\ninterface GigabitEthernet1/4\n  ip address 10.200.4.1 255.255.255.252\ninterface GigabitEthernet1/5\n  ip address 10.200.5.1 255.255.255.252\ninterface GigabitEthernet1/6\n  ip address 10.200.6.1 255.255.255.252\ninterface GigabitEthernet1/7\n  ip address 10.200.7.1 255.255.255.252\ninterface GigabitEthernet1/8\n  ip address 10.200.8.1 255.255.255.252\ninterface GigabitEthernet1/9\n  ip address 10.200.9.1 255.255.255.252\ninterface GigabitEthernet1/10\n  ip address 10.200.10.1 255.255.255.252\ninterface GigabitEthernet1/11\n  ip address 10.200.11.1 255.255.255.252\ninterface GigabitEthernet1/12\n  ip address 10.200.12.1 255.255.255.252\ninterface GigabitEthernet1/13\n  ip address 10.200.13.1 255.255.255.252\ninterface GigabitEthernet1/14\n  ip address 10.200.14.1 255.255.255.252\ninterface GigabitEthernet1/15\n  ip address 10.200.15.1 255.255.255.252\ninterface GigabitEthernet1/16\n  ip address 10.200.16.1 255.255.255.252\ninterface GigabitEthernet1/17\n  ip address 10.200.17.1 255.255.255.252\ninterface GigabitEthernet1/18\n  ip address 10.200.18.1 255.255.255.252\ninterface GigabitEthernet1/19\n  ip address 10.200.19.1 255.255.255.252\ninterface GigabitEthernet1/20\n  ip address 10.200.20.1 255.255.255.252\ninterface GigabitEthernet1/21\n  ip address 10.200.21.1 255.255.255.252\ninterface GigabitEthernet1/22\n  ip address 10.200.22.1 255.255.255.252\ninterface GigabitEthernet1/23\n  ip address 10.200.23.1 255.255.255.252\ninterface GigabitEthernet1/24\n  ip address 10.200.24.1 255.255.255.252\ninterface GigabitEthernet1/25\n  ip address 10.200.25.1 255.255.255.252\ninterface GigabitEthernet1/26\n  ip address 10.200.26.1 255.255.255.252\ninterface GigabitEthernet1/27\n  ip address 10.200.27.1 255.255.255.252\ninterface GigabitEthernet1/28\n  ip address 10.200.28.1 255.255.255.252\ninterface GigabitEthernet1/29\n  ip address 10.200.29.1 255.255.255.252\ninterface GigabitEthernet1/30\n  ip address 10.200.30.1 255.255.255.252\ninterface GigabitEthernet1/31\n  ip address 10.200.31.1 255.255.255.252\ninterface GigabitEthernet1/32\n  ip address 10.200.32.1 255.255.255.252\ninterface GigabitEthernet1/33\n  ip address 10.200.33.1 255.255.255.252\ninterface GigabitEthernet1/34\n  ip address 10.200.34.1 255.255.255.252\ninterface GigabitEthernet1/35\n  ip address 10.200.35.1 255.255.255.252\ninterface GigabitEthernet1/36\n  ip address 10.200.36.1 255.255.255.252\ninterface GigabitEthernet1/37\n  ip address 10.200.37.1 255.255.255.252\ninterface GigabitEthernet1/38\n  ip address 10.200.38.1 255.255.255.252\ninterface GigabitEthernet1/39\n  ip address 10.200.39.1 255.255.255.252\ninterface GigabitEthernet1/40\n  ip address 10.200.40.1 255.255.255.252\ninterface GigabitEthernet1/41\n  ip address 10.200.41.1 255.255.255.252\ninterface GigabitEthernet1/42\n  ip address 10.200.42.1 255.255.255.252\ninterface GigabitEthernet1/43\n  ip address 10.200.43.1 255.255.255.252\ninterface GigabitEthernet1/44\n  ip address 10.200.44.1 255.255.255.252\ninterface GigabitEthernet1/45\n  ip address 10.200.45.1 255.255.255.252\ninterface GigabitEthernet1/46\n  ip address 10.200.46.1 255.255.255.252\ninterface GigabitEthernet1/47\n  ip address 10.200.47.1 255.255.255.252\ninterface GigabitEthernet1/48\n  ip address 10.200.48.1 255.255.255.252\ninterface GigabitEthernet1/49\n  ip address 10.200.49.1 255.255.255.252\ninterface GigabitEthernet1/50\n  ip address 10.200.50.1 255.255.255.252\ninterface GigabitEthernet1/51\n  ip address 10.200.51.1 255.255.255.252\ninterface GigabitEthernet1/52\n  ip address 10.200.52.1 255.255.255.252\ninterface GigabitEthernet1/53\n  ip address 10.200.53.1 255.255.255.252\ninterface GigabitEthernet1/54\n  ip address 10.200.54.1 255.255.255.252\ninterface GigabitEthernet1/55\n  ip address 10.200.55.1 255.255.255.252\ninterface GigabitEthernet1/56\n  ip address 10.200.56.1 255.255.255.252\nip route 198.18.1.0 255.255.255.0 Null0\nip route 198.18.2.0 255.255.255.0 Null0\nip route 198.18.3.0 255.255.255.0 Null0\nip route 198.18.4.0 255.255.255.0 Null0\nip route 198.18.5.0 255.255.255.0 Null0\nip route 198.18.6.0 255.255.255.0 Null0\nip route 198.18.7.0 255.255.255.0 Null0\nip route 198.18.8.0 255.255.255.0 Null0\nip route 198.18.9.0 255.255.255.0 Null0\nip route 198.18.10.0 255.255.255.0 Null0\nip route 198.18.11.0 255.255.255.0 Null0\nip route 198.18.12.0 255.255.255.0 Null0\nip route 198.18.13.0 255.255.255.0 Null0\nip route 198.18.14.0 255.255.255.0 Null0\nip route 198.18.15.0 255.255.255.0 Null0\nip route 198.18.16.0 255.255.255.0 Null0\nip route 198.18.17.0 255.255.255.0 Null0\nip route 198.18.18.0 255.255.255.0 Null0\nip route 198.18.19.0 255.255.255.0 Null0\nip route 198.18.20.0 255.255.255.0 Null0\nip route 198.18.21.0 255.255.255.0 Null0\nip route 198.18.22.0 255.255.255.0 Null0\nip route 198.18.23.0 255.255.255.0 Null0\nip route 198.18.24.0 255.255.255.0 Null0\nip route 198.18.25.0 255.255.255.0 Null0\nip route 198.18.26.0 255.255.255.0 Null0\nip route 198.18.27.0 255.255.255.0 Null0\nip route 198.18.28.0 255.255.255.0 Null0\nip route 198.18.29.0 255.255.255.0 Null0\nip route 198.18.30.0 255.255.255.0 Null0\nip route 198.18.31.0 255.255.255.0 Null0\nip route 198.18.32.0 255.255.255.0 Null0\nip route 198.18.33.0 255.255.255.0 Null0\nip route 198.18.34.0 255.255.255.0 Null0\nip route 198.18.35.0 255.255.255.0 Null0\nip route 198.18.36.0 255.255.255.0 Null0\nip route 198.18.37.0 255.255.255.0 Null0\nip route 198.18.38.0 255.255.255.0 Null0\nip route 198.18.39.0 255.255.255.0 Null0\nip route 198.18.40.0 255.255.255.0 Null0\nip route 198.18.41.0 255.255.255.0 Null0\nip route 198.18.42.0 255.255.255.0 Null0\nip route 198.18.43.0 255.255.255.0 Null0\nip route 198.18.44.0 255.255.255.0 Null0\nip route 198.18.45.0 255.255.255.0 Null0\nip route 198.18.46.0 255.255.255.0 Null0\nip route 198.18.47.0 255.255.255.0 Null0\nip route 198.18.48.0 255.255.255.0 Null0\nip route 198.18.49.0 255.255.255.0 Null0\nip route 198.18.50.0 255.255.255.0 Null0\nip route 198.18.51.0 255.255.255.0 Null0\nip route 198.18.52.0 255.255.255.0 Null0\nip route 198.18.53.0 255.255.255.0 Null0\nip route 198.18.54.0 255.255.255.0 Null0\nip route 198.18.55.0 255.255.255.0 Null0\nip route 198.18.56.0 255.255.255.0 Null0\nip route 198.18.57.0 255.255.255.0 Null0\nip route 198.18.58.0 255.255.255.0 Null0\nip route 198.18.59.0 255.255.255.0 Null0\nip route 198.18.60.0 255.255.255.0 Null0\nip route 198.18.61.0 255.255.255.0 Null0\nip route 198.18.62.0 255.255.255.0 Null0\nip route 198.18.63.0 255.255.255.0 Null0\nip route 198.18.64.0 255.255.255.0 Null0\nip route 198.18.65.0 255.255.255.0 Null0\nip route 198.18.66.0 255.255.255.0 Null0\nip route 198.18.67.0 255.255.255.0 Null0\nip route 198.18.68.0 255.255.255.0 Null0\nip route 198.18.69.0 255.255.255.0 Null0\nip route 198.18.70.0 255.255.255.0 Null0\nip route 198.18.71.0 255.255.255.0 Null0\nip route 198.19.1.0 255.255.255.0 Null0\nip route 198.19.2.0 255.255.255.0 Null0\nrouter ospf 1\n  router-id 10.255.0.1\n  redistribute static subnets route-map RM_OSPF_OVERLAP\n  network 10.255.0.1 0.0.0.0 area 0\n  network 10.10.0.0 0.0.0.3 area 0\n  network 10.10.13.0 0.0.0.3 area 0\n  network 10.10.3.0 0.0.0.3 area 0\n  network 10.200.0.0 0.0.255.255 area 0\nrouter bgp 65001\n  bgp router-id 10.255.0.1\n  bgp cluster-id 10.255.0.1\n  aggregate-address 198.19.0.0 255.255.252.0 summary-only\n  neighbor 10.10.0.2 remote-as 65001\n  neighbor 10.10.0.2 route-reflector-client\n  neighbor 10.10.0.2 route-map RM_EXP_1 out\n  neighbor 10.10.0.2 send-community\n  neighbor 10.10.4.2 remote-as 65001\n  neighbor 10.10.4.2 route-reflector-client\n  neighbor 10.10.4.2 route-map RM_EXP_1 out\n  neighbor 10.10.4.2 distribute-list PL_DL_OUT out\n  neighbor 10.10.4.2 send-community\n  neighbor 10.10.1.2 remote-as 65010\n  neighbor 10.10.1.2 route-map RM_EXP_2 out\n  neighbor 10.10.1.2 default-originate route-map RM_COND_FAIL\n  neighbor 10.10.1.2 send-community\n  neighbor 10.10.2.2 remote-as 65020\n  neighbor 10.10.2.2 route-map RM_EXP_2 out\n  neighbor 10.10.2.2 send-community\n  neighbor 10.10.3.2 remote-as 65030\n  neighbor 10.10.3.2 default-originate route-map RM_COND_OK\n  neighbor 10.10.3.2 send-community\n  neighbor 2001:db8:10:2::2 remote-as 65020\n  neighbor 10.200.1.2 remote-as 65201\n  neighbor 10.200.2.2 remote-as 65202\n  neighbor 10.200.3.2 remote-as 65203\n  neighbor 10.200.4.2 remote-as 65204\n  neighbor 10.200.5.2 remote-as 65205\n  neighbor 10.200.6.2 remote-as 65206\n  neighbor 10.200.7.2 remote-as 65207\n  neighbor 10.200.8.2 remote-as 65208\n  neighbor 10.200.9.2 remote-as 65209\n  neighbor 10.200.10.2 remote-as 65210\n  neighbor 10.200.11.2 remote-as 65211\n  neighbor 10.200.12.2 remote-as 65212\n  neighbor 10.200.13.2 remote-as 65213\n  neighbor 10.200.14.2 remote-as 65214\n  neighbor 10.200.15.2 remote-as 65215\n  neighbor 10.200.16.2 remote-as 65216\n  neighbor 10.200.17.2 remote-as 65217\n  neighbor 10.200.18.2 remote-as 65218\n  neighbor 10.200.19.2 remote-as 65219\n  neighbor 10.200.20.2 remote-as 65220\n  neighbor 10.200.21.2 remote-as 65221\n  neighbor 10.200.22.2 remote-as 65222\n  neighbor 10.200.23.2 remote-as 65223\n  neighbor 10.200.24.2 remote-as 65224\n  neighbor 10.200.25.2 remote-as 65225\n  neighbor 10.200.26.2 remote-as 65226\n  neighbor 10.200.27.2 remote-as 65227\n  neighbor 10.200.28.2 remote-as 65228\n  neighbor 10.200.29.2 remote-as 65229\n  neighbor 10.200.30.2 remote-as 65230\n  neighbor 10.200.31.2 remote-as 65231\n  neighbor 10.200.32.2 remote-as 65232\n  neighbor 10.200.33.2 remote-as 65233\n  neighbor 10.200.34.2 remote-as 65234\n  neighbor 10.200.35.2 remote-as 65235\n  neighbor 10.200.36.2 remote-as 65236\n  neighbor 10.200.37.2 remote-as 65237\n  neighbor 10.200.38.2 remote-as 65238\n  neighbor 10.200.39.2 remote-as 65239\n  neighbor 10.200.40.2 remote-as 65240\n  neighbor 10.200.41.2 remote-as 65241\n  neighbor 10.200.42.2 remote-as 65242\n  neighbor 10.200.43.2 remote-as 65243\n  neighbor 10.200.44.2 remote-as 65244\n  neighbor 10.200.45.2 remote-as 65245\n  neighbor 10.200.46.2 remote-as 65246\n  neighbor 10.200.47.2 remote-as 65247\n  neighbor 10.200.48.2 remote-as 65248\n  neighbor 10.200.49.2 remote-as 65249\n  neighbor 10.200.50.2 remote-as 65250\n  neighbor 10.200.51.2 remote-as 65251\n  neighbor 10.200.52.2 remote-as 65252\n  neighbor 10.200.53.2 remote-as 65253\n  neighbor 10.200.54.2 remote-as 65254\n  neighbor 10.200.55.2 remote-as 65255\n  neighbor 10.200.56.2 remote-as 65256\n  network 198.18.1.0 mask 255.255.255.0\n  network 198.18.2.0 mask 255.255.255.0\n  network 198.18.3.0 mask 255.255.255.0\n  network 198.18.4.0 mask 255.255.255.0\n  network 198.18.5.0 mask 255.255.255.0\n  network 198.18.6.0 mask 255.255.255.0\n  network 198.18.7.0 mask 255.255.255.0\n  network 198.18.8.0 mask 255.255.255.0\n  network 198.18.9.0 mask 255.255.255.0\n  network 198.18.10.0 mask 255.255.255.0\n  network 198.18.11.0 mask 255.255.255.0\n  network 198.18.12.0 mask 255.255.255.0\n  network 198.18.13.0 mask 255.255.255.0\n  network 198.18.14.0 mask 255.255.255.0\n  network 198.18.15.0 mask 255.255.255.0\n  network 198.18.16.0 mask 255.255.255.0\n  network 198.18.17.0 mask 255.255.255.0\n  network 198.18.18.0 mask 255.255.255.0\n  network 198.18.19.0 mask 255.255.255.0\n  network 198.18.20.0 mask 255.255.255.0\n  network 198.18.21.0 mask 255.255.255.0\n  network 198.18.22.0 mask 255.255.255.0\n  network 198.18.23.0 mask 255.255.255.0\n  network 198.18.24.0 mask 255.255.255.0\n  network 198.18.25.0 mask 255.255.255.0\n  network 198.18.26.0 mask 255.255.255.0\n  network 198.18.27.0 mask 255.255.255.0\n  network 198.18.28.0 mask 255.255.255.0\n  network 198.18.29.0 mask 255.255.255.0\n  network 198.18.30.0 mask 255.255.255.0\n  network 198.18.31.0 mask 255.255.255.0\n  network 198.18.32.0 mask 255.255.255.0\n  network 198.18.33.0 mask 255.255.255.0\n  network 198.18.34.0 mask 255.255.255.0\n  network 198.18.35.0 mask 255.255.255.0\n  network 198.18.36.0 mask 255.255.255.0\n  network 198.18.37.0 mask 255.255.255.0\n  network 198.18.38.0 mask 255.255.255.0\n  network 198.18.39.0 mask 255.255.255.0\n  network 198.18.40.0 mask 255.255.255.0\n  network 198.18.41.0 mask 255.255.255.0\n  network 198.18.42.0 mask 255.255.255.0\n  network 198.18.43.0 mask 255.255.255.0\n  network 198.18.44.0 mask 255.255.255.0\n  network 198.18.45.0 mask 255.255.255.0\n  network 198.18.46.0 mask 255.255.255.0\n  network 198.18.47.0 mask 255.255.255.0\n  network 198.18.48.0 mask 255.255.255.0\n  network 198.18.49.0 mask 255.255.255.0\n  network 198.18.50.0 mask 255.255.255.0\n  network 198.18.51.0 mask 255.255.255.0\n  network 198.18.52.0 mask 255.255.255.0\n  network 198.18.53.0 mask 255.255.255.0\n  network 198.18.54.0 mask 255.255.255.0\n  network 198.18.55.0 mask 255.255.255.0\n  network 198.18.56.0 mask 255.255.255.0\n  network 198.18.57.0 mask 255.255.255.0\n  network 198.18.58.0 mask 255.255.255.0\n  network 198.18.59.0 mask 255.255.255.0\n  network 198.18.60.0 mask 255.255.255.0\n  network 198.18.61.0 mask 255.255.255.0\n  network 198.18.62.0 mask 255.255.255.0\n  network 198.18.63.0 mask 255.255.255.0\n  network 198.18.64.0 mask 255.255.255.0\n  network 198.18.65.0 mask 255.255.255.0\n  network 198.18.66.0 mask 255.255.255.0\n  network 198.18.67.0 mask 255.255.255.0\n  network 198.18.68.0 mask 255.255.255.0\n  network 198.18.69.0 mask 255.255.255.0\n  network 198.18.70.0 mask 255.255.255.0\n  network 198.19.1.0 mask 255.255.255.0\n  network 198.19.2.0 mask 255.255.255.0\n"
+    },
+    {
+      "name": "hub-2",
+      "platform": "CISCO_IOS",
+      "config": "hostname hub-2\nroute-map RM_EXP_3 permit 10\n  set metric 30\n  set community 65001:300 additive\nroute-map RM_NO_EXPORT permit 10\n  set community no-export additive\ninterface Loopback0\n  ip address 10.255.0.2 255.255.255.255\n  ipv6 address 2001:db8:ff::2/128\ninterface GigabitEthernet0/1\n  ip address 10.10.0.2 255.255.255.252\n  ipv6 address 2001:db8:10:0::2/64\ninterface GigabitEthernet0/5\n  ip address 10.10.13.2 255.255.255.252\n  ipv6 address 2001:db8:10:13::2/64\ninterface GigabitEthernet0/2\n  ip address 10.10.6.1 255.255.255.252\n  ipv6 address 2001:db8:10:6::1/64\ninterface GigabitEthernet0/3\n  ip address 10.10.7.1 255.255.255.252\n  ipv6 address 2001:db8:10:7::1/64\ninterface GigabitEthernet0/4\n  ip address 10.10.8.1 255.255.255.252\n  ipv6 address 2001:db8:10:8::1/64\nip route 10.199.0.0 255.255.255.0 10.10.6.2\nip route 10.199.0.0 255.255.255.0 10.10.7.2\nipv6 route 2001:db8:199::/48 2001:db8:10:6::2\nipv6 route 2001:db8:199::/48 2001:db8:10:7::2\nip route 198.20.1.0 255.255.255.0 Null0\nrouter ospf 1\n  router-id 10.255.0.2\n  area 2 virtual-link 10.255.0.5\n  default-information originate\n  network 10.255.0.2 0.0.0.0 area 0\n  network 10.10.0.0 0.0.0.3 area 0\n  network 10.10.13.0 0.0.0.3 area 0\n  network 10.10.6.0 0.0.0.3 area 2\n  network 10.10.7.0 0.0.0.3 area 2\nrouter bgp 65001\n  bgp router-id 10.255.0.2\n  neighbor 10.10.0.1 remote-as 65001\n  neighbor 10.10.0.1 route-map RM_NO_EXPORT out\n  neighbor 10.10.0.1 send-community\n  neighbor 10.10.6.2 remote-as 65050\n  neighbor 10.10.6.2 route-map RM_EXP_3 out\n  neighbor 10.10.6.2 send-community\n  neighbor 10.10.8.2 remote-as 65030\n  neighbor 10.10.8.2 route-map RM_EXP_3 out\n  neighbor 10.10.8.2 send-community\n  network 198.20.1.0 mask 255.255.255.0\n"
+    },
+    {
+      "name": "hub-3",
+      "platform": "CISCO_IOS",
+      "config": "hostname hub-3\nip prefix-list PL_IN_3 seq 10 permit 0.0.0.0/0 le 32\nip as-path access-list 20 permit .*\nroute-map RM_IN_3 permit 10\n  match ip address prefix-list PL_IN_3\n  set local-preference 120\ninterface Loopback0\n  ip address 10.255.0.3 255.255.255.255\ninterface GigabitEthernet0/1\n  ip address 10.10.4.2 255.255.255.252\n  ipv6 address 2001:db8:10:4::2/64\nip route 198.21.1.0 255.255.255.0 Null0\nrouter bgp 65001\n  bgp router-id 10.255.0.3\n  neighbor 10.10.4.1 remote-as 65001\n  neighbor 10.10.4.1 route-map RM_IN_3 in\n  neighbor 10.10.4.1 distribute-list PL_IN_3 in\n  neighbor 10.10.4.1 filter-list 20 in\n  network 198.21.1.0 mask 255.255.255.0\n"
+    },
+    {
+      "name": "nxos-vrf",
+      "platform": "CISCO_IOS",
+      "config": "hostname nxos-vrf\nvrf definition BLUE\n  rd 65010:10\n  route-target export 65010:10\n  route-target import 65010:20\nvrf definition RED\n  rd 65010:20\n  route-target export 65010:20\n  route-target import 65010:10\ninterface Loopback0\n  ip address 10.255.0.10 255.255.255.255\ninterface GigabitEthernet0/1\n  ip address 10.10.1.2 255.255.255.252\n  ipv6 address 2001:db8:10:1::2/64\ninterface GigabitEthernet0/2\n  vrf forwarding BLUE\n  ip address 10.10.5.1 255.255.255.252\n  ipv6 address 2001:db8:10:5::1/64\ninterface GigabitEthernet0/3\n  vrf forwarding RED\n  ip address 10.99.0.1 255.255.255.252\ninterface GigabitEthernet0/4\n  vrf forwarding RED\n  ip address 10.91.0.1 255.255.255.0\nip route vrf BLUE 10.97.0.0 255.255.255.0 10.91.0.1\nip route vrf BLUE 10.92.0.0 255.255.255.0 Null0\nip route vrf BLUE 10.93.0.0 255.255.255.0 10.92.0.1\nip route vrf BLUE 10.94.0.0 255.255.255.0 10.95.0.1\nip route vrf BLUE 10.95.0.0 255.255.255.0 10.10.5.2\nip route vrf BLUE 10.96.0.0 255.255.255.0 10.10.5.2 tag 10\nip route vrf BLUE 10.96.0.0 255.255.255.0 GigabitEthernet0/2 tag 20\nrouter bgp 65010\n  bgp router-id 10.255.0.10\n  neighbor 10.10.1.1 remote-as 65001\n  address-family ipv4 vrf BLUE\n    neighbor 10.10.5.2 remote-as 65050\n  address-family ipv6 vrf BLUE\n    neighbor 2001:db8:10:5::2 remote-as 65050\n"
+    },
+    {
+      "name": "sp-edge-1",
+      "platform": "CISCO_IOS",
+      "config": "hostname sp-edge-1\nip prefix-list PL_ALLOW seq 10 permit 203.0.113.0/24\nip prefix-list PL_ALLOW seq 20 permit 198.51.100.0/24\nip prefix-list PL_ALLOW seq 30 permit 10.0.0.0/8 le 24\nip prefix-list PL_DENY_ONE seq 10 permit 203.0.113.128/25\nipv6 prefix-list PL6_CUST seq 10 permit 2001:db8:10::/48 le 64\nipv6 prefix-list PL6_STRICT seq 10 permit 2001:db8:10:1::/64\nip access-list standard ACL_DL_IN\n  permit 203.0.113.0 0.0.0.255\n  permit 10.0.0.0 0.255.255.255\nipv6 access-list ACL6_RT\n  permit ipv6 2001:db8:20::/48 any\nip as-path access-list 10 permit ^65500_\nip as-path access-list 11 permit ^65500_.*65600$\nip community-list standard CL_GOLD permit 65500:100\nroute-map RM_EXP_4 permit 10\n  set metric 40\n  set community 65050:400 additive\nroute-map RM_EXT_ALLOW permit 10\n  match ip address prefix-list PL_ALLOW\n  set local-preference 180\nroute-map RM_SUB permit 10\n  match community CL_GOLD\n  set metric 77\nroute-map RM_SUB deny 15\n  match ip address prefix-list PL_DENY_ONE\nroute-map RM_SUB permit 20\n  set metric 88\nroute-map RM_CYCLE_A permit 10\n  call RM_CYCLE_B\nroute-map RM_CYCLE_B permit 10\n  call RM_CYCLE_A\nroute-map RM_ACL_MATCH permit 10\n  match ip address ACL_DL_IN\n  set local-preference 175\nroute-map RM_CALL_CONT permit 10\n  match ip address prefix-list PL_ALLOW\n  call RM_SUB\n  set local-preference 210\n  continue 30\nroute-map RM_CALL_CONT permit 30\n  set tag 303\nroute-map RM_CALL_MISSING permit 10\n  match ip address prefix-list PL_ALLOW\n  call RM_NO_SUCH_SUB\nroute-map RM_CONT_END permit 10\n  match ip address prefix-list PL_ALLOW\n  set local-preference 220\n  continue 999\nroute-map RM_AS_REGEX permit 10\n  match as-path 11\n  set local-preference 240\nroute-map RM_DIFF_A permit 10\n  match ip address prefix-list PL_ALLOW\n  set local-preference 200\n  set metric 50\n  set tag 10\n  set origin igp\nroute-map RM_DIFF_B permit 10\n  match ip address prefix-list PL_ALLOW\n  set local-preference 250\n  set metric 60\n  set tag 20\n  set origin incomplete\ninterface Loopback0\n  ip address 10.255.0.4 255.255.255.255\n  ipv6 address 2001:db8:ff::4/128\ninterface GigabitEthernet0/1\n  ip address 10.10.5.2 255.255.255.252\n  ipv6 address 2001:db8:10:5::2/64\ninterface GigabitEthernet0/2\n  ip address 10.10.6.2 255.255.255.252\n  ipv6 address 2001:db8:10:6::2/64\ninterface GigabitEthernet0/3\n  ip address 10.10.9.1 255.255.255.252\n  ipv6 address 2001:db8:10:9::1/64\ninterface GigabitEthernet0/4\n  ip address 192.0.2.1 255.255.255.252\ninterface GigabitEthernet0/5\n  ip address 192.0.2.5 255.255.255.252\ninterface GigabitEthernet0/6\n  ip address 192.0.2.9 255.255.255.252\ninterface GigabitEthernet0/7\n  ip address 192.0.2.13 255.255.255.252\nip route 198.22.1.0 255.255.255.0 Null0\nrouter bgp 65100\n  bgp router-id 10.255.0.4\n  bgp confederation identifier 65050\n  bgp confederation peers 65101\n  bgp maxas-limit 5\n  neighbor PG_RM_A peer-group\n  neighbor PG_RM_A remote-as 65500\n  neighbor PG_RM_A route-map RM_DIFF_A in\n  neighbor PG_RM_A route-map RM_DIFF_B out\n  neighbor PG_M2 peer-group\n  neighbor PG_M2 remote-as 65500\n  neighbor PG_M2 route-map RM_CALL_CONT in\n  neighbor PG_M2 route-map RM_CALL_MISSING out\n  neighbor PG_M3 peer-group\n  neighbor PG_M3 remote-as 65500\n  neighbor PG_M3 route-map RM_CONT_END in\n  neighbor PG_M3 route-map RM_AS_REGEX out\n  neighbor PG_PERMIT_ALL peer-group\n  neighbor PG_PERMIT_ALL remote-as 65500\n  neighbor PG_SUB peer-group\n  neighbor PG_SUB remote-as 65500\n  neighbor PG_SUB route-map RM_SUB in\n  neighbor PG_SUB route-map RM_ACL_MATCH out\n  neighbor PG_CYC peer-group\n  neighbor PG_CYC remote-as 65500\n  neighbor PG_CYC route-map RM_CYCLE_A in\n  neighbor PG_CYC route-map RM_CYCLE_B out\n  neighbor 10.10.5.1 remote-as 65010\n  neighbor 10.10.5.1 route-map RM_EXP_4 out\n  neighbor 10.10.5.1 remove-private-as all\n  neighbor 2001:db8:10:5::1 remote-as 65010\n  neighbor 10.10.6.1 remote-as 65001\n  neighbor 10.10.6.1 route-map RM_EXP_4 out\n  neighbor 10.10.6.1 remove-private-as replace-as\n  neighbor 10.10.6.1 allowas-in 1\n  neighbor 10.10.9.2 remote-as 65101\n  neighbor 10.10.9.2 allowas-in 1\n  neighbor 192.0.2.2 remote-as 65500\n  neighbor 192.0.2.2 distribute-list ACL_DL_IN in\n  neighbor 192.0.2.2 filter-list 10 in\n  neighbor 192.0.2.2 route-map RM_EXT_ALLOW in\n  neighbor 192.0.2.6 remote-as 65501\n  neighbor 192.0.2.6 shutdown\n  neighbor 192.0.2.10 remote-as 65502\n  neighbor 192.0.2.10 route-map RM_MISSING_IN in\n  neighbor 192.0.2.14 remote-as 65503\n  neighbor 192.0.2.14 local-as 65088 no-prepend replace-as\n  network 198.22.1.0 mask 255.255.255.0\n"
+    },
+    {
+      "name": "sp-edge-2",
+      "platform": "CISCO_IOS",
+      "config": "hostname sp-edge-2\ninterface Loopback0\n  ip address 10.255.0.5 255.255.255.255\n  ipv6 address 2001:db8:ff::5/128\ninterface GigabitEthernet0/1\n  ip address 10.10.7.2 255.255.255.252\n  ipv6 address 2001:db8:10:7::2/64\ninterface GigabitEthernet0/2\n  ip address 10.10.9.2 255.255.255.252\n  ipv6 address 2001:db8:10:9::2/64\ninterface GigabitEthernet0/3\n  ip address 10.10.10.1 255.255.255.252\ninterface GigabitEthernet0/4\n  ip address 10.10.11.1 255.255.255.252\nip route 198.23.1.0 255.255.255.0 Null0\nrouter ospf 1\n  router-id 10.255.0.5\n  area 1 nssa\n  area 2 virtual-link 10.255.0.2\n  network 10.255.0.5 0.0.0.0 area 2\n  network 10.10.7.0 0.0.0.3 area 2\n  network 10.10.10.0 0.0.0.3 area 1\n  network 10.10.11.0 0.0.0.3 area 1\nrouter bgp 65101\n  bgp router-id 10.255.0.5\n  bgp confederation identifier 65050\n  bgp confederation peers 65100\n  bgp maxas-limit 6\n  neighbor 10.10.9.1 remote-as 65100\n  neighbor 10.10.9.1 allowas-in 1\n  network 198.23.1.0 mask 255.255.255.0\n"
+    },
+    {
+      "name": "junos-pe",
+      "platform": "JUNIPER_JUNOS",
+      "config": "set system host-name junos-pe\nset interfaces lo0 unit 0 family inet address 10.255.0.20/32\nset interfaces lo0 unit 0 family inet6 address 2001:db8:ff::20/128\nset interfaces ge-0/0/0 unit 0 family inet address 10.10.2.2/30\nset interfaces ge-0/0/0 unit 0 family inet6 address 2001:db8:10:2::2/64\nset interfaces ge-0/0/1 unit 0 family inet address 192.0.2.17/30\nset routing-options router-id 10.255.0.20\nset routing-options autonomous-system 65020\nset policy-options prefix-list PL_J_ONE 10.60.1.0/24\nset policy-options prefix-list PL_J_TWO 10.60.2.0/24\nset policy-options prefix-list PL_J_THREE 10.60.3.0/24\nset policy-options policy-statement POL_STEP1 term T1 from prefix-list PL_J_ONE\nset policy-options policy-statement POL_STEP1 term T1 then local-preference 160\nset policy-options policy-statement POL_STEP1 term T1 then accept\nset policy-options policy-statement POL_STEP2 term T1 from prefix-list PL_J_TWO\nset policy-options policy-statement POL_STEP2 term T1 then metric 40\nset policy-options policy-statement POL_STEP2 term T1 then accept\nset policy-options policy-statement POL_STEP2 term T2 then reject\nset policy-options policy-statement POL_STEP3 term T1 from prefix-list PL_J_THREE\nset policy-options policy-statement POL_STEP3 term T1 then metric 80\nset policy-options policy-statement POL_STEP3 term T1 then accept\nset policy-options policy-statement POL_EXP1 term T1 from prefix-list PL_J_ONE\nset policy-options policy-statement POL_EXP1 term T1 then accept\nset policy-options policy-statement POL_EXP2 term T1 from prefix-list PL_J_TWO\nset policy-options policy-statement POL_EXP2 term T1 then accept\nset protocols bgp group PG_CHAIN_A type external\nset protocols bgp group PG_CHAIN_A peer-as 65001\nset protocols bgp group PG_CHAIN_A local-address 10.10.2.2\nset protocols bgp group PG_CHAIN_A import POL_STEP1\nset protocols bgp group PG_CHAIN_A import POL_STEP2\nset protocols bgp group PG_CHAIN_A export POL_EXP1\nset protocols bgp group PG_CHAIN_A export POL_EXP2\nset protocols bgp group PG_CHAIN_A neighbor 10.10.2.1\nset protocols bgp group PG_CHAIN_B type external\nset protocols bgp group PG_CHAIN_B peer-as 65510\nset protocols bgp group PG_CHAIN_B import POL_STEP1\nset protocols bgp group PG_CHAIN_B import POL_STEP3\nset protocols bgp group PG_CHAIN_B export POL_EXP1\nset protocols bgp group PG_CHAIN_B export POL_MISSING\nset protocols bgp group PG_CHAIN_B neighbor 192.0.2.18\nset protocols bgp group PG_PERMIT_ALL type external\nset protocols bgp group PG_PERMIT_ALL peer-as 65001\nset protocols bgp group PG_PERMIT_ALL neighbor 2001:db8:10:2::1\n"
+    },
+    {
+      "name": "xr-pe",
+      "platform": "CISCO_XR",
+      "config": "hostname xr-pe\nprefix-set PFX_DENY\n  10.80.1.0/24\nend-set\nprefix-set PFX_ALLOW\n  10.80.0.0/16 le 24\nend-set\nprefix-set PFX6_CUST\n  2001:db8:10::/48 le 64\nend-set\nroute-policy RP_NOT_PFX\n  if not destination in PFX_DENY and destination in PFX_ALLOW then\n    set local-preference 190\n    pass\n  else\n    drop\n  endif\nend-policy\nroute-policy RP_V6_MATCH\n  if destination in PFX6_CUST then\n    set local-preference 250\n    pass\n  else\n    drop\n  endif\nend-policy\nroute-policy RP_AS_LEN\n  if as-path length ge 2 and as-path length le 5 then\n    prepend as-path 65030 65030\n    set med 33\n    set tag 77\n    set origin igp\n    pass\n  else\n    drop\n  endif\nend-policy\nroute-policy RP_AS_PASSES\n  if as-path passes-through '65100' and not as-path passes-through '65999' then\n    set local-preference 240\n    pass\n  else\n    drop\n  endif\nend-policy\ninterface Loopback0\n  ipv4 address 10.255.0.30 255.255.255.255\n  ipv6 address 2001:db8:ff::30/128\ninterface GigabitEthernet0/0/0/0\n  ipv4 address 10.10.3.2 255.255.255.252\ninterface GigabitEthernet0/0/0/1\n  ipv4 address 10.10.8.2 255.255.255.252\ninterface GigabitEthernet0/0/0/2\n  ipv4 address 10.10.12.1 255.255.255.252\nrouter ospf 1\n  router-id 10.255.0.30\n  area 0\n    interface Loopback0\n    interface GigabitEthernet0/0/0/0\n  area 1\n    nssa\n    interface GigabitEthernet0/0/0/2\nrouter bgp 65030\n  bgp router-id 10.255.0.30\n  neighbor 10.10.3.1\n    remote-as 65001\n  neighbor 10.10.8.1\n    remote-as 65001\n  neighbor 192.0.2.30\n    remote-as 65530\n    address-family ipv4 unicast\n      route-policy RP_NOT_PFX in\n      route-policy RP_AS_LEN out\n  neighbor 192.0.2.34\n    remote-as 65531\n    address-family ipv4 unicast\n      route-policy RP_AS_PASSES in\n      route-policy RP_V6_MATCH out\n"
+    },
+    {
+      "name": "ospf-nssa-rtr",
+      "platform": "CISCO_IOS",
+      "config": "hostname ospf-nssa-rtr\ninterface Loopback0\n  ip address 10.255.0.40 255.255.255.255\ninterface GigabitEthernet0/1\n  ip address 10.10.10.2 255.255.255.252\ninterface GigabitEthernet0/2\n  ip address 10.10.11.2 255.255.255.252\ninterface GigabitEthernet0/3\n  ip address 10.10.12.2 255.255.255.252\nip route 10.150.0.0 255.255.255.0 Null0\nrouter ospf 1\n  router-id 10.255.0.40\n  area 1 nssa\n  redistribute static subnets\n  network 10.255.0.40 0.0.0.0 area 1\n  network 10.10.10.0 0.0.0.3 area 1\n  network 10.10.11.0 0.0.0.3 area 1\n  network 10.10.12.0 0.0.0.3 area 1\n"
+    },
+    {
+      "name": "stub-01",
+      "platform": "CISCO_IOS",
+      "config": "hostname stub-01\ninterface Loopback0\n  ip address 10.250.0.1 255.255.255.255\ninterface GigabitEthernet0/0\n  ip address 10.200.1.2 255.255.255.252\ninterface GigabitEthernet0/1\n  ip address 10.240.1.1 255.255.255.0\nrouter ospf 1\n  router-id 10.250.0.1\n  network 10.200.1.0 0.0.0.3 area 0\n  network 10.250.0.1 0.0.0.0 area 0\nrouter bgp 65201\n  bgp router-id 10.250.0.1\n  neighbor 10.200.1.1 remote-as 65001\n  network 10.240.1.0 mask 255.255.255.0\n"
+    },
+    {
+      "name": "stub-02",
+      "platform": "CISCO_IOS",
+      "config": "hostname stub-02\ninterface Loopback0\n  ip address 10.250.0.2 255.255.255.255\ninterface GigabitEthernet0/0\n  ip address 10.200.2.2 255.255.255.252\ninterface GigabitEthernet0/1\n  ip address 10.240.2.1 255.255.255.0\nip route 10.241.2.0 255.255.255.0 Null0\nrouter ospf 1\n  router-id 10.250.0.2\n  network 10.200.2.0 0.0.0.3 area 0\n  network 10.250.0.2 0.0.0.0 area 0\nrouter bgp 65202\n  bgp router-id 10.250.0.2\n  neighbor 10.200.2.1 remote-as 65001\n  network 10.240.2.0 mask 255.255.255.0\n"
+    },
+    {
+      "name": "stub-03",
+      "platform": "CISCO_IOS",
+      "config": "hostname stub-03\ninterface Loopback0\n  ip address 10.250.0.3 255.255.255.255\ninterface GigabitEthernet0/0\n  ip address 10.200.3.2 255.255.255.252\ninterface GigabitEthernet0/1\n  ip address 10.240.3.1 255.255.255.0\nip route 10.241.3.0 255.255.255.0 10.200.3.1 tag 10\nip route 10.241.3.0 255.255.255.0 GigabitEthernet0/0 tag 20\nrouter ospf 1\n  router-id 10.250.0.3\n  network 10.200.3.0 0.0.0.3 area 0\n  network 10.250.0.3 0.0.0.0 area 0\nrouter bgp 65203\n  bgp router-id 10.250.0.3\n  neighbor 10.200.3.1 remote-as 65001\n  network 10.240.3.0 mask 255.255.255.0\n"
+    },
+    {
+      "name": "stub-04",
+      "platform": "CISCO_IOS",
+      "config": "hostname stub-04\nvrf definition MGMT\n  rd 65204:99\ninterface Loopback0\n  ip address 10.250.0.4 255.255.255.255\ninterface GigabitEthernet0/0\n  ip address 10.200.4.2 255.255.255.252\ninterface GigabitEthernet0/1\n  ip address 10.240.4.1 255.255.255.0\ninterface GigabitEthernet0/2\n  vrf forwarding MGMT\n  ip address 10.249.4.1 255.255.255.0\nrouter ospf 1\n  router-id 10.250.0.4\n  network 10.200.4.0 0.0.0.3 area 0\n  network 10.250.0.4 0.0.0.0 area 0\nrouter bgp 65204\n  bgp router-id 10.250.0.4\n  neighbor 10.200.4.1 remote-as 65001\n  network 10.240.4.0 mask 255.255.255.0\n"
+    },
+    {
+      "name": "stub-05",
+      "platform": "CISCO_IOS",
+      "config": "hostname stub-05\ninterface Loopback0\n  ip address 10.250.0.5 255.255.255.255\ninterface GigabitEthernet0/0\n  ip address 10.200.5.2 255.255.255.252\ninterface GigabitEthernet0/1\n  ip address 10.240.5.1 255.255.255.0\nrouter ospf 1\n  router-id 10.250.0.5\n  network 10.200.5.0 0.0.0.3 area 0\n  network 10.250.0.5 0.0.0.0 area 0\nrouter bgp 65205\n  bgp router-id 10.250.0.5\n  neighbor 10.200.5.1 remote-as 65001\n  network 10.240.5.0 mask 255.255.255.0\n"
+    },
+    {
+      "name": "stub-06",
+      "platform": "CISCO_IOS",
+      "config": "hostname stub-06\ninterface Loopback0\n  ip address 10.250.0.6 255.255.255.255\ninterface GigabitEthernet0/0\n  ip address 10.200.6.2 255.255.255.252\ninterface GigabitEthernet0/1\n  ip address 10.240.6.1 255.255.255.0\nrouter ospf 1\n  router-id 10.250.0.6\n  network 10.200.6.0 0.0.0.3 area 0\n  network 10.250.0.6 0.0.0.0 area 0\nrouter bgp 65206\n  bgp router-id 10.250.0.6\n  neighbor 10.200.6.1 remote-as 65001\n  network 10.240.6.0 mask 255.255.255.0\n"
+    },
+    {
+      "name": "stub-07",
+      "platform": "CISCO_IOS",
+      "config": "hostname stub-07\ninterface Loopback0\n  ip address 10.250.0.7 255.255.255.255\ninterface GigabitEthernet0/0\n  ip address 10.200.7.2 255.255.255.252\ninterface GigabitEthernet0/1\n  ip address 10.240.7.1 255.255.255.0\nrouter ospf 1\n  router-id 10.250.0.7\n  network 10.200.7.0 0.0.0.3 area 0\n  network 10.250.0.7 0.0.0.0 area 0\nrouter bgp 65207\n  bgp router-id 10.250.0.7\n  neighbor 10.200.7.1 remote-as 65001\n  network 10.240.7.0 mask 255.255.255.0\n"
+    },
+    {
+      "name": "stub-08",
+      "platform": "CISCO_IOS",
+      "config": "hostname stub-08\ninterface Loopback0\n  ip address 10.250.0.8 255.255.255.255\ninterface GigabitEthernet0/0\n  ip address 10.200.8.2 255.255.255.252\ninterface GigabitEthernet0/1\n  ip address 10.240.8.1 255.255.255.0\nrouter ospf 1\n  router-id 10.250.0.8\n  network 10.200.8.0 0.0.0.3 area 0\n  network 10.250.0.8 0.0.0.0 area 0\nrouter bgp 65208\n  bgp router-id 10.250.0.8\n  neighbor 10.200.8.1 remote-as 65001\n  network 10.240.8.0 mask 255.255.255.0\n"
+    },
+    {
+      "name": "stub-09",
+      "platform": "CISCO_IOS",
+      "config": "hostname stub-09\ninterface Loopback0\n  ip address 10.250.0.9 255.255.255.255\ninterface GigabitEthernet0/0\n  ip address 10.200.9.2 255.255.255.252\ninterface GigabitEthernet0/1\n  ip address 10.240.9.1 255.255.255.0\nrouter ospf 1\n  router-id 10.250.0.9\n  network 10.200.9.0 0.0.0.3 area 0\n  network 10.250.0.9 0.0.0.0 area 0\nrouter bgp 65209\n  bgp router-id 10.250.0.9\n  neighbor 10.200.9.1 remote-as 65001\n  network 10.240.9.0 mask 255.255.255.0\n"
+    },
+    {
+      "name": "stub-10",
+      "platform": "CISCO_IOS",
+      "config": "hostname stub-10\ninterface Loopback0\n  ip address 10.250.0.10 255.255.255.255\ninterface GigabitEthernet0/0\n  ip address 10.200.10.2 255.255.255.252\ninterface GigabitEthernet0/1\n  ip address 10.240.10.1 255.255.255.0\nrouter ospf 1\n  router-id 10.250.0.10\n  network 10.200.10.0 0.0.0.3 area 0\n  network 10.250.0.10 0.0.0.0 area 0\nrouter bgp 65210\n  bgp router-id 10.250.0.10\n  neighbor 10.200.10.1 remote-as 65001\n  network 10.240.10.0 mask 255.255.255.0\n"
+    },
+    {
+      "name": "stub-11",
+      "platform": "CISCO_IOS",
+      "config": "hostname stub-11\ninterface Loopback0\n  ip address 10.250.0.11 255.255.255.255\ninterface GigabitEthernet0/0\n  ip address 10.200.11.2 255.255.255.252\ninterface GigabitEthernet0/1\n  ip address 10.240.11.1 255.255.255.0\nrouter ospf 1\n  router-id 10.250.0.11\n  network 10.200.11.0 0.0.0.3 area 0\n  network 10.250.0.11 0.0.0.0 area 0\nrouter bgp 65211\n  bgp router-id 10.250.0.11\n  neighbor 10.200.11.1 remote-as 65001\n  network 10.240.11.0 mask 255.255.255.0\n"
+    },
+    {
+      "name": "stub-12",
+      "platform": "CISCO_IOS",
+      "config": "hostname stub-12\ninterface Loopback0\n  ip address 10.250.0.12 255.255.255.255\ninterface GigabitEthernet0/0\n  ip address 10.200.12.2 255.255.255.252\ninterface GigabitEthernet0/1\n  ip address 10.240.12.1 255.255.255.0\nrouter ospf 1\n  router-id 10.250.0.12\n  network 10.200.12.0 0.0.0.3 area 0\n  network 10.250.0.12 0.0.0.0 area 0\nrouter bgp 65212\n  bgp router-id 10.250.0.12\n  neighbor 10.200.12.1 remote-as 65001\n  network 10.240.12.0 mask 255.255.255.0\n"
+    },
+    {
+      "name": "stub-13",
+      "platform": "CISCO_IOS",
+      "config": "hostname stub-13\ninterface Loopback0\n  ip address 10.250.0.13 255.255.255.255\ninterface GigabitEthernet0/0\n  ip address 10.200.13.2 255.255.255.252\ninterface GigabitEthernet0/1\n  ip address 10.240.13.1 255.255.255.0\nrouter ospf 1\n  router-id 10.250.0.13\n  network 10.200.13.0 0.0.0.3 area 0\n  network 10.250.0.13 0.0.0.0 area 0\nrouter bgp 65213\n  bgp router-id 10.250.0.13\n  neighbor 10.200.13.1 remote-as 65001\n  network 10.240.13.0 mask 255.255.255.0\n"
+    },
+    {
+      "name": "stub-14",
+      "platform": "CISCO_IOS",
+      "config": "hostname stub-14\ninterface Loopback0\n  ip address 10.250.0.14 255.255.255.255\ninterface GigabitEthernet0/0\n  ip address 10.200.14.2 255.255.255.252\ninterface GigabitEthernet0/1\n  ip address 10.240.14.1 255.255.255.0\nrouter ospf 1\n  router-id 10.250.0.14\n  network 10.200.14.0 0.0.0.3 area 0\n  network 10.250.0.14 0.0.0.0 area 0\nrouter bgp 65214\n  bgp router-id 10.250.0.14\n  neighbor 10.200.14.1 remote-as 65001\n  network 10.240.14.0 mask 255.255.255.0\n"
+    },
+    {
+      "name": "stub-15",
+      "platform": "CISCO_IOS",
+      "config": "hostname stub-15\ninterface Loopback0\n  ip address 10.250.0.15 255.255.255.255\ninterface GigabitEthernet0/0\n  ip address 10.200.15.2 255.255.255.252\ninterface GigabitEthernet0/1\n  ip address 10.240.15.1 255.255.255.0\nrouter ospf 1\n  router-id 10.250.0.15\n  network 10.200.15.0 0.0.0.3 area 0\n  network 10.250.0.15 0.0.0.0 area 0\nrouter bgp 65215\n  bgp router-id 10.250.0.15\n  neighbor 10.200.15.1 remote-as 65001\n  network 10.240.15.0 mask 255.255.255.0\n"
+    },
+    {
+      "name": "stub-16",
+      "platform": "CISCO_IOS",
+      "config": "hostname stub-16\ninterface Loopback0\n  ip address 10.250.0.16 255.255.255.255\ninterface GigabitEthernet0/0\n  ip address 10.200.16.2 255.255.255.252\ninterface GigabitEthernet0/1\n  ip address 10.240.16.1 255.255.255.0\nrouter ospf 1\n  router-id 10.250.0.16\n  network 10.200.16.0 0.0.0.3 area 0\n  network 10.250.0.16 0.0.0.0 area 0\nrouter bgp 65216\n  bgp router-id 10.250.0.16\n  neighbor 10.200.16.1 remote-as 65001\n  network 10.240.16.0 mask 255.255.255.0\n"
+    },
+    {
+      "name": "stub-17",
+      "platform": "CISCO_IOS",
+      "config": "hostname stub-17\ninterface Loopback0\n  ip address 10.250.0.17 255.255.255.255\ninterface GigabitEthernet0/0\n  ip address 10.200.17.2 255.255.255.252\ninterface GigabitEthernet0/1\n  ip address 10.240.17.1 255.255.255.0\nrouter ospf 1\n  router-id 10.250.0.17\n  network 10.200.17.0 0.0.0.3 area 0\n  network 10.250.0.17 0.0.0.0 area 0\nrouter bgp 65217\n  bgp router-id 10.250.0.17\n  neighbor 10.200.17.1 remote-as 65001\n  network 10.240.17.0 mask 255.255.255.0\n"
+    },
+    {
+      "name": "stub-18",
+      "platform": "CISCO_IOS",
+      "config": "hostname stub-18\ninterface Loopback0\n  ip address 10.250.0.18 255.255.255.255\ninterface GigabitEthernet0/0\n  ip address 10.200.18.2 255.255.255.252\ninterface GigabitEthernet0/1\n  ip address 10.240.18.1 255.255.255.0\nrouter ospf 1\n  router-id 10.250.0.18\n  network 10.200.18.0 0.0.0.3 area 0\n  network 10.250.0.18 0.0.0.0 area 0\nrouter bgp 65218\n  bgp router-id 10.250.0.18\n  neighbor 10.200.18.1 remote-as 65001\n  network 10.240.18.0 mask 255.255.255.0\n"
+    },
+    {
+      "name": "stub-19",
+      "platform": "CISCO_IOS",
+      "config": "hostname stub-19\ninterface Loopback0\n  ip address 10.250.0.19 255.255.255.255\ninterface GigabitEthernet0/0\n  ip address 10.200.19.2 255.255.255.252\ninterface GigabitEthernet0/1\n  ip address 10.240.19.1 255.255.255.0\nrouter ospf 1\n  router-id 10.250.0.19\n  network 10.200.19.0 0.0.0.3 area 0\n  network 10.250.0.19 0.0.0.0 area 0\nrouter bgp 65219\n  bgp router-id 10.250.0.19\n  neighbor 10.200.19.1 remote-as 65001\n  network 10.240.19.0 mask 255.255.255.0\n"
+    },
+    {
+      "name": "stub-20",
+      "platform": "CISCO_IOS",
+      "config": "hostname stub-20\ninterface Loopback0\n  ip address 10.250.0.20 255.255.255.255\ninterface GigabitEthernet0/0\n  ip address 10.200.20.2 255.255.255.252\ninterface GigabitEthernet0/1\n  ip address 10.240.20.1 255.255.255.0\nrouter ospf 1\n  router-id 10.250.0.20\n  network 10.200.20.0 0.0.0.3 area 0\n  network 10.250.0.20 0.0.0.0 area 0\nrouter bgp 65220\n  bgp router-id 10.250.0.20\n  neighbor 10.200.20.1 remote-as 65001\n  network 10.240.20.0 mask 255.255.255.0\n"
+    },
+    {
+      "name": "stub-21",
+      "platform": "CISCO_IOS",
+      "config": "hostname stub-21\ninterface Loopback0\n  ip address 10.250.0.21 255.255.255.255\ninterface GigabitEthernet0/0\n  ip address 10.200.21.2 255.255.255.252\ninterface GigabitEthernet0/1\n  ip address 10.240.21.1 255.255.255.0\nrouter ospf 1\n  router-id 10.250.0.21\n  network 10.200.21.0 0.0.0.3 area 0\n  network 10.250.0.21 0.0.0.0 area 0\nrouter bgp 65221\n  bgp router-id 10.250.0.21\n  neighbor 10.200.21.1 remote-as 65001\n  network 10.240.21.0 mask 255.255.255.0\n"
+    },
+    {
+      "name": "stub-22",
+      "platform": "CISCO_IOS",
+      "config": "hostname stub-22\ninterface Loopback0\n  ip address 10.250.0.22 255.255.255.255\ninterface GigabitEthernet0/0\n  ip address 10.200.22.2 255.255.255.252\ninterface GigabitEthernet0/1\n  ip address 10.240.22.1 255.255.255.0\nrouter ospf 1\n  router-id 10.250.0.22\n  network 10.200.22.0 0.0.0.3 area 0\n  network 10.250.0.22 0.0.0.0 area 0\nrouter bgp 65222\n  bgp router-id 10.250.0.22\n  neighbor 10.200.22.1 remote-as 65001\n  network 10.240.22.0 mask 255.255.255.0\n"
+    },
+    {
+      "name": "stub-23",
+      "platform": "CISCO_IOS",
+      "config": "hostname stub-23\ninterface Loopback0\n  ip address 10.250.0.23 255.255.255.255\ninterface GigabitEthernet0/0\n  ip address 10.200.23.2 255.255.255.252\ninterface GigabitEthernet0/1\n  ip address 10.240.23.1 255.255.255.0\nrouter ospf 1\n  router-id 10.250.0.23\n  network 10.200.23.0 0.0.0.3 area 0\n  network 10.250.0.23 0.0.0.0 area 0\nrouter bgp 65223\n  bgp router-id 10.250.0.23\n  neighbor 10.200.23.1 remote-as 65001\n  network 10.240.23.0 mask 255.255.255.0\n"
+    },
+    {
+      "name": "stub-24",
+      "platform": "CISCO_IOS",
+      "config": "hostname stub-24\ninterface Loopback0\n  ip address 10.250.0.24 255.255.255.255\ninterface GigabitEthernet0/0\n  ip address 10.200.24.2 255.255.255.252\ninterface GigabitEthernet0/1\n  ip address 10.240.24.1 255.255.255.0\nrouter ospf 1\n  router-id 10.250.0.24\n  network 10.200.24.0 0.0.0.3 area 0\n  network 10.250.0.24 0.0.0.0 area 0\nrouter bgp 65224\n  bgp router-id 10.250.0.24\n  neighbor 10.200.24.1 remote-as 65001\n  network 10.240.24.0 mask 255.255.255.0\n"
+    },
+    {
+      "name": "stub-25",
+      "platform": "CISCO_IOS",
+      "config": "hostname stub-25\ninterface Loopback0\n  ip address 10.250.0.25 255.255.255.255\ninterface GigabitEthernet0/0\n  ip address 10.200.25.2 255.255.255.252\ninterface GigabitEthernet0/1\n  ip address 10.240.25.1 255.255.255.0\nrouter ospf 1\n  router-id 10.250.0.25\n  network 10.200.25.0 0.0.0.3 area 0\n  network 10.250.0.25 0.0.0.0 area 0\nrouter bgp 65225\n  bgp router-id 10.250.0.25\n  neighbor 10.200.25.1 remote-as 65001\n  network 10.240.25.0 mask 255.255.255.0\n"
+    },
+    {
+      "name": "stub-26",
+      "platform": "CISCO_IOS",
+      "config": "hostname stub-26\ninterface Loopback0\n  ip address 10.250.0.26 255.255.255.255\ninterface GigabitEthernet0/0\n  ip address 10.200.26.2 255.255.255.252\ninterface GigabitEthernet0/1\n  ip address 10.240.26.1 255.255.255.0\nrouter ospf 1\n  router-id 10.250.0.26\n  network 10.200.26.0 0.0.0.3 area 0\n  network 10.250.0.26 0.0.0.0 area 0\nrouter bgp 65226\n  bgp router-id 10.250.0.26\n  neighbor 10.200.26.1 remote-as 65001\n  network 10.240.26.0 mask 255.255.255.0\n"
+    },
+    {
+      "name": "stub-27",
+      "platform": "CISCO_IOS",
+      "config": "hostname stub-27\ninterface Loopback0\n  ip address 10.250.0.27 255.255.255.255\ninterface GigabitEthernet0/0\n  ip address 10.200.27.2 255.255.255.252\ninterface GigabitEthernet0/1\n  ip address 10.240.27.1 255.255.255.0\nrouter ospf 1\n  router-id 10.250.0.27\n  network 10.200.27.0 0.0.0.3 area 0\n  network 10.250.0.27 0.0.0.0 area 0\nrouter bgp 65227\n  bgp router-id 10.250.0.27\n  neighbor 10.200.27.1 remote-as 65001\n  network 10.240.27.0 mask 255.255.255.0\n"
+    },
+    {
+      "name": "stub-28",
+      "platform": "CISCO_IOS",
+      "config": "hostname stub-28\ninterface Loopback0\n  ip address 10.250.0.28 255.255.255.255\ninterface GigabitEthernet0/0\n  ip address 10.200.28.2 255.255.255.252\ninterface GigabitEthernet0/1\n  ip address 10.240.28.1 255.255.255.0\nrouter ospf 1\n  router-id 10.250.0.28\n  network 10.200.28.0 0.0.0.3 area 0\n  network 10.250.0.28 0.0.0.0 area 0\nrouter bgp 65228\n  bgp router-id 10.250.0.28\n  neighbor 10.200.28.1 remote-as 65001\n  network 10.240.28.0 mask 255.255.255.0\n"
+    },
+    {
+      "name": "stub-29",
+      "platform": "CISCO_IOS",
+      "config": "hostname stub-29\ninterface Loopback0\n  ip address 10.250.0.29 255.255.255.255\ninterface GigabitEthernet0/0\n  ip address 10.200.29.2 255.255.255.252\ninterface GigabitEthernet0/1\n  ip address 10.240.29.1 255.255.255.0\nrouter ospf 1\n  router-id 10.250.0.29\n  network 10.200.29.0 0.0.0.3 area 0\n  network 10.250.0.29 0.0.0.0 area 0\nrouter bgp 65229\n  bgp router-id 10.250.0.29\n  neighbor 10.200.29.1 remote-as 65001\n  network 10.240.29.0 mask 255.255.255.0\n"
+    },
+    {
+      "name": "stub-30",
+      "platform": "CISCO_IOS",
+      "config": "hostname stub-30\ninterface Loopback0\n  ip address 10.250.0.30 255.255.255.255\ninterface GigabitEthernet0/0\n  ip address 10.200.30.2 255.255.255.252\ninterface GigabitEthernet0/1\n  ip address 10.240.30.1 255.255.255.0\nrouter ospf 1\n  router-id 10.250.0.30\n  network 10.200.30.0 0.0.0.3 area 0\n  network 10.250.0.30 0.0.0.0 area 0\nrouter bgp 65230\n  bgp router-id 10.250.0.30\n  neighbor 10.200.30.1 remote-as 65001\n  network 10.240.30.0 mask 255.255.255.0\n"
+    },
+    {
+      "name": "stub-31",
+      "platform": "CISCO_IOS",
+      "config": "hostname stub-31\ninterface Loopback0\n  ip address 10.250.0.31 255.255.255.255\ninterface GigabitEthernet0/0\n  ip address 10.200.31.2 255.255.255.252\ninterface GigabitEthernet0/1\n  ip address 10.240.31.1 255.255.255.0\nrouter ospf 1\n  router-id 10.250.0.31\n  network 10.200.31.0 0.0.0.3 area 0\n  network 10.250.0.31 0.0.0.0 area 0\nrouter bgp 65231\n  bgp router-id 10.250.0.31\n  neighbor 10.200.31.1 remote-as 65001\n  network 10.240.31.0 mask 255.255.255.0\n"
+    },
+    {
+      "name": "stub-32",
+      "platform": "CISCO_IOS",
+      "config": "hostname stub-32\ninterface Loopback0\n  ip address 10.250.0.32 255.255.255.255\ninterface GigabitEthernet0/0\n  ip address 10.200.32.2 255.255.255.252\ninterface GigabitEthernet0/1\n  ip address 10.240.32.1 255.255.255.0\nrouter ospf 1\n  router-id 10.250.0.32\n  network 10.200.32.0 0.0.0.3 area 0\n  network 10.250.0.32 0.0.0.0 area 0\nrouter bgp 65232\n  bgp router-id 10.250.0.32\n  neighbor 10.200.32.1 remote-as 65001\n  network 10.240.32.0 mask 255.255.255.0\n"
+    },
+    {
+      "name": "stub-33",
+      "platform": "CISCO_IOS",
+      "config": "hostname stub-33\ninterface Loopback0\n  ip address 10.250.0.33 255.255.255.255\ninterface GigabitEthernet0/0\n  ip address 10.200.33.2 255.255.255.252\ninterface GigabitEthernet0/1\n  ip address 10.240.33.1 255.255.255.0\nrouter ospf 1\n  router-id 10.250.0.33\n  network 10.200.33.0 0.0.0.3 area 0\n  network 10.250.0.33 0.0.0.0 area 0\nrouter bgp 65233\n  bgp router-id 10.250.0.33\n  neighbor 10.200.33.1 remote-as 65001\n  network 10.240.33.0 mask 255.255.255.0\n"
+    },
+    {
+      "name": "stub-34",
+      "platform": "CISCO_IOS",
+      "config": "hostname stub-34\ninterface Loopback0\n  ip address 10.250.0.34 255.255.255.255\ninterface GigabitEthernet0/0\n  ip address 10.200.34.2 255.255.255.252\ninterface GigabitEthernet0/1\n  ip address 10.240.34.1 255.255.255.0\nrouter ospf 1\n  router-id 10.250.0.34\n  network 10.200.34.0 0.0.0.3 area 0\n  network 10.250.0.34 0.0.0.0 area 0\nrouter bgp 65234\n  bgp router-id 10.250.0.34\n  neighbor 10.200.34.1 remote-as 65001\n  network 10.240.34.0 mask 255.255.255.0\n"
+    },
+    {
+      "name": "stub-35",
+      "platform": "CISCO_IOS",
+      "config": "hostname stub-35\ninterface Loopback0\n  ip address 10.250.0.35 255.255.255.255\ninterface GigabitEthernet0/0\n  ip address 10.200.35.2 255.255.255.252\ninterface GigabitEthernet0/1\n  ip address 10.240.35.1 255.255.255.0\nrouter ospf 1\n  router-id 10.250.0.35\n  network 10.200.35.0 0.0.0.3 area 0\n  network 10.250.0.35 0.0.0.0 area 0\nrouter bgp 65235\n  bgp router-id 10.250.0.35\n  neighbor 10.200.35.1 remote-as 65001\n  network 10.240.35.0 mask 255.255.255.0\n"
+    },
+    {
+      "name": "stub-36",
+      "platform": "CISCO_IOS",
+      "config": "hostname stub-36\ninterface Loopback0\n  ip address 10.250.0.36 255.255.255.255\ninterface GigabitEthernet0/0\n  ip address 10.200.36.2 255.255.255.252\ninterface GigabitEthernet0/1\n  ip address 10.240.36.1 255.255.255.0\nrouter ospf 1\n  router-id 10.250.0.36\n  network 10.200.36.0 0.0.0.3 area 0\n  network 10.250.0.36 0.0.0.0 area 0\nrouter bgp 65236\n  bgp router-id 10.250.0.36\n  neighbor 10.200.36.1 remote-as 65001\n  network 10.240.36.0 mask 255.255.255.0\n"
+    },
+    {
+      "name": "stub-37",
+      "platform": "CISCO_IOS",
+      "config": "hostname stub-37\ninterface Loopback0\n  ip address 10.250.0.37 255.255.255.255\ninterface GigabitEthernet0/0\n  ip address 10.200.37.2 255.255.255.252\ninterface GigabitEthernet0/1\n  ip address 10.240.37.1 255.255.255.0\nrouter ospf 1\n  router-id 10.250.0.37\n  network 10.200.37.0 0.0.0.3 area 0\n  network 10.250.0.37 0.0.0.0 area 0\nrouter bgp 65237\n  bgp router-id 10.250.0.37\n  neighbor 10.200.37.1 remote-as 65001\n  network 10.240.37.0 mask 255.255.255.0\n"
+    },
+    {
+      "name": "stub-38",
+      "platform": "CISCO_IOS",
+      "config": "hostname stub-38\ninterface Loopback0\n  ip address 10.250.0.38 255.255.255.255\ninterface GigabitEthernet0/0\n  ip address 10.200.38.2 255.255.255.252\ninterface GigabitEthernet0/1\n  ip address 10.240.38.1 255.255.255.0\nrouter ospf 1\n  router-id 10.250.0.38\n  network 10.200.38.0 0.0.0.3 area 0\n  network 10.250.0.38 0.0.0.0 area 0\nrouter bgp 65238\n  bgp router-id 10.250.0.38\n  neighbor 10.200.38.1 remote-as 65001\n  network 10.240.38.0 mask 255.255.255.0\n"
+    },
+    {
+      "name": "stub-39",
+      "platform": "CISCO_IOS",
+      "config": "hostname stub-39\ninterface Loopback0\n  ip address 10.250.0.39 255.255.255.255\ninterface GigabitEthernet0/0\n  ip address 10.200.39.2 255.255.255.252\ninterface GigabitEthernet0/1\n  ip address 10.240.39.1 255.255.255.0\nrouter ospf 1\n  router-id 10.250.0.39\n  network 10.200.39.0 0.0.0.3 area 0\n  network 10.250.0.39 0.0.0.0 area 0\nrouter bgp 65239\n  bgp router-id 10.250.0.39\n  neighbor 10.200.39.1 remote-as 65001\n  network 10.240.39.0 mask 255.255.255.0\n"
+    },
+    {
+      "name": "stub-40",
+      "platform": "CISCO_IOS",
+      "config": "hostname stub-40\ninterface Loopback0\n  ip address 10.250.0.40 255.255.255.255\ninterface GigabitEthernet0/0\n  ip address 10.200.40.2 255.255.255.252\ninterface GigabitEthernet0/1\n  ip address 10.240.40.1 255.255.255.0\nrouter ospf 1\n  router-id 10.250.0.40\n  network 10.200.40.0 0.0.0.3 area 0\n  network 10.250.0.40 0.0.0.0 area 0\nrouter bgp 65240\n  bgp router-id 10.250.0.40\n  neighbor 10.200.40.1 remote-as 65001\n  network 10.240.40.0 mask 255.255.255.0\n"
+    },
+    {
+      "name": "stub-41",
+      "platform": "CISCO_IOS",
+      "config": "hostname stub-41\ninterface Loopback0\n  ip address 10.250.0.41 255.255.255.255\ninterface GigabitEthernet0/0\n  ip address 10.200.41.2 255.255.255.252\ninterface GigabitEthernet0/1\n  ip address 10.240.41.1 255.255.255.0\nrouter ospf 1\n  router-id 10.250.0.41\n  network 10.200.41.0 0.0.0.3 area 0\n  network 10.250.0.41 0.0.0.0 area 0\nrouter bgp 65241\n  bgp router-id 10.250.0.41\n  neighbor 10.200.41.1 remote-as 65001\n  network 10.240.41.0 mask 255.255.255.0\n"
+    },
+    {
+      "name": "stub-42",
+      "platform": "CISCO_IOS",
+      "config": "hostname stub-42\ninterface Loopback0\n  ip address 10.250.0.42 255.255.255.255\ninterface GigabitEthernet0/0\n  ip address 10.200.42.2 255.255.255.252\ninterface GigabitEthernet0/1\n  ip address 10.240.42.1 255.255.255.0\nrouter ospf 1\n  router-id 10.250.0.42\n  network 10.200.42.0 0.0.0.3 area 0\n  network 10.250.0.42 0.0.0.0 area 0\nrouter bgp 65242\n  bgp router-id 10.250.0.42\n  neighbor 10.200.42.1 remote-as 65001\n  network 10.240.42.0 mask 255.255.255.0\n"
+    },
+    {
+      "name": "stub-43",
+      "platform": "CISCO_IOS",
+      "config": "hostname stub-43\ninterface Loopback0\n  ip address 10.250.0.43 255.255.255.255\ninterface GigabitEthernet0/0\n  ip address 10.200.43.2 255.255.255.252\ninterface GigabitEthernet0/1\n  ip address 10.240.43.1 255.255.255.0\nrouter ospf 1\n  router-id 10.250.0.43\n  network 10.200.43.0 0.0.0.3 area 0\n  network 10.250.0.43 0.0.0.0 area 0\nrouter bgp 65243\n  bgp router-id 10.250.0.43\n  neighbor 10.200.43.1 remote-as 65001\n  network 10.240.43.0 mask 255.255.255.0\n"
+    },
+    {
+      "name": "stub-44",
+      "platform": "CISCO_IOS",
+      "config": "hostname stub-44\ninterface Loopback0\n  ip address 10.250.0.44 255.255.255.255\ninterface GigabitEthernet0/0\n  ip address 10.200.44.2 255.255.255.252\ninterface GigabitEthernet0/1\n  ip address 10.240.44.1 255.255.255.0\nrouter ospf 1\n  router-id 10.250.0.44\n  network 10.200.44.0 0.0.0.3 area 0\n  network 10.250.0.44 0.0.0.0 area 0\nrouter bgp 65244\n  bgp router-id 10.250.0.44\n  neighbor 10.200.44.1 remote-as 65001\n  network 10.240.44.0 mask 255.255.255.0\n"
+    },
+    {
+      "name": "stub-45",
+      "platform": "CISCO_IOS",
+      "config": "hostname stub-45\ninterface Loopback0\n  ip address 10.250.0.45 255.255.255.255\ninterface GigabitEthernet0/0\n  ip address 10.200.45.2 255.255.255.252\ninterface GigabitEthernet0/1\n  ip address 10.240.45.1 255.255.255.0\nrouter ospf 1\n  router-id 10.250.0.45\n  network 10.200.45.0 0.0.0.3 area 0\n  network 10.250.0.45 0.0.0.0 area 0\nrouter bgp 65245\n  bgp router-id 10.250.0.45\n  neighbor 10.200.45.1 remote-as 65001\n  network 10.240.45.0 mask 255.255.255.0\n"
+    },
+    {
+      "name": "stub-46",
+      "platform": "CISCO_IOS",
+      "config": "hostname stub-46\ninterface Loopback0\n  ip address 10.250.0.46 255.255.255.255\ninterface GigabitEthernet0/0\n  ip address 10.200.46.2 255.255.255.252\ninterface GigabitEthernet0/1\n  ip address 10.240.46.1 255.255.255.0\nrouter ospf 1\n  router-id 10.250.0.46\n  network 10.200.46.0 0.0.0.3 area 0\n  network 10.250.0.46 0.0.0.0 area 0\nrouter bgp 65246\n  bgp router-id 10.250.0.46\n  neighbor 10.200.46.1 remote-as 65001\n  network 10.240.46.0 mask 255.255.255.0\n"
+    },
+    {
+      "name": "stub-47",
+      "platform": "CISCO_IOS",
+      "config": "hostname stub-47\ninterface Loopback0\n  ip address 10.250.0.47 255.255.255.255\ninterface GigabitEthernet0/0\n  ip address 10.200.47.2 255.255.255.252\ninterface GigabitEthernet0/1\n  ip address 10.240.47.1 255.255.255.0\nrouter ospf 1\n  router-id 10.250.0.47\n  network 10.200.47.0 0.0.0.3 area 0\n  network 10.250.0.47 0.0.0.0 area 0\nrouter bgp 65247\n  bgp router-id 10.250.0.47\n  neighbor 10.200.47.1 remote-as 65001\n  network 10.240.47.0 mask 255.255.255.0\n"
+    },
+    {
+      "name": "stub-48",
+      "platform": "CISCO_IOS",
+      "config": "hostname stub-48\ninterface Loopback0\n  ip address 10.250.0.48 255.255.255.255\ninterface GigabitEthernet0/0\n  ip address 10.200.48.2 255.255.255.252\ninterface GigabitEthernet0/1\n  ip address 10.240.48.1 255.255.255.0\nrouter ospf 1\n  router-id 10.250.0.48\n  network 10.200.48.0 0.0.0.3 area 0\n  network 10.250.0.48 0.0.0.0 area 0\nrouter bgp 65248\n  bgp router-id 10.250.0.48\n  neighbor 10.200.48.1 remote-as 65001\n  network 10.240.48.0 mask 255.255.255.0\n"
+    },
+    {
+      "name": "stub-49",
+      "platform": "CISCO_IOS",
+      "config": "hostname stub-49\ninterface Loopback0\n  ip address 10.250.0.49 255.255.255.255\ninterface GigabitEthernet0/0\n  ip address 10.200.49.2 255.255.255.252\ninterface GigabitEthernet0/1\n  ip address 10.240.49.1 255.255.255.0\nrouter ospf 1\n  router-id 10.250.0.49\n  network 10.200.49.0 0.0.0.3 area 0\n  network 10.250.0.49 0.0.0.0 area 0\nrouter bgp 65249\n  bgp router-id 10.250.0.49\n  neighbor 10.200.49.1 remote-as 65001\n  network 10.240.49.0 mask 255.255.255.0\n"
+    },
+    {
+      "name": "stub-50",
+      "platform": "CISCO_IOS",
+      "config": "hostname stub-50\ninterface Loopback0\n  ip address 10.250.0.50 255.255.255.255\ninterface GigabitEthernet0/0\n  ip address 10.200.50.2 255.255.255.252\ninterface GigabitEthernet0/1\n  ip address 10.240.50.1 255.255.255.0\nrouter ospf 1\n  router-id 10.250.0.50\n  network 10.200.50.0 0.0.0.3 area 0\n  network 10.250.0.50 0.0.0.0 area 0\nrouter bgp 65250\n  bgp router-id 10.250.0.50\n  neighbor 10.200.50.1 remote-as 65001\n  network 10.240.50.0 mask 255.255.255.0\n"
+    },
+    {
+      "name": "stub-51",
+      "platform": "CISCO_IOS",
+      "config": "hostname stub-51\ninterface Loopback0\n  ip address 10.250.0.51 255.255.255.255\ninterface GigabitEthernet0/0\n  ip address 10.200.51.2 255.255.255.252\ninterface GigabitEthernet0/1\n  ip address 10.240.51.1 255.255.255.0\nrouter ospf 1\n  router-id 10.250.0.51\n  network 10.200.51.0 0.0.0.3 area 0\n  network 10.250.0.51 0.0.0.0 area 0\nrouter bgp 65251\n  bgp router-id 10.250.0.51\n  neighbor 10.200.51.1 remote-as 65001\n  network 10.240.51.0 mask 255.255.255.0\n"
+    },
+    {
+      "name": "stub-52",
+      "platform": "CISCO_IOS",
+      "config": "hostname stub-52\ninterface Loopback0\n  ip address 10.250.0.52 255.255.255.255\ninterface GigabitEthernet0/0\n  ip address 10.200.52.2 255.255.255.252\ninterface GigabitEthernet0/1\n  ip address 10.240.52.1 255.255.255.0\nrouter ospf 1\n  router-id 10.250.0.52\n  network 10.200.52.0 0.0.0.3 area 0\n  network 10.250.0.52 0.0.0.0 area 0\nrouter bgp 65252\n  bgp router-id 10.250.0.52\n  neighbor 10.200.52.1 remote-as 65001\n  network 10.240.52.0 mask 255.255.255.0\n"
+    },
+    {
+      "name": "stub-53",
+      "platform": "CISCO_IOS",
+      "config": "hostname stub-53\ninterface Loopback0\n  ip address 10.250.0.53 255.255.255.255\ninterface GigabitEthernet0/0\n  ip address 10.200.53.2 255.255.255.252\ninterface GigabitEthernet0/1\n  ip address 10.240.53.1 255.255.255.0\nrouter ospf 1\n  router-id 10.250.0.53\n  network 10.200.53.0 0.0.0.3 area 0\n  network 10.250.0.53 0.0.0.0 area 0\nrouter bgp 65253\n  bgp router-id 10.250.0.53\n  neighbor 10.200.53.1 remote-as 65001\n  network 10.240.53.0 mask 255.255.255.0\n"
+    },
+    {
+      "name": "stub-54",
+      "platform": "CISCO_IOS",
+      "config": "hostname stub-54\ninterface Loopback0\n  ip address 10.250.0.54 255.255.255.255\ninterface GigabitEthernet0/0\n  ip address 10.200.54.2 255.255.255.252\ninterface GigabitEthernet0/1\n  ip address 10.240.54.1 255.255.255.0\nrouter ospf 1\n  router-id 10.250.0.54\n  network 10.200.54.0 0.0.0.3 area 0\n  network 10.250.0.54 0.0.0.0 area 0\nrouter bgp 65254\n  bgp router-id 10.250.0.54\n  neighbor 10.200.54.1 remote-as 65001\n  network 10.240.54.0 mask 255.255.255.0\n"
+    },
+    {
+      "name": "stub-55",
+      "platform": "CISCO_IOS",
+      "config": "hostname stub-55\ninterface Loopback0\n  ip address 10.250.0.55 255.255.255.255\ninterface GigabitEthernet0/0\n  ip address 10.200.55.2 255.255.255.252\ninterface GigabitEthernet0/1\n  ip address 10.240.55.1 255.255.255.0\nrouter ospf 1\n  router-id 10.250.0.55\n  network 10.200.55.0 0.0.0.3 area 0\n  network 10.250.0.55 0.0.0.0 area 0\nrouter bgp 65255\n  bgp router-id 10.250.0.55\n  neighbor 10.200.55.1 remote-as 65001\n  network 10.240.55.0 mask 255.255.255.0\n"
+    },
+    {
+      "name": "stub-56",
+      "platform": "CISCO_IOS",
+      "config": "hostname stub-56\ninterface Loopback0\n  ip address 10.250.0.56 255.255.255.255\ninterface GigabitEthernet0/0\n  ip address 10.200.56.2 255.255.255.252\ninterface GigabitEthernet0/1\n  ip address 10.240.56.1 255.255.255.0\nrouter ospf 1\n  router-id 10.250.0.56\n  network 10.200.56.0 0.0.0.3 area 0\n  network 10.250.0.56 0.0.0.0 area 0\nrouter bgp 65256\n  bgp router-id 10.250.0.56\n  neighbor 10.200.56.1 remote-as 65001\n  network 10.240.56.0 mask 255.255.255.0\n"
+    }
+  ],
+  "external_bgp_announcements": [
+    {
+      "dst_node": "sp-edge-1",
+      "dst_vrf": "default",
+      "network": "203.0.113.0/24",
+      "next_hop_ip": "192.0.2.2",
+      "src_ip": "192.0.2.2",
+      "is_ebgp": true,
+      "as_path": [
+        65500,
+        64512
+      ],
+      "local_preference": 0,
+      "med": 10,
+      "communities": [
+        "65500:100"
+      ]
+    },
+    {
+      "dst_node": "sp-edge-1",
+      "dst_vrf": "default",
+      "network": "198.51.100.0/24",
+      "next_hop_ip": "192.0.2.2",
+      "src_ip": "192.0.2.2",
+      "is_ebgp": true,
+      "as_path": [
+        65500
+      ],
+      "local_preference": 100,
+      "med": 15,
+      "communities": []
+    },
+    {
+      "dst_node": "sp-edge-1",
+      "dst_vrf": "default",
+      "network": "203.0.113.0/25",
+      "next_hop_ip": "192.0.2.2",
+      "src_ip": "192.0.2.2",
+      "is_ebgp": true,
+      "as_path": [
+        65599
+      ],
+      "local_preference": 100,
+      "med": 15,
+      "communities": []
+    },
+    {
+      "dst_node": "sp-edge-1",
+      "dst_vrf": "default",
+      "network": "203.0.113.128/25",
+      "next_hop_ip": "192.0.2.6",
+      "src_ip": "192.0.2.6",
+      "is_ebgp": true,
+      "as_path": [
+        65501
+      ],
+      "local_preference": 100,
+      "med": 10,
+      "communities": []
+    },
+    {
+      "dst_node": "sp-edge-1",
+      "dst_vrf": "default",
+      "network": "10.222.0.0/24",
+      "next_hop_ip": "192.0.2.1",
+      "src_ip": "192.0.2.2",
+      "is_ebgp": true,
+      "as_path": [
+        65500
+      ],
+      "local_preference": 100,
+      "med": 10,
+      "communities": []
+    },
+    {
+      "dst_node": "sp-edge-1",
+      "dst_vrf": "default",
+      "network": "10.223.0.0/24",
+      "next_hop_ip": "192.0.2.2",
+      "src_ip": "192.0.2.2",
+      "is_ebgp": true,
+      "as_path": [
+        65500,
+        65501,
+        65502,
+        65503,
+        65504,
+        65505
+      ],
+      "local_preference": 100,
+      "med": 10,
+      "communities": []
+    },
+    {
+      "dst_node": "sp-edge-1",
+      "dst_vrf": "default",
+      "network": "10.224.0.0/24",
+      "next_hop_ip": "192.0.2.10",
+      "src_ip": "192.0.2.10",
+      "is_ebgp": true,
+      "as_path": [
+        65502
+      ],
+      "local_preference": 100,
+      "med": 10,
+      "communities": []
+    },
+    {
+      "dst_node": "junos-pe",
+      "dst_vrf": "default",
+      "network": "10.60.3.0/24",
+      "next_hop_ip": "192.0.2.18",
+      "src_ip": "192.0.2.18",
+      "is_ebgp": true,
+      "as_path": [
+        65510
+      ],
+      "local_preference": 100,
+      "med": 10,
+      "communities": []
+    },
+    {
+      "dst_node": "junos-pe",
+      "dst_vrf": "default",
+      "network": "172.31.99.0/24",
+      "next_hop_ip": "192.0.2.18",
+      "src_ip": "192.0.2.18",
+      "is_ebgp": true,
+      "as_path": [
+        65510
+      ],
+      "local_preference": 100,
+      "med": 10,
+      "communities": []
+    }
+  ],
+  "checks": [
+    {
+      "question": "routes",
+      "params": {
+        "nodes": [
+          "stub-01",
+          "stub-02",
+          "stub-03",
+          "stub-04"
+        ]
+      },
+      "expect": {
+        "min_rows": 250
+      }
+    },
+    {
+      "question": "bgp_rib",
+      "params": {
+        "nodes": [
+          "stub-01",
+          "stub-02",
+          "hub-1",
+          "sp-edge-1",
+          "sp-edge-2",
+          "junos-pe"
+        ]
+      },
+      "expect": {
+        "min_rows": 150
+      }
+    },
+    {
+      "question": "lpm_routes",
+      "params": {
+        "nodes": [
+          "stub-02",
+          "nxos-vrf"
+        ],
+        "ip": "198.18.1.1"
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "question": "routes",
+      "params": {
+        "nodes": [
+          "nxos-vrf"
+        ],
+        "vrfs": [
+          "BLUE"
+        ]
+      },
+      "expect": {
+        "min_rows": 5
+      }
+    },
+    {
+      "question": "bgp_peer_configuration",
+      "params": {
+        "nodes": [
+          "hub-1",
+          "junos-pe",
+          "nxos-vrf",
+          "sp-edge-1"
+        ]
+      },
+      "expect": {
+        "min_rows": 10
+      }
+    },
+    {
+      "question": "bgp_session_status",
+      "params": {},
+      "expect": {
+        "min_rows": 60
+      }
+    },
+    {
+      "question": "ospf_edges",
+      "params": {},
+      "expect": {
+        "min_rows": 50
+      }
+    },
+    {
+      "question": "multipath_consistency",
+      "params": {},
+      "expect": {
+        "min_rows": 0
+      }
+    },
+    {
+      "question": "traceroute",
+      "params": {
+        "start_node": "stub-02",
+        "src_ip": "10.240.2.1",
+        "dst_ip": "10.240.5.1",
+        "protocol": "icmp"
+      },
+      "expect": {
+        "disposition": "accepted"
+      }
+    },
+    {
+      "question": "traceroute",
+      "params": {
+        "start_node": "nxos-vrf",
+        "start_vrf": "BLUE",
+        "src_ip": "10.10.5.1",
+        "dst_ip": "10.91.0.5",
+        "protocol": "icmp"
+      },
+      "expect": {
+        "disposition": "delivered_to_subnet"
+      }
+    },
+    {
+      "question": "compare_peer_group_policies",
+      "params": {
+        "nodes": [
+          "sp-edge-1"
+        ],
+        "peer_group_a": "PG_RM_A",
+        "peer_group_b": "PG_PERMIT_ALL",
+        "direction": "in"
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "question": "search_route_policies",
+      "params": {
+        "nodes": [
+          "sp-edge-1"
+        ],
+        "policies": [
+          "RM_CALL_CONT"
+        ],
+        "action": "permit",
+        "output_constraints": {
+          "tag": {
+            "start": 303,
+            "end": 303
+          }
+        }
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "question": "search_route_policies",
+      "params": {
+        "nodes": [
+          "sp-edge-1"
+        ],
+        "policies": [
+          "RM_CALL_MISSING"
+        ],
+        "action": "deny"
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "question": "search_route_policies",
+      "params": {
+        "nodes": [
+          "sp-edge-1"
+        ],
+        "policies": [
+          "RM_CONT_END"
+        ],
+        "action": "permit",
+        "violated_output_constraints": {
+          "local_preference": {
+            "start": 100,
+            "end": 100
+          }
+        }
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "question": "search_route_policies",
+      "params": {
+        "nodes": [
+          "sp-edge-1"
+        ],
+        "policies": [
+          "RM_ACL_MATCH"
+        ],
+        "action": "permit",
+        "violated_output_constraints": {
+          "med": {
+            "start": 0,
+            "end": 50
+          }
+        }
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "question": "search_route_policies",
+      "params": {
+        "nodes": [
+          "sp-edge-1"
+        ],
+        "policies": [
+          "RM_CYCLE_A"
+        ],
+        "action": "deny"
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "question": "search_route_policies",
+      "params": {
+        "nodes": [
+          "sp-edge-1"
+        ],
+        "policies": [
+          "RM_ACL_MATCH"
+        ],
+        "action": "permit",
+        "input_constraints": {
+          "as_path_regex": "^$"
+        }
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "question": "search_route_policies",
+      "params": {
+        "nodes": [
+          "xr-pe"
+        ],
+        "policies": [
+          "RP_V6_MATCH"
+        ],
+        "action": "permit",
+        "input_constraints": {
+          "prefixes": [
+            {
+              "prefix": "2001:db8::/32",
+              "min_len": 48,
+              "max_len": 64
+            }
+          ]
+        },
+        "output_constraints": {
+          "prefixes": [
+            {
+              "prefix": "2001:db8:10::/48",
+              "min_len": 48,
+              "max_len": 64
+            }
+          ],
+          "local_preference": {
+            "start": 250,
+            "end": 250
+          }
+        }
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "question": "search_route_policies",
+      "params": {
+        "nodes": [
+          "sp-edge-1"
+        ],
+        "policies": [
+          "RM_AS_REGEX"
+        ],
+        "action": "permit",
+        "input_constraints": {
+          "as_path_regex": "^65500_.*65600$"
+        }
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "question": "compare_route_policies",
+      "params": {
+        "nodes": [
+          "sp-edge-1"
+        ],
+        "policy_a": "RM_DIFF_A",
+        "policy_b": "RM_DIFF_B"
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "question": "search_route_policies",
+      "params": {
+        "nodes": [
+          "xr-pe"
+        ],
+        "policies": [
+          "RP_NOT_PFX"
+        ],
+        "action": "permit",
+        "input_constraints": {
+          "prefixes": [
+            {
+              "prefix": "10.80.0.0/16",
+              "min_len": 24,
+              "max_len": 24
+            }
+          ]
+        }
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "question": "search_route_policies",
+      "params": {
+        "nodes": [
+          "xr-pe"
+        ],
+        "policies": [
+          "RP_AS_LEN"
+        ],
+        "action": "permit",
+        "input_constraints": {
+          "as_path_length": {
+            "start": 2,
+            "end": 4
+          },
+          "origins": [
+            "egp"
+          ]
+        },
+        "output_constraints": {
+          "as_path_length": {
+            "start": 4,
+            "end": 6
+          },
+          "med": {
+            "start": 33,
+            "end": 33
+          },
+          "tag": {
+            "start": 77,
+            "end": 77
+          },
+          "origins": [
+            "igp"
+          ]
+        }
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "question": "search_route_policies",
+      "params": {
+        "nodes": [
+          "xr-pe"
+        ],
+        "policies": [
+          "RP_AS_PASSES"
+        ],
+        "action": "permit"
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    }
+  ],
+  "perturbations": [
+    {
+      "id": "p1_flip_vrf_leak_rt_import",
+      "condition": "Remove route-target import 65010:20 on nxos-vrf BLUE so VRF leak NextVrf disappears",
+      "replace_cli": {
+        "device": "nxos-vrf",
+        "target": "  route-target import 65010:20",
+        "replacement": "  route-target import 65010:999"
+      },
+      "checks": [
+        {
+          "question": "traceroute",
+          "params": {
+            "start_node": "nxos-vrf",
+            "start_vrf": "BLUE",
+            "src_ip": "10.10.5.1",
+            "dst_ip": "10.91.0.5",
+            "protocol": "icmp"
+          },
+          "expect": {
+            "disposition": "no_route"
+          }
+        }
+      ]
+    },
+    {
+      "id": "p2_flip_hub_bgp_prefix_for_merged_iter_eq",
+      "condition": "Swap one hub-1 BGP network so stub-01..56 shared_remote/BGP Arc pointers change and trigger MergedRibIter/MergedBgpIter PartialEq",
+      "replace_cli": {
+        "device": "hub-1",
+        "target": "  network 198.18.70.0 mask 255.255.255.0",
+        "replacement": "  network 198.18.71.0 mask 255.255.255.0"
+      },
+      "checks": [
+        {
+          "question": "lpm_routes",
+          "params": {
+            "nodes": [
+              "stub-02"
+            ],
+            "ip": "198.18.71.1"
+          },
+          "expect": {
+            "min_rows": 1
+          }
+        }
+      ]
+    }
+  ]
+}

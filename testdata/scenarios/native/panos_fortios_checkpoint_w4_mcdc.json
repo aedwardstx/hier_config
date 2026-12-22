@@ -1,0 +1,290 @@
+{
+  "schema_version": 1,
+  "name": "panos_fortios_checkpoint_w4_mcdc",
+  "description": "Wave 4 multi-vendor firewall and routing coverage scenario exercising PAN-OS 11+ ARE logical-router (flat set + curly-brace with UUIDs, BGP/OSPF/redistribution, NAT, IPsec, virtual-wire, aggregate-ethernet LAG, hybrid shared/vsys address-groups, pre/local/post rulebases), FortiOS 7.4+ multi-VDOM (prefix-list/prefix-list6, route-map, BGP neighbor-groups, IPsec phase1/2, SD-WAN, PBR router policy, central-SNAT, custom services), Check Point GAiA Clish (BGP/OSPF/redistribution/routemap/inbound-route-filter), and Panorama multi-vsys + application-groups + FortiManager ADOM flattening.",
+  "provenance": {
+    "source": "native",
+    "license": "Apache-2.0"
+  },
+  "require_identical_neutral_emit": false,
+  "devices": [
+    {
+      "name": "pan-are-set",
+      "platform": "PALO_ALTO",
+      "config": "set deviceconfig system hostname pan-are-set\nset network interface ethernet ethernet1/1 layer3 ip 10.10.1.1/24\nset network interface ethernet ethernet1/1 layer3 mtu 1500\nset network interface ethernet ethernet1/1 comment \"Trust LAN\"\nset network interface ethernet ethernet1/1 link-state up\nset network interface ethernet ethernet1/2 layer3 ip 10.100.1.1/30\nset network interface ethernet ethernet1/2 comment \"Untrust WAN\"\nset network interface ethernet ethernet1/3 aggregate-group ae1\nset network interface aggregate-ethernet ae1 layer3 ip 10.10.2.1/24\nset network interface aggregate-ethernet ae1 layer3 units ae1.100 ip 10.10.100.1/24\nset network interface ethernet ethernet1/4 virtual-wire\nset network interface ethernet ethernet1/5 virtual-wire\nset network interface ethernet ethernet1/6 layer3 ip 10.10.6.1/24\nset network interface ethernet ethernet1/6 link-state down\nset network interface tunnel units tunnel.1 ip 169.254.10.1/30\nset network interface loopback units loopback.1 ip 10.255.1.1/32\nset network virtual-wire vw-inline interface1 ethernet1/4 interface2 ethernet1/5 tag-allowed [ 10 20-25 ]\nset network ike crypto-profiles ike-crypto-profiles ike-prof-1 hash sha256\nset network ike gateway gw-branch1 local-address interface ethernet1/2 local-address ip 10.100.1.1/30 peer-address ip 10.100.1.2 pre-shared-key key SuperSecretPSK1 ike-crypto-profile ike-prof-1\nset network ike gateway gw-branch2 local-address interface ethernet1/2 peer-address ip 10.100.1.6 pre-shared-key key SuperSecretPSK2 ike-crypto-profile ike-prof-1\nset network tunnel ipsec tun-branch1 tunnel-interface tunnel.1 ike-gateway name gw-branch1 ipsec-crypto-profile ipsec-prof-1\nset network tunnel ipsec tun-branch2 tunnel-interface tunnel.2 ike-gateway gw-branch2\nset vsys vsys1 zone trust network layer3 [ ethernet1/1 ae1 ]\nset vsys vsys1 zone untrust network layer3 [ ethernet1/2 tunnel.1 ]\nset vsys vsys1 zone dmz network layer3 [ ae1.100 ]\nset network logical-router lr-core vrf corp-vrf interface [ ethernet1/1 ethernet1/2 tunnel.1 ]\nset network virtual-router vr-dmz interface [ ae1.100 ]\nset network logical-router lr-core vrf corp-vrf routing-table ip static-route r-ftg destination 10.20.0.0/16 nexthop ip-address 10.100.1.2 interface ethernet1/2 admin-dist 10\nset network logical-router lr-core vrf corp-vrf routing-table ip static-route r-cp destination 10.30.0.0/16 nexthop ip-address 10.100.1.2 metric 20\nset network logical-router lr-core vrf corp-vrf routing-table ip static-route r-tun destination 10.40.0.0/24 interface tunnel.1\nset network logical-router lr-core vrf corp-vrf routing-table ip static-route r-null destination 192.0.2.0/24 nexthop discard\nset network logical-router lr-core vrf corp-vrf protocol redist-profile ipv4 rp-static-conn action redist filter type [ static connect ospf rip ] destination [ 10.10.1.0/24 10.10.2.0/24 ]\nset network logical-router lr-core vrf corp-vrf protocol redist-profile ipv4 rp-noredist action no-redist filter type [ static ]\nset network virtual-router vr-dmz protocol redistribution-profile ipv4 rp-dmz action redist filter type [ connect ]\nset network virtual-router vr-dmz protocol redistribution-profile rp-dmz-short action redist filter type [ static ]\nset network logical-router lr-core vrf corp-vrf ospf enable yes\nset network logical-router lr-core vrf corp-vrf ospf router-id 10.255.1.1\nset network logical-router lr-core vrf corp-vrf ospf area 0.0.0.0 interface ethernet1/1 passive yes metric 10\nset network logical-router lr-core vrf corp-vrf ospf area 0.0.0.0 range 10.10.1.0/24\nset network logical-router lr-core vrf corp-vrf ospf area 0.0.0.1 type stub\nset network logical-router lr-core vrf corp-vrf ospf area 0.0.0.2 type nssa\nset network logical-router lr-core vrf corp-vrf ospf export-rules static-connect\nset network virtual-router vr-disabled protocol ospf enable no\nset network virtual-router vr-disabled protocol ospf router-id 10.255.1.99\nset network logical-router lr-core vrf corp-vrf bgp enable yes\nset network logical-router lr-core vrf corp-vrf bgp local-as 65100\nset network logical-router lr-core vrf corp-vrf bgp router-id 10.255.1.1\nset network logical-router lr-core vrf corp-vrf bgp routing-options deterministic-med-comparison yes always-compare-med yes default-local-preference 150\nset network logical-router lr-core vrf corp-vrf bgp peer-group pg-wan peer peer-ftg peer-address ip 10.100.1.2\nset network logical-router lr-core vrf corp-vrf bgp peer-group pg-wan peer peer-ftg peer-as 65200\nset network logical-router lr-core vrf corp-vrf bgp redist-rules rp-static-conn enable yes\nset network logical-router lr-core vrf corp-vrf bgp redist-rules rp-disabled enable no\nset network logical-router lr-core vrf corp-vrf bgp redist-rules rp-noredist enable yes\nset network logical-router lr-core vrf corp-vrf bgp redist-rules 10.10.100.0/24 enable yes\nset network logical-router lr-core vrf corp-vrf bgp redist-rules static enable yes\nset network logical-router lr-core vrf corp-vrf bgp redistribution-profile ipv4 unicast static are-stat connected are-conn ospf are-ospf rip are-rip\nset network logical-router lr-core vrf corp-vrf bgp policy import rules imp-allow enable yes used-by [ pg-wan ] match address-prefix 10.20.0.0/16 exact no action allow local-preference 200 med 50 nexthop 10.100.1.2 prepend [ 65100 ] append [ 65100:100 ]\nset network logical-router lr-core vrf corp-vrf bgp policy import rules imp-deny enable yes match address-prefix 192.0.2.0/24 exact yes action deny\nset network logical-router lr-core vrf corp-vrf bgp policy import rules imp-disabled enable no action deny\nset network logical-router lr-core vrf corp-vrf bgp policy export rules exp-allow enable yes used-by [ pg-wan ] match address-prefix 10.10.0.0/16 exact no action allow overwrite [ 65100:200 ]\nset network logical-router lr-edge interface [ ethernet1/6 ]\nset network logical-router lr-edge bgp enable yes\nset network logical-router lr-edge bgp local-as 65101\nset network logical-router lr-edge bgp router-id 10.255.1.2\nset network virtual-router vr-disabled protocol bgp enable no\nset network virtual-router vr-disabled protocol bgp local-as 65199\nset shared address shared-dc ip-netmask 10.50.0.0/24\nset shared address-group grp-shared static [ shared-dc 10.50.1.0/24 ]\nset vsys vsys1 address local-lan ip-netmask 10.10.1.0/24\nset vsys vsys1 address-group grp-hybrid static [ local-lan grp-shared 10.10.2.0/24 ]\nset vsys vsys1 application-group app-web-suite members [ ssl web-browsing ]\nset vsys vsys1 pre-rulebase security rules pre-allow-web from [ trust ] to [ untrust ] source [ grp-hybrid ] destination [ grp-shared ] application [ app-web-suite ] service [ service-https ] action allow\nset vsys vsys1 rulebase security rules local-allow-lan from [ trust ] to [ untrust ] source [ local-lan ] destination [ 10.20.1.0/24 ] application [ any ] service [ any ] action allow\nset vsys vsys1 post-rulebase security rules post-deny-all from [ any ] to [ any ] source [ any ] destination [ any ] service [ any ] action deny\nset vsys vsys1 rulebase nat rules nat-pat from [ trust ] to [ untrust ] to-interface ethernet1/2 source [ local-lan ] destination [ any ] source-translation dynamic-ip-and-port interface ethernet1/2\nset vsys vsys1 rulebase nat rules nat-dynpool from [ trust ] to [ untrust ] source [ 10.10.2.0/24 ] destination [ any ] source-translation dynamic-ip translated-address [ 198.51.100.10 ]\nset vsys vsys1 rulebase nat rules nat-static-ref from [ dmz ] to [ untrust ] source [ 10.10.100.0/24 ] destination [ any ] source-translation static-ip translated-address shared-dc\nset vsys vsys1 rulebase nat rules nat-src-ip from [ trust ] to [ dmz ] source [ local-lan ] destination [ any ] source-translation ip 198.51.100.20\nset vsys vsys1 rulebase nat rules nat-src-pos from [ trust ] to [ dmz ] source [ local-lan ] destination [ any ] source-translation 198.51.100.21\nset vsys vsys1 rulebase nat rules nat-dnat-port from [ untrust ] to [ dmz ] source [ any ] destination [ 198.51.100.30/32 ] destination-translation translated-address 10.10.100.10 translated-port 8443\nset vsys vsys1 rulebase nat rules nat-dnat-ref from [ untrust ] to [ trust ] source [ any ] destination [ 198.51.100.31/32 ] destination-translation translated-address local-lan\nset vsys vsys1 rulebase nat rules nat-dnat-pos from [ untrust ] to [ dmz ] source [ any ] destination [ 198.51.100.32/32 ] destination-translation 10.10.100.12\nset vsys vsys1 rulebase nat rules nat-disabled from [ trust ] to [ untrust ] source [ any ] destination [ any ] disabled yes source-translation dynamic-ip-and-port interface ethernet1/2\n"
+    },
+    {
+      "name": "pan-brace-are",
+      "platform": "PALO_ALTO",
+      "config": "# PAN-OS curly-brace configuration with UUIDs\n! comment line\nconfig {\n  devices {\n    localhost.localdomain {\n      deviceconfig {\n        system {\n          hostname pan-brace-are;\n          empty-blk { }\n        }\n      }\n      network {\n        interface {\n          ethernet {\n            ethernet1/1 {\n              layer3 {\n                ip 10.11.1.1/24;\n              }\n            }\n          }\n        }\n        logical-router {\n          lr-brace {\n            vrf {\n              vrf-a {\n                interface [ ethernet1/1 ];\n                routing-table {\n                  ip {\n                    static-route {\n                      r-default {\n                        destination 0.0.0.0/0;\n                        nexthop {\n                          ip-address 10.11.1.254;\n                        }\n                      }\n                    }\n                  }\n                }\n              }\n            }\n          }\n        }\n      }\n      vsys {\n        vsys1 {\n          zone {\n            trust {\n              network {\n                layer3 [ ethernet1/1 ];\n              }\n            }\n          }\n          pre-rulebase {\n            security {\n              rules {\n                \"allow web traffic\" uuid 11111111-2222-3333-4444-555555555555 {\n                  from [ trust ];\n                  to [ trust ];\n                  source [ 10.11.1.0/24 ];\n                  destination [ 10.11.1.0/24 ];\n                  service [ service-https ];\n                  action allow;\n                };\n              }\n            }\n          }\n        }\n      }\n    }\n  }\n}\n"
+    },
+    {
+      "name": "ftg-w4-vdom",
+      "platform": "FORTINET_FORTIOS",
+      "config": "#config-version=FGT60F-7.4.3-FW-build2573:opmode=0:vdom=1\nconfig global\n    config system global\n        set hostname \"ftg-w4-vdom\"\n    end\n    config system interface\n        edit \"port1\"\n            set vdom \"root\"\n            set ip 10.20.1.1 255.255.255.0\n            set status up\n            set secondary-IP enable\n            config secondaryip\n                edit 1\n                    set ip 10.20.2.1 255.255.255.0\n                next\n            end\n            config ipv6\n                set ip6-address 2001:db8:20:1::1/64\n                config ip6-extra-addr\n                    edit 1\n                        set prefix 2001:db8:20:2::1/64\n                    next\n                end\n            end\n        next\n        edit \"port2\"\n            set vdom \"root\"\n            set ip 10.100.1.2 255.255.255.252\n            set status up\n        next\n        edit \"port3\"\n            set vdom \"root\"\n            set ip 10.100.2.1 255.255.255.252\n            set status up\n        next\n    end\nend\nconfig vdom\n    edit root\n        config system sdwan\n            config zone\n                edit \"wan-zone\"\n                next\n            end\n            config members\n                edit 1\n                    set interface \"port2\"\n                    set zone \"wan-zone\"\n                next\n                edit 2\n                    set interface \"port3\"\n                next\n            end\n        end\n        config router prefix-list\n            edit \"PL-V4-IN\"\n                config rule\n                    edit 10\n                        set action permit\n                        set prefix 10.10.0.0 255.255.0.0\n                        set ge 16\n                        set le 24\n                    next\n                    edit 20\n                        set action deny\n                        set prefix 192.0.2.0 255.255.255.0\n                    next\n                    edit 30\n                        set action permit\n                        set prefix any\n                    next\n                end\n            next\n        end\n        config router prefix-list6\n            edit \"PL-V6-IN\"\n                config rule\n                    edit 10\n                        set action permit\n                        set prefix6 2001:db8:1::/48\n                        set ge 48\n                        set le 64\n                    next\n                    edit 20\n                        set action deny\n                        set prefix6 any\n                    next\n                end\n            next\n        end\n        config router route-map\n            edit \"RM-BGP-IN\"\n                config rule\n                    edit 10\n                        set action permit\n                        set match-ip-address \"PL-V4-IN\"\n                        set match-community \"COMM-1\"\n                        set match-as-path \"ASP-1\"\n                        set match-interface \"port2\"\n                        set set-local-preference 200\n                        set set-metric 50\n                        set set-ip-nexthop 10.100.1.1\n                        set set-aspath \"65200 65200\"\n                        set set-community \"65200:100\"\n                        set set-community-additive enable\n                        set set-origin igp\n                        set set-tag 100\n                    next\n                    edit 20\n                        set action permit\n                        set match-ip6-address \"PL-V6-IN\"\n                        set set-community \"65200:200\"\n                        set set-community-additive disable\n                        set set-origin egp\n                    next\n                    edit 30\n                        set action deny\n                        set set-origin incomplete\n                    next\n                end\n            next\n        end\n        config router bgp\n            set as 65200\n            set router-id 10.255.2.1\n            config neighbor-group\n                edit \"PG-WAN\"\n                    set remote-as 65100\n                    set next-hop-self enable\n                    set route-map-in \"RM-BGP-IN\"\n                    set route-map-out \"RM-BGP-IN\"\n                next\n                edit \"PG-LAN\"\n                    set remote-as 65300\n                    set next-hop-self disable\n                next\n            end\n            config neighbor\n                edit \"10.100.1.1\"\n                    set remote-as 65100\n                    set neighbor-group \"PG-WAN\"\n                    set prefix-list-in \"PL-V4-IN\"\n                    set prefix-list-out \"PL-V4-IN\"\n                    set route-map-in \"RM-BGP-IN\"\n                    set route-map-out \"RM-BGP-IN\"\n                    set ebgp-enforce-multihop enable\n                    set ebgp-multihop-ttl 3\n                    set next-hop-self disable\n                    set send-community both\n                next\n                edit \"10.100.2.2\"\n                    set remote-as 65300\n                    set neighbor-group \"PG-LAN\"\n                next\n            end\n        end\n        config router policy\n            edit 1\n                set input-device \"port1\"\n                set gateway 10.100.1.1\n            next\n            edit 2\n                set input-device \"port1\"\n                set action stop-policy-routing\n            next\n        end\n        config firewall ippool\n            edit \"POOL-CSNAT\"\n                set startip 198.51.100.50\n                set endip 198.51.100.50\n            next\n        end\n        config firewall central-snat-map\n            edit 1\n                set dstintf \"port2\"\n                set nat-ippool \"POOL-CSNAT\"\n            next\n            edit 2\n                set dstintf \"port3\"\n                set nat disable\n            next\n        end\n        config firewall service custom\n            edit \"SVC-APP-MULTI\"\n                set tcp-portrange 8443 8000-8080:1024-65535\n                set udp-portrange 53 5000-5010\n            next\n            edit \"SVC-ICMP-CUSTOM\"\n                set protocol ICMP\n            next\n        end\n        config vpn ipsec phase1-interface\n            edit \"vpn-to-pan\"\n                set interface \"port2\"\n                set remote-gw 10.100.1.1\n                set local-gw 10.100.1.2\n                set proposal aes256-sha256\n                set psksecret SuperSecretPSK1\n            next\n            edit \"vpn-default-prop\"\n                set interface \"port2\"\n                set remote-gw 10.100.1.5\n            next\n        end\n        config vpn ipsec phase2-interface\n            edit \"vpn-to-pan-p2\"\n                set phase1name \"vpn-to-pan\"\n                set proposal aes256-sha256\n                set dst-subnet 10.10.1.0 255.255.255.0\n            next\n            edit \"vpn-default-p2\"\n                set phase1name \"vpn-default-prop\"\n                set proposal aes128-sha1\n            next\n        end\n        config firewall address\n            edit \"LAN-FTG\"\n                set subnet 10.20.1.0 255.255.255.0\n            next\n        end\n        config firewall policy\n            edit 1\n                set name \"allow-lan-to-wan\"\n                set srcintf \"port1\"\n                set dstintf \"port2\"\n                set srcaddr \"LAN-FTG\"\n                set dstaddr \"all\"\n                set action accept\n                set service \"SVC-APP-MULTI\"\n            next\n        end\n    next\nend\n"
+    },
+    {
+      "name": "cp-gaia-gw1",
+      "platform": "CHECKPOINT",
+      "config": "set hostname cp-gaia-gw1\nset as 65300\nset router-id 10.255.3.1\nset interface eth0 ipv4-address 10.30.1.1 mask-length 24\nset interface eth0 state on\nset interface eth0 mtu 1500\nset interface eth0 comments \"Trusted LAN\"\nset interface eth1 ipv4-address 10.100.2.2 mask-length 30\nset interface eth1 state on\nset interface eth1 comments Uplink\nset interface eth2 ipv4-address 10.30.2.1 mask-length 24\nset interface eth2 state off\nset static-route 10.20.0.0/16 nexthop gateway address 10.100.2.1 priority 10\nset static-route 10.10.0.0/16 nexthop gateway address 10.100.2.1 rank 20\nset static-route 2001:db8:30::/48 nexthop gateway address 2001:db8:100::1\nset static-route 198.51.100.0/24 nexthop blackhole\nset routemap RM-CP-IN id 10 on\nset routemap RM-CP-IN id 10 allow\nset routemap RM-CP-IN id 10 match network 10.10.0.0/16 all on\nset routemap RM-CP-IN id 10 match community \"65100:100\" on\nset routemap RM-CP-IN id 10 match aspath-regex \"^65100_\" on\nset routemap RM-CP-IN id 10 action localpref 180\nset routemap RM-CP-IN id 10 action metric 20\nset routemap RM-CP-IN id 10 action nexthop ip 10.100.2.1\nset routemap RM-CP-IN id 10 action community \"65300:100\"\nset routemap RM-CP-IN id 20 restrict\nset routemap RM-CP-IN id 20 match network 192.0.2.0/24 between 24 and 32 on\nset routemap RM-CP-IN id 30 allow\nset routemap RM-CP-IN id 30 match network 2001:db8::/32 refines on\nset routemap RM-CP-IN id 40 allow\nset routemap RM-CP-IN id 40 match network 10.40.0.0/24 exact on\nset inbound-route-filter bgp-policy 65200 prefix 10.20.0.0/16 all accept on\nset inbound-route-filter bgp-policy 65200 prefix 192.0.2.0/24 between 24 and 32 restrict on\nset inbound-route-filter bgp-policy 65200 accept-all-ipv4\nset inbound-route-filter bgp-policy 65201 restrict-all-ipv4\nset inbound-route-filter bgp-policy 65202 routemap RM-CP-IN preference 10 on\nset bgp external remote-as 65200 on\nset bgp external remote-as 65200 import-routemap RM-CP-IN\nset bgp external remote-as 65200 export-routemap RM-CP-IN\nset bgp external remote-as 65200 peer 10.100.2.1 on\nset bgp external remote-as 65200 peer 10.100.2.1 description \"Peer FTG\"\nset bgp external remote-as 65200 peer 10.100.2.1 local-address 10.100.2.2\nset bgp external remote-as 65200 peer 10.100.2.1 multihop on\nset bgp external remote-as 65200 peer 10.100.2.1 ttl 4\nset bgp external remote-as 65200 peer 10.100.2.1 next-hop-self on\nset bgp external remote-as 65200 peer 10.100.2.1 route-reflector-client on\nset bgp external remote-as 65200 peer 10.100.2.1 import-routemap \"RM-CP-IN\"\nset bgp external remote-as 65200 peer 10.100.2.1 export-routemap \"RM-CP-IN\"\nset bgp external remote-as 65202 peer 10.100.2.5 on\nset bgp external remote-as 65200 peer 10.100.2.9 off\nset bgp internal peer 10.30.1.2 on\nset ospf router-id 10.255.3.1\nset ospf area 0.0.0.0 interface eth0 on\nset ospf area 0.0.0.0 interface eth0 cost 15\nset ospf area 0.0.0.0 interface eth0 passive on\nset ospf area 0.0.0.1 stub on\nset ospf area 0.0.0.2 nssa on\nset ospf area 0.0.0.0 interface eth2 on\nset ospf area 0.0.0.0 interface eth2 off\nset ospf instance 2 router-id 10.255.3.2\nset ospf instance 2 area 0.0.0.0 interface eth1 on\nset route-redistribution to bgp-as 65300 from interface all-ipv4-routes routemap RM-CP-IN on\nset route-redistribution to bgp-as 65300 from static-route all-ipv4-routes routemap RM-CP-IN on\nset route-redistribution to bgp-as 65300 from ospf2 all-ipv4-routes routemap RM-CP-IN on\nset route-redistribution to bgp-as 65300 from rip all-ipv4-routes routemap RM-CP-IN on\nset route-redistribution to bgp-as 65300 from interface all-ipv4-routes off\nset route-redistribution to ospf2 from interface all-ipv4-routes on\nset route-redistribution to ospf2 instance 2 from static-route all-ipv4-routes on\n"
+    }
+  ],
+  "firewall_manager": {
+    "panorama_json": {
+      "ha_role": "active",
+      "ha_peer": "panorama-standby",
+      "device_groups": {
+        "Shared": {
+          "zones": ["trust", "untrust"],
+          "addresses": [
+            {
+              "name": "shared-srv",
+              "ip_netmask": "10.60.0.10/32"
+            }
+          ],
+          "application_groups": {
+            "app-base": ["ssl", "web-browsing"],
+            "app-mgmt": {
+              "members": ["ssh", "snmp"]
+            }
+          },
+          "pre_rules": [
+            {
+              "name": "shared-pre-allow-web",
+              "src_zones": ["trust"],
+              "dst_zones": ["untrust"],
+              "src_addresses": ["any"],
+              "dst_addresses": ["shared-srv"],
+              "applications": ["app-base"],
+              "services": ["service-https"],
+              "action": "allow"
+            }
+          ],
+          "post_rules": [
+            {
+              "name": "shared-post-deny",
+              "src_zones": ["any"],
+              "dst_zones": ["any"],
+              "src_addresses": ["any"],
+              "dst_addresses": ["any"],
+              "services": ["any"],
+              "action": "deny"
+            }
+          ]
+        },
+        "Branch-Vsys1": {
+          "parent": "Shared",
+          "application_groups": [
+            {
+              "name": "app-suite-nested",
+              "members": ["app-base", "app-mgmt", "dns"]
+            }
+          ],
+          "pre_rules": [
+            {
+              "name": "vsys1-pre-allow-nested",
+              "src_zones": ["trust"],
+              "dst_zones": ["untrust"],
+              "src_addresses": ["10.61.0.0/24"],
+              "dst_addresses": ["shared-srv"],
+              "applications": ["app-suite-nested"],
+              "services": ["service-https"],
+              "action": "allow"
+            }
+          ]
+        }
+      },
+      "devices": {
+        "pan-mvsys-fw": {
+          "vsys_device_groups": {
+            "vsys1": "Branch-Vsys1",
+            "vsys2": "Shared"
+          },
+          "local_application_groups": {
+            "app-local-custom": ["app-suite-nested", "ntp"]
+          },
+          "local_rules": [
+            {
+              "name": "mvsys-local-allow",
+              "src_zones": ["trust"],
+              "dst_zones": ["untrust"],
+              "src_addresses": ["10.61.0.0/24"],
+              "dst_addresses": ["shared-srv"],
+              "applications": ["app-local-custom"],
+              "services": ["service-https"],
+              "action": "allow"
+            }
+          ],
+          "zones": {
+            "trust": ["ethernet1/1"],
+            "untrust": ["ethernet1/2"]
+          },
+          "interfaces": {
+            "ethernet1/1": ["10.61.0.1/24"],
+            "ethernet1/2": ["10.100.3.2/30"]
+          }
+        }
+      }
+    },
+    "fortimanager_json": {
+      "adom": "prod-w4",
+      "addresses": [
+        {
+          "name": "fmg-dc-srv",
+          "subnet": "10.60.0.10/32"
+        }
+      ],
+      "services": [
+        {
+          "name": "fmg-svc-app",
+          "protocol": "tcp",
+          "dst_ports": ["8443", "8000-8080"]
+        }
+      ],
+      "header_policies": [
+        {
+          "id": 1,
+          "name": "fmg-hdr-allow-app",
+          "src_interfaces": ["lan"],
+          "dst_interfaces": ["wan"],
+          "src_addresses": ["10.70.1.0/24"],
+          "dst_addresses": ["fmg-dc-srv"],
+          "services": ["fmg-svc-app"],
+          "action": "accept"
+        }
+      ],
+      "policy_packages": {
+        "base-pkg": {
+          "policies": [
+            {
+              "id": 10,
+              "name": "fmg-pkg-allow-https",
+              "src_interfaces": ["lan"],
+              "dst_interfaces": ["wan"],
+              "src_addresses": ["10.70.1.0/24"],
+              "dst_addresses": ["fmg-dc-srv"],
+              "services": ["HTTPS"],
+              "action": "accept"
+            }
+          ]
+        }
+      },
+      "footer_policies": [
+        {
+          "id": 999,
+          "name": "fmg-ftr-deny",
+          "src_interfaces": ["any"],
+          "dst_interfaces": ["any"],
+          "src_addresses": ["all"],
+          "dst_addresses": ["all"],
+          "services": ["ALL"],
+          "action": "deny"
+        }
+      ],
+      "devices": {
+        "fmg-branch-fw": {
+          "policy_package": "base-pkg",
+          "dynamic_interfaces": {
+            "lan": "port1",
+            "wan": "port2"
+          },
+          "interfaces": {
+            "port1": ["10.70.1.1/24"],
+            "port2": ["10.100.4.2/30"]
+          }
+        }
+      }
+    }
+  },
+  "layer1_edges": [
+    {
+      "node1": "pan-are-set",
+      "iface1": "ethernet1/2",
+      "node2": "ftg-w4-vdom",
+      "iface2": "port2"
+    },
+    {
+      "node1": "ftg-w4-vdom",
+      "iface1": "port3",
+      "node2": "cp-gaia-gw1",
+      "iface2": "eth1"
+    }
+  ],
+  "hosts": [
+    {
+      "name": "host-pan-lan",
+      "interface": "eth0",
+      "ipv4_addresses": ["10.10.1.10/24"],
+      "gateway_ipv4": "10.10.1.1"
+    },
+    {
+      "name": "host-ftg-lan",
+      "interface": "eth0",
+      "ipv4_addresses": ["10.20.1.10/24"],
+      "gateway_ipv4": "10.20.1.1"
+    },
+    {
+      "name": "host-cp-lan",
+      "interface": "eth0",
+      "ipv4_addresses": ["10.30.1.10/24"],
+      "gateway_ipv4": "10.30.1.1"
+    }
+  ],
+  "checks": [
+    {
+      "question": "node_properties",
+      "expect": {
+        "min_rows": 6
+      }
+    },
+    {
+      "question": "bgp_peer_configuration",
+      "expect": {
+        "min_rows": 4
+      }
+    },
+    {
+      "question": "ospf_process_configuration",
+      "expect": {
+        "min_rows": 3
+      }
+    },
+    {
+      "question": "zone_policies",
+      "expect": {
+        "min_rows": 8
+      }
+    },
+    {
+      "question": "nat_rules",
+      "expect": {
+        "min_rows": 6
+      }
+    },
+    {
+      "question": "ipsec_session_status",
+      "expect": {
+        "min_rows": 1
+      }
+    }
+  ],
+  "perturbations": [
+    {
+      "id": "pan-are-disable-bgp",
+      "condition": "Disabling BGP on pan-are-set removes its BGP peer configuration",
+      "replace_cli": {
+        "device": "pan-are-set",
+        "target": "set network logical-router lr-core vrf corp-vrf bgp enable yes",
+        "replacement": "set network logical-router lr-core vrf corp-vrf bgp enable no"
+      },
+      "checks": [
+        {
+          "question": "node_properties",
+          "expect": {
+            "min_rows": 6
+          }
+        }
+      ]
+    }
+  ]
+}

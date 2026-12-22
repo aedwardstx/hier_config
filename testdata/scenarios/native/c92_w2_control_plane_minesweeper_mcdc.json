@@ -1,0 +1,1342 @@
+{
+  "schema_version": 1,
+  "name": "c92_w2_control_plane_minesweeper_mcdc",
+  "description": "Multi-vendor control-plane, Minesweeper symbolic route-policy, IPv6 interface ACL, and nftables IPv6 object-group scenario exercising BGP default-originate mutations, AS-path loop controls, IPv6 BGP, ECMP multipath, OSPF stub projection, Junos policy chains, XR RPL sub-policy calls, and MC/DC perturbations.",
+  "provenance": {
+    "source": "native",
+    "license": "Apache-2.0"
+  },
+  "require_identical_neutral_emit": false,
+  "devices": [
+    {
+      "name": "r-ios-core1",
+      "platform": "CISCO_IOS",
+      "config": "hostname r-ios-core1\nvrf definition VRF_PBR\n  rd 65001:500\nip prefix-list PL_DEF_COND seq 10 permit 10.90.0.0/24\nip prefix-list PL_CUST seq 10 permit 10.50.0.0/16 le 24\nip prefix-list PL_STRICT seq 10 permit 10.50.1.0/24\nip community-list standard CL_DROP permit 65100:666\nip community-list standard CL_KEEP permit 65100:100\nip as-path access-list 10 permit ^65100_\nip as-path access-list 20 permit _65200_\nobject-group network OG_LAN\n  10.80.1.0 255.255.255.0\nobject-group network OG_SRV\n  10.80.2.0 255.255.255.0\nobject-group service OG_WEB\n  tcp eq 443\nip access-list extended ACL_CORE_IN\n  10 permit object-group OG_WEB object-group OG_LAN object-group OG_SRV\n  20 permit tcp 10.80.1.0 0.0.0.255 10.80.2.0 0.0.0.255 eq 80\n  30 deny tcp 10.80.1.0 0.0.0.255 10.80.2.0 0.0.0.255 eq 23\nip access-list extended ACL_PBR_VRF\n  10 permit ip 10.80.1.0 0.0.0.255 10.80.9.0 0.0.0.255\nip access-list extended ACL_PBR_DROP\n  10 permit ip 10.80.1.0 0.0.0.255 10.80.10.0 0.0.0.255\nipv6 access-list V6_CORE_IN\n  permit tcp 2001:db8:1::/64 2001:db8:2::/64 eq 443\n  deny tcp 2001:db8:1::/64 any eq 23\nroute-map PBR_POLICY permit 10\n  match ip address ACL_PBR_VRF\n  set vrf VRF_PBR\nroute-map PBR_POLICY permit 20\n  match ip address ACL_PBR_DROP\n  set interface Null0\nroute-map RM_DEF_ORIG permit 10\n  match ip address prefix-list PL_DEF_COND\n  set local-preference 180\n  set metric 25\n  set community 65001:900 additive\n  set as-path prepend 65001\n  set origin igp\n  set tag 777\n  set ip next-hop 10.1.12.1\n  set comm-list CL_DROP delete\nroute-map RM_LP_A permit 10\n  match ip address prefix-list PL_CUST\n  set local-preference 200\n  set metric 50\n  set tag 10\n  set community 65001:100 additive\n  set as-path prepend 65001\nroute-map RM_LP_B permit 10\n  match ip address prefix-list PL_CUST\n  set community 65001:100 additive\n  set as-path prepend 65001\nroute-map RM_DEL_COMM permit 10\n  match ip address prefix-list PL_CUST\n  match community CL_KEEP\n  set comm-list CL_DROP delete\n  set community 65001:200 additive\nroute-map RM_CONTINUE permit 10\n  match ip address prefix-list PL_CUST\n  set local-preference 160\n  continue 20\nroute-map RM_CONTINUE permit 20\n  match as-path 10\n  set metric 30\nipv6 prefix-list PL_V6_A seq 10 permit 2001:db8:50::/48 le 64\nipv6 prefix-list PL_V6_B seq 10 permit 2001:db8:50:1::/64\nroute-map RM_TAG_A permit 10\n  match ip address prefix-list PL_CUST\n  set tag 42\nroute-map RM_TAG_ZERO permit 10\n  match ip address prefix-list PL_CUST\n  set tag 0\nroute-map RM_TAG_B permit 10\n  match ip address prefix-list PL_CUST\nroute-map RM_ORIG_A permit 10\n  match ip address prefix-list PL_CUST\n  set origin igp\nroute-map RM_ORIG_NONE permit 10\n  match ip address prefix-list PL_CUST\nroute-map RM_V6_A permit 10\n  match ipv6 address prefix-list PL_V6_A\n  set local-preference 200\nroute-map RM_V6_B permit 10\n  match ipv6 address prefix-list PL_V6_B\n  set local-preference 150\nroute-map RM_AUTO_ASPATH permit 10\n  match ip address prefix-list PL_CUST\n  match as-path 10\n  set as-path prepend 0\ninterface Loopback0\n  ip address 10.1.0.1 255.255.255.255\n  ipv6 address 2001:db8:ff::1/128\ninterface GigabitEthernet0/0\n  ip address 10.1.12.1 255.255.255.252\n  ipv6 address 2001:db8:12::1/64\n  ipv6 traffic-filter V6_CORE_IN in\ninterface GigabitEthernet0/1\n  ip address 10.1.12.5 255.255.255.252\ninterface GigabitEthernet0/2\n  ip address 10.1.13.1 255.255.255.252\ninterface GigabitEthernet0/3\n  ip address 10.1.14.1 255.255.255.252\ninterface GigabitEthernet0/4\n  ip address 10.80.1.1 255.255.255.0\n  ip access-group ACL_CORE_IN in\n  ip policy route-map PBR_POLICY\ninterface GigabitEthernet0/5\n  ip address 10.80.2.1 255.255.255.0\n  ipv6 address 2001:db8:2::1/64\ninterface GigabitEthernet0/6\n  vrf forwarding VRF_PBR\n  ip address 10.80.9.1 255.255.255.0\ninterface GigabitEthernet0/7\n  ip address 10.90.0.1 255.255.255.0\ninterface GigabitEthernet1/0\n  ip address 10.1.100.1 255.255.255.252\ninterface GigabitEthernet1/1\n  ip address 10.1.101.1 255.255.255.252\ninterface GigabitEthernet1/2\n  ip address 10.1.102.1 255.255.255.252\ninterface GigabitEthernet1/3\n  ip address 10.1.103.1 255.255.255.252\ninterface GigabitEthernet1/4\n  ip address 10.1.104.1 255.255.255.252\ninterface GigabitEthernet1/5\n  ip address 10.1.105.1 255.255.255.252\ninterface GigabitEthernet1/6\n  ip address 10.1.106.1 255.255.255.252\ninterface GigabitEthernet1/7\n  ip address 10.1.107.1 255.255.255.252\ninterface GigabitEthernet1/8\n  ip address 10.1.108.1 255.255.255.252\ninterface GigabitEthernet1/9\n  ip address 10.1.109.1 255.255.255.252\ninterface GigabitEthernet1/10\n  ip address 10.1.110.1 255.255.255.252\ninterface GigabitEthernet1/11\n  ip address 10.1.111.1 255.255.255.252\ninterface GigabitEthernet1/12\n  ip address 10.1.112.1 255.255.255.252\ninterface GigabitEthernet1/13\n  ip address 10.1.113.1 255.255.255.252\ninterface GigabitEthernet1/14\n  ip address 10.1.114.1 255.255.255.252\ninterface GigabitEthernet1/15\n  ip address 10.1.115.1 255.255.255.252\ninterface GigabitEthernet1/16\n  ip address 10.1.116.1 255.255.255.252\ninterface GigabitEthernet1/17\n  ip address 10.1.117.1 255.255.255.252\ninterface GigabitEthernet1/18\n  ip address 10.1.118.1 255.255.255.252\ninterface GigabitEthernet1/19\n  ip address 10.1.119.1 255.255.255.252\ninterface GigabitEthernet1/20\n  ip address 10.1.120.1 255.255.255.252\ninterface GigabitEthernet1/21\n  ip address 10.1.121.1 255.255.255.252\ninterface GigabitEthernet1/22\n  ip address 10.1.122.1 255.255.255.252\ninterface GigabitEthernet1/23\n  ip address 10.1.123.1 255.255.255.252\nip route 10.2.0.2 255.255.255.255 10.1.12.2\nrouter ospf 1\n  router-id 10.1.0.1\n  network 10.1.0.1 0.0.0.0 area 0\n  network 10.1.13.0 0.0.0.3 area 1\n  network 10.1.14.0 0.0.0.3 area 1\n  network 10.1.100.0 0.0.0.3 area 1\n  network 10.1.101.0 0.0.0.3 area 1\n  network 10.1.102.0 0.0.0.3 area 1\n  network 10.1.103.0 0.0.0.3 area 1\n  network 10.1.104.0 0.0.0.3 area 1\n  network 10.1.105.0 0.0.0.3 area 1\n  network 10.1.106.0 0.0.0.3 area 1\n  network 10.1.107.0 0.0.0.3 area 1\n  network 10.1.108.0 0.0.0.3 area 1\n  network 10.1.109.0 0.0.0.3 area 1\n  network 10.1.110.0 0.0.0.3 area 1\n  network 10.1.111.0 0.0.0.3 area 1\n  network 10.1.112.0 0.0.0.3 area 1\n  network 10.1.113.0 0.0.0.3 area 1\n  network 10.1.114.0 0.0.0.3 area 1\n  network 10.1.115.0 0.0.0.3 area 1\n  network 10.1.116.0 0.0.0.3 area 1\n  network 10.1.117.0 0.0.0.3 area 1\n  network 10.1.118.0 0.0.0.3 area 1\n  network 10.1.119.0 0.0.0.3 area 1\n  network 10.1.120.0 0.0.0.3 area 1\n  network 10.1.121.0 0.0.0.3 area 1\n  network 10.1.122.0 0.0.0.3 area 1\n  network 10.1.123.0 0.0.0.3 area 1\n  area 1 stub\nrouter bgp 65001\n  bgp router-id 10.1.0.1\n  bgp bestpath as-path multipath-relax\n  maximum-paths 2\n  maximum-paths ibgp 2\n  neighbor 10.1.12.2 remote-as 65100\n  neighbor 10.1.12.2 default-originate route-map RM_DEF_ORIG\n  neighbor 10.1.12.2 remove-private-as\n  neighbor 10.1.12.2 allowas-in 2\n  neighbor 10.1.12.6 remote-as 65100\n  neighbor 10.1.12.6 as-override\n  neighbor 10.2.0.2 remote-as 65100\n  neighbor 10.2.0.2 ebgp-multihop 2\n  neighbor 10.2.0.2 local-as 65099 no-prepend replace-as\n  neighbor PG_LP_A peer-group\n  neighbor PG_LP_A remote-as 65100\n  neighbor PG_LP_A route-map RM_LP_A in\n  neighbor PG_LP_A route-map RM_DEL_COMM out\n  neighbor PG_LP_B peer-group\n  neighbor PG_LP_B remote-as 65100\n  neighbor PG_LP_B route-map RM_LP_B in\n  neighbor PG_LP_B route-map RM_CONTINUE out\n  neighbor PG_TAG_A peer-group\n  neighbor PG_TAG_A remote-as 65100\n  neighbor PG_TAG_A route-map RM_TAG_A in\n  neighbor PG_TAG_A route-map RM_TAG_ZERO out\n  neighbor PG_TAG_B peer-group\n  neighbor PG_TAG_B remote-as 65100\n  neighbor PG_TAG_B route-map RM_TAG_B in\n  neighbor PG_TAG_B route-map RM_ORIG_A out\n  neighbor PG_V6_A peer-group\n  neighbor PG_V6_A remote-as 65100\n  neighbor PG_V6_A route-map RM_ORIG_NONE in\n  neighbor PG_V6_A route-map RM_V6_A out\n  neighbor PG_V6_B peer-group\n  neighbor PG_V6_B remote-as 65100\n  neighbor PG_V6_B route-map RM_V6_B out\n  neighbor PG_AUTO_AP peer-group\n  neighbor PG_AUTO_AP remote-as 65100\n  neighbor PG_AUTO_AP route-map RM_AUTO_ASPATH in\n  neighbor 2001:db8:12::2 remote-as 65100\n  network 10.90.0.0 mask 255.255.255.0\n  address-family ipv6\n    neighbor 2001:db8:12::2 activate\n    network 2001:db8:ff::1/128\n    network 2001:db8:2::/64\n  exit-address-family\n"
+    },
+    {
+      "name": "r-ios-edge2",
+      "platform": "CISCO_IOS",
+      "config": "hostname r-ios-edge2\nip prefix-list PL_EDGE_COND seq 10 permit 10.91.0.0/24\nroute-map RM_DEF_COND permit 10\n  match ip address prefix-list PL_EDGE_COND\n  set local-preference 190\n  set metric 15\n  set community 65100:500\n  set tag 888\ninterface Loopback0\n  ip address 10.2.0.2 255.255.255.255\n  ipv6 address 2001:db8:ff::2/128\ninterface GigabitEthernet0/0\n  ip address 10.1.12.2 255.255.255.252\n  ipv6 address 2001:db8:12::2/64\ninterface GigabitEthernet0/1\n  ip address 10.1.12.6 255.255.255.252\ninterface GigabitEthernet0/2\n  ip address 10.91.0.1 255.255.255.0\ninterface GigabitEthernet0/3\n  ip address 10.50.1.1 255.255.255.0\n  ipv6 address 2001:db8:1::2/64\nip route 10.1.12.1 255.255.255.255 10.1.12.1\nrouter bgp 65100\n  bgp router-id 10.2.0.2\n  maximum-paths 2\n  neighbor 10.1.12.1 remote-as 65001\n  neighbor 10.1.12.1 default-originate route-map RM_DEF_COND\n  neighbor 10.1.12.5 remote-as 65001\n  neighbor 10.1.12.1 ebgp-multihop 2\n  neighbor 2001:db8:12::1 remote-as 65001\n  network 10.91.0.0 mask 255.255.255.0\n  network 10.50.1.0 mask 255.255.255.0\n  address-family ipv6\n    neighbor 2001:db8:12::1 activate\n    network 2001:db8:ff::2/128\n    network 2001:db8:1::/64\n  exit-address-family\n"
+    },
+    {
+      "name": "r-ios-stub3",
+      "platform": "CISCO_IOS",
+      "config": "hostname r-ios-stub3\ninterface Loopback0\n  ip address 10.1.0.3 255.255.255.255\ninterface GigabitEthernet0/0\n  ip address 10.1.13.2 255.255.255.252\ninterface GigabitEthernet0/1\n  ip address 10.30.1.1 255.255.255.0\nrouter ospf 1\n  router-id 10.1.0.3\n  network 10.1.13.0 0.0.0.3 area 1\n  network 10.30.1.0 0.0.0.255 area 1\n  network 10.1.0.3 0.0.0.0 area 1\n  area 1 stub\n"
+    },
+    {
+      "name": "r-ios-stub4",
+      "platform": "CISCO_IOS",
+      "config": "hostname r-ios-stub4\ninterface Loopback0\n  ip address 10.1.0.4 255.255.255.255\ninterface GigabitEthernet0/0\n  ip address 10.1.14.2 255.255.255.252\ninterface GigabitEthernet0/1\n  ip address 10.40.1.1 255.255.255.0\nrouter ospf 1\n  router-id 10.1.0.4\n  network 10.1.14.0 0.0.0.3 area 1\n  network 10.40.1.0 0.0.0.255 area 1\n  network 10.1.0.4 0.0.0.0 area 1\n  area 1 stub\n"
+    },
+    {
+      "name": "r-junos-pe1",
+      "platform": "JUNIPER_JUNOS",
+      "config": "set system host-name r-junos-pe1\nset interfaces ge-0/0/0 unit 0 family inet address 10.70.1.1/30\nset interfaces lo0 unit 0 family inet address 10.70.0.1/32\nset routing-options router-id 10.70.0.1\nset routing-options autonomous-system 65200\nset policy-options prefix-list PL_V4_CUST 10.50.0.0/16\nset policy-options prefix-list PL_V4_STRICT 10.50.1.0/24\nset policy-options community COMM_DROP members 65200:666\nset policy-options community COMM_TAG members 65200:100\nset policy-options as-path AP_CUST \"^65100_\"\nset policy-options policy-statement SUB_PERMIT term ok from prefix-list PL_V4_CUST\nset policy-options policy-statement SUB_PERMIT term ok then local-preference 210\nset policy-options policy-statement SUB_PERMIT term ok then accept\nset policy-options policy-statement SUB_DENY term drop from prefix-list PL_V4_STRICT\nset policy-options policy-statement SUB_DENY term drop then reject\nset policy-options policy-statement POL_STEP1 term t1 from prefix-list PL_V4_STRICT\nset policy-options policy-statement POL_STEP1 term t1 from policy SUB_PERMIT\nset policy-options policy-statement POL_STEP1 term t1 then community delete COMM_DROP\nset policy-options policy-statement POL_STEP1 term t1 then community add COMM_TAG\nset policy-options policy-statement POL_STEP1 term t1 then next term\nset policy-options policy-statement POL_STEP1 term t2 from prefix-list PL_V4_STRICT\nset policy-options policy-statement POL_STEP1 term t2 then reject\nset policy-options policy-statement POL_STEP2 term final from prefix-list PL_V4_CUST\nset policy-options policy-statement POL_STEP2 term final from as-path AP_CUST\nset policy-options policy-statement POL_STEP2 term final then local-preference 220\nset policy-options policy-statement POL_STEP2 term final then metric 40\nset policy-options policy-statement POL_STEP2 term final then as-path-prepend \"65200\"\nset policy-options policy-statement POL_STEP2 term final then accept\nset policy-options policy-statement POL_STEP3 term final from prefix-list PL_V4_CUST\nset policy-options policy-statement POL_STEP3 term final then local-preference 150\nset policy-options policy-statement POL_STEP3 term final then accept\nset policy-options policy-statement POL_OUT1 term call_missing from prefix-list PL_V4_STRICT\nset policy-options policy-statement POL_OUT1 term call_missing from policy MISSING_SUB\nset policy-options policy-statement POL_OUT1 term call_missing then accept\nset policy-options policy-statement POL_OUT2 term allow from prefix-list PL_V4_CUST\nset policy-options policy-statement POL_OUT2 term allow then metric 10\nset policy-options policy-statement POL_OUT2 term allow then accept\nset protocols bgp group CUST_CHAIN_A type external\nset protocols bgp group CUST_CHAIN_A peer-as 65100\nset protocols bgp group CUST_CHAIN_A import POL_STEP1\nset protocols bgp group CUST_CHAIN_A import POL_STEP2\nset protocols bgp group CUST_CHAIN_A export POL_OUT1\nset protocols bgp group CUST_CHAIN_A export POL_OUT2\nset protocols bgp group CUST_CHAIN_A neighbor 10.70.1.2\nset protocols bgp group CUST_CHAIN_B type external\nset protocols bgp group CUST_CHAIN_B peer-as 65100\nset protocols bgp group CUST_CHAIN_B import POL_STEP1\nset protocols bgp group CUST_CHAIN_B import POL_STEP3\nset protocols bgp group CUST_CHAIN_B export POL_OUT1\nset protocols bgp group CUST_CHAIN_B export POL_MISSING\nset protocols bgp group CUST_CHAIN_B neighbor 10.70.1.6\nset protocols bgp group NO_POL type external\nset protocols bgp group NO_POL peer-as 65100\nset protocols bgp group NO_POL neighbor 10.70.1.10\n"
+    },
+    {
+      "name": "r-xr-pe2",
+      "platform": "CISCO_XR",
+      "config": "hostname r-xr-pe2\ninterface Loopback0\n  ipv4 address 10.71.0.1 255.255.255.255\ninterface GigabitEthernet0/0/0/0\n  ipv4 address 10.71.1.1 255.255.255.252\nprefix-set PFX_CUST\n  10.50.0.0/16 le 24\nend-set\ncommunity-set CL_DROP\n  65300:666\nend-set\ncommunity-set CL_GOOD\n  65300:100\nend-set\nroute-policy XR_SUB_PERMIT\n  set local-preference 240\n  pass\nend-policy\nroute-policy XR_SUB_DENY\n  drop\nend-policy\nroute-policy XR_MAIN\n  if destination in PFX_CUST and not community matches-any CL_DROP and as-path length ge 3 and as-path passes-through 65200 then\n    apply XR_SUB_PERMIT\n    delete community in CL_DROP\n    prepend as-path 65300 2\n    set med 40\n    set tag 77\n    pass\n  else\n    drop\n  endif\nend-policy\nroute-policy XR_ALT\n  if destination in PFX_CUST and not community matches-any CL_DROP and as-path length ge 3 and as-path passes-through 65200 then\n    prepend as-path 65300 2\n    pass\n  else\n    drop\n  endif\nend-policy\nroute-policy XR_CALL_DENY\n  if destination in PFX_CUST then\n    apply XR_SUB_DENY\n    pass\n  endif\nend-policy\nroute-policy XR_CALL_MISSING\n  if destination in PFX_CUST then\n    apply XR_NONEXISTENT\n    pass\n  endif\nend-policy\nroute-policy XR_AUTO_MAIN\n  if destination in PFX_CUST and not community matches-any CL_DROP and as-path length ge 3 and as-path passes-through 65200 then\n    apply XR_SUB_PERMIT\n    delete community in CL_DROP\n    prepend as-path 0 1\n    set med 40\n    set tag 77\n    pass\n  else\n    drop\n  endif\nend-policy\nroute-policy XR_AUTO_ALT\n  if destination in PFX_CUST and not community matches-any CL_DROP and as-path length ge 3 and as-path passes-through 65200 then\n    prepend as-path 0 1\n    pass\n  else\n    drop\n  endif\nend-policy\nrouter bgp 65300\n  bgp router-id 10.71.0.1\n  neighbor 10.71.1.2\n    remote-as 65100\n    address-family ipv4 unicast\n      route-policy XR_MAIN in\n      route-policy XR_ALT out\n  neighbor 10.71.1.6\n    remote-as 65100\n    address-family ipv4 unicast\n      route-policy XR_CALL_DENY in\n      route-policy XR_CALL_MISSING out\n  neighbor 10.71.1.10\n    remote-as 65100\n    address-family ipv4 unicast\n      route-policy XR_AUTO_MAIN in\n      route-policy XR_AUTO_ALT out\n"
+    },
+    {
+      "name": "r-eos-leaf1",
+      "platform": "ARISTA_EOS",
+      "config": "hostname r-eos-leaf1\nip prefix-list PL_EOS seq 10 permit 10.50.0.0/16 le 24\nip community-list CL_EOS_DROP permit 65400:666\nroute-map RM_EOS_A permit 10\n  match ip address prefix-list PL_EOS\n  set local-preference 230\n  set metric 15\n  set community 65400:100 additive\nroute-map RM_EOS_B permit 10\n  match ip address prefix-list PL_EOS\n  set local-preference 130\n  set metric 25\nroute-map RM_EOS_REPLACE permit 10\n  match ip address prefix-list PL_EOS\n  set as-path match all replacement 0\ninterface Loopback0\n  ip address 10.72.0.1/32\nrouter bgp 65400\n  router-id 10.72.0.1\n  neighbor PG_EOS peer group\n  neighbor PG_EOS remote-as 65100\n  neighbor PG_EOS route-map RM_EOS_A in\n  neighbor PG_EOS route-map RM_EOS_B out\n  neighbor PG_EOS_REP peer group\n  neighbor PG_EOS_REP remote-as 65100\n  neighbor PG_EOS_REP route-map RM_EOS_REPLACE in\n"
+    },
+    {
+      "name": "r-nxos-leaf2",
+      "platform": "CISCO_NXOS",
+      "config": "hostname r-nxos-leaf2\nip prefix-list PL_NXOS seq 10 permit 10.50.0.0/16 le 24\nip community-list standard CL_NXOS_DROP permit 65500:666\nroute-map RM_NXOS_A permit 10\n  match ip address prefix-list PL_NXOS\n  set local-preference 210\n  set metric 20\n  set comm-list CL_NXOS_DROP delete\nroute-map RM_NXOS_B permit 10\n  match ip address prefix-list PL_NXOS\n  set local-preference 110\ninterface loopback0\n  ip address 10.73.0.1/32\nrouter bgp 65500\n  router-id 10.73.0.1\n  neighbor 10.73.1.2\n    remote-as 65100\n    address-family ipv4 unicast\n      route-map RM_NXOS_A in\n      route-map RM_NXOS_B out\n"
+    },
+    {
+      "name": "linux-v6-gw",
+      "platform": "LINUX",
+      "config": "ip link set eth0 up\nip link set eth1 up\nip addr add 2001:db8:1::1/64 dev eth0\nip addr add 2001:db8:2::2/64 dev eth1\nip addr add 10.200.1.1/24 dev eth0\nip addr add 10.200.2.1/24 dev eth1\ntable ip6 filter {\n  set v6_clients {\n    type ipv6_addr\n    flags interval\n    elements = { 2001:db8:1::/64, 2001:db8:10::/64 }\n  }\n  set v6_servers {\n    type ipv6_addr\n    flags interval\n    elements = { 2001:db8:2::/64 }\n  }\n  chain forward {\n    type filter hook forward priority 0; policy drop;\n    iifname \"eth0\" ip6 saddr 2001:db8:1::/64 ip6 daddr 2001:db8:2::/64 tcp dport 443 accept\n    iifname \"eth0\" ip6 saddr 2001:db8:1::/64 tcp dport 80 drop\n  }\n}\n"
+    },
+    {
+      "name": "oc-chain-pe",
+      "platform": "OPENCONFIG",
+      "config": "{\n  \"openconfig-system:system\": { \"config\": { \"hostname\": \"oc-chain-pe\" } },\n  \"openconfig-interfaces:interfaces\": {\n    \"interface\": [{\n      \"name\": \"Loopback0\",\n      \"config\": { \"name\": \"Loopback0\", \"type\": \"iana-if-type:softwareLoopback\", \"enabled\": true },\n      \"subinterfaces\": { \"subinterface\": [{ \"index\": 0, \"openconfig-if-ip:ipv4\": { \"addresses\": { \"address\": [{ \"ip\": \"10.74.0.1\", \"config\": { \"ip\": \"10.74.0.1\", \"prefix-length\": 32 } }] } } }] }\n    }]\n  },\n  \"openconfig-network-instance:network-instances\": {\n    \"network-instance\": [{\n      \"name\": \"default\",\n      \"config\": { \"name\": \"default\", \"type\": \"openconfig-network-instance-types:DEFAULT_INSTANCE\" },\n      \"protocols\": {\n        \"protocol\": [{\n          \"identifier\": \"openconfig-policy-types:BGP\",\n          \"name\": \"BGP\",\n          \"bgp\": {\n            \"global\": { \"config\": { \"as\": 65600, \"router-id\": \"10.74.0.1\" } },\n            \"peer-groups\": {\n              \"peer-group\": [\n                {\n                  \"peer-group-name\": \"CUST_CHAIN_A\",\n                  \"config\": { \"peer-group-name\": \"CUST_CHAIN_A\", \"peer-as\": 65100 },\n                  \"apply-policy\": { \"config\": { \"import-policy\": [\"POL_STEP1\", \"POL_STEP2\"], \"export-policy\": [\"POL_OUT1\", \"POL_OUT2\"] } }\n                },\n                {\n                  \"peer-group-name\": \"CUST_CHAIN_B\",\n                  \"config\": { \"peer-group-name\": \"CUST_CHAIN_B\", \"peer-as\": 65100 },\n                  \"apply-policy\": { \"config\": { \"import-policy\": [\"POL_STEP1\", \"POL_STEP3\"], \"export-policy\": [\"POL_OUT1\", \"POL_MISSING\"] } }\n                },\n                {\n                  \"peer-group-name\": \"NO_POL\",\n                  \"config\": { \"peer-group-name\": \"NO_POL\", \"peer-as\": 65100 }\n                }\n              ]\n            }\n          }\n        }]\n      }\n    }]\n  },\n  \"openconfig-routing-policy:routing-policy\": {\n    \"defined-sets\": {\n      \"prefix-sets\": {\n        \"prefix-set\": [\n          {\n            \"name\": \"PFX_CUST\",\n            \"config\": { \"name\": \"PFX_CUST\" },\n            \"prefixes\": { \"prefix\": [{ \"ip-prefix\": \"10.50.0.0/16\", \"masklength-range\": \"16..24\" }] }\n          },\n          {\n            \"name\": \"PFX_STRICT\",\n            \"config\": { \"name\": \"PFX_STRICT\" },\n            \"prefixes\": { \"prefix\": [{ \"ip-prefix\": \"10.50.1.0/24\", \"masklength-range\": \"exact\" }] }\n          }\n        ]\n      },\n      \"openconfig-bgp-policy:bgp-defined-sets\": {\n        \"community-sets\": {\n          \"community-set\": [{ \"community-set-name\": \"COMM_DROP\", \"config\": { \"community-set-name\": \"COMM_DROP\", \"community-member\": [\"65600:666\"] } }]\n        }\n      }\n    },\n    \"policy-definitions\": {\n      \"policy-definition\": [\n        {\n          \"name\": \"POL_STEP1\",\n          \"statements\": {\n            \"statement\": [{\n              \"name\": \"deny-strict\",\n              \"conditions\": { \"match-prefix-set\": { \"config\": { \"prefix-set\": \"PFX_STRICT\" } } },\n              \"actions\": { \"config\": { \"policy-result\": \"REJECT_ROUTE\" } }\n            }]\n          }\n        },\n        {\n          \"name\": \"POL_STEP2\",\n          \"statements\": {\n            \"statement\": [{\n              \"name\": \"accept-cust-high\",\n              \"conditions\": { \"match-prefix-set\": { \"config\": { \"prefix-set\": \"PFX_CUST\" } } },\n              \"actions\": {\n                \"config\": { \"policy-result\": \"ACCEPT_ROUTE\" },\n                \"openconfig-bgp-policy:bgp-actions\": {\n                  \"config\": { \"set-local-pref\": 220, \"set-med\": 40 },\n                  \"set-as-path-prepend\": { \"config\": { \"asn\": 0, \"repeat-n\": 1 } },\n                  \"set-community\": { \"config\": { \"options\": \"REMOVE\" }, \"inline\": { \"config\": { \"communities\": [\"65600:666\"] } } }\n                }\n              }\n            }]\n          }\n        },\n        {\n          \"name\": \"POL_STEP3\",\n          \"statements\": {\n            \"statement\": [{\n              \"name\": \"accept-cust-low\",\n              \"conditions\": { \"match-prefix-set\": { \"config\": { \"prefix-set\": \"PFX_CUST\" } } },\n              \"actions\": {\n                \"config\": { \"policy-result\": \"ACCEPT_ROUTE\" },\n                \"openconfig-bgp-policy:bgp-actions\": { \"config\": { \"set-local-pref\": 150 } }\n              }\n            }]\n          }\n        },\n        {\n          \"name\": \"POL_OUT1\",\n          \"statements\": {\n            \"statement\": [{\n              \"name\": \"deny-strict-out\",\n              \"conditions\": { \"match-prefix-set\": { \"config\": { \"prefix-set\": \"PFX_STRICT\" } } },\n              \"actions\": { \"config\": { \"policy-result\": \"REJECT_ROUTE\" } }\n            }]\n          }\n        },\n        {\n          \"name\": \"POL_OUT2\",\n          \"statements\": {\n            \"statement\": [{\n              \"name\": \"allow-cust-out\",\n              \"conditions\": { \"match-prefix-set\": { \"config\": { \"prefix-set\": \"PFX_CUST\" } } },\n              \"actions\": { \"config\": { \"policy-result\": \"ACCEPT_ROUTE\" } }\n            }]\n          }\n        }\n      ]\n    }\n  }\n}"
+    },
+    {
+      "name": "r-stub-01",
+      "platform": "CISCO_IOS",
+      "config": "hostname r-stub-01\ninterface Loopback0\n  ip address 10.1.200.1 255.255.255.255\ninterface GigabitEthernet0/0\n  ip address 10.1.100.2 255.255.255.252\nrouter ospf 1\n  router-id 10.1.200.1\n  network 10.1.100.0 0.0.0.3 area 1\n  network 10.1.200.1 0.0.0.0 area 1\n  area 1 stub\n"
+    },
+    {
+      "name": "r-stub-02",
+      "platform": "CISCO_IOS",
+      "config": "hostname r-stub-02\ninterface Loopback0\n  ip address 10.1.200.2 255.255.255.255\ninterface GigabitEthernet0/0\n  ip address 10.1.101.2 255.255.255.252\nrouter ospf 1\n  router-id 10.1.200.2\n  network 10.1.101.0 0.0.0.3 area 1\n  network 10.1.200.2 0.0.0.0 area 1\n  area 1 stub\n"
+    },
+    {
+      "name": "r-stub-03",
+      "platform": "CISCO_IOS",
+      "config": "hostname r-stub-03\ninterface Loopback0\n  ip address 10.1.200.3 255.255.255.255\ninterface GigabitEthernet0/0\n  ip address 10.1.102.2 255.255.255.252\nrouter ospf 1\n  router-id 10.1.200.3\n  network 10.1.102.0 0.0.0.3 area 1\n  network 10.1.200.3 0.0.0.0 area 1\n  area 1 stub\n"
+    },
+    {
+      "name": "r-stub-04",
+      "platform": "CISCO_IOS",
+      "config": "hostname r-stub-04\ninterface Loopback0\n  ip address 10.1.200.4 255.255.255.255\ninterface GigabitEthernet0/0\n  ip address 10.1.103.2 255.255.255.252\nrouter ospf 1\n  router-id 10.1.200.4\n  network 10.1.103.0 0.0.0.3 area 1\n  network 10.1.200.4 0.0.0.0 area 1\n  area 1 stub\n"
+    },
+    {
+      "name": "r-stub-05",
+      "platform": "CISCO_IOS",
+      "config": "hostname r-stub-05\ninterface Loopback0\n  ip address 10.1.200.5 255.255.255.255\ninterface GigabitEthernet0/0\n  ip address 10.1.104.2 255.255.255.252\nrouter ospf 1\n  router-id 10.1.200.5\n  network 10.1.104.0 0.0.0.3 area 1\n  network 10.1.200.5 0.0.0.0 area 1\n  area 1 stub\n"
+    },
+    {
+      "name": "r-stub-06",
+      "platform": "CISCO_IOS",
+      "config": "hostname r-stub-06\ninterface Loopback0\n  ip address 10.1.200.6 255.255.255.255\ninterface GigabitEthernet0/0\n  ip address 10.1.105.2 255.255.255.252\nrouter ospf 1\n  router-id 10.1.200.6\n  network 10.1.105.0 0.0.0.3 area 1\n  network 10.1.200.6 0.0.0.0 area 1\n  area 1 stub\n"
+    },
+    {
+      "name": "r-stub-07",
+      "platform": "CISCO_IOS",
+      "config": "hostname r-stub-07\ninterface Loopback0\n  ip address 10.1.200.7 255.255.255.255\ninterface GigabitEthernet0/0\n  ip address 10.1.106.2 255.255.255.252\nrouter ospf 1\n  router-id 10.1.200.7\n  network 10.1.106.0 0.0.0.3 area 1\n  network 10.1.200.7 0.0.0.0 area 1\n  area 1 stub\n"
+    },
+    {
+      "name": "r-stub-08",
+      "platform": "CISCO_IOS",
+      "config": "hostname r-stub-08\ninterface Loopback0\n  ip address 10.1.200.8 255.255.255.255\ninterface GigabitEthernet0/0\n  ip address 10.1.107.2 255.255.255.252\nrouter ospf 1\n  router-id 10.1.200.8\n  network 10.1.107.0 0.0.0.3 area 1\n  network 10.1.200.8 0.0.0.0 area 1\n  area 1 stub\n"
+    },
+    {
+      "name": "r-stub-09",
+      "platform": "CISCO_IOS",
+      "config": "hostname r-stub-09\ninterface Loopback0\n  ip address 10.1.200.9 255.255.255.255\ninterface GigabitEthernet0/0\n  ip address 10.1.108.2 255.255.255.252\nrouter ospf 1\n  router-id 10.1.200.9\n  network 10.1.108.0 0.0.0.3 area 1\n  network 10.1.200.9 0.0.0.0 area 1\n  area 1 stub\n"
+    },
+    {
+      "name": "r-stub-10",
+      "platform": "CISCO_IOS",
+      "config": "hostname r-stub-10\ninterface Loopback0\n  ip address 10.1.200.10 255.255.255.255\ninterface GigabitEthernet0/0\n  ip address 10.1.109.2 255.255.255.252\nrouter ospf 1\n  router-id 10.1.200.10\n  network 10.1.109.0 0.0.0.3 area 1\n  network 10.1.200.10 0.0.0.0 area 1\n  area 1 stub\n"
+    },
+    {
+      "name": "r-stub-11",
+      "platform": "CISCO_IOS",
+      "config": "hostname r-stub-11\ninterface Loopback0\n  ip address 10.1.200.11 255.255.255.255\ninterface GigabitEthernet0/0\n  ip address 10.1.110.2 255.255.255.252\nrouter ospf 1\n  router-id 10.1.200.11\n  network 10.1.110.0 0.0.0.3 area 1\n  network 10.1.200.11 0.0.0.0 area 1\n  area 1 stub\n"
+    },
+    {
+      "name": "r-stub-12",
+      "platform": "CISCO_IOS",
+      "config": "hostname r-stub-12\ninterface Loopback0\n  ip address 10.1.200.12 255.255.255.255\ninterface GigabitEthernet0/0\n  ip address 10.1.111.2 255.255.255.252\nrouter ospf 1\n  router-id 10.1.200.12\n  network 10.1.111.0 0.0.0.3 area 1\n  network 10.1.200.12 0.0.0.0 area 1\n  area 1 stub\n"
+    },
+    {
+      "name": "r-stub-13",
+      "platform": "CISCO_IOS",
+      "config": "hostname r-stub-13\ninterface Loopback0\n  ip address 10.1.200.13 255.255.255.255\ninterface GigabitEthernet0/0\n  ip address 10.1.112.2 255.255.255.252\nrouter ospf 1\n  router-id 10.1.200.13\n  network 10.1.112.0 0.0.0.3 area 1\n  network 10.1.200.13 0.0.0.0 area 1\n  area 1 stub\n"
+    },
+    {
+      "name": "r-stub-14",
+      "platform": "CISCO_IOS",
+      "config": "hostname r-stub-14\ninterface Loopback0\n  ip address 10.1.200.14 255.255.255.255\ninterface GigabitEthernet0/0\n  ip address 10.1.113.2 255.255.255.252\nrouter ospf 1\n  router-id 10.1.200.14\n  network 10.1.113.0 0.0.0.3 area 1\n  network 10.1.200.14 0.0.0.0 area 1\n  area 1 stub\n"
+    },
+    {
+      "name": "r-stub-15",
+      "platform": "CISCO_IOS",
+      "config": "hostname r-stub-15\ninterface Loopback0\n  ip address 10.1.200.15 255.255.255.255\ninterface GigabitEthernet0/0\n  ip address 10.1.114.2 255.255.255.252\nrouter ospf 1\n  router-id 10.1.200.15\n  network 10.1.114.0 0.0.0.3 area 1\n  network 10.1.200.15 0.0.0.0 area 1\n  area 1 stub\n"
+    },
+    {
+      "name": "r-stub-16",
+      "platform": "CISCO_IOS",
+      "config": "hostname r-stub-16\ninterface Loopback0\n  ip address 10.1.200.16 255.255.255.255\ninterface GigabitEthernet0/0\n  ip address 10.1.115.2 255.255.255.252\nrouter ospf 1\n  router-id 10.1.200.16\n  network 10.1.115.0 0.0.0.3 area 1\n  network 10.1.200.16 0.0.0.0 area 1\n  area 1 stub\n"
+    },
+    {
+      "name": "r-stub-17",
+      "platform": "CISCO_IOS",
+      "config": "hostname r-stub-17\ninterface Loopback0\n  ip address 10.1.200.17 255.255.255.255\ninterface GigabitEthernet0/0\n  ip address 10.1.116.2 255.255.255.252\nrouter ospf 1\n  router-id 10.1.200.17\n  network 10.1.116.0 0.0.0.3 area 1\n  network 10.1.200.17 0.0.0.0 area 1\n  area 1 stub\n"
+    },
+    {
+      "name": "r-stub-18",
+      "platform": "CISCO_IOS",
+      "config": "hostname r-stub-18\ninterface Loopback0\n  ip address 10.1.200.18 255.255.255.255\ninterface GigabitEthernet0/0\n  ip address 10.1.117.2 255.255.255.252\nrouter ospf 1\n  router-id 10.1.200.18\n  network 10.1.117.0 0.0.0.3 area 1\n  network 10.1.200.18 0.0.0.0 area 1\n  area 1 stub\n"
+    },
+    {
+      "name": "r-stub-19",
+      "platform": "CISCO_IOS",
+      "config": "hostname r-stub-19\ninterface Loopback0\n  ip address 10.1.200.19 255.255.255.255\ninterface GigabitEthernet0/0\n  ip address 10.1.118.2 255.255.255.252\nrouter ospf 1\n  router-id 10.1.200.19\n  network 10.1.118.0 0.0.0.3 area 1\n  network 10.1.200.19 0.0.0.0 area 1\n  area 1 stub\n"
+    },
+    {
+      "name": "r-stub-20",
+      "platform": "CISCO_IOS",
+      "config": "hostname r-stub-20\ninterface Loopback0\n  ip address 10.1.200.20 255.255.255.255\ninterface GigabitEthernet0/0\n  ip address 10.1.119.2 255.255.255.252\nrouter ospf 1\n  router-id 10.1.200.20\n  network 10.1.119.0 0.0.0.3 area 1\n  network 10.1.200.20 0.0.0.0 area 1\n  area 1 stub\n"
+    },
+    {
+      "name": "r-stub-21",
+      "platform": "CISCO_IOS",
+      "config": "hostname r-stub-21\ninterface Loopback0\n  ip address 10.1.200.21 255.255.255.255\ninterface GigabitEthernet0/0\n  ip address 10.1.120.2 255.255.255.252\nrouter ospf 1\n  router-id 10.1.200.21\n  network 10.1.120.0 0.0.0.3 area 1\n  network 10.1.200.21 0.0.0.0 area 1\n  area 1 stub\n"
+    },
+    {
+      "name": "r-stub-22",
+      "platform": "CISCO_IOS",
+      "config": "hostname r-stub-22\ninterface Loopback0\n  ip address 10.1.200.22 255.255.255.255\ninterface GigabitEthernet0/0\n  ip address 10.1.121.2 255.255.255.252\nrouter ospf 1\n  router-id 10.1.200.22\n  network 10.1.121.0 0.0.0.3 area 1\n  network 10.1.200.22 0.0.0.0 area 1\n  area 1 stub\n"
+    },
+    {
+      "name": "r-stub-23",
+      "platform": "CISCO_IOS",
+      "config": "hostname r-stub-23\ninterface Loopback0\n  ip address 10.1.200.23 255.255.255.255\ninterface GigabitEthernet0/0\n  ip address 10.1.122.2 255.255.255.252\nrouter ospf 1\n  router-id 10.1.200.23\n  network 10.1.122.0 0.0.0.3 area 1\n  network 10.1.200.23 0.0.0.0 area 1\n  area 1 stub\n"
+    },
+    {
+      "name": "r-stub-24",
+      "platform": "CISCO_IOS",
+      "config": "hostname r-stub-24\ninterface Loopback0\n  ip address 10.1.200.24 255.255.255.255\ninterface GigabitEthernet0/0\n  ip address 10.1.123.2 255.255.255.252\nrouter ospf 1\n  router-id 10.1.200.24\n  network 10.1.123.0 0.0.0.3 area 1\n  network 10.1.200.24 0.0.0.0 area 1\n  area 1 stub\n"
+    }
+  ],
+  "layer1_edges": [
+    {
+      "node1": "r-ios-core1",
+      "iface1": "GigabitEthernet0/0",
+      "node2": "r-ios-edge2",
+      "iface2": "GigabitEthernet0/0"
+    },
+    {
+      "node1": "r-ios-core1",
+      "iface1": "GigabitEthernet0/1",
+      "node2": "r-ios-edge2",
+      "iface2": "GigabitEthernet0/1"
+    },
+    {
+      "node1": "r-ios-core1",
+      "iface1": "GigabitEthernet0/2",
+      "node2": "r-ios-stub3",
+      "iface2": "GigabitEthernet0/0"
+    },
+    {
+      "node1": "r-ios-core1",
+      "iface1": "GigabitEthernet0/3",
+      "node2": "r-ios-stub4",
+      "iface2": "GigabitEthernet0/0"
+    },
+    {
+      "node1": "r-ios-core1",
+      "iface1": "GigabitEthernet0/5",
+      "node2": "linux-v6-gw",
+      "iface2": "eth1"
+    },
+    {
+      "node1": "r-ios-edge2",
+      "iface1": "GigabitEthernet0/3",
+      "node2": "linux-v6-gw",
+      "iface2": "eth0"
+    },
+    {
+      "node1": "r-ios-core1",
+      "iface1": "GigabitEthernet1/0",
+      "node2": "r-stub-01",
+      "iface2": "GigabitEthernet0/0"
+    },
+    {
+      "node1": "r-ios-core1",
+      "iface1": "GigabitEthernet1/1",
+      "node2": "r-stub-02",
+      "iface2": "GigabitEthernet0/0"
+    },
+    {
+      "node1": "r-ios-core1",
+      "iface1": "GigabitEthernet1/2",
+      "node2": "r-stub-03",
+      "iface2": "GigabitEthernet0/0"
+    },
+    {
+      "node1": "r-ios-core1",
+      "iface1": "GigabitEthernet1/3",
+      "node2": "r-stub-04",
+      "iface2": "GigabitEthernet0/0"
+    },
+    {
+      "node1": "r-ios-core1",
+      "iface1": "GigabitEthernet1/4",
+      "node2": "r-stub-05",
+      "iface2": "GigabitEthernet0/0"
+    },
+    {
+      "node1": "r-ios-core1",
+      "iface1": "GigabitEthernet1/5",
+      "node2": "r-stub-06",
+      "iface2": "GigabitEthernet0/0"
+    },
+    {
+      "node1": "r-ios-core1",
+      "iface1": "GigabitEthernet1/6",
+      "node2": "r-stub-07",
+      "iface2": "GigabitEthernet0/0"
+    },
+    {
+      "node1": "r-ios-core1",
+      "iface1": "GigabitEthernet1/7",
+      "node2": "r-stub-08",
+      "iface2": "GigabitEthernet0/0"
+    },
+    {
+      "node1": "r-ios-core1",
+      "iface1": "GigabitEthernet1/8",
+      "node2": "r-stub-09",
+      "iface2": "GigabitEthernet0/0"
+    },
+    {
+      "node1": "r-ios-core1",
+      "iface1": "GigabitEthernet1/9",
+      "node2": "r-stub-10",
+      "iface2": "GigabitEthernet0/0"
+    },
+    {
+      "node1": "r-ios-core1",
+      "iface1": "GigabitEthernet1/10",
+      "node2": "r-stub-11",
+      "iface2": "GigabitEthernet0/0"
+    },
+    {
+      "node1": "r-ios-core1",
+      "iface1": "GigabitEthernet1/11",
+      "node2": "r-stub-12",
+      "iface2": "GigabitEthernet0/0"
+    },
+    {
+      "node1": "r-ios-core1",
+      "iface1": "GigabitEthernet1/12",
+      "node2": "r-stub-13",
+      "iface2": "GigabitEthernet0/0"
+    },
+    {
+      "node1": "r-ios-core1",
+      "iface1": "GigabitEthernet1/13",
+      "node2": "r-stub-14",
+      "iface2": "GigabitEthernet0/0"
+    },
+    {
+      "node1": "r-ios-core1",
+      "iface1": "GigabitEthernet1/14",
+      "node2": "r-stub-15",
+      "iface2": "GigabitEthernet0/0"
+    },
+    {
+      "node1": "r-ios-core1",
+      "iface1": "GigabitEthernet1/15",
+      "node2": "r-stub-16",
+      "iface2": "GigabitEthernet0/0"
+    },
+    {
+      "node1": "r-ios-core1",
+      "iface1": "GigabitEthernet1/16",
+      "node2": "r-stub-17",
+      "iface2": "GigabitEthernet0/0"
+    },
+    {
+      "node1": "r-ios-core1",
+      "iface1": "GigabitEthernet1/17",
+      "node2": "r-stub-18",
+      "iface2": "GigabitEthernet0/0"
+    },
+    {
+      "node1": "r-ios-core1",
+      "iface1": "GigabitEthernet1/18",
+      "node2": "r-stub-19",
+      "iface2": "GigabitEthernet0/0"
+    },
+    {
+      "node1": "r-ios-core1",
+      "iface1": "GigabitEthernet1/19",
+      "node2": "r-stub-20",
+      "iface2": "GigabitEthernet0/0"
+    },
+    {
+      "node1": "r-ios-core1",
+      "iface1": "GigabitEthernet1/20",
+      "node2": "r-stub-21",
+      "iface2": "GigabitEthernet0/0"
+    },
+    {
+      "node1": "r-ios-core1",
+      "iface1": "GigabitEthernet1/21",
+      "node2": "r-stub-22",
+      "iface2": "GigabitEthernet0/0"
+    },
+    {
+      "node1": "r-ios-core1",
+      "iface1": "GigabitEthernet1/22",
+      "node2": "r-stub-23",
+      "iface2": "GigabitEthernet0/0"
+    },
+    {
+      "node1": "r-ios-core1",
+      "iface1": "GigabitEthernet1/23",
+      "node2": "r-stub-24",
+      "iface2": "GigabitEthernet0/0"
+    }
+  ],
+  "checks": [
+    {
+      "question": "bgp_rib",
+      "params": {
+        "nodes": [
+          "r-ios-core1"
+        ],
+        "prefix": "0.0.0.0/0"
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "question": "bgp_rib",
+      "params": {
+        "nodes": [
+          "r-ios-edge2"
+        ],
+        "prefix": "0.0.0.0/0"
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "question": "bgp_rib",
+      "params": {
+        "nodes": [
+          "r-ios-core1"
+        ],
+        "prefix": "2001:db8:ff::2/128"
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "question": "routes",
+      "params": {
+        "nodes": [
+          "r-ios-stub3",
+          "r-ios-stub4"
+        ]
+      },
+      "expect": {
+        "min_rows": 4
+      }
+    },
+    {
+      "question": "bgp_edges",
+      "params": {},
+      "expect": {
+        "min_rows": 2
+      }
+    },
+    {
+      "question": "ospf_edges",
+      "params": {},
+      "expect": {
+        "min_rows": 2
+      }
+    },
+    {
+      "question": "bgp_session_status",
+      "params": {},
+      "expect": {
+        "min_rows": 2
+      }
+    },
+    {
+      "question": "compare_peer_group_policies",
+      "params": {
+        "nodes": [
+          "oc-chain-pe"
+        ],
+        "peer_group_a": "CUST_CHAIN_A",
+        "peer_group_b": "CUST_CHAIN_B",
+        "direction": "in"
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "question": "compare_peer_group_policies",
+      "params": {
+        "nodes": [
+          "oc-chain-pe"
+        ],
+        "peer_group_a": "CUST_CHAIN_A",
+        "peer_group_b": "CUST_CHAIN_B",
+        "direction": "out"
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "question": "compare_peer_group_policies",
+      "params": {
+        "nodes": [
+          "oc-chain-pe"
+        ],
+        "peer_group_a": "CUST_CHAIN_A",
+        "peer_group_b": "NO_POL",
+        "direction": "in"
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "question": "compare_route_policies",
+      "params": {
+        "nodes": [
+          "r-junos-pe1"
+        ],
+        "policy_a": "POL_STEP2",
+        "policy_b": "POL_STEP3"
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "question": "search_route_policies",
+      "params": {
+        "nodes": [
+          "r-junos-pe1"
+        ],
+        "policies": [
+          "POL_OUT1"
+        ],
+        "action": "deny",
+        "input_constraints": {
+          "prefixes": [
+            {
+              "prefix": "10.50.1.0/24",
+              "min_len": 24,
+              "max_len": 24
+            }
+          ]
+        }
+      },
+      "expect": {
+        "row_count": 1
+      }
+    },
+    {
+      "question": "compare_route_policies",
+      "params": {
+        "nodes": [
+          "r-ios-core1"
+        ],
+        "policy_a": "RM_LP_A",
+        "policy_b": "RM_LP_B"
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "question": "search_route_policies",
+      "params": {
+        "nodes": [
+          "r-ios-core1"
+        ],
+        "policies": [
+          "RM_DEL_COMM"
+        ],
+        "action": "permit",
+        "input_constraints": {
+          "prefixes": [
+            {
+              "prefix": "10.50.0.0/16",
+              "min_len": 16,
+              "max_len": 24
+            }
+          ],
+          "required_communities": [
+            "65100:100",
+            "65100:666"
+          ]
+        },
+        "output_constraints": {
+          "required_communities": [
+            "65001:200"
+          ],
+          "forbidden_communities": [
+            "65100:666"
+          ]
+        }
+      },
+      "expect": {
+        "row_count": 1
+      }
+    },
+    {
+      "question": "search_route_policies",
+      "params": {
+        "nodes": [
+          "r-ios-core1"
+        ],
+        "policies": [
+          "RM_CONTINUE"
+        ],
+        "action": "permit",
+        "input_constraints": {
+          "prefixes": [
+            {
+              "prefix": "10.50.0.0/16",
+              "min_len": 16,
+              "max_len": 24
+            }
+          ],
+          "as_path_regex": "^65100_"
+        },
+        "output_constraints": {
+          "local_preference": {
+            "start": 160,
+            "end": 160
+          },
+          "med": {
+            "start": 30,
+            "end": 30
+          }
+        }
+      },
+      "expect": {
+        "row_count": 1
+      }
+    },
+    {
+      "question": "search_route_policies",
+      "params": {
+        "nodes": [
+          "r-xr-pe2"
+        ],
+        "policies": [
+          "XR_MAIN"
+        ],
+        "action": "permit",
+        "input_constraints": {
+          "prefixes": [
+            {
+              "prefix": "10.50.0.0/16",
+              "min_len": 16,
+              "max_len": 24
+            }
+          ],
+          "as_path_regex": "_65200_"
+        },
+        "output_constraints": {
+          "local_preference": {
+            "start": 240,
+            "end": 240
+          },
+          "med": {
+            "start": 40,
+            "end": 40
+          },
+          "tag": {
+            "start": 77,
+            "end": 77
+          }
+        }
+      },
+      "expect": {
+        "row_count": 1
+      }
+    },
+    {
+      "question": "compare_route_policies",
+      "params": {
+        "nodes": [
+          "r-xr-pe2"
+        ],
+        "policy_a": "XR_MAIN",
+        "policy_b": "XR_ALT"
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "question": "search_route_policies",
+      "params": {
+        "nodes": [
+          "r-xr-pe2"
+        ],
+        "policies": [
+          "XR_CALL_DENY"
+        ],
+        "action": "deny",
+        "input_constraints": {
+          "prefixes": [
+            {
+              "prefix": "10.50.0.0/16",
+              "min_len": 16,
+              "max_len": 24
+            }
+          ]
+        }
+      },
+      "expect": {
+        "row_count": 1
+      }
+    },
+    {
+      "question": "search_route_policies",
+      "params": {
+        "nodes": [
+          "r-xr-pe2"
+        ],
+        "policies": [
+          "XR_CALL_MISSING"
+        ],
+        "action": "deny",
+        "input_constraints": {
+          "prefixes": [
+            {
+              "prefix": "10.50.0.0/16",
+              "min_len": 16,
+              "max_len": 24
+            }
+          ]
+        }
+      },
+      "expect": {
+        "row_count": 1
+      }
+    },
+    {
+      "question": "compare_route_policies",
+      "params": {
+        "nodes": [
+          "r-eos-leaf1"
+        ],
+        "policy_a": "RM_EOS_A",
+        "policy_b": "RM_EOS_B"
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "question": "compare_route_policies",
+      "params": {
+        "nodes": [
+          "r-nxos-leaf2"
+        ],
+        "policy_a": "RM_NXOS_A",
+        "policy_b": "RM_NXOS_B"
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "question": "transfer_bdd_validation",
+      "params": {
+        "nodes": [
+          "r-xr-pe2",
+          "r-junos-pe1",
+          "r-ios-core1"
+        ]
+      },
+      "expect": {
+        "min_rows": 0
+      }
+    },
+    {
+      "question": "test_route_policies",
+      "params": {
+        "nodes": [
+          "r-xr-pe2"
+        ],
+        "policies": [
+          "XR_MAIN"
+        ],
+        "prefix": "10.50.1.0/24",
+        "as_path": [
+          65100,
+          65200,
+          65201
+        ],
+        "communities": [
+          "65300:100"
+        ]
+      },
+      "expect": {
+        "row_count": 1
+      }
+    },
+    {
+      "question": "traceroute",
+      "params": {
+        "start_node": "linux-v6-gw",
+        "start_interface": "eth0",
+        "src_ip": "2001:db8:1::10",
+        "dst_ip": "2001:db8:2::10",
+        "ip_protocol": "tcp",
+        "dst_port": 443
+      },
+      "expect": {
+        "disposition": "delivered_to_subnet"
+      }
+    },
+    {
+      "question": "traceroute",
+      "params": {
+        "start_node": "linux-v6-gw",
+        "start_interface": "eth0",
+        "src_ip": "2001:db8:1::10",
+        "dst_ip": "2001:db8:2::10",
+        "ip_protocol": "tcp",
+        "dst_port": 80
+      },
+      "expect": {
+        "disposition": "denied_in"
+      }
+    },
+    {
+      "question": "traceroute",
+      "params": {
+        "start_node": "linux-v6-gw",
+        "start_interface": "eth0",
+        "src_ip": "2001:db8:99::10",
+        "dst_ip": "2001:db8:2::10",
+        "ip_protocol": "tcp",
+        "dst_port": 443
+      },
+      "expect": {
+        "disposition": "denied_in"
+      }
+    },
+    {
+      "question": "traceroute",
+      "params": {
+        "start_node": "r-ios-core1",
+        "start_interface": "GigabitEthernet0/0",
+        "src_ip": "2001:db8:1::10",
+        "dst_ip": "2001:db8:2::10",
+        "ip_protocol": "tcp",
+        "dst_port": 443
+      },
+      "expect": {
+        "disposition": "delivered_to_subnet"
+      }
+    },
+    {
+      "question": "traceroute",
+      "params": {
+        "start_node": "r-ios-core1",
+        "start_interface": "GigabitEthernet0/0",
+        "src_ip": "2001:db8:1::10",
+        "dst_ip": "2001:db8:2::10",
+        "ip_protocol": "tcp",
+        "dst_port": 22
+      },
+      "expect": {
+        "disposition": "denied_in"
+      }
+    },
+    {
+      "question": "reachability",
+      "params": {
+        "start_node": "linux-v6-gw",
+        "start_interface": "eth0",
+        "src_ip": "2001:db8:1::/64",
+        "dst_ip": "2001:db8:2::/64",
+        "ip_protocol": "tcp",
+        "dst_port": 443
+      },
+      "expect": {
+        "min_rows": 1,
+        "dispositions": [
+          "accepted",
+          "delivered_to_subnet"
+        ],
+        "forbidden_dispositions": [
+          "denied_in",
+          "denied_out",
+          "no_route",
+          "null_routed",
+          "loop",
+          "neighbor_unreachable"
+        ]
+      }
+    },
+    {
+      "question": "reachability",
+      "params": {
+        "start_node": "r-ios-core1",
+        "start_interface": "GigabitEthernet0/0",
+        "src_ip": "2001:db8:1::/64",
+        "dst_ip": "2001:db8:2::/64",
+        "ip_protocol": "tcp",
+        "dst_port": 443
+      },
+      "expect": {
+        "min_rows": 1,
+        "dispositions": [
+          "accepted",
+          "delivered_to_subnet"
+        ],
+        "forbidden_dispositions": [
+          "denied_in",
+          "denied_out",
+          "no_route",
+          "null_routed",
+          "loop",
+          "neighbor_unreachable"
+        ]
+      }
+    },
+    {
+      "question": "reachability",
+      "params": {
+        "start_node": "r-ios-core1",
+        "start_interface": "GigabitEthernet0/0",
+        "src_ip": "2001:db8:1::/64",
+        "dst_ip": "2001:db8:2::/64",
+        "ip_protocol": "tcp",
+        "dst_port": 22
+      },
+      "expect": {
+        "min_rows": 1,
+        "dispositions": [
+          "denied_in"
+        ],
+        "forbidden_dispositions": [
+          "accepted",
+          "delivered_to_subnet",
+          "exits_network"
+        ]
+      }
+    },
+    {
+      "question": "traceroute",
+      "params": {
+        "start_node": "r-ios-core1",
+        "start_interface": "GigabitEthernet0/4",
+        "src_ip": "10.80.1.10",
+        "dst_ip": "10.80.2.10",
+        "ip_protocol": "tcp",
+        "dst_port": 443
+      },
+      "expect": {
+        "disposition": "delivered_to_subnet"
+      }
+    },
+    {
+      "question": "traceroute",
+      "params": {
+        "start_node": "r-ios-core1",
+        "start_interface": "GigabitEthernet0/4",
+        "src_ip": "10.80.1.10",
+        "dst_ip": "10.80.2.10",
+        "ip_protocol": "tcp",
+        "dst_port": 22
+      },
+      "expect": {
+        "disposition": "denied_in"
+      }
+    },
+    {
+      "question": "filter_line_reachability",
+      "params": {
+        "nodes": [
+          "linux-v6-gw",
+          "r-ios-core1"
+        ]
+      },
+      "expect": {
+        "min_rows": 0
+      }
+    },
+    {
+      "question": "test_filters",
+      "params": {
+        "nodes": [
+          "r-ios-core1"
+        ],
+        "filters": [
+          "ACL_CORE_IN"
+        ],
+        "src_ip": "10.80.1.10",
+        "dst_ip": "10.80.2.10",
+        "ip_protocol": "tcp",
+        "dst_port": 443
+      },
+      "expect": {
+        "row_count": 1
+      }
+    },
+    {
+      "question": "test_filters",
+      "params": {
+        "nodes": [
+          "linux-v6-gw"
+        ],
+        "src_ip": "2001:db8:1::10",
+        "dst_ip": "2001:db8:2::10",
+        "ip_protocol": "tcp",
+        "dst_port": 443
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "question": "search_filters",
+      "params": {
+        "nodes": [
+          "linux-v6-gw"
+        ],
+        "action": "permit",
+        "src_ip": "2001:db8:1::/64",
+        "dst_ip": "2001:db8:2::/64",
+        "ip_protocol": "tcp",
+        "dst_port": 443
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "question": "multipath_consistency",
+      "params": {},
+      "expect": {
+        "min_rows": 0
+      }
+    },
+    {
+      "question": "detect_loops",
+      "params": {},
+      "expect": {
+        "row_count": 0
+      }
+    },
+    {
+      "question": "bgp_session_compatibility",
+      "params": {},
+      "expect": {
+        "min_rows": 2
+      }
+    },
+    {
+      "question": "compare_peer_group_policies",
+      "params": {
+        "nodes": [
+          "oc-chain-pe"
+        ],
+        "peer_group_a": "CUST_CHAIN_A",
+        "peer_group_b": "NONEXISTENT_PG",
+        "direction": "in"
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "question": "compare_peer_group_policies",
+      "params": {
+        "nodes": [
+          "oc-chain-pe"
+        ],
+        "peer_group_a": "CUST_CHAIN_A",
+        "peer_group_b": "NO_POL",
+        "direction": "out"
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "question": "compare_route_policies",
+      "params": {
+        "nodes": [
+          "r-ios-core1"
+        ],
+        "policy_a": "RM_TAG_A",
+        "policy_b": "RM_TAG_B"
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "question": "compare_route_policies",
+      "params": {
+        "nodes": [
+          "r-ios-core1"
+        ],
+        "policy_a": "RM_TAG_ZERO",
+        "policy_b": "RM_TAG_B"
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "question": "compare_route_policies",
+      "params": {
+        "nodes": [
+          "r-ios-core1"
+        ],
+        "policy_a": "RM_ORIG_A",
+        "policy_b": "RM_ORIG_NONE"
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "question": "compare_route_policies",
+      "params": {
+        "nodes": [
+          "r-ios-core1"
+        ],
+        "policy_a": "RM_V6_A",
+        "policy_b": "RM_V6_B",
+        "input_constraints": {
+          "prefixes": [
+            {
+              "prefix": "2001:db8:50::/48",
+              "min_len": 48,
+              "max_len": 64
+            }
+          ]
+        }
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "question": "search_route_policies",
+      "params": {
+        "nodes": [
+          "r-xr-pe2"
+        ],
+        "policies": [
+          "XR_AUTO_MAIN"
+        ],
+        "action": "permit",
+        "input_constraints": {
+          "prefixes": [
+            {
+              "prefix": "10.50.0.0/16",
+              "min_len": 16,
+              "max_len": 24
+            }
+          ],
+          "as_path_regex": "_65200_"
+        },
+        "output_constraints": {
+          "local_preference": {
+            "start": 240,
+            "end": 240
+          },
+          "med": {
+            "start": 40,
+            "end": 40
+          },
+          "tag": {
+            "start": 77,
+            "end": 77
+          }
+        }
+      },
+      "expect": {
+        "row_count": 1
+      }
+    },
+    {
+      "question": "compare_route_policies",
+      "params": {
+        "nodes": [
+          "r-xr-pe2"
+        ],
+        "policy_a": "XR_AUTO_MAIN",
+        "policy_b": "XR_AUTO_ALT"
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "question": "test_filters",
+      "params": {
+        "nodes": [
+          "r-ios-core1"
+        ],
+        "filters": [
+          "V6_CORE_IN"
+        ],
+        "src_ip": "10.80.1.10",
+        "dst_ip": "10.80.2.10",
+        "ip_protocol": "tcp",
+        "dst_port": 443
+      },
+      "expect": {
+        "row_count": 0
+      }
+    },
+    {
+      "question": "test_filters",
+      "params": {
+        "nodes": [
+          "r-ios-core1"
+        ],
+        "filters": [
+          "ACL_CORE_IN"
+        ],
+        "src_ip": "2001:db8:1::10",
+        "dst_ip": "2001:db8:2::10",
+        "ip_protocol": "tcp",
+        "dst_port": 443
+      },
+      "expect": {
+        "row_count": 0
+      }
+    },
+    {
+      "question": "search_route_policies",
+      "params": {
+        "nodes": [
+          "r-eos-leaf1"
+        ],
+        "policies": [
+          "RM_EOS_REPLACE"
+        ],
+        "action": "permit",
+        "input_constraints": {
+          "prefixes": [
+            {
+              "prefix": "10.50.0.0/16",
+              "min_len": 16,
+              "max_len": 24
+            }
+          ],
+          "as_path_regex": "^65100_"
+        }
+      },
+      "expect": {
+        "row_count": 1
+      }
+    },
+    {
+      "question": "compare_route_policies",
+      "params": {
+        "nodes": [
+          "r-eos-leaf1"
+        ],
+        "policy_a": "RM_EOS_REPLACE",
+        "policy_b": "RM_EOS_B"
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "question": "search_route_policies",
+      "params": {
+        "nodes": [
+          "r-ios-core1"
+        ],
+        "policies": [
+          "RM_AUTO_ASPATH"
+        ],
+        "action": "permit",
+        "input_constraints": {
+          "prefixes": [
+            {
+              "prefix": "10.50.0.0/16",
+              "min_len": 16,
+              "max_len": 24
+            }
+          ],
+          "as_path_regex": "^65100_"
+        }
+      },
+      "expect": {
+        "row_count": 1
+      }
+    },
+    {
+      "question": "compare_route_policies",
+      "params": {
+        "nodes": [
+          "r-ios-core1"
+        ],
+        "policy_a": "RM_AUTO_ASPATH",
+        "policy_b": "RM_LP_B"
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    }
+  ],
+  "perturbations": [
+    {
+      "id": "flip_remove_edge_default_originate_condition",
+      "condition": "default_originate_condition_met",
+      "replace_cli": {
+        "device": "r-ios-edge2",
+        "target": "interface GigabitEthernet0/2\n  ip address 10.91.0.1 255.255.255.0\n",
+        "replacement": "interface GigabitEthernet0/2\n  ip address 10.91.0.1 255.255.255.0\n  shutdown\n"
+      },
+      "checks": [
+        {
+          "question": "routes",
+          "params": {
+            "nodes": [
+              "r-ios-core1"
+            ],
+            "prefix": "0.0.0.0/0"
+          },
+          "expect": {
+            "row_count": 0
+          }
+        }
+      ]
+    },
+    {
+      "id": "flip_drop_v6_https_on_linux_gw",
+      "condition": "nft_v6_direct_permit",
+      "replace_cli": {
+        "device": "linux-v6-gw",
+        "target": "    iifname \"eth0\" ip6 saddr 2001:db8:1::/64 ip6 daddr 2001:db8:2::/64 tcp dport 443 accept\n",
+        "replacement": ""
+      },
+      "checks": [
+        {
+          "question": "traceroute",
+          "params": {
+            "start_node": "linux-v6-gw",
+            "start_interface": "eth0",
+            "src_ip": "2001:db8:1::10",
+            "dst_ip": "2001:db8:2::10",
+            "ip_protocol": "tcp",
+            "dst_port": 443
+          },
+          "expect": {
+            "disposition": "denied_in"
+          }
+        }
+      ]
+    },
+    {
+      "id": "flip_align_oc_peer_group_chains",
+      "condition": "oc_chain_equivalence",
+      "replace_cli": {
+        "device": "oc-chain-pe",
+        "target": "\"import-policy\": [\"POL_STEP1\", \"POL_STEP3\"]",
+        "replacement": "\"import-policy\": [\"POL_STEP1\", \"POL_STEP2\"]"
+      },
+      "checks": [
+        {
+          "question": "compare_peer_group_policies",
+          "params": {
+            "nodes": [
+              "oc-chain-pe"
+            ],
+            "peer_group_a": "CUST_CHAIN_A",
+            "peer_group_b": "CUST_CHAIN_B",
+            "direction": "in"
+          },
+          "expect": {
+            "row_count": 0
+          }
+        }
+      ]
+    }
+  ]
+}

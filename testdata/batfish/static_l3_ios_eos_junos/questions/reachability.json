@@ -1,0 +1,21 @@
+{
+  "class": "org.batfish.question.reachability.ReachabilityQuestion",
+  "actions": [
+    "ACCEPTED",
+    "NULL_ROUTED"
+  ],
+  "differential": false,
+  "headers": {
+    "dstIps": "203.0.113.129/32,203.0.113.192/26",
+    "ipProtocols": [
+      "TCP"
+    ]
+  },
+  "instance": {
+    "description": "Verify r1-ios reaches r3-junos loopback and hits Null0 on r2-eos for 203.0.113.192/26",
+    "instanceName": "reachability_r1_to_r3_and_null"
+  },
+  "pathConstraints": {
+    "startLocation": "r1-ios"
+  }
+}

@@ -1,0 +1,18 @@
+{
+  "class": "org.batfish.question.traceroute.TracerouteQuestion",
+  "differential": false,
+  "headers": {
+    "dstIps": "203.0.113.10",
+    "dstPorts": "443",
+    "ipProtocols": [
+      "TCP"
+    ],
+    "srcIps": "192.0.2.10",
+    "srcPorts": "49152"
+  },
+  "instance": {
+    "description": "Trace TCP/443 from host1 across IOS, EOS, and Junos to host2",
+    "instanceName": "traceroute_host1_to_host2"
+  },
+  "startLocation": "host1"
+}

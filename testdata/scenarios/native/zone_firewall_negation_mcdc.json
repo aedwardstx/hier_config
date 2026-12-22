@@ -1,0 +1,419 @@
+{
+  "schema_version": 1,
+  "name": "zone_firewall_negation_mcdc",
+  "description": "FortiOS DMZ zone firewall paired with a DMZ server router verifying single-flip MC/DC perturbations for srcaddr-negate, dstaddr-negate, service-negate, and accept vs deny action with positive and negative traceroute and symbolic reachability checks.",
+  "provenance": {
+    "source": "native",
+    "license": "Apache-2.0"
+  },
+  "require_identical_neutral_emit": true,
+  "devices": [
+    {
+      "name": "fgt-dmz",
+      "platform": "FORTINET_FORTIOS",
+      "config": "config system global\n  set hostname \"fgt-dmz\"\nconfig system interface\n  edit \"port1\"\n    set ip 10.100.1.1 255.255.255.0\n  edit \"port2\"\n    set ip 10.200.1.1 255.255.255.0\nconfig firewall address\n  edit \"corp-net\"\n    set type ipmask\n    set subnet 10.100.1.0 255.255.255.0\n  edit \"dmz-web\"\n    set type ipmask\n    set subnet 10.200.2.0 255.255.255.0\nconfig router static\n  edit 1\n    set dst 10.200.2.0 255.255.255.0\n    set gateway 10.200.1.2\n    set device \"port2\"\n  edit 2\n    set dst 10.200.3.0 255.255.255.0\n    set gateway 10.200.1.2\n    set device \"port2\"\nconfig system zone\n  edit \"DMZ\"\n    set interface \"port2\"\n  edit \"TRUST\"\n    set interface \"port1\"\nconfig firewall policy\n  edit 1\n    set name \"allow-trust-to-dmz\"\n    set srcintf \"TRUST\"\n    set dstintf \"DMZ\"\n    set srcaddr \"corp-net\"\n    set dstaddr \"dmz-web\"\n    set service \"HTTPS\"\n    set action accept\n"
+    },
+    {
+      "name": "dmz-srv",
+      "platform": "CISCO_IOS",
+      "config": "hostname dmz-srv\ninterface GigabitEthernet0/0\n  ip address 10.200.1.2 255.255.255.0\ninterface Loopback0\n  ip address 10.200.2.10 255.255.255.255\ninterface Loopback1\n  ip address 10.200.3.10 255.255.255.255\nip route 0.0.0.0 0.0.0.0 10.200.1.1\n"
+    }
+  ],
+  "layer1_edges": [
+    {
+      "node1": "fgt-dmz",
+      "iface1": "port2",
+      "node2": "dmz-srv",
+      "iface2": "GigabitEthernet0/0"
+    }
+  ],
+  "checks": [
+    {
+      "question": "traceroute",
+      "params": {
+        "start_node": "fgt-dmz",
+        "start_interface": "port1",
+        "src_ip": "10.100.1.50",
+        "dst_ip": "10.200.2.10",
+        "ip_protocol": "tcp",
+        "dst_port": 443
+      },
+      "expect": {
+        "disposition": "accepted"
+      }
+    },
+    {
+      "question": "traceroute",
+      "params": {
+        "start_node": "fgt-dmz",
+        "start_interface": "port1",
+        "src_ip": "10.100.99.50",
+        "dst_ip": "10.200.2.10",
+        "ip_protocol": "tcp",
+        "dst_port": 443
+      },
+      "expect": {
+        "disposition": "denied_out"
+      }
+    },
+    {
+      "question": "traceroute",
+      "params": {
+        "start_node": "fgt-dmz",
+        "start_interface": "port1",
+        "src_ip": "10.100.1.50",
+        "dst_ip": "10.200.3.10",
+        "ip_protocol": "tcp",
+        "dst_port": 443
+      },
+      "expect": {
+        "disposition": "denied_out"
+      }
+    },
+    {
+      "question": "traceroute",
+      "params": {
+        "start_node": "fgt-dmz",
+        "start_interface": "port1",
+        "src_ip": "10.100.1.50",
+        "dst_ip": "10.200.2.10",
+        "ip_protocol": "tcp",
+        "dst_port": 22
+      },
+      "expect": {
+        "disposition": "denied_out"
+      }
+    },
+    {
+      "question": "reachability",
+      "params": {
+        "start_node": "fgt-dmz",
+        "start_interface": "port1",
+        "src_ip": "10.100.1.0/24",
+        "dst_ip": "10.200.2.10/32",
+        "ip_protocol": "tcp",
+        "dst_port": 443
+      },
+      "expect": {
+        "mode": "exact",
+        "row_count": 1,
+        "rows": [
+          {
+            "disposition": "accepted"
+          }
+        ]
+      }
+    },
+    {
+      "question": "reachability",
+      "params": {
+        "start_node": "fgt-dmz",
+        "start_interface": "port1",
+        "src_ip": "10.100.1.0/24",
+        "dst_ip": "10.200.2.10/32",
+        "ip_protocol": "tcp",
+        "dst_port": 22
+      },
+      "expect": {
+        "mode": "exact",
+        "row_count": 1,
+        "rows": [
+          {
+            "disposition": "denied_out"
+          }
+        ]
+      }
+    },
+    {
+      "question": "unknowns_ledger",
+      "params": {},
+      "expect": {
+        "verdict": "proven"
+      }
+    }
+  ],
+  "perturbations": [
+    {
+      "id": "flip_srcaddr_negate",
+      "condition": "srcaddr_negate_disabled",
+      "replace_cli": {
+        "device": "fgt-dmz",
+        "target": "    set srcaddr \"corp-net\"",
+        "replacement": "    set srcaddr \"corp-net\"\n    set srcaddr-negate enable"
+      },
+      "checks": [
+        {
+          "question": "traceroute",
+          "params": {
+            "start_node": "fgt-dmz",
+            "start_interface": "port1",
+            "src_ip": "10.100.1.50",
+            "dst_ip": "10.200.2.10",
+            "ip_protocol": "tcp",
+            "dst_port": 443
+          },
+          "expect": {
+            "disposition": "denied_out"
+          }
+        },
+        {
+          "question": "traceroute",
+          "params": {
+            "start_node": "fgt-dmz",
+            "start_interface": "port1",
+            "src_ip": "10.100.99.50",
+            "dst_ip": "10.200.2.10",
+            "ip_protocol": "tcp",
+            "dst_port": 443
+          },
+          "expect": {
+            "disposition": "accepted"
+          }
+        },
+        {
+          "question": "reachability",
+          "params": {
+            "start_node": "fgt-dmz",
+            "start_interface": "port1",
+            "src_ip": "10.100.1.0/24",
+            "dst_ip": "10.200.2.10/32",
+            "ip_protocol": "tcp",
+            "dst_port": 443
+          },
+          "expect": {
+            "mode": "exact",
+            "row_count": 1,
+            "rows": [
+              {
+                "disposition": "denied_out"
+              }
+            ]
+          }
+        },
+        {
+          "question": "reachability",
+          "params": {
+            "start_node": "fgt-dmz",
+            "start_interface": "port1",
+            "src_ip": "10.100.99.0/24",
+            "dst_ip": "10.200.2.10/32",
+            "ip_protocol": "tcp",
+            "dst_port": 443
+          },
+          "expect": {
+            "mode": "exact",
+            "row_count": 1,
+            "rows": [
+              {
+                "disposition": "accepted"
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "flip_dstaddr_negate",
+      "condition": "dstaddr_negate_disabled",
+      "replace_cli": {
+        "device": "fgt-dmz",
+        "target": "    set dstaddr \"dmz-web\"",
+        "replacement": "    set dstaddr \"dmz-web\"\n    set dstaddr-negate enable"
+      },
+      "checks": [
+        {
+          "question": "traceroute",
+          "params": {
+            "start_node": "fgt-dmz",
+            "start_interface": "port1",
+            "src_ip": "10.100.1.50",
+            "dst_ip": "10.200.2.10",
+            "ip_protocol": "tcp",
+            "dst_port": 443
+          },
+          "expect": {
+            "disposition": "denied_out"
+          }
+        },
+        {
+          "question": "traceroute",
+          "params": {
+            "start_node": "fgt-dmz",
+            "start_interface": "port1",
+            "src_ip": "10.100.1.50",
+            "dst_ip": "10.200.3.10",
+            "ip_protocol": "tcp",
+            "dst_port": 443
+          },
+          "expect": {
+            "disposition": "accepted"
+          }
+        },
+        {
+          "question": "reachability",
+          "params": {
+            "start_node": "fgt-dmz",
+            "start_interface": "port1",
+            "src_ip": "10.100.1.0/24",
+            "dst_ip": "10.200.2.10/32",
+            "ip_protocol": "tcp",
+            "dst_port": 443
+          },
+          "expect": {
+            "mode": "exact",
+            "row_count": 1,
+            "rows": [
+              {
+                "disposition": "denied_out"
+              }
+            ]
+          }
+        },
+        {
+          "question": "reachability",
+          "params": {
+            "start_node": "fgt-dmz",
+            "start_interface": "port1",
+            "src_ip": "10.100.1.0/24",
+            "dst_ip": "10.200.3.10/32",
+            "ip_protocol": "tcp",
+            "dst_port": 443
+          },
+          "expect": {
+            "mode": "exact",
+            "row_count": 1,
+            "rows": [
+              {
+                "disposition": "accepted"
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "flip_service_negate",
+      "condition": "service_negate_disabled",
+      "replace_cli": {
+        "device": "fgt-dmz",
+        "target": "    set service \"HTTPS\"",
+        "replacement": "    set service \"HTTPS\"\n    set service-negate enable"
+      },
+      "checks": [
+        {
+          "question": "traceroute",
+          "params": {
+            "start_node": "fgt-dmz",
+            "start_interface": "port1",
+            "src_ip": "10.100.1.50",
+            "dst_ip": "10.200.2.10",
+            "ip_protocol": "tcp",
+            "dst_port": 443
+          },
+          "expect": {
+            "disposition": "denied_out"
+          }
+        },
+        {
+          "question": "traceroute",
+          "params": {
+            "start_node": "fgt-dmz",
+            "start_interface": "port1",
+            "src_ip": "10.100.1.50",
+            "dst_ip": "10.200.2.10",
+            "ip_protocol": "tcp",
+            "dst_port": 22
+          },
+          "expect": {
+            "disposition": "accepted"
+          }
+        },
+        {
+          "question": "reachability",
+          "params": {
+            "start_node": "fgt-dmz",
+            "start_interface": "port1",
+            "src_ip": "10.100.1.0/24",
+            "dst_ip": "10.200.2.10/32",
+            "ip_protocol": "tcp",
+            "dst_port": 443
+          },
+          "expect": {
+            "mode": "exact",
+            "row_count": 1,
+            "rows": [
+              {
+                "disposition": "denied_out"
+              }
+            ]
+          }
+        },
+        {
+          "question": "reachability",
+          "params": {
+            "start_node": "fgt-dmz",
+            "start_interface": "port1",
+            "src_ip": "10.100.1.0/24",
+            "dst_ip": "10.200.2.10/32",
+            "ip_protocol": "tcp",
+            "dst_port": 22
+          },
+          "expect": {
+            "mode": "exact",
+            "row_count": 1,
+            "rows": [
+              {
+                "disposition": "accepted"
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "flip_action_deny",
+      "condition": "policy_action_accept",
+      "replace_cli": {
+        "device": "fgt-dmz",
+        "target": "    set action accept",
+        "replacement": "    set action deny"
+      },
+      "checks": [
+        {
+          "question": "traceroute",
+          "params": {
+            "start_node": "fgt-dmz",
+            "start_interface": "port1",
+            "src_ip": "10.100.1.50",
+            "dst_ip": "10.200.2.10",
+            "ip_protocol": "tcp",
+            "dst_port": 443
+          },
+          "expect": {
+            "disposition": "denied_out"
+          }
+        },
+        {
+          "question": "reachability",
+          "params": {
+            "start_node": "fgt-dmz",
+            "start_interface": "port1",
+            "src_ip": "10.100.1.0/24",
+            "dst_ip": "10.200.2.10/32",
+            "ip_protocol": "tcp",
+            "dst_port": 443
+          },
+          "expect": {
+            "mode": "exact",
+            "row_count": 1,
+            "rows": [
+              {
+                "disposition": "denied_out"
+              }
+            ]
+          }
+        }
+      ]
+    }
+  ]
+}

@@ -1,189 +1,151 @@
 """Tests for Aruba AOS-CX config views."""
 
+from collections.abc import Callable
 from ipaddress import IPv4Address, IPv4Interface
 
-from hier_config import HConfig, Platform, get_hconfig_view
+import pytest
+
+from hier_config import Platform
 from hier_config.platforms.aruba_aoscx.view import ConfigViewInterfaceArubaAOSCX
 from hier_config.platforms.models import InterfaceDot1qMode, InterfaceDuplex, Vlan
 from hier_config.platforms.view_base import HConfigViewBase
 
-
-def _view_from_config(config_text: str = "") -> HConfigViewBase:
-    return get_hconfig_view(HConfig.from_text(Platform.ARUBA_AOSCX, config_text))
+from ._helpers import make_view
 
 
-def _interface_view(
-    view: HConfigViewBase,
+def _view(config_text: str = "") -> HConfigViewBase:
+    return make_view(Platform.ARUBA_AOSCX, config_text)
+
+
+def _iface(view: HConfigViewBase, name: str) -> ConfigViewInterfaceArubaAOSCX:
+    iv = view.interface_view_by_name(name)
+    assert isinstance(iv, ConfigViewInterfaceArubaAOSCX)
+    return iv
+
+
+_IFACE_CASES: tuple[
+    tuple[str, str, Callable[[ConfigViewInterfaceArubaAOSCX], object], object], ...
+] = (
+    (
+        (
+            "interface 1/1/1\n    description Uplink to Core\n    no shutdown\n"
+            "    vlan trunk native 10\n    vlan trunk allowed 20,21,26\n    vrf attach CUSTOMER\n"
+        ),
+        "1/1/1",
+        lambda iv: (
+            iv.description,
+            iv.enabled,
+            iv.native_vlan,
+            iv.tagged_vlans,
+            iv.vrf,
+            iv.dot1q_mode,
+        ),
+        (
+            "Uplink to Core",
+            True,
+            10,
+            (20, 21, 26),
+            "CUSTOMER",
+            InterfaceDot1qMode.TAGGED,
+        ),
+    ),
+    (
+        "interface 1/1/2\n    shutdown\n    vlan access 25\n",
+        "1/1/2",
+        lambda iv: (iv.enabled, iv.native_vlan, iv.dot1q_mode),
+        (False, 25, InterfaceDot1qMode.ACCESS),
+    ),
+    (
+        "interface 1/1/3\n    description unconfigured\n",
+        "1/1/3",
+        lambda iv: iv.enabled,
+        False,
+    ),
+    (
+        "interface 1/1/1\n    vlan trunk allowed 10\n    vlan trunk allowed 10-12-13\n",
+        "1/1/1",
+        lambda iv: iv.tagged_vlans,
+        (10,),
+    ),
+    (
+        "interface vlan 25\n    ip address 10.25.0.1/24\n",
+        "vlan 25",
+        lambda iv: (iv.is_svi, list(iv.ipv4_interfaces)),
+        (True, [IPv4Interface("10.25.0.1/24")]),
+    ),
+    (
+        "interface 1/1/1\n",
+        "1/1/1",
+        lambda iv: (
+            iv.duplex,
+            iv.speed,
+            iv.poe,
+            iv.nac_max_dot1x_clients,
+            iv.nac_max_mab_clients,
+        ),
+        (InterfaceDuplex.AUTO, None, True, None, None),
+    ),
+)
+
+
+@pytest.mark.parametrize(("config_text", "name", "getter", "expected"), _IFACE_CASES)
+def test_interface_view_properties(
+    config_text: str,
     name: str,
-) -> ConfigViewInterfaceArubaAOSCX:
-    interface_view = view.interface_view_by_name(name)
-    assert isinstance(interface_view, ConfigViewInterfaceArubaAOSCX)
-    return interface_view
+    getter: Callable[[ConfigViewInterfaceArubaAOSCX], object],
+    expected: object,
+) -> None:
+    assert getter(_iface(_view(config_text), name)) == expected
 
 
-def test_hostname() -> None:
-    view = _view_from_config("hostname CX-LEAF-01\n")
+def test_device_and_bundle_views() -> None:
+    assert _view("hostname CX-LEAF-01\n").hostname == "cx-leaf-01"
+    assert _view(
+        "interface 1/1/1\n    vlan trunk allowed 10\n    vlan trunk allowed 10-12-13\n"
+    ).vlan_ids == frozenset({10})
+    assert _view("ip route 0.0.0.0/0 10.25.0.254\n").ipv4_default_gw == IPv4Address(
+        "10.25.0.254"
+    )
+    assert list(
+        _view(
+            "vlan 20\n    name SERVERS\ninterface 1/1/1\n    vlan trunk allowed 25\ninterface 1/1/2\n    vlan access 30\n"
+        ).vlans
+    ) == [Vlan(id=20, name="SERVERS"), Vlan(id=25, name=None), Vlan(id=30, name=None)]
 
-    assert view.hostname == "cx-leaf-01"
-
-
-def test_interface_properties() -> None:
-    view = _view_from_config(
-        """
-interface 1/1/1
-    description Uplink to Core
-    no shutdown
-    vlan trunk native 10
-    vlan trunk allowed 20,21,26
-    vrf attach CUSTOMER
-"""
+    v1 = _view(
+        "interface lag 48\n    description UPLINK LAG\ninterface 1/1/47\n    lag 48\ninterface 1/1/48\n    lag 48\n"
+    )
+    b1, m1 = _iface(v1, "lag 48"), _iface(v1, "1/1/47")
+    assert (
+        b1.is_bundle,
+        b1.bundle_id,
+        tuple(b1.bundle_member_interfaces),
+        m1.bundle_name,
+        m1.parent_name,
+    ) == (
+        True,
+        "48",
+        ("1/1/47", "1/1/48"),
+        "lag 48",
+        "lag 48",
     )
 
-    interface_view = _interface_view(view, "1/1/1")
-    assert interface_view.description == "Uplink to Core"
-    assert interface_view.enabled is True
-    assert interface_view.native_vlan == 10
-    assert interface_view.tagged_vlans == (20, 21, 26)
-    assert interface_view.vrf == "CUSTOMER"
-    assert interface_view.dot1q_mode == InterfaceDot1qMode.TAGGED
-
-
-def test_access_interface_properties() -> None:
-    view = _view_from_config(
-        """
-interface 1/1/2
-    shutdown
-    vlan access 25
-"""
+    v2 = _view(
+        "interface lag 1 multi-chassis\n    description Test-Server\ninterface 1/1/1\n    lag 1\n"
     )
-
-    interface_view = _interface_view(view, "1/1/2")
-    assert interface_view.enabled is False
-    assert interface_view.native_vlan == 25
-    assert interface_view.dot1q_mode == InterfaceDot1qMode.ACCESS
-
-
-def test_interface_enabled_defaults_to_down() -> None:
-    # AOS-CX ports are admin-down by default: with neither `shutdown` nor
-    # `no shutdown` present, `enabled` must be False, not True.
-    view = _view_from_config(
-        """
-interface 1/1/3
-    description unconfigured
-"""
+    b2, m2 = _iface(v2, "lag 1 multi-chassis"), _iface(v2, "1/1/1")
+    assert (
+        b2.is_bundle,
+        b2.bundle_id,
+        b2.bundle_name,
+        tuple(b2.bundle_member_interfaces),
+        m2.bundle_id,
+        m2.parent_name,
+    ) == (
+        True,
+        "1",
+        "lag 1",
+        ("1/1/1",),
+        "1",
+        "lag 1",
     )
-
-    interface_view = _interface_view(view, "1/1/3")
-    assert interface_view.enabled is False
-
-
-def test_view_tolerates_malformed_trunk_vlan_spec() -> None:
-    # A malformed spec the driver leaves collapsed (e.g. 10-12-13) must not
-    # surface a bare ValueError from the view; the parseable VLANs still come
-    # through and the bad one is skipped.
-    view = _view_from_config(
-        """
-interface 1/1/1
-    vlan trunk allowed 10
-    vlan trunk allowed 10-12-13
-"""
-    )
-
-    interface_view = _interface_view(view, "1/1/1")
-    assert interface_view.tagged_vlans == (10,)
-    assert view.vlan_ids == frozenset({10})
-
-
-def test_ip_properties() -> None:
-    view = _view_from_config(
-        """
-interface vlan 25
-    ip address 10.25.0.1/24
-ip route 0.0.0.0/0 10.25.0.254
-"""
-    )
-
-    interface_view = _interface_view(view, "vlan 25")
-    assert interface_view.is_svi is True
-    assert list(interface_view.ipv4_interfaces) == [IPv4Interface("10.25.0.1/24")]
-    assert view.ipv4_default_gw == IPv4Address("10.25.0.254")
-
-
-def test_vlan_properties() -> None:
-    view = _view_from_config(
-        """
-vlan 20
-    name SERVERS
-interface 1/1/1
-    vlan trunk allowed 25
-interface 1/1/2
-    vlan access 30
-"""
-    )
-
-    assert list(view.vlans) == [
-        Vlan(id=20, name="SERVERS"),
-        Vlan(id=25, name=None),
-        Vlan(id=30, name=None),
-    ]
-
-
-def test_bundle_properties() -> None:
-    view = _view_from_config(
-        """
-interface lag 48
-    description UPLINK LAG
-interface 1/1/47
-    lag 48
-interface 1/1/48
-    lag 48
-"""
-    )
-
-    bundle_view = _interface_view(view, "lag 48")
-    member_view = _interface_view(view, "1/1/47")
-    assert bundle_view.is_bundle is True
-    assert bundle_view.bundle_id == "48"
-    assert tuple(bundle_view.bundle_member_interfaces) == ("1/1/47", "1/1/48")
-    assert member_view.bundle_name == "lag 48"
-    assert member_view.parent_name == "lag 48"
-
-
-def test_bundle_properties_multi_chassis() -> None:
-    # Multi-word LAG names ("lag 1 multi-chassis") must still resolve the numeric
-    # bundle id, not the trailing "multi-chassis" word.
-    view = _view_from_config(
-        """
-interface lag 1 multi-chassis
-    description Test-Server
-interface 1/1/1
-    lag 1
-"""
-    )
-
-    bundle_view = _interface_view(view, "lag 1 multi-chassis")
-    member_view = _interface_view(view, "1/1/1")
-    assert bundle_view.is_bundle is True
-    assert bundle_view.bundle_id == "1"
-    assert bundle_view.bundle_name == "lag 1"
-    assert tuple(bundle_view.bundle_member_interfaces) == ("1/1/1",)
-    assert member_view.bundle_id == "1"
-    assert member_view.parent_name == "lag 1"
-
-
-def test_duplex_speed_and_poe_defaults() -> None:
-    view = _view_from_config("interface 1/1/1\n")
-
-    interface_view = _interface_view(view, "1/1/1")
-    assert interface_view.duplex == InterfaceDuplex.AUTO
-    assert interface_view.speed is None
-    assert interface_view.poe is True
-
-
-def test_unsupported_nac_client_limits() -> None:
-    """AOS-CX does not express per-port client limits, so they read as None."""
-    view = _view_from_config("interface 1/1/1\n")
-
-    interface_view = _interface_view(view, "1/1/1")
-    assert interface_view.nac_max_dot1x_clients is None
-    assert interface_view.nac_max_mab_clients is None

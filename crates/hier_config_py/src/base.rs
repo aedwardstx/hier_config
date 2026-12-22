@@ -140,6 +140,34 @@ impl PyHConfigBase {
         tree.set_text(self.node_id, text);
         Ok(())
     }
+
+    fn optional_interned_child(
+        &self,
+        py: Python<'_>,
+        id: Option<NodeId>,
+    ) -> PyResult<Option<Py<PyAny>>> {
+        id.map(|nid| SharedTree::get_or_create_child(&self.tree, py, nid, None).map(Py::into_any))
+            .transpose()
+    }
+
+    fn interned_children_iter(&self, py: Python<'_>, ids: Vec<NodeId>) -> PyResult<Py<PyAny>> {
+        let mut result = Vec::with_capacity(ids.len());
+        for id in ids {
+            result.push(SharedTree::get_or_create_child(&self.tree, py, id, None)?.into_any());
+        }
+        Ok(PyTuple::new(py, result)?.try_iter()?.into_any().unbind())
+    }
+
+    fn extract_same_tree_child(&self, child: &Bound<'_, PyAny>) -> PyResult<NodeId> {
+        let child_base = child.extract::<PyRef<'_, Self>>()?;
+        child_base.ensure_live()?;
+        if !Arc::ptr_eq(&self.tree, &child_base.tree) {
+            return Err(pyo3::exceptions::PyValueError::new_err(
+                "child belongs to another configuration",
+            ));
+        }
+        Ok(child_base.node_id)
+    }
 }
 
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
@@ -425,14 +453,7 @@ impl PyHConfigBase {
         &self,
         #[gen_stub(override_type(type_repr="HConfigChild", imports=()))] child: &Bound<'_, PyAny>,
     ) -> PyResult<()> {
-        let child_base = child.extract::<PyRef<'_, Self>>()?;
-        let child_node_id = child_base.node_id;
-        child_base.ensure_live()?;
-        if !Arc::ptr_eq(&self.tree, &child_base.tree) {
-            return Err(pyo3::exceptions::PyValueError::new_err(
-                "child belongs to another configuration",
-            ));
-        }
+        let child_node_id = self.extract_same_tree_child(child)?;
         {
             let mut tree = self.write_tree()?;
             ensure_live(&tree, child_node_id)?;
@@ -471,14 +492,7 @@ impl PyHConfigBase {
         &self,
         #[gen_stub(override_type(type_repr="HConfigChild", imports=()))] child: &Bound<'_, PyAny>,
     ) -> PyResult<()> {
-        let child_base = child.extract::<PyRef<'_, Self>>()?;
-        let child_node_id = child_base.node_id;
-        child_base.ensure_live()?;
-        if !Arc::ptr_eq(&self.tree, &child_base.tree) {
-            return Err(pyo3::exceptions::PyValueError::new_err(
-                "child belongs to another configuration",
-            ));
-        }
+        let child_node_id = self.extract_same_tree_child(child)?;
         let mut tree = self.write_tree()?;
         ensure_live(&tree, child_node_id)?;
         tree.move_child(child_node_id, self.node_id)
@@ -578,8 +592,7 @@ impl PyHConfigBase {
             my_tree
                 .arena
                 .get(self.node_id)
-                .map(|n| n.children.as_slice().to_vec())
-                .unwrap_or_default()
+                .map_or_default(|n| n.children.as_slice().to_vec())
         };
 
         for cid in child_ids {
@@ -613,18 +626,12 @@ impl PyHConfigBase {
         #[gen_stub(override_type(type_repr="str | None", imports=()))] re_search: Option<String>,
     ) -> PyResult<Option<Py<PyAny>>> {
         let rule = parse_match_rule(py, equals, startswith, endswith, contains, re_search)?;
-        let child_id = {
-            let tree = self.read_tree()?;
-            let matches = tree.get_children(self.node_id, &rule);
-            matches.into_iter().next()
-        };
-
-        if let Some(id) = child_id {
-            let child = SharedTree::get_or_create_child(&self.tree, py, id, None)?;
-            Ok(Some(child.into_any()))
-        } else {
-            Ok(None)
-        }
+        let child_id = self
+            .read_tree()?
+            .get_children(self.node_id, &rule)
+            .into_iter()
+            .next();
+        self.optional_interned_child(py, child_id)
     }
 
     #[pyo3(signature = (*, equals = None, startswith = None, endswith = None, contains = None, re_search = None))]
@@ -643,17 +650,8 @@ impl PyHConfigBase {
         #[gen_stub(override_type(type_repr="str | None", imports=()))] re_search: Option<String>,
     ) -> PyResult<Py<PyAny>> {
         let rule = parse_match_rule(py, equals, startswith, endswith, contains, re_search)?;
-        let child_ids = {
-            let tree = self.read_tree()?;
-            tree.get_children(self.node_id, &rule)
-        };
-
-        let mut result = Vec::with_capacity(child_ids.len());
-        for id in child_ids {
-            let child = SharedTree::get_or_create_child(&self.tree, py, id, None)?;
-            result.push(child.into_any());
-        }
-        Ok(PyTuple::new(py, result)?.try_iter()?.into_any().unbind())
+        let child_ids = self.read_tree()?.get_children(self.node_id, &rule);
+        self.interned_children_iter(py, child_ids)
     }
 
     #[gen_stub(override_return_type(type_repr="HConfigChild | None", imports=()))]
@@ -665,18 +663,12 @@ impl PyHConfigBase {
         match_rules: &Bound<'_, PyAny>,
     ) -> PyResult<Option<Py<PyAny>>> {
         let parsed_rules = parse_match_rules_seq(py, match_rules)?;
-        let child_id = {
-            let tree = self.read_tree()?;
-            let matches = tree.get_children_deep(self.node_id, &parsed_rules);
-            matches.into_iter().next()
-        };
-
-        if let Some(id) = child_id {
-            let child = SharedTree::get_or_create_child(&self.tree, py, id, None)?;
-            Ok(Some(child.into_any()))
-        } else {
-            Ok(None)
-        }
+        let child_id = self
+            .read_tree()?
+            .get_children_deep(self.node_id, &parsed_rules)
+            .into_iter()
+            .next();
+        self.optional_interned_child(py, child_id)
     }
 
     #[gen_stub(override_return_type(type_repr="collections.abc.Iterator[HConfigChild]", imports=("collections.abc")))]
@@ -688,31 +680,16 @@ impl PyHConfigBase {
         match_rules: &Bound<'_, PyAny>,
     ) -> PyResult<Py<PyAny>> {
         let parsed_rules = parse_match_rules_seq(py, match_rules)?;
-        let child_ids = {
-            let tree = self.read_tree()?;
-            tree.get_children_deep(self.node_id, &parsed_rules)
-        };
-
-        let mut result = Vec::with_capacity(child_ids.len());
-        for id in child_ids {
-            let child = SharedTree::get_or_create_child(&self.tree, py, id, None)?;
-            result.push(child.into_any());
-        }
-        Ok(PyTuple::new(py, result)?.try_iter()?.into_any().unbind())
+        let child_ids = self
+            .read_tree()?
+            .get_children_deep(self.node_id, &parsed_rules);
+        self.interned_children_iter(py, child_ids)
     }
 
     #[gen_stub(override_return_type(type_repr="collections.abc.Iterator[HConfigChild]", imports=("collections.abc")))]
     pub fn lineage(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
-        let lineage_ids = {
-            let tree = self.read_tree()?;
-            tree.lineage(self.node_id)
-        };
-        let mut result = Vec::with_capacity(lineage_ids.len());
-        for id in lineage_ids {
-            let child = SharedTree::get_or_create_child(&self.tree, py, id, None)?;
-            result.push(child.into_any());
-        }
-        Ok(PyTuple::new(py, result)?.try_iter()?.into_any().unbind())
+        let lineage_ids = self.read_tree()?.lineage(self.node_id);
+        self.interned_children_iter(py, lineage_ids)
     }
 
     #[pyo3(signature = (*, sectional_exiting = false))]

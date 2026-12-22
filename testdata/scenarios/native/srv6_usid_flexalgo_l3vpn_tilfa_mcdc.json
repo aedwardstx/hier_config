@@ -1,0 +1,92 @@
+{
+  "schema_version": 1,
+  "name": "srv6_usid_flexalgo_l3vpn_tilfa_mcdc",
+  "description": "End-to-end IOS-XR SRv6 uSID F3216, RFC 9252 BGP L3VPN uDT46, and RFC 9855 SRv6 TI-LFA verification",
+  "provenance": {
+    "source": "native",
+    "license": "Apache-2.0"
+  },
+  "devices": [
+    {
+      "name": "PE1",
+      "platform": "CISCO_XR",
+      "config": "hostname PE1\nvrf CUST_A\ninterface Loopback0\n ipv6 address fc00:0:1::1/128\ninterface Loopback10\n vrf CUST_A\n ipv4 address 192.168.10.1 255.255.255.255\ninterface GigabitEthernet0/0/0/0\n ipv6 address 2001:db8:12::1/64\ninterface GigabitEthernet0/0/0/1\n ipv6 address 2001:db8:14::1/64\nsegment-routing\n srv6\n  encapsulation\n   source-address fc00:0:1::1\n  formats\n   format usid-f3216\n  locators\n   locator MAIN\n    micro-segment behavior unode psp-usd\n    prefix fc00:0:1::/48\nrouter isis CORE\n net 49.0001.0010.0000.0001.00\n address-family ipv6 unicast\n  metric-style wide\n  segment-routing srv6\n   locator MAIN\n interface GigabitEthernet0/0/0/0\n  point-to-point\n  address-family ipv4 unicast\n   metric 10\n   fast-reroute per-prefix\n   fast-reroute per-prefix ti-lfa\n interface GigabitEthernet0/0/0/1\n  point-to-point\n  address-family ipv4 unicast\n   metric 50\nrouter bgp 65000\n bgp router-id 10.0.0.1\n vrf CUST_A\n  address-family ipv4 unicast\n   segment-routing srv6\n    locator MAIN\n    alloc mode per-vrf\n"
+    },
+    {
+      "name": "P1",
+      "platform": "CISCO_XR",
+      "config": "hostname P1\ninterface Loopback0\n ipv6 address fc00:0:2::1/128\ninterface GigabitEthernet0/0/0/0\n ipv6 address 2001:db8:12::2/64\ninterface GigabitEthernet0/0/0/1\n ipv6 address 2001:db8:23::1/64\nsegment-routing\n srv6\n  encapsulation\n   source-address fc00:0:2::1\n  locators\n   locator MAIN\n    micro-segment behavior unode psp-usd\n    prefix fc00:0:2::/48\nrouter isis CORE\n net 49.0001.0010.0000.0002.00\n address-family ipv6 unicast\n  metric-style wide\n  segment-routing srv6\n   locator MAIN\n interface GigabitEthernet0/0/0/0\n  point-to-point\n  address-family ipv4 unicast\n   metric 10\n interface GigabitEthernet0/0/0/1\n  point-to-point\n  address-family ipv4 unicast\n   metric 10\n"
+    },
+    {
+      "name": "PE2",
+      "platform": "CISCO_XR",
+      "config": "hostname PE2\nvrf CUST_A\ninterface Loopback0\n ipv6 address fc00:0:3::1/128\ninterface Loopback10\n vrf CUST_A\n ipv4 address 192.168.20.1 255.255.255.255\ninterface GigabitEthernet0/0/0/0\n ipv6 address 2001:db8:23::2/64\ninterface GigabitEthernet0/0/0/1\n ipv6 address 2001:db8:34::2/64\nsegment-routing\n srv6\n  encapsulation\n   source-address fc00:0:3::1\n  locators\n   locator MAIN\n    micro-segment behavior unode psp-usd\n    prefix fc00:0:3::/48\nrouter isis CORE\n net 49.0001.0010.0000.0003.00\n address-family ipv6 unicast\n  metric-style wide\n  segment-routing srv6\n   locator MAIN\n interface GigabitEthernet0/0/0/0\n  point-to-point\n  address-family ipv4 unicast\n   metric 10\n interface GigabitEthernet0/0/0/1\n  point-to-point\n  address-family ipv4 unicast\n   metric 50\nrouter bgp 65000\n bgp router-id 10.0.0.3\n vrf CUST_A\n  address-family ipv4 unicast\n   segment-routing srv6\n    locator MAIN\n    alloc mode per-vrf\n"
+    },
+    {
+      "name": "P2",
+      "platform": "CISCO_XR",
+      "config": "hostname P2\ninterface Loopback0\n ipv6 address fc00:0:4::1/128\ninterface GigabitEthernet0/0/0/0\n ipv6 address 2001:db8:14::2/64\ninterface GigabitEthernet0/0/0/1\n ipv6 address 2001:db8:34::1/64\nsegment-routing\n srv6\n  encapsulation\n   source-address fc00:0:4::1\n  locators\n   locator MAIN\n    micro-segment behavior unode psp-usd\n    prefix fc00:0:4::/48\nrouter isis CORE\n net 49.0001.0010.0000.0004.00\n address-family ipv6 unicast\n  metric-style wide\n  segment-routing srv6\n   locator MAIN\n interface GigabitEthernet0/0/0/0\n  point-to-point\n  address-family ipv4 unicast\n   metric 50\n interface GigabitEthernet0/0/0/1\n  point-to-point\n  address-family ipv4 unicast\n   metric 50\n"
+    }
+  ],
+  "checks": [
+    {
+      "question": "srv6_locators",
+      "params": {
+        "nodes": ["PE1"]
+      },
+      "expect": {
+        "row_count": 1,
+        "contains_rows": [
+          {
+            "node": "PE1",
+            "locator": "MAIN",
+            "prefix": "fc00:0:1::/48",
+            "is_usid": true,
+            "block_len": 32,
+            "node_len": 16
+          }
+        ]
+      }
+    },
+    {
+      "question": "srv6_sid_table",
+      "params": {
+        "nodes": ["PE2"]
+      },
+      "expect": {
+        "min_rows": 3,
+        "contains_rows": [
+          {
+            "node": "PE2",
+            "behavior": "uN",
+            "locator": "MAIN"
+          },
+          {
+            "node": "PE2",
+            "behavior": "uDT46",
+            "vrf": "CUST_A"
+          }
+        ]
+      }
+    },
+    {
+      "question": "srv6_ti_lfa_backups",
+      "params": {
+        "nodes": ["PE1"]
+      },
+      "expect": {
+        "min_rows": 1,
+        "contains_rows": [
+          {
+            "plr": "PE1",
+            "protected_iface": "GigabitEthernet0/0/0/0",
+            "backup_iface": "GigabitEthernet0/0/0/1",
+            "backup_neighbor": "P2",
+            "verified_loop_free": true,
+            "exceeds_msd": false
+          }
+        ]
+      }
+    }
+  ]
+}

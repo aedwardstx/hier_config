@@ -1,0 +1,61 @@
+{
+  "answerElements": [
+    {
+      "class": "org.batfish.datamodel.table.TableAnswerElement",
+      "metadata": {
+        "columnMetadata": [
+          {
+            "description": "Node name",
+            "isKey": true,
+            "isValue": false,
+            "name": "Node",
+            "schema": "Node"
+          },
+          {
+            "description": "Filter name",
+            "isKey": true,
+            "isValue": false,
+            "name": "Filter_Name",
+            "schema": "String"
+          },
+          {
+            "description": "Tested flow",
+            "isKey": true,
+            "isValue": false,
+            "name": "Flow",
+            "schema": "Flow"
+          },
+          {
+            "description": "Filter action",
+            "isKey": false,
+            "isValue": true,
+            "name": "Action",
+            "schema": "String"
+          },
+          {
+            "description": "Matched line index",
+            "isKey": false,
+            "isValue": true,
+            "name": "Line_Content",
+            "schema": "String"
+          }
+        ]
+      },
+      "rows": [
+        {
+          "Action": "PERMIT",
+          "Filter_Name": "EXT_EDGE_IN",
+          "Flow": {
+            "dstIp": "203.0.113.10",
+            "dstPort": 443,
+            "ipProtocol": "TCP",
+            "srcIp": "192.0.2.10",
+            "srcPort": 50000
+          },
+          "Line_Content": "10 permit tcp 192.0.2.0 0.0.0.255 203.0.113.0 0.0.0.255 eq 443",
+          "Node": "fw1-ios"
+        }
+      ]
+    }
+  ]
+}

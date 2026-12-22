@@ -1,0 +1,123 @@
+{
+  "schema_version": 1,
+  "name": "ring1_procurve_mgmt_nac_promotion_mcdc",
+  "description": "Synthetic non-confidential scenario verifying Ring 2 -> Ring 1 promotion of vendor-neutral management, routing, AAA, source-interface, DNS/NTP/timezone, and NAC user-role commands on HP ProCurve, Cisco IOS, Cisco NX-OS, and Aruba AOS-CX, while keeping genuine hardware/vendor directives in Ring 2.",
+  "provenance": {
+    "source": "native",
+    "license": "Apache-2.0"
+  },
+  "require_identical_neutral_emit": false,
+  "devices": [
+    {
+      "name": "procurve-ring1-01",
+      "platform": "HP_PROCURVE",
+      "render_targets": ["HP_PROCURVE", "CISCO_IOS"],
+      "config": "hostname \"procurve-ring1-01\"\nip routing\nfastboot\nallow-unsupported-transceiver\nencrypt-credentials\nhpe-anw-central disable\nactivate provision disable\nactivate software-update disable\nconsole idle-timeout 900\nip client-tracker\ntimesync ntp\nntp unicast\nntp enable\nntp server 198.51.100.123\ntime timezone -300\nip default-gateway 192.0.2.1\nip dns domain-name \"campus.example.net\"\nip dns server-address priority 1 198.51.100.53\nip dns server-address priority 2 198.51.100.54\nip source-interface syslog vlan 10\nip source-interface tacacs vlan 10\nip source-interface radius vlan 10\nip source-interface ntp vlan 10\nip source-interface ssh vlan 10\nlogging 198.51.100.20 udp 514\ntacacs-server timeout 5\naaa authentication login privilege-mode\naaa authentication ssh login tacacs local\naaa authentication ssh enable tacacs local\naaa authentication port-access eap-radius\naaa authorization commands auto\naaa accounting commands interim-update tacacs\naaa authorization user-role enable\naaa authorization user-role name \"CORP-VOICE\"\n  vlan-id 10\n  vlan-id-tagged 20\n  vlan-name \"USERS\"\n  vlan-name-tagged \"VOICE\"\n  captive-portal-profile \"guest-portal\"\n  reauth-period 7200\n  cached-reauth-period 3600\n  logoff-period 1800\naaa port-access authenticator active\naaa port-access authenticator 1\naaa port-access authenticator 1 client-limit 4\naaa port-access authenticator 1 retries 3\naaa port-access mac-based 1\naaa port-access mac-based 1 quiet-period 30\nvlan 10\n  name \"USERS\"\n  ip address 192.0.2.10 255.255.255.0\n  untagged 1-2\nvlan 20\n  name \"VOICE\"\n  voice\n  tagged 1\ninterface 1\n  name \"USER-PHONE\"\n  untagged vlan 10\n  tagged vlan 20\n"
+    },
+    {
+      "name": "ios-ring1-01",
+      "platform": "CISCO_IOS",
+      "render_targets": ["CISCO_IOS"],
+      "config": "hostname ios-ring1-01\naaa new-model\naaa authentication login default group tacacs+ local\naaa accounting update newinfo\nip default-gateway 192.0.2.1\nip tacacs source-interface Loopback0\nip radius source-interface Loopback0\nntp local-interface Loopback0\nntp server 198.51.100.123\ninterface Loopback0\n  ip address 198.51.100.1 255.255.255.255\ninterface GigabitEthernet0/1\n  ip address 192.0.2.2 255.255.255.0\n  no shutdown\n"
+    },
+    {
+      "name": "nxos-ring1-01",
+      "platform": "CISCO_NXOS",
+      "render_targets": ["CISCO_NXOS"],
+      "config": "hostname nxos-ring1-01\naaa authentication login default group tacacs+ local\nip tacacs source-interface loopback0\ninterface loopback0\n  ip address 198.51.100.2/32\ninterface Ethernet1/1\n  no switchport\n  ip address 192.0.2.3/24\n"
+    },
+    {
+      "name": "aoscx-ring1-01",
+      "platform": "ARUBA_AOSCX",
+      "render_targets": ["ARUBA_AOSCX"],
+      "config": "hostname aoscx-ring1-01\nntp enable\nntp server 198.51.100.123\nvlan 10\n  name USERS\ninterface vlan10\n  ip address 192.0.2.4/24\n"
+    }
+  ],
+  "layer1_edges": [
+    {
+      "node1": "procurve-ring1-01",
+      "iface1": "2",
+      "node2": "ios-ring1-01",
+      "iface2": "GigabitEthernet0/1"
+    }
+  ],
+  "checks": [
+    {
+      "question": "node_properties",
+      "params": {},
+      "expect": {
+        "row_count": 4,
+        "rows": [
+          { "node": "procurve-ring1-01" },
+          { "node": "ios-ring1-01" },
+          { "node": "nxos-ring1-01" },
+          { "node": "aoscx-ring1-01" }
+        ]
+      }
+    },
+    {
+      "question": "routes",
+      "params": {
+        "nodes": ["procurve-ring1-01"],
+        "vrf": "default"
+      },
+      "expect": {
+        "min_rows": 2,
+        "rows": [
+          { "node": "procurve-ring1-01", "network": "0.0.0.0/0", "protocol": "static" }
+        ]
+      }
+    },
+    {
+      "question": "routes",
+      "params": {
+        "nodes": ["ios-ring1-01"],
+        "vrf": "default"
+      },
+      "expect": {
+        "min_rows": 2,
+        "rows": [
+          { "node": "ios-ring1-01", "network": "0.0.0.0/0", "protocol": "static" }
+        ]
+      }
+    },
+    {
+      "question": "aaa_authentication_login",
+      "params": {
+        "nodes": ["procurve-ring1-01"]
+      },
+      "expect": {
+        "min_rows": 2,
+        "rows": [
+          { "node": "procurve-ring1-01", "list_name": "ssh", "allows_none": false },
+          { "node": "procurve-ring1-01", "list_name": "port-access", "allows_none": false }
+        ]
+      }
+    }
+  ],
+  "perturbations": [
+    {
+      "id": "flip_procurve_ssh_login_allows_none",
+      "condition": "procurve_ssh_aaa_login_requires_auth",
+      "replace_cli": {
+        "device": "procurve-ring1-01",
+        "target": "aaa authentication ssh login tacacs local",
+        "replacement": "aaa authentication ssh login none"
+      },
+      "checks": [
+        {
+          "question": "aaa_authentication_login",
+          "params": {
+            "nodes": ["procurve-ring1-01"]
+          },
+          "expect": {
+            "min_rows": 2,
+            "rows": [
+              { "node": "procurve-ring1-01", "list_name": "ssh", "allows_none": true }
+            ]
+          }
+        }
+      ]
+    }
+  ]
+}

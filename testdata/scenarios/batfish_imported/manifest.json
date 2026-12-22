@@ -1,0 +1,34 @@
+{
+  "batfish_commit": null,
+  "scenarios": [
+    {
+      "name": "acl_shadowing_filter_line_reachability",
+      "override_applied": true,
+      "path": "acl_shadowing_filter_line_reachability.json",
+      "source_ref_sha256": "29f27c5a841d123132d18bde0e9567679c34e87f3d29134d36ba76bb9691134d",
+      "upstream_ref": "testdata/batfish/acl_shadowing_ios/questions/filter_line_reachability.ref"
+    },
+    {
+      "name": "static_l3_routes",
+      "override_applied": false,
+      "path": "static_l3_routes.json",
+      "source_ref_sha256": "8ba9653fe87da5db8152ee6850ed51a2c110ea056471be327a3eecbaf4315e52",
+      "upstream_ref": "testdata/batfish/static_l3_ios_eos_junos/questions/routes.ref"
+    },
+    {
+      "name": "static_l3_traceroute",
+      "override_applied": true,
+      "path": "static_l3_traceroute.json",
+      "source_ref_sha256": "78468701234ac6e6de45561629d9a495fec8f7595635f45f475f49cdf8717f13",
+      "upstream_ref": "testdata/batfish/static_l3_ios_eos_junos/questions/traceroute.ref"
+    },
+    {
+      "name": "vlan_lag_vrf_routes_blue",
+      "override_applied": false,
+      "path": "vlan_lag_vrf_routes_blue.json",
+      "source_ref_sha256": "20de619c4bc32f609a89888cca2395960c6c2c794571043950f33638f4fce43d",
+      "upstream_ref": "testdata/batfish/vlan_lag_vrf/questions/routes_vrf_blue.ref"
+    }
+  ],
+  "schema_version": 1
+}

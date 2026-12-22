@@ -1,0 +1,26 @@
+[package]
+name = "hier_config_control_plane"
+description = "Safe-Rust control-plane convergence, route arena, RIB/FIB, and IGP/BGP/EVPN protocol engines for hier_config"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+hier_config_ir.workspace = true
+hier_config_route_arena.workspace = true
+hier_config_simd.workspace = true
+hier_config_symbolic.workspace = true
+hier_config_topology.workspace = true
+rustc-hash.workspace = true
+serde.workspace = true
+
+[dev-dependencies]
+proptest = "1.5"
+
+[lib]
+doctest = false

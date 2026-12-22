@@ -1,11 +1,4 @@
-"""Back-compatibility guarantees for the public import surface.
-
-The tree types moved into the Rust extension in v4, leaving
-``hier_config.base``/``child``/``children``/``root`` as thin re-export shims.
-Nothing inside the package imports some of those modules any more, so without
-these tests a shim could be deleted or renamed without a single failure --
-silently breaking downstream code that imports from the documented path.
-"""
+"""Back-compatibility guarantees for the public import surface."""
 
 from __future__ import annotations
 
@@ -26,9 +19,6 @@ SHIM_MODULES = (
     ("hier_config.root", "HConfig"),
 )
 
-# Every ``from <module> import <name>`` an external consumer is documented to
-# be able to write. Sampled from a real downstream integration so that moving
-# a symbol between modules fails here rather than in someone else's build.
 CONSUMER_IMPORTS = (
     ("hier_config", "HConfig"),
     ("hier_config", "HConfigChild"),
@@ -62,76 +52,32 @@ CONSUMER_IMPORTS = (
 
 
 @pytest.mark.parametrize(("module_name", "attribute"), SHIM_MODULES)
-def test_shim_module_exports_public_name(module_name: str, attribute: str) -> None:
-    """Each shim module still exposes its documented public name."""
+def test_shim_module_exports_native_type(module_name: str, attribute: str) -> None:
     module = importlib.import_module(module_name)
-
-    assert hasattr(module, attribute)
     assert attribute in module.__all__
-
-
-@pytest.mark.parametrize(("module_name", "attribute"), SHIM_MODULES)
-def test_shim_module_reexports_native_type(module_name: str, attribute: str) -> None:
-    """The re-exported object is the native type, not a divergent Python copy."""
-    module = importlib.import_module(module_name)
-    exported = getattr(module, attribute)
-    native = getattr(_hier_config_rust, attribute)
-
-    assert exported is native
-
-
-def test_top_level_package_exports_are_importable() -> None:
-    """Everything advertised in ``hier_config.__all__`` actually resolves."""
-    for name in hier_config.__all__:
-        assert hasattr(hier_config, name), name
+    assert getattr(module, attribute) is getattr(_hier_config_rust, attribute)
 
 
 @pytest.mark.parametrize(("module_name", "attribute"), CONSUMER_IMPORTS)
 def test_documented_consumer_import_path_resolves(
     module_name: str, attribute: str
 ) -> None:
-    """Each documented import path still yields a usable object."""
     module = importlib.import_module(module_name)
-
-    assert getattr(module, attribute, None) is not None, (
-        f"{module_name}.{attribute} no longer resolves"
-    )
+    assert getattr(module, attribute, None) is not None, f"{module_name}.{attribute}"
 
 
-def test_native_classes_report_their_real_module() -> None:
-    """``__module__`` must name the extension, not ``builtins``.
-
-    ``pickle`` resolves a class by importing ``__module__`` and looking up
-    ``__qualname__``; a class claiming to live in ``builtins`` cannot be
-    pickled, and every introspection tool mislabels it.
-    """
+def test_package_metadata_and_native_surface() -> None:
+    for name in hier_config.__all__:
+        assert hasattr(hier_config, name), name
     for name in ("HConfig", "HConfigBase", "HConfigChild", "HConfigChildren"):
-        cls = getattr(_hier_config_rust, name)
-        assert cls.__module__ == "hier_config._hier_config_rust", name
-
-
-def test_children_is_a_discoverable_property() -> None:
-    """``children`` must be a real descriptor, not a ``__getattr__`` fallback.
-
-    A dynamic fallback is invisible to ``dir()``, IDEs, and type checkers even
-    though ``.children`` is the most-used attribute on the tree.
-    """
+        assert (
+            getattr(_hier_config_rust, name).__module__
+            == "hier_config._hier_config_rust"
+        )
     assert "children" in vars(_hier_config_rust.HConfigBase)
     assert "children" in dir(_hier_config_rust.HConfigChild)
-
-
-def test_duplicate_child_error_derives_from_the_public_base() -> None:
-    """``HierConfigError`` is exported as a base class, so it must behave as one."""
     assert issubclass(DuplicateChildError, HierConfigError)
     assert issubclass(HierConfigError, Exception)
-
-
-def test_type_stub_ships_alongside_the_extension() -> None:
-    """The native stub supplies types through the public re-export shims.
-
-    Without them ``py.typed`` is a false promise: mypy sees every tree type as
-    ``Any``, and mkdocstrings cannot resolve the re-export aliases at all.
-    """
     package = Path(hier_config.__file__).parent
     assert (package / "_hier_config_rust.pyi").is_file()
     assert (package / "py.typed").is_file()

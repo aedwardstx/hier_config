@@ -1,0 +1,59 @@
+{
+  "checks": [
+    {
+      "expect": {
+        "min_rows": 3,
+        "mode": "subset",
+        "rows": [
+          {
+            "address_family": "ipv4",
+            "blocking_lines": [
+              1
+            ],
+            "filter_name": "EXT_EDGE_IN",
+            "node": "fw1-ios",
+            "unreachable_line_index": 2
+          },
+          {
+            "address_family": "ipv4",
+            "blocking_lines": [
+              0
+            ],
+            "filter_name": "STD_MGMT",
+            "node": "fw1-ios",
+            "unreachable_line_index": 1
+          },
+          {
+            "address_family": "ipv6",
+            "blocking_lines": [
+              0
+            ],
+            "filter_name": "V6_EDGE_IN",
+            "node": "fw1-ios",
+            "unreachable_line_index": 1
+          }
+        ]
+      },
+      "params": {},
+      "question": "filter_line_reachability"
+    }
+  ],
+  "description": "Deterministically converted from Batfish reference fixture 'acl_shadowing_filter_line_reachability'.",
+  "devices": [
+    {
+      "config": "! RANCID-CONTENT-TYPE: cisco\n!\nhostname fw1-ios\n!\nip access-list standard STD_MGMT\n 10 permit 192.0.2.0 0.0.0.255\n 20 deny 192.0.2.10 0.0.0.0\n 30 deny any\n!\nip access-list extended EXT_EDGE_IN\n 10 permit tcp 192.0.2.0 0.0.0.255 203.0.113.0 0.0.0.255 eq 443\n 20 deny tcp 192.0.2.0 0.0.0.255 203.0.113.0 0.0.0.255 range 80 443\n 30 permit tcp host 192.0.2.10 host 203.0.113.10 eq 80\n 40 permit icmp 192.0.2.0 0.0.0.255 203.0.113.0 0.0.0.255\n 50 deny ip any any\n!\nipv6 access-list V6_EDGE_IN\n sequence 10 permit tcp 2001:db8:1::/64 2001:db8:2::/64 eq 443\n sequence 20 deny tcp 2001:db8:1::10/128 2001:db8:2::10/128 eq 443\n sequence 30 deny ipv6 any any\n!\ninterface GigabitEthernet0/0\n description Untrusted ingress\n ip address 192.0.2.1 255.255.255.0\n ipv6 address 2001:db8:1::1/64\n ip access-group EXT_EDGE_IN in\n ipv6 traffic-filter V6_EDGE_IN in\n no shutdown\n!\ninterface GigabitEthernet0/1\n description Management interface\n ip address 203.0.113.1 255.255.255.0\n ipv6 address 2001:db8:2::1/64\n ip access-group STD_MGMT in\n no shutdown\n!\nend\n",
+      "name": "fw1-ios",
+      "platform": "CISCO_IOS"
+    }
+  ],
+  "name": "acl_shadowing_filter_line_reachability",
+  "provenance": {
+    "license": "Apache-2.0",
+    "override_applied": {
+      "reason": "Map Batfish filterLineReachability text-formatted Sources/Unreachable_Line columns to hier_config native structured filter_line_reachability columns (node, filter_name, address_family, unreachable_line_index, blocking_lines)."
+    },
+    "source": "batfish_ref_converted",
+    "upstream_ref": "testdata/batfish/acl_shadowing_ios/questions/filter_line_reachability.ref"
+  },
+  "schema_version": 1
+}

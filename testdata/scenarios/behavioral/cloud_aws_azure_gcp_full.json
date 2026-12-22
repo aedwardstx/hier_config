@@ -1,0 +1,1219 @@
+{
+  "schema_version": 1,
+  "name": "cloud_aws_azure_gcp_full",
+  "description": "Vendor-neutral multi-cloud hybrid scenario exercising full AWS (multi-account merge, SynthesizeInternet, secondary CIDRs, IGW, NATGW, TGW route tables + blackhole + direct eBGP, VGW eBGP, DXGW + SiteLink VIFs + AllowedPrefixes, PrivateLink & Gateway VPC Endpoints, Network Firewall, Client VPN split/full tunnel, multi-ENI EC2 + ENI routes, SG cross-references, NACL, ALB/NLB, VPC Peering), Azure (VNets, Peering + Gateway Transit + Disconnected, UDRs, NSGs, Azure Firewall, App Gateway, ExpressRoute), and GCP (Networks, Peerings, Subnetworks + secondary ranges, Custom Routes, Cloud Router eBGP + Cloud NAT, Cloud VPN, Forwarding Rules, Firewalls with defaults/tags/egress/disabled, Instances).",
+  "builtin_hygiene_checks": false,
+  "devices": [
+    {
+      "name": "cloud-wan-edge",
+      "platform": "NEUTRAL",
+      "neutral": {
+        "system": {
+          "hostname": "cloud-wan-edge",
+          "ip_forwarding": true,
+          "device_role": "router"
+        },
+        "vrfs": {},
+        "interfaces": {
+          "Ethernet0": {
+            "name": "Ethernet0",
+            "l3": { "ipv4_addresses": ["169.254.101.2/30"] }
+          },
+          "Ethernet1": {
+            "name": "Ethernet1",
+            "l3": { "ipv4_addresses": ["169.254.102.2/30"] }
+          },
+          "Ethernet2": {
+            "name": "Ethernet2",
+            "l3": { "ipv4_addresses": ["169.254.103.2/30"] }
+          },
+          "Ethernet3": {
+            "name": "Ethernet3",
+            "l3": { "ipv4_addresses": ["169.254.104.2/30"] }
+          },
+          "Ethernet4": {
+            "name": "Ethernet4",
+            "l3": { "ipv4_addresses": ["169.254.20.2/30"] }
+          },
+          "Ethernet5": {
+            "name": "Ethernet5",
+            "l3": { "ipv4_addresses": ["169.254.30.2/30"] }
+          },
+          "Ethernet6": {
+            "name": "Ethernet6",
+            "l3": { "ipv4_addresses": ["172.16.10.1/24"] }
+          }
+        },
+        "routing": {
+          "bgp_processes": [
+            {
+              "local_as": 65100,
+              "router_id": "172.16.10.1",
+              "networks": ["172.16.10.0/24"],
+              "neighbors": {
+                "169.254.101.1": { "peer_ip": "169.254.101.1", "remote_as": 64512 },
+                "169.254.102.1": { "peer_ip": "169.254.102.1", "remote_as": 64512 },
+                "169.254.103.1": { "peer_ip": "169.254.103.1", "remote_as": 64513 },
+                "169.254.104.1": { "peer_ip": "169.254.104.1", "remote_as": 64514 },
+                "169.254.20.1": { "peer_ip": "169.254.20.1", "remote_as": 65515 },
+                "169.254.30.1": { "peer_ip": "169.254.30.1", "remote_as": 64515 }
+              }
+            }
+          ]
+        }
+      }
+    }
+  ],
+  "layer1_edges": [
+    {
+      "node1": "onprem-client",
+      "iface1": "eth0",
+      "node2": "cloud-wan-edge",
+      "iface2": "Ethernet6"
+    },
+    {
+      "node1": "vpn-laptop",
+      "iface1": "eth0",
+      "node2": "cvpn-split",
+      "iface2": "client-pool"
+    }
+  ],
+  "hosts": [
+    {
+      "name": "onprem-client",
+      "interface": "eth0",
+      "ipv4_addresses": ["172.16.10.10/24"],
+      "gateway_ipv4": "172.16.10.1"
+    },
+    {
+      "name": "vpn-laptop",
+      "interface": "eth0",
+      "ipv4_addresses": ["172.31.0.10/22"],
+      "gateway_ipv4": "172.31.0.1"
+    }
+  ],
+  "cloud": {
+    "aws_json": {
+      "SynthesizeInternet": true,
+      "Accounts": [
+        {
+          "AccountId": "111122223333",
+          "Vpcs": [
+            {
+              "VpcId": "vpc-prod",
+              "CidrBlock": "10.40.0.0/16",
+              "SecondaryCidrBlocks": ["10.41.0.0/16"],
+              "CidrBlockAssociationSet": [
+                { "CidrBlock": "10.42.0.0/16" }
+              ]
+            },
+            {
+              "VpcId": "vpc-shared",
+              "CidrBlock": "10.43.0.0/16"
+            },
+            {
+              "VpcId": "vpc-isolated",
+              "CidrBlock": "10.44.0.0/16"
+            },
+            {
+              "VpcId": "vpc-svc",
+              "CidrBlock": "10.45.0.0/16"
+            }
+          ],
+          "Subnets": [
+            { "SubnetId": "sub-pub", "VpcId": "vpc-prod", "CidrBlock": "10.40.1.0/24" },
+            { "SubnetId": "sub-app", "VpcId": "vpc-prod", "CidrBlock": "10.40.2.0/24" },
+            { "SubnetId": "sub-fw", "VpcId": "vpc-prod", "CidrBlock": "10.40.3.0/24" },
+            { "SubnetId": "sub-db", "VpcId": "vpc-prod", "CidrBlock": "10.40.4.0/24" },
+            { "SubnetId": "sub-eni-priv", "VpcId": "vpc-prod", "CidrBlock": "10.40.5.0/24" },
+            { "SubnetId": "sub-secret", "VpcId": "vpc-prod", "CidrBlock": "10.40.6.0/24" },
+            { "SubnetId": "sub-sec", "VpcId": "vpc-prod", "CidrBlock": "10.41.1.0/24" },
+            { "SubnetId": "sub-shared", "VpcId": "vpc-shared", "CidrBlock": "10.43.1.0/24" },
+            { "SubnetId": "sub-isolated", "VpcId": "vpc-isolated", "CidrBlock": "10.44.1.0/24" },
+            { "SubnetId": "sub-svc", "VpcId": "vpc-svc", "CidrBlock": "10.45.1.0/24" }
+          ],
+          "InternetGateways": [
+            { "InternetGatewayId": "igw-prod", "VpcIds": ["vpc-prod"] }
+          ],
+          "NatGateways": [
+            {
+              "NatGatewayId": "nat-prod",
+              "SubnetId": "sub-pub",
+              "PublicIp": "198.51.100.40",
+              "PrivateIp": "10.40.1.5"
+            }
+          ],
+          "TransitGateways": [
+            {
+              "TransitGatewayId": "tgw-main",
+              "AttachedVpcIds": ["vpc-prod", "vpc-shared", "vpc-isolated"],
+              "AmazonSideAsn": 64514,
+              "VpnEcmpSupport": "enable",
+              "MultipathAsPathMatchMode": "PATH_LENGTH",
+              "BgpPeers": [
+                {
+                  "LocalIp": "169.254.104.1",
+                  "PeerIp": "169.254.104.2",
+                  "PeerAsn": 65100,
+                  "RemoteDevice": "cloud-wan-edge",
+                  "RemoteInterface": "Ethernet3"
+                }
+              ]
+            }
+          ],
+          "TransitGatewayRouteTables": [
+            {
+              "TransitGatewayRouteTableId": "tgw-rtb-prod",
+              "TransitGatewayId": "tgw-main",
+              "AssociatedVpcIds": ["vpc-prod"],
+              "Routes": [
+                { "DestinationCidrBlock": "10.43.0.0/16", "TargetVpcId": "vpc-shared" },
+                { "DestinationCidrBlock": "10.44.0.0/16", "Blackhole": true }
+              ]
+            },
+            {
+              "TransitGatewayRouteTableId": "tgw-rtb-shared",
+              "TransitGatewayId": "tgw-main",
+              "AssociatedVpcIds": ["vpc-shared"],
+              "Routes": [
+                { "DestinationCidrBlock": "10.40.0.0/16", "TargetVpcId": "vpc-prod" }
+              ]
+            },
+            {
+              "TransitGatewayRouteTableId": "tgw-rtb-isolated",
+              "TransitGatewayId": "tgw-main",
+              "AssociatedVpcIds": ["vpc-isolated"],
+              "Routes": []
+            }
+          ],
+          "VpnGateways": [
+            {
+              "VpnGatewayId": "vgw-prod",
+              "AmazonSideAsn": 64513,
+              "AttachedVpcIds": ["vpc-prod"],
+              "EcmpEnabled": true,
+              "MultipathAsPathMatchMode": "EXACT_PATH",
+              "BgpPeers": [
+                {
+                  "LocalIp": "169.254.103.1",
+                  "PeerIp": "169.254.103.2",
+                  "PeerAsn": 65100,
+                  "RemoteDevice": "cloud-wan-edge",
+                  "RemoteInterface": "Ethernet2"
+                }
+              ]
+            }
+          ],
+          "DirectConnectGateways": [
+            {
+              "DirectConnectGatewayId": "dxgw-main",
+              "AmazonSideAsn": 64512,
+              "AttachedVpcIds": ["vpc-prod"],
+              "MultipathAsPathMatchMode": "PATH_LENGTH"
+            }
+          ],
+          "DirectConnectVirtualInterfaces": [
+            {
+              "VirtualInterfaceId": "dxvif-site-a",
+              "DirectConnectGatewayId": "dxgw-main",
+              "LocalIp": "169.254.101.1",
+              "PeerIp": "169.254.101.2",
+              "PeerAsn": 65100,
+              "PrefixLen": 30,
+              "RemoteDevice": "cloud-wan-edge",
+              "RemoteInterface": "Ethernet0",
+              "SiteLinkEnabled": true
+            },
+            {
+              "VirtualInterfaceId": "dxvif-site-b",
+              "DirectConnectGatewayId": "dxgw-main",
+              "LocalIp": "169.254.102.1",
+              "PeerIp": "169.254.102.2",
+              "PeerAsn": 65100,
+              "PrefixLen": 30,
+              "RemoteDevice": "cloud-wan-edge",
+              "RemoteInterface": "Ethernet1",
+              "SiteLinkEnabled": true
+            }
+          ],
+          "DirectConnectGatewayAssociations": [
+            {
+              "DirectConnectGatewayId": "dxgw-main",
+              "AssociatedGatewayId": "tgw-main",
+              "AllowedPrefixes": ["10.40.0.0/16", "10.41.0.0/16"]
+            }
+          ],
+          "NetworkFirewalls": [
+            {
+              "FirewallName": "nfw-prod",
+              "VpcId": "vpc-prod",
+              "SubnetId": "sub-fw",
+              "EndpointIp": "10.40.3.10",
+              "StatelessRules": [
+                {
+                  "Priority": 10,
+                  "Action": "drop",
+                  "Protocol": "tcp",
+                  "SourceCidr": "10.40.2.0/24",
+                  "DestinationCidr": "10.40.4.0/24",
+                  "DestinationPort": 23
+                }
+              ],
+              "StatefulRules": [
+                {
+                  "Priority": 100,
+                  "Action": "pass",
+                  "Protocol": "tcp",
+                  "SourceCidr": "10.40.2.0/24",
+                  "DestinationCidr": "10.40.4.0/24",
+                  "DestinationPort": 443
+                },
+                {
+                  "Priority": 200,
+                  "Action": "drop",
+                  "Protocol": "tcp",
+                  "SourceCidr": "0.0.0.0/0",
+                  "DestinationCidr": "0.0.0.0/0",
+                  "DestinationPort": 22
+                }
+              ]
+            }
+          ],
+          "ClientVpnEndpoints": [
+            {
+              "ClientVpnEndpointId": "cvpn-split",
+              "VpcId": "vpc-prod",
+              "ClientCidrBlock": "172.31.0.0/22",
+              "AssociatedSubnetIds": ["sub-app"],
+              "AuthorizationRules": [
+                { "TargetNetworkCidr": "10.40.2.0/24", "AuthorizeAllGroups": true },
+                { "TargetNetworkCidr": "10.40.6.0/24", "AuthorizeAllGroups": false }
+              ],
+              "Routes": [
+                { "DestinationCidrBlock": "10.40.0.0/16", "TargetSubnetId": "sub-app" }
+              ],
+              "SplitTunnel": true
+            },
+            {
+              "ClientVpnEndpointId": "cvpn-full",
+              "VpcId": "vpc-prod",
+              "ClientCidrBlock": "172.30.0.0/22",
+              "AssociatedSubnetIds": ["sub-app"],
+              "AuthorizationRules": [
+                { "TargetNetworkCidr": "10.40.0.0/16", "AuthorizeAllGroups": true }
+              ],
+              "SplitTunnel": false
+            }
+          ],
+          "VpcEndpoints": [
+            {
+              "VpcEndpointId": "vpce-pl-svc",
+              "VpcId": "vpc-prod",
+              "SubnetIds": ["sub-app"],
+              "ServiceName": "com.amazonaws.vpce.us-east-1.vpce-svc-1234",
+              "EndpointType": "Interface",
+              "PrivateIp": "10.40.2.50",
+              "TargetVpcId": "vpc-svc",
+              "TargetServiceCidrs": ["10.45.1.0/24"],
+              "SecurityGroupIds": ["sg-backend"]
+            },
+            {
+              "VpcEndpointId": "vpce-s3-gw",
+              "VpcId": "vpc-prod",
+              "ServiceName": "com.amazonaws.us-east-1.s3",
+              "EndpointType": "Gateway",
+              "TargetServiceCidrs": ["52.216.0.0/16"]
+            }
+          ],
+          "NetworkInterfaces": [
+            {
+              "NetworkInterfaceId": "eni-nat-01",
+              "SubnetId": "sub-pub",
+              "PrivateIpAddress": "10.40.1.15",
+              "InstanceId": "i-nat-box"
+            },
+            {
+              "NetworkInterfaceId": "eni-app-02",
+              "SubnetId": "sub-pub",
+              "PrivateIp": "10.40.1.20"
+            }
+          ],
+          "SecurityGroups": [
+            {
+              "GroupId": "sg-web",
+              "VpcId": "vpc-prod",
+              "Ingress": [
+                { "IpProtocol": "tcp", "FromPort": 443, "ToPort": 443, "CidrIp": "0.0.0.0/0" },
+                { "IpProtocol": "icmp", "CidrIp": "0.0.0.0/0" }
+              ],
+              "Egress": [
+                { "IpProtocol": "-1", "CidrIp": "0.0.0.0/0" }
+              ]
+            },
+            {
+              "GroupId": "sg-backend",
+              "VpcId": "vpc-prod",
+              "Ingress": [
+                { "IpProtocol": "tcp", "FromPort": 8443, "ToPort": 8443, "SourceSecurityGroupId": "sg-web" },
+                { "IpProtocol": "udp", "FromPort": 5300, "ToPort": 5310, "CidrIp": "10.40.0.0/16" }
+              ],
+              "Egress": [
+                { "IpProtocol": "tcp", "FromPort": 443, "ToPort": 443, "DestinationSecurityGroupId": "sg-web" }
+              ]
+            }
+          ],
+          "NetworkAcls": [
+            {
+              "NetworkAclId": "nacl-prod",
+              "VpcId": "vpc-prod",
+              "SubnetIds": ["sub-app", "sub-pub"],
+              "Entries": [
+                { "RuleNumber": 50, "RuleAction": "deny", "Egress": false, "Protocol": "6", "CidrBlock": "0.0.0.0/0", "FromPort": 23, "ToPort": 23 },
+                { "RuleNumber": 60, "RuleAction": "allow", "Egress": false, "Protocol": "17", "CidrBlock": "10.40.0.0/16", "FromPort": 5300, "ToPort": 5310 },
+                { "RuleNumber": 70, "RuleAction": "allow", "Egress": false, "Protocol": "1", "CidrBlock": "0.0.0.0/0" },
+                { "RuleNumber": 100, "RuleAction": "allow", "Egress": false, "Protocol": "-1", "CidrBlock": "0.0.0.0/0" },
+                { "RuleNumber": 100, "RuleAction": "allow", "Egress": true, "Protocol": "-1", "CidrBlock": "0.0.0.0/0" }
+              ]
+            }
+          ],
+          "LoadBalancers": [
+            {
+              "Name": "alb-public",
+              "VpcId": "vpc-prod",
+              "Vip": "10.40.1.200",
+              "Port": 443,
+              "TargetIps": ["10.40.2.10"],
+              "TargetPort": 8443,
+              "LoadBalancerType": "application",
+              "Scheme": "internet-facing",
+              "Protocol": "tcp"
+            },
+            {
+              "Name": "nlb-udp",
+              "VpcId": "vpc-prod",
+              "Vip": "10.40.2.200",
+              "Port": 5305,
+              "TargetIps": ["10.40.2.20"],
+              "TargetPort": 5305,
+              "LoadBalancerType": "network",
+              "Scheme": "internal",
+              "PreserveClientIp": true,
+              "Protocol": "udp"
+            }
+          ],
+          "RouteTables": [
+            {
+              "RouteTableId": "rt-pub",
+              "VpcId": "vpc-prod",
+              "SubnetIds": ["sub-pub"],
+              "Routes": [
+                { "DestinationCidrBlock": "0.0.0.0/0", "GatewayId": "igw-prod" }
+              ]
+            },
+            {
+              "RouteTableId": "rt-app",
+              "VpcId": "vpc-prod",
+              "SubnetIds": ["sub-app", "sub-sec"],
+              "Routes": [
+                { "DestinationCidrBlock": "10.40.4.0/24", "NextHopIp": "10.40.3.10" },
+                { "DestinationCidrBlock": "10.43.0.0/16", "TransitGatewayId": "tgw-main" },
+                { "DestinationCidrBlock": "10.44.0.0/16", "TransitGatewayId": "tgw-main" },
+                { "DestinationCidrBlock": "172.16.0.0/12", "TransitGatewayId": "tgw-main" },
+                { "DestinationCidrBlock": "52.216.0.0/16", "GatewayId": "vpce-s3-gw" },
+                { "DestinationCidrBlock": "0.0.0.0/0", "NatGatewayId": "nat-prod" }
+              ]
+            },
+            {
+              "RouteTableId": "rt-eni-priv",
+              "VpcId": "vpc-prod",
+              "SubnetIds": ["sub-eni-priv"],
+              "Routes": [
+                { "DestinationCidrBlock": "198.51.100.0/24", "NetworkInterfaceId": "eni-app-02" },
+                { "DestinationCidrBlock": "0.0.0.0/0", "NetworkInterfaceId": "eni-nat-01" }
+              ]
+            },
+            {
+              "RouteTableId": "rt-shared",
+              "VpcId": "vpc-shared",
+              "Routes": [
+                { "DestinationCidrBlock": "10.40.0.0/16", "TransitGatewayId": "tgw-main" },
+                { "DestinationCidrBlock": "10.46.0.0/16", "VpcPeeringConnectionId": "pcx-shared-spoke" }
+              ]
+            }
+          ],
+          "Instances": [
+            {
+              "InstanceId": "i-multi-eni",
+              "NetworkInterfaces": [
+                {
+                  "NetworkInterfaceId": "eni-web-0",
+                  "SubnetId": "sub-pub",
+                  "PrivateIp": "10.40.1.10",
+                  "PublicIp": "198.51.100.41",
+                  "DeviceIndex": 0,
+                  "SecurityGroupIds": ["sg-web"]
+                },
+                {
+                  "NetworkInterfaceId": "eni-app-1",
+                  "SubnetId": "sub-app",
+                  "PrivateIp": "10.40.2.10",
+                  "DeviceIndex": 1,
+                  "SecurityGroupIds": ["sg-web"]
+                }
+              ]
+            },
+            {
+              "InstanceId": "i-backend",
+              "SubnetId": "sub-app",
+              "PrivateIp": "10.40.2.20",
+              "SecurityGroupIds": ["sg-backend"]
+            },
+            {
+              "InstanceId": "i-db",
+              "SubnetId": "sub-db",
+              "PrivateIp": "10.40.4.10"
+            },
+            {
+              "InstanceId": "i-nat-box",
+              "SubnetId": "sub-pub",
+              "PrivateIp": "10.40.1.15"
+            },
+            {
+              "InstanceId": "i-eni-client",
+              "SubnetId": "sub-eni-priv",
+              "PrivateIp": "10.40.5.10"
+            },
+            {
+              "InstanceId": "i-secret",
+              "SubnetId": "sub-secret",
+              "PrivateIp": "10.40.6.10"
+            },
+            {
+              "InstanceId": "i-sec-cidr",
+              "SubnetId": "sub-sec",
+              "PrivateIp": "10.41.1.10",
+              "SecurityGroupIds": ["sg-web"]
+            },
+            {
+              "InstanceId": "i-shared",
+              "SubnetId": "sub-shared",
+              "PrivateIp": "10.43.1.10"
+            },
+            {
+              "InstanceId": "i-isolated",
+              "SubnetId": "sub-isolated",
+              "PrivateIp": "10.44.1.10"
+            }
+          ]
+        },
+        {
+          "AccountId": "444455556666",
+          "Vpcs": [
+            {
+              "VpcId": "vpc-prod",
+              "CidrBlock": "10.40.0.0/16",
+              "CidrBlockAssociationSet": [
+                { "CidrBlock": "10.42.0.0/16" }
+              ]
+            },
+            {
+              "VpcId": "vpc-spoke",
+              "CidrBlock": "10.46.0.0/16"
+            }
+          ],
+          "Subnets": [
+            { "SubnetId": "sub-spoke", "VpcId": "vpc-spoke", "CidrBlock": "10.46.1.0/24" }
+          ],
+          "InternetGateways": [
+            { "InternetGatewayId": "igw-prod", "VpcIds": ["vpc-prod"] }
+          ],
+          "NatGateways": [
+            {
+              "NatGatewayId": "nat-prod",
+              "SubnetId": "sub-pub",
+              "PublicIp": "198.51.100.40",
+              "PrivateIp": "10.40.1.5"
+            }
+          ],
+          "TransitGateways": [
+            {
+              "TransitGatewayId": "tgw-main",
+              "AttachedVpcIds": ["vpc-prod", "vpc-spoke"]
+            }
+          ],
+          "TransitGatewayRouteTables": [
+            {
+              "TransitGatewayRouteTableId": "tgw-rtb-prod",
+              "TransitGatewayId": "tgw-main",
+              "AssociatedVpcIds": ["vpc-prod"],
+              "Routes": [
+                { "DestinationCidrBlock": "10.46.0.0/16", "TargetVpcId": "vpc-spoke" }
+              ]
+            }
+          ],
+          "VpcPeerings": [
+            {
+              "VpcPeeringConnectionId": "pcx-shared-spoke",
+              "RequesterVpcId": "vpc-shared",
+              "AccepterVpcId": "vpc-spoke"
+            }
+          ],
+          "VpnGateways": [
+            {
+              "VpnGatewayId": "vgw-prod",
+              "AmazonSideAsn": 64513,
+              "AttachedVpcIds": ["vpc-prod"]
+            }
+          ],
+          "DirectConnectGateways": [
+            {
+              "DirectConnectGatewayId": "dxgw-main",
+              "AmazonSideAsn": 64512,
+              "AttachedVpcIds": ["vpc-prod"]
+            }
+          ],
+          "VpcEndpoints": [
+            {
+              "VpcEndpointId": "vpce-s3-gw",
+              "VpcId": "vpc-prod",
+              "ServiceName": "com.amazonaws.us-east-1.s3",
+              "EndpointType": "Gateway",
+              "TargetServiceCidrs": ["52.216.0.0/16"]
+            }
+          ],
+          "NetworkInterfaces": [
+            {
+              "NetworkInterfaceId": "eni-nat-01",
+              "SubnetId": "sub-pub",
+              "PrivateIpAddress": "10.40.1.15",
+              "InstanceId": "i-nat-box"
+            }
+          ],
+          "RouteTables": [
+            {
+              "RouteTableId": "rt-spoke",
+              "VpcId": "vpc-spoke",
+              "SubnetIds": ["sub-spoke"],
+              "Routes": [
+                { "DestinationCidrBlock": "10.43.0.0/16", "VpcPeeringConnectionId": "pcx-shared-spoke" }
+              ]
+            },
+            {
+              "RouteTableId": "rt-app",
+              "VpcId": "vpc-prod",
+              "SubnetIds": ["sub-app"],
+              "Routes": [
+                { "DestinationCidrBlock": "10.46.0.0/16", "TransitGatewayId": "tgw-main" }
+              ]
+            }
+          ],
+          "NetworkAcls": [
+            {
+              "NetworkAclId": "nacl-prod",
+              "VpcId": "vpc-prod",
+              "SubnetIds": ["sub-app"],
+              "Entries": [
+                { "RuleNumber": 100, "RuleAction": "allow", "Egress": false, "Protocol": "-1", "CidrBlock": "0.0.0.0/0" }
+              ]
+            }
+          ],
+          "SecurityGroups": [
+            {
+              "GroupId": "sg-web",
+              "VpcId": "vpc-prod",
+              "Ingress": [
+                { "IpProtocol": "tcp", "FromPort": 443, "ToPort": 443, "CidrIp": "0.0.0.0/0" }
+              ],
+              "Egress": [
+                { "IpProtocol": "-1", "CidrIp": "0.0.0.0/0" }
+              ]
+            }
+          ],
+          "LoadBalancers": [
+            {
+              "Name": "alb-public",
+              "VpcId": "vpc-prod",
+              "Vip": "10.40.1.200",
+              "Port": 443,
+              "TargetIps": ["10.40.2.10"],
+              "TargetPort": 8443
+            }
+          ],
+          "Instances": [
+            {
+              "InstanceId": "i-spoke",
+              "SubnetId": "sub-spoke",
+              "PrivateIp": "10.46.1.10"
+            }
+          ]
+        }
+      ]
+    },
+    "azure_json": {
+      "vnets": [
+        {
+          "name": "vnet-az-hub",
+          "addressPrefixes": ["10.20.1.0/24"],
+          "subnets": [
+            { "name": "AzureFirewallSubnet", "addressPrefix": "10.20.1.0/24" }
+          ]
+        },
+        {
+          "name": "vnet-az-spoke-a",
+          "addressPrefixes": ["10.21.0.0/16"],
+          "subnets": [
+            {
+              "name": "sub-az-a",
+              "addressPrefix": "10.21.1.0/24",
+              "routeTableName": "rt-az-spoke-a",
+              "nsgName": "nsg-az-a"
+            }
+          ]
+        },
+        {
+          "name": "vnet-az-spoke-b",
+          "addressPrefixes": ["10.22.0.0/16"],
+          "subnets": [
+            { "name": "sub-az-b", "addressPrefix": "10.22.1.0/24" }
+          ]
+        },
+        {
+          "name": "vnet-az-disconnected",
+          "addressPrefixes": ["10.23.0.0/16"],
+          "subnets": [
+            { "name": "sub-az-disc", "addressPrefix": "10.23.1.0/24" }
+          ]
+        }
+      ],
+      "vnetPeerings": [
+        {
+          "name": "spoke-a-to-hub",
+          "localVnetName": "vnet-az-spoke-a",
+          "remoteVnetName": "vnet-az-hub",
+          "allowForwardedTraffic": true,
+          "useRemoteGateways": true,
+          "peeringState": "Connected"
+        },
+        {
+          "name": "hub-to-spoke-a",
+          "localVnetName": "vnet-az-hub",
+          "remoteVnetName": "vnet-az-spoke-a",
+          "allowForwardedTraffic": true,
+          "allowGatewayTransit": true,
+          "peeringState": "Connected"
+        },
+        {
+          "name": "spoke-b-to-hub",
+          "localVnetName": "vnet-az-spoke-b",
+          "remoteVnetName": "vnet-az-hub",
+          "allowForwardedTraffic": true,
+          "useRemoteGateways": true,
+          "peeringState": "Connected"
+        },
+        {
+          "name": "hub-to-spoke-b",
+          "localVnetName": "vnet-az-hub",
+          "remoteVnetName": "vnet-az-spoke-b",
+          "allowForwardedTraffic": true,
+          "allowGatewayTransit": true,
+          "peeringState": "Connected"
+        },
+        {
+          "name": "disc-to-hub",
+          "localVnetName": "vnet-az-disconnected",
+          "remoteVnetName": "vnet-az-hub",
+          "peeringState": "Disconnected"
+        }
+      ],
+      "routeTables": [
+        {
+          "name": "rt-az-spoke-a",
+          "routes": [
+            {
+              "addressPrefix": "10.22.0.0/16",
+              "nextHopType": "VirtualAppliance",
+              "nextHopIpAddress": "10.20.1.4"
+            },
+            {
+              "addressPrefix": "10.23.0.0/16",
+              "nextHopType": "None"
+            },
+            {
+              "addressPrefix": "0.0.0.0/0",
+              "nextHopType": "Internet"
+            }
+          ]
+        }
+      ],
+      "nsgs": [
+        {
+          "name": "nsg-az-a",
+          "securityRules": [
+            {
+              "name": "allow-https-in",
+              "priority": 100,
+              "direction": "Inbound",
+              "access": "Allow",
+              "protocol": "Tcp",
+              "sourceAddressPrefix": "*",
+              "destinationAddressPrefix": "*",
+              "destinationPortRange": "443"
+            },
+            {
+              "name": "allow-app-range-in",
+              "priority": 110,
+              "direction": "Inbound",
+              "access": "Allow",
+              "protocol": "Udp",
+              "sourceAddressPrefix": "10.20.0.0/14",
+              "destinationAddressPrefix": "10.21.1.0/24",
+              "destinationPortRange": "8000-8010"
+            },
+            {
+              "name": "allow-icmp-in",
+              "priority": 120,
+              "direction": "Inbound",
+              "access": "Allow",
+              "protocol": "Icmp",
+              "sourceAddressPrefix": "*",
+              "destinationAddressPrefix": "*",
+              "destinationPortRange": "*"
+            },
+            {
+              "name": "deny-telnet-in",
+              "priority": 200,
+              "direction": "Inbound",
+              "access": "Deny",
+              "protocol": "Tcp",
+              "sourceAddressPrefix": "*",
+              "destinationAddressPrefix": "*",
+              "destinationPortRange": "23"
+            },
+            {
+              "name": "allow-all-out",
+              "priority": 100,
+              "direction": "Outbound",
+              "access": "Allow",
+              "protocol": "*",
+              "sourceAddressPrefix": "*",
+              "destinationAddressPrefix": "*",
+              "destinationPortRange": "*"
+            }
+          ]
+        }
+      ],
+      "firewalls": [
+        {
+          "name": "azfw-hub",
+          "vnetName": "vnet-az-hub",
+          "subnetName": "AzureFirewallSubnet",
+          "privateIp": "10.20.1.4",
+          "rules": [
+            {
+              "name": "allow-https-and-app",
+              "priority": 100,
+              "action": "Allow",
+              "protocol": "Tcp",
+              "sourceAddresses": ["10.21.0.0/16", "172.16.10.0/24"],
+              "destinationAddresses": ["10.22.0.0/16"],
+              "destinationPorts": ["443", "8443-8450"]
+            },
+            {
+              "name": "deny-ssh",
+              "priority": 200,
+              "action": "Deny",
+              "protocol": "Tcp",
+              "sourceAddresses": ["*"],
+              "destinationAddresses": ["*"],
+              "destinationPorts": ["22"]
+            }
+          ]
+        }
+      ],
+      "applicationGateways": [
+        {
+          "name": "appgw-az-web",
+          "vnetName": "vnet-az-spoke-b",
+          "frontendIp": "10.22.1.100",
+          "frontendPort": 443,
+          "protocol": "Https",
+          "backendIps": ["10.22.1.10"],
+          "backendPort": 8443
+        }
+      ],
+      "expressRouteCircuits": [
+        {
+          "name": "er-az-prod",
+          "vnetName": "vnet-az-hub",
+          "localIp": "169.254.20.1",
+          "peerIp": "169.254.20.2",
+          "peerAsn": 65100,
+          "remoteDevice": "cloud-wan-edge",
+          "remoteInterface": "Ethernet4"
+        }
+      ],
+      "vms": [
+        { "name": "vm-az-a", "vnetName": "vnet-az-spoke-a", "subnetName": "sub-az-a", "privateIp": "10.21.1.10" },
+        { "name": "vm-az-b", "vnetName": "vnet-az-spoke-b", "subnetName": "sub-az-b", "privateIp": "10.22.1.10" },
+        { "name": "vm-az-disc", "vnetName": "vnet-az-disconnected", "subnetName": "sub-az-disc", "privateIp": "10.23.1.10" }
+      ]
+    },
+    "gcp_json": {
+      "networks": [
+        {
+          "name": "vpc-gcp-prod",
+          "routingMode": "GLOBAL",
+          "peerings": [
+            {
+              "name": "prod-to-peer",
+              "peerNetwork": "vpc-gcp-peer",
+              "exportCustomRoutes": true,
+              "importCustomRoutes": true
+            }
+          ]
+        },
+        {
+          "name": "vpc-gcp-peer",
+          "routingMode": "REGIONAL",
+          "peerings": [
+            {
+              "name": "peer-to-prod",
+              "peerNetwork": "vpc-gcp-prod",
+              "exportCustomRoutes": true,
+              "importCustomRoutes": true
+            }
+          ]
+        }
+      ],
+      "subnetworks": [
+        {
+          "name": "sub-gcp-web",
+          "network": "vpc-gcp-prod",
+          "region": "us-central1",
+          "ipCidrRange": "10.30.1.0/24",
+          "secondaryIpRanges": [
+            { "rangeName": "pods", "ipCidrRange": "10.30.128.0/20" }
+          ]
+        },
+        {
+          "name": "sub-gcp-db",
+          "network": "vpc-gcp-prod",
+          "region": "us-central1",
+          "ipCidrRange": "10.30.2.0/24"
+        },
+        {
+          "name": "sub-gcp-peer",
+          "network": "vpc-gcp-peer",
+          "region": "us-central1",
+          "ipCidrRange": "10.31.1.0/24"
+        }
+      ],
+      "routes": [
+        {
+          "name": "gcp-custom-partner",
+          "network": "vpc-gcp-prod",
+          "destRange": "198.18.100.0/24",
+          "priority": 100,
+          "nextHopGateway": "default-internet-gateway"
+        },
+        {
+          "name": "gcp-custom-nva",
+          "network": "vpc-gcp-prod",
+          "destRange": "198.18.101.0/24",
+          "priority": 200,
+          "nextHopIp": "10.30.1.20"
+        },
+        {
+          "name": "gcp-custom-vpn",
+          "network": "vpc-gcp-prod",
+          "destRange": "10.99.0.0/24",
+          "priority": 300,
+          "nextHopVpnTunnel": "vpn-gcp-branch"
+        }
+      ],
+      "routers": [
+        {
+          "name": "cr-gcp-prod",
+          "network": "vpc-gcp-prod",
+          "region": "us-central1",
+          "asn": 64515,
+          "bgpPeers": [
+            {
+              "name": "interconnect-onprem",
+              "ipAddress": "169.254.30.1",
+              "peerIpAddress": "169.254.30.2",
+              "peerAsn": 65100,
+              "prefixLen": 30,
+              "remoteDevice": "cloud-wan-edge",
+              "remoteInterface": "Ethernet5"
+            }
+          ],
+          "nats": [
+            {
+              "name": "nat-gcp-central1",
+              "natIps": ["203.0.113.55"],
+              "subnetworks": ["sub-gcp-web"]
+            }
+          ]
+        }
+      ],
+      "vpnTunnels": [
+        {
+          "name": "vpn-gcp-branch",
+          "network": "vpc-gcp-prod",
+          "region": "us-central1",
+          "peerIp": "198.51.100.99",
+          "remoteTrafficSelectors": ["10.99.0.0/24"]
+        }
+      ],
+      "forwardingRules": [
+        {
+          "name": "ilb-gcp-api",
+          "network": "vpc-gcp-prod",
+          "IPAddress": "10.30.1.200",
+          "IPProtocol": "TCP",
+          "portRange": "8443",
+          "backendTargets": ["10.30.1.10"],
+          "targetPort": 8080,
+          "loadBalancingScheme": "INTERNAL"
+        },
+        {
+          "name": "elb-gcp-udp",
+          "network": "vpc-gcp-prod",
+          "IPAddress": "10.30.1.201",
+          "IPProtocol": "UDP",
+          "portRange": "9000-9005",
+          "backendTargets": ["10.30.1.10"],
+          "loadBalancingScheme": "EXTERNAL"
+        }
+      ],
+      "firewalls": [
+        {
+          "name": "allow-web-to-db-pg",
+          "network": "vpc-gcp-prod",
+          "sourceTags": ["web"],
+          "targetTags": ["db"],
+          "allowed": [{ "ipProtocol": "tcp", "ports": ["5432"] }]
+        },
+        {
+          "name": "allow-onprem-to-web",
+          "network": "vpc-gcp-prod",
+          "priority": 1000,
+          "direction": "INGRESS",
+          "sourceRanges": ["172.16.10.0/24"],
+          "targetTags": ["web"],
+          "allowed": [{ "ipProtocol": "tcp", "ports": ["443", "8000-8010"] }]
+        },
+        {
+          "name": "allow-icmp-default",
+          "network": "vpc-gcp-prod",
+          "sourceRanges": ["0.0.0.0/0"],
+          "allowed": [{ "ipProtocol": "icmp" }]
+        },
+        {
+          "name": "deny-db-ssh",
+          "network": "vpc-gcp-prod",
+          "priority": 100,
+          "direction": "INGRESS",
+          "sourceRanges": ["0.0.0.0/0"],
+          "targetTags": ["db"],
+          "denied": [{ "ipProtocol": "tcp", "ports": ["22"] }]
+        },
+        {
+          "name": "disabled-allow-all",
+          "network": "vpc-gcp-prod",
+          "priority": 50,
+          "direction": "INGRESS",
+          "disabled": true,
+          "sourceRanges": ["0.0.0.0/0"],
+          "allowed": [{ "ipProtocol": "all" }]
+        },
+        {
+          "name": "deny-web-egress-telnet",
+          "network": "vpc-gcp-prod",
+          "priority": 500,
+          "direction": "EGRESS",
+          "targetTags": ["web"],
+          "destinationRanges": ["0.0.0.0/0"],
+          "denied": [{ "ipProtocol": "tcp", "ports": ["23"] }]
+        }
+      ],
+      "instances": [
+        { "name": "vm-gcp-web", "subnetwork": "sub-gcp-web", "networkIp": "10.30.1.10", "tags": ["web"] },
+        { "name": "vm-gcp-bastion", "subnetwork": "sub-gcp-web", "networkIp": "10.30.1.20", "tags": ["bastion"] },
+        { "name": "vm-gcp-db", "subnetwork": "sub-gcp-db", "networkIp": "10.30.2.10", "tags": ["db"] },
+        { "name": "vm-gcp-peer", "subnetwork": "sub-gcp-peer", "networkIp": "10.31.1.10" }
+      ]
+    }
+  },
+  "checks": [
+    {
+      "id": "CLD-ROUTES-WAN",
+      "category": "routing",
+      "severity": "high",
+      "description": "Verify on-prem WAN edge learns AWS, Azure, and GCP prefixes over eBGP",
+      "question": "routes",
+      "params": { "nodes": ["cloud-wan-edge"] },
+      "expect": {
+        "mode": "subset",
+        "rows": [
+          { "node": "cloud-wan-edge", "network": "10.40.0.0/16", "protocol": "ebgp" },
+          { "node": "cloud-wan-edge", "network": "10.20.1.0/24", "protocol": "ebgp" },
+          { "node": "cloud-wan-edge", "network": "10.30.1.0/24", "protocol": "ebgp" }
+        ]
+      }
+    },
+    {
+      "id": "CLD-BGP-EDGES",
+      "category": "routing",
+      "severity": "high",
+      "description": "Verify eBGP edges established between on-prem WAN edge and AWS/Azure/GCP gateways",
+      "question": "bgp_edges",
+      "params": { "nodes": ["cloud-wan-edge"] },
+      "expect": { "min_rows": 4 }
+    },
+    {
+      "id": "CLD-LOOPS-AUDIT",
+      "category": "forwarding",
+      "severity": "medium",
+      "description": "Verify loop detection runs across multi-cloud hybrid topology",
+      "question": "detect_loops",
+      "params": {},
+      "expect": { "min_rows": 1 }
+    },
+    {
+      "id": "CLD-AWS-TGW-SHARED",
+      "category": "cloud",
+      "severity": "high",
+      "description": "Verify AWS prod instance reaches shared VPC over Transit Gateway",
+      "question": "traceroute",
+      "params": {
+        "start_node": "i-multi-eni",
+        "src_ip": "10.40.2.10",
+        "dst_ip": "10.43.1.10",
+        "protocol": "tcp",
+        "dst_port": 443
+      },
+      "expect": { "dispositions": ["DELIVERED_TO_SUBNET", "ACCEPTED"] }
+    },
+    {
+      "id": "CLD-AWS-TGW-BLACKHOLE",
+      "category": "cloud",
+      "severity": "high",
+      "description": "Verify AWS TGW blackhole route drops traffic to isolated VPC",
+      "question": "traceroute",
+      "params": {
+        "start_node": "i-multi-eni",
+        "src_ip": "10.40.2.10",
+        "dst_ip": "10.44.1.10",
+        "protocol": "tcp",
+        "dst_port": 443
+      },
+      "expect": { "dispositions": ["NULL_ROUTED", "NO_ROUTE"] }
+    },
+    {
+      "id": "CLD-AWS-NFW-ALLOW",
+      "category": "security",
+      "severity": "high",
+      "description": "Verify AWS Network Firewall allows TCP/443 from app subnet to db subnet",
+      "question": "traceroute",
+      "params": {
+        "start_node": "i-multi-eni",
+        "src_ip": "10.40.2.10",
+        "dst_ip": "10.40.4.10",
+        "protocol": "tcp",
+        "dst_port": 443
+      },
+      "expect": { "dispositions": ["DELIVERED_TO_SUBNET", "ACCEPTED"] }
+    },
+    {
+      "id": "CLD-AWS-NFW-DROP",
+      "category": "security",
+      "severity": "high",
+      "description": "Verify AWS Network Firewall drops TCP/23 from app subnet to db subnet",
+      "question": "traceroute",
+      "params": {
+        "start_node": "i-multi-eni",
+        "src_ip": "10.40.2.10",
+        "dst_ip": "10.40.4.10",
+        "protocol": "tcp",
+        "dst_port": 23
+      },
+      "expect": { "dispositions": ["DENIED_IN", "DENIED_OUT"] }
+    },
+    {
+      "id": "CLD-AZ-FW-ALLOW",
+      "category": "security",
+      "severity": "high",
+      "description": "Verify Azure Firewall allows TCP/443 from spoke-a to spoke-b",
+      "question": "traceroute",
+      "params": {
+        "start_node": "vm-az-a",
+        "src_ip": "10.21.1.10",
+        "dst_ip": "10.22.1.10",
+        "protocol": "tcp",
+        "dst_port": 443
+      },
+      "expect": { "dispositions": ["DELIVERED_TO_SUBNET", "ACCEPTED"] }
+    },
+    {
+      "id": "CLD-AZ-FW-DENY",
+      "category": "security",
+      "severity": "high",
+      "description": "Verify Azure Firewall denies TCP/22 from spoke-a to spoke-b",
+      "question": "traceroute",
+      "params": {
+        "start_node": "vm-az-a",
+        "src_ip": "10.21.1.10",
+        "dst_ip": "10.22.1.10",
+        "protocol": "tcp",
+        "dst_port": 22
+      },
+      "expect": { "dispositions": ["DENIED_IN", "DENIED_OUT"] }
+    },
+    {
+      "id": "CLD-GCP-TAG-ALLOW",
+      "category": "security",
+      "severity": "high",
+      "description": "Verify GCP tag firewall allows TCP/5432 from web to db",
+      "question": "traceroute",
+      "params": {
+        "start_node": "vm-gcp-web",
+        "src_ip": "10.30.1.10",
+        "dst_ip": "10.30.2.10",
+        "protocol": "tcp",
+        "dst_port": 5432
+      },
+      "expect": { "dispositions": ["DELIVERED_TO_SUBNET", "ACCEPTED"] }
+    },
+    {
+      "id": "CLD-GCP-DENY-SSH",
+      "category": "security",
+      "severity": "high",
+      "description": "Verify GCP priority-100 firewall denies TCP/22 to db",
+      "question": "traceroute",
+      "params": {
+        "start_node": "vm-gcp-web",
+        "src_ip": "10.30.1.10",
+        "dst_ip": "10.30.2.10",
+        "protocol": "tcp",
+        "dst_port": 22
+      },
+      "expect": { "dispositions": ["DENIED_IN", "DENIED_OUT"] }
+    },
+    {
+      "id": "CLD-GCP-PEER",
+      "category": "cloud",
+      "severity": "high",
+      "description": "Verify GCP VPC peering routes traffic between vpc-gcp-prod and vpc-gcp-peer",
+      "question": "traceroute",
+      "params": {
+        "start_node": "vm-gcp-web",
+        "src_ip": "10.30.1.10",
+        "dst_ip": "10.31.1.10",
+        "protocol": "icmp"
+      },
+      "expect": { "dispositions": ["DELIVERED_TO_SUBNET", "ACCEPTED"] }
+    }
+  ]
+}

@@ -56,6 +56,12 @@ pub trait PlatformOps: Send + Sync {
         Cow::Borrowed(text)
     }
 
+    /// Reports whether this platform permits duplicate children under a parent whose
+    /// text is `parent_text` (`None` for the tree root), independent of nesting depth.
+    fn allows_duplicate_child(&self, _parent_text: Option<&str>) -> bool {
+        false
+    }
+
     /// Returns native view hooks if available for this platform.
     fn view_ops(&self) -> Option<&'static dyn ConfigOps> {
         None

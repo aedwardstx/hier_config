@@ -1,0 +1,1045 @@
+{
+  "schema_version": 1,
+  "name": "dataplane_nat_bdd_ap_fw_w3_mcdc",
+  "description": "Wave 3 deep dataplane coverage scenario targeting FactoredReachability (IPv4/IPv6/dual-stack, VRF NextVrf, egress ACLs, loops, max_hops, NeighborUnreachable, DeliveredToSubnet, HybridBitSet promotions), NAT66/NAT46/NAT64/static-prefix-NAT, static PAT, IPv6 PBR (forward/vrf/drop/unroutable), large >64-line IPv4/IPv6 ACL fast paths, nested & cyclic object-groups in traceroute, Linux ip rule (blackhole/unreachable/lookup table), and FortiOS/ASA zone policies with ISDB all-protocol coverage.",
+  "provenance": {
+    "source": "native",
+    "license": "Apache-2.0"
+  },
+  "require_identical_neutral_emit": false,
+  "isdb_resolutions": {
+    "Cloud-App": [
+      {
+        "prefix": "10.92.2.0/24",
+        "protocol": "any"
+      },
+      {
+        "prefix": "10.92.2.0/24",
+        "protocol": "icmp"
+      },
+      {
+        "prefix": "10.92.2.0/24",
+        "protocol": "2"
+      },
+      {
+        "prefix": "10.92.2.0/24",
+        "protocol": "tcp",
+        "dst_port": [
+          443,
+          443
+        ]
+      },
+      {
+        "prefix": "10.92.2.0/24",
+        "protocol": "udp",
+        "dst_port": [
+          53,
+          53
+        ]
+      },
+      {
+        "prefix": "10.92.2.0/24",
+        "protocol": "gre"
+      },
+      {
+        "prefix": "10.92.2.0/24",
+        "protocol": "esp"
+      },
+      {
+        "prefix": "10.92.2.0/24",
+        "protocol": "ah"
+      },
+      {
+        "prefix": "10.92.2.0/24",
+        "protocol": "ospf"
+      },
+      {
+        "prefix": "2001:db8:9202::/64",
+        "protocol": "icmpv6"
+      },
+      {
+        "prefix": "10.92.2.0/24",
+        "protocol": "132"
+      }
+    ]
+  },
+  "devices": [
+    {
+      "name": "ap-r1",
+      "platform": "CISCO_IOS",
+      "config": "hostname ap-r1\nipv6 unicast-routing\nvrf definition VRF_A\n  rd 65001:100\n  address-family ipv4\n    route-target export 65001:100\n  address-family ipv6\n    route-target export 65001:100\nvrf definition VRF_B\n  rd 65001:200\n  address-family ipv4\n    route-target import 65001:100\n  address-family ipv6\n    route-target import 65001:100\nip access-list extended AP_IN_V4\n  10 deny tcp any any eq 23\n  20 permit tcp any any eq 443\n  30 permit tcp any any eq 80\n  40 permit udp any any eq 53\n  50 permit udp any any eq 9999\n  60 permit icmp any any\n  70 deny ip any any\nip access-list extended AP_OUT_V4\n  10 deny tcp any any eq 22\n  20 deny udp any any eq 9999\n  30 permit ip any any\nipv6 access-list AP_IN_V6\n  deny tcp any any eq 23\n  permit tcp any any eq 443\n  permit udp any any eq 53\n  permit udp any any eq 9999\n  permit icmp any any\n  deny ipv6 any any\nipv6 access-list AP_OUT_V6\n  deny tcp any any eq 22\n  deny udp any any eq 9999\n  permit ipv6 any any\ninterface GigabitEthernet0/0\n  ip address 10.10.1.1 255.255.255.0\n  ipv6 address 2001:db8:1::1/64\n  ip access-group AP_IN_V4 in\n  ipv6 traffic-filter AP_IN_V6 in\ninterface GigabitEthernet0/1\n  ip address 10.10.12.1 255.255.255.252\n  ipv6 address 2001:db8:12::1/64\n  ip access-group AP_OUT_V4 out\n  ipv6 traffic-filter AP_OUT_V6 out\ninterface GigabitEthernet0/2\n  ip address 10.10.50.1 255.255.255.0\n  ipv6 address 2001:db8:50::1/64\ninterface GigabitEthernet0/3\n  ip address 10.10.99.1 255.255.255.0\n  ipv6 address 2001:db8:99::1/64\n  shutdown\ninterface GigabitEthernet0/4\n  ipv6 address 2001:db8:94::1/64\ninterface GigabitEthernet0/5\n  vrf forwarding VRF_A\n  ip address 10.10.71.1 255.255.255.0\n  ipv6 address 2001:db8:71::1/64\ninterface GigabitEthernet0/6\n  vrf forwarding VRF_B\n  ip address 10.10.72.1 255.255.255.0\n  ipv6 address 2001:db8:72::1/64\ninterface Loopback0\n  ip address 10.255.0.1 255.255.255.255\n  ipv6 address 2001:db8:ff::1/128\nip route 10.255.0.2 255.255.255.255 10.10.12.2\nip route 10.10.2.0 255.255.255.0 10.10.12.2\nip route 192.0.2.0 255.255.255.0 Null0\nip route 198.51.100.0 255.255.255.0 10.10.12.2\nip route 198.51.101.0 255.255.255.0 GigabitEthernet0/1\nip route 10.60.1.0 255.255.255.0 Null0\nip route 10.60.2.0 255.255.255.0 10.10.12.2\nip route 10.60.3.0 255.255.255.0 Null0\nip route 10.60.4.0 255.255.255.0 10.10.12.2\nip route 10.60.5.0 255.255.255.0 Null0\nip route 10.60.6.0 255.255.255.0 10.10.12.2\nip route 10.60.7.0 255.255.255.0 Null0\nip route 10.60.8.0 255.255.255.0 10.10.12.2\nip route 10.60.9.0 255.255.255.0 Null0\nip route 10.60.10.0 255.255.255.0 10.10.12.2\nip route 10.60.11.0 255.255.255.0 Null0\nip route 10.60.12.0 255.255.255.0 10.10.12.2\nip route 10.60.13.0 255.255.255.0 Null0\nip route 10.60.14.0 255.255.255.0 10.10.12.2\nip route 10.60.15.0 255.255.255.0 Null0\nip route 10.60.16.0 255.255.255.0 10.10.12.2\nip route 10.60.17.0 255.255.255.0 Null0\nip route 10.60.18.0 255.255.255.0 10.10.12.2\nip route 10.60.19.0 255.255.255.0 Null0\nip route 10.60.20.0 255.255.255.0 10.10.12.2\nip route 10.60.21.0 255.255.255.0 Null0\nip route 10.60.22.0 255.255.255.0 10.10.12.2\nip route 10.60.23.0 255.255.255.0 Null0\nip route 10.60.24.0 255.255.255.0 10.10.12.2\nip route 10.60.25.0 255.255.255.0 Null0\nip route 10.60.26.0 255.255.255.0 10.10.12.2\nip route 10.60.27.0 255.255.255.0 Null0\nip route 10.60.28.0 255.255.255.0 10.10.12.2\nip route 10.60.29.0 255.255.255.0 Null0\nip route 10.60.30.0 255.255.255.0 10.10.12.2\nip route 10.60.31.0 255.255.255.0 Null0\nip route 10.60.32.0 255.255.255.0 10.10.12.2\nip route 10.60.33.0 255.255.255.0 Null0\nip route 10.60.34.0 255.255.255.0 10.10.12.2\nip route 10.60.35.0 255.255.255.0 Null0\nip route 10.60.36.0 255.255.255.0 10.10.12.2\nip route 10.60.37.0 255.255.255.0 Null0\nip route 10.60.38.0 255.255.255.0 10.10.12.2\nip route 10.60.39.0 255.255.255.0 Null0\nip route 10.60.40.0 255.255.255.0 10.10.12.2\nip route 10.60.41.0 255.255.255.0 Null0\nip route 10.60.42.0 255.255.255.0 10.10.12.2\nip route 10.60.43.0 255.255.255.0 Null0\nip route 10.60.44.0 255.255.255.0 10.10.12.2\nip route 10.60.45.0 255.255.255.0 Null0\nip route 10.60.46.0 255.255.255.0 10.10.12.2\nip route 10.60.47.0 255.255.255.0 Null0\nip route 10.60.48.0 255.255.255.0 10.10.12.2\nip route 10.60.49.0 255.255.255.0 Null0\nip route 10.60.50.0 255.255.255.0 10.10.12.2\nip route 10.60.51.0 255.255.255.0 Null0\nip route 10.60.52.0 255.255.255.0 10.10.12.2\nip route 10.60.53.0 255.255.255.0 Null0\nip route 10.60.54.0 255.255.255.0 10.10.12.2\nip route 10.60.55.0 255.255.255.0 Null0\nip route 10.60.56.0 255.255.255.0 10.10.12.2\nip route 10.60.57.0 255.255.255.0 Null0\nip route 10.60.58.0 255.255.255.0 10.10.12.2\nip route 10.60.59.0 255.255.255.0 Null0\nip route 10.60.60.0 255.255.255.0 10.10.12.2\nip route 10.60.61.0 255.255.255.0 Null0\nip route 10.60.62.0 255.255.255.0 10.10.12.2\nip route 10.60.63.0 255.255.255.0 Null0\nip route 10.60.64.0 255.255.255.0 10.10.12.2\nip route 10.60.65.0 255.255.255.0 Null0\nip route 10.60.66.0 255.255.255.0 10.10.12.2\nip route 10.60.67.0 255.255.255.0 Null0\nip route 10.60.68.0 255.255.255.0 10.10.12.2\nip route 10.60.69.0 255.255.255.0 Null0\nip route 10.60.70.0 255.255.255.0 10.10.12.2\nip route 10.60.71.0 255.255.255.0 Null0\nip route 10.60.72.0 255.255.255.0 10.10.12.2\nip route 10.60.73.0 255.255.255.0 Null0\nip route 10.60.74.0 255.255.255.0 10.10.12.2\nip route 10.60.75.0 255.255.255.0 Null0\nip route 10.60.76.0 255.255.255.0 10.10.12.2\nip route 10.60.77.0 255.255.255.0 Null0\nip route 10.60.78.0 255.255.255.0 10.10.12.2\nip route 10.60.79.0 255.255.255.0 Null0\nip route 10.60.80.0 255.255.255.0 10.10.12.2\nip route 10.60.81.0 255.255.255.0 Null0\nip route 10.60.82.0 255.255.255.0 10.10.12.2\nip route 10.60.83.0 255.255.255.0 Null0\nip route 10.60.84.0 255.255.255.0 10.10.12.2\nip route 10.60.85.0 255.255.255.0 Null0\nip route 10.60.86.0 255.255.255.0 10.10.12.2\nip route 10.60.87.0 255.255.255.0 Null0\nip route 10.60.88.0 255.255.255.0 10.10.12.2\nip route 10.60.89.0 255.255.255.0 Null0\nip route 10.60.90.0 255.255.255.0 10.10.12.2\nip route 10.60.91.0 255.255.255.0 Null0\nip route 10.60.92.0 255.255.255.0 10.10.12.2\nip route 10.60.93.0 255.255.255.0 Null0\nip route 10.60.94.0 255.255.255.0 10.10.12.2\nip route 10.60.95.0 255.255.255.0 Null0\nip route 10.60.96.0 255.255.255.0 10.10.12.2\nip route 10.60.97.0 255.255.255.0 Null0\nip route 10.60.98.0 255.255.255.0 10.10.12.2\nip route 10.60.99.0 255.255.255.0 Null0\nip route 10.60.100.0 255.255.255.0 10.10.12.2\nip route 10.60.101.0 255.255.255.0 Null0\nip route 10.60.102.0 255.255.255.0 10.10.12.2\nip route 10.60.103.0 255.255.255.0 Null0\nip route 10.60.104.0 255.255.255.0 10.10.12.2\nip route 10.60.105.0 255.255.255.0 Null0\nip route 10.60.106.0 255.255.255.0 10.10.12.2\nip route 10.60.107.0 255.255.255.0 Null0\nip route 10.60.108.0 255.255.255.0 10.10.12.2\nip route 10.60.109.0 255.255.255.0 Null0\nip route 10.60.110.0 255.255.255.0 10.10.12.2\nip route 10.60.111.0 255.255.255.0 Null0\nip route 10.60.112.0 255.255.255.0 10.10.12.2\nip route 10.60.113.0 255.255.255.0 Null0\nip route 10.60.114.0 255.255.255.0 10.10.12.2\nip route 10.60.115.0 255.255.255.0 Null0\nip route 10.60.116.0 255.255.255.0 10.10.12.2\nip route 10.60.117.0 255.255.255.0 Null0\nip route 10.60.118.0 255.255.255.0 10.10.12.2\nip route 10.60.119.0 255.255.255.0 Null0\nip route 10.60.120.0 255.255.255.0 10.10.12.2\nip route 10.60.121.0 255.255.255.0 Null0\nip route 10.60.122.0 255.255.255.0 10.10.12.2\nip route 10.60.123.0 255.255.255.0 Null0\nip route 10.60.124.0 255.255.255.0 10.10.12.2\nip route 10.60.125.0 255.255.255.0 Null0\nip route 10.60.126.0 255.255.255.0 10.10.12.2\nip route 10.60.127.0 255.255.255.0 Null0\nip route 10.60.128.0 255.255.255.0 10.10.12.2\nip route 10.60.129.0 255.255.255.0 Null0\nip route 10.60.130.0 255.255.255.0 10.10.12.2\nip route 10.60.131.0 255.255.255.0 Null0\nip route 10.60.132.0 255.255.255.0 10.10.12.2\nip route 10.60.133.0 255.255.255.0 Null0\nip route 10.60.134.0 255.255.255.0 10.10.12.2\nip route 10.60.135.0 255.255.255.0 Null0\nip route 10.60.136.0 255.255.255.0 10.10.12.2\nip route 10.60.137.0 255.255.255.0 Null0\nip route 10.60.138.0 255.255.255.0 10.10.12.2\nip route 10.60.139.0 255.255.255.0 Null0\nip route 10.60.140.0 255.255.255.0 10.10.12.2\nip route 10.60.141.0 255.255.255.0 Null0\nip route 10.60.142.0 255.255.255.0 10.10.12.2\nip route 10.60.143.0 255.255.255.0 Null0\nip route 10.60.144.0 255.255.255.0 10.10.12.2\nip route 10.60.145.0 255.255.255.0 Null0\nip route 10.60.146.0 255.255.255.0 10.10.12.2\nip route 10.60.147.0 255.255.255.0 Null0\nip route 10.60.148.0 255.255.255.0 10.10.12.2\nip route 10.60.149.0 255.255.255.0 Null0\nip route 10.60.150.0 255.255.255.0 10.10.12.2\nip route 10.60.151.0 255.255.255.0 Null0\nip route 10.60.152.0 255.255.255.0 10.10.12.2\nip route 10.60.153.0 255.255.255.0 Null0\nip route 10.60.154.0 255.255.255.0 10.10.12.2\nip route 10.60.155.0 255.255.255.0 Null0\nip route 10.60.156.0 255.255.255.0 10.10.12.2\nip route 10.60.157.0 255.255.255.0 Null0\nip route 10.60.158.0 255.255.255.0 10.10.12.2\nip route 10.60.159.0 255.255.255.0 Null0\nip route 10.60.160.0 255.255.255.0 10.10.12.2\nip route 10.60.161.0 255.255.255.0 Null0\nip route 10.60.162.0 255.255.255.0 10.10.12.2\nip route 10.60.163.0 255.255.255.0 Null0\nip route 10.60.164.0 255.255.255.0 10.10.12.2\nip route 10.60.165.0 255.255.255.0 Null0\nip route 10.60.166.0 255.255.255.0 10.10.12.2\nip route 10.60.167.0 255.255.255.0 Null0\nip route 10.60.168.0 255.255.255.0 10.10.12.2\nip route 10.60.169.0 255.255.255.0 Null0\nip route 10.60.170.0 255.255.255.0 10.10.12.2\nip route 10.60.171.0 255.255.255.0 Null0\nip route 10.60.172.0 255.255.255.0 10.10.12.2\nip route 10.60.173.0 255.255.255.0 Null0\nip route 10.60.174.0 255.255.255.0 10.10.12.2\nip route 10.60.175.0 255.255.255.0 Null0\nip route 10.60.176.0 255.255.255.0 10.10.12.2\nip route 10.60.177.0 255.255.255.0 Null0\nip route 10.60.178.0 255.255.255.0 10.10.12.2\nip route 10.60.179.0 255.255.255.0 Null0\nip route 10.60.180.0 255.255.255.0 10.10.12.2\nip route 10.60.181.0 255.255.255.0 Null0\nip route 10.60.182.0 255.255.255.0 10.10.12.2\nip route 10.60.183.0 255.255.255.0 Null0\nip route 10.60.184.0 255.255.255.0 10.10.12.2\nip route 10.60.185.0 255.255.255.0 Null0\nip route 10.60.186.0 255.255.255.0 10.10.12.2\nip route 10.60.187.0 255.255.255.0 Null0\nip route 10.60.188.0 255.255.255.0 10.10.12.2\nip route 10.60.189.0 255.255.255.0 Null0\nip route 10.60.190.0 255.255.255.0 10.10.12.2\nip route 10.60.191.0 255.255.255.0 Null0\nip route 10.60.192.0 255.255.255.0 10.10.12.2\nip route 10.60.193.0 255.255.255.0 Null0\nip route 10.60.194.0 255.255.255.0 10.10.12.2\nip route 10.60.195.0 255.255.255.0 Null0\nip route 10.60.196.0 255.255.255.0 10.10.12.2\nip route 10.60.197.0 255.255.255.0 Null0\nip route 10.60.198.0 255.255.255.0 10.10.12.2\nip route 10.60.199.0 255.255.255.0 Null0\nip route 10.60.200.0 255.255.255.0 10.10.12.2\nip route 10.60.201.0 255.255.255.0 Null0\nip route 10.60.202.0 255.255.255.0 10.10.12.2\nip route 10.60.203.0 255.255.255.0 Null0\nip route 10.60.204.0 255.255.255.0 10.10.12.2\nip route 10.60.205.0 255.255.255.0 Null0\nip route 10.60.206.0 255.255.255.0 10.10.12.2\nip route 10.60.207.0 255.255.255.0 Null0\nip route 10.60.208.0 255.255.255.0 10.10.12.2\nip route 10.60.209.0 255.255.255.0 Null0\nip route 10.60.210.0 255.255.255.0 10.10.12.2\nip route 10.60.211.0 255.255.255.0 Null0\nip route 10.60.212.0 255.255.255.0 10.10.12.2\nip route 10.60.213.0 255.255.255.0 Null0\nip route 10.60.214.0 255.255.255.0 10.10.12.2\nip route 10.60.215.0 255.255.255.0 Null0\nip route 10.60.216.0 255.255.255.0 10.10.12.2\nip route 10.60.217.0 255.255.255.0 Null0\nip route 10.60.218.0 255.255.255.0 10.10.12.2\nip route 10.60.219.0 255.255.255.0 Null0\nip route 10.60.220.0 255.255.255.0 10.10.12.2\nip route 10.60.221.0 255.255.255.0 Null0\nip route 10.60.222.0 255.255.255.0 10.10.12.2\nip route 10.60.223.0 255.255.255.0 Null0\nip route 10.60.224.0 255.255.255.0 10.10.12.2\nip route 10.60.225.0 255.255.255.0 Null0\nip route 10.60.226.0 255.255.255.0 10.10.12.2\nip route 10.60.227.0 255.255.255.0 Null0\nip route 10.60.228.0 255.255.255.0 10.10.12.2\nip route 10.60.229.0 255.255.255.0 Null0\nip route 10.60.230.0 255.255.255.0 10.10.12.2\nip route 10.60.231.0 255.255.255.0 Null0\nip route 10.60.232.0 255.255.255.0 10.10.12.2\nip route 10.60.233.0 255.255.255.0 Null0\nip route 10.60.234.0 255.255.255.0 10.10.12.2\nip route 10.60.235.0 255.255.255.0 Null0\nip route 10.60.236.0 255.255.255.0 10.10.12.2\nip route 10.60.237.0 255.255.255.0 Null0\nip route 10.60.238.0 255.255.255.0 10.10.12.2\nip route 10.60.239.0 255.255.255.0 Null0\nip route 10.60.240.0 255.255.255.0 10.10.12.2\nip route 10.60.241.0 255.255.255.0 Null0\nip route 10.60.242.0 255.255.255.0 10.10.12.2\nip route 10.60.243.0 255.255.255.0 Null0\nip route 10.60.244.0 255.255.255.0 10.10.12.2\nip route 10.60.245.0 255.255.255.0 Null0\nip route 10.60.246.0 255.255.255.0 10.10.12.2\nip route 10.60.247.0 255.255.255.0 Null0\nip route 10.60.248.0 255.255.255.0 10.10.12.2\nip route 10.60.249.0 255.255.255.0 Null0\nip route 10.61.0.0 255.255.255.0 10.10.12.2\nip route 10.61.1.0 255.255.255.0 Null0\nip route 10.61.2.0 255.255.255.0 10.10.12.2\nip route 10.61.3.0 255.255.255.0 Null0\nip route 10.61.4.0 255.255.255.0 10.10.12.2\nip route 10.61.5.0 255.255.255.0 Null0\nip route 10.61.6.0 255.255.255.0 10.10.12.2\nip route 10.61.7.0 255.255.255.0 Null0\nip route 10.61.8.0 255.255.255.0 10.10.12.2\nip route 10.61.9.0 255.255.255.0 Null0\nip route 10.61.10.0 255.255.255.0 10.10.12.2\nip route 10.61.11.0 255.255.255.0 Null0\nip route 10.61.12.0 255.255.255.0 10.10.12.2\nip route 10.61.13.0 255.255.255.0 Null0\nip route 10.61.14.0 255.255.255.0 10.10.12.2\nipv6 route 2001:db8:ff::2/128 2001:db8:12::2\nipv6 route 2001:db8:2::/64 2001:db8:12::2\nipv6 route 2001:db8:dead::/48 Null0\nipv6 route 2001:db8:100::/48 2001:db8:12::2\nipv6 route 2001:db8:200::/48 2001:db8:94::2\nipv6 route 2001:db8:6001::/48 Null0\nipv6 route 2001:db8:6002::/48 2001:db8:12::2\nipv6 route 2001:db8:6003::/48 Null0\nipv6 route 2001:db8:6004::/48 2001:db8:12::2\nipv6 route 2001:db8:6005::/48 Null0\nipv6 route 2001:db8:6006::/48 2001:db8:12::2\nipv6 route 2001:db8:6007::/48 Null0\nipv6 route 2001:db8:6008::/48 2001:db8:12::2\nipv6 route 2001:db8:6009::/48 Null0\nipv6 route 2001:db8:600a::/48 2001:db8:12::2\nipv6 route 2001:db8:600b::/48 Null0\nipv6 route 2001:db8:600c::/48 2001:db8:12::2\nipv6 route 2001:db8:600d::/48 Null0\nipv6 route 2001:db8:600e::/48 2001:db8:12::2\nipv6 route 2001:db8:600f::/48 Null0\nipv6 route 2001:db8:6010::/48 2001:db8:12::2\nipv6 route 2001:db8:6011::/48 Null0\nipv6 route 2001:db8:6012::/48 2001:db8:12::2\nipv6 route 2001:db8:6013::/48 Null0\nipv6 route 2001:db8:6014::/48 2001:db8:12::2\nipv6 route 2001:db8:6015::/48 Null0\nipv6 route 2001:db8:6016::/48 2001:db8:12::2\nipv6 route 2001:db8:6017::/48 Null0\nipv6 route 2001:db8:6018::/48 2001:db8:12::2\nipv6 route 2001:db8:6019::/48 Null0\nipv6 route 2001:db8:601a::/48 2001:db8:12::2\nipv6 route 2001:db8:601b::/48 Null0\nipv6 route 2001:db8:601c::/48 2001:db8:12::2\nipv6 route 2001:db8:601d::/48 Null0\nipv6 route 2001:db8:601e::/48 2001:db8:12::2\nipv6 route 2001:db8:601f::/48 Null0\nipv6 route 2001:db8:6020::/48 2001:db8:12::2\nipv6 route 2001:db8:6021::/48 Null0\nipv6 route 2001:db8:6022::/48 2001:db8:12::2\nipv6 route 2001:db8:6023::/48 Null0\nipv6 route 2001:db8:6024::/48 2001:db8:12::2\nipv6 route 2001:db8:6025::/48 Null0\nipv6 route 2001:db8:6026::/48 2001:db8:12::2\nipv6 route 2001:db8:6027::/48 Null0\nipv6 route 2001:db8:6028::/48 2001:db8:12::2\nipv6 route 2001:db8:6029::/48 Null0\nipv6 route 2001:db8:602a::/48 2001:db8:12::2\nipv6 route 2001:db8:602b::/48 Null0\nipv6 route 2001:db8:602c::/48 2001:db8:12::2\nipv6 route 2001:db8:602d::/48 Null0\nipv6 route 2001:db8:602e::/48 2001:db8:12::2\nipv6 route 2001:db8:602f::/48 Null0\nipv6 route 2001:db8:6030::/48 2001:db8:12::2\nipv6 route 2001:db8:6031::/48 Null0\nipv6 route 2001:db8:6032::/48 2001:db8:12::2\nipv6 route 2001:db8:6033::/48 Null0\nipv6 route 2001:db8:6034::/48 2001:db8:12::2\nipv6 route 2001:db8:6035::/48 Null0\nipv6 route 2001:db8:6036::/48 2001:db8:12::2\nipv6 route 2001:db8:6037::/48 Null0\nipv6 route 2001:db8:6038::/48 2001:db8:12::2\nipv6 route 2001:db8:6039::/48 Null0\nipv6 route 2001:db8:603a::/48 2001:db8:12::2\nipv6 route 2001:db8:603b::/48 Null0\nipv6 route 2001:db8:603c::/48 2001:db8:12::2\nipv6 route 2001:db8:603d::/48 Null0\nipv6 route 2001:db8:603e::/48 2001:db8:12::2\nipv6 route 2001:db8:603f::/48 Null0\nipv6 route 2001:db8:6040::/48 2001:db8:12::2\nipv6 route 2001:db8:6041::/48 Null0\nipv6 route 2001:db8:6042::/48 2001:db8:12::2\nipv6 route 2001:db8:6043::/48 Null0\nipv6 route 2001:db8:6044::/48 2001:db8:12::2\nipv6 route 2001:db8:6045::/48 Null0\nipv6 route 2001:db8:6046::/48 2001:db8:12::2\nipv6 route 2001:db8:6047::/48 Null0\nipv6 route 2001:db8:6048::/48 2001:db8:12::2\nipv6 route 2001:db8:6049::/48 Null0\nipv6 route 2001:db8:604a::/48 2001:db8:12::2\nipv6 route 2001:db8:604b::/48 Null0\nipv6 route 2001:db8:604c::/48 2001:db8:12::2\nipv6 route 2001:db8:604d::/48 Null0\nipv6 route 2001:db8:604e::/48 2001:db8:12::2\nipv6 route 2001:db8:604f::/48 Null0\nipv6 route 2001:db8:6050::/48 2001:db8:12::2\nipv6 route 2001:db8:6051::/48 Null0\nipv6 route 2001:db8:6052::/48 2001:db8:12::2\nipv6 route 2001:db8:6053::/48 Null0\nipv6 route 2001:db8:6054::/48 2001:db8:12::2\n"
+    },
+    {
+      "name": "ap-r2",
+      "platform": "CISCO_IOS",
+      "config": "hostname ap-r2\nipv6 unicast-routing\nipv6 access-list AP_IN_V6\n  deny tcp any any eq 23\n  permit tcp any any eq 443\n  permit udp any any eq 53\n  permit udp any any eq 9999\n  permit icmp any any\n  deny ipv6 any any\ninterface GigabitEthernet0/0\n  ip address 10.10.12.2 255.255.255.252\n  ipv6 address 2001:db8:12::2/64\n  ipv6 traffic-filter AP_IN_V6 in\ninterface GigabitEthernet0/1\n  ip address 10.10.2.1 255.255.255.0\n  ipv6 address 2001:db8:2::1/64\ninterface GigabitEthernet0/4\n  ipv6 address 2001:db8:94::2/64\ninterface Loopback0\n  ip address 10.255.0.2 255.255.255.255\n  ipv6 address 2001:db8:ff::2/128\ninterface Loopback1\n  ip address 10.10.50.99 255.255.255.255\n  ipv6 address 2001:db8:50::99/128\ninterface Loopback2\n  ipv6 address 2001:db8:200::10/128\nip route 10.10.1.0 255.255.255.0 10.10.12.1\nip route 198.51.100.0 255.255.255.0 10.10.12.1\nipv6 route 2001:db8:1::/64 2001:db8:12::1\nipv6 route 2001:db8:100::/48 2001:db8:12::1\n"
+    },
+    {
+      "name": "linux-rtr",
+      "platform": "LINUX",
+      "config": "ip link set dev eth0 up\nip link set dev eth1 up\nip addr add 10.90.1.1/24 dev eth0\nip addr add 10.90.2.1/24 dev eth1\nip route add 10.90.8.0/24 via 10.90.2.2 dev eth1\n"
+    },
+    {
+      "name": "asa-fw",
+      "platform": "CISCO_ASA",
+      "config": "hostname asa-fw\ninterface GigabitEthernet0/0\n  ip address 10.91.1.1 255.255.255.0\n  no shutdown\n"
+    },
+    {
+      "name": "fgt-fw",
+      "platform": "FORTINET_FORTIOS",
+      "config": "config system global\n  set hostname \"fgt-fw\"\nend\nconfig system interface\n  edit \"port1\"\n    set ip 10.92.1.1 255.255.255.0\n    set status up\n    config ipv6\n      set ip6-address 2001:db8:9201::1/64\n    end\n  next\n  edit \"port2\"\n    set ip 10.92.2.1 255.255.255.0\n    set status up\n    config ipv6\n      set ip6-address 2001:db8:9202::1/64\n    end\n  next\nend\n"
+    }
+  ],
+  "checks": [
+    {
+      "question": "reachability",
+      "params": {
+        "start_node": "ap-r1",
+        "start_interface": "GigabitEthernet0/0",
+        "src_ip": "10.10.1.0/24"
+      },
+      "expect": {
+        "min_rows": 3,
+        "disposition": "accepted"
+      }
+    },
+    {
+      "question": "reachability",
+      "params": {
+        "start_node": "ap-r1",
+        "start_interface": "GigabitEthernet0/0",
+        "src_ip": "10.10.1.0/24",
+        "max_hops": 1
+      },
+      "expect": {
+        "min_rows": 1,
+        "disposition": "accepted"
+      }
+    },
+    {
+      "question": "reachability",
+      "params": {
+        "start_node": "ap-r1",
+        "start_interface": "GigabitEthernet0/0",
+        "src_ip": "2001:db8:1::/64"
+      },
+      "expect": {
+        "min_rows": 3,
+        "disposition": "accepted"
+      }
+    },
+    {
+      "question": "reachability",
+      "params": {
+        "start_node": "ap-r1",
+        "start_interface": "GigabitEthernet0/0"
+      },
+      "expect": {
+        "min_rows": 3,
+        "disposition": "accepted"
+      }
+    },
+    {
+      "question": "reachability",
+      "params": {
+        "start_node": "ap-r1",
+        "start_interface": "GigabitEthernet0/6",
+        "src_ip": "10.10.72.0/24"
+      },
+      "expect": {
+        "min_rows": 1,
+        "disposition": "accepted"
+      }
+    },
+    {
+      "question": "reachability",
+      "params": {
+        "start_node": "ap-r1",
+        "start_interface": "GigabitEthernet0/6",
+        "src_ip": "2001:db8:72::/64"
+      },
+      "expect": {
+        "min_rows": 1,
+        "disposition": "accepted"
+      }
+    },
+    {
+      "question": "reachability",
+      "params": {
+        "start_node": "ap-r1",
+        "start_interface": "GigabitEthernet0/0",
+        "src_ip": "10.10.1.0/24",
+        "ip_protocol": "udp",
+        "dst_port": 9999
+      },
+      "expect": {
+        "min_rows": 1,
+        "disposition": "accepted"
+      }
+    },
+    {
+      "question": "reachability",
+      "params": {
+        "start_node": "ap-r1",
+        "start_interface": "GigabitEthernet0/0",
+        "src_ip": "10.10.1.0/24",
+        "ip_protocol": "tcp",
+        "dst_port": 23
+      },
+      "expect": {
+        "min_rows": 1,
+        "dispositions": [
+          "denied_in"
+        ],
+        "forbidden_dispositions": [
+          "accepted",
+          "delivered_to_subnet",
+          "exits_network"
+        ]
+      }
+    },
+    {
+      "question": "reachability",
+      "params": {
+        "start_node": "ap-r1",
+        "start_interface": "GigabitEthernet0/3",
+        "src_ip": "10.10.99.0/24"
+      },
+      "expect": {
+        "min_rows": 1,
+        "dispositions": [
+          "insufficient_info"
+        ],
+        "forbidden_dispositions": [
+          "accepted",
+          "delivered_to_subnet",
+          "exits_network"
+        ]
+      }
+    },
+    {
+      "question": "reachability",
+      "params": {
+        "start_node": "ap-r1",
+        "start_interface": "GigabitEthernet0/3",
+        "src_ip": "2001:db8:99::/64"
+      },
+      "expect": {
+        "min_rows": 1,
+        "dispositions": [
+          "insufficient_info"
+        ],
+        "forbidden_dispositions": [
+          "accepted",
+          "delivered_to_subnet",
+          "exits_network"
+        ]
+      }
+    },
+    {
+      "question": "reachability",
+      "params": {
+        "start_node": "ap-r1",
+        "start_interface": "GigabitEthernet0/0",
+        "src_ip": "10.10.1.0/24",
+        "dst_ip": "198.51.101.0/24",
+        "ip_protocol": "tcp",
+        "dst_port": 443
+      },
+      "expect": {
+        "min_rows": 1,
+        "dispositions": [
+          "no_route"
+        ],
+        "forbidden_dispositions": [
+          "accepted",
+          "delivered_to_subnet",
+          "exits_network"
+        ]
+      }
+    },
+    {
+      "question": "reachability",
+      "params": {
+        "start_node": "ap-r1",
+        "start_interface": "GigabitEthernet0/6",
+        "src_ip": "10.10.72.0/24",
+        "dst_ip": "10.10.71.0/24"
+      },
+      "expect": {
+        "min_rows": 1,
+        "dispositions": [
+          "accepted",
+          "delivered_to_subnet"
+        ],
+        "forbidden_dispositions": [
+          "denied_in",
+          "denied_out",
+          "no_route",
+          "null_routed",
+          "loop",
+          "neighbor_unreachable"
+        ]
+      }
+    },
+    {
+      "question": "traceroute",
+      "params": {
+        "start_node": "ap-r1",
+        "start_interface": "GigabitEthernet0/0",
+        "src_ip": "10.10.1.10",
+        "dst_ip": "2001:db8:ff::2",
+        "ip_protocol": "tcp",
+        "dst_port": 443
+      },
+      "expect": {
+        "disposition": "insufficient_info"
+      }
+    },
+    {
+      "question": "traceroute",
+      "params": {
+        "start_node": "ap-r1",
+        "start_interface": "GigabitEthernet0/3",
+        "src_ip": "10.10.99.10",
+        "dst_ip": "10.255.0.2",
+        "ip_protocol": "tcp",
+        "dst_port": 443
+      },
+      "expect": {
+        "disposition": "insufficient_info"
+      }
+    },
+    {
+      "question": "detect_loops",
+      "params": {},
+      "expect": {
+        "min_rows": 1
+      }
+    }
+  ],
+  "perturbations": [
+    {
+      "id": "nat66_pat_pbr_v6_large_acls",
+      "condition": "enable_nat66_pat_pbr_v6_large_acls",
+      "replace_clis": [
+        {
+          "device": "ap-r1",
+          "target": "  ip access-group AP_IN_V4 in\n  ipv6 traffic-filter AP_IN_V6 in\n",
+          "replacement": "  ip access-group BIG_V4_ACL in\n  ipv6 traffic-filter BIG_V6_ACL in\n  ip policy route-map PBR_V6\n"
+        },
+        {
+          "device": "ap-r1",
+          "target": "interface GigabitEthernet0/2\n  ip address 10.10.50.1 255.255.255.0\n",
+          "replacement": "interface GigabitEthernet0/2\n  ip address 10.10.50.1 255.255.255.0\n  ip access-group OG_TEST_ACL in\n"
+        },
+        {
+          "device": "ap-r1",
+          "target": "hostname ap-r1\n",
+          "replacement": "hostname ap-r1\nobject-group network OG_CYCLE_A\n  group-object OG_CYCLE_B\nobject-group network OG_CYCLE_B\n  group-object OG_CYCLE_A\n  10.10.1.0 255.255.255.0\nobject-group network OG_NET_CHILD\n  10.10.1.0 255.255.255.0\nobject-group network OG_NET_PARENT\n  group-object OG_NET_CHILD\n  group-object OG_CYCLE_A\n  host 10.10.9.9\nobject-group network OG_DST_CHILD\n  10.255.0.0 255.255.255.0\nobject-group service OG_SVC_CHILD\n  tcp eq 443\n  udp eq 53\n  icmp\nobject-group service OG_SVC_PARENT\n  group-object OG_SVC_CHILD\n  tcp range 1000 2000\nip access-list extended OG_TEST_ACL\n  10 permit object-group OG_SVC_PARENT object-group OG_NET_PARENT object-group OG_DST_CHILD\n  20 permit tcp object-group OG_NET_PARENT any eq 8080 established\n  30 permit tcp any object-group OG_DST_CHILD range 0 65535\n  40 deny ip any any\nip access-list extended NAT46_ACL\n  10 permit ip 10.10.1.0 0.0.0.255 any\nip access-list extended BIG_V4_ACL\n  10 permit tcp 10.10.1.1 0.0.0.0 any eq 1001\n  20 permit tcp 10.10.1.2 0.0.0.0 any eq 1002\n  30 permit tcp 10.10.1.3 0.0.0.0 any eq 1003\n  40 permit tcp 10.10.1.4 0.0.0.0 any eq 1004\n  50 permit tcp 10.10.1.5 0.0.0.0 any eq 1005\n  60 permit tcp 10.10.1.6 0.0.0.0 any eq 1006\n  70 permit tcp 10.10.1.7 0.0.0.0 any eq 1007\n  80 permit tcp 10.10.1.8 0.0.0.0 any eq 1008\n  90 permit tcp 10.10.1.9 0.0.0.0 any eq 1009\n  100 permit tcp 10.10.1.10 0.0.0.0 any eq 1010\n  110 permit tcp 10.10.1.11 0.0.0.0 any eq 1011\n  120 permit tcp 10.10.1.12 0.0.0.0 any eq 1012\n  130 permit tcp 10.10.1.13 0.0.0.0 any eq 1013\n  140 permit tcp 10.10.1.14 0.0.0.0 any eq 1014\n  150 permit tcp 10.10.1.15 0.0.0.0 any eq 1015\n  160 permit tcp 10.10.1.16 0.0.0.0 any eq 1016\n  170 permit tcp 10.10.1.17 0.0.0.0 any eq 1017\n  180 permit tcp 10.10.1.18 0.0.0.0 any eq 1018\n  190 permit tcp 10.10.1.19 0.0.0.0 any eq 1019\n  200 permit tcp 10.10.1.20 0.0.0.0 any eq 1020\n  210 permit tcp 10.10.1.21 0.0.0.0 any eq 1021\n  220 permit tcp 10.10.1.22 0.0.0.0 any eq 1022\n  230 permit tcp 10.10.1.23 0.0.0.0 any eq 1023\n  240 permit tcp 10.10.1.24 0.0.0.0 any eq 1024\n  250 permit tcp 10.10.1.25 0.0.0.0 any eq 1025\n  260 permit tcp 10.10.1.26 0.0.0.0 any eq 1026\n  270 permit tcp 10.10.1.27 0.0.0.0 any eq 1027\n  280 permit tcp 10.10.1.28 0.0.0.0 any eq 1028\n  290 permit tcp 10.10.1.29 0.0.0.0 any eq 1029\n  300 permit tcp 10.10.1.30 0.0.0.0 any eq 1030\n  310 permit tcp 10.10.1.31 0.0.0.0 any eq 1031\n  320 permit tcp 10.10.1.32 0.0.0.0 any eq 1032\n  330 permit tcp 10.10.1.33 0.0.0.0 any eq 1033\n  340 permit tcp 10.10.1.34 0.0.0.0 any eq 1034\n  350 deny udp 10.10.1.35 0.0.0.0 any eq 2035\n  360 deny udp 10.10.1.36 0.0.0.0 any eq 2036\n  370 deny udp 10.10.1.37 0.0.0.0 any eq 2037\n  380 deny udp 10.10.1.38 0.0.0.0 any eq 2038\n  390 deny udp 10.10.1.39 0.0.0.0 any eq 2039\n  400 deny udp 10.10.1.40 0.0.0.0 any eq 2040\n  410 deny udp 10.10.1.41 0.0.0.0 any eq 2041\n  420 deny udp 10.10.1.42 0.0.0.0 any eq 2042\n  430 deny udp 10.10.1.43 0.0.0.0 any eq 2043\n  440 deny udp 10.10.1.44 0.0.0.0 any eq 2044\n  450 deny udp 10.10.1.45 0.0.0.0 any eq 2045\n  460 deny udp 10.10.1.46 0.0.0.0 any eq 2046\n  470 deny udp 10.10.1.47 0.0.0.0 any eq 2047\n  480 deny udp 10.10.1.48 0.0.0.0 any eq 2048\n  490 deny udp 10.10.1.49 0.0.0.0 any eq 2049\n  500 deny udp 10.10.1.50 0.0.0.0 any eq 2050\n  510 deny udp 10.10.1.51 0.0.0.0 any eq 2051\n  520 deny udp 10.10.1.52 0.0.0.0 any eq 2052\n  530 deny udp 10.10.1.53 0.0.0.0 any eq 2053\n  540 deny udp 10.10.1.54 0.0.0.0 any eq 2054\n  550 deny udp 10.10.1.55 0.0.0.0 any eq 2055\n  560 deny udp 10.10.1.56 0.0.0.0 any eq 2056\n  570 deny udp 10.10.1.57 0.0.0.0 any eq 2057\n  580 deny udp 10.10.1.58 0.0.0.0 any eq 2058\n  590 deny udp 10.10.1.59 0.0.0.0 any eq 2059\n  600 deny udp 10.10.1.60 0.0.0.0 any eq 2060\n  610 deny udp 10.10.1.61 0.0.0.0 any eq 2061\n  620 deny udp 10.10.1.62 0.0.0.0 any eq 2062\n  630 deny udp 10.10.1.63 0.0.0.0 any eq 2063\n  640 deny udp 10.10.1.64 0.0.0.0 any eq 2064\n  650 deny udp 10.10.1.65 0.0.0.0 any eq 2065\n  660 deny udp 10.10.1.66 0.0.0.0 any eq 2066\n  670 permit tcp 10.10.1.0 0.0.0.255 any range 1000 2000\n  680 permit tcp 10.10.1.0 0.0.0.255 any eq 443\n  690 permit tcp host 10.10.1.50 any eq 443\nipv6 access-list BIG_V6_ACL\n  permit tcp host 2001:db8:1::1 any eq 1001\n  permit tcp host 2001:db8:1::2 any eq 1002\n  permit tcp host 2001:db8:1::3 any eq 1003\n  permit tcp host 2001:db8:1::4 any eq 1004\n  permit tcp host 2001:db8:1::5 any eq 1005\n  permit tcp host 2001:db8:1::6 any eq 1006\n  permit tcp host 2001:db8:1::7 any eq 1007\n  permit tcp host 2001:db8:1::8 any eq 1008\n  permit tcp host 2001:db8:1::9 any eq 1009\n  permit tcp host 2001:db8:1::a any eq 1010\n  permit tcp host 2001:db8:1::b any eq 1011\n  permit tcp host 2001:db8:1::c any eq 1012\n  permit tcp host 2001:db8:1::d any eq 1013\n  permit tcp host 2001:db8:1::e any eq 1014\n  permit tcp host 2001:db8:1::f any eq 1015\n  permit tcp host 2001:db8:1::10 any eq 1016\n  permit tcp host 2001:db8:1::11 any eq 1017\n  permit tcp host 2001:db8:1::12 any eq 1018\n  permit tcp host 2001:db8:1::13 any eq 1019\n  permit tcp host 2001:db8:1::14 any eq 1020\n  permit tcp host 2001:db8:1::15 any eq 1021\n  permit tcp host 2001:db8:1::16 any eq 1022\n  permit tcp host 2001:db8:1::17 any eq 1023\n  permit tcp host 2001:db8:1::18 any eq 1024\n  permit tcp host 2001:db8:1::19 any eq 1025\n  permit tcp host 2001:db8:1::1a any eq 1026\n  permit tcp host 2001:db8:1::1b any eq 1027\n  permit tcp host 2001:db8:1::1c any eq 1028\n  permit tcp host 2001:db8:1::1d any eq 1029\n  permit tcp host 2001:db8:1::1e any eq 1030\n  permit tcp host 2001:db8:1::1f any eq 1031\n  permit tcp host 2001:db8:1::20 any eq 1032\n  permit tcp host 2001:db8:1::21 any eq 1033\n  permit tcp host 2001:db8:1::22 any eq 1034\n  deny udp host 2001:db8:1::23 any eq 2035\n  deny udp host 2001:db8:1::24 any eq 2036\n  deny udp host 2001:db8:1::25 any eq 2037\n  deny udp host 2001:db8:1::26 any eq 2038\n  deny udp host 2001:db8:1::27 any eq 2039\n  deny udp host 2001:db8:1::28 any eq 2040\n  deny udp host 2001:db8:1::29 any eq 2041\n  deny udp host 2001:db8:1::2a any eq 2042\n  deny udp host 2001:db8:1::2b any eq 2043\n  deny udp host 2001:db8:1::2c any eq 2044\n  deny udp host 2001:db8:1::2d any eq 2045\n  deny udp host 2001:db8:1::2e any eq 2046\n  deny udp host 2001:db8:1::2f any eq 2047\n  deny udp host 2001:db8:1::30 any eq 2048\n  deny udp host 2001:db8:1::31 any eq 2049\n  deny udp host 2001:db8:1::32 any eq 2050\n  deny udp host 2001:db8:1::33 any eq 2051\n  deny udp host 2001:db8:1::34 any eq 2052\n  deny udp host 2001:db8:1::35 any eq 2053\n  deny udp host 2001:db8:1::36 any eq 2054\n  deny udp host 2001:db8:1::37 any eq 2055\n  deny udp host 2001:db8:1::38 any eq 2056\n  deny udp host 2001:db8:1::39 any eq 2057\n  deny udp host 2001:db8:1::3a any eq 2058\n  deny udp host 2001:db8:1::3b any eq 2059\n  deny udp host 2001:db8:1::3c any eq 2060\n  deny udp host 2001:db8:1::3d any eq 2061\n  deny udp host 2001:db8:1::3e any eq 2062\n  deny udp host 2001:db8:1::3f any eq 2063\n  deny udp host 2001:db8:1::40 any eq 2064\n  deny udp host 2001:db8:1::41 any eq 2065\n  deny udp host 2001:db8:1::42 any eq 2066\n  permit tcp 2001:db8:1::/64 any range 1000 2000\n  permit tcp 2001:db8:1::/64 any eq 443\n  permit tcp 2001:db8:1::/64 any eq 8443\n  permit tcp 2001:db8:1::/64 any eq 8444\n  permit tcp 2001:db8:1::/64 any eq 8445\n  permit tcp 2001:db8:1::/64 any eq 8446\n  permit tcp host 2001:db8:1::10 any eq 443\nipv6 access-list NAT66_ACL\n  permit ipv6 2001:db8:1::/64 any\nipv6 access-list PBR_V6_FWD\n  permit tcp 2001:db8:1::/64 any eq 8443\nipv6 access-list PBR_V6_VRF\n  permit tcp 2001:db8:1::/64 any eq 8444\nipv6 access-list PBR_V6_DROP\n  permit tcp 2001:db8:1::/64 any eq 8445\nipv6 access-list PBR_V6_UNREACH\n  permit tcp 2001:db8:1::/64 any eq 8446\nroute-map PBR_V6 permit 10\n  match ip address PBR_V6_FWD\n  set ip next-hop 2001:db8:12::2\nroute-map PBR_V6 permit 20\n  match ip address PBR_V6_VRF\n  set vrf VRF_A\nroute-map PBR_V6 permit 30\n  match ip address PBR_V6_DROP\n  set interface Null0\nroute-map PBR_V6 permit 40\n  match ip address PBR_V6_UNREACH\n  set ip next-hop 198.18.99.99\nip route 198.51.102.0 255.255.255.0 GigabitEthernet0/4\nip nat inside source list NAT66_ACL interface GigabitEthernet0/4 overload\nip nat inside source list NAT46_ACL interface GigabitEthernet0/4 overload\nip nat inside source static tcp 10.10.1.50 8080 198.51.100.50 80\nip nat outside source static tcp 203.0.113.10 443 203.0.113.200 8443\n"
+        }
+      ],
+      "checks": [
+        {
+          "question": "reachability",
+          "params": {
+            "start_node": "ap-r1",
+            "start_interface": "GigabitEthernet0/0",
+            "src_ip": "2001:db8:1::/64",
+            "dst_ip": "2001:db8:200::/48",
+            "ip_protocol": "tcp",
+            "dst_port": 443
+          },
+          "expect": {
+            "min_rows": 1,
+            "disposition": "accepted"
+          }
+        },
+        {
+          "question": "traceroute",
+          "params": {
+            "start_node": "ap-r1",
+            "start_interface": "GigabitEthernet0/0",
+            "src_ip": "2001:db8:1::10",
+            "dst_ip": "2001:db8:200::10",
+            "ip_protocol": "tcp",
+            "dst_port": 443
+          },
+          "expect": {
+            "disposition": "accepted"
+          }
+        },
+        {
+          "question": "traceroute",
+          "params": {
+            "start_node": "ap-r1",
+            "start_interface": "GigabitEthernet0/0",
+            "src_ip": "10.10.1.10",
+            "dst_ip": "198.51.102.10",
+            "ip_protocol": "tcp",
+            "dst_port": 443
+          },
+          "expect": {
+            "min_rows": 1,
+            "dispositions": [
+              "exits_network"
+            ],
+            "forbidden_dispositions": [
+              "denied_in",
+              "denied_out",
+              "no_route",
+              "null_routed",
+              "loop",
+              "neighbor_unreachable"
+            ]
+          }
+        },
+        {
+          "question": "traceroute",
+          "params": {
+            "start_node": "ap-r1",
+            "start_interface": "GigabitEthernet0/0",
+            "src_ip": "2001:db8:1::10",
+            "dst_ip": "2001:db8:2::10",
+            "ip_protocol": "tcp",
+            "dst_port": 443
+          },
+          "expect": {
+            "min_rows": 1,
+            "dispositions": [
+              "delivered_to_subnet"
+            ],
+            "forbidden_dispositions": [
+              "denied_in",
+              "denied_out",
+              "no_route",
+              "null_routed",
+              "loop",
+              "neighbor_unreachable"
+            ]
+          }
+        },
+        {
+          "question": "reachability",
+          "params": {
+            "start_node": "ap-r1",
+            "start_interface": "GigabitEthernet0/0",
+            "src_ip": "10.10.1.50/32",
+            "dst_ip": "10.255.0.2/32",
+            "ip_protocol": "tcp",
+            "src_port": 8080,
+            "dst_port": 443
+          },
+          "expect": {
+            "min_rows": 1,
+            "dispositions": [
+              "accepted"
+            ],
+            "forbidden_dispositions": [
+              "denied_in",
+              "denied_out",
+              "no_route",
+              "null_routed",
+              "loop",
+              "neighbor_unreachable"
+            ]
+          }
+        },
+        {
+          "question": "reachability",
+          "params": {
+            "start_node": "ap-r1",
+            "start_interface": "GigabitEthernet0/0",
+            "src_ip": "2001:db8:1::/64",
+            "dst_ip": "2001:db8:2::/64",
+            "ip_protocol": "tcp",
+            "dst_port": 8443
+          },
+          "expect": {
+            "min_rows": 1,
+            "dispositions": [
+              "denied_in"
+            ],
+            "forbidden_dispositions": [
+              "accepted",
+              "delivered_to_subnet",
+              "exits_network"
+            ]
+          }
+        },
+        {
+          "question": "reachability",
+          "params": {
+            "start_node": "ap-r1",
+            "start_interface": "GigabitEthernet0/0",
+            "src_ip": "2001:db8:1::/64",
+            "dst_ip": "2001:db8:2::/64",
+            "ip_protocol": "tcp",
+            "dst_port": 8444
+          },
+          "expect": {
+            "min_rows": 1,
+            "dispositions": [
+              "no_route"
+            ],
+            "forbidden_dispositions": [
+              "accepted",
+              "delivered_to_subnet",
+              "exits_network"
+            ]
+          }
+        },
+        {
+          "question": "reachability",
+          "params": {
+            "start_node": "ap-r1",
+            "start_interface": "GigabitEthernet0/0",
+            "src_ip": "2001:db8:1::/64",
+            "dst_ip": "2001:db8:2::/64",
+            "ip_protocol": "tcp",
+            "dst_port": 8445
+          },
+          "expect": {
+            "min_rows": 1,
+            "dispositions": [
+              "null_routed"
+            ],
+            "forbidden_dispositions": [
+              "accepted",
+              "delivered_to_subnet",
+              "exits_network"
+            ]
+          }
+        },
+        {
+          "question": "reachability",
+          "params": {
+            "start_node": "ap-r1",
+            "start_interface": "GigabitEthernet0/0",
+            "src_ip": "2001:db8:1::/64",
+            "dst_ip": "2001:db8:2::/64",
+            "ip_protocol": "tcp",
+            "dst_port": 8446
+          },
+          "expect": {
+            "min_rows": 1,
+            "dispositions": [
+              "denied_in"
+            ],
+            "forbidden_dispositions": [
+              "accepted",
+              "delivered_to_subnet",
+              "exits_network"
+            ]
+          }
+        },
+        {
+          "question": "reachability",
+          "params": {
+            "start_node": "ap-r1",
+            "start_interface": "GigabitEthernet0/0",
+            "src_ip": "10.10.1.0/24",
+            "dst_ip": "10.255.0.2/32"
+          },
+          "expect": {
+            "min_rows": 2,
+            "disposition": "accepted"
+          }
+        },
+        {
+          "question": "reachability",
+          "params": {
+            "start_node": "ap-r1",
+            "start_interface": "GigabitEthernet0/0",
+            "src_ip": "2001:db8:1::/64",
+            "dst_ip": "2001:db8:ff::2/128"
+          },
+          "expect": {
+            "min_rows": 2,
+            "disposition": "accepted"
+          }
+        },
+        {
+          "question": "traceroute",
+          "params": {
+            "start_node": "ap-r1",
+            "start_interface": "GigabitEthernet0/2",
+            "src_ip": "10.10.1.10",
+            "dst_ip": "10.255.0.2",
+            "ip_protocol": "tcp",
+            "dst_port": 443
+          },
+          "expect": {
+            "disposition": "accepted"
+          }
+        },
+        {
+          "question": "traceroute",
+          "params": {
+            "start_node": "ap-r1",
+            "start_interface": "GigabitEthernet0/2",
+            "src_ip": "10.99.99.99",
+            "dst_ip": "10.255.0.2",
+            "ip_protocol": "tcp",
+            "dst_port": 443
+          },
+          "expect": {
+            "min_rows": 1,
+            "dispositions": [
+              "accepted"
+            ],
+            "forbidden_dispositions": [
+              "denied_in",
+              "denied_out",
+              "no_route",
+              "null_routed",
+              "loop",
+              "neighbor_unreachable"
+            ]
+          }
+        },
+        {
+          "question": "traceroute",
+          "params": {
+            "start_node": "ap-r1",
+            "start_interface": "GigabitEthernet0/2",
+            "src_ip": "10.10.1.10",
+            "dst_ip": "10.10.2.10",
+            "ip_protocol": "tcp",
+            "dst_port": 8080
+          },
+          "expect": {
+            "disposition": "denied_in"
+          }
+        },
+        {
+          "question": "traceroute",
+          "params": {
+            "start_node": "ap-r1",
+            "start_interface": "GigabitEthernet0/2",
+            "src_ip": "10.10.1.10",
+            "dst_ip": "10.255.0.2",
+            "ip_protocol": "udp",
+            "dst_port": 53
+          },
+          "expect": {
+            "disposition": "accepted"
+          }
+        },
+        {
+          "question": "traceroute",
+          "params": {
+            "start_node": "ap-r1",
+            "start_interface": "GigabitEthernet0/2",
+            "src_ip": "10.10.1.10",
+            "dst_ip": "10.255.0.2",
+            "ip_protocol": "icmp",
+            "icmp_type": 8
+          },
+          "expect": {
+            "disposition": "accepted"
+          }
+        },
+        {
+          "question": "traceroute",
+          "params": {
+            "start_node": "ap-r1",
+            "start_interface": "GigabitEthernet0/2",
+            "src_ip": "10.10.1.10",
+            "dst_ip": "10.255.0.2",
+            "ip_protocol": "udp",
+            "dst_port": 9999
+          },
+          "expect": {
+            "disposition": "denied_in"
+          }
+        },
+        {
+          "question": "filter_line_reachability",
+          "params": {
+            "nodes": [
+              "ap-r1"
+            ]
+          },
+          "expect": {
+            "min_rows": 2
+          }
+        },
+        {
+          "question": "nat_rules",
+          "params": {
+            "nodes": [
+              "ap-r1"
+            ]
+          },
+          "expect": {
+            "min_rows": 3
+          }
+        }
+      ]
+    },
+    {
+      "id": "linux_ip_rule_all_actions",
+      "condition": "enable_linux_policy_rules",
+      "replace_cli": {
+        "device": "linux-rtr",
+        "target": "ip link set dev eth0 up\nip link set dev eth1 up\nip addr add 10.90.1.1/24 dev eth0\nip addr add 10.90.2.1/24 dev eth1\nip route add 10.90.8.0/24 via 10.90.2.2 dev eth1\n",
+        "replacement": "ip link set dev eth0 up\nip link set dev eth1 up\nip addr add 10.90.1.1/24 dev eth0\nip addr add 10.90.2.1/24 dev eth1\nip route add 10.90.8.0/24 via 10.90.2.2 dev eth1\nip route add 10.90.9.0/24 via 10.90.2.2 dev eth1 table 100\nip rule add pref 100 from 10.90.1.10/32 blackhole\nip rule add pref 110 from 10.90.1.11/32 unreachable\nip rule add pref 120 from 10.90.1.12/32 lookup 100\n"
+      },
+      "checks": [
+        {
+          "question": "traceroute",
+          "params": {
+            "start_node": "linux-rtr",
+            "start_interface": "eth0",
+            "src_ip": "10.90.1.10",
+            "dst_ip": "10.90.9.10",
+            "ip_protocol": "tcp",
+            "dst_port": 443
+          },
+          "expect": {
+            "disposition": "null_routed"
+          }
+        },
+        {
+          "question": "traceroute",
+          "params": {
+            "start_node": "linux-rtr",
+            "start_interface": "eth0",
+            "src_ip": "10.90.1.11",
+            "dst_ip": "10.90.9.10",
+            "ip_protocol": "tcp",
+            "dst_port": 443
+          },
+          "expect": {
+            "disposition": "no_route"
+          }
+        },
+        {
+          "question": "traceroute",
+          "params": {
+            "start_node": "linux-rtr",
+            "start_interface": "eth0",
+            "src_ip": "10.90.1.12",
+            "dst_ip": "10.90.9.10",
+            "ip_protocol": "tcp",
+            "dst_port": 443
+          },
+          "expect": {
+            "disposition": "neighbor_unreachable"
+          }
+        }
+      ]
+    },
+    {
+      "id": "firewall_zones_v6_app_groups_and_asa_og",
+      "condition": "enable_fw_zones_and_asa_og",
+      "replace_clis": [
+        {
+          "device": "asa-fw",
+          "target": "hostname asa-fw\ninterface GigabitEthernet0/0\n  ip address 10.91.1.1 255.255.255.0\n  no shutdown\n",
+          "replacement": "hostname asa-fw\nobject network NET_IN_24\n  subnet 10.91.1.0 255.255.255.0\nobject network NET_OUT_24\n  subnet 198.51.103.0 255.255.255.0\nobject-group network ASA_NET_CHILD\n  network-object 10.91.1.0 255.255.255.0\nobject-group network ASA_NET_PARENT\n  group-object ASA_NET_CHILD\nobject-group network ASA_DST_NET\n  network-object 10.91.2.0 255.255.255.0\nobject-group service ASA_SVC_CHILD\n  service-object tcp source range 1024 65535 destination eq 443\n  service-object udp destination eq 53\n  service-object icmp echo\nobject-group service ASA_SVC_PARENT\n  group-object ASA_SVC_CHILD\n  service-object tcp destination range 8000 8100\naccess-list INSIDE_IN extended permit object-group ASA_SVC_PARENT object-group ASA_NET_PARENT object-group ASA_DST_NET\naccess-list INSIDE_IN extended deny ip any any\nnat (inside,outside) source static NET_IN_24 NET_OUT_24\ninterface GigabitEthernet0/0\n  nameif inside\n  security-level 100\n  ip address 10.91.1.1 255.255.255.0\n  no shutdown\ninterface GigabitEthernet0/1\n  nameif outside\n  security-level 0\n  ip address 10.91.2.1 255.255.255.0\n  no shutdown\naccess-group INSIDE_IN in interface inside\n"
+        },
+        {
+          "device": "fgt-fw",
+          "target": "config system global\n  set hostname \"fgt-fw\"\nend\nconfig system interface\n  edit \"port1\"\n    set ip 10.92.1.1 255.255.255.0\n    set status up\n    config ipv6\n      set ip6-address 2001:db8:9201::1/64\n    end\n  next\n  edit \"port2\"\n    set ip 10.92.2.1 255.255.255.0\n    set status up\n    config ipv6\n      set ip6-address 2001:db8:9202::1/64\n    end\n  next\nend\n",
+          "replacement": "config system global\n  set hostname \"fgt-fw\"\nend\nconfig system interface\n  edit \"port1\"\n    set ip 10.92.1.1 255.255.255.0\n    set status up\n    config ipv6\n      set ip6-address 2001:db8:9201::1/64\n    end\n  next\n  edit \"port2\"\n    set ip 10.92.2.1 255.255.255.0\n    set status up\n    config ipv6\n      set ip6-address 2001:db8:9202::1/64\n    end\n  next\nend\nconfig system zone\n  edit \"TRUST\"\n    set interface \"port1\"\n  next\n  edit \"UNTRUST\"\n    set interface \"port2\"\n  next\nend\nconfig firewall address\n  edit \"trust-v4\"\n    set subnet 10.92.1.0 255.255.255.0\n  next\n  edit \"untrust-v4\"\n    set subnet 10.92.2.0 255.255.255.0\n  next\nend\nconfig firewall address6\n  edit \"trust-v6\"\n    set ip6 2001:db8:9201::/64\n  next\n  edit \"untrust-v6\"\n    set ip6 2001:db8:9202::/64\n  next\nend\nconfig firewall service custom\n  edit \"APP-RANGE\"\n    set protocol TCP/UDP/SCTP\n    set tcp-portrange 8080-8090\n  next\nend\nconfig firewall service group\n  edit \"APP_GRP_INNER\"\n    set member \"HTTPS\" \"DNS\"\n  next\n  edit \"APP_GRP_OUTER\"\n    set member \"APP_GRP_INNER\" \"APP-RANGE\"\n  next\nend\nconfig firewall policy\n  edit 1\n    set name \"allow-trust-to-untrust-v4\"\n    set srcintf \"TRUST\"\n    set dstintf \"UNTRUST\"\n    set srcaddr \"trust-v4\"\n    set dstaddr \"untrust-v4\"\n    set service \"APP_GRP_OUTER\"\n    set action accept\n  next\n  edit 2\n    set name \"allow-trust-to-untrust-v6\"\n    set srcintf \"TRUST\"\n    set dstintf \"UNTRUST\"\n    set srcaddr \"trust-v6\"\n    set dstaddr \"untrust-v6\"\n    set service \"HTTPS\"\n    set action accept\n  next\n  edit 3\n    set name \"allow-isdb-all-protos\"\n    set srcintf \"TRUST\"\n    set dstintf \"UNTRUST\"\n    set srcaddr \"trust-v4\"\n    set internet-service enable\n    set internet-service-name \"Cloud-App\"\n    set action accept\n  next\n  edit 4\n    set name \"negate-empty-src-dst\"\n    set srcintf \"TRUST\"\n    set dstintf \"UNTRUST\"\n    set srcaddr-negate enable\n    set dstaddr-negate enable\n    set service-negate enable\n    set service \"HTTPS\"\n    set action accept\n  next\nend\n"
+        }
+      ],
+      "checks": [
+        {
+          "question": "reachability",
+          "params": {
+            "start_node": "fgt-fw",
+            "start_interface": "port1",
+            "src_ip": "10.92.1.0/24",
+            "dst_ip": "10.92.2.0/24"
+          },
+          "expect": {
+            "min_rows": 1,
+            "dispositions": [
+              "accepted",
+              "delivered_to_subnet"
+            ],
+            "forbidden_dispositions": [
+              "denied_in",
+              "denied_out",
+              "no_route",
+              "null_routed",
+              "loop",
+              "neighbor_unreachable"
+            ]
+          }
+        },
+        {
+          "question": "reachability",
+          "params": {
+            "start_node": "fgt-fw",
+            "start_interface": "port1",
+            "src_ip": "2001:db8:9201::/64",
+            "dst_ip": "2001:db8:9202::/64"
+          },
+          "expect": {
+            "min_rows": 1,
+            "disposition": "accepted"
+          }
+        },
+        {
+          "question": "traceroute",
+          "params": {
+            "start_node": "fgt-fw",
+            "start_interface": "port1",
+            "src_ip": "10.92.1.10",
+            "dst_ip": "10.92.2.10",
+            "ip_protocol": "udp",
+            "dst_port": 53
+          },
+          "expect": {
+            "disposition": "delivered_to_subnet"
+          }
+        },
+        {
+          "question": "traceroute",
+          "params": {
+            "start_node": "fgt-fw",
+            "start_interface": "port1",
+            "src_ip": "10.92.1.10",
+            "dst_ip": "10.92.2.10",
+            "ip_protocol": "gre"
+          },
+          "expect": {
+            "min_rows": 1,
+            "dispositions": [
+              "delivered_to_subnet"
+            ],
+            "forbidden_dispositions": [
+              "denied_in",
+              "denied_out",
+              "no_route",
+              "null_routed",
+              "loop",
+              "neighbor_unreachable"
+            ]
+          }
+        },
+        {
+          "question": "traceroute",
+          "params": {
+            "start_node": "fgt-fw",
+            "start_interface": "port1",
+            "src_ip": "10.92.1.10",
+            "dst_ip": "10.92.2.10",
+            "ip_protocol": "50"
+          },
+          "expect": {
+            "min_rows": 1,
+            "dispositions": [
+              "delivered_to_subnet"
+            ],
+            "forbidden_dispositions": [
+              "denied_in",
+              "denied_out",
+              "no_route",
+              "null_routed",
+              "loop",
+              "neighbor_unreachable"
+            ]
+          }
+        },
+        {
+          "question": "traceroute",
+          "params": {
+            "start_node": "fgt-fw",
+            "start_interface": "port1",
+            "src_ip": "10.92.1.10",
+            "dst_ip": "10.92.2.10",
+            "ip_protocol": "51"
+          },
+          "expect": {
+            "min_rows": 1,
+            "dispositions": [
+              "delivered_to_subnet"
+            ],
+            "forbidden_dispositions": [
+              "denied_in",
+              "denied_out",
+              "no_route",
+              "null_routed",
+              "loop",
+              "neighbor_unreachable"
+            ]
+          }
+        },
+        {
+          "question": "traceroute",
+          "params": {
+            "start_node": "fgt-fw",
+            "start_interface": "port1",
+            "src_ip": "10.92.1.10",
+            "dst_ip": "10.92.2.10",
+            "ip_protocol": "89"
+          },
+          "expect": {
+            "min_rows": 1,
+            "dispositions": [
+              "delivered_to_subnet"
+            ],
+            "forbidden_dispositions": [
+              "denied_in",
+              "denied_out",
+              "no_route",
+              "null_routed",
+              "loop",
+              "neighbor_unreachable"
+            ]
+          }
+        },
+        {
+          "question": "traceroute",
+          "params": {
+            "start_node": "fgt-fw",
+            "start_interface": "port1",
+            "src_ip": "10.92.1.10",
+            "dst_ip": "10.92.2.10",
+            "ip_protocol": "icmp"
+          },
+          "expect": {
+            "min_rows": 1,
+            "dispositions": [
+              "delivered_to_subnet"
+            ],
+            "forbidden_dispositions": [
+              "denied_in",
+              "denied_out",
+              "no_route",
+              "null_routed",
+              "loop",
+              "neighbor_unreachable"
+            ]
+          }
+        },
+        {
+          "question": "traceroute",
+          "params": {
+            "start_node": "fgt-fw",
+            "start_interface": "port1",
+            "src_ip": "10.92.1.10",
+            "dst_ip": "10.92.2.10",
+            "ip_protocol": "132"
+          },
+          "expect": {
+            "min_rows": 1,
+            "dispositions": [
+              "delivered_to_subnet"
+            ],
+            "forbidden_dispositions": [
+              "denied_in",
+              "denied_out",
+              "no_route",
+              "null_routed",
+              "loop",
+              "neighbor_unreachable"
+            ]
+          }
+        },
+        {
+          "question": "traceroute",
+          "params": {
+            "start_node": "fgt-fw",
+            "start_interface": "port1",
+            "src_ip": "10.92.1.10",
+            "dst_ip": "10.92.2.10",
+            "ip_protocol": "2"
+          },
+          "expect": {
+            "min_rows": 1,
+            "dispositions": [
+              "delivered_to_subnet"
+            ],
+            "forbidden_dispositions": [
+              "denied_in",
+              "denied_out",
+              "no_route",
+              "null_routed",
+              "loop",
+              "neighbor_unreachable"
+            ]
+          }
+        },
+        {
+          "question": "traceroute",
+          "params": {
+            "start_node": "fgt-fw",
+            "start_interface": "port1",
+            "src_ip": "2001:db8:9201::10",
+            "dst_ip": "2001:db8:9202::10",
+            "ip_protocol": "icmpv6"
+          },
+          "expect": {
+            "min_rows": 1,
+            "dispositions": [
+              "denied_out"
+            ],
+            "forbidden_dispositions": [
+              "accepted",
+              "delivered_to_subnet",
+              "exits_network"
+            ]
+          }
+        },
+        {
+          "question": "traceroute",
+          "params": {
+            "start_node": "asa-fw",
+            "start_interface": "GigabitEthernet0/0",
+            "src_ip": "10.91.1.10",
+            "dst_ip": "10.91.2.10",
+            "ip_protocol": "tcp",
+            "src_port": 50000,
+            "dst_port": 443
+          },
+          "expect": {
+            "disposition": "delivered_to_subnet"
+          }
+        },
+        {
+          "question": "traceroute",
+          "params": {
+            "start_node": "asa-fw",
+            "start_interface": "GigabitEthernet0/0",
+            "src_ip": "10.91.1.10",
+            "dst_ip": "10.91.2.10",
+            "ip_protocol": "icmp"
+          },
+          "expect": {
+            "disposition": "delivered_to_subnet"
+          }
+        },
+        {
+          "question": "zone_policies",
+          "params": {
+            "nodes": [
+              "fgt-fw",
+              "asa-fw"
+            ]
+          },
+          "expect": {
+            "min_rows": 3
+          }
+        },
+        {
+          "question": "filter_line_reachability",
+          "params": {
+            "nodes": [
+              "fgt-fw",
+              "asa-fw"
+            ]
+          },
+          "expect": {
+            "min_rows": 0
+          }
+        }
+      ]
+    }
+  ]
+}

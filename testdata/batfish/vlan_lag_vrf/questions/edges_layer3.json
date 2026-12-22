@@ -1,0 +1,11 @@
+{
+  "class": "org.batfish.question.edges.EdgesQuestion",
+  "differential": false,
+  "edgeType": "LAYER3",
+  "instance": {
+    "description": "Verify Layer 3 adjacencies formed over LAG trunk, access VLANs, and SVIs",
+    "instanceName": "edges_layer3_vlan_lag"
+  },
+  "nodes": ".*",
+  "remoteNodes": ".*"
+}

@@ -44,8 +44,7 @@ impl PyNodeComments {
         Ok(tree
             .arena
             .get(self.node_id)
-            .map(|node| node.comments().clone())
-            .unwrap_or_default())
+            .map_or_default(|node| node.comments().clone()))
     }
 
     /// Materializes the view as a plain `set` so Python's own set algebra

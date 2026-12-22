@@ -1,0 +1,265 @@
+{
+  "schema_version": 1,
+  "name": "codecs_linux_v6_fw_policy_tail_mcdc",
+  "description": "Deep codec tail scenario exercising Linux netstack (iptables GRE/ESP/AH/OSPF/ICMPv6, SNAT with UDP --sport, ip6tables, tc, ip route/rule), FRR/Cumulus NCLU/SONiC config_db, IPv6 routing codecs (IOS OSPFv3 default + VRF AF, NX-OS BGP IPv6 AF redistribute static + neighbor route-maps/next-hop-self, Junos OSPF3 stub/nssa), EIGRP/RIP (non-default K-values, classful B/C networks, passive-interface, non-default AD, interface metrics), policy forwarding (route-map NAT with VRF/interface, service object-group gt/lt/range/icmp-echo/type-code, host network object-group), AAA/SNMP (Cisco IOS ipv4/ipv6/RW + Junos multi-line auth-order and community authorization/clients), preprocessor (banner ^C and quote delimiters, XR prefix-set dedup, redaction disambiguation), FortiOS/Palo Alto cross-vendor render_targets service/port formatting, and FortiManager/Panorama array-form JSON + protocol/bool/interface-route parsing, with MC/DC perturbations.",
+  "provenance": {
+    "source": "native",
+    "license": "Apache-2.0"
+  },
+  "require_identical_neutral_emit": false,
+  "devices": [
+    {
+      "name": "ios-r1",
+      "platform": "CISCO_IOS",
+      "config": "hostname ios-r1\nbanner motd ^C\nAuthorized personnel only\n^C\nbanner login \"\nWelcome to ios-r1\n\"\naaa authentication login default group tacacs+ local\naaa authentication login VTY_AUTH group radius local\nsnmp-server community corp_ro RO ipv4 SNMP_V4_ACL\nsnmp-server community corp_rw RW 10\nsnmp-server community corp_v6 RO ipv6 SNMP_V6_ACL\nobject-group network NET_CORP\n  host 10.12.0.10\n  10.12.0.0 255.255.255.0\nobject-group service SVC_CORP\n  tcp source gt 1023 destination lt 1024\n  udp source range 5000 5010 destination eq 53\n  icmp echo\n  icmp echo-reply\n  icmp 3 4\nip nat pool NAT_POOL 198.51.100.10 198.51.100.20 netmask 255.255.255.0\nroute-map RM_NAT permit 10\n  match ip address 10\nroute-map RM_NAT_IF permit 10\n  match ip address 10\nip nat inside source route-map RM_NAT pool NAT_POOL vrf CORP overload\nip nat inside source route-map RM_NAT_IF interface GigabitEthernet0/1 overload\nip access-list standard 10\n  permit 10.12.0.0 0.0.0.255\ninterface Loopback0\n  ip address 10.255.1.1 255.255.255.255\n  ipv6 address 2001:db8:ff::1/128\ninterface GigabitEthernet0/0\n  bandwidth 100000\n  delay 10\n  ip address 10.12.0.1 255.255.255.252\n  ipv6 address 2001:db8:12::1/64\n  ipv6 ospf 1 area 0\n  ip nat inside\ninterface GigabitEthernet0/1\n  ip address 198.51.100.1 255.255.255.252\n  ip nat outside\nrouter ospfv3 1\n  address-family ipv6 unicast\n    router-id 10.255.1.1\n    area 1 stub\n    area 2 nssa\n    passive-interface Loopback0\n    redistribute connected\n    redistribute static\n    exit-address-family\n  address-family ipv6 unicast vrf CUST_V6\n    router-id 10.255.1.2\n    redistribute connected\n    exit-address-family\nrouter eigrp 100\n  eigrp router-id 10.255.1.1\n  metric weights 0 1 1 1 0 0\n  network 10.12.0.0 0.0.0.255\n  network 172.16.0.0\n  network 192.168.50.0\n  passive-interface Loopback0\n  redistribute connected\n  redistribute static\n  distance eigrp 95 175\nrouter rip\n  version 2\n  network 172.16.0.0\n  network 192.168.60.0\n  passive-interface Loopback0\n  distance 125\nipv6 route 2001:db8:99::/48 2001:db8:12::2\n"
+    },
+    {
+      "name": "nxos-r1",
+      "platform": "CISCO_NXOS",
+      "config": "hostname nxos-r1\nroute-map RM_V6_IN permit 10\n  set local-preference 150\nroute-map RM_V6_OUT permit 10\n  set metric 20\ninterface Ethernet1/1\n  no switchport\n  ip address 10.12.0.2/30\n  ipv6 address 2001:db8:12::2/64\n  no shutdown\ninterface loopback0\n  ip address 10.255.2.1/32\n  ipv6 address 2001:db8:ff::2/128\nrouter bgp 65002\n  router-id 10.255.2.1\n  address-family ipv6 unicast\n    redistribute static route-map RM_V6_OUT\n    network 2001:db8:20::/48\n  neighbor 2001:db8:12::1\n    remote-as 65001\n    address-family ipv6 unicast\n      route-map RM_V6_IN in\n      route-map RM_V6_OUT out\n      next-hop-self\n"
+    },
+    {
+      "name": "junos-r1",
+      "platform": "JUNIPER_JUNOS",
+      "config": "set system host-name junos-r1\nset system authentication-order password\nset system authentication-order radius\nset system authentication-order tacplus\nset snmp community pub_ro authorization read-only\nset snmp community pub_ro clients 10.0.0.0/8\nset snmp community adm_rw authorization read-write\nset snmp community adm_rw clients 10.10.0.0/16\nset interfaces ge-0/0/0 unit 0 family inet address 10.13.0.1/30\nset interfaces ge-0/0/0 unit 0 family inet6 address 2001:db8:13::1/64\nset protocols ospf3 area 0.0.0.0 interface ge-0/0/0.0\nset protocols ospf3 area 0.0.0.1 stub\nset protocols ospf3 area 0.0.0.2 nssa\n"
+    },
+    {
+      "name": "xr-r1",
+      "platform": "CISCO_XR",
+      "config": "hostname xr-r1\nprefix-set PS_DEDUP\n  10.1.0.0/24,\n  10.1.0.0/24\nend-set\ninterface GigabitEthernet0/0/0/0\n  ipv4 address 10.13.0.2 255.255.255.252\n  ipv6 address 2001:db8:13::2/64\n  no shutdown\n"
+    },
+    {
+      "name": "pan-fw1",
+      "platform": "PALO_ALTO",
+      "render_targets": ["FORTINET_FORTIOS"],
+      "config": "set deviceconfig system hostname pan-fw1\nset network interface ethernet ethernet1/1 layer3 ip 10.70.1.1/24\nset network interface ethernet ethernet1/2 layer3 ip 10.70.2.1/24\nset zone trust network layer3 ethernet1/1\nset zone untrust network layer3 ethernet1/2\nset service svc-ssh protocol tcp port 22\nset service svc-telnet protocol tcp port 23\nset service svc-smtp protocol tcp port 25\nset service svc-http protocol tcp port 80\nset service svc-bgp protocol tcp port 179\nset service svc-https protocol tcp port 443\nset service svc-custom-tcp protocol tcp port 8443\nset service svc-range-tcp protocol tcp port 8000-8080\nset service svc-dns protocol udp port 53\nset service svc-ntp protocol udp port 123\nset service svc-syslog protocol udp port 514\nset service svc-range-udp protocol udp port 10000-10010\nset rulebase security rules allow-tcp-suite from trust to untrust source 10.70.1.0/24 destination 10.70.2.0/24 service [ svc-ssh svc-telnet svc-smtp svc-http svc-bgp svc-https svc-custom-tcp svc-range-tcp ] action allow\nset rulebase security rules allow-udp-suite from trust to untrust source 10.70.1.0/24 destination 10.70.2.0/24 service [ svc-dns svc-ntp svc-syslog svc-range-udp ] action allow\nset rulebase security rules allow-apps from trust to untrust source 10.70.1.0/24 destination 10.70.2.0/24 application [ bgp syslog ] action allow\n"
+    },
+    {
+      "name": "fgt-fw1",
+      "platform": "FORTINET_FORTIOS",
+      "config": "config system global\n    set hostname fgt-fw1\nend\nconfig system interface\n    edit \"port1\"\n        set ip 10.80.1.1 255.255.255.0\n    next\n    edit \"port2\"\n        set ip 10.80.2.1 255.255.255.0\n    next\nend\nconfig system zone\n    edit \"inside\"\n        set interface \"port1\"\n    next\n    edit \"outside\"\n        set interface \"port2\"\n    next\nend\nconfig webfilter urlfilter\n    edit 1\n        set name \"corp-url\"\n        config entries\n            edit 1\n                set url \"blocked.example.com\"\n                set type simple\n                set action block\n            next\n        end\n    next\nend\nconfig webfilter profile\n    edit \"corp-wf\"\n        config web\n            set urlfilter-table 1\n        end\n    next\nend\nconfig firewall policy\n    edit 1\n        set name \"allow-web\"\n        set srcintf \"inside\"\n        set dstintf \"outside\"\n        set srcaddr \"all\"\n        set dstaddr \"all\"\n        set service \"HTTPS\"\n        set action accept\n        set srcaddr-negate disable\n        set dstaddr-negate disable\n        set service-negate disable\n        set webfilter-profile \"corp-wf\"\n    next\nend\n"
+    },
+    {
+      "name": "linux-gw1",
+      "platform": "LINUX",
+      "config": "ip link set dev eth0 up\nip link set dev eth1 up\nip addr add 10.60.1.1/24 dev eth0\nip addr add 2001:db8:60::1/64 dev eth0\nip addr add 198.51.100.60/30 dev eth1\nip addr add 2001:db8:61::1/64 dev eth1\nip route add default via 198.51.100.61 dev eth1\nip route add 2001:db8:62::/64 via 2001:db8:61::2 dev eth1\nip rule add priority 100 from 10.60.1.0/24 lookup 100\n# Generated by iptables-save\n*nat\n:POSTROUTING ACCEPT [0:0]\n-A POSTROUTING -o eth1 -s 10.60.1.0/24 -p udp --sport 5060 -j SNAT --to-source 198.51.100.60\nCOMMIT\n*filter\n:FORWARD DROP [0:0]\n-A FORWARD -i eth0 -p gre -j ACCEPT\n-A FORWARD -i eth0 -p esp -j ACCEPT\n-A FORWARD -i eth0 -p ah -j ACCEPT\n-A FORWARD -i eth0 -p ospf -j ACCEPT\n-A FORWARD -i eth0 -s 10.60.1.0/24 -p tcp --dport 443 -j ACCEPT\nCOMMIT\n# Generated by ip6tables-save\n*filter\n:FORWARD DROP [0:0]\n-A FORWARD -i eth0 -p icmpv6 -j ACCEPT\n-A FORWARD -i eth0 -s 2001:db8:60::/64 -p tcp --dport 443 -j ACCEPT\nCOMMIT\n"
+    },
+    {
+      "name": "frr-r1",
+      "platform": "FRR",
+      "config": "hostname frr-r1\ninterface eth0\n  ip address 10.65.0.1/30\ninterface lo\n  ip address 10.255.65.1/32\nrouter bgp 65065\n  bgp router-id 10.255.65.1\n  neighbor 10.65.0.2 remote-as 65066\n  address-family ipv4 unicast\n    network 10.255.65.1/32\n  exit-address-family\n"
+    },
+    {
+      "name": "cumulus-sw1",
+      "platform": "CUMULUS",
+      "config": "net add hostname cumulus-sw1\nnet add interface swp1 ip address 10.65.0.2/30\nnet add loopback lo ip address 10.255.66.1/32\nnet add bgp autonomous-system 65066\nnet add bgp router-id 10.255.66.1\nnet add bgp neighbor 10.65.0.1 remote-as 65065\nnet add bgp l2vpn evpn neighbor 10.65.0.1 activate\n"
+    },
+    {
+      "name": "sonic-sw1",
+      "platform": "SONIC",
+      "config": "{\"DEVICE_METADATA\":{\"localhost\":{\"hostname\":\"sonic-sw1\",\"bgp_asn\":\"65067\"}},\"INTERFACE\":{\"Ethernet0|10.67.0.1/30\":{}},\"LOOPBACK_INTERFACE\":{\"Loopback0|10.255.67.1/32\":{}},\"BGP_NEIGHBOR\":{\"10.67.0.2\":{\"asn\":\"65066\"}}}\n"
+    }
+  ],
+  "firewall_manager": {
+    "panorama_json": {
+      "device_groups": {
+        "Shared": {
+          "zones": ["trust", "untrust"],
+          "addresses": [
+            { "name": "corp-src", "ip_netmask": "10.90.1.0/24" },
+            { "name": "corp-dst", "ip_netmask": "10.90.2.0/24" }
+          ],
+          "services": [
+            { "name": "svc-udp-53", "protocol": "udp", "dst_ports": ["53"] },
+            { "name": "svc-icmp", "protocol": "icmp" },
+            { "name": "svc-icmp6", "protocol": "icmpv6" },
+            { "name": "svc-gre", "protocol": "gre" },
+            { "name": "svc-esp", "protocol": "esp" },
+            { "name": "svc-ah", "protocol": "ah" },
+            { "name": "svc-ospf", "protocol": "ospf" },
+            { "name": "svc-igmp", "protocol": "igmp" },
+            { "name": "svc-proto47", "protocol": "47" }
+          ],
+          "pre_rules": [
+            {
+              "name": "allow-multi-proto",
+              "src_zones": ["trust"],
+              "dst_zones": ["untrust"],
+              "src_addresses": ["corp-src"],
+              "dst_addresses": ["corp-dst"],
+              "services": ["svc-udp-53", "svc-icmp", "svc-icmp6", "svc-gre", "svc-esp", "svc-ah", "svc-ospf", "svc-igmp", "svc-proto47"],
+              "action": "allow",
+              "log": "yes"
+            }
+          ]
+        }
+      },
+      "devices": [
+        {
+          "name": "pan-mgr-fw1",
+          "device_group": "Shared",
+          "interfaces": [
+            { "name": "ethernet1/1", "ip": "10.90.1.1/24", "zone": "trust" },
+            { "name": "ethernet1/2", "ip": "10.90.2.1/24", "zone": "untrust" }
+          ],
+          "static_routes": [
+            { "prefix": "10.90.99.0/24", "interface": "ethernet1/2" }
+          ]
+        }
+      ]
+    },
+    "fortimanager_json": {
+      "adom": "corp-adom",
+      "addresses": [
+        { "name": "fmg-lan", "subnet": "10.95.1.0/24" }
+      ],
+      "policy_packages": [
+        {
+          "name": "branch-pkg",
+          "policies": [
+            {
+              "id": 10,
+              "name": "allow-inline-cidr",
+              "srcintf": ["lan"],
+              "dstintf": ["wan"],
+              "srcaddr": ["fmg-lan", "10.99.1.0/24"],
+              "dstaddr": ["10.95.2.0/24"],
+              "service": ["HTTPS", "ICMP"],
+              "action": "accept",
+              "status": "enable",
+              "logtraffic": "all"
+            },
+            {
+              "id": 20,
+              "name": "disabled-str-bool",
+              "srcintf": ["lan"],
+              "dstintf": ["wan"],
+              "srcaddr": ["all"],
+              "dstaddr": ["all"],
+              "service": ["ALL"],
+              "action": "deny",
+              "status": "disable"
+            }
+          ]
+        }
+      ],
+      "devices": [
+        {
+          "name": "fgt-mgr-1",
+          "policy_package": "branch-pkg",
+          "interfaces": [
+            { "name": "port1", "ip": "10.95.1.1/24", "zone": "lan" },
+            { "name": "port2", "ip": "10.95.2.1/24", "zone": "wan" }
+          ],
+          "static_routes": [
+            { "prefix": "10.95.99.0/24", "interface": "port2" }
+          ]
+        }
+      ]
+    }
+  },
+  "layer1_edges": [
+    { "node1": "ios-r1", "iface1": "GigabitEthernet0/0", "node2": "nxos-r1", "iface2": "Ethernet1/1" },
+    { "node1": "junos-r1", "iface1": "ge-0/0/0.0", "node2": "xr-r1", "iface2": "GigabitEthernet0/0/0/0" },
+    { "node1": "frr-r1", "iface1": "eth0", "node2": "cumulus-sw1", "iface2": "swp1" }
+  ],
+  "checks": [
+    {
+      "question": "aaa_authentication_login",
+      "params": {},
+      "expect": {
+        "min_rows": 3,
+        "rows": [
+          { "node": "ios-r1", "list_name": "default" },
+          { "node": "ios-r1", "list_name": "VTY_AUTH" },
+          { "node": "junos-r1", "list_name": "default" }
+        ]
+      }
+    },
+    {
+      "question": "snmp_community_clients",
+      "params": {},
+      "expect": {
+        "min_rows": 5,
+        "rows": [
+          { "node": "ios-r1", "access_mode": "ro" },
+          { "node": "ios-r1", "access_mode": "rw" },
+          { "node": "junos-r1", "access_mode": "ro" },
+          { "node": "junos-r1", "access_mode": "rw" }
+        ]
+      }
+    },
+    {
+      "question": "nat_rules",
+      "params": { "nodes": ["ios-r1", "linux-gw1"] },
+      "expect": {
+        "min_rows": 3
+      }
+    },
+    {
+      "question": "bgp_edges",
+      "params": {},
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "question": "zone_policies",
+      "params": { "nodes": ["pan-fw1", "fgt-fw1", "pan-mgr-fw1", "fgt-mgr-1"] },
+      "expect": {
+        "min_rows": 5
+      }
+    },
+    {
+      "question": "routes",
+      "params": { "nodes": ["ios-r1"] },
+      "expect": {
+        "min_rows": 3
+      }
+    }
+  ],
+  "perturbations": [
+    {
+      "id": "flip_junos_snmp_ro_to_rw",
+      "condition": "junos_snmp_authorization_mode",
+      "replace_cli": {
+        "device": "junos-r1",
+        "target": "set snmp community pub_ro authorization read-only",
+        "replacement": "set snmp community pub_ro authorization read-write"
+      },
+      "checks": [
+        {
+          "question": "snmp_community_clients",
+          "params": { "nodes": ["junos-r1"] },
+          "expect": {
+            "min_rows": 2,
+            "rows": [
+              { "node": "junos-r1", "access_mode": "rw" }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "flip_fgt_web_policy_deny",
+      "condition": "fortios_zone_policy_action",
+      "replace_cli": {
+        "device": "fgt-fw1",
+        "target": "        set action accept",
+        "replacement": "        set action deny"
+      },
+      "checks": [
+        {
+          "question": "zone_policies",
+          "params": { "nodes": ["fgt-fw1"] },
+          "expect": {
+            "min_rows": 1,
+            "rows": [
+              { "node": "fgt-fw1", "action": "deny" }
+            ]
+          }
+        }
+      ]
+    }
+  ]
+}

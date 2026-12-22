@@ -1,0 +1,12 @@
+{
+  "class": "org.batfish.question.routes.RoutesQuestion",
+  "differential": false,
+  "instance": {
+    "description": "Inspect default-VRF static routes on r1-ios, r2-eos, and r3-junos",
+    "instanceName": "routes_static_default_vrf"
+  },
+  "nodes": "r1-ios,r2-eos,r3-junos",
+  "protocols": "static",
+  "rib": "MAIN",
+  "vrfs": "default"
+}

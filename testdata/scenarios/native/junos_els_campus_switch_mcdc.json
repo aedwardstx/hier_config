@@ -1,0 +1,79 @@
+{
+  "schema_version": 1,
+  "name": "junos_els_campus_switch_mcdc",
+  "description": "Synthetic 2-device Juniper Junos ELS campus access/distribution switch topology exercising duplicate set-line dedup, VLAN DHCP-security snooping and switch-options, 802.1X/MAB dot1x authenticator with interface-range expansion, port-security MAC limits, VoIP voice-vlan and forwarding-class, PoE disable, RSTP bpdu-block-on-edge, LLDP/LLDP-MED, deactivate interface units, vme DHCP, ethernet-switching and dhcp-port firewall filters, SNMP client-list, SSH crypto hardening, local syslog files, commit synchronize, and groups AAA/SNMP secret lowering.",
+  "provenance": {
+    "source": "native",
+    "license": "Apache-2.0"
+  },
+  "require_identical_neutral_emit": false,
+  "devices": [
+    {
+      "name": "junos-ex-acc1",
+      "platform": "JUNIPER_JUNOS",
+      "render_targets": ["JUNIPER_JUNOS"],
+      "config": "set system host-name junos-ex-acc1\nset system time-zone UTC\nset system root-authentication encrypted-password $6$synthetic_root_hash\nset system commit synchronize\nset system login user netadmin uid 2001\nset system login user netadmin class super-user\nset system services ssh protocol-version v2\nset system services ssh sftp-server\nset system services ssh ciphers aes256-ctr\nset system services ssh macs hmac-sha2-256\nset system services ssh hostkey-algorithm-list ed25519\nset system syslog host 198.51.100.50 any warning\nset system syslog file messages any warning\nset snmp client-list SNMP-LAB 198.51.100.10/32\nset snmp client-list SNMP-LAB 198.51.100.11/32\nset groups top system tacplus-server 198.51.100.20 secret synthetic_tacacs\nset groups top system accounting destination tacplus server 198.51.100.20 secret synthetic_tacacs\nset groups top access radius-server 198.51.100.21 secret synthetic_radius\nset groups top snmp v3 usm local-engine user labmon authentication-sha authentication-key synthetic_snmp\nset protocols lldp interface all\nset protocols lldp port-id-subtype interface-name\nset protocols lldp port-description-type interface-alias\nset protocols lldp-med interface all\nset protocols rstp interface all\nset protocols rstp bpdu-block-on-edge\nset protocols rstp interface user_ports edge\nset vlans VLAN_DATA vlan-id 10\nset vlans VLAN_VOICE vlan-id 20\nset vlans VLAN_MGMT vlan-id 99\nset vlans VLAN_DATA switch-options interface ge-0/0/1\nset vlans VLAN_DATA forwarding-options dhcp-security mine-dhcp-client-options\nset vlans VLAN_DATA forwarding-options dhcp-security mine-dhcpv6-client-options\nset vlans VLAN_DATA forwarding-options dhcp-security group ap_grp overrides untrusted\nset vlans VLAN_DATA forwarding-options dhcp-security group ap_grp interface ge-0/0/2\nset interfaces interface-range user_ports member ge-0/0/1\nset interfaces interface-range user_ports member ge-0/0/2\nset interfaces interface-range user_ports unit 0 family ethernet-switching interface-mode access\nset interfaces interface-range user_ports unit 0 family ethernet-switching vlan members VLAN_DATA\nset interfaces ge-0/0/0 unit 0 family inet address 192.0.2.2/30\nset interfaces ge-0/0/1 description UserAccessPort1\nset interfaces ge-0/0/2 description ApAccessPort2\nset interfaces ge-0/0/3 description NonPoePrinterPort\nset interfaces ge-0/0/3 unit 0 family ethernet-switching interface-mode access\nset interfaces ge-0/0/3 unit 0 family ethernet-switching vlan members VLAN_DATA\ndeactivate interfaces ge-0/0/4 unit 0\nset interfaces vme unit 0 family inet dhcp vendor-id Juniper\nset interfaces lo0 unit 0 family inet address 198.51.100.1/32\nset protocols dot1x authenticator authentication-profile-name dot1x_lab\nset protocols dot1x authenticator interface user_ports supplicant multiple\nset protocols dot1x authenticator interface user_ports mac-radius\nset protocols dot1x authenticator interface user_ports reauthentication 3600 transmit-period 10\nset protocols dot1x authenticator interface user_ports quiet-period 2\nset protocols dot1x authenticator interface user_ports supplicant-timeout 10\nset protocols dot1x authenticator interface user_ports maximum-requests 3\nset protocols dot1x authenticator interface user_ports retries 3\nset protocols dot1x authenticator interface user_ports server-fail permit\nset switch-options interface user_ports interface-mac-limit 2\nset switch-options interface user_ports interface-mac-limit packet-action drop-and-log\nset switch-options voip interface user_ports vlan VLAN_VOICE\nset switch-options voip interface user_ports forwarding-class expedited-forwarding\nset poe interface ge-0/0/3 disable\nset poe interface user_ports\nset firewall family inet filter dhcp_guard term allow_dhcp from destination-port dhcp\nset firewall family inet filter dhcp_guard term allow_dhcp then accept\nset firewall family ethernet-switching filter l2_allow term allow_all then accept\nset routing-options static route 0.0.0.0/0 next-hop 192.0.2.1\n"
+    },
+    {
+      "name": "junos-ex-dist1",
+      "platform": "JUNIPER_JUNOS",
+      "render_targets": ["JUNIPER_JUNOS"],
+      "config": "set system host-name junos-ex-dist1\nset system time-zone UTC\nset system services ssh protocol-version v2\nset interfaces ge-0/0/0 unit 0 family inet address 192.0.2.1/30\nset interfaces ge-0/0/1 unit 0 family inet address 198.51.100.254/24\nset interfaces lo0 unit 0 family inet address 198.51.100.253/32\nset routing-options static route 198.51.100.1/32 next-hop 192.0.2.2\n"
+    }
+  ],
+  "layer1_edges": [
+    {
+      "node1": "junos-ex-acc1",
+      "iface1": "ge-0/0/0.0",
+      "node2": "junos-ex-dist1",
+      "iface2": "ge-0/0/0.0"
+    }
+  ],
+  "checks": [
+    {
+      "question": "unknowns_ledger",
+      "params": {
+        "nodes": ["junos-ex-acc1"]
+      },
+      "expect": {
+        "row_count": 0
+      }
+    },
+    {
+      "question": "layer3_edges",
+      "params": {},
+      "expect": {
+        "min_rows": 2
+      }
+    },
+    {
+      "question": "interface_properties",
+      "params": {
+        "nodes": ["junos-ex-acc1"]
+      },
+      "expect": {
+        "min_rows": 5
+      }
+    },
+    {
+      "question": "management_posture",
+      "params": {
+        "nodes": ["junos-ex-acc1"]
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "question": "reachability",
+      "params": {
+        "start_node": "junos-ex-acc1",
+        "dst_ips": "198.51.100.253/32",
+        "actions": ["ACCEPTED"]
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    }
+  ]
+}

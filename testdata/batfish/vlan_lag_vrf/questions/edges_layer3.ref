@@ -1,0 +1,233 @@
+{
+  "answerElements": [
+    {
+      "class": "org.batfish.datamodel.table.TableAnswerElement",
+      "metadata": {
+        "columnMetadata": [
+          {
+            "description": "Source interface",
+            "isKey": true,
+            "isValue": false,
+            "name": "Interface",
+            "schema": "Interface"
+          },
+          {
+            "description": "Source IPs",
+            "isKey": false,
+            "isValue": true,
+            "name": "IPs",
+            "schema": "Set<Ip>"
+          },
+          {
+            "description": "Remote interface",
+            "isKey": true,
+            "isValue": false,
+            "name": "Remote_Interface",
+            "schema": "Interface"
+          },
+          {
+            "description": "Remote IPs",
+            "isKey": false,
+            "isValue": true,
+            "name": "Remote_IPs",
+            "schema": "Set<Ip>"
+          }
+        ]
+      },
+      "rows": [
+        {
+          "IPs": [
+            "192.0.2.3"
+          ],
+          "Interface": {
+            "hostname": "r1-ios",
+            "interface": "Port-channel1.10"
+          },
+          "Remote_IPs": [
+            "192.0.2.2"
+          ],
+          "Remote_Interface": {
+            "hostname": "r2-ios",
+            "interface": "GigabitEthernet0/0"
+          }
+        },
+        {
+          "IPs": [
+            "192.0.2.3"
+          ],
+          "Interface": {
+            "hostname": "r1-ios",
+            "interface": "Port-channel1.10"
+          },
+          "Remote_IPs": [
+            "192.0.2.1"
+          ],
+          "Remote_Interface": {
+            "hostname": "sw1-eos",
+            "interface": "Vlan10"
+          }
+        },
+        {
+          "IPs": [
+            "198.51.100.3"
+          ],
+          "Interface": {
+            "hostname": "r1-ios",
+            "interface": "Port-channel1.20"
+          },
+          "Remote_IPs": [
+            "198.51.100.2"
+          ],
+          "Remote_Interface": {
+            "hostname": "r2-ios",
+            "interface": "GigabitEthernet0/1"
+          }
+        },
+        {
+          "IPs": [
+            "198.51.100.3"
+          ],
+          "Interface": {
+            "hostname": "r1-ios",
+            "interface": "Port-channel1.20"
+          },
+          "Remote_IPs": [
+            "198.51.100.1"
+          ],
+          "Remote_Interface": {
+            "hostname": "sw1-eos",
+            "interface": "Vlan20"
+          }
+        },
+        {
+          "IPs": [
+            "192.0.2.2"
+          ],
+          "Interface": {
+            "hostname": "r2-ios",
+            "interface": "GigabitEthernet0/0"
+          },
+          "Remote_IPs": [
+            "192.0.2.3"
+          ],
+          "Remote_Interface": {
+            "hostname": "r1-ios",
+            "interface": "Port-channel1.10"
+          }
+        },
+        {
+          "IPs": [
+            "192.0.2.2"
+          ],
+          "Interface": {
+            "hostname": "r2-ios",
+            "interface": "GigabitEthernet0/0"
+          },
+          "Remote_IPs": [
+            "192.0.2.1"
+          ],
+          "Remote_Interface": {
+            "hostname": "sw1-eos",
+            "interface": "Vlan10"
+          }
+        },
+        {
+          "IPs": [
+            "198.51.100.2"
+          ],
+          "Interface": {
+            "hostname": "r2-ios",
+            "interface": "GigabitEthernet0/1"
+          },
+          "Remote_IPs": [
+            "198.51.100.3"
+          ],
+          "Remote_Interface": {
+            "hostname": "r1-ios",
+            "interface": "Port-channel1.20"
+          }
+        },
+        {
+          "IPs": [
+            "198.51.100.2"
+          ],
+          "Interface": {
+            "hostname": "r2-ios",
+            "interface": "GigabitEthernet0/1"
+          },
+          "Remote_IPs": [
+            "198.51.100.1"
+          ],
+          "Remote_Interface": {
+            "hostname": "sw1-eos",
+            "interface": "Vlan20"
+          }
+        },
+        {
+          "IPs": [
+            "192.0.2.1"
+          ],
+          "Interface": {
+            "hostname": "sw1-eos",
+            "interface": "Vlan10"
+          },
+          "Remote_IPs": [
+            "192.0.2.3"
+          ],
+          "Remote_Interface": {
+            "hostname": "r1-ios",
+            "interface": "Port-channel1.10"
+          }
+        },
+        {
+          "IPs": [
+            "192.0.2.1"
+          ],
+          "Interface": {
+            "hostname": "sw1-eos",
+            "interface": "Vlan10"
+          },
+          "Remote_IPs": [
+            "192.0.2.2"
+          ],
+          "Remote_Interface": {
+            "hostname": "r2-ios",
+            "interface": "GigabitEthernet0/0"
+          }
+        },
+        {
+          "IPs": [
+            "198.51.100.1"
+          ],
+          "Interface": {
+            "hostname": "sw1-eos",
+            "interface": "Vlan20"
+          },
+          "Remote_IPs": [
+            "198.51.100.3"
+          ],
+          "Remote_Interface": {
+            "hostname": "r1-ios",
+            "interface": "Port-channel1.20"
+          }
+        },
+        {
+          "IPs": [
+            "198.51.100.1"
+          ],
+          "Interface": {
+            "hostname": "sw1-eos",
+            "interface": "Vlan20"
+          },
+          "Remote_IPs": [
+            "198.51.100.2"
+          ],
+          "Remote_Interface": {
+            "hostname": "r2-ios",
+            "interface": "GigabitEthernet0/1"
+          }
+        }
+      ]
+    }
+  ]
+}

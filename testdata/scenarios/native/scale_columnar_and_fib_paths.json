@@ -1,0 +1,108 @@
+{
+  "schema_version": 1,
+  "name": "scale_columnar_and_fib_paths",
+  "description": "Declarative 5,000+ dual-stack IPv4/IPv6 static-route scale scenario exercising PackedRoutesSegmentProvider, LazySegmentedColumnar, parallel loop-free interval pruning, ECMP multipath consistency, and LPM/prefix tracer paths.",
+  "provenance": {
+    "source": "native",
+    "license": "Apache-2.0"
+  },
+  "require_identical_neutral_emit": false,
+  "devices": [
+    {
+      "name": "core-r1",
+      "platform": "CISCO_IOS",
+      "config": "hostname core-r1\ninterface Loopback0\n  ip address 10.255.0.1 255.255.255.255\n  ipv6 address 2001:db8:ff::1/128\ninterface GigabitEthernet0/0\n  ip address 10.0.12.1 255.255.255.252\n  ipv6 address 2001:db8:12::1/64\ninterface GigabitEthernet0/1\n  ip address 10.0.13.1 255.255.255.252\n  ipv6 address 2001:db8:13::1/64\nip route 10.255.0.2 255.255.255.255 10.0.12.2\nip route 10.255.0.2 255.255.255.255 10.0.13.2\nipv6 route 2001:db8:ff::2/128 2001:db8:12::2\nipv6 route 2001:db8:ff::2/128 2001:db8:13::2\n",
+      "generated_static_routes": [
+        {
+          "count": 2100,
+          "base_ip": "10.100.0.0",
+          "prefix_len": 24,
+          "next_hop": "10.0.12.2"
+        },
+        {
+          "count": 128,
+          "base_ip": "2001:db8:100::",
+          "prefix_len": 64,
+          "next_hop": "2001:db8:12::2"
+        }
+      ]
+    },
+    {
+      "name": "core-r2",
+      "platform": "CISCO_IOS",
+      "config": "hostname core-r2\ninterface Loopback0\n  ip address 10.255.0.2 255.255.255.255\n  ipv6 address 2001:db8:ff::2/128\ninterface GigabitEthernet0/0\n  ip address 10.0.12.2 255.255.255.252\n  ipv6 address 2001:db8:12::2/64\ninterface GigabitEthernet0/1\n  ip address 10.0.13.2 255.255.255.252\n  ipv6 address 2001:db8:13::2/64\nip route 10.255.0.1 255.255.255.255 10.0.12.1\nip route 10.255.0.1 255.255.255.255 10.0.13.1\n",
+      "generated_static_routes": [
+        {
+          "count": 2100,
+          "base_ip": "10.140.0.0",
+          "prefix_len": 24,
+          "next_hop": "10.0.12.1"
+        },
+        {
+          "count": 64,
+          "base_ip": "2001:db8:200::",
+          "prefix_len": 64,
+          "next_hop": "2001:db8:12::1"
+        }
+      ]
+    }
+  ],
+  "layer1_edges": [
+    {
+      "node1": "core-r1",
+      "iface1": "GigabitEthernet0/0",
+      "node2": "core-r2",
+      "iface2": "GigabitEthernet0/0"
+    },
+    {
+      "node1": "core-r1",
+      "iface1": "GigabitEthernet0/1",
+      "node2": "core-r2",
+      "iface2": "GigabitEthernet0/1"
+    }
+  ],
+  "checks": [
+    {
+      "question": "routes",
+      "params": {},
+      "expect": {
+        "min_rows": 4200
+      }
+    },
+    {
+      "question": "routes",
+      "params": {
+        "nodes": ["core-r1"],
+        "protocols": ["static"]
+      },
+      "expect": {
+        "min_rows": 2100
+      }
+    },
+    {
+      "question": "lpm_routes",
+      "params": {
+        "ip": "10.100.5.1"
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "question": "prefix_tracer",
+      "params": {
+        "prefix": "10.100.5.0/24"
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "question": "detect_loops",
+      "params": {},
+      "expect": {
+        "row_count": 0
+      }
+    }
+  ]
+}

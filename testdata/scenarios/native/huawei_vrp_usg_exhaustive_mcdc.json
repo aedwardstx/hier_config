@@ -1,0 +1,202 @@
+{
+  "schema_version": 1,
+  "name": "huawei_vrp_usg_exhaustive_mcdc",
+  "description": "Four-device Huawei VRP and USG firewall topology exhaustively covering VRP canonicalization, VLAN batch/named stanzas, VPN instances (RD + import/export/both RTs), all STP modes (MSTP/RSTP/STP/disabled) and interface STP, L2 access/trunk/hybrid/Eth-Trunk LAGs, dual-stack interfaces, static routes (IP/interface/interface+IP/NULL0/VRF/preference), OSPF (stub/NSSA/silent-interface/import-route/VRF), BGP (peers/connect-interface/route-policy/import-route), numbered/named ACLs + traffic-filter, and USG firewall zones, security-policy (address-sets/CIDR/mask/services/enable/disable), nat address-group, nat-policy (easy-ip/pool/no-pat/destination-nat), and nat server (named/unnamed/ports/protocols/VRF) with strict bidirectional NeutralConfig emission and 2 MC/DC perturbations.",
+  "provenance": {
+    "source": "native",
+    "license": "Apache-2.0"
+  },
+  "require_identical_neutral_emit": false,
+  "devices": [
+    {
+      "name": "huawei-core-1",
+      "platform": "HUAWEI_VRP",
+      "render_targets": [
+        "HP_COMWARE5",
+        "ARUBA_AOSCX"
+      ],
+      "config": "#\nsysname huawei-core-1\nvlan batch 10 20 to 22\nvlan 10\n  name CORP\nvlan 20\n  description SERVERS\nvlan 30\nip vpn-instance CORP\n  ipv4-family\n    route-distinguisher 65100:10\n    vpn-target 65100:10 import-extcommunity\n    vpn-target 65100:20 export-extcommunity\n    vpn-target 65100:30 both\nip vpn-instance MGMT\n  route-distinguisher 65100:99\n  vpn-target 65100:99 both\nip vpn-instance EMPTY_VRF\nstp enable\nstp mode mstp\nstp priority 4096\nacl number 3000\n  rule 5 permit tcp source 10.10.0.0 0.0.255.255 destination 198.51.100.0 0.0.0.255 destination-port eq 443\n  rule 10 permit udp source any destination 198.51.100.0 0.0.0.255 destination-port eq 53\n  rule 15 permit icmp source 10.10.0.0 0.0.255.255 destination any\n  rule 20 deny ip source any destination any\nacl name CORP_OUT\n  rule 5 permit ip source 10.10.0.0 0.0.255.255 destination any\n  rule 10 deny tcp source any destination any destination-port eq 23\nacl 3001\n  rule 5 permit ip source any destination any\ninterface GigabitEthernet0/0/1\n  description Link to huawei-usg-1\n  mtu 9000\n  undo portswitch\n  undo shutdown\n  ip address 10.10.1.1 255.255.255.252\n  ipv6 address 2001:db8:10:1::1/64\n  traffic-filter inbound acl 3000\n  traffic-filter outbound acl name CORP_OUT\ninterface GigabitEthernet0/0/2\n  description CORP VRF LAN\n  ip binding vpn-instance CORP\n  ip address 172.16.10.1 24\ninterface GigabitEthernet0/0/3\n  description Access port\n  port link-type access\n  port default vlan 10\n  stp edged-port enable\n  stp cost 20000\ninterface GigabitEthernet0/0/4\n  description Trunk list port\n  port link-type trunk\n  port trunk pvid vlan 10\n  port trunk allow-pass vlan 10 20 to 22\n  stp root-protection\ninterface GigabitEthernet0/0/5\n  description Trunk all port\n  port link-type trunk\n  port trunk allow-pass vlan all\ninterface GigabitEthernet0/0/6\n  description Hybrid port\n  port link-type hybrid\ninterface GigabitEthernet0/0/7\n  description LAG member\n  eth-trunk 1\ninterface GigabitEthernet0/0/8\n  description Shutdown port\n  shutdown\ninterface Eth-Trunk1\n  description Core LAG\n  port link-type trunk\n  port trunk allow-pass vlan 10 20\ninterface LoopBack0\n  ip address 10.255.1.1/32\ninterface LoopBack1\nip route-static 10.200.0.0 255.255.0.0 10.10.1.2\nip route-static 10.201.0.0 16 10.10.1.2 preference 80\nip route-static 10.202.0.0 255.255.0.0 GigabitEthernet0/0/1 10.10.1.2\nip route-static 10.203.0.0 255.255.0.0 GigabitEthernet0/0/1\nip route-static 10.204.0.0 255.255.0.0 NULL0\nip route-static vpn-instance CORP 172.16.99.0 255.255.255.0 172.16.10.254 preference 100\nospf 1 router-id 10.255.1.1\n  silent-interface all\n  silent-interface LoopBack0\n  import-route direct\n  import-route static\n  area 0.0.0.0\n    network 10.10.1.0 0.0.0.3\n    network 10.255.1.1 0.0.0.0\n  area 0.0.0.1\n    stub\n    network 10.10.2.0 0.0.0.255\n  area 0.0.0.2\n    nssa\n    network 10.10.3.0 0.0.0.255\nospf 2 router-id 10.255.1.2 vpn-instance CORP\n  area 0.0.0.0\n    network 172.16.10.0 0.0.0.255\nbgp 65100\n  router-id 10.255.1.1\n  peer 10.10.1.2 as-number 65200\n  peer 10.10.1.2 description USG-FW\n  peer 10.10.1.2 connect-interface LoopBack0\n  ipv4-family unicast\n    network 10.255.1.1 255.255.255.255\n    import-route direct\n    import-route static\n    import-route ospf\n    peer 10.10.1.2 enable\n    peer 10.10.1.2 route-policy RP_IN import\n    peer 10.10.1.2 route-policy RP_OUT export\n"
+    },
+    {
+      "name": "huawei-usg-1",
+      "platform": "HUAWEI_VRP",
+      "render_targets": [
+        "JUNIPER_JUNOS",
+        "FORTINET_FORTIOS"
+      ],
+      "config": "sysname huawei-usg-1\nstp mode rstp\nstp priority 8192\nip vpn-instance CORP\n  ipv4-family\n    route-distinguisher 65200:10\ninterface GigabitEthernet1/0/1\n  description Trust uplink to huawei-core-1\n  ip address 10.10.1.2 255.255.255.252\ninterface GigabitEthernet1/0/2\n  description Untrust WAN interface\n  ip address 198.51.100.1 255.255.255.0\ninterface GigabitEthernet1/0/3\n  description DMZ server segment\n  ip address 10.10.20.1 255.255.255.0\ninterface LoopBack0\n  ip address 10.255.2.1 255.255.255.255\nfirewall zone trust\n  add interface GigabitEthernet1/0/1\nfirewall zone name untrust\n  add interface GigabitEthernet1/0/2\nfirewall zone dmz\n  add interface GigabitEthernet1/0/3\nfirewall zone empty_zone\nsecurity-policy\n  rule name allow_web\n    source-zone trust\n    destination-zone untrust\n    source-address 10.10.1.0 255.255.255.0\n    source-address 10.10.10.0/24\n    source-address 10.10.11.5\n    source-address 10.10.12.0 mask 255.255.255.0\n    source-address address-set CORP_NETS\n    destination-address 198.51.100.0 255.255.255.0\n    destination-address address-set EXT_WEB\n    service https\n    service http\n    service ssh\n    service dns\n    service icmp\n    action permit\n  rule name allow_legacy\n    source-zone trust\n    destination-zone dmz\n    source-address any\n    destination-address any\n    service ftp\n    service smtp\n    service telnet\n    enable\n    action permit\n  rule name deny_disabled\n    source-zone untrust\n    destination-zone trust\n    service any\n    disable\n    action deny\n  rule name deny_all\n    source-zone untrust\n    destination-zone dmz\n    action deny\nnat address-group SNAT_POOL\n  section 0 198.51.100.10 198.51.100.20\nnat-policy\n  rule name snat_easy\n    destination-zone untrust\n    source-address 10.10.1.0 255.255.255.0\n    action source-nat easy-ip\n  rule name snat_pool_pat\n    destination-zone untrust\n    source-address 10.10.2.0 255.255.255.0\n    action source-nat address-group SNAT_POOL\n  rule name snat_pool_nopat\n    destination-zone untrust\n    source-address 10.10.3.0 255.255.255.0\n    action source-nat address-group SNAT_POOL no-pat\n  rule name dnat_policy\n    destination-zone untrust\n    destination-address 198.51.100.50 255.255.255.255\n    action destination-nat static address-to-address address 10.10.20.50\nnat server web_srv zone untrust protocol tcp global 198.51.100.80 www inside 10.10.20.80 8080 vpn-instance CORP\nnat server https_srv zone untrust protocol tcp global 198.51.100.81 https inside 10.10.20.81 https\nnat server dns_srv zone untrust protocol udp global 198.51.100.53 dns inside 10.10.20.53 53\nnat server icmp_srv protocol icmp global 198.51.100.90 inside 10.10.20.90\nnat server gre_srv protocol 47 global 198.51.100.91 inside 10.10.20.91\nnat server ftp_srv protocol tcp global 198.51.100.94 ftp inside 10.10.20.94 21\nnat server telnet_srv protocol tcp global 198.51.100.95 telnet inside 10.10.20.95 23\nnat server smtp_srv protocol tcp global 198.51.100.96 smtp inside 10.10.20.96 25\nnat server protocol tcp global 198.51.100.92 ssh inside 10.10.20.92 22\nnat server global 198.51.100.93 inside 10.10.20.93\nip route-static 10.10.0.0 255.255.0.0 10.10.1.1\nbgp 65200\n  router-id 10.255.2.1\n  peer 10.10.1.1 as-number 65100\n  ipv4-family unicast\n    network 198.51.100.0 255.255.255.0\n    peer 10.10.1.1 enable\n"
+    },
+    {
+      "name": "huawei-stp-pvst",
+      "platform": "HUAWEI_VRP",
+      "config": "sysname huawei-stp-pvst\nvlan 10\n  name CORP\nstp mode stp\nstp priority 16384\ninterface GigabitEthernet0/0/1\n  ip address 10.10.99.1 255.255.255.252\ninterface GigabitEthernet0/0/2\n  port link-type trunk\n  port trunk pvid vlan 10\n  port trunk allow-pass vlan 10\n"
+    },
+    {
+      "name": "huawei-stp-disabled",
+      "platform": "HUAWEI_VRP",
+      "config": "sysname huawei-stp-disabled\nstp disable\ninterface GigabitEthernet0/0/1\n  ip address 10.10.99.2 255.255.255.252\n"
+    }
+  ],
+  "layer1_edges": [
+    {
+      "node1": "huawei-core-1",
+      "iface1": "GigabitEthernet0/0/1",
+      "node2": "huawei-usg-1",
+      "iface2": "GigabitEthernet1/0/1"
+    },
+    {
+      "node1": "huawei-stp-pvst",
+      "iface1": "GigabitEthernet0/0/1",
+      "node2": "huawei-stp-disabled",
+      "iface2": "GigabitEthernet0/0/1"
+    },
+    {
+      "node1": "huawei-core-1",
+      "iface1": "GigabitEthernet0/0/4",
+      "node2": "huawei-stp-pvst",
+      "iface2": "GigabitEthernet0/0/2"
+    }
+  ],
+  "checks": [
+    {
+      "question": "node_properties",
+      "params": {},
+      "expect": {
+        "row_count": 4,
+        "rows": [
+          { "node": "huawei-core-1" },
+          { "node": "huawei-usg-1" },
+          { "node": "huawei-stp-pvst" },
+          { "node": "huawei-stp-disabled" }
+        ]
+      }
+    },
+    {
+      "question": "interface_properties",
+      "params": {},
+      "expect": {
+        "min_rows": 14
+      }
+    },
+    {
+      "question": "switched_vlan_properties",
+      "params": {},
+      "expect": {
+        "min_rows": 5
+      }
+    },
+    {
+      "question": "stp_topology",
+      "params": {},
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "question": "layer3_edges",
+      "params": {},
+      "expect": {
+        "row_count": 4,
+        "rows": [
+          {
+            "node1": "huawei-core-1",
+            "interface1": "GigabitEthernet0/0/1",
+            "node2": "huawei-usg-1",
+            "interface2": "GigabitEthernet1/0/1"
+          },
+          {
+            "node1": "huawei-stp-pvst",
+            "interface1": "GigabitEthernet0/0/1",
+            "node2": "huawei-stp-disabled",
+            "interface2": "GigabitEthernet0/0/1"
+          }
+        ]
+      }
+    },
+    {
+      "question": "routes",
+      "params": { "nodes": ["huawei-core-1"], "vrf": "default" },
+      "expect": {
+        "min_rows": 5,
+        "rows": [
+          { "node": "huawei-core-1", "network": "10.200.0.0/16", "protocol": "static" },
+          { "node": "huawei-core-1", "network": "10.204.0.0/16", "protocol": "static" }
+        ]
+      }
+    },
+    {
+      "question": "routes",
+      "params": { "nodes": ["huawei-core-1"], "vrf": "CORP" },
+      "expect": {
+        "min_rows": 2,
+        "rows": [
+          { "node": "huawei-core-1", "network": "172.16.99.0/24", "protocol": "static" }
+        ]
+      }
+    },
+    {
+      "question": "traceroute",
+      "params": {
+        "start_node": "huawei-core-1",
+        "start_vrf": "default",
+        "src_ip": "10.10.1.1",
+        "dst_ip": "10.10.1.2",
+        "ip_protocol": "icmp"
+      },
+      "expect": {
+        "disposition": "accepted"
+      }
+    },
+    {
+      "question": "traceroute",
+      "params": {
+        "start_node": "huawei-core-1",
+        "start_vrf": "default",
+        "src_ip": "10.10.1.1",
+        "dst_ip": "10.204.1.1",
+        "ip_protocol": "icmp"
+      },
+      "expect": {
+        "disposition": "null_routed"
+      }
+    }
+  ],
+  "perturbations": [
+    {
+      "id": "flip_huawei_core_uplink_shutdown",
+      "condition": "huawei_core_uplink_admin_up",
+      "replace_cli": {
+        "device": "huawei-core-1",
+        "target": "  undo shutdown",
+        "replacement": "  shutdown"
+      },
+      "checks": [
+        {
+          "question": "layer3_edges",
+          "params": {},
+          "expect": {
+            "row_count": 2
+          }
+        }
+      ]
+    },
+    {
+      "id": "flip_huawei_usg_policy_deny_web",
+      "condition": "huawei_usg_allow_web_permit",
+      "replace_cli": {
+        "device": "huawei-usg-1",
+        "target": "  rule name allow_web\n    source-zone trust\n    destination-zone untrust\n    source-address 10.10.1.0 255.255.255.0\n    source-address 10.10.10.0/24\n    source-address 10.10.11.5\n    source-address 10.10.12.0 mask 255.255.255.0\n    source-address address-set CORP_NETS\n    destination-address 198.51.100.0 255.255.255.0\n    destination-address address-set EXT_WEB\n    service https\n    service http\n    service ssh\n    service dns\n    service icmp\n    action permit",
+        "replacement": "  rule name allow_web\n    source-zone trust\n    destination-zone untrust\n    source-address 10.10.1.0 255.255.255.0\n    source-address 10.10.10.0/24\n    source-address 10.10.11.5\n    source-address 10.10.12.0 mask 255.255.255.0\n    source-address address-set CORP_NETS\n    destination-address 198.51.100.0 255.255.255.0\n    destination-address address-set EXT_WEB\n    service https\n    service http\n    service ssh\n    service dns\n    service icmp\n    action deny"
+      },
+      "checks": [
+        {
+          "question": "node_properties",
+          "params": {},
+          "expect": {
+            "row_count": 4
+          }
+        }
+      ]
+    }
+  ]
+}

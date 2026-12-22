@@ -45,15 +45,20 @@ pub fn rm_ipv6_acl_sequence_numbers(tree: &mut Tree) {
     for acl_id in root_children {
         if tree.arena[acl_id].text.starts_with("ipv6 access-list ") {
             let entries = tree.arena[acl_id].children.as_slice().to_vec();
+            let mut modified = false;
             for entry_id in entries {
                 let text = &tree.arena[entry_id].text;
                 if text.starts_with("sequence ") {
                     let words: Vec<&str> = text.split_whitespace().collect();
                     if words.len() >= 3 {
                         let new_text = words[2..].join(" ");
-                        tree.set_text(entry_id, &new_text);
+                        tree.set_text_raw(entry_id, &new_text);
+                        modified = true;
                     }
                 }
+            }
+            if modified {
+                tree.rebuild_children_mapping(acl_id);
             }
         }
     }
@@ -81,6 +86,7 @@ pub fn add_acl_sequence_numbers(tree: &mut Tree) {
         if tree.arena[child_id].text.starts_with("ip access-list") {
             let mut sequence_number = 10;
             let entries = tree.arena[child_id].children.as_slice().to_vec();
+            let mut modified = false;
             for sub_id in entries {
                 let text = &tree.arena[sub_id].text;
                 if text.starts_with("permit ")
@@ -89,9 +95,13 @@ pub fn add_acl_sequence_numbers(tree: &mut Tree) {
                     || &**text == "deny"
                 {
                     let new_text = format!("{sequence_number} {text}");
-                    tree.set_text(sub_id, &new_text);
+                    tree.set_text_raw(sub_id, &new_text);
                     sequence_number += 10;
+                    modified = true;
                 }
+            }
+            if modified {
+                tree.rebuild_children_mapping(child_id);
             }
         }
     }

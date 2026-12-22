@@ -16,8 +16,18 @@ import hier_config.platforms.models
 import hier_config.tree_algorithms
 
 __all__ = [
+    "AclView",
+    "AclsView",
+    "AnswerTable",
+    "AssertionResult",
+    "AuditFinding",
+    "AuditReport",
+    "BgpProcessView",
     "ConfigViewInterface",
+    "CredentialDeployError",
+    "DeviceConfig",
     "DuplicateChildError",
+    "Flow",
     "HConfig",
     "HConfigBase",
     "HConfigChild",
@@ -25,12 +35,51 @@ __all__ = [
     "HConfigChildrenIter",
     "HConfigView",
     "HierConfigError",
+    "InterfaceView",
+    "InterfacesView",
     "InvalidConfigError",
+    "LazySnapshot",
+    "ManagementView",
+    "NetworkAuditSuite",
+    "NetworkSnapshot",
+    "NeutralConfig",
     "NodeComments",
+    "OspfProcessView",
+    "OverlaysView",
+    "PolicyView",
+    "PrefixListView",
+    "PrefixListsView",
+    "QosPolicyMapView",
+    "QosPolicyMapsView",
+    "RoutePoliciesView",
+    "RoutePolicyView",
+    "RoutingView",
+    "SecurityView",
+    "SemanticDiff",
+    "SemanticDiffEntry",
+    "ServicesView",
+    "SwitchingView",
+    "SystemView",
+    "Trace",
+    "UnmodeledResidualError",
+    "VlanView",
+    "VlansView",
+    "VrfView",
+    "VrfsView",
     "WorkflowRemediation",
     "__version__",
+    "assert_all_flows_accepted",
+    "assert_no_flows_accepted",
+    "assert_no_shadowed_filter_lines",
+    "assert_zero_undefined_references",
     "config_preprocessor",
     "convert_to_set_commands",
+    "credentials_decrypt_json",
+    "credentials_encrypt_json",
+    "credentials_redact_hmac_json",
+    "credentials_redact_plain_json",
+    "credentials_scan_json",
+    "credentials_validate_deployable",
     "driver_swap_negation",
     "formats_from_json",
     "formats_from_xml",
@@ -42,6 +91,198 @@ __all__ = [
 ]
 
 __version__: builtins.str
+
+@typing.final
+class AclView:
+    r"""
+    Frozen O(1) view over a single IPv4 or IPv6 access list (`IpAccessList` / `Ipv6AccessList`).
+    """
+    @property
+    def name(self) -> str: ...
+    @property
+    def line_count(self) -> int: ...
+    def __len__(self) -> int: ...
+    def to_dict(self) -> dict[str, object]: ...
+    def __eq__(self, other: object, /) -> bool: ...
+
+@typing.final
+class AclsView:
+    r"""
+    Frozen O(1) mapping view over `SecurityConfig.ipv4_acls` / `ipv6_acls`.
+    """
+    def __len__(self) -> int: ...
+    def __contains__(self, name: builtins.str, /) -> bool: ...
+    def __getitem__(self, name: builtins.str, /) -> AclView: ...
+    def get(self, name: builtins.str, default: object = None) -> AclView | object: ...
+    def keys(self) -> list[str]: ...
+    def values(self) -> list[AclView]: ...
+    def items(self) -> list[tuple[str, AclView]]: ...
+    def __iter__(self) -> object: ...
+    def to_dict(self) -> dict[str, object]: ...
+    def __eq__(self, other: object, /) -> bool: ...
+
+@typing.final
+class AnswerTable:
+    r"""
+    Deterministic tabular result returned by network verification questions.
+    """
+    @property
+    def question(self) -> str:
+        r"""
+        Canonical question name that produced this table.
+        """
+    def columns(self) -> list[str]:
+        r"""
+        Ordered column names in the table schema.
+        """
+    def rows(self) -> list[dict[str, builtins.object]]:
+        r"""
+        Deterministically sorted rows as a list of dictionaries keyed by column name.
+        """
+    def to_json(self) -> str:
+        r"""
+        Serializes this answer table to pretty-printed JSON.
+        """
+    def to_columns(self) -> dict[str, list[builtins.object]]:
+        r"""
+        Returns a column-oriented dict mapping each column name to a list of cell values
+        (compatible with ``polars.DataFrame(tbl.to_columns())`` and ``pandas.DataFrame(tbl.to_columns())``).
+        """
+    def assert_empty(self, message: builtins.str | None = None) -> None:
+        r"""
+        Raises `AssertionError` if this table contains any rows; otherwise returns `None`.
+        """
+    def __getitem__(self, index: builtins.int, /) -> dict[str, builtins.object]: ...
+    def __len__(self) -> int: ...
+    def __bool__(self) -> bool: ...
+
+@typing.final
+class AssertionResult:
+    r"""
+    Outcome of evaluating a verification assertion against an `AnswerTable`.
+    """
+    @property
+    def passed(self) -> bool:
+        r"""
+        Whether the assertion passed.
+        """
+    @property
+    def assertion(self) -> str:
+        r"""
+        Canonical assertion identifier (e.g. `"assert_all_flows_accepted"`).
+        """
+    @property
+    def message(self) -> str:
+        r"""
+        Human-readable diagnostic summary of the assertion outcome.
+        """
+    def failing_rows(self) -> list[dict[str, builtins.object]]:
+        r"""
+        Rows from the evaluated `AnswerTable` that violated the assertion, if any.
+        """
+    def raise_for_failure(self) -> None:
+        r"""
+        Raises `AssertionError` if the assertion failed; otherwise returns `None`.
+        """
+    def __bool__(self) -> bool: ...
+
+@typing.final
+class AuditFinding:
+    r"""
+    Single assertion evaluation outcome inside an `AuditReport`.
+    """
+    @property
+    def name(self) -> str:
+        r"""
+        Human-readable assertion name.
+        """
+    @property
+    def passed(self) -> bool:
+        r"""
+        Whether the assertion passed.
+        """
+    @property
+    def summary(self) -> str:
+        r"""
+        Concise diagnostic explanation of the outcome.
+        """
+    @property
+    def witness_flow(self) -> Flow | None:
+        r"""
+        Optional concrete packet witness (reachability proof or counterexample).
+        """
+    @property
+    def witness_trace(self) -> Trace | None:
+        r"""
+        Optional concrete hop-by-hop trace for `witness_flow`.
+        """
+    def to_json(self) -> str:
+        r"""
+        Serializes this finding to pretty-printed JSON.
+        """
+    def __bool__(self) -> bool: ...
+
+@typing.final
+class AuditReport:
+    r"""
+    Deterministic summary report returned by `NetworkAuditSuite.evaluate()`
+    and `NetworkAuditSuite.evaluate_differential()`.
+    """
+    @property
+    def passed_count(self) -> int:
+        r"""
+        Count of passing assertions.
+        """
+    @property
+    def failed_count(self) -> int:
+        r"""
+        Count of failing assertions.
+        """
+    @property
+    def all_passed(self) -> bool:
+        r"""
+        Whether every assertion in the suite passed.
+        """
+    @property
+    def findings(self) -> list[AuditFinding]:
+        r"""
+        Ordered per-assertion `AuditFinding` entries.
+        """
+    def finding(self, name: str) -> AuditFinding | None:
+        r"""
+        Looks up a finding by assertion name, returning `None` if not present.
+        """
+    def raise_for_failure(self) -> None:
+        r"""
+        Raises `AssertionError` if any assertion in this report failed; otherwise returns `None`.
+        """
+    def to_json(self) -> str:
+        r"""
+        Serializes this report to pretty-printed JSON.
+        """
+    def __len__(self) -> int: ...
+    def __bool__(self) -> bool: ...
+
+@typing.final
+class BgpProcessView:
+    r"""
+    Frozen O(1) view over a single `BgpProcess` entry.
+    """
+    @property
+    def local_as(self) -> int: ...
+    @property
+    def vrf(self) -> str: ...
+    @property
+    def router_id(self) -> str | None: ...
+    @property
+    def maximum_paths(self) -> int | None: ...
+    @property
+    def multipath_relax(self) -> bool: ...
+    @property
+    def neighbor_ips(self) -> list[str]: ...
+    @property
+    def networks(self) -> list[str]: ...
+    def to_dict(self) -> dict[str, object]: ...
 
 class ConfigViewInterface:
     r"""
@@ -225,6 +466,250 @@ class ConfigViewInterface:
         Mirrors the mixins the pure-Python views used to inherit, so
         `isinstance(view, InterfaceVlanViewMixin)` still answers correctly.
         """
+
+@typing.final
+class DeviceConfig:
+    r"""
+    3-Ring device state envelope combining vendor-neutral intent (`neutral`),
+    typed vendor extensions (`vendor_ext`), and lossless unmodeled CLI lines (`residual_config`).
+    """
+    @property
+    def neutral(self) -> NeutralConfig:
+        r"""
+        Pure Ring 1 vendor-neutral intent (`NeutralConfig`) without residuals or vendor extensions.
+        """
+    @property
+    def system(self) -> SystemView:
+        r"""
+        Frozen lazy view over `neutral.system` (`SystemView`).
+        """
+    @property
+    def vrfs(self) -> VrfsView:
+        r"""
+        Frozen lazy view over `neutral.vrfs` (`VrfsView`).
+        """
+    @property
+    def interfaces(self) -> InterfacesView:
+        r"""
+        Frozen lazy view over `neutral.interfaces` (`InterfacesView`).
+        """
+    @property
+    def routing(self) -> RoutingView:
+        r"""
+        Frozen lazy view over `neutral.routing` (`RoutingView`).
+        """
+    @property
+    def policy(self) -> PolicyView:
+        r"""
+        Frozen lazy view over `neutral.policy` (`PolicyView`).
+        """
+    @property
+    def switching(self) -> SwitchingView | None:
+        r"""
+        Optional frozen lazy view over `neutral.switching` (`SwitchingView | None`).
+        """
+    @property
+    def security(self) -> SecurityView | None:
+        r"""
+        Optional frozen lazy view over `neutral.security` (`SecurityView | None`).
+        """
+    @property
+    def overlays(self) -> OverlaysView | None:
+        r"""
+        Optional frozen lazy view over `neutral.overlays` (`OverlaysView | None`).
+        """
+    @property
+    def services(self) -> ServicesView | None:
+        r"""
+        Optional frozen lazy view over `neutral.services` (`ServicesView | None`).
+        """
+    @property
+    def management(self) -> ManagementView | None:
+        r"""
+        Optional frozen lazy view over `neutral.management` (`ManagementView | None`).
+        """
+    @property
+    def vendor_ext(self) -> dict[str, object] | None:
+        r"""
+        Typed Ring 2 vendor extensions serialized as a `dict`, or `None` when absent.
+        """
+    @property
+    def residual_config(self) -> HConfig:
+        r"""
+        Copy of the attached Ring 3 residual `HConfig` tree.
+        """
+    @property
+    def has_residuals(self) -> bool:
+        r"""
+        Whether any unmodeled vendor-specific residual commands are attached.
+        """
+    @property
+    def source_platform(self) -> hier_config.models.Platform | None:
+        r"""
+        The source `Platform` from which this configuration was lowered, if any.
+        """
+    @property
+    def hostname(self) -> str | None:
+        r"""
+        Device hostname, if configured.
+        """
+    @classmethod
+    def from_text(
+        cls,
+        platform: hier_config.models.Platform | str,
+        text: str,
+        *,
+        retain_residual: bool = True,
+        active_only: bool = False,
+    ) -> DeviceConfig:
+        r"""
+        Lowers raw vendor configuration text via the open `CodecRegistry`.
+
+        Accepts any of the 14 built-in `Platform` enum members/strings as well as
+        extended platform identifiers (`"palo_alto"`, `"cisco_asa"`, `"linux"`,
+        `"frr"`, `"sonic"`, `"cumulus"`, `"checkpoint"`, `"nokia_sros"`,
+        `"fastpath"`, `"mrv"`, `"f5_tmsh"`, `"openconfig"`).
+        """
+    @classmethod
+    def from_hconfig(
+        cls,
+        hconfig: HConfig,
+        *,
+        retain_residual: bool = True,
+        active_only: bool = False,
+    ) -> DeviceConfig:
+        r"""
+        Lowers a parsed `HConfig` into a 3-Ring `DeviceConfig`.
+        """
+    @classmethod
+    def from_neutral(cls, neutral: NeutralConfig) -> DeviceConfig:
+        r"""
+        Wraps a pure Ring 1 `NeutralConfig` into a residual-free `DeviceConfig`.
+        """
+    @classmethod
+    def from_json(cls, json_str: str) -> DeviceConfig:
+        r"""
+        Deserializes a `DeviceConfig` from JSON.
+        """
+    def with_neutral(self, neutral: NeutralConfig) -> DeviceConfig:
+        r"""
+        Returns a new `DeviceConfig` with Ring 1 `neutral` replaced while preserving
+        Ring 2 `vendor_ext` and Ring 3 `residual_config` for lossless `Load -> Modify -> Render`.
+        """
+    def with_patch(
+        self,
+        patch: dict[str, object],
+        *,
+        list_policy: str = "append_unique",
+        remove_interfaces: list[str] | None = None,
+        remove_vrfs: list[str] | None = None,
+        remove_vlans: list[int] | None = None,
+        remove_bgp_neighbors: list[tuple[str, str]] | None = None,
+        bool_overrides: dict[str, bool] | None = None,
+    ) -> DeviceConfig:
+        r"""
+        Deep-merges a strict Python `dict` patch onto this `DeviceConfig`'s Ring 1 `neutral`
+        while preserving Ring 2 `vendor_ext` and Ring 3 `residual_config`.
+        """
+    def validate(self) -> list[dict[str, str]]:
+        r"""
+        Runs cross-field semantic validation across all 10 Ring 1 domains of `self.neutral`.
+        """
+    def to_hconfig(
+        self, platform: hier_config.models.Platform | str, *, strict: bool = True
+    ) -> HConfig:
+        r"""
+        Renders this `DeviceConfig` into a target vendor `HConfig`.
+        """
+    def to_hconfig_with_audit(
+        self, platform: hier_config.models.Platform | str
+    ) -> tuple[HConfig, HConfig | None]:
+        r"""
+        Renders this `DeviceConfig` into `(target_hconfig, dropped_residual_hconfig)`.
+        """
+    def to_text(
+        self, platform: hier_config.models.Platform | str, *, strict: bool = True
+    ) -> str:
+        r"""
+        Renders this `DeviceConfig` to target vendor CLI/JSON text via `CodecRegistry`.
+        """
+    def to_json(self, *, include_secrets: bool = False) -> str:
+        r"""
+        Serializes this `DeviceConfig` envelope to JSON (secrets redacted by default).
+        """
+    def translate_to(
+        self,
+        target_platform: hier_config.models.Platform | str,
+        *,
+        interface_map: dict[str, str] | None = None,
+        vrf_map: dict[str, str] | None = None,
+        audit: bool = False,
+    ) -> dict[str, object]:
+        r"""
+        Translates this `DeviceConfig` to `target_platform` with deterministic rewriting and audit.
+        """
+
+@typing.final
+class Flow:
+    r"""
+    Concrete packet header used for traceroute and ACL evaluation.
+    """
+    @property
+    def src_ip(self) -> str:
+        r"""
+        Source IP address string.
+        """
+    @property
+    def dst_ip(self) -> str:
+        r"""
+        Destination IP address string.
+        """
+    @property
+    def ip_protocol(self) -> int:
+        r"""
+        IP protocol number (e.g. `1` = ICMP, `6` = TCP, `17` = UDP).
+        """
+    @property
+    def src_port(self) -> int:
+        r"""
+        Source Layer 4 port.
+        """
+    @property
+    def dst_port(self) -> int:
+        r"""
+        Destination Layer 4 port.
+        """
+    @property
+    def icmp_type(self) -> int:
+        r"""
+        ICMP or `ICMPv6` message type.
+        """
+    @property
+    def icmp_code(self) -> int:
+        r"""
+        ICMP or `ICMPv6` message code.
+        """
+    @property
+    def tcp_flags(self) -> int:
+        r"""
+        Raw 8-bit TCP header flags value.
+        """
+    def __new__(
+        cls,
+        src_ip: str,
+        dst_ip: str,
+        *,
+        ip_protocol: int = 6,
+        src_port: int = 0,
+        dst_port: int = 0,
+        icmp_type: int = 0,
+        icmp_code: int = 0,
+        tcp_flags: int = 0,
+    ) -> Flow:
+        r"""
+        Constructs a concrete packet [`Flow`] from IPv4/IPv6 addresses and L4 header fields.
+        """
+    def __eq__(self, other: builtins.object, /) -> bool: ...
 
 class HConfigBase:
     r"""
@@ -620,6 +1105,1599 @@ class HierConfigError(builtins.Exception):
     """
 
 @typing.final
+class InterfaceView:
+    r"""
+    Frozen O(1) view over a single `InterfaceConfig` entry.
+    """
+    @property
+    def name(self) -> str: ...
+    @property
+    def description(self) -> str | None: ...
+    @property
+    def enabled(self) -> bool | None: ...
+    @property
+    def is_enabled(self) -> bool: ...
+    @property
+    def mtu(self) -> int | None: ...
+    @property
+    def bandwidth_kbps(self) -> int | None: ...
+    @property
+    def bundle_id(self) -> str | None: ...
+    @property
+    def vrf(self) -> str | None: ...
+    @property
+    def ipv4_addresses(self) -> list[str]: ...
+    @property
+    def ipv6_addresses(self) -> list[str]: ...
+    @property
+    def switchport_mode(self) -> str | None: ...
+    @property
+    def access_vlan(self) -> int | None: ...
+    @property
+    def native_vlan(self) -> int | None: ...
+    @property
+    def allowed_vlans(self) -> list[int]: ...
+    @property
+    def ingress_ipv4_acl(self) -> str | None: ...
+    @property
+    def egress_ipv4_acl(self) -> str | None: ...
+    @property
+    def ingress_ipv6_acl(self) -> str | None: ...
+    @property
+    def egress_ipv6_acl(self) -> str | None: ...
+    @property
+    def pbr_policy(self) -> str | None: ...
+    def to_dict(self) -> dict[str, object]:
+        r"""
+        Materializes this interface as a plain Python `dict`.
+        """
+    def __getitem__(self, key: builtins.str, /) -> object: ...
+    def __eq__(self, other: object, /) -> bool: ...
+
+@typing.final
+class InterfacesView:
+    r"""
+    Frozen O(1) mapping view over `NeutralConfig.interfaces`.
+    """
+    def __len__(self) -> int: ...
+    def __contains__(self, key: builtins.str, /) -> bool: ...
+    def __getitem__(self, key: builtins.str, /) -> InterfaceView: ...
+    def get(
+        self, key: builtins.str, default: object = None
+    ) -> InterfaceView | object: ...
+    def keys(self) -> list[str]: ...
+    def values(self) -> list[InterfaceView]: ...
+    def items(self) -> list[tuple[str, InterfaceView]]: ...
+    def __iter__(self) -> collections.abc.Iterator[str]: ...
+    def to_dict(self) -> dict[str, object]:
+        r"""
+        Materializes all interfaces as a plain Python `dict[str, dict[str, object]]`.
+        """
+    def __eq__(self, other: object, /) -> bool: ...
+
+@typing.final
+class LazySnapshot:
+    r"""
+    Demand-driven snapshot that reads and parses device configs only when
+    required by a question (Tier 0 node-local through Tier 3 fleet-wide).
+    """
+    @property
+    def device_names(self) -> builtins.list[builtins.str]:
+        r"""
+        Returns the sorted list of registered device names.
+        """
+    @classmethod
+    def from_dir(cls, path: builtins.str) -> LazySnapshot:
+        r"""
+        Registers device configs from a local directory without reading or
+        parsing any config file upfront.
+        """
+    @classmethod
+    def from_files(cls, paths: typing.Sequence[builtins.str]) -> LazySnapshot:
+        r"""
+        Registers an explicit list of config file paths without reading or
+        parsing them upfront.
+        """
+    @classmethod
+    def from_configs(
+        cls, configs: typing.Mapping[builtins.str, builtins.str]
+    ) -> LazySnapshot:
+        r"""
+        Registers an in-memory ``{hostname: raw_config_text}`` map without
+        parsing any config upfront.
+        """
+    def stats_json(self) -> builtins.str:
+        r"""
+        Returns current hydration and pull-tier telemetry as a JSON string.
+        """
+    def cache_stats_json(self) -> builtins.str:
+        r"""
+        Returns current byte-bounded ``SegmentedWeightCache`` telemetry as a JSON string.
+        """
+    def reload(self) -> builtins.str:
+        r"""
+        Incrementally reloads on-disk configs (`O(k)` via `git diff-tree` or `stat()`),
+        evicting only modified/removed devices and returning the JSON ``ReloadReport``.
+        """
+    def is_hydrated(self, name: builtins.str) -> builtins.bool:
+        r"""
+        Returns ``True`` if ``name`` has already been read and parsed into memory.
+        """
+    def neutral_config(self, name: builtins.str) -> NeutralConfig:
+        r"""
+        Lazily hydrates (or borrows from cache) the vendor-neutral ``NeutralConfig``
+        for a single device without re-parsing ``HConfig``.
+        """
+    def read_device_source(
+        self, name: builtins.str
+    ) -> tuple[hier_config.models.Platform, str]:
+        r"""
+        Reads the raw configuration text and detected ``Platform`` for a single
+        registered device without reading or hydrating any other device.
+        """
+    def fork_with_overrides(
+        self, overrides: typing.Mapping[builtins.str, builtins.str]
+    ) -> LazySnapshot:
+        r"""
+        Creates a lazy Copy-on-Write fork overlaying ``overrides`` on top of this
+        snapshot without reading any unchanged device files from disk.
+        """
+    def fork_with_neutral_overrides(
+        self, overrides: dict[str, NeutralConfig]
+    ) -> LazySnapshot:
+        r"""
+        Creates a lazy Copy-on-Write fork overlaying pre-lowered ``NeutralConfig``
+        objects directly into the hydrated cache without reading unchanged devices.
+        """
+    def add_layer1_edge(
+        self,
+        node1: builtins.str,
+        interface1: builtins.str,
+        node2: builtins.str,
+        interface2: builtins.str,
+        *,
+        bidirectional: builtins.bool = True,
+    ) -> None:
+        r"""
+        Adds an explicit Layer 1 physical edge in-place for Tier 1/2/3 queries.
+        """
+    def apply_fact_bundle_json(self, json_str: builtins.str) -> None:
+        r"""
+        Applies an ``OperationalFactBundle`` JSON document in-place for Tier 1/2/3 queries.
+        """
+    def traceroute_detailed(
+        self,
+        start_node: builtins.str,
+        flow: Flow,
+        *,
+        start_vrf: builtins.str = "default",
+        start_interface: builtins.str | None = None,
+    ) -> tuple[list[Trace], bool, str, AnswerTable, AnswerTable]:
+        r"""
+        Executes concrete ``traceroute`` over the scoped Cone of Influence (Tier 2)
+        and returns ``(traces, accepted, verdict, unknowns_table, trace_table)``.
+        """
+    def differential_reachability_scoped(
+        self,
+        candidate: LazySnapshot,
+        *,
+        scope_nodes: list[str] | None = None,
+        src_ips: list[str] | None = None,
+        dst_ips: list[str] | None = None,
+        ip_protocols: list[int] | None = None,
+        dst_ports: list[int] | None = None,
+    ) -> AnswerTable:
+        r"""
+        Executes scoped Copy-on-Write differential reachability between ``self``
+        (baseline) and ``candidate``, hydrating only the connected routing Cone
+        of Influence around ``scope_nodes`` and any IP constraints.
+        """
+    def evaluate_audit(self, suite: NetworkAuditSuite) -> AuditReport:
+        r"""
+        Evaluates a declarative ``NetworkAuditSuite`` lazily by unioning the
+        minimal demand scopes of all assertions in the suite.
+        """
+    def evaluate_differential_audit(
+        self,
+        candidate: LazySnapshot,
+        suite: NetworkAuditSuite,
+        *,
+        scope_nodes: list[str] | None = None,
+    ) -> AuditReport:
+        r"""
+        Evaluates a declarative ``NetworkAuditSuite`` differentially between ``self``
+        (baseline) and ``candidate`` lazily around ``scope_nodes``.
+        """
+    def materialize(self) -> NetworkSnapshot:
+        r"""
+        Hydrates all remaining unread devices and returns an eager ``NetworkSnapshot``.
+        """
+    def filter_line_reachability(
+        self, *, nodes: list[str] | None = None
+    ) -> AnswerTable:
+        r"""
+        Evaluates shadowed/unreachable ACL lines (Tier 0 when ``nodes`` is given).
+        """
+    def test_filters(
+        self,
+        flow: Flow,
+        *,
+        nodes: list[str] | None = None,
+        filter_name: builtins.str | None = None,
+    ) -> AnswerTable:
+        r"""
+        Tests configured filters against a concrete ``Flow`` (Tier 0 when ``nodes`` is given).
+        """
+    def defined_structures(self, *, nodes: list[str] | None = None) -> AnswerTable:
+        r"""
+        Lists defined named structures (Tier 0 when ``nodes`` is given).
+        """
+    def unused_structures(self, *, nodes: list[str] | None = None) -> AnswerTable:
+        r"""
+        Lists unused named structures (Tier 0 when ``nodes`` is given).
+        """
+    def undefined_references(self, *, nodes: list[str] | None = None) -> AnswerTable:
+        r"""
+        Lists undefined structure references (Tier 0 when ``nodes`` is given).
+        """
+    def management_posture(
+        self, *, nodes: list[str] | None = None, failures_only: bool = False
+    ) -> AnswerTable:
+        r"""
+        Evaluates Ring 1b management-plane security & operational posture (Tier 0 when ``nodes`` is given).
+        """
+    def telemetry_and_flow(self, *, nodes: list[str] | None = None) -> AnswerTable:
+        r"""
+        Inventories programmatic APIs, flow exporters, streaming telemetry, and Ring 2 telemetry agents.
+        """
+    def vendor_extensions(self, *, nodes: list[str] | None = None) -> AnswerTable:
+        r"""
+        Inventories Ring 2 vendor extensions and cross-vendor portability dispositions.
+        """
+    def bgp_session_compatibility(
+        self, *, nodes: list[str] | None = None
+    ) -> AnswerTable:
+        r"""
+        Evaluates BGP session compatibility (Tier 1 when ``nodes`` is given).
+        """
+    def ospf_session_compatibility(
+        self, *, nodes: list[str] | None = None
+    ) -> AnswerTable:
+        r"""
+        Evaluates OSPF session compatibility (Tier 1 when ``nodes`` is given).
+        """
+    def layer3_edges(self, *, nodes: list[str] | None = None) -> AnswerTable:
+        r"""
+        Synthesizes Layer 3 adjacencies (Tier 1 when ``nodes`` is given).
+        """
+    def traceroute(self, start_node: builtins.str, flow: Flow) -> AnswerTable:
+        r"""
+        Executes concrete ``traceroute`` over the scoped Cone of Influence (Tier 2).
+        """
+    def policy_path_json(
+        self,
+        start_node: builtins.str,
+        flow: Flow,
+        *,
+        start_vrf: builtins.str = "default",
+        start_interface: builtins.str | None = None,
+    ) -> builtins.str:
+        r"""
+        Executes ``policy_path`` over the scoped Cone of Influence (Tier 2) and
+        returns the serialized JSON report.
+        """
+    def reachability(
+        self,
+        *,
+        start_node: builtins.str | None = None,
+        src_ips: list[str] | None = None,
+        dst_ips: list[str] | None = None,
+        ip_protocols: list[int] | None = None,
+        dst_ports: list[int] | None = None,
+    ) -> AnswerTable:
+        r"""
+        Executes symbolic ``reachability`` (Tier 2 when ``start_node`` is given).
+        """
+    def routes(
+        self,
+        *,
+        nodes: list[str] | None = None,
+        vrfs: list[str] | None = None,
+        prefix: builtins.str | None = None,
+        protocols: list[str] | None = None,
+    ) -> AnswerTable:
+        r"""
+        Evaluates converged RIB routes (Tier 3; reuses already-hydrated devices).
+        """
+    def detect_loops(self) -> AnswerTable:
+        r"""
+        Detects forwarding loops across the fleet (Tier 3).
+        """
+    def nat_rules(self, *, nodes: list[str] | None = None) -> AnswerTable:
+        r"""
+        Lists configured NAT rules (Tier 0 when ``nodes`` is given).
+        """
+    def search_filters(
+        self,
+        action: builtins.str = "permit",
+        *,
+        nodes: list[str] | None = None,
+        filter_name: builtins.str | None = None,
+        src_ips: list[str] | None = None,
+        dst_ips: list[str] | None = None,
+        ip_protocols: list[int] | None = None,
+        src_ports: list[int] | None = None,
+        dst_ports: list[int] | None = None,
+    ) -> AnswerTable:
+        r"""
+        Symbolically searches filters for headers matching ``action`` (Tier 0 when ``nodes`` is given).
+        """
+    def interface_properties(self, *, nodes: list[str] | None = None) -> AnswerTable:
+        r"""
+        Returns interface properties (Tier 0 when ``nodes`` is given).
+        """
+    def stp_topology(self, *, nodes: list[str] | None = None) -> AnswerTable:
+        r"""
+        Returns Spanning Tree Protocol topology (Tier 1 when ``nodes`` is given).
+        """
+    def unknowns_ledger(self, *, nodes: list[str] | None = None) -> AnswerTable:
+        r"""
+        Returns the Unknowns Ledger of unmodeled residual commands (Tier 0 when ``nodes`` is given).
+        """
+    def unknowns_verdict(self, *, nodes: list[str] | None = None) -> builtins.str:
+        r"""
+        Returns the epistemic verdict (``"proven"``, ``"conditional"``, or ``"unverifiable"``)
+        for ``nodes`` (Tier 0 when ``nodes`` is given).
+        """
+    def lpm_routes(
+        self,
+        ip: builtins.str,
+        *,
+        node: builtins.str | None = None,
+        vrf: builtins.str | None = None,
+    ) -> AnswerTable:
+        r"""
+        Performs longest-prefix-match lookup for ``ip`` (Tier 3; reuses hydrated devices).
+        """
+    def zone_policies(self, *, nodes: list[str] | None = None) -> AnswerTable:
+        r"""
+        Returns modeled security-zone firewall policies (Tier 0 when ``nodes`` is given).
+        """
+    def compare_filters(
+        self, node: builtins.str, filter_a: builtins.str, filter_b: builtins.str
+    ) -> AnswerTable:
+        r"""
+        Compares two IPv4 ACLs on ``node`` via symbolic BDD equivalence (Tier 0).
+        """
+    def node_properties(self, *, nodes: list[str] | None = None) -> AnswerTable:
+        r"""
+        Reports per-node configuration properties (Tier 0 when ``nodes`` is given).
+        """
+    def isis_session_compatibility(
+        self, *, nodes: list[str] | None = None
+    ) -> AnswerTable:
+        r"""
+        Evaluates IS-IS session compatibility (Tier 1 when ``nodes`` is given).
+        """
+    def isis_edges(self, *, nodes: list[str] | None = None) -> AnswerTable:
+        r"""
+        Returns established IS-IS neighbor adjacencies (Tier 1 when ``nodes`` is given).
+        """
+    def isis_process_config(self, *, nodes: list[str] | None = None) -> AnswerTable:
+        r"""
+        Returns IS-IS process configuration including SR-MPLS, SRGB, Flex-Algos, and TI-LFA.
+        """
+    def mpls_lfib(self, *, nodes: list[str] | None = None) -> AnswerTable:
+        r"""
+        Returns converged MPLS LFIB entries (SR-MPLS, LDP, RSVP-TE, SR-TE BSID).
+        """
+    def ti_lfa_backups(self, *, nodes: list[str] | None = None) -> AnswerTable:
+        r"""
+        Returns pre-computed RFC 9855 TI-LFA backup paths and loop-freedom verification.
+        """
+    def mpls_te_tunnels(self, *, nodes: list[str] | None = None) -> AnswerTable:
+        r"""
+        Returns resolved RSVP-TE tunnels, SR-TE policies, and ODN tunnels.
+        """
+    def srv6_locators(self, *, nodes: list[str] | None = None) -> AnswerTable:
+        r"""
+        Returns configured `SRv6` locators across devices.
+        """
+    def srv6_sid_table(self, *, nodes: list[str] | None = None) -> AnswerTable:
+        r"""
+        Returns converged `SRv6` Local SID Table (`MySID`) entries.
+        """
+    def srv6_te_policies(self, *, nodes: list[str] | None = None) -> AnswerTable:
+        r"""
+        Returns resolved `SRv6` SR-TE policies and compressed `uSID` carriers.
+        """
+    def srv6_ti_lfa_backups(self, *, nodes: list[str] | None = None) -> AnswerTable:
+        r"""
+        Returns pre-computed RFC 9855 `SRv6` TI-LFA backups and loop-freedom verification.
+        """
+    def multicast_tree(
+        self,
+        start_node: builtins.str,
+        source: builtins.str,
+        group: builtins.str,
+        *,
+        vrf: str | None = None,
+        phase: str | None = None,
+    ) -> AnswerTable:
+        r"""
+        Traces a 1-to-N multicast replication tree (`ReplicationDag`) for (source, group).
+        """
+    def multicast_rpf_audit(self, *, nodes: list[str] | None = None) -> AnswerTable:
+        r"""
+        Audits multicast RPF failures, unicast-vs-PIM blackholes, and BIER anomalies.
+        """
+    def multicast_rp_status(self, *, nodes: list[str] | None = None) -> AnswerTable:
+        r"""
+        Audits elected RP mappings, BSR/Auto-RP/Static conflicts, and MSDP SA counts.
+        """
+    def mvpn_pmsi_status(self, *, nodes: list[str] | None = None) -> AnswerTable:
+        r"""
+        Audits BGP NG-MVPN (SAFI 5) PMSI tunnel bindings (I-PMSI / S-PMSI) and leaf PEs.
+        """
+    def evpn_multicast_smet(self, *, nodes: list[str] | None = None) -> AnswerTable:
+        r"""
+        Compares EVPN Type-3 IMET flood VTEPs against Type-6 SMET selective VTEPs.
+        """
+    def ip_owners(self, *, nodes: list[str] | None = None) -> AnswerTable:
+        r"""
+        Returns active IP-to-interface ownership (Tier 1 when ``nodes`` is given).
+        """
+    def mlag_properties(self, *, nodes: list[str] | None = None) -> AnswerTable:
+        r"""
+        Returns MLAG/vPC domain properties (Tier 1 when ``nodes`` is given).
+        """
+    def vrrp_hsrp_properties(self, *, nodes: list[str] | None = None) -> AnswerTable:
+        r"""
+        Returns VRRP/HSRP group configuration and election state (Tier 1 when ``nodes`` is given).
+        """
+    def virtual_servers(self, *, nodes: list[str] | None = None) -> AnswerTable:
+        r"""
+        Returns configured load-balancer virtual servers (Tier 0 when ``nodes`` is given).
+        """
+    def eigrp_edges(self) -> AnswerTable:
+        r"""
+        Returns established EIGRP neighbor adjacencies (Tier 3).
+        """
+    def ipsec_edges(self, *, nodes: list[str] | None = None) -> AnswerTable:
+        r"""
+        Returns directed `IPsec` tunnel overlay edges (Tier 1 when ``nodes`` is given).
+        """
+    def evpn_rib(self, *, node: builtins.str | None = None) -> AnswerTable:
+        r"""
+        Returns converged EVPN RIB routes (Tier 3).
+        """
+    def vxlan_edges(self) -> AnswerTable:
+        r"""
+        Returns directed VXLAN overlay edges (Tier 3).
+        """
+    def bgp_rib(
+        self,
+        *,
+        node: builtins.str | None = None,
+        vrf: builtins.str | None = None,
+    ) -> AnswerTable:
+        r"""
+        Returns converged BGP Loc-RIB routes (Tier 3).
+        """
+    def sdwan_paths(self) -> AnswerTable:
+        r"""
+        Returns active SD-WAN overlay paths (Tier 3).
+        """
+    def prefix_tracer(self, prefix: builtins.str) -> AnswerTable:
+        r"""
+        Traces routing installation and BGP propagation decisions for ``prefix`` (Tier 3).
+        """
+    def compare_route_policies(
+        self, node: builtins.str, policy_a: builtins.str, policy_b: builtins.str
+    ) -> AnswerTable:
+        r"""
+        Symbolically proves semantic equivalence of two BGP route policies on ``node`` (Tier 0).
+        """
+    def outliers(self) -> AnswerTable:
+        r"""
+        Detects devices whose global configuration properties deviate from fleet majority (Tier 3).
+        """
+
+@typing.final
+class ManagementView:
+    r"""
+    Frozen O(1) view over `NeutralConfig.management` (`ManagementConfig`).
+    """
+    @property
+    def domain_name(self) -> str | None: ...
+    @property
+    def timezone(self) -> str | None: ...
+    @property
+    def ntp_server_count(self) -> int: ...
+    @property
+    def dns_server_count(self) -> int: ...
+    @property
+    def local_user_names(self) -> list[str]: ...
+    @property
+    def syslog_host_count(self) -> int: ...
+    @property
+    def has_ssh(self) -> bool: ...
+    def to_dict(self) -> dict[str, object]: ...
+    def __getitem__(self, key: builtins.str, /) -> object: ...
+    def get(self, key: builtins.str, default: object = None) -> object: ...
+    def __contains__(self, key: builtins.str, /) -> bool: ...
+    def __eq__(self, other: object, /) -> bool: ...
+
+@typing.final
+class NetworkAuditSuite:
+    r"""
+    Composable declarative network audit suite backed by `hier_config_questions::NetworkAuditSuite`.
+
+    Endpoint selector strings (`src`, `dst`) accept CIDR prefixes (e.g. `"192.0.2.0/24"`),
+    `"device:<name>"`, `"vrf:<node>:<vrf>"`, or `"iface:<node>:<interface>"`.
+    """
+    def __new__(
+        cls, *, max_hops: int | None = None, max_bdd_nodes: int | None = None
+    ) -> NetworkAuditSuite:
+        r"""
+        Creates an empty `NetworkAuditSuite` with optional hop and BDD node budgets.
+        """
+    def assert_network_can_reach(
+        self,
+        name: str,
+        src: str,
+        dst: str,
+        *,
+        ip_protocols: list[int] | None = None,
+        src_ports: list[int] | None = None,
+        dst_ports: list[int] | None = None,
+        ip_version: int | None = None,
+        require_all_headers: bool = False,
+    ) -> NetworkAuditSuite:
+        r"""
+        Asserts that `src` can reach `dst` under optional L3/L4 header constraints.
+        """
+    def assert_network_cannot_reach(
+        self,
+        name: str,
+        src: str,
+        dst: str,
+        *,
+        ip_protocols: list[int] | None = None,
+        src_ports: list[int] | None = None,
+        dst_ports: list[int] | None = None,
+        ip_version: int | None = None,
+    ) -> NetworkAuditSuite:
+        r"""
+        Asserts that `src` cannot reach `dst` under optional L3/L4 header constraints.
+        """
+    def assert_bgp_adjacency(
+        self,
+        name: str,
+        device_a: str,
+        device_b: str,
+        *,
+        expected_as_pair: tuple[int, int] | None = None,
+    ) -> NetworkAuditSuite:
+        r"""
+        Asserts that `device_a` and `device_b` have a compatible BGP session.
+        """
+    def assert_ospf_adjacency(
+        self,
+        name: str,
+        device_a: str,
+        device_b: str,
+        *,
+        expected_area: int | None = None,
+    ) -> NetworkAuditSuite:
+        r"""
+        Asserts that `device_a` and `device_b` have a compatible OSPF adjacency.
+        """
+    def assert_isis_adjacency(
+        self,
+        name: str,
+        device_a: str,
+        device_b: str,
+        *,
+        expected_level: str | None = None,
+    ) -> NetworkAuditSuite:
+        r"""
+        Asserts that `device_a` and `device_b` have an established IS-IS adjacency.
+        """
+    def assert_l3_adjacency(
+        self, name: str, device_a: str, device_b: str
+    ) -> NetworkAuditSuite:
+        r"""
+        Asserts that `device_a` and `device_b` share at least one Layer 3 adjacency.
+        """
+    def assert_no_protocol_adjacency(
+        self, name: str, protocol: str, device_a: str, device_b: str
+    ) -> NetworkAuditSuite:
+        r"""
+        Asserts that `device_a` and `device_b` have no compatible adjacency on `protocol`
+        (`"bgp"`, `"ospf"`, `"isis"`, or `"l3"`).
+        """
+    def assert_no_forwarding_loops(self, name: str) -> NetworkAuditSuite:
+        r"""
+        Asserts that zero forwarding loops exist across the network.
+        """
+    def assert_multipath_consistency(
+        self,
+        name: str,
+        src: str,
+        dst: str,
+        *,
+        ip_protocols: list[int] | None = None,
+        src_ports: list[int] | None = None,
+        dst_ports: list[int] | None = None,
+        ip_version: int | None = None,
+    ) -> NetworkAuditSuite:
+        r"""
+        Asserts that all ECMP paths between `src` and `dst` agree on success/failure.
+        """
+    def assert_no_shadowed_acls(self, name: str) -> NetworkAuditSuite:
+        r"""
+        Asserts that zero shadowed or unreachable ACL lines exist.
+        """
+    def assert_zero_undefined_references(self, name: str) -> NetworkAuditSuite:
+        r"""
+        Asserts that zero undefined structure references exist.
+        """
+    def assert_no_connectivity_regression(
+        self, name: str, protected_flows: list[tuple[str, str]]
+    ) -> NetworkAuditSuite:
+        r"""
+        Asserts that none of the `(src, dst)` `protected_flows` lose reachability
+        during `evaluate_differential()`.
+        """
+    def evaluate(self, snapshot: NetworkSnapshot) -> AuditReport:
+        r"""
+        Evaluates every assertion in this suite against `snapshot`.
+        """
+    def evaluate_differential(
+        self, reference_snapshot: NetworkSnapshot, candidate_snapshot: NetworkSnapshot
+    ) -> AuditReport:
+        r"""
+        Evaluates this suite differentially against `reference_snapshot` and `candidate_snapshot`.
+        """
+    def __len__(self) -> int: ...
+
+@typing.final
+class NetworkSnapshot:
+    r"""
+    Multi-device network snapshot holding vendor-neutral device configurations,
+    end-host definitions, and optional explicit Layer 1 physical wiring.
+    """
+    def __new__(cls) -> NetworkSnapshot:
+        r"""
+        Creates an empty `NetworkSnapshot`.
+        """
+    def fork(self) -> NetworkSnapshot:
+        r"""
+        Returns an `O(1)` copy-on-write fork of this snapshot for incremental change modeling.
+        """
+    def add_device(self, name: str, neutral_config: NeutralConfig) -> None:
+        r"""
+        Inserts a named `NeutralConfig` device into this snapshot.
+        """
+    def add_hconfig(self, name: str, hconfig: HConfig) -> None:
+        r"""
+        Lowers a vendor `HConfig` to `NeutralConfig` and inserts it under `name`.
+        """
+    def load_devices_parallel(
+        self,
+        items: list[tuple[str, hier_config.models.Platform | str, str]],
+        *,
+        retain_residual: bool = False,
+        active_only: bool = True,
+        preprocess: bool = True,
+        detect_platform: bool = True,
+        strict: bool = True,
+    ) -> dict[str, str]:
+        r"""
+        Parses and lowers a batch of `(device_name, platform, config_text)` tuples in
+        parallel across native Rust worker threads (releasing the GIL) and inserts all
+        succeeded devices into this snapshot in a single batch mutation.
+
+        Returns a dict mapping failed `device_name -> error_message`, or raises
+        `ValueError` if `strict=True` and any device failed.
+        """
+    def load_files_parallel(
+        self,
+        items: list[tuple[str, hier_config.models.Platform | str, str]],
+        *,
+        retain_residual: bool = False,
+        active_only: bool = True,
+        preprocess: bool = True,
+        detect_platform: bool = True,
+        strict: bool = True,
+    ) -> dict[str, str]:
+        r"""
+        Reads, parses, and lowers a batch of `(device_name, platform, file_path)` tuples
+        directly in native Rust worker threads (releasing the GIL and avoiding Python
+        string allocations for raw config files), then inserts all succeeded devices in a
+        single batch mutation.
+
+        Returns a dict mapping failed `device_name -> error_message`, or raises
+        `ValueError` if `strict=True` and any device failed.
+        """
+    def hydrate_device(self, device_name: str) -> int:
+        r"""
+        Promotes dormant structures for `device_name` into its active `NeutralConfig`
+        model (from `residual.tree` when retained, or by re-reading its registered
+        `DeviceSource` file in full lowering mode), invalidates cached topology and
+        dataplane state, and returns the number of dormant structures promoted.
+        """
+    def set_fqdn_resolutions(self, resolutions: dict[str, list[str]]) -> None:
+        r"""
+        Registers offline point-in-time FQDN / wildcard-FQDN -> IP CIDR prefix
+        resolutions on this snapshot and invalidates cached dataplane state.
+        """
+    def set_isdb_resolutions(
+        self, resolutions: dict[str, list[tuple[str, str, tuple[int, int] | None]]]
+    ) -> None:
+        r"""
+        Registers offline point-in-time ISDB service -> `(prefix, protocol, port_range)`
+        endpoint resolutions on this snapshot and invalidates cached dataplane state.
+        """
+    def bind_and_hydrate(
+        self,
+        device_name: str,
+        interface_name: str,
+        acl_name: str,
+        *,
+        direction: str = "in",
+        ip_version: int = 4,
+    ) -> int:
+        r"""
+        Binds `acl_name` to `interface_name` on `device_name` (for what-if `fork()`
+        workflows), automatically hydrating `device_name` first if `acl_name` is
+        currently dormant. Returns the number of dormant structures promoted.
+        """
+    def add_layer1_edge(
+        self,
+        node1: str,
+        interface1: str,
+        node2: str,
+        interface2: str,
+        *,
+        bidirectional: bool = True,
+    ) -> None:
+        r"""
+        Adds an explicit Layer 1 physical link between `(node1, interface1)` and
+        `(node2, interface2)`.
+        """
+    def add_host(
+        self,
+        name: str,
+        *,
+        interface: str = "eth0",
+        ipv4_addresses: list[str] | None = None,
+        ipv6_addresses: list[str] | None = None,
+        gateway_ipv4: str | None = None,
+        gateway_ipv6: str | None = None,
+        vrf: str | None = None,
+        enabled: bool = True,
+    ) -> None:
+        r"""
+        Adds an end-host endpoint (analogous to Batfish `hosts/*.json`) to this snapshot.
+        """
+    def device_names(self) -> list[str]:
+        r"""
+        Returns the sorted list of device names registered in this snapshot.
+        """
+    def host_names(self) -> list[str]:
+        r"""
+        Returns the sorted list of host endpoint names registered in this snapshot.
+        """
+    def layer1_edges(self) -> list[tuple[str, str, str, str]]:
+        r"""
+        Synthesizes active Layer 1 edges as `(node1, interface1, node2, interface2)` tuples.
+        """
+    def layer2_edges(self) -> list[tuple[str, str, int | None, str, str, int | None]]:
+        r"""
+        Synthesizes Layer 2 edges as `(node1, interface1, vlan1, node2, interface2, vlan2)` tuples.
+        """
+    def layer3_edges(self) -> list[tuple[str, str, str, str, str, str, str, str]]:
+        r"""
+        Synthesizes Layer 3 edges as `(node1, interface1, ip1, node2, interface2, ip2, prefix, vrf)` tuples.
+        """
+    def traceroute(
+        self,
+        start_node: str,
+        flow: Flow,
+        *,
+        start_vrf: str = "default",
+        start_interface: str | None = None,
+        max_hops: int | None = None,
+    ) -> list[Trace]:
+        r"""
+        Traces a concrete `Flow` hop-by-hop from `start_node` and returns all ECMP `Trace` branches.
+        """
+    def traceroute_table(
+        self,
+        start_node: str,
+        flow: Flow,
+        *,
+        start_vrf: str = "default",
+        start_interface: str | None = None,
+        max_hops: int | None = None,
+    ) -> AnswerTable:
+        r"""
+        Traces a concrete `Flow` and returns the tabular `AnswerTable` suitable for assertions.
+        """
+    def bidirectional_traceroute(
+        self,
+        start_node: str,
+        flow: Flow,
+        *,
+        start_vrf: str = "default",
+        start_interface: str | None = None,
+        max_hops: int | None = None,
+    ) -> AnswerTable:
+        r"""
+        Traces a concrete `Flow` forward and (when accepted) traces its stateful
+        return flow back to the source, returning a tabular `AnswerTable`.
+        """
+    def reachability(
+        self,
+        *,
+        start_node: str | None = None,
+        start_vrf: str = "default",
+        start_interface: str | None = None,
+        src_ips: list[str] | None = None,
+        dst_ips: list[str] | None = None,
+        ip_protocols: list[int] | None = None,
+        src_ports: list[int] | None = None,
+        dst_ports: list[int] | None = None,
+        ip_version: int | None = None,
+        actions: list[str] | None = None,
+        max_hops: int | None = None,
+        max_bdd_nodes: int | None = None,
+    ) -> AnswerTable:
+        r"""
+        Runs symbolic BDD all-packets reachability over this snapshot.
+        """
+    def differential_reachability(
+        self,
+        other_snapshot: NetworkSnapshot,
+        *,
+        start_node: str | None = None,
+        start_vrf: str = "default",
+        start_interface: str | None = None,
+        src_ips: list[str] | None = None,
+        dst_ips: list[str] | None = None,
+        ip_protocols: list[int] | None = None,
+        src_ports: list[int] | None = None,
+        dst_ports: list[int] | None = None,
+        ip_version: int | None = None,
+        max_hops: int | None = None,
+        max_bdd_nodes: int | None = None,
+    ) -> AnswerTable:
+        r"""
+        Compares symbolic reachability between `self` (reference) and `other_snapshot` (candidate).
+        """
+    def test_filters(
+        self,
+        flow: Flow,
+        *,
+        nodes: list[str] | None = None,
+        filters: list[str] | None = None,
+    ) -> AnswerTable:
+        r"""
+        Evaluates matching IPv4/IPv6 ACLs across this snapshot against a concrete `Flow`.
+        """
+    def nat_rules(
+        self,
+        *,
+        nodes: list[str] | None = None,
+        direction: str | None = None,
+        include_virtual_servers: builtins.bool = True,
+    ) -> AnswerTable:
+        r"""
+        Returns topology-wide NAT rules (IPv4, IPv6, NAT64, NAT66, L4 port-forwarding)
+        and optionally load-balancer destination-translation VIPs (`virtual_servers`).
+        """
+    def policy_path(
+        self,
+        start_node: str,
+        flow: Flow,
+        *,
+        start_vrf: str = "default",
+        start_interface: str | None = None,
+        bidirectional: builtins.bool = True,
+        max_hops: int | None = None,
+    ) -> AnswerTable:
+        r"""
+        Traces a concrete `Flow` and reports every firewall/router enforcement hop,
+        zone pair, pre-/post-NAT 5-tuple, stateful asymmetric return risk, and minimal
+        enforcement cut-set as an `AnswerTable`.
+        """
+    def find_resiliency_issues(
+        self,
+        *,
+        nodes: list[str] | None = None,
+        min_bandwidth_bps: int | None = None,
+        max_detection_ms: int | None = None,
+        max_recovery_ms: int | None = None,
+    ) -> AnswerTable:
+        r"""
+        Runs the zero-config resiliency scanner (SPOFs, MLAG orphans, untracked static
+        routes, FHRP/STP trombones, asymmetric failover, timer SLOs, and post-failover
+        capacity bottlenecks) and returns ranked findings as an `AnswerTable`.
+        """
+    def control_plane_security(
+        self,
+        *,
+        nodes: list[str] | None = None,
+        require_max_prefix_on_ibgp: builtins.bool = True,
+        require_auth_on_ibgp: builtins.bool = True,
+        check_copp: builtins.bool = True,
+    ) -> AnswerTable:
+        r"""
+        Audits control-plane security hygiene (BGP `maximum-prefix`, peer authentication
+        presence and symmetry, eBGP import/export policies, and `CoPP`) as an `AnswerTable`.
+        """
+    def simulate_route_leak(
+        self,
+        target_node: str,
+        *,
+        scenario: str = "rfc1918",
+        prefix: str | None = None,
+        vrf: str = "default",
+        origin_as: builtins.int = 65500,
+        quarantine_nodes: list[str] | None = None,
+    ) -> AnswerTable:
+        r"""
+        Simulates an accidental BGP route leak (`rfc1918`, `default`, or `hijack`)
+        injected at `target_node` and returns the blast radius and containment verdict.
+        """
+    def site_symmetry(
+        self,
+        *,
+        nodes: list[str] | None = None,
+        site_map: dict[str, str] | None = None,
+        site_delimiter: str = "-",
+        snowflake_max_size: builtins.int = 1,
+    ) -> AnswerTable:
+        r"""
+        Clusters structurally isomorphic sites into canonical Bonsai cohorts and flags
+        drifted "snowflake" sites with exact structural deltas as an `AnswerTable`.
+        """
+    def filter_line_reachability(
+        self,
+        *,
+        nodes: list[str] | None = None,
+        filters: list[str] | None = None,
+        max_bdd_nodes: int | None = None,
+    ) -> AnswerTable:
+        r"""
+        Detects shadowed or independently unmatchable ACL lines via BDD analysis.
+        """
+    def routes(
+        self,
+        *,
+        nodes: list[str] | None = None,
+        vrfs: list[str] | None = None,
+        prefix: str | None = None,
+        protocols: list[str] | None = None,
+    ) -> AnswerTable:
+        r"""
+        Queries compiled per-VRF RIB entries across this snapshot.
+        """
+    def edges(
+        self,
+        edge_type: str = "layer3",
+        *,
+        nodes: list[str] | None = None,
+        limit: int | None = None,
+        summary: bool = False,
+    ) -> AnswerTable:
+        r"""
+        Returns Layer 1, Layer 2, or Layer 3 topology edges as a sorted `AnswerTable`.
+        """
+    def undefined_references(self, *, nodes: list[str] | None = None) -> AnswerTable:
+        r"""
+        Scans devices in this snapshot for undefined structure references.
+        """
+    def unused_structures(self, *, nodes: list[str] | None = None) -> AnswerTable:
+        r"""
+        Scans devices in this snapshot for defined structures that are never referenced.
+        """
+    def bgp_session_compatibility(
+        self, *, nodes: list[str] | None = None
+    ) -> AnswerTable:
+        r"""
+        Evaluates BGP peer session compatibility across this snapshot.
+        """
+    def ospf_session_compatibility(
+        self, *, nodes: list[str] | None = None
+    ) -> AnswerTable:
+        r"""
+        Evaluates OSPF interface adjacency compatibility across this snapshot.
+        """
+    def isis_edges(self, *, nodes: list[str] | None = None) -> AnswerTable:
+        r"""
+        Returns established L1/L2 IS-IS neighbor adjacencies across this snapshot.
+        """
+    def isis_session_compatibility(
+        self, *, nodes: list[str] | None = None
+    ) -> AnswerTable:
+        r"""
+        Evaluates IS-IS interface adjacency compatibility across this snapshot.
+        """
+    def ip_owners(self) -> AnswerTable:
+        r"""
+        Returns active IP-to-`(node, vrf, interface)` ownership across this snapshot,
+        including elected VRRP/HSRP virtual IP owners.
+        """
+    def lpm_routes(
+        self, ip: str, *, node: str | None = None, vrf: str | None = None
+    ) -> AnswerTable:
+        r"""
+        Performs longest-prefix-match lookup for `ip` across `(node, vrf)` main RIBs.
+        """
+    def bgp_rib(
+        self, *, node: str | None = None, vrf: str | None = None
+    ) -> AnswerTable:
+        r"""
+        Returns converged BGP Loc-RIB best and backup routes across `(node, vrf)`.
+        """
+    def vxlan_edges(self) -> AnswerTable:
+        r"""
+        Returns directed VXLAN L2/L3 VNI overlay edges across this snapshot.
+        """
+    def evpn_rib(self, *, node: str | None = None) -> AnswerTable:
+        r"""
+        Returns converged EVPN Type-2, Type-3, and Type-5 routes across VTEPs.
+        """
+    def vxlan_vni_properties(self) -> AnswerTable:
+        r"""
+        Returns configured L2/L3 VXLAN VNI properties across this snapshot.
+        """
+    def mlag_properties(self) -> AnswerTable:
+        r"""
+        Returns MLAG/vPC domain properties and synthesized peer pairing across this snapshot.
+        """
+    def vrrp_hsrp_properties(self) -> AnswerTable:
+        r"""
+        Returns VRRP/HSRP group configuration and active election state across this snapshot.
+        """
+    def ipsec_edges(self) -> AnswerTable:
+        r"""
+        Returns directed `IPsec` tunnel overlay edges across this snapshot.
+        """
+    def stp_topology(
+        self, *, vlans: list[int] | None = None, nodes: list[str] | None = None
+    ) -> AnswerTable:
+        r"""
+        Returns per-VLAN Spanning Tree Protocol (STP/RSTP/MSTP) root bridge election
+        and switchport roles (`root`, `designated`, `blocked`) across this snapshot.
+        """
+    def zone_policies(
+        self,
+        *,
+        nodes: list[str] | None = None,
+        src_zones: list[str] | None = None,
+        dst_zones: list[str] | None = None,
+    ) -> AnswerTable:
+        r"""
+        Returns modeled security-zone firewall policy rules across this snapshot.
+        """
+    def virtual_servers(
+        self, *, nodes: list[str] | None = None, vips: list[str] | None = None
+    ) -> AnswerTable:
+        r"""
+        Returns configured load-balancer virtual servers (VIPs), pools, SNAT modes,
+        and live healthy backend members across this snapshot.
+        """
+    def nfv_chains(self, *, nodes: list[str] | None = None) -> AnswerTable:
+        r"""
+        Returns synthesized transparent L2/SFC inline NFV chains attached to L3 edges.
+        """
+    def sdwan_paths(
+        self,
+        *,
+        src_nodes: list[str] | None = None,
+        dst_nodes: list[str] | None = None,
+        dst_ip: str | None = None,
+        dscp: int | None = None,
+    ) -> AnswerTable:
+        r"""
+        Returns active SD-WAN overlay path selections across site pairs in this snapshot.
+        """
+    def linux_tc_qos(
+        self,
+        node: str,
+        egress_iface: str,
+        src_ip: str,
+        dst_ip: str,
+        protocol: str = "tcp",
+        src_port: int | None = None,
+        dst_port: int | None = None,
+        dscp: int = 0,
+        fwmark: int = 0,
+    ) -> AnswerTable:
+        r"""
+        Classifies a concrete packet flow through a Linux device interface's egress
+        `tc` qdisc/class/filter hierarchy.
+        """
+    def eigrp_edges(self) -> AnswerTable:
+        r"""
+        Returns established directed EIGRP neighbor adjacencies across this snapshot.
+        """
+    def detect_loops(self) -> AnswerTable:
+        r"""
+        Detects Layer 3 forwarding loops across this snapshot via symbolic BDD reachability.
+        """
+    def multipath_consistency(self) -> AnswerTable:
+        r"""
+        Detects ECMP multipath forwarding inconsistencies across this snapshot.
+        """
+    def compare_filters(self, node: str, filter_a: str, filter_b: str) -> AnswerTable:
+        r"""
+        Compares two IPv4 ACLs (`filter_a` vs `filter_b`) on `node` via symbolic BDD equivalence.
+        """
+    def converge_dataplane(self, *, eager_fibs: builtins.bool = False) -> None:
+        r"""
+        Eagerly converges the control plane and compiles forwarding tables (FIBs)
+        for this snapshot, caching the resulting dataplane for subsequent queries.
+        Pre-converges and caches the [`Dataplane`] for this snapshot.
+
+        Pass `eager_fibs=True` to eagerly compile all per-`(device, vrf)` FIB tries
+        during convergence rather than lazily on first forwarding query.
+        """
+    def differential_compare_filters(
+        self,
+        candidate: NetworkSnapshot,
+        *,
+        nodes: list[str] | None = None,
+        filters: list[str] | None = None,
+        max_bdd_nodes: int | None = None,
+    ) -> AnswerTable:
+        r"""
+        Compares matching IPv4 ACLs in `candidate` against this reference snapshot
+        via symbolic BDD equivalence.
+        """
+    def search_filters(
+        self,
+        action: str = "permit",
+        *,
+        nodes: list[str] | None = None,
+        filters: list[str] | None = None,
+        src_ips: list[str] | None = None,
+        dst_ips: list[str] | None = None,
+        ip_protocols: list[int] | None = None,
+        src_ports: list[int] | None = None,
+        dst_ports: list[int] | None = None,
+        max_bdd_nodes: int | None = None,
+    ) -> AnswerTable:
+        r"""
+        Searches ACLs across this snapshot for concrete flows matching `action`
+        (`"permit"` or `"deny"`) within the supplied header space via symbolic BDD analysis.
+        """
+    def find_matching_filter_lines(
+        self,
+        node: str | None = None,
+        filter_name: str | None = None,
+        dst_ips: list[str] | None = None,
+        ip_protocols: list[int] | None = None,
+        dst_ports: list[int] | None = None,
+        action: str | None = None,
+    ) -> AnswerTable:
+        r"""
+        Finds ACL lines matching the supplied header and action constraints via BDD analysis.
+        """
+    def prefix_tracer(self, prefix: str) -> AnswerTable:
+        r"""
+        Traces routing installation and BGP propagation decisions for `prefix` across all nodes.
+        """
+    def search_route_policies(
+        self,
+        policy_name: str,
+        action: str = "permit",
+        prefix: str | None = None,
+        min_prefix_len: int | None = None,
+        max_prefix_len: int | None = None,
+        node: str | None = None,
+        *,
+        communities: list[str] | None = None,
+        forbidden_communities: list[str] | None = None,
+        as_path_regex: str | None = None,
+        local_preference: tuple[int, int] | None = None,
+        med: tuple[int, int] | None = None,
+        tag: tuple[int, int] | None = None,
+        next_hop_prefix: str | None = None,
+        output_constraints: dict[str, object] | None = None,
+        invert_output: bool = False,
+    ) -> AnswerTable:
+        r"""
+        Symbolically searches `policy_name` via the pure-Rust Minesweeper engine for a BGP route
+        witness producing `action` (`"permit"` or `"deny"`).
+        """
+    def compare_route_policies(
+        self,
+        node: str,
+        policy_a: str,
+        policy_b: str,
+        prefix: str | None = None,
+        *,
+        communities: list[str] | None = None,
+        forbidden_communities: list[str] | None = None,
+        as_path_regex: str | None = None,
+        local_preference: tuple[int, int] | None = None,
+        med: tuple[int, int] | None = None,
+        tag: tuple[int, int] | None = None,
+        next_hop_prefix: str | None = None,
+    ) -> AnswerTable:
+        r"""
+        Symbolically proves semantic equivalence of `policy_a` and `policy_b` on `node`
+        (returning an empty `AnswerTable` when equivalent, or a concrete divergence witness).
+        """
+    def file_parse_status(self) -> AnswerTable:
+        r"""
+        Reports per-device parse status, detected format, and residual unmodeled line counts.
+        """
+    def node_properties(self) -> AnswerTable:
+        r"""
+        Reports per-node configuration properties (DNS/NTP/logging servers, VRFs, counts).
+        """
+    def defined_structures(self) -> AnswerTable:
+        r"""
+        Lists all named configuration structures defined across devices in this snapshot.
+        """
+    def referenced_structures(self) -> AnswerTable:
+        r"""
+        Lists all structure references across devices and whether each resolves to a definition.
+        """
+    def outliers(self) -> AnswerTable:
+        r"""
+        Detects devices whose global configuration properties deviate from the fleet majority.
+        """
+    def compare_same_name(self) -> AnswerTable:
+        r"""
+        Compares same-named structures across devices to detect inconsistent definitions.
+        """
+    def resolve_node_specifier(self, specifier: str) -> AnswerTable:
+        r"""
+        Resolves a Batfish node specifier expression (e.g. `"/r.*/ \\ r3"`) against this snapshot.
+        """
+    def resolve_interface_specifier(self, specifier: str) -> AnswerTable:
+        r"""
+        Resolves a Batfish interface specifier expression (e.g. `"r1[/Gi.*/]"`) against this snapshot.
+        """
+    def unknowns_ledger(self, *, nodes: list[str] | None = None) -> AnswerTable:
+        r"""
+        Returns the Unknowns Ledger (`Verdict`, `Device`, `Platform`, `Category`, `Impact`, `Interface`, `Lineage`)
+        for the entire snapshot or an optional subset of `nodes`.
+        """
+    def unknowns_verdict(self, *, nodes: list[str] | None = None) -> str:
+        r"""
+        Returns the epistemic verdict (`"proven"`, `"conditional"`, or `"unverifiable"`)
+        for the snapshot or an optional subset of `nodes`.
+        """
+    def fleet_unknowns_summary(self, *, include_benign: bool = False) -> AnswerTable:
+        r"""
+        Aggregates and ranks unmodeled residual patterns across the fleet by impact severity and device count.
+        """
+    def traceroute_unknowns(
+        self,
+        start_node: str,
+        flow: Flow,
+        *,
+        start_vrf: str = "default",
+        start_interface: str | None = None,
+        max_hops: int | None = None,
+    ) -> AnswerTable:
+        r"""
+        Traces a concrete `Flow` and returns the path-scoped Unknowns Ledger covering only
+        traversed devices and interfaces.
+        """
+    def apply_isp_configuration(self, json_str: str) -> list[str]:
+        r"""
+        Synthesizes virtual ISP routers, inter-ISP peerings, and an `internet` transit node
+        into this snapshot from a Batfish `isp_config.json` document.
+        """
+    def load_aws_json(self, json_str: str) -> None:
+        r"""
+        Lowers an AWS cloud JSON snapshot (VPCs, Subnets, Route Tables, IGW/NAT/TGW,
+        Peering, NACLs, Security Groups, ALBs/NLBs, EC2 instances) into this snapshot.
+        """
+    def load_azure_json(self, json_str: str) -> None:
+        r"""
+        Lowers an Azure cloud JSON snapshot (`VNets`, Subnets, NSGs, UDRs, VMs) into this snapshot.
+        """
+    def load_gcp_json(self, json_str: str) -> None:
+        r"""
+        Lowers a GCP cloud JSON snapshot (VPC Networks, Subnetworks, Firewalls, Routes,
+        VPC Peerings, Cloud Routers/BGP/Cloud NAT, VPN Tunnels, Forwarding Rules, Instances)
+        into this snapshot.
+        """
+    def apply_fact_bundle_json(
+        self, json_str: str, *, apply_oper_status: bool = True
+    ) -> dict[str, int]:
+        r"""
+        Applies a canonical vendor-neutral `OperationalFactBundle` JSON document
+        (LLDP L1 links, live interface oper-status overrides, and ARP/MAC endpoint
+        bindings) to this snapshot and returns summary counters.
+        """
+    def memory_stats(self) -> dict[str, int]:
+        r"""
+        Returns deterministic memory and deduplication statistics covering
+        interned routes, shared relative FIBs, cold BMP segments, and canonical ACLs.
+        """
+
+@typing.final
+class NeutralConfig:
+    r"""
+    Vendor-neutral intermediate representation of a network device configuration.
+
+    Supports zero-Pydantic construction via keyword arguments or `from_dict()`,
+    O(1) `Arc`-backed frozen lazy domain views (`interfaces`, `vrfs`, `system`,
+    `routing`), hierarchical AVD-style deep-merging (`merge()`), vendor-independent
+    `semantic_diff()`, derived structure hygiene (`undefined_references()` /
+    `unused_structures()`), Draft 2020-12 `json_schema()`, and bidirectional
+    vendor codec lowering/rendering.
+    """
+    @property
+    def residual_config(self) -> HConfig:
+        r"""
+        Copy of the attached residual `HConfig` containing unmodeled vendor commands.
+        """
+    @property
+    def has_residuals(self) -> bool:
+        r"""
+        Whether any unmodeled vendor-specific residual commands are attached.
+        """
+    @property
+    def source_platform(self) -> hier_config.models.Platform | None:
+        r"""
+        The source `Platform` from which this configuration was lowered, if any.
+        """
+    @property
+    def hostname(self) -> str | None:
+        r"""
+        The device hostname, if configured.
+        """
+    @property
+    def system(self) -> SystemView:
+        r"""
+        O(1) frozen lazy view over core device system identity (`SystemView`).
+        """
+    @property
+    def vrfs(self) -> VrfsView:
+        r"""
+        O(1) frozen lazy mapping view over VRF instances (`VrfsView`).
+        """
+    @property
+    def interfaces(self) -> InterfacesView:
+        r"""
+        O(1) frozen lazy mapping view over configured interfaces (`InterfacesView`).
+        """
+    @property
+    def routing(self) -> RoutingView:
+        r"""
+        O(1) frozen lazy view over the routing protocol domain (`RoutingView`).
+        """
+    @property
+    def policy(self) -> PolicyView:
+        r"""
+        O(1) frozen lazy view over the routing policy catalog (`PolicyView`).
+        """
+    @property
+    def switching(self) -> SwitchingView | None:
+        r"""
+        Optional O(1) frozen lazy view over Layer 2 switching (`SwitchingView | None`).
+        """
+    @property
+    def security(self) -> SecurityView | None:
+        r"""
+        Optional O(1) frozen lazy view over security/firewall (`SecurityView | None`).
+        """
+    @property
+    def overlays(self) -> OverlaysView | None:
+        r"""
+        Optional O(1) frozen lazy view over overlays/MPLS/SRv6/SD-WAN (`OverlaysView | None`).
+        """
+    @property
+    def services(self) -> ServicesView | None:
+        r"""
+        Optional O(1) frozen lazy view over network services (`ServicesView | None`).
+        """
+    @property
+    def management(self) -> ManagementView | None:
+        r"""
+        Optional O(1) frozen lazy view over Ring 1b management-plane (`ManagementView | None`).
+        """
+    @property
+    def custom(self) -> dict[str, object] | None:
+        r"""
+        Optional open extension namespace (`dict | None`).
+        """
+    def __new__(
+        cls,
+        *,
+        hostname: str | None = None,
+        system: dict[str, object] | None = None,
+        vrfs: dict[str, object] | None = None,
+        interfaces: dict[str, object] | None = None,
+        routing: dict[str, object] | None = None,
+        policy: dict[str, object] | None = None,
+        switching: dict[str, object] | None = None,
+        security: dict[str, object] | None = None,
+        overlays: dict[str, object] | None = None,
+        services: dict[str, object] | None = None,
+        management: dict[str, object] | None = None,
+        custom: dict[str, object] | None = None,
+    ) -> NeutralConfig:
+        r"""
+        Constructs a pure Ring 1 `NeutralConfig` from optional keyword domain dictionaries.
+
+        Validated directly in Rust via `serde` with zero Pydantic overhead.
+        """
+    @classmethod
+    def from_dict(cls, data: dict[str, object]) -> NeutralConfig:
+        r"""
+        Constructs and validates a pure Ring 1 `NeutralConfig` from a plain Python `dict` in Rust.
+
+        Zero Pydantic overhead; invalid fields or IP prefixes raise `ValueError`.
+        """
+    def to_dict(self, *, include_secrets: bool = False) -> dict[str, object]:
+        r"""
+        Serializes this `NeutralConfig` (Ring 1 intent) to a plain Python `dict`.
+
+        Modeled secrets are redacted by default unless `include_secrets=True`.
+        """
+    @staticmethod
+    def json_schema() -> str:
+        r"""
+        Returns the canonical Draft 2020-12 JSON Schema for `NeutralConfig` v1.
+        """
+    @staticmethod
+    def registered_codecs() -> list[str]:
+        r"""
+        Returns all platform identifiers registered in the global `CodecRegistry`.
+        """
+    def merge(
+        self,
+        overlay: NeutralConfig,
+        *,
+        list_policy: str = "append_unique",
+        remove_interfaces: list[str] | None = None,
+        remove_vrfs: list[str] | None = None,
+        remove_vlans: list[int] | None = None,
+        remove_bgp_neighbors: list[tuple[str, str]] | None = None,
+        bool_overrides: dict[str, bool] | None = None,
+    ) -> NeutralConfig:
+        r"""
+        Deep-merges `overlay` onto this `NeutralConfig` (`fabric -> pod -> rack -> leaf`).
+
+        Supports list merge policy (`"append_unique"` or `"replace"`), explicit tombstones
+        (`remove_interfaces`, `remove_vrfs`, `remove_vlans`, `remove_bgp_neighbors`), and
+        `bool_overrides` (e.g. `{"routing.bgp_processes[default:65001].multipath_relax": False}`).
+        """
+    def with_patch(
+        self,
+        patch: dict[str, object],
+        *,
+        list_policy: str = "append_unique",
+        remove_interfaces: list[str] | None = None,
+        remove_vrfs: list[str] | None = None,
+        remove_vlans: list[int] | None = None,
+        remove_bgp_neighbors: list[tuple[str, str]] | None = None,
+        bool_overrides: dict[str, bool] | None = None,
+    ) -> NeutralConfig:
+        r"""
+        Deep-merges a strict Python `dict` patch onto this `NeutralConfig`, returning a new copy.
+
+        Unknown keys raise `ValueError` via Ring 1 `#[serde(deny_unknown_fields)]`.
+        """
+    def validate(self) -> list[dict[str, str]]:
+        r"""
+        Runs cross-field semantic validation across all 10 Ring 1 domains and returns
+        deterministic diagnostic dicts (`severity`, `code`, `path`, `message`).
+        """
+    def semantic_diff(
+        self, other: NeutralConfig, *, include_secrets: bool = False
+    ) -> SemanticDiff:
+        r"""
+        Computes a deterministic, vendor-independent `SemanticDiff` from `self` to `other`.
+        """
+    def undefined_references(self) -> list[dict[str, str]]:
+        r"""
+        Returns undefined structure references derived directly from `StructureGraph`.
+        """
+    def unused_structures(self) -> list[dict[str, str]]:
+        r"""
+        Returns unused structure definitions derived directly from `StructureGraph`.
+        """
+    @classmethod
+    def from_text(
+        cls,
+        platform: hier_config.models.Platform | str,
+        text: str,
+        *,
+        retain_residual: bool = True,
+        active_only: bool = False,
+    ) -> NeutralConfig:
+        r"""
+        Lowers raw vendor configuration text via the open `CodecRegistry`.
+        """
+    @classmethod
+    def from_hconfig(
+        cls,
+        hconfig: HConfig,
+        *,
+        retain_residual: bool = True,
+        active_only: bool = False,
+    ) -> NeutralConfig:
+        r"""
+        Lowers a vendor `HConfig` into a vendor-neutral `NeutralConfig`.
+        """
+    @staticmethod
+    def preprocess_text(platform: hier_config.models.Platform | str, text: str) -> str:
+        r"""
+        Normalizes benign repeated sections, redaction placeholders, and
+        unterminated banners in raw vendor configuration text before `HConfig.from_text`.
+        """
+    @staticmethod
+    def detect_platform(
+        platform: hier_config.models.Platform | str, text: str
+    ) -> hier_config.models.Platform:
+        r"""
+        Detects platform overrides from raw configuration text.
+        """
+    @classmethod
+    def from_linux_text(cls, text: str) -> NeutralConfig:
+        r"""
+        Parses a Linux networking snippet (`ip`, `iptables-save`, `nftables`, `tc`).
+
+        Routes through the unified `CodecRegistry` (`"linux"`). For other extended
+        platforms (`"palo_alto"`, `"cisco_asa"`, `"checkpoint"`, `"frr"`,
+        `"nokia_sros"`, `"fastpath"`, `"mrv"`, `"f5_tmsh"`, `"openconfig"`), use
+        `DeviceConfig.from_text(platform, text)`.
+        """
+    @classmethod
+    def from_json(cls, json_str: str) -> NeutralConfig:
+        r"""
+        Deserializes a `NeutralConfig` from JSON (accepts bare Ring 1 JSON or 3-Ring envelope).
+        """
+    def to_hconfig(
+        self, platform: hier_config.models.Platform | str, *, strict: bool = True
+    ) -> HConfig:
+        r"""
+        Renders this neutral configuration into a target vendor `HConfig`.
+        """
+    def to_hconfig_with_audit(
+        self, platform: hier_config.models.Platform | str
+    ) -> tuple[HConfig, HConfig | None]:
+        r"""
+        Renders this neutral configuration into `(target_hconfig, dropped_residual_hconfig)`.
+        """
+    def to_text(
+        self, platform: hier_config.models.Platform | str, *, strict: bool = True
+    ) -> str:
+        r"""
+        Renders this neutral configuration directly to target vendor CLI/JSON text via `CodecRegistry`.
+        """
+    def to_json(self, *, include_secrets: bool = False) -> str:
+        r"""
+        Serializes this neutral configuration to JSON (secrets redacted by default).
+        """
+    def translate_to(
+        self,
+        target_platform: hier_config.models.Platform | str,
+        *,
+        interface_map: dict[str, str] | None = None,
+        vrf_map: dict[str, str] | None = None,
+        audit: bool = False,
+    ) -> dict[str, object]:
+        r"""
+        Translates this vendor-neutral device configuration to `target_platform`.
+        """
+    def __eq__(self, other: object, /) -> bool: ...
+
+@typing.final
 class NodeComments:
     r"""
     A mutable view over the comments attached to one configuration node.
@@ -723,6 +2801,448 @@ class NodeComments:
     def isdisjoint(
         self, other: collections.abc.Iterable[builtins.object]
     ) -> builtins.bool: ...
+
+@typing.final
+class OspfProcessView:
+    r"""
+    Frozen O(1) view over a single `OspfProcess` entry.
+    """
+    @property
+    def process_id(self) -> str: ...
+    @property
+    def vrf(self) -> str: ...
+    @property
+    def router_id(self) -> str | None: ...
+    @property
+    def passive_default(self) -> bool: ...
+    @property
+    def passive_interfaces(self) -> list[str]: ...
+    def to_dict(self) -> dict[str, object]: ...
+
+@typing.final
+class OverlaysView:
+    r"""
+    Frozen O(1) view over `NeutralConfig.overlays` (`OverlayTeConfig`).
+    """
+    @property
+    def vxlan_vni_ids(self) -> list[int]: ...
+    @property
+    def has_mpls(self) -> bool: ...
+    @property
+    def has_srv6(self) -> bool: ...
+    @property
+    def has_sdwan_overlay(self) -> bool: ...
+    @property
+    def pbr_policy_names(self) -> list[str]: ...
+    def to_dict(self) -> dict[str, object]: ...
+    def __getitem__(self, key: builtins.str, /) -> object: ...
+    def get(self, key: builtins.str, default: object = None) -> object: ...
+    def __contains__(self, key: builtins.str, /) -> bool: ...
+    def __eq__(self, other: object, /) -> bool: ...
+
+@typing.final
+class PolicyView:
+    r"""
+    Frozen O(1) view over `NeutralConfig.policy` (`PolicyCatalog`).
+    """
+    @property
+    def prefix_list_names(self) -> list[str]: ...
+    @property
+    def community_list_names(self) -> list[str]: ...
+    @property
+    def as_path_list_names(self) -> list[str]: ...
+    @property
+    def route_policy_names(self) -> list[str]: ...
+    @property
+    def route_condition_names(self) -> list[str]: ...
+    @property
+    def route_policies(self) -> RoutePoliciesView: ...
+    @property
+    def prefix_lists(self) -> PrefixListsView: ...
+    def to_dict(self) -> dict[str, object]: ...
+    def __getitem__(self, key: builtins.str, /) -> object: ...
+    def get(self, key: builtins.str, default: object = None) -> object: ...
+    def __contains__(self, key: builtins.str, /) -> bool: ...
+    def __eq__(self, other: object, /) -> bool: ...
+
+@typing.final
+class PrefixListView:
+    r"""
+    Frozen O(1) view over a single `PrefixList`.
+    """
+    @property
+    def name(self) -> str: ...
+    @property
+    def entry_count(self) -> int: ...
+    def __len__(self) -> int: ...
+    def to_dict(self) -> dict[str, object]: ...
+    def __eq__(self, other: object, /) -> bool: ...
+
+@typing.final
+class PrefixListsView:
+    r"""
+    Frozen O(1) mapping view over `PolicyCatalog.prefix_lists`.
+    """
+    def __len__(self) -> int: ...
+    def __contains__(self, name: builtins.str, /) -> bool: ...
+    def __getitem__(self, name: builtins.str, /) -> PrefixListView: ...
+    def get(
+        self, name: builtins.str, default: object = None
+    ) -> PrefixListView | object: ...
+    def keys(self) -> list[str]: ...
+    def values(self) -> list[PrefixListView]: ...
+    def items(self) -> list[tuple[str, PrefixListView]]: ...
+    def __iter__(self) -> object: ...
+    def to_dict(self) -> dict[str, object]: ...
+    def __eq__(self, other: object, /) -> bool: ...
+
+@typing.final
+class QosPolicyMapView:
+    r"""
+    Frozen O(1) view over a single `QosPolicyMap`.
+    """
+    @property
+    def name(self) -> str: ...
+    @property
+    def class_names(self) -> list[str]: ...
+    def __len__(self) -> int: ...
+    def to_dict(self) -> dict[str, object]: ...
+    def __eq__(self, other: object, /) -> bool: ...
+
+@typing.final
+class QosPolicyMapsView:
+    r"""
+    Frozen O(1) mapping view over `ServiceConfig.qos_policy_maps`.
+    """
+    def __len__(self) -> int: ...
+    def __contains__(self, name: builtins.str, /) -> bool: ...
+    def __getitem__(self, name: builtins.str, /) -> QosPolicyMapView: ...
+    def get(
+        self, name: builtins.str, default: object = None
+    ) -> QosPolicyMapView | object: ...
+    def keys(self) -> list[str]: ...
+    def values(self) -> list[QosPolicyMapView]: ...
+    def items(self) -> list[tuple[str, QosPolicyMapView]]: ...
+    def __iter__(self) -> object: ...
+    def to_dict(self) -> dict[str, object]: ...
+    def __eq__(self, other: object, /) -> bool: ...
+
+@typing.final
+class RoutePoliciesView:
+    r"""
+    Frozen O(1) mapping view over `PolicyCatalog.route_policies`.
+    """
+    def __len__(self) -> int: ...
+    def __contains__(self, name: builtins.str, /) -> bool: ...
+    def __getitem__(self, name: builtins.str, /) -> RoutePolicyView: ...
+    def get(
+        self, name: builtins.str, default: object = None
+    ) -> RoutePolicyView | object: ...
+    def keys(self) -> list[str]: ...
+    def values(self) -> list[RoutePolicyView]: ...
+    def items(self) -> list[tuple[str, RoutePolicyView]]: ...
+    def __iter__(self) -> object: ...
+    def to_dict(self) -> dict[str, object]: ...
+    def __eq__(self, other: object, /) -> bool: ...
+
+@typing.final
+class RoutePolicyView:
+    r"""
+    Frozen O(1) view over a single `RoutePolicy`.
+    """
+    @property
+    def name(self) -> str: ...
+    @property
+    def statement_count(self) -> int: ...
+    def __len__(self) -> int: ...
+    def to_dict(self) -> dict[str, object]: ...
+    def __eq__(self, other: object, /) -> bool: ...
+
+@typing.final
+class RoutingView:
+    r"""
+    Frozen O(1) view over `NeutralConfig.routing`.
+    """
+    @property
+    def bgp_processes(self) -> list[BgpProcessView]: ...
+    @property
+    def ospf_processes(self) -> list[OspfProcessView]: ...
+    @property
+    def static_route_count(self) -> int: ...
+    @property
+    def has_multicast(self) -> bool: ...
+    def to_dict(self) -> dict[str, object]:
+        r"""
+        Materializes the entire routing domain as a plain Python `dict`.
+        """
+    def __getitem__(self, key: builtins.str, /) -> object: ...
+    def __eq__(self, other: object, /) -> bool: ...
+
+@typing.final
+class SecurityView:
+    r"""
+    Frozen O(1) view over `NeutralConfig.security` (`SecurityConfig`).
+    """
+    @property
+    def ipv4_acl_names(self) -> list[str]: ...
+    @property
+    def ipv6_acl_names(self) -> list[str]: ...
+    @property
+    def security_zone_names(self) -> list[str]: ...
+    @property
+    def nat_rule_count(self) -> int: ...
+    @property
+    def zone_policy_count(self) -> int: ...
+    @property
+    def ipv4_acls(self) -> AclsView: ...
+    @property
+    def ipv6_acls(self) -> AclsView: ...
+    def to_dict(self) -> dict[str, object]: ...
+    def __getitem__(self, key: builtins.str, /) -> object: ...
+    def get(self, key: builtins.str, default: object = None) -> object: ...
+    def __contains__(self, key: builtins.str, /) -> bool: ...
+    def __eq__(self, other: object, /) -> bool: ...
+
+@typing.final
+class SemanticDiff:
+    r"""
+    Structured, vendor-independent semantic diff between two `NeutralConfig` objects.
+    """
+    @property
+    def is_empty(self) -> bool:
+        r"""
+        Whether there are zero semantic differences.
+        """
+    @property
+    def entries(self) -> list[SemanticDiffEntry]:
+        r"""
+        Deterministically sorted list of `SemanticDiffEntry` records.
+        """
+    def by_domain(self, domain: builtins.str) -> list[SemanticDiffEntry]:
+        r"""
+        Filters diff entries to a single top-level domain (e.g. `"interfaces"`).
+        """
+    def to_list(self) -> list[dict[str, object]]:
+        r"""
+        Returns all entries serialized as a plain Python `list[dict[str, object]]`.
+        """
+    def __len__(self) -> int: ...
+    def __bool__(self) -> bool: ...
+
+@typing.final
+class SemanticDiffEntry:
+    r"""
+    A single structured semantic delta between two `NeutralConfig` objects.
+    """
+    @property
+    def domain(self) -> str:
+        r"""
+        Top-level domain name (`"system"`, `"interfaces"`, `"routing"`, etc.).
+        """
+    @property
+    def path(self) -> str:
+        r"""
+        Dotted canonical path within the configuration.
+        """
+    @property
+    def change_kind(self) -> str:
+        r"""
+        Change classification (`"added"`, `"removed"`, or `"modified"`).
+        """
+    @property
+    def before(self) -> object:
+        r"""
+        Baseline value (`None` for `"added"` entries).
+        """
+    @property
+    def after(self) -> object:
+        r"""
+        Target value (`None` for `"removed"` entries).
+        """
+    def to_dict(self) -> dict[str, object]:
+        r"""
+        Returns this diff entry as a plain Python `dict`.
+        """
+
+@typing.final
+class ServicesView:
+    r"""
+    Frozen O(1) view over `NeutralConfig.services` (`ServiceConfig`).
+    """
+    @property
+    def lb_pool_names(self) -> list[str]: ...
+    @property
+    def virtual_server_names(self) -> list[str]: ...
+    @property
+    def qos_class_map_names(self) -> list[str]: ...
+    @property
+    def qos_policy_map_names(self) -> list[str]: ...
+    @property
+    def qos_policy_maps(self) -> QosPolicyMapsView: ...
+    @property
+    def nac_global_enabled(self) -> bool: ...
+    @property
+    def nac_user_role_names(self) -> list[str]: ...
+    def to_dict(self) -> dict[str, object]: ...
+    def __getitem__(self, key: builtins.str, /) -> object: ...
+    def get(self, key: builtins.str, default: object = None) -> object: ...
+    def __contains__(self, key: builtins.str, /) -> bool: ...
+    def __eq__(self, other: object, /) -> bool: ...
+
+@typing.final
+class SwitchingView:
+    r"""
+    Frozen O(1) view over `NeutralConfig.switching` (`SwitchingConfig`).
+    """
+    @property
+    def vlan_ids(self) -> list[int]: ...
+    @property
+    def has_stp(self) -> bool: ...
+    @property
+    def has_mlag(self) -> bool: ...
+    @property
+    def transparent_bridge_count(self) -> int: ...
+    @property
+    def vlans(self) -> VlansView: ...
+    def to_dict(self) -> dict[str, object]: ...
+    def __getitem__(self, key: builtins.str, /) -> object: ...
+    def get(self, key: builtins.str, default: object = None) -> object: ...
+    def __contains__(self, key: builtins.str, /) -> bool: ...
+    def __eq__(self, other: object, /) -> bool: ...
+
+@typing.final
+class SystemView:
+    r"""
+    Frozen O(1) view over `NeutralConfig.system`.
+    """
+    @property
+    def hostname(self) -> str | None: ...
+    @property
+    def device_role(self) -> str | None: ...
+    @property
+    def ip_forwarding(self) -> bool | None: ...
+    def to_dict(self) -> dict[str, object]:
+        r"""
+        Materializes this system identity domain as a plain Python `dict`.
+        """
+    def __getitem__(self, key: builtins.str, /) -> object: ...
+    def get(self, key: builtins.str, default: object = None) -> object: ...
+    def __contains__(self, key: builtins.str, /) -> bool: ...
+    def __eq__(self, other: object, /) -> bool: ...
+
+@typing.final
+class Trace:
+    r"""
+    Single-path packet trace returned by `NetworkSnapshot.traceroute()`.
+    """
+    @property
+    def disposition(self) -> str:
+        r"""
+        Final packet disposition (`"accepted"`, `"denied_in"`, `"no_route"`, etc.).
+        """
+    @property
+    def hops(self) -> list[str]:
+        r"""
+        Ordered hop labels formatted as `"<node>(<vrf>)"`.
+        """
+    @property
+    def hop_count(self) -> int:
+        r"""
+        Number of hops traversed along this trace branch.
+        """
+    @property
+    def is_accepted(self) -> bool:
+        r"""
+        Whether the final disposition is `"accepted"`.
+        """
+    @property
+    def is_successful(self) -> bool:
+        r"""
+        Whether the final disposition represents successful delivery.
+        """
+    def to_json(self) -> str:
+        r"""
+        Serializes this trace (including detailed hop steps) to JSON.
+        """
+
+@typing.final
+class VlanView:
+    r"""
+    Frozen O(1) view over a single `NeutralVlan`.
+    """
+    @property
+    def id(self) -> int: ...
+    @property
+    def name(self) -> str | None: ...
+    @property
+    def active(self) -> bool | None: ...
+    @property
+    def is_active(self) -> bool: ...
+    def to_dict(self) -> dict[str, object]: ...
+    def __eq__(self, other: object, /) -> bool: ...
+
+@typing.final
+class VlansView:
+    r"""
+    Frozen O(1) mapping view over `SwitchingConfig.vlans`.
+    """
+    def __len__(self) -> int: ...
+    def __contains__(self, key: int | str, /) -> bool: ...
+    def __getitem__(self, key: int | str, /) -> VlanView: ...
+    def get(self, key: int | str, default: object = None) -> VlanView | object: ...
+    def keys(self) -> list[int]: ...
+    def values(self) -> list[VlanView]: ...
+    def items(self) -> list[tuple[int, VlanView]]: ...
+    def __iter__(self) -> object: ...
+    def to_dict(self) -> dict[str, object]: ...
+    def __eq__(self, other: object, /) -> bool: ...
+
+@typing.final
+class VrfView:
+    r"""
+    Frozen O(1) view over a single `NeutralVrf` entry.
+    """
+    @property
+    def name(self) -> str: ...
+    @property
+    def description(self) -> str | None: ...
+    @property
+    def route_distinguisher(self) -> str | None: ...
+    @property
+    def import_route_targets(self) -> list[str]: ...
+    @property
+    def export_route_targets(self) -> list[str]: ...
+    @property
+    def max_ecmp_paths(self) -> int | None: ...
+    @property
+    def ipv4_routing(self) -> bool | None: ...
+    @property
+    def ipv6_routing(self) -> bool | None: ...
+    def to_dict(self) -> dict[str, object]:
+        r"""
+        Materializes this VRF as a plain Python `dict`.
+        """
+    def __getitem__(self, key: builtins.str, /) -> object: ...
+    def __eq__(self, other: object, /) -> bool: ...
+
+@typing.final
+class VrfsView:
+    r"""
+    Frozen O(1) mapping view over `NeutralConfig.vrfs`.
+    """
+    def __len__(self) -> int: ...
+    def __contains__(self, key: builtins.str, /) -> bool: ...
+    def __getitem__(self, key: builtins.str, /) -> VrfView: ...
+    def get(self, key: builtins.str, default: object = None) -> VrfView | object: ...
+    def keys(self) -> list[str]: ...
+    def values(self) -> list[VrfView]: ...
+    def items(self) -> list[tuple[str, VrfView]]: ...
+    def __iter__(self) -> collections.abc.Iterator[str]: ...
+    def to_dict(self) -> dict[str, object]:
+        r"""
+        Materializes all VRFs as a plain Python `dict[str, dict[str, object]]`.
+        """
+    def __eq__(self, other: object, /) -> bool: ...
 
 class WorkflowRemediation:
     r"""
@@ -880,6 +3400,34 @@ class WorkflowRemediation:
         r"""
         Rollback configuration as text, filtered by included and excluded tags.
         """
+    def differential_reachability(
+        self,
+        device_name: str = "device",
+        *,
+        context_snapshot: NetworkSnapshot | None = None,
+        src_ips: list[str] | None = None,
+        dst_ips: list[str] | None = None,
+        ip_protocols: list[int] | None = None,
+        src_ports: list[int] | None = None,
+        dst_ports: list[int] | None = None,
+        ip_version: int | None = None,
+        max_hops: int | None = None,
+        max_bdd_nodes: int | None = None,
+    ) -> AnswerTable:
+        r"""
+        Computes symbolic differential reachability between `running_config` and
+        `running_config.future(remediation_config)` to preview the blast radius of
+        applying this workflow's remediation.
+
+        When `context_snapshot` is provided, its peer devices, hosts, and Layer 1
+        links are cloned into both reference and candidate snapshots with
+        `device_name` replaced by the before/after configurations.
+        """
+
+class CredentialDeployError(HierConfigError):
+    r"""
+    Configuration contains credential placeholder tokens and cannot be deployed.
+    """
 
 class DuplicateChildError(HierConfigError):
     r"""
@@ -1307,6 +3855,18 @@ class HConfigChild(HConfigBase):
         r"""
         Return self<value.
         """
+    def __le__(self, other: HConfigChild, /) -> bool:
+        r"""
+        Return self<=value.
+        """
+    def __gt__(self, other: HConfigChild, /) -> bool:
+        r"""
+        Return self>value.
+        """
+    def __ge__(self, other: HConfigChild, /) -> bool:
+        r"""
+        Return self>=value.
+        """
     def __eq__(self, other: object, /) -> bool:
         r"""
         Return self==value.
@@ -1322,6 +3882,31 @@ class InvalidConfigError(HierConfigError):
     The supplied configuration is malformed.
     """
 
+class UnmodeledResidualError(HierConfigError):
+    r"""
+    Cross-vendor rendering failed because unmodeled vendor-specific residual commands remain.
+    """
+
+def assert_all_flows_accepted(table: AnswerTable) -> AssertionResult:
+    r"""
+    Asserts that `table` is non-empty and every flow row has disposition `"accepted"`.
+    """
+
+def assert_no_flows_accepted(table: AnswerTable) -> AssertionResult:
+    r"""
+    Asserts that zero rows in `table` have disposition `"accepted"`.
+    """
+
+def assert_no_shadowed_filter_lines(table: AnswerTable) -> AssertionResult:
+    r"""
+    Asserts that a `filter_line_reachability` table reports zero shadowed ACL lines.
+    """
+
+def assert_zero_undefined_references(table: AnswerTable) -> AssertionResult:
+    r"""
+    Asserts that an `undefined_references` table reports zero undefined structure references.
+    """
+
 def config_preprocessor(platform_str: str, config_text: str) -> str:
     r"""
     Applies platform-specific configuration preprocessor (e.g. converting to set commands for JunOS/VyOS/SRL).
@@ -1330,6 +3915,48 @@ def config_preprocessor(platform_str: str, config_text: str) -> str:
 def convert_to_set_commands(config_raw: str) -> str:
     r"""
     Converts a hierarchical configuration into flat set commands.
+    """
+
+def credentials_decrypt_json(
+    text: str, key: str | bytes, key_id: int | str | None = None
+) -> str:
+    r"""
+    Decrypts `$HC_ENC$` tokens back to plaintext using the provided local key
+    and returns a JSON-encoded decryption result.
+    """
+
+def credentials_encrypt_json(
+    text: str, platform: str, key: str | bytes, key_id: int | str | None = None
+) -> str:
+    r"""
+    Encrypts detected secrets using reversible `$HC_ENC$` ChaCha20-HMAC AEAD
+    tokens and returns a JSON-encoded encryption result.
+    """
+
+def credentials_redact_hmac_json(
+    text: str, platform: str, key: str | bytes, key_id: int | str | None = None
+) -> str:
+    r"""
+    Redacts detected secrets using equality-preserving keyed `$HC_HMAC$` tokens
+    and returns a JSON-encoded redaction result.
+    """
+
+def credentials_redact_plain_json(text: str, platform: str) -> str:
+    r"""
+    Redacts detected secrets using static `<REDACTED>` placeholders (no key required)
+    and returns a JSON-encoded redaction result.
+    """
+
+def credentials_scan_json(text: str, platform: str) -> str:
+    r"""
+    Scans configuration text for unredacted raw secrets and placeholder tokens,
+    returning a JSON-encoded scan report with safe masked previews.
+    """
+
+def credentials_validate_deployable(text: str) -> None:
+    r"""
+    Fails closed with `CredentialDeployError` if any credential placeholder
+    (`$HC_HMAC$`, `$HC_ENC$`, `$HC_REF$`, `<REDACTED>`, `$HC_REDACTED$`) remains.
     """
 
 def driver_swap_negation(platform_str: str, text: str) -> str:

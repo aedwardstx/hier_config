@@ -1,0 +1,31 @@
+[package]
+name = "hier_config_auditors"
+description = "Cryptographic posture, resiliency, security, service reachability, site symmetry, and residual bundle auditors for hier_config"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+hier_config_control_plane.workspace = true
+hier_config_route_arena.workspace = true
+hier_config_symbolic.workspace = true
+hier_config_codecs.workspace = true
+hier_config_core.workspace = true
+hier_config_credentials.workspace = true
+hier_config_dataplane.workspace = true
+hier_config_ir.workspace = true
+hier_config_questions_core.workspace = true
+hier_config_topology.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+hier_config_questions_core = { workspace = true, features = ["test-helpers"] }
+
+[lib]
+doctest = false

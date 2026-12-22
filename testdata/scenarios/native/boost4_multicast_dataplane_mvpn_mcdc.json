@@ -1,0 +1,152 @@
+{
+  "schema_version": 1,
+  "name": "boost4_multicast_dataplane_mvpn_mcdc",
+  "description": "Boost 4 declarative MC/DC scenario exercising multicast dataplane: PIM-SM Register stitching (FHR != RP), BiDir PIM RPA walk, inter-domain MSDP SA propagation & filtering, and NG-MVPN hop-by-hop mLDP MPLS core replication.",
+  "provenance": {
+    "source": "native",
+    "license": "Apache-2.0"
+  },
+  "require_identical_neutral_emit": false,
+  "devices": [
+    {
+      "name": "fhr-r1",
+      "platform": "CISCO_IOS",
+      "active_multicast_sources": [
+        {
+          "source": "192.168.100.10",
+          "group": "239.100.1.1",
+          "ingress_iface": "GigabitEthernet0/0",
+          "rate_kbps": 1000
+        },
+        {
+          "source": "192.168.100.10",
+          "group": "239.200.1.1",
+          "ingress_iface": "GigabitEthernet0/0",
+          "rate_kbps": 500
+        }
+      ],
+      "config": "hostname fhr-r1\nip multicast-routing\nip access-list standard BIDIR_ACL\n permit 239.200.0.0 0.0.255.255\nip pim bidir-enable\nip pim rp-address 10.255.1.2\nip pim rp-address 10.255.1.2 BIDIR_ACL bidir override\nip pim spt-threshold 0\ninterface Loopback0\n ip address 10.255.1.1 255.255.255.255\n ip pim sparse-mode\ninterface GigabitEthernet0/0\n ip address 192.168.100.1 255.255.255.0\n ip pim sparse-mode\n ip pim dr-priority 200\n no shutdown\ninterface GigabitEthernet0/1\n ip address 10.1.12.1 255.255.255.252\n ip pim sparse-mode\n ip pim dr-priority 150\n no shutdown\nip route 10.255.1.2 255.255.255.255 10.1.12.2\nip route 10.255.1.3 255.255.255.255 10.1.12.2\nip route 192.168.200.0 255.255.255.0 10.1.12.2\n"
+    },
+    {
+      "name": "rp-r2",
+      "platform": "CISCO_IOS",
+      "config": "hostname rp-r2\nip multicast-routing\nip access-list standard BIDIR_ACL\n permit 239.200.0.0 0.0.255.255\nip access-list standard MSDP_ALLOW\n permit 239.100.0.0 0.0.255.255\nip pim bidir-enable\nip pim rp-address 10.255.1.2\nip pim rp-address 10.255.1.2 BIDIR_ACL bidir override\nip pim bsr-candidate Loopback0 30 200\nip pim rp-candidate Loopback0 priority 10\nip msdp originator-id Loopback0\nip msdp peer 10.255.1.3 connect-source Loopback0\nip msdp sa-filter out 10.255.1.3 list MSDP_ALLOW\ninterface Loopback0\n ip address 10.255.1.2 255.255.255.255\n ip pim sparse-mode\ninterface GigabitEthernet0/0\n ip address 10.1.12.2 255.255.255.252\n ip pim sparse-mode\n ip pim dr-priority 100\n no shutdown\ninterface GigabitEthernet0/1\n ip address 10.1.23.1 255.255.255.252\n ip pim sparse-mode\n ip pim dr-priority 150\n no shutdown\nip route 10.255.1.1 255.255.255.255 10.1.12.1\nip route 192.168.100.0 255.255.255.0 10.1.12.1\nip route 10.255.1.3 255.255.255.255 10.1.23.2\nip route 192.168.200.0 255.255.255.0 10.1.23.2\n"
+    },
+    {
+      "name": "rp-r3",
+      "platform": "CISCO_IOS",
+      "config": "hostname rp-r3\nip multicast-routing\nip access-list standard BIDIR_ACL\n permit 239.200.0.0 0.0.255.255\nip pim bidir-enable\nip pim rp-address 10.255.1.3\nip pim rp-address 10.255.1.2 BIDIR_ACL bidir override\nip msdp originator-id Loopback0\nip msdp peer 10.255.1.2 connect-source Loopback0\ninterface Loopback0\n ip address 10.255.1.3 255.255.255.255\n ip pim sparse-mode\ninterface GigabitEthernet0/0\n ip address 10.1.23.2 255.255.255.252\n ip pim sparse-mode\n ip pim dr-priority 100\n no shutdown\ninterface GigabitEthernet0/1\n ip address 10.1.34.1 255.255.255.252\n ip pim sparse-mode\n ip pim dr-priority 150\n no shutdown\nip route 10.255.1.1 255.255.255.255 10.1.23.1\nip route 10.255.1.2 255.255.255.255 10.1.23.1\nip route 192.168.100.0 255.255.255.0 10.1.23.1\nip route 192.168.200.0 255.255.255.0 10.1.34.2\n"
+    },
+    {
+      "name": "lhr-r4",
+      "platform": "CISCO_IOS",
+      "config": "hostname lhr-r4\nip multicast-routing\nip access-list standard BIDIR_ACL\n permit 239.200.0.0 0.0.255.255\nip pim bidir-enable\nip pim rp-address 10.255.1.3\nip pim rp-address 10.255.1.2 BIDIR_ACL bidir override\ninterface Loopback0\n ip address 10.255.1.4 255.255.255.255\n ip pim sparse-mode\ninterface GigabitEthernet0/1\n ip address 10.1.34.2 255.255.255.252\n ip pim sparse-mode\n ip pim dr-priority 100\n no shutdown\ninterface GigabitEthernet0/0\n ip address 192.168.200.1 255.255.255.0\n ip pim sparse-mode\n ip igmp version 3\n ip igmp static-group 239.100.1.1\n ip igmp static-group 239.200.1.1\n no shutdown\nip route 10.255.1.1 255.255.255.255 10.1.34.1\nip route 10.255.1.2 255.255.255.255 10.1.34.1\nip route 10.255.1.3 255.255.255.255 10.1.34.1\nip route 192.168.100.0 255.255.255.0 10.1.34.1\n"
+    },
+    {
+      "name": "mvpn-pe1",
+      "platform": "CISCO_XR",
+      "active_multicast_sources": [
+        {
+          "vrf": "CUST_A",
+          "source": "172.20.10.10",
+          "group": "239.55.1.1",
+          "ingress_iface": "GigabitEthernet0/0/0/1",
+          "rate_kbps": 2000
+        }
+      ],
+      "config": "hostname mvpn-pe1\nvrf CUST_A\n address-family ipv4 unicast\n  import route-target\n   65001:100\n  export route-target\n   65001:100\ninterface Loopback0\n ipv4 address 10.210.0.1 255.255.255.255\ninterface GigabitEthernet0/0/0/0\n ipv4 address 10.210.12.1 255.255.255.252\n no shutdown\ninterface GigabitEthernet0/0/0/1\n vrf CUST_A\n ipv4 address 172.20.10.1 255.255.255.0\n no shutdown\nrouter ospf 1\n area 0\n  interface Loopback0\n  interface GigabitEthernet0/0/0/0\nmulticast-routing\n address-family ipv4\n  interface all enable\n vrf CUST_A\n  address-family ipv4\n   mdt default mpls mldp\n   mdt overlay use-bgp\nmpls ldp\n mldp\n  mofrr\n interface GigabitEthernet0/0/0/0\nbier\n sub-domain 0\n  bfr-id 1\n  bfr-prefix 10.210.0.1/32\n  bit-string-length 256\n  encapsulation mpls 16000 16015\nrouter bgp 65001\n bgp router-id 10.210.0.1\n address-family vpnv4 unicast\n neighbor 10.210.0.3\n  remote-as 65001\n  update-source Loopback0\n  address-family vpnv4 unicast\n vrf CUST_A\n  rd 65001:100\n  address-family ipv4 unicast\n   redistribute connected\n"
+    },
+    {
+      "name": "mvpn-p1",
+      "platform": "CISCO_XR",
+      "config": "hostname mvpn-p1\ninterface Loopback0\n ipv4 address 10.210.0.2 255.255.255.255\ninterface GigabitEthernet0/0/0/0\n ipv4 address 10.210.12.2 255.255.255.252\n no shutdown\ninterface GigabitEthernet0/0/0/1\n ipv4 address 10.210.23.1 255.255.255.252\n no shutdown\nrouter ospf 1\n area 0\n  interface Loopback0\n  interface GigabitEthernet0/0/0/0\n  interface GigabitEthernet0/0/0/1\nmpls ldp\n mldp\n  mofrr\n interface GigabitEthernet0/0/0/0\n interface GigabitEthernet0/0/0/1\nbier\n sub-domain 0\n  bfr-id 2\n  bfr-prefix 10.210.0.2/32\n  bit-string-length 256\n  encapsulation mpls 16016 16031\n"
+    },
+    {
+      "name": "mvpn-pe2",
+      "platform": "CISCO_XR",
+      "config": "hostname mvpn-pe2\nvrf CUST_A\n address-family ipv4 unicast\n  import route-target\n   65001:100\n  export route-target\n   65001:100\ninterface Loopback0\n ipv4 address 10.210.0.3 255.255.255.255\ninterface GigabitEthernet0/0/0/0\n ipv4 address 10.210.23.2 255.255.255.252\n no shutdown\ninterface GigabitEthernet0/0/0/1\n vrf CUST_A\n ipv4 address 172.20.20.1 255.255.255.0\n no shutdown\nrouter ospf 1\n area 0\n  interface Loopback0\n  interface GigabitEthernet0/0/0/0\nmulticast-routing\n address-family ipv4\n  interface all enable\n vrf CUST_A\n  address-family ipv4\n   mdt default mpls mldp\n   mdt overlay use-bgp\nrouter igmp\n vrf CUST_A\n  interface GigabitEthernet0/0/0/1\n   version 3\n   static-group 239.55.1.1\nmpls ldp\n mldp\n  mofrr\n interface GigabitEthernet0/0/0/0\nbier\n sub-domain 0\n  bfr-id 3\n  bfr-prefix 10.210.0.3/32\n  bit-string-length 256\n  encapsulation mpls 16032 16047\nrouter bgp 65001\n bgp router-id 10.210.0.3\n address-family vpnv4 unicast\n neighbor 10.210.0.1\n  remote-as 65001\n  update-source Loopback0\n  address-family vpnv4 unicast\n vrf CUST_A\n  rd 65001:100\n  address-family ipv4 unicast\n   redistribute connected\n"
+    }
+  ],
+  "layer1_edges": [
+    {
+      "node1": "fhr-r1",
+      "iface1": "GigabitEthernet0/1",
+      "node2": "rp-r2",
+      "iface2": "GigabitEthernet0/0"
+    },
+    {
+      "node1": "rp-r2",
+      "iface1": "GigabitEthernet0/1",
+      "node2": "rp-r3",
+      "iface2": "GigabitEthernet0/0"
+    },
+    {
+      "node1": "rp-r3",
+      "iface1": "GigabitEthernet0/1",
+      "node2": "lhr-r4",
+      "iface2": "GigabitEthernet0/1"
+    },
+    {
+      "node1": "mvpn-pe1",
+      "iface1": "GigabitEthernet0/0/0/0",
+      "node2": "mvpn-p1",
+      "iface2": "GigabitEthernet0/0/0/0"
+    },
+    {
+      "node1": "mvpn-p1",
+      "iface1": "GigabitEthernet0/0/0/1",
+      "node2": "mvpn-pe2",
+      "iface2": "GigabitEthernet0/0/0/0"
+    }
+  ],
+  "checks": [
+    {
+      "question": "multicast_tree",
+      "params": {
+        "source_node": "fhr-r1",
+        "source_ip": "192.168.100.10",
+        "group_ip": "239.100.1.1"
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "question": "multicast_tree",
+      "params": {
+        "source_node": "fhr-r1",
+        "source_ip": "192.168.100.10",
+        "group_ip": "239.200.1.1"
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "question": "multicast_tree",
+      "params": {
+        "source_node": "mvpn-pe1",
+        "vrf": "CUST_A",
+        "source_ip": "172.20.10.10",
+        "group_ip": "239.55.1.1"
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "question": "multicast_rp_status",
+      "params": {},
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "question": "mvpn_pmsi_status",
+      "params": {},
+      "expect": {
+        "min_rows": 1
+      }
+    }
+  ]
+}

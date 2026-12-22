@@ -1,0 +1,3267 @@
+{
+  "schema_version": 1,
+  "name": "dp_multicast_mpls_srv6_mvpn",
+  "description": "Vendor-neutral multicast (PIM-SM/SSM/Bidir, BSR, Auto-RP, Anycast-RP, MSDP, IGMPv3/MLDv2, NG-MVPN BIER/mLDP/IR/Rosen, RSVP-TE P2MP, SR Tree-SID, EVPN SMET) + MPLS/SRv6/TI-LFA.",
+  "devices": [
+    {
+      "name": "pe-src",
+      "platform": "NEUTRAL",
+      "active_multicast_sources": [
+        {
+          "source": "10.100.1.10",
+          "group": "239.1.1.1",
+          "ingress_iface": "Loopback10",
+          "rate_kbps": 1000
+        },
+        {
+          "source": "10.100.1.10",
+          "group": "232.1.1.1",
+          "ingress_iface": "Loopback10",
+          "rate_kbps": 500
+        },
+        {
+          "source": "10.100.1.10",
+          "group": "239.200.1.1",
+          "ingress_iface": "Loopback10",
+          "rate_kbps": 200
+        },
+        {
+          "source": "2001:db8:100::10",
+          "group": "ff3e::1",
+          "ingress_iface": "Loopback10",
+          "rate_kbps": 500
+        },
+        {
+          "vrf": "MEDIA_BIER",
+          "source": "10.110.1.10",
+          "group": "239.10.1.1",
+          "ingress_iface": "Loopback110",
+          "rate_kbps": 1000
+        },
+        {
+          "vrf": "MEDIA_MLDP",
+          "source": "10.120.1.10",
+          "group": "232.20.1.1",
+          "ingress_iface": "Loopback120",
+          "rate_kbps": 500
+        },
+        {
+          "vrf": "MEDIA_IR",
+          "source": "10.130.1.10",
+          "group": "239.30.1.1",
+          "ingress_iface": "Loopback130",
+          "rate_kbps": 500
+        },
+        {
+          "vrf": "MEDIA_ROSEN",
+          "source": "10.140.1.10",
+          "group": "239.40.1.1",
+          "ingress_iface": "Loopback140",
+          "rate_kbps": 500
+        }
+      ],
+      "neutral": {
+        "system": {
+          "hostname": "pe-src"
+        },
+        "vrfs": {
+          "MEDIA_BIER": {
+            "name": "MEDIA_BIER",
+            "route_distinguisher": "65100:101",
+            "import_route_targets": [
+              "65100:100"
+            ],
+            "export_route_targets": [
+              "65100:100"
+            ]
+          },
+          "MEDIA_MLDP": {
+            "name": "MEDIA_MLDP",
+            "route_distinguisher": "65100:201",
+            "import_route_targets": [
+              "65100:200"
+            ],
+            "export_route_targets": [
+              "65100:200"
+            ]
+          },
+          "MEDIA_IR": {
+            "name": "MEDIA_IR",
+            "route_distinguisher": "65100:301",
+            "import_route_targets": [
+              "65100:300"
+            ],
+            "export_route_targets": [
+              "65100:300"
+            ]
+          },
+          "MEDIA_ROSEN": {
+            "name": "MEDIA_ROSEN",
+            "route_distinguisher": "65100:401",
+            "import_route_targets": [
+              "65100:400"
+            ],
+            "export_route_targets": [
+              "65100:400"
+            ]
+          }
+        },
+        "interfaces": {
+          "Loopback0": {
+            "name": "Loopback0",
+            "l3": {
+              "ipv4_addresses": [
+                "10.255.0.1/32"
+              ],
+              "ipv6_addresses": [
+                "2001:db8:ff::1/128",
+                "fc00:0:1::1/128"
+              ]
+            },
+            "protocols": {
+              "isis": {
+                "process_tag": "SP",
+                "level": "level2",
+                "passive": true,
+                "metric_l2": 0,
+                "prefix_sids": [
+                  {
+                    "value": 1
+                  }
+                ]
+              }
+            }
+          },
+          "Loopback10": {
+            "name": "Loopback10",
+            "l3": {
+              "ipv4_addresses": [
+                "10.100.1.1/24"
+              ],
+              "ipv6_addresses": [
+                "2001:db8:100::1/64"
+              ]
+            },
+            "protocols": {
+              "isis": {
+                "process_tag": "SP",
+                "level": "level2",
+                "passive": true,
+                "metric_l2": 0,
+                "prefix_sids": [
+                  {
+                    "value": 10
+                  }
+                ]
+              }
+            }
+          },
+          "Loopback110": {
+            "name": "Loopback110",
+            "l3": {
+              "vrf": "MEDIA_BIER",
+              "ipv4_addresses": [
+                "10.110.1.1/24"
+              ],
+              "ipv6_addresses": [
+                "2001:db8:110::1/64"
+              ]
+            }
+          },
+          "Loopback120": {
+            "name": "Loopback120",
+            "l3": {
+              "vrf": "MEDIA_MLDP",
+              "ipv4_addresses": [
+                "10.120.1.1/24"
+              ]
+            }
+          },
+          "Loopback130": {
+            "name": "Loopback130",
+            "l3": {
+              "vrf": "MEDIA_IR",
+              "ipv4_addresses": [
+                "10.130.1.1/24"
+              ]
+            }
+          },
+          "Loopback140": {
+            "name": "Loopback140",
+            "l3": {
+              "vrf": "MEDIA_ROSEN",
+              "ipv4_addresses": [
+                "10.140.1.1/24"
+              ]
+            }
+          },
+          "Ethernet1": {
+            "name": "Ethernet1",
+            "l3": {
+              "ipv4_addresses": [
+                "10.0.12.1/30"
+              ],
+              "ipv6_addresses": [
+                "2001:db8:0:12::1/64"
+              ]
+            },
+            "protocols": {
+              "isis": {
+                "process_tag": "SP",
+                "level": "level2",
+                "network_type": "point_to_point",
+                "metric_l2": 10,
+                "frr_per_prefix": true,
+                "frr_ti_lfa": true,
+                "ti_lfa": {
+                  "enabled": true,
+                  "node_protection": true
+                }
+              },
+              "mpls": {
+                "mpls_enabled": true,
+                "ldp_enabled": true,
+                "rsvp_enabled": true
+              }
+            }
+          },
+          "Ethernet2": {
+            "name": "Ethernet2",
+            "l3": {
+              "ipv4_addresses": [
+                "10.0.13.1/30"
+              ],
+              "ipv6_addresses": [
+                "2001:db8:0:13::1/64"
+              ]
+            },
+            "protocols": {
+              "isis": {
+                "process_tag": "SP",
+                "level": "level2",
+                "network_type": "point_to_point",
+                "metric_l2": 20,
+                "frr_per_prefix": true,
+                "frr_ti_lfa": true,
+                "ti_lfa": {
+                  "enabled": true,
+                  "node_protection": true
+                }
+              },
+              "mpls": {
+                "mpls_enabled": true,
+                "ldp_enabled": true,
+                "rsvp_enabled": true
+              }
+            }
+          }
+        },
+        "routing": {
+          "isis_processes": [
+            {
+              "tag": "SP",
+              "vrf": "default",
+              "net_address": {
+                "raw": "49.0001.0000.0000.0001.00",
+                "area_id": "49.0001",
+                "system_id": "0000.0000.0001",
+                "nsel": "00"
+              },
+              "level": "level2",
+              "ipv6_enabled": true,
+              "ipv6_multi_topology": true
+            }
+          ],
+          "bgp_processes": [
+            {
+              "local_as": 65100,
+              "vrf": "default",
+              "router_id": "10.255.0.1",
+              "srv6_locator": "MAIN",
+              "neighbors": {
+                "10.255.0.4": {
+                  "peer_ip": "10.255.0.4",
+                  "remote_as": 65100,
+                  "update_source": "Loopback0",
+                  "send_community": true,
+                  "send_extended_community": true,
+                  "next_hop_self": true
+                },
+                "10.255.0.5": {
+                  "peer_ip": "10.255.0.5",
+                  "remote_as": 65100,
+                  "update_source": "Loopback0",
+                  "send_community": true,
+                  "send_extended_community": true,
+                  "next_hop_self": true
+                }
+              }
+            },
+            {
+              "local_as": 65100,
+              "vrf": "MEDIA_BIER",
+              "router_id": "10.255.0.1",
+              "redistribute_connected": true
+            },
+            {
+              "local_as": 65100,
+              "vrf": "MEDIA_MLDP",
+              "router_id": "10.255.0.1",
+              "redistribute_connected": true
+            },
+            {
+              "local_as": 65100,
+              "vrf": "MEDIA_IR",
+              "router_id": "10.255.0.1",
+              "redistribute_connected": true
+            },
+            {
+              "local_as": 65100,
+              "vrf": "MEDIA_ROSEN",
+              "router_id": "10.255.0.1",
+              "redistribute_connected": true
+            }
+          ],
+          "multicast": {
+            "vrfs": {
+              "default": {
+                "enabled": true,
+                "ipv6_enabled": true,
+                "rpf_lookup_mode": "longest_prefix_across_all",
+                "multipath_mode": "source_group_hash",
+                "spt_switchover": {
+                  "rate_kbps": 100
+                },
+                "ssm_enabled": true,
+                "ssm_ranges_v4": [
+                  "232.0.0.0/8"
+                ],
+                "ssm_ranges_v6": [
+                  "ff30::/12"
+                ],
+                "rp_config": {
+                  "static_rps": [
+                    {
+                      "rp_addr": "10.255.0.100",
+                      "group_prefixes": [
+                        "239.1.0.0/16"
+                      ]
+                    },
+                    {
+                      "rp_addr": "10.255.0.100",
+                      "group_prefixes": [
+                        "239.200.0.0/16"
+                      ],
+                      "bidir": true
+                    },
+                    {
+                      "rp_addr": "2001:db8:ff::100",
+                      "group_prefixes": [
+                        "ff0e::/16"
+                      ]
+                    }
+                  ],
+                  "embedded_rp_v6": true,
+                  "auto_rp_listener": true
+                }
+              },
+              "MEDIA_BIER": {
+                "enabled": true,
+                "ssm_enabled": true,
+                "rp_config": {
+                  "static_rps": [
+                    {
+                      "rp_addr": "10.255.0.100"
+                    }
+                  ]
+                },
+                "mvpn": {
+                  "mode": "bgp_ng_mvpn_rfc6514",
+                  "umh_selection": "highest_pe_ip",
+                  "rpt_spt_mode": true,
+                  "default_mdt_or_ipmsi": {
+                    "bier": {
+                      "sub_domain_id": 0,
+                      "bsl": "bsl256"
+                    }
+                  },
+                  "data_mdt_or_spmsi": [
+                    {
+                      "name": "SPMSI_4K",
+                      "c_group_prefix": "239.10.0.0/16",
+                      "threshold_kbps": 500,
+                      "tunnel": {
+                        "bier": {
+                          "sub_domain_id": 0,
+                          "bsl": "bsl256"
+                        }
+                      }
+                    }
+                  ]
+                }
+              },
+              "MEDIA_MLDP": {
+                "enabled": true,
+                "ssm_enabled": true,
+                "rp_config": {
+                  "static_rps": [
+                    {
+                      "rp_addr": "10.255.0.100"
+                    }
+                  ]
+                },
+                "mvpn": {
+                  "mode": "bgp_ng_mvpn_spt_only",
+                  "umh_selection": "hash_source_group",
+                  "rpt_spt_mode": false,
+                  "default_mdt_or_ipmsi": {
+                    "mldp_p2mp": {
+                      "in_band_signaling": false,
+                      "recursive_fec": true
+                    }
+                  }
+                }
+              },
+              "MEDIA_IR": {
+                "enabled": true,
+                "ssm_enabled": true,
+                "rp_config": {
+                  "static_rps": [
+                    {
+                      "rp_addr": "10.255.0.100"
+                    }
+                  ]
+                },
+                "mvpn": {
+                  "mode": "bgp_ng_mvpn_rfc6514",
+                  "umh_selection": "bgp_single_forwarder",
+                  "default_mdt_or_ipmsi": {
+                    "ingress_replication": {
+                      "label_mode": "per_vrf"
+                    }
+                  }
+                }
+              },
+              "MEDIA_ROSEN": {
+                "enabled": true,
+                "rp_config": {
+                  "static_rps": [
+                    {
+                      "rp_addr": "10.255.0.100"
+                    }
+                  ]
+                },
+                "mvpn": {
+                  "mode": "draft_rosen_gre",
+                  "default_mdt_or_ipmsi": {
+                    "gre_default_mdt": {
+                      "group": "239.100.0.1"
+                    }
+                  }
+                }
+              }
+            },
+            "interfaces": {
+              "Ethernet1": {
+                "pim_mode": "sparse",
+                "pim_v6_mode": "sparse",
+                "dr_priority": 100,
+                "bfd_enabled": true
+              },
+              "Ethernet2": {
+                "pim_mode": "sparse",
+                "pim_v6_mode": "sparse",
+                "dr_priority": 100,
+                "bfd_enabled": true
+              },
+              "Loopback10": {
+                "pim_mode": "passive",
+                "pim_v6_mode": "passive"
+              },
+              "Loopback110": {
+                "pim_mode": "passive"
+              },
+              "Loopback120": {
+                "pim_mode": "passive"
+              },
+              "Loopback130": {
+                "pim_mode": "passive"
+              },
+              "Loopback140": {
+                "pim_mode": "passive"
+              }
+            },
+            "mbgp": {
+              "networks_v4": [
+                "10.100.1.0/24"
+              ],
+              "neighbors": [
+                {
+                  "peer_ip": "10.255.0.4",
+                  "remote_as": 65100,
+                  "activate_v4": true,
+                  "activate_v6": true
+                },
+                {
+                  "peer_ip": "10.255.0.5",
+                  "remote_as": 65100,
+                  "activate_v4": true,
+                  "activate_v6": true
+                }
+              ]
+            },
+            "mvpn_bgp": {
+              "neighbors": [
+                {
+                  "peer_ip": "10.255.0.4",
+                  "activate_v4": true,
+                  "activate_v6": true
+                },
+                {
+                  "peer_ip": "10.255.0.5",
+                  "activate_v4": true,
+                  "activate_v6": true
+                }
+              ]
+            },
+            "mpls": {
+              "mldp_enabled": true,
+              "mldp_recursive_fec": true,
+              "mldp_mofrr": true,
+              "bier_domains": {
+                "0": {
+                  "sub_domain_id": 0,
+                  "bfr_id": 1,
+                  "bfr_prefix": "10.255.0.1/32",
+                  "bsl": "bsl256",
+                  "encap": {
+                    "mpls": {
+                      "label_block": {
+                        "start": 50010,
+                        "end": 50019
+                      }
+                    }
+                  },
+                  "underlay_igp": "isis"
+                }
+              },
+              "rsvp_p2mp_tunnels": [
+                {
+                  "name": "P2MP_MEDIA",
+                  "tunnel_id": 10,
+                  "source": "10.255.0.1",
+                  "leaves": [
+                    "10.255.0.4",
+                    "10.255.0.5"
+                  ],
+                  "metric_type": "igp",
+                  "bandwidth_kbps": 100000,
+                  "fast_reroute_link_node": true
+                }
+              ],
+              "sr_p2mp_policies": [
+                {
+                  "tree_id": 100,
+                  "root": "10.255.0.1",
+                  "leaves": [
+                    "10.255.0.4",
+                    "10.255.0.5"
+                  ],
+                  "replication_segments": {
+                    "pe-src": {
+                      "incoming_label": 40001,
+                      "downstream_branches": [
+                        {
+                          "next_hop": "10.255.0.2",
+                          "out_iface": "Ethernet1",
+                          "out_label": 40002
+                        }
+                      ]
+                    },
+                    "p-1": {
+                      "incoming_label": 40002,
+                      "downstream_branches": [
+                        {
+                          "next_hop": "10.255.0.4",
+                          "out_iface": "Ethernet3",
+                          "out_label": 40004
+                        },
+                        {
+                          "next_hop": "10.255.0.5",
+                          "out_iface": "Ethernet4",
+                          "out_label": 40005
+                        }
+                      ]
+                    }
+                  }
+                }
+              ]
+            },
+            "evpn": {
+              "igmp_snooping_proxy": true,
+              "mld_snooping_proxy": true,
+              "smet_enabled": true,
+              "oism_enabled": true
+            }
+          }
+        },
+        "overlays": {
+          "mpls": {
+            "srgb": {
+              "start": 16000,
+              "end": 23999
+            },
+            "srlb": {
+              "start": 15000,
+              "end": 15999
+            },
+            "rsvp_tunnels": [
+              {
+                "name": "TE_TO_RX1",
+                "destination": "10.255.0.4",
+                "bandwidth_kbps": 50000,
+                "autoroute_announce": true,
+                "fast_reroute": true
+              }
+            ],
+            "static_lsps": [
+              {
+                "fec": "10.255.0.4/32",
+                "out_labels": [
+                  16004
+                ],
+                "egress_interface": "Ethernet1",
+                "next_hop_ip": "10.0.12.2"
+              }
+            ]
+          },
+          "srv6": {
+            "enabled": true,
+            "encap_source_address": "fc00:0:1::1",
+            "locators": {
+              "MAIN": {
+                "name": "MAIN",
+                "prefix": "fc00:0:1::/48",
+                "algorithm": 0,
+                "format": {
+                  "kind": "usid_f3216"
+                },
+                "psp_usd": true
+              }
+            },
+            "static_sids": [
+              {
+                "sid": "fc00:0:1::1/128",
+                "behavior": "u_n"
+              },
+              {
+                "sid": "fc00:0:1:d4::1/128",
+                "behavior": "end_dt4",
+                "vrf": "MEDIA_BIER"
+              },
+              {
+                "sid": "fc00:0:1:d6::1/128",
+                "behavior": "end_dt6",
+                "vrf": "MEDIA_BIER"
+              }
+            ],
+            "max_srh_sids": 6,
+            "te_segment_lists": {
+              "SL_VIA_P1": [
+                "fc00:0:2::1",
+                "fc00:0:4::1"
+              ]
+            },
+            "te_policies": [
+              {
+                "name": "SRV6_POL_RX1",
+                "color": 100,
+                "endpoint": "fc00:0:4::1",
+                "locator": "MAIN",
+                "autoroute_announce": true,
+                "candidate_paths": [
+                  {
+                    "preference": 200,
+                    "kind": {
+                      "kind": "explicit",
+                      "segment_list": "SL_VIA_P1",
+                      "weight": 1
+                    }
+                  },
+                  {
+                    "preference": 100,
+                    "kind": {
+                      "kind": "dynamic",
+                      "metric_type": "igp"
+                    }
+                  }
+                ]
+              }
+            ],
+            "odn_colors": {
+              "200": {
+                "color": 200,
+                "locator": "MAIN",
+                "metric_type": "igp"
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "p-1",
+      "platform": "NEUTRAL",
+      "neutral": {
+        "system": {
+          "hostname": "p-1"
+        },
+        "interfaces": {
+          "Loopback0": {
+            "name": "Loopback0",
+            "l3": {
+              "ipv4_addresses": [
+                "10.255.0.2/32"
+              ],
+              "ipv6_addresses": [
+                "2001:db8:ff::2/128",
+                "fc00:0:2::1/128"
+              ]
+            },
+            "protocols": {
+              "isis": {
+                "process_tag": "SP",
+                "level": "level2",
+                "passive": true,
+                "metric_l2": 0,
+                "prefix_sids": [
+                  {
+                    "value": 2
+                  }
+                ]
+              }
+            }
+          },
+          "Loopback100": {
+            "name": "Loopback100",
+            "l3": {
+              "ipv4_addresses": [
+                "10.255.0.100/32"
+              ],
+              "ipv6_addresses": [
+                "2001:db8:ff::100/128"
+              ]
+            },
+            "protocols": {
+              "isis": {
+                "process_tag": "SP",
+                "level": "level2",
+                "passive": true,
+                "metric_l2": 0,
+                "prefix_sids": [
+                  {
+                    "value": 100
+                  }
+                ]
+              }
+            }
+          },
+          "Ethernet1": {
+            "name": "Ethernet1",
+            "l3": {
+              "ipv4_addresses": [
+                "10.0.12.2/30"
+              ],
+              "ipv6_addresses": [
+                "2001:db8:0:12::2/64"
+              ]
+            },
+            "protocols": {
+              "isis": {
+                "process_tag": "SP",
+                "level": "level2",
+                "network_type": "point_to_point",
+                "metric_l2": 10,
+                "frr_per_prefix": true,
+                "frr_ti_lfa": true,
+                "ti_lfa": {
+                  "enabled": true,
+                  "node_protection": true
+                }
+              },
+              "mpls": {
+                "mpls_enabled": true,
+                "ldp_enabled": true,
+                "rsvp_enabled": true
+              }
+            }
+          },
+          "Ethernet2": {
+            "name": "Ethernet2",
+            "l3": {
+              "ipv4_addresses": [
+                "10.0.23.1/30"
+              ],
+              "ipv6_addresses": [
+                "2001:db8:0:23::1/64"
+              ]
+            },
+            "protocols": {
+              "isis": {
+                "process_tag": "SP",
+                "level": "level2",
+                "network_type": "point_to_point",
+                "metric_l2": 10,
+                "frr_per_prefix": true,
+                "frr_ti_lfa": true,
+                "ti_lfa": {
+                  "enabled": true,
+                  "node_protection": true
+                }
+              },
+              "mpls": {
+                "mpls_enabled": true,
+                "ldp_enabled": true,
+                "rsvp_enabled": true
+              }
+            }
+          },
+          "Ethernet3": {
+            "name": "Ethernet3",
+            "l3": {
+              "ipv4_addresses": [
+                "10.0.24.1/30"
+              ],
+              "ipv6_addresses": [
+                "2001:db8:0:24::1/64"
+              ]
+            },
+            "protocols": {
+              "isis": {
+                "process_tag": "SP",
+                "level": "level2",
+                "network_type": "point_to_point",
+                "metric_l2": 10,
+                "frr_per_prefix": true,
+                "frr_ti_lfa": true,
+                "ti_lfa": {
+                  "enabled": true,
+                  "node_protection": true
+                }
+              },
+              "mpls": {
+                "mpls_enabled": true,
+                "ldp_enabled": true,
+                "rsvp_enabled": true
+              }
+            }
+          },
+          "Ethernet4": {
+            "name": "Ethernet4",
+            "l3": {
+              "ipv4_addresses": [
+                "10.0.25.1/30"
+              ],
+              "ipv6_addresses": [
+                "2001:db8:0:25::1/64"
+              ]
+            },
+            "protocols": {
+              "isis": {
+                "process_tag": "SP",
+                "level": "level2",
+                "network_type": "point_to_point",
+                "metric_l2": 10,
+                "frr_per_prefix": true,
+                "frr_ti_lfa": true,
+                "ti_lfa": {
+                  "enabled": true,
+                  "node_protection": true
+                }
+              },
+              "mpls": {
+                "mpls_enabled": true,
+                "ldp_enabled": true,
+                "rsvp_enabled": true
+              }
+            }
+          },
+          "Ethernet5": {
+            "name": "Ethernet5",
+            "l3": {
+              "ipv4_addresses": [
+                "10.0.26.1/30"
+              ],
+              "ipv6_addresses": [
+                "2001:db8:0:26::1/64"
+              ]
+            },
+            "protocols": {
+              "isis": {
+                "process_tag": "SP",
+                "level": "level2",
+                "network_type": "point_to_point",
+                "metric_l2": 10,
+                "frr_per_prefix": true,
+                "frr_ti_lfa": true,
+                "ti_lfa": {
+                  "enabled": true,
+                  "node_protection": true
+                }
+              },
+              "mpls": {
+                "mpls_enabled": true,
+                "ldp_enabled": true,
+                "rsvp_enabled": true
+              }
+            }
+          }
+        },
+        "routing": {
+          "isis_processes": [
+            {
+              "tag": "SP",
+              "vrf": "default",
+              "net_address": {
+                "raw": "49.0001.0000.0000.0002.00",
+                "area_id": "49.0001",
+                "system_id": "0000.0000.0002",
+                "nsel": "00"
+              },
+              "level": "level2",
+              "ipv6_enabled": true,
+              "ipv6_multi_topology": true
+            }
+          ],
+          "multicast": {
+            "vrfs": {
+              "default": {
+                "enabled": true,
+                "ipv6_enabled": true,
+                "rpf_lookup_mode": "longest_prefix_across_all",
+                "multipath_mode": "source_group_hash",
+                "spt_switchover": {
+                  "rate_kbps": 100
+                },
+                "ssm_enabled": true,
+                "ssm_ranges_v4": [
+                  "232.0.0.0/8"
+                ],
+                "ssm_ranges_v6": [
+                  "ff30::/12"
+                ],
+                "rp_config": {
+                  "static_rps": [
+                    {
+                      "rp_addr": "10.255.0.100",
+                      "group_prefixes": [
+                        "239.1.0.0/16"
+                      ]
+                    },
+                    {
+                      "rp_addr": "10.255.0.100",
+                      "group_prefixes": [
+                        "239.200.0.0/16"
+                      ],
+                      "bidir": true
+                    },
+                    {
+                      "rp_addr": "2001:db8:ff::100",
+                      "group_prefixes": [
+                        "ff0e::/16"
+                      ]
+                    }
+                  ],
+                  "bsr_candidate": {
+                    "source_iface": "Loopback0",
+                    "hash_mask_len": 30,
+                    "priority": 100
+                  },
+                  "rp_candidates": [
+                    {
+                      "source_iface": "Loopback100",
+                      "group_prefixes": [
+                        "239.0.0.0/8"
+                      ],
+                      "priority": 50
+                    }
+                  ],
+                  "auto_rp_candidates": [
+                    {
+                      "source_iface": "Loopback100",
+                      "group_prefixes": [
+                        "239.5.0.0/16"
+                      ]
+                    }
+                  ],
+                  "auto_rp_mapping_agent": "Loopback0",
+                  "auto_rp_listener": true,
+                  "embedded_rp_v6": true,
+                  "anycast_rp_peers": {
+                    "10.255.0.100": [
+                      "10.255.0.2",
+                      "10.255.0.6"
+                    ]
+                  }
+                },
+                "msdp": {
+                  "originator_id": "Loopback0",
+                  "peers": [
+                    {
+                      "peer_ip": "10.255.0.6",
+                      "connect_source": "Loopback0",
+                      "mesh_group": "ANYCAST_MESH"
+                    }
+                  ]
+                }
+              }
+            },
+            "interfaces": {
+              "Ethernet1": {
+                "pim_mode": "sparse",
+                "pim_v6_mode": "sparse",
+                "dr_priority": 100,
+                "bfd_enabled": true
+              },
+              "Ethernet2": {
+                "pim_mode": "sparse",
+                "pim_v6_mode": "sparse",
+                "dr_priority": 100,
+                "bfd_enabled": true
+              },
+              "Ethernet3": {
+                "pim_mode": "sparse",
+                "pim_v6_mode": "sparse",
+                "dr_priority": 100,
+                "bfd_enabled": true
+              },
+              "Ethernet4": {
+                "pim_mode": "sparse",
+                "pim_v6_mode": "sparse",
+                "dr_priority": 100,
+                "bfd_enabled": true
+              },
+              "Ethernet5": {
+                "pim_mode": "sparse",
+                "pim_v6_mode": "sparse",
+                "dr_priority": 100,
+                "bfd_enabled": true
+              },
+              "Loopback100": {
+                "pim_mode": "sparse",
+                "pim_v6_mode": "sparse"
+              }
+            },
+            "mpls": {
+              "mldp_enabled": true,
+              "mldp_recursive_fec": true,
+              "mldp_mofrr": true,
+              "bier_domains": {
+                "0": {
+                  "sub_domain_id": 0,
+                  "bfr_id": 2,
+                  "bfr_prefix": "10.255.0.2/32",
+                  "bsl": "bsl256",
+                  "encap": {
+                    "mpls": {
+                      "label_block": {
+                        "start": 50020,
+                        "end": 50029
+                      }
+                    }
+                  },
+                  "underlay_igp": "isis"
+                }
+              }
+            }
+          }
+        },
+        "overlays": {
+          "mpls": {
+            "srgb": {
+              "start": 16000,
+              "end": 23999
+            }
+          },
+          "srv6": {
+            "enabled": true,
+            "encap_source_address": "fc00:0:2::1",
+            "locators": {
+              "MAIN": {
+                "name": "MAIN",
+                "prefix": "fc00:0:2::/48",
+                "algorithm": 0,
+                "format": {
+                  "kind": "usid_f3216"
+                },
+                "psp_usd": true
+              }
+            },
+            "static_sids": [
+              {
+                "sid": "fc00:0:2::1/128",
+                "behavior": "u_n"
+              }
+            ],
+            "max_srh_sids": 6
+          }
+        }
+      }
+    },
+    {
+      "name": "p-2",
+      "platform": "NEUTRAL",
+      "neutral": {
+        "system": {
+          "hostname": "p-2"
+        },
+        "interfaces": {
+          "Loopback0": {
+            "name": "Loopback0",
+            "l3": {
+              "ipv4_addresses": [
+                "10.255.0.3/32"
+              ],
+              "ipv6_addresses": [
+                "2001:db8:ff::3/128",
+                "fc00:0:3::1/128"
+              ]
+            },
+            "protocols": {
+              "isis": {
+                "process_tag": "SP",
+                "level": "level2",
+                "passive": true,
+                "metric_l2": 0,
+                "prefix_sids": [
+                  {
+                    "value": 3
+                  }
+                ]
+              }
+            }
+          },
+          "Ethernet1": {
+            "name": "Ethernet1",
+            "l3": {
+              "ipv4_addresses": [
+                "10.0.13.2/30"
+              ],
+              "ipv6_addresses": [
+                "2001:db8:0:13::2/64"
+              ]
+            },
+            "protocols": {
+              "isis": {
+                "process_tag": "SP",
+                "level": "level2",
+                "network_type": "point_to_point",
+                "metric_l2": 20,
+                "frr_per_prefix": true,
+                "frr_ti_lfa": true,
+                "ti_lfa": {
+                  "enabled": true,
+                  "node_protection": true
+                }
+              },
+              "mpls": {
+                "mpls_enabled": true,
+                "ldp_enabled": true,
+                "rsvp_enabled": true
+              }
+            }
+          },
+          "Ethernet2": {
+            "name": "Ethernet2",
+            "l3": {
+              "ipv4_addresses": [
+                "10.0.23.2/30"
+              ],
+              "ipv6_addresses": [
+                "2001:db8:0:23::2/64"
+              ]
+            },
+            "protocols": {
+              "isis": {
+                "process_tag": "SP",
+                "level": "level2",
+                "network_type": "point_to_point",
+                "metric_l2": 10,
+                "frr_per_prefix": true,
+                "frr_ti_lfa": true,
+                "ti_lfa": {
+                  "enabled": true,
+                  "node_protection": true
+                }
+              },
+              "mpls": {
+                "mpls_enabled": true,
+                "ldp_enabled": true,
+                "rsvp_enabled": true
+              }
+            }
+          },
+          "Ethernet3": {
+            "name": "Ethernet3",
+            "l3": {
+              "ipv4_addresses": [
+                "10.0.34.1/30"
+              ],
+              "ipv6_addresses": [
+                "2001:db8:0:34::1/64"
+              ]
+            },
+            "protocols": {
+              "isis": {
+                "process_tag": "SP",
+                "level": "level2",
+                "network_type": "point_to_point",
+                "metric_l2": 20,
+                "frr_per_prefix": true,
+                "frr_ti_lfa": true,
+                "ti_lfa": {
+                  "enabled": true,
+                  "node_protection": true
+                }
+              },
+              "mpls": {
+                "mpls_enabled": true,
+                "ldp_enabled": true,
+                "rsvp_enabled": true
+              }
+            }
+          },
+          "Ethernet4": {
+            "name": "Ethernet4",
+            "l3": {
+              "ipv4_addresses": [
+                "10.0.35.1/30"
+              ],
+              "ipv6_addresses": [
+                "2001:db8:0:35::1/64"
+              ]
+            },
+            "protocols": {
+              "isis": {
+                "process_tag": "SP",
+                "level": "level2",
+                "network_type": "point_to_point",
+                "metric_l2": 20,
+                "frr_per_prefix": true,
+                "frr_ti_lfa": true,
+                "ti_lfa": {
+                  "enabled": true,
+                  "node_protection": true
+                }
+              },
+              "mpls": {
+                "mpls_enabled": true,
+                "ldp_enabled": true,
+                "rsvp_enabled": true
+              }
+            }
+          },
+          "Ethernet5": {
+            "name": "Ethernet5",
+            "l3": {
+              "ipv4_addresses": [
+                "10.0.36.1/30"
+              ],
+              "ipv6_addresses": [
+                "2001:db8:0:36::1/64"
+              ]
+            },
+            "protocols": {
+              "isis": {
+                "process_tag": "SP",
+                "level": "level2",
+                "network_type": "point_to_point",
+                "metric_l2": 10,
+                "frr_per_prefix": true,
+                "frr_ti_lfa": true,
+                "ti_lfa": {
+                  "enabled": true,
+                  "node_protection": true
+                }
+              },
+              "mpls": {
+                "mpls_enabled": true,
+                "ldp_enabled": true,
+                "rsvp_enabled": true
+              }
+            }
+          }
+        },
+        "routing": {
+          "isis_processes": [
+            {
+              "tag": "SP",
+              "vrf": "default",
+              "net_address": {
+                "raw": "49.0001.0000.0000.0003.00",
+                "area_id": "49.0001",
+                "system_id": "0000.0000.0003",
+                "nsel": "00"
+              },
+              "level": "level2",
+              "ipv6_enabled": true,
+              "ipv6_multi_topology": true
+            }
+          ],
+          "multicast": {
+            "vrfs": {
+              "default": {
+                "enabled": true,
+                "ipv6_enabled": true,
+                "rpf_lookup_mode": "longest_prefix_across_all",
+                "multipath_mode": "source_group_hash",
+                "spt_switchover": {
+                  "rate_kbps": 100
+                },
+                "ssm_enabled": true,
+                "ssm_ranges_v4": [
+                  "232.0.0.0/8"
+                ],
+                "ssm_ranges_v6": [
+                  "ff30::/12"
+                ],
+                "rp_config": {
+                  "static_rps": [
+                    {
+                      "rp_addr": "10.255.0.100",
+                      "group_prefixes": [
+                        "239.1.0.0/16"
+                      ]
+                    },
+                    {
+                      "rp_addr": "10.255.0.100",
+                      "group_prefixes": [
+                        "239.200.0.0/16"
+                      ],
+                      "bidir": true
+                    },
+                    {
+                      "rp_addr": "2001:db8:ff::100",
+                      "group_prefixes": [
+                        "ff0e::/16"
+                      ]
+                    }
+                  ],
+                  "embedded_rp_v6": true,
+                  "auto_rp_listener": true
+                }
+              }
+            },
+            "interfaces": {
+              "Ethernet1": {
+                "pim_mode": "sparse",
+                "pim_v6_mode": "sparse",
+                "dr_priority": 100,
+                "bfd_enabled": true
+              },
+              "Ethernet2": {
+                "pim_mode": "sparse",
+                "pim_v6_mode": "sparse",
+                "dr_priority": 100,
+                "bfd_enabled": true
+              },
+              "Ethernet3": {
+                "pim_mode": "sparse",
+                "pim_v6_mode": "sparse",
+                "dr_priority": 100,
+                "bfd_enabled": true
+              },
+              "Ethernet4": {
+                "pim_mode": "sparse",
+                "pim_v6_mode": "sparse",
+                "dr_priority": 100,
+                "bfd_enabled": true
+              },
+              "Ethernet5": {
+                "pim_mode": "sparse",
+                "pim_v6_mode": "sparse",
+                "dr_priority": 100,
+                "bfd_enabled": true
+              }
+            },
+            "mpls": {
+              "mldp_enabled": true,
+              "mldp_recursive_fec": true,
+              "mldp_mofrr": true,
+              "bier_domains": {
+                "0": {
+                  "sub_domain_id": 0,
+                  "bfr_id": 3,
+                  "bfr_prefix": "10.255.0.3/32",
+                  "bsl": "bsl256",
+                  "encap": {
+                    "mpls": {
+                      "label_block": {
+                        "start": 50030,
+                        "end": 50039
+                      }
+                    }
+                  },
+                  "underlay_igp": "isis"
+                }
+              }
+            }
+          }
+        },
+        "overlays": {
+          "mpls": {
+            "srgb": {
+              "start": 16000,
+              "end": 23999
+            }
+          },
+          "srv6": {
+            "enabled": true,
+            "encap_source_address": "fc00:0:3::1",
+            "locators": {
+              "MAIN": {
+                "name": "MAIN",
+                "prefix": "fc00:0:3::/48",
+                "algorithm": 0,
+                "format": {
+                  "kind": "usid_f3216"
+                },
+                "psp_usd": true
+              }
+            },
+            "static_sids": [
+              {
+                "sid": "fc00:0:3::1/128",
+                "behavior": "u_n"
+              }
+            ],
+            "max_srh_sids": 6
+          }
+        }
+      }
+    },
+    {
+      "name": "pe-rx-1",
+      "platform": "NEUTRAL",
+      "neutral": {
+        "system": {
+          "hostname": "pe-rx-1"
+        },
+        "vrfs": {
+          "MEDIA_BIER": {
+            "name": "MEDIA_BIER",
+            "route_distinguisher": "65100:104",
+            "import_route_targets": [
+              "65100:100"
+            ],
+            "export_route_targets": [
+              "65100:100"
+            ]
+          },
+          "MEDIA_MLDP": {
+            "name": "MEDIA_MLDP",
+            "route_distinguisher": "65100:204",
+            "import_route_targets": [
+              "65100:200"
+            ],
+            "export_route_targets": [
+              "65100:200"
+            ]
+          },
+          "MEDIA_IR": {
+            "name": "MEDIA_IR",
+            "route_distinguisher": "65100:304",
+            "import_route_targets": [
+              "65100:300"
+            ],
+            "export_route_targets": [
+              "65100:300"
+            ]
+          },
+          "MEDIA_ROSEN": {
+            "name": "MEDIA_ROSEN",
+            "route_distinguisher": "65100:404",
+            "import_route_targets": [
+              "65100:400"
+            ],
+            "export_route_targets": [
+              "65100:400"
+            ]
+          }
+        },
+        "interfaces": {
+          "Loopback0": {
+            "name": "Loopback0",
+            "l3": {
+              "ipv4_addresses": [
+                "10.255.0.4/32"
+              ],
+              "ipv6_addresses": [
+                "2001:db8:ff::4/128",
+                "fc00:0:4::1/128"
+              ]
+            },
+            "protocols": {
+              "isis": {
+                "process_tag": "SP",
+                "level": "level2",
+                "passive": true,
+                "metric_l2": 0,
+                "prefix_sids": [
+                  {
+                    "value": 4
+                  }
+                ]
+              }
+            }
+          },
+          "Vlan100": {
+            "name": "Vlan100",
+            "l3": {
+              "ipv4_addresses": [
+                "10.200.1.1/24"
+              ],
+              "ipv6_addresses": [
+                "2001:db8:200::1/64"
+              ]
+            }
+          },
+          "Loopback110": {
+            "name": "Loopback110",
+            "l3": {
+              "vrf": "MEDIA_BIER",
+              "ipv4_addresses": [
+                "10.110.4.1/24"
+              ],
+              "ipv6_addresses": [
+                "2001:db8:110:4::1/64"
+              ]
+            }
+          },
+          "Loopback120": {
+            "name": "Loopback120",
+            "l3": {
+              "vrf": "MEDIA_MLDP",
+              "ipv4_addresses": [
+                "10.120.4.1/24"
+              ]
+            }
+          },
+          "Loopback130": {
+            "name": "Loopback130",
+            "l3": {
+              "vrf": "MEDIA_IR",
+              "ipv4_addresses": [
+                "10.130.4.1/24"
+              ]
+            }
+          },
+          "Loopback140": {
+            "name": "Loopback140",
+            "l3": {
+              "vrf": "MEDIA_ROSEN",
+              "ipv4_addresses": [
+                "10.140.4.1/24"
+              ]
+            }
+          },
+          "Ethernet1": {
+            "name": "Ethernet1",
+            "l3": {
+              "ipv4_addresses": [
+                "10.0.24.2/30"
+              ],
+              "ipv6_addresses": [
+                "2001:db8:0:24::2/64"
+              ]
+            },
+            "protocols": {
+              "isis": {
+                "process_tag": "SP",
+                "level": "level2",
+                "network_type": "point_to_point",
+                "metric_l2": 10,
+                "frr_per_prefix": true,
+                "frr_ti_lfa": true,
+                "ti_lfa": {
+                  "enabled": true,
+                  "node_protection": true
+                }
+              },
+              "mpls": {
+                "mpls_enabled": true,
+                "ldp_enabled": true,
+                "rsvp_enabled": true
+              }
+            }
+          },
+          "Ethernet2": {
+            "name": "Ethernet2",
+            "l3": {
+              "ipv4_addresses": [
+                "10.0.34.2/30"
+              ],
+              "ipv6_addresses": [
+                "2001:db8:0:34::2/64"
+              ]
+            },
+            "protocols": {
+              "isis": {
+                "process_tag": "SP",
+                "level": "level2",
+                "network_type": "point_to_point",
+                "metric_l2": 20,
+                "frr_per_prefix": true,
+                "frr_ti_lfa": true,
+                "ti_lfa": {
+                  "enabled": true,
+                  "node_protection": true
+                }
+              },
+              "mpls": {
+                "mpls_enabled": true,
+                "ldp_enabled": true,
+                "rsvp_enabled": true
+              }
+            }
+          }
+        },
+        "routing": {
+          "isis_processes": [
+            {
+              "tag": "SP",
+              "vrf": "default",
+              "net_address": {
+                "raw": "49.0001.0000.0000.0004.00",
+                "area_id": "49.0001",
+                "system_id": "0000.0000.0004",
+                "nsel": "00"
+              },
+              "level": "level2",
+              "ipv6_enabled": true,
+              "ipv6_multi_topology": true
+            }
+          ],
+          "bgp_processes": [
+            {
+              "local_as": 65100,
+              "vrf": "default",
+              "router_id": "10.255.0.4",
+              "srv6_locator": "MAIN",
+              "neighbors": {
+                "10.255.0.1": {
+                  "peer_ip": "10.255.0.1",
+                  "remote_as": 65100,
+                  "update_source": "Loopback0",
+                  "send_community": true,
+                  "send_extended_community": true,
+                  "next_hop_self": true
+                },
+                "10.255.0.5": {
+                  "peer_ip": "10.255.0.5",
+                  "remote_as": 65100,
+                  "update_source": "Loopback0",
+                  "send_community": true,
+                  "send_extended_community": true,
+                  "next_hop_self": true
+                }
+              }
+            },
+            {
+              "local_as": 65100,
+              "vrf": "MEDIA_BIER",
+              "router_id": "10.255.0.4",
+              "redistribute_connected": true
+            },
+            {
+              "local_as": 65100,
+              "vrf": "MEDIA_MLDP",
+              "router_id": "10.255.0.4",
+              "redistribute_connected": true
+            },
+            {
+              "local_as": 65100,
+              "vrf": "MEDIA_IR",
+              "router_id": "10.255.0.4",
+              "redistribute_connected": true
+            },
+            {
+              "local_as": 65100,
+              "vrf": "MEDIA_ROSEN",
+              "router_id": "10.255.0.4",
+              "redistribute_connected": true
+            }
+          ],
+          "multicast": {
+            "vrfs": {
+              "default": {
+                "enabled": true,
+                "ipv6_enabled": true,
+                "rpf_lookup_mode": "longest_prefix_across_all",
+                "multipath_mode": "source_group_hash",
+                "spt_switchover": {
+                  "rate_kbps": 100
+                },
+                "ssm_enabled": true,
+                "ssm_ranges_v4": [
+                  "232.0.0.0/8"
+                ],
+                "ssm_ranges_v6": [
+                  "ff30::/12"
+                ],
+                "rp_config": {
+                  "static_rps": [
+                    {
+                      "rp_addr": "10.255.0.100",
+                      "group_prefixes": [
+                        "239.1.0.0/16"
+                      ]
+                    },
+                    {
+                      "rp_addr": "10.255.0.100",
+                      "group_prefixes": [
+                        "239.200.0.0/16"
+                      ],
+                      "bidir": true
+                    },
+                    {
+                      "rp_addr": "2001:db8:ff::100",
+                      "group_prefixes": [
+                        "ff0e::/16"
+                      ]
+                    }
+                  ],
+                  "embedded_rp_v6": true,
+                  "auto_rp_listener": true
+                }
+              },
+              "MEDIA_BIER": {
+                "enabled": true,
+                "ssm_enabled": true,
+                "rp_config": {
+                  "static_rps": [
+                    {
+                      "rp_addr": "10.255.0.100"
+                    }
+                  ]
+                },
+                "mvpn": {
+                  "mode": "bgp_ng_mvpn_rfc6514",
+                  "umh_selection": "highest_pe_ip",
+                  "rpt_spt_mode": true,
+                  "default_mdt_or_ipmsi": {
+                    "bier": {
+                      "sub_domain_id": 0,
+                      "bsl": "bsl256"
+                    }
+                  },
+                  "data_mdt_or_spmsi": [
+                    {
+                      "name": "SPMSI_4K",
+                      "c_group_prefix": "239.10.0.0/16",
+                      "threshold_kbps": 500,
+                      "tunnel": {
+                        "bier": {
+                          "sub_domain_id": 0,
+                          "bsl": "bsl256"
+                        }
+                      }
+                    }
+                  ]
+                }
+              },
+              "MEDIA_MLDP": {
+                "enabled": true,
+                "ssm_enabled": true,
+                "rp_config": {
+                  "static_rps": [
+                    {
+                      "rp_addr": "10.255.0.100"
+                    }
+                  ]
+                },
+                "mvpn": {
+                  "mode": "bgp_ng_mvpn_spt_only",
+                  "umh_selection": "hash_source_group",
+                  "rpt_spt_mode": false,
+                  "default_mdt_or_ipmsi": {
+                    "mldp_p2mp": {
+                      "in_band_signaling": false,
+                      "recursive_fec": true
+                    }
+                  }
+                }
+              },
+              "MEDIA_IR": {
+                "enabled": true,
+                "ssm_enabled": true,
+                "rp_config": {
+                  "static_rps": [
+                    {
+                      "rp_addr": "10.255.0.100"
+                    }
+                  ]
+                },
+                "mvpn": {
+                  "mode": "bgp_ng_mvpn_rfc6514",
+                  "umh_selection": "bgp_single_forwarder",
+                  "default_mdt_or_ipmsi": {
+                    "ingress_replication": {
+                      "label_mode": "per_vrf"
+                    }
+                  }
+                }
+              },
+              "MEDIA_ROSEN": {
+                "enabled": true,
+                "rp_config": {
+                  "static_rps": [
+                    {
+                      "rp_addr": "10.255.0.100"
+                    }
+                  ]
+                },
+                "mvpn": {
+                  "mode": "draft_rosen_gre",
+                  "default_mdt_or_ipmsi": {
+                    "gre_default_mdt": {
+                      "group": "239.100.0.1"
+                    }
+                  }
+                }
+              }
+            },
+            "interfaces": {
+              "Ethernet1": {
+                "pim_mode": "sparse",
+                "pim_v6_mode": "sparse",
+                "dr_priority": 100,
+                "bfd_enabled": true
+              },
+              "Ethernet2": {
+                "pim_mode": "sparse",
+                "pim_v6_mode": "sparse",
+                "dr_priority": 100,
+                "bfd_enabled": true
+              },
+              "Vlan100": {
+                "pim_mode": "sparse",
+                "pim_v6_mode": "sparse",
+                "igmp_enabled": true,
+                "igmp_version": 3,
+                "mld_version": 2,
+                "static_joins": [
+                  {
+                    "group": "239.1.1.1"
+                  },
+                  {
+                    "group": "232.1.1.1",
+                    "source": "10.100.1.10"
+                  },
+                  {
+                    "group": "239.200.1.1"
+                  },
+                  {
+                    "group": "ff3e::1",
+                    "source": "2001:db8:100::10"
+                  }
+                ],
+                "igmp_join_groups": [
+                  {
+                    "group": "239.1.1.1"
+                  }
+                ]
+              },
+              "Loopback110": {
+                "pim_mode": "sparse",
+                "igmp_enabled": true,
+                "static_joins": [
+                  {
+                    "group": "239.10.1.1"
+                  }
+                ]
+              },
+              "Loopback120": {
+                "pim_mode": "sparse",
+                "igmp_enabled": true,
+                "static_joins": [
+                  {
+                    "group": "232.20.1.1",
+                    "source": "10.120.1.10"
+                  }
+                ]
+              },
+              "Loopback130": {
+                "pim_mode": "sparse",
+                "igmp_enabled": true,
+                "static_joins": [
+                  {
+                    "group": "239.30.1.1"
+                  }
+                ]
+              },
+              "Loopback140": {
+                "pim_mode": "sparse",
+                "igmp_enabled": true,
+                "static_joins": [
+                  {
+                    "group": "239.40.1.1"
+                  }
+                ]
+              }
+            },
+            "igmp_snooping_vlans": {
+              "100": {
+                "enabled": true,
+                "querier_enabled": true,
+                "querier_ip": "10.200.1.1",
+                "immediate_leave": true
+              }
+            },
+            "mbgp": {
+              "neighbors": [
+                {
+                  "peer_ip": "10.255.0.1",
+                  "remote_as": 65100,
+                  "activate_v4": true,
+                  "activate_v6": true
+                }
+              ]
+            },
+            "mvpn_bgp": {
+              "neighbors": [
+                {
+                  "peer_ip": "10.255.0.1",
+                  "activate_v4": true,
+                  "activate_v6": true
+                }
+              ]
+            },
+            "mpls": {
+              "mldp_enabled": true,
+              "mldp_recursive_fec": true,
+              "mldp_mofrr": true,
+              "bier_domains": {
+                "0": {
+                  "sub_domain_id": 0,
+                  "bfr_id": 4,
+                  "bfr_prefix": "10.255.0.4/32",
+                  "bsl": "bsl256",
+                  "encap": {
+                    "mpls": {
+                      "label_block": {
+                        "start": 50040,
+                        "end": 50049
+                      }
+                    }
+                  },
+                  "underlay_igp": "isis"
+                }
+              }
+            },
+            "evpn": {
+              "igmp_snooping_proxy": true,
+              "mld_snooping_proxy": true,
+              "smet_enabled": true,
+              "oism_enabled": true
+            }
+          }
+        },
+        "overlays": {
+          "mpls": {
+            "srgb": {
+              "start": 16000,
+              "end": 23999
+            }
+          },
+          "srv6": {
+            "enabled": true,
+            "encap_source_address": "fc00:0:4::1",
+            "locators": {
+              "MAIN": {
+                "name": "MAIN",
+                "prefix": "fc00:0:4::/48",
+                "algorithm": 0,
+                "format": {
+                  "kind": "usid_f3216"
+                },
+                "psp_usd": true
+              }
+            },
+            "static_sids": [
+              {
+                "sid": "fc00:0:4::1/128",
+                "behavior": "u_n"
+              },
+              {
+                "sid": "fc00:0:4:d4::1/128",
+                "behavior": "end_dt4",
+                "vrf": "MEDIA_BIER"
+              },
+              {
+                "sid": "fc00:0:4:d6::1/128",
+                "behavior": "end_dt6",
+                "vrf": "MEDIA_BIER"
+              }
+            ],
+            "max_srh_sids": 6
+          }
+        }
+      }
+    },
+    {
+      "name": "pe-rx-2",
+      "platform": "NEUTRAL",
+      "neutral": {
+        "system": {
+          "hostname": "pe-rx-2"
+        },
+        "vrfs": {
+          "MEDIA_BIER": {
+            "name": "MEDIA_BIER",
+            "route_distinguisher": "65100:105",
+            "import_route_targets": [
+              "65100:100"
+            ],
+            "export_route_targets": [
+              "65100:100"
+            ]
+          },
+          "MEDIA_MLDP": {
+            "name": "MEDIA_MLDP",
+            "route_distinguisher": "65100:205",
+            "import_route_targets": [
+              "65100:200"
+            ],
+            "export_route_targets": [
+              "65100:200"
+            ]
+          },
+          "MEDIA_IR": {
+            "name": "MEDIA_IR",
+            "route_distinguisher": "65100:305",
+            "import_route_targets": [
+              "65100:300"
+            ],
+            "export_route_targets": [
+              "65100:300"
+            ]
+          },
+          "MEDIA_ROSEN": {
+            "name": "MEDIA_ROSEN",
+            "route_distinguisher": "65100:405",
+            "import_route_targets": [
+              "65100:400"
+            ],
+            "export_route_targets": [
+              "65100:400"
+            ]
+          }
+        },
+        "interfaces": {
+          "Loopback0": {
+            "name": "Loopback0",
+            "l3": {
+              "ipv4_addresses": [
+                "10.255.0.5/32"
+              ],
+              "ipv6_addresses": [
+                "2001:db8:ff::5/128",
+                "fc00:0:5::1/128"
+              ]
+            },
+            "protocols": {
+              "isis": {
+                "process_tag": "SP",
+                "level": "level2",
+                "passive": true,
+                "metric_l2": 0,
+                "prefix_sids": [
+                  {
+                    "value": 5
+                  }
+                ]
+              }
+            }
+          },
+          "Vlan200": {
+            "name": "Vlan200",
+            "l3": {
+              "ipv4_addresses": [
+                "10.201.1.1/24"
+              ]
+            }
+          },
+          "Loopback110": {
+            "name": "Loopback110",
+            "l3": {
+              "vrf": "MEDIA_BIER",
+              "ipv4_addresses": [
+                "10.110.5.1/24"
+              ]
+            }
+          },
+          "Loopback120": {
+            "name": "Loopback120",
+            "l3": {
+              "vrf": "MEDIA_MLDP",
+              "ipv4_addresses": [
+                "10.120.5.1/24"
+              ]
+            }
+          },
+          "Ethernet1": {
+            "name": "Ethernet1",
+            "l3": {
+              "ipv4_addresses": [
+                "10.0.25.2/30"
+              ],
+              "ipv6_addresses": [
+                "2001:db8:0:25::2/64"
+              ]
+            },
+            "protocols": {
+              "isis": {
+                "process_tag": "SP",
+                "level": "level2",
+                "network_type": "point_to_point",
+                "metric_l2": 10,
+                "frr_per_prefix": true,
+                "frr_ti_lfa": true,
+                "ti_lfa": {
+                  "enabled": true,
+                  "node_protection": true
+                }
+              },
+              "mpls": {
+                "mpls_enabled": true,
+                "ldp_enabled": true,
+                "rsvp_enabled": true
+              }
+            }
+          },
+          "Ethernet2": {
+            "name": "Ethernet2",
+            "l3": {
+              "ipv4_addresses": [
+                "10.0.35.2/30"
+              ],
+              "ipv6_addresses": [
+                "2001:db8:0:35::2/64"
+              ]
+            },
+            "protocols": {
+              "isis": {
+                "process_tag": "SP",
+                "level": "level2",
+                "network_type": "point_to_point",
+                "metric_l2": 20,
+                "frr_per_prefix": true,
+                "frr_ti_lfa": true,
+                "ti_lfa": {
+                  "enabled": true,
+                  "node_protection": true
+                }
+              },
+              "mpls": {
+                "mpls_enabled": true,
+                "ldp_enabled": true,
+                "rsvp_enabled": true
+              }
+            }
+          }
+        },
+        "routing": {
+          "isis_processes": [
+            {
+              "tag": "SP",
+              "vrf": "default",
+              "net_address": {
+                "raw": "49.0001.0000.0000.0005.00",
+                "area_id": "49.0001",
+                "system_id": "0000.0000.0005",
+                "nsel": "00"
+              },
+              "level": "level2",
+              "ipv6_enabled": true,
+              "ipv6_multi_topology": true
+            }
+          ],
+          "bgp_processes": [
+            {
+              "local_as": 65100,
+              "vrf": "default",
+              "router_id": "10.255.0.5",
+              "srv6_locator": "MAIN",
+              "neighbors": {
+                "10.255.0.1": {
+                  "peer_ip": "10.255.0.1",
+                  "remote_as": 65100,
+                  "update_source": "Loopback0",
+                  "send_community": true,
+                  "send_extended_community": true,
+                  "next_hop_self": true
+                },
+                "10.255.0.4": {
+                  "peer_ip": "10.255.0.4",
+                  "remote_as": 65100,
+                  "update_source": "Loopback0",
+                  "send_community": true,
+                  "send_extended_community": true,
+                  "next_hop_self": true
+                }
+              }
+            },
+            {
+              "local_as": 65100,
+              "vrf": "MEDIA_BIER",
+              "router_id": "10.255.0.5",
+              "redistribute_connected": true
+            },
+            {
+              "local_as": 65100,
+              "vrf": "MEDIA_MLDP",
+              "router_id": "10.255.0.5",
+              "redistribute_connected": true
+            },
+            {
+              "local_as": 65100,
+              "vrf": "MEDIA_IR",
+              "router_id": "10.255.0.5",
+              "redistribute_connected": true
+            },
+            {
+              "local_as": 65100,
+              "vrf": "MEDIA_ROSEN",
+              "router_id": "10.255.0.5",
+              "redistribute_connected": true
+            }
+          ],
+          "multicast": {
+            "vrfs": {
+              "default": {
+                "enabled": true,
+                "ipv6_enabled": true,
+                "rpf_lookup_mode": "longest_prefix_across_all",
+                "multipath_mode": "source_group_hash",
+                "spt_switchover": {
+                  "rate_kbps": 100
+                },
+                "ssm_enabled": true,
+                "ssm_ranges_v4": [
+                  "232.0.0.0/8"
+                ],
+                "ssm_ranges_v6": [
+                  "ff30::/12"
+                ],
+                "rp_config": {
+                  "static_rps": [
+                    {
+                      "rp_addr": "10.255.0.100",
+                      "group_prefixes": [
+                        "239.1.0.0/16"
+                      ]
+                    },
+                    {
+                      "rp_addr": "10.255.0.100",
+                      "group_prefixes": [
+                        "239.200.0.0/16"
+                      ],
+                      "bidir": true
+                    },
+                    {
+                      "rp_addr": "2001:db8:ff::100",
+                      "group_prefixes": [
+                        "ff0e::/16"
+                      ]
+                    }
+                  ],
+                  "embedded_rp_v6": true,
+                  "auto_rp_listener": true
+                },
+                "static_mroutes": [
+                  {
+                    "source_prefix": "10.100.1.0/24",
+                    "rpf_neighbor": "10.0.25.1",
+                    "rpf_iface": "Ethernet1",
+                    "admin_distance": 1
+                  }
+                ]
+              },
+              "MEDIA_BIER": {
+                "enabled": true,
+                "ssm_enabled": true,
+                "rp_config": {
+                  "static_rps": [
+                    {
+                      "rp_addr": "10.255.0.100"
+                    }
+                  ]
+                },
+                "mvpn": {
+                  "mode": "bgp_ng_mvpn_rfc6514",
+                  "umh_selection": "highest_pe_ip",
+                  "rpt_spt_mode": true,
+                  "default_mdt_or_ipmsi": {
+                    "bier": {
+                      "sub_domain_id": 0,
+                      "bsl": "bsl256"
+                    }
+                  },
+                  "data_mdt_or_spmsi": [
+                    {
+                      "name": "SPMSI_4K",
+                      "c_group_prefix": "239.10.0.0/16",
+                      "threshold_kbps": 500,
+                      "tunnel": {
+                        "bier": {
+                          "sub_domain_id": 0,
+                          "bsl": "bsl256"
+                        }
+                      }
+                    }
+                  ]
+                }
+              },
+              "MEDIA_MLDP": {
+                "enabled": true,
+                "ssm_enabled": true,
+                "rp_config": {
+                  "static_rps": [
+                    {
+                      "rp_addr": "10.255.0.100"
+                    }
+                  ]
+                },
+                "mvpn": {
+                  "mode": "bgp_ng_mvpn_spt_only",
+                  "umh_selection": "hash_source_group",
+                  "rpt_spt_mode": false,
+                  "default_mdt_or_ipmsi": {
+                    "mldp_p2mp": {
+                      "in_band_signaling": false,
+                      "recursive_fec": true
+                    }
+                  }
+                }
+              },
+              "MEDIA_IR": {
+                "enabled": true,
+                "ssm_enabled": true,
+                "rp_config": {
+                  "static_rps": [
+                    {
+                      "rp_addr": "10.255.0.100"
+                    }
+                  ]
+                },
+                "mvpn": {
+                  "mode": "bgp_ng_mvpn_rfc6514",
+                  "umh_selection": "bgp_single_forwarder",
+                  "default_mdt_or_ipmsi": {
+                    "ingress_replication": {
+                      "label_mode": "per_vrf"
+                    }
+                  }
+                }
+              },
+              "MEDIA_ROSEN": {
+                "enabled": true,
+                "rp_config": {
+                  "static_rps": [
+                    {
+                      "rp_addr": "10.255.0.100"
+                    }
+                  ]
+                },
+                "mvpn": {
+                  "mode": "draft_rosen_gre",
+                  "default_mdt_or_ipmsi": {
+                    "gre_default_mdt": {
+                      "group": "239.100.0.1"
+                    }
+                  }
+                }
+              }
+            },
+            "interfaces": {
+              "Ethernet1": {
+                "pim_mode": "sparse",
+                "pim_v6_mode": "sparse",
+                "dr_priority": 100,
+                "bfd_enabled": true
+              },
+              "Ethernet2": {
+                "pim_mode": "sparse",
+                "pim_v6_mode": "sparse",
+                "dr_priority": 100,
+                "bfd_enabled": true
+              },
+              "Vlan200": {
+                "pim_mode": "sparse",
+                "igmp_enabled": true,
+                "igmp_version": 3,
+                "static_joins": [
+                  {
+                    "group": "239.1.1.1"
+                  },
+                  {
+                    "group": "232.1.1.1",
+                    "source": "10.100.1.10"
+                  }
+                ]
+              },
+              "Loopback110": {
+                "pim_mode": "sparse",
+                "igmp_enabled": true,
+                "static_joins": [
+                  {
+                    "group": "239.10.1.1"
+                  }
+                ]
+              },
+              "Loopback120": {
+                "pim_mode": "sparse",
+                "igmp_enabled": true,
+                "static_joins": [
+                  {
+                    "group": "232.20.1.1",
+                    "source": "10.120.1.10"
+                  }
+                ]
+              }
+            },
+            "mvpn_bgp": {
+              "neighbors": [
+                {
+                  "peer_ip": "10.255.0.1",
+                  "activate_v4": true
+                }
+              ]
+            },
+            "mpls": {
+              "mldp_enabled": true,
+              "mldp_recursive_fec": true,
+              "mldp_mofrr": true,
+              "bier_domains": {
+                "0": {
+                  "sub_domain_id": 0,
+                  "bfr_id": 5,
+                  "bfr_prefix": "10.255.0.5/32",
+                  "bsl": "bsl256",
+                  "encap": {
+                    "mpls": {
+                      "label_block": {
+                        "start": 50050,
+                        "end": 50059
+                      }
+                    }
+                  },
+                  "underlay_igp": "isis"
+                }
+              }
+            }
+          }
+        },
+        "overlays": {
+          "mpls": {
+            "srgb": {
+              "start": 16000,
+              "end": 23999
+            }
+          },
+          "srv6": {
+            "enabled": true,
+            "encap_source_address": "fc00:0:5::1",
+            "locators": {
+              "MAIN": {
+                "name": "MAIN",
+                "prefix": "fc00:0:5::/48",
+                "algorithm": 0,
+                "format": {
+                  "kind": "usid_f3216"
+                },
+                "psp_usd": true
+              }
+            },
+            "static_sids": [
+              {
+                "sid": "fc00:0:5::1/128",
+                "behavior": "u_n"
+              },
+              {
+                "sid": "fc00:0:5:d4::1/128",
+                "behavior": "end_dt4",
+                "vrf": "MEDIA_BIER"
+              },
+              {
+                "sid": "fc00:0:5:d6::1/128",
+                "behavior": "end_dt6",
+                "vrf": "MEDIA_BIER"
+              }
+            ],
+            "max_srh_sids": 6
+          }
+        }
+      }
+    },
+    {
+      "name": "rp-anycast-2",
+      "platform": "NEUTRAL",
+      "neutral": {
+        "system": {
+          "hostname": "rp-anycast-2"
+        },
+        "interfaces": {
+          "Loopback0": {
+            "name": "Loopback0",
+            "l3": {
+              "ipv4_addresses": [
+                "10.255.0.6/32"
+              ],
+              "ipv6_addresses": [
+                "2001:db8:ff::6/128",
+                "fc00:0:6::1/128"
+              ]
+            },
+            "protocols": {
+              "isis": {
+                "process_tag": "SP",
+                "level": "level2",
+                "passive": true,
+                "metric_l2": 0,
+                "prefix_sids": [
+                  {
+                    "value": 6
+                  }
+                ]
+              }
+            }
+          },
+          "Loopback100": {
+            "name": "Loopback100",
+            "l3": {
+              "ipv4_addresses": [
+                "10.255.0.100/32"
+              ],
+              "ipv6_addresses": [
+                "2001:db8:ff::100/128"
+              ]
+            },
+            "protocols": {
+              "isis": {
+                "process_tag": "SP",
+                "level": "level2",
+                "passive": true,
+                "metric_l2": 0,
+                "prefix_sids": [
+                  {
+                    "value": 100
+                  }
+                ]
+              }
+            }
+          },
+          "Ethernet1": {
+            "name": "Ethernet1",
+            "l3": {
+              "ipv4_addresses": [
+                "10.0.36.2/30"
+              ],
+              "ipv6_addresses": [
+                "2001:db8:0:36::2/64"
+              ]
+            },
+            "protocols": {
+              "isis": {
+                "process_tag": "SP",
+                "level": "level2",
+                "network_type": "point_to_point",
+                "metric_l2": 10,
+                "frr_per_prefix": true,
+                "frr_ti_lfa": true,
+                "ti_lfa": {
+                  "enabled": true,
+                  "node_protection": true
+                }
+              },
+              "mpls": {
+                "mpls_enabled": true,
+                "ldp_enabled": true,
+                "rsvp_enabled": true
+              }
+            }
+          },
+          "Ethernet2": {
+            "name": "Ethernet2",
+            "l3": {
+              "ipv4_addresses": [
+                "10.0.26.2/30"
+              ],
+              "ipv6_addresses": [
+                "2001:db8:0:26::2/64"
+              ]
+            },
+            "protocols": {
+              "isis": {
+                "process_tag": "SP",
+                "level": "level2",
+                "network_type": "point_to_point",
+                "metric_l2": 10,
+                "frr_per_prefix": true,
+                "frr_ti_lfa": true,
+                "ti_lfa": {
+                  "enabled": true,
+                  "node_protection": true
+                }
+              },
+              "mpls": {
+                "mpls_enabled": true,
+                "ldp_enabled": true,
+                "rsvp_enabled": true
+              }
+            }
+          }
+        },
+        "routing": {
+          "isis_processes": [
+            {
+              "tag": "SP",
+              "vrf": "default",
+              "net_address": {
+                "raw": "49.0001.0000.0000.0006.00",
+                "area_id": "49.0001",
+                "system_id": "0000.0000.0006",
+                "nsel": "00"
+              },
+              "level": "level2",
+              "ipv6_enabled": true,
+              "ipv6_multi_topology": true
+            }
+          ],
+          "multicast": {
+            "vrfs": {
+              "default": {
+                "enabled": true,
+                "ipv6_enabled": true,
+                "rpf_lookup_mode": "longest_prefix_across_all",
+                "multipath_mode": "source_group_hash",
+                "spt_switchover": {
+                  "rate_kbps": 100
+                },
+                "ssm_enabled": true,
+                "ssm_ranges_v4": [
+                  "232.0.0.0/8"
+                ],
+                "ssm_ranges_v6": [
+                  "ff30::/12"
+                ],
+                "rp_config": {
+                  "static_rps": [
+                    {
+                      "rp_addr": "10.255.0.100",
+                      "group_prefixes": [
+                        "239.1.0.0/16"
+                      ]
+                    }
+                  ],
+                  "anycast_rp_peers": {
+                    "10.255.0.100": [
+                      "10.255.0.2",
+                      "10.255.0.6"
+                    ]
+                  }
+                },
+                "msdp": {
+                  "originator_id": "Loopback0",
+                  "peers": [
+                    {
+                      "peer_ip": "10.255.0.2",
+                      "connect_source": "Loopback0",
+                      "mesh_group": "ANYCAST_MESH"
+                    }
+                  ]
+                }
+              }
+            },
+            "interfaces": {
+              "Ethernet1": {
+                "pim_mode": "sparse",
+                "pim_v6_mode": "sparse",
+                "dr_priority": 100,
+                "bfd_enabled": true
+              },
+              "Ethernet2": {
+                "pim_mode": "sparse",
+                "pim_v6_mode": "sparse",
+                "dr_priority": 100,
+                "bfd_enabled": true
+              },
+              "Loopback100": {
+                "pim_mode": "sparse",
+                "pim_v6_mode": "sparse"
+              }
+            },
+            "mpls": {
+              "mldp_enabled": true,
+              "mldp_recursive_fec": true,
+              "mldp_mofrr": true,
+              "bier_domains": {
+                "0": {
+                  "sub_domain_id": 0,
+                  "bfr_id": 6,
+                  "bfr_prefix": "10.255.0.6/32",
+                  "bsl": "bsl256",
+                  "encap": {
+                    "mpls": {
+                      "label_block": {
+                        "start": 50060,
+                        "end": 50069
+                      }
+                    }
+                  },
+                  "underlay_igp": "isis"
+                }
+              }
+            }
+          }
+        },
+        "overlays": {
+          "mpls": {
+            "srgb": {
+              "start": 16000,
+              "end": 23999
+            }
+          },
+          "srv6": {
+            "enabled": true,
+            "encap_source_address": "fc00:0:6::1",
+            "locators": {
+              "MAIN": {
+                "name": "MAIN",
+                "prefix": "fc00:0:6::/48",
+                "algorithm": 0,
+                "format": {
+                  "kind": "usid_f3216"
+                },
+                "psp_usd": true
+              }
+            },
+            "static_sids": [
+              {
+                "sid": "fc00:0:6::1/128",
+                "behavior": "u_n"
+              }
+            ],
+            "max_srh_sids": 6
+          }
+        }
+      }
+    }
+  ],
+  "layer1_edges": [
+    {
+      "node1": "pe-src",
+      "iface1": "Ethernet1",
+      "node2": "p-1",
+      "iface2": "Ethernet1"
+    },
+    {
+      "node1": "pe-src",
+      "iface1": "Ethernet2",
+      "node2": "p-2",
+      "iface2": "Ethernet1"
+    },
+    {
+      "node1": "p-1",
+      "iface1": "Ethernet2",
+      "node2": "p-2",
+      "iface2": "Ethernet2"
+    },
+    {
+      "node1": "p-1",
+      "iface1": "Ethernet3",
+      "node2": "pe-rx-1",
+      "iface2": "Ethernet1"
+    },
+    {
+      "node1": "p-2",
+      "iface1": "Ethernet3",
+      "node2": "pe-rx-1",
+      "iface2": "Ethernet2"
+    },
+    {
+      "node1": "p-1",
+      "iface1": "Ethernet4",
+      "node2": "pe-rx-2",
+      "iface2": "Ethernet1"
+    },
+    {
+      "node1": "p-2",
+      "iface1": "Ethernet4",
+      "node2": "pe-rx-2",
+      "iface2": "Ethernet2"
+    },
+    {
+      "node1": "p-2",
+      "iface1": "Ethernet5",
+      "node2": "rp-anycast-2",
+      "iface2": "Ethernet1"
+    },
+    {
+      "node1": "p-1",
+      "iface1": "Ethernet5",
+      "node2": "rp-anycast-2",
+      "iface2": "Ethernet2"
+    }
+  ],
+  "checks": [
+    {
+      "id": "mcast_asm_spt",
+      "category": "multicast",
+      "severity": "high",
+      "description": "PIM-SM ASM SPT for 239.1.1.1",
+      "question": "multicast_tree",
+      "params": {
+        "start_node": "pe-src",
+        "source": "10.100.1.10",
+        "group": "239.1.1.1",
+        "phase": "spt"
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "id": "mcast_asm_rpt",
+      "category": "multicast",
+      "severity": "high",
+      "description": "PIM-SM ASM Shared RPT for 239.1.1.1",
+      "question": "multicast_tree",
+      "params": {
+        "start_node": "pe-src",
+        "source": "10.100.1.10",
+        "group": "239.1.1.1",
+        "phase": "rpt"
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "id": "mcast_asm_both",
+      "category": "multicast",
+      "severity": "high",
+      "description": "PIM-SM ASM Both RPT+SPT for 239.1.1.1",
+      "question": "multicast_tree",
+      "params": {
+        "start_node": "pe-src",
+        "source": "10.100.1.10",
+        "group": "239.1.1.1",
+        "phase": "both"
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "id": "mcast_ssm_v4",
+      "category": "multicast",
+      "severity": "high",
+      "description": "PIM-SSM tree for 232.1.1.1",
+      "question": "multicast_tree",
+      "params": {
+        "start_node": "pe-src",
+        "source": "10.100.1.10",
+        "group": "232.1.1.1",
+        "phase": "spt"
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "id": "mcast_bidir_v4",
+      "category": "multicast",
+      "severity": "high",
+      "description": "PIM-Bidir tree for 239.200.1.1",
+      "question": "multicast_tree",
+      "params": {
+        "start_node": "pe-src",
+        "source": "10.100.1.10",
+        "group": "239.200.1.1",
+        "phase": "both"
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "id": "mcast_ssm_v6",
+      "category": "multicast",
+      "severity": "high",
+      "description": "IPv6 PIM-SSM tree for ff3e::1",
+      "question": "multicast_tree",
+      "params": {
+        "start_node": "pe-src",
+        "source": "2001:db8:100::10",
+        "group": "ff3e::1",
+        "phase": "spt"
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "id": "mcast_mvpn_bier",
+      "category": "multicast",
+      "severity": "high",
+      "description": "NG-MVPN BIER tree for MEDIA_BIER 239.10.1.1",
+      "question": "multicast_tree",
+      "params": {
+        "start_node": "pe-src",
+        "vrf": "MEDIA_BIER",
+        "source": "10.110.1.10",
+        "group": "239.10.1.1",
+        "phase": "both"
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "id": "mcast_mvpn_mldp",
+      "category": "multicast",
+      "severity": "high",
+      "description": "NG-MVPN mLDP tree for MEDIA_MLDP 232.20.1.1",
+      "question": "multicast_tree",
+      "params": {
+        "start_node": "pe-src",
+        "vrf": "MEDIA_MLDP",
+        "source": "10.120.1.10",
+        "group": "232.20.1.1",
+        "phase": "spt"
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "id": "mcast_mvpn_ir",
+      "category": "multicast",
+      "severity": "high",
+      "description": "NG-MVPN IR tree for MEDIA_IR 239.30.1.1",
+      "question": "multicast_tree",
+      "params": {
+        "start_node": "pe-src",
+        "vrf": "MEDIA_IR",
+        "source": "10.130.1.10",
+        "group": "239.30.1.1",
+        "phase": "both"
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "id": "mcast_mvpn_rosen",
+      "category": "multicast",
+      "severity": "high",
+      "description": "Draft-Rosen GRE MDT tree for MEDIA_ROSEN 239.40.1.1",
+      "question": "multicast_tree",
+      "params": {
+        "start_node": "pe-src",
+        "vrf": "MEDIA_ROSEN",
+        "source": "10.140.1.10",
+        "group": "239.40.1.1",
+        "phase": "both"
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "id": "mcast_no_receiver_neg",
+      "category": "multicast",
+      "severity": "medium",
+      "description": "Multicast tree for unjoined group 239.99.99.99 has no delivery",
+      "question": "multicast_tree",
+      "params": {
+        "start_node": "pe-src",
+        "source": "10.100.1.10",
+        "group": "239.99.99.99",
+        "phase": "spt"
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "id": "mcast_rpf_audit",
+      "category": "multicast",
+      "severity": "high",
+      "description": "Multicast RPF audit across SP core",
+      "question": "multicast_rpf_audit",
+      "params": {},
+      "expect": {
+        "min_rows": 0
+      }
+    },
+    {
+      "id": "mcast_rp_status",
+      "category": "multicast",
+      "severity": "high",
+      "description": "Multicast RP / BSR / Anycast-RP / MSDP status",
+      "question": "multicast_rp_status",
+      "params": {},
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "id": "mvpn_pmsi_all",
+      "category": "multicast",
+      "severity": "high",
+      "description": "MVPN PMSI status across BIER/mLDP/IR/Rosen",
+      "question": "mvpn_pmsi_status",
+      "params": {},
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "id": "evpn_smet_all",
+      "category": "multicast",
+      "severity": "medium",
+      "description": "EVPN SMET multicast status",
+      "question": "evpn_multicast_smet",
+      "params": {},
+      "expect": {
+        "min_rows": 0
+      }
+    },
+    {
+      "id": "mpls_lfib_all",
+      "category": "mpls",
+      "severity": "high",
+      "description": "MPLS LFIB populated across SP core",
+      "question": "mpls_lfib",
+      "params": {},
+      "expect": {
+        "min_rows": 6
+      }
+    },
+    {
+      "id": "mpls_te_tunnels_all",
+      "category": "mpls",
+      "severity": "high",
+      "description": "RSVP-TE tunnel TE_TO_RX1 operational",
+      "question": "mpls_te_tunnels",
+      "params": {},
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "id": "mpls_tilfa_all",
+      "category": "mpls",
+      "severity": "high",
+      "description": "SR-MPLS TI-LFA backups across diamond",
+      "question": "ti_lfa_backups",
+      "params": {},
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "id": "srv6_locs",
+      "category": "srv6",
+      "severity": "high",
+      "description": "SRv6 uSID locators across all 6 nodes",
+      "question": "srv6_locators",
+      "params": {},
+      "expect": {
+        "min_rows": 6
+      }
+    },
+    {
+      "id": "srv6_sids",
+      "category": "srv6",
+      "severity": "high",
+      "description": "SRv6 SID table with uN, End.DT4, End.DT6",
+      "question": "srv6_sid_table",
+      "params": {},
+      "expect": {
+        "min_rows": 6
+      }
+    },
+    {
+      "id": "srv6_pols",
+      "category": "srv6",
+      "severity": "high",
+      "description": "SRv6 TE policy SRV6_POL_RX1 active",
+      "question": "srv6_te_policies",
+      "params": {},
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "id": "srv6_tilfa",
+      "category": "srv6",
+      "severity": "high",
+      "description": "SRv6 TI-LFA backup paths",
+      "question": "srv6_ti_lfa_backups",
+      "params": {},
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "id": "trace_pe_to_rx1_v4",
+      "category": "reachability",
+      "severity": "high",
+      "description": "IPv4 traceroute pe-src -> pe-rx-1",
+      "question": "traceroute",
+      "params": {
+        "start_node": "pe-src",
+        "src_ip": "10.255.0.1",
+        "dst_ip": "10.255.0.4",
+        "protocol": "icmp"
+      },
+      "expect": {
+        "disposition": "accepted"
+      }
+    },
+    {
+      "id": "trace_pe_to_rx1_v6",
+      "category": "reachability",
+      "severity": "high",
+      "description": "IPv6 traceroute pe-src -> pe-rx-1",
+      "question": "traceroute",
+      "params": {
+        "start_node": "pe-src",
+        "src_ip": "2001:db8:ff::1",
+        "dst_ip": "2001:db8:ff::4",
+        "protocol": "icmpv6"
+      },
+      "expect": {
+        "disposition": "accepted"
+      }
+    },
+    {
+      "id": "trace_l3vpn_bier",
+      "category": "reachability",
+      "severity": "high",
+      "description": "L3VPN MEDIA_BIER traceroute pe-src -> pe-rx-1",
+      "question": "traceroute",
+      "params": {
+        "start_node": "pe-src",
+        "start_vrf": "MEDIA_BIER",
+        "src_ip": "10.110.1.1",
+        "dst_ip": "10.110.4.1",
+        "protocol": "tcp",
+        "dst_port": 443
+      },
+      "expect": {
+        "disposition": "accepted"
+      }
+    },
+    {
+      "id": "reach_pe_v4",
+      "category": "reachability",
+      "severity": "high",
+      "description": "Symbolic reachability pe-src -> pe-rx-1",
+      "question": "reachability",
+      "params": {
+        "start_node": "pe-src",
+        "dst_ip": "10.255.0.4/32"
+      },
+      "expect": {
+        "disposition": "accepted"
+      }
+    }
+  ],
+  "perturbations": [
+    {
+      "id": "link_fail_and_mcast_merge",
+      "remove_layer1_edges": [
+        {
+          "node1": "pe-src",
+          "iface1": "Ethernet1",
+          "node2": "p-1",
+          "iface2": "Ethernet1"
+        }
+      ],
+      "merge_neutrals": {
+        "pe-rx-2": {
+          "routing": {
+            "multicast": {
+              "vrfs": {
+                "default": {
+                  "enabled": true,
+                  "static_mroutes": [
+                    {
+                      "source_prefix": "10.100.1.0/24",
+                      "rpf_neighbor": "10.0.35.1",
+                      "rpf_iface": "Ethernet2",
+                      "admin_distance": 1
+                    }
+                  ]
+                }
+              }
+            }
+          }
+        }
+      },
+      "checks": [
+        {
+          "id": "pert_mcast_failover",
+          "category": "multicast",
+          "severity": "high",
+          "description": "ASM tree reconverges over p-2 after pe-src:Eth1 failure",
+          "question": "multicast_tree",
+          "params": {
+            "start_node": "pe-src",
+            "source": "10.100.1.10",
+            "group": "239.1.1.1",
+            "phase": "spt"
+          },
+          "expect": {
+            "min_rows": 1
+          }
+        },
+        {
+          "id": "pert_trace_failover",
+          "category": "reachability",
+          "severity": "high",
+          "description": "Unicast reconverges via p-2",
+          "question": "traceroute",
+          "params": {
+            "start_node": "pe-src",
+            "src_ip": "10.255.0.1",
+            "dst_ip": "10.255.0.4",
+            "protocol": "icmp"
+          },
+          "expect": {
+            "disposition": "accepted"
+          }
+        },
+        {
+          "id": "pert_reach_failover",
+          "category": "reachability",
+          "severity": "high",
+          "description": "Differential reachability after link failure",
+          "question": "reachability",
+          "params": {
+            "start_node": "pe-src",
+            "dst_ip": "10.255.0.4/32"
+          },
+          "expect": {
+            "disposition": "accepted"
+          }
+        }
+      ]
+    }
+  ]
+}

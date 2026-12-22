@@ -1,0 +1,277 @@
+//! Unit and lossless round-trip tests for IS-IS IR modeling and Tier-1
+//! vendor codecs (`CISCO_IOS`, `ARISTA_EOS`, `JUNIPER_JUNOS`).
+
+use crate::common::{
+    assert_all, assert_eqs, assert_lossless_roundtrip, assert_password_redacted, isis0,
+    lower_and_assert_model_roundtrip,
+};
+use hier_config_core::Platform;
+use hier_config_ir::{
+    DEFAULT_ISIS_METRIC, IsisInterfaceConfig, IsisLevel, IsisNetAddress, IsisNetworkType,
+    IsisProcess,
+};
+
+#[test]
+fn isis_net_address_parsing() {
+    let net = IsisNetAddress::parse("49.0001.1921.6800.1001.00").expect("valid 10-byte NET");
+    let short = IsisNetAddress::parse("49.ABCD.EF01.2345.00").expect("valid 8-byte NET");
+    let long = IsisNetAddress::parse("49.0001.0002.1921.6800.1001.00").expect("valid 12-byte NET");
+    assert_eqs!(
+        net.area_id => "49.0001"; net.system_id => "1921.6800.1001"; net.nsel => "00";
+        net.to_string() => "49.0001.1921.6800.1001.00";
+        short.area_id => "49"; short.system_id => "abcd.ef01.2345"; short.nsel => "00";
+        long.area_id => "49.0001.0002"; long.system_id => "1921.6800.1001";
+    );
+    for bad in [
+        "",
+        "49.0001",
+        "49.0001.1921.6800.1001.000",
+        "49.0001.ZZZZ.6800.1001.00",
+    ] {
+        assert!(IsisNetAddress::parse(bad).is_none(), "{bad}");
+    }
+}
+
+#[test]
+fn isis_level_network_type_and_process_helpers() {
+    let mut proc = IsisProcess::new("CORE");
+    proc.passive_interface_default = true;
+    proc.active_interfaces.insert("Ethernet1".to_string());
+    let mut cfg = IsisInterfaceConfig::new(Some("CORE".to_string()));
+    (cfg.metric_l1, cfg.metric_l2) = (Some(15), Some(25));
+    assert_all!(proc.is_interface_passive("Loopback0", None); !proc.is_interface_passive("Ethernet1", None));
+    assert_eqs!(
+        IsisLevel::Level1.intersect(IsisLevel::Level1_2) => Some(IsisLevel::Level1);
+        IsisLevel::Level2.intersect(IsisLevel::Level1_2) => Some(IsisLevel::Level2);
+        IsisLevel::Level1.intersect(IsisLevel::Level2) => None;
+        IsisLevel::Level1.as_str() => "level_1"; IsisLevel::Level2.as_str() => "level_2";
+        IsisLevel::Level1_2.as_str() => "level_1_2";
+        IsisNetworkType::Broadcast.as_str() => "broadcast";
+        IsisNetworkType::PointToPoint.as_str() => "point_to_point";
+        DEFAULT_ISIS_METRIC => 10;
+        cfg.metric_for_level(IsisLevel::Level1) => Some(15);
+        cfg.metric_for_level(IsisLevel::Level2) => Some(25);
+        cfg.metric_for_level(IsisLevel::Level1_2) => Some(15);
+    );
+}
+
+#[test]
+#[allow(clippy::cognitive_complexity)]
+fn cisco_ios_isis_lossless_roundtrip_and_secret_redaction() {
+    let raw = "\
+hostname r-ios-isis
+interface Loopback0
+ ip address 192.0.2.1 255.255.255.255
+ ip router isis CORE
+ isis passive
+interface GigabitEthernet0/1
+ ip address 198.51.100.1 255.255.255.252
+ ip router isis CORE
+ isis circuit-type level-1
+ isis metric 20
+ isis network point-to-point
+ isis password SuperSecretIsisKey
+interface GigabitEthernet0/2
+ ip address 198.51.100.5 255.255.255.252
+ ip router isis CORE
+ isis metric 15 level-1
+ isis metric 30 level-2
+router isis CORE
+ net 49.0001.1921.6800.1001.00
+ is-type level-1-2
+ passive-interface Loopback0
+ redistribute connected
+ redistribute static
+";
+
+    let lowered = assert_lossless_roundtrip(Platform::CiscoIos, raw);
+    let isis = isis0(&lowered.neutral);
+    let gi1 = lowered.neutral.interfaces["GigabitEthernet0/1"]
+        .isis()
+        .expect("Gi0/1");
+    let gi2 = lowered.neutral.interfaces["GigabitEthernet0/2"]
+        .isis()
+        .expect("Gi0/2");
+    assert_all!(isis.passive_interfaces.contains("Loopback0"); isis.redistribute_connected; isis.redistribute_static);
+    assert_eqs!(
+        lowered.neutral.routing.isis_processes.len() => 1; isis.tag => "CORE";
+        isis.area_id() => Some("49.0001"); isis.system_id() => Some("1921.6800.1001");
+        isis.level => IsisLevel::Level1_2;
+        gi1.process_tag.as_deref() => Some("CORE"); gi1.level => Some(IsisLevel::Level1);
+        gi1.metric_l1 => Some(20); gi1.metric_l2 => Some(20);
+        gi1.network_type => Some(IsisNetworkType::PointToPoint);
+        gi1.authentication_key.as_ref().map(hier_config_ir::SecretValue::reveal) => Some("SuperSecretIsisKey");
+        gi2.metric_l1 => Some(15); gi2.metric_l2 => Some(30);
+    );
+    assert_password_redacted(&lowered, "SuperSecretIsisKey");
+}
+
+#[test]
+fn arista_eos_isis_lossless_roundtrip_and_secret_redaction() {
+    let raw = "\
+hostname r-eos-isis
+interface Loopback0
+ ip address 192.0.2.2/32
+ isis enable UNDERLAY
+ isis passive
+interface Ethernet1
+ no switchport
+ ip address 198.51.100.2/30
+ isis enable UNDERLAY
+ isis circuit-type level-2
+ isis metric 25
+ isis network point-to-point
+ isis authentication key EosIsisSecret99
+router isis UNDERLAY
+ net 49.0002.1921.6800.1002.00
+ is-type level-2
+ passive-interface Loopback0
+ redistribute static
+";
+
+    let lowered = assert_lossless_roundtrip(Platform::AristaEos, raw);
+    let isis = isis0(&lowered.neutral);
+    let eth1 = lowered.neutral.interfaces["Ethernet1"]
+        .isis()
+        .expect("Ethernet1 isis");
+    assert!(isis.redistribute_static);
+    assert_eqs!(
+        lowered.neutral.routing.isis_processes.len() => 1; isis.tag => "UNDERLAY";
+        isis.area_id() => Some("49.0002"); isis.system_id() => Some("1921.6800.1002");
+        isis.level => IsisLevel::Level2;
+        eth1.process_tag.as_deref() => Some("UNDERLAY"); eth1.level => Some(IsisLevel::Level2);
+        eth1.metric_l1 => Some(25); eth1.metric_l2 => Some(25);
+        eth1.network_type => Some(IsisNetworkType::PointToPoint);
+    );
+    assert_password_redacted(&lowered, "EosIsisSecret99");
+}
+
+#[test]
+fn juniper_junos_isis_lossless_roundtrip_and_secret_redaction() {
+    let raw = "\
+set system host-name r-junos-isis
+set interfaces lo0 unit 0 family inet address 192.0.2.3/32
+set interfaces lo0 unit 0 family iso address 49.0002.1921.6800.1003.00
+set interfaces ge-0/0/0 unit 0 family inet address 198.51.100.6/30
+set interfaces ge-0/0/0 unit 0 family iso
+set protocols isis level 1 disable
+set protocols isis interface lo0.0 passive
+set protocols isis interface ge-0/0/0.0 point-to-point
+set protocols isis interface ge-0/0/0.0 level 2 metric 40
+set protocols isis interface ge-0/0/0.0 hello-authentication-key JunosIsisSecret77
+";
+
+    let lowered = assert_lossless_roundtrip(Platform::JuniperJunos, raw);
+    assert_eq!(lowered.neutral.routing.isis_processes.len(), 1);
+    let isis = &lowered.neutral.routing.isis_processes[0];
+    assert_eq!(isis.area_id(), Some("49.0002"));
+    assert_eq!(isis.system_id(), Some("1921.6800.1003"));
+    assert_eq!(isis.level, IsisLevel::Level2);
+
+    assert!(
+        lowered.neutral.interfaces["lo0.0"]
+            .isis()
+            .expect("lo0.0")
+            .passive
+    );
+
+    let ge0 = lowered.neutral.interfaces["ge-0/0/0.0"]
+        .isis()
+        .expect("ge-0/0/0.0 isis");
+    assert_eq!(ge0.network_type, Some(IsisNetworkType::PointToPoint));
+    assert_eq!(ge0.metric_l2, Some(40));
+
+    assert_password_redacted(&lowered, "JunosIsisSecret77");
+}
+
+#[test]
+fn isis_codecs_cover_vrf_defaults_broadcast_and_level_variants() {
+    // IOS unnamed process + VRF + passive-interface default + no passive + broadcast + level-2-only
+    let ios_raw = "\
+hostname r-ios-vrf
+vrf definition BLUE
+ rd 65001:20
+interface GigabitEthernet0/1
+ vrf forwarding BLUE
+ ip address 198.51.100.9 255.255.255.252
+ ip router isis
+ isis circuit-type level-2-only
+ isis network broadcast
+router isis
+ vrf BLUE
+ net 49.0001.0000.0000.0010.00
+ is-type level-2-only
+ passive-interface default
+ no passive-interface GigabitEthernet0/1
+";
+    let ios = assert_lossless_roundtrip(Platform::CiscoIos, ios_raw);
+    assert_eq!(ios.neutral.routing.isis_processes[0].vrf, "BLUE");
+    assert!(ios.neutral.routing.isis_processes[0].passive_interface_default);
+    assert!(
+        ios.neutral.routing.isis_processes[0]
+            .active_interfaces
+            .contains("GigabitEthernet0/1")
+    );
+
+    // EOS VRF + address-family ipv4 unicast + per-level metrics + broadcast + key 7
+    let eos_raw = "\
+hostname r-eos-vrf
+vrf instance GREEN
+interface Ethernet1
+ no switchport
+ vrf GREEN
+ ip address 198.51.100.13/30
+ isis enable CORE
+ isis metric 12 level-1
+ isis metric 24 level-2
+ isis network broadcast
+ isis authentication key 7 EncKey123
+ip routing vrf GREEN
+router isis CORE vrf GREEN
+ net 49.0001.0000.0000.0020.00
+ is-type level-1
+ passive-interface default
+ no passive-interface Ethernet1
+ address-family ipv4 unicast
+  redistribute connected
+";
+    let eos = lower_and_assert_model_roundtrip(Platform::AristaEos, eos_raw);
+    assert_eq!(eos.neutral.routing.isis_processes[0].vrf, "GREEN");
+    assert_eq!(
+        eos.neutral.routing.isis_processes[0].level,
+        IsisLevel::Level1
+    );
+    assert!(eos.neutral.routing.isis_processes[0].redistribute_connected);
+
+    // Junos level 2 disable (L1-only) + per-interface level disable + bare interface
+    let junos_raw = "\
+set system host-name r-junos-l1
+set interfaces lo0 unit 0 family iso address 49.0001.0000.0000.0030.00
+set interfaces ge-0/0/0 unit 0 family iso
+set interfaces ge-0/0/1 unit 0 family iso
+set interfaces ge-0/0/2 unit 0 family iso
+set protocols isis level 2 disable
+set protocols isis interface ge-0/0/0.0 level 2 disable
+set protocols isis interface ge-0/0/1.0 level 1 disable
+set protocols isis interface ge-0/0/2.0
+";
+    let junos = assert_lossless_roundtrip(Platform::JuniperJunos, junos_raw);
+    assert_eq!(
+        junos.neutral.routing.isis_processes[0].level,
+        IsisLevel::Level1
+    );
+    assert_eq!(
+        junos.neutral.interfaces["ge-0/0/0.0"]
+            .isis()
+            .expect("ge0")
+            .level,
+        Some(IsisLevel::Level1)
+    );
+    assert_eq!(
+        junos.neutral.interfaces["ge-0/0/1.0"]
+            .isis()
+            .expect("ge1")
+            .level,
+        Some(IsisLevel::Level2)
+    );
+}

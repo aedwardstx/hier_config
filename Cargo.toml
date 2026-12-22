@@ -1,12 +1,38 @@
 [workspace]
 resolver = "3"
 members = [
+    "crates/hier_config_simd",
     "crates/hier_config_core",
+    "crates/hier_config_credentials",
+    "crates/hier_config_ir",
+    "crates/hier_config_symbolic",
+    "crates/hier_config_codec_common",
+    "crates/hier_config_codecs_ios",
+    "crates/hier_config_codecs_junos",
+    "crates/hier_config_codecs_firewalls",
+    "crates/hier_config_codecs_campus",
+    "crates/hier_config_codecs",
+    "crates/hier_config_topology",
+    "crates/hier_config_cloud",
+    "crates/hier_config_minesweeper",
+    "crates/hier_config_route_arena",
+    "crates/hier_config_control_plane",
+    "crates/hier_config_forwarding",
+    "crates/hier_config_dataplane",
+    "crates/hier_config_questions_core",
+    "crates/hier_config_auditors",
+    "crates/hier_config_compliance",
+    "crates/hier_config_questions",
+    "crates/hier_config_batfish_compat",
+    "crates/hier_config_viz",
+    "crates/hier_config_server",
+    "crates/hier_config_cli",
+    "crates/hier_config_ui",
     "crates/hier_config_py",
 ]
 
 [workspace.package]
-version = "4.0.0-b4"
+version = "4.0.0"
 edition = "2024"
 rust-version = "1.98"
 license = "MIT"
@@ -106,7 +132,30 @@ negative_feature_names = "deny"
 redundant_feature_names = "deny"
 
 [workspace.dependencies]
+hier_config_simd = { path = "crates/hier_config_simd" }
 hier_config_core = { path = "crates/hier_config_core" }
+hier_config_credentials = { path = "crates/hier_config_credentials" }
+hier_config_ir = { path = "crates/hier_config_ir" }
+hier_config_symbolic = { path = "crates/hier_config_symbolic" }
+hier_config_codec_common = { path = "crates/hier_config_codec_common" }
+hier_config_codecs_ios = { path = "crates/hier_config_codecs_ios" }
+hier_config_codecs_junos = { path = "crates/hier_config_codecs_junos" }
+hier_config_codecs_firewalls = { path = "crates/hier_config_codecs_firewalls" }
+hier_config_codecs_campus = { path = "crates/hier_config_codecs_campus" }
+hier_config_codecs = { path = "crates/hier_config_codecs" }
+hier_config_topology = { path = "crates/hier_config_topology" }
+hier_config_cloud = { path = "crates/hier_config_cloud" }
+hier_config_minesweeper = { path = "crates/hier_config_minesweeper" }
+hier_config_route_arena = { path = "crates/hier_config_route_arena" }
+hier_config_control_plane = { path = "crates/hier_config_control_plane" }
+hier_config_forwarding = { path = "crates/hier_config_forwarding" }
+hier_config_dataplane = { path = "crates/hier_config_dataplane" }
+hier_config_questions_core = { path = "crates/hier_config_questions_core" }
+hier_config_auditors = { path = "crates/hier_config_auditors" }
+hier_config_compliance = { path = "crates/hier_config_compliance" }
+hier_config_questions = { path = "crates/hier_config_questions" }
+hier_config_viz = { path = "crates/hier_config_viz" }
+hier_config_server = { path = "crates/hier_config_server" }
 regex = "1.11"
 fancy-regex = "0.14"
 rustc-hash = "2.1"
@@ -119,6 +168,7 @@ serde_json = { version = "1.0", features = ["preserve_order"] }
 # not defensible when the input is untrusted device output.
 quick-xml = "0.41"
 pyo3 = { version = "0.27", features = ["abi3-py311"] }
+fearless_simd = "1.3"
 
 # The shipped artifact is a Python extension module, so build time is paid once
 # by CI while the cost of a slow `dump`/`parse` is paid on every call. Cargo's
@@ -129,6 +179,104 @@ pyo3 = { version = "0.27", features = ["abi3-py311"] }
 # panic into a Python exception via `catch_unwind`, and `panic = "abort"` would
 # turn any such panic into a hard process abort that takes the interpreter with
 # it.
+[profile.dev]
+debug = "line-tables-only"
+split-debuginfo = "unpacked"
+
+[profile.test]
+debug = "line-tables-only"
+split-debuginfo = "unpacked"
+
+[profile.dev.package."*"]
+opt-level = 2
+
+[profile.dev.package.hier_config_simd]
+opt-level = 2
+
+[profile.dev.package.hier_config_core]
+opt-level = 2
+
+[profile.dev.package.hier_config_credentials]
+opt-level = 2
+
+[profile.dev.package.hier_config_ir]
+opt-level = 2
+
+[profile.dev.package.hier_config_symbolic]
+opt-level = 2
+
+[profile.dev.package.hier_config_topology]
+opt-level = 2
+
+[profile.dev.package.hier_config_codec_common]
+opt-level = 2
+
+[profile.dev.package.hier_config_codecs_ios]
+opt-level = 2
+
+[profile.dev.package.hier_config_codecs_junos]
+opt-level = 2
+
+[profile.dev.package.hier_config_codecs_firewalls]
+opt-level = 2
+
+[profile.dev.package.hier_config_codecs_campus]
+opt-level = 2
+
+[profile.dev.package.hier_config_codecs]
+opt-level = 2
+
+[profile.dev.package.hier_config_cloud]
+opt-level = 2
+
+[profile.dev.package.hier_config_minesweeper]
+opt-level = 2
+
+[profile.dev.package.hier_config_route_arena]
+opt-level = 2
+
+[profile.dev.package.hier_config_control_plane]
+opt-level = 2
+
+[profile.dev.package.hier_config_forwarding]
+opt-level = 2
+
+[profile.dev.package.hier_config_dataplane]
+opt-level = 2
+
+[profile.dev.package.hier_config_questions_core]
+opt-level = 2
+
+[profile.dev.package.hier_config_auditors]
+opt-level = 2
+
+[profile.dev.package.hier_config_compliance]
+opt-level = 2
+
+[profile.dev.package.hier_config_questions]
+opt-level = 2
+
+[profile.dev.package.hier_config_viz]
+opt-level = 2
+
+[profile.dev.package.hier_config_server]
+opt-level = 2
+
+[profile.dev.package.hier_config_ui]
+opt-level = 2
+
+[profile.dev.package.hier_config_cli]
+opt-level = 2
+
+# Fast incremental release-like profile for iterative local `maturin develop --profile dev-release`
+# rebuilds without paying fat-LTO single-CGU link latency. Shipped wheels and benchmarks continue
+# to use `[profile.release]`.
+[profile.dev-release]
+inherits = "release"
+lto = false
+codegen-units = 16
+incremental = true
+
 [profile.release]
 lto = "fat"          # inline across hier_config_core -> hier_config_py and regex
 codegen-units = 1    # one unit per crate; maximises optimisation scope

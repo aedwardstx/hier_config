@@ -1,0 +1,53 @@
+{
+  "schema_version": 1,
+  "name": "multi_vendor_nat_eigrp_rip_rib_groups",
+  "description": "Multi-vendor NAT, EIGRP, RIP, and Junos rib-groups scenario exercising XR/NX-OS NAT lowering, EOS EIGRP lowering, NX-OS RIP lowering, and Junos rib-groups round-trip emission.",
+  "provenance": {
+    "source": "native",
+    "license": "Apache-2.0"
+  },
+  "require_identical_neutral_emit": false,
+  "devices": [
+    {
+      "name": "xr-nat1",
+      "platform": "CISCO_XR",
+      "config": "hostname xr-nat1\ninterface GigabitEthernet0/0/0/0\n ipv4 address 10.91.1.1/30\n no shutdown\n!\ninterface GigabitEthernet0/0/0/1\n ipv4 address 198.51.100.1/24\n no shutdown\n!\nip nat inside source static 10.91.1.2 198.51.100.10\n"
+    },
+    {
+      "name": "nxos-rip1",
+      "platform": "CISCO_NXOS",
+      "config": "hostname nxos-rip1\ninterface Ethernet1/1\n  no switchport\n  ip address 10.91.1.2/30\ninterface Ethernet1/2\n  no switchport\n  ip address 10.91.2.1/30\nip nat inside source static 10.91.2.2 198.51.100.20\nrouter rip\n  version 2\n  default-metric 3\n  network 10.0.0.0\n  redistribute static\n"
+    },
+    {
+      "name": "eos-eigrp1",
+      "platform": "ARISTA_EOS",
+      "config": "hostname eos-eigrp1\ninterface Ethernet1\n  no switchport\n  ip address 10.91.2.2/30\ninterface Loopback0\n  ip address 10.91.99.1/32\nrouter eigrp 100\n  metric weights 0 1 0 1 0 0 0\n  auto-summary\n  network 10.91.0.0 0.0.255.255\n  redistribute connected\n"
+    },
+    {
+      "name": "junos-rg1",
+      "platform": "JUNIPER_JUNOS",
+      "config": "set system host-name junos-rg1\nset interfaces ge-0/0/0 unit 0 family inet address 10.91.3.1/30\nset routing-instances cust-vrf instance-type vrf\nset routing-instances cust-vrf interface ge-0/0/0.0\nset routing-options rib-groups RG_LEAK import-rib inet.0\nset routing-options rib-groups RG_LEAK import-rib cust-vrf.inet.0\nset routing-options rib-groups RG_LEAK import-policy LEAK_POL\nset policy-options policy-statement LEAK_POL term t1 then accept\n"
+    }
+  ],
+  "layer1_edges": [
+    { "node1": "xr-nat1", "iface1": "GigabitEthernet0/0/0/0", "node2": "nxos-rip1", "iface2": "Ethernet1/1" },
+    { "node1": "nxos-rip1", "iface1": "Ethernet1/2", "node2": "eos-eigrp1", "iface2": "Ethernet1" }
+  ],
+  "checks": [
+    {
+      "question": "nat_rules",
+      "params": {},
+      "expect": { "min_rows": 2 }
+    },
+    {
+      "question": "routes",
+      "params": { "nodes": ["nxos-rip1", "eos-eigrp1"] },
+      "expect": { "min_rows": 2 }
+    },
+    {
+      "question": "defined_structures",
+      "params": { "nodes": ["junos-rg1"] },
+      "expect": { "min_rows": 1 }
+    }
+  ]
+}

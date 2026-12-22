@@ -1,0 +1,19 @@
+{
+  "class": "org.batfish.question.testfilters.TestFiltersQuestion",
+  "differential": false,
+  "filters": "EXT_EDGE_IN",
+  "headers": {
+    "dstIps": "203.0.113.10",
+    "dstPorts": "80",
+    "ipProtocols": [
+      "TCP"
+    ],
+    "srcIps": "192.0.2.10",
+    "srcPorts": "50001"
+  },
+  "instance": {
+    "description": "Verify EXT_EDGE_IN denies TCP/80 on line 20 before shadowed line 30",
+    "instanceName": "test_filters_deny_http"
+  },
+  "nodes": "fw1-ios"
+}

@@ -1,0 +1,492 @@
+use std::collections::BTreeSet;
+use std::net::IpAddr;
+
+use hier_config_dataplane::Dataplane;
+use hier_config_questions::{
+    FileParseStatusQuestion, NodePropertiesQuestion, ViConversionStatusQuestion,
+};
+use hier_config_questions_core::{
+    AnswerColumnType, AnswerTable, AnswerValue, FleetUnknownsSummaryQuestion, IpVersion,
+};
+use hier_config_topology::NetworkSnapshot;
+use serde_json::Value;
+
+use super::inferred_tables::{
+    build_evpn_esi_df_table, build_inferred_arp_nd_table, build_multicast_mfib_table,
+    build_vrf_leaks_table, row_str_opt,
+};
+use super::lazy::lazy_inventory_answer_table;
+use super::params::parse_header_constraint;
+use super::{SUPPORTED_QUESTIONS, dispatch_question};
+
+use crate::datasets::load_snapshot_dir;
+
+#[test]
+fn supported_questions_is_sorted_and_includes_service_reachability() {
+    assert!(
+        SUPPORTED_QUESTIONS.windows(2).all(|w| w[0] < w[1]),
+        "SUPPORTED_QUESTIONS must stay strictly sorted for binary_search"
+    );
+    assert!(
+        SUPPORTED_QUESTIONS
+            .binary_search(&"dhcp_relay_reachability")
+            .is_ok()
+    );
+    assert!(
+        SUPPORTED_QUESTIONS
+            .binary_search(&"device_service_reachability")
+            .is_ok()
+    );
+}
+
+#[test]
+fn dispatch_dhcp_relay_and_device_service_reachability() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cfg_dir = dir.path().join("configs");
+    std::fs::create_dir_all(&cfg_dir).expect("mkdir configs");
+
+    let access_cfg = "\
+hostname access1
+!
+interface Loopback0
+ ip address 10.255.0.1 255.255.255.255
+!
+interface Vlan10
+ ip address 10.1.10.1 255.255.255.0
+ ip helper-address 10.50.0.10
+!
+interface GigabitEthernet0/0
+ ip address 10.50.0.1 255.255.255.0
+!
+ntp source Loopback0
+ntp server 10.50.0.10
+logging source-interface Loopback0
+logging host 10.50.0.10
+ip name-server 10.50.0.10
+!
+end
+";
+    let server_cfg = "\
+hostname dhcp1
+!
+interface GigabitEthernet0/0
+ ip address 10.50.0.10 255.255.255.0
+!
+ip route 10.1.10.0 255.255.255.0 10.50.0.1
+ip route 10.255.0.1 255.255.255.255 10.50.0.1
+!
+end
+";
+    std::fs::write(cfg_dir.join("access1.cfg"), access_cfg).expect("write access1");
+    std::fs::write(cfg_dir.join("dhcp1.cfg"), server_cfg).expect("write dhcp1");
+
+    let ds = load_snapshot_dir("dhcp-mgmt-test", dir.path()).expect("load snapshot");
+
+    let dhcp_tbl = dispatch_question(&ds, "dhcp_relay_reachability", &[], &Value::Null)
+        .expect("dispatch dhcp_relay_reachability");
+    assert_eq!(dhcp_tbl.len(), 1);
+    let row = &dhcp_tbl.rows()[0];
+    assert_eq!(
+        row.get("node"),
+        Some(&AnswerValue::String("access1".to_string()))
+    );
+    assert_eq!(
+        row.get("giaddr"),
+        Some(&AnswerValue::String("10.1.10.1".to_string()))
+    );
+    assert_eq!(
+        row.get("dhcp_server"),
+        Some(&AnswerValue::String("10.50.0.10".to_string()))
+    );
+    assert_eq!(row.get("reachable"), Some(&AnswerValue::Bool(true)));
+
+    let svc_tbl = dispatch_question(&ds, "device_service_reachability", &[], &Value::Null)
+        .expect("dispatch device_service_reachability");
+    assert_eq!(svc_tbl.len(), 3);
+    for r in svc_tbl.rows() {
+        assert_eq!(
+            r.get("reachable"),
+            Some(&AnswerValue::Bool(true)),
+            "row should be reachable: {r:?}"
+        );
+    }
+
+    let ntp_only = dispatch_question(
+        &ds,
+        "device_service_reachability",
+        &[],
+        &serde_json::json!({ "services": ["ntp"] }),
+    )
+    .expect("dispatch filtered device_service_reachability");
+    assert_eq!(ntp_only.len(), 1);
+    assert_eq!(
+        ntp_only.rows()[0].get("service"),
+        Some(&AnswerValue::String("ntp".to_string()))
+    );
+}
+
+#[test]
+#[allow(clippy::too_many_lines, clippy::cognitive_complexity)]
+fn dispatch_crypto_posture_and_assertion_clean() {
+    assert!(
+        SUPPORTED_QUESTIONS.binary_search(&"crypto_posture").is_ok(),
+        "crypto_posture must be registered in sorted SUPPORTED_QUESTIONS"
+    );
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cfg_dir = dir.path().join("configs");
+    std::fs::create_dir_all(&cfg_dir).expect("mkdir configs");
+
+    let weak_cfg = "\
+hostname weak-gw
+!
+ip ssh version 1
+!
+snmp-server community public RW
+!
+crypto isakmp policy 10
+ encr 3des
+ hash md5
+ group 2
+!
+line vty 0 4
+ transport input telnet ssh
+!
+end
+";
+    let clean_cfg = "\
+hostname clean-gw
+!
+ip ssh version 2
+!
+line vty 0 4
+ transport input ssh
+!
+end
+";
+    std::fs::write(cfg_dir.join("weak-gw.cfg"), weak_cfg).expect("write weak-gw");
+    std::fs::write(cfg_dir.join("clean-gw.cfg"), clean_cfg).expect("write clean-gw");
+
+    let ds = load_snapshot_dir("crypto-hygiene-test", dir.path()).expect("load snapshot");
+
+    let full_tbl = dispatch_question(&ds, "crypto_posture", &[], &Value::Null)
+        .expect("dispatch crypto_posture");
+    assert!(!full_tbl.is_empty());
+    let kinds: BTreeSet<&str> = full_tbl
+        .rows()
+        .iter()
+        .filter_map(|r| match r.get("finding_kind") {
+            Some(AnswerValue::String(s)) => Some(s.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert!(kinds.contains("ikev1_enabled"));
+    assert!(kinds.contains("weak_vpn_cipher"));
+    assert!(kinds.contains("weak_vpn_hash"));
+    assert!(kinds.contains("weak_dh_group"));
+    assert!(kinds.contains("ssh_v1_enabled"));
+    assert!(kinds.contains("cleartext_management_protocol"));
+    assert!(kinds.contains("weak_snmp_version"));
+
+    // Filter by min_severity = critical and profiles = PCI-DSS-4.0
+    let crit_tbl = dispatch_question(
+        &ds,
+        "crypto_posture",
+        &[],
+        &serde_json::json!({
+            "profiles": ["PCI-DSS-4.0"],
+            "min_severity": "critical",
+            "cert_expiry_warning_days": 30,
+            "reference_epoch_secs": 1_780_000_000
+        }),
+    )
+    .expect("dispatch filtered crypto_posture");
+    assert!(!crit_tbl.is_empty());
+    assert!(
+        crit_tbl
+            .rows()
+            .iter()
+            .all(|r| { r.get("severity") == Some(&AnswerValue::String("critical".to_string())) })
+    );
+
+    // Dispatch crypto_posture with include_remediation=true
+    let with_rem_tbl = dispatch_question(
+        &ds,
+        "crypto_posture",
+        &[],
+        &serde_json::json!({ "include_remediation": true }),
+    )
+    .expect("dispatch crypto_posture with include_remediation");
+    assert!(!with_rem_tbl.is_empty());
+    assert!(with_rem_tbl.rows().iter().all(|r| {
+        matches!(
+            r.get("remediation_commands"),
+            Some(AnswerValue::List(cmds)) if !cmds.is_empty()
+        ) && matches!(
+            r.get("rollback_commands"),
+            Some(AnswerValue::List(cmds)) if !cmds.is_empty()
+        )
+    }));
+
+    // Dispatch standalone crypto_remediation_plan question
+    assert!(
+        SUPPORTED_QUESTIONS
+            .binary_search(&"crypto_remediation_plan")
+            .is_ok(),
+        "crypto_remediation_plan must be registered in sorted SUPPORTED_QUESTIONS"
+    );
+    let plan_tbl = dispatch_question(&ds, "crypto_remediation_plan", &[], &Value::Null)
+        .expect("dispatch crypto_remediation_plan");
+    assert!(!plan_tbl.is_empty());
+    assert!(plan_tbl.rows().iter().all(|r| {
+        matches!(
+            r.get("stages"),
+            Some(AnswerValue::List(s)) if !s.is_empty()
+        ) && matches!(
+            r.get("rollback_stages"),
+            Some(AnswerValue::List(rb)) if !rb.is_empty()
+        )
+    }));
+
+    // Assertion fails on weak-gw and passes on clean-gw
+    let fail_assert = dispatch_question(
+        &ds,
+        "assertions",
+        &[],
+        &serde_json::json!({ "kind": "crypto_posture_clean", "nodes": ["weak-gw"] }),
+    )
+    .expect("dispatch failing crypto_posture_clean assertion");
+    assert_eq!(
+        fail_assert.rows()[0].get("passed"),
+        Some(&AnswerValue::Bool(false))
+    );
+
+    let pass_assert = dispatch_question(
+        &ds,
+        "assertions",
+        &[],
+        &serde_json::json!({ "kind": "crypto_posture_clean", "nodes": ["clean-gw"] }),
+    )
+    .expect("dispatch passing crypto_posture_clean assertion");
+    assert_eq!(
+        pass_assert.rows()[0].get("passed"),
+        Some(&AnswerValue::Bool(true))
+    );
+}
+
+#[cfg(test)]
+mod inferred_tables_tests {
+    use super::*;
+    use std::net::Ipv4Addr;
+
+    use hier_config_ir::{
+        DeviceConfig, Ipv4Prefix, NeutralConfig, NeutralInterface, ResidualConfig, StaticArpEntry,
+    };
+
+    #[test]
+    fn supported_questions_includes_inferred_tables() {
+        for slug in [
+            "evpn_esi_df",
+            "inferred_arp_nd",
+            "multicast_mfib",
+            "vrf_leaks",
+            "vxlan_underlay_reachability",
+            "vxlan_vni_properties",
+        ] {
+            assert!(
+                SUPPORTED_QUESTIONS.contains(&slug),
+                "missing '{slug}' from SUPPORTED_QUESTIONS"
+            );
+        }
+    }
+
+    #[test]
+    fn inferred_arp_nd_synthesizes_static_arp_and_l3_neighbors() {
+        let mut r1 = NeutralConfig::new();
+        let mut r1_eth1 = NeutralInterface::new("Ethernet1")
+            .with_ipv4_address(Ipv4Prefix::new(Ipv4Addr::new(10, 0, 12, 1), 24).expect("prefix"));
+        r1_eth1.l3_mut().local_proxy_arp = true;
+        r1_eth1.l3_mut().static_arp_entries.push(StaticArpEntry {
+            ip: IpAddr::V4(Ipv4Addr::new(10, 0, 12, 99)),
+            mac: Some("00:11:22:33:44:55".to_string()),
+            l2_interface: None,
+        });
+        r1.interfaces.insert("Ethernet1".to_string(), r1_eth1);
+
+        let mut r2 = NeutralConfig::new();
+        let r2_eth1 = NeutralInterface::new("Ethernet1")
+            .with_ipv4_address(Ipv4Prefix::new(Ipv4Addr::new(10, 0, 12, 2), 24).expect("prefix"));
+        r2.interfaces.insert("Ethernet1".to_string(), r2_eth1);
+
+        let snap = NetworkSnapshot::new()
+            .with_device("r1", DeviceConfig::new(r1, ResidualConfig::default()))
+            .with_device("r2", DeviceConfig::new(r2, ResidualConfig::default()));
+
+        let dp = Dataplane::from_snapshot(&snap);
+        let table = build_inferred_arp_nd_table(&dp, &["r1".to_string()], &[]);
+        assert!(
+            table.rows().len() >= 2,
+            "expected static_arp + inferred_l3_neighbor rows, got {}",
+            table.rows().len()
+        );
+        let sources: Vec<&str> = table
+            .rows()
+            .iter()
+            .map(|r| row_str_opt(r, "source"))
+            .collect();
+        assert!(sources.contains(&"static_arp"));
+        assert!(sources.contains(&"inferred_l3_neighbor"));
+
+        // Also ensure MFIB, VRF leaks, and EVPN ESI DF return well-formed tables when empty.
+        assert_eq!(
+            build_multicast_mfib_table(&dp, &["r1".to_string()], &[])
+                .rows()
+                .len(),
+            0
+        );
+        assert_eq!(
+            build_vrf_leaks_table(&dp, &["r1".to_string()], &[])
+                .rows()
+                .len(),
+            0
+        );
+        assert_eq!(
+            build_evpn_esi_df_table(&dp, &["r1".to_string()])
+                .rows()
+                .len(),
+            0
+        );
+    }
+
+    #[test]
+    fn is_secret_key_covers_expanded_credential_and_token_fields() {
+        for secret in [
+            "secret",
+            "password",
+            "psk",
+            "passphrase",
+            "private_key",
+            "pre_shared_key",
+            "community",
+            "snmp_community",
+            "auth_key",
+            "key_string",
+            "md5",
+            "hash",
+            "token",
+            "encrypted",
+            "bgp_auth_key",
+            "api_token",
+            "password_hash",
+            "tacacs_key_string",
+            "ospf_md5",
+            "ro_community",
+            "value_encrypted",
+        ] {
+            assert!(
+                crate::neutral_query::is_secret_key(secret),
+                "expected is_secret_key({secret:?}) == true"
+            );
+        }
+        for safe in [
+            "hostname",
+            "address",
+            "interface",
+            "vrf",
+            "description",
+            "as_number",
+        ] {
+            assert!(
+                !crate::neutral_query::is_secret_key(safe),
+                "expected is_secret_key({safe:?}) == false"
+            );
+        }
+    }
+
+    #[test]
+    fn lazy_inventory_answer_table_matches_hydrated_schemas_1_to_1() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cfg_dir = dir.path().join("configs");
+        std::fs::create_dir_all(&cfg_dir).expect("mkdir configs");
+        std::fs::write(
+            cfg_dir.join("r1.cfg"),
+            "hostname r1\n!\ninterface Loopback0\n ip address 192.0.2.1 255.255.255.255\n!\nend\n",
+        )
+        .expect("write r1.cfg");
+
+        let ds = load_snapshot_dir("lazy-schema", dir.path()).expect("load");
+        let snap = ds.snapshot().expect("snapshot");
+
+        let cases: [(&str, AnswerTable); 4] = [
+            (
+                "node_properties",
+                NodePropertiesQuestion::new().execute(&snap),
+            ),
+            (
+                "file_parse_status",
+                FileParseStatusQuestion::new().execute(&snap),
+            ),
+            (
+                "vi_conversion_status",
+                ViConversionStatusQuestion::new().execute(&snap),
+            ),
+            (
+                "fleet_unknowns_summary",
+                FleetUnknownsSummaryQuestion::new().execute(&snap),
+            ),
+        ];
+        for (q, hydrated) in cases {
+            let lazy = lazy_inventory_answer_table(&ds, q)
+                .unwrap_or_else(|| panic!("expected lazy_inventory_answer_table for '{q}'"));
+            let hyd_cols: Vec<(&str, AnswerColumnType)> = hydrated
+                .columns()
+                .iter()
+                .map(|c| (c.name.as_str(), c.column_type))
+                .collect();
+            let lazy_cols: Vec<(&str, AnswerColumnType)> = lazy
+                .columns()
+                .iter()
+                .map(|c| (c.name.as_str(), c.column_type))
+                .collect();
+            assert_eq!(
+                lazy_cols, hyd_cols,
+                "lazy_inventory_answer_table schema mismatch for '{q}'"
+            );
+        }
+    }
+
+    #[test]
+    fn parse_header_constraint_wires_dscps_ttl_range_and_tracked() {
+        let p = serde_json::json!({
+            "ip_version": "ipv4",
+            "dscps": [46, "af41", "cs6"],
+            "ttl_range": [1, 64],
+            "tracked": true
+        });
+        let hc = parse_header_constraint(&p);
+        assert_eq!(hc.ip_version, Some(IpVersion::V4));
+        assert_eq!(hc.dscps, vec![46, 34, 48]);
+        assert_eq!(hc.ttl_range, Some((1, 64)));
+        assert_eq!(hc.tracked, Some(true));
+
+        let p2 = serde_json::json!({
+            "dscp": "ef",
+            "ttl_range": { "min": 254, "max": 255 },
+            "tracked": "false"
+        });
+        let hc2 = parse_header_constraint(&p2);
+        assert_eq!(hc2.dscps, vec![46]);
+        assert_eq!(hc2.ttl_range, Some((254, 255)));
+        assert_eq!(hc2.tracked, Some(false));
+
+        let p3 = serde_json::json!({
+            "ttl_range": "10-20"
+        });
+        assert_eq!(parse_header_constraint(&p3).ttl_range, Some((10, 20)));
+
+        let p4 = serde_json::json!({
+            "ttl": 64
+        });
+        assert_eq!(parse_header_constraint(&p4).ttl_range, Some((64, 64)));
+    }
+}

@@ -1,0 +1,1032 @@
+{
+  "schema_version": 1,
+  "name": "questions_multicast_mpls_site_merge",
+  "description": "Vendor-neutral behavioral scenario exercising site_symmetry snowflake/cohort deltas, same_name outliers, BFD resiliency detection, return-guided bidirectional reachability from interface start, multicast/MVPN/MPLS/SRv6 questions, and multicast/IPv6-BGP merge_neutrals.",
+  "builtin_hygiene_checks": false,
+  "devices": [
+    {
+      "name": "s0-hub",
+      "platform": "NEUTRAL",
+      "neutral": {
+        "system": {
+          "hostname": "s0-hub",
+          "ip_forwarding": true,
+          "device_role": "router"
+        },
+        "interfaces": {
+          "Loopback0": {
+            "name": "Loopback0",
+            "l3": {
+              "ipv4_addresses": [
+                "10.60.0.10/32"
+              ],
+              "ipv6_addresses": [
+                "2001:db8:60::10/128"
+              ]
+            }
+          },
+          "Ethernet1": {
+            "name": "Ethernet1",
+            "l3": {
+              "ipv4_addresses": [
+                "10.60.1.2/30"
+              ],
+              "ipv6_addresses": [
+                "2001:db8:60:1::2/64"
+              ]
+            },
+            "security": {
+              "ingress_ipv4_acl": "RETURN_HTTPS_ONLY"
+            }
+          },
+          "Ethernet2": {
+            "name": "Ethernet2",
+            "l3": {
+              "ipv4_addresses": [
+                "10.60.2.2/30"
+              ],
+              "ipv6_addresses": [
+                "2001:db8:60:2::2/64"
+              ]
+            }
+          },
+          "Ethernet3": {
+            "name": "Ethernet3",
+            "l3": {
+              "ipv4_addresses": [
+                "10.60.3.2/30"
+              ],
+              "ipv6_addresses": [
+                "2001:db8:60:3::2/64"
+              ]
+            }
+          }
+        },
+        "routing": {
+          "ospf_processes": [
+            {
+              "process_id": "1",
+              "router_id": "10.60.0.10",
+              "networks": [
+                {
+                  "prefix": "10.60.0.0/16",
+                  "area": 0
+                }
+              ]
+            }
+          ],
+          "bgp_processes": [
+            {
+              "local_as": 65600,
+              "router_id": "10.60.0.10",
+              "networks": [
+                "10.60.0.10/32"
+              ],
+              "neighbors": {
+                "10.60.1.1": {
+                  "peer_ip": "10.60.1.1",
+                  "remote_as": 65601
+                },
+                "10.60.2.1": {
+                  "peer_ip": "10.60.2.1",
+                  "remote_as": 65602
+                },
+                "10.60.3.1": {
+                  "peer_ip": "10.60.3.1",
+                  "remote_as": 65603
+                }
+              }
+            }
+          ],
+          "multicast": {
+            "vrfs": {
+              "default": {
+                "enabled": true,
+                "rp_config": {
+                  "static_rps": [
+                    {
+                      "rp_addr": "10.60.0.10",
+                      "group_prefixes": [
+                        "239.0.0.0/8"
+                      ]
+                    }
+                  ]
+                }
+              }
+            },
+            "interfaces": {
+              "Ethernet1": {
+                "pim_mode": "sparse"
+              },
+              "Ethernet2": {
+                "pim_mode": "sparse"
+              }
+            }
+          }
+        },
+        "security": {
+          "ipv4_acls": {
+            "RETURN_HTTPS_ONLY": {
+              "name": "RETURN_HTTPS_ONLY",
+              "lines": [
+                {
+                  "sequence": 10,
+                  "action": "permit",
+                  "protocol": "tcp",
+                  "src_ports": [
+                    {
+                      "start": 443,
+                      "end": 443
+                    }
+                  ]
+                },
+                {
+                  "sequence": 20,
+                  "action": "deny",
+                  "protocol": "any"
+                }
+              ]
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "s1-r1",
+      "platform": "NEUTRAL",
+      "neutral": {
+        "system": {
+          "hostname": "s1-r1",
+          "ip_forwarding": true,
+          "device_role": "router"
+        },
+        "interfaces": {
+          "Loopback0": {
+            "name": "Loopback0",
+            "l3": {
+              "ipv4_addresses": [
+                "10.60.0.1/32"
+              ],
+              "ipv6_addresses": [
+                "2001:db8:60::1/128"
+              ]
+            }
+          },
+          "Ethernet0": {
+            "name": "Ethernet0",
+            "mtu": 1500,
+            "l3": {
+              "ipv4_addresses": [
+                "10.60.1.1/30"
+              ],
+              "ipv6_addresses": [
+                "2001:db8:60:1::1/64"
+              ]
+            },
+            "security": {
+              "ingress_ipv4_acl": "STD_ACL"
+            },
+            "protocols": {
+              "bfd": {
+                "enabled": true,
+                "profile": "FAST",
+                "timers": {
+                  "desired_min_tx_ms": 50,
+                  "required_min_rx_ms": 50,
+                  "detect_multiplier": 3
+                }
+              }
+            }
+          }
+        },
+        "routing": {
+          "bfd_profiles": {
+            "FAST": {
+              "name": "FAST",
+              "timers": {
+                "desired_min_tx_ms": 50,
+                "required_min_rx_ms": 50,
+                "detect_multiplier": 3
+              }
+            }
+          },
+          "ospf_processes": [
+            {
+              "process_id": "1",
+              "router_id": "10.60.0.1",
+              "networks": [
+                {
+                  "prefix": "10.60.0.0/16",
+                  "area": 0
+                }
+              ]
+            }
+          ],
+          "bgp_processes": [
+            {
+              "local_as": 65601,
+              "router_id": "10.60.0.1",
+              "networks": [
+                "10.60.0.1/32"
+              ],
+              "neighbors": {
+                "10.60.1.2": {
+                  "peer_ip": "10.60.1.2",
+                  "remote_as": 65600
+                }
+              },
+              "ipv6_unicast": {
+                "networks": [
+                  "2001:db8:60::1/128"
+                ],
+                "activated_neighbors": [
+                  {
+                    "peer_ip": "2001:db8:60:1::2",
+                    "send_community": true
+                  }
+                ]
+              }
+            }
+          ],
+          "multicast": {
+            "vrfs": {
+              "default": {
+                "enabled": true,
+                "rp_config": {
+                  "static_rps": [
+                    {
+                      "rp_addr": "10.60.0.10",
+                      "group_prefixes": [
+                        "239.0.0.0/8"
+                      ]
+                    }
+                  ]
+                }
+              }
+            },
+            "interfaces": {
+              "Ethernet0": {
+                "pim_mode": "sparse",
+                "igmp_enabled": true
+              }
+            },
+            "mbgp": {
+              "neighbors": [
+                {
+                  "peer_ip": "10.60.1.2",
+                  "activate_v4": true
+                }
+              ]
+            },
+            "mvpn_bgp": {
+              "neighbors": [
+                {
+                  "peer_ip": "10.60.1.2",
+                  "activate_v4": true
+                }
+              ]
+            }
+          }
+        },
+        "security": {
+          "ipv4_acls": {
+            "STD_ACL": {
+              "name": "STD_ACL",
+              "lines": [
+                {
+                  "sequence": 10,
+                  "action": "permit",
+                  "protocol": "tcp",
+                  "dst_ports": [
+                    {
+                      "start": 443,
+                      "end": 443
+                    }
+                  ]
+                },
+                {
+                  "sequence": 20,
+                  "action": "deny",
+                  "protocol": "any"
+                }
+              ]
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "s2-r1",
+      "platform": "NEUTRAL",
+      "neutral": {
+        "system": {
+          "hostname": "s2-r1",
+          "ip_forwarding": true,
+          "device_role": "router"
+        },
+        "interfaces": {
+          "Loopback0": {
+            "name": "Loopback0",
+            "l3": {
+              "ipv4_addresses": [
+                "10.60.0.2/32"
+              ],
+              "ipv6_addresses": [
+                "2001:db8:60::2/128"
+              ]
+            }
+          },
+          "Ethernet0": {
+            "name": "Ethernet0",
+            "mtu": 1500,
+            "l3": {
+              "ipv4_addresses": [
+                "10.60.2.1/30"
+              ],
+              "ipv6_addresses": [
+                "2001:db8:60:2::1/64"
+              ]
+            },
+            "security": {
+              "ingress_ipv4_acl": "STD_ACL"
+            },
+            "protocols": {
+              "bfd": {
+                "enabled": true,
+                "profile": "FAST",
+                "timers": {
+                  "desired_min_tx_ms": 50,
+                  "required_min_rx_ms": 50,
+                  "detect_multiplier": 3
+                }
+              }
+            }
+          }
+        },
+        "routing": {
+          "bfd_profiles": {
+            "FAST": {
+              "name": "FAST",
+              "timers": {
+                "desired_min_tx_ms": 50,
+                "required_min_rx_ms": 50,
+                "detect_multiplier": 3
+              }
+            }
+          },
+          "ospf_processes": [
+            {
+              "process_id": "1",
+              "router_id": "10.60.0.2",
+              "networks": [
+                {
+                  "prefix": "10.60.0.0/16",
+                  "area": 0
+                }
+              ]
+            }
+          ],
+          "bgp_processes": [
+            {
+              "local_as": 65602,
+              "router_id": "10.60.0.2",
+              "networks": [
+                "10.60.0.2/32"
+              ],
+              "neighbors": {
+                "10.60.2.2": {
+                  "peer_ip": "10.60.2.2",
+                  "remote_as": 65600
+                }
+              },
+              "ipv6_unicast": {
+                "networks": [
+                  "2001:db8:60::2/128"
+                ],
+                "activated_neighbors": [
+                  {
+                    "peer_ip": "2001:db8:60:2::2",
+                    "send_community": true
+                  }
+                ]
+              }
+            }
+          ],
+          "multicast": {
+            "vrfs": {
+              "default": {
+                "enabled": true,
+                "rp_config": {
+                  "static_rps": [
+                    {
+                      "rp_addr": "10.60.0.10",
+                      "group_prefixes": [
+                        "239.0.0.0/8"
+                      ]
+                    }
+                  ]
+                }
+              }
+            },
+            "interfaces": {
+              "Ethernet0": {
+                "pim_mode": "sparse",
+                "igmp_enabled": true
+              }
+            },
+            "mbgp": {
+              "neighbors": [
+                {
+                  "peer_ip": "10.60.2.2",
+                  "activate_v4": true
+                }
+              ]
+            },
+            "mvpn_bgp": {
+              "neighbors": [
+                {
+                  "peer_ip": "10.60.2.2",
+                  "activate_v4": true
+                }
+              ]
+            }
+          }
+        },
+        "security": {
+          "ipv4_acls": {
+            "STD_ACL": {
+              "name": "STD_ACL",
+              "lines": [
+                {
+                  "sequence": 10,
+                  "action": "permit",
+                  "protocol": "tcp",
+                  "dst_ports": [
+                    {
+                      "start": 443,
+                      "end": 443
+                    }
+                  ]
+                },
+                {
+                  "sequence": 20,
+                  "action": "deny",
+                  "protocol": "any"
+                }
+              ]
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "s3-r1",
+      "platform": "NEUTRAL",
+      "neutral": {
+        "system": {
+          "hostname": "s3-r1",
+          "ip_forwarding": true,
+          "device_role": "router"
+        },
+        "interfaces": {
+          "Loopback0": {
+            "name": "Loopback0",
+            "l3": {
+              "ipv4_addresses": [
+                "10.60.0.3/32"
+              ],
+              "ipv6_addresses": [
+                "2001:db8:60::3/128"
+              ]
+            }
+          },
+          "Ethernet0": {
+            "name": "Ethernet0",
+            "mtu": 1500,
+            "l3": {
+              "ipv4_addresses": [
+                "10.60.3.1/30"
+              ],
+              "ipv6_addresses": [
+                "2001:db8:60:3::1/64"
+              ]
+            },
+            "protocols": {
+              "bfd": {
+                "enabled": true,
+                "profile": "FAST",
+                "timers": {
+                  "desired_min_tx_ms": 50,
+                  "required_min_rx_ms": 50,
+                  "detect_multiplier": 3
+                }
+              }
+            }
+          },
+          "Ethernet9": {
+            "name": "Ethernet9",
+            "l3": {
+              "ipv4_addresses": [
+                "10.60.99.1/24"
+              ]
+            }
+          }
+        },
+        "routing": {
+          "bfd_profiles": {
+            "FAST": {
+              "name": "FAST",
+              "timers": {
+                "desired_min_tx_ms": 50,
+                "required_min_rx_ms": 50,
+                "detect_multiplier": 3
+              }
+            }
+          },
+          "ospf_processes": [
+            {
+              "process_id": "1",
+              "router_id": "10.60.0.3",
+              "networks": [
+                {
+                  "prefix": "10.60.0.0/16",
+                  "area": 0
+                }
+              ]
+            }
+          ],
+          "bgp_processes": [
+            {
+              "local_as": 65603,
+              "router_id": "10.60.0.3",
+              "networks": [
+                "10.60.0.3/32"
+              ],
+              "neighbors": {
+                "10.60.3.2": {
+                  "peer_ip": "10.60.3.2",
+                  "remote_as": 65600
+                }
+              },
+              "ipv6_unicast": {
+                "networks": [
+                  "2001:db8:60::3/128"
+                ],
+                "activated_neighbors": [
+                  {
+                    "peer_ip": "2001:db8:60:3::2",
+                    "send_community": true
+                  }
+                ]
+              }
+            }
+          ],
+          "multicast": {
+            "vrfs": {
+              "default": {
+                "enabled": true,
+                "rp_config": {
+                  "static_rps": [
+                    {
+                      "rp_addr": "10.60.0.10",
+                      "group_prefixes": [
+                        "239.0.0.0/8"
+                      ]
+                    }
+                  ]
+                }
+              }
+            },
+            "interfaces": {
+              "Ethernet0": {
+                "pim_mode": "sparse",
+                "igmp_enabled": true
+              }
+            },
+            "mbgp": {
+              "neighbors": [
+                {
+                  "peer_ip": "10.60.3.2",
+                  "activate_v4": true
+                }
+              ]
+            },
+            "mvpn_bgp": {
+              "neighbors": [
+                {
+                  "peer_ip": "10.60.3.2",
+                  "activate_v4": true
+                }
+              ]
+            }
+          }
+        },
+        "security": {
+          "ipv4_acls": {}
+        }
+      }
+    }
+  ],
+  "layer1_edges": [
+    {
+      "node1": "s0-hub",
+      "iface1": "Ethernet1",
+      "node2": "s1-r1",
+      "iface2": "Ethernet0"
+    },
+    {
+      "node1": "s0-hub",
+      "iface1": "Ethernet2",
+      "node2": "s2-r1",
+      "iface2": "Ethernet0"
+    },
+    {
+      "node1": "s0-hub",
+      "iface1": "Ethernet3",
+      "node2": "s3-r1",
+      "iface2": "Ethernet0"
+    }
+  ],
+  "checks": [
+    {
+      "id": "W4-SITE-SYM",
+      "category": "hygiene",
+      "severity": "medium",
+      "description": "Site symmetry detects s3 as snowflake vs canonical cohort s1/s2",
+      "question": "site_symmetry",
+      "params": {
+        "nodes": [
+          "s1-r1",
+          "s2-r1",
+          "s3-r1"
+        ],
+        "site_delimiter": "-",
+        "snowflake_max_size": 1
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "id": "W4-OUTLIERS-NAME",
+      "category": "hygiene",
+      "severity": "medium",
+      "description": "Outliers same_name checks STD_ACL consistency",
+      "question": "outliers",
+      "params": {
+        "nodes": [
+          "s1-r1",
+          "s2-r1",
+          "s3-r1"
+        ],
+        "hypothesis": "same_name",
+        "structure_types": [
+          "ipv4_acl"
+        ]
+      },
+      "expect": {
+        "min_rows": 0
+      }
+    },
+    {
+      "id": "W4-RESILIENCY-BFD",
+      "category": "resiliency",
+      "severity": "high",
+      "description": "Resiliency scanner evaluates BFD detection timers",
+      "question": "resiliency_issues",
+      "params": {
+        "nodes": [
+          "s1-r1",
+          "s2-r1",
+          "s3-r1"
+        ],
+        "max_detection_ms": 100,
+        "max_recovery_ms": 300
+      },
+      "expect": {
+        "min_rows": 0
+      }
+    },
+    {
+      "id": "W4-BIDIR-IFACE",
+      "category": "forwarding",
+      "severity": "high",
+      "description": "Bidirectional reachability from interface with return-path ACL filtering",
+      "question": "bidirectional_reachability",
+      "params": {
+        "start_node": "s0-hub",
+        "start_interface": "Ethernet3",
+        "enter_interface": true,
+        "dst_ips": [
+          "10.60.0.1/32"
+        ],
+        "protocol": "tcp",
+        "require_return_success": true
+      },
+      "expect": {
+        "min_rows": 0
+      }
+    },
+    {
+      "id": "W4-BIDIR-NO-RET",
+      "category": "forwarding",
+      "severity": "medium",
+      "description": "Bidirectional reachability with require_return_success=false",
+      "question": "bidirectional_reachability",
+      "params": {
+        "start_node": "s0-hub",
+        "start_interface": "Ethernet3",
+        "enter_interface": true,
+        "dst_ips": [
+          "10.60.0.1/32"
+        ],
+        "protocol": "tcp",
+        "require_return_success": false
+      },
+      "expect": {
+        "min_rows": 0
+      }
+    },
+    {
+      "id": "W4-MCAST-SPT",
+      "category": "multicast",
+      "severity": "medium",
+      "description": "Multicast SPT tree",
+      "question": "multicast_tree",
+      "params": {
+        "start_node": "s1-r1",
+        "source": "10.60.1.1",
+        "group": "239.1.1.1",
+        "phase": "spt"
+      },
+      "expect": {
+        "min_rows": 0
+      }
+    },
+    {
+      "id": "W4-MCAST-RPT",
+      "category": "multicast",
+      "severity": "medium",
+      "description": "Multicast RPT tree",
+      "question": "multicast_tree",
+      "params": {
+        "start_node": "s1-r1",
+        "source": "10.60.1.1",
+        "group": "239.1.1.1",
+        "phase": "rpt"
+      },
+      "expect": {
+        "min_rows": 0
+      }
+    },
+    {
+      "id": "W4-MCAST-BOTH",
+      "category": "multicast",
+      "severity": "medium",
+      "description": "Multicast SPT+RPT tree",
+      "question": "multicast_tree",
+      "params": {
+        "start_node": "s1-r1",
+        "source": "10.60.1.1",
+        "group": "239.1.1.1",
+        "phase": "both"
+      },
+      "expect": {
+        "min_rows": 0
+      }
+    },
+    {
+      "id": "W4-MCAST-RPF",
+      "category": "multicast",
+      "severity": "medium",
+      "description": "Multicast RPF audit",
+      "question": "multicast_rpf_audit",
+      "params": {},
+      "expect": {
+        "min_rows": 0
+      }
+    },
+    {
+      "id": "W4-MCAST-RP",
+      "category": "multicast",
+      "severity": "medium",
+      "description": "Multicast RP status",
+      "question": "multicast_rp_status",
+      "params": {},
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "id": "W4-MVPN-PMSI",
+      "category": "multicast",
+      "severity": "medium",
+      "description": "MVPN PMSI status",
+      "question": "mvpn_pmsi_status",
+      "params": {},
+      "expect": {
+        "min_rows": 0
+      }
+    },
+    {
+      "id": "W4-EVPN-SMET",
+      "category": "multicast",
+      "severity": "medium",
+      "description": "EVPN multicast SMET",
+      "question": "evpn_multicast_smet",
+      "params": {},
+      "expect": {
+        "min_rows": 0
+      }
+    },
+    {
+      "id": "W4-MPLS-LFIB",
+      "category": "mpls",
+      "severity": "info",
+      "description": "MPLS LFIB",
+      "question": "mpls_lfib",
+      "params": {},
+      "expect": {
+        "min_rows": 0
+      }
+    },
+    {
+      "id": "W4-TILFA",
+      "category": "mpls",
+      "severity": "info",
+      "description": "TI-LFA backups",
+      "question": "ti_lfa_backups",
+      "params": {},
+      "expect": {
+        "min_rows": 0
+      }
+    },
+    {
+      "id": "W4-MPLS-TE",
+      "category": "mpls",
+      "severity": "info",
+      "description": "MPLS TE tunnels",
+      "question": "mpls_te_tunnels",
+      "params": {},
+      "expect": {
+        "min_rows": 0
+      }
+    },
+    {
+      "id": "W4-SRV6-LOC",
+      "category": "srv6",
+      "severity": "info",
+      "description": "SRv6 locators",
+      "question": "srv6_locators",
+      "params": {},
+      "expect": {
+        "min_rows": 0
+      }
+    },
+    {
+      "id": "W4-SRV6-SID",
+      "category": "srv6",
+      "severity": "info",
+      "description": "SRv6 SID table",
+      "question": "srv6_sid_table",
+      "params": {},
+      "expect": {
+        "min_rows": 0
+      }
+    },
+    {
+      "id": "W4-SRV6-TE",
+      "category": "srv6",
+      "severity": "info",
+      "description": "SRv6 TE policies",
+      "question": "srv6_te_policies",
+      "params": {},
+      "expect": {
+        "min_rows": 0
+      }
+    },
+    {
+      "id": "W4-SRV6-TILFA",
+      "category": "srv6",
+      "severity": "info",
+      "description": "SRv6 TI-LFA backups",
+      "question": "srv6_ti_lfa_backups",
+      "params": {},
+      "expect": {
+        "min_rows": 0
+      }
+    },
+    {
+      "id": "W4-TF-OK",
+      "category": "security",
+      "severity": "medium",
+      "description": "TestFiltersChecked validates normal flow",
+      "question": "test_filters_checked",
+      "params": {
+        "nodes": [
+          "s1-r1"
+        ],
+        "filters": [
+          "STD_ACL"
+        ],
+        "src_ip": "10.60.1.2",
+        "dst_ip": "10.60.0.1",
+        "protocol": "tcp",
+        "dst_port": 443
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    }
+  ],
+  "perturbations": [
+    {
+      "id": "pert-mcast-v6-merge",
+      "merge_neutrals": {
+        "s1-r1": {
+          "routing": {
+            "bgp_processes": [
+              {
+                "local_as": 65601,
+                "ipv6_unicast": {
+                  "networks": [
+                    "2001:db8:60:1::/64"
+                  ],
+                  "activated_neighbors": [
+                    {
+                      "peer_ip": "2001:db8:60:1::2",
+                      "next_hop_self": true
+                    },
+                    {
+                      "peer_ip": "2001:db8:60:9::2",
+                      "send_community": true
+                    }
+                  ]
+                }
+              }
+            ],
+            "multicast": {
+              "vrfs": {
+                "default": {
+                  "enabled": true,
+                  "rp_config": {
+                    "static_rps": [
+                      {
+                        "rp_addr": "10.60.0.10",
+                        "group_prefixes": [
+                          "239.2.0.0/16"
+                        ]
+                      }
+                    ]
+                  }
+                }
+              },
+              "interfaces": {
+                "Loopback0": {
+                  "pim_mode": "sparse"
+                }
+              },
+              "mbgp": {
+                "neighbors": [
+                  {
+                    "peer_ip": "10.60.1.2",
+                    "activate_v6": true
+                  },
+                  {
+                    "peer_ip": "10.60.9.2",
+                    "activate_v4": true
+                  }
+                ]
+              },
+              "mvpn_bgp": {
+                "neighbors": [
+                  {
+                    "peer_ip": "10.60.1.2",
+                    "activate_v6": true
+                  },
+                  {
+                    "peer_ip": "10.60.9.2",
+                    "activate_v4": true
+                  }
+                ]
+              }
+            }
+          }
+        }
+      },
+      "checks": [
+        {
+          "id": "W4-PERT-RP",
+          "category": "multicast",
+          "severity": "medium",
+          "description": "Verify multicast RP status after multicast merge_neutrals",
+          "question": "multicast_rp_status",
+          "params": {},
+          "expect": {
+            "min_rows": 1
+          }
+        }
+      ]
+    }
+  ]
+}

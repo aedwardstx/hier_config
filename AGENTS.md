@@ -114,7 +114,10 @@ These are enforced by CI and by reviewers; violations block merges:
    `tests/parity/`, and shared Rust/Python round-trips in `testdata/cases/`.
    Moving a test to Rust requires identified equivalent assertions, not just a
    skip marker. Python coverage has a 95% floor; the separate Rust-core gate
-   currently has a 90% floor. Never lower either gate.
+   currently has a 90% floor. Never lower either gate. Whenever a codec is
+   updated, add or update a synthetic scenario test under
+   `testdata/scenarios/native/` (using non-confidential data) and run
+   `cargo test --locked -p hier_config_questions --test declarative_scenarios`.
 6. **Rules containers**: fields on `HConfigDriverRules` use named module-level default factory functions, not lambdas.
 7. **v3 compatibility**: the v3 names restored in `hier_config/constructors.py`,
    `utils.py`, `models.py`, `root.py`, and `child.py` are a permanent supported
@@ -125,6 +128,7 @@ These are enforced by CI and by reviewers; violations block merges:
 9. **Commits**: imperative mood, subject ≤72 characters, body explains *why* (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 10. **Docs**: public API or driver behavior changes must update `docs/`; new pages must be added to `mkdocs.yml` nav; never move a page without a redirect entry.
 11. **Dependencies**: no new runtime dependencies without prior discussion in an issue.
+12. **Module & Crate Size Guardrails**: no source or test file may exceed `4,500` lines and no Rust crate `src/` directory may exceed `35,000` lines (enforced by `scripts/check_max_file_lines.py` in `scripts/build.py lint` and CI). Split crates along clean acyclic domain boundaries and import directly from the canonical owning crate — do not add pass-through re-export facades.
 
 ## Task → Documentation Map
 
@@ -149,4 +153,4 @@ These are enforced by CI and by reviewers; violations block merges:
 - [ ] Docs updated if public API or driver behavior changed; `mkdocs build --strict` passes if docs touched.
 - [ ] Commit messages follow CONTRIBUTING.md style.
 
-Claude Code users: run the `hier-config-review` skill (in `.claude/skills/`) to check all of the above automatically. Two more repo skills cover common workflows: `hier-config-new-driver` (scaffold support for a new platform) and `hier-config-troubleshoot` (diagnose wrong remediation/parsing output). Other agents can follow the same workflows via the docs those skills reference ([docs/dev/creating-drivers.md](docs/dev/creating-drivers.md) and the troubleshooting symptom table in the skill files, which are plain markdown).
+Claude Code users: run the `hier-config-review` skill (in `.claude/skills/`) to check all of the above automatically. Three more repo skills cover common workflows: `hier-config-new-driver` (scaffold support for a new platform), `hier-config-troubleshoot` (diagnose wrong remediation/parsing output), and `hier-config-codec-gap-audit` (audit unmodeled residual commands and close bidirectional codec gaps). Other agents can follow the same workflows via the docs those skills reference ([docs/dev/creating-drivers.md](docs/dev/creating-drivers.md) and the troubleshooting symptom table in the skill files, which are plain markdown).

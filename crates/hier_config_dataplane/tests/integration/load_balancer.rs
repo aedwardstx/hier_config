@@ -1,0 +1,429 @@
+//! Integration tests for VIP / Pool load balancing: multi-backend fan-out,
+//! `TrackEvaluator` health pruning, SNAT automap/pool, source-filter ACLs,
+//! symbolic BDD equivalence, and F5/A10/`HAProxy` codec end-to-end parsing.
+
+use std::collections::BTreeSet;
+use std::net::{IpAddr, Ipv4Addr};
+
+use hier_config_codecs::{
+    LbVendor, emit_lb_config, parse_a10_slb, parse_f5_bigip_lb, parse_haproxy_lb, parse_lb_config,
+};
+use hier_config_dataplane::{
+    Dataplane, FlowDisposition, StartLocation, SymbolicReachabilityEngine, Trace, TraceHopStep,
+    TracerouteEngine,
+};
+use hier_config_ir::{
+    AclAction, AclLine, IpAccessList, IpProtocol, LbAlgorithm, LoadBalancerPool, NeutralConfig,
+    PoolMember, PortRange as IrPortRange, SnatMode, TrackKind, TrackObject, VirtualServer,
+};
+use hier_config_route_arena::TrackEvaluator;
+use hier_config_symbolic::{BddArena, Flow, HeaderSpace, TcpFlags};
+use hier_config_topology::{HostEndpoint, NetworkSnapshot};
+
+use crate::common::{
+    assert_traces_disp, assert_witnesses_reproduce, bdd_and_all, bdd_dst_port, bdd_dst_v4,
+    bdd_proto, bdd_src_v4, empty_acl_line, flow_with, from_model, host_v4, hs_v6, insert_acl,
+    ip4 as v4, model_with_ifaces, sym_reach, v4_pfx, v6_addr, v6_pfx,
+};
+
+const fn vip_flow(src_last: u8) -> Flow {
+    flow_with(
+        v4(192, 0, 2, src_last),
+        v4(203, 0, 113, 10),
+        6,
+        49152,
+        443,
+        TcpFlags::NONE,
+    )
+}
+
+fn allow_lb_snat_acl() -> IpAccessList {
+    IpAccessList {
+        name: "ALLOW_LB_SNAT".to_string(),
+        lines: vec![AclLine {
+            sequence: Some(10),
+            protocol: IpProtocol::Tcp,
+            src_prefix: Some(v4_pfx("198.51.100.1/32")),
+            dst_ports: vec![IrPortRange::single(8080)],
+            ..empty_acl_line(AclAction::Permit)
+        }],
+    }
+}
+
+fn make_backend_hosts(backend_ingress_acl: Option<IpAccessList>) -> (HostEndpoint, HostEndpoint) {
+    let make = |name, cidr, acl| {
+        let mut h = host_v4(name, cidr, Ipv4Addr::new(198, 51, 100, 1));
+        h.ingress_ipv4_acl = acl;
+        h
+    };
+    (
+        make("srv1", "198.51.100.11/24", backend_ingress_acl.clone()),
+        make("srv2", "198.51.100.12/24", backend_ingress_acl),
+    )
+}
+
+fn build_lb_topology(
+    snat: SnatMode,
+    source_filter_acl: Option<&str>,
+    backend_ingress_acl: Option<IpAccessList>,
+) -> NetworkSnapshot {
+    let mut lb = model_with_ifaces(
+        "lb1",
+        &[
+            ("Ethernet1", "203.0.113.1/24"),
+            ("Ethernet2", "198.51.100.1/24"),
+        ],
+    );
+
+    for (id, ip) in [(10u32, v4(198, 51, 100, 11)), (20, v4(198, 51, 100, 12))] {
+        lb.routing.track_objects.insert(
+            id,
+            TrackObject {
+                id,
+                kind: TrackKind::IpSlaReachability {
+                    sla_id: id,
+                    target: Some(ip),
+                },
+                default_up: true,
+            },
+        );
+    }
+
+    if let Some(acl_name) = source_filter_acl {
+        insert_acl(
+            &mut lb,
+            acl_name,
+            vec![AclLine {
+                sequence: Some(10),
+                protocol: IpProtocol::Tcp,
+                src_prefix: Some(v4_pfx("192.0.2.0/25")),
+                ..empty_acl_line(AclAction::Permit)
+            }],
+        );
+    }
+
+    let mut pool = LoadBalancerPool::new("web-pool");
+    pool.algorithm = LbAlgorithm::RoundRobin;
+    pool.health_monitor = Some("http".to_string());
+    pool.members.push(
+        PoolMember::new(v4(198, 51, 100, 11), 8080)
+            .with_weight(2)
+            .with_track_id(10),
+    );
+    pool.members
+        .push(PoolMember::new(v4(198, 51, 100, 12), 8080).with_track_id(20));
+    lb.services_mut().lb_pools.insert(pool.name.clone(), pool);
+
+    let mut vs = VirtualServer::new("web-vip", v4(203, 0, 113, 10), "web-pool");
+    vs.vip_port = Some(443);
+    vs.protocol = Some(6);
+    vs.snat = snat;
+    vs.source_filter_acl = source_filter_acl.map(str::to_string);
+    lb.services_mut()
+        .virtual_servers
+        .insert(vs.name.clone(), vs);
+
+    let (srv1, srv2) = make_backend_hosts(backend_ingress_acl);
+    NetworkSnapshot::new()
+        .with_device("lb1", from_model(lb))
+        .with_host(srv1)
+        .with_host(srv2)
+}
+
+fn assert_all_accepted_with_snat(traces: &[Trace], expected_snat: IpAddr) {
+    assert_eq!(traces.len(), 2);
+    for trace in traces {
+        assert_eq!(trace.disposition, FlowDisposition::Accepted);
+        let saw_snat = trace.hops.iter().any(|h| {
+            h.steps.iter().any(|s| {
+                matches!(
+                    s,
+                    TraceHopStep::LoadBalanced { snat_ip: Some(ip), .. } if *ip == expected_snat
+                )
+            })
+        });
+        assert!(saw_snat, "expected snat_ip {expected_snat} in trace");
+    }
+}
+
+#[test]
+fn multi_backend_vip_fan_out_and_dnat() {
+    let dp = Dataplane::from_snapshot(&build_lb_topology(SnatMode::None, None, None));
+    let start = StartLocation::interface("lb1", "Ethernet1");
+    let flow = vip_flow(10);
+
+    let traces = TracerouteEngine::new(&dp).trace(&start, flow);
+    assert_traces_disp(&traces, 2, FlowDisposition::Accepted);
+
+    let mut reached_members = BTreeSet::new();
+    let mut final_nodes = BTreeSet::new();
+    for trace in &traces {
+        for step in trace.hops.iter().flat_map(|h| &h.steps) {
+            if let TraceHopStep::LoadBalanced {
+                virtual_server,
+                pool,
+                vip,
+                member_ip,
+                member_port,
+                snat_ip,
+            } = step
+            {
+                assert_eq!(
+                    (virtual_server.as_str(), pool.as_str()),
+                    ("web-vip", "web-pool")
+                );
+                assert_eq!(
+                    (*vip, *member_port, *snat_ip),
+                    (v4(203, 0, 113, 10), 8080, None)
+                );
+                reached_members.insert(*member_ip);
+            }
+        }
+        final_nodes.insert(trace.hops.last().expect("final hop").node.clone());
+    }
+
+    assert_eq!(
+        reached_members,
+        BTreeSet::from([v4(198, 51, 100, 11), v4(198, 51, 100, 12)])
+    );
+    assert_eq!(
+        final_nodes,
+        BTreeSet::from(["srv1".to_string(), "srv2".to_string()])
+    );
+}
+
+#[test]
+fn unhealthy_member_pruning_via_track_evaluator() {
+    let snapshot = build_lb_topology(SnatMode::None, None, None);
+    let start = StartLocation::interface("lb1", "Ethernet1");
+    let flow = vip_flow(10);
+
+    // Mark track 20 (srv2) down -> only srv1 should be reached.
+    let dp_one_down = Dataplane::from_snapshot_with_tracks(
+        &snapshot,
+        &TrackEvaluator::new().with_override(20, false),
+    );
+    let traces = TracerouteEngine::new(&dp_one_down).trace(&start, flow);
+    assert_eq!(traces.len(), 1);
+    assert_eq!(traces[0].disposition, FlowDisposition::Accepted);
+    assert_eq!(traces[0].hops.last().expect("hop").node, "srv1");
+
+    // Mark both tracks down -> zero healthy members -> NoRoute drop.
+    let dp_all_down = Dataplane::from_snapshot_with_tracks(
+        &snapshot,
+        &TrackEvaluator::new()
+            .with_override(10, false)
+            .with_override(20, false),
+    );
+    let traces_down = TracerouteEngine::new(&dp_all_down).trace(&start, flow);
+    assert_eq!(traces_down.len(), 1);
+    assert_eq!(traces_down[0].disposition, FlowDisposition::NoRoute);
+}
+
+#[test]
+fn snat_automap_and_snat_pool_rewrite_source_ip() {
+    let backend_acl = allow_lb_snat_acl();
+    let start = StartLocation::interface("lb1", "Ethernet1");
+    let flow = vip_flow(42);
+
+    let dp_no_snat = Dataplane::from_snapshot(&build_lb_topology(
+        SnatMode::None,
+        None,
+        Some(backend_acl.clone()),
+    ));
+    let traces_no_snat = TracerouteEngine::new(&dp_no_snat).trace(&start, flow);
+    assert_traces_disp(&traces_no_snat, 2, FlowDisposition::DeniedIn);
+
+    let dp_automap = Dataplane::from_snapshot(&build_lb_topology(
+        SnatMode::Automap,
+        None,
+        Some(backend_acl),
+    ));
+    assert_all_accepted_with_snat(
+        &TracerouteEngine::new(&dp_automap).trace(&start, flow),
+        v4(198, 51, 100, 1),
+    );
+
+    let pool_snat_ip = v4(198, 51, 100, 250);
+    let dp_pool =
+        Dataplane::from_snapshot(&build_lb_topology(SnatMode::Pool(pool_snat_ip), None, None));
+    assert_all_accepted_with_snat(
+        &TracerouteEngine::new(&dp_pool).trace(&start, flow),
+        pool_snat_ip,
+    );
+}
+
+#[test]
+fn symbolic_bdd_equivalence_and_differential_failover() {
+    let snapshot = build_lb_topology(
+        SnatMode::Automap,
+        Some("VIP_SRC_ACL"),
+        Some(allow_lb_snat_acl()),
+    );
+    let dp_healthy = Dataplane::from_snapshot(&snapshot);
+    let start = StartLocation::interface("lb1", "Ethernet1");
+
+    let mut arena = BddArena::new();
+    let parts = [
+        bdd_dst_v4(&mut arena, "203.0.113.10/32"),
+        bdd_proto(&mut arena, 6),
+        bdd_dst_port(&mut arena, 443),
+        bdd_src_v4(&mut arena, "192.0.2.0/24"),
+    ];
+    let constraint = bdd_and_all(&mut arena, &parts);
+
+    let sym_res = sym_reach(&dp_healthy, &mut arena, &start, constraint);
+
+    // 192.0.2.0/25 should be Accepted; 192.0.2.128/25 should be DeniedIn by source_filter_acl.
+    assert!(!sym_res.bdd_for(FlowDisposition::Accepted).is_false());
+    assert!(!sym_res.bdd_for(FlowDisposition::DeniedIn).is_false());
+
+    assert_witnesses_reproduce(&dp_healthy, &start, &arena, &sym_res);
+
+    // Differential reachability: fail both backend tracks and verify decreased_reachability.
+    let dp_down = Dataplane::from_snapshot_with_tracks(
+        &snapshot,
+        &TrackEvaluator::new()
+            .with_override(10, false)
+            .with_override(20, false),
+    );
+    let diff = SymbolicReachabilityEngine::differential_reachability(
+        &mut arena,
+        &dp_healthy,
+        &dp_down,
+        &start,
+        constraint,
+        &[FlowDisposition::Accepted],
+    )
+    .expect("diff");
+    assert!(diff.increased_reachability.is_false());
+    assert!(!diff.decreased_reachability.is_false());
+    let lost = diff.decreased_witness(&arena).expect("lost flow witness");
+    let t_ok = TracerouteEngine::new(&dp_healthy).trace(&start, lost);
+    let t_dn = TracerouteEngine::new(&dp_down).trace(&start, lost);
+    assert!(
+        t_ok.iter()
+            .any(|t| t.disposition == FlowDisposition::Accepted)
+    );
+    assert!(
+        t_dn.iter()
+            .all(|t| t.disposition == FlowDisposition::NoRoute)
+    );
+}
+
+fn assert_vendor_lb_end_to_end(vendor: LbVendor, text: &str) {
+    let mut lb = model_with_ifaces(
+        "lb1",
+        &[
+            ("Ethernet1", "203.0.113.1/24"),
+            ("Ethernet2", "198.51.100.1/24"),
+        ],
+    );
+
+    parse_lb_config(vendor, text, &mut lb);
+    let emitted = emit_lb_config(vendor, &lb);
+    let mut reparsed = NeutralConfig::new();
+    match vendor {
+        LbVendor::F5Bigip => parse_f5_bigip_lb(&emitted, &mut reparsed),
+        LbVendor::A10Acos => parse_a10_slb(&emitted, &mut reparsed),
+        LbVendor::HaProxy => parse_haproxy_lb(&emitted, &mut reparsed),
+    }
+    assert_eq!(lb.lb_pools(), reparsed.lb_pools(), "vendor={vendor:?}");
+    assert_eq!(
+        lb.virtual_servers(),
+        reparsed.virtual_servers(),
+        "vendor={vendor:?}"
+    );
+
+    let (srv1, srv2) = make_backend_hosts(None);
+    let snap = NetworkSnapshot::new()
+        .with_device("lb1", from_model(lb))
+        .with_host(srv1)
+        .with_host(srv2);
+    let dp = Dataplane::from_snapshot(&snap);
+    let traces = TracerouteEngine::new(&dp)
+        .trace(&StartLocation::interface("lb1", "Ethernet1"), vip_flow(5));
+    assert_traces_disp(&traces, 2, FlowDisposition::Accepted);
+}
+
+#[test]
+fn f5_a10_haproxy_codecs_end_to_end_dataplane() {
+    let f5_text = "ltm pool web-pool {\n    load-balancing-mode round-robin\n    monitor http\n    members {\n        198.51.100.11:8080 {\n            address 198.51.100.11\n        }\n        198.51.100.12:8080 {\n            address 198.51.100.12\n        }\n    }\n}\n\
+        ltm virtual web-vip {\n    destination 203.0.113.10:443\n    ip-protocol tcp\n    pool web-pool\n    source-address-translation {\n        type automap\n    }\n}\n";
+    let a10_text = "slb server srv1 198.51.100.11\nslb server srv2 198.51.100.12\n\
+        slb service-group web-pool tcp\n    method round-robin\n    health-check http\n    member srv1 8080\n    member srv2 8080\n\
+        slb virtual-server web-vip 203.0.113.10\n    port 443 tcp\n        service-group web-pool\n        source-nat auto\n";
+    let haproxy_text = "frontend web-vip\n    bind 203.0.113.10:443\n    mode tcp\n    source automap\n    default_backend web-pool\n\n\
+        backend web-pool\n    balance roundrobin\n    option httpchk\n    server srv1 198.51.100.11:8080 check\n    server srv2 198.51.100.12:8080 check\n";
+
+    for (vendor, text) in [
+        (LbVendor::F5Bigip, f5_text),
+        (LbVendor::A10Acos, a10_text),
+        (LbVendor::HaProxy, haproxy_text),
+    ] {
+        assert_vendor_lb_end_to_end(vendor, text);
+    }
+}
+
+#[test]
+fn ipv6_vip_automap_and_unroutable_member_edge_cases() {
+    let mut lb = model_with_ifaces(
+        "lb6",
+        &[
+            ("Ethernet1", "2001:db8:1::1/64"),
+            ("Ethernet2", "2001:db8:2::1/64"),
+        ],
+    );
+
+    let srv6_ip = IpAddr::V6(v6_addr("2001:db8:2::11"));
+    let unroutable_ip = IpAddr::V6(v6_addr("2001:db8:99::99"));
+    let vip6 = IpAddr::V6(v6_addr("2001:db8:1::10"));
+
+    let mut pool = LoadBalancerPool::new("v6-pool");
+    pool.members.push(PoolMember::new(srv6_ip, 0));
+    pool.members.push(PoolMember::new(unroutable_ip, 8080));
+    lb.services_mut().lb_pools.insert(pool.name.clone(), pool);
+
+    let mut vs = VirtualServer::new("v6-vip", vip6, "v6-pool");
+    vs.snat = SnatMode::Automap;
+    lb.services_mut()
+        .virtual_servers
+        .insert(vs.name.clone(), vs);
+
+    let mut disabled_vs = VirtualServer::new("disabled-vip", v4(203, 0, 113, 99), "missing-pool");
+    disabled_vs.enabled = false;
+    lb.services_mut()
+        .virtual_servers
+        .insert(disabled_vs.name.clone(), disabled_vs);
+
+    let mut srv6 = HostEndpoint::new("srv6", "eth0");
+    srv6.ipv6_addresses.push(v6_pfx("2001:db8:2::11/64"));
+
+    let snap = NetworkSnapshot::new()
+        .with_device("lb6", from_model(lb))
+        .with_host(srv6);
+    let dp = Dataplane::from_snapshot(&snap);
+    let start = StartLocation::interface("lb6", "Ethernet1");
+
+    let client_v6 = IpAddr::V6(v6_addr("2001:db8:1::50"));
+    let flow6 = flow_with(client_v6, vip6, 6, 50000, 443, TcpFlags::NONE);
+    let traces = TracerouteEngine::new(&dp).trace(&start, flow6);
+    assert_eq!(traces.len(), 2);
+    assert!(
+        traces
+            .iter()
+            .any(|t| t.disposition == FlowDisposition::Accepted)
+    );
+    assert!(
+        traces
+            .iter()
+            .any(|t| t.disposition == FlowDisposition::NoRoute)
+    );
+
+    let mut arena = BddArena::new();
+    let dst_bdd =
+        HeaderSpace::encode_dst_ipv6_prefix(&mut arena, hs_v6("2001:db8:1::10/128")).expect("dst");
+    let sym = sym_reach(&dp, &mut arena, &start, dst_bdd);
+    assert!(!sym.bdd_for(FlowDisposition::Accepted).is_false());
+    assert!(!sym.bdd_for(FlowDisposition::NoRoute).is_false());
+}

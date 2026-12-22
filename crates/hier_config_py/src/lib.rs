@@ -2,7 +2,9 @@
 
 // `#[pymethods]` receivers must be owned `PyRef<'_, Self>` values to access
 // base class fields via `.as_ref()`, so clippy's `needless_pass_by_value` is unactionable.
-#![allow(clippy::needless_pass_by_value)]
+// Similarly, PyO3 exposes internal module and method names with a leading underscore
+// (such as `_hier_config_rust`, `_load_native`, and `_rebuild`).
+#![allow(clippy::needless_pass_by_value, clippy::used_underscore_items)]
 
 // Apart from the stub generator entry point, the extension's Rust modules remain
 // crate-private. Keeping them private lets
@@ -12,9 +14,14 @@ pub(crate) mod base;
 pub(crate) mod child;
 pub(crate) mod children;
 pub(crate) mod comments;
+pub(crate) mod credentials;
 pub(crate) mod errors;
 pub(crate) mod formats;
+pub(crate) mod lazy_snapshot;
+pub(crate) mod neutral;
+pub(crate) mod questions;
 pub(crate) mod root;
+pub(crate) mod topology;
 pub(crate) mod tree;
 pub(crate) mod view;
 pub(crate) mod workflow;
@@ -24,8 +31,22 @@ use pyo3::prelude::*;
 use base::PyHConfigBase;
 use child::PyHConfigChild;
 use children::{PyHConfigChildren, PyHConfigChildrenIter};
-use errors::{DuplicateChildError, HierConfigError, InvalidConfigError};
+use errors::{DuplicateChildError, HierConfigError, InvalidConfigError, UnmodeledResidualError};
+use lazy_snapshot::PyLazySnapshot;
+use neutral::{
+    PyAclView, PyAclsView, PyBgpProcessView, PyDeviceConfig, PyInterfaceView, PyInterfacesView,
+    PyManagementView, PyNeutralConfig, PyOspfProcessView, PyOverlaysView, PyPolicyView,
+    PyPrefixListView, PyPrefixListsView, PyQosPolicyMapView, PyQosPolicyMapsView,
+    PyRoutePoliciesView, PyRoutePolicyView, PyRoutingView, PySecurityView, PySemanticDiff,
+    PySemanticDiffEntry, PyServicesView, PySwitchingView, PySystemView, PyVlanView, PyVlansView,
+    PyVrfView, PyVrfsView,
+};
+use questions::{
+    PyAnswerTable, PyAssertionResult, PyAuditFinding, PyAuditReport, PyFlow, PyNetworkAuditSuite,
+    PyTrace,
+};
 use root::PyHConfig;
+use topology::PyNetworkSnapshot;
 
 /// Gather the stub metadata registered alongside the native Python bindings.
 ///
@@ -79,6 +100,22 @@ pyo3_stub_gen::module_variable!("hier_config._hier_config_rust", "__version__", 
 // its own allocators.
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
+/// Triggers a forced `mimalloc` collection pass to return freed transient
+/// parsing and lowering segments to the operating system immediately.
+#[allow(unsafe_code)]
+pub(crate) fn purge_allocator() {
+    unsafe extern "C" {
+        fn mi_collect(force: bool);
+    }
+    // SAFETY: `mi_collect(true)` is exported by the linked `libmimalloc-sys`
+    // static library and is a thread-safe maintenance call with no pointer
+    // arguments or aliasing preconditions; `MiMalloc` is the active global
+    // allocator in this crate.
+    unsafe {
+        mi_collect(true);
+    }
+}
 
 /// Returns the canonical platform rules JSON for a given platform name or ID.
 #[pyo3_stub_gen::derive::gen_stub_pyfunction(module = "hier_config._hier_config_rust")]
@@ -159,6 +196,10 @@ fn _hier_config_rust(m: &Bound<'_, PyModule>) -> PyResult<()> {
         "InvalidConfigError",
         m.py().get_type::<InvalidConfigError>(),
     )?;
+    m.add(
+        "UnmodeledResidualError",
+        m.py().get_type::<UnmodeledResidualError>(),
+    )?;
     m.add_function(wrap_pyfunction!(get_platform_rules_json, m)?)?;
     m.add_function(wrap_pyfunction!(driver_swap_negation, m)?)?;
     m.add_function(wrap_pyfunction!(convert_to_set_commands, m)?)?;
@@ -169,12 +210,63 @@ fn _hier_config_rust(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(formats::formats_to_xml, m)?)?;
     m.add_function(wrap_pyfunction!(formats::formats_to_netconf_xml, m)?)?;
     m.add_function(wrap_pyfunction!(formats::formats_to_gnmi_json, m)?)?;
+    credentials::register(m)?;
+    m.add_function(wrap_pyfunction!(
+        questions::py_assert_all_flows_accepted,
+        m
+    )?)?;
+    m.add_function(wrap_pyfunction!(questions::py_assert_no_flows_accepted, m)?)?;
+    m.add_function(wrap_pyfunction!(
+        questions::py_assert_no_shadowed_filter_lines,
+        m
+    )?)?;
+    m.add_function(wrap_pyfunction!(
+        questions::py_assert_zero_undefined_references,
+        m
+    )?)?;
     m.add_class::<PyHConfigBase>()?;
     m.add_class::<PyHConfigChild>()?;
     m.add_class::<PyHConfig>()?;
     m.add_class::<PyHConfigChildren>()?;
     m.add_class::<PyHConfigChildrenIter>()?;
     m.add_class::<comments::PyNodeComments>()?;
+    m.add_class::<PyNeutralConfig>()?;
+    m.add_class::<PyDeviceConfig>()?;
+    m.add_class::<PySystemView>()?;
+    m.add_class::<PyVrfView>()?;
+    m.add_class::<PyVrfsView>()?;
+    m.add_class::<PyInterfaceView>()?;
+    m.add_class::<PyInterfacesView>()?;
+    m.add_class::<PyBgpProcessView>()?;
+    m.add_class::<PyOspfProcessView>()?;
+    m.add_class::<PyRoutingView>()?;
+    m.add_class::<PyPolicyView>()?;
+    m.add_class::<PySwitchingView>()?;
+    m.add_class::<PySecurityView>()?;
+    m.add_class::<PyOverlaysView>()?;
+    m.add_class::<PyServicesView>()?;
+    m.add_class::<PyManagementView>()?;
+    m.add_class::<PyVlanView>()?;
+    m.add_class::<PyVlansView>()?;
+    m.add_class::<PyAclView>()?;
+    m.add_class::<PyAclsView>()?;
+    m.add_class::<PyRoutePolicyView>()?;
+    m.add_class::<PyRoutePoliciesView>()?;
+    m.add_class::<PyPrefixListView>()?;
+    m.add_class::<PyPrefixListsView>()?;
+    m.add_class::<PyQosPolicyMapView>()?;
+    m.add_class::<PyQosPolicyMapsView>()?;
+    m.add_class::<PySemanticDiff>()?;
+    m.add_class::<PySemanticDiffEntry>()?;
+    m.add_class::<PyLazySnapshot>()?;
+    m.add_class::<PyNetworkSnapshot>()?;
+    m.add_class::<PyFlow>()?;
+    m.add_class::<PyTrace>()?;
+    m.add_class::<PyAnswerTable>()?;
+    m.add_class::<PyAssertionResult>()?;
+    m.add_class::<PyAuditFinding>()?;
+    m.add_class::<PyAuditReport>()?;
+    m.add_class::<PyNetworkAuditSuite>()?;
     m.add_class::<workflow::PyWorkflowRemediation>()?;
     view::register(m)?;
     Ok(())

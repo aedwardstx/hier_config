@@ -1,0 +1,187 @@
+{
+  "schema_version": 1,
+  "name": "carrier_huawei_nokia_comware_ruckus_mcdc",
+  "description": "Four-device multi-vendor carrier and campus lab combining Huawei VRP, Nokia SR Linux, HP Comware 5, and Ruckus FastIron with strict bidirectional NeutralConfig emission, L3 adjacencies, connected routes, defined structures, traceroute, and an admin-state shutdown MC/DC perturbation.",
+  "provenance": {
+    "source": "native",
+    "license": "Apache-2.0"
+  },
+  "require_identical_neutral_emit": true,
+  "devices": [
+    {
+      "name": "huawei-pe1",
+      "platform": "HUAWEI_VRP",
+      "config": "sysname huawei-pe1\ninterface GigabitEthernet0/0/1\n  description Core link to nokia-core\n  mtu 9000\n  ip address 10.50.1.1 255.255.255.252\ninterface GigabitEthernet0/0/2\n  description Spare PE link\n  shutdown\ninterface LoopBack0\n  description Router ID loopback\n  ip address 10.255.50.1 255.255.255.255\n"
+    },
+    {
+      "name": "nokia-core",
+      "platform": "NOKIA_SRL",
+      "config": "set system name host-name nokia-core\nset interface ethernet-1/1 subinterface 0 description Link to huawei-pe1\nset interface ethernet-1/1 subinterface 0 ipv4 address 10.50.1.2/30\nset interface ethernet-1/1 subinterface 0 ipv6 address 2001:db8:50:1::2/64\nset interface ethernet-1/2 subinterface 0 description Link to comware-dist\nset interface ethernet-1/2 subinterface 0 ipv4 address 10.50.2.1/30\nset interface ethernet-1/2 subinterface 0 ipv6 address 2001:db8:50:2::1/64\nset interface ethernet-1/3 description Unused port\nset interface ethernet-1/3 admin-state disable\nset interface ethernet-1/4 subinterface 0 description Disabled subif\nset interface ethernet-1/4 subinterface 0 admin-state disable\nset interface lo0 subinterface 0 ipv4 address 10.255.50.2/32\n"
+    },
+    {
+      "name": "comware-dist",
+      "platform": "HP_COMWARE5",
+      "config": "sysname comware-dist\ninterface GigabitEthernet1/0/1\n  description Uplink to nokia-core\n  mtu 9000\n  ip address 10.50.2.2 255.255.255.252\ninterface GigabitEthernet1/0/2\n  description Downlink to ruckus-acc\n  mtu 1500\n  ip address 10.50.3.1 255.255.255.252\ninterface GigabitEthernet1/0/3\n  description Spare distribution port\n  shutdown\ninterface LoopBack0\n  ip address 10.255.50.3 255.255.255.255\n"
+    },
+    {
+      "name": "ruckus-acc",
+      "platform": "RUCKUS_FASTIRON",
+      "config": "hostname ruckus-acc\ninterface ethernet 1/1/1\n port-name Uplink to comware-dist\n ip address 10.50.3.2 255.255.255.252\ninterface ethernet 1/1/2\n port-name Spare access port\n disable\ninterface loopback 1\n port-name Management loopback\n ip address 10.255.50.4 255.255.255.255\n"
+    }
+  ],
+  "layer1_edges": [
+    {
+      "node1": "huawei-pe1",
+      "iface1": "GigabitEthernet0/0/1",
+      "node2": "nokia-core",
+      "iface2": "ethernet-1/1.0"
+    },
+    {
+      "node1": "nokia-core",
+      "iface1": "ethernet-1/2.0",
+      "node2": "comware-dist",
+      "iface2": "GigabitEthernet1/0/1"
+    },
+    {
+      "node1": "comware-dist",
+      "iface1": "GigabitEthernet1/0/2",
+      "node2": "ruckus-acc",
+      "iface2": "ethernet 1/1/1"
+    }
+  ],
+  "checks": [
+    {
+      "question": "node_properties",
+      "params": {},
+      "expect": {
+        "row_count": 4,
+        "rows": [
+          { "node": "huawei-pe1" },
+          { "node": "nokia-core" },
+          { "node": "comware-dist" },
+          { "node": "ruckus-acc" }
+        ]
+      }
+    },
+    {
+      "question": "interface_properties",
+      "params": {},
+      "expect": {
+        "min_rows": 12
+      }
+    },
+    {
+      "question": "defined_structures",
+      "params": {},
+      "expect": {
+        "min_rows": 12
+      }
+    },
+    {
+      "question": "layer3_edges",
+      "params": {},
+      "expect": {
+        "min_rows": 6,
+        "rows": [
+          {
+            "node1": "huawei-pe1",
+            "interface1": "GigabitEthernet0/0/1",
+            "node2": "nokia-core",
+            "interface2": "ethernet-1/1.0"
+          },
+          {
+            "node1": "nokia-core",
+            "interface1": "ethernet-1/2.0",
+            "node2": "comware-dist",
+            "interface2": "GigabitEthernet1/0/1"
+          },
+          {
+            "node1": "comware-dist",
+            "interface1": "GigabitEthernet1/0/2",
+            "node2": "ruckus-acc",
+            "interface2": "ethernet 1/1/1"
+          }
+        ]
+      }
+    },
+    {
+      "question": "routes",
+      "params": { "nodes": ["huawei-pe1"], "vrf": "default" },
+      "expect": {
+        "min_rows": 2,
+        "rows": [
+          { "node": "huawei-pe1", "network": "10.50.1.0/30", "protocol": "connected" }
+        ]
+      }
+    },
+    {
+      "question": "routes",
+      "params": { "nodes": ["nokia-core"], "vrf": "default" },
+      "expect": {
+        "min_rows": 3,
+        "rows": [
+          { "node": "nokia-core", "network": "10.50.2.0/30", "protocol": "connected" }
+        ]
+      }
+    },
+    {
+      "question": "traceroute",
+      "params": {
+        "start_node": "huawei-pe1",
+        "start_vrf": "default",
+        "src_ip": "10.50.1.1",
+        "dst_ip": "10.50.1.2",
+        "ip_protocol": "icmp"
+      },
+      "expect": {
+        "disposition": "accepted"
+      }
+    },
+    {
+      "question": "traceroute",
+      "params": {
+        "start_node": "comware-dist",
+        "start_vrf": "default",
+        "src_ip": "10.50.3.1",
+        "dst_ip": "10.50.3.2",
+        "ip_protocol": "icmp"
+      },
+      "expect": {
+        "disposition": "accepted"
+      }
+    }
+  ],
+  "perturbations": [
+    {
+      "id": "flip_ruckus_uplink_disable",
+      "condition": "ruckus_uplink_admin_up",
+      "replace_cli": {
+        "device": "ruckus-acc",
+        "target": "interface ethernet 1/1/1\n port-name Uplink to comware-dist\n ip address 10.50.3.2 255.255.255.252",
+        "replacement": "interface ethernet 1/1/1\n port-name Uplink to comware-dist\n ip address 10.50.3.2 255.255.255.252\n disable"
+      },
+      "checks": [
+        {
+          "question": "traceroute",
+          "params": {
+            "start_node": "comware-dist",
+            "start_vrf": "default",
+            "src_ip": "10.50.3.1",
+            "dst_ip": "10.50.3.2",
+            "ip_protocol": "icmp"
+          },
+          "expect": {
+            "disposition": "delivered_to_subnet"
+          }
+        },
+        {
+          "question": "layer3_edges",
+          "params": {},
+          "expect": {
+            "row_count": 4
+          }
+        }
+      ]
+    }
+  ]
+}

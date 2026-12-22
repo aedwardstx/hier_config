@@ -1,0 +1,118 @@
+{
+  "schema_version": 1,
+  "name": "mpls_sr_rsvp_flexalgo_deep_mcdc",
+  "description": "Multi-vendor 4-router MPLS core (Cisco IOS-XR, Cisco IOS, Arista EOS, Juniper Junos) exercising heterogeneous SRGBs, explicit-null/no-php, LDP, RSVP-TE explicit-path tunnels, SR-TE ODN color policies, Flex-Algo 128 delay metric, and RFC 9855 TI-LFA backups with MC/DC link-failure perturbation.",
+  "provenance": {
+    "source": "native",
+    "license": "Apache-2.0"
+  },
+  "require_identical_neutral_emit": false,
+  "devices": [
+    {
+      "name": "pe1-xr",
+      "platform": "CISCO_XR",
+      "config": "hostname pe1-xr\ninterface Loopback0\n ipv4 address 10.255.0.1 255.255.255.255\ninterface GigabitEthernet0/0/0/0\n ipv4 address 10.0.12.1 255.255.255.252\n no shutdown\ninterface GigabitEthernet0/0/0/1\n ipv4 address 10.0.13.1 255.255.255.252\n no shutdown\nsrlg\n interface GigabitEthernet0/0/0/0\n  value 100\n interface GigabitEthernet0/0/0/1\n  value 200\nperformance-measurement\n interface GigabitEthernet0/0/0/0\n  delay-measurement\n   advertise-delay 1000\n interface GigabitEthernet0/0/0/1\n  delay-measurement\n   advertise-delay 5000\nsegment-routing\n global-block 16000 23999\n traffic-eng\n  on-demand color 100\n   dynamic\n    metric\n     type te\n  policy TO_PE4\n   color 100 end-point ipv4 10.255.0.4\n   candidate-paths\n    preference 100\n     dynamic\n      metric\n       type delay\nexplicit-path name STRICT_TOP\n index 10 next-address strict ipv4 unicast 10.0.12.2\n index 20 next-address strict ipv4 unicast 10.0.24.2\ninterface tunnel-te10\n ipv4 unnumbered Loopback0\n destination 10.255.0.4\n signalled-bandwidth 100000\n priority 2 2\n path-option 10 explicit name STRICT_TOP\nmpls ldp\n router-id 10.255.0.1\n interface GigabitEthernet0/0/0/0\n interface GigabitEthernet0/0/0/1\nrouter isis CORE\n net 49.0001.0102.5500.0001.00\n address-family ipv4 unicast\n  metric-style wide\n  segment-routing mpls\n flex-algo 128\n  priority 200\n  metric-type delay\n interface Loopback0\n  passive\n  address-family ipv4 unicast\n   prefix-sid index 1 explicit-null\n   prefix-sid algorithm 128 index 101\n interface GigabitEthernet0/0/0/0\n  point-to-point\n  address-family ipv4 unicast\n   metric 10\n   fast-reroute per-prefix\n   fast-reroute per-prefix ti-lfa\n   fast-reroute per-prefix tiebreaker node-protecting index 10\n   fast-reroute per-prefix tiebreaker srlg-disjoint index 20\n interface GigabitEthernet0/0/0/1\n  point-to-point\n  address-family ipv4 unicast\n   metric 20\n   fast-reroute per-prefix\n   fast-reroute per-prefix ti-lfa\n"
+    },
+    {
+      "name": "p2-ios",
+      "platform": "CISCO_IOS",
+      "config": "hostname p2-ios\ninterface Loopback0\n ip address 10.255.0.2 255.255.255.255\n ip router isis CORE\ninterface GigabitEthernet0/1\n ip address 10.0.12.2 255.255.255.252\n ip router isis CORE\n isis network point-to-point\n isis metric 10\n mpls ip\n no shutdown\ninterface GigabitEthernet0/2\n ip address 10.0.24.1 255.255.255.252\n ip router isis CORE\n isis network point-to-point\n isis metric 10\n mpls ip\n no shutdown\nsegment-routing mpls\n global-block 20000 27999\n connected-prefix-sid-map\n  address-family ipv4\n   10.255.0.2/32 index 2\nrouter isis CORE\n net 49.0001.0102.5500.0002.00\n metric-style wide\n segment-routing mpls\n"
+    },
+    {
+      "name": "p3-eos",
+      "platform": "ARISTA_EOS",
+      "config": "hostname p3-eos\ninterface Loopback0\n ip address 10.255.0.3/32\n isis enable CORE\n isis passive\n node-segment ipv4 index 3\ninterface Ethernet1\n no switchport\n ip address 10.0.13.2/30\n isis enable CORE\n isis network point-to-point\n isis metric 20\n no shutdown\ninterface Ethernet2\n no switchport\n ip address 10.0.34.1/30\n isis enable CORE\n isis network point-to-point\n isis metric 20\n no shutdown\nrouter isis CORE\n net 49.0001.0102.5500.0003.00\n address-family ipv4 unicast\n segment-routing mpls\n  no shutdown\n"
+    },
+    {
+      "name": "pe4-junos",
+      "platform": "JUNIPER_JUNOS",
+      "config": "set system host-name pe4-junos\nset interfaces lo0 unit 0 family inet address 10.255.0.4/32\nset interfaces lo0 unit 0 family iso address 49.0001.0102.5500.0004.00\nset interfaces ge-0/0/0 unit 0 family inet address 10.0.24.2/30\nset interfaces ge-0/0/1 unit 0 family inet address 10.0.34.2/30\nset protocols isis interface lo0.0 passive\nset protocols isis interface ge-0/0/0.0 point-to-point\nset protocols isis interface ge-0/0/0.0 level 2 metric 10\nset protocols isis interface ge-0/0/1.0 point-to-point\nset protocols isis interface ge-0/0/1.0 level 2 metric 20\nset protocols isis source-packet-routing srgb start-label 16000 index-range 8000\nset protocols isis source-packet-routing node-segment ipv4-index 4\nset protocols ldp interface ge-0/0/0.0\nset protocols ldp interface ge-0/0/1.0\n"
+    }
+  ],
+  "layer1_edges": [
+    {
+      "node1": "pe1-xr",
+      "iface1": "GigabitEthernet0/0/0/0",
+      "node2": "p2-ios",
+      "iface2": "GigabitEthernet0/1"
+    },
+    {
+      "node1": "pe1-xr",
+      "iface1": "GigabitEthernet0/0/0/1",
+      "node2": "p3-eos",
+      "iface2": "Ethernet1"
+    },
+    {
+      "node1": "p2-ios",
+      "iface1": "GigabitEthernet0/2",
+      "node2": "pe4-junos",
+      "iface2": "ge-0/0/0.0"
+    },
+    {
+      "node1": "p3-eos",
+      "iface1": "Ethernet2",
+      "node2": "pe4-junos",
+      "iface2": "ge-0/0/1.0"
+    }
+  ],
+  "checks": [
+    {
+      "question": "mpls_lfib",
+      "params": {
+        "nodes": ["pe1-xr"]
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "question": "mpls_te_tunnels",
+      "params": {
+        "nodes": ["pe1-xr"]
+      },
+      "expect": {
+        "min_rows": 2
+      }
+    },
+    {
+      "question": "ti_lfa_backups",
+      "params": {
+        "nodes": ["pe1-xr"]
+      },
+      "expect": {
+        "min_rows": 0
+      }
+    },
+    {
+      "question": "isis_process_config",
+      "params": {},
+      "expect": {
+        "min_rows": 3
+      }
+    }
+  ],
+  "perturbations": [
+    {
+      "id": "shutdown_primary_link_reroutes_via_p3",
+      "condition": "primary_pe1_p2_link_down",
+      "replace_clis": [
+        {
+          "device": "pe1-xr",
+          "target": "interface GigabitEthernet0/0/0/0\n ipv4 address 10.0.12.1 255.255.255.252\n no shutdown\n",
+          "replacement": "interface GigabitEthernet0/0/0/0\n ipv4 address 10.0.12.1 255.255.255.252\n shutdown\n"
+        }
+      ],
+      "checks": [
+        {
+          "question": "mpls_lfib",
+          "params": {
+            "nodes": ["pe1-xr"]
+          },
+          "expect": {
+            "min_rows": 1
+          }
+        }
+      ]
+    }
+  ]
+}

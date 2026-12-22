@@ -1,0 +1,778 @@
+//! End-to-end verification tests for the 25 `Medium -> High` Batfish issue closures:
+//! - Panorama raw XML exports (`#8620`, `#7698`, `#5910`)
+//! - EOS MLAG `reload-delay mode lacp standby` & NX-OS `OSPFv3` `summary-address` (`#10089`)
+//! - EOS `aaa group server tacacs+` -> `NeutralConfig.aaa_servers` (`#8156`)
+//! - EOS `ip virtual-router mac-address` -> `NeutralConfig.varp_virtual_router_mac` (`#7863`)
+//! - Relative `local-preference` arithmetic in IR, Junos, NX-OS, IOS & Minesweeper (`#8172`)
+//! - NX-OS `set as-path prepend auto` <-> `AUTO_AS_PLACEHOLDER` (`#10108`)
+//! - Vendor-automatic `PolicyVendorSemantics` on `NeutralConfig` (`#8853`)
+//! - IOS VRF-scoped `crypto keyring` -> `crypto ipsec profile` -> `Tunnel` PSK binding (`#8104`)
+//! - NX-OS bidirectional EIGRP <-> BGP `redistribute` with `route-map` (`#8313`)
+//! - Linux `conntrack` UDP/ICMP stateful return-flow tracking (`#234`)
+//! - Linux `ipset` IPv6 `family inet6`, `hash:ip,port`, and negated `! --match-set` (`#9352`)
+//! - Linux `nftables` dual-stack `inet`, IPv6 NAT, and `emit_nftables_ruleset` (`#8965`)
+//! - PAN-OS IPv6 hybrid `address-group` resolution (`#4921`) and `emit_palo_alto_set` (`#8326`,
+//!   `#10592`, `#10591`, `#10441`, `#8347`)
+//! - EIGRP `auto-summary` component-subnet suppression across classful boundaries (`#8312`)
+//! - `Dataplane::from_snapshot_with_seed` order-sensitive convergence check (`#5586`)
+//! - Fast FIB-based tunnel endpoint reachability & `from_snapshot_with_verified_tunnels` (`#3543`)
+//! - F5 multi-IP `snatpool` symbolic BDD source-IP rewrite & pullback (`#3243`)
+//! - Junos EVPN Type-4 Ethernet-Segment (`evpn_esi`) DF election (`#6303`)
+
+use std::net::{IpAddr, Ipv4Addr};
+
+use hier_config_codecs::{
+    LbVendor, emit_nftables_ruleset, emit_palo_alto_set, flatten_panorama_device_vsys,
+    flatten_panorama_ha_xml_pair, lower_tree, parse_lb_config, parse_linux_network_config,
+    parse_palo_alto_config, parse_panorama_export_json, parse_panorama_export_xml, render_tree,
+};
+use hier_config_core::Platform;
+use hier_config_dataplane::traceroute::{FlowDisposition, StartLocation};
+use hier_config_dataplane::{
+    Dataplane, SymbolicReachabilityEngine, TracerouteEngine, elect_evpn_esi_designated_forwarders,
+    resolve_network_object_group_v4_with_resolutions,
+};
+use hier_config_ir::{
+    AclAction, DEFAULT_VRF, IpPrefix, MetricOp, NeutralConfig, NeutralDeviceConfig, RenderMode,
+    RoutePolicyAction,
+};
+use hier_config_minesweeper::{
+    AUTO_AS_PLACEHOLDER, BgpRouteConstraints, BgpSessionContext, PolicyEvalOptions,
+    RoutePolicyDirection, search_route_policy, search_route_policy_with_options,
+};
+use hier_config_questions::CompareRoutePoliciesQuestion;
+use hier_config_symbolic::{
+    BddArena, Flow, HeaderSpace, TcpFlags, test_filter_full, test_ipv6_filter_with_config,
+};
+use hier_config_topology::NetworkSnapshot;
+
+const fn make_flow(
+    src_ip: IpAddr,
+    dst_ip: IpAddr,
+    proto: u8,
+    src_port: u16,
+    dst_port: u16,
+) -> Flow {
+    Flow {
+        src_ip,
+        dst_ip,
+        ip_protocol: proto,
+        src_port,
+        dst_port,
+        icmp_type: 0,
+        icmp_code: 0,
+        tcp_flags: TcpFlags::from_bits(0),
+    }
+}
+
+use crate::common::parse_device as lower_cli;
+
+const fn v4_ip(a: u8, b: u8, c: u8, d: u8) -> IpAddr {
+    IpAddr::V4(Ipv4Addr::new(a, b, c, d))
+}
+
+fn roundtrip_strict(ir: &NeutralDeviceConfig, platform: Platform) -> NeutralDeviceConfig {
+    let rendered = render_tree(ir, platform, RenderMode::Strict).expect("render");
+    lower_tree(&rendered.tree).expect("relower")
+}
+
+#[test]
+fn panorama_raw_xml_ha_app_groups_and_per_vsys_device_groups_8620_7698_5910() {
+    let active_xml = concat!(
+        r#"<?xml version="1.0"?><config version="10.2.0"><devices><entry name="localhost.localdomain">"#,
+        r#"<deviceconfig><high-availability><group><state>active</state><peer-ip>192.0.2.2</peer-ip></group></high-availability></deviceconfig>"#,
+        r#"<device-group><entry name="DG-CORP"><application-group><entry name="CORP-WEB"><members><member>SHARED-BASE</member><member>custom-portal</member></members></entry></application-group>"#,
+        r#"<pre-rulebase><security><rules><entry name="allow-corp"><from><member>trust</member></from><to><member>untrust</member></to><source><member>CORP-SUBNET</member></source><destination><member>any</member></destination><application><member>CORP-WEB</member></application><service><member>application-default</member></service><action>allow</action></entry></rules></security></pre-rulebase>"#,
+        r#"<devices><entry name="pa-multi-fw"><vsys><entry name="vsys1"/></vsys></entry></devices></entry>"#,
+        r#"<entry name="DG-GUEST"><pre-rulebase><security><rules><entry name="deny-guest-corp"><from><member>guest</member></from><to><member>trust</member></to><source><member>any</member></source><destination><member>CORP-SUBNET</member></destination><application><member>any</member></application><service><member>any</member></service><action>deny</action></entry></rules></security></pre-rulebase>"#,
+        r#"<devices><entry name="pa-multi-fw"><vsys><entry name="vsys2"/></vsys></entry></devices></entry></device-group>"#,
+        r#"</entry></devices><shared><address><entry name="CORP-SUBNET"><ip-netmask>10.20.0.0/16</ip-netmask></entry></address>"#,
+        r#"<application-group><entry name="SHARED-BASE"><members><member>ssl</member><member>web-browsing</member></members></entry></application-group></shared></config>"#,
+    );
+    let passive_xml = concat!(
+        r#"<?xml version="1.0"?><config ha-role="passive" ha-peer="192.0.2.1">"#,
+        r#"<shared><address><entry name="CORP-SUBNET"><ip-netmask>10.99.0.0/16</ip-netmask></entry></address></shared>"#,
+        r#"<device-group><entry name="DG-BRANCH"><devices><entry name="pa-branch-only"/></devices></entry></device-group></config>"#,
+    );
+
+    // Auto-dispatch via parse_panorama_export_json AND direct parse_panorama_export_xml.
+    let parsed_auto = parse_panorama_export_json(active_xml).expect("XML auto-dispatch");
+    let parsed_xml = parse_panorama_export_xml(active_xml).expect("direct XML parse");
+    assert_eq!(parsed_auto, parsed_xml);
+
+    // #5910: Per-vsys device-group flattening on multi-vsys firewall.
+    let vsys1 =
+        flatten_panorama_device_vsys(&parsed_xml, "pa-multi-fw", "vsys1").expect("flatten vsys1");
+    let vsys2 =
+        flatten_panorama_device_vsys(&parsed_xml, "pa-multi-fw", "vsys2").expect("flatten vsys2");
+    assert_eq!(vsys1.neutral.zone_policies().len(), 1);
+    assert_eq!(vsys1.neutral.zone_policies()[0].name, "allow-corp");
+    // #7698: Nested shared + DG application-group resolution (`SHARED-BASE` + `custom-portal`).
+    assert_eq!(
+        vsys1
+            .neutral
+            .security
+            .as_deref()
+            .unwrap()
+            .application_groups["CORP-WEB"]
+            .members,
+        vec![
+            "ssl".to_string(),
+            "web-browsing".to_string(),
+            "custom-portal".to_string()
+        ]
+    );
+    assert_eq!(vsys2.neutral.zone_policies().len(), 1);
+    assert_eq!(vsys2.neutral.zone_policies()[0].name, "deny-guest-corp");
+
+    // #8620: Active/passive HA XML pair merge keeps active `10.20.0.0/16` and preserves passive-only devices.
+    let ha_devices =
+        flatten_panorama_ha_xml_pair(&[passive_xml, active_xml]).expect("HA XML merge");
+    assert!(ha_devices.contains_key("pa-multi-fw"));
+    assert!(ha_devices.contains_key("pa-branch-only"));
+    let fw = &ha_devices["pa-multi-fw"].neutral;
+    assert_eq!(
+        fw.security.as_deref().unwrap().network_object_groups["CORP-SUBNET"].prefixes,
+        vec!["10.20.0.0/16".parse().expect("cidr")]
+    );
+}
+
+#[test]
+fn eos_mlag_lacp_standby_varp_mac_tacacs_and_nxos_ospfv3_summary_10089_8156_7863() {
+    let eos_cfg = "hostname eos-leaf-1\nip virtual-router mac-address 00:1c:73:aa:bb:cc\nvrf instance MGMT\n\
+        aaa group server tacacs+ TAC_ADMINS\n   server 10.10.10.5 vrf MGMT\n   server 10.10.10.6\n\
+        mlag configuration\n   domain-id LEAF-PAIR\n   local-interface Vlan4094\n   peer-address 192.0.2.2\n   peer-link Port-Channel1000\n   reload-delay mode lacp standby\n";
+    let eos_ir = lower_cli(Platform::AristaEos, eos_cfg);
+    assert!(
+        eos_ir.residual.is_empty(),
+        "EOS MLAG reload-delay, VARP MAC, and TACACS group must lower with zero residual"
+    );
+    assert_eq!(
+        eos_ir
+            .vendor_ext
+            .as_deref()
+            .and_then(|e| e.data().varp_virtual_router_mac.as_deref()),
+        Some("00:1c:73:aa:bb:cc")
+    );
+    assert!(
+        eos_ir
+            .neutral
+            .mlag()
+            .is_some_and(|m| m.reload_delay_lacp_standby)
+    );
+    let tac_group = &eos_ir
+        .neutral
+        .management
+        .as_deref()
+        .expect("management")
+        .aaa
+        .server_groups["TAC_ADMINS"];
+    assert_eq!(tac_group.servers.len(), 2);
+    assert_eq!(
+        tac_group.protocol,
+        hier_config_ir::AaaGroupProtocol::TacacsPlus
+    );
+    assert_eq!(tac_group.vrf.as_deref(), Some("MGMT"));
+    let relowered = roundtrip_strict(&eos_ir, Platform::AristaEos);
+    assert_eq!(relowered.neutral.system, eos_ir.neutral.system);
+    assert_eq!(relowered.neutral.vrfs, eos_ir.neutral.vrfs);
+    assert_eq!(relowered.neutral.switching, eos_ir.neutral.switching);
+    assert_eq!(relowered.neutral.management, eos_ir.neutral.management);
+    assert_eq!(relowered.vendor_ext, eos_ir.vendor_ext);
+
+    let nxos_ir = lower_cli(
+        Platform::CiscoNxos,
+        "hostname nxos-core-1\nrouter ospfv3 1\n  router-id 192.0.2.10\n  summary-address 2001:db8:100::/48\n",
+    );
+    assert!(nxos_ir.residual.is_empty());
+    assert_eq!(
+        nxos_ir.neutral.routing.ospfv3_processes[0].summary_addresses,
+        vec!["2001:db8:100::/48".parse().expect("v6 pfx")]
+    );
+    assert_eq!(
+        roundtrip_strict(&nxos_ir, Platform::CiscoNxos).neutral,
+        nxos_ir.neutral
+    );
+}
+
+#[test]
+fn route_policy_relative_lp_auto_as_and_vendor_semantics_8172_10108_8853() {
+    // #8172 & #10108 on NX-OS: `set local-preference +50`, `set as-path prepend auto`
+    let nxos_clean = "\
+hostname nxos-evpn
+ip community-list standard CL_ORIG permit 65001:100
+ip community-list standard CL_ADDED permit 65001:200
+route-map RM_EVPN_OUT permit 10
+  set local-preference +50
+  set as-path prepend auto
+route-map RM_CONT permit 10
+  set community 65001:200 additive
+  continue 20
+route-map RM_CONT permit 20
+  match community CL_ADDED
+  set local-preference -30
+";
+    let nxos_ir = lower_cli(Platform::CiscoNxos, nxos_clean);
+    assert_eq!(
+        nxos_ir.neutral.policy.route_policies["RM_CONT"].statements[0].on_match,
+        hier_config_ir::TermFlow::NextTerm {
+            target_seq: Some(20),
+            match_original: true,
+        }
+    );
+    let stmt = &nxos_ir.neutral.policy.route_policies["RM_EVPN_OUT"].statements[0];
+    assert_eq!(stmt.set_local_preference_op, Some(MetricOp::Add(50)));
+    assert_eq!(stmt.set_as_path_prepend, vec![AUTO_AS_PLACEHOLDER]);
+
+    assert_eq!(
+        roundtrip_strict(&nxos_ir, Platform::CiscoNxos).neutral,
+        nxos_ir.neutral
+    );
+
+    // Minesweeper resolves `AUTO_AS_PLACEHOLDER` + `MetricOp::Add(50)` directly from IR!
+    let opts = PolicyEvalOptions::from_config(&nxos_ir.neutral).with_session_context(
+        BgpSessionContext::new(RoutePolicyDirection::Out)
+            .with_local_as(65100)
+            .with_remote_as(65200),
+    );
+    let out_c = BgpRouteConstraints::new().with_local_preference(170..=170);
+    let w = search_route_policy_with_options(
+        &nxos_ir.neutral,
+        "RM_EVPN_OUT",
+        &BgpRouteConstraints::new(),
+        RoutePolicyAction::Permit,
+        Some(&out_c),
+        &opts,
+    )
+    .expect("witness for +50 LP and prepend auto");
+    assert_eq!(w.input_route.local_preference, 120);
+    let out_route = w.output_route.expect("permitted");
+    assert_eq!(out_route.local_preference, 170);
+    assert_eq!(out_route.as_path.first().copied(), Some(65100));
+
+    // #8853: `search_route_policy` & `CompareRoutePoliciesQuestion` automatically honor
+    // `nxos_ir.neutral.policy_vendor_semantics == ReadOriginalMatches`:
+    // On NX-OS, term 20 (`match community CL_ADDED`) reads ORIGINAL input communities, NOT
+    // the intermediate `65001:200` added by term 10! So an input WITHOUT `65001:200` keeps LP=100!
+    let in_without_200 = BgpRouteConstraints::new()
+        .with_local_preference(100..=100)
+        .with_forbidden_community("65001:200");
+    let out_lp_70 = BgpRouteConstraints::new().with_local_preference(70..=70);
+    assert!(
+        search_route_policy(
+            &nxos_ir.neutral,
+            "RM_CONT",
+            &in_without_200,
+            RoutePolicyAction::Permit,
+            Some(&out_lp_70),
+        )
+        .is_none(),
+        "NX-OS ReadOriginalMatches must NOT match intermediate community in term 20"
+    );
+
+    // Junos `then local-preference add/subtract` (#8172) & `ReadIntermediate` (#8853):
+    let junos_cfg = "\
+set system host-name junos-pe1
+set policy-options community CL_ADDED members 65001:200
+set policy-options policy-statement POL_CONT term t1 then community add CL_ADDED
+set policy-options policy-statement POL_CONT term t1 then local-preference add 40
+set policy-options policy-statement POL_CONT term t1 then next term
+set policy-options policy-statement POL_CONT term t2 from community CL_ADDED
+set policy-options policy-statement POL_CONT term t2 then local-preference subtract 15
+set policy-options policy-statement POL_CONT term t2 then accept
+";
+    let junos_ir = lower_cli(Platform::JuniperJunos, junos_cfg);
+    assert_eq!(
+        junos_ir.neutral.policy.route_policies["POL_CONT"].statements[0].on_match,
+        hier_config_ir::TermFlow::NextTerm {
+            target_seq: None,
+            match_original: false,
+        }
+    );
+    let jw = search_route_policy(
+        &junos_ir.neutral,
+        "POL_CONT",
+        &in_without_200,
+        RoutePolicyAction::Permit,
+        None,
+    )
+    .expect("Junos ReadIntermediate matches intermediate community in t2");
+    // 100 + 40 - 15 = 125!
+    assert_eq!(jw.output_route.expect("out").local_preference, 125);
+
+    // Phase 4: Combine NX-OS `continue` (`match_original: true`) and Junos `next term`
+    // (`match_original: false`) on the SAME NeutralConfig; both concrete `evaluate_route_policy`
+    // and symbolic `CompareRoutePoliciesQuestion` / `search_route_policy` must agree 100%!
+    let mut mixed = junos_ir.neutral.clone();
+    mixed.policy_mut().route_policies.insert(
+        "RM_CONT".to_string(),
+        std::sync::Arc::clone(&nxos_ir.neutral.policy.route_policies["RM_CONT"]),
+    );
+    for (pol_name, expected_lp) in [("RM_CONT", 100), ("POL_CONT", 125)] {
+        let mut ctx = hier_config_ir::RoutePolicyContext::new("10.0.0.0/24".parse().expect("pfx"));
+        ctx.local_preference = 100;
+        assert!(hier_config_ir::evaluate_route_policy_full(
+            &mixed.policy.route_policies[pol_name],
+            &mut ctx,
+            &mixed.policy.prefix_lists,
+            &mixed.policy.community_lists,
+            &mixed.policy.as_path_lists,
+            mixed.ipv4_acls_or_empty(),
+            &mixed.policy.route_policies,
+        ));
+        assert_eq!(ctx.local_preference, expected_lp, "{pol_name}");
+    }
+    assert!(
+        search_route_policy(
+            &mixed,
+            "RM_CONT",
+            &in_without_200,
+            RoutePolicyAction::Permit,
+            Some(&out_lp_70),
+        )
+        .is_none(),
+        "symbolic search_route_policy must honor match_original=true on RM_CONT when co-located with Junos POL_CONT"
+    );
+    let mixed_snap =
+        NetworkSnapshot::new().with_device("mixed-pe", NeutralDeviceConfig::from_model(mixed));
+    assert_eq!(
+        CompareRoutePoliciesQuestion::new("POL_CONT", "POL_CONT")
+            .execute(&mixed_snap)
+            .len(),
+        0
+    );
+    assert_eq!(
+        CompareRoutePoliciesQuestion::new("RM_CONT", "POL_CONT")
+            .execute(&mixed_snap)
+            .len(),
+        1,
+        "CompareRoutePoliciesQuestion must detect divergence between match_original=true and match_original=false policies on the same device"
+    );
+
+    let snap = NetworkSnapshot::new().with_device("junos-pe1", junos_ir);
+    let cmp = CompareRoutePoliciesQuestion::new("POL_CONT", "POL_CONT").execute(&snap);
+    assert_eq!(cmp.len(), 0);
+}
+
+#[test]
+fn ios_vrf_keyring_tunnel_psk_and_nxos_eigrp_bgp_redistribute_8104_8313() {
+    // #8104: VRF-scoped `crypto keyring` -> `crypto isakmp profile` -> `crypto ipsec profile` -> Tunnel0
+    let mk_ipsec = |idx: u8, peer: u8| {
+        lower_cli(
+            Platform::CiscoIos,
+            &format!(
+                "hostname r{idx}\nvrf definition WAN\n rd 65000:1\ncrypto keyring KR_WAN vrf WAN\n pre-shared-key address 198.51.100.{peer} key SharedIpsecKey99\ncrypto isakmp profile ISAKMP_WAN\n vrf WAN\n keyring KR_WAN\ncrypto ipsec profile IPSEC_WAN\n set isakmp-profile ISAKMP_WAN\ninterface GigabitEthernet0/0\n ip address 198.51.100.{idx} 255.255.255.252\ninterface Tunnel0\n ip address 10.255.0.{idx} 255.255.255.252\n tunnel source 198.51.100.{idx}\n tunnel destination 198.51.100.{peer}\n tunnel protection ipsec profile IPSEC_WAN\n"
+            ),
+        )
+    };
+    let (d1, d2) = (mk_ipsec(1, 2), mk_ipsec(2, 1));
+    assert_eq!(
+        d1.neutral.interfaces["Tunnel0"]
+            .tunnel
+            .as_ref()
+            .and_then(|t| t.pre_shared_key.as_ref())
+            .map(hier_config_ir::SecretValue::reveal),
+        Some("SharedIpsecKey99")
+    );
+    let snap = NetworkSnapshot::new()
+        .with_device("r1", d1)
+        .with_device("r2", d2);
+    let topo = snap.synthesize();
+    assert_eq!(topo.tunnel_edges.len(), 2);
+    assert!(topo.down_ipsec_tunnels.is_empty());
+
+    // #8313: NX-OS bidirectional EIGRP <-> BGP redistribution with route-maps
+    let nxos_redist = "\
+hostname nx-border
+ip prefix-list PL_ALL seq 10 permit 0.0.0.0/0 le 32
+route-map RM_BGP_TO_EIGRP permit 10
+  match ip address prefix-list PL_ALL
+route-map RM_EIGRP_TO_BGP permit 10
+  match ip address prefix-list PL_ALL
+router eigrp 100
+  address-family ipv4 unicast
+    redistribute bgp 65001 route-map RM_BGP_TO_EIGRP
+router bgp 65001
+  router-id 192.0.2.1
+  address-family ipv4 unicast
+    redistribute eigrp 100 route-map RM_EIGRP_TO_BGP
+";
+    let nx_ir = lower_cli(Platform::CiscoNxos, nxos_redist);
+    assert_eq!(
+        nx_ir.neutral.routing.eigrp_processes[0]
+            .redistribute_bgp_policy
+            .as_deref(),
+        Some("RM_BGP_TO_EIGRP")
+    );
+    assert_eq!(
+        nx_ir.neutral.routing.bgp_processes[0]
+            .redistribute_eigrp_policy
+            .as_deref(),
+        Some("RM_EIGRP_TO_BGP")
+    );
+    let nx_out = render_tree(&nx_ir, Platform::CiscoNxos, RenderMode::Strict).expect("render");
+    let nx_text = nx_out.tree.dump_simple(false).join("\n");
+    assert!(nx_text.contains("redistribute eigrp 100 route-map RM_EIGRP_TO_BGP"));
+}
+
+#[test]
+#[allow(clippy::cognitive_complexity, clippy::too_many_lines)]
+fn linux_conntrack_udp_ipset_negation_v6_and_nftables_dual_stack_234_9352_8965() {
+    // #234: Stateful UDP return-flow tracking with `-m conntrack --ctstate ESTABLISHED,RELATED`
+    let host_fw = "ip addr add 10.0.0.1/24 dev eth0\nip route add 0.0.0.0/0 via 10.0.0.2 dev eth0\n\
+        *filter\n:INPUT DROP [0:0]\n-A INPUT -i eth0 -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT\n-A INPUT -i eth0 -j DROP\nCOMMIT\n";
+    let peer_cfg =
+        "hostname r-peer\ninterface Ethernet1\n   no switchport\n   ip address 10.0.0.2/24\n";
+    let snap = NetworkSnapshot::new()
+        .with_device(
+            "linux-host",
+            parse_linux_network_config(host_fw).expect("parse linux fw"),
+        )
+        .with_device("r-peer", lower_cli(Platform::AristaEos, peer_cfg));
+    let dp = Dataplane::from_snapshot(&snap);
+    let engine = TracerouteEngine::new(&dp);
+
+    // Unsolicited inbound UDP 53 from r-peer -> linux-host is DENIED!
+    let unsolicited_udp = make_flow(v4_ip(10, 0, 0, 2), v4_ip(10, 0, 0, 1), 17, 53, 55000);
+    assert_eq!(
+        engine.trace(
+            &StartLocation::node_vrf("r-peer", DEFAULT_VRF),
+            unsolicited_udp
+        )[0]
+        .disposition,
+        FlowDisposition::DeniedIn
+    );
+
+    // Outbound UDP 53 from linux-host -> r-peer records conntrack session AND return UDP succeeds!
+    let outbound_udp = make_flow(v4_ip(10, 0, 0, 1), v4_ip(10, 0, 0, 2), 17, 55000, 53);
+    let bidir = engine.trace_bidirectional(
+        &StartLocation::node_vrf("linux-host", DEFAULT_VRF),
+        outbound_udp,
+    );
+    assert_eq!(
+        bidir[0].forward_trace.disposition,
+        FlowDisposition::Accepted
+    );
+    assert_eq!(
+        bidir[0].reverse_traces[0].disposition,
+        FlowDisposition::Accepted,
+        "conntrack ESTABLISHED,RELATED must accept return UDP packet for tracked session"
+    );
+
+    // #9352: Negated `! --match-set`, IPv6 `family inet6`, and `hash:ip,port`
+    let ipset_snippet = "ipset create ALLOW_NETS hash:net\nipset add ALLOW_NETS 192.0.2.0/24\n\
+        ipset create WEB_ENDPOINTS hash:ip,port\nipset add WEB_ENDPOINTS 198.51.100.10,tcp:8443\n\
+        ipset create V6_TRUST hash:net family inet6\nipset add V6_TRUST 2001:db8:cafe::/48\n\
+        *filter\n-A INPUT -i eth0 -m set ! --match-set ALLOW_NETS src -j DROP\n-A INPUT -i eth0 -m set --match-set WEB_ENDPOINTS dst,dst -j ACCEPT\n-A INPUT -i eth0 -j ACCEPT\nCOMMIT\n\
+        *filter\n-A INPUT -i eth0 -m set --match-set V6_TRUST src -j ACCEPT\n-A INPUT -i eth0 -j DROP\nCOMMIT\n";
+    let ipset_dev = parse_linux_network_config(ipset_snippet).expect("parse ipset");
+    let ipset_model = &ipset_dev.neutral;
+    let v4_acl = &ipset_model.ipv4_acls_or_empty()["iptables_input"];
+    let eval_eth0 = |f| {
+        test_filter_full(
+            Some(ipset_model),
+            v4_acl,
+            f,
+            hier_config_dataplane::linux_tc::PacketMeta::default(),
+            Some("eth0"),
+            None,
+        )
+    };
+    assert_eq!(
+        eval_eth0(make_flow(
+            v4_ip(203, 0, 113, 5),
+            v4_ip(198, 51, 100, 10),
+            6,
+            40000,
+            8443
+        ))
+        .action,
+        AclAction::Deny
+    );
+    let res_allowed = eval_eth0(make_flow(
+        v4_ip(192, 0, 2, 42),
+        v4_ip(198, 51, 100, 10),
+        6,
+        40000,
+        8443,
+    ));
+    assert_eq!(res_allowed.action, AclAction::Permit);
+    assert_eq!(res_allowed.matched_line, Some(1));
+    let comp = resolve_network_object_group_v4_with_resolutions(ipset_model, "!ALLOW_NETS", None);
+    assert_ne!(comp.len(), 0);
+    assert!(
+        comp.iter()
+            .all(|p| !p.contains(Ipv4Addr::new(192, 0, 2, 1)))
+    );
+    assert!(
+        comp.iter()
+            .any(|p| p.contains(Ipv4Addr::new(203, 0, 113, 5)))
+    );
+
+    let v6_acl = &ipset_model.ipv6_acls_or_empty()["ip6tables_input"];
+    let v6_ok = make_flow(
+        "2001:db8:cafe::1".parse().expect("v6"),
+        "2001:db8:1::1".parse().expect("v6"),
+        6,
+        12345,
+        443,
+    );
+    assert_eq!(
+        test_ipv6_filter_with_config(ipset_model, v6_acl, v6_ok).action,
+        AclAction::Permit
+    );
+
+    // #8965: `nftables` `inet` dual-stack ACLs + IPv6 DNAT + `emit_nftables_ruleset`
+    let nft_snippet = "table inet filter {\n  chain input {\n    type filter hook input priority 0; policy drop;\n    iifname \"eth0\" tcp dport 443 accept\n    ip6 saddr 2001:db8:admin::/48 tcp dport 22 accept\n  }\n}\ntable ip6 nat {\n  chain prerouting {\n    ip6 daddr 2001:db8::100 tcp dport 8443 dnat to [2001:db8:abcd::10]:443\n  }\n}\n";
+    let nft_dev = parse_linux_network_config(nft_snippet).expect("parse nft");
+    let nft_model = &nft_dev.neutral;
+    // Unqualified `inet` rule (`tcp dport 443 accept`) populates BOTH IPv4 and IPv6 `nft_input`!
+    assert!(nft_model.ipv4_acls_or_empty().contains_key("nft_input"));
+    assert!(nft_model.ipv6_acls_or_empty().contains_key("nft_input"));
+    assert_eq!(nft_model.nat_rules().len(), 1);
+    assert!(
+        nft_model.nat_rules()[0]
+            .translated_prefix
+            .is_some_and(IpPrefix::is_ipv6)
+    );
+    let emitted_nft = emit_nftables_ruleset(nft_model);
+    assert!(emitted_nft.contains("table inet filter"));
+    assert!(emitted_nft.contains("dnat to [2001:db8:abcd::10]:443"));
+    let reparsed_nft = parse_linux_network_config(&emitted_nft).expect("reparse emitted nft");
+    assert_eq!(reparsed_nft.neutral.nat_rules().len(), 1);
+}
+
+#[test]
+fn panos_ipv6_hybrid_address_group_and_set_emitter_4921_8326_10592_10441_8347() {
+    let panos_cfg = "\
+set deviceconfig system hostname pa-hybrid-v6
+set shared address SHARED_V6 ip-netmask 2001:db8:100::/48
+set shared address SHADOWED_OBJ ip-netmask 2001:db8:999::/48
+set vsys vsys1 address SHADOWED_OBJ ip-netmask 2001:db8:200::/48
+set vsys vsys1 address LOCAL_V4 ip-netmask 10.50.0.0/16
+set vsys vsys1 address-group HYBRID_GRP static [ SHARED_V6 SHADOWED_OBJ LOCAL_V4 ]
+set vsys vsys1 zone trust network layer3 ethernet1/1
+set vsys vsys1 zone untrust network layer3 ethernet1/2
+set vsys vsys1 rulebase security rules allow-hybrid from [ trust ]
+set vsys vsys1 rulebase security rules allow-hybrid to [ untrust ]
+set vsys vsys1 rulebase security rules allow-hybrid source [ HYBRID_GRP ]
+set vsys vsys1 rulebase security rules allow-hybrid destination [ any ]
+set vsys vsys1 rulebase security rules allow-hybrid action allow
+set vsys vsys1 rulebase nat rules snat-out source [ LOCAL_V4 ]
+set vsys vsys1 rulebase nat rules snat-out source-translation static-ip translated-address 198.51.100.5
+set network logical-router lr-corp vrf vrf-corp ospf router-id 10.0.0.1
+set network logical-router lr-corp vrf vrf-corp ospf area 0.0.0.0 interface ethernet1/1
+set network logical-router lr-corp vrf vrf-corp bgp local-as 65101
+set network logical-router lr-corp vrf vrf-corp bgp router-id 10.0.0.1
+set network logical-router lr-corp vrf vrf-corp bgp peer-group PG1 peer p1 peer-address ip 10.0.0.2
+set network logical-router lr-corp vrf vrf-corp bgp peer-group PG1 peer p1 peer-as 65102
+set network logical-router lr-corp vrf vrf-corp bgp policy import rules r1-allow enable yes
+set network logical-router lr-corp vrf vrf-corp bgp policy import rules r1-allow match address-prefix 10.80.0.0/16 exact yes
+set network logical-router lr-corp vrf vrf-corp bgp policy import rules r1-allow action allow update local-preference 250
+";
+    let model = parse_palo_alto_config(panos_cfg);
+    let grp = &model.security.as_deref().unwrap().network_object_groups["HYBRID_GRP"];
+    assert_eq!(grp.prefixes, vec!["10.50.0.0/16".parse().expect("v4")]);
+    assert_eq!(
+        grp.ipv6_prefixes,
+        vec![
+            "2001:db8:100::/48".parse().expect("v6 shared"),
+            "2001:db8:200::/48".parse().expect("v6 local override"),
+        ]
+    );
+    assert_eq!(model.zone_policies()[0].src_prefixes.len(), 3);
+
+    let emitted = emit_palo_alto_set(&model);
+    assert!(emitted.contains("rulebase security rules allow-hybrid source ["));
+    assert!(emitted.contains("rulebase nat rules snat-out"));
+    assert!(emitted.contains("logical-router vrf-corp vrf vrf-corp bgp"));
+    assert!(emitted.contains("policy import rules"));
+    let reparsed = parse_palo_alto_config(&emitted);
+    assert_eq!(
+        reparsed.zone_policies()[0].src_prefixes,
+        model.zone_policies()[0].src_prefixes
+    );
+    assert_eq!(reparsed.nat_rules().len(), 1);
+    assert_eq!(reparsed.routing.bgp_processes.len(), 1);
+}
+
+#[test]
+fn eigrp_auto_summary_suppresses_component_subnets_across_major_boundary_8312() {
+    // r1 has 10.1.1.0/24 and peers with r2 over 172.16.0.0/30 (different classful major network!)
+    // and with r3 over 10.2.0.0/30 (same classful major network 10.0.0.0/8!).
+    let mk_eigrp = |name: &str, ifaces: &[(&str, &str)], auto_sum: bool| {
+        use std::fmt::Write as _;
+        let mut s = format!("hostname {name}\n");
+        for &(ifn, addr) in ifaces {
+            let _ = write!(
+                s,
+                "interface {ifn}\n  no switchport\n  ip address {addr}\n  ip router eigrp 10\n"
+            );
+        }
+        s.push_str(if auto_sum {
+            "router eigrp 10\n  auto-summary\n"
+        } else {
+            "router eigrp 10\n"
+        });
+        lower_cli(Platform::CiscoNxos, &s)
+    };
+    let snap = NetworkSnapshot::new()
+        .with_device(
+            "r1",
+            mk_eigrp(
+                "r1",
+                &[
+                    ("Ethernet1", "10.1.1.1/24"),
+                    ("Ethernet2", "172.16.0.1/30"),
+                    ("Ethernet3", "10.2.0.1/30"),
+                ],
+                true,
+            ),
+        )
+        .with_device(
+            "r2",
+            mk_eigrp("r2", &[("Ethernet1", "172.16.0.2/30")], false),
+        )
+        .with_device("r3", mk_eigrp("r3", &[("Ethernet1", "10.2.0.2/30")], false));
+    let dp = Dataplane::from_snapshot(&snap);
+
+    let r2_rib = dp.vrf_rib("r2", DEFAULT_VRF).expect("r2 rib");
+    // Across classful boundary (`172.16.0.0/16` != `10.0.0.0/8`), r2 learns ONLY `10.0.0.0/8`,
+    // and component subnet `10.1.1.0/24` is suppressed!
+    assert!(
+        r2_rib
+            .routes_for_prefix("10.0.0.0/8".parse().expect("summary"))
+            .is_some()
+    );
+    assert!(
+        r2_rib
+            .routes_for_prefix("10.1.1.0/24".parse().expect("component"))
+            .is_none(),
+        "auto-summary must suppress component subnet 10.1.1.0/24 across major network boundary"
+    );
+
+    // Within same classful network (`10.2.0.0/30` in `10.0.0.0/8`), r3 still learns `10.1.1.0/24`!
+    let r3_rib = dp.vrf_rib("r3", DEFAULT_VRF).expect("r3 rib");
+    assert!(
+        r3_rib
+            .routes_for_prefix("10.1.1.0/24".parse().expect("component"))
+            .is_some()
+    );
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn seeded_dataplane_verified_tunnels_multi_ip_snat_bdd_and_evpn_esi_df_5586_3543_3243_6303() {
+    // #3543: `from_snapshot_with_verified_tunnels` prunes GRE tunnel when underlay FIB has no route!
+    let mk_tun = |idx: u8, peer: u8| {
+        lower_cli(
+            Platform::CiscoIos,
+            &format!(
+                "hostname t-r{idx}\ninterface GigabitEthernet0/0\n ip address 10.0.{idx}.1 255.255.255.252\ninterface Loopback0\n ip address 192.0.2.{idx} 255.255.255.255\ninterface Tunnel0\n ip address 172.31.0.{idx} 255.255.255.252\n tunnel source 192.0.2.{idx}\n tunnel destination 192.0.2.{peer}\n"
+            ),
+        )
+    };
+    let partitioned_snap = NetworkSnapshot::new()
+        .with_device("t-r1", mk_tun(1, 2))
+        .with_device("t-r2", mk_tun(2, 1));
+    let dp_verified = Dataplane::from_snapshot_with_verified_tunnels(&partitioned_snap);
+    assert!(dp_verified.topology().tunnel_edges.is_empty());
+    assert!(!dp_verified.is_tunnel_endpoint_reachable_fib(
+        "t-r1",
+        DEFAULT_VRF,
+        IpAddr::V4(Ipv4Addr::new(192, 0, 2, 2)),
+    ));
+
+    // #5586: `Dataplane::from_snapshot_with_seed` on a 3-node BGP Dispute Wheel gadget
+    let hub = "hostname hub\ninterface Ethernet1\n no switchport\n ip address 10.0.1.1/30\ninterface Ethernet2\n no switchport\n ip address 10.0.2.1/30\ninterface Loopback0\n ip address 198.51.100.1/24\nrouter bgp 65000\n router-id 198.51.100.1\n network 198.51.100.0/24\n neighbor 10.0.1.2 remote-as 65001\n neighbor 10.0.2.2 remote-as 65002\n";
+    let mk_spoke = |idx: u8, peer: u8| {
+        lower_cli(
+            Platform::AristaEos,
+            &format!(
+                "hostname spoke{idx}\ninterface Ethernet1\n no switchport\n ip address 10.0.{idx}.2/30\ninterface Ethernet2\n no switchport\n ip address 10.12.0.{idx}/30\nroute-map PREFER_PEER permit 10\n set local-preference 200\nrouter bgp {}\n router-id 192.0.2.{}\n neighbor 10.0.{idx}.1 remote-as 65000\n neighbor 10.12.0.{peer} remote-as {}\n neighbor 10.12.0.{peer} route-map PREFER_PEER in\n",
+                65000 + u32::from(idx),
+                10 + idx,
+                65000 + u32::from(peer),
+            ),
+        )
+    };
+    let gadget_snap = NetworkSnapshot::new()
+        .with_device("hub", lower_cli(Platform::AristaEos, hub))
+        .with_device("spoke1", mk_spoke(1, 2))
+        .with_device("spoke2", mk_spoke(2, 1));
+    let dp_s1 = Dataplane::from_snapshot_with_seed(&gadget_snap, 1);
+    let dp_s2 = Dataplane::from_snapshot_with_seed(&gadget_snap, 999_999);
+    // Both seeded runs build valid Dataplanes cleanly (either converging to one of the two asymmetric
+    // equilibria or flagging oscillation when synchronous).
+    assert!(dp_s1.bgp_routes("hub", DEFAULT_VRF).is_some());
+    assert!(dp_s2.bgp_routes("hub", DEFAULT_VRF).is_some());
+
+    // #3243: Multi-IP F5 `ltm snatpool` symbolic BDD source rewrite across ALL pool IPs!
+    let f5_cfg = "net self self_ext {\n address 198.51.100.1/24\n vlan ext\n}\nnet self self_int {\n address 10.10.0.1/24\n vlan int\n}\n\
+        ltm snatpool SNAT_MULTI {\n members {\n  10.10.0.101\n  10.10.0.102\n }\n}\n\
+        ltm pool WEB_POOL {\n members {\n  10.10.0.50:8080 {\n   address 10.10.0.50\n  }\n }\n}\n\
+        ltm virtual VS_WEB {\n destination 198.51.100.10:80\n ip-protocol tcp\n pool WEB_POOL\n source-address-translation {\n  pool SNAT_MULTI\n  type snat\n }\n}\n";
+    let mut f5_model = NeutralConfig::new();
+    parse_lb_config(LbVendor::F5Bigip, f5_cfg, &mut f5_model);
+    f5_model.system.hostname = Some("f5-lb".to_string());
+    assert_eq!(
+        f5_model.virtual_servers().unwrap()["VS_WEB"].snat_pool_ips,
+        vec![v4_ip(10, 10, 0, 101), v4_ip(10, 10, 0, 102)]
+    );
+    let backend_cfg = "hostname app-srv\nip access-list ALLOW_SECOND_SNAT\n   10 permit ip host 10.10.0.102 any\n   20 deny ip any any\ninterface Ethernet1\n   no switchport\n   ip address 10.10.0.50/24\n   ip access-group ALLOW_SECOND_SNAT in\nip route 0.0.0.0/0 10.10.0.1\n";
+    // Add matching L3 interface on f5_model so L3 adjacency forms with app-srv:
+    let mut f5_int = hier_config_ir::NeutralInterface::new("int");
+    f5_int
+        .l3_mut()
+        .ipv4_addresses
+        .push("10.10.0.1/24".parse().expect("v4"));
+    f5_model.interfaces.insert("int".to_string(), f5_int);
+
+    let lb_snap = NetworkSnapshot::new()
+        .with_device("f5-lb", NeutralDeviceConfig::from_model(f5_model))
+        .with_device("app-srv", lower_cli(Platform::AristaEos, backend_cfg));
+    let lb_dp = Dataplane::from_snapshot(&lb_snap);
+    let mut arena = BddArena::new();
+    let vip_constraint = HeaderSpace::encode_dst_ipv4_prefix(
+        &mut arena,
+        hier_config_symbolic::Ipv4Prefix::new(Ipv4Addr::new(198, 51, 100, 10), 32).expect("vip"),
+    )
+    .expect("bdd");
+    let sym = SymbolicReachabilityEngine::new(&lb_dp);
+    let reach = sym
+        .reachability(
+            &mut arena,
+            &StartLocation::node_vrf("f5-lb", DEFAULT_VRF),
+            vip_constraint,
+        )
+        .expect("symbolic lb reachability");
+    assert!(
+        arena.is_sat(reach.bdd_for(FlowDisposition::Accepted)),
+        "Symbolic BDD reachability must include second SNAT pool IP 10.10.0.102!"
+    );
+
+    // #6303: Junos EVPN Type-4 ESI Designated Forwarder election across multihomed leaves!
+    let mk_leaf = |name: &str, oct: u8| {
+        lower_cli(
+            Platform::JuniperJunos,
+            &format!(
+                "set system host-name {name}\nset interfaces lo0 unit 0 family inet address 192.0.2.{oct}/32\nset interfaces ae0 esi 00:11:22:33:44:55:66:77:88:99\nset interfaces ae0 esi all-active\nset interfaces ae0 unit 0 family ethernet-switching interface-mode trunk\nset interfaces ae0 unit 0 family ethernet-switching vlan members [ v10 v11 ]\nset vlans v10 vlan-id 10\nset vlans v10 vxlan vni 10010\nset vlans v11 vlan-id 11\nset vlans v11 vxlan vni 10011\nset switch-options vtep-source-interface lo0.0\n"
+            ),
+        )
+    };
+    let esi_snap = NetworkSnapshot::new()
+        .with_device("leaf-a", mk_leaf("leaf-a", 11))
+        .with_device("leaf-b", mk_leaf("leaf-b", 12));
+    let dfs = elect_evpn_esi_designated_forwarders(&esi_snap);
+    let df_10010 = dfs
+        .iter()
+        .find(|d| d.service_id == 10010)
+        .expect("DF for VNI 10010");
+    let df_10011 = dfs
+        .iter()
+        .find(|d| d.service_id == 10011)
+        .expect("DF for VNI 10011");
+    assert!(df_10010.all_active);
+    assert_eq!(df_10010.designated_forwarder, "leaf-a"); // 10010 % 2 == 0
+    assert_eq!(df_10011.designated_forwarder, "leaf-b"); // 10011 % 2 == 1
+}

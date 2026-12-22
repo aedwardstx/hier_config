@@ -1,0 +1,192 @@
+{
+  "schema_version": 1,
+  "name": "cross_vendor_translation_matrix_mcdc",
+  "description": "6-vendor full-mesh cross-vendor translation matrix (CISCO_IOS, ARISTA_EOS, CISCO_NXOS, CISCO_XR, JUNIPER_JUNOS, FORTINET_FORTIOS) with each device configured with dual-stack interfaces (MTU, description, VRF, VLANs, LAG), static routes, OSPF, BGP (neighbors, peer-groups, prefix-lists, community-lists, as-path-lists, route-maps/RPL), ACLs, NAT, and security zones, rendering to all 5 other platforms (30 ordered pairs) plus 1 MC/DC perturbation.",
+  "provenance": {
+    "source": "native",
+    "license": "Apache-2.0"
+  },
+  "require_identical_neutral_emit": false,
+  "devices": [
+    {
+      "name": "r-ios",
+      "platform": "CISCO_IOS",
+      "render_targets": [
+        "ARISTA_EOS",
+        "CISCO_NXOS",
+        "CISCO_XR",
+        "JUNIPER_JUNOS",
+        "FORTINET_FORTIOS"
+      ],
+      "config": "hostname r-ios\nvlan 10\n  name CORP_DATA\nvrf definition CORP\n  rd 65001:10\n  route-target import 65001:10\n  route-target export 65001:10\nip access-list extended IOS_IN_V4\n  10 permit tcp 10.10.0.0 0.0.255.255 any eq 443\n  20 permit icmp any any\n  30 deny ip any any\nipv6 access-list IOS_IN_V6\n  permit tcp 2001:db8:10::/48 any eq 443\n  permit icmp any any\n  deny ipv6 any any\nip prefix-list IOS_PFX seq 10 permit 10.0.0.0/8 le 32\nip community-list standard IOS_COMM permit 65001:100\nip as-path access-list 10 permit ^65002$\nroute-map IOS_RM permit 10\n  match ip address prefix-list IOS_PFX\n  match as-path 10\n  set local-preference 200\n  set metric 50\n  set community 65001:100\ninterface Port-Channel1\n  description LAG_TO_EOS\n  mtu 9000\n  ip address 10.0.12.1 255.255.255.252\n  ipv6 address 2001:db8:12::1/64\n  ip access-group IOS_IN_V4 in\n  ipv6 traffic-filter IOS_IN_V6 in\ninterface GigabitEthernet0/1\n  description TO_FORTIOS\n  mtu 1500\n  ip address 10.0.61.2 255.255.255.252\n  ipv6 address 2001:db8:61::2/64\ninterface GigabitEthernet0/2\n  description CORP_VRF_LAN\n  vrf forwarding CORP\n  ip address 172.16.1.1 255.255.255.0\ninterface Vlan10\n  description CORP_SVI\n  ip address 10.10.1.1 255.255.255.0\ninterface Loopback0\n  ip address 10.255.0.1 255.255.255.255\n  ipv6 address 2001:db8:ff::1/128\nrouter ospf 1\n  router-id 10.255.0.1\n  network 10.0.12.0 0.0.0.3 area 0\n  network 10.0.61.0 0.0.0.3 area 0\n  network 10.255.0.1 0.0.0.0 area 0\nrouter bgp 65001\n  bgp router-id 10.255.0.1\n  neighbor PEERS peer-group\n  neighbor PEERS remote-as 65002\n  neighbor PEERS route-map IOS_RM in\n  neighbor 10.0.12.2 peer-group PEERS\n  network 10.10.1.0 mask 255.255.255.0\n  network 10.255.0.1 mask 255.255.255.255\nip nat pool IOS_POOL 198.51.100.10 198.51.100.20 netmask 255.255.255.0\nip nat inside source static 10.10.1.50 198.51.100.50\nip route 10.100.1.0 255.255.255.0 10.0.12.2\nipv6 route 2001:db8:100::/48 2001:db8:12::2\n"
+    },
+    {
+      "name": "r-eos",
+      "platform": "ARISTA_EOS",
+      "render_targets": [
+        "CISCO_IOS",
+        "CISCO_NXOS",
+        "CISCO_XR",
+        "JUNIPER_JUNOS",
+        "FORTINET_FORTIOS"
+      ],
+      "config": "hostname r-eos\nvlan 20\n  name EOS_DATA\nvrf instance CORP\n  rd 65002:20\n  route-target import 65002:20\n  route-target export 65002:20\nip access-list EOS_IN_V4\n  10 permit tcp 10.20.0.0/16 any eq 443\n  20 permit icmp any any\n  30 deny ip any any\nipv6 access-list EOS_IN_V6\n  10 permit tcp 2001:db8:20::/48 any eq 443\n  20 permit icmpv6 any any\n  30 deny ipv6 any any\nip prefix-list EOS_PFX seq 10 permit 10.0.0.0/8 le 32\nip community-list EOS_COMM permit 65002:100\nip as-path access-list EOS_ASP permit ^65001$\nroute-map EOS_RM permit 10\n  match ip address prefix-list EOS_PFX\n  match as-path EOS_ASP\n  set local-preference 200\n  set metric 40\n  set community 65002:100\ninterface Port-Channel1\n  description LAG_TO_IOS\n  mtu 9000\n  no switchport\n  ip address 10.0.12.2/30\n  ipv6 address 2001:db8:12::2/64\n  ip ospf area 0\n  ip access-group EOS_IN_V4 in\n  ipv6 access-group EOS_IN_V6 in\ninterface Ethernet2\n  description TO_NXOS\n  mtu 9000\n  no switchport\n  ip address 10.0.23.1/30\n  ipv6 address 2001:db8:23::1/64\n  ip ospf area 0\ninterface Ethernet3\n  description CORP_VRF_LAN\n  no switchport\n  vrf CORP\n  ip address 172.16.2.1/24\ninterface Vlan20\n  description EOS_SVI\n  ip address 10.20.1.1/24\ninterface Loopback0\n  ip address 10.255.0.2/32\n  ipv6 address 2001:db8:ff::2/128\n  ip ospf area 0\nrouter ospf 1\n  router-id 10.255.0.2\nrouter bgp 65002\n  router-id 10.255.0.2\n  neighbor PEERS peer group\n  neighbor PEERS remote-as 65001\n  neighbor PEERS route-map EOS_RM in\n  neighbor 10.0.12.1 peer group PEERS\n  neighbor 10.0.23.2 remote-as 65003\n  network 10.20.1.0/24\n  network 10.255.0.2/32\nip nat pool EOS_POOL 198.51.100.30 198.51.100.40 netmask 255.255.255.0\nip nat inside source static 10.20.1.50 198.51.100.51\nip route 10.100.2.0/24 10.0.23.2\nipv6 route 2001:db8:200::/48 2001:db8:23::2\n"
+    },
+    {
+      "name": "r-nxos",
+      "platform": "CISCO_NXOS",
+      "render_targets": [
+        "CISCO_IOS",
+        "ARISTA_EOS",
+        "CISCO_XR",
+        "JUNIPER_JUNOS",
+        "FORTINET_FORTIOS"
+      ],
+      "config": "hostname r-nxos\nvlan 30\n  name NXOS_DATA\nvrf context CORP\n  rd 65003:30\n  address-family ipv4 unicast\n    route-target import 65003:30\n    route-target export 65003:30\nip access-list NXOS_IN_V4\n  10 permit tcp 10.30.0.0/16 any eq 443\n  20 permit icmp any any\n  30 deny ip any any\nipv6 access-list NXOS_IN_V6\n  10 permit tcp 2001:db8:30::/48 any eq 443\n  20 permit icmp any any\n  30 deny ipv6 any any\nip prefix-list NXOS_PFX seq 10 permit 10.0.0.0/8 le 32\nip community-list standard NXOS_COMM seq 10 permit 65003:100\nip as-path access-list NXOS_ASP permit ^65002$\nroute-map NXOS_RM permit 10\n  match ip address prefix-list NXOS_PFX\n  set local-preference 190\n  set metric 30\n  set community 65003:100\ninterface port-channel1\n  description LAG_TO_XR\n  mtu 9000\n  no switchport\n  ip address 10.0.34.1/30\n  ipv6 address 2001:db8:34::1/64\n  ip router ospf 1 area 0.0.0.0\n  ip access-group NXOS_IN_V4 in\ninterface Ethernet1/1\n  description TO_EOS\n  mtu 9000\n  no switchport\n  ip address 10.0.23.2/30\n  ipv6 address 2001:db8:23::2/64\n  ip router ospf 1 area 0.0.0.0\ninterface Vlan30\n  description NXOS_SVI\n  vrf member CORP\n  ip address 172.16.3.1/24\ninterface loopback0\n  ip address 10.255.0.3/32\n  ipv6 address 2001:db8:ff::3/128\n  ip router ospf 1 area 0.0.0.0\nrouter ospf 1\n  router-id 10.255.0.3\nrouter bgp 65003\n  router-id 10.255.0.3\n  address-family ipv4 unicast\n    network 10.255.0.3/32\n  neighbor 10.0.23.1\n    remote-as 65002\n    address-family ipv4 unicast\n      route-map NXOS_RM in\n  neighbor 10.0.34.2\n    remote-as 65004\n    address-family ipv4 unicast\n      route-map NXOS_RM out\nip route 10.100.3.0/24 10.0.34.2\nipv6 route 2001:db8:300::/48 2001:db8:34::2\n"
+    },
+    {
+      "name": "r-xr",
+      "platform": "CISCO_XR",
+      "render_targets": [
+        "CISCO_IOS",
+        "ARISTA_EOS",
+        "CISCO_NXOS",
+        "JUNIPER_JUNOS",
+        "FORTINET_FORTIOS"
+      ],
+      "config": "hostname r-xr\nvrf CORP\nipv4 access-list XR_IN_V4\n  10 permit tcp 10.40.0.0/16 any eq 443\n  20 permit ipv4 any any\nipv6 access-list XR_IN_V6\n  10 permit tcp 2001:db8:40::/48 any eq 443\n  20 permit ipv6 any any\nprefix-set XR_PFX\n  10.0.0.0/8 ge 8 le 32\n  end-set\nas-path-set XR_ASP\n  ios-regex '_65003_'\n  end-set\ncommunity-set XR_COMM\n  65004:100\n  end-set\nroute-policy XR_RM\n  if destination in XR_PFX then\n  set local-preference 180\n  set med 20\n  set community (65004:100)\n  pass\n  endif\n  pass\n  end-policy\ninterface Bundle-Ether1\n  description LAG_TO_NXOS\n  mtu 9000\n  ipv4 address 10.0.34.2 255.255.255.252\n  ipv6 address 2001:db8:34::2/64\n  ipv4 access-group XR_IN_V4 ingress\n  ipv6 access-group XR_IN_V6 ingress\ninterface GigabitEthernet0/0/0/0\n  description TO_JUNOS\n  mtu 1500\n  ipv4 address 10.0.45.1 255.255.255.252\n  ipv6 address 2001:db8:45::1/64\ninterface GigabitEthernet0/0/0/1\n  description CORP_VRF_LAN\n  vrf CORP\n  ipv4 address 172.16.4.1 255.255.255.0\ninterface Loopback0\n  ipv4 address 10.255.0.4 255.255.255.255\n  ipv6 address 2001:db8:ff::4/128\nrouter ospf 1\n  router-id 10.255.0.4\n  area 0\n    interface Bundle-Ether1\n    interface GigabitEthernet0/0/0/0\n    interface Loopback0\nrouter bgp 65004\n  bgp router-id 10.255.0.4\n  address-family ipv4 unicast\n    network 10.255.0.4/32\n  neighbor 10.0.34.1\n    remote-as 65003\n    address-family ipv4 unicast\n      route-policy XR_RM in\n      route-policy XR_RM out\n  neighbor 10.0.45.2\n    remote-as 65005\n    address-family ipv4 unicast\n      route-policy XR_RM in\n      route-policy XR_RM out\nrouter static\n  address-family ipv4 unicast\n    10.100.4.0/24 10.0.45.2\n  address-family ipv6 unicast\n    2001:db8:400::/48 2001:db8:45::2\n"
+    },
+    {
+      "name": "r-junos",
+      "platform": "JUNIPER_JUNOS",
+      "render_targets": [
+        "CISCO_IOS",
+        "ARISTA_EOS",
+        "CISCO_NXOS",
+        "CISCO_XR",
+        "FORTINET_FORTIOS"
+      ],
+      "config": "set system host-name r-junos\nset vlans vlan50 vlan-id 50\nset routing-options router-id 10.255.0.5\nset routing-options autonomous-system 65005\nset routing-options static route 10.100.5.0/24 next-hop 10.0.56.2\nset routing-options rib inet6.0 static route 2001:db8:500::/48 next-hop 2001:db8:56::2\nset interfaces ae0 description LAG_TO_XR\nset interfaces ae0 mtu 9000\nset interfaces ae0 aggregated-ether-options lacp active\nset interfaces ae0 unit 0 family inet address 10.0.45.2/30\nset interfaces ae0 unit 0 family inet6 address 2001:db8:45::2/64\nset interfaces ae0 unit 0 family inet filter input JUNOS_IN_V4\nset interfaces ae0 unit 0 family inet6 filter input JUNOS_IN_V6\nset interfaces ge-0/0/1 description TO_FORTIOS\nset interfaces ge-0/0/1 mtu 1500\nset interfaces ge-0/0/1 unit 0 family inet address 10.0.56.1/30\nset interfaces ge-0/0/1 unit 0 family inet6 address 2001:db8:56::1/64\nset interfaces irb unit 50 family inet address 172.16.5.1/24\nset interfaces lo0 unit 0 family inet address 10.255.0.5/32\nset interfaces lo0 unit 0 family inet6 address 2001:db8:ff::5/128\nset routing-instances CORP instance-type vrf\nset routing-instances CORP route-distinguisher 65005:50\nset routing-instances CORP vrf-target target:65005:50\nset routing-instances CORP interface irb.50\nset protocols ospf area 0.0.0.0 interface ae0.0\nset protocols ospf area 0.0.0.0 interface ge-0/0/1.0\nset protocols ospf area 0.0.0.0 interface lo0.0 passive\nset policy-options prefix-list JUNOS_PFX 10.0.0.0/8\nset policy-options community JUNOS_COMM members 65005:100\nset policy-options as-path JUNOS_ASP \"^65004$\"\nset policy-options policy-statement JUNOS_RM term t1 from prefix-list JUNOS_PFX\nset policy-options policy-statement JUNOS_RM term t1 then local-preference 170\nset policy-options policy-statement JUNOS_RM term t1 then community add JUNOS_COMM\nset policy-options policy-statement JUNOS_RM term t1 then accept\nset protocols bgp group EBGP_XR type external\nset protocols bgp group EBGP_XR peer-as 65004\nset protocols bgp group EBGP_XR import JUNOS_RM\nset protocols bgp group EBGP_XR neighbor 10.0.45.1\nset protocols bgp group EBGP_FGT type external\nset protocols bgp group EBGP_FGT peer-as 65006\nset protocols bgp group EBGP_FGT neighbor 10.0.56.2\nset firewall family inet filter JUNOS_IN_V4 term allow-https from protocol tcp\nset firewall family inet filter JUNOS_IN_V4 term allow-https from destination-port 443\nset firewall family inet filter JUNOS_IN_V4 term allow-https then accept\nset firewall family inet filter JUNOS_IN_V4 term allow-all then accept\nset firewall family inet6 filter JUNOS_IN_V6 term allow-v6-https from next-header tcp\nset firewall family inet6 filter JUNOS_IN_V6 term allow-v6-https from destination-port 443\nset firewall family inet6 filter JUNOS_IN_V6 term allow-v6-https then accept\nset firewall family inet6 filter JUNOS_IN_V6 term allow-v6-all then accept\nset security zones security-zone trust interfaces ae0.0\nset security zones security-zone untrust interfaces ge-0/0/1.0\nset security zones security-zone trust address-book address trust-net 10.0.45.0/30\nset security zones security-zone untrust address-book address untrust-net 10.0.56.0/30\nset security policies from-zone trust to-zone untrust policy allow-transit match source-address trust-net\nset security policies from-zone trust to-zone untrust policy allow-transit match destination-address untrust-net\nset security policies from-zone trust to-zone untrust policy allow-transit match application junos-https\nset security policies from-zone trust to-zone untrust policy allow-transit then permit\nset security nat source pool junos-snat address 198.51.100.60/32\nset security nat source rule-set rs-snat from zone trust\nset security nat source rule-set rs-snat to zone untrust\nset security nat source rule-set rs-snat rule r1 match source-address 10.0.45.0/30\nset security nat source rule-set rs-snat rule r1 then source-nat pool junos-snat\n"
+    },
+    {
+      "name": "r-fortios",
+      "platform": "FORTINET_FORTIOS",
+      "render_targets": [
+        "CISCO_IOS",
+        "ARISTA_EOS",
+        "CISCO_NXOS",
+        "CISCO_XR",
+        "JUNIPER_JUNOS"
+      ],
+      "config": "config system global\n    set hostname \"r-fortios\"\nend\nconfig system interface\n    edit \"port1\"\n        set description \"TO_JUNOS\"\n        set mtu-override enable\n        set mtu 1500\n        set ip 10.0.56.2 255.255.255.252\n        set status up\n        config ipv6\n            set ip6-address 2001:db8:56::2/64\n        end\n    next\n    edit \"port2\"\n        set description \"TO_IOS\"\n        set mtu-override enable\n        set mtu 1500\n        set ip 10.0.61.1 255.255.255.252\n        set status up\n        config ipv6\n            set ip6-address 2001:db8:61::1/64\n        end\n    next\n    edit \"vlan60\"\n        set vdom \"corp\"\n        set interface \"port2\"\n        set vlanid 60\n        set ip 172.16.6.1 255.255.255.0\n    next\nend\nconfig system zone\n    edit \"WEST\"\n        set interface \"port1\"\n    next\n    edit \"EAST\"\n        set interface \"port2\"\n    next\nend\nconfig firewall address\n    edit \"west-net\"\n        set subnet 10.0.56.0 255.255.255.252\n    next\n    edit \"east-net\"\n        set subnet 10.0.61.0 255.255.255.252\n    next\nend\nconfig firewall ippool\n    edit \"fgt-pool\"\n        set startip 198.51.100.70\n        set endip 198.51.100.75\n    next\nend\nconfig firewall policy\n    edit 1\n        set name \"allow-west-to-east\"\n        set srcintf \"WEST\"\n        set dstintf \"EAST\"\n        set srcaddr \"west-net\"\n        set dstaddr \"east-net\"\n        set service \"HTTPS\"\n        set nat enable\n        set ippool enable\n        set poolname \"fgt-pool\"\n        set action accept\n    next\nend\nconfig router prefix-list\n    edit \"FGT_PFX\"\n        config rule\n            edit 1\n                set prefix 10.0.0.0 255.0.0.0\n                set le 32\n            next\n        end\n    next\nend\nconfig router route-map\n    edit \"FGT_RM\"\n        config rule\n            edit 1\n                set match-ip-address \"FGT_PFX\"\n                set set-local-preference 160\n            next\n        end\n    next\nend\nconfig router static\n    edit 1\n        set dst 10.100.6.0 255.255.255.0\n        set gateway 10.0.61.2\n        set device \"port2\"\n    next\nend\nconfig router static6\n    edit 1\n        set dst 2001:db8:600::/48\n        set gateway 2001:db8:61::2\n        set device \"port2\"\n    next\nend\nconfig router ospf\n    set router-id 10.255.0.6\n    config area\n        edit 0.0.0.0\n        next\n    end\n    config network\n        edit 1\n            set prefix 10.0.56.0 255.255.255.252\n            set area 0.0.0.0\n        next\n        edit 2\n            set prefix 10.0.61.0 255.255.255.252\n            set area 0.0.0.0\n        next\n    end\nend\nconfig router bgp\n    set as 65006\n    set router-id 10.255.0.6\n    config neighbor\n        edit \"10.0.56.1\"\n            set remote-as 65005\n            set route-map-in \"FGT_RM\"\n        next\n    end\nend\n"
+    }
+  ],
+  "layer1_edges": [
+    {
+      "node1": "r-ios",
+      "iface1": "Port-Channel1",
+      "node2": "r-eos",
+      "iface2": "Port-Channel1"
+    },
+    {
+      "node1": "r-eos",
+      "iface1": "Ethernet2",
+      "node2": "r-nxos",
+      "iface2": "Ethernet1/1"
+    },
+    {
+      "node1": "r-nxos",
+      "iface1": "port-channel1",
+      "node2": "r-xr",
+      "iface2": "Bundle-Ether1"
+    },
+    {
+      "node1": "r-xr",
+      "iface1": "GigabitEthernet0/0/0/0",
+      "node2": "r-junos",
+      "iface2": "ae0.0"
+    },
+    {
+      "node1": "r-junos",
+      "iface1": "ge-0/0/1.0",
+      "node2": "r-fortios",
+      "iface2": "port1"
+    },
+    {
+      "node1": "r-fortios",
+      "iface1": "port2",
+      "node2": "r-ios",
+      "iface2": "GigabitEthernet0/1"
+    }
+  ],
+  "checks": [
+    {
+      "question": "routes",
+      "params": {
+        "nodes": ["r-ios", "r-eos", "r-nxos", "r-xr", "r-junos", "r-fortios"],
+        "vrfs": ["default"]
+      },
+      "expect": {
+        "min_rows": 18
+      }
+    },
+    {
+      "question": "node_properties",
+      "params": {},
+      "expect": {
+        "row_count": 6
+      }
+    },
+    {
+      "question": "interface_properties",
+      "params": {},
+      "expect": {
+        "min_rows": 18
+      }
+    },
+    {
+      "question": "defined_structures",
+      "params": {},
+      "expect": {
+        "min_rows": 15
+      }
+    },
+    {
+      "question": "modeling_coverage",
+      "params": {},
+      "expect": {
+        "min_fleet_coverage_pct": 85.0
+      }
+    }
+  ],
+  "perturbations": [
+    {
+      "id": "flip_ios_static_route",
+      "condition": "ios_static_route_present",
+      "replace_cli": {
+        "device": "r-ios",
+        "target": "ip route 10.100.1.0 255.255.255.0 10.0.12.2\n",
+        "replacement": "ip route 10.100.99.0 255.255.255.0 10.0.12.2\n"
+      },
+      "checks": [
+        {
+          "question": "routes",
+          "params": {
+            "nodes": ["r-ios"],
+            "vrfs": ["default"]
+          },
+          "expect": {
+            "min_rows": 4,
+            "rows": [
+              {
+                "node": "r-ios",
+                "network": "10.100.99.0/24",
+                "protocol": "static"
+              }
+            ]
+          }
+        }
+      ]
+    }
+  ]
+}

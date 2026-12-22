@@ -1,0 +1,966 @@
+{
+  "schema_version": 1,
+  "name": "questions_analysis_audit_vrrp_mcdc",
+  "description": "Multi-vendor dual-stack 5-device enterprise WAN/campus core (Cisco IOS + Arista EOS + Cisco NX-OS + FRR + host) exercising analysis questions, symmetric/asymmetric ECMP multipath consistency, VRRP/HSRP edge cases, BGP/OSPF/IS-IS session compatibility, Minesweeper & transferBDDValidation, filter comparison, filter_table, and audit_suite pass/fail matrix with 2 MC/DC perturbations.",
+  "provenance": {
+    "source": "native",
+    "license": "Apache-2.0"
+  },
+  "require_identical_neutral_emit": false,
+  "devices": [
+    {
+      "name": "edge-ios",
+      "platform": "CISCO_IOS",
+      "config": "hostname edge-ios\nvrf definition TENANT_A\n  rd 65001:10\nvrf definition TENANT_B\n  rd 65001:20\nip access-list standard BGP_DIST_ACL\n  10 permit 10.0.0.0 0.255.255.255\nip access-list extended EDGE_FILTER_A\n  10 permit tcp 10.10.1.0 0.0.0.255 any eq 443\n  20 permit tcp 10.10.1.0 0.0.0.255 any eq 80\n  30 deny tcp any any eq 23\n  40 permit ip any any\nip access-list extended EDGE_FILTER_B\n  10 permit tcp 10.10.1.0 0.0.0.255 any eq 443\n  20 deny tcp any any eq 80\n  25 deny tcp any any eq 23\n  30 permit ip any any\nip prefix-list PL_CORP seq 10 permit 10.0.0.0/8 le 32\nip prefix-list PL_DENY_BOGON seq 10 deny 192.0.2.0/24\nip prefix-list PL_DENY_BOGON seq 20 permit 0.0.0.0/0 le 32\nroute-map RM_IN_A permit 10\n  match ip address prefix-list PL_CORP\n  set local-preference 200\n  set metric 10\n  set origin igp\nroute-map RM_IN_A deny 20\nroute-map RM_IN_B permit 10\n  match ip address prefix-list PL_CORP\n  set local-preference 150\n  set metric 20\n  set origin incomplete\nroute-map RM_IN_B deny 20\nroute-map RM_OUT_A permit 10\n  match ip address prefix-list PL_CORP\n  set metric 50\n  set community 65001:100\nroute-map RM_OUT_B permit 10\n  match ip address prefix-list PL_CORP\n  set metric 50\n  set community 65001:100\ninterface GigabitEthernet0/0\n  ip address 10.0.12.1 255.255.255.252\n  ipv6 address 2001:db8:12::1/64\ninterface GigabitEthernet0/1\n  ip address 10.0.13.1 255.255.255.252\n  ipv6 address 2001:db8:13::1/64\ninterface GigabitEthernet0/2\n  ip address 10.10.1.1 255.255.255.0\n  ipv6 address 2001:db8:10::1/64\n  vrrp 10 ip 10.10.1.254\n  vrrp 10 priority 120\n  vrrp 10 preempt\n  standby 20 ip 10.10.1.253\n  standby 20 priority 110\n  standby 20 preempt\n  ip access-group EDGE_FILTER_A in\ninterface GigabitEthernet0/3\n  vrf forwarding TENANT_A\n  ip address 172.16.1.1 255.255.255.0\n  ip access-group EDGE_FILTER_B in\ninterface GigabitEthernet0/4\n  vrf forwarding TENANT_B\n  ip address 172.16.2.1 255.255.255.0\ninterface GigabitEthernet0/5\n  ip address 10.0.14.1 255.255.255.252\n  ip ospf network point-to-point\n  ip ospf hello-interval 5\n  ip router isis CORE\ninterface GigabitEthernet0/6\n  ip address 10.10.99.1 255.255.255.0\n  vrrp 99 ip 10.10.99.254\n  vrrp 99 priority 150\n  shutdown\ninterface GigabitEthernet0/7\n  ip address 10.0.15.1 255.255.255.252\ninterface Loopback0\n  ip address 10.0.0.1 255.255.255.255\n  ipv6 address 2001:db8:0::1/128\nrouter ospf 1\n  router-id 10.0.0.1\n  passive-interface GigabitEthernet0/2\n  network 10.0.12.0 0.0.0.3 area 0\n  network 10.0.13.0 0.0.0.3 area 0\n  network 10.0.14.0 0.0.0.3 area 0\n  network 10.0.0.1 0.0.0.0 area 0\n  network 10.10.1.0 0.0.0.255 area 0\nrouter isis CORE\n  net 49.0001.0100.0000.0001.00\n  is-type level-2-only\nrouter bgp 65001\n  bgp router-id 10.0.0.1\n  neighbor PG_TRANSIT_A peer-group\n  neighbor PG_TRANSIT_A route-map RM_IN_A in\n  neighbor PG_TRANSIT_A route-map RM_OUT_A out\n  neighbor PG_TRANSIT_B peer-group\n  neighbor PG_TRANSIT_B route-map RM_IN_B in\n  neighbor PG_TRANSIT_B route-map RM_OUT_B out\n  neighbor 10.0.12.2 remote-as 65002\n  neighbor 10.0.12.2 peer-group PG_TRANSIT_A\n  neighbor 10.0.12.2 distribute-list BGP_DIST_ACL in\n  neighbor 10.0.13.2 remote-as 65003\n  neighbor 10.0.13.2 peer-group PG_TRANSIT_B\n  neighbor 10.0.0.4 remote-as 65004\n  neighbor 10.0.0.4 ebgp-multihop 4\n  neighbor 10.0.0.4 update-source Loopback0\n  neighbor 10.0.15.2 remote-as 65005\n  neighbor 10.0.15.2 password secret123\n  neighbor 10.0.0.3 remote-as 65003\n  neighbor 10.0.0.3 ebgp-multihop 4\n  neighbor 198.18.0.99 remote-as 65999\n  network 10.0.0.1 mask 255.255.255.255\n  network 10.10.1.0 mask 255.255.255.0\nipv6 route 2001:db8:20::/64 2001:db8:12::2\nipv6 route 2001:db8:20::/64 2001:db8:13::2\n"
+    },
+    {
+      "name": "core-eos",
+      "platform": "ARISTA_EOS",
+      "config": "hostname core-eos\nip access-list CORE_ACL\n  10 permit tcp any any eq 443\n  20 permit ip any any\ninterface Ethernet1\n  no switchport\n  ip address 10.0.12.2/30\n  ipv6 address 2001:db8:12::2/64\ninterface Ethernet2\n  no switchport\n  ip address 10.0.24.1/30\n  ipv6 address 2001:db8:24::1/64\ninterface Loopback0\n  ip address 10.0.0.2/32\n  ipv6 address 2001:db8:0::2/128\nrouter ospf 1\n  router-id 10.0.0.2\n  network 10.0.12.0/30 area 0.0.0.0\n  network 10.0.24.0/30 area 0.0.0.0\n  network 10.0.0.2/32 area 0.0.0.0\nrouter bgp 65002\n  router-id 10.0.0.2\n  neighbor 10.0.12.1 remote-as 65001\n  neighbor 10.0.24.2 remote-as 65004\n  network 10.0.0.2/32\nipv6 route 2001:db8:20::/64 2001:db8:24::2\nipv6 route 2001:db8:10::/64 2001:db8:12::1\n"
+    },
+    {
+      "name": "core-nxos",
+      "platform": "CISCO_NXOS",
+      "config": "hostname core-nxos\ninterface Ethernet1/1\n  no switchport\n  ip address 10.0.13.2/30\n  ipv6 address 2001:db8:13::2/64\n  ip router ospf 1 area 0.0.0.0\ninterface Ethernet1/2\n  no switchport\n  ip address 10.0.34.1/30\n  ipv6 address 2001:db8:34::1/64\n  ip router ospf 1 area 0.0.0.0\ninterface loopback0\n  ip address 10.0.0.3/32\n  ipv6 address 2001:db8:0::3/128\n  ip router ospf 1 area 0.0.0.0\nrouter ospf 1\n  router-id 10.0.0.3\nrouter bgp 65003\n  router-id 10.0.0.3\n  address-family ipv4 unicast\n    network 10.0.0.3/32\n  neighbor 10.0.13.1\n    remote-as 65001\n  neighbor 10.0.34.2\n    remote-as 65004\nipv6 route 2001:db8:20::/64 2001:db8:34::2\nipv6 route 2001:db8:10::/64 2001:db8:13::1\n"
+    },
+    {
+      "name": "leaf-ios",
+      "platform": "CISCO_IOS",
+      "config": "hostname leaf-ios\ninterface GigabitEthernet0/0\n  ip address 10.0.24.2 255.255.255.252\n  ipv6 address 2001:db8:24::2/64\ninterface GigabitEthernet0/1\n  ip address 10.0.34.2 255.255.255.252\n  ipv6 address 2001:db8:34::2/64\ninterface GigabitEthernet0/2\n  ip address 10.0.14.2 255.255.255.252\n  ip router isis CORE\ninterface GigabitEthernet0/3\n  ip address 10.20.1.1 255.255.255.0\n  ipv6 address 2001:db8:20::1/64\ninterface GigabitEthernet0/4\n  ip address 10.10.1.2 255.255.255.0\n  vrrp 10 ip 10.10.1.254\n  vrrp 10 priority 90\n  standby 20 ip 10.10.1.253\n  standby 20 priority 90\ninterface Loopback0\n  ip address 10.0.0.4 255.255.255.255\n  ipv6 address 2001:db8:0::4/128\nrouter ospf 1\n  router-id 10.0.0.4\n  network 10.0.24.0 0.0.0.3 area 0\n  network 10.0.34.0 0.0.0.3 area 0\n  network 10.0.14.0 0.0.0.3 area 0\n  network 10.0.0.4 0.0.0.0 area 0\n  network 10.20.1.0 0.0.0.255 area 0\nrouter isis CORE\n  net 49.0001.0100.0000.0004.00\n  is-type level-2-only\nrouter bgp 65004\n  bgp router-id 10.0.0.4\n  neighbor 10.0.24.1 remote-as 65002\n  neighbor 10.0.34.1 remote-as 65003\n  neighbor 10.0.0.1 remote-as 65001\n  neighbor 10.0.0.1 ebgp-multihop 4\n  neighbor 10.0.0.1 update-source Loopback0\n  network 10.0.0.4 mask 255.255.255.255\n  network 10.20.1.0 mask 255.255.255.0\nipv6 route 2001:db8:10::/64 2001:db8:24::1\nipv6 route 2001:db8:10::/64 2001:db8:34::1\n"
+    },
+    {
+      "name": "wan-frr",
+      "platform": "FRR",
+      "config": "hostname wan-frr\ninterface eth0\n  ip address 10.0.15.2/30\ninterface lo\n  ip address 10.0.0.5/32\nrouter bgp 65005\n  bgp router-id 10.0.0.5\n  neighbor 10.0.15.1 remote-as 65001\n  address-family ipv4 unicast\n    network 10.0.0.5/32\n  exit-address-family\n"
+    }
+  ],
+  "layer1_edges": [
+    {
+      "node1": "edge-ios",
+      "iface1": "GigabitEthernet0/0",
+      "node2": "core-eos",
+      "iface2": "Ethernet1"
+    },
+    {
+      "node1": "edge-ios",
+      "iface1": "GigabitEthernet0/1",
+      "node2": "core-nxos",
+      "iface2": "Ethernet1/1"
+    },
+    {
+      "node1": "core-eos",
+      "iface1": "Ethernet2",
+      "node2": "leaf-ios",
+      "iface2": "GigabitEthernet0/0"
+    },
+    {
+      "node1": "core-nxos",
+      "iface1": "Ethernet1/2",
+      "node2": "leaf-ios",
+      "iface2": "GigabitEthernet0/1"
+    },
+    {
+      "node1": "edge-ios",
+      "iface1": "GigabitEthernet0/5",
+      "node2": "leaf-ios",
+      "iface2": "GigabitEthernet0/2"
+    },
+    {
+      "node1": "edge-ios",
+      "iface1": "GigabitEthernet0/7",
+      "node2": "wan-frr",
+      "iface2": "eth0"
+    },
+    {
+      "node1": "edge-ios",
+      "iface1": "GigabitEthernet0/2",
+      "node2": "leaf-ios",
+      "iface2": "GigabitEthernet0/4"
+    }
+  ],
+  "hosts": [
+    {
+      "name": "host-web",
+      "interface": "eth0",
+      "ipv4_addresses": [
+        "10.20.1.10/24"
+      ],
+      "ipv6_addresses": [
+        "2001:db8:20::10/64"
+      ],
+      "gateway_ipv4": "10.20.1.1",
+      "gateway_ipv6": "2001:db8:20::1"
+    }
+  ],
+  "checks": [
+    {
+      "question": "vrrp_properties",
+      "params": {},
+      "expect": {
+        "row_count": 3,
+        "rows": [
+          {
+            "node": "edge-ios",
+            "interface": "GigabitEthernet0/2",
+            "group_id": 10,
+            "active": true
+          },
+          {
+            "node": "leaf-ios",
+            "interface": "GigabitEthernet0/4",
+            "group_id": 10,
+            "active": false
+          },
+          {
+            "node": "edge-ios",
+            "interface": "GigabitEthernet0/6",
+            "group_id": 99,
+            "active": false
+          }
+        ]
+      }
+    },
+    {
+      "question": "vrrp_properties",
+      "params": {
+        "nodes": [
+          "edge-ios"
+        ],
+        "interfaces": [
+          "GigabitEthernet0/2"
+        ],
+        "virtual_addresses": [
+          "10.10.1.254"
+        ],
+        "exclude_shut_interfaces": true
+      },
+      "expect": {
+        "row_count": 1,
+        "rows": [
+          {
+            "node": "edge-ios",
+            "interface": "GigabitEthernet0/2",
+            "group_id": 10,
+            "priority": 120,
+            "preempt": true,
+            "active": true
+          }
+        ]
+      }
+    },
+    {
+      "question": "vrrp_properties",
+      "params": {
+        "exclude_shut_interfaces": true
+      },
+      "expect": {
+        "row_count": 2
+      }
+    },
+    {
+      "question": "vrrp_hsrp_properties",
+      "params": {
+        "nodes": [
+          "edge-ios"
+        ]
+      },
+      "expect": {
+        "min_rows": 3
+      }
+    },
+    {
+      "question": "ip_owners",
+      "params": {
+        "nodes": [
+          "edge-ios"
+        ],
+        "vrfs": [
+          "default"
+        ]
+      },
+      "expect": {
+        "min_rows": 5
+      }
+    },
+    {
+      "question": "unique_ip_assignments",
+      "params": {
+        "vrfs": [
+          "default"
+        ],
+        "ips": [
+          "10.0.0.1",
+          "10.0.0.4"
+        ]
+      },
+      "expect": {
+        "row_count": 0
+      }
+    },
+    {
+      "question": "lpm_routes",
+      "params": {
+        "ip": "10.20.1.10",
+        "nodes": [
+          "edge-ios"
+        ],
+        "vrfs": [
+          "default"
+        ]
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "question": "prefix_tracer",
+      "params": {
+        "prefix": "10.20.1.0/24",
+        "nodes": [
+          "edge-ios"
+        ],
+        "vrfs": [
+          "default"
+        ]
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "question": "bgp_edges",
+      "params": {
+        "nodes": [
+          "edge-ios"
+        ],
+        "remote_nodes": [
+          "core-eos",
+          "leaf-ios"
+        ]
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "question": "ospf_edges",
+      "params": {
+        "nodes": [
+          "edge-ios"
+        ],
+        "remote_nodes": [
+          "core-eos",
+          "core-nxos"
+        ]
+      },
+      "expect": {
+        "min_rows": 2
+      }
+    },
+    {
+      "question": "isis_edges",
+      "params": {
+        "nodes": [
+          "edge-ios"
+        ]
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "question": "isis_session_compatibility",
+      "params": {
+        "nodes": [
+          "edge-ios"
+        ]
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "question": "bgp_session_compatibility",
+      "params": {},
+      "expect": {
+        "min_rows": 6,
+        "rows": [
+          {
+            "node": "edge-ios",
+            "remote_ip": "10.0.0.4",
+            "session_type": "ebgp_multihop",
+            "status": "UNIQUE_MATCH"
+          },
+          {
+            "node": "edge-ios",
+            "remote_ip": "10.0.15.2",
+            "status": "INCOMPATIBLE"
+          },
+          {
+            "node": "edge-ios",
+            "remote_ip": "198.18.0.99",
+            "status": "INCOMPATIBLE"
+          }
+        ]
+      }
+    },
+    {
+      "question": "ospf_session_compatibility",
+      "params": {},
+      "expect": {
+        "min_rows": 4
+      }
+    },
+    {
+      "question": "search_route_policies",
+      "params": {
+        "nodes": [
+          "edge-ios"
+        ],
+        "policies": [
+          "RM_IN_A"
+        ],
+        "action": "permit",
+        "input_constraints": {
+          "local_preference": {
+            "start": 50,
+            "end": 200
+          }
+        },
+        "output_constraints": {
+          "local_preference": {
+            "start": 180,
+            "end": 300
+          }
+        }
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "question": "search_route_policies",
+      "params": {
+        "nodes": [
+          "edge-ios"
+        ],
+        "policies": [
+          "RM_IN_B"
+        ],
+        "action": "permit",
+        "violated_output_constraints": {
+          "local_preference": {
+            "start": 180,
+            "end": 300
+          }
+        }
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "question": "search_route_policies",
+      "params": {
+        "nodes": [
+          "edge-ios"
+        ],
+        "policies": [
+          "RM_IN_A"
+        ],
+        "action": "deny"
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "question": "compare_route_policies",
+      "params": {
+        "nodes": [
+          "edge-ios"
+        ],
+        "policy_a": "RM_IN_A",
+        "policy_b": "RM_IN_B",
+        "input_constraints": {
+          "local_preference": {
+            "start": 50,
+            "end": 200
+          }
+        }
+      },
+      "expect": {
+        "row_count": 1
+      }
+    },
+    {
+      "question": "compare_route_policies",
+      "params": {
+        "nodes": [
+          "edge-ios"
+        ],
+        "policy_a": "RM_OUT_A",
+        "policy_b": "RM_OUT_B"
+      },
+      "expect": {
+        "row_count": 0
+      }
+    },
+    {
+      "question": "compare_peer_group_policies",
+      "params": {
+        "nodes": [
+          "edge-ios"
+        ],
+        "peer_group_a": "PG_TRANSIT_A",
+        "peer_group_b": "PG_TRANSIT_B",
+        "direction": "in",
+        "input_constraints": {
+          "local_preference": {
+            "start": 50,
+            "end": 200
+          }
+        }
+      },
+      "expect": {
+        "row_count": 1
+      }
+    },
+    {
+      "question": "compare_peer_group_policies",
+      "params": {
+        "nodes": [
+          "edge-ios"
+        ],
+        "peer_group_a": "PG_TRANSIT_A",
+        "peer_group_b": "PG_TRANSIT_B",
+        "direction": "out"
+      },
+      "expect": {
+        "row_count": 0
+      }
+    },
+    {
+      "question": "transfer_bdd_validation",
+      "params": {
+        "nodes": [
+          "edge-ios"
+        ],
+        "policies": [
+          "RM_IN_A",
+          "RM_IN_B",
+          "RM_OUT_A"
+        ],
+        "retain_all_paths": true,
+        "seed": 42
+      },
+      "expect": {
+        "row_count": 0
+      }
+    },
+    {
+      "question": "compare_filters",
+      "params": {
+        "nodes": [
+          "edge-ios"
+        ],
+        "filters": [
+          "EDGE_FILTER_A"
+        ],
+        "reference_filter": "EDGE_FILTER_B"
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "question": "find_matching_filter_lines",
+      "params": {
+        "nodes": [
+          "edge-ios"
+        ],
+        "filters": [
+          "EDGE_FILTER_A"
+        ],
+        "ip_protocol": "tcp",
+        "dst_port": 443
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "question": "search_filters",
+      "params": {
+        "nodes": [
+          "edge-ios"
+        ],
+        "filters": [
+          "EDGE_FILTER_A"
+        ],
+        "action": "deny",
+        "ip_protocol": "tcp",
+        "dst_port": 23
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "question": "test_filters",
+      "params": {
+        "nodes": [
+          "edge-ios"
+        ],
+        "filters": [
+          "EDGE_FILTER_A"
+        ],
+        "src_ip": "10.10.1.50",
+        "dst_ip": "10.20.1.10",
+        "ip_protocol": "tcp",
+        "dst_port": 443
+      },
+      "expect": {
+        "row_count": 1
+      }
+    },
+    {
+      "question": "filter_line_reachability",
+      "params": {
+        "nodes": [
+          "edge-ios"
+        ]
+      },
+      "expect": {
+        "row_count": 0
+      }
+    },
+    {
+      "question": "detect_loops",
+      "params": {},
+      "expect": {
+        "row_count": 0
+      }
+    },
+    {
+      "question": "multipath_consistency",
+      "params": {},
+      "expect": {
+        "row_count": 0
+      }
+    },
+    {
+      "question": "loopback_multipath_consistency",
+      "params": {
+        "start_node": "edge-ios",
+        "target_nodes": [
+          "leaf-ios"
+        ],
+        "max_hops": 16,
+        "max_bdd_nodes": 50000
+      },
+      "expect": {
+        "row_count": 0
+      }
+    },
+    {
+      "question": "subnet_multipath_consistency",
+      "params": {
+        "start_node": "edge-ios",
+        "target_nodes": [
+          "leaf-ios"
+        ],
+        "max_hops": 16,
+        "max_bdd_nodes": 50000
+      },
+      "expect": {
+        "row_count": 0
+      }
+    },
+    {
+      "question": "bidirectional_traceroute",
+      "params": {
+        "start_node": "edge-ios",
+        "src_ip": "10.0.0.1",
+        "dst_ip": "10.20.1.1",
+        "ip_protocol": "tcp",
+        "dst_port": 443,
+        "max_hops": 16
+      },
+      "expect": {
+        "min_rows": 1,
+        "dispositions": [
+          "accepted"
+        ],
+        "forbidden_dispositions": [
+          "denied_in",
+          "denied_out",
+          "no_route",
+          "null_routed",
+          "loop",
+          "neighbor_unreachable"
+        ],
+        "contains_rows": [
+          {
+            "bidirectional_success": true
+          }
+        ]
+      }
+    },
+    {
+      "question": "bidirectional_reachability",
+      "params": {
+        "start_node": "edge-ios",
+        "src_ip": "10.0.0.1/32",
+        "dst_ip": "10.20.1.1/32",
+        "ip_protocol": "tcp",
+        "dst_port": 443
+      },
+      "expect": {
+        "min_rows": 1,
+        "dispositions": [
+          "accepted"
+        ],
+        "forbidden_dispositions": [
+          "denied_in",
+          "denied_out",
+          "no_route",
+          "null_routed",
+          "loop",
+          "neighbor_unreachable"
+        ],
+        "contains_rows": [
+          {
+            "Bidirectional_Success": true
+          }
+        ]
+      }
+    },
+    {
+      "question": "vi_model",
+      "params": {
+        "nodes": [
+          "edge-ios",
+          "wan-frr"
+        ]
+      },
+      "expect": {
+        "row_count": 2
+      }
+    },
+    {
+      "question": "filter_table",
+      "params": {
+        "source_question": "routes",
+        "filter": "protocol == ospf",
+        "columns": [
+          "node",
+          "network",
+          "protocol"
+        ]
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "question": "filter_table",
+      "params": {
+        "source_question": "node_properties",
+        "filter": "node != wan-frr"
+      },
+      "expect": {
+        "row_count": 4
+      }
+    },
+    {
+      "question": "filter_table",
+      "params": {
+        "source_question": "vi_model",
+        "filter": "node ~= ^core-.*"
+      },
+      "expect": {
+        "row_count": 2
+      }
+    },
+    {
+      "question": "filter_table",
+      "params": {
+        "source_question": "ip_owners",
+        "filter": "node == edge-ios",
+        "columns": [
+          "node",
+          "interface",
+          "ip"
+        ]
+      },
+      "expect": {
+        "min_rows": 5
+      }
+    },
+    {
+      "question": "audit_suite",
+      "params": {
+        "max_hops": 16,
+        "max_bdd_nodes": 50000,
+        "checks": [
+          "no_loops",
+          "no_shadowed_filters",
+          "no_undefined_references"
+        ],
+        "assertions": [
+          {
+            "type": "network_can_reach",
+            "name": "edge_iface_to_leaf_any",
+            "src": {
+              "device": "edge-ios",
+              "interface": "GigabitEthernet0/2"
+            },
+            "dst": {
+              "device": "leaf-ios",
+              "interface": "GigabitEthernet0/3"
+            },
+            "headers": {
+              "ip_protocol": "tcp",
+              "dst_port": 443
+            },
+            "require_all_headers": false
+          },
+          {
+            "type": "network_can_reach",
+            "name": "edge_net_to_leaf_all",
+            "src": "10.10.1.0/24",
+            "dst": "10.20.1.0/24",
+            "headers": {
+              "ip_protocol": "tcp",
+              "dst_port": 443
+            },
+            "require_all_headers": true
+          },
+          {
+            "type": "network_cannot_reach",
+            "name": "edge_iface_telnet_blocked",
+            "src": {
+              "device": "edge-ios",
+              "interface": "GigabitEthernet0/2"
+            },
+            "dst": "10.20.1.0/24",
+            "headers": {
+              "ip_protocol": "tcp",
+              "dst_port": 23
+            }
+          },
+          {
+            "type": "bgp_adjacency",
+            "name": "bgp_edge_eos_ok",
+            "device_a": "edge-ios",
+            "device_b": "core-eos",
+            "expected_as_pair": [
+              65001,
+              65002
+            ]
+          },
+          {
+            "type": "bgp_adjacency",
+            "name": "bgp_edge_eos_wrong_as",
+            "device_a": "edge-ios",
+            "device_b": "core-eos",
+            "expected_as_pair": [
+              65001,
+              65999
+            ]
+          },
+          {
+            "type": "ospf_adjacency",
+            "name": "ospf_edge_eos_ok",
+            "device_a": "edge-ios",
+            "device_b": "core-eos",
+            "expected_area": 0
+          },
+          {
+            "type": "ospf_adjacency",
+            "name": "ospf_edge_eos_wrong_area",
+            "device_a": "edge-ios",
+            "device_b": "core-eos",
+            "expected_area": 99
+          },
+          {
+            "type": "isis_adjacency",
+            "name": "isis_edge_leaf_ok",
+            "device_a": "edge-ios",
+            "device_b": "leaf-ios",
+            "expected_level": "level2"
+          },
+          {
+            "type": "isis_adjacency",
+            "name": "isis_edge_leaf_wrong_level",
+            "device_a": "edge-ios",
+            "device_b": "leaf-ios",
+            "expected_level": "level1"
+          },
+          {
+            "type": "no_protocol_adjacency",
+            "name": "no_ospf_cores",
+            "protocol": "ospf",
+            "device_a": "core-eos",
+            "device_b": "core-nxos"
+          },
+          {
+            "type": "no_protocol_adjacency",
+            "name": "no_isis_cores",
+            "protocol": "isis",
+            "device_a": "core-eos",
+            "device_b": "core-nxos"
+          },
+          {
+            "type": "multipath_consistency",
+            "name": "ecmp_iface_to_leaf",
+            "src": {
+              "device": "edge-ios",
+              "interface": "GigabitEthernet0/2"
+            },
+            "dst": "10.20.1.0/24"
+          },
+          {
+            "type": "network_can_reach",
+            "name": "host_to_edge_reach",
+            "src": "host-web",
+            "dst": "edge-ios"
+          },
+          {
+            "type": "network_can_reach",
+            "name": "missing_src_can_reach",
+            "src": "ghost-node",
+            "dst": "leaf-ios"
+          },
+          {
+            "type": "network_cannot_reach",
+            "name": "missing_dst_cannot_reach",
+            "src": "edge-ios",
+            "dst": "ghost-node"
+          },
+          {
+            "type": "multipath_consistency",
+            "name": "missing_src_multipath",
+            "src": "ghost-node",
+            "dst": "leaf-ios"
+          }
+        ]
+      },
+      "expect": {
+        "passed": false,
+        "passed_count": 11,
+        "failed_count": 8,
+        "rows": [
+          {
+            "name": "edge_net_to_leaf_all",
+            "passed": false
+          },
+          {
+            "name": "bgp_edge_eos_ok",
+            "passed": true
+          },
+          {
+            "name": "bgp_edge_eos_wrong_as",
+            "passed": false
+          },
+          {
+            "name": "ospf_edge_eos_ok",
+            "passed": true
+          },
+          {
+            "name": "ospf_edge_eos_wrong_area",
+            "passed": false
+          },
+          {
+            "name": "isis_edge_leaf_ok",
+            "passed": true
+          },
+          {
+            "name": "isis_edge_leaf_wrong_level",
+            "passed": false
+          }
+        ]
+      }
+    }
+  ],
+  "perturbations": [
+    {
+      "id": "v4_v6_loop_and_duplicate_ip",
+      "condition": "ipv4_ipv6_forwarding_loop_and_duplicate_ip_owner",
+      "replace_clis": [
+        {
+          "device": "edge-ios",
+          "target": "ipv6 route 2001:db8:20::/64 2001:db8:13::2\n",
+          "replacement": "ipv6 route 2001:db8:20::/64 2001:db8:13::2\nip route 198.51.100.0 255.255.255.0 10.0.12.2\nipv6 route 2001:db8:99::/64 2001:db8:12::2\n"
+        },
+        {
+          "device": "core-eos",
+          "target": "ipv6 route 2001:db8:10::/64 2001:db8:12::1\n",
+          "replacement": "ipv6 route 2001:db8:10::/64 2001:db8:12::1\nip route 198.51.100.0/24 10.0.12.1\nipv6 route 2001:db8:99::/64 2001:db8:12::1\n"
+        },
+        {
+          "device": "core-nxos",
+          "target": "  ip address 10.0.0.3/32\n",
+          "replacement": "  ip address 10.0.0.2/32\n"
+        }
+      ],
+      "checks": [
+        {
+          "question": "detect_loops",
+          "params": {},
+          "expect": {
+            "min_rows": 1
+          }
+        },
+        {
+          "question": "unique_ip_assignments",
+          "params": {
+            "vrfs": [
+              "default"
+            ],
+            "ips": [
+              "10.0.0.2"
+            ]
+          },
+          "expect": {
+            "row_count": 1
+          }
+        }
+      ]
+    },
+    {
+      "id": "asymmetric_ecmp_transit_acl",
+      "condition": "one_ecmp_branch_blocks_https_on_core_eos",
+      "replace_clis": [
+        {
+          "device": "core-eos",
+          "target": "ip access-list CORE_ACL\n  10 permit tcp any any eq 443\n  20 permit ip any any\ninterface Ethernet1\n  no switchport\n  ip address 10.0.12.2/30\n",
+          "replacement": "ip access-list CORE_ACL\n  10 deny tcp any any eq 443\n  20 permit ip any any\ninterface Ethernet1\n  no switchport\n  ip address 10.0.12.2/30\n  ip access-group CORE_ACL in\n"
+        }
+      ],
+      "checks": [
+        {
+          "question": "multipath_consistency",
+          "params": {},
+          "expect": {
+            "min_rows": 1
+          }
+        },
+        {
+          "question": "subnet_multipath_consistency",
+          "params": {
+            "start_node": "edge-ios",
+            "target_nodes": [
+              "leaf-ios"
+            ],
+            "max_hops": 16
+          },
+          "expect": {
+            "min_rows": 1
+          }
+        }
+      ]
+    }
+  ]
+}

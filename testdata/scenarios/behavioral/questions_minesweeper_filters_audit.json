@@ -1,0 +1,3555 @@
+{
+  "schema_version": 1,
+  "name": "questions_minesweeper_filters_audit",
+  "description": "Comprehensive vendor-neutral behavioral scenario exercising Minesweeper route policy analysis, IPv4/IPv6 filter analysis, PBR, loop/multipath detection, audit_suite pass/fail matrix, assertions pass/fail matrix, specifiers, filter_table, introspection, resiliency/security, and merge_neutrals perturbations.",
+  "builtin_hygiene_checks": false,
+  "devices": [
+    {
+      "name": "q-r1",
+      "platform": "NEUTRAL",
+      "neutral": {
+        "system": {
+          "hostname": "q-r1",
+          "ip_forwarding": true,
+          "device_role": "router"
+        },
+        "vrfs": {
+          "TENANT_A": {
+            "name": "TENANT_A",
+            "route_distinguisher": "65001:10"
+          },
+          "TENANT_B": {
+            "name": "TENANT_B",
+            "route_distinguisher": "65001:20"
+          }
+        },
+        "interfaces": {
+          "Loopback0": {
+            "name": "Loopback0",
+            "l3": {
+              "ipv4_addresses": [
+                "10.0.0.1/32"
+              ],
+              "ipv6_addresses": [
+                "2001:db8::1/128"
+              ]
+            },
+            "protocols": {
+              "isis": {
+                "process_tag": "CORE",
+                "passive": true,
+                "metric_l2": 10
+              }
+            }
+          },
+          "Ethernet0": {
+            "name": "Ethernet0",
+            "mtu": 1500,
+            "l3": {
+              "ipv4_addresses": [
+                "10.1.12.1/30"
+              ],
+              "ipv6_addresses": [
+                "2001:db8:12::1/64"
+              ]
+            },
+            "security": {
+              "ingress_ipv4_acl": "EDGE_IN",
+              "ingress_ipv6_acl": "EDGE_V6_IN",
+              "pbr_policy": "PBR_STEER"
+            },
+            "protocols": {
+              "isis": {
+                "process_tag": "CORE",
+                "network_type": "point_to_point",
+                "metric_l2": 10
+              }
+            }
+          },
+          "Ethernet1": {
+            "name": "Ethernet1",
+            "mtu": 9000,
+            "l3": {
+              "ipv4_addresses": [
+                "10.1.13.1/30"
+              ],
+              "ipv6_addresses": [
+                "2001:db8:13::1/64"
+              ]
+            },
+            "protocols": {
+              "isis": {
+                "process_tag": "CORE",
+                "network_type": "point_to_point",
+                "metric_l2": 10
+              }
+            }
+          },
+          "Ethernet2": {
+            "name": "Ethernet2",
+            "mtu": 1400,
+            "l3": {
+              "vrf": "TENANT_A",
+              "ipv4_addresses": [
+                "10.10.1.1/24"
+              ],
+              "ipv6_addresses": [
+                "2001:db8:10:1::1/64"
+              ]
+            }
+          },
+          "Ethernet3": {
+            "name": "Ethernet3",
+            "mtu": 1500,
+            "l3": {
+              "vrf": "TENANT_B",
+              "ipv4_addresses": [
+                "10.20.1.1/24"
+              ]
+            }
+          },
+          "Ethernet4": {
+            "name": "Ethernet4",
+            "enabled": false,
+            "description": "dormant-with-undef-acl",
+            "l3": {
+              "ipv4_addresses": [
+                "10.99.99.1/30"
+              ]
+            },
+            "security": {
+              "ingress_ipv4_acl": "MISSING_ACL"
+            }
+          }
+        },
+        "routing": {
+          "static_routes": [
+            {
+              "prefix": "192.168.100.0/24",
+              "next_hop": {
+                "type": "discard"
+              }
+            },
+            {
+              "prefix": "10.50.0.0/24",
+              "next_hop": {
+                "type": "ip",
+                "address": "10.1.12.2"
+              }
+            },
+            {
+              "prefix": "10.50.0.0/24",
+              "next_hop": {
+                "type": "ip",
+                "address": "10.1.13.2"
+              }
+            }
+          ],
+          "ospf_processes": [
+            {
+              "process_id": "1",
+              "router_id": "10.0.0.1",
+              "networks": [
+                {
+                  "prefix": "10.0.0.0/8",
+                  "area": 0
+                }
+              ]
+            }
+          ],
+          "isis_processes": [
+            {
+              "tag": "CORE",
+              "net_address": {
+                "raw": "49.0001.0100.0000.0001.00",
+                "area_id": "49.0001",
+                "system_id": "0100.0000.0001",
+                "nsel": "00"
+              },
+              "level": "level2"
+            }
+          ],
+          "bgp_processes": [
+            {
+              "local_as": 65001,
+              "router_id": "10.0.0.1",
+              "networks": [
+                "10.0.0.1/32",
+                "192.168.100.0/24"
+              ],
+              "peer_groups": {
+                "PG_GOLD": {
+                  "name": "PG_GOLD",
+                  "remote_as": 65002,
+                  "import_policy": "RP_GOLD",
+                  "export_policy": "RP_GOLD"
+                },
+                "PG_SILVER": {
+                  "name": "PG_SILVER",
+                  "remote_as": 65003,
+                  "import_policy": "RP_SILVER",
+                  "export_policy": "RP_SILVER"
+                }
+              },
+              "neighbors": {
+                "10.1.12.2": {
+                  "peer_ip": "10.1.12.2",
+                  "remote_as": 65002,
+                  "peer_group": "PG_GOLD",
+                  "import_policy": "RP_GOLD",
+                  "export_policy": "RP_GOLD"
+                },
+                "10.1.13.2": {
+                  "peer_ip": "10.1.13.2",
+                  "remote_as": 65003,
+                  "peer_group": "PG_SILVER",
+                  "import_policy": "RP_SILVER",
+                  "export_policy": "RP_SILVER"
+                }
+              }
+            }
+          ]
+        },
+        "policy": {
+          "prefix_lists": {
+            "PL_CORP": {
+              "name": "PL_CORP",
+              "entries": [
+                {
+                  "sequence": 10,
+                  "action": "permit",
+                  "prefix": "10.0.0.0/8",
+                  "min_prefix_len": 16,
+                  "max_prefix_len": 24
+                },
+                {
+                  "sequence": 20,
+                  "action": "permit",
+                  "prefix": "192.168.100.0/24"
+                },
+                {
+                  "sequence": 30,
+                  "action": "deny",
+                  "prefix": "0.0.0.0/0",
+                  "max_prefix_len": 32
+                }
+              ]
+            }
+          },
+          "community_lists": {
+            "CL_NO_EXPORT": {
+              "name": "CL_NO_EXPORT",
+              "entries": [
+                {
+                  "action": "permit",
+                  "communities": [
+                    "65001:999"
+                  ]
+                }
+              ]
+            }
+          },
+          "as_path_lists": {
+            "AS_PRIVATE": {
+              "name": "AS_PRIVATE",
+              "entries": [
+                {
+                  "action": "permit",
+                  "regex": "_65002_"
+                }
+              ]
+            }
+          },
+          "route_policies": {
+            "RP_GOLD": {
+              "name": "RP_GOLD",
+              "statements": [
+                {
+                  "sequence": 10,
+                  "action": "deny",
+                  "match_communities": [
+                    "CL_NO_EXPORT"
+                  ]
+                },
+                {
+                  "sequence": 20,
+                  "action": "permit",
+                  "match_prefix_lists": [
+                    "PL_CORP"
+                  ],
+                  "set_local_preference": 200,
+                  "set_metric": 50,
+                  "add_communities": [
+                    "65001:100"
+                  ]
+                },
+                {
+                  "sequence": 30,
+                  "action": "deny"
+                }
+              ]
+            },
+            "RP_SILVER": {
+              "name": "RP_SILVER",
+              "statements": [
+                {
+                  "sequence": 10,
+                  "action": "permit",
+                  "match_prefix_lists": [
+                    "PL_CORP"
+                  ],
+                  "set_local_preference": 150,
+                  "set_metric": 100,
+                  "add_communities": [
+                    "65001:200"
+                  ]
+                },
+                {
+                  "sequence": 20,
+                  "action": "deny"
+                }
+              ]
+            },
+            "RP_GOLD_CLONE": {
+              "name": "RP_GOLD_CLONE",
+              "statements": [
+                {
+                  "sequence": 10,
+                  "action": "deny",
+                  "match_communities": [
+                    "CL_NO_EXPORT"
+                  ]
+                },
+                {
+                  "sequence": 20,
+                  "action": "permit",
+                  "match_prefix_lists": [
+                    "PL_CORP"
+                  ],
+                  "set_local_preference": 200,
+                  "set_metric": 50,
+                  "add_communities": [
+                    "65001:100"
+                  ]
+                },
+                {
+                  "sequence": 30,
+                  "action": "deny"
+                }
+              ]
+            }
+          }
+        },
+        "security": {
+          "ipv4_acls": {
+            "EDGE_IN": {
+              "name": "EDGE_IN",
+              "lines": [
+                {
+                  "sequence": 10,
+                  "action": "permit",
+                  "protocol": "tcp",
+                  "src_prefix": "10.0.0.0/8",
+                  "dst_ports": [
+                    {
+                      "start": 443,
+                      "end": 443
+                    }
+                  ]
+                },
+                {
+                  "sequence": 20,
+                  "action": "permit",
+                  "protocol": "icmp"
+                },
+                {
+                  "sequence": 30,
+                  "action": "permit",
+                  "protocol": "any"
+                },
+                {
+                  "sequence": 40,
+                  "action": "deny",
+                  "protocol": "tcp",
+                  "dst_ports": [
+                    {
+                      "start": 23,
+                      "end": 23
+                    }
+                  ]
+                }
+              ]
+            },
+            "PBR_MATCH": {
+              "name": "PBR_MATCH",
+              "lines": [
+                {
+                  "sequence": 10,
+                  "action": "permit",
+                  "protocol": "tcp",
+                  "src_prefix": "10.10.1.0/24",
+                  "dst_ports": [
+                    {
+                      "start": 8443,
+                      "end": 8443
+                    }
+                  ]
+                }
+              ]
+            },
+            "UNUSED_ACL": {
+              "name": "UNUSED_ACL",
+              "lines": [
+                {
+                  "sequence": 10,
+                  "action": "permit",
+                  "protocol": "any",
+                  "src_prefix": "10.0.0.0/8"
+                }
+              ]
+            }
+          },
+          "ipv6_acls": {
+            "EDGE_V6_IN": {
+              "name": "EDGE_V6_IN",
+              "lines": [
+                {
+                  "sequence": 10,
+                  "action": "permit",
+                  "protocol": "tcp",
+                  "src_prefix": "2001:db8::/32",
+                  "dst_ports": [
+                    {
+                      "start": 443,
+                      "end": 443
+                    }
+                  ]
+                },
+                {
+                  "sequence": 20,
+                  "action": "permit",
+                  "protocol": "any"
+                },
+                {
+                  "sequence": 30,
+                  "action": "deny",
+                  "protocol": "tcp",
+                  "dst_ports": [
+                    {
+                      "start": 23,
+                      "end": 23
+                    }
+                  ]
+                }
+              ]
+            }
+          },
+          "nat_rules": [
+            {
+              "name": "SNAT_CORP",
+              "direction": "source",
+              "kind": "static",
+              "match_prefix": "10.10.1.0/24",
+              "translated_prefix": "198.51.100.0/24",
+              "interface": "Ethernet0"
+            }
+          ]
+        },
+        "overlays": {
+          "pbr_policies": {
+            "PBR_STEER": {
+              "name": "PBR_STEER",
+              "entries": [
+                {
+                  "name": "bypass-mgmt",
+                  "sequence": 5,
+                  "bypass": true,
+                  "src_prefixes": [
+                    "10.10.1.254/32"
+                  ],
+                  "dst_prefixes": [
+                    "10.0.0.1/32"
+                  ]
+                },
+                {
+                  "name": "steer-app",
+                  "sequence": 10,
+                  "match_acl": "PBR_MATCH",
+                  "next_hops": [
+                    {
+                      "address": "10.1.12.2"
+                    }
+                  ],
+                  "dscps": [
+                    46
+                  ],
+                  "packet_length_min": 64,
+                  "packet_length_max": 1500
+                },
+                {
+                  "name": "steer-v6",
+                  "sequence": 20,
+                  "src_prefixes": [
+                    "2001:db8:10:1::/64"
+                  ],
+                  "dst_prefixes": [
+                    "2001:db8::/32"
+                  ],
+                  "protocol": "tcp",
+                  "dst_ports": [
+                    {
+                      "start": 443,
+                      "end": 443
+                    }
+                  ],
+                  "set_next_hop": "2001:db8:12::2",
+                  "default_next_hop": true
+                },
+                {
+                  "name": "drop-bad",
+                  "sequence": 30,
+                  "dst_prefixes": [
+                    "198.18.99.0/24"
+                  ],
+                  "drop": true
+                }
+              ]
+            }
+          }
+        },
+        "services": {
+          "lb_pools": {
+            "POOL_WEB": {
+              "name": "POOL_WEB",
+              "algorithm": "round_robin",
+              "health_monitor": "https",
+              "members": [
+                {
+                  "address": "10.0.0.2",
+                  "port": 8443,
+                  "weight": 10,
+                  "enabled": true
+                },
+                {
+                  "address": "10.0.0.3",
+                  "port": 8443,
+                  "weight": 10,
+                  "enabled": true
+                }
+              ]
+            }
+          },
+          "virtual_servers": {
+            "VS_WEB": {
+              "name": "VS_WEB",
+              "vip": "10.0.0.100",
+              "vip_port": 443,
+              "protocol": 6,
+              "pool_name": "POOL_WEB",
+              "snat": "automap"
+            }
+          }
+        },
+        "management": {
+          "aaa": {
+            "login_lists": [
+              {
+                "list_name": "default",
+                "methods": [
+                  "tacacs_plus",
+                  "local"
+                ]
+              }
+            ]
+          },
+          "observability": {
+            "snmp": {
+              "communities": [
+                {
+                  "community": "public",
+                  "access_mode": "read_only",
+                  "client_filter": "EDGE_IN"
+                },
+                {
+                  "community": "private_rw",
+                  "access_mode": "read_write"
+                }
+              ]
+            }
+          }
+        },
+        "custom": {
+          "netbox": {
+            "site": "dc-east",
+            "tenant": "platform"
+          }
+        }
+      }
+    },
+    {
+      "name": "q-r2",
+      "platform": "NEUTRAL",
+      "neutral": {
+        "system": {
+          "hostname": "q-r2",
+          "ip_forwarding": true,
+          "device_role": "router"
+        },
+        "interfaces": {
+          "Loopback0": {
+            "name": "Loopback0",
+            "l3": {
+              "ipv4_addresses": [
+                "10.0.0.2/32"
+              ],
+              "ipv6_addresses": [
+                "2001:db8::2/128"
+              ]
+            },
+            "protocols": {
+              "isis": {
+                "process_tag": "CORE",
+                "passive": true,
+                "metric_l2": 10
+              }
+            }
+          },
+          "Ethernet0": {
+            "name": "Ethernet0",
+            "mtu": 1500,
+            "l3": {
+              "ipv4_addresses": [
+                "10.1.12.2/30"
+              ],
+              "ipv6_addresses": [
+                "2001:db8:12::2/64"
+              ]
+            },
+            "protocols": {
+              "isis": {
+                "process_tag": "CORE",
+                "network_type": "point_to_point",
+                "metric_l2": 10
+              }
+            }
+          },
+          "Ethernet1": {
+            "name": "Ethernet1",
+            "mtu": 1500,
+            "l3": {
+              "ipv4_addresses": [
+                "10.2.23.1/30"
+              ],
+              "ipv6_addresses": [
+                "2001:db8:23::1/64"
+              ]
+            },
+            "protocols": {
+              "isis": {
+                "process_tag": "CORE",
+                "network_type": "point_to_point",
+                "metric_l2": 10
+              }
+            }
+          },
+          "Ethernet2": {
+            "name": "Ethernet2",
+            "mtu": 1500,
+            "l3": {
+              "ipv4_addresses": [
+                "10.50.0.1/24"
+              ]
+            }
+          }
+        },
+        "routing": {
+          "static_routes": [
+            {
+              "prefix": "198.51.200.0/24",
+              "next_hop": {
+                "type": "ip",
+                "address": "10.2.23.2"
+              }
+            },
+            {
+              "prefix": "2001:db8:dead::/48",
+              "next_hop": {
+                "type": "ip",
+                "address": "2001:db8:23::2"
+              }
+            }
+          ],
+          "ospf_processes": [
+            {
+              "process_id": "1",
+              "router_id": "10.0.0.2",
+              "networks": [
+                {
+                  "prefix": "10.0.0.0/8",
+                  "area": 0
+                }
+              ]
+            }
+          ],
+          "isis_processes": [
+            {
+              "tag": "CORE",
+              "net_address": {
+                "raw": "49.0001.0100.0000.0002.00",
+                "area_id": "49.0001",
+                "system_id": "0100.0000.0002",
+                "nsel": "00"
+              },
+              "level": "level2"
+            }
+          ],
+          "bgp_processes": [
+            {
+              "local_as": 65002,
+              "router_id": "10.0.0.2",
+              "networks": [
+                "10.0.0.2/32",
+                "10.50.0.0/24"
+              ],
+              "neighbors": {
+                "10.1.12.1": {
+                  "peer_ip": "10.1.12.1",
+                  "remote_as": 65001
+                }
+              }
+            }
+          ]
+        },
+        "security": {
+          "ipv4_acls": {
+            "EDGE_IN": {
+              "name": "EDGE_IN",
+              "lines": [
+                {
+                  "sequence": 10,
+                  "action": "permit",
+                  "protocol": "tcp",
+                  "src_prefix": "10.0.0.0/8",
+                  "dst_ports": [
+                    {
+                      "start": 443,
+                      "end": 443
+                    }
+                  ]
+                },
+                {
+                  "sequence": 20,
+                  "action": "permit",
+                  "protocol": "icmp"
+                },
+                {
+                  "sequence": 30,
+                  "action": "permit",
+                  "protocol": "any"
+                }
+              ]
+            }
+          }
+        },
+        "management": {
+          "observability": {
+            "snmp": {
+              "communities": [
+                {
+                  "community": "public",
+                  "access_mode": "read_only"
+                }
+              ]
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "q-r3",
+      "platform": "NEUTRAL",
+      "neutral": {
+        "system": {
+          "hostname": "q-r3",
+          "ip_forwarding": true,
+          "device_role": "router"
+        },
+        "interfaces": {
+          "Loopback0": {
+            "name": "Loopback0",
+            "l3": {
+              "ipv4_addresses": [
+                "10.0.0.3/32"
+              ],
+              "ipv6_addresses": [
+                "2001:db8::3/128"
+              ]
+            },
+            "protocols": {
+              "isis": {
+                "process_tag": "CORE",
+                "passive": true,
+                "metric_l2": 10
+              }
+            }
+          },
+          "Ethernet0": {
+            "name": "Ethernet0",
+            "mtu": 1500,
+            "l3": {
+              "ipv4_addresses": [
+                "10.1.13.2/30"
+              ],
+              "ipv6_addresses": [
+                "2001:db8:13::2/64"
+              ]
+            },
+            "security": {
+              "ingress_ipv4_acl": "EDGE_IN"
+            },
+            "protocols": {
+              "isis": {
+                "process_tag": "CORE",
+                "network_type": "point_to_point",
+                "metric_l2": 10
+              }
+            }
+          },
+          "Ethernet1": {
+            "name": "Ethernet1",
+            "mtu": 1500,
+            "l3": {
+              "ipv4_addresses": [
+                "10.2.23.2/30"
+              ],
+              "ipv6_addresses": [
+                "2001:db8:23::2/64"
+              ]
+            },
+            "protocols": {
+              "isis": {
+                "process_tag": "CORE",
+                "network_type": "point_to_point",
+                "metric_l2": 10
+              }
+            }
+          }
+        },
+        "routing": {
+          "static_routes": [
+            {
+              "prefix": "198.51.200.0/24",
+              "next_hop": {
+                "type": "ip",
+                "address": "10.2.23.1"
+              }
+            },
+            {
+              "prefix": "2001:db8:dead::/48",
+              "next_hop": {
+                "type": "ip",
+                "address": "2001:db8:23::1"
+              }
+            },
+            {
+              "prefix": "10.50.0.0/24",
+              "next_hop": {
+                "type": "ip",
+                "address": "10.2.23.1"
+              }
+            }
+          ],
+          "ospf_processes": [
+            {
+              "process_id": "1",
+              "router_id": "10.0.0.3",
+              "networks": [
+                {
+                  "prefix": "10.0.0.0/8",
+                  "area": 0
+                }
+              ]
+            }
+          ],
+          "isis_processes": [
+            {
+              "tag": "CORE",
+              "net_address": {
+                "raw": "49.0001.0100.0000.0003.00",
+                "area_id": "49.0001",
+                "system_id": "0100.0000.0003",
+                "nsel": "00"
+              },
+              "level": "level2"
+            }
+          ],
+          "bgp_processes": [
+            {
+              "local_as": 65003,
+              "router_id": "10.0.0.3",
+              "networks": [
+                "10.0.0.3/32"
+              ],
+              "neighbors": {
+                "10.1.13.1": {
+                  "peer_ip": "10.1.13.1",
+                  "remote_as": 65001
+                }
+              }
+            }
+          ]
+        },
+        "security": {
+          "ipv4_acls": {
+            "EDGE_IN": {
+              "name": "EDGE_IN",
+              "lines": [
+                {
+                  "sequence": 10,
+                  "action": "deny",
+                  "protocol": "tcp",
+                  "dst_ports": [
+                    {
+                      "start": 8080,
+                      "end": 8080
+                    }
+                  ]
+                },
+                {
+                  "sequence": 20,
+                  "action": "permit",
+                  "protocol": "any"
+                }
+              ]
+            }
+          }
+        },
+        "management": {
+          "observability": {
+            "snmp": {
+              "communities": [
+                {
+                  "community": "public",
+                  "access_mode": "read_only"
+                }
+              ]
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "q-sw1",
+      "platform": "NEUTRAL",
+      "neutral": {
+        "system": {
+          "hostname": "q-sw1",
+          "ip_forwarding": true,
+          "device_role": "l2_l3_switch"
+        },
+        "interfaces": {
+          "Ethernet1": {
+            "name": "Ethernet1",
+            "l2": {
+              "mode": "trunk",
+              "allowed_vlans": [
+                10,
+                20
+              ]
+            }
+          },
+          "Ethernet2": {
+            "name": "Ethernet2",
+            "l2": {
+              "mode": "trunk",
+              "allowed_vlans": [
+                10,
+                20
+              ]
+            }
+          },
+          "Ethernet3": {
+            "name": "Ethernet3",
+            "l2": {
+              "mode": "access",
+              "access_vlan": 10
+            }
+          },
+          "Vlan10": {
+            "name": "Vlan10",
+            "l3": {
+              "ipv4_addresses": [
+                "10.100.10.2/24"
+              ]
+            },
+            "protocols": {
+              "fhrp_groups": [
+                {
+                  "protocol": "vrrp",
+                  "group_id": 10,
+                  "virtual_ip": "10.100.10.1",
+                  "priority": 150,
+                  "preempt": true
+                }
+              ]
+            }
+          }
+        },
+        "switching": {
+          "vlans": {
+            "10": {
+              "id": 10,
+              "name": "USERS"
+            },
+            "20": {
+              "id": 20,
+              "name": "SERVERS"
+            }
+          },
+          "stp": {
+            "mode": "rapid_pvst",
+            "vlan_priorities": {
+              "10": 4096,
+              "20": 8192
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "q-sw2",
+      "platform": "NEUTRAL",
+      "neutral": {
+        "system": {
+          "hostname": "q-sw2",
+          "ip_forwarding": true,
+          "device_role": "l2_l3_switch"
+        },
+        "interfaces": {
+          "Ethernet1": {
+            "name": "Ethernet1",
+            "l2": {
+              "mode": "trunk",
+              "allowed_vlans": [
+                10,
+                20
+              ]
+            }
+          },
+          "Ethernet2": {
+            "name": "Ethernet2",
+            "l2": {
+              "mode": "trunk",
+              "allowed_vlans": [
+                10,
+                20
+              ]
+            }
+          },
+          "Ethernet3": {
+            "name": "Ethernet3",
+            "l2": {
+              "mode": "access",
+              "access_vlan": 20
+            }
+          },
+          "Vlan10": {
+            "name": "Vlan10",
+            "l3": {
+              "ipv4_addresses": [
+                "10.100.10.3/24"
+              ]
+            },
+            "protocols": {
+              "fhrp_groups": [
+                {
+                  "protocol": "vrrp",
+                  "group_id": 10,
+                  "virtual_ip": "10.100.10.1",
+                  "priority": 100,
+                  "preempt": true
+                }
+              ]
+            }
+          }
+        },
+        "switching": {
+          "vlans": {
+            "10": {
+              "id": 10,
+              "name": "USERS"
+            },
+            "20": {
+              "id": 20,
+              "name": "SERVERS"
+            }
+          },
+          "stp": {
+            "mode": "rapid_pvst",
+            "vlan_priorities": {
+              "10": 32768,
+              "20": 4096
+            }
+          }
+        }
+      }
+    }
+  ],
+  "layer1_edges": [
+    {
+      "node1": "q-r1",
+      "iface1": "Ethernet0",
+      "node2": "q-r2",
+      "iface2": "Ethernet0"
+    },
+    {
+      "node1": "q-r1",
+      "iface1": "Ethernet1",
+      "node2": "q-r3",
+      "iface2": "Ethernet0"
+    },
+    {
+      "node1": "q-r2",
+      "iface1": "Ethernet1",
+      "node2": "q-r3",
+      "iface2": "Ethernet1"
+    },
+    {
+      "node1": "q-sw1",
+      "iface1": "Ethernet1",
+      "node2": "q-sw2",
+      "iface2": "Ethernet1"
+    },
+    {
+      "node1": "q-sw1",
+      "iface1": "Ethernet2",
+      "node2": "q-sw2",
+      "iface2": "Ethernet2"
+    }
+  ],
+  "checks": [
+    {
+      "id": "Q-MS-SEARCH-PERMIT",
+      "category": "policy",
+      "severity": "high",
+      "description": "Search route policies permitting 10.0.0.0/8",
+      "question": "search_route_policies",
+      "params": {
+        "nodes": [
+          "q-r1"
+        ],
+        "policies": [
+          "RP_GOLD"
+        ],
+        "action": "permit",
+        "output_constraints": {
+          "local_preference": {
+            "start": 200,
+            "end": 200
+          }
+        }
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "id": "Q-MS-SEARCH-VIOLATED",
+      "category": "policy",
+      "severity": "high",
+      "description": "Search route policies with violated output constraints",
+      "question": "search_route_policies",
+      "params": {
+        "nodes": [
+          "q-r1"
+        ],
+        "policies": [
+          "RP_SILVER"
+        ],
+        "action": "permit",
+        "violated_output_constraints": {
+          "local_preference": {
+            "start": 200,
+            "end": 200
+          }
+        }
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "id": "Q-MS-SEARCH-DENY",
+      "category": "policy",
+      "severity": "high",
+      "description": "Search route policies denying routes",
+      "question": "search_route_policies",
+      "params": {
+        "nodes": [
+          "q-r1"
+        ],
+        "policies": [
+          "RP_GOLD"
+        ],
+        "action": "deny"
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "id": "Q-MS-COMPARE-EQ",
+      "category": "policy",
+      "severity": "high",
+      "description": "Compare equivalent route policies RP_GOLD and RP_GOLD_CLONE",
+      "question": "compare_route_policies",
+      "params": {
+        "nodes": [
+          "q-r1"
+        ],
+        "policy_a": "RP_GOLD",
+        "policy_b": "RP_GOLD_CLONE"
+      },
+      "expect": {
+        "row_count": 0
+      }
+    },
+    {
+      "id": "Q-MS-COMPARE-DIFF",
+      "category": "policy",
+      "severity": "high",
+      "description": "Compare differing route policies RP_GOLD and RP_SILVER",
+      "question": "compare_route_policies",
+      "params": {
+        "nodes": [
+          "q-r1"
+        ],
+        "policy_a": "RP_GOLD",
+        "policy_b": "RP_SILVER"
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "id": "Q-MS-COMPARE-PG-IN",
+      "category": "policy",
+      "severity": "high",
+      "description": "Compare BGP peer group inbound policies",
+      "question": "compare_peer_group_policies",
+      "params": {
+        "nodes": [
+          "q-r1"
+        ],
+        "peer_group_a": "PG_GOLD",
+        "peer_group_b": "PG_SILVER",
+        "direction": "in"
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "id": "Q-MS-COMPARE-PG-OUT",
+      "category": "policy",
+      "severity": "high",
+      "description": "Compare BGP peer group outbound policies",
+      "question": "compare_peer_group_policies",
+      "params": {
+        "nodes": [
+          "q-r1"
+        ],
+        "peer_group_a": "PG_GOLD",
+        "peer_group_b": "PG_SILVER",
+        "direction": "out"
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "id": "Q-MS-TBDD-ALL",
+      "category": "policy",
+      "severity": "high",
+      "description": "Validate TransferBdd equivalence with retain_all_paths=true",
+      "question": "transfer_bdd_validation",
+      "params": {
+        "nodes": [
+          "q-r1"
+        ],
+        "policies": [
+          "RP_GOLD",
+          "RP_SILVER"
+        ],
+        "retain_all_paths": true,
+        "seed": 42
+      },
+      "expect": {
+        "row_count": 0
+      }
+    },
+    {
+      "id": "Q-MS-TBDD-FAST",
+      "category": "policy",
+      "severity": "high",
+      "description": "Validate TransferBdd equivalence with retain_all_paths=false",
+      "question": "transfer_bdd_validation",
+      "params": {
+        "nodes": [
+          "q-r1"
+        ],
+        "policies": [
+          "RP_GOLD"
+        ],
+        "retain_all_paths": false,
+        "seed": 7
+      },
+      "expect": {
+        "row_count": 0
+      }
+    },
+    {
+      "id": "Q-MS-TEST-RP-IN",
+      "category": "policy",
+      "severity": "medium",
+      "description": "Test route policy inbound evaluation",
+      "question": "test_route_policies",
+      "params": {
+        "nodes": [
+          "q-r1"
+        ],
+        "policies": [
+          "RP_GOLD"
+        ],
+        "direction": "in",
+        "prefix": "10.10.0.0/16"
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "id": "Q-MS-TEST-RP-OUT",
+      "category": "policy",
+      "severity": "medium",
+      "description": "Test route policy outbound evaluation",
+      "question": "test_route_policies",
+      "params": {
+        "nodes": [
+          "q-r1"
+        ],
+        "policies": [
+          "RP_SILVER"
+        ],
+        "direction": "out",
+        "prefix": "192.168.100.0/24"
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "id": "Q-FLT-LINE-REACH",
+      "category": "security",
+      "severity": "high",
+      "description": "Detect shadowed lines in IPv4 and IPv6 ACLs",
+      "question": "filter_line_reachability",
+      "params": {
+        "nodes": [
+          "q-r1"
+        ]
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "id": "Q-FLT-SEARCH-V4-PERMIT",
+      "category": "security",
+      "severity": "high",
+      "description": "Search IPv4 filters permitting TCP/443",
+      "question": "search_filters",
+      "params": {
+        "nodes": [
+          "q-r1"
+        ],
+        "filters": [
+          "EDGE_IN"
+        ],
+        "action": "permit",
+        "dst_port": 443,
+        "protocol": "tcp"
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "id": "Q-FLT-SEARCH-V4-DENY",
+      "category": "security",
+      "severity": "high",
+      "description": "Search IPv4 filters denying TCP/8080 on q-r3",
+      "question": "search_filters",
+      "params": {
+        "nodes": [
+          "q-r3"
+        ],
+        "filters": [
+          "EDGE_IN"
+        ],
+        "action": "deny",
+        "dst_port": 8080,
+        "protocol": "tcp"
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "id": "Q-FLT-SEARCH-V6-PERMIT",
+      "category": "security",
+      "severity": "high",
+      "description": "Search IPv6 filters permitting TCP/443",
+      "question": "search_filters",
+      "params": {
+        "nodes": [
+          "q-r1"
+        ],
+        "filters": [
+          "EDGE_V6_IN"
+        ],
+        "action": "permit",
+        "src_ips": [
+          "2001:db8::/32"
+        ],
+        "dst_port": 443,
+        "protocol": "tcp"
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "id": "Q-FLT-COMPARE-SAME",
+      "category": "security",
+      "severity": "high",
+      "description": "Compare PBR_MATCH against reference EDGE_IN on q-r1",
+      "question": "compare_filters",
+      "params": {
+        "nodes": [
+          "q-r1"
+        ],
+        "filters": [
+          "PBR_MATCH",
+          "EDGE_IN"
+        ],
+        "reference_filter": "EDGE_IN"
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "id": "Q-FLT-FIND-V4",
+      "category": "security",
+      "severity": "medium",
+      "description": "Find matching IPv4 filter lines for TCP/443",
+      "question": "find_matching_filter_lines",
+      "params": {
+        "nodes": [
+          "q-r1"
+        ],
+        "filters": [
+          "EDGE_IN"
+        ],
+        "protocol": "tcp",
+        "dst_port": 443
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "id": "Q-FLT-FIND-V6",
+      "category": "security",
+      "severity": "medium",
+      "description": "Find matching IPv6 filter lines for TCP/443",
+      "question": "find_matching_filter_lines",
+      "params": {
+        "nodes": [
+          "q-r1"
+        ],
+        "filters": [
+          "EDGE_V6_IN"
+        ],
+        "src_ips": [
+          "2001:db8::/32"
+        ],
+        "protocol": "tcp",
+        "dst_port": 443
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "id": "Q-FLT-TEST-V4",
+      "category": "security",
+      "severity": "medium",
+      "description": "Test IPv4 filter against concrete TCP/443 flow",
+      "question": "test_filters",
+      "params": {
+        "nodes": [
+          "q-r1"
+        ],
+        "filters": [
+          "EDGE_IN"
+        ],
+        "src_ip": "10.0.0.1",
+        "dst_ip": "10.0.0.2",
+        "protocol": "tcp",
+        "dst_port": 443
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "id": "Q-FLT-TEST-CHECKED-OK",
+      "category": "security",
+      "severity": "medium",
+      "description": "Test filter checked mode succeeds for valid flow",
+      "question": "test_filters_checked",
+      "params": {
+        "nodes": [
+          "q-r1"
+        ],
+        "filters": [
+          "EDGE_IN"
+        ],
+        "src_ip": "10.0.0.1",
+        "dst_ip": "10.0.0.2",
+        "protocol": "tcp",
+        "dst_port": 443
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "id": "Q-PBR-ALL",
+      "category": "forwarding",
+      "severity": "high",
+      "description": "Enumerate all PBR policies and entries",
+      "question": "pbr_policies",
+      "params": {},
+      "expect": {
+        "min_rows": 4
+      }
+    },
+    {
+      "id": "Q-PBR-FILTERED",
+      "category": "forwarding",
+      "severity": "medium",
+      "description": "Enumerate PBR_STEER on q-r1",
+      "question": "pbr_policies",
+      "params": {
+        "nodes": [
+          "q-r1"
+        ],
+        "policies": [
+          "PBR_STEER"
+        ]
+      },
+      "expect": {
+        "min_rows": 4
+      }
+    },
+    {
+      "id": "Q-LOOPS-V4V6",
+      "category": "forwarding",
+      "severity": "critical",
+      "description": "Detect intentional IPv4 and IPv6 forwarding loops between q-r2 and q-r3",
+      "question": "detect_loops",
+      "params": {},
+      "expect": {
+        "min_rows": 2
+      }
+    },
+    {
+      "id": "Q-MPATH-ALL",
+      "category": "forwarding",
+      "severity": "high",
+      "description": "Detect ECMP multipath inconsistency caused by asymmetric ACL on q-r3",
+      "question": "multipath_consistency",
+      "params": {},
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "id": "Q-MPATH-LO",
+      "category": "forwarding",
+      "severity": "medium",
+      "description": "Check loopback multipath consistency",
+      "question": "loopback_multipath_consistency",
+      "params": {
+        "target_nodes": [
+          "q-r2",
+          "q-r3"
+        ]
+      },
+      "expect": {
+        "min_rows": 0
+      }
+    },
+    {
+      "id": "Q-MPATH-SUBNET",
+      "category": "forwarding",
+      "severity": "medium",
+      "description": "Check subnet multipath consistency",
+      "question": "subnet_multipath_consistency",
+      "params": {
+        "target_nodes": [
+          "q-r2",
+          "q-r3"
+        ]
+      },
+      "expect": {
+        "min_rows": 0
+      }
+    },
+    {
+      "id": "Q-REACH-TRANSIT",
+      "category": "forwarding",
+      "severity": "high",
+      "description": "Symbolic reachability with forbidden transit constraint",
+      "question": "reachability",
+      "params": {
+        "start_node": "q-r1",
+        "dst_ips": [
+          "10.0.0.2/32"
+        ],
+        "forbidden_transit_nodes": [
+          "q-sw1"
+        ],
+        "max_hops": 8
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "id": "Q-REACH-IGNORE-FLT",
+      "category": "forwarding",
+      "severity": "medium",
+      "description": "Symbolic reachability ignoring filters",
+      "question": "reachability",
+      "params": {
+        "start_node": "q-r1",
+        "dst_ips": [
+          "10.50.0.1/32"
+        ],
+        "ignore_filters": true,
+        "actions": [
+          "ACCEPTED"
+        ]
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "id": "Q-REACH-EPISTEMIC",
+      "category": "forwarding",
+      "severity": "medium",
+      "description": "Epistemic reachability with unknowns ledger",
+      "question": "reachability_epistemic",
+      "params": {
+        "start_node": "q-r1",
+        "dst_ips": [
+          "10.0.0.2/32"
+        ]
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "id": "Q-DST-REACH-OK",
+      "category": "security",
+      "severity": "high",
+      "description": "Destination reachability compliance check",
+      "question": "destination_reachability",
+      "params": {
+        "start_node": "q-r1",
+        "target": {
+          "dst_ips": [
+            "10.0.0.2/32"
+          ]
+        },
+        "allowed_flows": [
+          {
+            "dst_ips": [
+              "10.0.0.2/32"
+            ]
+          }
+        ],
+        "expect_compliant": true
+      },
+      "expect": {
+        "min_rows": 0
+      }
+    },
+    {
+      "id": "Q-DST-REACH-FAIL",
+      "category": "security",
+      "severity": "high",
+      "description": "Destination reachability non-compliance check",
+      "question": "destination_reachability",
+      "params": {
+        "start_node": "q-r1",
+        "target": {
+          "dst_ips": [
+            "10.0.0.2/32"
+          ]
+        },
+        "allowed_flows": [
+          {
+            "dst_ips": [
+              "10.0.0.2/32"
+            ],
+            "protocol": "tcp",
+            "dst_port": 443
+          }
+        ],
+        "expect_compliant": false
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "id": "Q-BIDIR-REACH",
+      "category": "forwarding",
+      "severity": "high",
+      "description": "Bidirectional symbolic reachability q-r1 -> q-r2",
+      "question": "bidirectional_reachability",
+      "params": {
+        "start_node": "q-r1",
+        "src_ips": [
+          "10.0.0.1/32"
+        ],
+        "dst_ips": [
+          "10.0.0.2/32"
+        ],
+        "protocol": "tcp",
+        "dst_port": 443,
+        "require_return_success": true
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "id": "Q-BIDIR-TRACE",
+      "category": "forwarding",
+      "severity": "high",
+      "description": "Bidirectional concrete traceroute q-r1 -> q-r2",
+      "question": "bidirectional_traceroute",
+      "params": {
+        "start_node": "q-r1",
+        "src_ip": "10.0.0.1",
+        "dst_ip": "10.0.0.2",
+        "protocol": "tcp",
+        "dst_port": 443
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "id": "Q-TRACE-OPT-SRC",
+      "category": "forwarding",
+      "severity": "medium",
+      "description": "TracerouteQuestion with from_optional_src=true",
+      "question": "traceroute_question",
+      "params": {
+        "start_node": "q-r1",
+        "dst_ip": "10.0.0.2",
+        "protocol": "tcp",
+        "dst_port": 443,
+        "from_optional_src": true,
+        "ignore_filters": true
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "id": "Q-POLICY-PATH",
+      "category": "security",
+      "severity": "high",
+      "description": "PolicyPathQuestion tracing enforcement points q-r1 -> q-r3",
+      "question": "policy_path",
+      "params": {
+        "start_node": "q-r1",
+        "src_ip": "10.0.0.1",
+        "dst_ip": "10.0.0.3",
+        "protocol": "tcp",
+        "dst_port": 443,
+        "bidirectional": true
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "id": "Q-ROUTES",
+      "category": "routing",
+      "severity": "medium",
+      "description": "Routes on q-r1",
+      "question": "routes",
+      "params": {
+        "nodes": [
+          "q-r1"
+        ]
+      },
+      "expect": {
+        "min_rows": 4
+      }
+    },
+    {
+      "id": "Q-BGP-RIB",
+      "category": "routing",
+      "severity": "medium",
+      "description": "BGP RIB on q-r1",
+      "question": "bgp_rib",
+      "params": {
+        "nodes": [
+          "q-r1"
+        ]
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "id": "Q-LPM",
+      "category": "routing",
+      "severity": "medium",
+      "description": "LPM route lookup on q-r1",
+      "question": "lpm_routes",
+      "params": {
+        "nodes": [
+          "q-r1"
+        ],
+        "ip": "10.50.0.5"
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "id": "Q-PREFIX-TRACER",
+      "category": "routing",
+      "severity": "medium",
+      "description": "Prefix tracer for 192.168.100.0/24",
+      "question": "prefix_tracer",
+      "params": {
+        "prefix": "192.168.100.0/24"
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "id": "Q-IP-OWNERS",
+      "category": "inventory",
+      "severity": "info",
+      "description": "IP owners across all nodes",
+      "question": "ip_owners",
+      "params": {},
+      "expect": {
+        "min_rows": 8
+      }
+    },
+    {
+      "id": "Q-UNIQUE-IPS",
+      "category": "inventory",
+      "severity": "info",
+      "description": "Unique IP assignments audit",
+      "question": "unique_ip_assignments",
+      "params": {},
+      "expect": {
+        "min_rows": 0
+      }
+    },
+    {
+      "id": "Q-BGP-EDGES",
+      "category": "routing",
+      "severity": "medium",
+      "description": "BGP edges",
+      "question": "bgp_edges",
+      "params": {},
+      "expect": {
+        "min_rows": 2
+      }
+    },
+    {
+      "id": "Q-OSPF-EDGES",
+      "category": "routing",
+      "severity": "medium",
+      "description": "OSPF edges",
+      "question": "ospf_edges",
+      "params": {},
+      "expect": {
+        "min_rows": 2
+      }
+    },
+    {
+      "id": "Q-ISIS-EDGES",
+      "category": "routing",
+      "severity": "medium",
+      "description": "IS-IS edges",
+      "question": "isis_edges",
+      "params": {},
+      "expect": {
+        "min_rows": 2
+      }
+    },
+    {
+      "id": "Q-BGP-COMPAT",
+      "category": "routing",
+      "severity": "medium",
+      "description": "BGP session compatibility",
+      "question": "bgp_session_compatibility",
+      "params": {},
+      "expect": {
+        "min_rows": 2
+      }
+    },
+    {
+      "id": "Q-OSPF-COMPAT",
+      "category": "routing",
+      "severity": "medium",
+      "description": "OSPF session compatibility",
+      "question": "ospf_session_compatibility",
+      "params": {},
+      "expect": {
+        "min_rows": 2
+      }
+    },
+    {
+      "id": "Q-ISIS-COMPAT",
+      "category": "routing",
+      "severity": "medium",
+      "description": "IS-IS session compatibility",
+      "question": "isis_session_compatibility",
+      "params": {},
+      "expect": {
+        "min_rows": 2
+      }
+    },
+    {
+      "id": "Q-ADJ-OBS",
+      "category": "routing",
+      "severity": "medium",
+      "description": "Adjacency obstructions check",
+      "question": "adjacency_obstructions",
+      "params": {},
+      "expect": {
+        "min_rows": 0
+      }
+    },
+    {
+      "id": "Q-BGP-STATUS",
+      "category": "routing",
+      "severity": "medium",
+      "description": "BGP session status",
+      "question": "bgp_session_status",
+      "params": {},
+      "expect": {
+        "min_rows": 2
+      }
+    },
+    {
+      "id": "Q-BGP-PEER-CFG",
+      "category": "routing",
+      "severity": "info",
+      "description": "BGP peer configuration",
+      "question": "bgp_peer_configuration",
+      "params": {},
+      "expect": {
+        "min_rows": 2
+      }
+    },
+    {
+      "id": "Q-BGP-PROC-CFG",
+      "category": "routing",
+      "severity": "info",
+      "description": "BGP process configuration",
+      "question": "bgp_process_configuration",
+      "params": {},
+      "expect": {
+        "min_rows": 3
+      }
+    },
+    {
+      "id": "Q-OSPF-PROC-CFG",
+      "category": "routing",
+      "severity": "info",
+      "description": "OSPF process configuration",
+      "question": "ospf_process_configuration",
+      "params": {},
+      "expect": {
+        "min_rows": 3
+      }
+    },
+    {
+      "id": "Q-OSPF-AREA-CFG",
+      "category": "routing",
+      "severity": "info",
+      "description": "OSPF area configuration",
+      "question": "ospf_area_configuration",
+      "params": {},
+      "expect": {
+        "min_rows": 3
+      }
+    },
+    {
+      "id": "Q-OSPF-IF-CFG",
+      "category": "routing",
+      "severity": "info",
+      "description": "OSPF interface configuration",
+      "question": "ospf_interface_configuration",
+      "params": {},
+      "expect": {
+        "min_rows": 4
+      }
+    },
+    {
+      "id": "Q-ISIS-PROC-CFG",
+      "category": "routing",
+      "severity": "info",
+      "description": "IS-IS process configuration",
+      "question": "isis_process_config",
+      "params": {},
+      "expect": {
+        "min_rows": 3
+      }
+    },
+    {
+      "id": "Q-L1-EDGES",
+      "category": "topology",
+      "severity": "info",
+      "description": "Layer 1 edges",
+      "question": "layer1_edges",
+      "params": {},
+      "expect": {
+        "min_rows": 5
+      }
+    },
+    {
+      "id": "Q-L2-EDGES",
+      "category": "topology",
+      "severity": "info",
+      "description": "Layer 2 edges",
+      "question": "layer2_edges",
+      "params": {},
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "id": "Q-L2-SUMMARY",
+      "category": "topology",
+      "severity": "info",
+      "description": "Layer 2 summary edges",
+      "question": "layer2_summary_edges",
+      "params": {},
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "id": "Q-L3-EDGES",
+      "category": "topology",
+      "severity": "info",
+      "description": "Layer 3 edges",
+      "question": "layer3_edges",
+      "params": {},
+      "expect": {
+        "min_rows": 3
+      }
+    },
+    {
+      "id": "Q-STP-TOPO",
+      "category": "switching",
+      "severity": "medium",
+      "description": "STP topology across switches",
+      "question": "stp_topology",
+      "params": {
+        "nodes": [
+          "q-sw1",
+          "q-sw2"
+        ]
+      },
+      "expect": {
+        "min_rows": 2
+      }
+    },
+    {
+      "id": "Q-VRRP-PROPS",
+      "category": "switching",
+      "severity": "medium",
+      "description": "VRRP properties",
+      "question": "vrrp_properties",
+      "params": {
+        "nodes": [
+          "q-sw1",
+          "q-sw2"
+        ]
+      },
+      "expect": {
+        "min_rows": 2
+      }
+    },
+    {
+      "id": "Q-VRRP-HSRP",
+      "category": "switching",
+      "severity": "medium",
+      "description": "VRRP/HSRP properties",
+      "question": "vrrp_hsrp_properties",
+      "params": {
+        "nodes": [
+          "q-sw1",
+          "q-sw2"
+        ]
+      },
+      "expect": {
+        "min_rows": 2
+      }
+    },
+    {
+      "id": "Q-VLAN-PROPS",
+      "category": "switching",
+      "severity": "info",
+      "description": "Switched VLAN properties",
+      "question": "switched_vlan_properties",
+      "params": {
+        "nodes": [
+          "q-sw1",
+          "q-sw2"
+        ],
+        "vlans": [
+          10,
+          20
+        ]
+      },
+      "expect": {
+        "min_rows": 2
+      }
+    },
+    {
+      "id": "Q-NAT-RULES",
+      "category": "security",
+      "severity": "info",
+      "description": "NAT rules on q-r1",
+      "question": "nat_rules",
+      "params": {
+        "nodes": [
+          "q-r1"
+        ]
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "id": "Q-VIRTUAL-SERVERS",
+      "category": "services",
+      "severity": "info",
+      "description": "Virtual servers on q-r1",
+      "question": "virtual_servers",
+      "params": {
+        "nodes": [
+          "q-r1"
+        ]
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "id": "Q-F5-VIPS",
+      "category": "services",
+      "severity": "info",
+      "description": "F5 BIG-IP VIP configuration query",
+      "question": "f5_bigip_vip_configuration",
+      "params": {
+        "nodes": [
+          "q-r1"
+        ]
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "id": "Q-A10-VIPS",
+      "category": "services",
+      "severity": "info",
+      "description": "A10 virtual server configuration query",
+      "question": "a10_virtual_server_configuration",
+      "params": {
+        "nodes": [
+          "q-r1"
+        ]
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "id": "Q-VXLAN-MATRIX",
+      "category": "overlay",
+      "severity": "high",
+      "description": "VXLAN underlay reachability full matrix",
+      "question": "vxlan_underlay_reachability",
+      "params": {
+        "run_full_matrix": true
+      },
+      "expect": {
+        "min_rows": 0
+      }
+    },
+    {
+      "id": "Q-MTU-LT",
+      "category": "inventory",
+      "severity": "info",
+      "description": "Interface MTU < 1500",
+      "question": "interface_mtu",
+      "params": {
+        "mtu_bytes": 1500,
+        "comparator": "<"
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "id": "Q-MTU-LE",
+      "category": "inventory",
+      "severity": "info",
+      "description": "Interface MTU <= 1500",
+      "question": "interface_mtu",
+      "params": {
+        "mtu_bytes": 1500,
+        "comparator": "<="
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "id": "Q-MTU-EQ",
+      "category": "inventory",
+      "severity": "info",
+      "description": "Interface MTU == 1500",
+      "question": "interface_mtu",
+      "params": {
+        "mtu_bytes": 1500,
+        "comparator": "=="
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "id": "Q-MTU-GE",
+      "category": "inventory",
+      "severity": "info",
+      "description": "Interface MTU >= 1500",
+      "question": "interface_mtu",
+      "params": {
+        "mtu_bytes": 1500,
+        "comparator": ">="
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "id": "Q-MTU-GT",
+      "category": "inventory",
+      "severity": "info",
+      "description": "Interface MTU > 1500",
+      "question": "interface_mtu",
+      "params": {
+        "mtu_bytes": 1500,
+        "comparator": ">"
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "id": "Q-IF-PROPS-ACTIVE",
+      "category": "inventory",
+      "severity": "info",
+      "description": "Active interface properties",
+      "question": "interface_properties",
+      "params": {
+        "nodes": [
+          "q-r1"
+        ],
+        "only_active": true
+      },
+      "expect": {
+        "min_rows": 4
+      }
+    },
+    {
+      "id": "Q-IF-PROPS-VRF",
+      "category": "inventory",
+      "severity": "info",
+      "description": "VRF-filtered interface properties",
+      "question": "interface_properties",
+      "params": {
+        "nodes": [
+          "q-r1"
+        ],
+        "vrfs": [
+          "TENANT_A"
+        ]
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "id": "Q-DEF-STRUCTS",
+      "category": "hygiene",
+      "severity": "info",
+      "description": "Defined structures",
+      "question": "defined_structures",
+      "params": {
+        "nodes": [
+          "q-r1",
+          "q-r3"
+        ],
+        "structure_types": [
+          "ipv4_acl"
+        ]
+      },
+      "expect": {
+        "min_rows": 2
+      }
+    },
+    {
+      "id": "Q-REF-STRUCTS",
+      "category": "hygiene",
+      "severity": "info",
+      "description": "Referenced structures",
+      "question": "referenced_structures",
+      "params": {
+        "nodes": [
+          "q-r1"
+        ],
+        "names": [
+          "EDGE_IN"
+        ]
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "id": "Q-NAMED-STRUCTS",
+      "category": "hygiene",
+      "severity": "info",
+      "description": "Named structures",
+      "question": "named_structures",
+      "params": {
+        "nodes": [
+          "q-r1",
+          "q-r3"
+        ],
+        "names": [
+          "EDGE_IN"
+        ]
+      },
+      "expect": {
+        "min_rows": 2
+      }
+    },
+    {
+      "id": "Q-UNUSED-STRUCTS",
+      "category": "hygiene",
+      "severity": "medium",
+      "description": "Unused structures on q-r1",
+      "question": "unused_structures",
+      "params": {
+        "nodes": [
+          "q-r1"
+        ]
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "id": "Q-UNDEF-REFS",
+      "category": "hygiene",
+      "severity": "high",
+      "description": "Undefined references on q-r1",
+      "question": "undefined_references",
+      "params": {
+        "nodes": [
+          "q-r1"
+        ]
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "id": "Q-COMPARE-SAME",
+      "category": "hygiene",
+      "severity": "medium",
+      "description": "Compare same-name EDGE_IN across routers",
+      "question": "compare_same_name",
+      "params": {
+        "nodes": [
+          "q-r1",
+          "q-r2",
+          "q-r3"
+        ],
+        "names": [
+          "EDGE_IN"
+        ]
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "id": "Q-OUTLIERS-DEF",
+      "category": "hygiene",
+      "severity": "medium",
+      "description": "Outliers same_definition hypothesis",
+      "question": "outliers",
+      "params": {
+        "nodes": [
+          "q-r1",
+          "q-r2",
+          "q-r3"
+        ],
+        "hypothesis": "same_definition"
+      },
+      "expect": {
+        "min_rows": 0
+      }
+    },
+    {
+      "id": "Q-OUTLIERS-NAME",
+      "category": "hygiene",
+      "severity": "medium",
+      "description": "Outliers same_name hypothesis",
+      "question": "outliers",
+      "params": {
+        "nodes": [
+          "q-r1",
+          "q-r2",
+          "q-r3"
+        ],
+        "hypothesis": "same_name"
+      },
+      "expect": {
+        "min_rows": 0
+      }
+    },
+    {
+      "id": "Q-AAA-LOGIN",
+      "category": "management",
+      "severity": "info",
+      "description": "AAA authentication login",
+      "question": "aaa_authentication_login",
+      "params": {
+        "nodes": [
+          "q-r1"
+        ]
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "id": "Q-SNMP-COMM",
+      "category": "management",
+      "severity": "info",
+      "description": "SNMP community clients",
+      "question": "snmp_community_clients",
+      "params": {
+        "communities": [
+          "public"
+        ]
+      },
+      "expect": {
+        "min_rows": 3
+      }
+    },
+    {
+      "id": "Q-MGMT-POSTURE-ALL",
+      "category": "management",
+      "severity": "medium",
+      "description": "Management posture all",
+      "question": "management_posture",
+      "params": {
+        "failures_only": false
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "id": "Q-MGMT-POSTURE-FAIL",
+      "category": "management",
+      "severity": "medium",
+      "description": "Management posture failures_only",
+      "question": "management_posture",
+      "params": {
+        "failures_only": true
+      },
+      "expect": {
+        "min_rows": 0
+      }
+    },
+    {
+      "id": "Q-TELEMETRY",
+      "category": "management",
+      "severity": "info",
+      "description": "Telemetry and flow query",
+      "question": "telemetry_and_flow",
+      "params": {},
+      "expect": {
+        "min_rows": 0
+      }
+    },
+    {
+      "id": "Q-VENDOR-EXT",
+      "category": "inventory",
+      "severity": "info",
+      "description": "Vendor extensions query",
+      "question": "vendor_extensions",
+      "params": {
+        "nodes": [
+          "q-r1"
+        ]
+      },
+      "expect": {
+        "min_rows": 0
+      }
+    },
+    {
+      "id": "Q-FLEET-UNKNOWNS-T",
+      "category": "hygiene",
+      "severity": "info",
+      "description": "Fleet unknowns summary include_benign=true",
+      "question": "fleet_unknowns_summary",
+      "params": {
+        "include_benign": true
+      },
+      "expect": {
+        "min_rows": 0
+      }
+    },
+    {
+      "id": "Q-FLEET-UNKNOWNS-F",
+      "category": "hygiene",
+      "severity": "info",
+      "description": "Fleet unknowns summary include_benign=false",
+      "question": "fleet_unknowns_summary",
+      "params": {
+        "include_benign": false
+      },
+      "expect": {
+        "min_rows": 0
+      }
+    },
+    {
+      "id": "Q-INIT-ISSUES",
+      "category": "hygiene",
+      "severity": "info",
+      "description": "Init issues including undefined reference",
+      "question": "init_issues",
+      "params": {},
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "id": "Q-PARSE-WARN",
+      "category": "hygiene",
+      "severity": "info",
+      "description": "Parse warnings",
+      "question": "parse_warning",
+      "params": {},
+      "expect": {
+        "min_rows": 0
+      }
+    },
+    {
+      "id": "Q-FILE-PARSE",
+      "category": "hygiene",
+      "severity": "info",
+      "description": "File parse status",
+      "question": "file_parse_status",
+      "params": {},
+      "expect": {
+        "min_rows": 0
+      }
+    },
+    {
+      "id": "Q-VI-STATUS",
+      "category": "hygiene",
+      "severity": "info",
+      "description": "VI conversion status",
+      "question": "vi_conversion_status",
+      "params": {},
+      "expect": {
+        "min_rows": 5
+      }
+    },
+    {
+      "id": "Q-VI-WARN",
+      "category": "hygiene",
+      "severity": "info",
+      "description": "VI conversion warnings",
+      "question": "vi_conversion_warning",
+      "params": {},
+      "expect": {
+        "min_rows": 0
+      }
+    },
+    {
+      "id": "Q-USER-L1",
+      "category": "topology",
+      "severity": "info",
+      "description": "User provided layer1 edges",
+      "question": "user_provided_layer1_edges",
+      "params": {},
+      "expect": {
+        "min_rows": 5
+      }
+    },
+    {
+      "id": "Q-VI-MODEL",
+      "category": "inventory",
+      "severity": "info",
+      "description": "VI model summary",
+      "question": "vi_model",
+      "params": {},
+      "expect": {
+        "min_rows": 5
+      }
+    },
+    {
+      "id": "Q-MODEL-COV",
+      "category": "hygiene",
+      "severity": "info",
+      "description": "Modeling coverage",
+      "question": "modeling_coverage",
+      "params": {},
+      "expect": {
+        "min_rows": 5
+      }
+    },
+    {
+      "id": "Q-UNKNOWNS-LEDGER",
+      "category": "hygiene",
+      "severity": "info",
+      "description": "Unknowns ledger",
+      "question": "unknowns_ledger",
+      "params": {},
+      "expect": {}
+    },
+    {
+      "id": "Q-CP-SEC",
+      "category": "security",
+      "severity": "high",
+      "description": "Control plane security audit",
+      "question": "control_plane_security",
+      "params": {
+        "nodes": [
+          "q-r1",
+          "q-r2",
+          "q-r3"
+        ],
+        "require_max_prefix_on_ibgp": true,
+        "require_auth_on_ibgp": true,
+        "check_copp": true
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "id": "Q-RESILIENCY",
+      "category": "resiliency",
+      "severity": "high",
+      "description": "Resiliency issues scanner with SLO and probe flow",
+      "question": "resiliency_issues",
+      "params": {
+        "nodes": [
+          "q-r1",
+          "q-r2",
+          "q-r3"
+        ],
+        "min_bandwidth_bps": 1000000000,
+        "max_detection_ms": 50,
+        "max_recovery_ms": 200,
+        "probe_flows": [
+          {
+            "start_node": "q-r1",
+            "src_ip": "10.0.0.1",
+            "dst_ip": "10.0.0.2",
+            "protocol": "tcp",
+            "dst_port": 443
+          }
+        ]
+      },
+      "expect": {
+        "min_rows": 0
+      }
+    },
+    {
+      "id": "Q-LEAK-RFC1918",
+      "category": "security",
+      "severity": "high",
+      "description": "Route leak simulation RFC1918",
+      "question": "route_leak_simulation",
+      "params": {
+        "target_node": "q-r1",
+        "scenario": "rfc1918",
+        "prefix": "10.99.0.0/24",
+        "origin_as": 65999
+      },
+      "expect": {
+        "min_rows": 0
+      }
+    },
+    {
+      "id": "Q-LEAK-DEFAULT",
+      "category": "security",
+      "severity": "high",
+      "description": "Route leak simulation default route",
+      "question": "route_leak_simulation",
+      "params": {
+        "target_node": "q-r1",
+        "scenario": "default"
+      },
+      "expect": {
+        "min_rows": 0
+      }
+    },
+    {
+      "id": "Q-LEAK-HIJACK",
+      "category": "security",
+      "severity": "high",
+      "description": "Route leak simulation more-specific hijack",
+      "question": "route_leak_simulation",
+      "params": {
+        "target_node": "q-r1",
+        "scenario": "hijack",
+        "prefix": "10.0.0.2/32"
+      },
+      "expect": {
+        "min_rows": 0
+      }
+    },
+    {
+      "id": "Q-LEAK-CUSTOM",
+      "category": "security",
+      "severity": "high",
+      "description": "Route leak simulation custom prefixes",
+      "question": "route_leak_simulation",
+      "params": {
+        "target_node": "q-r1",
+        "scenario": "custom",
+        "prefixes": [
+          "198.51.100.0/24"
+        ],
+        "communities": [
+          "65001:999"
+        ],
+        "quarantine_nodes": [
+          "q-r3"
+        ]
+      },
+      "expect": {
+        "min_rows": 0
+      }
+    },
+    {
+      "id": "Q-SITE-SYMMETRY",
+      "category": "hygiene",
+      "severity": "medium",
+      "description": "Site symmetry analysis with explicit site_map",
+      "question": "site_symmetry",
+      "params": {
+        "nodes": [
+          "q-r1",
+          "q-r2",
+          "q-r3"
+        ],
+        "site_map": {
+          "q-r1": "site-a",
+          "q-r2": "site-b",
+          "q-r3": "site-b"
+        },
+        "snowflake_max_size": 1
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "id": "Q-SPEC-NODE-DIFF",
+      "category": "specifiers",
+      "severity": "info",
+      "description": "Resolve node specifier union and difference",
+      "question": "resolve_node_specifier",
+      "params": {
+        "specifier": "q-r1, q-r2, q-r3 \\ q-r3"
+      },
+      "expect": {
+        "row_count": 2
+      }
+    },
+    {
+      "id": "Q-SPEC-NODE-INTER",
+      "category": "specifiers",
+      "severity": "info",
+      "description": "Resolve node specifier regex intersection",
+      "question": "resolve_node_specifier",
+      "params": {
+        "specifier": "/q-r.*/ & /.*2/"
+      },
+      "expect": {
+        "row_count": 1
+      }
+    },
+    {
+      "id": "Q-SPEC-IF-VRF",
+      "category": "specifiers",
+      "severity": "info",
+      "description": "Resolve interface specifier by @vrf",
+      "question": "resolve_interface_specifier",
+      "params": {
+        "specifier": "@vrf(TENANT_A)",
+        "nodes": "q-r1"
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "id": "Q-SPEC-IF-DIFF",
+      "category": "specifiers",
+      "severity": "info",
+      "description": "Resolve interface specifier difference",
+      "question": "resolve_interface_specifier",
+      "params": {
+        "specifier": "q-r1[Ethernet0, Ethernet1] \\ q-r1[Ethernet1]"
+      },
+      "expect": {
+        "row_count": 1
+      }
+    },
+    {
+      "id": "Q-SPEC-IP-V6",
+      "category": "specifiers",
+      "severity": "info",
+      "description": "Resolve IPv6 range specifier",
+      "question": "resolve_ip_specifier",
+      "params": {
+        "specifier": "2001:db8::1-2001:db8::10"
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "id": "Q-SPEC-IP-V4",
+      "category": "specifiers",
+      "severity": "info",
+      "description": "Resolve IPv4 range/CIDR/difference specifier",
+      "question": "resolve_ip_specifier",
+      "params": {
+        "specifier": "10.0.0.1-10.0.0.3, 10.1.12.0/30 \\ 10.0.0.2"
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "id": "Q-SPEC-FLT",
+      "category": "specifiers",
+      "severity": "info",
+      "description": "Resolve filter specifier regex",
+      "question": "resolve_filter_specifier",
+      "params": {
+        "specifier": "/EDGE.*/",
+        "nodes": "q-r1,q-r2,q-r3"
+      },
+      "expect": {
+        "min_rows": 3
+      }
+    },
+    {
+      "id": "Q-SPEC-LOC",
+      "category": "specifiers",
+      "severity": "info",
+      "description": "Resolve location specifier with @enter",
+      "question": "resolve_location_specifier",
+      "params": {
+        "specifier": "@enter(q-r1[Ethernet0]), q-r2[Ethernet0]"
+      },
+      "expect": {
+        "min_rows": 2
+      }
+    },
+    {
+      "id": "Q-SPEC-IPS-LOC",
+      "category": "specifiers",
+      "severity": "info",
+      "description": "Resolve IPs of location specifier",
+      "question": "resolve_ips_of_location_specifier",
+      "params": {
+        "specifier": "q-r1[Loopback0], q-r2[Loopback0]"
+      },
+      "expect": {
+        "min_rows": 2
+      }
+    },
+    {
+      "id": "Q-FT-ROUTES",
+      "category": "answer",
+      "severity": "info",
+      "description": "FilterTable on routes with ==",
+      "question": "filter_table",
+      "params": {
+        "source_question": "routes",
+        "columns": [
+          "node",
+          "network",
+          "protocol"
+        ],
+        "filter": "node == q-r1"
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "id": "Q-FT-IFPROPS",
+      "category": "answer",
+      "severity": "info",
+      "description": "FilterTable on interface_properties with regex",
+      "question": "filter_table",
+      "params": {
+        "source_question": "interface_properties",
+        "columns": [
+          "node",
+          "interface",
+          "active"
+        ],
+        "filter": "node ~= ^q-r[0-9]+$"
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "id": "Q-FT-BGPRIB",
+      "category": "answer",
+      "severity": "info",
+      "description": "FilterTable on bgp_rib with !=",
+      "question": "filter_table",
+      "params": {
+        "source_question": "bgp_rib",
+        "columns": [
+          "node",
+          "network"
+        ],
+        "filter": "node != q-sw1"
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "id": "Q-FT-DEFSTRUCT",
+      "category": "answer",
+      "severity": "info",
+      "description": "FilterTable on defined_structures",
+      "question": "filter_table",
+      "params": {
+        "source_question": "defined_structures",
+        "columns": [
+          "node",
+          "structure_name"
+        ]
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "id": "Q-FT-IPOWNERS",
+      "category": "answer",
+      "severity": "info",
+      "description": "FilterTable on ip_owners",
+      "question": "filter_table",
+      "params": {
+        "source_question": "ip_owners",
+        "columns": [
+          "node",
+          "ip"
+        ]
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "id": "Q-FT-VIMODEL",
+      "category": "answer",
+      "severity": "info",
+      "description": "FilterTable on vi_model",
+      "question": "filter_table",
+      "params": {
+        "source_question": "vi_model",
+        "columns": [
+          "node"
+        ]
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "id": "Q-FT-NODEPROPS",
+      "category": "answer",
+      "severity": "info",
+      "description": "FilterTable on node_properties",
+      "question": "filter_table",
+      "params": {
+        "source_question": "node_properties",
+        "columns": [
+          "node"
+        ]
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "id": "Q-ASSRT-ALL-ACC-PASS",
+      "category": "assertions",
+      "severity": "high",
+      "description": "assert_all_flows_accepted pass",
+      "question": "assertions",
+      "params": {
+        "kind": "all_flows_accepted",
+        "start_node": "q-r1",
+        "dst_ips": [
+          "10.0.0.2/32"
+        ]
+      },
+      "expect": {
+        "passed": true
+      }
+    },
+    {
+      "id": "Q-ASSRT-NO-ACC-FAIL",
+      "category": "assertions",
+      "severity": "high",
+      "description": "assert_no_flows_accepted fail",
+      "question": "assertions",
+      "params": {
+        "kind": "no_flows_accepted",
+        "start_node": "q-r1",
+        "dst_ips": [
+          "10.0.0.2/32"
+        ]
+      },
+      "expect": {
+        "passed": false
+      }
+    },
+    {
+      "id": "Q-ASSRT-ALL-SUCC-PASS",
+      "category": "assertions",
+      "severity": "high",
+      "description": "assert_all_flows_succeeded pass",
+      "question": "assertions",
+      "params": {
+        "kind": "all_flows_succeeded",
+        "start_node": "q-r1",
+        "dst_ips": [
+          "10.0.0.2/32"
+        ]
+      },
+      "expect": {
+        "passed": true
+      }
+    },
+    {
+      "id": "Q-ASSRT-NO-SUCC-FAIL",
+      "category": "assertions",
+      "severity": "high",
+      "description": "assert_no_flows_succeeded fail",
+      "question": "assertions",
+      "params": {
+        "kind": "no_flows_succeeded",
+        "start_node": "q-r1",
+        "dst_ips": [
+          "10.0.0.2/32"
+        ]
+      },
+      "expect": {
+        "passed": false
+      }
+    },
+    {
+      "id": "Q-ASSRT-DISP-EQ-PASS",
+      "category": "assertions",
+      "severity": "high",
+      "description": "assert_disposition_equals pass",
+      "question": "assertions",
+      "params": {
+        "kind": "disposition_equals",
+        "start_node": "q-r1",
+        "dst_ips": [
+          "10.0.0.2/32"
+        ],
+        "expected_disposition": "ACCEPTED"
+      },
+      "expect": {
+        "passed": true
+      }
+    },
+    {
+      "id": "Q-ASSRT-DISP-EQ-FAIL",
+      "category": "assertions",
+      "severity": "high",
+      "description": "assert_disposition_equals fail",
+      "question": "assertions",
+      "params": {
+        "kind": "disposition_equals",
+        "start_node": "q-r1",
+        "dst_ips": [
+          "10.0.0.2/32"
+        ],
+        "expected_disposition": "NO_ROUTE"
+      },
+      "expect": {
+        "passed": false
+      }
+    },
+    {
+      "id": "Q-ASSRT-DISP-IN-PASS",
+      "category": "assertions",
+      "severity": "high",
+      "description": "assert_disposition_in pass",
+      "question": "assertions",
+      "params": {
+        "kind": "disposition_in",
+        "start_node": "q-r1",
+        "dst_ips": [
+          "10.0.0.2/32"
+        ],
+        "allowed_dispositions": [
+          "ACCEPTED",
+          "DELIVERED_TO_SUBNET"
+        ]
+      },
+      "expect": {
+        "passed": true
+      }
+    },
+    {
+      "id": "Q-ASSRT-NO-DISP-IN-PASS",
+      "category": "assertions",
+      "severity": "high",
+      "description": "assert_no_disposition_in pass",
+      "question": "assertions",
+      "params": {
+        "kind": "no_disposition_in",
+        "start_node": "q-r1",
+        "dst_ips": [
+          "10.0.0.2/32"
+        ],
+        "forbidden_dispositions": [
+          "LOOP",
+          "NO_ROUTE"
+        ]
+      },
+      "expect": {
+        "passed": true
+      }
+    },
+    {
+      "id": "Q-ASSRT-BIDIR-PASS",
+      "category": "assertions",
+      "severity": "high",
+      "description": "assert_bidirectional_success pass",
+      "question": "assertions",
+      "params": {
+        "kind": "bidirectional_success",
+        "start_node": "q-r1",
+        "src_ips": [
+          "10.0.0.1/32"
+        ],
+        "dst_ips": [
+          "10.0.0.2/32"
+        ],
+        "expected_bidirectional": true
+      },
+      "expect": {
+        "passed": true
+      }
+    },
+    {
+      "id": "Q-ASSRT-STATEFUL-PASS",
+      "category": "assertions",
+      "severity": "high",
+      "description": "assert_stateful_bidirectional_reachability pass",
+      "question": "assertions",
+      "params": {
+        "kind": "stateful_bidirectional_reachability",
+        "start_node": "q-r1",
+        "src_ip": "10.0.0.1",
+        "dst_ip": "10.0.0.2",
+        "protocol": "tcp",
+        "dst_port": 443
+      },
+      "expect": {
+        "passed": true
+      }
+    },
+    {
+      "id": "Q-ASSRT-NO-SHADOW-FAIL",
+      "category": "assertions",
+      "severity": "high",
+      "description": "assert_no_shadowed_filter_lines fail on q-r1",
+      "question": "assertions",
+      "params": {
+        "kind": "no_shadowed_filter_lines",
+        "nodes": [
+          "q-r1"
+        ]
+      },
+      "expect": {
+        "passed": false
+      }
+    },
+    {
+      "id": "Q-ASSRT-NO-SHADOW-PASS",
+      "category": "assertions",
+      "severity": "high",
+      "description": "assert_no_shadowed_filter_lines pass on q-r3",
+      "question": "assertions",
+      "params": {
+        "kind": "no_shadowed_filter_lines",
+        "nodes": [
+          "q-r3"
+        ]
+      },
+      "expect": {
+        "passed": true
+      }
+    },
+    {
+      "id": "Q-ASSRT-ZERO-UNDEF-FAIL",
+      "category": "assertions",
+      "severity": "high",
+      "description": "assert_zero_undefined_references fail",
+      "question": "assertions",
+      "params": {
+        "kind": "zero_undefined_references"
+      },
+      "expect": {
+        "passed": false
+      }
+    },
+    {
+      "id": "Q-ASSRT-STP-ROOT-PASS",
+      "category": "assertions",
+      "severity": "high",
+      "description": "assert_stp_root_bridge pass",
+      "question": "assertions",
+      "params": {
+        "kind": "stp_root_bridge",
+        "vlan": 10,
+        "expected_root": "q-sw1"
+      },
+      "expect": {
+        "passed": true
+      }
+    },
+    {
+      "id": "Q-ASSRT-STP-ROOT-FAIL",
+      "category": "assertions",
+      "severity": "high",
+      "description": "assert_stp_root_bridge fail",
+      "question": "assertions",
+      "params": {
+        "kind": "stp_root_bridge",
+        "vlan": 10,
+        "expected_root": "q-sw2"
+      },
+      "expect": {
+        "passed": false
+      }
+    },
+    {
+      "id": "Q-ASSRT-STP-PORT-PASS",
+      "category": "assertions",
+      "severity": "high",
+      "description": "assert_stp_port_state pass",
+      "question": "assertions",
+      "params": {
+        "kind": "stp_port_state",
+        "vlan": 10,
+        "node": "q-sw1",
+        "interface": "Ethernet1",
+        "expected_role": "designated"
+      },
+      "expect": {
+        "passed": true
+      }
+    },
+    {
+      "id": "Q-ASSRT-STP-PORT-FAIL",
+      "category": "assertions",
+      "severity": "high",
+      "description": "assert_stp_port_state fail",
+      "question": "assertions",
+      "params": {
+        "kind": "stp_port_state",
+        "vlan": 10,
+        "node": "q-sw1",
+        "interface": "Ethernet1",
+        "expected_role": "blocked"
+      },
+      "expect": {
+        "passed": false
+      }
+    },
+    {
+      "id": "Q-AUDIT-PASS",
+      "category": "audit",
+      "severity": "critical",
+      "description": "Audit suite verifying all passing assertion types",
+      "question": "audit_suite",
+      "params": {
+        "checks": [
+          "bgp_sessions_compatible",
+          "ospf_sessions_compatible"
+        ],
+        "assertions": [
+          {
+            "type": "network_can_reach",
+            "name": "r1_to_r2",
+            "src": {
+              "device": "q-r1",
+              "vrf": "default"
+            },
+            "dst": "10.0.0.2/32",
+            "require_all_headers": true
+          },
+          {
+            "type": "require_vrf_isolation",
+            "name": "vrf_iso",
+            "node_a": "q-r1",
+            "vrf_a": "TENANT_A",
+            "node_b": "q-r1",
+            "vrf_b": "TENANT_B"
+          },
+          {
+            "type": "bgp_adjacency",
+            "name": "bgp_r1_r2",
+            "device_a": "q-r1",
+            "device_b": "q-r2",
+            "expected_as_pair": [
+              65001,
+              65002
+            ]
+          },
+          {
+            "type": "ospf_adjacency",
+            "name": "ospf_r1_r2",
+            "device_a": "q-r1",
+            "device_b": "q-r2",
+            "expected_area": 0
+          },
+          {
+            "type": "isis_adjacency",
+            "name": "isis_r1_r2",
+            "device_a": "q-r1",
+            "device_b": "q-r2",
+            "expected_level": "level_2"
+          },
+          {
+            "type": "l3_adjacency",
+            "name": "l3_r1_r2",
+            "device_a": "q-r1",
+            "device_b": "q-r2"
+          },
+          {
+            "type": "no_protocol_adjacency",
+            "name": "no_bgp_r2_r3",
+            "protocol": "bgp",
+            "device_a": "q-r2",
+            "device_b": "q-r3"
+          }
+        ]
+      },
+      "expect": {
+        "passed": true
+      }
+    },
+    {
+      "id": "Q-AUDIT-FAIL",
+      "category": "audit",
+      "severity": "critical",
+      "description": "Audit suite verifying all failing assertion types and witness generation",
+      "question": "audit_suite",
+      "params": {
+        "checks": [
+          "no_loops",
+          "no_undefined_references",
+          "no_shadowed_filters",
+          "no_unused_structures"
+        ],
+        "assertions": [
+          {
+            "type": "network_cannot_reach",
+            "name": "forbid_r1_r2",
+            "src": {
+              "device": "q-r1"
+            },
+            "dst": "10.0.0.2/32"
+          },
+          {
+            "type": "network_can_reach",
+            "name": "reach_blackhole",
+            "src": {
+              "device": "q-r1"
+            },
+            "dst": "192.168.100.1/32"
+          },
+          {
+            "type": "bgp_adjacency",
+            "name": "missing_bgp_r2_r3",
+            "device_a": "q-r2",
+            "device_b": "q-r3"
+          },
+          {
+            "type": "ospf_adjacency",
+            "name": "wrong_area_ospf",
+            "device_a": "q-r1",
+            "device_b": "q-r2",
+            "expected_area": 10
+          },
+          {
+            "type": "isis_adjacency",
+            "name": "wrong_level_isis",
+            "device_a": "q-r1",
+            "device_b": "q-r2",
+            "expected_level": "level_1"
+          },
+          {
+            "type": "l3_adjacency",
+            "name": "missing_l3_sw1",
+            "device_a": "q-r1",
+            "device_b": "q-sw1"
+          },
+          {
+            "type": "no_protocol_adjacency",
+            "name": "forbid_existing_bgp",
+            "protocol": "bgp",
+            "device_a": "q-r1",
+            "device_b": "q-r2"
+          },
+          {
+            "type": "multipath_consistency",
+            "name": "mp_inconsistent",
+            "src": {
+              "device": "q-r1"
+            },
+            "dst": "10.50.0.1/32"
+          }
+        ]
+      },
+      "expect": {
+        "passed": false
+      }
+    }
+  ],
+  "perturbations": [
+    {
+      "id": "pert-merge-and-diff",
+      "merge_neutrals": {
+        "q-r3": {
+          "security": {
+            "ipv4_acls": {
+              "EDGE_IN": {
+                "name": "EDGE_IN",
+                "lines": [
+                  {
+                    "sequence": 10,
+                    "action": "permit",
+                    "protocol": "any"
+                  }
+                ]
+              }
+            }
+          },
+          "routing": {
+            "static_routes": [
+              {
+                "prefix": "10.77.0.0/24",
+                "next_hop": {
+                  "type": "discard"
+                }
+              }
+            ]
+          }
+        }
+      },
+      "checks": [
+        {
+          "id": "Q-PERT-REACH",
+          "category": "forwarding",
+          "severity": "high",
+          "description": "Reachability after merging permissive ACL on q-r3",
+          "question": "reachability",
+          "params": {
+            "start_node": "q-r1",
+            "dst_ips": [
+              "10.50.0.1/32"
+            ]
+          },
+          "expect": {
+            "min_rows": 1
+          }
+        }
+      ]
+    }
+  ]
+}

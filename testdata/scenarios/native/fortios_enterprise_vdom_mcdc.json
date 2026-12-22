@@ -1,0 +1,250 @@
+{
+  "schema_version": 1,
+  "name": "fortios_enterprise_vdom_mcdc",
+  "description": "Enterprise FortiOS multi-VDOM firewall topology (fgt-hq and fgt-branch) exercising system interfaces (IPv4 + nested IPv6, VLANs, tunnel, zones), firewall address/addrgrp/address6/service custom/service group, VIP + IPPool NAT, firewall policies with negate flags, FQDN, ISDB, and L7 webfilter profiles, static/OSPF/BGP/prefix-list/route-map routing, and IPsec phase1/phase2 VPN with MC/DC perturbations.",
+  "provenance": {
+    "source": "native",
+    "license": "Apache-2.0"
+  },
+  "require_identical_neutral_emit": false,
+  "devices": [
+    {
+      "name": "fgt-hq",
+      "platform": "FORTINET_FORTIOS",
+      "config": "config system global\n    set hostname \"fgt-hq\"\nend\nconfig system interface\n    edit \"port1\"\n        set ip 10.0.12.1 255.255.255.252\n        set status up\n        config ipv6\n            set ip6-address 2001:db8:12::1/64\n        end\n    next\n    edit \"port2\"\n        set ip 10.10.1.1 255.255.255.0\n        set status up\n        config ipv6\n            set ip6-address 2001:db8:10:1::1/64\n        end\n    next\n    edit \"port3\"\n        set ip 198.51.100.1 255.255.255.0\n        set status up\n    next\n    edit \"vlan100\"\n        set vdom \"corp\"\n        set interface \"port2\"\n        set vlanid 100\n        set ip 10.100.1.1 255.255.255.0\n    next\n    edit \"tun-branch\"\n        set type tunnel\n        set ip 10.200.0.1 255.255.255.252\n    next\nend\nconfig system zone\n    edit \"LAN\"\n        set interface \"port2\"\n    next\n    edit \"WAN\"\n        set interface \"port3\"\n    next\n    edit \"BRANCH_LINK\"\n        set interface \"port1\"\n    next\nend\nconfig firewall address\n    edit \"lan-net\"\n        set subnet 10.10.1.0 255.255.255.0\n    next\n    edit \"blocked-host\"\n        set subnet 10.10.1.99 255.255.255.255\n    next\n    edit \"branch-net\"\n        set subnet 10.20.1.0 255.255.255.0\n    next\n    edit \"api-host\"\n        set type fqdn\n        set fqdn \"api.example.com\"\n    next\nend\nconfig firewall address6\n    edit \"lan-v6\"\n        set ip6 2001:db8:10:1::/64\n    next\nend\nconfig firewall addrgrp\n    edit \"lan-group\"\n        set member \"lan-net\"\n    next\nend\nconfig firewall service custom\n    edit \"APP-HTTPS\"\n        set protocol TCP/UDP/SCTP\n        set tcp-portrange 443\n    next\nend\nconfig firewall service group\n    edit \"WEB_SVCS\"\n        set member \"HTTPS\"\n    next\nend\nconfig firewall vip\n    edit \"vip-web-app\"\n        set extip 198.51.100.20\n        set mappedip \"10.10.1.20\"\n        set extintf \"port3\"\n        set portforward enable\n        set protocol tcp\n        set extport 443\n        set mappedport 8443\n    next\nend\nconfig firewall ippool\n    edit \"snat-pool\"\n        set startip 198.51.100.10\n        set endip 198.51.100.10\n    next\nend\nconfig webfilter urlfilter\n    edit 1\n        config entries\n            edit 1\n                set url \"*.blocked.example.com\"\n                set type wildcard\n                set action block\n            next\n            edit 2\n                set url \"api.example.com/v1\"\n                set type simple\n                set action allow\n            next\n        end\n    next\nend\nconfig webfilter profile\n    edit \"corp-web\"\n        config web\n            set urlfilter-table 1\n        end\n    next\nend\nconfig firewall policy\n    edit 1\n        set name \"allow-api-fqdn\"\n        set srcintf \"LAN\"\n        set dstintf \"WAN\"\n        set srcaddr \"lan-group\"\n        set dstaddr \"api-host\"\n        set service \"WEB_SVCS\"\n        set webfilter-profile \"corp-web\"\n        set nat enable\n        set ippool enable\n        set poolname \"snat-pool\"\n        set action accept\n    next\n    edit 2\n        set name \"allow-m365-isdb\"\n        set srcintf \"LAN\"\n        set dstintf \"WAN\"\n        set srcaddr \"lan-group\"\n        set dstaddr \"all\"\n        set internet-service enable\n        set internet-service-name \"Microsoft-Office365\"\n        set action accept\n    next\n    edit 3\n        set name \"allow-branch-except-blocked\"\n        set srcintf \"LAN\"\n        set dstintf \"BRANCH_LINK\"\n        set srcaddr \"blocked-host\"\n        set srcaddr-negate enable\n        set dstaddr \"branch-net\"\n        set service \"HTTPS\"\n        set action accept\n    next\nend\nconfig router prefix-list\n    edit \"BRANCH_PFX\"\n        config rule\n            edit 1\n                set prefix 10.20.0.0 255.255.0.0\n                set le 24\n            next\n        end\n    next\nend\nconfig router route-map\n    edit \"RM_BRANCH_IN\"\n        config rule\n            edit 1\n                set match-ip-address \"BRANCH_PFX\"\n                set set-local-preference 200\n            next\n        end\n    next\nend\nconfig router static\n    edit 1\n        set dst 0.0.0.0 0.0.0.0\n        set gateway 198.51.100.254\n        set device \"port3\"\n    next\nend\nconfig router static6\n    edit 1\n        set dst 2001:db8:20::/48\n        set gateway 2001:db8:12::2\n        set device \"port1\"\n    next\nend\nconfig router ospf\n    set router-id 10.255.0.1\n    config area\n        edit 0.0.0.0\n        next\n    end\n    config network\n        edit 1\n            set prefix 10.0.12.0 255.255.255.252\n            set area 0.0.0.0\n        next\n    end\n    config redistribute \"connected\"\n        set status enable\n    end\nend\nconfig router bgp\n    set as 65001\n    set router-id 10.255.0.1\n    config neighbor\n        edit \"10.0.12.2\"\n            set remote-as 65002\n            set route-map-in \"RM_BRANCH_IN\"\n        next\n    end\n    config network\n        edit 1\n            set prefix 10.10.1.0 255.255.255.0\n        next\n    end\nend\nconfig vpn ipsec phase1-interface\n    edit \"tun-branch\"\n        set interface \"port1\"\n        set remote-gw 10.0.12.2\n        set psksecret \"corp-secret-key\"\n    next\nend\nconfig vpn ipsec phase2-interface\n    edit \"tun-branch-p2\"\n        set phase1name \"tun-branch\"\n        set src-subnet 10.10.1.0 255.255.255.0\n        set dst-subnet 10.20.1.0 255.255.255.0\n    next\nend\nconfig vdom\n    edit \"corp\"\n        config firewall address\n            edit \"corp-internal\"\n                set subnet 10.100.1.0 255.255.255.0\n            next\n        end\n        config router static\n            edit 1\n                set dst 10.100.2.0 255.255.255.0\n                set gateway 10.100.1.254\n                set device \"vlan100\"\n            next\n        end\n    next\nend\n"
+    },
+    {
+      "name": "fgt-branch",
+      "platform": "FORTINET_FORTIOS",
+      "config": "config system global\n    set hostname \"fgt-branch\"\nend\nconfig system interface\n    edit \"port1\"\n        set ip 10.0.12.2 255.255.255.252\n        set status up\n        config ipv6\n            set ip6-address 2001:db8:12::2/64\n        end\n    next\n    edit \"port2\"\n        set ip 10.20.1.1 255.255.255.0\n        set status up\n        config ipv6\n            set ip6-address 2001:db8:20::1/64\n        end\n    next\n    edit \"tun-hq\"\n        set type tunnel\n        set ip 10.200.0.2 255.255.255.252\n    next\nend\nconfig router ospf\n    set router-id 10.255.0.2\n    config area\n        edit 0.0.0.0\n        next\n    end\n    config network\n        edit 1\n            set prefix 10.0.12.0 255.255.255.252\n            set area 0.0.0.0\n        next\n    end\n    config redistribute \"connected\"\n        set status enable\n    end\nend\nconfig router bgp\n    set as 65002\n    set router-id 10.255.0.2\n    config neighbor\n        edit \"10.0.12.1\"\n            set remote-as 65001\n        next\n    end\n    config network\n        edit 1\n            set prefix 10.20.1.0 255.255.255.0\n        next\n    end\nend\nconfig vpn ipsec phase1-interface\n    edit \"tun-hq\"\n        set interface \"port1\"\n        set remote-gw 10.0.12.1\n        set psksecret \"corp-secret-key\"\n    next\nend\nconfig vpn ipsec phase2-interface\n    edit \"tun-hq-p2\"\n        set phase1name \"tun-hq\"\n        set src-subnet 10.20.1.0 255.255.255.0\n        set dst-subnet 10.10.1.0 255.255.255.0\n    next\nend\n"
+    }
+  ],
+  "layer1_edges": [
+    {
+      "node1": "fgt-hq",
+      "iface1": "port1",
+      "node2": "fgt-branch",
+      "iface2": "port1"
+    }
+  ],
+  "fqdn_resolutions": {
+    "api.example.com": [
+      "203.0.113.10/32"
+    ]
+  },
+  "isdb_resolutions": {
+    "Microsoft-Office365": [
+      {
+        "prefix": "192.0.2.0/24",
+        "protocol": "tcp",
+        "dst_port": [443, 443]
+      }
+    ]
+  },
+  "checks": [
+    {
+      "question": "routes",
+      "params": {
+        "nodes": ["fgt-hq"],
+        "vrfs": ["default"]
+      },
+      "expect": {
+        "min_rows": 4,
+        "rows": [
+          {
+            "node": "fgt-hq",
+            "network": "0.0.0.0/0",
+            "protocol": "static"
+          },
+          {
+            "node": "fgt-hq",
+            "network": "10.20.1.0/24"
+          }
+        ]
+      }
+    },
+    {
+      "question": "zone_policies",
+      "params": {
+        "node": "fgt-hq"
+      },
+      "expect": {
+        "min_rows": 3
+      }
+    },
+    {
+      "question": "nat_rules",
+      "params": {
+        "nodes": ["fgt-hq"]
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "question": "ipsec_edges",
+      "params": {},
+      "expect": {
+        "max_rows": 4
+      }
+    },
+    {
+      "question": "filter_line_reachability",
+      "params": {
+        "nodes": ["fgt-hq"]
+      },
+      "expect": {
+        "row_count": 0
+      }
+    },
+    {
+      "question": "test_filters",
+      "params": {
+        "nodes": ["fgt-hq"],
+        "src_ip": "10.10.1.50",
+        "dst_ip": "10.20.1.10",
+        "ip_protocol": "tcp",
+        "dst_port": 443
+      },
+      "expect": {
+        "row_count": 0
+      }
+    },
+    {
+      "question": "traceroute",
+      "params": {
+        "start_node": "fgt-hq",
+        "start_interface": "port2",
+        "src_ip": "10.10.1.50",
+        "dst_ip": "203.0.113.10",
+        "ip_protocol": "tcp",
+        "dst_port": 443,
+        "l7": {
+          "http_url": "api.example.com/v1/items"
+        }
+      },
+      "expect": {
+        "disposition": "neighbor_unreachable"
+      }
+    },
+    {
+      "question": "traceroute",
+      "params": {
+        "start_node": "fgt-hq",
+        "start_interface": "port2",
+        "src_ip": "10.10.1.50",
+        "dst_ip": "203.0.113.10",
+        "ip_protocol": "tcp",
+        "dst_port": 443,
+        "l7": {
+          "http_host": "evil.blocked.example.com"
+        }
+      },
+      "expect": {
+        "disposition": "denied_out"
+      }
+    },
+    {
+      "question": "traceroute",
+      "params": {
+        "start_node": "fgt-hq",
+        "start_interface": "port2",
+        "src_ip": "10.10.1.50",
+        "dst_ip": "10.20.1.1",
+        "ip_protocol": "tcp",
+        "dst_port": 443
+      },
+      "expect": {
+        "disposition": "accepted"
+      }
+    },
+    {
+      "question": "reachability",
+      "params": {
+        "start_node": "fgt-hq",
+        "start_interface": "port2",
+        "src_ip": "10.10.1.50/32",
+        "dst_ip": "10.20.1.1/32",
+        "ip_protocol": "tcp",
+        "dst_port": 443
+      },
+      "expect": {
+        "min_rows": 1,
+        "rows": [
+          {
+            "disposition": "accepted"
+          }
+        ]
+      }
+    },
+    {
+      "question": "audit_suite",
+      "params": {
+        "checks": [
+          "no_loops",
+          "no_shadowed_filters"
+        ]
+      },
+      "expect": {
+        "passed": true,
+        "passed_count": 2,
+        "failed_count": 0
+      }
+    }
+  ],
+  "perturbations": [
+    {
+      "id": "flip_branch_policy_to_deny",
+      "condition": "fortios_branch_policy_permits_non_blocked_lan",
+      "replace_cli": {
+        "device": "fgt-hq",
+        "target": "        set name \"allow-branch-except-blocked\"\n        set srcintf \"LAN\"\n        set dstintf \"BRANCH_LINK\"\n        set srcaddr \"blocked-host\"\n        set srcaddr-negate enable\n        set dstaddr \"branch-net\"\n        set service \"HTTPS\"\n        set action accept",
+        "replacement": "        set name \"allow-branch-except-blocked\"\n        set srcintf \"LAN\"\n        set dstintf \"BRANCH_LINK\"\n        set srcaddr \"blocked-host\"\n        set srcaddr-negate enable\n        set dstaddr \"branch-net\"\n        set service \"HTTPS\"\n        set action deny"
+      },
+      "checks": [
+        {
+          "question": "traceroute",
+          "params": {
+            "start_node": "fgt-hq",
+            "start_interface": "port2",
+            "src_ip": "10.10.1.50",
+            "dst_ip": "10.20.1.1",
+            "ip_protocol": "tcp",
+            "dst_port": 443
+          },
+          "expect": {
+            "disposition": "denied_out"
+          }
+        }
+      ]
+    },
+    {
+      "id": "flip_webfilter_block_api",
+      "condition": "webfilter_urlfilter_allows_api_v1",
+      "replace_cli": {
+        "device": "fgt-hq",
+        "target": "                set url \"api.example.com/v1\"\n                set type simple\n                set action allow",
+        "replacement": "                set url \"api.example.com/v1\"\n                set type simple\n                set action block"
+      },
+      "checks": [
+        {
+          "question": "traceroute",
+          "params": {
+            "start_node": "fgt-hq",
+            "start_interface": "port2",
+            "src_ip": "10.10.1.50",
+            "dst_ip": "203.0.113.10",
+            "ip_protocol": "tcp",
+            "dst_port": 443,
+            "l7": {
+              "http_url": "api.example.com/v1/items"
+            }
+          },
+          "expect": {
+            "disposition": "denied_out"
+          }
+        }
+      ]
+    }
+  ]
+}

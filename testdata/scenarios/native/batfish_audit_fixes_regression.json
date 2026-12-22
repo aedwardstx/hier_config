@@ -1,0 +1,134 @@
+{
+  "schema_version": 1,
+  "name": "batfish_audit_fixes_regression",
+  "description": "End-to-end mixed-vendor regression scenario covering the 39 Batfish audit fixes across Cisco IOS, Cisco NX-OS, and Juniper Junos (BGP GRACEFUL_SHUTDOWN, deterministic-med, inject/advertise-map, OSPF max-metric/priority/default-metric, EIGRP K6/rib-scale/auto-summary, RIP default-metric, NX-OS STP/BGP/EIGRP, Junos lt-* peer-unit cross-VRF L3 edges, ESI, static ARP, and negated policy expressions).",
+  "provenance": {
+    "source": "native",
+    "license": "Apache-2.0"
+  },
+  "require_identical_neutral_emit": false,
+  "devices": [
+    {
+      "name": "ios-r1",
+      "platform": "CISCO_IOS",
+      "config": "hostname ios-r1\ninterface Loopback0\n  ip address 10.1.1.1 255.255.255.255\ninterface GigabitEthernet0/0\n  ip address 10.0.12.1 255.255.255.252\n  ip local-proxy-arp\n  ip ospf 1 area 0\n  ip ospf priority 10\n  ip ospf network non-broadcast\ninterface GigabitEthernet0/1\n  ip address 10.0.13.1 255.255.255.252\nip route 192.168.99.0 255.255.255.0 10.0.12.2\nroute-map INJ permit 10\n  set local-preference 150\nroute-map EX permit 10\n  set local-preference 100\nroute-map ADV permit 10\n  set local-preference 120\nrouter ospf 1\n  router-id 10.1.1.1\n  default-metric 20\n  max-metric router-lsa include-stub summary-lsa 65535\n  redistribute connected\nrouter eigrp 100\n  metric weights 0 1 0 1 0 0 0\n  metric rib-scale 128\n  auto-summary\n  network 10.0.12.0 0.0.0.3\n  redistribute bgp 65001\nrouter rip\n  version 2\n  default-metric 3\n  network 10.0.0.0\n  redistribute static\nrouter bgp 65001\n  bgp router-id 10.1.1.1\n  bgp deterministic-med\n  bgp always-compare-med\n  auto-summary\n  bgp inject-map INJ exist-map EX copy-attributes\n  network 10.1.1.1 mask 255.255.255.255\n  neighbor 10.0.12.2 remote-as 65002\n  neighbor 10.0.12.2 advertise-map ADV exist-map EX\n  neighbor 10.0.13.2 remote-as 65003\n"
+    },
+    {
+      "name": "nxos-r2",
+      "platform": "CISCO_NXOS",
+      "config": "hostname nxos-r2\ninterface loopback0\n  ip address 10.2.2.2/32\ninterface Ethernet1/1\n  no switchport\n  ip address 10.0.12.2/30\n  ip router ospf 1 area 0.0.0.0\n  ip ospf priority 5\ninterface Ethernet1/2\n  switchport\n  switchport mode trunk\n  spanning-tree port type network\n  spanning-tree bpdufilter enable\n  spanning-tree guard loop\nroute-map OSPF_TO_BGP permit 10\n  set local-preference 110\nrouter ospf 1\n  router-id 10.2.2.2\nrouter eigrp 100\n  metric weights 0 1 0 1 0 0 0\n  metric rib-scale 128\n  auto-summary\n  redistribute bgp 65002\nrouter bgp 65002\n  router-id 10.2.2.2\n  bestpath med deterministic\n  bestpath med always-compare-med\n  address-family ipv4 unicast\n    network 10.2.2.2/32\n    redistribute ospf 1 route-map OSPF_TO_BGP\n  neighbor 10.0.12.1\n    remote-as 65001\n    address-family ipv4 unicast\n"
+    },
+    {
+      "name": "junos-r3",
+      "platform": "JUNIPER_JUNOS",
+      "config": "set system host-name junos-r3\nset interfaces ge-0/0/0 unit 0 family inet address 10.0.13.2/30\nset interfaces ge-0/0/1 unit 0 family ethernet-switching interface-mode access vlan members vlan10\nset interfaces ae0 esi 00:11:22:33:44:55:66:77:88:99\nset interfaces ae0 esi all-active\nset interfaces irb unit 10 family inet address 10.10.10.1/24 arp 10.10.10.2 mac 00:aa:bb:cc:dd:ee l2-interface ge-0/0/1.0\nset interfaces lt-0/0/0 unit 0 encapsulation ethernet\nset interfaces lt-0/0/0 unit 0 peer-unit 1\nset interfaces lt-0/0/0 unit 0 family inet address 10.0.34.1/30\nset interfaces lt-0/0/0 unit 1 encapsulation ethernet\nset interfaces lt-0/0/0 unit 1 peer-unit 0\nset interfaces lt-0/0/0 unit 1 family inet address 10.0.34.2/30\nset interfaces lo0 unit 0 family inet address 10.3.3.3/32\nset routing-instances vrf-a instance-type vrf\nset routing-instances vrf-a interface lt-0/0/0.0\nset routing-options autonomous-system 65003\nset routing-options router-id 10.3.3.3\nset routing-options resolution rib inet.0 import RES_POL\nset policy-options policy-statement RES_POL term t1 then accept\nset policy-options policy-statement P_DENY term t1 then reject\nset policy-options policy-statement P_NEG term t1 from policy ( ! P_DENY )\nset policy-options policy-statement P_NEG term t1 then accept\nset protocols bgp group ext type external\nset protocols bgp group ext advertise-peer-as\nset protocols bgp group ext export P_NEG\nset protocols bgp group ext neighbor 10.0.13.1 peer-as 65001\nset vlans vlan10 vlan-id 10\nset vlans vlan10 l3-interface irb.10\n"
+    }
+  ],
+  "layer1_edges": [
+    {
+      "node1": "ios-r1",
+      "iface1": "GigabitEthernet0/0",
+      "node2": "nxos-r2",
+      "iface2": "Ethernet1/1"
+    },
+    {
+      "node1": "ios-r1",
+      "iface1": "GigabitEthernet0/1",
+      "node2": "junos-r3",
+      "iface2": "ge-0/0/0.0"
+    }
+  ],
+  "external_bgp_announcements": [
+    {
+      "dst_node": "ios-r1",
+      "dst_vrf": "default",
+      "network": "203.0.113.0/24",
+      "next_hop_ip": "10.0.12.2",
+      "src_ip": "10.0.12.2",
+      "as_path": [
+        65002,
+        65999
+      ],
+      "communities": [
+        "65535:0"
+      ],
+      "local_preference": 100,
+      "is_ebgp": true
+    }
+  ],
+  "checks": [
+    {
+      "question": "bgp_rib",
+      "params": {
+        "nodes": [
+          "ios-r1"
+        ]
+      },
+      "expect": {
+        "min_rows": 1,
+        "rows": [
+          {
+            "node": "ios-r1",
+            "network": "203.0.113.0/24",
+            "local_preference": 0
+          }
+        ]
+      }
+    },
+    {
+      "question": "layer3_edges",
+      "params": {},
+      "expect": {
+        "min_rows": 4,
+        "rows": [
+          {
+            "node1": "junos-r3",
+            "interface1": "lt-0/0/0.0",
+            "node2": "junos-r3",
+            "interface2": "lt-0/0/0.1"
+          }
+        ]
+      }
+    },
+    {
+      "question": "routes",
+      "params": {
+        "nodes": [
+          "ios-r1"
+        ]
+      },
+      "expect": {
+        "min_rows": 3
+      }
+    },
+    {
+      "question": "reachability",
+      "params": {
+        "start_node": "ios-r1",
+        "start_vrf": "default",
+        "dst_ip": "10.2.2.2/32"
+      },
+      "expect": {
+        "min_rows": 1,
+        "dispositions": [
+          "accepted"
+        ],
+        "forbidden_dispositions": [
+          "denied_in",
+          "denied_out",
+          "no_route",
+          "null_routed",
+          "loop",
+          "neighbor_unreachable"
+        ]
+      }
+    },
+    {
+      "question": "detect_loops",
+      "params": {},
+      "expect": {
+        "row_count": 0
+      }
+    }
+  ]
+}

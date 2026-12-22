@@ -1,0 +1,198 @@
+{
+  "schema_version": 1,
+  "name": "clos_shared_fib_and_ipv6_routing",
+  "description": "Six-router dual-stack spine-leaf Clos topology (2 spines + 4 identical leaves) exercising SharedFibCache relative FIB equivalence-class sharing, IPv4+IPv6 trie compilation, BGPv6, and OSPFv3 convergence.",
+  "provenance": {
+    "source": "native",
+    "license": "Apache-2.0"
+  },
+  "require_identical_neutral_emit": false,
+  "devices": [
+    {
+      "name": "spine1",
+      "platform": "ARISTA_EOS",
+      "config": "hostname spine1\ninterface Loopback0\n  ip address 10.250.0.1/32\n  ipv6 address 2001:db8:250::1/128\ninterface Ethernet1\n  no switchport\n  ip address 10.250.1.0/31\n  ipv6 address 2001:db8:250:1::0/127\n  ipv6 ospf 1 area 0.0.0.0\ninterface Ethernet2\n  no switchport\n  ip address 10.250.2.0/31\n  ipv6 address 2001:db8:250:2::0/127\n  ipv6 ospf 1 area 0.0.0.0\ninterface Ethernet3\n  no switchport\n  ip address 10.250.3.0/31\n  ipv6 address 2001:db8:250:3::0/127\n  ipv6 ospf 1 area 0.0.0.0\ninterface Ethernet4\n  no switchport\n  ip address 10.250.4.0/31\n  ipv6 address 2001:db8:250:4::0/127\n  ipv6 ospf 1 area 0.0.0.0\nipv6 router ospf 1\n  router-id 10.250.0.1\nrouter bgp 65000\n  router-id 10.250.0.1\n  neighbor 10.250.1.1 remote-as 65001\n  neighbor 10.250.2.1 remote-as 65002\n  neighbor 10.250.3.1 remote-as 65003\n  neighbor 10.250.4.1 remote-as 65004\n  neighbor 2001:db8:250:1::1 remote-as 65001\n  neighbor 2001:db8:250:2::1 remote-as 65002\n  neighbor 2001:db8:250:3::1 remote-as 65003\n  neighbor 2001:db8:250:4::1 remote-as 65004\n  address-family ipv4\n    network 10.250.0.1/32\n  address-family ipv6\n    neighbor 2001:db8:250:1::1 activate\n    neighbor 2001:db8:250:2::1 activate\n    neighbor 2001:db8:250:3::1 activate\n    neighbor 2001:db8:250:4::1 activate\n    network 2001:db8:250::1/128\n",
+      "generated_static_routes": [
+        {
+          "count": 96,
+          "base_ip": "10.160.0.0",
+          "prefix_len": 24,
+          "next_hop": "10.250.1.1"
+        },
+        {
+          "count": 64,
+          "base_ip": "2001:db8:160::",
+          "prefix_len": 64,
+          "next_hop": "2001:db8:250:1::1"
+        }
+      ]
+    },
+    {
+      "name": "leaf1",
+      "platform": "ARISTA_EOS",
+      "config": "hostname leaf1\ninterface Loopback0\n  ip address 10.250.10.1/32\n  ipv6 address 2001:db8:250:10::1/128\ninterface Ethernet1\n  no switchport\n  ip address 10.250.1.1/31\n  ipv6 address 2001:db8:250:1::1/127\n  ipv6 ospf 1 area 0.0.0.0\nipv6 router ospf 1\n  router-id 10.250.10.1\nrouter bgp 65001\n  router-id 10.250.10.1\n  neighbor 10.250.1.0 remote-as 65000\n  neighbor 2001:db8:250:1::0 remote-as 65000\n  address-family ipv4\n    network 10.250.10.1/32\n  address-family ipv6\n    neighbor 2001:db8:250:1::0 activate\n    network 2001:db8:250:10::1/128\n",
+      "generated_static_routes": [
+        {
+          "count": 96,
+          "base_ip": "10.170.0.0",
+          "prefix_len": 24,
+          "next_hop": "10.250.1.0"
+        },
+        {
+          "count": 64,
+          "base_ip": "2001:db8:170::",
+          "prefix_len": 64,
+          "next_hop": "2001:db8:250:1::0"
+        }
+      ]
+    },
+    {
+      "name": "leaf2",
+      "platform": "ARISTA_EOS",
+      "config": "hostname leaf2\ninterface Loopback0\n  ip address 10.250.10.2/32\n  ipv6 address 2001:db8:250:10::2/128\ninterface Ethernet1\n  no switchport\n  ip address 10.250.2.1/31\n  ipv6 address 2001:db8:250:2::1/127\n  ipv6 ospf 1 area 0.0.0.0\nipv6 router ospf 1\n  router-id 10.250.10.2\nrouter bgp 65002\n  router-id 10.250.10.2\n  neighbor 10.250.2.0 remote-as 65000\n  neighbor 2001:db8:250:2::0 remote-as 65000\n  address-family ipv4\n    network 10.250.10.2/32\n  address-family ipv6\n    neighbor 2001:db8:250:2::0 activate\n    network 2001:db8:250:10::2/128\n",
+      "generated_static_routes": [
+        {
+          "count": 96,
+          "base_ip": "10.170.0.0",
+          "prefix_len": 24,
+          "next_hop": "10.250.2.0"
+        },
+        {
+          "count": 64,
+          "base_ip": "2001:db8:170::",
+          "prefix_len": 64,
+          "next_hop": "2001:db8:250:2::0"
+        }
+      ]
+    },
+    {
+      "name": "leaf3",
+      "platform": "ARISTA_EOS",
+      "config": "hostname leaf3\ninterface Loopback0\n  ip address 10.250.10.3/32\n  ipv6 address 2001:db8:250:10::3/128\ninterface Ethernet1\n  no switchport\n  ip address 10.250.3.1/31\n  ipv6 address 2001:db8:250:3::1/127\n  ipv6 ospf 1 area 0.0.0.0\nipv6 router ospf 1\n  router-id 10.250.10.3\nrouter bgp 65003\n  router-id 10.250.10.3\n  neighbor 10.250.3.0 remote-as 65000\n  neighbor 2001:db8:250:3::0 remote-as 65000\n  address-family ipv4\n    network 10.250.10.3/32\n  address-family ipv6\n    neighbor 2001:db8:250:3::0 activate\n    network 2001:db8:250:10::3/128\n",
+      "generated_static_routes": [
+        {
+          "count": 96,
+          "base_ip": "10.170.0.0",
+          "prefix_len": 24,
+          "next_hop": "10.250.3.0"
+        },
+        {
+          "count": 64,
+          "base_ip": "2001:db8:170::",
+          "prefix_len": 64,
+          "next_hop": "2001:db8:250:3::0"
+        }
+      ]
+    },
+    {
+      "name": "leaf4",
+      "platform": "ARISTA_EOS",
+      "config": "hostname leaf4\ninterface Loopback0\n  ip address 10.250.10.4/32\n  ipv6 address 2001:db8:250:10::4/128\ninterface Ethernet1\n  no switchport\n  ip address 10.250.4.1/31\n  ipv6 address 2001:db8:250:4::1/127\n  ipv6 ospf 1 area 0.0.0.0\nipv6 router ospf 1\n  router-id 10.250.10.4\nrouter bgp 65004\n  router-id 10.250.10.4\n  neighbor 10.250.4.0 remote-as 65000\n  neighbor 2001:db8:250:4::0 remote-as 65000\n  address-family ipv4\n    network 10.250.10.4/32\n  address-family ipv6\n    neighbor 2001:db8:250:4::0 activate\n    network 2001:db8:250:10::4/128\n",
+      "generated_static_routes": [
+        {
+          "count": 96,
+          "base_ip": "10.170.0.0",
+          "prefix_len": 24,
+          "next_hop": "10.250.4.0"
+        },
+        {
+          "count": 64,
+          "base_ip": "2001:db8:170::",
+          "prefix_len": 64,
+          "next_hop": "2001:db8:250:4::0"
+        }
+      ]
+    }
+  ],
+  "layer1_edges": [
+    {
+      "node1": "spine1",
+      "iface1": "Ethernet1",
+      "node2": "leaf1",
+      "iface2": "Ethernet1"
+    },
+    {
+      "node1": "spine1",
+      "iface1": "Ethernet2",
+      "node2": "leaf2",
+      "iface2": "Ethernet1"
+    },
+    {
+      "node1": "spine1",
+      "iface1": "Ethernet3",
+      "node2": "leaf3",
+      "iface2": "Ethernet1"
+    },
+    {
+      "node1": "spine1",
+      "iface1": "Ethernet4",
+      "node2": "leaf4",
+      "iface2": "Ethernet1"
+    }
+  ],
+  "checks": [
+    {
+      "question": "routes",
+      "params": {
+        "nodes": [
+          "leaf1"
+        ]
+      },
+      "expect": {
+        "min_rows": 160
+      }
+    },
+    {
+      "question": "reachability",
+      "params": {
+        "start_node": "leaf1",
+        "start_vrf": "default",
+        "dst_ip": "10.250.10.2/32"
+      },
+      "expect": {
+        "min_rows": 1,
+        "dispositions": [
+          "accepted"
+        ],
+        "forbidden_dispositions": [
+          "denied_in",
+          "denied_out",
+          "no_route",
+          "null_routed",
+          "loop",
+          "neighbor_unreachable"
+        ]
+      }
+    },
+    {
+      "question": "reachability",
+      "params": {
+        "family": "ipv6",
+        "start_node": "leaf1",
+        "start_vrf": "default",
+        "dst_ipv6": "2001:db8:250:10::2/128"
+      },
+      "expect": {
+        "min_rows": 1,
+        "dispositions": [
+          "accepted"
+        ],
+        "forbidden_dispositions": [
+          "denied_in",
+          "denied_out",
+          "no_route",
+          "null_routed",
+          "loop",
+          "neighbor_unreachable"
+        ]
+      }
+    },
+    {
+      "question": "detect_loops",
+      "params": {},
+      "expect": {
+        "row_count": 0
+      }
+    }
+  ]
+}

@@ -1,0 +1,105 @@
+{
+  "checks": [
+    {
+      "expect": {
+        "row_count": 2
+      },
+      "params": {},
+      "question": "layer3_edges"
+    },
+    {
+      "expect": {
+        "min_rows": 1,
+        "mode": "subset",
+        "rows": [
+          {
+            "network": "10.2.2.2/32",
+            "node": "r1",
+            "protocol": "ebgp"
+          }
+        ]
+      },
+      "params": {
+        "nodes": [
+          "r1"
+        ],
+        "vrfs": [
+          "default"
+        ]
+      },
+      "question": "routes"
+    },
+    {
+      "expect": {
+        "row_count": 0
+      },
+      "params": {},
+      "question": "detect_loops"
+    },
+    {
+      "expect": {
+        "row_count": 1
+      },
+      "params": {
+        "nodes": [
+          "r2"
+        ]
+      },
+      "question": "filter_line_reachability"
+    },
+    {
+      "expect": {
+        "disposition": "accepted"
+      },
+      "params": {
+        "dst_ip": "10.2.2.2",
+        "dst_port": 443,
+        "ip_protocol": "tcp",
+        "src_ip": "10.1.1.1",
+        "start_node": "r1",
+        "start_vrf": "default"
+      },
+      "question": "traceroute"
+    },
+    {
+      "expect": {
+        "disposition": "denied_in"
+      },
+      "params": {
+        "dst_ip": "10.2.2.2",
+        "dst_port": 23,
+        "ip_protocol": "tcp",
+        "src_ip": "10.1.1.1",
+        "start_node": "r1",
+        "start_vrf": "default"
+      },
+      "question": "traceroute"
+    },
+    {
+      "expect": {
+        "verdict": "proven"
+      },
+      "params": {},
+      "question": "unknowns_ledger"
+    }
+  ],
+  "description": "Two-router Cisco IOS eBGP topology with ingress ACL shadowing and reachability verification.",
+  "devices": [
+    {
+      "config": "hostname r1\ninterface Loopback0\n ip address 10.1.1.1 255.255.255.255\ninterface GigabitEthernet0/0\n ip address 10.0.12.1 255.255.255.252\nrouter bgp 65001\n bgp router-id 10.1.1.1\n network 10.1.1.1 mask 255.255.255.255\n neighbor 10.0.12.2 remote-as 65002\n",
+      "name": "r1",
+      "platform": "CISCO_IOS"
+    },
+    {
+      "config": "hostname r2\ninterface Loopback0\n ip address 10.2.2.2 255.255.255.255\ninterface GigabitEthernet0/0\n ip address 10.0.12.2 255.255.255.252\n ip access-group EDGE_IN in\nrouter bgp 65002\n bgp router-id 10.2.2.2\n network 10.2.2.2 mask 255.255.255.255\n neighbor 10.0.12.1 remote-as 65001\nip access-list extended EDGE_IN\n permit tcp any any eq 179\n permit tcp any eq 179 any\n permit tcp any any eq 443\n permit tcp host 10.1.1.1 any eq 443\n deny ip any any\n",
+      "name": "r2",
+      "platform": "CISCO_IOS"
+    }
+  ],
+  "name": "ebgp_acl_reachability",
+  "provenance": {
+    "license": "Apache-2.0",
+    "source": "native"
+  },
+  "schema_version": 1
+}

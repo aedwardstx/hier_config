@@ -1,0 +1,63 @@
+[package]
+name = "hier_config_server"
+description = "Pure-Rust Axum REST/OpenAPI 3.1, SSE, SARIF v2.1.0, and MCP server for hier_config"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+default = ["openapi"]
+openapi = ["dep:utoipa"]
+compression = ["tower-http/compression-gzip"]
+
+[dependencies]
+hier_config_auditors.workspace = true
+hier_config_compliance.workspace = true
+hier_config_control_plane.workspace = true
+hier_config_forwarding.workspace = true
+hier_config_minesweeper.workspace = true
+hier_config_questions_core.workspace = true
+hier_config_route_arena.workspace = true
+hier_config_symbolic.workspace = true
+axum = "0.8"
+clap = { version = "4", default-features = false, features = ["std", "derive", "env", "help", "usage"] }
+futures-util = { version = "0.3", default-features = false, features = ["alloc"] }
+hier_config_cloud.workspace = true
+hier_config_codecs.workspace = true
+hier_config_core.workspace = true
+hier_config_credentials.workspace = true
+hier_config_dataplane.workspace = true
+hier_config_ir.workspace = true
+hier_config_questions.workspace = true
+hier_config_topology.workspace = true
+hier_config_viz.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2 = "0.10"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "io-std", "signal", "net"] }
+tokio-stream = { version = "0.1", features = ["sync"] }
+tower = { version = "0.5", features = ["util"] }
+tower-http = { version = "0.6", features = ["cors", "limit", "trace"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "json", "env-filter"] }
+utoipa = { version = "5", features = ["axum_extras"], optional = true }
+
+[dev-dependencies]
+http-body-util = "0.1"
+tempfile = "3"
+
+[lib]
+doctest = false
+
+[[bin]]
+name = "hier-config-server"
+path = "src/main.rs"
+
+[[example]]
+name = "export_openapi"
+required-features = ["openapi"]

@@ -1,0 +1,224 @@
+//! Tests for IPv4/IPv6/NAT64/NAT66 + L4 port-forwarding `NatRule` modeling,
+//! `apply_concrete_nat`, and topology-wide `NatRulesQuestion`.
+
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+
+use hier_config_codecs::lower_tree_model_only_ref;
+use hier_config_core::{Platform, Tree};
+use hier_config_dataplane::apply_concrete_nat;
+use hier_config_ir::{
+    DEFAULT_VRF, LoadBalancerPool, NatDirection, NatKind, NatRule, NeutralConfig,
+    NeutralDeviceConfig, PoolMember, ResidualConfig, VirtualServer,
+};
+use hier_config_questions::NatRulesQuestion;
+use hier_config_topology::NetworkSnapshot;
+
+use crate::common::{find_row, nat_rule, row_str, row_u64, tcp_flow, tcp_flow_str};
+
+#[test]
+fn concrete_nat_supports_port_forwarding_nat66_and_nat64() {
+    let mut cfg = NeutralConfig::new();
+    cfg.security_mut().nat_rules.extend([
+        NatRule {
+            ip_protocol: Some(6),
+            match_port: Some(443),
+            translated_port: Some(8443),
+            interface: Some("wan1".into()),
+            overload: true,
+            ..nat_rule(
+                "dnat-https-portfwd",
+                NatDirection::Destination,
+                NatKind::Static,
+                Some("203.0.113.44/32"),
+                Some("10.20.0.10/32"),
+            )
+        },
+        nat_rule(
+            "dnat-nat66",
+            NatDirection::Destination,
+            NatKind::Static,
+            Some("2001:db8:e000::/64"),
+            Some("fd00:10::/64"),
+        ),
+        nat_rule(
+            "dnat-nat64",
+            NatDirection::Destination,
+            NatKind::Static,
+            Some("64:ff9b::/96"),
+            Some("0.0.0.0/0"),
+        ),
+    ]);
+
+    // 1. L4 port-forwarding matches TCP/443 and rewrites IP + dst_port to 8443.
+    let tcp_443 = tcp_flow(
+        Ipv4Addr::new(198, 51, 100, 5),
+        Ipv4Addr::new(203, 0, 113, 44),
+        55000,
+        443,
+    );
+    let res = apply_concrete_nat(
+        &cfg,
+        DEFAULT_VRF,
+        Some("wan1"),
+        NatDirection::Destination,
+        tcp_443,
+    )
+    .expect("port-forward match");
+    assert_eq!(res.translated_ip, IpAddr::V4(Ipv4Addr::new(10, 20, 0, 10)));
+    assert_eq!(res.flow.dst_port, 8443);
+
+    // Wrong port (TCP/80) does not match TCP/443 port-forward rule.
+    let mut tcp_80 = tcp_443;
+    tcp_80.dst_port = 80;
+    assert!(
+        apply_concrete_nat(
+            &cfg,
+            DEFAULT_VRF,
+            Some("wan1"),
+            NatDirection::Destination,
+            tcp_80
+        )
+        .is_none()
+    );
+
+    // 2. NAT66 prefix translation preserves interface-ID bits & 3. NAT64 extracts embedded IPv4
+    let v6_tcp = |dst: &str| tcp_flow_str("2001:db8:1::1", dst, 55000, 443);
+    let nat66 = apply_concrete_nat(
+        &cfg,
+        DEFAULT_VRF,
+        None,
+        NatDirection::Destination,
+        v6_tcp("2001:db8:e000::abcd"),
+    )
+    .expect("nat66 match");
+    assert_eq!(
+        nat66.translated_ip,
+        IpAddr::V6("fd00:10::abcd".parse::<Ipv6Addr>().expect("v6"))
+    );
+
+    let nat64 = apply_concrete_nat(
+        &cfg,
+        DEFAULT_VRF,
+        None,
+        NatDirection::Destination,
+        v6_tcp("64:ff9b::c633:640a"),
+    )
+    .expect("nat64 match");
+    assert_eq!(
+        nat64.translated_ip,
+        IpAddr::V4(Ipv4Addr::new(198, 51, 100, 10))
+    );
+}
+
+#[test]
+fn nat_rules_question_queries_all_dnats_and_deduplicates_virtual_servers() {
+    // Device 1: FortiOS firewall with port-forwarding VIP (produces both NatRule + same-named VirtualServer)
+    let fgt_cfg = concat!(
+        "config system global\n",
+        "    set hostname \"fgt-01\"\n",
+        "end\n",
+        "config firewall vip\n",
+        "    edit \"WEB_VIP\"\n",
+        "        set extip 203.0.113.44\n",
+        "        set mappedip \"10.20.0.10\"\n",
+        "        set extintf \"wan1\"\n",
+        "        set portforward enable\n",
+        "        set protocol tcp\n",
+        "        set extport 443\n",
+        "        set mappedport 8443\n",
+        "    next\n",
+        "end\n",
+    );
+    let fgt_tree = Tree::from_str(Platform::FortinetFortios, fgt_cfg).expect("parse fgt");
+    let fgt_model = lower_tree_model_only_ref(&fgt_tree).expect("lower fgt");
+
+    // Device 2: Cisco IOS router with static TCP port-forward DNAT + SNAT
+    let ios_cfg = concat!(
+        "hostname ios-edge-01\n",
+        "ip nat inside source static 10.0.0.5 198.51.100.5\n",
+        "ip nat outside source static tcp 10.50.0.10 8080 198.51.100.50 80\n",
+    );
+    let ios_tree = Tree::from_str(Platform::CiscoIos, ios_cfg).expect("parse ios");
+    let ios_model = lower_tree_model_only_ref(&ios_tree).expect("lower ios");
+
+    // Device 3: Standalone load balancer with a VirtualServer + NAT64 rule
+    let mut lb_model = NeutralConfig::new();
+    lb_model.system.hostname = Some("lb-01".into());
+    let mut pool = LoadBalancerPool::new("APP_POOL");
+    pool.members.push(PoolMember::new(
+        IpAddr::V4(Ipv4Addr::new(10, 99, 0, 10)),
+        8443,
+    ));
+    lb_model
+        .services_mut()
+        .lb_pools
+        .insert("APP_POOL".into(), pool);
+    let mut vs = VirtualServer::new(
+        "APP_VIP",
+        IpAddr::V4(Ipv4Addr::new(203, 0, 113, 99)),
+        "APP_POOL",
+    );
+    vs.protocol = Some(6);
+    vs.vip_port = Some(443);
+    lb_model
+        .services_mut()
+        .virtual_servers
+        .insert("APP_VIP".into(), vs);
+    lb_model.security_mut().nat_rules.push(nat_rule(
+        "nat64-gw",
+        NatDirection::Destination,
+        NatKind::Static,
+        Some("64:ff9b::/96"),
+        Some("192.0.2.0/24"),
+    ));
+
+    let snap = NetworkSnapshot::new()
+        .with_device("fgt-01", fgt_model)
+        .with_device("ios-edge-01", ios_model)
+        .with_device(
+            "lb-01",
+            NeutralDeviceConfig::new(lb_model, ResidualConfig::default()),
+        );
+
+    // Query all DNATs across the entire topology (including standalone LB VIPs, without duplicating FortiOS WEB_VIP).
+    let dnats = NatRulesQuestion::new()
+        .with_direction(NatDirection::Destination)
+        .execute(&snap);
+    assert_eq!(
+        dnats.len(),
+        4,
+        "expected fgt WEB_VIP, ios portfwd, lb nat64-gw, lb APP_VIP"
+    );
+
+    // FortiOS WEB_VIP should appear once (from nat_rule, with ports 443 -> 8443)
+    let web_vip_rows: Vec<_> = dnats
+        .iter()
+        .filter(|r| row_str(r, "name") == Some("WEB_VIP"))
+        .collect();
+    assert_eq!(web_vip_rows.len(), 1);
+    assert_eq!(row_str(&web_vip_rows[0], "source"), Some("nat_rule"));
+    assert_eq!(row_u64(&web_vip_rows[0], "match_port"), Some(443));
+    assert_eq!(row_u64(&web_vip_rows[0], "translated_port"), Some(8443));
+
+    // LB APP_VIP appears as source="virtual_server"
+    let app_vip = find_row(&dnats, "name", "APP_VIP");
+    assert_eq!(row_str(app_vip, "source"), Some("virtual_server"));
+    assert_eq!(row_u64(app_vip, "translated_port"), Some(8443));
+
+    // NAT64 row classified as address_family="nat64"
+    assert_eq!(
+        row_str(find_row(&dnats, "name", "nat64-gw"), "address_family"),
+        Some("nat64")
+    );
+
+    // Excluding virtual servers drops only APP_VIP (3 rows remain)
+    let dnats_no_vs = NatRulesQuestion::new()
+        .with_direction(NatDirection::Destination)
+        .with_include_virtual_servers(false)
+        .execute(&snap);
+    assert_eq!(dnats_no_vs.len(), 3);
+
+    // Unfiltered query includes the IOS SNAT rule as well (5 rows total)
+    let all = NatRulesQuestion::new().execute(&snap);
+    assert_eq!(all.len(), 5);
+}

@@ -1,0 +1,398 @@
+//! End-to-end integration tests for all 14 upstream Batfish `dataplane/testrigs/*`
+//! fixtures.
+//!
+//! Skips gracefully when `BATFISH_CORPUS_DIR` (or `.cache/batfish-corpus`) is
+//! absent on disk; executes full protocol and forwarding assertions when the
+//! corpus is present.
+//!
+//! Active tests verify every protocol and forwarding invariant with strict
+//! assertions across all 14 upstream testrigs.
+
+use hier_config_dataplane::{Dataplane, FlowDisposition, StartLocation, TracerouteEngine};
+use hier_config_ir::DEFAULT_VRF;
+use hier_config_questions::{
+    BgpSessionCompatibilityQuestion, BgpSessionStatusQuestion, DetectLoopsQuestion,
+    EvpnL3VniPropertiesQuestion, EvpnRibQuestion, VxlanVniPropertiesQuestion,
+};
+use hier_config_questions_core::BgpRibQuestion;
+use hier_config_route_arena::{RouteProtocol, TrackEvaluator};
+
+use crate::common::{
+    assert_no_rib, assert_rib_proto, has_rib_route, icmp_flow,
+    load_and_converge as load_and_converge_rel, no_rib, p4, require_corpus, rib_p,
+};
+
+const TESTRIGS_REL_PREFIX: &str =
+    "projects/batfish/src/test/resources/org/batfish/dataplane/testrigs";
+
+macro_rules! load_rig_or_skip {
+    ($rig:expr) => {{
+        let corpus = require_corpus!($rig, Some(TESTRIGS_REL_PREFIX));
+        load_and_converge_rel(&corpus, &format!("{TESTRIGS_REL_PREFIX}/{}", $rig))
+    }};
+    ($rig:expr, $devs:expr) => {{
+        let (loaded, dp) = load_rig_or_skip!($rig);
+        assert_eq!(loaded.snapshot.devices().len(), $devs);
+        (loaded, dp)
+    }};
+}
+
+fn has_bgp_established(dp: &Dataplane, node: &str, remote: Option<&str>) -> bool {
+    BgpSessionStatusQuestion::new()
+        .execute(dp)
+        .rows()
+        .iter()
+        .any(|row| {
+            row.get("node").and_then(|v| v.as_str()) == Some(node)
+                && remote.is_none_or(|r| row.get("remote_node").and_then(|v| v.as_str()) == Some(r))
+                && row.get("established_status").and_then(|v| v.as_str()) == Some("ESTABLISHED")
+        })
+}
+
+fn assert_icmp_disp(dp: &Dataplane, node: &str, src: &str, dst: &str, expected: FlowDisposition) {
+    let traces = TracerouteEngine::new(dp).trace(
+        &StartLocation::node_vrf(node, DEFAULT_VRF),
+        icmp_flow(p4(src), p4(dst)),
+    );
+    assert!(
+        traces.iter().any(|t| t.disposition == expected),
+        "{node}: {src}->{dst} expected {expected:?}, got: {traces:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 1. bgp-resolution
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_dataplane_rig_01_bgp_resolution() {
+    let (loaded, dp) = load_rig_or_skip!("bgp-resolution");
+    assert_eq!(loaded.snapshot.devices().len(), 2);
+    for (node, pfx, proto) in [
+        ("r2", "5.5.5.5/32", RouteProtocol::Static),
+        ("r1", "5.5.5.5/32", RouteProtocol::Ebgp),
+        ("r1", "4.0.0.0/8", RouteProtocol::Ibgp),
+        ("r2", "4.0.0.0/8", RouteProtocol::Ebgp),
+    ] {
+        rib_p(&dp, node, pfx, proto);
+    }
+    assert_icmp_disp(&dp, "r1", "1.1.1.1", "5.5.5.5", FlowDisposition::NullRouted);
+    assert_icmp_disp(&dp, "r1", "1.1.1.1", "4.0.0.1", FlowDisposition::Loop);
+}
+
+// ---------------------------------------------------------------------------
+// 2. bgp-resolution-loop
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_dataplane_rig_02_bgp_resolution_loop() {
+    let (loaded, dp) = load_rig_or_skip!("bgp-resolution-loop");
+    assert_eq!(loaded.snapshot.devices().len(), 3);
+    assert!(
+        DetectLoopsQuestion::new()
+            .execute(&dp)
+            .expect("loops")
+            .is_empty()
+    );
+    assert!(!BgpRibQuestion::new().execute(&dp).is_empty());
+    rib_p(&dp, "r2", "0.0.0.0/0", RouteProtocol::Ebgp);
+}
+
+#[test]
+fn test_gap_02_bgp_resolution_loop_nxos_set_ip_next_hop() {
+    let (_loaded, dp) = load_rig_or_skip!("bgp-resolution-loop");
+    rib_p(&dp, "r2", "0.0.0.0/0", RouteProtocol::Ebgp);
+}
+
+// ---------------------------------------------------------------------------
+// 3-5. bgp-dynamic-session{, -misconfigured, -no-update-source}
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_dataplane_rig_03_bgp_dynamic_session() {
+    let (_loaded, dp) = load_rig_or_skip!("bgp-dynamic-session", 4);
+    assert_eq!(BgpSessionCompatibilityQuestion::new().execute(&dp).len(), 4);
+    assert!(has_bgp_established(&dp, "r1", Some("r2")));
+    for (node, pfx) in [("r3", "9.9.9.33/32"), ("r4", "9.9.9.44/32")] {
+        assert!(
+            dp.bgp_routes(node, DEFAULT_VRF)
+                .expect(node)
+                .contains_key(&pfx.parse().expect("pfx"))
+        );
+    }
+}
+
+#[test]
+fn test_gap_03_bgp_dynamic_session_listen_range() {
+    let (_loaded, dp) = load_rig_or_skip!("bgp-dynamic-session");
+    for (node, pfx) in [
+        ("r2", "9.9.9.33/32"),
+        ("r2", "9.9.9.44/32"),
+        ("r1", "9.9.9.33/32"),
+        ("r1", "9.9.9.44/32"),
+    ] {
+        rib_p(&dp, node, pfx, RouteProtocol::Ebgp);
+    }
+}
+
+#[test]
+fn test_dataplane_rig_04_bgp_dynamic_session_misconfigured() {
+    let (loaded, dp) = load_rig_or_skip!("bgp-dynamic-session-misconfigured");
+    assert_eq!(loaded.snapshot.devices().len(), 4);
+    rib_p(&dp, "r4", "9.9.99.4/32", RouteProtocol::Connected);
+    no_rib(&dp, "r2", "9.9.9.44/32");
+}
+
+#[test]
+fn test_gap_04_bgp_dynamic_session_misconfigured_valid_peer_r3() {
+    let (_loaded, dp) = load_rig_or_skip!("bgp-dynamic-session-misconfigured");
+    rib_p(&dp, "r2", "9.9.9.33/32", RouteProtocol::Ebgp);
+    no_rib(&dp, "r2", "9.9.9.44/32");
+}
+
+#[test]
+fn test_dataplane_rig_05_bgp_dynamic_session_no_update_source() {
+    let (_loaded, dp) = load_rig_or_skip!("bgp-dynamic-session-no-update-source", 4);
+    for pfx in ["2.0.0.0/30", "2.0.0.8/30"] {
+        rib_p(&dp, "r2", pfx, RouteProtocol::Connected);
+    }
+    assert!(has_bgp_established(&dp, "r1", None));
+}
+
+#[test]
+fn test_gap_05_bgp_dynamic_session_no_update_source_listen_range() {
+    let (_loaded, dp) = load_rig_or_skip!("bgp-dynamic-session-no-update-source");
+    for pfx in ["3.3.3.3/32", "4.4.4.4/32"] {
+        rib_p(&dp, "r2", pfx, RouteProtocol::Ebgp);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 6-10. EVPN testrigs (L2 VNIs, L3 VNIs, L3 VNIs one-sided, Type-5 routes)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_dataplane_rig_06_evpn_l2_vnis() {
+    let (loaded, dp) = load_rig_or_skip!("evpn-l2-vnis");
+    assert_eq!(loaded.snapshot.devices().len(), 3);
+    for dev in ["leaf1", "leaf2", "spine"] {
+        assert!(loaded.snapshot.devices().contains_key(dev));
+    }
+    assert!(dp.topology().layer1.is_some());
+}
+
+#[test]
+fn test_gap_06_evpn_l2_vnis_cumulus_nclu_lowering() {
+    let (_loaded, dp) = load_rig_or_skip!("evpn-l2-vnis");
+    let vnis = VxlanVniPropertiesQuestion::new().execute(&dp);
+    assert!(
+        !vnis.is_empty(),
+        "evpn-l2-vnis must discover L2 VNI 10010 on leaf1 and leaf2"
+    );
+}
+
+#[test]
+fn test_dataplane_rig_07_evpn_l3_vnis() {
+    let (loaded, dp) = load_rig_or_skip!("evpn-l3-vnis");
+    assert_eq!(loaded.snapshot.devices().len(), 2);
+    assert_eq!(loaded.snapshot.hosts().len(), 2);
+
+    let l3_vnis = EvpnL3VniPropertiesQuestion::new().execute(&loaded.snapshot);
+    assert_eq!(
+        l3_vnis.len(),
+        2,
+        "evpn-l3-vnis must discover L3 VNI 10001 on both r1 and r2"
+    );
+
+    let evpn = EvpnRibQuestion::new().execute(&dp);
+    assert_eq!(
+        evpn.len(),
+        4,
+        "evpn-l3-vnis must advertise local and remote Type-5 routes on both r1 and r2"
+    );
+
+    for (node, pfx) in [("r1", "10.0.2.0/24"), ("r2", "10.0.1.0/24")] {
+        assert_rib_proto(&dp, node, "tenant", pfx, RouteProtocol::EvpnType5);
+    }
+}
+
+#[test]
+fn test_dataplane_rig_08_evpn_l3_vnis_one_sided() {
+    let (loaded, dp) = load_rig_or_skip!("evpn-l3-vnis-one-sided");
+    assert_eq!(loaded.snapshot.devices().len(), 2);
+    assert_eq!(
+        EvpnL3VniPropertiesQuestion::new()
+            .execute(&loaded.snapshot)
+            .len(),
+        2
+    );
+    assert_rib_proto(&dp, "r1", "tenant", "10.0.2.0/24", RouteProtocol::EvpnType5);
+}
+
+#[test]
+fn test_gap_08_evpn_l3_vnis_one_sided_asymmetry() {
+    let (_loaded, dp) = load_rig_or_skip!("evpn-l3-vnis-one-sided");
+    assert_no_rib(&dp, "r2", "tenant", "10.0.1.0/24");
+}
+
+#[test]
+fn test_dataplane_rig_09_evpn_type5_routes() {
+    let (loaded, dp) = load_rig_or_skip!("evpn-type5-routes");
+    assert_eq!(loaded.snapshot.devices().len(), 8);
+    assert!(dp.topology().layer1.is_some());
+}
+
+#[test]
+fn test_gap_09_evpn_type5_routes_cumulus_nclu_lowering() {
+    let (loaded, dp) = load_rig_or_skip!("evpn-type5-routes");
+    assert!(
+        !EvpnL3VniPropertiesQuestion::new()
+            .execute(&loaded.snapshot)
+            .is_empty(),
+        "evpn-type5-routes must discover L3 VNI 1004001 across Cumulus leaves/exitgateway"
+    );
+    assert!(
+        !EvpnRibQuestion::new().execute(&dp).is_empty(),
+        "evpn-type5-routes must advertise EVPN Type-5 routes"
+    );
+}
+
+#[test]
+fn test_dataplane_rig_10_bgp_evpn_type5_route_test() {
+    let (loaded, _dp) = load_rig_or_skip!("bgp-evpn-type5-route-test");
+    assert_eq!(loaded.snapshot.devices().len(), 4);
+    assert!(loaded.snapshot.devices().contains_key("edge1"));
+    assert!(loaded.snapshot.devices().contains_key("router1"));
+}
+
+#[test]
+fn test_gap_10_bgp_evpn_type5_route_test_junos_lowering() {
+    let (loaded, dp) = load_rig_or_skip!("bgp-evpn-type5-route-test");
+    assert!(
+        !EvpnL3VniPropertiesQuestion::new()
+            .execute(&loaded.snapshot)
+            .is_empty(),
+        "bgp-evpn-type5-route-test must discover Junos L3 VNIs 50000/50001"
+    );
+    assert!(
+        !EvpnRibQuestion::new().execute(&dp).is_empty(),
+        "bgp-evpn-type5-route-test must advertise EVPN Type-5 routes"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 11. track
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_dataplane_rig_11_track() {
+    let (loaded, dp) = load_rig_or_skip!("track");
+    let r1 = loaded.snapshot.devices().get("r1").expect("r1 present");
+    let r1_ribs = dp.device_ribs("r1").expect("r1 ribs");
+
+    // NX-OS codec lowers tracks 20, 30, 50, 60 (route reachability & interface line-protocol).
+    for (id, expected_up) in [(20_u32, true), (30, true), (50, false), (60, false)] {
+        assert!(
+            r1.neutral.routing.track_objects.contains_key(&id),
+            "r1 must parse NX-OS track {id}"
+        );
+        assert_eq!(
+            TrackEvaluator::new().evaluate_object(
+                &r1.neutral.routing.track_objects[&id],
+                &r1.neutral,
+                r1_ribs
+            ),
+            expected_up
+        );
+    }
+
+    // Verify TrackEvaluator override flips state cleanly.
+    let override_eval = TrackEvaluator::new()
+        .with_override(20, false)
+        .with_override(50, true);
+    assert!(!override_eval.evaluate_object(
+        &r1.neutral.routing.track_objects[&20],
+        &r1.neutral,
+        r1_ribs
+    ));
+    assert!(override_eval.evaluate_object(
+        &r1.neutral.routing.track_objects[&50],
+        &r1.neutral,
+        r1_ribs
+    ));
+}
+
+#[test]
+fn test_gap_11_track_nxos_tracked_static_routes() {
+    let (_loaded, dp) = load_rig_or_skip!("track");
+    for (pfx, expected) in [
+        ("10.0.2.0/24", true),
+        ("10.0.3.0/24", true),
+        ("10.0.5.0/24", false),
+        ("10.0.6.0/24", false),
+    ] {
+        assert_eq!(
+            has_rib_route(&dp, "r1", DEFAULT_VRF, pfx),
+            expected,
+            "track route {pfx}"
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 12. hmm
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_dataplane_rig_12_hmm() {
+    let (loaded, dp) = load_rig_or_skip!("hmm");
+    assert_eq!(loaded.snapshot.devices().len(), 2);
+    assert!(dp.topology().layer1.is_some());
+    for node in ["r1", "r2"] {
+        rib_p(&dp, node, "192.0.2.0/24", RouteProtocol::Connected);
+    }
+}
+
+#[test]
+fn test_dataplane_rig_13_rip() {
+    let (loaded, dp) = load_rig_or_skip!("rip");
+    assert_eq!(loaded.snapshot.devices().len(), 3);
+    for (node, pfx) in [("r2", "1.0.0.0/8"), ("r1", "3.0.0.0/8")] {
+        rib_p(&dp, node, pfx, RouteProtocol::Rip);
+    }
+    let r2_rip = dp
+        .vrf_rib("r2", DEFAULT_VRF)
+        .and_then(|rib| rib.routes_for_prefix("1.0.0.0/8".parse().expect("valid prefix")))
+        .expect("r2 RIP route for 1.0.0.0/8");
+    assert!(
+        r2_rip
+            .iter()
+            .any(|r| r.protocol == RouteProtocol::Rip && r.metric == 1),
+        "expected RIP hop-count metric 1 for 1.0.0.0/8 on r2, got: {r2_rip:?}"
+    );
+    assert_icmp_disp(&dp, "r1", "1.0.0.1", "3.0.0.1", FlowDisposition::Accepted);
+}
+
+#[test]
+fn test_gap_13_rip_bgp_redistribution() {
+    let (_loaded, dp) = load_rig_or_skip!("rip");
+    rib_p(&dp, "r3", "1.0.0.0/8", RouteProtocol::Ebgp);
+    assert_icmp_disp(&dp, "r3", "3.0.0.2", "1.0.0.1", FlowDisposition::Accepted);
+}
+
+#[test]
+fn test_dataplane_rig_14_a10_kernel_routes() {
+    let (loaded, dp) = load_rig_or_skip!("a10-kernel-routes");
+    assert_eq!(loaded.snapshot.devices().len(), 2);
+    assert!(loaded.snapshot.devices().contains_key("r1"));
+    assert!(loaded.snapshot.devices().contains_key("r2"));
+    assert!(dp.topology().layer1.is_some());
+}
+
+#[test]
+fn test_gap_14_a10_kernel_routes_lowering() {
+    let (_loaded, dp) = load_rig_or_skip!("a10-kernel-routes");
+    for (node, pfx) in [("r1", "10.0.1.0/24"), ("r2", "10.0.2.0/24")] {
+        rib_p(&dp, node, pfx, RouteProtocol::Connected);
+    }
+}

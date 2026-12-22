@@ -1,0 +1,249 @@
+{
+  "schema_version": 1,
+  "name": "cisco_xr_sp_core_mcdc",
+  "description": "3-router Cisco IOS-XR SP core with dual-stack IPv4/IPv6 interfaces, Bundle-Ether, VRF, BGP confederation and route-reflector, prefix-set (v4+v6), as-path-set, community-set, extcommunity-set rt, RPL route-policy, router static, IPv4/IPv6 ACLs, track objects, and MC/DC perturbations.",
+  "provenance": {
+    "source": "native",
+    "license": "Apache-2.0"
+  },
+  "require_identical_neutral_emit": false,
+  "devices": [
+    {
+      "name": "xr-pe1",
+      "platform": "CISCO_XR",
+      "config": "hostname xr-pe1\nvrf CUST_A\nipv4 access-list PE1_V4_IN\n  10 permit tcp 10.10.0.0/16 10.20.0.0/16 eq 443\n  20 permit ipv4 any any\nipv6 access-list PE1_V6_IN\n  10 permit tcp 2001:db8:10::/48 2001:db8:20::/48 eq 443\n  20 permit ipv6 any any\nprefix-set CUST_V4_PFX\n  10.10.0.0/16 ge 16 le 24\n  10.20.0.0/16 ge 16 le 24\n  end-set\nprefix-set CUST_V6_PFX\n  2001:db8:10::/48 ge 48 le 64\n  2001:db8:20::/48 ge 48 le 64\n  end-set\nas-path-set CORE_ASNS\n  ios-regex '_65101_'\n  end-set\ncommunity-set CORE_COMM\n  65000:100\n  end-set\nextcommunity-set rt CUST_RT\n  65000:1001\n  end-set\nroute-policy CORE_EXPORT\n  if destination in CUST_V4_PFX then\n  set local-preference 200\n  set med 10\n  set community (65000:100)\n  pass\n  endif\n  if destination in CUST_V6_PFX then\n  set local-preference 200\n  pass\n  endif\n  pass\n  end-policy\nroute-policy CORE_EXPORT_ALT\n  if destination in CUST_V4_PFX then\n  set local-preference 150\n  set med 50\n  pass\n  endif\n  drop\n  end-policy\nroute-policy CORE_IMPORT\n  if extcommunity rt matches-any CUST_RT then\n  set local-preference 220\n  pass\n  endif\n  pass\n  end-policy\ninterface Bundle-Ether1\n  description CORE_LAG\n  ipv4 address 10.0.12.1 255.255.255.252\n  ipv6 address 2001:db8:0:12::1/64\ninterface GigabitEthernet0/0/0/0\n  ipv4 address 10.10.1.1 255.255.255.0\n  ipv6 address 2001:db8:10:1::1/64\n  ipv4 access-group PE1_V4_IN ingress\n  ipv6 access-group PE1_V6_IN ingress\ninterface GigabitEthernet0/0/0/1\n  vrf CUST_A\n  ipv4 address 172.16.1.1 255.255.255.0\ninterface Loopback0\n  ipv4 address 192.0.2.1 255.255.255.255\n  ipv6 address 2001:db8:ff::1/128\nrouter bgp 65100\n  bgp router-id 192.0.2.1\n  bgp confederation identifier 65000\n  bgp confederation peers\n    65101\n  bgp bestpath as-path multipath-relax\n  address-family ipv4 unicast\n    network 10.10.1.0/24\n    network 192.0.2.1/32\n  address-family ipv6 unicast\n    network 2001:db8:10:1::/64\n    network 2001:db8:ff::1/128\n  neighbor 10.0.12.2\n    remote-as 65100\n    address-family ipv4 unicast\n      route-policy CORE_IMPORT in\n      route-policy CORE_EXPORT out\n  neighbor 2001:db8:0:12::2\n    remote-as 65100\n    address-family ipv6 unicast\n      route-policy CORE_IMPORT in\n      route-policy CORE_EXPORT out\n  vrf CUST_A\n    rd 65000:1001\n    address-family ipv4 unicast\n      network 172.16.1.0/24\nrouter static\n  address-family ipv4 unicast\n    10.0.23.0/30 10.0.12.2\n    192.0.2.2/32 10.0.12.2\n    192.0.2.3/32 10.0.12.2\n  address-family ipv6 unicast\n    2001:db8:0:23::/64 2001:db8:0:12::2\n    2001:db8:20:1::/64 2001:db8:0:12::2\n    2001:db8:ff::2/128 2001:db8:0:12::2\n    2001:db8:ff::3/128 2001:db8:0:12::2\n"
+    },
+    {
+      "name": "xr-p1",
+      "platform": "CISCO_XR",
+      "config": "hostname xr-p1\nroute-policy PASS_ALL\n  pass\n  end-policy\ninterface Bundle-Ether1\n  description TO_PE1\n  ipv4 address 10.0.12.2 255.255.255.252\n  ipv6 address 2001:db8:0:12::2/64\ninterface GigabitEthernet0/0/0/0\n  description TO_PE2\n  ipv4 address 10.0.23.1 255.255.255.252\n  ipv6 address 2001:db8:0:23::1/64\ninterface Loopback0\n  ipv4 address 192.0.2.2 255.255.255.255\n  ipv6 address 2001:db8:ff::2/128\nrouter bgp 65100\n  bgp router-id 192.0.2.2\n  bgp confederation identifier 65000\n  bgp confederation peers\n    65101\n  address-family ipv4 unicast\n    network 192.0.2.2/32\n  address-family ipv6 unicast\n    network 2001:db8:ff::2/128\n  neighbor 10.0.12.1\n    remote-as 65100\n    address-family ipv4 unicast\n      next-hop-self\n      route-reflector-client\n      route-policy PASS_ALL in\n      route-policy PASS_ALL out\n  neighbor 10.0.23.2\n    remote-as 65101\n    address-family ipv4 unicast\n      route-policy PASS_ALL in\n      route-policy PASS_ALL out\n  neighbor 2001:db8:0:12::1\n    remote-as 65100\n    address-family ipv6 unicast\n      next-hop-self\n      route-reflector-client\n      route-policy PASS_ALL in\n      route-policy PASS_ALL out\n  neighbor 2001:db8:0:23::2\n    remote-as 65101\n    address-family ipv6 unicast\n      route-policy PASS_ALL in\n      route-policy PASS_ALL out\nrouter static\n  address-family ipv4 unicast\n    192.0.2.1/32 10.0.12.1\n    192.0.2.3/32 10.0.23.2\n  address-family ipv6 unicast\n    2001:db8:10:1::/64 2001:db8:0:12::1\n    2001:db8:20:1::/64 2001:db8:0:23::2\n    2001:db8:ff::1/128 2001:db8:0:12::1\n    2001:db8:ff::3/128 2001:db8:0:23::2\n"
+    },
+    {
+      "name": "xr-pe2",
+      "platform": "CISCO_XR",
+      "config": "hostname xr-pe2\nvrf CUST_A\nipv4 access-list PE2_V4_IN\n  10 permit tcp 10.10.0.0/16 10.20.0.0/16 eq 443\n  20 permit ipv4 any any\nipv6 access-list PE2_V6_IN\n  10 permit tcp 2001:db8:10::/48 2001:db8:20::/48 eq 443\n  20 permit ipv6 any any\nroute-policy PASS_ALL\n  pass\n  end-policy\ninterface GigabitEthernet0/0/0/0\n  description TO_P1\n  ipv4 address 10.0.23.2 255.255.255.252\n  ipv6 address 2001:db8:0:23::2/64\n  ipv4 access-group PE2_V4_IN ingress\n  ipv6 access-group PE2_V6_IN ingress\ninterface GigabitEthernet0/0/0/1\n  ipv4 address 10.20.1.1 255.255.255.0\n  ipv6 address 2001:db8:20:1::1/64\ninterface GigabitEthernet0/0/0/2\n  vrf CUST_A\n  ipv4 address 172.16.2.1 255.255.255.0\ninterface Loopback0\n  ipv4 address 192.0.2.3 255.255.255.255\n  ipv6 address 2001:db8:ff::3/128\nrouter bgp 65101\n  bgp router-id 192.0.2.3\n  bgp confederation identifier 65000\n  bgp confederation peers\n    65100\n  address-family ipv4 unicast\n    network 10.20.1.0/24\n    network 192.0.2.3/32\n  address-family ipv6 unicast\n    network 2001:db8:20:1::/64\n    network 2001:db8:ff::3/128\n  neighbor 10.0.23.1\n    remote-as 65100\n    address-family ipv4 unicast\n      route-policy PASS_ALL in\n      route-policy PASS_ALL out\n  neighbor 2001:db8:0:23::1\n    remote-as 65100\n    address-family ipv6 unicast\n      route-policy PASS_ALL in\n      route-policy PASS_ALL out\n  vrf CUST_A\n    rd 65000:1001\n    address-family ipv4 unicast\n      network 172.16.2.0/24\nrouter static\n  address-family ipv4 unicast\n    10.0.12.0/30 10.0.23.1\n    192.0.2.1/32 10.0.23.1\n    192.0.2.2/32 10.0.23.1\n  address-family ipv6 unicast\n    2001:db8:0:12::/64 2001:db8:0:23::1\n    2001:db8:ff::1/128 2001:db8:0:23::1\n    2001:db8:ff::2/128 2001:db8:0:23::1\n"
+    }
+  ],
+  "layer1_edges": [
+    {
+      "node1": "xr-pe1",
+      "iface1": "Bundle-Ether1",
+      "node2": "xr-p1",
+      "iface2": "Bundle-Ether1"
+    },
+    {
+      "node1": "xr-p1",
+      "iface1": "GigabitEthernet0/0/0/0",
+      "node2": "xr-pe2",
+      "iface2": "GigabitEthernet0/0/0/0"
+    }
+  ],
+  "checks": [
+    {
+      "question": "routes",
+      "params": {
+        "nodes": ["xr-pe1"],
+        "vrfs": ["default"]
+      },
+      "expect": {
+        "min_rows": 4,
+        "rows": [
+          {
+            "node": "xr-pe1",
+            "network": "10.20.1.0/24"
+          }
+        ]
+      }
+    },
+    {
+      "question": "bgp_rib",
+      "params": {
+        "nodes": ["xr-pe1", "xr-pe2"]
+      },
+      "expect": {
+        "min_rows": 4
+      }
+    },
+    {
+      "question": "isis_edges",
+      "params": {},
+      "expect": {
+        "row_count": 0
+      }
+    },
+    {
+      "question": "isis_session_compatibility",
+      "params": {},
+      "expect": {
+        "row_count": 0
+      }
+    },
+    {
+      "question": "search_route_policies",
+      "params": {
+        "nodes": ["xr-pe1"],
+        "policies": ["CORE_EXPORT"],
+        "action": "permit"
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "question": "compare_route_policies",
+      "params": {
+        "nodes": ["xr-pe1"],
+        "policy_a": "CORE_EXPORT",
+        "policy_b": "CORE_EXPORT_ALT"
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "question": "test_route_policies",
+      "params": {
+        "nodes": ["xr-pe1"],
+        "policies": ["CORE_EXPORT"],
+        "prefix": "10.10.1.0/24",
+        "direction": "out"
+      },
+      "expect": {
+        "min_rows": 1,
+        "rows": [
+          {
+            "node": "xr-pe1",
+            "policy_name": "CORE_EXPORT",
+            "action": "PERMIT",
+            "output_local_preference": 200,
+            "output_metric": 10
+          }
+        ]
+      }
+    },
+    {
+      "question": "reachability",
+      "params": {
+        "start_node": "xr-pe1",
+        "start_interface": "GigabitEthernet0/0/0/0",
+        "src_ip": "10.10.1.10/32",
+        "dst_ip": "10.20.1.1/32",
+        "ip_protocol": "tcp",
+        "dst_port": 443
+      },
+      "expect": {
+        "min_rows": 1,
+        "rows": [
+          {
+            "disposition": "accepted"
+          }
+        ]
+      }
+    },
+    {
+      "question": "reachability",
+      "params": {
+        "family": "ipv6",
+        "start_node": "xr-pe1",
+        "start_interface": "GigabitEthernet0/0/0/0",
+        "src_ipv6": "2001:db8:10:1::10/128",
+        "dst_ipv6": "2001:db8:20:1::1/128",
+        "ip_protocol": "tcp",
+        "dst_port": 443
+      },
+      "expect": {
+        "min_rows": 1,
+        "rows": [
+          {
+            "disposition": "accepted"
+          }
+        ]
+      }
+    },
+    {
+      "question": "audit_suite",
+      "params": {
+        "checks": [
+          "no_loops",
+          "no_undefined_references",
+          "no_shadowed_filters"
+        ]
+      },
+      "expect": {
+        "passed": true,
+        "passed_count": 3,
+        "failed_count": 0
+      }
+    },
+    {
+      "question": "unknowns_ledger",
+      "params": {},
+      "expect": {
+        "verdict": "proven"
+      }
+    }
+  ],
+  "perturbations": [
+    {
+      "id": "flip_pe2_v4_acl_deny_https",
+      "condition": "pe2_v4_acl_permits_https",
+      "replace_cli": {
+        "device": "xr-pe2",
+        "target": "  10 permit tcp 10.10.0.0/16 10.20.0.0/16 eq 443",
+        "replacement": "  10 deny tcp 10.10.0.0/16 10.20.0.0/16 eq 443"
+      },
+      "checks": [
+        {
+          "question": "reachability",
+          "params": {
+            "start_node": "xr-pe1",
+            "start_interface": "GigabitEthernet0/0/0/0",
+            "src_ip": "10.10.1.10/32",
+            "dst_ip": "10.20.1.1/32",
+            "ip_protocol": "tcp",
+            "dst_port": 443
+          },
+          "expect": {
+            "min_rows": 1,
+            "rows": [
+              {
+                "disposition": "denied_in"
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "flip_pe2_v6_acl_deny_https",
+      "condition": "pe2_v6_acl_permits_https",
+      "replace_cli": {
+        "device": "xr-pe2",
+        "target": "  10 permit tcp 2001:db8:10::/48 2001:db8:20::/48 eq 443",
+        "replacement": "  10 deny tcp 2001:db8:10::/48 2001:db8:20::/48 eq 443"
+      },
+      "checks": [
+        {
+          "question": "reachability",
+          "params": {
+            "family": "ipv6",
+            "start_node": "xr-pe1",
+            "start_interface": "GigabitEthernet0/0/0/0",
+            "src_ipv6": "2001:db8:10:1::10/128",
+            "dst_ipv6": "2001:db8:20:1::1/128",
+            "ip_protocol": "tcp",
+            "dst_port": 443
+          },
+          "expect": {
+            "min_rows": 1,
+            "rows": [
+              {
+                "disposition": "denied_in"
+              }
+            ]
+          }
+        }
+      ]
+    }
+  ]
+}

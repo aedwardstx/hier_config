@@ -1,0 +1,710 @@
+//! Batfish Wave 1 Juniper Junos codec regression tests (22 issues).
+//!
+//! Covers:
+//! - P0: #6187
+//! - P1: #8577, #4849, #3437, #5036, #2972, #1792
+//! - P2 High: #10400, #6411, #3636, #5986, #6185, #8321, #1607, #1606, #1238, #5686
+//! - P2 Medium: #10488, #6576, #4850, #7950, #2837
+
+use crate::common::{
+    app_group, assert_all, assert_defs, assert_eqs, assert_render_lines_contain,
+    assert_render_lines_exact, assert_zero_residual, bgp0, has_ref, ip4, ipv4_acl, lower_junos,
+    render_and_relower, str_set, strs, svc_group, v4_pfx,
+};
+use hier_config_codecs::platforms::juniper_junos::{
+    JUNOS_ISIS_DEFAULT_BFD_MULTIPLIER, JUNOS_ISIS_DEFAULT_PRIORITY,
+    junos_isis_default_hold_time_secs, junos_wildcard_matches, parse_junos_dscp,
+    translate_junos_community_regex,
+};
+use hier_config_core::Platform;
+use hier_config_ir::{
+    AclAction, IpPrefix, IpProtocol, PortRange, RoutePolicyAction, StpMode, StructureKind,
+    SwitchportMode, VlanRewrite, prefix_list_matches,
+};
+
+#[test]
+fn test_junos_6187_deactivate_excludes_interfaces_and_policy_actions() {
+    let cfg = "\
+set interfaces ge-0/0/0 unit 0 family inet address 10.0.0.1/30
+set interfaces ge-0/0/1 unit 0 family inet address 10.0.1.1/30
+deactivate interfaces ge-0/0/1
+set policy-options policy-statement EXPORT term T1 from prefix-list PL1
+set policy-options policy-statement EXPORT term T1 then accept
+set policy-options policy-statement EXPORT term T2 then reject
+deactivate policy-options policy-statement EXPORT term T1 then accept
+";
+    let lowered = lower_junos(cfg);
+    let ifs = &lowered.neutral.interfaces;
+    assert_all!(
+        ifs.contains_key("ge-0/0/0.0"),
+        !ifs.contains_key("ge-0/0/1.0")
+    );
+    let pol = &lowered.neutral.policy.route_policies["EXPORT"];
+    assert_eqs!(
+        pol.statements.len() => 1,
+        pol.statements[0].name.as_deref() => Some("T2"),
+        pol.statements[0].action => RoutePolicyAction::Deny,
+    );
+    assert_render_lines_exact(
+        &lowered,
+        Platform::JuniperJunos,
+        &[
+            "deactivate interfaces ge-0/0/1",
+            "deactivate policy-options policy-statement EXPORT term T1 then accept",
+        ],
+    );
+}
+
+#[test]
+fn test_junos_8577_prefix_list_apply_path_expansion() {
+    let cfg = "\
+set routing-options autonomous-system 65001
+set protocols bgp group EBGP neighbor 192.0.2.1 peer-as 65002
+set protocols bgp group EBGP neighbor 192.0.2.5 peer-as 65003
+set protocols bgp group IBGP neighbor 10.0.0.2 peer-as 65001
+set interfaces ge-0/0/0 unit 0 family inet address 172.16.1.1/24
+set policy-options prefix-list BGP_PEERS apply-path \"protocols bgp group <*> neighbor <*>\"
+set policy-options prefix-list LOCAL_IFACES apply-path \"interfaces <*> unit <*> family inet address <*>\"
+";
+    let lowered = lower_junos(cfg);
+    let bgp_prefixes: std::collections::BTreeSet<String> =
+        lowered.neutral.policy.prefix_lists["BGP_PEERS"]
+            .entries
+            .iter()
+            .map(|e| e.prefix.to_string())
+            .collect();
+    let iface_pl = &lowered.neutral.policy.prefix_lists["LOCAL_IFACES"];
+    assert_eqs!(
+        bgp_prefixes => str_set(&["10.0.0.2/32", "192.0.2.1/32", "192.0.2.5/32"]),
+        iface_pl.entries.len() => 1,
+        iface_pl.entries[0].prefix.to_string() => "172.16.1.1/24",
+    );
+    assert_render_lines_contain(&lowered, Platform::JuniperJunos, &["apply-path"]);
+}
+
+#[test]
+fn test_junos_4849_interface_range_wildcards_and_char_classes() {
+    for (pat, cand, expected) in [
+        ("xe-*/0/*", "xe-0/0/1", true),
+        ("xe-*/0/*", "xe-2/0/47", true),
+        ("xe-*/0/*", "xe-0/1/1", false),
+        ("ge-0/0/[0-47]", "ge-0/0/0", true),
+        ("ge-0/0/[0-47]", "ge-0/0/4", true),
+        ("ge-0/0/[0-47]", "ge-0/0/7", true),
+        ("ge-0/0/[0-47]", "ge-0/0/5", false),
+    ] {
+        assert_eq!(junos_wildcard_matches(pat, cand), expected, "{pat} {cand}");
+    }
+
+    let cfg = "\
+set vlans ACCESS vlan-id 100
+set interfaces xe-0/0/1 description Uplink1
+set interfaces xe-1/0/2 description Uplink2
+set interfaces xe-0/1/3 description OtherFpc
+set interfaces interface-range UPLINKS member \"xe-*/0/*\"
+set interfaces interface-range UPLINKS mtu 9000
+set interfaces interface-range EDGE member \"ge-0/0/[0-27]\"
+set interfaces interface-range EDGE unit 0 family ethernet-switching interface-mode access
+set interfaces interface-range EDGE unit 0 family ethernet-switching vlan members ACCESS
+";
+    let lowered = lower_junos(cfg);
+    for (name, expected) in [
+        ("xe-0/0/1", Some(9000)),
+        ("xe-1/0/2", Some(9000)),
+        ("xe-0/1/3", None),
+    ] {
+        assert_eq!(
+            lowered.neutral.interfaces.get(name).and_then(|i| i.mtu),
+            expected,
+            "{name}"
+        );
+    }
+    for port in ["ge-0/0/0.0", "ge-0/0/1.0", "ge-0/0/2.0", "ge-0/0/7.0"] {
+        let iface = lowered
+            .neutral
+            .interfaces
+            .get(port)
+            .unwrap_or_else(|| panic!("{port}"));
+        assert_eqs!(iface.switchport_mode() => Some(SwitchportMode::Access), iface.access_vlan() => Some(100));
+    }
+    assert!(!lowered.neutral.interfaces.contains_key("ge-0/0/5.0"));
+}
+
+#[test]
+fn test_junos_3437_apply_groups_mtu_and_disable_physical_and_logical() {
+    let cfg = "\
+set groups IFACE_DEFAULTS interfaces <*> mtu 9192
+set groups IFACE_DEFAULTS interfaces <ge-*> disable
+set apply-groups IFACE_DEFAULTS
+set interfaces ge-0/0/0 unit 0 family inet address 10.0.0.1/30
+set interfaces xe-0/0/0 unit 0 family inet address 10.0.1.1/30
+set interfaces xe-0/0/1 mtu 1500
+set interfaces xe-0/0/1 unit 0 family inet address 10.0.2.1/30
+";
+    let lowered = lower_junos(cfg);
+    let ifs = &lowered.neutral.interfaces;
+    assert_all!(
+        !ifs["ge-0/0/0.0"].is_enabled(),
+        ifs["xe-0/0/0.0"].is_enabled()
+    );
+    assert_eqs!(
+        ifs["ge-0/0/0.0"].mtu => Some(9192),
+        ifs["xe-0/0/0.0"].mtu => Some(9192),
+        ifs["xe-0/0/1"].mtu => Some(1500),
+    );
+    assert_ne!(ifs["xe-0/0/1.0"].mtu, Some(9192));
+}
+
+#[test]
+fn test_junos_5036_evpn_vxlan_vtep_vni_encapsulate_inner_vlan() {
+    let cfg = "\
+set interfaces lo0 unit 0 family inet address 192.0.2.10/32
+set switch-options vtep-source-interface lo0.0
+set vlans V100 vlan-id 100
+set vlans V100 vxlan vni 10100
+set vlans V100 vxlan encapsulate-inner-vlan
+set protocols evpn encapsulation vxlan
+set protocols evpn vni-options vni 10100 vrf-target target:65001:10100
+set routing-instances TENANT1 instance-type vrf
+set routing-instances TENANT1 vtep-source-interface lo0.0
+set routing-instances TENANT1 protocols evpn ip-prefix-routes vni 50001
+";
+    let lowered = lower_junos(cfg);
+    let vnis = lowered.neutral.vxlan_vnis().expect("vxlan_vnis");
+    let (l2, l3) = (&vnis[&10100], &vnis[&50001]);
+    assert_all!(
+        !l2.is_l3,
+        l2.import_rts.contains("65001:10100"),
+        l2.export_rts.contains("65001:10100"),
+        l3.is_l3
+    );
+    assert_eqs!(
+        l2.vlan => Some(100),
+        l2.source_interface.as_deref() => Some("lo0.0"),
+        l2.vtep_ip => Some(ip4(192, 0, 2, 10)),
+        l3.vrf.as_deref() => Some("TENANT1"),
+        l3.source_interface.as_deref() => Some("lo0.0"),
+    );
+    assert_render_lines_exact(
+        &lowered,
+        Platform::JuniperJunos,
+        &["set vlans V100 vxlan encapsulate-inner-vlan"],
+    );
+}
+
+#[test]
+fn test_junos_2972_route_filter_per_line_actions_and_longest_match() {
+    let cfg = "\
+set policy-options policy-statement FILTER_IN term T1 from route-filter 10.0.0.0/8 orlonger accept
+set policy-options policy-statement FILTER_IN term T1 from route-filter 10.1.0.0/16 exact reject
+set policy-options policy-statement FILTER_IN term T1 from route-filter 10.1.2.0/24 exact accept
+";
+    let lowered = lower_junos(cfg);
+    let pol = &lowered.neutral.policy.route_policies["FILTER_IN"];
+    // Longest-match order: /24 (Permit) -> /16 (Deny) -> /8 (Permit).
+    assert_eq!(pol.statements.len(), 3);
+    assert_eq!(pol.statements[0].action, RoutePolicyAction::Permit);
+    assert_eq!(pol.statements[1].action, RoutePolicyAction::Deny);
+    assert_eq!(pol.statements[2].action, RoutePolicyAction::Permit);
+
+    let p24: IpPrefix = "10.1.2.0/24".parse().unwrap();
+    let p16: IpPrefix = "10.1.0.0/16".parse().unwrap();
+    let p24_other: IpPrefix = "10.2.0.0/24".parse().unwrap();
+
+    // Evaluate statements in order (first match wins, matching Junos longest-match).
+    let eval = |cand: IpPrefix| -> Option<RoutePolicyAction> {
+        for stmt in &pol.statements {
+            let pl = lowered
+                .neutral
+                .policy
+                .prefix_lists
+                .get(&stmt.match_prefix_lists[0])?;
+            if prefix_list_matches(pl, cand) {
+                return Some(stmt.action);
+            }
+        }
+        None
+    };
+
+    assert_eq!(eval(p24), Some(RoutePolicyAction::Permit));
+    assert_eq!(eval(p16), Some(RoutePolicyAction::Deny));
+    assert_eq!(eval(p24_other), Some(RoutePolicyAction::Permit));
+
+    assert_render_lines_contain(
+        &lowered,
+        Platform::JuniperJunos,
+        &["route-filter 10.1.0.0/16 exact reject"],
+    );
+}
+
+#[test]
+fn test_junos_1792_community_regex_translation() {
+    let re_wild = translate_junos_community_regex("65001:*");
+    assert!(!re_wild.contains(' '), "must not contain literal spaces");
+
+    let cfg = "\
+set policy-options community WILD members 65001:*
+set policy-options community CHAR_CLASS members ^6500[1-3]:(100|200)$
+set policy-options community UNDERSCORE members _65009:900_
+";
+    let lowered = lower_junos(cfg);
+    let cls = &lowered.neutral.policy.community_lists;
+    let (wild, cc, us) = (&cls["WILD"], &cls["CHAR_CLASS"], &cls["UNDERSCORE"]);
+    assert_all!(
+        wild.expanded,
+        wild.matches(&str_set(&["65001:42"])),
+        !wild.matches(&str_set(&["65002:42"])),
+        !wild.matches(&str_set(&["165001:42"])),
+        cc.expanded,
+        cc.matches(&str_set(&["65002:200"])),
+        !cc.matches(&str_set(&["65005:200"])),
+        us.expanded,
+        us.matches(&str_set(&["65000:1", "65009:900"])),
+        !us.matches(&str_set(&["65009:9001"])),
+    );
+}
+
+#[test]
+fn test_junos_10400_chassis_fabric_redundancy_and_reth() {
+    let cfg = "\
+set chassis fabric redundancy-mode increased-bandwidth
+set interfaces ge-0/0/0 gigether-options redundant-parent reth0
+set interfaces ge-5/0/0 gigether-options redundant-parent reth0
+set interfaces reth0 unit 0 family inet address 10.10.0.1/24
+";
+    let lowered = lower_junos(cfg);
+    for port in ["ge-0/0/0", "ge-5/0/0"] {
+        assert_eq!(
+            lowered
+                .neutral
+                .interfaces
+                .get(port)
+                .and_then(|i| i.bundle_id()),
+            Some("reth0"),
+            "{port}"
+        );
+    }
+    assert_render_lines_exact(
+        &lowered,
+        Platform::JuniperJunos,
+        &[
+            "set chassis fabric redundancy-mode increased-bandwidth",
+            "set interfaces ge-0/0/0 gigether-options redundant-parent reth0",
+        ],
+    );
+}
+
+#[test]
+fn test_junos_6411_apply_groups_precedence_global_then_group_order() {
+    let cfg_group_order = "\
+set groups G1 system host-name from-g1
+set groups G2 system host-name from-g2
+set apply-groups [ G1 G2 ]
+";
+    let lowered1 = lower_junos(cfg_group_order);
+    assert_eq!(lowered1.neutral.system.hostname.as_deref(), Some("from-g1"));
+
+    let cfg_global_wins = "\
+set system host-name global-host
+set groups G1 system host-name from-g1
+set apply-groups G1
+";
+    let lowered2 = lower_junos(cfg_global_wins);
+    assert_eq!(
+        lowered2.neutral.system.hostname.as_deref(),
+        Some("global-host")
+    );
+}
+
+#[test]
+fn test_junos_3636_unquoted_pipes_and_smart_quotes_in_descriptions() {
+    let cfg = "\
+set interfaces ge-0/0/0 description Core | Link 1
+set interfaces ge-0/0/1 unit 0 description \u{201C}Smart Quoted | Peer\u{201D}
+";
+    let lowered = lower_junos(cfg);
+    for (iface, expected) in [
+        ("ge-0/0/0", Some("Core | Link 1")),
+        ("ge-0/0/1.0", Some("Smart Quoted | Peer")),
+    ] {
+        assert_eq!(
+            lowered
+                .neutral
+                .interfaces
+                .get(iface)
+                .and_then(|i| i.description.as_deref()),
+            expected
+        );
+    }
+}
+
+#[test]
+fn test_junos_5986_rstp_interface_edge_and_all() {
+    let cfg = "\
+set interfaces ge-0/0/1 unit 0 family ethernet-switching interface-mode access
+set interfaces ge-0/0/2 unit 0 family ethernet-switching interface-mode access
+set protocols rstp interface ge-0/0/1.0 edge
+set protocols rstp interface all edge
+";
+    let lowered = lower_junos(cfg);
+    assert_eq!(
+        lowered.neutral.stp().map(|s| s.mode),
+        Some(StpMode::RapidPvst)
+    );
+    for iface in ["ge-0/0/1.0", "ge-0/0/2.0"] {
+        assert!(
+            lowered.neutral.interfaces[iface]
+                .stp()
+                .is_some_and(|s| s.portfast),
+            "{iface}"
+        );
+    }
+}
+
+#[test]
+fn test_junos_6185_static_arp_l2_interface_on_irb() {
+    let cfg = "\
+set interfaces irb unit 10 family inet address 10.10.10.1/24 arp 10.10.10.50 l2-interface xe-0/0/1.0 mac 00:11:22:33:44:55
+";
+    let lowered = lower_junos(cfg);
+    let irb = lowered.neutral.interfaces.get("irb.10").expect("irb.10");
+    assert_eqs!(
+        irb.ipv4_addresses() => vec![v4_pfx("10.10.10.1/24")],
+        irb.static_arp_entries().len() => 1,
+        irb.static_arp_entries()[0].ip => ip4(10, 10, 10, 50),
+        irb.static_arp_entries()[0].mac.as_deref() => Some("00:11:22:33:44:55"),
+        irb.static_arp_entries()[0].l2_interface.as_deref() => Some("xe-0/0/1.0"),
+    );
+    assert!(has_ref(
+        &lowered.neutral,
+        StructureKind::Interface,
+        "xe-0/0/1.0"
+    ));
+    assert_render_lines_contain(
+        &lowered,
+        Platform::JuniperJunos,
+        &["arp 10.10.10.50 l2-interface xe-0/0/1.0"],
+    );
+}
+
+#[test]
+fn test_junos_8321_ospf3_realm_ipv4_unicast_and_ipv6_multicast() {
+    let cfg = "\
+set protocols ospf3 area 0.0.0.0 interface ge-0/0/0.0
+set protocols ospf3 realm ipv4-unicast area 0.0.0.0 interface ge-0/0/1.0
+set protocols ospf3 realm ipv6-multicast area 0.0.0.1 interface ge-0/0/2.0 passive
+";
+    let lowered = lower_junos(cfg);
+    let procs = &lowered.neutral.routing.ospfv3_processes;
+    assert!(procs.iter().any(|p| p.process_id == "default"));
+    assert!(procs.iter().any(|p| p.process_id == "default:ipv4-unicast"));
+    let mcast = procs
+        .iter()
+        .find(|p| p.process_id == "default:ipv6-multicast")
+        .expect("ipv6-multicast realm process");
+    assert!(mcast.passive_interfaces.contains("ge-0/0/2.0"));
+
+    assert_render_lines_contain(
+        &lowered,
+        Platform::JuniperJunos,
+        &[
+            "protocols ospf3 realm ipv4-unicast",
+            "protocols ospf3 realm ipv6-multicast",
+        ],
+    );
+}
+
+#[test]
+fn test_junos_1607_and_1606_isis_bfd_and_hold_time_defaults() {
+    assert_eq!(JUNOS_ISIS_DEFAULT_BFD_MULTIPLIER, 3);
+    assert_eq!(JUNOS_ISIS_DEFAULT_PRIORITY, 64);
+    assert_eq!(junos_isis_default_hold_time_secs(false), 27);
+    assert_eq!(junos_isis_default_hold_time_secs(true), 9);
+
+    let cfg = "\
+set interfaces lo0 unit 0 family iso address 49.0001.0100.0000.0001.00
+set protocols isis interface ge-0/0/0.0 point-to-point
+set protocols isis interface ge-0/0/0.0 level 2 bfd-liveness-detection minimum-interval 100
+set protocols isis interface ge-0/0/1.0 level 2 hold-time 30
+set protocols isis interface ge-0/0/1.0 level 2 priority 100
+";
+    let lowered = lower_junos(cfg);
+    for iface in ["ge-0/0/0.0", "ge-0/0/1.0"] {
+        assert!(
+            lowered.neutral.interfaces[iface].isis().is_some(),
+            "{iface}"
+        );
+    }
+
+    assert_render_lines_contain(
+        &lowered,
+        Platform::JuniperJunos,
+        &[
+            "bfd-liveness-detection minimum-interval 100",
+            "hold-time 30",
+            "priority 100",
+        ],
+    );
+}
+
+#[test]
+fn test_junos_1238_aggregate_route_as_path_aggregator() {
+    let cfg = "\
+set routing-options autonomous-system 65001
+set routing-options aggregate route 10.0.0.0/16 as-path aggregator 65001 192.0.2.1
+set routing-options aggregate route 10.0.0.0/16 discard
+set routing-options aggregate route 10.0.0.0/16 policy AGG_POL
+set policy-options policy-statement AGG_POL term T1 then accept
+";
+    let lowered = lower_junos(cfg);
+    let bgp = &lowered.neutral.routing.bgp_processes[0];
+    assert_eq!(bgp.aggregates.len(), 1);
+    assert_eq!(bgp.aggregates[0].prefix.to_string(), "10.0.0.0/16");
+    assert!(bgp.aggregates[0].summary_only);
+    assert!(crate::common::has_dev_ref(
+        &lowered,
+        StructureKind::RoutePolicy,
+        "AGG_POL"
+    ));
+
+    assert_render_lines_exact(
+        &lowered,
+        Platform::JuniperJunos,
+        &["set routing-options aggregate route 10.0.0.0/16 as-path aggregator 65001 192.0.2.1"],
+    );
+}
+
+#[test]
+fn test_junos_5686_interface_no_traps() {
+    let cfg = "\
+set interfaces ge-0/0/0 no-traps
+set interfaces ge-0/0/0 unit 0 no-traps
+";
+    let lowered = lower_junos(cfg);
+    assert!(lowered.neutral.interfaces.contains_key("ge-0/0/0"));
+    assert!(lowered.neutral.interfaces.contains_key("ge-0/0/0.0"));
+
+    assert_render_lines_exact(
+        &lowered,
+        Platform::JuniperJunos,
+        &[
+            "set interfaces ge-0/0/0 no-traps",
+            "set interfaces ge-0/0/0 unit 0 no-traps",
+        ],
+    );
+}
+
+#[test]
+fn test_junos_10488_route_color_and_color2_attributes() {
+    let cfg = "\
+set routing-options static route 10.99.0.0/16 next-hop 192.0.2.1
+set routing-options static route 10.99.0.0/16 color 100
+set routing-options static route 10.99.0.0/16 color2 200
+set policy-options policy-statement COLOR_POL term T1 from color 100
+set policy-options policy-statement COLOR_POL term T1 then color2 300
+set policy-options policy-statement COLOR_POL term T1 then accept
+";
+    let lowered = lower_junos(cfg);
+    assert_eq!(lowered.neutral.routing.static_routes.len(), 1);
+    assert!(
+        lowered
+            .neutral
+            .policy
+            .route_policies
+            .contains_key("COLOR_POL")
+    );
+
+    assert_render_lines_contain(
+        &lowered,
+        Platform::JuniperJunos,
+        &[
+            "static route 10.99.0.0/16 color 100",
+            "from color 100",
+            "then color2 300",
+        ],
+    );
+}
+
+#[test]
+fn test_junos_6576_vlan_rewrite_translate() {
+    let cfg = "\
+set interfaces ge-0/0/1 unit 0 family ethernet-switching vlan-rewrite translate 100 200
+";
+    let lowered = lower_junos(cfg);
+    let iface = &lowered.neutral.interfaces["ge-0/0/1.0"];
+    assert_eq!(iface.vlan_rewrite(), Some(&VlanRewrite::Swap(100, 200)));
+
+    assert_render_lines_contain(
+        &lowered,
+        Platform::JuniperJunos,
+        &["vlan-rewrite translate 100 200"],
+    );
+}
+
+#[test]
+fn test_junos_4850_logical_tunnel_and_protocols_connections() {
+    let cfg = "\
+set interfaces lt-0/0/0 unit 0 encapsulation ethernet
+set interfaces lt-0/0/0 unit 0 peer-unit 1
+set interfaces lt-0/0/0 unit 0 family inet address 10.0.0.1/30
+set interfaces lt-0/0/0 unit 1 encapsulation ethernet
+set interfaces lt-0/0/0 unit 1 peer-unit 0
+set interfaces lt-0/0/0 unit 1 family inet address 10.0.0.2/30
+set protocols connections interface-switch XC1 interface ge-0/0/1.0
+set protocols connections interface-switch XC1 interface ge-0/0/2.0
+";
+    let lowered = lower_junos(cfg);
+    let peers = &lowered
+        .vendor_ext
+        .as_deref()
+        .expect("vendor_ext")
+        .data()
+        .interface_peers;
+    let bridges = &lowered
+        .neutral
+        .switching
+        .as_deref()
+        .expect("switching")
+        .transparent_bridges;
+    assert!(crate::common::has_dev_ref(
+        &lowered,
+        StructureKind::Interface,
+        "lt-0/0/0.1"
+    ));
+    assert_eqs!(
+        peers.get("lt-0/0/0.0").map(String::as_str) => Some("lt-0/0/0.1"),
+        peers.get("lt-0/0/0.1").map(String::as_str) => Some("lt-0/0/0.0"),
+        bridges.len() => 1,
+        bridges[0].name => "XC1",
+        bridges[0].ingress_iface => "ge-0/0/1.0",
+        bridges[0].egress_iface => "ge-0/0/2.0",
+    );
+    assert_render_lines_contain(
+        &lowered,
+        Platform::JuniperJunos,
+        &[
+            "lt-0/0/0 unit 0 peer-unit 1",
+            "protocols connections interface-switch XC1",
+        ],
+    );
+}
+
+#[test]
+fn test_junos_7950_firewall_filter_from_dscp() {
+    for (tok, expected) in [
+        ("ef", Some(46)),
+        ("af41", Some(34)),
+        ("cs6", Some(48)),
+        ("be", Some(0)),
+        ("46", Some(46)),
+        ("64", None),
+    ] {
+        assert_eq!(parse_junos_dscp(tok), expected, "{tok}");
+    }
+
+    let cfg = "\
+set firewall family inet filter QOS_IN term VOICE from dscp ef
+set firewall family inet filter QOS_IN term VOICE then accept
+set firewall family inet filter QOS_IN term DATA from dscp [ af11 af21 ]
+set firewall family inet filter QOS_IN term DATA then accept
+";
+    let lowered = lower_junos(cfg);
+    let acl = ipv4_acl(&lowered.neutral, "QOS_IN");
+    assert_eq!(acl.lines.len(), 2);
+    assert_eq!(acl.lines[0].action, AclAction::Permit);
+
+    assert_render_lines_contain(
+        &lowered,
+        Platform::JuniperJunos,
+        &["from dscp ef", "from dscp [ af11 af21 ]"],
+    );
+}
+
+#[test]
+fn test_junos_2837_applications_and_application_sets_in_ir() {
+    let cfg = "\
+set applications application CUSTOM_HTTPS protocol tcp
+set applications application CUSTOM_HTTPS destination-port 8443
+set applications application CUSTOM_DNS protocol udp
+set applications application CUSTOM_DNS destination-port 53
+set applications application-set WEB_APPS application CUSTOM_HTTPS
+set applications application-set WEB_APPS application CUSTOM_DNS
+";
+    let lowered = lower_junos(cfg);
+    let https = svc_group(&lowered.neutral, "CUSTOM_HTTPS");
+    assert_eqs!(
+        https.entries.len() => 1,
+        https.entries[0].protocol => IpProtocol::Tcp,
+        https.entries[0].dst_ports => vec![PortRange::single(8443)],
+        app_group(&lowered.neutral, "WEB_APPS").members => strs(&["CUSTOM_HTTPS", "CUSTOM_DNS"]),
+    );
+    assert_defs(
+        &lowered.neutral,
+        &[
+            (StructureKind::ServiceObjectGroup, "CUSTOM_HTTPS"),
+            (StructureKind::ServiceObjectGroup, "WEB_APPS"),
+        ],
+    );
+    assert_render_lines_exact(
+        &lowered,
+        Platform::JuniperJunos,
+        &[
+            "set applications application CUSTOM_HTTPS protocol tcp",
+            "set applications application-set WEB_APPS application CUSTOM_HTTPS",
+        ],
+    );
+}
+
+#[test]
+fn test_junos_bgp_10535_7611_10482_4297_5631_codec_wiring_and_roundtrip() {
+    let cfg = "\
+set routing-options autonomous-system 65001
+set routing-options router-id 10.0.0.1
+set routing-options resolution rib inet.0 import RES_POL
+set policy-options policy-statement P_BLOCK term T1 then reject
+set policy-options policy-statement P_CALLER term T1 from policy ( ! P_BLOCK )
+set policy-options policy-statement P_CALLER term T1 then accept
+set policy-options policy-statement RES_POL term T1 then accept
+set protocols bgp group EBGP type external
+set protocols bgp group EBGP peer-as 65002
+set protocols bgp group EBGP neighbor 192.0.2.2 peer-as 65002
+set protocols bgp group EBGP neighbor 192.0.2.3 advertise-peer-as
+";
+    let lowered = lower_junos(cfg);
+    assert_zero_residual(&lowered, "junos bgp");
+    let bgp = bgp0(&lowered.neutral);
+    let (n2, n3) = (
+        &bgp.neighbors[&ip4(192, 0, 2, 2)],
+        &bgp.neighbors[&ip4(192, 0, 2, 3)],
+    );
+    assert_all!(
+        bgp.deterministic_med,
+        bgp.export_active_rib_routes,
+        !n2.advertise_peer_as,
+        n2.suppress_peer_as_on_export,
+        n3.advertise_peer_as,
+        !n3.suppress_peer_as_on_export,
+    );
+    assert_eqs!(
+        bgp.resolution_import_policy.as_deref() => Some("RES_POL"),
+        lowered.neutral.policy.route_policies["P_CALLER"].statements[0].match_policies => vec!["! P_BLOCK"],
+    );
+    assert_render_lines_exact(
+        &lowered,
+        Platform::JuniperJunos,
+        &["set routing-options resolution rib inet.0 import RES_POL"],
+    );
+    assert_render_lines_contain(
+        &lowered,
+        Platform::JuniperJunos,
+        &[
+            "from policy ( ! P_BLOCK )",
+            "neighbor 192.0.2.3 advertise-peer-as",
+        ],
+    );
+    let (_, re) = render_and_relower(&lowered, Platform::JuniperJunos);
+    assert_eqs!(
+        lowered.neutral.routing.bgp_processes => re.neutral.routing.bgp_processes,
+        lowered.neutral.policy.route_policies["P_CALLER"] => re.neutral.policy.route_policies["P_CALLER"],
+    );
+}

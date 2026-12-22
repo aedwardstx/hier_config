@@ -3,15 +3,20 @@
 use std::collections::BTreeSet;
 use std::sync::{Arc, OnceLock};
 
-use hier_config_core::models::{Platform, TagRule};
+use hier_config_core::models::TagRule;
 use hier_config_core::tree::Tree;
+use hier_config_questions_core::DifferentialReachabilityQuestion;
+use hier_config_topology::NetworkSnapshot;
 use pyo3::exceptions::PyTypeError;
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyTuple, PyType};
 
 use crate::base::{PyHConfigBase, extract_strings, parse_match_rules_seq};
-use crate::errors::to_py_err;
+use crate::errors::{lower_err_to_py, to_py_err};
+use crate::neutral::parse_platform_arg;
+use crate::questions::{PyAnswerTable, build_header_constraint, question_err_to_py};
 use crate::root::{PyHConfig, create_py_hconfig};
+use crate::topology::PyNetworkSnapshot;
 use crate::tree::PyRwLockExt;
 
 pub(crate) fn parse_tag_rules_seq(
@@ -37,31 +42,28 @@ pub(crate) fn parse_tag_rules_seq(
 }
 
 fn parse_tags_arg(val: Option<&Bound<'_, PyAny>>) -> PyResult<Vec<String>> {
-    let Some(v) = val else {
-        return Ok(Vec::new());
-    };
-    if v.is_none() {
-        return Ok(Vec::new());
+    match val.filter(|v| !v.is_none()) {
+        Some(v) => extract_strings(v),
+        None => Ok(Vec::new()),
     }
-    extract_strings(v)
 }
 
-fn parse_platform_arg(platform_val: &Bound<'_, PyAny>) -> PyResult<Platform> {
-    if let Ok(val) = platform_val.getattr("value")
-        && let Ok(s) = val.extract::<String>()
-    {
-        return s.parse::<Platform>().map_err(|e| {
-            pyo3::exceptions::PyValueError::new_err(format!("unknown platform '{s}': {e}"))
-        });
-    }
-    if let Ok(s) = platform_val.extract::<String>() {
-        return s.parse::<Platform>().map_err(|e| {
-            pyo3::exceptions::PyValueError::new_err(format!("unknown platform '{s}': {e}"))
-        });
-    }
-    Err(PyTypeError::new_err(
-        "expected Platform enum or str for platform",
-    ))
+fn filtered_config_text(
+    py: Python<'_>,
+    hconfig: &Py<PyHConfig>,
+    include_tags: Option<&Bound<'_, PyAny>>,
+    exclude_tags: Option<&Bound<'_, PyAny>>,
+) -> PyResult<String> {
+    let inc = parse_tags_arg(include_tags)?;
+    let exc = parse_tags_arg(exclude_tags)?;
+    let base = hconfig.bind(py).extract::<PyRef<'_, PyHConfigBase>>()?;
+    let shared_tree = Arc::clone(&base.tree);
+    py.detach(move || {
+        let tree = shared_tree.tree.read_py()?;
+        let inc_refs: Vec<&str> = inc.iter().map(String::as_str).collect();
+        let exc_refs: Vec<&str> = exc.iter().map(String::as_str).collect();
+        Ok::<String, PyErr>(tree.rendered_text_by_tags(&inc_refs, &exc_refs))
+    })
 }
 
 /// Builds a Python `IncompatibleDriverError`, which is defined in
@@ -158,6 +160,39 @@ pub struct PyWorkflowRemediation {
     pub(crate) plugins: Py<PyTuple>,
     pub(crate) remediation_config: OnceLock<Py<PyHConfig>>,
     pub(crate) rollback_config: OnceLock<Py<PyHConfig>>,
+}
+
+impl PyWorkflowRemediation {
+    fn compute_delta_config(&self, py: Python<'_>, forward: bool) -> PyResult<Py<PyHConfig>> {
+        let running_bound = self.running_config.bind(py);
+        let generated_bound = self.generated_config.bind(py);
+        let running_base = running_bound.extract::<PyRef<'_, PyHConfigBase>>()?;
+        let generated_base = generated_bound.extract::<PyRef<'_, PyHConfigBase>>()?;
+
+        running_base.tree.sync_rules(py)?;
+        generated_base.tree.sync_rules(py)?;
+
+        let platform = running_base.tree.platform;
+        let running_tree = Arc::clone(&running_base.tree);
+        let generated_tree = Arc::clone(&generated_base.tree);
+
+        let delta_tree = py.detach(move || {
+            let r_tree = running_tree.tree.read_py()?;
+            let g_tree = generated_tree.tree.read_py()?;
+            let (from, to) = if forward {
+                (&*r_tree, &*g_tree)
+            } else {
+                (&*g_tree, &*r_tree)
+            };
+            let mut delta =
+                hier_config_core::remediation::config_to_get_to(from, to).map_err(to_py_err)?;
+            delta.set_order_weight();
+            Ok::<Tree, PyErr>(delta)
+        })?;
+
+        let driver_obj = running_bound.getattr("driver")?.unbind();
+        create_py_hconfig(py, delta_tree, platform, driver_obj)
+    }
 }
 
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
@@ -360,29 +395,7 @@ impl PyWorkflowRemediation {
             return Ok(rem.clone_ref(py));
         }
 
-        let running_bound = self.running_config.bind(py);
-        let generated_bound = self.generated_config.bind(py);
-        let running_base = running_bound.extract::<PyRef<'_, PyHConfigBase>>()?;
-        let generated_base = generated_bound.extract::<PyRef<'_, PyHConfigBase>>()?;
-
-        running_base.tree.sync_rules(py)?;
-        generated_base.tree.sync_rules(py)?;
-
-        let platform = running_base.tree.platform;
-        let running_tree = Arc::clone(&running_base.tree);
-        let generated_tree = Arc::clone(&generated_base.tree);
-
-        let delta_tree = py.detach(move || {
-            let r_tree = running_tree.tree.read_py()?;
-            let g_tree = generated_tree.tree.read_py()?;
-            let mut rem = hier_config_core::remediation::config_to_get_to(&r_tree, &g_tree)
-                .map_err(to_py_err)?;
-            rem.set_order_weight();
-            Ok::<Tree, PyErr>(rem)
-        })?;
-
-        let driver_obj = running_bound.getattr("driver")?.unbind();
-        let hconfig = create_py_hconfig(py, delta_tree, platform, driver_obj)?;
+        let hconfig = self.compute_delta_config(py, true)?;
 
         // Driver-level transforms (#180), then user plugins (#181).
         let bound = hconfig.bind(py);
@@ -408,29 +421,7 @@ impl PyWorkflowRemediation {
             return Ok(roll.clone_ref(py));
         }
 
-        let running_bound = self.running_config.bind(py);
-        let generated_bound = self.generated_config.bind(py);
-        let running_base = running_bound.extract::<PyRef<'_, PyHConfigBase>>()?;
-        let generated_base = generated_bound.extract::<PyRef<'_, PyHConfigBase>>()?;
-
-        running_base.tree.sync_rules(py)?;
-        generated_base.tree.sync_rules(py)?;
-
-        let platform = running_base.tree.platform;
-        let running_tree = Arc::clone(&running_base.tree);
-        let generated_tree = Arc::clone(&generated_base.tree);
-
-        let delta_tree = py.detach(move || {
-            let r_tree = running_tree.tree.read_py()?;
-            let g_tree = generated_tree.tree.read_py()?;
-            let mut roll = hier_config_core::remediation::config_to_get_to(&g_tree, &r_tree)
-                .map_err(to_py_err)?;
-            roll.set_order_weight();
-            Ok::<Tree, PyErr>(roll)
-        })?;
-
-        let driver_obj = running_bound.getattr("driver")?.unbind();
-        let hconfig = create_py_hconfig(py, delta_tree, platform, driver_obj)?;
+        let hconfig = self.compute_delta_config(py, false)?;
         let _ = self.rollback_config.set(hconfig.clone_ref(py));
         Ok(self.rollback_config.get().unwrap().clone_ref(py))
     }
@@ -477,19 +468,8 @@ impl PyWorkflowRemediation {
         #[gen_stub(override_type(type_repr="collections.abc.Iterable[str] | None", imports=("collections.abc")))]
         exclude_tags: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<String> {
-        let inc = parse_tags_arg(include_tags)?;
-        let exc = parse_tags_arg(exclude_tags)?;
         let rem_hconfig = self.remediation_config(py)?;
-        let rem_bound = rem_hconfig.bind(py);
-        let rem_base = rem_bound.extract::<PyRef<'_, PyHConfigBase>>()?;
-        let rem_tree = Arc::clone(&rem_base.tree);
-        let text = py.detach(move || {
-            let tree = rem_tree.tree.read_py()?;
-            let inc_refs: Vec<&str> = inc.iter().map(String::as_str).collect();
-            let exc_refs: Vec<&str> = exc.iter().map(String::as_str).collect();
-            Ok::<String, PyErr>(tree.rendered_text_by_tags(&inc_refs, &exc_refs))
-        })?;
-        Ok(text)
+        filtered_config_text(py, &rem_hconfig, include_tags, exclude_tags)
     }
 
     #[pyo3(signature = (include_tags = None, exclude_tags = None))]
@@ -532,19 +512,8 @@ impl PyWorkflowRemediation {
         #[gen_stub(override_type(type_repr="collections.abc.Iterable[str] | None", imports=("collections.abc")))]
         exclude_tags: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<String> {
-        let inc = parse_tags_arg(include_tags)?;
-        let exc = parse_tags_arg(exclude_tags)?;
         let roll_hconfig = self.rollback_config(py)?;
-        let roll_bound = roll_hconfig.bind(py);
-        let roll_base = roll_bound.extract::<PyRef<'_, PyHConfigBase>>()?;
-        let roll_tree = Arc::clone(&roll_base.tree);
-        let text = py.detach(move || {
-            let tree = roll_tree.tree.read_py()?;
-            let inc_refs: Vec<&str> = inc.iter().map(String::as_str).collect();
-            let exc_refs: Vec<&str> = exc.iter().map(String::as_str).collect();
-            Ok::<String, PyErr>(tree.rendered_text_by_tags(&inc_refs, &exc_refs))
-        })?;
-        Ok(text)
+        filtered_config_text(py, &roll_hconfig, include_tags, exclude_tags)
     }
 
     #[pyo3(signature = (include_tags = None, exclude_tags = None))]
@@ -559,6 +528,106 @@ impl PyWorkflowRemediation {
         exclude_tags: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<String> {
         self.rollback_text(py, include_tags, exclude_tags)
+    }
+
+    /// Computes symbolic differential reachability between `running_config` and
+    /// `running_config.future(remediation_config)` to preview the blast radius of
+    /// applying this workflow's remediation.
+    ///
+    /// When `context_snapshot` is provided, its peer devices, hosts, and Layer 1
+    /// links are cloned into both reference and candidate snapshots with
+    /// `device_name` replaced by the before/after configurations.
+    #[pyo3(signature = (
+        device_name = "device",
+        *,
+        context_snapshot = None,
+        src_ips = None,
+        dst_ips = None,
+        ip_protocols = None,
+        src_ports = None,
+        dst_ports = None,
+        ip_version = None,
+        max_hops = None,
+        max_bdd_nodes = None,
+    ))]
+    #[allow(clippy::too_many_arguments)]
+    #[gen_stub(override_return_type(type_repr="AnswerTable", imports=()))]
+    pub fn differential_reachability(
+        &self,
+        py: Python<'_>,
+        #[gen_stub(override_type(type_repr="str", imports=()))] device_name: &str,
+        #[gen_stub(override_type(type_repr="NetworkSnapshot | None", imports=()))]
+        context_snapshot: Option<&PyNetworkSnapshot>,
+        #[gen_stub(override_type(type_repr="list[str] | None", imports=()))] src_ips: Option<
+            Vec<String>,
+        >,
+        #[gen_stub(override_type(type_repr="list[str] | None", imports=()))] dst_ips: Option<
+            Vec<String>,
+        >,
+        #[gen_stub(override_type(type_repr="list[int] | None", imports=()))] ip_protocols: Option<
+            Vec<u8>,
+        >,
+        #[gen_stub(override_type(type_repr="list[int] | None", imports=()))] src_ports: Option<
+            Vec<u16>,
+        >,
+        #[gen_stub(override_type(type_repr="list[int] | None", imports=()))] dst_ports: Option<
+            Vec<u16>,
+        >,
+        #[gen_stub(override_type(type_repr="int | None", imports=()))] ip_version: Option<u8>,
+        #[gen_stub(override_type(type_repr="int | None", imports=()))] max_hops: Option<usize>,
+        #[gen_stub(override_type(type_repr="int | None", imports=()))] max_bdd_nodes: Option<usize>,
+    ) -> PyResult<PyAnswerTable> {
+        let headers = build_header_constraint(
+            src_ips,
+            dst_ips,
+            ip_protocols,
+            src_ports,
+            dst_ports,
+            ip_version,
+        )?;
+        let mut question = DifferentialReachabilityQuestion::new().with_headers(headers);
+        if let Some(hops) = max_hops {
+            question = question.with_max_hops(hops);
+        }
+        if let Some(limit) = max_bdd_nodes {
+            question = question.with_max_bdd_nodes(limit);
+        }
+
+        let rem_hconfig = self.remediation_config(py)?;
+        let running_bound = self.running_config.bind(py);
+        let rem_bound = rem_hconfig.bind(py);
+        let running_base = running_bound.extract::<PyRef<'_, PyHConfigBase>>()?;
+        let rem_base = rem_bound.extract::<PyRef<'_, PyHConfigBase>>()?;
+        running_base.tree.sync_rules(py)?;
+        rem_base.tree.sync_rules(py)?;
+
+        let running_tree = Arc::clone(&running_base.tree);
+        let rem_tree = Arc::clone(&rem_base.tree);
+        let base_snapshot = match context_snapshot {
+            Some(ctx) => (*ctx.snapshot_clone()?).clone(),
+            None => NetworkSnapshot::new(),
+        };
+        let device_key = device_name.to_owned();
+
+        let table = py.detach(move || {
+            let r_tree = running_tree.tree.read_py()?;
+            let delta_tree = rem_tree.tree.read_py()?;
+            let (future_tree, _) =
+                hier_config_core::remediation::future_with_report(&r_tree, &delta_tree, false)
+                    .map_err(to_py_err)?;
+            let ref_device = hier_config_codecs::lower_tree(&r_tree).map_err(lower_err_to_py)?;
+            let cand_device =
+                hier_config_codecs::lower_tree(&future_tree).map_err(lower_err_to_py)?;
+            let ref_snap = base_snapshot
+                .clone()
+                .with_device(device_key.clone(), ref_device);
+            let cand_snap = base_snapshot.with_device(device_key, cand_device);
+            question
+                .execute_snapshots(&ref_snap, &cand_snap)
+                .map_err(question_err_to_py)
+        })?;
+
+        Ok(PyAnswerTable::from_table(table))
     }
 
     #[gen_stub(skip)]

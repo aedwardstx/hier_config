@@ -1,0 +1,473 @@
+{
+  "schema_version": 1,
+  "name": "topology_sessions_specifiers_deep_mcdc",
+  "description": "Multi-vendor L1/L2/L3/overlay topology exercising VLAN rewrite (swap/push/pop), LAG + MLAG peer-link, STP tie-breakers & failover, FHRP VRRP/HSRP priority & IP tie-break, GRE/IPsec p2p + PSK/shutdown/GRE-only/missing-peer + DMVPN multipoint overlay, VXLAN L2/L3 VNI, OperationalFactBundle (LLDP/ARP/MAC/oper-down), BGP & OSPF incompatibility matrix, and full specifiers.rs grammar with 3 MC/DC perturbations.",
+  "provenance": {
+    "source": "native",
+    "license": "Apache-2.0"
+  },
+  "require_identical_neutral_emit": false,
+  "devices": [
+    {
+      "name": "sw-agg1",
+      "platform": "ARISTA_EOS",
+      "config": "hostname sw-agg1\nvlan 10\n  name USERS\nvlan 20\n  name SERVERS\nvlan 100\n  name OUTER_QINQ\nvlan 4094\n  name MLAG_PEER\nvrf instance TENANT1\n  rd 10.50.0.1:50001\n  route-target import 65001:50001\n  route-target export 65001:50001\nspanning-tree mode rapid-pvst\nspanning-tree vlan 10 priority 4096\nspanning-tree vlan 20 priority 4096\ninterface Loopback0\n  ip address 10.50.0.1/32\n  ipv6 address 2001:db8:50::1/128\ninterface Port-Channel10\n  switchport mode trunk\n  switchport trunk allowed vlan 10,20\n  mlag 10\ninterface Port-Channel100\n  switchport mode trunk\n  switchport trunk allowed vlan 10,20,4094\ninterface Ethernet1\n  channel-group 10 mode active\ninterface Ethernet2\n  channel-group 100 mode active\ninterface Ethernet3\n  no switchport\n  ip address 10.50.101.1/30\ninterface Ethernet4\n  switchport mode trunk\n  switchport trunk allowed vlan 10,100\n  switchport vlan mapping 100 10\ninterface Ethernet5\n  switchport mode access\n  switchport access vlan 10\ninterface Vlan10\n  ip address 10.50.10.1/24\n  vrrp 10 ipv4 10.50.10.254\n  vrrp 10 priority-level 150\ninterface Vlan20\n  ip address 10.50.20.1/24\n  vrrp 20 ipv4 10.50.20.254\n  vrrp 20 priority-level 100\ninterface Vlan4094\n  ip address 10.255.254.1/30\ninterface Vxlan1\n  vxlan source-interface Loopback0\n  vxlan udp-port 4789\n  vxlan vlan 10 vni 10010\n  vxlan vrf TENANT1 vni 50001\n  vxlan flood vtep 10.50.0.2\nmlag configuration\n  domain-id AGG-MLAG\n  local-interface Vlan4094\n  peer-address 10.255.254.2\n  peer-link Port-Channel100\nip routing vrf TENANT1\n"
+    },
+    {
+      "name": "sw-agg2",
+      "platform": "ARISTA_EOS",
+      "config": "hostname sw-agg2\nvlan 10\n  name USERS\nvlan 20\n  name SERVERS\nvlan 4094\n  name MLAG_PEER\nvrf instance TENANT1\n  rd 10.50.0.2:50001\n  route-target import 65001:50001\n  route-target export 65001:50001\nspanning-tree mode rapid-pvst\nspanning-tree vlan 10 priority 8192\nspanning-tree vlan 20 priority 8192\ninterface Loopback0\n  ip address 10.50.0.2/32\n  ipv6 address 2001:db8:50::2/128\ninterface Port-Channel10\n  switchport mode trunk\n  switchport trunk allowed vlan 10,20\n  mlag 10\ninterface Port-Channel100\n  switchport mode trunk\n  switchport trunk allowed vlan 10,20,4094\ninterface Ethernet1\n  channel-group 10 mode active\ninterface Ethernet2\n  channel-group 100 mode active\ninterface Ethernet3\n  no switchport\n  ip address 10.50.102.1/30\ninterface Vlan10\n  ip address 10.50.10.2/24\n  vrrp 10 ipv4 10.50.10.254\n  vrrp 10 priority-level 120\ninterface Vlan20\n  ip address 10.50.20.2/24\n  vrrp 20 ipv4 10.50.20.254\n  vrrp 20 priority-level 100\ninterface Vlan4094\n  ip address 10.255.254.2/30\ninterface Vxlan1\n  vxlan source-interface Loopback0\n  vxlan udp-port 4789\n  vxlan vlan 10 vni 10010\n  vxlan vrf TENANT1 vni 50001\n  vxlan flood vtep 10.50.0.1\nmlag configuration\n  domain-id AGG-MLAG\n  local-interface Vlan4094\n  peer-address 10.255.254.1\n  peer-link Port-Channel100\nip routing vrf TENANT1\n"
+    },
+    {
+      "name": "sw-acc1",
+      "platform": "CISCO_IOS",
+      "config": "hostname sw-acc1\nvlan 10\n  name USERS\nvlan 20\n  name SERVERS\nspanning-tree mode rapid-pvst\nspanning-tree vlan 10 priority 32768\nspanning-tree vlan 20 priority 32768\ninterface Port-channel10\n  switchport mode trunk\n  switchport trunk allowed vlan 10,20\ninterface GigabitEthernet0/1\n  channel-group 10 mode active\ninterface GigabitEthernet0/2\n  channel-group 10 mode active\ninterface GigabitEthernet0/3\n  switchport mode access\n  switchport access vlan 10\n  switchport vlan mapping dot1q-tunnel 10\ninterface GigabitEthernet0/4\n  switchport mode trunk\n  switchport trunk allowed vlan 20\n  switchport vlan mapping 200 20\ninterface GigabitEthernet0/5\n  switchport mode access\n  switchport access vlan 10\ninterface Vlan10\n  ip address 10.50.10.3 255.255.255.0\n  standby 1 ip 10.50.10.253\n  standby 1 priority 110\n"
+    },
+    {
+      "name": "rtr-ios1",
+      "platform": "CISCO_IOS",
+      "config": "hostname rtr-ios1\nip access-list extended EDGE_IN_V4\n  10 permit tcp any any eq 443\n  20 permit ip any any\nip access-list extended EDGE_OUT_V4\n  10 permit ip any any\nipv6 access-list EDGE_IN_V6\n  permit tcp any any eq 443\n  permit ipv6 any any\nipv6 access-list EDGE_OUT_V6\n  permit ipv6 any any\ninterface Loopback0\n  ip address 10.50.0.11 255.255.255.255\n  ipv6 address 2001:db8:50::11/128\ninterface Loopback1\n  ip address 10.50.1.11 255.255.255.255\ninterface Loopback2\n  ip address 10.50.2.11 255.255.255.255\ninterface Loopback3\n  ip address 10.50.3.11 255.255.255.255\ninterface Loopback6\n  ip address 10.50.6.11 255.255.255.255\ninterface GigabitEthernet0/0\n  ip address 10.50.112.1 255.255.255.252\n  ipv6 address 2001:db8:112::1/64\n  mtu 1500\n  ip access-group EDGE_IN_V4 in\n  ip access-group EDGE_OUT_V4 out\n  ipv6 traffic-filter EDGE_IN_V6 in\n  ipv6 traffic-filter EDGE_OUT_V6 out\n  ip ospf network point-to-point\ninterface GigabitEthernet0/1\n  ip address 10.50.113.1 255.255.255.252\n  mtu 1500\n  ip ospf hello-interval 5\ninterface GigabitEthernet0/2\n  ip address 10.50.114.1 255.255.255.252\n  mtu 1400\ninterface GigabitEthernet0/3\n  ip address 10.50.115.1 255.255.255.252\n  ip ospf priority 0\ninterface GigabitEthernet0/4\n  ip address 10.50.116.1 255.255.255.252\ninterface GigabitEthernet0/5\n  ip address 10.50.101.2 255.255.255.252\ninterface GigabitEthernet0/6\n  ip address 10.50.10.4 255.255.255.0\n  standby 1 ip 10.50.10.253\n  standby 1 priority 90\ninterface Tunnel0\n  ip address 10.90.0.1 255.255.255.252\n  ipv6 address 2001:db8:90::1/64\n  tunnel source 10.50.0.11\n  tunnel destination 10.50.0.12\n  tunnel key 100\n  tunnel protection ipsec profile CORP-IPSEC\n  tunnel ipsec pre-shared-key SecretKey1\ninterface Tunnel1\n  ip address 10.91.0.1 255.255.255.252\n  tunnel source 10.50.1.11\n  tunnel destination 10.50.1.12\n  tunnel key 101\n  tunnel protection ipsec profile CORP-IPSEC\n  tunnel ipsec pre-shared-key KeyAlpha\ninterface Tunnel2\n  ip address 10.92.0.1 255.255.255.252\n  tunnel source 10.50.2.11\n  tunnel destination 10.50.2.12\n  tunnel key 102\n  tunnel protection ipsec profile CORP-IPSEC\n  tunnel ipsec pre-shared-key KeyBeta\ninterface Tunnel3\n  ip address 10.93.0.1 255.255.255.252\n  tunnel source 10.50.3.11\n  tunnel destination 10.50.3.12\n  tunnel key 103\n  tunnel protection ipsec profile CORP-IPSEC\ninterface Tunnel4\n  ip address 10.94.0.1 255.255.255.252\n  tunnel source 10.50.0.11\n  tunnel destination 198.51.100.200\n  tunnel protection ipsec profile CORP-IPSEC\ninterface Tunnel5\n  ip address 10.99.0.1 255.255.255.0\n  ipv6 address 2001:db8:99::1/64\n  tunnel source 10.50.0.11\n  tunnel mode gre multipoint\n  tunnel key 500\ninterface Tunnel6\n  ip address 10.96.0.1 255.255.255.252\n  tunnel source 10.50.6.11\n  tunnel destination 10.50.6.12\n  tunnel key 106\n  tunnel protection ipsec profile CORP-IPSEC\n  tunnel ipsec pre-shared-key KeyGamma\nrouter ospf 1\n  router-id 10.50.0.11\n  passive-interface GigabitEthernet0/5\n  network 10.50.0.11 0.0.0.0 area 0\n  network 10.50.1.11 0.0.0.0 area 0\n  network 10.50.2.11 0.0.0.0 area 0\n  network 10.50.112.0 0.0.0.3 area 0\n  network 10.50.113.0 0.0.0.3 area 0\n  network 10.50.114.0 0.0.0.3 area 0\n  network 10.50.115.0 0.0.0.3 area 0\n  network 10.50.116.0 0.0.0.3 area 0\n  network 10.50.101.0 0.0.0.3 area 0\nrouter bgp 65101\n  bgp router-id 10.50.0.11\n  neighbor 10.50.112.2 remote-as 65102\n  neighbor 10.50.113.2 remote-as 65999\n  neighbor 10.50.114.2 remote-as 65103\n  neighbor 10.50.114.2 shutdown\n  neighbor 10.50.115.2 remote-as 65103\n  neighbor 10.50.115.2 password Md5Wrong\n  neighbor 10.50.0.12 remote-as 65102\n  neighbor 10.50.0.12 update-source Loopback0\n  neighbor 198.51.100.254 remote-as 65998\n  neighbor 10.50.10.3 remote-as 65199\n  neighbor 10.50.116.2 description missing-remote-as\n"
+    },
+    {
+      "name": "rtr-ios2",
+      "platform": "CISCO_IOS",
+      "config": "hostname rtr-ios2\ninterface Loopback0\n  ip address 10.50.0.12 255.255.255.255\n  ipv6 address 2001:db8:50::12/128\ninterface Loopback1\n  ip address 10.50.1.12 255.255.255.255\ninterface Loopback2\n  ip address 10.50.2.12 255.255.255.255\ninterface Loopback3\n  ip address 10.50.3.12 255.255.255.255\ninterface Loopback6\n  ip address 10.50.6.12 255.255.255.255\ninterface GigabitEthernet0/0\n  ip address 10.50.112.2 255.255.255.252\n  ipv6 address 2001:db8:112::2/64\n  mtu 1500\n  ip ospf network point-to-point\ninterface GigabitEthernet0/1\n  ip address 10.50.113.2 255.255.255.252\n  mtu 1500\n  ip ospf hello-interval 10\ninterface GigabitEthernet0/2\n  ip address 10.50.114.2 255.255.255.252\n  mtu 1500\ninterface GigabitEthernet0/3\n  ip address 10.50.116.2 255.255.255.248\ninterface GigabitEthernet0/4\n  ip address 10.50.102.2 255.255.255.252\ninterface Tunnel0\n  ip address 10.90.0.2 255.255.255.252\n  ipv6 address 2001:db8:90::2/64\n  tunnel source 10.50.0.12\n  tunnel destination 10.50.0.11\n  tunnel key 100\n  tunnel protection ipsec profile CORP-IPSEC\n  tunnel ipsec pre-shared-key SecretKey1\ninterface Tunnel1\n  ip address 10.91.0.2 255.255.255.252\n  tunnel source 10.50.1.12\n  tunnel destination 10.50.1.11\n  tunnel key 101\n  tunnel protection ipsec profile CORP-IPSEC\n  tunnel ipsec pre-shared-key KeyMismatch\ninterface Tunnel2\n  ip address 10.92.0.2 255.255.255.252\n  tunnel source 10.50.2.12\n  tunnel destination 10.50.2.11\n  tunnel key 102\n  tunnel protection ipsec profile CORP-IPSEC\n  tunnel ipsec pre-shared-key KeyBeta\n  shutdown\ninterface Tunnel3\n  ip address 10.93.0.2 255.255.255.252\n  tunnel source 10.50.3.12\n  tunnel destination 10.50.3.11\n  tunnel key 103\ninterface Tunnel5\n  ip address 10.99.0.2 255.255.255.0\n  ipv6 address 2001:db8:99::2/64\n  tunnel source 10.50.0.12\n  tunnel destination 10.50.0.11\n  tunnel key 500\ninterface Tunnel6\n  ip address 10.96.0.2 255.255.255.252\n  tunnel source 10.50.6.12\n  tunnel destination 10.50.6.11\n  tunnel key 999\n  tunnel protection ipsec profile CORP-IPSEC\n  tunnel ipsec pre-shared-key KeyGamma\nrouter ospf 1\n  router-id 10.50.0.12\n  network 10.50.0.12 0.0.0.0 area 0\n  network 10.50.1.12 0.0.0.0 area 0\n  network 10.50.2.12 0.0.0.0 area 0\n  network 10.50.112.0 0.0.0.3 area 0\n  network 10.50.113.0 0.0.0.3 area 0\n  network 10.50.114.0 0.0.0.3 area 10\n  network 10.50.116.0 0.0.0.7 area 0\nrouter bgp 65102\n  bgp router-id 10.50.0.12\n  neighbor 10.50.112.1 remote-as 65101\n  neighbor 10.50.113.1 remote-as 65101\n  neighbor 10.50.0.11 remote-as 65101\n  neighbor 10.50.0.11 update-source Loopback0\n"
+    },
+    {
+      "name": "rtr-ios3",
+      "platform": "CISCO_IOS",
+      "config": "hostname rtr-ios3\ninterface Loopback0\n  ip address 10.50.0.13 255.255.255.255\ninterface GigabitEthernet0/0\n  ip address 10.50.115.2 255.255.255.252\n  ip ospf priority 0\ninterface GigabitEthernet0/1\n  ip address 10.50.123.1 255.255.255.252\n  ip ospf network broadcast\ninterface Tunnel5\n  ip address 10.99.0.3 255.255.255.0\n  ipv6 address 2001:db8:99::3/64\n  tunnel source 10.50.0.13\n  tunnel mode gre multipoint\n  tunnel key 500\nrouter ospf 1\n  router-id 10.50.0.13\n  network 10.50.0.13 0.0.0.0 area 0\n  network 10.50.115.0 0.0.0.3 area 0\n  network 10.50.123.0 0.0.0.3 area 0\nrouter bgp 65103\n  bgp router-id 10.50.0.13\n  neighbor 10.50.115.1 remote-as 65101\n  neighbor 10.50.115.1 password Md5Right\n"
+    },
+    {
+      "name": "rtr-junos1",
+      "platform": "JUNIPER_JUNOS",
+      "config": "set system host-name rtr-junos1\nset interfaces ge-0/0/0 unit 0 family inet address 10.50.123.2/30\nset interfaces ge-0/0/1 unit 0 family inet address 10.50.124.2/30\nset interfaces ge-0/0/2 unit 0 input-vlan-map pop\nset interfaces ge-0/0/2 unit 0 family ethernet-switching interface-mode trunk\nset interfaces ge-0/0/2 unit 0 family ethernet-switching vlan members 10\nset interfaces ge-0/0/3 unit 0 input-vlan-map swap\nset interfaces ge-0/0/3 unit 0 input-vlan-map vlan-id 20\nset interfaces ge-0/0/3 unit 0 family ethernet-switching interface-mode trunk\nset interfaces ge-0/0/3 unit 0 family ethernet-switching vlan members 20\nset interfaces lo0 unit 0 family inet address 10.50.0.14/32\nset vlans V10 vlan-id 10\nset vlans V20 vlan-id 20\nset protocols ospf area 0.0.0.0 interface ge-0/0/0.0 interface-type p2p\nset protocols ospf area 0.0.0.0 interface lo0.0\n"
+    }
+  ],
+  "layer1_edges": [
+    { "node1": "sw-agg1", "iface1": "Ethernet2", "node2": "sw-agg2", "iface2": "Ethernet2" },
+    { "node1": "sw-agg1", "iface1": "Ethernet1", "node2": "sw-acc1", "iface2": "GigabitEthernet0/1" },
+    { "node1": "sw-agg2", "iface1": "Ethernet1", "node2": "sw-acc1", "iface2": "GigabitEthernet0/2" },
+    { "node1": "sw-acc1", "iface1": "GigabitEthernet0/3", "node2": "rtr-junos1", "iface2": "ge-0/0/2.0" },
+    { "node1": "sw-acc1", "iface1": "GigabitEthernet0/4", "node2": "rtr-junos1", "iface2": "ge-0/0/3.0" },
+    { "node1": "rtr-ios1", "iface1": "GigabitEthernet0/0", "node2": "rtr-ios2", "iface2": "GigabitEthernet0/0" },
+    { "node1": "rtr-ios1", "iface1": "GigabitEthernet0/1", "node2": "rtr-ios2", "iface2": "GigabitEthernet0/1" },
+    { "node1": "rtr-ios1", "iface1": "GigabitEthernet0/2", "node2": "rtr-ios2", "iface2": "GigabitEthernet0/2" },
+    { "node1": "rtr-ios1", "iface1": "GigabitEthernet0/3", "node2": "rtr-ios3", "iface2": "GigabitEthernet0/0" },
+    { "node1": "rtr-ios1", "iface1": "GigabitEthernet0/4", "node2": "rtr-ios2", "iface2": "GigabitEthernet0/3" },
+    { "node1": "rtr-ios3", "iface1": "GigabitEthernet0/1", "node2": "rtr-junos1", "iface2": "ge-0/0/0.0" }
+  ],
+  "operational_facts": {
+    "apply_oper_status": true,
+    "devices": {
+      "sw-agg1": {
+        "lldp_neighbors": [
+          {
+            "interface": "Eth3",
+            "neighbor_hostname": "rtr-ios1",
+            "neighbor_interface": "Gi0/5",
+            "protocol": "lldp"
+          }
+        ],
+        "interface_status": [
+          {
+            "interface": "Ethernet5",
+            "oper_up": false,
+            "admin_up": true,
+            "speed_mbps": 1000
+          }
+        ],
+        "arp_table": [
+          {
+            "ip": "10.50.10.99",
+            "mac": "00:11:22:33:44:55",
+            "interface": "Vlan10"
+          }
+        ],
+        "mac_table": [
+          {
+            "mac": "0011.2233.4455",
+            "vlan": 10,
+            "interface": "Port-Channel10"
+          }
+        ]
+      },
+      "sw-agg2": {
+        "lldp_neighbors": [
+          {
+            "interface": "Eth3",
+            "neighbor_hostname": "rtr-ios2",
+            "neighbor_interface": "Gi0/4",
+            "protocol": "cdp"
+          }
+        ]
+      }
+    }
+  },
+  "checks": [
+    {
+      "question": "layer1_edges",
+      "params": {},
+      "expect": { "min_rows": 20 }
+    },
+    {
+      "question": "user_provided_layer1_edges",
+      "params": {},
+      "expect": { "min_rows": 11 }
+    },
+    {
+      "question": "layer2_edges",
+      "params": {},
+      "expect": { "min_rows": 6 }
+    },
+    {
+      "question": "layer2_summary_edges",
+      "params": {},
+      "expect": { "min_rows": 4 }
+    },
+    {
+      "question": "layer3_edges",
+      "params": {},
+      "expect": { "min_rows": 12 }
+    },
+    {
+      "question": "mlag_properties",
+      "params": {},
+      "expect": { "min_rows": 2 }
+    },
+    {
+      "question": "stp_topology",
+      "params": {},
+      "expect": { "min_rows": 4 }
+    },
+    {
+      "question": "vrrp_properties",
+      "params": {},
+      "expect": { "min_rows": 2 }
+    },
+    {
+      "question": "vrrp_hsrp_properties",
+      "params": {},
+      "expect": { "min_rows": 4 }
+    },
+    {
+      "question": "vxlan_vni_properties",
+      "params": {},
+      "expect": { "min_rows": 2 }
+    },
+    {
+      "question": "vxlan_edges",
+      "params": {},
+      "expect": { "min_rows": 2 }
+    },
+    {
+      "question": "evpn_l3_vni_properties",
+      "params": {},
+      "expect": { "min_rows": 2 }
+    },
+    {
+      "question": "ipsec_edges",
+      "params": {},
+      "expect": { "min_rows": 2 }
+    },
+    {
+      "question": "ipsec_session_status",
+      "params": {},
+      "expect": { "min_rows": 7 }
+    },
+    {
+      "question": "ipsec_session_status",
+      "params": { "nodes": ["rtr-ios1"], "status": ["IPSEC_SESSION_ESTABLISHED"] },
+      "expect": { "row_count": 1 }
+    },
+    {
+      "question": "ipsec_session_status",
+      "params": { "nodes": ["rtr-ios1"], "status": ["IKE_PHASE1_FAILED"] },
+      "expect": { "min_rows": 2 }
+    },
+    {
+      "question": "ipsec_session_status",
+      "params": { "nodes": ["rtr-ios1"], "status": ["IPSEC_PHASE2_FAILED"] },
+      "expect": { "min_rows": 1 }
+    },
+    {
+      "question": "ipsec_session_status",
+      "params": { "nodes": ["rtr-ios1"], "status": ["MISSING_END_POINT"] },
+      "expect": { "min_rows": 1 }
+    },
+    {
+      "question": "bgp_session_compatibility",
+      "params": {},
+      "expect": { "min_rows": 8 }
+    },
+    {
+      "question": "bgp_session_status",
+      "params": {},
+      "expect": { "min_rows": 8 }
+    },
+    {
+      "question": "bgp_peer_configuration",
+      "params": {},
+      "expect": { "min_rows": 8 }
+    },
+    {
+      "question": "bgp_process_configuration",
+      "params": {},
+      "expect": { "min_rows": 3 }
+    },
+    {
+      "question": "bgp_edges",
+      "params": { "nodes": ["rtr-ios1"], "remote_nodes": ["rtr-ios2"] },
+      "expect": { "min_rows": 1 }
+    },
+    {
+      "question": "ospf_edges",
+      "params": { "nodes": ["rtr-ios1"], "remote_nodes": ["rtr-ios2"] },
+      "expect": { "min_rows": 1 }
+    },
+    {
+      "question": "ospf_session_compatibility",
+      "params": {},
+      "expect": { "min_rows": 8 }
+    },
+    {
+      "question": "ospf_interface_configuration",
+      "params": {},
+      "expect": { "min_rows": 10 }
+    },
+    {
+      "question": "ospf_area_configuration",
+      "params": {},
+      "expect": { "min_rows": 4 }
+    },
+    {
+      "question": "ospf_process_configuration",
+      "params": {},
+      "expect": { "min_rows": 4 }
+    },
+    {
+      "question": "ospf_edges",
+      "params": {},
+      "expect": { "min_rows": 2 }
+    },
+    {
+      "question": "resolve_node_specifier",
+      "params": { "specifier": "/^rtr\\-\\D+\\d{1,}$/" },
+      "expect": { "row_count": 4 }
+    },
+    {
+      "question": "resolve_node_specifier",
+      "params": { "specifier": "/\\S+\\W\\w+\\d/" },
+      "expect": { "row_count": 7 }
+    },
+    {
+      "question": "resolve_filter_specifier",
+      "params": { "specifier": "@in(rtr-ios1[GigabitEthernet0/0]) & /.*V4/" },
+      "expect": { "row_count": 1 }
+    },
+    {
+      "question": "resolve_filter_specifier",
+      "params": { "specifier": "@role(/.*/)" },
+      "expect": { "min_rows": 0 }
+    },
+    {
+      "question": "resolve_node_specifier",
+      "params": { "specifier": "/[a-z]+-[a-z0-9_-]+\\d+/ \\ /sw-agg[12]/" },
+      "expect": { "row_count": 5 }
+    },
+    {
+      "question": "resolve_node_specifier",
+      "params": { "specifier": "/sw-agg\\d{1}/ & /[^0-9]+1/" },
+      "expect": { "row_count": 1 }
+    },
+    {
+      "question": "resolve_node_specifier",
+      "params": { "specifier": "@vrf(TENANT1)" },
+      "expect": { "row_count": 2 }
+    },
+    {
+      "question": "resolve_node_specifier",
+      "params": { "specifier": "@role(/.*/)" },
+      "expect": { "min_rows": 0 }
+    },
+    {
+      "question": "resolve_interface_specifier",
+      "params": { "specifier": "rtr-ios1[/GigabitEthernet\\d\\/\\d{1,2}/]" },
+      "expect": { "min_rows": 6 }
+    },
+    {
+      "question": "resolve_interface_specifier",
+      "params": { "specifier": "sw-agg1[/Ethernet[1-3]/], sw-agg2[Ethernet1]" },
+      "expect": { "row_count": 4 }
+    },
+    {
+      "question": "resolve_filter_specifier",
+      "params": { "specifier": "*" },
+      "expect": { "min_rows": 4 }
+    },
+    {
+      "question": "resolve_filter_specifier",
+      "params": { "specifier": "EDGE_IN_V4" },
+      "expect": { "row_count": 1 }
+    },
+    {
+      "question": "resolve_filter_specifier",
+      "params": { "specifier": "/EDGE_(IN|OUT)_V\\d/" },
+      "expect": { "row_count": 4 }
+    },
+    {
+      "question": "resolve_filter_specifier",
+      "params": { "specifier": "rtr-ios1[/EDGE_.*V4/]" },
+      "expect": { "row_count": 2 }
+    },
+    {
+      "question": "resolve_filter_specifier",
+      "params": { "specifier": "@in(rtr-ios1[GigabitEthernet0/0])" },
+      "expect": { "row_count": 2 }
+    },
+    {
+      "question": "resolve_filter_specifier",
+      "params": { "specifier": "@out(rtr-ios1[GigabitEthernet0/0])" },
+      "expect": { "row_count": 2 }
+    },
+    {
+      "question": "resolve_filter_specifier",
+      "params": { "specifier": "@vrf(default)" },
+      "expect": { "min_rows": 4 }
+    },
+    {
+      "question": "resolve_filter_specifier",
+      "params": { "specifier": "@in(rtr-ios1[GigabitEthernet0/0]), @out(rtr-ios1[GigabitEthernet0/0])" },
+      "expect": { "row_count": 4 }
+    },
+    {
+      "question": "resolve_filter_specifier",
+      "params": { "specifier": "* \\ @out(rtr-ios1[GigabitEthernet0/0])" },
+      "expect": { "row_count": 2 }
+    },
+    {
+      "question": "resolve_ip_specifier",
+      "params": { "specifier": "10.50.0.0/16 \\ 10.50.1.0/24" },
+      "expect": { "min_rows": 1 }
+    },
+    {
+      "question": "resolve_ip_specifier",
+      "params": { "specifier": "10.50.0.1-10.50.0.10, 10.50.0.20" },
+      "expect": { "min_rows": 1 }
+    },
+    {
+      "question": "resolve_ip_specifier",
+      "params": { "specifier": "10.50.0.0/24 & 10.50.0.128/25" },
+      "expect": { "min_rows": 1 }
+    },
+    {
+      "question": "resolve_ip_specifier",
+      "params": { "specifier": "2001:db8::/32 \\ 2001:db8:1::/48" },
+      "expect": { "min_rows": 1 }
+    },
+    {
+      "question": "resolve_ip_specifier",
+      "params": { "specifier": "2001:db8::1-2001:db8::ff, 2001:db8:50::11" },
+      "expect": { "min_rows": 1 }
+    },
+    {
+      "question": "resolve_ip_specifier",
+      "params": { "specifier": "2001:db8::/48 & 2001:db8:0:1::/64" },
+      "expect": { "min_rows": 1 }
+    },
+    {
+      "question": "resolve_ip_specifier",
+      "params": { "specifier": "rtr-ios1[Loopback0]" },
+      "expect": { "min_rows": 1 }
+    },
+    {
+      "question": "resolve_location_specifier",
+      "params": { "specifier": "@enter(rtr-ios1[GigabitEthernet0/0])" },
+      "expect": { "row_count": 1 }
+    },
+    {
+      "question": "resolve_ips_of_location_specifier",
+      "params": { "specifier": "rtr-ios1[Loopback0]" },
+      "expect": { "min_rows": 1 }
+    },
+    {
+      "question": "vi_model",
+      "params": { "nodes": ["rtr-ios1"] },
+      "expect": { "row_count": 1 }
+    },
+    {
+      "question": "filter_table",
+      "params": {
+        "source_question": "node_properties",
+        "columns": ["node", "configuration_format"],
+        "filter": "node == 'rtr-ios1'"
+      },
+      "expect": { "row_count": 1 }
+    }
+  ],
+  "perturbations": [
+    {
+      "id": "stp_root_failover",
+      "condition": "Raise sw-agg1 STP priority so sw-agg2 becomes root bridge for VLAN 10",
+      "replace_cli": {
+        "device": "sw-agg1",
+        "target": "spanning-tree vlan 10 priority 4096\n",
+        "replacement": "spanning-tree vlan 10 priority 16384\n"
+      },
+      "checks": [
+        {
+          "question": "stp_topology",
+          "params": { "vlans": [10] },
+          "expect": {
+            "min_rows": 2,
+            "rows": [
+              { "node": "sw-agg2", "root_bridge": "sw-agg2" }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "ipsec_psk_and_shutdown_fix",
+      "condition": "Fix Tunnel1 PSK mismatch and unshut Tunnel2 on rtr-ios2",
+      "replace_clis": [
+        {
+          "device": "rtr-ios2",
+          "target": "  tunnel ipsec pre-shared-key KeyMismatch\n",
+          "replacement": "  tunnel ipsec pre-shared-key KeyAlpha\n"
+        },
+        {
+          "device": "rtr-ios2",
+          "target": "  tunnel ipsec pre-shared-key KeyBeta\n  shutdown\n",
+          "replacement": "  tunnel ipsec pre-shared-key KeyBeta\n"
+        }
+      ],
+      "checks": [
+        {
+          "question": "ipsec_session_status",
+          "params": { "nodes": ["rtr-ios1"], "status": ["IPSEC_SESSION_ESTABLISHED"] },
+          "expect": { "row_count": 3 }
+        }
+      ]
+    },
+    {
+      "id": "lag_member_and_bgp_fix",
+      "condition": "Remove one LAG member edge and fix rtr-ios1 BGP remote-AS mismatch to rtr-ios2",
+      "remove_layer1_edges": [
+        { "node1": "sw-agg2", "iface1": "Ethernet1", "node2": "sw-acc1", "iface2": "GigabitEthernet0/2" }
+      ],
+      "replace_cli": {
+        "device": "rtr-ios1",
+        "target": "  neighbor 10.50.113.2 remote-as 65999\n",
+        "replacement": "  neighbor 10.50.113.2 remote-as 65102\n"
+      },
+      "checks": [
+        {
+          "question": "bgp_edges",
+          "params": {},
+          "expect": { "min_rows": 4 }
+        }
+      ]
+    }
+  ]
+}

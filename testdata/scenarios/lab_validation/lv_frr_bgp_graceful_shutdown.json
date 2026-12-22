@@ -1,0 +1,319 @@
+{
+  "schema_version": 1,
+  "name": "lv_frr_bgp_graceful_shutdown",
+  "description": "Hardware-validated lab scenario converted from batfish/lab-validation 'snapshots/frr_bgp_graceful_shutdown' with captured CLI show outputs.",
+  "provenance": {
+    "source": "batfish/lab-validation",
+    "license": "Apache-2.0",
+    "upstream_ref": "snapshots/frr_bgp_graceful_shutdown",
+    "sickbay": [
+      {
+        "hostname": ".*",
+        "test_name": "test_interface_properties",
+        "skip_type": null,
+        "reason": "https://github.com/batfish/lab-validation/issues/43"
+      },
+      {
+        "hostname": "r1",
+        "test_name": "test_bgp_rib_routes",
+        "skip_type": null,
+        "reason": "https://github.com/batfish/batfish/issues/10557"
+      },
+      {
+        "hostname": "r1",
+        "test_name": "test_main_rib_routes",
+        "skip_type": null,
+        "reason": "https://github.com/batfish/batfish/issues/10557"
+      }
+    ]
+  },
+  "require_identical_neutral_emit": false,
+  "devices": [
+    {
+      "name": "r1",
+      "platform": "FRR",
+      "config": "r1\n# This file describes the network interfaces\nauto lo\niface lo inet loopback\n\nauto eth1\niface eth1\n\nauto eth2\niface eth2\n\nauto eth3\niface eth3\n\n# ports.conf --\nfrr version 10.7.1_git\nfrr defaults traditional\nhostname r1\nservice integrated-vtysh-config\n!\nroute-map FROM-CUSTOMER permit 10\n set local-preference 200\nexit\n!\nroute-map FROM-PROVIDER permit 10\n set local-preference 100\nexit\n!\nroute-map NONE deny 10\nexit\n!\ninterface eth1\n ip address 10.0.12.0/31\nexit\n!\ninterface eth2\n ip address 10.0.13.0/31\nexit\n!\ninterface eth3\n ip address 10.0.14.0/31\nexit\n!\nrouter bgp 64500\n bgp router-id 10.255.0.1\n neighbor 10.0.12.1 remote-as 64496\n neighbor 10.0.13.1 remote-as 64511\n neighbor 10.0.14.1 remote-as 64500\n !\n address-family ipv4 unicast\n  neighbor 10.0.12.1 route-map FROM-CUSTOMER in\n  neighbor 10.0.12.1 route-map NONE out\n  neighbor 10.0.13.1 route-map FROM-PROVIDER in\n  neighbor 10.0.13.1 route-map NONE out\n  neighbor 10.0.14.1 route-map NONE out\n exit-address-family\nexit\n!\nend\n",
+      "cli_outputs": [
+        {
+          "command": "vtysh -c 'show bgp vrf all ipv4 unicast json'",
+          "format": "json",
+          "output": "{\"default\":{\"defaultLocPrf\":100,\"localAS\":64500,\"numRoutes\":3,\"routerId\":\"10.255.0.1\",\"routes\":{\"192.0.2.0/26\":[{\"bestpath\":true,\"locPrf\":100,\"metric\":0,\"network\":\"192.0.2.0/26\",\"nexthops\":[{\"afi\":\"ipv4\",\"hostname\":\"r3\",\"ip\":\"10.0.13.1\",\"used\":true}],\"origin\":\"IGP\",\"path\":\"64511\",\"pathFrom\":\"external\",\"peerId\":\"10.0.13.1\",\"prefix\":\"192.0.2.0\",\"prefixLen\":26,\"selectionReason\":\"Local Pref\",\"valid\":true,\"version\":1,\"weight\":0},{\"locPrf\":0,\"metric\":0,\"network\":\"192.0.2.0/26\",\"nexthops\":[{\"afi\":\"ipv4\",\"hostname\":\"r2\",\"ip\":\"10.0.12.1\",\"used\":true}],\"origin\":\"IGP\",\"path\":\"64496\",\"pathFrom\":\"external\",\"peerId\":\"10.0.12.1\",\"prefix\":\"192.0.2.0\",\"prefixLen\":26,\"valid\":true,\"version\":1,\"weight\":0}],\"192.0.2.128/26\":[{\"bestpath\":true,\"locPrf\":150,\"metric\":0,\"network\":\"192.0.2.128/26\",\"nexthops\":[{\"afi\":\"ipv4\",\"hostname\":\"r4\",\"ip\":\"10.0.14.1\",\"used\":true}],\"origin\":\"IGP\",\"path\":\"\",\"pathFrom\":\"internal\",\"peerId\":\"10.0.14.1\",\"prefix\":\"192.0.2.128\",\"prefixLen\":26,\"selectionReason\":\"Local Pref\",\"valid\":true,\"version\":5,\"weight\":0},{\"locPrf\":100,\"metric\":0,\"network\":\"192.0.2.128/26\",\"nexthops\":[{\"afi\":\"ipv4\",\"hostname\":\"r3\",\"ip\":\"10.0.13.1\",\"used\":true}],\"origin\":\"IGP\",\"path\":\"64511\",\"pathFrom\":\"external\",\"peerId\":\"10.0.13.1\",\"prefix\":\"192.0.2.128\",\"prefixLen\":26,\"valid\":true,\"version\":5,\"weight\":0}],\"192.0.2.64/26\":[{\"bestpath\":true,\"locPrf\":200,\"metric\":0,\"network\":\"192.0.2.64/26\",\"nexthops\":[{\"afi\":\"ipv4\",\"hostname\":\"r2\",\"ip\":\"10.0.12.1\",\"used\":true}],\"origin\":\"IGP\",\"path\":\"64496\",\"pathFrom\":\"external\",\"peerId\":\"10.0.12.1\",\"prefix\":\"192.0.2.64\",\"prefixLen\":26,\"selectionReason\":\"Local Pref\",\"valid\":true,\"version\":4,\"weight\":0},{\"locPrf\":100,\"metric\":0,\"network\":\"192.0.2.64/26\",\"nexthops\":[{\"afi\":\"ipv4\",\"hostname\":\"r3\",\"ip\":\"10.0.13.1\",\"used\":true}],\"origin\":\"IGP\",\"path\":\"64511\",\"pathFrom\":\"external\",\"peerId\":\"10.0.13.1\",\"prefix\":\"192.0.2.64\",\"prefixLen\":26,\"valid\":true,\"version\":4,\"weight\":0}]},\"tableVersion\":5,\"totalPaths\":6,\"totalRoutes\":3,\"vrfId\":0,\"vrfName\":\"default\"}}"
+        },
+        {
+          "command": "vtysh -c 'show bgp vrf all summary json'",
+          "format": "json",
+          "output": "{\"default\":{\"ipv4Unicast\":{\"as\":64500,\"bestPath\":{\"multiPathRelax\":\"false\"},\"displayedPeers\":3,\"dynamicPeers\":0,\"failedPeers\":0,\"peerCount\":3,\"peerMemory\":70584,\"peers\":{\"10.0.12.1\":{\"connectionsDropped\":0,\"connectionsEstablished\":1,\"hostname\":\"r2\",\"idType\":\"ipv4\",\"inq\":0,\"localAs\":64500,\"msgRcvd\":10,\"msgSent\":6,\"outq\":0,\"peerState\":\"OK\",\"peerUptime\":\"00:00:36\",\"peerUptimeEstablishedEpoch\":1796316929,\"peerUptimeMsec\":36000,\"pfxRcd\":2,\"pfxSnt\":0,\"remoteAs\":64496,\"softwareVersion\":\"n/a\",\"state\":\"Established\",\"tableVersion\":5,\"version\":4},\"10.0.13.1\":{\"connectionsDropped\":0,\"connectionsEstablished\":1,\"hostname\":\"r3\",\"idType\":\"ipv4\",\"inq\":0,\"localAs\":64500,\"msgRcvd\":8,\"msgSent\":5,\"outq\":0,\"peerState\":\"OK\",\"peerUptime\":\"00:00:36\",\"peerUptimeEstablishedEpoch\":1796316929,\"peerUptimeMsec\":36000,\"pfxRcd\":3,\"pfxSnt\":0,\"remoteAs\":64511,\"softwareVersion\":\"n/a\",\"state\":\"Established\",\"tableVersion\":5,\"version\":4},\"10.0.14.1\":{\"connectionsDropped\":0,\"connectionsEstablished\":1,\"hostname\":\"r4\",\"idType\":\"ipv4\",\"inq\":0,\"localAs\":64500,\"msgRcvd\":4,\"msgSent\":4,\"outq\":0,\"peerState\":\"OK\",\"peerUptime\":\"00:00:35\",\"peerUptimeEstablishedEpoch\":1796316930,\"peerUptimeMsec\":35000,\"pfxRcd\":1,\"pfxSnt\":0,\"remoteAs\":64500,\"softwareVersion\":\"n/a\",\"state\":\"Established\",\"tableVersion\":5,\"version\":4}},\"ribCount\":3,\"ribMemory\":480,\"routerId\":\"10.255.0.1\",\"tableVersion\":5,\"totalPeers\":3,\"vrfId\":0,\"vrfName\":\"default\"}}}"
+        },
+        {
+          "command": "vtysh -c 'show interface vrf all'",
+          "format": "text",
+          "output": "Interface eth0 is up, line protocol is up\n  Link ups:       0    last: (never)\n  Link downs:     0    last: (never)\n  Total Carrier Changes: 2\n  vrf: default\n  index 2 metric 0 mtu 1500 speed 10000 txqlen 0\n  flags: <UP,LOWER_UP,BROADCAST,RUNNING,MULTICAST>\n  MPLS  Not specified by CLI\n  Multicast config is Not specified by CLI\n  Shutdown config is Not specified by CLI\n  Type: Ethernet\n  HWaddr: 3a:17:db:10:f3:e5\n  inet 172.20.20.2/24\n  inet6 3fff:172:20:20::2/64\n  inet6 fe80::3817:dbff:fe10:f3e5/64\n  Interface Type VETH\n  Interface Slave Type None\n  protodown: off \n  Parent ifindex: 8\nInterface eth1 is up, line protocol is up\n  Link ups:       0    last: (never)\n  Link downs:     0    last: (never)\n  Total Carrier Changes: 2\n  vrf: default\n  index 12 metric 0 mtu 1500 speed 10000 txqlen 0\n  flags: <UP,LOWER_UP,BROADCAST,RUNNING,MULTICAST>\n  MPLS  Not specified by CLI\n  Multicast config is Not specified by CLI\n  Shutdown config is Not specified by CLI\n  Type: Ethernet\n  HWaddr: aa:c1:ab:4b:7a:5c\n  inet 10.0.12.0/31\n  inet6 fe80::a8c1:abff:fe4b:7a5c/64\n  Interface Type VETH\n  Interface Slave Type None\n  protodown: off \n  Parent ifindex: 13\nInterface eth2 is up, line protocol is up\n  Link ups:       0    last: (never)\n  Link downs:     0    last: (never)\n  Total Carrier Changes: 2\n  vrf: default\n  index 10 metric 0 mtu 1500 speed 10000 txqlen 0\n  flags: <UP,LOWER_UP,BROADCAST,RUNNING,MULTICAST>\n  MPLS  Not specified by CLI\n  Multicast config is Not specified by CLI\n  Shutdown config is Not specified by CLI\n  Type: Ethernet\n  HWaddr: aa:c1:ab:86:77:87\n  inet 10.0.13.0/31\n  inet6 fe80::a8c1:abff:fe86:7787/64\n  Interface Type VETH\n  Interface Slave Type None\n  protodown: off \n  Parent ifindex: 11\nInterface eth3 is up, line protocol is up\n  Link ups:       0    last: (never)\n  Link downs:     0    last: (never)\n  Total Carrier Changes: 2\n  vrf: default\n  index 14 metric 0 mtu 1500 speed 10000 txqlen 0\n  flags: <UP,LOWER_UP,BROADCAST,RUNNING,MULTICAST>\n  MPLS  Not specified by CLI\n  Multicast config is Not specified by CLI\n  Shutdown config is Not specified by CLI\n  Type: Ethernet\n  HWaddr: aa:c1:ab:39:83:64\n  inet 10.0.14.0/31\n  inet6 fe80::a8c1:abff:fe39:8364/64\n  Interface Type VETH\n  Interface Slave Type None\n  protodown: off \n  Parent ifindex: 15\nInterface lo is up, line protocol is up\n  Link ups:       0    last: (never)\n  Link downs:     0    last: (never)\n  Total Carrier Changes: 0\n  vrf: default\n  index 1 metric 0 mtu 65536 speed 0 txqlen 1000\n  flags: <UP,LOWER_UP,LOOPBACK,RUNNING>\n  MPLS  Not specified by CLI\n  Multicast config is Not specified by CLI\n  Shutdown config is Not specified by CLI\n  Type: Loopback\n  Interface Type Other\n  Interface Slave Type None\n  protodown: off "
+        },
+        {
+          "command": "vtysh -c 'show ip ospf database'",
+          "format": "text",
+          "output": "ospfd is not running"
+        },
+        {
+          "command": "vtysh -c 'show ip ospf neighbor json'",
+          "format": "text",
+          "output": "ospfd is not running"
+        },
+        {
+          "command": "vtysh -c 'show ip route vrf all json'",
+          "format": "json",
+          "output": "{\"default\":{\"10.0.12.0/31\":[{\"destSelected\":true,\"distance\":0,\"installed\":true,\"installedNexthopGroupId\":8,\"internalFlags\":8,\"internalNextHopActiveNum\":1,\"internalNextHopFibInstalledNum\":1,\"internalNextHopNum\":1,\"internalStatus\":16,\"metric\":0,\"nexthopGroupId\":8,\"nexthops\":[{\"active\":true,\"directlyConnected\":true,\"fib\":true,\"flags\":3,\"interfaceIndex\":12,\"interfaceName\":\"eth1\",\"weight\":1}],\"prefix\":\"10.0.12.0/31\",\"prefixLen\":31,\"protocol\":\"connected\",\"receivedNexthopGroupId\":8,\"selected\":true,\"table\":254,\"uptime\":\"00:00:38\",\"vrfId\":0,\"vrfName\":\"default\"}],\"10.0.12.0/32\":[{\"destSelected\":true,\"distance\":0,\"installed\":true,\"installedNexthopGroupId\":8,\"internalFlags\":8,\"internalNextHopActiveNum\":1,\"internalNextHopFibInstalledNum\":1,\"internalNextHopNum\":1,\"internalStatus\":16,\"metric\":0,\"nexthopGroupId\":8,\"nexthops\":[{\"active\":true,\"directlyConnected\":true,\"fib\":true,\"flags\":3,\"interfaceIndex\":12,\"interfaceName\":\"eth1\",\"weight\":1}],\"prefix\":\"10.0.12.0/32\",\"prefixLen\":32,\"protocol\":\"local\",\"receivedNexthopGroupId\":8,\"selected\":true,\"table\":254,\"uptime\":\"00:00:38\",\"vrfId\":0,\"vrfName\":\"default\"}],\"10.0.13.0/31\":[{\"destSelected\":true,\"distance\":0,\"installed\":true,\"installedNexthopGroupId\":9,\"internalFlags\":8,\"internalNextHopActiveNum\":1,\"internalNextHopFibInstalledNum\":1,\"internalNextHopNum\":1,\"internalStatus\":16,\"metric\":0,\"nexthopGroupId\":9,\"nexthops\":[{\"active\":true,\"directlyConnected\":true,\"fib\":true,\"flags\":3,\"interfaceIndex\":10,\"interfaceName\":\"eth2\",\"weight\":1}],\"prefix\":\"10.0.13.0/31\",\"prefixLen\":31,\"protocol\":\"connected\",\"receivedNexthopGroupId\":9,\"selected\":true,\"table\":254,\"uptime\":\"00:00:38\",\"vrfId\":0,\"vrfName\":\"default\"}],\"10.0.13.0/32\":[{\"destSelected\":true,\"distance\":0,\"installed\":true,\"installedNexthopGroupId\":9,\"internalFlags\":8,\"internalNextHopActiveNum\":1,\"internalNextHopFibInstalledNum\":1,\"internalNextHopNum\":1,\"internalStatus\":16,\"metric\":0,\"nexthopGroupId\":9,\"nexthops\":[{\"active\":true,\"directlyConnected\":true,\"fib\":true,\"flags\":3,\"interfaceIndex\":10,\"interfaceName\":\"eth2\",\"weight\":1}],\"prefix\":\"10.0.13.0/32\",\"prefixLen\":32,\"protocol\":\"local\",\"receivedNexthopGroupId\":9,\"selected\":true,\"table\":254,\"uptime\":\"00:00:38\",\"vrfId\":0,\"vrfName\":\"default\"}],\"10.0.14.0/31\":[{\"destSelected\":true,\"distance\":0,\"installed\":true,\"installedNexthopGroupId\":10,\"internalFlags\":8,\"internalNextHopActiveNum\":1,\"internalNextHopFibInstalledNum\":1,\"internalNextHopNum\":1,\"internalStatus\":16,\"metric\":0,\"nexthopGroupId\":10,\"nexthops\":[{\"active\":true,\"directlyConnected\":true,\"fib\":true,\"flags\":3,\"interfaceIndex\":14,\"interfaceName\":\"eth3\",\"weight\":1}],\"prefix\":\"10.0.14.0/31\",\"prefixLen\":31,\"protocol\":\"connected\",\"receivedNexthopGroupId\":10,\"selected\":true,\"table\":254,\"uptime\":\"00:00:38\",\"vrfId\":0,\"vrfName\":\"default\"}],\"10.0.14.0/32\":[{\"destSelected\":true,\"distance\":0,\"installed\":true,\"installedNexthopGroupId\":10,\"internalFlags\":8,\"internalNextHopActiveNum\":1,\"internalNextHopFibInstalledNum\":1,\"internalNextHopNum\":1,\"internalStatus\":16,\"metric\":0,\"nexthopGroupId\":10,\"nexthops\":[{\"active\":true,\"directlyConnected\":true,\"fib\":true,\"flags\":3,\"interfaceIndex\":14,\"interfaceName\":\"eth3\",\"weight\":1}],\"prefix\":\"10.0.14.0/32\",\"prefixLen\":32,\"protocol\":\"local\",\"receivedNexthopGroupId\":10,\"selected\":true,\"table\":254,\"uptime\":\"00:00:38\",\"vrfId\":0,\"vrfName\":\"default\"}],\"172.20.20.0/24\":[{\"destSelected\":true,\"distance\":0,\"installed\":true,\"installedNexthopGroupId\":3,\"internalFlags\":8,\"internalNextHopActiveNum\":1,\"internalNextHopFibInstalledNum\":1,\"internalNextHopNum\":1,\"internalStatus\":16,\"metric\":0,\"nexthopGroupId\":3,\"nexthops\":[{\"active\":true,\"directlyConnected\":true,\"fib\":true,\"flags\":3,\"interfaceIndex\":2,\"interfaceName\":\"eth0\",\"weight\":1}],\"prefix\":\"172.20.20.0/24\",\"prefixLen\":24,\"protocol\":\"connected\",\"receivedNexthopGroupId\":3,\"selected\":true,\"table\":254,\"uptime\":\"00:00:38\",\"vrfId\":0,\"vrfName\":\"default\"}],\"172.20.20.2/32\":[{\"destSelected\":true,\"distance\":0,\"installed\":true,\"installedNexthopGroupId\":3,\"internalFlags\":8,\"internalNextHopActiveNum\":1,\"internalNextHopFibInstalledNum\":1,\"internalNextHopNum\":1,\"internalStatus\":16,\"metric\":0,\"nexthopGroupId\":3,\"nexthops\":[{\"active\":true,\"directlyConnected\":true,\"fib\":true,\"flags\":3,\"interfaceIndex\":2,\"interfaceName\":\"eth0\",\"weight\":1}],\"prefix\":\"172.20.20.2/32\",\"prefixLen\":32,\"protocol\":\"local\",\"receivedNexthopGroupId\":3,\"selected\":true,\"table\":254,\"uptime\":\"00:00:38\",\"vrfId\":0,\"vrfName\":\"default\"}],\"192.0.2.0/26\":[{\"destSelected\":true,\"distance\":20,\"installed\":true,\"installedNexthopGroupId\":19,\"internalFlags\":8,\"internalNextHopActiveNum\":1,\"internalNextHopFibInstalledNum\":1,\"internalNextHopNum\":1,\"internalStatus\":16,\"metric\":0,\"nexthopGroupId\":19,\"nexthops\":[{\"active\":true,\"afi\":\"ipv4\",\"fib\":true,\"flags\":3,\"interfaceIndex\":10,\"interfaceName\":\"eth2\",\"ip\":\"10.0.13.1\",\"weight\":1}],\"prefix\":\"192.0.2.0/26\",\"prefixLen\":26,\"protocol\":\"bgp\",\"receivedNexthopGroupId\":19,\"selected\":true,\"table\":254,\"uptime\":\"00:00:33\",\"vrfId\":0,\"vrfName\":\"default\"}],\"192.0.2.128/26\":[{\"destSelected\":true,\"distance\":200,\"installed\":true,\"installedNexthopGroupId\":23,\"internalFlags\":13,\"internalNextHopActiveNum\":1,\"internalNextHopFibInstalledNum\":1,\"internalNextHopNum\":1,\"internalStatus\":16,\"metric\":0,\"nexthopGroupId\":23,\"nexthops\":[{\"active\":true,\"afi\":\"ipv4\",\"fib\":true,\"flags\":3,\"interfaceIndex\":14,\"interfaceName\":\"eth3\",\"ip\":\"10.0.14.1\",\"weight\":1}],\"prefix\":\"192.0.2.128/26\",\"prefixLen\":26,\"protocol\":\"bgp\",\"receivedNexthopGroupId\":23,\"selected\":true,\"table\":254,\"uptime\":\"00:00:32\",\"vrfId\":0,\"vrfName\":\"default\"}],\"192.0.2.64/26\":[{\"destSelected\":true,\"distance\":20,\"installed\":true,\"installedNexthopGroupId\":21,\"internalFlags\":8,\"internalNextHopActiveNum\":1,\"internalNextHopFibInstalledNum\":1,\"internalNextHopNum\":1,\"internalStatus\":16,\"metric\":0,\"nexthopGroupId\":21,\"nexthops\":[{\"active\":true,\"afi\":\"ipv4\",\"fib\":true,\"flags\":3,\"interfaceIndex\":12,\"interfaceName\":\"eth1\",\"ip\":\"10.0.12.1\",\"weight\":1}],\"prefix\":\"192.0.2.64/26\",\"prefixLen\":26,\"protocol\":\"bgp\",\"receivedNexthopGroupId\":21,\"selected\":true,\"table\":254,\"uptime\":\"00:00:33\",\"vrfId\":0,\"vrfName\":\"default\"}]}}"
+        },
+        {
+          "command": "vtysh -c 'show vrf'",
+          "format": "text",
+          "output": ""
+        }
+      ]
+    },
+    {
+      "name": "r2",
+      "platform": "FRR",
+      "config": "r2\n# This file describes the network interfaces\nauto lo\niface lo inet loopback\n\nauto eth1\niface eth1\n\n# ports.conf --\nfrr version 10.7.1_git\nfrr defaults traditional\nhostname r2\nservice integrated-vtysh-config\n!\nip prefix-list GSHUT seq 5 permit 192.0.2.0/26\n!\nroute-map TO-R1 permit 10\n match ip address prefix-list GSHUT\n set community graceful-shutdown\nexit\n!\nroute-map TO-R1 permit 20\nexit\n!\nroute-map NONE deny 10\nexit\n!\nip route 192.0.2.0/26 blackhole\nip route 192.0.2.64/26 blackhole\n!\ninterface eth1\n ip address 10.0.12.1/31\nexit\n!\nrouter bgp 64496\n bgp router-id 10.255.0.2\n neighbor 10.0.12.0 remote-as 64500\n !\n address-family ipv4 unicast\n  network 192.0.2.0/26\n  network 192.0.2.64/26\n  neighbor 10.0.12.0 route-map NONE in\n  neighbor 10.0.12.0 route-map TO-R1 out\n exit-address-family\nexit\n!\nend\n",
+      "cli_outputs": [
+        {
+          "command": "vtysh -c 'show bgp vrf all ipv4 unicast json'",
+          "format": "json",
+          "output": "{\"default\":{\"defaultLocPrf\":100,\"localAS\":64496,\"numRoutes\":2,\"routerId\":\"10.255.0.2\",\"routes\":{\"192.0.2.0/26\":[{\"bestpath\":true,\"metric\":0,\"network\":\"192.0.2.0/26\",\"nexthops\":[{\"afi\":\"ipv4\",\"hostname\":\"r2\",\"ip\":\"0.0.0.0\",\"used\":true}],\"origin\":\"IGP\",\"path\":\"\",\"pathFrom\":\"external\",\"peerId\":\"(unspec)\",\"prefix\":\"192.0.2.0\",\"prefixLen\":26,\"selectionReason\":\"First path received\",\"valid\":true,\"version\":1,\"weight\":32768}],\"192.0.2.64/26\":[{\"bestpath\":true,\"metric\":0,\"network\":\"192.0.2.64/26\",\"nexthops\":[{\"afi\":\"ipv4\",\"hostname\":\"r2\",\"ip\":\"0.0.0.0\",\"used\":true}],\"origin\":\"IGP\",\"path\":\"\",\"pathFrom\":\"external\",\"peerId\":\"(unspec)\",\"prefix\":\"192.0.2.64\",\"prefixLen\":26,\"selectionReason\":\"First path received\",\"valid\":true,\"version\":2,\"weight\":32768}]},\"tableVersion\":2,\"totalPaths\":2,\"totalRoutes\":2,\"vrfId\":0,\"vrfName\":\"default\"}}"
+        },
+        {
+          "command": "vtysh -c 'show bgp vrf all summary json'",
+          "format": "json",
+          "output": "{\"default\":{\"ipv4Unicast\":{\"as\":64496,\"bestPath\":{\"multiPathRelax\":\"false\"},\"displayedPeers\":1,\"dynamicPeers\":0,\"failedPeers\":0,\"peerCount\":1,\"peerMemory\":23528,\"peers\":{\"10.0.12.0\":{\"connectionsDropped\":0,\"connectionsEstablished\":1,\"hostname\":\"r1\",\"idType\":\"ipv4\",\"inq\":0,\"localAs\":64496,\"msgRcvd\":5,\"msgSent\":10,\"outq\":0,\"peerState\":\"OK\",\"peerUptime\":\"00:00:39\",\"peerUptimeEstablishedEpoch\":1796316930,\"peerUptimeMsec\":39000,\"pfxRcd\":0,\"pfxSnt\":2,\"remoteAs\":64500,\"softwareVersion\":\"n/a\",\"state\":\"Established\",\"tableVersion\":2,\"version\":4}},\"ribCount\":2,\"ribMemory\":320,\"routerId\":\"10.255.0.2\",\"tableVersion\":2,\"totalPeers\":1,\"vrfId\":0,\"vrfName\":\"default\"}}}"
+        },
+        {
+          "command": "vtysh -c 'show interface vrf all'",
+          "format": "text",
+          "output": "Interface eth0 is up, line protocol is up\n  Link ups:       0    last: (never)\n  Link downs:     0    last: (never)\n  Total Carrier Changes: 2\n  vrf: default\n  index 2 metric 0 mtu 1500 speed 10000 txqlen 0\n  flags: <UP,LOWER_UP,BROADCAST,RUNNING,MULTICAST>\n  MPLS  Not specified by CLI\n  Multicast config is Not specified by CLI\n  Shutdown config is Not specified by CLI\n  Type: Ethernet\n  HWaddr: ba:08:3d:c4:e0:b8\n  inet 172.20.20.3/24\n  inet6 3fff:172:20:20::3/64\n  inet6 fe80::b808:3dff:fec4:e0b8/64\n  Interface Type VETH\n  Interface Slave Type None\n  protodown: off \n  Parent ifindex: 7\nInterface eth1 is up, line protocol is up\n  Link ups:       0    last: (never)\n  Link downs:     0    last: (never)\n  Total Carrier Changes: 2\n  vrf: default\n  index 13 metric 0 mtu 1500 speed 10000 txqlen 0\n  flags: <UP,LOWER_UP,BROADCAST,RUNNING,MULTICAST>\n  MPLS  Not specified by CLI\n  Multicast config is Not specified by CLI\n  Shutdown config is Not specified by CLI\n  Type: Ethernet\n  HWaddr: aa:c1:ab:84:78:a9\n  inet 10.0.12.1/31\n  inet6 fe80::a8c1:abff:fe84:78a9/64\n  Interface Type VETH\n  Interface Slave Type None\n  protodown: off \n  Parent ifindex: 12\nInterface lo is up, line protocol is up\n  Link ups:       0    last: (never)\n  Link downs:     0    last: (never)\n  Total Carrier Changes: 0\n  vrf: default\n  index 1 metric 0 mtu 65536 speed 0 txqlen 1000\n  flags: <UP,LOWER_UP,LOOPBACK,RUNNING>\n  MPLS  Not specified by CLI\n  Multicast config is Not specified by CLI\n  Shutdown config is Not specified by CLI\n  Type: Loopback\n  Interface Type Other\n  Interface Slave Type None\n  protodown: off "
+        },
+        {
+          "command": "vtysh -c 'show ip ospf database'",
+          "format": "text",
+          "output": "ospfd is not running"
+        },
+        {
+          "command": "vtysh -c 'show ip ospf neighbor json'",
+          "format": "text",
+          "output": "ospfd is not running"
+        },
+        {
+          "command": "vtysh -c 'show ip route vrf all json'",
+          "format": "json",
+          "output": "{\"default\":{\"10.0.12.0/31\":[{\"destSelected\":true,\"distance\":0,\"installed\":true,\"installedNexthopGroupId\":7,\"internalFlags\":8,\"internalNextHopActiveNum\":1,\"internalNextHopFibInstalledNum\":1,\"internalNextHopNum\":1,\"internalStatus\":16,\"metric\":0,\"nexthopGroupId\":7,\"nexthops\":[{\"active\":true,\"directlyConnected\":true,\"fib\":true,\"flags\":3,\"interfaceIndex\":13,\"interfaceName\":\"eth1\",\"weight\":1}],\"prefix\":\"10.0.12.0/31\",\"prefixLen\":31,\"protocol\":\"connected\",\"receivedNexthopGroupId\":7,\"selected\":true,\"table\":254,\"uptime\":\"00:00:42\",\"vrfId\":0,\"vrfName\":\"default\"}],\"10.0.12.1/32\":[{\"destSelected\":true,\"distance\":0,\"installed\":true,\"installedNexthopGroupId\":7,\"internalFlags\":8,\"internalNextHopActiveNum\":1,\"internalNextHopFibInstalledNum\":1,\"internalNextHopNum\":1,\"internalStatus\":16,\"metric\":0,\"nexthopGroupId\":7,\"nexthops\":[{\"active\":true,\"directlyConnected\":true,\"fib\":true,\"flags\":3,\"interfaceIndex\":13,\"interfaceName\":\"eth1\",\"weight\":1}],\"prefix\":\"10.0.12.1/32\",\"prefixLen\":32,\"protocol\":\"local\",\"receivedNexthopGroupId\":7,\"selected\":true,\"table\":254,\"uptime\":\"00:00:42\",\"vrfId\":0,\"vrfName\":\"default\"}],\"172.20.20.0/24\":[{\"destSelected\":true,\"distance\":0,\"installed\":true,\"installedNexthopGroupId\":3,\"internalFlags\":8,\"internalNextHopActiveNum\":1,\"internalNextHopFibInstalledNum\":1,\"internalNextHopNum\":1,\"internalStatus\":16,\"metric\":0,\"nexthopGroupId\":3,\"nexthops\":[{\"active\":true,\"directlyConnected\":true,\"fib\":true,\"flags\":3,\"interfaceIndex\":2,\"interfaceName\":\"eth0\",\"weight\":1}],\"prefix\":\"172.20.20.0/24\",\"prefixLen\":24,\"protocol\":\"connected\",\"receivedNexthopGroupId\":3,\"selected\":true,\"table\":254,\"uptime\":\"00:00:42\",\"vrfId\":0,\"vrfName\":\"default\"}],\"172.20.20.3/32\":[{\"destSelected\":true,\"distance\":0,\"installed\":true,\"installedNexthopGroupId\":3,\"internalFlags\":8,\"internalNextHopActiveNum\":1,\"internalNextHopFibInstalledNum\":1,\"internalNextHopNum\":1,\"internalStatus\":16,\"metric\":0,\"nexthopGroupId\":3,\"nexthops\":[{\"active\":true,\"directlyConnected\":true,\"fib\":true,\"flags\":3,\"interfaceIndex\":2,\"interfaceName\":\"eth0\",\"weight\":1}],\"prefix\":\"172.20.20.3/32\",\"prefixLen\":32,\"protocol\":\"local\",\"receivedNexthopGroupId\":3,\"selected\":true,\"table\":254,\"uptime\":\"00:00:42\",\"vrfId\":0,\"vrfName\":\"default\"}],\"192.0.2.0/26\":[{\"destSelected\":true,\"distance\":1,\"installed\":true,\"installedNexthopGroupId\":8,\"internalFlags\":73,\"internalNextHopActiveNum\":1,\"internalNextHopFibInstalledNum\":1,\"internalNextHopNum\":1,\"internalStatus\":16,\"metric\":0,\"nexthopGroupId\":8,\"nexthops\":[{\"active\":true,\"blackhole\":true,\"fib\":true,\"flags\":3,\"unreachable\":true,\"weight\":1}],\"prefix\":\"192.0.2.0/26\",\"prefixLen\":26,\"protocol\":\"static\",\"receivedNexthopGroupId\":8,\"selected\":true,\"table\":254,\"uptime\":\"00:00:42\",\"vrfId\":0,\"vrfName\":\"default\"}],\"192.0.2.64/26\":[{\"destSelected\":true,\"distance\":1,\"installed\":true,\"installedNexthopGroupId\":8,\"internalFlags\":73,\"internalNextHopActiveNum\":1,\"internalNextHopFibInstalledNum\":1,\"internalNextHopNum\":1,\"internalStatus\":16,\"metric\":0,\"nexthopGroupId\":8,\"nexthops\":[{\"active\":true,\"blackhole\":true,\"fib\":true,\"flags\":3,\"unreachable\":true,\"weight\":1}],\"prefix\":\"192.0.2.64/26\",\"prefixLen\":26,\"protocol\":\"static\",\"receivedNexthopGroupId\":8,\"selected\":true,\"table\":254,\"uptime\":\"00:00:42\",\"vrfId\":0,\"vrfName\":\"default\"}]}}"
+        },
+        {
+          "command": "vtysh -c 'show vrf'",
+          "format": "text",
+          "output": ""
+        }
+      ]
+    },
+    {
+      "name": "r3",
+      "platform": "FRR",
+      "config": "r3\n# This file describes the network interfaces\nauto lo\niface lo inet loopback\n\nauto eth1\niface eth1\n\n# ports.conf --\nfrr version 10.7.1_git\nfrr defaults traditional\nhostname r3\nservice integrated-vtysh-config\n!\nroute-map ALLOW permit 10\nexit\n!\nroute-map NONE deny 10\nexit\n!\nip route 192.0.2.0/26 blackhole\nip route 192.0.2.64/26 blackhole\nip route 192.0.2.128/26 blackhole\n!\ninterface eth1\n ip address 10.0.13.1/31\nexit\n!\nrouter bgp 64511\n bgp router-id 10.255.0.3\n neighbor 10.0.13.0 remote-as 64500\n !\n address-family ipv4 unicast\n  network 192.0.2.0/26\n  network 192.0.2.64/26\n  network 192.0.2.128/26\n  neighbor 10.0.13.0 route-map NONE in\n  neighbor 10.0.13.0 route-map ALLOW out\n exit-address-family\nexit\n!\nend\n",
+      "cli_outputs": [
+        {
+          "command": "vtysh -c 'show bgp vrf all ipv4 unicast json'",
+          "format": "json",
+          "output": "{\"default\":{\"defaultLocPrf\":100,\"localAS\":64511,\"numRoutes\":3,\"routerId\":\"10.255.0.3\",\"routes\":{\"192.0.2.0/26\":[{\"bestpath\":true,\"metric\":0,\"network\":\"192.0.2.0/26\",\"nexthops\":[{\"afi\":\"ipv4\",\"hostname\":\"r3\",\"ip\":\"0.0.0.0\",\"used\":true}],\"origin\":\"IGP\",\"path\":\"\",\"pathFrom\":\"external\",\"peerId\":\"(unspec)\",\"prefix\":\"192.0.2.0\",\"prefixLen\":26,\"selectionReason\":\"First path received\",\"valid\":true,\"version\":1,\"weight\":32768}],\"192.0.2.128/26\":[{\"bestpath\":true,\"metric\":0,\"network\":\"192.0.2.128/26\",\"nexthops\":[{\"afi\":\"ipv4\",\"hostname\":\"r3\",\"ip\":\"0.0.0.0\",\"used\":true}],\"origin\":\"IGP\",\"path\":\"\",\"pathFrom\":\"external\",\"peerId\":\"(unspec)\",\"prefix\":\"192.0.2.128\",\"prefixLen\":26,\"selectionReason\":\"First path received\",\"valid\":true,\"version\":3,\"weight\":32768}],\"192.0.2.64/26\":[{\"bestpath\":true,\"metric\":0,\"network\":\"192.0.2.64/26\",\"nexthops\":[{\"afi\":\"ipv4\",\"hostname\":\"r3\",\"ip\":\"0.0.0.0\",\"used\":true}],\"origin\":\"IGP\",\"path\":\"\",\"pathFrom\":\"external\",\"peerId\":\"(unspec)\",\"prefix\":\"192.0.2.64\",\"prefixLen\":26,\"selectionReason\":\"First path received\",\"valid\":true,\"version\":2,\"weight\":32768}]},\"tableVersion\":3,\"totalPaths\":3,\"totalRoutes\":3,\"vrfId\":0,\"vrfName\":\"default\"}}"
+        },
+        {
+          "command": "vtysh -c 'show bgp vrf all summary json'",
+          "format": "json",
+          "output": "{\"default\":{\"ipv4Unicast\":{\"as\":64511,\"bestPath\":{\"multiPathRelax\":\"false\"},\"displayedPeers\":1,\"dynamicPeers\":0,\"failedPeers\":0,\"peerCount\":1,\"peerMemory\":23528,\"peers\":{\"10.0.13.0\":{\"connectionsDropped\":0,\"connectionsEstablished\":1,\"hostname\":\"r1\",\"idType\":\"ipv4\",\"inq\":0,\"localAs\":64511,\"msgRcvd\":5,\"msgSent\":9,\"outq\":0,\"peerState\":\"OK\",\"peerUptime\":\"00:00:43\",\"peerUptimeEstablishedEpoch\":1796316929,\"peerUptimeMsec\":43000,\"pfxRcd\":0,\"pfxSnt\":3,\"remoteAs\":64500,\"softwareVersion\":\"n/a\",\"state\":\"Established\",\"tableVersion\":3,\"version\":4}},\"ribCount\":3,\"ribMemory\":480,\"routerId\":\"10.255.0.3\",\"tableVersion\":3,\"totalPeers\":1,\"vrfId\":0,\"vrfName\":\"default\"}}}"
+        },
+        {
+          "command": "vtysh -c 'show interface vrf all'",
+          "format": "text",
+          "output": "Interface eth0 is up, line protocol is up\n  Link ups:       0    last: (never)\n  Link downs:     0    last: (never)\n  Total Carrier Changes: 2\n  vrf: default\n  index 2 metric 0 mtu 1500 speed 10000 txqlen 0\n  flags: <UP,LOWER_UP,BROADCAST,RUNNING,MULTICAST>\n  MPLS  Not specified by CLI\n  Multicast config is Not specified by CLI\n  Shutdown config is Not specified by CLI\n  Type: Ethernet\n  HWaddr: b6:6f:28:73:db:01\n  inet 172.20.20.4/24\n  inet6 3fff:172:20:20::4/64\n  inet6 fe80::b46f:28ff:fe73:db01/64\n  Interface Type VETH\n  Interface Slave Type None\n  protodown: off \n  Parent ifindex: 6\nInterface eth1 is up, line protocol is up\n  Link ups:       0    last: (never)\n  Link downs:     0    last: (never)\n  Total Carrier Changes: 2\n  vrf: default\n  index 11 metric 0 mtu 1500 speed 10000 txqlen 0\n  flags: <UP,LOWER_UP,BROADCAST,RUNNING,MULTICAST>\n  MPLS  Not specified by CLI\n  Multicast config is Not specified by CLI\n  Shutdown config is Not specified by CLI\n  Type: Ethernet\n  HWaddr: aa:c1:ab:20:07:c8\n  inet 10.0.13.1/31\n  inet6 fe80::a8c1:abff:fe20:7c8/64\n  Interface Type VETH\n  Interface Slave Type None\n  protodown: off \n  Parent ifindex: 10\nInterface lo is up, line protocol is up\n  Link ups:       0    last: (never)\n  Link downs:     0    last: (never)\n  Total Carrier Changes: 0\n  vrf: default\n  index 1 metric 0 mtu 65536 speed 0 txqlen 1000\n  flags: <UP,LOWER_UP,LOOPBACK,RUNNING>\n  MPLS  Not specified by CLI\n  Multicast config is Not specified by CLI\n  Shutdown config is Not specified by CLI\n  Type: Loopback\n  Interface Type Other\n  Interface Slave Type None\n  protodown: off "
+        },
+        {
+          "command": "vtysh -c 'show ip ospf database'",
+          "format": "text",
+          "output": "ospfd is not running"
+        },
+        {
+          "command": "vtysh -c 'show ip ospf neighbor json'",
+          "format": "text",
+          "output": "ospfd is not running"
+        },
+        {
+          "command": "vtysh -c 'show ip route vrf all json'",
+          "format": "json",
+          "output": "{\"default\":{\"10.0.13.0/31\":[{\"destSelected\":true,\"distance\":0,\"installed\":true,\"installedNexthopGroupId\":7,\"internalFlags\":8,\"internalNextHopActiveNum\":1,\"internalNextHopFibInstalledNum\":1,\"internalNextHopNum\":1,\"internalStatus\":16,\"metric\":0,\"nexthopGroupId\":7,\"nexthops\":[{\"active\":true,\"directlyConnected\":true,\"fib\":true,\"flags\":3,\"interfaceIndex\":11,\"interfaceName\":\"eth1\",\"weight\":1}],\"prefix\":\"10.0.13.0/31\",\"prefixLen\":31,\"protocol\":\"connected\",\"receivedNexthopGroupId\":7,\"selected\":true,\"table\":254,\"uptime\":\"00:00:45\",\"vrfId\":0,\"vrfName\":\"default\"}],\"10.0.13.1/32\":[{\"destSelected\":true,\"distance\":0,\"installed\":true,\"installedNexthopGroupId\":7,\"internalFlags\":8,\"internalNextHopActiveNum\":1,\"internalNextHopFibInstalledNum\":1,\"internalNextHopNum\":1,\"internalStatus\":16,\"metric\":0,\"nexthopGroupId\":7,\"nexthops\":[{\"active\":true,\"directlyConnected\":true,\"fib\":true,\"flags\":3,\"interfaceIndex\":11,\"interfaceName\":\"eth1\",\"weight\":1}],\"prefix\":\"10.0.13.1/32\",\"prefixLen\":32,\"protocol\":\"local\",\"receivedNexthopGroupId\":7,\"selected\":true,\"table\":254,\"uptime\":\"00:00:45\",\"vrfId\":0,\"vrfName\":\"default\"}],\"172.20.20.0/24\":[{\"destSelected\":true,\"distance\":0,\"installed\":true,\"installedNexthopGroupId\":3,\"internalFlags\":8,\"internalNextHopActiveNum\":1,\"internalNextHopFibInstalledNum\":1,\"internalNextHopNum\":1,\"internalStatus\":16,\"metric\":0,\"nexthopGroupId\":3,\"nexthops\":[{\"active\":true,\"directlyConnected\":true,\"fib\":true,\"flags\":3,\"interfaceIndex\":2,\"interfaceName\":\"eth0\",\"weight\":1}],\"prefix\":\"172.20.20.0/24\",\"prefixLen\":24,\"protocol\":\"connected\",\"receivedNexthopGroupId\":3,\"selected\":true,\"table\":254,\"uptime\":\"00:00:45\",\"vrfId\":0,\"vrfName\":\"default\"}],\"172.20.20.4/32\":[{\"destSelected\":true,\"distance\":0,\"installed\":true,\"installedNexthopGroupId\":3,\"internalFlags\":8,\"internalNextHopActiveNum\":1,\"internalNextHopFibInstalledNum\":1,\"internalNextHopNum\":1,\"internalStatus\":16,\"metric\":0,\"nexthopGroupId\":3,\"nexthops\":[{\"active\":true,\"directlyConnected\":true,\"fib\":true,\"flags\":3,\"interfaceIndex\":2,\"interfaceName\":\"eth0\",\"weight\":1}],\"prefix\":\"172.20.20.4/32\",\"prefixLen\":32,\"protocol\":\"local\",\"receivedNexthopGroupId\":3,\"selected\":true,\"table\":254,\"uptime\":\"00:00:45\",\"vrfId\":0,\"vrfName\":\"default\"}],\"192.0.2.0/26\":[{\"destSelected\":true,\"distance\":1,\"installed\":true,\"installedNexthopGroupId\":8,\"internalFlags\":73,\"internalNextHopActiveNum\":1,\"internalNextHopFibInstalledNum\":1,\"internalNextHopNum\":1,\"internalStatus\":16,\"metric\":0,\"nexthopGroupId\":8,\"nexthops\":[{\"active\":true,\"blackhole\":true,\"fib\":true,\"flags\":3,\"unreachable\":true,\"weight\":1}],\"prefix\":\"192.0.2.0/26\",\"prefixLen\":26,\"protocol\":\"static\",\"receivedNexthopGroupId\":8,\"selected\":true,\"table\":254,\"uptime\":\"00:00:45\",\"vrfId\":0,\"vrfName\":\"default\"}],\"192.0.2.128/26\":[{\"destSelected\":true,\"distance\":1,\"installed\":true,\"installedNexthopGroupId\":8,\"internalFlags\":73,\"internalNextHopActiveNum\":1,\"internalNextHopFibInstalledNum\":1,\"internalNextHopNum\":1,\"internalStatus\":16,\"metric\":0,\"nexthopGroupId\":8,\"nexthops\":[{\"active\":true,\"blackhole\":true,\"fib\":true,\"flags\":3,\"unreachable\":true,\"weight\":1}],\"prefix\":\"192.0.2.128/26\",\"prefixLen\":26,\"protocol\":\"static\",\"receivedNexthopGroupId\":8,\"selected\":true,\"table\":254,\"uptime\":\"00:00:45\",\"vrfId\":0,\"vrfName\":\"default\"}],\"192.0.2.64/26\":[{\"destSelected\":true,\"distance\":1,\"installed\":true,\"installedNexthopGroupId\":8,\"internalFlags\":73,\"internalNextHopActiveNum\":1,\"internalNextHopFibInstalledNum\":1,\"internalNextHopNum\":1,\"internalStatus\":16,\"metric\":0,\"nexthopGroupId\":8,\"nexthops\":[{\"active\":true,\"blackhole\":true,\"fib\":true,\"flags\":3,\"unreachable\":true,\"weight\":1}],\"prefix\":\"192.0.2.64/26\",\"prefixLen\":26,\"protocol\":\"static\",\"receivedNexthopGroupId\":8,\"selected\":true,\"table\":254,\"uptime\":\"00:00:45\",\"vrfId\":0,\"vrfName\":\"default\"}]}}"
+        },
+        {
+          "command": "vtysh -c 'show vrf'",
+          "format": "text",
+          "output": ""
+        }
+      ]
+    },
+    {
+      "name": "r4",
+      "platform": "FRR",
+      "config": "r4\n# This file describes the network interfaces\nauto lo\niface lo inet loopback\n\nauto eth1\niface eth1\n\n# ports.conf --\nfrr version 10.7.1_git\nfrr defaults traditional\nhostname r4\nservice integrated-vtysh-config\n!\nroute-map TO-R1 permit 10\n set community graceful-shutdown\n set local-preference 150\nexit\n!\nip route 192.0.2.128/26 blackhole\n!\ninterface eth1\n ip address 10.0.14.1/31\nexit\n!\nrouter bgp 64500\n bgp router-id 10.255.0.4\n neighbor 10.0.14.0 remote-as 64500\n !\n address-family ipv4 unicast\n  network 192.0.2.128/26\n  neighbor 10.0.14.0 route-map TO-R1 out\n exit-address-family\nexit\n!\nend\n",
+      "cli_outputs": [
+        {
+          "command": "vtysh -c 'show bgp vrf all ipv4 unicast json'",
+          "format": "json",
+          "output": "{\"default\":{\"defaultLocPrf\":100,\"localAS\":64500,\"numRoutes\":1,\"routerId\":\"10.255.0.4\",\"routes\":{\"192.0.2.128/26\":[{\"bestpath\":true,\"metric\":0,\"network\":\"192.0.2.128/26\",\"nexthops\":[{\"afi\":\"ipv4\",\"hostname\":\"r4\",\"ip\":\"0.0.0.0\",\"used\":true}],\"origin\":\"IGP\",\"path\":\"\",\"pathFrom\":\"external\",\"peerId\":\"(unspec)\",\"prefix\":\"192.0.2.128\",\"prefixLen\":26,\"selectionReason\":\"First path received\",\"valid\":true,\"version\":1,\"weight\":32768}]},\"tableVersion\":1,\"totalPaths\":1,\"totalRoutes\":1,\"vrfId\":0,\"vrfName\":\"default\"}}"
+        },
+        {
+          "command": "vtysh -c 'show bgp vrf all summary json'",
+          "format": "json",
+          "output": "{\"default\":{\"ipv4Unicast\":{\"as\":64500,\"bestPath\":{\"multiPathRelax\":\"false\"},\"displayedPeers\":1,\"dynamicPeers\":0,\"failedPeers\":0,\"peerCount\":1,\"peerMemory\":23528,\"peers\":{\"10.0.14.0\":{\"connectionsDropped\":0,\"connectionsEstablished\":1,\"hostname\":\"r1\",\"idType\":\"ipv4\",\"inq\":0,\"localAs\":64500,\"msgRcvd\":3,\"msgSent\":4,\"outq\":0,\"peerState\":\"OK\",\"peerUptime\":\"00:00:46\",\"peerUptimeEstablishedEpoch\":1796316930,\"peerUptimeMsec\":46000,\"pfxRcd\":0,\"pfxSnt\":1,\"remoteAs\":64500,\"softwareVersion\":\"n/a\",\"state\":\"Established\",\"tableVersion\":1,\"version\":4}},\"ribCount\":1,\"ribMemory\":160,\"routerId\":\"10.255.0.4\",\"tableVersion\":1,\"totalPeers\":1,\"vrfId\":0,\"vrfName\":\"default\"}}}"
+        },
+        {
+          "command": "vtysh -c 'show interface vrf all'",
+          "format": "text",
+          "output": "Interface eth0 is up, line protocol is up\n  Link ups:       0    last: (never)\n  Link downs:     0    last: (never)\n  Total Carrier Changes: 2\n  vrf: default\n  index 2 metric 0 mtu 1500 speed 10000 txqlen 0\n  flags: <UP,LOWER_UP,BROADCAST,RUNNING,MULTICAST>\n  MPLS  Not specified by CLI\n  Multicast config is Not specified by CLI\n  Shutdown config is Not specified by CLI\n  Type: Ethernet\n  HWaddr: 66:40:b3:f5:d3:d6\n  inet 172.20.20.5/24\n  inet6 3fff:172:20:20::5/64\n  inet6 fe80::6440:b3ff:fef5:d3d6/64\n  Interface Type VETH\n  Interface Slave Type None\n  protodown: off \n  Parent ifindex: 9\nInterface eth1 is up, line protocol is up\n  Link ups:       0    last: (never)\n  Link downs:     0    last: (never)\n  Total Carrier Changes: 2\n  vrf: default\n  index 15 metric 0 mtu 1500 speed 10000 txqlen 0\n  flags: <UP,LOWER_UP,BROADCAST,RUNNING,MULTICAST>\n  MPLS  Not specified by CLI\n  Multicast config is Not specified by CLI\n  Shutdown config is Not specified by CLI\n  Type: Ethernet\n  HWaddr: aa:c1:ab:bd:8e:56\n  inet 10.0.14.1/31\n  inet6 fe80::a8c1:abff:febd:8e56/64\n  Interface Type VETH\n  Interface Slave Type None\n  protodown: off \n  Parent ifindex: 14\nInterface lo is up, line protocol is up\n  Link ups:       0    last: (never)\n  Link downs:     0    last: (never)\n  Total Carrier Changes: 0\n  vrf: default\n  index 1 metric 0 mtu 65536 speed 0 txqlen 1000\n  flags: <UP,LOWER_UP,LOOPBACK,RUNNING>\n  MPLS  Not specified by CLI\n  Multicast config is Not specified by CLI\n  Shutdown config is Not specified by CLI\n  Type: Loopback\n  Interface Type Other\n  Interface Slave Type None\n  protodown: off "
+        },
+        {
+          "command": "vtysh -c 'show ip ospf database'",
+          "format": "text",
+          "output": "ospfd is not running"
+        },
+        {
+          "command": "vtysh -c 'show ip ospf neighbor json'",
+          "format": "text",
+          "output": "ospfd is not running"
+        },
+        {
+          "command": "vtysh -c 'show ip route vrf all json'",
+          "format": "json",
+          "output": "{\"default\":{\"10.0.14.0/31\":[{\"destSelected\":true,\"distance\":0,\"installed\":true,\"installedNexthopGroupId\":7,\"internalFlags\":8,\"internalNextHopActiveNum\":1,\"internalNextHopFibInstalledNum\":1,\"internalNextHopNum\":1,\"internalStatus\":16,\"metric\":0,\"nexthopGroupId\":7,\"nexthops\":[{\"active\":true,\"directlyConnected\":true,\"fib\":true,\"flags\":3,\"interfaceIndex\":15,\"interfaceName\":\"eth1\",\"weight\":1}],\"prefix\":\"10.0.14.0/31\",\"prefixLen\":31,\"protocol\":\"connected\",\"receivedNexthopGroupId\":7,\"selected\":true,\"table\":254,\"uptime\":\"00:00:48\",\"vrfId\":0,\"vrfName\":\"default\"}],\"10.0.14.1/32\":[{\"destSelected\":true,\"distance\":0,\"installed\":true,\"installedNexthopGroupId\":7,\"internalFlags\":8,\"internalNextHopActiveNum\":1,\"internalNextHopFibInstalledNum\":1,\"internalNextHopNum\":1,\"internalStatus\":16,\"metric\":0,\"nexthopGroupId\":7,\"nexthops\":[{\"active\":true,\"directlyConnected\":true,\"fib\":true,\"flags\":3,\"interfaceIndex\":15,\"interfaceName\":\"eth1\",\"weight\":1}],\"prefix\":\"10.0.14.1/32\",\"prefixLen\":32,\"protocol\":\"local\",\"receivedNexthopGroupId\":7,\"selected\":true,\"table\":254,\"uptime\":\"00:00:48\",\"vrfId\":0,\"vrfName\":\"default\"}],\"172.20.20.0/24\":[{\"destSelected\":true,\"distance\":0,\"installed\":true,\"installedNexthopGroupId\":3,\"internalFlags\":8,\"internalNextHopActiveNum\":1,\"internalNextHopFibInstalledNum\":1,\"internalNextHopNum\":1,\"internalStatus\":16,\"metric\":0,\"nexthopGroupId\":3,\"nexthops\":[{\"active\":true,\"directlyConnected\":true,\"fib\":true,\"flags\":3,\"interfaceIndex\":2,\"interfaceName\":\"eth0\",\"weight\":1}],\"prefix\":\"172.20.20.0/24\",\"prefixLen\":24,\"protocol\":\"connected\",\"receivedNexthopGroupId\":3,\"selected\":true,\"table\":254,\"uptime\":\"00:00:49\",\"vrfId\":0,\"vrfName\":\"default\"}],\"172.20.20.5/32\":[{\"destSelected\":true,\"distance\":0,\"installed\":true,\"installedNexthopGroupId\":3,\"internalFlags\":8,\"internalNextHopActiveNum\":1,\"internalNextHopFibInstalledNum\":1,\"internalNextHopNum\":1,\"internalStatus\":16,\"metric\":0,\"nexthopGroupId\":3,\"nexthops\":[{\"active\":true,\"directlyConnected\":true,\"fib\":true,\"flags\":3,\"interfaceIndex\":2,\"interfaceName\":\"eth0\",\"weight\":1}],\"prefix\":\"172.20.20.5/32\",\"prefixLen\":32,\"protocol\":\"local\",\"receivedNexthopGroupId\":3,\"selected\":true,\"table\":254,\"uptime\":\"00:00:49\",\"vrfId\":0,\"vrfName\":\"default\"}],\"192.0.2.128/26\":[{\"destSelected\":true,\"distance\":1,\"installed\":true,\"installedNexthopGroupId\":8,\"internalFlags\":73,\"internalNextHopActiveNum\":1,\"internalNextHopFibInstalledNum\":1,\"internalNextHopNum\":1,\"internalStatus\":16,\"metric\":0,\"nexthopGroupId\":8,\"nexthops\":[{\"active\":true,\"blackhole\":true,\"fib\":true,\"flags\":3,\"unreachable\":true,\"weight\":1}],\"prefix\":\"192.0.2.128/26\",\"prefixLen\":26,\"protocol\":\"static\",\"receivedNexthopGroupId\":8,\"selected\":true,\"table\":254,\"uptime\":\"00:00:48\",\"vrfId\":0,\"vrfName\":\"default\"}]}}"
+        },
+        {
+          "command": "vtysh -c 'show vrf'",
+          "format": "text",
+          "output": ""
+        }
+      ]
+    }
+  ],
+  "checks": [
+    {
+      "question": "routes",
+      "params": {},
+      "expect": {
+        "mode": "subset",
+        "rows": [
+          {
+            "node": "r1",
+            "vrf": "default",
+            "network": "10.0.12.0/31",
+            "protocol": "connected"
+          },
+          {
+            "node": "r2",
+            "vrf": "default",
+            "network": "10.0.12.0/31",
+            "protocol": "connected"
+          },
+          {
+            "node": "r1",
+            "vrf": "default",
+            "network": "10.0.13.0/31",
+            "protocol": "connected"
+          },
+          {
+            "node": "r3",
+            "vrf": "default",
+            "network": "10.0.13.0/31",
+            "protocol": "connected"
+          },
+          {
+            "node": "r1",
+            "vrf": "default",
+            "network": "10.0.14.0/31",
+            "protocol": "connected"
+          },
+          {
+            "node": "r4",
+            "vrf": "default",
+            "network": "10.0.14.0/31",
+            "protocol": "connected"
+          },
+          {
+            "node": "r1",
+            "vrf": "default",
+            "network": "192.0.2.0/26"
+          },
+          {
+            "node": "r2",
+            "vrf": "default",
+            "network": "192.0.2.0/26",
+            "protocol": "static"
+          },
+          {
+            "node": "r3",
+            "vrf": "default",
+            "network": "192.0.2.0/26",
+            "protocol": "static"
+          },
+          {
+            "node": "r1",
+            "vrf": "default",
+            "network": "192.0.2.128/26"
+          },
+          {
+            "node": "r3",
+            "vrf": "default",
+            "network": "192.0.2.128/26",
+            "protocol": "static"
+          },
+          {
+            "node": "r4",
+            "vrf": "default",
+            "network": "192.0.2.128/26",
+            "protocol": "static"
+          },
+          {
+            "node": "r1",
+            "vrf": "default",
+            "network": "192.0.2.64/26"
+          },
+          {
+            "node": "r2",
+            "vrf": "default",
+            "network": "192.0.2.64/26",
+            "protocol": "static"
+          },
+          {
+            "node": "r3",
+            "vrf": "default",
+            "network": "192.0.2.64/26",
+            "protocol": "static"
+          }
+        ]
+      }
+    }
+  ],
+  "layer1_edges": [
+    {
+      "node1": "r1",
+      "iface1": "eth1",
+      "node2": "r2",
+      "iface2": "eth1"
+    },
+    {
+      "node1": "r1",
+      "iface1": "eth2",
+      "node2": "r3",
+      "iface2": "eth1"
+    },
+    {
+      "node1": "r1",
+      "iface1": "eth3",
+      "node2": "r4",
+      "iface2": "eth1"
+    }
+  ]
+}

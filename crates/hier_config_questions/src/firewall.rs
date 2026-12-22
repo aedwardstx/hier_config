@@ -1,0 +1,241 @@
+//! Firewall security-zone policy inventory question ([`ZonePoliciesQuestion`]) and
+//! stateful bidirectional reachability assertion helper
+//! ([`assert_stateful_bidirectional_reachability`]).
+
+use hier_config_dataplane::{Dataplane, StartLocation, TracerouteEngine};
+use hier_config_ir::AclAction;
+use hier_config_questions_core::{answer_columns, answer_row, impl_question_builders};
+use hier_config_symbolic::Flow;
+use hier_config_topology::NetworkSnapshot;
+
+use crate::answer::{AnswerTable, AnswerValue};
+use crate::assertions::AssertionResult;
+use crate::questions::disposition_name;
+
+const fn action_name(action: AclAction) -> &'static str {
+    match action {
+        AclAction::Permit => "permit",
+        AclAction::Deny => "deny",
+    }
+}
+
+/// Tabular verification question listing modeled security-zone firewall policy rules
+/// across devices in a [`NetworkSnapshot`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ZonePoliciesQuestion {
+    /// Restrict output to matching device names (empty includes all devices).
+    pub nodes: Vec<String>,
+    /// Restrict output to rules matching at least one of these source zones (empty includes all).
+    pub src_zones: Vec<String>,
+    /// Restrict output to rules matching at least one of these destination zones (empty includes all).
+    pub dst_zones: Vec<String>,
+    /// Restrict output to rules with one of these actions (empty includes all).
+    pub actions: Vec<AclAction>,
+}
+
+impl_question_builders!(ZonePoliciesQuestion {
+    new_default,
+    push_into nodes => with_node,
+    push_into src_zones => with_src_zone,
+    push_into dst_zones => with_dst_zone,
+    push actions: AclAction => with_action,
+});
+
+impl ZonePoliciesQuestion {
+    /// Executes the question against `snapshot`, returning a deterministic [`AnswerTable`].
+    pub fn execute(&self, snapshot: &NetworkSnapshot) -> AnswerTable {
+        let columns = answer_columns! {
+            "node": Str, "rule_index": Int, "rule_name": Str, "src_zones": List,
+            "dst_zones": List, "src_prefixes": List, "dst_prefixes": List,
+            "applications": List, "action": Str, "stateful": Bool, "log": Bool,
+        };
+
+        let mut rows = Vec::new();
+        for (node_name, device) in crate::dsl::filtered_devices(snapshot, &self.nodes) {
+            for (idx, rule) in device.neutral.zone_policies().iter().enumerate() {
+                if !self.actions.is_empty() && !self.actions.contains(&rule.action) {
+                    continue;
+                }
+                if !self.src_zones.is_empty()
+                    && !rule.src_zones.is_empty()
+                    && !self.src_zones.iter().any(|z| rule.src_zones.contains(z))
+                {
+                    continue;
+                }
+                if !self.dst_zones.is_empty()
+                    && !rule.dst_zones.is_empty()
+                    && !self.dst_zones.iter().any(|z| rule.dst_zones.contains(z))
+                {
+                    continue;
+                }
+
+                let src_zones: Vec<AnswerValue> =
+                    rule.src_zones.iter().map(AnswerValue::from).collect();
+                let dst_zones: Vec<AnswerValue> =
+                    rule.dst_zones.iter().map(AnswerValue::from).collect();
+                let src_prefixes: Vec<AnswerValue> = rule
+                    .src_prefixes
+                    .iter()
+                    .map(|p| AnswerValue::from(p.to_string()))
+                    .collect();
+                let dst_prefixes: Vec<AnswerValue> = rule
+                    .dst_prefixes
+                    .iter()
+                    .map(|p| AnswerValue::from(p.to_string()))
+                    .collect();
+                let applications: Vec<AnswerValue> =
+                    rule.applications.iter().map(AnswerValue::from).collect();
+
+                rows.push(answer_row! {
+                    "node" => node_name.clone(), "rule_index" => idx,
+                    "rule_name" => rule.name.clone(),
+                    "src_zones" => AnswerValue::List(src_zones),
+                    "dst_zones" => AnswerValue::List(dst_zones),
+                    "src_prefixes" => AnswerValue::List(src_prefixes),
+                    "dst_prefixes" => AnswerValue::List(dst_prefixes),
+                    "applications" => AnswerValue::List(applications),
+                    "action" => action_name(rule.action),
+                    "stateful" => rule.stateful, "log" => rule.log,
+                });
+            }
+        }
+
+        AnswerTable::new("zone_policies", columns).with_rows(rows)
+    }
+}
+
+/// Asserts that `flow` originating at `start` succeeds in the forward direction AND
+/// that its return flow succeeds using stateful firewall sessions installed along the
+/// forward path.
+pub fn assert_stateful_bidirectional_reachability(
+    dataplane: &Dataplane,
+    start: &StartLocation,
+    flow: Flow,
+) -> AssertionResult {
+    let engine = TracerouteEngine::new(dataplane);
+    let results = engine.trace_bidirectional(start, flow);
+
+    if results.is_empty() {
+        return AssertionResult::fail(
+            "assert_stateful_bidirectional_reachability",
+            "no forward traces were produced",
+            Vec::new(),
+        );
+    }
+
+    let mut failing_rows = Vec::new();
+    let mut total_pairs = 0usize;
+
+    for bt in &results {
+        if !bt.forward_trace.disposition.is_successful() {
+            total_pairs += 1;
+            failing_rows.push(answer_row! {
+                "forward_disposition" => disposition_name(bt.forward_trace.disposition),
+                "reverse_disposition" => AnswerValue::Null,
+                "sessions_created" => bt.sessions.len(),
+            });
+            continue;
+        }
+        if bt.reverse_traces.is_empty() {
+            total_pairs += 1;
+            failing_rows.push(answer_row! {
+                "forward_disposition" => disposition_name(bt.forward_trace.disposition),
+                "reverse_disposition" => AnswerValue::Null,
+                "sessions_created" => bt.sessions.len(),
+            });
+            continue;
+        }
+        for rev in &bt.reverse_traces {
+            total_pairs += 1;
+            if !rev.disposition.is_successful() {
+                failing_rows.push(answer_row! {
+                    "forward_disposition" => disposition_name(bt.forward_trace.disposition),
+                    "reverse_disposition" => disposition_name(rev.disposition),
+                    "sessions_created" => bt.sessions.len(),
+                });
+            }
+        }
+    }
+
+    if failing_rows.is_empty() {
+        AssertionResult::pass(
+            "assert_stateful_bidirectional_reachability",
+            format!("all {total_pairs} stateful bidirectional flow pair(s) succeeded"),
+        )
+    } else {
+        AssertionResult::fail(
+            "assert_stateful_bidirectional_reachability",
+            format!(
+                "{} of {total_pairs} stateful bidirectional flow pair(s) failed",
+                failing_rows.len()
+            ),
+            failing_rows,
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::{tcp_flow, wrap_fw_client_server, zone_firewall_base};
+    use hier_config_ir::ZonePolicyRule;
+    use hier_config_symbolic::TcpFlags;
+
+    fn build_snapshot() -> NetworkSnapshot {
+        let mut fw = zone_firewall_base(true);
+        fw.security_mut().zone_policies.push(std::sync::Arc::new(
+            ZonePolicyRule::new("deny-all", AclAction::Deny)
+                .with_src_zone("untrust")
+                .with_dst_zone("trust"),
+        ));
+        wrap_fw_client_server(fw)
+    }
+
+    #[test]
+    fn zone_policies_question_filters_and_formats_rows() {
+        let snap = build_snapshot();
+        let all = ZonePoliciesQuestion::new().execute(&snap);
+        assert_eq!(all.question(), "zone_policies");
+        assert_eq!(all.len(), 2);
+
+        let filtered = ZonePoliciesQuestion::new()
+            .with_node("fw1")
+            .with_src_zone("trust")
+            .with_dst_zone("untrust")
+            .with_action(AclAction::Permit)
+            .execute(&snap);
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(
+            filtered.rows()[0]
+                .get("rule_name")
+                .and_then(AnswerValue::as_str),
+            Some("allow-https")
+        );
+        assert_eq!(
+            filtered.rows()[0]
+                .get("action")
+                .and_then(AnswerValue::as_str),
+            Some("permit")
+        );
+    }
+
+    #[test]
+    fn assert_stateful_bidirectional_reachability_passes_and_fails() {
+        let dp = Dataplane::from_snapshot(&build_snapshot());
+        let syn = TcpFlags::from_bits(TcpFlags::SYN);
+        let pass = assert_stateful_bidirectional_reachability(
+            &dp,
+            &StartLocation::node_vrf("client", "default"),
+            tcp_flow("192.0.2.10", "198.51.100.10", 50000, 443, syn),
+        );
+        assert!(pass.is_passed(), "expected pass: {pass}");
+
+        let fail = assert_stateful_bidirectional_reachability(
+            &dp,
+            &StartLocation::node_vrf("server", "default"),
+            tcp_flow("198.51.100.10", "192.0.2.10", 50001, 443, syn),
+        );
+        assert!(fail.is_failed(), "expected fail: {fail}");
+        assert_eq!(fail.failing_rows.len(), 1);
+    }
+}

@@ -1,0 +1,101 @@
+{
+  "schema_version": 1,
+  "name": "neutral_intent_merge_and_diff",
+  "description": "Multi-vendor EOS + Junos + NX-OS fabric exercising StructureGraph-backed undefined_references/unused_structures and cross-vendor BGP TermFlow (continue vs next-term) semantics.",
+  "provenance": {
+    "source": "native",
+    "license": "Apache-2.0"
+  },
+  "require_identical_neutral_emit": false,
+  "devices": [
+    {
+      "name": "leaf-eos",
+      "platform": "ARISTA_EOS",
+      "config": "hostname leaf-eos\nip prefix-list LEAF_NETS seq 10 permit 10.10.0.0/24\nip prefix-list ORPHAN_PL seq 10 permit 192.0.2.0/24\nip access-list EDGE_IN\n  10 permit tcp any any eq 443\n  20 deny tcp any any eq 23\n  30 permit ip any any\nroute-map TO_SPINE permit 10\n  match ip address prefix-list LEAF_NETS\n  set local-preference 200\n  continue 20\nroute-map TO_SPINE permit 20\n  set community 65001:100 additive\ninterface Ethernet1\n  no switchport\n  ip address 10.0.12.1/30\n  ip access-group EDGE_IN in\ninterface Ethernet2\n  no switchport\n  ip address 10.10.0.1/24\ninterface Loopback0\n  ip address 10.255.0.1/32\nrouter bgp 65001\n  router-id 10.255.0.1\n  neighbor 10.0.12.2 remote-as 65000\n  neighbor 10.0.12.2 route-map TO_SPINE out\n  network 10.10.0.0/24\n"
+    },
+    {
+      "name": "spine-junos",
+      "platform": "JUNIPER_JUNOS",
+      "config": "system {\n    host-name spine-junos;\n}\ninterfaces {\n    ge-0/0/0 {\n        unit 0 {\n            family inet {\n                address 10.0.12.2/30;\n            }\n        }\n    }\n    ge-0/0/1 {\n        unit 0 {\n            family inet {\n                address 10.0.23.1/30;\n            }\n        }\n    }\n    lo0 {\n        unit 0 {\n            family inet {\n                address 10.255.0.2/32;\n            }\n        }\n    }\n}\npolicy-options {\n    policy-statement SPINE_EXPORT {\n        term tag {\n            then {\n                local-preference 150;\n                next term;\n            }\n        }\n        term accept-all {\n            then accept;\n        }\n    }\n}\nrouting-options {\n    router-id 10.255.0.2;\n    autonomous-system 65000;\n}\nprotocols {\n    bgp {\n        group LEAVES {\n            type external;\n            export SPINE_EXPORT;\n            neighbor 10.0.12.1 {\n                peer-as 65001;\n            }\n            neighbor 10.0.23.2 {\n                peer-as 65002;\n            }\n        }\n    }\n}\n"
+    },
+    {
+      "name": "leaf-nxos",
+      "platform": "CISCO_NXOS",
+      "config": "hostname leaf-nxos\ninterface Ethernet1/1\n  no switchport\n  ip address 10.0.23.2/30\ninterface Ethernet1/2\n  no switchport\n  ip address 10.20.0.1/24\ninterface loopback0\n  ip address 10.255.0.3/32\nrouter bgp 65002\n  router-id 10.255.0.3\n  address-family ipv4 unicast\n    network 10.20.0.0/24\n  neighbor 10.0.23.1\n    remote-as 65000\n"
+    }
+  ],
+  "layer1_edges": [
+    {
+      "node1": "leaf-eos",
+      "iface1": "Ethernet1",
+      "node2": "spine-junos",
+      "iface2": "ge-0/0/0.0"
+    },
+    {
+      "node1": "spine-junos",
+      "iface1": "ge-0/0/1.0",
+      "node2": "leaf-nxos",
+      "iface2": "Ethernet1/1"
+    }
+  ],
+  "checks": [
+    {
+      "question": "undefined_references",
+      "expect": {
+        "row_count": 0
+      }
+    },
+    {
+      "question": "unused_structures",
+      "params": {
+        "nodes": ["leaf-eos"]
+      },
+      "expect": {
+        "rows_contain": [
+          {
+            "node": "leaf-eos",
+            "structure_kind": "prefix_list",
+            "structure_name": "ORPHAN_PL"
+          }
+        ]
+      }
+    },
+    {
+      "question": "audit_suite",
+      "params": {
+        "max_hops": 16,
+        "checks": [
+          "no_loops",
+          "no_undefined_references",
+          "bgp_sessions_compatible"
+        ],
+        "assertions": [
+          {
+            "type": "network_can_reach",
+            "name": "eos_leaf_to_nxos_leaf_https",
+            "src": { "device": "leaf-eos", "vrf": "default" },
+            "dst": "10.20.0.0/24",
+            "headers": { "ip_protocol": "tcp", "dst_port": 443 }
+          },
+          {
+            "type": "bgp_adjacency",
+            "name": "bgp_eos_to_junos",
+            "device_a": "leaf-eos",
+            "device_b": "spine-junos",
+            "expected_as_pair": [65001, 65000]
+          },
+          {
+            "type": "bgp_adjacency",
+            "name": "bgp_junos_to_nxos",
+            "device_a": "spine-junos",
+            "device_b": "leaf-nxos",
+            "expected_as_pair": [65000, 65002]
+          }
+        ]
+      },
+      "expect": {
+        "passed": true
+      }
+    }
+  ]
+}

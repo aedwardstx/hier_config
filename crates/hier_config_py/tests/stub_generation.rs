@@ -59,17 +59,39 @@ fn dynamic_contracts_preserve_overloads_and_setter_inputs() {
 #[test]
 fn subclassable_constructors_preserve_the_requested_subclass() {
     let rendered = rendered_stub();
-    let constructors: Vec<_> = rendered
-        .lines()
-        .filter(|line| line.contains("def __new__("))
-        .collect();
-    assert_eq!(constructors.len(), 5);
-    for constructor in constructors {
+    let mut is_final_class = false;
+    let mut prev_was_final_decorator = false;
+    let mut subclassable_constructors = Vec::new();
+    let mut final_constructors = Vec::new();
+
+    for line in rendered.lines() {
+        if line == "@typing.final" {
+            prev_was_final_decorator = true;
+            continue;
+        }
+        if line.starts_with("class ") {
+            is_final_class = prev_was_final_decorator;
+            prev_was_final_decorator = false;
+            continue;
+        }
+        prev_was_final_decorator = false;
+        if line.contains("def __new__(") {
+            if is_final_class {
+                final_constructors.push(line);
+            } else {
+                subclassable_constructors.push(line);
+            }
+        }
+    }
+
+    assert_eq!(subclassable_constructors.len(), 5);
+    for constructor in subclassable_constructors {
         assert!(
             constructor.contains(" -> typing_extensions.Self:"),
             "{constructor}"
         );
     }
+    assert_eq!(final_constructors.len(), 4);
 }
 
 #[test]

@@ -1,0 +1,135 @@
+{
+  "answerElements": [
+    {
+      "class": "org.batfish.datamodel.table.TableAnswerElement",
+      "metadata": {
+        "columnMetadata": [
+          {
+            "description": "Node name",
+            "isKey": true,
+            "isValue": false,
+            "name": "Node",
+            "schema": "Node"
+          },
+          {
+            "description": "VRF name",
+            "isKey": true,
+            "isValue": false,
+            "name": "VRF",
+            "schema": "String"
+          },
+          {
+            "description": "Destination prefix",
+            "isKey": true,
+            "isValue": false,
+            "name": "Network",
+            "schema": "Prefix"
+          },
+          {
+            "description": "Next hop IP",
+            "isKey": false,
+            "isValue": true,
+            "name": "Next_Hop_IP",
+            "schema": "String"
+          },
+          {
+            "description": "Next hop interface",
+            "isKey": false,
+            "isValue": true,
+            "name": "Next_Hop_Interface",
+            "schema": "String"
+          },
+          {
+            "description": "Routing protocol",
+            "isKey": false,
+            "isValue": true,
+            "name": "Protocol",
+            "schema": "String"
+          }
+        ]
+      },
+      "rows": [
+        {
+          "Network": "203.0.113.0/26",
+          "Next_Hop_IP": "198.51.100.2",
+          "Next_Hop_Interface": "dynamic",
+          "Node": "r1-ios",
+          "Protocol": "static",
+          "VRF": "default"
+        },
+        {
+          "Network": "203.0.113.129/32",
+          "Next_Hop_IP": "198.51.100.2",
+          "Next_Hop_Interface": "dynamic",
+          "Node": "r1-ios",
+          "Protocol": "static",
+          "VRF": "default"
+        },
+        {
+          "Network": "203.0.113.192/26",
+          "Next_Hop_IP": "198.51.100.2",
+          "Next_Hop_Interface": "dynamic",
+          "Node": "r1-ios",
+          "Protocol": "static",
+          "VRF": "default"
+        },
+        {
+          "Network": "192.0.2.0/26",
+          "Next_Hop_IP": "198.51.100.1",
+          "Next_Hop_Interface": "dynamic",
+          "Node": "r2-eos",
+          "Protocol": "static",
+          "VRF": "default"
+        },
+        {
+          "Network": "192.0.2.129/32",
+          "Next_Hop_IP": "198.51.100.1",
+          "Next_Hop_Interface": "dynamic",
+          "Node": "r2-eos",
+          "Protocol": "static",
+          "VRF": "default"
+        },
+        {
+          "Network": "203.0.113.0/26",
+          "Next_Hop_IP": "198.51.100.6",
+          "Next_Hop_Interface": "dynamic",
+          "Node": "r2-eos",
+          "Protocol": "static",
+          "VRF": "default"
+        },
+        {
+          "Network": "203.0.113.129/32",
+          "Next_Hop_IP": "198.51.100.6",
+          "Next_Hop_Interface": "dynamic",
+          "Node": "r2-eos",
+          "Protocol": "static",
+          "VRF": "default"
+        },
+        {
+          "Network": "203.0.113.192/26",
+          "Next_Hop_IP": "AUTO/NONE(-1l)",
+          "Next_Hop_Interface": "null_interface",
+          "Node": "r2-eos",
+          "Protocol": "static",
+          "VRF": "default"
+        },
+        {
+          "Network": "192.0.2.0/26",
+          "Next_Hop_IP": "198.51.100.5",
+          "Next_Hop_Interface": "dynamic",
+          "Node": "r3-junos",
+          "Protocol": "static",
+          "VRF": "default"
+        },
+        {
+          "Network": "192.0.2.129/32",
+          "Next_Hop_IP": "198.51.100.5",
+          "Next_Hop_Interface": "dynamic",
+          "Node": "r3-junos",
+          "Protocol": "static",
+          "VRF": "default"
+        }
+      ]
+    }
+  ]
+}

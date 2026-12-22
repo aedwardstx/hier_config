@@ -1,0 +1,104 @@
+{
+  "schema_version": 1,
+  "name": "fortios_ring1_and_service_refs_mcdc",
+  "description": "Synthetic FortiOS show-full-configuration scenario verifying (1) StructureGraph ServiceObjectGroup reference tracking from ZonePolicyRule and ApplicationGroup (so HTTP/HTTPS/DNS/custom service groups referenced by firewall policies are marked used, built-in ALL is skipped, and genuinely unreferenced custom service groups are flagged unused) and (2) Ring 1 promotion of vendor-neutral FortiOS management, HA, interface, firewall, routing, community-list, aspath-list, BFD, and IPsec stanzas with zero Ring 2 vendor_ext and zero Ring 3 residual spillover.",
+  "provenance": {
+    "source": "native",
+    "license": "Apache-2.0"
+  },
+  "require_identical_neutral_emit": false,
+  "devices": [
+    {
+      "name": "fgt-edge-1",
+      "platform": "FORTINET_FORTIOS",
+      "config": "config system global\n    set hostname \"fgt-edge-1\"\n    set timezone 04\n    set admintimeout 15\n    set admin-sport 8443\n    set pre-login-banner enable\nend\nconfig system dns\n    set primary 198.51.100.53\n    set secondary 203.0.113.53\n    set domain \"corp.example.net\"\nend\nconfig system ntp\n    set ntpsync enable\n    config ntpserver\n        edit 1\n            set server \"198.51.100.123\"\n        next\n        edit 2\n            set server \"203.0.113.123\"\n        next\n    end\nend\nconfig system ha\n    set mode a-p\nend\nconfig system snmp sysinfo\n    set status enable\n    set location \"Lab-DC1\"\n    set contact-info \"netops@example.net\"\nend\nconfig system snmp community\n    edit 1\n        set name \"lab_ro_comm\"\n    next\nend\nconfig system snmp user\n    edit \"snmpv3_mon\"\n        set auth-proto sha\n        set auth-pwd \"SyntheticAuthPass1!\"\n        set priv-proto aes\n        set priv-pwd \"SyntheticPrivPass1!\"\n    next\nend\nconfig log syslogd setting\n    set status enable\n    set server \"198.51.100.200\"\n    set port 514\n    set facility local7\nend\nconfig log syslogd2 setting\n    set status enable\n    set server \"203.0.113.200\"\n    set port 6514\n    set facility local6\nend\nconfig user radius\n    edit \"CORP_RAD\"\n        set server \"198.51.100.181\"\n        set secret \"SyntheticRadSecret\"\n    next\nend\nconfig user tacacs+\n    edit \"CORP_TAC\"\n        set server \"198.51.100.49\"\n        set key \"SyntheticTacKey\"\n    next\nend\nconfig user ldap\n    edit \"CORP_LDAP\"\n        set server \"198.51.100.38\"\n        set port 636\n    next\nend\nconfig system admin\n    edit \"netadmin\"\n        set accprofile \"super_admin\"\n    next\nend\nconfig system interface\n    edit \"port1\"\n        set vdom \"root\"\n        set ip 192.0.2.1 255.255.255.252\n        set description \"WAN_UPLINK\"\n        set mtu-override enable\n        set mtu 1500\n        set bfd enable\n    next\n    edit \"port2\"\n        set vdom \"root\"\n        set ip 10.10.1.1 255.255.255.0\n        set description \"CORP_INSIDE\"\n    next\n    edit \"port3\"\n        set vdom \"root\"\n    next\n    edit \"port4\"\n        set vdom \"root\"\n    next\n    edit \"lag1\"\n        set vdom \"root\"\n        set type aggregate\n        set member \"port3\" \"port4\"\n        set ip 10.10.2.1 255.255.255.0\n    next\nend\nconfig system zone\n    edit \"trust\"\n        set interface \"port2\" \"lag1\"\n    next\n    edit \"untrust\"\n        set interface \"port1\"\n    next\nend\nconfig firewall address\n    edit \"CORP_LAN\"\n        set type ipmask\n        set subnet 10.10.1.0 255.255.255.0\n    next\n    edit \"APP_SERVERS\"\n        set type ipmask\n        set subnet 10.10.2.0 255.255.255.0\n    next\n    edit \"UNUSED_ADDR\"\n        set type ipmask\n        set subnet 10.99.99.0 255.255.255.0\n    next\nend\nconfig firewall addrgrp\n    edit \"ALL_CORP_NETS\"\n        set member \"CORP_LAN\" \"APP_SERVERS\"\n    next\nend\nconfig firewall service custom\n    edit \"HTTP\"\n        set tcp-portrange 80\n    next\n    edit \"HTTPS\"\n        set tcp-portrange 443\n    next\n    edit \"DNS\"\n        set tcp-portrange 53\n        set udp-portrange 53\n    next\n    edit \"CUSTOM_APP_8443\"\n        set tcp-portrange 8443\n    next\n    edit \"UNUSED_CUSTOM_SVC\"\n        set tcp-portrange 9999\n    next\nend\nconfig firewall service group\n    edit \"WEB_SUITE\"\n        set member \"HTTP\" \"HTTPS\"\n    next\n    edit \"UNUSED_SVC_GRP\"\n        set member \"HTTP\"\n    next\nend\nconfig firewall policy\n    edit 1\n        set name \"allow-corp-web-dns\"\n        set srcintf \"trust\"\n        set dstintf \"untrust\"\n        set srcaddr \"ALL_CORP_NETS\"\n        set dstaddr \"all\"\n        set service \"HTTP\" \"HTTPS\" \"DNS\" \"CUSTOM_APP_8443\" \"WEB_SUITE\"\n        set action accept\n        set logtraffic all\n    next\n    edit 2\n        set name \"allow-app-all\"\n        set srcintf \"trust\"\n        set dstintf \"untrust\"\n        set srcaddr \"APP_SERVERS\"\n        set dstaddr \"all\"\n        set service \"ALL\"\n        set action accept\n    next\nend\nconfig router prefix-list\n    edit \"PL_CORP\"\n        config rule\n            edit 1\n                set action permit\n                set prefix 10.10.0.0 255.255.0.0\n                set le 24\n            next\n        end\n    next\nend\nconfig router community-list\n    edit \"CL_TRANSIT\"\n        set type standard\n        config rule\n            edit 1\n                set action permit\n                set match \"65001:100\"\n            next\n        end\n    next\nend\nconfig router aspath-list\n    edit \"APL_EDGE\"\n        config rule\n            edit 1\n                set action permit\n                set regexp \"^65002_\"\n            next\n        end\n    next\nend\nconfig router route-map\n    edit \"RM_EDGE_IN\"\n        config rule\n            edit 1\n                set action permit\n                set match-ip-address \"PL_CORP\"\n                set match-community \"CL_TRANSIT\"\n                set match-as-path \"APL_EDGE\"\n                set set-local-preference 150\n            next\n        end\n    next\nend\nconfig router bgp\n    set as 65001\n    set router-id 192.0.2.1\n    config neighbor\n        edit \"192.0.2.2\"\n            set remote-as 65002\n            set route-map-in \"RM_EDGE_IN\"\n        next\n    end\nend\nconfig router static\n    edit 1\n        set dst 0.0.0.0 0.0.0.0\n        set gateway 192.0.2.2\n        set device \"port1\"\n        set distance 10\n    next\nend\nconfig vpn ipsec phase1-interface\n    edit \"VPN_BRANCH1\"\n        set interface \"port1\"\n        set remote-gw 203.0.113.2\n        set proposal aes256-sha256\n        set psksecret \"SyntheticVpnPsk1!\"\n    next\nend\n"
+    }
+  ],
+  "checks": [
+    {
+      "question": "undefined_references",
+      "expect": {
+        "row_count": 0
+      }
+    },
+    {
+      "question": "unused_structures",
+      "params": {
+        "structure_kinds": ["service_object_group"]
+      },
+      "expect": {
+        "row_count": 2,
+        "contains_rows": [
+          { "node": "fgt-edge-1", "structure_kind": "service_object_group", "structure_name": "UNUSED_CUSTOM_SVC" },
+          { "node": "fgt-edge-1", "structure_kind": "service_object_group", "structure_name": "UNUSED_SVC_GRP" }
+        ],
+        "absent_rows": [
+          { "structure_name": "HTTP" },
+          { "structure_name": "HTTPS" },
+          { "structure_name": "DNS" },
+          { "structure_name": "CUSTOM_APP_8443" },
+          { "structure_name": "WEB_SUITE" },
+          { "structure_name": "ALL" }
+        ]
+      }
+    },
+    {
+      "question": "unused_structures",
+      "params": {
+        "structure_kinds": ["network_object_group"]
+      },
+      "expect": {
+        "row_count": 1,
+        "contains_rows": [
+          { "node": "fgt-edge-1", "structure_kind": "network_object_group", "structure_name": "UNUSED_ADDR" }
+        ],
+        "absent_rows": [
+          { "structure_name": "CORP_LAN" },
+          { "structure_name": "APP_SERVERS" },
+          { "structure_name": "ALL_CORP_NETS" }
+        ]
+      }
+    },
+    {
+      "question": "modeling_coverage",
+      "expect": {
+        "max_residual_lines": 0,
+        "min_fleet_coverage_pct": 100.0
+      }
+    },
+    {
+      "question": "vendor_extensions",
+      "expect": {
+        "row_count": 0
+      }
+    }
+  ],
+  "perturbations": [
+    {
+      "id": "reference_unused_custom_svc_marks_it_used",
+      "condition": "fortios_policy_service_ref",
+      "replace_cli": {
+        "device": "fgt-edge-1",
+        "target": "set service \"HTTP\" \"HTTPS\" \"DNS\" \"CUSTOM_APP_8443\" \"WEB_SUITE\"",
+        "replacement": "set service \"HTTP\" \"HTTPS\" \"DNS\" \"CUSTOM_APP_8443\" \"WEB_SUITE\" \"UNUSED_CUSTOM_SVC\""
+      },
+      "checks": [
+        {
+          "question": "unused_structures",
+          "params": {
+            "structure_kinds": ["service_object_group"]
+          },
+          "expect": {
+            "row_count": 1,
+            "contains_rows": [
+              { "node": "fgt-edge-1", "structure_kind": "service_object_group", "structure_name": "UNUSED_SVC_GRP" }
+            ],
+            "absent_rows": [
+              { "structure_name": "UNUSED_CUSTOM_SVC" }
+            ]
+          }
+        }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,61 @@
+{
+  "system": {"hostname": "lb1"},
+  "interfaces": {
+    "Ethernet1": {
+      "name": "Ethernet1",
+      "enabled": true,
+      "l3": {"ipv4_addresses": ["198.51.100.2/24"]}
+    },
+    "Ethernet2": {
+      "name": "Ethernet2",
+      "enabled": true,
+      "l3": {"ipv4_addresses": ["203.0.113.1/24"]}
+    }
+  },
+  "routing": {
+    "static_routes": [
+      {
+        "vrf": "default",
+        "prefix": "192.0.2.0/25",
+        "next_hop": {"type": "ip", "address": "198.51.100.1"}
+      }
+    ],
+    "track_objects": {
+      "1": {
+        "id": 1,
+        "kind": {"type": "ip_sla_reachability", "sla_id": 1, "target": "203.0.113.11"},
+        "default_up": true
+      },
+      "2": {
+        "id": 2,
+        "kind": {"type": "ip_sla_reachability", "sla_id": 2, "target": "203.0.113.12"},
+        "default_up": true
+      }
+    }
+  },
+  "services": {
+    "lb_pools": {
+      "web-pool": {
+        "name": "web-pool",
+        "algorithm": "least_connections",
+        "health_monitor": "https",
+        "members": [
+          {"address": "203.0.113.11", "port": 8443, "weight": 1, "enabled": true, "track_id": 1},
+          {"address": "203.0.113.12", "port": 8443, "weight": 1, "enabled": true, "track_id": 2}
+        ]
+      }
+    },
+    "virtual_servers": {
+      "web-vip": {
+        "name": "web-vip",
+        "vrf": "default",
+        "vip": "198.51.100.100",
+        "vip_port": 443,
+        "protocol": 6,
+        "pool_name": "web-pool",
+        "snat": "automap",
+        "enabled": true
+      }
+    }
+  }
+}

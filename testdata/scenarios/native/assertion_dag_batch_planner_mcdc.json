@@ -1,0 +1,129 @@
+{
+  "schema_version": 1,
+  "name": "assertion_dag_batch_planner_mcdc",
+  "description": "Synthetic multi-router IOS/EOS topology exercising the Multi-Assertion DAG Batch Planner (shared Stage 1 session/hygiene tables, coalesced Stage 2 reachability buckets, bidirectional reachability, waypoint enforcement, and deterministic ordering) with non-confidential RFC 1918/5737 addresses.",
+  "provenance": {
+    "source": "native",
+    "license": "Apache-2.0"
+  },
+  "require_identical_neutral_emit": false,
+  "devices": [
+    {
+      "name": "edge-r1",
+      "platform": "CISCO_IOS",
+      "config": "hostname edge-r1\nip access-list extended EDGE_POLICY\n  10 permit tcp 192.0.2.0 0.0.0.255 198.51.100.0 0.0.0.255 eq 443\n  20 deny tcp 192.0.2.0 0.0.0.255 198.51.100.0 0.0.0.255 eq 23\n  30 permit ip any any\ninterface GigabitEthernet0/0\n  ip address 10.10.12.1 255.255.255.252\ninterface GigabitEthernet0/1\n  ip address 192.0.2.1 255.255.255.0\n  ip access-group EDGE_POLICY in\ninterface Loopback0\n  ip address 10.255.0.1 255.255.255.255\nrouter ospf 1\n  router-id 10.255.0.1\n  network 10.10.12.0 0.0.0.3 area 0\n  network 192.0.2.0 0.0.0.255 area 0\n  network 10.255.0.1 0.0.0.0 area 0\nrouter bgp 65101\n  bgp router-id 10.255.0.1\n  neighbor 10.10.12.2 remote-as 65102\n  network 192.0.2.0 mask 255.255.255.0\n"
+    },
+    {
+      "name": "transit-fw1",
+      "platform": "ARISTA_EOS",
+      "config": "hostname transit-fw1\nip access-list FW_TRANSIT\n  10 deny tcp any any eq 23\n  20 permit tcp any any eq 443\n  30 permit tcp any eq 443 any\n  40 permit ip any any\ninterface Ethernet1\n  no switchport\n  ip address 10.10.12.2/30\n  ip access-group FW_TRANSIT in\ninterface Ethernet2\n  no switchport\n  ip address 10.10.23.1/30\ninterface Loopback0\n  ip address 10.255.0.2/32\nrouter ospf 1\n  router-id 10.255.0.2\n  network 10.10.12.0/30 area 0.0.0.0\n  network 10.10.23.0/30 area 0.0.0.0\n  network 10.255.0.2/32 area 0.0.0.0\nrouter bgp 65102\n  router-id 10.255.0.2\n  neighbor 10.10.12.1 remote-as 65101\n  neighbor 10.10.23.2 remote-as 65103\n  network 10.255.0.2/32\n"
+    },
+    {
+      "name": "app-r3",
+      "platform": "CISCO_IOS",
+      "config": "hostname app-r3\ninterface GigabitEthernet0/0\n  ip address 10.10.23.2 255.255.255.252\ninterface GigabitEthernet0/1\n  ip address 198.51.100.1 255.255.255.0\ninterface Loopback0\n  ip address 10.255.0.3 255.255.255.255\nrouter ospf 1\n  router-id 10.255.0.3\n  network 10.10.23.0 0.0.0.3 area 0\n  network 198.51.100.0 0.0.0.255 area 0\n  network 10.255.0.3 0.0.0.0 area 0\nrouter bgp 65103\n  bgp router-id 10.255.0.3\n  neighbor 10.10.23.1 remote-as 65102\n  network 198.51.100.0 mask 255.255.255.0\n"
+    }
+  ],
+  "layer1_edges": [
+    {
+      "node1": "edge-r1",
+      "iface1": "GigabitEthernet0/0",
+      "node2": "transit-fw1",
+      "iface2": "Ethernet1"
+    },
+    {
+      "node1": "transit-fw1",
+      "iface1": "Ethernet2",
+      "node2": "app-r3",
+      "iface2": "GigabitEthernet0/0"
+    }
+  ],
+  "checks": [
+    {
+      "question": "audit_suite",
+      "params": {
+        "max_hops": 16,
+        "checks": [
+          "no_loops",
+          "no_shadowed_filters",
+          "no_undefined_references",
+          "bgp_sessions_compatible",
+          "ospf_sessions_compatible"
+        ],
+        "assertions": [
+          {
+            "type": "network_can_reach",
+            "name": "edge_to_app_https",
+            "src": { "device": "edge-r1", "vrf": "default" },
+            "dst": "198.51.100.0/24",
+            "headers": { "ip_protocol": "tcp", "dst_port": 443 },
+            "require_all_headers": true
+          },
+          {
+            "type": "network_cannot_reach",
+            "name": "edge_to_app_telnet_blocked",
+            "src": { "device": "edge-r1", "vrf": "default" },
+            "dst": "198.51.100.0/24",
+            "headers": { "ip_protocol": "tcp", "dst_port": 23 }
+          },
+          {
+            "type": "waypoint_required",
+            "name": "edge_to_app_via_fw",
+            "src": { "device": "edge-r1", "vrf": "default" },
+            "dst": "198.51.100.0/24",
+            "waypoints": ["transit-fw1"],
+            "headers": { "ip_protocol": "tcp", "dst_port": 443 }
+          },
+          {
+            "type": "bidirectional_reachability",
+            "name": "edge_to_app_bidir_https",
+            "src": "192.0.2.0/24",
+            "dst": "198.51.100.0/24",
+            "headers": { "ip_protocol": "tcp", "dst_port": 443 }
+          },
+          {
+            "type": "bgp_adjacency",
+            "name": "bgp_edge_fw",
+            "device_a": "edge-r1",
+            "device_b": "transit-fw1",
+            "expected_as_pair": [65101, 65102]
+          },
+          {
+            "type": "bgp_adjacency",
+            "name": "bgp_fw_app",
+            "device_a": "transit-fw1",
+            "device_b": "app-r3",
+            "expected_as_pair": [65102, 65103]
+          },
+          {
+            "type": "ospf_adjacency",
+            "name": "ospf_edge_fw",
+            "device_a": "edge-r1",
+            "device_b": "transit-fw1",
+            "expected_area": 0
+          },
+          {
+            "type": "ospf_adjacency",
+            "name": "ospf_fw_app",
+            "device_a": "transit-fw1",
+            "device_b": "app-r3",
+            "expected_area": 0
+          }
+        ]
+      },
+      "expect": {
+        "row_count": 13,
+        "rows_contain": [
+          { "name": "edge_to_app_https", "passed": true },
+          { "name": "edge_to_app_telnet_blocked", "passed": true },
+          { "name": "edge_to_app_via_fw", "passed": true },
+          { "name": "edge_to_app_bidir_https", "passed": true },
+          { "name": "bgp_edge_fw", "passed": true },
+          { "name": "bgp_fw_app", "passed": true },
+          { "name": "ospf_edge_fw", "passed": true },
+          { "name": "ospf_fw_app", "passed": true }
+        ]
+      }
+    }
+  ]
+}

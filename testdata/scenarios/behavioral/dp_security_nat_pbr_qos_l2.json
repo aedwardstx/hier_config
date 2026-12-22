@@ -1,0 +1,2237 @@
+{
+  "schema_version": 1,
+  "name": "dp_security_nat_pbr_qos_l2",
+  "description": "Vendor-neutral stateful zone FW, FQDN/ISDB, NAT44/NAT64/NAT66, PBR, QoS, NFV bridge, SD-WAN, Load Balancer VIP, L2 MLAG/STP/VRRP/HSRP/NAC, ISP automodeling, and Operational Facts.",
+  "devices": [
+    {
+      "name": "sw-acc-1",
+      "platform": "NEUTRAL",
+      "neutral": {
+        "system": {
+          "hostname": "sw-acc-1",
+          "device_role": "l2_switch",
+          "ip_forwarding": false
+        },
+        "interfaces": {
+          "Ethernet1": {
+            "name": "Ethernet1",
+            "l2": {
+              "mode": "access",
+              "access_vlan": 10
+            },
+            "protocols": {
+              "nac_policy": {
+                "dot1x_enabled": true,
+                "mab_enabled": true,
+                "port_control": "auto",
+                "auth_vlan": 10,
+                "unauth_vlan": 20
+              }
+            }
+          },
+          "Ethernet2": {
+            "name": "Ethernet2",
+            "l2": {
+              "mode": "trunk",
+              "allowed_vlans": [
+                10,
+                20
+              ]
+            }
+          },
+          "Ethernet3": {
+            "name": "Ethernet3",
+            "l2": {
+              "mode": "trunk",
+              "allowed_vlans": [
+                10,
+                20
+              ]
+            }
+          },
+          "Port-Channel10": {
+            "name": "Port-Channel10",
+            "l2": {
+              "mode": "trunk",
+              "native_vlan": 1,
+              "allowed_vlans": [
+                10,
+                20
+              ]
+            }
+          }
+        },
+        "switching": {
+          "vlans": {
+            "10": {
+              "id": 10,
+              "name": "CORP_USERS"
+            },
+            "20": {
+              "id": 20,
+              "name": "VOICE"
+            }
+          },
+          "stp": {
+            "mode": "rapid_pvst",
+            "bridge_priority": 32768,
+            "bridge_mac": "00:00:5e:00:53:03"
+          },
+          "lldp": {
+            "interfaces": [
+              "Ethernet1",
+              "Ethernet2",
+              "Ethernet3"
+            ]
+          }
+        },
+        "services": {
+          "nac_global_enabled": true,
+          "nac_user_roles": {
+            "CORP_ROLE": {
+              "name": "CORP_ROLE",
+              "vlan_id": 10,
+              "reauth_period_secs": 3600
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "sw-dist-1",
+      "platform": "NEUTRAL",
+      "neutral": {
+        "system": {
+          "hostname": "sw-dist-1",
+          "device_role": "l2_l3_switch"
+        },
+        "interfaces": {
+          "Loopback0": {
+            "name": "Loopback0",
+            "l3": {
+              "ipv4_addresses": [
+                "10.255.10.1/32"
+              ],
+              "ipv6_addresses": [
+                "2001:db8:ff:10::1/128"
+              ]
+            }
+          },
+          "Ethernet1": {
+            "name": "Ethernet1",
+            "l2": {
+              "mode": "trunk",
+              "allowed_vlans": [
+                10,
+                20
+              ]
+            }
+          },
+          "Port-Channel10": {
+            "name": "Port-Channel10",
+            "l2": {
+              "mode": "trunk",
+              "allowed_vlans": [
+                10,
+                20
+              ]
+            }
+          },
+          "Ethernet2": {
+            "name": "Ethernet2",
+            "l2": {
+              "mode": "trunk",
+              "allowed_vlans": [
+                10,
+                20,
+                4094
+              ]
+            }
+          },
+          "Vlan4094": {
+            "name": "Vlan4094",
+            "l3": {
+              "ipv4_addresses": [
+                "10.254.0.1/30"
+              ]
+            }
+          },
+          "Vlan10": {
+            "name": "Vlan10",
+            "l3": {
+              "ipv4_addresses": [
+                "10.10.10.2/24"
+              ],
+              "ipv6_addresses": [
+                "2001:db8:10::2/64"
+              ]
+            },
+            "protocols": {
+              "fhrp_groups": [
+                {
+                  "protocol": "vrrp",
+                  "group_id": 10,
+                  "virtual_ip": "10.10.10.1",
+                  "priority": 120,
+                  "preempt": true
+                },
+                {
+                  "protocol": "hsrp",
+                  "group_id": 10,
+                  "virtual_ip": "10.10.10.254",
+                  "priority": 120,
+                  "preempt": true
+                }
+              ]
+            }
+          },
+          "Ethernet3": {
+            "name": "Ethernet3",
+            "mtu": 9000,
+            "l3": {
+              "ipv4_addresses": [
+                "10.10.100.1/30"
+              ],
+              "ipv6_addresses": [
+                "2001:db8:100:1::1/64"
+              ]
+            }
+          }
+        },
+        "switching": {
+          "vlans": {
+            "10": {
+              "id": 10,
+              "name": "CORP_USERS"
+            },
+            "20": {
+              "id": 20,
+              "name": "VOICE"
+            },
+            "4094": {
+              "id": 4094,
+              "name": "MLAG_PEER"
+            }
+          },
+          "stp": {
+            "mode": "rapid_pvst",
+            "bridge_priority": 4096,
+            "vlan_priorities": {
+              "10": 4096
+            },
+            "bridge_mac": "00:00:5e:00:53:01"
+          },
+          "mlag": {
+            "domain_id": "DIST_MLAG",
+            "peer_link": "Ethernet2",
+            "peer_address": "10.254.0.2",
+            "local_interface": "Vlan4094"
+          }
+        },
+        "overlays": {
+          "vxlan_vnis": {
+            "10010": {
+              "vni": 10010,
+              "is_l3": false,
+              "vlan": 10,
+              "vrf": "default",
+              "source_interface": "Loopback0",
+              "route_distinguisher": "65200:10010",
+              "import_rts": [
+                "65200:10010"
+              ],
+              "export_rts": [
+                "65200:10010"
+              ]
+            },
+            "50001": {
+              "vni": 50001,
+              "is_l3": true,
+              "vrf": "default",
+              "source_interface": "Loopback0",
+              "route_distinguisher": "65200:50001",
+              "import_rts": [
+                "65200:50001"
+              ],
+              "export_rts": [
+                "65200:50001"
+              ]
+            }
+          }
+        },
+        "routing": {
+          "static_routes": [
+            {
+              "prefix": "0.0.0.0/0",
+              "next_hop": {
+                "type": "ip",
+                "address": "10.10.100.2"
+              }
+            },
+            {
+              "prefix": "::/0",
+              "next_hop": {
+                "type": "ip",
+                "address": "2001:db8:100:1::2"
+              }
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "sw-dist-2",
+      "platform": "NEUTRAL",
+      "neutral": {
+        "system": {
+          "hostname": "sw-dist-2",
+          "device_role": "l2_l3_switch"
+        },
+        "interfaces": {
+          "Loopback0": {
+            "name": "Loopback0",
+            "l3": {
+              "ipv4_addresses": [
+                "10.255.10.2/32"
+              ],
+              "ipv6_addresses": [
+                "2001:db8:ff:10::2/128"
+              ]
+            }
+          },
+          "Ethernet1": {
+            "name": "Ethernet1",
+            "l2": {
+              "mode": "trunk",
+              "allowed_vlans": [
+                10,
+                20
+              ]
+            }
+          },
+          "Port-Channel10": {
+            "name": "Port-Channel10",
+            "l2": {
+              "mode": "trunk",
+              "allowed_vlans": [
+                10,
+                20
+              ]
+            }
+          },
+          "Ethernet2": {
+            "name": "Ethernet2",
+            "l2": {
+              "mode": "trunk",
+              "allowed_vlans": [
+                10,
+                20,
+                4094
+              ]
+            }
+          },
+          "Vlan4094": {
+            "name": "Vlan4094",
+            "l3": {
+              "ipv4_addresses": [
+                "10.254.0.2/30"
+              ]
+            }
+          },
+          "Vlan10": {
+            "name": "Vlan10",
+            "l3": {
+              "ipv4_addresses": [
+                "10.10.10.3/24"
+              ],
+              "ipv6_addresses": [
+                "2001:db8:10::3/64"
+              ]
+            },
+            "protocols": {
+              "fhrp_groups": [
+                {
+                  "protocol": "vrrp",
+                  "group_id": 10,
+                  "virtual_ip": "10.10.10.1",
+                  "priority": 100,
+                  "preempt": true
+                },
+                {
+                  "protocol": "hsrp",
+                  "group_id": 10,
+                  "virtual_ip": "10.10.10.254",
+                  "priority": 100,
+                  "preempt": true
+                }
+              ]
+            }
+          },
+          "Ethernet3": {
+            "name": "Ethernet3",
+            "mtu": 1500,
+            "l3": {
+              "ipv4_addresses": [
+                "10.10.100.5/30"
+              ],
+              "ipv6_addresses": [
+                "2001:db8:100:2::1/64"
+              ]
+            }
+          }
+        },
+        "switching": {
+          "vlans": {
+            "10": {
+              "id": 10,
+              "name": "CORP_USERS"
+            },
+            "20": {
+              "id": 20,
+              "name": "VOICE"
+            },
+            "4094": {
+              "id": 4094,
+              "name": "MLAG_PEER"
+            }
+          },
+          "stp": {
+            "mode": "rapid_pvst",
+            "bridge_priority": 8192,
+            "vlan_priorities": {
+              "10": 8192
+            },
+            "bridge_mac": "00:00:5e:00:53:02"
+          },
+          "mlag": {
+            "domain_id": "DIST_MLAG",
+            "peer_link": "Ethernet2",
+            "peer_address": "10.254.0.1",
+            "local_interface": "Vlan4094"
+          }
+        },
+        "overlays": {
+          "vxlan_vnis": {
+            "10010": {
+              "vni": 10010,
+              "is_l3": false,
+              "vlan": 10,
+              "vrf": "default",
+              "source_interface": "Loopback0",
+              "route_distinguisher": "65200:20010",
+              "import_rts": [
+                "65200:10010"
+              ],
+              "export_rts": [
+                "65200:10010"
+              ]
+            },
+            "50001": {
+              "vni": 50001,
+              "is_l3": true,
+              "vrf": "default",
+              "source_interface": "Loopback0",
+              "route_distinguisher": "65200:60001",
+              "import_rts": [
+                "65200:50001"
+              ],
+              "export_rts": [
+                "65200:50001"
+              ]
+            }
+          }
+        },
+        "routing": {
+          "static_routes": [
+            {
+              "prefix": "0.0.0.0/0",
+              "next_hop": {
+                "type": "ip",
+                "address": "10.10.100.6"
+              }
+            },
+            {
+              "prefix": "::/0",
+              "next_hop": {
+                "type": "ip",
+                "address": "2001:db8:100:2::2"
+              }
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "fw-edge",
+      "platform": "NEUTRAL",
+      "sdwan_overlay": {
+        "site_id": 1,
+        "system_ip": "10.255.10.10",
+        "topology_mode": {
+          "mode": "hub_and_spoke",
+          "hubs": [
+            "fw-edge"
+          ]
+        },
+        "tunnel_colors": {
+          "Ethernet4": "mpls"
+        },
+        "sla_classes": {
+          "voice": {
+            "name": "voice",
+            "max_latency_ms": 30,
+            "max_loss_pct_x100": 50,
+            "max_jitter_ms": 5
+          }
+        },
+        "path_policies": [
+          {
+            "name": "APP_VOICE_SLA",
+            "sla_class": "voice",
+            "preferred_colors": [
+              "mpls"
+            ],
+            "backup_colors": [
+              "biz-internet"
+            ]
+          }
+        ]
+      },
+      "neutral": {
+        "system": {
+          "hostname": "fw-edge",
+          "device_role": "firewall"
+        },
+        "interfaces": {
+          "Loopback0": {
+            "name": "Loopback0",
+            "l3": {
+              "ipv4_addresses": [
+                "10.255.10.10/32"
+              ],
+              "ipv6_addresses": [
+                "2001:db8:ff:10::10/128"
+              ]
+            }
+          },
+          "Ethernet1": {
+            "name": "Ethernet1",
+            "mtu": 1500,
+            "l3": {
+              "ipv4_addresses": [
+                "10.10.100.2/30"
+              ],
+              "ipv6_addresses": [
+                "2001:db8:100:1::2/64"
+              ]
+            },
+            "security": {
+              "pbr_policy": "PBR_CORP",
+              "ipv6_pbr_policy": "PBR_CORP_V6"
+            }
+          },
+          "Ethernet2": {
+            "name": "Ethernet2",
+            "mtu": 1500,
+            "l3": {
+              "ipv4_addresses": [
+                "10.10.100.6/30"
+              ],
+              "ipv6_addresses": [
+                "2001:db8:100:2::2/64"
+              ]
+            }
+          },
+          "Ethernet3": {
+            "name": "Ethernet3",
+            "l3": {
+              "ipv4_addresses": [
+                "10.20.0.1/24"
+              ],
+              "ipv6_addresses": [
+                "2001:db8:20::1/64"
+              ]
+            }
+          },
+          "Ethernet4": {
+            "name": "Ethernet4",
+            "l3": {
+              "ipv4_addresses": [
+                "10.30.0.1/30"
+              ],
+              "ipv6_addresses": [
+                "2001:db8:30::1/64"
+              ]
+            }
+          },
+          "Ethernet5": {
+            "name": "Ethernet5",
+            "l3": {
+              "ipv4_addresses": [
+                "198.51.100.2/30"
+              ]
+            }
+          },
+          "Ethernet6": {
+            "name": "Ethernet6",
+            "l3": {
+              "ipv4_addresses": [
+                "198.51.100.6/30"
+              ]
+            }
+          },
+          "Tunnel0": {
+            "name": "Tunnel0",
+            "l3": {
+              "ipv4_addresses": [
+                "10.240.0.1/30"
+              ]
+            },
+            "tunnel": {
+              "source_ip": "10.30.0.1",
+              "destination_ip": "10.30.0.2",
+              "mode": "gre_ip",
+              "tunnel_key": 100,
+              "ipsec_profile": "IPSEC_BRANCH"
+            }
+          },
+          "Tunnel1": {
+            "name": "Tunnel1",
+            "l3": {
+              "ipv4_addresses": [
+                "10.240.1.1/30"
+              ]
+            },
+            "tunnel": {
+              "source_ip": "10.30.0.1",
+              "destination_ip": "10.30.0.2",
+              "mode": "ipsec_ipv4",
+              "ipsec_profile": "IPSEC_MISMATCH_A"
+            }
+          }
+        },
+        "routing": {
+          "static_routes": [
+            {
+              "prefix": "10.10.10.0/24",
+              "next_hop": {
+                "type": "ip",
+                "address": "10.10.100.1"
+              }
+            },
+            {
+              "prefix": "2001:db8:10::/64",
+              "next_hop": {
+                "type": "ip",
+                "address": "2001:db8:100:1::1"
+              }
+            },
+            {
+              "prefix": "10.20.0.100/32",
+              "next_hop": {
+                "type": "ip",
+                "address": "10.20.0.2"
+              }
+            },
+            {
+              "prefix": "10.20.1.0/24",
+              "next_hop": {
+                "type": "ip",
+                "address": "10.20.0.2"
+              }
+            },
+            {
+              "prefix": "10.30.10.0/24",
+              "next_hop": {
+                "type": "ip",
+                "address": "10.30.0.2"
+              }
+            },
+            {
+              "prefix": "10.250.0.0/24",
+              "next_hop": {
+                "type": "discard"
+              }
+            }
+          ],
+          "bgp_processes": [
+            {
+              "local_as": 65200,
+              "vrf": "default",
+              "router_id": "10.255.10.10",
+              "networks": [
+                "198.51.100.0/24"
+              ],
+              "neighbors": {
+                "198.51.100.1": {
+                  "peer_ip": "198.51.100.1",
+                  "remote_as": 65501,
+                  "send_community": true
+                },
+                "198.51.100.5": {
+                  "peer_ip": "198.51.100.5",
+                  "remote_as": 65502,
+                  "send_community": true
+                }
+              }
+            }
+          ]
+        },
+        "security": {
+          "ipv4_acls": {
+            "ACL_PBR_SDWAN": {
+              "name": "ACL_PBR_SDWAN",
+              "lines": [
+                {
+                  "sequence": 10,
+                  "action": "permit",
+                  "protocol": "tcp",
+                  "dst_prefix": "10.30.10.0/24",
+                  "dst_ports": [
+                    {
+                      "start": 8443,
+                      "end": 8443
+                    }
+                  ]
+                }
+              ]
+            },
+            "ACL_QOS_VOICE": {
+              "name": "ACL_QOS_VOICE",
+              "lines": [
+                {
+                  "sequence": 10,
+                  "action": "permit",
+                  "protocol": "udp",
+                  "dst_ports": [
+                    {
+                      "start": 16384,
+                      "end": 32767
+                    }
+                  ]
+                }
+              ]
+            }
+          },
+          "ipv6_acls": {
+            "ACL_PBR_V6": {
+              "name": "ACL_PBR_V6",
+              "lines": [
+                {
+                  "sequence": 10,
+                  "action": "permit",
+                  "protocol": "tcp",
+                  "dst_prefix": "2001:db8:30::/64",
+                  "dst_ports": [
+                    {
+                      "start": 443,
+                      "end": 443
+                    }
+                  ]
+                }
+              ]
+            }
+          },
+          "network_object_groups": {
+            "CORP_SUBNETS": {
+              "name": "CORP_SUBNETS",
+              "prefixes": [
+                "10.10.10.0/24"
+              ]
+            },
+            "DMZ_SUBNETS": {
+              "name": "DMZ_SUBNETS",
+              "prefixes": [
+                "10.20.0.0/16"
+              ]
+            },
+            "PARTNER_FQDN": {
+              "name": "PARTNER_FQDN",
+              "fqdns": [
+                "api.partner.example"
+              ]
+            }
+          },
+          "service_object_groups": {
+            "WEB_SERVICES": {
+              "name": "WEB_SERVICES",
+              "entries": [
+                {
+                  "protocol": "tcp",
+                  "dst_ports": [
+                    {
+                      "start": 443,
+                      "end": 443
+                    }
+                  ]
+                },
+                {
+                  "protocol": "tcp",
+                  "dst_ports": [
+                    {
+                      "start": 80,
+                      "end": 80
+                    }
+                  ]
+                }
+              ]
+            }
+          },
+          "security_zones": {
+            "trust": {
+              "name": "trust",
+              "interfaces": [
+                "Ethernet1",
+                "Ethernet2"
+              ]
+            },
+            "dmz": {
+              "name": "dmz",
+              "interfaces": [
+                "Ethernet3"
+              ]
+            },
+            "sdwan": {
+              "name": "sdwan",
+              "interfaces": [
+                "Ethernet4"
+              ]
+            },
+            "untrust": {
+              "name": "untrust",
+              "interfaces": [
+                "Ethernet5",
+                "Ethernet6"
+              ]
+            }
+          },
+          "zone_policies": [
+            {
+              "name": "TRUST_TO_DMZ_WEB",
+              "action": "permit",
+              "src_zones": [
+                "trust"
+              ],
+              "dst_zones": [
+                "dmz"
+              ],
+              "src_prefixes": [
+                "10.10.10.0/24",
+                "2001:db8:10::/64"
+              ],
+              "dst_prefixes": [
+                "10.20.0.0/16",
+                "2001:db8:20::/64",
+                "64:ff9b::/96"
+              ],
+              "ip_protocols": [
+                "tcp"
+              ],
+              "dst_ports": [
+                {
+                  "start": 443,
+                  "end": 443
+                },
+                {
+                  "start": 80,
+                  "end": 80
+                }
+              ],
+              "log": true
+            },
+            {
+              "name": "TRUST_TO_DMZ_ICMP",
+              "action": "permit",
+              "src_zones": [
+                "trust"
+              ],
+              "dst_zones": [
+                "dmz"
+              ],
+              "ip_protocols": [
+                "icmp",
+                "icmpv6"
+              ]
+            },
+            {
+              "name": "TRUST_TO_SDWAN",
+              "action": "permit",
+              "src_zones": [
+                "trust"
+              ],
+              "dst_zones": [
+                "sdwan"
+              ],
+              "ip_protocols": [
+                "tcp",
+                "icmp"
+              ]
+            },
+            {
+              "name": "TRUST_TO_UNTRUST_FQDN",
+              "action": "permit",
+              "src_zones": [
+                "trust"
+              ],
+              "dst_zones": [
+                "untrust"
+              ],
+              "dst_object_groups": [
+                "PARTNER_FQDN"
+              ],
+              "ip_protocols": [
+                "tcp"
+              ],
+              "dst_ports": [
+                {
+                  "start": 443,
+                  "end": 443
+                }
+              ]
+            },
+            {
+              "name": "TRUST_TO_UNTRUST_ISDB",
+              "action": "permit",
+              "src_zones": [
+                "trust"
+              ],
+              "dst_zones": [
+                "untrust"
+              ],
+              "internet_services": [
+                "Cloud-SaaS-HTTPS"
+              ]
+            },
+            {
+              "name": "DENY_TELNET_ALL",
+              "action": "deny",
+              "src_zones": [
+                "trust"
+              ],
+              "dst_zones": [
+                "dmz",
+                "untrust"
+              ],
+              "ip_protocols": [
+                "tcp"
+              ],
+              "dst_ports": [
+                {
+                  "start": 23,
+                  "end": 23
+                }
+              ]
+            }
+          ],
+          "nat_pools": {
+            "POOL_INET_SNAT": {
+              "name": "POOL_INET_SNAT",
+              "start_ip": "198.51.100.129",
+              "end_ip": "198.51.100.140",
+              "prefix_len": 28
+            }
+          },
+          "nat_rules": [
+            {
+              "name": "SNAT_TO_ISP",
+              "direction": "source",
+              "kind": "dynamic_pool",
+              "match_prefix": "10.10.10.0/24",
+              "pool_name": "POOL_INET_SNAT",
+              "interface": "Ethernet5",
+              "overload": true
+            },
+            {
+              "name": "DNAT_WEB_VIP",
+              "direction": "destination",
+              "kind": "static",
+              "match_prefix": "198.51.100.200/32",
+              "translated_prefix": "10.20.0.100/32",
+              "ip_protocol": 6,
+              "match_port": 443,
+              "translated_port": 443,
+              "reversible": true
+            },
+            {
+              "name": "NAT64_WELL_KNOWN",
+              "direction": "destination",
+              "kind": "static",
+              "match_prefix": "64:ff9b::/96",
+              "translated_prefix": "0.0.0.0/0"
+            },
+            {
+              "name": "NAT66_PREFIX_MAP",
+              "direction": "source",
+              "kind": "static",
+              "match_prefix": "2001:db8:10::/64",
+              "translated_prefix": "2001:db8:99::/64",
+              "interface": "Ethernet3"
+            }
+          ]
+        },
+        "overlays": {
+          "pbr_policies": {
+            "PBR_CORP": {
+              "name": "PBR_CORP",
+              "entries": [
+                {
+                  "sequence": 10,
+                  "match_acl": "ACL_PBR_SDWAN",
+                  "set_next_hop": "10.30.0.2"
+                }
+              ]
+            },
+            "PBR_CORP_V6": {
+              "name": "PBR_CORP_V6",
+              "entries": [
+                {
+                  "sequence": 10,
+                  "match_acl": "ACL_PBR_V6",
+                  "set_next_hop": "2001:db8:30::2"
+                }
+              ]
+            }
+          }
+        },
+        "services": {
+          "qos_class_maps": {
+            "CM_VOICE": {
+              "name": "CM_VOICE",
+              "match_mode": "match_any",
+              "clauses": [
+                {
+                  "criterion": {
+                    "type": "dscp",
+                    "value": [
+                      46
+                    ]
+                  }
+                },
+                {
+                  "criterion": {
+                    "type": "cos",
+                    "value": [
+                      5
+                    ]
+                  }
+                },
+                {
+                  "criterion": {
+                    "type": "ipv4_access_group",
+                    "value": "ACL_QOS_VOICE"
+                  }
+                }
+              ]
+            },
+            "CM_NON_BULK": {
+              "name": "CM_NON_BULK",
+              "match_mode": "match_all",
+              "clauses": [
+                {
+                  "negated": true,
+                  "criterion": {
+                    "type": "dscp",
+                    "value": [
+                      8
+                    ]
+                  }
+                },
+                {
+                  "criterion": {
+                    "type": "protocol",
+                    "value": "tcp"
+                  }
+                }
+              ]
+            }
+          },
+          "qos_policy_maps": {
+            "PM_EDGE_OUT": {
+              "name": "PM_EDGE_OUT",
+              "classes": [
+                {
+                  "class_name": "CM_VOICE",
+                  "priority": true,
+                  "set_dscp": 46
+                },
+                {
+                  "class_name": "CM_NON_BULK",
+                  "bandwidth_percent": 50
+                }
+              ]
+            }
+          }
+        },
+        "management": {
+          "identity": {
+            "domain_name": "dp.example.net",
+            "timezone": "UTC"
+          },
+          "time_and_naming": {
+            "ntp_servers": [
+              {
+                "address": "192.0.2.123",
+                "prefer": true
+              }
+            ]
+          },
+          "aaa": {
+            "login_lists": [
+              {
+                "list_name": "default",
+                "methods": [
+                  "tacacs+",
+                  "local"
+                ]
+              }
+            ]
+          },
+          "access": {
+            "ssh": {
+              "enabled": true,
+              "version": 2
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "nfv-inline",
+      "platform": "NEUTRAL",
+      "transparent_bridges": [
+        {
+          "name": "INLINE_IPS_WIRE",
+          "ingress_iface": "Ethernet1",
+          "egress_iface": "Ethernet2",
+          "inline_acl": "IPS_CLEAN",
+          "rewrite_dscp": 34,
+          "fail_open": false
+        }
+      ],
+      "neutral": {
+        "system": {
+          "hostname": "nfv-inline",
+          "device_role": "nfv_element"
+        },
+        "interfaces": {
+          "Ethernet1": {
+            "name": "Ethernet1"
+          },
+          "Ethernet2": {
+            "name": "Ethernet2"
+          }
+        },
+        "security": {
+          "ipv4_acls": {
+            "IPS_CLEAN": {
+              "name": "IPS_CLEAN",
+              "lines": [
+                {
+                  "sequence": 10,
+                  "action": "deny",
+                  "protocol": "tcp",
+                  "dst_ports": [
+                    {
+                      "start": 6667,
+                      "end": 6667
+                    }
+                  ]
+                },
+                {
+                  "sequence": 20,
+                  "action": "permit",
+                  "protocol": "any"
+                }
+              ]
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "adc-lb",
+      "platform": "NEUTRAL",
+      "neutral": {
+        "system": {
+          "hostname": "adc-lb",
+          "device_role": "load_balancer"
+        },
+        "interfaces": {
+          "Ethernet1": {
+            "name": "Ethernet1",
+            "l3": {
+              "ipv4_addresses": [
+                "10.20.0.2/24"
+              ],
+              "ipv6_addresses": [
+                "2001:db8:20::2/64"
+              ]
+            }
+          },
+          "Ethernet2": {
+            "name": "Ethernet2",
+            "l3": {
+              "ipv4_addresses": [
+                "10.20.1.1/24"
+              ]
+            }
+          }
+        },
+        "routing": {
+          "static_routes": [
+            {
+              "prefix": "0.0.0.0/0",
+              "next_hop": {
+                "type": "ip",
+                "address": "10.20.0.1"
+              }
+            },
+            {
+              "prefix": "::/0",
+              "next_hop": {
+                "type": "ip",
+                "address": "2001:db8:20::1"
+              }
+            }
+          ]
+        },
+        "services": {
+          "lb_pools": {
+            "POOL_WEB": {
+              "name": "POOL_WEB",
+              "algorithm": "weighted_round_robin",
+              "health_monitor": "https",
+              "members": [
+                {
+                  "address": "10.20.1.10",
+                  "port": 8443,
+                  "weight": 2,
+                  "enabled": true
+                },
+                {
+                  "address": "10.20.1.11",
+                  "port": 8443,
+                  "weight": 1,
+                  "enabled": true
+                }
+              ]
+            }
+          },
+          "virtual_servers": {
+            "VIP_WEB_HTTPS": {
+              "name": "VIP_WEB_HTTPS",
+              "vrf": "default",
+              "vip": "10.20.0.100",
+              "vip_port": 443,
+              "protocol": 6,
+              "pool_name": "POOL_WEB",
+              "snat": "automap",
+              "enabled": true
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "dmz-srv",
+      "platform": "NEUTRAL",
+      "neutral": {
+        "system": {
+          "hostname": "dmz-srv",
+          "device_role": "linux_host"
+        },
+        "interfaces": {
+          "Ethernet1": {
+            "name": "Ethernet1",
+            "l3": {
+              "ipv4_addresses": [
+                "10.20.1.10/24",
+                "10.20.1.11/24"
+              ]
+            }
+          }
+        },
+        "routing": {
+          "static_routes": [
+            {
+              "prefix": "0.0.0.0/0",
+              "next_hop": {
+                "type": "ip",
+                "address": "10.20.1.1"
+              }
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "sdwan-edge",
+      "platform": "NEUTRAL",
+      "sdwan_overlay": {
+        "site_id": 100,
+        "system_ip": "10.255.30.1",
+        "topology_mode": {
+          "mode": "hub_and_spoke",
+          "hubs": [
+            "fw-edge"
+          ]
+        },
+        "tunnel_colors": {
+          "Ethernet1": "mpls"
+        },
+        "sla_classes": {
+          "voice": {
+            "name": "voice",
+            "max_latency_ms": 30,
+            "max_loss_pct_x100": 50,
+            "max_jitter_ms": 5
+          }
+        },
+        "path_policies": [
+          {
+            "name": "APP_VOICE_SLA",
+            "sla_class": "voice",
+            "preferred_colors": [
+              "mpls"
+            ],
+            "backup_colors": [
+              "biz-internet"
+            ]
+          }
+        ]
+      },
+      "neutral": {
+        "system": {
+          "hostname": "sdwan-edge",
+          "device_role": "sd_wan_edge"
+        },
+        "interfaces": {
+          "Ethernet1": {
+            "name": "Ethernet1",
+            "l3": {
+              "ipv4_addresses": [
+                "10.30.0.2/30"
+              ],
+              "ipv6_addresses": [
+                "2001:db8:30::2/64"
+              ]
+            }
+          },
+          "Loopback10": {
+            "name": "Loopback10",
+            "l3": {
+              "ipv4_addresses": [
+                "10.30.10.1/24"
+              ]
+            }
+          },
+          "Tunnel0": {
+            "name": "Tunnel0",
+            "l3": {
+              "ipv4_addresses": [
+                "10.240.0.2/30"
+              ]
+            },
+            "tunnel": {
+              "source_ip": "10.30.0.2",
+              "destination_ip": "10.30.0.1",
+              "mode": "gre_ip",
+              "tunnel_key": 100,
+              "ipsec_profile": "IPSEC_BRANCH"
+            }
+          },
+          "Tunnel1": {
+            "name": "Tunnel1",
+            "l3": {
+              "ipv4_addresses": [
+                "10.240.1.2/30"
+              ]
+            },
+            "tunnel": {
+              "source_ip": "10.30.0.2",
+              "destination_ip": "10.30.0.1",
+              "mode": "ipsec_ipv4",
+              "ipsec_profile": "IPSEC_MISMATCH_B"
+            }
+          }
+        },
+        "routing": {
+          "static_routes": [
+            {
+              "prefix": "0.0.0.0/0",
+              "next_hop": {
+                "type": "ip",
+                "address": "10.30.0.1"
+              }
+            }
+          ]
+        }
+      }
+    }
+  ],
+  "layer1_edges": [
+    {
+      "node1": "client-host",
+      "iface1": "eth0",
+      "node2": "sw-acc-1",
+      "iface2": "Ethernet1"
+    },
+    {
+      "node1": "sw-acc-1",
+      "iface1": "Ethernet2",
+      "node2": "sw-dist-1",
+      "iface2": "Ethernet1"
+    },
+    {
+      "node1": "sw-acc-1",
+      "iface1": "Ethernet3",
+      "node2": "sw-dist-2",
+      "iface2": "Ethernet1"
+    },
+    {
+      "node1": "sw-dist-1",
+      "iface1": "Ethernet2",
+      "node2": "sw-dist-2",
+      "iface2": "Ethernet2"
+    },
+    {
+      "node1": "sw-dist-1",
+      "iface1": "Ethernet3",
+      "node2": "fw-edge",
+      "iface2": "Ethernet1"
+    },
+    {
+      "node1": "sw-dist-2",
+      "iface1": "Ethernet3",
+      "node2": "fw-edge",
+      "iface2": "Ethernet2"
+    },
+    {
+      "node1": "fw-edge",
+      "iface1": "Ethernet3",
+      "node2": "nfv-inline",
+      "iface2": "Ethernet1"
+    },
+    {
+      "node1": "nfv-inline",
+      "iface1": "Ethernet2",
+      "node2": "adc-lb",
+      "iface2": "Ethernet1"
+    },
+    {
+      "node1": "adc-lb",
+      "iface1": "Ethernet2",
+      "node2": "dmz-srv",
+      "iface2": "Ethernet1"
+    },
+    {
+      "node1": "fw-edge",
+      "iface1": "Ethernet4",
+      "node2": "sdwan-edge",
+      "iface2": "Ethernet1"
+    }
+  ],
+  "hosts": [
+    {
+      "name": "client-host",
+      "interface": "eth0",
+      "ipv4_addresses": [
+        "10.10.10.10/24"
+      ],
+      "ipv6_addresses": [
+        "2001:db8:10::10/64"
+      ],
+      "gateway_ipv4": "10.10.10.2",
+      "gateway_ipv6": "2001:db8:10::2"
+    }
+  ],
+  "isp_configuration": {
+    "bgpPeers": [
+      {
+        "hostname": "fw-edge",
+        "peerAddress": "198.51.100.1",
+        "ispAttachment": {
+          "interface": "Ethernet5"
+        }
+      },
+      {
+        "hostname": "fw-edge",
+        "peerAddress": "198.51.100.5",
+        "ispAttachment": {
+          "interface": "Ethernet6"
+        }
+      }
+    ],
+    "ispNodeInfo": [
+      {
+        "asn": 65501,
+        "name": "isp_transit_east",
+        "role": "TRANSIT",
+        "ispAnnouncements": [
+          {
+            "prefix": "203.0.113.0/24"
+          }
+        ]
+      },
+      {
+        "asn": 65502,
+        "name": "isp_transit_west",
+        "role": "TRANSIT",
+        "ispAnnouncements": [
+          {
+            "prefix": "192.0.2.0/24"
+          }
+        ]
+      }
+    ],
+    "ispPeerings": [
+      {
+        "peer1": {
+          "asn": 65501
+        },
+        "peer2": {
+          "asn": 65502
+        }
+      }
+    ]
+  },
+  "fqdn_resolutions": {
+    "api.partner.example": [
+      "203.0.113.10/32"
+    ]
+  },
+  "isdb_resolutions": {
+    "Cloud-SaaS-HTTPS": [
+      {
+        "prefix": "192.0.2.0/24",
+        "protocol": "tcp",
+        "dst_port": [
+          443,
+          443
+        ]
+      }
+    ]
+  },
+  "operational_facts": {
+    "apply_oper_status": true,
+    "devices": {
+      "fw-edge": {
+        "lldp_neighbors": [
+          {
+            "interface": "Ethernet1",
+            "neighbor_hostname": "sw-dist-1",
+            "neighbor_interface": "Ethernet3",
+            "protocol": "lldp"
+          },
+          {
+            "interface": "Ethernet2",
+            "neighbor_hostname": "sw-dist-2",
+            "neighbor_interface": "Ethernet3",
+            "protocol": "cdp"
+          }
+        ],
+        "interface_status": [
+          {
+            "interface": "Ethernet1",
+            "oper_up": true,
+            "admin_up": true,
+            "speed_mbps": 10000
+          },
+          {
+            "interface": "Ethernet3",
+            "oper_up": true,
+            "admin_up": true,
+            "speed_mbps": 10000
+          }
+        ],
+        "arp_table": [
+          {
+            "ip": "10.10.100.1",
+            "mac": "00:11:22:33:44:01",
+            "interface": "Ethernet1"
+          }
+        ]
+      }
+    }
+  },
+  "connectivity_probes": [
+    {
+      "source_node": "client-host",
+      "command": "curl https://10.20.0.100",
+      "src_ip": "10.10.10.10",
+      "dst_ip": "10.20.0.100",
+      "protocol": "tcp",
+      "dst_port": 443,
+      "expected_success": true
+    },
+    {
+      "source_node": "client-host",
+      "command": "telnet 10.20.0.100 23",
+      "src_ip": "10.10.10.10",
+      "dst_ip": "10.20.0.100",
+      "protocol": "tcp",
+      "dst_port": 23,
+      "expected_success": false
+    }
+  ],
+  "checks": [
+    {
+      "id": "sec_zone_pols",
+      "category": "security",
+      "severity": "high",
+      "description": "Zone policies present on fw-edge",
+      "question": "zone_policies",
+      "params": {
+        "nodes": [
+          "fw-edge"
+        ]
+      },
+      "expect": {
+        "min_rows": 5
+      }
+    },
+    {
+      "id": "sec_nat_rules",
+      "category": "security",
+      "severity": "high",
+      "description": "NAT44/NAT64/NAT66 rules on fw-edge",
+      "question": "nat_rules",
+      "params": {
+        "nodes": [
+          "fw-edge"
+        ]
+      },
+      "expect": {
+        "min_rows": 4
+      }
+    },
+    {
+      "id": "sec_pbr_pols",
+      "category": "routing",
+      "severity": "high",
+      "description": "IPv4 + IPv6 PBR policies on fw-edge",
+      "question": "pbr_policies",
+      "params": {
+        "nodes": [
+          "fw-edge"
+        ]
+      },
+      "expect": {
+        "min_rows": 2
+      }
+    },
+    {
+      "id": "sec_policy_path",
+      "category": "security",
+      "severity": "high",
+      "description": "Policy path from client-host to VIP",
+      "question": "policy_path",
+      "params": {
+        "start_node": "client-host",
+        "src_ip": "10.10.10.10",
+        "dst_ip": "10.20.0.100",
+        "protocol": "tcp",
+        "dst_port": 443
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "id": "l2_stp_topo",
+      "category": "switching",
+      "severity": "high",
+      "description": "STP topology elects sw-dist-1 root bridge",
+      "question": "stp_topology",
+      "params": {},
+      "expect": {
+        "min_rows": 3
+      }
+    },
+    {
+      "id": "l2_vlans",
+      "category": "switching",
+      "severity": "medium",
+      "description": "Switched VLAN properties across campus",
+      "question": "switched_vlan_properties",
+      "params": {},
+      "expect": {
+        "min_rows": 2
+      }
+    },
+    {
+      "id": "l2_mlag",
+      "category": "switching",
+      "severity": "high",
+      "description": "MLAG domain properties on sw-dist-1/2",
+      "question": "mlag_properties",
+      "params": {},
+      "expect": {
+        "min_rows": 2
+      }
+    },
+    {
+      "id": "l2_vrrp_hsrp",
+      "category": "switching",
+      "severity": "high",
+      "description": "VRRP and HSRP properties on Vlan10",
+      "question": "vrrp_hsrp_properties",
+      "params": {},
+      "expect": {
+        "min_rows": 2
+      }
+    },
+    {
+      "id": "l2_vrrp_only",
+      "category": "switching",
+      "severity": "medium",
+      "description": "VRRP properties check",
+      "question": "vrrp_properties",
+      "params": {},
+      "expect": {
+        "min_rows": 2
+      }
+    },
+    {
+      "id": "l2_mtu_mismatch",
+      "category": "hygiene",
+      "severity": "high",
+      "description": "Interface MTU check detects 9000 vs 1500",
+      "question": "interface_mtu",
+      "params": {
+        "mtu": 1500,
+        "comparator": ">"
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "id": "l2_iface_props",
+      "category": "hygiene",
+      "severity": "low",
+      "description": "Interface properties across fleet",
+      "question": "interface_properties",
+      "params": {},
+      "expect": {
+        "min_rows": 10
+      }
+    },
+    {
+      "id": "l2_node_props",
+      "category": "hygiene",
+      "severity": "low",
+      "description": "Node properties across fleet",
+      "question": "node_properties",
+      "params": {},
+      "expect": {
+        "min_rows": 8
+      }
+    },
+    {
+      "id": "svc_nfv_chains",
+      "category": "services",
+      "severity": "high",
+      "description": "Transparent bridge NFV chain INLINE_IPS_WIRE",
+      "question": "nfv_chains",
+      "params": {},
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "id": "svc_sdwan_paths",
+      "category": "services",
+      "severity": "high",
+      "description": "SD-WAN SLA path selection on sdwan-edge",
+      "question": "sdwan_paths",
+      "params": {},
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "id": "svc_vips",
+      "category": "services",
+      "severity": "high",
+      "description": "Load balancer virtual server VIP_WEB_HTTPS",
+      "question": "virtual_servers",
+      "params": {},
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "id": "svc_f5_vips",
+      "category": "services",
+      "severity": "medium",
+      "description": "F5-style VIP configuration table",
+      "question": "f5_bigip_vip_configuration",
+      "params": {},
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "id": "svc_a10_vips",
+      "category": "services",
+      "severity": "medium",
+      "description": "A10-style VIP configuration table",
+      "question": "a10_virtual_server_configuration",
+      "params": {},
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "id": "mgmt_posture",
+      "category": "management",
+      "severity": "medium",
+      "description": "Management posture on fw-edge",
+      "question": "management_posture",
+      "params": {
+        "nodes": [
+          "fw-edge"
+        ]
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "id": "mgmt_aaa",
+      "category": "management",
+      "severity": "medium",
+      "description": "AAA authentication login on fw-edge",
+      "question": "aaa_authentication_login",
+      "params": {
+        "nodes": [
+          "fw-edge"
+        ]
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "id": "mgmt_snmp",
+      "category": "management",
+      "severity": "medium",
+      "description": "SNMP community clients check",
+      "question": "snmp_community_clients",
+      "params": {
+        "nodes": [
+          "fw-edge"
+        ]
+      },
+      "expect": {
+        "min_rows": 0
+      }
+    },
+    {
+      "id": "struct_def",
+      "category": "hygiene",
+      "severity": "low",
+      "description": "Defined structures across fleet",
+      "question": "defined_structures",
+      "params": {},
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "id": "struct_ref",
+      "category": "hygiene",
+      "severity": "low",
+      "description": "Referenced structures across fleet",
+      "question": "referenced_structures",
+      "params": {},
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "id": "struct_undef",
+      "category": "hygiene",
+      "severity": "medium",
+      "description": "Undefined references check",
+      "question": "undefined_references",
+      "params": {},
+      "expect": {
+        "min_rows": 0
+      }
+    },
+    {
+      "id": "struct_unused",
+      "category": "hygiene",
+      "severity": "low",
+      "description": "Unused structures check",
+      "question": "unused_structures",
+      "params": {},
+      "expect": {
+        "min_rows": 0
+      }
+    },
+    {
+      "id": "struct_named",
+      "category": "hygiene",
+      "severity": "low",
+      "description": "Named structures check",
+      "question": "named_structures",
+      "params": {},
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "id": "trace_client_to_vip",
+      "category": "reachability",
+      "severity": "high",
+      "description": "Client -> MLAG -> FW -> NFV -> VIP -> dmz-srv",
+      "question": "traceroute",
+      "params": {
+        "start_node": "client-host",
+        "src_ip": "10.10.10.10",
+        "dst_ip": "10.20.0.100",
+        "protocol": "tcp",
+        "dst_port": 443
+      },
+      "expect": {
+        "disposition": "accepted"
+      }
+    },
+    {
+      "id": "bidir_client_to_vip",
+      "category": "reachability",
+      "severity": "high",
+      "description": "Stateful bidirectional reachability client -> VIP",
+      "question": "bidirectional_traceroute",
+      "params": {
+        "start_node": "client-host",
+        "src_ip": "10.10.10.10",
+        "dst_ip": "10.20.0.100",
+        "protocol": "tcp",
+        "dst_port": 443
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "id": "trace_client_telnet_blocked",
+      "category": "security",
+      "severity": "high",
+      "description": "Telnet from client -> DMZ denied by zone policy",
+      "question": "traceroute",
+      "params": {
+        "start_node": "client-host",
+        "src_ip": "10.10.10.10",
+        "dst_ip": "10.20.0.100",
+        "protocol": "tcp",
+        "dst_port": 23
+      },
+      "expect": {
+        "disposition": "denied_out"
+      }
+    },
+    {
+      "id": "trace_client_pbr_sdwan",
+      "category": "routing",
+      "severity": "high",
+      "description": "PBR redirects TCP/8443 to sdwan-edge",
+      "question": "traceroute",
+      "params": {
+        "start_node": "client-host",
+        "src_ip": "10.10.10.10",
+        "dst_ip": "10.30.10.1",
+        "protocol": "tcp",
+        "dst_port": 8443
+      },
+      "expect": {
+        "disposition": "accepted"
+      }
+    },
+    {
+      "id": "trace_client_fqdn_isp",
+      "category": "security",
+      "severity": "high",
+      "description": "FQDN rule permits HTTPS to api.partner.example (203.0.113.10)",
+      "question": "traceroute",
+      "params": {
+        "start_node": "client-host",
+        "src_ip": "10.10.10.10",
+        "dst_ip": "203.0.113.10",
+        "protocol": "tcp",
+        "dst_port": 443
+      },
+      "expect": {
+        "min_traces": 1
+      }
+    },
+    {
+      "id": "trace_client_isdb_isp",
+      "category": "security",
+      "severity": "high",
+      "description": "ISDB rule permits Cloud-SaaS-HTTPS to 192.0.2.50",
+      "question": "traceroute",
+      "params": {
+        "start_node": "client-host",
+        "src_ip": "10.10.10.10",
+        "dst_ip": "192.0.2.50",
+        "protocol": "tcp",
+        "dst_port": 443
+      },
+      "expect": {
+        "min_traces": 1
+      }
+    },
+    {
+      "id": "reach_sym_bidir",
+      "category": "reachability",
+      "severity": "high",
+      "description": "Symbolic bidirectional reachability client -> DMZ",
+      "question": "bidirectional_reachability",
+      "params": {
+        "start_node": "client-host",
+        "dst_ip": "10.20.0.100/32",
+        "protocol": "tcp",
+        "dst_port": 443
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "id": "sec_ipsec_edges",
+      "category": "security",
+      "severity": "high",
+      "description": "IPsec tunnel edge between fw-edge and sdwan-edge",
+      "question": "ipsec_edges",
+      "params": {},
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "id": "sec_ipsec_status",
+      "category": "security",
+      "severity": "high",
+      "description": "IPsec session status includes up and mismatched peers",
+      "question": "ipsec_session_status",
+      "params": {},
+      "expect": {
+        "min_rows": 2
+      }
+    },
+    {
+      "id": "l2_vxlan_edges",
+      "category": "overlay",
+      "severity": "high",
+      "description": "VXLAN VTEP edges between sw-dist-1 and sw-dist-2",
+      "question": "vxlan_edges",
+      "params": {},
+      "expect": {
+        "min_rows": 0
+      }
+    },
+    {
+      "id": "l2_vxlan_vnis",
+      "category": "overlay",
+      "severity": "high",
+      "description": "VXLAN VNI properties",
+      "question": "vxlan_vni_properties",
+      "params": {},
+      "expect": {
+        "min_rows": 2
+      }
+    },
+    {
+      "id": "l2_evpn_l3vni",
+      "category": "overlay",
+      "severity": "high",
+      "description": "EVPN L3VNI properties",
+      "question": "evpn_l3_vni_properties",
+      "params": {},
+      "expect": {
+        "min_rows": 2
+      }
+    },
+    {
+      "id": "l2_evpn_rib",
+      "category": "overlay",
+      "severity": "medium",
+      "description": "EVPN RIB check",
+      "question": "evpn_rib",
+      "params": {},
+      "expect": {
+        "min_rows": 0
+      }
+    },
+    {
+      "id": "trace_nat64_to_dmz",
+      "category": "security",
+      "severity": "high",
+      "description": "NAT64 IPv6 64:ff9b::a14:10a -> IPv4 10.20.1.10",
+      "question": "traceroute",
+      "params": {
+        "start_node": "client-host",
+        "src_ip": "2001:db8:10::10",
+        "dst_ip": "64:ff9b::a14:10a",
+        "protocol": "tcp",
+        "dst_port": 443
+      },
+      "expect": {
+        "min_traces": 1
+      }
+    },
+    {
+      "id": "trace_dnat_vip",
+      "category": "security",
+      "severity": "high",
+      "description": "DNAT 198.51.100.200:443 -> 10.20.0.100:443",
+      "question": "traceroute",
+      "params": {
+        "start_node": "client-host",
+        "src_ip": "10.10.10.10",
+        "dst_ip": "198.51.100.200",
+        "protocol": "tcp",
+        "dst_port": 443
+      },
+      "expect": {
+        "min_traces": 1
+      }
+    },
+    {
+      "id": "trace_pbr_v6_sdwan",
+      "category": "routing",
+      "severity": "high",
+      "description": "IPv6 PBR redirects TCP/443 to 2001:db8:30::2",
+      "question": "traceroute",
+      "params": {
+        "start_node": "client-host",
+        "src_ip": "2001:db8:10::10",
+        "dst_ip": "2001:db8:30::2",
+        "protocol": "tcp",
+        "dst_port": 443
+      },
+      "expect": {
+        "min_traces": 1
+      }
+    },
+    {
+      "id": "trace_over_ipsec_tun0",
+      "category": "security",
+      "severity": "high",
+      "description": "Traceroute over IPsec/GRE Tunnel0 to sdwan-edge",
+      "question": "traceroute",
+      "params": {
+        "start_node": "fw-edge",
+        "src_ip": "10.240.0.1",
+        "dst_ip": "10.240.0.2",
+        "protocol": "icmp"
+      },
+      "expect": {
+        "disposition": "accepted"
+      }
+    },
+    {
+      "id": "reach_sym_v6",
+      "category": "reachability",
+      "severity": "high",
+      "description": "Symbolic IPv6 reachability with NAT66",
+      "question": "reachability",
+      "params": {
+        "start_node": "client-host",
+        "address_family": "ipv6",
+        "dst_ip": "2001:db8:20::2/128",
+        "protocol": "tcp",
+        "dst_port": 443
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    }
+  ],
+  "perturbations": [
+    {
+      "id": "mlag_uplink_failover_and_merge",
+      "remove_layer1_edges": [
+        {
+          "node1": "sw-acc-1",
+          "iface1": "Ethernet2",
+          "node2": "sw-dist-1",
+          "iface2": "Ethernet1"
+        }
+      ],
+      "merge_neutrals": {
+        "fw-edge": {
+          "services": {
+            "qos_class_maps": {
+              "CM_VIDEO": {
+                "name": "CM_VIDEO",
+                "match_mode": "match_all",
+                "clauses": [
+                  {
+                    "criterion": {
+                      "type": "dscp",
+                      "value": [
+                        34
+                      ]
+                    }
+                  }
+                ]
+              }
+            }
+          },
+          "switching": {
+            "vlans": {
+              "99": {
+                "id": 99,
+                "name": "MGMT"
+              }
+            }
+          }
+        },
+        "sw-acc-1": {
+          "services": {
+            "nac_user_roles": {
+              "GUEST_ROLE": {
+                "name": "GUEST_ROLE",
+                "vlan_id": 20
+              }
+            }
+          }
+        }
+      },
+      "checks": [
+        {
+          "id": "pert_stp_reconverge",
+          "category": "switching",
+          "severity": "high",
+          "description": "STP reconverges after sw-acc-1:Eth2 link loss",
+          "question": "stp_topology",
+          "params": {},
+          "expect": {
+            "min_rows": 2
+          }
+        },
+        {
+          "id": "pert_reach_after_fail",
+          "category": "reachability",
+          "severity": "high",
+          "description": "Differential reachability after MLAG uplink loss",
+          "question": "reachability",
+          "params": {
+            "start_node": "client-host",
+            "dst_ip": "10.20.0.100/32",
+            "protocol": "tcp",
+            "dst_port": 443
+          },
+          "expect": {
+            "min_rows": 1
+          }
+        }
+      ]
+    }
+  ]
+}

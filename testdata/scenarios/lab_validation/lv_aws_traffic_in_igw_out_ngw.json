@@ -1,0 +1,591 @@
+{
+  "schema_version": 1,
+  "name": "lv_aws_traffic_in_igw_out_ngw",
+  "description": "Live AWS cloud scenario converted from batfish/lab-validation 'snapshots/aws_traffic_in_igw_out_ngw' with captured ping/nmap connectivity probes.",
+  "provenance": {
+    "source": "batfish/lab-validation",
+    "license": "Apache-2.0",
+    "upstream_ref": "snapshots/aws_traffic_in_igw_out_ngw",
+    "sickbay": [
+      {
+        "hostname": "8.8.8.8",
+        "test_name": "test_connectivity",
+        "skip_type": null,
+        "reason": "https://github.com/batfish/lab-validation/issues/30"
+      },
+      {
+        "hostname": "10.3.1.100",
+        "test_name": "test_connectivity",
+        "skip_type": null,
+        "reason": "https://github.com/batfish/lab-validation/issues/30"
+      }
+    ]
+  },
+  "require_identical_neutral_emit": false,
+  "cloud": {
+    "aws_json": {
+      "SynthesizeInternet": true,
+      "Vpcs": [
+        {
+          "VpcId": "vpc-059fb561f35dae6f8",
+          "CidrBlock": "10.3.0.0/16"
+        }
+      ],
+      "Subnets": [
+        {
+          "SubnetId": "subnet-058ca6500f9f77925",
+          "VpcId": "vpc-059fb561f35dae6f8",
+          "CidrBlock": "10.3.1.0/24",
+          "AvailabilityZone": "us-west-1a"
+        },
+        {
+          "SubnetId": "subnet-070a65bef286a60db",
+          "VpcId": "vpc-059fb561f35dae6f8",
+          "CidrBlock": "10.3.101.0/24",
+          "AvailabilityZone": "us-west-1a"
+        }
+      ],
+      "InternetGateways": [
+        {
+          "InternetGatewayId": "igw-09562175eebf2d038",
+          "VpcIds": [
+            "vpc-059fb561f35dae6f8"
+          ]
+        }
+      ],
+      "NatGateways": [
+        {
+          "NatGatewayId": "nat-0810dc7aa90044d48",
+          "SubnetId": "subnet-058ca6500f9f77925",
+          "PublicIp": "18.144.116.162",
+          "PrivateIp": "10.3.1.9",
+          "VpcId": "vpc-059fb561f35dae6f8"
+        }
+      ],
+      "RouteTables": [
+        {
+          "RouteTableId": "rtb-0c3e71d8e50c9ffc1",
+          "VpcId": "vpc-059fb561f35dae6f8",
+          "SubnetIds": [
+            "subnet-070a65bef286a60db"
+          ],
+          "Routes": [
+            {
+              "DestinationCidrBlock": "10.3.0.0/16",
+              "GatewayId": "local"
+            },
+            {
+              "DestinationCidrBlock": "0.0.0.0/0",
+              "NatGatewayId": "nat-0810dc7aa90044d48"
+            }
+          ]
+        },
+        {
+          "RouteTableId": "rtb-0de09349ac845e551",
+          "VpcId": "vpc-059fb561f35dae6f8",
+          "SubnetIds": [
+            "subnet-058ca6500f9f77925"
+          ],
+          "Routes": [
+            {
+              "DestinationCidrBlock": "10.3.0.0/16",
+              "GatewayId": "local"
+            },
+            {
+              "DestinationCidrBlock": "0.0.0.0/0",
+              "GatewayId": "igw-09562175eebf2d038"
+            }
+          ]
+        },
+        {
+          "RouteTableId": "rtb-09636bf404582db6c",
+          "VpcId": "vpc-059fb561f35dae6f8",
+          "SubnetIds": [],
+          "Routes": [
+            {
+              "DestinationCidrBlock": "10.3.0.0/16",
+              "GatewayId": "local"
+            },
+            {
+              "DestinationCidrBlock": "0.0.0.0/0",
+              "NatGatewayId": "nat-0810dc7aa90044d48"
+            }
+          ]
+        }
+      ],
+      "NetworkAcls": [
+        {
+          "NetworkAclId": "acl-053bff9ba2e04087a",
+          "VpcId": "vpc-059fb561f35dae6f8",
+          "SubnetIds": [],
+          "Entries": [
+            {
+              "RuleNumber": 100,
+              "Protocol": "-1",
+              "RuleAction": "allow",
+              "Egress": true,
+              "CidrBlock": "0.0.0.0/0"
+            },
+            {
+              "RuleNumber": 32767,
+              "Protocol": "-1",
+              "RuleAction": "deny",
+              "Egress": true,
+              "CidrBlock": "0.0.0.0/0"
+            },
+            {
+              "RuleNumber": 100,
+              "Protocol": "-1",
+              "RuleAction": "allow",
+              "Egress": false,
+              "CidrBlock": "0.0.0.0/0"
+            },
+            {
+              "RuleNumber": 32767,
+              "Protocol": "-1",
+              "RuleAction": "deny",
+              "Egress": false,
+              "CidrBlock": "0.0.0.0/0"
+            }
+          ]
+        },
+        {
+          "NetworkAclId": "acl-0306c7bf668ac9513",
+          "VpcId": "vpc-059fb561f35dae6f8",
+          "SubnetIds": [
+            "subnet-058ca6500f9f77925",
+            "subnet-070a65bef286a60db"
+          ],
+          "Entries": [
+            {
+              "RuleNumber": 1000,
+              "Protocol": "-1",
+              "RuleAction": "allow",
+              "Egress": true,
+              "CidrBlock": "0.0.0.0/0"
+            },
+            {
+              "RuleNumber": 32767,
+              "Protocol": "-1",
+              "RuleAction": "deny",
+              "Egress": true,
+              "CidrBlock": "0.0.0.0/0"
+            },
+            {
+              "RuleNumber": 1000,
+              "Protocol": "-1",
+              "RuleAction": "allow",
+              "Egress": false,
+              "CidrBlock": "0.0.0.0/0"
+            },
+            {
+              "RuleNumber": 32767,
+              "Protocol": "-1",
+              "RuleAction": "deny",
+              "Egress": false,
+              "CidrBlock": "0.0.0.0/0"
+            }
+          ]
+        }
+      ],
+      "SecurityGroups": [
+        {
+          "GroupId": "sg-023b0824dd46fb2d2",
+          "VpcId": "vpc-059fb561f35dae6f8",
+          "Ingress": [
+            {
+              "IpProtocol": "tcp",
+              "CidrIp": "0.0.0.0/0",
+              "FromPort": 80,
+              "ToPort": 80
+            },
+            {
+              "IpProtocol": "tcp",
+              "CidrIp": "0.0.0.0/0",
+              "FromPort": 22,
+              "ToPort": 22
+            },
+            {
+              "IpProtocol": "icmp",
+              "CidrIp": "0.0.0.0/0",
+              "FromPort": 8,
+              "ToPort": 0
+            },
+            {
+              "IpProtocol": "tcp",
+              "CidrIp": "0.0.0.0/0",
+              "FromPort": 443,
+              "ToPort": 443
+            }
+          ],
+          "Egress": [
+            {
+              "IpProtocol": "-1",
+              "CidrIp": "0.0.0.0/0"
+            }
+          ]
+        },
+        {
+          "GroupId": "sg-0e946a8a9eefde37a",
+          "VpcId": "vpc-059fb561f35dae6f8",
+          "Ingress": [
+            {
+              "IpProtocol": "-1",
+              "SourceSecurityGroupId": "sg-0e946a8a9eefde37a"
+            }
+          ],
+          "Egress": [
+            {
+              "IpProtocol": "-1",
+              "CidrIp": "0.0.0.0/0"
+            }
+          ]
+        }
+      ],
+      "NetworkInterfaces": [
+        {
+          "NetworkInterfaceId": "eni-037949b736adbc0ec",
+          "SubnetId": "subnet-058ca6500f9f77925",
+          "PrivateIp": "10.3.1.100",
+          "SecurityGroupIds": [
+            "sg-023b0824dd46fb2d2"
+          ],
+          "VpcId": "vpc-059fb561f35dae6f8",
+          "InstanceId": "i-0db35d3cf6979c6f9",
+          "DeviceIndex": 0,
+          "PublicIp": "52.53.227.31"
+        },
+        {
+          "NetworkInterfaceId": "eni-0426e76f05fcf3533",
+          "SubnetId": "subnet-070a65bef286a60db",
+          "PrivateIp": "10.3.101.100",
+          "SecurityGroupIds": [
+            "sg-023b0824dd46fb2d2"
+          ],
+          "VpcId": "vpc-059fb561f35dae6f8",
+          "InstanceId": "i-0d67de4883b05f456",
+          "DeviceIndex": 0,
+          "PublicIp": "54.151.73.21"
+        }
+      ],
+      "Instances": [
+        {
+          "InstanceId": "i-0db35d3cf6979c6f9",
+          "SubnetId": "subnet-058ca6500f9f77925",
+          "PrivateIp": "10.3.1.100",
+          "SecurityGroupIds": [
+            "sg-023b0824dd46fb2d2"
+          ],
+          "PublicIp": "52.53.227.31"
+        },
+        {
+          "InstanceId": "i-0d67de4883b05f456",
+          "SubnetId": "subnet-070a65bef286a60db",
+          "PrivateIp": "10.3.101.100",
+          "SecurityGroupIds": [
+            "sg-023b0824dd46fb2d2"
+          ],
+          "PublicIp": "54.151.73.21"
+        }
+      ]
+    }
+  },
+  "devices": [],
+  "checks": [
+    {
+      "question": "node_properties",
+      "params": {},
+      "expect": {
+        "mode": "subset",
+        "min_rows": 1
+      }
+    }
+  ],
+  "connectivity_probes": [
+    {
+      "source_node": "i-0db35d3cf6979c6f9",
+      "src_ip": "10.3.1.100",
+      "dst_ip": "10.3.1.9",
+      "protocol": "tcp",
+      "dst_port": 22,
+      "expected_success": false,
+      "command": "nmap 10.3.1.9 -p 22 -Pn",
+      "raw_output": "\nStarting Nmap 6.40 ( http://nmap.org ) at 2020-06-26 01:33 UTC\nNmap scan report for ip-10-3-1-9.us-west-1.compute.internal (10.3.1.9)\nHost is up.\nPORT   STATE    SERVICE\n22/tcp filtered ssh\n\nNmap done: 1 IP address (1 host up) scanned in 2.03 seconds|\n"
+    },
+    {
+      "source_node": "i-0db35d3cf6979c6f9",
+      "src_ip": "10.3.1.100",
+      "dst_ip": "10.3.101.100",
+      "protocol": "tcp",
+      "dst_port": 22,
+      "expected_success": true,
+      "command": "nmap 10.3.101.100 -p 22 -Pn",
+      "raw_output": "\nStarting Nmap 6.40 ( http://nmap.org ) at 2020-06-26 01:34 UTC\nNmap scan report for ip-10-3-101-100.us-west-1.compute.internal (10.3.101.100)\nHost is up (0.00045s latency).\nPORT   STATE SERVICE\n22/tcp open  ssh\n\nNmap done: 1 IP address (1 host up) scanned in 0.03 seconds|\n"
+    },
+    {
+      "source_node": "i-0db35d3cf6979c6f9",
+      "src_ip": "10.3.1.100",
+      "dst_ip": "18.144.116.162",
+      "protocol": "tcp",
+      "dst_port": 22,
+      "expected_success": false,
+      "command": "nmap 18.144.116.162 -p 22 -Pn",
+      "raw_output": "\nStarting Nmap 6.40 ( http://nmap.org ) at 2020-06-26 01:34 UTC\nNmap scan report for ec2-18-144-116-162.us-west-1.compute.amazonaws.com (18.144.116.162)\nHost is up.\nPORT   STATE    SERVICE\n22/tcp filtered ssh\n\nNmap done: 1 IP address (1 host up) scanned in 2.03 seconds|\n"
+    },
+    {
+      "source_node": "i-0db35d3cf6979c6f9",
+      "src_ip": "10.3.1.100",
+      "dst_ip": "52.53.227.31",
+      "protocol": "tcp",
+      "dst_port": 22,
+      "expected_success": true,
+      "command": "nmap 52.53.227.31 -p 22 -Pn",
+      "raw_output": "\nStarting Nmap 6.40 ( http://nmap.org ) at 2020-06-26 01:34 UTC\nNmap scan report for ec2-52-53-227-31.us-west-1.compute.amazonaws.com (52.53.227.31)\nHost is up (0.00040s latency).\nPORT   STATE SERVICE\n22/tcp open  ssh\n\nNmap done: 1 IP address (1 host up) scanned in 0.03 seconds|\n"
+    },
+    {
+      "source_node": "i-0db35d3cf6979c6f9",
+      "src_ip": "10.3.1.100",
+      "dst_ip": "54.151.73.21",
+      "protocol": "tcp",
+      "dst_port": 22,
+      "expected_success": false,
+      "command": "nmap 54.151.73.21 -p 22 -Pn",
+      "raw_output": "\nStarting Nmap 6.40 ( http://nmap.org ) at 2020-06-26 01:33 UTC\nNmap scan report for ec2-54-151-73-21.us-west-1.compute.amazonaws.com (54.151.73.21)\nHost is up.\nPORT   STATE    SERVICE\n22/tcp filtered ssh\n\nNmap done: 1 IP address (1 host up) scanned in 2.03 seconds|\n"
+    },
+    {
+      "source_node": "i-0db35d3cf6979c6f9",
+      "src_ip": "10.3.1.100",
+      "dst_ip": "8.8.8.8",
+      "protocol": "tcp",
+      "dst_port": 443,
+      "expected_success": true,
+      "command": "nmap 8.8.8.8 -p 443 -Pn",
+      "raw_output": "\nStarting Nmap 6.40 ( http://nmap.org ) at 2020-06-26 01:32 UTC\nNmap scan report for dns.google (8.8.8.8)\nHost is up (0.0015s latency).\nPORT    STATE SERVICE\n443/tcp open  https\n\nNmap done: 1 IP address (1 host up) scanned in 0.03 seconds|\n"
+    },
+    {
+      "source_node": "i-0db35d3cf6979c6f9",
+      "src_ip": "10.3.1.100",
+      "dst_ip": "10.3.1.9",
+      "protocol": "icmp",
+      "expected_success": false,
+      "command": "ping 10.3.1.9 -c 1",
+      "raw_output": "PING 10.3.1.9 (10.3.1.9) 56(84) bytes of data.\n\n--- 10.3.1.9 ping statistics ---\n1 packets transmitted, 0 received, 100% packet loss, time 0ms|\n"
+    },
+    {
+      "source_node": "i-0db35d3cf6979c6f9",
+      "src_ip": "10.3.1.100",
+      "dst_ip": "10.3.101.100",
+      "protocol": "icmp",
+      "expected_success": true,
+      "command": "ping 10.3.101.100 -c 1",
+      "raw_output": "PING 10.3.101.100 (10.3.101.100) 56(84) bytes of data.\n64 bytes from 10.3.101.100: icmp_seq=1 ttl=255 time=0.412 ms\n\n--- 10.3.101.100 ping statistics ---\n1 packets transmitted, 1 received, 0% packet loss, time 0ms\nrtt min/avg/max/mdev = 0.412/0.412/0.412/0.000 ms|\n"
+    },
+    {
+      "source_node": "i-0db35d3cf6979c6f9",
+      "src_ip": "10.3.1.100",
+      "dst_ip": "18.144.116.162",
+      "protocol": "icmp",
+      "expected_success": false,
+      "command": "ping 18.144.116.162 -c 1",
+      "raw_output": "PING 18.144.116.162 (18.144.116.162) 56(84) bytes of data.\n\n--- 18.144.116.162 ping statistics ---\n1 packets transmitted, 0 received, 100% packet loss, time 0ms|\n"
+    },
+    {
+      "source_node": "i-0db35d3cf6979c6f9",
+      "src_ip": "10.3.1.100",
+      "dst_ip": "52.53.227.31",
+      "protocol": "icmp",
+      "expected_success": true,
+      "command": "ping 52.53.227.31 -c 1",
+      "raw_output": "PING 52.53.227.31 (52.53.227.31) 56(84) bytes of data.\n64 bytes from 52.53.227.31: icmp_seq=1 ttl=254 time=0.358 ms\n\n--- 52.53.227.31 ping statistics ---\n1 packets transmitted, 1 received, 0% packet loss, time 0ms\nrtt min/avg/max/mdev = 0.358/0.358/0.358/0.000 ms|\n"
+    },
+    {
+      "source_node": "i-0db35d3cf6979c6f9",
+      "src_ip": "10.3.1.100",
+      "dst_ip": "54.151.73.21",
+      "protocol": "icmp",
+      "expected_success": false,
+      "command": "ping 54.151.73.21 -c 1",
+      "raw_output": "PING 54.151.73.21 (54.151.73.21) 56(84) bytes of data.\n\n--- 54.151.73.21 ping statistics ---\n1 packets transmitted, 0 received, 100% packet loss, time 0ms|\n"
+    },
+    {
+      "source_node": "i-0db35d3cf6979c6f9",
+      "src_ip": "10.3.1.100",
+      "dst_ip": "8.8.8.8",
+      "protocol": "icmp",
+      "expected_success": true,
+      "command": "ping 8.8.8.8 -c 1",
+      "raw_output": "PING 8.8.8.8 (8.8.8.8) 56(84) bytes of data.\n64 bytes from 8.8.8.8: icmp_seq=1 ttl=113 time=1.30 ms\n\n--- 8.8.8.8 ping statistics ---\n1 packets transmitted, 1 received, 0% packet loss, time 0ms\nrtt min/avg/max/mdev = 1.301/1.301/1.301/0.000 ms|\n"
+    },
+    {
+      "source_node": "i-0d67de4883b05f456",
+      "src_ip": "10.3.101.100",
+      "dst_ip": "10.3.1.100",
+      "protocol": "tcp",
+      "dst_port": 22,
+      "expected_success": true,
+      "command": "nmap 10.3.1.100 -p 22 -Pn",
+      "raw_output": "\nStarting Nmap 6.40 ( http://nmap.org ) at 2020-06-26 01:33 UTC\nNmap scan report for ip-10-3-1-100.us-west-1.compute.internal (10.3.1.100)\nHost is up (0.00043s latency).\nPORT   STATE SERVICE\n22/tcp open  ssh\n\nNmap done: 1 IP address (1 host up) scanned in 0.03 seconds|\n"
+    },
+    {
+      "source_node": "i-0d67de4883b05f456",
+      "src_ip": "10.3.101.100",
+      "dst_ip": "10.3.1.9",
+      "protocol": "tcp",
+      "dst_port": 22,
+      "expected_success": false,
+      "command": "nmap 10.3.1.9 -p 22 -Pn",
+      "raw_output": "\nStarting Nmap 6.40 ( http://nmap.org ) at 2020-06-26 01:33 UTC\nNmap scan report for ip-10-3-1-9.us-west-1.compute.internal (10.3.1.9)\nHost is up.\nPORT   STATE    SERVICE\n22/tcp filtered ssh\n\nNmap done: 1 IP address (1 host up) scanned in 2.03 seconds|\n"
+    },
+    {
+      "source_node": "i-0d67de4883b05f456",
+      "src_ip": "10.3.101.100",
+      "dst_ip": "18.144.116.162",
+      "protocol": "tcp",
+      "dst_port": 22,
+      "expected_success": false,
+      "command": "nmap 18.144.116.162 -p 22 -Pn",
+      "raw_output": "\nStarting Nmap 6.40 ( http://nmap.org ) at 2020-06-26 01:34 UTC\nNmap scan report for ec2-18-144-116-162.us-west-1.compute.amazonaws.com (18.144.116.162)\nHost is up.\nPORT   STATE    SERVICE\n22/tcp filtered ssh\n\nNmap done: 1 IP address (1 host up) scanned in 2.03 seconds|\n"
+    },
+    {
+      "source_node": "i-0d67de4883b05f456",
+      "src_ip": "10.3.101.100",
+      "dst_ip": "52.53.227.31",
+      "protocol": "tcp",
+      "dst_port": 22,
+      "expected_success": true,
+      "command": "nmap 52.53.227.31 -p 22 -Pn",
+      "raw_output": "\nStarting Nmap 6.40 ( http://nmap.org ) at 2020-06-26 01:34 UTC\nNmap scan report for ec2-52-53-227-31.us-west-1.compute.amazonaws.com (52.53.227.31)\nHost is up (0.00085s latency).\nPORT   STATE SERVICE\n22/tcp open  ssh\n\nNmap done: 1 IP address (1 host up) scanned in 0.03 seconds|\n"
+    },
+    {
+      "source_node": "i-0d67de4883b05f456",
+      "src_ip": "10.3.101.100",
+      "dst_ip": "54.151.73.21",
+      "protocol": "tcp",
+      "dst_port": 22,
+      "expected_success": false,
+      "command": "nmap 54.151.73.21 -p 22 -Pn",
+      "raw_output": "\nStarting Nmap 6.40 ( http://nmap.org ) at 2020-06-26 01:33 UTC\nNmap scan report for ec2-54-151-73-21.us-west-1.compute.amazonaws.com (54.151.73.21)\nHost is up.\nPORT   STATE    SERVICE\n22/tcp filtered ssh\n\nNmap done: 1 IP address (1 host up) scanned in 2.03 seconds|\n"
+    },
+    {
+      "source_node": "i-0d67de4883b05f456",
+      "src_ip": "10.3.101.100",
+      "dst_ip": "8.8.8.8",
+      "protocol": "tcp",
+      "dst_port": 443,
+      "expected_success": true,
+      "command": "nmap 8.8.8.8 -p 443 -Pn",
+      "raw_output": "\nStarting Nmap 6.40 ( http://nmap.org ) at 2020-06-26 01:32 UTC\nNmap scan report for dns.google (8.8.8.8)\nHost is up (0.0019s latency).\nPORT    STATE SERVICE\n443/tcp open  https\n\nNmap done: 1 IP address (1 host up) scanned in 0.03 seconds|\n"
+    },
+    {
+      "source_node": "i-0d67de4883b05f456",
+      "src_ip": "10.3.101.100",
+      "dst_ip": "10.3.1.100",
+      "protocol": "icmp",
+      "expected_success": true,
+      "command": "ping 10.3.1.100 -c 1",
+      "raw_output": "PING 10.3.1.100 (10.3.1.100) 56(84) bytes of data.\n64 bytes from 10.3.1.100: icmp_seq=1 ttl=255 time=0.401 ms\n\n--- 10.3.1.100 ping statistics ---\n1 packets transmitted, 1 received, 0% packet loss, time 0ms\nrtt min/avg/max/mdev = 0.401/0.401/0.401/0.000 ms|\n"
+    },
+    {
+      "source_node": "i-0d67de4883b05f456",
+      "src_ip": "10.3.101.100",
+      "dst_ip": "10.3.1.9",
+      "protocol": "icmp",
+      "expected_success": false,
+      "command": "ping 10.3.1.9 -c 1",
+      "raw_output": "PING 10.3.1.9 (10.3.1.9) 56(84) bytes of data.\n\n--- 10.3.1.9 ping statistics ---\n1 packets transmitted, 0 received, 100% packet loss, time 0ms|\n"
+    },
+    {
+      "source_node": "i-0d67de4883b05f456",
+      "src_ip": "10.3.101.100",
+      "dst_ip": "18.144.116.162",
+      "protocol": "icmp",
+      "expected_success": false,
+      "command": "ping 18.144.116.162 -c 1",
+      "raw_output": "PING 18.144.116.162 (18.144.116.162) 56(84) bytes of data.\n\n--- 18.144.116.162 ping statistics ---\n1 packets transmitted, 0 received, 100% packet loss, time 0ms|\n"
+    },
+    {
+      "source_node": "i-0d67de4883b05f456",
+      "src_ip": "10.3.101.100",
+      "dst_ip": "52.53.227.31",
+      "protocol": "icmp",
+      "expected_success": true,
+      "command": "ping 52.53.227.31 -c 1",
+      "raw_output": "PING 52.53.227.31 (52.53.227.31) 56(84) bytes of data.\n64 bytes from 52.53.227.31: icmp_seq=1 ttl=253 time=0.944 ms\n\n--- 52.53.227.31 ping statistics ---\n1 packets transmitted, 1 received, 0% packet loss, time 0ms\nrtt min/avg/max/mdev = 0.944/0.944/0.944/0.000 ms|\n"
+    },
+    {
+      "source_node": "i-0d67de4883b05f456",
+      "src_ip": "10.3.101.100",
+      "dst_ip": "54.151.73.21",
+      "protocol": "icmp",
+      "expected_success": false,
+      "command": "ping 54.151.73.21 -c 1",
+      "raw_output": "PING 54.151.73.21 (54.151.73.21) 56(84) bytes of data.\n\n--- 54.151.73.21 ping statistics ---\n1 packets transmitted, 0 received, 100% packet loss, time 0ms|\n"
+    },
+    {
+      "source_node": "i-0d67de4883b05f456",
+      "src_ip": "10.3.101.100",
+      "dst_ip": "8.8.8.8",
+      "protocol": "icmp",
+      "expected_success": true,
+      "command": "ping 8.8.8.8 -c 1",
+      "raw_output": "PING 8.8.8.8 (8.8.8.8) 56(84) bytes of data.\n64 bytes from 8.8.8.8: icmp_seq=1 ttl=112 time=1.64 ms\n\n--- 8.8.8.8 ping statistics ---\n1 packets transmitted, 1 received, 0% packet loss, time 0ms\nrtt min/avg/max/mdev = 1.646/1.646/1.646/0.000 ms|\n"
+    },
+    {
+      "source_node": "internet",
+      "src_ip": "8.8.8.8",
+      "dst_ip": "18.144.116.162",
+      "protocol": "tcp",
+      "dst_port": 22,
+      "expected_success": false,
+      "command": "nmap 18.144.116.162 -p 22 -Pn",
+      "raw_output": "Starting Nmap 7.80 ( https://nmap.org ) at 2020-06-25 18:32 PDT\nNmap scan report for ec2-18-144-116-162.us-west-1.compute.amazonaws.com (18.144.116.162)\nHost is up.\n\nPORT   STATE    SERVICE\n22/tcp filtered ssh\n\nNmap done: 1 IP address (1 host up) scanned in 2.18 seconds|\n"
+    },
+    {
+      "source_node": "internet",
+      "src_ip": "8.8.8.8",
+      "dst_ip": "52.53.227.31",
+      "protocol": "tcp",
+      "dst_port": 22,
+      "expected_success": true,
+      "command": "nmap 52.53.227.31 -p 22 -Pn",
+      "raw_output": "Starting Nmap 7.80 ( https://nmap.org ) at 2020-06-25 18:33 PDT\nNmap scan report for ec2-52-53-227-31.us-west-1.compute.amazonaws.com (52.53.227.31)\nHost is up (0.031s latency).\n\nPORT   STATE SERVICE\n22/tcp open  ssh\n\nNmap done: 1 IP address (1 host up) scanned in 0.14 seconds|\n"
+    },
+    {
+      "source_node": "internet",
+      "src_ip": "8.8.8.8",
+      "dst_ip": "54.151.73.21",
+      "protocol": "tcp",
+      "dst_port": 22,
+      "expected_success": false,
+      "command": "nmap 54.151.73.21 -p 22 -Pn",
+      "raw_output": "Starting Nmap 7.80 ( https://nmap.org ) at 2020-06-25 18:32 PDT\nNmap scan report for ec2-54-151-73-21.us-west-1.compute.amazonaws.com (54.151.73.21)\nHost is up.\n\nPORT   STATE    SERVICE\n22/tcp filtered ssh\n\nNmap done: 1 IP address (1 host up) scanned in 2.12 seconds|\n"
+    },
+    {
+      "source_node": "internet",
+      "src_ip": "8.8.8.8",
+      "dst_ip": "18.144.116.162",
+      "protocol": "icmp",
+      "expected_success": false,
+      "command": "ping 18.144.116.162 -c 1",
+      "raw_output": "PING 18.144.116.162 (18.144.116.162): 56 data bytes\n\n--- 18.144.116.162 ping statistics ---\n1 packets transmitted, 0 packets received, 100.0% packet loss|\n"
+    },
+    {
+      "source_node": "internet",
+      "src_ip": "8.8.8.8",
+      "dst_ip": "52.53.227.31",
+      "protocol": "icmp",
+      "expected_success": true,
+      "command": "ping 52.53.227.31 -c 1",
+      "raw_output": "PING 52.53.227.31 (52.53.227.31): 56 data bytes\n64 bytes from 52.53.227.31: icmp_seq=0 ttl=230 time=40.864 ms\n\n--- 52.53.227.31 ping statistics ---\n1 packets transmitted, 1 packets received, 0.0% packet loss\nround-trip min/avg/max/stddev = 40.864/40.864/40.864/0.000 ms|\n"
+    },
+    {
+      "source_node": "internet",
+      "src_ip": "8.8.8.8",
+      "dst_ip": "54.151.73.21",
+      "protocol": "icmp",
+      "expected_success": false,
+      "command": "ping 54.151.73.21 -c 1",
+      "raw_output": "PING 54.151.73.21 (54.151.73.21): 56 data bytes\n\n--- 54.151.73.21 ping statistics ---\n1 packets transmitted, 0 packets received, 100.0% packet loss|\n"
+    }
+  ]
+}

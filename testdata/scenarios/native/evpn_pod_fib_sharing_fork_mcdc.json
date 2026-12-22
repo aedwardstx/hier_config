@@ -1,0 +1,199 @@
+{
+  "schema_version": 1,
+  "name": "evpn_pod_fib_sharing_fork_mcdc",
+  "description": "Synthetic 2-spine x 4-leaf multi-VRF Arista EOS EVPN Clos pod validating symmetric pod-normalized RelativeVrfFib sharing across TENANT_A and TENANT_B, ECMP underlay forwarding, and MC/DC single-link failover and route-target isolation perturbations.",
+  "provenance": {
+    "source": "native",
+    "license": "Apache-2.0"
+  },
+  "require_identical_neutral_emit": true,
+  "devices": [
+    {
+      "name": "spine-1",
+      "platform": "ARISTA_EOS",
+      "config": "hostname spine-1\ninterface Ethernet1\n  no switchport\n  ip address 172.16.1.1/30\ninterface Ethernet2\n  no switchport\n  ip address 172.16.2.1/30\ninterface Ethernet3\n  no switchport\n  ip address 172.16.3.1/30\ninterface Ethernet4\n  no switchport\n  ip address 172.16.4.1/30\ninterface Loopback0\n  ip address 192.0.2.1/32\nrouter bgp 65000\n  router-id 192.0.2.1\n  maximum-paths 4\n  neighbor 172.16.1.2 remote-as 65101\n  neighbor 172.16.2.2 remote-as 65102\n  neighbor 172.16.3.2 remote-as 65103\n  neighbor 172.16.4.2 remote-as 65104\n  network 192.0.2.1/32\n"
+    },
+    {
+      "name": "spine-2",
+      "platform": "ARISTA_EOS",
+      "config": "hostname spine-2\ninterface Ethernet1\n  no switchport\n  ip address 172.18.1.1/30\ninterface Ethernet2\n  no switchport\n  ip address 172.18.2.1/30\ninterface Ethernet3\n  no switchport\n  ip address 172.18.3.1/30\ninterface Ethernet4\n  no switchport\n  ip address 172.18.4.1/30\ninterface Loopback0\n  ip address 192.0.2.2/32\nrouter bgp 65000\n  router-id 192.0.2.2\n  maximum-paths 4\n  neighbor 172.18.1.2 remote-as 65101\n  neighbor 172.18.2.2 remote-as 65102\n  neighbor 172.18.3.2 remote-as 65103\n  neighbor 172.18.4.2 remote-as 65104\n  network 192.0.2.2/32\n"
+    },
+    {
+      "name": "leaf-1",
+      "platform": "ARISTA_EOS",
+      "config": "hostname leaf-1\nvrf instance TENANT_A\n  rd 192.0.2.11:50001\n  route-target import 65000:50001\n  route-target export 65000:50001\nvrf instance TENANT_B\n  rd 192.0.2.11:50002\n  route-target import 65000:50002\n  route-target export 65000:50002\ninterface Ethernet1\n  no switchport\n  ip address 172.16.1.2/30\ninterface Ethernet2\n  no switchport\n  ip address 172.18.1.2/30\ninterface Loopback0\n  ip address 192.0.2.11/32\ninterface Vlan100\n  vrf TENANT_A\n  ip address 10.10.1.1/24\ninterface Vlan200\n  vrf TENANT_B\n  ip address 10.20.1.1/24\ninterface Vxlan1\n  vxlan source-interface Loopback0\n  vxlan udp-port 4789\n  vxlan vrf TENANT_A vni 50001\n  vxlan vrf TENANT_B vni 50002\nip routing vrf TENANT_A\nip routing vrf TENANT_B\nrouter bgp 65101\n  router-id 192.0.2.11\n  maximum-paths 4\n  neighbor 172.16.1.1 remote-as 65000\n  neighbor 172.18.1.1 remote-as 65000\n  network 192.0.2.11/32\n"
+    },
+    {
+      "name": "leaf-2",
+      "platform": "ARISTA_EOS",
+      "config": "hostname leaf-2\nvrf instance TENANT_A\n  rd 192.0.2.12:50001\n  route-target import 65000:50001\n  route-target export 65000:50001\nvrf instance TENANT_B\n  rd 192.0.2.12:50002\n  route-target import 65000:50002\n  route-target export 65000:50002\ninterface Ethernet1\n  no switchport\n  ip address 172.16.2.2/30\ninterface Ethernet2\n  no switchport\n  ip address 172.18.2.2/30\ninterface Loopback0\n  ip address 192.0.2.12/32\ninterface Vlan100\n  vrf TENANT_A\n  ip address 10.10.2.1/24\ninterface Vlan200\n  vrf TENANT_B\n  ip address 10.20.2.1/24\ninterface Vxlan1\n  vxlan source-interface Loopback0\n  vxlan udp-port 4789\n  vxlan vrf TENANT_A vni 50001\n  vxlan vrf TENANT_B vni 50002\nip routing vrf TENANT_A\nip routing vrf TENANT_B\nrouter bgp 65102\n  router-id 192.0.2.12\n  maximum-paths 4\n  neighbor 172.16.2.1 remote-as 65000\n  neighbor 172.18.2.1 remote-as 65000\n  network 192.0.2.12/32\n"
+    },
+    {
+      "name": "leaf-3",
+      "platform": "ARISTA_EOS",
+      "config": "hostname leaf-3\nvrf instance TENANT_A\n  rd 192.0.2.13:50001\n  route-target import 65000:50001\n  route-target export 65000:50001\nvrf instance TENANT_B\n  rd 192.0.2.13:50002\n  route-target import 65000:50002\n  route-target export 65000:50002\ninterface Ethernet1\n  no switchport\n  ip address 172.16.3.2/30\ninterface Ethernet2\n  no switchport\n  ip address 172.18.3.2/30\ninterface Loopback0\n  ip address 192.0.2.13/32\ninterface Vlan100\n  vrf TENANT_A\n  ip address 10.10.3.1/24\ninterface Vlan200\n  vrf TENANT_B\n  ip address 10.20.3.1/24\ninterface Vxlan1\n  vxlan source-interface Loopback0\n  vxlan udp-port 4789\n  vxlan vrf TENANT_A vni 50001\n  vxlan vrf TENANT_B vni 50002\nip routing vrf TENANT_A\nip routing vrf TENANT_B\nrouter bgp 65103\n  router-id 192.0.2.13\n  maximum-paths 4\n  neighbor 172.16.3.1 remote-as 65000\n  neighbor 172.18.3.1 remote-as 65000\n  network 192.0.2.13/32\n"
+    },
+    {
+      "name": "leaf-4",
+      "platform": "ARISTA_EOS",
+      "config": "hostname leaf-4\nvrf instance TENANT_A\n  rd 192.0.2.14:50001\n  route-target import 65000:50001\n  route-target export 65000:50001\nvrf instance TENANT_B\n  rd 192.0.2.14:50002\n  route-target import 65000:50002\n  route-target export 65000:50002\ninterface Ethernet1\n  no switchport\n  ip address 172.16.4.2/30\ninterface Ethernet2\n  no switchport\n  ip address 172.18.4.2/30\ninterface Loopback0\n  ip address 192.0.2.14/32\ninterface Vlan100\n  vrf TENANT_A\n  ip address 10.10.4.1/24\ninterface Vlan200\n  vrf TENANT_B\n  ip address 10.20.4.1/24\ninterface Vxlan1\n  vxlan source-interface Loopback0\n  vxlan udp-port 4789\n  vxlan vrf TENANT_A vni 50001\n  vxlan vrf TENANT_B vni 50002\nip routing vrf TENANT_A\nip routing vrf TENANT_B\nrouter bgp 65104\n  router-id 192.0.2.14\n  maximum-paths 4\n  neighbor 172.16.4.1 remote-as 65000\n  neighbor 172.18.4.1 remote-as 65000\n  network 192.0.2.14/32\n"
+    }
+  ],
+  "layer1_edges": [
+    { "node1": "spine-1", "iface1": "Ethernet1", "node2": "leaf-1", "iface2": "Ethernet1" },
+    { "node1": "spine-1", "iface1": "Ethernet2", "node2": "leaf-2", "iface2": "Ethernet1" },
+    { "node1": "spine-1", "iface1": "Ethernet3", "node2": "leaf-3", "iface2": "Ethernet1" },
+    { "node1": "spine-1", "iface1": "Ethernet4", "node2": "leaf-4", "iface2": "Ethernet1" },
+    { "node1": "spine-2", "iface1": "Ethernet1", "node2": "leaf-1", "iface2": "Ethernet2" },
+    { "node1": "spine-2", "iface1": "Ethernet2", "node2": "leaf-2", "iface2": "Ethernet2" },
+    { "node1": "spine-2", "iface1": "Ethernet3", "node2": "leaf-3", "iface2": "Ethernet2" },
+    { "node1": "spine-2", "iface1": "Ethernet4", "node2": "leaf-4", "iface2": "Ethernet2" }
+  ],
+  "checks": [
+    {
+      "question": "routes",
+      "params": {
+        "nodes": ["leaf-1"],
+        "vrfs": ["TENANT_A"]
+      },
+      "expect": {
+        "min_rows": 4,
+        "rows": [
+          { "node": "leaf-1", "vrf": "TENANT_A", "network": "10.10.1.0/24", "protocol": "connected" },
+          { "node": "leaf-1", "vrf": "TENANT_A", "network": "10.10.2.0/24" },
+          { "node": "leaf-1", "vrf": "TENANT_A", "network": "10.10.3.0/24" },
+          { "node": "leaf-1", "vrf": "TENANT_A", "network": "10.10.4.0/24" }
+        ]
+      }
+    },
+    {
+      "question": "routes",
+      "params": {
+        "nodes": ["leaf-4"],
+        "vrfs": ["TENANT_B"]
+      },
+      "expect": {
+        "min_rows": 4,
+        "rows": [
+          { "node": "leaf-4", "vrf": "TENANT_B", "network": "10.20.4.0/24", "protocol": "connected" },
+          { "node": "leaf-4", "vrf": "TENANT_B", "network": "10.20.1.0/24" }
+        ]
+      }
+    },
+    {
+      "question": "traceroute",
+      "params": {
+        "start_node": "leaf-1",
+        "start_vrf": "TENANT_A",
+        "src_ip": "10.10.1.10",
+        "dst_ip": "10.10.4.1",
+        "ip_protocol": "tcp",
+        "dst_port": 443
+      },
+      "expect": {
+        "disposition": "accepted"
+      }
+    },
+    {
+      "question": "reachability",
+      "params": {
+        "start_node": "leaf-1",
+        "start_vrf": "TENANT_B",
+        "dst_ip": "10.20.3.1/32"
+      },
+      "expect": {
+        "min_rows": 1,
+        "rows": [
+          { "disposition": "accepted" }
+        ]
+      }
+    },
+    {
+      "question": "detect_loops",
+      "params": {},
+      "expect": {
+        "row_count": 0
+      }
+    },
+    {
+      "question": "unknowns_ledger",
+      "params": {},
+      "expect": {
+        "verdict": "proven"
+      }
+    }
+  ],
+  "perturbations": [
+    {
+      "id": "flip_leaf1_single_spine_uplink_down",
+      "condition": "leaf1_ecmp_failover_via_spine2",
+      "replace_cli": {
+        "device": "leaf-1",
+        "target": "interface Ethernet1\n  no switchport\n  ip address 172.16.1.2/30",
+        "replacement": "interface Ethernet1\n  no switchport\n  ip address 172.16.1.2/30\n  shutdown"
+      },
+      "checks": [
+        {
+          "question": "traceroute",
+          "params": {
+            "start_node": "leaf-1",
+            "start_vrf": "TENANT_A",
+            "src_ip": "10.10.1.10",
+            "dst_ip": "10.10.4.1",
+            "ip_protocol": "tcp",
+            "dst_port": 443
+          },
+          "expect": {
+            "disposition": "accepted"
+          }
+        },
+        {
+          "question": "detect_loops",
+          "params": {},
+          "expect": {
+            "row_count": 0
+          }
+        }
+      ]
+    },
+    {
+      "id": "flip_tenant_b_rt_mismatch",
+      "condition": "evpn_tenant_b_route_target_matches",
+      "replace_cli": {
+        "device": "leaf-1",
+        "target": "vrf instance TENANT_B\n  rd 192.0.2.11:50002\n  route-target import 65000:50002",
+        "replacement": "vrf instance TENANT_B\n  rd 192.0.2.11:50002\n  route-target import 65000:59999"
+      },
+      "checks": [
+        {
+          "question": "reachability",
+          "params": {
+            "start_node": "leaf-1",
+            "start_vrf": "TENANT_B",
+            "dst_ip": "10.20.3.1/32"
+          },
+          "expect": {
+            "min_rows": 1,
+            "rows": [
+              { "disposition": "no_route" }
+            ]
+          }
+        },
+        {
+          "question": "reachability",
+          "params": {
+            "start_node": "leaf-1",
+            "start_vrf": "TENANT_A",
+            "dst_ip": "10.10.4.1/32"
+          },
+          "expect": {
+            "min_rows": 1,
+            "rows": [
+              { "disposition": "accepted" }
+            ]
+          }
+        }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,46 @@
+{
+  "reason": "Populate traceroute check params from the Batfish .ref Flow cell (host1 -> host2 TCP/443) and attach the testrig layer1_topology edges.",
+  "merge_patch": {
+    "layer1_edges": [
+      {
+        "iface1": "eth0",
+        "iface2": "GigabitEthernet0/0",
+        "node1": "host1",
+        "node2": "r1-ios"
+      },
+      {
+        "iface1": "GigabitEthernet0/1",
+        "iface2": "Ethernet1",
+        "node1": "r1-ios",
+        "node2": "r2-eos"
+      },
+      {
+        "iface1": "Ethernet2",
+        "iface2": "ge-0/0/0.0",
+        "node1": "r2-eos",
+        "node2": "r3-junos"
+      },
+      {
+        "iface1": "ge-0/0/1.0",
+        "iface2": "eth0",
+        "node1": "r3-junos",
+        "node2": "host2"
+      }
+    ]
+  },
+  "patch": [
+    {
+      "op": "replace",
+      "path": "/checks/0/params",
+      "value": {
+        "dst_ip": "203.0.113.10",
+        "dst_port": 443,
+        "ip_protocol": "tcp",
+        "src_ip": "192.0.2.10",
+        "src_port": 49152,
+        "start_node": "host1",
+        "start_vrf": "default"
+      }
+    }
+  ]
+}

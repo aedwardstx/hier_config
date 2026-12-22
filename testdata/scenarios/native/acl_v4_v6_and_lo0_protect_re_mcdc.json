@@ -1,0 +1,381 @@
+{
+  "schema_version": 1,
+  "name": "acl_v4_v6_and_lo0_protect_re_mcdc",
+  "description": "Dual-stack Cisco IOS and Juniper Junos edge routers with a backend transit router verifying IPv4 ACL permit/deny and shadowing (filter_line_reachability) plus Junos lo0.0 protect-RE host-bound filtering (#2764) with transit traffic unaffected.",
+  "provenance": {
+    "source": "native",
+    "license": "Apache-2.0"
+  },
+  "require_identical_neutral_emit": true,
+  "devices": [
+    {
+      "name": "ios-edge",
+      "platform": "CISCO_IOS",
+      "config": "hostname ios-edge\nip access-list extended EDGE_IN\n  10 permit tcp any any eq 443\n  20 permit tcp host 10.50.0.2 any eq 443\n  30 deny ip any any\ninterface GigabitEthernet0/0\n  ip address 10.50.12.1 255.255.255.252\n  ipv6 address 2001:db8:50:12::1/64\n  ip access-group EDGE_IN in\ninterface Loopback0\n  ip address 10.50.0.1 255.255.255.255\n  ipv6 address 2001:db8:50::1/128\nip route 10.50.0.2 255.255.255.255 10.50.12.2\nip route 10.50.0.3 255.255.255.255 10.50.12.2\nip route 10.50.23.0 255.255.255.252 10.50.12.2\nipv6 route 2001:db8:50::2/128 2001:db8:50:12::2\nipv6 route 2001:db8:50::3/128 2001:db8:50:12::2\n"
+    },
+    {
+      "name": "junos-edge",
+      "platform": "JUNIPER_JUNOS",
+      "config": "set system host-name junos-edge\nset interfaces ge-0/0/0 unit 0 family inet address 10.50.12.2/30\nset interfaces ge-0/0/0 unit 0 family inet6 address 2001:db8:50:12::2/64\nset interfaces ge-0/0/1 unit 0 family inet address 10.50.23.1/30\nset interfaces ge-0/0/1 unit 0 family inet6 address 2001:db8:50:23::1/64\nset interfaces lo0 unit 0 family inet address 10.50.0.2/32\nset interfaces lo0 unit 0 family inet6 address 2001:db8:50::2/128\nset interfaces lo0 unit 0 family inet filter input PROTECT_RE\nset routing-options static route 10.50.0.1/32 next-hop 10.50.12.1\nset routing-options static route 10.50.0.3/32 next-hop 10.50.23.2\nset routing-options rib inet6.0 static route 2001:db8:50::1/128 next-hop 2001:db8:50:12::1\nset routing-options rib inet6.0 static route 2001:db8:50::3/128 next-hop 2001:db8:50:23::2\nset firewall family inet filter PROTECT_RE term allow-ssh from protocol tcp\nset firewall family inet filter PROTECT_RE term allow-ssh from destination-port 22\nset firewall family inet filter PROTECT_RE term allow-ssh then accept\nset firewall family inet filter PROTECT_RE term deny-all then discard\n"
+    },
+    {
+      "name": "app-r3",
+      "platform": "CISCO_IOS",
+      "config": "hostname app-r3\ninterface GigabitEthernet0/0\n  ip address 10.50.23.2 255.255.255.252\n  ipv6 address 2001:db8:50:23::2/64\ninterface Loopback0\n  ip address 10.50.0.3 255.255.255.255\n  ipv6 address 2001:db8:50::3/128\nip route 0.0.0.0 0.0.0.0 10.50.23.1\nipv6 route ::/0 2001:db8:50:23::1\n"
+    }
+  ],
+  "layer1_edges": [
+    {
+      "node1": "ios-edge",
+      "iface1": "GigabitEthernet0/0",
+      "node2": "junos-edge",
+      "iface2": "ge-0/0/0.0"
+    },
+    {
+      "node1": "junos-edge",
+      "iface1": "ge-0/0/1.0",
+      "node2": "app-r3",
+      "iface2": "GigabitEthernet0/0"
+    }
+  ],
+  "checks": [
+    {
+      "question": "filter_line_reachability",
+      "params": {
+        "nodes": ["ios-edge"]
+      },
+      "expect": {
+        "row_count": 1
+      }
+    },
+    {
+      "question": "traceroute",
+      "params": {
+        "start_node": "junos-edge",
+        "start_vrf": "default",
+        "src_ip": "10.50.0.2",
+        "dst_ip": "10.50.0.1",
+        "ip_protocol": "tcp",
+        "dst_port": 443
+      },
+      "expect": {
+        "disposition": "accepted"
+      }
+    },
+    {
+      "question": "traceroute",
+      "params": {
+        "start_node": "junos-edge",
+        "start_vrf": "default",
+        "src_ip": "10.50.0.2",
+        "dst_ip": "10.50.0.1",
+        "ip_protocol": "tcp",
+        "dst_port": 23
+      },
+      "expect": {
+        "disposition": "denied_in"
+      }
+    },
+    {
+      "question": "traceroute",
+      "params": {
+        "start_node": "ios-edge",
+        "start_vrf": "default",
+        "src_ip": "10.50.0.1",
+        "dst_ip": "10.50.0.2",
+        "ip_protocol": "tcp",
+        "dst_port": 22
+      },
+      "expect": {
+        "disposition": "accepted"
+      }
+    },
+    {
+      "question": "traceroute",
+      "params": {
+        "start_node": "ios-edge",
+        "start_vrf": "default",
+        "src_ip": "10.50.0.1",
+        "dst_ip": "10.50.0.2",
+        "ip_protocol": "tcp",
+        "dst_port": 23
+      },
+      "expect": {
+        "disposition": "denied_in"
+      }
+    },
+    {
+      "question": "traceroute",
+      "params": {
+        "start_node": "ios-edge",
+        "start_vrf": "default",
+        "src_ip": "10.50.0.1",
+        "dst_ip": "10.50.0.3",
+        "ip_protocol": "tcp",
+        "dst_port": 23
+      },
+      "expect": {
+        "disposition": "accepted"
+      }
+    },
+    {
+      "question": "traceroute",
+      "params": {
+        "start_node": "ios-edge",
+        "start_vrf": "default",
+        "src_ip": "2001:db8:50::1",
+        "dst_ip": "2001:db8:50::3",
+        "ip_protocol": "tcp",
+        "dst_port": 443
+      },
+      "expect": {
+        "disposition": "accepted"
+      }
+    },
+    {
+      "question": "reachability",
+      "params": {
+        "start_node": "ios-edge",
+        "start_vrf": "default",
+        "src_ip": "10.50.0.1/32",
+        "dst_ip": "10.50.0.2/32",
+        "ip_protocol": "tcp",
+        "dst_port": 22
+      },
+      "expect": {
+        "mode": "exact",
+        "row_count": 1,
+        "rows": [
+          {
+            "disposition": "accepted"
+          }
+        ]
+      }
+    },
+    {
+      "question": "reachability",
+      "params": {
+        "start_node": "ios-edge",
+        "start_vrf": "default",
+        "src_ip": "10.50.0.1/32",
+        "dst_ip": "10.50.0.2/32",
+        "ip_protocol": "tcp",
+        "dst_port": 23
+      },
+      "expect": {
+        "mode": "exact",
+        "row_count": 1,
+        "rows": [
+          {
+            "disposition": "denied_in"
+          }
+        ]
+      }
+    },
+    {
+      "question": "reachability",
+      "params": {
+        "start_node": "ios-edge",
+        "start_vrf": "default",
+        "src_ip": "10.50.0.1/32",
+        "dst_ip": "10.50.0.3/32",
+        "ip_protocol": "tcp",
+        "dst_port": 23
+      },
+      "expect": {
+        "mode": "exact",
+        "row_count": 1,
+        "rows": [
+          {
+            "disposition": "accepted"
+          }
+        ]
+      }
+    },
+    {
+      "question": "detect_loops",
+      "params": {},
+      "expect": {
+        "row_count": 0
+      }
+    },
+    {
+      "question": "unknowns_ledger",
+      "params": {},
+      "expect": {
+        "verdict": "proven"
+      }
+    }
+  ],
+  "perturbations": [
+    {
+      "id": "flip_remove_shadowed_acl_line",
+      "condition": "acl_line_shadowed",
+      "replace_cli": {
+        "device": "ios-edge",
+        "target": "  20 permit tcp host 10.50.0.2 any eq 443\n",
+        "replacement": ""
+      },
+      "checks": [
+        {
+          "question": "filter_line_reachability",
+          "params": {
+            "nodes": ["ios-edge"]
+          },
+          "expect": {
+            "row_count": 0
+          }
+        }
+      ]
+    },
+    {
+      "id": "flip_ios_acl_deny_https",
+      "condition": "ios_acl_permits_https",
+      "replace_cli": {
+        "device": "ios-edge",
+        "target": "  10 permit tcp any any eq 443",
+        "replacement": "  10 deny tcp any any eq 443"
+      },
+      "checks": [
+        {
+          "question": "traceroute",
+          "params": {
+            "start_node": "junos-edge",
+            "start_vrf": "default",
+            "src_ip": "10.50.0.2",
+            "dst_ip": "10.50.0.1",
+            "ip_protocol": "tcp",
+            "dst_port": 443
+          },
+          "expect": {
+            "disposition": "denied_in"
+          }
+        },
+        {
+          "question": "reachability",
+          "params": {
+            "start_node": "junos-edge",
+            "start_vrf": "default",
+            "src_ip": "10.50.0.2/32",
+            "dst_ip": "10.50.0.1/32",
+            "ip_protocol": "tcp",
+            "dst_port": 443
+          },
+          "expect": {
+            "mode": "exact",
+            "row_count": 1,
+            "rows": [
+              {
+                "disposition": "denied_in"
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "flip_lo0_protect_re_deny_ssh",
+      "condition": "protect_re_accepts_ssh",
+      "replace_cli": {
+        "device": "junos-edge",
+        "target": "set firewall family inet filter PROTECT_RE term allow-ssh then accept",
+        "replacement": "set firewall family inet filter PROTECT_RE term allow-ssh then discard"
+      },
+      "checks": [
+        {
+          "question": "traceroute",
+          "params": {
+            "start_node": "ios-edge",
+            "start_vrf": "default",
+            "src_ip": "10.50.0.1",
+            "dst_ip": "10.50.0.2",
+            "ip_protocol": "tcp",
+            "dst_port": 22
+          },
+          "expect": {
+            "disposition": "denied_in"
+          }
+        },
+        {
+          "question": "traceroute",
+          "params": {
+            "start_node": "ios-edge",
+            "start_vrf": "default",
+            "src_ip": "10.50.0.1",
+            "dst_ip": "10.50.0.3",
+            "ip_protocol": "tcp",
+            "dst_port": 22
+          },
+          "expect": {
+            "disposition": "accepted"
+          }
+        },
+        {
+          "question": "reachability",
+          "params": {
+            "start_node": "ios-edge",
+            "start_vrf": "default",
+            "src_ip": "10.50.0.1/32",
+            "dst_ip": "10.50.0.2/32",
+            "ip_protocol": "tcp",
+            "dst_port": 22
+          },
+          "expect": {
+            "mode": "exact",
+            "row_count": 1,
+            "rows": [
+              {
+                "disposition": "denied_in"
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "flip_lo0_protect_re_remove_filter",
+      "condition": "lo0_protect_re_attached",
+      "replace_cli": {
+        "device": "junos-edge",
+        "target": "set interfaces lo0 unit 0 family inet filter input PROTECT_RE\n",
+        "replacement": ""
+      },
+      "checks": [
+        {
+          "question": "traceroute",
+          "params": {
+            "start_node": "ios-edge",
+            "start_vrf": "default",
+            "src_ip": "10.50.0.1",
+            "dst_ip": "10.50.0.2",
+            "ip_protocol": "tcp",
+            "dst_port": 23
+          },
+          "expect": {
+            "disposition": "accepted"
+          }
+        },
+        {
+          "question": "reachability",
+          "params": {
+            "start_node": "ios-edge",
+            "start_vrf": "default",
+            "src_ip": "10.50.0.1/32",
+            "dst_ip": "10.50.0.2/32",
+            "ip_protocol": "tcp",
+            "dst_port": 23
+          },
+          "expect": {
+            "mode": "exact",
+            "row_count": 1,
+            "rows": [
+              {
+                "disposition": "accepted"
+              }
+            ]
+          }
+        }
+      ]
+    }
+  ]
+}

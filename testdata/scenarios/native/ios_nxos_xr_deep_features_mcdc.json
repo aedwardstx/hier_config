@@ -1,0 +1,264 @@
+{
+  "schema_version": 1,
+  "name": "ios_nxos_xr_deep_features_mcdc",
+  "description": "4-device multi-OS Cisco deep feature-coverage scenario (ios-edge1, ios-edge2, nx-dc1, xr-core1) exercising deep codec paths across cisco_ios, cisco_nxos, cisco_xr, ospf_vrf_codecs, ipv6_routing_codecs, and firewall_codecs with MC/DC perturbations.",
+  "provenance": {
+    "source": "native",
+    "license": "Apache-2.0"
+  },
+  "require_identical_neutral_emit": false,
+  "devices": [
+    {
+      "name": "ios-edge1",
+      "platform": "CISCO_IOS",
+      "config": "hostname ios-edge1\nspanning-tree mode rapid-pvst\nspanning-tree vlan 10 priority 4096\nvlan 10\n  name CORP_DATA\nvlan 20\n  name CORP_VOICE\nip vrf CORP_VRF\n  description Corporate VRF\n  rd 65100:100\n  route-target import 65100:100\n  route-target export 65100:100\n  import map VRF_IMP_RM\n  export map VRF_EXP_RM\nobject-group network OG_LAN\n  10.10.10.0 255.255.255.0\nobject-group service OG_WEB\n  tcp eq 8443\n  tcp eq 80\nip access-list standard STD_MGMT\n  10 permit 10.255.0.0 0.0.0.255\n  20 deny any\nip access-list extended LAN_EXT_IN\n  10 permit icmp 10.10.10.0 0.0.0.255 any echo\n  20 permit udp 10.10.10.0 0.0.0.255 any eq 53\n  30 permit tcp object-group OG_LAN any range 8000 8080\n  35 permit object-group OG_WEB object-group OG_LAN any\n  40 permit tcp 10.10.10.0 0.0.0.255 any eq 443\n  50 permit tcp 10.10.10.0 0.0.0.255 any neq 23 established\n  60 permit tcp 10.10.10.0 0.0.0.255 any gt 1024\n  70 permit tcp 10.10.10.0 0.0.0.255 any lt 100\n  80 deny tcp any any eq 23\n  90 permit ip any any\nip access-list extended NAT_SRC_ACL\n  10 permit ip 10.10.10.0 0.0.0.255 any\nipv6 access-list LAN_V6_IN\n  10 permit tcp 2001:db8:10::/48 any eq 443\n  20 deny tcp any any eq 23\n  30 permit ipv6 any any\nip prefix-list PFX_LAN seq 10 permit 10.10.0.0/16 ge 24 le 32\nip prefix-list PFX_CORE seq 10 permit 10.0.0.0/8 ge 16 le 32\nip prefix-list PFX_VRF seq 10 permit 172.16.0.0/16 le 24\nip community-list standard CL_GOLD permit 65100:100\nip community-list expanded CL_EXP permit ^65100:.*\nip as-path access-list 10 permit ^$\nip as-path access-list 20 permit _65200_\nroute-map RM_DEEP_OUT permit 10\n  match ip address prefix-list PFX_LAN\n  match community CL_GOLD\n  match as-path 10\n  match tag 100\n  match metric 10\n  set local-preference 200\n  set metric 25\n  set weight 150\n  set origin igp\n  set ip next-hop 10.0.13.1\n  set tag 200\n  set community 65100:100 additive\n  set as-path prepend 65100\n  continue 20\nroute-map RM_DEEP_OUT permit 20\n  set comm-list CL_GOLD delete\nroute-map RM_DEEP_OUT permit 30\n  match ip address prefix-list PFX_CORE\n  set local-preference 180\nroute-map RM_DEFAULT_ORIG permit 10\n  match ip address prefix-list PFX_CORE\nroute-map VRF_IMP_RM permit 10\n  match ip address prefix-list PFX_VRF\n  set local-preference 210\nroute-map VRF_EXP_RM permit 10\n  match ip address prefix-list PFX_VRF\n  set tag 300\ncrypto isakmp policy 10\n  encr aes 256\n  hash sha256\n  authentication pre-share\n  group 14\ncrypto isakmp key CORP_SECRET address 10.255.0.2\ncrypto ipsec transform-set TS_AES256 esp-aes 256 esp-sha256-hmac\ncrypto ipsec profile PROF_CORP\n  set transform-set TS_AES256\ninterface GigabitEthernet0/0\n  description TO_IOS_EDGE2\n  ip address 10.0.12.1 255.255.255.252\n  ipv6 address 2001:db8:0:12::1/64\n  ip router isis CORE\n  ipv6 ospf 1 area 0\n  ip ospf hello-interval 10\n  ip ospf dead-interval 40\ninterface GigabitEthernet0/1\n  description TO_NX_DC1\n  ip address 10.0.13.1 255.255.255.252\n  ipv6 address 2001:db8:0:13::1/64\n  ip router isis CORE\n  ipv6 ospf 1 area 0\ninterface GigabitEthernet0/2\n  no ip address\ninterface GigabitEthernet0/2.10\n  encapsulation dot1Q 10\n  ip address 10.10.10.2 255.255.255.0\n  ipv6 address 2001:db8:10:10::1/64\n  ip helper-address 10.255.0.2\n  ip nat inside\n  ip access-group LAN_EXT_IN in\n  ipv6 traffic-filter LAN_V6_IN in\n  standby 10 ip 10.10.10.1\n  standby 10 priority 120\n  standby 10 preempt\ninterface GigabitEthernet0/3\n  ip address 198.51.100.1 255.255.255.0\n  ip nat outside\n  vrrp 20 ip 198.51.100.254\n  vrrp 20 priority 115\ninterface GigabitEthernet0/4\n  switchport mode trunk\n  switchport trunk allowed vlan 10,20\n  channel-group 1 mode active\ninterface Port-channel1\n  switchport mode trunk\n  switchport trunk allowed vlan 10,20\ninterface GigabitEthernet0/5\n  ip vrf forwarding CORP_VRF\n  ip address 172.16.1.1 255.255.255.0\ninterface Loopback0\n  ip address 10.255.0.1 255.255.255.255\n  ipv6 address 2001:db8:ff::1/128\n  ip router isis CORE\n  ipv6 ospf 1 area 0\ninterface Tunnel0\n  ip address 10.200.0.1 255.255.255.252\n  tunnel source 10.255.0.1\n  tunnel destination 10.255.0.2\n  tunnel mode gre ip\n  tunnel protection ipsec profile PROF_CORP\nrouter ospf 1\n  router-id 10.255.0.1\n  default-metric 20\n  max-metric router-lsa\n  passive-interface GigabitEthernet0/2.10\n  network 10.0.12.0 0.0.0.3 area 0\n  network 10.0.13.0 0.0.0.3 area 0\n  network 10.10.10.0 0.0.0.255 area 10\n  network 10.255.0.1 0.0.0.0 area 0\n  area 10 range 10.10.0.0 255.255.0.0\n  default-information originate\n  redistribute connected subnets\n  redistribute static subnets\nipv6 router ospf 1\n  router-id 10.255.0.1\n  redistribute connected\nrouter isis CORE\n  net 49.0001.0102.5500.0001.00\n  is-type level-2-only\nrouter eigrp 100\n  network 10.0.12.0 0.0.0.3\n  default-metric 10000 100 255 1 1500\nrouter rip\n  version 2\n  network 10.0.0.0\nrouter bgp 65100\n  bgp router-id 10.255.0.1\n  aggregate-address 10.10.0.0 255.255.0.0 summary-only\n  neighbor EBGP_PG peer-group\n  neighbor EBGP_PG ebgp-multihop 2\n  neighbor EBGP_PG send-community both\n  neighbor EBGP_PG soft-reconfiguration inbound\n  neighbor EBGP_PG remove-private-as\n  neighbor EBGP_PG default-originate route-map RM_DEFAULT_ORIG\n  neighbor 10.0.12.2 remote-as 65100\n  neighbor 10.0.12.2 next-hop-self\n  neighbor 10.0.12.2 send-community both\n  neighbor 10.0.13.2 remote-as 65200\n  neighbor 10.0.13.2 peer-group EBGP_PG\n  neighbor 10.0.13.2 local-as 65100\n  neighbor 10.0.13.2 allowas-in 2\n  neighbor 10.0.13.2 filter-list 20 in\n  neighbor 10.0.13.2 route-map RM_DEEP_OUT out\n  network 10.10.10.0 mask 255.255.255.0\n  network 10.255.0.1 mask 255.255.255.255\n  address-family ipv6 unicast\n    network 2001:db8:10:10::/64\n    network 2001:db8:ff::1/128\n    exit-address-family\nip nat pool WAN_NAT_POOL 198.51.100.10 198.51.100.20 netmask 255.255.255.0\nip nat inside source list NAT_SRC_ACL pool WAN_NAT_POOL overload\nip nat inside source static 10.10.10.50 198.51.100.50\nip route 10.99.0.0 255.255.0.0 Null0\n"
+    },
+    {
+      "name": "ios-edge2",
+      "platform": "CISCO_IOS",
+      "config": "hostname ios-edge2\nspanning-tree mode rapid-pvst\nspanning-tree vlan 10 priority 8192\nzone security INSIDE\nzone security OUTSIDE\nclass-map type inspect match-any CM_WEB\n  match protocol http\n  match protocol https\npolicy-map type inspect PM_IN_TO_OUT\n  class type inspect CM_WEB\n    inspect\n  class class-default\n    pass\nzone-pair security ZP_IN_OUT source INSIDE destination OUTSIDE\n  service-policy type inspect PM_IN_TO_OUT\ncrypto isakmp policy 10\n  encr aes 256\n  hash sha256\n  authentication pre-share\n  group 14\ncrypto isakmp key CORP_SECRET address 10.255.0.1\ncrypto ipsec transform-set TS_AES256 esp-aes 256 esp-sha256-hmac\ncrypto ipsec profile PROF_CORP\n  set transform-set TS_AES256\ninterface GigabitEthernet0/0\n  description TO_IOS_EDGE1\n  ip address 10.0.12.2 255.255.255.252\n  ipv6 address 2001:db8:0:12::2/64\n  ip router isis CORE\n  ipv6 ospf 1 area 0\n  ip ospf hello-interval 10\n  ip ospf dead-interval 40\ninterface GigabitEthernet0/1\n  description TO_XR_CORE1\n  ip address 10.0.24.1 255.255.255.252\n  ipv6 address 2001:db8:0:24::1/64\n  ip router isis CORE\n  ipv6 ospf 1 area 0\n  zone-member security OUTSIDE\ninterface GigabitEthernet0/2\n  ip address 10.20.10.2 255.255.255.0\n  ipv6 address 2001:db8:20:10::1/64\n  zone-member security INSIDE\n  standby 10 ip 10.20.10.1\n  standby 10 priority 110\n  vrrp 20 ip 10.20.10.254\n  vrrp 20 priority 105\ninterface Loopback0\n  ip address 10.255.0.2 255.255.255.255\n  ipv6 address 2001:db8:ff::2/128\n  ip router isis CORE\n  ipv6 ospf 1 area 0\ninterface Tunnel0\n  ip address 10.200.0.2 255.255.255.252\n  tunnel source 10.255.0.2\n  tunnel destination 10.255.0.1\n  tunnel mode gre ip\n  tunnel protection ipsec profile PROF_CORP\nrouter ospf 1\n  router-id 10.255.0.2\n  network 10.0.12.0 0.0.0.3 area 0\n  network 10.0.24.0 0.0.0.3 area 0\n  network 10.20.10.0 0.0.0.255 area 0\n  network 10.255.0.2 0.0.0.0 area 0\nipv6 router ospf 1\n  router-id 10.255.0.2\nrouter isis CORE\n  net 49.0001.0102.5500.0002.00\n  is-type level-2-only\nrouter eigrp 100\n  network 10.0.12.0 0.0.0.3\nrouter rip\n  version 2\n  network 10.0.0.0\nrouter bgp 65100\n  bgp router-id 10.255.0.2\n  neighbor 10.0.12.1 remote-as 65100\n  neighbor 10.0.12.1 next-hop-self\n  neighbor 10.0.24.2 remote-as 65300\n  network 10.20.10.0 mask 255.255.255.0\n  network 10.255.0.2 mask 255.255.255.255\n"
+    },
+    {
+      "name": "nx-dc1",
+      "platform": "CISCO_NXOS",
+      "config": "hostname nx-dc1\nfeature ospf\nfeature ospfv3\nfeature isis\nfeature eigrp\nfeature bgp\nfeature nv overlay\nfeature vn-segment-vlan-based\nfeature vpc\nfeature hsrp\nfeature lacp\nvlan 10\n  name DC_TENANT_A\n  vn-segment 10010\nvrf context TENANT_A\n  description DC Tenant A\n  rd 10.255.0.3:50001\n  vni 50001\n  address-family ipv4 unicast\n    route-target import 65200:50001\n    route-target export 65200:50001\n  ip route 10.30.99.0/24 Null0\nip prefix-list NX_EXPORT seq 10 permit 10.0.0.0/8 le 32\nip community-list standard NX_GOLD seq 10 permit 65200:100\nroute-map NX_BGP_OUT permit 10\n  match ip address prefix-list NX_EXPORT\n  set local-preference 190\n  set metric 15\n  set tag 250\nip access-list NX_IN_ACL\n  10 permit tcp 10.30.0.0/16 any eq 443\n  20 deny tcp any any eq 23\n  30 permit ip any any\nipv6 access-list NX_V6_ACL\n  10 permit tcp 2001:db8:30::/48 any eq 443\n  20 permit ipv6 any any\ninterface Ethernet1/1\n  no switchport\n  ip address 10.0.13.2/30\n  ipv6 address 2001:db8:0:13::2/64\n  ip router ospf 1 area 0.0.0.0\n  ipv6 router ospfv3 1 area 0.0.0.0\n  ip router isis CORE\ninterface Ethernet1/2\n  no switchport\n  ip address 10.0.34.1/30\n  ipv6 address 2001:db8:0:34::1/64\n  ip router ospf 1 area 0.0.0.0\n  ipv6 router ospfv3 1 area 0.0.0.0\n  ip router isis CORE\ninterface Ethernet1/3\n  switchport mode trunk\n  switchport trunk allowed vlan 10\n  channel-group 10 mode active\ninterface port-channel10\n  switchport mode trunk\n  switchport trunk allowed vlan 10\n  vpc 10\ninterface Vlan10\n  vrf member TENANT_A\n  ip address 10.30.10.2/24\n  ipv6 address 2001:db8:30:10::1/64\n  ip access-group NX_IN_ACL in\n  ipv6 traffic-filter NX_V6_ACL in\n  hsrp version 2\n  hsrp 10\n    preempt\n    priority 120\n    ip 10.30.10.1\ninterface loopback0\n  ip address 10.255.0.3/32\n  ipv6 address 2001:db8:ff::3/128\n  ip router ospf 1 area 0.0.0.0\n  ipv6 router ospfv3 1 area 0.0.0.0\n  ip router isis CORE\ninterface nve1\n  source-interface loopback0\n  member vni 10010\n  member vni 50001 associate-vrf\nvpc domain 10\n  peer-keepalive destination 10.255.0.1\nrouter ospf 1\n  router-id 10.255.0.3\nrouter ospfv3 1\n  router-id 10.255.0.3\nrouter isis CORE\n  net 49.0001.0102.5500.0003.00\n  is-type level-2\nrouter eigrp DC_EIGRP\n  autonomous-system 200\nrouter bgp 65200\n  router-id 10.255.0.3\n  template peer EDGE_TMPL\n    address-family ipv4 unicast\n      route-map NX_BGP_OUT out\n  address-family ipv4 unicast\n    network 10.255.0.3/32\n  address-family l2vpn evpn\n  neighbor 10.0.13.1\n    remote-as 65100\n    inherit peer EDGE_TMPL\n    address-family ipv4 unicast\n      route-map NX_BGP_OUT out\n  neighbor 10.0.34.2\n    remote-as 65300\n    address-family ipv4 unicast\n      route-map NX_BGP_OUT out\n  vrf TENANT_A\n    address-family ipv4 unicast\n      network 10.30.10.0/24\n"
+    },
+    {
+      "name": "xr-core1",
+      "platform": "CISCO_XR",
+      "config": "hostname xr-core1\nvrf CUST_XR\n  description XR Customer VRF\n  address-family ipv4 unicast\n    import route-target 65300:100\n    export route-target 65300:100\n    import route-policy XR_VRF_IMP\n    export route-policy XR_VRF_EXP\nipv4 access-list XR_V4_IN\n  10 permit tcp 10.10.0.0/16 10.40.0.0/16 eq 443\n  20 deny tcp any any eq 23\n  30 permit ipv4 any any\nipv6 access-list XR_V6_IN\n  10 permit tcp 2001:db8:10::/48 2001:db8:40::/48 eq 443\n  20 deny tcp any any eq 23\n  30 permit ipv6 any any\nprefix-set XR_ALL_PFX\n  10.0.0.0/8 ge 16 le 32\n  end-set\nprefix-set XR_LAN_PFX\n  10.40.0.0/16 ge 24 le 32\n  end-set\ncommunity-set XR_COMM\n  65300:100\n  end-set\nextcommunity-set rt XR_RT\n  65300:100\n  end-set\nas-path-set XR_ASNS\n  ios-regex '_65100_'\n  end-set\nroute-policy XR_HELPER\n  set tag 333\n  done\n  end-policy\nroute-policy XR_EXPORT\n  if destination in XR_LAN_PFX then\n  set local-preference 200\n  set med 10\n  set community (65300:100)\n  prepend as-path 65300 1\n  apply XR_HELPER\n  pass\n  elseif destination in XR_ALL_PFX then\n  set local-preference 150\n  delete community in XR_COMM\n  pass\n  else\n  drop\n  endif\n  end-policy\nroute-policy XR_IMPORT\n  if extcommunity rt matches-any XR_RT then\n  set local-preference 220\n  pass\n  endif\n  pass\n  end-policy\nroute-policy XR_VRF_IMP\n  pass\n  end-policy\nroute-policy XR_VRF_EXP\n  pass\n  end-policy\ninterface GigabitEthernet0/0/0/0\n  description TO_NX_DC1\n  ipv4 address 10.0.34.2 255.255.255.252\n  ipv6 address 2001:db8:0:34::2/64\n  ipv4 access-group XR_V4_IN ingress\n  ipv6 access-group XR_V6_IN ingress\ninterface GigabitEthernet0/0/0/1\n  description TO_IOS_EDGE2\n  ipv4 address 10.0.24.2 255.255.255.252\n  ipv6 address 2001:db8:0:24::2/64\ninterface GigabitEthernet0/0/0/2\n  vrf CUST_XR\n  ipv4 address 172.16.4.1 255.255.255.0\ninterface Bundle-Ether1\n  description XR_CORE_LAG\n  ipv4 address 10.40.1.1 255.255.255.0\n  ipv6 address 2001:db8:40:1::1/64\ninterface BVI10\n  ipv4 address 10.40.10.1 255.255.255.0\ninterface Loopback0\n  ipv4 address 10.255.0.4 255.255.255.255\n  ipv6 address 2001:db8:ff::4/128\nrouter static\n  address-family ipv4 unicast\n    10.40.99.0/24 Null0\n  address-family ipv6 unicast\n    2001:db8:10::/48 2001:db8:0:34::1\n    2001:db8:ff::1/128 2001:db8:0:34::1\nrouter ospf 1\n  router-id 10.255.0.4\n  area 0\n    interface GigabitEthernet0/0/0/0\n    interface GigabitEthernet0/0/0/1\n    interface Loopback0\n      passive enable\nrouter ospfv3 1\n  router-id 10.255.0.4\n  area 0\n    interface GigabitEthernet0/0/0/0\n    interface GigabitEthernet0/0/0/1\n    interface Loopback0\n      passive enable\nrouter isis CORE\n  net 49.0001.0102.5500.0004.00\n  is-type level-2-only\n  interface GigabitEthernet0/0/0/0\n    point-to-point\n  interface GigabitEthernet0/0/0/1\n    point-to-point\n  interface Loopback0\n    passive\nrouter bgp 65300\n  bgp router-id 10.255.0.4\n  address-family ipv4 unicast\n    network 10.40.1.0/24\n    network 10.40.10.0/24\n    network 10.255.0.4/32\n  address-family ipv6 unicast\n    network 2001:db8:40:1::/64\n    network 2001:db8:ff::4/128\n  session-group SG_EBGP\n    ebgp-multihop 2\n  af-group AF_V4 address-family ipv4 unicast\n    route-policy XR_IMPORT in\n    route-policy XR_EXPORT out\n  neighbor-group NG_PEERS\n    use session-group SG_EBGP\n    address-family ipv4 unicast\n      use af-group AF_V4\n      route-policy XR_IMPORT in\n      route-policy XR_EXPORT out\n  neighbor 10.0.34.1\n    use neighbor-group NG_PEERS\n    remote-as 65200\n    address-family ipv4 unicast\n      route-policy XR_IMPORT in\n      route-policy XR_EXPORT out\n  neighbor 10.0.24.1\n    use neighbor-group NG_PEERS\n    remote-as 65100\n    address-family ipv4 unicast\n      route-policy XR_IMPORT in\n      route-policy XR_EXPORT out\n  vrf CUST_XR\n    rd 65300:100\n    address-family ipv4 unicast\n      network 172.16.4.0/24\n"
+    }
+  ],
+  "layer1_edges": [
+    {
+      "node1": "ios-edge1",
+      "iface1": "GigabitEthernet0/0",
+      "node2": "ios-edge2",
+      "iface2": "GigabitEthernet0/0"
+    },
+    {
+      "node1": "ios-edge1",
+      "iface1": "GigabitEthernet0/1",
+      "node2": "nx-dc1",
+      "iface2": "Ethernet1/1"
+    },
+    {
+      "node1": "nx-dc1",
+      "iface1": "Ethernet1/2",
+      "node2": "xr-core1",
+      "iface2": "GigabitEthernet0/0/0/0"
+    },
+    {
+      "node1": "ios-edge2",
+      "iface1": "GigabitEthernet0/1",
+      "node2": "xr-core1",
+      "iface2": "GigabitEthernet0/0/0/1"
+    }
+  ],
+  "checks": [
+    {
+      "question": "routes",
+      "params": {
+        "nodes": ["ios-edge1"],
+        "vrfs": ["default"]
+      },
+      "expect": {
+        "min_rows": 6,
+        "rows": [
+          {
+            "node": "ios-edge1",
+            "network": "10.255.0.2/32"
+          },
+          {
+            "node": "ios-edge1",
+            "network": "10.255.0.3/32"
+          },
+          {
+            "node": "ios-edge1",
+            "network": "10.255.0.4/32"
+          }
+        ]
+      }
+    },
+    {
+      "question": "bgp_rib",
+      "params": {
+        "nodes": ["ios-edge1", "nx-dc1", "xr-core1"]
+      },
+      "expect": {
+        "min_rows": 4
+      }
+    },
+    {
+      "question": "ospf_edges",
+      "params": {},
+      "expect": {
+        "min_rows": 4
+      }
+    },
+    {
+      "question": "isis_edges",
+      "params": {},
+      "expect": {
+        "min_rows": 2
+      }
+    },
+    {
+      "question": "ipsec_edges",
+      "params": {},
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "question": "vrrp_hsrp_properties",
+      "params": {},
+      "expect": {
+        "min_rows": 3
+      }
+    },
+    {
+      "question": "nat_rules",
+      "params": {
+        "nodes": ["ios-edge1"]
+      },
+      "expect": {
+        "min_rows": 2
+      }
+    },
+    {
+      "question": "filter_line_reachability",
+      "params": {
+        "nodes": ["ios-edge1", "nx-dc1", "xr-core1"]
+      },
+      "expect": {
+        "max_rows": 20
+      }
+    },
+    {
+      "question": "node_properties",
+      "params": {},
+      "expect": {
+        "min_rows": 4
+      }
+    },
+    {
+      "question": "interface_properties",
+      "params": {},
+      "expect": {
+        "min_rows": 15
+      }
+    },
+    {
+      "question": "defined_structures",
+      "params": {},
+      "expect": {
+        "min_rows": 10
+      }
+    },
+    {
+      "question": "referenced_structures",
+      "params": {},
+      "expect": {
+        "min_rows": 5
+      }
+    },
+    {
+      "question": "reachability",
+      "params": {
+        "start_node": "ios-edge1",
+        "start_interface": "GigabitEthernet0/2.10",
+        "src_ip": "10.10.10.50/32",
+        "dst_ip": "10.40.1.1/32",
+        "ip_protocol": "tcp",
+        "dst_port": 443
+      },
+      "expect": {
+        "min_rows": 1,
+        "rows": [
+          {
+            "disposition": "accepted"
+          }
+        ]
+      }
+    },
+    {
+      "question": "traceroute",
+      "params": {
+        "start_node": "ios-edge1",
+        "start_interface": "GigabitEthernet0/2.10",
+        "src_ip": "10.10.10.50",
+        "dst_ip": "10.40.1.1",
+        "ip_protocol": "tcp",
+        "dst_port": 443
+      },
+      "expect": {
+        "disposition": "accepted"
+      }
+    }
+  ],
+  "perturbations": [
+    {
+      "id": "flip_ios_lan_acl_deny_https",
+      "condition": "ios_lan_acl_permits_https",
+      "replace_cli": {
+        "device": "ios-edge1",
+        "target": "  40 permit tcp 10.10.10.0 0.0.0.255 any eq 443",
+        "replacement": "  40 deny tcp 10.10.10.0 0.0.0.255 any eq 443"
+      },
+      "checks": [
+        {
+          "question": "traceroute",
+          "params": {
+            "start_node": "ios-edge1",
+            "start_interface": "GigabitEthernet0/2.10",
+            "src_ip": "10.10.10.50",
+            "dst_ip": "10.40.1.1",
+            "ip_protocol": "tcp",
+            "dst_port": 443
+          },
+          "expect": {
+            "disposition": "denied_in"
+          }
+        }
+      ]
+    },
+    {
+      "id": "flip_ios_core_link_shutdown",
+      "condition": "ios_core_isis_link_up",
+      "replace_cli": {
+        "device": "ios-edge1",
+        "target": "interface GigabitEthernet0/0\n  description TO_IOS_EDGE2\n  ip address 10.0.12.1 255.255.255.252",
+        "replacement": "interface GigabitEthernet0/0\n  description TO_IOS_EDGE2\n  ip address 10.0.12.1 255.255.255.252\n  shutdown"
+      },
+      "checks": [
+        {
+          "question": "isis_edges",
+          "params": {},
+          "expect": {
+            "row_count": 2
+          }
+        },
+        {
+          "question": "reachability",
+          "params": {
+            "start_node": "ios-edge1",
+            "start_interface": "GigabitEthernet0/2.10",
+            "src_ip": "10.10.10.50/32",
+            "dst_ip": "10.40.1.1/32",
+            "ip_protocol": "tcp",
+            "dst_port": 443
+          },
+          "expect": {
+            "min_rows": 1,
+            "rows": [
+              {
+                "disposition": "accepted"
+              }
+            ]
+          }
+        }
+      ]
+    }
+  ]
+}

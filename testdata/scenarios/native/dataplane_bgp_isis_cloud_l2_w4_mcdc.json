@@ -1,0 +1,954 @@
+{
+  "schema_version": 1,
+  "name": "dataplane_bgp_isis_cloud_l2_w4_mcdc",
+  "description": "Wave 4 comprehensive MC/DC scenario covering BGP control plane (PAN-OS deterministic-med, always-compare-med + 4-way SIMD best-path & tie-break, Cisco IOS local-as with no-prepend/replace-as, 3-way multipath-relax tie-break, distribute-list/filter-list in/out, default-originate route-map all set actions, EIGRP redistribution into BGP, expanded community regex, external BGP announcements), IS-IS engine (L2-to-L1 leaking via route-map/prefix-list/v4-ACL/v6-ACL + RFC 5302 UP/DOWN bit loop prevention, narrow 63-cap vs wide 200 metric-style, IPv4/IPv6 summary-address backed/unbacked + Discard suppression, BGP/OSPF/static/connected & same-VRF inter-process redistribution, VRF-scoped IPv6 multi-topology IS-IS, omitted interface tag fallback, and full isis_session_compatibility mismatch matrix), AWS cloud (Direct Connect SiteLink inter-site routing & isolation, multi-ENI EC2 embedded & top-level primary-ENI default route + source-based routing, TGW PATH_LENGTH vs disabled ECMP & VGW EXACT_PATH BGP ECMP, /16 subnet == /16 VPC CIDR), and L2/topology (Port-Channel member switchport inheritance, dot1q subinterfaces & omitted-parent Port-Channel1.1, standard/extended VLAN SVIs, Junos defined-VLAN restriction, IPsec tunnel up/oper-down, per-L2-domain VRRP, default host interface).",
+  "provenance": {
+    "source": "native",
+    "license": "Apache-2.0"
+  },
+  "require_identical_neutral_emit": false,
+  "devices": [
+    {
+      "name": "pan-det-med",
+      "platform": "PALO_ALTO",
+      "config": "set deviceconfig system hostname pan-det-med\nset network interface ethernet ethernet1/1 layer3 ip 10.11.1.1/30\nset network interface ethernet ethernet1/2 layer3 ip 10.11.2.1/30\nset network interface ethernet ethernet1/3 layer3 ip 10.11.3.1/30\nset network virtual-router default interface [ ethernet1/1 ethernet1/2 ethernet1/3 ]\nset network virtual-router default protocol bgp enable yes\nset network virtual-router default protocol bgp local-as 65000\nset network virtual-router default protocol bgp router-id 9.9.9.1\nset network virtual-router default protocol bgp routing-options med deterministic-med-comparison yes\nset network virtual-router default protocol bgp peer-group PG_DET peer pa peer-address ip 10.11.1.2\nset network virtual-router default protocol bgp peer-group PG_DET peer pa peer-as 65001\nset network virtual-router default protocol bgp peer-group PG_DET peer pb peer-address ip 10.11.2.2\nset network virtual-router default protocol bgp peer-group PG_DET peer pb peer-as 65002\nset network virtual-router default protocol bgp peer-group PG_DET peer pc peer-address ip 10.11.3.2\nset network virtual-router default protocol bgp peer-group PG_DET peer pc peer-as 65001\n"
+    },
+    {
+      "name": "pan-always-med",
+      "platform": "PALO_ALTO",
+      "config": "set deviceconfig system hostname pan-always-med\nset network interface ethernet ethernet1/1 layer3 ip 10.11.4.1/30\nset network interface ethernet ethernet1/2 layer3 ip 10.11.5.1/30\nset network interface ethernet ethernet1/3 layer3 ip 10.11.6.1/30\nset network interface ethernet ethernet1/4 layer3 ip 10.11.7.1/30\nset network virtual-router default interface [ ethernet1/1 ethernet1/2 ethernet1/3 ethernet1/4 ]\nset network virtual-router default protocol bgp enable yes\nset network virtual-router default protocol bgp local-as 65000\nset network virtual-router default protocol bgp router-id 9.9.9.2\nset network virtual-router default protocol bgp routing-options med always-compare-med yes\nset network virtual-router default protocol bgp peer-group PG_ALM peer pa peer-address ip 10.11.4.2\nset network virtual-router default protocol bgp peer-group PG_ALM peer pa peer-as 65001\nset network virtual-router default protocol bgp peer-group PG_ALM peer pb peer-address ip 10.11.5.2\nset network virtual-router default protocol bgp peer-group PG_ALM peer pb peer-as 65002\nset network virtual-router default protocol bgp peer-group PG_ALM peer pc peer-address ip 10.11.6.2\nset network virtual-router default protocol bgp peer-group PG_ALM peer pc peer-as 65001\nset network virtual-router default protocol bgp peer-group PG_ALM peer pd peer-address ip 10.11.7.2\nset network virtual-router default protocol bgp peer-group PG_ALM peer pd peer-as 65003\n"
+    },
+    {
+      "name": "bgp-pa",
+      "platform": "CISCO_IOS",
+      "config": "hostname bgp-pa\nroute-map SET_MED_100 permit 10\n  set metric 100\ninterface Loopback0\n  ip address 198.51.100.1 255.255.255.0\ninterface Loopback1\n  ip address 203.0.113.1 255.255.255.0\ninterface Loopback2\n  ip address 203.0.114.1 255.255.255.0\ninterface GigabitEthernet0/0\n  ip address 10.11.1.2 255.255.255.252\ninterface GigabitEthernet0/1\n  ip address 10.11.4.2 255.255.255.252\ninterface GigabitEthernet0/2\n  ip address 10.11.21.2 255.255.255.252\ninterface GigabitEthernet0/3\n  ip address 10.12.50.1 255.255.255.252\nrouter bgp 65001\n  bgp router-id 1.1.1.1\n  network 198.51.100.0 mask 255.255.255.0\n  network 203.0.113.0 mask 255.255.255.0\n  network 203.0.114.0 mask 255.255.255.0\n  neighbor 10.11.1.1 remote-as 65000\n  neighbor 10.11.1.1 route-map SET_MED_100 out\n  neighbor 10.11.4.1 remote-as 65000\n  neighbor 10.11.4.1 route-map SET_MED_100 out\n  neighbor 10.11.21.1 remote-as 65002\n  neighbor 10.12.50.2 remote-as 65050\n"
+    },
+    {
+      "name": "bgp-pb",
+      "platform": "CISCO_IOS",
+      "config": "hostname bgp-pb\nroute-map SET_MED_50 permit 10\n  set metric 50\ninterface Loopback0\n  ip address 198.51.100.2 255.255.255.0\ninterface Loopback1\n  ip address 203.0.113.2 255.255.255.0\ninterface GigabitEthernet0/0\n  ip address 10.11.2.2 255.255.255.252\ninterface GigabitEthernet0/1\n  ip address 10.11.5.2 255.255.255.252\nrouter bgp 65002\n  bgp router-id 2.2.2.2\n  network 198.51.100.0 mask 255.255.255.0\n  network 203.0.113.0 mask 255.255.255.0\n  neighbor 10.11.2.1 remote-as 65000\n  neighbor 10.11.2.1 route-map SET_MED_50 out\n  neighbor 10.11.5.1 remote-as 65000\n  neighbor 10.11.5.1 route-map SET_MED_50 out\n"
+    },
+    {
+      "name": "bgp-pc",
+      "platform": "CISCO_IOS",
+      "config": "hostname bgp-pc\nroute-map SET_MED_10 permit 10\n  set metric 10\ninterface Loopback0\n  ip address 198.51.100.3 255.255.255.0\ninterface GigabitEthernet0/0\n  ip address 10.11.3.2 255.255.255.252\ninterface GigabitEthernet0/1\n  ip address 10.11.6.2 255.255.255.252\nrouter bgp 65001\n  bgp router-id 3.3.3.3\n  network 198.51.100.0 mask 255.255.255.0\n  neighbor 10.11.3.1 remote-as 65000\n  neighbor 10.11.3.1 route-map SET_MED_10 out\n  neighbor 10.11.6.1 remote-as 65000\n  neighbor 10.11.6.1 route-map SET_MED_10 out\n"
+    },
+    {
+      "name": "bgp-pd",
+      "platform": "CISCO_IOS",
+      "config": "hostname bgp-pd\nroute-map SET_MED_10 permit 10\n  set metric 10\ninterface Loopback0\n  ip address 198.51.100.4 255.255.255.0\ninterface Loopback1\n  ip address 203.0.113.4 255.255.255.0\ninterface GigabitEthernet0/0\n  ip address 10.11.7.2 255.255.255.252\ninterface GigabitEthernet0/1\n  ip address 10.11.23.2 255.255.255.252\nrouter bgp 65003\n  bgp router-id 4.4.4.4\n  network 198.51.100.0 mask 255.255.255.0\n  network 203.0.113.0 mask 255.255.255.0\n  neighbor 10.11.7.1 remote-as 65000\n  neighbor 10.11.7.1 route-map SET_MED_10 out\n  neighbor 10.11.23.1 remote-as 65002\n"
+    },
+    {
+      "name": "bgp-pe",
+      "platform": "CISCO_IOS",
+      "config": "hostname bgp-pe\ninterface Loopback1\n  ip address 203.0.113.5 255.255.255.0\ninterface GigabitEthernet0/0\n  ip address 10.11.24.2 255.255.255.252\nrouter bgp 65004\n  bgp router-id 5.5.5.5\n  network 203.0.113.0 mask 255.255.255.0\n  neighbor 10.11.24.1 remote-as 65002\n"
+    },
+    {
+      "name": "bgp-edge1",
+      "platform": "CISCO_IOS",
+      "config": "hostname bgp-edge1\nip access-list standard ACL_OUT_FILTER\n  10 deny 203.0.115.0 0.0.0.255\n  20 permit any\nip as-path access-list 10 permit ^(65001)?$\nip community-list standard CL_DEL permit 65001:999\nroute-map RM_DEF_ORIG permit 10\n  set local-preference 150\n  set metric 20\n  set ip next-hop 10.11.12.1\n  set as-path prepend 65001\n  set community 65001:100 65001:999\n  set comm-list CL_DEL delete\n  set community 65001:200 additive\n  set origin igp\n  set tag 77\ninterface Loopback0\n  ip address 198.51.101.1 255.255.255.0\ninterface Loopback1\n  ip address 203.0.115.1 255.255.255.0\ninterface GigabitEthernet0/0\n  ip address 10.11.12.1 255.255.255.252\ninterface GigabitEthernet0/1\n  ip address 10.11.30.1 255.255.255.252\nrouter eigrp 100\n  network 10.11.30.0 0.0.0.3\nrouter bgp 65001\n  bgp router-id 10.11.12.1\n  redistribute eigrp 100\n  network 198.51.101.0 mask 255.255.255.0\n  network 203.0.115.0 mask 255.255.255.0\n  neighbor 10.11.12.2 remote-as 65099\n  neighbor 10.11.12.2 local-as 65088\n  neighbor 10.11.12.2 default-originate route-map RM_DEF_ORIG\n  neighbor 10.11.12.2 distribute-list ACL_OUT_FILTER out\n  neighbor 10.11.12.2 filter-list 10 out\n"
+    },
+    {
+      "name": "bgp-eigrp-peer",
+      "platform": "CISCO_IOS",
+      "config": "hostname bgp-eigrp-peer\ninterface Loopback0\n  ip address 198.51.106.1 255.255.255.0\ninterface GigabitEthernet0/0\n  ip address 10.11.30.2 255.255.255.252\nrouter eigrp 100\n  network 10.11.30.0 0.0.0.3\n  network 198.51.106.0 0.0.0.255\n"
+    },
+    {
+      "name": "bgp-mid",
+      "platform": "CISCO_IOS",
+      "config": "hostname bgp-mid\nip access-list standard ACL_IN_FILTER\n  10 deny 198.51.109.0 0.0.0.255\n  20 permit any\nip as-path access-list 20 permit .*\nip prefix-list PL_EXT_ALLOW seq 10 permit 198.51.105.0/24\nip community-list expanded CL_UNDER permit _65001:100_\nroute-map RM_EXT_IN permit 10\n  match ip address prefix-list PL_EXT_ALLOW\nroute-map RM_COMM_CHECK permit 10\n  match community CL_UNDER\n  set local-preference 220\nroute-map RM_COMM_CHECK permit 20\ninterface GigabitEthernet0/0\n  ip address 10.11.12.2 255.255.255.252\ninterface GigabitEthernet0/1\n  ip address 10.11.13.1 255.255.255.252\ninterface GigabitEthernet0/2\n  ip address 10.11.21.1 255.255.255.252\ninterface GigabitEthernet0/4\n  ip address 10.11.23.1 255.255.255.252\ninterface GigabitEthernet0/5\n  ip address 10.11.24.1 255.255.255.252\ninterface GigabitEthernet0/6\n  ip address 10.11.40.1 255.255.255.252\nrouter bgp 65002\n  bgp router-id 10.11.12.2\n  bgp bestpath as-path multipath-relax\n  maximum-paths 3\n  neighbor 10.11.12.1 remote-as 65088\n  neighbor 10.11.12.1 local-as 65099\n  neighbor 10.11.12.1 distribute-list ACL_IN_FILTER in\n  neighbor 10.11.12.1 filter-list 20 in\n  neighbor 10.11.13.2 remote-as 65005\n  neighbor 10.11.13.2 route-map RM_COMM_CHECK out\n  neighbor 10.11.21.2 remote-as 65001\n  neighbor 10.11.23.2 remote-as 65003\n  neighbor 10.11.24.2 remote-as 65004\n  neighbor 10.11.40.2 remote-as 65090\n  neighbor 10.11.40.2 route-map RM_EXT_IN in\n"
+    },
+    {
+      "name": "bgp-tail",
+      "platform": "CISCO_IOS",
+      "config": "hostname bgp-tail\ninterface GigabitEthernet0/0\n  ip address 10.11.13.2 255.255.255.252\nrouter bgp 65005\n  bgp router-id 10.11.13.2\n  neighbor 10.11.13.1 remote-as 65002\n"
+    },
+    {
+      "name": "isis-l2-src",
+      "platform": "CISCO_IOS",
+      "config": "hostname isis-l2-src\ninterface Loopback1\n  ip address 10.200.1.1 255.255.255.0\n  ip router isis CORE\n  isis passive\ninterface Loopback2\n  ip address 10.200.2.1 255.255.255.0\n  ip router isis CORE\n  isis passive\ninterface Loopback3\n  ip address 10.200.3.1 255.255.255.0\n  ip router isis CORE\n  isis passive\ninterface Loopback4\n  ip address 10.200.4.1 255.255.255.0\n  ip router isis CORE\n  isis passive\ninterface Loopback5\n  ipv6 address 2001:db8:200:1::1/64\n  ipv6 router isis CORE\n  isis passive\ninterface GigabitEthernet0/0\n  ip address 10.12.1.1 255.255.255.252\n  ipv6 address 2001:db8:12:1::1/64\n  ip router isis CORE\n  ipv6 router isis CORE\n  isis network point-to-point\n  isis metric 15\nrouter isis CORE\n  net 49.0002.0000.0000.0003.00\n  is-type level-2-only\n  address-family ipv6\n    multi-topology\n  exit-address-family\n"
+    },
+    {
+      "name": "isis-b1",
+      "platform": "CISCO_IOS",
+      "config": "hostname isis-b1\nip prefix-list ALLOW_LEAK_RM seq 10 permit 10.200.1.0/24\nip prefix-list ALLOW_LEAK_PL seq 10 permit 10.200.2.0/24\nip access-list standard ALLOW_LEAK_ACL\n  10 permit 10.200.3.0 0.0.0.255\nipv6 access-list ALLOW_LEAK_V6\n  permit ipv6 2001:db8:200:1::/64 any\nroute-map LEAK_L2_TO_L1 permit 10\n  match ip address prefix-list ALLOW_LEAK_RM\nroute-map KEEP_LEAK_PL permit 10\n  match ip address prefix-list ALLOW_LEAK_PL\ninterface Loopback99\n  ip address 10.12.99.1 255.255.255.255\n  ip access-group ALLOW_LEAK_ACL in\n  ipv6 traffic-filter ALLOW_LEAK_V6 in\ninterface GigabitEthernet0/0\n  ip address 10.12.1.2 255.255.255.252\n  ipv6 address 2001:db8:12:1::2/64\n  ip router isis CORE\n  ipv6 router isis CORE\n  isis network point-to-point\n  isis metric 15\ninterface GigabitEthernet0/1\n  ip address 10.12.2.1 255.255.255.252\n  ipv6 address 2001:db8:12:2::1/64\n  ip router isis CORE\n  ipv6 router isis CORE\n  isis network point-to-point\n  isis metric 10\nrouter bgp 65999\n  bgp router-id 10.12.99.1\n  neighbor 10.12.99.2 remote-as 65998\n  neighbor 10.12.99.2 route-map LEAK_L2_TO_L1 in\n  neighbor 10.12.99.2 route-map KEEP_LEAK_PL out\nrouter isis CORE\n  net 49.0001.0000.0000.0011.00\n  is-type level-1-2\n  redistribute isis ip level-2 into level-1 route-map LEAK_L2_TO_L1\n  redistribute isis ip level-2 into level-1 distribute-list prefix-list ALLOW_LEAK_PL\n  redistribute isis ip level-2 into level-1 distribute-list ALLOW_LEAK_ACL\n  address-family ipv6\n    multi-topology\n    redistribute isis ipv6 level-2 into level-1 distribute-list ALLOW_LEAK_V6\n  exit-address-family\n"
+    },
+    {
+      "name": "isis-l1",
+      "platform": "CISCO_IOS",
+      "config": "hostname isis-l1\ninterface Loopback0\n  ip address 192.0.2.10 255.255.255.255\n  ip router isis\n  isis passive\ninterface Loopback1\n  ip address 10.10.1.1 255.255.255.0\n  ip router isis CORE\n  isis passive\n  isis metric 5\ninterface Loopback2\n  ip address 10.10.2.1 255.255.255.0\n  ip router isis CORE\n  isis passive\n  isis metric 20\ninterface Loopback3\n  ipv6 address 2001:db8:10:1::1/64\n  ipv6 router isis CORE\n  isis passive\ninterface GigabitEthernet0/0\n  ip address 10.12.2.2 255.255.255.252\n  ipv6 address 2001:db8:12:2::2/64\n  ip router isis CORE\n  ipv6 router isis CORE\n  isis network point-to-point\n  isis metric 10\ninterface GigabitEthernet0/1\n  ip address 10.12.3.1 255.255.255.252\n  ipv6 address 2001:db8:12:3::1/64\n  ip router isis CORE\n  ipv6 router isis CORE\n  isis network point-to-point\n  isis metric 10\nrouter isis CORE\n  net 49.0001.0000.0000.0001.00\n  is-type level-1\n  address-family ipv6\n    multi-topology\n  exit-address-family\n"
+    },
+    {
+      "name": "isis-b2",
+      "platform": "CISCO_IOS",
+      "config": "hostname isis-b2\ninterface GigabitEthernet0/0\n  ip address 10.12.3.2 255.255.255.252\n  ipv6 address 2001:db8:12:3::2/64\n  ip router isis CORE\n  ipv6 router isis CORE\n  isis network point-to-point\n  isis metric 10\ninterface GigabitEthernet0/1\n  ip address 10.12.4.1 255.255.255.252\n  ipv6 address 2001:db8:12:4::1/64\n  ip router isis CORE\n  ipv6 router isis CORE\n  isis network point-to-point\n  isis metric 10\nrouter isis CORE\n  net 49.0001.0000.0000.0012.00\n  is-type level-1-2\n  summary-address 10.10.0.0 255.255.0.0 level-2\n  summary-address 10.20.0.0 255.255.0.0 level-2\n  address-family ipv6\n    multi-topology\n    summary-address 2001:db8:10::/48 level-2\n  exit-address-family\n"
+    },
+    {
+      "name": "isis-l2-sink",
+      "platform": "CISCO_IOS",
+      "config": "hostname isis-l2-sink\ninterface GigabitEthernet0/0\n  ip address 10.12.4.2 255.255.255.252\n  ipv6 address 2001:db8:12:4::2/64\n  ip router isis CORE\n  ipv6 router isis CORE\n  isis network point-to-point\n  isis metric 10\nrouter isis CORE\n  net 49.0003.0000.0000.0004.00\n  is-type level-2-only\n  address-family ipv6\n    multi-topology\n  exit-address-family\n"
+    },
+    {
+      "name": "isis-narrow-a",
+      "platform": "CISCO_IOS",
+      "config": "hostname isis-narrow-a\ninterface GigabitEthernet0/0\n  ip address 10.12.10.1 255.255.255.252\n  ip router isis NARROW\n  isis network point-to-point\n  isis metric 200\nrouter isis NARROW\n  net 49.0010.0000.0000.0001.00\n  is-type level-2-only\n  metric-style narrow\n"
+    },
+    {
+      "name": "isis-narrow-b",
+      "platform": "CISCO_IOS",
+      "config": "hostname isis-narrow-b\ninterface Loopback0\n  ip address 192.0.2.20 255.255.255.255\n  ip router isis NARROW\n  isis passive\ninterface GigabitEthernet0/0\n  ip address 10.12.10.2 255.255.255.252\n  ip router isis NARROW\n  isis network point-to-point\n  isis metric 200\nrouter isis NARROW\n  net 49.0010.0000.0000.0002.00\n  is-type level-2-only\n  metric-style narrow\n"
+    },
+    {
+      "name": "ospf-ext",
+      "platform": "CISCO_IOS",
+      "config": "hostname ospf-ext\ninterface Loopback0\n  ip address 198.51.102.1 255.255.255.0\n  ip ospf network point-to-point\ninterface GigabitEthernet0/0\n  ip address 10.12.51.1 255.255.255.252\nrouter ospf 1\n  router-id 10.12.51.1\n  network 10.12.51.0 0.0.0.3 area 0\n  network 198.51.102.0 0.0.0.255 area 0\n"
+    },
+    {
+      "name": "isis-proc-a-src",
+      "platform": "CISCO_IOS",
+      "config": "hostname isis-proc-a-src\ninterface Loopback0\n  ip address 192.0.2.30 255.255.255.255\n  ip router isis PROC_A\n  isis passive\ninterface GigabitEthernet0/0\n  ip address 10.12.52.1 255.255.255.252\n  ip router isis PROC_A\n  isis network point-to-point\n  isis metric 10\nrouter isis PROC_A\n  net 49.0051.0000.0000.0001.00\n  is-type level-2-only\n"
+    },
+    {
+      "name": "isis-redist",
+      "platform": "CISCO_IOS",
+      "config": "hostname isis-redist\ninterface GigabitEthernet0/0\n  ip address 10.12.50.2 255.255.255.252\ninterface GigabitEthernet0/1\n  ip address 10.12.51.2 255.255.255.252\ninterface GigabitEthernet0/2\n  ip address 10.12.52.2 255.255.255.252\n  ip router isis PROC_A\n  isis network point-to-point\n  isis metric 10\ninterface GigabitEthernet0/3\n  ip address 10.12.53.1 255.255.255.252\n  ip router isis PROC_B\n  isis network point-to-point\n  isis metric 10\nip route 10.88.0.0 255.255.255.0 Null0\nrouter bgp 65050\n  bgp router-id 10.12.50.2\n  neighbor 10.12.50.1 remote-as 65001\nrouter ospf 1\n  router-id 10.12.51.2\n  network 10.12.51.0 0.0.0.3 area 0\nrouter isis PROC_A\n  net 49.0051.0000.0000.0002.00\n  is-type level-2-only\nrouter isis PROC_B\n  net 49.0052.0000.0000.0002.00\n  is-type level-2-only\n  redistribute bgp 65050 level-2 metric 40\n  redistribute ospf 1 level-2 metric 25\n  redistribute static level-2 metric 15\n  redistribute isis PROC_A level-2 metric 50\n"
+    },
+    {
+      "name": "isis-proc-b-dst",
+      "platform": "CISCO_IOS",
+      "config": "hostname isis-proc-b-dst\ninterface GigabitEthernet0/0\n  ip address 10.12.53.2 255.255.255.252\n  ip router isis PROC_B\n  isis network point-to-point\n  isis metric 10\nrouter isis PROC_B\n  net 49.0052.0000.0000.0003.00\n  is-type level-2-only\n"
+    },
+    {
+      "name": "isis-vrf-a",
+      "platform": "CISCO_IOS",
+      "config": "hostname isis-vrf-a\nvrf definition BLUE\n  rd 65001:10\nvrf definition GREEN\n  rd 65001:20\ninterface Loopback10\n  vrf forwarding BLUE\n  ipv6 address 2001:db8:10::1/128\n  ipv6 router isis BLUE_P\n  isis passive\ninterface GigabitEthernet0/0\n  vrf forwarding BLUE\n  ipv6 address 2001:db8:1::1/64\n  ipv6 router isis BLUE_P\n  isis network point-to-point\n  isis metric 10\ninterface GigabitEthernet0/1\n  vrf forwarding GREEN\n  ipv6 address 2001:db8:2::1/64\n  ipv6 router isis GREEN_P\n  isis network point-to-point\n  isis metric 10\nipv6 route vrf BLUE 2001:db8:99::/48 Null0\nrouter isis BLUE_P vrf BLUE\n  net 49.0061.0000.0000.0001.00\n  is-type level-2-only\n  address-family ipv6\n    multi-topology\n    redistribute static level-2 metric 30\n  exit-address-family\nrouter isis GREEN_P vrf GREEN\n  net 49.0062.0000.0000.0001.00\n  is-type level-2-only\n  address-family ipv6\n  exit-address-family\n"
+    },
+    {
+      "name": "isis-vrf-b",
+      "platform": "CISCO_IOS",
+      "config": "hostname isis-vrf-b\nvrf definition BLUE\n  rd 65001:10\nvrf definition GREEN\n  rd 65001:20\ninterface GigabitEthernet0/0\n  vrf forwarding BLUE\n  ipv6 address 2001:db8:1::2/64\n  ipv6 router isis BLUE_P\n  isis network point-to-point\n  isis metric 10\ninterface GigabitEthernet0/1\n  vrf forwarding GREEN\n  ipv6 address 2001:db8:2::2/64\n  ipv6 router isis GREEN_P\n  isis network point-to-point\n  isis metric 10\nrouter isis BLUE_P vrf BLUE\n  net 49.0061.0000.0000.0002.00\n  is-type level-2-only\n  address-family ipv6\n    multi-topology\n  exit-address-family\nrouter isis GREEN_P vrf GREEN\n  net 49.0062.0000.0000.0002.00\n  is-type level-2-only\n  address-family ipv6\n  exit-address-family\n"
+    },
+    {
+      "name": "isis-compat-a",
+      "platform": "CISCO_IOS",
+      "config": "hostname isis-compat-a\nvrf definition VRF_A\n  rd 65001:91\ninterface GigabitEthernet0/0\n  ip address 10.12.90.1 255.255.255.252\n  ip router isis P_PASS\n  isis passive\ninterface GigabitEthernet0/1\n  ip address 10.12.91.1 255.255.255.252\n  ip router isis P_NETTYPE\n  isis network point-to-point\ninterface GigabitEthernet0/2\n  ip address 10.12.92.1 255.255.255.252\n  ip router isis P_AUTH\n  isis password key-alpha\ninterface GigabitEthernet0/3\n  ip address 10.12.93.1 255.255.255.252\n  ip router isis P_LVL\ninterface GigabitEthernet0/4\n  ip address 10.12.94.1 255.255.255.252\n  ip router isis P_AREA\ninterface GigabitEthernet0/5\n  vrf forwarding VRF_A\n  ip address 10.12.95.1 255.255.255.252\n  ip router isis P_VRF\ninterface GigabitEthernet0/6\n  ip address 10.12.96.1 255.255.255.252\n  ip router isis P_NONET\ninterface GigabitEthernet0/7\n  ip address 10.12.97.1 255.255.255.252\n  ip router isis P_DUPSYS\nrouter isis P_PASS\n  net 49.0090.0000.0000.0001.00\nrouter isis P_NETTYPE\n  net 49.0091.0000.0000.0001.00\nrouter isis P_AUTH\n  net 49.0092.0000.0000.0001.00\nrouter isis P_LVL\n  net 49.0093.0000.0000.0001.00\n  is-type level-1\nrouter isis P_AREA\n  net 49.0094.0000.0000.0001.00\n  is-type level-1\nrouter isis P_VRF vrf VRF_A\n  net 49.0095.0000.0000.0001.00\nrouter isis P_NONET\n  is-type level-2-only\nrouter isis P_DUPSYS\n  net 49.0097.0000.0000.9999.00\n"
+    },
+    {
+      "name": "isis-compat-b",
+      "platform": "CISCO_IOS",
+      "config": "hostname isis-compat-b\nvrf definition VRF_B\n  rd 65001:92\ninterface GigabitEthernet0/0\n  ip address 10.12.90.2 255.255.255.252\n  ip router isis P_PASS\ninterface GigabitEthernet0/1\n  ip address 10.12.91.2 255.255.255.252\n  ip router isis P_NETTYPE\ninterface GigabitEthernet0/2\n  ip address 10.12.92.2 255.255.255.252\n  ip router isis P_AUTH\n  isis password key-beta\ninterface GigabitEthernet0/3\n  ip address 10.12.93.2 255.255.255.252\n  ip router isis P_LVL\ninterface GigabitEthernet0/4\n  ip address 10.12.94.2 255.255.255.252\n  ip router isis P_AREA\ninterface GigabitEthernet0/5\n  vrf forwarding VRF_B\n  ip address 10.12.95.2 255.255.255.252\n  ip router isis P_VRF\ninterface GigabitEthernet0/6\n  ip address 10.12.96.2 255.255.255.252\n  ip router isis P_NONET\ninterface GigabitEthernet0/7\n  ip address 10.12.97.2 255.255.255.252\n  ip router isis P_DUPSYS\nrouter isis P_PASS\n  net 49.0090.0000.0000.0002.00\nrouter isis P_NETTYPE\n  net 49.0091.0000.0000.0002.00\nrouter isis P_AUTH\n  net 49.0092.0000.0000.0002.00\nrouter isis P_LVL\n  net 49.0093.0000.0000.0002.00\n  is-type level-2-only\nrouter isis P_AREA\n  net 49.0099.0000.0000.0002.00\n  is-type level-1\nrouter isis P_VRF vrf VRF_B\n  net 49.0095.0000.0000.0002.00\nrouter isis P_NONET\n  net 49.0096.0000.0000.0002.00\nrouter isis P_DUPSYS\n  net 49.0097.0000.0000.9999.00\n"
+    },
+    {
+      "name": "aws-onprem-a",
+      "platform": "CISCO_IOS",
+      "config": "hostname aws-onprem-a\ninterface Loopback0\n  ip address 192.168.200.1 255.255.255.0\ninterface GigabitEthernet0/0\n  ip address 169.254.11.2 255.255.255.252\ninterface GigabitEthernet0/1\n  ip address 169.254.13.2 255.255.255.252\nrouter bgp 65111\n  bgp router-id 192.168.200.1\n  network 192.168.200.0 mask 255.255.255.0\n  neighbor 169.254.11.1 remote-as 64512\n  neighbor 169.254.13.1 remote-as 64512\n"
+    },
+    {
+      "name": "aws-onprem-b",
+      "platform": "CISCO_IOS",
+      "config": "hostname aws-onprem-b\ninterface Loopback0\n  ip address 192.168.200.2 255.255.255.0\ninterface GigabitEthernet0/0\n  ip address 169.254.12.2 255.255.255.252\ninterface GigabitEthernet0/1\n  ip address 169.254.14.2 255.255.255.252\nrouter bgp 65112\n  bgp router-id 192.168.200.2\n  network 192.168.200.0 mask 255.255.255.0\n  neighbor 169.254.12.1 remote-as 64512\n  neighbor 169.254.14.1 remote-as 64512\n"
+    },
+    {
+      "name": "aws-onprem-c1",
+      "platform": "CISCO_IOS",
+      "config": "hostname aws-onprem-c1\ninterface Loopback0\n  ip address 192.168.201.1 255.255.255.0\ninterface GigabitEthernet0/0\n  ip address 169.254.15.2 255.255.255.252\nrouter bgp 65113\n  bgp router-id 192.168.201.1\n  network 192.168.201.0 mask 255.255.255.0\n  neighbor 169.254.15.1 remote-as 65530\n"
+    },
+    {
+      "name": "aws-onprem-c2",
+      "platform": "CISCO_IOS",
+      "config": "hostname aws-onprem-c2\ninterface Loopback0\n  ip address 192.168.201.2 255.255.255.0\ninterface GigabitEthernet0/0\n  ip address 169.254.16.2 255.255.255.252\nrouter bgp 65113\n  bgp router-id 192.168.201.2\n  network 192.168.201.0 mask 255.255.255.0\n  neighbor 169.254.16.1 remote-as 65530\n"
+    },
+    {
+      "name": "dx-site-a",
+      "platform": "CISCO_IOS",
+      "config": "hostname dx-site-a\ninterface Loopback0\n  ip address 172.16.1.1 255.255.255.0\ninterface GigabitEthernet0/0\n  ip address 169.254.101.2 255.255.255.252\nrouter bgp 65201\n  bgp router-id 172.16.1.1\n  network 172.16.1.0 mask 255.255.255.0\n  neighbor 169.254.101.1 remote-as 64512\n"
+    },
+    {
+      "name": "dx-site-b",
+      "platform": "CISCO_IOS",
+      "config": "hostname dx-site-b\ninterface Loopback0\n  ip address 172.16.2.1 255.255.255.0\ninterface GigabitEthernet0/0\n  ip address 169.254.102.2 255.255.255.252\nrouter bgp 65202\n  bgp router-id 172.16.2.1\n  network 172.16.2.0 mask 255.255.255.0\n  neighbor 169.254.102.1 remote-as 64512\n"
+    },
+    {
+      "name": "dx-site-c",
+      "platform": "CISCO_IOS",
+      "config": "hostname dx-site-c\ninterface Loopback0\n  ip address 172.16.3.1 255.255.255.0\ninterface GigabitEthernet0/0\n  ip address 169.254.103.2 255.255.255.252\nrouter bgp 65203\n  bgp router-id 172.16.3.1\n  network 172.16.3.0 mask 255.255.255.0\n  neighbor 169.254.103.1 remote-as 64512\n"
+    },
+    {
+      "name": "l2-sw1",
+      "platform": "ARISTA_EOS",
+      "config": "hostname l2-sw1\nvlan 10\n  name STD_10\nvlan 1005\n  name STD_1005\nvlan 1006\n  name EXT_1006\nvlan 2500\n  name EXT_2500\n  state suspend\nvlan 4094\n  name EXT_4094\ninterface Port-Channel1\n  switchport mode trunk\n  switchport trunk allowed vlan 10,1005,1006,2500\ninterface Port-Channel2\n  switchport mode access\n  switchport access vlan 10\ninterface Ethernet1\n  channel-group 1 mode active\ninterface Ethernet2\n  channel-group 2 mode active\ninterface Ethernet3\n  switchport mode trunk\n  switchport trunk allowed vlan 10,20\ninterface Vlan10\n  ip address 10.14.10.1/24\ninterface Vlan1005\n  ip address 10.14.105.1/24\ninterface Vlan1006\n  ip address 10.14.106.1/24\ninterface Vlan2500\n  ip address 10.14.250.1/24\ninterface Vlan4094\n  ip address 10.14.254.1/24\n"
+    },
+    {
+      "name": "l2-rtr1",
+      "platform": "CISCO_IOS",
+      "config": "hostname l2-rtr1\ninterface GigabitEthernet0/1\n  no ip address\ninterface GigabitEthernet0/1.10\n  encapsulation dot1Q 10\n  ip address 10.14.10.2 255.255.255.0\ninterface GigabitEthernet0/1.1006\n  encapsulation dot1Q 1006\n  ip address 10.14.106.2 255.255.255.0\ninterface Port-Channel1.1\n  encapsulation dot1Q 1005\n  ip address 10.14.105.2 255.255.255.0\n"
+    },
+    {
+      "name": "junos-sw1",
+      "platform": "JUNIPER_JUNOS",
+      "config": "set system host-name junos-sw1\nset vlans V10 vlan-id 10\nset interfaces ge-0/0/0 unit 0 family ethernet-switching interface-mode trunk\nset interfaces ge-0/0/0 unit 0 family ethernet-switching vlan members [ 10 20 ]\nset interfaces irb unit 10 family inet address 10.14.10.3/24\nset interfaces irb unit 20 family inet address 10.14.20.3/24\n"
+    },
+    {
+      "name": "ipsec-r1",
+      "platform": "CISCO_IOS",
+      "config": "hostname ipsec-r1\ninterface Loopback0\n  ip address 10.14.200.11 255.255.255.255\ninterface GigabitEthernet0/0\n  ip address 10.14.200.1 255.255.255.252\ninterface Tunnel0\n  ip address 10.14.201.1 255.255.255.252\n  tunnel source 10.14.200.11\n  tunnel destination 10.14.200.12\n  tunnel protection ipsec profile PROF-OK\n  tunnel ipsec pre-shared-key SharedKeyOK\ninterface Tunnel1\n  ip address 10.14.202.1 255.255.255.252\n  tunnel source 10.14.200.11\n  tunnel destination 10.14.200.99\n  tunnel protection ipsec profile PROF-BAD\n  tunnel ipsec pre-shared-key WrongKey\nip route 10.14.200.12 255.255.255.255 10.14.200.2\n"
+    },
+    {
+      "name": "ipsec-r2",
+      "platform": "CISCO_IOS",
+      "config": "hostname ipsec-r2\ninterface Loopback0\n  ip address 10.14.200.12 255.255.255.255\ninterface GigabitEthernet0/0\n  ip address 10.14.200.2 255.255.255.252\ninterface Tunnel0\n  ip address 10.14.201.2 255.255.255.252\n  tunnel source 10.14.200.12\n  tunnel destination 10.14.200.11\n  tunnel protection ipsec profile PROF-OK\n  tunnel ipsec pre-shared-key SharedKeyOK\nip route 10.14.200.11 255.255.255.255 10.14.200.1\n"
+    },
+    {
+      "name": "fhrp-r1",
+      "platform": "ARISTA_EOS",
+      "config": "hostname fhrp-r1\ninterface Ethernet1\n  no switchport\n  ip address 10.14.210.1/24\n  vrrp 1 ipv4 10.14.210.254\n  vrrp 1 priority-level 120\ninterface Ethernet2\n  no switchport\n  ip address 10.14.211.1/24\n  vrrp 1 ipv4 10.14.211.254\n  vrrp 1 priority-level 110\n"
+    },
+    {
+      "name": "fhrp-r2",
+      "platform": "ARISTA_EOS",
+      "config": "hostname fhrp-r2\ninterface Ethernet1\n  no switchport\n  ip address 10.14.210.2/24\n  vrrp 1 ipv4 10.14.210.254\n  vrrp 1 priority-level 100\ninterface Ethernet2\n  no switchport\n  ip address 10.14.211.2/24\n  vrrp 1 ipv4 10.14.211.254\n  vrrp 1 priority-level 150\n"
+    }
+  ],
+  "layer1_edges": [
+    { "node1": "pan-det-med", "iface1": "ethernet1/1", "node2": "bgp-pa", "iface2": "GigabitEthernet0/0" },
+    { "node1": "pan-det-med", "iface1": "ethernet1/2", "node2": "bgp-pb", "iface2": "GigabitEthernet0/0" },
+    { "node1": "pan-det-med", "iface1": "ethernet1/3", "node2": "bgp-pc", "iface2": "GigabitEthernet0/0" },
+    { "node1": "pan-always-med", "iface1": "ethernet1/1", "node2": "bgp-pa", "iface2": "GigabitEthernet0/1" },
+    { "node1": "pan-always-med", "iface1": "ethernet1/2", "node2": "bgp-pb", "iface2": "GigabitEthernet0/1" },
+    { "node1": "pan-always-med", "iface1": "ethernet1/3", "node2": "bgp-pc", "iface2": "GigabitEthernet0/1" },
+    { "node1": "pan-always-med", "iface1": "ethernet1/4", "node2": "bgp-pd", "iface2": "GigabitEthernet0/0" },
+    { "node1": "bgp-edge1", "iface1": "GigabitEthernet0/0", "node2": "bgp-mid", "iface2": "GigabitEthernet0/0" },
+    { "node1": "bgp-edge1", "iface1": "GigabitEthernet0/1", "node2": "bgp-eigrp-peer", "iface2": "GigabitEthernet0/0" },
+    { "node1": "bgp-mid", "iface1": "GigabitEthernet0/1", "node2": "bgp-tail", "iface2": "GigabitEthernet0/0" },
+    { "node1": "bgp-mid", "iface1": "GigabitEthernet0/2", "node2": "bgp-pa", "iface2": "GigabitEthernet0/2" },
+    { "node1": "bgp-mid", "iface1": "GigabitEthernet0/4", "node2": "bgp-pd", "iface2": "GigabitEthernet0/1" },
+    { "node1": "bgp-mid", "iface1": "GigabitEthernet0/5", "node2": "bgp-pe", "iface2": "GigabitEthernet0/0" },
+    { "node1": "isis-l2-src", "iface1": "GigabitEthernet0/0", "node2": "isis-b1", "iface2": "GigabitEthernet0/0" },
+    { "node1": "isis-b1", "iface1": "GigabitEthernet0/1", "node2": "isis-l1", "iface2": "GigabitEthernet0/0" },
+    { "node1": "isis-l1", "iface1": "GigabitEthernet0/1", "node2": "isis-b2", "iface2": "GigabitEthernet0/0" },
+    { "node1": "isis-b2", "iface1": "GigabitEthernet0/1", "node2": "isis-l2-sink", "iface2": "GigabitEthernet0/0" },
+    { "node1": "isis-narrow-a", "iface1": "GigabitEthernet0/0", "node2": "isis-narrow-b", "iface2": "GigabitEthernet0/0" },
+    { "node1": "bgp-pa", "iface1": "GigabitEthernet0/3", "node2": "isis-redist", "iface2": "GigabitEthernet0/0" },
+    { "node1": "ospf-ext", "iface1": "GigabitEthernet0/0", "node2": "isis-redist", "iface2": "GigabitEthernet0/1" },
+    { "node1": "isis-proc-a-src", "iface1": "GigabitEthernet0/0", "node2": "isis-redist", "iface2": "GigabitEthernet0/2" },
+    { "node1": "isis-redist", "iface1": "GigabitEthernet0/3", "node2": "isis-proc-b-dst", "iface2": "GigabitEthernet0/0" },
+    { "node1": "isis-vrf-a", "iface1": "GigabitEthernet0/0", "node2": "isis-vrf-b", "iface2": "GigabitEthernet0/0" },
+    { "node1": "isis-vrf-a", "iface1": "GigabitEthernet0/1", "node2": "isis-vrf-b", "iface2": "GigabitEthernet0/1" },
+    { "node1": "isis-compat-a", "iface1": "GigabitEthernet0/0", "node2": "isis-compat-b", "iface2": "GigabitEthernet0/0" },
+    { "node1": "isis-compat-a", "iface1": "GigabitEthernet0/1", "node2": "isis-compat-b", "iface2": "GigabitEthernet0/1" },
+    { "node1": "isis-compat-a", "iface1": "GigabitEthernet0/2", "node2": "isis-compat-b", "iface2": "GigabitEthernet0/2" },
+    { "node1": "isis-compat-a", "iface1": "GigabitEthernet0/3", "node2": "isis-compat-b", "iface2": "GigabitEthernet0/3" },
+    { "node1": "isis-compat-a", "iface1": "GigabitEthernet0/4", "node2": "isis-compat-b", "iface2": "GigabitEthernet0/4" },
+    { "node1": "isis-compat-a", "iface1": "GigabitEthernet0/5", "node2": "isis-compat-b", "iface2": "GigabitEthernet0/5" },
+    { "node1": "isis-compat-a", "iface1": "GigabitEthernet0/6", "node2": "isis-compat-b", "iface2": "GigabitEthernet0/6" },
+    { "node1": "isis-compat-a", "iface1": "GigabitEthernet0/7", "node2": "isis-compat-b", "iface2": "GigabitEthernet0/7" },
+    { "node1": "l2-sw1", "iface1": "Ethernet1", "node2": "l2-rtr1", "iface2": "GigabitEthernet0/1" },
+    { "node1": "l2-sw1", "iface1": "Ethernet2", "node2": "l2-host", "iface2": "eth0" },
+    { "node1": "l2-sw1", "iface1": "Ethernet3", "node2": "junos-sw1", "iface2": "ge-0/0/0.0" },
+    { "node1": "ipsec-r1", "iface1": "GigabitEthernet0/0", "node2": "ipsec-r2", "iface2": "GigabitEthernet0/0" },
+    { "node1": "fhrp-r1", "iface1": "Ethernet1", "node2": "fhrp-r2", "iface2": "Ethernet1" },
+    { "node1": "fhrp-r1", "iface1": "Ethernet2", "node2": "fhrp-r2", "iface2": "Ethernet2" }
+  ],
+  "hosts": [
+    {
+      "name": "l2-host",
+      "ipv4_addresses": ["10.14.10.50/24"],
+      "gateway_ipv4": "10.14.10.1"
+    }
+  ],
+  "external_bgp_announcements": [
+    {
+      "dst_node": "bgp-mid",
+      "dst_vrf": "default",
+      "network": "198.51.105.0/24",
+      "next_hop_ip": "10.11.40.2",
+      "as_path": [65090],
+      "communities": ["65001:100"]
+    },
+    {
+      "dst_node": "bgp-mid",
+      "dst_vrf": "default",
+      "network": "198.51.108.0/24",
+      "next_hop_ip": "10.11.40.2",
+      "as_path": [65090]
+    },
+    {
+      "dst_node": "bgp-mid",
+      "dst_vrf": "default",
+      "network": "198.51.105.0/24",
+      "next_hop_ip": "10.11.40.1",
+      "as_path": [65090]
+    }
+  ],
+  "cloud": {
+    "aws_json": {
+      "Vpcs": [
+        { "VpcId": "vpc-full", "CidrBlock": "10.50.0.0/16" },
+        { "VpcId": "vpc-multi", "CidrBlock": "10.51.0.0/16" },
+        { "VpcId": "vpc-vgw", "CidrBlock": "10.52.0.0/16" }
+      ],
+      "Subnets": [
+        { "SubnetId": "subnet-full", "VpcId": "vpc-full", "CidrBlock": "10.50.0.0/16" },
+        { "SubnetId": "subnet-m-a", "VpcId": "vpc-multi", "CidrBlock": "10.51.1.0/24" },
+        { "SubnetId": "subnet-m-b", "VpcId": "vpc-multi", "CidrBlock": "10.51.2.0/24" },
+        { "SubnetId": "subnet-m-c", "VpcId": "vpc-multi", "CidrBlock": "10.51.3.0/24" },
+        { "SubnetId": "subnet-m-d", "VpcId": "vpc-multi", "CidrBlock": "10.51.4.0/24" },
+        { "SubnetId": "subnet-vgw", "VpcId": "vpc-vgw", "CidrBlock": "10.52.1.0/24" }
+      ],
+      "InternetGateways": [
+        { "InternetGatewayId": "igw-full", "VpcIds": ["vpc-full"] }
+      ],
+      "TransitGateways": [
+        {
+          "TransitGatewayId": "tgw-ecmp",
+          "AmazonSideAsn": 64512,
+          "VpnEcmpSupport": "enable",
+          "AttachedVpcIds": ["vpc-full", "vpc-multi"],
+          "BgpPeers": [
+            {
+              "LocalIp": "169.254.11.1",
+              "PeerIp": "169.254.11.2",
+              "PeerAsn": 65111,
+              "PrefixLen": 30,
+              "RemoteDevice": "aws-onprem-a",
+              "RemoteInterface": "GigabitEthernet0/0"
+            },
+            {
+              "LocalIp": "169.254.12.1",
+              "PeerIp": "169.254.12.2",
+              "PeerAsn": 65112,
+              "PrefixLen": 30,
+              "RemoteDevice": "aws-onprem-b",
+              "RemoteInterface": "GigabitEthernet0/0"
+            }
+          ]
+        },
+        {
+          "TransitGatewayId": "tgw-no-ecmp",
+          "VpnEcmpSupport": "disable",
+          "AttachedVpcIds": ["vpc-full"],
+          "BgpPeers": [
+            {
+              "LocalIp": "not-an-ip",
+              "PeerIp": "169.254.19.2",
+              "PeerAsn": 65119
+            }
+          ]
+        }
+      ],
+      "VpnGateways": [
+        {
+          "VpnGatewayId": "vgw-exact",
+          "AmazonSideAsn": 64512,
+          "AttachedVpcIds": ["vpc-vgw"],
+          "BgpPeers": [
+            {
+              "LocalIp": "169.254.13.1",
+              "PeerIp": "169.254.13.2",
+              "PeerAsn": 65111,
+              "PrefixLen": 30,
+              "RemoteDevice": "aws-onprem-a",
+              "RemoteInterface": "GigabitEthernet0/1"
+            },
+            {
+              "LocalIp": "169.254.14.1",
+              "PeerIp": "169.254.14.2",
+              "PeerAsn": 65112,
+              "PrefixLen": 30,
+              "RemoteDevice": "aws-onprem-b",
+              "RemoteInterface": "GigabitEthernet0/1"
+            }
+          ]
+        },
+        {
+          "VpnGatewayId": "vgw-same-as",
+          "AmazonSideAsn": 65530,
+          "AttachedVpcIds": ["vpc-vgw"],
+          "BgpPeers": [
+            {
+              "LocalIp": "169.254.15.1",
+              "PeerIp": "169.254.15.2",
+              "PeerAsn": 65113,
+              "PrefixLen": 30,
+              "RemoteDevice": "aws-onprem-c1",
+              "RemoteInterface": "GigabitEthernet0/0"
+            },
+            {
+              "LocalIp": "169.254.16.1",
+              "PeerIp": "169.254.16.2",
+              "PeerAsn": 65113,
+              "PrefixLen": 30,
+              "RemoteDevice": "aws-onprem-c2",
+              "RemoteInterface": "GigabitEthernet0/0"
+            }
+          ]
+        }
+      ],
+      "DirectConnectGateways": [
+        {
+          "DirectConnectGatewayId": "dxgw-sitelink",
+          "AmazonSideAsn": 64512,
+          "AttachedVpcIds": ["vpc-multi"],
+          "AssociatedTransitGatewayIds": ["tgw-ecmp"]
+        }
+      ],
+      "DirectConnectVirtualInterfaces": [
+        {
+          "VirtualInterfaceId": "dxvif-site-a",
+          "DirectConnectGatewayId": "dxgw-sitelink",
+          "LocalIp": "169.254.101.1",
+          "PeerIp": "169.254.101.2",
+          "PeerAsn": 65201,
+          "PrefixLen": 30,
+          "RemoteDevice": "dx-site-a",
+          "RemoteInterface": "GigabitEthernet0/0",
+          "siteLinkEnabled": true
+        },
+        {
+          "VirtualInterfaceId": "dxvif-site-b",
+          "DirectConnectGatewayId": "dxgw-sitelink",
+          "LocalIp": "169.254.102.1",
+          "PeerIp": "169.254.102.2",
+          "PeerAsn": 65202,
+          "PrefixLen": 30,
+          "RemoteDevice": "dx-site-b",
+          "RemoteInterface": "GigabitEthernet0/0",
+          "siteLinkEnabled": true
+        },
+        {
+          "VirtualInterfaceId": "dxvif-site-c",
+          "DirectConnectGatewayId": "dxgw-sitelink",
+          "LocalIp": "169.254.103.1",
+          "PeerIp": "169.254.103.2",
+          "PeerAsn": 65203,
+          "PrefixLen": 30,
+          "RemoteDevice": "dx-site-c",
+          "RemoteInterface": "GigabitEthernet0/0",
+          "siteLinkEnabled": false
+        }
+      ],
+      "RouteTables": [
+        {
+          "RouteTableId": "rtb-full",
+          "VpcId": "vpc-full",
+          "SubnetIds": ["subnet-full"],
+          "Routes": [
+            { "DestinationCidrBlock": "10.50.0.0/16", "GatewayId": "local" },
+            { "DestinationCidrBlock": "10.51.0.0/16", "TransitGatewayId": "tgw-ecmp" },
+            { "DestinationCidrBlock": "0.0.0.0/0", "GatewayId": "igw-full" }
+          ]
+        },
+        {
+          "RouteTableId": "rtb-multi",
+          "VpcId": "vpc-multi",
+          "Routes": [
+            { "DestinationCidrBlock": "10.51.0.0/16", "GatewayId": "local" },
+            { "DestinationCidrBlock": "10.50.0.0/16", "TransitGatewayId": "tgw-ecmp" }
+          ]
+        },
+        {
+          "RouteTableId": "rtb-vgw",
+          "VpcId": "vpc-vgw",
+          "SubnetIds": ["subnet-vgw"],
+          "Routes": [
+            { "DestinationCidrBlock": "10.52.0.0/16", "GatewayId": "local" }
+          ]
+        }
+      ],
+      "Instances": [
+        { "InstanceId": "i-full-a", "SubnetId": "subnet-full", "PrivateIp": "10.50.0.10" },
+        { "InstanceId": "i-full-b", "SubnetId": "subnet-full", "PrivateIp": "10.50.0.20" },
+        {
+          "InstanceId": "i-multi-embedded",
+          "NetworkInterfaces": [
+            {
+              "NetworkInterfaceId": "eni-sec",
+              "SubnetId": "subnet-m-b",
+              "VpcId": "vpc-multi",
+              "PrivateIp": "10.51.2.10",
+              "DeviceIndex": 1
+            },
+            {
+              "NetworkInterfaceId": "eni-pri",
+              "SubnetId": "subnet-m-a",
+              "VpcId": "vpc-multi",
+              "PrivateIp": "10.51.1.10",
+              "DeviceIndex": 0
+            },
+            {
+              "NetworkInterfaceId": "eni-bad-vpc",
+              "SubnetId": "subnet-m-a",
+              "VpcId": "vpc-wrong",
+              "PrivateIp": "10.51.1.99",
+              "DeviceIndex": 2
+            }
+          ]
+        },
+        { "InstanceId": "i-multi-remote", "SubnetId": "subnet-m-c", "PrivateIp": "10.51.3.10" }
+      ],
+      "NetworkInterfaces": [
+        {
+          "NetworkInterfaceId": "eni-top-0",
+          "InstanceId": "i-multi-toplevel",
+          "SubnetId": "subnet-m-a",
+          "PrivateIp": "10.51.1.20",
+          "DeviceIndex": 0
+        },
+        {
+          "NetworkInterfaceId": "eni-top-1",
+          "InstanceId": "i-multi-toplevel",
+          "SubnetId": "subnet-m-d",
+          "PrivateIp": "10.51.4.20",
+          "DeviceIndex": 0
+        },
+        {
+          "NetworkInterfaceId": "eni-top-single",
+          "InstanceId": "i-single-ignored",
+          "SubnetId": "subnet-m-d",
+          "PrivateIp": "10.51.4.30"
+        }
+      ]
+    }
+  },
+  "checks": [
+    {
+      "question": "bgp_rib",
+      "params": { "nodes": ["pan-det-med"], "network": "198.51.100.0/24" },
+      "expect": {
+        "min_rows": 1,
+        "rows": [{ "node": "pan-det-med", "network": "198.51.100.0/24", "next_hop_ip": "10.11.2.2", "best_path": true }]
+      }
+    },
+    {
+      "question": "bgp_rib",
+      "params": { "nodes": ["pan-always-med"], "network": "198.51.100.0/24" },
+      "expect": {
+        "min_rows": 1,
+        "rows": [{ "node": "pan-always-med", "network": "198.51.100.0/24", "next_hop_ip": "10.11.6.2", "best_path": true }]
+      }
+    },
+    {
+      "question": "bgp_rib",
+      "params": { "nodes": ["bgp-mid"], "network": "198.51.101.0/24" },
+      "expect": {
+        "min_rows": 1,
+        "rows": [{ "node": "bgp-mid", "network": "198.51.101.0/24", "as_path": [65099, 65088, 65001], "best_path": true }]
+      }
+    },
+    {
+      "question": "bgp_rib",
+      "params": { "nodes": ["bgp-tail"], "network": "198.51.101.0/24" },
+      "expect": {
+        "min_rows": 1,
+        "rows": [{ "node": "bgp-tail", "network": "198.51.101.0/24", "as_path": [65002, 65099, 65088, 65001], "best_path": true }]
+      }
+    },
+    {
+      "question": "bgp_rib",
+      "params": { "nodes": ["bgp-mid"], "network": "0.0.0.0/0" },
+      "expect": {
+        "min_rows": 1,
+        "rows": [{ "node": "bgp-mid", "network": "0.0.0.0/0", "best_path": true }]
+      }
+    },
+    {
+      "question": "routes",
+      "params": { "nodes": ["bgp-mid"], "prefix": "203.0.115.0/24" },
+      "expect": { "max_rows": 0 }
+    },
+    {
+      "question": "routes",
+      "params": { "nodes": ["bgp-edge1"], "prefix": "198.51.106.0/24" },
+      "expect": {
+        "min_rows": 1,
+        "rows": [{ "node": "bgp-edge1", "network": "198.51.106.0/24", "protocol": "eigrp_internal" }]
+      }
+    },
+    {
+      "question": "bgp_rib",
+      "params": { "nodes": ["bgp-mid"], "network": "198.51.105.0/24" },
+      "expect": {
+        "min_rows": 1,
+        "rows": [{ "node": "bgp-mid", "network": "198.51.105.0/24", "next_hop_ip": "10.11.40.2", "best_path": true }]
+      }
+    },
+    {
+      "question": "routes",
+      "params": { "nodes": ["bgp-mid"], "prefix": "203.0.113.0/24" },
+      "expect": { "min_rows": 3 }
+    },
+    {
+      "question": "test_route_policies",
+      "params": {
+        "nodes": ["bgp-mid"],
+        "policies": ["RM_COMM_CHECK"],
+        "prefix": "198.51.105.0/24",
+        "communities": ["65001:100"],
+        "direction": "in"
+      },
+      "expect": {
+        "min_rows": 1,
+        "rows": [{ "node": "bgp-mid", "policy_name": "RM_COMM_CHECK", "action": "PERMIT" }]
+      }
+    },
+    {
+      "question": "routes",
+      "params": { "nodes": ["isis-l1"], "prefix": "10.200.1.0/24" },
+      "expect": {
+        "min_rows": 1,
+        "rows": [{ "node": "isis-l1", "network": "10.200.1.0/24", "protocol": "isis_l1", "metric": 25 }]
+      }
+    },
+    {
+      "question": "routes",
+      "params": { "nodes": ["isis-l1"], "prefix": "10.200.2.0/24" },
+      "expect": {
+        "min_rows": 1,
+        "rows": [{ "node": "isis-l1", "network": "10.200.2.0/24", "protocol": "isis_l1" }]
+      }
+    },
+    {
+      "question": "routes",
+      "params": { "nodes": ["isis-l1"], "prefix": "10.200.3.0/24" },
+      "expect": {
+        "min_rows": 1,
+        "rows": [{ "node": "isis-l1", "network": "10.200.3.0/24", "protocol": "isis_l1" }]
+      }
+    },
+    {
+      "question": "routes",
+      "params": { "nodes": ["isis-l1"], "prefix": "10.200.4.0/24" },
+      "expect": { "max_rows": 0 }
+    },
+    {
+      "question": "routes",
+      "params": { "nodes": ["isis-l1"], "prefix": "2001:db8:200:1::/64" },
+      "expect": {
+        "min_rows": 1,
+        "rows": [{ "node": "isis-l1", "network": "2001:db8:200:1::/64", "protocol": "isis_l1" }]
+      }
+    },
+    {
+      "question": "routes",
+      "params": { "nodes": ["isis-l2-sink"], "prefix": "192.0.2.10/32" },
+      "expect": {
+        "min_rows": 1,
+        "rows": [{ "node": "isis-l2-sink", "network": "192.0.2.10/32", "protocol": "isis_l2" }]
+      }
+    },
+    {
+      "question": "routes",
+      "params": { "nodes": ["isis-l2-sink"], "prefix": "10.200.1.0/24" },
+      "expect": { "max_rows": 0 }
+    },
+    {
+      "question": "routes",
+      "params": { "nodes": ["isis-l2-sink"], "prefix": "10.10.0.0/16" },
+      "expect": {
+        "min_rows": 1,
+        "rows": [{ "node": "isis-l2-sink", "network": "10.10.0.0/16", "protocol": "isis_l2", "metric": 25 }]
+      }
+    },
+    {
+      "question": "routes",
+      "params": { "nodes": ["isis-l2-sink"], "prefix": "10.10.1.0/24" },
+      "expect": { "max_rows": 0 }
+    },
+    {
+      "question": "routes",
+      "params": { "nodes": ["isis-l2-sink"], "prefix": "10.20.0.0/16" },
+      "expect": { "max_rows": 0 }
+    },
+    {
+      "question": "routes",
+      "params": { "nodes": ["isis-l2-sink"], "prefix": "2001:db8:10::/48" },
+      "expect": {
+        "min_rows": 1,
+        "rows": [{ "node": "isis-l2-sink", "network": "2001:db8:10::/48", "protocol": "isis_l2" }]
+      }
+    },
+    {
+      "question": "routes",
+      "params": { "nodes": ["isis-narrow-a"], "prefix": "192.0.2.20/32" },
+      "expect": {
+        "min_rows": 1,
+        "rows": [{ "node": "isis-narrow-a", "network": "192.0.2.20/32", "metric": 63 }]
+      }
+    },
+    {
+      "question": "routes",
+      "params": { "nodes": ["isis-proc-b-dst"], "prefix": "203.0.114.0/24" },
+      "expect": {
+        "min_rows": 1,
+        "rows": [{ "node": "isis-proc-b-dst", "network": "203.0.114.0/24", "protocol": "isis_l2", "metric": 50 }]
+      }
+    },
+    {
+      "question": "routes",
+      "params": { "nodes": ["isis-proc-b-dst"], "prefix": "198.51.102.0/24" },
+      "expect": {
+        "min_rows": 1,
+        "rows": [{ "node": "isis-proc-b-dst", "network": "198.51.102.0/24", "protocol": "isis_l2", "metric": 35 }]
+      }
+    },
+    {
+      "question": "routes",
+      "params": { "nodes": ["isis-proc-b-dst"], "prefix": "10.88.0.0/24" },
+      "expect": {
+        "min_rows": 1,
+        "rows": [{ "node": "isis-proc-b-dst", "network": "10.88.0.0/24", "protocol": "isis_l2", "metric": 25 }]
+      }
+    },
+    {
+      "question": "routes",
+      "params": { "nodes": ["isis-proc-b-dst"], "prefix": "192.0.2.30/32" },
+      "expect": {
+        "min_rows": 1,
+        "rows": [{ "node": "isis-proc-b-dst", "network": "192.0.2.30/32", "protocol": "isis_l2", "metric": 60 }]
+      }
+    },
+    {
+      "question": "routes",
+      "params": { "nodes": ["isis-vrf-b"], "vrfs": ["BLUE"], "prefix": "2001:db8:99::/48" },
+      "expect": {
+        "min_rows": 1,
+        "rows": [{ "node": "isis-vrf-b", "vrf": "BLUE", "network": "2001:db8:99::/48", "protocol": "isis_l2", "metric": 40 }]
+      }
+    },
+    {
+      "question": "routes",
+      "params": { "nodes": ["isis-vrf-b"], "vrfs": ["GREEN"], "prefix": "2001:db8:99::/48" },
+      "expect": { "max_rows": 0 }
+    },
+    {
+      "question": "isis_session_compatibility",
+      "params": { "nodes": ["isis-compat-a"] },
+      "expect": { "min_rows": 8 }
+    },
+    {
+      "question": "isis_edges",
+      "params": {},
+      "expect": { "min_rows": 8 }
+    },
+    {
+      "question": "reachability",
+      "params": {
+        "start_node": "i-full-a",
+        "start_vrf": "default",
+        "dst_ip": "10.50.0.20/32",
+        "ip_protocol": "tcp",
+        "dst_port": 443
+      },
+      "expect": {
+        "min_rows": 1,
+        "rows": [{ "disposition": "accepted" }]
+      }
+    },
+    {
+      "question": "reachability",
+      "params": {
+        "start_node": "i-full-a",
+        "start_vrf": "default",
+        "dst_ip": "10.51.3.10/32",
+        "ip_protocol": "tcp",
+        "dst_port": 80
+      },
+      "expect": {
+        "min_rows": 1,
+        "rows": [{ "disposition": "accepted" }]
+      }
+    },
+    {
+      "question": "routes",
+      "params": { "nodes": ["tgw-ecmp"], "prefix": "192.168.200.0/24" },
+      "expect": { "min_rows": 2 }
+    },
+    {
+      "question": "routes",
+      "params": { "nodes": ["vgw-exact"], "prefix": "192.168.200.0/24" },
+      "expect": { "min_rows": 1, "max_rows": 1 }
+    },
+    {
+      "question": "routes",
+      "params": { "nodes": ["vgw-same-as"], "prefix": "192.168.201.0/24" },
+      "expect": { "min_rows": 2 }
+    },
+    {
+      "question": "reachability",
+      "params": {
+        "start_node": "dx-site-a",
+        "start_vrf": "default",
+        "dst_ip": "172.16.2.1/32",
+        "ip_protocol": "tcp",
+        "dst_port": 443
+      },
+      "expect": {
+        "min_rows": 1,
+        "rows": [{ "disposition": "accepted" }]
+      }
+    },
+    {
+      "question": "reachability",
+      "params": {
+        "start_node": "dx-site-a",
+        "start_vrf": "default",
+        "dst_ip": "172.16.3.1/32",
+        "ip_protocol": "tcp",
+        "dst_port": 443
+      },
+      "expect": {
+        "min_rows": 1,
+        "rows": [{ "disposition": "no_route" }]
+      }
+    },
+    {
+      "question": "reachability",
+      "params": {
+        "start_node": "dx-site-c",
+        "start_vrf": "default",
+        "dst_ip": "10.51.3.10/32",
+        "ip_protocol": "tcp",
+        "dst_port": 80
+      },
+      "expect": {
+        "min_rows": 1,
+        "rows": [{ "disposition": "accepted" }]
+      }
+    },
+    {
+      "question": "reachability",
+      "params": {
+        "start_node": "i-multi-embedded",
+        "start_vrf": "default",
+        "src_ip": "10.51.1.10/32",
+        "dst_ip": "10.51.3.10/32",
+        "ip_protocol": "tcp",
+        "dst_port": 443
+      },
+      "expect": {
+        "min_rows": 1,
+        "rows": [{ "disposition": "accepted" }]
+      }
+    },
+    {
+      "question": "reachability",
+      "params": {
+        "start_node": "i-multi-embedded",
+        "start_vrf": "default",
+        "src_ip": "10.51.2.10/32",
+        "dst_ip": "10.51.3.10/32",
+        "ip_protocol": "tcp",
+        "dst_port": 443
+      },
+      "expect": {
+        "min_rows": 1,
+        "rows": [{ "disposition": "accepted" }]
+      }
+    },
+    {
+      "question": "reachability",
+      "params": {
+        "start_node": "i-multi-toplevel",
+        "start_vrf": "default",
+        "src_ip": "10.51.4.20/32",
+        "dst_ip": "10.51.3.10/32",
+        "ip_protocol": "tcp",
+        "dst_port": 443
+      },
+      "expect": {
+        "min_rows": 1,
+        "rows": [{ "disposition": "accepted" }]
+      }
+    },
+    {
+      "question": "reachability",
+      "params": {
+        "start_node": "l2-host",
+        "start_vrf": "default",
+        "dst_ip": "10.14.10.2/32",
+        "ip_protocol": "tcp",
+        "dst_port": 22
+      },
+      "expect": {
+        "min_rows": 1,
+        "rows": [{ "disposition": "accepted" }]
+      }
+    },
+    {
+      "question": "ipsec_session_status",
+      "params": { "nodes": ["ipsec-r1"] },
+      "expect": { "min_rows": 2 }
+    },
+    {
+      "question": "ipsec_edges",
+      "params": {},
+      "expect": { "min_rows": 1 }
+    },
+    {
+      "question": "vrrp_hsrp_properties",
+      "params": { "nodes": ["fhrp-r1", "fhrp-r2"] },
+      "expect": { "min_rows": 4 }
+    },
+    {
+      "question": "layer2_edges",
+      "params": {},
+      "expect": { "min_rows": 1 }
+    }
+  ],
+  "perturbations": [
+    {
+      "id": "flip_local_as_no_prepend_replace_as",
+      "condition": "bgp_local_as_no_prepend",
+      "replace_cli": {
+        "device": "bgp-mid",
+        "target": "  neighbor 10.11.12.1 local-as 65099",
+        "replacement": "  neighbor 10.11.12.1 local-as 65099 no-prepend"
+      },
+      "checks": [
+        {
+          "question": "bgp_rib",
+          "params": { "nodes": ["bgp-mid"], "network": "198.51.101.0/24" },
+          "expect": {
+            "min_rows": 1,
+            "rows": [{ "node": "bgp-mid", "network": "198.51.101.0/24", "as_path": [65088, 65001], "best_path": true }]
+          }
+        }
+      ]
+    },
+    {
+      "id": "flip_isis_narrow_to_wide_metric",
+      "condition": "isis_metric_style_wide",
+      "replace_cli": {
+        "device": "isis-narrow-a",
+        "target": "  metric-style narrow",
+        "replacement": "  metric-style wide"
+      },
+      "checks": [
+        {
+          "question": "routes",
+          "params": { "nodes": ["isis-narrow-a"], "prefix": "192.0.2.20/32" },
+          "expect": {
+            "min_rows": 1,
+            "rows": [{ "node": "isis-narrow-a", "network": "192.0.2.20/32", "metric": 200 }]
+          }
+        }
+      ]
+    },
+    {
+      "id": "flip_isis_inter_process_redist_off",
+      "condition": "isis_inter_process_isolation",
+      "replace_cli": {
+        "device": "isis-redist",
+        "target": "  redistribute isis PROC_A level-2 metric 50",
+        "replacement": "!"
+      },
+      "checks": [
+        {
+          "question": "routes",
+          "params": { "nodes": ["isis-proc-b-dst"], "prefix": "192.0.2.30/32" },
+          "expect": { "max_rows": 0 }
+        }
+      ]
+    }
+  ]
+}

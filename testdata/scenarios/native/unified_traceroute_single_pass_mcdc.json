@@ -1,0 +1,85 @@
+{
+  "schema_version": 1,
+  "name": "unified_traceroute_single_pass_mcdc",
+  "description": "Synthetic non-confidential multi-hop dual-stack OSPF + static default + zone-firewall scenario verifying single-pass concrete tracing, exact LPM provenance over overlapping default routes, cached ZonePolicyIndex evaluation, and symbolic-to-concrete FlowWitness parity.",
+  "provenance": {
+    "source": "native",
+    "license": "Apache-2.0"
+  },
+  "require_identical_neutral_emit": true,
+  "devices": [
+    {
+      "name": "edge-r1",
+      "platform": "CISCO_IOS",
+      "config": "hostname edge-r1\ninterface GigabitEthernet0/0\n  ip address 10.60.12.1 255.255.255.252\n  ipv6 address 2001:db8:60:12::1/64\ninterface Loopback0\n  ip address 10.60.0.1 255.255.255.255\n  ipv6 address 2001:db8:60::1/128\nrouter ospf 1\n  router-id 10.60.0.1\n  network 10.60.12.0 0.0.0.3 area 0\n  network 10.60.0.1 0.0.0.0 area 0\nip route 0.0.0.0 0.0.0.0 10.60.12.2\nipv6 route ::/0 2001:db8:60:12::2\nipv6 route 2001:db8:60:30::/64 2001:db8:60:12::2\n"
+    },
+    {
+      "name": "core-fw1",
+      "platform": "JUNIPER_JUNOS",
+      "config": "set system host-name core-fw1\nset interfaces ge-0/0/0 unit 0 family inet address 10.60.12.2/30\nset interfaces ge-0/0/0 unit 0 family inet6 address 2001:db8:60:12::2/64\nset interfaces ge-0/0/1 unit 0 family inet address 10.60.23.1/30\nset interfaces ge-0/0/1 unit 0 family inet6 address 2001:db8:60:23::1/64\nset interfaces lo0 unit 0 family inet address 10.60.0.2/32\nset routing-options rib inet6.0 static route 2001:db8:60::1/128 next-hop 2001:db8:60:12::1\nset routing-options rib inet6.0 static route 2001:db8:60:30::/64 next-hop 2001:db8:60:23::2\nset protocols ospf area 0.0.0.0 interface ge-0/0/0.0\nset protocols ospf area 0.0.0.0 interface ge-0/0/1.0\nset protocols ospf area 0.0.0.0 interface lo0.0 passive\nset security zones security-zone trust interfaces ge-0/0/0.0\nset security zones security-zone untrust interfaces ge-0/0/1.0\nset security policies from-zone trust to-zone untrust policy allow-https match source-address any\nset security policies from-zone trust to-zone untrust policy allow-https match destination-address any\nset security policies from-zone trust to-zone untrust policy allow-https match application junos-https\nset security policies from-zone trust to-zone untrust policy allow-https then permit\n"
+    },
+    {
+      "name": "app-r3",
+      "platform": "CISCO_IOS",
+      "config": "hostname app-r3\ninterface GigabitEthernet0/0\n  ip address 10.60.23.2 255.255.255.252\n  ipv6 address 2001:db8:60:23::2/64\ninterface GigabitEthernet0/1\n  ip address 10.60.30.1 255.255.255.0\n  ipv6 address 2001:db8:60:30::1/64\nrouter ospf 1\n  router-id 10.60.0.3\n  network 10.60.23.0 0.0.0.3 area 0\n  network 10.60.30.0 0.0.0.255 area 0\nip route 0.0.0.0 0.0.0.0 10.60.23.1\nipv6 route ::/0 2001:db8:60:23::1\n"
+    }
+  ],
+  "layer1_edges": [
+    {
+      "node1": "edge-r1",
+      "iface1": "GigabitEthernet0/0",
+      "node2": "core-fw1",
+      "iface2": "ge-0/0/0.0"
+    },
+    {
+      "node1": "core-fw1",
+      "iface1": "ge-0/0/1.0",
+      "node2": "app-r3",
+      "iface2": "GigabitEthernet0/0"
+    }
+  ],
+  "checks": [
+    {
+      "question": "traceroute",
+      "params": {
+        "start_node": "edge-r1",
+        "start_vrf": "default",
+        "src_ip": "10.60.0.1",
+        "dst_ip": "10.60.30.1",
+        "ip_protocol": "tcp",
+        "dst_port": 443
+      },
+      "expect": {
+        "disposition": "accepted"
+      }
+    },
+    {
+      "question": "traceroute",
+      "params": {
+        "start_node": "edge-r1",
+        "start_vrf": "default",
+        "src_ip": "10.60.0.1",
+        "dst_ip": "10.60.30.1",
+        "ip_protocol": "tcp",
+        "dst_port": 23
+      },
+      "expect": {
+        "disposition": "denied_out"
+      }
+    },
+    {
+      "question": "traceroute",
+      "params": {
+        "start_node": "edge-r1",
+        "start_vrf": "default",
+        "src_ip": "2001:db8:60::1",
+        "dst_ip": "2001:db8:60:30::1",
+        "ip_protocol": "tcp",
+        "dst_port": 443
+      },
+      "expect": {
+        "disposition": "accepted"
+      }
+    }
+  ]
+}

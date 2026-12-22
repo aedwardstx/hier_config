@@ -1,0 +1,169 @@
+{
+  "source_repo": "https://github.com/batfish/lab-validation",
+  "license": "Apache-2.0",
+  "upstream_commit": "acb8810f801566abf1c81cfabceb293112a9e328",
+  "schema_version": 1,
+  "count": 32,
+  "scenarios": [
+    {
+      "lab": "aoscx_static",
+      "scenario": "lv_aoscx_static.json",
+      "sha256": "7dc9a942f1b693a8f1085ff32f09dfa6e8255df7b1cce1d57a1c3dbe8ac9ae17"
+    },
+    {
+      "lab": "aws_shared_vpc",
+      "scenario": "lv_aws_shared_vpc.json",
+      "sha256": "1d7afdad98cb65bf05744933eda624a7b74b58ca4a703482d4e081b10e3e9791"
+    },
+    {
+      "lab": "aws_traffic_in_igw_out_ngw",
+      "scenario": "lv_aws_traffic_in_igw_out_ngw.json",
+      "sha256": "3b05849ecfc07d1556495cff996e6e9d50d2b1dbc8440ddae2542e52c4bdefb2"
+    },
+    {
+      "lab": "aws_vpc_endpoints",
+      "scenario": "lv_aws_vpc_endpoints.json",
+      "sha256": "5a64fd68c2e42ff4246dedd0c45a55c1a3f5dfb75d0f185017cc77fa744d4556"
+    },
+    {
+      "lab": "checkpoint_simple_routing",
+      "scenario": "lv_checkpoint_simple_routing.json",
+      "sha256": "b0135b7ac40941bca029bbac9bf805e9a663d86b10066d54a3934b06f0439d75"
+    },
+    {
+      "lab": "cisco_xr_ios_vpnv4",
+      "scenario": "lv_cisco_xr_ios_vpnv4.json",
+      "sha256": "d276e341c7c593ec57ab2944c55746d9d609b820b0763ef4d57f2c1a025c081d"
+    },
+    {
+      "lab": "cumulusfrr_bgp_community",
+      "scenario": "lv_cumulusfrr_bgp_community.json",
+      "sha256": "e2cc9be971feb9f1b4eef720cbeac5559a2f3a202021f81fe38b438c084159ba"
+    },
+    {
+      "lab": "eos_bgp_aggregate",
+      "scenario": "lv_eos_bgp_aggregate.json",
+      "sha256": "4b3d0f5e665dea9bc9b3b6adc61e280d3fb47d573e0ecc6b1332636bb526276c"
+    },
+    {
+      "lab": "eos_bgp_weight_behavior_multi_agent",
+      "scenario": "lv_eos_bgp_weight_behavior_multi_agent.json",
+      "sha256": "cc2759278e083eebfff2cf98fdfe9138fa4afd6f041e95aa89ee89ed4f7815ea"
+    },
+    {
+      "lab": "eos_ceos_bgp_unnumbered",
+      "scenario": "lv_eos_ceos_bgp_unnumbered.json",
+      "sha256": "a8dd0a0a855cb1ba21096f8b755f0c48bfd6d54745e74db94f4de4a181162d3d"
+    },
+    {
+      "lab": "eos_ebgp_loop_prevention",
+      "scenario": "lv_eos_ebgp_loop_prevention.json",
+      "sha256": "6571a3ae9e463590e80a28c6fad03576680d8e61824c68239064e454709ccedb"
+    },
+    {
+      "lab": "eos_ospf_max_metric_router_lsa",
+      "scenario": "lv_eos_ospf_max_metric_router_lsa.json",
+      "sha256": "f21c3dade033fbe2303ac07e887061062c83bbc847432144cc5ab6b8ebe5b573"
+    },
+    {
+      "lab": "fortios_bgp_prefix_list",
+      "scenario": "lv_fortios_bgp_prefix_list.json",
+      "sha256": "fc1b160c5918a1f2fa4c7ec98a1b8a14f15f43e4a0889e6c29718229a1326d6c"
+    },
+    {
+      "lab": "frr_bgp_graceful_shutdown",
+      "scenario": "lv_frr_bgp_graceful_shutdown.json",
+      "sha256": "7b9ca23c0ea2317747d2f267cb3c81c270c6d6a2f9b2bbf0a5406d9814e3a14b"
+    },
+    {
+      "lab": "frr_bgp_no_export_subconfed",
+      "scenario": "lv_frr_bgp_no_export_subconfed.json",
+      "sha256": "2b5219af545d4f87f331c2fa38a9ae2710dc1ff2d9a7bf0b11b6c1d91f1b6372"
+    },
+    {
+      "lab": "frr_bgp_remove_private_as_replace_as",
+      "scenario": "lv_frr_bgp_remove_private_as_replace_as.json",
+      "sha256": "715c29b7d0529a8ba4387404dfeb746cf1d918919e78775ce00c399e44b697fe"
+    },
+    {
+      "lab": "ios_example_network",
+      "scenario": "lv_ios_example_network.json",
+      "sha256": "8adaea4bf8485354cdcc624f19d271ea925373655a20ff9ca9eaaa86430c5b02"
+    },
+    {
+      "lab": "iosxe_bgp_confederation",
+      "scenario": "lv_iosxe_bgp_confederation.json",
+      "sha256": "87f4800f6f2d1cf2053ad538dac9f5724a99b88d37906818b3a9b47ef73009f6"
+    },
+    {
+      "lab": "iosxr_ebgp_basic",
+      "scenario": "lv_iosxr_ebgp_basic.json",
+      "sha256": "d7c85203b117be7e5248e72f63918687634f6a47fde0e450850d7e61adec55ce"
+    },
+    {
+      "lab": "juniper_from_condition",
+      "scenario": "lv_juniper_from_condition.json",
+      "sha256": "86a652d55f40073e83080283f54618ef64973e6eb96a30e7b15c382b6928098b"
+    },
+    {
+      "lab": "juniper_resolution",
+      "scenario": "lv_juniper_resolution.json",
+      "sha256": "fa36733c1d81be7f1a0a56f97422d88abde87d8b755d815ebf3ff95d5d5dda20"
+    },
+    {
+      "lab": "junos_policy_color",
+      "scenario": "lv_junos_policy_color.json",
+      "sha256": "3a408d5a3042f9b8f909d1dde4e2904d9ffef031d58c5358509cfbdb24fd6b00"
+    },
+    {
+      "lab": "junos_policy_default_action",
+      "scenario": "lv_junos_policy_default_action.json",
+      "sha256": "ba833110fbe10b03adef5431eb5a233280ff11358cc2e5fd851fa26994220a18"
+    },
+    {
+      "lab": "junos_static_route_defaults",
+      "scenario": "lv_junos_static_route_defaults.json",
+      "sha256": "bb1d921d2dcc702c039cd1754014093f56df4b850663e6863416123126c2d72e"
+    },
+    {
+      "lab": "junos_then_action_conflicts",
+      "scenario": "lv_junos_then_action_conflicts.json",
+      "sha256": "17b5a2678b4fce1c2d0598e10fc8066c604e81f9eb1c11b280b9934cc2a79327"
+    },
+    {
+      "lab": "nxos_bgp_redist_connected",
+      "scenario": "lv_nxos_bgp_redist_connected.json",
+      "sha256": "7f2148865f7aba828f2bab377c620551e76042af9eaedaabf10efbe4fdf0eaed"
+    },
+    {
+      "lab": "nxos_redistribution",
+      "scenario": "lv_nxos_redistribution.json",
+      "sha256": "91afb802bd99ed1ffd895a2e17bcb5625b3f8adeea28661b82e52d53261753a8"
+    },
+    {
+      "lab": "palo_alto_nat_9",
+      "scenario": "lv_palo_alto_nat_9.json",
+      "sha256": "166361e0b92ee950db2da7deb4e16199628a6ed4563a915a4fff19ae7286461f"
+    },
+    {
+      "lab": "panos_ebgp_loop_prevention",
+      "scenario": "lv_panos_ebgp_loop_prevention.json",
+      "sha256": "b50e32e38e591b58ca278d5e4a8aa5cb3af9a426cf7e49872281f75d0ce4b19e"
+    },
+    {
+      "lab": "sonic_ebgp",
+      "scenario": "lv_sonic_ebgp.json",
+      "sha256": "86af3a3c756e0b6b436331001e0e576b8eb4886989d2c0c86b21b0ee34db7166"
+    },
+    {
+      "lab": "sros_bgp_policy",
+      "scenario": "lv_sros_bgp_policy.json",
+      "sha256": "749a7d16edba711c9e9c5811b4caefcbca351347188db7850d27bb867544fe5a"
+    },
+    {
+      "lab": "sros_ecmp",
+      "scenario": "lv_sros_ecmp.json",
+      "sha256": "5206c20cb40d91a503e9d702c837c3a9109b4a3189f8b756026b874d7c71f26e"
+    }
+  ]
+}

@@ -1,0 +1,21 @@
+[package]
+name = "hier_config_ir"
+description = "Vendor-neutral network configuration IR and residual tree envelope for hier_config"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+hier_config_simd.workspace = true
+hier_config_core.workspace = true
+regex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[lib]
+doctest = false

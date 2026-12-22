@@ -1,0 +1,181 @@
+{
+  "schema_version": 1,
+  "name": "b90_ir_topo_cloud",
+  "description": "Vendor-neutral behavioral scenario exercising L2 LAG/STP/SVI/FHRP/MLAG topology synthesis, dot1q subinterfaces, MTU mismatch detection, and IR validation end-to-end.",
+  "builtin_hygiene_checks": false,
+  "devices": [
+    {
+      "name": "b90-sw1",
+      "platform": "NEUTRAL",
+      "neutral": {
+        "system": {
+          "hostname": "b90-sw1",
+          "ip_forwarding": true,
+          "device_role": "l2_l3_switch"
+        },
+        "switching": {
+          "vlans": {
+            "10": { "id": 10, "name": "USERS" }
+          },
+          "stp": {
+            "mode": "rapid_pvst",
+            "bridge_priority": 4096,
+            "bridge_mac": "00:00:00:00:00:01"
+          },
+          "mlag": {
+            "domain_id": "10",
+            "peer_link": "Port-Channel1",
+            "peer_address": "10.90.0.2",
+            "local_interface": "Vlan10",
+            "system_mac": "00:1c:73:00:00:90"
+          }
+        },
+        "interfaces": {
+          "Port-Channel1": {
+            "name": "Port-Channel1",
+            "l2": {
+              "mode": "trunk",
+              "native_vlan": 10,
+              "allowed_vlans": [10]
+            }
+          },
+          "Ethernet1": {
+            "name": "Ethernet1",
+            "bundle_id": "Port-Channel1"
+          },
+          "Ethernet2": {
+            "name": "Ethernet2",
+            "l2": {
+              "mode": "access",
+              "access_vlan": 10
+            }
+          },
+          "Vlan10": {
+            "name": "Vlan10",
+            "mtu": 1500,
+            "l3": {
+              "ipv4_addresses": ["10.90.0.1/24"]
+            },
+            "protocols": {
+              "fhrp_groups": [
+                {
+                  "protocol": "vrrp",
+                  "group_id": 10,
+                  "virtual_ip": "10.90.0.254",
+                  "priority": 120,
+                  "preempt": true
+                }
+              ]
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "b90-sw2",
+      "platform": "NEUTRAL",
+      "neutral": {
+        "system": {
+          "hostname": "b90-sw2",
+          "ip_forwarding": true,
+          "device_role": "l2_l3_switch"
+        },
+        "switching": {
+          "vlans": {
+            "10": { "id": 10, "name": "USERS" }
+          },
+          "stp": {
+            "mode": "rapid_pvst",
+            "bridge_priority": 8192,
+            "bridge_mac": "00:00:00:00:00:02"
+          },
+          "mlag": {
+            "domain_id": "10",
+            "peer_link": "Port-Channel1",
+            "peer_address": "10.90.0.1",
+            "local_interface": "Vlan10",
+            "system_mac": "00:1c:73:00:00:90"
+          }
+        },
+        "interfaces": {
+          "Port-Channel1": {
+            "name": "Port-Channel1",
+            "l2": {
+              "mode": "trunk",
+              "native_vlan": 10,
+              "allowed_vlans": [10]
+            }
+          },
+          "Ethernet1": {
+            "name": "Ethernet1",
+            "bundle_id": "Port-Channel1"
+          },
+          "Vlan10": {
+            "name": "Vlan10",
+            "mtu": 9000,
+            "l3": {
+              "ipv4_addresses": ["10.90.0.2/24"]
+            },
+            "protocols": {
+              "fhrp_groups": [
+                {
+                  "protocol": "vrrp",
+                  "group_id": 10,
+                  "virtual_ip": "10.90.0.254",
+                  "priority": 100,
+                  "preempt": true
+                }
+              ]
+            }
+          }
+        }
+      }
+    }
+  ],
+  "layer1_edges": [
+    {
+      "node1": "b90-sw1",
+      "iface1": "Ethernet1",
+      "node2": "b90-sw2",
+      "iface2": "Ethernet1"
+    }
+  ],
+  "checks": [
+    {
+      "id": "B90-TOPO-L2-EDGES",
+      "category": "topology",
+      "severity": "medium",
+      "description": "Verify L2 edges synthesized across LAG Port-Channel1",
+      "question": "layer2_edges",
+      "params": {},
+      "expect": { "min_rows": 1 }
+    },
+    {
+      "id": "B90-TOPO-L3-EDGES",
+      "category": "topology",
+      "severity": "medium",
+      "description": "Verify L3 SVI adjacency between b90-sw1 and b90-sw2",
+      "question": "layer3_edges",
+      "params": {},
+      "expect": { "min_rows": 1 }
+    },
+    {
+      "id": "B90-TOPO-L1-EDGES",
+      "category": "topology",
+      "severity": "medium",
+      "description": "Verify L1 physical edges between b90-sw1 and b90-sw2",
+      "question": "layer1_edges",
+      "params": {},
+      "expect": { "min_rows": 1 }
+    },
+    {
+      "id": "B90-TOPO-L2-SUMMARY",
+      "category": "topology",
+      "severity": "medium",
+      "description": "Verify L2 summary edges synthesized across LAG Port-Channel1",
+      "question": "layer2_summary_edges",
+      "params": {},
+      "expect": { "min_rows": 1 }
+    }
+  ]
+}

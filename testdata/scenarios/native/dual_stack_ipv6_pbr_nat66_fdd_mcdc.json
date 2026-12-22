@@ -1,0 +1,594 @@
+{
+  "schema_version": 1,
+  "name": "dual_stack_ipv6_pbr_nat66_fdd_mcdc",
+  "description": "Dual-stack IPv4 + IPv6 multi-vendor topology (IOS + EOS + Junos + FortiOS) exercising IPv6 ACLs (prefixes, port ranges, TCP established/syn flags, ICMPv6, UDP, shadowed lines), object-groups, PBR, OSPFv3, BGPv6, IPv6 static routes, NAT, and dual-stack zone policies with negate flags and application-groups under MC/DC perturbations.",
+  "provenance": {
+    "source": "native",
+    "license": "Apache-2.0"
+  },
+  "require_identical_neutral_emit": false,
+  "devices": [
+    {
+      "name": "ios-edge",
+      "platform": "CISCO_IOS",
+      "config": "hostname ios-edge\nobject-group network CORP_V4\n  10.10.1.0 255.255.255.0\nobject-group service WEB_SVC\n  tcp eq 443\n  tcp range 8080 8090\n  udp eq 53\nip access-list extended NAT_LAN_ACL\n  10 permit ip 10.10.1.128 0.0.0.127 any\nip access-list extended PBR_MATCH\n  10 permit tcp 10.10.1.0 0.0.0.255 any eq 8080\nip access-list extended ACL_V4_A\n  10 permit tcp object-group CORP_V4 any range 8080 8090\n  20 permit tcp any any eq 443 established\n  30 permit tcp any any eq 443 syn\n  40 permit tcp any any eq 443\n  50 permit tcp host 10.10.1.10 any eq 443\n  60 permit udp any any eq 53\n  70 permit icmp any any\n  80 deny ip any any\nip access-list extended ACL_V4_B\n  10 permit tcp object-group CORP_V4 any range 8080 8090\n  20 permit tcp any any eq 443\n  30 permit tcp any any eq 22\n  40 permit udp any any eq 53\n  50 permit icmp any any\n  60 deny ip any any\nipv6 access-list ACL_V6_A\n  permit tcp 2001:db8:1::/48 any range 8080 8090\n  permit tcp 2001:db8:1::/48 any eq 443 established\n  permit tcp 2001:db8:1::/48 any eq 443 syn\n  permit tcp 2001:db8:1::/48 any eq 443\n  permit tcp host 2001:db8:1::10 any eq 443\n  permit udp 2001:db8:1::/48 any eq 53\n  permit icmp any any\n  deny ipv6 any any\nipv6 access-list ACL_V6_B\n  permit tcp 2001:db8:1::/48 any range 8080 8090\n  permit tcp 2001:db8:1::/48 any eq 443\n  permit tcp 2001:db8:1::/48 any eq 22\n  permit udp 2001:db8:1::/48 any eq 53\n  permit icmp any any\n  deny ipv6 any any\nroute-map PBR_DUAL permit 10\n  match ip address PBR_MATCH\n  set ip next-hop 10.10.12.2\ninterface GigabitEthernet0/0\n  description TO_EOS_CORE\n  ip address 10.10.12.1 255.255.255.252\n  ipv6 address 2001:db8:12::1/64\n  ipv6 ospf 1 area 0\ninterface GigabitEthernet0/1\n  description TO_FGT_FW\n  ip address 10.10.14.1 255.255.255.252\n  ipv6 address 2001:db8:14::1/64\ninterface GigabitEthernet0/2\n  description LAN_SEGMENT\n  ip address 10.10.1.1 255.255.255.0\n  ipv6 address 2001:db8:1::1/64\n  ip access-group ACL_V4_A in\n  ip access-group ACL_V4_B out\n  ipv6 traffic-filter ACL_V6_A in\n  ipv6 traffic-filter ACL_V6_B out\n  ip policy route-map PBR_DUAL\ninterface Loopback0\n  ip address 10.255.0.1 255.255.255.255\n  ipv6 address 2001:db8:ff::1/128\n  ipv6 ospf 1 area 0\nrouter ospf 1\n  router-id 10.255.0.1\n  network 10.10.12.0 0.0.0.3 area 0\n  network 10.10.1.0 0.0.0.255 area 0\n  network 10.255.0.1 0.0.0.0 area 0\nipv6 router ospf 1\n  router-id 10.255.0.1\nrouter bgp 65001\n  bgp router-id 10.255.0.1\n  neighbor 10.10.12.2 remote-as 65002\n  neighbor 2001:db8:12::2 remote-as 65002\n  network 10.10.1.0 mask 255.255.255.0\n  network 10.255.0.1 mask 255.255.255.255\n  address-family ipv6 unicast\n    network 2001:db8:1::/64\n    network 2001:db8:ff::1/128\n    neighbor 2001:db8:12::2 activate\n    exit-address-family\nip nat pool WAN_POOL 198.51.100.10 198.51.100.20 netmask 255.255.255.0\nip nat inside source static 10.10.1.50 198.51.100.50\nip nat inside source list NAT_LAN_ACL pool WAN_POOL overload\nip nat outside source static 203.0.113.10 203.0.113.200\nip route 10.10.4.0 255.255.255.0 10.10.14.2\nipv6 route 2001:db8:3::/48 2001:db8:12::2\nipv6 route 2001:db8:ff::3/128 2001:db8:12::2\nipv6 route 2001:db8:4::/48 2001:db8:14::2\n"
+    },
+    {
+      "name": "eos-core",
+      "platform": "ARISTA_EOS",
+      "config": "hostname eos-core\nip access-list TRANSIT_V4\n  5 permit ospf any any\n  6 permit tcp any any eq 179\n  7 permit tcp any eq 179 any\n  10 permit tcp any any eq 443\n  20 permit tcp any any range 8080 8090\n  30 permit udp any any eq 53\n  40 permit icmp any any\n  50 deny ip any any\nipv6 access-list TRANSIT_V6\n  5 permit ospf any any\n  6 permit tcp any any eq 179\n  7 permit tcp any eq 179 any\n  10 permit tcp any any eq 443\n  20 permit tcp any any range 8080 8090\n  30 permit udp any any eq 53\n  40 permit icmpv6 any any\n  50 deny ipv6 any any\ninterface Ethernet1\n  description TO_IOS_EDGE\n  no switchport\n  ip address 10.10.12.2/30\n  ipv6 address 2001:db8:12::2/64\n  ip ospf area 0\n  ipv6 ospf 1 area 0\n  ip access-group TRANSIT_V4 in\n  ipv6 access-group TRANSIT_V6 in\ninterface Ethernet2\n  description TO_JUNOS_SRX\n  no switchport\n  ip address 10.10.23.1/30\n  ipv6 address 2001:db8:23::1/64\n  ip ospf area 0\n  ipv6 ospf 1 area 0\n  ip access-group TRANSIT_V4 in\n  ipv6 access-group TRANSIT_V6 in\ninterface Loopback0\n  ip address 10.255.0.2/32\n  ipv6 address 2001:db8:ff::2/128\n  ip ospf area 0\n  ipv6 ospf 1 area 0\nrouter ospf 1\n  router-id 10.255.0.2\nipv6 router ospf 1\n  router-id 10.255.0.2\nrouter bgp 65002\n  router-id 10.255.0.2\n  neighbor 10.10.12.1 remote-as 65001\n  neighbor 10.10.23.2 remote-as 65003\n  neighbor 2001:db8:12::1 remote-as 65001\n  neighbor 2001:db8:23::2 remote-as 65003\n  network 10.255.0.2/32\n  address-family ipv6\n    neighbor 2001:db8:12::1 activate\n    neighbor 2001:db8:23::2 activate\n    network 2001:db8:ff::2/128\nipv6 route 2001:db8:1::/48 2001:db8:12::1\nipv6 route 2001:db8:ff::1/128 2001:db8:12::1\nipv6 route 2001:db8:3::/48 2001:db8:23::2\nipv6 route 2001:db8:ff::3/128 2001:db8:23::2\n"
+    },
+    {
+      "name": "junos-srx",
+      "platform": "JUNIPER_JUNOS",
+      "config": "set system host-name junos-srx\nset routing-options router-id 10.255.0.3\nset routing-options autonomous-system 65003\nset routing-options rib inet6.0 static route 2001:db8:1::/48 next-hop 2001:db8:23::1\nset routing-options rib inet6.0 static route 2001:db8:ff::1/128 next-hop 2001:db8:23::1\nset interfaces ge-0/0/0 unit 0 family inet address 10.10.23.2/30\nset interfaces ge-0/0/0 unit 0 family inet6 address 2001:db8:23::2/64\nset interfaces ge-0/0/0 unit 0 family inet filter input SRX_V4_IN\nset interfaces ge-0/0/0 unit 0 family inet6 filter input SRX_V6_IN\nset interfaces ge-0/0/1 unit 0 family inet address 10.10.3.1/24\nset interfaces ge-0/0/1 unit 0 family inet6 address 2001:db8:3::1/64\nset interfaces lo0 unit 0 family inet address 10.255.0.3/32\nset interfaces lo0 unit 0 family inet6 address 2001:db8:ff::3/128\nset protocols ospf area 0.0.0.0 interface ge-0/0/0.0\nset protocols ospf area 0.0.0.0 interface lo0.0 passive\nset protocols ospf3 router-id 10.255.0.3\nset protocols ospf3 area 0.0.0.0 interface ge-0/0/0.0\nset protocols ospf3 area 0.0.0.0 interface lo0.0 passive\nset protocols bgp group EBGP_CORE type external\nset protocols bgp group EBGP_CORE peer-as 65002\nset protocols bgp group EBGP_CORE neighbor 10.10.23.1\nset protocols bgp group EBGP_CORE_V6 type external\nset protocols bgp group EBGP_CORE_V6 peer-as 65002\nset protocols bgp group EBGP_CORE_V6 family inet6 unicast\nset protocols bgp group EBGP_CORE_V6 neighbor 2001:db8:23::1\nset firewall family inet filter SRX_V4_IN term allow-ospf from protocol ospf\nset firewall family inet filter SRX_V4_IN term allow-ospf then accept\nset firewall family inet filter SRX_V4_IN term allow-bgp-dst from protocol tcp\nset firewall family inet filter SRX_V4_IN term allow-bgp-dst from destination-port 179\nset firewall family inet filter SRX_V4_IN term allow-bgp-dst then accept\nset firewall family inet filter SRX_V4_IN term allow-bgp-src from protocol tcp\nset firewall family inet filter SRX_V4_IN term allow-bgp-src from source-port 179\nset firewall family inet filter SRX_V4_IN term allow-bgp-src then accept\nset firewall family inet filter SRX_V4_IN term allow-https from protocol tcp\nset firewall family inet filter SRX_V4_IN term allow-https from destination-port 443\nset firewall family inet filter SRX_V4_IN term allow-https then accept\nset firewall family inet filter SRX_V4_IN term allow-dns from protocol udp\nset firewall family inet filter SRX_V4_IN term allow-dns from destination-port 53\nset firewall family inet filter SRX_V4_IN term allow-dns then accept\nset firewall family inet filter SRX_V4_IN term deny-all then discard\nset firewall family inet6 filter SRX_V6_IN term allow-v6-ospf from next-header ospf\nset firewall family inet6 filter SRX_V6_IN term allow-v6-ospf then accept\nset firewall family inet6 filter SRX_V6_IN term allow-v6-bgp-dst from next-header tcp\nset firewall family inet6 filter SRX_V6_IN term allow-v6-bgp-dst from destination-port 179\nset firewall family inet6 filter SRX_V6_IN term allow-v6-bgp-dst then accept\nset firewall family inet6 filter SRX_V6_IN term allow-v6-bgp-src from next-header tcp\nset firewall family inet6 filter SRX_V6_IN term allow-v6-bgp-src from source-port 179\nset firewall family inet6 filter SRX_V6_IN term allow-v6-bgp-src then accept\nset firewall family inet6 filter SRX_V6_IN term allow-v6-https from next-header tcp\nset firewall family inet6 filter SRX_V6_IN term allow-v6-https from destination-port 443\nset firewall family inet6 filter SRX_V6_IN term allow-v6-https then accept\nset firewall family inet6 filter SRX_V6_IN term allow-v6-dns from next-header udp\nset firewall family inet6 filter SRX_V6_IN term allow-v6-dns from destination-port 53\nset firewall family inet6 filter SRX_V6_IN term allow-v6-dns then accept\nset firewall family inet6 filter SRX_V6_IN term deny-v6-all then discard\nset security zones security-zone core interfaces ge-0/0/0.0\nset security zones security-zone dmz interfaces ge-0/0/1.0\nset security zones security-zone core address-book address blocked-v4 10.10.1.99/32\nset security zones security-zone core address-book address lan-v6 2001:db8:1::/48\nset security zones security-zone dmz address-book address dmz-v4 10.10.3.0/24\nset security zones security-zone dmz address-book address dmz-v6 2001:db8:3::/64\nset security policies from-zone core to-zone dmz policy allow-v4-except-blocked match source-address blocked-v4\nset security policies from-zone core to-zone dmz policy allow-v4-except-blocked match source-address-excluded\nset security policies from-zone core to-zone dmz policy allow-v4-except-blocked match destination-address dmz-v4\nset security policies from-zone core to-zone dmz policy allow-v4-except-blocked match application junos-https\nset security policies from-zone core to-zone dmz policy allow-v4-except-blocked then permit\nset security policies from-zone core to-zone dmz policy allow-v6-dmz match source-address lan-v6\nset security policies from-zone core to-zone dmz policy allow-v6-dmz match destination-address dmz-v6\nset security policies from-zone core to-zone dmz policy allow-v6-dmz match application junos-https\nset security policies from-zone core to-zone dmz policy allow-v6-dmz then permit\nset security nat source pool srx-snat-pool address 10.10.3.100/32\nset security nat source rule-set rs-core-to-dmz from zone core\nset security nat source rule-set rs-core-to-dmz to zone dmz\nset security nat source rule-set rs-core-to-dmz rule r-snat match source-address 10.10.1.0/24\nset security nat source rule-set rs-core-to-dmz rule r-snat then source-nat pool srx-snat-pool\nset security nat destination pool srx-dnat-pool address 10.10.3.20/32 port 8443\nset security nat destination rule-set rs-dnat-dmz from zone core\nset security nat destination rule-set rs-dnat-dmz rule r-dnat match destination-address 10.10.3.200/32\nset security nat destination rule-set rs-dnat-dmz rule r-dnat then destination-nat pool srx-dnat-pool\n"
+    },
+    {
+      "name": "fgt-fw",
+      "platform": "FORTINET_FORTIOS",
+      "config": "config system global\n    set hostname \"fgt-fw\"\nend\nconfig system interface\n    edit \"port1\"\n        set ip 10.10.14.2 255.255.255.252\n        set status up\n        config ipv6\n            set ip6-address 2001:db8:14::2/64\n        end\n    next\n    edit \"port2\"\n        set ip 10.10.4.1 255.255.255.0\n        set status up\n        config ipv6\n            set ip6-address 2001:db8:4::1/64\n        end\n    next\nend\nconfig system zone\n    edit \"CORE\"\n        set interface \"port1\"\n    next\n    edit \"DMZ2\"\n        set interface \"port2\"\n    next\nend\nconfig firewall address\n    edit \"lan-v4\"\n        set subnet 10.10.1.0 255.255.255.0\n    next\n    edit \"blocked-v4\"\n        set subnet 10.10.1.99 255.255.255.255\n    next\n    edit \"dmz2-v4\"\n        set subnet 10.10.4.0 255.255.255.0\n    next\nend\nconfig firewall address6\n    edit \"lan-v6\"\n        set ip6 2001:db8:1::/48\n    next\n    edit \"dmz2-v6\"\n        set ip6 2001:db8:4::/64\n    next\nend\nconfig firewall service custom\n    edit \"APP-8080\"\n        set protocol TCP/UDP/SCTP\n        set tcp-portrange 8080\n    next\nend\nconfig firewall service group\n    edit \"WEB_APPS\"\n        set member \"HTTPS\" \"APP-8080\"\n    next\nend\nconfig firewall ippool\n    edit \"fgt-snat-pool\"\n        set startip 10.10.4.200\n        set endip 10.10.4.205\n    next\nend\nconfig firewall policy\n    edit 1\n        set name \"allow-core-to-dmz2-v4\"\n        set srcintf \"CORE\"\n        set dstintf \"DMZ2\"\n        set srcaddr \"blocked-v4\"\n        set srcaddr-negate enable\n        set dstaddr \"dmz2-v4\"\n        set service \"WEB_APPS\"\n        set action accept\n    next\n    edit 2\n        set name \"shadowed-lan-to-dmz2-v4\"\n        set srcintf \"CORE\"\n        set dstintf \"DMZ2\"\n        set srcaddr \"lan-v4\"\n        set dstaddr \"dmz2-v4\"\n        set service \"HTTPS\"\n        set action accept\n    next\n    edit 3\n        set name \"allow-core-to-dmz2-v6\"\n        set srcintf \"CORE\"\n        set dstintf \"DMZ2\"\n        set srcaddr \"lan-v6\"\n        set dstaddr \"dmz2-v6\"\n        set service \"HTTPS\"\n        set action accept\n    next\nend\nconfig router static\n    edit 1\n        set dst 10.10.1.0 255.255.255.0\n        set gateway 10.10.14.1\n        set device \"port1\"\n    next\nend\nconfig router static6\n    edit 1\n        set dst 2001:db8:1::/48\n        set gateway 2001:db8:14::1\n        set device \"port1\"\n    next\nend\n"
+    }
+  ],
+  "layer1_edges": [
+    {
+      "node1": "ios-edge",
+      "iface1": "GigabitEthernet0/0",
+      "node2": "eos-core",
+      "iface2": "Ethernet1"
+    },
+    {
+      "node1": "eos-core",
+      "iface1": "Ethernet2",
+      "node2": "junos-srx",
+      "iface2": "ge-0/0/0.0"
+    },
+    {
+      "node1": "ios-edge",
+      "iface1": "GigabitEthernet0/1",
+      "node2": "fgt-fw",
+      "iface2": "port1"
+    }
+  ],
+  "checks": [
+    {
+      "question": "search_filters",
+      "params": {
+        "nodes": [
+          "ios-edge"
+        ],
+        "filters": [
+          "ACL_V4_A"
+        ],
+        "action": "permit",
+        "ip_protocol": "tcp",
+        "dst_port": 443
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "question": "search_filters",
+      "params": {
+        "nodes": [
+          "ios-edge"
+        ],
+        "filters": [
+          "ACL_V4_A"
+        ],
+        "action": "deny",
+        "ip_protocol": "tcp",
+        "dst_port": 23
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "question": "search_filters",
+      "params": {
+        "nodes": [
+          "ios-edge"
+        ],
+        "filters": [
+          "ACL_V6_A"
+        ],
+        "family": "ipv6",
+        "action": "permit",
+        "src_ipv6": "2001:db8:1::/48",
+        "ip_protocol": "tcp",
+        "dst_port": 443
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "question": "search_filters",
+      "params": {
+        "nodes": [
+          "ios-edge"
+        ],
+        "filters": [
+          "ACL_V6_A"
+        ],
+        "family": "ipv6",
+        "action": "deny",
+        "ip_protocol": "tcp",
+        "dst_port": 23
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "question": "filter_line_reachability",
+      "params": {
+        "nodes": [
+          "ios-edge"
+        ]
+      },
+      "expect": {
+        "min_rows": 2
+      }
+    },
+    {
+      "question": "compare_filters",
+      "params": {
+        "nodes": [
+          "ios-edge"
+        ],
+        "filters": [
+          "ACL_V4_A"
+        ],
+        "reference_filter": "ACL_V4_B"
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "question": "find_matching_filter_lines",
+      "params": {
+        "nodes": [
+          "ios-edge"
+        ],
+        "filters": [
+          "ACL_V4_A"
+        ],
+        "ip_protocol": "tcp",
+        "dst_port": 443
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "question": "find_matching_filter_lines",
+      "params": {
+        "nodes": [
+          "ios-edge"
+        ],
+        "filters": [
+          "ACL_V6_A"
+        ],
+        "family": "ipv6",
+        "src_ipv6": "2001:db8:1::/48",
+        "ip_protocol": "tcp",
+        "dst_port": 443
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "question": "test_filters",
+      "params": {
+        "nodes": [
+          "ios-edge"
+        ],
+        "filters": [
+          "ACL_V4_A"
+        ],
+        "src_ip": "10.10.1.10",
+        "dst_ip": "10.255.0.3",
+        "ip_protocol": "tcp",
+        "dst_port": 8085
+      },
+      "expect": {
+        "row_count": 1,
+        "rows": [
+          {
+            "node": "ios-edge",
+            "filter_name": "ACL_V4_A",
+            "action": "permit"
+          }
+        ]
+      }
+    },
+    {
+      "question": "test_filters",
+      "params": {
+        "nodes": [
+          "ios-edge"
+        ],
+        "filters": [
+          "ACL_V4_A"
+        ],
+        "src_ip": "10.10.1.10",
+        "dst_ip": "10.255.0.3",
+        "ip_protocol": "tcp",
+        "dst_port": 23
+      },
+      "expect": {
+        "row_count": 1,
+        "rows": [
+          {
+            "node": "ios-edge",
+            "filter_name": "ACL_V4_A",
+            "action": "deny"
+          }
+        ]
+      }
+    },
+    {
+      "question": "test_filters",
+      "params": {
+        "nodes": [
+          "ios-edge"
+        ],
+        "filters": [
+          "ACL_V6_A"
+        ],
+        "src_ip": "2001:db8:1::10",
+        "dst_ip": "2001:db8:ff::3",
+        "ip_protocol": "tcp",
+        "dst_port": 443
+      },
+      "expect": {
+        "row_count": 1,
+        "rows": [
+          {
+            "node": "ios-edge",
+            "filter_name": "ACL_V6_A",
+            "action": "permit"
+          }
+        ]
+      }
+    },
+    {
+      "question": "test_filters",
+      "params": {
+        "nodes": [
+          "ios-edge"
+        ],
+        "filters": [
+          "ACL_V6_A"
+        ],
+        "src_ip": "2001:db8:1::10",
+        "dst_ip": "2001:db8:ff::3",
+        "ip_protocol": "tcp",
+        "dst_port": 23
+      },
+      "expect": {
+        "row_count": 1,
+        "rows": [
+          {
+            "node": "ios-edge",
+            "filter_name": "ACL_V6_A",
+            "action": "deny"
+          }
+        ]
+      }
+    },
+    {
+      "question": "reachability",
+      "params": {
+        "start_node": "ios-edge",
+        "start_vrf": "default",
+        "src_ip": "10.255.0.1/32",
+        "dst_ip": "10.255.0.3/32",
+        "ip_protocol": "tcp",
+        "dst_port": 443
+      },
+      "expect": {
+        "mode": "exact",
+        "row_count": 1,
+        "rows": [
+          {
+            "disposition": "accepted"
+          }
+        ]
+      }
+    },
+    {
+      "question": "reachability",
+      "params": {
+        "start_node": "ios-edge",
+        "start_vrf": "default",
+        "family": "ipv6",
+        "src_ipv6": "2001:db8:ff::1/128",
+        "dst_ipv6": "2001:db8:ff::3/128",
+        "ip_protocol": "tcp",
+        "dst_port": 443
+      },
+      "expect": {
+        "mode": "exact",
+        "row_count": 1,
+        "rows": [
+          {
+            "disposition": "accepted"
+          }
+        ]
+      }
+    },
+    {
+      "question": "bidirectional_reachability",
+      "params": {
+        "start_node": "ios-edge",
+        "start_vrf": "default",
+        "src_ip": "10.255.0.1/32",
+        "dst_ip": "10.255.0.3/32",
+        "ip_protocol": "tcp",
+        "dst_port": 443
+      },
+      "expect": {
+        "min_rows": 1,
+        "dispositions": [
+          "accepted"
+        ],
+        "forbidden_dispositions": [
+          "denied_in",
+          "denied_out",
+          "no_route",
+          "null_routed",
+          "loop",
+          "neighbor_unreachable"
+        ]
+      }
+    },
+    {
+      "question": "bidirectional_reachability",
+      "params": {
+        "start_node": "ios-edge",
+        "start_vrf": "default",
+        "family": "ipv6",
+        "src_ipv6": "2001:db8:ff::1/128",
+        "dst_ipv6": "2001:db8:ff::3/128",
+        "ip_protocol": "tcp",
+        "dst_port": 443
+      },
+      "expect": {
+        "min_rows": 1,
+        "dispositions": [
+          "accepted"
+        ],
+        "forbidden_dispositions": [
+          "denied_in",
+          "denied_out",
+          "no_route",
+          "null_routed",
+          "loop",
+          "neighbor_unreachable"
+        ],
+        "contains_rows": [
+          {
+            "Bidirectional_Success": false
+          }
+        ]
+      }
+    },
+    {
+      "question": "traceroute",
+      "params": {
+        "start_node": "ios-edge",
+        "start_vrf": "default",
+        "src_ip": "10.255.0.1",
+        "dst_ip": "10.255.0.3",
+        "ip_protocol": "tcp",
+        "dst_port": 443
+      },
+      "expect": {
+        "disposition": "accepted"
+      }
+    },
+    {
+      "question": "traceroute",
+      "params": {
+        "start_node": "ios-edge",
+        "start_vrf": "default",
+        "src_ip": "2001:db8:ff::1",
+        "dst_ip": "2001:db8:ff::3",
+        "ip_protocol": "tcp",
+        "dst_port": 443
+      },
+      "expect": {
+        "disposition": "accepted"
+      }
+    },
+    {
+      "question": "traceroute",
+      "params": {
+        "start_node": "fgt-fw",
+        "start_interface": "port1",
+        "src_ip": "10.10.1.10",
+        "dst_ip": "10.10.4.20",
+        "ip_protocol": "tcp",
+        "dst_port": 443
+      },
+      "expect": {
+        "disposition": "delivered_to_subnet"
+      }
+    },
+    {
+      "question": "traceroute",
+      "params": {
+        "start_node": "fgt-fw",
+        "start_interface": "port1",
+        "src_ip": "10.10.1.99",
+        "dst_ip": "10.10.4.20",
+        "ip_protocol": "tcp",
+        "dst_port": 443
+      },
+      "expect": {
+        "disposition": "delivered_to_subnet"
+      }
+    },
+    {
+      "question": "routes",
+      "params": {
+        "nodes": [
+          "ios-edge",
+          "eos-core",
+          "junos-srx"
+        ],
+        "vrfs": [
+          "default"
+        ]
+      },
+      "expect": {
+        "min_rows": 6
+      }
+    },
+    {
+      "question": "bgp_rib",
+      "params": {
+        "nodes": [
+          "ios-edge",
+          "eos-core",
+          "junos-srx"
+        ]
+      },
+      "expect": {
+        "min_rows": 2
+      }
+    },
+    {
+      "question": "zone_policies",
+      "params": {
+        "node": "fgt-fw"
+      },
+      "expect": {
+        "min_rows": 3
+      }
+    },
+    {
+      "question": "zone_policies",
+      "params": {
+        "node": "junos-srx"
+      },
+      "expect": {
+        "min_rows": 2
+      }
+    },
+    {
+      "question": "nat_rules",
+      "params": {
+        "nodes": [
+          "ios-edge",
+          "junos-srx"
+        ]
+      },
+      "expect": {
+        "min_rows": 4
+      }
+    }
+  ],
+  "perturbations": [
+    {
+      "id": "flip_v6_acl_deny_https",
+      "condition": "ipv6_acl_permits_https",
+      "replace_cli": {
+        "device": "ios-edge",
+        "target": "  permit tcp 2001:db8:1::/48 any eq 443 established\n  permit tcp 2001:db8:1::/48 any eq 443 syn\n  permit tcp 2001:db8:1::/48 any eq 443\n  permit tcp host 2001:db8:1::10 any eq 443",
+        "replacement": "  deny tcp 2001:db8:1::/48 any eq 443"
+      },
+      "checks": [
+        {
+          "question": "test_filters",
+          "params": {
+            "nodes": [
+              "ios-edge"
+            ],
+            "filters": [
+              "ACL_V6_A"
+            ],
+            "src_ip": "2001:db8:1::10",
+            "dst_ip": "2001:db8:ff::3",
+            "ip_protocol": "tcp",
+            "dst_port": 443
+          },
+          "expect": {
+            "row_count": 1,
+            "rows": [
+              {
+                "node": "ios-edge",
+                "filter_name": "ACL_V6_A",
+                "action": "deny"
+              }
+            ]
+          }
+        },
+        {
+          "question": "traceroute",
+          "params": {
+            "start_node": "ios-edge",
+            "start_interface": "GigabitEthernet0/2",
+            "src_ip": "2001:db8:1::10",
+            "dst_ip": "2001:db8:ff::3",
+            "ip_protocol": "tcp",
+            "dst_port": 443
+          },
+          "expect": {
+            "disposition": "denied_in"
+          }
+        }
+      ]
+    },
+    {
+      "id": "flip_fgt_deny_dmz2_v4",
+      "condition": "fgt_policy_accepts_dmz2",
+      "replace_cli": {
+        "device": "fgt-fw",
+        "target": "        set name \"allow-core-to-dmz2-v4\"\n        set srcintf \"CORE\"\n        set dstintf \"DMZ2\"\n        set srcaddr \"blocked-v4\"\n        set srcaddr-negate enable\n        set dstaddr \"dmz2-v4\"\n        set service \"WEB_APPS\"\n        set action accept",
+        "replacement": "        set name \"allow-core-to-dmz2-v4\"\n        set srcintf \"CORE\"\n        set dstintf \"DMZ2\"\n        set srcaddr \"blocked-v4\"\n        set srcaddr-negate enable\n        set dstaddr \"dmz2-v4\"\n        set service \"WEB_APPS\"\n        set action deny"
+      },
+      "checks": [
+        {
+          "question": "traceroute",
+          "params": {
+            "start_node": "fgt-fw",
+            "start_interface": "port1",
+            "src_ip": "10.10.1.10",
+            "dst_ip": "10.10.4.20",
+            "ip_protocol": "tcp",
+            "dst_port": 443
+          },
+          "expect": {
+            "disposition": "denied_out"
+          }
+        },
+        {
+          "question": "reachability",
+          "params": {
+            "start_node": "fgt-fw",
+            "start_interface": "port1",
+            "src_ip": "10.10.1.10/32",
+            "dst_ip": "10.10.4.20/32",
+            "ip_protocol": "tcp",
+            "dst_port": 443
+          },
+          "expect": {
+            "mode": "exact",
+            "row_count": 1,
+            "rows": [
+              {
+                "disposition": "denied_out"
+              }
+            ]
+          }
+        }
+      ]
+    }
+  ]
+}

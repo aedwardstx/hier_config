@@ -1,0 +1,786 @@
+//! Exhaustive Phase 12 tests for all 14 `Platform` codecs, the 6-pair Tier-1
+//! cross-vendor translation matrix (`IOS <-> EOS <-> Junos`), and `ConfigView`
+//! differential parity for Cisco NX-OS and Cisco IOS-XR.
+
+use crate::common::{
+    ALL_PLATFORMS, assert_all, assert_config_view_base_parity, assert_default_gw_parity,
+    assert_eqs, assert_lossless_roundtrip as assert_lossless_same_vendor_roundtrip,
+    assert_next_vrf_static_route_unsupported, assert_zero_residual, ipv4_acl, ipv6_acl, lower_raw,
+    render_and_relower, repo_root, v4_pfx,
+};
+use hier_config_codecs::platforms::cisco_nxos::canonicalize_nxos_interface_name;
+use hier_config_codecs::platforms::cisco_xr::canonicalize_xr_interface_name;
+use hier_config_codecs::{codec_for_platform, lower_tree};
+use hier_config_core::{Platform, Tree, config_view};
+use hier_config_ir::{AclAction, IpProtocol, NeutralConfig, StaticRouteNextHop, SwitchportMode};
+use std::collections::BTreeSet;
+use std::net::Ipv4Addr;
+
+// 1. All 6 ordered Tier-1 cross-vendor translation pairs (IOS <-> EOS <-> Junos)
+
+fn sample_tier1_config(platform: Platform) -> &'static str {
+    match platform {
+        Platform::CiscoIos => {
+            "\
+hostname edge-tier1
+vrf definition TENANT
+ description Customer VRF
+ rd 65001:100
+vlan 10
+ name USERS
+ip access-list extended EDGE_IN
+ 10 permit tcp 192.0.2.0 0.0.0.255 198.51.100.0 0.0.0.255 eq 443 log
+ 20 deny ip any any
+interface GigabitEthernet0/1
+ description WAN Uplink
+ vrf forwarding TENANT
+ ip address 192.0.2.1 255.255.255.252
+ ip access-group EDGE_IN in
+interface GigabitEthernet0/2
+ description Disabled Port
+ shutdown
+ip route 0.0.0.0 0.0.0.0 192.0.2.2
+ip route 203.0.113.0 255.255.255.0 Null0
+"
+        }
+        Platform::AristaEos => {
+            "\
+hostname edge-tier1
+vrf instance TENANT
+ description Customer VRF
+ rd 65001:100
+vlan 10
+ name USERS
+ip access-list EDGE_IN
+ 10 permit tcp 192.0.2.0/24 198.51.100.0/24 eq 443 log
+ 20 deny ip any any
+interface Ethernet1
+ description WAN Uplink
+ vrf TENANT
+ ip address 192.0.2.1/30
+ ip access-group EDGE_IN in
+interface Ethernet2
+ description Disabled Port
+ shutdown
+ip routing vrf TENANT
+ip route 0.0.0.0/0 192.0.2.2
+ip route 203.0.113.0/24 Null0
+"
+        }
+        Platform::JuniperJunos => {
+            "\
+set system host-name edge-tier1
+set routing-instances TENANT instance-type virtual-router
+set routing-instances TENANT description \"Customer VRF\"
+set routing-instances TENANT route-distinguisher 65001:100
+set routing-instances TENANT interface ge-0/0/0.0
+set vlans USERS vlan-id 10
+set firewall family inet filter EDGE_IN term t1 from protocol tcp
+set firewall family inet filter EDGE_IN term t1 from source-address 192.0.2.0/24
+set firewall family inet filter EDGE_IN term t1 from destination-address 198.51.100.0/24
+set firewall family inet filter EDGE_IN term t1 from destination-port 443
+set firewall family inet filter EDGE_IN term t1 then accept
+set firewall family inet filter EDGE_IN term t1 then log
+set firewall family inet filter EDGE_IN term t2 then discard
+set interfaces ge-0/0/0 unit 0 description \"WAN Uplink\"
+set interfaces ge-0/0/0 unit 0 family inet address 192.0.2.1/30
+set interfaces ge-0/0/0 unit 0 family inet filter input EDGE_IN
+set interfaces ge-0/0/1 unit 0 description \"Disabled Port\"
+set interfaces ge-0/0/1 unit 0 disable
+set routing-options static route 0.0.0.0/0 next-hop 192.0.2.2
+set routing-options static route 203.0.113.0/24 discard
+"
+        }
+        other => panic!("unexpected Tier-1 platform: {other:?}"),
+    }
+}
+
+#[test]
+fn tier1_all_six_ordered_cross_vendor_translation_pairs() {
+    let pairs = [
+        (Platform::CiscoIos, Platform::AristaEos),
+        (Platform::CiscoIos, Platform::JuniperJunos),
+        (Platform::AristaEos, Platform::CiscoIos),
+        (Platform::AristaEos, Platform::JuniperJunos),
+        (Platform::JuniperJunos, Platform::CiscoIos),
+        (Platform::JuniperJunos, Platform::AristaEos),
+    ];
+
+    for (src_platform, dst_platform) in pairs {
+        assert_tier1_translation_pair(src_platform, dst_platform);
+    }
+}
+
+fn assert_tier1_translation_pair(src_platform: Platform, dst_platform: Platform) {
+    let raw = sample_tier1_config(src_platform);
+    let lowered = lower_raw(src_platform, raw);
+    assert_zero_residual(&lowered, &format!("{src_platform:?} Tier-1"));
+
+    let (rendered_tree, relowered) = render_and_relower(&lowered, dst_platform);
+    assert_eq!(rendered_tree.driver.platform, dst_platform);
+    assert_zero_residual(&relowered, &format!("{src_platform:?} -> {dst_platform:?}"));
+
+    assert_tier1_model_preserved(&lowered.neutral, &relowered.neutral);
+}
+
+fn assert_tier1_model_preserved(expected: &NeutralConfig, actual: &NeutralConfig) {
+    let acl = ipv4_acl(actual, "EDGE_IN");
+    assert_eqs!(
+        actual.system.hostname => expected.system.hostname,
+        actual.vlans() => expected.vlans(),
+        actual.vrfs.keys().collect::<Vec<_>>() => expected.vrfs.keys().collect::<Vec<_>>(),
+        actual.vrfs["TENANT"].description => expected.vrfs["TENANT"].description,
+        actual.vrfs["TENANT"].route_distinguisher => expected.vrfs["TENANT"].route_distinguisher,
+        actual.routing.static_routes.len() => expected.routing.static_routes.len(),
+        acl.lines.len() => 2,
+        (acl.lines[0].action, acl.lines[0].protocol, acl.lines[0].log, acl.lines[1].action)
+            => (AclAction::Permit, IpProtocol::Tcp, true, AclAction::Deny),
+    );
+    assert_all!(
+        actual
+            .interfaces
+            .values()
+            .any(|i| i.vrf() == Some("TENANT")),
+        actual
+            .interfaces
+            .values()
+            .any(|i| i.ipv4_addresses() == [v4_pfx("192.0.2.1/30")]),
+        actual
+            .interfaces
+            .values()
+            .any(|i| i.ingress_ipv4_acl() == Some("EDGE_IN")),
+        actual.interfaces.values().any(|i| !i.is_enabled()),
+    );
+}
+
+// 2. Exhaustive 14-platform codec registration & lossless round-trip matrix
+
+#[allow(clippy::too_many_lines)]
+const fn sample_mixed_config_for_platform(platform: Platform) -> &'static str {
+    match platform {
+        Platform::CiscoIos => {
+            "\
+hostname ios-r1
+interface Gi0/1
+ description Uplink
+ ip address 192.0.2.1 255.255.255.252
+ storm-control broadcast level 10
+ no shutdown
+ntp server 10.0.0.1
+"
+        }
+        Platform::AristaEos => {
+            "\
+hostname eos-r1
+interface Et1
+ description Uplink
+ ip address 192.0.2.1/30
+ storm-control broadcast level 10
+ no shutdown
+lldp timer 30
+ntp server 10.0.0.1
+"
+        }
+        Platform::JuniperJunos => {
+            "\
+set system host-name junos-r1
+set system ntp server 10.0.0.1
+set protocols lldp advertisement-interval 30
+set interfaces ge-0/0/0 unit 0 description Uplink
+set interfaces ge-0/0/0 unit 0 family inet address 192.0.2.1/30
+"
+        }
+        Platform::CiscoNxos => {
+            "\
+hostname nxos-r1
+feature bgp
+interface Eth1/1
+ description Uplink
+ no switchport
+ ip address 192.0.2.1/30
+ storm-control broadcast level 10
+ no shutdown
+ntp server 10.0.0.1 use-vrf default
+"
+        }
+        Platform::CiscoXr => {
+            "\
+hostname xr-r1
+interface Gi0/0/0/0
+ description Uplink
+ ipv4 address 192.0.2.1 255.255.255.252
+ lldp
+ no shutdown
+router static
+ address-family ipv4 unicast
+  0.0.0.0/0 192.0.2.2
+ntp
+ server 10.0.0.1
+"
+        }
+        Platform::Vyos => {
+            "\
+set system host-name vyos-r1
+set interfaces ethernet eth0 description \"WAN Uplink\"
+set interfaces ethernet eth0 address 192.0.2.1/30
+set protocols static route 0.0.0.0/0 next-hop 192.0.2.2
+set system ntp server 10.0.0.1
+set system conntrack table-size 262144
+"
+        }
+        Platform::FortinetFortios => {
+            "\
+config system global
+  set hostname \"fortios-fw1\"
+config system interface
+  edit \"wan1\"
+    set ip 192.0.2.1 255.255.255.252
+    set description \"WAN Uplink\"
+    set allowaccess ping https ssh
+  next
+config router static
+  edit 1
+    set dst 0.0.0.0 0.0.0.0
+    set gateway 192.0.2.2
+    set device \"wan1\"
+  next
+config system ntp
+  set ntpsync enable
+config system custom-unmodeled-feature
+  set option enable
+"
+        }
+        Platform::NokiaSrl => {
+            "\
+set system name host-name srl-r1
+set interface ethernet-1/1 description Uplink
+set interface ethernet-1/1 subinterface 0 ipv4 address 192.0.2.1/30
+set interface ethernet-1/1 subinterface 0 ipv6 address 2001:db8::1/64
+set interface ethernet-1/2 admin-state disable
+set interface ethernet-1/2 subinterface 0 description Down-Sub
+set interface ethernet-1/2 subinterface 0 admin-state disable
+set system ntp admin-state enable
+"
+        }
+        Platform::ArubaAoscx => {
+            "\
+hostname aoscx-sw1
+interface 1/1/1
+ description Uplink
+ mtu 9000
+ ip address 192.0.2.1/30
+ ipv6 address 2001:db8::1/64
+ no shutdown
+ no routing
+interface 1/1/2
+ shutdown
+ntp server 10.0.0.1
+lldp timer 30
+"
+        }
+        Platform::HpProcurve => {
+            "\
+hostname \"procurve-sw1\"
+interface 1
+ name \"Uplink\"
+ ip address 192.0.2.1 255.255.255.252
+ untagged vlan 10
+interface 2
+ name \"Old Port\"
+ disable
+sntp server 10.0.0.1
+"
+        }
+        Platform::HpComware5 => {
+            "\
+sysname comware-sw1
+interface GigabitEthernet1/0/1
+ description Uplink
+ mtu 1500
+ ip address 192.0.2.1 255.255.255.252
+ port link-mode route
+interface GigabitEthernet1/0/2
+ shutdown
+ntp-service unicast-server 10.0.0.1
+lldp global enable
+"
+        }
+        Platform::HuaweiVrp => {
+            "\
+sysname huawei-r1
+interface GigabitEthernet0/0/0
+ description Uplink
+ mtu 1500
+ ip address 192.0.2.1 255.255.255.252
+ port link-type trunk
+interface GigabitEthernet0/0/1
+ shutdown
+ntp-service unicast-server 10.0.0.1
+lldp enable
+"
+        }
+        Platform::RuckusFastiron => {
+            "\
+hostname fastiron-sw1
+interface ethernet 1/1/1
+ port-name Uplink
+ ip address 192.0.2.1 255.255.255.252
+ speed-duplex 1000-full-master
+interface ethernet 1/1/2
+ disable
+ntp
+ server 10.0.0.1
+"
+        }
+        Platform::Generic => {
+            "\
+hostname generic-r1
+interface eth0
+ description Uplink
+ mtu 1500
+ ip address 192.0.2.1/30
+ ipv6 address 2001:db8::1/64
+ custom-knob enabled
+interface eth1
+ shutdown
+ntp server 10.0.0.1
+"
+        }
+    }
+}
+
+#[test]
+fn exhaustive_all_14_platforms_registered_and_lossless_roundtrip() {
+    assert_eq!(ALL_PLATFORMS.len(), 14);
+    for platform in ALL_PLATFORMS {
+        assert!(
+            codec_for_platform(platform).is_some(),
+            "missing codec {platform:?}"
+        );
+        let lowered = assert_lossless_same_vendor_roundtrip(
+            platform,
+            sample_mixed_config_for_platform(platform),
+        );
+        assert_all!(
+            lowered.neutral.system.hostname.is_some(),
+            !lowered.neutral.interfaces.is_empty(),
+            !lowered.residual.is_empty(),
+        );
+    }
+}
+
+#[test]
+fn integration_fixtures_lossless_roundtrip_across_platforms() {
+    for (platform, filename) in [
+        (Platform::CiscoNxos, "nxos_running.conf"),
+        (Platform::CiscoXr, "iosxr_running.conf"),
+        (Platform::Vyos, "vyos_running.conf"),
+        (Platform::FortinetFortios, "fortios_running.conf"),
+        (Platform::ArubaAoscx, "aruba_aoscx_running.conf"),
+        (Platform::HpComware5, "comware5_running.conf"),
+        (Platform::HpProcurve, "procurve_running.conf"),
+        (Platform::RuckusFastiron, "fastiron_l3_running.conf"),
+    ] {
+        let path = repo_root()
+            .join("tests/integration/fixtures")
+            .join(filename);
+        let raw = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{filename}: {e}"));
+        assert!(
+            assert_lossless_same_vendor_roundtrip(platform, &raw)
+                .neutral
+                .system
+                .hostname
+                .is_some()
+        );
+    }
+}
+
+// 3. Detailed feature tests for NX-OS, IOS-XR, VyOS, and FortiOS
+
+#[test]
+fn cisco_nxos_interface_name_canonicalization() {
+    for (input, expected) in [
+        ("Eth1/1", "Ethernet1/1"),
+        ("Po10", "port-channel10"),
+        ("Lo0", "loopback0"),
+        ("Vl100", "Vlan100"),
+        ("mgmt0", "mgmt0"),
+    ] {
+        assert_eq!(canonicalize_nxos_interface_name(input), expected, "{input}");
+    }
+}
+
+#[test]
+fn cisco_nxos_full_feature_roundtrip_and_canonicalization() {
+    let raw = "\
+hostname nxos-core
+vlan 10
+ name USERS
+vlan 20
+ name SUSPENDED
+ shutdown
+vrf context CUST_A
+ description Customer A
+ rd 65001:100
+ ip route 10.20.0.0/16 192.0.2.2 110 tag 42
+ ipv6 route 2001:db8:20::/48 2001:db8::2
+ custom-vrf-line enabled
+ip access-list IN_V4
+ permit tcp host 192.0.2.10 eq ssh 198.51.100.0/24 eq https syn ack log
+ 20 permit udp 10.0.0.0/8 range 1000 2000 any lt 1024
+ 30 permit tcp any gt 1023 any established
+ 40 permit icmp any any 8 0
+ 50 deny ip any any log
+ remark keep-as-residual
+ipv6 access-list IN_V6
+ permit tcp host 2001:db8::1 any eq 443
+ 20 deny ipv6 any any log
+interface Eth1/1
+ description Uplink
+ vrf member CUST_A
+ mtu 9216
+ no switchport
+ ip address 192.0.2.1 255.255.255.252
+ ip address 192.0.2.5/30 secondary
+ ipv6 address 2001:db8:1::1/64
+ ip access-group IN_V4 in
+ ip access-group IN_V4 out
+ ipv6 access-group IN_V6 in
+ ipv6 traffic-filter IN_V6 out
+ no shutdown
+interface Eth1/2
+ switchport
+ switchport access vlan 10
+ channel-group 1 mode on
+interface Po1
+ switchport mode trunk
+ switchport trunk native vlan 10
+ switchport trunk allowed vlan 10,20
+ switchport trunk allowed vlan add 30-32
+interface Lo0
+ ip address 10.255.0.1/32
+ip route 0.0.0.0 0.0.0.0 192.0.2.2
+ip route 198.51.100.0/24 Null0 200 tag 99
+ip route 172.16.0.0/16 Eth1/1 192.0.2.2
+ipv6 route ::/0 Eth1/1
+";
+    let lowered = assert_lossless_same_vendor_roundtrip(Platform::CiscoNxos, raw);
+    let m = &lowered.neutral;
+    assert!(!m.vlans().unwrap()[&20].is_active());
+    assert_eqs!(
+        m.vlans().expect("vlans").len() => 2,
+        m.vrfs["CUST_A"].route_distinguisher.as_deref() => Some("65001:100"),
+        m.interfaces["Ethernet1/1"].mtu => Some(9216),
+        m.interfaces["Ethernet1/1"].ipv4_addresses().len() => 2,
+        m.interfaces["Ethernet1/2"].bundle_id() => Some("port-channel1"),
+        m.interfaces["port-channel1"].allowed_vlans().map(|v| v.iter().collect::<BTreeSet<_>>())
+            => Some(BTreeSet::from([10, 20, 30, 31, 32])),
+        ipv4_acl(m, "IN_V4").lines.len() => 5,
+        ipv6_acl(m, "IN_V6").lines.len() => 2,
+        m.routing.static_routes.len() => 6,
+    );
+}
+
+#[test]
+fn cisco_xr_full_feature_roundtrip_and_canonicalization() {
+    for (input, expected) in [
+        ("Gi0/0/0/0", "GigabitEthernet0/0/0/0"),
+        ("Te0/0/0/1", "TenGigE0/0/0/1"),
+        ("Hu0/0/0/0", "HundredGigE0/0/0/0"),
+        ("BE10", "Bundle-Ether10"),
+        ("Lo0", "Loopback0"),
+    ] {
+        assert_eq!(canonicalize_xr_interface_name(input), expected, "{input}");
+    }
+
+    let raw = "\
+hostname xr-core
+vrf TENANT_A
+ description Tenant A VRF
+ address-family ipv4 unicast
+  import route-target
+   65001:100
+ipv4 access-list EDGE_V4
+ permit tcp host 192.0.2.10 eq ssh 198.51.100.0/24 eq https syn ack log
+ 20 permit udp 10.0.0.0/8 range 1000 2000 any lt 1024
+ 30 permit tcp any gt 1023 any established
+ 40 permit icmp any any 8 0
+ 50 deny ipv4 any any log
+ remark xr-residual
+ipv6 access-list EDGE_V6
+ permit tcp host 2001:db8::1 any eq 443
+ 20 deny ipv6 any any log
+interface Gi0/0/0/0
+ description Core Uplink
+ vrf TENANT_A
+ mtu 9000
+ ipv4 address 192.0.2.1/30
+ ipv4 address 192.0.2.5 255.255.255.252 secondary
+ ipv6 address 2001:db8:1::1/64
+ ipv4 access-group EDGE_V4 ingress
+ ipv4 access-group EDGE_V4 egress
+ ipv6 access-group EDGE_V6 ingress
+ ipv6 access-group EDGE_V6 egress
+ no shutdown
+interface Gi0/0/0/1.100
+ encapsulation dot1q 100
+ ipv4 address 10.100.0.1 255.255.255.0
+interface Te0/0/0/2
+ bundle id 10 mode on
+interface BE10
+ description Aggregated Link
+ shutdown
+router static
+ address-family ipv4 unicast
+  0.0.0.0/0 192.0.2.2
+  198.51.100.0/24 Null0 200 tag 77
+  172.16.0.0/16 Gi0/0/0/0 192.0.2.2
+ address-family ipv6 unicast
+  ::/0 Gi0/0/0/0
+ vrf TENANT_A
+  address-family ipv4 unicast
+   10.20.0.0/16 192.0.2.2 120 tag 55
+  address-family ipv6 unicast
+   2001:db8:20::/48 2001:db8:1::2
+";
+    let lowered = assert_lossless_same_vendor_roundtrip(Platform::CiscoXr, raw);
+    let m = &lowered.neutral;
+    assert!(!m.interfaces["Bundle-Ether10"].is_enabled());
+    assert_eqs!(
+        m.vrfs["TENANT_A"].description.as_deref() => Some("Tenant A VRF"),
+        m.interfaces["GigabitEthernet0/0/0/0"].ipv4_addresses().len() => 2,
+        m.interfaces["GigabitEthernet0/0/0/1.100"].native_vlan() => Some(100),
+        m.interfaces["TenGigE0/0/0/2"].bundle_id() => Some("Bundle-Ether10"),
+        m.routing.static_routes.len() => 6,
+        ipv4_acl(m, "EDGE_V4").lines.len() => 5,
+        ipv6_acl(m, "EDGE_V6").lines.len() => 2,
+    );
+}
+
+#[test]
+fn vyos_full_feature_roundtrip() {
+    let raw = "\
+set system host-name vyos-edge
+set vrf name CUST description \"Customer VRF\"
+set interfaces ethernet eth0 description \"WAN Uplink\"
+set interfaces ethernet eth0 address 192.0.2.1/30
+set interfaces ethernet eth0 address 2001:db8:1::1/64
+set interfaces ethernet eth0 mtu 9000
+set interfaces ethernet eth0 vrf CUST
+set interfaces ethernet eth0 firewall in name EDGE_V4
+set interfaces ethernet eth0 firewall out name EDGE_V4
+set interfaces ethernet eth0 firewall in ipv6-name EDGE_V6
+set interfaces ethernet eth0 firewall out ipv6-name EDGE_V6
+set interfaces ethernet eth0 vif 100 description \"VLAN 100\"
+set interfaces ethernet eth0 vif 100 address 10.100.0.1/24
+set interfaces loopback lo address 10.255.0.1/32
+set interfaces bonding bond0 disable
+set protocols static route 0.0.0.0/0 next-hop 192.0.2.2 distance 10
+set protocols static route 198.51.100.0/24 blackhole distance 200
+set protocols static route 172.16.0.0/16 interface eth0
+set protocols static route6 ::/0 next-hop 2001:db8:1::2
+set vrf name CUST protocols static route 10.20.0.0/16 next-hop 192.0.2.2
+set firewall name EDGE_V4 rule 10 action accept
+set firewall name EDGE_V4 rule 10 protocol tcp
+set firewall name EDGE_V4 rule 10 source address 192.0.2.0/24
+set firewall name EDGE_V4 rule 10 source port 1024-65535
+set firewall name EDGE_V4 rule 10 destination address 198.51.100.0/24
+set firewall name EDGE_V4 rule 10 destination port 443
+set firewall name EDGE_V4 rule 10 log enable
+set firewall name EDGE_V4 rule 20 action reject
+set firewall ipv6-name EDGE_V6 rule 10 action accept
+set firewall ipv6-name EDGE_V6 rule 10 protocol tcp
+set firewall ipv6-name EDGE_V6 rule 10 source address 2001:db8::/32
+set firewall ipv6-name EDGE_V6 rule 10 destination port 443
+set firewall ipv6-name EDGE_V6 rule 20 action drop
+set system ntp server 10.0.0.1
+set system conntrack table-size 262144
+";
+    let lowered = assert_lossless_same_vendor_roundtrip(Platform::Vyos, raw);
+    let m = &lowered.neutral;
+    assert_eq!(m.system.hostname.as_deref(), Some("vyos-edge"));
+    assert_eq!(m.vrfs["CUST"].description.as_deref(), Some("Customer VRF"));
+    assert_eq!(m.interfaces["eth0"].mtu, Some(9000));
+    assert_eq!(m.interfaces["eth0.100"].ipv4_addresses().len(), 1);
+    assert!(!m.interfaces["bond0"].is_enabled());
+    assert_eq!(m.routing.static_routes.len(), 5);
+    assert_eq!(ipv4_acl(m, "EDGE_V4").lines.len(), 2);
+    assert_eq!(ipv6_acl(m, "EDGE_V6").lines.len(), 2);
+    assert_eq!(lowered.residual.leaf_lineages().len(), 1);
+}
+
+#[test]
+fn fortios_full_feature_roundtrip() {
+    let raw = "\
+config system global
+  set hostname \"fg-edge-01\"
+  set timezone 04
+end
+config system interface
+  edit \"wan1\"
+    set vdom \"root\"
+    set ip 203.0.113.1/30
+    set description \"WAN Link\"
+    set mtu 1500
+    set status up
+    set allowaccess ping https
+  next
+  edit \"lan2\"
+    set ip 10.2.2.1 255.255.255.0
+    set description \"Disabled LAN\"
+    set status down
+  next
+end
+config router static
+  edit 10
+    set dst 0.0.0.0 0.0.0.0
+    set gateway 203.0.113.2
+    set device \"wan1\"
+    set distance 10
+  next
+  edit 20
+    set dst 198.51.100.0/24
+    set blackhole enable
+    set distance 200
+  next
+  edit 30
+    set dst 172.16.0.0 255.255.0.0
+    set device \"lan2\"
+  next
+  edit 40
+    set dst 10.99.0.0 255.255.0.0
+    set gateway 203.0.113.2
+  next
+end
+config router static6
+  edit 1
+    set dst ::/0
+    set gateway 2001:db8::1
+    set device \"wan1\"
+  next
+end
+";
+    let lowered = assert_lossless_same_vendor_roundtrip(Platform::FortinetFortios, raw);
+    let m = &lowered.neutral;
+    assert_all!(
+        !m.interfaces["lan2"].is_enabled(),
+        m.routing
+            .static_routes
+            .iter()
+            .any(|r| r.next_hop == StaticRouteNextHop::Discard),
+    );
+    assert_eqs!(
+        m.system.hostname.as_deref() => Some("fg-edge-01"),
+        m.interfaces["wan1"].vrf() => Some("root"),
+        m.interfaces["wan1"].mtu => Some(1500),
+        m.routing.static_routes.len() => 5,
+    );
+}
+
+#[test]
+fn unsupported_next_vrf_static_route_rejected_on_new_codecs() {
+    assert_next_vrf_static_route_unsupported(&[
+        Platform::CiscoNxos,
+        Platform::CiscoXr,
+        Platform::Vyos,
+        Platform::FortinetFortios,
+    ]);
+}
+
+// 4. ConfigView differential parity tests for Cisco NX-OS and Cisco IOS-XR
+
+#[test]
+fn cisco_nxos_differential_parity_with_config_view() {
+    let raw = "\
+hostname NEXUS-CORE-01
+vlan 100
+  name DATA_VLAN
+vlan 200
+  name VOICE_VLAN
+vrf context PROD
+interface Ethernet1/1
+  description Uplink Port
+  no switchport
+  vrf member PROD
+  ip address 172.16.1.1/24
+  no shutdown
+interface Ethernet1/2
+  description Access Port
+  switchport mode access
+  switchport access vlan 100
+  no shutdown
+interface Ethernet1/3
+  description Bundle Member
+  channel-group 10 mode active
+  no shutdown
+interface Ethernet1/4
+  description Disabled Port
+  shutdown
+interface port-channel10
+  description Trunk LAG
+  switchport mode trunk
+  switchport trunk native vlan 100
+  switchport trunk allowed vlan 100,200
+interface Vlan100
+  description Data SVI
+  ip address 10.100.1.1/24
+ip route 0.0.0.0/0 172.16.1.254
+";
+    let tree = Tree::from_str(Platform::CiscoNxos, raw).expect("parse nxos");
+    let lowered = lower_tree(&tree).expect("lower nxos");
+    let view = config_view(&tree).expect("Cisco NX-OS ConfigView must exist");
+
+    assert_config_view_base_parity(&lowered.neutral, &view);
+    assert_default_gw_parity(&lowered.neutral, &view, Ipv4Addr::new(172, 16, 1, 254));
+    assert_eqs!(
+        lowered.neutral.interfaces["Ethernet1/1"].switchport_mode() => Some(SwitchportMode::Routed),
+        lowered.neutral.interfaces["Ethernet1/2"].switchport_mode() => Some(SwitchportMode::Access),
+        lowered.neutral.interfaces["port-channel10"].switchport_mode() => Some(SwitchportMode::Trunk),
+    );
+}
+
+#[test]
+fn cisco_xr_differential_parity_with_config_view() {
+    let raw = "\
+hostname XR-ROUTER-01
+vrf CORE
+interface GigabitEthernet0/0/0/0
+  description WAN Interface
+  vrf CORE
+  ipv4 address 203.0.113.1 255.255.255.252
+  no shutdown
+interface GigabitEthernet0/0/0/1.100
+  description Tagged Subinterface
+  encapsulation dot1q 100
+  ipv4 address 10.100.1.1 255.255.255.0
+  no shutdown
+interface GigabitEthernet0/0/0/2
+  description Disabled Interface
+  ipv4 address 10.2.2.1 255.255.255.0
+  shutdown
+interface TenGigE0/0/0/3
+  description Bundle Member
+  bundle id 20 mode active
+interface Bundle-Ether20
+  description Core LAG
+router static
+  address-family ipv4 unicast
+    0.0.0.0/0 203.0.113.2
+    10.10.0.0/16 10.100.1.254
+";
+    let tree = Tree::from_str(Platform::CiscoXr, raw).expect("parse iosxr");
+    let lowered = lower_tree(&tree).expect("lower iosxr");
+    let view = config_view(&tree).expect("Cisco IOS-XR ConfigView must exist");
+
+    assert_config_view_base_parity(&lowered.neutral, &view);
+    assert_default_gw_parity(&lowered.neutral, &view, Ipv4Addr::new(203, 0, 113, 2));
+    for iv in view.interface_views() {
+        let iface = &lowered.neutral.interfaces[iv.name()];
+        assert_eq!(
+            iface.native_vlan().map(u32::from),
+            iv.native_vlan(),
+            "native_vlan mismatch on {}",
+            iv.name()
+        );
+    }
+}

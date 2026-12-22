@@ -1,0 +1,526 @@
+{
+  "schema_version": 1,
+  "name": "specifiers_and_minesweeper_deep_mcdc",
+  "description": "4-router IOS diamond topology exercising deep Batfish specifier grammar, Minesweeper symbolic/concrete route-policy verification, all 12 newly wired questions, and 2 MC/DC perturbations.",
+  "provenance": {
+    "source": "native",
+    "license": "Apache-2.0"
+  },
+  "require_identical_neutral_emit": false,
+  "devices": [
+    {
+      "name": "r1",
+      "platform": "CISCO_IOS",
+      "config": "hostname r1\nvrf definition PROD\n  rd 65001:100\nvrf definition MGMT\n  rd 65001:200\nip prefix-list PL_CUST seq 10 permit 10.50.0.0/16 le 24\nip prefix-list PL_STRICT seq 10 permit 10.50.1.0/24\nip community-list standard CL_CUST permit 65100:100\nip as-path access-list 10 permit ^65100_\nroute-map RM_IN_A permit 10\n  match ip address prefix-list PL_CUST\n  match community CL_CUST\n  match as-path 10\n  set local-preference 200\n  set metric 50\n  set community 65001:200 additive\n  set as-path prepend 65001\n  set tag 42\nroute-map RM_IN_A_CLONE permit 10\n  match ip address prefix-list PL_CUST\n  match community CL_CUST\n  match as-path 10\n  set local-preference 200\n  set metric 50\n  set community 65001:200 additive\n  set as-path prepend 65001\n  set tag 42\nroute-map RM_IN_B permit 10\n  match ip address prefix-list PL_STRICT\n  set local-preference 150\n  set metric 100\n  set tag 99\nroute-map RM_OUT_A permit 10\n  match ip address prefix-list PL_CUST\n  set metric 20\n  set community 65001:999\nroute-map RM_OUT_B permit 10\n  match ip address prefix-list PL_CUST\n  set metric 20\n  set community 65001:999\nroute-map RM_DENY_BOGON deny 10\n  match ip address prefix-list PL_STRICT\nroute-map RM_DENY_BOGON permit 20\n  set local-preference 120\ninterface GigabitEthernet0/0\n  ip address 10.1.12.1 255.255.255.252\ninterface GigabitEthernet0/1\n  ip address 10.1.13.1 255.255.255.252\ninterface GigabitEthernet0/2\n  ip address 10.1.10.2 255.255.255.0\n  vrrp 10 ip 10.1.10.1\n  vrrp 10 priority 120\n  vrrp 10 preempt\ninterface GigabitEthernet0/3\n  vrf forwarding PROD\n  ip address 172.20.1.1 255.255.255.0\ninterface GigabitEthernet0/4\n  vrf forwarding MGMT\n  ip address 172.20.2.1 255.255.255.0\ninterface Loopback0\n  ip address 10.1.0.1 255.255.255.255\nrouter ospf 1\n  router-id 10.1.0.1\n  network 10.1.12.0 0.0.0.3 area 0\n  network 10.1.13.0 0.0.0.3 area 0\n  network 10.1.10.0 0.0.0.255 area 0\n  network 10.1.0.1 0.0.0.0 area 0\nrouter bgp 65001\n  bgp router-id 10.1.0.1\n  neighbor PG_CUST_A peer-group\n  neighbor PG_CUST_A remote-as 65100\n  neighbor PG_CUST_A route-map RM_IN_A in\n  neighbor PG_CUST_A route-map RM_OUT_A out\n  neighbor PG_CUST_B peer-group\n  neighbor PG_CUST_B remote-as 65100\n  neighbor PG_CUST_B route-map RM_IN_B in\n  neighbor PG_CUST_B route-map RM_OUT_B out\n  neighbor PG_AUDIT peer-group\n  neighbor PG_AUDIT remote-as 65100\n  neighbor PG_AUDIT route-map RM_DENY_BOGON in\n  neighbor PG_AUDIT route-map RM_IN_A_CLONE out\n  neighbor 10.1.12.2 peer-group PG_CUST_A\n  neighbor 10.1.13.2 peer-group PG_CUST_B\n  network 10.1.0.1 mask 255.255.255.255\n"
+    },
+    {
+      "name": "r2",
+      "platform": "CISCO_IOS",
+      "config": "hostname r2\nip access-list extended PATH_ACL\n  10 permit ip any any\ninterface GigabitEthernet0/0\n  ip address 10.1.12.2 255.255.255.252\n  ip access-group PATH_ACL in\ninterface GigabitEthernet0/1\n  ip address 10.1.24.1 255.255.255.252\ninterface Loopback0\n  ip address 10.1.0.2 255.255.255.255\nrouter ospf 1\n  router-id 10.1.0.2\n  network 10.1.12.0 0.0.0.3 area 0\n  network 10.1.24.0 0.0.0.3 area 0\n  network 10.1.0.2 0.0.0.0 area 0\nrouter bgp 65100\n  bgp router-id 10.1.0.2\n  neighbor 10.1.12.1 remote-as 65001\n  network 10.1.0.2 mask 255.255.255.255\n"
+    },
+    {
+      "name": "r3",
+      "platform": "CISCO_IOS",
+      "config": "hostname r3\nip access-list extended PATH_ACL\n  10 permit ip any any\ninterface GigabitEthernet0/0\n  ip address 10.1.13.2 255.255.255.252\n  ip access-group PATH_ACL in\ninterface GigabitEthernet0/1\n  ip address 10.1.34.1 255.255.255.252\ninterface Loopback0\n  ip address 10.1.0.3 255.255.255.255\nrouter ospf 1\n  router-id 10.1.0.3\n  network 10.1.13.0 0.0.0.3 area 0\n  network 10.1.34.0 0.0.0.3 area 0\n  network 10.1.0.3 0.0.0.0 area 0\nrouter bgp 65100\n  bgp router-id 10.1.0.3\n  neighbor 10.1.13.1 remote-as 65001\n  network 10.1.0.3 mask 255.255.255.255\n"
+    },
+    {
+      "name": "r4",
+      "platform": "CISCO_IOS",
+      "config": "hostname r4\ninterface GigabitEthernet0/0\n  ip address 10.1.24.2 255.255.255.252\ninterface GigabitEthernet0/1\n  ip address 10.1.34.2 255.255.255.252\ninterface GigabitEthernet0/2\n  ip address 10.1.40.2 255.255.255.0\n  vrrp 40 ip 10.1.40.1\n  vrrp 40 priority 110\ninterface Loopback0\n  ip address 10.1.0.4 255.255.255.255\nrouter ospf 1\n  router-id 10.1.0.4\n  network 10.1.24.0 0.0.0.3 area 0\n  network 10.1.34.0 0.0.0.3 area 0\n  network 10.1.40.0 0.0.0.255 area 0\n  network 10.1.0.4 0.0.0.0 area 0\n"
+    }
+  ],
+  "layer1_edges": [
+    {
+      "node1": "r1",
+      "iface1": "GigabitEthernet0/0",
+      "node2": "r2",
+      "iface2": "GigabitEthernet0/0"
+    },
+    {
+      "node1": "r1",
+      "iface1": "GigabitEthernet0/1",
+      "node2": "r3",
+      "iface2": "GigabitEthernet0/0"
+    },
+    {
+      "node1": "r2",
+      "iface1": "GigabitEthernet0/1",
+      "node2": "r4",
+      "iface2": "GigabitEthernet0/0"
+    },
+    {
+      "node1": "r3",
+      "iface1": "GigabitEthernet0/1",
+      "node2": "r4",
+      "iface2": "GigabitEthernet0/1"
+    }
+  ],
+  "checks": [
+    {
+      "question": "resolve_node_specifier",
+      "params": {
+        "specifier": "(/r[1-4]/ \\ r3) , r3"
+      },
+      "expect": {
+        "row_count": 4
+      }
+    },
+    {
+      "question": "resolve_node_specifier",
+      "params": {
+        "specifier": "@vrf(PROD) & /r.*/"
+      },
+      "expect": {
+        "row_count": 1,
+        "rows": [
+          { "node": "r1" }
+        ]
+      }
+    },
+    {
+      "question": "resolve_node_specifier",
+      "params": {
+        "specifier": "(@vrf(default) \\ (r2, r3))"
+      },
+      "expect": {
+        "row_count": 2,
+        "rows": [
+          { "node": "r1" },
+          { "node": "r4" }
+        ]
+      }
+    },
+    {
+      "question": "resolve_interface_specifier",
+      "params": {
+        "specifier": "r1[/GigabitEthernet0\\/.*/] & @vrf(PROD)"
+      },
+      "expect": {
+        "row_count": 1,
+        "rows": [
+          { "node": "r1", "interface_name": "GigabitEthernet0/3" }
+        ]
+      }
+    },
+    {
+      "question": "resolve_interface_specifier",
+      "params": {
+        "nodes": "r2, r3",
+        "interfaces": "(/GigabitEthernet.*/ , Loopback0) \\ GigabitEthernet0/1"
+      },
+      "expect": {
+        "row_count": 4
+      }
+    },
+    {
+      "question": "resolve_interface_specifier",
+      "params": {
+        "specifier": "r4[GigabitEthernet0/2, Loopback0]"
+      },
+      "expect": {
+        "row_count": 2
+      }
+    },
+    {
+      "question": "resolve_ip_specifier",
+      "params": {
+        "specifier": "(10.1.0.1-10.1.0.4 , 10.1.12.0/30) \\ 10.1.0.3"
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "question": "resolve_ip_specifier",
+      "params": {
+        "specifier": "10.1.0.0/24 & 10.1.0.1-10.1.0.4"
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "question": "search_route_policies",
+      "params": {
+        "nodes": ["r1"],
+        "policies": ["RM_IN_A"],
+        "action": "permit",
+        "input_constraints": {
+          "prefixes": [
+            { "prefix": "10.50.0.0/16", "min_len": 16, "max_len": 24 }
+          ],
+          "required_communities": ["65100:100"],
+          "as_path_regex": "^65100_"
+        },
+        "output_constraints": {
+          "local_preference": { "start": 200, "end": 200 },
+          "med": { "start": 50, "end": 50 },
+          "tag": { "start": 42, "end": 42 },
+          "required_communities": ["65001:200"]
+        }
+      },
+      "expect": {
+        "row_count": 1,
+        "rows": [
+          { "Node": "r1", "Policy_Name": "RM_IN_A", "Action": "PERMIT" }
+        ]
+      }
+    },
+    {
+      "question": "search_route_policies",
+      "params": {
+        "nodes": ["r1"],
+        "policies": ["RM_IN_A"],
+        "action": "permit",
+        "input_constraints": {
+          "prefixes": [
+            { "prefix": "10.50.0.0/16", "min_len": 16, "max_len": 24 }
+          ],
+          "required_communities": ["65100:100"]
+        },
+        "violated_output_constraints": {
+          "local_preference": { "start": 300, "end": 400 }
+        }
+      },
+      "expect": {
+        "row_count": 1,
+        "rows": [
+          { "Node": "r1", "Policy_Name": "RM_IN_A", "Action": "PERMIT" }
+        ]
+      }
+    },
+    {
+      "question": "search_route_policies",
+      "params": {
+        "nodes": ["r1"],
+        "policies": ["RM_DENY_BOGON"],
+        "action": "deny",
+        "input_constraints": {
+          "prefixes": [
+            { "prefix": "10.50.1.0/24", "min_len": 24, "max_len": 24 }
+          ]
+        }
+      },
+      "expect": {
+        "row_count": 1,
+        "rows": [
+          { "Node": "r1", "Policy_Name": "RM_DENY_BOGON", "Action": "DENY" }
+        ]
+      }
+    },
+    {
+      "question": "compare_route_policies",
+      "params": {
+        "nodes": ["r1"],
+        "policy_a": "RM_IN_A",
+        "policy_b": "RM_IN_A_CLONE"
+      },
+      "expect": {
+        "row_count": 0
+      }
+    },
+    {
+      "question": "compare_route_policies",
+      "params": {
+        "nodes": ["r1"],
+        "policy_a": "RM_IN_A",
+        "policy_b": "RM_IN_B"
+      },
+      "expect": {
+        "min_rows": 1,
+        "rows": [
+          { "Node": "r1", "Policy_A": "RM_IN_A", "Policy_B": "RM_IN_B" }
+        ]
+      }
+    },
+    {
+      "question": "compare_peer_group_policies",
+      "params": {
+        "nodes": ["r1"],
+        "peer_group_a": "PG_CUST_A",
+        "peer_group_b": "PG_CUST_B",
+        "direction": "in"
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "question": "compare_peer_group_policies",
+      "params": {
+        "nodes": ["r1"],
+        "peer_group_a": "PG_CUST_A",
+        "peer_group_b": "PG_CUST_B",
+        "direction": "out"
+      },
+      "expect": {
+        "row_count": 0
+      }
+    },
+    {
+      "question": "test_route_policies",
+      "params": {
+        "nodes": ["r1"],
+        "policies": ["RM_IN_A"],
+        "direction": "in",
+        "prefix": "10.50.1.0/24",
+        "local_preference": 100,
+        "metric": 0,
+        "as_path": [65100, 65200],
+        "communities": ["65100:100"],
+        "tag": 1
+      },
+      "expect": {
+        "row_count": 1,
+        "rows": [
+          { "node": "r1", "policy_name": "RM_IN_A", "action": "PERMIT" }
+        ]
+      }
+    },
+    {
+      "question": "test_route_policies",
+      "params": {
+        "nodes": ["r1"],
+        "policies": ["RM_DENY_BOGON"],
+        "direction": "in",
+        "prefix": "10.50.1.0/24"
+      },
+      "expect": {
+        "row_count": 1,
+        "rows": [
+          { "node": "r1", "policy_name": "RM_DENY_BOGON", "action": "DENY" }
+        ]
+      }
+    },
+    {
+      "question": "init_issues",
+      "params": {},
+      "expect": {
+        "min_rows": 0
+      }
+    },
+    {
+      "question": "parse_warning",
+      "params": {},
+      "expect": {
+        "min_rows": 0
+      }
+    },
+    {
+      "question": "vi_conversion_status",
+      "params": {},
+      "expect": {
+        "row_count": 4
+      }
+    },
+    {
+      "question": "vi_conversion_warning",
+      "params": {},
+      "expect": {
+        "min_rows": 0
+      }
+    },
+    {
+      "question": "user_provided_layer1_edges",
+      "params": {},
+      "expect": {
+        "row_count": 4
+      }
+    },
+    {
+      "question": "vi_model",
+      "params": {},
+      "expect": {
+        "row_count": 4
+      }
+    },
+    {
+      "question": "transfer_bdd_validation",
+      "params": {
+        "nodes": ["r1"],
+        "policies": ["RM_IN_A", "RM_IN_B", "RM_OUT_A", "RM_DENY_BOGON"],
+        "retain_all_paths": true,
+        "seed": 42
+      },
+      "expect": {
+        "row_count": 0
+      }
+    },
+    {
+      "question": "vrrp_properties",
+      "params": {
+        "exclude_shut_interfaces": true
+      },
+      "expect": {
+        "row_count": 2
+      }
+    },
+    {
+      "question": "vrrp_properties",
+      "params": {
+        "nodes": ["r1"],
+        "interfaces": ["GigabitEthernet0/2"],
+        "virtual_addresses": ["10.1.10.1"]
+      },
+      "expect": {
+        "row_count": 1
+      }
+    },
+    {
+      "question": "filter_table",
+      "params": {
+        "source_question": "node_properties",
+        "columns": ["node"],
+        "filter": "node == r1"
+      },
+      "expect": {
+        "row_count": 1,
+        "rows": [
+          { "node": "r1" }
+        ]
+      }
+    },
+    {
+      "question": "filter_table",
+      "params": {
+        "source_question": "node_properties",
+        "columns": ["node"],
+        "filter": "node != r1"
+      },
+      "expect": {
+        "row_count": 3
+      }
+    },
+    {
+      "question": "filter_table",
+      "params": {
+        "source_question": "interface_properties",
+        "columns": ["node", "interface"],
+        "filter": "interface ~= ^Loopback"
+      },
+      "expect": {
+        "row_count": 4
+      }
+    },
+    {
+      "question": "loopback_multipath_consistency",
+      "params": {
+        "start_node": "r1",
+        "target_nodes": ["r4"],
+        "max_hops": 16
+      },
+      "expect": {
+        "row_count": 0
+      }
+    },
+    {
+      "question": "subnet_multipath_consistency",
+      "params": {
+        "start_node": "r1",
+        "target_nodes": ["r4"],
+        "max_hops": 16
+      },
+      "expect": {
+        "row_count": 0
+      }
+    }
+  ],
+  "perturbations": [
+    {
+      "id": "align_peer_group_and_shut_vrrp",
+      "condition": "peer_group_policies_become_equivalent_and_vrrp_iface_shut_and_l1_edge_removed",
+      "replace_clis": [
+        {
+          "device": "r1",
+          "target": "  neighbor PG_CUST_B route-map RM_IN_B in",
+          "replacement": "  neighbor PG_CUST_B route-map RM_IN_A_CLONE in"
+        },
+        {
+          "device": "r4",
+          "target": "interface GigabitEthernet0/2\n  ip address 10.1.40.2 255.255.255.0\n  vrrp 40 ip 10.1.40.1\n  vrrp 40 priority 110",
+          "replacement": "interface GigabitEthernet0/2\n  ip address 10.1.40.2 255.255.255.0\n  vrrp 40 ip 10.1.40.1\n  vrrp 40 priority 110\n  shutdown"
+        }
+      ],
+      "remove_layer1_edges": [
+        {
+          "node1": "r3",
+          "iface1": "GigabitEthernet0/1",
+          "node2": "r4",
+          "iface2": "GigabitEthernet0/1"
+        }
+      ],
+      "checks": [
+        {
+          "question": "compare_peer_group_policies",
+          "params": {
+            "nodes": ["r1"],
+            "peer_group_a": "PG_CUST_A",
+            "peer_group_b": "PG_CUST_B",
+            "direction": "in"
+          },
+          "expect": {
+            "row_count": 0
+          }
+        },
+        {
+          "question": "vrrp_properties",
+          "params": {
+            "exclude_shut_interfaces": true
+          },
+          "expect": {
+            "row_count": 1
+          }
+        },
+        {
+          "question": "vrrp_properties",
+          "params": {
+            "exclude_shut_interfaces": false
+          },
+          "expect": {
+            "row_count": 2
+          }
+        },
+        {
+          "question": "user_provided_layer1_edges",
+          "params": {},
+          "expect": {
+            "row_count": 3
+          }
+        }
+      ]
+    },
+    {
+      "id": "asymmetric_ecmp_breaks_loopback_and_subnet_multipath",
+      "condition": "r2_denies_r4_traffic_while_r3_permits",
+      "replace_cli": {
+        "device": "r2",
+        "target": "ip access-list extended PATH_ACL\n  10 permit ip any any",
+        "replacement": "ip access-list extended PATH_ACL\n  10 deny ip any 10.1.0.4 0.0.0.0\n  20 deny ip any 10.1.40.0 0.0.0.255\n  30 permit ip any any"
+      },
+      "checks": [
+        {
+          "question": "loopback_multipath_consistency",
+          "params": {
+            "start_node": "r1",
+            "target_nodes": ["r4"],
+            "max_hops": 16
+          },
+          "expect": {
+            "min_rows": 1
+          }
+        },
+        {
+          "question": "subnet_multipath_consistency",
+          "params": {
+            "start_node": "r1",
+            "target_nodes": ["r4"],
+            "max_hops": 16
+          },
+          "expect": {
+            "min_rows": 1
+          }
+        }
+      ]
+    }
+  ]
+}

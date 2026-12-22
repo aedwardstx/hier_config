@@ -1,0 +1,598 @@
+//! Integration tests for Zero-Config Resiliency Scanner (`ResiliencyScannerQuestion` /
+//! `find_resiliency_issues`), Control-Plane Security Assertions
+//! (`ControlPlaneSecurityQuestion`), and Route-Leak Fault Injection
+//! (`RouteLeakSimulationQuestion`).
+
+use std::collections::BTreeSet;
+use std::fmt::Write as _;
+use std::net::{IpAddr, Ipv4Addr};
+use std::sync::Arc;
+
+use hier_config_auditors::{
+    ControlPlaneSecurityKind, ControlPlaneSecurityQuestion, RecoverySloPolicy, ResiliencyIssueKind,
+    ResiliencyProbeFlow, ResiliencyScannerQuestion, RouteLeakScenario, RouteLeakSimulationQuestion,
+    find_resiliency_issues,
+};
+use hier_config_dataplane::{Dataplane, StartLocation};
+use hier_config_ir::{
+    AclAction, DeviceRole, EigrpInterfaceConfig, FhrpProtocol, FirstHopRedundancyGroup, IpPrefix,
+    Ipv4Prefix, MlagDomain, NeutralDeviceConfig, NeutralInterface, StaticRoute, StpConfig,
+    SwitchportMode, ZonePolicyRule,
+};
+use hier_config_topology::{Layer1Topology, NetworkSnapshot, NodeInterface};
+
+use crate::common::{
+    add_v4, add_v4_many, add_zone, host_v4, iface_v4, named_config, parse_eos as eos,
+    parse_ios as ios, static_route_v4_ad, svec, tcp_syn_flow as tcp_flow, v4 as ipv4,
+};
+
+fn make_dev(hostname: &str) -> NeutralDeviceConfig {
+    NeutralDeviceConfig::from_model(named_config(hostname))
+}
+
+fn with_ab_hosts(snap: NetworkSnapshot) -> NetworkSnapshot {
+    snap.with_host(host_v4("host-a", "eth0", "192.0.2.10/24", "192.0.2.1"))
+        .with_host(host_v4(
+            "host-b",
+            "eth0",
+            "198.51.100.10/24",
+            "198.51.100.1",
+        ))
+}
+
+fn issues_of(
+    dp: &Dataplane,
+    kind: ResiliencyIssueKind,
+) -> Vec<hier_config_auditors::ResiliencyIssue> {
+    find_resiliency_issues(dp)
+        .into_iter()
+        .filter(|i| i.kind == kind)
+        .collect()
+}
+
+fn tracked_route(prefix: Ipv4Prefix, nh: Ipv4Addr, ad: u8, track_id: u32) -> StaticRoute {
+    StaticRoute {
+        track_id: Some(track_id),
+        ..static_route_v4_ad(prefix, nh, Some(ad))
+    }
+}
+
+#[test]
+fn spof_bridge_detection_and_table_rendering() {
+    let mk_r = |h: &str, ifs: &[(&str, &str)]| {
+        let mut s = format!("hostname {h}\n");
+        for (i, ip) in ifs {
+            let _ = write!(s, "interface {i}\n no switchport\n ip address {ip}\n");
+        }
+        eos(&s)
+    };
+    let snap = NetworkSnapshot::new()
+        .with_device("r1", mk_r("r1", &[("Ethernet1", "192.0.2.1/30")]))
+        .with_device(
+            "r2",
+            mk_r(
+                "r2",
+                &[("Ethernet1", "192.0.2.2/30"), ("Ethernet2", "192.0.2.5/30")],
+            ),
+        )
+        .with_device("r3", mk_r("r3", &[("Ethernet1", "192.0.2.6/30")]));
+    let dp = Dataplane::from_snapshot(&snap);
+
+    let issues = find_resiliency_issues(&dp);
+    assert_eq!(
+        issues_of(&dp, ResiliencyIssueKind::SinglePointOfFailure).len(),
+        2,
+        "chain of 3 routers has 2 bridge links"
+    );
+
+    let table = ResiliencyScannerQuestion::new().execute_table(&dp);
+    assert_eq!(table.question(), "resiliency_issues");
+    assert_eq!(table.len(), issues.len());
+}
+
+#[test]
+fn mlag_orphan_port_detected_and_cleared_when_remediated() {
+    let mut leaf = make_dev("leaf1");
+    let mut mlag = MlagDomain {
+        domain_id: "DC-LEAF".to_string(),
+        local_interface: Some("Vlan4094".to_string()),
+        peer_address: Some(IpAddr::V4(Ipv4Addr::new(10, 255, 255, 2))),
+        peer_link: Some("Port-Channel1000".to_string()),
+        member_lags: std::collections::BTreeMap::new(),
+        ..MlagDomain::default()
+    };
+    mlag.member_lags.insert(20, "Port-Channel20".to_string());
+    leaf.neutral.switching_mut().mlag = Some(mlag);
+
+    let mut orphan = NeutralInterface::new("Ethernet10");
+    orphan.l2_mut().mode = Some(SwitchportMode::Access);
+    orphan.l2_mut().access_vlan = Some(100);
+    leaf.neutral
+        .interfaces
+        .insert("Ethernet10".to_string(), orphan);
+
+    let snap_broken = NetworkSnapshot::new().with_device("leaf1", leaf.clone());
+    let broken_orphans = issues_of(
+        &Dataplane::from_snapshot(&snap_broken),
+        ResiliencyIssueKind::MlagOrphanPort,
+    );
+    assert_eq!(broken_orphans.len(), 1);
+    assert_eq!(broken_orphans[0].resource.as_deref(), Some("Ethernet10"));
+
+    // Remediate: bind Ethernet10 to MLAG Port-Channel20.
+    leaf.neutral
+        .interfaces
+        .get_mut("Ethernet10")
+        .expect("eth10")
+        .set_bundle_id("Port-Channel20");
+    let snap_fixed = NetworkSnapshot::new().with_device("leaf1", leaf);
+    assert!(
+        issues_of(
+            &Dataplane::from_snapshot(&snap_fixed),
+            ResiliencyIssueKind::MlagOrphanPort
+        )
+        .is_empty()
+    );
+}
+
+#[test]
+fn untracked_static_route_detected_and_cleared_with_track_object() {
+    let raw_untracked = "\
+hostname edge1
+interface Ethernet1
+ no switchport
+ ip address 192.0.2.1/30
+ip route 198.51.100.0/24 192.0.2.2
+";
+    let mut dev = eos(raw_untracked);
+    let snap_broken = NetworkSnapshot::new().with_device("edge1", dev.clone());
+    assert_eq!(
+        issues_of(
+            &Dataplane::from_snapshot(&snap_broken),
+            ResiliencyIssueKind::UntrackedStaticRoute
+        )
+        .len(),
+        1
+    );
+
+    // Remediate: attach track_id = Some(1)
+    for r in &mut dev.neutral.routing.static_routes {
+        r.track_id = Some(1);
+    }
+    let snap_fixed = NetworkSnapshot::new().with_device("edge1", dev);
+    assert!(
+        issues_of(
+            &Dataplane::from_snapshot(&snap_fixed),
+            ResiliencyIssueKind::UntrackedStaticRoute
+        )
+        .is_empty()
+    );
+}
+
+#[test]
+fn fhrp_stp_trombone_detected_and_cleared_when_aligned() {
+    let mk_sw = |name: &str, stp_prio: u16, cidr: &str, vrrp_prio: u16| {
+        let mut sw = make_dev(name);
+        sw.neutral.switching_mut().stp = Some(StpConfig {
+            bridge_priority: Some(stp_prio),
+            ..StpConfig::default()
+        });
+        let mut e1 = NeutralInterface::new("Ethernet1");
+        e1.l2_mut().mode = Some(SwitchportMode::Trunk);
+        e1.l2_mut().allowed_vlans.insert(20);
+        sw.neutral.interfaces.insert("Ethernet1".to_string(), e1);
+        let mut v20 = iface_v4("Vlan20", cidr);
+        v20.protocols_mut()
+            .fhrp_groups
+            .push(FirstHopRedundancyGroup {
+                protocol: FhrpProtocol::Vrrp,
+                group_id: 20,
+                virtual_ip: IpAddr::V4(Ipv4Addr::new(10, 20, 0, 1)),
+                priority: vrrp_prio,
+                preempt: true,
+                auth: None,
+                virtual_mac: None,
+            });
+        sw.neutral.interfaces.insert("Vlan20".to_string(), v20);
+        sw
+    };
+    let build_pair = |sw1_vrrp_prio: u16, sw2_vrrp_prio: u16| {
+        let l1 = Layer1Topology::new().with_bidirectional_edge(
+            NodeInterface::new("sw1", "Ethernet1"),
+            NodeInterface::new("sw2", "Ethernet1"),
+        );
+        NetworkSnapshot::new()
+            .with_device("sw1", mk_sw("sw1", 4096, "10.20.0.2/24", sw1_vrrp_prio))
+            .with_device("sw2", mk_sw("sw2", 32_768, "10.20.0.3/24", sw2_vrrp_prio))
+            .with_layer1(l1)
+    };
+
+    // Misaligned: sw1 is STP root, sw2 is VRRP active.
+    assert_eq!(
+        issues_of(
+            &Dataplane::from_snapshot(&build_pair(100, 200)),
+            ResiliencyIssueKind::FhrpStpTrombone
+        )
+        .len(),
+        1
+    );
+
+    // Aligned: sw1 is both STP root and VRRP active.
+    assert!(
+        issues_of(
+            &Dataplane::from_snapshot(&build_pair(200, 100)),
+            ResiliencyIssueKind::FhrpStpTrombone
+        )
+        .is_empty()
+    );
+}
+
+#[test]
+fn asymmetric_stateful_failover_detected_across_dual_firewalls() {
+    // Topology:
+    //   host-a (192.0.2.10) -- r-left -- fw-a -- r-right -- host-b (198.51.100.10)
+    //                                 \-- fw-b --/
+    // Forward path from r-left always prefers fw-a (AD 10) over fw-b (AD 20).
+    // Reverse path from r-right normally prefers fw-a via link r-right[e1]--fw-a[e2] (AD 10),
+    // with floating static backup via fw-b (AD 20).
+    // When r-right's direct return link to fw-a fails, forward still tries fw-a? Wait: if fw-a[e2]
+    // fails, forward shifts to fw-b too. To create true asymmetry on single-link failure, give
+    // r-right two links to fw-a: or give r-left/fw-a a separate return interface!
+    // Even simpler: r-left has 1 link to fw-a (10.1.1.0/30) and 1 link to fw-b (10.1.2.0/30).
+    // fw-a has 2 links to r-right: e2 (10.2.1.0/30, used for forward) and e3 (10.2.3.0/30, used for return).
+    // If link (fw-a[e3] <-> r-right[e3]) fails:
+    //   - forward still crosses fw-a via e2 (10.2.1.0/30) and creates a stateful session on fw-a!
+    //   - reverse on r-right loses its primary route via 10.2.3.1 (AD 10) and fails over to fw-b (10.2.2.1, AD 20),
+    //     where fw-b has NO session for the return packet -> stateful drop + asymmetric firewall bypass!
+    let mut r_left = make_dev("r-left");
+    add_v4_many(
+        &mut r_left.neutral,
+        &[
+            ("Ethernet0", "192.0.2.1/24"),
+            ("Ethernet1", "10.1.1.1/30"),
+            ("Ethernet2", "10.1.2.1/30"),
+        ],
+    );
+    r_left.neutral.routing.static_routes.extend([
+        tracked_route(ipv4(198, 51, 100, 0, 24), Ipv4Addr::new(10, 1, 1, 2), 10, 1),
+        tracked_route(ipv4(198, 51, 100, 0, 24), Ipv4Addr::new(10, 1, 2, 2), 20, 2),
+    ]);
+
+    let allow_trust_to_untrust = Arc::new(
+        ZonePolicyRule::new("allow-outbound", AclAction::Permit)
+            .with_src_zone("trust")
+            .with_dst_zone("untrust"),
+    );
+
+    let mk_fw =
+        |name: &str, ifaces: &[(&str, &str)], untrust_ifs: &[&str], routes: [StaticRoute; 2]| {
+            let mut fw = make_dev(name);
+            fw.neutral.system.device_role = Some(DeviceRole::Firewall);
+            add_v4_many(&mut fw.neutral, ifaces);
+            add_zone(&mut fw.neutral, "trust", &["Ethernet1"]);
+            add_zone(&mut fw.neutral, "untrust", untrust_ifs);
+            fw.neutral
+                .security_mut()
+                .zone_policies
+                .push(Arc::clone(&allow_trust_to_untrust));
+            fw.neutral.routing.static_routes.extend(routes);
+            fw
+        };
+    let fw_a = mk_fw(
+        "fw-a",
+        &[
+            ("Ethernet1", "10.1.1.2/30"),
+            ("Ethernet2", "10.2.1.1/30"),
+            ("Ethernet3", "10.2.3.1/30"),
+        ],
+        &["Ethernet2", "Ethernet3"],
+        [
+            tracked_route(ipv4(198, 51, 100, 0, 24), Ipv4Addr::new(10, 2, 1, 2), 10, 1),
+            tracked_route(ipv4(192, 0, 2, 0, 24), Ipv4Addr::new(10, 1, 1, 1), 10, 1),
+        ],
+    );
+    let fw_b = mk_fw(
+        "fw-b",
+        &[("Ethernet1", "10.1.2.2/30"), ("Ethernet2", "10.2.2.1/30")],
+        &["Ethernet2"],
+        [
+            tracked_route(ipv4(198, 51, 100, 0, 24), Ipv4Addr::new(10, 2, 2, 2), 10, 1),
+            tracked_route(ipv4(192, 0, 2, 0, 24), Ipv4Addr::new(10, 1, 2, 1), 10, 1),
+        ],
+    );
+
+    let mut r_right = make_dev("r-right");
+    add_v4_many(
+        &mut r_right.neutral,
+        &[
+            ("Ethernet0", "198.51.100.1/24"),
+            ("Ethernet1", "10.2.1.2/30"),
+            ("Ethernet2", "10.2.2.2/30"),
+            ("Ethernet3", "10.2.3.2/30"),
+        ],
+    );
+    r_right.neutral.routing.static_routes.extend([
+        tracked_route(ipv4(192, 0, 2, 0, 24), Ipv4Addr::new(10, 2, 3, 1), 10, 1),
+        tracked_route(ipv4(192, 0, 2, 0, 24), Ipv4Addr::new(10, 2, 2, 1), 20, 2),
+    ]);
+
+    let snap = with_ab_hosts(
+        NetworkSnapshot::new()
+            .with_device("r-left", r_left)
+            .with_device("fw-a", fw_a)
+            .with_device("fw-b", fw_b)
+            .with_device("r-right", r_right),
+    );
+    let dp = Dataplane::from_snapshot(&snap);
+
+    let flow = tcp_flow(
+        Ipv4Addr::new(192, 0, 2, 10),
+        Ipv4Addr::new(198, 51, 100, 10),
+        50_000,
+        443,
+    );
+    let issues = ResiliencyScannerQuestion::new()
+        .with_probe_flow(ResiliencyProbeFlow::new(
+            StartLocation::node_vrf("host-a", "default"),
+            flow,
+        ))
+        .execute(&dp);
+    assert!(
+        issues
+            .iter()
+            .any(|i| i.kind == ResiliencyIssueKind::AsymmetricStatefulFailover),
+        "expected AsymmetricStatefulFailover when fw-a return link fails: {issues:?}"
+    );
+}
+
+#[test]
+fn recovery_slo_policy_checks_ospf_and_bgp_timers_and_passes_with_bfd() {
+    let slo = RecoverySloPolicy::new("voice-failover", 1_000, 2_000);
+    let run_slo = |name: &str, bfd: bool| {
+        let (if_extra, bgp_extra) = if bfd {
+            (
+                " bfd interval 250 min_rx 250 multiplier 3\n ip ospf bfd\n",
+                " neighbor 192.0.2.2 fall-over bfd\n",
+            )
+        } else {
+            ("", "")
+        };
+        let cfg = format!(
+            "hostname {name}\ninterface GigabitEthernet0/1\n ip address 192.0.2.1 255.255.255.252\n{if_extra}router ospf 1\n network 192.0.2.0 0.0.0.3 area 0\nrouter bgp 65001\n neighbor 192.0.2.2 remote-as 65002\n{bgp_extra}"
+        );
+        let dp = Dataplane::from_snapshot(&NetworkSnapshot::new().with_device(name, ios(&cfg)));
+        ResiliencyScannerQuestion::new()
+            .with_recovery_policy(slo.clone())
+            .execute(&dp)
+            .into_iter()
+            .filter(|i| i.kind == ResiliencyIssueKind::RecoveryTimerViolation)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(run_slo("r-slow", false).len(), 2);
+    // Enable BFD (250ms x 3 = 750ms <= 1000ms, + 500ms = 1250ms <= 2000ms).
+    let fast_violations = run_slo("r-fast", true);
+    assert!(
+        fast_violations.is_empty(),
+        "BFD-enabled router should satisfy SLO: {fast_violations:?}"
+    );
+}
+
+#[test]
+fn post_failover_capacity_violation_detects_10g_to_100m_backup_failover() {
+    let mk_bw_if = |name: &str, cidr: &str, bw_kbps: u32| {
+        let mut i = iface_v4(name, cidr);
+        i.protocols_mut().eigrp = Some(EigrpInterfaceConfig {
+            bandwidth_kbps: Some(bw_kbps),
+            ..EigrpInterfaceConfig::default()
+        });
+        i
+    };
+    let mut r1 = make_dev("r1");
+    r1.neutral.interfaces.insert(
+        "TenGigabitEthernet0/1".into(),
+        mk_bw_if("TenGigabitEthernet0/1", "10.0.1.1/30", 10_000_000),
+    );
+    r1.neutral.interfaces.insert(
+        "FastEthernet0/1".into(),
+        mk_bw_if("FastEthernet0/1", "10.0.2.1/30", 100_000),
+    );
+    add_v4(&mut r1.neutral, "Ethernet0", "192.0.2.1/24");
+    r1.neutral.routing.static_routes.extend([
+        tracked_route(ipv4(198, 51, 100, 0, 24), Ipv4Addr::new(10, 0, 1, 2), 10, 1),
+        tracked_route(ipv4(198, 51, 100, 0, 24), Ipv4Addr::new(10, 0, 2, 2), 20, 2),
+    ]);
+
+    let mut r2 = make_dev("r2");
+    add_v4_many(
+        &mut r2.neutral,
+        &[
+            ("TenGigabitEthernet0/1", "10.0.1.2/30"),
+            ("FastEthernet0/1", "10.0.2.2/30"),
+            ("Ethernet0", "198.51.100.1/24"),
+        ],
+    );
+
+    let snap = with_ab_hosts(
+        NetworkSnapshot::new()
+            .with_device("r1", r1)
+            .with_device("r2", r2),
+    );
+    let dp = Dataplane::from_snapshot(&snap);
+
+    let flow = tcp_flow(
+        Ipv4Addr::new(192, 0, 2, 10),
+        Ipv4Addr::new(198, 51, 100, 10),
+        40_000,
+        443,
+    );
+
+    let issues = ResiliencyScannerQuestion::new()
+        .with_min_bandwidth_bps(1_000_000_000) // Require >= 1 Gbps after failover
+        .with_probe_flow(ResiliencyProbeFlow::new(
+            StartLocation::node_vrf("host-a", "default"),
+            flow,
+        ))
+        .execute(&dp);
+    assert!(
+        issues
+            .iter()
+            .any(|i| i.kind == ResiliencyIssueKind::PostFailoverCapacityViolation),
+        "10G->100M failover should violate 1 Gbps threshold: {issues:?}"
+    );
+}
+
+#[test]
+fn control_plane_security_audits_unhardened_and_passes_hardened_ebgp() {
+    let mk_r = |h: &str,
+                ip: &str,
+                asn: u32,
+                peer: &str,
+                peer_as: u32,
+                extra_top: &str,
+                extra_bgp: &str,
+                copp: bool| {
+        let cp = if copp {
+            "control-plane\n service-policy input COPP_POLICY\n"
+        } else {
+            ""
+        };
+        ios(&format!(
+            "hostname {h}\n{extra_top}interface GigabitEthernet0/1\n ip address {ip} 255.255.255.252\nrouter bgp {asn}\n neighbor {peer} remote-as {peer_as}\n{extra_bgp}{cp}"
+        ))
+    };
+    let pwd = "$HC_HMAC$0123456789abcdef";
+    let snap_weak = NetworkSnapshot::new()
+        .with_device(
+            "r1",
+            mk_r("r1", "192.0.2.1", 65001, "192.0.2.2", 65002, "", "", false),
+        )
+        .with_device(
+            "r2",
+            mk_r(
+                "r2",
+                "192.0.2.2",
+                65002,
+                "192.0.2.1",
+                65001,
+                "",
+                &format!(" neighbor 192.0.2.1 password {pwd}\n"),
+                false,
+            ),
+        );
+    let q = ControlPlaneSecurityQuestion::new();
+    let weak_findings = q.execute(&snap_weak);
+    let weak_kinds: BTreeSet<_> = weak_findings.iter().map(|f| f.kind).collect();
+    for k in [
+        ControlPlaneSecurityKind::MissingBgpMaxPrefix,
+        ControlPlaneSecurityKind::MissingBgpAuth,
+        ControlPlaneSecurityKind::MismatchedBgpAuth,
+        ControlPlaneSecurityKind::MissingEbgpImportPolicy,
+        ControlPlaneSecurityKind::MissingEbgpExportPolicy,
+        ControlPlaneSecurityKind::MissingControlPlanePolicy,
+    ] {
+        assert!(weak_kinds.contains(&k));
+    }
+    let table = q.execute_table(&snap_weak);
+    assert_eq!(table.question(), "control_plane_security");
+    assert_eq!(table.len(), weak_findings.len());
+
+    // Hardened configs on both sides -> zero findings!
+    let hard_bgp = |peer: &str| {
+        format!(
+            " neighbor {peer} password {pwd}\n neighbor {peer} maximum-prefix 1000\n neighbor {peer} route-map EBGP_IN in\n neighbor {peer} route-map EBGP_OUT out\n"
+        )
+    };
+    let rm = "route-map EBGP_IN permit 10\nroute-map EBGP_OUT permit 10\n";
+    let r1_top = format!(
+        "interface Loopback0\n ip address 10.255.0.1 255.255.255.255\n ip access-group PROTECT_RE in\nip access-list extended PROTECT_RE\n permit tcp any any eq 179\n deny ip any any\n{rm}"
+    );
+    let snap_hardened = NetworkSnapshot::new()
+        .with_device(
+            "r1",
+            mk_r(
+                "r1",
+                "192.0.2.1",
+                65001,
+                "192.0.2.2",
+                65002,
+                &r1_top,
+                &hard_bgp("192.0.2.2"),
+                true,
+            ),
+        )
+        .with_device(
+            "r2",
+            mk_r(
+                "r2",
+                "192.0.2.2",
+                65002,
+                "192.0.2.1",
+                65001,
+                rm,
+                &hard_bgp("192.0.2.1"),
+                true,
+            ),
+        );
+    let hardened_findings = q.execute(&snap_hardened);
+    assert!(
+        hardened_findings.is_empty(),
+        "hardened routers should have zero security findings: {hardened_findings:?}"
+    );
+}
+
+#[test]
+fn route_leak_simulation_propagates_across_as_when_unfiltered_and_is_contained_when_filtered() {
+    let core_raw = "hostname core\ninterface Ethernet1\n no switchport\n ip address 192.0.2.2/30\nrouter bgp 65001\n router-id 10.255.0.2\n neighbor 192.0.2.1 remote-as 65001\n";
+    let dp_with_edge = |extra_top: &str, extra_bgp: &str| {
+        let edge_raw = format!(
+            "hostname edge\ninterface Ethernet1\n no switchport\n ip address 192.0.2.1/30\ninterface Ethernet2\n no switchport\n ip address 198.51.100.1/30\n{extra_top}router bgp 65001\n router-id 10.255.0.1\n neighbor 192.0.2.2 remote-as 65001\n neighbor 198.51.100.2 remote-as 65500\n{extra_bgp}"
+        );
+        let snap = NetworkSnapshot::new()
+            .with_device("edge", eos(&edge_raw))
+            .with_device("core", eos(core_raw));
+        Dataplane::from_snapshot(&snap)
+    };
+    let peer = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 2));
+    let sim =
+        |sc: RouteLeakScenario| RouteLeakSimulationQuestion::new("edge", sc).with_peer_ip(peer);
+
+    // 1. Unfiltered RFC 1918 leak propagates from edge to core!
+    let dp_open = dp_with_edge("", " neighbor 192.0.2.2 next-hop-self\n");
+    let sim_rfc1918 = sim(RouteLeakScenario::rfc1918_default());
+    let radius_open = sim_rfc1918.execute(&dp_open);
+    assert!(!radius_open.contained);
+    assert_eq!(radius_open.affected_devices, svec(&["core", "edge"]));
+    let table_open = sim_rfc1918.execute_table(&dp_open);
+    assert_eq!(table_open.question(), "route_leak_simulation");
+    assert_eq!(table_open.len(), 2);
+
+    // 2. Unfiltered more-specific /24 hijack also propagates!
+    let sim_hijack = sim(RouteLeakScenario::MoreSpecificHijack {
+        prefix: IpPrefix::V4(ipv4(203, 0, 113, 0, 24)),
+    });
+    let radius_hijack = sim_hijack.execute(&dp_open);
+    assert!(!radius_hijack.contained);
+    assert!(radius_hijack.affected_devices.contains(&"core".to_string()));
+
+    // 3. Filtered edge blocks RFC 1918, default, and hijacked /24 on ingress -> contained!
+    let dp_filtered = dp_with_edge(
+        "ip prefix-list EDGE_GUARD seq 10 deny 0.0.0.0/0\nip prefix-list EDGE_GUARD seq 20 deny 10.0.0.0/8 le 32\nip prefix-list EDGE_GUARD seq 30 deny 203.0.113.0/24\nip prefix-list EDGE_GUARD seq 40 permit 0.0.0.0/0 le 32\nroute-map EBGP_IN permit 10\n match ip address prefix-list EDGE_GUARD\n",
+        " neighbor 192.0.2.2 next-hop-self\n neighbor 198.51.100.2 route-map EBGP_IN in\n",
+    );
+    let sim_default = sim(RouteLeakScenario::DefaultRouteLeak);
+    for q in [&sim_rfc1918, &sim_hijack, &sim_default] {
+        let r = q.execute(&dp_filtered);
+        assert!(r.contained && r.affected_devices.is_empty());
+    }
+
+    // 4. Quarantine boundary: edge accepts route locally, blocks export to core -> contained in {"edge"}!
+    let dp_quarantine = dp_with_edge(
+        "route-map DENY_ALL deny 10\n",
+        " neighbor 192.0.2.2 route-map DENY_ALL out\n",
+    );
+    let radius_quarantine = sim_default
+        .with_quarantine_nodes(svec(&["edge"]).into_iter().collect())
+        .execute(&dp_quarantine);
+    assert!(radius_quarantine.contained);
+    assert_eq!(radius_quarantine.affected_devices, svec(&["edge"]));
+}

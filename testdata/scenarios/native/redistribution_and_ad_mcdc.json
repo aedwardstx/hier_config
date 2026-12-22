@@ -1,0 +1,275 @@
+{
+  "schema_version": 1,
+  "name": "redistribution_and_ad_mcdc",
+  "description": "Four-router Cisco IOS enterprise core bridging OSPF, EIGRP, Static, and iBGP with single-flip MC/DC perturbations for custom BGP AD, custom OSPF AD, bgp redistribute-internal, and redistribute static.",
+  "provenance": {
+    "source": "native",
+    "license": "Apache-2.0"
+  },
+  "require_identical_neutral_emit": true,
+  "devices": [
+    {
+      "name": "core-r1",
+      "platform": "CISCO_IOS",
+      "config": "hostname core-r1\ninterface GigabitEthernet0/0\n  ip address 10.10.12.1 255.255.255.252\n  ip ospf 1 area 0\ninterface GigabitEthernet0/1\n  ip address 10.10.13.1 255.255.255.252\ninterface GigabitEthernet0/2\n  ip address 10.10.14.1 255.255.255.252\ninterface Loopback0\n  ip address 10.10.0.1 255.255.255.255\n  ip ospf 1 area 0\nrouter ospf 1\n  router-id 10.10.0.1\n  redistribute static\n  redistribute bgp\n  distance 110\nrouter eigrp 100\n  network 10.10.13.0 0.0.0.3\nrouter bgp 65100\n  bgp router-id 10.10.0.1\n  bgp redistribute-internal\n  distance bgp 20 200 200\n  neighbor 10.10.14.2 remote-as 65100\nip route 10.99.0.0 255.255.255.0 10.10.13.2\n"
+    },
+    {
+      "name": "ospf-r2",
+      "platform": "CISCO_IOS",
+      "config": "hostname ospf-r2\ninterface GigabitEthernet0/0\n  ip address 10.10.12.2 255.255.255.252\n  ip ospf 1 area 0\ninterface Loopback0\n  ip address 10.10.0.2 255.255.255.255\n  ip ospf 1 area 0\ninterface Loopback1\n  ip address 10.30.0.1 255.255.255.0\n  ip ospf 1 area 0\n  ip ospf network point-to-point\ninterface Loopback2\n  ip address 10.40.0.1 255.255.255.0\n  ip ospf 1 area 0\n  ip ospf network point-to-point\nrouter ospf 1\n  router-id 10.10.0.2\n"
+    },
+    {
+      "name": "eigrp-r3",
+      "platform": "CISCO_IOS",
+      "config": "hostname eigrp-r3\ninterface GigabitEthernet0/0\n  ip address 10.10.13.2 255.255.255.252\ninterface Loopback0\n  ip address 10.10.0.3 255.255.255.255\ninterface Loopback1\n  ip address 10.30.0.2 255.255.255.0\ninterface Loopback2\n  ip address 10.99.0.1 255.255.255.0\nrouter eigrp 100\n  network 10.10.13.0 0.0.0.3\n  network 10.30.0.0 0.0.0.255\n"
+    },
+    {
+      "name": "ibgp-r4",
+      "platform": "CISCO_IOS",
+      "config": "hostname ibgp-r4\ninterface GigabitEthernet0/0\n  ip address 10.10.14.2 255.255.255.252\ninterface Loopback0\n  ip address 10.10.0.4 255.255.255.255\ninterface Loopback1\n  ip address 10.40.0.2 255.255.255.0\ninterface Loopback2\n  ip address 10.50.0.1 255.255.255.0\nrouter bgp 65100\n  bgp router-id 10.10.0.4\n  neighbor 10.10.14.1 remote-as 65100\n  network 10.40.0.0 mask 255.255.255.0\n  network 10.50.0.0 mask 255.255.255.0\n"
+    }
+  ],
+  "layer1_edges": [
+    {
+      "node1": "core-r1",
+      "iface1": "GigabitEthernet0/0",
+      "node2": "ospf-r2",
+      "iface2": "GigabitEthernet0/0"
+    },
+    {
+      "node1": "core-r1",
+      "iface1": "GigabitEthernet0/1",
+      "node2": "eigrp-r3",
+      "iface2": "GigabitEthernet0/0"
+    },
+    {
+      "node1": "core-r1",
+      "iface1": "GigabitEthernet0/2",
+      "node2": "ibgp-r4",
+      "iface2": "GigabitEthernet0/0"
+    }
+  ],
+  "checks": [
+    {
+      "question": "routes",
+      "params": {
+        "nodes": [
+          "core-r1"
+        ]
+      },
+      "expect": {
+        "min_rows": 3,
+        "rows": [
+          {
+            "node": "core-r1",
+            "network": "10.30.0.0/24",
+            "protocol": "eigrp_internal",
+            "admin_distance": 90
+          },
+          {
+            "node": "core-r1",
+            "network": "10.40.0.0/24",
+            "protocol": "ospf",
+            "admin_distance": 110
+          },
+          {
+            "node": "core-r1",
+            "network": "10.50.0.0/24",
+            "protocol": "ibgp",
+            "admin_distance": 200
+          }
+        ]
+      }
+    },
+    {
+      "question": "routes",
+      "params": {
+        "nodes": [
+          "ospf-r2"
+        ],
+        "protocols": [
+          "ospf_e2"
+        ]
+      },
+      "expect": {
+        "min_rows": 2,
+        "rows": [
+          {
+            "node": "ospf-r2",
+            "network": "10.50.0.0/24",
+            "protocol": "ospf_e2"
+          },
+          {
+            "node": "ospf-r2",
+            "network": "10.99.0.0/24",
+            "protocol": "ospf_e2"
+          }
+        ]
+      }
+    },
+    {
+      "question": "reachability",
+      "params": {
+        "start_node": "ospf-r2",
+        "start_vrf": "default",
+        "dst_ip": "10.50.0.1/32"
+      },
+      "expect": {
+        "min_rows": 1,
+        "dispositions": [
+          "accepted"
+        ],
+        "forbidden_dispositions": [
+          "denied_in",
+          "denied_out",
+          "no_route",
+          "null_routed",
+          "loop",
+          "neighbor_unreachable"
+        ]
+      }
+    },
+    {
+      "question": "detect_loops",
+      "params": {},
+      "expect": {
+        "row_count": 0
+      }
+    },
+    {
+      "question": "unknowns_ledger",
+      "params": {},
+      "expect": {
+        "verdict": "proven"
+      }
+    }
+  ],
+  "perturbations": [
+    {
+      "id": "flip_bgp_admin_distance",
+      "condition": "ibgp_ad_worse_than_ospf",
+      "replace_cli": {
+        "device": "core-r1",
+        "target": "  distance bgp 20 200 200",
+        "replacement": "  distance bgp 20 95 200"
+      },
+      "checks": [
+        {
+          "question": "routes",
+          "params": {
+            "nodes": [
+              "core-r1"
+            ]
+          },
+          "expect": {
+            "min_rows": 1,
+            "rows": [
+              {
+                "node": "core-r1",
+                "network": "10.40.0.0/24",
+                "protocol": "ibgp",
+                "admin_distance": 95
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "flip_ospf_admin_distance",
+      "condition": "ospf_ad_worse_than_eigrp",
+      "replace_cli": {
+        "device": "core-r1",
+        "target": "  distance 110",
+        "replacement": "  distance 80"
+      },
+      "checks": [
+        {
+          "question": "routes",
+          "params": {
+            "nodes": [
+              "core-r1"
+            ]
+          },
+          "expect": {
+            "min_rows": 1,
+            "rows": [
+              {
+                "node": "core-r1",
+                "network": "10.30.0.0/24",
+                "protocol": "ospf",
+                "admin_distance": 80
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "flip_bgp_redistribute_internal",
+      "condition": "bgp_redistribute_internal_enabled",
+      "replace_cli": {
+        "device": "core-r1",
+        "target": "  bgp redistribute-internal\n",
+        "replacement": ""
+      },
+      "checks": [
+        {
+          "question": "routes",
+          "params": {
+            "nodes": [
+              "ospf-r2"
+            ],
+            "protocols": [
+              "ospf_e2"
+            ]
+          },
+          "expect": {
+            "mode": "exact",
+            "row_count": 1,
+            "rows": [
+              {
+                "node": "ospf-r2",
+                "network": "10.99.0.0/24",
+                "protocol": "ospf_e2"
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "flip_redistribute_static",
+      "condition": "redistribute_static_enabled",
+      "replace_cli": {
+        "device": "core-r1",
+        "target": "  redistribute static\n",
+        "replacement": ""
+      },
+      "checks": [
+        {
+          "question": "routes",
+          "params": {
+            "nodes": [
+              "ospf-r2"
+            ],
+            "protocols": [
+              "ospf_e2"
+            ]
+          },
+          "expect": {
+            "mode": "exact",
+            "row_count": 1,
+            "rows": [
+              {
+                "node": "ospf-r2",
+                "network": "10.50.0.0/24",
+                "protocol": "ospf_e2"
+              }
+            ]
+          }
+        }
+      ]
+    }
+  ]
+}

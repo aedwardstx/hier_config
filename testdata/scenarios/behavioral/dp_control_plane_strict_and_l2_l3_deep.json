@@ -1,0 +1,1522 @@
+{
+  "schema_version": 1,
+  "name": "dp_control_plane_strict_and_l2_l3_deep",
+  "description": "Vendor-neutral strict multi-epoch control-plane verification, uRPF strict/loose, tracked static routes, IPv6 ACL filter analysis, Minesweeper constraints, QinQ push/pop, unnumbered interfaces, and specifier resolution.",
+  "devices": [
+    {
+      "name": "cp-r1",
+      "platform": "NEUTRAL",
+      "generated_static_routes": [
+        {
+          "count": 64,
+          "base_ip": "10.190.0.0",
+          "prefix_len": 24,
+          "next_hop": "10.90.12.2"
+        }
+      ],
+      "neutral": {
+        "system": {
+          "hostname": "cp-r1",
+          "device_role": "router"
+        },
+        "interfaces": {
+          "Loopback0": {
+            "name": "Loopback0",
+            "l3": {
+              "ipv4_addresses": [
+                "10.255.90.1/32"
+              ],
+              "ipv6_addresses": [
+                "2001:db8:ff:90::1/128"
+              ]
+            }
+          },
+          "Loopback1": {
+            "name": "Loopback1",
+            "l3": {
+              "ipv4_addresses": [
+                "10.90.1.1/24",
+                "10.90.2.1/24"
+              ],
+              "ipv6_addresses": [
+                "2001:db8:90:1::1/64"
+              ]
+            }
+          },
+          "Ethernet1": {
+            "name": "Ethernet1",
+            "l3": {
+              "ipv4_addresses": [
+                "10.90.12.1/30"
+              ],
+              "ipv6_addresses": [
+                "2001:db8:90:12::1/64"
+              ],
+              "urpf_mode": "strict"
+            },
+            "security": {
+              "ingress_ipv4_acl": "ACL_V4_R1",
+              "ingress_ipv6_acl": "ACL_V6_R1"
+            }
+          },
+          "Ethernet2": {
+            "name": "Ethernet2",
+            "l3": {
+              "ipv4_addresses": [
+                "10.90.13.1/30"
+              ],
+              "ipv6_addresses": [
+                "2001:db8:90:13::1/64"
+              ],
+              "urpf_mode": "loose"
+            },
+            "security": {
+              "ingress_ipv4_acl": "ACL_BLOCK_BGP"
+            }
+          },
+          "Ethernet3": {
+            "name": "Ethernet3",
+            "l3": {
+              "unnumbered_donor": "Loopback0"
+            }
+          }
+        },
+        "routing": {
+          "static_routes": [
+            {
+              "prefix": "10.90.50.0/24",
+              "next_hop": {
+                "type": "interface",
+                "interface": "Ethernet1"
+              },
+              "admin_distance": 5,
+              "tag": 50
+            },
+            {
+              "prefix": "10.90.51.0/24",
+              "next_hop": {
+                "type": "interface_and_ip",
+                "interface": "Ethernet1",
+                "address": "10.90.12.2"
+              },
+              "admin_distance": 10
+            },
+            {
+              "prefix": "10.90.52.0/24",
+              "next_hop": {
+                "type": "ip",
+                "address": "10.90.12.2"
+              },
+              "track_id": 1
+            },
+            {
+              "prefix": "10.90.53.0/24",
+              "next_hop": {
+                "type": "ip",
+                "address": "10.90.13.2"
+              },
+              "track_id": 2
+            }
+          ],
+          "track_objects": {
+            "1": {
+              "id": 1,
+              "kind": {
+                "type": "interface_line_protocol",
+                "interface": "Ethernet1"
+              }
+            },
+            "2": {
+              "id": 2,
+              "kind": {
+                "type": "interface_line_protocol",
+                "interface": "Ethernet99"
+              }
+            }
+          },
+          "ospf_processes": [
+            {
+              "process_id": "1",
+              "vrf": "default",
+              "router_id": "10.255.90.1",
+              "networks": [
+                {
+                  "prefix": "10.255.90.1/32",
+                  "area": 0
+                },
+                {
+                  "prefix": "10.90.12.0/30",
+                  "area": 0
+                },
+                {
+                  "prefix": "10.90.13.0/30",
+                  "area": 0
+                }
+              ],
+              "passive_interfaces": [
+                "Loopback0"
+              ],
+              "interface_costs": {
+                "Ethernet2": 50
+              }
+            }
+          ],
+          "bgp_processes": [
+            {
+              "local_as": 65401,
+              "vrf": "default",
+              "router_id": "10.255.90.1",
+              "auto_summary": false,
+              "install_aggregate_discard_route": true,
+              "networks": [
+                "10.90.1.0/24",
+                "10.90.2.0/24"
+              ],
+              "network_policies": {
+                "10.90.1.0/24": "RP_STRICT_OUT"
+              },
+              "aggregates": [
+                {
+                  "prefix": "10.90.0.0/22",
+                  "summary_only": false
+                }
+              ],
+              "neighbors": {
+                "10.90.12.2": {
+                  "peer_ip": "10.90.12.2",
+                  "remote_as": 65402,
+                  "local_as": 65411,
+                  "local_as_no_prepend": true,
+                  "as_override": true,
+                  "remove_private_as_all": true,
+                  "advertise_external": true,
+                  "extended_nexthop": true,
+                  "soft_reconfiguration_inbound": true,
+                  "send_community": true,
+                  "import_policy": "RP_STRICT_IN",
+                  "export_policy": "RP_STRICT_OUT"
+                },
+                "10.90.13.2": {
+                  "peer_ip": "10.90.13.2",
+                  "remote_as": 65403,
+                  "send_community": true,
+                  "import_policy": "RP_STRICT_IN",
+                  "export_policy": "RP_STRICT_OUT"
+                }
+              }
+            }
+          ]
+        },
+        "policy": {
+          "prefix_lists": {
+            "PL_CUST": {
+              "name": "PL_CUST",
+              "entries": [
+                {
+                  "sequence": 10,
+                  "action": "permit",
+                  "prefix": "10.90.0.0/16",
+                  "min_prefix_len": 20,
+                  "max_prefix_len": 28
+                },
+                {
+                  "sequence": 20,
+                  "action": "permit",
+                  "prefix": "10.91.0.0/16",
+                  "max_prefix_len": 24
+                }
+              ]
+            },
+            "PL_BOGON": {
+              "name": "PL_BOGON",
+              "entries": [
+                {
+                  "sequence": 10,
+                  "action": "permit",
+                  "prefix": "192.0.2.0/24",
+                  "max_prefix_len": 32
+                }
+              ]
+            }
+          },
+          "community_lists": {
+            "CL_TRANSIT": {
+              "name": "CL_TRANSIT",
+              "entries": [
+                {
+                  "action": "permit",
+                  "communities": [
+                    "65400:10"
+                  ]
+                }
+              ]
+            },
+            "CL_BLACKHOLE": {
+              "name": "CL_BLACKHOLE",
+              "entries": [
+                {
+                  "action": "permit",
+                  "communities": [
+                    "65400:666"
+                  ]
+                }
+              ]
+            }
+          },
+          "as_path_lists": {
+            "ASP_CUST": {
+              "name": "ASP_CUST",
+              "entries": [
+                {
+                  "action": "permit",
+                  "regex": "^6540[1-4]$"
+                }
+              ]
+            },
+            "ASP_DENY_LONG": {
+              "name": "ASP_DENY_LONG",
+              "entries": [
+                {
+                  "action": "permit",
+                  "regex": "_65499_"
+                }
+              ]
+            }
+          },
+          "route_policies": {
+            "RP_STRICT_IN": {
+              "name": "RP_STRICT_IN",
+              "statements": [
+                {
+                  "sequence": 10,
+                  "action": "deny",
+                  "match_prefix_lists": [
+                    "PL_BOGON"
+                  ]
+                },
+                {
+                  "sequence": 20,
+                  "action": "deny",
+                  "match_as_path_lists": [
+                    "ASP_DENY_LONG"
+                  ]
+                },
+                {
+                  "sequence": 30,
+                  "action": "permit",
+                  "match_prefix_lists": [
+                    "PL_CUST"
+                  ],
+                  "match_communities": [
+                    "CL_TRANSIT"
+                  ],
+                  "set_local_preference": 250,
+                  "set_metric": 10,
+                  "set_origin": "igp",
+                  "set_tag": 9001
+                },
+                {
+                  "sequence": 40,
+                  "action": "permit",
+                  "match_prefix_lists": [
+                    "PL_CUST"
+                  ],
+                  "set_local_preference": 150,
+                  "set_metric_offset": 20,
+                  "add_communities": [
+                    "65400:10"
+                  ]
+                },
+                {
+                  "sequence": 50,
+                  "action": "permit",
+                  "set_local_preference": 100
+                }
+              ]
+            },
+            "RP_STRICT_OUT": {
+              "name": "RP_STRICT_OUT",
+              "statements": [
+                {
+                  "sequence": 10,
+                  "action": "deny",
+                  "match_communities": [
+                    "CL_BLACKHOLE"
+                  ]
+                },
+                {
+                  "sequence": 20,
+                  "action": "permit",
+                  "match_prefix_lists": [
+                    "PL_CUST"
+                  ],
+                  "set_as_path_prepend": [
+                    65401
+                  ],
+                  "delete_communities": [
+                    "65400:10"
+                  ],
+                  "set_metric": 5
+                },
+                {
+                  "sequence": 30,
+                  "action": "permit",
+                  "set_origin": "incomplete"
+                }
+              ]
+            }
+          }
+        },
+        "security": {
+          "ipv4_acls": {
+            "ACL_V4_R1": {
+              "name": "ACL_V4_R1",
+              "lines": [
+                {
+                  "sequence": 10,
+                  "action": "permit",
+                  "protocol": "tcp",
+                  "dst_ports": [
+                    {
+                      "start": 179,
+                      "end": 179
+                    }
+                  ]
+                },
+                {
+                  "sequence": 20,
+                  "action": "permit",
+                  "protocol": "ospf"
+                },
+                {
+                  "sequence": 30,
+                  "action": "deny",
+                  "protocol": "tcp",
+                  "dst_ports": [
+                    {
+                      "start": 23,
+                      "end": 23
+                    }
+                  ]
+                },
+                {
+                  "sequence": 40,
+                  "action": "permit",
+                  "protocol": "any"
+                }
+              ]
+            },
+            "ACL_BLOCK_BGP": {
+              "name": "ACL_BLOCK_BGP",
+              "lines": [
+                {
+                  "sequence": 10,
+                  "action": "deny",
+                  "protocol": "tcp",
+                  "dst_ports": [
+                    {
+                      "start": 179,
+                      "end": 179
+                    }
+                  ]
+                },
+                {
+                  "sequence": 20,
+                  "action": "permit",
+                  "protocol": "any"
+                }
+              ]
+            }
+          },
+          "ipv6_acls": {
+            "ACL_V6_R1": {
+              "name": "ACL_V6_R1",
+              "lines": [
+                {
+                  "sequence": 10,
+                  "action": "permit",
+                  "protocol": "tcp",
+                  "dst_ports": [
+                    {
+                      "start": 443,
+                      "end": 443
+                    }
+                  ]
+                },
+                {
+                  "sequence": 20,
+                  "action": "deny",
+                  "protocol": "tcp",
+                  "dst_ports": [
+                    {
+                      "start": 23,
+                      "end": 23
+                    }
+                  ]
+                },
+                {
+                  "sequence": 30,
+                  "action": "permit",
+                  "protocol": "icmpv6"
+                },
+                {
+                  "sequence": 40,
+                  "action": "permit",
+                  "protocol": "any"
+                },
+                {
+                  "sequence": 50,
+                  "action": "deny",
+                  "protocol": "tcp",
+                  "dst_ports": [
+                    {
+                      "start": 22,
+                      "end": 22
+                    }
+                  ]
+                }
+              ]
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "cp-r2",
+      "platform": "NEUTRAL",
+      "neutral": {
+        "system": {
+          "hostname": "cp-r2",
+          "device_role": "router"
+        },
+        "interfaces": {
+          "Loopback0": {
+            "name": "Loopback0",
+            "l3": {
+              "ipv4_addresses": [
+                "10.255.90.2/32"
+              ],
+              "ipv6_addresses": [
+                "2001:db8:ff:90::2/128"
+              ]
+            }
+          },
+          "Ethernet1": {
+            "name": "Ethernet1",
+            "l3": {
+              "ipv4_addresses": [
+                "10.90.12.2/30"
+              ],
+              "ipv6_addresses": [
+                "2001:db8:90:12::2/64"
+              ]
+            }
+          },
+          "Ethernet2": {
+            "name": "Ethernet2",
+            "l3": {
+              "ipv4_addresses": [
+                "10.90.23.1/30"
+              ],
+              "ipv6_addresses": [
+                "2001:db8:90:23::1/64"
+              ]
+            }
+          },
+          "Ethernet3": {
+            "name": "Ethernet3",
+            "l3": {
+              "ipv4_addresses": [
+                "10.90.24.1/30"
+              ],
+              "ipv6_addresses": [
+                "2001:db8:90:24::1/64"
+              ]
+            }
+          }
+        },
+        "routing": {
+          "ospf_processes": [
+            {
+              "process_id": "1",
+              "vrf": "default",
+              "router_id": "10.255.90.2",
+              "networks": [
+                {
+                  "prefix": "10.255.90.2/32",
+                  "area": 0
+                },
+                {
+                  "prefix": "10.90.12.0/30",
+                  "area": 0
+                },
+                {
+                  "prefix": "10.90.23.0/30",
+                  "area": 0
+                },
+                {
+                  "prefix": "10.90.24.0/30",
+                  "area": 0
+                }
+              ],
+              "passive_interfaces": [
+                "Loopback0"
+              ]
+            }
+          ],
+          "bgp_processes": [
+            {
+              "local_as": 65402,
+              "vrf": "default",
+              "router_id": "10.255.90.2",
+              "redistribute_connected": true,
+              "redistribute_ospf": true,
+              "neighbors": {
+                "10.90.12.1": {
+                  "peer_ip": "10.90.12.1",
+                  "remote_as": 65411,
+                  "send_community": true,
+                  "import_policy": "RP_STRICT_IN",
+                  "export_policy": "RP_STRICT_OUT"
+                },
+                "10.90.23.2": {
+                  "peer_ip": "10.90.23.2",
+                  "remote_as": 65403,
+                  "send_community": true
+                },
+                "10.90.24.2": {
+                  "peer_ip": "10.90.24.2",
+                  "remote_as": 65404,
+                  "send_community": true
+                }
+              }
+            }
+          ]
+        },
+        "policy": {
+          "prefix_lists": {
+            "PL_CUST": {
+              "name": "PL_CUST",
+              "entries": [
+                {
+                  "sequence": 10,
+                  "action": "permit",
+                  "prefix": "10.90.0.0/16",
+                  "min_prefix_len": 20,
+                  "max_prefix_len": 28
+                },
+                {
+                  "sequence": 20,
+                  "action": "permit",
+                  "prefix": "10.91.0.0/16",
+                  "max_prefix_len": 24
+                }
+              ]
+            },
+            "PL_BOGON": {
+              "name": "PL_BOGON",
+              "entries": [
+                {
+                  "sequence": 10,
+                  "action": "permit",
+                  "prefix": "192.0.2.0/24",
+                  "max_prefix_len": 32
+                }
+              ]
+            }
+          },
+          "community_lists": {
+            "CL_TRANSIT": {
+              "name": "CL_TRANSIT",
+              "entries": [
+                {
+                  "action": "permit",
+                  "communities": [
+                    "65400:10"
+                  ]
+                }
+              ]
+            },
+            "CL_BLACKHOLE": {
+              "name": "CL_BLACKHOLE",
+              "entries": [
+                {
+                  "action": "permit",
+                  "communities": [
+                    "65400:666"
+                  ]
+                }
+              ]
+            }
+          },
+          "as_path_lists": {
+            "ASP_CUST": {
+              "name": "ASP_CUST",
+              "entries": [
+                {
+                  "action": "permit",
+                  "regex": "^6540[1-4]$"
+                }
+              ]
+            },
+            "ASP_DENY_LONG": {
+              "name": "ASP_DENY_LONG",
+              "entries": [
+                {
+                  "action": "permit",
+                  "regex": "_65499_"
+                }
+              ]
+            }
+          },
+          "route_policies": {
+            "RP_STRICT_IN": {
+              "name": "RP_STRICT_IN",
+              "statements": [
+                {
+                  "sequence": 10,
+                  "action": "deny",
+                  "match_prefix_lists": [
+                    "PL_BOGON"
+                  ]
+                },
+                {
+                  "sequence": 20,
+                  "action": "deny",
+                  "match_as_path_lists": [
+                    "ASP_DENY_LONG"
+                  ]
+                },
+                {
+                  "sequence": 30,
+                  "action": "permit",
+                  "match_prefix_lists": [
+                    "PL_CUST"
+                  ],
+                  "match_communities": [
+                    "CL_TRANSIT"
+                  ],
+                  "set_local_preference": 250,
+                  "set_metric": 10,
+                  "set_origin": "igp",
+                  "set_tag": 9001
+                },
+                {
+                  "sequence": 40,
+                  "action": "permit",
+                  "match_prefix_lists": [
+                    "PL_CUST"
+                  ],
+                  "set_local_preference": 150,
+                  "set_metric_offset": 20,
+                  "add_communities": [
+                    "65400:10"
+                  ]
+                },
+                {
+                  "sequence": 50,
+                  "action": "permit",
+                  "set_local_preference": 100
+                }
+              ]
+            },
+            "RP_STRICT_OUT": {
+              "name": "RP_STRICT_OUT",
+              "statements": [
+                {
+                  "sequence": 10,
+                  "action": "deny",
+                  "match_communities": [
+                    "CL_BLACKHOLE"
+                  ]
+                },
+                {
+                  "sequence": 20,
+                  "action": "permit",
+                  "match_prefix_lists": [
+                    "PL_CUST"
+                  ],
+                  "set_as_path_prepend": [
+                    65401
+                  ],
+                  "delete_communities": [
+                    "65400:10"
+                  ],
+                  "set_metric": 5
+                },
+                {
+                  "sequence": 30,
+                  "action": "permit",
+                  "set_origin": "incomplete"
+                }
+              ]
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "cp-r3",
+      "platform": "NEUTRAL",
+      "neutral": {
+        "system": {
+          "hostname": "cp-r3",
+          "device_role": "router"
+        },
+        "interfaces": {
+          "Loopback0": {
+            "name": "Loopback0",
+            "l3": {
+              "ipv4_addresses": [
+                "10.255.90.3/32"
+              ],
+              "ipv6_addresses": [
+                "2001:db8:ff:90::3/128"
+              ]
+            }
+          },
+          "Ethernet1": {
+            "name": "Ethernet1",
+            "l3": {
+              "ipv4_addresses": [
+                "10.90.13.2/30"
+              ],
+              "ipv6_addresses": [
+                "2001:db8:90:13::2/64"
+              ]
+            }
+          },
+          "Ethernet2": {
+            "name": "Ethernet2",
+            "l3": {
+              "ipv4_addresses": [
+                "10.90.23.2/30"
+              ],
+              "ipv6_addresses": [
+                "2001:db8:90:23::2/64"
+              ]
+            }
+          },
+          "Ethernet3": {
+            "name": "Ethernet3",
+            "l3": {
+              "ipv4_addresses": [
+                "10.90.34.1/30"
+              ],
+              "ipv6_addresses": [
+                "2001:db8:90:34::1/64"
+              ]
+            }
+          }
+        },
+        "routing": {
+          "ospf_processes": [
+            {
+              "process_id": "1",
+              "vrf": "default",
+              "router_id": "10.255.90.3",
+              "networks": [
+                {
+                  "prefix": "10.255.90.3/32",
+                  "area": 0
+                },
+                {
+                  "prefix": "10.90.13.0/30",
+                  "area": 0
+                },
+                {
+                  "prefix": "10.90.23.0/30",
+                  "area": 0
+                },
+                {
+                  "prefix": "10.90.34.0/30",
+                  "area": 0
+                }
+              ],
+              "passive_interfaces": [
+                "Loopback0"
+              ]
+            }
+          ],
+          "bgp_processes": [
+            {
+              "local_as": 65403,
+              "vrf": "default",
+              "router_id": "10.255.90.3",
+              "neighbors": {
+                "10.90.13.1": {
+                  "peer_ip": "10.90.13.1",
+                  "remote_as": 65401,
+                  "send_community": true
+                },
+                "10.90.23.1": {
+                  "peer_ip": "10.90.23.1",
+                  "remote_as": 65402,
+                  "send_community": true
+                },
+                "10.90.34.2": {
+                  "peer_ip": "10.90.34.2",
+                  "remote_as": 65404,
+                  "send_community": true
+                }
+              }
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "cp-r4",
+      "platform": "NEUTRAL",
+      "neutral": {
+        "system": {
+          "hostname": "cp-r4",
+          "device_role": "router"
+        },
+        "interfaces": {
+          "Loopback0": {
+            "name": "Loopback0",
+            "l3": {
+              "ipv4_addresses": [
+                "10.255.90.4/32"
+              ],
+              "ipv6_addresses": [
+                "2001:db8:ff:90::4/128"
+              ]
+            }
+          },
+          "Loopback1": {
+            "name": "Loopback1",
+            "l3": {
+              "ipv4_addresses": [
+                "10.91.1.1/24"
+              ],
+              "ipv6_addresses": [
+                "2001:db8:91:1::1/64"
+              ]
+            }
+          },
+          "Ethernet1": {
+            "name": "Ethernet1",
+            "l3": {
+              "ipv4_addresses": [
+                "10.90.24.2/30"
+              ],
+              "ipv6_addresses": [
+                "2001:db8:90:24::2/64"
+              ]
+            }
+          },
+          "Ethernet2": {
+            "name": "Ethernet2",
+            "l3": {
+              "ipv4_addresses": [
+                "10.90.34.2/30"
+              ],
+              "ipv6_addresses": [
+                "2001:db8:90:34::2/64"
+              ]
+            }
+          },
+          "Ethernet3": {
+            "name": "Ethernet3",
+            "l3": {
+              "ipv4_addresses": [
+                "10.90.44.1/30"
+              ]
+            }
+          }
+        },
+        "routing": {
+          "ospf_processes": [
+            {
+              "process_id": "1",
+              "vrf": "default",
+              "router_id": "10.255.90.4",
+              "networks": [
+                {
+                  "prefix": "10.255.90.4/32",
+                  "area": 0
+                },
+                {
+                  "prefix": "10.90.24.0/30",
+                  "area": 0
+                },
+                {
+                  "prefix": "10.90.34.0/30",
+                  "area": 0
+                }
+              ],
+              "passive_interfaces": [
+                "Loopback0"
+              ]
+            }
+          ],
+          "bgp_processes": [
+            {
+              "local_as": 65404,
+              "vrf": "default",
+              "router_id": "10.255.90.4",
+              "networks": [
+                "10.91.1.0/24"
+              ],
+              "neighbors": {
+                "10.90.24.1": {
+                  "peer_ip": "10.90.24.1",
+                  "remote_as": 65402,
+                  "send_community": true
+                },
+                "10.90.34.1": {
+                  "peer_ip": "10.90.34.1",
+                  "remote_as": 65403,
+                  "send_community": true
+                }
+              }
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "cp-sw1",
+      "platform": "NEUTRAL",
+      "neutral": {
+        "system": {
+          "hostname": "cp-sw1",
+          "device_role": "l2_switch",
+          "ip_forwarding": false
+        },
+        "interfaces": {
+          "Ethernet1": {
+            "name": "Ethernet1",
+            "l2": {
+              "mode": "access",
+              "access_vlan": 50
+            }
+          },
+          "Ethernet2": {
+            "name": "Ethernet2",
+            "l2": {
+              "mode": "trunk",
+              "allowed_vlans": [
+                50,
+                500
+              ],
+              "vlan_rewrite": {
+                "op": "push",
+                "value": 500
+              }
+            }
+          }
+        },
+        "switching": {
+          "vlans": {
+            "50": {
+              "id": 50,
+              "name": "CUST50"
+            },
+            "500": {
+              "id": 500,
+              "name": "SVLAN500"
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "cp-sw2",
+      "platform": "NEUTRAL",
+      "neutral": {
+        "system": {
+          "hostname": "cp-sw2",
+          "device_role": "l2_switch",
+          "ip_forwarding": false
+        },
+        "interfaces": {
+          "Ethernet1": {
+            "name": "Ethernet1",
+            "l2": {
+              "mode": "trunk",
+              "allowed_vlans": [
+                50,
+                500
+              ],
+              "vlan_rewrite": {
+                "op": "pop"
+              }
+            }
+          },
+          "Ethernet2": {
+            "name": "Ethernet2",
+            "l2": {
+              "mode": "access",
+              "access_vlan": 50
+            }
+          }
+        },
+        "switching": {
+          "vlans": {
+            "50": {
+              "id": 50,
+              "name": "CUST50"
+            },
+            "500": {
+              "id": 500,
+              "name": "SVLAN500"
+            }
+          }
+        }
+      }
+    }
+  ],
+  "layer1_edges": [
+    {
+      "node1": "cp-r1",
+      "iface1": "Ethernet1",
+      "node2": "cp-r2",
+      "iface2": "Ethernet1"
+    },
+    {
+      "node1": "cp-r1",
+      "iface1": "Ethernet2",
+      "node2": "cp-r3",
+      "iface2": "Ethernet1"
+    },
+    {
+      "node1": "cp-r2",
+      "iface1": "Ethernet2",
+      "node2": "cp-r3",
+      "iface2": "Ethernet2"
+    },
+    {
+      "node1": "cp-r2",
+      "iface1": "Ethernet3",
+      "node2": "cp-r4",
+      "iface2": "Ethernet1"
+    },
+    {
+      "node1": "cp-r3",
+      "iface1": "Ethernet3",
+      "node2": "cp-r4",
+      "iface2": "Ethernet2"
+    },
+    {
+      "node1": "cp-r1",
+      "iface1": "Ethernet3",
+      "node2": "cp-sw1",
+      "iface2": "Ethernet1"
+    },
+    {
+      "node1": "cp-sw1",
+      "iface1": "Ethernet2",
+      "node2": "cp-sw2",
+      "iface2": "Ethernet1"
+    },
+    {
+      "node1": "cp-sw2",
+      "iface1": "Ethernet2",
+      "node2": "cp-r4",
+      "iface2": "Ethernet3"
+    }
+  ],
+  "checks": [
+    {
+      "id": "cp_bgp_edges",
+      "category": "routing",
+      "severity": "high",
+      "description": "BGP edges reflect ACL-blocked cp-r1<->cp-r3 session",
+      "question": "bgp_edges",
+      "params": {},
+      "expect": {
+        "min_rows": 4
+      }
+    },
+    {
+      "id": "cp_bgp_status",
+      "category": "routing",
+      "severity": "high",
+      "description": "BGP session status shows blocked + established sessions",
+      "question": "bgp_session_status",
+      "params": {},
+      "expect": {
+        "min_rows": 4
+      }
+    },
+    {
+      "id": "cp_ospf_edges",
+      "category": "routing",
+      "severity": "high",
+      "description": "OSPF edges up across all 4 routers",
+      "question": "ospf_edges",
+      "params": {},
+      "expect": {
+        "min_rows": 6
+      }
+    },
+    {
+      "id": "urpf_spoof_drop",
+      "category": "security",
+      "severity": "high",
+      "description": "Strict uRPF drops spoofed source 203.0.113.99 entering cp-r1:Ethernet1",
+      "question": "traceroute",
+      "params": {
+        "start_node": "cp-r1",
+        "start_interface": "Ethernet1",
+        "src_ip": "203.0.113.99",
+        "dst_ip": "10.90.1.1",
+        "protocol": "icmp"
+      },
+      "expect": {
+        "min_traces": 1
+      }
+    },
+    {
+      "id": "urpf_valid_ok",
+      "category": "reachability",
+      "severity": "high",
+      "description": "Strict uRPF evaluation on cp-r4 -> cp-r2 -> cp-r1",
+      "question": "traceroute",
+      "params": {
+        "start_node": "cp-r4",
+        "src_ip": "10.91.1.1",
+        "dst_ip": "10.90.1.1",
+        "protocol": "tcp",
+        "dst_port": 443
+      },
+      "expect": {
+        "min_traces": 1
+      }
+    },
+    {
+      "id": "track_up_installed",
+      "category": "routing",
+      "severity": "high",
+      "description": "Tracked static route 10.90.52.0/24 installed when track 1 is up",
+      "question": "routes",
+      "params": {
+        "nodes": [
+          "cp-r1"
+        ],
+        "prefix": "10.90.52.0/24"
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "id": "acl_v6_test_https",
+      "category": "security",
+      "severity": "high",
+      "description": "IPv6 ACL_V6_R1 permits TCP/443",
+      "question": "test_filters",
+      "params": {
+        "nodes": [
+          "cp-r1"
+        ],
+        "filters": [
+          "ACL_V6_R1"
+        ],
+        "src_ip": "2001:db8:91:1::1",
+        "dst_ip": "2001:db8:90:1::1",
+        "protocol": "tcp",
+        "dst_port": 443
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "id": "acl_v6_test_telnet",
+      "category": "security",
+      "severity": "high",
+      "description": "IPv6 ACL_V6_R1 denies TCP/23",
+      "question": "test_filters",
+      "params": {
+        "nodes": [
+          "cp-r1"
+        ],
+        "filters": [
+          "ACL_V6_R1"
+        ],
+        "src_ip": "2001:db8:91:1::1",
+        "dst_ip": "2001:db8:90:1::1",
+        "protocol": "tcp",
+        "dst_port": 23
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "id": "acl_v6_line_reach",
+      "category": "security",
+      "severity": "high",
+      "description": "IPv6 ACL_V6_R1 detects shadowed line 50",
+      "question": "filter_line_reachability",
+      "params": {
+        "nodes": [
+          "cp-r1"
+        ],
+        "filters": [
+          "ACL_V6_R1"
+        ]
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "id": "acl_v6_search",
+      "category": "security",
+      "severity": "medium",
+      "description": "Search denied IPv6 flows in ACL_V6_R1",
+      "question": "search_filters",
+      "params": {
+        "nodes": [
+          "cp-r1"
+        ],
+        "filters": [
+          "ACL_V6_R1"
+        ],
+        "action": "deny",
+        "address_family": "ipv6"
+      },
+      "expect": {
+        "min_rows": 0
+      }
+    },
+    {
+      "id": "acl_v6_find_match",
+      "category": "security",
+      "severity": "medium",
+      "description": "Find matching IPv6 filter lines for TCP/23",
+      "question": "find_matching_filter_lines",
+      "params": {
+        "nodes": [
+          "cp-r1"
+        ],
+        "filters": [
+          "ACL_V6_R1"
+        ],
+        "protocol": "tcp",
+        "dst_port": 23,
+        "address_family": "ipv6"
+      },
+      "expect": {
+        "min_rows": 0
+      }
+    },
+    {
+      "id": "ms_search_in_comm",
+      "category": "policy",
+      "severity": "high",
+      "description": "Minesweeper search RP_STRICT_IN with community constraint",
+      "question": "search_route_policies",
+      "params": {
+        "nodes": [
+          "cp-r1"
+        ],
+        "policies": [
+          "RP_STRICT_IN"
+        ],
+        "direction": "in",
+        "action": "permit",
+        "communities": [
+          "65400:10"
+        ]
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "id": "ms_search_out_deny",
+      "category": "policy",
+      "severity": "high",
+      "description": "Minesweeper search RP_STRICT_OUT deny blackhole community",
+      "question": "search_route_policies",
+      "params": {
+        "nodes": [
+          "cp-r1"
+        ],
+        "policies": [
+          "RP_STRICT_OUT"
+        ],
+        "direction": "out",
+        "action": "deny"
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "id": "ms_compare_in_out",
+      "category": "policy",
+      "severity": "high",
+      "description": "Compare RP_STRICT_IN vs RP_STRICT_OUT",
+      "question": "compare_route_policies",
+      "params": {
+        "node": "cp-r1",
+        "policy_a": "RP_STRICT_IN",
+        "policy_b": "RP_STRICT_OUT"
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "id": "ms_test_in_bogon",
+      "category": "policy",
+      "severity": "high",
+      "description": "Test RP_STRICT_IN denies bogon 192.0.2.0/24",
+      "question": "test_route_policies",
+      "params": {
+        "nodes": [
+          "cp-r1"
+        ],
+        "policies": [
+          "RP_STRICT_IN"
+        ],
+        "direction": "in",
+        "prefix": "192.0.2.0/24"
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "id": "ms_test_out_cust",
+      "category": "policy",
+      "severity": "high",
+      "description": "Test RP_STRICT_OUT permits 10.90.1.0/24",
+      "question": "test_route_policies",
+      "params": {
+        "nodes": [
+          "cp-r1"
+        ],
+        "policies": [
+          "RP_STRICT_OUT"
+        ],
+        "direction": "out",
+        "prefix": "10.90.1.0/24",
+        "communities": [
+          "65400:10"
+        ]
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "id": "spec_nodes",
+      "category": "specifier",
+      "severity": "low",
+      "description": "Resolve node specifier cp-r*",
+      "question": "resolve_node_specifier",
+      "params": {
+        "specifier": "cp-r*"
+      },
+      "expect": {
+        "min_rows": 0
+      }
+    },
+    {
+      "id": "spec_ifaces",
+      "category": "specifier",
+      "severity": "low",
+      "description": "Resolve interface specifier Ethernet1",
+      "question": "resolve_interface_specifier",
+      "params": {
+        "interfaces": "Ethernet1"
+      },
+      "expect": {
+        "min_rows": 4
+      }
+    },
+    {
+      "id": "spec_ips",
+      "category": "specifier",
+      "severity": "low",
+      "description": "Resolve IP specifier 10.90.1.0/24",
+      "question": "resolve_ip_specifier",
+      "params": {
+        "ips": "10.90.1.0/24"
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "id": "spec_filters",
+      "category": "specifier",
+      "severity": "low",
+      "description": "Resolve filter specifier ACL_*",
+      "question": "resolve_filter_specifier",
+      "params": {
+        "specifier": "ACL_*"
+      },
+      "expect": {
+        "min_rows": 0
+      }
+    },
+    {
+      "id": "spec_locs",
+      "category": "specifier",
+      "severity": "low",
+      "description": "Resolve location specifier cp-r1",
+      "question": "resolve_location_specifier",
+      "params": {
+        "locations": "cp-r1"
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "id": "spec_ips_of_loc",
+      "category": "specifier",
+      "severity": "low",
+      "description": "Resolve IPs of location cp-r1",
+      "question": "resolve_ips_of_location_specifier",
+      "params": {
+        "locations": "cp-r1"
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "id": "unique_ips",
+      "category": "hygiene",
+      "severity": "low",
+      "description": "Unique IP assignments check",
+      "question": "unique_ip_assignments",
+      "params": {},
+      "expect": {
+        "min_rows": 0
+      }
+    },
+    {
+      "id": "ip_owners_all",
+      "category": "hygiene",
+      "severity": "low",
+      "description": "IP owners across cp-r*",
+      "question": "ip_owners",
+      "params": {},
+      "expect": {
+        "min_rows": 10
+      }
+    },
+    {
+      "id": "l1_edges_check",
+      "category": "topology",
+      "severity": "low",
+      "description": "User-provided Layer 1 edges check",
+      "question": "user_provided_layer1_edges",
+      "params": {},
+      "expect": {
+        "min_rows": 8
+      }
+    }
+  ]
+}

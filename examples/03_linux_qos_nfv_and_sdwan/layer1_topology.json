@@ -1,0 +1,8 @@
+{
+  "edges": [
+    {"node1": {"node": "linux-a", "interface": "eth0"}, "node2": {"node": "sdwan1", "interface": "eth0"}},
+    {"node1": {"node": "sdwan1", "interface": "eth1"}, "node2": {"node": "nfv-ips1", "interface": "eth1"}},
+    {"node1": {"node": "nfv-ips1", "interface": "eth2"}, "node2": {"node": "sdwan2", "interface": "eth0"}},
+    {"node1": {"node": "sdwan2", "interface": "eth1"}, "node2": {"node": "host-z", "interface": "eth0"}}
+  ]
+}

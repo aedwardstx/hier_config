@@ -1,0 +1,5247 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "hier_config Verification Service API",
+    "description": "Pure-Rust REST / OpenAPI 3.1, SSE, SARIF v2.1.0, and MCP API for hier_config network verification.",
+    "license": {
+      "name": "MIT",
+      "identifier": "MIT"
+    },
+    "version": "4.0.0"
+  },
+  "paths": {
+    "/api/v1/compliance/analyze": {
+      "post": {
+        "tags": [
+          "Compliance"
+        ],
+        "summary": "Axum handler for `POST /api/v1/compliance/analyze`.",
+        "description": "# Errors\nPropagates [`ServerError`] from [`analyze_compliance`].",
+        "operationId": "post_compliance_analyze",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ComplianceAnalyzeRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Semantic Compliance Diamond, trajectory, and safe reordering report",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ComplianceAnalyzeResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid platform or configuration text",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/credentials/decrypt": {
+      "post": {
+        "tags": [],
+        "operationId": "post_credentials_decrypt",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DecryptCredentialsRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Authenticated decryption of $HC_ENC$ tokens",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DecryptCredentialsResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Tampered ciphertext, unknown key version, or malformed token",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Requires Admin capability and configured keyring",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/credentials/encrypt": {
+      "post": {
+        "tags": [],
+        "operationId": "post_credentials_encrypt",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/EncryptCredentialsRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Configuration credentials encrypted into $HC_ENC$ tokens",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EncryptCredentialsResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid platform or request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Disabled in read-only mode or when no keyring is configured",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/credentials/redact": {
+      "post": {
+        "tags": [],
+        "operationId": "post_credentials_redact",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RedactRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Configuration credentials redacted",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RedactResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid platform or request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Keyed HMAC mode requires a configured keyring",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/credentials/scan": {
+      "post": {
+        "tags": [],
+        "operationId": "post_credentials_scan",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ScanCredentialsRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Raw-secret and deployability scan report",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ScanCredentialsResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid platform or request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/datasets": {
+      "get": {
+        "tags": [],
+        "operationId": "list_datasets",
+        "responses": {
+          "200": {
+            "description": "Discoverable examples and JSON scenarios",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/DatasetCatalogEntry"
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/datasets/load": {
+      "post": {
+        "tags": [],
+        "operationId": "load_dataset",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/LoadDatasetRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Loaded dataset summary",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SnapshotSummary"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/datasets/load-directory": {
+      "post": {
+        "tags": [],
+        "operationId": "load_directory",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/LoadDirectoryRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Loaded config directory summary",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SnapshotSummary"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/diagnostics/bundle": {
+      "get": {
+        "tags": [],
+        "operationId": "get_diagnostics_bundle",
+        "responses": {
+          "200": {
+            "description": "Deduplicated Pareto-ranked JSON + Markdown agent diagnostics bundle",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AgentDiagnosticsBundle"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/diagnostics/clear": {
+      "post": {
+        "tags": [],
+        "operationId": "clear_diagnostics",
+        "responses": {
+          "200": {
+            "description": "Diagnostics ring buffer cleared",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ClearDiagnosticsResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/diagnostics/client": {
+      "post": {
+        "tags": [],
+        "operationId": "record_client_diagnostic",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ClientDiagnosticRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Sanitized browser diagnostic beacon accepted",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ClientDiagnosticResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/diagnostics/memory": {
+      "get": {
+        "tags": [],
+        "operationId": "get_diagnostics_memory",
+        "responses": {
+          "200": {
+            "description": "Live process RSS and bounded server cache telemetry",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MemoryDiagnosticsResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/diagnostics/trim-caches": {
+      "post": {
+        "tags": [],
+        "operationId": "trim_diagnostics_caches",
+        "responses": {
+          "200": {
+            "description": "Derived server and per-dataset caches dropped on demand",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TrimCachesResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/snapshots": {
+      "get": {
+        "tags": [],
+        "operationId": "list_snapshots",
+        "responses": {
+          "200": {
+            "description": "Loaded snapshots",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/SnapshotSummary"
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/snapshots/{id}": {
+      "get": {
+        "tags": [],
+        "operationId": "get_snapshot_summary",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Snapshot ID",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Snapshot summary",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SnapshotSummary"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/snapshots/{id}/assertions": {
+      "get": {
+        "tags": [],
+        "operationId": "get_assertions",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Snapshot ID",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Pass/fail fleet & scenario assertions (failures sorted first)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AssertionsResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/snapshots/{id}/assertions/run": {
+      "post": {
+        "tags": [],
+        "operationId": "run_assertions",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Snapshot ID",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RunAssertionsRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Pass/fail assertions including optional custom audit suite (failures sorted first)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AssertionsResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/snapshots/{id}/audit": {
+      "post": {
+        "tags": [],
+        "operationId": "run_audit_suite",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Snapshot ID",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Audit report (JSON or SARIF v2.1.0)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AuditSuiteResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/snapshots/{id}/devices": {
+      "get": {
+        "tags": [],
+        "operationId": "list_devices",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Snapshot ID",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Device hostnames",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/snapshots/{id}/devices/{node}": {
+      "get": {
+        "tags": [],
+        "operationId": "get_device_model",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Snapshot ID",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "node",
+            "in": "path",
+            "description": "Device hostname",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Redacted 3-Ring device model",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeviceModelResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/snapshots/{id}/devices/{node}/translate": {
+      "post": {
+        "tags": [],
+        "operationId": "translate_device",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Snapshot ID",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "node",
+            "in": "path",
+            "description": "Device hostname",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/TranslateDeviceRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Translated vendor CLI",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TranslateDeviceResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/snapshots/{id}/diagnostics/residual-bundle": {
+      "get": {
+        "tags": [],
+        "operationId": "get_snapshot_residual_bundle",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Snapshot ID",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "top_n",
+            "in": "query",
+            "description": "Maximum number of Pareto-ranked residual clusters to return (default: 25)",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 0
+            }
+          },
+          {
+            "name": "platform",
+            "in": "query",
+            "description": "Optional platform filter (e.g. CISCO_IOS, ARISTA_EOS)",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Privacy-safe structural residual & diagnostic agent bundle"
+          }
+        }
+      }
+    },
+    "/api/v1/snapshots/{id}/graph": {
+      "get": {
+        "tags": [],
+        "operationId": "get_graph",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Snapshot ID",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "VisualGraph projection (JSON, Mermaid, DOT, or SVG)"
+          }
+        }
+      }
+    },
+    "/api/v1/snapshots/{id}/health": {
+      "get": {
+        "tags": [],
+        "operationId": "fleet_health",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Snapshot ID",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Fleet Health Dashboard aggregate",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FleetHealthResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/snapshots/{id}/inventory": {
+      "get": {
+        "tags": [],
+        "operationId": "get_snapshot_inventory",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Snapshot ID",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Effective device platform/site/role inventory",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeviceInventory"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/snapshots/{id}/inventory/build": {
+      "post": {
+        "tags": [],
+        "operationId": "build_snapshot_inventory",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Snapshot ID",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/BuildInventoryRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Auto-constructed best-fit device inventory",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/InventoryBuildResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/snapshots/{id}/policy-path": {
+      "post": {
+        "tags": [],
+        "operationId": "policy_path",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Snapshot ID",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/TraceRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Firewall policy-path report"
+          }
+        }
+      }
+    },
+    "/api/v1/snapshots/{id}/questions": {
+      "post": {
+        "tags": [],
+        "operationId": "run_question",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Snapshot ID",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/QuestionRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Question answer table",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/QuestionResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/snapshots/{id}/reachability/analyze": {
+      "post": {
+        "tags": [],
+        "operationId": "analyze_reachability_handler",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Snapshot ID",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ReachabilityAnalyzeRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Unified reachability, trace, matrix, or BGP session analysis",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ReachabilityAnalyzeResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/snapshots/{id}/reachability/resolve-endpoint": {
+      "post": {
+        "tags": [],
+        "operationId": "resolve_reachability_endpoint",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Snapshot ID",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ResolveEndpointRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Resolved endpoint anchors and ambiguity notices",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ResolveEndpointResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/snapshots/{id}/relationships": {
+      "get": {
+        "tags": [],
+        "operationId": "get_relationships",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Snapshot ID",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Rich network relationships sorted with down/degraded/mismatched first",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RelationshipsResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/snapshots/{id}/reload": {
+      "post": {
+        "tags": [],
+        "operationId": "reload_snapshot",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Snapshot ID",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Incremental reload summary",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ReloadSnapshotResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/snapshots/{id}/stages": {
+      "post": {
+        "tags": [],
+        "operationId": "create_stage",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Snapshot ID",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateStageRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "description": "Ephemeral what-if stage created",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/StageCreatedResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/snapshots/{id}/stages/{stage_id}": {
+      "delete": {
+        "tags": [],
+        "operationId": "delete_stage",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Snapshot ID",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "stage_id",
+            "in": "path",
+            "description": "Stage ID",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Stage deleted"
+          }
+        }
+      }
+    },
+    "/api/v1/snapshots/{id}/stages/{stage_id}/diff": {
+      "get": {
+        "tags": [],
+        "operationId": "stage_diff",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Snapshot ID",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "stage_id",
+            "in": "path",
+            "description": "Stage ID",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Differential reachability report",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/StageDiffResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/snapshots/{id}/stages/{stage_id}/remediation": {
+      "get": {
+        "tags": [],
+        "operationId": "stage_remediation",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Snapshot ID",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "stage_id",
+            "in": "path",
+            "description": "Stage ID",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Minimal vendor CLI remediation & rollback",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/StageRemediationResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/snapshots/{id}/stats": {
+      "get": {
+        "tags": [],
+        "operationId": "get_snapshot_stats",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Snapshot ID",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Lazy hydration stats",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LazySnapshotStatsDto"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/snapshots/{id}/trace": {
+      "post": {
+        "tags": [],
+        "operationId": "trace_flow",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Snapshot ID",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/TraceRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Concrete packet trace report"
+          }
+        }
+      }
+    },
+    "/healthz": {
+      "get": {
+        "tags": [],
+        "operationId": "healthz",
+        "responses": {
+          "200": {
+            "description": "Service is healthy"
+          }
+        }
+      }
+    }
+  },
+  "components": {
+    "schemas": {
+      "AgentDiagnosticsBundle": {
+        "type": "object",
+        "description": "Deduplicated, Pareto-ranked agent handoff bundle returned by\n`GET /api/v1/diagnostics/bundle` and MCP `get_diagnostics_bundle`.",
+        "required": [
+          "enabled",
+          "total_events",
+          "unique_fingerprints",
+          "slow_request_threshold_ms",
+          "category_counts",
+          "groups",
+          "markdown"
+        ],
+        "properties": {
+          "category_counts": {
+            "type": "object",
+            "description": "Event counts keyed by [`DiagnosticCategory::as_str`].",
+            "additionalProperties": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          },
+          "enabled": {
+            "type": "boolean",
+            "description": "Whether diagnostics capture is enabled on this server instance."
+          },
+          "groups": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/DiagnosticGroup"
+            },
+            "description": "Pareto-ranked diagnostic groups (highest frequency first)."
+          },
+          "log_path": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Append-only JSONL file path on disk, if configured."
+          },
+          "markdown": {
+            "type": "string",
+            "description": "Concise Markdown summary ready to paste directly into an AI coding agent."
+          },
+          "slow_request_threshold_ms": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Configured slow-request threshold in milliseconds.",
+            "minimum": 0
+          },
+          "total_events": {
+            "type": "integer",
+            "description": "Total events retained in the active ring buffer.",
+            "minimum": 0
+          },
+          "unique_fingerprints": {
+            "type": "integer",
+            "description": "Number of unique deduplicated fingerprints.",
+            "minimum": 0
+          }
+        }
+      },
+      "AssertionBlameLocation": {
+        "type": "object",
+        "description": "Pinpoints the exact device, interface, VRF, ACL/policy rule, and CLI line responsible\nfor an assertion failure.",
+        "required": [
+          "device"
+        ],
+        "properties": {
+          "device": {
+            "type": "string",
+            "description": "Device hostname responsible for the drop or misconfiguration."
+          },
+          "interface": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Optional ingress/egress interface name."
+          },
+          "line": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Optional human-readable matched line or diagnostic snippet."
+          },
+          "rule_name": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Optional ACL, firewall zone policy, route-policy, or structure name."
+          },
+          "rule_seq": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Optional 1-based rule index or sequence number.",
+            "minimum": 0
+          },
+          "vrf": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Optional VRF name."
+          }
+        }
+      },
+      "AssertionFailureDiagnosis": {
+        "type": "object",
+        "description": "Structured root-cause diagnosis attached to failing [`AssertionItem`]s.",
+        "required": [
+          "failure_kind",
+          "explanation"
+        ],
+        "properties": {
+          "blame": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/AssertionBlameLocation",
+                "description": "Optional pinpoint blame location (`device`, `interface`, `vrf`, `rule_name`, `rule_seq`)."
+              }
+            ]
+          },
+          "citations": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ConfigCitationDto"
+            },
+            "description": "Optional resolved source-configuration provenance citations (`file:L12-L15` + stanza)."
+          },
+          "explanation": {
+            "type": "string",
+            "description": "Concise root-cause explanation suitable for operators and AI agents."
+          },
+          "failure_kind": {
+            "type": "string",
+            "description": "Canonical machine-readable failure classification (`\"BLOCKED_BY_ACL\"`,\n`\"BLOCKED_BY_ZONE_POLICY\"`, `\"BLOCKED_BY_COPP_OR_LO0\"`, `\"NO_ROUTE\"`,\n`\"NULL_ROUTED\"`, `\"MTU_EXCEEDED\"`, `\"ASYMMETRIC_FIREWALL_DROP\"`,\n`\"MPLS_LSP_BROKEN\"`, `\"VXLAN_UNDERLAY_BLOCKED\"`, `\"TTL_EXCEEDED_MULTIHOP\"`,\n`\"GTSM_TTL_TOO_LOW\"`, `\"BOTH_PEERS_PASSIVE\"`, `\"ISOLATION_BREACHED\"`,\n`\"EMPTY_NODE_SCOPE\"`, `\"ADJACENCY_OBSTRUCTED\"`, `\"ROW_FILTER_REJECTED\"`, etc.)."
+          },
+          "witness": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/AssertionWitnessDto",
+                "description": "Optional concrete packet witness and enriched hop trace."
+              }
+            ]
+          },
+          "zero_row_stage": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/ZeroRowStageDiagnosis",
+                "description": "Optional 3-stage zero-row disambiguation for table/RIB/session assertions."
+              }
+            ]
+          }
+        }
+      },
+      "AssertionItem": {
+        "type": "object",
+        "description": "A single structured pass/fail assertion result.",
+        "required": [
+          "name",
+          "category",
+          "passed",
+          "severity",
+          "summary",
+          "details",
+          "expected",
+          "actual"
+        ],
+        "properties": {
+          "actual": {
+            "type": "string",
+            "description": "Observed actual outcome."
+          },
+          "category": {
+            "type": "string",
+            "description": "Canonical primary operator pillar (`\"routing\"`, `\"reachability\"`, `\"security\"`,\n`\"resiliency\"`, `\"fabric_overlay\"`, `\"cloud_wan\"`, `\"hygiene\"`)."
+          },
+          "details": {
+            "type": "string",
+            "description": "Detailed explanation or sample offending rows."
+          },
+          "diagnosis": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/AssertionFailureDiagnosis",
+                "description": "Structured root-cause diagnosis populated when `passed == false`."
+              }
+            ]
+          },
+          "expected": {
+            "type": "string",
+            "description": "Expected condition."
+          },
+          "name": {
+            "type": "string",
+            "description": "Machine-readable or human-readable assertion name."
+          },
+          "passed": {
+            "type": "boolean",
+            "description": "`true` if the assertion passed, `false` if it failed."
+          },
+          "rule": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/AssertionRuleDto",
+                "description": "Structured rule definition (`question`, `params`, `expect`) and sample witness rows."
+              }
+            ]
+          },
+          "severity": {
+            "type": "string",
+            "description": "Severity level (`\"critical\"`, `\"high\"`, `\"medium\"`, `\"low\"`, `\"info\"`)."
+          },
+          "summary": {
+            "type": "string",
+            "description": "Concise single-line summary."
+          },
+          "tags": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Multi-tag persona & technical sub-domain facets."
+          }
+        }
+      },
+      "AssertionRuleDto": {
+        "type": "object",
+        "description": "Structured, human-auditable rule definition and sample witness rows attached to an\n[`AssertionItem`], enabling operators to inspect the exact query, scope, parameters,\nexpectation predicate, and returned witness rows without guessing from row counts alone.",
+        "required": [
+          "kind",
+          "question"
+        ],
+        "properties": {
+          "expect": {
+            "description": "Raw JSON expectation predicate (`expect` object for scenario/suite checks or audit invariant)."
+          },
+          "kind": {
+            "type": "string",
+            "description": "Rule origin (`\"scenario_check\"`, `\"audit_suite\"`, `\"custom_suite\"`, `\"attached_suite\"`, `\"builtin\"`)."
+          },
+          "params": {
+            "description": "Raw JSON parameters passed to the underlying question or audit assertion."
+          },
+          "question": {
+            "type": "string",
+            "description": "Underlying question name or audit assertion type (e.g. `\"test_filters_checked\"`, `\"network_cannot_reach\"`)."
+          },
+          "sample_rows": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": {},
+              "propertyNames": {
+                "type": "string"
+              }
+            },
+            "description": "Up to 8 sample rows returned by the underlying question (concrete witness data)."
+          },
+          "target_nodes": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Explicit target devices / hosts scoped by this rule (empty when fleet-wide)."
+          },
+          "total_rows": {
+            "type": "integer",
+            "description": "Total rows returned by the underlying question before sample capping.",
+            "minimum": 0
+          }
+        }
+      },
+      "AssertionWitnessDto": {
+        "type": "object",
+        "description": "Concrete witness 5-tuple and enriched hop trace proving an assertion failure.",
+        "required": [
+          "src_ip",
+          "dst_ip",
+          "protocol"
+        ],
+        "properties": {
+          "dst_ip": {
+            "type": "string",
+            "description": "Concrete witness destination IP address."
+          },
+          "dst_port": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Optional L4 destination port.",
+            "minimum": 0
+          },
+          "hops": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/RichTraceHopDto"
+            },
+            "description": "Enriched hop-by-hop trace cards for 1-click \"Open Witness in Studio\"."
+          },
+          "protocol": {
+            "type": "string",
+            "description": "Protocol name (`\"tcp\"`, `\"udp\"`, `\"icmp\"`, `\"icmpv6\"`, or number)."
+          },
+          "src_ip": {
+            "type": "string",
+            "description": "Concrete witness source IP address."
+          },
+          "src_port": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Optional L4 source port.",
+            "minimum": 0
+          }
+        }
+      },
+      "AssertionsResponse": {
+        "type": "object",
+        "description": "Aggregated pass/fail assertions response with failing assertions sorted FIRST.",
+        "required": [
+          "snapshot_id",
+          "passed",
+          "total",
+          "passed_count",
+          "failed_count",
+          "assertions",
+          "revision"
+        ],
+        "properties": {
+          "assertions": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/AssertionItem"
+            },
+            "description": "Evaluated assertions sorted with failures (`passed == false`) FIRST."
+          },
+          "failed_count": {
+            "type": "integer",
+            "description": "Number of failing assertions.",
+            "minimum": 0
+          },
+          "passed": {
+            "type": "boolean",
+            "description": "`true` only when every evaluated assertion passed."
+          },
+          "passed_count": {
+            "type": "integer",
+            "description": "Number of passing assertions.",
+            "minimum": 0
+          },
+          "revision": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Monotonic server revision.",
+            "minimum": 0
+          },
+          "snapshot_id": {
+            "type": "string",
+            "description": "Snapshot ID evaluated."
+          },
+          "total": {
+            "type": "integer",
+            "description": "Total number of assertions evaluated.",
+            "minimum": 0
+          }
+        }
+      },
+      "AuditSuiteResponse": {
+        "type": "object",
+        "description": "Audit suite evaluation response including both structured JSON and SARIF v2.1.0.",
+        "required": [
+          "snapshot_id",
+          "passed",
+          "report",
+          "sarif",
+          "revision"
+        ],
+        "properties": {
+          "passed": {
+            "type": "boolean",
+            "description": "Whether all assertions passed."
+          },
+          "report": {
+            "description": "Structured [`AuditReport`] JSON."
+          },
+          "revision": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Monotonic revision.",
+            "minimum": 0
+          },
+          "sarif": {
+            "description": "Standards-compliant SARIF v2.1.0 JSON document."
+          },
+          "snapshot_id": {
+            "type": "string",
+            "description": "Snapshot ID audited."
+          }
+        }
+      },
+      "BuildInventoryRequest": {
+        "type": "object",
+        "description": "Request body for `POST /api/v1/snapshots/{id}/inventory/build`.",
+        "properties": {
+          "force_trial_load": {
+            "type": "boolean",
+            "description": "When `true`, force best-fit trial-load evaluation even for high-confidence\nsignature matches."
+          },
+          "write_sidecar": {
+            "type": "boolean",
+            "description": "When `true`, also write `inventory.json` into the snapshot's source directory\n(requires write capability and non-read-only mode)."
+          }
+        }
+      },
+      "CacheCounts": {
+        "type": "object",
+        "description": "Exact entry counts across all [`crate::registry::SnapshotRegistry`] and per-dataset caches.",
+        "required": [
+          "snapshots",
+          "hydrated_devices",
+          "device_graph_summaries",
+          "graph_cache",
+          "scoped_topology_cache",
+          "device_model_cache",
+          "relationships_cache",
+          "assertions_cache",
+          "fleet_health_cache",
+          "cached_snapshots",
+          "live_dataplanes"
+        ],
+        "properties": {
+          "assertions_cache": {
+            "type": "integer",
+            "description": "Number of cached `AssertionsResponse` entries.",
+            "minimum": 0
+          },
+          "cache_evictions": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Cumulative hydrated device cache evictions across loaded datasets.",
+            "minimum": 0
+          },
+          "cache_hits": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Cumulative hydrated device cache hits across loaded datasets.",
+            "minimum": 0
+          },
+          "cached_snapshots": {
+            "type": "integer",
+            "description": "Number of loaded datasets holding a materialized `NetworkSnapshot` in `snapshot_cache`.",
+            "minimum": 0
+          },
+          "device_graph_summaries": {
+            "type": "integer",
+            "description": "Total lightweight `DeviceGraphSummary` entries cached across all loaded datasets.",
+            "minimum": 0
+          },
+          "device_model_cache": {
+            "type": "integer",
+            "description": "Number of cached `DeviceModelResponse` JSON DOM trees.",
+            "minimum": 0
+          },
+          "fleet_health_cache": {
+            "type": "integer",
+            "description": "Number of cached `FleetHealthResponse` entries.",
+            "minimum": 0
+          },
+          "graph_cache": {
+            "type": "integer",
+            "description": "Number of cached `VisualGraph` projections.",
+            "minimum": 0
+          },
+          "graph_cache_hits": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Cumulative Stage-2 `VisualGraph` cache hits.",
+            "minimum": 0
+          },
+          "hydrated_cache_bytes": {
+            "type": "integer",
+            "description": "Approximate heap bytes currently resident in hydrated device caches across loaded datasets.",
+            "minimum": 0
+          },
+          "hydrated_devices": {
+            "type": "integer",
+            "description": "Total full `DeviceConfig` entries cached across all loaded datasets' `hydrated_lazy` LRU caches.",
+            "minimum": 0
+          },
+          "lens_core_cache": {
+            "type": "integer",
+            "description": "Number of cached Stage-1 `LensGraphCore` projections.",
+            "minimum": 0
+          },
+          "lens_core_hits": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Cumulative Stage-1 `LensGraphCore` cache hits across `group_by` / `layout_mode` toggles.",
+            "minimum": 0
+          },
+          "live_dataplanes": {
+            "type": "integer",
+            "description": "Number of loaded datasets with a live `Weak<Dataplane>` reference.",
+            "minimum": 0
+          },
+          "network_hydrated_cache_bytes": {
+            "type": "integer",
+            "description": "Approximate heap bytes currently resident in secondary `Network` caches alongside `LazySnapshot`.",
+            "minimum": 0
+          },
+          "relationships_cache": {
+            "type": "integer",
+            "description": "Number of cached `RelationshipsResponse` entries.",
+            "minimum": 0
+          },
+          "routing_skeletons": {
+            "type": "integer",
+            "description": "Number of loaded datasets currently holding a materialized `FleetRoutingSkeleton`.",
+            "minimum": 0
+          },
+          "scoped_topology_cache": {
+            "type": "integer",
+            "description": "Number of cached scoped topology entries.",
+            "minimum": 0
+          },
+          "scoped_topology_cache_bytes": {
+            "type": "integer",
+            "description": "Approximate heap bytes currently resident in `scoped_topology_cache` snapshots.",
+            "minimum": 0
+          },
+          "scoped_topology_devices": {
+            "type": "integer",
+            "description": "Total `NeutralDeviceConfig` entries currently retained across `scoped_topology_cache`.",
+            "minimum": 0
+          },
+          "snapshot_cache_bytes": {
+            "type": "integer",
+            "description": "Approximate heap bytes currently resident in full `snapshot_cache` snapshots.",
+            "minimum": 0
+          },
+          "snapshots": {
+            "type": "integer",
+            "description": "Number of loaded snapshots in the registry.",
+            "minimum": 0
+          }
+        }
+      },
+      "CacheLimits": {
+        "type": "object",
+        "description": "Configured hard upper bounds for bounded LRU server caches.",
+        "required": [
+          "hydrated_devices_per_dataset",
+          "graph_cache",
+          "scoped_topology_cache",
+          "device_model_cache",
+          "relationships_cache"
+        ],
+        "properties": {
+          "assertions_cache": {
+            "type": "integer",
+            "description": "Registry LRU cap on `AssertionsResponse` entries.",
+            "minimum": 0
+          },
+          "device_graph_summaries_per_dataset": {
+            "type": "integer",
+            "description": "Per-dataset LRU cap on lightweight `DeviceGraphSummary` records.",
+            "minimum": 0
+          },
+          "device_model_cache": {
+            "type": "integer",
+            "description": "Registry LRU cap on `DeviceModelResponse` JSON DOMs.",
+            "minimum": 0
+          },
+          "fleet_health_cache": {
+            "type": "integer",
+            "description": "Registry LRU cap on `FleetHealthResponse` entries.",
+            "minimum": 0
+          },
+          "graph_cache": {
+            "type": "integer",
+            "description": "Registry LRU cap on `VisualGraph` projections.",
+            "minimum": 0
+          },
+          "hydrated_cache_max_bytes": {
+            "type": "integer",
+            "description": "Per-dataset byte-weighted `S3-FIFO` hydrated device cache budget in bytes.",
+            "minimum": 0
+          },
+          "hydrated_devices_per_dataset": {
+            "type": "integer",
+            "description": "Legacy per-dataset count cap constant retained for `OpenAPI` wire compatibility.",
+            "minimum": 0
+          },
+          "lens_core_cache": {
+            "type": "integer",
+            "description": "Registry LRU cap on Stage-1 `LensGraphCore` projections.",
+            "minimum": 0
+          },
+          "relationships_cache": {
+            "type": "integer",
+            "description": "Registry LRU cap on `RelationshipsResponse` entries.",
+            "minimum": 0
+          },
+          "scoped_topology_cache": {
+            "type": "integer",
+            "description": "Registry LRU cap on scoped topology snapshots.",
+            "minimum": 0
+          },
+          "secondary_network_cache_max_bytes": {
+            "type": "integer",
+            "description": "Per-dataset byte budget cap on secondary `Network` cache when `LazySnapshot` is active.",
+            "minimum": 0
+          }
+        }
+      },
+      "ClearDiagnosticsResponse": {
+        "type": "object",
+        "description": "Response payload for `POST /api/v1/diagnostics/clear`.",
+        "required": [
+          "cleared"
+        ],
+        "properties": {
+          "cleared": {
+            "type": "integer",
+            "description": "Number of buffered events cleared from the ring buffer.",
+            "minimum": 0
+          },
+          "log_path": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Configured JSONL log file path, if any."
+          }
+        }
+      },
+      "ClientDiagnosticRequest": {
+        "type": "object",
+        "description": "Request payload for `POST /api/v1/diagnostics/client` (browser error beacon).",
+        "required": [
+          "message"
+        ],
+        "properties": {
+          "column": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Optional 1-based column number.",
+            "minimum": 0
+          },
+          "context": {
+            "description": "Optional additional structured context."
+          },
+          "kind": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Client event subtype (`window_error`, `unhandledrejection`, `fetch_error`)."
+          },
+          "level": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/DiagnosticLevel",
+                "description": "Severity level (`warn` or `error`; defaults to `error`)."
+              }
+            ]
+          },
+          "line": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Optional 1-based line number.",
+            "minimum": 0
+          },
+          "message": {
+            "type": "string",
+            "description": "Error message or failure summary."
+          },
+          "route": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Current browser path or API route."
+          },
+          "snapshot_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Active snapshot ID in the Studio UI, if any."
+          },
+          "source": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Optional script source URL or filename."
+          },
+          "stack": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Optional stack trace snippet."
+          },
+          "status": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Optional HTTP status code (for `fetch_error`).",
+            "minimum": 0
+          }
+        }
+      },
+      "ClientDiagnosticResponse": {
+        "type": "object",
+        "description": "Response payload for `POST /api/v1/diagnostics/client`.",
+        "required": [
+          "accepted",
+          "rate_limited",
+          "total_events"
+        ],
+        "properties": {
+          "accepted": {
+            "type": "boolean",
+            "description": "`true` when the event was recorded in the diagnostics sink."
+          },
+          "fingerprint": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Deduplication fingerprint assigned to the accepted event."
+          },
+          "rate_limited": {
+            "type": "boolean",
+            "description": "`true` when dropped due to per-minute client rate limiting."
+          },
+          "total_events": {
+            "type": "integer",
+            "description": "Total events currently retained in the ring buffer.",
+            "minimum": 0
+          }
+        }
+      },
+      "CohortMatrixCellDto": {
+        "type": "object",
+        "description": "Cell in the `Source Group × Destination Group` symbolic Cohort Reachability Matrix.",
+        "required": [
+          "src_group",
+          "dst_group",
+          "verdict"
+        ],
+        "properties": {
+          "dst_group": {
+            "type": "string",
+            "description": "Destination device / subnet / cohort label."
+          },
+          "ipv4_verdict": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "IPv4 sub-verdict, if applicable."
+          },
+          "ipv6_verdict": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "IPv6 sub-verdict, if applicable."
+          },
+          "src_group": {
+            "type": "string",
+            "description": "Source device / subnet / cohort label."
+          },
+          "summary": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Concise cell summary."
+          },
+          "verdict": {
+            "type": "string",
+            "description": "Overall verdict (`\"permitted\"`, `\"partial\"`, `\"blocked\"`, `\"no_route\"`, `\"conditional\"`)."
+          },
+          "witness": {
+            "description": "Representative concrete witness flow + trace for `▶ Trace Witness`."
+          }
+        }
+      },
+      "ComplianceAnalyzeRequest": {
+        "type": "object",
+        "description": "Request body for `POST /api/v1/compliance/analyze`.",
+        "required": [
+          "platform",
+          "running_text",
+          "intended_text"
+        ],
+        "properties": {
+          "confinement": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/TagConfinementContractDto",
+                "description": "Optional domain confinement contract to verify against `change_delta`."
+              }
+            ]
+          },
+          "exclude_tags": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Optional exclude tags for tag-filtered remediation."
+          },
+          "include_tags": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Optional include tags for tag-filtered remediation."
+          },
+          "intended_text": {
+            "type": "string",
+            "description": "Intended target configuration text."
+          },
+          "platform": {
+            "type": "string",
+            "description": "Vendor platform slug or alias (e.g. `\"cisco_ios\"`, `\"arista_eos\"`, `\"juniper_junos\"`)."
+          },
+          "reorder": {
+            "type": "boolean",
+            "description": "Enable Phase 5 topological safe reordering when hazards are detected."
+          },
+          "running_text": {
+            "type": "string",
+            "description": "Running configuration text (`S_0`)."
+          },
+          "stepwise": {
+            "type": "boolean",
+            "description": "Enable stepwise intermediate trajectory evaluation (`S_0 -> S_1 -> ... -> S_k`)."
+          }
+        }
+      },
+      "ComplianceAnalyzeResponse": {
+        "type": "object",
+        "description": "Structured JSON response for `POST /api/v1/compliance/analyze`.",
+        "required": [
+          "platform",
+          "remediation_lines",
+          "rollback_lines",
+          "change_delta",
+          "rollback_drift",
+          "residual_delta",
+          "epistemic_verdict",
+          "risk_tier",
+          "mutated_domains"
+        ],
+        "properties": {
+          "change_delta": {
+            "type": "object",
+            "description": "Semantic diff between `running` and `future` (`running -> future`)."
+          },
+          "confinement_report": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "description": "Optional tag-confinement verification report."
+          },
+          "convergence_gap": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "description": "Semantic diff between `future` and `intended` (`future -> intended`)."
+          },
+          "epistemic_verdict": {
+            "type": "string",
+            "description": "Epistemic confidence verdict (`proven`, `conditional`, `unverifiable`)."
+          },
+          "intermediate_steps": {
+            "type": "array",
+            "items": {
+              "type": "object"
+            },
+            "description": "Optional stepwise intermediate trajectory reports (`S_0..S_k`)."
+          },
+          "mutated_domains": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Distinct mutated `NeutralConfig` domains."
+          },
+          "platform": {
+            "type": "string",
+            "description": "Canonical vendor platform slug."
+          },
+          "remediation_lines": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Minimal CLI remediation lines."
+          },
+          "residual_delta": {
+            "type": "object",
+            "description": "Unmodeled residual delta between `running.residual` and `future.residual`."
+          },
+          "risk_tier": {
+            "type": "string",
+            "description": "Structured risk tier (`tier0..tier4`)."
+          },
+          "rollback_drift": {
+            "type": "object",
+            "description": "Semantic diff between `running` and `post_rollback` (`running -> post_rollback`)."
+          },
+          "rollback_lines": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Minimal CLI rollback lines."
+          },
+          "safe_reordering": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "description": "Optional Phase 5 safe reordering plan."
+          }
+        }
+      },
+      "ConfigCitationDto": {
+        "type": "object",
+        "description": "Structured source-configuration provenance citation attached to hop cards\nand assertion failure diagnoses (`file:L12-L15` + verbatim vendor stanza).",
+        "required": [
+          "device",
+          "line_start",
+          "line_end",
+          "stanza"
+        ],
+        "properties": {
+          "device": {
+            "type": "string",
+            "description": "Canonical device hostname owning the cited stanza."
+          },
+          "line_end": {
+            "type": "integer",
+            "description": "1-based inclusive ending line number in the raw configuration text.",
+            "minimum": 0
+          },
+          "line_start": {
+            "type": "integer",
+            "description": "1-based inclusive starting line number in the raw configuration text.",
+            "minimum": 0
+          },
+          "source_file": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Optional source file path or logical filename for the device configuration."
+          },
+          "stanza": {
+            "type": "string",
+            "description": "Verbatim vendor configuration stanza extracted from `line_start..=line_end`."
+          }
+        }
+      },
+      "CreateStageRequest": {
+        "type": "object",
+        "description": "Request to create an ephemeral in-memory `StagedNetwork` what-if session.",
+        "properties": {
+          "cli_patches": {
+            "type": "object",
+            "description": "Incremental vendor CLI patch snippets keyed by device name (`device -> cli_patch`).",
+            "additionalProperties": {
+              "type": "string"
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          },
+          "full_configs": {
+            "type": "object",
+            "description": "Full candidate CLI overrides keyed by device name (`device -> full_config`).",
+            "additionalProperties": {
+              "type": "string"
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          },
+          "neutral_overrides": {
+            "type": "object",
+            "description": "Pre-lowered `NeutralConfig` JSON overrides keyed by device name.",
+            "additionalProperties": {},
+            "propertyNames": {
+              "type": "string"
+            }
+          }
+        }
+      },
+      "DatasetCatalogEntry": {
+        "type": "object",
+        "description": "Catalog entry describing a discoverable dataset on disk.",
+        "required": [
+          "id",
+          "kind",
+          "name",
+          "device_count",
+          "preset_count",
+          "loaded"
+        ],
+        "properties": {
+          "description": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Optional description."
+          },
+          "device_count": {
+            "type": "integer",
+            "description": "Number of devices discovered in this dataset.",
+            "minimum": 0
+          },
+          "id": {
+            "type": "string",
+            "description": "Canonical dataset/snapshot ID (`example:<dir>` or `scenario:<stem>`)."
+          },
+          "kind": {
+            "$ref": "#/components/schemas/DatasetKind",
+            "description": "Dataset kind."
+          },
+          "loaded": {
+            "type": "boolean",
+            "description": "`true` when already loaded into the active `SnapshotRegistry`."
+          },
+          "name": {
+            "type": "string",
+            "description": "Human-readable name."
+          },
+          "preset_count": {
+            "type": "integer",
+            "description": "Number of preset workbench queries (from JSON scenario `checks`).",
+            "minimum": 0
+          }
+        }
+      },
+      "DatasetKind": {
+        "type": "string",
+        "description": "Source category of a loaded or discoverable dataset.",
+        "enum": [
+          "snapshot_dir",
+          "example_dir",
+          "declarative_scenario"
+        ]
+      },
+      "DecryptCredentialsRequest": {
+        "type": "object",
+        "description": "Request body for `POST /api/v1/credentials/decrypt`.",
+        "required": [
+          "config_text"
+        ],
+        "properties": {
+          "config_text": {
+            "type": "string",
+            "description": "Configuration text containing `$HC_ENC$v<N>:...` tokens to hydrate."
+          }
+        }
+      },
+      "DecryptCredentialsResponse": {
+        "type": "object",
+        "description": "Response body for `POST /api/v1/credentials/decrypt`.",
+        "required": [
+          "decrypted_text",
+          "secrets_decrypted"
+        ],
+        "properties": {
+          "decrypted_text": {
+            "type": "string",
+            "description": "Hydrated configuration text with `$HC_ENC$` tokens decrypted."
+          },
+          "secrets_decrypted": {
+            "type": "integer",
+            "description": "Number of `$HC_ENC$` tokens decrypted.",
+            "minimum": 0
+          }
+        }
+      },
+      "DeviceInventory": {
+        "type": "object",
+        "description": "Optional user-supplied or auto-constructed device inventory (`inventory.json`).",
+        "properties": {
+          "default_platform": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Optional fallback platform when no explicit device entry or rule matches."
+          },
+          "devices": {
+            "type": "object",
+            "description": "Explicit per-device metadata keyed by device name.",
+            "additionalProperties": {
+              "$ref": "#/components/schemas/InventoryDeviceEntry"
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          },
+          "rules": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/InventoryRule"
+            },
+            "description": "Ordered glob pattern rules (`*`, `?`, case-insensitive) applied when no\nexplicit `devices` entry matches."
+          },
+          "schema_version": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Schema version (currently `1`).",
+            "minimum": 0
+          }
+        }
+      },
+      "DeviceModelResponse": {
+        "type": "object",
+        "description": "Redacted 3-Ring device model + source CLI + Unknowns Ledger response.",
+        "required": [
+          "snapshot_id",
+          "device",
+          "neutral",
+          "residual_lines",
+          "source_cli_lines",
+          "epistemic_verdict",
+          "unknowns",
+          "revision"
+        ],
+        "properties": {
+          "device": {
+            "type": "string",
+            "description": "Device hostname."
+          },
+          "epistemic_verdict": {
+            "type": "string",
+            "description": "Epistemic verdict (`\"proven\"`, `\"conditional\"`, `\"unverifiable\"`)."
+          },
+          "neutral": {
+            "description": "Redacted Ring 1 `NeutralConfig` JSON (`SecretValue` fields always `\"<REDACTED>\"`)."
+          },
+          "residual_lines": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Redacted Ring 3 `ResidualConfig` CLI lines."
+          },
+          "revision": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Monotonic revision.",
+            "minimum": 0
+          },
+          "section_citations": {
+            "type": "object",
+            "description": "Source-configuration line citations keyed by `NeutralConfig` domain or named object\n(e.g. `\"interfaces\"`, `\"interfaces:GigabitEthernet0/1\"`, `\"management:ntp\"`).",
+            "additionalProperties": {
+              "type": "array",
+              "items": {
+                "$ref": "#/components/schemas/ConfigCitationDto"
+              }
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          },
+          "snapshot_id": {
+            "type": "string",
+            "description": "Snapshot ID."
+          },
+          "source_cli_lines": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Redacted source CLI lines (credentials scrubbed via `redact_secret_line`)."
+          },
+          "structure_usage": {
+            "$ref": "#/components/schemas/DeviceStructureUsage",
+            "description": "Authoritative intra-device structure usage (`unused` objects + `referenced_by` callers)."
+          },
+          "unknowns": {
+            "description": "Unknowns Ledger tabular rows."
+          },
+          "vendor_ext": {
+            "description": "Redacted Ring 2 `VendorExtension` JSON, if present."
+          }
+        }
+      },
+      "DeviceRemediationDto": {
+        "type": "object",
+        "description": "Closed-loop vendor CLI remediation + rollback plan for one staged device.",
+        "required": [
+          "device",
+          "remediation_lines",
+          "rollback_lines"
+        ],
+        "properties": {
+          "device": {
+            "type": "string",
+            "description": "Device hostname."
+          },
+          "remediation_lines": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Minimal redacted remediation CLI commands."
+          },
+          "rollback_lines": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Minimal redacted rollback CLI commands."
+          }
+        }
+      },
+      "DeviceStructureUsage": {
+        "type": "object",
+        "description": "Authoritative intra-device structure usage computed from `StructureGraph::from_neutral`.",
+        "required": [
+          "unused_count"
+        ],
+        "properties": {
+          "referenced_by": {
+            "type": "object",
+            "description": "Reverse-reference index keyed by `\"<kind>:<name>\"` -> sorted usage contexts.",
+            "additionalProperties": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          },
+          "unused": {
+            "type": "object",
+            "description": "Unused structure names grouped by canonical `snake_case` `StructureKind`\n(e.g., `\"community_list\": [\"butt\", \"comp\", ...]`).",
+            "additionalProperties": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          },
+          "unused_count": {
+            "type": "integer",
+            "description": "Total count of unused referenceable structures on this device.",
+            "minimum": 0
+          }
+        }
+      },
+      "DiagnosticCategory": {
+        "type": "string",
+        "description": "Structured category for a captured [`DiagnosticEvent`].",
+        "enum": [
+          "http_error",
+          "slow_request",
+          "parse_warning",
+          "residual_hotspot",
+          "question_error",
+          "client_js_error",
+          "server_warning"
+        ]
+      },
+      "DiagnosticGroup": {
+        "type": "object",
+        "description": "Single Pareto-ranked group of deduplicated diagnostic events.",
+        "required": [
+          "rank",
+          "fingerprint",
+          "count",
+          "level",
+          "category",
+          "sample_message",
+          "sample_context",
+          "first_seen_ms",
+          "last_seen_ms",
+          "suggested_entrypoints"
+        ],
+        "properties": {
+          "category": {
+            "$ref": "#/components/schemas/DiagnosticCategory",
+            "description": "Diagnostic category."
+          },
+          "count": {
+            "type": "integer",
+            "description": "Total occurrences in the active capture window.",
+            "minimum": 0
+          },
+          "fingerprint": {
+            "type": "string",
+            "description": "Stable deduplication fingerprint."
+          },
+          "first_seen_ms": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Earliest timestamp (epoch ms) observed in this group.",
+            "minimum": 0
+          },
+          "last_seen_ms": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Most recent timestamp (epoch ms) observed in this group.",
+            "minimum": 0
+          },
+          "level": {
+            "$ref": "#/components/schemas/DiagnosticLevel",
+            "description": "Highest severity observed in this group."
+          },
+          "rank": {
+            "type": "integer",
+            "description": "1-based Pareto rank (1 = highest occurrence count).",
+            "minimum": 0
+          },
+          "sample_context": {
+            "description": "Representative redacted context JSON."
+          },
+          "sample_message": {
+            "type": "string",
+            "description": "Representative redacted message."
+          },
+          "sample_route": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Sample route where this diagnostic occurred."
+          },
+          "sample_snapshot_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Sample snapshot ID associated with this group."
+          },
+          "suggested_entrypoints": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Suggested repository file entrypoints for fixing this issue."
+          }
+        }
+      },
+      "DiagnosticLevel": {
+        "type": "string",
+        "description": "Severity level for a captured [`DiagnosticEvent`].",
+        "enum": [
+          "warn",
+          "error"
+        ]
+      },
+      "DualStackSummaryDto": {
+        "type": "object",
+        "description": "Dual-stack IPv4 vs. IPv6 comparison summary surfacing policy drift.",
+        "required": [
+          "policy_drift"
+        ],
+        "properties": {
+          "ipv4_verdict": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "IPv4 reachability verdict (`\"accepted\"`, `\"denied\"`, `\"no_route\"`, etc.)."
+          },
+          "ipv6_verdict": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "IPv6 reachability verdict (`\"accepted\"`, `\"denied\"`, `\"no_route\"`, etc.)."
+          },
+          "policy_drift": {
+            "type": "boolean",
+            "description": "`true` when IPv4 and IPv6 have conflicting reachability dispositions (e.g. v4 blocked, v6 open)."
+          },
+          "summary": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Concise human-readable explanation."
+          }
+        }
+      },
+      "EncryptCredentialsRequest": {
+        "type": "object",
+        "description": "Request body for `POST /api/v1/credentials/encrypt`.",
+        "required": [
+          "config_text"
+        ],
+        "properties": {
+          "config_text": {
+            "type": "string",
+            "description": "Raw configuration text whose secrets will be encrypted into `$HC_ENC$` tokens."
+          },
+          "platform": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Optional platform identifier (auto-detected when omitted)."
+          }
+        }
+      },
+      "EncryptCredentialsResponse": {
+        "type": "object",
+        "description": "Response body for `POST /api/v1/credentials/encrypt`.",
+        "required": [
+          "encrypted_text",
+          "secrets_encrypted",
+          "category_counts",
+          "redaction_policy_version",
+          "key_version",
+          "platform"
+        ],
+        "properties": {
+          "category_counts": {
+            "type": "object",
+            "description": "Breakdown of encrypted secrets by category.",
+            "additionalProperties": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          },
+          "encrypted_text": {
+            "type": "string",
+            "description": "Configuration text with secrets replaced by `$HC_ENC$v<N>:...` tokens."
+          },
+          "key_version": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Keyring version used to seal ciphertexts.",
+            "minimum": 0
+          },
+          "platform": {
+            "type": "string",
+            "description": "Effective platform name used during extraction."
+          },
+          "redaction_policy_version": {
+            "type": "string",
+            "description": "Canonical redaction policy version."
+          },
+          "secrets_encrypted": {
+            "type": "integer",
+            "description": "Total number of secret spans encrypted.",
+            "minimum": 0
+          }
+        }
+      },
+      "ErrorBody": {
+        "type": "object",
+        "description": "JSON error payload returned by REST endpoints.",
+        "required": [
+          "code",
+          "error"
+        ],
+        "properties": {
+          "code": {
+            "type": "string",
+            "description": "Machine-readable error code."
+          },
+          "error": {
+            "type": "string",
+            "description": "Human-readable error message."
+          }
+        }
+      },
+      "FleetHealthResponse": {
+        "type": "object",
+        "description": "Fleet Health Dashboard aggregate response.",
+        "required": [
+          "snapshot_id",
+          "symmetry",
+          "resiliency_issues",
+          "control_plane_findings",
+          "unknowns_summary",
+          "revision"
+        ],
+        "properties": {
+          "control_plane_findings": {
+            "description": "Control-plane security posture findings."
+          },
+          "resiliency_issues": {
+            "description": "Zero-config resiliency issues."
+          },
+          "revision": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Monotonic revision.",
+            "minimum": 0
+          },
+          "snapshot_id": {
+            "type": "string",
+            "description": "Snapshot ID."
+          },
+          "symmetry": {
+            "description": "Bonsai-style site symmetry cohorts & snowflakes."
+          },
+          "unknowns_summary": {
+            "description": "Fleet-wide unknowns summary table."
+          }
+        }
+      },
+      "FlowChangeDto": {
+        "type": "object",
+        "description": "Serializable DTO for a changed flow equivalence class.",
+        "required": [
+          "start_location",
+          "flow",
+          "reference_disposition",
+          "candidate_disposition"
+        ],
+        "properties": {
+          "candidate_disposition": {
+            "type": "string",
+            "description": "Staged candidate disposition."
+          },
+          "flow": {
+            "type": "string",
+            "description": "Concrete witness flow description."
+          },
+          "reference_disposition": {
+            "type": "string",
+            "description": "Baseline disposition."
+          },
+          "start_location": {
+            "type": "string",
+            "description": "Originating location."
+          }
+        }
+      },
+      "HeaderCubeSummaryDto": {
+        "type": "object",
+        "description": "Human-readable BDD equivalence-class header cube (`TCP 443 -> accepted`, etc.).",
+        "required": [
+          "action",
+          "protocol",
+          "disposition"
+        ],
+        "properties": {
+          "action": {
+            "type": "string",
+            "description": "`\"permit\"` or `\"deny\"`."
+          },
+          "blocked_by": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Blame ACL / zone policy / router when `action == \"deny\"`."
+          },
+          "disposition": {
+            "type": "string",
+            "description": "Exact dataplane disposition (`\"accepted\"`, `\"denied_in\"`, `\"no_route\"`, etc.)."
+          },
+          "dst_ips": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Destination IP prefix / range summary."
+          },
+          "ip_version": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`\"ipv4\"` or `\"ipv6\"`."
+          },
+          "ports": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Destination L4 port / ICMP type summary (`\"443\"`, `\"80, 443\"`, `\"any\"`, `\"echo-request\"`)."
+          },
+          "protocol": {
+            "type": "string",
+            "description": "Protocol summary (`\"TCP\"`, `\"UDP\"`, `\"ICMP\"`, `\"ICMPv6\"`, `\"ANY\"`, etc.)."
+          },
+          "src_ips": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Source IP prefix / range summary."
+          },
+          "witness": {
+            "description": "Concrete packet witness + hop trace for `▶ Trace Witness`."
+          }
+        }
+      },
+      "InventoryBuildResponse": {
+        "type": "object",
+        "description": "Summary statistics returned alongside a built [`DeviceInventory`].",
+        "required": [
+          "total_devices",
+          "trial_load_count",
+          "platform_counts",
+          "inventory"
+        ],
+        "properties": {
+          "inventory": {
+            "$ref": "#/components/schemas/DeviceInventory",
+            "description": "The resulting [`DeviceInventory`]."
+          },
+          "platform_counts": {
+            "type": "object",
+            "description": "Platform distribution (`platform_name -> device_count`).",
+            "additionalProperties": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          },
+          "total_devices": {
+            "type": "integer",
+            "description": "Number of devices classified.",
+            "minimum": 0
+          },
+          "trial_load_count": {
+            "type": "integer",
+            "description": "Number of devices where multi-platform trial-load was executed.",
+            "minimum": 0
+          },
+          "written_path": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Path written if persisted to disk (`write_sidecar: true` or `--build-inventory`)."
+          }
+        }
+      },
+      "InventoryDeviceEntry": {
+        "type": "object",
+        "description": "Per-device entry inside [`DeviceInventory::devices`].",
+        "required": [
+          "platform"
+        ],
+        "properties": {
+          "confidence": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Detection confidence (`\"high\"`, `\"medium\"`, `\"low\"`, `\"user\"`)."
+          },
+          "platform": {
+            "type": "string",
+            "description": "Canonical platform name (e.g. `\"HP_PROCURVE\"`, `\"ARISTA_EOS\"`, `\"CISCO_IOS\"`)."
+          },
+          "reason": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Short machine-readable detection reason."
+          },
+          "residual_ratio": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double",
+            "description": "Strict residual ratio (`0.0..=1.0`) measured during best-fit inventory build."
+          },
+          "role": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Optional device role override."
+          },
+          "site": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Optional site override."
+          }
+        }
+      },
+      "InventoryRule": {
+        "type": "object",
+        "description": "Glob-based override rule inside [`DeviceInventory::rules`].",
+        "required": [
+          "pattern",
+          "platform"
+        ],
+        "properties": {
+          "pattern": {
+            "type": "string",
+            "description": "Case-insensitive glob pattern supporting `*` (any sequence) and `?` (any char)."
+          },
+          "platform": {
+            "type": "string",
+            "description": "Platform name assigned when `pattern` matches the device name."
+          },
+          "role": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Optional role override."
+          },
+          "site": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Optional site override."
+          }
+        }
+      },
+      "LazySnapshotStatsDto": {
+        "type": "object",
+        "description": "Serializable DTO for [`LazySnapshotStats`].",
+        "required": [
+          "total_devices",
+          "hydrated_devices",
+          "tier0_queries",
+          "tier1_queries",
+          "tier2_queries",
+          "tier3_queries"
+        ],
+        "properties": {
+          "hydrated_devices": {
+            "type": "integer",
+            "description": "Devices hydrated into memory so far.",
+            "minimum": 0
+          },
+          "tier0_queries": {
+            "type": "integer",
+            "description": "Tier 0 node-local queries served.",
+            "minimum": 0
+          },
+          "tier1_queries": {
+            "type": "integer",
+            "description": "Tier 1 neighborhood queries served.",
+            "minimum": 0
+          },
+          "tier2_queries": {
+            "type": "integer",
+            "description": "Tier 2 path-scoped queries served.",
+            "minimum": 0
+          },
+          "tier3_queries": {
+            "type": "integer",
+            "description": "Tier 3 fleet-wide queries served.",
+            "minimum": 0
+          },
+          "total_devices": {
+            "type": "integer",
+            "description": "Total registered devices in the snapshot.",
+            "minimum": 0
+          }
+        }
+      },
+      "LoadDatasetRequest": {
+        "type": "object",
+        "description": "Request body for `POST /api/v1/datasets/load`.",
+        "required": [
+          "id"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "description": "Canonical catalog ID (`example:<dir>`, `scenario:<stem>`, or `repo:<subpath>`)."
+          }
+        }
+      },
+      "LoadDirectoryRequest": {
+        "type": "object",
+        "description": "Request body for `POST /api/v1/datasets/load-directory`.",
+        "required": [
+          "path"
+        ],
+        "properties": {
+          "id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Optional snapshot ID override."
+          },
+          "name": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Optional human-readable display name override."
+          },
+          "path": {
+            "type": "string",
+            "description": "Local directory path (relative to an allowed root, or absolute within an allowed root)."
+          }
+        }
+      },
+      "MemoryDiagnosticsResponse": {
+        "type": "object",
+        "description": "Live process RSS and cache telemetry returned by `GET /api/v1/diagnostics/memory`.",
+        "required": [
+          "pid",
+          "caches",
+          "limits"
+        ],
+        "properties": {
+          "caches": {
+            "$ref": "#/components/schemas/CacheCounts",
+            "description": "Exact entry counts across every server and per-dataset cache."
+          },
+          "limits": {
+            "$ref": "#/components/schemas/CacheLimits",
+            "description": "Configured hard upper bounds for bounded LRU caches."
+          },
+          "pid": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Current server process ID.",
+            "minimum": 0
+          },
+          "rss_bytes": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Current process Resident Set Size (RSS) in bytes, if readable from the OS.",
+            "minimum": 0
+          },
+          "rss_mib": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double",
+            "description": "Current process RSS in MiB (rounded to 2 decimal places), if readable."
+          }
+        }
+      },
+      "ModelEvent": {
+        "oneOf": [
+          {
+            "type": "object",
+            "description": "A snapshot or dataset was loaded or reloaded.",
+            "required": [
+              "snapshot_id",
+              "revision",
+              "event"
+            ],
+            "properties": {
+              "event": {
+                "type": "string",
+                "enum": [
+                  "snapshot_reloaded"
+                ]
+              },
+              "revision": {
+                "type": "integer",
+                "format": "int64",
+                "description": "Monotonic server revision.",
+                "minimum": 0
+              },
+              "snapshot_id": {
+                "type": "string",
+                "description": "Snapshot identifier."
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "Operational facts were updated for one or more devices.",
+            "required": [
+              "snapshot_id",
+              "devices",
+              "revision",
+              "event"
+            ],
+            "properties": {
+              "devices": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                },
+                "description": "Affected device hostnames."
+              },
+              "event": {
+                "type": "string",
+                "enum": [
+                  "facts_updated"
+                ]
+              },
+              "revision": {
+                "type": "integer",
+                "format": "int64",
+                "description": "Monotonic server revision.",
+                "minimum": 0
+              },
+              "snapshot_id": {
+                "type": "string",
+                "description": "Snapshot identifier."
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "An ephemeral what-if stage session was created or removed.",
+            "required": [
+              "snapshot_id",
+              "stage_id",
+              "revision",
+              "event"
+            ],
+            "properties": {
+              "event": {
+                "type": "string",
+                "enum": [
+                  "stage_updated"
+                ]
+              },
+              "revision": {
+                "type": "integer",
+                "format": "int64",
+                "description": "Monotonic server revision.",
+                "minimum": 0
+              },
+              "snapshot_id": {
+                "type": "string",
+                "description": "Snapshot identifier."
+              },
+              "stage_id": {
+                "type": "string",
+                "description": "Stage session identifier."
+              }
+            }
+          }
+        ],
+        "description": "Lightweight model-change notification broadcast over SSE (`GET /api/v1/snapshots/{id}/events`)."
+      },
+      "PlaceholderMatchDto": {
+        "type": "object",
+        "description": "Single placeholder match DTO for deployability gating.",
+        "required": [
+          "line_number",
+          "start",
+          "end",
+          "kind"
+        ],
+        "properties": {
+          "end": {
+            "type": "integer",
+            "description": "Exclusive UTF-8 byte offset.",
+            "minimum": 0
+          },
+          "kind": {
+            "type": "string",
+            "description": "Placeholder kind (`hmac`, `encrypted`, `redacted`, `vault_ref`)."
+          },
+          "line_number": {
+            "type": "integer",
+            "description": "1-based line number.",
+            "minimum": 0
+          },
+          "start": {
+            "type": "integer",
+            "description": "Inclusive UTF-8 byte offset.",
+            "minimum": 0
+          }
+        }
+      },
+      "PresetQuery": {
+        "type": "object",
+        "description": "A preset question extracted from a declarative JSON scenario's `checks` array.",
+        "required": [
+          "name",
+          "question",
+          "params"
+        ],
+        "properties": {
+          "description": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Optional description of the expected check."
+          },
+          "name": {
+            "type": "string",
+            "description": "Human-readable label for the preset query."
+          },
+          "params": {
+            "description": "JSON parameters object from the scenario check."
+          },
+          "question": {
+            "type": "string",
+            "description": "Canonical question identifier (e.g., `\"bgp_session_compatibility\"`, `\"routes\"`)."
+          }
+        }
+      },
+      "QuestionRequest": {
+        "type": "object",
+        "description": "Request payload for `run_question`.",
+        "required": [
+          "question"
+        ],
+        "properties": {
+          "nodes": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Optional node filter patterns."
+          },
+          "params": {
+            "description": "Optional extra parameters (e.g. `{\"vrf\": \"default\", \"prefix\": \"10.0.0.0/8\"}`)."
+          },
+          "question": {
+            "type": "string",
+            "description": "Question slug (e.g. `\"routes\"`, `\"bgp_session_compatibility\"`, `\"interfaces\"`)."
+          }
+        }
+      },
+      "QuestionResponse": {
+        "type": "object",
+        "description": "Response payload for `run_question`.",
+        "required": [
+          "question",
+          "table",
+          "row_count",
+          "epistemic_verdict",
+          "stats",
+          "revision"
+        ],
+        "properties": {
+          "epistemic_verdict": {
+            "type": "string",
+            "description": "Epistemic verdict for the queried nodes."
+          },
+          "question": {
+            "type": "string",
+            "description": "Question slug executed."
+          },
+          "revision": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Monotonic server revision.",
+            "minimum": 0
+          },
+          "row_count": {
+            "type": "integer",
+            "description": "Row count convenience field.",
+            "minimum": 0
+          },
+          "stats": {
+            "$ref": "#/components/schemas/LazySnapshotStatsDto",
+            "description": "Updated lazy hydration statistics."
+          },
+          "table": {
+            "description": "Tabular [`AnswerTable`] serialized to JSON."
+          }
+        }
+      },
+      "ReachabilityAnalyzeRequest": {
+        "type": "object",
+        "description": "Unified request payload for `POST /api/v1/snapshots/{id}/reachability/analyze`.",
+        "properties": {
+          "bidirectional": {
+            "type": "boolean",
+            "description": "Also evaluate reverse return path (`dst -> src`)."
+          },
+          "check_ipv6_pmtud": {
+            "type": "boolean",
+            "description": "Verify `ICMPv6 Type 2 (Packet Too Big)` return reachability for IPv6 PMTUD."
+          },
+          "df_bit": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "Optional IPv4 Don't-Fragment (`DF`) bit (`true` = drop when `wire_bytes > effective_mtu`)."
+          },
+          "dscp": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Optional 6-bit IP DSCP value (`0..=63`).",
+            "minimum": 0
+          },
+          "dst": {
+            "type": "string",
+            "description": "Destination endpoint specifier (`IP`, `CIDR`, `node[iface]`, `@vrf(...)`, glob)."
+          },
+          "dst_ip": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Optional single destination IP alias."
+          },
+          "dst_ips": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Optional explicit destination IP / CIDR filter(s)."
+          },
+          "dst_port": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Optional single destination L4 port alias.",
+            "minimum": 0
+          },
+          "dst_ports": {
+            "type": "array",
+            "items": {},
+            "description": "Allowed destination L4 ports or `\"start-end\"` ranges."
+          },
+          "icmp_code": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Optional ICMP / `ICMPv6` message code.",
+            "minimum": 0
+          },
+          "icmp_type": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Optional ICMP / `ICMPv6` message type.",
+            "minimum": 0
+          },
+          "ignore_filters": {
+            "type": "boolean",
+            "description": "Bypass configured ACLs and firewall zone policies (`FilterSkipped` attribution)."
+          },
+          "intent": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "User verification intent: `\"must_reach\"` | `\"must_isolate\"` | `\"session_must_establish\"` | `\"explore\"`."
+          },
+          "ip_version": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Address family selector: `\"v4\"` | `\"v6\"` | `\"dual\"` (defaults to auto/dual when omitted)."
+          },
+          "mode": {
+            "type": "string",
+            "description": "Execution mode: `\"trace\"` | `\"symbolic\"` | `\"matrix\"` | `\"control_plane_session\"`."
+          },
+          "mpls_label_stack": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "Optional ingress MPLS label stack (outermost first) for direct LFIB/L3VPN label tests."
+          },
+          "packet_size_bytes": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Optional Layer 3 IP payload packet size in bytes (e.g. `1500`, `9000`) for encap-aware MTU audit.",
+            "minimum": 0
+          },
+          "path_constraints": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/ReachabilityPathConstraintsDto",
+                "description": "Optional waypoint (`required_transit`) and avoidance (`forbidden_transit`) constraints."
+              }
+            ]
+          },
+          "protocol": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Optional single protocol alias."
+          },
+          "protocols": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Allowed IP protocols (`\"tcp\"`, `\"udp\"`, `\"icmp\"`, `\"icmpv6\"`, `\"gre\"`, `\"esp\"`, or number)."
+          },
+          "src": {
+            "type": "string",
+            "description": "Source endpoint specifier (`IP`, `CIDR`, `fe80::%iface@node`, `node[iface]`, `@vrf(...)`, glob)."
+          },
+          "src_ip": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Optional single source IP alias."
+          },
+          "src_ips": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Optional explicit source IP / CIDR filter(s)."
+          },
+          "src_port": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Optional single source L4 port alias.",
+            "minimum": 0
+          },
+          "src_ports": {
+            "type": "array",
+            "items": {},
+            "description": "Allowed source L4 ports or `\"start-end\"` ranges."
+          },
+          "stateful_firewall": {
+            "type": "boolean",
+            "description": "Track stateful firewall/NAT sessions on forward pass when evaluating `bidirectional` return."
+          },
+          "tcp_flags": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Optional TCP flags (`[\"SYN\"]`, `[\"SYN\", \"ACK\"]`, etc.)."
+          },
+          "ttl": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Optional initial IPv4 TTL / IPv6 Hop-Limit (`1..=255`, default `64`).",
+            "minimum": 0
+          },
+          "what_if": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/ReachabilityWhatIfDto",
+                "description": "Optional what-if failure / stage / WAN-default / SLA overlay."
+              }
+            ]
+          }
+        }
+      },
+      "ReachabilityAnalyzeResponse": {
+        "type": "object",
+        "description": "Unified response payload for `POST /api/v1/snapshots/{id}/reachability/analyze`.",
+        "required": [
+          "mode",
+          "accepted",
+          "epistemic_verdict",
+          "resolved_src",
+          "resolved_dst",
+          "hydrated_cone_devices",
+          "unknowns"
+        ],
+        "properties": {
+          "accepted": {
+            "type": "boolean",
+            "description": "`true` when forward (and return, when `bidirectional == true`) reachability or session check succeeded."
+          },
+          "assertion_json": {
+            "description": "Ready-to-save declarative `NetworkAssertion` JSON snippet for 1-click `Save as Assertion`."
+          },
+          "asymmetric_return": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "`true` when reverse traffic takes an asymmetric device path or hits an unsynced stateful firewall."
+          },
+          "dual_stack": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/DualStackSummaryDto",
+                "description": "Dual-stack IPv4 vs. IPv6 comparison summary, when applicable."
+              }
+            ]
+          },
+          "epistemic_verdict": {
+            "type": "string",
+            "description": "Path-scoped epistemic confidence verdict (`\"proven\"`, `\"conditional\"`, `\"unverifiable\"`)."
+          },
+          "forward_traces": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/RichTraceBranchDto"
+            },
+            "description": "Enriched forward ECMP trace branches."
+          },
+          "header_cubes": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/HeaderCubeSummaryDto"
+            },
+            "description": "Summarized BDD header cubes (populated in `\"symbolic\"` and `\"matrix\"` modes)."
+          },
+          "hydrated_cone_devices": {
+            "type": "integer",
+            "description": "Number of devices hydrated in the active transit cone / snapshot.",
+            "minimum": 0
+          },
+          "intent_satisfied": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "Whether user `intent` (`\"must_reach\"`, `\"must_isolate\"`, `\"session_must_establish\"`) was satisfied."
+          },
+          "ipv6_pmtud_detail": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Explanation of `ipv6_pmtud_ok`."
+          },
+          "ipv6_pmtud_ok": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "`ICMPv6 Type 2 (Packet Too Big)` return reachability outcome when `check_ipv6_pmtud == true`."
+          },
+          "matrix": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/CohortMatrixCellDto"
+            },
+            "description": "Cohort × Cohort matrix cells (populated in `\"matrix\"` mode or multi-endpoint symbolic queries)."
+          },
+          "mode": {
+            "type": "string",
+            "description": "Executed mode (`\"trace\"`, `\"symbolic\"`, `\"matrix\"`, `\"control_plane_session\"`)."
+          },
+          "resolved_dst": {
+            "$ref": "#/components/schemas/ResolveEndpointResponse",
+            "description": "Resolved destination endpoint details & ambiguities."
+          },
+          "resolved_src": {
+            "$ref": "#/components/schemas/ResolveEndpointResponse",
+            "description": "Resolved source endpoint details & ambiguities."
+          },
+          "return_traces": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/RichTraceBranchDto"
+            },
+            "description": "Enriched reverse return trace branches (when `bidirectional == true` or `control_plane_session`)."
+          },
+          "session_check": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/SessionCheckReportDto",
+                "description": "Control-plane BGP session checklist (populated in `\"control_plane_session\"` mode)."
+              }
+            ]
+          },
+          "traversed_nodes": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Sorted unique device hostnames traversed across forward and return traces (for 1-click `Isolate Path`)."
+          },
+          "unknowns": {
+            "description": "Path-scoped Unknowns Ledger JSON table."
+          },
+          "what_if_diff": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/WhatIfDiffDto",
+                "description": "Differential blast-radius report when `what_if` perturbations or `stage_id` are supplied."
+              }
+            ]
+          }
+        }
+      },
+      "ReachabilityPathConstraintsDto": {
+        "type": "object",
+        "description": "Waypoint and transit-avoidance constraints for reachability queries.",
+        "properties": {
+          "forbidden_transit": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Nodes (or globs) that valid paths MUST NOT traverse."
+          },
+          "required_transit": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Nodes (or globs) that every valid path MUST traverse."
+          }
+        }
+      },
+      "ReachabilityWhatIfDto": {
+        "type": "object",
+        "description": "Ephemeral failure, staging, WAN-default, and SLA overrides for what-if reachability analysis.",
+        "properties": {
+          "assume_wan_default": {
+            "type": "boolean",
+            "description": "Synthesize `0.0.0.0/0` & `::/0` external exit routes on WAN/border edges lacking defaults."
+          },
+          "fail_edges": {
+            "type": "array",
+            "items": {},
+            "description": "Simulated failed links (`\"node:iface\"`, `\"node[iface]\"`, `\"n1[i1]-n2[i2]\"`, or `{\"node\":..,\"interface\":..}`)."
+          },
+          "fail_nodes": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Simulated failed device hostnames."
+          },
+          "sla_overrides": {
+            "type": "object",
+            "description": "Optional link/track SLA overrides (`track:<node>:<id> -> bool` or interface SLA metrics).",
+            "additionalProperties": {},
+            "propertyNames": {
+              "type": "string"
+            }
+          },
+          "stage_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Optional stage session ID from `POST /api/v1/snapshots/{id}/stages`."
+          }
+        }
+      },
+      "RedactMode": {
+        "type": "string",
+        "description": "Redaction mode for `POST /api/v1/credentials/redact`.",
+        "enum": [
+          "plain",
+          "hmac"
+        ]
+      },
+      "RedactRequest": {
+        "type": "object",
+        "description": "Request body for `POST /api/v1/credentials/redact`.",
+        "required": [
+          "config_text"
+        ],
+        "properties": {
+          "config_text": {
+            "type": "string",
+            "description": "Raw device configuration text to redact."
+          },
+          "mode": {
+            "$ref": "#/components/schemas/RedactMode",
+            "description": "Redaction mode (`\"plain\"` default, or `\"hmac\"` when a keyring is configured)."
+          },
+          "platform": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Optional platform identifier (e.g. `\"cisco_ios\"`, `\"juniper_junos\"`).\nAuto-detected from `config_text` when omitted."
+          }
+        }
+      },
+      "RedactResponse": {
+        "type": "object",
+        "description": "Response body for `POST /api/v1/credentials/redact`.",
+        "required": [
+          "redacted_text",
+          "secrets_redacted",
+          "category_counts",
+          "redaction_policy_version",
+          "mode",
+          "platform"
+        ],
+        "properties": {
+          "category_counts": {
+            "type": "object",
+            "description": "Breakdown of redacted secrets by category name.",
+            "additionalProperties": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          },
+          "key_version": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Key version used for `$HC_HMAC$v<N>:...` tokens (`None` in plain mode).",
+            "minimum": 0
+          },
+          "mode": {
+            "$ref": "#/components/schemas/RedactMode",
+            "description": "Mode applied (`plain` or `hmac`)."
+          },
+          "platform": {
+            "type": "string",
+            "description": "Effective platform name used during extraction."
+          },
+          "redacted_text": {
+            "type": "string",
+            "description": "Redacted configuration text."
+          },
+          "redaction_policy_version": {
+            "type": "string",
+            "description": "Canonical redaction policy version."
+          },
+          "secrets_redacted": {
+            "type": "integer",
+            "description": "Total number of secret spans replaced.",
+            "minimum": 0
+          }
+        }
+      },
+      "RelationshipDetail": {
+        "type": "object",
+        "description": "Full structured metadata for a single network relationship / edge.",
+        "required": [
+          "id",
+          "kind",
+          "source",
+          "target",
+          "source_ips",
+          "target_ips",
+          "status",
+          "is_problem",
+          "vlans"
+        ],
+        "properties": {
+          "bgp": {
+            "description": "BGP session details (ASNs, VRF, local/remote IPs, compatibility status)."
+          },
+          "id": {
+            "type": "string",
+            "description": "Stable deterministic edge identifier."
+          },
+          "is_problem": {
+            "type": "boolean",
+            "description": "`true` when this relationship is down, degraded, or has a protocol/MTU/admin mismatch."
+          },
+          "isis": {
+            "description": "IS-IS adjacency details (level, metric, compatibility status)."
+          },
+          "kind": {
+            "type": "string",
+            "description": "Relationship category (`\"bgp\"`, `\"ospf\"`, `\"isis\"`, `\"l3\"`, `\"l2\"`, `\"stp\"`, `\"vxlan\"`)."
+          },
+          "lag": {
+            "description": "LAG / Port-Channel / MLAG membership details."
+          },
+          "mtu": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Effective link MTU (minimum of both endpoints if configured).",
+            "minimum": 0
+          },
+          "ospf": {
+            "description": "OSPF adjacency details (area, cost, auth, compatibility status)."
+          },
+          "problem_reason": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Human-readable reason explaining why `is_problem` is `true`."
+          },
+          "security": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/RelationshipSecurityDto",
+                "description": "Endpoint ingress/egress ACLs, NAT rules, and zone policies."
+              }
+            ]
+          },
+          "source": {
+            "type": "string",
+            "description": "Source device hostname."
+          },
+          "source_admin_up": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "Source interface administrative status (`true` = up, `false` = shutdown)."
+          },
+          "source_interface": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Optional source interface name."
+          },
+          "source_ips": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Source endpoint IPv4/IPv6 addresses (CIDR)."
+          },
+          "status": {
+            "type": "string",
+            "description": "Normalized relationship status (`\"up\"`, `\"compatible\"`, `\"down\"`, `\"incompatible\"`, `\"degraded\"`, `\"blocked\"`)."
+          },
+          "stp": {
+            "description": "Spanning-Tree port role / state details."
+          },
+          "subnet": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Shared subnet CIDR, if applicable."
+          },
+          "target": {
+            "type": "string",
+            "description": "Target device hostname (or remote peer IP if external/unmatched)."
+          },
+          "target_admin_up": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "Target interface administrative status (`true` = up, `false` = shutdown)."
+          },
+          "target_interface": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Optional target interface name."
+          },
+          "target_ips": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Target endpoint IPv4/IPv6 addresses (CIDR)."
+          },
+          "vlans": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Associated VLANs / trunk VLAN ranges on the endpoints."
+          },
+          "vxlan": {
+            "description": "VXLAN VNI / VTEP tunnel details."
+          }
+        }
+      },
+      "RelationshipSecurityDto": {
+        "type": "object",
+        "description": "Ingress/egress ACL, NAT, and zone security context attached to a relationship's endpoints.",
+        "required": [
+          "ingress_acls",
+          "egress_acls",
+          "nat_rules",
+          "zone_policies"
+        ],
+        "properties": {
+          "egress_acls": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Egress IPv4/IPv6 ACL names applied on either endpoint."
+          },
+          "ingress_acls": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Ingress IPv4/IPv6 ACL names applied on either endpoint."
+          },
+          "nat_rules": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "NAT rule summaries referencing either endpoint interface or zone."
+          },
+          "zone_policies": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Security zone policies referencing either endpoint's security zone."
+          }
+        }
+      },
+      "RelationshipsResponse": {
+        "type": "object",
+        "description": "Response payload for `GET /api/v1/snapshots/{id}/relationships`.",
+        "required": [
+          "snapshot_id",
+          "total",
+          "problem_count",
+          "relationships",
+          "revision"
+        ],
+        "properties": {
+          "problem_count": {
+            "type": "integer",
+            "description": "Number of relationships flagged with `is_problem == true`.",
+            "minimum": 0
+          },
+          "relationships": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/RelationshipDetail"
+            },
+            "description": "Rich relationship list sorted with problem/down/mismatched relationships FIRST."
+          },
+          "revision": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Monotonic server revision.",
+            "minimum": 0
+          },
+          "snapshot_id": {
+            "type": "string",
+            "description": "Snapshot ID."
+          },
+          "total": {
+            "type": "integer",
+            "description": "Total relationships discovered.",
+            "minimum": 0
+          }
+        }
+      },
+      "ReloadSnapshotResponse": {
+        "type": "object",
+        "description": "Summary returned by `POST /api/v1/snapshots/{id}/reload`.",
+        "required": [
+          "snapshot_id",
+          "revision",
+          "added",
+          "removed",
+          "modified",
+          "unchanged"
+        ],
+        "properties": {
+          "added": {
+            "type": "integer",
+            "description": "Newly discovered devices added to the catalog.",
+            "minimum": 0
+          },
+          "modified": {
+            "type": "integer",
+            "description": "Devices whose content changed and were invalidated from cache.",
+            "minimum": 0
+          },
+          "removed": {
+            "type": "integer",
+            "description": "Devices removed from disk and evicted from cache.",
+            "minimum": 0
+          },
+          "revision": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Monotonic server revision after reload.",
+            "minimum": 0
+          },
+          "snapshot_id": {
+            "type": "string",
+            "description": "Snapshot identifier."
+          },
+          "unchanged": {
+            "type": "integer",
+            "description": "Devices unchanged and preserved in cache.",
+            "minimum": 0
+          }
+        }
+      },
+      "ResolveEndpointRequest": {
+        "type": "object",
+        "description": "Request payload for `POST /api/v1/snapshots/{id}/reachability/resolve-endpoint`.",
+        "required": [
+          "spec"
+        ],
+        "properties": {
+          "role": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Endpoint role (`\"src\"` or `\"dst\"`, defaults to `\"src\"`)."
+          },
+          "spec": {
+            "type": "string",
+            "description": "Endpoint specifier: IPv4/IPv6 address, CIDR, `fe80::1%Ethernet1@rtr1`, `node[iface]`,\n`@vrf(PCI)`, `role:firewall`, hostname, glob (`leaf-*`), or regex (`^dc-pci-.*`)."
+          },
+          "vrf": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Optional explicit VRF disambiguator override."
+          }
+        }
+      },
+      "ResolveEndpointResponse": {
+        "type": "object",
+        "description": "Response payload for `POST /api/v1/snapshots/{id}/reachability/resolve-endpoint`.",
+        "required": [
+          "spec",
+          "resolved",
+          "ip_families",
+          "ambiguities"
+        ],
+        "properties": {
+          "ambiguities": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Ambiguity or disambiguation warnings (e.g. multi-VRF overlap, unscoped `fe80::` link-local)."
+          },
+          "bgp_peers": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ResolvedBgpPeerDto"
+            },
+            "description": "Configured BGP peers on the resolved device(s) for Session Check mode."
+          },
+          "dst_headers": {
+            "type": "object",
+            "description": "Concrete symbolic [`HeaderConstraint`] destination prefixes when used as a destination."
+          },
+          "ip_families": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Detected IP address families (`\"ipv4\"`, `\"ipv6\"`)."
+          },
+          "resolved": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ResolvedEndpointAnchor"
+            },
+            "description": "Resolved concrete network anchors."
+          },
+          "spec": {
+            "type": "string",
+            "description": "Original specifier echoed back."
+          },
+          "start_locations": {
+            "type": "array",
+            "items": {
+              "type": "object"
+            },
+            "description": "Concrete dataplane [`StartLocation`]s when used as a source."
+          }
+        }
+      },
+      "ResolvedBgpPeerDto": {
+        "type": "object",
+        "description": "Configured BGP peer summary returned by endpoint resolution to auto-populate Session Check UI.",
+        "required": [
+          "peer_ip"
+        ],
+        "properties": {
+          "address_families": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Active BGP address families (e.g. `[\"ipv4_unicast\", \"evpn\"]`)."
+          },
+          "ebgp_multihop": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Configured `ebgp-multihop` TTL limit, if set.",
+            "minimum": 0
+          },
+          "local_as": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Local autonomous system number.",
+            "minimum": 0
+          },
+          "peer_ip": {
+            "type": "string",
+            "description": "Configured neighbor IPv4 or IPv6 address."
+          },
+          "remote_as": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Remote autonomous system number.",
+            "minimum": 0
+          },
+          "remote_node": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Owning device hostname in the snapshot, if resolved."
+          },
+          "update_source": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Configured `update-source` interface or IP, if set."
+          },
+          "vrf": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "BGP VRF instance name (`\"default\"` for global)."
+          }
+        }
+      },
+      "ResolvedEndpointAnchor": {
+        "type": "object",
+        "description": "Concrete resolved `(node, vrf, interface, family)` anchor for an endpoint specifier.",
+        "required": [
+          "node"
+        ],
+        "properties": {
+          "gateway_role": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Resolution role (`\"ip_owner\"`, `\"connected_subnet_lpm\"`, `\"vrrp_active\"`, `\"hsrp_active\"`,\n`\"anycast_vip\"`, `\"host\"`, `\"device\"`, `\"interface\"`, `\"link_local\"`, `\"external_ip\"`)."
+          },
+          "interface": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Resolved interface name, if scoped to or entering via an interface."
+          },
+          "ipv4": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Resolved IPv4 addresses (`A.B.C.D` or `A.B.C.D/L`)."
+          },
+          "ipv6": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Resolved IPv6 addresses."
+          },
+          "node": {
+            "type": "string",
+            "description": "Device or end-host name."
+          },
+          "vrf": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Effective VRF name, if applicable."
+          },
+          "zone": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Security zone bound to the resolved interface, if any."
+          }
+        }
+      },
+      "RichTraceBranchDto": {
+        "type": "object",
+        "description": "Single ECMP trace branch with enriched hop cards.",
+        "required": [
+          "disposition",
+          "hops"
+        ],
+        "properties": {
+          "disposition": {
+            "type": "string",
+            "description": "Final disposition (`\"accepted\"`, `\"delivered_to_subnet\"`, `\"denied_in\"`, `\"mtu_exceeded\"`, etc.)."
+          },
+          "flow": {
+            "description": "Concrete 5-tuple packet traced on this branch."
+          },
+          "hops": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/RichTraceHopDto"
+            },
+            "description": "Enriched hop timeline."
+          },
+          "ip_family": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Address family (`\"ipv4\"` or `\"ipv6\"`)."
+          },
+          "start_location": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Originating location label."
+          }
+        }
+      },
+      "RichTraceHopDto": {
+        "type": "object",
+        "description": "Enriched hop-by-hop packet, forwarding, MPLS/SRv6/NAT, security, and MTU card DTO\n(backward-compatible superset of `TraceHopWire` in `path_viz.ts`).",
+        "required": [
+          "node",
+          "vrf",
+          "epistemic_verdict"
+        ],
+        "properties": {
+          "acl_line": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Matched ACL line index / rule name."
+          },
+          "acl_name": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Matched ACL or security-zone policy name."
+          },
+          "action": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Concise primary action taken at this hop (`\"forwarded\"`, `\"accepted\"`, `\"denied_in\"`, etc.)."
+          },
+          "citations": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ConfigCitationDto"
+            },
+            "description": "Optional resolved source-configuration provenance citations for this hop."
+          },
+          "disposition": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Terminal hop disposition if packet terminated at this hop."
+          },
+          "ecmp_index": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "description": "1-based ECMP branch index.",
+            "minimum": 0
+          },
+          "ecmp_total": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "description": "Total ECMP branches evaluated.",
+            "minimum": 0
+          },
+          "effective_mtu": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Effective egress interface IP/MPLS MTU in bytes.",
+            "minimum": 0
+          },
+          "egress_interface": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Egress interface name, if any."
+          },
+          "encap": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Human-readable encapsulation badge (`\"MPLS [16004]\"`, `\"VXLAN VNI 10100\"`, `\"SRv6 uSID\"`)."
+          },
+          "epistemic_verdict": {
+            "type": "string",
+            "description": "Hop epistemic confidence (`\"proven\"`, `\"conditional\"`, `\"unverifiable\"`)."
+          },
+          "ingress_interface": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Ingress interface name, if any."
+          },
+          "matched_prefix": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Longest-prefix-matched RIB/FIB prefix at this hop, if routed."
+          },
+          "mpls_action": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "MPLS label operation (`\"PUSH [16004]\"`, `\"SWAP 16004->16009\"`, `\"POP php\"`, `\"FRR TI-LFA\"`)."
+          },
+          "mpls_labels": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "Live MPLS label stack (outermost first) at this hop."
+          },
+          "mtu_ok": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "Encapsulation-aware MTU check outcome (`true` = clears MTU, `false` = exceeds MTU)."
+          },
+          "nat_post": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Post-NAT / post-NAT64 address/port summary."
+          },
+          "nat_pre": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Pre-NAT / pre-NAT64 address/port summary."
+          },
+          "node": {
+            "type": "string",
+            "description": "Device or end-host hostname."
+          },
+          "route_protocol": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Winning route protocol (`\"connected\"`, `\"ospf\"`, `\"ebgp\"`, `\"ibgp\"`, `\"isis\"`, `\"mpls_lfib\"`, etc.)."
+          },
+          "security_verdict": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Security / `CoPP` verdict: `\"PERMIT\"`, `\"DENY\"`, `\"MPLS_BYPASSED\"`, `\"COPP_DROP\"`, `\"FILTER_SKIPPED\"`."
+          },
+          "srv6_action": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`SRv6` action summary (`\"H.Encaps.Red\"`, `\"End.DT4\"`, etc.)."
+          },
+          "srv6_sids": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Active `SRv6` SID list at this hop."
+          },
+          "steps": {
+            "type": "array",
+            "items": {},
+            "description": "Raw underlying `TraceHopStep` records serialized as JSON."
+          },
+          "ttl": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Packet TTL / Hop-Limit at this hop.",
+            "minimum": 0
+          },
+          "vni": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "VXLAN VNI if encapsulated over VXLAN.",
+            "minimum": 0
+          },
+          "vrf": {
+            "type": "string",
+            "description": "VRF name."
+          },
+          "wire_packet_bytes": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Total wire packet bytes including MPLS/VXLAN/SRv6/tunnel overhead.",
+            "minimum": 0
+          },
+          "zone_in": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Ingress security zone, if configured."
+          },
+          "zone_out": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Egress security zone, if configured."
+          }
+        }
+      },
+      "RunAssertionsRequest": {
+        "type": "object",
+        "description": "Optional request body for `POST /api/v1/snapshots/{id}/assertions/run`.",
+        "properties": {
+          "nodes": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Optional device names or glob patterns (e.g. `[\"site01-*\"]`) to scope evaluation."
+          },
+          "suite": {
+            "description": "Optional custom `NetworkAuditSuite` JSON policy to evaluate alongside built-in checks."
+          },
+          "suite_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Optional attached suite ID (from `GET /api/v1/snapshots/{id}/assertions/suites`, or `\"all\"`)."
+          }
+        }
+      },
+      "ScanCredentialsRequest": {
+        "type": "object",
+        "description": "Request body for `POST /api/v1/credentials/scan`.",
+        "required": [
+          "config_text"
+        ],
+        "properties": {
+          "config_text": {
+            "type": "string",
+            "description": "Configuration text to scan for raw secrets and placeholder tokens."
+          },
+          "platform": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Optional platform identifier (auto-detected when omitted)."
+          }
+        }
+      },
+      "ScanCredentialsResponse": {
+        "type": "object",
+        "description": "Response body for `POST /api/v1/credentials/scan` and MCP `scan_credentials`.",
+        "required": [
+          "clean",
+          "deployable",
+          "raw_secret_count",
+          "placeholder_count",
+          "findings",
+          "placeholders",
+          "category_counts",
+          "redaction_policy_version",
+          "platform"
+        ],
+        "properties": {
+          "category_counts": {
+            "type": "object",
+            "description": "Breakdown of raw secret findings by category.",
+            "additionalProperties": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          },
+          "clean": {
+            "type": "boolean",
+            "description": "`true` when zero unredacted raw secrets were detected."
+          },
+          "deployable": {
+            "type": "boolean",
+            "description": "`true` when zero credential placeholders remain (safe to push to a device)."
+          },
+          "findings": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SecretFindingDto"
+            },
+            "description": "Exact locations of unredacted raw secrets (values omitted)."
+          },
+          "placeholder_count": {
+            "type": "integer",
+            "description": "Count of credential placeholder tokens.",
+            "minimum": 0
+          },
+          "placeholders": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/PlaceholderMatchDto"
+            },
+            "description": "Exact locations of placeholder tokens blocking deployment."
+          },
+          "platform": {
+            "type": "string",
+            "description": "Effective platform name used during scanning."
+          },
+          "raw_secret_count": {
+            "type": "integer",
+            "description": "Count of unredacted raw secrets.",
+            "minimum": 0
+          },
+          "redaction_policy_version": {
+            "type": "string",
+            "description": "Canonical redaction policy version."
+          }
+        }
+      },
+      "SecretFindingDto": {
+        "type": "object",
+        "description": "Single unredacted secret finding DTO (never includes the secret value).",
+        "required": [
+          "line_number",
+          "start",
+          "end",
+          "category",
+          "encoding"
+        ],
+        "properties": {
+          "category": {
+            "type": "string",
+            "description": "Credential category (`local_and_aaa`, `routing_and_fhrp`, `vpn_and_crypto`, `management_and_telemetry`)."
+          },
+          "encoding": {
+            "type": "string",
+            "description": "Observed syntactic encoding (`cleartext`, `cisco_type7`, `junos_type9`, `vendor_hash`, `base64_or_pem`, `unknown`)."
+          },
+          "end": {
+            "type": "integer",
+            "description": "Exclusive UTF-8 byte offset.",
+            "minimum": 0
+          },
+          "line_number": {
+            "type": "integer",
+            "description": "1-based line number.",
+            "minimum": 0
+          },
+          "start": {
+            "type": "integer",
+            "description": "Inclusive UTF-8 byte offset.",
+            "minimum": 0
+          }
+        }
+      },
+      "SessionCheckReportDto": {
+        "type": "object",
+        "description": "Deep BGP / control-plane session bring-up verification report.",
+        "required": [
+          "established",
+          "checks"
+        ],
+        "properties": {
+          "checks": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SessionChecklistRowDto"
+            },
+            "description": "Structured 7-point checklist (`ASN/AF`, `Auth/Passive`, `No-NAT`, `TTL/GTSM`, `Fwd SYN`, `Ret SYN-ACK`, `CoPP/lo0`)."
+          },
+          "established": {
+            "type": "boolean",
+            "description": "`true` iff the session can reach `ESTABLISHED` (at least one valid initiator direction succeeds)."
+          },
+          "forward_traces": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/RichTraceBranchDto"
+            },
+            "description": "Forward initiator (`src -> dst:179`) traces."
+          },
+          "initiator_direction": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Which TCP/179 initiator directions succeed (`\"both\"`, `\"forward_only\"`, `\"reverse_only\"`, `\"none\"`)."
+          },
+          "return_traces": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/RichTraceBranchDto"
+            },
+            "description": "Return `SYN-ACK` (or reverse initiator) traces."
+          }
+        }
+      },
+      "SessionChecklistRowDto": {
+        "type": "object",
+        "description": "Individual pass/fail row inside the BGP / Control-Plane Session Checklist.",
+        "required": [
+          "name",
+          "passed",
+          "detail"
+        ],
+        "properties": {
+          "detail": {
+            "type": "string",
+            "description": "Detailed explanation."
+          },
+          "name": {
+            "type": "string",
+            "description": "Check identifier / label."
+          },
+          "passed": {
+            "type": "boolean",
+            "description": "`true` if check passed."
+          }
+        }
+      },
+      "SnapshotSummary": {
+        "type": "object",
+        "description": "Summary of a loaded snapshot returned by `list_snapshots` and `snapshot_summary`.",
+        "required": [
+          "id",
+          "kind",
+          "name",
+          "devices",
+          "host_count",
+          "stats",
+          "preset_queries",
+          "revision"
+        ],
+        "properties": {
+          "description": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Optional description."
+          },
+          "devices": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Sorted list of device names in this snapshot."
+          },
+          "host_count": {
+            "type": "integer",
+            "description": "Number of end-host endpoints.",
+            "minimum": 0
+          },
+          "id": {
+            "type": "string",
+            "description": "Canonical snapshot identifier."
+          },
+          "kind": {
+            "$ref": "#/components/schemas/DatasetKind",
+            "description": "Source kind."
+          },
+          "load_duration_ms": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Wall-clock milliseconds spent discovering/loading this snapshot.",
+            "minimum": 0
+          },
+          "name": {
+            "type": "string",
+            "description": "Human-readable name."
+          },
+          "preset_queries": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/PresetQuery"
+            },
+            "description": "Preset workbench queries (from JSON scenario `checks`)."
+          },
+          "revision": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Monotonic server revision.",
+            "minimum": 0
+          },
+          "stats": {
+            "$ref": "#/components/schemas/LazySnapshotStatsDto",
+            "description": "Lazy hydration statistics."
+          }
+        }
+      },
+      "StageCreatedResponse": {
+        "type": "object",
+        "description": "Metadata returned when creating an ephemeral stage session.",
+        "required": [
+          "stage_id",
+          "snapshot_id",
+          "scope_nodes",
+          "revision"
+        ],
+        "properties": {
+          "revision": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Monotonic revision.",
+            "minimum": 0
+          },
+          "scope_nodes": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Devices modified in this stage."
+          },
+          "snapshot_id": {
+            "type": "string",
+            "description": "Parent snapshot ID."
+          },
+          "stage_id": {
+            "type": "string",
+            "description": "Stage session ID."
+          }
+        }
+      },
+      "StageDiffResponse": {
+        "type": "object",
+        "description": "Differential reachability response for a staged what-if session.",
+        "required": [
+          "stage_id",
+          "changed_flow_count",
+          "dropped_count",
+          "added_count",
+          "regressions",
+          "exposures"
+        ],
+        "properties": {
+          "added_count": {
+            "type": "integer",
+            "description": "Number of newly exposed flow classes (dropped -> accepted).",
+            "minimum": 0
+          },
+          "changed_flow_count": {
+            "type": "integer",
+            "description": "Total changed flow equivalence classes.",
+            "minimum": 0
+          },
+          "dropped_count": {
+            "type": "integer",
+            "description": "Number of flow classes that regressed (accepted -> dropped).",
+            "minimum": 0
+          },
+          "exposures": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/FlowChangeDto"
+            },
+            "description": "Concrete newly exposed flows."
+          },
+          "regressions": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/FlowChangeDto"
+            },
+            "description": "Concrete regressed flows."
+          },
+          "stage_id": {
+            "type": "string",
+            "description": "Stage ID."
+          }
+        }
+      },
+      "StageRemediationResponse": {
+        "type": "object",
+        "description": "Aggregated remediation response for a staged what-if session.",
+        "required": [
+          "stage_id",
+          "devices"
+        ],
+        "properties": {
+          "devices": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/DeviceRemediationDto"
+            },
+            "description": "Per-device remediation and rollback plans."
+          },
+          "stage_id": {
+            "type": "string",
+            "description": "Stage ID."
+          }
+        }
+      },
+      "TagConfinementContractDto": {
+        "type": "object",
+        "description": "Optional tag-confinement contract attached to a compliance analysis request.",
+        "required": [
+          "tag"
+        ],
+        "properties": {
+          "allowed_domains": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Allowed `NeutralConfig` domains (when non-empty, mutations outside this set fail)."
+          },
+          "forbidden_domains": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Explicitly forbidden `NeutralConfig` domains."
+          },
+          "tag": {
+            "type": "string",
+            "description": "Logical tag name being audited (e.g. `\"ntp\"`)."
+          }
+        }
+      },
+      "TraceRequest": {
+        "type": "object",
+        "description": "Request payload for concrete packet tracing (`trace_flow` and `policy_path`).",
+        "required": [
+          "start_node",
+          "src_ip",
+          "dst_ip"
+        ],
+        "properties": {
+          "dst_ip": {
+            "type": "string",
+            "description": "Destination IPv4/IPv6 address."
+          },
+          "dst_port": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Destination L4 port (default `443` for TCP/UDP).",
+            "minimum": 0
+          },
+          "protocol": {
+            "type": "string",
+            "description": "Protocol (`\"tcp\"`, `\"udp\"`, `\"icmp\"`, default `\"tcp\"`)."
+          },
+          "src_ip": {
+            "type": "string",
+            "description": "Source IPv4/IPv6 address."
+          },
+          "start_interface": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Optional ingress interface name."
+          },
+          "start_node": {
+            "type": "string",
+            "description": "Starting device hostname."
+          },
+          "start_vrf": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Optional starting VRF (defaults to `\"default\"`)."
+          }
+        }
+      },
+      "TranslateDeviceRequest": {
+        "type": "object",
+        "description": "Request to translate a device's Ring 1 `NeutralConfig` to another vendor platform.",
+        "required": [
+          "target_platform"
+        ],
+        "properties": {
+          "target_platform": {
+            "type": "string",
+            "description": "Target vendor platform name (e.g., `\"ARISTA_EOS\"`, `\"JUNIPER_JUNOS\"`, `\"CISCO_IOS\"`)."
+          }
+        }
+      },
+      "TranslateDeviceResponse": {
+        "type": "object",
+        "description": "Result of cross-vendor `translate_to()` preview.",
+        "required": [
+          "device",
+          "target_platform",
+          "rendered_lines",
+          "warnings"
+        ],
+        "properties": {
+          "device": {
+            "type": "string",
+            "description": "Source device name."
+          },
+          "rendered_lines": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Redacted rendered target CLI lines."
+          },
+          "target_platform": {
+            "type": "string",
+            "description": "Target vendor platform."
+          },
+          "warnings": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Any warnings emitted during rendering."
+          }
+        }
+      },
+      "TrimCachesResponse": {
+        "type": "object",
+        "description": "Result returned by `POST /api/v1/diagnostics/trim-caches`.",
+        "required": [
+          "dropped_entries",
+          "before",
+          "after"
+        ],
+        "properties": {
+          "after": {
+            "$ref": "#/components/schemas/CacheCounts",
+            "description": "Cache entry counts immediately after trimming."
+          },
+          "before": {
+            "$ref": "#/components/schemas/CacheCounts",
+            "description": "Cache entry counts immediately before trimming."
+          },
+          "dropped_entries": {
+            "type": "integer",
+            "description": "Total derived cache entries dropped across the registry and loaded datasets.",
+            "minimum": 0
+          },
+          "rss_bytes_after": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Process RSS in bytes immediately after trimming, if readable from the OS.",
+            "minimum": 0
+          }
+        }
+      },
+      "WhatIfDiffDto": {
+        "type": "object",
+        "description": "Differential blast-radius summary comparing baseline vs. staged/failed network state.",
+        "required": [
+          "changed_flow_count",
+          "lost_flows",
+          "gained_flows"
+        ],
+        "properties": {
+          "added_count": {
+            "type": "integer",
+            "description": "Number of flow equivalence classes that gained reachability (`dropped -> accepted`).",
+            "minimum": 0
+          },
+          "changed_flow_count": {
+            "type": "integer",
+            "description": "Total changed flow equivalence classes.",
+            "minimum": 0
+          },
+          "dropped_count": {
+            "type": "integer",
+            "description": "Number of flow equivalence classes that lost reachability (`accepted -> dropped`).",
+            "minimum": 0
+          },
+          "gained_flows": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/FlowChangeDto"
+            },
+            "description": "Flows that newly gained reachability (`dropped -> accepted`)."
+          },
+          "lost_flows": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/FlowChangeDto"
+            },
+            "description": "Flows that lost reachability (`accepted -> dropped`)."
+          },
+          "session_impacts": {
+            "type": "array",
+            "items": {},
+            "description": "Control-plane BGP/OSPF/IS-IS sessions whose status changed under the perturbation."
+          }
+        }
+      },
+      "ZeroRowStageDiagnosis": {
+        "type": "object",
+        "description": "Disambiguates *why* a table/RIB/session assertion observed zero matching rows:\n1. `\"empty_node_scope\"` — the `nodes` filter matched 0 devices in the snapshot.\n2. `\"adjacency_obstructed\"` — nodes matched, but underlying BGP/OSPF/IS-IS/IPsec/VXLAN\n   adjacencies failed to establish.\n3. `\"row_filter_rejected\"` — rows existed before filtering, but `row_filter` or `expect`\n   predicates rejected all of them.",
+        "required": [
+          "stage",
+          "matched_nodes_count",
+          "total_rows_before_filter",
+          "explanation"
+        ],
+        "properties": {
+          "explanation": {
+            "type": "string",
+            "description": "Actionable explanation of why zero rows matched."
+          },
+          "matched_nodes_count": {
+            "type": "integer",
+            "description": "Number of devices matched by the assertion's node filter.",
+            "minimum": 0
+          },
+          "obstructed_peers": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Sample obstructed peer descriptions when `stage == \"adjacency_obstructed\"`."
+          },
+          "stage": {
+            "type": "string",
+            "description": "Disambiguation stage (`\"empty_node_scope\"` | `\"adjacency_obstructed\"` | `\"row_filter_rejected\"`)."
+          },
+          "total_rows_before_filter": {
+            "type": "integer",
+            "description": "Total rows returned by the underlying question prior to `row_filter` / `expect.rows`.",
+            "minimum": 0
+          }
+        }
+      }
+    }
+  }
+}

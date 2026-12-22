@@ -1,0 +1,24 @@
+[package]
+name = "hier_config_compliance"
+description = "Semantic compliance workflows and safe dead-config pruning for hier_config"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+hier_config_codecs.workspace = true
+hier_config_core.workspace = true
+hier_config_dataplane.workspace = true
+hier_config_ir.workspace = true
+hier_config_questions_core.workspace = true
+hier_config_topology.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[lib]
+doctest = false

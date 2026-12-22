@@ -1,0 +1,42 @@
+[package]
+name = "hier_config_cli"
+description = "Pure-Rust standalone CLI for hier_config remediation, Three-Ring IR, credential hygiene, dataplane verification, and Policy-as-Code auditing"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+hier_config_auditors.workspace = true
+hier_config_compliance.workspace = true
+hier_config_questions_core.workspace = true
+clap = { version = "4", default-features = false, features = ["std", "derive", "env", "help", "usage"] }
+hier_config_cloud.workspace = true
+hier_config_codecs.workspace = true
+hier_config_core.workspace = true
+hier_config_credentials.workspace = true
+hier_config_dataplane.workspace = true
+hier_config_ir.workspace = true
+hier_config_questions.workspace = true
+hier_config_server.workspace = true
+hier_config_topology.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+tempfile = "3"
+
+[lib]
+doctest = false
+
+[[bin]]
+name = "hier-config"
+path = "src/main.rs"
+
+[[bin]]
+name = "hcfg"
+path = "src/bin/hcfg.rs"

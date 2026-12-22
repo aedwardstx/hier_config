@@ -1,0 +1,2537 @@
+//! `OpenConfig` JSON/YANG configuration codec (RFC 7951) for `hier_config`.
+//!
+//! Parses and emits standard `OpenConfig` YANG JSON models into and from the
+//! vendor-neutral [`NeutralConfig`] intermediate representation:
+//!
+//! - `openconfig-system:system` (hostname, DNS servers, NTP servers)
+//! - `openconfig-interfaces:interfaces` (physical, LAG, loopback, SVI, and
+//!   subinterfaces; admin-status/enabled, MTU, description, IPv4/IPv6
+//!   addresses, LAG membership, and L2 access/trunk switchport configuration)
+//! - `openconfig-vlan:vlans` (VLAN IDs, names, and active/suspended status)
+//! - `openconfig-network-instance:network-instances` (`DEFAULT_INSTANCE` and
+//!   `L3VRF` instances, interface bindings, static routes with next-hops and
+//!   metrics, BGP global/peer-groups/neighbors/AFIs, and OSPF areas/interfaces)
+//! - `openconfig-acl:acl` (IPv4 and IPv6 ACL sets, entries, L3/L4 match
+//!   conditions, accept/drop actions, and interface ingress/egress bindings)
+//! - `openconfig-routing-policy:routing-policy` (prefix-sets, BGP defined
+//!   community/AS-path sets, and policy-definitions/statements)
+//!
+//! Both RFC 7951 module-prefixed keys (e.g. `"openconfig-interfaces:interfaces"`)
+//! and unprefixed keys (e.g. `"interfaces"`) are accepted transparently.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::error::Error;
+use std::fmt;
+use std::net::{IpAddr, Ipv4Addr};
+
+use crate::frr_cumulus_codecs::{make_static_route, push_unique};
+use crate::mpls_codecs::ensure_iface;
+use hier_config_ir::{
+    AclAction, AclLine, AsPathAccessList, AsPathAccessListEntry, BgpIpv6UnicastConfig, BgpNeighbor,
+    BgpOrigin, BgpPeerGroup, BgpProcess, CommunityList, CommunityListEntry, DEFAULT_VRF,
+    IpAccessList, IpPrefix, IpProtocol, Ipv4Prefix, Ipv6AccessList, Ipv6AclLine, Ipv6Prefix,
+    NeutralConfig, NeutralInterface, NeutralVlan, NeutralVrf, OspfArea, OspfProcess, PortRange,
+    PrefixList, PrefixListEntry, RoutePolicy, RoutePolicyAction, RoutePolicyStatement, StaticRoute,
+    StaticRouteNextHop, SwitchportMode, TcpFlags, format_ospf_area_dotted, parse_ospf_area,
+};
+use serde_json::{Map, Value, json};
+
+// ---------------------------------------------------------------------------
+// Error type
+// ---------------------------------------------------------------------------
+
+/// Error returned when parsing or emitting `OpenConfig` JSON fails.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpenConfigError {
+    /// Human-readable error message.
+    pub message: String,
+}
+
+type Obj = Map<String, Value>;
+
+fn err(message: impl Into<String>) -> OpenConfigError {
+    OpenConfigError {
+        message: message.into(),
+    }
+}
+
+impl fmt::Display for OpenConfigError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl Error for OpenConfigError {}
+
+impl From<serde_json::Error> for OpenConfigError {
+    fn from(e: serde_json::Error) -> Self {
+        err(format!("invalid OpenConfig JSON: {e}"))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Public entrypoints
+// ---------------------------------------------------------------------------
+
+/// Parses an `OpenConfig` RFC 7951 JSON payload into a vendor-neutral
+/// [`NeutralConfig`].
+///
+/// If `openconfig-system:system` specifies a `hostname`, that value takes
+/// precedence; otherwise `hostname` is used when non-empty. Both
+/// module-prefixed keys (e.g. `"openconfig-interfaces:interfaces"`) and
+/// unprefixed keys (e.g. `"interfaces"`) are supported.
+///
+/// # Errors
+///
+/// Returns [`OpenConfigError`] if `json_str` is not valid JSON, if the root
+/// JSON value is not an object, or if a modeled field contains a malformed IP
+/// address, prefix, port range, or VLAN identifier.
+pub fn parse_openconfig_json(
+    hostname: &str,
+    json_str: &str,
+) -> Result<NeutralConfig, OpenConfigError> {
+    let mut model = NeutralConfig::new();
+    parse_openconfig_json_into(hostname, json_str, &mut model)?;
+    Ok(model)
+}
+
+/// Parses an `OpenConfig` RFC 7951 JSON payload and merges its entities into an
+/// existing [`NeutralConfig`].
+///
+/// # Errors
+///
+/// Returns [`OpenConfigError`] on invalid JSON or malformed field values.
+pub fn parse_openconfig_json_into(
+    hostname: &str,
+    json_str: &str,
+    model: &mut NeutralConfig,
+) -> Result<(), OpenConfigError> {
+    let root_val: Value = serde_json::from_str(json_str)?;
+    let root = root_val
+        .as_object()
+        .ok_or_else(|| err("OpenConfig root JSON value must be an object"))?;
+
+    if !hostname.trim().is_empty() && model.system.hostname.is_none() {
+        model.system.hostname = Some(hostname.trim().to_string());
+    }
+
+    if let Some(sys) = get_obj(root, "system") {
+        parse_system(sys, model);
+    }
+    if let Some(vlans) = get_obj(root, "vlans") {
+        parse_vlans(vlans, model)?;
+    }
+    if let Some(ifaces) = get_obj(root, "interfaces") {
+        for obj in array_objs(ifaces, "interface") {
+            parse_single_interface(obj, model)?;
+        }
+    }
+    if let Some(rp) = get_obj(root, "routing-policy") {
+        parse_routing_policy(rp, model)?;
+    }
+    if let Some(acl) = get_obj(root, "acl") {
+        for obj in nested_objs(acl, "acl-sets", "acl-set") {
+            parse_acl_set(obj, model)?;
+        }
+        for obj in nested_objs(acl, "interfaces", "interface") {
+            parse_acl_interface_binding(obj, model);
+        }
+    }
+    if let Some(nis) = get_obj(root, "network-instances") {
+        for obj in array_objs(nis, "network-instance") {
+            parse_single_network_instance(obj, model)?;
+        }
+    }
+
+    Ok(())
+}
+
+/// Emits a [`NeutralConfig`] as canonical pretty-printed `OpenConfig` RFC 7951
+/// JSON with standard module-prefixed top-level containers.
+///
+/// # Errors
+///
+/// Returns [`OpenConfigError`] if JSON serialization fails.
+pub fn emit_openconfig_json(model: &NeutralConfig) -> Result<String, OpenConfigError> {
+    let mut root = Obj::new();
+    for (k, v) in [
+        ("openconfig-system:system", emit_system(model)),
+        ("openconfig-interfaces:interfaces", emit_interfaces(model)),
+        ("openconfig-vlan:vlans", emit_vlans(model)),
+        (
+            "openconfig-network-instance:network-instances",
+            emit_network_instances(model),
+        ),
+        ("openconfig-acl:acl", emit_acl(model)),
+        (
+            "openconfig-routing-policy:routing-policy",
+            emit_routing_policy(model),
+        ),
+    ] {
+        root.opt(k, v);
+    }
+    serde_json::to_string_pretty(&Value::Object(root)).map_err(OpenConfigError::from)
+}
+
+// ---------------------------------------------------------------------------
+// JSON key & value lookup helpers (module-prefix tolerant)
+// ---------------------------------------------------------------------------
+
+fn strip_module_prefix(key: &str) -> &str {
+    key.rsplit_once(':').map_or(key, |(_, local)| local)
+}
+
+fn get_field<'a>(map: &'a Obj, local_name: &str) -> Option<&'a Value> {
+    map.get(local_name).or_else(|| {
+        map.iter()
+            .find(|(k, _)| strip_module_prefix(k) == local_name)
+            .map(|(_, v)| v)
+    })
+}
+
+fn get_obj<'a>(map: &'a Obj, local_name: &str) -> Option<&'a Obj> {
+    get_field(map, local_name).and_then(Value::as_object)
+}
+
+fn value_as_u64(val: &Value) -> Option<u64> {
+    val.as_u64()
+        .or_else(|| val.as_str().and_then(|s| s.trim().parse::<u64>().ok()))
+}
+
+fn get_cfg_field<'a>(parent: &'a Obj, local_name: &str) -> Option<&'a Value> {
+    get_obj(parent, "config")
+        .and_then(|c| get_field(c, local_name))
+        .or_else(|| get_obj(parent, "state").and_then(|s| get_field(s, local_name)))
+        .or_else(|| get_field(parent, local_name))
+}
+
+fn get_cfg_str<'a>(parent: &'a Obj, local_name: &str) -> Option<&'a str> {
+    get_cfg_field(parent, local_name).and_then(Value::as_str)
+}
+
+fn get_cfg_bool(parent: &Obj, local_name: &str) -> Option<bool> {
+    get_cfg_field(parent, local_name).and_then(Value::as_bool)
+}
+
+fn get_cfg_u64(parent: &Obj, local_name: &str) -> Option<u64> {
+    get_cfg_field(parent, local_name).and_then(value_as_u64)
+}
+
+fn try_int<T: TryFrom<u64>>(v: u64, ctx: &str) -> Result<T, OpenConfigError> {
+    T::try_from(v).map_err(|_| err(format!("invalid {ctx}: {v}")))
+}
+
+fn parse_err<T: std::str::FromStr>(raw: &str, ctx: &str) -> Result<T, OpenConfigError> {
+    raw.parse::<T>()
+        .map_err(|_| err(format!("invalid {ctx}: {raw}")))
+}
+
+fn get_cfg_int<T: TryFrom<u64>>(parent: &Obj, local_name: &str) -> Option<T> {
+    get_cfg_u64(parent, local_name).and_then(|v| T::try_from(v).ok())
+}
+
+fn array_objs<'a>(map: &'a Obj, item_key: &str) -> impl Iterator<Item = &'a Obj> {
+    get_field(map, item_key)
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_object)
+}
+
+fn nested_objs<'a>(
+    parent: &'a Obj,
+    container_key: &str,
+    item_key: &str,
+) -> impl Iterator<Item = &'a Obj> {
+    get_obj(parent, container_key)
+        .and_then(|c| get_field(c, item_key))
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_object)
+}
+
+trait ObjExt {
+    fn set(&mut self, k: &str, v: impl Into<Value>) -> &mut Self;
+    fn opt<T: Into<Value>>(&mut self, k: &str, v: Option<T>) -> &mut Self;
+    fn opt_d<T: fmt::Display>(&mut self, k: &str, v: Option<T>) -> &mut Self;
+    fn flag(&mut self, k: &str, cond: bool, v: impl Into<Value>) -> &mut Self;
+    fn cfg(&mut self, k: &str, cfg: Obj) -> &mut Self;
+    fn non_empty(&mut self, k: &str, obj: Obj) -> &mut Self;
+    fn list(&mut self, container: &str, item: &str, items: Vec<Value>) -> &mut Self;
+}
+
+impl ObjExt for Obj {
+    fn set(&mut self, k: &str, v: impl Into<Value>) -> &mut Self {
+        self.insert(k.to_string(), v.into());
+        self
+    }
+    fn opt<T: Into<Value>>(&mut self, k: &str, v: Option<T>) -> &mut Self {
+        if let Some(val) = v {
+            self.insert(k.to_string(), val.into());
+        }
+        self
+    }
+    fn opt_d<T: fmt::Display>(&mut self, k: &str, v: Option<T>) -> &mut Self {
+        if let Some(val) = v {
+            self.insert(k.to_string(), Value::String(val.to_string()));
+        }
+        self
+    }
+    fn flag(&mut self, k: &str, cond: bool, v: impl Into<Value>) -> &mut Self {
+        if cond {
+            self.insert(k.to_string(), v.into());
+        }
+        self
+    }
+    fn cfg(&mut self, k: &str, cfg: Obj) -> &mut Self {
+        if !cfg.is_empty() {
+            self.insert(k.to_string(), json!({ "config": Value::Object(cfg) }));
+        }
+        self
+    }
+    fn non_empty(&mut self, k: &str, obj: Obj) -> &mut Self {
+        if !obj.is_empty() {
+            self.insert(k.to_string(), Value::Object(obj));
+        }
+        self
+    }
+    fn list(&mut self, container: &str, item: &str, items: Vec<Value>) -> &mut Self {
+        if !items.is_empty() {
+            let mut inner = Self::new();
+            inner.insert(item.to_string(), Value::Array(items));
+            self.insert(container.to_string(), Value::Object(inner));
+        }
+        self
+    }
+}
+
+fn keyed_obj(key_name: &str, key_val: impl Into<Value>, cfg: Obj) -> Obj {
+    let mut obj = Obj::new();
+    obj.set(key_name, key_val).set("config", cfg);
+    obj
+}
+
+fn parse_interface_ref(obj: &Obj) -> Option<String> {
+    let ir = get_obj(obj, "interface-ref")?;
+    Some(resolve_interface_name(
+        get_cfg_str(ir, "interface")?,
+        get_cfg_int(ir, "subinterface"),
+    ))
+}
+
+fn split_interface_ref<'a>(iface_name: &'a str, model: &NeutralConfig) -> (&'a str, u32) {
+    split_subinterface_name(iface_name)
+        .filter(|(p, _)| model.interfaces.contains_key(*p))
+        .unwrap_or((iface_name, 0))
+}
+
+fn get_cfg_string_list(parent: &Obj, local_name: &str) -> Vec<String> {
+    match get_cfg_field(parent, local_name) {
+        Some(Value::Array(arr)) => arr
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::to_string)
+            .collect(),
+        Some(Value::String(s)) => vec![s.clone()],
+        _ => Vec::new(),
+    }
+}
+
+fn resolve_interface_name(base: &str, subif: Option<u32>) -> String {
+    match subif {
+        Some(idx) if idx > 0 && !base.contains('.') => format!("{base}.{idx}"),
+        _ => base.to_string(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 1. openconfig-system:system
+// ---------------------------------------------------------------------------
+
+fn parse_server_addresses(sys: &Obj, section: &str) -> Vec<String> {
+    get_obj(sys, section)
+        .into_iter()
+        .flat_map(|sec| nested_objs(sec, "servers", "server"))
+        .filter_map(|obj| get_cfg_str(obj, "address"))
+        .map(str::trim)
+        .filter(|addr| !addr.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+fn emit_server_section<'a>(addrs: impl Iterator<Item = &'a str>) -> Option<Value> {
+    let servers: Vec<Value> = addrs
+        .map(|a| json!({ "address": a, "config": { "address": a } }))
+        .collect();
+    (!servers.is_empty()).then(|| json!({ "servers": { "server": servers } }))
+}
+
+fn parse_system(sys: &Obj, model: &mut NeutralConfig) {
+    if let Some(host) = get_cfg_str(sys, "hostname")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        model.system.hostname = Some(host.to_string());
+    }
+    let tn = &mut model.management_mut().time_and_naming;
+    for address in parse_server_addresses(sys, "dns") {
+        if !tn.dns_servers.iter().any(|e| e.address == address) {
+            tn.dns_servers.push(hier_config_ir::DnsServerEntry {
+                address,
+                vrf: None,
+                source_iface: None,
+            });
+        }
+    }
+    for address in parse_server_addresses(sys, "ntp") {
+        if !tn.ntp_servers.iter().any(|e| e.address == address) {
+            tn.ntp_servers.push(hier_config_ir::NtpServerEntry {
+                address,
+                vrf: None,
+                source_iface: None,
+                prefer: false,
+                key_id: None,
+            });
+        }
+    }
+}
+
+fn emit_system(model: &NeutralConfig) -> Option<Value> {
+    let (dns, ntp) = model.management.as_deref().map_or((&[][..], &[][..]), |m| {
+        (
+            &m.time_and_naming.dns_servers,
+            &m.time_and_naming.ntp_servers,
+        )
+    });
+    if model.system.hostname.is_none() && dns.is_empty() && ntp.is_empty() {
+        return None;
+    }
+    let mut sys = Obj::new();
+    if let Some(host) = &model.system.hostname {
+        sys.set("config", json!({ "hostname": host }));
+    }
+    sys.opt(
+        "dns",
+        emit_server_section(dns.iter().map(|e| e.address.as_str())),
+    );
+    sys.opt(
+        "ntp",
+        emit_server_section(ntp.iter().map(|e| e.address.as_str())),
+    );
+    Some(Value::Object(sys))
+}
+
+// ---------------------------------------------------------------------------
+// 2. openconfig-vlan:vlans
+// ---------------------------------------------------------------------------
+
+fn parse_vlans(vlans_obj: &Obj, model: &mut NeutralConfig) -> Result<(), OpenConfigError> {
+    for obj in array_objs(vlans_obj, "vlan") {
+        let raw_id =
+            get_cfg_u64(obj, "vlan-id").ok_or_else(|| err("VLAN entry missing vlan-id"))?;
+        let id = try_int::<u16>(raw_id, "VLAN ID")?;
+        let active = get_cfg_str(obj, "status")
+            .is_none_or(|s| !strip_module_prefix(s).eq_ignore_ascii_case("SUSPENDED"));
+        model.switching_mut().vlans.insert(
+            id,
+            NeutralVlan {
+                id,
+                name: get_cfg_str(obj, "name").map(str::to_string),
+                active: Some(active),
+                extensions: None,
+            },
+        );
+    }
+    Ok(())
+}
+
+fn emit_vlans(model: &NeutralConfig) -> Option<Value> {
+    let vlans = model.vlans().filter(|v| !v.is_empty())?;
+    let list: Vec<Value> = vlans
+        .values()
+        .map(|vlan| {
+            let mut cfg = Obj::new();
+            cfg.set("vlan-id", vlan.id);
+            cfg.opt("name", vlan.name.as_deref());
+            cfg.set(
+                "status",
+                if vlan.is_active() {
+                    "ACTIVE"
+                } else {
+                    "SUSPENDED"
+                },
+            );
+            Value::Object(keyed_obj("vlan-id", vlan.id, cfg))
+        })
+        .collect();
+    Some(json!({ "vlan": list }))
+}
+
+// ---------------------------------------------------------------------------
+// 3. openconfig-interfaces:interfaces
+// ---------------------------------------------------------------------------
+
+fn parse_single_interface(obj: &Obj, model: &mut NeutralConfig) -> Result<(), OpenConfigError> {
+    let name = get_cfg_str(obj, "name")
+        .ok_or_else(|| err("interface entry missing name"))?
+        .to_string();
+    let enabled = parse_interface_enabled(obj);
+    let mtu = get_cfg_u64(obj, "mtu")
+        .map(|v| try_int::<u32>(v, &format!("MTU on interface {name}")))
+        .transpose()?;
+
+    let mut iface = model
+        .interfaces
+        .remove(&name)
+        .unwrap_or_else(|| NeutralInterface::new(name.clone()));
+    iface.enabled = Some(enabled);
+    if let Some(desc) = get_cfg_str(obj, "description") {
+        iface.set_description(desc.to_string());
+    }
+    if mtu.is_some() {
+        iface.mtu = mtu;
+    }
+
+    if let Some(eth) = get_obj(obj, "ethernet") {
+        if let Some(agg) = get_cfg_str(eth, "aggregate-id") {
+            iface.set_bundle_id(agg.to_string());
+        }
+        if let Some(sw) = get_obj(eth, "switched-vlan") {
+            parse_switched_vlan(sw, &mut iface)?;
+        }
+    }
+    if let Some(sw) = get_obj(obj, "aggregation").and_then(|a| get_obj(a, "switched-vlan")) {
+        parse_switched_vlan(sw, &mut iface)?;
+    }
+    if let Some(routed) = get_obj(obj, "routed-vlan") {
+        parse_ip_containers(routed, &mut iface)?;
+    }
+
+    let mut subifs = Vec::new();
+    for sub_obj in nested_objs(obj, "subinterfaces", "subinterface") {
+        let raw_idx = get_cfg_u64(sub_obj, "index").unwrap_or(0);
+        let idx = try_int::<u32>(raw_idx, &format!("subinterface index on {name}"))?;
+        if idx == 0 {
+            parse_subinterface_into(sub_obj, &mut iface)?;
+        } else {
+            let sub_name = format!("{name}.{idx}");
+            let mut sub_iface = model
+                .interfaces
+                .remove(&sub_name)
+                .unwrap_or_else(|| NeutralInterface::new(sub_name));
+            sub_iface.enabled = Some(enabled && parse_interface_enabled(sub_obj));
+            parse_subinterface_into(sub_obj, &mut sub_iface)?;
+            subifs.push(sub_iface);
+        }
+    }
+
+    for item in std::iter::once(iface).chain(subifs) {
+        model.interfaces.insert(item.name.clone(), item);
+    }
+    Ok(())
+}
+
+fn parse_interface_enabled(obj: &Obj) -> bool {
+    get_cfg_bool(obj, "enabled").unwrap_or_else(|| {
+        get_cfg_str(obj, "admin-status")
+            .is_none_or(|s| !strip_module_prefix(s).eq_ignore_ascii_case("DOWN"))
+    })
+}
+
+fn parse_subinterface_into(
+    sub_obj: &Obj,
+    iface: &mut NeutralInterface,
+) -> Result<(), OpenConfigError> {
+    if let Some(desc) = get_cfg_str(sub_obj, "description")
+        && iface.description.is_none()
+    {
+        iface.set_description(desc.to_string());
+    }
+    if get_cfg_bool(sub_obj, "enabled") == Some(false) {
+        iface.enabled = Some(false);
+    }
+    if let Some(vlan_obj) = get_obj(sub_obj, "vlan")
+        && let Some(vid) = get_cfg_int::<u16>(vlan_obj, "vlan-id").or_else(|| {
+            get_obj(vlan_obj, "match")
+                .and_then(|m| get_obj(m, "single-tagged"))
+                .and_then(|s| get_cfg_int(s, "vlan-id"))
+        })
+    {
+        iface.l2_mut().access_vlan = Some(vid);
+    }
+    parse_ip_containers(sub_obj, iface)
+}
+
+fn parse_switched_vlan(sw: &Obj, iface: &mut NeutralInterface) -> Result<(), OpenConfigError> {
+    if let Some(mode) = get_cfg_str(sw, "interface-mode") {
+        match strip_module_prefix(mode).to_ascii_uppercase().as_str() {
+            "ACCESS" => iface.l2_mut().mode = Some(SwitchportMode::Access),
+            "TRUNK" => iface.l2_mut().mode = Some(SwitchportMode::Trunk),
+            _ => {}
+        }
+    }
+    if let Some(raw) = get_cfg_u64(sw, "access-vlan") {
+        iface.l2_mut().access_vlan = Some(try_int(raw, "access-vlan")?);
+    }
+    if let Some(raw) = get_cfg_u64(sw, "native-vlan") {
+        iface.l2_mut().native_vlan = Some(try_int(raw, "native-vlan")?);
+    }
+    if let Some(arr) = get_cfg_field(sw, "trunk-vlans").and_then(Value::as_array) {
+        for item in arr {
+            parse_vlan_range_item(item, &mut iface.l2_mut().allowed_vlans)?;
+        }
+    }
+    Ok(())
+}
+
+fn parse_u16_range_pair(trimmed: &str, kind: &str) -> Result<Option<(u16, u16)>, OpenConfigError> {
+    let Some((lo_s, hi_s)) = trimmed.split_once("..").or_else(|| trimmed.split_once('-')) else {
+        return Ok(None);
+    };
+    let lo = lo_s
+        .trim()
+        .parse::<u16>()
+        .map_err(|_| err(format!("invalid {kind} range start: {trimmed}")))?;
+    let hi = hi_s
+        .trim()
+        .parse::<u16>()
+        .map_err(|_| err(format!("invalid {kind} range end: {trimmed}")))?;
+    Ok(Some((lo, hi)))
+}
+
+fn parse_vlan_range_item(
+    item: &Value,
+    out: &mut hier_config_ir::VlanSet,
+) -> Result<(), OpenConfigError> {
+    if let Some(n) = item.as_u64() {
+        out.insert(u16::try_from(n).map_err(|_| err(format!("invalid trunk VLAN ID {n}")))?);
+        return Ok(());
+    }
+    let Some(trimmed) = item.as_str().map(str::trim) else {
+        return Ok(());
+    };
+    if let Some((start, end)) = parse_u16_range_pair(trimmed, "VLAN")? {
+        if start > end {
+            return Err(err(format!("inverted VLAN range: {trimmed}")));
+        }
+        for vid in start..=end {
+            out.insert(vid);
+        }
+        return Ok(());
+    }
+    out.insert(
+        trimmed
+            .parse::<u16>()
+            .map_err(|_| err(format!("invalid trunk VLAN ID: {trimmed}")))?,
+    );
+    Ok(())
+}
+
+fn parse_ip_addr_list<A, P, E1, E2>(
+    obj: &Obj,
+    family: &str,
+    build: fn(A, u8) -> Result<P, E2>,
+    out: &mut Vec<P>,
+) -> Result<(), OpenConfigError>
+where
+    A: std::str::FromStr,
+    P: PartialEq + std::str::FromStr<Err = E1>,
+    E1: fmt::Display,
+    E2: fmt::Display,
+{
+    for entry in nested_objs(obj, "addresses", "address") {
+        push_unique(
+            out,
+            parse_ip_address_entry::<A, P, E1, E2>(entry, family, build)?,
+        );
+    }
+    Ok(())
+}
+
+fn parse_ip_containers(
+    container: &Obj,
+    iface: &mut NeutralInterface,
+) -> Result<(), OpenConfigError> {
+    if let Some(v4) = get_obj(container, "ipv4") {
+        if iface.mtu.is_none() {
+            iface.mtu = get_cfg_int(v4, "mtu");
+        }
+        parse_ip_addr_list(
+            v4,
+            "IPv4",
+            Ipv4Prefix::new,
+            &mut iface.l3_mut().ipv4_addresses,
+        )?;
+    }
+    if let Some(v6) = get_obj(container, "ipv6") {
+        parse_ip_addr_list(
+            v6,
+            "IPv6",
+            Ipv6Prefix::new,
+            &mut iface.l3_mut().ipv6_addresses,
+        )?;
+    }
+    Ok(())
+}
+
+fn parse_ip_address_entry<A, P, E1, E2>(
+    obj: &Obj,
+    family: &str,
+    build: fn(A, u8) -> Result<P, E2>,
+) -> Result<P, OpenConfigError>
+where
+    A: std::str::FromStr,
+    P: std::str::FromStr<Err = E1>,
+    E1: fmt::Display,
+    E2: fmt::Display,
+{
+    let raw_ip =
+        get_cfg_str(obj, "ip").ok_or_else(|| err(format!("{family} address entry missing ip")))?;
+    if raw_ip.contains('/') {
+        return raw_ip
+            .parse::<P>()
+            .map_err(|e| err(format!("invalid {family} prefix {raw_ip}: {e}")));
+    }
+    let addr = raw_ip
+        .parse::<A>()
+        .map_err(|_| err(format!("invalid {family} address: {raw_ip}")))?;
+    let raw_len = get_cfg_u64(obj, "prefix-length")
+        .ok_or_else(|| err(format!("{family} address {raw_ip} missing prefix-length")))?;
+    let len = u8::try_from(raw_len)
+        .map_err(|_| err(format!("invalid {family} prefix-length: {raw_len}")))?;
+    build(addr, len).map_err(|e| err(format!("invalid {family} prefix {raw_ip}/{len}: {e}")))
+}
+
+fn split_subinterface_name(name: &str) -> Option<(&str, u32)> {
+    let (parent, suffix) = name.rsplit_once('.')?;
+    (!parent.is_empty())
+        .then(|| suffix.parse::<u32>().ok().filter(|&i| i > 0))
+        .flatten()
+        .map(|idx| (parent, idx))
+}
+
+fn infer_interface_type(name: &str) -> &'static str {
+    let lower = name.to_ascii_lowercase();
+    if lower.starts_with("loopback") || lower.starts_with("lo") {
+        "iana-if-type:softwareLoopback"
+    } else if lower.starts_with("port-channel")
+        || lower.starts_with("ae")
+        || lower.starts_with("bundle")
+    {
+        "iana-if-type:ieee8023adLag"
+    } else if lower.starts_with("vlan") || lower.starts_with("irb") || lower.starts_with("bvi") {
+        "iana-if-type:l3ipvlan"
+    } else {
+        "iana-if-type:ethernetCsmacd"
+    }
+}
+
+fn emit_interfaces(model: &NeutralConfig) -> Option<Value> {
+    if model.interfaces.is_empty() {
+        return None;
+    }
+    let mut subifs_by_parent: BTreeMap<&str, Vec<(u32, &NeutralInterface)>> = BTreeMap::new();
+    let mut nested_names: BTreeSet<&str> = BTreeSet::new();
+    for (name, iface) in &model.interfaces {
+        if let Some((parent, idx)) = split_subinterface_name(name)
+            && model.interfaces.contains_key(parent)
+        {
+            subifs_by_parent
+                .entry(parent)
+                .or_default()
+                .push((idx, iface));
+            nested_names.insert(name.as_str());
+        }
+    }
+    let list: Vec<Value> = model
+        .interfaces
+        .iter()
+        .filter(|(name, _)| !nested_names.contains(name.as_str()))
+        .map(|(name, iface)| {
+            let children = subifs_by_parent
+                .get(name.as_str())
+                .map_or(&[][..], Vec::as_slice);
+            emit_single_interface(iface, children)
+        })
+        .collect();
+    Some(json!({ "interface": list }))
+}
+
+fn emit_single_interface(iface: &NeutralInterface, children: &[(u32, &NeutralInterface)]) -> Value {
+    let if_type = infer_interface_type(&iface.name);
+    let mut cfg = Obj::new();
+    cfg.set("name", iface.name.as_str());
+    cfg.set("type", if_type);
+    cfg.set("enabled", iface.is_enabled());
+    cfg.opt("description", iface.description.as_deref());
+    cfg.opt("mtu", iface.mtu);
+
+    let mut obj = keyed_obj("name", iface.name.as_str(), cfg);
+    let is_lag = if_type == "iana-if-type:ieee8023adLag";
+    let is_svi = if_type == "iana-if-type:l3ipvlan";
+
+    let sw = emit_switched_vlan(iface);
+    if is_lag {
+        if let Some(sw) = sw {
+            obj.set(
+                "openconfig-if-aggregate:aggregation",
+                json!({ "openconfig-vlan:switched-vlan": sw }),
+            );
+        }
+    } else {
+        let mut eth = Obj::new();
+        if let Some(bundle) = &iface.bundle_id {
+            eth.set(
+                "config",
+                json!({ "openconfig-if-aggregate:aggregate-id": bundle }),
+            );
+        }
+        eth.opt("openconfig-vlan:switched-vlan", sw);
+        obj.non_empty("openconfig-if-ethernet:ethernet", eth);
+    }
+
+    let has_ip = !iface.ipv4_addresses().is_empty() || !iface.ipv6_addresses().is_empty();
+    if is_svi && has_ip {
+        let mut rv = Obj::new();
+        insert_ip_containers(&mut rv, iface);
+        obj.set("openconfig-vlan:routed-vlan", rv);
+    } else {
+        let mut subifs = Vec::new();
+        if has_ip {
+            subifs.push(emit_subinterface(0, iface, false));
+        }
+        for &(idx, child) in children {
+            subifs.push(emit_subinterface(idx, child, true));
+        }
+        obj.list("subinterfaces", "subinterface", subifs);
+    }
+    Value::Object(obj)
+}
+
+fn emit_subinterface(idx: u32, iface: &NeutralInterface, include_meta: bool) -> Value {
+    let mut cfg = Obj::new();
+    cfg.set("index", idx);
+    if include_meta {
+        cfg.set("enabled", iface.is_enabled());
+        cfg.opt("description", iface.description.as_deref());
+    }
+    let mut sub = keyed_obj("index", idx, cfg);
+    if include_meta && let Some(vid) = iface.access_vlan() {
+        sub.set(
+            "openconfig-vlan:vlan",
+            json!({ "match": { "single-tagged": { "config": { "vlan-id": vid } } } }),
+        );
+    }
+    insert_ip_containers(&mut sub, iface);
+    Value::Object(sub)
+}
+
+fn insert_ip_addr_list(target: &mut Obj, key: &str, addrs: impl Iterator<Item = (String, u8)>) {
+    let list: Vec<Value> = addrs
+        .map(|(ip, len)| json!({ "ip": ip, "config": { "ip": ip, "prefix-length": len } }))
+        .collect();
+    if !list.is_empty() {
+        target.set(key, json!({ "addresses": { "address": list } }));
+    }
+}
+
+fn insert_ip_containers(target: &mut Obj, iface: &NeutralInterface) {
+    insert_ip_addr_list(
+        target,
+        "openconfig-if-ip:ipv4",
+        iface
+            .ipv4_addresses()
+            .iter()
+            .map(|p| (p.addr().to_string(), p.prefix_len())),
+    );
+    insert_ip_addr_list(
+        target,
+        "openconfig-if-ip:ipv6",
+        iface
+            .ipv6_addresses()
+            .iter()
+            .map(|p| (p.addr().to_string(), p.prefix_len())),
+    );
+}
+
+fn emit_switched_vlan(iface: &NeutralInterface) -> Option<Value> {
+    let mut cfg = Obj::new();
+    cfg.opt(
+        "interface-mode",
+        match iface.switchport_mode() {
+            Some(SwitchportMode::Access) => Some("ACCESS"),
+            Some(SwitchportMode::Trunk) => Some("TRUNK"),
+            _ => None,
+        },
+    );
+    cfg.opt("access-vlan", iface.access_vlan());
+    cfg.opt("native-vlan", iface.native_vlan());
+    if let Some(allowed) = iface.allowed_vlans() {
+        cfg.set(
+            "trunk-vlans",
+            allowed.iter().map(|v| json!(v)).collect::<Vec<_>>(),
+        );
+    }
+    (!cfg.is_empty()).then(|| json!({ "config": Value::Object(cfg) }))
+}
+
+// ---------------------------------------------------------------------------
+// 4. openconfig-network-instance:network-instances
+// ---------------------------------------------------------------------------
+
+fn parse_single_network_instance(
+    ni: &Obj,
+    model: &mut NeutralConfig,
+) -> Result<(), OpenConfigError> {
+    let raw_name = get_cfg_str(ni, "name").ok_or_else(|| err("network-instance missing name"))?;
+    let ni_type = get_cfg_str(ni, "type").map(strip_module_prefix);
+    let is_default =
+        matches!(ni_type, Some("DEFAULT_INSTANCE")) || raw_name.eq_ignore_ascii_case(DEFAULT_VRF);
+    let vrf_name = if is_default {
+        DEFAULT_VRF.to_string()
+    } else {
+        raw_name.to_string()
+    };
+
+    if !is_default {
+        let vrf = model
+            .vrfs
+            .entry(vrf_name.clone())
+            .or_insert_with(|| NeutralVrf {
+                name: vrf_name.clone(),
+                ..NeutralVrf::default()
+            });
+        if let Some(desc) = get_cfg_str(ni, "description") {
+            vrf.description = Some(desc.to_string());
+        }
+        if let Some(rd) = get_cfg_str(ni, "route-distinguisher") {
+            vrf.route_distinguisher = Some(rd.to_string());
+        }
+        vrf.import_route_targets
+            .extend(get_cfg_string_list(ni, "import-route-target"));
+        vrf.export_route_targets
+            .extend(get_cfg_string_list(ni, "export-route-target"));
+        for obj in nested_objs(ni, "interfaces", "interface") {
+            let Some(base) = get_cfg_str(obj, "interface").or_else(|| get_cfg_str(obj, "id"))
+            else {
+                continue;
+            };
+            let iface_name = resolve_interface_name(base, get_cfg_int(obj, "subinterface"));
+            ensure_iface(model, &iface_name).l3_mut().vrf = Some(vrf_name.clone());
+        }
+    }
+
+    if let Some(vlans) = get_obj(ni, "vlans") {
+        parse_vlans(vlans, model)?;
+    }
+    for proto in nested_objs(ni, "protocols", "protocol") {
+        let ident = get_cfg_str(proto, "identifier")
+            .map_or_default(strip_module_prefix)
+            .to_ascii_uppercase();
+        let proto_name = get_cfg_str(proto, "name").unwrap_or("default");
+        let all = !matches!(ident.as_str(), "STATIC" | "BGP" | "OSPF");
+        if (all || ident == "STATIC")
+            && let Some(sr) = get_obj(proto, "static-routes")
+        {
+            parse_static_routes(sr, &vrf_name, model)?;
+        }
+        if (all || ident == "BGP")
+            && let Some(bgp_obj) = get_obj(proto, "bgp")
+        {
+            parse_bgp(bgp_obj, &vrf_name, model)?;
+        }
+        if (all || ident == "OSPF")
+            && let Some(ospf_obj) = get_obj(proto, "ospfv2")
+        {
+            parse_ospfv2(ospf_obj, &vrf_name, proto_name, model)?;
+        }
+    }
+    Ok(())
+}
+
+fn parse_static_routes(
+    sr_obj: &Obj,
+    vrf_name: &str,
+    model: &mut NeutralConfig,
+) -> Result<(), OpenConfigError> {
+    for obj in array_objs(sr_obj, "static") {
+        let raw_prefix =
+            get_cfg_str(obj, "prefix").ok_or_else(|| err("static route missing prefix"))?;
+        let prefix = raw_prefix
+            .parse::<IpPrefix>()
+            .map_err(|e| err(format!("invalid static route prefix {raw_prefix}: {e}")))?;
+        for nh_obj in nested_objs(obj, "next-hops", "next-hop") {
+            let mut route = make_static_route(
+                vrf_name.to_string(),
+                prefix,
+                parse_static_next_hop(nh_obj, raw_prefix)?,
+                get_cfg_int(nh_obj, "metric").or_else(|| get_cfg_int(nh_obj, "preference")),
+            );
+            route.tag = get_cfg_int(nh_obj, "tag");
+            model.routing_mut().static_routes.push(route);
+        }
+    }
+    Ok(())
+}
+
+fn parse_static_next_hop(
+    nh_obj: &Obj,
+    raw_prefix: &str,
+) -> Result<StaticRouteNextHop, OpenConfigError> {
+    let iface_ref = parse_interface_ref(nh_obj);
+    if let Some(raw) = get_cfg_str(nh_obj, "next-hop") {
+        if let Ok(address) = raw.parse::<IpAddr>() {
+            return Ok(match iface_ref {
+                Some(interface) => StaticRouteNextHop::InterfaceAndIp { interface, address },
+                None => StaticRouteNextHop::Ip { address },
+            });
+        }
+        let ident = strip_module_prefix(raw);
+        if ident.eq_ignore_ascii_case("DROP") {
+            return Ok(StaticRouteNextHop::Discard);
+        }
+        if ident.eq_ignore_ascii_case("LOCAL_LINK") {
+            return iface_ref
+                .map(|interface| StaticRouteNextHop::Interface { interface })
+                .ok_or_else(|| {
+                    err(format!(
+                        "static route {raw_prefix} LOCAL_LINK next-hop missing interface-ref"
+                    ))
+                });
+        }
+        return Err(err(format!(
+            "invalid static route next-hop {raw} for {raw_prefix}"
+        )));
+    }
+    iface_ref
+        .map(|interface| StaticRouteNextHop::Interface { interface })
+        .ok_or_else(|| {
+            err(format!(
+                "static route {raw_prefix} next-hop missing both next-hop and interface-ref"
+            ))
+        })
+}
+
+fn parse_bgp(
+    bgp_obj: &Obj,
+    vrf_name: &str,
+    model: &mut NeutralConfig,
+) -> Result<(), OpenConfigError> {
+    let global =
+        get_obj(bgp_obj, "global").ok_or_else(|| err("BGP container missing global section"))?;
+    let raw_as = get_cfg_u64(global, "as").ok_or_else(|| err("BGP global missing local AS"))?;
+    let local_as = try_int::<u32>(raw_as, "BGP local AS")?;
+
+    let mut proc = BgpProcess::new(local_as);
+    proc.vrf = vrf_name.to_string();
+    if let Some(rid_str) = get_cfg_str(global, "router-id") {
+        proc.router_id = Some(parse_err(rid_str, "BGP router-id")?);
+    }
+    if let Some(confed) = get_obj(global, "confederation") {
+        proc.confederation_id = get_cfg_int(confed, "identifier");
+        if let Some(arr) = get_cfg_field(confed, "member-as").and_then(Value::as_array) {
+            proc.confederation_peers.extend(
+                arr.iter()
+                    .filter_map(|item| value_as_u64(item).and_then(|v| u32::try_from(v).ok())),
+            );
+        }
+    }
+    if let Some(mp) = get_obj(global, "use-multiple-paths") {
+        parse_bgp_multipath(mp, &mut proc);
+    }
+    if let Some(dist) = get_obj(global, "default-route-distance") {
+        proc.distance_ebgp = get_cfg_int(dist, "external-route-distance");
+        proc.distance_ibgp = get_cfg_int(dist, "internal-route-distance");
+    }
+    for afi_obj in nested_objs(global, "afi-safis", "afi-safi") {
+        if let Some(mp) = get_obj(afi_obj, "use-multiple-paths") {
+            parse_bgp_multipath(mp, &mut proc);
+        }
+    }
+    for obj in nested_objs(bgp_obj, "peer-groups", "peer-group") {
+        parse_bgp_peer_group(obj, &mut proc)?;
+    }
+    for obj in nested_objs(bgp_obj, "neighbors", "neighbor") {
+        parse_bgp_neighbor(obj, &mut proc)?;
+    }
+    model.routing_mut().bgp_processes.push(proc);
+    Ok(())
+}
+
+fn parse_bgp_multipath(mp: &Obj, proc: &mut BgpProcess) {
+    if let Some(ebgp) = get_obj(mp, "ebgp")
+        && let Some(max_p) = get_cfg_int(ebgp, "maximum-paths")
+    {
+        proc.maximum_paths_ebgp = Some(max_p);
+        proc.multipath_relax |= get_cfg_bool(ebgp, "allow-multiple-as") == Some(true);
+    }
+    if let Some(ibgp) = get_obj(mp, "ibgp")
+        && let Some(max_p) = get_cfg_int(ibgp, "maximum-paths")
+    {
+        proc.maximum_paths_ibgp = Some(max_p);
+    }
+}
+
+macro_rules! parse_bgp_peer_common_into {
+    ($dst:expr, $obj:expr, $as_err_ctx:expr) => {{
+        $dst.remote_as = get_cfg_u64($obj, "peer-as")
+            .map(|ras| try_int(ras, &format!("peer-as {}", $as_err_ctx)))
+            .transpose()?;
+        $dst.local_as = get_cfg_int($obj, "local-as");
+        $dst.description = get_cfg_str($obj, "description").map(str::to_string);
+        if let Some(en) = get_cfg_bool($obj, "enabled") {
+            $dst.enabled = if en { None } else { Some(false) };
+        }
+        $dst.send_community = get_cfg_str($obj, "send-community")
+            .is_some_and(|sc| !strip_module_prefix(sc).eq_ignore_ascii_case("NONE"));
+        (
+            $dst.remove_private_as,
+            $dst.remove_private_as_all,
+            $dst.remove_private_as_replace_as,
+        ) = get_cfg_str($obj, "remove-private-as").map_or((false, false, false), |raw| {
+            match strip_module_prefix(raw).to_ascii_uppercase().as_str() {
+                "PRIVATE_AS_REMOVE_ALL" => (true, true, false),
+                "PRIVATE_AS_REPLACE_ALL" => (true, true, true),
+                "PRIVATE_AS_REMOVE" => (true, false, false),
+                _ => (false, false, false),
+            }
+        });
+        if let Some(la) = get_obj($obj, "transport").and_then(|t| get_cfg_str(t, "local-address")) {
+            if let Ok(ip) = la.parse::<IpAddr>() {
+                $dst.local_address = Some(ip);
+            } else {
+                $dst.update_source = Some(la.to_string());
+            }
+        }
+        $dst.ebgp_multihop = get_obj($obj, "ebgp-multihop")
+            .filter(|mh| get_cfg_bool(mh, "enabled").unwrap_or(true))
+            .and_then(|mh| get_cfg_int(mh, "multihop-ttl"));
+        $dst.route_reflector_client = get_obj($obj, "route-reflector")
+            .is_some_and(|rr| get_cfg_bool(rr, "route-reflector-client") == Some(true));
+        apply_obj_policies(
+            $obj,
+            &mut $dst.import_policy,
+            &mut $dst.import_policy_chain,
+            &mut $dst.export_policy,
+            &mut $dst.export_policy_chain,
+        );
+    }};
+}
+
+fn parse_bgp_peer_group(obj: &Obj, proc: &mut BgpProcess) -> Result<(), OpenConfigError> {
+    let name = get_cfg_str(obj, "peer-group-name")
+        .ok_or_else(|| err("BGP peer-group missing peer-group-name"))?
+        .to_string();
+    let mut pg = BgpPeerGroup::new(name.clone());
+    parse_bgp_peer_common_into!(pg, obj, format!("in {name}"));
+
+    for afi_obj in nested_objs(obj, "afi-safis", "afi-safi") {
+        apply_obj_policies(
+            afi_obj,
+            &mut pg.import_policy,
+            &mut pg.import_policy_chain,
+            &mut pg.export_policy,
+            &mut pg.export_policy_chain,
+        );
+        if get_obj(afi_obj, "ipv4-unicast")
+            .is_some_and(|v4| get_cfg_bool(v4, "send-default-route") == Some(true))
+        {
+            pg.default_originate = true;
+        }
+    }
+    proc.peer_groups.insert(name, pg);
+    Ok(())
+}
+
+fn parse_bgp_neighbor(obj: &Obj, proc: &mut BgpProcess) -> Result<(), OpenConfigError> {
+    let raw_ip = get_cfg_str(obj, "neighbor-address")
+        .ok_or_else(|| err("BGP neighbor missing neighbor-address"))?;
+    let peer_ip = parse_err::<IpAddr>(raw_ip, "BGP neighbor address")?;
+    let mut nbr = BgpNeighbor::new(peer_ip);
+    nbr.peer_group = get_cfg_str(obj, "peer-group").map(str::to_string);
+    parse_bgp_peer_common_into!(nbr, obj, format!("for {raw_ip}"));
+
+    for afi_obj in nested_objs(obj, "afi-safis", "afi-safi") {
+        let afi_name = get_cfg_str(afi_obj, "afi-safi-name")
+            .map_or_default(strip_module_prefix)
+            .to_ascii_uppercase();
+        let afi_enabled = get_cfg_bool(afi_obj, "enabled");
+        if afi_name == "IPV4_UNICAST" {
+            if let Some(en) = afi_enabled {
+                nbr.activated = Some(en);
+            }
+            apply_obj_policies(
+                afi_obj,
+                &mut nbr.import_policy,
+                &mut nbr.import_policy_chain,
+                &mut nbr.export_policy,
+                &mut nbr.export_policy_chain,
+            );
+            if get_obj(afi_obj, "ipv4-unicast")
+                .is_some_and(|v4| get_cfg_bool(v4, "send-default-route") == Some(true))
+            {
+                nbr.default_originate = true;
+            }
+        } else if afi_name == "IPV6_UNICAST"
+            && afi_enabled != Some(false)
+            && let IpAddr::V6(v6) = peer_ip
+        {
+            let v6_nbr = proc
+                .ipv6_unicast
+                .get_or_insert_with(BgpIpv6UnicastConfig::default)
+                .ensure_neighbor_mut(v6);
+            if let Some(ap) = get_obj(afi_obj, "apply-policy") {
+                for (key, slot) in [
+                    ("import-policy", &mut v6_nbr.import_policy),
+                    ("export-policy", &mut v6_nbr.export_policy),
+                ] {
+                    if let Some(p) = get_cfg_string_list(ap, key).into_iter().next() {
+                        *slot = Some(p);
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some(pg_name) = nbr.peer_group.clone()
+        && let Some(pg) = proc.peer_groups.get(&pg_name)
+    {
+        nbr.apply_peer_group(pg);
+    }
+    proc.neighbors.insert(peer_ip, nbr);
+    Ok(())
+}
+
+fn apply_obj_policies(
+    obj: &Obj,
+    import_policy: &mut Option<String>,
+    import_chain: &mut Vec<String>,
+    export_policy: &mut Option<String>,
+    export_chain: &mut Vec<String>,
+) {
+    let Some(ap) = get_obj(obj, "apply-policy") else {
+        return;
+    };
+    for (key, primary, chain) in [
+        ("import-policy", import_policy, import_chain),
+        ("export-policy", export_policy, export_chain),
+    ] {
+        let list = get_cfg_string_list(ap, key);
+        if list.is_empty() {
+            continue;
+        }
+        *primary = Some(list[0].clone());
+        if list.len() > 1 {
+            chain.clone_from(&list);
+        }
+    }
+}
+
+fn parse_ospfv2(
+    ospf_obj: &Obj,
+    vrf_name: &str,
+    proto_name: &str,
+    model: &mut NeutralConfig,
+) -> Result<(), OpenConfigError> {
+    let mut proc = OspfProcess::new(proto_name);
+    proc.vrf = vrf_name.to_string();
+    if let Some(rid_str) = get_obj(ospf_obj, "global").and_then(|g| get_cfg_str(g, "router-id")) {
+        proc.router_id = Some(
+            rid_str
+                .parse::<Ipv4Addr>()
+                .map_err(|_| err(format!("invalid OSPF router-id: {rid_str}")))?,
+        );
+    }
+    for area_obj in nested_objs(ospf_obj, "areas", "area") {
+        let area_id = if let Some(s) = get_cfg_str(area_obj, "identifier") {
+            parse_ospf_area(s).ok_or_else(|| err(format!("invalid OSPF area identifier: {s}")))?
+        } else if let Some(n) = get_cfg_u64(area_obj, "identifier") {
+            u32::try_from(n).map_err(|_| err(format!("invalid OSPF area identifier: {n}")))?
+        } else {
+            return Err(err("OSPF area missing identifier"));
+        };
+        proc.areas.insert(
+            area_id,
+            OspfArea {
+                id: area_id,
+                stub: get_cfg_bool(area_obj, "stub").unwrap_or(false),
+                nssa: get_cfg_bool(area_obj, "nssa").unwrap_or(false),
+            },
+        );
+        for iface_obj in nested_objs(area_obj, "interfaces", "interface") {
+            let Some(iface_id) = get_cfg_str(iface_obj, "id") else {
+                continue;
+            };
+            let iface_name = iface_id.to_string();
+            proc.interface_areas.insert(iface_name.clone(), area_id);
+            if get_cfg_bool(iface_obj, "passive") == Some(true) {
+                proc.passive_interfaces.insert(iface_name.clone());
+            }
+            if let Some(metric) = get_cfg_int(iface_obj, "metric") {
+                proc.interface_costs.insert(iface_name, metric);
+            }
+        }
+    }
+    model.routing_mut().ospf_processes.push(proc);
+    Ok(())
+}
+
+fn emit_network_instances(model: &NeutralConfig) -> Option<Value> {
+    let mut vrf_names: BTreeSet<String> = model.vrfs.keys().cloned().collect();
+    vrf_names.extend(model.routing.static_routes.iter().map(|r| r.vrf.clone()));
+    vrf_names.extend(model.routing.bgp_processes.iter().map(|p| p.vrf.clone()));
+    vrf_names.extend(model.routing.ospf_processes.iter().map(|p| p.vrf.clone()));
+    if vrf_names.is_empty() {
+        return None;
+    }
+    let list: Vec<Value> = vrf_names
+        .iter()
+        .map(|vrf_name| emit_single_network_instance(vrf_name, model))
+        .collect();
+    Some(json!({ "network-instance": list }))
+}
+
+fn emit_single_network_instance(vrf_name: &str, model: &NeutralConfig) -> Value {
+    let is_default = vrf_name == DEFAULT_VRF;
+    let ni_type = if is_default {
+        "openconfig-network-instance-types:DEFAULT_INSTANCE"
+    } else {
+        "openconfig-network-instance-types:L3VRF"
+    };
+    let mut cfg = Obj::new();
+    cfg.set("name", vrf_name);
+    cfg.set("type", ni_type);
+    if let Some(vrf) = model.vrfs.get(vrf_name) {
+        cfg.opt("description", vrf.description.as_deref());
+        cfg.opt("route-distinguisher", vrf.route_distinguisher.as_deref());
+        cfg.flag(
+            "import-route-target",
+            !vrf.import_route_targets.is_empty(),
+            json!(vrf.import_route_targets),
+        );
+        cfg.flag(
+            "export-route-target",
+            !vrf.export_route_targets.is_empty(),
+            json!(vrf.export_route_targets),
+        );
+    }
+    let mut ni = keyed_obj("name", vrf_name, cfg);
+    if !is_default {
+        let bound: Vec<Value> = model
+            .interfaces
+            .values()
+            .filter(|i| i.vrf() == Some(vrf_name))
+            .map(|i| {
+                let (base, sub) = split_interface_ref(&i.name, model);
+                json!({ "id": i.name, "config": { "id": i.name, "interface": base, "subinterface": sub } })
+            })
+            .collect();
+        ni.list("interfaces", "interface", bound);
+    }
+    let mut protocols: Vec<Value> = emit_static_protocol(vrf_name, model).into_iter().collect();
+    protocols.extend(
+        model
+            .routing
+            .bgp_processes
+            .iter()
+            .filter(|p| p.vrf == vrf_name)
+            .map(emit_bgp_protocol),
+    );
+    protocols.extend(
+        model
+            .routing
+            .ospf_processes
+            .iter()
+            .filter(|p| p.vrf == vrf_name)
+            .map(emit_ospf_protocol),
+    );
+    ni.list("protocols", "protocol", protocols);
+    Value::Object(ni)
+}
+
+fn emit_protocol_wrapper(ident: &str, name: &str, body_key: &str, body: Value) -> Value {
+    let mut obj = Obj::new();
+    obj.set("identifier", ident);
+    obj.set("name", name);
+    obj.set("config", json!({ "identifier": ident, "name": name }));
+    obj.set(body_key, body);
+    Value::Object(obj)
+}
+
+fn emit_static_protocol(vrf_name: &str, model: &NeutralConfig) -> Option<Value> {
+    let mut by_prefix: BTreeMap<IpPrefix, Vec<&StaticRoute>> = BTreeMap::new();
+    for route in model
+        .routing
+        .static_routes
+        .iter()
+        .filter(|r| r.vrf == vrf_name)
+    {
+        by_prefix.entry(route.prefix).or_default().push(route);
+    }
+    if by_prefix.is_empty() {
+        return None;
+    }
+    let statics: Vec<Value> = by_prefix
+        .into_iter()
+        .map(|(prefix, routes)| {
+            let pfx_s = prefix.to_string();
+            let nhs: Vec<Value> = routes
+                .into_iter()
+                .enumerate()
+                .map(|(idx, route)| emit_static_next_hop(idx, route))
+                .collect();
+            json!({ "prefix": pfx_s, "config": { "prefix": pfx_s }, "next-hops": { "next-hop": nhs } })
+        })
+        .collect();
+    Some(emit_protocol_wrapper(
+        "openconfig-policy-types:STATIC",
+        "DEFAULT",
+        "static-routes",
+        json!({ "static": statics }),
+    ))
+}
+
+fn emit_static_next_hop(idx: usize, route: &StaticRoute) -> Value {
+    let index = idx.to_string();
+    let mut cfg = Obj::new();
+    cfg.set("index", index.as_str());
+    cfg.opt("metric", route.admin_distance);
+    cfg.opt("tag", route.tag);
+
+    let mut nh_obj = Obj::new();
+    nh_obj.set("index", index);
+    let (nh_val, iface_opt) = match &route.next_hop {
+        StaticRouteNextHop::Ip { address } => (address.to_string(), None),
+        StaticRouteNextHop::Interface { interface } => (
+            "openconfig-local-routing:LOCAL_LINK".to_string(),
+            Some(interface),
+        ),
+        StaticRouteNextHop::InterfaceAndIp { interface, address } => {
+            (address.to_string(), Some(interface))
+        }
+        StaticRouteNextHop::Discard => ("openconfig-local-routing:DROP".to_string(), None),
+        StaticRouteNextHop::NextVrf { vrf } => (vrf.clone(), None),
+    };
+    cfg.set("next-hop", nh_val);
+    if let Some(interface) = iface_opt {
+        nh_obj.set(
+            "interface-ref",
+            json!({ "config": { "interface": interface } }),
+        );
+    }
+    nh_obj.set("config", cfg);
+    Value::Object(nh_obj)
+}
+
+fn emit_bgp_protocol(bgp: &BgpProcess) -> Value {
+    let mut global_cfg = Obj::new();
+    global_cfg.set("as", bgp.local_as);
+    global_cfg.opt_d("router-id", bgp.router_id);
+    let mut global = Obj::new();
+    global.set("config", global_cfg);
+
+    let mut c_cfg = Obj::new();
+    c_cfg.opt("identifier", bgp.confederation_id);
+    c_cfg.flag(
+        "member-as",
+        !bgp.confederation_peers.is_empty(),
+        json!(bgp.confederation_peers),
+    );
+    global.cfg("confederation", c_cfg);
+
+    if bgp.maximum_paths_ebgp.is_some() || bgp.maximum_paths_ibgp.is_some() {
+        let mut mp = Obj::new();
+        if let Some(ebgp) = bgp.maximum_paths_ebgp {
+            let mut e_cfg = Obj::new();
+            e_cfg.set("maximum-paths", ebgp);
+            e_cfg.flag("allow-multiple-as", bgp.multipath_relax, true);
+            mp.cfg("ebgp", e_cfg);
+        }
+        if let Some(ibgp) = bgp.maximum_paths_ibgp {
+            mp.set("ibgp", json!({ "config": { "maximum-paths": ibgp } }));
+        }
+        global.set("use-multiple-paths", mp);
+    }
+
+    let mut d_cfg = Obj::new();
+    d_cfg.opt("external-route-distance", bgp.distance_ebgp);
+    d_cfg.opt("internal-route-distance", bgp.distance_ibgp);
+    global.cfg("default-route-distance", d_cfg);
+
+    let mut bgp_map = Obj::new();
+    bgp_map.set("global", global);
+    bgp_map.list(
+        "peer-groups",
+        "peer-group",
+        bgp.peer_groups.values().map(emit_bgp_peer_group).collect(),
+    );
+    bgp_map.list(
+        "neighbors",
+        "neighbor",
+        bgp.neighbors
+            .values()
+            .map(|n| emit_bgp_neighbor(n, bgp.ipv6_unicast.as_ref()))
+            .collect(),
+    );
+    emit_protocol_wrapper(
+        "openconfig-policy-types:BGP",
+        "BGP",
+        "bgp",
+        Value::Object(bgp_map),
+    )
+}
+
+macro_rules! build_bgp_peer_object {
+    ($key_name:expr, $key_val:expr, $p:expr, $pg:expr) => {{
+        let mut cfg = Obj::new();
+        cfg.set($key_name, $key_val)
+            .opt("peer-as", $p.remote_as)
+            .opt("local-as", $p.local_as)
+            .opt("description", $p.description.as_deref())
+            .opt("peer-group", $pg)
+            .set("enabled", $p.is_enabled())
+            .flag("send-community", $p.send_community, "STANDARD")
+            .opt(
+                "remove-private-as",
+                format_remove_private_as(
+                    $p.remove_private_as,
+                    $p.remove_private_as_all,
+                    $p.remove_private_as_replace_as,
+                ),
+            );
+        let mut obj = keyed_obj($key_name, $key_val, cfg);
+        if let Some(la) = $p
+            .local_address
+            .map(|ip| ip.to_string())
+            .or_else(|| $p.update_source.clone())
+        {
+            obj.set("transport", json!({ "config": { "local-address": la } }));
+        }
+        if let Some(ttl) = $p.ebgp_multihop {
+            obj.set(
+                "ebgp-multihop",
+                json!({ "config": { "enabled": true, "multihop-ttl": ttl } }),
+            );
+        }
+        obj.flag(
+            "route-reflector",
+            $p.route_reflector_client,
+            json!({ "config": { "route-reflector-client": true } }),
+        );
+        let mut ap_cfg = Obj::new();
+        for (k, chain, pol) in [
+            (
+                "import-policy",
+                &$p.import_policy_chain,
+                $p.import_policy.as_deref(),
+            ),
+            (
+                "export-policy",
+                &$p.export_policy_chain,
+                $p.export_policy.as_deref(),
+            ),
+        ] {
+            if !chain.is_empty() {
+                ap_cfg.set(k, json!(chain));
+            } else if let Some(p_name) = pol {
+                ap_cfg.set(k, json!([p_name]));
+            }
+        }
+        obj.cfg("apply-policy", ap_cfg);
+        obj
+    }};
+}
+
+fn emit_bgp_afi_safi(afi_name: &str, enabled: bool) -> Obj {
+    let mut cfg = Obj::new();
+    cfg.set("afi-safi-name", afi_name).set("enabled", enabled);
+    keyed_obj("afi-safi-name", afi_name, cfg)
+}
+
+fn emit_v4_unicast_afi(enabled: bool, default_originate: bool) -> Value {
+    let mut v4_afi = emit_bgp_afi_safi("openconfig-bgp-types:IPV4_UNICAST", enabled);
+    v4_afi.flag(
+        "ipv4-unicast",
+        default_originate,
+        json!({ "config": { "send-default-route": true } }),
+    );
+    Value::Object(v4_afi)
+}
+
+fn emit_bgp_peer_group(pg: &BgpPeerGroup) -> Value {
+    let mut obj = build_bgp_peer_object!("peer-group-name", pg.name.as_str(), pg, None::<&str>);
+    if pg.default_originate {
+        obj.list(
+            "afi-safis",
+            "afi-safi",
+            vec![emit_v4_unicast_afi(true, true)],
+        );
+    }
+    Value::Object(obj)
+}
+
+fn emit_bgp_neighbor(nbr: &BgpNeighbor, v6_cfg: Option<&BgpIpv6UnicastConfig>) -> Value {
+    let ip_str = nbr.peer_ip.to_string();
+    let mut obj = build_bgp_peer_object!(
+        "neighbor-address",
+        ip_str.as_str(),
+        nbr,
+        nbr.peer_group.as_deref()
+    );
+    let mut afis = Vec::new();
+    if nbr.activated.is_some() || nbr.default_originate {
+        afis.push(emit_v4_unicast_afi(
+            nbr.activated.unwrap_or(true),
+            nbr.default_originate,
+        ));
+    }
+    if let IpAddr::V6(v6) = nbr.peer_ip
+        && let Some(v6_nbr) = v6_cfg.and_then(|c| c.neighbor(v6))
+    {
+        let mut v6_afi = emit_bgp_afi_safi("openconfig-bgp-types:IPV6_UNICAST", true);
+        let mut ap_cfg = Obj::new();
+        if let Some(pin) = &v6_nbr.import_policy {
+            ap_cfg.set("import-policy", json!([pin]));
+        }
+        if let Some(pout) = &v6_nbr.export_policy {
+            ap_cfg.set("export-policy", json!([pout]));
+        }
+        v6_afi.cfg("apply-policy", ap_cfg);
+        afis.push(Value::Object(v6_afi));
+    }
+    obj.list("afi-safis", "afi-safi", afis);
+    Value::Object(obj)
+}
+
+const fn format_remove_private_as(rpa: bool, all: bool, replace: bool) -> Option<&'static str> {
+    if !rpa {
+        None
+    } else if replace {
+        Some("openconfig-bgp-types:PRIVATE_AS_REPLACE_ALL")
+    } else if all {
+        Some("openconfig-bgp-types:PRIVATE_AS_REMOVE_ALL")
+    } else {
+        Some("openconfig-bgp-types:PRIVATE_AS_REMOVE")
+    }
+}
+
+fn emit_ospf_protocol(ospf: &OspfProcess) -> Value {
+    let mut global_cfg = Obj::new();
+    global_cfg.opt_d("router-id", ospf.router_id);
+    let mut area_ids: BTreeSet<u32> = ospf.areas.keys().copied().collect();
+    area_ids.extend(ospf.interface_areas.values().copied());
+    let areas: Vec<Value> = area_ids
+        .into_iter()
+        .map(|area_id| {
+            let area_str = format_ospf_area_dotted(area_id);
+            let mut a_cfg = Obj::new();
+            a_cfg.set("identifier", area_str.as_str());
+            if let Some(meta) = ospf.areas.get(&area_id) {
+                a_cfg.flag("stub", meta.stub, true);
+                a_cfg.flag("nssa", meta.nssa, true);
+            }
+            let ifaces: Vec<Value> = ospf
+                .interface_areas
+                .iter()
+                .filter(|&(_, &aid)| aid == area_id)
+                .map(|(iface_name, _)| {
+                    let mut i_cfg = Obj::new();
+                    i_cfg.set("id", iface_name.as_str());
+                    i_cfg.flag(
+                        "passive",
+                        ospf.passive_interfaces.contains(iface_name),
+                        true,
+                    );
+                    i_cfg.opt("metric", ospf.interface_costs.get(iface_name).copied());
+                    Value::Object(keyed_obj("id", iface_name.as_str(), i_cfg))
+                })
+                .collect();
+            let mut area_obj = keyed_obj("identifier", area_str, a_cfg);
+            area_obj.list("interfaces", "interface", ifaces);
+            Value::Object(area_obj)
+        })
+        .collect();
+    let mut ospfv2 = Obj::new();
+    ospfv2.cfg("global", global_cfg);
+    ospfv2.list("areas", "area", areas);
+    emit_protocol_wrapper(
+        "openconfig-policy-types:OSPF",
+        &ospf.process_id,
+        "ospfv2",
+        Value::Object(ospfv2),
+    )
+}
+
+// ---------------------------------------------------------------------------
+// 5. openconfig-acl:acl
+// ---------------------------------------------------------------------------
+
+macro_rules! acl_line_from_parsed {
+    ($ty:ident, $e:expr) => {
+        $ty {
+            name: $e.name,
+            sequence: $e.sequence,
+            action: $e.action,
+            protocol: $e.protocol,
+            src_prefix: $e.src_prefix,
+            dst_prefix: $e.dst_prefix,
+            src_ports: $e.src_ports,
+            dst_ports: $e.dst_ports,
+            tcp_flags: $e.tcp_flags,
+            icmp_type: $e.icmp_type,
+            icmp_code: $e.icmp_code,
+            log: $e.log,
+            src_object_group: None,
+            dst_object_group: None,
+            service_object_group: None,
+            dscps: Vec::new(),
+            ttl: None,
+            tracked: false,
+            interface_match: None,
+        }
+    };
+}
+
+fn parse_acl_set(set_obj: &Obj, model: &mut NeutralConfig) -> Result<(), OpenConfigError> {
+    let name = get_cfg_str(set_obj, "name")
+        .ok_or_else(|| err("ACL set missing name"))?
+        .to_string();
+    let is_v6 = get_cfg_str(set_obj, "type")
+        .map_or("ACL_IPV4", strip_module_prefix)
+        .eq_ignore_ascii_case("ACL_IPV6");
+    macro_rules! load_acl {
+        ($pfx:ty, $l3:expr, $fam:expr, $line:ident, $list:ident, $field:ident) => {{
+            let lines = nested_objs(set_obj, "acl-entries", "acl-entry")
+                .map(|e| {
+                    parse_acl_entry_common::<$pfx, _>(e, $l3, $fam)
+                        .map(|p| acl_line_from_parsed!($line, p))
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            model
+                .security_mut()
+                .$field
+                .insert(name.clone(), $list { name, lines });
+        }};
+    }
+    if is_v6 {
+        load_acl!(
+            Ipv6Prefix,
+            "ipv6",
+            "IPv6",
+            Ipv6AclLine,
+            Ipv6AccessList,
+            ipv6_acls
+        );
+    } else {
+        load_acl!(Ipv4Prefix, "ipv4", "IPv4", AclLine, IpAccessList, ipv4_acls);
+    }
+    Ok(())
+}
+
+struct ParsedAclEntry<P> {
+    sequence: Option<u32>,
+    name: Option<String>,
+    action: AclAction,
+    log: bool,
+    protocol: IpProtocol,
+    src_prefix: Option<P>,
+    dst_prefix: Option<P>,
+    src_ports: Vec<PortRange>,
+    dst_ports: Vec<PortRange>,
+    tcp_flags: Option<TcpFlags>,
+    icmp_type: Option<u8>,
+    icmp_code: Option<u8>,
+}
+
+fn parse_acl_entry_common<P, E>(
+    entry: &Obj,
+    l3_key: &str,
+    family: &str,
+) -> Result<ParsedAclEntry<P>, OpenConfigError>
+where
+    P: std::str::FromStr<Err = E>,
+    E: fmt::Display,
+{
+    let (action, log) = get_obj(entry, "actions").map_or((AclAction::Deny, false), |actions| {
+        let act = match get_cfg_str(actions, "forwarding-action")
+            .map(strip_module_prefix)
+            .map(str::to_ascii_uppercase)
+            .as_deref()
+        {
+            Some("ACCEPT") => AclAction::Permit,
+            _ => AclAction::Deny,
+        };
+        let lg = get_cfg_str(actions, "log-action")
+            .map(strip_module_prefix)
+            .is_some_and(|l| l.eq_ignore_ascii_case("LOG_SYSLOG"));
+        (act, lg)
+    });
+
+    let (mut protocol, mut src_prefix, mut dst_prefix) = (IpProtocol::Any, None, None);
+    if let Some(l3) = get_obj(entry, l3_key) {
+        if let Some(src) = get_cfg_str(l3, "source-address") {
+            src_prefix = Some(
+                src.parse::<P>()
+                    .map_err(|e| err(format!("invalid ACL {family} src {src}: {e}")))?,
+            );
+        }
+        if let Some(dst) = get_cfg_str(l3, "destination-address") {
+            dst_prefix = Some(
+                dst.parse::<P>()
+                    .map_err(|e| err(format!("invalid ACL {family} dst {dst}: {e}")))?,
+            );
+        }
+        if let Some(p) = get_cfg_field(l3, "protocol") {
+            protocol = parse_oc_protocol(p)?;
+        }
+    }
+
+    let (mut src_ports, mut dst_ports, mut tcp_flags) = (Vec::new(), Vec::new(), None);
+    if let Some(tr) = get_obj(entry, "transport") {
+        if let Some(sp) = get_cfg_field(tr, "source-port")
+            && let Some(range) = parse_oc_port(sp)?
+        {
+            src_ports.push(range);
+        }
+        if let Some(dp) = get_cfg_field(tr, "destination-port")
+            && let Some(range) = parse_oc_port(dp)?
+        {
+            dst_ports.push(range);
+        }
+        tcp_flags = parse_oc_tcp_flags(tr);
+    }
+    let (icmp_type, icmp_code) = get_obj(entry, "icmp").map_or((None, None), |i| {
+        (get_cfg_int(i, "type"), get_cfg_int(i, "code"))
+    });
+
+    Ok(ParsedAclEntry {
+        sequence: get_cfg_int(entry, "sequence-id"),
+        name: get_cfg_str(entry, "description").map(str::to_string),
+        action,
+        log,
+        protocol,
+        src_prefix,
+        dst_prefix,
+        src_ports,
+        dst_ports,
+        tcp_flags,
+        icmp_type,
+        icmp_code,
+    })
+}
+
+const OC_PROTOCOLS: &[(IpProtocol, &str, &str)] = &[
+    (IpProtocol::Tcp, "IP_TCP", "TCP"),
+    (IpProtocol::Udp, "IP_UDP", "UDP"),
+    (IpProtocol::Icmp, "IP_ICMP", "ICMP"),
+    (IpProtocol::Icmpv6, "IP_ICMPV6", "ICMPV6"),
+    (IpProtocol::Gre, "IP_GRE", "GRE"),
+    (IpProtocol::Ospf, "IP_OSPF", "OSPF"),
+    (IpProtocol::Igmp, "IP_IGMP", "IGMP"),
+    (IpProtocol::Ah, "IP_AUTH", "AH"),
+    (IpProtocol::Esp, "IP_ESP", "ESP"),
+];
+
+fn parse_oc_protocol(val: &Value) -> Result<IpProtocol, OpenConfigError> {
+    if let Some(n) = val.as_u64() {
+        return u8::try_from(n)
+            .map(IpProtocol::from_number)
+            .map_err(|_| err(format!("invalid IP protocol number: {n}")));
+    }
+    let Some(s) = val.as_str() else {
+        return Ok(IpProtocol::Any);
+    };
+    let norm = strip_module_prefix(s).to_ascii_uppercase();
+    if norm == "ANY" {
+        return Ok(IpProtocol::Any);
+    }
+    if let Some(&(proto, _, _)) = OC_PROTOCOLS
+        .iter()
+        .find(|&&(_, oc, short)| norm == oc || norm == short)
+    {
+        return Ok(proto);
+    }
+    norm.parse::<u8>()
+        .map(IpProtocol::from_number)
+        .map_err(|_| err(format!("unknown OpenConfig IP protocol: {s}")))
+}
+
+fn parse_oc_port(val: &Value) -> Result<Option<PortRange>, OpenConfigError> {
+    if let Some(n) = val.as_u64() {
+        return u16::try_from(n)
+            .map(|p| Some(PortRange::single(p)))
+            .map_err(|_| err(format!("invalid L4 port: {n}")));
+    }
+    let Some(trimmed) = val.as_str().map(str::trim) else {
+        return Ok(None);
+    };
+    if trimmed.eq_ignore_ascii_case("ANY") {
+        return Ok(None);
+    }
+    if let Some((lo, hi)) = parse_u16_range_pair(trimmed, "port")? {
+        return PortRange::new(lo, hi)
+            .map(Some)
+            .map_err(|e| err(format!("invalid port range {trimmed}: {e}")));
+    }
+    trimmed
+        .parse::<u16>()
+        .map(|p| Some(PortRange::single(p)))
+        .map_err(|_| err(format!("invalid L4 port: {trimmed}")))
+}
+
+fn parse_oc_tcp_flags(tr: &Obj) -> Option<TcpFlags> {
+    let mut bits = 0u8;
+    for flag in get_cfg_string_list(tr, "tcp-flags") {
+        let norm = strip_module_prefix(&flag);
+        for &(bit, oc_name) in OC_TCP_FLAGS {
+            let short = strip_module_prefix(oc_name);
+            let bare = short.strip_prefix("TCP_").unwrap_or(short);
+            if norm.eq_ignore_ascii_case(short) || norm.eq_ignore_ascii_case(bare) {
+                bits |= bit;
+            }
+        }
+    }
+    (bits != 0).then(|| TcpFlags::require_all(bits))
+}
+
+fn parse_acl_interface_binding(obj: &Obj, model: &mut NeutralConfig) {
+    let Some(iface_name) =
+        parse_interface_ref(obj).or_else(|| get_cfg_str(obj, "id").map(str::to_string))
+    else {
+        return;
+    };
+    for (container, item_key, is_egress) in [
+        ("ingress-acl-sets", "ingress-acl-set", false),
+        ("egress-acl-sets", "egress-acl-set", true),
+    ] {
+        for set in nested_objs(obj, container, item_key) {
+            let Some(set_name) = get_cfg_str(set, "set-name") else {
+                continue;
+            };
+            let is_v6 = get_cfg_str(set, "type")
+                .map(strip_module_prefix)
+                .is_some_and(|t| t.eq_ignore_ascii_case("ACL_IPV6"));
+            let sec = ensure_iface(model, &iface_name).security_mut();
+            match (is_egress, is_v6) {
+                (false, false) => sec.ingress_ipv4_acl = Some(set_name.to_string()),
+                (false, true) => sec.ingress_ipv6_acl = Some(set_name.to_string()),
+                (true, false) => sec.egress_ipv4_acl = Some(set_name.to_string()),
+                (true, true) => sec.egress_ipv6_acl = Some(set_name.to_string()),
+            }
+        }
+    }
+}
+
+fn make_acl_set_obj(name: &str, acl_type: &str, entries: &[Value]) -> Value {
+    json!({
+        "name": name,
+        "type": acl_type,
+        "config": { "name": name, "type": acl_type },
+        "acl-entries": { "acl-entry": entries }
+    })
+}
+
+macro_rules! emit_acl_entry_val {
+    ($idx:expr, $l3_key:expr, $l:expr) => {{
+        let seq = $l
+            .sequence
+            .unwrap_or_else(|| u32::try_from($idx + 1).map_or(u32::MAX, |n| n.saturating_mul(10)));
+        let mut cfg = Obj::new();
+        cfg.set("sequence-id", seq)
+            .opt("description", $l.name.as_deref());
+        let mut entry = keyed_obj("sequence-id", seq, cfg);
+
+        let mut l3_cfg = Obj::new();
+        l3_cfg
+            .opt_d("source-address", $l.src_prefix)
+            .opt_d("destination-address", $l.dst_prefix)
+            .opt("protocol", emit_oc_protocol($l.protocol));
+        entry.cfg($l3_key, l3_cfg);
+
+        let mut tr_cfg = Obj::new();
+        tr_cfg
+            .opt(
+                "source-port",
+                $l.src_ports.first().copied().map(emit_oc_port),
+            )
+            .opt(
+                "destination-port",
+                $l.dst_ports.first().copied().map(emit_oc_port),
+            );
+        if let Some(flags) = $l.tcp_flags {
+            let bits = flags.value & flags.mask;
+            let names: Vec<&str> = OC_TCP_FLAGS
+                .iter()
+                .filter_map(|&(bit, name)| (bits & bit != 0).then_some(name))
+                .collect();
+            tr_cfg.flag("tcp-flags", !names.is_empty(), json!(names));
+        }
+        entry.cfg("transport", tr_cfg);
+
+        let mut icmp_cfg = Obj::new();
+        icmp_cfg.opt("type", $l.icmp_type).opt("code", $l.icmp_code);
+        entry.cfg("icmp", icmp_cfg);
+
+        let mut act_cfg = Obj::new();
+        act_cfg
+            .set(
+                "forwarding-action",
+                match $l.action {
+                    AclAction::Permit => "openconfig-acl:ACCEPT",
+                    AclAction::Deny => "openconfig-acl:DROP",
+                },
+            )
+            .flag("log-action", $l.log, "openconfig-acl:LOG_SYSLOG");
+        entry.cfg("actions", act_cfg);
+        Value::Object(entry)
+    }};
+}
+
+fn emit_acl(model: &NeutralConfig) -> Option<Value> {
+    let has_bindings = model.interfaces.values().any(|i| {
+        i.ingress_ipv4_acl().is_some()
+            || i.egress_ipv4_acl().is_some()
+            || i.ingress_ipv6_acl().is_some()
+            || i.egress_ipv6_acl().is_some()
+    });
+    let ipv4_acls = model.ipv4_acls_or_empty();
+    let ipv6_acls = model.ipv6_acls_or_empty();
+    if ipv4_acls.is_empty() && ipv6_acls.is_empty() && !has_bindings {
+        return None;
+    }
+
+    let mut sets = Vec::new();
+    macro_rules! push_acl_sets {
+        ($acls:expr, $l3_key:expr, $oc_type:expr) => {
+            sets.extend($acls.values().map(|acl| {
+                let entries: Vec<Value> = acl
+                    .lines
+                    .iter()
+                    .enumerate()
+                    .map(|(i, l)| emit_acl_entry_val!(i, $l3_key, l))
+                    .collect();
+                make_acl_set_obj(&acl.name, $oc_type, &entries)
+            }));
+        };
+    }
+    push_acl_sets!(ipv4_acls, "ipv4", "openconfig-acl:ACL_IPV4");
+    push_acl_sets!(ipv6_acls, "ipv6", "openconfig-acl:ACL_IPV6");
+
+    let mut acl_obj = Obj::new();
+    acl_obj.list("acl-sets", "acl-set", sets);
+    let bindings: Vec<Value> = model
+        .interfaces
+        .values()
+        .filter_map(|iface| emit_acl_interface_binding(iface, model))
+        .collect();
+    acl_obj.list("interfaces", "interface", bindings);
+    Some(Value::Object(acl_obj))
+}
+
+fn emit_oc_protocol(proto: IpProtocol) -> Option<Value> {
+    match proto {
+        IpProtocol::Any => None,
+        IpProtocol::Esp => Some(json!(50)),
+        IpProtocol::Number(n) => Some(json!(n)),
+        other => OC_PROTOCOLS
+            .iter()
+            .find(|&&(p, _, _)| p == other)
+            .map(|&(_, oc, _)| json!(format!("openconfig-packet-match-types:{oc}"))),
+    }
+}
+
+fn emit_oc_port(range: PortRange) -> Value {
+    if range.start() == range.end() {
+        json!(range.start())
+    } else {
+        json!(format!("{}..{}", range.start(), range.end()))
+    }
+}
+
+const OC_TCP_FLAGS: &[(u8, &str)] = &[
+    (TcpFlags::FIN, "openconfig-packet-match-types:TCP_FIN"),
+    (TcpFlags::SYN, "openconfig-packet-match-types:TCP_SYN"),
+    (TcpFlags::RST, "openconfig-packet-match-types:TCP_RST"),
+    (TcpFlags::PSH, "openconfig-packet-match-types:TCP_PSH"),
+    (TcpFlags::ACK, "openconfig-packet-match-types:TCP_ACK"),
+    (TcpFlags::URG, "openconfig-packet-match-types:TCP_URG"),
+    (TcpFlags::ECE, "openconfig-packet-match-types:TCP_ECE"),
+    (TcpFlags::CWR, "openconfig-packet-match-types:TCP_CWR"),
+];
+
+fn emit_acl_interface_binding(iface: &NeutralInterface, model: &NeutralConfig) -> Option<Value> {
+    let build = |v4: Option<&str>, v6: Option<&str>| -> Vec<Value> {
+        [
+            (v4, "openconfig-acl:ACL_IPV4"),
+            (v6, "openconfig-acl:ACL_IPV6"),
+        ]
+        .into_iter()
+        .filter_map(|(opt, ty)| {
+            opt.map(
+                |n| json!({ "set-name": n, "type": ty, "config": { "set-name": n, "type": ty } }),
+            )
+        })
+        .collect()
+    };
+    let ingress = build(iface.ingress_ipv4_acl(), iface.ingress_ipv6_acl());
+    let egress = build(iface.egress_ipv4_acl(), iface.egress_ipv6_acl());
+    if ingress.is_empty() && egress.is_empty() {
+        return None;
+    }
+    let (base, sub) = split_interface_ref(&iface.name, model);
+    let mut obj = Obj::new();
+    obj.set("id", iface.name.as_str());
+    obj.set("config", json!({ "id": iface.name }));
+    obj.set(
+        "interface-ref",
+        json!({ "config": { "interface": base, "subinterface": sub } }),
+    );
+    obj.list("ingress-acl-sets", "ingress-acl-set", ingress);
+    obj.list("egress-acl-sets", "egress-acl-set", egress);
+    Some(Value::Object(obj))
+}
+
+// ---------------------------------------------------------------------------
+// 6. openconfig-routing-policy:routing-policy
+// ---------------------------------------------------------------------------
+
+fn parse_routing_policy(rp_obj: &Obj, model: &mut NeutralConfig) -> Result<(), OpenConfigError> {
+    if let Some(ds) = get_obj(rp_obj, "defined-sets") {
+        for obj in nested_objs(ds, "prefix-sets", "prefix-set") {
+            parse_prefix_set(obj, model)?;
+        }
+        if let Some(bgp_ds) = get_obj(ds, "bgp-defined-sets") {
+            parse_bgp_defined_sets(bgp_ds, model);
+        }
+    }
+    for obj in nested_objs(rp_obj, "policy-definitions", "policy-definition") {
+        let name = get_cfg_str(obj, "name")
+            .ok_or_else(|| err("policy-definition missing name"))?
+            .to_string();
+        let statements = nested_objs(obj, "statements", "statement")
+            .map(parse_policy_statement)
+            .collect::<Result<Vec<_>, _>>()?;
+        model
+            .policy_mut()
+            .route_policies
+            .insert(name.clone(), RoutePolicy { name, statements });
+    }
+    Ok(())
+}
+
+fn parse_prefix_set(ps_obj: &Obj, model: &mut NeutralConfig) -> Result<(), OpenConfigError> {
+    let name = get_cfg_str(ps_obj, "name")
+        .ok_or_else(|| err("prefix-set missing name"))?
+        .to_string();
+    let mut entries = Vec::new();
+    for (idx, pe) in nested_objs(ps_obj, "prefixes", "prefix").enumerate() {
+        let raw_pfx = get_cfg_str(pe, "ip-prefix")
+            .ok_or_else(|| err(format!("prefix-set {name} missing ip-prefix")))?;
+        let prefix = raw_pfx.parse::<IpPrefix>().map_err(|e| {
+            err(format!(
+                "invalid prefix {raw_pfx} in prefix-set {name}: {e}"
+            ))
+        })?;
+        let (min_prefix_len, max_prefix_len) =
+            parse_masklength_range(get_cfg_str(pe, "masklength-range"))?;
+        entries.push(PrefixListEntry {
+            sequence: u32::try_from(idx + 1).ok().map(|n| n.saturating_mul(10)),
+            action: AclAction::Permit,
+            prefix,
+            min_prefix_len,
+            max_prefix_len,
+        });
+    }
+    model
+        .policy_mut()
+        .prefix_lists
+        .insert(name.clone(), PrefixList { name, entries });
+    Ok(())
+}
+
+fn parse_u8_opt(val: &str, msg: &str) -> Result<u8, OpenConfigError> {
+    val.trim().parse::<u8>().map_err(|_| err(msg))
+}
+
+fn parse_masklength_range(raw: Option<&str>) -> Result<(Option<u8>, Option<u8>), OpenConfigError> {
+    let Some(trimmed) = raw
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("exact"))
+    else {
+        return Ok((None, None));
+    };
+    let (lo_s, hi_s) = trimmed
+        .split_once("..")
+        .ok_or_else(|| err(format!("invalid masklength-range: {trimmed}")))?;
+    Ok((
+        Some(parse_u8_opt(
+            lo_s,
+            &format!("invalid masklength-range min: {trimmed}"),
+        )?),
+        Some(parse_u8_opt(
+            hi_s,
+            &format!("invalid masklength-range max: {trimmed}"),
+        )?),
+    ))
+}
+
+fn parse_bgp_defined_sets(bgp_ds: &Obj, model: &mut NeutralConfig) {
+    for obj in nested_objs(bgp_ds, "community-sets", "community-set") {
+        let Some(name) = get_cfg_str(obj, "community-set-name") else {
+            continue;
+        };
+        let entries = get_cfg_string_list(obj, "community-member")
+            .into_iter()
+            .map(|m| CommunityListEntry {
+                action: AclAction::Permit,
+                communities: vec![m],
+            })
+            .collect();
+        model.policy_mut().community_lists.insert(
+            name.to_string(),
+            CommunityList {
+                name: name.to_string(),
+                expanded: false,
+                entries,
+            },
+        );
+    }
+    for obj in nested_objs(bgp_ds, "as-path-sets", "as-path-set") {
+        let Some(name) = get_cfg_str(obj, "as-path-set-name") else {
+            continue;
+        };
+        let entries = get_cfg_string_list(obj, "as-path-set-member")
+            .into_iter()
+            .map(|regex| AsPathAccessListEntry {
+                action: AclAction::Permit,
+                regex,
+            })
+            .collect();
+        model.policy_mut().as_path_lists.insert(
+            name.to_string(),
+            AsPathAccessList {
+                name: name.to_string(),
+                entries,
+            },
+        );
+    }
+}
+
+fn parse_policy_statement(stmt_obj: &Obj) -> Result<RoutePolicyStatement, OpenConfigError> {
+    let action = match get_obj(stmt_obj, "actions")
+        .and_then(|a| get_cfg_str(a, "policy-result"))
+        .map(strip_module_prefix)
+        .map(str::to_ascii_uppercase)
+        .as_deref()
+    {
+        Some("REJECT_ROUTE") => RoutePolicyAction::Deny,
+        _ => RoutePolicyAction::Permit,
+    };
+    let mut stmt = RoutePolicyStatement::new(action);
+    stmt.name = get_cfg_str(stmt_obj, "name").map(str::to_string);
+    if let Some(conds) = get_obj(stmt_obj, "conditions") {
+        parse_policy_conditions(conds, &mut stmt);
+    }
+    if let Some(actions) = get_obj(stmt_obj, "actions") {
+        parse_policy_bgp_actions(actions, &mut stmt)?;
+    }
+    Ok(stmt)
+}
+
+fn parse_policy_conditions(conds: &Obj, stmt: &mut RoutePolicyStatement) {
+    if let Some(call) = get_cfg_str(conds, "call-policy") {
+        stmt.call_policy = Some(call.to_string());
+    }
+    if let Some(mps) = get_obj(conds, "match-prefix-set")
+        && let Some(ps_name) = get_cfg_str(mps, "prefix-set")
+    {
+        let invert = get_cfg_str(mps, "match-set-options")
+            .map(strip_module_prefix)
+            .is_some_and(|o| o.eq_ignore_ascii_case("INVERT"));
+        if invert {
+            stmt.match_not_prefix_lists.push(ps_name.to_string());
+        } else {
+            stmt.match_prefix_lists.push(ps_name.to_string());
+        }
+    }
+    if let Some(iface) =
+        get_obj(conds, "match-interface").and_then(|mi| get_cfg_str(mi, "interface"))
+    {
+        stmt.match_interfaces.push(iface.to_string());
+    }
+    if let Some(bgp_c) = get_obj(conds, "bgp-conditions") {
+        for (cont, field, target) in [
+            (
+                "match-community-set",
+                "community-set",
+                &mut stmt.match_communities,
+            ),
+            (
+                "match-as-path-set",
+                "as-path-set",
+                &mut stmt.match_as_path_lists,
+            ),
+        ] {
+            if let Some(val) = get_obj(bgp_c, cont).and_then(|m| get_cfg_str(m, field)) {
+                target.push(val.to_string());
+            }
+        }
+    }
+}
+
+fn parse_policy_bgp_actions(
+    actions: &Obj,
+    stmt: &mut RoutePolicyStatement,
+) -> Result<(), OpenConfigError> {
+    let Some(bgp_a) = get_obj(actions, "bgp-actions") else {
+        return Ok(());
+    };
+    stmt.set_local_preference = get_cfg_int(bgp_a, "set-local-pref");
+    stmt.set_metric = get_cfg_int(bgp_a, "set-med");
+    if let Some(nh) = get_cfg_str(bgp_a, "set-next-hop")
+        && let Ok(ip) = nh.parse::<IpAddr>()
+    {
+        stmt.set_next_hop = Some(ip);
+    }
+    if let Some(orig) = get_cfg_str(bgp_a, "set-route-origin") {
+        stmt.set_origin = match strip_module_prefix(orig).to_ascii_uppercase().as_str() {
+            "IGP" => Some(BgpOrigin::Igp),
+            "EGP" => Some(BgpOrigin::Egp),
+            "INCOMPLETE" => Some(BgpOrigin::Incomplete),
+            _ => None,
+        };
+    }
+    if let Some(prepend) = get_obj(bgp_a, "set-as-path-prepend")
+        && let Some(raw_asn) = get_cfg_u64(prepend, "asn")
+    {
+        let asn =
+            u32::try_from(raw_asn).map_err(|_| err(format!("invalid prepend ASN: {raw_asn}")))?;
+        let count = usize::try_from(get_cfg_u64(prepend, "repeat-n").unwrap_or(1))
+            .unwrap_or(1)
+            .min(32);
+        stmt.set_as_path_prepend
+            .extend(std::iter::repeat_n(asn, count));
+    }
+    if let Some(sc) = get_obj(bgp_a, "set-community") {
+        let opt = get_cfg_str(sc, "options")
+            .map_or("ADD", strip_module_prefix)
+            .to_ascii_uppercase();
+        let comms =
+            get_obj(sc, "inline").map_or_default(|inl| get_cfg_string_list(inl, "communities"));
+        match opt.as_str() {
+            "REPLACE" => stmt.set_communities.extend(comms),
+            "REMOVE" => stmt.delete_communities.extend(comms),
+            _ => stmt.add_communities.extend(comms),
+        }
+    }
+    Ok(())
+}
+
+fn emit_routing_policy(model: &NeutralConfig) -> Option<Value> {
+    if model.policy.prefix_lists.is_empty()
+        && model.policy.community_lists.is_empty()
+        && model.policy.as_path_lists.is_empty()
+        && model.policy.route_policies.is_empty()
+    {
+        return None;
+    }
+    let mut rp = Obj::new();
+    let mut defined_sets = Obj::new();
+    defined_sets.opt("prefix-sets", emit_prefix_sets(model));
+    defined_sets.opt(
+        "openconfig-bgp-policy:bgp-defined-sets",
+        emit_bgp_defined_sets(model),
+    );
+    rp.non_empty("defined-sets", defined_sets);
+    let pds: Vec<Value> = model
+        .policy
+        .route_policies
+        .values()
+        .map(|policy| {
+            let stmts: Vec<Value> = policy
+                .statements
+                .iter()
+                .enumerate()
+                .map(|(i, s)| emit_policy_statement(i, s))
+                .collect();
+            json!({ "name": policy.name, "config": { "name": policy.name }, "statements": { "statement": stmts } })
+        })
+        .collect();
+    rp.list("policy-definitions", "policy-definition", pds);
+    Some(Value::Object(rp))
+}
+
+fn emit_prefix_sets(model: &NeutralConfig) -> Option<Value> {
+    if model.policy.prefix_lists.is_empty() {
+        return None;
+    }
+    let psets: Vec<Value> = model
+        .policy
+        .prefix_lists
+        .values()
+        .map(|pl| {
+            let prefixes: Vec<Value> = pl
+                .entries
+                .iter()
+                .map(|e| {
+                    let pfx_str = e.prefix.to_string();
+                    let mask_range = match (e.min_prefix_len, e.max_prefix_len) {
+                        (Some(lo), Some(hi)) => format!("{lo}..{hi}"),
+                        (Some(lo), None) => format!("{lo}..{}", if e.prefix.is_ipv4() { 32 } else { 128 }),
+                        (None, Some(hi)) => format!("{}..{hi}", e.prefix.prefix_len()),
+                        (None, None) => "exact".to_string(),
+                    };
+                    json!({
+                        "ip-prefix": pfx_str,
+                        "masklength-range": mask_range,
+                        "config": { "ip-prefix": pfx_str, "masklength-range": mask_range }
+                    })
+                })
+                .collect();
+            json!({ "name": pl.name, "config": { "name": pl.name }, "prefixes": { "prefix": prefixes } })
+        })
+        .collect();
+    Some(json!({ "prefix-set": psets }))
+}
+
+fn emit_bgp_defined_sets(model: &NeutralConfig) -> Option<Value> {
+    if model.policy.community_lists.is_empty() && model.policy.as_path_lists.is_empty() {
+        return None;
+    }
+    let mut bgp_ds = Obj::new();
+    let csets: Vec<Value> = model
+        .policy
+        .community_lists
+        .values()
+        .map(|cl| {
+            let members: Vec<&str> = cl.entries.iter().flat_map(|e| e.communities.iter().map(String::as_str)).collect();
+            json!({ "community-set-name": cl.name, "config": { "community-set-name": cl.name, "community-member": members } })
+        })
+        .collect();
+    bgp_ds.list("community-sets", "community-set", csets);
+    let asets: Vec<Value> = model
+        .policy
+        .as_path_lists
+        .values()
+        .map(|al| {
+            let members: Vec<&str> = al.entries.iter().map(|e| e.regex.as_str()).collect();
+            json!({ "as-path-set-name": al.name, "config": { "as-path-set-name": al.name, "as-path-set-member": members } })
+        })
+        .collect();
+    bgp_ds.list("as-path-sets", "as-path-set", asets);
+    Some(Value::Object(bgp_ds))
+}
+
+fn emit_policy_statement(idx: usize, stmt: &RoutePolicyStatement) -> Value {
+    let name = stmt
+        .name
+        .clone()
+        .unwrap_or_else(|| format!("term-{}", (idx + 1) * 10));
+    let conds = emit_policy_conditions(stmt);
+    let mut actions = Obj::new();
+    let result = match stmt.action {
+        RoutePolicyAction::Permit => "ACCEPT_ROUTE",
+        RoutePolicyAction::Deny => "REJECT_ROUTE",
+    };
+    actions.set("config", json!({ "policy-result": result }));
+    actions.non_empty(
+        "openconfig-bgp-policy:bgp-actions",
+        emit_policy_bgp_actions(stmt),
+    );
+    let mut obj = Obj::new();
+    obj.set("name", name.as_str());
+    obj.set("config", json!({ "name": name }));
+    obj.non_empty("conditions", conds);
+    obj.set("actions", actions);
+    Value::Object(obj)
+}
+
+fn put_single_cfg_opt(parent: &mut Obj, container: &str, field: &str, val: Option<&String>) {
+    if let Some(v) = val {
+        let mut cfg = Obj::new();
+        cfg.set(field, v.as_str());
+        parent.cfg(container, cfg);
+    }
+}
+
+fn emit_policy_conditions(stmt: &RoutePolicyStatement) -> Obj {
+    let mut conds = Obj::new();
+    if let Some(call) = &stmt.call_policy {
+        conds.set("config", json!({ "call-policy": call }));
+    }
+    if let Some((ps, opts)) = stmt
+        .match_prefix_lists
+        .first()
+        .map(|ps| (ps, "ANY"))
+        .or_else(|| stmt.match_not_prefix_lists.first().map(|ps| (ps, "INVERT")))
+    {
+        conds.set(
+            "match-prefix-set",
+            json!({ "config": { "prefix-set": ps, "match-set-options": opts } }),
+        );
+    }
+    put_single_cfg_opt(
+        &mut conds,
+        "match-interface",
+        "interface",
+        stmt.match_interfaces.first(),
+    );
+    let mut bgp_c = Obj::new();
+    put_single_cfg_opt(
+        &mut bgp_c,
+        "match-community-set",
+        "community-set",
+        stmt.match_communities.first(),
+    );
+    put_single_cfg_opt(
+        &mut bgp_c,
+        "match-as-path-set",
+        "as-path-set",
+        stmt.match_as_path_lists.first(),
+    );
+    conds.non_empty("openconfig-bgp-policy:bgp-conditions", bgp_c);
+    conds
+}
+
+fn emit_policy_bgp_actions(stmt: &RoutePolicyStatement) -> Obj {
+    let mut bgp_a_cfg = Obj::new();
+    bgp_a_cfg.opt("set-local-pref", stmt.set_local_preference);
+    bgp_a_cfg.opt("set-med", stmt.set_metric);
+    bgp_a_cfg.opt_d("set-next-hop", stmt.set_next_hop);
+    bgp_a_cfg.opt(
+        "set-route-origin",
+        stmt.set_origin.map(|orig| match orig {
+            BgpOrigin::Igp => "IGP",
+            BgpOrigin::Egp => "EGP",
+            BgpOrigin::Incomplete => "INCOMPLETE",
+        }),
+    );
+    let mut bgp_a = Obj::new();
+    bgp_a.non_empty("config", bgp_a_cfg);
+    if let Some(&asn) = stmt.set_as_path_prepend.first() {
+        bgp_a.set(
+            "set-as-path-prepend",
+            json!({ "config": { "asn": asn, "repeat-n": stmt.set_as_path_prepend.len() } }),
+        );
+    }
+    let comm_act = if !stmt.set_communities.is_empty() {
+        Some(("REPLACE", &stmt.set_communities))
+    } else if !stmt.add_communities.is_empty() {
+        Some(("ADD", &stmt.add_communities))
+    } else if !stmt.delete_communities.is_empty() {
+        Some(("REMOVE", &stmt.delete_communities))
+    } else {
+        None
+    };
+    if let Some((opt, comms)) = comm_act {
+        bgp_a.set(
+            "set-community",
+            json!({
+                "config": { "method": "INLINE", "options": opt },
+                "inline": { "config": { "communities": comms } }
+            }),
+        );
+    }
+    bgp_a
+}

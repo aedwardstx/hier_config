@@ -1,0 +1,562 @@
+{
+  "schema_version": 1,
+  "name": "dataplane_minesweeper_evpn_v6_mcdc",
+  "description": "Minesweeper symbolic route-policy analysis (violated_output_constraints across LP/MED/tag/origins/communities/AS-path/prefixes, IPv6 ACL + prefix-list, Junos multi-policy chains), EVPN Type-3/Type-5 with BGP recursive underlay, same-device cross-VRF NextVrf leak and RT-fallback remote VTEP VRF resolution, OSPFv3 IPv6 ECMP + VRF + BGPv6 outbound policy, and EIGRP redistribution.",
+  "require_identical_neutral_emit": false,
+  "devices": [
+    {
+      "name": "pol-rtr",
+      "platform": "CISCO_IOS",
+      "config": "hostname pol-rtr\nipv6 unicast-routing\nip prefix-list PL_V4_A seq 10 permit 10.100.0.0/16 le 24\nip prefix-list PL_V4_B seq 10 permit 10.100.1.0/24\nipv6 prefix-list PL_V6_A seq 10 permit 2001:db8:200::/40 le 64\nipv6 access-list ACL_V6_RM\n  permit ipv6 2001:db8:300::/48 any\nip community-list standard CL_MATCH permit 65100:100\nip community-list standard CL_DEL permit 65100:200\nip as-path access-list 10 permit ^65100_\nroute-map RM_VIOL_TEST permit 10\n  match ip address prefix-list PL_V4_A\n  match community CL_MATCH\n  set local-preference 200\n  set metric 50\n  set tag 15\n  set origin igp\n  set community 65001:100 additive\n  set as-path prepend 65001 65001\nroute-map RM_VIOL_TEST permit 20\n  match ip address prefix-list PL_V4_A\n  set local-preference 120\n  set metric 80\n  set tag 30\n  set origin incomplete\n  set community 65001:200\nroute-map RM_VIOL_TEST permit 30\n  match as-path 10\n  set local-preference 180\nroute-map RM_VIOL_TEST permit 40\n  set metric 99\nroute-map RM_V6_ACL_TEST permit 10\n  match ipv6 address ACL_V6_RM\n  set local-preference 220\nroute-map RM_V6_ACL_TEST permit 20\n  match ipv6 address prefix-list PL_V6_A\n  set local-preference 180\nroute-map RM_LP_KEEP permit 10\n  match ip address prefix-list PL_V4_A\nroute-map RM_LP_SET permit 10\n  match ip address prefix-list PL_V4_A\n  set local-preference 150\ninterface Loopback0\n  ip address 10.254.0.1 255.255.255.255\n  ipv6 address 2001:db8:fe::1/128\ninterface GigabitEthernet0/0\n  ip address 10.254.0.9 255.255.255.252\n  ipv6 address 2001:db8:fe00::1/64\n  ipv6 traffic-filter ACL_V6_RM in\nrouter bgp 65001\n  bgp router-id 10.254.0.1\n  neighbor PG_A peer-group\n  neighbor PG_A route-map RM_LP_KEEP in\n  neighbor PG_A route-map RM_LP_KEEP out\n  neighbor PG_B peer-group\n  neighbor PG_B route-map RM_LP_SET in\n  neighbor PG_B route-map RM_LP_KEEP out\n  neighbor 10.254.0.10 remote-as 65099\n  neighbor 10.254.0.10 route-map RM_VIOL_TEST in\n  neighbor 10.254.0.10 route-map RM_V6_ACL_TEST out\n"
+    },
+    {
+      "name": "junos-pol",
+      "platform": "JUNIPER_JUNOS",
+      "config": "set system host-name junos-pol\nset routing-options router-id 10.254.0.2\nset routing-options autonomous-system 65010\nset interfaces lo0 unit 0 family inet address 10.254.0.2/32\nset policy-options policy-statement P_CHAIN_1 term t1 from route-filter 10.100.1.0/24 exact\nset policy-options policy-statement P_CHAIN_1 term t1 then local-preference 200\nset policy-options policy-statement P_CHAIN_1 term t1 then accept\nset policy-options policy-statement P_CHAIN_2 term t1 then metric 40\nset policy-options policy-statement P_CHAIN_2 term t1 then accept\nset policy-options policy-statement P_CHAIN_3 term t1 then metric 80\nset policy-options policy-statement P_CHAIN_3 term t1 then accept\nset protocols bgp group PG_CHAIN_A type external\nset protocols bgp group PG_CHAIN_A import P_CHAIN_1\nset protocols bgp group PG_CHAIN_A import P_CHAIN_2\nset protocols bgp group PG_CHAIN_A export P_CHAIN_1\nset protocols bgp group PG_CHAIN_A export P_CHAIN_2\nset protocols bgp group PG_CHAIN_A neighbor 10.254.1.2 peer-as 65020\nset protocols bgp group PG_CHAIN_B type external\nset protocols bgp group PG_CHAIN_B import P_CHAIN_1\nset protocols bgp group PG_CHAIN_B import P_CHAIN_3\nset protocols bgp group PG_CHAIN_B export P_CHAIN_1\nset protocols bgp group PG_CHAIN_B export P_CHAIN_2\nset protocols bgp group PG_CHAIN_B neighbor 10.254.1.6 peer-as 65021\n"
+    },
+    {
+      "name": "evpn-spine",
+      "platform": "ARISTA_EOS",
+      "config": "hostname evpn-spine\ninterface Loopback0\n  ip address 10.255.1.254/32\ninterface Ethernet1\n  no switchport\n  ip address 10.1.1.1/30\ninterface Ethernet2\n  no switchport\n  ip address 10.1.2.1/30\ninterface Ethernet3\n  no switchport\n  ip address 10.1.3.1/30\nrouter bgp 65000\n  router-id 10.255.1.254\n  neighbor 10.1.1.2 remote-as 65001\n  neighbor 10.1.2.2 remote-as 65002\n  neighbor 10.1.3.2 remote-as 65003\n  network 10.255.1.254/32\n"
+    },
+    {
+      "name": "vtep-1",
+      "platform": "ARISTA_EOS",
+      "config": "hostname vtep-1\nvlan 10\n  name APP_V10\nvlan 20\n  name APP_V20\nvrf instance TENANT_A\n  rd 10.255.1.1:50001\n  route-target import 65000:500\n  route-target export 65000:500\nvrf instance TENANT_B\n  rd 10.255.1.1:50002\n  route-target import 65000:500\n  route-target import 65000:600\n  route-target export 65000:600\ninterface Ethernet1\n  no switchport\n  ip address 10.1.1.2/30\ninterface Loopback1\n  ip address 10.255.1.1/32\ninterface Loopback10\n  vrf TENANT_A\n  ip address 10.101.1.1/32\ninterface Loopback20\n  vrf TENANT_B\n  ip address 10.102.1.1/32\ninterface Vlan10\n  vrf TENANT_A\n  ip address 10.101.10.1/24\ninterface Vxlan1\n  vxlan source-interface Loopback1\n  vxlan udp-port 4789\n  vxlan vlan 10 vni 10010\n  vxlan vlan 20 vni 10020\n  vxlan vrf TENANT_A vni 50001\n  vxlan vrf TENANT_B vni 50002\nip routing vrf TENANT_A\nip routing vrf TENANT_B\nrouter bgp 65001\n  router-id 10.255.1.1\n  vlan 10\n    rd 10.255.1.1:10010\n    route-target both 65000:10010\n    redistribute learned\n  vlan 20\n    rd 10.255.1.1:10020\n    route-target both 65000:10020\n    redistribute learned\n  neighbor 10.1.1.1 remote-as 65000\n  neighbor 10.255.1.2 remote-as 65002\n  neighbor 10.255.1.2 update-source Loopback1\n  neighbor 10.255.1.2 ebgp-multihop 3\n  neighbor 10.255.1.3 remote-as 65003\n  neighbor 10.255.1.3 update-source Loopback1\n  neighbor 10.255.1.3 ebgp-multihop 3\n  network 10.255.1.1/32\n  vrf TENANT_A\n    rd 10.255.1.1:50001\n    route-target import evpn 65000:500\n    route-target export evpn 65000:500\n    redistribute connected\n  vrf TENANT_B\n    rd 10.255.1.1:50002\n    route-target import evpn 65000:500\n    route-target import evpn 65000:600\n    route-target export evpn 65000:600\n    redistribute connected\n"
+    },
+    {
+      "name": "vtep-2",
+      "platform": "ARISTA_EOS",
+      "config": "hostname vtep-2\nvlan 10\n  name APP_V10\nvrf instance TENANT_A\n  rd 10.255.1.2:50099\n  route-target import 65000:500\n  route-target export 65000:500\ninterface Ethernet1\n  no switchport\n  ip address 10.1.2.2/30\ninterface Loopback1\n  ip address 10.255.1.2/32\ninterface Loopback10\n  vrf TENANT_A\n  ip address 10.101.2.1/32\ninterface Vlan10\n  vrf TENANT_A\n  ip address 10.101.10.2/24\ninterface Vxlan1\n  vxlan source-interface Loopback1\n  vxlan udp-port 4789\n  vxlan vlan 10 vni 10010\n  vxlan vrf TENANT_A vni 50099\nip routing vrf TENANT_A\nrouter bgp 65002\n  router-id 10.255.1.2\n  vlan 10\n    rd 10.255.1.2:10010\n    route-target both 65000:10010\n    redistribute learned\n  neighbor 10.1.2.1 remote-as 65000\n  neighbor 10.255.1.1 remote-as 65001\n  neighbor 10.255.1.1 update-source Loopback1\n  neighbor 10.255.1.1 ebgp-multihop 3\n  neighbor 10.255.1.3 remote-as 65003\n  neighbor 10.255.1.3 update-source Loopback1\n  neighbor 10.255.1.3 ebgp-multihop 3\n  network 10.255.1.2/32\n  vrf TENANT_A\n    rd 10.255.1.2:50099\n    route-target import evpn 65000:500\n    route-target export evpn 65000:500\n    redistribute connected\n"
+    },
+    {
+      "name": "vtep-3",
+      "platform": "ARISTA_EOS",
+      "config": "hostname vtep-3\nvlan 20\n  name APP_V20\nvrf instance TENANT_A\n  rd 10.255.1.3:50001\n  route-target import 65000:500\n  route-target export 65000:500\ninterface Ethernet1\n  no switchport\n  ip address 10.1.3.2/30\ninterface Loopback1\n  ip address 10.255.1.3/32\ninterface Loopback10\n  vrf TENANT_A\n  ip address 10.101.3.1/32\ninterface Vlan20\n  vrf TENANT_A\n  ip address 10.101.20.1/24\ninterface Vxlan1\n  vxlan source-interface Loopback1\n  vxlan udp-port 4789\n  vxlan vlan 20 vni 10020\n  vxlan vrf TENANT_A vni 50001\nip routing vrf TENANT_A\nrouter bgp 65003\n  router-id 10.255.1.3\n  vlan 20\n    rd 10.255.1.3:10020\n    route-target both 65000:10020\n    redistribute learned\n  neighbor 10.1.3.1 remote-as 65000\n  neighbor 10.255.1.1 remote-as 65001\n  neighbor 10.255.1.1 update-source Loopback1\n  neighbor 10.255.1.1 ebgp-multihop 3\n  neighbor 10.255.1.2 remote-as 65002\n  neighbor 10.255.1.2 update-source Loopback1\n  neighbor 10.255.1.2 ebgp-multihop 3\n  network 10.255.1.3/32\n  vrf TENANT_A\n    rd 10.255.1.3:50001\n    route-target import evpn 65000:500\n    route-target export evpn 65000:500\n    redistribute connected\n"
+    },
+    {
+      "name": "v6-r1",
+      "platform": "CISCO_IOS",
+      "config": "hostname v6-r1\nipv6 unicast-routing\nvrf definition V6CUST\n  rd 65401:10\nipv6 prefix-list PL_BGP6_OUT seq 10 permit 2001:db8:aaaa::/48\nroute-map RM_BGP6_OUT permit 10\n  match ipv6 address prefix-list PL_BGP6_OUT\n  set metric 42\ninterface Loopback0\n  ipv6 address 2001:db8:ffff::1/128\n  ipv6 ospf 1 area 0\ninterface Loopback10\n  ipv6 address 2001:db8:aaaa::1/48\ninterface GigabitEthernet0/0\n  ipv6 address 2001:db8:12::1/64\n  ipv6 ospf 1 area 0\ninterface GigabitEthernet0/1\n  ipv6 address 2001:db8:13::1/64\n  ipv6 ospf 1 area 0\ninterface GigabitEthernet0/2\n  vrf forwarding V6CUST\n  ipv6 address 2001:db8:c12::1/64\n  ipv6 ospf 2 area 0\nipv6 router ospf 1\n  router-id 10.6.0.1\nipv6 router ospf 2 vrf V6CUST\n  router-id 10.6.1.1\nrouter bgp 65401\n  bgp router-id 10.6.0.1\n  neighbor 2001:db8:12::2 remote-as 65402\n  address-family ipv6 unicast\n    network 2001:db8:aaaa::/48\n    neighbor 2001:db8:12::2 activate\n    neighbor 2001:db8:12::2 route-map RM_BGP6_OUT out\n  exit-address-family\n"
+    },
+    {
+      "name": "v6-r2",
+      "platform": "CISCO_IOS",
+      "config": "hostname v6-r2\nipv6 unicast-routing\nvrf definition V6CUST\n  rd 65402:10\ninterface Loopback0\n  ipv6 address 2001:db8:ffff::2/128\n  ipv6 ospf 1 area 0\ninterface GigabitEthernet0/0\n  ipv6 address 2001:db8:12::2/64\n  ipv6 ospf 1 area 0\ninterface GigabitEthernet0/1\n  ipv6 address 2001:db8:24::1/64\n  ipv6 ospf 1 area 0\ninterface GigabitEthernet0/2\n  vrf forwarding V6CUST\n  ipv6 address 2001:db8:c12::2/64\n  ipv6 ospf 2 area 0\nipv6 router ospf 1\n  router-id 10.6.0.2\nipv6 router ospf 2 vrf V6CUST\n  router-id 10.6.1.2\nrouter bgp 65402\n  bgp router-id 10.6.0.2\n  neighbor 2001:db8:12::1 remote-as 65401\n  address-family ipv6 unicast\n    neighbor 2001:db8:12::1 activate\n  exit-address-family\n"
+    },
+    {
+      "name": "v6-r3",
+      "platform": "CISCO_IOS",
+      "config": "hostname v6-r3\nipv6 unicast-routing\ninterface Loopback0\n  ipv6 address 2001:db8:ffff::3/128\n  ipv6 ospf 1 area 0\ninterface GigabitEthernet0/0\n  ipv6 address 2001:db8:13::2/64\n  ipv6 ospf 1 area 0\ninterface GigabitEthernet0/1\n  ipv6 address 2001:db8:34::1/64\n  ipv6 ospf 1 area 0\nipv6 router ospf 1\n  router-id 10.6.0.3\n"
+    },
+    {
+      "name": "v6-r4",
+      "platform": "CISCO_IOS",
+      "config": "hostname v6-r4\nipv6 unicast-routing\ninterface Loopback0\n  ipv6 address 2001:db8:ffff::4/128\n  ipv6 ospf 1 area 0\ninterface GigabitEthernet0/0\n  ipv6 address 2001:db8:24::2/64\n  ipv6 ospf 1 area 0\ninterface GigabitEthernet0/1\n  ipv6 address 2001:db8:34::2/64\n  ipv6 ospf 1 area 0\nipv6 router ospf 1\n  router-id 10.6.0.4\n"
+    },
+    {
+      "name": "eigrp-1",
+      "platform": "CISCO_IOS",
+      "config": "hostname eigrp-1\ninterface Loopback0\n  ip address 10.60.0.1 255.255.255.255\ninterface GigabitEthernet0/0\n  ip address 10.60.12.1 255.255.255.252\nip route 10.61.0.0 255.255.255.0 Null0\nrouter eigrp 100\n  network 10.60.0.0\n  redistribute connected\n  redistribute static\n"
+    },
+    {
+      "name": "eigrp-2",
+      "platform": "CISCO_IOS",
+      "config": "hostname eigrp-2\ninterface Loopback0\n  ip address 10.60.0.2 255.255.255.255\ninterface GigabitEthernet0/0\n  ip address 10.60.12.2 255.255.255.252\nrouter eigrp 100\n  network 10.60.0.0\n"
+    }
+  ],
+  "checks": [
+    {
+      "question": "search_route_policies",
+      "params": {
+        "nodes": [
+          "pol-rtr"
+        ],
+        "policies": [
+          "RM_VIOL_TEST"
+        ],
+        "action": "permit",
+        "input_constraints": {
+          "prefixes": [
+            {
+              "prefix": "10.100.0.0/16",
+              "min_len": 16,
+              "max_len": 24
+            }
+          ]
+        },
+        "violated_output_constraints": {
+          "local_preference": {
+            "start": 200,
+            "end": 200
+          }
+        }
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "question": "search_route_policies",
+      "params": {
+        "nodes": [
+          "pol-rtr"
+        ],
+        "policies": [
+          "RM_VIOL_TEST"
+        ],
+        "action": "permit",
+        "input_constraints": {
+          "prefixes": [
+            {
+              "prefix": "10.100.0.0/16",
+              "min_len": 16,
+              "max_len": 24
+            }
+          ]
+        },
+        "violated_output_constraints": {
+          "med": {
+            "start": 50,
+            "end": 50
+          }
+        }
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "question": "search_route_policies",
+      "params": {
+        "nodes": [
+          "pol-rtr"
+        ],
+        "policies": [
+          "RM_VIOL_TEST"
+        ],
+        "action": "permit",
+        "input_constraints": {
+          "prefixes": [
+            {
+              "prefix": "10.100.0.0/16",
+              "min_len": 16,
+              "max_len": 24
+            }
+          ]
+        },
+        "violated_output_constraints": {
+          "tag": {
+            "start": 15,
+            "end": 15
+          }
+        }
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "question": "search_route_policies",
+      "params": {
+        "nodes": [
+          "pol-rtr"
+        ],
+        "policies": [
+          "RM_VIOL_TEST"
+        ],
+        "action": "permit",
+        "input_constraints": {
+          "prefixes": [
+            {
+              "prefix": "10.100.0.0/16",
+              "min_len": 16,
+              "max_len": 24
+            }
+          ]
+        },
+        "violated_output_constraints": {
+          "origins": [
+            "igp"
+          ]
+        }
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "question": "search_route_policies",
+      "params": {
+        "nodes": [
+          "pol-rtr"
+        ],
+        "policies": [
+          "RM_VIOL_TEST"
+        ],
+        "action": "permit",
+        "input_constraints": {
+          "prefixes": [
+            {
+              "prefix": "10.100.0.0/16",
+              "min_len": 16,
+              "max_len": 24
+            }
+          ]
+        },
+        "violated_output_constraints": {
+          "required_communities": [
+            "65001:100"
+          ],
+          "forbidden_communities": [
+            "65001:200"
+          ]
+        }
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "question": "search_route_policies",
+      "params": {
+        "nodes": [
+          "pol-rtr"
+        ],
+        "policies": [
+          "RM_VIOL_TEST"
+        ],
+        "action": "permit",
+        "input_constraints": {
+          "prefixes": [
+            {
+              "prefix": "10.100.0.0/16",
+              "min_len": 16,
+              "max_len": 24
+            }
+          ]
+        },
+        "violated_output_constraints": {
+          "as_path_regex": "^65001 65001 65100$",
+          "as_path_length": {
+            "start": 3,
+            "end": 3
+          }
+        }
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "question": "search_route_policies",
+      "params": {
+        "nodes": [
+          "pol-rtr"
+        ],
+        "policies": [
+          "RM_VIOL_TEST"
+        ],
+        "action": "permit",
+        "input_constraints": {
+          "prefixes": [
+            {
+              "prefix": "10.100.0.0/16",
+              "min_len": 16,
+              "max_len": 24
+            }
+          ]
+        },
+        "violated_output_constraints": {
+          "prefixes": [
+            {
+              "prefix": "10.100.1.0/24",
+              "min_len": 24,
+              "max_len": 24
+            }
+          ]
+        }
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "question": "search_route_policies",
+      "params": {
+        "nodes": [
+          "pol-rtr"
+        ],
+        "policies": [
+          "RM_V6_ACL_TEST"
+        ],
+        "action": "permit",
+        "input_constraints": {
+          "prefixes": [
+            {
+              "prefix": "2001:db8::/32",
+              "min_len": 32,
+              "max_len": 64
+            }
+          ]
+        },
+        "output_constraints": {
+          "local_preference": {
+            "start": 220,
+            "end": 220
+          }
+        }
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "question": "search_route_policies",
+      "params": {
+        "nodes": [
+          "pol-rtr"
+        ],
+        "policies": [
+          "RM_LP_KEEP"
+        ],
+        "action": "permit",
+        "input_constraints": {
+          "prefixes": [
+            {
+              "prefix": "10.100.0.0/16",
+              "min_len": 16,
+              "max_len": 24
+            }
+          ],
+          "local_preference": {
+            "start": 100,
+            "end": 200
+          }
+        },
+        "output_constraints": {
+          "local_preference": {
+            "start": 150,
+            "end": 250
+          }
+        }
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "question": "compare_route_policies",
+      "params": {
+        "nodes": [
+          "pol-rtr"
+        ],
+        "policy_a": "RM_LP_KEEP",
+        "policy_b": "RM_LP_SET"
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "question": "compare_peer_group_policies",
+      "params": {
+        "nodes": [
+          "pol-rtr"
+        ],
+        "peer_group_a": "PG_A",
+        "peer_group_b": "PG_B",
+        "direction": "in"
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "question": "compare_peer_group_policies",
+      "params": {
+        "nodes": [
+          "pol-rtr"
+        ],
+        "peer_group_a": "PG_A",
+        "peer_group_b": "PG_B",
+        "direction": "out"
+      },
+      "expect": {
+        "row_count": 0
+      }
+    },
+    {
+      "question": "evpn_rib",
+      "params": {
+        "nodes": [
+          "vtep-1"
+        ]
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "question": "vxlan_edges",
+      "params": {},
+      "expect": {
+        "min_rows": 2
+      }
+    },
+    {
+      "question": "evpn_l3_vni_properties",
+      "params": {},
+      "expect": {
+        "min_rows": 3
+      }
+    },
+    {
+      "question": "routes",
+      "params": {
+        "nodes": [
+          "vtep-1"
+        ],
+        "vrfs": [
+          "TENANT_B"
+        ],
+        "network": "10.101.1.1/32"
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "question": "routes",
+      "params": {
+        "nodes": [
+          "vtep-1"
+        ],
+        "vrfs": [
+          "TENANT_A"
+        ],
+        "network": "10.101.2.1/32"
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "question": "traceroute",
+      "params": {
+        "start_node": "vtep-1",
+        "start_vrf": "TENANT_A",
+        "src_ip": "10.101.1.1",
+        "dst_ip": "10.101.2.1",
+        "ip_protocol": "icmp"
+      },
+      "expect": {
+        "disposition": "accepted"
+      }
+    },
+    {
+      "question": "routes",
+      "params": {
+        "nodes": [
+          "v6-r1"
+        ],
+        "network": "2001:db8:ffff::4/128"
+      },
+      "expect": {
+        "min_rows": 2
+      }
+    },
+    {
+      "question": "routes",
+      "params": {
+        "nodes": [
+          "v6-r2"
+        ],
+        "network": "2001:db8:aaaa::/48"
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "question": "eigrp_edges",
+      "params": {},
+      "expect": {
+        "min_rows": 2
+      }
+    },
+    {
+      "question": "routes",
+      "params": {
+        "nodes": [
+          "eigrp-2"
+        ],
+        "network": "10.61.0.0/24"
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    }
+  ],
+  "perturbations": [
+    {
+      "id": "align_pg_b_inbound_policy",
+      "condition": "Pointing PG_B inbound to RM_LP_KEEP makes PG_A and PG_B inbound policies equivalent",
+      "replace_cli": {
+        "device": "pol-rtr",
+        "target": "  neighbor PG_B route-map RM_LP_SET in",
+        "replacement": "  neighbor PG_B route-map RM_LP_KEEP in"
+      },
+      "checks": [
+        {
+          "question": "compare_peer_group_policies",
+          "params": {
+            "nodes": [
+              "pol-rtr"
+            ],
+            "peer_group_a": "PG_A",
+            "peer_group_b": "PG_B",
+            "direction": "in"
+          },
+          "expect": {
+            "row_count": 0
+          }
+        }
+      ]
+    },
+    {
+      "id": "evpn_remove_tenant_b_import_rt",
+      "condition": "Removing 65000:500 import RT on TENANT_B stops same-device cross-VRF EVPN Type-5 leak",
+      "replace_cli": {
+        "device": "vtep-1",
+        "target": "  route-target import 65000:500\n  route-target import 65000:600\n",
+        "replacement": "  route-target import 65000:600\n"
+      },
+      "replace_clis": [
+        {
+          "device": "vtep-1",
+          "target": "    route-target import evpn 65000:500\n    route-target import evpn 65000:600\n",
+          "replacement": "    route-target import evpn 65000:600\n"
+        }
+      ],
+      "checks": [
+        {
+          "question": "routes",
+          "params": {
+            "nodes": [
+              "vtep-1"
+            ],
+            "vrfs": [
+              "TENANT_B"
+            ]
+          },
+          "expect": {
+            "excludes_prefixes": [
+              "10.101.1.1/32"
+            ]
+          }
+        }
+      ]
+    }
+  ]
+}

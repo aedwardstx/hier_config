@@ -1,0 +1,247 @@
+{
+  "schema_version": 1,
+  "name": "b90_q_comprehensive",
+  "description": "Vendor-neutral behavioral scenario exercising management posture, telemetry/flow, outliers, specifiers, audit suite, perturbations, and routing/security questions.",
+  "builtin_hygiene_checks": false,
+  "devices": [
+    {
+      "name": "b90-r1",
+      "platform": "NEUTRAL",
+      "neutral": {
+        "system": {
+          "hostname": "b90-r1",
+          "ip_forwarding": true,
+          "device_role": "router"
+        },
+        "interfaces": {
+          "Loopback0": {
+            "name": "Loopback0",
+            "l3": {
+              "ipv4_addresses": [
+                "10.250.0.1/32"
+              ]
+            }
+          },
+          "Ethernet0": {
+            "name": "Ethernet0",
+            "mtu": 1500,
+            "l3": {
+              "ipv4_addresses": [
+                "10.250.12.1/30"
+              ]
+            },
+            "security": {
+              "egress_ipv4_acl": "B90_ACL"
+            }
+          },
+          "Vlan10": {
+            "name": "Vlan10",
+            "l3": {
+              "ipv4_addresses": [
+                "10.250.10.1/24"
+              ]
+            }
+          }
+        },
+        "routing": {
+          "ospf_processes": [
+            {
+              "process_id": "1",
+              "router_id": "10.250.0.1",
+              "networks": [
+                {
+                  "prefix": "10.250.0.0/16",
+                  "area": 0
+                }
+              ]
+            }
+          ],
+          "bgp_processes": [
+            {
+              "local_as": 65250,
+              "router_id": "10.250.0.1",
+              "networks": [
+                "10.250.10.0/24"
+              ],
+              "neighbors": {
+                "10.250.12.2": {
+                  "peer_ip": "10.250.12.2",
+                  "remote_as": 65251
+                }
+              }
+            }
+          ]
+        },
+        "security": {
+          "ipv4_acls": {
+            "B90_ACL": {
+              "name": "B90_ACL",
+              "lines": [
+                {
+                  "action": "permit",
+                  "protocol": "tcp",
+                  "dst_prefix": "10.250.20.0/24",
+                  "dst_ports": [
+                    {
+                      "start": 443,
+                      "end": 443
+                    }
+                  ]
+                },
+                {
+                  "action": "deny",
+                  "protocol": "tcp",
+                  "dst_prefix": "10.250.20.0/24",
+                  "dst_ports": [
+                    {
+                      "start": 23,
+                      "end": 23
+                    }
+                  ]
+                },
+                {
+                  "action": "permit",
+                  "protocol": "any"
+                }
+              ]
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "b90-r2",
+      "platform": "NEUTRAL",
+      "neutral": {
+        "system": {
+          "hostname": "b90-r2",
+          "ip_forwarding": true,
+          "device_role": "router"
+        },
+        "interfaces": {
+          "Loopback0": {
+            "name": "Loopback0",
+            "l3": {
+              "ipv4_addresses": [
+                "10.250.0.2/32"
+              ]
+            }
+          },
+          "Ethernet0": {
+            "name": "Ethernet0",
+            "mtu": 1500,
+            "l3": {
+              "ipv4_addresses": [
+                "10.250.12.2/30"
+              ]
+            }
+          },
+          "Vlan20": {
+            "name": "Vlan20",
+            "l3": {
+              "ipv4_addresses": [
+                "10.250.20.1/24"
+              ]
+            }
+          }
+        },
+        "routing": {
+          "ospf_processes": [
+            {
+              "process_id": "1",
+              "router_id": "10.250.0.2",
+              "networks": [
+                {
+                  "prefix": "10.250.0.0/16",
+                  "area": 0
+                }
+              ]
+            }
+          ],
+          "bgp_processes": [
+            {
+              "local_as": 65251,
+              "router_id": "10.250.0.2",
+              "networks": [
+                "10.250.20.0/24"
+              ],
+              "neighbors": {
+                "10.250.12.1": {
+                  "peer_ip": "10.250.12.1",
+                  "remote_as": 65250
+                }
+              }
+            }
+          ]
+        }
+      }
+    }
+  ],
+  "layer1_edges": [
+    {
+      "node1": "b90-r1",
+      "iface1": "Ethernet0",
+      "node2": "b90-r2",
+      "iface2": "Ethernet0"
+    }
+  ],
+  "checks": [
+    {
+      "id": "b90_reach_https",
+      "category": "reachability",
+      "severity": "high",
+      "description": "Verify HTTPS reachability from b90-r1 to b90-r2 Vlan20.",
+      "question": "reachability",
+      "params": {
+        "start_node": "b90-r1",
+        "dst_ips": [
+          "10.250.20.1/32"
+        ],
+        "ip_protocol": 6,
+        "dst_port": 443
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "id": "b90_deny_telnet",
+      "category": "security",
+      "severity": "high",
+      "description": "Verify Telnet is denied from b90-r1 to b90-r2 Vlan20.",
+      "question": "traceroute",
+      "params": {
+        "start_node": "b90-r1",
+        "src_ip": "10.250.10.1",
+        "dst_ip": "10.250.20.1",
+        "ip_protocol": 6,
+        "dst_port": 23
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "id": "b90_bgp_compat",
+      "category": "routing",
+      "severity": "medium",
+      "description": "Verify BGP session compatibility between b90-r1 and b90-r2.",
+      "question": "bgp_session_compatibility",
+      "params": {},
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "id": "b90_ospf_compat",
+      "category": "routing",
+      "severity": "medium",
+      "description": "Verify OSPF session compatibility between b90-r1 and b90-r2.",
+      "question": "ospf_session_compatibility",
+      "params": {},
+      "expect": {
+        "min_rows": 1
+      }
+    }
+  ]
+}

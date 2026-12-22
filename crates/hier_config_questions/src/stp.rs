@@ -1,0 +1,173 @@
+//! Spanning Tree Protocol (STP / RSTP / MSTP) topology verification question
+//! and assertion helpers.
+//!
+//! - [`StpTopologyQuestion`]: returns per-VLAN elected root bridges, switchport
+//!   roles (`root`, `designated`, `blocked`), forwarding status, and root path
+//!   costs.
+//! - [`assert_stp_root_bridge`]: asserts the elected root bridge for a VLAN.
+//! - [`assert_stp_port_state`]: asserts the STP port role for a `(vlan, node, interface)`.
+
+use hier_config_dataplane::Dataplane;
+use hier_config_questions_core::{answer_columns, answer_row, define_question};
+use hier_config_topology::{NetworkSnapshot, StpPortRole, StpTopology};
+
+use crate::answer::{AnswerRow, AnswerTable, AnswerValue};
+use crate::assertions::AssertionResult;
+
+define_question! {
+    /// Batfish-analogous STP topology question reporting per-VLAN root bridge
+    /// election, switchport roles (`root`, `designated`, `blocked`), and root path costs.
+    pub struct StpTopologyQuestion {
+        /// Optional VLAN ID filter (empty inspects all STP-participating VLANs).
+        vlans: Vec<u16> => set with_vlans,
+        /// Optional switch node name filter (empty inspects all switches).
+        nodes: Vec<String> => set with_nodes,
+    }
+}
+
+impl StpTopologyQuestion {
+    /// Executes the STP topology query directly against `snapshot`.
+    #[must_use]
+    pub fn execute(&self, snapshot: &NetworkSnapshot) -> AnswerTable {
+        let l2 = snapshot.synthesize_layer2();
+        self.build_table(l2.stp())
+    }
+
+    /// Executes the STP topology query using the already-synthesized topology in `dataplane`.
+    #[must_use]
+    pub fn execute_on_dataplane(&self, dataplane: &Dataplane) -> AnswerTable {
+        self.build_table(&dataplane.topology().stp)
+    }
+
+    fn build_table(&self, stp: &StpTopology) -> AnswerTable {
+        let columns = answer_columns! {
+            "vlan": Int, "root_bridge": Str, "root_bridge_priority": Int, "node": Str,
+            "interface": Str, "role": Str, "forwarding": Bool, "path_cost": Int,
+            "port_cost": Int, "port_priority": Int, "peer_node": Str,
+            "peer_interface": Str,
+        };
+
+        let mut rows = Vec::new();
+        for (&vlan_id, vlan_topo) in stp.vlans() {
+            if !self.vlans.is_empty() && !self.vlans.contains(&vlan_id) {
+                continue;
+            }
+            for port in vlan_topo.ports.values() {
+                if !self.nodes.is_empty() && !self.nodes.iter().any(|n| n == &port.node) {
+                    continue;
+                }
+                rows.push(answer_row! {
+                    "vlan" => i64::from(vlan_id),
+                    "root_bridge" => vlan_topo.root_bridge.as_str(),
+                    "root_bridge_priority" => i64::from(vlan_topo.root_bridge_priority),
+                    "node" => port.node.as_str(),
+                    "interface" => port.interface.as_str(),
+                    "role" => port.role.as_str(),
+                    "forwarding" => port.role.is_forwarding(),
+                    "path_cost" => i64::from(port.path_cost),
+                    "port_cost" => i64::from(port.port_cost),
+                    "port_priority" => i64::from(port.port_priority),
+                    "peer_node" => port.peer_node.clone(),
+                    "peer_interface" => port.peer_interface.clone(),
+                });
+            }
+        }
+
+        AnswerTable::new("stp_topology", columns).with_rows(rows)
+    }
+}
+
+fn assert_stp_column(
+    assertion_name: &str,
+    matching: &[&AnswerRow],
+    column: &str,
+    expected: &str,
+    empty_msg: String,
+    pass_msg: String,
+    fail_prefix: &str,
+) -> AssertionResult {
+    if matching.is_empty() {
+        return AssertionResult::fail(assertion_name, empty_msg, Vec::new());
+    }
+
+    let failing: Vec<AnswerRow> = matching
+        .iter()
+        .filter(|row| row.get(column).and_then(AnswerValue::as_str) != Some(expected))
+        .map(|row| (*row).clone())
+        .collect();
+
+    if failing.is_empty() {
+        AssertionResult::pass(assertion_name, pass_msg)
+    } else {
+        let observed = failing[0]
+            .get(column)
+            .and_then(AnswerValue::as_str)
+            .unwrap_or("<missing>");
+        AssertionResult::fail(
+            assertion_name,
+            format!("{fail_prefix} '{expected}', observed '{observed}'"),
+            failing,
+        )
+    }
+}
+
+/// Asserts that `table` (produced by [`StpTopologyQuestion`]) reports `expected_root`
+/// as the elected root bridge for `vlan`.
+#[must_use]
+pub fn assert_stp_root_bridge(
+    table: &AnswerTable,
+    vlan: u16,
+    expected_root: &str,
+) -> AssertionResult {
+    let target_vlan = i64::from(vlan);
+    let vlan_rows: Vec<&AnswerRow> = table
+        .rows()
+        .iter()
+        .filter(|row| row.get("vlan").and_then(AnswerValue::as_i64) == Some(target_vlan))
+        .collect();
+
+    assert_stp_column(
+        "assert_stp_root_bridge",
+        &vlan_rows,
+        "root_bridge",
+        expected_root,
+        format!("no STP rows found for VLAN {vlan} (expected root '{expected_root}')"),
+        format!("VLAN {vlan} elected root bridge '{expected_root}'"),
+        &format!("VLAN {vlan} expected root bridge"),
+    )
+}
+
+/// Asserts that `table` (produced by [`StpTopologyQuestion`]) reports `expected_role`
+/// for `(vlan, node, interface)`.
+#[must_use]
+pub fn assert_stp_port_state(
+    table: &AnswerTable,
+    vlan: u16,
+    node: &str,
+    interface: &str,
+    expected_role: StpPortRole,
+) -> AssertionResult {
+    let target_vlan = i64::from(vlan);
+    let expected_str = expected_role.as_str();
+    let matching: Vec<&AnswerRow> = table
+        .rows()
+        .iter()
+        .filter(|row| {
+            row.get("vlan").and_then(AnswerValue::as_i64) == Some(target_vlan)
+                && row.get("node").and_then(AnswerValue::as_str) == Some(node)
+                && row.get("interface").and_then(AnswerValue::as_str) == Some(interface)
+        })
+        .collect();
+
+    assert_stp_column(
+        "assert_stp_port_state",
+        &matching,
+        "role",
+        expected_str,
+        format!(
+            "no STP port row found for VLAN {vlan} on {node}[{interface}] (expected '{expected_str}')"
+        ),
+        format!("VLAN {vlan} port {node}[{interface}] has role '{expected_str}'"),
+        &format!("VLAN {vlan} port {node}[{interface}] expected role"),
+    )
+}

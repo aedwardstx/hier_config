@@ -294,6 +294,16 @@ impl Tree {
     /// A rule with empty `match_rules` matches the root's empty lineage, which
     /// is how a driver opts the top level into duplicates (#215).
     pub fn is_duplicate_child_allowed(&self, parent_id: NodeId) -> bool {
+        if !self.driver.rules.parent_allows_duplicate_child.is_empty() {
+            let parent_text = (parent_id != self.root)
+                .then(|| self.arena.get(parent_id).map(|n| n.text.as_ref()))
+                .flatten();
+            if crate::platforms::platform_ops(self.driver.platform)
+                .allows_duplicate_child(parent_text)
+            {
+                return true;
+            }
+        }
         self.driver
             .rules
             .parent_allows_duplicate_child
@@ -1043,13 +1053,20 @@ impl Tree {
 
     /// Sets the text of a node and rebuilds its parent's text mapping.
     pub fn set_text(&mut self, node_id: NodeId, new_text: &str) {
+        self.set_text_raw(node_id, new_text);
+        if let Some(parent_id) = self.arena[node_id].parent {
+            self.rebuild_children_mapping(parent_id);
+        }
+    }
+
+    /// Sets the text of a node without rebuilding its parent's text mapping.
+    ///
+    /// Callers updating multiple siblings under the same parent must call
+    /// [`Self::rebuild_children_mapping`] on that parent after the batch so
+    /// text-based child lookups remain consistent.
+    pub(crate) fn set_text_raw(&mut self, node_id: NodeId, new_text: &str) {
         let trimmed = new_text.trim();
         self.arena[node_id].text = Arc::from(trimmed);
-        if let Some(parent_id) = self.arena[node_id].parent {
-            let mut parent_children = std::mem::take(&mut self.arena[parent_id].children);
-            parent_children.rebuild_mapping(&self.arena);
-            self.arena[parent_id].children = parent_children;
-        }
     }
 
     /// Sets `order_weight` on all descendant nodes based on driver ordering rules.

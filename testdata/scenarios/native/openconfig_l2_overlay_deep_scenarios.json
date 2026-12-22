@@ -1,0 +1,128 @@
+{
+  "schema_version": 1,
+  "name": "openconfig_l2_overlay_deep_scenarios",
+  "description": "Comprehensive declarative OpenConfig JSON + L2/LAG/SVI/FHRP/Linux scenario exercising openconfig_codecs, layer2 switchport inheritance, extended-VLAN SVI status, VTP transparent, FHRP L2-domain scoping, and Linux iptables/ip-rule/tc parsing.",
+  "provenance": {
+    "source": "native",
+    "license": "Apache-2.0"
+  },
+  "require_identical_neutral_emit": false,
+  "devices": [
+    {
+      "name": "oc-spine1",
+      "platform": "OPENCONFIG",
+      "config": "{\"openconfig-system:system\":{\"config\":{\"hostname\":\"oc-spine1\"},\"ntp\":{\"servers\":{\"server\":[{\"address\":\"192.0.2.123\"}]}},\"dns\":{\"servers\":{\"server\":[{\"address\":\"192.0.2.53\"}]}}},\"openconfig-interfaces:interfaces\":{\"interface\":[{\"name\":\"Loopback0\",\"config\":{\"name\":\"Loopback0\",\"enabled\":true,\"description\":\"Router Loopback\"},\"subinterfaces\":{\"subinterface\":[{\"index\":0,\"openconfig-if-ip:ipv4\":{\"addresses\":{\"address\":[{\"ip\":\"10.250.0.1\",\"config\":{\"ip\":\"10.250.0.1\",\"prefix-length\":32}}]}}}]}},{\"name\":\"Ethernet1\",\"config\":{\"name\":\"Ethernet1\",\"enabled\":true,\"mtu\":9000},\"subinterfaces\":{\"subinterface\":[{\"index\":0,\"openconfig-if-ip:ipv4\":{\"addresses\":{\"address\":[{\"ip\":\"10.250.12.1\",\"config\":{\"ip\":\"10.250.12.1\",\"prefix-length\":30}}]}},\"openconfig-if-ip:ipv6\":{\"addresses\":{\"address\":[{\"ip\":\"2001:db8:fa::1\",\"config\":{\"ip\":\"2001:db8:fa::1\",\"prefix-length\":64}}]}}}]}},{\"name\":\"Port-Channel1\",\"config\":{\"name\":\"Port-Channel1\",\"enabled\":true},\"openconfig-if-ethernet:ethernet\":{\"openconfig-vlan:switched-vlan\":{\"config\":{\"interface-mode\":\"TRUNK\",\"native-vlan\":10,\"trunk-vlans\":[10,20]}}}}]},\"openconfig-network-instance:network-instances\":{\"network-instance\":[{\"name\":\"default\",\"config\":{\"name\":\"default\",\"type\":\"DEFAULT_INSTANCE\"},\"vlans\":{\"vlan\":[{\"vlan-id\":10,\"config\":{\"vlan-id\":10,\"name\":\"USERS\",\"status\":\"ACTIVE\"}},{\"vlan-id\":20,\"config\":{\"vlan-id\":20,\"name\":\"SERVERS\",\"status\":\"ACTIVE\"}}]},\"protocols\":{\"protocol\":[{\"identifier\":\"STATIC\",\"name\":\"DEFAULT\",\"static-routes\":{\"static\":[{\"prefix\":\"198.51.100.0/24\",\"config\":{\"prefix\":\"198.51.100.0/24\"},\"next-hops\":{\"next-hop\":[{\"index\":\"0\",\"config\":{\"next-hop\":\"10.250.12.2\",\"metric\":10}}]}}]}},{\"identifier\":\"BGP\",\"name\":\"BGP\",\"bgp\":{\"global\":{\"config\":{\"as\":65100,\"router-id\":\"10.250.0.1\"}},\"neighbors\":{\"neighbor\":[{\"neighbor-address\":\"10.250.12.2\",\"config\":{\"neighbor-address\":\"10.250.12.2\",\"peer-as\":65200,\"description\":\"Peer IOS\"}}]}}},{\"identifier\":\"OSPF\",\"name\":\"OSPF\",\"ospfv2\":{\"global\":{\"config\":{\"router-id\":\"10.250.0.1\"}},\"areas\":{\"area\":[{\"identifier\":\"0.0.0.0\",\"interfaces\":{\"interface\":[{\"id\":\"Ethernet1\",\"config\":{\"id\":\"Ethernet1\",\"metric\":10,\"network-type\":\"POINT_TO_POINT_NETWORK\"}}]}}]}}}]}}]},\"openconfig-acl:acl\":{\"acl-sets\":{\"acl-set\":[{\"name\":\"EDGE_IN\",\"type\":\"ACL_IPV4\",\"config\":{\"name\":\"EDGE_IN\",\"type\":\"ACL_IPV4\"},\"acl-entries\":{\"acl-entry\":[{\"sequence-id\":10,\"ipv4\":{\"config\":{\"source-address\":\"10.0.0.0/8\",\"destination-address\":\"0.0.0.0/0\",\"protocol\":\"IP_TCP\"}},\"transport\":{\"config\":{\"destination-port\":443}},\"actions\":{\"config\":{\"forwarding-action\":\"ACCEPT\"}}},{\"sequence-id\":20,\"actions\":{\"config\":{\"forwarding-action\":\"DROP\"}}}]}}]}},\"openconfig-routing-policy:routing-policy\":{\"defined-sets\":{\"prefix-sets\":{\"prefix-set\":[{\"name\":\"PFX_EDGE\",\"prefixes\":{\"prefix\":[{\"ip-prefix\":\"198.51.100.0/24\",\"masklength-range\":\"exact\"}]}}]}},\"policy-definitions\":{\"policy-definition\":[{\"name\":\"POL_EDGE\",\"statements\":{\"statement\":[{\"name\":\"s10\",\"conditions\":{\"match-prefix-set\":{\"config\":{\"prefix-set\":\"PFX_EDGE\"}}},\"actions\":{\"config\":{\"policy-result\":\"ACCEPT_ROUTE\"},\"openconfig-bgp-policy:bgp-actions\":{\"config\":{\"set-local-pref\":150}}}}]}}]}}}"
+    },
+    {
+      "name": "ios-leaf1",
+      "platform": "CISCO_IOS",
+      "config": "hostname ios-leaf1\nvtp mode transparent\nvlan 10\n  name USERS\nvlan 20\n  name SERVERS\nvlan 2000\n  name EXTENDED_VLAN\ninterface Port-channel1\n  switchport mode trunk\n  switchport trunk allowed vlan 10,20\n  switchport trunk native vlan 10\ninterface GigabitEthernet0/1\n  channel-group 1 mode active\ninterface GigabitEthernet0/0\n  ip address 10.250.12.2 255.255.255.252\n  ipv6 address 2001:db8:fa::2/64\n  ip ospf 1 area 0\n  ip ospf network point-to-point\ninterface Vlan10\n  ip address 10.10.10.1 255.255.255.0\n  standby 1 ip 10.10.10.254\n  standby 1 priority 110\ninterface Vlan2000\n  ip address 10.200.200.1 255.255.255.0\nrouter ospf 1\n  router-id 10.250.0.2\nrouter bgp 65200\n  bgp router-id 10.250.0.2\n  neighbor 10.250.12.1 remote-as 65100\n"
+    },
+    {
+      "name": "linux-host1",
+      "platform": "LINUX",
+      "config": "ip addr add 10.10.10.10/24 dev eth0\nip route add default via 10.10.10.254 dev eth0\nip rule add from 10.10.10.0/24 table 100 pref 100\niptables -A INPUT -p tcp --dport 22 -m state --state NEW,ESTABLISHED -j ACCEPT\niptables -A INPUT -j DROP\ntc qdisc add dev eth0 root handle 1: htb default 10\ntc class add dev eth0 parent 1: classid 1:10 htb rate 100mbit ceil 200mbit\n"
+    }
+  ],
+  "layer1_edges": [
+    {
+      "node1": "oc-spine1",
+      "iface1": "Ethernet1",
+      "node2": "ios-leaf1",
+      "iface2": "GigabitEthernet0/0"
+    },
+    {
+      "node1": "oc-spine1",
+      "iface1": "Port-Channel1",
+      "node2": "ios-leaf1",
+      "iface2": "Port-channel1"
+    }
+  ],
+  "checks": [
+    {
+      "question": "routes",
+      "params": {
+        "nodes": [
+          "oc-spine1"
+        ]
+      },
+      "expect": {
+        "min_rows": 2
+      }
+    },
+    {
+      "question": "bgp_session_compatibility",
+      "params": {},
+      "expect": {
+        "min_rows": 2
+      }
+    },
+    {
+      "question": "ospf_session_compatibility",
+      "params": {},
+      "expect": {
+        "min_rows": 2
+      }
+    },
+    {
+      "question": "switched_vlan_properties",
+      "params": {},
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "question": "vrrp_hsrp_properties",
+      "params": {},
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "question": "linux_tc_qos",
+      "params": {
+        "node": "linux-host1",
+        "interface": "eth0"
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "question": "interface_properties",
+      "params": {},
+      "expect": {
+        "min_rows": 5
+      }
+    },
+    {
+      "question": "node_properties",
+      "params": {},
+      "expect": {
+        "min_rows": 3
+      }
+    },
+    {
+      "question": "reachability",
+      "params": {
+        "start_node": "oc-spine1",
+        "start_vrf": "default",
+        "dst_ip": "10.250.12.2/32"
+      },
+      "expect": {
+        "min_rows": 1,
+        "dispositions": [
+          "accepted"
+        ],
+        "forbidden_dispositions": [
+          "denied_in",
+          "denied_out",
+          "no_route",
+          "null_routed",
+          "loop",
+          "neighbor_unreachable"
+        ]
+      }
+    }
+  ]
+}

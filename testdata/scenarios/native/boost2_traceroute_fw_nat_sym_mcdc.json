@@ -1,0 +1,770 @@
+{
+  "schema_version": 1,
+  "name": "boost2_traceroute_fw_nat_sym_mcdc",
+  "description": "High-leverage MC/DC scenario targeting uncovered branches in traceroute (static ARP L1 router/host/deliver, local-proxy-arp, ECMP multipath consistency, Null0, loop), firewall (CBAC stateful TCP/UDP/ICMP return matching, ZBFW match-all/match-any IPv4+IPv6 ACLs & applications, service-object src/dst port ranges), nat_pbr (reversible inbound DNAT, NAT pool + route-map with prefix-list/ACL), symbolic reachability (static ARP, local-proxy-arp, pre-NAT DNAT zone policy), and minesweeper (non-additive community overwrite, clear_communities, metric offset, continue/next-term).",
+  "provenance": {
+    "source": "native",
+    "license": "Apache-2.0"
+  },
+  "require_identical_neutral_emit": false,
+  "devices": [
+    {
+      "name": "r-junos-arp",
+      "platform": "JUNIPER_JUNOS",
+      "config": "set system host-name r-junos-arp\nset interfaces lo0 unit 0 family inet address 10.255.0.1/32\nset interfaces ge-0/0/1 unit 10 family ethernet-switching\nset interfaces ge-0/0/2 unit 0 family ethernet-switching\nset interfaces irb unit 10 family inet address 10.10.10.1/24 arp 10.10.10.50 l2-interface ge-0/0/1.10 mac 00:11:22:33:44:50\nset interfaces irb unit 10 family inet address 10.10.10.1/24 arp 10.10.10.60 l2-interface ge-0/0/2.0 mac 00:11:22:33:44:60\nset interfaces irb unit 10 family inet address 10.10.10.1/24 arp 10.10.10.70 mac 00:11:22:33:44:70\nset routing-options static route 10.99.0.0/24 next-hop 10.10.10.50\nset routing-options static route 10.98.0.0/24 discard\nset policy-options prefix-list PL_MS_V4 10.50.0.0/16\nset policy-options community COMM_STD members 65001:100\nset policy-options community COMM_EXT members target:65001:200\nset policy-options community COMM_DEL members 65001:666\nset policy-options policy-statement MS_SET_OVERWRITE term t1 from prefix-list PL_MS_V4\nset policy-options policy-statement MS_SET_OVERWRITE term t1 then community set COMM_STD\nset policy-options policy-statement MS_SET_OVERWRITE term t1 then metric add 15\nset policy-options policy-statement MS_SET_OVERWRITE term t1 then local-preference add 20\nset policy-options policy-statement MS_SET_OVERWRITE term t1 then next term\nset policy-options policy-statement MS_SET_OVERWRITE term t2 from prefix-list PL_MS_V4\nset policy-options policy-statement MS_SET_OVERWRITE term t2 then community set COMM_EXT\nset policy-options policy-statement MS_SET_OVERWRITE term t2 then accept\nset policy-options policy-statement MS_SET_ALT term t1 from prefix-list PL_MS_V4\nset policy-options policy-statement MS_SET_ALT term t1 then community delete COMM_DEL\nset policy-options policy-statement MS_SET_ALT term t1 then metric subtract 5\nset policy-options policy-statement MS_SET_ALT term t1 then accept\n"
+    },
+    {
+      "name": "r-ios-proxy",
+      "platform": "CISCO_IOS",
+      "config": "hostname r-ios-proxy\ninterface Loopback0\n  ip address 10.99.0.1 255.255.255.255\ninterface GigabitEthernet0/0\n  ip address 10.10.10.50 255.255.255.0\ninterface GigabitEthernet0/1\n  ip address 10.20.0.2 255.255.255.0\n  ip local-proxy-arp\nip route 10.255.0.1 255.255.255.255 10.10.10.1\nip route 10.20.0.99 255.255.255.255 Null0\n"
+    },
+    {
+      "name": "r-ios-client",
+      "platform": "CISCO_IOS",
+      "config": "hostname r-ios-client\ninterface Loopback0\n  ip address 10.255.0.2 255.255.255.255\ninterface GigabitEthernet0/0\n  ip address 10.20.0.1 255.255.255.0\ninterface GigabitEthernet0/1\n  ip address 10.95.0.1 255.255.255.252\nip route 10.96.0.0 255.255.255.0 10.95.0.2\n"
+    },
+    {
+      "name": "r-ios-loop",
+      "platform": "CISCO_IOS",
+      "config": "hostname r-ios-loop\ninterface Loopback0\n  ip address 10.255.0.3 255.255.255.255\ninterface GigabitEthernet0/0\n  ip address 10.95.0.2 255.255.255.252\nip route 10.96.0.0 255.255.255.0 10.95.0.1\n"
+    },
+    {
+      "name": "r-ios-cbac",
+      "platform": "CISCO_IOS",
+      "config": "hostname r-ios-cbac\nip inspect name FW_CBAC tcp\nip inspect name FW_CBAC udp\nip inspect name FW_CBAC icmp\nip access-list extended ACL_OUT_IN\n  10 deny ip any any\ninterface Loopback0\n  ip address 10.255.0.10 255.255.255.255\ninterface GigabitEthernet0/0\n  ip address 10.30.1.1 255.255.255.0\ninterface GigabitEthernet0/1\n  ip address 10.30.2.1 255.255.255.0\n  ip access-group ACL_OUT_IN in\n  ip inspect FW_CBAC out\n"
+    },
+    {
+      "name": "r-ios-cbac-in",
+      "platform": "CISCO_IOS",
+      "config": "hostname r-ios-cbac-in\ninterface Loopback0\n  ip address 10.30.10.1 255.255.255.255\ninterface GigabitEthernet0/0\n  ip address 10.30.1.2 255.255.255.0\nip route 0.0.0.0 0.0.0.0 10.30.1.1\n"
+    },
+    {
+      "name": "r-ios-cbac-out",
+      "platform": "CISCO_IOS",
+      "config": "hostname r-ios-cbac-out\ninterface Loopback0\n  ip address 10.30.20.1 255.255.255.255\ninterface GigabitEthernet0/0\n  ip address 10.30.2.2 255.255.255.0\nip route 0.0.0.0 0.0.0.0 10.30.2.1\n"
+    },
+    {
+      "name": "r-ios-zbfw",
+      "platform": "CISCO_IOS",
+      "config": "hostname r-ios-zbfw\nip access-list extended ACL_ZBFW_V4\n  10 permit tcp 10.40.1.0 0.0.0.255 10.40.2.0 0.0.0.255 eq 80\n  20 permit udp 10.40.1.0 0.0.0.255 10.40.2.0 0.0.0.255 eq 53\nip access-list extended ACL_ZBFW_V4_ALT\n  10 permit icmp 10.40.1.0 0.0.0.255 10.40.2.0 0.0.0.255\nipv6 access-list ACL_ZBFW_V6\n  permit tcp 2001:db8:40:1::/64 2001:db8:40:2::/64 eq 443\nipv6 access-list ACL_ZBFW_V6_ALT\n  permit ipv6 2001:db8:40:1::/64 2001:db8:40:2::/64\nip prefix-list PL_NAT_SRC seq 10 permit 10.40.1.0/24\nip prefix-list PL_MS_IOS seq 10 permit 10.50.0.0/16 le 24\nroute-map RM_NAT permit 10\n  match ip address prefix-list PL_NAT_SRC\n  match interface GigabitEthernet0/1\nroute-map RM_IOS_COMM_SET permit 10\n  match ip address prefix-list PL_MS_IOS\n  set community 65001:100\n  set metric +10\n  continue 20\nroute-map RM_IOS_COMM_SET permit 20\n  set local-preference 200\nroute-map RM_IOS_COMM_NONE permit 10\n  match ip address prefix-list PL_MS_IOS\n  set community none\n  set metric -5\nclass-map type inspect match-all CM_ALL_V4\n  match access-group name ACL_ZBFW_V4\n  match protocol http\nclass-map type inspect match-any CM_ANY_V4\n  match access-group name ACL_ZBFW_V4_ALT\n  match protocol dns\nclass-map type inspect match-all CM_ALL_V6\n  match ipv6 access-group ACL_ZBFW_V6\n  match protocol https\nclass-map type inspect match-any CM_ANY_V6\n  match ipv6 access-group ACL_ZBFW_V6_ALT\npolicy-map type inspect PM_IN_TO_OUT\n  class type inspect CM_ALL_V4\n    inspect\n  class type inspect CM_ANY_V4\n    inspect\n  class type inspect CM_ALL_V6\n    inspect\n  class type inspect CM_ANY_V6\n    pass\n  class class-default\n    drop\nzone security INSIDE\nzone security OUTSIDE\nzone-pair security ZP_IN_OUT source INSIDE destination OUTSIDE\n  service-policy type inspect PM_IN_TO_OUT\nip nat pool POOL_OUT 198.51.100.10 198.51.100.20 netmask 255.255.255.0\nip nat inside source route-map RM_NAT pool POOL_OUT overload reversible\nip nat inside source static 10.40.1.50 198.51.100.50\ninterface Loopback0\n  ip address 10.255.0.20 255.255.255.255\ninterface GigabitEthernet0/0\n  ip address 10.40.1.1 255.255.255.0\n  ipv6 address 2001:db8:40:1::1/64\n  zone-member security INSIDE\n  ip nat inside\ninterface GigabitEthernet0/1\n  ip address 10.40.2.1 255.255.255.0\n  ipv6 address 2001:db8:40:2::1/64\n  zone-member security OUTSIDE\n  ip nat outside\n"
+    },
+    {
+      "name": "r-ios-zbfw-in",
+      "platform": "CISCO_IOS",
+      "config": "hostname r-ios-zbfw-in\ninterface GigabitEthernet0/0\n  ip address 10.40.1.50 255.255.255.0\n  ipv6 address 2001:db8:40:1::50/64\nip route 0.0.0.0 0.0.0.0 10.40.1.1\nipv6 route ::/0 2001:db8:40:1::1\n"
+    },
+    {
+      "name": "r-ios-zbfw-out",
+      "platform": "CISCO_IOS",
+      "config": "hostname r-ios-zbfw-out\ninterface GigabitEthernet0/0\n  ip address 10.40.2.50 255.255.255.0\n  ipv6 address 2001:db8:40:2::50/64\nip route 0.0.0.0 0.0.0.0 10.40.2.1\nipv6 route ::/0 2001:db8:40:2::1\n"
+    },
+    {
+      "name": "fw-asa-nat",
+      "platform": "CISCO_ASA",
+      "config": "hostname fw-asa-nat\nobject network OBJ_WEB_IN\n  host 10.60.1.10\nobject network OBJ_WEB_OUT\n  host 203.0.113.10\nobject-group service SVC_APP\n  service-object tcp source range 1024 65535 destination eq 8443\n  service-object udp source eq 5000 destination range 5000 5010\n  service-object icmp\naccess-list OUT_IN extended permit object-group SVC_APP any any\naccess-list OUT_IN extended deny ip any any\ninterface GigabitEthernet0/0\n  nameif inside\n  security-level 50\n  ip address 10.60.1.1 255.255.255.0\ninterface GigabitEthernet0/1\n  nameif outside\n  security-level 100\n  ip address 192.0.2.1 255.255.255.0\naccess-group OUT_IN in interface outside\nnat (inside,outside) source static OBJ_WEB_IN OBJ_WEB_OUT\nnat (outside,inside) source static any any destination static OBJ_WEB_OUT OBJ_WEB_IN\n"
+    },
+    {
+      "name": "r-asa-in",
+      "platform": "CISCO_IOS",
+      "config": "hostname r-asa-in\ninterface GigabitEthernet0/0\n  ip address 10.60.1.10 255.255.255.0\nip route 0.0.0.0 0.0.0.0 10.60.1.1\n"
+    },
+    {
+      "name": "r-asa-out",
+      "platform": "CISCO_IOS",
+      "config": "hostname r-asa-out\ninterface GigabitEthernet0/0\n  ip address 192.0.2.2 255.255.255.0\nip route 0.0.0.0 0.0.0.0 192.0.2.1\n"
+    },
+    {
+      "name": "r-ecmp-src",
+      "platform": "CISCO_IOS",
+      "config": "hostname r-ecmp-src\ninterface Loopback0\n  ip address 10.70.0.1 255.255.255.255\ninterface GigabitEthernet0/0\n  ip address 10.70.1.1 255.255.255.252\ninterface GigabitEthernet0/1\n  ip address 10.70.2.1 255.255.255.252\nip route 10.70.0.4 255.255.255.255 10.70.1.2\nip route 10.70.0.4 255.255.255.255 10.70.2.2\nip route 10.70.40.0 255.255.255.0 10.70.1.2\nip route 10.70.40.0 255.255.255.0 10.70.2.2\n"
+    },
+    {
+      "name": "r-ecmp-a",
+      "platform": "CISCO_IOS",
+      "config": "hostname r-ecmp-a\ninterface Loopback0\n  ip address 10.70.0.2 255.255.255.255\ninterface GigabitEthernet0/0\n  ip address 10.70.1.2 255.255.255.252\ninterface GigabitEthernet0/1\n  ip address 10.70.3.1 255.255.255.252\nip route 10.70.0.4 255.255.255.255 10.70.3.2\nip route 10.70.40.0 255.255.255.0 10.70.3.2\n"
+    },
+    {
+      "name": "r-ecmp-b",
+      "platform": "CISCO_IOS",
+      "config": "hostname r-ecmp-b\nip access-list extended ACL_BLOCK_HTTPS\n  10 deny tcp any any eq 443\n  20 permit ip any any\ninterface Loopback0\n  ip address 10.70.0.3 255.255.255.255\ninterface GigabitEthernet0/0\n  ip address 10.70.2.2 255.255.255.252\n  ip access-group ACL_BLOCK_HTTPS in\ninterface GigabitEthernet0/1\n  ip address 10.70.4.1 255.255.255.252\nip route 10.70.0.4 255.255.255.255 10.70.4.2\nip route 10.70.40.0 255.255.255.0 10.70.4.2\n"
+    },
+    {
+      "name": "r-ecmp-dst",
+      "platform": "CISCO_IOS",
+      "config": "hostname r-ecmp-dst\ninterface Loopback0\n  ip address 10.70.0.4 255.255.255.255\ninterface GigabitEthernet0/0\n  ip address 10.70.3.2 255.255.255.252\ninterface GigabitEthernet0/1\n  ip address 10.70.4.2 255.255.255.252\ninterface GigabitEthernet0/2\n  ip address 10.70.40.1 255.255.255.0\n"
+    }
+  ],
+  "hosts": [
+    {
+      "name": "h-arp-host",
+      "interface": "eth0",
+      "ipv4_addresses": [
+        "10.10.10.60/24"
+      ],
+      "gateway_ipv4": "10.10.10.1"
+    }
+  ],
+  "layer1_edges": [
+    {
+      "node1": "r-junos-arp",
+      "iface1": "ge-0/0/1",
+      "node2": "r-ios-proxy",
+      "iface2": "GigabitEthernet0/0"
+    },
+    {
+      "node1": "r-junos-arp",
+      "iface1": "ge-0/0/2",
+      "node2": "h-arp-host",
+      "iface2": "eth0"
+    },
+    {
+      "node1": "r-ios-proxy",
+      "iface1": "GigabitEthernet0/1",
+      "node2": "r-ios-client",
+      "iface2": "GigabitEthernet0/0"
+    },
+    {
+      "node1": "r-ios-client",
+      "iface1": "GigabitEthernet0/1",
+      "node2": "r-ios-loop",
+      "iface2": "GigabitEthernet0/0"
+    },
+    {
+      "node1": "r-ios-cbac-in",
+      "iface1": "GigabitEthernet0/0",
+      "node2": "r-ios-cbac",
+      "iface2": "GigabitEthernet0/0"
+    },
+    {
+      "node1": "r-ios-cbac",
+      "iface1": "GigabitEthernet0/1",
+      "node2": "r-ios-cbac-out",
+      "iface2": "GigabitEthernet0/0"
+    },
+    {
+      "node1": "r-ios-zbfw-in",
+      "iface1": "GigabitEthernet0/0",
+      "node2": "r-ios-zbfw",
+      "iface2": "GigabitEthernet0/0"
+    },
+    {
+      "node1": "r-ios-zbfw",
+      "iface1": "GigabitEthernet0/1",
+      "node2": "r-ios-zbfw-out",
+      "iface2": "GigabitEthernet0/0"
+    },
+    {
+      "node1": "r-asa-in",
+      "iface1": "GigabitEthernet0/0",
+      "node2": "fw-asa-nat",
+      "iface2": "GigabitEthernet0/0"
+    },
+    {
+      "node1": "fw-asa-nat",
+      "iface1": "GigabitEthernet0/1",
+      "node2": "r-asa-out",
+      "iface2": "GigabitEthernet0/0"
+    },
+    {
+      "node1": "r-ecmp-src",
+      "iface1": "GigabitEthernet0/0",
+      "node2": "r-ecmp-a",
+      "iface2": "GigabitEthernet0/0"
+    },
+    {
+      "node1": "r-ecmp-src",
+      "iface1": "GigabitEthernet0/1",
+      "node2": "r-ecmp-b",
+      "iface2": "GigabitEthernet0/0"
+    },
+    {
+      "node1": "r-ecmp-a",
+      "iface1": "GigabitEthernet0/1",
+      "node2": "r-ecmp-dst",
+      "iface2": "GigabitEthernet0/0"
+    },
+    {
+      "node1": "r-ecmp-b",
+      "iface1": "GigabitEthernet0/1",
+      "node2": "r-ecmp-dst",
+      "iface2": "GigabitEthernet0/1"
+    }
+  ],
+  "checks": [
+    {
+      "question": "traceroute",
+      "params": {
+        "start_node": "r-junos-arp",
+        "src_ip": "10.10.10.1",
+        "dst_ip": "10.10.10.50",
+        "ip_protocol": "icmp"
+      },
+      "expect": {
+        "disposition": "accepted"
+      }
+    },
+    {
+      "question": "traceroute",
+      "params": {
+        "start_node": "r-junos-arp",
+        "src_ip": "10.10.10.1",
+        "dst_ip": "10.99.0.1",
+        "ip_protocol": "icmp"
+      },
+      "expect": {
+        "disposition": "accepted"
+      }
+    },
+    {
+      "question": "traceroute",
+      "params": {
+        "start_node": "r-junos-arp",
+        "src_ip": "10.10.10.1",
+        "dst_ip": "10.10.10.60",
+        "ip_protocol": "icmp"
+      },
+      "expect": {
+        "disposition": "accepted"
+      }
+    },
+    {
+      "question": "traceroute",
+      "params": {
+        "start_node": "r-junos-arp",
+        "src_ip": "10.10.10.1",
+        "dst_ip": "10.10.10.70",
+        "ip_protocol": "icmp"
+      },
+      "expect": {
+        "disposition": "delivered_to_subnet"
+      }
+    },
+    {
+      "question": "traceroute",
+      "params": {
+        "start_node": "r-junos-arp",
+        "src_ip": "10.10.10.1",
+        "dst_ip": "10.98.0.1",
+        "ip_protocol": "icmp"
+      },
+      "expect": {
+        "disposition": "null_routed"
+      }
+    },
+    {
+      "question": "reachability",
+      "params": {
+        "start_node": "r-junos-arp",
+        "src_prefixes": [
+          "10.10.10.1/32"
+        ],
+        "dst_prefixes": [
+          "10.10.10.0/24"
+        ]
+      },
+      "expect": {
+        "min_rows": 2,
+        "dispositions": [
+          "accepted",
+          "delivered_to_subnet"
+        ],
+        "forbidden_dispositions": [
+          "denied_in",
+          "denied_out",
+          "no_route",
+          "null_routed",
+          "loop",
+          "neighbor_unreachable"
+        ]
+      }
+    },
+    {
+      "question": "reachability",
+      "params": {
+        "start_node": "r-junos-arp",
+        "src_prefixes": [
+          "10.10.10.1/32"
+        ],
+        "dst_prefixes": [
+          "10.99.0.1/32"
+        ]
+      },
+      "expect": {
+        "min_rows": 1,
+        "disposition": "accepted"
+      }
+    },
+    {
+      "question": "traceroute",
+      "params": {
+        "start_node": "r-ios-client",
+        "src_ip": "10.20.0.1",
+        "dst_ip": "10.20.0.99",
+        "ip_protocol": "icmp"
+      },
+      "expect": {
+        "disposition": "null_routed"
+      }
+    },
+    {
+      "question": "reachability",
+      "params": {
+        "start_node": "r-ios-client",
+        "src_prefixes": [
+          "10.20.0.1/32"
+        ],
+        "dst_prefixes": [
+          "10.20.0.99/32"
+        ]
+      },
+      "expect": {
+        "min_rows": 1,
+        "dispositions": [
+          "null_routed"
+        ],
+        "forbidden_dispositions": [
+          "accepted",
+          "delivered_to_subnet",
+          "exits_network"
+        ]
+      }
+    },
+    {
+      "question": "traceroute",
+      "params": {
+        "start_node": "r-ios-client",
+        "src_ip": "10.20.0.1",
+        "dst_ip": "10.96.0.1",
+        "ip_protocol": "icmp"
+      },
+      "expect": {
+        "disposition": "loop"
+      }
+    },
+    {
+      "question": "detect_loops",
+      "params": {},
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "question": "bidirectional_traceroute",
+      "params": {
+        "start_node": "r-ios-cbac-in",
+        "src_ip": "10.30.1.2",
+        "dst_ip": "10.30.2.2",
+        "ip_protocol": "tcp",
+        "src_port": 49152,
+        "dst_port": 443
+      },
+      "expect": {
+        "min_rows": 1,
+        "dispositions": [
+          "accepted"
+        ],
+        "contains_rows": [
+          {
+            "bidirectional_success": true,
+            "reverse_disposition": "accepted"
+          }
+        ]
+      }
+    },
+    {
+      "question": "bidirectional_traceroute",
+      "params": {
+        "start_node": "r-ios-cbac-in",
+        "src_ip": "10.30.1.2",
+        "dst_ip": "10.30.2.2",
+        "ip_protocol": "udp",
+        "src_port": 51000,
+        "dst_port": 53
+      },
+      "expect": {
+        "min_rows": 1,
+        "dispositions": [
+          "accepted"
+        ],
+        "contains_rows": [
+          {
+            "bidirectional_success": true,
+            "reverse_disposition": "accepted"
+          }
+        ]
+      }
+    },
+    {
+      "question": "bidirectional_traceroute",
+      "params": {
+        "start_node": "r-ios-cbac-in",
+        "src_ip": "10.30.1.2",
+        "dst_ip": "10.30.2.2",
+        "ip_protocol": "icmp"
+      },
+      "expect": {
+        "min_rows": 1,
+        "dispositions": [
+          "accepted"
+        ],
+        "contains_rows": [
+          {
+            "bidirectional_success": true,
+            "reverse_disposition": "accepted"
+          }
+        ]
+      }
+    },
+    {
+      "question": "traceroute",
+      "params": {
+        "start_node": "r-ios-zbfw-in",
+        "src_ip": "10.40.1.50",
+        "dst_ip": "10.40.2.50",
+        "ip_protocol": "tcp",
+        "src_port": 40000,
+        "dst_port": 80
+      },
+      "expect": {
+        "disposition": "accepted"
+      }
+    },
+    {
+      "question": "traceroute",
+      "params": {
+        "start_node": "r-ios-zbfw-in",
+        "src_ip": "10.40.1.50",
+        "dst_ip": "10.40.2.50",
+        "ip_protocol": "udp",
+        "src_port": 40001,
+        "dst_port": 53
+      },
+      "expect": {
+        "disposition": "accepted"
+      }
+    },
+    {
+      "question": "traceroute",
+      "params": {
+        "start_node": "r-ios-zbfw-in",
+        "src_ip": "2001:db8:40:1::50",
+        "dst_ip": "2001:db8:40:2::50",
+        "ip_protocol": "tcp",
+        "src_port": 40002,
+        "dst_port": 443
+      },
+      "expect": {
+        "disposition": "accepted"
+      }
+    },
+    {
+      "question": "reachability",
+      "params": {
+        "start_node": "r-ios-zbfw-in",
+        "src_prefixes": [
+          "10.40.1.50/32"
+        ],
+        "dst_prefixes": [
+          "10.40.2.50/32"
+        ]
+      },
+      "expect": {
+        "min_rows": 2,
+        "dispositions": [
+          "accepted",
+          "denied_out"
+        ],
+        "forbidden_dispositions": [
+          "denied_in",
+          "no_route",
+          "null_routed",
+          "loop",
+          "neighbor_unreachable"
+        ]
+      }
+    },
+    {
+      "question": "reachability",
+      "params": {
+        "start_node": "r-ios-zbfw-in",
+        "src_prefixes": [
+          "2001:db8:40:1::50/128"
+        ],
+        "dst_prefixes": [
+          "2001:db8:40:2::50/128"
+        ]
+      },
+      "expect": {
+        "min_rows": 1,
+        "dispositions": [
+          "accepted"
+        ],
+        "forbidden_dispositions": [
+          "denied_in",
+          "denied_out",
+          "no_route",
+          "null_routed",
+          "loop",
+          "neighbor_unreachable"
+        ]
+      }
+    },
+    {
+      "question": "reachability",
+      "params": {
+        "start_node": "r-ios-zbfw-out",
+        "src_prefixes": [
+          "10.40.2.50/32"
+        ],
+        "dst_prefixes": [
+          "198.51.100.50/32"
+        ]
+      },
+      "expect": {
+        "min_rows": 1,
+        "dispositions": [
+          "no_route"
+        ],
+        "forbidden_dispositions": [
+          "accepted",
+          "delivered_to_subnet",
+          "exits_network"
+        ]
+      }
+    },
+    {
+      "question": "reachability",
+      "params": {
+        "start_node": "r-ios-zbfw-out",
+        "src_prefixes": [
+          "10.40.2.50/32"
+        ],
+        "dst_prefixes": [
+          "198.51.100.10/32"
+        ]
+      },
+      "expect": {
+        "min_rows": 1,
+        "dispositions": [
+          "denied_out"
+        ],
+        "forbidden_dispositions": [
+          "accepted",
+          "delivered_to_subnet",
+          "exits_network"
+        ]
+      }
+    },
+    {
+      "question": "traceroute",
+      "params": {
+        "start_node": "r-asa-out",
+        "src_ip": "192.0.2.2",
+        "dst_ip": "203.0.113.10",
+        "ip_protocol": "tcp",
+        "src_port": 20000,
+        "dst_port": 8443
+      },
+      "expect": {
+        "disposition": "accepted"
+      }
+    },
+    {
+      "question": "traceroute",
+      "params": {
+        "start_node": "r-asa-out",
+        "src_ip": "192.0.2.2",
+        "dst_ip": "203.0.113.10",
+        "ip_protocol": "udp",
+        "src_port": 5000,
+        "dst_port": 5005
+      },
+      "expect": {
+        "disposition": "accepted"
+      }
+    },
+    {
+      "question": "reachability",
+      "params": {
+        "start_node": "r-asa-out",
+        "src_prefixes": [
+          "192.0.2.2/32"
+        ],
+        "dst_prefixes": [
+          "203.0.113.10/32"
+        ]
+      },
+      "expect": {
+        "min_rows": 2,
+        "dispositions": [
+          "accepted",
+          "denied_in"
+        ],
+        "forbidden_dispositions": [
+          "no_route",
+          "null_routed",
+          "loop",
+          "neighbor_unreachable"
+        ]
+      }
+    },
+    {
+      "question": "bidirectional_reachability",
+      "params": {
+        "start_node": "r-asa-in",
+        "src_prefixes": [
+          "10.60.1.10/32"
+        ],
+        "dst_prefixes": [
+          "192.0.2.2/32"
+        ]
+      },
+      "expect": {
+        "row_count": 0,
+        "empty": true
+      }
+    },
+    {
+      "question": "zone_policies",
+      "params": {},
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "question": "nat_rules",
+      "params": {},
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "question": "loopback_multipath_consistency",
+      "params": {
+        "start_node": "r-ecmp-src",
+        "target_nodes": [
+          "r-ecmp-dst"
+        ]
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "question": "subnet_multipath_consistency",
+      "params": {
+        "start_node": "r-ecmp-src",
+        "target_nodes": [
+          "r-ecmp-dst"
+        ]
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "question": "compare_route_policies",
+      "params": {
+        "nodes": [
+          "r-junos-arp"
+        ],
+        "policy_a": "MS_SET_OVERWRITE",
+        "policy_b": "MS_SET_ALT"
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "question": "compare_route_policies",
+      "params": {
+        "nodes": [
+          "r-ios-zbfw"
+        ],
+        "policy_a": "RM_IOS_COMM_SET",
+        "policy_b": "RM_IOS_COMM_NONE"
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "question": "search_route_policies",
+      "params": {
+        "nodes": [
+          "r-junos-arp"
+        ],
+        "policies": [
+          "MS_SET_OVERWRITE"
+        ],
+        "action": "permit"
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "question": "traceroute",
+      "params": {
+        "start_node": "r-ios-zbfw-in",
+        "src_ip": "10.40.1.50",
+        "dst_ip": "10.40.2.50",
+        "ip_protocol": "icmp"
+      },
+      "expect": {
+        "disposition": "accepted"
+      }
+    },
+    {
+      "question": "traceroute",
+      "params": {
+        "start_node": "r-ios-zbfw-in",
+        "src_ip": "2001:db8:40:1::50",
+        "dst_ip": "2001:db8:40:2::50",
+        "ip_protocol": "udp",
+        "src_port": 40003,
+        "dst_port": 9999
+      },
+      "expect": {
+        "disposition": "accepted"
+      }
+    },
+    {
+      "question": "transfer_bdd_validation",
+      "params": {
+        "nodes": [
+          "r-junos-arp",
+          "r-ios-zbfw"
+        ]
+      },
+      "expect": {
+        "row_count": 0
+      }
+    }
+  ],
+  "perturbations": [
+    {
+      "id": "ecmp-remove-block",
+      "condition": "Remove HTTPS deny from r-ecmp-b so both ECMP paths accept HTTPS",
+      "replace_cli": {
+        "device": "r-ecmp-b",
+        "target": "10 deny tcp any any eq 443",
+        "replacement": "10 permit tcp any any eq 443"
+      },
+      "checks": [
+        {
+          "question": "loopback_multipath_consistency",
+          "params": {
+            "start_node": "r-ecmp-src",
+            "target_nodes": [
+              "r-ecmp-dst"
+            ]
+          },
+          "expect": {
+            "row_count": 0
+          }
+        }
+      ]
+    }
+  ]
+}

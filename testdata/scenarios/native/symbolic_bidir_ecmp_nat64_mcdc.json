@@ -1,0 +1,96 @@
+{
+  "schema_version": 1,
+  "name": "symbolic_bidir_ecmp_nat64_mcdc",
+  "description": "Synthetic MC/DC scenario exercising ECMP stateful zone-based firewall return paths (symmetric vs. unsynced ECMP asymmetric firewall drops), IPv4/IPv6 reachability, and NAT translation with concrete and symbolic verification.",
+  "provenance": {
+    "source": "native",
+    "license": "Apache-2.0"
+  },
+  "require_identical_neutral_emit": false,
+  "devices": [
+    {
+      "name": "r-client-gw",
+      "platform": "CISCO_IOS",
+      "config": "hostname r-client-gw\ninterface Loopback0\n  ip address 10.100.0.1 255.255.255.255\n  ipv6 address 2001:db8:100::1/128\ninterface GigabitEthernet0/0\n  ip address 10.100.1.1 255.255.255.252\n  ipv6 address 2001:db8:100:1::1/64\ninterface GigabitEthernet0/1\n  ip address 10.100.2.1 255.255.255.252\n  ipv6 address 2001:db8:100:2::1/64\nip route 10.200.0.0 255.255.255.0 10.100.1.2\nip route 10.200.0.0 255.255.255.0 10.100.2.2\nipv6 route 2001:db8:200::/48 2001:db8:100:1::2\nipv6 route 2001:db8:200::/48 2001:db8:100:2::2\n"
+    },
+    {
+      "name": "fw-ecmp-1",
+      "platform": "CISCO_IOS",
+      "config": "hostname fw-ecmp-1\nip access-list extended ACL_HTTPS\n  10 permit tcp 10.100.0.0 0.0.255.255 10.200.0.0 0.0.0.255 eq 443\nclass-map type inspect match-all CM_HTTPS\n  match access-group name ACL_HTTPS\npolicy-map type inspect PM_IN_OUT\n  class type inspect CM_HTTPS\n    inspect\n  class class-default\n    drop\nzone security INSIDE\nzone security OUTSIDE\nzone-pair security ZP_IN_OUT source INSIDE destination OUTSIDE\n  service-policy type inspect PM_IN_OUT\ninterface GigabitEthernet0/0\n  ip address 10.100.1.2 255.255.255.252\n  ipv6 address 2001:db8:100:1::2/64\n  zone-member security INSIDE\ninterface GigabitEthernet0/1\n  ip address 10.150.1.1 255.255.255.252\n  ipv6 address 2001:db8:150:1::1/64\n  zone-member security OUTSIDE\nip route 10.200.0.0 255.255.255.0 10.150.1.2\nip route 10.100.0.0 255.255.255.0 10.100.1.1\nipv6 route 2001:db8:200::/48 2001:db8:150:1::2\nipv6 route 2001:db8:100::/48 2001:db8:100:1::1\n"
+    },
+    {
+      "name": "fw-ecmp-2",
+      "platform": "CISCO_IOS",
+      "config": "hostname fw-ecmp-2\nip access-list extended ACL_HTTPS\n  10 permit tcp 10.100.0.0 0.0.255.255 10.200.0.0 0.0.0.255 eq 443\nclass-map type inspect match-all CM_HTTPS\n  match access-group name ACL_HTTPS\npolicy-map type inspect PM_IN_OUT\n  class type inspect CM_HTTPS\n    inspect\n  class class-default\n    drop\nzone security INSIDE\nzone security OUTSIDE\nzone-pair security ZP_IN_OUT source INSIDE destination OUTSIDE\n  service-policy type inspect PM_IN_OUT\ninterface GigabitEthernet0/0\n  ip address 10.100.2.2 255.255.255.252\n  ipv6 address 2001:db8:100:2::2/64\n  zone-member security INSIDE\ninterface GigabitEthernet0/1\n  ip address 10.150.2.1 255.255.255.252\n  ipv6 address 2001:db8:150:2::1/64\n  zone-member security OUTSIDE\nip route 10.200.0.0 255.255.255.0 10.150.2.2\nip route 10.100.0.0 255.255.255.0 10.100.2.1\nipv6 route 2001:db8:200::/48 2001:db8:150:2::2\nipv6 route 2001:db8:100::/48 2001:db8:100:2::1\n"
+    },
+    {
+      "name": "r-server-gw",
+      "platform": "CISCO_IOS",
+      "config": "hostname r-server-gw\ninterface Loopback0\n  ip address 10.200.0.10 255.255.255.255\n  ipv6 address 2001:db8:200::10/128\ninterface GigabitEthernet0/0\n  ip address 10.150.1.2 255.255.255.252\n  ipv6 address 2001:db8:150:1::2/64\ninterface GigabitEthernet0/1\n  ip address 10.150.2.2 255.255.255.252\n  ipv6 address 2001:db8:150:2::2/64\nip route 10.100.0.0 255.255.255.0 10.150.1.1\nip route 10.100.0.0 255.255.255.0 10.150.2.1\nipv6 route 2001:db8:100::/48 2001:db8:150:1::1\nipv6 route 2001:db8:100::/48 2001:db8:150:2::1\n"
+    }
+  ],
+  "checks": [
+    {
+      "question": "reachability",
+      "params": {
+        "start_nodes": [
+          "r-client-gw"
+        ],
+        "src_prefixes": [
+          "10.100.0.1/32"
+        ],
+        "dst_prefixes": [
+          "10.200.0.10/32"
+        ],
+        "ip_protocols": [
+          "tcp"
+        ],
+        "dst_ports": [
+          "443"
+        ]
+      },
+      "expect": {
+        "min_rows": 1,
+        "disposition": "accepted"
+      }
+    },
+    {
+      "question": "bidirectional_traceroute",
+      "params": {
+        "start_node": "r-client-gw",
+        "src_ip": "10.100.0.1",
+        "dst_ip": "10.200.0.10",
+        "ip_protocol": "tcp",
+        "src_port": 51000,
+        "dst_port": 443
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "question": "reachability",
+      "params": {
+        "start_nodes": [
+          "r-client-gw"
+        ],
+        "src_prefixes": [
+          "10.100.0.1/32"
+        ],
+        "dst_prefixes": [
+          "10.200.0.10/32"
+        ],
+        "ip_protocols": [
+          "tcp"
+        ],
+        "dst_ports": [
+          "22"
+        ]
+      },
+      "expect": {
+        "min_rows": 1,
+        "disposition": "denied_out"
+      }
+    }
+  ]
+}

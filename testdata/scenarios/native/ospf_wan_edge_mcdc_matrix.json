@@ -1,0 +1,281 @@
+{
+  "schema_version": 1,
+  "name": "ospf_wan_edge_mcdc_matrix",
+  "description": "Two Cisco IOS WAN edge routers over a /30 transit link verifying OSPF adjacency MC/DC single-condition flips under the 5x invariant multiplier.",
+  "provenance": {
+    "source": "native",
+    "license": "Apache-2.0"
+  },
+  "require_identical_neutral_emit": true,
+  "devices": [
+    {
+      "name": "edge-r1",
+      "platform": "CISCO_IOS",
+      "config": "hostname edge-r1\ninterface GigabitEthernet0/0\n  mtu 1500\n  ip address 10.0.12.1 255.255.255.252\n  ip ospf 1 area 0\n  ip ospf network point-to-point\n  ip ospf hello-interval 10\n  ip ospf dead-interval 40\ninterface Loopback0\n  ip address 10.1.1.1 255.255.255.255\n  ip ospf 1 area 0\nrouter ospf 1\n  router-id 10.1.1.1\n"
+    },
+    {
+      "name": "edge-r2",
+      "platform": "CISCO_IOS",
+      "config": "hostname edge-r2\ninterface GigabitEthernet0/0\n  mtu 1500\n  ip address 10.0.12.2 255.255.255.252\n  ip ospf 1 area 0\n  ip ospf network point-to-point\n  ip ospf hello-interval 10\n  ip ospf dead-interval 40\ninterface Loopback0\n  ip address 10.2.2.2 255.255.255.255\n  ip ospf 1 area 0\nrouter ospf 1\n  router-id 10.2.2.2\n"
+    }
+  ],
+  "layer1_edges": [
+    {
+      "node1": "edge-r1",
+      "iface1": "GigabitEthernet0/0",
+      "node2": "edge-r2",
+      "iface2": "GigabitEthernet0/0"
+    }
+  ],
+  "checks": [
+    {
+      "question": "ospf_session_compatibility",
+      "params": {},
+      "expect": {
+        "min_rows": 2,
+        "rows": [
+          {
+            "node": "edge-r1",
+            "interface": "GigabitEthernet0/0",
+            "status": "UNIQUE_MATCH",
+            "reason": "compatible"
+          },
+          {
+            "node": "edge-r2",
+            "interface": "GigabitEthernet0/0",
+            "status": "UNIQUE_MATCH",
+            "reason": "compatible"
+          }
+        ]
+      }
+    },
+    {
+      "question": "routes",
+      "params": {
+        "nodes": [
+          "edge-r1"
+        ],
+        "protocols": [
+          "ospf"
+        ]
+      },
+      "expect": {
+        "min_rows": 1,
+        "rows": [
+          {
+            "node": "edge-r1",
+            "network": "10.2.2.2/32",
+            "protocol": "ospf"
+          }
+        ]
+      }
+    },
+    {
+      "question": "reachability",
+      "params": {
+        "start_node": "edge-r1",
+        "start_vrf": "default",
+        "dst_ip": "10.2.2.2/32"
+      },
+      "expect": {
+        "min_rows": 1,
+        "dispositions": [
+          "accepted"
+        ],
+        "forbidden_dispositions": [
+          "denied_in",
+          "denied_out",
+          "no_route",
+          "null_routed",
+          "loop",
+          "neighbor_unreachable"
+        ]
+      }
+    },
+    {
+      "question": "detect_loops",
+      "params": {},
+      "expect": {
+        "row_count": 0
+      }
+    },
+    {
+      "question": "unknowns_ledger",
+      "params": {},
+      "expect": {
+        "verdict": "proven"
+      }
+    }
+  ],
+  "perturbations": [
+    {
+      "id": "flip_mtu_mismatch",
+      "condition": "mtu_equal",
+      "replace_cli": {
+        "device": "edge-r2",
+        "target": "  mtu 1500",
+        "replacement": "  mtu 1400"
+      },
+      "checks": [
+        {
+          "question": "ospf_session_compatibility",
+          "params": {},
+          "expect": {
+            "min_rows": 1,
+            "rows": [
+              {
+                "node": "edge-r1",
+                "interface": "GigabitEthernet0/0",
+                "status": "INCOMPATIBLE",
+                "reason": "OSPF IP MTU mismatch"
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "flip_hello_timer",
+      "condition": "timers_equal",
+      "replace_cli": {
+        "device": "edge-r2",
+        "target": "  ip ospf hello-interval 10",
+        "replacement": "  ip ospf hello-interval 20"
+      },
+      "checks": [
+        {
+          "question": "ospf_session_compatibility",
+          "params": {},
+          "expect": {
+            "min_rows": 1,
+            "rows": [
+              {
+                "node": "edge-r1",
+                "interface": "GigabitEthernet0/0",
+                "status": "INCOMPATIBLE",
+                "reason": "OSPF hello interval mismatch"
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "flip_passive_interface",
+      "condition": "not_passive",
+      "replace_cli": {
+        "device": "edge-r2",
+        "target": "  router-id 10.2.2.2",
+        "replacement": "  router-id 10.2.2.2\n  passive-interface GigabitEthernet0/0"
+      },
+      "checks": [
+        {
+          "question": "routes",
+          "params": {
+            "nodes": [
+              "edge-r1"
+            ],
+            "protocols": [
+              "ospf"
+            ]
+          },
+          "expect": {
+            "row_count": 0
+          }
+        }
+      ]
+    },
+    {
+      "id": "flip_dead_interval",
+      "condition": "dead_interval_equal",
+      "replace_cli": {
+        "device": "edge-r2",
+        "target": "  ip ospf dead-interval 40",
+        "replacement": "  ip ospf dead-interval 60"
+      },
+      "checks": [
+        {
+          "question": "ospf_session_compatibility",
+          "params": {},
+          "expect": {
+            "min_rows": 1,
+            "rows": [
+              {
+                "node": "edge-r1",
+                "interface": "GigabitEthernet0/0",
+                "status": "INCOMPATIBLE",
+                "reason": "OSPF dead interval mismatch"
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "flip_area_mismatch",
+      "condition": "area_equal",
+      "replace_cli": {
+        "device": "edge-r2",
+        "target": "  ip ospf 1 area 0",
+        "replacement": "  ip ospf 1 area 1"
+      },
+      "checks": [
+        {
+          "question": "ospf_session_compatibility",
+          "params": {},
+          "expect": {
+            "min_rows": 1,
+            "rows": [
+              {
+                "node": "edge-r1",
+                "interface": "GigabitEthernet0/0",
+                "status": "AREA_MISMATCH",
+                "reason": "OSPF area mismatch"
+              }
+            ]
+          }
+        },
+        {
+          "question": "routes",
+          "params": {
+            "nodes": [
+              "edge-r1"
+            ],
+            "protocols": [
+              "ospf"
+            ]
+          },
+          "expect": {
+            "row_count": 0
+          }
+        }
+      ]
+    },
+    {
+      "id": "flip_network_type_mismatch",
+      "condition": "network_type_equal",
+      "replace_cli": {
+        "device": "edge-r2",
+        "target": "  ip ospf network point-to-point",
+        "replacement": "  ip ospf network broadcast"
+      },
+      "checks": [
+        {
+          "question": "ospf_session_compatibility",
+          "params": {},
+          "expect": {
+            "min_rows": 1,
+            "rows": [
+              {
+                "node": "edge-r1",
+                "interface": "GigabitEthernet0/0",
+                "status": "INCOMPATIBLE",
+                "reason": "OSPF network type mismatch"
+              }
+            ]
+          }
+        }
+      ]
+    }
+  ]
+}

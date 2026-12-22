@@ -1,0 +1,21 @@
+{
+  "class": "org.batfish.question.reachability.ReachabilityQuestion",
+  "actions": [
+    "ACCEPTED",
+    "NO_ROUTE"
+  ],
+  "differential": false,
+  "headers": {
+    "dstIps": "203.0.113.10/32,203.0.113.20/32",
+    "ipProtocols": [
+      "ICMP"
+    ]
+  },
+  "instance": {
+    "description": "Verify VRF BLUE reaches BLUE loopback but cannot reach VRF RED loopback",
+    "instanceName": "reachability_vrf_isolation"
+  },
+  "pathConstraints": {
+    "startLocation": "r2-ios[GigabitEthernet0/0]"
+  }
+}

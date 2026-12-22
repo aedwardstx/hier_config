@@ -1,0 +1,743 @@
+//! Regression tests for Wave 2 Batfish BGP Control Plane & Route Policy issues.
+
+use std::collections::BTreeSet;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+
+use hier_config_control_plane::{
+    control_plane::MAX_CONTROL_PLANE_ITERATIONS, control_plane::converge_bgp_with_seed,
+};
+use hier_config_ir::routing::{BgpConditionalAdvertisement, BgpConditionalInjection};
+use hier_config_ir::{
+    AclAction, BgpAggregate, CommunityList, CommunityListEntry, DEFAULT_VRF, NeutralDeviceConfig,
+    RoutePolicyAction, RoutePolicyContext, RoutePolicyStatement, evaluate_policy_chain,
+    evaluate_route_policy_full,
+};
+use hier_config_route_arena::rib::RibNextHop;
+use hier_config_topology::NetworkSnapshot;
+
+use crate::common::{
+    add_pl, bgp_has, bgp_nbr_mut, bgp_node, bgp_route, bgp_route_opt, dataplane_from_devices,
+    insert_permit_policy, insert_policy, ip_pfx as pfx, ip4, make_bgp_device, make_policy,
+    make_prefix_list as make_pl, rp_stmt, set_confed, set_export_policy, set_import_policy,
+    static_discard,
+};
+
+fn bgp_dev(
+    name: &str,
+    asn: u32,
+    rid: u8,
+    ifaces: &[(&str, &str)],
+    nets: &[&str],
+    nbrs: &[(IpAddr, u32)],
+) -> NeutralDeviceConfig {
+    make_bgp_device(
+        name,
+        ifaces,
+        asn,
+        Ipv4Addr::new(rid, rid, rid, rid),
+        nets,
+        nbrs,
+        false,
+    )
+}
+
+fn node(n: &str, a: u32, r: u8, l: &str) -> NeutralDeviceConfig {
+    bgp_node(n, a, r, l, None, false)
+}
+
+fn src(n: &str, a: u32, r: u8, l: &str, lo: &str) -> NeutralDeviceConfig {
+    bgp_node(n, a, r, l, Some(lo), false)
+}
+
+fn r2_default_peer() -> NeutralDeviceConfig {
+    node("r2", 65002, 2, "10.0.12.2/30:10.0.12.1@65001")
+}
+
+fn pl_match_policy(dev: &mut NeutralDeviceConfig, pl_name: &str, cidr: &str, policy_name: &str) {
+    add_pl(&mut dev.neutral, pl_name, cidr, None);
+    insert_permit_policy(&mut dev.neutral, policy_name, |s| {
+        s.match_prefix_lists = vec![pl_name.to_string()];
+    });
+}
+
+#[test]
+fn bf_6147_10422_local_as_ingress_egress_no_prepend_and_readvertise() {
+    let run = |ingress_no_prepend: bool, egress_replace_as: bool| {
+        let mut r1 = src(
+            "r1",
+            65001,
+            1,
+            "10.0.12.1/30:10.0.12.2@65099",
+            "198.51.100.1/24",
+        );
+        let n12 = bgp_nbr_mut(&mut r1, ip4(10, 0, 12, 2));
+        n12.local_as = Some(65088);
+        n12.local_as_replace_as = egress_replace_as;
+
+        let mut r2 = node(
+            "r2",
+            65002,
+            2,
+            "10.0.12.2/30:10.0.12.1@65088;10.0.23.1/30:10.0.23.2@65003",
+        );
+        let n21 = bgp_nbr_mut(&mut r2, ip4(10, 0, 12, 1));
+        n21.local_as = Some(65099);
+        n21.local_as_no_prepend = ingress_no_prepend;
+
+        let r3 = node("r3", 65003, 3, "10.0.23.2/30:10.0.23.1@65002");
+        let dp = dataplane_from_devices([("r1", r1), ("r2", r2), ("r3", r3)]);
+        assert!(dp.report().converged);
+        (
+            bgp_route(&dp, "r2", "198.51.100.0/24").as_path.clone(),
+            bgp_route(&dp, "r3", "198.51.100.0/24").as_path.clone(),
+        )
+    };
+    assert_eq!(
+        run(false, false),
+        (vec![65099, 65088, 65001], vec![65002, 65099, 65088, 65001])
+    );
+    assert_eq!(run(true, true), (vec![65088], vec![65002, 65088]));
+}
+
+#[test]
+fn bf_10535_10544_deterministic_med_and_always_compare_med() {
+    let run = |deterministic_med: bool, always_compare_med: bool| {
+        let mut dst = node(
+            "dst",
+            65000,
+            9,
+            "10.0.1.1/30:10.0.1.2@65001;10.0.2.1/30:10.0.2.2@65002;10.0.3.1/30:10.0.3.2@65001",
+        );
+        dst.neutral.routing.bgp_processes[0].deterministic_med = deterministic_med;
+        dst.neutral.routing.bgp_processes[0].always_compare_med = always_compare_med;
+
+        let mut devs = vec![("dst", dst)];
+        for (name, cidr, dst_ip, asn, rid, med) in [
+            ("pa", "10.0.1.2/30", "10.0.1.1", 65001, 1, 100),
+            ("pb", "10.0.2.2/30", "10.0.2.1", 65002, 2, 50),
+            ("pc", "10.0.3.2/30", "10.0.3.1", 65001, 3, 10),
+        ] {
+            let mut d = src(
+                name,
+                asn,
+                rid,
+                &format!("{cidr}:{dst_ip}@65000"),
+                "198.51.100.1/24",
+            );
+            set_export_policy(&mut d, dst_ip.parse().expect("ip"), "SET_MED", |s| {
+                s.set_metric = Some(med);
+            });
+            devs.push((name, d));
+        }
+        let dp = dataplane_from_devices(devs);
+        assert!(dp.report().converged);
+        bgp_route(&dp, "dst", "198.51.100.0/24").next_hop
+    };
+    assert_eq!(run(true, false), ip4(10, 0, 2, 2));
+    assert_eq!(run(false, true), ip4(10, 0, 3, 2));
+}
+
+#[test]
+fn bf_10536_5586_multipath_tiebreak_and_seeded_determinism() {
+    let mut dst = node(
+        "dst",
+        65000,
+        9,
+        "10.0.1.1/30:10.0.1.2@65001;10.0.2.1/30:10.0.2.2@65002;10.0.3.1/30:10.0.3.2@65003",
+    );
+    let b_dst = &mut dst.neutral.routing.bgp_processes[0];
+    b_dst.maximum_paths = Some(2);
+    b_dst.multipath_relax = true;
+    b_dst.deterministic_med = true;
+
+    let mut snap = NetworkSnapshot::new().with_device("dst", dst);
+    for (oct, asn) in [(1u8, 65001u32), (2, 65002), (3, 65003)] {
+        let name = format!("p{oct}");
+        let l = format!("10.0.{oct}.2/30:10.0.{oct}.1@65000");
+        snap = snap.with_device(name.clone(), src(&name, asn, oct, &l, "203.0.113.1/24"));
+    }
+
+    let topo = snap.synthesize();
+    let baseline = converge_bgp_with_seed(&snap, &topo, MAX_CONTROL_PLANE_ITERATIONS, 0);
+    assert!(baseline.report.converged);
+    let mp = baseline
+        .bgp_multipath_ribs
+        .get(&("dst".to_string(), DEFAULT_VRF.to_string()))
+        .and_then(|m| m.get(&pfx("203.0.113.0/24")))
+        .expect("multipath routes");
+    assert_eq!(mp.len(), 2);
+
+    for seed in [1u64, 42, 1337, 999_999, u64::MAX] {
+        let res = converge_bgp_with_seed(&snap, &topo, MAX_CONTROL_PLANE_ITERATIONS, seed);
+        assert_eq!(
+            res.bgp_ribs, baseline.bgp_ribs,
+            "seed {seed} diverged on best-path"
+        );
+        assert_eq!(
+            res.bgp_multipath_ribs, baseline.bgp_multipath_ribs,
+            "seed {seed} diverged on multipath"
+        );
+    }
+}
+
+#[test]
+fn bf_10482_peer_as_suppression_evaluated_post_remove_private() {
+    let run = |remove_private: bool, advertise_peer_as: bool| {
+        let r1 = src(
+            "r1",
+            65003,
+            1,
+            "10.0.12.1/30:10.0.12.2@100",
+            "198.51.100.1/24",
+        );
+        let mut r2 = node(
+            "r2",
+            100,
+            2,
+            "10.0.12.2/30:10.0.12.1@65003;10.0.23.1/30:10.0.23.2@65003",
+        );
+        let n23 = bgp_nbr_mut(&mut r2, ip4(10, 0, 23, 2));
+        n23.suppress_peer_as_on_export = true;
+        n23.remove_private_as = remove_private;
+        n23.advertise_peer_as = advertise_peer_as;
+
+        let mut r3 = node("r3", 65003, 3, "10.0.23.2/30:10.0.23.1@100");
+        bgp_nbr_mut(&mut r3, ip4(10, 0, 23, 1)).allowas_in = Some(1);
+        let dp = dataplane_from_devices([("r1", r1), ("r2", r2), ("r3", r3)]);
+        bgp_route_opt(&dp, "r3", "198.51.100.0/24").map(|r| r.as_path.clone())
+    };
+    assert_eq!(run(false, false), None);
+    assert_eq!(run(true, false), Some(vec![100]));
+    assert_eq!(run(false, true), Some(vec![100, 65003]));
+}
+
+#[test]
+fn bf_10421_10420_confed_strip_on_local_as_exit_and_confed_id_loop_check() {
+    let mut r1 = src(
+        "r1",
+        65101,
+        1,
+        "10.0.12.1/30:10.0.12.2@65102",
+        "198.51.100.1/24",
+    );
+    set_confed(&mut r1, 65000, &[65102]);
+
+    let mut r2 = node(
+        "r2",
+        65102,
+        2,
+        "10.0.12.2/30:10.0.12.1@65101;10.0.23.1/30:10.0.23.2@65003",
+    );
+    set_confed(&mut r2, 65000, &[65101]);
+    bgp_nbr_mut(&mut r2, ip4(10, 0, 23, 2)).local_as = Some(65000);
+
+    let r3 = node("r3", 65003, 3, "10.0.23.2/30:10.0.23.1@65000");
+    let dp = dataplane_from_devices([("r1", r1), ("r2", r2), ("r3", r3)]);
+    assert!(dp.report().converged);
+    let r3_route = bgp_route(&dp, "r3", "198.51.100.0/24");
+    assert_eq!(
+        (&r3_route.confed_as_path, &r3_route.as_path),
+        (&vec![], &vec![65000])
+    );
+
+    let mut tx = src(
+        "tx",
+        65003,
+        1,
+        "10.0.1.1/30:10.0.1.2@65999",
+        "203.0.113.1/24",
+    );
+    set_export_policy(&mut tx, ip4(10, 0, 1, 2), "PREPEND_CONFED", |s| {
+        s.set_as_path_prepend = vec![65000];
+    });
+
+    let mut rx = node("rx", 65102, 2, "10.0.1.2/30:10.0.1.1@65003");
+    rx.neutral.routing.bgp_processes[0].confederation_id = Some(65000);
+    bgp_nbr_mut(&mut rx, ip4(10, 0, 1, 1)).local_as = Some(65999);
+
+    let dp_loop = dataplane_from_devices([("tx", tx), ("rx", rx)]);
+    assert!(!bgp_has(&dp_loop, "rx", "203.0.113.0/24"));
+}
+
+// #7611: Junos active main-RIB BGP export semantics
+
+#[test]
+fn bf_7611_junos_export_active_main_rib_routes() {
+    let mut r1 = bgp_dev(
+        "r1",
+        65001,
+        1,
+        &[
+            ("GigabitEthernet0/0", "10.0.12.1/30"),
+            ("Loopback0", "198.51.100.1/24"),
+            ("Loopback1", "203.0.113.1/24"),
+        ],
+        &[],
+        &[(ip4(10, 0, 12, 2), 65002)],
+    );
+    add_pl(&mut r1.neutral, "ALLOW_198", "198.51.100.0/24", None);
+    r1.neutral.routing.bgp_processes[0].export_active_rib_routes = true;
+    set_export_policy(&mut r1, ip4(10, 0, 12, 2), "JUNOS_EXP", |s| {
+        s.match_prefix_lists = vec!["ALLOW_198".into()];
+        s.set_metric = Some(42);
+    });
+
+    let dp = dataplane_from_devices([("r1", r1), ("r2", r2_default_peer())]);
+    assert!(dp.report().converged);
+    assert_eq!(bgp_route(&dp, "r2", "198.51.100.0/24").med, 42);
+    assert!(!bgp_has(&dp, "r2", "203.0.113.0/24"));
+}
+
+// #5631: Negated Junos policy expressions (`! P1`)
+
+#[test]
+fn bf_5631_negated_junos_policy_expressions() {
+    let prefix_lists = hier_config_ir::CatalogMap::from_iter([(
+        "BLOCKED",
+        std::sync::Arc::new(make_pl("BLOCKED", "192.0.2.0/24")),
+    )]);
+    let policies = hier_config_ir::CatalogMap::from_iter([
+        (
+            "P_BLOCKED",
+            std::sync::Arc::new(make_policy(
+                "P_BLOCKED",
+                vec![RoutePolicyStatement {
+                    match_prefix_lists: vec!["BLOCKED".to_string()],
+                    ..RoutePolicyStatement::new(RoutePolicyAction::Permit)
+                }],
+            )),
+        ),
+        (
+            "P_CALLER",
+            std::sync::Arc::new(make_policy(
+                "P_CALLER",
+                vec![RoutePolicyStatement {
+                    call_policy: Some("! P_BLOCKED".to_string()),
+                    set_local_preference: Some(222),
+                    ..RoutePolicyStatement::new(RoutePolicyAction::Permit)
+                }],
+            )),
+        ),
+    ]);
+    let (ec, ea, eacl) = (
+        hier_config_ir::CatalogMap::new(),
+        hier_config_ir::CatalogMap::new(),
+        hier_config_ir::CatalogMap::new(),
+    );
+    let eval_chain = |chain: &str, ctx: &mut RoutePolicyContext| {
+        evaluate_policy_chain(
+            &[chain.to_string()],
+            ctx,
+            &prefix_lists,
+            &ec,
+            &ea,
+            &eacl,
+            &policies,
+        )
+    };
+    let eval_caller = |ctx: &mut RoutePolicyContext| {
+        evaluate_route_policy_full(
+            &policies["P_CALLER"],
+            ctx,
+            &prefix_lists,
+            &ec,
+            &ea,
+            &eacl,
+            &policies,
+        )
+    };
+
+    let mut blocked = RoutePolicyContext::new(pfx("192.0.2.0/24"));
+    assert!(!eval_chain("!P_BLOCKED", &mut blocked));
+    assert!(!eval_caller(&mut blocked));
+
+    let mut allowed = RoutePolicyContext::new(pfx("198.51.100.0/24"));
+    assert!(eval_chain("! P_BLOCKED", &mut allowed));
+    assert!(eval_caller(&mut allowed));
+    assert_eq!(allowed.local_preference, 222);
+}
+
+// #5375: Unified BGP default-originate with conditional route-map gating & mutations
+
+#[test]
+fn bf_5375_unified_default_originate_gating_and_mutations() {
+    let run = |has_trigger_route: bool| {
+        let ifaces: Vec<_> = if has_trigger_route {
+            vec![
+                ("GigabitEthernet0/0", "10.0.12.1/30"),
+                ("Loopback0", "198.51.100.1/24"),
+            ]
+        } else {
+            vec![("GigabitEthernet0/0", "10.0.12.1/30")]
+        };
+        let mut r1 = bgp_dev("r1", 65001, 1, &ifaces, &[], &[(ip4(10, 0, 12, 2), 65002)]);
+        add_pl(&mut r1.neutral, "TRIG", "198.51.100.0/24", None);
+        insert_permit_policy(&mut r1.neutral, "DEF_GATE", |s| {
+            s.match_prefix_lists = vec!["TRIG".into()];
+            s.set_metric = Some(77);
+            s.add_communities = vec!["65001:999".into()];
+        });
+        let n12 = bgp_nbr_mut(&mut r1, ip4(10, 0, 12, 2));
+        n12.default_originate = true;
+        n12.default_originate_route_map = Some("DEF_GATE".to_string());
+        n12.send_community = true;
+
+        let dp = dataplane_from_devices([("r1", r1), ("r2", r2_default_peer())]);
+        bgp_route_opt(&dp, "r2", "0.0.0.0/0").cloned()
+    };
+
+    assert!(run(false).is_none());
+    let def = run(true).expect("default route originated when trigger present");
+    assert_eq!(def.med, 77);
+    assert!(def.communities.contains("65001:999"));
+}
+
+// #2926: BGP RFC 5549 (IPv4 NLRI advertised with IPv6 next-hop / extended-nexthop)
+
+#[test]
+fn bf_2926_rfc5549_ipv4_nlri_with_ipv6_next_hop() {
+    let ip6_1 = IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 0, 1, 0, 0, 0, 1));
+    let ip6_2 = IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 0, 1, 0, 0, 0, 2));
+    let run = |extended_nexthop: bool| {
+        let mut r1 = src(
+            "r1",
+            65001,
+            1,
+            "2001:db8:0:1::1/64:2001:db8:0:1::2@65002",
+            "198.51.100.1/24",
+        );
+        bgp_nbr_mut(&mut r1, ip6_2).extended_nexthop = extended_nexthop;
+        let mut r2 = node("r2", 65002, 2, "2001:db8:0:1::2/64:2001:db8:0:1::1@65001");
+        bgp_nbr_mut(&mut r2, ip6_1).extended_nexthop = extended_nexthop;
+        let dp = dataplane_from_devices([("r1", r1), ("r2", r2)]);
+        bgp_route_opt(&dp, "r2", "198.51.100.0/24").map(|r| r.next_hop)
+    };
+    assert_eq!(run(false), None);
+    assert_eq!(run(true), Some(ip6_1));
+}
+
+// #8719: Both space and Cisco underscore `_` delimiters in expanded community-list
+
+#[test]
+fn bf_8719_expanded_community_list_space_and_underscore_delimiters() {
+    let mk = |name: &str, expr: &str| CommunityList {
+        name: name.to_string(),
+        expanded: true,
+        entries: vec![CommunityListEntry {
+            action: AclAction::Permit,
+            communities: vec![expr.to_string()],
+        }],
+    };
+    let cl_paren_space = mk("PAREN_SPACE", "(^| )65001:100( |$)");
+    let cl_anchored_space = mk("ANCHORED_SPACE", "^65001:100 65002:200$");
+    let cl_underscore = mk("UNDERSCORE", "_65001:100_");
+
+    let pair: BTreeSet<String> = ["65001:100", "65002:200"]
+        .into_iter()
+        .map(String::from)
+        .collect();
+    let triple: BTreeSet<String> = ["65001:100", "65001:500", "65002:200"]
+        .into_iter()
+        .map(String::from)
+        .collect();
+    let superstr = BTreeSet::from(["65001:1000".to_string()]);
+
+    assert!(cl_paren_space.matches(&pair));
+    assert!(cl_paren_space.matches(&triple));
+    assert!(!cl_paren_space.matches(&superstr));
+    assert!(cl_anchored_space.matches(&pair));
+    assert!(!cl_anchored_space.matches(&triple));
+    assert!(cl_underscore.matches(&pair));
+    assert!(!cl_underscore.matches(&superstr));
+}
+
+// #6333: Cisco IOS BGP redistribution route-map ignores BGP-only match clauses on non-BGP
+
+#[test]
+fn bf_6333_redistribution_bgp_only_match_clauses_fail_on_static() {
+    let mut r1 = bgp_dev(
+        "r1",
+        65001,
+        1,
+        &[("GigabitEthernet0/0", "10.0.12.1/30")],
+        &[],
+        &[],
+    );
+    r1.neutral
+        .routing
+        .static_routes
+        .push(static_discard(DEFAULT_VRF, "198.51.100.0/24"));
+    add_pl(&mut r1.neutral, "PL_STATIC", "198.51.100.0/24", None);
+    insert_policy(
+        &mut r1.neutral,
+        "REDIST_MAP",
+        vec![
+            rp_stmt(RoutePolicyAction::Permit, |s| {
+                s.sequence = Some(10);
+                s.match_as_path_regex = Some(".*".into());
+                s.set_metric = Some(10);
+            }),
+            rp_stmt(RoutePolicyAction::Permit, |s| {
+                s.sequence = Some(20);
+                s.match_communities = vec!["65001:100".into()];
+                s.set_metric = Some(20);
+            }),
+            rp_stmt(RoutePolicyAction::Permit, |s| {
+                s.sequence = Some(30);
+                s.match_prefix_lists = vec!["PL_STATIC".into()];
+                s.set_metric = Some(30);
+            }),
+        ],
+    );
+    r1.neutral.routing.bgp_processes[0].redistribute_static = true;
+    r1.neutral.routing.bgp_processes[0].redistribute_static_policy = Some("REDIST_MAP".to_string());
+
+    let dp = dataplane_from_devices([("r1", r1)]);
+    assert_eq!(
+        bgp_route(&dp, "r1", "198.51.100.0/24").med,
+        30,
+        "seq 10 (match as-path .*) and seq 20 (match community) must not match static route"
+    );
+}
+
+// #6072: Cisco IOS BGP auto-summary classful route origination
+
+#[test]
+fn bf_6072_ios_auto_summary_classful_network_origination() {
+    let run = |auto_summary: bool| {
+        let mut r1 = bgp_dev(
+            "r1",
+            65001,
+            1,
+            &[("Loopback0", "10.1.2.1/24")],
+            &["10.0.0.0/8"],
+            &[],
+        );
+        r1.neutral.routing.bgp_processes[0].auto_summary = auto_summary;
+        bgp_has(&dataplane_from_devices([("r1", r1)]), "r1", "10.0.0.0/8")
+    };
+
+    assert!(!run(false));
+    assert!(run(true));
+}
+
+// #6301: Cisco IOS conditional route injection (`bgp inject-map ... exist-map ...`)
+
+#[test]
+fn bf_6301_ios_conditional_route_injection_copy_attributes() {
+    let run = |has_aggregate: bool, copy_attributes: bool| {
+        let ifaces: Vec<_> = if has_aggregate {
+            vec![
+                ("GigabitEthernet0/0", "10.0.12.1/30"),
+                ("Loopback0", "10.0.0.1/16"),
+            ]
+        } else {
+            vec![("GigabitEthernet0/0", "10.0.12.1/30")]
+        };
+        let nets: &[&str] = if has_aggregate { &["10.0.0.0/16"] } else { &[] };
+        let mut r1 = bgp_dev("r1", 65001, 1, &ifaces, nets, &[(ip4(10, 0, 12, 2), 65002)]);
+        set_export_policy(&mut r1, ip4(10, 0, 12, 2), "TAG_AGG", |s| {
+            s.set_metric = Some(55);
+            s.add_communities = vec!["65001:42".into()];
+        });
+        bgp_nbr_mut(&mut r1, ip4(10, 0, 12, 2)).send_community = true;
+
+        let mut r2 = r2_default_peer();
+        pl_match_policy(&mut r2, "EXIST_PL", "10.0.0.0/16", "EXIST_MAP");
+        pl_match_policy(&mut r2, "INJ_PL", "10.0.1.0/24", "INJECT_MAP");
+        r2.neutral.routing.bgp_processes[0]
+            .conditional_injections
+            .push(BgpConditionalInjection {
+                inject_map: "INJECT_MAP".to_string(),
+                exist_map: "EXIST_MAP".to_string(),
+                copy_attributes,
+            });
+
+        let dp = dataplane_from_devices([("r1", r1), ("r2", r2)]);
+        bgp_route_opt(&dp, "r2", "10.0.1.0/24").cloned()
+    };
+
+    assert!(run(false, true).is_none());
+    let injected = run(true, true).expect("injected more-specific route");
+    assert_eq!(injected.med, 55);
+    assert!(injected.communities.contains("65001:42"));
+
+    let injected_no_copy = run(true, false).expect("injected without copy-attributes");
+    assert_eq!(injected_no_copy.med, 0);
+    assert!(injected_no_copy.communities.is_empty());
+}
+
+// #4297: Junos `routing-options resolution rib <rib> import <policy>`
+
+#[test]
+fn bf_4297_junos_resolution_import_policy_constrains_nexthop() {
+    let run = |permit_resolution: bool| {
+        let r1 = src(
+            "r1",
+            65001,
+            1,
+            "10.0.12.1/30:10.0.12.2@65002",
+            "198.51.100.1/24",
+        );
+        let mut r2 = r2_default_peer();
+        add_pl(&mut r2.neutral, "RES_PL", "10.0.12.0/30", None);
+        let action = if permit_resolution {
+            RoutePolicyAction::Permit
+        } else {
+            RoutePolicyAction::Deny
+        };
+        insert_policy(
+            &mut r2.neutral,
+            "RES_POL",
+            vec![rp_stmt(action, |s| {
+                s.match_prefix_lists = vec!["RES_PL".into()];
+            })],
+        );
+        r2.neutral.routing.bgp_processes[0].resolution_import_policy = Some("RES_POL".to_string());
+        bgp_has(
+            &dataplane_from_devices([("r1", r1), ("r2", r2)]),
+            "r2",
+            "198.51.100.0/24",
+        )
+    };
+    assert!(run(true) && !run(false));
+}
+
+// #1836: Cisco IOS conditional BGP advertisement (`advertise-map` + `exist-map`/`non-exist-map`)
+
+#[test]
+fn bf_1836_ios_conditional_bgp_advertisement_exist_and_non_exist() {
+    let run = |has_condition_prefix: bool, advertise_when_exists: bool| {
+        let mut ifaces = vec![
+            ("GigabitEthernet0/0", "10.0.12.1/30"),
+            ("Loopback0", "203.0.113.1/24"),
+        ];
+        let mut nets = vec!["203.0.113.0/24"];
+        if has_condition_prefix {
+            ifaces.push(("Loopback1", "198.51.100.1/24"));
+            nets.push("198.51.100.0/24");
+        }
+        let mut r1 = bgp_dev(
+            "r1",
+            65001,
+            1,
+            &ifaces,
+            &nets,
+            &[(ip4(10, 0, 12, 2), 65002)],
+        );
+        pl_match_policy(&mut r1, "ADV_PL", "203.0.113.0/24", "ADV_MAP");
+        pl_match_policy(&mut r1, "COND_PL", "198.51.100.0/24", "COND_MAP");
+        bgp_nbr_mut(&mut r1, ip4(10, 0, 12, 2))
+            .conditional_advertisements
+            .push(BgpConditionalAdvertisement {
+                advertise_map: "ADV_MAP".to_string(),
+                condition_map: "COND_MAP".to_string(),
+                advertise_when_exists,
+            });
+
+        bgp_has(
+            &dataplane_from_devices([("r1", r1), ("r2", r2_default_peer())]),
+            "r2",
+            "203.0.113.0/24",
+        )
+    };
+
+    assert!(run(true, true));
+    assert!(!run(false, true));
+    assert!(!run(true, false));
+    assert!(run(false, false));
+}
+
+// #1810: Aggregate discard route & AD driven by explicit IR fields
+
+#[test]
+fn bf_1810_aggregate_discard_route_and_ad_from_explicit_ir_fields() {
+    let run = |distance_aggregate: Option<u8>, install_discard: Option<bool>| {
+        let mut r1 = bgp_dev(
+            "r1",
+            65001,
+            1,
+            &[("Loopback0", "10.1.0.1/24")],
+            &["10.1.0.0/24"],
+            &[],
+        );
+        let b1 = &mut r1.neutral.routing.bgp_processes[0];
+        b1.aggregates.push(BgpAggregate {
+            prefix: pfx("10.1.0.0/16"),
+            summary_only: true,
+            aggregator: None,
+            attribute_policy: None,
+        });
+        b1.distance_aggregate = distance_aggregate;
+        b1.install_aggregate_discard_route = install_discard;
+
+        let dp = dataplane_from_devices([("r1", r1)]);
+        let in_bgp = dp
+            .bgp_routes("r1", DEFAULT_VRF)
+            .is_some_and(|m| m.contains_key(&pfx("10.1.0.0/16")));
+        let rib_ad = dp
+            .ribs()
+            .get("r1")
+            .and_then(|m| m.get(DEFAULT_VRF))
+            .and_then(|rib| rib.routes().get(&pfx("10.1.0.0/16")))
+            .and_then(|routes| {
+                routes
+                    .iter()
+                    .find(|r| matches!(r.next_hop, RibNextHop::Discard))
+                    .map(|r| r.admin_distance)
+            });
+        (in_bgp, rib_ad)
+    };
+
+    assert_eq!(run(Some(130), Some(true)), (true, Some(130)));
+    assert_eq!(run(Some(130), Some(false)), (true, None));
+}
+
+// #10557: RFC 8326 GRACEFUL_SHUTDOWN (65535:0) lowers eBGP local-pref to 0
+
+#[test]
+fn bf_10557_rfc8326_graceful_shutdown_lowers_ebgp_local_pref_post_import() {
+    let mut r_gshut = src(
+        "r_gshut",
+        65001,
+        1,
+        "10.0.13.1/30:10.0.13.2@65003",
+        "198.51.100.1/24",
+    );
+    set_export_policy(&mut r_gshut, ip4(10, 0, 13, 2), "TAG_GSHUT", |s| {
+        s.add_communities = vec!["65535:0".into()];
+    });
+    bgp_nbr_mut(&mut r_gshut, ip4(10, 0, 13, 2)).send_community = true;
+
+    let mut r_norm = src(
+        "r_norm",
+        65002,
+        2,
+        "10.0.23.1/30:10.0.23.2@65003",
+        "198.51.100.1/24",
+    );
+    bgp_nbr_mut(&mut r_norm, ip4(10, 0, 23, 2)).send_community = true;
+
+    let mut r_rx = node(
+        "r_rx",
+        65003,
+        3,
+        "10.0.13.2/30:10.0.13.1@65001;10.0.23.2/30:10.0.23.1@65002",
+    );
+    set_import_policy(&mut r_rx, ip4(10, 0, 13, 1), "BOOST_LP", |s| {
+        s.set_local_preference = Some(250);
+    });
+
+    let single_dp = dataplane_from_devices([("r_gshut", r_gshut.clone()), ("r_rx", r_rx.clone())]);
+    assert_eq!(
+        bgp_route(&single_dp, "r_rx", "198.51.100.0/24").local_preference,
+        0
+    );
+
+    let dp = dataplane_from_devices([("r_gshut", r_gshut), ("r_norm", r_norm), ("r_rx", r_rx)]);
+    let best = bgp_route(&dp, "r_rx", "198.51.100.0/24");
+    assert_eq!(
+        (best.next_hop, best.local_preference),
+        (ip4(10, 0, 23, 1), 100)
+    );
+}

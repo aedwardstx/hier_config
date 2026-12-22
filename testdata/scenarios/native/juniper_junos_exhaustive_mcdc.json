@@ -1,0 +1,128 @@
+{
+  "schema_version": 1,
+  "name": "juniper_junos_exhaustive_mcdc",
+  "description": "Exhaustive 2-device Juniper Junos scenario (junos-set-core1 in set format and junos-hier-srx2 in curly-brace format) exercising canonicalization (quoted & unquoted port-mode, port ranges, reject->discard), interface-range expansion, VLANs/VXLAN/EVPN L2+L3 VNIs, asymmetric VRF RTs, VRF OSPF & static routes, confederation, static preference/tag/as-path/interface-nh, rib-groups, firewall filters v4/v6 (src/dst addr, port ranges, tcp-flags, icmp-type/code, log, input-list/output-list, egress v6), policy-statements (next-hop, as-path-prepend, community set/delete, origin, tag, next term, from policy/instance), OSPF/IS-IS advanced, BGP advanced group+neighbor flags & policy chains, and SRX security policies (global, destination-address-excluded, permit/deny modifiers, count, NAT range/dest-port/interface-overload) with self-emission and 2 MC/DC perturbations.",
+  "provenance": {
+    "source": "native",
+    "license": "Apache-2.0"
+  },
+  "require_identical_neutral_emit": false,
+  "devices": [
+    {
+      "name": "junos-set-core1",
+      "platform": "JUNIPER_JUNOS",
+      "render_targets": [
+        "JUNIPER_JUNOS"
+      ],
+      "config": "set system host-name junos-set-core1\nset vlans v100 vlan-id 100\nset vlans v100 vxlan vni 10100\nset vlans v100 interface ge-0/0/6.0\nset vlans v100 l3-interface irb.100\nset vlans v200 vlan-id 200\nset switch-options vtep-source-interface lo0.0\nset routing-options router-id 10.255.0.1\nset routing-options autonomous-system 65001\nset routing-options confederation 65500\nset routing-options confederation members 65001\nset routing-options confederation members 65002\nset routing-options static route 10.90.0.0/24 next-hop ge-0/0/0.0\nset routing-options static route 10.90.0.0/24 preference 15\nset routing-options static route 10.90.0.0/24 tag 42\nset routing-options static route 10.90.0.0/24 as-path path \"65100 65200\"\nset routing-options static route 10.99.99.0/24 reject\nset routing-options static route \"10.99.97.0/24\" reject\nset routing-options rib-groups RG_EMPTY\nset routing-options rib-groups RG_PARTIAL import-rib\nset interfaces ge-0/0/0 unit 0 family inet address 10.0.12.1/30\nset interfaces ge-0/0/0 unit 0 family inet6 address 2001:db8:0:12::1/64\nset interfaces ge-0/0/0 unit 0 family iso\nset interfaces ge-0/0/0 unit 0 family inet filter input-list [ J_IN_V4 J_IN_V4_B ]\nset interfaces ge-0/0/0 unit 0 family inet filter output-list [ J_IN_V4 ]\nset interfaces ge-0/0/0 unit 0 family inet6 filter input J_IN_V6\nset interfaces ge-0/0/0 unit 0 family inet6 filter output J_IN_V6\nset interfaces ge-0/0/1 unit 0 family inet address 10.0.13.1/30\nset interfaces ge-0/0/1 unit 0 family iso\nset interfaces ge-0/0/2 unit 0 family inet address 10.0.14.1/30\nset interfaces ge-0/0/2 unit 0 family iso\nset interfaces ge-0/0/3 ether-options 802.3ad ae0\nset interfaces ae0 aggregated-ether-options lacp active\nset interfaces ae0 unit 0 family inet address 10.0.20.1/30\nset interfaces ge-0/0/4 native-vlan-id 100\nset interfaces ge-0/0/4 unit 0 family ethernet-switching port-mode trunk\nset interfaces ge-0/0/4 unit 0 family ethernet-switching native-vlan-id v200\nset interfaces ge-0/0/4 unit 0 family ethernet-switching vlan members all\nset interfaces ge-0/0/4 unit 0 family ethernet-switching vlan members 100-102\nset interfaces ge-0/0/4 unit 0 family ethernet-switching vlan members 200\nset interfaces ge-0/0/5 native-vlan-id v100\nset interfaces \"ge-0/0/5\" unit 0 family ethernet-switching port-mode access\nset interfaces ge-0/0/6 unit 0 encapsulation vlan-bridge\nset interfaces ge-0/0/6 unit 0 description \"BRIDGE UNIT\"\nset interfaces ge-0/0/7 unit 0 disable\nset interfaces ge-0/0/8 disable\nset interfaces irb unit 100 family inet address 10.10.100.1/24\nset interfaces irb unit 200 family inet address 10.10.200.1/24\nset interfaces lo0 unit 0 family inet address 10.255.0.1/32\nset interfaces lo0 unit 0 family inet6 address 2001:db8:ff::1/128\nset interfaces lo0 unit 0 family iso address 49.0001.0102.5500.0001.00\nset interfaces interface-range ACCESS_PORTS member ge-0/0/10\nset interfaces interface-range ACCESS_PORTS member-range ge-0/0/11 to ge-0/0/13\nset interfaces interface-range ACCESS_PORTS native-vlan-id 100\nset interfaces interface-range ACCESS_PORTS unit 0 family ethernet-switching\nset interfaces interface-range ACCESS_PORTS unit 0 family ethernet-switching interface-mode access\nset interfaces interface-range ACCESS_PORTS unit 0 family ethernet-switching vlan members v100\nset interfaces interface-range TRUNK_PORTS member-range ge-0/0/14 to ge-0/0/15\nset interfaces interface-range TRUNK_PORTS unit 0 family ethernet-switching interface-mode trunk\nset interfaces interface-range TRUNK_PORTS unit 0 family ethernet-switching native-vlan-id 200\nset interfaces interface-range TRUNK_PORTS unit 0 family ethernet-switching vlan members [ 100 200 ]\nset interfaces interface-range TRUNK_PORTS unit 0 family inet filter input J_IN_V4\nset interfaces interface-range TRUNK_PORTS unit 0 family inet filter output-list [ J_IN_V4 ]\nset routing-instances CORP_VRF instance-type vrf\nset routing-instances CORP_VRF interface irb.100\nset routing-instances CORP_VRF route-distinguisher 65001:100\nset routing-instances CORP_VRF vrf-target import target:65001:100\nset routing-instances CORP_VRF vrf-target export target:65001:200\nset routing-instances CORP_VRF vlans v200 interface ge-0/0/7.0\nset routing-instances CORP_VRF vlans v200 l3-interface irb.200\nset routing-instances CORP_VRF vtep-source-interface lo0.0\nset routing-instances CORP_VRF protocols evpn ip-prefix-routes vni 50001\nset routing-instances CORP_VRF routing-options static route 10.88.0.0/24 next-hop 10.10.100.2\nset routing-instances CORP_VRF protocols ospf area 0.0.0.0 interface irb.100\nset routing-instances CORP_VRF protocols ospf area 0.0.0.0 interface all passive\nset routing-instances CORP_VRF protocols ospf area 0.0.0.0 interface all metric 10\nset protocols ospf area 0.0.0.0 interface ge-0/0/0.0\nset protocols ospf area 0.0.0.0 interface ge-0/0/1.0 metric 25\nset protocols ospf area 0.0.0.0 interface ge-0/0/7.0 disable\nset protocols ospf area 0.0.0.0 interface lo0.0 passive\nset protocols ospf area 0.0.0.1 area-range 10.70.0.0/16 restrict\nset protocols ospf area 0.0.0.1 area-range 10.70.0.0/16 override-metric 50\nset protocols isis interface ge-0/0/1.0\nset protocols isis interface ge-0/0/0.0 level 1 disable\nset protocols isis interface ge-0/0/0.0 level 2 metric 30\nset protocols isis interface ge-0/0/0.0 hello-authentication-key isissecret\nset protocols isis interface ge-0/0/2.0 level 2 disable\nset protocols isis interface ge-0/0/2.0 level 1 metric 15\nset protocols isis interface lo0.0 passive\nset policy-options prefix-list J_PFX 10.0.0.0/8\nset policy-options community J_COMM members 65001:100\nset policy-options policy-statement J_SUB term s1 then accept\nset policy-options policy-statement J_POL term t1 from community J_COMM\nset policy-options policy-statement J_POL term t1 from policy J_SUB\nset policy-options policy-statement J_POL term t1 from instance CORP_VRF\nset policy-options policy-statement J_POL term t1 then next-hop 10.0.12.2\nset policy-options policy-statement J_POL term t1 then as-path-prepend \"65001 65001\"\nset policy-options policy-statement J_POL term t1 then community set J_COMM\nset policy-options policy-statement J_POL term t1 then community delete J_COMM\nset policy-options policy-statement J_POL term t1 then origin egp\nset policy-options policy-statement J_POL term t1 then tag 777\nset policy-options policy-statement J_POL term t1 then next term\nset policy-options policy-statement J_POL term t2 from instance master\nset policy-options policy-statement J_POL term t2 then origin incomplete\nset policy-options policy-statement J_POL term t2 then accept\nset protocols bgp group EBGP_ADV type external\nset protocols bgp group EBGP_ADV local-address 10.255.0.1\nset protocols bgp group EBGP_ADV multihop ttl 4\nset protocols bgp group EBGP_ADV remove-private\nset protocols bgp group EBGP_ADV allow 10.99.0.0/16\nset protocols bgp group EBGP_ADV multipath multiple-as\nset protocols bgp group EBGP_ADV family inet unicast add-path receive\nset protocols bgp group EBGP_ADV family inet unicast add-path send path-count 2\nset protocols bgp group EBGP_ADV authentication-key grpsecret\nset protocols bgp group EBGP_ADV cluster 10.255.0.1\nset protocols bgp group EBGP_ADV neighbor 10.0.12.2 peer-as 65002\nset protocols bgp group EBGP_ADV neighbor 10.0.12.2 description \"PEER_SRX2\"\nset protocols bgp group EBGP_ADV neighbor 10.0.12.2 local-address 10.0.12.1\nset protocols bgp group EBGP_ADV neighbor 10.0.12.2 multihop ttl 3\nset protocols bgp group EBGP_ADV neighbor 10.0.12.2 import J_POL\nset protocols bgp group EBGP_ADV neighbor 10.0.12.2 import J_SUB\nset protocols bgp group EBGP_ADV neighbor 10.0.12.2 export J_POL\nset protocols bgp group EBGP_ADV neighbor 10.0.12.2 export J_SUB\nset protocols bgp group EBGP_ADV neighbor 10.0.12.2 local-as 65101\nset protocols bgp group EBGP_ADV neighbor 10.0.12.2 remove-private\nset protocols bgp group EBGP_ADV neighbor 10.0.12.2 authentication-key nbrsecret\nset protocols bgp group EBGP_ADV neighbor 10.0.12.99 peer-as 65099\nset protocols bgp group EBGP_ADV neighbor 10.0.12.99 shutdown\nset firewall family inet filter J_IN_V4 term t1 from source-address 10.10.0.0/16\nset firewall family inet filter J_IN_V4 term t1 from destination-address 10.20.0.0/16\nset firewall family inet filter J_IN_V4 term t1 from protocol tcp\nset firewall family inet filter J_IN_V4 term t1 from source-port 1024-65535\nset firewall family inet filter J_IN_V4 term t1 from destination-port http-https\nset firewall family inet filter J_IN_V4 term t1 from tcp-flags syn|ack|fin|rst|psh|urg\nset firewall family inet filter J_IN_V4 term t1 then log\nset firewall family inet filter J_IN_V4 term t1 then accept\nset firewall family inet filter J_IN_V4 term t2 from protocol icmp\nset firewall family inet filter J_IN_V4 term t2 from icmp-type 8\nset firewall family inet filter J_IN_V4 term t2 from icmp-code 0\nset firewall family inet filter J_IN_V4 term t2 then accept\nset firewall family inet filter J_IN_V4 term t3 from destination-port 23\nset firewall family inet filter J_IN_V4 term t3 then reject\nset firewall family inet filter J_IN_V4 term t4 then accept\nset firewall family inet filter \"QUOTED_F\" term qt1 from destination-port http-https\nset firewall family inet filter \"QUOTED_F\" term qt1 then reject\nset firewall family inet filter J_IN_V4_B term allow-all then accept\nset firewall family inet6 filter J_IN_V6 term t1 from source-address 2001:db8:1::/48\nset firewall family inet6 filter J_IN_V6 term t1 from destination-address 2001:db8:2::/48\nset firewall family inet6 filter J_IN_V6 term t1 then accept\nset firewall family inet6 filter J_IN_V6 term t2 then accept\nset security zones security-zone trust interfaces ge-0/0/0.0\nset security zones security-zone untrust interfaces ge-0/0/1.0\nset security zones security-zone trust address-book address trust-net 10.10.0.0/16\nset security zones security-zone untrust address-book address blocked-net 10.99.0.0/16\nset security nat source pool snat-range address 198.51.100.10 to 198.51.100.20\nset security nat destination pool dnat-web address 10.10.10.50\nset security nat destination pool dnat-web address port 8443\nset security nat source rule-set rs-iface from zone trust\nset security nat source rule-set rs-iface to zone untrust\nset security nat source rule-set rs-iface rule r-if match source-address 10.10.0.0/16\nset security nat source rule-set rs-iface rule r-if then source-nat interface\nset security policies global policy g-deny match source-address any\nset security policies global policy g-deny match destination-address blocked-net\nset security policies global policy g-deny match destination-address-excluded\nset security policies global policy g-deny match application any\nset security policies global policy g-deny then deny\nset security policies global policy g-deny then log session-init\nset security policies global policy g-deny then count\nset security policies from-zone trust to-zone untrust policy p-mod match source-address trust-net\nset security policies from-zone trust to-zone untrust policy p-mod match destination-address blocked-net\nset security policies from-zone trust to-zone untrust policy p-mod match destination-address-excluded\nset security policies from-zone trust to-zone untrust policy p-mod match application junos-https\nset security policies from-zone trust to-zone untrust policy p-mod then permit no-services-offload\nset security policies from-zone trust to-zone untrust policy p-mod then count\nset security policies from-zone trust to-zone untrust policy p-rej match source-address 10.77.0.0/24\nset security policies from-zone trust to-zone untrust policy p-rej match destination-address 10.78.0.0/24\nset security policies from-zone trust to-zone untrust policy p-rej match application any\nset security policies from-zone trust to-zone untrust policy p-rej then deny no-services-offload\n"
+    },
+    {
+      "name": "junos-hier-srx2",
+      "platform": "JUNIPER_JUNOS",
+      "render_targets": [
+        "JUNIPER_JUNOS"
+      ],
+      "config": "system {\n    host-name junos-hier-srx2;\n}\ninterfaces {\n    ge-0/0/0 {\n        unit 0 {\n            family inet {\n                address 10.0.12.2/30;\n            }\n            family inet6 {\n                address 2001:db8:0:12::2/64;\n            }\n            family iso;\n        }\n    }\n    lo0 {\n        unit 0 {\n            family inet {\n                address 10.255.0.2/32;\n            }\n            family inet6 {\n                address 2001:db8:ff::2/128;\n            }\n            family iso {\n                address 49.0001.0102.5500.0002.00;\n            }\n        }\n    }\n}\nrouting-options {\n    router-id 10.255.0.2;\n    autonomous-system 65002;\n}\nprotocols {\n    ospf {\n        area 0.0.0.0 {\n            interface ge-0/0/0.0;\n            interface lo0.0 {\n                passive;\n            }\n        }\n    }\n    isis {\n        level 2 disable;\n        interface ge-0/0/0.0 {\n            point-to-point;\n        }\n        interface lo0.0 {\n            passive;\n        }\n    }\n    bgp {\n        group EBGP_CORE {\n            type external;\n            neighbor 10.0.12.1 {\n                peer-as 65001;\n            }\n        }\n    }\n}\n"
+    }
+  ],
+  "layer1_edges": [
+    {
+      "node1": "junos-set-core1",
+      "iface1": "ge-0/0/0.0",
+      "node2": "junos-hier-srx2",
+      "iface2": "ge-0/0/0.0"
+    }
+  ],
+  "checks": [
+    {
+      "question": "routes",
+      "params": {
+        "nodes": ["junos-set-core1"],
+        "vrfs": ["default"]
+      },
+      "expect": {
+        "min_rows": 4,
+        "rows": [
+          {
+            "node": "junos-set-core1",
+            "network": "10.255.0.2/32"
+          },
+          {
+            "node": "junos-set-core1",
+            "network": "10.90.0.0/24"
+          }
+        ]
+      }
+    },
+    {
+      "question": "routes",
+      "params": {
+        "nodes": ["junos-hier-srx2"],
+        "vrfs": ["default"]
+      },
+      "expect": {
+        "min_rows": 3,
+        "rows": [
+          {
+            "node": "junos-hier-srx2",
+            "network": "10.255.0.1/32"
+          }
+        ]
+      }
+    }
+  ],
+  "perturbations": [
+    {
+      "id": "shutdown_link_loses_remote_loopback",
+      "condition": "junos_core1_ge000_up",
+      "replace_cli": {
+        "device": "junos-set-core1",
+        "target": "set interfaces ge-0/0/0 unit 0 family inet address 10.0.12.1/30",
+        "replacement": "set interfaces ge-0/0/0 unit 0 disable\nset interfaces ge-0/0/0 unit 0 family inet address 10.0.12.1/30"
+      },
+      "checks": [
+        {
+          "question": "routes",
+          "params": {
+            "nodes": ["junos-set-core1"],
+            "vrfs": ["default"]
+          },
+          "expect": {
+            "absent_rows": [
+              {
+                "node": "junos-set-core1",
+                "network": "10.255.0.2/32"
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "change_static_preference_keeps_route",
+      "condition": "junos_static_pref_15",
+      "replace_cli": {
+        "device": "junos-set-core1",
+        "target": "set routing-options static route 10.90.0.0/24 preference 15",
+        "replacement": "set routing-options static route 10.90.0.0/24 preference 25"
+      },
+      "checks": [
+        {
+          "question": "routes",
+          "params": {
+            "nodes": ["junos-set-core1"],
+            "vrfs": ["default"]
+          },
+          "expect": {
+            "rows": [
+              {
+                "node": "junos-set-core1",
+                "network": "10.90.0.0/24"
+              }
+            ]
+          }
+        }
+      ]
+    }
+  ]
+}

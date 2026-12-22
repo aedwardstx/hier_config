@@ -1,0 +1,137 @@
+{
+  "schema_version": 1,
+  "name": "paloalto_ion_scm_sdwan_mcdc",
+  "description": "Synthetic Palo Alto Prisma SD-WAN (ION) SCM YAML hub/core scenario verifying interfaces, BGP, route-maps, static routes, SD-WAN overlay, and management-plane lowering.",
+  "provenance": {
+    "source": "native",
+    "license": "Apache-2.0"
+  },
+  "require_identical_neutral_emit": false,
+  "devices": [
+    {
+      "name": "ion-hub-1",
+      "platform": "PALOALTO_ION",
+      "config": "sites v4.13:\n  00100 - SYNTH-HUB:\n    admin_state: active\n    element_cluster_role: HUB\n    waninterfaces v2.10:\n      HUB-ISP1:\n        label_id: public-internet\n        link_bw_up: 1000.0\n        link_bw_down: 1000.0\n    elements v3.1:\n      ion-hub-1:\n        l3_lan_forwarding: true\n        interfaces v4.21:\n          '1':\n            admin_up: true\n            description: Hub WAN Circuit\n            ipv4_config:\n              dns_v4_config:\n                name_servers:\n                  - 192.0.2.53\n              routes:\n                - destination: 0.0.0.0/0\n                  via: 198.51.100.1\n              static_config:\n                address: 198.51.100.2/30\n              type: static\n            mtu: 1500\n            nat_zone_id: internet\n            site_wan_interface_ids:\n              - HUB-ISP1\n            type: port\n          '2':\n            admin_up: true\n            description: Hub Core Peering\n            ipv4_config:\n              static_config:\n                address: 203.0.113.1/30\n              type: static\n            mtu: 1500\n            type: port\n        routing:\n          bgp:\n            global_config v2.5:\n              local_as_num: '64512'\n              maximum_paths: 4\n              router_id: 203.0.113.1\n            peers v3.0:\n              CORE-1:\n                advertise_default_route: false\n                description: Hub Core Router\n                peer_ip: 203.0.113.2\n                remote_as_num: '64513'\n                route_map_in_id: CORE_IN\n                route_map_out_id: CORE_OUT\n                shutdown: false\n          route_maps v2.3:\n            CORE_IN:\n              route_map_entries:\n                - order: 10\n                  permit: true\n                  set:\n                    local_preference: 200\n            CORE_OUT:\n              route_map_entries:\n                - order: 10\n                  permit: true\n                  set:\n                    community: '64512:100'\n                    additive_community: true\n          static v2.3:\n            DC_PREFIX:\n              destination_prefix: 192.0.2.0/24\n              nexthops:\n                - admin_distance: 10\n                  nexthop_ip: 203.0.113.2\n              vrf_context_id: default\n        ntp v2.0:\n          - name: hub-ntp\n            ntp_servers:\n              - host: 192.0.2.123\n        syslog v2.3:\n          - enabled: true\n            name: hub-syslog\n            syslog_profile_id: Corp-Syslog\n        snmp:\n          agent v2.1:\n            - v3_config:\n                enabled: true\n                users_access:\n                  - user_name: netops\n                    user_type: ro\n                    auth_type: sha\n                    auth_phrase: synthetic-auth\n                    enc_type: aes\n                    enc_phrase: synthetic-priv\n        toolkit v2.2:\n          ssh_enabled: true\n"
+    },
+    {
+      "name": "core-1",
+      "platform": "ARISTA_EOS",
+      "config": "hostname core-1\n!\ninterface Ethernet1\n   no switchport\n   ip address 203.0.113.2/30\n!\ninterface Loopback0\n   ip address 192.0.2.10/32\n!\nrouter bgp 64513\n   router-id 192.0.2.10\n   neighbor 203.0.113.1 remote-as 64512\n   network 192.0.2.10/32\n!\n"
+    }
+  ],
+  "layer1_edges": [
+    {
+      "node1": "ion-hub-1",
+      "iface1": "2",
+      "node2": "core-1",
+      "iface2": "Ethernet1"
+    }
+  ],
+  "checks": [
+    {
+      "question": "bgp_session_compatibility",
+      "params": {},
+      "expect": {
+        "row_count_min": 1
+      }
+    },
+    {
+      "question": "routes",
+      "params": {
+        "nodes": ["ion-hub-1"]
+      },
+      "expect": {
+        "row_count_min": 3
+      }
+    },
+    {
+      "question": "management_posture",
+      "params": {
+        "nodes": ["ion-hub-1"]
+      },
+      "expect": {
+        "row_count_min": 1
+      }
+    },
+    {
+      "question": "reachability",
+      "params": {
+        "start_node": "ion-hub-1",
+        "dst_ip": "192.0.2.10/32",
+        "ip_protocol": "tcp",
+        "dst_port": 443
+      },
+      "expect": {
+        "min_rows": 1,
+        "dispositions": ["accepted"],
+        "forbidden_dispositions": [
+          "denied_in",
+          "denied_out",
+          "no_route",
+          "null_routed",
+          "loop",
+          "neighbor_unreachable"
+        ]
+      }
+    },
+    {
+      "question": "assertions",
+      "params": {
+        "kind": "all_flows_succeeded",
+        "start_node": "ion-hub-1",
+        "dst_ip": "192.0.2.10/32",
+        "ip_protocol": "tcp",
+        "dst_port": 443
+      },
+      "expect": {
+        "passed": true
+      }
+    },
+    {
+      "question": "assertions",
+      "params": {
+        "kind": "bidirectional_reachability",
+        "start_node": "ion-hub-1",
+        "src_ip": "203.0.113.1/32",
+        "dst_ip": "192.0.2.10/32",
+        "ip_protocol": "tcp",
+        "dst_port": 443,
+        "expected_bidirectional": true
+      },
+      "expect": {
+        "passed": true
+      }
+    },
+    {
+      "question": "reachability",
+      "params": {
+        "start_node": "core-1",
+        "dst_ip": "10.254.99.99/32",
+        "ip_protocol": "tcp",
+        "dst_port": 443
+      },
+      "expect": {
+        "min_rows": 1,
+        "dispositions": ["no_route"],
+        "forbidden_dispositions": [
+          "accepted",
+          "delivered_to_subnet",
+          "exits_network"
+        ]
+      }
+    },
+    {
+      "question": "assertions",
+      "params": {
+        "kind": "no_flows_succeeded",
+        "start_node": "core-1",
+        "dst_ip": "10.254.99.99/32",
+        "ip_protocol": "tcp",
+        "dst_port": 443
+      },
+      "expect": {
+        "passed": true
+      }
+    }
+  ]
+}

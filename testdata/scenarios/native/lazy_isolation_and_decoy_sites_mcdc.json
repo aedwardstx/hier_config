@@ -1,0 +1,123 @@
+{
+  "schema_version": 1,
+  "name": "lazy_isolation_and_decoy_sites_mcdc",
+  "description": "Multi-site Schema v2 scenario with active site-alpha and two isolated decoy sites (site-beta IPv4, site-gamma IPv6) to verify LazySnapshot never hydrates unrelated devices during Tier 0/1/2 queries while preserving exact Eager == Lazy parity.",
+  "provenance": {
+    "source": "native_lazy_isolation",
+    "target_features": [
+      "lazy_snapshot_tier0_isolation",
+      "lazy_snapshot_tier1_isolation",
+      "lazy_snapshot_tier2_isolation",
+      "eager_lazy_parity"
+    ]
+  },
+  "require_identical_neutral_emit": false,
+  "devices": [
+    {
+      "name": "alpha-r1",
+      "platform": "CISCO_IOS",
+      "config": "hostname alpha-r1\ninterface Loopback0\n ip address 10.110.1.1 255.255.255.255\n no shutdown\ninterface GigabitEthernet0/0\n ip address 10.110.0.1 255.255.255.252\n no shutdown\nrouter bgp 65201\n neighbor 10.110.0.2 remote-as 65202\n network 10.110.1.0 mask 255.255.255.0\n"
+    },
+    {
+      "name": "alpha-r2",
+      "platform": "CISCO_IOS",
+      "config": "hostname alpha-r2\ninterface Loopback0\n ip address 10.110.2.1 255.255.255.255\n no shutdown\ninterface GigabitEthernet0/0\n ip address 10.110.0.2 255.255.255.252\n no shutdown\ninterface GigabitEthernet0/1\n ip address 10.110.2.1 255.255.255.0\n no shutdown\nrouter bgp 65202\n neighbor 10.110.0.1 remote-as 65201\n network 10.110.2.0 mask 255.255.255.0\n"
+    },
+    {
+      "name": "alpha-fw",
+      "platform": "CISCO_IOS",
+      "config": "hostname alpha-fw\nip access-list extended ALPHA_IN\n permit ip any any\n deny tcp any any eq 23\nip access-list extended ALPHA_UNUSED\n permit ip 10.110.99.0 0.0.0.255 any\ninterface GigabitEthernet0/0\n ip address 10.110.2.2 255.255.255.0\n ip access-group ALPHA_IN in\n no shutdown\n"
+    },
+    {
+      "name": "beta-r1",
+      "platform": "CISCO_IOS",
+      "config": "hostname beta-r1\ninterface GigabitEthernet0/0\n ip address 10.240.0.1 255.255.255.252\n no shutdown\nrouter bgp 65301\n neighbor 10.240.0.2 remote-as 65302\n"
+    },
+    {
+      "name": "beta-sw1",
+      "platform": "CISCO_IOS",
+      "config": "hostname beta-sw1\ninterface GigabitEthernet0/0\n ip address 10.240.0.2 255.255.255.252\n no shutdown\nrouter bgp 65302\n neighbor 10.240.0.1 remote-as 65301\n"
+    },
+    {
+      "name": "gamma-r1",
+      "platform": "CISCO_IOS",
+      "config": "hostname gamma-r1\nipv6 unicast-routing\ninterface GigabitEthernet0/0\n ipv6 address 2001:db8:f00d::1/64\n no shutdown\n"
+    }
+  ],
+  "checks": [
+    {
+      "id": "tier0_alpha_fw_shadowed_acl",
+      "question": "filter_line_reachability",
+      "params": {
+        "nodes": [
+          "alpha-fw"
+        ]
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "id": "tier0_alpha_fw_unused_acl",
+      "question": "unused_structures",
+      "params": {
+        "nodes": [
+          "alpha-fw"
+        ]
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "id": "tier1_alpha_r1_bgp_compat",
+      "question": "bgp_session_compatibility",
+      "params": {
+        "nodes": [
+          "alpha-r1"
+        ]
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "id": "tier1_alpha_r1_l3_edges",
+      "question": "layer3_edges",
+      "params": {
+        "nodes": [
+          "alpha-r1"
+        ]
+      },
+      "expect": {
+        "min_rows": 1
+      }
+    },
+    {
+      "id": "tier2_alpha_r1_to_alpha_lan_trace",
+      "question": "traceroute",
+      "params": {
+        "start_node": "alpha-r1",
+        "src_ip": "10.110.1.1",
+        "dst_ip": "10.110.2.10",
+        "ip_protocol": 6,
+        "src_port": 50000,
+        "dst_port": 443
+      },
+      "expect": {
+        "min_rows": 1,
+        "dispositions": [
+          "delivered_to_subnet"
+        ],
+        "forbidden_dispositions": [
+          "denied_in",
+          "denied_out",
+          "no_route",
+          "null_routed",
+          "loop",
+          "neighbor_unreachable"
+        ]
+      }
+    }
+  ]
+}

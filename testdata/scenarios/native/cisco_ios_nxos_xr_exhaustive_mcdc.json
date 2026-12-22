@@ -1,0 +1,210 @@
+{
+  "schema_version": 1,
+  "name": "cisco_ios_nxos_xr_exhaustive_mcdc",
+  "description": "Exhaustive 5-device Cisco IOS, NX-OS, IOS-XR + Arista EOS & Juniper Junos peer scenario with cross-vendor render_targets exercising BGP peer-groups/neighbor flags/confed/listen-range/redistribute/VRF AFs, OSPF advanced areas/ranges/virtual-links/distance/redistribute, IS-IS process & interface knobs, EIGRP seed metrics & redistribution, static route options & IPv4/IPv6 VRF routes, numbered & named ACLs (all L4 ports, TCP flags, ICMP types), route-maps & RPL conditions/actions, track objects, secrets, VLAN rewrites, tunnels, NVE/VXLAN/MLAG/vPC, HSRP/VRRP, rib-groups & VRF leaking, plus 2 MC/DC perturbations.",
+  "provenance": {
+    "source": "native",
+    "license": "Apache-2.0"
+  },
+  "require_identical_neutral_emit": false,
+  "devices": [
+    {
+      "name": "ios-ex1",
+      "platform": "CISCO_IOS",
+      "render_targets": [
+        "CISCO_NXOS",
+        "CISCO_XR",
+        "ARISTA_EOS",
+        "JUNIPER_JUNOS"
+      ],
+      "config": "hostname ios-ex1\nenable secret 5 $1$abc$hashval\nusername netops secret 5 $1$xyz$hashval\nusername viewer password 7 0822455D0A16\ntrack 1 interface GigabitEthernet0/0 line-protocol\ntrack 2 ip route 10.99.0.0/16 reachability\ntrack 3 ip route 10.98.0.0 255.255.0.0 reachability\ntrack 4 ip sla 10 reachability\nvlan 10,20,30-32\nvlan 10\n  name CORP_DATA\n  state active\nvlan 20\n  name CORP_VOICE\n  shutdown\nvrf definition CORP\n  description Corporate VRF\n  rd 65100:10\n  address-family ipv4\n    route-target both 65100:10\n    import map RM_VRF\n    export map RM_VRF\n    exit-address-family\n  address-family ipv6\n    route-target import 65100:10\n    route-target export 65100:10\n    exit-address-family\naccess-list 10 permit 10.10.0.0 0.0.255.255\naccess-list 100 permit tcp any any eq www\naccess-list 100 permit tcp any any eq ftp\naccess-list 100 permit tcp any any eq ftp-data\naccess-list 100 permit tcp any any eq telnet\naccess-list 100 permit tcp any any eq smtp\naccess-list 100 permit tcp any any eq ssh\naccess-list 100 permit udp any any eq domain\naccess-list 100 permit tcp any any eq bgp\naccess-list 100 permit udp any any eq ntp\naccess-list 100 permit udp any any eq snmp\naccess-list 100 permit udp any any eq snmptrap\naccess-list 100 permit udp any any eq syslog\naccess-list 100 permit tcp any any eq pop2\naccess-list 100 permit tcp any any eq pop3\naccess-list 100 permit tcp any any eq tacacs\naccess-list 100 permit udp any any eq tftp\naccess-list 100 permit udp any any eq bootps\naccess-list 100 permit udp any any eq bootpc\naccess-list 100 permit tcp any any eq gopher\naccess-list 100 permit tcp any any eq finger\naccess-list 100 permit tcp any any eq sunrpc\naccess-list 100 permit tcp any any eq ident\naccess-list 100 permit tcp any any eq nntp\naccess-list 100 permit udp any any eq netbios-ns\naccess-list 100 permit udp any any eq netbios-dgm\naccess-list 100 permit tcp any any eq netbios-ss\naccess-list 100 permit tcp any any eq imap\naccess-list 100 permit udp any any eq xdmcp\naccess-list 100 permit tcp any any eq irc\naccess-list 100 permit udp any any eq dnsix\naccess-list 100 permit udp any any eq mobile-ip\naccess-list 100 permit tcp any any eq https\naccess-list 100 permit udp any any eq pim-auto-rp\naccess-list 100 permit udp any any eq isakmp\naccess-list 100 permit udp any any eq biff\naccess-list 100 permit udp any any eq who\naccess-list 100 permit tcp any any eq lpd\naccess-list 100 permit udp any any eq talk\naccess-list 100 permit udp any any eq rip\naccess-list 100 permit tcp any any eq uucp\naccess-list 100 permit tcp any any eq klogin\naccess-list 100 permit tcp any any eq kshell\naccess-list 100 permit tcp any any eq ldp\naccess-list 100 permit udp any any eq radius\naccess-list 100 permit udp any any eq radius-acct\naccess-list 100 permit udp any any eq non500-isakmp\naccess-list 100 permit tcp any any eq echo\naccess-list 100 permit tcp any any eq discard\naccess-list 100 permit tcp any any eq daytime\naccess-list 100 permit tcp any any eq chargen\naccess-list 100 permit tcp any any eq time\naccess-list 100 permit tcp any any eq nameserver\naccess-list 100 permit tcp any any eq whois\naccess-list 100 permit tcp any any eq 443 fin syn rst psh ack urg log\naccess-list 100 permit icmp any any echo-reply\naccess-list 100 permit icmp any any unreachable\naccess-list 100 permit icmp any any time-exceeded\naccess-list 100 permit ip 10.10.10.0/24 10.20.20.0/24\naccess-list 100 permit ip host 10.10.10.5 host 10.20.20.5\naccess-list 100 permit ip any any\nip prefix-list PL_ALL seq 5 deny 192.168.0.0/16 le 32\nip prefix-list PL_ALL seq 10 permit 10.0.0.0/8 ge 16 le 32\nip prefix-list PL_HIER\n  seq 10 permit 10.50.0.0/16\nip community-list standard CL_STD deny 65100:999\nip community-list standard CL_STD permit 65100:100\nip as-path access-list 15 deny _65999_\nip as-path access-list 15 permit _65200_\nroute-map RM_CALL permit 10\n  set tag 777\nroute-map RM_FULL deny 5\n  match ip address prefix-list PL_ALL\nroute-map RM_FULL permit 10\n  match ip address prefix-list PL_ALL\n  match community CL_STD\n  match as-path 15\n  match interface Loopback0\n  set local-preference 210\n  set metric 30\n  set weight 150\n  set origin egp 65100\n  set ip next-hop 10.0.12.2\n  set community 65100:100 additive\n  set as-path prepend 65100 65100\n  call RM_CALL\n  continue 20\nroute-map RM_FULL permit 20\n  set origin incomplete\n  set comm-list CL_STD delete\nroute-map RM_VRF permit 10\n  set local-preference 220\nroute-map RM_REDIST permit 10\n  set tag 555\nroute-map RM_PBR permit 10\n  match ip address 100\n  set ip next-hop 10.0.12.2\ninterface GigabitEthernet0/0\n  description TO_NX_EX1\n  ip address 10.0.12.1 255.255.255.252\n  ipv6 address 2001:db8:0:12::1/64\n  ip router isis CORE\n  isis circuit-type level-2-only\n  isis metric 20 level-2\n  isis metric 15 level-1\n  isis network point-to-point\n  isis password secretkey\n  ip ospf network point-to-point\n  ip ospf 1 area 0\n  ip policy route-map RM_PBR\n  ip access-group 100 in\n  ip access-group 100 out\ninterface GigabitEthernet0/1\n  description TO_XR_EX1\n  ip address 10.0.13.1 255.255.255.252\n  ipv6 address 2001:db8:0:13::1/64\n  ip router isis CORE\n  isis metric 10\n  isis network broadcast\n  ip ospf network broadcast\n  standby 10 ip 10.0.13.10\n  standby 10 priority 120\n  standby 10 preempt\n  vrrp 20 ip 10.0.13.20\n  vrrp 20 priority 115\n  vrrp 20 preempt\ninterface GigabitEthernet0/2\n  switchport mode trunk\n  switchport trunk allowed vlan 10,20,30-32\n  switchport trunk native vlan 10\n  switchport vlan mapping 100 200\ninterface GigabitEthernet0/3\n  switchport mode access\n  switchport access vlan 20\n  switchport vlan mapping dot1q-tunnel 300\ninterface GigabitEthernet0/4\n  vrf forwarding CORP\n  ip address 172.16.10.1 255.255.255.0\n  ipv6 address 2001:db8:c0::1/64\ninterface GigabitEthernet0/5.100\n  encapsulation dot1Q 100\n  rewrite ingress tag pop 1 symmetric\ninterface GigabitEthernet0/5.200\n  encapsulation dot1Q 200\n  rewrite ingress tag push dot1q 200 symmetric\ninterface GigabitEthernet0/5.300\n  encapsulation dot1Q 300\n  rewrite ingress tag translate 1-to-1 dot1q 301 symmetric\ninterface Loopback0\n  ip address 10.255.0.1 255.255.255.255\n  ipv6 address 2001:db8:ff::1/128\n  ip router isis CORE\n  isis passive\ninterface Tunnel0\n  ip address 10.200.0.1 255.255.255.252\n  tunnel source 10.255.0.1\n  tunnel destination 10.255.0.2\n  tunnel key 42\n  tunnel protection ipsec profile PROF1\n  tunnel ipsec pre-shared-key TUNSECRET\nrouter ospf 1\n  router-id 10.255.0.1\n  passive-interface default\n  no passive-interface GigabitEthernet0/0\n  no passive-interface GigabitEthernet0/1\n  distance ospf intra-area 105 inter-area 108 external 115\n  area 10 stub no-summary\n  area 20 nssa no-summary\n  area 30 stub\n  area 40 nssa\n  area 10 range 10.10.0.0 255.255.0.0 advertise cost 50\n  area 20 range 10.20.0.0 255.255.0.0 not-advertise\n  area 0 virtual-link 10.255.0.2\n  default-information originate always metric 50 metric-type 1 route-map RM_REDIST\n  redistribute connected subnets metric 15 metric-type 2 route-map RM_REDIST\n  redistribute static subnets\n  redistribute bgp 65100 subnets metric 20 metric-type 1 tag 100 route-map RM_REDIST\n  redistribute eigrp 100 subnets metric 30 route-map RM_REDIST\n  redistribute rip subnets metric 40 route-map RM_REDIST\n  redistribute isis CORE level-2 subnets route-map RM_REDIST\n  network 10.0.12.0 0.0.0.3 area 0\n  network 10.0.13.0 0.0.0.3 area 0\n  network 10.255.0.1 0.0.0.0 area 0\nrouter ospf 2 vrf CORP\n  router-id 172.16.10.1\n  no passive-interface default\n  network 172.16.10.0 0.0.0.255 area 0\nrouter isis CORE\n  net 49.0001.0102.5500.0001.00\n  is-type level-1-2\n  passive-interface default\n  no passive-interface GigabitEthernet0/0\n  no passive-interface GigabitEthernet0/1\n  passive-interface Loopback0\n  redistribute connected route-map RM_REDIST\n  redistribute static route-map RM_REDIST\n  fast-reroute per-prefix level-2 all\nrouter isis VRF_IS\n  vrf CORP\n  net 49.0002.0102.5500.0001.00\n  is-type level-1\nrouter eigrp 100\n  default-metric 10000 100 255 1 1500\n  network 10.0.12.0 0.0.0.3\n  redistribute connected\n  redistribute static\n  redistribute bgp 65100\n  redistribute eigrp 200 metric 10000 100 255 1 1500 route-map RM_REDIST\n  address-family ipv4 vrf CORP\n    redistribute connected\n    exit-address-family\nrouter bgp 65100\n  bgp router-id 10.255.0.1\n  bgp confederation identifier 65000\n  bgp confederation peers 65200 65300\n  no bgp bestpath as-path multipath-relax\n  bgp bestpath as-path multipath-relax\n  no bgp bestpath med missing-as-worst\n  bgp bestpath med missing-as-worst\n  no bgp redistribute-internal\n  bgp default local-preference 150\n  bgp listen range 10.100.0.0/16 peer-group PG_FULL remote-as 65200\n  maximum-paths 4\n  maximum-paths ebgp 4\n  maximum-paths ibgp 4\n  maximum-paths eibgp 4\n  aggregate-address 10.50.0.0/16\n  aggregate-address 10.51.0.0/16 summary-only\n  distance bgp 20 200 200\n  redistribute connected route-map RM_REDIST\n  redistribute static route-map RM_REDIST\n  redistribute ospf 1 match internal external 1 external 2 nssa-external route-map RM_REDIST\n  redistribute rip route-map RM_REDIST\n  neighbor PG_FULL peer-group\n  neighbor PG_FULL description FULL_PG\n  neighbor PG_FULL remote-as 65200\n  neighbor PG_FULL update-source Loopback0\n  neighbor PG_FULL password 7 094F471A1A0A\n  neighbor PG_FULL ebgp-multihop 3\n  neighbor PG_FULL next-hop-self\n  neighbor PG_FULL route-reflector-client\n  neighbor PG_FULL default-originate route-map RM_FULL\n  neighbor PG_FULL additional-paths send receive\n  neighbor PG_FULL local-as 65101 no-prepend replace-as\n  neighbor PG_FULL allowas-in 3\n  neighbor PG_FULL remove-private-as all\n  neighbor PG_FULL send-community both\n  neighbor PG_FULL soft-reconfiguration inbound\n  neighbor PG_FULL filter-list 15 in\n  neighbor PG_FULL filter-list 15 out\n  neighbor PG_FULL distribute-list 10 in\n  neighbor PG_FULL distribute-list 10 out\n  neighbor PG_FULL weight 250\n  neighbor PG_FULL route-map RM_FULL in\n  neighbor PG_FULL route-map RM_FULL out\n  neighbor 10.0.12.2 peer-group PG_FULL\n  neighbor 10.0.13.2 remote-as 65300\n  neighbor 10.0.13.2 description PEER_XR\n  neighbor 10.0.13.2 update-source GigabitEthernet0/1\n  neighbor 10.0.13.2 password 7 094F471A1A0A\n  neighbor 10.0.13.2 ebgp-multihop 2\n  neighbor 10.0.13.2 next-hop-self\n  neighbor 10.0.13.2 route-reflector-client\n  neighbor 10.0.13.2 default-originate route-map RM_FULL\n  neighbor 10.0.13.2 additional-paths send receive\n  neighbor 10.0.13.2 local-as 65102 no-prepend replace-as\n  neighbor 10.0.13.2 allowas-in 2\n  neighbor 10.0.13.2 remove-private-as all\n  neighbor 10.0.13.2 filter-list 15 in\n  neighbor 10.0.13.2 filter-list 15 out\n  neighbor 10.0.13.2 distribute-list 10 in\n  neighbor 10.0.13.2 distribute-list 10 out\n  neighbor 10.0.13.2 weight 200\n  neighbor 10.0.13.2 route-map RM_FULL in\n  neighbor 10.0.13.2 route-map RM_FULL out\n  neighbor 10.0.13.2 shutdown\n  neighbor PG_ALT peer-group\n  neighbor PG_ALT remote-as 65201\n  neighbor PG_ALT ebgp-multihop\n  neighbor PG_ALT password plainpw\n  neighbor PG_ALT password 0 clearpw\n  neighbor PG_ALT default-originate\n  neighbor PG_ALT additional-paths send\n  neighbor PG_ALT local-as 65103\n  neighbor PG_ALT allowas-in\n  neighbor PG_ALT remove-private-as\n  neighbor 10.0.14.2 remote-as 65301\n  neighbor 10.0.14.2 ebgp-multihop\n  neighbor 10.0.14.2 password plainpw\n  neighbor 10.0.14.2 password 0 clearpw\n  neighbor 10.0.14.2 default-originate\n  neighbor 10.0.14.2 additional-paths send\n  neighbor 10.0.14.2 local-as 65104\n  neighbor 10.0.14.2 allowas-in\n  neighbor 10.0.14.2 remove-private-as\n  neighbor 10.0.14.3 remote-as 65302\n  neighbor 10.0.14.3 additional-paths receive\n  neighbor PG_RECV peer-group\n  neighbor PG_RECV additional-paths receive\n  network 10.255.0.1 mask 255.255.255.255\n  network 10.50.0.0/16\n  network 10.0.0.0\n  network 172.16.0.0\n  network 192.168.1.0\n  address-family ipv4\n    network 10.51.0.0/16\n    exit-address-family\n  address-family ipv4 vrf CORP\n    network 172.16.10.0 mask 255.255.255.0\n    redistribute connected\n    exit-address-family\nip route 10.99.0.0 255.255.0.0 10.0.12.2 150 tag 100 track 1 permanent\nip route vrf CORP 172.16.99.0 255.255.255.0 172.16.10.254 200 tag 200\nipv6 route 2001:db8:99::/48 2001:db8:0:12::2 150 tag 300 track 2\nipv6 route vrf CORP 2001:db8:c9::/48 2001:db8:c0::254 180\n"
+    },
+    {
+      "name": "nx-ex1",
+      "platform": "CISCO_NXOS",
+      "render_targets": [
+        "CISCO_IOS",
+        "CISCO_XR",
+        "ARISTA_EOS",
+        "JUNIPER_JUNOS"
+      ],
+      "config": "hostname nx-ex1\nfeature ospf\nfeature bgp\nfeature nv overlay\nfeature vn-segment-vlan-based\nfeature vpc\nfeature hsrp\nfeature vrrp\nfeature lacp\ntrack 1 interface Ethernet1/1 line-protocol\ntrack 2 ip route 10.99.0.0/16 reachability\ntrack 3 ip sla 10 reachability\nvlan 10,20,30-32\nvlan 10\n  name DC_DATA\n  vn-segment 10010\nvlan 20\n  name DC_VOICE\n  shutdown\nvrf context CORP\n  description NXOS_CORP\n  rd 65200:10\n  vni 50010\n  address-family ipv4 unicast\n    route-target both 65200:10\n  address-family ipv6 unicast\n    route-target import 65200:10\n    route-target export 65200:10\n  ip route 172.16.99.0/24 172.16.20.254 150 tag 100 track 1\n  ipv6 route 2001:db8:c9::/48 2001:db8:c2::254 180 tag 200\nip prefix-list NX_PL seq 5 deny 192.168.0.0/16 le 32\nip prefix-list NX_PL seq 10 permit 10.0.0.0/8 ge 16 le 32\nip community-list standard NX_CL seq 5 deny 65200:999\nip community-list standard NX_CL seq 10 permit 65200:100\nip community-list expanded NX_CLE seq 10 permit ^65200:.*\nip as-path access-list NX_ASP deny _65999_\nip as-path access-list NX_ASP permit _65100_\nroute-map NX_RM deny 5\n  match ip address prefix-list NX_PL\nroute-map NX_RM permit 10\n  match ip address prefix-list NX_PL\n  match community NX_CL\n  match as-path NX_ASP\n  match interface loopback0\n  set local-preference 200\n  set metric 25\n  set weight 150\n  set origin egp 65200\n  set ip next-hop 10.0.12.1\n  set community 65200:100 additive\n  set as-path prepend 65200\n  continue 20\nroute-map NX_RM permit 20\n  set origin incomplete\n  set comm-list NX_CL delete\nroute-map NX_RM permit 30\n  set origin igp\nroute-map NX_RM permit 40\n  set origin egp\nip access-list NX_V4_ACL\n  10 permit tcp host 10.10.10.1 eq 1024 10.20.0.0/16 range 8000 8080 syn ack log\n  20 permit tcp 10.0.0.0/8 any gt 1024 established\n  30 permit udp any any lt 1024\n  40 permit tcp any any neq 23 fin rst psh urg\n  41 permit tcp any any fin psh urg\n  42 permit tcp any any established\n  45 permit icmp any any echo\n  46 permit icmp any any 8 0\n  50 permit ip any any log\nipv6 access-list NX_V6_ACL\n  10 permit tcp host 2001:db8:10::1 2001:db8:20::/48 eq 443 syn ack log\n  20 permit ipv6 any any\ninterface Ethernet1/1\n  no switchport\n  ip address 10.0.12.2/30\n  ipv6 address 2001:db8:0:12::2/64\n  ip router ospf 1 area 0.0.0.0\n  ip ospf network point-to-point\n  ip ospf cost 15\n  ip access-group NX_V4_ACL in\n  ip access-group NX_V4_ACL out\n  ipv6 traffic-filter NX_V6_ACL in\n  ipv6 traffic-filter NX_V6_ACL out\ninterface Ethernet1/2\n  no switchport\n  ip address 10.0.23.1/30\n  ipv6 address 2001:db8:0:23::1/64\n  ip router ospf 1 area 0.0.0.0\n  ip policy route-map NX_RM\ninterface Ethernet1/3\n  switchport mode trunk\n  switchport trunk allowed vlan 10,20,30-32\n  switchport trunk native vlan 10\n  spanning-tree port type edge\n  spanning-tree port type edge trunk\n  spanning-tree port type edge bpduguard\n  spanning-tree port type normal\n  spanning-tree bpduguard enable\n  spanning-tree guard root\n  channel-group 10 mode active\ninterface Ethernet1/4\n  description SHUT_AND_MASK\n  mtu 9000\n  no switchport\n  ip address 10.88.1.1 255.255.255.0\n  spanning-tree port type network\n  spanning-tree bpduguard disable\n  spanning-tree guard loop\n  shutdown\ninterface port-channel10\n  switchport mode trunk\n  switchport trunk allowed vlan 10,20\n  vpc 10\ninterface Vlan10\n  vrf member CORP\n  ip address 172.16.20.1/24\n  ipv6 address 2001:db8:c2::1/64\n  hsrp version 2\n  hsrp 10\n    ip 172.16.20.254\n    priority 120\n    preempt\n  vrrp 20 ip 172.16.20.253\n  vrrp 20 priority 115\n  vrrp 20 preempt\ninterface loopback0\n  ip address 10.255.0.2/32\n  ipv6 address 2001:db8:ff::2/128\n  ip router ospf 1 area 0.0.0.0\ninterface nve1\n  source-interface loopback0\n  member vni 10010\n    ingress-replication protocol bgp\n    peer-ip 10.255.0.1\n  member vni 50010\n    associate-vrf\n  member vni 10099\n  member vni 50099 associate-vrf\nvpc domain 10\n  peer-keepalive destination 10.255.0.1\n  role priority 100\n  system-priority 100\n  peer-gateway\n  auto-recovery\nrouter ospf 1\n  router-id 10.255.0.2\n  passive-interface default\n  no passive-interface Ethernet1/1\n  no passive-interface Ethernet1/2\n  passive-interface loopback0\n  redistribute direct route-map NX_RM\n  redistribute static route-map NX_RM\n  vrf CORP\n    router-id 172.16.20.1\n    redistribute direct\n    redistribute static\nrouter bgp 65200\n  router-id 10.255.0.2\n  confederation identifier 65000\n  confederation peers 65100 65300\n  bestpath as-path multipath-relax\n  bestpath med missing-as-worst\n  default-local-preference 160\n  address-family ipv4 unicast\n    network 10.255.0.2/32\n    maximum-paths 4\n    maximum-paths ibgp 4\n    maximum-paths eibgp 4\n    distance 20 200 200\n    redistribute direct route-map NX_RM\n    redistribute static route-map NX_RM\n    redistribute rip route-map NX_RM\n  neighbor 10.0.12.1\n    remote-as 65100\n    description TO_IOS\n    update-source Ethernet1/1\n    ebgp-multihop 2\n    local-as 65201 no-prepend replace-as\n    remove-private-as\n    address-family ipv4 unicast\n      next-hop-self\n      route-reflector-client\n      default-originate route-map NX_RM\n      allowas-in 2\n      weight 200\n      route-map NX_RM in\n      route-map NX_RM out\n  neighbor 10.0.23.2\n    remote-as 65300\n    description TO_XR\n    shutdown\n    address-family ipv4 unicast\n      route-map NX_RM out\n  neighbor 2001:db8:0:12::1\n    remote-as 65100\n    address-family ipv6 unicast\n      route-map NX_RM out\n  vrf CORP\n    router-id 172.16.20.1\n    bestpath med missing-as-worst\n    default-local-preference 180\n    address-family ipv4 unicast\n      network 172.16.20.0/24\n    address-family ipv6 unicast\n      network 2001:db8:c2::/64\n    neighbor 172.16.20.254\n      remote-as 65400\n      address-family ipv4 unicast\n        next-hop-self\n        route-map NX_RM in\nip route 10.99.0.0/16 10.0.12.1 150 tag 100 track 1\nip route 10.88.0.0 255.255.0.0 10.0.12.1 150 tag 100 track 1\nip route 10.87.0.0/16 10.0.12.1 tag 10 150\nip route 10.86.0.0 255.255.0.0 Null0 200\nip route 10.85.0.0 255.255.0.0 Ethernet1/1\nip route 10.84.0.0 255.255.0.0 Ethernet1/1 10.0.12.1\nip route 10.83.0.0 255.255.0.0 vrf CORP\nip route 10.82.0.0/16 Null0\nipv6 route 2001:db8:99::/48 2001:db8:0:12::1 160 tag 200 track 2\nipv6 route 2001:db8:82::/48 Null0\nipv6 route 2001:db8:83::/48 Ethernet1/1\nipv6 route 2001:db8:84::/48 Ethernet1/1 2001:db8:0:12::1\nipv6 route 2001:db8:85::/48 vrf CORP\n"
+    },
+    {
+      "name": "xr-ex1",
+      "platform": "CISCO_XR",
+      "render_targets": [
+        "CISCO_IOS",
+        "CISCO_NXOS",
+        "ARISTA_EOS",
+        "JUNIPER_JUNOS"
+      ],
+      "config": "hostname xr-ex1\ntrack 1\n  type line-protocol state interface GigabitEthernet0/0/0/0\ntrack 2\n  type route reachability 10.99.0.0/16\nvrf CORP\n  description XR_CORP\n  address-family ipv4 unicast\n    import route-target 65300:10\n    export route-target 65300:10\nipv4 access-list XR_V4_ACL\n  10 permit tcp host 10.10.10.1 eq 1024 10.20.0.0/16 range 8000 8080 syn ack log\n  20 permit tcp 10.0.0.0/8 any gt 1024 established\n  30 permit udp any any lt 1024\n  40 permit tcp any any neq 23 fin rst psh urg\n  45 permit icmp any any echo\n  50 permit ipv4 any any log\nipv6 access-list XR_V6_ACL\n  10 permit tcp host 2001:db8:10::1 2001:db8:20::/48 eq 443 syn ack log\n  20 permit ipv6 any any\nprefix-set XR_PFX\n  10.0.0.0/8 ge 16 le 32,\n  172.16.0.0/12\n  end-set\ncommunity-set XR_COMM\n  65300:100,\n  ios-regex '65300:.*'\n  end-set\nextcommunity-set rt XR_RT\n  65300:10,\n  ios-regex '65300:.*'\n  end-set\nas-path-set XR_ASP\n  ios-regex '_65100_',\n  ios-regex '_65200_'\n  end-set\nroute-policy XR_FULL\n  if (not destination in XR_PFX) and (not community matches-any XR_COMM) then\n    drop\n  elseif extcommunity rt matches-every XR_RT and as-path length ge 1 and as-path length le 5 and as-path passes-through '65100' then\n    set local-preference 200\n    set med 15\n    set weight 150\n    set origin igp\n    set next-hop 10.0.23.1\n    set community (65300:100) additive\n    prepend as-path 65300 2\n    pass\n  elseif not as-path passes-through '65999' then\n    set origin egp\n    delete community in XR_COMM\n    done\n  else\n    set origin incomplete\n    pass\n  endif\n  end-policy\ninterface GigabitEthernet0/0/0/0\n  description TO_NX\n  mtu 9000\n  ipv4 address 10.0.23.2 255.255.255.252\n  ipv6 address 2001:db8:0:23::2/64\n  ipv4 access-group XR_V4_ACL ingress\n  ipv4 access-group XR_V4_ACL egress\n  ipv6 access-group XR_V6_ACL ingress\n  ipv6 access-group XR_V6_ACL egress\n  service-policy type pbr input XR_PBR\ninterface GigabitEthernet0/0/0/1\n  description TO_IOS\n  ipv4 address 10.0.13.2 255.255.255.252\n  ipv6 address 2001:db8:0:13::2/64\ninterface GigabitEthernet0/0/0/2\n  bundle id 1 mode active\ninterface GigabitEthernet0/0/0/3\n  shutdown\n  ipv4 unnumbered Loopback0\ninterface Bundle-Ether1\n  description XR_LAG\n  ipv4 address 10.40.1.1/24\n  ipv6 address 2001:db8:40:1::1/64\ninterface Bundle-Ether1.100\n  encapsulation dot1q 100\n  ipv4 address 10.40.100.1/24\ninterface Bundle-Ether1.200\n  encapsulation dot1q 200\n  vrf CORP\n  ipv4 address 172.16.30.1/24\ninterface Loopback0\n  ipv4 address 10.255.0.3 255.255.255.255\n  ipv6 address 2001:db8:ff::3/128\nrouter static\n  address-family ipv4 unicast\n    10.99.0.0/16 10.0.23.1 150 tag 100\n    10.98.0.0/16 Null0 200\n    10.97.0.0/16 GigabitEthernet0/0/0/0\n    10.96.0.0/16 GigabitEthernet0/0/0/0 10.0.23.1\n  address-family ipv6 unicast\n    2001:db8:99::/48 2001:db8:0:23::1 160 tag 200\n  vrf CORP\n    address-family ipv4 unicast\n      172.16.99.0/24 172.16.30.254 180 tag 300\nrouter ospf 1\n  router-id 10.255.0.3\n  area 0\n    interface GigabitEthernet0/0/0/0\n    interface GigabitEthernet0/0/0/1\n    interface Loopback0\n      passive enable\nrouter bgp 65300\n  bgp router-id 10.255.0.3\n  address-family ipv4 unicast\n    network 10.255.0.3/32\n    maximum-paths ibgp 4\n    redistribute connected route-policy XR_FULL\n    redistribute static route-policy XR_FULL\n  neighbor-group NG_FULL\n    description XR_NG\n    remote-as 65200\n    update-source Loopback0\n    ebgp-multihop 2\n    local-as 65301 no-prepend replace-as\n    address-family ipv4 unicast\n      next-hop-self\n      route-reflector-client\n      default-originate route-policy XR_FULL\n      allowas-in 2\n      remove-private-as\n      weight 200\n      route-policy XR_FULL in\n      route-policy XR_FULL out\n  neighbor 10.0.23.1\n    use neighbor-group NG_FULL\n    description TO_NX\n    update-source GigabitEthernet0/0/0/0\n    ebgp-multihop 2\n    local-as 65302 no-prepend replace-as\n    address-family ipv4 unicast\n      next-hop-self\n      route-reflector-client\n      default-originate route-policy XR_FULL\n      allowas-in 2\n      remove-private-as\n      weight 180\n      route-policy XR_FULL in\n      route-policy XR_FULL out\n  neighbor 10.0.13.1\n    remote-as 65100\n    shutdown\n    address-family ipv4 unicast\n      route-policy XR_FULL in\n      route-policy XR_FULL out\n  vrf CORP\n    rd 65300:10\n    bgp router-id 172.16.30.1\n    address-family ipv4 unicast\n      network 172.16.30.0/24\n      redistribute connected\n      redistribute static\n    neighbor-group NG_VRF\n      remote-as 65400\n    neighbor 172.16.30.254\n      use neighbor-group NG_VRF\n"
+    },
+    {
+      "name": "eos-ex1",
+      "platform": "ARISTA_EOS",
+      "render_targets": [
+        "CISCO_IOS",
+        "CISCO_NXOS",
+        "CISCO_XR"
+      ],
+      "config": "hostname eos-ex1\nvrf instance CORP\n  rd 65400:10\ninterface Loopback0\n  ip address 10.255.0.4/32\ninterface Vxlan1\n  vxlan source-interface Loopback0\n  vxlan udp-port 4789\n  vxlan vlan 10 vni 10010\n  vxlan vrf CORP vni 50010\n  vxlan flood vtep 10.255.0.2\n  vxlan vlan 10 flood vtep 10.255.0.3\nmlag configuration\n  domain-id MLAG_DC\n  local-interface Vlan4094\n  peer-address 10.254.0.2\n  peer-link Port-Channel100\ninterface Ethernet1.100\n  encapsulation dot1q vlan 100\n  rewrite ingress tag pop 1 symmetric\ninterface Ethernet1.200\n  encapsulation dot1q vlan 200\n  rewrite ingress tag push dot1q 200 symmetric\ninterface Ethernet1.300\n  encapsulation dot1q vlan 300\n  rewrite ingress tag translate 1-to-1 dot1q 301 symmetric\n"
+    },
+    {
+      "name": "junos-ex1",
+      "platform": "JUNIPER_JUNOS",
+      "render_targets": [
+        "CISCO_IOS",
+        "CISCO_NXOS",
+        "CISCO_XR"
+      ],
+      "config": "set system host-name junos-ex1\nset interfaces ge-0/0/0 unit 0 family inet address 10.0.35.2/30\nset interfaces ge-0/0/0 unit 0 family inet address 10.0.35.2/30 vrrp-group 10 virtual-address 10.0.35.254\nset interfaces ge-0/0/0 unit 0 family inet address 10.0.35.2/30 vrrp-group 10 priority 120\nset interfaces ge-0/0/0 unit 0 family inet address 10.0.35.2/30 vrrp-group 10 preempt\nset interfaces gr-0/0/0 unit 0 tunnel source 10.255.0.5/32\nset interfaces gr-0/0/0 unit 0 tunnel destination 10.255.0.1/32\nset interfaces gr-0/0/0 unit 0 tunnel key 99\nset interfaces ge-0/0/1 unit 100 input-vlan-map pop\nset interfaces ge-0/0/1 unit 200 input-vlan-map push vlan-id 200\nset interfaces ge-0/0/1 unit 300 input-vlan-map swap vlan-id 300 301\nset interfaces lo0 unit 0 family inet address 10.255.0.5/32\nset policy-options policy-statement POL_LEAK term t1 then accept\nset routing-options router-id 10.255.0.5\nset routing-options rib-groups RG_LEAK import-rib [ inet.0 CORP.inet.0 ]\nset routing-options rib-groups RG_LEAK import-policy POL_LEAK\nset routing-options interface-routes rib-group inet RG_LEAK\nset routing-instances CORP instance-type vrf\nset routing-instances CORP route-distinguisher 65500:10\nset routing-instances CORP vrf-target import target:65500:10\nset routing-instances CORP vrf-target export target:65500:10\nset protocols ospf area 0.0.0.10 area-range 10.50.0.0/16\nset protocols ospf area 0.0.0.20 area-range 10.60.0.0/16 restrict\nset protocols ospf area 0.0.0.30 stub no-summaries\nset protocols ospf area 0.0.0.40 nssa no-summaries\nset protocols ospf area 0.0.0.0 virtual-link neighbor-id 10.255.0.1\nset protocols ospf area 0.0.0.0 virtual-link neighbor-id 10.255.0.2 transit-area 0.0.0.10\nset protocols ospf area 0.0.0.0 interface ge-0/0/0.0 interface-type p2p\nset protocols ospf area 0.0.0.0 interface lo0.0 passive\nset protocols ospf overload\n"
+    }
+  ],
+  "layer1_edges": [
+    {
+      "node1": "ios-ex1",
+      "iface1": "GigabitEthernet0/0",
+      "node2": "nx-ex1",
+      "iface2": "Ethernet1/1"
+    },
+    {
+      "node1": "nx-ex1",
+      "iface1": "Ethernet1/2",
+      "node2": "xr-ex1",
+      "iface2": "GigabitEthernet0/0/0/0"
+    },
+    {
+      "node1": "ios-ex1",
+      "iface1": "GigabitEthernet0/1",
+      "node2": "xr-ex1",
+      "iface2": "GigabitEthernet0/0/0/1"
+    }
+  ],
+  "checks": [
+    {
+      "question": "routes",
+      "params": {
+        "nodes": ["ios-ex1"],
+        "vrfs": ["default"]
+      },
+      "expect": {
+        "min_rows": 5,
+        "rows": [
+          {
+            "node": "ios-ex1",
+            "network": "10.255.0.2/32"
+          },
+          {
+            "node": "ios-ex1",
+            "network": "10.0.23.0/30"
+          }
+        ]
+      }
+    },
+    {
+      "question": "ospf_edges",
+      "params": {},
+      "expect": {
+        "min_rows": 2
+      }
+    },
+    {
+      "question": "vrrp_hsrp_properties",
+      "params": {},
+      "expect": {
+        "min_rows": 5
+      }
+    },
+    {
+      "question": "test_filters",
+      "params": {
+        "nodes": ["nx-ex1"],
+        "filters": ["NX_V4_ACL"],
+        "src_ip": "10.10.10.1",
+        "dst_ip": "10.20.0.1",
+        "ip_protocol": "tcp",
+        "src_port": 1024,
+        "dst_port": 8080
+      },
+      "expect": {
+        "min_rows": 1,
+        "rows": [
+          {
+            "node": "nx-ex1",
+            "filter_name": "NX_V4_ACL",
+            "action": "permit"
+          }
+        ]
+      }
+    },
+    {
+      "question": "traceroute",
+      "params": {
+        "start_node": "ios-ex1",
+        "src_ip": "10.255.0.1",
+        "dst_ip": "10.255.0.2",
+        "ip_protocol": "tcp",
+        "dst_port": 443
+      },
+      "expect": {
+        "disposition": "accepted"
+      }
+    }
+  ],
+  "perturbations": [
+    {
+      "id": "flip_nx_acl_deny_all",
+      "condition": "nx_v4_acl_permits_transit",
+      "replace_cli": {
+        "device": "nx-ex1",
+        "target": "  50 permit ip any any log\n",
+        "replacement": "  50 deny ip any any log\n"
+      },
+      "checks": [
+        {
+          "question": "test_filters",
+          "params": {
+            "nodes": ["nx-ex1"],
+            "filters": ["NX_V4_ACL"],
+            "src_ip": "10.255.0.1",
+            "dst_ip": "10.255.0.2",
+            "ip_protocol": "icmp"
+          },
+          "expect": {
+            "min_rows": 1,
+            "rows": [
+              {
+                "node": "nx-ex1",
+                "filter_name": "NX_V4_ACL",
+                "action": "deny"
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "flip_ios_static_route_remove",
+      "condition": "ios_static_route_present",
+      "replace_cli": {
+        "device": "ios-ex1",
+        "target": "ip route 10.99.0.0 255.255.0.0 10.0.12.2 150 tag 100 track 1 permanent\n",
+        "replacement": ""
+      },
+      "checks": [
+        {
+          "question": "routes",
+          "params": {
+            "nodes": ["ios-ex1"],
+            "vrfs": ["default"]
+          },
+          "expect": {
+            "min_rows": 4
+          }
+        }
+      ]
+    }
+  ]
+}

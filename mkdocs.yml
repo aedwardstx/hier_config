@@ -38,12 +38,63 @@ plugins:
         user/migration-v3-to-v4.md: user/rust-core-changes.md
         user/glossary.md: glossary.md
         dev/extending.md: dev/creating-drivers.md
+        ideation/index.md: experimental/roadmap/index.md
+        ideation/prioritized-master-backlog.md: experimental/roadmap/prioritized-master-backlog.md
+        ideation/priority-one-roadmap.md: experimental/roadmap/priority-one-roadmap.md
+        ideation/roadmap-and-landscape.md: experimental/roadmap/roadmap-and-landscape.md
+        ideation/batfish-remaining-parity-backlog.md: experimental/roadmap/batfish-remaining-parity-backlog.md
+        ideation/sub-2gb-fleet-memory.md: experimental/roadmap/sub-2gb-fleet-memory.md
+        ideation/million-device-scale.md: experimental/roadmap/million-device-scale.md
+        ideation/symbolic-engine-architecture.md: experimental/architecture/symbolic-engine-architecture.md
+        ideation/query-engine-and-symmetry.md: experimental/roadmap/query-engine-and-symmetry.md
+        ideation/branching-and-storage.md: experimental/roadmap/branching-and-storage.md
+        ideation/service-exposure.md: experimental/roadmap/service-ui-and-mcp.md
+        ideation/compiler-optimizer-and-ecosystem.md: experimental/roadmap/compiler-optimizer-and-ecosystem.md
+        architecture/index.md: experimental/architecture/index.md
+        architecture/memory-and-data-structures.md: experimental/architecture/memory-and-data-structures.md
+        architecture/symbolic-engine-architecture.md: experimental/architecture/symbolic-engine-architecture.md
+        architecture/sub-2gb-fleet-memory.md: experimental/roadmap/sub-2gb-fleet-memory.md
+        architecture/million-device-scale.md: experimental/roadmap/million-device-scale.md
+        architecture/query-engine-and-symmetry.md: experimental/roadmap/query-engine-and-symmetry.md
+        architecture/branching-and-storage.md: experimental/roadmap/branching-and-storage.md
+        architecture/service-exposure.md: experimental/roadmap/service-ui-and-mcp.md
+        architecture/compiler-optimizer-and-ecosystem.md: experimental/roadmap/compiler-optimizer-and-ecosystem.md
+        roadmap/index.md: experimental/roadmap/index.md
+        roadmap/prioritized-master-backlog.md: experimental/roadmap/prioritized-master-backlog.md
+        roadmap/priority-one-roadmap.md: experimental/roadmap/priority-one-roadmap.md
+        roadmap/sub-2gb-fleet-memory.md: experimental/roadmap/sub-2gb-fleet-memory.md
+        roadmap/million-device-scale.md: experimental/roadmap/million-device-scale.md
+        roadmap/query-engine-and-symmetry.md: experimental/roadmap/query-engine-and-symmetry.md
+        roadmap/branching-and-storage.md: experimental/roadmap/branching-and-storage.md
+        roadmap/service-exposure.md: experimental/roadmap/service-ui-and-mcp.md
+        experimental/roadmap/service-exposure.md: experimental/roadmap/service-ui-and-mcp.md
+        experimental/roadmap/interactive-leptos-ui.md: experimental/roadmap/service-ui-and-mcp.md
+        roadmap/compiler-optimizer-and-ecosystem.md: experimental/roadmap/compiler-optimizer-and-ecosystem.md
+        roadmap/topology-visualization.md: experimental/roadmap/topology-visualization.md
+        roadmap/roadmap-and-landscape.md: experimental/roadmap/roadmap-and-landscape.md
+        roadmap/batfish-remaining-parity-backlog.md: experimental/roadmap/batfish-remaining-parity-backlog.md
+        ideation/dev-loop-facts-secrets-and-gitops.md: experimental/verification/dev-loop-facts-secrets-and-gitops.md
+        ideation/fidelity-and-oracles.md: experimental/verification/fidelity-and-oracles.md
+        ideation/identity-policy-and-security.md: experimental/verification/identity-policy-and-security.md
+        ideation/excess-reachability-and-policy-synthesis.md: experimental/verification/excess-reachability-and-policy-synthesis.md
+        ideation/resilience-and-recovery-timing.md: experimental/verification/resilience-and-recovery-timing.md
+        ideation/safe-changes-and-agent-gating.md: experimental/verification/safe-changes-and-agent-gating.md
+        verification/dev-loop-facts-secrets-and-gitops.md: experimental/verification/dev-loop-facts-secrets-and-gitops.md
+        verification/fidelity-and-oracles.md: experimental/verification/fidelity-and-oracles.md
+        verification/identity-policy-and-security.md: experimental/verification/identity-policy-and-security.md
+        verification/excess-reachability-and-policy-synthesis.md: experimental/verification/excess-reachability-and-policy-synthesis.md
+        verification/resilience-and-recovery-timing.md: experimental/verification/resilience-and-recovery-timing.md
+        verification/safe-changes-and-agent-gating.md: experimental/verification/safe-changes-and-agent-gating.md
+        user/vendor-neutral-configs.md: experimental/vendor-neutral-configs.md
+        user/network-analysis.md: experimental/network-analysis.md
+        user/batfish-comparison.md: experimental/batfish-comparison.md
 
 nav:
   - Home: index.md
   - User Guide:
       - Installation: user/install.md
       - Getting Started: user/getting-started.md
+      - Command-Line Interface (CLI): user/cli.md
       - Migrating from v3: user/migrating-from-v3.md
       - Rust Core Behavior Changes: user/rust-core-changes.md
       - v3 API Compatibility: user/v3-compatibility.md
@@ -70,6 +121,49 @@ nav:
       - API Reference: dev/api-reference.md
       - Performance & Benchmarks: dev/benchmarks.md
       - Performance Roadmap: dev/performance-roadmap.md
+  - Experimental (Topology & Verification):
+      - Overview: experimental/index.md
+      - Guides:
+          - Use Cases & Cookbook: experimental/use-cases.md
+          - Service, Studio UI & MCP: experimental/service-ui-and-mcp.md
+          - Vendor-Neutral Configs: experimental/vendor-neutral-configs.md
+          - Network Analysis: experimental/network-analysis.md
+          - Comparison with Batfish: experimental/batfish-comparison.md
+          - Performance & Scale Benchmarks: experimental/benchmarks.md
+      - System Architecture:
+          - Overview: experimental/architecture/index.md
+          - Memory & Data Structures: experimental/architecture/memory-and-data-structures.md
+          - 3-Layer Symbolic Engine: experimental/architecture/symbolic-engine-architecture.md
+          - Unified Traceroute Engine: experimental/architecture/traceroute-engine-architecture.md
+          - Question Engine & Batch Planner: experimental/architecture/question-engine-and-batch-planner.md
+      - Verification & Operations:
+          - Dev Loop, Secrets, Facts & GitOps: experimental/verification/dev-loop-facts-secrets-and-gitops.md
+          - Trust, Fidelity & Oracles: experimental/verification/fidelity-and-oracles.md
+          - Identity, Policy & Compliance: experimental/verification/identity-policy-and-security.md
+          - PCI DSS v4.0 & Purdue OT Segmentation: experimental/verification/pci-and-purdue-segmentation.md
+          - Least-Privilege Policy Synthesis: experimental/verification/excess-reachability-and-policy-synthesis.md
+          - Resilience & Recovery Timing: experimental/verification/resilience-and-recovery-timing.md
+          - Safe Changes & Agent Gating: experimental/verification/safe-changes-and-agent-gating.md
+          - Scenario-Driven MC/DC Testing Plan: experimental/verification/mcdc-scenario-testing-plan.md
+      - Roadmap & Future Designs:
+          - Overview: experimental/roadmap/index.md
+          - Master Prioritized Backlog: experimental/roadmap/prioritized-master-backlog.md
+          - Commercial Parity & Enterprise Gaps: experimental/roadmap/forward-parity-and-enterprise-gaps.md
+          - Pure-Rust CLI: experimental/roadmap/rust-cli.md
+          - Semantic Compliance Workflows: experimental/roadmap/neutral-compliance-workflows.md
+          - Semantic Config Tagging & Explorer: experimental/roadmap/semantic-tag-explorer-and-remediation.md
+          - Interface Roles & Profiles: experimental/roadmap/interface-roles-and-profiles.md
+          - Priority 1 Implementation Roadmap: experimental/roadmap/priority-one-roadmap.md
+          - Sub-2 GiB Fleet Memory: experimental/roadmap/sub-2gb-fleet-memory.md
+          - Scaling to 1,000,000 Devices: experimental/roadmap/million-device-scale.md
+          - Query Engine & Fleet Symmetry: experimental/roadmap/query-engine-and-symmetry.md
+          - Topology Branching & Storage: experimental/roadmap/branching-and-storage.md
+          - API, Studio UI & MCP Roadmap: experimental/roadmap/service-ui-and-mcp.md
+          - Compiler, Optimizer & Ecosystem: experimental/roadmap/compiler-optimizer-and-ecosystem.md
+          - Topology Visualization: experimental/roadmap/topology-visualization.md
+          - Roadmap & Landscape: experimental/roadmap/roadmap-and-landscape.md
+          - Remaining Batfish Parity Backlog: experimental/roadmap/batfish-remaining-parity-backlog.md
+          - Batfish Open Issues Catalog: experimental/roadmap/batfish-open-issues.md
   - Maintainer Guide:
       - Releases: admin/releases.md
       - CI & Infrastructure: admin/infrastructure.md

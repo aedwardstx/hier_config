@@ -1,0 +1,33 @@
+[package]
+name = "hier_config_batfish_compat"
+description = "Batfish snapshot loader, declarative ref-test runner, and parity scoreboard for hier_config"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+hier_config_questions_core.workspace = true
+hier_config_route_arena.workspace = true
+hier_config_symbolic.workspace = true
+hier_config_core.workspace = true
+hier_config_ir.workspace = true
+hier_config_codecs.workspace = true
+hier_config_topology.workspace = true
+hier_config_dataplane.workspace = true
+hier_config_questions.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+hier_config_control_plane.workspace = true
+hier_config_minesweeper.workspace = true
+mimalloc = "0.1.52"
+
+[lib]
+doctest = false

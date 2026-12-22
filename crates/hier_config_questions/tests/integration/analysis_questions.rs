@@ -1,0 +1,812 @@
+//! Integration tests for Phase 3 Batfish analysis questions:
+//! `detectLoops`, `multipathConsistency`, `loopbackMultipathConsistency`,
+//! `subnetMultipathConsistency`, `compareFilters`, `findMatchingFilterLines`,
+//! `bidirectionalReachability`, `prefixTracer`, and `filterTable`.
+//!
+//! All test IP addresses strictly use RFC 5737 (`192.0.2.0/24`, `198.51.100.0/24`,
+//! `203.0.113.0/24`) and RFC 3849 (`2001:db8::/32`) documentation ranges.
+
+use std::net::Ipv4Addr;
+
+use hier_config_dataplane::{Dataplane, StartLocation};
+use hier_config_ir::{
+    AclAction, AclLine, BgpProcess, DEFAULT_VRF, IpPrefix, IpProtocol, Ipv6AclLine, NeutralConfig,
+    PortRange, PrefixList, PrefixListEntry, RoutePolicy, RoutePolicyAction, RoutePolicyStatement,
+    ZonePolicyRule,
+};
+use hier_config_questions::{
+    BidirectionalReachabilityQuestion, CompareFiltersQuestion, DetectLoopsQuestion,
+    FilterTableQuestion, FindMatchingFilterLinesQuestion, LoopbackMultipathConsistencyQuestion,
+    MultipathConsistencyQuestion, PrefixTracerQuestion, SubnetMultipathConsistencyQuestion,
+    TableFilterOp, TablePredicate,
+};
+use hier_config_questions_core::{AnswerValue, HeaderConstraint, QuestionError};
+use hier_config_symbolic::PortRange as HsPortRange;
+use hier_config_topology::{HostEndpoint, NetworkSnapshot};
+
+use crate::common::{
+    add_bgp_peer, add_ipv4_acl, add_ipv6_acl, add_v4, add_v4_many, add_zone, col_names, host_v4,
+    hs_v4, hs_v6, ipv4_line, ipv6_line, row_bool, row_list, row_str, row_u64, snap_from_models,
+    static_route_v4, svec, v4, v6,
+};
+
+// ============================================================================
+// 1. DetectLoopsQuestion
+// ============================================================================
+
+fn build_loop_snapshot(create_loop: bool) -> NetworkSnapshot {
+    let mut r1 = NeutralConfig::new();
+    add_v4(&mut r1, "GigabitEthernet0/0", "192.0.2.1/30");
+    r1.routing.static_routes.push(static_route_v4(
+        v4(203, 0, 113, 0, 24),
+        Ipv4Addr::new(192, 0, 2, 2),
+    ));
+
+    let mut r2 = NeutralConfig::new();
+    add_v4(&mut r2, "GigabitEthernet0/0", "192.0.2.2/30");
+    if create_loop {
+        r2.routing.static_routes.push(static_route_v4(
+            v4(203, 0, 113, 0, 24),
+            Ipv4Addr::new(192, 0, 2, 1),
+        ));
+    } else {
+        add_v4(&mut r2, "GigabitEthernet0/1", "203.0.113.1/24");
+    }
+
+    snap_from_models([("r1", r1), ("r2", r2)])
+}
+
+#[test]
+fn detect_loops_finds_forwarding_loop_and_returns_empty_when_loop_free() {
+    let looping_dp = Dataplane::from_snapshot(&build_loop_snapshot(true));
+    let table = DetectLoopsQuestion::new()
+        .with_headers(HeaderConstraint::ipv4().with_dst_ipv4(hs_v4(203, 0, 113, 0, 24)))
+        .with_max_hops(16)
+        .with_max_bdd_nodes(500_000)
+        .execute(&looping_dp)
+        .expect("detectLoops succeeds");
+
+    assert_eq!(table.question(), "detect_loops");
+    assert_eq!(table.columns().len(), 3);
+    assert_eq!(table.columns()[0].name, "Flow");
+    assert_eq!(table.columns()[1].name, "Traces");
+    assert_eq!(table.columns()[2].name, "TraceCount");
+    assert!(!table.is_empty(), "expected at least one loop witness");
+
+    for row in table.rows() {
+        let trace_count = row_u64(row, "TraceCount").expect("TraceCount integer");
+        assert!(trace_count >= 1);
+        let traces = row_list(row, "Traces").expect("Traces list");
+        assert_eq!(traces.len() as u64, trace_count);
+        for trace in traces {
+            let disp = trace
+                .as_map()
+                .and_then(|m| m.get("disposition"))
+                .and_then(AnswerValue::as_str);
+            assert_eq!(disp, Some("loop"));
+        }
+    }
+
+    // Specific start location check.
+    let r1_only = DetectLoopsQuestion::new()
+        .with_start_location(StartLocation::node_vrf("r1", DEFAULT_VRF))
+        .execute(&looping_dp)
+        .expect("detectLoops r1");
+    assert_eq!(r1_only.len(), 1);
+
+    // Negative case: loop-free topology yields 0 rows.
+    let clean_dp = Dataplane::from_snapshot(&build_loop_snapshot(false));
+    let clean_table = DetectLoopsQuestion::new()
+        .execute(&clean_dp)
+        .expect("detectLoops clean");
+    assert!(clean_table.is_empty());
+}
+
+// ============================================================================
+// 2. MultipathConsistencyQuestion, LoopbackMultipathConsistencyQuestion,
+//    SubnetMultipathConsistencyQuestion
+// ============================================================================
+
+/// Diamond topology:
+///   r1 --(192.0.2.0/30)--> r2 --(198.51.100.0/30)--> r4 (Loopback0 203.0.113.4/32, Gi0/2 203.0.113.128/25)
+///   r1 --(192.0.2.4/30)--> r3 --(198.51.100.4/30)--> r4
+/// When `block_on_r3 == true`, r3 drops traffic on ingress ACL, causing ECMP inconsistency.
+fn build_diamond_ecmp_snapshot(block_on_r3: bool) -> NetworkSnapshot {
+    let dsts = [v4(203, 0, 113, 4, 32), v4(203, 0, 113, 128, 25)];
+    let mk_router = |ifaces: &[(&str, &str)], nhs: &[Ipv4Addr]| {
+        let mut cfg = NeutralConfig::new();
+        add_v4_many(&mut cfg, ifaces);
+        for &dst in &dsts {
+            for &nh in nhs {
+                cfg.routing.static_routes.push(static_route_v4(dst, nh));
+            }
+        }
+        cfg
+    };
+
+    let r1 = mk_router(
+        &[
+            ("GigabitEthernet0/0", "192.0.2.1/30"),
+            ("GigabitEthernet0/1", "192.0.2.5/30"),
+        ],
+        &[Ipv4Addr::new(192, 0, 2, 2), Ipv4Addr::new(192, 0, 2, 6)],
+    );
+    let r2 = mk_router(
+        &[
+            ("GigabitEthernet0/0", "192.0.2.2/30"),
+            ("GigabitEthernet0/1", "198.51.100.1/30"),
+        ],
+        &[Ipv4Addr::new(198, 51, 100, 2)],
+    );
+    let mut r3 = mk_router(
+        &[
+            ("GigabitEthernet0/0", "192.0.2.6/30"),
+            ("GigabitEthernet0/1", "198.51.100.5/30"),
+        ],
+        &[Ipv4Addr::new(198, 51, 100, 6)],
+    );
+    if block_on_r3 {
+        r3.interfaces
+            .get_mut("GigabitEthernet0/0")
+            .expect("gi0/0")
+            .security_mut()
+            .ingress_ipv4_acl = Some("BLOCK_DST".into());
+        add_ipv4_acl(
+            &mut r3,
+            "BLOCK_DST",
+            vec![
+                AclLine {
+                    dst_prefix: Some(v4(203, 0, 113, 0, 24)),
+                    ..ipv4_line(AclAction::Deny, IpProtocol::Any)
+                },
+                ipv4_line(AclAction::Permit, IpProtocol::Any),
+            ],
+        );
+    }
+    let r4 = mk_router(
+        &[
+            ("GigabitEthernet0/0", "198.51.100.2/30"),
+            ("GigabitEthernet0/1", "198.51.100.6/30"),
+            ("Loopback0", "203.0.113.4/32"),
+            ("GigabitEthernet0/2", "203.0.113.129/25"),
+        ],
+        &[],
+    );
+
+    snap_from_models([("r1", r1), ("r2", r2), ("r3", r3), ("r4", r4)])
+}
+
+#[test]
+fn multipath_consistency_questions_detect_asymmetric_ecmp_and_pass_when_consistent() {
+    let broken_dp = Dataplane::from_snapshot(&build_diamond_ecmp_snapshot(true));
+
+    // General multipathConsistency
+    let mp = MultipathConsistencyQuestion::new()
+        .with_start_location(StartLocation::node_vrf("r1", DEFAULT_VRF))
+        .with_headers(HeaderConstraint::ipv4())
+        .with_max_hops(16)
+        .with_max_bdd_nodes(500_000)
+        .execute(&broken_dp)
+        .expect("multipathConsistency");
+    assert_eq!(mp.question(), "multipath_consistency");
+    assert_eq!(mp.len(), 1);
+    let traces = row_list(&mp.rows()[0], "Traces").expect("Traces list");
+    assert_eq!(traces.len(), 2);
+    assert_eq!(row_u64(&mp.rows()[0], "TraceCount"), Some(2));
+    let disps: Vec<&str> = traces
+        .iter()
+        .filter_map(|t| {
+            t.as_map()
+                .and_then(|m| m.get("disposition"))
+                .and_then(AnswerValue::as_str)
+        })
+        .collect();
+    assert!(
+        disps.contains(&"denied_in"),
+        "expected denied_in: {disps:?}"
+    );
+    assert!(
+        disps
+            .iter()
+            .any(|&d| matches!(d, "accepted" | "delivered_to_subnet" | "exits_network")),
+        "expected a successful disposition: {disps:?}"
+    );
+
+    // LoopbackMultipathConsistencyQuestion
+    let lo = LoopbackMultipathConsistencyQuestion::new()
+        .with_start_location(StartLocation::node_vrf("r1", DEFAULT_VRF))
+        .with_target_nodes(vec!["r4".to_string()])
+        .with_max_hops(16)
+        .with_max_bdd_nodes(500_000)
+        .execute(&broken_dp)
+        .expect("loopbackMultipathConsistency");
+    assert_eq!(lo.question(), "loopback_multipath_consistency");
+    assert_eq!(lo.len(), 1);
+    let lo_dst = lo.rows()[0]
+        .get("Flow")
+        .and_then(AnswerValue::as_map)
+        .and_then(|m| m.get("dst_ip"))
+        .and_then(AnswerValue::as_str);
+    assert_eq!(lo_dst, Some("203.0.113.4"));
+
+    // SubnetMultipathConsistencyQuestion
+    let sub = SubnetMultipathConsistencyQuestion::new()
+        .with_start_location(StartLocation::node_vrf("r1", DEFAULT_VRF))
+        .with_target_nodes(vec!["r4".to_string()])
+        .with_max_hops(16)
+        .with_max_bdd_nodes(500_000)
+        .execute(&broken_dp)
+        .expect("subnetMultipathConsistency");
+    assert_eq!(sub.question(), "subnet_multipath_consistency");
+    assert_eq!(sub.len(), 1);
+}
+
+#[test]
+fn multipath_consistency_questions_pass_when_symmetric_or_no_targets() {
+    let healthy_dp = Dataplane::from_snapshot(&build_diamond_ecmp_snapshot(false));
+    assert!(
+        MultipathConsistencyQuestion::new()
+            .execute(&healthy_dp)
+            .expect("healthy mp")
+            .is_empty()
+    );
+    assert!(
+        LoopbackMultipathConsistencyQuestion::new()
+            .execute(&healthy_dp)
+            .expect("healthy lo")
+            .is_empty()
+    );
+    assert!(
+        SubnetMultipathConsistencyQuestion::new()
+            .execute(&healthy_dp)
+            .expect("healthy sub")
+            .is_empty()
+    );
+
+    let broken_dp = Dataplane::from_snapshot(&build_diamond_ecmp_snapshot(true));
+    let no_lo = LoopbackMultipathConsistencyQuestion::new()
+        .with_target_nodes(vec!["r1".to_string()])
+        .execute(&broken_dp)
+        .expect("no loopbacks on r1");
+    assert!(no_lo.is_empty());
+}
+
+// ============================================================================
+// 3. CompareFiltersQuestion
+// ============================================================================
+
+fn build_acl_snapshot() -> NetworkSnapshot {
+    let mut r1 = NeutralConfig::new();
+    let permit_https = AclLine {
+        sequence: Some(10),
+        src_prefix: Some(v4(192, 0, 2, 0, 24)),
+        dst_ports: vec![PortRange::single(443)],
+        ..ipv4_line(AclAction::Permit, IpProtocol::Tcp)
+    };
+    add_ipv4_acl(
+        &mut r1,
+        "EDGE_V1",
+        vec![
+            permit_https.clone(),
+            AclLine {
+                sequence: Some(20),
+                ..ipv4_line(AclAction::Permit, IpProtocol::Icmp)
+            },
+        ],
+    );
+    add_ipv4_acl(
+        &mut r1,
+        "EDGE_V2",
+        vec![
+            permit_https,
+            AclLine {
+                sequence: Some(15),
+                dst_ports: vec![PortRange::single(80)],
+                ..ipv4_line(AclAction::Permit, IpProtocol::Tcp)
+            },
+            AclLine {
+                sequence: Some(20),
+                ..ipv4_line(AclAction::Deny, IpProtocol::Icmp)
+            },
+        ],
+    );
+    snap_from_models([("r1", r1)])
+}
+
+#[test]
+fn compare_filters_detects_action_changes_same_snapshot_and_differential() {
+    let snap = build_acl_snapshot();
+
+    // Same-snapshot comparison: EDGE_V2 vs EDGE_V1.
+    let diff = CompareFiltersQuestion::pair("EDGE_V2", "EDGE_V1")
+        .with_nodes(vec!["r1".to_string()])
+        .with_max_bdd_nodes(500_000)
+        .execute_same_snapshot(&snap)
+        .expect("compareFilters same snapshot");
+
+    assert_eq!(diff.question(), "compare_filters");
+    assert_eq!(
+        col_names(&diff),
+        vec![
+            "Node",
+            "Filter_Name",
+            "Line_Index",
+            "Line_Content",
+            "Reference_Line_Index",
+            "Reference_Line_Content",
+        ]
+    );
+    // Line 1 in V2 (permit tcp/80) was implicit deny in V1; Line 2 in V2 (deny icmp) was line 1 (permit icmp) in V1.
+    assert_eq!(diff.len(), 2);
+
+    let line_indices: Vec<Option<u64>> = diff
+        .rows()
+        .iter()
+        .map(|r| row_u64(r, "Line_Index"))
+        .collect();
+    assert_eq!(line_indices, vec![Some(1), Some(2)]);
+
+    let ref_contents: Vec<Option<&str>> = diff
+        .rows()
+        .iter()
+        .map(|r| row_str(r, "Reference_Line_Content"))
+        .collect();
+    assert_eq!(ref_contents[0], Some("implicit deny"));
+    assert!(ref_contents[1].is_some_and(|s| s.contains("permit icmp")));
+
+    // Negative case: comparing EDGE_V1 against itself yields 0 rows.
+    let same = CompareFiltersQuestion::pair("EDGE_V1", "EDGE_V1")
+        .execute_same_snapshot(&snap)
+        .expect("compareFilters identical");
+    assert!(same.is_empty());
+
+    // Parameter validation errors.
+    assert!(matches!(
+        CompareFiltersQuestion::new().execute_same_snapshot(&snap),
+        Err(QuestionError::InvalidParameter(_))
+    ));
+    assert!(matches!(
+        CompareFiltersQuestion::new()
+            .with_reference_filter("EDGE_V1")
+            .execute_same_snapshot(&snap),
+        Err(QuestionError::InvalidParameter(_))
+    ));
+
+    // Differential across two snapshots (current has EDGE_V2 renamed to EDGE, reference has EDGE_V1 as EDGE).
+    let renamed_snap = |src_name: &str| {
+        let mut cfg = NeutralConfig::new();
+        let mut acl =
+            (*snap.device("r1").expect("r1").neutral.ipv4_acls_or_empty()[src_name]).clone();
+        acl.name = "EDGE".to_string();
+        cfg.security_mut().ipv4_acls.insert("EDGE".to_string(), acl);
+        snap_from_models([("r1", cfg)])
+    };
+    let cur_snap = renamed_snap("EDGE_V2");
+    let ref_snap = renamed_snap("EDGE_V1");
+
+    let cross_diff = CompareFiltersQuestion::new()
+        .with_filters(vec!["EDGE".to_string()])
+        .execute_differential(&cur_snap, &ref_snap)
+        .expect("compareFilters differential");
+    assert_eq!(cross_diff.len(), 2);
+
+    // Reverse differential also catches implicit deny in V1 that became permit tcp/80 in V2.
+    let rev_diff = CompareFiltersQuestion::new()
+        .execute_differential(&ref_snap, &cur_snap)
+        .expect("compareFilters reverse differential");
+    assert!(
+        rev_diff
+            .rows()
+            .iter()
+            .any(|r| r.get("Line_Index").is_some_and(AnswerValue::is_null))
+    );
+}
+
+// ============================================================================
+// 4. FindMatchingFilterLinesQuestion
+// ============================================================================
+
+#[test]
+fn find_matching_filter_lines_matches_ipv4_ipv6_and_action_filters() {
+    let mut r1 = NeutralConfig::new();
+    add_ipv4_acl(
+        &mut r1,
+        "INBOUND_V4",
+        vec![
+            AclLine {
+                src_prefix: Some(v4(192, 0, 2, 0, 24)),
+                dst_ports: vec![PortRange::single(443)],
+                ..ipv4_line(AclAction::Permit, IpProtocol::Tcp)
+            },
+            AclLine {
+                dst_ports: vec![PortRange::new(22, 23).expect("range")],
+                ..ipv4_line(AclAction::Deny, IpProtocol::Tcp)
+            },
+            AclLine {
+                dst_ports: vec![PortRange::single(53)],
+                ..ipv4_line(AclAction::Permit, IpProtocol::Udp)
+            },
+        ],
+    );
+    add_ipv6_acl(
+        &mut r1,
+        "INBOUND_V6",
+        vec![Ipv6AclLine {
+            name: Some("allow-v6-https".to_string()),
+            src_prefix: Some(v6([0x2001, 0x0db8, 1, 0, 0, 0, 0, 0], 48)),
+            dst_ports: vec![PortRange::single(443)],
+            ..ipv6_line(AclAction::Permit, IpProtocol::Tcp)
+        }],
+    );
+
+    let snap = snap_from_models([("r1", r1)]);
+
+    // Match IPv4 TCP/443.
+    let https_res = FindMatchingFilterLinesQuestion::new()
+        .with_nodes(vec!["r1".to_string()])
+        .with_filters(vec!["INBOUND_V4".to_string()])
+        .with_headers(
+            HeaderConstraint::ipv4()
+                .with_ip_protocol(6)
+                .with_dst_port(HsPortRange::single(443)),
+        )
+        .with_max_bdd_nodes(500_000)
+        .execute(&snap)
+        .expect("findMatchingFilterLines ipv4");
+    assert_eq!(https_res.question(), "find_matching_filter_lines");
+    assert_eq!(https_res.len(), 1);
+    assert_eq!(row_u64(&https_res.rows()[0], "Line_Index"), Some(0));
+    assert_eq!(row_str(&https_res.rows()[0], "Action"), Some("permit"));
+
+    // Filter by Deny action only.
+    let deny_res = FindMatchingFilterLinesQuestion::new()
+        .with_headers(HeaderConstraint::ipv4().with_ip_protocol(6))
+        .with_action(AclAction::Deny)
+        .execute(&snap)
+        .expect("findMatchingFilterLines deny");
+    assert_eq!(deny_res.len(), 1);
+    assert_eq!(row_u64(&deny_res.rows()[0], "Line_Index"), Some(1));
+    assert_eq!(row_str(&deny_res.rows()[0], "Action"), Some("deny"));
+
+    // Match IPv6 line.
+    let v6_res = FindMatchingFilterLinesQuestion::new()
+        .with_headers(
+            HeaderConstraint::ipv6()
+                .with_src_ipv6(hs_v6([0x2001, 0x0db8, 1, 0, 0, 0, 0, 0], 48))
+                .with_ip_protocol(6)
+                .with_dst_port(HsPortRange::single(443)),
+        )
+        .execute(&snap)
+        .expect("findMatchingFilterLines ipv6");
+    assert_eq!(v6_res.len(), 1);
+    assert_eq!(row_str(&v6_res.rows()[0], "Filter"), Some("INBOUND_V6"));
+
+    // Negative case: UDP/9999 matches nothing.
+    let none_res = FindMatchingFilterLinesQuestion::new()
+        .with_headers(
+            HeaderConstraint::ipv4()
+                .with_ip_protocol(17)
+                .with_dst_port(HsPortRange::single(9999)),
+        )
+        .execute(&snap)
+        .expect("findMatchingFilterLines empty");
+    assert!(none_res.is_empty());
+}
+
+// ============================================================================
+// 5. BidirectionalReachabilityQuestion
+// ============================================================================
+
+fn build_stateful_firewall_snapshot(include_return_route: bool) -> NetworkSnapshot {
+    let mut fw = NeutralConfig::new();
+    add_v4_many(
+        &mut fw,
+        &[("port1", "192.0.2.1/24"), ("port2", "198.51.100.1/24")],
+    );
+    add_zone(&mut fw, "trust", &["port1"]);
+    add_zone(&mut fw, "untrust", &["port2"]);
+    fw.security_mut().zone_policies.extend([
+        std::sync::Arc::new(
+            ZonePolicyRule::new("allow-https", AclAction::Permit)
+                .with_src_zone("trust")
+                .with_dst_zone("untrust")
+                .with_src_prefix(IpPrefix::V4(v4(192, 0, 2, 0, 24)))
+                .with_dst_prefix(IpPrefix::V4(v4(198, 51, 100, 0, 24)))
+                .with_ip_protocol(IpProtocol::Tcp)
+                .with_dst_port(PortRange::single(443)),
+        ),
+        std::sync::Arc::new(
+            ZonePolicyRule::new("deny-untrust", AclAction::Deny)
+                .with_src_zone("untrust")
+                .with_dst_zone("trust"),
+        ),
+    ]);
+
+    let mut server = HostEndpoint::new("server", "eth0").with_ipv4(v4(198, 51, 100, 10, 24));
+    if include_return_route {
+        server = server.with_gateway_ipv4(Ipv4Addr::new(198, 51, 100, 1));
+    }
+
+    snap_from_models([("fw1", fw)])
+        .with_host(host_v4("client", "eth0", "192.0.2.10/24", "192.0.2.1"))
+        .with_host(server)
+}
+
+#[test]
+fn bidirectional_reachability_supports_stateful_firewall_and_detects_return_failure() {
+    let ok_dp = Dataplane::from_snapshot(&build_stateful_firewall_snapshot(true));
+    let headers = HeaderConstraint::ipv4()
+        .with_src_ipv4(hs_v4(192, 0, 2, 10, 32))
+        .with_dst_ipv4(hs_v4(198, 51, 100, 10, 32))
+        .with_ip_protocol(6)
+        .with_dst_port(HsPortRange::single(443));
+
+    let ok_table = BidirectionalReachabilityQuestion::new()
+        .with_start_location(StartLocation::node_vrf("client", DEFAULT_VRF))
+        .with_headers(headers.clone())
+        .with_require_return_success(true)
+        .with_max_hops(16)
+        .with_max_bdd_nodes(500_000)
+        .execute(&ok_dp)
+        .expect("bidirectionalReachability ok");
+
+    assert_eq!(ok_table.question(), "bidirectional_reachability");
+    assert_eq!(ok_table.len(), 1);
+    assert_eq!(
+        row_bool(&ok_table.rows()[0], "Bidirectional_Success"),
+        Some(true)
+    );
+    assert_eq!(
+        row_str(&ok_table.rows()[0], "Forward_Disposition"),
+        Some("accepted")
+    );
+    assert_eq!(
+        row_str(&ok_table.rows()[0], "Reverse_Disposition"),
+        Some("accepted")
+    );
+    assert!(row_u64(&ok_table.rows()[0], "Sessions_Created").unwrap_or(0) >= 1);
+
+    // Negative / asymmetric case: server lacks a return gateway, so forward succeeds but return fails.
+    let asym_dp = Dataplane::from_snapshot(&build_stateful_firewall_snapshot(false));
+    let only_success = BidirectionalReachabilityQuestion::new()
+        .with_start_location(StartLocation::node_vrf("client", DEFAULT_VRF))
+        .with_headers(headers.clone())
+        .with_require_return_success(true)
+        .execute(&asym_dp)
+        .expect("bidirectionalReachability asym success filter");
+    assert!(only_success.is_empty());
+
+    let only_failures = BidirectionalReachabilityQuestion::new()
+        .with_start_location(StartLocation::node_vrf("client", DEFAULT_VRF))
+        .with_headers(headers)
+        .with_require_return_success(false)
+        .execute(&asym_dp)
+        .expect("bidirectionalReachability asym failure filter");
+    assert_eq!(only_failures.len(), 1);
+    assert_eq!(
+        row_bool(&only_failures.rows()[0], "Bidirectional_Success"),
+        Some(false)
+    );
+    assert_eq!(
+        row_str(&only_failures.rows()[0], "Reverse_Disposition"),
+        Some("no_route")
+    );
+}
+
+// ============================================================================
+// 6. PrefixTracerQuestion
+// ============================================================================
+
+fn build_bgp_r1_config(target: IpPrefix) -> NeutralConfig {
+    let mut r1 = NeutralConfig::new();
+    add_v4_many(
+        &mut r1,
+        &[
+            ("GigabitEthernet0/0", "192.0.2.1/30"),
+            ("GigabitEthernet0/1", "192.0.2.5/30"),
+            ("GigabitEthernet0/2", "203.0.113.1/24"),
+        ],
+    );
+
+    r1.policy_mut().prefix_lists.insert(
+        "PL_TARGET".to_string(),
+        PrefixList {
+            name: "PL_TARGET".to_string(),
+            entries: vec![PrefixListEntry {
+                sequence: Some(10),
+                action: AclAction::Permit,
+                prefix: target,
+                min_prefix_len: None,
+                max_prefix_len: None,
+            }],
+        },
+    );
+    for (name, action) in [
+        ("EXPORT_PERMIT", RoutePolicyAction::Permit),
+        ("EXPORT_DENY", RoutePolicyAction::Deny),
+    ] {
+        r1.policy_mut().route_policies.insert(
+            name.to_string(),
+            RoutePolicy {
+                name: name.to_string(),
+                statements: vec![RoutePolicyStatement {
+                    sequence: Some(10),
+                    match_prefix_lists: vec!["PL_TARGET".to_string()],
+                    ..RoutePolicyStatement::new(action)
+                }],
+            },
+        );
+    }
+
+    let mut bgp1 = BgpProcess::new(65_001);
+    bgp1.router_id = Some(Ipv4Addr::new(192, 0, 2, 1));
+    bgp1.networks.push(target);
+    for (peer_ip, ras, pol) in [
+        ("192.0.2.2", 65_002, "EXPORT_PERMIT"),
+        ("192.0.2.6", 65_003, "EXPORT_DENY"),
+    ] {
+        add_bgp_peer(&mut bgp1, peer_ip, ras).export_policy = Some(pol.to_string());
+    }
+    r1.routing.bgp_processes.push(bgp1);
+    r1
+}
+
+fn build_bgp_prefix_tracer_snapshot() -> NetworkSnapshot {
+    let target = IpPrefix::V4(v4(203, 0, 113, 0, 24));
+    let r1 = build_bgp_r1_config(target);
+
+    let mut r2 = NeutralConfig::new();
+    add_v4(&mut r2, "GigabitEthernet0/0", "192.0.2.2/30");
+    r2.policy_mut().route_policies.insert(
+        "IMPORT_ALL".to_string(),
+        RoutePolicy {
+            name: "IMPORT_ALL".to_string(),
+            statements: vec![RoutePolicyStatement {
+                sequence: Some(10),
+                ..RoutePolicyStatement::new(RoutePolicyAction::Permit)
+            }],
+        },
+    );
+    let mut bgp2 = BgpProcess::new(65_002);
+    bgp2.router_id = Some(Ipv4Addr::new(192, 0, 2, 2));
+    add_bgp_peer(&mut bgp2, "192.0.2.1", 65_001).import_policy = Some("IMPORT_ALL".to_string());
+    r2.routing.bgp_processes.push(bgp2);
+
+    let mut r3 = NeutralConfig::new();
+    add_v4(&mut r3, "GigabitEthernet0/0", "192.0.2.6/30");
+    r3.routing.static_routes.push(static_route_v4(
+        v4(203, 0, 113, 0, 24),
+        Ipv4Addr::new(198, 51, 100, 254),
+    ));
+    let mut bgp3 = BgpProcess::new(65_003);
+    bgp3.router_id = Some(Ipv4Addr::new(192, 0, 2, 6));
+    add_bgp_peer(&mut bgp3, "192.0.2.5", 65_001);
+    r3.routing.bgp_processes.push(bgp3);
+
+    snap_from_models([("r1", r1), ("r2", r2), ("r3", r3)])
+}
+
+#[test]
+fn prefix_tracer_reports_installed_routes_and_bgp_policy_decisions() {
+    let dp = Dataplane::from_snapshot(&build_bgp_prefix_tracer_snapshot());
+    let target = IpPrefix::V4(v4(203, 0, 113, 0, 24));
+
+    let table = PrefixTracerQuestion::new(target)
+        .with_vrfs(vec![DEFAULT_VRF.to_string()])
+        .execute(&dp);
+
+    assert_eq!(table.question(), "prefix_tracer");
+    assert_eq!(
+        col_names(&table),
+        vec![
+            "Node", "VRF", "Prefix", "Protocol", "Next_Hop", "Decision", "Reason"
+        ]
+    );
+
+    for (node, proto, nh, decision) in [
+        ("r1", "connected", None, "installed"),
+        ("r1", "bgp_export", Some("192.0.2.2"), "permitted"),
+        ("r1", "bgp_export", Some("192.0.2.6"), "denied"),
+        ("r2", "ebgp", None, "installed"),
+        ("r2", "bgp_import", None, "permitted"),
+        ("r3", "static", None, "rejected"),
+    ] {
+        assert!(
+            table.rows().iter().any(|r| {
+                row_str(r, "Node") == Some(node)
+                    && row_str(r, "Protocol") == Some(proto)
+                    && row_str(r, "Decision") == Some(decision)
+                    && nh.is_none_or(|exp| row_str(r, "Next_Hop") == Some(exp))
+            }),
+            "missing prefix_tracer row ({node}, {proto}, {nh:?}, {decision})"
+        );
+    }
+
+    // Node filter restricts output.
+    let r2_only = PrefixTracerQuestion::new(target)
+        .with_nodes(vec!["r2".to_string()])
+        .execute(&dp);
+    assert!(!r2_only.is_empty());
+    assert!(
+        r2_only
+            .rows()
+            .iter()
+            .all(|r| row_str(r, "Node") == Some("r2"))
+    );
+
+    // Negative case: unadvertised prefix yields 0 rows.
+    let missing = PrefixTracerQuestion::new(IpPrefix::V4(v4(203, 0, 113, 192, 28))).execute(&dp);
+    assert!(missing.is_empty());
+}
+
+// ============================================================================
+// 7. FilterTableQuestion
+// ============================================================================
+
+#[test]
+fn filter_table_projects_columns_and_evaluates_eq_ne_regex_predicates() {
+    let dp = Dataplane::from_snapshot(&build_bgp_prefix_tracer_snapshot());
+    let base = PrefixTracerQuestion::new(IpPrefix::V4(v4(203, 0, 113, 0, 24))).execute(&dp);
+    assert!(base.len() >= 4);
+
+    // Filter with `==` and project a subset of columns (filtering on a non-projected column!).
+    let eq_table = FilterTableQuestion::new()
+        .with_filter("Decision == \"denied\"")
+        .with_columns(svec(&["Node", "Next_Hop"]))
+        .execute(&base)
+        .expect("filterTable ==");
+    assert_eq!(col_names(&eq_table), vec!["Node", "Next_Hop"]);
+    assert_eq!(eq_table.len(), 1);
+    assert_eq!(row_str(&eq_table.rows()[0], "Node"), Some("r1"));
+    assert_eq!(row_str(&eq_table.rows()[0], "Next_Hop"), Some("192.0.2.6"));
+
+    // Filter with `!=` and structured predicate.
+    let ne_table = FilterTableQuestion::new()
+        .with_filter("Node != r1")
+        .with_predicate(TablePredicate::new(
+            "Decision",
+            TableFilterOp::Equals,
+            "installed",
+        ))
+        .execute(&base)
+        .expect("filterTable !=");
+    assert!(!ne_table.is_empty());
+    assert!(
+        ne_table
+            .rows()
+            .iter()
+            .all(|r| row_str(r, "Node") != Some("r1"))
+    );
+
+    // Filter with `~=` regex.
+    let re_table = FilterTableQuestion::new()
+        .with_filter("Protocol ~= '^bgp_(export|import)$'")
+        .execute(&base)
+        .expect("filterTable ~=");
+    assert!(!re_table.is_empty());
+    assert!(
+        re_table
+            .rows()
+            .iter()
+            .all(|r| { matches!(row_str(r, "Protocol"), Some("bgp_export" | "bgp_import")) })
+    );
+}
+
+#[test]
+fn filter_table_rejects_invalid_predicates_regex_and_columns() {
+    let dp = Dataplane::from_snapshot(&build_bgp_prefix_tracer_snapshot());
+    let base = PrefixTracerQuestion::new(IpPrefix::V4(v4(203, 0, 113, 0, 24))).execute(&dp);
+
+    for bad in ["Node contains r1", "== r1", "Node ~= [unclosed"] {
+        assert!(matches!(
+            FilterTableQuestion::new().with_filter(bad).execute(&base),
+            Err(QuestionError::InvalidParameter(_))
+        ));
+    }
+    assert!(matches!(
+        FilterTableQuestion::new()
+            .with_columns(vec!["NonExistent".to_string()])
+            .execute(&base),
+        Err(QuestionError::InvalidParameter(_))
+    ));
+}

@@ -191,7 +191,15 @@ def collect_declarations() -> list[Declaration]:
 
 def _namespace() -> dict[str, object]:
     import hier_config
-    from hier_config import children, formats, models, platforms, root, workflows
+    from hier_config import (
+        children,
+        experimental,
+        formats,
+        models,
+        platforms,
+        root,
+        workflows,
+    )
     from hier_config.platforms import models as platform_models
     from hier_config.platforms import view_base
 
@@ -207,6 +215,7 @@ def _namespace() -> dict[str, object]:
     space.update(vars(typing))
     for module in (
         children,
+        experimental,
         platforms,
         platform_models,
         view_base,
@@ -388,12 +397,22 @@ def build_probes() -> dict[str, list[object]]:
     probes: dict[str, list[object]] = {
         name: []
         for name in (
+            "AnswerTable",
+            "AssertionResult",
+            "AuditFinding",
+            "AuditReport",
             "ConfigViewInterface",
+            "Flow",
             "HConfig",
             "HConfigBase",
             "HConfigChild",
             "HConfigChildren",
             "HConfigView",
+            "LazySnapshot",
+            "NetworkAuditSuite",
+            "NetworkSnapshot",
+            "NeutralConfig",
+            "Trace",
             "WorkflowRemediation",
         )
     }
@@ -421,8 +440,353 @@ def build_probes() -> dict[str, list[object]]:
         for probe in probes["ConfigViewInterface"]
         if isinstance(probe, ConfigViewInterface)
     ]
+    probes["NeutralConfig"] = _neutral_probes(by_platform)
     probes["WorkflowRemediation"] = _workflow_probes(by_platform)
+    _populate_analysis_probes(probes)
     return probes
+
+
+def _populate_analysis_probes(probes: dict[str, list[object]]) -> None:
+    """Populate live probes for topology, dataplane, and question bindings."""
+    from hier_config import HConfig, Platform
+    from hier_config.experimental import (
+        Flow,
+        LazySnapshot,
+        NetworkAuditSuite,
+        NetworkSnapshot,
+        assert_all_flows_accepted,
+    )
+
+    r1 = HConfig.from_lines(
+        Platform.CISCO_IOS,
+        (
+            "hostname r1",
+            "interface Loopback0",
+            " ip address 10.255.0.1 255.255.255.255",
+            " no shutdown",
+            "interface GigabitEthernet0/0",
+            " ip address 10.0.12.1 255.255.255.252",
+            " no shutdown",
+            "ip route 10.255.0.2 255.255.255.255 10.0.12.2",
+        ),
+    )
+    r2 = HConfig.from_lines(
+        Platform.CISCO_IOS,
+        (
+            "hostname r2",
+            "interface Loopback0",
+            " ip address 10.255.0.2 255.255.255.255",
+            " no shutdown",
+            "interface GigabitEthernet0/0",
+            " ip address 10.0.12.2 255.255.255.252",
+            " no shutdown",
+        ),
+    )
+    snap = NetworkSnapshot()
+    snap.add_hconfig("r1", r1)
+    snap.add_hconfig("r2", r2)
+    snap.add_layer1_edge("r1", "GigabitEthernet0/0", "r2", "GigabitEthernet0/0")
+    flow = Flow(
+        "10.255.0.1",
+        "10.255.0.2",
+        ip_protocol=6,
+        src_port=12345,
+        dst_port=443,
+        icmp_type=8,
+        icmp_code=0,
+        tcp_flags=2,
+    )
+    traces = snap.traceroute("r1", flow)
+    table = snap.traceroute_table("r1", flow)
+    assertion_res = assert_all_flows_accepted(table)
+    probes["NetworkSnapshot"].append(snap)
+    probes["LazySnapshot"].append(
+        LazySnapshot.from_configs({"r1": "hostname r1\n", "r2": "hostname r2\n"}),
+    )
+    probes["Flow"].append(flow)
+    probes["Trace"].extend(traces)
+    probes["AnswerTable"].extend(
+        [
+            table,
+            snap.bidirectional_traceroute("r1", flow),
+            snap.lpm_routes("10.255.0.2", node="r1", vrf="default"),
+            snap.bgp_rib(node="r1", vrf="default"),
+            snap.evpn_rib(node="r1"),
+            snap.linux_tc_qos("r1", "eth0", "192.0.2.1", "198.51.100.1"),
+            snap.compare_filters("r1", "ACL_A", "ACL_B"),
+            snap.find_matching_filter_lines(node="r1"),
+            snap.prefix_tracer("198.51.100.0/24"),
+            snap.search_route_policies("POL_IN"),
+            snap.compare_route_policies("r1", "POL_A", "POL_B"),
+            snap.resolve_node_specifier("/r.*/"),
+            snap.resolve_interface_specifier("r1[/Gi.*/]"),
+            *(
+                getattr(snap, m)()
+                for m in (
+                    "ip_owners",
+                    "vxlan_edges",
+                    "vxlan_vni_properties",
+                    "mlag_properties",
+                    "vrrp_hsrp_properties",
+                    "ipsec_edges",
+                    "stp_topology",
+                    "zone_policies",
+                    "virtual_servers",
+                    "nfv_chains",
+                    "sdwan_paths",
+                    "eigrp_edges",
+                    "detect_loops",
+                    "multipath_consistency",
+                    "file_parse_status",
+                    "node_properties",
+                    "defined_structures",
+                    "referenced_structures",
+                    "outliers",
+                    "compare_same_name",
+                )
+            ),
+        ],
+    )
+    probes["AssertionResult"].append(assertion_res)
+    audit_suite = NetworkAuditSuite().assert_network_can_reach(
+        "r1_to_r2",
+        "10.255.0.1/32",
+        "10.255.0.2/32",
+    )
+    audit_report = audit_suite.evaluate(snap)
+    probes["NetworkAuditSuite"].append(audit_suite)
+    probes["AuditReport"].append(audit_report)
+    probes["AuditFinding"].extend(audit_report.findings)
+
+    from hier_config.experimental.neutral import DeviceConfig, NeutralConfig
+
+    rich_base = NeutralConfig(
+        system={
+            "hostname": "probe-r1",
+            "device_role": "router",
+            "ip_forwarding": True,
+        },
+        vrfs={
+            "CORP": {
+                "name": "CORP",
+                "description": "Corp VRF",
+                "route_distinguisher": "65001:10",
+                "import_route_targets": ["65001:10"],
+                "export_route_targets": ["65001:10"],
+                "max_ecmp_paths": 8,
+                "ipv4_routing": True,
+                "ipv6_routing": True,
+            },
+        },
+        interfaces={
+            "Ethernet1": {
+                "name": "Ethernet1",
+                "description": "to-spine-01",
+                "enabled": True,
+                "mtu": 9214,
+                "bandwidth_kbps": 10000000,
+                "bundle_id": "Port-Channel1",
+                "l2": {
+                    "mode": "trunk",
+                    "access_vlan": 10,
+                    "native_vlan": 1,
+                    "allowed_vlans": [10, 20],
+                },
+                "l3": {
+                    "vrf": "CORP",
+                    "ipv4_addresses": ["10.1.0.1/31"],
+                    "ipv6_addresses": ["2001:db8::1/64"],
+                },
+                "security": {
+                    "ingress_ipv4_acl": "IN_V4",
+                    "egress_ipv4_acl": "OUT_V4",
+                    "ingress_ipv6_acl": "IN_V6",
+                    "egress_ipv6_acl": "OUT_V6",
+                    "pbr_policy": "PBR_1",
+                },
+            },
+        },
+        routing={
+            "bgp_processes": [
+                {
+                    "local_as": 65001,
+                    "vrf": "CORP",
+                    "router_id": "10.0.0.1",
+                    "maximum_paths": 4,
+                    "multipath_relax": True,
+                    "networks": ["10.10.0.0/24"],
+                    "neighbors": {
+                        "10.1.0.0": {"peer_ip": "10.1.0.0", "remote_as": 65002},
+                    },
+                },
+            ],
+            "ospf_processes": [
+                {
+                    "process_id": "1",
+                    "vrf": "CORP",
+                    "router_id": "10.0.0.1",
+                    "passive_interface_default": True,
+                    "passive_interfaces": ["Ethernet1"],
+                },
+            ],
+            "static_routes": [
+                {
+                    "vrf": "CORP",
+                    "prefix": "192.0.2.0/24",
+                    "next_hop": {"type": "ip", "address": "10.1.0.0"},
+                },
+            ],
+            "multicast": {"vrfs": {}, "interfaces": {}},
+        },
+        policy={
+            "prefix_lists": {
+                "PL1": {
+                    "name": "PL1",
+                    "entries": [
+                        {
+                            "sequence": 10,
+                            "action": "permit",
+                            "prefix": "10.0.0.0/8",
+                        },
+                    ],
+                },
+            },
+            "community_lists": {
+                "CL1": {"name": "CL1", "entries": []},
+            },
+            "as_path_lists": {
+                "ASP1": {"name": "ASP1", "entries": []},
+            },
+            "route_policies": {
+                "RP1": {"name": "RP1", "statements": []},
+            },
+            "route_conditions": {
+                "RC1": {"name": "RC1", "prefix": "10.0.0.0/8"},
+            },
+        },
+        switching={
+            "vlans": {"10": {"id": 10, "name": "USERS"}},
+            "stp": {"mode": "rapid_pvst"},
+            "mlag": {"domain_id": "1"},
+            "transparent_bridges": [
+                {
+                    "name": "br1",
+                    "ingress_iface": "Ethernet1",
+                    "egress_iface": "Ethernet2",
+                },
+            ],
+        },
+        security={
+            "ipv4_acls": {"ACL4": {"name": "ACL4", "lines": []}},
+            "ipv6_acls": {"ACL6": {"name": "ACL6", "lines": []}},
+            "security_zones": {"TRUST": {"name": "TRUST"}},
+            "nat_rules": [
+                {
+                    "name": "NAT1",
+                    "kind": "static",
+                    "direction": "source",
+                },
+            ],
+            "zone_policies": [
+                {
+                    "name": "ZP1",
+                    "src_zones": ["TRUST"],
+                    "dst_zones": ["UNTRUST"],
+                    "action": "permit",
+                },
+            ],
+        },
+        overlays={
+            "vxlan_vnis": {
+                "10010": {
+                    "vni": 10010,
+                    "vlan": 10,
+                    "vrf": None,
+                },
+            },
+            "mpls": {"ldp": {"enabled": True}},
+            "srv6": {"enabled": True},
+            "sdwan_overlay": {"site_id": 1, "system_ip": "192.0.2.1"},
+            "pbr_policies": {"PBR1": {"name": "PBR1", "entries": []}},
+        },
+        services={
+            "lb_pools": {"POOL1": {"name": "POOL1"}},
+            "virtual_servers": {
+                "VS1": {"name": "VS1", "vip": "10.9.0.1", "pool_name": "POOL1"},
+            },
+            "qos_class_maps": {"CM1": {"name": "CM1", "match_mode": "match_all"}},
+            "nac_global_enabled": True,
+            "nac_user_roles": {"ROLE1": {"name": "ROLE1"}},
+        },
+        management={
+            "identity": {"domain_name": "probe.example", "timezone": "UTC"},
+            "time_and_naming": {
+                "ntp_servers": [{"address": "192.0.2.10"}],
+                "dns_servers": [{"address": "192.0.2.53"}],
+            },
+            "aaa": {"local_users": {"admin": {"username": "admin"}}},
+            "access": {"ssh": {"version": 2}},
+            "observability": {"syslog_hosts": [{"host": "192.0.2.20"}]},
+        },
+        custom={"avd": {"fabric": "probe"}},
+    )
+    rich_target = NeutralConfig(hostname="probe-r2")
+    sdiff = rich_base.semantic_diff(rich_target)
+    single_probes: tuple[tuple[str, object], ...] = (
+        ("NeutralConfig", rich_base),
+        ("SystemView", rich_base.system),
+        ("VrfsView", rich_base.vrfs),
+        ("VrfView", rich_base.vrfs["CORP"]),
+        ("InterfacesView", rich_base.interfaces),
+        ("InterfaceView", rich_base.interfaces["Ethernet1"]),
+        ("RoutingView", rich_base.routing),
+        ("PolicyView", rich_base.policy),
+        ("SemanticDiff", sdiff),
+        (
+            "DeviceConfig",
+            DeviceConfig.from_text(
+                Platform.CISCO_IOS,
+                "hostname probe-ios\nvtp mode transparent\nservice timestamps log datetime\n",
+            ),
+        ),
+    )
+    for cls_name, obj in single_probes:
+        probes.setdefault(cls_name, []).append(obj)
+    probes.setdefault("BgpProcessView", []).extend(rich_base.routing.bgp_processes)
+    probes.setdefault("OspfProcessView", []).extend(rich_base.routing.ospf_processes)
+    probes.setdefault("SemanticDiffEntry", []).extend(sdiff.entries)
+    _append_optional_view_probes(probes, rich_base)
+
+
+def _append_optional_view_probes(
+    probes: dict[str, list[object]],
+    rich_base: object,
+) -> None:
+    """Register probes for optional NeutralConfig domain views when populated."""
+    for attr, cls_name in (
+        ("switching", "SwitchingView"),
+        ("security", "SecurityView"),
+        ("overlays", "OverlaysView"),
+        ("services", "ServicesView"),
+        ("management", "ManagementView"),
+    ):
+        view = getattr(rich_base, attr, None)
+        if view is not None:
+            probes.setdefault(cls_name, []).append(view)
+
+
+def _neutral_probes(by_platform: dict[str, list[HConfig]]) -> list[object]:
+    """Lower supported-platform fixtures into `NeutralConfig` probes."""
+    from hier_config.experimental.neutral import NeutralConfig
+
+    built: list[object] = []
+    for configs in by_platform.values():
+        for config in configs:
+            try:
+                built.append(NeutralConfig.from_hconfig(config))
+            except PROBE_ERRORS:  # pragma: no cover - platform specific
+                continue
+    return built
 
 
 def _workflow_probes(by_platform: dict[str, list[HConfig]]) -> list[object]:
